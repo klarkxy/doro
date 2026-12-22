@@ -1,10 +1,10 @@
-# go-ptc
+# jsmode
 
-用一段 JavaScript 组合多次工具调用，只把需要的结果交回调用者。
+给 Agent 用的会话常驻 JS Code Mode：用一段 JavaScript 组合多次工具调用，只把需要的结果交回调用者。
 
-go-ptc 面向程序化工具调用（Programmatic Tool Calling）。模型、普通程序或宿主都可以提交代码。一个 Session 像一个持续打开的终端窗口，保留变量、模块和执行历史。调用者可以离开，稍后继续计算。
+模型、普通程序或宿主都可以提交代码。一个 Session 像一个持续打开的终端窗口，保留变量、模块和执行历史，下一次调用可以接着上次的结果继续算，无需重传数据。项目原名 go-ptc，面向程序化工具调用（Programmatic Tool Calling）。
 
-> **独立开发中。** 从[最小宿主和离线样例](https://github.com/klarkxy/go-ptc/issues/2)开始。待 go-ptc 运行稳定后，再安排 [Margo 侧接入](https://github.com/klarkxy/go-ptc/issues/6)。下例展示目标用法。
+> **独立开发中，先做 [v0.1 最小形态](https://github.com/klarkxy/jsmode/milestone/1)。** 进程内、可信输入下的同步窗口：多轮 JS、inputs、宿主函数、宿主登记的 CommonJS 和一个 MCP `run_code` 入口。隔离、审批、异步观察和 npm 等 v0.1 稳定后再规划。下例展示目标用法。
 
 ## 在同一个窗口里分析两次
 
@@ -25,8 +25,8 @@ failures.map(row => row.name)
 
 ## 使用边界
 
-- 使用熟悉的 JS 表达式、顶层 `await`、`return`、`throw` 和 CommonJS。仅提供 ESM 的包不在支持范围内。
-- 每个窗口按提交顺序执行。等待到期后程序可继续运行，一次性任务用临时窗口完成。
+- 使用熟悉的 JS 表达式、顶层 `await`、`return`、`throw` 和 CommonJS。仅提供 ESM 的包不在支持范围内，也不追求完整的 Node.js 兼容。
+- 每个窗口一次只运行一段代码。执行超时会销毁整个窗口，变量随之丢失；一次性任务用临时窗口完成。
 - 宿主按实际操作授权。下载包、读取文件和发送网络请求分别判断。脚本持有函数引用不会获得长期权限。
 - 文件系统、脚本保存位置、授权范围与模型调度由宿主决定。没有提供的能力会明确报错。
 
@@ -34,5 +34,5 @@ failures.map(row => row.name)
 
 - [API 参考草案](API.md) 描述调用方式、结果和失败语义。
 - [会议纪要与讨论原文](history/README.md) 记录取舍及其上下文。
-- [设计总单](https://github.com/klarkxy/go-ptc/issues/1) 和 [版本里程碑](https://github.com/klarkxy/go-ptc/milestones) 跟踪实施与验收。
-- [Pull requests](https://github.com/klarkxy/go-ptc/pulls) 记录具体变更和验证证据。
+- [设计总单](https://github.com/klarkxy/jsmode/issues/1) 和 [版本里程碑](https://github.com/klarkxy/jsmode/milestones) 跟踪实施与验收。
+- [Pull requests](https://github.com/klarkxy/jsmode/pulls) 记录具体变更和验证证据。

@@ -33,3 +33,13 @@
 上表记录最初 44 轮讨论。原文末尾另附艾薇娜随后 6 条补充，包括归档范围、署名和开发顺序的调整。
 
 **开发顺序已变更。** go-ptc 从[独立实现](https://github.com/klarkxy/go-ptc/issues/2)开始，不再等待或整体迁入 Margo。两边在执行窗口、模块和审批上的需求已经分化。待 go-ptc 运行稳定后再安排 [Margo 侧接入](https://github.com/klarkxy/go-ptc/issues/6)。第 1 轮及上文关于等待 Margo 的记录保留作历史依据。
+
+## 会后补录 · 2026-12-22 晚
+
+以下决定来自艾薇娜与 Claude Opus 5.5 的后续对话，原文未归档。
+
+**仓库改名为 jsmode。** 定位为指定语言的 Code Mode，并保留会话常驻的特点。[L1234](https://github.com/klarkxy/jsmode/blob/main/history/2026-12-22-go-ptc.md?plain=1#L1234) 中“不改名到 gojs 之类”的记录保留作历史依据：当时否定的是按执行环境命名，新名字保留的是 Code Mode 这一范式。上文的旧仓库链接由 GitHub 自动跳转。
+
+**引擎与求值规则。** [预研 #42](https://github.com/klarkxy/jsmode/issues/42) 选定 goja 和 AST 改写。跨轮 `const` 仍只读，需要重新声明才能覆盖；执行超时销毁整个窗口；末尾赋值不自动返回结果。
+
+**v0.1 收缩为最小形态。** 进程内、可信输入下的同步窗口，附带一个 MCP `run_code` 入口。会话先做状态保留，离开再回来、排队、等待和重连等 v0.1 运行稳定后再规划。移出 v0.1 的任务暂不排期。

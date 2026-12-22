@@ -256,3 +256,36 @@ PR #56 还没合并，可以直接改：`CLI.md` 拆成 jsmode 工具和 doro �
 **艾薇娜**
 
 同意，按你的思路来。不走npm分发
+
+---
+
+**Claude Opus 5.5**
+
+I renamed the GitHub repo to `klarkxy/doro`, and old `klarkxy/jsmode` links redirect automatically. PR [#56](https://github.com/klarkxy/doro/pull/56) is updated and still waiting for you to merge it. The issue changes are already live.
+
+**PR contents**
+- **Docs:** `CLI.md` is rewritten for `doro`. The README title is now "doro", the API draft title is now "doro mode", and every old command name is now `doro ...`.
+- **Layout:** the repo root is the CLI module, and the runtime lives in `mode/` as its own module, `github.com/klarkxy/doro/mode`. The CLI is tagged `vX.Y.Z` and the runtime `mode/vX.Y.Z`. The existing v0.1.0–v1.0.0 milestones refer to the runtime's version numbers. The docs also say there's no npm distribution.
+- **Archive:** the rest of this conversation is appended to the end of the same archive file, and I redacted one more local path. The history index got one more section saying the rename to doro supersedes "the command is just called jsmode". Existing history content is unchanged.
+
+**doro issues**
+- **New #57:** `doro code` as a per-session coding mode, not yet scheduled. One acceptance check is that it only becomes its own subcommand if it turns out to be genuinely different from `doro --preset coding`.
+- **Renamed:** #1, #2, #6, #16, #24, #33, #43 and #46–#54 now use the new names. #2's module path is now `github.com/klarkxy/doro/mode`.
+- **Milestones and repo description** are updated too.
+
+**Dorothy issues**
+- **New #136:** renames Dorothy's existing `doro` command to `dorothy`. It has to be done before doro's first release; the old name stays as a transition alias and is removed when the new `doro` ships, so the two binaries never overwrite each other.
+- **#121, #122, #123, #125, #133:** rewritten so Dorothy connects to doro over ACP or by embedding it.
+- **#131:** renamed "项目形态" (project mode). It covers the long-running, project-resident work; the per-session coding mode is #57 in doro.
+
+A follow-up scan found no open issue in either repo that still says jsmode.
+
+Two things for you:
+- **PR #45 (`feat/2-bootstrap`) was built against the old `github.com/klarkxy/jsmode` module path.** I left a comment there, but its code isn't changed. It needs the new module path and has to move into `mode/` before it merges.
+- **The local folder is still `[已隐去]`.** Its remote now points to `klarkxy/doro`. Rename the folder if you want, but close any other worktrees and sessions using it first.
+
+---
+
+**艾薇娜**
+
+把我们今天的后续内容也归档了，注意你应该用中文。然后给我一段提示词，我拿去给那个正在施工中的会话

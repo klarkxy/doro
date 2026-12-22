@@ -27,3 +27,9 @@
 - 第 39–44 轮明确了 npm 的作用。兼容包清单、安装策略和具体权限默认值要靠样例验证。讨论里的包名和版本号都不能当成已验证支持的声明。
 
 后续实现进度以 [Issues](https://github.com/klarkxy/go-ptc/issues) 和 [Pull requests](https://github.com/klarkxy/go-ptc/pulls) 为准。这里保留当时的讨论依据。
+
+## 会后补录 · 2026-12-22
+
+上表记录最初 44 轮讨论。原文末尾另附艾薇娜随后 6 条补充，包括归档范围、署名和开发顺序的调整。
+
+**开发顺序已变更。** go-ptc 从[独立实现](https://github.com/klarkxy/go-ptc/issues/2)开始，不再等待或整体迁入 Margo。两边在执行窗口、模块和审批上的需求已经分化。待 go-ptc 运行稳定后再安排 [Margo 侧接入](https://github.com/klarkxy/go-ptc/issues/6)。第 1 轮及上文关于等待 Margo 的记录保留作历史依据。

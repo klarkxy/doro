@@ -4,7 +4,7 @@
 
 go-ptc 面向程序化工具调用（Programmatic Tool Calling）。模型、普通程序或宿主都可以提交代码。一个 Session 像一个持续打开的终端窗口，保留变量、模块和执行历史。调用者可以离开，稍后继续计算。
 
-> **当前处于设计阶段。** 仓库暂未提供可安装的运行时。首项工作是等 [Margo 的 PTC 完工并核对复用基线](https://github.com/klarkxy/go-ptc/issues/6)。下例展示目标用法。
+> **独立开发中。** 从[最小宿主和离线样例](https://github.com/klarkxy/go-ptc/issues/2)开始。待 go-ptc 运行稳定后，再安排 [Margo 侧接入](https://github.com/klarkxy/go-ptc/issues/6)。下例展示目标用法。
 
 ## 在同一个窗口里分析两次
 

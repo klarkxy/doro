@@ -358,12 +358,12 @@ func (s *Server) evictNamedSession(name string, target *mode.Session, dueToTimeo
 
 	if current, ok := s.sessions[name]; ok && current == target {
 		delete(s.sessions, name)
-	}
-	if dueToTimeout && !s.closed {
-		if len(s.timedOut) >= maxTimedOutHistory {
-			clear(s.timedOut)
+		if dueToTimeout && !s.closed {
+			if len(s.timedOut) >= maxTimedOutHistory {
+				clear(s.timedOut)
+			}
+			s.timedOut[name] = true
 		}
-		s.timedOut[name] = true
 	}
 }
 

@@ -554,3 +554,34 @@ func strconvQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
 }
+
+func TestEvictNamedSession_DoesNotMarkTimedOutIfAlreadyReplaced(t *testing.T) {
+	srv, err := New(Config{TrustMode: true})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer srv.Close()
+
+	s1, _, _, err := srv.acquireNamedSession("work")
+	if err != nil {
+		t.Fatalf("acquire s1: %v", err)
+	}
+	// Close s1 before evictNamedSession runs, then acquire a replacement s2.
+	_ = s1.Close()
+	s2, rebuilt, _, err := srv.acquireNamedSession("work")
+	if err != nil || rebuilt || s2 == s1 {
+		t.Fatalf("acquire s2: s2=%v rebuilt=%v err=%v", s2, rebuilt, err)
+	}
+
+	// Late eviction of stale s1 must neither evict s2 nor mark "work" as timedOut.
+	srv.evictNamedSession("work", s1, true)
+	if srv.ActiveSessions() != 1 {
+		t.Fatalf("stale evict removed active replacement s2")
+	}
+	srv.mu.Lock()
+	isMarked := srv.timedOut["work"]
+	srv.mu.Unlock()
+	if isMarked {
+		t.Fatalf("stale evict marked replaced session 'work' as timedOut")
+	}
+}

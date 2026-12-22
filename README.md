@@ -36,3 +36,5 @@ failures.map(row => row.name)
 - [会议纪要与讨论原文](history/README.md) 记录取舍及其上下文。
 - [设计总单](https://github.com/klarkxy/jsmode/issues/1) 和 [版本里程碑](https://github.com/klarkxy/jsmode/milestones) 跟踪实施与验收。
 - [Pull requests](https://github.com/klarkxy/jsmode/pulls) 记录具体变更和验证证据。
+
+以 [Apache-2.0](LICENSE) 许可发布。

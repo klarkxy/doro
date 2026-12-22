@@ -11,6 +11,22 @@ import (
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
+// Default session limits per v0.1 contract.
+const (
+	// DefaultTimeout is applied to Submit calls that have neither Request.Timeout
+	// nor a deadline on ctx when Options.DefaultTimeout is zero.
+	DefaultTimeout = 30 * time.Second
+
+	// DefaultMaxResultBytes is the default maximum byte size for JSON results and previews (64 KiB).
+	DefaultMaxResultBytes = engine.DefaultMaxResultBytes
+
+	// DefaultMaxLogBytes is the default maximum byte size for per-turn foreground console logs (16 KiB).
+	DefaultMaxLogBytes = 16 * 1024
+
+	// DefaultMaxBackgroundLogBytes is the default maximum byte size for buffered background logs (16 KiB).
+	DefaultMaxBackgroundLogBytes = 16 * 1024
+)
+
 // Status classifies the outcome of a Session.Submit call.
 type Status string
 
@@ -117,7 +133,7 @@ type LogEntry struct {
 // Options configures a new Session.
 type Options struct {
 	// DefaultTimeout is applied to Submit calls that have neither Request.Timeout
-	// nor a deadline on ctx. Zero means no default timeout.
+	// nor a deadline on ctx. Zero uses DefaultTimeout (30s).
 	DefaultTimeout time.Duration
 
 	// Modules provides an optional controlled module registry exposed to require().
@@ -130,6 +146,17 @@ type Options struct {
 	// ModuleLimits bounds CommonJS module loading depth, distinct module count,
 	// and total source bytes loaded per session. Zero values use defaults.
 	ModuleLimits modules.Limits
+
+	// MaxResultBytes bounds serialized JSON results and preview strings returned
+	// from Submit. Zero uses DefaultMaxResultBytes (64 KiB).
+	MaxResultBytes int
+
+	// MaxLogBytes bounds per-turn foreground console logs. Zero uses DefaultMaxLogBytes (16 KiB).
+	MaxLogBytes int
+
+	// MaxBackgroundLogBytes bounds background timer logs and unhandled Promise rejections
+	// buffered between turns. Zero uses DefaultMaxBackgroundLogBytes (16 KiB).
+	MaxBackgroundLogBytes int
 }
 
 // Request describes one turn submitted to a Session.
@@ -141,41 +168,66 @@ type Request struct {
 
 // Result describes the host-facing outcome of one Session.Submit call.
 type Result struct {
-	Status         Status     `json:"status"`
-	HasResult      bool       `json:"has_result"`
-	Value          any        `json:"result,omitempty"`
-	IsNull         bool       `json:"is_null,omitempty"`
-	IsUndefined    bool       `json:"is_undefined,omitempty"`
-	Logs           []LogEntry `json:"logs,omitempty"`
-	BackgroundLogs []LogEntry `json:"background_logs,omitempty"`
-	SessionClosed  bool       `json:"session_closed,omitempty"`
-	Error          *Error     `json:"error,omitempty"`
+	SessionID               string     `json:"session_id,omitempty"`
+	Status                  Status     `json:"status"`
+	HasResult               bool       `json:"has_result"`
+	Value                   any        `json:"result,omitempty"`
+	Preview                 bool       `json:"preview,omitempty"`
+	Truncated               bool       `json:"truncated,omitempty"`
+	IsNull                  bool       `json:"is_null,omitempty"`
+	IsUndefined             bool       `json:"is_undefined,omitempty"`
+	Logs                    []LogEntry `json:"logs,omitempty"`
+	LogsTruncated           bool       `json:"logs_truncated,omitempty"`
+	LogsDropped             int        `json:"logs_dropped,omitempty"`
+	BackgroundLogs          []LogEntry `json:"background_logs,omitempty"`
+	BackgroundLogsTruncated bool       `json:"background_logs_truncated,omitempty"`
+	BackgroundLogsDropped   int        `json:"background_logs_dropped,omitempty"`
+	SessionClosed           bool       `json:"session_closed,omitempty"`
+	Error                   *Error     `json:"error,omitempty"`
 }
 
 // Session is a host-facing persistent JS execution window.
 // Only one foreground Submit runs at a time; concurrent submits return ErrBusy.
 // Execution timeout or cancellation destroys the session to avoid partial/corrupted state.
 type Session struct {
+	id             string
 	rt             *engine.Runtime
 	defaultTimeout time.Duration
 
 	mu       sync.Mutex
 	busy     bool
 	closed   bool
-	turnLogs []LogEntry
-	bgLogs   []LogEntry
+	turnLogs boundedLogBuffer
+	bgLogs   boundedLogBuffer
 }
 
-// New creates a new persistent JS Session.
+// New creates a new persistent JS Session with a unique, non-reusable instance ID.
 func New(opts Options) (*Session, error) {
+	defaultTimeout := opts.DefaultTimeout
+	if defaultTimeout <= 0 {
+		defaultTimeout = DefaultTimeout
+	}
+	maxLogBytes := opts.MaxLogBytes
+	if maxLogBytes <= 0 {
+		maxLogBytes = DefaultMaxLogBytes
+	}
+	maxBgLogBytes := opts.MaxBackgroundLogBytes
+	if maxBgLogBytes <= 0 {
+		maxBgLogBytes = DefaultMaxBackgroundLogBytes
+	}
+
 	s := &Session{
-		defaultTimeout: opts.DefaultTimeout,
+		id:             newSessionID(),
+		defaultTimeout: defaultTimeout,
+		turnLogs:       newBoundedLogBuffer(maxLogBytes),
+		bgLogs:         newBoundedLogBuffer(maxBgLogBytes),
 	}
 
 	rt, err := engine.NewRuntime(engine.RuntimeOptions{
-		Modules:      opts.Modules,
-		InputLimits:  opts.InputLimits,
-		ModuleLimits: opts.ModuleLimits,
+		Modules:        opts.Modules,
+		InputLimits:    opts.InputLimits,
+		ModuleLimits:   opts.ModuleLimits,
+		MaxResultBytes: opts.MaxResultBytes,
 		OnConsole: func(entry engine.ConsoleEntry) {
 			s.appendConsole(LogEntry{Level: entry.Level, Message: entry.Message}, entry.Background)
 		},
@@ -206,19 +258,35 @@ func New(opts Options) (*Session, error) {
 	return s, nil
 }
 
+// Run executes a single turn in an ephemeral Session (New -> Submit -> Close).
+// Its returned Result and error match explicit New, Submit, and Close calls.
+func Run(ctx context.Context, opts Options, req Request) (Result, error) {
+	sess, err := New(opts)
+	if err != nil {
+		return Result{}, err
+	}
+	defer func() { _ = sess.Close() }()
+	return sess.Submit(ctx, req)
+}
+
+// ID returns the unique, non-reusable instance identifier of this Session.
+func (s *Session) ID() string {
+	return s.id
+}
+
 func (s *Session) appendConsole(entry LogEntry, background bool) {
 	s.mu.Lock()
 	if s.busy && !background {
-		s.turnLogs = append(s.turnLogs, entry)
+		s.turnLogs.append(entry)
 	} else {
-		s.bgLogs = append(s.bgLogs, entry)
+		s.bgLogs.append(entry)
 	}
 	s.mu.Unlock()
 }
 
 func (s *Session) appendBackground(entry LogEntry) {
 	s.mu.Lock()
-	s.bgLogs = append(s.bgLogs, entry)
+	s.bgLogs.append(entry)
 	s.mu.Unlock()
 }
 
@@ -247,6 +315,7 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 			SessionClosed: true,
 		}
 		return Result{
+			SessionID:     s.id,
 			Status:        StatusClosed,
 			SessionClosed: true,
 			Error:         se,
@@ -259,28 +328,27 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 			Message: "session is busy executing another request",
 		}
 		return Result{
-			Status: StatusBusy,
-			Error:  se,
+			SessionID: s.id,
+			Status:    StatusBusy,
+			Error:     se,
 		}, se
 	}
 	s.busy = true
-	bgLogs := s.bgLogs
-	s.bgLogs = nil
-	s.turnLogs = nil
+	bgSnap := s.bgLogs.drain()
+	s.turnLogs.drain()
 	s.mu.Unlock()
 
 	var finished bool
-	finishTurn := func() []LogEntry {
+	finishTurn := func() logSnapshot {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if finished {
-			return nil
+			return logSnapshot{}
 		}
 		finished = true
-		logs := s.turnLogs
-		s.turnLogs = nil
+		snap := s.turnLogs.drain()
 		s.busy = false
-		return logs
+		return snap
 	}
 	defer func() {
 		if !finished {
@@ -303,60 +371,71 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 
 	execRes, err := s.rt.Eval(execCtx, req.Code, req.Inputs)
 	if err == nil {
-		turnLogs := finishTurn()
+		turnSnap := finishTurn()
 		return Result{
-			Status:         StatusCompleted,
-			HasResult:      execRes.HasResult,
-			Value:          execRes.Value,
-			IsNull:         execRes.IsNull,
-			IsUndefined:    execRes.IsUndef,
-			Logs:           turnLogs,
-			BackgroundLogs: bgLogs,
-			SessionClosed:  s.Closed(),
+			SessionID:               s.id,
+			Status:                  StatusCompleted,
+			HasResult:               execRes.HasResult,
+			Value:                   execRes.Value,
+			Preview:                 execRes.Preview,
+			Truncated:               execRes.Truncated,
+			IsNull:                  execRes.IsNull,
+			IsUndefined:             execRes.IsUndef,
+			Logs:                    turnSnap.entries,
+			LogsTruncated:           turnSnap.truncated,
+			LogsDropped:             turnSnap.dropped,
+			BackgroundLogs:          bgSnap.entries,
+			BackgroundLogsTruncated: bgSnap.truncated,
+			BackgroundLogsDropped:   bgSnap.dropped,
+			SessionClosed:           s.Closed(),
 		}, nil
 	}
 
-	return s.mapSubmitError(execCtx, err, bgLogs, finishTurn)
+	return s.mapSubmitError(execCtx, err, bgSnap, finishTurn)
 }
 
-func (s *Session) mapSubmitError(execCtx context.Context, err error, bgLogs []LogEntry, finishTurn func() []LogEntry) (Result, error) {
+func (s *Session) mapSubmitError(execCtx context.Context, err error, bgSnap logSnapshot, finishTurn func() logSnapshot) (Result, error) {
+	makeErrorResult := func(turnSnap logSnapshot, se *Error) (Result, error) {
+		return Result{
+			SessionID:               s.id,
+			Status:                  se.Status,
+			Logs:                    turnSnap.entries,
+			LogsTruncated:           turnSnap.truncated,
+			LogsDropped:             turnSnap.dropped,
+			BackgroundLogs:          bgSnap.entries,
+			BackgroundLogsTruncated: bgSnap.truncated,
+			BackgroundLogsDropped:   bgSnap.dropped,
+			SessionClosed:           se.SessionClosed,
+			Error:                   se,
+		}, se
+	}
+
 	if errors.Is(err, engine.ErrRuntimeClosed) || s.Closed() {
-		turnLogs := finishTurn()
+		turnSnap := finishTurn()
 		se := &Error{
 			Status:        StatusClosed,
 			Message:       "session is closed",
 			SessionClosed: true,
 			Cause:         err,
 		}
-		return Result{
-			Status:         StatusClosed,
-			Logs:           turnLogs,
-			BackgroundLogs: bgLogs,
-			SessionClosed:  true,
-			Error:          se,
-		}, se
+		return makeErrorResult(turnSnap, se)
 	}
 
 	if errors.Is(err, engine.ErrInvalidInput) {
-		turnLogs := finishTurn()
+		turnSnap := finishTurn()
 		se := &Error{
 			Status:  StatusInvalidInput,
 			Message: err.Error(),
 			Cause:   err,
 		}
-		return Result{
-			Status:         StatusInvalidInput,
-			Logs:           turnLogs,
-			BackgroundLogs: bgLogs,
-			Error:          se,
-		}, se
+		return makeErrorResult(turnSnap, se)
 	}
 
 	var ev *engine.EvalError
 	if errors.As(err, &ev) {
 		switch ev.Kind {
 		case engine.ErrKindSyntax:
-			turnLogs := finishTurn()
+			turnSnap := finishTurn()
 			se := &Error{
 				Status:   StatusSyntaxError,
 				Message:  ev.Message,
@@ -365,18 +444,13 @@ func (s *Session) mapSubmitError(execCtx context.Context, err error, bgLogs []Lo
 				Column:   ev.Column,
 				Cause:    ev,
 			}
-			return Result{
-				Status:         StatusSyntaxError,
-				Logs:           turnLogs,
-				BackgroundLogs: bgLogs,
-				Error:          se,
-			}, se
+			return makeErrorResult(turnSnap, se)
 
 		case engine.ErrKindInterrupted:
 			// Timeout or cancellation destroys the entire session per v0.1 contract.
 			// Close while s.busy is still held so no concurrent Submit can slip into a doomed session.
 			_ = s.Close()
-			turnLogs := finishTurn()
+			turnSnap := finishTurn()
 			status := StatusCanceled
 			msg := ev.Message
 			cause := ev.Cause
@@ -396,16 +470,10 @@ func (s *Session) mapSubmitError(execCtx context.Context, err error, bgLogs []Lo
 				SessionClosed: true,
 				Cause:         cause,
 			}
-			return Result{
-				Status:         status,
-				Logs:           turnLogs,
-				BackgroundLogs: bgLogs,
-				SessionClosed:  true,
-				Error:          se,
-			}, se
+			return makeErrorResult(turnSnap, se)
 
 		default:
-			turnLogs := finishTurn()
+			turnSnap := finishTurn()
 			se := &Error{
 				Status:   StatusRuntimeError,
 				Message:  ev.Message,
@@ -415,27 +483,17 @@ func (s *Session) mapSubmitError(execCtx context.Context, err error, bgLogs []Lo
 				Stack:    convertStack(ev.Stack),
 				Cause:    ev,
 			}
-			return Result{
-				Status:         StatusRuntimeError,
-				Logs:           turnLogs,
-				BackgroundLogs: bgLogs,
-				Error:          se,
-			}, se
+			return makeErrorResult(turnSnap, se)
 		}
 	}
 
-	turnLogs := finishTurn()
+	turnSnap := finishTurn()
 	se := &Error{
 		Status:  StatusRuntimeError,
 		Message: err.Error(),
 		Cause:   err,
 	}
-	return Result{
-		Status:         StatusRuntimeError,
-		Logs:           turnLogs,
-		BackgroundLogs: bgLogs,
-		Error:          se,
-	}, se
+	return makeErrorResult(turnSnap, se)
 }
 
 func convertStack(frames []engine.StackFrame) []StackFrame {

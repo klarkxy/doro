@@ -566,10 +566,10 @@ func TestCLICodingPresetAndMCPServerFlags(t *testing.T) {
 		t.Fatalf("write call_mcp.js: %v", err)
 	}
 
-	// Without --trust-mode: refused!
+	// Without --trust-mode: refused with exit code 2!
 	app, _, stderr = newTestApp("", emptyEnv)
-	if code := app.Run([]string{"run", "--mcp-server", "mock=" + ts.URL, mcpScript}); code == 0 {
-		t.Fatalf("doro run --mcp-server without --trust-mode must fail")
+	if code := app.Run([]string{"run", "--mcp-server", "mock=" + ts.URL, mcpScript}); code != 2 {
+		t.Fatalf("doro run --mcp-server without --trust-mode exit = %d, want 2", code)
 	}
 	if !strings.Contains(stderr.String(), "--trust-mode") {
 		t.Fatalf("expected --trust-mode refusal for --mcp-server, got: %q", stderr.String())

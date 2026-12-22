@@ -191,47 +191,119 @@ func (w *workspace) resolvePath(rawPath string, allowRoot bool) (absPath string,
 }
 
 func (w *workspace) resolveWithinRoot(candidate, rawPath string) (string, error) {
-	// Walk upward to find the deepest existing path component (at most w.root).
-	cur := candidate
-	var missingParts []string
+	resolved, err := w.resolveLinksFromRoot(candidate, rawPath)
+	if err != nil {
+		return "", err
+	}
+	if !isWithinDir(w.root, resolved) {
+		return "", fmt.Errorf("path %q escapes workspace", rawPath)
+	}
+	return resolved, nil
+}
 
-	for {
-		linfo, err := os.Lstat(cur)
-		if err == nil {
-			resolved, evalErr := filepath.EvalSymlinks(cur)
-			if evalErr != nil {
-				if linfo.Mode()&os.ModeSymlink != 0 {
-					return "", fmt.Errorf("path %q is an unresolvable symlink", rawPath)
-				}
-				return "", fmt.Errorf("path %q cannot be resolved", rawPath)
-			}
-			if !isWithinDir(w.root, resolved) {
-				return "", fmt.Errorf("path %q escapes workspace via symlink", rawPath)
-			}
-			// Re-attach any non-existent trailing path segments.
-			finalPath := resolved
-			for i := len(missingParts) - 1; i >= 0; i-- {
-				finalPath = filepath.Join(finalPath, missingParts[i])
-			}
-			if !isWithinDir(w.root, finalPath) {
-				return "", fmt.Errorf("path %q escapes workspace", rawPath)
-			}
-			return finalPath, nil
+const maxWorkspaceLinkHops = 40
+
+// resolveLinksFromRoot walks candidate component-by-component starting at w.root,
+// resolving both POSIX/Windows symlinks (os.ModeSymlink) AND Windows NTFS directory
+// junctions / reparse points (fs.ModeIrregular via os.Readlink). Any link escaping
+// w.root or failing resolution is immediately rejected without leaking host paths.
+func (w *workspace) resolveLinksFromRoot(candidate, rawPath string) (string, error) {
+	if !isWithinDir(w.root, candidate) {
+		return "", fmt.Errorf("path %q escapes workspace", rawPath)
+	}
+	if candidate == w.root {
+		return w.root, nil
+	}
+
+	rel, err := filepath.Rel(w.root, candidate)
+	if err != nil {
+		return "", fmt.Errorf("path %q escapes workspace", rawPath)
+	}
+	remaining := splitPathComponents(rel)
+	cur := w.root
+	hops := 0
+
+	for len(remaining) > 0 {
+		part := remaining[0]
+		remaining = remaining[1:]
+		next := filepath.Join(cur, part)
+		if !isWithinDir(w.root, next) {
+			return "", fmt.Errorf("path %q escapes workspace", rawPath)
 		}
-		if !os.IsNotExist(err) {
+
+		linfo, err := os.Lstat(next)
+		if err != nil {
+			if os.IsNotExist(err) {
+				// Current component and all trailing components do not exist yet;
+				// cur has already been verified inside w.root.
+				finalPath := next
+				for _, tail := range remaining {
+					finalPath = filepath.Join(finalPath, tail)
+				}
+				if !isWithinDir(w.root, finalPath) {
+					return "", fmt.Errorf("path %q escapes workspace", rawPath)
+				}
+				return finalPath, nil
+			}
 			return "", fmt.Errorf("access path %q: permission or filesystem error", rawPath)
 		}
 
-		if cur == w.root {
-			return "", fmt.Errorf("workspace root is unavailable")
+		if linfo.Mode()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
+			hops++
+			if hops > maxWorkspaceLinkHops {
+				return "", fmt.Errorf("path %q exceeded maximum symlink depth", rawPath)
+			}
+			target, rlErr := os.Readlink(next)
+			if rlErr != nil {
+				return "", fmt.Errorf("path %q is an unresolvable symlink", rawPath)
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(next), target)
+			}
+			target = filepath.Clean(target)
+			if evalTarget, evalErr := filepath.EvalSymlinks(target); evalErr == nil {
+				target = evalTarget
+			}
+			if !isWithinDir(w.root, target) {
+				return "", fmt.Errorf("path %q escapes workspace via symlink", rawPath)
+			}
+			targetRel, relErr := filepath.Rel(w.root, target)
+			if relErr != nil {
+				return "", fmt.Errorf("path %q escapes workspace via symlink", rawPath)
+			}
+			// Re-walk from w.root through the resolved target + remaining components
+			// so chained links inside target are also verified.
+			cur = w.root
+			targetParts := splitPathComponents(targetRel)
+			remaining = append(targetParts, remaining...)
+			continue
 		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return "", fmt.Errorf("path %q escapes workspace", rawPath)
-		}
-		missingParts = append(missingParts, filepath.Base(cur))
-		cur = parent
+
+		cur = next
 	}
+
+	// Final belt-and-suspenders EvalSymlinks check on the resolved existing path.
+	if resolved, evalErr := filepath.EvalSymlinks(cur); evalErr == nil {
+		if !isWithinDir(w.root, resolved) {
+			return "", fmt.Errorf("path %q escapes workspace via symlink", rawPath)
+		}
+		cur = resolved
+	}
+	return cur, nil
+}
+
+func splitPathComponents(rel string) []string {
+	if rel == "" || rel == "." {
+		return nil
+	}
+	raw := strings.Split(filepath.ToSlash(rel), "/")
+	out := make([]string, 0, len(raw))
+	for _, p := range raw {
+		if p != "" && p != "." {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func (w *workspace) fsModule() map[string]any {
@@ -855,7 +927,7 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 		if path == absTarget {
 			return nil
 		}
-		if d.IsDir() && (d.Name() == ".git" || d.Name() == "node_modules") {
+		if d.IsDir() && (strings.EqualFold(d.Name(), ".git") || strings.EqualFold(d.Name(), "node_modules")) {
 			return filepath.SkipDir
 		}
 		if !w.entryWithinRoot(path, d) {
@@ -927,7 +999,7 @@ func (w *workspace) fsRemove(ctx context.Context, args []any) (any, error) {
 		return nil, fmt.Errorf("%w: fs.remove path must be a non-empty string", mode.ErrInvalidArgument)
 	}
 
-	absPath, relPath, err := w.resolvePath(rawPath, false)
+	targetPath, relPath, err := w.resolveLeafPath(rawPath)
 	if err != nil {
 		return nil, err
 	}
@@ -935,7 +1007,8 @@ func (w *workspace) fsRemove(ctx context.Context, args []any) (any, error) {
 		return nil, fmt.Errorf("refusing to remove protected .git path: %q", relPath)
 	}
 
-	if _, err := os.Lstat(absPath); err != nil {
+	linfo, err := os.Lstat(targetPath)
+	if err != nil {
 		if os.IsNotExist(err) {
 			return map[string]any{
 				"path":    relPath,
@@ -945,13 +1018,77 @@ func (w *workspace) fsRemove(ctx context.Context, args []any) (any, error) {
 		return nil, fmt.Errorf("remove %q failed", relPath)
 	}
 
-	if err := os.RemoveAll(absPath); err != nil {
+	// For symlinks and irregular reparse points (such as Windows junctions),
+	// verify confinement and unlink only the link itself rather than deleting its target.
+	if linfo.Mode()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
+		if _, err := w.resolveLinksFromRoot(targetPath, rawPath); err != nil {
+			return nil, err
+		}
+		if err := os.Remove(targetPath); err != nil {
+			return nil, fmt.Errorf("remove %q failed", relPath)
+		}
+		return map[string]any{
+			"path":    relPath,
+			"removed": true,
+		}, nil
+	}
+
+	if err := os.RemoveAll(targetPath); err != nil {
 		return nil, fmt.Errorf("remove %q failed", relPath)
 	}
 	return map[string]any{
 		"path":    relPath,
 		"removed": true,
 	}, nil
+}
+
+// resolveLeafPath resolves the parent directory of rawPath within w.root without
+// following a symlink at the final path component itself.
+func (w *workspace) resolveLeafPath(rawPath string) (absPath string, relSlash string, err error) {
+	if strings.ContainsRune(rawPath, '\x00') {
+		return "", "", fmt.Errorf("path %q contains NUL byte", rawPath)
+	}
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || trimmed == "." {
+		return "", "", fmt.Errorf("path %q refers to workspace root", rawPath)
+	}
+
+	var candidate string
+	if isAbsolutePathLike(trimmed) {
+		cleanedAbs := filepath.Clean(filepath.FromSlash(trimmed))
+		if !filepath.IsAbs(cleanedAbs) || !isWithinDir(w.root, cleanedAbs) {
+			return "", "", fmt.Errorf("path %q is outside workspace", rawPath)
+		}
+		candidate = cleanedAbs
+	} else {
+		normalized := filepath.FromSlash(strings.ReplaceAll(trimmed, `\`, `/`))
+		candidate = filepath.Join(w.root, normalized)
+		if !isWithinDir(w.root, candidate) {
+			return "", "", fmt.Errorf("path %q escapes workspace", rawPath)
+		}
+	}
+
+	if candidate == w.root {
+		return "", "", fmt.Errorf("path %q refers to workspace root", rawPath)
+	}
+
+	resolvedParent, err := w.resolveWithinRoot(filepath.Dir(candidate), rawPath)
+	if err != nil {
+		return "", "", err
+	}
+	leaf := filepath.Base(candidate)
+	if leaf == "" || leaf == "." || leaf == ".." {
+		return "", "", fmt.Errorf("path %q escapes workspace", rawPath)
+	}
+	target := filepath.Join(resolvedParent, leaf)
+	if !isWithinDir(w.root, target) || target == w.root {
+		return "", "", fmt.Errorf("path %q escapes workspace", rawPath)
+	}
+	rel, err := filepath.Rel(w.root, target)
+	if err != nil {
+		return "", "", fmt.Errorf("path %q escapes workspace", rawPath)
+	}
+	return target, filepath.ToSlash(rel), nil
 }
 
 func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
@@ -1135,9 +1272,10 @@ func (w *workspace) entryWithinRoot(fullPath string, d fs.DirEntry) bool {
 	if !isWithinDir(w.root, fullPath) {
 		return false
 	}
-	if d.Type()&os.ModeSymlink != 0 {
-		resolved, err := filepath.EvalSymlinks(fullPath)
-		if err != nil || !isWithinDir(w.root, resolved) {
+	// Resolve symlinks, Windows NTFS directory junctions (fs.ModeIrregular),
+	// and directories so escaping links/junctions can never be listed or traversed.
+	if d.IsDir() || d.Type()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
+		if _, err := w.resolveLinksFromRoot(fullPath, d.Name()); err != nil {
 			return false
 		}
 	}

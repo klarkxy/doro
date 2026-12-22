@@ -428,6 +428,9 @@ func (a *App) runScript(args []string) int {
 	buildRes, err := a.buildModules(ctx, common)
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "run: %v\n", err)
+		if errors.Is(err, ErrTrustModeRequired) {
+			return 2
+		}
 		return 1
 	}
 	defer buildRes.Close()
@@ -505,6 +508,9 @@ func (a *App) runREPL(args []string) int {
 	buildRes, err := a.buildModules(ctx, common)
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "repl: %v\n", err)
+		if errors.Is(err, ErrTrustModeRequired) {
+			return 2
+		}
 		return 1
 	}
 	defer buildRes.Close()

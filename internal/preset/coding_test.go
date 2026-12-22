@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -406,5 +407,86 @@ func TestCodingPresetEditValidationAndReplaceAll(t *testing.T) {
 	}
 	if !reflect.DeepEqual(rAll.Value, want) {
 		t.Fatalf("replaceAll result = %#v, want %#v", rAll.Value, want)
+	}
+}
+
+func TestCodingPresetListAndGrepBlockEscapingDirLinksAndJunctions(t *testing.T) {
+	outerDir := t.TempDir()
+	outsideDir := filepath.Join(outerDir, "outside")
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatalf("mkdir outside: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(outsideDir, "leak.txt"), []byte("NEEDLE_OUTSIDE_SECRET\n"), 0o600); err != nil {
+		t.Fatalf("write leak.txt: %v", err)
+	}
+
+	wsDir := filepath.Join(outerDir, "workspace")
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		t.Fatalf("mkdir workspace: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "inside.txt"), []byte("NEEDLE_INSIDE_OK\n"), 0o600); err != nil {
+		t.Fatalf("write inside.txt: %v", err)
+	}
+
+	// Create an escaping directory link: NTFS junction (`mklink /J`) on Windows (no admin required)
+	// and directory symlink on Unix.
+	linkPath := filepath.Join(wsDir, "escape-dir")
+	var linkErr error
+	if runtime.GOOS == "windows" {
+		cmd := exec.Command("cmd", "/C", "mklink", "/J", linkPath, outsideDir)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			linkErr = errors.New(string(out))
+		}
+	} else {
+		linkErr = os.Symlink(outsideDir, linkPath)
+	}
+	if linkErr != nil {
+		t.Skipf("could not create escaping dir link/junction on %s: %v", runtime.GOOS, linkErr)
+	}
+
+	sess, cleanup := buildCodingSession(t, wsDir)
+	defer cleanup()
+	ctx := context.Background()
+
+	// Both recursive fs.list and fs.grep MUST skip the escaping junction/symlink dir!
+	res, err := sess.Submit(ctx, mode.Request{
+		Code: `
+			const fs = require("fs");
+			const listed = await fs.list(".", { recursive: true });
+			const matches = await fs.grep("NEEDLE_");
+			({
+				paths: listed.map(e => e.path),
+				matchPaths: matches.map(m => m.path),
+				matchTexts: matches.map(m => m.text),
+			})
+		`,
+	})
+	if err != nil {
+		t.Fatalf("list/grep with escaping junction failed: %v (res=%+v)", err, res)
+	}
+	want := map[string]any{
+		"paths":      []any{"inside.txt"},
+		"matchPaths": []any{"inside.txt"},
+		"matchTexts": []any{"NEEDLE_INSIDE_OK"},
+	}
+	if !reflect.DeepEqual(res.Value, want) {
+		t.Fatalf("junction confinement breached! got %#v, want %#v", res.Value, want)
+	}
+
+	// Direct fs.read, fs.write, and fs.remove through the escaping junction MUST also be rejected without leaking outerDir.
+	for _, code := range []string{
+		`await require("fs").read("escape-dir/leak.txt")`,
+		`await require("fs").write("escape-dir/pwn.txt", "evil")`,
+		`await require("fs").remove("escape-dir")`,
+	} {
+		if rBad, err := sess.Submit(ctx, mode.Request{Code: code}); err == nil || rBad.Error == nil {
+			t.Fatalf("expected error for %s through escaping dir junction", code)
+		} else if strings.Contains(rBad.Error.Message, outerDir) {
+			t.Fatalf("error for %s leaked host path: %q", code, rBad.Error.Message)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(outsideDir, "pwn.txt")); !os.IsNotExist(err) {
+		t.Fatalf("escaping junction write created file outside workspace!")
 	}
 }

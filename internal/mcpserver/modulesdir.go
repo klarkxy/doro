@@ -12,11 +12,10 @@ import (
 
 const maxModuleFileBytes = mode.DefaultMaxTotalBytes + 1
 
-// NewDirModuleRegistry mounts a host local directory as a read-only virtual
-// CommonJS module registry. Scripts can only require modules inside dir;
-// host OS paths are never exposed in virtual IDs or errors, and symlinks
-// escaping dir are strictly rejected.
-func NewDirModuleRegistry(dir string) (*mode.StaticRegistry, error) {
+// NewDirSourceLoader validates dir and returns a read-only virtual CommonJS
+// SourceLoader confined to dir. Host OS paths are never exposed in virtual IDs
+// or errors, and symlinks escaping dir are strictly rejected.
+func NewDirSourceLoader(dir string) (mode.SourceLoader, error) {
 	dir = strings.TrimSpace(dir)
 	if dir == "" {
 		return nil, fmt.Errorf("modules-dir path is empty")
@@ -38,9 +37,20 @@ func NewDirModuleRegistry(dir string) (*mode.StaticRegistry, error) {
 		return nil, fmt.Errorf("evaluate modules-dir symlinks: %w", err)
 	}
 
-	loader := mode.SourceLoaderFunc(func(virtualPath string) ([]byte, error) {
+	return mode.SourceLoaderFunc(func(virtualPath string) ([]byte, error) {
 		return loadVirtualFileFromDir(realRoot, virtualPath)
-	})
+	}), nil
+}
+
+// NewDirModuleRegistry mounts a host local directory as a read-only virtual
+// CommonJS module registry. Scripts can only require modules inside dir;
+// host OS paths are never exposed in virtual IDs or errors, and symlinks
+// escaping dir are strictly rejected.
+func NewDirModuleRegistry(dir string) (*mode.StaticRegistry, error) {
+	loader, err := NewDirSourceLoader(dir)
+	if err != nil {
+		return nil, err
+	}
 	return mode.NewStaticRegistry(loader), nil
 }
 

@@ -6,10 +6,14 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/klarkxy/doro/internal/cli"
+	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/mode"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -144,5 +148,126 @@ func TestCLIMCPSubprocessStdio(t *testing.T) {
 
 	if err := cs.Close(); err != nil {
 		t.Fatalf("client close: %v (stderr=%q)", err, stderr.String())
+	}
+}
+
+func TestHelperDoroPresetMCPProcess(t *testing.T) {
+	if os.Getenv("DORO_TEST_PRESET_MCP_SUBPROCESS") != "1" {
+		return
+	}
+	app := cli.NewApp(version, os.Stdin, os.Stdout, os.Stderr)
+	if err := app.Presets.Register(preset.FuncPreset{
+		PresetName:        "e2e-demo",
+		PresetDescription: "test preset for MCP subprocess e2e",
+		ApplyFunc: func(ctx context.Context, opts preset.ApplyOptions, reg *mode.StaticRegistry) error {
+			return reg.RegisterNative("demo/greet", map[string]any{
+				"hello": mode.NewSyncFunc("hello", func(ctx context.Context, args []any) (any, error) {
+					name, _ := args[0].(string)
+					return "hello:" + name, nil
+				}),
+			})
+		},
+	}); err != nil {
+		os.Exit(99)
+	}
+	os.Exit(app.Run([]string{"mcp", "--trust-mode", "--preset", "e2e-demo", "--timeout", "2s"}))
+}
+
+func TestCLIMCPSubprocessWithPresetAndNoModelConfig(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	cmd := exec.Command(exe, "-test.run=^TestHelperDoroPresetMCPProcess$")
+	// Deliberately point DORO_CONFIG to a nonexistent file and strip model API keys: MCP must ignore model config.
+	var env []string
+	for _, kv := range os.Environ() {
+		upper := strings.ToUpper(kv)
+		if strings.HasPrefix(upper, "DORO_") ||
+			strings.HasPrefix(upper, "OPENAI_") ||
+			strings.HasPrefix(upper, "ANTHROPIC_") ||
+			strings.HasPrefix(upper, "GEMINI_") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	cmd.Env = append(env,
+		"DORO_TEST_PRESET_MCP_SUBPROCESS=1",
+		"DORO_CONFIG="+filepath.Join(t.TempDir(), "nonexistent.json"),
+	)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "cli-preset-client", Version: "1.0.0"}, nil)
+	cs, err := client.Connect(ctx, &mcp.CommandTransport{Command: cmd}, nil)
+	if err != nil {
+		t.Fatalf("Connect over stdio subprocess: %v (stderr=%q)", err, stderr.String())
+	}
+
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "run_code",
+		Arguments: map[string]any{
+			"code": `require("demo/greet").hello("doro")`,
+		},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("preset run_code failed: res=%+v err=%v stderr=%q", res, err, stderr.String())
+	}
+	raw, _ := json.Marshal(res.StructuredContent)
+	if !strings.Contains(string(raw), `"result":"hello:doro"`) {
+		t.Fatalf("unexpected preset output: %s", string(raw))
+	}
+
+	if err := cs.Close(); err != nil {
+		t.Fatalf("client close: %v (stderr=%q)", err, stderr.String())
+	}
+}
+
+func TestModeModuleDependencyGuard(t *testing.T) {
+	cmd := exec.Command("go", "list", "-deps", "./...")
+	cmd.Dir = "mode"
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list -deps in mode/: %v\n%s", err, string(out))
+	}
+
+	forbiddenPrefixes := []string{
+		"github.com/dop251/goja_nodejs",
+		"github.com/modelcontextprotocol/",
+		"github.com/openai/",
+		"github.com/anthropics/",
+		"google.golang.org/genai",
+		"github.com/charmbracelet/",
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		pkg := strings.TrimSpace(line)
+		for _, bad := range forbiddenPrefixes {
+			if strings.HasPrefix(pkg, bad) {
+				t.Fatalf("forbidden dependency %q found in mode/ runtime module", pkg)
+			}
+		}
+	}
+}
+
+func TestCLIRunInChineseSpacePath(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "中文 路径 测试")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir unicode dir: %v", err)
+	}
+	scriptPath := filepath.Join(dir, "测试 脚本.js")
+	if err := os.WriteFile(scriptPath, []byte(`"你好 " + (20 + 22)`), 0o600); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"run", scriptPath}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("run unicode path exit = %d, stderr = %q", code, stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != `"你好 42"` {
+		t.Fatalf("unexpected stdout: %q", stdout.String())
 	}
 }

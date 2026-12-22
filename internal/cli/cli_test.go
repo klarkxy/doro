@@ -1,0 +1,482 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/mode"
+)
+
+func emptyEnv(string) string { return "" }
+
+func mapEnv(m map[string]string) func(string) string {
+	return func(k string) string {
+		for ek, ev := range m {
+			if strings.EqualFold(ek, k) {
+				return ev
+			}
+		}
+		return ""
+	}
+}
+
+func newTestApp(stdin string, env func(string) string) (*App, *bytes.Buffer, *bytes.Buffer) {
+	var stdout, stderr bytes.Buffer
+	app := NewApp("v0.1.0-test", strings.NewReader(stdin), &stdout, &stderr)
+	if env == nil {
+		env = emptyEnv
+	}
+	app.Getenv = env
+	return app, &stdout, &stderr
+}
+
+func registerDemoPresets(t *testing.T, reg *preset.Registry) {
+	t.Helper()
+	if err := reg.Register(preset.FuncPreset{
+		PresetName:        "demo",
+		PresetDescription: "demo math module (no trust mode required)",
+		ApplyFunc: func(ctx context.Context, opts preset.ApplyOptions, mreg *mode.StaticRegistry) error {
+			return mreg.RegisterNative("demo/math", map[string]any{
+				"double": mode.NewSyncFunc("double", func(ctx context.Context, args []any) (any, error) {
+					n, ok := args[0].(int64)
+					if !ok {
+						if f, ok := args[0].(float64); ok {
+							return f * 2, nil
+						}
+						return nil, mode.ErrInvalidArgument
+					}
+					return n * 2, nil
+				}),
+			})
+		},
+	}); err != nil {
+		t.Fatalf("register demo preset: %v", err)
+	}
+
+	if err := reg.Register(preset.FuncPreset{
+		PresetName:        "shell",
+		PresetDescription: "trusted command execution preset",
+		NeedsTrustMode:    true,
+		ApplyFunc: func(ctx context.Context, opts preset.ApplyOptions, mreg *mode.StaticRegistry) error {
+			return mreg.RegisterNative("shell/exec", map[string]any{
+				"enabled": true,
+			})
+		},
+	}); err != nil {
+		t.Fatalf("register shell preset: %v", err)
+	}
+}
+
+func TestSubcommandsUsageAndNoACPExposed(t *testing.T) {
+	app, stdout, stderr := newTestApp("", emptyEnv)
+
+	if code := app.Run([]string{"--help"}); code != 0 {
+		t.Fatalf("--help exit = %d, stderr = %q", code, stderr.String())
+	}
+	usage := stdout.String()
+	for _, want := range []string{"doro --trust-mode", "doro -p", "doro run", "doro repl", "doro mcp", "doro smoke", "doro version"} {
+		if !strings.Contains(usage, want) {
+			t.Errorf("usage missing %q:\n%s", want, usage)
+		}
+	}
+	if strings.Contains(strings.ToLower(usage), "acp") {
+		t.Errorf("usage must not expose acp in v1:\n%s", usage)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := app.Run([]string{"acp"}); code != 2 {
+		t.Fatalf("doro acp should fail as unknown command (exit 2), got %d", code)
+	}
+	if !strings.Contains(stderr.String(), `unknown command "acp"`) {
+		t.Fatalf("unexpected stderr for acp: %q", stderr.String())
+	}
+}
+
+func TestTrustModeEnforcementAcrossModes(t *testing.T) {
+	envWithKey := mapEnv(map[string]string{"DORO_API_KEY": "sk-test-secret-do-not-leak"})
+
+	// 1. Interactive doro without --trust-mode is refused even when API key exists.
+	app, stdout, stderr := newTestApp("", envWithKey)
+	if code := app.Run(nil); code == 0 {
+		t.Fatalf("doro without --trust-mode must fail")
+	}
+	if !strings.Contains(stderr.String(), "--trust-mode") {
+		t.Fatalf("expected --trust-mode explanation, got: %q", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "sk-test-secret") || strings.Contains(stdout.String(), "sk-test-secret") {
+		t.Fatalf("secret leaked in refusal output")
+	}
+
+	// 2. doro -p without --trust-mode is refused.
+	app, _, stderr = newTestApp("", envWithKey)
+	if code := app.Run([]string{"-p", "hello"}); code == 0 {
+		t.Fatalf("doro -p without --trust-mode must fail")
+	}
+	if !strings.Contains(stderr.String(), "--trust-mode") {
+		t.Fatalf("expected --trust-mode explanation for -p, got: %q", stderr.String())
+	}
+
+	// 3. doro mcp without --trust-mode is refused strictly on stderr with zero bytes on stdout.
+	app, stdout, stderr = newTestApp("", envWithKey)
+	if code := app.Run([]string{"mcp"}); code == 0 {
+		t.Fatalf("doro mcp without --trust-mode must fail")
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("doro mcp refusal must not write to stdout, got %q", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "--trust-mode") {
+		t.Fatalf("expected --trust-mode explanation for mcp, got: %q", stderr.String())
+	}
+
+	// 4. doro run and doro repl work WITHOUT --trust-mode (human-authored input).
+	tmpDir := t.TempDir()
+	scriptPath := filepath.Join(tmpDir, "ok.js")
+	if err := os.WriteFile(scriptPath, []byte("20 + 22"), 0o600); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+
+	app, stdout, stderr = newTestApp("", emptyEnv)
+	if code := app.Run([]string{"run", scriptPath}); code != 0 {
+		t.Fatalf("doro run without --trust-mode failed: code=%d stderr=%q", code, stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != "42" {
+		t.Fatalf("doro run stdout = %q, want 42", stdout.String())
+	}
+
+	app, stdout, stderr = newTestApp("const x = 10\nx + 5\n.exit\n", emptyEnv)
+	if code := app.Run([]string{"repl"}); code != 0 {
+		t.Fatalf("doro repl without --trust-mode failed: code=%d stderr=%q", code, stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != "15" {
+		t.Fatalf("doro repl stdout = %q, want 15", stdout.String())
+	}
+
+	// 5. doro run / repl with a preset that RequiresTrustMode() MUST require --trust-mode.
+	app, _, stderr = newTestApp("", emptyEnv)
+	registerDemoPresets(t, app.Presets)
+	if code := app.Run([]string{"run", "--preset", "shell", scriptPath}); code == 0 {
+		t.Fatalf("doro run --preset shell without --trust-mode must fail")
+	}
+	if !strings.Contains(stderr.String(), "--trust-mode") {
+		t.Fatalf("expected --trust-mode explanation for trusted preset, got: %q", stderr.String())
+	}
+
+	app, stdout, stderr = newTestApp("", emptyEnv)
+	registerDemoPresets(t, app.Presets)
+	if code := app.Run([]string{"run", "--preset", "shell", "--trust-mode", scriptPath}); code != 0 {
+		t.Fatalf("doro run --preset shell --trust-mode failed: code=%d stderr=%q", code, stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != "42" {
+		t.Fatalf("stdout = %q, want 42", stdout.String())
+	}
+}
+
+func TestModelConfigLocatableErrorAndNoModelConfigForRunReplMCP(t *testing.T) {
+	// Even with DORO_CONFIG pointing to a nonexistent file, run & repl ignore model config completely.
+	brokenConfigEnv := mapEnv(map[string]string{
+		EnvConfigFile: filepath.Join(t.TempDir(), "does-not-exist.json"),
+	})
+
+	scriptPath := filepath.Join(t.TempDir(), "calc.js")
+	if err := os.WriteFile(scriptPath, []byte("6 * 7"), 0o600); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+
+	app, stdout, stderr := newTestApp("", brokenConfigEnv)
+	if code := app.Run([]string{"run", scriptPath}); code != 0 || strings.TrimSpace(stdout.String()) != "42" {
+		t.Fatalf("run should ignore broken DORO_CONFIG: code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+
+	app, stdout, stderr = newTestApp("3 * 4\n", brokenConfigEnv)
+	if code := app.Run([]string{"repl"}); code != 0 || strings.TrimSpace(stdout.String()) != "12" {
+		t.Fatalf("repl should ignore broken DORO_CONFIG: code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+
+	app, stdout, stderr = newTestApp("", brokenConfigEnv)
+	if code := app.Run([]string{"mcp", "--show-config"}); code != 0 {
+		t.Fatalf("mcp --show-config should ignore broken DORO_CONFIG: code=%d err=%q", code, stderr.String())
+	}
+	var mcpEff EffectiveConfig
+	if err := json.Unmarshal(stdout.Bytes(), &mcpEff); err != nil {
+		t.Fatalf("unmarshal mcp effective config: %v", err)
+	}
+	if mcpEff.ModelConfigUsed {
+		t.Fatalf("mcp must report ModelConfigUsed=false")
+	}
+
+	// Interactive doro with --trust-mode and NO model config returns a clear locatable error.
+	app, _, stderr = newTestApp("", emptyEnv)
+	if code := app.Run([]string{"--trust-mode"}); code == 0 {
+		t.Fatalf("doro --trust-mode without model config must fail")
+	}
+	errText := stderr.String()
+	for _, want := range []string{"DORO_API_KEY", "config.json", "--config"} {
+		if !strings.Contains(errText, want) {
+			t.Errorf("locatable config error missing %q: %q", want, errText)
+		}
+	}
+
+	// Explicit --config with missing file reports exact file path.
+	missingCfg := filepath.Join(t.TempDir(), "missing-doro.json")
+	app, _, stderr = newTestApp("", emptyEnv)
+	if code := app.Run([]string{"--trust-mode", "--config", missingCfg}); code == 0 {
+		t.Fatalf("doro --config missing must fail")
+	}
+	if !strings.Contains(stderr.String(), missingCfg) {
+		t.Fatalf("missing config error should name exact path %q, got: %q", missingCfg, stderr.String())
+	}
+
+	// Valid model config flows into AgentHandler (both interactive and -p --json) without leaking API key.
+	cfgPath := filepath.Join(t.TempDir(), "doro.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"provider":"openai","model":"gpt-test","api_key":"sk-super-secret-xyz"}`), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	var gotInv AgentInvocation
+	app, stdout, stderr = newTestApp("", emptyEnv)
+	app.AgentHandler = func(ctx context.Context, inv AgentInvocation) int {
+		gotInv = inv
+		return 0
+	}
+	if code := app.Run([]string{"-p", "summarize repo", "--json", "--trust-mode", "--config", cfgPath}); code != 0 {
+		t.Fatalf("doro -p failed: code=%d stderr=%q", code, stderr.String())
+	}
+	if gotInv.Mode != ModePrompt || gotInv.Prompt != "summarize repo" || !gotInv.JSON {
+		t.Fatalf("unexpected AgentInvocation: %+v", gotInv)
+	}
+	if gotInv.ModelConfig.Model != "gpt-test" || gotInv.ModelConfig.APIKey != "sk-super-secret-xyz" {
+		t.Fatalf("unexpected ModelConfig: %+v", gotInv.ModelConfig)
+	}
+	rawCfg, _ := json.Marshal(gotInv.ModelConfig)
+	if strings.Contains(string(rawCfg), "sk-super-secret-xyz") {
+		t.Fatalf("ModelConfig JSON serialization leaked APIKey: %s", string(rawCfg))
+	}
+}
+
+func TestZeroModulesByDefaultAndPresetConsistencyAcrossAllModes(t *testing.T) {
+	// 1. Without --preset, require("demo/math") fails clearly in run and repl.
+	scriptPath := filepath.Join(t.TempDir(), "use_demo.js")
+	if err := os.WriteFile(scriptPath, []byte(`const m = require("demo/math"); m.double(21)`), 0o600); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+
+	app, _, stderr := newTestApp("", emptyEnv)
+	registerDemoPresets(t, app.Presets)
+	if code := app.Run([]string{"run", scriptPath}); code == 0 {
+		t.Fatalf("run without --preset must fail when requiring unregistered module")
+	}
+	if !strings.Contains(strings.ToLower(stderr.String()), "module") {
+		t.Fatalf("expected clear module error, got: %q", stderr.String())
+	}
+
+	// 2. Unknown --preset fails immediately with list of known presets.
+	app, _, stderr = newTestApp("", emptyEnv)
+	registerDemoPresets(t, app.Presets)
+	if code := app.Run([]string{"run", "--preset", "nonexistent", scriptPath}); code != 2 {
+		t.Fatalf("unknown preset exit = %d, want 2", code)
+	}
+	if !strings.Contains(stderr.String(), "demo, shell") {
+		t.Fatalf("unknown preset error should list known presets, got: %q", stderr.String())
+	}
+
+	// 3. With --preset demo, run and repl both execute require("demo/math") cleanly.
+	app, stdout, stderr := newTestApp("", emptyEnv)
+	registerDemoPresets(t, app.Presets)
+	if code := app.Run([]string{"run", "--preset", "demo", scriptPath}); code != 0 {
+		t.Fatalf("run --preset demo failed: code=%d stderr=%q", code, stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != "42" {
+		t.Fatalf("run --preset demo stdout = %q, want 42", stdout.String())
+	}
+
+	app, stdout, stderr = newTestApp(`require("demo/math").double(15)`+"\n", emptyEnv)
+	registerDemoPresets(t, app.Presets)
+	if code := app.Run([]string{"repl", "--preset", "demo"}); code != 0 {
+		t.Fatalf("repl --preset demo failed: code=%d stderr=%q", code, stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != "30" {
+		t.Fatalf("repl --preset demo stdout = %q, want 30", stdout.String())
+	}
+
+	// 4. Same preset + repeatable/comma flags produce identical EffectiveConfig preset/module/limit fields across ALL modes.
+	invocations := [][]string{
+		{"--preset", "demo", "--preset", "shell,demo", "--trust-mode", "--timeout", "12s", "--show-config"},
+		{"-p", "hi", "--preset", "demo,shell", "--trust-mode", "--timeout", "12s", "--show-config"},
+		{"run", "--preset", "demo,shell", "--trust-mode", "--timeout", "12s", "--show-config"},
+		{"repl", "--preset", "demo,shell", "--trust-mode", "--timeout", "12s", "--show-config"},
+		{"mcp", "--preset", "demo,shell", "--trust-mode", "--timeout", "12s", "--show-config"},
+	}
+
+	var baseline *EffectiveConfig
+	for _, args := range invocations {
+		app, stdout, stderr = newTestApp("", emptyEnv)
+		registerDemoPresets(t, app.Presets)
+		if code := app.Run(args); code != 0 {
+			t.Fatalf("args %v failed: code=%d stderr=%q", args, code, stderr.String())
+		}
+		var eff EffectiveConfig
+		if err := json.Unmarshal(stdout.Bytes(), &eff); err != nil {
+			t.Fatalf("args %v invalid JSON %q: %v", args, stdout.String(), err)
+		}
+		if baseline == nil {
+			baseline = &eff
+			if !reflect.DeepEqual(eff.Presets, []string{"demo", "shell"}) {
+				t.Fatalf("baseline presets = %v, want [demo shell]", eff.Presets)
+			}
+			if !reflect.DeepEqual(eff.RegisteredModules, []string{"demo/math", "shell/exec"}) {
+				t.Fatalf("baseline modules = %v, want [demo/math shell/exec]", eff.RegisteredModules)
+			}
+			continue
+		}
+		if !reflect.DeepEqual(eff.Presets, baseline.Presets) {
+			t.Errorf("mode %s presets = %v, want %v", eff.Mode, eff.Presets, baseline.Presets)
+		}
+		if !reflect.DeepEqual(eff.PresetDetails, baseline.PresetDetails) {
+			t.Errorf("mode %s preset_details = %+v, want %+v", eff.Mode, eff.PresetDetails, baseline.PresetDetails)
+		}
+		if !reflect.DeepEqual(eff.RegisteredModules, baseline.RegisteredModules) {
+			t.Errorf("mode %s registered_modules = %v, want %v", eff.Mode, eff.RegisteredModules, baseline.RegisteredModules)
+		}
+		if eff.Timeout != baseline.Timeout || eff.MaxResultBytes != baseline.MaxResultBytes || eff.MaxLogBytes != baseline.MaxLogBytes {
+			t.Errorf("mode %s limits mismatch: got (%s,%d,%d) want (%s,%d,%d)",
+				eff.Mode, eff.Timeout, eff.MaxResultBytes, eff.MaxLogBytes,
+				baseline.Timeout, baseline.MaxResultBytes, baseline.MaxLogBytes)
+		}
+	}
+}
+
+func TestRecursionGuardAndChildEnv(t *testing.T) {
+	// ChildEnv attaches DORO_NESTED=1 and increments depth without mutating base.
+	base := []string{"PATH=/usr/bin", "FOO=bar"}
+	child1 := ChildEnv(base)
+	if len(base) != 2 {
+		t.Fatalf("ChildEnv mutated base slice")
+	}
+	st1 := DetectNesting(func(k string) string {
+		for _, e := range child1 {
+			ek, ev, ok := strings.Cut(e, "=")
+			if ok && strings.EqualFold(ek, k) {
+				return ev
+			}
+		}
+		return ""
+	})
+	if !st1.Nested || st1.Depth != 1 {
+		t.Fatalf("child1 nesting = %+v, want {Nested:true Depth:1}", st1)
+	}
+
+	child2 := ChildEnv(child1)
+	st2 := DetectNesting(func(k string) string {
+		for _, e := range child2 {
+			ek, ev, ok := strings.Cut(e, "=")
+			if ok && strings.EqualFold(ek, k) {
+				return ev
+			}
+		}
+		return ""
+	})
+	if !st2.Nested || st2.Depth != 2 {
+		t.Fatalf("child2 nesting = %+v, want {Nested:true Depth:2}", st2)
+	}
+
+	// Nested Agent (both interactive doro and doro -p) is refused by default.
+	nestedEnv := mapEnv(map[string]string{
+		EnvNested:      "1",
+		"DORO_API_KEY": "sk-test-123",
+	})
+	for _, args := range [][]string{
+		{"--trust-mode"},
+		{"-p", "recursive call", "--trust-mode"},
+	} {
+		app, _, stderr := newTestApp("", nestedEnv)
+		called := false
+		app.AgentHandler = func(ctx context.Context, inv AgentInvocation) int {
+			called = true
+			return 0
+		}
+		if code := app.Run(args); code != 2 {
+			t.Fatalf("nested args %v exit = %d, want 2 (stderr=%q)", args, code, stderr.String())
+		}
+		if called {
+			t.Fatalf("AgentHandler must not run when nested without --allow-nested")
+		}
+		if !strings.Contains(stderr.String(), "--allow-nested") || !strings.Contains(stderr.String(), EnvNested) {
+			t.Fatalf("nested refusal should mention %s and --allow-nested, got: %q", EnvNested, stderr.String())
+		}
+	}
+
+	// Explicit --allow-nested permits startup.
+	app, _, stderr := newTestApp("", nestedEnv)
+	called := false
+	app.AgentHandler = func(ctx context.Context, inv AgentInvocation) int {
+		called = true
+		return 0
+	}
+	if code := app.Run([]string{"-p", "allowed", "--trust-mode", "--allow-nested"}); code != 0 || !called {
+		t.Fatalf("nested with --allow-nested failed: code=%d called=%v stderr=%q", code, called, stderr.String())
+	}
+
+	// Non-agent modes (run, repl) are NOT blocked by DORO_NESTED=1.
+	scriptPath := filepath.Join(t.TempDir(), "nested_ok.js")
+	if err := os.WriteFile(scriptPath, []byte("1 + 2"), 0o600); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+	app, stdout, stderr := newTestApp("", nestedEnv)
+	if code := app.Run([]string{"run", scriptPath}); code != 0 || strings.TrimSpace(stdout.String()) != "3" {
+		t.Fatalf("doro run should be allowed when DORO_NESTED=1: code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestPresetApplyRunsOnceAndComposesWithModulesDir(t *testing.T) {
+	modsDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(modsDir, "helper"), 0o755); err != nil {
+		t.Fatalf("mkdir helper: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(modsDir, "helper", "index.js"), []byte(`exports.addOne = (x) => x + 1;`), 0o600); err != nil {
+		t.Fatalf("write helper: %v", err)
+	}
+
+	scriptPath := filepath.Join(t.TempDir(), "compose.js")
+	if err := os.WriteFile(scriptPath, []byte(`
+		const h = require("helper");
+		const m = require("demo/math");
+		h.addOne(m.double(20))
+	`), 0o600); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+
+	applyCount := 0
+	app, stdout, stderr := newTestApp("", emptyEnv)
+	if err := app.Presets.Register(preset.FuncPreset{
+		PresetName:        "demo",
+		PresetDescription: "counted preset",
+		ApplyFunc: func(ctx context.Context, opts preset.ApplyOptions, mreg *mode.StaticRegistry) error {
+			applyCount++
+			return mreg.RegisterNative("demo/math", map[string]any{
+				"double": mode.NewSyncFunc("double", func(ctx context.Context, args []any) (any, error) {
+					return args[0].(int64) * 2, nil
+				}),
+			})
+		},
+	}); err != nil {
+		t.Fatalf("register demo: %v", err)
+	}
+
+	if code := app.Run([]string{"run", "--preset", "demo", "--modules-dir", modsDir, scriptPath}); code != 0 {
+		t.Fatalf("run with preset + modules-dir failed: code=%d stderr=%q", code, stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != "41" {
+		t.Fatalf("stdout = %q, want 41", stdout.String())
+	}
+	if applyCount != 1 {
+		t.Fatalf("preset Apply ran %d times, want 1", applyCount)
+	}
+}

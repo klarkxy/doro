@@ -1,0 +1,336 @@
+// Package preset manages named module presets that register controlled
+// capabilities into a doro mode module registry.
+//
+// All CLI modes default to zero presets and zero modules; capabilities are
+// enabled only when the caller explicitly selects one or more presets.
+package preset
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+
+	"github.com/klarkxy/doro/mode"
+)
+
+var (
+	// ErrInvalidPresetName indicates a malformed or empty preset name.
+	ErrInvalidPresetName = errors.New("invalid preset name")
+
+	// ErrDuplicatePreset indicates a preset with the same name is already registered.
+	ErrDuplicatePreset = errors.New("preset already registered")
+
+	// ErrUnknownPreset indicates a requested preset name is not registered.
+	ErrUnknownPreset = errors.New("unknown preset")
+
+	// ErrPresetRequiresTrustMode indicates a preset cannot be applied without --trust-mode.
+	ErrPresetRequiresTrustMode = errors.New("preset requires --trust-mode")
+)
+
+// Info describes a registered preset's static metadata.
+type Info struct {
+	Name              string `json:"name"`
+	Description       string `json:"description"`
+	RequiresTrustMode bool   `json:"requires_trust_mode"`
+}
+
+// ApplyOptions supplies host context when applying presets to a module registry.
+type ApplyOptions struct {
+	// WorkDir is the effective working directory for presets that access local files or commands.
+	WorkDir string
+
+	// TrustMode reports whether --trust-mode was explicitly enabled by the user.
+	TrustMode bool
+
+	// ChildEnv returns a subprocess environment with recursion-guard markers attached.
+	// Presets that spawn child processes (such as coding exec tools) should apply this.
+	ChildEnv func(base []string) []string
+
+	onClose func(func() error)
+}
+
+// RegisterCleanup registers a cleanup callback to be invoked when BuildResult.Close is called.
+// Cleanups run in reverse registration order (LIFO).
+func (o *ApplyOptions) RegisterCleanup(fn func() error) {
+	if o == nil || fn == nil || o.onClose == nil {
+		return
+	}
+	o.onClose(fn)
+}
+
+// Preset registers a cohesive set of host modules into a controlled mode.StaticRegistry.
+type Preset interface {
+	Name() string
+	Description() string
+	RequiresTrustMode() bool
+	Apply(ctx context.Context, opts ApplyOptions, reg *mode.StaticRegistry) error
+}
+
+// FuncPreset is a convenience Preset implementation backed by a function.
+type FuncPreset struct {
+	PresetName        string
+	PresetDescription string
+	NeedsTrustMode    bool
+	ApplyFunc         func(ctx context.Context, opts ApplyOptions, reg *mode.StaticRegistry) error
+}
+
+// Name returns the preset name.
+func (f FuncPreset) Name() string { return f.PresetName }
+
+// Description returns the preset description.
+func (f FuncPreset) Description() string { return f.PresetDescription }
+
+// RequiresTrustMode reports whether this preset requires --trust-mode.
+func (f FuncPreset) RequiresTrustMode() bool { return f.NeedsTrustMode }
+
+// Apply invokes ApplyFunc if non-nil.
+func (f FuncPreset) Apply(ctx context.Context, opts ApplyOptions, reg *mode.StaticRegistry) error {
+	if f.ApplyFunc == nil {
+		return nil
+	}
+	return f.ApplyFunc(ctx, opts, reg)
+}
+
+// BuildResult holds the effective module registry and metadata produced by Registry.Build.
+type BuildResult struct {
+	// Registry is nil when neither presets nor a SourceLoader were configured (zero modules).
+	Registry *mode.StaticRegistry
+	Presets  []Info
+	Modules  []string
+
+	closeOnce sync.Once
+	cleanups  []func() error
+}
+
+// Close releases any resources registered by applied presets in reverse order.
+// It is safe to call repeatedly or on a nil BuildResult.
+func (r *BuildResult) Close() error {
+	if r == nil {
+		return nil
+	}
+	var errs []error
+	r.closeOnce.Do(func() {
+		for i := len(r.cleanups) - 1; i >= 0; i-- {
+			if err := r.cleanups[i](); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	})
+	return errors.Join(errs...)
+}
+
+// Registry stores named presets and builds unified mode module registries from them.
+type Registry struct {
+	mu      sync.RWMutex
+	presets map[string]Preset
+}
+
+// NewRegistry creates an empty preset Registry (zero built-in presets).
+func NewRegistry() *Registry {
+	return &Registry{
+		presets: make(map[string]Preset),
+	}
+}
+
+// DefaultRegistry returns a new Registry containing the default CLI presets.
+// In v0.1 CLI skeleton (#47), no presets are registered by default so all modes
+// start with zero modules; later milestones (e.g. #52 coding) register presets here.
+func DefaultRegistry() *Registry {
+	return NewRegistry()
+}
+
+// Register adds a preset to the registry.
+func (r *Registry) Register(p Preset) error {
+	if r == nil {
+		return errors.New("preset registry is nil")
+	}
+	if p == nil {
+		return fmt.Errorf("%w: preset is nil", ErrInvalidPresetName)
+	}
+	name := strings.TrimSpace(p.Name())
+	if !isValidPresetName(name) {
+		return fmt.Errorf("%w: %q (must start with a-z/0-9 and contain only a-z, 0-9, '-', '_')", ErrInvalidPresetName, name)
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, exists := r.presets[name]; exists {
+		return fmt.Errorf("%w: %q", ErrDuplicatePreset, name)
+	}
+	r.presets[name] = p
+	return nil
+}
+
+// Get looks up a preset by name.
+func (r *Registry) Get(name string) (Preset, bool) {
+	if r == nil {
+		return nil, false
+	}
+	r.mu.RLock()
+	p, ok := r.presets[strings.TrimSpace(name)]
+	r.mu.RUnlock()
+	return p, ok
+}
+
+// Names returns all registered preset names in sorted order.
+func (r *Registry) Names() []string {
+	if r == nil {
+		return []string{}
+	}
+	r.mu.RLock()
+	names := make([]string, 0, len(r.presets))
+	for name := range r.presets {
+		names = append(names, name)
+	}
+	r.mu.RUnlock()
+	slices.Sort(names)
+	return names
+}
+
+// List returns static metadata for all registered presets in sorted order.
+func (r *Registry) List() []Info {
+	if r == nil {
+		return []Info{}
+	}
+	r.mu.RLock()
+	names := make([]string, 0, len(r.presets))
+	for name := range r.presets {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	out := make([]Info, 0, len(names))
+	for _, name := range names {
+		p := r.presets[name]
+		out = append(out, Info{
+			Name:              name,
+			Description:       p.Description(),
+			RequiresTrustMode: p.RequiresTrustMode(),
+		})
+	}
+	r.mu.RUnlock()
+	return out
+}
+
+// Resolve validates and deduplicates requested preset names while preserving order.
+// An empty slice resolves to zero presets. Unknown names fail immediately and list
+// all currently known presets.
+func (r *Registry) Resolve(names []string) ([]Preset, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+
+	known := r.Names()
+	resolved := make([]Preset, 0, len(names))
+	seen := make(map[string]bool, len(names))
+
+	for _, raw := range names {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			return nil, fmt.Errorf("%w: empty preset name", ErrInvalidPresetName)
+		}
+		if seen[name] {
+			continue
+		}
+		p, ok := r.Get(name)
+		if !ok {
+			if len(known) == 0 {
+				return nil, fmt.Errorf("%w %q (no presets are currently registered)", ErrUnknownPreset, name)
+			}
+			return nil, fmt.Errorf("%w %q (known presets: %s)", ErrUnknownPreset, name, strings.Join(known, ", "))
+		}
+		seen[name] = true
+		resolved = append(resolved, p)
+	}
+	return resolved, nil
+}
+
+// Build resolves the requested presets, enforces preset trust-mode requirements,
+// and applies them onto a unified mode.StaticRegistry (optionally backed by sourceLoader).
+//
+// When no presets are requested and sourceLoader is nil, Build returns a BuildResult
+// with Registry == nil (zero modules).
+func (r *Registry) Build(ctx context.Context, names []string, opts ApplyOptions, sourceLoader mode.SourceLoader) (*BuildResult, error) {
+	resolved, err := r.Resolve(names)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, p := range resolved {
+		if p.RequiresTrustMode() && !opts.TrustMode {
+			return nil, fmt.Errorf("%w: preset %q requires --trust-mode because it exposes host capabilities without isolation or approval", ErrPresetRequiresTrustMode, p.Name())
+		}
+	}
+
+	infos := make([]Info, 0, len(resolved))
+	for _, p := range resolved {
+		infos = append(infos, Info{
+			Name:              strings.TrimSpace(p.Name()),
+			Description:       p.Description(),
+			RequiresTrustMode: p.RequiresTrustMode(),
+		})
+	}
+
+	if len(resolved) == 0 && sourceLoader == nil {
+		return &BuildResult{
+			Registry: nil,
+			Presets:  infos,
+			Modules:  []string{},
+		}, nil
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	reg := mode.NewStaticRegistry(sourceLoader)
+	var cleanups []func() error
+	applyOpts := opts
+	applyOpts.onClose = func(fn func() error) {
+		cleanups = append(cleanups, fn)
+	}
+
+	res := &BuildResult{
+		Registry: reg,
+		Presets:  infos,
+	}
+
+	for _, p := range resolved {
+		if err := p.Apply(ctx, applyOpts, reg); err != nil {
+			res.cleanups = cleanups
+			_ = res.Close()
+			return nil, fmt.Errorf("apply preset %q: %w", p.Name(), err)
+		}
+	}
+
+	res.cleanups = cleanups
+	mods := reg.ListNative()
+	if mods == nil {
+		mods = []string{}
+	}
+	res.Modules = mods
+	return res, nil
+}
+
+func isValidPresetName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isLower && !isDigit {
+				return false
+			}
+			continue
+		}
+		if !isLower && !isDigit && c != '-' && c != '_' {
+			return false
+		}
+	}
+	return true
+}

@@ -1,0 +1,248 @@
+package llm
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const maxErrorBodyBytes = 64 << 10 // 64 KiB cap for HTTP error diagnostics
+
+// ClientOption configures optional HTTP behavior for NewClient.
+type ClientOption func(*clientOptions)
+
+type clientOptions struct {
+	httpClient *http.Client
+}
+
+// WithHTTPClient overrides the underlying *http.Client used for API requests.
+func WithHTTPClient(hc *http.Client) ClientOption {
+	return func(o *clientOptions) {
+		o.httpClient = hc
+	}
+}
+
+// NewClient constructs a streaming Client for the configured model provider.
+// It validates cfg up front and resolves ProtocolAuto to either
+// ProtocolAnthropic or ProtocolOpenAI.
+func NewClient(cfg Config, opts ...ClientOption) (Client, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	var co clientOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&co)
+		}
+	}
+
+	hc := co.httpClient
+	if hc == nil {
+		timeout := cfg.Timeout
+		if timeout == 0 {
+			timeout = DefaultTimeout
+		}
+		hc = &http.Client{
+			Timeout: timeout,
+		}
+	}
+
+	proto := cfg.ResolvedProtocol()
+	switch proto {
+	case ProtocolAnthropic:
+		return &anthropicClient{
+			cfg:        cfg,
+			httpClient: hc,
+		}, nil
+	case ProtocolOpenAI:
+		return &openAIClient{
+			cfg:        cfg,
+			httpClient: hc,
+		}, nil
+	default:
+		return nil, &ConfigError{
+			Field:   "protocol",
+			Message: fmt.Sprintf("unsupported resolved protocol %q", proto),
+		}
+	}
+}
+
+func resolveEndpointURL(baseURL string, exactSuffixes []string, v1Suffix, defaultSuffix string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return "", err
+	}
+	trimmedPath := strings.TrimRight(u.Path, "/")
+	lowerPath := strings.ToLower(trimmedPath)
+	for _, s := range exactSuffixes {
+		if strings.HasSuffix(lowerPath, s) {
+			u.Path = trimmedPath
+			return u.String(), nil
+		}
+	}
+	if strings.HasSuffix(lowerPath, "/v1") {
+		u.Path = trimmedPath + v1Suffix
+	} else {
+		u.Path = trimmedPath + defaultSuffix
+	}
+	return u.String(), nil
+}
+
+func classifyTransportError(ctx context.Context, proto Protocol, err error, secret string) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return &APIError{
+			Kind:     ErrKindCanceled,
+			Protocol: proto,
+			Message:  "request canceled",
+			Err:      ctxErr,
+		}
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return &APIError{
+			Kind:     ErrKindCanceled,
+			Protocol: proto,
+			Message:  "request canceled",
+			Err:      err,
+		}
+	}
+	return &APIError{
+		Kind:     ErrKindNetwork,
+		Protocol: proto,
+		Message:  RedactSecrets(err.Error(), secret),
+	}
+}
+
+func classifyStreamReadError(ctx context.Context, proto Protocol, err error, secret string) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return &APIError{
+			Kind:     ErrKindCanceled,
+			Protocol: proto,
+			Message:  "stream canceled",
+			Err:      ctxErr,
+		}
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return &APIError{
+			Kind:     ErrKindCanceled,
+			Protocol: proto,
+			Message:  "stream canceled",
+			Err:      err,
+		}
+	}
+	return &APIError{
+		Kind:     ErrKindStream,
+		Protocol: proto,
+		Message:  RedactSecrets(err.Error(), secret),
+	}
+}
+
+type providerErrorEnvelope struct {
+	Type  string `json:"type"`
+	Error struct {
+		Type    string `json:"type"`
+		Code    any    `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+	Message string `json:"message"`
+}
+
+func classifyHTTPError(proto Protocol, resp *http.Response, secret string) error {
+	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+	requestID := firstNonEmpty(
+		resp.Header.Get("request-id"),
+		resp.Header.Get("x-request-id"),
+		resp.Header.Get("anthropic-request-id"),
+	)
+	retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+
+	kind := kindFromStatus(resp.StatusCode)
+	var code, msg string
+
+	var env providerErrorEnvelope
+	if len(bodyBytes) > 0 && json.Unmarshal(bodyBytes, &env) == nil {
+		code = firstNonEmpty(env.Error.Type, stringifyAny(env.Error.Code))
+		msg = firstNonEmpty(env.Error.Message, env.Message)
+	}
+	if msg == "" {
+		raw := strings.TrimSpace(string(bodyBytes))
+		if raw != "" {
+			if len(raw) > 512 {
+				raw = raw[:512] + "..."
+			}
+			msg = raw
+		} else {
+			msg = http.StatusText(resp.StatusCode)
+		}
+	}
+
+	return &APIError{
+		Kind:       kind,
+		Protocol:   proto,
+		StatusCode: resp.StatusCode,
+		Code:       RedactSecrets(code, secret),
+		Message:    RedactSecrets(msg, secret),
+		RequestID:  RedactSecrets(requestID, secret),
+		RetryAfter: retryAfter,
+	}
+}
+
+func kindFromStatus(status int) ErrorKind {
+	switch {
+	case status == http.StatusUnauthorized || status == http.StatusForbidden:
+		return ErrKindAuth
+	case status == http.StatusTooManyRequests:
+		return ErrKindRateLimit
+	case status >= 400 && status < 500:
+		return ErrKindBadRequest
+	case status >= 500:
+		return ErrKindServer
+	default:
+		return ErrKindNetwork
+	}
+}
+
+func parseRetryAfter(val string) time.Duration {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(val); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(val); err == nil {
+		if d := time.Until(t); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func stringifyAny(v any) string {
+	if v == nil {
+		return ""
+	}
+	switch x := v.(type) {
+	case string:
+		return x
+	case float64:
+		return strconv.FormatInt(int64(x), 10)
+	default:
+		return fmt.Sprint(x)
+	}
+}

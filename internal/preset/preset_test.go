@@ -10,15 +10,17 @@ import (
 	"github.com/klarkxy/doro/mode"
 )
 
-func TestDefaultRegistryIsEmptyAndZeroModules(t *testing.T) {
+func TestDefaultRegistryRegistersCodingButDefaultsToZeroActiveModules(t *testing.T) {
 	reg := DefaultRegistry()
-	if names := reg.Names(); len(names) != 0 {
-		t.Fatalf("DefaultRegistry().Names() = %v, want empty", names)
+	if names := reg.Names(); !reflect.DeepEqual(names, []string{CodingPresetName}) {
+		t.Fatalf("DefaultRegistry().Names() = %v, want [%s]", names, CodingPresetName)
 	}
-	if list := reg.List(); len(list) != 0 {
-		t.Fatalf("DefaultRegistry().List() = %v, want empty", list)
+	list := reg.List()
+	if len(list) != 1 || list[0].Name != CodingPresetName || !list[0].RequiresTrustMode {
+		t.Fatalf("DefaultRegistry().List() = %+v, want coding with RequiresTrustMode=true", list)
 	}
 
+	// Omitting presets MUST still build zero modules across all modes.
 	res, err := reg.Build(context.Background(), nil, ApplyOptions{}, nil)
 	if err != nil {
 		t.Fatalf("Build(nil) error: %v", err)

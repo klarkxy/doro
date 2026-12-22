@@ -135,13 +135,6 @@ func NewRegistry() *Registry {
 	}
 }
 
-// DefaultRegistry returns a new Registry containing the default CLI presets.
-// In v0.1 CLI skeleton (#47), no presets are registered by default so all modes
-// start with zero modules; later milestones (e.g. #52 coding) register presets here.
-func DefaultRegistry() *Registry {
-	return NewRegistry()
-}
-
 // Register adds a preset to the registry.
 func (r *Registry) Register(p Preset) error {
 	if r == nil {

@@ -3,10 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"runtime"
+	"syscall"
 	"time"
 
 	"github.com/klarkxy/doro/internal/mcpserver"
@@ -38,12 +41,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 
 	case "mcp":
-		srv := mcpserver.New(mcpserver.Config{})
-		if err := srv.Serve(context.Background()); err != nil {
-			fmt.Fprintf(stderr, "mcp: %v\n", err)
-			return 1
-		}
-		return 0
+		return runMCP(args[1:], stderr)
 
 	case "help", "-h", "--help":
 		printUsage(stdout)
@@ -60,9 +58,76 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "doro - session-resident JavaScript Code Mode host (doro mode)")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Usage:")
-	fmt.Fprintln(w, "  doro smoke     Run the offline two-turn README example")
-	fmt.Fprintln(w, "  doro version   Print version and build metadata")
-	fmt.Fprintln(w, "  doro mcp       Start the MCP stdio server (planned for #43)")
+	fmt.Fprintln(w, "  doro mcp --trust-mode [flags]   Start the MCP stdio server exposing run_code")
+	fmt.Fprintln(w, "  doro smoke                      Run the offline two-turn README example")
+	fmt.Fprintln(w, "  doro version                    Print version and build metadata")
+}
+
+func runMCP(args []string, stderr io.Writer) int {
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	trustMode := fs.Bool("trust-mode", false, "explicitly enable trusted in-process JS execution (required)")
+	modulesDir := fs.String("modules-dir", "", "optional local directory mounted as read-only virtual CommonJS modules")
+	maxSessions := fs.Int("max-sessions", mcpserver.DefaultMaxSessions, "maximum number of concurrent named sessions")
+	timeout := fs.Duration("timeout", mode.DefaultTimeout, "per-call JavaScript execution timeout")
+	maxResultBytes := fs.Int("max-result-bytes", mode.DefaultMaxResultBytes, "maximum serialized result/preview size in bytes")
+	maxLogBytes := fs.Int("max-log-bytes", mode.DefaultMaxLogBytes, "maximum foreground and background log buffer size in bytes")
+
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "mcp: unexpected positional arguments: %v\n", fs.Args())
+		return 2
+	}
+
+	if !*trustMode {
+		fmt.Fprintf(stderr, "mcp: %v\n", mcpserver.ErrTrustModeRequired)
+		return 2
+	}
+	if *maxSessions <= 0 {
+		fmt.Fprintf(stderr, "mcp: --max-sessions must be > 0 (got %d)\n", *maxSessions)
+		return 2
+	}
+	if *timeout <= 0 {
+		fmt.Fprintf(stderr, "mcp: --timeout must be > 0 (got %s)\n", *timeout)
+		return 2
+	}
+	if *maxResultBytes <= 0 {
+		fmt.Fprintf(stderr, "mcp: --max-result-bytes must be > 0 (got %d)\n", *maxResultBytes)
+		return 2
+	}
+	if *maxLogBytes <= 0 {
+		fmt.Fprintf(stderr, "mcp: --max-log-bytes must be > 0 (got %d)\n", *maxLogBytes)
+		return 2
+	}
+
+	srv, err := mcpserver.New(mcpserver.Config{
+		Version:        version,
+		TrustMode:      *trustMode,
+		ModulesDir:     *modulesDir,
+		MaxSessions:    *maxSessions,
+		Timeout:        *timeout,
+		MaxResultBytes: *maxResultBytes,
+		MaxLogBytes:    *maxLogBytes,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp: %v\n", err)
+		return 1
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := srv.Serve(ctx); err != nil && ctx.Err() == nil {
+		fmt.Fprintf(stderr, "mcp: %v\n", err)
+		return 1
+	}
+	return 0
 }
 
 func runSmoke(stdout io.Writer) error {

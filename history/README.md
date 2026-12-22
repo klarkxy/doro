@@ -47,3 +47,16 @@
 ## 后续讨论原文
 
 - [2026-12-22　jsmode 规划与 v0.1 收缩](2026-12-22-jsmode-planning.md)　艾薇娜 × Claude Opus 5.5。上文“会后补录 · 2026-12-22 晚”各项决定的原文，另含许可证、合并流程和预研代码复用的取舍。
+- [2026-12-22　jsmode 命令行与最小 Agent](2026-12-22-jsmode-cli-agent.md)　艾薇娜 × Claude Opus 5.5。决定把原计划放在 Dorothy 的最小 harness 移到本仓库，结论见下文“会后补录 · 2026-12-22 深夜”。
+
+## 会后补录 · 2026-12-22 深夜
+
+以下决定来自上面这场讨论。
+
+**最小 Agent 移入本仓库，命令就叫 jsmode。** Dorothy 原计划自建的 Doro CLI（[dorothy#121](https://github.com/klarkxy/dorothy/issues/121)）改由本仓库提供。只给模型一个执行代码的工具，人格、记忆、Life Loop 等留在 Dorothy。设计见 [CLI.md](../CLI.md)，任务见 [#46](https://github.com/klarkxy/jsmode/issues/46)。
+
+**一个命令，几条边界。** `cmd/jsmode` 是独立 module，版本与运行时各自独立；`mcp` 不碰模型配置；所有模式默认零模块；审批前 Agent 与 `mcp` 须显式开启信任模式；防止递归拉起自身。原 `jsmode serve` 改称 `jsmode mcp`。
+
+**版本顺序。** 第一版是行模式（含 `-p`/`--json`、`run`、`repl`），第二版是 ACP（等审批），第三版是 TUI，GUI 以后再说。事件从第一版起按 ACP 的形状定义，各界面只消费事件流。
+
+**中断语义。** Ctrl+C 在模型输出时取消本轮；在 JS 执行中等同超时，销毁窗口。API 草案相应改为“没有保留窗口的中断操作”。

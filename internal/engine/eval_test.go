@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dop251/goja"
 	"github.com/klarkxy/jsmode/internal/modules"
 )
 
@@ -566,5 +567,55 @@ func TestRuntime_OnConsoleSkipsInternalBuffer(t *testing.T) {
 	}
 	if len(r.Logs()) != 0 {
 		t.Fatalf("expected internal Runtime.logs buffer to remain empty when OnConsole is set, got %+v", r.Logs())
+	}
+}
+
+func TestRuntime_ThrowingGetterOnReturnedObject(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	defer r.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	// 1. Async fulfilled return value with a throwing own enumerable getter (onFulfilled -> buildResult).
+	_, err = r.Eval(ctx, `({ get x() { throw new Error("getter-boom") } })`, nil)
+	var ev *EvalError
+	if !errors.As(err, &ev) || ev.Kind != ErrKindRuntime || !strings.Contains(ev.Message, "getter-boom") {
+		t.Fatalf("throwing getter on returned object: got %v, want RuntimeError(getter-boom)", err)
+	}
+
+	// 2. Non-thenable fallback path with throwing then getter (safeGetProp catches panic, falls back cleanly).
+	_, err = r.Eval(ctx, `
+		const origThenDesc = Object.getOwnPropertyDescriptor(Promise.prototype, "then");
+		Object.defineProperty(Promise.prototype, "then", {
+			configurable: true,
+			get() { throw new Error("then-getter-boom") }
+		});
+		1 + 1
+	`, nil)
+	if err != nil {
+		if !errors.As(err, &ev) || ev.Kind != ErrKindRuntime {
+			t.Fatalf("throwing then getter: expected nil or RuntimeError, got %v", err)
+		}
+	}
+
+	// 3. Direct buildResult on an object with a throwing getter (exercises non-thenable export panic recovery).
+	directErrCh := make(chan error, 1)
+	r.loop.RunOnLoop(func(vm *goja.Runtime) {
+		_, _ = vm.RunString(`Object.defineProperty(Promise.prototype, "then", origThenDesc);`)
+		objVal, _ := vm.RunString(`({ get boom() { throw new Error("direct-export-boom") } })`)
+		_, bErr := r.buildResult("direct.js", objVal)
+		directErrCh <- bErr
+	})
+	directErr := <-directErrCh
+	if !errors.As(directErr, &ev) || ev.Kind != ErrKindRuntime || !strings.Contains(ev.Message, "direct-export-boom") {
+		t.Fatalf("direct buildResult throwing getter: got %v, want RuntimeError(direct-export-boom)", directErr)
+	}
+
+	if got := mustEval(t, r, `20 + 22`, nil).Value; got != int64(42) {
+		t.Fatalf("runtime unhealthy after throwing getter tests: got %#v", got)
 	}
 }

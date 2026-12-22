@@ -343,24 +343,33 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 			return
 		}
 
+		sendResult := func(v goja.Value) {
+			res, bErr := r.buildResult(filename, v)
+			if bErr != nil {
+				sendOutcome(outcome{err: bErr})
+				return
+			}
+			sendOutcome(outcome{res: res})
+		}
+
 		if retVal == nil || goja.IsUndefined(retVal) || goja.IsNull(retVal) {
-			sendOutcome(outcome{res: r.buildResult(retVal)})
+			sendResult(retVal)
 			return
 		}
 		pObj := retVal.ToObject(vm)
 		thenVal, ok := safeGetProp(pObj, "then")
 		if !ok {
-			sendOutcome(outcome{res: r.buildResult(retVal)})
+			sendResult(retVal)
 			return
 		}
 		thenFn, ok := goja.AssertFunction(thenVal)
 		if !ok {
-			sendOutcome(outcome{res: r.buildResult(retVal)})
+			sendResult(retVal)
 			return
 		}
 
 		onFulfilled := vm.ToValue(func(call goja.FunctionCall) goja.Value {
-			sendOutcome(outcome{res: r.buildResult(call.Argument(0))})
+			sendResult(call.Argument(0))
 			return goja.Undefined()
 		})
 		onRejected := vm.ToValue(func(call goja.FunctionCall) goja.Value {
@@ -439,23 +448,37 @@ func (r *Runtime) clearInterruptSync() {
 	}
 }
 
-func (r *Runtime) buildResult(v goja.Value) ExecResult {
+func (r *Runtime) buildResult(filename string, v goja.Value) (res ExecResult, err error) {
 	if v == nil {
-		return ExecResult{HasResult: false}
+		return ExecResult{HasResult: false}, nil
 	}
 	if r.noResSym != nil && v.SameAs(r.noResSym) {
-		return ExecResult{HasResult: false}
+		return ExecResult{HasResult: false}, nil
 	}
 	if goja.IsUndefined(v) {
-		return ExecResult{HasResult: true, IsUndef: true, Value: nil}
+		return ExecResult{HasResult: true, IsUndef: true, Value: nil}, nil
 	}
 	if goja.IsNull(v) {
-		return ExecResult{HasResult: true, IsNull: true, Value: nil}
+		return ExecResult{HasResult: true, IsNull: true, Value: nil}, nil
 	}
+	defer func() {
+		if rec := recover(); rec != nil {
+			res = ExecResult{}
+			if recErr, ok := rec.(error); ok {
+				err = r.mapRuntimeError(filename, recErr)
+				return
+			}
+			err = &EvalError{
+				Kind:     ErrKindRuntime,
+				Message:  fmt.Sprint(rec),
+				Filename: filename,
+			}
+		}
+	}()
 	return ExecResult{
 		HasResult: true,
 		Value:     v.Export(),
-	}
+	}, nil
 }
 
 func (r *Runtime) mapRuntimeError(defaultFile string, err error) *EvalError {

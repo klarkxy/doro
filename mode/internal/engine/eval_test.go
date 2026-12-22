@@ -147,7 +147,9 @@ func TestRuntime_SingleTurnRulesAndZeroSideEffects(t *testing.T) {
 	var sideEffects atomic.Int32
 	reg := modules.NewStaticRegistry(nil)
 	_ = reg.RegisterNative("side", map[string]any{
-		"ping": func() int32 { return sideEffects.Add(1) },
+		"ping": NewSyncFunc("side.ping", func(context.Context, []any) (any, error) {
+			return sideEffects.Add(1), nil
+		}),
 	})
 
 	r, err := NewRuntime(RuntimeOptions{Modules: reg})
@@ -202,11 +204,13 @@ func TestRuntime_PerTurnInputsAndResultSemantics(t *testing.T) {
 	var calls atomic.Int32
 	reg := modules.NewStaticRegistry(nil)
 	_ = reg.RegisterNative("counter", map[string]any{
-		"ok": func() int32 { return calls.Add(1) },
-		"fail": func() (int32, error) {
+		"ok": NewSyncFunc("counter.ok", func(context.Context, []any) (any, error) {
+			return calls.Add(1), nil
+		}),
+		"fail": NewSyncFunc("counter.fail", func(context.Context, []any) (any, error) {
 			calls.Add(1)
 			return 0, errors.New("intentional fail")
-		},
+		}),
 	})
 
 	r, err := NewRuntime(RuntimeOptions{Modules: reg})

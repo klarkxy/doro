@@ -14,12 +14,12 @@ import (
 func TestMode_TwoTurnAndBoundary(t *testing.T) {
 	reg := mode.NewStaticRegistry(nil)
 	if err := reg.RegisterNative("tests", map[string]any{
-		"rows": func() []map[string]any {
+		"rows": mode.NewSyncFunc("tests.rows", func(context.Context, []any) (any, error) {
 			return []map[string]any{
 				{"name": "parser", "ok": false},
 				{"name": "queue", "ok": true},
-			}
-		},
+			}, nil
+		}),
 	}); err != nil {
 		t.Fatalf("RegisterNative: %v", err)
 	}

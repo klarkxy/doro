@@ -29,6 +29,11 @@ type RuntimeOptions struct {
 	// When nil, require(name) rejects all module requests without touching the OS filesystem.
 	Modules modules.Registry
 
+	// InputLimits bounds nesting depth and estimated byte size for turn inputs,
+	// native module exports, host function arguments, and host function return values.
+	// Zero values use DefaultMaxInputDepth (32) and DefaultMaxInputBytes (1 MiB).
+	InputLimits InputLimits
+
 	// OnConsole receives console.log/info/warn/error/debug entries.
 	// When set, Runtime does not retain entries in its internal Logs() buffer.
 	OnConsole func(entry ConsoleEntry)
@@ -42,10 +47,11 @@ type RuntimeOptions struct {
 
 // Runtime hosts a single JS execution environment backed by a dedicated EventLoop.
 type Runtime struct {
-	loop     *EventLoop
-	defFn    goja.Value
-	varFn    goja.Value
-	noResSym goja.Value
+	loop        *EventLoop
+	defFn       goja.Value
+	varFn       goja.Value
+	noResSym    goja.Value
+	objectProto *goja.Object
 
 	turnSeq   atomic.Int64
 	turnLines sync.Map // filename -> userLineCount (int)
@@ -57,6 +63,12 @@ type Runtime struct {
 	onConsole            func(ConsoleEntry)
 	onTimerError         func(*EvalError)
 	onUnhandledRejection func(PromiseRejectionEvent)
+
+	inputLimits InputLimits
+	baseCtx     context.Context
+	baseCancel  context.CancelFunc
+	ctxMu       sync.RWMutex
+	activeCtx   context.Context
 
 	logMu  sync.Mutex
 	logs   []ConsoleEntry
@@ -115,11 +127,15 @@ const slotBootstrapJS = `(function() {
 
 // NewRuntime creates and initializes a new JS Runtime and its single-goroutine EventLoop.
 func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
+	baseCtx, baseCancel := context.WithCancel(context.Background())
 	r := &Runtime{
 		onConsole:            opts.OnConsole,
 		onTimerError:         opts.OnTimerError,
 		onUnhandledRejection: opts.OnUnhandledRejection,
 		rejectionTracker:     make(map[*goja.Promise]PromiseRejectionEvent),
+		inputLimits:          opts.InputLimits.normalize(),
+		baseCtx:              baseCtx,
+		baseCancel:           baseCancel,
 	}
 
 	r.loop = NewEventLoop(EventLoopConfig{
@@ -149,7 +165,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 			r.logMu.Unlock()
 		})
 
-		installControlledRequire(vm, opts.Modules)
+		r.installControlledRequire(vm, opts.Modules)
 
 		// Track per-promise unhandled rejections on the loop goroutine and flush
 		// any rejections still unhandled after the current job finishes.
@@ -168,6 +184,14 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 				Err:     r.mapRejectedReason("<promise>", reason),
 			}
 		})
+
+		if objCtor := vm.Get("Object"); objCtor != nil && !goja.IsUndefined(objCtor) && !goja.IsNull(objCtor) {
+			if pVal, ok := safeGetProp(objCtor.ToObject(vm), "prototype"); ok && pVal != nil {
+				if pObj, ok := pVal.(*goja.Object); ok {
+					r.objectProto = pObj
+				}
+			}
+		}
 
 		val, err := vm.RunString(slotBootstrapJS)
 		if err != nil {
@@ -208,32 +232,6 @@ func (r *Runtime) flushUnhandledRejections() {
 	r.pendingRejections = r.pendingRejections[:0]
 }
 
-// installControlledRequire installs a minimal controlled require(name) function
-// backed only by explicit native modules in reg. Full CommonJS loading lands in #19.
-func installControlledRequire(vm *goja.Runtime, reg modules.Registry) {
-	cache := make(map[string]goja.Value)
-	_ = vm.Set("require", func(call goja.FunctionCall) goja.Value {
-		if len(call.Arguments) == 0 || goja.IsUndefined(call.Argument(0)) || goja.IsNull(call.Argument(0)) {
-			panic(vm.NewTypeError("require() expects a module name string"))
-		}
-		name := call.Argument(0).String()
-		if cached, ok := cache[name]; ok {
-			return cached
-		}
-		if reg != nil {
-			if mod, ok := reg.LookupNative(name); ok {
-				expObj := vm.NewObject()
-				for k, v := range mod.Exports {
-					_ = expObj.Set(k, v)
-				}
-				cache[name] = expObj
-				return expObj
-			}
-		}
-		panic(vm.NewGoError(fmt.Errorf("cannot find module %q", name)))
-	})
-}
-
 // Loop returns the underlying EventLoop.
 func (r *Runtime) Loop() *EventLoop {
 	return r.loop
@@ -265,6 +263,11 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 		return ExecResult{}, ErrRuntimeClosed
 	}
 
+	preparedInputs, err := prepareInputs(inputs, r.inputLimits)
+	if err != nil {
+		return ExecResult{}, err
+	}
+
 	seq := r.turnSeq.Add(1)
 	filename := fmt.Sprintf("turn-%d.js", seq)
 	compiled, err := CompileTurn(filename, code)
@@ -284,6 +287,8 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 
 	r.loop.SetActiveScope(seq)
 	defer r.loop.SetActiveScope(0)
+	r.setActiveContext(ctx)
+	defer r.clearActiveContext()
 
 	type outcome struct {
 		res ExecResult
@@ -330,12 +335,7 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 			return
 		}
 
-		var jsInputs goja.Value
-		if inputs == nil {
-			jsInputs = vm.NewObject()
-		} else {
-			jsInputs = vm.ToValue(inputs)
-		}
+		jsInputs := r.materializeInputs(vm, preparedInputs)
 
 		retVal, err := fn(goja.Undefined(), jsInputs, r.defFn, r.varFn, r.noResSym)
 		if err != nil {
@@ -634,6 +634,9 @@ func (r *Runtime) parseJSStackString(stackStr string) []StackFrame {
 // It is safe to call repeatedly.
 func (r *Runtime) Close() {
 	r.closed.Store(true)
+	if r.baseCancel != nil {
+		r.baseCancel()
+	}
 	if r.loop != nil {
 		r.loop.Terminate()
 	}

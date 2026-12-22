@@ -32,6 +32,25 @@ failures.map(row => row.name)
 - 宿主按实际操作授权。下载包、读取文件和发送网络请求分别判断。脚本持有函数引用不会获得长期权限。
 - 文件系统、脚本保存位置、授权范围与模型调度由宿主决定。没有提供的能力会明确报错。
 
+## 构建与运行
+
+需要 Go >= 1.26，纯 Go（`CGO_ENABLED=0`），仓库包含两个 module：
+
+- 根目录 `github.com/klarkxy/doro`：`doro` CLI 与 MCP 入口（仅根模块依赖 `github.com/modelcontextprotocol/go-sdk`，MIT）
+- `mode/` `github.com/klarkxy/doro/mode`：运行时核心（仅直接依赖 `github.com/dop251/goja`，MIT；0.x 阶段不承诺 Go SDK 稳定性）
+
+~~~sh
+# 离线运行全部测试（双 module）
+go test -count=1 ./... && (cd mode && go test -count=1 ./...)
+
+# 构建并运行离线两轮样例
+CGO_ENABLED=0 go build -o doro .
+./doro smoke
+
+# 启动最小 MCP run_code 服务（stdio，须显式开启信任模式）
+./doro mcp --trust-mode --modules-dir ./modules
+~~~
+
 ## 查阅
 
 - [API 参考草案](API.md) 描述调用方式、结果和失败语义。

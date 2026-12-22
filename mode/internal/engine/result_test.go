@@ -111,6 +111,22 @@ func TestResult_JSONAndPreviewConversions(t *testing.T) {
 		t.Fatalf("oversized array preview exceeds limit: len=%d", len(s))
 	}
 
+	// Oversized Map and Set abort iteration early and truncate cleanly within MaxResultBytes.
+	resBigMap := mustEval(t, r, `const m = new Map(); for (let i = 0; i < 5000; i++) m.set("k" + i, i); m`, nil)
+	if !resBigMap.HasResult || !resBigMap.Preview || !resBigMap.Truncated {
+		t.Fatalf("oversized Map expected Preview=true Truncated=true, got %+v", resBigMap)
+	}
+	if s := fmt.Sprint(resBigMap.Value); len(s) > 256 || !utf8.ValidString(s) {
+		t.Fatalf("oversized Map preview invalid: len=%d", len(s))
+	}
+	resBigSet := mustEval(t, r, `const s = new Set(); for (let i = 0; i < 5000; i++) s.add(i); s`, nil)
+	if !resBigSet.HasResult || !resBigSet.Preview || !resBigSet.Truncated {
+		t.Fatalf("oversized Set expected Preview=true Truncated=true, got %+v", resBigSet)
+	}
+	if s := fmt.Sprint(resBigSet.Value); len(s) > 256 || !utf8.ValidString(s) {
+		t.Fatalf("oversized Set preview invalid: len=%d", len(s))
+	}
+
 	// Window remains completely healthy after all non-JSON and oversized conversions.
 	okRes := mustEval(t, r, `21 + 21`, nil)
 	if !okRes.HasResult || okRes.Preview || okRes.Truncated || okRes.Value != int64(42) {

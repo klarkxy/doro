@@ -2,6 +2,7 @@ package engine
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -10,6 +11,8 @@ import (
 
 	"github.com/dop251/goja"
 )
+
+var errPreviewStop = errors.New("preview iteration limit reached")
 
 const (
 	// DefaultMaxResultBytes is the default maximum byte size for serialized JSON
@@ -595,7 +598,7 @@ func (f *previewFormatter) writeMap(obj *goja.Object, depth int) {
 	count := 0
 	cb := f.vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		if f.truncated || count >= maxPreviewItems {
-			return goja.Undefined()
+			panic(errPreviewStop)
 		}
 		if count > 0 {
 			f.writeStr(", ")
@@ -640,7 +643,7 @@ func (f *previewFormatter) writeSet(obj *goja.Object, depth int) {
 	count := 0
 	cb := f.vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		if f.truncated || count >= maxPreviewItems {
-			return goja.Undefined()
+			panic(errPreviewStop)
 		}
 		if count > 0 {
 			f.writeStr(", ")

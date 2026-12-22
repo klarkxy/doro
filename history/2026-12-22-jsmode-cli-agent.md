@@ -145,3 +145,114 @@ README 现在写的是"给 Agent 用的会话常驻 JS Code Mode"，只描述了
 **艾薇娜**
 
 行，那按你说的来，更新issue和设计，并把我们这段历史也pr进去
+
+---
+
+**Claude Opus 5.5**
+
+PR [#56](https://github.com/klarkxy/jsmode/pull/56) is open but not merged yet. The issue changes in both repos are already live. Some new issues link to `CLI.md` and the archive file, and those links will 404 until the PR merges.
+
+**What the PR contains**
+- **Conversation archive:** `history/2026-12-22-jsmode-cli-agent.md` holds this discussion word for word. I left out the "still searching" progress messages and redacted one local path. The `history/README.md` index only had lines added at the end, and the existing history files are unchanged.
+- **New `CLI.md`:** the command list, the one-tool rule, the five boundaries, the shared event stream, what Ctrl+C does, the version order, and how Dorothy fits in.
+- **`README.md`:** now describes jsmode as two parts, the runtime and the `jsmode` command.
+- **`API.md`:** "no user-level Ctrl+C" is now "no interrupt that keeps the window alive". Stopping running code early works the same as a timeout: the whole window is destroyed.
+
+**jsmode issues**
+- **New tracking issue #46 plus #47–#55**, spread across three new milestones: line mode first, then ACP, then TUI.
+- **`jsmode serve` is now `jsmode mcp`** in #43 and #24. #43 also builds `cmd/jsmode` as its own module and adds an explicit trust-mode switch.
+- **#1:** updated the Ctrl+C wording and noted that model calls happen in the `jsmode` command.
+
+**Dorothy issues**
+- **#121 (the overall plan):** rewritten. #122, #125 and #133 got targeted edits that point their dependencies at jsmode.
+- **#123:** keeps only the Dorothy-specific checks (what each model call is for, permissions, budget). The generic model access moved to jsmode#49.
+- **#124, #126 and #132:** closed. Each closing comment points to the jsmode issue that takes it over. The Dorothy-specific requirements from #124 (the reflex lookup interface and Segment handoff) were merged into #125.
+
+One thing to check: there's an active worktree, `[已隐去]` on branch `feat/2-bootstrap`, working on #2. The decision that `cmd/jsmode` is a separate Go module will affect how that branch lays out the project skeleton, so whoever is on it should know before they go much further.
+
+I removed my own worktree and temp files after opening the PR.
+
+---
+
+**艾薇娜**
+
+关于名字，我又想改了，我想改成doro-mode行么，或者这个才是真正的doro命令行，里面包含后面会有的doro-code之类的。而dorothy那边则是让doro通过acp或者原生接入都行。
+
+---
+
+**Claude Opus 5.5**
+
+我建议直接叫 `doro`，不要用 `doro-mode`。另外顺着你的思路可以再拆清楚一步：jsmode 只保留运行时和不调用模型的工具，Agent 产品整个归到 `doro`。
+
+## 为什么不用 doro-mode
+
+`mode` 来自 Code Mode，指的是"用 JS 组织工具调用"这种范式，是运行时的属性。Agent 产品叫 `doro-mode` 两头不靠：既看不出是 Agent，也看不出和 Dorothy 的关系。你后面那个想法更好：`doro` 是真正的命令行，`doro code` 这类形态以后都挂在它下面。这其实回到了 Dorothy 原讨论里 `doro` / `doro acp` / `doro code` 那套命令，只是依赖方向反了过来：Dorothy 是 doro 的接入方，而不是 doro 的所有者。
+
+## 建议的分层
+
+| 层 | 内容 | 依赖 |
+| --- | --- | --- |
+| jsmode | 运行时，加一个小的 `jsmode` 命令：`run`、`repl`、`mcp` | 不依赖任何模型 SDK |
+| doro | `doro`（行模式）、`-p`、`doro acp`、TUI，以后加 `doro code` | jsmode |
+| Dorothy | 通过 ACP 或原生嵌入接入 doro | doro（或只依赖 jsmode） |
+
+这样拆有个额外的好处：上一轮定的"`mcp` 不碰模型"从约定变成了结构上的保证。jsmode 这边根本没有模型代码，Margo、Astra 只要 `jsmode mcp` 就行，不会被拖进 Agent 依赖。
+
+## 需要你定的三件事
+
+1. **Dorothy 现有的 `doro` 命令怎么办？** 它现在负责 Core 管理（`doro serve`、`message`、`harness`、`reflex run`）。`doro` 让给 Agent 之后，Dorothy 这边要改名。我建议改成 `dorothy`，和产品名对齐，再保留一段时间旧命令别名。
+2. **`doro code` 需不需要 Life Loop？** 原讨论里 Doro Code 要长期关注项目（跟 CI、处理 Review），这要靠 Dorothy 的 Life Loop、Segment 和 Reflex。如果 `doro code` 真要这些，就得把这几样下沉成共享库，否则 doro 会反过来依赖 Dorothy，和"Dorothy 接入 doro"冲突。另一种分法：`doro code` 先只做按会话运行的编程形态（coding 预设加项目约定），长期驻留项目的那部分仍是 Dorothy 的项目形态（#131）。我倾向后者，先不下沉。
+3. **doro 放在哪个仓库？** 一是新开 `klarkxy/doro`。它本来就是独立 module，拆出去成本很低，也省掉多模块 tag 的麻烦，本地用 `go.work` 联调。二是早期先放在 jsmode 的 `cmd/doro`，等 `doro code` 出现再拆。我倾向新开仓库，否则 jsmode 的 README 又要解释"这个仓库里为什么有个 doro"。
+
+## 改起来的成本
+
+PR #56 还没合并，可以直接改：`CLI.md` 拆成 jsmode 工具和 doro 两部分，#46–#55 里 Agent 相关的改名或迁到新仓库，Dorothy 的 #121 系列改成"接入 doro"。归档文件只能在末尾追加，这一轮讨论会追加到同一份原文里。
+
+这三件事定了，我就一起改。
+
+---
+
+**艾薇娜**
+
+主要是你之前提过的，jsmode可能会被人误解，毕竟有同名ESM了
+
+---
+
+**Claude Opus 5.5**
+
+你说得对，`jsmode` 这个名字确实容易误解。我在现有归档里没找到之前提这个问题的原话，不过顾虑本身成立：
+
+- **"JS mode" 读起来像模块模式。** Node 里"module mode"说的就是 ESM，而我们偏偏明确不支持 ESM，名字和能力正好拧着。
+- **编辑器里早有同名的东西。** Emacs 自带 `js-mode`，CodeMirror 等编辑器也有"javascript mode"，搜索时会被它们淹没。
+- **npm 上没有冲突。** `jsmode` 这个包名没人用（刚查过是 404），问题在字面意思，不在占名。
+
+## 建议：仓库和产品都叫 doro，运行时叫 doro mode
+
+| 名字 | 是什么 |
+| --- | --- |
+| `klarkxy/doro` | 仓库，由 jsmode 改名 |
+| `doro` | 命令行：`doro`（行模式）、`-p`、`doro acp`、TUI，以后加 `doro code`；`doro run`、`repl`、`mcp` 不调用模型 |
+| `github.com/klarkxy/doro/mode` | 运行时，单独一个 module，Margo、Astra 嵌入时不会被拖进模型依赖 |
+
+你说的"doro-mode"可以落在运行时上：它就是 doro 的 Code Mode。产品和命令直接叫 `doro`，不必叫 `doro-mode`，命令短，也和 Dorothy 的家族关系一目了然。
+
+这样还能保住你最初的想法：harness 和运行时在同一个仓库里一起演进。上一轮我提议另开 doro 仓库，前提是 jsmode 保留原名；现在整个仓库改名，就不用拆了。module 的边界不变，只是根目录放 CLI，运行时挪进 `mode/`。
+
+## 代价
+
+- **第三次改名。** go-ptc → jsmode → doro，GitHub 对旧名字的跳转都会保留，前提是以后不再新建同名仓库。
+- **npm 上 `doro` 已被占用**（0.2.3）。只影响将来如果想走 npm 分发，Go 安装路径不受影响。
+- **PR #56 和 #46–#55 都要跟着改。** PR 还没合并，可以直接修改。
+
+## 还剩两件事要你定
+
+1. **Dorothy 现有的 `doro` 命令**（`doro serve`、`message`、`harness`、`reflex run`）要让出名字。我建议改成 `dorothy`，保留一段时间旧别名。
+2. **`doro code` 的范围。** 我仍倾向先只做按会话运行的编程形态；长期驻留项目、跟进 CI 和 Review 的部分继续算 Dorothy 的项目形态（#131），这样 doro 不会反过来依赖 Life Loop。
+
+这三点（仓库叫 `doro` 加运行时 `doro/mode`、Dorothy 命令改名、`doro code` 先按会话做）你确认后，我就改仓库名、PR、Issue 和设计文档，这一轮讨论也追加进归档。
+
+---
+
+**艾薇娜**
+
+同意，按你的思路来。不走npm分发

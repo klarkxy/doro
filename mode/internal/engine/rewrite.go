@@ -3,7 +3,6 @@ package engine
 import (
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/dop251/goja"
 	"github.com/dop251/goja/ast"
@@ -32,7 +31,7 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 	if filename == "" {
 		filename = "<turn>"
 	}
-	userLineCount := strings.Count(userCode, "\n") + 1
+	userLineCount := countUserLines(userCode)
 	wrapped := wrapperHeader + userCode + wrapperFooter
 
 	prg, err := parser.ParseFile(nil, filename, wrapped, 0, parser.WithDisableSourceMaps)
@@ -60,9 +59,13 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 			Column:   1,
 		}
 	}
-	// file.Idx is 1-based, so the closing '}' of "\n})" sits at 1-based index len(wrapped)-1.
+	// file.Idx is 1-based; verify both opening '{' of wrapperHeader and closing '}' of "\n})"
+	// plus the 4 wrapper parameters so unbalanced braces cannot escape the wrapper.
 	fnLit, ok := exprStmt.Expression.(*ast.FunctionLiteral)
-	if !ok || !fnLit.Async || fnLit.Body == nil || int(fnLit.Body.RightBrace) != len(wrapped)-1 {
+	if !ok || !fnLit.Async || fnLit.Body == nil ||
+		fnLit.ParameterList == nil || len(fnLit.ParameterList.List) != 4 ||
+		int(fnLit.Body.LeftBrace) != len(wrapperHeader)-1 ||
+		int(fnLit.Body.RightBrace) != len(wrapped)-1 {
 		return nil, &EvalError{
 			Kind:     ErrKindSyntax,
 			Message:  "unexpected token (wrapper boundary mismatch)",
@@ -511,6 +514,28 @@ func rewriteNestedVars(stmt ast.Statement, addVar func(unistring.String)) ast.St
 		s.Statement = rewriteNestedVars(s.Statement, addVar)
 	}
 	return stmt
+}
+
+func countUserLines(s string) int {
+	lines := 1
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\n':
+			lines++
+		case '\r':
+			lines++
+			if i+1 < len(s) && s[i+1] == '\n' {
+				i++
+			}
+		case 0xe2:
+			// UTF-8 encoding of U+2028 (E2 80 A8) and U+2029 (E2 80 A9).
+			if i+2 < len(s) && s[i+1] == 0x80 && (s[i+2] == 0xa8 || s[i+2] == 0xa9) {
+				lines++
+				i += 2
+			}
+		}
+	}
+	return lines
 }
 
 func mapWrapperLine(line, userLineCount int) int {

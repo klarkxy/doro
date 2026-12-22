@@ -1,0 +1,935 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/klarkxy/doro/internal/llm"
+	"github.com/klarkxy/doro/mode"
+)
+
+// DefaultToolName is the sole execution tool name exposed to the model unless
+// overridden by the host.
+const DefaultToolName = "run_code"
+
+// defaultToolDescription factually describes the doro mode execution window
+// without prescribing coding style or referencing unmounted capabilities.
+const defaultToolDescription = "Evaluate JavaScript in a persistent window. Top-level const/let/function/class bindings persist across calls and may be redeclared. Return a JSON value via return or a trailing non-assignment expression; console.log writes to logs; optional inputs passes structured JSON for this call."
+
+var singleToolInputSchema = json.RawMessage(`{
+	"type": "object",
+	"properties": {
+		"code": {
+			"type": "string",
+			"description": "JavaScript source code to evaluate in the persistent window."
+		},
+		"inputs": {
+			"type": ["object", "null"],
+			"description": "Optional structured JSON object exposed to the script as per-turn inputs."
+		}
+	},
+	"required": ["code"],
+	"additionalProperties": false
+}`)
+
+// Config configures a single isolated Agent Loop instance.
+type Config struct {
+	// Client streams model responses (required).
+	Client llm.Client
+	// Runner executes code in the runtime window (e.g. NewSessionRunner(sess) or a mock).
+	// May be nil for chat-only loops; if the model invokes the tool with a nil Runner,
+	// the loop returns a verifiable capability_missing error without crashing.
+	Runner Runner
+	// ToolName overrides the single tool name exposed to the model (default "run_code").
+	ToolName string
+	// ToolDescription optionally overrides the factual single-tool description.
+	ToolDescription string
+	// Model optionally overrides the model name passed in llm.Request.
+	Model string
+	// System is the optional system prompt supplied by the host. Empty is valid
+	// (zero-module, no-coding-prompt conversation works out of the box).
+	System string
+	// MaxTokens optionally sets per-step max output tokens on llm.Request.
+	MaxTokens int
+	// Temperature optionally sets sampling temperature on llm.Request.
+	Temperature *float64
+	// StopSequences optionally sets stop sequences on llm.Request.
+	StopSequences []string
+	// Budget bounds steps, tool calls, tokens, and wall-clock duration per RunTurn.
+	Budget Budget
+	// ToolTimeout optionally bounds each individual Runner.Execute call.
+	ToolTimeout time.Duration
+	// Compactor optionally compacts history before each LLM call.
+	// Embedders (e.g. Dorothy) may inject their own retention/Segment policy here.
+	Compactor Compactor
+	// PermissionDecider optionally gates every tool call with a single-use approval.
+	// A single loop run never caches approvals or grants future call permissions.
+	PermissionDecider PermissionDecider
+	// OnPermissionDeny controls whether a denied tool call stops the turn
+	// (DenyStopTurn, default) or feeds the denial back to the model (DenyFeedbackToModel).
+	OnPermissionDeny DenyAction
+	// InitialHistory optionally seeds the loop's conversation history (deep-copied).
+	InitialHistory []llm.Message
+}
+
+// TurnInput supplies per-turn input and optional embedder history override.
+type TurnInput struct {
+	// UserMessage, when non-empty, is appended as a RoleUser message before running.
+	UserMessage string
+	// History, when ReplaceHistory is true (or non-nil), replaces the loop's
+	// working history for this turn (deep-copied) so embedders can manage
+	// conversation handoff externally.
+	History        []llm.Message
+	ReplaceHistory bool
+	// Budget optionally overrides Config.Budget for this turn when non-zero.
+	Budget *Budget
+	// System optionally overrides Config.System for this turn when non-nil.
+	System *string
+}
+
+// TurnResult summarizes the outcome of a single RunTurn call.
+type TurnResult struct {
+	StopReason    StopReason    `json:"stop_reason"`
+	FinalText     string        `json:"final_text,omitempty"`
+	Model         string        `json:"model,omitempty"`
+	Steps         int           `json:"steps"`
+	ToolCalls     int           `json:"tool_calls"`
+	SessionClosed bool          `json:"session_closed,omitempty"`
+	Notice        string        `json:"notice,omitempty"`
+	Error         string        `json:"error,omitempty"`
+	Err           error         `json:"-"`
+	Usage         llm.Usage     `json:"usage,omitempty"`
+	History       []llm.Message `json:"history,omitempty"`
+}
+
+// Loop is a stateful, isolated single-tool Agent Loop shared by CLI, ACP, and
+// host embedders. Parallel Loop instances share zero mutable state.
+type Loop struct {
+	cfg Config
+
+	mu      sync.Mutex
+	history []llm.Message
+}
+
+// NewLoop validates cfg and creates an isolated Loop instance.
+func NewLoop(cfg Config) (*Loop, error) {
+	if cfg.Client == nil {
+		return nil, errors.New("agent: Config.Client is required")
+	}
+	if cfg.Budget.MaxSteps < 0 {
+		return nil, fmt.Errorf("agent: invalid Budget.MaxSteps %d", cfg.Budget.MaxSteps)
+	}
+	if cfg.Budget.MaxToolCalls < 0 {
+		return nil, fmt.Errorf("agent: invalid Budget.MaxToolCalls %d", cfg.Budget.MaxToolCalls)
+	}
+	if cfg.Budget.MaxTotalTokens < 0 {
+		return nil, fmt.Errorf("agent: invalid Budget.MaxTotalTokens %d", cfg.Budget.MaxTotalTokens)
+	}
+	if cfg.Budget.MaxDuration < 0 {
+		return nil, fmt.Errorf("agent: invalid Budget.MaxDuration %s", cfg.Budget.MaxDuration)
+	}
+	if cfg.ToolTimeout < 0 {
+		return nil, fmt.Errorf("agent: invalid ToolTimeout %s", cfg.ToolTimeout)
+	}
+
+	copied := cfg
+	copied.ToolName = strings.TrimSpace(cfg.ToolName)
+	if copied.ToolName == "" {
+		copied.ToolName = DefaultToolName
+	}
+	copied.ToolDescription = strings.TrimSpace(cfg.ToolDescription)
+	if copied.ToolDescription == "" {
+		copied.ToolDescription = defaultToolDescription
+	}
+	if cfg.Temperature != nil {
+		t := *cfg.Temperature
+		copied.Temperature = &t
+	}
+	if len(cfg.StopSequences) > 0 {
+		copied.StopSequences = append([]string(nil), cfg.StopSequences...)
+	}
+	copied.InitialHistory = nil
+
+	return &Loop{
+		cfg:     copied,
+		history: cloneMessages(cfg.InitialHistory),
+	}, nil
+}
+
+// ToolDefinition returns the single llm.ToolDef exposed by this Loop.
+func (l *Loop) ToolDefinition() llm.ToolDef {
+	return llm.ToolDef{
+		Name:        l.cfg.ToolName,
+		Description: l.cfg.ToolDescription,
+		Parameters:  append(json.RawMessage(nil), singleToolInputSchema...),
+	}
+}
+
+// History returns a deep copy of the loop's conversation history.
+func (l *Loop) History() []llm.Message {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return cloneMessages(l.history)
+}
+
+// SetHistory replaces the loop's conversation history with a deep copy of msgs
+// for embedder takeover and handoff.
+func (l *Loop) SetHistory(msgs []llm.Message) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.history = cloneMessages(msgs)
+}
+
+// RunTurn executes one user turn (potentially spanning multiple model <-> tool
+// feedback steps) and emits ACP-shaped events via emit.
+func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) error) (TurnResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	budget := l.cfg.Budget
+	if input.Budget != nil {
+		if input.Budget.MaxSteps < 0 || input.Budget.MaxToolCalls < 0 || input.Budget.MaxTotalTokens < 0 || input.Budget.MaxDuration < 0 {
+			return TurnResult{}, errors.New("agent: TurnInput.Budget fields must be >= 0")
+		}
+		budget = *input.Budget
+	}
+	systemPrompt := l.cfg.System
+	if input.System != nil {
+		systemPrompt = *input.System
+	}
+
+	working := cloneMessages(l.history)
+	if input.ReplaceHistory || input.History != nil {
+		working = cloneMessages(input.History)
+	}
+	if input.UserMessage != "" {
+		working = append(working, llm.TextMessage(llm.RoleUser, input.UserMessage))
+	}
+
+	turnCtx := ctx
+	var cancelTurn context.CancelFunc
+	if budget.MaxDuration > 0 {
+		turnCtx, cancelTurn = context.WithTimeout(ctx, budget.MaxDuration)
+		defer cancelTurn()
+	}
+
+	var (
+		seq         int64
+		steps       int
+		toolCalls   int
+		actualModel string
+		lastText    string
+		usageAcc    usageAccumulator
+		permCounter int
+	)
+
+	send := func(ev Event) error {
+		seq++
+		ev.Seq = seq
+		ev.Timestamp = time.Now().UTC()
+		if emit == nil {
+			return nil
+		}
+		return emit(ev)
+	}
+
+	runnerClosed := func() bool {
+		if l.cfg.Runner == nil {
+			return false
+		}
+		return l.cfg.Runner.Closed()
+	}
+
+	finish := func(stop StopReason, finalText string, sessClosed bool, notice string, errMsg string, cause error) (TurnResult, error) {
+		l.history = cloneMessages(working)
+		u := usageAcc.Snapshot()
+		var usagePtr *llm.Usage
+		if !u.IsEmpty() {
+			uc := u.Clone()
+			usagePtr = &uc
+		}
+		res := TurnResult{
+			StopReason:    stop,
+			FinalText:     finalText,
+			Model:         actualModel,
+			Steps:         steps,
+			ToolCalls:     toolCalls,
+			SessionClosed: sessClosed,
+			Notice:        notice,
+			Error:         errMsg,
+			Err:           cause,
+			Usage:         u,
+			History:       cloneMessages(working),
+		}
+		if err := send(Event{
+			Type: EventTurnEnd,
+			Step: steps,
+			TurnEnd: &TurnEndEvent{
+				StopReason:    stop,
+				FinalText:     finalText,
+				Model:         actualModel,
+				Steps:         steps,
+				ToolCalls:     toolCalls,
+				SessionClosed: sessClosed,
+				Notice:        notice,
+				Error:         errMsg,
+				Usage:         usagePtr,
+			},
+		}); err != nil {
+			return res, err
+		}
+		return res, nil
+	}
+
+	maxSteps := budget.effectiveMaxSteps()
+	toolDef := l.ToolDefinition()
+
+	for {
+		// Check cancellation / wall-clock budget before starting a new step.
+		if err := turnCtx.Err(); err != nil {
+			if ctx.Err() != nil {
+				return finish(StopCanceled, lastText, runnerClosed(), "", "turn canceled", ctx.Err())
+			}
+			return finish(StopBudgetExhausted, lastText, runnerClosed(), "", "duration budget exhausted", err)
+		}
+
+		if steps >= maxSteps {
+			return finish(StopMaxTurns, lastText, runnerClosed(), "", fmt.Sprintf("max steps (%d) reached", maxSteps), nil)
+		}
+		if budget.MaxTotalTokens > 0 && usageAcc.BudgetedTokens() >= budget.MaxTotalTokens {
+			return finish(StopBudgetExhausted, lastText, runnerClosed(), "", fmt.Sprintf("token budget (%d) exhausted", budget.MaxTotalTokens), nil)
+		}
+
+		// Optional host-provided compaction (must keep tool_use/tool_result intact).
+		if l.cfg.Compactor != nil {
+			compacted, err := l.cfg.Compactor.Compact(turnCtx, cloneMessages(working))
+			if err != nil {
+				if ctx.Err() != nil {
+					return finish(StopCanceled, lastText, runnerClosed(), "", "turn canceled during compaction", ctx.Err())
+				}
+				return TurnResult{}, fmt.Errorf("agent: history compaction failed: %w", err)
+			}
+			if err := ValidateMessagePairs(compacted); err != nil {
+				return TurnResult{}, fmt.Errorf("agent: compactor violated tool_use/tool_result pairing: %w", err)
+			}
+			working = compacted
+		}
+
+		steps++
+		stepNum := steps
+		var (
+			partialText  strings.Builder
+			emitErr      error
+			sawStepUsage bool
+		)
+
+		sendStream := func(ev Event) error {
+			if err := send(ev); err != nil {
+				emitErr = err
+				return err
+			}
+			return nil
+		}
+
+		req := llm.Request{
+			Model:         l.cfg.Model,
+			System:        systemPrompt,
+			Messages:      cloneMessages(working),
+			Tools:         []llm.ToolDef{toolDef},
+			MaxTokens:     l.cfg.MaxTokens,
+			Temperature:   l.cfg.Temperature,
+			StopSequences: l.cfg.StopSequences,
+		}
+
+		resp, err := l.cfg.Client.Stream(turnCtx, req, func(ev llm.Event) error {
+			switch ev.Type {
+			case llm.EventTextDelta:
+				partialText.WriteString(ev.Text)
+				return sendStream(Event{
+					Type: EventTextDelta,
+					Step: stepNum,
+					Text: ev.Text,
+				})
+			case llm.EventThinkingDelta:
+				return sendStream(Event{
+					Type:     EventThinkingDelta,
+					Step:     stepNum,
+					Thinking: ev.Thinking,
+				})
+			case llm.EventUsage:
+				if ev.Model != "" {
+					actualModel = ev.Model
+				}
+				if ev.Usage != nil && !ev.Usage.IsEmpty() {
+					sawStepUsage = true
+					return sendStream(Event{
+						Type: EventUsage,
+						Step: stepNum,
+						Usage: &UsageEvent{
+							Model: actualModel,
+							Usage: ev.Usage.Clone(),
+						},
+					})
+				}
+			}
+			return nil
+		})
+
+		if err != nil {
+			if emitErr != nil {
+				return TurnResult{}, emitErr
+			}
+			// Ctrl+C during model streaming: cancel this turn ONLY, preserving the JS window & variables!
+			if ctx.Err() != nil || llm.ErrorKindOf(err) == llm.ErrKindCanceled {
+				if ctx.Err() == nil && turnCtx.Err() != nil {
+					return finish(StopBudgetExhausted, partialText.String(), runnerClosed(), "", "duration budget exhausted during model stream", turnCtx.Err())
+				}
+				return finish(StopCanceled, partialText.String(), runnerClosed(), "", "model stream canceled", err)
+			}
+			return finish(StopStreamError, partialText.String(), runnerClosed(), "", err.Error(), err)
+		}
+
+		if resp.Model != "" {
+			actualModel = resp.Model
+		}
+		if !resp.Usage.IsEmpty() {
+			usageAcc.Add(resp.Usage)
+			if !sawStepUsage {
+				if err := send(Event{
+					Type: EventUsage,
+					Step: stepNum,
+					Usage: &UsageEvent{
+						Model: actualModel,
+						Usage: resp.Usage.Clone(),
+					},
+				}); err != nil {
+					return TurnResult{}, err
+				}
+			}
+		}
+		lastText = resp.Content
+
+		assistantMsg := llm.Message{
+			Role:      llm.RoleAssistant,
+			Content:   resp.Content,
+			ToolCalls: resp.ToolCalls,
+		}
+		working = append(working, assistantMsg)
+
+		// No tool calls -> natural completion.
+		if len(resp.ToolCalls) == 0 {
+			return finish(StopCompleted, resp.Content, runnerClosed(), "", "", nil)
+		}
+
+		// Execute each validated tool call sequentially in this persistent window.
+		for idx, tc := range resp.ToolCalls {
+			appendSkippedRemaining := func(from int, status, reason string) {
+				for k := from; k < len(resp.ToolCalls); k++ {
+					rem := resp.ToolCalls[k]
+					payload := marshalToolFeedback(ToolCallResultEvent{
+						CallID:   rem.ID,
+						ToolName: rem.Name,
+						Status:   status,
+						IsError:  true,
+						Error: &ToolError{
+							Status:  status,
+							Message: reason,
+						},
+					}, nil)
+					working = append(working, llm.ToolResultMessage(rem.ID, rem.Name, payload, true))
+				}
+			}
+
+			// Enforce MaxToolCalls budget without leaving unpaired tool_use in history.
+			if budget.MaxToolCalls > 0 && toolCalls >= budget.MaxToolCalls {
+				appendSkippedRemaining(idx, StatusBudgetExhausted, fmt.Sprintf("tool call budget (%d) exhausted", budget.MaxToolCalls))
+				return finish(StopBudgetExhausted, lastText, runnerClosed(), "", fmt.Sprintf("tool call budget (%d) exhausted", budget.MaxToolCalls), nil)
+			}
+
+			// Reject unknown tools cleanly as a verifiable capability_missing failure.
+			if tc.Name != l.cfg.ToolName {
+				if err := send(Event{
+					Type: EventToolCallStart,
+					Step: stepNum,
+					ToolCall: &ToolCallStartEvent{
+						CallID:       tc.ID,
+						ToolName:     tc.Name,
+						RawArguments: append(json.RawMessage(nil), tc.Arguments...),
+					},
+				}); err != nil {
+					return TurnResult{}, err
+				}
+				resEv := ToolCallResultEvent{
+					CallID:   tc.ID,
+					ToolName: tc.Name,
+					Status:   StatusCapabilityMissing,
+					IsError:  true,
+					Error: &ToolError{
+						Status:  StatusCapabilityMissing,
+						Code:    "unknown_tool",
+						Message: fmt.Sprintf("tool %q is not available; only %q is exposed", tc.Name, l.cfg.ToolName),
+					},
+				}
+				if err := send(Event{
+					Type:       EventToolCallResult,
+					Step:       stepNum,
+					ToolResult: &resEv,
+				}); err != nil {
+					return TurnResult{}, err
+				}
+				working = append(working, llm.ToolResultMessage(tc.ID, tc.Name, marshalToolFeedback(resEv, nil), true))
+				continue
+			}
+
+			// Parse single-tool arguments {code, inputs}.
+			parsedArgs, parseErr := parseRunCodeArguments(tc.Arguments)
+			if parseErr != nil {
+				if err := send(Event{
+					Type: EventToolCallStart,
+					Step: stepNum,
+					ToolCall: &ToolCallStartEvent{
+						CallID:       tc.ID,
+						ToolName:     tc.Name,
+						RawArguments: append(json.RawMessage(nil), tc.Arguments...),
+					},
+				}); err != nil {
+					return TurnResult{}, err
+				}
+				resEv := ToolCallResultEvent{
+					CallID:   tc.ID,
+					ToolName: tc.Name,
+					Status:   StatusInvalidArguments,
+					IsError:  true,
+					Error: &ToolError{
+						Status:  StatusInvalidArguments,
+						Code:    "invalid_arguments",
+						Message: parseErr.Error(),
+					},
+				}
+				if err := send(Event{
+					Type:       EventToolCallResult,
+					Step:       stepNum,
+					ToolResult: &resEv,
+				}); err != nil {
+					return TurnResult{}, err
+				}
+				working = append(working, llm.ToolResultMessage(tc.ID, tc.Name, marshalToolFeedback(resEv, nil), true))
+				continue
+			}
+
+			if err := send(Event{
+				Type: EventToolCallStart,
+				Step: stepNum,
+				ToolCall: &ToolCallStartEvent{
+					CallID:       tc.ID,
+					ToolName:     tc.Name,
+					Code:         parsedArgs.Code,
+					Inputs:       parsedArgs.Inputs,
+					RawArguments: append(json.RawMessage(nil), tc.Arguments...),
+				},
+			}); err != nil {
+				return TurnResult{}, err
+			}
+
+			// Single-use permission check (when configured). A single loop run NEVER
+			// caches or self-grants future permissions across calls.
+			if l.cfg.PermissionDecider != nil {
+				permCounter++
+				reqID := fmt.Sprintf("perm-%d-%d", stepNum, permCounter)
+				permReq := PermissionRequest{
+					RequestID:  reqID,
+					CallID:     tc.ID,
+					ToolName:   tc.Name,
+					Capability: tc.Name,
+					Code:       parsedArgs.Code,
+					Inputs:     parsedArgs.Inputs,
+				}
+				if err := send(Event{
+					Type: EventPermissionRequest,
+					Step: stepNum,
+					PermissionRequest: &PermissionRequestEvent{
+						RequestID:  permReq.RequestID,
+						CallID:     permReq.CallID,
+						ToolName:   permReq.ToolName,
+						Capability: permReq.Capability,
+						Code:       permReq.Code,
+						Inputs:     permReq.Inputs,
+					},
+				}); err != nil {
+					return TurnResult{}, err
+				}
+
+				reply, decErr := l.cfg.PermissionDecider.Decide(turnCtx, permReq)
+				if turnCtx.Err() != nil {
+					// Canceled while waiting for permission (JS has NOT started -> window preserved!).
+					appendSkippedRemaining(idx, string(mode.StatusCanceled), "canceled while awaiting permission")
+					if ctx.Err() != nil {
+						return finish(StopCanceled, lastText, runnerClosed(), "", "canceled while awaiting permission", ctx.Err())
+					}
+					return finish(StopBudgetExhausted, lastText, runnerClosed(), "", "duration budget exhausted while awaiting permission", turnCtx.Err())
+				}
+
+				allowed := decErr == nil && reply.Decision == PermissionAllow
+				reason := strings.TrimSpace(reply.Reason)
+				if decErr != nil {
+					if reason == "" {
+						reason = decErr.Error()
+					}
+				}
+				decision := PermissionDeny
+				if allowed {
+					decision = PermissionAllow
+				}
+				if err := send(Event{
+					Type: EventPermissionReply,
+					Step: stepNum,
+					PermissionReply: &PermissionReplyEvent{
+						RequestID: reqID,
+						CallID:    tc.ID,
+						Decision:  decision,
+						Reason:    reason,
+						Scope:     PermissionScopeOnce,
+					},
+				}); err != nil {
+					return TurnResult{}, err
+				}
+
+				if !allowed {
+					if reason == "" {
+						reason = "permission denied by host"
+					}
+					resEv := ToolCallResultEvent{
+						CallID:   tc.ID,
+						ToolName: tc.Name,
+						Status:   StatusPermissionDenied,
+						IsError:  true,
+						Error: &ToolError{
+							Status:  StatusPermissionDenied,
+							Code:    "permission_denied",
+							Message: reason,
+						},
+					}
+					if err := send(Event{
+						Type:       EventToolCallResult,
+						Step:       stepNum,
+						ToolResult: &resEv,
+					}); err != nil {
+						return TurnResult{}, err
+					}
+					working = append(working, llm.ToolResultMessage(tc.ID, tc.Name, marshalToolFeedback(resEv, nil), true))
+					if l.cfg.OnPermissionDeny == DenyStopTurn {
+						appendSkippedRemaining(idx+1, StatusPermissionDenied, "skipped after permission denial")
+						return finish(StopPermissionDenied, lastText, runnerClosed(), "", reason, decErr)
+					}
+					continue
+				}
+			}
+
+			// Missing execution window -> verifiable capability_missing failure.
+			if l.cfg.Runner == nil {
+				resEv := ToolCallResultEvent{
+					CallID:   tc.ID,
+					ToolName: tc.Name,
+					Status:   StatusCapabilityMissing,
+					IsError:  true,
+					Error: &ToolError{
+						Status:  StatusCapabilityMissing,
+						Code:    "no_runner",
+						Message: "no execution window is configured for this loop",
+					},
+				}
+				if err := send(Event{
+					Type:       EventToolCallResult,
+					Step:       stepNum,
+					ToolResult: &resEv,
+				}); err != nil {
+					return TurnResult{}, err
+				}
+				working = append(working, llm.ToolResultMessage(tc.ID, tc.Name, marshalToolFeedback(resEv, nil), true))
+				continue
+			}
+
+			toolCalls++
+			execRes, execErr := l.cfg.Runner.Execute(turnCtx, ExecRequest{
+				CallID:   tc.ID,
+				ToolName: tc.Name,
+				Code:     parsedArgs.Code,
+				Inputs:   parsedArgs.Inputs,
+				Timeout:  l.cfg.ToolTimeout,
+			})
+
+			// Emit background_logs if any were buffered before/during this execution.
+			var bgEv *BackgroundLogsEvent
+			if len(execRes.BackgroundLogs) > 0 || execRes.BackgroundLogsTruncated || execRes.BackgroundLogsDropped > 0 {
+				bgEv = &BackgroundLogsEvent{
+					CallID:    tc.ID,
+					Entries:   execRes.BackgroundLogs,
+					Truncated: execRes.BackgroundLogsTruncated,
+					Dropped:   execRes.BackgroundLogsDropped,
+				}
+				if err := send(Event{
+					Type:           EventBackgroundLogs,
+					Step:           stepNum,
+					BackgroundLogs: bgEv,
+				}); err != nil {
+					return TurnResult{}, err
+				}
+			}
+
+			// 1. Unconfirmed write / lost receipt -> NEVER replay; hand control back for verification!
+			if execRes.Unconfirmed || errors.Is(execErr, ErrUnconfirmedWrite) {
+				errObj := execRes.Error
+				if errObj == nil {
+					msg := "write operation lost receipt; external state must be verified before retrying"
+					if execErr != nil {
+						msg = execErr.Error()
+					}
+					errObj = &ToolError{
+						Status:  StatusUnconfirmedWrite,
+						Code:    "unconfirmed_write",
+						Message: msg,
+					}
+				}
+				notice := execRes.Notice
+				if notice == "" {
+					notice = "Execution outcome is unconfirmed after write dispatch; automatic replay was suppressed. Verify external state before continuing."
+				}
+				resEv := ToolCallResultEvent{
+					CallID:         tc.ID,
+					ToolName:       tc.Name,
+					Status:         StatusUnconfirmedWrite,
+					IsError:        true,
+					Logs:           execRes.Logs,
+					LogsTruncated:  execRes.LogsTruncated,
+					LogsDropped:    execRes.LogsDropped,
+					Error:          errObj,
+					SessionClosed:  execRes.SessionClosed || runnerClosed(),
+					SessionRebuilt: execRes.SessionRebuilt,
+					Notice:         notice,
+					Unconfirmed:    true,
+				}
+				if err := send(Event{
+					Type:       EventToolCallResult,
+					Step:       stepNum,
+					ToolResult: &resEv,
+				}); err != nil {
+					return TurnResult{}, err
+				}
+				working = append(working, llm.ToolResultMessage(tc.ID, tc.Name, marshalToolFeedback(resEv, bgEv), true))
+				appendSkippedRemaining(idx+1, StatusUnconfirmedWrite, "skipped: prior tool call requires external verification")
+				return finish(StopPendingVerification, lastText, resEv.SessionClosed, notice, errObj.Message, execErr)
+			}
+
+			// 2. Ctrl+C / cancel during JS execution -> equivalent to timeout (window destroyed, no retry).
+			isCanceled := turnCtx.Err() != nil || execRes.Status == string(mode.StatusCanceled) || errors.Is(execErr, mode.ErrCanceled)
+			if isCanceled {
+				status := execRes.Status
+				if status == "" || status == StatusCompleted {
+					status = string(mode.StatusCanceled)
+				}
+				notice := execRes.Notice
+				if notice == "" {
+					notice = "Execution interrupted; the JS window was destroyed and previous variables were lost."
+				}
+				errObj := execRes.Error
+				if errObj == nil {
+					msg := "execution canceled"
+					if execErr != nil {
+						msg = execErr.Error()
+					} else if turnCtx.Err() != nil {
+						msg = turnCtx.Err().Error()
+					}
+					errObj = &ToolError{
+						Status:  status,
+						Message: msg,
+					}
+				}
+				sessClosed := execRes.SessionClosed || runnerClosed()
+				resEv := ToolCallResultEvent{
+					CallID:         tc.ID,
+					ToolName:       tc.Name,
+					Status:         status,
+					IsError:        true,
+					Logs:           execRes.Logs,
+					LogsTruncated:  execRes.LogsTruncated,
+					LogsDropped:    execRes.LogsDropped,
+					Error:          errObj,
+					SessionClosed:  sessClosed,
+					SessionRebuilt: execRes.SessionRebuilt,
+					Notice:         notice,
+				}
+				if err := send(Event{
+					Type:       EventToolCallResult,
+					Step:       stepNum,
+					ToolResult: &resEv,
+				}); err != nil {
+					return TurnResult{}, err
+				}
+				working = append(working, llm.ToolResultMessage(tc.ID, tc.Name, marshalToolFeedback(resEv, bgEv), true))
+				appendSkippedRemaining(idx+1, status, "skipped after execution cancellation")
+
+				if ctx.Err() == nil && turnCtx.Err() != nil {
+					return finish(StopBudgetExhausted, lastText, sessClosed, notice, "duration budget exhausted during tool execution", turnCtx.Err())
+				}
+				cause := ctx.Err()
+				if cause == nil {
+					cause = execErr
+				}
+				return finish(StopCanceled, lastText, sessClosed, notice, errObj.Message, cause)
+			}
+
+			// 3. Normal execution outcome (completed, runtime/syntax error, timeout, capability_missing).
+			status := execRes.Status
+			if execRes.CapabilityMissing || errors.Is(execErr, ErrCapabilityMissing) {
+				status = StatusCapabilityMissing
+			}
+			if status == "" {
+				if execErr != nil {
+					status = string(mode.StatusRuntimeError)
+				} else {
+					status = StatusCompleted
+				}
+			}
+			isError := execErr != nil || status != StatusCompleted
+			errObj := execRes.Error
+			if isError && errObj == nil {
+				msg := status
+				if execErr != nil {
+					msg = execErr.Error()
+				}
+				errObj = &ToolError{
+					Status:  status,
+					Message: msg,
+				}
+			}
+
+			resEv := ToolCallResultEvent{
+				CallID:         tc.ID,
+				ToolName:       tc.Name,
+				Status:         status,
+				IsError:        isError,
+				HasResult:      execRes.HasResult,
+				Result:         execRes.Value,
+				Preview:        execRes.Preview,
+				Truncated:      execRes.Truncated,
+				IsNull:         execRes.IsNull,
+				IsUndefined:    execRes.IsUndefined,
+				Logs:           execRes.Logs,
+				LogsTruncated:  execRes.LogsTruncated,
+				LogsDropped:    execRes.LogsDropped,
+				Error:          errObj,
+				SessionClosed:  execRes.SessionClosed || runnerClosed(),
+				SessionRebuilt: execRes.SessionRebuilt,
+				Notice:         execRes.Notice,
+			}
+			if err := send(Event{
+				Type:       EventToolCallResult,
+				Step:       stepNum,
+				ToolResult: &resEv,
+			}); err != nil {
+				return TurnResult{}, err
+			}
+			working = append(working, llm.ToolResultMessage(tc.ID, tc.Name, marshalToolFeedback(resEv, bgEv), isError))
+		}
+	}
+}
+
+type runCodeArgs struct {
+	Code   string
+	Inputs map[string]any
+}
+
+func parseRunCodeArguments(raw json.RawMessage) (runCodeArgs, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return runCodeArgs{}, errors.New("tool arguments must be a JSON object with required field \"code\"")
+	}
+	var wire struct {
+		Code   *string         `json:"code"`
+		Inputs json.RawMessage `json:"inputs"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&wire); err != nil {
+		return runCodeArgs{}, fmt.Errorf("invalid tool arguments: %w", err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return runCodeArgs{}, errors.New("invalid tool arguments: trailing JSON tokens")
+	}
+	if wire.Code == nil {
+		return runCodeArgs{}, errors.New("invalid tool arguments: missing required string field \"code\"")
+	}
+	var inputs map[string]any
+	if len(bytes.TrimSpace(wire.Inputs)) > 0 && string(bytes.TrimSpace(wire.Inputs)) != "null" {
+		if err := json.Unmarshal(wire.Inputs, &inputs); err != nil {
+			return runCodeArgs{}, fmt.Errorf("invalid tool arguments: \"inputs\" must be a JSON object or null: %w", err)
+		}
+	}
+	return runCodeArgs{
+		Code:   *wire.Code,
+		Inputs: inputs,
+	}, nil
+}
+
+type toolFeedbackPayload struct {
+	Status                  string          `json:"status"`
+	HasResult               bool            `json:"has_result"`
+	Result                  any             `json:"result,omitempty"`
+	Preview                 bool            `json:"preview,omitempty"`
+	Truncated               bool            `json:"truncated,omitempty"`
+	IsNull                  bool            `json:"is_null,omitempty"`
+	IsUndefined             bool            `json:"is_undefined,omitempty"`
+	Logs                    []mode.LogEntry `json:"logs,omitempty"`
+	LogsTruncated           bool            `json:"logs_truncated,omitempty"`
+	LogsDropped             int             `json:"logs_dropped,omitempty"`
+	BackgroundLogs          []mode.LogEntry `json:"background_logs,omitempty"`
+	BackgroundLogsTruncated bool            `json:"background_logs_truncated,omitempty"`
+	BackgroundLogsDropped   int             `json:"background_logs_dropped,omitempty"`
+	Error                   *ToolError      `json:"error,omitempty"`
+	SessionClosed           bool            `json:"session_closed,omitempty"`
+	SessionRebuilt          bool            `json:"session_rebuilt,omitempty"`
+	Notice                  string          `json:"notice,omitempty"`
+	Unconfirmed             bool            `json:"unconfirmed,omitempty"`
+}
+
+func marshalToolFeedback(ev ToolCallResultEvent, bg *BackgroundLogsEvent) string {
+	p := toolFeedbackPayload{
+		Status:         ev.Status,
+		HasResult:      ev.HasResult,
+		Result:         ev.Result,
+		Preview:        ev.Preview,
+		Truncated:      ev.Truncated,
+		IsNull:         ev.IsNull,
+		IsUndefined:    ev.IsUndefined,
+		Logs:           ev.Logs,
+		LogsTruncated:  ev.LogsTruncated,
+		LogsDropped:    ev.LogsDropped,
+		Error:          ev.Error,
+		SessionClosed:  ev.SessionClosed,
+		SessionRebuilt: ev.SessionRebuilt,
+		Notice:         ev.Notice,
+		Unconfirmed:    ev.Unconfirmed,
+	}
+	if bg != nil {
+		p.BackgroundLogs = bg.Entries
+		p.BackgroundLogsTruncated = bg.Truncated
+		p.BackgroundLogsDropped = bg.Dropped
+	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return fmt.Sprintf(`{"status":%q}`, ev.Status)
+	}
+	return string(raw)
+}

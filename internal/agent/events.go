@@ -1,0 +1,143 @@
+package agent
+
+import (
+	"encoding/json"
+	"time"
+
+	"github.com/klarkxy/doro/internal/llm"
+	"github.com/klarkxy/doro/mode"
+)
+
+// EventType discriminates ACP-shaped agent loop events consumed by line mode,
+// --json output, ACP servers, TUI, and host embedders.
+type EventType string
+
+const (
+	// EventTextDelta streams assistant text chunks (ACP: session/update agent_message_chunk).
+	EventTextDelta EventType = "text_delta"
+	// EventThinkingDelta streams assistant reasoning chunks (ACP: session/update agent_thought_chunk).
+	EventThinkingDelta EventType = "thinking_delta"
+	// EventToolCallStart announces a validated tool invocation (ACP: session/update tool_call).
+	EventToolCallStart EventType = "tool_call_start"
+	// EventToolCallResult reports tool execution outcome (ACP: session/update tool_call_update).
+	EventToolCallResult EventType = "tool_call_result"
+	// EventBackgroundLogs reports asynchronous runtime logs buffered between turns (doro extension).
+	EventBackgroundLogs EventType = "background_logs"
+	// EventPermissionRequest asks the host for single-use approval (ACP: session/request_permission).
+	EventPermissionRequest EventType = "permission_request"
+	// EventPermissionReply records the host approval/denial decision (ACP: request_permission response).
+	EventPermissionReply EventType = "permission_reply"
+	// EventUsage reports actual model name and nullable provider token usage (doro extension).
+	EventUsage EventType = "usage"
+	// EventTurnEnd signals loop completion or control handoff (ACP: session/prompt response).
+	EventTurnEnd EventType = "turn_end"
+)
+
+// StopReason explains why RunTurn ended or handed control back to the host.
+type StopReason string
+
+const (
+	StopCompleted           StopReason = "completed"
+	StopMaxTurns            StopReason = "max_turns"
+	StopBudgetExhausted     StopReason = "budget_exhausted"
+	StopCanceled            StopReason = "canceled"
+	StopStreamError         StopReason = "stream_error"
+	StopPendingVerification StopReason = "pending_verification"
+	StopPermissionDenied    StopReason = "permission_denied"
+)
+
+// Event is a single JSON-serializable agent loop event shaped for ACP mapping.
+type Event struct {
+	Type              EventType               `json:"type"`
+	Seq               int64                   `json:"seq"`
+	Timestamp         time.Time               `json:"timestamp"`
+	Step              int                     `json:"step,omitempty"`
+	Text              string                  `json:"text,omitempty"`
+	Thinking          string                  `json:"thinking,omitempty"`
+	ToolCall          *ToolCallStartEvent     `json:"tool_call,omitempty"`
+	ToolResult        *ToolCallResultEvent    `json:"tool_result,omitempty"`
+	BackgroundLogs    *BackgroundLogsEvent    `json:"background_logs,omitempty"`
+	PermissionRequest *PermissionRequestEvent `json:"permission_request,omitempty"`
+	PermissionReply   *PermissionReplyEvent   `json:"permission_reply,omitempty"`
+	Usage             *UsageEvent             `json:"usage,omitempty"`
+	TurnEnd           *TurnEndEvent           `json:"turn_end,omitempty"`
+}
+
+// ToolCallStartEvent carries validated single-tool invocation inputs.
+type ToolCallStartEvent struct {
+	CallID       string          `json:"call_id"`
+	ToolName     string          `json:"tool_name"`
+	Code         string          `json:"code"`
+	Inputs       map[string]any  `json:"inputs,omitempty"`
+	RawArguments json.RawMessage `json:"raw_arguments,omitempty"`
+}
+
+// ToolCallResultEvent carries structured execution results for a tool call.
+type ToolCallResultEvent struct {
+	CallID         string          `json:"call_id"`
+	ToolName       string          `json:"tool_name"`
+	Status         string          `json:"status"`
+	IsError        bool            `json:"is_error,omitempty"`
+	HasResult      bool            `json:"has_result"`
+	Result         any             `json:"result,omitempty"`
+	Preview        bool            `json:"preview,omitempty"`
+	Truncated      bool            `json:"truncated,omitempty"`
+	IsNull         bool            `json:"is_null,omitempty"`
+	IsUndefined    bool            `json:"is_undefined,omitempty"`
+	Logs           []mode.LogEntry `json:"logs,omitempty"`
+	LogsTruncated  bool            `json:"logs_truncated,omitempty"`
+	LogsDropped    int             `json:"logs_dropped,omitempty"`
+	Error          *ToolError      `json:"error,omitempty"`
+	SessionClosed  bool            `json:"session_closed,omitempty"`
+	SessionRebuilt bool            `json:"session_rebuilt,omitempty"`
+	Notice         string          `json:"notice,omitempty"`
+	Unconfirmed    bool            `json:"unconfirmed,omitempty"`
+}
+
+// BackgroundLogsEvent carries background timer logs or unhandled promise rejections.
+type BackgroundLogsEvent struct {
+	CallID    string          `json:"call_id,omitempty"`
+	Entries   []mode.LogEntry `json:"entries"`
+	Truncated bool            `json:"truncated,omitempty"`
+	Dropped   int             `json:"dropped,omitempty"`
+}
+
+// PermissionRequestEvent requests a single-use approval from the host.
+type PermissionRequestEvent struct {
+	RequestID  string         `json:"request_id"`
+	CallID     string         `json:"call_id"`
+	ToolName   string         `json:"tool_name"`
+	Capability string         `json:"capability,omitempty"`
+	Reason     string         `json:"reason,omitempty"`
+	Code       string         `json:"code,omitempty"`
+	Inputs     map[string]any `json:"inputs,omitempty"`
+}
+
+// PermissionReplyEvent records a host permission decision.
+// Scope is always "once": a single loop run cannot grant future/persistent permissions.
+type PermissionReplyEvent struct {
+	RequestID string             `json:"request_id"`
+	CallID    string             `json:"call_id"`
+	Decision  PermissionDecision `json:"decision"`
+	Reason    string             `json:"reason,omitempty"`
+	Scope     string             `json:"scope"`
+}
+
+// UsageEvent reports model identity and nullable token metrics from the provider.
+type UsageEvent struct {
+	Model string    `json:"model,omitempty"`
+	Usage llm.Usage `json:"usage"`
+}
+
+// TurnEndEvent concludes a RunTurn invocation with a normalized StopReason.
+type TurnEndEvent struct {
+	StopReason    StopReason `json:"stop_reason"`
+	FinalText     string     `json:"final_text,omitempty"`
+	Model         string     `json:"model,omitempty"`
+	Steps         int        `json:"steps"`
+	ToolCalls     int        `json:"tool_calls"`
+	SessionClosed bool       `json:"session_closed,omitempty"`
+	Notice        string     `json:"notice,omitempty"`
+	Error         string     `json:"error,omitempty"`
+	Usage         *llm.Usage `json:"usage,omitempty"`
+}

@@ -1,0 +1,223 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"time"
+
+	"github.com/klarkxy/doro/mode"
+)
+
+const (
+	// StatusCompleted matches a successful JS turn.
+	StatusCompleted = string(mode.StatusCompleted)
+	// StatusPermissionDenied indicates host permission denial.
+	StatusPermissionDenied = "permission_denied"
+	// StatusCapabilityMissing indicates the requested tool or runtime capability is unavailable.
+	StatusCapabilityMissing = "capability_missing"
+	// StatusInvalidArguments indicates malformed tool input arguments from the model.
+	StatusInvalidArguments = "invalid_arguments"
+	// StatusUnconfirmedWrite indicates a side-effecting call lost its receipt and requires host verification.
+	StatusUnconfirmedWrite = "unconfirmed_write"
+	// StatusBudgetExhausted indicates tool execution was skipped due to budget exhaustion.
+	StatusBudgetExhausted = "budget_exhausted"
+)
+
+var (
+	// ErrUnconfirmedWrite signals that an execution may have performed a write
+	// before losing its receipt/confirmation. The loop must hand control back
+	// with StopPendingVerification instead of replaying.
+	ErrUnconfirmedWrite = errors.New("agent: unconfirmed write outcome, verification required")
+
+	// ErrCapabilityMissing signals that a required capability is not mounted or enabled.
+	ErrCapabilityMissing = errors.New("agent: requested capability is not available")
+)
+
+// ToolError is a structured, JSON-serializable execution error returned to the model and event consumers.
+type ToolError struct {
+	Status   string            `json:"status,omitempty"`
+	Code     string            `json:"code,omitempty"`
+	Message  string            `json:"message"`
+	Filename string            `json:"filename,omitempty"`
+	Line     int               `json:"line,omitempty"`
+	Column   int               `json:"column,omitempty"`
+	Stack    []mode.StackFrame `json:"stack,omitempty"`
+}
+
+// ExecRequest describes a single code-execution invocation dispatched by the loop.
+type ExecRequest struct {
+	CallID   string
+	ToolName string
+	Code     string
+	Inputs   map[string]any
+	Timeout  time.Duration
+}
+
+// ExecResult describes the structured outcome returned by a Runner.
+type ExecResult struct {
+	SessionID               string
+	Status                  string
+	HasResult               bool
+	Value                   any
+	Preview                 bool
+	Truncated               bool
+	IsNull                  bool
+	IsUndefined             bool
+	Logs                    []mode.LogEntry
+	LogsTruncated           bool
+	LogsDropped             int
+	BackgroundLogs          []mode.LogEntry
+	BackgroundLogsTruncated bool
+	BackgroundLogsDropped   int
+	SessionClosed           bool
+	SessionRebuilt          bool
+	Notice                  string
+	Error                   *ToolError
+	Unconfirmed             bool
+	CapabilityMissing       bool
+}
+
+// Runner abstracts the single code-execution window so callers can plug in a
+// real *mode.Session (via SessionRunner) or a mock executor.
+type Runner interface {
+	Execute(ctx context.Context, req ExecRequest) (ExecResult, error)
+	Closed() bool
+}
+
+// RunnerFunc adapts a function into a Runner whose Closed() reports false.
+type RunnerFunc func(ctx context.Context, req ExecRequest) (ExecResult, error)
+
+// Execute invokes f.
+func (f RunnerFunc) Execute(ctx context.Context, req ExecRequest) (ExecResult, error) {
+	return f(ctx, req)
+}
+
+// Closed always returns false for stateless RunnerFunc adapters.
+func (f RunnerFunc) Closed() bool {
+	return false
+}
+
+// SessionRunner adapts a persistent *mode.Session to the Runner interface.
+// Canceling ctx during Execute destroys the underlying window (identical to
+// timeout semantics) and marks SessionClosed=true with a lost-variables notice.
+type SessionRunner struct {
+	mu   sync.Mutex
+	sess *mode.Session
+}
+
+// NewSessionRunner wraps an existing *mode.Session.
+func NewSessionRunner(sess *mode.Session) *SessionRunner {
+	return &SessionRunner{sess: sess}
+}
+
+// Session returns the underlying *mode.Session.
+func (r *SessionRunner) Session() *mode.Session {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.sess
+}
+
+// Closed reports whether the underlying session is nil or already closed.
+func (r *SessionRunner) Closed() bool {
+	r.mu.Lock()
+	sess := r.sess
+	r.mu.Unlock()
+	return sess == nil || sess.Closed()
+}
+
+// Close closes the underlying session if present.
+func (r *SessionRunner) Close() error {
+	r.mu.Lock()
+	sess := r.sess
+	r.mu.Unlock()
+	if sess == nil {
+		return nil
+	}
+	return sess.Close()
+}
+
+// Execute submits code and inputs to the wrapped *mode.Session.
+func (r *SessionRunner) Execute(ctx context.Context, req ExecRequest) (ExecResult, error) {
+	r.mu.Lock()
+	sess := r.sess
+	r.mu.Unlock()
+
+	if sess == nil {
+		return ExecResult{
+			Status:            StatusCapabilityMissing,
+			SessionClosed:     true,
+			CapabilityMissing: true,
+			Error: &ToolError{
+				Status:  StatusCapabilityMissing,
+				Code:    "no_session",
+				Message: "no runtime window is attached",
+			},
+		}, ErrCapabilityMissing
+	}
+
+	res, err := sess.Submit(ctx, mode.Request{
+		Code:    req.Code,
+		Inputs:  req.Inputs,
+		Timeout: req.Timeout,
+	})
+
+	// Enforce Ctrl+C/cancel parity with timeout: if ctx was canceled during JS
+	// execution, guarantee the window is destroyed so no half-executed state survives.
+	if (ctx.Err() != nil || res.Status == mode.StatusCanceled || res.Status == mode.StatusTimeout) && !sess.Closed() {
+		_ = sess.Close()
+		res.SessionClosed = true
+	}
+
+	out := ExecResult{
+		SessionID:               res.SessionID,
+		Status:                  string(res.Status),
+		HasResult:               res.HasResult,
+		Value:                   res.Value,
+		Preview:                 res.Preview,
+		Truncated:               res.Truncated,
+		IsNull:                  res.IsNull,
+		IsUndefined:             res.IsUndefined,
+		Logs:                    res.Logs,
+		LogsTruncated:           res.LogsTruncated,
+		LogsDropped:             res.LogsDropped,
+		BackgroundLogs:          res.BackgroundLogs,
+		BackgroundLogsTruncated: res.BackgroundLogsTruncated,
+		BackgroundLogsDropped:   res.BackgroundLogsDropped,
+		SessionClosed:           res.SessionClosed || sess.Closed(),
+	}
+
+	if res.Error != nil {
+		out.Error = &ToolError{
+			Status:   string(res.Error.Status),
+			Message:  res.Error.Message,
+			Filename: res.Error.Filename,
+			Line:     res.Error.Line,
+			Column:   res.Error.Column,
+			Stack:    res.Error.Stack,
+		}
+	}
+
+	switch res.Status {
+	case mode.StatusCanceled:
+		out.Notice = "Execution interrupted; the JS window was destroyed and previous variables were lost."
+	case mode.StatusTimeout:
+		out.Notice = "Execution timed out; the JS window was destroyed and previous variables were lost."
+	}
+
+	if out.Status == "" {
+		if err != nil {
+			out.Status = string(mode.StatusRuntimeError)
+		} else {
+			out.Status = StatusCompleted
+		}
+	}
+	if err != nil && out.Error == nil {
+		out.Error = &ToolError{
+			Status:  out.Status,
+			Message: err.Error(),
+		}
+	}
+
+	return out, err
+}

@@ -113,3 +113,71 @@ func TestMode_ErrorLineMappingAndSingleEvalSurface(t *testing.T) {
 		t.Fatalf("mode.Error cross-turn stack lines mismatch: %+v", me.Stack)
 	}
 }
+
+func TestMode_ControlledCommonJSAndIsolation(t *testing.T) {
+	reg := mode.NewStaticRegistry(nil)
+	if err := reg.RegisterNative("tests", map[string]any{
+		"list": mode.NewFunc("tests.list", func(context.Context, []any) (any, error) {
+			return []map[string]any{
+				{"name": "parser", "ok": false},
+				{"name": "queue", "ok": true},
+			}, nil
+		}),
+	}); err != nil {
+		t.Fatalf("RegisterNative: %v", err)
+	}
+	if err := reg.RegisterPackage("analyzer", map[string]string{
+		"package.json": `{"name":"analyzer","exports":{".":{"require":"./index.cjs"}}}`,
+		"index.cjs": `
+			const tests = require("tests");
+			let runs = 0;
+			exports.failedNames = async function() {
+				runs++;
+				const rows = await tests.list();
+				return { runs, names: rows.filter(r => !r.ok).map(r => r.name) };
+			};
+		`,
+	}); err != nil {
+		t.Fatalf("RegisterPackage analyzer: %v", err)
+	}
+
+	s1, err := mode.New(mode.Options{
+		DefaultTimeout: 5 * time.Second,
+		Modules:        reg,
+		ModuleLimits:   mode.ModuleLimits{MaxDepth: 8, MaxModules: 16},
+	})
+	if err != nil {
+		t.Fatalf("mode.New s1: %v", err)
+	}
+	defer s1.Close()
+
+	s2, err := mode.New(mode.Options{
+		DefaultTimeout: 5 * time.Second,
+		Modules:        reg,
+	})
+	if err != nil {
+		t.Fatalf("mode.New s2: %v", err)
+	}
+	defer s2.Close()
+
+	ctx := context.Background()
+	r1, err := s1.Submit(ctx, mode.Request{Code: `await require("analyzer").failedNames()`})
+	if err != nil || !reflect.DeepEqual(r1.Value, map[string]any{"runs": int64(1), "names": []any{"parser"}}) {
+		t.Fatalf("s1 turn 1 = (%+v, %v)", r1, err)
+	}
+	// Turn 2 in s1 reuses cached analyzer (runs == 2).
+	r2, err := s1.Submit(ctx, mode.Request{Code: `await require("analyzer").failedNames()`})
+	if err != nil || !reflect.DeepEqual(r2.Value, map[string]any{"runs": int64(2), "names": []any{"parser"}}) {
+		t.Fatalf("s1 turn 2 = (%+v, %v)", r2, err)
+	}
+	// s2 has its own isolated cache (runs == 1).
+	rS2, err := s2.Submit(ctx, mode.Request{Code: `await require("analyzer").failedNames()`})
+	if err != nil || !reflect.DeepEqual(rS2.Value, map[string]any{"runs": int64(1), "names": []any{"parser"}}) {
+		t.Fatalf("s2 turn 1 = (%+v, %v)", rS2, err)
+	}
+
+	// Host OS path rejected with mode.ErrInvalidSpecifier.
+	if _, err := s1.Submit(ctx, mode.Request{Code: `require("/etc/passwd")`}); !errors.Is(err, mode.ErrInvalidSpecifier) {
+		t.Fatalf("expected mode.ErrInvalidSpecifier for /etc/passwd, got %v", err)
+	}
+}

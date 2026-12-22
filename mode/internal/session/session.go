@@ -126,6 +126,10 @@ type Options struct {
 	// InputLimits bounds nesting depth and estimated byte size of structured values
 	// crossing the Go <-> JS boundary. Zero values use defaults (depth 32, 1 MiB).
 	InputLimits InputLimits
+
+	// ModuleLimits bounds CommonJS module loading depth, distinct module count,
+	// and total source bytes loaded per session. Zero values use defaults.
+	ModuleLimits modules.Limits
 }
 
 // Request describes one turn submitted to a Session.
@@ -169,8 +173,9 @@ func New(opts Options) (*Session, error) {
 	}
 
 	rt, err := engine.NewRuntime(engine.RuntimeOptions{
-		Modules:     opts.Modules,
-		InputLimits: opts.InputLimits,
+		Modules:      opts.Modules,
+		InputLimits:  opts.InputLimits,
+		ModuleLimits: opts.ModuleLimits,
 		OnConsole: func(entry engine.ConsoleEntry) {
 			s.appendConsole(LogEntry{Level: entry.Level, Message: entry.Message}, entry.Background)
 		},

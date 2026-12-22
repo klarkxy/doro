@@ -1,0 +1,512 @@
+package engine
+
+import (
+	"errors"
+	"math"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/dop251/goja"
+)
+
+const (
+	// maxTimerDelayMs matches the 32-bit signed integer millisecond bound used by
+	// Node.js and browsers so time.Duration conversion cannot overflow.
+	maxTimerDelayMs = math.MaxInt32
+	minInterval     = time.Millisecond
+)
+
+var errLoopTerminated = errors.New("event loop terminated")
+
+// PromiseRejectionEvent captures a Promise rejection lifecycle event reported
+// by goja's HostPromiseRejectionTracker.
+type PromiseRejectionEvent struct {
+	Handled bool
+	Reason  string
+	Err     *EvalError
+}
+
+// EventLoopConfig configures hooks on an EventLoop.
+type EventLoopConfig struct {
+	// OnTimerError is called on the event loop goroutine when a timer or immediate
+	// callback throws an uncaught JS error (excluding loop termination interrupts).
+	OnTimerError func(err *EvalError)
+
+	// OnPromiseRejection is called on the event loop goroutine whenever goja
+	// invokes its HostPromiseRejectionTracker (both reject and handle operations).
+	OnPromiseRejection func(evt PromiseRejectionEvent)
+
+	// OnJobComplete is called on the event loop goroutine after each queued job
+	// finishes executing (when the loop is not closing).
+	OnJobComplete func()
+
+	// MapError converts a goja execution error to a structured EvalError.
+	MapError func(err error) *EvalError
+
+	// MapRejection converts a rejected goja.Value to a structured EvalError.
+	MapRejection func(reason goja.Value) *EvalError
+}
+
+type timerEntry struct {
+	id         int64
+	ownerScope int64
+	interval   bool
+	immediate  bool
+	delay      time.Duration
+	fn         goja.Callable
+	args       []goja.Value
+	timer      *time.Timer
+	canceled   bool
+}
+
+// EventLoop owns a single goja.Runtime and runs all JS execution and timer
+// callbacks sequentially on one dedicated goroutine.
+type EventLoop struct {
+	vm *goja.Runtime
+
+	mu          sync.Mutex
+	closing     bool
+	closed      bool
+	jobs        []func(*goja.Runtime)
+	timers      map[int64]*timerEntry
+	nextTimerID int64
+
+	// activeScope holds the ID of the currently active foreground turn (0 when idle).
+	// inTimer and execScope are accessed exclusively on the single loop goroutine.
+	activeScope atomic.Int64
+	inTimer     bool
+	execScope   int64
+
+	wakeupCh chan struct{}
+	doneCh   chan struct{}
+
+	onTimerError       func(err *EvalError)
+	onPromiseRejection func(evt PromiseRejectionEvent)
+	onJobComplete      func()
+	mapError           func(err error) *EvalError
+	mapRejection       func(reason goja.Value) *EvalError
+}
+
+// NewEventLoop creates a new EventLoop with its own goja.Runtime, installs
+// setTimeout/setInterval/setImmediate and clear* globals, registers the Promise
+// rejection tracker, and starts the single loop goroutine.
+func NewEventLoop(cfg EventLoopConfig) *EventLoop {
+	vm := goja.New()
+	l := &EventLoop{
+		vm:                 vm,
+		timers:             make(map[int64]*timerEntry),
+		wakeupCh:           make(chan struct{}, 1),
+		doneCh:             make(chan struct{}),
+		onTimerError:       cfg.OnTimerError,
+		onPromiseRejection: cfg.OnPromiseRejection,
+		onJobComplete:      cfg.OnJobComplete,
+		mapError:           cfg.MapError,
+		mapRejection:       cfg.MapRejection,
+	}
+	if l.mapError == nil {
+		l.mapError = defaultMapLoopError
+	}
+	if l.mapRejection == nil {
+		l.mapRejection = defaultMapLoopRejection
+	}
+
+	l.installGlobals()
+	vm.SetPromiseRejectionTracker(func(p *goja.Promise, op goja.PromiseRejectionOperation) {
+		if l.onPromiseRejection == nil || l.IsClosing() {
+			return
+		}
+		var reason goja.Value
+		if p != nil {
+			reason = p.Result()
+		}
+		l.onPromiseRejection(PromiseRejectionEvent{
+			Handled: op == goja.PromiseRejectionHandle,
+			Reason:  safeValueString(reason),
+			Err:     l.mapRejection(reason),
+		})
+	})
+
+	go l.run()
+	return l
+}
+
+// SetActiveScope updates the active foreground turn scope (0 when no turn is running).
+func (l *EventLoop) SetActiveScope(scope int64) {
+	l.activeScope.Store(scope)
+}
+
+// IsBackgroundExecution reports whether code currently executing on the loop
+// goroutine belongs to a background context (either no foreground turn is active,
+// or a timer callback from a prior turn is firing). Must be called on the loop goroutine.
+func (l *EventLoop) IsBackgroundExecution() bool {
+	active := l.activeScope.Load()
+	if active == 0 {
+		return true
+	}
+	if l.inTimer && l.execScope != active {
+		return true
+	}
+	return false
+}
+
+func (l *EventLoop) currentOwnerScope() int64 {
+	if l.inTimer {
+		return l.execScope
+	}
+	return l.activeScope.Load()
+}
+
+func (l *EventLoop) installGlobals() {
+	_ = l.vm.Set("setTimeout", l.jsSetTimeout)
+	_ = l.vm.Set("clearTimeout", l.jsClearTimer)
+	_ = l.vm.Set("setInterval", l.jsSetInterval)
+	_ = l.vm.Set("clearInterval", l.jsClearTimer)
+	_ = l.vm.Set("setImmediate", l.jsSetImmediate)
+	_ = l.vm.Set("clearImmediate", l.jsClearTimer)
+}
+
+// RunOnLoop queues fn to execute on the event loop goroutine.
+// It returns false and discards fn if the loop is terminating or terminated.
+func (l *EventLoop) RunOnLoop(fn func(*goja.Runtime)) bool {
+	if fn == nil {
+		return false
+	}
+	l.mu.Lock()
+	if l.closing || l.closed {
+		l.mu.Unlock()
+		return false
+	}
+	l.jobs = append(l.jobs, fn)
+	l.mu.Unlock()
+	l.signal()
+	return true
+}
+
+// Interrupt requests interruption of currently running JS code.
+// It is safe to call from any goroutine.
+func (l *EventLoop) Interrupt(v any) {
+	l.vm.Interrupt(v)
+}
+
+// ClearInterruptIfActive clears a pending runtime interrupt only when the loop
+// is not closing, preventing a race that could clear Terminate's interrupt.
+func (l *EventLoop) ClearInterruptIfActive() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.closing && !l.closed {
+		l.vm.ClearInterrupt()
+	}
+}
+
+// IsClosing reports whether Terminate has been initiated or completed.
+func (l *EventLoop) IsClosing() bool {
+	l.mu.Lock()
+	closing := l.closing || l.closed
+	l.mu.Unlock()
+	return closing
+}
+
+// ActiveTimers returns the number of currently registered active timers/immediates.
+func (l *EventLoop) ActiveTimers() int {
+	l.mu.Lock()
+	n := len(l.timers)
+	l.mu.Unlock()
+	return n
+}
+
+// Terminate stops all pending timers, discards unstarted jobs, interrupts any
+// running JS, and waits until the loop goroutine exits. It is safe to call
+// multiple times concurrently or sequentially.
+func (l *EventLoop) Terminate() {
+	l.mu.Lock()
+	if l.closing {
+		l.mu.Unlock()
+		<-l.doneCh
+		return
+	}
+	l.closing = true
+	for id, entry := range l.timers {
+		entry.canceled = true
+		if entry.timer != nil {
+			entry.timer.Stop()
+		}
+		delete(l.timers, id)
+	}
+	l.jobs = nil
+	// Interrupt while holding l.mu so ClearInterruptIfActive cannot race and clear it.
+	l.vm.Interrupt(errLoopTerminated)
+	l.mu.Unlock()
+
+	l.signal()
+	<-l.doneCh
+}
+
+func (l *EventLoop) signal() {
+	select {
+	case l.wakeupCh <- struct{}{}:
+	default:
+	}
+}
+
+func (l *EventLoop) run() {
+	defer close(l.doneCh)
+	for {
+		l.mu.Lock()
+		if l.closing {
+			l.jobs = nil
+			l.closed = true
+			l.mu.Unlock()
+			return
+		}
+		if len(l.jobs) == 0 {
+			l.mu.Unlock()
+			<-l.wakeupCh
+			continue
+		}
+		job := l.jobs[0]
+		l.jobs[0] = nil
+		l.jobs = l.jobs[1:]
+		if len(l.jobs) == 0 {
+			l.jobs = nil
+		}
+		l.mu.Unlock()
+
+		job(l.vm)
+
+		if l.onJobComplete != nil && !l.IsClosing() {
+			l.onJobComplete()
+		}
+	}
+}
+
+func (l *EventLoop) jsSetTimeout(call goja.FunctionCall) goja.Value {
+	return l.scheduleTimer(call, false)
+}
+
+func (l *EventLoop) jsSetInterval(call goja.FunctionCall) goja.Value {
+	return l.scheduleTimer(call, true)
+}
+
+func (l *EventLoop) scheduleTimer(call goja.FunctionCall, interval bool) goja.Value {
+	cb, ok := goja.AssertFunction(call.Argument(0))
+	if !ok {
+		panic(l.vm.NewTypeError("Callback must be a function"))
+	}
+
+	delay := parseDelay(call.Argument(1))
+	if interval && delay < minInterval {
+		delay = minInterval
+	}
+
+	var args []goja.Value
+	if len(call.Arguments) > 2 {
+		args = make([]goja.Value, len(call.Arguments)-2)
+		copy(args, call.Arguments[2:])
+	}
+	ownerScope := l.currentOwnerScope()
+
+	l.mu.Lock()
+	l.nextTimerID++
+	id := l.nextTimerID
+	if l.closing || l.closed {
+		l.mu.Unlock()
+		return l.vm.ToValue(id)
+	}
+	entry := &timerEntry{
+		id:         id,
+		ownerScope: ownerScope,
+		interval:   interval,
+		delay:      delay,
+		fn:         cb,
+		args:       args,
+	}
+	l.timers[id] = entry
+	entry.timer = time.AfterFunc(delay, func() {
+		l.fireTimer(id, entry)
+	})
+	l.mu.Unlock()
+
+	return l.vm.ToValue(id)
+}
+
+func (l *EventLoop) jsSetImmediate(call goja.FunctionCall) goja.Value {
+	cb, ok := goja.AssertFunction(call.Argument(0))
+	if !ok {
+		panic(l.vm.NewTypeError("Callback must be a function"))
+	}
+
+	var args []goja.Value
+	if len(call.Arguments) > 1 {
+		args = make([]goja.Value, len(call.Arguments)-1)
+		copy(args, call.Arguments[1:])
+	}
+	ownerScope := l.currentOwnerScope()
+
+	l.mu.Lock()
+	l.nextTimerID++
+	id := l.nextTimerID
+	if l.closing || l.closed {
+		l.mu.Unlock()
+		return l.vm.ToValue(id)
+	}
+	entry := &timerEntry{
+		id:         id,
+		ownerScope: ownerScope,
+		immediate:  true,
+		fn:         cb,
+		args:       args,
+	}
+	l.timers[id] = entry
+	l.jobs = append(l.jobs, func(*goja.Runtime) {
+		l.execImmediate(id, entry)
+	})
+	l.mu.Unlock()
+	l.signal()
+
+	return l.vm.ToValue(id)
+}
+
+func (l *EventLoop) jsClearTimer(call goja.FunctionCall) goja.Value {
+	id, ok := parseTimerID(call.Argument(0))
+	if !ok {
+		return goja.Undefined()
+	}
+	l.mu.Lock()
+	if entry, exists := l.timers[id]; exists {
+		entry.canceled = true
+		if entry.timer != nil {
+			entry.timer.Stop()
+		}
+		delete(l.timers, id)
+	}
+	l.mu.Unlock()
+	return goja.Undefined()
+}
+
+func (l *EventLoop) fireTimer(id int64, entry *timerEntry) {
+	l.mu.Lock()
+	if l.closing || l.closed || entry.canceled {
+		l.mu.Unlock()
+		return
+	}
+	if !entry.interval {
+		delete(l.timers, id)
+	}
+	l.jobs = append(l.jobs, func(*goja.Runtime) {
+		l.execTimer(id, entry)
+	})
+	l.mu.Unlock()
+	l.signal()
+}
+
+func (l *EventLoop) execTimer(id int64, entry *timerEntry) {
+	l.mu.Lock()
+	if l.closing || l.closed || entry.canceled {
+		l.mu.Unlock()
+		return
+	}
+	l.mu.Unlock()
+
+	l.inTimer = true
+	l.execScope = entry.ownerScope
+	_, err := entry.fn(goja.Undefined(), entry.args...)
+	l.inTimer = false
+	l.execScope = 0
+
+	if err != nil {
+		if l.IsClosing() {
+			return
+		}
+		var intErr *goja.InterruptedError
+		if !errors.As(err, &intErr) && l.onTimerError != nil {
+			l.onTimerError(l.mapError(err))
+		}
+	}
+
+	if !entry.interval {
+		return
+	}
+
+	l.mu.Lock()
+	if l.closing || l.closed || entry.canceled {
+		delete(l.timers, id)
+		l.mu.Unlock()
+		return
+	}
+	entry.timer = time.AfterFunc(entry.delay, func() {
+		l.fireTimer(id, entry)
+	})
+	l.mu.Unlock()
+}
+
+func (l *EventLoop) execImmediate(id int64, entry *timerEntry) {
+	l.mu.Lock()
+	if l.closing || l.closed || entry.canceled {
+		delete(l.timers, id)
+		l.mu.Unlock()
+		return
+	}
+	delete(l.timers, id)
+	l.mu.Unlock()
+
+	l.inTimer = true
+	l.execScope = entry.ownerScope
+	_, err := entry.fn(goja.Undefined(), entry.args...)
+	l.inTimer = false
+	l.execScope = 0
+
+	if err != nil {
+		if l.IsClosing() {
+			return
+		}
+		var intErr *goja.InterruptedError
+		if !errors.As(err, &intErr) && l.onTimerError != nil {
+			l.onTimerError(l.mapError(err))
+		}
+	}
+}
+
+func parseDelay(v goja.Value) time.Duration {
+	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
+		return 0
+	}
+	f := v.ToFloat()
+	if math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 {
+		return 0
+	}
+	if f > maxTimerDelayMs {
+		f = maxTimerDelayMs
+	}
+	return time.Duration(int64(f)) * time.Millisecond
+}
+
+func parseTimerID(v goja.Value) (int64, bool) {
+	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
+		return 0, false
+	}
+	f := v.ToFloat()
+	if math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 {
+		return 0, false
+	}
+	id := int64(f)
+	if float64(id) != math.Trunc(f) {
+		return 0, false
+	}
+	return id, true
+}
+
+func defaultMapLoopError(err error) *EvalError {
+	return &EvalError{
+		Kind:    ErrKindRuntime,
+		Message: err.Error(),
+		Cause:   err,
+	}
+}
+
+func defaultMapLoopRejection(reason goja.Value) *EvalError {
+	return &EvalError{
+		Kind:    ErrKindRuntime,
+		Message: safeValueString(reason),
+	}
+}

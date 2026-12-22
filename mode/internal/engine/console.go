@@ -1,0 +1,140 @@
+package engine
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/dop251/goja"
+)
+
+// ConsoleEntry represents a single captured console output record.
+type ConsoleEntry struct {
+	Level      string
+	Message    string
+	Background bool
+}
+
+func installConsole(vm *goja.Runtime, isBackground func() bool, sink func(ConsoleEntry)) {
+	consoleObj := vm.NewObject()
+	emit := func(level string) func(goja.FunctionCall) goja.Value {
+		return func(call goja.FunctionCall) goja.Value {
+			parts := make([]string, len(call.Arguments))
+			for i, arg := range call.Arguments {
+				parts[i] = formatConsoleArg(vm, arg)
+			}
+			if sink != nil {
+				bg := false
+				if isBackground != nil {
+					bg = isBackground()
+				}
+				sink(ConsoleEntry{
+					Level:      level,
+					Message:    strings.Join(parts, " "),
+					Background: bg,
+				})
+			}
+			return goja.Undefined()
+		}
+	}
+
+	_ = consoleObj.Set("log", emit("log"))
+	_ = consoleObj.Set("info", emit("info"))
+	_ = consoleObj.Set("warn", emit("warn"))
+	_ = consoleObj.Set("error", emit("error"))
+	_ = consoleObj.Set("debug", emit("debug"))
+	_ = vm.Set("console", consoleObj)
+}
+
+func formatConsoleArg(vm *goja.Runtime, v goja.Value) string {
+	if v == nil || goja.IsUndefined(v) {
+		return "undefined"
+	}
+	if goja.IsNull(v) {
+		return "null"
+	}
+	if obj, ok := v.(*goja.Object); ok {
+		switch obj.ClassName() {
+		case "Error", "Function", "RegExp", "Date", "Symbol":
+			return safeValueString(obj)
+		}
+		if s, ok := tryJSONStringify(vm, obj); ok {
+			return s
+		}
+		return safeValueString(obj)
+	}
+	return safeValueString(v)
+}
+
+func tryJSONStringify(vm *goja.Runtime, v goja.Value) (string, bool) {
+	jsonVal := vm.Get("JSON")
+	if jsonVal == nil || goja.IsUndefined(jsonVal) || goja.IsNull(jsonVal) {
+		return "", false
+	}
+	jsonObj := jsonVal.ToObject(vm)
+	stringify, ok := goja.AssertFunction(jsonObj.Get("stringify"))
+	if !ok {
+		return "", false
+	}
+	res, err := stringify(jsonObj, v)
+	if err != nil || res == nil || goja.IsUndefined(res) {
+		return "", false
+	}
+	return safeValueString(res), true
+}
+
+func safeToString(v goja.Value) (out string, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("%v", r)
+		}
+	}()
+	return v.String(), nil
+}
+
+// safeValueString converts a goja.Value to string without panicking on
+// null-prototype objects (Object.create(null)) or throwing toString() methods.
+func safeValueString(v goja.Value) string {
+	if v == nil || goja.IsUndefined(v) {
+		return "undefined"
+	}
+	if goja.IsNull(v) {
+		return "null"
+	}
+	if s, err := safeToString(v); err == nil {
+		return s
+	}
+	if obj, ok := v.(*goja.Object); ok {
+		if cls := obj.ClassName(); cls != "" {
+			return "[object " + cls + "]"
+		}
+	}
+	return "[unprintable value]"
+}
+
+// safeGetProp reads a property from a goja.Object without panicking if a getter throws.
+func safeGetProp(obj *goja.Object, name string) (val goja.Value, ok bool) {
+	if obj == nil {
+		return nil, false
+	}
+	defer func() {
+		if recover() != nil {
+			val = nil
+			ok = false
+		}
+	}()
+	return obj.Get(name), true
+}
+
+// safeExport exports a goja.Object without panicking on exotic objects or throwing getters.
+func safeExport(obj *goja.Object) (val any, ok bool) {
+	if obj == nil {
+		return nil, false
+	}
+	defer func() {
+		if recover() != nil {
+			val = nil
+			ok = false
+		}
+	}()
+	return obj.Export(), true
+}

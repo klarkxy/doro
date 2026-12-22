@@ -1,0 +1,627 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/llm"
+	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/mode"
+)
+
+func scriptedTwoStepClient() *llm.MockClient {
+	return llm.NewMockClient(
+		// Step 1: stream text + emit run_code tool call using side-effecting host module.
+		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "Computing... "})
+			tc := llm.ToolCall{
+				ID:        "call-1",
+				Name:      "run_code",
+				Arguments: json.RawMessage(`{"code":"const s = require(\"parity/store\"); console.log(\"store-step\"); s.add(21); s.add(21)"}`),
+			}
+			_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
+			u := llm.Usage{InputTokens: llm.Int64Ptr(12), OutputTokens: llm.Int64Ptr(8)}
+			_ = emit(llm.Event{Type: llm.EventUsage, Model: "mock-model-v1", Usage: &u})
+			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonToolUse})
+			return llm.Response{
+				Model:      "mock-model-v1",
+				Content:    "Computing... ",
+				ToolCalls:  []llm.ToolCall{tc},
+				Usage:      u,
+				StopReason: llm.StopReasonToolUse,
+			}, nil
+		},
+		// Step 2: read tool_result from history and emit final answer.
+		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			answer := "Answer is 42."
+			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "Answer is "})
+			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "42."})
+			u := llm.Usage{InputTokens: llm.Int64Ptr(20), OutputTokens: llm.Int64Ptr(5)}
+			_ = emit(llm.Event{Type: llm.EventUsage, Model: "mock-model-v1", Usage: &u})
+			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
+			return llm.Response{
+				Model:      "mock-model-v1",
+				Content:    answer,
+				Usage:      u,
+				StopReason: llm.StopReasonEndTurn,
+			}, nil
+		},
+	)
+}
+
+func TestAgent_ThreeWayParityLineModePrintJSONAndInProcess(t *testing.T) {
+	type parityOutcome struct {
+		finalText      string
+		sideEffectSum  int64
+		permissionHits int32
+		toolResults    []string
+	}
+
+	makeStorePreset := func(sum *atomic.Int64) preset.Preset {
+		return preset.FuncPreset{
+			PresetName:        "parity",
+			PresetDescription: "test store with observable side effects",
+			ApplyFunc: func(ctx context.Context, opts preset.ApplyOptions, reg *mode.StaticRegistry) error {
+				return reg.RegisterNative("parity/store", map[string]any{
+					"add": mode.NewSyncFunc("parity/store.add", func(_ context.Context, args []any) (any, error) {
+						n, ok := args[0].(int64)
+						if !ok {
+							return nil, mode.ErrInvalidArgument
+						}
+						return sum.Add(n), nil
+					}),
+				})
+			},
+		}
+	}
+
+	makeDecider := func(hits *atomic.Int32) agent.PermissionDecider {
+		return agent.PermissionDeciderFunc(func(_ context.Context, req agent.PermissionRequest) (agent.PermissionReply, error) {
+			hits.Add(1)
+			return agent.PermissionReply{Decision: agent.PermissionAllow, Reason: "approved-once"}, nil
+		})
+	}
+
+	// (a) Interactive line mode (`doro --trust-mode --preset parity`).
+	var lineSum atomic.Int64
+	var linePerm atomic.Int32
+	appLine, outLine, errLine := newTestApp("compute 21+21\n.exit\n", emptyEnv)
+	if err := appLine.Presets.Register(makeStorePreset(&lineSum)); err != nil {
+		t.Fatalf("register parity preset: %v", err)
+	}
+	appLine.LLMClient = scriptedTwoStepClient()
+	appLine.PermissionDecider = makeDecider(&linePerm)
+	if code := appLine.Run([]string{"--trust-mode", "--preset", "parity"}); code != ExitOK {
+		t.Fatalf("line mode exit = %d, stderr = %q", code, errLine.String())
+	}
+	if !strings.Contains(errLine.String(), "[log] store-step") || !strings.Contains(errLine.String(), "[result] 42") {
+		t.Fatalf("line mode missing tool log/result on stderr:\n%s", errLine.String())
+	}
+	if !strings.Contains(errLine.String(), "[usage] model=mock-model-v1 in=32 out=13") {
+		t.Fatalf("line mode missing aggregated usage on stderr:\n%s", errLine.String())
+	}
+	outA := parityOutcome{
+		finalText:      strings.TrimSpace(outLine.String()),
+		sideEffectSum:  lineSum.Load(),
+		permissionHits: linePerm.Load(),
+	}
+
+	// (b) One-shot `-p --json` (`doro -p "compute 21+21" --json --trust-mode --preset parity`).
+	var jsonSum atomic.Int64
+	var jsonPerm atomic.Int32
+	appJSON, outJSON, errJSON := newTestApp("", emptyEnv)
+	if err := appJSON.Presets.Register(makeStorePreset(&jsonSum)); err != nil {
+		t.Fatalf("register parity preset: %v", err)
+	}
+	appJSON.LLMClient = scriptedTwoStepClient()
+	appJSON.PermissionDecider = makeDecider(&jsonPerm)
+	if code := appJSON.Run([]string{"-p", "compute 21+21", "--json", "--trust-mode", "--preset", "parity"}); code != ExitOK {
+		t.Fatalf("-p --json exit = %d, stderr = %q", code, errJSON.String())
+	}
+	rawLines := strings.Split(strings.TrimSpace(outJSON.String()), "\n")
+	var jsonEvents []agent.Event
+	var streamedText strings.Builder
+	var jsonTurnEnd *agent.TurnEndEvent
+	for i, line := range rawLines {
+		var ev agent.Event
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("NDJSON line %d invalid JSON %q: %v", i, line, err)
+		}
+		jsonEvents = append(jsonEvents, ev)
+		if ev.Type == agent.EventTextDelta {
+			streamedText.WriteString(ev.Text)
+		}
+		if ev.Type == agent.EventTurnEnd {
+			jsonTurnEnd = ev.TurnEnd
+		}
+	}
+	if jsonTurnEnd == nil || jsonTurnEnd.StopReason != agent.StopCompleted {
+		t.Fatalf("missing completed turn_end in NDJSON: %+v", jsonTurnEnd)
+	}
+	// Verify required ACP-shaped event types appeared in NDJSON.
+	seenTypes := map[agent.EventType]bool{}
+	for _, ev := range jsonEvents {
+		seenTypes[ev.Type] = true
+	}
+	for _, reqType := range []agent.EventType{
+		agent.EventTextDelta,
+		agent.EventToolCallStart,
+		agent.EventPermissionRequest,
+		agent.EventPermissionReply,
+		agent.EventToolCallResult,
+		agent.EventUsage,
+		agent.EventTurnEnd,
+	} {
+		if !seenTypes[reqType] {
+			t.Fatalf("NDJSON missing event type %q; saw=%v", reqType, seenTypes)
+		}
+	}
+	outB := parityOutcome{
+		finalText:      strings.TrimSpace(streamedText.String()),
+		sideEffectSum:  jsonSum.Load(),
+		permissionHits: jsonPerm.Load(),
+	}
+
+	// (c) Direct in-process `agent.Loop` embedding.
+	var embSum atomic.Int64
+	var embPerm atomic.Int32
+	pReg := preset.NewRegistry()
+	if err := pReg.Register(makeStorePreset(&embSum)); err != nil {
+		t.Fatalf("register parity preset: %v", err)
+	}
+	buildRes, err := pReg.Build(context.Background(), []string{"parity"}, preset.ApplyOptions{TrustMode: true}, nil)
+	if err != nil {
+		t.Fatalf("build parity preset: %v", err)
+	}
+	defer buildRes.Close()
+	sess, err := mode.New(mode.Options{Modules: buildRes.Registry})
+	if err != nil {
+		t.Fatalf("mode.New: %v", err)
+	}
+	defer sess.Close()
+	loop, err := agent.NewLoop(agent.Config{
+		Client:            scriptedTwoStepClient(),
+		Runner:            agent.NewSessionRunner(sess),
+		PermissionDecider: makeDecider(&embPerm),
+	})
+	if err != nil {
+		t.Fatalf("agent.NewLoop: %v", err)
+	}
+	var embStream strings.Builder
+	embRes, err := loop.RunTurn(context.Background(), agent.TurnInput{UserMessage: "compute 21+21"}, func(ev agent.Event) error {
+		if ev.Type == agent.EventTextDelta {
+			embStream.WriteString(ev.Text)
+		}
+		return nil
+	})
+	if err != nil || embRes.StopReason != agent.StopCompleted {
+		t.Fatalf("embedded RunTurn: res=%+v err=%v", embRes, err)
+	}
+	outC := parityOutcome{
+		finalText:      strings.TrimSpace(embStream.String()),
+		sideEffectSum:  embSum.Load(),
+		permissionHits: embPerm.Load(),
+	}
+
+	// Compare all three runs for exact parity across results, permissions, and side effects.
+	// Note: line mode inserts a newline between step 1 text and step 2 text around the tool block,
+	// so normalize whitespace when comparing streamed text across surfaces.
+	norm := func(s string) string { return strings.Join(strings.Fields(s), " ") }
+	if norm(outA.finalText) != norm(outB.finalText) || norm(outB.finalText) != norm(outC.finalText) {
+		t.Fatalf("text parity mismatch:\n  line:     %q\n  -p json:  %q\n  embedded: %q", outA.finalText, outB.finalText, outC.finalText)
+	}
+	if outA.sideEffectSum != 42 || outB.sideEffectSum != 42 || outC.sideEffectSum != 42 {
+		t.Fatalf("side effect parity mismatch: line=%d json=%d embedded=%d (want 42)", outA.sideEffectSum, outB.sideEffectSum, outC.sideEffectSum)
+	}
+	if outA.permissionHits != 1 || outB.permissionHits != 1 || outC.permissionHits != 1 {
+		t.Fatalf("permission hits parity mismatch: line=%d json=%d embedded=%d (want 1)", outA.permissionHits, outB.permissionHits, outC.permissionHits)
+	}
+}
+
+func TestAgent_PrintModeStdinPipeNonInteractiveAndExitCodes(t *testing.T) {
+	// 1. `-p -` reads prompt from piped stdin and streams response.
+	client := llm.NewMockClient(func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+		last := req.Messages[len(req.Messages)-1].Content
+		reply := "echo:" + last
+		_ = emit(llm.Event{Type: llm.EventTextDelta, Text: reply})
+		return llm.Response{Model: "m1", Content: reply, StopReason: llm.StopReasonEndTurn}, nil
+	})
+	app, stdout, stderr := newTestApp("hello from stdin\n", emptyEnv)
+	app.LLMClient = client
+	if code := app.Run([]string{"-p", "-", "--trust-mode"}); code != ExitOK {
+		t.Fatalf("-p - exit = %d, stderr = %q", code, stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != "echo:hello from stdin" {
+		t.Fatalf("-p - stdout = %q", stdout.String())
+	}
+
+	// 2. `-p "hi"` NEVER blocks on an open, never-written stdin pipe (CI / pipe safety).
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	defer pr.Close()
+	stdout2 := &syncBuffer{}
+	stderr2 := &syncBuffer{}
+	app2 := NewApp("v0.1.0-test", pr, stdout2, stderr2)
+	app2.Getenv = emptyEnv
+	app2.LLMClient = llm.NewMockClient(func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+		_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "fast-done"})
+		return llm.Response{Model: "m1", Content: "fast-done", StopReason: llm.StopReasonEndTurn}, nil
+	})
+
+	doneCh := make(chan int, 1)
+	go func() {
+		doneCh <- app2.Run([]string{"-p", "hi", "--trust-mode"})
+	}()
+	select {
+	case code := <-doneCh:
+		if code != ExitOK || strings.TrimSpace(stdout2.String()) != "fast-done" {
+			t.Fatalf("-p with open stdin pipe: code=%d out=%q err=%q", code, stdout2.String(), stderr2.String())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("-p blocked waiting for stdin!")
+	}
+
+	// 3. `-p --confirm` fails closed immediately with permission_denied (exit 1) without hanging on stdin.
+	app3 := NewApp("v0.1.0-test", pr, &syncBuffer{}, &syncBuffer{})
+	app3.Getenv = emptyEnv
+	app3.LLMClient = scriptedTwoStepClient()
+	done3 := make(chan int, 1)
+	go func() {
+		done3 <- app3.Run([]string{"-p", "run it", "--confirm", "--trust-mode"})
+	}()
+	select {
+	case code := <-done3:
+		if code != ExitRuntimeError {
+			t.Fatalf("-p --confirm exit = %d, want %d", code, ExitRuntimeError)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("-p --confirm hung waiting for interactive stdin!")
+	}
+
+	// 4. Stream error returns ExitRuntimeError (1).
+	app4, _, _ := newTestApp("", emptyEnv)
+	app4.LLMClient = llm.NewMockClient(func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+		return llm.Response{}, errors.New("upstream 500")
+	})
+	if code := app4.Run([]string{"-p", "boom", "--trust-mode"}); code != ExitRuntimeError {
+		t.Fatalf("stream error exit = %d, want %d", code, ExitRuntimeError)
+	}
+}
+
+func TestAgent_ExplicitContinuationViaHistoryFile(t *testing.T) {
+	histFile := filepath.Join(t.TempDir(), "conv", "history.json")
+
+	// Turn 1: save conversation history.
+	c1 := llm.NewMockClient(func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+		_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "Remembered alpha."})
+		return llm.Response{Model: "m1", Content: "Remembered alpha.", StopReason: llm.StopReasonEndTurn}, nil
+	})
+	app1, out1, err1 := newTestApp("", emptyEnv)
+	app1.LLMClient = c1
+	if code := app1.Run([]string{"-p", "remember alpha", "--history", histFile, "--trust-mode"}); code != ExitOK {
+		t.Fatalf("turn 1 exit = %d, stderr = %q", code, err1.String())
+	}
+	if strings.TrimSpace(out1.String()) != "Remembered alpha." {
+		t.Fatalf("turn 1 stdout = %q", out1.String())
+	}
+
+	// Turn 2: resume explicitly from the same history file.
+	var seenMsgs []llm.Message
+	c2 := llm.NewMockClient(func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+		seenMsgs = req.Messages
+		_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "You said alpha."})
+		return llm.Response{Model: "m1", Content: "You said alpha.", StopReason: llm.StopReasonEndTurn}, nil
+	})
+	app2, out2, err2 := newTestApp("", emptyEnv)
+	app2.LLMClient = c2
+	if code := app2.Run([]string{"-p", "what did I say?", "--history", histFile, "--trust-mode"}); code != ExitOK {
+		t.Fatalf("turn 2 exit = %d, stderr = %q", code, err2.String())
+	}
+	if strings.TrimSpace(out2.String()) != "You said alpha." {
+		t.Fatalf("turn 2 stdout = %q", out2.String())
+	}
+	if len(seenMsgs) != 3 || seenMsgs[0].Content != "remember alpha" || seenMsgs[1].Content != "Remembered alpha." || seenMsgs[2].Content != "what did I say?" {
+		t.Fatalf("resumed history mismatch: %+v", seenMsgs)
+	}
+}
+
+func TestAgent_InteractiveConfirmAndCtrlCSplit(t *testing.T) {
+	streamEntered := make(chan struct{})
+	jsEntered := make(chan struct{})
+	interruptCh := make(chan struct{}, 2)
+
+	pr, pw := io.Pipe()
+	stdout := &syncBuffer{}
+	stderr := &syncBuffer{}
+
+	app := NewApp("v0.1.0-test", pr, stdout, stderr)
+	app.Getenv = emptyEnv
+	app.AgentInterrupt = interruptCh
+	app.AgentPrompt = true
+
+	if err := app.Presets.Register(preset.FuncPreset{
+		PresetName:        "probe",
+		PresetDescription: "deterministic JS entry probe",
+		ApplyFunc: func(ctx context.Context, opts preset.ApplyOptions, reg *mode.StaticRegistry) error {
+			return reg.RegisterNative("probe", map[string]any{
+				"entered": mode.NewSyncFunc("probe.entered", func(context.Context, []any) (any, error) {
+					select {
+					case <-jsEntered:
+					default:
+						close(jsEntered)
+					}
+					return nil, nil
+				}),
+			})
+		},
+	}); err != nil {
+		t.Fatalf("register probe preset: %v", err)
+	}
+
+	app.LLMClient = llm.NewMockClient(
+		// Turn 1 (step 1): set persistent var `keep = "alive"` (approved via inline 'y').
+		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			tc := llm.ToolCall{ID: "c1", Name: "run_code", Arguments: json.RawMessage(`{"code":"const keep = 'alive'; keep"}`)}
+			return llm.Response{Model: "m1", ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
+		},
+		// Turn 1 (step 2): finish turn 1.
+		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "T1_OK\n"})
+			return llm.Response{Model: "m1", Content: "T1_OK\n", StopReason: llm.StopReasonEndTurn}, nil
+		},
+		// Turn 2: block during model streaming -> Ctrl+C cancels stream ONLY (window & `keep` survive!).
+		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "partial..."})
+			close(streamEntered)
+			<-ctx.Done()
+			return llm.Response{}, ctx.Err()
+		},
+		// Turn 3 (step 1): verify `keep` survived model-stream Ctrl+C!
+		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			tc := llm.ToolCall{ID: "c2", Name: "run_code", Arguments: json.RawMessage(`{"code":"keep"}`)}
+			return llm.Response{Model: "m1", ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
+		},
+		// Turn 3 (step 2): reply with tool result.
+		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			last := req.Messages[len(req.Messages)-1]
+			if last.ToolResult == nil || !strings.Contains(last.ToolResult.Content, "alive") {
+				t.Errorf("expected keep='alive' after model-stream cancel, got %+v", last.ToolResult)
+			}
+			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "SURVIVED\n"})
+			return llm.Response{Model: "m1", Content: "SURVIVED\n", StopReason: llm.StopReasonEndTurn}, nil
+		},
+		// Turn 4 (step 1): run infinite loop in JS -> Ctrl+C destroys window!
+		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			tc := llm.ToolCall{ID: "c3", Name: "run_code", Arguments: json.RawMessage(`{"code":"require('probe').entered(); while (true) {}"}`)}
+			return llm.Response{Model: "m1", ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
+		},
+		// Turn 5 (step 1): verify `typeof keep === "undefined"` in rebuilt fresh window!
+		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			tc := llm.ToolCall{ID: "c4", Name: "run_code", Arguments: json.RawMessage(`{"code":"typeof keep"}`)}
+			return llm.Response{Model: "m1", ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
+		},
+		// Turn 5 (step 2): finish.
+		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			last := req.Messages[len(req.Messages)-1]
+			if last.ToolResult == nil || !strings.Contains(last.ToolResult.Content, "undefined") {
+				t.Errorf("expected typeof keep === undefined after JS Ctrl+C, got %+v", last.ToolResult)
+			}
+			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "REBUILT_OK\n"})
+			return llm.Response{Model: "m1", Content: "REBUILT_OK\n", StopReason: llm.StopReasonEndTurn}, nil
+		},
+	)
+
+	exitCh := make(chan int, 1)
+	go func() {
+		exitCh <- app.Run([]string{"--trust-mode", "--confirm", "--preset", "probe"})
+	}()
+
+	writeLine := func(s string) {
+		t.Helper()
+		if _, err := io.WriteString(pw, s+"\n"); err != nil {
+			t.Fatalf("write %q: %v", s, err)
+		}
+	}
+	waitFor := func(buf *syncBuffer, substr string) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if strings.Contains(buf.String(), substr) {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %q; got:\n%s", substr, buf.String())
+	}
+
+	// Turn 1: prompt -> inline 'y' confirm -> T1_OK.
+	writeLine("set keep")
+	waitFor(stderr, "Allow run_code? [y/N]:")
+	writeLine("y")
+	waitFor(stdout, "T1_OK")
+
+	// Turn 2: model streaming -> Ctrl+C -> window survives!
+	writeLine("slow stream")
+	<-streamEntered
+	interruptCh <- struct{}{}
+	waitFor(stderr, "[canceled]")
+
+	// Turn 3: verify `keep` still alive (confirm 'y').
+	writeLine("check keep")
+	writeLine("y")
+	waitFor(stdout, "SURVIVED")
+
+	// Turn 4: JS infinite loop -> confirm 'y' -> Ctrl+C -> window destroyed & rebuilt!
+	writeLine("infinite js")
+	writeLine("y")
+	<-jsEntered
+	interruptCh <- struct{}{}
+	waitFor(stderr, "started a fresh window")
+
+	// Turn 5: verify fresh window lost `keep` (confirm 'y').
+	writeLine("check rebuilt")
+	writeLine("y")
+	waitFor(stdout, "REBUILT_OK")
+
+	writeLine(".exit")
+	_ = pw.Close()
+
+	select {
+	case code := <-exitCh:
+		if code != ExitOK {
+			t.Fatalf("interactive line mode exit = %d, stderr = %q", code, stderr.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("interactive line mode hung after .exit")
+	}
+}
+
+func TestAgent_CleanTeardownAndNoSelfRecursionWithCodingPreset(t *testing.T) {
+	runtime.GC()
+	time.Sleep(20 * time.Millisecond)
+	baseGoroutines := runtime.NumGoroutine()
+
+	workDir := t.TempDir()
+	var childSawNested bool
+
+	app, stdout, stderr := newTestApp("", emptyEnv)
+	app.WorkDir = workDir
+	app.LLMClient = llm.NewMockClient(
+		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			// Verify system prompt includes factual coding module docs when --preset coding is active.
+			if !strings.Contains(req.System, `require("fs")`) || !strings.Contains(req.System, `require("exec")`) {
+				t.Errorf("expected coding preset guidance in system prompt, got: %q", req.System)
+			}
+			var cmdJS string
+			if runtime.GOOS == "windows" {
+				cmdJS = `const { exec } = require("coding"); const r = await exec.run("cmd", ["/c", "echo %DORO_NESTED%"]); r.stdout.trim()`
+			} else {
+				cmdJS = `const { exec } = require("coding"); const r = await exec.run("sh", ["-c", "echo $DORO_NESTED"]); r.stdout.trim()`
+			}
+			args, _ := json.Marshal(map[string]any{"code": cmdJS})
+			tc := llm.ToolCall{ID: "c-exec", Name: "run_code", Arguments: args}
+			return llm.Response{Model: "m1", ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
+		},
+		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			last := req.Messages[len(req.Messages)-1]
+			if last.ToolResult != nil && strings.Contains(last.ToolResult.Content, `"1"`) {
+				childSawNested = true
+			}
+			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "DONE"})
+			return llm.Response{Model: "m1", Content: "DONE", StopReason: llm.StopReasonEndTurn}, nil
+		},
+	)
+
+	if code := app.Run([]string{"-p", "check nesting env", "--preset", "coding", "--trust-mode"}); code != ExitOK {
+		t.Fatalf("-p --preset coding exit = %d, stderr = %q", code, stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != "DONE" {
+		t.Fatalf("stdout = %q, want DONE", stdout.String())
+	}
+	if !childSawNested {
+		t.Fatalf("child subprocess from exec.run did not inherit DORO_NESTED=1")
+	}
+
+	// Verify zero leftover goroutines after independent -p invocation exits.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		runtime.GC()
+		if runtime.NumGoroutine() <= baseGoroutines+3 {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("goroutine leak after -p exit: baseline=%d current=%d", baseGoroutines, runtime.NumGoroutine())
+}
+
+func TestModelConfig_AlignedPathsOverridesAndRedaction(t *testing.T) {
+	homeDir := t.TempDir()
+	workDir := t.TempDir()
+
+	// ~/.doro/config.json sets base_url + api_key + protocol.
+	if err := os.MkdirAll(filepath.Join(homeDir, ".doro"), 0o755); err != nil {
+		t.Fatalf("mkdir ~/.doro: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(homeDir, ".doro", "config.json"), []byte(`{
+		"protocol": "anthropic",
+		"base_url": "http://127.0.0.1:3425",
+		"model": "claude-from-home",
+		"api_key": "sk-secret-home-token"
+	}`), 0o600); err != nil {
+		t.Fatalf("write ~/.doro/config.json: %v", err)
+	}
+
+	// <WorkDir>/.doro.json overrides model only.
+	if err := os.WriteFile(filepath.Join(workDir, ".doro.json"), []byte(`{
+		"model": "claude-from-workdir"
+	}`), 0o600); err != nil {
+		t.Fatalf("write .doro.json: %v", err)
+	}
+
+	cfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		WorkDir: workDir,
+		Getenv:  mapEnv(map[string]string{"HOME": homeDir}),
+		Model:   "claude-cli-override",
+	})
+	if err != nil {
+		t.Fatalf("ResolveModelConfigWithOptions: %v", err)
+	}
+	if cfg.Protocol != "anthropic" || cfg.BaseURL != "http://127.0.0.1:3425" || cfg.Model != "claude-cli-override" || cfg.APIKey != "sk-secret-home-token" {
+		t.Fatalf("unexpected resolved config: %+v", cfg)
+	}
+	if strings.Contains(cfg.String(), "sk-secret-home-token") {
+		t.Fatalf("ModelConfig.String() leaked secret")
+	}
+	llmCfg := cfg.ToLLMConfig()
+	if err := llmCfg.Validate(); err != nil {
+		t.Fatalf("ToLLMConfig().Validate(): %v", err)
+	}
+	rawJSON, _ := json.Marshal(llmCfg)
+	if strings.Contains(string(rawJSON), "sk-secret-home-token") {
+		t.Fatalf("llm.Config JSON leaked secret")
+	}
+
+	// Verify zero-module system prompt stays empty when no modules/presets/extra are set.
+	if sp := buildAgentSystemPrompt(EffectiveConfig{}, ""); sp != "" {
+		t.Fatalf("zero-module system prompt should be empty, got %q", sp)
+	}
+	// Verify custom registered module appears in system prompt.
+	eff := EffectiveConfig{
+		RegisteredModules: []string{"custom/db", "mcp", "mcp/magpie"},
+		MCPServers:        []EffectiveMCPServer{{Name: "magpie", Endpoint: "http://127.0.0.1:3425/mcp"}},
+	}
+	sp := buildAgentSystemPrompt(eff, "Be concise.")
+	for _, want := range []string{`require("custom/db")`, `require("mcp")`, `require("mcp/magpie")`, "Be concise."} {
+		if !strings.Contains(sp, want) {
+			t.Errorf("system prompt missing %q:\n%s", want, sp)
+		}
+	}
+
+	// Verify ANTHROPIC_AUTH_TOKEN + ANTHROPIC_BASE_URL fallback works cleanly.
+	cfgEnv, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		Getenv: mapEnv(map[string]string{
+			"ANTHROPIC_AUTH_TOKEN": "sk-anth-token",
+			"ANTHROPIC_BASE_URL":   "http://127.0.0.1:3425",
+			"ANTHROPIC_MODEL":      "claude-3-5-haiku",
+		}),
+	})
+	if err != nil {
+		t.Fatalf("ANTHROPIC_AUTH_TOKEN fallback failed: %v", err)
+	}
+	wantEnv := []string{"anthropic", "http://127.0.0.1:3425", "claude-3-5-haiku"}
+	gotEnv := []string{cfgEnv.Protocol, cfgEnv.BaseURL, cfgEnv.Model}
+	if !reflect.DeepEqual(gotEnv, wantEnv) {
+		t.Fatalf("anthropic env fallback = %v, want %v", gotEnv, wantEnv)
+	}
+}

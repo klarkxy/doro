@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/mcpserver"
 	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
@@ -84,6 +86,22 @@ type App struct {
 	// REPLPrompt forces printing interactive prompts (`doro> ` / `... `) even when
 	// Stdin is not a terminal (useful for testing prompt behavior).
 	REPLPrompt bool
+
+	// LLMClient optionally injects a custom/mock llm.Client for `doro` / `doro -p`
+	// (useful in tests and host embeddings). When nil, a real HTTP client is built
+	// from resolved model configuration via llm.NewClient.
+	LLMClient llm.Client
+
+	// PermissionDecider optionally overrides tool approval in `doro` / `doro -p`.
+	PermissionDecider agent.PermissionDecider
+
+	// AgentInterrupt optionally supplies a deterministic Ctrl+C interrupt channel
+	// for `doro` / `doro -p` (used in tests). When nil, os.Interrupt is wired.
+	AgentInterrupt <-chan struct{}
+
+	// AgentPrompt forces printing interactive prompts (`> `) and enabling inline
+	// y/n confirmation prompts in `doro` line mode even when Stdin is not a TTY.
+	AgentPrompt bool
 
 	// Hooks for follow-up issues (#48 run/repl, #50/#51 interactive agent & -p).
 	AgentHandler func(ctx context.Context, inv AgentInvocation) int
@@ -244,6 +262,15 @@ func (a *App) printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  --mcp-server <n>=<url>  Mount a downstream MCP server as require(\"mcp\") / require(\"mcp/<n>\") (requires --trust-mode)")
 	fmt.Fprintln(w, "  --trust-mode            Explicitly acknowledge trusted in-process JS execution")
 	fmt.Fprintln(w, "  --show-config           Print effective configuration as JSON and exit")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Agent flags (doro / doro -p):")
+	fmt.Fprintln(w, "  --config <path>         Path to JSON model configuration file (or DORO_CONFIG)")
+	fmt.Fprintln(w, "  --model <name>          Override model name (or DORO_MODEL)")
+	fmt.Fprintln(w, "  --base-url <url>        Override model API base URL (or DORO_BASE_URL)")
+	fmt.Fprintln(w, "  --protocol <name>       Override API protocol: anthropic | openai | auto (or DORO_PROTOCOL)")
+	fmt.Fprintln(w, "  --history <path>        Load/save conversation history JSON for explicit continuation")
+	fmt.Fprintln(w, "  --confirm               Prompt inline y/n confirmation before each run_code call")
+	fmt.Fprintln(w, "  --max-steps <n>         Maximum model/tool steps per turn (default: 32)")
 }
 
 func (a *App) runAgent(args []string) int {
@@ -254,12 +281,32 @@ func (a *App) runAgent(args []string) int {
 	var presetsFlag presetListFlag
 	registerCommonFlags(fs, &common, &presetsFlag)
 
-	var promptVal string
-	fs.StringVar(&promptVal, "p", "", "run a one-shot task with the given prompt")
+	var (
+		promptVal    string
+		modelFlag    string
+		baseURLFlag  string
+		protocolFlag string
+		maxTokens    int
+		maxSteps     int
+		maxToolCalls int
+		historyPath  string
+		confirmFlag  bool
+		systemExtra  string
+	)
+	fs.StringVar(&promptVal, "p", "", "run a one-shot task with the given prompt (use '-' to read from stdin)")
 	fs.StringVar(&promptVal, "prompt", "", "alias for -p")
 	fs.BoolVar(&common.JSONOutput, "json", false, "emit newline-delimited JSON events (with -p)")
 	fs.BoolVar(&common.AllowNested, "allow-nested", false, "explicitly allow starting doro Agent when DORO_NESTED=1 is detected")
 	fs.StringVar(&common.ConfigPath, "config", "", "path to JSON model configuration file")
+	fs.StringVar(&modelFlag, "model", "", "override model name")
+	fs.StringVar(&baseURLFlag, "base-url", "", "override model API base URL")
+	fs.StringVar(&protocolFlag, "protocol", "", "override model API protocol (anthropic | openai | auto)")
+	fs.IntVar(&maxTokens, "max-tokens", 0, "optional per-step max output tokens")
+	fs.IntVar(&maxSteps, "max-steps", DefaultAgentMaxSteps, "maximum model/tool steps per turn")
+	fs.IntVar(&maxToolCalls, "max-tool-calls", 0, "optional maximum tool calls per turn (0 = unlimited)")
+	fs.StringVar(&historyPath, "history", "", "optional JSON file to load/save conversation history for explicit continuation")
+	fs.BoolVar(&confirmFlag, "confirm", false, "require inline y/n confirmation before each run_code invocation")
+	fs.StringVar(&systemExtra, "system", "", "optional extra system prompt instruction")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -302,7 +349,23 @@ func (a *App) runAgent(args []string) int {
 		return 2
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	if maxTokens < 0 {
+		fmt.Fprintf(a.stderr(), "doro: --max-tokens must be >= 0 (got %d)\n", maxTokens)
+		return 2
+	}
+	if maxSteps <= 0 {
+		fmt.Fprintf(a.stderr(), "doro: --max-steps must be > 0 (got %d)\n", maxSteps)
+		return 2
+	}
+	if maxToolCalls < 0 {
+		fmt.Fprintf(a.stderr(), "doro: --max-tool-calls must be >= 0 (got %d)\n", maxToolCalls)
+		return 2
+	}
+
+	// SIGTERM terminates cleanly; os.Interrupt (Ctrl+C) is routed separately so
+	// interactive line mode cancels only the active turn (preserving window on
+	// model stream cancel, destroying & recreating window on JS cancel).
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
 	defer stop()
 
 	if common.ShowConfig {
@@ -337,13 +400,35 @@ func (a *App) runAgent(args []string) int {
 	}
 
 	// 3. Model configuration check (only Agent modes touch model config).
-	modelCfg, err := ResolveModelConfig(common.ConfigPath, a.getenv)
+	effectiveWD := strings.TrimSpace(common.WorkDir)
+	if effectiveWD == "" {
+		effectiveWD = a.workDir()
+	}
+	modelCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		ConfigPath: common.ConfigPath,
+		WorkDir:    effectiveWD,
+		Getenv:     a.getenv,
+		Protocol:   protocolFlag,
+		BaseURL:    baseURLFlag,
+		Model:      modelFlag,
+		MaxTokens:  maxTokens,
+	})
 	if err != nil {
-		fmt.Fprintf(a.stderr(), "doro: %v\n", err)
-		return 2
+		if a.LLMClient == nil {
+			fmt.Fprintf(a.stderr(), "doro: %v\n", err)
+			return 2
+		}
+		// Allow injected mock LLMClient in tests without requiring real API credentials.
+		modelCfg = ModelConfig{
+			Protocol:  strings.ToLower(strings.TrimSpace(protocolFlag)),
+			Model:     strings.TrimSpace(modelFlag),
+			BaseURL:   strings.TrimSpace(baseURLFlag),
+			MaxTokens: maxTokens,
+			Source:    "injected",
+		}
 	}
 
-	// 4. Build unified module registry ONCE from presets + optional --modules-dir.
+	// 4. Build unified module registry ONCE from presets + optional --modules-dir + --mcp-server.
 	buildRes, err := a.buildModules(ctx, common)
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "doro: %v\n", err)
@@ -352,6 +437,9 @@ func (a *App) runAgent(args []string) int {
 	defer buildRes.Close()
 
 	eff := a.assembleEffectiveConfig(m, common, resolvedPresets, buildRes.Modules)
+	if eff.WorkDir == "" {
+		eff.WorkDir = effectiveWD
+	}
 	modeOpts := buildModeOptions(common, buildRes.Registry)
 
 	if a.AgentHandler != nil {
@@ -369,8 +457,45 @@ func (a *App) runAgent(args []string) int {
 		})
 	}
 
-	fmt.Fprintf(a.stderr(), "doro: %s mode configuration validated (source=%s), but the agent loop is not attached yet (tracked in #50/#51)\n", m, modelCfg.Source)
-	return 1
+	interruptCh := a.AgentInterrupt
+	if interruptCh == nil {
+		sigCh := make(chan os.Signal, 2)
+		signal.Notify(sigCh, os.Interrupt)
+		defer signal.Stop(sigCh)
+
+		fwd := make(chan struct{}, 1)
+		doneFwd := make(chan struct{})
+		defer close(doneFwd)
+		go func() {
+			for {
+				select {
+				case <-sigCh:
+					select {
+					case fwd <- struct{}{}:
+					default:
+					}
+				case <-doneFwd:
+					return
+				}
+			}
+		}()
+		interruptCh = fwd
+	}
+
+	return a.defaultRunAgent(ctx, agentRunOptions{
+		Mode:         m,
+		Prompt:       promptVal,
+		JSON:         common.JSONOutput,
+		Confirm:      confirmFlag,
+		HistoryPath:  strings.TrimSpace(historyPath),
+		SystemExtra:  systemExtra,
+		MaxSteps:     maxSteps,
+		MaxToolCalls: maxToolCalls,
+		ModelConfig:  modelCfg,
+		Effective:    eff,
+		ModeOptions:  modeOpts,
+		InterruptCh:  interruptCh,
+	})
 }
 
 func (a *App) runScript(args []string) int {

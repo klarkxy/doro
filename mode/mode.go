@@ -19,6 +19,7 @@ type Status = session.Status
 
 const (
 	StatusCompleted    Status = session.StatusCompleted
+	StatusInvalidInput Status = session.StatusInvalidInput
 	StatusSyntaxError  Status = session.StatusSyntaxError
 	StatusRuntimeError Status = session.StatusRuntimeError
 	StatusTimeout      Status = session.StatusTimeout

@@ -155,13 +155,14 @@ func TestSession_BusyRejectsConcurrentSubmit(t *testing.T) {
 	started := make(chan struct{})
 	reg := modules.NewStaticRegistry(nil)
 	_ = reg.RegisterNative("syncprobe", map[string]any{
-		"entered": func() {
+		"entered": session.NewSyncFunc("syncprobe.entered", func(context.Context, []any) (any, error) {
 			select {
 			case <-started:
 			default:
 				close(started)
 			}
-		},
+			return nil, nil
+		}),
 	})
 
 	sess, err := session.New(session.Options{Modules: reg})
@@ -327,13 +328,14 @@ func TestSession_TimeoutPreventsConcurrentSubmitOnDoomedSession(t *testing.T) {
 	started := make(chan struct{})
 	reg := modules.NewStaticRegistry(nil)
 	_ = reg.RegisterNative("gate", map[string]any{
-		"enter": func() {
+		"enter": session.NewSyncFunc("gate.enter", func(context.Context, []any) (any, error) {
 			select {
 			case <-started:
 			default:
 				close(started)
 			}
-		},
+			return nil, nil
+		}),
 	})
 
 	sess, err := session.New(session.Options{Modules: reg})
@@ -457,12 +459,12 @@ func TestSession_PerTurnInputsAliceBobAndConsoleSeparation(t *testing.T) {
 func TestSession_ControlledModulesAndNoGojaExposure(t *testing.T) {
 	reg := modules.NewStaticRegistry(nil)
 	if err := reg.RegisterNative("tests", map[string]any{
-		"list": func() []map[string]any {
+		"list": session.NewSyncFunc("tests.list", func(context.Context, []any) (any, error) {
 			return []map[string]any{
 				{"name": "parser", "ok": false},
 				{"name": "queue", "ok": true},
-			}
-		},
+			}, nil
+		}),
 	}); err != nil {
 		t.Fatalf("RegisterNative: %v", err)
 	}

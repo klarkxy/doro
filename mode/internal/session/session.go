@@ -16,6 +16,7 @@ type Status string
 
 const (
 	StatusCompleted    Status = "completed"
+	StatusInvalidInput Status = "invalid_input"
 	StatusSyntaxError  Status = "syntax_error"
 	StatusRuntimeError Status = "runtime_error"
 	StatusTimeout      Status = "timeout"
@@ -80,7 +81,7 @@ func (e *Error) Unwrap() []error {
 		}
 		return []error{e.Cause}
 	}
-	if e.Cause == nil || errors.Is(e.Cause, sentinel) {
+	if e.Cause == nil || e.Cause == sentinel {
 		return []error{sentinel}
 	}
 	return []error{sentinel, e.Cause}
@@ -88,6 +89,8 @@ func (e *Error) Unwrap() []error {
 
 func statusSentinel(st Status) error {
 	switch st {
+	case StatusInvalidInput:
+		return ErrInvalidInput
 	case StatusSyntaxError:
 		return ErrSyntax
 	case StatusRuntimeError:
@@ -119,6 +122,10 @@ type Options struct {
 
 	// Modules provides an optional controlled module registry exposed to require().
 	Modules modules.Registry
+
+	// InputLimits bounds nesting depth and estimated byte size of structured values
+	// crossing the Go <-> JS boundary. Zero values use defaults (depth 32, 1 MiB).
+	InputLimits InputLimits
 }
 
 // Request describes one turn submitted to a Session.
@@ -162,7 +169,8 @@ func New(opts Options) (*Session, error) {
 	}
 
 	rt, err := engine.NewRuntime(engine.RuntimeOptions{
-		Modules: opts.Modules,
+		Modules:     opts.Modules,
+		InputLimits: opts.InputLimits,
 		OnConsole: func(entry engine.ConsoleEntry) {
 			s.appendConsole(LogEntry{Level: entry.Level, Message: entry.Message}, entry.Background)
 		},
@@ -320,6 +328,21 @@ func (s *Session) mapSubmitError(execCtx context.Context, err error, bgLogs []Lo
 			Logs:           turnLogs,
 			BackgroundLogs: bgLogs,
 			SessionClosed:  true,
+			Error:          se,
+		}, se
+	}
+
+	if errors.Is(err, engine.ErrInvalidInput) {
+		turnLogs := finishTurn()
+		se := &Error{
+			Status:  StatusInvalidInput,
+			Message: err.Error(),
+			Cause:   err,
+		}
+		return Result{
+			Status:         StatusInvalidInput,
+			Logs:           turnLogs,
+			BackgroundLogs: bgLogs,
 			Error:          se,
 		}, se
 	}

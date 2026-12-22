@@ -4,7 +4,9 @@
 
 模型、普通程序或宿主都可以提交代码。一个 Session 像一个持续打开的终端窗口，保留变量、模块和执行历史，下一次调用可以接着上次的结果继续算，无需重传数据。项目原名 go-ptc，面向程序化工具调用（Programmatic Tool Calling）。
 
-> **独立开发中，先做 [v0.1 最小形态](https://github.com/klarkxy/jsmode/milestone/1)。** 进程内、可信输入下的同步窗口：多轮 JS、inputs、宿主函数、宿主登记的 CommonJS 和一个 MCP `run_code` 入口。隔离、审批、异步观察和 npm 等 v0.1 稳定后再规划。下例展示目标用法。
+项目包含两部分：Go 运行时给宿主嵌入；`jsmode` 命令是建在它之上的最小 Agent，只给模型一个执行代码的工具，同时提供 MCP 和 ACP 入口。见[命令行设计](CLI.md)。
+
+> **独立开发中，先做 [v0.1 最小形态](https://github.com/klarkxy/jsmode/milestone/1)。** 进程内、可信输入下的同步窗口：多轮 JS、inputs、宿主函数、宿主登记的 CommonJS 和一个 MCP `run_code` 入口（`jsmode mcp`）。隔离、审批、异步观察和 npm 等 v0.1 稳定后再规划。Agent 部分另有里程碑，从行模式开始。下例展示目标用法。
 
 ## 在同一个窗口里分析两次
 
@@ -33,6 +35,7 @@ failures.map(row => row.name)
 ## 查阅
 
 - [API 参考草案](API.md) 描述调用方式、结果和失败语义。
+- [命令行设计](CLI.md) 描述 `jsmode` 命令、事件流和版本顺序。
 - [会议纪要与讨论原文](history/README.md) 记录取舍及其上下文。
 - [设计总单](https://github.com/klarkxy/jsmode/issues/1) 和 [版本里程碑](https://github.com/klarkxy/jsmode/milestones) 跟踪实施与验收。
 - [Pull requests](https://github.com/klarkxy/jsmode/pulls) 记录具体变更和验证证据。

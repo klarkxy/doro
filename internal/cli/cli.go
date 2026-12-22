@@ -565,7 +565,11 @@ func (a *App) defaultRunREPL(ctx context.Context, modeOpts mode.Options) int {
 		fmt.Fprintf(a.stderr(), "repl: create session: %v\n", err)
 		return 1
 	}
-	defer sess.Close()
+	defer func() {
+		if sess != nil {
+			_ = sess.Close()
+		}
+	}()
 
 	scanner := bufio.NewScanner(a.stdin())
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)

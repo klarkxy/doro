@@ -480,3 +480,41 @@ func TestPresetApplyRunsOnceAndComposesWithModulesDir(t *testing.T) {
 		t.Fatalf("preset Apply ran %d times, want 1", applyCount)
 	}
 }
+
+func TestDefaultConfigFileMergedWithEnvAPIKey(t *testing.T) {
+	cfgRoot := t.TempDir()
+	doroDir := filepath.Join(cfgRoot, "doro")
+	if err := os.MkdirAll(doroDir, 0o755); err != nil {
+		t.Fatalf("mkdir doro config dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(doroDir, "config.json"), []byte(`{"model":"gpt-from-file","base_url":"https://example.invalid/v1"}`), 0o600); err != nil {
+		t.Fatalf("write default config.json: %v", err)
+	}
+
+	cfg, err := ResolveModelConfig("", mapEnv(map[string]string{
+		"XDG_CONFIG_HOME": cfgRoot,
+		"OPENAI_API_KEY":  "sk-env-secret",
+	}))
+	if err != nil {
+		t.Fatalf("ResolveModelConfig: %v", err)
+	}
+	if cfg.Model != "gpt-from-file" || cfg.BaseURL != "https://example.invalid/v1" || cfg.APIKey != "sk-env-secret" {
+		t.Fatalf("merged config mismatch: %+v", cfg)
+	}
+	if strings.Contains(cfg.String(), "sk-env-secret") {
+		t.Fatalf("ModelConfig.String() leaked secret: %s", cfg.String())
+	}
+}
+
+func TestREPLRecreatesSessionAfterTimeoutWithoutLeaking(t *testing.T) {
+	app, stdout, stderr := newTestApp("const x = 1\nwhile (true) {}\ntypeof x\n.exit\n", emptyEnv)
+	if code := app.Run([]string{"repl", "--timeout", "40ms"}); code != 0 {
+		t.Fatalf("repl exit = %d, stderr = %q", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "timeout") {
+		t.Fatalf("expected timeout error on stderr, got: %q", stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != `"undefined"` {
+		t.Fatalf("expected recreated session to lose x (\"undefined\"), got stdout=%q", stdout.String())
+	}
+}

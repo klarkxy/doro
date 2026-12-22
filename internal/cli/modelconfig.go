@@ -91,40 +91,30 @@ func ResolveModelConfig(configPath string, getenv func(string) string) (ModelCon
 	}
 
 	var cfg ModelConfig
+	defaultPath := DefaultConfigPath()
+	if customEnv {
+		defaultPath = defaultConfigPathForEnv(getenv)
+	}
+
 	if explicitPath != "" {
 		loaded, err := loadModelConfigFile(explicitPath)
 		if err != nil {
 			return ModelConfig{}, err
 		}
 		cfg = loaded
+	} else if _, err := os.Stat(defaultPath); err == nil {
+		loaded, loadErr := loadModelConfigFile(defaultPath)
+		if loadErr != nil {
+			return ModelConfig{}, loadErr
+		}
+		cfg = loaded
 	}
 
-	// Apply environment overrides / discovery.
+	// Apply environment overrides / discovery (env takes precedence over config file).
 	applyEnvModelConfig(&cfg, getenv)
 
 	if cfg.APIKey != "" {
 		return cfg, nil
-	}
-
-	// Fall back to default user config file if no explicit path was set.
-	var defaultPath string
-	if customEnv {
-		defaultPath = defaultConfigPathForEnv(getenv)
-	} else {
-		defaultPath = DefaultConfigPath()
-	}
-	if explicitPath == "" {
-		if _, err := os.Stat(defaultPath); err == nil {
-			loaded, loadErr := loadModelConfigFile(defaultPath)
-			if loadErr != nil {
-				return ModelConfig{}, loadErr
-			}
-			cfg = loaded
-			applyEnvModelConfig(&cfg, getenv)
-			if cfg.APIKey != "" {
-				return cfg, nil
-			}
-		}
 	}
 
 	checkedPath := defaultPath

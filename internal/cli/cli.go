@@ -160,8 +160,16 @@ func (a *App) workDir() string {
 }
 
 func (a *App) applyOptions(trustMode bool) preset.ApplyOptions {
+	return a.applyOptionsWithWorkDir(trustMode, "")
+}
+
+func (a *App) applyOptionsWithWorkDir(trustMode bool, overrideWorkDir string) preset.ApplyOptions {
+	wd := strings.TrimSpace(overrideWorkDir)
+	if wd == "" {
+		wd = a.workDir()
+	}
 	return preset.ApplyOptions{
-		WorkDir:   a.workDir(),
+		WorkDir:   wd,
 		TrustMode: trustMode,
 		ChildEnv:  ChildEnv,
 	}
@@ -222,7 +230,9 @@ func (a *App) printUsage(w io.Writer) {
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Common flags:")
 	fmt.Fprintln(w, "  --preset <name>         Enable a registered preset (repeatable or comma-separated; default: zero modules)")
+	fmt.Fprintln(w, "  --workdir <dir>         Workspace directory for presets such as coding (default: current directory)")
 	fmt.Fprintln(w, "  --modules-dir <dir>     Mount a local directory as read-only virtual CommonJS modules")
+	fmt.Fprintln(w, "  --mcp-server <n>=<url>  Mount a downstream MCP server as require(\"mcp\") / require(\"mcp/<n>\") (requires --trust-mode)")
 	fmt.Fprintln(w, "  --trust-mode            Explicitly acknowledge trusted in-process JS execution")
 	fmt.Fprintln(w, "  --show-config           Print effective configuration as JSON and exit")
 }
@@ -700,15 +710,44 @@ func (a *App) runMCP(args []string) int {
 }
 
 func (a *App) buildModules(ctx context.Context, common CommonFlags) (*preset.BuildResult, error) {
+	mcpSpecs, err := preset.ParseMCPServerSpecs(common.MCPServers)
+	if err != nil {
+		return nil, err
+	}
+	if len(mcpSpecs) > 0 && !common.TrustMode {
+		return nil, fmt.Errorf("%w: --mcp-server requires --trust-mode because downstream MCP tools run without isolation or approval (#17)", ErrTrustModeRequired)
+	}
+
 	var loader mode.SourceLoader
 	if strings.TrimSpace(common.ModulesDir) != "" {
-		var err error
 		loader, err = mcpserver.NewDirSourceLoader(common.ModulesDir)
 		if err != nil {
 			return nil, err
 		}
 	}
-	return a.presetRegistry().Build(ctx, common.Presets, a.applyOptions(common.TrustMode), loader)
+
+	res, err := a.presetRegistry().Build(ctx, common.Presets, a.applyOptionsWithWorkDir(common.TrustMode, common.WorkDir), loader)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(mcpSpecs) > 0 {
+		bridge, err := preset.ConnectMCPBridge(ctx, mcpSpecs, ChildEnv)
+		if err != nil {
+			_ = res.Close()
+			return nil, err
+		}
+		reg := res.EnsureRegistry(loader)
+		if err := bridge.Register(reg); err != nil {
+			_ = bridge.Close()
+			_ = res.Close()
+			return nil, err
+		}
+		res.AddCleanup(bridge.Close)
+		res.RefreshModules()
+	}
+
+	return res, nil
 }
 
 func buildModeOptions(common CommonFlags, reg *mode.StaticRegistry) mode.Options {

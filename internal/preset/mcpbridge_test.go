@@ -1,0 +1,205 @@
+package preset
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/klarkxy/doro/mode"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+func startMockStreamableMCPServer(t *testing.T) *httptest.Server {
+	t.Helper()
+
+	srv := mcp.NewServer(&mcp.Implementation{
+		Name:    "mock-magpie",
+		Version: "1.0.0",
+	}, nil)
+
+	type addArgs struct {
+		A int `json:"a"`
+		B int `json:"b"`
+	}
+	type addOut struct {
+		Sum int `json:"sum"`
+	}
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "add",
+		Description: "Add two integers",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in addArgs) (*mcp.CallToolResult, addOut, error) {
+		return nil, addOut{Sum: in.A + in.B}, nil
+	})
+
+	type echoArgs struct {
+		Message string `json:"message"`
+	}
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "echo",
+		Description: "Echo plain text",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in echoArgs) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: "echo:" + in.Message}},
+		}, nil, nil
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "fail",
+		Description: "Always returns a tool error",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ map[string]any) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{
+			IsError: true,
+			Content: []mcp.Content{&mcp.TextContent{Text: "downstream tool exploded"}},
+		}, nil, nil
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "big",
+		Description: "Returns oversized text output",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ map[string]any) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: strings.Repeat("Z", maxMCPResultBytes+1024)}},
+		}, nil, nil
+	})
+
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
+		return srv
+	}, nil)
+	ts := httptest.NewServer(handler)
+	t.Cleanup(ts.Close)
+	return ts
+}
+
+func TestParseMCPServerSpecValidationAndRedaction(t *testing.T) {
+	spec, err := ParseMCPServerSpec("magpie=http://127.0.0.1:3425/mcp/magpie/hub/agy?token=secret123")
+	if err != nil {
+		t.Fatalf("ParseMCPServerSpec valid HTTP: %v", err)
+	}
+	if spec.Name != "magpie" || !strings.HasPrefix(spec.URL, "http://127.0.0.1:3425") {
+		t.Fatalf("unexpected spec: %+v", spec)
+	}
+	redacted := spec.RedactedEndpoint()
+	if strings.Contains(redacted, "secret123") || redacted != "http://127.0.0.1:3425/mcp/magpie/hub/agy" {
+		t.Fatalf("RedactedEndpoint() = %q, want query stripped", redacted)
+	}
+
+	stdioSpec, err := ParseMCPServerSpec("local=stdio:my-mcp --flag value")
+	if err != nil {
+		t.Fatalf("ParseMCPServerSpec valid stdio: %v", err)
+	}
+	if stdioSpec.Command != "my-mcp" || !reflect.DeepEqual(stdioSpec.Args, []string{"--flag", "value"}) {
+		t.Fatalf("unexpected stdio spec: %+v", stdioSpec)
+	}
+
+	badSpecs := []string{
+		"noequals",
+		"=http://127.0.0.1:8080",
+		"BAD_UPPER=http://127.0.0.1:8080",
+		"a/b=http://127.0.0.1:8080",
+		"magpie=ftp://127.0.0.1:8080",
+		"magpie=http://user:pass@127.0.0.1:8080/mcp",
+		"magpie=stdio:",
+	}
+	for _, raw := range badSpecs {
+		if _, err := ParseMCPServerSpec(raw); err == nil {
+			t.Errorf("ParseMCPServerSpec(%q) succeeded, want error", raw)
+		}
+	}
+
+	if _, err := ParseMCPServerSpecs([]string{"a=http://127.0.0.1:1/mcp", "a=http://127.0.0.1:2/mcp"}); err == nil {
+		t.Fatalf("duplicate server name should fail")
+	}
+}
+
+func TestMCPBridgeStreamableHTTPRegisterCallAndClose(t *testing.T) {
+	ts := startMockStreamableMCPServer(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	bridge, err := ConnectMCPBridge(ctx, []MCPServerSpec{
+		{Name: "mock", URL: ts.URL},
+	}, nil)
+	if err != nil {
+		t.Fatalf("ConnectMCPBridge: %v", err)
+	}
+
+	reg := mode.NewStaticRegistry(nil)
+	if err := bridge.Register(reg); err != nil {
+		_ = bridge.Close()
+		t.Fatalf("bridge.Register: %v", err)
+	}
+
+	sess, err := mode.New(mode.Options{
+		DefaultTimeout: 10 * time.Second,
+		Modules:        reg,
+	})
+	if err != nil {
+		_ = bridge.Close()
+		t.Fatalf("mode.New: %v", err)
+	}
+	defer sess.Close()
+
+	res, err := sess.Submit(ctx, mode.Request{
+		Code: `
+			const mcp = require("mcp");
+			const mock = require("mcp/mock");
+
+			const servers = mcp.servers();
+			const tools = await mock.tools();
+			const sumRes = await mcp.call("mock", "add", { a: 19, b: 23 });
+			const echoRes = await mock.call("echo", { message: "doro" });
+
+			let caught = "";
+			try {
+				await mock.call("fail", {});
+			} catch (e) {
+				caught = String(e.message || e);
+			}
+
+			const bigRes = await mock.call("big", {});
+			({
+				servers,
+				mockName: mock.name,
+				toolNames: tools.map(t => t.name).sort(),
+				sum: sumRes.sum,
+				echo: echoRes,
+				caughtErr: caught.includes("downstream tool exploded"),
+				bigTruncated: bigRes.includes("[truncated]"),
+			})
+		`,
+	})
+	if err != nil {
+		t.Fatalf("mcp bridge JS execution failed: %v (res=%+v)", err, res)
+	}
+
+	want := map[string]any{
+		"servers":      []any{"mock"},
+		"mockName":     "mock",
+		"toolNames":    []any{"add", "big", "echo", "fail"},
+		"sum":          int64(42),
+		"echo":         "echo:doro",
+		"caughtErr":    true,
+		"bigTruncated": true,
+	}
+	if !reflect.DeepEqual(res.Value, want) {
+		t.Fatalf("mcp bridge result = %#v, want %#v", res.Value, want)
+	}
+
+	if err := bridge.Close(); err != nil {
+		t.Fatalf("bridge.Close: %v", err)
+	}
+	// Closing twice is a safe no-op.
+	if err := bridge.Close(); err != nil {
+		t.Fatalf("second bridge.Close: %v", err)
+	}
+
+	// Calling after close surfaces a clean error.
+	if _, err := bridge.callTool(ctx, "mock", "echo", nil); err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("expected closed bridge error, got: %v", err)
+	}
+}

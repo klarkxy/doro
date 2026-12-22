@@ -1,0 +1,536 @@
+package preset
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/klarkxy/doro/mode"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+const (
+	defaultMCPConnectTimeout = 15 * time.Second
+	maxMCPResultBytes        = 256 * 1024 // 256 KiB cap to stay safely inside mode.DefaultMaxInputBytes
+	maxMCPToolsPages         = 32
+)
+
+// MCPServerSpec describes one downstream MCP server to mount into doro mode.
+// Either URL (Streamable HTTP) or Command (stdio subprocess) must be set.
+type MCPServerSpec struct {
+	Name    string   `json:"name"`
+	URL     string   `json:"url,omitempty"`
+	Command string   `json:"command,omitempty"`
+	Args    []string `json:"args,omitempty"`
+}
+
+// RedactedEndpoint returns a secret-free description of the server endpoint for diagnostics
+// and --show-config output (stripping userinfo and query parameters from HTTP URLs).
+func (s MCPServerSpec) RedactedEndpoint() string {
+	if strings.TrimSpace(s.URL) != "" {
+		u, err := url.Parse(s.URL)
+		if err != nil {
+			return "<invalid-url>"
+		}
+		u.User = nil
+		u.RawQuery = ""
+		u.Fragment = ""
+		return u.String()
+	}
+	if strings.TrimSpace(s.Command) != "" {
+		return "stdio:" + s.Command
+	}
+	return ""
+}
+
+// ParseMCPServerSpec parses a CLI `--mcp-server` value of the form:
+//   - `<name>=http://host:port/path` or `<name>=https://host/path` (Streamable HTTP)
+//   - `<name>=stdio:<command> [args...]` (stdio subprocess)
+func ParseMCPServerSpec(raw string) (MCPServerSpec, error) {
+	raw = strings.TrimSpace(raw)
+	name, target, ok := strings.Cut(raw, "=")
+	if !ok {
+		return MCPServerSpec{}, fmt.Errorf("invalid --mcp-server %q: expected <name>=<url> or <name>=stdio:<cmd>", raw)
+	}
+	name = strings.TrimSpace(name)
+	target = strings.TrimSpace(target)
+	if !isValidPresetName(name) {
+		return MCPServerSpec{}, fmt.Errorf("invalid --mcp-server name %q (must start with a-z/0-9 and contain only a-z, 0-9, '-', '_')", name)
+	}
+	if target == "" {
+		return MCPServerSpec{}, fmt.Errorf("invalid --mcp-server %q: endpoint must not be empty", name)
+	}
+
+	if cmdSpec, isStdio := strings.CutPrefix(target, "stdio:"); isStdio {
+		fields := strings.Fields(strings.TrimSpace(cmdSpec))
+		if len(fields) == 0 {
+			return MCPServerSpec{}, fmt.Errorf("invalid --mcp-server %q: stdio command must not be empty", name)
+		}
+		return MCPServerSpec{
+			Name:    name,
+			Command: fields[0],
+			Args:    fields[1:],
+		}, nil
+	}
+
+	u, err := url.Parse(target)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" {
+		return MCPServerSpec{}, fmt.Errorf("invalid --mcp-server %q: expected http(s):// URL or stdio:<cmd>", name)
+	}
+	if u.User != nil {
+		return MCPServerSpec{}, fmt.Errorf("invalid --mcp-server %q: URL must not embed credentials in userinfo", name)
+	}
+
+	return MCPServerSpec{
+		Name: name,
+		URL:  target,
+	}, nil
+}
+
+// ParseMCPServerSpecs parses and validates a slice of `--mcp-server` strings, rejecting duplicate names.
+func ParseMCPServerSpecs(rawSpecs []string) ([]MCPServerSpec, error) {
+	if len(rawSpecs) == 0 {
+		return nil, nil
+	}
+	out := make([]MCPServerSpec, 0, len(rawSpecs))
+	seen := make(map[string]bool, len(rawSpecs))
+	for _, raw := range rawSpecs {
+		spec, err := ParseMCPServerSpec(raw)
+		if err != nil {
+			return nil, err
+		}
+		if seen[spec.Name] {
+			return nil, fmt.Errorf("duplicate --mcp-server name %q", spec.Name)
+		}
+		seen[spec.Name] = true
+		out = append(out, spec)
+	}
+	return out, nil
+}
+
+type mcpServerEntry struct {
+	session  *mcp.ClientSession
+	rawURL   string
+	redacted string
+}
+
+// MCPBridge holds active client sessions to one or more downstream MCP servers
+// and exposes them as `require("mcp")` and `require("mcp/<name>")`.
+type MCPBridge struct {
+	mu       sync.RWMutex
+	sessions map[string]mcpServerEntry
+	names    []string
+	closed   bool
+
+	closeOnce sync.Once
+}
+
+// ConnectMCPBridge connects to all configured downstream MCP servers.
+// If any connection fails, all already-established sessions are closed before returning the error.
+func ConnectMCPBridge(ctx context.Context, specs []MCPServerSpec, childEnv func([]string) []string) (*MCPBridge, error) {
+	if len(specs) == 0 {
+		return &MCPBridge{
+			sessions: make(map[string]mcpServerEntry),
+			names:    []string{},
+		}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if childEnv == nil {
+		childEnv = defaultNestedChildEnv
+	}
+
+	bridge := &MCPBridge{
+		sessions: make(map[string]mcpServerEntry, len(specs)),
+		names:    make([]string, 0, len(specs)),
+	}
+
+	for _, spec := range specs {
+		if !isValidPresetName(spec.Name) {
+			_ = bridge.Close()
+			return nil, fmt.Errorf("invalid MCP server name %q", spec.Name)
+		}
+		if _, dup := bridge.sessions[spec.Name]; dup {
+			_ = bridge.Close()
+			return nil, fmt.Errorf("duplicate MCP server name %q", spec.Name)
+		}
+
+		transport, err := buildMCPTransport(spec, childEnv)
+		if err != nil {
+			_ = bridge.Close()
+			return nil, err
+		}
+
+		connCtx, cancel := context.WithTimeout(ctx, defaultMCPConnectTimeout)
+		client := mcp.NewClient(&mcp.Implementation{
+			Name:    "doro-mcp-bridge",
+			Version: "v0.1.0",
+		}, nil)
+		cs, err := client.Connect(connCtx, transport, nil)
+		cancel()
+		if err != nil {
+			_ = bridge.Close()
+			redacted := spec.RedactedEndpoint()
+			return nil, fmt.Errorf("connect downstream MCP server %q (%s): %s", spec.Name, redacted, redactURLInText(err.Error(), spec.URL, redacted))
+		}
+
+		bridge.sessions[spec.Name] = mcpServerEntry{
+			session:  cs,
+			rawURL:   spec.URL,
+			redacted: spec.RedactedEndpoint(),
+		}
+		bridge.names = append(bridge.names, spec.Name)
+	}
+
+	slices.Sort(bridge.names)
+	return bridge, nil
+}
+
+func buildMCPTransport(spec MCPServerSpec, childEnv func([]string) []string) (mcp.Transport, error) {
+	if strings.TrimSpace(spec.URL) != "" {
+		return &mcp.StreamableClientTransport{
+			Endpoint:             spec.URL,
+			DisableStandaloneSSE: true,
+		}, nil
+	}
+	if strings.TrimSpace(spec.Command) != "" {
+		cmd := exec.Command(spec.Command, spec.Args...)
+		cmd.Env = childEnv(os.Environ())
+		return &mcp.CommandTransport{Command: cmd}, nil
+	}
+	return nil, fmt.Errorf("MCP server %q has neither URL nor Command configured", spec.Name)
+}
+
+// Servers returns the sorted list of mounted downstream MCP server names.
+func (b *MCPBridge) Servers() []string {
+	if b == nil {
+		return []string{}
+	}
+	b.mu.RLock()
+	out := slices.Clone(b.names)
+	b.mu.RUnlock()
+	return out
+}
+
+// Register registers `require("mcp")` and `require("mcp/<name>")` onto reg.
+func (b *MCPBridge) Register(reg *mode.StaticRegistry) error {
+	if b == nil || len(b.names) == 0 {
+		return nil
+	}
+
+	rootExports := map[string]any{
+		"servers": mode.NewSyncFunc("mcp.servers", func(_ context.Context, _ []any) (any, error) {
+			names := b.Servers()
+			out := make([]any, len(names))
+			for i, n := range names {
+				out[i] = n
+			}
+			return out, nil
+		}),
+		"tools": mode.NewFunc("mcp.tools", func(ctx context.Context, args []any) (any, error) {
+			if len(args) < 1 {
+				return nil, fmt.Errorf("%w: mcp.tools(serverName) requires serverName", mode.ErrInvalidArgument)
+			}
+			serverName, ok := args[0].(string)
+			if !ok || strings.TrimSpace(serverName) == "" {
+				return nil, fmt.Errorf("%w: mcp.tools serverName must be a non-empty string", mode.ErrInvalidArgument)
+			}
+			return b.listTools(ctx, strings.TrimSpace(serverName))
+		}),
+		"call": mode.NewFunc("mcp.call", func(ctx context.Context, args []any) (any, error) {
+			if len(args) < 2 {
+				return nil, fmt.Errorf("%w: mcp.call(serverName, toolName, args?) requires serverName and toolName", mode.ErrInvalidArgument)
+			}
+			serverName, ok := args[0].(string)
+			if !ok || strings.TrimSpace(serverName) == "" {
+				return nil, fmt.Errorf("%w: mcp.call serverName must be a non-empty string", mode.ErrInvalidArgument)
+			}
+			toolName, ok := args[1].(string)
+			if !ok || strings.TrimSpace(toolName) == "" {
+				return nil, fmt.Errorf("%w: mcp.call toolName must be a non-empty string", mode.ErrInvalidArgument)
+			}
+			var callArgs map[string]any
+			if len(args) >= 3 && args[2] != nil {
+				m, ok := args[2].(map[string]any)
+				if !ok {
+					return nil, fmt.Errorf("%w: mcp.call args must be an object", mode.ErrInvalidArgument)
+				}
+				callArgs = m
+			}
+			return b.callTool(ctx, strings.TrimSpace(serverName), strings.TrimSpace(toolName), callArgs)
+		}),
+	}
+
+	if err := reg.RegisterNative("mcp", rootExports); err != nil {
+		return fmt.Errorf("register mcp module: %w", err)
+	}
+
+	for _, name := range b.Servers() {
+		serverName := name
+		modExports := map[string]any{
+			"name": serverName,
+			"tools": mode.NewFunc("mcp/"+serverName+".tools", func(ctx context.Context, _ []any) (any, error) {
+				return b.listTools(ctx, serverName)
+			}),
+			"call": mode.NewFunc("mcp/"+serverName+".call", func(ctx context.Context, args []any) (any, error) {
+				if len(args) < 1 {
+					return nil, fmt.Errorf("%w: mcp/%s.call(toolName, args?) requires toolName", mode.ErrInvalidArgument, serverName)
+				}
+				toolName, ok := args[0].(string)
+				if !ok || strings.TrimSpace(toolName) == "" {
+					return nil, fmt.Errorf("%w: toolName must be a non-empty string", mode.ErrInvalidArgument)
+				}
+				var callArgs map[string]any
+				if len(args) >= 2 && args[1] != nil {
+					m, ok := args[1].(map[string]any)
+					if !ok {
+						return nil, fmt.Errorf("%w: args must be an object", mode.ErrInvalidArgument)
+					}
+					callArgs = m
+				}
+				return b.callTool(ctx, serverName, strings.TrimSpace(toolName), callArgs)
+			}),
+		}
+		if err := reg.RegisterNative("mcp/"+serverName, modExports); err != nil {
+			return fmt.Errorf("register mcp/%s module: %w", serverName, err)
+		}
+	}
+
+	return nil
+}
+
+// Close terminates all downstream MCP client sessions cleanly. Safe to call repeatedly.
+func (b *MCPBridge) Close() error {
+	if b == nil {
+		return nil
+	}
+	var errs []error
+	b.closeOnce.Do(func() {
+		b.mu.Lock()
+		b.closed = true
+		sessions := make([]*mcp.ClientSession, 0, len(b.sessions))
+		for k, entry := range b.sessions {
+			sessions = append(sessions, entry.session)
+			delete(b.sessions, k)
+		}
+		b.mu.Unlock()
+
+		for _, cs := range sessions {
+			if err := cs.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	})
+	return errors.Join(errs...)
+}
+
+func (b *MCPBridge) getSession(serverName string) (mcpServerEntry, error) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed {
+		return mcpServerEntry{}, errors.New("mcp bridge is closed")
+	}
+	entry, ok := b.sessions[serverName]
+	if !ok {
+		return mcpServerEntry{}, fmt.Errorf("unknown downstream MCP server %q (available: %s)", serverName, strings.Join(b.names, ", "))
+	}
+	return entry, nil
+}
+
+func (b *MCPBridge) listTools(ctx context.Context, serverName string) (any, error) {
+	entry, err := b.getSession(serverName)
+	if err != nil {
+		return nil, err
+	}
+
+	var out []any
+	var cursor string
+	for page := 0; page < maxMCPToolsPages; page++ {
+		var params *mcp.ListToolsParams
+		if cursor != "" {
+			params = &mcp.ListToolsParams{Cursor: cursor}
+		}
+		res, err := entry.session.ListTools(ctx, params)
+		if err != nil {
+			return nil, fmt.Errorf("mcp %q list tools: %s", serverName, redactURLInText(err.Error(), entry.rawURL, entry.redacted))
+		}
+		for _, t := range res.Tools {
+			schema, err := normalizeWireValue(t.InputSchema)
+			if err != nil {
+				schema = nil
+			}
+			out = append(out, map[string]any{
+				"name":        t.Name,
+				"description": t.Description,
+				"inputSchema": schema,
+			})
+		}
+		if res.NextCursor == "" {
+			break
+		}
+		cursor = res.NextCursor
+	}
+	if out == nil {
+		out = []any{}
+	}
+	return out, nil
+}
+
+func (b *MCPBridge) callTool(ctx context.Context, serverName, toolName string, args map[string]any) (any, error) {
+	entry, err := b.getSession(serverName)
+	if err != nil {
+		return nil, err
+	}
+
+	if args == nil {
+		args = map[string]any{}
+	}
+
+	res, err := entry.session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      toolName,
+		Arguments: args,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("mcp %q tool %q: %s", serverName, toolName, redactURLInText(err.Error(), entry.rawURL, entry.redacted))
+	}
+	if res == nil {
+		return nil, nil
+	}
+	if res.IsError {
+		msg := extractMCPText(res.Content)
+		if msg == "" {
+			msg = "downstream MCP tool returned error"
+		}
+		if len(msg) > 4096 {
+			msg = string(truncateUTF8Bytes([]byte(msg), 4096)) + "..."
+		}
+		return nil, fmt.Errorf("mcp %q tool %q error: %s", serverName, toolName, msg)
+	}
+
+	if res.StructuredContent != nil {
+		val, err := normalizeWireValue(res.StructuredContent)
+		if err != nil {
+			return nil, fmt.Errorf("mcp %q tool %q decode result: %w", serverName, toolName, err)
+		}
+		return capResultSize(val, serverName, toolName)
+	}
+
+	if len(res.Content) == 0 {
+		return nil, nil
+	}
+
+	// If all content items are TextContent, return bounded text directly.
+	allText := true
+	var textParts []string
+	for _, c := range res.Content {
+		tc, ok := c.(*mcp.TextContent)
+		if !ok {
+			allText = false
+			break
+		}
+		textParts = append(textParts, tc.Text)
+	}
+	if allText {
+		joined := strings.Join(textParts, "\n")
+		if len(joined) > maxMCPResultBytes {
+			joined = string(truncateUTF8Bytes([]byte(joined), maxMCPResultBytes)) + "\n...[truncated]"
+		}
+		return joined, nil
+	}
+
+	// Mixed content: serialize via JSON and normalize to plain Go values.
+	normalized, err := normalizeWireValue(res.Content)
+	if err != nil {
+		return nil, fmt.Errorf("mcp %q tool %q decode content: %w", serverName, toolName, err)
+	}
+	return capResultSize(normalized, serverName, toolName)
+}
+
+func extractMCPText(content []mcp.Content) string {
+	var parts []string
+	for _, c := range content {
+		if tc, ok := c.(*mcp.TextContent); ok && tc.Text != "" {
+			parts = append(parts, tc.Text)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+// normalizeWireValue converts arbitrary JSON-serializable values (including json.Number
+// and SDK structs) into plain Go primitives accepted by doro mode's host boundary.
+func normalizeWireValue(v any) (any, error) {
+	if v == nil {
+		return nil, nil
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.UseNumber()
+	var parsed any
+	if err := dec.Decode(&parsed); err != nil {
+		return nil, err
+	}
+	return convertJSONNumbers(parsed), nil
+}
+
+func convertJSONNumbers(v any) any {
+	switch x := v.(type) {
+	case json.Number:
+		if i, err := x.Int64(); err == nil && i >= mode.MinSafeInteger && i <= mode.MaxSafeInteger {
+			return i
+		}
+		if f, err := x.Float64(); err == nil {
+			return f
+		}
+		return x.String()
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = convertJSONNumbers(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, val := range x {
+			out[i] = convertJSONNumbers(val)
+		}
+		return out
+	default:
+		return x
+	}
+}
+
+func capResultSize(val any, serverName, toolName string) (any, error) {
+	raw, err := json.Marshal(val)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) <= maxMCPResultBytes {
+		return val, nil
+	}
+	preview := string(truncateUTF8Bytes(raw, maxMCPResultBytes))
+	return map[string]any{
+		"truncated": true,
+		"bytes":     int64(len(raw)),
+		"preview":   preview,
+		"notice":    fmt.Sprintf("mcp %q tool %q result exceeded %d bytes and was truncated", serverName, toolName, maxMCPResultBytes),
+	}, nil
+}
+
+func redactURLInText(msg, rawURL, redacted string) string {
+	if rawURL == "" || rawURL == redacted {
+		return msg
+	}
+	return strings.ReplaceAll(msg, rawURL, redacted)
+}

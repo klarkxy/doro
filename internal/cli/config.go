@@ -38,6 +38,8 @@ func (m Mode) usesModelConfig() bool {
 type CommonFlags struct {
 	Presets        []string
 	ModulesDir     string
+	WorkDir        string
+	MCPServers     []string
 	TrustMode      bool
 	Timeout        time.Duration
 	MaxResultBytes int
@@ -61,28 +63,36 @@ func DefaultCommonFlags() CommonFlags {
 	}
 }
 
-// EffectiveConfig is the queryable, secret-free effective configuration for any mode.
-type EffectiveConfig struct {
-	Mode              Mode          `json:"mode"`
-	Presets           []string      `json:"presets"`
-	PresetDetails     []preset.Info `json:"preset_details"`
-	RegisteredModules []string      `json:"registered_modules"`
-	ModulesDir        string        `json:"modules_dir,omitempty"`
-	TrustMode         bool          `json:"trust_mode"`
-	TrustModeRequired bool          `json:"trust_mode_required"`
-	TrustModeReason   string        `json:"trust_mode_reason"`
-	Nesting           NestingState  `json:"nesting"`
-	AllowNested       bool          `json:"allow_nested,omitempty"`
-	Timeout           string        `json:"timeout"`
-	TimeoutMS         int64         `json:"timeout_ms"`
-	MaxResultBytes    int           `json:"max_result_bytes"`
-	MaxLogBytes       int           `json:"max_log_bytes"`
-	MaxSessions       int           `json:"max_sessions,omitempty"`
-	JSONOutput        bool          `json:"json_output,omitempty"`
-	ModelConfigUsed   bool          `json:"model_config_used"`
+// EffectiveMCPServer is the redacted downstream MCP server metadata in EffectiveConfig.
+type EffectiveMCPServer struct {
+	Name     string `json:"name"`
+	Endpoint string `json:"endpoint"`
 }
 
-// Validate checks shared numeric bounds across all modes.
+// EffectiveConfig is the queryable, secret-free effective configuration for any mode.
+type EffectiveConfig struct {
+	Mode              Mode                 `json:"mode"`
+	Presets           []string             `json:"presets"`
+	PresetDetails     []preset.Info        `json:"preset_details"`
+	RegisteredModules []string             `json:"registered_modules"`
+	ModulesDir        string               `json:"modules_dir,omitempty"`
+	WorkDir           string               `json:"workdir,omitempty"`
+	MCPServers        []EffectiveMCPServer `json:"mcp_servers,omitempty"`
+	TrustMode         bool                 `json:"trust_mode"`
+	TrustModeRequired bool                 `json:"trust_mode_required"`
+	TrustModeReason   string               `json:"trust_mode_reason"`
+	Nesting           NestingState         `json:"nesting"`
+	AllowNested       bool                 `json:"allow_nested,omitempty"`
+	Timeout           string               `json:"timeout"`
+	TimeoutMS         int64                `json:"timeout_ms"`
+	MaxResultBytes    int                  `json:"max_result_bytes"`
+	MaxLogBytes       int                  `json:"max_log_bytes"`
+	MaxSessions       int                  `json:"max_sessions,omitempty"`
+	JSONOutput        bool                 `json:"json_output,omitempty"`
+	ModelConfigUsed   bool                 `json:"model_config_used"`
+}
+
+// Validate checks shared numeric bounds and flag syntax across all modes.
 func (f CommonFlags) Validate(m Mode) error {
 	if f.Timeout <= 0 {
 		return fmt.Errorf("--timeout must be > 0 (got %s)", f.Timeout)
@@ -95,6 +105,9 @@ func (f CommonFlags) Validate(m Mode) error {
 	}
 	if m == ModeMCP && f.MaxSessions <= 0 {
 		return fmt.Errorf("--max-sessions must be > 0 (got %d)", f.MaxSessions)
+	}
+	if _, err := preset.ParseMCPServerSpecs(f.MCPServers); err != nil {
+		return err
 	}
 	return nil
 }
@@ -140,9 +153,28 @@ func (p *presetListFlag) Values() []string {
 	return slices.Clone(p.values)
 }
 
+type mcpServerListFlag []string
+
+func (m *mcpServerListFlag) String() string {
+	if m == nil || len(*m) == 0 {
+		return ""
+	}
+	return strings.Join(*m, ",")
+}
+
+func (m *mcpServerListFlag) Set(raw string) error {
+	if _, err := preset.ParseMCPServerSpec(raw); err != nil {
+		return err
+	}
+	*m = append(*m, strings.TrimSpace(raw))
+	return nil
+}
+
 func registerCommonFlags(fs *flag.FlagSet, dst *CommonFlags, presetsFlag *presetListFlag) {
 	fs.Var(presetsFlag, "preset", "explicitly enable a registered module preset (repeatable or comma-separated; default: none)")
 	fs.StringVar(&dst.ModulesDir, "modules-dir", "", "optional local directory mounted as read-only virtual CommonJS modules")
+	fs.StringVar(&dst.WorkDir, "workdir", "", "workspace root directory for presets such as coding (defaults to current working directory)")
+	fs.Var((*mcpServerListFlag)(&dst.MCPServers), "mcp-server", "mount a downstream MCP server as name=url or name=stdio:cmd (repeatable; requires --trust-mode)")
 	fs.BoolVar(&dst.TrustMode, "trust-mode", false, "explicitly enable trusted in-process JS execution")
 	fs.DurationVar(&dst.Timeout, "timeout", mode.DefaultTimeout, "per-call JavaScript execution timeout")
 	fs.IntVar(&dst.MaxResultBytes, "max-result-bytes", mode.DefaultMaxResultBytes, "maximum serialized result/preview size in bytes")
@@ -191,12 +223,21 @@ func (a *App) EffectiveConfig(ctx context.Context, m Mode, flags CommonFlags) (E
 
 	registeredModules := []string{}
 	if len(resolved) > 0 && (!anyPresetNeedsTrust || flags.TrustMode) {
-		buildRes, err := reg.Build(ctx, presetNames, a.applyOptions(flags.TrustMode), nil)
+		buildRes, err := reg.Build(ctx, presetNames, a.applyOptionsWithWorkDir(flags.TrustMode, flags.WorkDir), nil)
 		if err != nil {
 			return EffectiveConfig{}, err
 		}
 		registeredModules = slices.Clone(buildRes.Modules)
 		_ = buildRes.Close()
+	}
+
+	if mcpSpecs, err := preset.ParseMCPServerSpecs(flags.MCPServers); err == nil && len(mcpSpecs) > 0 && flags.TrustMode {
+		registeredModules = append(registeredModules, "mcp")
+		for _, spec := range mcpSpecs {
+			registeredModules = append(registeredModules, "mcp/"+spec.Name)
+		}
+		slices.Sort(registeredModules)
+		registeredModules = slices.Compact(registeredModules)
 	}
 
 	return a.assembleEffectiveConfig(m, flags, resolved, registeredModules), nil
@@ -218,7 +259,22 @@ func (a *App) assembleEffectiveConfig(m Mode, flags CommonFlags, resolved []pres
 		registeredModules = []string{}
 	}
 
+	mcpSpecs, _ := preset.ParseMCPServerSpecs(flags.MCPServers)
+	var effMCP []EffectiveMCPServer
+	for _, spec := range mcpSpecs {
+		effMCP = append(effMCP, EffectiveMCPServer{
+			Name:     spec.Name,
+			Endpoint: spec.RedactedEndpoint(),
+		})
+	}
+
 	policy := EvaluateTrustPolicy(m, resolved)
+	if len(mcpSpecs) > 0 && !policy.Required {
+		policy = TrustPolicy{
+			Required: true,
+			Reason:   "downstream --mcp-server endpoints require --trust-mode before approval (#17) is implemented",
+		}
+	}
 	nesting := DetectNesting(a.getenv)
 
 	cfg := EffectiveConfig{
@@ -227,6 +283,8 @@ func (a *App) assembleEffectiveConfig(m Mode, flags CommonFlags, resolved []pres
 		PresetDetails:     presetDetails,
 		RegisteredModules: slices.Clone(registeredModules),
 		ModulesDir:        strings.TrimSpace(flags.ModulesDir),
+		WorkDir:           strings.TrimSpace(flags.WorkDir),
+		MCPServers:        effMCP,
 		TrustMode:         flags.TrustMode,
 		TrustModeRequired: policy.Required,
 		TrustModeReason:   policy.Reason,

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func emptyEnv(string) string { return "" }
@@ -516,5 +519,88 @@ func TestREPLRecreatesSessionAfterTimeoutWithoutLeaking(t *testing.T) {
 	}
 	if strings.TrimSpace(stdout.String()) != `"undefined"` {
 		t.Fatalf("expected recreated session to lose x (\"undefined\"), got stdout=%q", stdout.String())
+	}
+}
+
+func TestCLICodingPresetAndMCPServerFlags(t *testing.T) {
+	wsDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(wsDir, "hello.txt"), []byte("hello coding preset\n"), 0o600); err != nil {
+		t.Fatalf("write hello.txt: %v", err)
+	}
+	scriptPath := filepath.Join(wsDir, "read.js")
+	if err := os.WriteFile(scriptPath, []byte(`(await require("fs").read("hello.txt")).content.trim()`), 0o600); err != nil {
+		t.Fatalf("write read.js: %v", err)
+	}
+
+	// 1. --preset coding without --trust-mode is refused even in `doro run`.
+	app, _, stderr := newTestApp("", emptyEnv)
+	if code := app.Run([]string{"run", "--preset", "coding", "--workdir", wsDir, scriptPath}); code == 0 {
+		t.Fatalf("doro run --preset coding without --trust-mode must fail")
+	}
+	if !strings.Contains(stderr.String(), "--trust-mode") {
+		t.Fatalf("expected --trust-mode refusal, got: %q", stderr.String())
+	}
+
+	// 2. --preset coding WITH --trust-mode succeeds end-to-end.
+	app, stdout, stderr := newTestApp("", emptyEnv)
+	if code := app.Run([]string{"run", "--preset", "coding", "--trust-mode", "--workdir", wsDir, scriptPath}); code != 0 {
+		t.Fatalf("doro run --preset coding --trust-mode failed: code=%d stderr=%q", code, stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != `"hello coding preset"` {
+		t.Fatalf("unexpected stdout: %q", stdout.String())
+	}
+
+	// 3. Downstream --mcp-server requires --trust-mode, redacts query in --show-config, and runs end-to-end.
+	srv := mcp.NewServer(&mcp.Implementation{Name: "cli-test-mcp", Version: "1.0.0"}, nil)
+	type pingOut struct {
+		OK bool `json:"ok"`
+	}
+	mcp.AddTool(srv, &mcp.Tool{Name: "ping", Description: "ping"}, func(ctx context.Context, _ *mcp.CallToolRequest, _ map[string]any) (*mcp.CallToolResult, pingOut, error) {
+		return nil, pingOut{OK: true}, nil
+	})
+	ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil))
+	defer ts.Close()
+
+	mcpScript := filepath.Join(wsDir, "call_mcp.js")
+	if err := os.WriteFile(mcpScript, []byte(`(await require("mcp/mock").call("ping", {})).ok`), 0o600); err != nil {
+		t.Fatalf("write call_mcp.js: %v", err)
+	}
+
+	// Without --trust-mode: refused!
+	app, _, stderr = newTestApp("", emptyEnv)
+	if code := app.Run([]string{"run", "--mcp-server", "mock=" + ts.URL, mcpScript}); code == 0 {
+		t.Fatalf("doro run --mcp-server without --trust-mode must fail")
+	}
+	if !strings.Contains(stderr.String(), "--trust-mode") {
+		t.Fatalf("expected --trust-mode refusal for --mcp-server, got: %q", stderr.String())
+	}
+
+	// With --trust-mode: executes downstream MCP tool and closes cleanly!
+	app, stdout, stderr = newTestApp("", emptyEnv)
+	if code := app.Run([]string{"run", "--mcp-server", "mock=" + ts.URL, "--trust-mode", mcpScript}); code != 0 {
+		t.Fatalf("doro run --mcp-server --trust-mode failed: code=%d stderr=%q", code, stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != "true" {
+		t.Fatalf("unexpected mcp stdout: %q", stdout.String())
+	}
+
+	// --show-config redacts query secrets and reports expected modules without connecting.
+	app, stdout, stderr = newTestApp("", emptyEnv)
+	if code := app.Run([]string{"--preset", "coding", "--mcp-server", "mock=http://127.0.0.1:3425/mcp/hub?token=supersecret", "--trust-mode", "--show-config"}); code != 0 {
+		t.Fatalf("--show-config failed: code=%d stderr=%q", code, stderr.String())
+	}
+	if strings.Contains(stdout.String(), "supersecret") {
+		t.Fatalf("--show-config leaked query token: %s", stdout.String())
+	}
+	var eff EffectiveConfig
+	if err := json.Unmarshal(stdout.Bytes(), &eff); err != nil {
+		t.Fatalf("unmarshal EffectiveConfig: %v", err)
+	}
+	wantMods := []string{"coding", "exec", "fs", "mcp", "mcp/mock"}
+	if !reflect.DeepEqual(eff.RegisteredModules, wantMods) {
+		t.Fatalf("RegisteredModules = %v, want %v", eff.RegisteredModules, wantMods)
+	}
+	if len(eff.MCPServers) != 1 || eff.MCPServers[0].Endpoint != "http://127.0.0.1:3425/mcp/hub" {
+		t.Fatalf("MCPServers = %+v", eff.MCPServers)
 	}
 }

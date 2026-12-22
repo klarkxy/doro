@@ -1,0 +1,75 @@
+// Package mode exposes the minimal host-facing runtime interface for doro mode.
+//
+// Stability: 0.x / unstable. This package currently exists as the narrow module
+// boundary between the root doro CLI module (github.com/klarkxy/doro) and the
+// internal runtime implementation (mode/internal/...). It does not yet provide
+// a stable public Go SDK compatibility guarantee; signatures and types may
+// evolve across 0.x releases.
+//
+// No goja types cross this package boundary.
+package mode
+
+import (
+	"github.com/klarkxy/doro/mode/internal/modules"
+	"github.com/klarkxy/doro/mode/internal/session"
+)
+
+// Status classifies the outcome of a Session.Submit call.
+type Status = session.Status
+
+const (
+	StatusCompleted    Status = session.StatusCompleted
+	StatusSyntaxError  Status = session.StatusSyntaxError
+	StatusRuntimeError Status = session.StatusRuntimeError
+	StatusTimeout      Status = session.StatusTimeout
+	StatusCanceled     Status = session.StatusCanceled
+	StatusClosed       Status = session.StatusClosed
+	StatusBusy         Status = session.StatusBusy
+)
+
+// Sentinel errors returned (wrapped in *Error) by Session.Submit and module registry helpers.
+var (
+	ErrSyntax            = session.ErrSyntax
+	ErrRuntime           = session.ErrRuntime
+	ErrTimeout           = session.ErrTimeout
+	ErrCanceled          = session.ErrCanceled
+	ErrClosed            = session.ErrClosed
+	ErrBusy              = session.ErrBusy
+	ErrModuleNotFound    = modules.ErrModuleNotFound
+	ErrInvalidModuleName = modules.ErrInvalidModuleName
+)
+
+// Host-facing session and diagnostic types (zero goja exposure).
+type (
+	StackFrame = session.StackFrame
+	Error      = session.Error
+	LogEntry   = session.LogEntry
+	Options    = session.Options
+	Request    = session.Request
+	Result     = session.Result
+	Session    = session.Session
+)
+
+// Controlled module registry boundary types (prepared for #19).
+type (
+	SourceLoader     = modules.SourceLoader
+	SourceLoaderFunc = modules.SourceLoaderFunc
+	NativeModule     = modules.NativeModule
+	ModuleRegistry   = modules.Registry
+	StaticRegistry   = modules.StaticRegistry
+)
+
+// New creates a new persistent JS Session.
+func New(opts Options) (*Session, error) {
+	return session.New(opts)
+}
+
+// NewStaticRegistry creates an empty in-memory controlled module registry.
+func NewStaticRegistry(loader SourceLoader) *StaticRegistry {
+	return modules.NewStaticRegistry(loader)
+}
+
+// ResolveVirtualPath resolves a CommonJS path inside pure POSIX virtual space rooted at "/".
+func ResolveVirtualPath(base, target string) string {
+	return modules.ResolveVirtualPath(base, target)
+}

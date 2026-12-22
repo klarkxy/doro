@@ -13,7 +13,7 @@ func TestCLIVersion(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("version exit = %d, stderr = %q", code, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "jsmode ") {
+	if !strings.Contains(stdout.String(), "doro ") {
 		t.Fatalf("unexpected version output: %q", stdout.String())
 	}
 }
@@ -48,13 +48,13 @@ func TestCLISmoke(t *testing.T) {
 	}
 }
 
-func TestCLIServeStub(t *testing.T) {
+func TestCLIMCPStub(t *testing.T) {
 	var stdout, stderr bytes.Buffer
-	code := run([]string{"serve"}, &stdout, &stderr)
+	code := run([]string{"mcp"}, &stdout, &stderr)
 	if code == 0 {
-		t.Fatalf("expected non-zero exit for unimplemented serve stub")
+		t.Fatalf("expected non-zero exit for unimplemented mcp stub")
 	}
 	if !strings.Contains(stderr.String(), "#43") {
-		t.Fatalf("expected serve stub message referencing #43, got: %q", stderr.String())
+		t.Fatalf("expected mcp stub message referencing #43, got: %q", stderr.String())
 	}
 }

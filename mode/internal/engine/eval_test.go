@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/dop251/goja"
-	"github.com/klarkxy/jsmode/internal/modules"
+	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
 func mustEval(t *testing.T, r *Runtime, code string, inputs map[string]any) ExecResult {

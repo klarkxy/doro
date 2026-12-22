@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/klarkxy/jsmode/internal/session"
+	"github.com/klarkxy/doro/mode"
 )
 
 const (
@@ -17,7 +17,7 @@ var ErrNotImplemented = errors.New("mcp stdio server is not implemented yet (pla
 
 // Config configures the MCP server boundary.
 type Config struct {
-	SessionOptions session.Options
+	ModeOptions mode.Options
 }
 
 // Server is the minimal placeholder for the future MCP stdio server (#43).
@@ -35,8 +35,8 @@ func (s *Server) Config() Config {
 	return s.cfg
 }
 
-// Serve runs the MCP stdio transport. Until #43 integrates github.com/modelcontextprotocol/go-sdk,
-// Serve returns ErrNotImplemented.
+// Serve runs the MCP stdio transport. Until #43 integrates github.com/modelcontextprotocol/go-sdk
+// in the root CLI module, Serve returns ErrNotImplemented.
 func (s *Server) Serve(ctx context.Context) error {
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()

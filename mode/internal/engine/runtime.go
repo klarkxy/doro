@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 
 	"github.com/dop251/goja"
-	"github.com/klarkxy/jsmode/internal/modules"
+	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
 // ErrRuntimeClosed indicates that the engine Runtime has been closed.
@@ -110,7 +110,7 @@ const slotBootstrapJS = `(function() {
     slots[name] = slot;
     install(name, slot);
   }
-  return { def: def, ensureVar: ensureVar, noResult: Symbol("jsmode.no_result") };
+  return { def: def, ensureVar: ensureVar, noResult: Symbol("doro.no_result") };
 })()`
 
 // NewRuntime creates and initializes a new JS Runtime and its single-goroutine EventLoop.

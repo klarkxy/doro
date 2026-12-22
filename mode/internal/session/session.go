@@ -7,8 +7,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/klarkxy/jsmode/internal/engine"
-	"github.com/klarkxy/jsmode/internal/modules"
+	"github.com/klarkxy/doro/mode/internal/engine"
+	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
 // Status classifies the outcome of a Session.Submit call.
@@ -26,22 +26,22 @@ const (
 
 var (
 	// ErrSyntax indicates a JS parse or early static error; no code was executed.
-	ErrSyntax = errors.New("jsmode: syntax error")
+	ErrSyntax = errors.New("doro: syntax error")
 
 	// ErrRuntime indicates an uncaught JS exception or rejected Promise during execution.
-	ErrRuntime = errors.New("jsmode: runtime error")
+	ErrRuntime = errors.New("doro: runtime error")
 
 	// ErrTimeout indicates execution exceeded its deadline and the session was destroyed.
-	ErrTimeout = errors.New("jsmode: execution timed out")
+	ErrTimeout = errors.New("doro: execution timed out")
 
 	// ErrCanceled indicates execution was canceled by context and the session was destroyed.
-	ErrCanceled = errors.New("jsmode: execution canceled")
+	ErrCanceled = errors.New("doro: execution canceled")
 
 	// ErrClosed indicates the session has already been closed or was closed during execution.
-	ErrClosed = errors.New("jsmode: session is closed")
+	ErrClosed = errors.New("doro: session is closed")
 
 	// ErrBusy indicates another Submit is currently running in this session.
-	ErrBusy = errors.New("jsmode: session is busy")
+	ErrBusy = errors.New("doro: session is busy")
 )
 
 // StackFrame describes a single user-source JS stack frame without exposing engine internals.

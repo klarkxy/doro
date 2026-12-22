@@ -9,8 +9,8 @@ import (
 	"runtime"
 	"time"
 
-	"github.com/klarkxy/jsmode/internal/mcpserver"
-	"github.com/klarkxy/jsmode/internal/session"
+	"github.com/klarkxy/doro/internal/mcpserver"
+	"github.com/klarkxy/doro/mode"
 )
 
 const version = "v0.1.0-dev"
@@ -27,7 +27,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	switch args[0] {
 	case "version", "-v", "--version":
-		fmt.Fprintf(stdout, "jsmode %s (%s, %s/%s)\n", version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
+		fmt.Fprintf(stdout, "doro %s (%s, %s/%s)\n", version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
 		return 0
 
 	case "smoke":
@@ -37,10 +37,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 
-	case "serve":
+	case "mcp":
 		srv := mcpserver.New(mcpserver.Config{})
 		if err := srv.Serve(context.Background()); err != nil {
-			fmt.Fprintf(stderr, "serve: %v\n", err)
+			fmt.Fprintf(stderr, "mcp: %v\n", err)
 			return 1
 		}
 		return 0
@@ -57,16 +57,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "jsmode - session-resident JavaScript Code Mode host")
+	fmt.Fprintln(w, "doro - session-resident JavaScript Code Mode host (doro mode)")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Usage:")
-	fmt.Fprintln(w, "  jsmode smoke     Run the offline two-turn README example")
-	fmt.Fprintln(w, "  jsmode version   Print version and build metadata")
-	fmt.Fprintln(w, "  jsmode serve     Start the MCP stdio server (planned for #43)")
+	fmt.Fprintln(w, "  doro smoke     Run the offline two-turn README example")
+	fmt.Fprintln(w, "  doro version   Print version and build metadata")
+	fmt.Fprintln(w, "  doro mcp       Start the MCP stdio server (planned for #43)")
 }
 
 func runSmoke(stdout io.Writer) error {
-	sess, err := session.New(session.Options{
+	sess, err := mode.New(mode.Options{
 		DefaultTimeout: 5 * time.Second,
 	})
 	if err != nil {
@@ -82,7 +82,7 @@ func runSmoke(stdout io.Writer) error {
 		},
 	}
 
-	r1, err := sess.Submit(ctx, session.Request{
+	r1, err := sess.Submit(ctx, mode.Request{
 		Code:   "const failures = inputs.rows.filter(row => !row.ok)\nfailures.length",
 		Inputs: inputs,
 	})
@@ -90,7 +90,7 @@ func runSmoke(stdout io.Writer) error {
 		return fmt.Errorf("turn 1: %w", err)
 	}
 
-	r2, err := sess.Submit(ctx, session.Request{
+	r2, err := sess.Submit(ctx, mode.Request{
 		Code: "failures.map(row => row.name)",
 	})
 	if err != nil {

@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	wrapperHeader = "(async function(inputs,__jsmode_def,__jsmode_var,__jsmode_no_result){\n"
+	wrapperHeader = "(async function(inputs,__doro_def,__doro_var,__doro_no_result){\n"
 	wrapperFooter = "\n})"
 )
 
@@ -195,10 +195,10 @@ func rewriteTopLevel(fnLit *ast.FunctionLiteral) {
 
 	// Assemble final statement list:
 	// 0. Leading directive prologue (e.g. "use strict")
-	// 1. __jsmode_var("name") for every hoisted var
-	// 2. __jsmode_def("fn", function fn(){...}, false) for hoisted functions
+	// 1. __doro_var("name") for every hoisted var
+	// 2. __doro_def("fn", function fn(){...}, false) for hoisted functions
 	// 3. rewritten body statements
-	// 4. return __jsmode_no_result (sentinel when falling off the end)
+	// 4. return __doro_no_result (sentinel when falling off the end)
 	var finalList []ast.Statement
 	finalList = append(finalList, directives...)
 	anchor := fnLit.Body.LeftBrace
@@ -209,7 +209,7 @@ func rewriteTopLevel(fnLit *ast.FunctionLiteral) {
 	finalList = append(finalList, rewrittenBody...)
 	finalList = append(finalList, &ast.ReturnStatement{
 		Return:   fnLit.Body.RightBrace,
-		Argument: &ast.Identifier{Name: "__jsmode_no_result", Idx: fnLit.Body.RightBrace},
+		Argument: &ast.Identifier{Name: "__doro_no_result", Idx: fnLit.Body.RightBrace},
 	})
 
 	fnLit.Body.List = finalList
@@ -224,7 +224,7 @@ func makeDefCallStmt(pos file.Idx, name unistring.String, valExpr ast.Expression
 	}
 	return &ast.ExpressionStatement{
 		Expression: &ast.CallExpression{
-			Callee:          &ast.Identifier{Name: "__jsmode_def", Idx: pos},
+			Callee:          &ast.Identifier{Name: "__doro_def", Idx: pos},
 			LeftParenthesis: pos,
 			ArgumentList: []ast.Expression{
 				&ast.StringLiteral{Idx: pos, Literal: fmt.Sprintf("%q", name.String()), Value: name},
@@ -239,7 +239,7 @@ func makeDefCallStmt(pos file.Idx, name unistring.String, valExpr ast.Expression
 func makeVarCallStmt(pos file.Idx, name unistring.String) ast.Statement {
 	return &ast.ExpressionStatement{
 		Expression: &ast.CallExpression{
-			Callee:          &ast.Identifier{Name: "__jsmode_var", Idx: pos},
+			Callee:          &ast.Identifier{Name: "__doro_var", Idx: pos},
 			LeftParenthesis: pos,
 			ArgumentList: []ast.Expression{
 				&ast.StringLiteral{Idx: pos, Literal: fmt.Sprintf("%q", name.String()), Value: name},
@@ -250,7 +250,7 @@ func makeVarCallStmt(pos file.Idx, name unistring.String) ast.Statement {
 }
 
 func rewriteBindingToDef(pos file.Idx, binding *ast.Binding, isConst bool) ast.Statement {
-	// Simple identifier binding: const x = expr  -->  __jsmode_def("x", expr, true)
+	// Simple identifier binding: const x = expr  -->  __doro_def("x", expr, true)
 	if id, ok := binding.Target.(*ast.Identifier); ok {
 		initExpr := binding.Initializer
 		if initExpr == nil {
@@ -260,11 +260,11 @@ func rewriteBindingToDef(pos file.Idx, binding *ast.Binding, isConst bool) ast.S
 	}
 
 	// Destructuring binding: const { a, b: [c] } = rhs  -->
-	// await (async (__jsmode_rhs) => { const { a, b: [c] } = __jsmode_rhs; __jsmode_def("a", a, isConst); __jsmode_def("c", c, isConst); })(rhs)
+	// await (async (__doro_rhs) => { const { a, b: [c] } = __doro_rhs; __doro_def("a", a, isConst); __doro_def("c", c, isConst); })(rhs)
 	// Preserves exact evaluation order, supports await in defaults, allows rhs to read old global bindings,
 	// and commits bindings atomically only after rhs & destructuring succeed.
 	names := extractTargetNames(binding.Target)
-	rhsParam := &ast.Identifier{Name: "__jsmode_rhs", Idx: pos}
+	rhsParam := &ast.Identifier{Name: "__doro_rhs", Idx: pos}
 
 	innerBody := make([]ast.Statement, 0, 1+len(names))
 	innerBody = append(innerBody, &ast.LexicalDeclaration{
@@ -359,7 +359,7 @@ func extractTargetNames(target ast.Expression) []unistring.String {
 }
 
 // rewriteBareReturns converts bare `return;` in top-level statements/blocks
-// (not inside nested functions/arrows/classes) into `return __jsmode_no_result;`.
+// (not inside nested functions/arrows/classes) into `return __doro_no_result;`.
 func rewriteBareReturns(stmt ast.Statement) {
 	if stmt == nil {
 		return
@@ -367,7 +367,7 @@ func rewriteBareReturns(stmt ast.Statement) {
 	switch s := stmt.(type) {
 	case *ast.ReturnStatement:
 		if s.Argument == nil {
-			s.Argument = &ast.Identifier{Name: "__jsmode_no_result", Idx: s.Return}
+			s.Argument = &ast.Identifier{Name: "__doro_no_result", Idx: s.Return}
 		}
 	case *ast.BlockStatement:
 		for _, child := range s.List {
@@ -410,7 +410,7 @@ func rewriteBareReturns(stmt ast.Statement) {
 }
 
 // rewriteNestedVars converts var declarations inside top-level control flow blocks
-// into assignments (since their names are hoisted via __jsmode_var at the top of the turn).
+// into assignments (since their names are hoisted via __doro_var at the top of the turn).
 func rewriteNestedVars(stmt ast.Statement, addVar func(unistring.String)) ast.Statement {
 	if stmt == nil {
 		return nil

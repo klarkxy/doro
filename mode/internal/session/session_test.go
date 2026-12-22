@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/klarkxy/jsmode/internal/modules"
-	"github.com/klarkxy/jsmode/internal/session"
+	"github.com/klarkxy/doro/mode/internal/modules"
+	"github.com/klarkxy/doro/mode/internal/session"
 )
 
 func TestSession_OfflineReadmeTwoTurnExample(t *testing.T) {

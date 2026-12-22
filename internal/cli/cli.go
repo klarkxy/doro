@@ -3,7 +3,6 @@
 package cli
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -55,8 +54,10 @@ type RunInvocation struct {
 
 // REPLInvocation carries validated context into the `doro repl` handler (#48).
 type REPLInvocation struct {
+	JSON            bool
 	EffectiveConfig EffectiveConfig
 	ModeOptions     mode.Options
+	Interrupt       <-chan struct{}
 	Stdin           io.Reader
 	Stdout          io.Writer
 	Stderr          io.Writer
@@ -75,6 +76,14 @@ type App struct {
 
 	// Getenv optionally overrides os.Getenv (useful in tests).
 	Getenv func(string) string
+
+	// REPLInterrupt optionally supplies a deterministic Ctrl+C interrupt channel
+	// for `doro repl` (used in tests). When nil, `doro repl` listens for os.Interrupt.
+	REPLInterrupt <-chan struct{}
+
+	// REPLPrompt forces printing interactive prompts (`doro> ` / `... `) even when
+	// Stdin is not a terminal (useful for testing prompt behavior).
+	REPLPrompt bool
 
 	// Hooks for follow-up issues (#48 run/repl, #50/#51 interactive agent & -p).
 	AgentHandler func(ctx context.Context, inv AgentInvocation) int
@@ -432,63 +441,6 @@ func (a *App) runScript(args []string) int {
 	return a.defaultRunScript(ctx, scriptPath, *inputsRaw, common.JSONOutput, modeOpts)
 }
 
-func (a *App) defaultRunScript(ctx context.Context, scriptPath, inputsRaw string, jsonOut bool, modeOpts mode.Options) int {
-	var src []byte
-	var err error
-	if scriptPath == "-" {
-		src, err = io.ReadAll(a.stdin())
-	} else {
-		src, err = os.ReadFile(scriptPath)
-	}
-	if err != nil {
-		fmt.Fprintf(a.stderr(), "run: read %q: %v\n", scriptPath, err)
-		return 1
-	}
-
-	var inputs map[string]any
-	if strings.TrimSpace(inputsRaw) != "" {
-		raw := []byte(inputsRaw)
-		if path, ok := strings.CutPrefix(strings.TrimSpace(inputsRaw), "@"); ok {
-			raw, err = os.ReadFile(path)
-			if err != nil {
-				fmt.Fprintf(a.stderr(), "run: read inputs %q: %v\n", path, err)
-				return 2
-			}
-		}
-		if err := json.Unmarshal(raw, &inputs); err != nil {
-			fmt.Fprintf(a.stderr(), "run: parse --inputs JSON: %v\n", err)
-			return 2
-		}
-	}
-
-	res, runErr := mode.Run(ctx, modeOpts, mode.Request{
-		Code:   string(src),
-		Inputs: inputs,
-	})
-
-	if jsonOut {
-		enc := json.NewEncoder(a.stdout())
-		if err := enc.Encode(res); err != nil {
-			fmt.Fprintf(a.stderr(), "run: encode JSON result: %v\n", err)
-			return 1
-		}
-	} else {
-		for _, entry := range res.Logs {
-			fmt.Fprintln(a.stdout(), entry.Message)
-		}
-		if res.HasResult {
-			writeResultValue(a.stdout(), res)
-		}
-		if res.Error != nil {
-			fmt.Fprintf(a.stderr(), "run: %s: %s\n", res.Status, res.Error.Message)
-		} else if runErr != nil {
-			fmt.Fprintf(a.stderr(), "run: %v\n", runErr)
-		}
-	}
-
-	return exitCodeForResult(res, runErr)
-}
-
 func (a *App) runREPL(args []string) int {
 	fs := flag.NewFlagSet("repl", flag.ContinueOnError)
 	fs.SetOutput(a.stderr())
@@ -496,6 +448,7 @@ func (a *App) runREPL(args []string) int {
 	common := DefaultCommonFlags()
 	var presetsFlag presetListFlag
 	registerCommonFlags(fs, &common, &presetsFlag)
+	fs.BoolVar(&common.JSONOutput, "json", false, "output structured JSON execution result per turn")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -514,7 +467,10 @@ func (a *App) runREPL(args []string) int {
 		return 2
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// SIGTERM exits the REPL process cleanly; os.Interrupt (Ctrl+C) is routed
+	// separately so interrupting active JS destroys only the window and keeps
+	// the REPL alive with a fresh window.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
 	defer stop()
 
 	if common.ShowConfig {
@@ -546,73 +502,44 @@ func (a *App) runREPL(args []string) int {
 	eff := a.assembleEffectiveConfig(ModeREPL, common, resolvedPresets, buildRes.Modules)
 	modeOpts := buildModeOptions(common, buildRes.Registry)
 
+	interruptCh := a.REPLInterrupt
+	if interruptCh == nil {
+		sigCh := make(chan os.Signal, 2)
+		signal.Notify(sigCh, os.Interrupt)
+		defer signal.Stop(sigCh)
+
+		fwd := make(chan struct{}, 1)
+		doneFwd := make(chan struct{})
+		defer close(doneFwd)
+		go func() {
+			for {
+				select {
+				case <-sigCh:
+					select {
+					case fwd <- struct{}{}:
+					default:
+					}
+				case <-doneFwd:
+					return
+				}
+			}
+		}()
+		interruptCh = fwd
+	}
+
 	if a.REPLHandler != nil {
 		return a.REPLHandler(ctx, REPLInvocation{
+			JSON:            common.JSONOutput,
 			EffectiveConfig: eff,
 			ModeOptions:     modeOpts,
+			Interrupt:       interruptCh,
 			Stdin:           a.stdin(),
 			Stdout:          a.stdout(),
 			Stderr:          a.stderr(),
 		})
 	}
 
-	return a.defaultRunREPL(ctx, modeOpts)
-}
-
-func (a *App) defaultRunREPL(ctx context.Context, modeOpts mode.Options) int {
-	sess, err := mode.New(modeOpts)
-	if err != nil {
-		fmt.Fprintf(a.stderr(), "repl: create session: %v\n", err)
-		return 1
-	}
-	defer func() {
-		if sess != nil {
-			_ = sess.Close()
-		}
-	}()
-
-	scanner := bufio.NewScanner(a.stdin())
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-
-	for scanner.Scan() {
-		if ctx.Err() != nil {
-			return 0
-		}
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		if line == ".exit" || line == ".quit" {
-			return 0
-		}
-
-		res, runErr := sess.Submit(ctx, mode.Request{Code: line})
-		for _, entry := range res.Logs {
-			fmt.Fprintln(a.stdout(), entry.Message)
-		}
-		if res.HasResult {
-			writeResultValue(a.stdout(), res)
-		}
-		if res.Error != nil {
-			fmt.Fprintf(a.stderr(), "repl: %s: %s\n", res.Status, res.Error.Message)
-		} else if runErr != nil {
-			fmt.Fprintf(a.stderr(), "repl: %v\n", runErr)
-		}
-		if res.SessionClosed {
-			_ = sess.Close()
-			fresh, err := mode.New(modeOpts)
-			if err != nil {
-				fmt.Fprintf(a.stderr(), "repl: recreate session: %v\n", err)
-				return 1
-			}
-			sess = fresh
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		fmt.Fprintf(a.stderr(), "repl: read stdin: %v\n", err)
-		return 1
-	}
-	return 0
+	return a.defaultRunREPL(ctx, interruptCh, common.JSONOutput, modeOpts)
 }
 
 func (a *App) runMCP(args []string) int {
@@ -733,41 +660,6 @@ func (a *App) writeEffectiveConfig(eff EffectiveConfig) int {
 		return 1
 	}
 	return 0
-}
-
-func writeResultValue(w io.Writer, res mode.Result) {
-	if res.IsUndefined {
-		fmt.Fprintln(w, "undefined")
-		return
-	}
-	if res.IsNull {
-		fmt.Fprintln(w, "null")
-		return
-	}
-	if s, ok := res.Value.(string); ok && res.Preview {
-		fmt.Fprintln(w, s)
-		return
-	}
-	data, err := json.Marshal(res.Value)
-	if err != nil {
-		fmt.Fprintln(w, res.Value)
-		return
-	}
-	fmt.Fprintln(w, string(data))
-}
-
-func exitCodeForResult(res mode.Result, runErr error) int {
-	if runErr == nil && res.Status == mode.StatusCompleted {
-		return 0
-	}
-	switch res.Status {
-	case mode.StatusSyntaxError, mode.StatusInvalidInput:
-		return 2
-	case mode.StatusTimeout:
-		return 124
-	default:
-		return 1
-	}
 }
 
 func runSmoke(stdout io.Writer) error {

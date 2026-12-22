@@ -30,6 +30,12 @@ failures.map(row => row.name)
 - 宿主按实际操作授权。下载包、读取文件和发送网络请求分别判断。脚本持有函数引用不会获得长期权限。
 - 文件系统、脚本保存位置、授权范围与模型调度由宿主决定。没有提供的能力会明确报错。
 
+## 构建与依赖
+
+- 要求 Go >= 1.26.0。离线验证测试与样例：`go test ./...`、`go run ./cmd/jsmode smoke`。
+- 核心运行时依赖为 `github.com/dop251/goja`（MIT），使用内置极简单协程事件循环，不引入 `goja_nodejs`。
+- MCP 入口层计划于 `#43` 引入 `github.com/modelcontextprotocol/go-sdk`（MIT），不进入核心执行包。
+
 ## 查阅
 
 - [API 参考草案](API.md) 描述调用方式、结果和失败语义。

@@ -1,0 +1,602 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"github.com/dop251/goja"
+	"github.com/klarkxy/jsmode/internal/modules"
+)
+
+// ErrRuntimeClosed indicates that the engine Runtime has been closed.
+var ErrRuntimeClosed = errors.New("engine runtime is closed")
+
+// ExecResult represents the outcome of evaluating one turn of JS code.
+type ExecResult struct {
+	HasResult bool
+	Value     any
+	IsNull    bool
+	IsUndef   bool
+}
+
+// RuntimeOptions configures an engine Runtime.
+type RuntimeOptions struct {
+	// Modules provides an optional controlled module registry for require(name).
+	// When nil, require(name) rejects all module requests without touching the OS filesystem.
+	Modules modules.Registry
+
+	// OnConsole receives console.log/info/warn/error/debug entries.
+	OnConsole func(entry ConsoleEntry)
+
+	// OnTimerError receives uncaught errors thrown inside setTimeout/setInterval/setImmediate.
+	OnTimerError func(err *EvalError)
+
+	// OnUnhandledRejection receives unhandled Promise rejections remaining after a job completes.
+	OnUnhandledRejection func(evt PromiseRejectionEvent)
+}
+
+// Runtime hosts a single JS execution environment backed by a dedicated EventLoop.
+type Runtime struct {
+	loop     *EventLoop
+	defFn    goja.Value
+	varFn    goja.Value
+	noResSym goja.Value
+
+	turnSeq   atomic.Int64
+	turnLines sync.Map // filename -> userLineCount (int)
+
+	// Loop-goroutine-only state for tracking unhandled rejections within a job.
+	pendingRejections []PromiseRejectionEvent
+	rejectionTracker  map[*goja.Promise]PromiseRejectionEvent
+
+	onConsole            func(ConsoleEntry)
+	onTimerError         func(*EvalError)
+	onUnhandledRejection func(PromiseRejectionEvent)
+
+	logMu  sync.Mutex
+	logs   []ConsoleEntry
+	closed atomic.Bool
+}
+
+const slotBootstrapJS = `(function() {
+  const slots = Object.create(null);
+  function install(name, slot) {
+    Object.defineProperty(globalThis, name, {
+      configurable: true,
+      enumerable: true,
+      get: function() { return slot.value; },
+      set: function(v) {
+        if (slot.isConst) {
+          throw new TypeError("Assignment to constant variable '" + name + "'.");
+        }
+        slot.value = v;
+      }
+    });
+  }
+  function def(name, value, isConst) {
+    let slot = slots[name];
+    if (!slot) {
+      slot = { value: value, isConst: !!isConst };
+      slots[name] = slot;
+      install(name, slot);
+    } else {
+      slot.value = value;
+      slot.isConst = !!isConst;
+      if (!Object.prototype.hasOwnProperty.call(globalThis, name)) {
+        install(name, slot);
+      }
+    }
+  }
+  function ensureVar(name) {
+    if (slots[name]) {
+      if (!Object.prototype.hasOwnProperty.call(globalThis, name)) {
+        install(name, slots[name]);
+      }
+      return;
+    }
+    if (Object.prototype.hasOwnProperty.call(globalThis, name)) {
+      const existing = globalThis[name];
+      const slot = { value: existing, isConst: false };
+      slots[name] = slot;
+      install(name, slot);
+      return;
+    }
+    const slot = { value: undefined, isConst: false };
+    slots[name] = slot;
+    install(name, slot);
+  }
+  return { def: def, ensureVar: ensureVar, noResult: Symbol("jsmode.no_result") };
+})()`
+
+// NewRuntime creates and initializes a new JS Runtime and its single-goroutine EventLoop.
+func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
+	r := &Runtime{
+		onConsole:            opts.OnConsole,
+		onTimerError:         opts.OnTimerError,
+		onUnhandledRejection: opts.OnUnhandledRejection,
+		rejectionTracker:     make(map[*goja.Promise]PromiseRejectionEvent),
+	}
+
+	r.loop = NewEventLoop(EventLoopConfig{
+		OnTimerError: func(err *EvalError) {
+			if r.onTimerError != nil {
+				r.onTimerError(err)
+			}
+		},
+		OnJobComplete: r.flushUnhandledRejections,
+		MapError: func(err error) *EvalError {
+			return r.mapRuntimeError("<timer>", err)
+		},
+		MapRejection: func(reason goja.Value) *EvalError {
+			return r.mapRejectedReason("<promise>", reason)
+		},
+	})
+
+	initErr := make(chan error, 1)
+	ok := r.loop.RunOnLoop(func(vm *goja.Runtime) {
+		installConsole(vm, func(entry ConsoleEntry) {
+			r.logMu.Lock()
+			r.logs = append(r.logs, entry)
+			r.logMu.Unlock()
+			if r.onConsole != nil {
+				r.onConsole(entry)
+			}
+		})
+
+		installControlledRequire(vm, opts.Modules)
+
+		// Track per-promise unhandled rejections on the loop goroutine and flush
+		// any rejections still unhandled after the current job finishes.
+		vm.SetPromiseRejectionTracker(func(p *goja.Promise, op goja.PromiseRejectionOperation) {
+			if r.loop.IsClosing() || p == nil {
+				return
+			}
+			if op == goja.PromiseRejectionHandle {
+				delete(r.rejectionTracker, p)
+				return
+			}
+			reason := p.Result()
+			reasonStr := "undefined"
+			if reason != nil {
+				reasonStr = reason.String()
+			}
+			r.rejectionTracker[p] = PromiseRejectionEvent{
+				Handled: false,
+				Reason:  reasonStr,
+				Err:     r.mapRejectedReason("<promise>", reason),
+			}
+		})
+
+		val, err := vm.RunString(slotBootstrapJS)
+		if err != nil {
+			initErr <- err
+			return
+		}
+		obj := val.ToObject(vm)
+		r.defFn = obj.Get("def")
+		r.varFn = obj.Get("ensureVar")
+		r.noResSym = obj.Get("noResult")
+		initErr <- nil
+	})
+	if !ok {
+		r.Close()
+		return nil, errors.New("failed to initialize engine runtime")
+	}
+	if err := <-initErr; err != nil {
+		r.Close()
+		return nil, err
+	}
+	return r, nil
+}
+
+func (r *Runtime) flushUnhandledRejections() {
+	if len(r.rejectionTracker) == 0 {
+		return
+	}
+	r.pendingRejections = r.pendingRejections[:0]
+	for p, evt := range r.rejectionTracker {
+		r.pendingRejections = append(r.pendingRejections, evt)
+		delete(r.rejectionTracker, p)
+	}
+	if r.onUnhandledRejection != nil {
+		for _, evt := range r.pendingRejections {
+			r.onUnhandledRejection(evt)
+		}
+	}
+	r.pendingRejections = r.pendingRejections[:0]
+}
+
+// installControlledRequire installs a minimal controlled require(name) function
+// backed only by explicit native modules in reg. Full CommonJS loading lands in #19.
+func installControlledRequire(vm *goja.Runtime, reg modules.Registry) {
+	cache := make(map[string]goja.Value)
+	_ = vm.Set("require", func(call goja.FunctionCall) goja.Value {
+		if len(call.Arguments) == 0 || goja.IsUndefined(call.Argument(0)) || goja.IsNull(call.Argument(0)) {
+			panic(vm.NewTypeError("require() expects a module name string"))
+		}
+		name := call.Argument(0).String()
+		if cached, ok := cache[name]; ok {
+			return cached
+		}
+		if reg != nil {
+			if mod, ok := reg.LookupNative(name); ok {
+				expObj := vm.NewObject()
+				for k, v := range mod.Exports {
+					_ = expObj.Set(k, v)
+				}
+				cache[name] = expObj
+				return expObj
+			}
+		}
+		panic(vm.NewGoError(fmt.Errorf("cannot find module %q", name)))
+	})
+}
+
+// Loop returns the underlying EventLoop.
+func (r *Runtime) Loop() *EventLoop {
+	return r.loop
+}
+
+// Logs returns a snapshot of all captured console entries.
+func (r *Runtime) Logs() []ConsoleEntry {
+	r.logMu.Lock()
+	defer r.logMu.Unlock()
+	out := make([]ConsoleEntry, len(r.logs))
+	copy(out, r.logs)
+	return out
+}
+
+// ClearLogs clears the captured console buffer.
+func (r *Runtime) ClearLogs() {
+	r.logMu.Lock()
+	r.logs = nil
+	r.logMu.Unlock()
+}
+
+// Eval compiles and evaluates one turn of JS code with per-turn inputs.
+// Syntax errors are returned before any JS execution occurs.
+func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) (ExecResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if r.closed.Load() {
+		return ExecResult{}, ErrRuntimeClosed
+	}
+
+	seq := r.turnSeq.Add(1)
+	filename := fmt.Sprintf("turn-%d.js", seq)
+	compiled, err := CompileTurn(filename, code)
+	if err != nil {
+		return ExecResult{}, err
+	}
+	r.turnLines.Store(filename, compiled.LineCount)
+
+	if err := ctx.Err(); err != nil {
+		return ExecResult{}, &EvalError{
+			Kind:     ErrKindInterrupted,
+			Message:  err.Error(),
+			Filename: filename,
+			Cause:    err,
+		}
+	}
+
+	type outcome struct {
+		res ExecResult
+		err error
+	}
+	doneCh := make(chan outcome, 1)
+
+	stopWatch := make(chan struct{})
+	watchDone := make(chan struct{})
+	var interrupted atomic.Bool
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-ctx.Done():
+			interrupted.Store(true)
+			r.loop.Interrupt(ctx.Err())
+		case <-stopWatch:
+		}
+	}()
+
+	scheduled := r.loop.RunOnLoop(func(vm *goja.Runtime) {
+		if !interrupted.Load() {
+			r.loop.ClearInterruptIfActive()
+		}
+
+		fnVal, err := vm.RunProgram(compiled.Program)
+		if err != nil {
+			doneCh <- outcome{err: r.mapRuntimeError(filename, err)}
+			return
+		}
+		fn, ok := goja.AssertFunction(fnVal)
+		if !ok {
+			doneCh <- outcome{err: &EvalError{
+				Kind:     ErrKindRuntime,
+				Message:  "rewritten program did not evaluate to function",
+				Filename: filename,
+			}}
+			return
+		}
+
+		var jsInputs goja.Value
+		if inputs == nil {
+			jsInputs = vm.NewObject()
+		} else {
+			jsInputs = vm.ToValue(inputs)
+		}
+
+		retVal, err := fn(goja.Undefined(), jsInputs, r.defFn, r.varFn, r.noResSym)
+		if err != nil {
+			doneCh <- outcome{err: r.mapRuntimeError(filename, err)}
+			return
+		}
+
+		pObj := retVal.ToObject(vm)
+		thenFn, ok := goja.AssertFunction(pObj.Get("then"))
+		if !ok {
+			doneCh <- outcome{res: r.buildResult(retVal)}
+			return
+		}
+
+		onFulfilled := vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			v := call.Argument(0)
+			select {
+			case doneCh <- outcome{res: r.buildResult(v)}:
+			default:
+			}
+			return goja.Undefined()
+		})
+		onRejected := vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			reason := call.Argument(0)
+			select {
+			case doneCh <- outcome{err: r.mapRejectedReason(filename, reason)}:
+			default:
+			}
+			return goja.Undefined()
+		})
+
+		if _, err := thenFn(pObj, onFulfilled, onRejected); err != nil {
+			doneCh <- outcome{err: r.mapRuntimeError(filename, err)}
+		}
+	})
+
+	if !scheduled {
+		close(stopWatch)
+		<-watchDone
+		return ExecResult{}, ErrRuntimeClosed
+	}
+
+	select {
+	case out := <-doneCh:
+		close(stopWatch)
+		<-watchDone
+		if r.closed.Load() {
+			var ev *EvalError
+			if errors.As(out.err, &ev) && ev.Kind == ErrKindInterrupted {
+				return ExecResult{}, ErrRuntimeClosed
+			}
+		}
+		if interrupted.Load() && !r.closed.Load() {
+			r.clearInterruptSync()
+		}
+		return out.res, out.err
+
+	case <-ctx.Done():
+		close(stopWatch)
+		<-watchDone
+		if r.closed.Load() {
+			return ExecResult{}, ErrRuntimeClosed
+		}
+		r.loop.Interrupt(ctx.Err())
+		r.clearInterruptSync()
+		return ExecResult{}, &EvalError{
+			Kind:     ErrKindInterrupted,
+			Message:  ctx.Err().Error(),
+			Filename: filename,
+			Cause:    ctx.Err(),
+		}
+
+	case <-r.loop.doneCh:
+		close(stopWatch)
+		<-watchDone
+		return ExecResult{}, ErrRuntimeClosed
+	}
+}
+
+func (r *Runtime) clearInterruptSync() {
+	cleared := make(chan struct{})
+	if r.loop.RunOnLoop(func(*goja.Runtime) {
+		r.loop.ClearInterruptIfActive()
+		close(cleared)
+	}) {
+		select {
+		case <-cleared:
+		case <-r.loop.doneCh:
+		}
+	}
+}
+
+func (r *Runtime) buildResult(v goja.Value) ExecResult {
+	if v == nil {
+		return ExecResult{HasResult: false}
+	}
+	if r.noResSym != nil && v.SameAs(r.noResSym) {
+		return ExecResult{HasResult: false}
+	}
+	if goja.IsUndefined(v) {
+		return ExecResult{HasResult: true, IsUndef: true, Value: nil}
+	}
+	if goja.IsNull(v) {
+		return ExecResult{HasResult: true, IsNull: true, Value: nil}
+	}
+	return ExecResult{
+		HasResult: true,
+		Value:     v.Export(),
+	}
+}
+
+func (r *Runtime) mapRuntimeError(defaultFile string, err error) *EvalError {
+	var intErr *goja.InterruptedError
+	if errors.As(err, &intErr) {
+		cause := err
+		if c, ok := intErr.Value().(error); ok {
+			cause = c
+		}
+		return &EvalError{
+			Kind:     ErrKindInterrupted,
+			Message:  fmt.Sprint(intErr.Value()),
+			Filename: defaultFile,
+			Cause:    cause,
+		}
+	}
+
+	var ex *goja.Exception
+	if errors.As(err, &ex) {
+		return r.exceptionToEvalError(defaultFile, ex)
+	}
+
+	return &EvalError{
+		Kind:     ErrKindRuntime,
+		Message:  err.Error(),
+		Filename: defaultFile,
+		Cause:    err,
+	}
+}
+
+func (r *Runtime) exceptionToEvalError(defaultFile string, ex *goja.Exception) *EvalError {
+	frames := r.mapStackFrames(ex.Stack())
+	ev := &EvalError{
+		Kind:     ErrKindRuntime,
+		Message:  ex.Value().String(),
+		Filename: defaultFile,
+		Stack:    frames,
+		Cause:    ex,
+	}
+	for _, f := range frames {
+		if f.Line > 0 {
+			ev.Filename = f.Filename
+			ev.Line = f.Line
+			ev.Column = f.Column
+			break
+		}
+	}
+	return ev
+}
+
+func (r *Runtime) mapRejectedReason(defaultFile string, reason goja.Value) *EvalError {
+	msg := "undefined"
+	if reason != nil {
+		msg = reason.String()
+	}
+	ev := &EvalError{
+		Kind:     ErrKindRuntime,
+		Message:  msg,
+		Filename: defaultFile,
+	}
+
+	if obj, ok := reason.(*goja.Object); ok {
+		if ex, ok := obj.Export().(*goja.Exception); ok {
+			return r.exceptionToEvalError(defaultFile, ex)
+		}
+		stackVal := obj.Get("stack")
+		if stackVal != nil && !goja.IsUndefined(stackVal) && !goja.IsNull(stackVal) {
+			frames := r.parseJSStackString(stackVal.String())
+			ev.Stack = frames
+			for _, f := range frames {
+				if f.Line > 0 {
+					ev.Filename = f.Filename
+					ev.Line = f.Line
+					ev.Column = f.Column
+					break
+				}
+			}
+		}
+	}
+	return ev
+}
+
+func (r *Runtime) mapStackFrames(raw []goja.StackFrame) []StackFrame {
+	out := make([]StackFrame, 0, len(raw))
+	for _, f := range raw {
+		pos := f.Position()
+		line := pos.Line
+		col := pos.Column
+		if lineCountAny, ok := r.turnLines.Load(pos.Filename); ok {
+			line = mapWrapperLine(line, lineCountAny.(int))
+		}
+		out = append(out, StackFrame{
+			FuncName: f.FuncName(),
+			Filename: pos.Filename,
+			Line:     line,
+			Column:   col,
+		})
+	}
+	return out
+}
+
+// parseJSStackString parses goja Error.stack lines like:
+//
+//	at boom (turn-1.js:3:9(4))
+//	at turn-1.js:4:5(8)
+func (r *Runtime) parseJSStackString(stackStr string) []StackFrame {
+	var frames []StackFrame
+	for _, rawLine := range strings.Split(stackStr, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if !strings.HasPrefix(line, "at ") {
+			continue
+		}
+		rest := strings.TrimPrefix(line, "at ")
+		funcName := ""
+		loc := rest
+		if idx := strings.LastIndex(rest, "("); idx != -1 && strings.HasSuffix(rest, ")") {
+			before := strings.TrimSpace(rest[:idx])
+			inside := rest[idx+1 : len(rest)-1]
+			if strings.Contains(inside, ":") {
+				funcName = before
+				loc = inside
+			} else if pIdx := strings.Index(rest, " ("); pIdx != -1 {
+				funcName = strings.TrimSpace(rest[:pIdx])
+				loc = rest[pIdx+2 : len(rest)-1]
+			}
+		}
+		if pcIdx := strings.Index(loc, "("); pcIdx != -1 {
+			loc = loc[:pcIdx]
+		}
+		parts := strings.Split(loc, ":")
+		if len(parts) < 3 {
+			continue
+		}
+		var ln, col int
+		if _, err := fmt.Sscanf(parts[len(parts)-2], "%d", &ln); err != nil {
+			continue
+		}
+		if _, err := fmt.Sscanf(parts[len(parts)-1], "%d", &col); err != nil {
+			continue
+		}
+		fname := strings.Join(parts[:len(parts)-2], ":")
+		if lineCountAny, ok := r.turnLines.Load(fname); ok {
+			ln = mapWrapperLine(ln, lineCountAny.(int))
+		}
+		frames = append(frames, StackFrame{
+			FuncName: funcName,
+			Filename: fname,
+			Line:     ln,
+			Column:   col,
+		})
+	}
+	return frames
+}
+
+// Close terminates the Runtime's EventLoop and releases all timers and goroutines.
+// It is safe to call repeatedly.
+func (r *Runtime) Close() {
+	r.closed.Store(true)
+	if r.loop != nil {
+		r.loop.Terminate()
+	}
+}

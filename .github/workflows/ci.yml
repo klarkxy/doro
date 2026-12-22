@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: ci
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Verify dependency graph guardrails
+        run: |
+          set -euo pipefail
+          all_deps="$(go list -deps ./...)"
+
+          if grep -Eq '^github\.com/dop251/goja_nodejs(/|$)' <<< "$all_deps"; then
+            echo "ERROR: forbidden dependency github.com/dop251/goja_nodejs detected in dependency graph:"
+            grep -E '^github\.com/dop251/goja_nodejs(/|$)' <<< "$all_deps"
+            exit 1
+          fi
+
+          core_deps="$(go list -deps ./internal/engine/... ./internal/modules/... ./internal/session/...)"
+          if grep -Eq '^github\.com/modelcontextprotocol/' <<< "$core_deps"; then
+            echo "ERROR: MCP SDK must not enter core packages:"
+            grep -E '^github\.com/modelcontextprotocol/' <<< "$core_deps"
+            exit 1
+          fi
+
+          boundary_imports="$(go list -f '{{range .Imports}}{{.}}{{"\n"}}{{end}}' ./internal/session ./internal/modules)"
+          if grep -Eq '^github\.com/dop251/goja(/|$)' <<< "$boundary_imports"; then
+            echo "ERROR: goja must not be imported directly by internal/session or internal/modules:"
+            grep -E '^github\.com/dop251/goja(/|$)' <<< "$boundary_imports"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test with race detector
+        run: go test -race -count=1 ./...
+
+      - name: Cross-build static binaries (CGO_ENABLED=0)
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /tmp/jsmode-windows-amd64.exe ./cmd/jsmode
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/jsmode-linux-amd64 ./cmd/jsmode
+          ls -lh /tmp/jsmode-windows-amd64.exe /tmp/jsmode-linux-amd64
+
+      - name: Run linux/amd64 smoke binary
+        run: |
+          set -euo pipefail
+          /tmp/jsmode-linux-amd64 version
+          /tmp/jsmode-linux-amd64 smoke

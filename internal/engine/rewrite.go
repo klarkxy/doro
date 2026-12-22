@@ -1,0 +1,554 @@
+package engine
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/dop251/goja"
+	"github.com/dop251/goja/ast"
+	"github.com/dop251/goja/file"
+	"github.com/dop251/goja/parser"
+	"github.com/dop251/goja/token"
+	"github.com/dop251/goja/unistring"
+)
+
+const (
+	wrapperHeader = "(async function(inputs,__jsmode_def,__jsmode_var,__jsmode_no_result){\n"
+	wrapperFooter = "\n})"
+)
+
+// RewrittenProgram holds the compiled goja Program and metadata for line mapping.
+type RewrittenProgram struct {
+	Program   *goja.Program
+	Filename  string
+	UserCode  string
+	LineCount int
+}
+
+// CompileTurn parses, validates, rewrites, and compiles one user submission.
+// Syntax and early static errors are returned before any runtime execution occurs.
+func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
+	if filename == "" {
+		filename = "<turn>"
+	}
+	userLineCount := strings.Count(userCode, "\n") + 1
+	wrapped := wrapperHeader + userCode + wrapperFooter
+
+	prg, err := parser.ParseFile(nil, filename, wrapped, 0, parser.WithDisableSourceMaps)
+	if err != nil {
+		return nil, mapParseError(filename, userLineCount, err)
+	}
+
+	// Guard against unbalanced braces escaping the async wrapper, e.g. "}); evil(); (async function(){".
+	if len(prg.Body) != 1 {
+		return nil, &EvalError{
+			Kind:     ErrKindSyntax,
+			Message:  "unexpected token (wrapper boundary violation)",
+			Filename: filename,
+			Line:     1,
+			Column:   1,
+		}
+	}
+	exprStmt, ok := prg.Body[0].(*ast.ExpressionStatement)
+	if !ok {
+		return nil, &EvalError{
+			Kind:     ErrKindSyntax,
+			Message:  "unexpected top-level structure",
+			Filename: filename,
+			Line:     1,
+			Column:   1,
+		}
+	}
+	// file.Idx is 1-based, so the closing '}' of "\n})" sits at 1-based index len(wrapped)-1.
+	fnLit, ok := exprStmt.Expression.(*ast.FunctionLiteral)
+	if !ok || !fnLit.Async || fnLit.Body == nil || int(fnLit.Body.RightBrace) != len(wrapped)-1 {
+		return nil, &EvalError{
+			Kind:     ErrKindSyntax,
+			Message:  "unexpected token (wrapper boundary mismatch)",
+			Filename: filename,
+			Line:     1,
+			Column:   1,
+		}
+	}
+
+	// Static validation pass using goja's own compiler BEFORE rewriting.
+	// Enforces all ECMAScript early errors within a single turn:
+	// duplicate const/let/function/class/var collisions, missing const initializer,
+	// illegal break/continue, invalid await inside non-async nested functions, etc.
+	if _, err := goja.CompileAST(prg, false); err != nil {
+		return nil, mapCompileError(filename, userLineCount, err)
+	}
+
+	// Rewrite top-level statements in-place on the AST while preserving original file.Idx positions.
+	rewriteTopLevel(fnLit)
+
+	compiled, err := goja.CompileAST(prg, false)
+	if err != nil {
+		return nil, mapCompileError(filename, userLineCount, err)
+	}
+
+	return &RewrittenProgram{
+		Program:   compiled,
+		Filename:  filename,
+		UserCode:  userCode,
+		LineCount: userLineCount,
+	}, nil
+}
+
+func rewriteTopLevel(fnLit *ast.FunctionLiteral) {
+	body := fnLit.Body.List
+
+	// Determine the last meaningful (non-empty) statement index in the original body.
+	lastMeaningful := -1
+	for i := len(body) - 1; i >= 0; i-- {
+		if _, isEmpty := body[i].(*ast.EmptyStatement); !isEmpty {
+			lastMeaningful = i
+			break
+		}
+	}
+
+	// Collect all var declarations in function scope (top-level and nested blocks, excluding inner functions).
+	var varNames []unistring.String
+	varSeen := make(map[unistring.String]struct{})
+	addVarName := func(name unistring.String) {
+		if _, ok := varSeen[name]; !ok {
+			varSeen[name] = struct{}{}
+			varNames = append(varNames, name)
+		}
+	}
+
+	var hoistedFuncs []ast.Statement
+	var rewrittenBody []ast.Statement
+
+	for i, stmt := range body {
+		// Handle bare top-level return (and bare returns inside top-level control-flow blocks).
+		rewriteBareReturns(stmt)
+
+		switch s := stmt.(type) {
+		case *ast.FunctionDeclaration:
+			// Hoist function declarations to the top of the turn so calling before definition works.
+			if s.Function != nil && s.Function.Name != nil {
+				hoistedFuncs = append(hoistedFuncs, makeDefCallStmt(s.Function.Idx0(), s.Function.Name.Name, s.Function, false))
+			}
+
+		case *ast.ClassDeclaration:
+			// Keep class declarations in-place (classes are not hoisted and may evaluate extends expression).
+			if s.Class != nil && s.Class.Name != nil {
+				rewrittenBody = append(rewrittenBody, makeDefCallStmt(s.Class.Idx0(), s.Class.Name.Name, s.Class, false))
+			}
+
+		case *ast.LexicalDeclaration:
+			isConst := s.Token == token.CONST
+			for _, binding := range s.List {
+				rewrittenBody = append(rewrittenBody, rewriteBindingToDef(s.Idx, binding, isConst))
+			}
+
+		case *ast.VariableStatement:
+			for _, binding := range s.List {
+				for _, name := range extractTargetNames(binding.Target) {
+					addVarName(name)
+				}
+				if binding.Initializer != nil {
+					rewrittenBody = append(rewrittenBody, rewriteBindingToDef(s.Var, binding, false))
+				}
+			}
+
+		case *ast.ExpressionStatement:
+			if i == lastMeaningful {
+				// Trailing expression auto-returns UNLESS it is an assignment expression.
+				if _, isAssign := s.Expression.(*ast.AssignExpression); !isAssign {
+					rewrittenBody = append(rewrittenBody, &ast.ReturnStatement{
+						Return:   s.Expression.Idx0(),
+						Argument: s.Expression,
+					})
+					continue
+				}
+			}
+			rewrittenBody = append(rewrittenBody, s)
+
+		default:
+			// Rewrite any var declarations inside top-level control-flow blocks (if/for/while/try/etc.)
+			// so they persist to session global rather than being trapped in the async wrapper scope.
+			stmt = rewriteNestedVars(stmt, addVarName)
+			rewrittenBody = append(rewrittenBody, stmt)
+		}
+	}
+
+	// Assemble final statement list:
+	// 1. __jsmode_var("name") for every hoisted var
+	// 2. __jsmode_def("fn", function fn(){...}, false) for hoisted functions
+	// 3. rewritten body statements
+	// 4. return __jsmode_no_result (sentinel when falling off the end)
+	var finalList []ast.Statement
+	anchor := fnLit.Body.LeftBrace
+	for _, name := range varNames {
+		finalList = append(finalList, makeVarCallStmt(anchor, name))
+	}
+	finalList = append(finalList, hoistedFuncs...)
+	finalList = append(finalList, rewrittenBody...)
+	finalList = append(finalList, &ast.ReturnStatement{
+		Return:   fnLit.Body.RightBrace,
+		Argument: &ast.Identifier{Name: "__jsmode_no_result", Idx: fnLit.Body.RightBrace},
+	})
+
+	fnLit.Body.List = finalList
+	// Clear wrapper-level var hoisting list since we hoisted all top-level/block vars to global slots.
+	fnLit.DeclarationList = nil
+}
+
+func makeDefCallStmt(pos file.Idx, name unistring.String, valExpr ast.Expression, isConst bool) ast.Statement {
+	boolLit := "false"
+	if isConst {
+		boolLit = "true"
+	}
+	return &ast.ExpressionStatement{
+		Expression: &ast.CallExpression{
+			Callee:          &ast.Identifier{Name: "__jsmode_def", Idx: pos},
+			LeftParenthesis: pos,
+			ArgumentList: []ast.Expression{
+				&ast.StringLiteral{Idx: pos, Literal: fmt.Sprintf("%q", name.String()), Value: name},
+				valExpr,
+				&ast.BooleanLiteral{Idx: pos, Literal: boolLit, Value: isConst},
+			},
+			RightParenthesis: valExpr.Idx1(),
+		},
+	}
+}
+
+func makeVarCallStmt(pos file.Idx, name unistring.String) ast.Statement {
+	return &ast.ExpressionStatement{
+		Expression: &ast.CallExpression{
+			Callee:          &ast.Identifier{Name: "__jsmode_var", Idx: pos},
+			LeftParenthesis: pos,
+			ArgumentList: []ast.Expression{
+				&ast.StringLiteral{Idx: pos, Literal: fmt.Sprintf("%q", name.String()), Value: name},
+			},
+			RightParenthesis: pos,
+		},
+	}
+}
+
+func rewriteBindingToDef(pos file.Idx, binding *ast.Binding, isConst bool) ast.Statement {
+	// Simple identifier binding: const x = expr  -->  __jsmode_def("x", expr, true)
+	if id, ok := binding.Target.(*ast.Identifier); ok {
+		initExpr := binding.Initializer
+		if initExpr == nil {
+			initExpr = &ast.Identifier{Name: "undefined", Idx: id.Idx}
+		}
+		return makeDefCallStmt(id.Idx, id.Name, initExpr, isConst)
+	}
+
+	// Destructuring binding: const { a, b: [c] } = rhs  -->
+	// await (async (__jsmode_rhs) => { const { a, b: [c] } = __jsmode_rhs; __jsmode_def("a", a, isConst); __jsmode_def("c", c, isConst); })(rhs)
+	// Preserves exact evaluation order, supports await in defaults, allows rhs to read old global bindings,
+	// and commits bindings atomically only after rhs & destructuring succeed.
+	names := extractTargetNames(binding.Target)
+	rhsParam := &ast.Identifier{Name: "__jsmode_rhs", Idx: pos}
+
+	innerBody := make([]ast.Statement, 0, 1+len(names))
+	innerBody = append(innerBody, &ast.LexicalDeclaration{
+		Idx:   pos,
+		Token: token.CONST,
+		List: []*ast.Binding{
+			{
+				Target:      binding.Target,
+				Initializer: rhsParam,
+			},
+		},
+	})
+	for _, name := range names {
+		innerBody = append(innerBody, makeDefCallStmt(pos, name, &ast.Identifier{Name: name, Idx: pos}, isConst))
+	}
+
+	arrow := &ast.ArrowFunctionLiteral{
+		Start: pos,
+		ParameterList: &ast.ParameterList{
+			Opening: pos,
+			List: []*ast.Binding{
+				{Target: rhsParam},
+			},
+			Closing: pos,
+		},
+		Body: &ast.BlockStatement{
+			LeftBrace:  pos,
+			List:       innerBody,
+			RightBrace: binding.Idx1(),
+		},
+		End:   binding.Idx1(),
+		Async: true,
+	}
+
+	initExpr := binding.Initializer
+	if initExpr == nil {
+		initExpr = &ast.Identifier{Name: "undefined", Idx: pos}
+	}
+
+	call := &ast.CallExpression{
+		Callee:           arrow,
+		LeftParenthesis:  pos,
+		ArgumentList:     []ast.Expression{initExpr},
+		RightParenthesis: initExpr.Idx1(),
+	}
+
+	return &ast.ExpressionStatement{
+		Expression: &ast.AwaitExpression{
+			Await:    pos,
+			Argument: call,
+		},
+	}
+}
+
+func extractTargetNames(target ast.Expression) []unistring.String {
+	var names []unistring.String
+	var walk func(expr ast.Expression)
+	walk = func(expr ast.Expression) {
+		if expr == nil {
+			return
+		}
+		switch t := expr.(type) {
+		case *ast.Identifier:
+			names = append(names, t.Name)
+		case *ast.Binding:
+			walk(t.Target)
+		case *ast.AssignExpression:
+			walk(t.Left)
+		case *ast.ArrayPattern:
+			for _, el := range t.Elements {
+				walk(el)
+			}
+			walk(t.Rest)
+		case *ast.ObjectPattern:
+			for _, prop := range t.Properties {
+				switch p := prop.(type) {
+				case *ast.PropertyShort:
+					names = append(names, p.Name.Name)
+				case *ast.PropertyKeyed:
+					walk(p.Value)
+				case *ast.SpreadElement:
+					walk(p.Expression)
+				}
+			}
+			walk(t.Rest)
+		case *ast.SpreadElement:
+			walk(t.Expression)
+		}
+	}
+	walk(target)
+	return names
+}
+
+// rewriteBareReturns converts bare `return;` in top-level statements/blocks
+// (not inside nested functions/arrows/classes) into `return __jsmode_no_result;`.
+func rewriteBareReturns(stmt ast.Statement) {
+	if stmt == nil {
+		return
+	}
+	switch s := stmt.(type) {
+	case *ast.ReturnStatement:
+		if s.Argument == nil {
+			s.Argument = &ast.Identifier{Name: "__jsmode_no_result", Idx: s.Return}
+		}
+	case *ast.BlockStatement:
+		for _, child := range s.List {
+			rewriteBareReturns(child)
+		}
+	case *ast.IfStatement:
+		rewriteBareReturns(s.Consequent)
+		rewriteBareReturns(s.Alternate)
+	case *ast.ForStatement:
+		rewriteBareReturns(s.Body)
+	case *ast.ForInStatement:
+		rewriteBareReturns(s.Body)
+	case *ast.ForOfStatement:
+		rewriteBareReturns(s.Body)
+	case *ast.WhileStatement:
+		rewriteBareReturns(s.Body)
+	case *ast.DoWhileStatement:
+		rewriteBareReturns(s.Body)
+	case *ast.SwitchStatement:
+		for _, c := range s.Body {
+			for _, child := range c.Consequent {
+				rewriteBareReturns(child)
+			}
+		}
+	case *ast.TryStatement:
+		if s.Body != nil {
+			rewriteBareReturns(s.Body)
+		}
+		if s.Catch != nil && s.Catch.Body != nil {
+			rewriteBareReturns(s.Catch.Body)
+		}
+		if s.Finally != nil {
+			rewriteBareReturns(s.Finally)
+		}
+	case *ast.WithStatement:
+		rewriteBareReturns(s.Body)
+	case *ast.LabelledStatement:
+		rewriteBareReturns(s.Statement)
+	}
+}
+
+// rewriteNestedVars converts var declarations inside top-level control flow blocks
+// into assignments (since their names are hoisted via __jsmode_var at the top of the turn).
+func rewriteNestedVars(stmt ast.Statement, addVar func(unistring.String)) ast.Statement {
+	if stmt == nil {
+		return nil
+	}
+	switch s := stmt.(type) {
+	case *ast.VariableStatement:
+		var exprs []ast.Expression
+		for _, b := range s.List {
+			for _, name := range extractTargetNames(b.Target) {
+				addVar(name)
+			}
+			if b.Initializer != nil {
+				exprs = append(exprs, &ast.AssignExpression{
+					Operator: token.ASSIGN,
+					Left:     b.Target,
+					Right:    b.Initializer,
+				})
+			}
+		}
+		if len(exprs) == 0 {
+			return &ast.EmptyStatement{Semicolon: s.Var}
+		}
+		if len(exprs) == 1 {
+			return &ast.ExpressionStatement{Expression: exprs[0]}
+		}
+		return &ast.ExpressionStatement{Expression: &ast.SequenceExpression{Sequence: exprs}}
+
+	case *ast.BlockStatement:
+		for i, child := range s.List {
+			s.List[i] = rewriteNestedVars(child, addVar)
+		}
+	case *ast.IfStatement:
+		s.Consequent = rewriteNestedVars(s.Consequent, addVar)
+		s.Alternate = rewriteNestedVars(s.Alternate, addVar)
+	case *ast.ForStatement:
+		if initVar, ok := s.Initializer.(*ast.ForLoopInitializerVarDeclList); ok {
+			var exprs []ast.Expression
+			for _, b := range initVar.List {
+				for _, name := range extractTargetNames(b.Target) {
+					addVar(name)
+				}
+				if b.Initializer != nil {
+					exprs = append(exprs, &ast.AssignExpression{
+						Operator: token.ASSIGN,
+						Left:     b.Target,
+						Right:    b.Initializer,
+					})
+				}
+			}
+			if len(exprs) == 0 {
+				s.Initializer = nil
+			} else if len(exprs) == 1 {
+				s.Initializer = &ast.ForLoopInitializerExpression{Expression: exprs[0]}
+			} else {
+				s.Initializer = &ast.ForLoopInitializerExpression{Expression: &ast.SequenceExpression{Sequence: exprs}}
+			}
+		}
+		s.Body = rewriteNestedVars(s.Body, addVar)
+	case *ast.ForInStatement:
+		if intoVar, ok := s.Into.(*ast.ForIntoVar); ok && intoVar.Binding != nil {
+			for _, name := range extractTargetNames(intoVar.Binding.Target) {
+				addVar(name)
+			}
+			s.Into = &ast.ForIntoExpression{Expression: intoVar.Binding.Target}
+		}
+		s.Body = rewriteNestedVars(s.Body, addVar)
+	case *ast.ForOfStatement:
+		if intoVar, ok := s.Into.(*ast.ForIntoVar); ok && intoVar.Binding != nil {
+			for _, name := range extractTargetNames(intoVar.Binding.Target) {
+				addVar(name)
+			}
+			s.Into = &ast.ForIntoExpression{Expression: intoVar.Binding.Target}
+		}
+		s.Body = rewriteNestedVars(s.Body, addVar)
+	case *ast.WhileStatement:
+		s.Body = rewriteNestedVars(s.Body, addVar)
+	case *ast.DoWhileStatement:
+		s.Body = rewriteNestedVars(s.Body, addVar)
+	case *ast.SwitchStatement:
+		for _, c := range s.Body {
+			for i, child := range c.Consequent {
+				c.Consequent[i] = rewriteNestedVars(child, addVar)
+			}
+		}
+	case *ast.TryStatement:
+		if s.Body != nil {
+			rewriteNestedVars(s.Body, addVar)
+		}
+		if s.Catch != nil && s.Catch.Body != nil {
+			rewriteNestedVars(s.Catch.Body, addVar)
+		}
+		if s.Finally != nil {
+			rewriteNestedVars(s.Finally, addVar)
+		}
+	case *ast.WithStatement:
+		s.Body = rewriteNestedVars(s.Body, addVar)
+	case *ast.LabelledStatement:
+		s.Statement = rewriteNestedVars(s.Statement, addVar)
+	}
+	return stmt
+}
+
+func mapWrapperLine(line, userLineCount int) int {
+	if line <= 1 {
+		return 1
+	}
+	mapped := line - 1
+	if userLineCount > 0 && mapped > userLineCount {
+		return userLineCount
+	}
+	return mapped
+}
+
+func mapParseError(filename string, userLineCount int, err error) *EvalError {
+	var errList parser.ErrorList
+	if errors.As(err, &errList) && len(errList) > 0 {
+		first := errList[0]
+		pos := file.Position{Filename: filename}
+		if first.File != nil {
+			pos = first.File.Position(first.Offset)
+		}
+		return &EvalError{
+			Kind:     ErrKindSyntax,
+			Message:  first.Message,
+			Filename: filename,
+			Line:     mapWrapperLine(pos.Line, userLineCount),
+			Column:   pos.Column,
+			Cause:    err,
+		}
+	}
+	return &EvalError{
+		Kind:     ErrKindSyntax,
+		Message:  err.Error(),
+		Filename: filename,
+		Cause:    err,
+	}
+}
+
+func mapCompileError(filename string, userLineCount int, err error) *EvalError {
+	var cse *goja.CompilerSyntaxError
+	if errors.As(err, &cse) {
+		pos := file.Position{Filename: filename}
+		if cse.File != nil {
+			pos = cse.File.Position(cse.Offset)
+		}
+		return &EvalError{
+			Kind:     ErrKindSyntax,
+			Message:  cse.Message,
+			Filename: filename,
+			Line:     mapWrapperLine(pos.Line, userLineCount),
+			Column:   pos.Column,
+			Cause:    err,
+		}
+	}
+	return &EvalError{
+		Kind:     ErrKindSyntax,
+		Message:  err.Error(),
+		Filename: filename,
+		Cause:    err,
+	}
+}

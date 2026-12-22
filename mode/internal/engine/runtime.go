@@ -34,6 +34,10 @@ type RuntimeOptions struct {
 	// Zero values use DefaultMaxInputDepth (32) and DefaultMaxInputBytes (1 MiB).
 	InputLimits InputLimits
 
+	// ModuleLimits bounds CommonJS module loading depth, distinct module count,
+	// and total source bytes loaded per session. Zero values use package defaults.
+	ModuleLimits modules.Limits
+
 	// OnConsole receives console.log/info/warn/error/debug entries.
 	// When set, Runtime does not retain entries in its internal Logs() buffer.
 	OnConsole func(entry ConsoleEntry)
@@ -52,6 +56,8 @@ type Runtime struct {
 	varFn       goja.Value
 	noResSym    goja.Value
 	objectProto *goja.Object
+	jsonParseFn goja.Callable
+	modLoader   *moduleLoader
 
 	turnSeq   atomic.Int64
 	turnLines sync.Map // filename -> userLineCount (int)
@@ -166,8 +172,6 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 			r.logMu.Unlock()
 		})
 
-		r.installControlledRequire(vm, opts.Modules)
-
 		// Track per-promise unhandled rejections on the loop goroutine and flush
 		// any rejections still unhandled after the current job finishes.
 		vm.SetPromiseRejectionTracker(func(p *goja.Promise, op goja.PromiseRejectionOperation) {
@@ -193,6 +197,16 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 				}
 			}
 		}
+		if jsonObjVal := vm.Get("JSON"); jsonObjVal != nil && !goja.IsUndefined(jsonObjVal) && !goja.IsNull(jsonObjVal) {
+			if parseVal, ok := safeGetProp(jsonObjVal.ToObject(vm), "parse"); ok {
+				if parseFn, ok := goja.AssertFunction(parseVal); ok {
+					r.jsonParseFn = parseFn
+				}
+			}
+		}
+
+		r.modLoader = newModuleLoader(r, opts.Modules, opts.ModuleLimits)
+		_ = vm.Set("require", r.modLoader.makeRequireFunc(vm, nil))
 
 		val, err := vm.RunString(slotBootstrapJS)
 		if err != nil {

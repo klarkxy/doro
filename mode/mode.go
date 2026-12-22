@@ -30,14 +30,25 @@ const (
 
 // Sentinel errors returned (wrapped in *Error) by Session.Submit and module registry helpers.
 var (
-	ErrSyntax            = session.ErrSyntax
-	ErrRuntime           = session.ErrRuntime
-	ErrTimeout           = session.ErrTimeout
-	ErrCanceled          = session.ErrCanceled
-	ErrClosed            = session.ErrClosed
-	ErrBusy              = session.ErrBusy
-	ErrModuleNotFound    = modules.ErrModuleNotFound
-	ErrInvalidModuleName = modules.ErrInvalidModuleName
+	ErrSyntax              = session.ErrSyntax
+	ErrRuntime             = session.ErrRuntime
+	ErrTimeout             = session.ErrTimeout
+	ErrCanceled            = session.ErrCanceled
+	ErrClosed              = session.ErrClosed
+	ErrBusy                = session.ErrBusy
+	ErrModuleNotFound      = modules.ErrModuleNotFound
+	ErrInvalidModuleName   = modules.ErrInvalidModuleName
+	ErrInvalidSpecifier    = modules.ErrInvalidSpecifier
+	ErrModuleLimitExceeded = modules.ErrModuleLimitExceeded
+	ErrUnsupportedFormat   = modules.ErrUnsupportedFormat
+	ErrSubpathNotExported  = modules.ErrSubpathNotExported
+)
+
+// Default CommonJS module loading limits per session.
+const (
+	DefaultMaxModuleDepth = modules.DefaultMaxModuleDepth
+	DefaultMaxModules     = modules.DefaultMaxModules
+	DefaultMaxTotalBytes  = modules.DefaultMaxTotalBytes
 )
 
 // Host-facing session and diagnostic types (zero goja exposure).
@@ -51,13 +62,14 @@ type (
 	Session    = session.Session
 )
 
-// Controlled module registry boundary types (prepared for #19).
+// Controlled module registry boundary types.
 type (
 	SourceLoader     = modules.SourceLoader
 	SourceLoaderFunc = modules.SourceLoaderFunc
 	NativeModule     = modules.NativeModule
 	ModuleRegistry   = modules.Registry
 	StaticRegistry   = modules.StaticRegistry
+	ModuleLimits     = modules.Limits
 )
 
 // New creates a new persistent JS Session.

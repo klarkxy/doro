@@ -3,10 +3,8 @@ package engine
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/dop251/goja"
-	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
 // HostFuncHandler is the Go business handler invoked by a HostFunc after all
@@ -330,35 +328,4 @@ func newJSArgError(vm *goja.Runtime, fnName string, err error) *goja.Object {
 
 func newJSHostError(vm *goja.Runtime, fnName string, err error) *goja.Object {
 	return vm.NewGoError(fmt.Errorf("host function %q failed: %w", fnName, err))
-}
-
-// installControlledRequire installs the controlled require(name) function backed
-// solely by host-registered modules in reg. Both native module exports and turn
-// inputs bind host functions through the exact same BindNativeExports/wrapHostFunc path.
-// Full CommonJS source loading builds on this boundary in #19.
-func (r *Runtime) installControlledRequire(vm *goja.Runtime, reg modules.Registry) {
-	cache := make(map[string]goja.Value)
-	_ = vm.Set("require", func(call goja.FunctionCall) goja.Value {
-		if len(call.Arguments) == 0 || !goja.IsString(call.Argument(0)) {
-			panic(vm.NewTypeError("require() expects a non-empty module name string"))
-		}
-		name := strings.TrimSpace(call.Argument(0).String())
-		if name == "" {
-			panic(vm.NewTypeError("require() expects a non-empty module name string"))
-		}
-		if cached, ok := cache[name]; ok {
-			return cached
-		}
-		if reg != nil {
-			if mod, ok := reg.LookupNative(name); ok {
-				expObj, err := r.BindNativeExports(vm, name, mod.Exports)
-				if err != nil {
-					panic(vm.NewGoError(fmt.Errorf("failed to bind registered module %q: %w", name, err)))
-				}
-				cache[name] = expObj
-				return expObj
-			}
-		}
-		panic(vm.NewGoError(fmt.Errorf("%w: module %q is not registered by host", ErrCapabilityNotFound, name)))
-	})
 }

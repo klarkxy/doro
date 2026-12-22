@@ -1,0 +1,506 @@
+package session_test
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/klarkxy/doro/mode/internal/modules"
+	"github.com/klarkxy/doro/mode/internal/session"
+)
+
+func TestSession_OfflineReadmeTwoTurnExample(t *testing.T) {
+	sess, err := session.New(session.Options{
+		DefaultTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("session.New: %v", err)
+	}
+	defer sess.Close()
+
+	ctx := context.Background()
+	inputs := map[string]any{
+		"rows": []map[string]any{
+			{"name": "parser", "ok": false},
+			{"name": "queue", "ok": true},
+		},
+	}
+
+	r1, err := sess.Submit(ctx, session.Request{
+		Code:   "const failures = inputs.rows.filter(row => !row.ok)\nfailures.length",
+		Inputs: inputs,
+	})
+	if err != nil {
+		t.Fatalf("turn 1 error: %v", err)
+	}
+	if r1.Status != session.StatusCompleted || !r1.HasResult || r1.Value != int64(1) {
+		t.Fatalf("turn 1 unexpected result: %+v", r1)
+	}
+
+	r2, err := sess.Submit(ctx, session.Request{
+		Code: "failures.map(row => row.name)",
+	})
+	if err != nil {
+		t.Fatalf("turn 2 error: %v", err)
+	}
+	if r2.Status != session.StatusCompleted || !r2.HasResult || !reflect.DeepEqual(r2.Value, []any{"parser"}) {
+		t.Fatalf("turn 2 unexpected result: %+v", r2)
+	}
+}
+
+func TestSession_DistinguishableErrorsAndLifecycle(t *testing.T) {
+	sess, err := session.New(session.Options{})
+	if err != nil {
+		t.Fatalf("session.New: %v", err)
+	}
+	defer sess.Close()
+
+	ctx := context.Background()
+
+	// 1. Syntax error -> StatusSyntaxError / ErrSyntax, session remains healthy.
+	resSyn, err := sess.Submit(ctx, session.Request{Code: "const x = 1\nconst y = ;"})
+	if !errors.Is(err, session.ErrSyntax) {
+		t.Fatalf("expected ErrSyntax, got %v", err)
+	}
+	if resSyn.Status != session.StatusSyntaxError || resSyn.SessionClosed {
+		t.Fatalf("syntax result mismatch: %+v", resSyn)
+	}
+	var se *session.Error
+	if !errors.As(err, &se) || se.Line != 2 || se.Column != 11 {
+		t.Fatalf("syntax error location mismatch: %+v", se)
+	}
+
+	// 2. Runtime error -> StatusRuntimeError / ErrRuntime, session remains healthy.
+	resRun, err := sess.Submit(ctx, session.Request{Code: "const a = 1\nmissingVar.boom"})
+	if !errors.Is(err, session.ErrRuntime) {
+		t.Fatalf("expected ErrRuntime, got %v", err)
+	}
+	if resRun.Status != session.StatusRuntimeError || resRun.SessionClosed {
+		t.Fatalf("runtime result mismatch: %+v", resRun)
+	}
+	if !errors.As(err, &se) || se.Line != 2 {
+		t.Fatalf("runtime error location mismatch: %+v", se)
+	}
+
+	// Session still works after syntax + runtime errors.
+	rAlive, err := sess.Submit(ctx, session.Request{Code: "const keep = 99\nkeep + 1"})
+	if err != nil || rAlive.Value != int64(100) {
+		t.Fatalf("session broken after syntax/runtime errors: res=%+v err=%v", rAlive, err)
+	}
+
+	// 3. Timeout -> StatusTimeout / ErrTimeout, destroys session!
+	resTO, err := sess.Submit(ctx, session.Request{
+		Code:    "while (true) {}",
+		Timeout: 60 * time.Millisecond,
+	})
+	if !errors.Is(err, session.ErrTimeout) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected ErrTimeout wrapping DeadlineExceeded, got %v", err)
+	}
+	if resTO.Status != session.StatusTimeout || !resTO.SessionClosed || !sess.Closed() {
+		t.Fatalf("timeout should destroy session: res=%+v closed=%v", resTO, sess.Closed())
+	}
+
+	// 4. Subsequent submit on timed-out (closed) session -> StatusClosed / ErrClosed.
+	resClosed, err := sess.Submit(ctx, session.Request{Code: "keep"})
+	if !errors.Is(err, session.ErrClosed) {
+		t.Fatalf("expected ErrClosed after timeout, got %v", err)
+	}
+	if resClosed.Status != session.StatusClosed || !resClosed.SessionClosed {
+		t.Fatalf("closed result mismatch: %+v", resClosed)
+	}
+
+	// 5. Repeated Close() (sequential and concurrent) is safe and idempotent.
+	var wg sync.WaitGroup
+	for range 5 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if cerr := sess.Close(); cerr != nil {
+				t.Errorf("repeated Close() returned error: %v", cerr)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestSession_ContextCancelDestroysSession(t *testing.T) {
+	sess, err := session.New(session.Options{})
+	if err != nil {
+		t.Fatalf("session.New: %v", err)
+	}
+	defer sess.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		cancel()
+	}()
+
+	res, err := sess.Submit(ctx, session.Request{
+		Code: "await new Promise(() => {})",
+	})
+	if !errors.Is(err, session.ErrCanceled) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected ErrCanceled wrapping context.Canceled, got %v", err)
+	}
+	if res.Status != session.StatusCanceled || !res.SessionClosed || !sess.Closed() {
+		t.Fatalf("cancel should destroy session: res=%+v closed=%v", res, sess.Closed())
+	}
+}
+
+func TestSession_BusyRejectsConcurrentSubmit(t *testing.T) {
+	started := make(chan struct{})
+	reg := modules.NewStaticRegistry(nil)
+	_ = reg.RegisterNative("syncprobe", map[string]any{
+		"entered": session.NewSyncFunc("syncprobe.entered", func(context.Context, []any) (any, error) {
+			select {
+			case <-started:
+			default:
+				close(started)
+			}
+			return nil, nil
+		}),
+	})
+
+	sess, err := session.New(session.Options{Modules: reg})
+	if err != nil {
+		t.Fatalf("session.New with modules: %v", err)
+	}
+	defer sess.Close()
+
+	firstDone := make(chan session.Result, 1)
+	firstErr := make(chan error, 1)
+	go func() {
+		res, sErr := sess.Submit(context.Background(), session.Request{
+			Code: `require("syncprobe").entered(); await new Promise(r => setTimeout(() => r("first-ok"), 100));`,
+		})
+		firstDone <- res
+		firstErr <- sErr
+	}()
+
+	<-started
+
+	// Concurrent submit while first turn is running must fail immediately with ErrBusy.
+	resBusy, err := sess.Submit(context.Background(), session.Request{Code: "1 + 1"})
+	if !errors.Is(err, session.ErrBusy) {
+		t.Fatalf("expected ErrBusy for concurrent submit, got %v", err)
+	}
+	if resBusy.Status != session.StatusBusy || resBusy.SessionClosed {
+		t.Fatalf("busy result mismatch: %+v", resBusy)
+	}
+
+	// First turn still completes normally.
+	if sErr := <-firstErr; sErr != nil {
+		t.Fatalf("first turn failed: %v", sErr)
+	}
+	r1 := <-firstDone
+	if r1.Status != session.StatusCompleted {
+		t.Fatalf("first turn status = %v, want completed", r1.Status)
+	}
+}
+
+func TestSession_CloseDuringRunningSubmit(t *testing.T) {
+	sess, err := session.New(session.Options{})
+	if err != nil {
+		t.Fatalf("session.New: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, sErr := sess.Submit(context.Background(), session.Request{
+			Code: "await new Promise(() => {})",
+		})
+		done <- sErr
+	}()
+
+	time.Sleep(30 * time.Millisecond)
+	if err := sess.Close(); err != nil {
+		t.Fatalf("Close(): %v", err)
+	}
+
+	select {
+	case sErr := <-done:
+		if !errors.Is(sErr, session.ErrClosed) {
+			t.Fatalf("expected ErrClosed, got %v", sErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Submit hung after Close()")
+	}
+}
+
+func TestSession_LogsAndBackgroundLogs(t *testing.T) {
+	sess, err := session.New(session.Options{})
+	if err != nil {
+		t.Fatalf("session.New: %v", err)
+	}
+	defer sess.Close()
+
+	// Turn 1 emits a foreground log, schedules a background timer log + timer error, and leaves an unhandled rejection.
+	r1, err := sess.Submit(context.Background(), session.Request{
+		Code: `
+			console.log("fg-hello");
+			setTimeout(() => { console.log("bg-timer-log") }, 15);
+			setTimeout(() => { throw new Error("bg-timer-err") }, 20);
+			Promise.reject(new Error("bg-unhandled"));
+			"ok1"
+		`,
+	})
+	if err != nil {
+		t.Fatalf("turn 1: %v", err)
+	}
+	if len(r1.Logs) != 1 || r1.Logs[0].Message != "fg-hello" {
+		t.Fatalf("turn 1 foreground logs = %+v", r1.Logs)
+	}
+
+	// Wait briefly for background timers to fire while session is idle.
+	time.Sleep(80 * time.Millisecond)
+
+	r2, err := sess.Submit(context.Background(), session.Request{Code: `"ok2"`})
+	if err != nil {
+		t.Fatalf("turn 2: %v", err)
+	}
+	var sawTimerLog, sawTimerErr, sawRejection bool
+	for _, entry := range r2.BackgroundLogs {
+		switch {
+		case strings.Contains(entry.Message, "bg-timer-log"):
+			sawTimerLog = true
+		case strings.Contains(entry.Message, "bg-timer-err"):
+			sawTimerErr = true
+		case strings.Contains(entry.Message, "bg-unhandled"):
+			sawRejection = true
+		}
+	}
+	if !sawTimerLog || !sawTimerErr || !sawRejection {
+		t.Fatalf("expected bg timer log, timer error, and unhandled rejection; got %+v", r2.BackgroundLogs)
+	}
+}
+
+func TestSession_PriorTurnTimerDoesNotPolluteNextTurnLogs(t *testing.T) {
+	sess, err := session.New(session.Options{})
+	if err != nil {
+		t.Fatalf("session.New: %v", err)
+	}
+	defer sess.Close()
+
+	// Turn 1 schedules a timer that will fire while Turn 2 is awaiting.
+	if _, err := sess.Submit(context.Background(), session.Request{
+		Code: `setTimeout(() => { console.log("from-turn-1") }, 25); "t1"`,
+	}); err != nil {
+		t.Fatalf("turn 1: %v", err)
+	}
+
+	// Turn 2 awaits longer than Turn 1's timer and logs its own awaited timer message.
+	r2, err := sess.Submit(context.Background(), session.Request{
+		Code: `await new Promise(r => setTimeout(() => { console.log("from-turn-2"); r() }, 60)); "t2"`,
+	})
+	if err != nil {
+		t.Fatalf("turn 2: %v", err)
+	}
+	for _, entry := range r2.Logs {
+		if strings.Contains(entry.Message, "from-turn-1") {
+			t.Fatalf("prior-turn timer polluted turn 2 Logs: %+v", r2.Logs)
+		}
+	}
+	if len(r2.Logs) != 1 || r2.Logs[0].Message != "from-turn-2" {
+		t.Fatalf("turn 2 Logs = %+v, want [from-turn-2]", r2.Logs)
+	}
+
+	// Turn 3 receives Turn 1's background timer log in BackgroundLogs.
+	r3, err := sess.Submit(context.Background(), session.Request{Code: `"t3"`})
+	if err != nil {
+		t.Fatalf("turn 3: %v", err)
+	}
+	found := false
+	for _, entry := range r3.BackgroundLogs {
+		if entry.Message == "from-turn-1" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected from-turn-1 in turn 3 BackgroundLogs, got %+v", r3.BackgroundLogs)
+	}
+}
+
+func TestSession_TimeoutPreventsConcurrentSubmitOnDoomedSession(t *testing.T) {
+	started := make(chan struct{})
+	reg := modules.NewStaticRegistry(nil)
+	_ = reg.RegisterNative("gate", map[string]any{
+		"enter": session.NewSyncFunc("gate.enter", func(context.Context, []any) (any, error) {
+			select {
+			case <-started:
+			default:
+				close(started)
+			}
+			return nil, nil
+		}),
+	})
+
+	sess, err := session.New(session.Options{Modules: reg})
+	if err != nil {
+		t.Fatalf("session.New: %v", err)
+	}
+	defer sess.Close()
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	var unexpectedErr error
+	var errMu sync.Mutex
+
+	// Start a turn that will time out and destroy the session.
+	timeoutDone := make(chan error, 1)
+	go func() {
+		_, sErr := sess.Submit(context.Background(), session.Request{
+			Code:    `require("gate").enter(); while (true) {}`,
+			Timeout: 50 * time.Millisecond,
+		})
+		timeoutDone <- sErr
+	}()
+
+	<-started
+
+	// Concurrently hammer Submit across the timeout transition; every call must see ErrBusy or ErrClosed, never succeed.
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					res, sErr := sess.Submit(context.Background(), session.Request{Code: "1 + 1"})
+					if sErr == nil || (!errors.Is(sErr, session.ErrBusy) && !errors.Is(sErr, session.ErrClosed)) {
+						errMu.Lock()
+						if unexpectedErr == nil {
+							unexpectedErr = errors.New("concurrent submit slipped into doomed session: status=" + string(res.Status))
+						}
+						errMu.Unlock()
+						return
+					}
+				}
+			}
+		}()
+	}
+
+	sErr := <-timeoutDone
+	close(stop)
+	wg.Wait()
+
+	if !errors.Is(sErr, session.ErrTimeout) {
+		t.Fatalf("expected ErrTimeout, got %v", sErr)
+	}
+	if unexpectedErr != nil {
+		t.Fatal(unexpectedErr)
+	}
+}
+
+func TestSession_PerTurnInputsAliceBobAndConsoleSeparation(t *testing.T) {
+	sess, err := session.New(session.Options{DefaultTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("session.New: %v", err)
+	}
+	defer sess.Close()
+
+	ctx := context.Background()
+
+	// Turn 1 passes Alice and schedules a delayed callback reading inputs.name; also emits a foreground log.
+	r1, err := sess.Submit(ctx, session.Request{
+		Code:   `console.log("turn1-fg:" + inputs.name); setTimeout(() => { console.log("delayed:" + inputs.name) }, 35); "r1-val"`,
+		Inputs: map[string]any{"name": "Alice"},
+	})
+	if err != nil {
+		t.Fatalf("turn 1: %v", err)
+	}
+	if r1.Status != session.StatusCompleted || !r1.HasResult || r1.Value != "r1-val" {
+		t.Fatalf("turn 1 result mismatch: %+v", r1)
+	}
+	if len(r1.Logs) != 1 || r1.Logs[0].Message != "turn1-fg:Alice" {
+		t.Fatalf("turn 1 logs mismatch: %+v", r1.Logs)
+	}
+
+	// Turn 2 immediately passes Bob and logs inputs.name.
+	r2, err := sess.Submit(ctx, session.Request{
+		Code:   `console.log("turn2-fg:" + inputs.name);`,
+		Inputs: map[string]any{"name": "Bob"},
+	})
+	if err != nil {
+		t.Fatalf("turn 2: %v", err)
+	}
+	// Trailing console.log() returns undefined (HasResult: true, IsUndefined: true), while logs stay separated.
+	if len(r2.Logs) != 1 || r2.Logs[0].Message != "turn2-fg:Bob" {
+		t.Fatalf("turn 2 logs mismatch: %+v", r2.Logs)
+	}
+
+	// Wait for Turn 1's delayed callback to fire while idle, then read BackgroundLogs on Turn 3.
+	time.Sleep(80 * time.Millisecond)
+	r3, err := sess.Submit(ctx, session.Request{
+		Code: `Object.keys(inputs).length`,
+	})
+	if err != nil {
+		t.Fatalf("turn 3: %v", err)
+	}
+	if !r3.HasResult || r3.Value != int64(0) {
+		t.Fatalf("omitted inputs should default to {}: got %+v", r3)
+	}
+	sawAlice := false
+	for _, entry := range r3.BackgroundLogs {
+		if entry.Message == "delayed:Alice" {
+			sawAlice = true
+		}
+	}
+	if !sawAlice {
+		t.Fatalf("expected delayed:Alice in BackgroundLogs, got %+v", r3.BackgroundLogs)
+	}
+}
+
+func TestSession_ControlledModulesAndNoGojaExposure(t *testing.T) {
+	reg := modules.NewStaticRegistry(nil)
+	if err := reg.RegisterNative("tests", map[string]any{
+		"list": session.NewSyncFunc("tests.list", func(context.Context, []any) (any, error) {
+			return []map[string]any{
+				{"name": "parser", "ok": false},
+				{"name": "queue", "ok": true},
+			}, nil
+		}),
+	}); err != nil {
+		t.Fatalf("RegisterNative: %v", err)
+	}
+
+	sess, err := session.New(session.Options{Modules: reg})
+	if err != nil {
+		t.Fatalf("session.New: %v", err)
+	}
+	defer sess.Close()
+
+	r1, err := sess.Submit(context.Background(), session.Request{
+		Code: `require("tests").list().filter(r => !r.ok).map(r => r.name)`,
+	})
+	if err != nil || !reflect.DeepEqual(r1.Value, []any{"parser"}) {
+		t.Fatalf("controlled native require failed: res=%+v err=%v", r1, err)
+	}
+
+	// Unregistered paths must be rejected.
+	if _, err := sess.Submit(context.Background(), session.Request{Code: `require("/etc/passwd")`}); !errors.Is(err, session.ErrRuntime) {
+		t.Fatalf("expected ErrRuntime for unregistered require, got %v", err)
+	}
+
+	// Verify exported Session methods never expose goja types.
+	st := reflect.TypeOf(sess)
+	for i := range st.NumMethod() {
+		m := st.Method(i)
+		mt := m.Type
+		for j := range mt.NumIn() {
+			if strings.Contains(mt.In(j).String(), "goja") {
+				t.Fatalf("method %s input %d exposes goja type: %s", m.Name, j, mt.In(j))
+			}
+		}
+		for j := range mt.NumOut() {
+			if strings.Contains(mt.Out(j).String(), "goja") {
+				t.Fatalf("method %s output %d exposes goja type: %s", m.Name, j, mt.Out(j))
+			}
+		}
+	}
+}

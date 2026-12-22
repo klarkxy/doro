@@ -161,7 +161,7 @@ func resolveRelative(reg Registry, fromID, fromPkgRoot, spec string) (*ResolvedM
 		}
 	}
 
-	mod, err := resolveFileOrDir(reg, target, root, isESMDefault)
+	mod, err := resolveFileOrDir(reg, target, root, isESMDefault, nil)
 	if err != nil {
 		if errors.Is(err, ErrModuleNotFound) {
 			return nil, fmt.Errorf("%w: %q", ErrModuleNotFound, spec)
@@ -285,7 +285,7 @@ func resolvePackageDir(reg Registry, pkgDir, pkgName, subpath string) (*Resolved
 		if err != nil {
 			return nil, err
 		}
-		return resolveFileOrDir(reg, targetPath, pkgDir, isESMDefault)
+		return resolveFileOrDir(reg, targetPath, pkgDir, isESMDefault, nil)
 	}
 
 	if hasPkgJSON && strings.TrimSpace(pkg.Main) != "" {
@@ -293,14 +293,17 @@ func resolvePackageDir(reg Registry, pkgDir, pkgName, subpath string) (*Resolved
 		if err != nil {
 			return nil, fmt.Errorf("%w: package %q main %q escapes package root", ErrInvalidSpecifier, pkgName, pkg.Main)
 		}
-		mod, err := resolveFileOrDir(reg, mainTarget, pkgDir, isESMDefault)
-		if err == nil || !errors.Is(err, ErrModuleNotFound) {
-			return mod, err
+		if mainTarget != pkgDir {
+			visited := map[string]struct{}{pkgDir: {}}
+			mod, err := resolveFileOrDir(reg, mainTarget, pkgDir, isESMDefault, visited)
+			if err == nil || !errors.Is(err, ErrModuleNotFound) {
+				return mod, err
+			}
 		}
 	}
 
 	// Fallback: direct file <pkgDir>.{js,cjs,json} or directory <pkgDir>/index.{js,cjs,json}.
-	return resolveFileOrDir(reg, pkgDir, pkgDir, isESMDefault)
+	return resolveFileOrDir(reg, pkgDir, pkgDir, isESMDefault, nil)
 }
 
 func loadPackageJSON(reg Registry, pkgDir string) (*packageJSON, bool, error) {
@@ -318,7 +321,7 @@ func loadPackageJSON(reg Registry, pkgDir string) (*packageJSON, bool, error) {
 	return &pkg, true, nil
 }
 
-func resolveFileOrDir(reg Registry, targetPath, pkgRoot string, isESMDefault bool) (*ResolvedModule, error) {
+func resolveFileOrDir(reg Registry, targetPath, pkgRoot string, isESMDefault bool, visited map[string]struct{}) (*ResolvedModule, error) {
 	if extErr := checkUnsupportedExt(targetPath); extErr != nil {
 		return nil, extErr
 	}
@@ -349,15 +352,22 @@ func resolveFileOrDir(reg Registry, targetPath, pkgRoot string, isESMDefault boo
 			if err != nil {
 				return nil, err
 			}
-			subESM := isESMDefault
-			if subPkg.Type == "module" {
-				subESM = true
-			} else if subPkg.Type == "commonjs" {
-				subESM = false
+			if visited == nil {
+				visited = make(map[string]struct{})
 			}
-			mod, err := resolveFileOrDir(reg, subMain, pkgRoot, subESM)
-			if err == nil || !errors.Is(err, ErrModuleNotFound) {
-				return mod, err
+			visited[targetPath] = struct{}{}
+			if _, seen := visited[subMain]; !seen {
+				visited[subMain] = struct{}{}
+				subESM := isESMDefault
+				if subPkg.Type == "module" {
+					subESM = true
+				} else if subPkg.Type == "commonjs" {
+					subESM = false
+				}
+				mod, err := resolveFileOrDir(reg, subMain, pkgRoot, subESM, visited)
+				if err == nil || !errors.Is(err, ErrModuleNotFound) {
+					return mod, err
+				}
 			}
 		}
 	}
@@ -468,8 +478,9 @@ func resolvePackageExports(raw json.RawMessage, subpathKey string) (string, erro
 			return resolveExportTarget(val)
 		}
 
-		// 2. Pattern match (keys containing a single '*'), choosing the longest matching prefix.
+		// 2. Pattern match (keys containing a single '*'), choosing longest prefix, then longest suffix.
 		bestPrefixLen := -1
+		bestSuffixLen := -1
 		var bestTarget any
 		var bestMatch string
 		for pattern, val := range exp {
@@ -482,8 +493,9 @@ func resolvePackageExports(raw json.RawMessage, subpathKey string) (string, erro
 			if len(subpathKey) >= len(prefix)+len(suffix) &&
 				strings.HasPrefix(subpathKey, prefix) &&
 				strings.HasSuffix(subpathKey, suffix) {
-				if len(prefix) > bestPrefixLen {
+				if len(prefix) > bestPrefixLen || (len(prefix) == bestPrefixLen && len(suffix) > bestSuffixLen) {
 					bestPrefixLen = len(prefix)
+					bestSuffixLen = len(suffix)
 					bestTarget = val
 					bestMatch = subpathKey[len(prefix) : len(subpathKey)-len(suffix)]
 				}

@@ -105,6 +105,35 @@ func TestCommonJS_TwoLevelDepsCacheReuseAndExports(t *testing.T) {
 	}
 }
 
+func TestCommonJS_ResolutionMemoizedOnCacheHit(t *testing.T) {
+	var loaderCalls atomic.Int32
+	reg := modules.NewStaticRegistry(modules.SourceLoaderFunc(func(p string) ([]byte, error) {
+		loaderCalls.Add(1)
+		if p == "/node_modules/memo/index.js" {
+			return []byte(`exports.v = 1;`), nil
+		}
+		return nil, modules.ErrModuleNotFound
+	}))
+
+	r, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	defer r.Close()
+
+	mustEval(t, r, `require("memo").v`, nil)
+	afterFirst := loaderCalls.Load()
+	if afterFirst == 0 {
+		t.Fatalf("expected SourceLoader to be called on first require")
+	}
+
+	// Repeated requires must hit memoized resolution + module cache with 0 additional loader calls.
+	mustEval(t, r, `for (let i = 0; i < 10; i++) { require("memo").v }`, nil)
+	if got := loaderCalls.Load(); got != afterFirst {
+		t.Fatalf("repeated cached require triggered %d extra loader calls (total=%d, first=%d)", got-afterFirst, got, afterFirst)
+	}
+}
+
 func TestCommonJS_PackageExportsAndScopedPackages(t *testing.T) {
 	reg := modules.NewStaticRegistry(nil)
 	if err := reg.RegisterPackage("@acme/kit", map[string]string{

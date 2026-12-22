@@ -25,6 +25,12 @@ type cjsModule struct {
 	loaded      bool
 }
 
+type resolveKey struct {
+	fromID      string
+	fromPkgRoot string
+	spec        string
+}
+
 // moduleLoader implements a per-Runtime (per-Session) controlled CommonJS loader
 // and cache. It is accessed exclusively on the Runtime's single event loop goroutine.
 type moduleLoader struct {
@@ -32,6 +38,7 @@ type moduleLoader struct {
 	reg         modules.Registry
 	limits      modules.Limits
 	cache       map[string]*cjsModule
+	resolvedIDs map[resolveKey]string
 	loading     []string
 	cycles      [][]string
 	loadedCount int
@@ -40,10 +47,11 @@ type moduleLoader struct {
 
 func newModuleLoader(rt *Runtime, reg modules.Registry, limits modules.Limits) *moduleLoader {
 	return &moduleLoader{
-		rt:     rt,
-		reg:    reg,
-		limits: limits.Normalize(),
-		cache:  make(map[string]*cjsModule),
+		rt:          rt,
+		reg:         reg,
+		limits:      limits.Normalize(),
+		cache:       make(map[string]*cjsModule),
+		resolvedIDs: make(map[resolveKey]string),
 	}
 }
 
@@ -69,6 +77,20 @@ func (m *moduleLoader) requireFrom(vm *goja.Runtime, parent *cjsModule, spec str
 		fromPkgRoot = parent.packageRoot
 	}
 
+	key := resolveKey{fromID: fromID, fromPkgRoot: fromPkgRoot, spec: spec}
+	if cachedID, ok := m.resolvedIDs[key]; ok {
+		if cached, exists := m.cache[cachedID]; exists {
+			if !cached.loaded && len(m.cycles) < maxRecordedCycles {
+				chain := make([]string, 0, len(m.loading)+1)
+				chain = append(chain, m.loading...)
+				chain = append(chain, cachedID)
+				m.cycles = append(m.cycles, chain)
+			}
+			return cached.moduleObj.Get("exports")
+		}
+		delete(m.resolvedIDs, key)
+	}
+
 	resolved, err := modules.Resolve(m.reg, fromID, fromPkgRoot, spec)
 	if err != nil {
 		panic(m.wrapResolveError(vm, spec, err))
@@ -81,6 +103,9 @@ func (m *moduleLoader) requireFrom(vm *goja.Runtime, parent *cjsModule, spec str
 			chain = append(chain, m.loading...)
 			chain = append(chain, resolved.ID)
 			m.cycles = append(m.cycles, chain)
+		}
+		if cached.loaded {
+			m.resolvedIDs[key] = resolved.ID
 		}
 		return cached.moduleObj.Get("exports")
 	}
@@ -107,16 +132,19 @@ func (m *moduleLoader) requireFrom(vm *goja.Runtime, parent *cjsModule, spec str
 		)))
 	}
 
+	var exports goja.Value
 	switch resolved.Kind {
 	case modules.KindNative:
-		return m.loadNative(vm, resolved)
+		exports = m.loadNative(vm, resolved)
 	case modules.KindJSON:
-		return m.loadJSON(vm, resolved)
+		exports = m.loadJSON(vm, resolved)
 	case modules.KindJS:
-		return m.loadJS(vm, resolved)
+		exports = m.loadJS(vm, resolved)
 	default:
 		panic(vm.NewGoError(fmt.Errorf("%w: unknown module kind for %q", modules.ErrUnsupportedFormat, spec)))
 	}
+	m.resolvedIDs[key] = resolved.ID
+	return exports
 }
 
 func (m *moduleLoader) wrapResolveError(vm *goja.Runtime, spec string, err error) *goja.Object {
@@ -188,6 +216,10 @@ func (m *moduleLoader) loadJS(vm *goja.Runtime, resolved *modules.ResolvedModule
 
 	fnVal, err := vm.RunProgram(compiled)
 	if err != nil {
+		var intErr *goja.InterruptedError
+		if errors.As(err, &intErr) {
+			panic(intErr)
+		}
 		var ex *goja.Exception
 		if errors.As(err, &ex) {
 			panic(ex)
@@ -254,10 +286,12 @@ func (m *moduleLoader) loadJS(vm *goja.Runtime, resolved *modules.ResolvedModule
 		panic(vm.NewGoError(err))
 	}
 
+	// Read module.exports before marking succeeded so a throwing getter still evicts cache.
+	exports := modObj.Get("exports")
 	succeeded = true
 	entry.loaded = true
 	_ = modObj.Set("loaded", true)
-	return modObj.Get("exports")
+	return exports
 }
 
 func compileCJSModule(filename, source string) (*goja.Program, int, error) {

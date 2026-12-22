@@ -410,6 +410,17 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 				return ExecResult{}, ErrRuntimeClosed
 			}
 		}
+		if out.err != nil && ctx.Err() != nil && errors.Is(out.err, ctx.Err()) {
+			if !r.closed.Load() {
+				r.clearInterruptSync()
+			}
+			return ExecResult{}, &EvalError{
+				Kind:     ErrKindInterrupted,
+				Message:  ctx.Err().Error(),
+				Filename: filename,
+				Cause:    ctx.Err(),
+			}
+		}
 		if interrupted.Load() && !r.closed.Load() {
 			r.clearInterruptSync()
 		}
@@ -425,10 +436,12 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 	case <-ctx.Done():
 		close(stopWatch)
 		<-watchDone
-		// Prefer an already-completed result if doneCh raced with ctx.Done().
+		// Prefer an already-completed successful result if doneCh raced with ctx.Done().
 		select {
 		case out := <-doneCh:
-			return finalizeOutcome(out)
+			if out.err == nil {
+				return finalizeOutcome(out)
+			}
 		default:
 		}
 		if r.closed.Load() {

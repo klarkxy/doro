@@ -228,3 +228,27 @@ func TestResolve_ForbiddenPathsAndPackageExports(t *testing.T) {
 		t.Fatalf("Resolve(node:fs) err = %v, want ErrModuleNotFound", err)
 	}
 }
+
+func TestResolve_SelfReferentialAndCyclicSubdirMainNoStackOverflow(t *testing.T) {
+	reg := NewStaticRegistry(nil)
+	if err := reg.RegisterPackage("self-main", map[string]string{
+		"package.json":     `{"name":"self-main","main":"."}`,
+		"index.js":         `exports.root = true;`,
+		"sub/package.json": `{"main":"./"}`,
+		"sub/index.js":     `exports.sub = true;`,
+		"a/package.json":   `{"main":"../b"}`,
+		"b/package.json":   `{"main":"../a"}`,
+	}); err != nil {
+		t.Fatalf("RegisterPackage self-main: %v", err)
+	}
+
+	if m, err := Resolve(reg, "", "", "self-main"); err != nil || m.ID != "/node_modules/self-main/index.js" {
+		t.Fatalf("Resolve(self-main) = (%+v, %v)", m, err)
+	}
+	if m, err := Resolve(reg, "", "", "self-main/sub"); err != nil || m.ID != "/node_modules/self-main/sub/index.js" {
+		t.Fatalf("Resolve(self-main/sub) = (%+v, %v)", m, err)
+	}
+	if _, err := Resolve(reg, "", "", "self-main/a"); !errors.Is(err, ErrModuleNotFound) {
+		t.Fatalf("Resolve(self-main/a cyclic main) err = %v, want ErrModuleNotFound", err)
+	}
+}

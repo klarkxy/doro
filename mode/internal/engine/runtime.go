@@ -106,6 +106,7 @@ const slotBootstrapJS = `(function() {
   }
   function ensureVar(name) {
     if (slots[name]) {
+      slots[name].isConst = false;
       if (!Object.prototype.hasOwnProperty.call(globalThis, name)) {
         install(name, slots[name]);
       }

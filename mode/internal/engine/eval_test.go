@@ -623,3 +623,142 @@ func TestRuntime_ThrowingGetterOnReturnedObject(t *testing.T) {
 		t.Fatalf("runtime unhealthy after throwing getter tests: got %#v", got)
 	}
 }
+
+func TestRuntime_Issue3ComprehensiveEvalSemantics(t *testing.T) {
+	var hostCalls atomic.Int32
+	reg := modules.NewStaticRegistry(nil)
+	_ = reg.RegisterNative("probe", map[string]any{
+		"tick": func() int32 { return hostCalls.Add(1) },
+	})
+
+	r, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	defer r.Close()
+
+	ctx := context.Background()
+
+	// 1. Cross-turn self-reference const, async destructuring default, array hole, and failed async init preserving old binding.
+	mustEval(t, r, `const seq = 10`, nil)
+	mustEval(t, r, `const seq = seq + 5`, nil)
+	if got := mustEval(t, r, `seq`, nil).Value; got != int64(15) {
+		t.Fatalf("cross-turn self-ref const: got %#v, want 15", got)
+	}
+	mustEval(t, r, `const [first, , third = await Promise.resolve(30)] = [1, 2]`, nil)
+	if got := mustEval(t, r, `[first, third]`, nil).Value; !reflect.DeepEqual(got, []any{int64(1), int64(30)}) {
+		t.Fatalf("array hole + async destructuring default: got %#v", got)
+	}
+	if _, err := r.Eval(ctx, `const { first } = { first: await Promise.reject(new Error("async-init-fail")) }`, nil); err == nil {
+		t.Fatalf("expected error on rejected async destructuring init")
+	}
+	if got := mustEval(t, r, `first`, nil).Value; got != int64(1) {
+		t.Fatalf("old binding not preserved after async destructuring failure: got %#v", got)
+	}
+	// Atomic rollback when a later destructuring default throws: earlier binding in same pattern must NOT be updated.
+	if _, err := r.Eval(ctx, `const { first, third = (() => { throw new Error("default-boom") })() } = { first: 999 }`, nil); err == nil {
+		t.Fatalf("expected error from throwing destructuring default")
+	}
+	if got := mustEval(t, r, `[first, third]`, nil).Value; !reflect.DeepEqual(got, []any{int64(1), int64(30)}) {
+		t.Fatalf("destructuring partial default throw mutated earlier binding: got %#v", got)
+	}
+	// Async function hoisting within a turn + cross-turn redefinition.
+	if got := mustEval(t, r, "const av = await asyncHoist(21)\nasync function asyncHoist(n) { return await Promise.resolve(n * 2) }\nav", nil).Value; got != int64(42) {
+		t.Fatalf("async function hoisting failed: got %#v, want 42", got)
+	}
+
+	// 2. Cross-turn var overriding previous const (both uninitialized and nested block var), plus for/for-in/for-of/try var hoisting.
+	mustEval(t, r, `const prevConst = 42`, nil)
+	if got := mustEval(t, r, "if (true) { var prevConst = 99 }\nprevConst", nil).Value; got != int64(99) {
+		t.Fatalf("nested var overriding prior-turn const: got %#v, want 99", got)
+	}
+	mustEval(t, r, `const prevConst2 = 7`, nil)
+	if got := mustEval(t, r, "var prevConst2;\nprevConst2 = prevConst2 + 1;\nprevConst2", nil).Value; got != int64(8) {
+		t.Fatalf("uninitialized var overriding prior-turn const: got %#v, want 8", got)
+	}
+	mustEval(t, r, `
+		for (var loopI = 0; loopI < 3; loopI++) {}
+		for (var loopK in { a: 1, b: 2 }) {}
+		for (var loopV of [10, 20, 30]) {}
+		try { var tryVar = "ok-try" } catch (e) {}
+	`, nil)
+	if got := mustEval(t, r, `[loopI, loopK, loopV, tryVar]`, nil).Value; !reflect.DeepEqual(got, []any{int64(3), "b", int64(30), "ok-try"}) {
+		t.Fatalf("control-flow hoisted vars mismatch: got %#v", got)
+	}
+
+	// 3. Single-parse object literal rule: bare { a: 1, b: 2 } -> SyntaxError; { a: 1 } -> labeled block (HasResult=false); ({ a: 1 }) & return { a: 1 } -> object.
+	var ev *EvalError
+	if _, err := r.Eval(ctx, `{ a: 1, b: 2 }`, nil); !errors.As(err, &ev) || ev.Kind != ErrKindSyntax {
+		t.Fatalf("bare { a: 1, b: 2 } expected SyntaxError, got %v", err)
+	}
+	if res := mustEval(t, r, `{ a: 1 }`, nil); res.HasResult {
+		t.Fatalf("bare { a: 1 } should be a labeled block (HasResult=false), got %+v", res)
+	}
+	wantObj := map[string]any{"a": int64(1)}
+	if res := mustEval(t, r, `({ a: 1 })`, nil); !res.HasResult || !reflect.DeepEqual(res.Value, wantObj) {
+		t.Fatalf("parenthesized object literal: got %+v", res)
+	}
+	if res := mustEval(t, r, `return { a: 1 }`, nil); !res.HasResult || !reflect.DeepEqual(res.Value, wantObj) {
+		t.Fatalf("return object literal: got %+v", res)
+	}
+
+	// 4. Static early errors (illegal break/continue, await inside non-async nested function/arrow, same-turn const + nested var) -> SyntaxError with 0 side effects.
+	staticBadCases := []string{
+		`break;`,
+		`continue;`,
+		`function nonAsync() { await Promise.resolve(1) }`,
+		`const nonAsyncArrow = () => { await Promise.resolve(1) }`,
+		`const dup = 1; if (true) { var dup = 2 }`,
+	}
+	hostCalls.Store(0)
+	for _, code := range staticBadCases {
+		_, err := r.Eval(ctx, `require("probe").tick(); `+code, nil)
+		if !errors.As(err, &ev) || ev.Kind != ErrKindSyntax {
+			t.Fatalf("static early error %q: expected SyntaxError, got %v", code, err)
+		}
+		if hostCalls.Load() != 0 {
+			t.Fatalf("static early error %q executed host hook! calls=%d", code, hostCalls.Load())
+		}
+	}
+
+	// 5. Wrapper escape variants all rejected with SyntaxError and zero side effects.
+	escapeCases := []string{
+		`}); globalThis.escaped = 1; (async function(){`,
+		`}) + (globalThis.escaped = 2) + (async function(){`,
+		`}), (globalThis.escaped = 3), (async function(){`,
+		`}) && (async function(){`,
+		`return 1 })()`,
+	}
+	for _, code := range escapeCases {
+		_, err := r.Eval(ctx, code, nil)
+		if !errors.As(err, &ev) || ev.Kind != ErrKindSyntax {
+			t.Fatalf("escape case %q: expected SyntaxError, got %v", code, err)
+		}
+	}
+	if got := mustEval(t, r, `typeof globalThis.escaped`, nil).Value; got != "undefined" {
+		t.Fatalf("wrapper escape set globalThis.escaped=%v", got)
+	}
+
+	// 6. UTF-8 (Chinese + 4-byte emoji), CRLF, and trailing single-line comment compile and map lines cleanly.
+	resUTF8 := mustEval(t, r, "// 中文注释 🚀\r\nconst msg = \"你好世界🎉\"\r\nmsg // trailing comment", nil)
+	if !resUTF8.HasResult || resUTF8.Value != "你好世界🎉" {
+		t.Fatalf("UTF-8/CRLF/trailing-comment eval failed: %+v", resUTF8)
+	}
+	_, err = r.Eval(ctx, "// 第一行注释 🚀\r\nconst ok = 1\r\n  throw new Error('utf8-line3')", nil)
+	if !errors.As(err, &ev) || ev.Kind != ErrKindRuntime || ev.Line != 3 {
+		t.Fatalf("UTF-8/CRLF error line mapping: got %+v, want line 3", ev)
+	}
+
+	// 7. No emit helper in v0.1; console.log does not become return value.
+	r.ClearLogs()
+	resLog := mustEval(t, r, `console.log("only-log"); const flag = typeof emit;`, nil)
+	if resLog.HasResult {
+		t.Fatalf("declaration after console.log should have HasResult=false, got %+v", resLog)
+	}
+	if got := mustEval(t, r, `flag`, nil).Value; got != "undefined" {
+		t.Fatalf("emit should be undefined in v0.1, got %v", got)
+	}
+	if logs := r.Logs(); len(logs) != 1 || logs[0].Message != "only-log" {
+		t.Fatalf("console.log mismatch: %+v", logs)
+	}
+}

@@ -81,3 +81,35 @@ func TestMode_TwoTurnAndBoundary(t *testing.T) {
 		}
 	}
 }
+
+func TestMode_ErrorLineMappingAndSingleEvalSurface(t *testing.T) {
+	sess, err := mode.New(mode.Options{DefaultTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("mode.New: %v", err)
+	}
+	defer sess.Close()
+
+	ctx := context.Background()
+
+	// Bare object literal fails single-parse without retry; parenthesized works.
+	if _, err := sess.Submit(ctx, mode.Request{Code: `{ a: 1, b: 2 }`}); !errors.Is(err, mode.ErrSyntax) {
+		t.Fatalf("bare object literal: expected mode.ErrSyntax, got %v", err)
+	}
+	resObj, err := sess.Submit(ctx, mode.Request{Code: `({ a: 1, b: 2 })`})
+	if err != nil || !resObj.HasResult || !reflect.DeepEqual(resObj.Value, map[string]any{"a": int64(1), "b": int64(2)}) {
+		t.Fatalf("parenthesized object literal: res=%+v err=%v", resObj, err)
+	}
+
+	// Cross-turn stack trace line numbers map back to user source through public mode.* Error.
+	if _, err := sess.Submit(ctx, mode.Request{Code: "function failHere() {\n  throw new Error('mapped')\n}"}); err != nil {
+		t.Fatalf("define failHere: %v", err)
+	}
+	_, err = sess.Submit(ctx, mode.Request{Code: "const pad = 1\nfailHere()"})
+	var me *mode.Error
+	if !errors.Is(err, mode.ErrRuntime) || !errors.As(err, &me) {
+		t.Fatalf("expected mode.Error(ErrRuntime), got %v", err)
+	}
+	if len(me.Stack) < 2 || me.Stack[0].Line != 2 || me.Stack[1].Line != 2 {
+		t.Fatalf("mode.Error cross-turn stack lines mismatch: %+v", me.Stack)
+	}
+}

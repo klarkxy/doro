@@ -395,6 +395,65 @@ func TestSession_TimeoutPreventsConcurrentSubmitOnDoomedSession(t *testing.T) {
 	}
 }
 
+func TestSession_PerTurnInputsAliceBobAndConsoleSeparation(t *testing.T) {
+	sess, err := session.New(session.Options{DefaultTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("session.New: %v", err)
+	}
+	defer sess.Close()
+
+	ctx := context.Background()
+
+	// Turn 1 passes Alice and schedules a delayed callback reading inputs.name; also emits a foreground log.
+	r1, err := sess.Submit(ctx, session.Request{
+		Code:   `console.log("turn1-fg:" + inputs.name); setTimeout(() => { console.log("delayed:" + inputs.name) }, 35); "r1-val"`,
+		Inputs: map[string]any{"name": "Alice"},
+	})
+	if err != nil {
+		t.Fatalf("turn 1: %v", err)
+	}
+	if r1.Status != session.StatusCompleted || !r1.HasResult || r1.Value != "r1-val" {
+		t.Fatalf("turn 1 result mismatch: %+v", r1)
+	}
+	if len(r1.Logs) != 1 || r1.Logs[0].Message != "turn1-fg:Alice" {
+		t.Fatalf("turn 1 logs mismatch: %+v", r1.Logs)
+	}
+
+	// Turn 2 immediately passes Bob and logs inputs.name.
+	r2, err := sess.Submit(ctx, session.Request{
+		Code:   `console.log("turn2-fg:" + inputs.name);`,
+		Inputs: map[string]any{"name": "Bob"},
+	})
+	if err != nil {
+		t.Fatalf("turn 2: %v", err)
+	}
+	// Trailing console.log() returns undefined (HasResult: true, IsUndefined: true), while logs stay separated.
+	if len(r2.Logs) != 1 || r2.Logs[0].Message != "turn2-fg:Bob" {
+		t.Fatalf("turn 2 logs mismatch: %+v", r2.Logs)
+	}
+
+	// Wait for Turn 1's delayed callback to fire while idle, then read BackgroundLogs on Turn 3.
+	time.Sleep(80 * time.Millisecond)
+	r3, err := sess.Submit(ctx, session.Request{
+		Code: `Object.keys(inputs).length`,
+	})
+	if err != nil {
+		t.Fatalf("turn 3: %v", err)
+	}
+	if !r3.HasResult || r3.Value != int64(0) {
+		t.Fatalf("omitted inputs should default to {}: got %+v", r3)
+	}
+	sawAlice := false
+	for _, entry := range r3.BackgroundLogs {
+		if entry.Message == "delayed:Alice" {
+			sawAlice = true
+		}
+	}
+	if !sawAlice {
+		t.Fatalf("expected delayed:Alice in BackgroundLogs, got %+v", r3.BackgroundLogs)
+	}
+}
+
 func TestSession_ControlledModulesAndNoGojaExposure(t *testing.T) {
 	reg := modules.NewStaticRegistry(nil)
 	if err := reg.RegisterNative("tests", map[string]any{

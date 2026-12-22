@@ -30,6 +30,7 @@ type RuntimeOptions struct {
 	Modules modules.Registry
 
 	// OnConsole receives console.log/info/warn/error/debug entries.
+	// When set, Runtime does not retain entries in its internal Logs() buffer.
 	OnConsole func(entry ConsoleEntry)
 
 	// OnTimerError receives uncaught errors thrown inside setTimeout/setInterval/setImmediate.
@@ -138,13 +139,14 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 
 	initErr := make(chan error, 1)
 	ok := r.loop.RunOnLoop(func(vm *goja.Runtime) {
-		installConsole(vm, func(entry ConsoleEntry) {
+		installConsole(vm, r.loop.IsBackgroundExecution, func(entry ConsoleEntry) {
+			if r.onConsole != nil {
+				r.onConsole(entry)
+				return
+			}
 			r.logMu.Lock()
 			r.logs = append(r.logs, entry)
 			r.logMu.Unlock()
-			if r.onConsole != nil {
-				r.onConsole(entry)
-			}
 		})
 
 		installControlledRequire(vm, opts.Modules)
@@ -160,13 +162,9 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 				return
 			}
 			reason := p.Result()
-			reasonStr := "undefined"
-			if reason != nil {
-				reasonStr = reason.String()
-			}
 			r.rejectionTracker[p] = PromiseRejectionEvent{
 				Handled: false,
-				Reason:  reasonStr,
+				Reason:  safeValueString(reason),
 				Err:     r.mapRejectedReason("<promise>", reason),
 			}
 		})
@@ -241,7 +239,7 @@ func (r *Runtime) Loop() *EventLoop {
 	return r.loop
 }
 
-// Logs returns a snapshot of all captured console entries.
+// Logs returns a snapshot of all captured console entries (when OnConsole is nil).
 func (r *Runtime) Logs() []ConsoleEntry {
 	r.logMu.Lock()
 	defer r.logMu.Unlock()
@@ -284,11 +282,20 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 		}
 	}
 
+	r.loop.SetActiveScope(seq)
+	defer r.loop.SetActiveScope(0)
+
 	type outcome struct {
 		res ExecResult
 		err error
 	}
 	doneCh := make(chan outcome, 1)
+	sendOutcome := func(out outcome) {
+		select {
+		case doneCh <- out:
+		default:
+		}
+	}
 
 	stopWatch := make(chan struct{})
 	watchDone := make(chan struct{})
@@ -310,16 +317,16 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 
 		fnVal, err := vm.RunProgram(compiled.Program)
 		if err != nil {
-			doneCh <- outcome{err: r.mapRuntimeError(filename, err)}
+			sendOutcome(outcome{err: r.mapRuntimeError(filename, err)})
 			return
 		}
 		fn, ok := goja.AssertFunction(fnVal)
 		if !ok {
-			doneCh <- outcome{err: &EvalError{
+			sendOutcome(outcome{err: &EvalError{
 				Kind:     ErrKindRuntime,
 				Message:  "rewritten program did not evaluate to function",
 				Filename: filename,
-			}}
+			}})
 			return
 		}
 
@@ -332,36 +339,37 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 
 		retVal, err := fn(goja.Undefined(), jsInputs, r.defFn, r.varFn, r.noResSym)
 		if err != nil {
-			doneCh <- outcome{err: r.mapRuntimeError(filename, err)}
+			sendOutcome(outcome{err: r.mapRuntimeError(filename, err)})
 			return
 		}
 
+		if retVal == nil || goja.IsUndefined(retVal) || goja.IsNull(retVal) {
+			sendOutcome(outcome{res: r.buildResult(retVal)})
+			return
+		}
 		pObj := retVal.ToObject(vm)
-		thenFn, ok := goja.AssertFunction(pObj.Get("then"))
+		thenVal, ok := safeGetProp(pObj, "then")
 		if !ok {
-			doneCh <- outcome{res: r.buildResult(retVal)}
+			sendOutcome(outcome{res: r.buildResult(retVal)})
+			return
+		}
+		thenFn, ok := goja.AssertFunction(thenVal)
+		if !ok {
+			sendOutcome(outcome{res: r.buildResult(retVal)})
 			return
 		}
 
 		onFulfilled := vm.ToValue(func(call goja.FunctionCall) goja.Value {
-			v := call.Argument(0)
-			select {
-			case doneCh <- outcome{res: r.buildResult(v)}:
-			default:
-			}
+			sendOutcome(outcome{res: r.buildResult(call.Argument(0))})
 			return goja.Undefined()
 		})
 		onRejected := vm.ToValue(func(call goja.FunctionCall) goja.Value {
-			reason := call.Argument(0)
-			select {
-			case doneCh <- outcome{err: r.mapRejectedReason(filename, reason)}:
-			default:
-			}
+			sendOutcome(outcome{err: r.mapRejectedReason(filename, call.Argument(0))})
 			return goja.Undefined()
 		})
 
 		if _, err := thenFn(pObj, onFulfilled, onRejected); err != nil {
-			doneCh <- outcome{err: r.mapRuntimeError(filename, err)}
+			sendOutcome(outcome{err: r.mapRuntimeError(filename, err)})
 		}
 	})
 
@@ -371,10 +379,7 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 		return ExecResult{}, ErrRuntimeClosed
 	}
 
-	select {
-	case out := <-doneCh:
-		close(stopWatch)
-		<-watchDone
+	finalizeOutcome := func(out outcome) (ExecResult, error) {
 		if r.closed.Load() {
 			var ev *EvalError
 			if errors.As(out.err, &ev) && ev.Kind == ErrKindInterrupted {
@@ -385,10 +390,23 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 			r.clearInterruptSync()
 		}
 		return out.res, out.err
+	}
+
+	select {
+	case out := <-doneCh:
+		close(stopWatch)
+		<-watchDone
+		return finalizeOutcome(out)
 
 	case <-ctx.Done():
 		close(stopWatch)
 		<-watchDone
+		// Prefer an already-completed result if doneCh raced with ctx.Done().
+		select {
+		case out := <-doneCh:
+			return finalizeOutcome(out)
+		default:
+		}
 		if r.closed.Load() {
 			return ExecResult{}, ErrRuntimeClosed
 		}
@@ -472,7 +490,7 @@ func (r *Runtime) exceptionToEvalError(defaultFile string, ex *goja.Exception) *
 	frames := r.mapStackFrames(ex.Stack())
 	ev := &EvalError{
 		Kind:     ErrKindRuntime,
-		Message:  ex.Value().String(),
+		Message:  safeValueString(ex.Value()),
 		Filename: defaultFile,
 		Stack:    frames,
 		Cause:    ex,
@@ -489,23 +507,20 @@ func (r *Runtime) exceptionToEvalError(defaultFile string, ex *goja.Exception) *
 }
 
 func (r *Runtime) mapRejectedReason(defaultFile string, reason goja.Value) *EvalError {
-	msg := "undefined"
-	if reason != nil {
-		msg = reason.String()
-	}
 	ev := &EvalError{
 		Kind:     ErrKindRuntime,
-		Message:  msg,
+		Message:  safeValueString(reason),
 		Filename: defaultFile,
 	}
 
 	if obj, ok := reason.(*goja.Object); ok {
-		if ex, ok := obj.Export().(*goja.Exception); ok {
-			return r.exceptionToEvalError(defaultFile, ex)
+		if exported, ok := safeExport(obj); ok {
+			if ex, ok := exported.(*goja.Exception); ok {
+				return r.exceptionToEvalError(defaultFile, ex)
+			}
 		}
-		stackVal := obj.Get("stack")
-		if stackVal != nil && !goja.IsUndefined(stackVal) && !goja.IsNull(stackVal) {
-			frames := r.parseJSStackString(stackVal.String())
+		if stackVal, ok := safeGetProp(obj, "stack"); ok && stackVal != nil && !goja.IsUndefined(stackVal) && !goja.IsNull(stackVal) {
+			frames := r.parseJSStackString(safeValueString(stackVal))
 			ev.Stack = frames
 			for _, f := range frames {
 				if f.Line > 0 {

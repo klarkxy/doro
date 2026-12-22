@@ -432,3 +432,139 @@ func TestRuntime_InterruptAndCloseWhileAwaiting(t *testing.T) {
 		t.Fatalf("Eval hung after Runtime.Close()")
 	}
 }
+
+func TestRuntime_OverriddenThenNoDeadlock(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	defer r.Close()
+
+	// Override Promise.prototype.then so it invokes onFulfilled synchronously and then throws.
+	// Previously, a blocking send on doneCh after thenFn error would deadlock the loop goroutine.
+	mustEval(t, r, `
+		const origThen = Promise.prototype.then;
+		Promise.prototype.then = function(onFulfilled, onRejected) {
+			onFulfilled(777);
+			throw new Error("then-boom-after-fulfill");
+		};
+	`, nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	res, err := r.Eval(ctx, `1 + 1`, nil)
+	if err != nil {
+		t.Fatalf("Eval with overridden then failed: %v", err)
+	}
+	if !res.HasResult || res.Value != int64(777) {
+		t.Fatalf("unexpected result from overridden then: %+v", res)
+	}
+
+	// Restore Promise.prototype.then and verify runtime + Close() remain clean.
+	mustEval(t, r, `Promise.prototype.then = origThen;`, nil)
+	if got := mustEval(t, r, `40 + 2`, nil).Value; got != int64(42) {
+		t.Fatalf("post-override eval = %#v, want 42", got)
+	}
+}
+
+func TestRuntime_NullProtoAndThrowingToStringSafety(t *testing.T) {
+	timerErrCh := make(chan *EvalError, 2)
+	unhandledCh := make(chan PromiseRejectionEvent, 2)
+
+	r, err := NewRuntime(RuntimeOptions{
+		OnTimerError: func(err *EvalError) {
+			timerErrCh <- err
+		},
+		OnUnhandledRejection: func(evt PromiseRejectionEvent) {
+			unhandledCh <- evt
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	defer r.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	// 1. throw Object.create(null) in a turn
+	_, err = r.Eval(ctx, `throw Object.create(null)`, nil)
+	var ev *EvalError
+	if !errors.As(err, &ev) || ev.Kind != ErrKindRuntime {
+		t.Fatalf("throw Object.create(null): expected RuntimeError, got %v", err)
+	}
+
+	// 2. throw object with throwing toString() and throwing stack getter
+	_, err = r.Eval(ctx, `throw { toString() { throw new Error("bad-toString") }, get stack() { throw new Error("bad-stack") } }`, nil)
+	if !errors.As(err, &ev) || ev.Kind != ErrKindRuntime {
+		t.Fatalf("throw hostile object: expected RuntimeError, got %v", err)
+	}
+
+	// 3. setTimeout throwing Object.create(null) must invoke OnTimerError without crashing loop
+	mustEval(t, r, `setTimeout(() => { throw Object.create(null) }, 5);`, nil)
+	select {
+	case terr := <-timerErrCh:
+		if terr == nil || terr.Kind != ErrKindRuntime {
+			t.Fatalf("unexpected timer error: %+v", terr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for null-proto timer error")
+	}
+
+	// 4. Detached Promise.reject(Object.create(null)) must invoke OnUnhandledRejection without crashing loop
+	mustEval(t, r, `Promise.reject(Object.create(null)); 42`, nil)
+	select {
+	case uevt := <-unhandledCh:
+		if uevt.Reason == "" {
+			t.Fatalf("expected non-empty fallback reason for null-proto rejection: %+v", uevt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for null-proto unhandled rejection")
+	}
+
+	// Loop must still be completely healthy.
+	if got := mustEval(t, r, `100 + 23`, nil).Value; got != int64(123) {
+		t.Fatalf("runtime broken after null-proto throws: got %#v", got)
+	}
+}
+
+func TestRuntime_DirectiveProloguePreserved(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	defer r.Close()
+
+	// "use strict" before hoisted function + var must keep strict mode active (this === undefined).
+	res := mustEval(t, r, "\"use strict\"\nvar x = 1\nfunction f() { return this }\nf()", nil)
+	if !res.HasResult || !res.IsUndef {
+		t.Fatalf("strict mode directive prologue lost: got %+v, want (HasResult:true, IsUndef:true)", res)
+	}
+
+	// A lone string literal expression still auto-returns its value.
+	resStr := mustEval(t, r, `"hello"`, nil)
+	if !resStr.HasResult || resStr.Value != "hello" {
+		t.Fatalf("lone string literal: got %+v, want hello", resStr)
+	}
+}
+
+func TestRuntime_OnConsoleSkipsInternalBuffer(t *testing.T) {
+	var seen []ConsoleEntry
+	r, err := NewRuntime(RuntimeOptions{
+		OnConsole: func(entry ConsoleEntry) {
+			seen = append(seen, entry)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	defer r.Close()
+
+	mustEval(t, r, `console.log("streamed")`, nil)
+	if len(seen) != 1 || seen[0].Message != "streamed" {
+		t.Fatalf("OnConsole did not receive entry: %+v", seen)
+	}
+	if len(r.Logs()) != 0 {
+		t.Fatalf("expected internal Runtime.logs buffer to remain empty when OnConsole is set, got %+v", r.Logs())
+	}
+}

@@ -164,7 +164,7 @@ func New(opts Options) (*Session, error) {
 	rt, err := engine.NewRuntime(engine.RuntimeOptions{
 		Modules: opts.Modules,
 		OnConsole: func(entry engine.ConsoleEntry) {
-			s.appendConsole(LogEntry{Level: entry.Level, Message: entry.Message})
+			s.appendConsole(LogEntry{Level: entry.Level, Message: entry.Message}, entry.Background)
 		},
 		OnTimerError: func(evalErr *engine.EvalError) {
 			if evalErr == nil {
@@ -193,9 +193,9 @@ func New(opts Options) (*Session, error) {
 	return s, nil
 }
 
-func (s *Session) appendConsole(entry LogEntry) {
+func (s *Session) appendConsole(entry LogEntry, background bool) {
 	s.mu.Lock()
-	if s.busy {
+	if s.busy && !background {
 		s.turnLogs = append(s.turnLogs, entry)
 	} else {
 		s.bgLogs = append(s.bgLogs, entry)
@@ -289,9 +289,8 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 	}
 
 	execRes, err := s.rt.Eval(execCtx, req.Code, req.Inputs)
-	turnLogs := finishTurn()
-
 	if err == nil {
+		turnLogs := finishTurn()
 		return Result{
 			Status:         StatusCompleted,
 			HasResult:      execRes.HasResult,
@@ -304,11 +303,12 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 		}, nil
 	}
 
-	return s.mapSubmitError(execCtx, err, turnLogs, bgLogs)
+	return s.mapSubmitError(execCtx, err, bgLogs, finishTurn)
 }
 
-func (s *Session) mapSubmitError(execCtx context.Context, err error, turnLogs, bgLogs []LogEntry) (Result, error) {
+func (s *Session) mapSubmitError(execCtx context.Context, err error, bgLogs []LogEntry, finishTurn func() []LogEntry) (Result, error) {
 	if errors.Is(err, engine.ErrRuntimeClosed) || s.Closed() {
+		turnLogs := finishTurn()
 		se := &Error{
 			Status:        StatusClosed,
 			Message:       "session is closed",
@@ -328,6 +328,7 @@ func (s *Session) mapSubmitError(execCtx context.Context, err error, turnLogs, b
 	if errors.As(err, &ev) {
 		switch ev.Kind {
 		case engine.ErrKindSyntax:
+			turnLogs := finishTurn()
 			se := &Error{
 				Status:   StatusSyntaxError,
 				Message:  ev.Message,
@@ -345,7 +346,9 @@ func (s *Session) mapSubmitError(execCtx context.Context, err error, turnLogs, b
 
 		case engine.ErrKindInterrupted:
 			// Timeout or cancellation destroys the entire session per v0.1 contract.
+			// Close while s.busy is still held so no concurrent Submit can slip into a doomed session.
 			_ = s.Close()
+			turnLogs := finishTurn()
 			status := StatusCanceled
 			msg := ev.Message
 			cause := ev.Cause
@@ -374,6 +377,7 @@ func (s *Session) mapSubmitError(execCtx context.Context, err error, turnLogs, b
 			}, se
 
 		default:
+			turnLogs := finishTurn()
 			se := &Error{
 				Status:   StatusRuntimeError,
 				Message:  ev.Message,
@@ -392,6 +396,7 @@ func (s *Session) mapSubmitError(execCtx context.Context, err error, turnLogs, b
 		}
 	}
 
+	turnLogs := finishTurn()
 	se := &Error{
 		Status:  StatusRuntimeError,
 		Message: err.Error(),

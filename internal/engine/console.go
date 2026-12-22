@@ -9,11 +9,12 @@ import (
 
 // ConsoleEntry represents a single captured console output record.
 type ConsoleEntry struct {
-	Level   string
-	Message string
+	Level      string
+	Message    string
+	Background bool
 }
 
-func installConsole(vm *goja.Runtime, sink func(ConsoleEntry)) {
+func installConsole(vm *goja.Runtime, isBackground func() bool, sink func(ConsoleEntry)) {
 	consoleObj := vm.NewObject()
 	emit := func(level string) func(goja.FunctionCall) goja.Value {
 		return func(call goja.FunctionCall) goja.Value {
@@ -22,9 +23,14 @@ func installConsole(vm *goja.Runtime, sink func(ConsoleEntry)) {
 				parts[i] = formatConsoleArg(vm, arg)
 			}
 			if sink != nil {
+				bg := false
+				if isBackground != nil {
+					bg = isBackground()
+				}
 				sink(ConsoleEntry{
-					Level:   level,
-					Message: strings.Join(parts, " "),
+					Level:      level,
+					Message:    strings.Join(parts, " "),
+					Background: bg,
 				})
 			}
 			return goja.Undefined()
@@ -49,20 +55,14 @@ func formatConsoleArg(vm *goja.Runtime, v goja.Value) string {
 	if obj, ok := v.(*goja.Object); ok {
 		switch obj.ClassName() {
 		case "Error", "Function", "RegExp", "Date", "Symbol":
-			if s, err := safeToString(obj); err == nil {
-				return s
-			}
-			return "[" + obj.ClassName() + "]"
+			return safeValueString(obj)
 		}
 		if s, ok := tryJSONStringify(vm, obj); ok {
 			return s
 		}
-		if s, err := safeToString(obj); err == nil {
-			return s
-		}
-		return "[Object]"
+		return safeValueString(obj)
 	}
-	return v.String()
+	return safeValueString(v)
 }
 
 func tryJSONStringify(vm *goja.Runtime, v goja.Value) (string, bool) {
@@ -79,7 +79,7 @@ func tryJSONStringify(vm *goja.Runtime, v goja.Value) (string, bool) {
 	if err != nil || res == nil || goja.IsUndefined(res) {
 		return "", false
 	}
-	return res.String(), true
+	return safeValueString(res), true
 }
 
 func safeToString(v goja.Value) (out string, err error) {
@@ -89,4 +89,52 @@ func safeToString(v goja.Value) (out string, err error) {
 		}
 	}()
 	return v.String(), nil
+}
+
+// safeValueString converts a goja.Value to string without panicking on
+// null-prototype objects (Object.create(null)) or throwing toString() methods.
+func safeValueString(v goja.Value) string {
+	if v == nil || goja.IsUndefined(v) {
+		return "undefined"
+	}
+	if goja.IsNull(v) {
+		return "null"
+	}
+	if s, err := safeToString(v); err == nil {
+		return s
+	}
+	if obj, ok := v.(*goja.Object); ok {
+		if cls := obj.ClassName(); cls != "" {
+			return "[object " + cls + "]"
+		}
+	}
+	return "[unprintable value]"
+}
+
+// safeGetProp reads a property from a goja.Object without panicking if a getter throws.
+func safeGetProp(obj *goja.Object, name string) (val goja.Value, ok bool) {
+	if obj == nil {
+		return nil, false
+	}
+	defer func() {
+		if recover() != nil {
+			val = nil
+			ok = false
+		}
+	}()
+	return obj.Get(name), true
+}
+
+// safeExport exports a goja.Object without panicking on exotic objects or throwing getters.
+func safeExport(obj *goja.Object) (val any, ok bool) {
+	if obj == nil {
+		return nil, false
+	}
+	defer func() {
+		if recover() != nil {
+			val = nil
+			ok = false
+		}
+	}()
+	return obj.Export(), true
 }

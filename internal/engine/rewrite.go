@@ -118,10 +118,28 @@ func rewriteTopLevel(fnLit *ast.FunctionLiteral) {
 		}
 	}
 
+	// Preserve any leading directive prologue (e.g. "use strict") before hoisted
+	// statements so strict mode applies to the entire turn body and hoisted functions.
+	// A lone trailing string literal (i == lastMeaningful) is still auto-returned.
+	var directives []ast.Statement
+	startIdx := 0
+	for startIdx < len(body) && startIdx < lastMeaningful {
+		exprStmt, ok := body[startIdx].(*ast.ExpressionStatement)
+		if !ok {
+			break
+		}
+		if _, isStr := exprStmt.Expression.(*ast.StringLiteral); !isStr {
+			break
+		}
+		directives = append(directives, exprStmt)
+		startIdx++
+	}
+
 	var hoistedFuncs []ast.Statement
 	var rewrittenBody []ast.Statement
 
-	for i, stmt := range body {
+	for i := startIdx; i < len(body); i++ {
+		stmt := body[i]
 		// Handle bare top-level return (and bare returns inside top-level control-flow blocks).
 		rewriteBareReturns(stmt)
 
@@ -176,11 +194,13 @@ func rewriteTopLevel(fnLit *ast.FunctionLiteral) {
 	}
 
 	// Assemble final statement list:
+	// 0. Leading directive prologue (e.g. "use strict")
 	// 1. __jsmode_var("name") for every hoisted var
 	// 2. __jsmode_def("fn", function fn(){...}, false) for hoisted functions
 	// 3. rewritten body statements
 	// 4. return __jsmode_no_result (sentinel when falling off the end)
 	var finalList []ast.Statement
+	finalList = append(finalList, directives...)
 	anchor := fnLit.Body.LeftBrace
 	for _, name := range varNames {
 		finalList = append(finalList, makeVarCallStmt(anchor, name))

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dop251/goja"
@@ -48,14 +49,15 @@ type EventLoopConfig struct {
 }
 
 type timerEntry struct {
-	id        int64
-	interval  bool
-	immediate bool
-	delay     time.Duration
-	fn        goja.Callable
-	args      []goja.Value
-	timer     *time.Timer
-	canceled  bool
+	id         int64
+	ownerScope int64
+	interval   bool
+	immediate  bool
+	delay      time.Duration
+	fn         goja.Callable
+	args       []goja.Value
+	timer      *time.Timer
+	canceled   bool
 }
 
 // EventLoop owns a single goja.Runtime and runs all JS execution and timer
@@ -69,6 +71,12 @@ type EventLoop struct {
 	jobs        []func(*goja.Runtime)
 	timers      map[int64]*timerEntry
 	nextTimerID int64
+
+	// activeScope holds the ID of the currently active foreground turn (0 when idle).
+	// inTimer and execScope are accessed exclusively on the single loop goroutine.
+	activeScope atomic.Int64
+	inTimer     bool
+	execScope   int64
 
 	wakeupCh chan struct{}
 	doneCh   chan struct{}
@@ -112,19 +120,41 @@ func NewEventLoop(cfg EventLoopConfig) *EventLoop {
 		if p != nil {
 			reason = p.Result()
 		}
-		reasonStr := "undefined"
-		if reason != nil {
-			reasonStr = reason.String()
-		}
 		l.onPromiseRejection(PromiseRejectionEvent{
 			Handled: op == goja.PromiseRejectionHandle,
-			Reason:  reasonStr,
+			Reason:  safeValueString(reason),
 			Err:     l.mapRejection(reason),
 		})
 	})
 
 	go l.run()
 	return l
+}
+
+// SetActiveScope updates the active foreground turn scope (0 when no turn is running).
+func (l *EventLoop) SetActiveScope(scope int64) {
+	l.activeScope.Store(scope)
+}
+
+// IsBackgroundExecution reports whether code currently executing on the loop
+// goroutine belongs to a background context (either no foreground turn is active,
+// or a timer callback from a prior turn is firing). Must be called on the loop goroutine.
+func (l *EventLoop) IsBackgroundExecution() bool {
+	active := l.activeScope.Load()
+	if active == 0 {
+		return true
+	}
+	if l.inTimer && l.execScope != active {
+		return true
+	}
+	return false
+}
+
+func (l *EventLoop) currentOwnerScope() int64 {
+	if l.inTimer {
+		return l.execScope
+	}
+	return l.activeScope.Load()
 }
 
 func (l *EventLoop) installGlobals() {
@@ -274,6 +304,7 @@ func (l *EventLoop) scheduleTimer(call goja.FunctionCall, interval bool) goja.Va
 		args = make([]goja.Value, len(call.Arguments)-2)
 		copy(args, call.Arguments[2:])
 	}
+	ownerScope := l.currentOwnerScope()
 
 	l.mu.Lock()
 	l.nextTimerID++
@@ -283,11 +314,12 @@ func (l *EventLoop) scheduleTimer(call goja.FunctionCall, interval bool) goja.Va
 		return l.vm.ToValue(id)
 	}
 	entry := &timerEntry{
-		id:       id,
-		interval: interval,
-		delay:    delay,
-		fn:       cb,
-		args:     args,
+		id:         id,
+		ownerScope: ownerScope,
+		interval:   interval,
+		delay:      delay,
+		fn:         cb,
+		args:       args,
 	}
 	l.timers[id] = entry
 	entry.timer = time.AfterFunc(delay, func() {
@@ -309,6 +341,7 @@ func (l *EventLoop) jsSetImmediate(call goja.FunctionCall) goja.Value {
 		args = make([]goja.Value, len(call.Arguments)-1)
 		copy(args, call.Arguments[1:])
 	}
+	ownerScope := l.currentOwnerScope()
 
 	l.mu.Lock()
 	l.nextTimerID++
@@ -318,10 +351,11 @@ func (l *EventLoop) jsSetImmediate(call goja.FunctionCall) goja.Value {
 		return l.vm.ToValue(id)
 	}
 	entry := &timerEntry{
-		id:        id,
-		immediate: true,
-		fn:        cb,
-		args:      args,
+		id:         id,
+		ownerScope: ownerScope,
+		immediate:  true,
+		fn:         cb,
+		args:       args,
 	}
 	l.timers[id] = entry
 	l.jobs = append(l.jobs, func(*goja.Runtime) {
@@ -374,7 +408,13 @@ func (l *EventLoop) execTimer(id int64, entry *timerEntry) {
 	}
 	l.mu.Unlock()
 
-	if _, err := entry.fn(goja.Undefined(), entry.args...); err != nil {
+	l.inTimer = true
+	l.execScope = entry.ownerScope
+	_, err := entry.fn(goja.Undefined(), entry.args...)
+	l.inTimer = false
+	l.execScope = 0
+
+	if err != nil {
 		if l.IsClosing() {
 			return
 		}
@@ -410,7 +450,13 @@ func (l *EventLoop) execImmediate(id int64, entry *timerEntry) {
 	delete(l.timers, id)
 	l.mu.Unlock()
 
-	if _, err := entry.fn(goja.Undefined(), entry.args...); err != nil {
+	l.inTimer = true
+	l.execScope = entry.ownerScope
+	_, err := entry.fn(goja.Undefined(), entry.args...)
+	l.inTimer = false
+	l.execScope = 0
+
+	if err != nil {
 		if l.IsClosing() {
 			return
 		}
@@ -459,12 +505,8 @@ func defaultMapLoopError(err error) *EvalError {
 }
 
 func defaultMapLoopRejection(reason goja.Value) *EvalError {
-	msg := "undefined"
-	if reason != nil {
-		msg = reason.String()
-	}
 	return &EvalError{
 		Kind:    ErrKindRuntime,
-		Message: msg,
+		Message: safeValueString(reason),
 	}
 }

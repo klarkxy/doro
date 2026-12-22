@@ -277,6 +277,124 @@ func TestSession_LogsAndBackgroundLogs(t *testing.T) {
 	}
 }
 
+func TestSession_PriorTurnTimerDoesNotPolluteNextTurnLogs(t *testing.T) {
+	sess, err := session.New(session.Options{})
+	if err != nil {
+		t.Fatalf("session.New: %v", err)
+	}
+	defer sess.Close()
+
+	// Turn 1 schedules a timer that will fire while Turn 2 is awaiting.
+	if _, err := sess.Submit(context.Background(), session.Request{
+		Code: `setTimeout(() => { console.log("from-turn-1") }, 25); "t1"`,
+	}); err != nil {
+		t.Fatalf("turn 1: %v", err)
+	}
+
+	// Turn 2 awaits longer than Turn 1's timer and logs its own awaited timer message.
+	r2, err := sess.Submit(context.Background(), session.Request{
+		Code: `await new Promise(r => setTimeout(() => { console.log("from-turn-2"); r() }, 60)); "t2"`,
+	})
+	if err != nil {
+		t.Fatalf("turn 2: %v", err)
+	}
+	for _, entry := range r2.Logs {
+		if strings.Contains(entry.Message, "from-turn-1") {
+			t.Fatalf("prior-turn timer polluted turn 2 Logs: %+v", r2.Logs)
+		}
+	}
+	if len(r2.Logs) != 1 || r2.Logs[0].Message != "from-turn-2" {
+		t.Fatalf("turn 2 Logs = %+v, want [from-turn-2]", r2.Logs)
+	}
+
+	// Turn 3 receives Turn 1's background timer log in BackgroundLogs.
+	r3, err := sess.Submit(context.Background(), session.Request{Code: `"t3"`})
+	if err != nil {
+		t.Fatalf("turn 3: %v", err)
+	}
+	found := false
+	for _, entry := range r3.BackgroundLogs {
+		if entry.Message == "from-turn-1" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected from-turn-1 in turn 3 BackgroundLogs, got %+v", r3.BackgroundLogs)
+	}
+}
+
+func TestSession_TimeoutPreventsConcurrentSubmitOnDoomedSession(t *testing.T) {
+	started := make(chan struct{})
+	reg := modules.NewStaticRegistry(nil)
+	_ = reg.RegisterNative("gate", map[string]any{
+		"enter": func() {
+			select {
+			case <-started:
+			default:
+				close(started)
+			}
+		},
+	})
+
+	sess, err := session.New(session.Options{Modules: reg})
+	if err != nil {
+		t.Fatalf("session.New: %v", err)
+	}
+	defer sess.Close()
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	var unexpectedErr error
+	var errMu sync.Mutex
+
+	// Start a turn that will time out and destroy the session.
+	timeoutDone := make(chan error, 1)
+	go func() {
+		_, sErr := sess.Submit(context.Background(), session.Request{
+			Code:    `require("gate").enter(); while (true) {}`,
+			Timeout: 50 * time.Millisecond,
+		})
+		timeoutDone <- sErr
+	}()
+
+	<-started
+
+	// Concurrently hammer Submit across the timeout transition; every call must see ErrBusy or ErrClosed, never succeed.
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					res, sErr := sess.Submit(context.Background(), session.Request{Code: "1 + 1"})
+					if sErr == nil || (!errors.Is(sErr, session.ErrBusy) && !errors.Is(sErr, session.ErrClosed)) {
+						errMu.Lock()
+						if unexpectedErr == nil {
+							unexpectedErr = errors.New("concurrent submit slipped into doomed session: status=" + string(res.Status))
+						}
+						errMu.Unlock()
+						return
+					}
+				}
+			}
+		}()
+	}
+
+	sErr := <-timeoutDone
+	close(stop)
+	wg.Wait()
+
+	if !errors.Is(sErr, session.ErrTimeout) {
+		t.Fatalf("expected ErrTimeout, got %v", sErr)
+	}
+	if unexpectedErr != nil {
+		t.Fatal(unexpectedErr)
+	}
+}
+
 func TestSession_ControlledModulesAndNoGojaExposure(t *testing.T) {
 	reg := modules.NewStaticRegistry(nil)
 	if err := reg.RegisterNative("tests", map[string]any{

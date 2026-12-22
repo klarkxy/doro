@@ -252,3 +252,185 @@ func TestResolve_SelfReferentialAndCyclicSubdirMainNoStackOverflow(t *testing.T)
 		t.Fatalf("Resolve(self-main/a cyclic main) err = %v, want ErrModuleNotFound", err)
 	}
 }
+
+func TestResolve_FlatSingleFileModulesAndRootPackageJSON(t *testing.T) {
+	reg := NewStaticRegistry(nil)
+	// Flat single-file modules at "/" and under "/node_modules/" and "/node_modules/@scope/".
+	files := map[string]string{
+		"/cyc_a.js":                  `exports.a = 1;`,
+		"/cyc_b.js":                  `exports.b = 2;`,
+		"/outside.js":                `exports.secret = true;`,
+		"/node_modules/cyc_a.js":     `exports.a = 1;`,
+		"/node_modules/cyc_b.js":     `exports.b = 2;`,
+		"/node_modules/@scope/a.js":  `exports.a = 1;`,
+		"/node_modules/@scope/b.js":  `exports.b = 2;`,
+		"/node_modules/dir/index.js": `exports.dir = true;`,
+	}
+	for p, src := range files {
+		if err := reg.RegisterSource(p, []byte(src)); err != nil {
+			t.Fatalf("RegisterSource(%q): %v", p, err)
+		}
+	}
+
+	// 1. Root-level relative require("./cyc_a") -> PackageRoot == "/", sibling require("./cyc_b") works
+	//    without failing loadPackageJSON("/") on "//package.json", and "../outside" is rejected.
+	mRootA, err := Resolve(reg, "", "", "./cyc_a")
+	if err != nil || mRootA.ID != "/cyc_a.js" || mRootA.PackageRoot != "/" {
+		t.Fatalf("Resolve(./cyc_a) = (%+v, %v)", mRootA, err)
+	}
+	mRootB, err := Resolve(reg, mRootA.ID, mRootA.PackageRoot, "./cyc_b")
+	if err != nil || mRootB.ID != "/cyc_b.js" || mRootB.PackageRoot != "/" {
+		t.Fatalf("Resolve(./cyc_b from /cyc_a.js) = (%+v, %v)", mRootB, err)
+	}
+	if _, err := Resolve(reg, mRootA.ID, mRootA.PackageRoot, "../outside"); !errors.Is(err, ErrInvalidSpecifier) {
+		t.Fatalf("Resolve(../outside from /cyc_a.js) err = %v, want ErrInvalidSpecifier", err)
+	}
+
+	// 2. Flat single-file module under /node_modules/ via bare require("cyc_a") sets PackageRoot = "/node_modules".
+	mFlatA, err := Resolve(reg, "", "", "cyc_a")
+	if err != nil || mFlatA.ID != "/node_modules/cyc_a.js" || mFlatA.PackageRoot != "/node_modules" {
+		t.Fatalf("Resolve(cyc_a) = (%+v, %v)", mFlatA, err)
+	}
+	mFlatB, err := Resolve(reg, mFlatA.ID, mFlatA.PackageRoot, "./cyc_b")
+	if err != nil || mFlatB.ID != "/node_modules/cyc_b.js" || mFlatB.PackageRoot != "/node_modules" {
+		t.Fatalf("Resolve(./cyc_b from /node_modules/cyc_a.js) = (%+v, %v)", mFlatB, err)
+	}
+	// Escaping /node_modules via "../outside" must still be rejected!
+	if _, err := Resolve(reg, mFlatA.ID, mFlatA.PackageRoot, "../outside"); !errors.Is(err, ErrInvalidSpecifier) {
+		t.Fatalf("Resolve(../outside from /node_modules/cyc_a.js) err = %v, want ErrInvalidSpecifier", err)
+	}
+
+	// 3. Scoped flat single-file module under /node_modules/@scope/ confines to "/node_modules/@scope".
+	mScopedA, err := Resolve(reg, "", "", "@scope/a")
+	if err != nil || mScopedA.ID != "/node_modules/@scope/a.js" || mScopedA.PackageRoot != "/node_modules/@scope" {
+		t.Fatalf("Resolve(@scope/a) = (%+v, %v)", mScopedA, err)
+	}
+	mScopedB, err := Resolve(reg, mScopedA.ID, mScopedA.PackageRoot, "./b")
+	if err != nil || mScopedB.ID != "/node_modules/@scope/b.js" || mScopedB.PackageRoot != "/node_modules/@scope" {
+		t.Fatalf("Resolve(./b from @scope/a.js) = (%+v, %v)", mScopedB, err)
+	}
+	if _, err := Resolve(reg, mScopedA.ID, mScopedA.PackageRoot, "../cyc_a"); !errors.Is(err, ErrInvalidSpecifier) {
+		t.Fatalf("Resolve(../cyc_a from @scope/a.js) err = %v, want ErrInvalidSpecifier", err)
+	}
+
+	// 4. Directory package /node_modules/dir/index.js keeps PackageRoot = "/node_modules/dir" and blocks "../cyc_a".
+	mDir, err := Resolve(reg, "", "", "dir")
+	if err != nil || mDir.ID != "/node_modules/dir/index.js" || mDir.PackageRoot != "/node_modules/dir" {
+		t.Fatalf("Resolve(dir) = (%+v, %v)", mDir, err)
+	}
+	if _, err := Resolve(reg, mDir.ID, mDir.PackageRoot, "../cyc_a"); !errors.Is(err, ErrInvalidSpecifier) {
+		t.Fatalf("Resolve(../cyc_a from /node_modules/dir/index.js) err = %v, want ErrInvalidSpecifier", err)
+	}
+
+	// 5. Root "." resolution resolves /index.js cleanly without "//index.js" error.
+	if err := reg.RegisterSource("/index.js", []byte(`exports.root = true;`)); err != nil {
+		t.Fatalf("RegisterSource(/index.js): %v", err)
+	}
+	if mIdx, err := Resolve(reg, "", "", "."); err != nil || mIdx.ID != "/index.js" || mIdx.PackageRoot != "/" {
+		t.Fatalf("Resolve(.) = (%+v, %v)", mIdx, err)
+	}
+}
+
+func TestResolve_PackageExportsNodeCondition(t *testing.T) {
+	reg := NewStaticRegistry(nil)
+
+	// Exact uuid@8 exports map: "node" contains nested "require" and "import", with browser ESM as "default".
+	if err := reg.RegisterPackage("uuid", map[string]string{
+		"package.json": `{
+			"name": "uuid",
+			"exports": {
+				".": {
+					"node": {
+						"import": "./wrapper.mjs",
+						"require": "./dist/index.js"
+					},
+					"default": "./dist/esm-browser/index.js"
+				},
+				"./package.json": "./package.json"
+			}
+		}`,
+		"dist/index.js":             `exports.v4 = () => "node-cjs-uuid";`,
+		"dist/esm-browser/index.js": `export const v4 = () => "browser-esm-uuid";`,
+		"wrapper.mjs":               `export const v4 = () => "node-esm-uuid";`,
+	}); err != nil {
+		t.Fatalf("RegisterPackage uuid: %v", err)
+	}
+
+	// Condition precedence and edge cases: "require" > "node" > "default".
+	if err := reg.RegisterPackage("cond-order", map[string]string{
+		"package.json": `{
+			"name": "cond-order",
+			"exports": {
+				".": {
+					"require": "./req.js",
+					"node": "./node.js",
+					"default": "./def.js"
+				},
+				"./node-direct": {
+					"import": "./esm.mjs",
+					"node": "./node.js",
+					"default": "./def.js"
+				},
+				"./node-nested-default": {
+					"node": {
+						"import": "./esm.mjs",
+						"module": "./mod.js",
+						"default": "./node-def.js"
+					},
+					"default": "./def.js"
+				},
+				"./node-esm-fallback": {
+					"node": {
+						"import": "./esm.mjs",
+						"module": "./mod.js"
+					},
+					"default": "./def.js"
+				},
+				"./node-esm-only": {
+					"node": {
+						"import": "./esm.mjs",
+						"module": "./mod.js"
+					}
+				},
+				"./node-blocked": {
+					"node": null,
+					"default": "./def.js"
+				}
+			}
+		}`,
+		"req.js":      `exports.pick = "req";`,
+		"node.js":     `exports.pick = "node";`,
+		"node-def.js": `exports.pick = "node-def";`,
+		"def.js":      `exports.pick = "def";`,
+	}); err != nil {
+		t.Fatalf("RegisterPackage cond-order: %v", err)
+	}
+
+	// uuid@8 must pick ./dist/index.js, NOT ./dist/esm-browser/index.js.
+	mUUID, err := Resolve(reg, "", "", "uuid")
+	if err != nil || mUUID.ID != "/node_modules/uuid/dist/index.js" {
+		t.Fatalf("Resolve(uuid) = (%+v, %v), want /node_modules/uuid/dist/index.js", mUUID, err)
+	}
+
+	cases := []struct {
+		spec   string
+		wantID string
+	}{
+		{"cond-order", "/node_modules/cond-order/req.js"},
+		{"cond-order/node-direct", "/node_modules/cond-order/node.js"},
+		{"cond-order/node-nested-default", "/node_modules/cond-order/node-def.js"},
+		{"cond-order/node-esm-fallback", "/node_modules/cond-order/def.js"},
+	}
+	for _, tc := range cases {
+		m, err := Resolve(reg, "", "", tc.spec)
+		if err != nil || m.ID != tc.wantID {
+			t.Errorf("Resolve(%q) = (%+v, %v), want ID %q", tc.spec, m, err, tc.wantID)
+		}
+	}
+
+	for _, blocked := range []string{"cond-order/node-esm-only", "cond-order/node-blocked"} {
+		if _, err := Resolve(reg, "", "", blocked); !errors.Is(err, ErrSubpathNotExported) {
+			t.Errorf("Resolve(%q) err = %v, want ErrSubpathNotExported", blocked, err)
+		}
+	}
+}

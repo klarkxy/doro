@@ -50,6 +50,7 @@ var (
 const (
 	DefaultTimeout               = session.DefaultTimeout
 	DefaultMaxResultBytes        = session.DefaultMaxResultBytes
+	DefaultMaxCallStackSize      = session.DefaultMaxCallStackSize
 	DefaultMaxLogBytes           = session.DefaultMaxLogBytes
 	DefaultMaxBackgroundLogBytes = session.DefaultMaxBackgroundLogBytes
 )

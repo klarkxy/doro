@@ -548,3 +548,90 @@ func TestCommonJS_NativeHostFuncModuleIntegration(t *testing.T) {
 		t.Fatalf("handler calls = %d, want 4", calls.Load())
 	}
 }
+
+func TestCommonJS_FlatSingleFileCircularSiblingsAndUUIDExports(t *testing.T) {
+	reg := modules.NewStaticRegistry(nil)
+
+	cycASrc := []byte(`
+		exports.phase = "a-start";
+		const b = require("./cyc_b");
+		exports.fromB = b.seenA;
+		exports.phase = "a-done";
+		exports.tryEscape = () => require("../outside");
+	`)
+	cycBSrc := []byte(`
+		const a = require("./cyc_a");
+		exports.seenA = a.phase;
+	`)
+
+	// Register flat sibling files at BOTH "/" (for require("./cyc_a")) and "/node_modules/" (for require("cyc_a")).
+	for p, src := range map[string][]byte{
+		"/cyc_a.js":              cycASrc,
+		"/cyc_b.js":              cycBSrc,
+		"/outside.js":            []byte(`exports.secret = "nope";`),
+		"/node_modules/cyc_a.js": cycASrc,
+		"/node_modules/cyc_b.js": cycBSrc,
+	} {
+		if err := reg.RegisterSource(p, src); err != nil {
+			t.Fatalf("RegisterSource(%q): %v", p, err)
+		}
+	}
+
+	// Register uuid@8-style package with nested "node": { "require", "import" } exports.
+	if err := reg.RegisterPackage("uuid", map[string]string{
+		"package.json": `{
+			"name": "uuid",
+			"exports": {
+				".": {
+					"node": {
+						"require": "./dist/index.js",
+						"import": "./wrapper.mjs"
+					},
+					"default": "./dist/esm-browser/index.js"
+				}
+			}
+		}`,
+		"dist/index.js":             `exports.v4 = () => "00000000-0000-4000-8000-000000000000";`,
+		"dist/esm-browser/index.js": `export const v4 = () => "browser-esm";`,
+		"wrapper.mjs":               `export const v4 = () => "node-esm";`,
+	}); err != nil {
+		t.Fatalf("RegisterPackage uuid: %v", err)
+	}
+
+	r, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	defer r.Close()
+
+	// 1. Flat circular siblings via require("./cyc_a") at "/".
+	resRel := mustEval(t, r, `
+		const a = require("./cyc_a");
+		({ phase: a.phase, fromB: a.fromB })
+	`, nil)
+	wantCyc := map[string]any{"phase": "a-done", "fromB": "a-start"}
+	if !reflect.DeepEqual(resRel.Value, wantCyc) {
+		t.Fatalf("require('./cyc_a') circular mismatch: got %#v, want %#v", resRel.Value, wantCyc)
+	}
+	if _, err := r.Eval(context.Background(), `require("./cyc_a").tryEscape()`, nil); !errors.Is(err, modules.ErrInvalidSpecifier) {
+		t.Fatalf("require('./cyc_a') ../outside escape err = %v, want ErrInvalidSpecifier", err)
+	}
+
+	// 2. Flat circular siblings via require("cyc_a") under "/node_modules/".
+	resBare := mustEval(t, r, `
+		const a = require("cyc_a");
+		({ phase: a.phase, fromB: a.fromB })
+	`, nil)
+	if !reflect.DeepEqual(resBare.Value, wantCyc) {
+		t.Fatalf("require('cyc_a') circular mismatch: got %#v, want %#v", resBare.Value, wantCyc)
+	}
+	if _, err := r.Eval(context.Background(), `require("cyc_a").tryEscape()`, nil); !errors.Is(err, modules.ErrInvalidSpecifier) {
+		t.Fatalf("require('cyc_a') ../outside escape err = %v, want ErrInvalidSpecifier", err)
+	}
+
+	// 3. uuid@8 "node" -> "require" exports condition resolves CJS entry instead of browser ESM.
+	resUUID := mustEval(t, r, `require("uuid").v4()`, nil)
+	if resUUID.Value != "00000000-0000-4000-8000-000000000000" {
+		t.Fatalf("require('uuid').v4() = %#v, want CJS uuid", resUUID.Value)
+	}
+}

@@ -153,12 +153,10 @@ func resolveRelative(reg Registry, fromID, fromPkgRoot, spec string) (*ResolvedM
 	}
 
 	isESMDefault := false
-	if fromPkgRoot != "" {
-		if pkg, ok, pErr := loadPackageJSON(reg, fromPkgRoot); pErr != nil {
-			return nil, pErr
-		} else if ok && pkg.Type == "module" {
-			isESMDefault = true
-		}
+	if pkg, ok, pErr := loadPackageJSON(reg, root); pErr != nil {
+		return nil, pErr
+	} else if ok && pkg.Type == "module" {
+		isESMDefault = true
 	}
 
 	mod, err := resolveFileOrDir(reg, target, root, isESMDefault, nil)
@@ -302,12 +300,21 @@ func resolvePackageDir(reg Registry, pkgDir, pkgName, subpath string) (*Resolved
 		}
 	}
 
-	// Fallback: direct file <pkgDir>.{js,cjs,json} or directory <pkgDir>/index.{js,cjs,json}.
-	return resolveFileOrDir(reg, pkgDir, pkgDir, isESMDefault, nil)
+	// Fallback: direct file <pkgDir>[.{js,cjs,json}] or directory <pkgDir>/index.{js,cjs,json}.
+	// A direct single-file module (e.g. /node_modules/cyc_a.js) lives inside path.Dir(pkgDir)
+	// rather than inside a package directory <pkgDir>/, so its PackageRoot must be path.Dir(mod.ID)
+	// (e.g. "/node_modules") to permit sibling relative requires like require("./cyc_b") while
+	// still confining traversal strictly inside that virtual directory.
+	mod, err := resolveDirectFile(reg, pkgDir, path.Dir(pkgDir))
+	if err == nil || !errors.Is(err, ErrModuleNotFound) {
+		return mod, err
+	}
+	return resolveDirIndex(reg, pkgDir, pkgDir, isESMDefault)
 }
 
 func loadPackageJSON(reg Registry, pkgDir string) (*packageJSON, bool, error) {
-	raw, err := reg.LoadSource(pkgDir + "/package.json")
+	pkgPath := path.Join(pkgDir, "package.json")
+	raw, err := reg.LoadSource(pkgPath)
 	if err != nil {
 		if errors.Is(err, ErrModuleNotFound) {
 			return nil, false, nil
@@ -316,9 +323,54 @@ func loadPackageJSON(reg Registry, pkgDir string) (*packageJSON, bool, error) {
 	}
 	var pkg packageJSON
 	if err := json.Unmarshal(raw, &pkg); err != nil {
-		return nil, false, fmt.Errorf("invalid %s/package.json: %w", pkgDir, err)
+		return nil, false, fmt.Errorf("invalid %s: %w", pkgPath, err)
 	}
 	return &pkg, true, nil
+}
+
+func resolveDirectFile(reg Registry, targetPath, pkgRoot string) (*ResolvedModule, error) {
+	if extErr := checkUnsupportedExt(targetPath); extErr != nil {
+		return nil, extErr
+	}
+
+	var candidates []string
+	switch path.Ext(targetPath) {
+	case ".js", ".cjs", ".json":
+		candidates = append(candidates, targetPath)
+	}
+	for _, ext := range []string{".js", ".cjs", ".json"} {
+		candidates = append(candidates, targetPath+ext)
+	}
+
+	for _, cand := range candidates {
+		mod, err := loadExactFile(reg, cand, pkgRoot, false)
+		if err != nil {
+			if errors.Is(err, ErrModuleNotFound) {
+				continue
+			}
+			return nil, err
+		}
+		ext := strings.ToLower(path.Ext(cand))
+		if ext == ".js" || ext == "" {
+			if dirPkg, ok, pErr := loadPackageJSON(reg, pkgRoot); pErr != nil {
+				return nil, pErr
+			} else if ok && dirPkg.Type == "module" {
+				return nil, fmt.Errorf("%w: %q is treated as ESM by package.json \"type\":\"module\" (CommonJS only)", ErrUnsupportedFormat, cand)
+			}
+		}
+		return mod, nil
+	}
+	return nil, ErrModuleNotFound
+}
+
+func resolveDirIndex(reg Registry, targetPath, pkgRoot string, isESMDefault bool) (*ResolvedModule, error) {
+	for _, idx := range []string{"index.js", "index.cjs", "index.json"} {
+		mod, err := loadExactFile(reg, path.Join(targetPath, idx), pkgRoot, isESMDefault)
+		if err == nil || !errors.Is(err, ErrModuleNotFound) {
+			return mod, err
+		}
+	}
+	return nil, ErrModuleNotFound
 }
 
 func resolveFileOrDir(reg Registry, targetPath, pkgRoot string, isESMDefault bool, visited map[string]struct{}) (*ResolvedModule, error) {
@@ -326,20 +378,22 @@ func resolveFileOrDir(reg Registry, targetPath, pkgRoot string, isESMDefault boo
 		return nil, extErr
 	}
 
-	// 1. Exact file when extension is explicitly supported.
-	switch path.Ext(targetPath) {
-	case ".js", ".cjs", ".json":
-		mod, err := loadExactFile(reg, targetPath, pkgRoot, isESMDefault)
-		if err == nil || !errors.Is(err, ErrModuleNotFound) {
-			return mod, err
+	if targetPath != "/" {
+		// 1. Exact file when extension is explicitly supported.
+		switch path.Ext(targetPath) {
+		case ".js", ".cjs", ".json":
+			mod, err := loadExactFile(reg, targetPath, pkgRoot, isESMDefault)
+			if err == nil || !errors.Is(err, ErrModuleNotFound) {
+				return mod, err
+			}
 		}
-	}
 
-	// 2. Append extensions: .js, .cjs, .json.
-	for _, ext := range []string{".js", ".cjs", ".json"} {
-		mod, err := loadExactFile(reg, targetPath+ext, pkgRoot, isESMDefault)
-		if err == nil || !errors.Is(err, ErrModuleNotFound) {
-			return mod, err
+		// 2. Append extensions: .js, .cjs, .json.
+		for _, ext := range []string{".js", ".cjs", ".json"} {
+			mod, err := loadExactFile(reg, targetPath+ext, pkgRoot, isESMDefault)
+			if err == nil || !errors.Is(err, ErrModuleNotFound) {
+				return mod, err
+			}
 		}
 	}
 
@@ -372,14 +426,7 @@ func resolveFileOrDir(reg Registry, targetPath, pkgRoot string, isESMDefault boo
 		}
 	}
 
-	for _, idx := range []string{"/index.js", "/index.cjs", "/index.json"} {
-		mod, err := loadExactFile(reg, targetPath+idx, pkgRoot, isESMDefault)
-		if err == nil || !errors.Is(err, ErrModuleNotFound) {
-			return mod, err
-		}
-	}
-
-	return nil, ErrModuleNotFound
+	return resolveDirIndex(reg, targetPath, pkgRoot, isESMDefault)
 }
 
 func checkUnsupportedExt(p string) error {
@@ -434,7 +481,7 @@ func loadExactFile(reg Registry, virtualPath, pkgRoot string, isESMDefault bool)
 	}
 }
 
-// resolvePackageExports resolves Node.js package.json "exports" for CommonJS ("require", "default").
+// resolvePackageExports resolves Node.js package.json "exports" for CommonJS ("require", "node", "default").
 func resolvePackageExports(raw json.RawMessage, subpathKey string) (string, error) {
 	var parsed any
 	if err := json.Unmarshal(raw, &parsed); err != nil {
@@ -516,10 +563,12 @@ func resolvePackageExports(raw json.RawMessage, subpathKey string) (string, erro
 	}
 }
 
+var errExportBlocked = errors.New("explicitly blocked by null export target")
+
 func resolveExportTarget(target any) (string, error) {
 	switch t := target.(type) {
 	case nil:
-		return "", errors.New("explicitly blocked by null export target")
+		return "", errExportBlocked
 	case string:
 		return t, nil
 	case []any:
@@ -536,13 +585,27 @@ func resolveExportTarget(target any) (string, error) {
 		}
 		return "", errors.New("empty fallback array in exports")
 	case map[string]any:
-		// CommonJS condition precedence: "require" > "default".
-		for _, cond := range []string{"require", "default"} {
-			if val, ok := t[cond]; ok {
-				return resolveExportTarget(val)
+		// CommonJS condition precedence: "require" > "node" > "default".
+		// "import" and "module" are intentionally skipped because this runtime is CommonJS-only.
+		var lastErr error
+		for _, cond := range []string{"require", "node", "default"} {
+			val, ok := t[cond]
+			if !ok {
+				continue
 			}
+			res, err := resolveExportTarget(val)
+			if err == nil {
+				return res, nil
+			}
+			if errors.Is(err, errExportBlocked) {
+				return "", err
+			}
+			lastErr = err
 		}
-		return "", errors.New("no CommonJS condition ('require' or 'default') matched")
+		if lastErr != nil {
+			return "", lastErr
+		}
+		return "", errors.New("no CommonJS condition ('require', 'node', or 'default') matched")
 	default:
 		return "", errors.New("unsupported exports target type")
 	}

@@ -11,6 +11,15 @@ import (
 )
 
 const (
+	// DefaultMaxCallStackSize is the default maximum JS function call depth per runtime.
+	// Bounding the call stack turns infinite recursion into a fast, recoverable RangeError
+	// instead of hanging until turn timeout or exhausting host memory.
+	DefaultMaxCallStackSize = 256
+
+	// defaultTerminateGrace is the maximum time Terminate waits for a running event loop
+	// goroutine to exit cleanly before detaching (prevents hangs on non-preemptible calls).
+	defaultTerminateGrace = 150 * time.Millisecond
+
 	// maxTimerDelayMs matches the 32-bit signed integer millisecond bound used by
 	// Node.js and browsers so time.Duration conversion cannot overflow.
 	maxTimerDelayMs = math.MaxInt32
@@ -29,6 +38,10 @@ type PromiseRejectionEvent struct {
 
 // EventLoopConfig configures hooks on an EventLoop.
 type EventLoopConfig struct {
+	// MaxCallStackSize bounds maximum JS function call depth.
+	// Zero or negative values use DefaultMaxCallStackSize (256).
+	MaxCallStackSize int
+
 	// OnTimerError is called on the event loop goroutine when a timer or immediate
 	// callback throws an uncaught JS error (excluding loop termination interrupts).
 	OnTimerError func(err *EvalError)
@@ -78,8 +91,9 @@ type EventLoop struct {
 	inTimer     bool
 	execScope   int64
 
-	wakeupCh chan struct{}
-	doneCh   chan struct{}
+	wakeupCh  chan struct{}
+	closingCh chan struct{}
+	doneCh    chan struct{}
 
 	onTimerError       func(err *EvalError)
 	onPromiseRejection func(evt PromiseRejectionEvent)
@@ -93,10 +107,17 @@ type EventLoop struct {
 // rejection tracker, and starts the single loop goroutine.
 func NewEventLoop(cfg EventLoopConfig) *EventLoop {
 	vm := goja.New()
+	maxStack := cfg.MaxCallStackSize
+	if maxStack <= 0 {
+		maxStack = DefaultMaxCallStackSize
+	}
+	vm.SetMaxCallStackSize(maxStack)
+
 	l := &EventLoop{
 		vm:                 vm,
 		timers:             make(map[int64]*timerEntry),
 		wakeupCh:           make(chan struct{}, 1),
+		closingCh:          make(chan struct{}),
 		doneCh:             make(chan struct{}),
 		onTimerError:       cfg.OnTimerError,
 		onPromiseRejection: cfg.OnPromiseRejection,
@@ -216,30 +237,53 @@ func (l *EventLoop) ActiveTimers() int {
 }
 
 // Terminate stops all pending timers, discards unstarted jobs, interrupts any
-// running JS, and waits until the loop goroutine exits. It is safe to call
-// multiple times concurrently or sequentially.
+// running JS, and waits up to a bounded grace window for the loop goroutine to
+// exit before detaching so non-preemptible calls cannot hang shutdown forever.
+// For idle or normal preemptible JS, the loop exits cleanly in milliseconds.
+// It is safe to call multiple times concurrently or sequentially.
 func (l *EventLoop) Terminate() {
+	l.TerminateTimeout(defaultTerminateGrace)
+}
+
+// TerminateTimeout initiates loop termination (stopping new jobs, canceling all
+// timers, and interrupting the VM immediately) and waits up to wait for the loop
+// goroutine to exit cleanly. It returns true if the loop goroutine exited within
+// wait, or false if it remained blocked in a non-preemptible call and was detached.
+func (l *EventLoop) TerminateTimeout(wait time.Duration) bool {
 	l.mu.Lock()
-	if l.closing {
-		l.mu.Unlock()
-		<-l.doneCh
-		return
-	}
-	l.closing = true
-	for id, entry := range l.timers {
-		entry.canceled = true
-		if entry.timer != nil {
-			entry.timer.Stop()
+	if !l.closing {
+		l.closing = true
+		close(l.closingCh)
+		for id, entry := range l.timers {
+			entry.canceled = true
+			if entry.timer != nil {
+				entry.timer.Stop()
+			}
+			delete(l.timers, id)
 		}
-		delete(l.timers, id)
+		l.jobs = nil
+		// Interrupt while holding l.mu so ClearInterruptIfActive cannot race and clear it.
+		l.vm.Interrupt(errLoopTerminated)
 	}
-	l.jobs = nil
-	// Interrupt while holding l.mu so ClearInterruptIfActive cannot race and clear it.
-	l.vm.Interrupt(errLoopTerminated)
 	l.mu.Unlock()
 
 	l.signal()
-	<-l.doneCh
+	if wait <= 0 {
+		select {
+		case <-l.doneCh:
+			return true
+		default:
+			return false
+		}
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-l.doneCh:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 func (l *EventLoop) signal() {

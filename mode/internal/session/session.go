@@ -20,6 +20,9 @@ const (
 	// DefaultMaxResultBytes is the default maximum byte size for JSON results and previews (64 KiB).
 	DefaultMaxResultBytes = engine.DefaultMaxResultBytes
 
+	// DefaultMaxCallStackSize is the default maximum JS function call depth per session (256).
+	DefaultMaxCallStackSize = engine.DefaultMaxCallStackSize
+
 	// DefaultMaxLogBytes is the default maximum byte size for per-turn foreground console logs (16 KiB).
 	DefaultMaxLogBytes = 16 * 1024
 
@@ -151,6 +154,10 @@ type Options struct {
 	// from Submit. Zero uses DefaultMaxResultBytes (64 KiB).
 	MaxResultBytes int
 
+	// MaxCallStackSize bounds maximum JS function call depth per session.
+	// Zero or negative values use DefaultMaxCallStackSize (256).
+	MaxCallStackSize int
+
 	// MaxLogBytes bounds per-turn foreground console logs. Zero uses DefaultMaxLogBytes (16 KiB).
 	MaxLogBytes int
 
@@ -224,10 +231,11 @@ func New(opts Options) (*Session, error) {
 	}
 
 	rt, err := engine.NewRuntime(engine.RuntimeOptions{
-		Modules:        opts.Modules,
-		InputLimits:    opts.InputLimits,
-		ModuleLimits:   opts.ModuleLimits,
-		MaxResultBytes: opts.MaxResultBytes,
+		Modules:          opts.Modules,
+		InputLimits:      opts.InputLimits,
+		ModuleLimits:     opts.ModuleLimits,
+		MaxResultBytes:   opts.MaxResultBytes,
+		MaxCallStackSize: opts.MaxCallStackSize,
 		OnConsole: func(entry engine.ConsoleEntry) {
 			s.appendConsole(LogEntry{Level: entry.Level, Message: entry.Message}, entry.Background)
 		},

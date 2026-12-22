@@ -320,3 +320,36 @@ func TestEventLoop_TerminateIdleAndRunningZeroLeaks(t *testing.T) {
 		t.Fatalf("unexpected defaultMapLoopError: %+v", ev)
 	}
 }
+
+func TestEventLoop_TerminateTimeoutDetachesStuckCall(t *testing.T) {
+	l := NewEventLoop(EventLoopConfig{})
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	l.RunOnLoop(func(*goja.Runtime) {
+		close(started)
+		<-release
+	})
+	<-started
+
+	start := time.Now()
+	clean := l.TerminateTimeout(50 * time.Millisecond)
+	elapsed := time.Since(start)
+	if clean {
+		t.Fatalf("expected TerminateTimeout to return false while loop is stuck")
+	}
+	if elapsed > 250*time.Millisecond {
+		t.Fatalf("TerminateTimeout took too long: %v", elapsed)
+	}
+	if l.RunOnLoop(func(*goja.Runtime) {}) {
+		t.Fatalf("RunOnLoop must return false immediately after TerminateTimeout")
+	}
+
+	// Unblock stuck job so test leaves zero background goroutines behind.
+	close(release)
+	select {
+	case <-l.doneCh:
+	case <-time.After(time.Second):
+		t.Fatalf("detached loop goroutine did not exit after stuck call returned")
+	}
+}

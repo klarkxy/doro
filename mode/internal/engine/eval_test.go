@@ -768,3 +768,72 @@ func TestRuntime_Issue3ComprehensiveEvalSemantics(t *testing.T) {
 		t.Fatalf("console.log mismatch: %+v", logs)
 	}
 }
+
+func TestRuntime_MaxCallStackSizeRecoversCleanly(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	defer r.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	_, err = r.Eval(ctx, `function inf(){ return inf() + 1 } inf()`, nil)
+	elapsed := time.Since(start)
+
+	var ev *EvalError
+	if !errors.As(err, &ev) || ev.Kind != ErrKindRuntime {
+		t.Fatalf("infinite recursion: expected EvalError(ErrKindRuntime), got %v", err)
+	}
+	if !strings.Contains(ev.Message, "RangeError") && !strings.Contains(strings.ToLower(ev.Message), "stack") {
+		t.Fatalf("infinite recursion message should mention RangeError/stack, got %q", ev.Message)
+	}
+	if elapsed > 100*time.Millisecond {
+		t.Fatalf("infinite recursion took too long: %v (want <100ms)", elapsed)
+	}
+
+	// Runtime must remain completely healthy for subsequent turns!
+	if got := mustEval(t, r, `const ok = 40 + 2; ok`, nil).Value; got != int64(42) {
+		t.Fatalf("runtime broken after stack overflow: got %#v", got)
+	}
+
+	// Custom MaxCallStackSize on RuntimeOptions is respected.
+	rSmall, err := NewRuntime(RuntimeOptions{MaxCallStackSize: 16})
+	if err != nil {
+		t.Fatalf("NewRuntime small stack: %v", err)
+	}
+	defer rSmall.Close()
+
+	_, err = rSmall.Eval(ctx, `function depth(n){ return n <= 0 ? 0 : depth(n - 1) + 1 } depth(30)`, nil)
+	if !errors.As(err, &ev) || ev.Kind != ErrKindRuntime {
+		t.Fatalf("small stack overflow: expected ErrKindRuntime, got %v", err)
+	}
+	if got := mustEval(t, rSmall, `depth(5)`, nil).Value; got != int64(5) {
+		t.Fatalf("small stack healthy call: got %#v, want 5", got)
+	}
+
+	// Infinite recursion inside a required CommonJS module also returns ErrKindRuntime quickly and keeps runtime healthy.
+	reg := modules.NewStaticRegistry(nil)
+	if err := reg.RegisterSource("/node_modules/rec.js", []byte(`function inf(){ return inf() + 1 } inf()`)); err != nil {
+		t.Fatalf("RegisterSource rec.js: %v", err)
+	}
+	rMod, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatalf("NewRuntime rec mod: %v", err)
+	}
+	defer rMod.Close()
+
+	modStart := time.Now()
+	_, err = rMod.Eval(ctx, `require("rec")`, nil)
+	if !errors.As(err, &ev) || ev.Kind != ErrKindRuntime {
+		t.Fatalf("module infinite recursion: expected ErrKindRuntime, got %v", err)
+	}
+	if time.Since(modStart) > 100*time.Millisecond {
+		t.Fatalf("module infinite recursion took too long: %v", time.Since(modStart))
+	}
+	if got := mustEval(t, rMod, `2 + 3`, nil).Value; got != int64(5) {
+		t.Fatalf("runtime broken after module stack overflow: got %#v", got)
+	}
+}

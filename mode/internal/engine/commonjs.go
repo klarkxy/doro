@@ -220,6 +220,10 @@ func (m *moduleLoader) loadJS(vm *goja.Runtime, resolved *modules.ResolvedModule
 		if errors.As(err, &intErr) {
 			panic(intErr)
 		}
+		var stackErr *goja.StackOverflowError
+		if errors.As(err, &stackErr) {
+			panic(stackErr)
+		}
 		var ex *goja.Exception
 		if errors.As(err, &ex) {
 			panic(ex)
@@ -278,6 +282,10 @@ func (m *moduleLoader) loadJS(vm *goja.Runtime, resolved *modules.ResolvedModule
 		var intErr *goja.InterruptedError
 		if errors.As(err, &intErr) {
 			panic(intErr)
+		}
+		var stackErr *goja.StackOverflowError
+		if errors.As(err, &stackErr) {
+			panic(stackErr)
 		}
 		var ex *goja.Exception
 		if errors.As(err, &ex) {

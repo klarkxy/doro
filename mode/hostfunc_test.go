@@ -101,6 +101,13 @@ func TestMode_HostFunctionsInputsAndZeroGojaBoundary(t *testing.T) {
 		t.Fatalf("expected ErrInvalidInput + ErrUnsafeInteger, got %v", err)
 	}
 
+	// Verify uncaught unregistered capability error unwraps to both ErrRuntime and ErrCapabilityNotFound.
+	if _, err := sess.Submit(ctx, mode.Request{
+		Code: `require("missing-cap")`,
+	}); !errors.Is(err, mode.ErrRuntime) || !errors.Is(err, mode.ErrCapabilityNotFound) {
+		t.Fatalf("expected ErrRuntime + ErrCapabilityNotFound, got %v", err)
+	}
+
 	// Ensure newly exported functions/types expose zero goja types.
 	for _, fn := range []any{
 		mode.New,

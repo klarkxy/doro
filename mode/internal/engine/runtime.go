@@ -542,6 +542,16 @@ func (r *Runtime) mapRejectedReason(defaultFile string, reason goja.Value) *Eval
 			if ex, ok := exported.(*goja.Exception); ok {
 				return r.exceptionToEvalError(defaultFile, ex)
 			}
+			if goErr, ok := exported.(error); ok {
+				ev.Cause = goErr
+			}
+		}
+		if ev.Cause == nil {
+			if valProp, ok := safeGetProp(obj, "value"); ok && valProp != nil && !goja.IsUndefined(valProp) && !goja.IsNull(valProp) {
+				if goErr, ok := valProp.Export().(error); ok {
+					ev.Cause = goErr
+				}
+			}
 		}
 		if stackVal, ok := safeGetProp(obj, "stack"); ok && stackVal != nil && !goja.IsUndefined(stackVal) && !goja.IsNull(stackVal) {
 			frames := r.parseJSStackString(safeValueString(stackVal))

@@ -628,7 +628,9 @@ func TestRuntime_Issue3ComprehensiveEvalSemantics(t *testing.T) {
 	var hostCalls atomic.Int32
 	reg := modules.NewStaticRegistry(nil)
 	_ = reg.RegisterNative("probe", map[string]any{
-		"tick": func() int32 { return hostCalls.Add(1) },
+		"tick": NewSyncFunc("probe.tick", func(context.Context, []any) (any, error) {
+			return hostCalls.Add(1), nil
+		}),
 	})
 
 	r, err := NewRuntime(RuntimeOptions{Modules: reg})

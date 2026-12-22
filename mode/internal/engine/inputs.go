@@ -134,12 +134,17 @@ type preparedObject struct {
 	entries []preparedEntry
 }
 
+type visitKey struct {
+	typ reflect.Type
+	ptr uintptr
+}
+
 type goPrepState struct {
 	limits     InputLimits
 	category   error
 	allowFuncs bool
 	usedBytes  int
-	visiting   map[uintptr]struct{}
+	visiting   map[visitKey]struct{}
 }
 
 func (s *goPrepState) fail(cause error, path, msg string) error {
@@ -205,7 +210,7 @@ func prepareGoValueWithCategory(val any, limits InputLimits, category error, all
 		limits:     limits.normalize(),
 		category:   category,
 		allowFuncs: allowFuncs,
-		visiting:   make(map[uintptr]struct{}),
+		visiting:   make(map[visitKey]struct{}),
 	}
 	return st.prepare(val, 0, rootPath)
 }
@@ -492,12 +497,12 @@ func (s *goPrepState) prepareReflect(rv reflect.Value, depth int, path string) (
 			}
 			return preparedValue{kind: kindNull}, nil
 		}
-		ptr := rv.Pointer()
-		if _, seen := s.visiting[ptr]; seen {
+		key := visitKey{typ: rv.Type(), ptr: rv.Pointer()}
+		if _, seen := s.visiting[key]; seen {
 			return preparedValue{}, s.fail(ErrUnsupportedType, path, "circular reference detected")
 		}
-		s.visiting[ptr] = struct{}{}
-		defer delete(s.visiting, ptr)
+		s.visiting[key] = struct{}{}
+		defer delete(s.visiting, key)
 		return s.prepare(rv.Elem().Interface(), depth, path)
 
 	case reflect.Bool:
@@ -562,11 +567,12 @@ func (s *goPrepState) prepareMap(rv reflect.Value, depth int, path string) (prep
 
 	ptr := rv.Pointer()
 	if ptr != 0 {
-		if _, seen := s.visiting[ptr]; seen {
+		key := visitKey{typ: rv.Type(), ptr: ptr}
+		if _, seen := s.visiting[key]; seen {
 			return preparedValue{}, s.fail(ErrUnsupportedType, path, "circular reference detected")
 		}
-		s.visiting[ptr] = struct{}{}
-		defer delete(s.visiting, ptr)
+		s.visiting[key] = struct{}{}
+		defer delete(s.visiting, key)
 	}
 
 	rawKeys := rv.MapKeys()
@@ -619,11 +625,12 @@ func (s *goPrepState) prepareSlice(rv reflect.Value, depth int, path string) (pr
 	if n > 0 {
 		ptr := rv.Pointer()
 		if ptr != 0 {
-			if _, seen := s.visiting[ptr]; seen {
+			key := visitKey{typ: rv.Type(), ptr: ptr}
+			if _, seen := s.visiting[key]; seen {
 				return preparedValue{}, s.fail(ErrUnsupportedType, path, "circular reference detected")
 			}
-			s.visiting[ptr] = struct{}{}
-			defer delete(s.visiting, ptr)
+			s.visiting[key] = struct{}{}
+			defer delete(s.visiting, key)
 		}
 	}
 
@@ -928,7 +935,7 @@ func (s *jsExtractState) extractObject(obj *goja.Object, depth int, path string)
 			)
 		}
 		n := int(rawLen)
-		arr := make([]any, n)
+		arr := make([]any, 0, min(n, 256))
 		for i := range n {
 			childPath := fmt.Sprintf("%s[%d]", path, i)
 			if i > 0 {
@@ -944,7 +951,7 @@ func (s *jsExtractState) extractObject(obj *goja.Object, depth int, path string)
 			if err != nil {
 				return nil, err
 			}
-			arr[i] = elem
+			arr = append(arr, elem)
 		}
 		return arr, nil
 

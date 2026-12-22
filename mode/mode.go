@@ -10,6 +10,8 @@
 package mode
 
 import (
+	"context"
+
 	"github.com/klarkxy/doro/mode/internal/modules"
 	"github.com/klarkxy/doro/mode/internal/session"
 )
@@ -44,6 +46,14 @@ var (
 	ErrSubpathNotExported  = modules.ErrSubpathNotExported
 )
 
+// Default session execution and output limits.
+const (
+	DefaultTimeout               = session.DefaultTimeout
+	DefaultMaxResultBytes        = session.DefaultMaxResultBytes
+	DefaultMaxLogBytes           = session.DefaultMaxLogBytes
+	DefaultMaxBackgroundLogBytes = session.DefaultMaxBackgroundLogBytes
+)
+
 // Default CommonJS module loading limits per session.
 const (
 	DefaultMaxModuleDepth = modules.DefaultMaxModuleDepth
@@ -75,6 +85,11 @@ type (
 // New creates a new persistent JS Session.
 func New(opts Options) (*Session, error) {
 	return session.New(opts)
+}
+
+// Run executes one turn in an ephemeral Session (New -> Submit -> Close).
+func Run(ctx context.Context, opts Options, req Request) (Result, error) {
+	return session.Run(ctx, opts, req)
 }
 
 // NewStaticRegistry creates an empty in-memory controlled module registry.

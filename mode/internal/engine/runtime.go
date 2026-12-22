@@ -19,6 +19,8 @@ var ErrRuntimeClosed = errors.New("engine runtime is closed")
 type ExecResult struct {
 	HasResult bool
 	Value     any
+	Preview   bool
+	Truncated bool
 	IsNull    bool
 	IsUndef   bool
 }
@@ -38,6 +40,10 @@ type RuntimeOptions struct {
 	// and total source bytes loaded per session. Zero values use package defaults.
 	ModuleLimits modules.Limits
 
+	// MaxResultBytes bounds serialized JSON results and preview strings returned
+	// from Eval. Zero uses DefaultMaxResultBytes (64 KiB).
+	MaxResultBytes int
+
 	// OnConsole receives console.log/info/warn/error/debug entries.
 	// When set, Runtime does not retain entries in its internal Logs() buffer.
 	OnConsole func(entry ConsoleEntry)
@@ -56,6 +62,11 @@ type Runtime struct {
 	varFn       goja.Value
 	noResSym    goja.Value
 	objectProto *goja.Object
+	mapProto    *goja.Object
+	setProto    *goja.Object
+	mapForEach  goja.Callable
+	setForEach  goja.Callable
+	dateToISO   goja.Callable
 	jsonParseFn goja.Callable
 	modLoader   *moduleLoader
 
@@ -70,11 +81,12 @@ type Runtime struct {
 	onTimerError         func(*EvalError)
 	onUnhandledRejection func(PromiseRejectionEvent)
 
-	inputLimits InputLimits
-	baseCtx     context.Context
-	baseCancel  context.CancelFunc
-	ctxMu       sync.RWMutex
-	activeCtx   context.Context
+	inputLimits    InputLimits
+	maxResultBytes int
+	baseCtx        context.Context
+	baseCancel     context.CancelFunc
+	ctxMu          sync.RWMutex
+	activeCtx      context.Context
 
 	logMu  sync.Mutex
 	logs   []ConsoleEntry
@@ -141,6 +153,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		onUnhandledRejection: opts.OnUnhandledRejection,
 		rejectionTracker:     make(map[*goja.Promise]PromiseRejectionEvent),
 		inputLimits:          opts.InputLimits.normalize(),
+		maxResultBytes:       normalizeMaxResultBytes(opts.MaxResultBytes),
 		baseCtx:              baseCtx,
 		baseCancel:           baseCancel,
 	}
@@ -194,6 +207,41 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 			if pVal, ok := safeGetProp(objCtor.ToObject(vm), "prototype"); ok && pVal != nil {
 				if pObj, ok := pVal.(*goja.Object); ok {
 					r.objectProto = pObj
+				}
+			}
+		}
+		if mapCtor := vm.Get("Map"); mapCtor != nil && !goja.IsUndefined(mapCtor) && !goja.IsNull(mapCtor) {
+			if pVal, ok := safeGetProp(mapCtor.ToObject(vm), "prototype"); ok && pVal != nil {
+				if pObj, ok := pVal.(*goja.Object); ok {
+					r.mapProto = pObj
+					if fe, ok := safeGetProp(pObj, "forEach"); ok {
+						if fn, ok := goja.AssertFunction(fe); ok {
+							r.mapForEach = fn
+						}
+					}
+				}
+			}
+		}
+		if setCtor := vm.Get("Set"); setCtor != nil && !goja.IsUndefined(setCtor) && !goja.IsNull(setCtor) {
+			if pVal, ok := safeGetProp(setCtor.ToObject(vm), "prototype"); ok && pVal != nil {
+				if pObj, ok := pVal.(*goja.Object); ok {
+					r.setProto = pObj
+					if fe, ok := safeGetProp(pObj, "forEach"); ok {
+						if fn, ok := goja.AssertFunction(fe); ok {
+							r.setForEach = fn
+						}
+					}
+				}
+			}
+		}
+		if dateCtor := vm.Get("Date"); dateCtor != nil && !goja.IsUndefined(dateCtor) && !goja.IsNull(dateCtor) {
+			if pVal, ok := safeGetProp(dateCtor.ToObject(vm), "prototype"); ok && pVal != nil {
+				if pObj, ok := pVal.(*goja.Object); ok {
+					if iso, ok := safeGetProp(pObj, "toISOString"); ok {
+						if fn, ok := goja.AssertFunction(iso); ok {
+							r.dateToISO = fn
+						}
+					}
 				}
 			}
 		}
@@ -359,11 +407,8 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 		}
 
 		sendResult := func(v goja.Value) {
-			res, bErr := r.buildResult(filename, v)
-			if bErr != nil {
-				sendOutcome(outcome{err: bErr})
-				return
-			}
+			res := r.buildResult(vm, v)
+			r.flushUnhandledRejections()
 			sendOutcome(outcome{res: res})
 		}
 
@@ -388,6 +433,7 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 			return goja.Undefined()
 		})
 		onRejected := vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			r.flushUnhandledRejections()
 			sendOutcome(outcome{err: r.mapRejectedReason(filename, call.Argument(0))})
 			return goja.Undefined()
 		})
@@ -474,39 +520,6 @@ func (r *Runtime) clearInterruptSync() {
 		case <-r.loop.doneCh:
 		}
 	}
-}
-
-func (r *Runtime) buildResult(filename string, v goja.Value) (res ExecResult, err error) {
-	if v == nil {
-		return ExecResult{HasResult: false}, nil
-	}
-	if r.noResSym != nil && v.SameAs(r.noResSym) {
-		return ExecResult{HasResult: false}, nil
-	}
-	if goja.IsUndefined(v) {
-		return ExecResult{HasResult: true, IsUndef: true, Value: nil}, nil
-	}
-	if goja.IsNull(v) {
-		return ExecResult{HasResult: true, IsNull: true, Value: nil}, nil
-	}
-	defer func() {
-		if rec := recover(); rec != nil {
-			res = ExecResult{}
-			if recErr, ok := rec.(error); ok {
-				err = r.mapRuntimeError(filename, recErr)
-				return
-			}
-			err = &EvalError{
-				Kind:     ErrKindRuntime,
-				Message:  fmt.Sprint(rec),
-				Filename: filename,
-			}
-		}
-	}()
-	return ExecResult{
-		HasResult: true,
-		Value:     v.Export(),
-	}, nil
 }
 
 func (r *Runtime) mapRuntimeError(defaultFile string, err error) *EvalError {

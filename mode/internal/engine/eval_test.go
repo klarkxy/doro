@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"sync"
@@ -584,14 +585,18 @@ func TestRuntime_ThrowingGetterOnReturnedObject(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	// 1. Async fulfilled return value with a throwing own enumerable getter (onFulfilled -> buildResult).
-	_, err = r.Eval(ctx, `({ get x() { throw new Error("getter-boom") } })`, nil)
-	var ev *EvalError
-	if !errors.As(err, &ev) || ev.Kind != ErrKindRuntime || !strings.Contains(ev.Message, "getter-boom") {
-		t.Fatalf("throwing getter on returned object: got %v, want RuntimeError(getter-boom)", err)
+	// 1. Async fulfilled return value with a throwing own enumerable getter returns bounded preview
+	// without breaking the session (#35).
+	resGetter, err := r.Eval(ctx, `({ get x() { throw new Error("getter-boom") } })`, nil)
+	if err != nil {
+		t.Fatalf("throwing getter on returned object returned error: %v", err)
+	}
+	if !resGetter.HasResult || !resGetter.Preview || !strings.Contains(fmt.Sprint(resGetter.Value), "getter-boom") {
+		t.Fatalf("throwing getter preview mismatch: got %+v", resGetter)
 	}
 
 	// 2. Non-thenable fallback path with throwing then getter (safeGetProp catches panic, falls back cleanly).
+	var ev *EvalError
 	_, err = r.Eval(ctx, `
 		const origThenDesc = Object.getOwnPropertyDescriptor(Promise.prototype, "then");
 		Object.defineProperty(Promise.prototype, "then", {
@@ -606,17 +611,16 @@ func TestRuntime_ThrowingGetterOnReturnedObject(t *testing.T) {
 		}
 	}
 
-	// 3. Direct buildResult on an object with a throwing getter (exercises non-thenable export panic recovery).
-	directErrCh := make(chan error, 1)
+	// 3. Direct buildResult on an object with a throwing getter produces a bounded preview without panicking.
+	directResCh := make(chan ExecResult, 1)
 	r.loop.RunOnLoop(func(vm *goja.Runtime) {
 		_, _ = vm.RunString(`Object.defineProperty(Promise.prototype, "then", origThenDesc);`)
 		objVal, _ := vm.RunString(`({ get boom() { throw new Error("direct-export-boom") } })`)
-		_, bErr := r.buildResult("direct.js", objVal)
-		directErrCh <- bErr
+		directResCh <- r.buildResult(vm, objVal)
 	})
-	directErr := <-directErrCh
-	if !errors.As(directErr, &ev) || ev.Kind != ErrKindRuntime || !strings.Contains(ev.Message, "direct-export-boom") {
-		t.Fatalf("direct buildResult throwing getter: got %v, want RuntimeError(direct-export-boom)", directErr)
+	directRes := <-directResCh
+	if !directRes.HasResult || !directRes.Preview || !strings.Contains(fmt.Sprint(directRes.Value), "direct-export-boom") {
+		t.Fatalf("direct buildResult throwing getter mismatch: got %+v", directRes)
 	}
 
 	if got := mustEval(t, r, `20 + 22`, nil).Value; got != int64(42) {

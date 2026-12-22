@@ -7,10 +7,13 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/dop251/goja"
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
+
+const clearInterruptGrace = 25 * time.Millisecond
 
 // ErrRuntimeClosed indicates that the engine Runtime has been closed.
 var ErrRuntimeClosed = errors.New("engine runtime is closed")
@@ -43,6 +46,10 @@ type RuntimeOptions struct {
 	// MaxResultBytes bounds serialized JSON results and preview strings returned
 	// from Eval. Zero uses DefaultMaxResultBytes (64 KiB).
 	MaxResultBytes int
+
+	// MaxCallStackSize bounds maximum JS function call depth per runtime.
+	// Zero or negative values use DefaultMaxCallStackSize (256).
+	MaxCallStackSize int
 
 	// OnConsole receives console.log/info/warn/error/debug entries.
 	// When set, Runtime does not retain entries in its internal Logs() buffer.
@@ -159,6 +166,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 	}
 
 	r.loop = NewEventLoop(EventLoopConfig{
+		MaxCallStackSize: opts.MaxCallStackSize,
 		OnTimerError: func(err *EvalError) {
 			if r.onTimerError != nil {
 				r.onTimerError(err)
@@ -176,6 +184,9 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 	initErr := make(chan error, 1)
 	ok := r.loop.RunOnLoop(func(vm *goja.Runtime) {
 		installConsole(vm, r.loop.IsBackgroundExecution, func(entry ConsoleEntry) {
+			if r.loop.IsClosing() {
+				return
+			}
 			if r.onConsole != nil {
 				r.onConsole(entry)
 				return
@@ -280,6 +291,10 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 
 func (r *Runtime) flushUnhandledRejections() {
 	if len(r.rejectionTracker) == 0 {
+		return
+	}
+	if r.loop.IsClosing() {
+		clear(r.rejectionTracker)
 		return
 	}
 	r.pendingRejections = r.pendingRejections[:0]
@@ -458,7 +473,7 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 		}
 		if out.err != nil && ctx.Err() != nil && errors.Is(out.err, ctx.Err()) {
 			if !r.closed.Load() {
-				r.clearInterruptSync()
+				r.clearInterruptSync(clearInterruptGrace)
 			}
 			return ExecResult{}, &EvalError{
 				Kind:     ErrKindInterrupted,
@@ -468,7 +483,7 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 			}
 		}
 		if interrupted.Load() && !r.closed.Load() {
-			r.clearInterruptSync()
+			r.clearInterruptSync(clearInterruptGrace)
 		}
 		return out.res, out.err
 	}
@@ -494,13 +509,18 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 			return ExecResult{}, ErrRuntimeClosed
 		}
 		r.loop.Interrupt(ctx.Err())
-		r.clearInterruptSync()
+		r.clearInterruptSync(clearInterruptGrace)
 		return ExecResult{}, &EvalError{
 			Kind:     ErrKindInterrupted,
 			Message:  ctx.Err().Error(),
 			Filename: filename,
 			Cause:    ctx.Err(),
 		}
+
+	case <-r.baseCtx.Done():
+		close(stopWatch)
+		<-watchDone
+		return ExecResult{}, ErrRuntimeClosed
 
 	case <-r.loop.doneCh:
 		close(stopWatch)
@@ -509,15 +529,22 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 	}
 }
 
-func (r *Runtime) clearInterruptSync() {
+func (r *Runtime) clearInterruptSync(maxWait time.Duration) {
+	if r.closed.Load() || r.loop.IsClosing() {
+		return
+	}
 	cleared := make(chan struct{})
 	if r.loop.RunOnLoop(func(*goja.Runtime) {
 		r.loop.ClearInterruptIfActive()
 		close(cleared)
 	}) {
+		timer := time.NewTimer(maxWait)
+		defer timer.Stop()
 		select {
 		case <-cleared:
 		case <-r.loop.doneCh:
+		case <-r.baseCtx.Done():
+		case <-timer.C:
 		}
 	}
 }
@@ -535,6 +562,33 @@ func (r *Runtime) mapRuntimeError(defaultFile string, err error) *EvalError {
 			Filename: defaultFile,
 			Cause:    cause,
 		}
+	}
+
+	var stackErr *goja.StackOverflowError
+	if errors.As(err, &stackErr) {
+		frames := r.mapStackFrames(stackErr.Stack())
+		msg := safeValueString(stackErr.Value())
+		if msg == "" || msg == "undefined" || msg == "[object Object]" {
+			msg = "RangeError: Maximum call stack size exceeded"
+		} else if !strings.Contains(msg, "RangeError") {
+			msg = "RangeError: " + msg
+		}
+		ev := &EvalError{
+			Kind:     ErrKindRuntime,
+			Message:  msg,
+			Filename: defaultFile,
+			Stack:    frames,
+			Cause:    stackErr,
+		}
+		for _, f := range frames {
+			if f.Line > 0 {
+				ev.Filename = f.Filename
+				ev.Line = f.Line
+				ev.Column = f.Column
+				break
+			}
+		}
+		return ev
 	}
 
 	var ex *goja.Exception
@@ -682,13 +736,21 @@ func (r *Runtime) parseJSStackString(stackStr string) []StackFrame {
 }
 
 // Close terminates the Runtime's EventLoop and releases all timers and goroutines.
+// It waits up to a bounded grace window so non-preemptible calls cannot hang shutdown.
 // It is safe to call repeatedly.
 func (r *Runtime) Close() {
+	r.CloseTimeout(defaultTerminateGrace)
+}
+
+// CloseTimeout closes the Runtime and waits up to wait for the EventLoop goroutine
+// to exit cleanly. It returns true if the loop exited within wait, or false if detached.
+func (r *Runtime) CloseTimeout(wait time.Duration) bool {
 	r.closed.Store(true)
 	if r.baseCancel != nil {
 		r.baseCancel()
 	}
 	if r.loop != nil {
-		r.loop.Terminate()
+		return r.loop.TerminateTimeout(wait)
 	}
+	return true
 }

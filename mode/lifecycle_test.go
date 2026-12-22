@@ -18,6 +18,9 @@ func TestMode_LifecycleDefaultsRunAndZeroGojaBoundary(t *testing.T) {
 	if mode.DefaultMaxResultBytes != 64*1024 {
 		t.Fatalf("DefaultMaxResultBytes = %d, want 65536", mode.DefaultMaxResultBytes)
 	}
+	if mode.DefaultMaxCallStackSize != 256 {
+		t.Fatalf("DefaultMaxCallStackSize = %d, want 256", mode.DefaultMaxCallStackSize)
+	}
 	if mode.DefaultMaxLogBytes != 16*1024 {
 		t.Fatalf("DefaultMaxLogBytes = %d, want 16384", mode.DefaultMaxLogBytes)
 	}

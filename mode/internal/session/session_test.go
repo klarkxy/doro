@@ -504,3 +504,139 @@ func TestSession_ControlledModulesAndNoGojaExposure(t *testing.T) {
 		}
 	}
 }
+
+func TestSession_InfiniteRecursionReturnsRuntimeErrorAndStaysHealthy(t *testing.T) {
+	sess, err := session.New(session.Options{DefaultTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("session.New: %v", err)
+	}
+	defer sess.Close()
+
+	ctx := context.Background()
+	start := time.Now()
+	res, err := sess.Submit(ctx, session.Request{
+		Code: `function inf(){ return inf() + 1 } inf()`,
+	})
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, session.ErrRuntime) || res.Status != session.StatusRuntimeError || res.SessionClosed || sess.Closed() {
+		t.Fatalf("infinite recursion should be recoverable runtime error: res=%+v err=%v closed=%v", res, err, sess.Closed())
+	}
+	if elapsed > 100*time.Millisecond {
+		t.Fatalf("infinite recursion took %v, want <100ms", elapsed)
+	}
+
+	// Session must remain healthy for subsequent turns.
+	rNext, err := sess.Submit(ctx, session.Request{Code: `const x = 123; x + 1`})
+	if err != nil || rNext.Status != session.StatusCompleted || rNext.Value != int64(124) {
+		t.Fatalf("session unhealthy after stack overflow: res=%+v err=%v", rNext, err)
+	}
+}
+
+func TestSession_NonPreemptibleSyncHostCallTimeoutReturnsPromptly(t *testing.T) {
+	started := make(chan struct{})
+	finished := make(chan struct{})
+
+	reg := modules.NewStaticRegistry(nil)
+	if err := reg.RegisterNative("blocker", map[string]any{
+		"sleep": session.NewSyncFunc("blocker.sleep", func(context.Context, []any) (any, error) {
+			close(started)
+			defer close(finished)
+			// Intentionally ignore ctx to simulate a non-preemptible Go call / ReDoS.
+			time.Sleep(1500 * time.Millisecond)
+			return "too-late", nil
+		}),
+	}); err != nil {
+		t.Fatalf("RegisterNative: %v", err)
+	}
+
+	sess, err := session.New(session.Options{Modules: reg})
+	if err != nil {
+		t.Fatalf("session.New: %v", err)
+	}
+	defer sess.Close()
+
+	start := time.Now()
+	res, err := sess.Submit(context.Background(), session.Request{
+		Code:    `require("blocker").sleep()`,
+		Timeout: 100 * time.Millisecond,
+	})
+	elapsed := time.Since(start)
+
+	<-started
+
+	if !errors.Is(err, session.ErrTimeout) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected ErrTimeout wrapping DeadlineExceeded, got %v", err)
+	}
+	if res.Status != session.StatusTimeout || !res.SessionClosed || !sess.Closed() {
+		t.Fatalf("expected StatusTimeout + SessionClosed=true, got res=%+v closed=%v", res, sess.Closed())
+	}
+	if elapsed >= 400*time.Millisecond {
+		t.Fatalf("Submit with non-preemptible sync Go call took %v, want <400ms", elapsed)
+	}
+
+	// Session must already be marked closed immediately so subsequent Submit returns StatusClosed.
+	resClosed, errClosed := sess.Submit(context.Background(), session.Request{Code: `1 + 1`})
+	if !errors.Is(errClosed, session.ErrClosed) || resClosed.Status != session.StatusClosed || !resClosed.SessionClosed {
+		t.Fatalf("subsequent Submit after timeout: res=%+v err=%v, want StatusClosed", resClosed, errClosed)
+	}
+
+	// Wait for the detached sleep to finish cleanly so no panic/race occurs after test return.
+	select {
+	case <-finished:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("detached sync host call never finished")
+	}
+}
+
+func TestSession_CloseDuringNonPreemptibleSyncHostCallReturnsPromptly(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	reg := modules.NewStaticRegistry(nil)
+	if err := reg.RegisterNative("blocker", map[string]any{
+		"hold": session.NewSyncFunc("blocker.hold", func(context.Context, []any) (any, error) {
+			close(started)
+			<-release
+			return "done", nil
+		}),
+	}); err != nil {
+		t.Fatalf("RegisterNative: %v", err)
+	}
+
+	sess, err := session.New(session.Options{Modules: reg})
+	if err != nil {
+		t.Fatalf("session.New: %v", err)
+	}
+
+	submitDone := make(chan error, 1)
+	go func() {
+		_, sErr := sess.Submit(context.Background(), session.Request{
+			Code:    `require("blocker").hold()`,
+			Timeout: 5 * time.Second,
+		})
+		submitDone <- sErr
+	}()
+
+	<-started
+
+	start := time.Now()
+	if err := sess.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	closeElapsed := time.Since(start)
+	if closeElapsed >= 400*time.Millisecond {
+		t.Fatalf("Close during stuck sync call took %v, want <400ms", closeElapsed)
+	}
+
+	select {
+	case sErr := <-submitDone:
+		if !errors.Is(sErr, session.ErrClosed) {
+			t.Fatalf("Submit during Close err = %v, want ErrClosed", sErr)
+		}
+	case <-time.After(400 * time.Millisecond):
+		t.Fatalf("Submit did not unblock promptly after Close()")
+	}
+
+	close(release)
+}

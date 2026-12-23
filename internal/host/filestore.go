@@ -55,6 +55,9 @@ func NamespaceForWorkspaces(workspaces ...string) string {
 		if abs, err := filepath.Abs(s); err == nil {
 			s = abs
 		}
+		if resolved, err := filepath.EvalSymlinks(s); err == nil {
+			s = resolved
+		}
 		s = filepath.ToSlash(filepath.Clean(s))
 		if runtime.GOOS == "windows" {
 			s = strings.ToLower(s)
@@ -77,27 +80,65 @@ func NamespaceForWorkspaces(workspaces ...string) string {
 	return "ws_" + hex.EncodeToString(h.Sum(nil))[:16]
 }
 
-var defaultSecretEnvSubstrings = []string{
-	"API_KEY",
-	"SECRET",
-	"TOKEN",
-	"PASSWORD",
-	"PASSWD",
-	"PRIVATE_KEY",
-	"CREDENTIAL",
-	"AUTH",
-}
+var (
+	defaultSecretEnvExactKeys = map[string]struct{}{
+		"DATABASE_URL": {},
+		"REDIS_URL":    {},
+		"MONGO_URI":    {},
+		"MONGODB_URI":  {},
+	}
+
+	defaultSecretEnvSegments = map[string]struct{}{
+		"SECRET":      {},
+		"SECRETS":     {},
+		"TOKEN":       {},
+		"TOKENS":      {},
+		"PASSWORD":    {},
+		"PASSWD":      {},
+		"CREDENTIAL":  {},
+		"CREDENTIALS": {},
+		"AUTH":        {},
+		"PAT":         {},
+		"APIKEY":      {},
+		"PRIVATE":     {},
+	}
+
+	defaultSecretEnvSegmentPairs = [][2]string{
+		{"API", "KEY"},
+		{"PRIVATE", "KEY"},
+		{"ACCESS", "KEY"},
+		{"CLIENT", "SECRET"},
+		{"SIGNING", "KEY"},
+		{"WEBHOOK", "URL"},
+	}
+)
 
 // IsSecretEnvKey reports whether an environment variable name looks like a secret
 // that must be stripped before persisting logical session Env overrides to disk.
+// Matching operates on underscore/hyphen word segments (so normal variables such as
+// GIT_AUTHOR_NAME or TOKENIZERS_PARALLELISM are NOT falsely stripped).
 func IsSecretEnvKey(key string) bool {
 	upper := strings.ToUpper(strings.TrimSpace(key))
 	if upper == "" {
 		return false
 	}
-	for _, sub := range defaultSecretEnvSubstrings {
-		if strings.Contains(upper, sub) {
+	if _, exact := defaultSecretEnvExactKeys[upper]; exact {
+		return true
+	}
+	segments := strings.FieldsFunc(upper, func(r rune) bool {
+		return r == '_' || r == '-'
+	})
+	for i, seg := range segments {
+		if _, hit := defaultSecretEnvSegments[seg]; hit {
 			return true
+		}
+		if i+1 < len(segments) {
+			next := segments[i+1]
+			for _, pair := range defaultSecretEnvSegmentPairs {
+				if seg == pair[0] && next == pair[1] {
+					return true
+				}
+			}
 		}
 	}
 	return false
@@ -106,6 +147,10 @@ func IsSecretEnvKey(key string) bool {
 // FilterSecretEnv returns a copy of env with secret keys removed, plus a sorted list
 // of stripped key names (values are never returned in strippedKeys).
 func FilterSecretEnv(env map[string]string, customFilter func(string) bool, extraSecretKeys []string) (filtered map[string]string, strippedKeys []string) {
+	return filterSecretEnvWithAllow(env, customFilter, extraSecretKeys, nil)
+}
+
+func filterSecretEnvWithAllow(env map[string]string, customFilter func(string) bool, extraSecretKeys, allowKeys []string) (filtered map[string]string, strippedKeys []string) {
 	if len(env) == 0 {
 		return nil, nil
 	}
@@ -116,10 +161,22 @@ func FilterSecretEnv(env map[string]string, customFilter func(string) bool, extr
 			extraSet[norm] = struct{}{}
 		}
 	}
+	allowSet := make(map[string]struct{}, len(allowKeys))
+	for _, k := range allowKeys {
+		norm := strings.ToUpper(strings.TrimSpace(k))
+		if norm != "" {
+			allowSet[norm] = struct{}{}
+		}
+	}
 
 	filtered = make(map[string]string, len(env))
 	for k, v := range env {
-		_, isExtra := extraSet[strings.ToUpper(strings.TrimSpace(k))]
+		norm := strings.ToUpper(strings.TrimSpace(k))
+		if _, allowed := allowSet[norm]; allowed {
+			filtered[k] = v
+			continue
+		}
+		_, isExtra := extraSet[norm]
 		if isExtra || IsSecretEnvKey(k) || (customFilter != nil && customFilter(k)) {
 			strippedKeys = append(strippedKeys, k)
 			continue
@@ -165,6 +222,10 @@ type FileArchiveStoreConfig struct {
 	// ExtraSecretKeys lists additional case-insensitive env key names to strip before disk write.
 	ExtraSecretKeys []string
 
+	// AllowEnvKeys lists case-insensitive env key names explicitly allowed to persist
+	// even if they would otherwise match the default secret filter.
+	AllowEnvKeys []string
+
 	// Clock optionally supplies the time source (defaults to time.Now) for deterministic tests.
 	Clock func() time.Time
 }
@@ -194,6 +255,7 @@ type FileArchiveStore struct {
 	snapshotPolicy    SnapshotPolicy
 	envFilter         func(string) bool
 	extraSecretKeys   []string
+	allowEnvKeys      []string
 	clock             func() time.Time
 
 	mu        sync.Mutex
@@ -234,6 +296,7 @@ func NewFileArchiveStore(cfg FileArchiveStoreConfig) (*FileArchiveStore, error) 
 		snapshotPolicy:    cfg.SnapshotPolicy,
 		envFilter:         cfg.EnvFilter,
 		extraSecretKeys:   append([]string(nil), cfg.ExtraSecretKeys...),
+		allowEnvKeys:      append([]string(nil), cfg.AllowEnvKeys...),
 		clock:             clk,
 	}, nil
 }
@@ -271,21 +334,32 @@ func (s *FileArchiveStore) Save(ctx context.Context, snap PersistedSession, vm V
 	}
 
 	// Inspect live VM bindings & optional value snapshots outside the store lock.
+	// Degrade gracefully on non-context inspection errors so logical metadata, CWD,
+	// Env, and History are still persisted cleanly.
 	if vm != nil {
 		bindings, snapshots, err := InspectAndExtractArchive(ctx, vm, s.snapshotPolicy)
 		if err != nil {
-			return nil, fmt.Errorf("host: inspect VM slots for archive %q: %w", key, err)
-		}
-		if len(bindings) > 0 {
-			rec.Bindings = bindings
-		}
-		if len(snapshots) > 0 {
-			rec.Snapshots = snapshots
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("host: inspect VM slots for archive %q: %w", key, err)
+			}
+			note := fmt.Sprintf("slot inspection skipped: %v", err)
+			if rec.Note == "" {
+				rec.Note = note
+			} else {
+				rec.Note += "; " + note
+			}
+		} else {
+			if len(bindings) > 0 {
+				rec.Bindings = bindings
+			}
+			if len(snapshots) > 0 {
+				rec.Snapshots = snapshots
+			}
 		}
 	}
 
 	// Filter secret env keys before persisting to disk.
-	filteredEnv, strippedKeys := FilterSecretEnv(snap.Env, s.envFilter, s.extraSecretKeys)
+	filteredEnv, strippedKeys := filterSecretEnvWithAllow(snap.Env, s.envFilter, s.extraSecretKeys, s.allowEnvKeys)
 	if len(strippedKeys) > 0 {
 		rec.FilteredEnvKeys = strippedKeys
 	}
@@ -371,11 +445,12 @@ func (s *FileArchiveStore) Load(ctx context.Context, key SessionKey) (*Persisted
 	}
 
 	var env diskArchiveEnvelope
-	if err := json.Unmarshal(raw, &env); err != nil {
-		return nil, fmt.Errorf("host: decode archive %q: %w", key, err)
-	}
-	if env.Version != ArchiveSchemaVersion {
-		return nil, fmt.Errorf("host: unsupported archive schema version %d for %q", env.Version, key)
+	if err := json.Unmarshal(raw, &env); err != nil || env.Version != ArchiveSchemaVersion {
+		// Remove corrupt or incompatible archive files so a damaged file never permanently
+		// bricks wake-up or CloseSession for this session key.
+		_ = os.Remove(filePath)
+		removeDirIfEmpty(scopePath)
+		return nil, nil
 	}
 	if env.Session.Key.Normalize() != key {
 		// Defensive hash-collision guard.
@@ -504,7 +579,7 @@ func (s *FileArchiveStore) ListAll(ctx context.Context) ([]PersistedSession, err
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if !entry.IsDir() {
+		if !entry.IsDir() || !isArchiveScopeDir(entry.Name()) {
 			continue
 		}
 		scopePath := filepath.Join(s.dir, entry.Name())
@@ -583,7 +658,7 @@ func (s *FileArchiveStore) pruneExpiredLocked(ctx context.Context, now time.Time
 		if err := ctx.Err(); err != nil {
 			return pruned, err
 		}
-		if !entry.IsDir() {
+		if !entry.IsDir() || !isArchiveScopeDir(entry.Name()) {
 			continue
 		}
 		scopePath := filepath.Join(s.dir, entry.Name())
@@ -607,7 +682,7 @@ func (s *FileArchiveStore) pruneExpiredLocked(ctx context.Context, now time.Time
 				continue
 			}
 			var env diskArchiveEnvelope
-			if err := json.Unmarshal(raw, &env); err != nil {
+			if err := json.Unmarshal(raw, &env); err != nil || env.Version != ArchiveSchemaVersion {
 				continue
 			}
 			if s.isExpired(env.Session.Archive.ArchivedAt, now) {
@@ -639,6 +714,18 @@ func (s *FileArchiveStore) pathsForKey(key SessionKey) (scopePath, filePath stri
 func scopeDirName(namespace string) string {
 	sum := sha256.Sum256([]byte("ns:" + namespace))
 	return "ns_" + hex.EncodeToString(sum[:])[:24]
+}
+
+func isArchiveScopeDir(name string) bool {
+	if len(name) != 27 || !strings.HasPrefix(name, "ns_") {
+		return false
+	}
+	for _, c := range name[3:] {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func sessionFileName(name string) string {

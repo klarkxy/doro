@@ -105,12 +105,15 @@ func TestFileArchiveStore_PersistenceScopeIsolationSecretFilterAndDisabled(t *te
 		TurnCount:    3,
 		CWD:          "/projects/alpha",
 		Env: map[string]string{
-			"APP_ENV":             "staging",
-			"DORO_API_KEY":        "sk-doro-super-secret",
-			"ANTHROPIC_API_KEY":   "sk-ant-secret",
-			"OPENAI_API_KEY":      "sk-openai-secret",
-			"GITHUB_TOKEN":        "ghp_secret_token",
-			"CORP_CUSTOM_SIGNING": "corp-secret-value",
+			"APP_ENV":               "staging",
+			"GIT_AUTHOR_NAME":       "A U Thor",
+			"TOKENIZERS_PARALLELISM": "false",
+			"DORO_API_KEY":          "sk-doro-super-secret",
+			"ANTHROPIC_API_KEY":     "sk-ant-secret",
+			"OPENAI_API_KEY":        "sk-openai-secret",
+			"GITHUB_TOKEN":          "ghp_secret_token",
+			"DATABASE_URL":          "postgres://u:pass@db/app",
+			"CORP_CUSTOM_SIGNING":   "corp-secret-value",
 		},
 		Archive: host.ArchiveRecord{
 			ArchivedAt:   clk.Now(),
@@ -153,8 +156,8 @@ func TestFileArchiveStore_PersistenceScopeIsolationSecretFilterAndDisabled(t *te
 		t.Fatalf("Save weirdKey: %v", err)
 	}
 
-	// Verify all secret keys were stripped and recorded only by name.
-	wantFiltered := []string{"ANTHROPIC_API_KEY", "CORP_CUSTOM_SIGNING", "DORO_API_KEY", "GITHUB_TOKEN", "OPENAI_API_KEY"}
+	// Verify all secret keys were stripped and recorded only by name (while GIT_AUTHOR_NAME / TOKENIZERS_PARALLELISM are preserved).
+	wantFiltered := []string{"ANTHROPIC_API_KEY", "CORP_CUSTOM_SIGNING", "DATABASE_URL", "DORO_API_KEY", "GITHUB_TOKEN", "OPENAI_API_KEY"}
 	if !reflect.DeepEqual(recA.FilteredEnvKeys, wantFiltered) {
 		t.Fatalf("FilteredEnvKeys = %v, want %v", recA.FilteredEnvKeys, wantFiltered)
 	}
@@ -188,9 +191,13 @@ func TestFileArchiveStore_PersistenceScopeIsolationSecretFilterAndDisabled(t *te
 		t.Fatalf("expected 3 archive files on disk, found %d", fileCount)
 	}
 
-	// Verify scope isolation on Load.
+	// Verify scope isolation on Load and preservation of non-secret GIT_AUTHOR_NAME / TOKENIZERS_PARALLELISM.
 	loadedA, err := store.Load(context.Background(), keyA)
-	if err != nil || loadedA == nil || loadedA.SessionID != "sess_alpha_1" || loadedA.Env["APP_ENV"] != "staging" || len(loadedA.Env) != 1 {
+	if err != nil || loadedA == nil || loadedA.SessionID != "sess_alpha_1" ||
+		loadedA.Env["APP_ENV"] != "staging" ||
+		loadedA.Env["GIT_AUTHOR_NAME"] != "A U Thor" ||
+		loadedA.Env["TOKENIZERS_PARALLELISM"] != "false" ||
+		len(loadedA.Env) != 3 {
 		t.Fatalf("Load keyA mismatch: loaded=%+v err=%v", loadedA, err)
 	}
 	loadedB, err := store.Load(context.Background(), keyB)
@@ -453,12 +460,18 @@ func TestColdArchive_TwoBeatWakeCrossRestartAndInWindowSessionControl(t *testing
 	mgr2, _ := buildManager(false)
 	defer mgr2.Close()
 
-	// Repo B's "work" session MUST be completely isolated from Repo A's archive.
-	rB, err := mgr2.Submit(context.Background(), keyB, mode.Request{Code: `"repo-b-fresh"`}, host.SubmitOptions{
+	// Repo B's "work" session MUST be completely isolated from Repo A's archive,
+	// and empty session.history() on Turn 1 must return [] (not null).
+	rB, err := mgr2.Submit(context.Background(), keyB, mode.Request{
+		Code: `const h = await require("session").history(); ({ isArr: Array.isArray(h), len: h.length })`,
+	}, host.SubmitOptions{
 		WakePolicy: host.WakeTwoBeat,
 	})
 	if err != nil || rB.WokeFromArchive || rB.SessionID == origID || rB.VMGeneration != 1 || !rB.CodeExecuted {
 		t.Fatalf("repo-b collided with repo-a archive: res=%+v err=%v", rB, err)
+	}
+	if rBMap, ok := rB.Result.Value.(map[string]any); !ok || rBMap["isArr"] != true || rBMap["len"] != int64(0) {
+		t.Fatalf("expected empty session.history() to return [], got %#v", rB.Result.Value)
 	}
 
 	// Beat 1 (MCP two-beat wake-up on Repo A's "work"):
@@ -483,10 +496,14 @@ func TestColdArchive_TwoBeatWakeCrossRestartAndInWindowSessionControl(t *testing
 		t.Fatalf("beat 1 mismatch: %+v", beat1)
 	}
 
-	// Verify CWD & non-secret Env survived restart while secret DORO_API_KEY was stripped.
+	// Verify CWD & non-secret Env survived restart while secret DORO_API_KEY was stripped,
+	// and lightweight SessionSnapshot omits raw Snapshots bytes (avoiding lock-held multi-MiB clones).
 	snapA, ok := mgr2.Get(keyA)
 	if !ok || snapA.CWD != "/repos/project-a/pkg" || snapA.Env["STAGE"] != "dev" || snapA.Env["DORO_API_KEY"] != "" {
 		t.Fatalf("cross-restart env mismatch: ok=%v snap=%+v", ok, snapA)
+	}
+	if snapA.LastArchive == nil || len(snapA.LastArchive.Snapshots) != 0 {
+		t.Fatalf("expected lightweight SessionSnapshot.LastArchive.Snapshots to be omitted, got %v", snapA.LastArchive)
 	}
 
 	// Beat 2 (zero extra params): executes directly on gen 2 VM under same SessionID,
@@ -631,5 +648,63 @@ func TestManager_ResolveSessionKeyUniqueAllocation(t *testing.T) {
 			t.Fatalf("invalid or duplicate allocated key: %+v", k)
 		}
 		seen[k.Name] = true
+	}
+}
+
+func TestFileArchiveStore_CorruptArchiveSelfHealsAndUnrelatedDirUntouched(t *testing.T) {
+	dir := t.TempDir()
+	// Place an unrelated directory + json file inside dir to ensure PruneExpired/ListAll never touch it.
+	unrelatedDir := filepath.Join(dir, "other_app")
+	if err := os.MkdirAll(unrelatedDir, 0o700); err != nil {
+		t.Fatalf("mkdir unrelated: %v", err)
+	}
+	unrelatedFile := filepath.Join(unrelatedDir, "keep.json")
+	if err := os.WriteFile(unrelatedFile, []byte(`{"version":1,"session":{"archive":{"archived_at":"2020-01-01T00:00:00Z"}}}`), 0o600); err != nil {
+		t.Fatalf("write unrelated: %v", err)
+	}
+
+	cfg := host.DefaultFileArchiveStoreConfig()
+	cfg.Dir = dir
+	store, err := host.NewFileArchiveStore(cfg)
+	if err != nil {
+		t.Fatalf("NewFileArchiveStore: %v", err)
+	}
+
+	// PruneExpired and ListAll must ignore non-ns_ directories.
+	if pruned, err := store.PruneExpired(context.Background()); err != nil || pruned != 0 {
+		t.Fatalf("PruneExpired touched unrelated dir: pruned=%d err=%v", pruned, err)
+	}
+	if _, err := os.Stat(unrelatedFile); err != nil {
+		t.Fatalf("unrelated file was deleted: %v", err)
+	}
+
+	// Save a valid archive, then corrupt it on disk; Load must self-heal and return (nil, nil) instead of bricking the key.
+	key := host.SessionKey{Namespace: "corrupt-ns", Name: "broken"}
+	if _, err := store.Save(context.Background(), host.PersistedSession{
+		SessionID: "sess_corrupt",
+		Key:       key,
+		Archive:   host.ArchiveRecord{ArchivedAt: time.Now(), Reason: host.ArchiveReasonManual, VMGeneration: 1},
+	}, nil); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	var archiveFile string
+	_ = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && path != unrelatedFile {
+			archiveFile = path
+		}
+		return nil
+	})
+	if archiveFile == "" {
+		t.Fatalf("expected archive file on disk")
+	}
+	if err := os.WriteFile(archiveFile, []byte("{corrupt-json"), 0o600); err != nil {
+		t.Fatalf("corrupt file: %v", err)
+	}
+
+	if got, err := store.Load(context.Background(), key); err != nil || got != nil {
+		t.Fatalf("Load corrupt archive = (%+v, %v), want (nil, nil)", got, err)
+	}
+	if _, err := os.Stat(archiveFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("corrupt archive file was not cleaned up: %v", err)
 	}
 }

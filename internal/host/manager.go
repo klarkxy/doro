@@ -392,18 +392,21 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 
 	m.withLock(func() {
 		if m.closed {
+			s.postTurn = postTurnNone
 			s.endBusyLocked()
 			busyReleased = true
 			preExecErr = ErrHostClosed
 			return
 		}
 		if s.closing || s.state == StateClosed || m.sessions[key] != s {
+			s.postTurn = postTurnNone
 			s.endBusyLocked()
 			busyReleased = true
 			preExecErr = ErrSessionClosed
 			return
 		}
 		if s.state != StateHot || s.vm == nil {
+			s.postTurn = postTurnNone
 			s.endBusyLocked()
 			busyReleased = true
 			preExecErr = ErrSessionClosed
@@ -418,6 +421,7 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 			s.twoBeatPending = true
 			s.twoBeatTurn = s.turnCount
 			s.twoBeatPrevArchive = cloneArchiveRecord(prevArchive)
+			s.postTurn = postTurnNone
 			s.endBusyLocked()
 			busyReleased = true
 			now := m.now()
@@ -514,6 +518,13 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 			s.endBusyLocked()
 			busyReleased = true
 			finalState = s.state
+			if submitErr != nil && ctx.Err() == nil {
+				if m.closed {
+					submitErr = errors.Join(ErrHostClosed, submitErr)
+				} else {
+					submitErr = errors.Join(ErrSessionClosed, submitErr)
+				}
+			}
 			return
 		}
 
@@ -578,14 +589,16 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 			submitErr = errors.Join(submitErr, actErr)
 		}
 	case postTurnReset:
-		resetSnap, actErr := m.completeScheduledReset(ctx, key, s, actOldVM, actResetSpec)
-		if actErr != nil {
-			finalState = StateArchived
-			submitErr = errors.Join(submitErr, actErr)
-		} else {
+		resetSnap, resetOK, actErr := m.completeScheduledReset(ctx, key, s, actOldVM, actResetSpec)
+		if resetOK {
 			finalState = resetSnap.State
 			finalVMGen = resetSnap.VMGeneration
 			finalVMID = resetSnap.VMID
+		} else {
+			finalState = StateArchived
+		}
+		if actErr != nil {
+			submitErr = errors.Join(submitErr, actErr)
 		}
 	default:
 		if postArchive != nil {
@@ -1302,7 +1315,7 @@ func (m *Manager) NewUniqueName(prefix string) string {
 	}
 	for {
 		seq := m.uniqueNameSeq.Add(1)
-		candidate := fmt.Sprintf("%s-%d-%s", clean, seq, randomHexSuffix(4))
+		candidate := fmt.Sprintf("%s-%d-%s", clean, seq, randomHexSuffix(8))
 		collision := false
 		m.withLock(func() {
 			for key := range m.sessions {
@@ -1885,6 +1898,7 @@ func (m *Manager) attachFreshVM(
 		}
 		m.withLock(func() {
 			m.releaseHotSlotLocked(s)
+			s.postTurn = postTurnNone
 			s.endBusyLocked()
 			if isCreated && s.state == "" && m.sessions[s.key] == s {
 				delete(m.sessions, s.key)
@@ -1911,6 +1925,7 @@ func (m *Manager) attachFreshVM(
 	m.withLock(func() {
 		if createErr != nil || m.closed || s.closing || s.state == StateClosed {
 			m.releaseHotSlotLocked(s)
+			s.postTurn = postTurnNone
 			s.endBusyLocked()
 			if isCreated && s.state == "" && m.sessions[s.key] == s {
 				delete(m.sessions, s.key)
@@ -2162,7 +2177,7 @@ func (m *Manager) schedulePostTurnAction(key SessionKey, action postTurnAction) 
 			err = ErrSessionNotFound
 			return
 		}
-		if !s.busy {
+		if !s.busy || s.opKind != opNone {
 			return
 		}
 		// Close takes precedence if both reset and close are requested during the same turn.
@@ -2231,7 +2246,7 @@ func (m *Manager) completeScheduledClose(ctx context.Context, key SessionKey, s 
 	return errors.Join(closeErr, delErr)
 }
 
-func (m *Manager) completeScheduledReset(ctx context.Context, key SessionKey, s *logicalSession, oldVM *managedVM, spec VMSpec) (SessionSnapshot, error) {
+func (m *Manager) completeScheduledReset(ctx context.Context, key SessionKey, s *logicalSession, oldVM *managedVM, spec VMSpec) (SessionSnapshot, bool, error) {
 	completed := false
 	var newVM *managedVM
 	var oldCloseErr error
@@ -2320,9 +2335,9 @@ func (m *Manager) completeScheduledReset(ctx context.Context, key SessionKey, s 
 				finalErr = errors.Join(finalErr, cErr)
 			}
 		}
-		return SessionSnapshot{}, finalErr
+		return SessionSnapshot{}, false, finalErr
 	}
-	return snap, oldCloseErr
+	return snap, true, oldCloseErr
 }
 
 func (m *Manager) restoreSessionArchive(ctx context.Context, key SessionKey, names []string) (RestoreReport, error) {
@@ -2378,7 +2393,10 @@ func (m *Manager) restoreSessionArchive(ctx context.Context, key SessionKey, nam
 		}, nil
 	}
 
-	var restoredNames []string
+	var (
+		restoredNames []string
+		decodeTargets []string
+	)
 	if vm != nil {
 		if restorer, ok := findSlotRestorer(vm.raw); ok {
 			vmCtx, cancelVM := m.deriveRunContext(ctx)
@@ -2388,37 +2406,52 @@ func (m *Manager) restoreSessionArchive(ctx context.Context, key SessionKey, nam
 				return RestoreReport{}, fmt.Errorf("host: restore slots into VM for %q: %w", key, err)
 			}
 			restoredNames = append(restoredNames, vmReport.Restored...)
+			decodeTargets = append(decodeTargets, vmReport.Restored...)
 			skipped = append(skipped, vmReport.Skipped...)
 		} else {
 			for name := range toRestore {
-				restoredNames = append(restoredNames, name)
+				decodeTargets = append(decodeTargets, name)
+				skipped = append(skipped, SkippedBinding{
+					Name:   name,
+					Reason: "no SlotRestorer attached; snapshot value returned in values only",
+				})
 			}
 		}
 	} else {
 		for name := range toRestore {
-			restoredNames = append(restoredNames, name)
+			decodeTargets = append(decodeTargets, name)
+			skipped = append(skipped, SkippedBinding{
+				Name:   name,
+				Reason: "no live VM attached; snapshot value returned in values only",
+			})
 		}
 	}
 
 	slices.Sort(restoredNames)
-	slices.SortFunc(skipped, func(a, b SkippedBinding) int {
-		return cmp.Compare(a.Name, b.Name)
-	})
+	slices.Sort(decodeTargets)
 
-	values := make(map[string]any, len(restoredNames))
-	finalRestored := make([]string, 0, len(restoredNames))
+	values := make(map[string]any, len(decodeTargets))
+	restoredSet := make(map[string]bool, len(restoredNames))
 	for _, name := range restoredNames {
+		restoredSet[name] = true
+	}
+	finalRestored := make([]string, 0, len(restoredNames))
+	for _, name := range decodeTargets {
 		raw, ok := toRestore[name]
 		if !ok {
 			continue
 		}
 		var decoded any
 		if err := json.Unmarshal(raw, &decoded); err != nil {
-			skipped = append(skipped, SkippedBinding{Name: name, Reason: fmt.Sprintf("decode snapshot JSON: %v", err)})
+			if restoredSet[name] {
+				skipped = append(skipped, SkippedBinding{Name: name, Reason: fmt.Sprintf("decode snapshot JSON: %v", err)})
+			}
 			continue
 		}
 		values[name] = decoded
-		finalRestored = append(finalRestored, name)
+		if restoredSet[name] {
+			finalRestored = append(finalRestored, name)
+		}
 	}
 	if len(values) == 0 {
 		values = nil

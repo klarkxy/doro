@@ -155,7 +155,7 @@ func (s *logicalSession) snapshotLocked() SessionSnapshot {
 		History:      cloneHistory(s.history),
 		CreatedAt:    s.createdAt,
 		LastActiveAt: s.lastActiveAt,
-		LastArchive:  cloneArchiveRecord(s.lastArchive),
+		LastArchive:  cloneArchiveMetadata(s.lastArchive),
 	}
 }
 

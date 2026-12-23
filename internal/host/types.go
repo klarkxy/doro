@@ -381,6 +381,22 @@ func cloneSnapshotMap(in map[string]json.RawMessage) map[string]json.RawMessage 
 	return out
 }
 
+func cloneArchiveMetadata(in *ArchiveRecord) *ArchiveRecord {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	cp.Snapshots = nil
+	if len(in.Bindings) > 0 {
+		cp.Bindings = append([]BindingSummary(nil), in.Bindings...)
+	}
+	if len(in.FilteredEnvKeys) > 0 {
+		cp.FilteredEnvKeys = append([]string(nil), in.FilteredEnvKeys...)
+	}
+	cp.Extra = deepCloneAnyMap(in.Extra)
+	return &cp
+}
+
 func cloneArchiveRecord(in *ArchiveRecord) *ArchiveRecord {
 	if in == nil {
 		return nil

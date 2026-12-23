@@ -80,8 +80,9 @@ func (m *Manager) SessionControl(key SessionKey) *SessionControl {
 }
 
 // ResolveSessionKey resolves a caller-supplied session name within namespace.
-// If rawName equals SessionNameNew ("new"), a fresh collision-free session name is
-// allocated via NewUniqueName and allocated=true is returned.
+// If rawName equals SessionNameNew ("new"), a fresh unique session name (combining
+// a monotonic sequence with 64 bits of crypto/rand entropy) is allocated via
+// NewUniqueName and allocated=true is returned.
 func (m *Manager) ResolveSessionKey(namespace, rawName string) (key SessionKey, allocated bool, err error) {
 	ns := strings.TrimSpace(namespace)
 	if ns != "" {
@@ -153,10 +154,14 @@ func (c *SessionControl) Restore(ctx context.Context, names []string) (RestoreRe
 
 // History returns public turn records preserved across VM generations.
 // When limit > 0, at most the most recent limit records are returned.
+// Always returns a non-nil slice so JS callers receive [] rather than null.
 func (c *SessionControl) History(limit int) ([]TurnRecord, error) {
 	snap, ok := c.mgr.Get(c.key)
 	if !ok {
 		return nil, ErrSessionNotFound
+	}
+	if len(snap.History) == 0 {
+		return []TurnRecord{}, nil
 	}
 	if limit > 0 && len(snap.History) > limit {
 		return append([]TurnRecord(nil), snap.History[len(snap.History)-limit:]...), nil
@@ -378,6 +383,9 @@ func structToPlainSlice(v any) ([]any, error) {
 	var out []any
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, err
+	}
+	if out == nil {
+		return []any{}, nil
 	}
 	return out, nil
 }

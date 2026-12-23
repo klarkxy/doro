@@ -22,6 +22,10 @@ type HostFuncOptions struct {
 	// Name identifies this capability in diagnostic and error messages.
 	Name string
 
+	// Description optionally provides a concise one-line usage summary read directly
+	// by help(fn) and help(module).
+	Description string
+
 	// Sync opts into synchronous execution directly on the JS event loop goroutine.
 	// By default (Sync == false), host functions are async: they return a JS Promise,
 	// execute the Go handler in a goroutine, and settle the Promise back on the VM
@@ -53,6 +57,7 @@ type HostFuncOptions struct {
 // (maps, slices, primitives) can never construct or forge a HostFunc.
 type HostFunc struct {
 	name         string
+	description  string
 	sync         bool
 	minArgs      int
 	maxArgs      int
@@ -66,6 +71,7 @@ type HostFunc struct {
 func NewHostFunc(opts HostFuncOptions, handler HostFuncHandler) *HostFunc {
 	return &HostFunc{
 		name:         opts.Name,
+		description:  opts.Description,
 		sync:         opts.Sync,
 		minArgs:      opts.MinArgs,
 		maxArgs:      opts.MaxArgs,
@@ -95,6 +101,14 @@ func (h *HostFunc) Name() string {
 		return ""
 	}
 	return h.name
+}
+
+// Description returns the optional one-line usage description surfaced by help().
+func (h *HostFunc) Description() string {
+	if h == nil {
+		return ""
+	}
+	return h.description
 }
 
 // IsSync reports whether this host function explicitly opted into synchronous execution.
@@ -262,21 +276,21 @@ func (r *Runtime) BindNativeExports(vm *goja.Runtime, moduleName string, exports
 	if err != nil {
 		return nil, err
 	}
-	return r.materializeObject(vm, prepared.entries, fmt.Sprintf("module %q", moduleName)), nil
+	return r.materializeObject(vm, prepared.entries, fmt.Sprintf("module %q", moduleName), true), nil
 }
 
 func (r *Runtime) materializeInputs(vm *goja.Runtime, prepared *preparedObject) *goja.Object {
 	if prepared == nil {
 		return vm.NewObject()
 	}
-	return r.materializeObject(vm, prepared.entries, "inputs")
+	return r.materializeObject(vm, prepared.entries, "inputs", false)
 }
 
-func (r *Runtime) materializeObject(vm *goja.Runtime, entries []preparedEntry, path string) *goja.Object {
+func (r *Runtime) materializeObject(vm *goja.Runtime, entries []preparedEntry, path string, isNative bool) *goja.Object {
 	obj := vm.NewObject()
 	for _, entry := range entries {
 		childPath := path + "." + entry.key
-		jsVal := r.materializeValue(vm, entry.val, childPath)
+		jsVal := r.materializeValue(vm, entry.val, childPath, isNative)
 		// DefineDataProperty installs an own data property even for keys like "__proto__",
 		// preventing prototype-chain mutation.
 		_ = obj.DefineDataProperty(entry.key, jsVal, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
@@ -284,7 +298,7 @@ func (r *Runtime) materializeObject(vm *goja.Runtime, entries []preparedEntry, p
 	return obj
 }
 
-func (r *Runtime) materializeValue(vm *goja.Runtime, pv preparedValue, path string) goja.Value {
+func (r *Runtime) materializeValue(vm *goja.Runtime, pv preparedValue, path string, isNative bool) goja.Value {
 	switch pv.kind {
 	case kindNull:
 		return goja.Null()
@@ -299,22 +313,28 @@ func (r *Runtime) materializeValue(vm *goja.Runtime, pv preparedValue, path stri
 	case kindArray:
 		elems := make([]any, len(pv.arrVal))
 		for i, item := range pv.arrVal {
-			elems[i] = r.materializeValue(vm, item, fmt.Sprintf("%s[%d]", path, i))
+			elems[i] = r.materializeValue(vm, item, fmt.Sprintf("%s[%d]", path, i), isNative)
 		}
 		return vm.NewArray(elems...)
 	case kindObject:
-		return r.materializeObject(vm, pv.objVal, path)
+		return r.materializeObject(vm, pv.objVal, path, isNative)
 	case kindHostFunc:
-		return r.wrapHostFunc(vm, pv.fnVal, path)
+		return r.wrapHostFunc(vm, pv.fnVal, path, isNative)
 	default:
 		return goja.Undefined()
 	}
 }
 
-func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string) goja.Value {
+func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNative bool) goja.Value {
 	name := hf.displayName(path)
-	return vm.ToValue(func(call goja.FunctionCall) goja.Value {
+	fnVal := vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		args, valErr := extractJSArgs(r.objectProto, call.Arguments, r.inputLimits)
+		if !r.loop.IsBackgroundExecution() {
+			if scope := r.getScope(r.loop.CurrentExecScope()); scope != nil && scope.exitRequested.Load() {
+				r.loop.SelfInterrupt(scope.seq, exitInterrupt{code: int(scope.exitCode.Load())})
+				return goja.Undefined()
+			}
+		}
 		if valErr == nil {
 			valErr = hf.validateArityAndCustom(args)
 		}
@@ -342,7 +362,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string) goja
 			if retErr != nil {
 				panic(newJSHostError(vm, name, retErr))
 			}
-			return r.materializeValue(vm, retNode, name+" return")
+			return r.materializeValue(vm, retNode, name+" return", false)
 		}
 
 		// Default async path: create Promise on the event loop, run business handler
@@ -390,12 +410,21 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string) goja
 			}
 
 			scheduleSettle(func(vm *goja.Runtime) {
-				_ = resolve(r.materializeValue(vm, retNode, name+" return"))
+				_ = resolve(r.materializeValue(vm, retNode, name+" return", false))
 			})
 		}()
 
 		return vm.ToValue(promise)
 	})
+	if fnObj, ok := fnVal.(*goja.Object); ok {
+		r.recordHostDoc(fnObj, hostDoc{
+			Name:        name,
+			Description: hf.description,
+			Sync:        hf.sync,
+			Native:      isNative,
+		})
+	}
+	return fnVal
 }
 
 func invokeHostHandler(ctx context.Context, hf *HostFunc, args []any) (res any, err error) {

@@ -8,11 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/klarkxy/doro/internal/debuglog"
+	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/mode"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -24,8 +27,17 @@ const (
 	// RunCodeToolName is the sole MCP tool exposed by doro mcp in v0.1.
 	RunCodeToolName = "run_code"
 
-	// DefaultMaxSessions is the default cap on concurrent named sessions.
-	DefaultMaxSessions = 16
+	// DefaultMaxHotVMs is the default cap on simultaneously live Hot VMs (64).
+	DefaultMaxHotVMs = host.DefaultMaxHotVMs
+
+	// DefaultMaxSessions is a deprecated alias for DefaultMaxHotVMs kept for compatibility.
+	DefaultMaxSessions = DefaultMaxHotVMs
+
+	// DefaultIdleTTL is the default foreground inactivity duration before demoting an idle Hot VM (30m).
+	DefaultIdleTTL = host.DefaultIdleTTL
+
+	// DefaultArchiveRetention is the default disk retention period for cold session archives (7 days).
+	DefaultArchiveRetention = host.DefaultArchiveRetention
 
 	// DefaultTimeout is the default per-call execution timeout for doro mcp (120s).
 	DefaultTimeout = 120 * time.Second
@@ -33,19 +45,25 @@ const (
 	// DefaultMaxLogBytes is the default foreground/background log budget for doro mcp (32 KiB).
 	DefaultMaxLogBytes = 32 * 1024
 
-	maxTimedOutHistory = 1024
+	maxDestroyedHistory = 1024
 )
 
 // ErrTrustModeRequired is returned when starting the MCP server without explicit --trust-mode.
 var ErrTrustModeRequired = errors.New("refusing to start doro mcp without --trust-mode: v0.1 executes JavaScript in-process without isolation or approval; pass --trust-mode to acknowledge trusted execution")
 
-// Config configures the MCP stdio server.
+// Config configures the MCP stdio server backed by host.Manager.
 type Config struct {
 	// Version is advertised in the MCP server Implementation metadata.
 	Version string
 
 	// TrustMode must be explicitly true to start the server (--trust-mode).
 	TrustMode bool
+
+	// Presets lists mounted preset names (e.g. ["coding"]) for dynamic tools/list introspection.
+	Presets []string
+
+	// MCPServerNames lists mounted downstream MCP server names for dynamic tools/list introspection.
+	MCPServerNames []string
 
 	// ModulesDir optionally mounts a local directory as read-only virtual CommonJS modules.
 	// When empty (and Modules is nil), no modules are available to require().
@@ -55,12 +73,68 @@ type Config struct {
 	// When non-nil, it takes precedence over ModulesDir.
 	Modules mode.ModuleRegistry
 
+	// ModuleFactory optionally constructs a per-VM ModuleRegistry (and optional per-VM
+	// cleanup callback) from VMSpec so session-specific Env overrides can be materialized
+	// into presets while keeping shared bridges (e.g. downstream MCP servers) intact.
+	// When nil, the static Modules / ModulesDir registry is used directly.
+	ModuleFactory func(ctx context.Context, spec host.VMSpec) (mode.ModuleRegistry, func() error, error)
+
 	// HasLocalModules indicates that a caller-supplied Modules registry already
 	// includes a local directory loader (such as --modules-dir wired by the CLI).
 	HasLocalModules bool
 
-	// MaxSessions bounds the number of active named sessions. Zero uses DefaultMaxSessions (16).
+	// WorkDirs optionally supplies workspace root directories used to derive the
+	// default session Namespace (when Namespace is empty) and default session CWD.
+	WorkDirs []string
+
+	// Namespace optionally overrides the logical session namespace used for scope isolation.
+	Namespace string
+
+	// MaxHotVMs bounds simultaneously live Hot VMs in the Host pool.
+	// Zero uses DefaultMaxHotVMs (64) unless UnlimitedHotVMs is true.
+	MaxHotVMs int
+
+	// UnlimitedHotVMs disables the Hot VM cap (equivalent to --max-hot-vms 0).
+	UnlimitedHotVMs bool
+
+	// MaxSessions is a deprecated alias for MaxHotVMs.
+	// Setting both MaxHotVMs and MaxSessions to different positive values is rejected.
 	MaxSessions int
+
+	// IdleTTL is the foreground-inactivity duration after which an idle Hot session
+	// is demoted to StateArchived. Zero uses DefaultIdleTTL (30m) unless DisableIdleTTL is true.
+	IdleTTL time.Duration
+
+	// DisableIdleTTL disables automatic idle VM demotion (equivalent to --idle-ttl 0).
+	DisableIdleTTL bool
+
+	// ReapInterval optionally overrides the background idle reaper interval (primarily for tests).
+	ReapInterval time.Duration
+
+	// DisableReaper disables the background idle reaper goroutine (primarily for deterministic tests).
+	DisableReaper bool
+
+	// ArchiveDir sets the disk directory for cold session archives (e.g. ~/.doro/sessions).
+	// When empty and ArchiveStore is nil, disk persistence defaults to disabled so embedded
+	// callers and tests do not write to the user's home directory unless configured (CLI wires
+	// host.DefaultArchiveDir() unless --no-archive is set).
+	ArchiveDir string
+
+	// DisableArchive explicitly disables disk archive persistence (equivalent to --no-archive).
+	DisableArchive bool
+
+	// ArchiveRetention sets cold archive disk retention. Zero uses DefaultArchiveRetention (7d)
+	// unless ArchiveNoExpiration is true.
+	ArchiveRetention time.Duration
+
+	// ArchiveNoExpiration disables expiration of disk archives (equivalent to --archive-retention 0).
+	ArchiveNoExpiration bool
+
+	// ArchiveStore optionally injects a custom host.ArchiveStore (takes precedence over ArchiveDir).
+	ArchiveStore host.ArchiveStore
+
+	// Clock optionally injects a time source for deterministic IdleTTL/retention tests.
+	Clock func() time.Time
 
 	// Timeout bounds each run_code execution. Zero uses DefaultTimeout (120s)
 	// unless NoTimeout is true.
@@ -95,7 +169,7 @@ type Config struct {
 type RunCodeInput struct {
 	Code      string         `json:"code" jsonschema:"JavaScript source code to evaluate in the session"`
 	Inputs    map[string]any `json:"inputs,omitempty" jsonschema:"Optional JSON object exposed to the script as per-turn inputs"`
-	Session   string         `json:"session,omitempty" jsonschema:"Optional named session to persist variables across calls; omit for an ephemeral one-shot window"`
+	Session   string         `json:"session,omitempty" jsonschema:"Optional named session to persist variables across calls; pass \"new\" for a unique Host-allocated session name, or omit for an ephemeral one-shot window"`
 	TimeoutMS *int64         `json:"timeout_ms,omitempty" jsonschema:"Optional per-call execution timeout in milliseconds (0 = no timeout; overrides server default)"`
 }
 
@@ -103,6 +177,7 @@ type RunCodeInput struct {
 type RunCodeOutput struct {
 	Session                 string          `json:"session,omitempty"`
 	SessionID               string          `json:"session_id,omitempty"`
+	VMGeneration            int             `json:"vm_generation,omitempty"`
 	SessionRebuilt          bool            `json:"session_rebuilt,omitempty"`
 	Notice                  string          `json:"notice,omitempty"`
 	StatePartial            bool            `json:"state_partial,omitempty"`
@@ -123,31 +198,64 @@ type RunCodeOutput struct {
 	Error                   *mode.Error     `json:"error,omitempty"`
 }
 
-// Server exposes doro mode over MCP stdio with a single run_code tool.
+// Server exposes doro mode over MCP stdio with a single run_code tool backed by host.Manager.
 type Server struct {
 	cfg            Config
 	modeOpts       mode.Options
 	defaultTimeout time.Duration
-	maxSessions    int
+	namespace      string
+	hostMgr        *host.Manager
+	archiveStore   host.ArchiveStore
 	debugRec       *debuglog.Recorder
 	mcpServer      *mcp.Server
 
 	mu              sync.Mutex
-	sessions        map[string]*mode.Session
-	destroyedReason map[string]string
+	inFlightKeys    map[host.SessionKey]struct{}
+	destroyedReason map[host.SessionKey]string
 	closed          bool
 }
 
-// New validates cfg, mounts any configured --modules-dir, and creates a ready MCP Server.
+// New validates cfg, mounts any configured --modules-dir, initializes host.Manager,
+// and creates a ready MCP Server.
 func New(cfg Config) (*Server, error) {
 	if !cfg.TrustMode {
 		return nil, ErrTrustModeRequired
 	}
+	if cfg.MaxHotVMs < 0 {
+		return nil, fmt.Errorf("invalid --max-hot-vms %d: must be >= 0", cfg.MaxHotVMs)
+	}
 	if cfg.MaxSessions < 0 {
-		return nil, fmt.Errorf("invalid --max-sessions %d: must be >= 1", cfg.MaxSessions)
+		return nil, fmt.Errorf("invalid --max-sessions %d: must be >= 0", cfg.MaxSessions)
+	}
+	if cfg.MaxHotVMs > 0 && cfg.MaxSessions > 0 && cfg.MaxHotVMs != cfg.MaxSessions {
+		return nil, fmt.Errorf("conflicting hot VM pool caps: max_hot_vms (%d) != max_sessions (%d)", cfg.MaxHotVMs, cfg.MaxSessions)
+	}
+	if cfg.UnlimitedHotVMs && (cfg.MaxHotVMs > 0 || cfg.MaxSessions > 0) {
+		return nil, errors.New("conflicting hot VM pool caps: UnlimitedHotVMs cannot be combined with a positive MaxHotVMs/MaxSessions")
+	}
+	if cfg.IdleTTL < 0 {
+		return nil, fmt.Errorf("invalid --idle-ttl %s: must be >= 0", cfg.IdleTTL)
+	}
+	if cfg.DisableIdleTTL && cfg.IdleTTL > 0 {
+		return nil, fmt.Errorf("conflicting idle TTL config: DisableIdleTTL cannot be combined with IdleTTL=%s", cfg.IdleTTL)
+	}
+	if cfg.ReapInterval < 0 {
+		return nil, fmt.Errorf("invalid reap interval %s: must be >= 0", cfg.ReapInterval)
+	}
+	if cfg.ArchiveRetention < 0 {
+		return nil, fmt.Errorf("invalid --archive-retention %s: must be >= 0", cfg.ArchiveRetention)
+	}
+	if cfg.ArchiveNoExpiration && cfg.ArchiveRetention > 0 {
+		return nil, fmt.Errorf("conflicting archive retention config: ArchiveNoExpiration cannot be combined with ArchiveRetention=%s", cfg.ArchiveRetention)
+	}
+	if cfg.DisableArchive && strings.TrimSpace(cfg.ArchiveDir) != "" {
+		return nil, errors.New("conflicting archive config: --no-archive cannot be combined with --archive-dir")
 	}
 	if cfg.Timeout < 0 {
 		return nil, fmt.Errorf("invalid --timeout %s: must be >= 0", cfg.Timeout)
+	}
+	if cfg.NoTimeout && cfg.Timeout > 0 {
+		return nil, fmt.Errorf("conflicting timeout config: NoTimeout cannot be combined with Timeout=%s", cfg.Timeout)
 	}
 	if cfg.MaxResultBytes < 0 {
 		return nil, fmt.Errorf("invalid --max-result-bytes %d: must be > 0", cfg.MaxResultBytes)
@@ -156,10 +264,24 @@ func New(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("invalid --max-log-bytes %d: must be > 0", cfg.MaxLogBytes)
 	}
 
-	maxSessions := cfg.MaxSessions
-	if maxSessions == 0 {
-		maxSessions = DefaultMaxSessions
+	maxHotVMs := cfg.MaxHotVMs
+	if cfg.UnlimitedHotVMs {
+		maxHotVMs = 0
+	} else if maxHotVMs == 0 {
+		if cfg.MaxSessions > 0 {
+			maxHotVMs = cfg.MaxSessions
+		} else {
+			maxHotVMs = DefaultMaxHotVMs
+		}
 	}
+
+	idleTTL := cfg.IdleTTL
+	if cfg.DisableIdleTTL {
+		idleTTL = 0
+	} else if idleTTL == 0 {
+		idleTTL = DefaultIdleTTL
+	}
+
 	timeout := cfg.Timeout
 	if cfg.NoTimeout {
 		timeout = 0
@@ -186,30 +308,127 @@ func New(cfg Config) (*Server, error) {
 		hasLocalModules = true
 	}
 
+	var virtualModules []string
+	if hasLocalModules && strings.TrimSpace(cfg.ModulesDir) != "" {
+		virtualModules = ScanDirModuleNames(cfg.ModulesDir)
+	}
+
+	ns := strings.TrimSpace(cfg.Namespace)
+	if ns == "" && len(cfg.WorkDirs) > 0 {
+		ns = host.NamespaceForWorkspaces(cfg.WorkDirs...)
+	}
+
+	defaultCWD := ""
+	if len(cfg.WorkDirs) > 0 {
+		if raw := strings.TrimSpace(cfg.WorkDirs[0]); raw != "" {
+			if abs, err := filepath.Abs(raw); err == nil {
+				raw = abs
+			}
+			if resolved, err := filepath.EvalSymlinks(raw); err == nil {
+				raw = resolved
+			}
+			defaultCWD = filepath.Clean(raw)
+		}
+	}
+
+	store := cfg.ArchiveStore
+	if store == nil {
+		retention := cfg.ArchiveRetention
+		if cfg.ArchiveNoExpiration {
+			retention = 0
+		} else if retention == 0 {
+			retention = DefaultArchiveRetention
+		}
+		archiveDir := strings.TrimSpace(cfg.ArchiveDir)
+		disabled := cfg.DisableArchive || archiveDir == ""
+		fileStore, err := host.NewFileArchiveStore(host.FileArchiveStoreConfig{
+			Dir:               archiveDir,
+			Disabled:          disabled,
+			Retention:         retention,
+			AutoPruneInterval: host.DefaultAutoPruneInterval,
+			SnapshotPolicy:    host.DefaultSnapshotPolicy(),
+			Clock:             cfg.Clock,
+		})
+		if err != nil {
+			return nil, err
+		}
+		store = fileStore
+	}
+
+	baseModeOpts := mode.Options{
+		InterruptGrace:        cfg.InterruptGrace,
+		Modules:               reg,
+		ModuleLimits:          cfg.ModuleLimits,
+		InputLimits:           cfg.InputLimits,
+		MaxResultBytes:        maxResultBytes,
+		MaxLogBytes:           maxLogBytes,
+		MaxBackgroundLogBytes: maxLogBytes,
+	}
+
+	var hostMgr *host.Manager
+	vmFactory := func(ctx context.Context, spec host.VMSpec) (host.VM, error) {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		baseReg := baseModeOpts.Modules
+		var cleanup func() error
+		if cfg.ModuleFactory != nil {
+			perVMReg, perVMCleanup, err := cfg.ModuleFactory(ctx, spec)
+			if err != nil {
+				if perVMCleanup != nil {
+					_ = perVMCleanup()
+				}
+				return nil, err
+			}
+			baseReg = perVMReg
+			cleanup = perVMCleanup
+		}
+		return newMCPSessionVM(ctx, mcpVMBuildConfig{
+			ModeOpts:       baseModeOpts,
+			BaseRegistry:   baseReg,
+			Cleanup:        cleanup,
+			HostMgr:        hostMgr,
+			Spec:           spec,
+			VirtualModules: virtualModules,
+		})
+	}
+
+	var err error
+	hostMgr, err = host.NewManager(host.Config{
+		MaxHotVMs:     maxHotVMs,
+		IdleTTL:       idleTTL,
+		ReapInterval:  cfg.ReapInterval,
+		DisableReaper: cfg.DisableReaper,
+		DefaultCWD:    defaultCWD,
+		ModeOptions:   baseModeOpts,
+		VMFactory:     vmFactory,
+		ArchiveStore:  store,
+		Clock:         cfg.Clock,
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	ver := strings.TrimSpace(cfg.Version)
 	if ver == "" {
 		ver = "v0.1.0-dev"
 	}
 
 	s := &Server{
-		cfg: cfg,
-		modeOpts: mode.Options{
-			InterruptGrace:        cfg.InterruptGrace,
-			Modules:               reg,
-			ModuleLimits:          cfg.ModuleLimits,
-			InputLimits:           cfg.InputLimits,
-			MaxResultBytes:        maxResultBytes,
-			MaxLogBytes:           maxLogBytes,
-			MaxBackgroundLogBytes: maxLogBytes,
-		},
+		cfg:             cfg,
+		modeOpts:        baseModeOpts,
 		defaultTimeout:  timeout,
-		maxSessions:     maxSessions,
+		namespace:       ns,
+		hostMgr:         hostMgr,
+		archiveStore:    store,
 		debugRec:        cfg.DebugRecorder,
-		sessions:        make(map[string]*mode.Session),
-		destroyedReason: make(map[string]string),
+		inFlightKeys:    make(map[host.SessionKey]struct{}),
+		destroyedReason: make(map[host.SessionKey]string),
 	}
 
-	toolDesc, serverInstructions := describeMCPCapabilities(reg, hasLocalModules)
+	toolDesc, serverInstructions := describeMCPCapabilities(reg, hasLocalModules, virtualModules, cfg.Presets, cfg.MCPServerNames)
 
 	s.mcpServer = mcp.NewServer(&mcp.Implementation{
 		Name:    "doro",
@@ -232,41 +451,96 @@ func New(cfg Config) (*Server, error) {
 	return s, nil
 }
 
-func describeMCPCapabilities(reg mode.ModuleRegistry, hasModulesDir bool) (toolDesc, serverInstructions string) {
+func describeMCPCapabilities(reg mode.ModuleRegistry, hasModulesDir bool, virtualModules, presets, mcpServerNames []string) (toolDesc, serverInstructions string) {
 	var native []string
 	if reg != nil {
 		native = reg.ListNative()
 	}
 
 	var mountParts []string
+	if len(presets) > 0 && reg != nil {
+		var verifiedPresets []string
+		for _, p := range presets {
+			name := strings.TrimSpace(p)
+			if name == "" || slices.Contains(verifiedPresets, name) {
+				continue
+			}
+			if _, ok := reg.LookupNative(name); ok {
+				verifiedPresets = append(verifiedPresets, name)
+			}
+		}
+		if len(verifiedPresets) > 0 {
+			slices.Sort(verifiedPresets)
+			mountParts = append(mountParts, fmt.Sprintf("presets (%s)", strings.Join(verifiedPresets, ", ")))
+		}
+	}
 	if len(native) > 0 {
 		mountParts = append(mountParts, fmt.Sprintf("mounted modules (%s)", strings.Join(native, ", ")))
 	}
+	if reg != nil {
+		var verifiedMCP []string
+		for _, name := range mcpServerNames {
+			n := strings.TrimSpace(name)
+			if n == "" {
+				continue
+			}
+			if _, ok := reg.LookupNative("mcp/" + n); ok && !slices.Contains(verifiedMCP, n) {
+				verifiedMCP = append(verifiedMCP, n)
+			}
+		}
+		for _, modName := range native {
+			if srvName, ok := strings.CutPrefix(modName, "mcp/"); ok && srvName != "" && !slices.Contains(verifiedMCP, srvName) {
+				verifiedMCP = append(verifiedMCP, srvName)
+			}
+		}
+		if len(verifiedMCP) > 0 {
+			slices.Sort(verifiedMCP)
+			mountParts = append(mountParts, fmt.Sprintf("downstream MCP servers (%s)", strings.Join(verifiedMCP, ", ")))
+		}
+	}
 	if hasModulesDir {
-		mountParts = append(mountParts, "local virtual modules")
+		if len(virtualModules) > 0 {
+			const maxList = 8
+			shown := virtualModules
+			suffix := ""
+			if len(shown) > maxList {
+				shown = shown[:maxList]
+				suffix = fmt.Sprintf(", +%d more", len(virtualModules)-maxList)
+			}
+			mountParts = append(mountParts, fmt.Sprintf("local virtual modules (%s%s)", strings.Join(shown, ", "), suffix))
+		} else {
+			mountParts = append(mountParts, "local virtual modules")
+		}
 	}
 
+	sessionGuide := `Omit session for a one-shot run, pass a session name or session_id to keep state across calls, or pass session: "new" to allocate a unique collision-free session name (recommended for parallel subagents). ` +
+		`Named sessions expose session.archive(), session.restore(), session.reset(), session.close(), session.history(), and session.status(); ` +
+		`doro mcp does not spawn subagents (orchestration stays with the host harness).`
+
 	if len(mountParts) > 0 {
-		mounted := strings.Join(mountParts, " and ")
+		mounted := strings.Join(mountParts, ", ")
 		toolDesc = fmt.Sprintf(
 			"Execute JavaScript in a powerful, open-ended doro window with require() access to %s. "+
-				"Omit session for a one-shot run, or provide a session name to keep variables and state across calls. "+
+				"%s Call help() or require.available() inside the window to inspect available capabilities. "+
 				"Reach for this whenever writing code is cleaner, faster, or more expressive than chaining individual tools—such as multi-step analysis, batch inspection, data processing, scripting, or open-ended exploration.",
 			mounted,
+			sessionGuide,
 		)
 		serverInstructions = fmt.Sprintf(
 			"doro provides a powerful, open-ended JavaScript window via run_code with require() access to %s. "+
-				"Feel free to reach for it whenever solving a task in code is cleaner or faster than chaining separate tools; use a named session to keep state across turns.",
+				"Feel free to reach for it whenever solving a task in code is cleaner or faster than chaining separate tools; use a named session (or session: \"new\" for parallel workers) to keep state across turns, and inspect capabilities with help() or require.available(). "+
+				"Subagent orchestration is intentionally disabled in doro mcp.",
 			mounted,
 		)
 		return toolDesc, serverInstructions
 	}
 
 	toolDesc = "Execute JavaScript in a flexible, open-ended doro window. " +
-		"Omit session for a one-shot run, or provide a session name to keep variables and state across calls. " +
+		sessionGuide + " Call help() inside the window for runtime guidance. " +
 		"Reach for this whenever writing code is cleaner or faster for computation, parsing, transformation, or multi-step exploration."
 	serverInstructions = "doro provides a flexible, open-ended JavaScript window via run_code. " +
-		"Feel free to reach for it for computation, parsing, data transformation, or multi-step exploration; use a named session to keep state across turns."
+		"Feel free to reach for it for computation, parsing, data transformation, or multi-step exploration; use a named session (or session: \"new\" for parallel workers) to keep state across turns. " +
+		"Subagent orchestration is intentionally disabled in doro mcp."
 	return toolDesc, serverInstructions
 }
 
@@ -283,7 +557,7 @@ var runCodeInputSchema = json.RawMessage(`{
 		},
 		"session": {
 			"type": "string",
-			"description": "Optional named session to persist variables across calls; omit for an ephemeral one-shot window"
+			"description": "Optional named session to persist variables across calls; pass \"new\" for a unique Host-allocated session name, or omit for an ephemeral one-shot window"
 		},
 		"timeout_ms": {
 			"type": "integer",
@@ -300,20 +574,27 @@ func (s *Server) Config() Config {
 	return s.cfg
 }
 
-// ActiveSessions returns the number of currently active named sessions.
-func (s *Server) ActiveSessions() int {
-	s.mu.Lock()
-	n := len(s.sessions)
-	s.mu.Unlock()
-	return n
+// HostManager returns the underlying host.Manager powering this MCP Server.
+func (s *Server) HostManager() *host.Manager {
+	return s.hostMgr
 }
 
-// Serve runs the MCP server over stdin/stdout and closes all active sessions on exit.
+// Namespace returns the resolved logical session namespace for this Server.
+func (s *Server) Namespace() string {
+	return s.namespace
+}
+
+// ActiveSessions returns the number of currently live Hot VMs in the Host pool.
+func (s *Server) ActiveSessions() int {
+	return s.hostMgr.Stats().HotVMs
+}
+
+// Serve runs the MCP server over stdin/stdout and gracefully archives/closes all sessions on exit.
 func (s *Server) Serve(ctx context.Context) error {
 	return s.ServeTransport(ctx, &mcp.StdioTransport{})
 }
 
-// ServeTransport runs the MCP server over the provided transport and closes all active sessions on exit.
+// ServeTransport runs the MCP server over the provided transport and gracefully archives/closes all sessions on exit.
 func (s *Server) ServeTransport(ctx context.Context, transport mcp.Transport) error {
 	if !s.cfg.TrustMode {
 		return ErrTrustModeRequired
@@ -325,7 +606,7 @@ func (s *Server) ServeTransport(ctx context.Context, transport mcp.Transport) er
 	return s.mcpServer.Run(ctx, transport)
 }
 
-// Close closes all active named sessions and prevents new sessions from being created.
+// Close gracefully archives idle sessions, closes all live VMs, and stops the Host Manager.
 // It is safe to call repeatedly.
 func (s *Server) Close() error {
 	s.mu.Lock()
@@ -334,18 +615,10 @@ func (s *Server) Close() error {
 		return nil
 	}
 	s.closed = true
-	active := make([]*mode.Session, 0, len(s.sessions))
-	for name, sess := range s.sessions {
-		active = append(active, sess)
-		delete(s.sessions, name)
-	}
 	s.destroyedReason = nil
 	s.mu.Unlock()
 
-	for _, sess := range active {
-		_ = sess.Close()
-	}
-	return nil
+	return s.hostMgr.Close()
 }
 
 func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in RunCodeInput) (*mcp.CallToolResult, RunCodeOutput, error) {
@@ -354,13 +627,13 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 		start = time.Now()
 	}
 
-	sessionName := strings.TrimSpace(in.Session)
+	rawSession := strings.TrimSpace(in.Session)
 	callTimeout := s.defaultTimeout
 	if in.TimeoutMS != nil {
 		const maxTimeoutMS = int64(math.MaxInt64 / time.Millisecond)
 		if *in.TimeoutMS < 0 || *in.TimeoutMS > maxTimeoutMS {
 			out := RunCodeOutput{
-				Session: sessionName,
+				Session: rawSession,
 				Status:  string(mode.StatusInvalidInput),
 				Error: &mode.Error{
 					Status:  mode.StatusInvalidInput,
@@ -385,10 +658,18 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 		Timeout: callTimeout,
 	}
 
-	if sessionName == "" {
-		res, err := mode.Run(ctx, s.modeOpts, req)
-		out := buildRunCodeOutput("", res, false, "")
-		// Ephemeral sessions are always closed immediately after mode.Run finishes.
+	// Ephemeral one-shot execution when session is omitted.
+	if rawSession == "" {
+		subRes, err := s.hostMgr.RunEphemeral(ctx, req, host.EphemeralOptions{})
+		if err != nil && subRes.Result.Status == "" {
+			out := buildHostErrorOutput("", err)
+			if debuglog.Enabled && s.debugRec != nil {
+				s.recordRunCode(start, in, out, true)
+			}
+			return buildToolResult(out, true)
+		}
+		notice := appendTruncationHint("", subRes.Result, false)
+		out := buildRunCodeOutput("", subRes.SessionID, subRes.VMGeneration, subRes.Result, false, notice)
 		out.SessionClosed = true
 		if debuglog.Enabled && s.debugRec != nil {
 			s.recordRunCode(start, in, out, err != nil)
@@ -396,47 +677,258 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 		return buildToolResult(out, err != nil)
 	}
 
-	sess, rebuilt, notice, capErr := s.acquireNamedSession(sessionName)
-	if capErr != nil {
-		status := "session_error"
-		if errors.Is(capErr, errMaxSessionsReached) {
-			status = "max_sessions_exceeded"
-		} else if errors.Is(capErr, mode.ErrClosed) {
-			status = string(mode.StatusClosed)
-		}
-		out := RunCodeOutput{
-			Session: sessionName,
-			Status:  status,
-			Error: &mode.Error{
-				Status:  mode.Status(status),
-				Message: capErr.Error(),
-			},
-		}
+	// Named session (supports `session: "new"` for collision-free swarm allocation,
+	// explicit session names, and resuming existing logical sessions by session_id).
+	key, keyErr := s.resolveSessionInput(ctx, rawSession)
+	if keyErr != nil {
+		out := buildHostErrorOutput(rawSession, keyErr)
 		if debuglog.Enabled && s.debugRec != nil {
 			s.recordRunCode(start, in, out, true)
 		}
 		return buildToolResult(out, true)
 	}
 
-	res, err := sess.Submit(ctx, req)
-	if res.SessionClosed {
+	// Non-blocking per-key serialization ensures concurrent calls to the same logical
+	// session return status: "busy" immediately (or "closed" if Server is closed) and
+	// never race with hard-destroy cleanup or destroyedReason delivery.
+	if acqErr := s.tryAcquireKey(key); acqErr != nil {
+		out := buildHostErrorOutput(key.Name, acqErr)
+		if debuglog.Enabled && s.debugRec != nil {
+			s.recordRunCode(start, in, out, true)
+		}
+		return buildToolResult(out, true)
+	}
+	defer s.releaseKey(key)
+
+	priorDestroyed := s.peekDestroyedReason(key)
+
+	subRes, err := s.hostMgr.Submit(ctx, key, req, host.SubmitOptions{
+		WakePolicy:  host.WakeTwoBeat,
+		Participant: "mcp",
+	})
+
+	// Host-level error before JS ran (e.g. ErrPoolBusy, ErrSessionBusy, ErrHostClosed).
+	// Preserve any pending destroyedReason so the caller still receives the rebuilt notice on retry.
+	if err != nil && !subRes.CodeExecuted {
+		out := buildHostErrorOutput(key.Name, err)
+		if debuglog.Enabled && s.debugRec != nil {
+			s.recordRunCode(start, in, out, true)
+		}
+		return buildToolResult(out, true)
+	}
+
+	// Two-beat wake-up interception (Beat 1): code did NOT execute; fresh VM is ready under same SessionID.
+	if subRes.WokeFromArchive && !subRes.CodeExecuted && subRes.Result.Status == host.StatusSessionArchived {
+		s.clearDestroyedReason(key)
+		out := RunCodeOutput{
+			Session:        key.Name,
+			SessionID:      subRes.SessionID,
+			VMGeneration:   subRes.VMGeneration,
+			SessionRebuilt: true,
+			Notice:         subRes.Notice,
+			Status:         string(host.StatusSessionArchived),
+			HasResult:      false,
+		}
+		if debuglog.Enabled && s.debugRec != nil {
+			s.recordRunCode(start, in, out, false)
+		}
+		return buildToolResult(out, false)
+	}
+
+	notice := subRes.Notice
+	rebuilt := subRes.WokeFromArchive
+	if priorDestroyed != "" {
+		s.clearDestroyedReason(key)
+		rebuilt = true
+		rebuiltNotice := fmt.Sprintf("Previous session %q %s; a fresh session was created and all previous variables were lost.", key.Name, priorDestroyed)
+		if notice == "" {
+			notice = rebuiltNotice
+		} else {
+			notice = rebuiltNotice + " " + notice
+		}
+	}
+
+	// If a hard timeout/interrupt destroyed the physical VM (not an explicit session.close()
+	// or a completed scheduled session.reset() that already attached a fresh VM), close the
+	// logical session using a detached bounded context while holding this key's exclusive
+	// in-flight lock so a canceled caller ctx cannot skip cleanup and no concurrent caller
+	// can wake a fresh VM underneath CloseSession.
+	if subRes.Result.SessionClosed && subRes.State != host.StateClosed && !(subRes.State == host.StateHot && subRes.Result.Status == mode.StatusCompleted) {
 		reason := "was destroyed"
-		switch res.Status {
+		switch subRes.Result.Status {
 		case mode.StatusTimeout:
 			reason = "timed out and was destroyed"
 		case mode.StatusCanceled, mode.StatusInterrupted:
 			reason = "was interrupted and destroyed"
 		}
-		s.evictNamedSession(sessionName, sess, reason)
-	} else if (res.Status == mode.StatusTimeout || res.Status == mode.StatusInterrupted) && notice == "" {
-		notice = fmt.Sprintf("Execution stopped mid-turn (%s); partial state may have changed, and named session %q and its variables were preserved.", res.Status, sessionName)
+		closeCtx, cancelClose := context.WithTimeout(context.Background(), 5*time.Second)
+		closeErr := s.hostMgr.CloseSession(closeCtx, key)
+		cancelClose()
+		if closeErr == nil || errors.Is(closeErr, host.ErrSessionNotFound) || errors.Is(closeErr, host.ErrSessionClosed) {
+			s.recordDestroyedReason(key, reason)
+		}
+	} else if (subRes.Result.Status == mode.StatusTimeout || subRes.Result.Status == mode.StatusInterrupted) && !subRes.Result.SessionClosed && subRes.State == host.StateHot && notice == "" {
+		notice = fmt.Sprintf("Execution stopped mid-turn (%s); partial state may have changed, and named session %q and its variables were preserved.", subRes.Result.Status, key.Name)
 	}
 
-	out := buildRunCodeOutput(sessionName, res, rebuilt, notice)
+	notice = appendTruncationHint(notice, subRes.Result, true)
+
+	out := buildRunCodeOutput(key.Name, subRes.SessionID, subRes.VMGeneration, subRes.Result, rebuilt, notice)
+	if subRes.State == host.StateClosed {
+		out.SessionClosed = true
+	}
+	if err != nil {
+		if out.Error == nil {
+			errOut := buildHostErrorOutput(key.Name, err)
+			out.Status = errOut.Status
+			out.Error = errOut.Error
+		} else if !strings.Contains(err.Error(), out.Error.Message) || err.Error() != out.Error.Error() {
+			// Preserve post-turn host errors (e.g. failed scheduled reset/close) alongside JS errors.
+			if strings.Contains(err.Error(), "\n") {
+				suffix := fmt.Sprintf("Post-turn session cleanup error: %v", err)
+				if out.Notice == "" {
+					out.Notice = suffix
+				} else {
+					out.Notice += " " + suffix
+				}
+			}
+		}
+	}
 	if debuglog.Enabled && s.debugRec != nil {
 		s.recordRunCode(start, in, out, err != nil)
 	}
 	return buildToolResult(out, err != nil)
+}
+
+func (s *Server) resolveSessionInput(ctx context.Context, rawSession string) (host.SessionKey, error) {
+	if strings.EqualFold(rawSession, host.SessionNameNew) {
+		key, _, err := s.hostMgr.ResolveSessionKey(s.namespace, rawSession)
+		return key, err
+	}
+	// If an active or archived session already exists with this exact Name, use it.
+	directKey := host.SessionKey{Namespace: s.namespace, Name: rawSession}.Normalize()
+	if _, ok := s.hostMgr.Get(directKey); ok {
+		return directKey, nil
+	}
+	// Otherwise check whether rawSession matches an existing logical SessionID in memory.
+	for _, snap := range s.hostMgr.List() {
+		if snap.Key.Namespace == s.namespace && snap.SessionID == rawSession {
+			return snap.Key, nil
+		}
+	}
+	// Also check cold archives on disk so callers resuming by session_id after restart succeed.
+	if lister, ok := s.archiveStore.(interface {
+		List(ctx context.Context, namespace string) ([]host.PersistedSession, error)
+	}); ok {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if archived, err := lister.List(ctx, s.namespace); err == nil {
+			for _, ps := range archived {
+				if ps.SessionID == rawSession {
+					return ps.Key.Normalize(), nil
+				}
+			}
+		}
+	}
+	key, _, err := s.hostMgr.ResolveSessionKey(s.namespace, rawSession)
+	return key, err
+}
+
+func (s *Server) tryAcquireKey(key host.SessionKey) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return host.ErrHostClosed
+	}
+	if s.inFlightKeys == nil {
+		s.inFlightKeys = make(map[host.SessionKey]struct{})
+	}
+	if _, busy := s.inFlightKeys[key]; busy {
+		return host.ErrSessionBusy
+	}
+	s.inFlightKeys[key] = struct{}{}
+	return nil
+}
+
+func (s *Server) releaseKey(key host.SessionKey) {
+	s.mu.Lock()
+	delete(s.inFlightKeys, key)
+	s.mu.Unlock()
+}
+
+func appendTruncationHint(notice string, res mode.Result, named bool) string {
+	if !res.Truncated && !res.LogsTruncated {
+		return notice
+	}
+	var hint string
+	if named {
+		hint = "Output was truncated to fit the MCP response budget; assign large results to a named-session variable and slice or summarize them in a follow-up turn."
+	} else {
+		hint = "Output was truncated to fit the MCP response budget; use a named session to retain and slice large values across turns."
+	}
+	if notice == "" {
+		return hint
+	}
+	return notice + " " + hint
+}
+
+func buildHostErrorOutput(sessionName string, err error) RunCodeOutput {
+	status := "session_error"
+	switch {
+	case errors.Is(err, host.ErrPoolBusy):
+		status = "pool_busy"
+	case errors.Is(err, host.ErrSessionBusy):
+		status = string(mode.StatusBusy)
+	case errors.Is(err, host.ErrHostClosed), errors.Is(err, host.ErrSessionClosed), errors.Is(err, mode.ErrClosed):
+		status = string(mode.StatusClosed)
+	case errors.Is(err, host.ErrInvalidSessionName):
+		status = string(mode.StatusInvalidInput)
+	case errors.Is(err, context.DeadlineExceeded):
+		status = string(mode.StatusTimeout)
+	case errors.Is(err, context.Canceled):
+		status = string(mode.StatusInterrupted)
+	}
+	return RunCodeOutput{
+		Session: sessionName,
+		Status:  status,
+		Error: &mode.Error{
+			Status:  mode.Status(status),
+			Message: err.Error(),
+		},
+	}
+}
+
+func (s *Server) recordDestroyedReason(key host.SessionKey, reason string) {
+	if reason == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	if len(s.destroyedReason) >= maxDestroyedHistory {
+		clear(s.destroyedReason)
+	}
+	s.destroyedReason[key] = reason
+}
+
+func (s *Server) peekDestroyedReason(key host.SessionKey) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.destroyedReason == nil {
+		return ""
+	}
+	return s.destroyedReason[key]
+}
+
+func (s *Server) clearDestroyedReason(key host.SessionKey) {
+	s.mu.Lock()
+	if s.destroyedReason != nil {
+		delete(s.destroyedReason, key)
+	}
+	s.mu.Unlock()
 }
 
 func (s *Server) recordRunCode(start time.Time, in RunCodeInput, out RunCodeOutput, isError bool) {
@@ -489,67 +981,15 @@ func buildToolResult(out RunCodeOutput, isError bool) (*mcp.CallToolResult, RunC
 	}, out, nil
 }
 
-var errMaxSessionsReached = errors.New("maximum number of active sessions reached")
-
-func (s *Server) acquireNamedSession(name string) (sess *mode.Session, rebuilt bool, notice string, err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if s.closed {
-		return nil, false, "", mode.ErrClosed
+func buildRunCodeOutput(sessionName, logicalSessionID string, vmGen int, res mode.Result, rebuilt bool, notice string) RunCodeOutput {
+	sessionID := logicalSessionID
+	if sessionID == "" {
+		sessionID = res.SessionID
 	}
-
-	if existing, ok := s.sessions[name]; ok {
-		if !existing.Closed() {
-			return existing, false, "", nil
-		}
-		delete(s.sessions, name)
-	}
-
-	if len(s.sessions) >= s.maxSessions {
-		for k, existing := range s.sessions {
-			if existing.Closed() {
-				delete(s.sessions, k)
-			}
-		}
-	}
-	if len(s.sessions) >= s.maxSessions {
-		return nil, false, "", fmt.Errorf("%w (%d): wait for an existing session to expire or use ephemeral execution", errMaxSessionsReached, s.maxSessions)
-	}
-
-	fresh, err := mode.New(s.modeOpts)
-	if err != nil {
-		return nil, false, "", fmt.Errorf("create session %q: %w", name, err)
-	}
-	s.sessions[name] = fresh
-
-	if reason, ok := s.destroyedReason[name]; ok {
-		rebuilt = true
-		delete(s.destroyedReason, name)
-		notice = fmt.Sprintf("Previous session %q %s; a fresh session was created and all previous variables were lost.", name, reason)
-	}
-	return fresh, rebuilt, notice, nil
-}
-
-func (s *Server) evictNamedSession(name string, target *mode.Session, reason string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if current, ok := s.sessions[name]; ok && current == target {
-		delete(s.sessions, name)
-		if reason != "" && !s.closed {
-			if len(s.destroyedReason) >= maxTimedOutHistory {
-				clear(s.destroyedReason)
-			}
-			s.destroyedReason[name] = reason
-		}
-	}
-}
-
-func buildRunCodeOutput(sessionName string, res mode.Result, rebuilt bool, notice string) RunCodeOutput {
 	return RunCodeOutput{
 		Session:                 sessionName,
-		SessionID:               res.SessionID,
+		SessionID:               sessionID,
+		VMGeneration:            vmGen,
 		SessionRebuilt:          rebuilt,
 		Notice:                  notice,
 		StatePartial:            res.StatePartial,

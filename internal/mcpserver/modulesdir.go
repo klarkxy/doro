@@ -5,16 +5,159 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/klarkxy/doro/mode"
 )
 
-const maxModuleFileBytes = mode.DefaultMaxTotalBytes + 1
+const (
+	maxModuleFileBytes    = mode.DefaultMaxTotalBytes + 1
+	maxScannedModuleNames = 64
+)
+
+// ScanDirModuleNames safely discovers top-level virtual module specifiers inside dir
+// (both direct `<dir>/<name>` and `<dir>/node_modules/<name>` layouts, including scoped
+// `@scope/<pkg>` packages). Host OS paths are never returned, and symlinks escaping dir
+// are strictly skipped.
+func ScanDirModuleNames(dir string) []string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return nil
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil
+	}
+	realRoot, err := filepath.EvalSymlinks(absDir)
+	if err != nil {
+		return nil
+	}
+	info, err := os.Stat(realRoot)
+	if err != nil || !info.IsDir() {
+		return nil
+	}
+
+	seen := make(map[string]struct{})
+	var names []string
+	add := func(spec string) {
+		if len(names) >= maxScannedModuleNames || spec == "" {
+			return
+		}
+		if _, dup := seen[spec]; dup {
+			return
+		}
+		seen[spec] = struct{}{}
+		names = append(names, spec)
+	}
+
+	scanContainer := func(container string, allowRootFiles bool) {
+		entries, err := os.ReadDir(container)
+		if err != nil {
+			return
+		}
+		for _, entry := range entries {
+			if len(names) >= maxScannedModuleNames {
+				return
+			}
+			name := entry.Name()
+			if name == "" || strings.HasPrefix(name, ".") || name == "node_modules" {
+				continue
+			}
+			full := filepath.Join(container, name)
+			resolved, err := filepath.EvalSymlinks(full)
+			if err != nil || !isWithinDir(realRoot, resolved) {
+				continue
+			}
+			st, err := os.Stat(resolved)
+			if err != nil {
+				continue
+			}
+			if st.IsDir() {
+				if strings.HasPrefix(name, "@") {
+					scopedEntries, err := os.ReadDir(resolved)
+					if err != nil {
+						continue
+					}
+					for _, se := range scopedEntries {
+						if len(names) >= maxScannedModuleNames {
+							return
+						}
+						sname := se.Name()
+						if sname == "" || strings.HasPrefix(sname, ".") {
+							continue
+						}
+						sFull := filepath.Join(resolved, sname)
+						sRes, err := filepath.EvalSymlinks(sFull)
+						if err != nil || !isWithinDir(realRoot, sRes) {
+							continue
+						}
+						if sst, err := os.Stat(sRes); err == nil && sst.IsDir() && hasModuleEntry(realRoot, sRes) {
+							add(name + "/" + sname)
+						}
+					}
+					continue
+				}
+				if hasModuleEntry(realRoot, resolved) {
+					add(name)
+				}
+				continue
+			}
+			if allowRootFiles && st.Mode().IsRegular() {
+				switch {
+				case strings.HasSuffix(name, ".js"):
+					add(strings.TrimSuffix(name, ".js"))
+				case strings.HasSuffix(name, ".cjs"):
+					add(strings.TrimSuffix(name, ".cjs"))
+				case strings.HasSuffix(name, ".json") && name != "package.json":
+					add(strings.TrimSuffix(name, ".json"))
+				}
+			}
+		}
+	}
+
+	scanContainer(realRoot, true)
+	nmDir := filepath.Join(realRoot, "node_modules")
+	if nmRes, err := filepath.EvalSymlinks(nmDir); err == nil && isWithinDir(realRoot, nmRes) {
+		if st, err := os.Stat(nmRes); err == nil && st.IsDir() {
+			scanContainer(nmRes, false)
+		}
+	}
+
+	slices.Sort(names)
+	return names
+}
+
+func hasModuleEntry(realRoot, dir string) bool {
+	for _, cand := range []string{"package.json", "index.js", "index.cjs", "index.json"} {
+		full := filepath.Join(dir, cand)
+		res, err := filepath.EvalSymlinks(full)
+		if err != nil || !isWithinDir(realRoot, res) {
+			continue
+		}
+		if st, err := os.Stat(res); err == nil && st.Mode().IsRegular() {
+			return true
+		}
+	}
+	return false
+}
+
+type dirSourceLoader struct {
+	realRoot string
+}
+
+func (l *dirSourceLoader) Load(virtualPath string) ([]byte, error) {
+	return loadVirtualFileFromDir(l.realRoot, virtualPath)
+}
+
+func (l *dirSourceLoader) ListPackages() []string {
+	return ScanDirModuleNames(l.realRoot)
+}
 
 // NewDirSourceLoader validates dir and returns a read-only virtual CommonJS
-// SourceLoader confined to dir. Host OS paths are never exposed in virtual IDs
-// or errors, and symlinks escaping dir are strictly rejected.
+// SourceLoader (also implementing mode.PackageLister) confined to dir. Host OS
+// paths are never exposed in virtual IDs or errors, and symlinks escaping dir
+// are strictly rejected.
 func NewDirSourceLoader(dir string) (mode.SourceLoader, error) {
 	dir = strings.TrimSpace(dir)
 	if dir == "" {
@@ -37,9 +180,7 @@ func NewDirSourceLoader(dir string) (mode.SourceLoader, error) {
 		return nil, fmt.Errorf("evaluate modules-dir symlinks: %w", err)
 	}
 
-	return mode.SourceLoaderFunc(func(virtualPath string) ([]byte, error) {
-		return loadVirtualFileFromDir(realRoot, virtualPath)
-	}), nil
+	return &dirSourceLoader{realRoot: realRoot}, nil
 }
 
 // NewDirModuleRegistry mounts a host local directory as a read-only virtual

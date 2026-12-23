@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/dop251/goja"
@@ -34,29 +35,66 @@ type resolveKey struct {
 // moduleLoader implements a per-Runtime (per-Session) controlled CommonJS loader
 // and cache. It is accessed exclusively on the Runtime's single event loop goroutine.
 type moduleLoader struct {
-	rt          *Runtime
-	reg         modules.Registry
-	limits      modules.Limits
-	cache       map[string]*cjsModule
-	resolvedIDs map[resolveKey]string
-	loading     []string
-	cycles      [][]string
-	loadedCount int
-	totalBytes  int
+	rt                 *Runtime
+	reg                modules.Registry
+	limits             modules.Limits
+	cachedAvailable    []modules.ModuleInfo
+	cachedPackages     []modules.ModuleInfo
+	hasCachedAvailable bool
+	cache              map[string]*cjsModule
+	loadedPackages     map[string]string
+	resolvedIDs        map[resolveKey]string
+	loading            []string
+	cycles             [][]string
+	loadedCount        int
+	totalBytes         int
 }
 
-func newModuleLoader(rt *Runtime, reg modules.Registry, limits modules.Limits) *moduleLoader {
+func newModuleLoader(rt *Runtime, reg modules.Registry, limits modules.Limits, precomputedAvailable []modules.ModuleInfo) *moduleLoader {
+	var pkgs []modules.ModuleInfo
+	for _, info := range precomputedAvailable {
+		if info.Kind != "native" {
+			pkgs = append(pkgs, info)
+		}
+	}
 	return &moduleLoader{
-		rt:          rt,
-		reg:         reg,
-		limits:      limits.Normalize(),
-		cache:       make(map[string]*cjsModule),
-		resolvedIDs: make(map[resolveKey]string),
+		rt:                 rt,
+		reg:                reg,
+		limits:             limits.Normalize(),
+		cachedAvailable:    precomputedAvailable,
+		cachedPackages:     pkgs,
+		hasCachedAvailable: true,
+		cache:              make(map[string]*cjsModule),
+		loadedPackages:     make(map[string]string),
+		resolvedIDs:        make(map[resolveKey]string),
 	}
 }
 
+func snapshotAvailableModules(reg modules.Registry) []modules.ModuleInfo {
+	if reg == nil {
+		return nil
+	}
+	if al, ok := reg.(modules.AvailableLister); ok {
+		return al.ListAvailable()
+	}
+	native := reg.ListNative()
+	out := make([]modules.ModuleInfo, 0, len(native))
+	for _, name := range native {
+		desc := ""
+		if nm, ok := reg.LookupNative(name); ok && nm != nil {
+			desc = nm.Description
+		}
+		out = append(out, modules.ModuleInfo{
+			Name:        name,
+			Kind:        "native",
+			Description: desc,
+		})
+	}
+	return out
+}
+
 func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja.Value {
-	return vm.ToValue(func(call goja.FunctionCall) goja.Value {
+	reqVal := vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		if len(call.Arguments) == 0 || !goja.IsString(call.Argument(0)) {
 			panic(vm.NewTypeError("require() expects a non-empty module name string"))
 		}
@@ -67,6 +105,210 @@ func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja
 		}
 		return m.requireFrom(vm, parent, spec)
 	})
+
+	if reqObj, ok := reqVal.(*goja.Object); ok {
+		m.rt.recordHostDoc(reqObj, hostDoc{
+			Name:        "require(name)",
+			Description: "Load a registered native or virtual CommonJS module; see require.available() and require.list()",
+			Sync:        true,
+			Builtin:     true,
+		})
+		listFn := vm.ToValue(func(goja.FunctionCall) goja.Value {
+			loaded := m.listLoaded()
+			elems := make([]any, len(loaded))
+			for i, id := range loaded {
+				elems[i] = id
+			}
+			return vm.NewArray(elems...)
+		})
+		if listObj, ok := listFn.(*goja.Object); ok {
+			m.rt.recordHostDoc(listObj, hostDoc{
+				Name:        "require.list()",
+				Description: "Return sorted IDs of modules currently loaded in this window",
+				Sync:        true,
+				Builtin:     true,
+			})
+		}
+		availFn := vm.ToValue(func(goja.FunctionCall) goja.Value {
+			avail := m.listAvailableInfos()
+			elems := make([]any, len(avail))
+			for i, info := range avail {
+				elems[i] = info.Name
+			}
+			return vm.NewArray(elems...)
+		})
+		if availObj, ok := availFn.(*goja.Object); ok {
+			m.rt.recordHostDoc(availObj, hostDoc{
+				Name:        "require.available()",
+				Description: "Return sorted names of modules available to require() in this window",
+				Sync:        true,
+				Builtin:     true,
+			})
+		}
+		_ = reqObj.DefineDataProperty("list", listFn, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
+		_ = reqObj.DefineDataProperty("available", availFn, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
+	}
+	return reqVal
+}
+
+func (m *moduleLoader) listLoaded() []string {
+	ids := make([]string, 0, len(m.cache))
+	for id, entry := range m.cache {
+		if entry != nil && entry.loaded {
+			ids = append(ids, strings.TrimPrefix(id, "native:"))
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+func (m *moduleLoader) lookupLoadedPackage(name string) (*cjsModule, bool) {
+	id, ok := m.loadedPackages[name]
+	if !ok {
+		return nil, false
+	}
+	entry, ok := m.cache[id]
+	if !ok || entry == nil || !entry.loaded {
+		return nil, false
+	}
+	return entry, true
+}
+
+func (m *moduleLoader) isAvailableLoaded(info modules.ModuleInfo) bool {
+	if info.Kind == "native" {
+		if entry, ok := m.cache["native:"+info.Name]; ok && entry != nil && entry.loaded {
+			return true
+		}
+		return false
+	}
+	if _, ok := m.lookupLoadedPackage(info.Name); ok {
+		return true
+	}
+	if entry, ok := m.cache[info.Name]; ok && entry != nil && entry.loaded {
+		return true
+	}
+	return false
+}
+
+func (m *moduleLoader) listAvailableInfos() []modules.ModuleInfo {
+	// For in-memory *modules.StaticRegistry, combine live in-memory native registrations
+	// (no external I/O) with the off-loop precomputed virtual package list so post-New
+	// RegisterNative* calls stay consistent across require(), help(), and require.available().
+	if sr, ok := m.reg.(*modules.StaticRegistry); ok && sr != nil {
+		seen := make(map[string]modules.ModuleInfo, len(m.cachedPackages)+8)
+		for _, pkg := range m.cachedPackages {
+			seen[pkg.Name] = pkg
+		}
+		for _, name := range sr.ListNative() {
+			desc := ""
+			if nm, ok := sr.LookupNative(name); ok && nm != nil {
+				desc = nm.Description
+			}
+			seen[name] = modules.ModuleInfo{
+				Name:        name,
+				Kind:        "native",
+				Description: desc,
+			}
+		}
+		out := make([]modules.ModuleInfo, 0, len(seen))
+		for _, info := range seen {
+			out = append(out, info)
+		}
+		slices.SortFunc(out, func(a, b modules.ModuleInfo) int {
+			return strings.Compare(a.Name, b.Name)
+		})
+		return out
+	}
+	if m.hasCachedAvailable {
+		out := make([]modules.ModuleInfo, len(m.cachedAvailable))
+		copy(out, m.cachedAvailable)
+		return out
+	}
+	return snapshotAvailableModules(m.reg)
+}
+
+func (m *moduleLoader) hasModule(name string) bool {
+	if name == "" {
+		return false
+	}
+	if entry, ok := m.cache["native:"+name]; ok && entry != nil && entry.loaded {
+		return true
+	}
+	if _, ok := m.loadedPackages[name]; ok {
+		return true
+	}
+	if entry, ok := m.cache[name]; ok && entry != nil && entry.loaded {
+		return true
+	}
+	for _, info := range m.listAvailableInfos() {
+		if info.Name == name {
+			return true
+		}
+	}
+	if m.reg != nil {
+		if _, ok := m.reg.LookupNative(name); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func extractPackageNameFromPath(id, pkgRoot string) string {
+	const marker = "/node_modules/"
+	// When pkgRoot is known (directory package), preserve exact directory name
+	// without stripping .js/.json/.cjs (a package directory may legally be named "foo.js").
+	if pkgRoot != "" {
+		if idx := strings.LastIndex(pkgRoot, marker); idx >= 0 {
+			rest := strings.TrimSuffix(pkgRoot[idx+len(marker):], "/")
+			if rest != "" {
+				if strings.HasPrefix(rest, "@") {
+					parts := strings.SplitN(rest, "/", 3)
+					if len(parts) >= 2 {
+						return parts[0] + "/" + parts[1]
+					}
+				} else {
+					parts := strings.SplitN(rest, "/", 2)
+					if len(parts) >= 1 && parts[0] != "" {
+						return parts[0]
+					}
+				}
+			}
+		}
+	}
+	// Single-file package directly under /node_modules/<pkg>.(js|cjs|json).
+	if id != "" {
+		if idx := strings.LastIndex(id, marker); idx >= 0 {
+			rest := id[idx+len(marker):]
+			if rest != "" {
+				stripSingleFileExt := func(name string) string {
+					for _, ext := range []string{".js", ".cjs", ".json"} {
+						if strings.HasSuffix(name, ext) {
+							return strings.TrimSuffix(name, ext)
+						}
+					}
+					return name
+				}
+				if strings.HasPrefix(rest, "@") {
+					parts := strings.SplitN(rest, "/", 3)
+					if len(parts) == 2 {
+						return parts[0] + "/" + stripSingleFileExt(parts[1])
+					}
+					if len(parts) >= 3 {
+						return parts[0] + "/" + parts[1]
+					}
+				} else {
+					parts := strings.SplitN(rest, "/", 2)
+					if len(parts) == 1 {
+						return stripSingleFileExt(parts[0])
+					}
+					if len(parts) >= 2 && parts[0] != "" {
+						return parts[0]
+					}
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func (m *moduleLoader) requireFrom(vm *goja.Runtime, parent *cjsModule, spec string) goja.Value {
@@ -143,6 +385,13 @@ func (m *moduleLoader) requireFrom(vm *goja.Runtime, parent *cjsModule, spec str
 	default:
 		panic(vm.NewGoError(fmt.Errorf("%w: unknown module kind for %q", modules.ErrUnsupportedFormat, spec)))
 	}
+	if resolved.Kind != modules.KindNative {
+		if pkgName := extractPackageNameFromPath(resolved.ID, resolved.PackageRoot); pkgName != "" {
+			if _, exists := m.loadedPackages[pkgName]; !exists {
+				m.loadedPackages[pkgName] = resolved.ID
+			}
+		}
+	}
 	m.resolvedIDs[key] = resolved.ID
 	return exports
 }
@@ -153,6 +402,11 @@ func (m *moduleLoader) wrapResolveError(vm *goja.Runtime, spec string, err error
 		chainSuffix = fmt.Sprintf(" (required from %s)", strings.Join(m.loading, " -> "))
 	}
 	if errors.Is(err, modules.ErrModuleNotFound) {
+		hint := m.rt.requireHint(spec)
+		if hint != "" {
+			return vm.NewGoError(fmt.Errorf("%w: %w: module %q is not registered by host%s (%s)",
+				ErrCapabilityNotFound, err, spec, chainSuffix, hint))
+		}
 		return vm.NewGoError(fmt.Errorf("%w: %w: module %q is not registered by host%s",
 			ErrCapabilityNotFound, err, spec, chainSuffix))
 	}
@@ -164,6 +418,10 @@ func (m *moduleLoader) loadNative(vm *goja.Runtime, resolved *modules.ResolvedMo
 	if err != nil {
 		panic(vm.NewGoError(fmt.Errorf("failed to bind registered module %q: %w", resolved.Native.Name, err)))
 	}
+	m.rt.recordModuleDoc(expObj, moduleDoc{
+		Name:        resolved.Native.Name,
+		Description: resolved.Native.Description,
+	})
 
 	modObj := vm.NewObject()
 	_ = modObj.Set("id", resolved.ID)
@@ -357,19 +615,268 @@ func compileCJSModule(filename, source string) (*goja.Program, int, error) {
 	return compiled, lineCount, nil
 }
 
+// looksLikeESM performs a lightweight lexical scan skipping comments, strings,
+// templates, and regex literals while tracking ASI statement boundaries and member
+// access (obj.import) to detect ECMAScript import/export statements, import.meta,
+// or dynamic import().
 func looksLikeESM(source string) bool {
-	for _, rawLine := range strings.Split(source, "\n") {
-		line := strings.TrimSpace(rawLine)
-		if line == "" || strings.HasPrefix(line, "//") {
+	n := len(source)
+	i := 0
+	isIdentChar := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+	}
+	isLineSep := func(pos int) (int, bool) {
+		if pos >= n {
+			return 0, false
+		}
+		if source[pos] == '\n' || source[pos] == '\r' {
+			return 1, true
+		}
+		// UTF-8 for U+2028 (E2 80 A8) and U+2029 (E2 80 A9)
+		if pos+2 < n && source[pos] == 0xE2 && source[pos+1] == 0x80 && (source[pos+2] == 0xA8 || source[pos+2] == 0xA9) {
+			return 3, true
+		}
+		return 0, false
+	}
+	skipWSAndComments := func(pos int) int {
+		for pos < n {
+			c := source[pos]
+			if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+				pos++
+				continue
+			}
+			if step, ok := isLineSep(pos); ok {
+				pos += step
+				continue
+			}
+			if c == '/' && pos+1 < n {
+				if source[pos+1] == '/' {
+					pos += 2
+					for pos < n {
+						if _, nl := isLineSep(pos); nl {
+							break
+						}
+						pos++
+					}
+					continue
+				}
+				if source[pos+1] == '*' {
+					pos += 2
+					for pos+1 < n && !(source[pos] == '*' && source[pos+1] == '/') {
+						pos++
+					}
+					if pos+1 < n {
+						pos += 2
+					} else {
+						pos = n
+					}
+					continue
+				}
+			}
+			break
+		}
+		return pos
+	}
+
+	atStmtStart := true
+	prevWasDot := false
+	regexAllowed := true
+	parenDepth := 0
+
+	for i < n {
+		c := source[i]
+		// Line breaks act as ASI statement boundaries outside parenthesized expressions.
+		if step, ok := isLineSep(i); ok {
+			if parenDepth == 0 {
+				atStmtStart = true
+			}
+			i += step
 			continue
 		}
-		if strings.HasPrefix(line, "import ") || strings.HasPrefix(line, "import{") ||
-			strings.HasPrefix(line, "import*") || strings.HasPrefix(line, "import\"") ||
-			strings.HasPrefix(line, "import'") || strings.Contains(line, "import(") ||
-			strings.HasPrefix(line, "export ") || strings.HasPrefix(line, "export{") ||
-			strings.HasPrefix(line, "export default") {
-			return true
+		if c == ' ' || c == '\t' {
+			i++
+			continue
 		}
+		// Comments or regex literal
+		if c == '/' {
+			if i+1 < n && source[i+1] == '/' {
+				i += 2
+				for i < n {
+					if _, nl := isLineSep(i); nl {
+						break
+					}
+					i++
+				}
+				continue
+			}
+			if i+1 < n && source[i+1] == '*' {
+				i += 2
+				for i+1 < n && !(source[i] == '*' && source[i+1] == '/') {
+					if step, nl := isLineSep(i); nl {
+						if parenDepth == 0 {
+							atStmtStart = true
+						}
+						i += step
+						continue
+					}
+					i++
+				}
+				if i+1 < n {
+					i += 2
+				} else {
+					i = n
+				}
+				continue
+			}
+			if regexAllowed {
+				i++
+				inClass := false
+				for i < n {
+					if _, nl := isLineSep(i); nl {
+						break
+					}
+					ch := source[i]
+					if ch == '\\' {
+						i += 2
+						continue
+					}
+					if ch == '[' {
+						inClass = true
+						i++
+						continue
+					}
+					if ch == ']' && inClass {
+						inClass = false
+						i++
+						continue
+					}
+					if ch == '/' && !inClass {
+						i++
+						for i < n && isIdentChar(source[i]) {
+							i++
+						}
+						break
+					}
+					i++
+				}
+				atStmtStart = false
+				prevWasDot = false
+				regexAllowed = false
+				continue
+			}
+			atStmtStart = false
+			prevWasDot = false
+			regexAllowed = true
+			i++
+			continue
+		}
+		// Skip string and template literals
+		if c == '\'' || c == '"' || c == '`' {
+			quote := c
+			i++
+			for i < n {
+				if source[i] == '\\' {
+					i += 2
+					continue
+				}
+				if source[i] == quote {
+					i++
+					break
+				}
+				i++
+			}
+			atStmtStart = false
+			prevWasDot = false
+			regexAllowed = false
+			continue
+		}
+		if c == ';' || c == '{' || c == '}' {
+			atStmtStart = true
+			prevWasDot = false
+			regexAllowed = true
+			i++
+			continue
+		}
+		if c == '(' {
+			parenDepth++
+			atStmtStart = false
+			prevWasDot = false
+			regexAllowed = true
+			i++
+			continue
+		}
+		if c == ')' {
+			if parenDepth > 0 {
+				parenDepth--
+			}
+			atStmtStart = false
+			prevWasDot = false
+			regexAllowed = false
+			i++
+			continue
+		}
+		if c == '.' {
+			// Spread/rest operator `...` is NOT member access (`...import("x")`).
+			if i+2 < n && source[i+1] == '.' && source[i+2] == '.' {
+				atStmtStart = false
+				prevWasDot = false
+				regexAllowed = true
+				i += 3
+				continue
+			}
+			atStmtStart = false
+			prevWasDot = true
+			regexAllowed = false
+			i++
+			continue
+		}
+		if isIdentChar(c) {
+			start := i
+			for i < n && isIdentChar(source[i]) {
+				i++
+			}
+			word := source[start:i]
+			next := skipWSAndComments(i)
+			if !prevWasDot {
+				if word == "import" && next < n {
+					nc := source[next]
+					// import(...) or import.meta anywhere (when not member access),
+					// or import statement at statement start.
+					if nc == '(' || nc == '.' {
+						return true
+					}
+					if atStmtStart && (nc == '{' || nc == '*' || nc == '"' || nc == '\'' || isIdentChar(nc)) {
+						return true
+					}
+				}
+				if word == "export" && atStmtStart && next < n {
+					nc := source[next]
+					if nc == '{' || nc == '*' || isIdentChar(nc) {
+						return true
+					}
+				}
+			}
+			atStmtStart = false
+			prevWasDot = false
+			switch word {
+			case "return", "throw", "case", "in", "of", "typeof", "void", "delete", "new", "yield", "await", "else", "do":
+				regexAllowed = true
+			default:
+				regexAllowed = false
+			}
+			continue
+		}
+		atStmtStart = false
+		prevWasDot = false
+		switch c {
+		case ']', '+', '-':
+			regexAllowed = (c != ']')
+		case '[', ',', ':', '=', '!', '?', '&', '|', '^', '~', '*', '%', '<', '>':
+			regexAllowed = true
+		default:
+			regexAllowed = false
+		}
+		i++
 	}
 	return false
 }

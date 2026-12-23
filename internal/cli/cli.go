@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/signal"
 	"strings"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/debuglog"
+	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/mcpserver"
 	"github.com/klarkxy/doro/internal/preset"
@@ -37,13 +39,15 @@ type AgentInvocation struct {
 	Stderr          io.Writer
 }
 
-// RunInvocation carries validated context into the `doro run` handler (#48).
+// RunInvocation carries validated context into the `doro run` handler (#48/#78).
 type RunInvocation struct {
 	ScriptPath      string
+	ScriptArgs      []string
 	InputsRaw       string
 	JSON            bool
 	EffectiveConfig EffectiveConfig
 	ModeOptions     mode.Options
+	Interrupt       <-chan struct{}
 	Stdin           io.Reader
 	Stdout          io.Writer
 	Stderr          io.Writer
@@ -79,6 +83,10 @@ type App struct {
 	// REPLInterrupt optionally supplies a deterministic Ctrl+C interrupt channel
 	// for `doro repl` (used in tests). When nil, `doro repl` listens for os.Interrupt.
 	REPLInterrupt <-chan struct{}
+
+	// RunInterrupt optionally supplies a deterministic Ctrl+C interrupt channel
+	// for `doro run` (used in tests). When nil, `doro run` listens for os.Interrupt.
+	RunInterrupt <-chan struct{}
 
 	// REPLPrompt forces printing interactive prompts (`doro> ` / `... `) even when
 	// Stdin is not a terminal (useful for testing prompt behavior).
@@ -266,7 +274,7 @@ func (a *App) printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  doro [flags]                            Start interactive Agent (line mode; requires model config)")
 	fmt.Fprintln(w, "  doro -p <prompt> [flags]                Run one-shot Agent task (--json for event stream)")
-	fmt.Fprintln(w, "  doro run [flags] <file>                 Execute a JavaScript file in an ephemeral window (no model)")
+	fmt.Fprintln(w, "  doro run [flags] <file> [args...]       Execute a JavaScript file with coding host layer (no model)")
 	fmt.Fprintln(w, "  doro repl [flags]                       Interactive persistent JS session (no model)")
 	fmt.Fprintln(w, "  doro mcp [flags]                        Start the MCP stdio server exposing run_code (no model)")
 	fmt.Fprintln(w, "  doro acp [flags]                        Start the ACP stdio server for editors/hosts (requires model config)")
@@ -555,14 +563,27 @@ func (a *App) runScript(args []string) int {
 		return 2
 	}
 
+	presetExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "preset" {
+			presetExplicit = true
+		}
+	})
 	markVisitedCommonFlags(fs, &common)
 	common.Presets = presetsFlag.Values()
+	if !presetExplicit && common.TrustMode {
+		if _, ok := a.presetRegistry().Get(preset.CodingPresetName); ok {
+			common.Presets = []string{preset.CodingPresetName}
+		}
+	}
 	if err := common.Validate(ModeRun); err != nil {
 		fmt.Fprintf(a.stderr(), "run: %v\n", err)
 		return 2
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// SIGTERM terminates cleanly; os.Interrupt (Ctrl+C) is routed separately so
+	// 1st Ctrl+C cancels execution & child process tree cleanly, and 2nd Ctrl+C forces close.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
 	defer stop()
 
 	if common.ShowConfig {
@@ -574,11 +595,12 @@ func (a *App) runScript(args []string) int {
 		return a.writeEffectiveConfig(eff)
 	}
 
-	if fs.NArg() != 1 {
-		fmt.Fprintln(a.stderr(), "run: usage: doro run [flags] <file>")
+	if fs.NArg() < 1 {
+		fmt.Fprintln(a.stderr(), "run: usage: doro run [flags] <file> [args...]")
 		return 2
 	}
 	scriptPath := fs.Arg(0)
+	scriptArgs := fs.Args()[1:]
 
 	resolvedPresets, err := a.presetRegistry().Resolve(common.Presets)
 	if err != nil {
@@ -594,7 +616,41 @@ func (a *App) runScript(args []string) int {
 		return 2
 	}
 
-	buildRes, err := a.buildModules(ctx, common)
+	ctrl := &runControl{}
+	argv := make([]string, 0, 2+len(scriptArgs))
+	argv = append(argv, "doro", scriptPath)
+	argv = append(argv, scriptArgs...)
+
+	var scriptStdin io.Reader
+	if scriptPath != "-" {
+		scriptStdin = a.stdin()
+	}
+
+	liveStream := !common.JSONOutput && a.RunHandler == nil
+	buildRes, err := a.buildModulesWithApplyHook(ctx, common, func(opts *preset.ApplyOptions) {
+		opts.Argv = argv
+		opts.Stdin = scriptStdin
+		if a.RunHandler == nil {
+			opts.OnExit = ctrl.onExit
+		}
+		if liveStream {
+			opts.OnExecOutput = func(stream, chunk string) {
+				if stream == "stderr" {
+					ctrl.writeLocked(a.stderr(), chunk)
+				} else {
+					ctrl.writeLocked(a.stdout(), chunk)
+				}
+			}
+			opts.OnConsoleOutput = func(level, message string) {
+				switch level {
+				case "warn", "error":
+					ctrl.writeLocked(a.stderr(), message+"\n")
+				default:
+					ctrl.writeLocked(a.stdout(), message+"\n")
+				}
+			}
+		}
+	})
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "run: %v\n", err)
 		if errors.Is(err, ErrTrustModeRequired) {
@@ -607,13 +663,40 @@ func (a *App) runScript(args []string) int {
 	eff := a.assembleEffectiveConfig(ModeRun, common, resolvedPresets, buildRes.Modules)
 	modeOpts := buildModeOptions(common, buildRes.Registry)
 
+	interruptCh := a.RunInterrupt
+	if interruptCh == nil {
+		sigCh := make(chan os.Signal, 2)
+		signal.Notify(sigCh, os.Interrupt)
+		defer signal.Stop(sigCh)
+
+		fwd := make(chan struct{}, 2)
+		doneFwd := make(chan struct{})
+		defer close(doneFwd)
+		go func() {
+			for {
+				select {
+				case <-sigCh:
+					select {
+					case fwd <- struct{}{}:
+					default:
+					}
+				case <-doneFwd:
+					return
+				}
+			}
+		}()
+		interruptCh = fwd
+	}
+
 	if a.RunHandler != nil {
 		return a.RunHandler(ctx, RunInvocation{
 			ScriptPath:      scriptPath,
+			ScriptArgs:      scriptArgs,
 			InputsRaw:       *inputsRaw,
 			JSON:            common.JSONOutput,
 			EffectiveConfig: eff,
 			ModeOptions:     modeOpts,
+			Interrupt:       interruptCh,
 			Stdin:           a.stdin(),
 			Stdout:          a.stdout(),
 			Stderr:          a.stderr(),
@@ -623,7 +706,19 @@ func (a *App) runScript(args []string) int {
 	debugRec := a.openDebugRecorder(ModeRun, common, eff.WorkDir)
 	defer debugRec.Close()
 
-	return a.defaultRunScript(ctx, scriptPath, *inputsRaw, common.JSONOutput, common.Timeout, modeOpts, debugRec)
+	hasCoding := hasCodingPreset(eff.Presets)
+	return a.defaultRunScript(ctx, runScriptOptions{
+		ScriptPath:      scriptPath,
+		InputsRaw:       *inputsRaw,
+		JSON:            common.JSONOutput,
+		Timeout:         common.Timeout,
+		ModeOptions:     modeOpts,
+		HasCodingPreset: hasCoding,
+		LiveConsole:     hasCoding && liveStream,
+		Control:         ctrl,
+		Interrupt:       interruptCh,
+		DebugRecorder:   debugRec,
+	})
 }
 
 func (a *App) runREPL(args []string) int {
@@ -744,10 +839,18 @@ func (a *App) runMCP(args []string) int {
 	fs.SetOutput(a.stderr())
 
 	common := DefaultCommonFlagsForMode(ModeMCP)
-	common.MaxSessions = mcpserver.DefaultMaxSessions
+	pool := DefaultMCPPoolFlags()
+	common.MaxSessions = mcpserver.DefaultMaxHotVMs
 	var presetsFlag presetListFlag
 	registerCommonFlags(fs, &common, &presetsFlag)
-	fs.IntVar(&common.MaxSessions, "max-sessions", mcpserver.DefaultMaxSessions, "maximum number of concurrent named sessions")
+	fs.StringVar(&pool.ConfigPath, "config", "", "optional JSON config file for doro mcp (presets, workdirs, guardrails, hot VM pool, archive, budgets)")
+	fs.IntVar(&pool.MaxHotVMs, "max-hot-vms", mcpserver.DefaultMaxHotVMs, "maximum number of simultaneously live Hot VMs (0 = unlimited)")
+	fs.IntVar(&common.MaxSessions, "max-sessions", mcpserver.DefaultMaxHotVMs, "deprecated alias for --max-hot-vms (must be > 0; use --max-hot-vms 0 for unlimited)")
+	fs.DurationVar(&pool.IdleTTL, "idle-ttl", mcpserver.DefaultIdleTTL, "idle duration after last foreground submit before demoting a Hot VM to Archived (0 = disabled)")
+	fs.StringVar(&pool.ArchiveDir, "archive-dir", "", "directory for cold session archives (default ~/.doro/sessions)")
+	fs.BoolVar(&pool.NoArchive, "no-archive", false, "disable disk persistence for cold session archives")
+	fs.DurationVar(&pool.ArchiveRetention, "archive-retention", mcpserver.DefaultArchiveRetention, "retention duration for cold session archives (0 = keep indefinitely)")
+	fs.StringVar(&pool.Namespace, "namespace", "", "optional explicit namespace for session archive scope isolation (defaults to workspace-set hash)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -760,8 +863,76 @@ func (a *App) runMCP(args []string) int {
 		return 2
 	}
 
-	markVisitedCommonFlags(fs, &common)
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+		switch f.Name {
+		case "confine-workdir":
+			common.ConfineWorkDirSet = true
+		case "max-hot-vms":
+			pool.MaxHotVMsSet = true
+		case "max-sessions":
+			pool.MaxSessionsSet = true
+		case "idle-ttl":
+			pool.IdleTTLSet = true
+		case "archive-dir":
+			pool.ArchiveDirSet = true
+		case "no-archive":
+			pool.NoArchiveSet = true
+		case "archive-retention":
+			pool.ArchiveRetentionSet = true
+		case "namespace":
+			pool.NamespaceSet = true
+		}
+	})
 	common.Presets = presetsFlag.Values()
+
+	// Validate conflicting CLI flags before applying config file.
+	if pool.MaxSessionsSet && common.MaxSessions <= 0 {
+		fmt.Fprintf(a.stderr(), "mcp: --max-sessions must be > 0 (got %d; use --max-hot-vms 0 for unlimited)\n", common.MaxSessions)
+		return 2
+	}
+	if pool.MaxHotVMsSet && pool.MaxSessionsSet && pool.MaxHotVMs != common.MaxSessions {
+		fmt.Fprintf(a.stderr(), "mcp: conflicting flags --max-hot-vms (%d) and --max-sessions (%d)\n", pool.MaxHotVMs, common.MaxSessions)
+		return 2
+	}
+	if pool.NoArchiveSet && pool.NoArchive && pool.ArchiveDirSet && strings.TrimSpace(pool.ArchiveDir) != "" {
+		fmt.Fprintf(a.stderr(), "mcp: conflicting flags --no-archive and --archive-dir\n")
+		return 2
+	}
+	if !pool.MaxHotVMsSet && pool.MaxSessionsSet {
+		pool.MaxHotVMs = common.MaxSessions
+	}
+
+	// Load explicit `doro mcp --config <path>` (never touches model config / DORO_CONFIG).
+	if strings.TrimSpace(pool.ConfigPath) != "" {
+		mcpCfg, err := LoadMCPConfigFileForWorkDirs(pool.ConfigPath, common.EffectiveWorkDirs(a.workDir()))
+		if err != nil {
+			fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
+			return 2
+		}
+		applyMCPConfigFile(mcpCfg, &common, &pool, visited)
+	}
+
+	if pool.MaxHotVMs < 0 {
+		fmt.Fprintf(a.stderr(), "mcp: --max-hot-vms must be >= 0 (got %d)\n", pool.MaxHotVMs)
+		return 2
+	}
+	if pool.IdleTTL < 0 {
+		fmt.Fprintf(a.stderr(), "mcp: --idle-ttl must be >= 0 (got %s)\n", pool.IdleTTL)
+		return 2
+	}
+	if pool.ArchiveRetention < 0 {
+		fmt.Fprintf(a.stderr(), "mcp: --archive-retention must be >= 0 (got %s)\n", pool.ArchiveRetention)
+		return 2
+	}
+	// Keep common.MaxSessions non-zero only for legacy CommonFlags.Validate when unlimited (0).
+	if pool.MaxHotVMs > 0 {
+		common.MaxSessions = pool.MaxHotVMs
+	} else {
+		common.MaxSessions = mcpserver.DefaultMaxHotVMs
+	}
+
 	if err := common.Validate(ModeMCP); err != nil {
 		fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
 		return 2
@@ -776,6 +947,7 @@ func (a *App) runMCP(args []string) int {
 			fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
 			return 2
 		}
+		eff.MaxSessions = pool.MaxHotVMs
 		return a.writeEffectiveConfig(eff)
 	}
 
@@ -794,9 +966,32 @@ func (a *App) runMCP(args []string) int {
 		return 2
 	}
 
+	archiveDir := strings.TrimSpace(pool.ArchiveDir)
+	defaultArchiveDir, _ := host.DefaultArchiveDir()
+	if !pool.NoArchive && archiveDir == "" {
+		archiveDir = defaultArchiveDir
+	}
+
+	workDirs := common.EffectiveWorkDirs(a.workDir())
+	// Protect cold session archive directories (both configured and default ~/.doro/sessions)
+	// and any explicit --config file from being read or modified by mounted presets.
+	var protectedInternal []string
+	if archiveDir != "" {
+		protectedInternal = append(protectedInternal, protectedPathVariants(archiveDir, workDirs...)...)
+	}
+	if defaultArchiveDir != "" {
+		protectedInternal = append(protectedInternal, protectedPathVariants(defaultArchiveDir, workDirs...)...)
+	}
+	if strings.TrimSpace(pool.ConfigPath) != "" {
+		protectedInternal = append(protectedInternal, protectedPathVariants(pool.ConfigPath, workDirs...)...)
+	}
+	if len(protectedInternal) > 0 {
+		common.Guardrails.ProtectedPaths = appendUniqueStrings(common.Guardrails.ProtectedPaths, protectedInternal...)
+	}
+
 	buildRes, err := a.buildModules(ctx, common)
 	if err != nil {
-		fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
+		fmt.Fprintf(a.stderr(), "mcp: %s\n", redactSecretErrorText(err.Error()))
 		return 1
 	}
 	defer buildRes.Close()
@@ -806,22 +1001,86 @@ func (a *App) runMCP(args []string) int {
 		modulesReg = buildRes.Registry
 	}
 
-	debugRec := a.openDebugRecorder(ModeMCP, common, common.WorkDir)
+	mcpSpecs, _ := preset.ParseMCPServerSpecs(common.MCPServers)
+	mcpNames := make([]string, 0, len(mcpSpecs))
+	for _, spec := range mcpSpecs {
+		mcpNames = append(mcpNames, spec.Name)
+	}
+
+	debugRec := a.openDebugRecorder(ModeMCP, common, common.PrimaryWorkDir(a.workDir()))
 	defer debugRec.Close()
 
+	var moduleFactory func(ctx context.Context, spec host.VMSpec) (mode.ModuleRegistry, func() error, error)
+	if len(common.Presets) > 0 {
+		moduleFactory = func(vmCtx context.Context, spec host.VMSpec) (mode.ModuleRegistry, func() error, error) {
+			if len(spec.Env) == 0 {
+				return modulesReg, nil, nil
+			}
+			applyOpts := a.applyOptionsForFlags(common, nil)
+			envCopy := maps.Clone(spec.Env)
+			baseChildEnv := applyOpts.ChildEnv
+			applyOpts.ChildEnv = func(base []string) []string {
+				merged := mergeEnvOverrides(base, envCopy)
+				if baseChildEnv != nil {
+					return baseChildEnv(merged)
+				}
+				return ChildEnv(merged)
+			}
+			var loader mode.SourceLoader
+			if strings.TrimSpace(common.ModulesDir) != "" {
+				var lErr error
+				loader, lErr = mcpserver.NewDirSourceLoader(common.ModulesDir)
+				if lErr != nil {
+					return nil, nil, lErr
+				}
+			}
+			perVMRes, bErr := a.presetRegistry().Build(vmCtx, common.Presets, applyOpts, loader)
+			if bErr != nil {
+				return nil, nil, bErr
+			}
+			if modulesReg != nil {
+				reg := perVMRes.EnsureRegistry(loader)
+				for _, name := range modulesReg.ListNative() {
+					if _, exists := reg.LookupNative(name); exists {
+						continue
+					}
+					if mod, ok := modulesReg.LookupNative(name); ok && mod != nil {
+						if rErr := reg.RegisterNative(name, mod.Exports); rErr != nil {
+							_ = perVMRes.Close()
+							return nil, nil, rErr
+						}
+					}
+				}
+			}
+			return perVMRes.Registry, perVMRes.Close, nil
+		}
+	}
+
 	srv, err := mcpserver.New(mcpserver.Config{
-		Version:         a.version(),
-		TrustMode:       common.TrustMode,
-		ModulesDir:      common.ModulesDir,
-		Modules:         modulesReg,
-		HasLocalModules: strings.TrimSpace(common.ModulesDir) != "",
-		MaxSessions:     common.MaxSessions,
-		Timeout:         common.Timeout,
-		NoTimeout:       common.Timeout == 0,
-		MaxResultBytes:  common.MaxResultBytes,
-		MaxLogBytes:     common.MaxLogBytes,
-		InputLimits:     mode.InputLimits{MaxBytes: defaultCLIInputMaxBytes, MaxDepth: defaultCLIInputMaxDepth},
-		DebugRecorder:   debugRec,
+		Version:             a.version(),
+		TrustMode:           common.TrustMode,
+		Presets:             common.Presets,
+		MCPServerNames:      mcpNames,
+		ModulesDir:          common.ModulesDir,
+		Modules:             modulesReg,
+		ModuleFactory:       moduleFactory,
+		HasLocalModules:     strings.TrimSpace(common.ModulesDir) != "",
+		WorkDirs:            workDirs,
+		Namespace:           pool.Namespace,
+		MaxHotVMs:           pool.MaxHotVMs,
+		UnlimitedHotVMs:     pool.MaxHotVMs == 0,
+		IdleTTL:             pool.IdleTTL,
+		DisableIdleTTL:      pool.IdleTTL == 0,
+		ArchiveDir:          archiveDir,
+		DisableArchive:      pool.NoArchive,
+		ArchiveRetention:    pool.ArchiveRetention,
+		ArchiveNoExpiration: pool.ArchiveRetention == 0,
+		Timeout:             common.Timeout,
+		NoTimeout:           common.Timeout == 0,
+		MaxResultBytes:      common.MaxResultBytes,
+		MaxLogBytes:         common.MaxLogBytes,
+		InputLimits:         mode.InputLimits{MaxBytes: defaultCLIInputMaxBytes, MaxDepth: defaultCLIInputMaxDepth},
+		DebugRecorder:       debugRec,
 	})
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
@@ -836,6 +1095,10 @@ func (a *App) runMCP(args []string) int {
 }
 
 func (a *App) buildModules(ctx context.Context, common CommonFlags, secretValues ...string) (*preset.BuildResult, error) {
+	return a.buildModulesWithApplyHook(ctx, common, nil, secretValues...)
+}
+
+func (a *App) buildModulesWithApplyHook(ctx context.Context, common CommonFlags, hook func(*preset.ApplyOptions), secretValues ...string) (*preset.BuildResult, error) {
 	mcpSpecs, err := preset.ParseMCPServerSpecs(common.MCPServers)
 	if err != nil {
 		return nil, err
@@ -852,7 +1115,11 @@ func (a *App) buildModules(ctx context.Context, common CommonFlags, secretValues
 		}
 	}
 
-	res, err := a.presetRegistry().Build(ctx, common.Presets, a.applyOptionsForFlags(common, secretValues), loader)
+	applyOpts := a.applyOptionsForFlags(common, secretValues)
+	if hook != nil {
+		hook(&applyOpts)
+	}
+	res, err := a.presetRegistry().Build(ctx, common.Presets, applyOpts, loader)
 	if err != nil {
 		return nil, err
 	}

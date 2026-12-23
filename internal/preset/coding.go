@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -94,19 +95,31 @@ func (CodingPreset) Apply(_ context.Context, opts ApplyOptions, reg *mode.Static
 		return fmt.Errorf("register exec module: %w", err)
 	}
 	if err := reg.RegisterNative("coding", map[string]any{
-		"fs":      fsExports,
-		"exec":    execExports,
-		"workdir": ".",
+		"fs":       fsExports,
+		"exec":     execExports,
+		"cd":       mode.NewSyncFunc("cd", ws.codingCD),
+		"pwd":      mode.NewSyncFunc("pwd", ws.codingPWD),
+		"glob":     mode.NewFunc("glob", ws.fsGlob),
+		"_process": ws.processHostExports(),
+		"workdir":  ".",
 	}); err != nil {
 		return fmt.Errorf("register coding module: %w", err)
+	}
+	if err := registerDollarModuleSource(reg); err != nil {
+		return fmt.Errorf("register $ module: %w", err)
+	}
+	if err := registerProcessModuleSource(reg); err != nil {
+		return fmt.Errorf("register process module: %w", err)
 	}
 	return nil
 }
 
 type workspace struct {
-	guard    *PathGuard
-	childEnv func([]string) []string
-	secrets  *SecretScrubber
+	guard        *PathGuard
+	state        *WindowState
+	childEnv     func([]string) []string
+	secrets      *SecretScrubber
+	onExecOutput func(stream, chunk string)
 }
 
 func newWorkspace(opts ApplyOptions) (*workspace, error) {
@@ -121,12 +134,67 @@ func newWorkspace(opts ApplyOptions) (*workspace, error) {
 	}
 
 	secrets := NewSecretScrubberFromEnv(os.Environ(), opts.SecretValues...)
+	state := opts.WindowState
+	if state == nil {
+		state = newWindowState(guard, secrets, opts)
+	} else if state.secrets != nil {
+		// Merge any workspace-supplied SecretValues into the reused WindowState's scrubber
+		// and share it so fs.* and exec.run redact all window-level secrets consistently.
+		for _, v := range opts.SecretValues {
+			state.secrets.AddValue(v)
+		}
+		secrets = state.secrets
+	}
 
 	return &workspace{
-		guard:    guard,
-		childEnv: childEnv,
-		secrets:  secrets,
+		guard:        guard,
+		state:        state,
+		childEnv:     childEnv,
+		secrets:      secrets,
+		onExecOutput: opts.OnExecOutput,
 	}, nil
+}
+
+func (w *workspace) activeState(ctx context.Context) *WindowState {
+	if ws := WindowStateFromContext(ctx); ws != nil {
+		return ws
+	}
+	return w.state
+}
+
+func (w *workspace) activeSecrets(ctx context.Context) *SecretScrubber {
+	if st := w.activeState(ctx); st != nil && st.secrets != nil {
+		return st.secrets
+	}
+	return w.secrets
+}
+
+func (w *workspace) withActiveCWD(ctx context.Context) context.Context {
+	if CWDFromContext(ctx) != "" {
+		return ctx
+	}
+	return WithCWD(ctx, w.activeState(ctx).CWD())
+}
+
+func (w *workspace) codingCD(ctx context.Context, args []any) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(args) < 1 {
+		return nil, fmt.Errorf("%w: cd(dir) requires a directory path", mode.ErrInvalidArgument)
+	}
+	dir, ok := args[0].(string)
+	if !ok {
+		return nil, fmt.Errorf("%w: cd(dir) path must be a string", mode.ErrInvalidArgument)
+	}
+	return w.activeState(ctx).CD(ctx, dir)
+}
+
+func (w *workspace) codingPWD(ctx context.Context, _ []any) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return filepath.ToSlash(w.activeState(ctx).EffectiveCWD(ctx)), nil
 }
 
 func (w *workspace) fsModule() map[string]any {
@@ -136,6 +204,7 @@ func (w *workspace) fsModule() map[string]any {
 		"edit":   mode.NewFunc("fs.edit", w.fsEdit),
 		"list":   mode.NewFunc("fs.list", w.fsList),
 		"grep":   mode.NewFunc("fs.grep", w.fsGrep),
+		"glob":   mode.NewFunc("fs.glob", w.fsGlob),
 		"stat":   mode.NewFunc("fs.stat", w.fsStat),
 		"remove": mode.NewFunc("fs.remove", w.fsRemove),
 	}
@@ -151,6 +220,7 @@ func (w *workspace) fsRead(ctx context.Context, args []any) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ctx = w.withActiveCWD(ctx)
 	if len(args) < 1 {
 		return nil, fmt.Errorf("%w: fs.read(path, opts?) requires path", mode.ErrInvalidArgument)
 	}
@@ -218,11 +288,12 @@ func (w *workspace) fsRead(ctx context.Context, args []any) (any, error) {
 	}
 	defer f.Close()
 
+	secrets := w.activeSecrets(ctx)
 	if startLine > 0 || endLine > 0 {
 		if startLine == 0 {
 			startLine = 1
 		}
-		content, truncated, err := readLineRange(ctx, f, startLine, endLine, maxBytes, w.secrets)
+		content, truncated, err := readLineRange(ctx, f, startLine, endLine, maxBytes, secrets)
 		if err != nil {
 			return nil, fmt.Errorf("read %q: %w", displayPath, err)
 		}
@@ -236,7 +307,7 @@ func (w *workspace) fsRead(ctx context.Context, args []any) (any, error) {
 
 	// Read iteratively with lookahead so multiple redacted secrets shortening the
 	// buffer can never pull an incomplete second secret prefix across maxBytes.
-	content, truncated, err := readRedactedBounded(ctx, f, maxBytes, w.secrets)
+	content, truncated, err := readRedactedBounded(ctx, f, maxBytes, secrets)
 	if err != nil {
 		return nil, fmt.Errorf("read %q failed", displayPath)
 	}
@@ -250,7 +321,7 @@ func (w *workspace) fsRead(ctx context.Context, args []any) (any, error) {
 }
 
 func readRedactedBounded(ctx context.Context, r io.Reader, maxBytes int, secrets *SecretScrubber) (string, bool, error) {
-	lookahead := min(secrets.MaxSecretLen(), 4096)
+	lookahead := secrets.MaxSecretLen()
 	rawCap := min(int64(hardReadMaxBytes)+int64(lookahead)+1, int64(maxBytes)*4+int64(lookahead)+4096)
 	if rawCap < int64(maxBytes)+int64(lookahead)+1 {
 		rawCap = int64(maxBytes) + int64(lookahead) + 1
@@ -356,6 +427,7 @@ func (w *workspace) fsWrite(ctx context.Context, args []any) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ctx = w.withActiveCWD(ctx)
 	if len(args) < 2 {
 		return nil, fmt.Errorf("%w: fs.write(path, content) requires path and content", mode.ErrInvalidArgument)
 	}
@@ -417,6 +489,7 @@ func (w *workspace) fsEdit(ctx context.Context, args []any) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ctx = w.withActiveCWD(ctx)
 	if len(args) < 3 {
 		return nil, fmt.Errorf("%w: fs.edit(path, target, replacement, opts?) requires path, target, and replacement", mode.ErrInvalidArgument)
 	}
@@ -507,6 +580,7 @@ func (w *workspace) fsList(ctx context.Context, args []any) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ctx = w.withActiveCWD(ctx)
 	rawDir := "."
 	if len(args) >= 1 && args[0] != nil {
 		s, ok := args[0].(string)
@@ -672,6 +746,7 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ctx = w.withActiveCWD(ctx)
 	if len(args) < 1 {
 		return nil, fmt.Errorf("%w: fs.grep(pattern, opts?) requires pattern", mode.ErrInvalidArgument)
 	}
@@ -792,7 +867,7 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 			lineNo++
 			line := scanner.Text()
 			if matcher(line) {
-				text := w.secrets.Redact(line)
+				text := w.activeSecrets(ctx).Redact(line)
 				if len(text) > maxGrepLineChars {
 					text = string(truncateUTF8Bytes([]byte(text), maxGrepLineChars)) + "..."
 				}
@@ -867,6 +942,7 @@ func (w *workspace) fsStat(ctx context.Context, args []any) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ctx = w.withActiveCWD(ctx)
 	if len(args) < 1 {
 		return nil, fmt.Errorf("%w: fs.stat(path) requires path", mode.ErrInvalidArgument)
 	}
@@ -901,6 +977,7 @@ func (w *workspace) fsRemove(ctx context.Context, args []any) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ctx = w.withActiveCWD(ctx)
 	if len(args) < 1 {
 		return nil, fmt.Errorf("%w: fs.remove(path) requires path", mode.ErrInvalidArgument)
 	}
@@ -964,6 +1041,7 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ctx = w.withActiveCWD(ctx)
 	if len(args) < 1 {
 		return nil, fmt.Errorf("%w: exec.run(cmd, args?, opts?) requires cmd", mode.ErrInvalidArgument)
 	}
@@ -993,6 +1071,7 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	hasExplicitTimeout := false
 	maxOutput := defaultExecMaxOutput
 	var stdinText string
+	quiet := false
 
 	if len(args) >= 3 && args[2] != nil {
 		opts, ok := args[2].(map[string]any)
@@ -1040,6 +1119,30 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 			}
 			stdinText = s
 		}
+		if v, exists := opts["quiet"]; exists && v != nil {
+			b, ok := v.(bool)
+			if !ok {
+				return nil, fmt.Errorf("%w: exec.run opts.quiet must be a boolean", mode.ErrInvalidArgument)
+			}
+			quiet = b
+		}
+	}
+
+	state := w.activeState(ctx)
+	secrets := w.activeSecrets(ctx)
+	resolvedCmd := resolveCommandPath(cmdName, cwdAbs, state)
+	if resolvedCmd == "" && !strings.ContainsAny(cmdName, `/\`) {
+		notFoundErr := &exec.Error{Name: cmdName, Err: exec.ErrNotFound}
+		msg := secrets.Redact(notFoundErr.Error())
+		if hint := unixBuiltinHint(cmdName); hint != "" {
+			return nil, fmt.Errorf("exec %q failed: %s (hint: %s)", cmdName, msg, hint)
+		}
+		return nil, fmt.Errorf("exec %q failed: %s", cmdName, msg)
+	}
+	if runtime.GOOS == "windows" {
+		if err := ValidateBatchArgs(cmdName, resolvedCmd, cmdArgs); err != nil {
+			return nil, err
+		}
 	}
 
 	runCtx := ctx
@@ -1049,30 +1152,70 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 		defer cancel()
 	}
 
-	rawEnv := os.Environ()
-	w.secrets.AddFromEnv(rawEnv)
+	// Build child env from per-window isolated env (never mutating host os.Environ),
+	// always scrubbing doro API keys and attaching recursion-guard markers.
+	windowEnv := state.Environ()
+	secrets.AddFromEnv(os.Environ())
 
-	cmd := exec.CommandContext(runCtx, cmdName, cmdArgs...)
+	execTarget := cmdName
+	if resolvedCmd != "" {
+		execTarget = resolvedCmd
+	}
+	cmd := exec.CommandContext(runCtx, execTarget, cmdArgs...)
+	if resolvedCmd != "" && len(cmd.Args) > 0 {
+		cmd.Args[0] = cmdName
+	}
+	if runtime.GOOS == "windows" {
+		if err := ValidateBatchArgs(cmdName, cmd.Path, cmdArgs); err != nil {
+			return nil, err
+		}
+	}
 	cmd.Dir = cwdAbs
-	cmd.Env = w.secrets.ScrubEnv(w.childEnv(rawEnv))
+	cmd.Env = secrets.ScrubEnv(w.childEnv(windowEnv))
 	cmd.WaitDelay = execProcessWaitDelay
 
-	lookahead := min(w.secrets.MaxSecretLen(), 4096)
+	procTree := prepareProcessTree(cmd)
+
+	lookahead := secrets.MaxSecretLen()
 	captureLimit := min(maxOutput+lookahead, hardExecMaxOutput+lookahead)
 	stdoutBuf := &limitedBuffer{limit: captureLimit}
 	stderrBuf := &limitedBuffer{limit: captureLimit}
-	cmd.Stdout = stdoutBuf
-	cmd.Stderr = stderrBuf
+
+	var stdoutStream, stderrStream *redactingStreamWriter
+	if w.onExecOutput != nil && !quiet {
+		stdoutStream = newRedactingStreamWriter("stdout", maxOutput, secrets, w.onExecOutput)
+		stderrStream = newRedactingStreamWriter("stderr", maxOutput, secrets, w.onExecOutput)
+		cmd.Stdout = io.MultiWriter(stdoutBuf, stdoutStream)
+		cmd.Stderr = io.MultiWriter(stderrBuf, stderrStream)
+	} else {
+		cmd.Stdout = stdoutBuf
+		cmd.Stderr = stderrBuf
+	}
 	if stdinText != "" {
 		cmd.Stdin = strings.NewReader(stdinText)
 	}
 
 	start := time.Now()
-	err := cmd.Run()
+	var err error
+	if startErr := cmd.Start(); startErr != nil {
+		procTree.close(false)
+		err = startErr
+	} else {
+		_ = procTree.afterStart()
+		err = cmd.Wait()
+		procTree.close(runCtx.Err() != nil)
+	}
 	durationMs := time.Since(start).Milliseconds()
 
-	stdoutStr, stdoutTruncated := finalizeExecStream(stdoutBuf, maxOutput, w.secrets)
-	stderrStr, stderrTruncated := finalizeExecStream(stderrBuf, maxOutput, w.secrets)
+	stdoutStr, stdoutTruncated := finalizeExecStream(stdoutBuf, maxOutput, secrets)
+	stderrStr, stderrTruncated := finalizeExecStream(stderrBuf, maxOutput, secrets)
+
+	if stdoutStream != nil {
+		stdoutStream.Flush(stdoutTruncated || runCtx.Err() != nil)
+	}
+	if stderrStream != nil {
+		stderrStream.Flush(stderrTruncated || runCtx.Err() != nil)
+	}
 
 	if hasExplicitTimeout && errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 		return map[string]any{
@@ -1095,7 +1238,13 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 		if errors.As(err, &exitErr) {
 			exitCode = int64(exitErr.ExitCode())
 		} else {
-			return nil, fmt.Errorf("exec %q failed: %s", cmdName, w.secrets.Redact(err.Error()))
+			msg := secrets.Redact(err.Error())
+			if errors.Is(err, exec.ErrNotFound) {
+				if hint := unixBuiltinHint(cmdName); hint != "" {
+					return nil, fmt.Errorf("exec %q failed: %s (hint: %s)", cmdName, msg, hint)
+				}
+			}
+			return nil, fmt.Errorf("exec %q failed: %s", cmdName, msg)
 		}
 	}
 
@@ -1112,7 +1261,8 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 
 func finalizeExecStream(buf *limitedBuffer, maxOutput int, secrets *SecretScrubber) (string, bool) {
 	raw, captureTruncated := buf.Snapshot()
-	redactedStr := secrets.Redact(string(raw))
+	decoded := decodeProcessOutput(raw)
+	redactedStr := secrets.Redact(decoded)
 	if captureTruncated {
 		redactedStr = secrets.RedactTrailingPrefix(redactedStr)
 	}
@@ -1123,6 +1273,234 @@ func finalizeExecStream(buf *limitedBuffer, maxOutput int, secrets *SecretScrubb
 		truncated = true
 	}
 	return string(redacted), truncated
+}
+
+func resolveCommandPath(cmdName, cwdAbs string, state *WindowState) string {
+	if state == nil || strings.TrimSpace(cmdName) == "" {
+		return ""
+	}
+	hasSep := strings.ContainsAny(cmdName, `/\`)
+	if runtime.GOOS == "windows" {
+		pathExt, _ := state.EnvGet("PATHEXT")
+		if strings.TrimSpace(pathExt) == "" {
+			pathExt = ".COM;.EXE;.BAT;.CMD"
+		}
+		var exts []string
+		for _, e := range strings.Split(pathExt, ";") {
+			e = strings.TrimSpace(e)
+			if e == "" {
+				continue
+			}
+			if !strings.HasPrefix(e, ".") {
+				e = "." + e
+			}
+			exts = append(exts, e)
+		}
+		findWin := func(base string) string {
+			if filepath.Ext(base) != "" {
+				if fi, err := os.Stat(base); err == nil && !fi.IsDir() {
+					return base
+				}
+			}
+			for _, ext := range exts {
+				cand := base + ext
+				if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+					return cand
+				}
+			}
+			return ""
+		}
+		if hasSep {
+			base := cmdName
+			if !filepath.IsAbs(base) {
+				base = filepath.Join(cwdAbs, base)
+			}
+			return findWin(base)
+		}
+		pathVal, ok := state.EnvGet("PATH")
+		if !ok || strings.TrimSpace(pathVal) == "" {
+			return ""
+		}
+		for _, dir := range filepath.SplitList(pathVal) {
+			// Skip empty or relative PATH entries (such as ".") to preserve Go's
+			// os/exec.ErrDot protection against workspace-planted executable hijacking.
+			if dir == "" || !filepath.IsAbs(dir) {
+				continue
+			}
+			if found := findWin(filepath.Join(dir, cmdName)); found != "" {
+				return found
+			}
+		}
+		return ""
+	}
+
+	// Unix: resolve explicit relative/absolute paths or search absolute window PATH dirs.
+	isExec := func(p string) bool {
+		fi, err := os.Stat(p)
+		return err == nil && !fi.IsDir() && fi.Mode().Perm()&0o111 != 0
+	}
+	if hasSep {
+		base := cmdName
+		if !filepath.IsAbs(base) {
+			base = filepath.Join(cwdAbs, base)
+		}
+		if isExec(base) {
+			return base
+		}
+		return ""
+	}
+	pathVal, ok := state.EnvGet("PATH")
+	if !ok || strings.TrimSpace(pathVal) == "" {
+		return ""
+	}
+	for _, dir := range filepath.SplitList(pathVal) {
+		// Skip empty or relative PATH entries (preserving os/exec.ErrDot protection).
+		if dir == "" || !filepath.IsAbs(dir) {
+			continue
+		}
+		cand := filepath.Join(dir, cmdName)
+		if isExec(cand) {
+			return cand
+		}
+	}
+	return ""
+}
+
+type redactingStreamWriter struct {
+	mu       sync.Mutex
+	stream   string
+	secrets  *SecretScrubber
+	emit     func(stream, chunk string)
+	rawBuf   []byte
+	textBuf  string
+	holdback int
+	maxBytes int
+	emitted  int
+	capped   bool
+}
+
+func newRedactingStreamWriter(stream string, maxBytes int, secrets *SecretScrubber, emit func(stream, chunk string)) *redactingStreamWriter {
+	hold := 0
+	if secrets != nil {
+		if m := secrets.MaxSecretLen(); m > 1 {
+			// Never cap holdback below MaxSecretLen()-1 so arbitrarily long secrets
+			// split across multiple writes are always buffered until full redaction.
+			hold = m - 1
+		}
+	}
+	return &redactingStreamWriter{
+		stream:   stream,
+		secrets:  secrets,
+		emit:     emit,
+		holdback: hold,
+		maxBytes: maxBytes,
+	}
+}
+
+func (w *redactingStreamWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 || w.emit == nil {
+		return len(p), nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.capped {
+		return len(p), nil
+	}
+
+	w.rawBuf = append(w.rawBuf, p...)
+	// Decode immediately when valid UTF-8; for Windows legacy code pages (e.g. CP936),
+	// flush up to the last newline (or cap at 4 KiB) so multi-byte characters stay intact.
+	var decoded string
+	if utf8.Valid(w.rawBuf) {
+		decoded = string(w.rawBuf)
+		w.rawBuf = w.rawBuf[:0]
+	} else if idx := bytes.LastIndexByte(w.rawBuf, '\n'); idx >= 0 {
+		decoded = decodeProcessOutput(w.rawBuf[:idx+1])
+		w.rawBuf = append(w.rawBuf[:0], w.rawBuf[idx+1:]...)
+	} else if len(w.rawBuf) >= 4096 {
+		decoded = decodeProcessOutput(w.rawBuf)
+		w.rawBuf = w.rawBuf[:0]
+	}
+
+	if decoded != "" {
+		w.pushDecodedLocked(decoded)
+	}
+	return len(p), nil
+}
+
+func (w *redactingStreamWriter) emitBoundedLocked(chunk string) {
+	if chunk == "" || w.capped {
+		return
+	}
+	if w.maxBytes > 0 {
+		rem := w.maxBytes - w.emitted
+		if rem <= 0 {
+			w.capped = true
+			return
+		}
+		if len(chunk) > rem {
+			chunk = string(truncateUTF8Bytes([]byte(chunk), rem))
+			w.capped = true
+		}
+	}
+	if chunk != "" {
+		w.emitted += len(chunk)
+		w.emit(w.stream, chunk)
+	}
+}
+
+func (w *redactingStreamWriter) pushDecodedLocked(decoded string) {
+	w.textBuf += decoded
+	if w.secrets != nil {
+		w.textBuf = w.secrets.Redact(w.textBuf)
+	}
+	if w.holdback <= 0 {
+		if w.textBuf != "" {
+			w.emitBoundedLocked(w.textBuf)
+			w.textBuf = ""
+		}
+		return
+	}
+	if len(w.textBuf) > w.holdback {
+		cut := len(w.textBuf) - w.holdback
+		// Keep UTF-8 boundary intact.
+		for cut > 0 && !utf8.RuneStart(w.textBuf[cut]) {
+			cut--
+		}
+		if cut > 0 {
+			w.emitBoundedLocked(w.textBuf[:cut])
+			w.textBuf = w.textBuf[cut:]
+		}
+	}
+}
+
+func (w *redactingStreamWriter) Flush(truncated bool) {
+	if w.emit == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.capped {
+		w.rawBuf = nil
+		w.textBuf = ""
+		return
+	}
+	if len(w.rawBuf) > 0 {
+		w.textBuf += decodeProcessOutput(w.rawBuf)
+		w.rawBuf = w.rawBuf[:0]
+	}
+	if w.textBuf != "" {
+		if w.secrets != nil {
+			w.textBuf = w.secrets.Redact(w.textBuf)
+			if truncated {
+				w.textBuf = w.secrets.RedactTrailingPrefix(w.textBuf)
+			}
+		}
+		w.emitBoundedLocked(w.textBuf)
+		w.textBuf = ""
+	}
 }
 
 type limitedBuffer struct {

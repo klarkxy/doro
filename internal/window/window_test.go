@@ -746,10 +746,10 @@ func TestWindowHostSessionControlAndTUIRunIntegration(t *testing.T) {
 	}
 
 	// Verify exit(7) under HostBridge detaches win1 without closing/deleting the Host
-	// logical session, and a brand-new win2 can immediately re-attach to the exact same
-	// live VM with variables preserved and working globals!
+	// logical session (SessionClosed=false), calling win.Close() on the exited win1
+	// does NOT kill win2's live VM, and concurrent second attach while win2 is open fails!
 	outExit, err := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `exit(7)`}, nil)
-	if err != nil || !outExit.Exit || outExit.ExitCode != 7 {
+	if err != nil || !outExit.Exit || outExit.ExitCode != 7 || outExit.SessionClosed {
 		t.Fatalf("HostBridge exit(7) failed: out=%+v err=%v", outExit, err)
 	}
 	win2, err := New(Config{
@@ -760,6 +760,13 @@ func TestWindowHostSessionControlAndTUIRunIntegration(t *testing.T) {
 		t.Fatalf("re-attach win2 after exit(7) failed: %v", err)
 	}
 	defer win2.Close()
+
+	// Closing already-exited win1 must NOT kill win2's shared live VM.
+	_ = win.Close()
+	// Attempting to attach a third active window while win2 is open must fail with ErrBusy.
+	if _, err := New(Config{HostBridge: bridge, HostSessionControl: ctrl}); !errors.Is(err, mode.ErrBusy) {
+		t.Fatalf("expected ErrBusy attaching second concurrent window to HostBridge, got %v", err)
+	}
 
 	var reattachVal any
 	_, err = win2.Submit(context.Background(), tui.SubmitRequest{

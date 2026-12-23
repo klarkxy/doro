@@ -48,6 +48,9 @@ type HostBridge struct {
 	sess             *mode.Session
 	vm               *bridgedHostVM
 	bootstrappedSess *mode.Session
+	mountedHasDoro   bool
+	mountedDoroName  string
+	mountedHasSave   bool
 	activeModules    []string
 }
 
@@ -93,13 +96,19 @@ func (b *HostBridge) registeredModules() []string {
 	return slices.Clone(b.activeModules)
 }
 
-// CloseCurrentVM closes the bridge's currently attached bridgedHostVM (running
-// any BuildModeOptions cleanup hook once and clearing b.sess/b.activeModules).
-func (b *HostBridge) CloseCurrentVM() error {
-	b.mu.RLock()
+// CloseCurrentVMFor closes the bridge's currently attached bridgedHostVM ONLY
+// if w is still the bridge's active Window, preventing a deferred Close() on an
+// already-exited Window from terminating a newly re-attached Window's live VM.
+func (b *HostBridge) CloseCurrentVMFor(w *Window) error {
+	b.mu.Lock()
+	if b.win != w {
+		b.mu.Unlock()
+		return nil
+	}
+	b.win = nil
 	vm := b.vm
 	sess := b.sess
-	b.mu.RUnlock()
+	b.mu.Unlock()
 	if vm != nil {
 		return vm.Close()
 	}
@@ -109,16 +118,21 @@ func (b *HostBridge) CloseCurrentVM() error {
 	return nil
 }
 
-// attachWindow validates that the bridge's session is live and that the human
-// actor matches, binds w to the bridge, and mounts (or rebinds) window globals.
-// Re-attaching a new Window to an already-bootstrapped live VM (e.g. after a
-// previous Window exited via `exit(code)`) reuses the bridge-delegated globals
-// without redefining non-configurable properties.
+// attachWindow validates that the bridge's session is live, that no other open
+// Window is currently attached, and that the human actor (and mounted global
+// shape on re-attach) matches; binds w to the bridge, and mounts window globals.
 func (b *HostBridge) attachWindow(w *Window) error {
 	if w.user.Name() != b.humanActor {
 		return fmt.Errorf("%w: HostBridge HumanActor (%q) must match Window HumanActor (%q)",
 			mode.ErrInvalidArgument, b.humanActor, w.user.Name())
 	}
+
+	wantHasDoro := w.doro != nil
+	wantDoroName := ""
+	if wantHasDoro {
+		wantDoroName = w.doro.Name()
+	}
+	wantHasSave := w.cfg.SaveFileFunc != nil
 
 	b.mu.Lock()
 	sess := b.sess
@@ -126,27 +140,23 @@ func (b *HostBridge) attachWindow(w *Window) error {
 		b.mu.Unlock()
 		return fmt.Errorf("window: host bridge has no live session for key %q; call host.Manager.Acquire before window.New", b.key.String())
 	}
+	if b.win != nil && !b.win.Closed() {
+		b.mu.Unlock()
+		return fmt.Errorf("%w: host bridge for key %q already has an active window attached", mode.ErrBusy, b.key.String())
+	}
 	alreadyBootstrapped := b.bootstrappedSess == sess
+	if alreadyBootstrapped {
+		if b.mountedHasDoro != wantHasDoro || b.mountedDoroName != wantDoroName || b.mountedHasSave != wantHasSave {
+			b.mu.Unlock()
+			return fmt.Errorf("%w: re-attaching to a live VM requires matching doro/save configuration (reset the host session to change mounted globals)", mode.ErrInvalidArgument)
+		}
+		b.win = w
+		b.mu.Unlock()
+		return nil
+	}
 	prevWin := b.win
 	b.win = w
 	b.mu.Unlock()
-
-	if alreadyBootstrapped {
-		// If the newly attached window has `doro` configured and `doro` was not
-		// yet mounted on this VM, mount it safely now; otherwise existing
-		// bridge-delegated globals already forward to `b.win`.
-		if w.doro != nil {
-			if err := w.ensureDoroMounted(sess); err != nil {
-				b.mu.Lock()
-				if b.win == w {
-					b.win = prevWin
-				}
-				b.mu.Unlock()
-				return err
-			}
-		}
-		return nil
-	}
 
 	if err := w.bootstrapSession(sess); err != nil {
 		b.mu.Lock()
@@ -159,6 +169,9 @@ func (b *HostBridge) attachWindow(w *Window) error {
 	b.mu.Lock()
 	if b.sess == sess {
 		b.bootstrappedSess = sess
+		b.mountedHasDoro = wantHasDoro
+		b.mountedDoroName = wantDoroName
+		b.mountedHasSave = wantHasSave
 	}
 	b.mu.Unlock()
 	return nil
@@ -427,8 +440,18 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 		b.vm = vm
 		if bootstrapped {
 			b.bootstrappedSess = sess
+			b.mountedHasDoro = w.doro != nil
+			if w.doro != nil {
+				b.mountedDoroName = w.doro.Name()
+			} else {
+				b.mountedDoroName = ""
+			}
+			b.mountedHasSave = w.cfg.SaveFileFunc != nil
 		} else {
 			b.bootstrappedSess = nil
+			b.mountedHasDoro = false
+			b.mountedDoroName = ""
+			b.mountedHasSave = false
 		}
 		b.activeModules = modNames
 		b.mu.Unlock()
@@ -499,6 +522,9 @@ func (v *bridgedHostVM) Close() error {
 			v.bridge.sess = nil
 			v.bridge.vm = nil
 			v.bridge.bootstrappedSess = nil
+			v.bridge.mountedHasDoro = false
+			v.bridge.mountedDoroName = ""
+			v.bridge.mountedHasSave = false
 			v.bridge.activeModules = nil
 		}
 		v.bridge.mu.Unlock()

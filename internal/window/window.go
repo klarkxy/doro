@@ -425,8 +425,7 @@ func (w *Window) Close() error {
 	w.sess = nil
 	w.mu.Unlock()
 	if w.cfg.HostBridge != nil {
-		w.cfg.HostBridge.detachWindow(w)
-		return w.cfg.HostBridge.CloseCurrentVM()
+		return w.cfg.HostBridge.CloseCurrentVMFor(w)
 	}
 	if sess != nil {
 		return sess.Close()
@@ -439,7 +438,7 @@ func (w *Window) Close() error {
 // (`vm_generation + 1`) so interactive TUI sessions can continue cleanly after Ctrl+C x2.
 func (w *Window) HardInterrupt() error {
 	if w.cfg.HostBridge != nil {
-		return w.cfg.HostBridge.CloseCurrentVM()
+		return w.cfg.HostBridge.CloseCurrentVMFor(w)
 	}
 	sess := w.currentSession()
 	if sess != nil {
@@ -927,16 +926,17 @@ func (w *Window) executeHumanTurn(
 	default:
 		if exited {
 			// `exit(code)` leaves the interactive frontend and detaches/closes the local
-			// Window without deleting a Host-managed logical session's archive.
+			// Window without deleting a Host-managed logical session's archive or live VM.
 			if w.cfg.HostBridge != nil {
 				w.mu.Lock()
 				w.closed = true
 				w.mu.Unlock()
 				w.cfg.HostBridge.detachWindow(w)
+				outcome.SessionClosed = false
 			} else {
 				_ = w.Close()
+				outcome.SessionClosed = true
 			}
-			outcome.SessionClosed = true
 			outcome.Exit = true
 		}
 	}

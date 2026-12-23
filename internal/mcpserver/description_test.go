@@ -90,4 +90,12 @@ func TestMCPToolDescriptionReflectsMountedCapabilitiesWithoutSyntaxDetails(t *te
 			t.Fatalf("expected local virtual modules mention: desc=%q inst=%q", desc, inst)
 		}
 	})
+
+	t.Run("modules takes precedence over ignored modules dir", func(t *testing.T) {
+		reg := mode.NewStaticRegistry(nil)
+		desc, inst := inspect(t, Config{TrustMode: true, Modules: reg, ModulesDir: t.TempDir()})
+		if strings.Contains(desc, "local virtual modules") || strings.Contains(inst, "local virtual modules") {
+			t.Fatalf("ignored ModulesDir must not be advertised: desc=%q inst=%q", desc, inst)
+		}
+	})
 }

@@ -48,6 +48,10 @@ type Config struct {
 	// When non-nil, it takes precedence over ModulesDir.
 	Modules mode.ModuleRegistry
 
+	// HasLocalModules indicates that a caller-supplied Modules registry already
+	// includes a local directory loader (such as --modules-dir wired by the CLI).
+	HasLocalModules bool
+
 	// MaxSessions bounds the number of active named sessions. Zero uses DefaultMaxSessions (16).
 	MaxSessions int
 
@@ -148,12 +152,14 @@ func New(cfg Config) (*Server, error) {
 	}
 
 	reg := cfg.Modules
+	hasLocalModules := cfg.HasLocalModules
 	if reg == nil && strings.TrimSpace(cfg.ModulesDir) != "" {
 		dirReg, err := NewDirModuleRegistry(cfg.ModulesDir)
 		if err != nil {
 			return nil, err
 		}
 		reg = dirReg
+		hasLocalModules = true
 	}
 
 	ver := strings.TrimSpace(cfg.Version)
@@ -177,7 +183,7 @@ func New(cfg Config) (*Server, error) {
 		timedOut:    make(map[string]bool),
 	}
 
-	toolDesc, serverInstructions := describeMCPCapabilities(reg, strings.TrimSpace(cfg.ModulesDir) != "")
+	toolDesc, serverInstructions := describeMCPCapabilities(reg, hasLocalModules)
 
 	s.mcpServer = mcp.NewServer(&mcp.Implementation{
 		Name:    "doro",

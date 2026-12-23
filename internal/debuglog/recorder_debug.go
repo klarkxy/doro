@@ -25,6 +25,8 @@ const (
 	maxRecordedCodeBytes   = 64 * 1024
 	maxRecordedInputsBytes = 512
 	maxRecordedResultBytes = 512
+	maxRecordedErrorBytes  = 4 * 1024
+	maxRecordedShortBytes  = 512
 )
 
 // Recorder appends structured JSONL execution records for local development
@@ -199,6 +201,11 @@ func (r *Recorder) buildRecord(now time.Time, ev Execution) Record {
 	code, codeTruncated := truncateUTF8(ev.Code, maxRecordedCodeBytes)
 	inputKeys, inputsBytes, inputsPreview := summarizeInputs(ev.Inputs)
 	resultBytes, resultPreview := summarizeResult(ev)
+	sessionName, _ := truncateUTF8(ev.Session, maxRecordedShortBytes)
+	callID, _ := truncateUTF8(ev.CallID, maxRecordedShortBytes)
+	errMsg, _ := truncateUTF8(ev.ErrorMessage, maxRecordedErrorBytes)
+	errFile, _ := truncateUTF8(ev.ErrorFilename, maxRecordedShortBytes)
+	notice, _ := truncateUTF8(ev.Notice, maxRecordedShortBytes)
 
 	durationMS := ev.Duration.Milliseconds()
 	if durationMS < 0 {
@@ -212,11 +219,11 @@ func (r *Recorder) buildRecord(now time.Time, ev Execution) Record {
 		Version:                 r.meta.Version,
 		WorkDir:                 r.meta.WorkDir,
 		Presets:                 r.meta.Presets,
-		Session:                 ev.Session,
+		Session:                 sessionName,
 		SessionID:               ev.SessionID,
 		SessionRebuilt:          ev.SessionRebuilt,
 		SessionClosed:           ev.SessionClosed,
-		CallID:                  ev.CallID,
+		CallID:                  callID,
 		Interrupted:             ev.Interrupted,
 		Code:                    code,
 		CodeBytes:               len(ev.Code),
@@ -228,8 +235,8 @@ func (r *Recorder) buildRecord(now time.Time, ev Execution) Record {
 		Status:                  ev.Status,
 		IsError:                 ev.IsError,
 		ErrorStatus:             ev.ErrorStatus,
-		ErrorMessage:            ev.ErrorMessage,
-		ErrorFilename:           ev.ErrorFilename,
+		ErrorMessage:            errMsg,
+		ErrorFilename:           errFile,
 		ErrorLine:               ev.ErrorLine,
 		ErrorColumn:             ev.ErrorColumn,
 		HasResult:               ev.HasResult,
@@ -243,8 +250,26 @@ func (r *Recorder) buildRecord(now time.Time, ev Execution) Record {
 		BackgroundLogsCount:     ev.BackgroundLogsCount,
 		BackgroundLogsTruncated: ev.BackgroundLogsTruncated,
 		BackgroundLogsDropped:   ev.BackgroundLogsDropped,
-		Notice:                  ev.Notice,
+		Notice:                  notice,
 	}
+}
+
+type limitedPreviewWriter struct {
+	limit int
+	total int
+	buf   []byte
+}
+
+func (w *limitedPreviewWriter) Write(p []byte) (int, error) {
+	w.total += len(p)
+	if remaining := w.limit - len(w.buf); remaining > 0 {
+		if len(p) <= remaining {
+			w.buf = append(w.buf, p...)
+		} else {
+			w.buf = append(w.buf, p[:remaining]...)
+		}
+	}
+	return len(p), nil
 }
 
 func summarizeInputs(inputs map[string]any) (keys []string, size int, preview string) {
@@ -257,12 +282,21 @@ func summarizeInputs(inputs map[string]any) (keys []string, size int, preview st
 	}
 	slices.Sort(keys)
 
-	raw, err := json.Marshal(inputs)
-	if err != nil {
+	// Stream JSON into a bounded preview buffer so oversized rejected inputs
+	// never allocate a full serialized copy in memory.
+	w := &limitedPreviewWriter{limit: maxRecordedInputsBytes + 4}
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(inputs); err != nil {
 		return keys, 0, ""
 	}
-	p, _ := truncateUTF8(string(raw), maxRecordedInputsBytes)
-	return keys, len(raw), p
+	total := w.total
+	if total > 0 {
+		total-- // strip trailing newline added by Encoder.Encode
+	}
+	rawPreview := strings.TrimSuffix(string(w.buf), "\n")
+	p, _ := truncateUTF8(rawPreview, maxRecordedInputsBytes)
+	return keys, total, p
 }
 
 func summarizeResult(ev Execution) (size int, preview string) {

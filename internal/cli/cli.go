@@ -764,15 +764,16 @@ func (a *App) runMCP(args []string) int {
 	defer debugRec.Close()
 
 	srv, err := mcpserver.New(mcpserver.Config{
-		Version:        a.version(),
-		TrustMode:      common.TrustMode,
-		ModulesDir:     common.ModulesDir,
-		Modules:        modulesReg,
-		MaxSessions:    common.MaxSessions,
-		Timeout:        common.Timeout,
-		MaxResultBytes: common.MaxResultBytes,
-		MaxLogBytes:    common.MaxLogBytes,
-		DebugRecorder:  debugRec,
+		Version:         a.version(),
+		TrustMode:       common.TrustMode,
+		ModulesDir:      common.ModulesDir,
+		Modules:         modulesReg,
+		HasLocalModules: strings.TrimSpace(common.ModulesDir) != "",
+		MaxSessions:     common.MaxSessions,
+		Timeout:         common.Timeout,
+		MaxResultBytes:  common.MaxResultBytes,
+		MaxLogBytes:     common.MaxLogBytes,
+		DebugRecorder:   debugRec,
 	})
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "mcp: %v\n", err)

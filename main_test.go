@@ -99,7 +99,7 @@ func TestHelperDoroProcess(t *testing.T) {
 		return
 	}
 	// Starts cleanly in default YOLO mode without requiring explicit --trust-mode.
-	os.Exit(run([]string{"mcp", "--timeout", "2s"}, os.Stdout, os.Stderr))
+	os.Exit(run([]string{"mcp", "--no-archive", "--timeout", "2s"}, os.Stdout, os.Stderr))
 }
 
 func TestCLIMCPSubprocessStdio(t *testing.T) {

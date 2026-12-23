@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "doro": {
+      "command": "doro",
+      "args": [
+        "mcp",
+        "--preset",
+        "coding"
+      ]
+    }
+  }
+}

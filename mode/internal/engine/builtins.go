@@ -1613,6 +1613,18 @@ func (r *Runtime) RestoreBindingWithGuard(ctx context.Context, name string, rawJ
 			}
 			return
 		}
+		// Re-check ctx and preWriteCheck immediately before mutating slots in case
+		// cancellation raced with JSON.parse.
+		if err := ctx.Err(); err != nil {
+			done <- err
+			return
+		}
+		if preWriteCheck != nil {
+			if err := preWriteCheck(); err != nil {
+				done <- err
+				return
+			}
+		}
 		if _, err := safeCallCallable(r.restoreSlotFn, goja.Undefined(), vm.ToValue(name), parsed, vm.ToValue(isConst)); err != nil {
 			if r.closed.Load() || r.loop.IsClosing() {
 				done <- ErrRuntimeClosed

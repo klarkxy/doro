@@ -945,7 +945,6 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 	scope.onExitFunc = func(code int) {
 		intMu.Lock()
 		completed = true
-		intMu.Unlock()
 		sendOutcome(outcome{
 			res: ExecResult{
 				TurnSeq:       seq,
@@ -953,6 +952,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 				ExitCode:      code,
 			},
 		})
+		intMu.Unlock()
 	}
 	beginInterrupt := func(cause error) uint64 {
 		intMu.Lock()
@@ -1281,10 +1281,19 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			return ExecResult{TurnSeq: seq}, ErrRuntimeClosed
 		}
 		tok := beginInterrupt(ctx.Err())
-		responsive := true
-		if tok != 0 {
-			responsive = r.loop.EndInterrupt(tok, r.interruptGrace)
+		if tok == 0 {
+			// completed was already committed (e.g. concurrent exit() or normal completion);
+			// prefer the committed outcome over synthesizing an interrupt error.
+			select {
+			case out := <-doneCh:
+				return finalizeOutcome(out)
+			case <-r.baseCtx.Done():
+				return ExecResult{TurnSeq: seq}, ErrRuntimeClosed
+			case <-r.loop.doneCh:
+				return ExecResult{TurnSeq: seq}, ErrRuntimeClosed
+			}
 		}
+		responsive := r.loop.EndInterrupt(tok, r.interruptGrace)
 		ev := &EvalError{
 			Kind:     ErrKindInterrupted,
 			TurnSeq:  seq,

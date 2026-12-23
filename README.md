@@ -94,8 +94,9 @@ go test -count=1 ./... && (cd mode && go test -count=1 ./...)
 CGO_ENABLED=0 go build -o doro .
 ./doro smoke
 
-# 直接打开窗口（未配置模型时为纯 JS REPL；配置模型后人与 doro 共用同一窗口）
+# 直接打开窗口（v0.1 目标：未配置模型时即为纯 JS REPL，待 #80 合入；当前纯窗口可运行 ./doro repl，Agent 交互运行 ./doro --preset coding）
 ./doro
+./doro repl
 ./doro --preset coding
 
 # 一次性任务并以 NDJSON 输出事件流

@@ -826,4 +826,25 @@ func TestNativeModeSessionArchiveAndRestorePreservesConst(t *testing.T) {
 	if m["fnRestorable"] != false || m["fnReason"] == "" {
 		t.Fatalf("expected fn marked unarchived with reason, got %+v", m)
 	}
+
+	// Verify ModeVM.RestoreSlots skips reserved runtime globals (require/session/help/globalThis/__doro_*).
+	sess, err := mode.New(mode.Options{})
+	if err != nil {
+		t.Fatalf("mode.New: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+	mvm := host.NewModeVM(sess)
+	rep, err := mvm.RestoreSlots(ctx, map[string]json.RawMessage{
+		"require":    json.RawMessage(`123`),
+		"session":    json.RawMessage(`456`),
+		"help":       json.RawMessage(`789`),
+		"__doro_x":   json.RawMessage(`1`),
+		"safeCustom": json.RawMessage(`"ok"`),
+	})
+	if err != nil {
+		t.Fatalf("RestoreSlots: %v", err)
+	}
+	if len(rep.Restored) != 1 || rep.Restored[0] != "safeCustom" || len(rep.Skipped) != 4 {
+		t.Fatalf("expected only safeCustom restored and 4 reserved skipped, got %+v", rep)
+	}
 }

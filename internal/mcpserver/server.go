@@ -770,7 +770,7 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 		notice = fmt.Sprintf("Execution stopped mid-turn (%s); partial state may have changed, and named session %q and its variables were preserved.", subRes.Result.Status, key.Name)
 	}
 
-	notice = appendTruncationHint(notice, subRes.Result, true)
+	notice = appendTruncationHint(notice, subRes.Result, subRes.State == host.StateHot && !subRes.Result.SessionClosed)
 
 	out := buildRunCodeOutput(key.Name, subRes.SessionID, subRes.VMGeneration, subRes.Result, rebuilt, notice)
 	if subRes.State == host.StateClosed {
@@ -861,14 +861,17 @@ func appendTruncationHint(notice string, res mode.Result, named bool) string {
 		return notice
 	}
 	var hint string
-	if named {
+	switch {
+	case res.Truncated && named && res.HasResult:
 		if res.TurnSeq > 0 {
 			hint = fmt.Sprintf("Output was truncated to fit the MCP response budget; the full untruncated value remains available in _ (and _%d) or in named-session variables for slicing.", res.TurnSeq)
 		} else {
 			hint = "Output was truncated to fit the MCP response budget; the full untruncated value remains available in _ or in named-session variables for slicing."
 		}
-	} else {
+	case res.Truncated:
 		hint = "Output was truncated to fit the MCP response budget; use a named session to retain and slice large values across turns."
+	default:
+		hint = "Logs were truncated to fit the MCP response budget; filter or aggregate data in code before logging."
 	}
 	if notice == "" {
 		return hint

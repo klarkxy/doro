@@ -25,6 +25,9 @@ import (
 //   - Close MUST be idempotent and safe to call concurrently with an in-flight Submit
 //     to interrupt and terminate execution.
 //   - ID MUST return a stable identifier for the lifetime of the VM.
+//   - Decorator VMs wrapping *ModeVM or *mode.Session SHOULD implement `UnwrapVM() VM`
+//     (or forward SlotInspector/SlotRestorer) so Host archiving can inspect and restore
+//     top-level VM bindings cleanly.
 type VM interface {
 	ID() string
 	Submit(ctx context.Context, req mode.Request) (mode.Result, error)
@@ -152,7 +155,14 @@ func (m *ModeVM) RestoreSlots(ctx context.Context, values map[string]json.RawMes
 	}
 	for _, name := range names {
 		if err := ctx.Err(); err != nil {
-			return RestoreReport{}, err
+			return rep, err
+		}
+		if isReservedRuntimeBinding(name) {
+			rep.Skipped = append(rep.Skipped, SkippedBinding{
+				Name:   name,
+				Reason: "reserved runtime global cannot be overwritten by archive restore",
+			})
+			continue
 		}
 		err := m.session.RestoreBindingWithContext(ctx, name, values[name], isConstByName[name])
 		if err == nil {
@@ -165,7 +175,7 @@ func (m *ModeVM) RestoreSlots(ctx context.Context, values map[string]json.RawMes
 			errors.Is(err, mode.ErrInterrupted) ||
 			errors.Is(err, context.Canceled) ||
 			errors.Is(err, context.DeadlineExceeded) {
-			return RestoreReport{}, err
+			return rep, err
 		}
 		rep.Skipped = append(rep.Skipped, SkippedBinding{
 			Name:   name,
@@ -173,6 +183,20 @@ func (m *ModeVM) RestoreSlots(ctx context.Context, values map[string]json.RawMes
 		})
 	}
 	return rep, nil
+}
+
+var reservedRuntimeBindings = map[string]struct{}{
+	"__proto__": {}, "prototype": {}, "constructor": {},
+	"globalThis": {}, "require": {}, "session": {}, "help": {}, "dir": {},
+	"exit": {}, "console": {}, "inputs": {}, "arguments": {}, "eval": {},
+	"undefined": {}, "NaN": {}, "Infinity": {},
+}
+
+func isReservedRuntimeBinding(name string) bool {
+	if _, bad := reservedRuntimeBindings[name]; bad {
+		return true
+	}
+	return strings.HasPrefix(name, "__doro_")
 }
 
 // ModeVMFactory returns a VMFactory backed by *ModeVM (*mode.Session) using static opts.

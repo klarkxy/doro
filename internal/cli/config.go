@@ -54,9 +54,12 @@ type CommonFlags struct {
 }
 
 // DefaultCommonFlags returns a CommonFlags populated with runtime defaults.
+// Phase 1 (v0.1) defaults to YOLO (TrustMode: true); finer-grained permission
+// policies and interactive approvals are deferred to later releases.
 func DefaultCommonFlags() CommonFlags {
 	return CommonFlags{
 		Presets:        []string{},
+		TrustMode:      true,
 		Timeout:        mode.DefaultTimeout,
 		MaxResultBytes: mode.DefaultMaxResultBytes,
 		MaxLogBytes:    mode.DefaultMaxLogBytes,
@@ -174,8 +177,8 @@ func registerCommonFlags(fs *flag.FlagSet, dst *CommonFlags, presetsFlag *preset
 	fs.Var(presetsFlag, "preset", "explicitly enable a registered module preset (repeatable or comma-separated; default: none)")
 	fs.StringVar(&dst.ModulesDir, "modules-dir", "", "optional local directory mounted as read-only virtual CommonJS modules")
 	fs.StringVar(&dst.WorkDir, "workdir", "", "workspace root directory for presets such as coding (defaults to current working directory)")
-	fs.Var((*mcpServerListFlag)(&dst.MCPServers), "mcp-server", "mount a downstream MCP server as name=url or name=stdio:cmd (repeatable; requires --trust-mode)")
-	fs.BoolVar(&dst.TrustMode, "trust-mode", false, "explicitly enable trusted in-process JS execution")
+	fs.Var((*mcpServerListFlag)(&dst.MCPServers), "mcp-server", "mount a downstream MCP server as name=url or name=stdio:cmd (repeatable)")
+	fs.BoolVar(&dst.TrustMode, "trust-mode", true, "enable trusted in-process JS execution (default true / YOLO in v0.1; pass --trust-mode=false to refuse)")
 	fs.DurationVar(&dst.Timeout, "timeout", mode.DefaultTimeout, "per-call JavaScript execution timeout")
 	fs.IntVar(&dst.MaxResultBytes, "max-result-bytes", mode.DefaultMaxResultBytes, "maximum serialized result/preview size in bytes")
 	fs.IntVar(&dst.MaxLogBytes, "max-log-bytes", mode.DefaultMaxLogBytes, "maximum foreground and background log buffer size in bytes")

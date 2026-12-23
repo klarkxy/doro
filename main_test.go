@@ -59,11 +59,11 @@ func TestCLISmoke(t *testing.T) {
 }
 
 func TestCLIMCPRequiresTrustModeAndValidFlags(t *testing.T) {
-	// Missing --trust-mode must refuse on stderr with zero bytes on stdout.
+	// Explicit --trust-mode=false must refuse on stderr with zero bytes on stdout.
 	var stdout, stderr bytes.Buffer
-	code := run([]string{"mcp"}, &stdout, &stderr)
+	code := run([]string{"mcp", "--trust-mode=false"}, &stdout, &stderr)
 	if code == 0 {
-		t.Fatalf("expected non-zero exit when --trust-mode is omitted")
+		t.Fatalf("expected non-zero exit when --trust-mode=false is passed")
 	}
 	if stdout.Len() != 0 {
 		t.Fatalf("stdout must remain empty on mcp refusal, got: %q", stdout.String())
@@ -74,12 +74,12 @@ func TestCLIMCPRequiresTrustModeAndValidFlags(t *testing.T) {
 
 	// Invalid flags also stay strictly on stderr.
 	badArgs := [][]string{
-		{"mcp", "--trust-mode", "--max-sessions", "0"},
-		{"mcp", "--trust-mode", "--timeout", "-1s"},
-		{"mcp", "--trust-mode", "--max-result-bytes", "0"},
-		{"mcp", "--trust-mode", "--max-log-bytes", "0"},
-		{"mcp", "--trust-mode", "--modules-dir", "nonexistent-dir-xyz-999"},
-		{"mcp", "--trust-mode", "extra-arg"},
+		{"mcp", "--max-sessions", "0"},
+		{"mcp", "--timeout", "-1s"},
+		{"mcp", "--max-result-bytes", "0"},
+		{"mcp", "--max-log-bytes", "0"},
+		{"mcp", "--modules-dir", "nonexistent-dir-xyz-999"},
+		{"mcp", "extra-arg"},
 	}
 	for _, args := range badArgs {
 		stdout.Reset()
@@ -98,7 +98,8 @@ func TestHelperDoroProcess(t *testing.T) {
 	if os.Getenv("DORO_TEST_MCP_SUBPROCESS") != "1" {
 		return
 	}
-	os.Exit(run([]string{"mcp", "--trust-mode", "--timeout", "2s"}, os.Stdout, os.Stderr))
+	// Starts cleanly in default YOLO mode without requiring explicit --trust-mode.
+	os.Exit(run([]string{"mcp", "--timeout", "2s"}, os.Stdout, os.Stderr))
 }
 
 func TestCLIMCPSubprocessStdio(t *testing.T) {

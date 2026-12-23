@@ -2,7 +2,7 @@
 
 [首页](README.md) · [讨论记录](history/README.md) · [交付计划](https://github.com/klarkxy/doro/issues/1)
 
-本文描述目标行为，尚无可运行版本。字段名和错误码用于对齐样例，随实现验证；不承诺公开 Go SDK。以下 `exec`、`read` 等表示宿主操作，代码块里的 JS 在窗口内运行。宿主可把这些操作映射为一个 `run_code` 入口，`doro mcp` 即如此。
+本文描述 `doro mode` 的目标行为；其中 v0.1 最小形态已实现并测试通过（见下述范围说明）。字段名和错误码用于对齐样例，随实现验证；0.x 阶段不承诺公开 Go SDK 稳定性。以下 `exec`、`read` 等表示宿主操作，代码块里的 JS 在窗口内运行。宿主可把这些操作映射为一个 `run_code` 入口，`doro mcp` 即如此。
 
 > **v0.1 只实现其中一部分。** 同步 `exec`（不带 `yield_time_ms`、执行 ID 与游标）、第 2 节求值语义、`console` 与宿主登记的 `require(name)`。窗口同一时间只运行一段代码，忙时再提交会报错。结果能转 JSON 的直接返回，否则返回有界预览并标明 `preview: true`。提交结束后残留定时器的日志和未处理的 Promise 拒绝，随下一次提交以 `background_logs` 返回。`read`、`write`、`wait`、历史、npm 与审批在 v0.1 稳定后再规划。
 

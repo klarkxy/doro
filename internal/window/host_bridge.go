@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
@@ -105,6 +106,16 @@ func (b *HostBridge) attachWindow(w *Window) error {
 	return nil
 }
 
+// detachWindow unbinds w from this bridge on Window.Close so future host VMs
+// never mount globals belonging to a closed Window and a new Window can attach.
+func (b *HostBridge) detachWindow(w *Window) {
+	b.mu.Lock()
+	if b.win == w {
+		b.win = nil
+	}
+	b.mu.Unlock()
+}
+
 // VMFactory returns a host.VMFactory that constructs *mode.Session VMs for
 // host.Manager. Only non-ephemeral VMs matching b.key are bound into this
 // bridge and receive window globals; other keys and ephemeral VMs receive
@@ -131,7 +142,7 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 			sess *mode.Session
 			err  error
 		)
-		if w != nil {
+		if w != nil && !w.Closed() {
 			sess, err = w.createBootstrappedSession(b.baseOpts)
 		} else {
 			// Acquire happened before window.New: mount a dynamic proxy registry
@@ -187,6 +198,7 @@ type bridgedHostVM struct {
 
 var _ host.VM = (*bridgedHostVM)(nil)
 var _ host.SlotInspector = (*bridgedHostVM)(nil)
+var _ host.SlotRestorer = (*bridgedHostVM)(nil)
 
 func (v *bridgedHostVM) ID() string { return v.sess.ID() }
 func (v *bridgedHostVM) Submit(ctx context.Context, req mode.Request) (mode.Result, error) {
@@ -203,71 +215,112 @@ func (v *bridgedHostVM) Close() error {
 }
 func (v *bridgedHostVM) UnwrapVM() host.VM { return v.sess }
 
-// InspectSlots implements host.SlotInspector so host.Manager archives capture
-// real user-defined top-level bindings (var/let/const) from the live Window VM,
-// enabling `session.restore()` to restore them after archival/reset.
+// InspectSlots delegates directly to mode.Session.InspectBindings (#76) so host
+// archives capture true IsConst metadata and bounded JSON snapshots (up to 1 MiB
+// per binding / 8 MiB per session) without invoking JS getters/Proxies or hitting
+// mode.Result's 64 KiB MaxResultBytes truncation.
 func (v *bridgedHostVM) InspectSlots(ctx context.Context) ([]host.SlotEntry, error) {
 	if v.sess == nil || v.sess.Closed() {
 		return nil, mode.ErrClosed
 	}
-	if ctx == nil {
-		ctx = context.Background()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 
-	v.bridge.mu.RLock()
-	w := v.bridge.win
-	actor := v.bridge.humanActor
-	v.bridge.mu.RUnlock()
-
-	if w != nil {
-		w.internalSubmitDepth.Add(1)
-		defer w.internalSubmitDepth.Add(-1)
-	}
-
-	res, err := v.sess.Submit(ctx, mode.Request{
-		Actor: actor,
-		Code:  `typeof globalThis.__doro_win_internal__ === "object" && typeof globalThis.__doro_win_internal__.inspectSlots === "function" ? globalThis.__doro_win_internal__.inspectSlots() : []`,
-	})
+	snaps, err := v.sess.InspectBindings(mode.SnapshotOptions{})
 	if err != nil {
 		return nil, err
 	}
-	if res.Error != nil {
-		return nil, fmt.Errorf("window: inspect slots: %s", res.Error.Message)
-	}
-
-	rawItems, ok := res.Value.([]any)
-	if !ok || len(rawItems) == 0 {
+	if len(snaps) == 0 {
 		return nil, nil
 	}
 
-	entries := make([]host.SlotEntry, 0, len(rawItems))
-	for _, raw := range rawItems {
-		m, ok := raw.(map[string]any)
-		if !ok {
-			continue
-		}
-		name, _ := m["name"].(string)
-		if name == "" {
-			continue
-		}
-		typ, _ := m["type"].(string)
-		isConst, _ := m["is_const"].(bool)
-		serializable, _ := m["serializable"].(bool)
-		droppedReason, _ := m["dropped_reason"].(string)
+	entries := make([]host.SlotEntry, 0, len(snaps))
+	for _, s := range snaps {
 		entry := host.SlotEntry{
-			Name:          name,
-			IsConst:       isConst,
-			Type:          typ,
-			Serializable:  serializable,
-			DroppedReason: droppedReason,
+			Name:          s.Name,
+			IsConst:       s.IsConst,
+			Type:          s.TypeSummary,
+			Summary:       s.TypeSummary,
+			Serializable:  s.Restorable,
+			SizeBytes:     s.SizeBytes,
+			DroppedReason: s.UnarchivedReason,
 		}
-		if vj, ok := m["value_json"].(string); ok && vj != "" {
-			entry.ValueJSON = json.RawMessage(vj)
-			entry.SizeBytes = len(vj)
+		if len(s.ValueJSON) > 0 {
+			cp := make(json.RawMessage, len(s.ValueJSON))
+			copy(cp, s.ValueJSON)
+			entry.ValueJSON = cp
 		}
 		entries = append(entries, entry)
 	}
 	return entries, nil
+}
+
+// RestoreSlots delegates directly to mode.Session.RestoreBindingWithContext (#76)
+// so archived JSON snapshots are restored natively into the live VM slots table
+// (including from inside an active async `session.restore()` HostFunc) with
+// per-entry isolation and prototype-pollution protection.
+func (v *bridgedHostVM) RestoreSlots(ctx context.Context, values map[string]json.RawMessage) (host.RestoreReport, error) {
+	if v.sess == nil || v.sess.Closed() {
+		return host.RestoreReport{Restored: []string{}}, mode.ErrClosed
+	}
+	if len(values) == 0 {
+		return host.RestoreReport{Restored: []string{}}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return host.RestoreReport{}, err
+	}
+
+	names := make([]string, 0, len(values))
+	for name := range values {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	rep := host.RestoreReport{
+		Restored: []string{},
+		Values:   make(map[string]any, len(names)),
+	}
+	for _, name := range names {
+		raw := values[name]
+		if isReservedWindowGlobal(name) {
+			rep.Skipped = append(rep.Skipped, host.SkippedBinding{
+				Name:   name,
+				Reason: "reserved window global cannot be overwritten",
+			})
+			continue
+		}
+		if err := v.sess.RestoreBindingWithContext(ctx, name, raw, false); err != nil {
+			rep.Skipped = append(rep.Skipped, host.SkippedBinding{
+				Name:   name,
+				Reason: err.Error(),
+			})
+			continue
+		}
+		rep.Restored = append(rep.Restored, name)
+		var decoded any
+		if err := json.Unmarshal(raw, &decoded); err == nil {
+			rep.Values[name] = decoded
+		}
+	}
+	if len(rep.Values) == 0 {
+		rep.Values = nil
+	}
+	return rep, nil
+}
+
+func isReservedWindowGlobal(name string) bool {
+	switch name {
+	case "session", "user", "doro", "_", "_error", "__proto__", "constructor", "prototype":
+		return true
+	default:
+		return false
+	}
 }
 
 type deferredWindowOverlayRegistry struct {

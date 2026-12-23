@@ -163,6 +163,10 @@ func New(cfg Config) *TUI {
 			color = renderer.ColorEnabled()
 		}
 	}
+	if noColor || plain {
+		renderer.LockColorOff()
+		color = false
+	}
 	var consumer EventConsumer
 	if plain {
 		consumer = NewPlainConsumerWithRenderer(stdout, stderr, renderer)
@@ -217,8 +221,11 @@ func (t *TUI) PlainMode() bool {
 	return t.plain
 }
 
-// ColorEnabled reports whether ANSI color styling is active.
+// ColorEnabled reports whether ANSI color styling is currently active.
 func (t *TUI) ColorEnabled() bool {
+	if t.renderer != nil {
+		return t.renderer.ColorEnabled()
+	}
 	return t.color
 }
 

@@ -459,9 +459,9 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 		}
 		we := tui.FromAgentEvent(d.name, floorDepth, ev)
 		if ev.Type == agent.EventToolCallResult && ev.ToolResult != nil {
-			if seq, ok := runner.turnSeqForCall(ev.ToolResult.CallID); ok {
+			if vmSeq, ok := runner.vmSeqForCall(ev.ToolResult.CallID); ok {
 				if runner.valueBoundForCall(ev.ToolResult.CallID) {
-					we.TurnIndex = int(seq)
+					we.TurnIndex = int(vmSeq)
 				}
 			}
 		}
@@ -481,7 +481,15 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 		loopHist := loop.History()
 		switch {
 		case d.forgetGen != startForgetGen:
-			// Mid-ask doro.forget() explicitly cleared private history; do not overwrite it.
+			// Mid-ask doro.forget() explicitly cleared private history; do not overwrite it,
+			// and advance lastSeenSeq past the forget turn itself so it is not replayed.
+			latestSeq := d.win.record.LatestAppendedSeq()
+			if maxObservedSeq > latestSeq {
+				latestSeq = maxObservedSeq
+			}
+			if latestSeq > d.lastSeenSeq {
+				d.lastSeenSeq = latestSeq
+			}
 		case d.compactGen != startCompactGen:
 			// Mid-ask doro.compact() trimmed older messages; preserve compacted prefix
 			// and append only the new messages generated during this turn.
@@ -542,6 +550,7 @@ type windowFloorRunner struct {
 
 	mu           sync.Mutex
 	callTurnSeq  map[string]int64
+	callVMSeq    map[string]int64
 	callCode     map[string]string
 	callValBound map[string]bool
 }
@@ -593,6 +602,16 @@ func (r *windowFloorRunner) turnSeqForCall(callID string) (int64, bool) {
 	return seq, ok
 }
 
+func (r *windowFloorRunner) vmSeqForCall(callID string) (int64, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.callVMSeq == nil {
+		return 0, false
+	}
+	seq, ok := r.callVMSeq[callID]
+	return seq, ok
+}
+
 func (r *windowFloorRunner) valueBoundForCall(callID string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -641,15 +660,17 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		close(execDone)
 	}()
 
-	seq := r.win.record.NextSeq()
-	res, boundInTurn, err := r.win.submitWithTurnCapture(ctx, sess, r.actor, seq, req.Code, req.Inputs, req.Timeout)
+	res, err := sess.Submit(ctx, mode.Request{
+		Actor:   r.actor,
+		Code:    req.Code,
+		Inputs:  req.Inputs,
+		Timeout: req.Timeout,
+	})
 
-	valueBound := boundInTurn && res.HasResult && !res.IsUndefined && !res.SessionClosed
-	if !valueBound && res.HasResult && !res.IsUndefined && !res.Preview && !res.SessionClosed {
-		if r.win.storeTurnResultBinding(ctx, sess, r.actor, seq, res.Value) {
-			valueBound = true
-		}
-	}
+	// mode natively binds `_` and `_<res.TurnSeq>` to the live untruncated JS value
+	// for every completed turn with a result (including Preview / Map / >64 KiB).
+	valueBound := res.HasResult && !res.IsUndefined && !res.SessionClosed && res.Error == nil && err == nil && res.TurnSeq > 0
+	seq := r.win.logicalSeqForVMSeq(res.TurnSeq)
 
 	var toolErr *agent.ToolError
 	if res.Error != nil {
@@ -670,6 +691,7 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 
 	turn := PublicTurn{
 		TurnSeq:        seq,
+		VMSeq:          res.TurnSeq,
 		Actor:          r.actor,
 		FloorDepth:     r.floorDepth,
 		Code:           req.Code,
@@ -690,16 +712,20 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 	if toolErr != nil {
 		turn.ErrorMessage = toolErr.Message
 	}
-	r.win.record.Append(turn)
+	seq = r.win.record.Append(turn)
 
 	r.mu.Lock()
 	if r.callTurnSeq == nil {
 		r.callTurnSeq = make(map[string]int64)
 	}
+	if r.callVMSeq == nil {
+		r.callVMSeq = make(map[string]int64)
+	}
 	if r.callValBound == nil {
 		r.callValBound = make(map[string]bool)
 	}
 	r.callTurnSeq[req.CallID] = seq
+	r.callVMSeq[req.CallID] = res.TurnSeq
 	r.callValBound[req.CallID] = valueBound
 	r.mu.Unlock()
 

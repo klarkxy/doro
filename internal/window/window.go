@@ -22,7 +22,7 @@ const internalWindowModuleName = "doro/window"
 
 const (
 	askSentinelUndefined = "__doro_ask_undefined__"
-	askSentinelSlotKey   = "__doro_ask_slot__"
+	askSentinelTurnVar   = "__doro_ask_turn_var__"
 )
 
 // Config configures a Window coordinating `session`, `user`, and optional `doro`
@@ -57,7 +57,7 @@ type Config struct {
 
 	// HostBridge and HostSessionControl attach the Window directly to a host.Manager
 	// logical session so Window and host.Manager execute on the exact same *mode.Session.
-	// Setting HostSessionControl without HostBridge is rejected by New.
+	// Both must be provided together (setting only one is rejected by New).
 	HostBridge         *HostBridge
 	HostSessionControl *host.SessionControl
 
@@ -84,15 +84,17 @@ type Window struct {
 	mu             sync.RWMutex
 	sessionID      string
 	vmGeneration   int
+	turnSeqOffset  int64
 	sess           *mode.Session
 	noModelNoticed bool
 	pendingAction  string // "", "reset", or "close"
 	pendingSess    *mode.Session
 	pendingSubID   uint64
+	pendingDone    chan struct{}
+	pendingErr     error
 	closed         bool
 
 	internalSubmitDepth atomic.Int32
-	askSlotSeq          atomic.Int64
 	submitSeq           atomic.Uint64
 
 	activeMu           sync.RWMutex
@@ -159,17 +161,20 @@ func New(cfg Config) (*Window, error) {
 	}
 
 	if cfg.HostBridge != nil {
+		view, err := cfg.HostSessionControl.Status()
+		if err != nil {
+			return nil, fmt.Errorf("%w: HostSessionControl.Status failed: %v", mode.ErrInvalidArgument, err)
+		}
+		ctrlKey := host.SessionKey{Namespace: view.Namespace, Name: view.Name}.Normalize()
+		if ctrlKey != cfg.HostBridge.Key() {
+			return nil, fmt.Errorf("%w: HostBridge key %q does not match HostSessionControl key %q",
+				mode.ErrInvalidArgument, cfg.HostBridge.Key().String(), ctrlKey.String())
+		}
 		if err := cfg.HostBridge.attachWindow(w); err != nil {
 			return nil, err
 		}
-		if cfg.HostSessionControl != nil {
-			if view, err := cfg.HostSessionControl.Status(); err == nil {
-				w.sessionID = view.SessionID
-				w.vmGeneration = view.VMGeneration
-			}
-		} else if s := cfg.HostBridge.CurrentSession(); s != nil {
-			w.sessionID = s.ID()
-		}
+		w.sessionID = view.SessionID
+		w.vmGeneration = view.VMGeneration
 		return w, nil
 	}
 
@@ -223,155 +228,12 @@ func (w *Window) createBootstrappedSession(baseOpts mode.Options) (*mode.Session
 }
 
 func (w *Window) bootstrapSession(sess *mode.Session) error {
-	// Mount frozen `session`, `user`, optional `doro`, private capture helpers
-	// (in a non-enumerable hidden binding), live `_` user-write tracking accessor,
-	// `user.ask` live-slot wrapper, and `session.restore` top-level binding writer.
+	// Mount frozen `session`, `user` (with native `_<turnSeq>` live-value wrapper
+	// for `user.ask`), and optional `doro`. Native `_`, `_n`, `_error`, `help`,
+	// `dir`, `sleep`, and `exit` are provided directly by mode.Session (#76).
 	bootstrap := `(() => {
   const w = require("doro/window");
-  const baselineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
-  const slots = new Map();
-  let underscoreVal = undefined;
-  let underscoreUserSet = false;
-  let underscoreInternal = false;
 
-  const isValidIdent = (s) => typeof s === "string" && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(s);
-
-  const underscoreGetter = function () { return underscoreVal; };
-  const underscoreSetter = function (v) {
-    underscoreVal = v;
-    if (!underscoreInternal) {
-      underscoreUserSet = true;
-    }
-  };
-
-  const installUnderscore = () => {
-    const desc = Object.getOwnPropertyDescriptor(globalThis, "_");
-    if (desc && !desc.configurable) return;
-    Object.defineProperty(globalThis, "_", {
-      enumerable: true,
-      configurable: true,
-      get: underscoreGetter,
-      set: underscoreSetter
-    });
-  };
-  installUnderscore();
-
-  const setUnderscoreIfAllowed = (val) => {
-    if (underscoreUserSet) return;
-    const desc = Object.getOwnPropertyDescriptor(globalThis, "_");
-    // Only write if our exact accessor is still installed; const/let/var _ replaces it.
-    if (!desc || desc.get !== underscoreGetter || desc.set !== underscoreSetter) {
-      underscoreUserSet = true;
-      return;
-    }
-    underscoreInternal = true;
-    try {
-      globalThis._ = val;
-    } catch {
-      underscoreUserSet = true;
-    } finally {
-      underscoreInternal = false;
-    }
-  };
-
-  const bindTurnValue = (seq, val) => {
-    if (val !== undefined) {
-      try {
-        globalThis["_" + seq] = val;
-      } catch {
-        // Ignore if user previously declared const _<seq> as read-only.
-      }
-      setUnderscoreIfAllowed(val);
-    }
-    return val;
-  };
-
-  const captureSlot = (slotID, val) => {
-    slots.set(slotID, val);
-    return val;
-  };
-
-  const consumeSlot = (slotID) => {
-    const v = slots.get(slotID);
-    slots.delete(slotID);
-    return v;
-  };
-
-  const inspectSlots = () => {
-    const out = [];
-    for (const name of Object.getOwnPropertyNames(globalThis)) {
-      if (baselineGlobals.has(name) || name === "session" || name === "user" || name === "doro" || name === "_" || name === "__doro_win_internal__" || /^_[0-9]+$/.test(name)) {
-        continue;
-      }
-      let val;
-      let isConst = false;
-      try {
-        const desc = Object.getOwnPropertyDescriptor(globalThis, name);
-        if (desc && desc.writable === false && typeof desc.set !== "function") {
-          isConst = true;
-        }
-        val = globalThis[name];
-      } catch {
-        continue;
-      }
-      const t = val === null ? "null" : typeof val;
-      if (t === "function" || t === "symbol" || t === "undefined") {
-        out.push({ name, is_const: isConst, type: t, serializable: false, dropped_reason: "non-serializable (" + t + ")" });
-        continue;
-      }
-      try {
-        const s = JSON.stringify(val);
-        if (typeof s === "string") {
-          out.push({ name, is_const: isConst, type: t, serializable: true, value_json: s, size_bytes: s.length });
-        } else {
-          out.push({ name, is_const: isConst, type: t, serializable: false, dropped_reason: "non-serializable" });
-        }
-      } catch (e) {
-        out.push({ name, is_const: isConst, type: t, serializable: false, dropped_reason: String(e && e.message || "non-serializable") });
-      }
-    }
-    return out;
-  };
-
-  Object.defineProperty(globalThis, "__doro_win_internal__", {
-    value: Object.freeze({ bindTurnValue, captureSlot, consumeSlot, inspectSlots }),
-    writable: false,
-    enumerable: false,
-    configurable: false
-  });
-
-  // Wrap session.restore so decoded archive values become live top-level bindings in this VM.
-  const rawSession = w.session;
-  const sessionObj = {};
-  for (const k of Object.keys(rawSession)) {
-    if (k === "__restoreRaw") continue;
-    sessionObj[k] = rawSession[k];
-  }
-  sessionObj.restore = async function restore(names) {
-    const rep = names === undefined ? await rawSession.__restoreRaw() : await rawSession.__restoreRaw(names);
-    const values = (rep && rep.values && typeof rep.values === "object") ? rep.values : {};
-    const restoredSet = new Set(Array.isArray(rep && rep.restored) ? rep.restored : []);
-    const skippedIn = Array.isArray(rep && rep.skipped) ? rep.skipped : [];
-    const skippedOut = [];
-    for (const [k, v] of Object.entries(values)) {
-      if (isValidIdent(k)) {
-        globalThis[k] = v;
-        restoredSet.add(k);
-      } else {
-        skippedOut.push({ name: k, reason: "invalid identifier for top-level binding" });
-      }
-    }
-    for (const item of skippedIn) {
-      if (item && restoredSet.has(item.name)) continue;
-      skippedOut.push(item);
-    }
-    const out = { restored: Array.from(restoredSet).sort() };
-    if (skippedOut.length > 0) out.skipped = skippedOut;
-    if (Object.keys(values).length > 0) out.values = values;
-    return out;
-  };
-
-  // Wrap user.ask so live VM slots and real JS undefined survive the Go HostFunc boundary.
   const rawUser = w.user;
   const userObj = {
     name: rawUser.name,
@@ -382,8 +244,8 @@ func (w *Window) bootstrapSession(sess *mode.Session) error {
         if (res["` + askSentinelUndefined + `"] === true) {
           return undefined;
         }
-        if (typeof res["` + askSentinelSlotKey + `"] === "string") {
-          return consumeSlot(res["` + askSentinelSlotKey + `"]);
+        if (typeof res["` + askSentinelTurnVar + `"] === "string") {
+          return globalThis[res["` + askSentinelTurnVar + `"]];
         }
       }
       return res;
@@ -393,7 +255,7 @@ func (w *Window) bootstrapSession(sess *mode.Session) error {
   const defineRO = (name, val) => Object.defineProperty(globalThis, name, {
     value: Object.freeze(val), writable: false, enumerable: true, configurable: false
   });
-  defineRO("session", sessionObj);
+  defineRO("session", w.session);
   defineRO("user", userObj);
   if (w.doro) defineRO("doro", w.doro);
 })();`
@@ -433,6 +295,7 @@ func (w *Window) initStandaloneSession(incrementGen bool) error {
 	}
 	if incrementGen {
 		w.vmGeneration++
+		w.turnSeqOffset = w.record.LastSeq()
 	}
 	w.mu.Unlock()
 
@@ -440,6 +303,16 @@ func (w *Window) initStandaloneSession(incrementGen bool) error {
 		_ = old.Close()
 	}
 	return nil
+}
+
+func (w *Window) logicalSeqForVMSeq(vmSeq int64) int64 {
+	if vmSeq <= 0 {
+		return w.record.NextSeq()
+	}
+	w.mu.RLock()
+	offset := w.turnSeqOffset
+	w.mu.RUnlock()
+	return offset + vmSeq
 }
 
 // Session returns the current underlying *mode.Session.
@@ -492,6 +365,7 @@ func (w *Window) Close() error {
 	w.sess = nil
 	w.mu.Unlock()
 	if w.cfg.HostBridge != nil {
+		w.cfg.HostBridge.detachWindow(w)
 		if s := w.cfg.HostBridge.CurrentSession(); s != nil {
 			return s.Close()
 		}
@@ -546,23 +420,60 @@ func (w *Window) onTurnEvent(ev mode.TurnEvent) {
 	act := w.pendingAction
 	w.pendingAction = ""
 	w.pendingSess = nil
+	done := make(chan struct{})
+	w.pendingDone = done
+	w.pendingErr = nil
 	w.mu.Unlock()
 
 	go func() {
+		var opErr error
 		switch act {
 		case "close":
 			if w.cfg.HostSessionControl != nil {
-				_, _ = w.cfg.HostSessionControl.Close(context.Background())
+				_, opErr = w.cfg.HostSessionControl.Close(context.Background())
 			}
-			_ = w.Close()
+			if closeErr := w.Close(); closeErr != nil && opErr == nil {
+				opErr = closeErr
+			}
 		case "reset":
 			if w.cfg.HostSessionControl != nil {
-				_, _ = w.cfg.HostSessionControl.Reset(context.Background())
+				_, opErr = w.cfg.HostSessionControl.Reset(context.Background())
+				if opErr == nil {
+					w.mu.Lock()
+					w.turnSeqOffset = w.record.LastSeq()
+					w.mu.Unlock()
+				}
 			} else {
-				_ = w.initStandaloneSession(true)
+				opErr = w.initStandaloneSession(true)
 			}
 		}
+		w.mu.Lock()
+		w.pendingErr = opErr
+		if w.pendingDone == done {
+			w.pendingDone = nil
+		}
+		w.mu.Unlock()
+		close(done)
 	}()
+}
+
+func (w *Window) waitPendingAsyncAction(ctx context.Context) error {
+	w.mu.RLock()
+	done := w.pendingDone
+	w.mu.RUnlock()
+	if done == nil {
+		return nil
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	w.mu.Lock()
+	err := w.pendingErr
+	w.pendingErr = nil
+	w.mu.Unlock()
+	return err
 }
 
 func (w *Window) pendingActionForSession(sess *mode.Session) string {
@@ -650,6 +561,9 @@ func (w *Window) markActiveTurnUsedDoroAsk() {
 }
 
 func (w *Window) ensureLiveSession(ctx context.Context) (*mode.Session, error) {
+	if err := w.waitPendingAsyncAction(ctx); err != nil {
+		return nil, err
+	}
 	if w.Closed() {
 		return nil, mode.ErrClosed
 	}
@@ -663,6 +577,9 @@ func (w *Window) ensureLiveSession(ctx context.Context) (*mode.Session, error) {
 		if _, err := w.cfg.HostSessionControl.Reset(ctx); err != nil {
 			return nil, err
 		}
+		w.mu.Lock()
+		w.turnSeqOffset = w.record.LastSeq()
+		w.mu.Unlock()
 		sess = w.currentSession()
 		if sess == nil || sess.Closed() {
 			return nil, mode.ErrClosed
@@ -790,15 +707,15 @@ func (w *Window) executeHumanTurn(
 		})
 	}
 
-	seq := w.record.NextSeq()
-	res, boundInTurn, runErr := w.submitWithTurnCapture(ctx, sess, actor, seq, execCode, nil, 0)
+	res, runErr := sess.Submit(ctx, mode.Request{
+		Actor: actor,
+		Code:  execCode,
+	})
 
-	valueBound := boundInTurn && res.HasResult && !res.IsUndefined && !res.SessionClosed
-	if !valueBound && res.HasResult && !res.IsUndefined && !res.Preview && !res.SessionClosed {
-		if w.storeTurnResultBinding(ctx, sess, actor, seq, res.Value) {
-			valueBound = true
-		}
-	}
+	// mode natively binds `_` and `_<res.TurnSeq>` to the live untruncated JS value
+	// for every completed turn with a result (single or multi-statement, including Preview).
+	valueBound := res.HasResult && !res.IsUndefined && !res.SessionClosed && res.Error == nil && runErr == nil && res.TurnSeq > 0
+	seq := w.logicalSeqForVMSeq(res.TurnSeq)
 
 	var toolErr *agent.ToolError
 	if res.Error != nil {
@@ -819,6 +736,7 @@ func (w *Window) executeHumanTurn(
 
 	turn := PublicTurn{
 		TurnSeq:        seq,
+		VMSeq:          res.TurnSeq,
 		Actor:          actor,
 		FloorDepth:     floorDepth,
 		Code:           displayCode,
@@ -841,7 +759,7 @@ func (w *Window) executeHumanTurn(
 	if toolErr != nil {
 		turn.ErrorMessage = toolErr.Message
 	}
-	w.record.Append(turn)
+	seq = w.record.Append(turn)
 
 	w.activeMu.RLock()
 	usedDoro := w.activeTurnUsedDoro
@@ -869,7 +787,7 @@ func (w *Window) executeHumanTurn(
 		}
 		turnIdx := 0
 		if valueBound {
-			turnIdx = int(seq)
+			turnIdx = int(res.TurnSeq)
 		}
 		_ = emit(tui.WindowEvent{
 			Type:       tui.EventToolCallResult,
@@ -908,6 +826,9 @@ func (w *Window) executeHumanTurn(
 			if _, err := w.cfg.HostSessionControl.Reset(context.Background()); err != nil {
 				return outcome, err
 			}
+			w.mu.Lock()
+			w.turnSeqOffset = w.record.LastSeq()
+			w.mu.Unlock()
 		} else {
 			if err := w.initStandaloneSession(true); err != nil {
 				return outcome, err
@@ -917,62 +838,6 @@ func (w *Window) executeHumanTurn(
 	}
 
 	return outcome, nil
-}
-
-// submitWithTurnCapture executes code on sess. When code is a guaranteed
-// single non-assignment expression, it wraps the expression with our internal
-// in-turn binder so `_n` and `_` capture the EXACT live JS reference (including
-// Map/Set/functions/circular objects/>64 KiB strings that trigger Preview)
-// within the same single mode.Session.Submit call.
-func (w *Window) submitWithTurnCapture(
-	ctx context.Context,
-	sess *mode.Session,
-	actor string,
-	seq int64,
-	code string,
-	inputs map[string]any,
-	timeout time.Duration,
-) (mode.Result, bool, error) {
-	if seq > 0 && isSafeSingleExpression(code) {
-		wrapped := fmt.Sprintf("__doro_win_internal__.bindTurnValue(%d, (\n%s\n))", seq, code)
-		res, err := sess.Submit(ctx, mode.Request{
-			Actor:   actor,
-			Code:    wrapped,
-			Inputs:  inputs,
-			Timeout: timeout,
-		})
-		adjustWrappedErrorLines(res.Error)
-		return res, err == nil && res.Error == nil, err
-	}
-	res, err := sess.Submit(ctx, mode.Request{
-		Actor:   actor,
-		Code:    code,
-		Inputs:  inputs,
-		Timeout: timeout,
-	})
-	return res, false, err
-}
-
-// storeTurnResultBinding falls back to binding JSON-safe turn results for
-// multi-statement turns whose values were not captured inline. Internal turns
-// are suppressed from external OnTurnEvent observers.
-func (w *Window) storeTurnResultBinding(ctx context.Context, sess *mode.Session, actor string, seq int64, val any) bool {
-	if sess == nil || sess.Closed() || seq <= 0 {
-		return false
-	}
-	if ctx != nil && ctx.Err() != nil {
-		return false
-	}
-	w.internalSubmitDepth.Add(1)
-	defer w.internalSubmitDepth.Add(-1)
-
-	code := "__doro_win_internal__.bindTurnValue(" + strconv.FormatInt(seq, 10) + ", inputs.v)"
-	_, err := sess.Submit(ctx, mode.Request{
-		Actor:  actor,
-		Code:   code,
-		Inputs: map[string]any{"v": val},
-	})
-	return err == nil
 }
 
 func (w *Window) borrowForAgent(ctx context.Context, d *DoroParticipant, question string) (any, error) {
@@ -1042,11 +907,10 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 
 		emit := w.getActiveEmit()
 
-		// TUI semantics: comment-only reply -> string; JS expression -> live evaluated value!
+		// TUI semantics: comment-only reply -> string; JS expression/script -> live evaluated value!
 		cls := tui.ClassifyInput(reply.RawInput)
 		if cls.Kind == tui.InputCommentOnly {
 			seq := w.record.NextSeq()
-			valBound := w.storeTurnResultBinding(floorCtx, sess, u.Name(), seq, cls.CommentText)
 			w.record.Append(PublicTurn{
 				TurnSeq:        seq,
 				Actor:          u.Name(),
@@ -1058,7 +922,7 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 				Status:         mode.StatusCompleted,
 				HasResult:      true,
 				Result:         cls.CommentText,
-				ValueAvailable: valBound,
+				ValueAvailable: false,
 			})
 			if emit != nil {
 				_ = emit(tui.WindowEvent{
@@ -1086,35 +950,16 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 			})
 		}
 
-		seq := w.record.NextSeq()
-		slotID := ""
-		var (
-			res         mode.Result
-			subErr      error
-			boundInTurn bool
-		)
-		if isSafeSingleExpression(reply.RawInput) {
-			slotID = "ask_" + strconv.FormatInt(w.askSlotSeq.Add(1), 10)
-			wrapped := fmt.Sprintf("__doro_win_internal__.captureSlot(%q, __doro_win_internal__.bindTurnValue(%d, (\n%s\n)))", slotID, seq, reply.RawInput)
-			res, subErr = sess.Submit(floorCtx, mode.Request{
-				Actor: u.Name(),
-				Code:  wrapped,
-			})
-			adjustWrappedErrorLines(res.Error)
-			boundInTurn = subErr == nil && res.Error == nil
-		} else {
-			res, subErr = sess.Submit(floorCtx, mode.Request{
-				Actor: u.Name(),
-				Code:  reply.RawInput,
-			})
-		}
+		// Execute reply verbatim on the borrowed `user` floor. mode natively binds
+		// `_<res.TurnSeq>` to the exact live JS value (even for multi-statement scripts,
+		// Map/Set/functions/circular objects, or >64 KiB strings that trigger Preview).
+		res, subErr := sess.Submit(floorCtx, mode.Request{
+			Actor: u.Name(),
+			Code:  reply.RawInput,
+		})
 
-		valueBound := boundInTurn && res.HasResult && !res.IsUndefined && !res.SessionClosed
-		if !valueBound && res.HasResult && !res.IsUndefined && !res.Preview && !res.SessionClosed {
-			if w.storeTurnResultBinding(floorCtx, sess, u.Name(), seq, res.Value) {
-				valueBound = true
-			}
-		}
+		valueBound := res.HasResult && !res.IsUndefined && !res.SessionClosed && res.Error == nil && subErr == nil && res.TurnSeq > 0
+		seq := w.logicalSeqForVMSeq(res.TurnSeq)
 
 		var toolErr *agent.ToolError
 		if res.Error != nil {
@@ -1135,6 +980,7 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 
 		w.record.Append(PublicTurn{
 			TurnSeq:        seq,
+			VMSeq:          res.TurnSeq,
 			Actor:          u.Name(),
 			FloorDepth:     depth,
 			Code:           reply.RawInput,
@@ -1156,7 +1002,7 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		if emit != nil {
 			turnIdx := 0
 			if valueBound {
-				turnIdx = int(seq)
+				turnIdx = int(res.TurnSeq)
 			}
 			_ = emit(tui.WindowEvent{
 				Type:       tui.EventToolCallResult,
@@ -1192,201 +1038,14 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		if res.SessionClosed {
 			return nil, mode.ErrClosed
 		}
-		if slotID != "" {
-			return map[string]any{askSentinelSlotKey: slotID}, nil
-		}
 		if !res.HasResult || res.IsUndefined {
 			return map[string]any{askSentinelUndefined: true}, nil
 		}
+		if res.TurnSeq > 0 {
+			return map[string]any{askSentinelTurnVar: "_" + strconv.FormatInt(res.TurnSeq, 10)}, nil
+		}
 		return res.Value, nil
 	})
-}
-
-// adjustWrappedErrorLines shifts Line and matching Stack frame line numbers
-// back by 1 for expressions wrapped with a 1-line capture prefix.
-func adjustWrappedErrorLines(err *mode.Error) {
-	if err == nil {
-		return
-	}
-	if err.Line > 1 {
-		err.Line--
-	}
-	for i := range err.Stack {
-		if err.Stack[i].Line > 1 && (err.Filename == "" || err.Stack[i].Filename == "" || err.Stack[i].Filename == err.Filename) {
-			err.Stack[i].Line--
-		}
-	}
-}
-
-// isSafeSingleExpression conservatively checks whether code is a guaranteed
-// single non-assignment JS expression safe to wrap as `fn((\n<code>\n))`
-// without changing syntax semantics, ASI boundaries, regex literals, comments,
-// or assignment-suppression rules (API.md:97-98). When uncertain, it returns
-// false so execution falls back cleanly to unwrapped sess.Submit.
-func isSafeSingleExpression(code string) bool {
-	s := strings.TrimSpace(code)
-	if s == "" {
-		return false
-	}
-	// Reject ECMAScript Unicode line terminators conservatively.
-	if strings.ContainsAny(s, "\u2028\u2029") {
-		return false
-	}
-	// Block statements (`{ ... }`) must never be turned into object expressions.
-	if s[0] == '{' {
-		return false
-	}
-	// Reject leading statement/declaration keywords.
-	for _, kw := range []string{
-		"const", "let", "var", "function", "class", "if", "for", "while", "do",
-		"switch", "try", "catch", "finally", "throw", "return", "break", "continue",
-		"import", "export", "with", "debugger", "async function",
-	} {
-		if hasLeadingKeyword(s, kw) {
-			return false
-		}
-	}
-
-	var (
-		parenDepth   int
-		bracketDepth int
-		braceDepth   int
-		inSingle     bool
-		inDouble     bool
-		inTemplate   bool
-		escaped      bool
-	)
-
-	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		next := byte(0)
-		if i+1 < len(s) {
-			next = s[i+1]
-		}
-
-		if inSingle {
-			if escaped {
-				escaped = false
-				continue
-			}
-			if ch == '\\' {
-				escaped = true
-				continue
-			}
-			if ch == '\'' {
-				inSingle = false
-			}
-			continue
-		}
-		if inDouble {
-			if escaped {
-				escaped = false
-				continue
-			}
-			if ch == '\\' {
-				escaped = true
-				continue
-			}
-			if ch == '"' {
-				inDouble = false
-			}
-			continue
-		}
-		if inTemplate {
-			if escaped {
-				escaped = false
-				continue
-			}
-			if ch == '\\' {
-				escaped = true
-				continue
-			}
-			if ch == '`' {
-				inTemplate = false
-			}
-			if ch == '$' && next == '{' {
-				return false
-			}
-			continue
-		}
-
-		// Conservatively reject unquoted `/` (comments or regex literals or division)
-		// so leading comments or regexes containing `//` are never misparsed.
-		if ch == '/' {
-			return false
-		}
-		if ch == '\'' {
-			inSingle = true
-			continue
-		}
-		if ch == '"' {
-			inDouble = true
-			continue
-		}
-		if ch == '`' {
-			inTemplate = true
-			continue
-		}
-
-		switch ch {
-		case '(':
-			parenDepth++
-		case ')':
-			parenDepth--
-			if parenDepth < 0 {
-				return false
-			}
-		case '[':
-			bracketDepth++
-		case ']':
-			bracketDepth--
-			if bracketDepth < 0 {
-				return false
-			}
-		case '{':
-			braceDepth++
-		case '}':
-			braceDepth--
-			if braceDepth < 0 {
-				return false
-			}
-		}
-
-		if parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 {
-			// Disallow top-level semicolons, newlines (ASI multi-statement risk),
-			// and top-level assignment operators (`=`, `+=`, `-=`, etc.).
-			if ch == ';' || ch == '\n' || ch == '\r' {
-				return false
-			}
-			if ch == '=' {
-				prev := byte(0)
-				if i > 0 {
-					prev = s[i-1]
-				}
-				// Allow `==`, `===`, `!=`, `!==`, `<=`, `>=`, and `=>`.
-				if next == '=' || next == '>' || prev == '=' || prev == '!' || prev == '<' || prev == '>' {
-					continue
-				}
-				return false
-			}
-		}
-	}
-
-	return parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 &&
-		!inSingle && !inDouble && !inTemplate
-}
-
-func hasLeadingKeyword(s, kw string) bool {
-	if !strings.HasPrefix(s, kw) {
-		return false
-	}
-	if len(s) == len(kw) {
-		return true
-	}
-	next := s[len(kw)]
-	isIdentChar := (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') ||
-		(next >= '0' && next <= '9') || next == '_' || next == '$'
-	return !isIdentChar
 }
 
 type windowOverlayRegistry struct {

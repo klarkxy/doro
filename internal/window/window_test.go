@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -62,16 +63,16 @@ func TestCommentSugarDoroAskAndResultBinding(t *testing.T) {
 	}
 	defer win.Close()
 
-	// Turn 1: human defines `seed = 21`.
+	// Turn 1 (VM TurnSeq 2 after bootstrap): human defines `seed = 21`.
 	out1, err := win.Submit(context.Background(), tui.SubmitRequest{
 		Actor: "user",
 		Code:  "const seed = 21; seed",
 	}, nil)
-	if err != nil || out1.TurnIndex != 1 {
+	if err != nil || out1.TurnIndex != 2 {
 		t.Fatalf("turn 1: out=%+v err=%v", out1, err)
 	}
 
-	// Turn 2: human writes a comment-only instruction -> sugar for `await doro.ask(...)`.
+	// Turn 2 (VM TurnSeq 3): human writes a comment-only instruction -> sugar for `await doro.ask(...)`.
 	var events []tui.WindowEvent
 	out2, err := win.Submit(context.Background(), tui.SubmitRequest{
 		Actor: "user",
@@ -83,17 +84,17 @@ func TestCommentSugarDoroAskAndResultBinding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("comment ask turn failed: %v", err)
 	}
-	// Outer comment turn starts as Turn 2 (doro's nested run_code is Turn 3),
-	// and outer Turn 2 receives doro's final answer "42" bound to `_2`.
-	if out2.TurnIndex != 2 {
-		t.Fatalf("outer comment turn index = %d, want 2", out2.TurnIndex)
+	// Outer comment turn is VM TurnSeq 3 (doro's nested run_code is TurnSeq 4),
+	// and outer Turn 3 receives doro's final answer "42" bound natively to `_3`.
+	if out2.TurnIndex != 3 {
+		t.Fatalf("outer comment turn index = %d, want 3", out2.TurnIndex)
 	}
 
-	// Verify `_2` holds doro's final answer "42" and human can immediately process it in JS!
+	// Verify `_3` holds doro's final answer "42" and human can immediately process it in JS!
 	var finalResult any
 	_, err = win.Submit(context.Background(), tui.SubmitRequest{
 		Actor: "user",
-		Code:  "Number(_2) + 8 + doubled",
+		Code:  "Number(_3) + 8 + doubled",
 	}, func(ev tui.WindowEvent) error {
 		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
 			finalResult = ev.ToolResult.Result
@@ -104,7 +105,7 @@ func TestCommentSugarDoroAskAndResultBinding(t *testing.T) {
 		t.Fatalf("turn 4 failed: %v", err)
 	}
 	if finalResult != int64(92) { // 42 + 8 + 42
-		t.Fatalf("Number(_2) + 8 + doubled = %#v, want 92", finalResult)
+		t.Fatalf("Number(_3) + 8 + doubled = %#v, want 92", finalResult)
 	}
 
 	// Private thinking must never appear in PublicRecord.
@@ -372,7 +373,7 @@ func TestIncrementalFoldedContextAndSessionShowSaveReset(t *testing.T) {
 	p1, p2 := seenPrompts[0], seenPrompts[1]
 	mu.Unlock()
 
-	if !strings.Contains(p1, "L1\nL2\nL3\n…已折叠 3 行，_1 取全部") {
+	if !strings.Contains(p1, "L1\nL2\nL3\n…已折叠 3 行，_2 取全部") {
 		t.Fatalf("Ask 1 prompt missing folded Turn 1 matching screen:\n%s", p1)
 	}
 	if strings.Contains(p1, "L6") {
@@ -385,11 +386,11 @@ func TestIncrementalFoldedContextAndSessionShowSaveReset(t *testing.T) {
 		t.Fatalf("Ask 2 prompt replayed already-seen Turn 1 (should be incremental):\n%s", p2)
 	}
 
-	// Verify `session.show(1)` returns the full unfolded result including L6!
+	// Verify `session.show(2)` returns the full unfolded result including L6!
 	var showRes any
 	_, err = win.Submit(context.Background(), tui.SubmitRequest{
 		Actor: "user",
-		Code:  "session.show(1)",
+		Code:  "session.show(2)",
 	}, func(ev tui.WindowEvent) error {
 		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
 			showRes = ev.ToolResult.Result
@@ -397,11 +398,11 @@ func TestIncrementalFoldedContextAndSessionShowSaveReset(t *testing.T) {
 		return nil
 	})
 	if err != nil {
-		t.Fatalf("session.show(1): %v", err)
+		t.Fatalf("session.show(2): %v", err)
 	}
 	showMap := showRes.(map[string]any)
 	if !strings.Contains(showMap["rendered"].(string), "L6") {
-		t.Fatalf("session.show(1) should be unfolded with L6:\n%v", showMap["rendered"])
+		t.Fatalf("session.show(2) should be unfolded with L6:\n%v", showMap["rendered"])
 	}
 
 	// Verify `session.save("exported.js")` writes full unfolded commented JS!
@@ -417,7 +418,7 @@ func TestIncrementalFoldedContextAndSessionShowSaveReset(t *testing.T) {
 		t.Fatalf("read exported.js: %v", err)
 	}
 	savedStr := string(savedBytes)
-	if !strings.Contains(savedStr, "// [turn 1] user") || !strings.Contains(savedStr, "FRESH_TURN_DATA") {
+	if !strings.Contains(savedStr, "// [turn 2] user") || !strings.Contains(savedStr, "FRESH_TURN_DATA") {
 		t.Fatalf("unexpected exported.js:\n%s", savedStr)
 	}
 
@@ -698,11 +699,25 @@ func TestWindowHostSessionControlAndTUIRunIntegration(t *testing.T) {
 		t.Fatalf("liveVar survived host reset: %#v", afterHostReset)
 	}
 
+	// Verify HostBridge / HostSessionControl key mismatch is rejected.
+	mismatchKey := host.SessionKey{Namespace: "tui", Name: "different"}
+	if _, err := mgr.Acquire(context.Background(), mismatchKey, host.AcquireOptions{CWD: t.TempDir()}); err != nil {
+		t.Fatalf("Acquire(mismatch): %v", err)
+	}
+	if _, err := New(Config{
+		HostBridge:         bridge,
+		HostSessionControl: mgr.SessionControl(mismatchKey),
+	}); err == nil {
+		t.Fatalf("expected error when HostBridge.Key() != HostSessionControl key")
+	}
+	_ = mgr.CloseSession(context.Background(), mismatchKey)
+
 	// Verify real end-to-end host.Manager.Archive -> Acquire -> session.restore()
-	// restores user-defined top-level bindings directly into the new live VM!
+	// captures true `is_const`, handles >64 KiB bindings (no MaxResultBytes loss),
+	// and restores user-defined top-level bindings directly into the new live VM!
 	if _, err := win.Submit(context.Background(), tui.SubmitRequest{
 		Actor: "user",
-		Code:  `const savedNum = 42; let savedObj = { ok: true };`,
+		Code:  `const savedNum = 42; let savedObj = { ok: true }; const hugeSaved = "H".repeat(80000);`,
 	}, nil); err != nil {
 		t.Fatalf("define vars before archive: %v", err)
 	}
@@ -715,7 +730,7 @@ func TestWindowHostSessionControlAndTUIRunIntegration(t *testing.T) {
 	var restoredVal any
 	_, err = win.Submit(context.Background(), tui.SubmitRequest{
 		Actor: "user",
-		Code:  `const rep = await session.restore(["savedNum", "savedObj"]); ({ restored: rep.restored, sum: savedNum + 8, ok: savedObj.ok })`,
+		Code:  `const arch = await session.archive(); const rep = await session.restore(["savedNum", "savedObj", "hugeSaved"]); const constBinding = (arch.bindings || []).find(b => b.name === "savedNum"); const letBinding = (arch.bindings || []).find(b => b.name === "savedObj"); ({ restored: rep.restored, sum: savedNum + 8, ok: savedObj.ok, hugeLen: hugeSaved.length, numConst: !!(constBinding && constBinding.is_const), objConst: !!(letBinding && letBinding.is_const) })`,
 	}, func(ev tui.WindowEvent) error {
 		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
 			restoredVal = ev.ToolResult.Result
@@ -726,8 +741,9 @@ func TestWindowHostSessionControlAndTUIRunIntegration(t *testing.T) {
 		t.Fatalf("session.restore end-to-end: %v", err)
 	}
 	rm, ok := restoredVal.(map[string]any)
-	if !ok || rm["sum"] != int64(50) || rm["ok"] != true {
-		t.Fatalf("expected restored top-level bindings (sum=50, ok=true), got %#v", restoredVal)
+	if !ok || rm["sum"] != int64(50) || rm["ok"] != true || rm["hugeLen"] != int64(80000) ||
+		rm["numConst"] != true || rm["objConst"] != false {
+		t.Fatalf("expected restored top-level bindings (sum=50, ok=true, hugeLen=80000, numConst=true, objConst=false), got %#v", restoredVal)
 	}
 }
 
@@ -922,6 +938,7 @@ func TestMargoRegressionFixes(t *testing.T) {
 
 	t.Run("mid_ask_doro_forget_is_not_overwritten", func(t *testing.T) {
 		var secondAskHistoryLen int
+		var secondAskPrompt string
 		mock := llm.NewMockClient(
 			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 				tc := llm.ToolCall{
@@ -940,6 +957,7 @@ func TestMargoRegressionFixes(t *testing.T) {
 			},
 			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 				secondAskHistoryLen = len(req.Messages)
+				secondAskPrompt = req.Messages[len(req.Messages)-1].Content
 				_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "fresh"})
 				_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
 				return llm.Response{Content: "fresh", StopReason: llm.StopReasonEndTurn}, nil
@@ -964,6 +982,9 @@ func TestMargoRegressionFixes(t *testing.T) {
 		}
 		if secondAskHistoryLen != 1 {
 			t.Fatalf("expected fresh ask to have only 1 message (no stale history), got %d", secondAskHistoryLen)
+		}
+		if strings.Contains(secondAskPrompt, "doro.forget()") {
+			t.Fatalf("mid-ask doro.forget() turn must NOT be replayed into next ask:\n%s", secondAskPrompt)
 		}
 	})
 
@@ -996,7 +1017,8 @@ func TestMargoRegressionFixes(t *testing.T) {
 
 	t.Run("live_js_references_undefined_large_preview_and_user_underscore_override", func(t *testing.T) {
 		var askIdx int
-		answers := []string{"sharedObj", "new Map([['k', 7]])", "undefined", `"x".repeat(70000)`}
+		// Includes multi-statement Map & >64KiB replies to verify native #76 live `_n` handling!
+		answers := []string{"sharedObj", "const mm = new Map([['k', 7]]); mm", "undefined", `const ss = "x".repeat(70000); ss`}
 		mock := llm.NewMockClient(
 			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 				tc := llm.ToolCall{
@@ -1028,19 +1050,20 @@ func TestMargoRegressionFixes(t *testing.T) {
 		}
 		defer win.Close()
 
-		// Setup sharedObj + a >64KiB expression (triggers Preview) and verify `_2` retains live full string!
+		// Setup sharedObj + a multi-statement >64KiB expression (triggers Preview)
+		// and verify native `_<TurnIndex>` retains the full live 70,000-byte string!
 		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `const sharedObj = { tag: "live" };`}, nil)
-		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `"Z".repeat(70000)`}, nil)
+		bigOut, _ := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `const bigMulti = "Z".repeat(70000); bigMulti`}, nil)
 
 		var previewCheck any
-		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `_2.length`}, func(ev tui.WindowEvent) error {
+		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: fmt.Sprintf("_%d.length", bigOut.TurnIndex)}, func(ev tui.WindowEvent) error {
 			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
 				previewCheck = ev.ToolResult.Result
 			}
 			return nil
 		})
 		if previewCheck != int64(70000) {
-			t.Fatalf("expected live _2.length == 70000 even after Preview, got %#v", previewCheck)
+			t.Fatalf("expected live _%d.length == 70000 even for multi-statement Preview, got %#v", bigOut.TurnIndex, previewCheck)
 		}
 
 		// User assigns `_ = 123`; subsequent turns must NOT overwrite `_`.
@@ -1411,7 +1434,7 @@ func TestMargoRegressionFixes(t *testing.T) {
 			t.Fatalf("direct Session().Submit(reset) did not trigger post-turn reset: %+v", st)
 		}
 
-		// Also verify injected colored Renderer still respects NO_COLOR=1 in tui.New.
+		// Also verify injected colored Renderer respects NO_COLOR=1 and stays locked off even after session.set({ color: true }).
 		r := tui.NewRenderer(nil, tui.RenderConfig{Color: true})
 		ui := tui.New(tui.Config{
 			Renderer:  r,
@@ -1419,6 +1442,10 @@ func TestMargoRegressionFixes(t *testing.T) {
 		})
 		if ui.ColorEnabled() || r.ColorEnabled() {
 			t.Fatalf("expected NO_COLOR=1 to disable color even with injected Renderer")
+		}
+		r.SetColor(true)
+		if ui.ColorEnabled() || r.ColorEnabled() {
+			t.Fatalf("expected NO_COLOR lock to prevent re-enabling color via session.set({ color: true })")
 		}
 	})
 }

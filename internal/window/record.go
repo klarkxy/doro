@@ -17,6 +17,7 @@ import (
 // private Agent reasoning/thinking never enters PublicRecord.
 type PublicTurn struct {
 	TurnSeq        int64            `json:"turn_seq"`
+	VMSeq          int64            `json:"vm_seq,omitempty"`
 	Actor          string           `json:"actor"`
 	FloorDepth     int              `json:"floor_depth"`
 	Timestamp      time.Time        `json:"timestamp"`
@@ -114,7 +115,11 @@ func (p *PublicRecord) Append(turn PublicTurn) int64 {
 	if turn.HasResult {
 		turnIdx := 0
 		if turn.ValueAvailable {
-			turnIdx = int(turn.TurnSeq)
+			if turn.VMSeq > 0 {
+				turnIdx = int(turn.VMSeq)
+			} else {
+				turnIdx = int(turn.TurnSeq)
+			}
 		}
 		folded, hidden := plainRenderer.RenderResult(turn.Result, tui.ResultRenderOptions{
 			FloorDepth:  turn.FloorDepth,

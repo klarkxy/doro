@@ -437,10 +437,7 @@ func (w *Window) buildSessionExports() map[string]any {
 			}
 			return structToPlainMap(view)
 		}),
-		// __restoreRaw is wrapped by the bootstrap JS `session.restore` function,
-		// which binds decoded values directly onto globalThis inside the live VM
-		// and updates `restored`/`skipped` accurately.
-		"__restoreRaw": mode.NewFunc("session.restore", func(ctx context.Context, args []any) (any, error) {
+		"restore": mode.NewFunc("session.restore", func(ctx context.Context, args []any) (any, error) {
 			if w.cfg.HostSessionControl == nil {
 				return nil, errors.New("session.restore() requires a host-managed session")
 			}

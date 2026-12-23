@@ -104,6 +104,7 @@ type Renderer struct {
 	mu                   sync.RWMutex
 	out                  io.Writer
 	theme                Theme
+	colorLockedOff       bool
 	agentCodeFoldLines   int
 	resultFoldLines      int
 	inspectMaxDepth      int
@@ -180,11 +181,32 @@ func (r *Renderer) ResultFoldLines() int {
 	return r.resultFoldLines
 }
 
-// SetColor toggles ANSI color output dynamically.
+// SetColor toggles ANSI color output dynamically unless locked off by NO_COLOR / PlainMode.
 func (r *Renderer) SetColor(enabled bool) {
 	r.mu.Lock()
+	if r.colorLockedOff && enabled {
+		r.mu.Unlock()
+		return
+	}
 	r.theme = DefaultTheme(enabled)
 	r.mu.Unlock()
+}
+
+// LockColorOff permanently disables ANSI color output on this Renderer (used by
+// PlainMode and NO_COLOR so window JS `session.set({ color: true })` cannot
+// re-enable ANSI escapes on plain/NO_COLOR streams).
+func (r *Renderer) LockColorOff() {
+	r.mu.Lock()
+	r.colorLockedOff = true
+	r.theme = DefaultTheme(false)
+	r.mu.Unlock()
+}
+
+// ColorLockedOff reports whether ANSI color output is locked off by NO_COLOR / PlainMode.
+func (r *Renderer) ColorLockedOff() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.colorLockedOff
 }
 
 // SetAgentCodeFoldLines updates the Agent code folding threshold (negative disables folding).

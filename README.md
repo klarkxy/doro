@@ -5,24 +5,25 @@
   </picture>
 </h1>
 
-只给模型一个工具的最小 Agent，以及它背后的会话常驻 JS Code Mode：用一段 JavaScript 组合多次工具调用，只把需要的结果交回调用者。
+人、Agent 和普通程序共用的常驻 JavaScript 终端窗口（Session）：输入一段代码，立刻看到结果，变量、模块和执行历史一直留着，下一轮接着算，无需重传数据。
 
-模型、普通程序或宿主都可以提交代码。一个 Session 像一个持续打开的终端窗口，保留变量、模块和执行历史，下一次调用可以接着上次的结果继续算，无需重传数据。项目原名 go-ptc、jsmode，面向程序化工具调用（Programmatic Tool Calling）。
+灵感来自 Python 的 `>>>` 与程序化工具调用（Programmatic Tool Calling，项目原名 go-ptc、jsmode）。**窗口才是产品**，人、模型和宿主程序都是它的平等参与者。项目由两部分组成：
 
-项目包含两部分：运行时 doro mode（`github.com/klarkxy/doro/mode`）给宿主嵌入；`doro` 命令是建在它之上的最小 Agent，只给模型一个执行代码的工具，同时提供 MCP 和 ACP 入口。见[命令行设计](CLI.md)。
+- 运行时 **doro mode**（`github.com/klarkxy/doro/mode`）：独立的纯 Go 嵌入式 JS 窗口运行时，不包含模型 SDK、MCP、ACP 或界面依赖。
+- **`doro` 命令**：建在运行时之上的三个核心前端——**MCP**（`doro mcp`）、**TUI**（IPython 式滚动终端窗口 `doro`）和 **ACP**（`doro acp`），另有 `doro run` 与 `doro -p` 等轻量 CLI 变体（未来可扩展 GUI）。直接运行 `doro` 就打开窗口：未配置模型时是纯 JS REPL；配置模型后人与 `doro` 共用同一个窗口，写注释即向 Agent 下指令，写代码直接执行。无论哪个入口，**始终只给模型一个工具 `run_code`**。见[命令行设计](CLI.md)。
 
-> **独立开发中。** 运行时 `doro mode` 的 [v0.1 最小形态](https://github.com/klarkxy/doro/milestone/1)（进程内同步窗口、多轮 JS、`inputs`、宿主函数、宿主登记 CommonJS、`doro mcp`）与 `doro` 行模式 Agent（`doro`、`-p/--json`、`run`、`repl`、`--preset coding`、`--mcp-server`）均已实现。**第一阶段（v0.1）默认 YOLO 运行**，细粒度审批、进程隔离、异步观察与 npm 留待后续版本补齐；`doro` v0.1.0 目标还将纳入任意 Harness 接入增强、`doro acp` 与特色 TUI。下例展示目标用法。
+> **独立开发中。** 本仓库正按 [窗口优先总单 #72](https://github.com/klarkxy/doro/issues/72) 推进 `doro` v0.1.0 交付。当前主干已实现进程内窗口运行时、`doro mcp`、行模式交互、`-p/--json`、`run`、`repl`、`--preset coding` 与 `--mcp-server`；`doro` 无模型纯 REPL 与 `repl` 合并（[#80](https://github.com/klarkxy/doro/issues/80)）、软中断（[#74](https://github.com/klarkxy/doro/issues/74)）、发言权栈（[#75](https://github.com/klarkxy/doro/issues/75)）、`$` 跨平台宿主层（[#77](https://github.com/klarkxy/doro/issues/77)）、secrets v0.1（[#81](https://github.com/klarkxy/doro/issues/81)）、Host 热 VM 池与冷归档（[#90](https://github.com/klarkxy/doro/issues/90)、[#91](https://github.com/klarkxy/doro/issues/91)）、多工作区/敏感路径护栏（[#93](https://github.com/klarkxy/doro/issues/93)）、IPython 式滚动 TUI（[#55](https://github.com/klarkxy/doro/issues/55)）与 `doro acp`（[#54](https://github.com/klarkxy/doro/issues/54)）正在 v0.1.0 里程碑内陆续合入。**第一阶段（v0.1）默认 YOLO 运行**，细粒度审批、进程隔离、完整 secrets 句柄、异步观察与 npm 留待后续版本补齐。本文与 [CLI.md](CLI.md)、[API.md](API.md) 描述 v0.1 目标契约。
 
 ## 在同一个窗口里分析两次
 
-宿主传入一批测试记录，例如 `{"rows":[{"name":"parser","ok":false},{"name":"queue","ok":true}]}`。第一轮只看失败数量。
+宿主传入一批测试记录，例如 `{"rows":[{"name":"parser","ok":false},{"name":"queue","ok":true}]}`。第一轮只看失败数量：
 
 ~~~js
 const failures = inputs.rows.filter(row => !row.ok)
 failures.length
 ~~~
 
-第二轮取出名称。调用者无需再次传入整批记录。
+第二轮直接取出名称，无需再次传入整批记录；也可以用 `_` / `_n` 读取先前轮次保留在窗口里的完整结果：
 
 ~~~js
 failures.map(row => row.name)
@@ -30,19 +31,21 @@ failures.map(row => row.name)
 
 结果依次为 `1` 和 `["parser"]`。如果测试数据来自宿主提供的包，也可以用 `await require("tests").list()` 取得。示例中的 `tests` 由宿主登记。
 
-## 使用边界
+## 核心设计与使用边界
 
-- 使用熟悉的 JS 表达式、顶层 `await`、`return`、`throw` 和 CommonJS。仅提供 ESM 的包不在支持范围内，也不追求完整的 Node.js 兼容。
-- 每个窗口一次只运行一段代码。执行超时会销毁整个窗口，变量随之丢失；一次性任务用临时窗口完成。
-- 宿主按实际操作授权。下载包、读取文件和发送网络请求分别判断。脚本持有函数引用不会获得长期权限。
-- 文件系统、脚本保存位置、授权范围与模型调度由宿主决定。没有提供的能力会明确报错。
+- **五层模型与 `Session ≠ VM`**：架构自顶向下分为**参与者（Participant）→ 客户端（Client）→ 宿主管理器（Host）→ 会话/窗口（Session）→ 虚拟机（VM）**。Session 是长期存在的逻辑工作台（`Hot ⇄ Archived → Closed`），VM 是按需分配、闲时可回收的计算实例（`1 : 0..1`）。Host 通过热 VM 池调度活跃实例（不限制逻辑会话总数），空闲自动冷归档并在续接时唤醒，支持多 Agent / Swarm 并发。
+- **所有输入保持合法 JS**：支持熟悉的 JS 表达式、顶层 `await`、`return`、`throw`、CommonJS 与不经过 shell 的跨平台 `$` 命令模板；底层都是 JS 函数。仅提供 ESM 的包不在支持范围内，也不追求完整 Node.js 兼容。
+- **前端策略与软中断**：窗口只管执行、打断和销毁，不内置默认超时；执行期限、确认交互与出口折叠/截断预算由各客户端前端决定，底层只保留防宿主崩溃（OOM / 栈溢出 / 挂死）的安全阀。打断统一先走**软中断**（窗口和变量保留），仅在宽限期满停不下来或二次强制中止时才销毁 VM。
+- **按入口配置能力与多工作区护栏**：本机直接使用的 `doro`（含无模型纯窗口 / `doro repl`）与 `doro run` 默认提供标准能力，`doro mcp` 保持默认零模块、须显式配置挂载能力。支持一次性配置多个工作区，`fs.*` 默认随每窗口 `cwd` 移动，需要目录边界约束时可开启 `--confine-workdir`（约束宿主 `fs.*`/`glob`/`cd` 与受控 `cwd`）；默认保护 `.git/` 禁写以及 `.env`、用户级配置与归档目录、凭据密钥等敏感路径（在进程隔离与命令级审批落地前，`exec`/`$` 子进程内部的文件访问不受 OS 沙箱约束）。
+- **Secrets 原则**：v0.1 中 doro 自身模型 API key（`DORO_API_KEY`、`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`OPENAI_API_KEY`、`GEMINI_API_KEY` 及当前生效配置的模型 key）绝不进入窗口、会话记录、`process.env` 或子进程环境，仅通过用户级配置文件或环境变量提供，输出中若出现原值自动打码为 `***`（其他无关环境变量在 v0.1 保持原样，完整 secrets 句柄见 [#82](https://github.com/klarkxy/doro/issues/82)）；会话内容中的敏感信息过滤交给个人网关，doro 本身不处理。
+- **Subagent 客户端边界**：多 Agent / 子 Agent 协作能力限定在 TUI / GUI 客户端演进；`doro mcp` 与 `doro acp` 不开放 subagent 能力，编排权归上游 Harness。
 
 ## 构建与运行
 
 需要 Go >= 1.26，纯 Go（`CGO_ENABLED=0`），仓库包含两个 module：
 
-- 根目录 `github.com/klarkxy/doro`：`doro` CLI 与 MCP 入口（仅根模块依赖 `github.com/modelcontextprotocol/go-sdk`，MIT）
-- `mode/` `github.com/klarkxy/doro/mode`：运行时核心（仅直接依赖 `github.com/dop251/goja`，MIT；0.x 阶段不承诺 Go SDK 稳定性）
+- 根目录 `github.com/klarkxy/doro`：`doro` CLI、MCP、ACP 与 TUI 前端（仅根模块引入外部协议/界面依赖，如 `github.com/modelcontextprotocol/go-sdk`，MIT）
+- `mode/` `github.com/klarkxy/doro/mode`：运行时核心（仅直接依赖 `github.com/dop251/goja`，MIT；0.x 阶段不承诺公开 Go SDK 稳定性）
 
 ~~~sh
 # 离线运行全部测试（双 module）
@@ -52,31 +55,31 @@ go test -count=1 ./... && (cd mode && go test -count=1 ./...)
 CGO_ENABLED=0 go build -o doro .
 ./doro smoke
 
-# 启动交互式 Agent（行模式，第一阶段默认 YOLO；需配置模型 API）
-./doro --preset coding
+# 直接打开窗口（v0.1 目标：未配置模型时即为纯 JS REPL，待 #80 合入；当前主干纯窗口可运行 ./doro repl，Agent 交互运行 ./doro --preset coding）
+./doro
+./doro repl
 
 # 一次性任务并以 NDJSON 输出事件流
 ./doro -p "检查当前仓库测试状态" --preset coding --json
 
-# 不经模型直接运行脚本或进入交互式 REPL
+# 不经模型直接运行脚本
 ./doro run script.js
-./doro repl
 
-# 启动 MCP run_code 服务（stdio，不读取模型配置；--modules-dir 须指向已存在目录）
+# 启动 MCP run_code 服务（stdio，不读取模型配置，默认零模块；--modules-dir 须指向已存在目录）
 ./doro mcp --preset coding
 ./doro mcp --modules-dir ./modules
 
-# 需要每次执行前人工确认时可开启 --confirm；如需显式关闭 YOLO 可传 --trust-mode=false
+# 需要每次执行前人工确认时开启 --confirm；显式关闭默认 YOLO 可传 --trust-mode=false
 ./doro --preset coding --confirm
 ~~~
 
 ## 查阅
 
 - [鲸尾标志与应用图标](docs/brand/README.md) 提供字标、快捷方式图标和 favicon。支持 MCP 图标的客户端可以直接从 `doro mcp` 读取内嵌图标。
-- [API 参考草案](API.md) 描述调用方式、结果和失败语义。
-- [命令行设计](CLI.md) 描述 `doro` 命令、事件流和版本顺序。
-- [会议纪要与讨论原文](history/README.md) 记录取舍及其上下文。
-- [设计总单](https://github.com/klarkxy/doro/issues/1) 和 [版本里程碑](https://github.com/klarkxy/doro/milestones) 跟踪实施与验收。
+- [API 参考草案](API.md) 描述五层模型、会话生命周期、求值、软中断、窗口对象与安全边界。
+- [命令行设计](CLI.md) 描述 `doro` 各前端入口、边界、IPython 式滚动窗口、事件流与版本顺序。
+- [会议纪要与讨论原文](history/README.md) 记录全部设计演进与历史取舍。
+- [窗口优先总单](https://github.com/klarkxy/doro/issues/72)、[设计总单](https://github.com/klarkxy/doro/issues/1) 和 [版本里程碑](https://github.com/klarkxy/doro/milestones) 跟踪实施与验收。
 - [Pull requests](https://github.com/klarkxy/doro/pulls) 记录具体变更和验证证据。
 
 以 [Apache-2.0](LICENSE) 许可发布。

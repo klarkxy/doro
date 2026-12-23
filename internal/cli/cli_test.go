@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/klarkxy/doro/internal/mcpserver"
 	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -361,10 +362,43 @@ func TestZeroModulesByDefaultAndPresetConsistencyAcrossAllModes(t *testing.T) {
 		if !reflect.DeepEqual(eff.RegisteredModules, baseline.RegisteredModules) {
 			t.Errorf("mode %s registered_modules = %v, want %v", eff.Mode, eff.RegisteredModules, baseline.RegisteredModules)
 		}
-		if eff.Timeout != baseline.Timeout || eff.MaxResultBytes != baseline.MaxResultBytes || eff.MaxLogBytes != baseline.MaxLogBytes {
+		wantMaxLog := baseline.MaxLogBytes
+		if eff.Mode == ModeMCP {
+			wantMaxLog = mcpserver.DefaultMaxLogBytes
+		}
+		if eff.Timeout != baseline.Timeout || eff.MaxResultBytes != baseline.MaxResultBytes || eff.MaxLogBytes != wantMaxLog {
 			t.Errorf("mode %s limits mismatch: got (%s,%d,%d) want (%s,%d,%d)",
 				eff.Mode, eff.Timeout, eff.MaxResultBytes, eff.MaxLogBytes,
-				baseline.Timeout, baseline.MaxResultBytes, baseline.MaxLogBytes)
+				baseline.Timeout, baseline.MaxResultBytes, wantMaxLog)
+		}
+	}
+
+	// 5. Per-mode default timeouts (#74/#92) and --timeout 0 unlimited support.
+	modeDefaults := []struct {
+		args        []string
+		wantTimeout string
+		wantLog     int
+	}{
+		{[]string{"--show-config"}, "30s", mode.DefaultMaxLogBytes},
+		{[]string{"-p", "hi", "--show-config"}, "30s", mode.DefaultMaxLogBytes},
+		{[]string{"run", "--show-config"}, "0s", mode.DefaultMaxLogBytes},
+		{[]string{"repl", "--show-config"}, "0s", mode.DefaultMaxLogBytes},
+		{[]string{"mcp", "--show-config"}, "2m0s", mcpserver.DefaultMaxLogBytes},
+		{[]string{"mcp", "--timeout", "0", "--show-config"}, "0s", mcpserver.DefaultMaxLogBytes},
+		{[]string{"--timeout", "0", "--show-config"}, "0s", mode.DefaultMaxLogBytes},
+	}
+	for _, tc := range modeDefaults {
+		app, stdout, stderr = newTestApp("", emptyEnv)
+		if code := app.Run(tc.args); code != 0 {
+			t.Fatalf("args %v failed: code=%d stderr=%q", tc.args, code, stderr.String())
+		}
+		var eff EffectiveConfig
+		if err := json.Unmarshal(stdout.Bytes(), &eff); err != nil {
+			t.Fatalf("args %v invalid JSON %q: %v", tc.args, stdout.String(), err)
+		}
+		if eff.Timeout != tc.wantTimeout || eff.MaxLogBytes != tc.wantLog {
+			t.Errorf("args %v: got (timeout=%s, maxLog=%d), want (%s, %d)",
+				tc.args, eff.Timeout, eff.MaxLogBytes, tc.wantTimeout, tc.wantLog)
 		}
 	}
 }
@@ -522,16 +556,16 @@ func TestDefaultConfigFileMergedWithEnvAPIKey(t *testing.T) {
 	}
 }
 
-func TestREPLRecreatesSessionAfterTimeoutWithoutLeaking(t *testing.T) {
+func TestREPLSoftTimeoutPreservesSessionVariables(t *testing.T) {
 	app, stdout, stderr := newTestApp("const x = 1\nwhile (true) {}\ntypeof x\n.exit\n", emptyEnv)
 	if code := app.Run([]string{"repl", "--timeout", "40ms"}); code != 0 {
 		t.Fatalf("repl exit = %d, stderr = %q", code, stderr.String())
 	}
-	if !strings.Contains(stderr.String(), "timeout") {
-		t.Fatalf("expected timeout error on stderr, got: %q", stderr.String())
+	if !strings.Contains(stderr.String(), "timeout") || !strings.Contains(stderr.String(), "window and variables preserved") {
+		t.Fatalf("expected soft-timeout preserved message on stderr, got: %q", stderr.String())
 	}
-	if strings.TrimSpace(stdout.String()) != `"undefined"` {
-		t.Fatalf("expected recreated session to lose x (\"undefined\"), got stdout=%q", stdout.String())
+	if strings.TrimSpace(stdout.String()) != `"number"` {
+		t.Fatalf("expected soft-interrupted session to keep x (\"number\"), got stdout=%q", stdout.String())
 	}
 }
 

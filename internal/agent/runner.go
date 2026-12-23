@@ -70,6 +70,7 @@ type ExecResult struct {
 	BackgroundLogs          []mode.LogEntry
 	BackgroundLogsTruncated bool
 	BackgroundLogsDropped   int
+	StatePartial            bool
 	SessionClosed           bool
 	SessionRebuilt          bool
 	Notice                  string
@@ -99,8 +100,8 @@ func (f RunnerFunc) Closed() bool {
 }
 
 // SessionRunner adapts a persistent *mode.Session to the Runner interface.
-// Canceling ctx during Execute destroys the underlying window (identical to
-// timeout semantics) and marks SessionClosed=true with a lost-variables notice.
+// Interruptions use soft-interrupt semantics: the session and its variables survive
+// unless execution cannot stop within InterruptGrace (SessionClosed: true).
 type SessionRunner struct {
 	mu   sync.Mutex
 	sess *mode.Session
@@ -162,13 +163,7 @@ func (r *SessionRunner) Execute(ctx context.Context, req ExecRequest) (ExecResul
 		Timeout: req.Timeout,
 	})
 
-	// Enforce Ctrl+C/cancel parity with timeout: if ctx was canceled during JS
-	// execution, guarantee the window is destroyed so no half-executed state survives.
-	if (ctx.Err() != nil || res.Status == mode.StatusCanceled || res.Status == mode.StatusTimeout) && !sess.Closed() {
-		_ = sess.Close()
-		res.SessionClosed = true
-	}
-
+	sessClosed := res.SessionClosed || sess.Closed()
 	out := ExecResult{
 		SessionID:               res.SessionID,
 		Status:                  string(res.Status),
@@ -184,7 +179,8 @@ func (r *SessionRunner) Execute(ctx context.Context, req ExecRequest) (ExecResul
 		BackgroundLogs:          res.BackgroundLogs,
 		BackgroundLogsTruncated: res.BackgroundLogsTruncated,
 		BackgroundLogsDropped:   res.BackgroundLogsDropped,
-		SessionClosed:           res.SessionClosed || sess.Closed(),
+		StatePartial:            res.StatePartial,
+		SessionClosed:           sessClosed,
 	}
 
 	if res.Error != nil {
@@ -199,10 +195,32 @@ func (r *SessionRunner) Execute(ctx context.Context, req ExecRequest) (ExecResul
 	}
 
 	switch res.Status {
-	case mode.StatusCanceled:
-		out.Notice = "Execution interrupted; the JS window was destroyed and previous variables were lost."
+	case mode.StatusInterrupted, mode.StatusCanceled:
+		if sessClosed {
+			out.Notice = "Execution interrupted and did not stop within grace period; the JS window was destroyed and previous variables were lost."
+		} else if res.StatePartial {
+			out.Notice = "Execution interrupted mid-turn; the JS window and variables were preserved, though partial state may have changed."
+		} else {
+			out.Notice = "Execution interrupted before starting; the JS window and variables were preserved."
+		}
 	case mode.StatusTimeout:
-		out.Notice = "Execution timed out; the JS window was destroyed and previous variables were lost."
+		if sessClosed {
+			out.Notice = "Execution timed out and did not stop within grace period; the JS window was destroyed and previous variables were lost."
+		} else if res.StatePartial {
+			out.Notice = "Execution timed out mid-turn; the JS window and variables were preserved, though partial state may have changed."
+		} else {
+			out.Notice = "Execution timed out before starting; the JS window and variables were preserved."
+		}
+	case mode.StatusClosed:
+		if ctx.Err() != nil {
+			out.Status = string(mode.StatusCanceled)
+			out.StatePartial = true
+			out.Notice = "Execution hard-interrupted; the JS window was destroyed and previous variables were lost."
+			if out.Error != nil {
+				out.Error.Status = string(mode.StatusCanceled)
+				out.Error.Message = "execution hard-interrupted; window destroyed"
+			}
+		}
 	}
 
 	if out.Status == "" {

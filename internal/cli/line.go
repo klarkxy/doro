@@ -85,7 +85,7 @@ func (r *agentSessionRunner) recordExec(start time.Time, req agent.ExecRequest, 
 		SessionRebuilt:          out.SessionRebuilt,
 		SessionClosed:           out.SessionClosed,
 		CallID:                  req.CallID,
-		Interrupted:             out.Status == string(mode.StatusCanceled),
+		Interrupted:             out.Status == string(mode.StatusCanceled) || out.Status == string(mode.StatusInterrupted),
 		Code:                    req.Code,
 		Inputs:                  req.Inputs,
 		Duration:                time.Since(start),
@@ -151,16 +151,17 @@ func (r *agentSessionRunner) Close() error {
 }
 
 type agentRunOptions struct {
-	Mode         Mode
-	Prompt       string
-	JSON         bool
-	Confirm      bool
-	HistoryPath  string
-	SystemExtra  string
-	MaxSteps     int
-	MaxToolCalls int
-	ModelConfig  ModelConfig
-	Effective    EffectiveConfig
+	Mode          Mode
+	Prompt        string
+	JSON          bool
+	Confirm       bool
+	HistoryPath   string
+	SystemExtra   string
+	MaxSteps      int
+	MaxToolCalls  int
+	ToolTimeout   time.Duration
+	ModelConfig   ModelConfig
+	Effective     EffectiveConfig
 	ModeOptions   mode.Options
 	InterruptCh   <-chan struct{}
 	DebugRecorder *debuglog.Recorder
@@ -241,7 +242,7 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 			Model:             modelName,
 			System:            systemPrompt,
 			MaxTokens:         maxTokens,
-			ToolTimeout:       opts.ModeOptions.DefaultTimeout,
+			ToolTimeout:       opts.ToolTimeout,
 			Budget:            agent.Budget{MaxSteps: maxSteps, MaxToolCalls: opts.MaxToolCalls},
 			PermissionDecider: decider,
 			InitialHistory:    initialHistory,
@@ -251,7 +252,7 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 			return ExitRuntimeError
 		}
 
-		res, runErr := runAgentTurnWithInterrupt(ctx, opts.InterruptCh, loop, agent.TurnInput{UserMessage: prompt}, a.makeAgentEmitter(opts.JSON))
+		res, runErr := runAgentTurnWithInterrupt(ctx, opts.InterruptCh, loop, agent.TurnInput{UserMessage: prompt}, a.makeAgentEmitter(opts.JSON), func() { _ = runner.Close() })
 		if opts.HistoryPath != "" {
 			if saveErr := saveHistoryFile(opts.HistoryPath, loop.History()); saveErr != nil {
 				fmt.Fprintf(a.stderr(), "doro: save --history %q: %v\n", opts.HistoryPath, saveErr)
@@ -315,7 +316,7 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 		Model:             modelName,
 		System:            systemPrompt,
 		MaxTokens:         maxTokens,
-		ToolTimeout:       opts.ModeOptions.DefaultTimeout,
+		ToolTimeout:       opts.ToolTimeout,
 		Budget:            agent.Budget{MaxSteps: maxSteps, MaxToolCalls: opts.MaxToolCalls},
 		PermissionDecider: decider,
 		InitialHistory:    initialHistory,
@@ -376,7 +377,7 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 				continue
 			}
 
-			res, runErr := runAgentTurnWithInterrupt(ctx, opts.InterruptCh, loop, agent.TurnInput{UserMessage: trimmed}, a.makeAgentEmitter(false))
+			res, runErr := runAgentTurnWithInterrupt(ctx, opts.InterruptCh, loop, agent.TurnInput{UserMessage: trimmed}, a.makeAgentEmitter(false), func() { _ = runner.Close() })
 			if opts.HistoryPath != "" {
 				if saveErr := saveHistoryFile(opts.HistoryPath, loop.History()); saveErr != nil {
 					fmt.Fprintf(a.stderr(), "doro: save --history %q: %v\n", opts.HistoryPath, saveErr)
@@ -419,6 +420,7 @@ func runAgentTurnWithInterrupt(
 	loop *agent.Loop,
 	input agent.TurnInput,
 	emit func(agent.Event) error,
+	onHardInterrupt func(),
 ) (agent.TurnResult, error) {
 	drainInterrupts(interruptCh)
 	turnCtx, turnCancel := context.WithCancel(rootCtx)
@@ -435,8 +437,24 @@ func runAgentTurnWithInterrupt(
 		return out.res, out.err
 	case <-interruptCh:
 		turnCancel()
-		out := <-doneCh
-		return out.res, out.err
+		// First Ctrl+C requests a soft interrupt; a second Ctrl+C while still unwinding
+		// escalates to closing the session window.
+		select {
+		case out := <-doneCh:
+			return out.res, out.err
+		case <-interruptCh:
+			if onHardInterrupt != nil {
+				onHardInterrupt()
+			}
+			out := <-doneCh
+			return out.res, out.err
+		case <-rootCtx.Done():
+			if onHardInterrupt != nil {
+				onHardInterrupt()
+			}
+			out := <-doneCh
+			return out.res, out.err
+		}
 	case <-rootCtx.Done():
 		turnCancel()
 		out := <-doneCh

@@ -7,7 +7,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/klarkxy/doro/mode"
 )
@@ -44,8 +43,7 @@ func TestMode_HostFunctionsInputsAndZeroGojaBoundary(t *testing.T) {
 	}
 
 	sess, err := mode.New(mode.Options{
-		DefaultTimeout: 5 * time.Second,
-		Modules:        reg,
+		Modules: reg,
 		InputLimits: mode.InputLimits{
 			MaxDepth: 8,
 			MaxBytes: 4096,

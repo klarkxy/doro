@@ -402,24 +402,24 @@ func TestAgent_InteractiveConfirmAndCtrlCSplit(t *testing.T) {
 			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "SURVIVED\n"})
 			return llm.Response{Model: "m1", Content: "SURVIVED\n", StopReason: llm.StopReasonEndTurn}, nil
 		},
-		// Turn 4 (step 1): run infinite loop in JS -> Ctrl+C destroys window!
+		// Turn 4 (step 1): run infinite loop in JS -> Ctrl+C soft-interrupts and preserves window!
 		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 			tc := llm.ToolCall{ID: "c3", Name: "run_code", Arguments: json.RawMessage(`{"code":"require('probe').entered(); while (true) {}"}`)}
 			return llm.Response{Model: "m1", ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
 		},
-		// Turn 5 (step 1): verify `typeof keep === "undefined"` in rebuilt fresh window!
+		// Turn 5 (step 1): verify `keep` SURVIVED soft interrupt!
 		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
-			tc := llm.ToolCall{ID: "c4", Name: "run_code", Arguments: json.RawMessage(`{"code":"typeof keep"}`)}
+			tc := llm.ToolCall{ID: "c4", Name: "run_code", Arguments: json.RawMessage(`{"code":"keep"}`)}
 			return llm.Response{Model: "m1", ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
 		},
 		// Turn 5 (step 2): finish.
 		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 			last := req.Messages[len(req.Messages)-1]
-			if last.ToolResult == nil || !strings.Contains(last.ToolResult.Content, "undefined") {
-				t.Errorf("expected typeof keep === undefined after JS Ctrl+C, got %+v", last.ToolResult)
+			if last.ToolResult == nil || !strings.Contains(last.ToolResult.Content, "alive") {
+				t.Errorf("expected keep === 'alive' after soft JS Ctrl+C, got %+v", last.ToolResult)
 			}
-			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "REBUILT_OK\n"})
-			return llm.Response{Model: "m1", Content: "REBUILT_OK\n", StopReason: llm.StopReasonEndTurn}, nil
+			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "SOFT_SURVIVED_OK\n"})
+			return llm.Response{Model: "m1", Content: "SOFT_SURVIVED_OK\n", StopReason: llm.StopReasonEndTurn}, nil
 		},
 	)
 
@@ -463,17 +463,17 @@ func TestAgent_InteractiveConfirmAndCtrlCSplit(t *testing.T) {
 	writeLine("y")
 	waitFor(stdout, "SURVIVED")
 
-	// Turn 4: JS infinite loop -> confirm 'y' -> Ctrl+C -> window destroyed & rebuilt!
+	// Turn 4: JS infinite loop -> confirm 'y' -> Ctrl+C -> soft interrupt preserves window!
 	writeLine("infinite js")
 	writeLine("y")
 	<-jsEntered
 	interruptCh <- struct{}{}
-	waitFor(stderr, "started a fresh window")
+	waitFor(stderr, "variables were preserved")
 
-	// Turn 5: verify fresh window lost `keep` (confirm 'y').
-	writeLine("check rebuilt")
+	// Turn 5: verify window retained `keep` (confirm 'y').
+	writeLine("check survived")
 	writeLine("y")
-	waitFor(stdout, "REBUILT_OK")
+	waitFor(stdout, "SOFT_SURVIVED_OK")
 
 	writeLine(".exit")
 	_ = pw.Close()

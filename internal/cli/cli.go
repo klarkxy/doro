@@ -282,7 +282,7 @@ func (a *App) runAgent(args []string) int {
 	fs := flag.NewFlagSet("doro", flag.ContinueOnError)
 	fs.SetOutput(a.stderr())
 
-	common := DefaultCommonFlags()
+	common := DefaultCommonFlagsForMode(ModeAgent)
 	var presetsFlag presetListFlag
 	registerCommonFlags(fs, &common, &presetsFlag)
 
@@ -368,8 +368,9 @@ func (a *App) runAgent(args []string) int {
 	}
 
 	// SIGTERM terminates cleanly; os.Interrupt (Ctrl+C) is routed separately so
-	// interactive line mode cancels only the active turn (preserving window on
-	// model stream cancel, destroying & recreating window on JS cancel).
+	// interactive line mode soft-interrupts the active turn (preserving window &
+	// variables on first Ctrl+C; escalating to destroy & rebuild only on second
+	// Ctrl+C or if execution fails to stop within InterruptGrace).
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
 	defer stop()
 
@@ -499,6 +500,7 @@ func (a *App) runAgent(args []string) int {
 		SystemExtra:   systemExtra,
 		MaxSteps:      maxSteps,
 		MaxToolCalls:  maxToolCalls,
+		ToolTimeout:   common.Timeout,
 		ModelConfig:   modelCfg,
 		Effective:     eff,
 		ModeOptions:   modeOpts,
@@ -511,7 +513,7 @@ func (a *App) runScript(args []string) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(a.stderr())
 
-	common := DefaultCommonFlags()
+	common := DefaultCommonFlagsForMode(ModeRun)
 	var presetsFlag presetListFlag
 	registerCommonFlags(fs, &common, &presetsFlag)
 
@@ -588,14 +590,14 @@ func (a *App) runScript(args []string) int {
 	debugRec := a.openDebugRecorder(ModeRun, common, eff.WorkDir)
 	defer debugRec.Close()
 
-	return a.defaultRunScript(ctx, scriptPath, *inputsRaw, common.JSONOutput, modeOpts, debugRec)
+	return a.defaultRunScript(ctx, scriptPath, *inputsRaw, common.JSONOutput, common.Timeout, modeOpts, debugRec)
 }
 
 func (a *App) runREPL(args []string) int {
 	fs := flag.NewFlagSet("repl", flag.ContinueOnError)
 	fs.SetOutput(a.stderr())
 
-	common := DefaultCommonFlags()
+	common := DefaultCommonFlagsForMode(ModeREPL)
 	var presetsFlag presetListFlag
 	registerCommonFlags(fs, &common, &presetsFlag)
 	fs.BoolVar(&common.JSONOutput, "json", false, "output structured JSON execution result per turn")
@@ -618,8 +620,9 @@ func (a *App) runREPL(args []string) int {
 	}
 
 	// SIGTERM exits the REPL process cleanly; os.Interrupt (Ctrl+C) is routed
-	// separately so interrupting active JS destroys only the window and keeps
-	// the REPL alive with a fresh window.
+	// separately so first Ctrl+C soft-interrupts active JS while preserving the
+	// window and variables, and a second Ctrl+C (or grace expiry) destroys and
+	// recreates a fresh window.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
 	defer stop()
 
@@ -695,14 +698,14 @@ func (a *App) runREPL(args []string) int {
 	debugRec := a.openDebugRecorder(ModeREPL, common, eff.WorkDir)
 	defer debugRec.Close()
 
-	return a.defaultRunREPL(ctx, interruptCh, common.JSONOutput, modeOpts, debugRec)
+	return a.defaultRunREPL(ctx, interruptCh, common.JSONOutput, common.Timeout, modeOpts, debugRec)
 }
 
 func (a *App) runMCP(args []string) int {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
 	fs.SetOutput(a.stderr())
 
-	common := DefaultCommonFlags()
+	common := DefaultCommonFlagsForMode(ModeMCP)
 	common.MaxSessions = mcpserver.DefaultMaxSessions
 	var presetsFlag presetListFlag
 	registerCommonFlags(fs, &common, &presetsFlag)
@@ -771,6 +774,7 @@ func (a *App) runMCP(args []string) int {
 		HasLocalModules: strings.TrimSpace(common.ModulesDir) != "",
 		MaxSessions:     common.MaxSessions,
 		Timeout:         common.Timeout,
+		NoTimeout:       common.Timeout == 0,
 		MaxResultBytes:  common.MaxResultBytes,
 		MaxLogBytes:     common.MaxLogBytes,
 		DebugRecorder:   debugRec,
@@ -888,7 +892,6 @@ func buildModeOptions(common CommonFlags, reg *mode.StaticRegistry) mode.Options
 		modReg = reg
 	}
 	return mode.Options{
-		DefaultTimeout:        common.Timeout,
 		Modules:               modReg,
 		MaxResultBytes:        common.MaxResultBytes,
 		MaxLogBytes:           common.MaxLogBytes,
@@ -907,9 +910,7 @@ func (a *App) writeEffectiveConfig(eff EffectiveConfig) int {
 }
 
 func runSmoke(stdout io.Writer) error {
-	sess, err := mode.New(mode.Options{
-		DefaultTimeout: 5 * time.Second,
-	})
+	sess, err := mode.New(mode.Options{})
 	if err != nil {
 		return fmt.Errorf("create session: %w", err)
 	}
@@ -924,15 +925,17 @@ func runSmoke(stdout io.Writer) error {
 	}
 
 	r1, err := sess.Submit(ctx, mode.Request{
-		Code:   "const failures = inputs.rows.filter(row => !row.ok)\nfailures.length",
-		Inputs: inputs,
+		Code:    "const failures = inputs.rows.filter(row => !row.ok)\nfailures.length",
+		Inputs:  inputs,
+		Timeout: 5 * time.Second,
 	})
 	if err != nil {
 		return fmt.Errorf("turn 1: %w", err)
 	}
 
 	r2, err := sess.Submit(ctx, mode.Request{
-		Code: "failures.map(row => row.name)",
+		Code:    "failures.map(row => row.name)",
+		Timeout: 5 * time.Second,
 	})
 	if err != nil {
 		return fmt.Errorf("turn 2: %w", err)

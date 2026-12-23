@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	wrapperHeader = "(async function(inputs,__doro_def,__doro_var,__doro_no_result){\n"
+	wrapperHeader = "(async function(inputs,__doro_def,__doro_var,__doro_no_result,__doro_await){\n"
 	wrapperFooter = "\n})"
 )
 
@@ -60,10 +60,10 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 		}
 	}
 	// file.Idx is 1-based; verify both opening '{' of wrapperHeader and closing '}' of "\n})"
-	// plus the 4 wrapper parameters so unbalanced braces cannot escape the wrapper.
+	// plus the 5 wrapper parameters so unbalanced braces cannot escape the wrapper.
 	fnLit, ok := exprStmt.Expression.(*ast.FunctionLiteral)
 	if !ok || !fnLit.Async || fnLit.Body == nil ||
-		fnLit.ParameterList == nil || len(fnLit.ParameterList.List) != 4 ||
+		fnLit.ParameterList == nil || len(fnLit.ParameterList.List) != 5 ||
 		int(fnLit.Body.LeftBrace) != len(wrapperHeader)-1 ||
 		int(fnLit.Body.RightBrace) != len(wrapped)-1 {
 		return nil, &EvalError{
@@ -145,6 +145,8 @@ func rewriteTopLevel(fnLit *ast.FunctionLiteral) {
 		stmt := body[i]
 		// Handle bare top-level return (and bare returns inside top-level control-flow blocks).
 		rewriteBareReturns(stmt)
+		// Guard top-level await expressions so an interrupted turn cannot resume later as a zombie.
+		rewriteStmtAwaits(stmt)
 
 		switch s := stmt.(type) {
 		case *ast.FunctionDeclaration:
@@ -410,6 +412,284 @@ func rewriteBareReturns(stmt ast.Statement) {
 	case *ast.LabelledStatement:
 		rewriteBareReturns(s.Statement)
 	}
+}
+
+// rewriteStmtAwaits wraps every top-level `await expr` inside the async turn wrapper
+// (excluding nested functions/arrows/methods) into `await __doro_await(expr)` so that
+// if a turn is soft-interrupted, late settlement of an awaited Promise cannot resume
+// the dead turn's continuation in a subsequent turn.
+func rewriteStmtAwaits(stmt ast.Statement) {
+	if stmt == nil {
+		return
+	}
+	switch s := stmt.(type) {
+	case *ast.BlockStatement:
+		for _, child := range s.List {
+			rewriteStmtAwaits(child)
+		}
+	case *ast.ExpressionStatement:
+		s.Expression = rewriteExprAwaits(s.Expression)
+	case *ast.ReturnStatement:
+		s.Argument = rewriteExprAwaits(s.Argument)
+	case *ast.ThrowStatement:
+		s.Argument = rewriteExprAwaits(s.Argument)
+	case *ast.LexicalDeclaration:
+		for _, b := range s.List {
+			rewriteBindingAwaits(b)
+		}
+	case *ast.VariableStatement:
+		for _, b := range s.List {
+			rewriteBindingAwaits(b)
+		}
+	case *ast.ClassDeclaration:
+		if s.Class != nil {
+			rewriteClassAwaits(s.Class)
+		}
+	case *ast.IfStatement:
+		s.Test = rewriteExprAwaits(s.Test)
+		rewriteStmtAwaits(s.Consequent)
+		rewriteStmtAwaits(s.Alternate)
+	case *ast.ForStatement:
+		switch init := s.Initializer.(type) {
+		case *ast.ForLoopInitializerExpression:
+			init.Expression = rewriteExprAwaits(init.Expression)
+		case *ast.ForLoopInitializerVarDeclList:
+			for _, b := range init.List {
+				rewriteBindingAwaits(b)
+			}
+		case *ast.ForLoopInitializerLexicalDecl:
+			for _, b := range init.LexicalDeclaration.List {
+				rewriteBindingAwaits(b)
+			}
+		}
+		s.Test = rewriteExprAwaits(s.Test)
+		s.Update = rewriteExprAwaits(s.Update)
+		rewriteStmtAwaits(s.Body)
+	case *ast.ForInStatement:
+		if into, ok := s.Into.(*ast.ForIntoExpression); ok {
+			into.Expression = rewriteExprAwaits(into.Expression)
+		} else if into, ok := s.Into.(*ast.ForIntoVar); ok && into.Binding != nil {
+			rewriteBindingAwaits(into.Binding)
+		}
+		s.Source = rewriteExprAwaits(s.Source)
+		rewriteStmtAwaits(s.Body)
+	case *ast.ForOfStatement:
+		if into, ok := s.Into.(*ast.ForIntoExpression); ok {
+			into.Expression = rewriteExprAwaits(into.Expression)
+		} else if into, ok := s.Into.(*ast.ForIntoVar); ok && into.Binding != nil {
+			rewriteBindingAwaits(into.Binding)
+		}
+		s.Source = rewriteExprAwaits(s.Source)
+		if s.Await && s.Source != nil {
+			pos := s.Source.Idx0()
+			s.Source = &ast.CallExpression{
+				Callee: &ast.DotExpression{
+					Left:       &ast.Identifier{Name: "__doro_await", Idx: pos},
+					Identifier: ast.Identifier{Name: "iter", Idx: pos},
+				},
+				LeftParenthesis:  pos,
+				ArgumentList:     []ast.Expression{s.Source},
+				RightParenthesis: s.Source.Idx1(),
+			}
+		}
+		rewriteStmtAwaits(s.Body)
+	case *ast.WhileStatement:
+		s.Test = rewriteExprAwaits(s.Test)
+		rewriteStmtAwaits(s.Body)
+	case *ast.DoWhileStatement:
+		rewriteStmtAwaits(s.Body)
+		s.Test = rewriteExprAwaits(s.Test)
+	case *ast.SwitchStatement:
+		s.Discriminant = rewriteExprAwaits(s.Discriminant)
+		for _, c := range s.Body {
+			c.Test = rewriteExprAwaits(c.Test)
+			for _, child := range c.Consequent {
+				rewriteStmtAwaits(child)
+			}
+		}
+	case *ast.TryStatement:
+		if s.Body != nil {
+			rewriteStmtAwaits(s.Body)
+		}
+		if s.Catch != nil {
+			if s.Catch.Parameter != nil {
+				rewritePatternAwaits(s.Catch.Parameter)
+			}
+			if s.Catch.Body != nil {
+				rewriteStmtAwaits(s.Catch.Body)
+			}
+		}
+		if s.Finally != nil {
+			rewriteStmtAwaits(s.Finally)
+		}
+	case *ast.WithStatement:
+		s.Object = rewriteExprAwaits(s.Object)
+		rewriteStmtAwaits(s.Body)
+	case *ast.LabelledStatement:
+		rewriteStmtAwaits(s.Statement)
+	}
+}
+
+func rewriteBindingAwaits(b *ast.Binding) {
+	if b == nil {
+		return
+	}
+	if b.Target != nil {
+		rewritePatternAwaits(b.Target)
+	}
+	b.Initializer = rewriteExprAwaits(b.Initializer)
+}
+
+func rewritePatternAwaits(target ast.Expression) {
+	if target == nil {
+		return
+	}
+	switch t := target.(type) {
+	case *ast.Binding:
+		rewriteBindingAwaits(t)
+	case *ast.AssignExpression:
+		rewritePatternAwaits(t.Left)
+		t.Right = rewriteExprAwaits(t.Right)
+	case *ast.ArrayPattern:
+		for i, el := range t.Elements {
+			t.Elements[i] = rewriteExprAwaits(el)
+		}
+		if t.Rest != nil {
+			rewritePatternAwaits(t.Rest)
+		}
+	case *ast.ObjectPattern:
+		for _, prop := range t.Properties {
+			switch p := prop.(type) {
+			case *ast.PropertyKeyed:
+				p.Key = rewriteExprAwaits(p.Key)
+				p.Value = rewriteExprAwaits(p.Value)
+			case *ast.PropertyShort:
+				p.Initializer = rewriteExprAwaits(p.Initializer)
+			case *ast.SpreadElement:
+				p.Expression = rewriteExprAwaits(p.Expression)
+			}
+		}
+		if t.Rest != nil {
+			rewritePatternAwaits(t.Rest)
+		}
+	case *ast.SpreadElement:
+		t.Expression = rewriteExprAwaits(t.Expression)
+	}
+}
+
+func rewriteClassAwaits(cls *ast.ClassLiteral) {
+	if cls == nil {
+		return
+	}
+	cls.SuperClass = rewriteExprAwaits(cls.SuperClass)
+	for _, el := range cls.Body {
+		switch m := el.(type) {
+		case *ast.FieldDefinition:
+			if m.Computed {
+				m.Key = rewriteExprAwaits(m.Key)
+			}
+		case *ast.MethodDefinition:
+			if m.Computed {
+				m.Key = rewriteExprAwaits(m.Key)
+			}
+		}
+	}
+}
+
+func rewriteExprAwaits(expr ast.Expression) ast.Expression {
+	if expr == nil {
+		return nil
+	}
+	switch e := expr.(type) {
+	case *ast.FunctionLiteral, *ast.ArrowFunctionLiteral:
+		return e
+	case *ast.ClassLiteral:
+		rewriteClassAwaits(e)
+		return e
+	case *ast.AwaitExpression:
+		e.Argument = rewriteExprAwaits(e.Argument)
+		pos := e.Await
+		if e.Argument != nil {
+			pos = e.Argument.Idx0()
+		}
+		e.Argument = &ast.CallExpression{
+			Callee:           &ast.Identifier{Name: "__doro_await", Idx: pos},
+			LeftParenthesis:  pos,
+			ArgumentList:     []ast.Expression{e.Argument},
+			RightParenthesis: e.Argument.Idx1(),
+		}
+		return e
+	case *ast.AssignExpression:
+		e.Left = rewriteExprAwaits(e.Left)
+		e.Right = rewriteExprAwaits(e.Right)
+	case *ast.BinaryExpression:
+		e.Left = rewriteExprAwaits(e.Left)
+		e.Right = rewriteExprAwaits(e.Right)
+	case *ast.UnaryExpression:
+		e.Operand = rewriteExprAwaits(e.Operand)
+	case *ast.ConditionalExpression:
+		e.Test = rewriteExprAwaits(e.Test)
+		e.Consequent = rewriteExprAwaits(e.Consequent)
+		e.Alternate = rewriteExprAwaits(e.Alternate)
+	case *ast.CallExpression:
+		e.Callee = rewriteExprAwaits(e.Callee)
+		for i, arg := range e.ArgumentList {
+			e.ArgumentList[i] = rewriteExprAwaits(arg)
+		}
+	case *ast.NewExpression:
+		e.Callee = rewriteExprAwaits(e.Callee)
+		for i, arg := range e.ArgumentList {
+			e.ArgumentList[i] = rewriteExprAwaits(arg)
+		}
+	case *ast.SequenceExpression:
+		for i, item := range e.Sequence {
+			e.Sequence[i] = rewriteExprAwaits(item)
+		}
+	case *ast.ArrayLiteral:
+		for i, item := range e.Value {
+			e.Value[i] = rewriteExprAwaits(item)
+		}
+	case *ast.ObjectLiteral:
+		for _, prop := range e.Value {
+			switch p := prop.(type) {
+			case *ast.PropertyKeyed:
+				p.Key = rewriteExprAwaits(p.Key)
+				p.Value = rewriteExprAwaits(p.Value)
+			case *ast.PropertyShort:
+				p.Initializer = rewriteExprAwaits(p.Initializer)
+			case *ast.SpreadElement:
+				p.Expression = rewriteExprAwaits(p.Expression)
+			}
+		}
+	case *ast.TemplateLiteral:
+		e.Tag = rewriteExprAwaits(e.Tag)
+		for i, item := range e.Expressions {
+			e.Expressions[i] = rewriteExprAwaits(item)
+		}
+	case *ast.DotExpression:
+		e.Left = rewriteExprAwaits(e.Left)
+	case *ast.BracketExpression:
+		e.Left = rewriteExprAwaits(e.Left)
+		e.Member = rewriteExprAwaits(e.Member)
+	case *ast.Optional:
+		e.Expression = rewriteExprAwaits(e.Expression)
+	case *ast.OptionalChain:
+		e.Expression = rewriteExprAwaits(e.Expression)
+	case *ast.SpreadElement:
+		e.Expression = rewriteExprAwaits(e.Expression)
+	case *ast.ArrayPattern:
+		for i, el := range e.Elements {
+			e.Elements[i] = rewriteExprAwaits(el)
+		}
+		if e.Rest != nil {
+			rewritePatternAwaits(e.Rest)
+		}
+	case *ast.ObjectPattern:
+		rewritePatternAwaits(e)
+	case *ast.Binding:
+		rewriteBindingAwaits(e)
+	}
+	return expr
 }
 
 // rewriteNestedVars converts var declarations inside top-level control flow blocks

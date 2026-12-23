@@ -94,6 +94,7 @@ type ToolCallResultEvent struct {
 	LogsTruncated  bool            `json:"logs_truncated,omitempty"`
 	LogsDropped    int             `json:"logs_dropped,omitempty"`
 	Error          *ToolError      `json:"error,omitempty"`
+	StatePartial   bool            `json:"state_partial,omitempty"`
 	SessionClosed  bool            `json:"session_closed,omitempty"`
 	SessionRebuilt bool            `json:"session_rebuilt,omitempty"`
 	Notice         string          `json:"notice,omitempty"`

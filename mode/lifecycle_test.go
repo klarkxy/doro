@@ -6,20 +6,26 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/klarkxy/doro/mode"
 )
 
 func TestMode_LifecycleDefaultsRunAndZeroGojaBoundary(t *testing.T) {
-	if mode.DefaultTimeout != 30*time.Second {
-		t.Fatalf("DefaultTimeout = %v, want 30s", mode.DefaultTimeout)
-	}
 	if mode.DefaultMaxResultBytes != 64*1024 {
 		t.Fatalf("DefaultMaxResultBytes = %d, want 65536", mode.DefaultMaxResultBytes)
 	}
-	if mode.DefaultMaxCallStackSize != 256 {
-		t.Fatalf("DefaultMaxCallStackSize = %d, want 256", mode.DefaultMaxCallStackSize)
+	if mode.DefaultMaxCallStackSize != 1024 {
+		t.Fatalf("DefaultMaxCallStackSize = %d, want 1024", mode.DefaultMaxCallStackSize)
+	}
+	if mode.DefaultMaxInputDepth != 128 {
+		t.Fatalf("DefaultMaxInputDepth = %d, want 128", mode.DefaultMaxInputDepth)
+	}
+	if mode.DefaultMaxInputBytes != 32<<20 {
+		t.Fatalf("DefaultMaxInputBytes = %d, want 32 MiB", mode.DefaultMaxInputBytes)
+	}
+	if mode.DefaultMaxModuleDepth != 64 || mode.DefaultMaxModules != 512 || mode.DefaultMaxTotalBytes != 32<<20 {
+		t.Fatalf("unexpected module defaults: depth=%d modules=%d bytes=%d",
+			mode.DefaultMaxModuleDepth, mode.DefaultMaxModules, mode.DefaultMaxTotalBytes)
 	}
 	if mode.DefaultMaxLogBytes != 16*1024 {
 		t.Fatalf("DefaultMaxLogBytes = %d, want 16384", mode.DefaultMaxLogBytes)

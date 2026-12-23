@@ -2,12 +2,15 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/klarkxy/doro/internal/preset"
 )
 
 func TestLoadMCPConfigFile_ValidMultiWorkDirPoolAndArchive(t *testing.T) {
@@ -124,15 +127,21 @@ func TestLoadMCPConfigFile_RejectsUnknownFieldsConflictsAndRedactsSecrets(t *tes
 	}
 
 	// 6. Secret tokens in invalid mcp_servers spec MUST be redacted in error messages!
-	pSecret := writeCfg("secret-err.json", `{"mcp_servers":["bad name=https://alice:top_secret_pw@mcp.example.com/sse?token=ghp_super_secret_token"]}`)
+	pSecret := writeCfg("secret-err.json", `{"mcp_servers":["bad_spec_without_equals https://sk_user_secret:top_secret_pw@mcp.example.com/sse?api_key=ghp_super_secret_token --api-key sk_flag_secret Authorization: Bearer sk_bearer_secret"]}`)
 	_, err := LoadMCPConfigFile(pSecret)
 	if err == nil {
-		t.Fatalf("expected validation error for invalid mcp_servers name")
+		t.Fatalf("expected validation error for malformed mcp_servers spec")
 	}
-	for _, leaked := range []string{"top_secret_pw", "ghp_super_secret_token"} {
+	for _, leaked := range []string{"sk_user_secret", "top_secret_pw", "ghp_super_secret_token", "sk_flag_secret", "sk_bearer_secret"} {
 		if strings.Contains(err.Error(), leaked) {
 			t.Fatalf("config error leaked secret %q: %v", leaked, err)
 		}
+	}
+
+	// 6b. JSON max_sessions <= 0 rejected (must use max_hot_vms: 0 for unlimited).
+	pZeroMaxSess := writeCfg("zero-max-sessions.json", `{"max_sessions":0}`)
+	if _, err := LoadMCPConfigFile(pZeroMaxSess); err == nil || !strings.Contains(err.Error(), "max_hot_vms") {
+		t.Fatalf("expected max_sessions <= 0 error pointing to max_hot_vms, got %v", err)
 	}
 
 	// 7. Conflicting CLI flags (--no-archive + --archive-dir, --max-hot-vms + --max-sessions).
@@ -143,5 +152,112 @@ func TestLoadMCPConfigFile_RejectsUnknownFieldsConflictsAndRedactsSecrets(t *tes
 	app, _, stderr = newTestApp(dir, emptyEnv)
 	if code := app.Run([]string{"mcp", "--max-hot-vms", "32", "--max-sessions", "16"}); code != 2 || !strings.Contains(stderr.String(), "conflicting") {
 		t.Fatalf("expected exit 2 conflict for --max-hot-vms + --max-sessions, got code=%d stderr=%q", code, stderr.String())
+	}
+}
+
+func TestLoadMCPConfigFile_RelativePathsAndWorkspaceTrustBoundary(t *testing.T) {
+	root := t.TempDir()
+	cfgDir := filepath.Join(root, "configs")
+	wsDir := filepath.Join(root, "workspace")
+	for _, d := range []string{cfgDir, wsDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Relative paths in config must resolve relative to config file directory, not process CWD.
+	cfgPath := filepath.Join(cfgDir, "doro.mcp.json")
+	cfgContent := `{
+		"workdir": "../workspace",
+		"modules_dir": "./mods",
+		"archive": { "dir": "./archives" }
+	}`
+	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	resolved, err := LoadMCPConfigFileForWorkDir(cfgPath, root)
+	if err != nil {
+		t.Fatalf("LoadMCPConfigFileForWorkDir: %v", err)
+	}
+	if len(resolved.WorkDirs) != 1 || resolved.WorkDirs[0] != wsDir {
+		t.Fatalf("relative workdir resolved to %v, want [%s]", resolved.WorkDirs, wsDir)
+	}
+	if resolved.ModulesDir != filepath.Join(cfgDir, "mods") {
+		t.Fatalf("relative modules_dir resolved to %q, want %q", resolved.ModulesDir, filepath.Join(cfgDir, "mods"))
+	}
+	if resolved.ArchiveDir != filepath.Join(cfgDir, "archives") {
+		t.Fatalf("relative archive.dir resolved to %q, want %q", resolved.ArchiveDir, filepath.Join(cfgDir, "archives"))
+	}
+
+	// Workspace .doro.json passed to --config must NOT allow allowed_paths, workdirs, or confine_workdir.
+	wsCfg := filepath.Join(wsDir, ".doro.json")
+	if err := os.WriteFile(wsCfg, []byte(`{"guardrails":{"allowed_paths":[".env"]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadMCPConfigFileForWorkDir(wsCfg, wsDir); !errors.Is(err, ErrWorkspaceAllowlistNotAllowed) {
+		t.Fatalf("expected ErrWorkspaceAllowlistNotAllowed for workspace .doro.json, got %v", err)
+	}
+
+	if err := os.WriteFile(wsCfg, []byte(`{"confine_workdir":false}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadMCPConfigFileForWorkDir(wsCfg, wsDir); !errors.Is(err, ErrWorkspaceConfinementNotAllowed) {
+		t.Fatalf("expected ErrWorkspaceConfinementNotAllowed for workspace .doro.json confine_workdir, got %v", err)
+	}
+}
+
+func TestApplyMCPConfigFile_NoArchiveFalsePreservesConfigArchiveDir(t *testing.T) {
+	cfg := ResolvedMCPConfig{
+		ArchiveDir: "/custom/archives",
+	}
+	common := DefaultCommonFlagsForMode(ModeMCP)
+	pool := DefaultMCPPoolFlags()
+	pool.NoArchive = false
+	pool.NoArchiveSet = true
+	visited := map[string]bool{"no-archive": true}
+
+	applyMCPConfigFile(cfg, &common, &pool, visited)
+	if pool.NoArchive {
+		t.Fatalf("expected NoArchive=false")
+	}
+	if pool.ArchiveDir != "/custom/archives" {
+		t.Fatalf("explicit --no-archive=false wiped config archive.dir: got %q, want /custom/archives", pool.ArchiveDir)
+	}
+}
+
+func TestMCPProtectedPathsBlockArchiveAndConfigRead(t *testing.T) {
+	ws := t.TempDir()
+	archDir := filepath.Join(ws, "cold-archives")
+	if err := os.MkdirAll(archDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	archFile := filepath.Join(archDir, "sess.json")
+	if err := os.WriteFile(archFile, []byte(`{"secret":"state"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgFile := filepath.Join(ws, "doro.mcp.json")
+	if err := os.WriteFile(cfgFile, []byte(`{"mcp_servers":["x=https://tok@example.com"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var protected []string
+	protected = append(protected, protectedPathVariants(archDir)...)
+	protected = append(protected, protectedPathVariants(cfgFile)...)
+
+	guard, err := preset.NewPathGuard([]string{ws}, true, preset.PathGuardConfig{
+		ProtectedPaths: protected,
+	})
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+	for _, target := range []string{archFile, cfgFile} {
+		abs, disp, rErr := guard.ResolvePath(target, false)
+		if rErr != nil {
+			t.Fatalf("ResolvePath(%q): %v", target, rErr)
+		}
+		if err := guard.CheckOperation(preset.PathOpRead, target, abs, disp); !errors.Is(err, preset.ErrPathGuardDenied) {
+			t.Fatalf("expected PathGuard to deny reading protected path %q, got %v", target, err)
+		}
 	}
 }

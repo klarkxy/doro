@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -71,6 +72,12 @@ type Config struct {
 	// Modules optionally supplies a pre-built controlled module registry (e.g. in tests).
 	// When non-nil, it takes precedence over ModulesDir.
 	Modules mode.ModuleRegistry
+
+	// ModuleFactory optionally constructs a per-VM ModuleRegistry (and optional per-VM
+	// cleanup callback) from VMSpec so session-specific Env overrides can be materialized
+	// into presets while keeping shared bridges (e.g. downstream MCP servers) intact.
+	// When nil, the static Modules / ModulesDir registry is used directly.
+	ModuleFactory func(ctx context.Context, spec host.VMSpec) (mode.ModuleRegistry, func() error, error)
 
 	// HasLocalModules indicates that a caller-supplied Modules registry already
 	// includes a local directory loader (such as --modules-dir wired by the CLI).
@@ -198,49 +205,14 @@ type Server struct {
 	defaultTimeout time.Duration
 	namespace      string
 	hostMgr        *host.Manager
+	archiveStore   host.ArchiveStore
 	debugRec       *debuglog.Recorder
 	mcpServer      *mcp.Server
 
 	mu              sync.Mutex
+	inFlightKeys    map[host.SessionKey]struct{}
 	destroyedReason map[host.SessionKey]string
 	closed          bool
-}
-
-// overlayModuleRegistry wraps an optional base ModuleRegistry and exposes a per-session
-// native module (such as "session") without mutating the shared base registry.
-type overlayModuleRegistry struct {
-	base    mode.ModuleRegistry
-	name    string
-	exports map[string]any
-}
-
-func (r *overlayModuleRegistry) LookupNative(name string) (*mode.NativeModule, bool) {
-	if name == r.name {
-		return &mode.NativeModule{Name: r.name, Exports: r.exports}, true
-	}
-	if r.base != nil {
-		return r.base.LookupNative(name)
-	}
-	return nil, false
-}
-
-func (r *overlayModuleRegistry) LoadSource(virtualPath string) ([]byte, error) {
-	if r.base != nil {
-		return r.base.LoadSource(virtualPath)
-	}
-	return nil, mode.ErrModuleNotFound
-}
-
-func (r *overlayModuleRegistry) ListNative() []string {
-	var out []string
-	if r.base != nil {
-		out = append(out, r.base.ListNative()...)
-	}
-	if !slices.Contains(out, r.name) {
-		out = append(out, r.name)
-	}
-	slices.Sort(out)
-	return out
 }
 
 // New validates cfg, mounts any configured --modules-dir, initializes host.Manager,
@@ -336,6 +308,11 @@ func New(cfg Config) (*Server, error) {
 		hasLocalModules = true
 	}
 
+	var virtualModules []string
+	if hasLocalModules && strings.TrimSpace(cfg.ModulesDir) != "" {
+		virtualModules = ScanDirModuleNames(cfg.ModulesDir)
+	}
+
 	ns := strings.TrimSpace(cfg.Namespace)
 	if ns == "" && len(cfg.WorkDirs) > 0 {
 		ns = host.NamespaceForWorkspaces(cfg.WorkDirs...)
@@ -343,7 +320,15 @@ func New(cfg Config) (*Server, error) {
 
 	defaultCWD := ""
 	if len(cfg.WorkDirs) > 0 {
-		defaultCWD = cfg.WorkDirs[0]
+		if raw := strings.TrimSpace(cfg.WorkDirs[0]); raw != "" {
+			if abs, err := filepath.Abs(raw); err == nil {
+				raw = abs
+			}
+			if resolved, err := filepath.EvalSymlinks(raw); err == nil {
+				raw = resolved
+			}
+			defaultCWD = filepath.Clean(raw)
+		}
 	}
 
 	store := cfg.ArchiveStore
@@ -387,17 +372,24 @@ func New(cfg Config) (*Server, error) {
 				return nil, err
 			}
 		}
-		opts := baseModeOpts
-		// Mount per-session `session` control bindings inside named sessions only
-		// (ephemeral runs do not enter the named registry or archive store).
-		if !spec.Ephemeral && hostMgr != nil {
-			opts.Modules = &overlayModuleRegistry{
-				base:    baseModeOpts.Modules,
-				name:    "session",
-				exports: host.SessionModuleExports(hostMgr, spec.Key),
+		baseReg := baseModeOpts.Modules
+		var cleanup func() error
+		if cfg.ModuleFactory != nil {
+			perVMReg, perVMCleanup, err := cfg.ModuleFactory(ctx, spec)
+			if err != nil {
+				return nil, err
 			}
+			baseReg = perVMReg
+			cleanup = perVMCleanup
 		}
-		return mode.New(opts)
+		return newMCPSessionVM(ctx, mcpVMBuildConfig{
+			ModeOpts:       baseModeOpts,
+			BaseRegistry:   baseReg,
+			Cleanup:        cleanup,
+			HostMgr:        hostMgr,
+			Spec:           spec,
+			VirtualModules: virtualModules,
+		})
 	}
 
 	var err error
@@ -427,11 +419,13 @@ func New(cfg Config) (*Server, error) {
 		defaultTimeout:  timeout,
 		namespace:       ns,
 		hostMgr:         hostMgr,
+		archiveStore:    store,
 		debugRec:        cfg.DebugRecorder,
+		inFlightKeys:    make(map[host.SessionKey]struct{}),
 		destroyedReason: make(map[host.SessionKey]string),
 	}
 
-	toolDesc, serverInstructions := describeMCPCapabilities(reg, hasLocalModules, cfg.Presets, cfg.MCPServerNames)
+	toolDesc, serverInstructions := describeMCPCapabilities(reg, hasLocalModules, virtualModules, cfg.Presets, cfg.MCPServerNames)
 
 	s.mcpServer = mcp.NewServer(&mcp.Implementation{
 		Name:    "doro",
@@ -454,14 +448,14 @@ func New(cfg Config) (*Server, error) {
 	return s, nil
 }
 
-func describeMCPCapabilities(reg mode.ModuleRegistry, hasModulesDir bool, presets, mcpServerNames []string) (toolDesc, serverInstructions string) {
+func describeMCPCapabilities(reg mode.ModuleRegistry, hasModulesDir bool, virtualModules, presets, mcpServerNames []string) (toolDesc, serverInstructions string) {
 	var native []string
 	if reg != nil {
 		native = reg.ListNative()
 	}
 
 	var mountParts []string
-	if len(presets) > 0 {
+	if len(presets) > 0 && len(native) > 0 {
 		sorted := slices.Clone(presets)
 		slices.Sort(sorted)
 		mountParts = append(mountParts, fmt.Sprintf("presets (%s)", strings.Join(sorted, ", ")))
@@ -469,16 +463,43 @@ func describeMCPCapabilities(reg mode.ModuleRegistry, hasModulesDir bool, preset
 	if len(native) > 0 {
 		mountParts = append(mountParts, fmt.Sprintf("mounted modules (%s)", strings.Join(native, ", ")))
 	}
-	if len(mcpServerNames) > 0 {
-		sorted := slices.Clone(mcpServerNames)
-		slices.Sort(sorted)
-		mountParts = append(mountParts, fmt.Sprintf("downstream MCP servers (%s)", strings.Join(sorted, ", ")))
+	if reg != nil {
+		var verifiedMCP []string
+		for _, name := range mcpServerNames {
+			n := strings.TrimSpace(name)
+			if n == "" {
+				continue
+			}
+			if _, ok := reg.LookupNative("mcp/" + n); ok && !slices.Contains(verifiedMCP, n) {
+				verifiedMCP = append(verifiedMCP, n)
+			}
+		}
+		for _, modName := range native {
+			if srvName, ok := strings.CutPrefix(modName, "mcp/"); ok && srvName != "" && !slices.Contains(verifiedMCP, srvName) {
+				verifiedMCP = append(verifiedMCP, srvName)
+			}
+		}
+		if len(verifiedMCP) > 0 {
+			slices.Sort(verifiedMCP)
+			mountParts = append(mountParts, fmt.Sprintf("downstream MCP servers (%s)", strings.Join(verifiedMCP, ", ")))
+		}
 	}
 	if hasModulesDir {
-		mountParts = append(mountParts, "local virtual modules")
+		if len(virtualModules) > 0 {
+			const maxList = 8
+			shown := virtualModules
+			suffix := ""
+			if len(shown) > maxList {
+				shown = shown[:maxList]
+				suffix = fmt.Sprintf(", +%d more", len(virtualModules)-maxList)
+			}
+			mountParts = append(mountParts, fmt.Sprintf("local virtual modules (%s%s)", strings.Join(shown, ", "), suffix))
+		} else {
+			mountParts = append(mountParts, "local virtual modules")
+		}
 	}
 
-	sessionGuide := `Omit session for a one-shot run, pass a session name to keep state across calls, or pass session: "new" to allocate a unique collision-free session name (recommended for parallel subagents). ` +
+	sessionGuide := `Omit session for a one-shot run, pass a session name or session_id to keep state across calls, or pass session: "new" to allocate a unique collision-free session name (recommended for parallel subagents). ` +
 		`Named sessions expose session.archive(), session.restore(), session.reset(), session.close(), session.history(), and session.status(); ` +
 		`doro mcp does not spawn subagents (orchestration stays with the host harness).`
 
@@ -642,8 +663,9 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 		return buildToolResult(out, err != nil)
 	}
 
-	// Named session (supports `session: "new"` for collision-free swarm allocation).
-	key, _, keyErr := s.hostMgr.ResolveSessionKey(s.namespace, rawSession)
+	// Named session (supports `session: "new"` for collision-free swarm allocation,
+	// explicit session names, and resuming existing logical sessions by session_id).
+	key, keyErr := s.resolveSessionInput(ctx, rawSession)
 	if keyErr != nil {
 		out := buildHostErrorOutput(rawSession, keyErr)
 		if debuglog.Enabled && s.debugRec != nil {
@@ -652,7 +674,19 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 		return buildToolResult(out, true)
 	}
 
-	priorDestroyed := s.consumeDestroyedReason(key)
+	// Non-blocking per-key serialization ensures concurrent calls to the same logical
+	// session return status: "busy" immediately and never race with hard-destroy
+	// cleanup or destroyedReason delivery.
+	if !s.tryAcquireKey(key) {
+		out := buildHostErrorOutput(key.Name, host.ErrSessionBusy)
+		if debuglog.Enabled && s.debugRec != nil {
+			s.recordRunCode(start, in, out, true)
+		}
+		return buildToolResult(out, true)
+	}
+	defer s.releaseKey(key)
+
+	priorDestroyed := s.peekDestroyedReason(key)
 
 	subRes, err := s.hostMgr.Submit(ctx, key, req, host.SubmitOptions{
 		WakePolicy:  host.WakeTwoBeat,
@@ -660,6 +694,7 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 	})
 
 	// Host-level error before JS ran (e.g. ErrPoolBusy, ErrSessionBusy, ErrHostClosed).
+	// Preserve any pending destroyedReason so the caller still receives the rebuilt notice on retry.
 	if err != nil && !subRes.CodeExecuted {
 		out := buildHostErrorOutput(key.Name, err)
 		if debuglog.Enabled && s.debugRec != nil {
@@ -670,6 +705,7 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 
 	// Two-beat wake-up interception (Beat 1): code did NOT execute; fresh VM is ready under same SessionID.
 	if subRes.WokeFromArchive && !subRes.CodeExecuted && subRes.Result.Status == host.StatusSessionArchived {
+		s.clearDestroyedReason(key)
 		out := RunCodeOutput{
 			Session:        key.Name,
 			SessionID:      subRes.SessionID,
@@ -688,6 +724,7 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 	notice := subRes.Notice
 	rebuilt := subRes.WokeFromArchive
 	if priorDestroyed != "" {
+		s.clearDestroyedReason(key)
 		rebuilt = true
 		rebuiltNotice := fmt.Sprintf("Previous session %q %s; a fresh session was created and all previous variables were lost.", key.Name, priorDestroyed)
 		if notice == "" {
@@ -698,7 +735,8 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 	}
 
 	// If a hard timeout/interrupt destroyed the physical VM (not an explicit session.close()),
-	// close the logical session so the next turn starts a fresh SessionID with a clear rebuilt notice.
+	// close the logical session while holding this key's exclusive in-flight lock so no
+	// concurrent caller can wake a fresh VM underneath CloseSession.
 	if subRes.Result.SessionClosed && subRes.State != host.StateClosed {
 		reason := "was destroyed"
 		switch subRes.Result.Status {
@@ -719,10 +757,72 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 	if subRes.State == host.StateClosed {
 		out.SessionClosed = true
 	}
+	if err != nil && out.Error == nil {
+		errOut := buildHostErrorOutput(key.Name, err)
+		out.Status = errOut.Status
+		out.Error = errOut.Error
+	}
 	if debuglog.Enabled && s.debugRec != nil {
 		s.recordRunCode(start, in, out, err != nil)
 	}
 	return buildToolResult(out, err != nil)
+}
+
+func (s *Server) resolveSessionInput(ctx context.Context, rawSession string) (host.SessionKey, error) {
+	if strings.EqualFold(rawSession, host.SessionNameNew) {
+		key, _, err := s.hostMgr.ResolveSessionKey(s.namespace, rawSession)
+		return key, err
+	}
+	// If an active or archived session already exists with this exact Name, use it.
+	directKey := host.SessionKey{Namespace: s.namespace, Name: rawSession}.Normalize()
+	if _, ok := s.hostMgr.Get(directKey); ok {
+		return directKey, nil
+	}
+	// Otherwise check whether rawSession matches an existing logical SessionID in memory.
+	for _, snap := range s.hostMgr.List() {
+		if snap.Key.Namespace == s.namespace && snap.SessionID == rawSession {
+			return snap.Key, nil
+		}
+	}
+	// Also check cold archives on disk so callers resuming by session_id after restart succeed.
+	if lister, ok := s.archiveStore.(interface {
+		List(ctx context.Context, namespace string) ([]host.PersistedSession, error)
+	}); ok {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if archived, err := lister.List(ctx, s.namespace); err == nil {
+			for _, ps := range archived {
+				if ps.SessionID == rawSession {
+					return ps.Key.Normalize(), nil
+				}
+			}
+		}
+	}
+	key, _, err := s.hostMgr.ResolveSessionKey(s.namespace, rawSession)
+	return key, err
+}
+
+func (s *Server) tryAcquireKey(key host.SessionKey) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	if s.inFlightKeys == nil {
+		s.inFlightKeys = make(map[host.SessionKey]struct{})
+	}
+	if _, busy := s.inFlightKeys[key]; busy {
+		return false
+	}
+	s.inFlightKeys[key] = struct{}{}
+	return true
+}
+
+func (s *Server) releaseKey(key host.SessionKey) {
+	s.mu.Lock()
+	delete(s.inFlightKeys, key)
+	s.mu.Unlock()
 }
 
 func appendTruncationHint(notice string, res mode.Result, named bool) string {
@@ -731,7 +831,7 @@ func appendTruncationHint(notice string, res mode.Result, named bool) string {
 	}
 	var hint string
 	if named {
-		hint = "Output was truncated to fit the MCP response budget; the full value remains accessible in window variables (or _n) for slicing."
+		hint = "Output was truncated to fit the MCP response budget; assign large results to a named-session variable and slice or summarize them in a follow-up turn."
 	} else {
 		hint = "Output was truncated to fit the MCP response budget; use a named session to retain and slice large values across turns."
 	}
@@ -752,6 +852,10 @@ func buildHostErrorOutput(sessionName string, err error) RunCodeOutput {
 		status = string(mode.StatusClosed)
 	case errors.Is(err, host.ErrInvalidSessionName):
 		status = string(mode.StatusInvalidInput)
+	case errors.Is(err, context.DeadlineExceeded):
+		status = string(mode.StatusTimeout)
+	case errors.Is(err, context.Canceled):
+		status = string(mode.StatusInterrupted)
 	}
 	return RunCodeOutput{
 		Session: sessionName,
@@ -778,17 +882,21 @@ func (s *Server) recordDestroyedReason(key host.SessionKey, reason string) {
 	s.destroyedReason[key] = reason
 }
 
-func (s *Server) consumeDestroyedReason(key host.SessionKey) string {
+func (s *Server) peekDestroyedReason(key host.SessionKey) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.destroyedReason == nil {
 		return ""
 	}
-	reason := s.destroyedReason[key]
-	if reason != "" {
+	return s.destroyedReason[key]
+}
+
+func (s *Server) clearDestroyedReason(key host.SessionKey) {
+	s.mu.Lock()
+	if s.destroyedReason != nil {
 		delete(s.destroyedReason, key)
 	}
-	return reason
+	s.mu.Unlock()
 }
 
 func (s *Server) recordRunCode(start time.Time, in RunCodeInput, out RunCodeOutput, isError bool) {

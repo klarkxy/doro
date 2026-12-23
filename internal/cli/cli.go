@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/signal"
 	"strings"
@@ -747,7 +748,7 @@ func (a *App) runMCP(args []string) int {
 	registerCommonFlags(fs, &common, &presetsFlag)
 	fs.StringVar(&pool.ConfigPath, "config", "", "optional JSON config file for doro mcp (presets, workdirs, guardrails, hot VM pool, archive, budgets)")
 	fs.IntVar(&pool.MaxHotVMs, "max-hot-vms", mcpserver.DefaultMaxHotVMs, "maximum number of simultaneously live Hot VMs (0 = unlimited)")
-	fs.IntVar(&common.MaxSessions, "max-sessions", mcpserver.DefaultMaxHotVMs, "deprecated alias for --max-hot-vms (0 = unlimited)")
+	fs.IntVar(&common.MaxSessions, "max-sessions", mcpserver.DefaultMaxHotVMs, "deprecated alias for --max-hot-vms (must be > 0; use --max-hot-vms 0 for unlimited)")
 	fs.DurationVar(&pool.IdleTTL, "idle-ttl", mcpserver.DefaultIdleTTL, "idle duration after last foreground submit before demoting a Hot VM to Archived (0 = disabled)")
 	fs.StringVar(&pool.ArchiveDir, "archive-dir", "", "directory for cold session archives (default ~/.doro/sessions)")
 	fs.BoolVar(&pool.NoArchive, "no-archive", false, "disable disk persistence for cold session archives")
@@ -808,7 +809,7 @@ func (a *App) runMCP(args []string) int {
 
 	// Load explicit `doro mcp --config <path>` (never touches model config / DORO_CONFIG).
 	if strings.TrimSpace(pool.ConfigPath) != "" {
-		mcpCfg, err := LoadMCPConfigFile(pool.ConfigPath)
+		mcpCfg, err := LoadMCPConfigFileForWorkDir(pool.ConfigPath, common.PrimaryWorkDir(a.workDir()))
 		if err != nil {
 			fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
 			return 2
@@ -868,9 +869,31 @@ func (a *App) runMCP(args []string) int {
 		return 2
 	}
 
+	archiveDir := strings.TrimSpace(pool.ArchiveDir)
+	defaultArchiveDir, _ := host.DefaultArchiveDir()
+	if !pool.NoArchive && archiveDir == "" {
+		archiveDir = defaultArchiveDir
+	}
+
+	// Protect cold session archive directories (both configured and default ~/.doro/sessions)
+	// and any explicit --config file from being read or modified by mounted presets.
+	var protectedInternal []string
+	if archiveDir != "" {
+		protectedInternal = append(protectedInternal, protectedPathVariants(archiveDir)...)
+	}
+	if defaultArchiveDir != "" {
+		protectedInternal = append(protectedInternal, protectedPathVariants(defaultArchiveDir)...)
+	}
+	if strings.TrimSpace(pool.ConfigPath) != "" {
+		protectedInternal = append(protectedInternal, protectedPathVariants(pool.ConfigPath)...)
+	}
+	if len(protectedInternal) > 0 {
+		common.Guardrails.ProtectedPaths = appendUniqueStrings(common.Guardrails.ProtectedPaths, protectedInternal...)
+	}
+
 	buildRes, err := a.buildModules(ctx, common)
 	if err != nil {
-		fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
+		fmt.Fprintf(a.stderr(), "mcp: %s\n", redactSecretErrorText(err.Error()))
 		return 1
 	}
 	defer buildRes.Close()
@@ -886,16 +909,55 @@ func (a *App) runMCP(args []string) int {
 		mcpNames = append(mcpNames, spec.Name)
 	}
 
-	archiveDir := strings.TrimSpace(pool.ArchiveDir)
-	if !pool.NoArchive && archiveDir == "" {
-		if defDir, err := host.DefaultArchiveDir(); err == nil {
-			archiveDir = defDir
-		}
-	}
-
 	workDirs := common.EffectiveWorkDirs(a.workDir())
 	debugRec := a.openDebugRecorder(ModeMCP, common, common.PrimaryWorkDir(a.workDir()))
 	defer debugRec.Close()
+
+	var moduleFactory func(ctx context.Context, spec host.VMSpec) (mode.ModuleRegistry, func() error, error)
+	if len(common.Presets) > 0 {
+		moduleFactory = func(vmCtx context.Context, spec host.VMSpec) (mode.ModuleRegistry, func() error, error) {
+			if len(spec.Env) == 0 {
+				return modulesReg, nil, nil
+			}
+			applyOpts := a.applyOptionsForFlags(common, nil)
+			envCopy := maps.Clone(spec.Env)
+			baseChildEnv := applyOpts.ChildEnv
+			applyOpts.ChildEnv = func(base []string) []string {
+				merged := mergeEnvOverrides(base, envCopy)
+				if baseChildEnv != nil {
+					return baseChildEnv(merged)
+				}
+				return ChildEnv(merged)
+			}
+			var loader mode.SourceLoader
+			if strings.TrimSpace(common.ModulesDir) != "" {
+				var lErr error
+				loader, lErr = mcpserver.NewDirSourceLoader(common.ModulesDir)
+				if lErr != nil {
+					return nil, nil, lErr
+				}
+			}
+			perVMRes, bErr := a.presetRegistry().Build(vmCtx, common.Presets, applyOpts, loader)
+			if bErr != nil {
+				return nil, nil, bErr
+			}
+			if modulesReg != nil {
+				reg := perVMRes.EnsureRegistry(loader)
+				for _, name := range modulesReg.ListNative() {
+					if _, exists := reg.LookupNative(name); exists {
+						continue
+					}
+					if mod, ok := modulesReg.LookupNative(name); ok && mod != nil {
+						if rErr := reg.RegisterNative(name, mod.Exports); rErr != nil {
+							_ = perVMRes.Close()
+							return nil, nil, rErr
+						}
+					}
+				}
+			}
+			return perVMRes.Registry, perVMRes.Close, nil
+		}
+	}
 
 	srv, err := mcpserver.New(mcpserver.Config{
 		Version:             a.version(),
@@ -904,6 +966,7 @@ func (a *App) runMCP(args []string) int {
 		MCPServerNames:      mcpNames,
 		ModulesDir:          common.ModulesDir,
 		Modules:             modulesReg,
+		ModuleFactory:       moduleFactory,
 		HasLocalModules:     strings.TrimSpace(common.ModulesDir) != "",
 		WorkDirs:            workDirs,
 		Namespace:           pool.Namespace,

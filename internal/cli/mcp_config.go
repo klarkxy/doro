@@ -106,10 +106,24 @@ type ResolvedMCPConfig struct {
 // `doro mcp --config <path>` JSON file. Errors always pinpoint the offending field path
 // and redact embedded URL/header credentials or secrets.
 func LoadMCPConfigFile(path string) (ResolvedMCPConfig, error) {
+	return LoadMCPConfigFileForWorkDir(path, "")
+}
+
+// LoadMCPConfigFileForWorkDir loads and validates an MCP config file while enforcing
+// workspace `.doro.json` privilege boundaries when path resolves inside workDir.
+// Relative paths in the file (`workdir`, `workdirs`, `modules_dir`, `archive.dir`)
+// are resolved relative to the config file's directory.
+func LoadMCPConfigFileForWorkDir(path, workDir string) (ResolvedMCPConfig, error) {
 	cleanPath := strings.TrimSpace(path)
 	if cleanPath == "" {
 		return ResolvedMCPConfig{}, errors.New("mcp config: --config path must not be empty")
 	}
+
+	absPath := cleanPath
+	if abs, err := filepath.Abs(cleanPath); err == nil {
+		absPath = abs
+	}
+	cfgDir := filepath.Dir(absPath)
 
 	raw, err := os.ReadFile(cleanPath)
 	if err != nil {
@@ -127,8 +141,19 @@ func LoadMCPConfigFile(path string) (ResolvedMCPConfig, error) {
 		return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: unexpected trailing JSON data", cleanPath)
 	}
 
+	// Enforce workspace .doro.json trust boundary so an untrusted repository config
+	// passed via --config cannot weaken path guardrails or confinement.
+	if isWorkspaceConfigPath(absPath, workDir) {
+		if file.Guardrails != nil && len(file.Guardrails.AllowedPaths) > 0 {
+			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: %w", cleanPath, ErrWorkspaceAllowlistNotAllowed)
+		}
+		if strings.TrimSpace(file.WorkDir) != "" || len(file.WorkDirs) > 0 || file.ConfineWorkDir != nil {
+			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: %w", cleanPath, ErrWorkspaceConfinementNotAllowed)
+		}
+	}
+
 	res := ResolvedMCPConfig{
-		Path:      cleanPath,
+		Path:      absPath,
 		Namespace: strings.TrimSpace(file.Namespace),
 	}
 
@@ -150,16 +175,16 @@ func LoadMCPConfigFile(path string) (ResolvedMCPConfig, error) {
 		return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: conflicting fields \"workdir\" and \"workdirs\": set only one", cleanPath)
 	}
 	if wd := strings.TrimSpace(file.WorkDir); wd != "" {
-		res.WorkDirs = []string{expandHomePath(wd)}
+		res.WorkDirs = []string{resolveConfigPath(wd, cfgDir)}
 	}
 	for i, rawDir := range file.WorkDirs {
 		d := strings.TrimSpace(rawDir)
 		if d == "" {
 			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: field %q must not be empty", cleanPath, fmt.Sprintf("workdirs[%d]", i))
 		}
-		expanded := expandHomePath(d)
-		if !slices.Contains(res.WorkDirs, expanded) {
-			res.WorkDirs = append(res.WorkDirs, expanded)
+		resolved := resolveConfigPath(d, cfgDir)
+		if !slices.Contains(res.WorkDirs, resolved) {
+			res.WorkDirs = append(res.WorkDirs, resolved)
 		}
 	}
 
@@ -175,7 +200,7 @@ func LoadMCPConfigFile(path string) (ResolvedMCPConfig, error) {
 	}
 
 	if md := strings.TrimSpace(file.ModulesDir); md != "" {
-		res.ModulesDir = expandHomePath(md)
+		res.ModulesDir = resolveConfigPath(md, cfgDir)
 	}
 
 	// mcp_servers (redact any embedded credentials in validation errors!)
@@ -219,8 +244,8 @@ func LoadMCPConfigFile(path string) (ResolvedMCPConfig, error) {
 	if file.MaxHotVMs != nil && *file.MaxHotVMs < 0 {
 		return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: field \"max_hot_vms\" must be >= 0 (got %d)", cleanPath, *file.MaxHotVMs)
 	}
-	if file.MaxSessions != nil && *file.MaxSessions < 0 {
-		return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: field \"max_sessions\" must be >= 0 (got %d)", cleanPath, *file.MaxSessions)
+	if file.MaxSessions != nil && *file.MaxSessions <= 0 {
+		return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: field \"max_sessions\" must be > 0 (got %d; use \"max_hot_vms\": 0 for unlimited)", cleanPath, *file.MaxSessions)
 	}
 	if file.MaxHotVMs != nil && file.MaxSessions != nil && *file.MaxHotVMs != *file.MaxSessions {
 		return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: conflicting fields \"max_hot_vms\" (%d) and \"max_sessions\" (%d)", cleanPath, *file.MaxHotVMs, *file.MaxSessions)
@@ -246,7 +271,7 @@ func LoadMCPConfigFile(path string) (ResolvedMCPConfig, error) {
 	if file.Archive != nil {
 		archDir := strings.TrimSpace(file.Archive.Dir)
 		if archDir != "" {
-			archDir = expandHomePath(archDir)
+			archDir = resolveConfigPath(archDir, cfgDir)
 		}
 		if file.Archive.Disabled != nil && *file.Archive.Disabled && archDir != "" {
 			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: conflicting fields \"archive.disabled\" (true) and \"archive.dir\"", cleanPath)
@@ -283,16 +308,89 @@ func parseNonNegDuration(raw string) (time.Duration, error) {
 	return d, nil
 }
 
+func resolveConfigPath(raw, cfgDir string) string {
+	expanded := expandHomePath(raw)
+	if !filepath.IsAbs(expanded) && cfgDir != "" {
+		expanded = filepath.Join(cfgDir, expanded)
+	}
+	return filepath.Clean(expanded)
+}
+
 func expandHomePath(p string) string {
 	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
 			if p == "~" {
 				return home
 			}
-			return filepath.Join(home, p[2:])
+			return filepath.Join(home, filepath.FromSlash(strings.ReplaceAll(p[2:], `\`, `/`)))
 		}
 	}
 	return p
+}
+
+// protectedPathVariants returns canonical absolute and symlink-resolved variants of p
+// so sensitive files/directories (like cold session archives and --config files) cannot
+// be read or modified by presets through alternate path spellings or symlinks.
+func protectedPathVariants(p string) []string {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return nil
+	}
+	expanded := expandHomePath(trimmed)
+	var out []string
+	add := func(cand string) {
+		cand = filepath.Clean(cand)
+		if cand == "" || slices.Contains(out, cand) {
+			return
+		}
+		out = append(out, cand)
+	}
+	if abs, err := filepath.Abs(expanded); err == nil {
+		add(abs)
+		if eval, err := filepath.EvalSymlinks(abs); err == nil {
+			add(eval)
+		}
+	} else {
+		add(expanded)
+	}
+	return out
+}
+
+// mergeEnvOverrides overlays overrides onto base (replacing matching keys) before
+// ChildEnv re-enforces recursion-guard markers.
+func mergeEnvOverrides(base []string, overrides map[string]string) []string {
+	if len(overrides) == 0 {
+		return slices.Clone(base)
+	}
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		k, _, ok := strings.Cut(entry, "=")
+		if ok {
+			replaced := false
+			for ovKey := range overrides {
+				if strings.EqualFold(k, ovKey) {
+					replaced = true
+					break
+				}
+			}
+			if replaced {
+				continue
+			}
+		}
+		out = append(out, entry)
+	}
+	keys := make([]string, 0, len(overrides))
+	for k := range overrides {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		if strings.TrimSpace(k) == "" {
+			continue
+		}
+		out = append(out, k+"="+overrides[k])
+	}
+	return out
 }
 
 func cleanStringList(in []string) []string {
@@ -306,14 +404,18 @@ func cleanStringList(in []string) []string {
 }
 
 var (
-	secretQueryRe  = regexp.MustCompile(`(?i)([?&](?:token|api_key|apikey|key|secret|password|auth|access_token)=)([^&\s"']+)`)
-	secretBearerRe = regexp.MustCompile(`(?i)(bearer\s+)([^\s"']+)`)
-	secretKeyValRe = regexp.MustCompile(`(?i)\b([a-z0-9_]*(?:api_key|secret|token|password|passwd|credential)[a-z0-9_]*\s*[:=]\s*)([^\s,"'}\]]+)`)
-	urlInErrRe     = regexp.MustCompile(`https?://[^\s"']+`)
+	secretQueryRe   = regexp.MustCompile(`(?i)([?&](?:token|api[-_]?key|apikey|key|secret|password|passwd|auth|access[-_]?token)=)([^&\s"']+)`)
+	secretAuthHdrRe = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*(?:(?:bearer|basic|token|digest|api[-_]?key)\s+)?)([^\s,"'}\]]+)`)
+	secretAPIHdrRe  = regexp.MustCompile(`(?i)((?:x-api-key|api-key|x-auth-token)\s*[:=]\s*)([^\s,"'}\]]+)`)
+	secretSchemeRe  = regexp.MustCompile(`(?i)\b((?:bearer|basic)\s+)([^\s,"'}\]]+)`)
+	secretFlagRe    = regexp.MustCompile(`(?i)(--?(?:api[-_]?key|apikey|token|secret|password|passwd|auth[-_]?token|access[-_]?token)(?:=|\s+))([^\s,"'}\]]+)`)
+	secretKeyValRe  = regexp.MustCompile(`(?i)\b([a-z0-9_-]*(?:api[-_]?key|apikey|secret|token|password|passwd|credential)[a-z0-9_-]*\s*[:=]\s*)([^\s,"'}\]]+)`)
+	urlInErrRe      = regexp.MustCompile(`https?://[^\s"']+`)
 )
 
-// redactSecretErrorText strips embedded URL userinfo/query tokens, bearer tokens,
-// and key=secret pairs before returning configuration errors to stderr.
+// redactSecretErrorText strips embedded URL userinfo/query tokens, Authorization/API headers,
+// bearer/basic tokens, secret CLI flags, and key=secret pairs before returning configuration
+// errors to stderr.
 func redactSecretErrorText(msg string) string {
 	redacted := urlInErrRe.ReplaceAllStringFunc(msg, func(raw string) string {
 		u, err := url.Parse(raw)
@@ -321,12 +423,12 @@ func redactSecretErrorText(msg string) string {
 			return "[REDACTED_URL]"
 		}
 		if u.User != nil {
-			u.User = url.UserPassword(u.User.Username(), "***")
+			u.User = url.User("***")
 		}
 		if u.RawQuery != "" {
 			q := u.Query()
 			for k := range q {
-				if host.IsSecretEnvKey(k) || strings.EqualFold(k, "key") {
+				if host.IsSecretEnvKey(k) || strings.EqualFold(k, "key") || strings.EqualFold(k, "api-key") {
 					q.Set(k, "***")
 				}
 			}
@@ -335,7 +437,10 @@ func redactSecretErrorText(msg string) string {
 		return u.String()
 	})
 	redacted = secretQueryRe.ReplaceAllString(redacted, "${1}***")
-	redacted = secretBearerRe.ReplaceAllString(redacted, "${1}***")
+	redacted = secretAuthHdrRe.ReplaceAllString(redacted, "${1}***")
+	redacted = secretAPIHdrRe.ReplaceAllString(redacted, "${1}***")
+	redacted = secretSchemeRe.ReplaceAllString(redacted, "${1}***")
+	redacted = secretFlagRe.ReplaceAllString(redacted, "${1}***")
 	redacted = secretKeyValRe.ReplaceAllString(redacted, "${1}***")
 	return redacted
 }
@@ -389,14 +494,13 @@ func applyMCPConfigFile(cfg ResolvedMCPConfig, common *CommonFlags, pool *MCPPoo
 		pool.IdleTTL = *cfg.IdleTTL
 		pool.IdleTTLSet = true
 	}
-	if !pool.NoArchiveSet && !pool.ArchiveDirSet {
-		if cfg.ArchiveDisabled != nil && *cfg.ArchiveDisabled {
-			pool.NoArchive = true
-			pool.NoArchiveSet = true
-		} else if cfg.ArchiveDir != "" {
-			pool.ArchiveDir = cfg.ArchiveDir
-			pool.ArchiveDirSet = true
-		}
+	if !pool.NoArchiveSet && !pool.ArchiveDirSet && cfg.ArchiveDisabled != nil && *cfg.ArchiveDisabled {
+		pool.NoArchive = true
+		pool.NoArchiveSet = true
+	}
+	if !pool.ArchiveDirSet && (!pool.NoArchiveSet || !pool.NoArchive) && cfg.ArchiveDir != "" {
+		pool.ArchiveDir = cfg.ArchiveDir
+		pool.ArchiveDirSet = true
 	}
 	if !pool.ArchiveRetentionSet && cfg.ArchiveRetention != nil {
 		pool.ArchiveRetention = *cfg.ArchiveRetention

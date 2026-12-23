@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -79,7 +80,14 @@ func tryJSONStringify(vm *goja.Runtime, v goja.Value) (string, bool) {
 		return "", false
 	}
 	res, err := stringify(jsonObj, v)
-	if err != nil || res == nil || goja.IsUndefined(res) {
+	if err != nil {
+		var intErr *goja.InterruptedError
+		if errors.As(err, &intErr) {
+			panic(intErr)
+		}
+		return "", false
+	}
+	if res == nil || goja.IsUndefined(res) {
 		return "", false
 	}
 	return safeValueString(res), true

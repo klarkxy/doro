@@ -1115,3 +1115,348 @@ func TestBuiltins_MargoRound1SecurityAndEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestBuiltins_MargoRound2Fixes(t *testing.T) {
+	t.Run("ExitInsidePromiseThenGetterAndConsoleLogDoesNotCrashOrContinue", func(t *testing.T) {
+		sess, err := session.New(session.Options{})
+		if err != nil {
+			t.Fatalf("session.New: %v", err)
+		}
+		defer sess.Close()
+
+		// 1. Promise.prototype.then getter calling exit(7) inside bare loop job must not crash.
+		res, err := sess.Submit(context.Background(), session.Request{
+			Code: `
+				Object.defineProperty(Promise.prototype, "then", {
+					configurable: true,
+					get() { exit(7); return undefined; }
+				});
+				1
+			`,
+		})
+		if err != nil {
+			t.Fatalf("Submit with exit inside Promise.prototype.then getter failed: %v", err)
+		}
+		if !res.ExitRequested || res.ExitCode != 7 {
+			t.Fatalf("expected ExitRequested=true ExitCode=7, got %+v", res)
+		}
+
+		// 2. console.log toJSON/getter calling exit(9) must stop subsequent JS and finally.
+		sess2, err := session.New(session.Options{})
+		if err != nil {
+			t.Fatalf("session.New 2: %v", err)
+		}
+		defer sess2.Close()
+
+		res2, err := sess2.Submit(context.Background(), session.Request{
+			Code: `
+				let afterLog = false;
+				let finallyRan = false;
+				try {
+					console.log({ toJSON() { exit(9); return "ok"; } });
+					afterLog = true;
+				} finally {
+					finallyRan = true;
+				}
+			`,
+		})
+		if err != nil {
+			t.Fatalf("Submit with exit inside console.log toJSON failed: %v", err)
+		}
+		if !res2.ExitRequested || res2.ExitCode != 9 {
+			t.Fatalf("expected ExitRequested=true ExitCode=9, got %+v", res2)
+		}
+		chk, err := sess2.Submit(context.Background(), session.Request{Code: `[afterLog, finallyRan]`})
+		if err != nil || !reflect.DeepEqual(chk.Value, []any{false, false}) {
+			t.Fatalf("code after console.log exit still ran: (%+v, %v)", chk, err)
+		}
+	})
+
+	t.Run("BackgroundTimerSyncHostFuncCallingInspectOrRestoreDoesNotDeadlock", func(t *testing.T) {
+		var sess *session.Session
+		inspectErrCh := make(chan error, 1)
+		restoreErrCh := make(chan error, 1)
+
+		reg := modules.NewStaticRegistry(nil)
+		_ = reg.RegisterNative("bg", map[string]any{
+			"check": session.NewSyncFunc("bg.check", func(context.Context, []any) (any, error) {
+				_, iErr := sess.InspectBindings(session.SnapshotOptions{})
+				inspectErrCh <- iErr
+				rErr := sess.RestoreBinding("fromBg", []byte(`1`), false)
+				restoreErrCh <- rErr
+				return "done", nil
+			}),
+		})
+
+		var err error
+		sess, err = session.New(session.Options{Modules: reg})
+		if err != nil {
+			t.Fatalf("session.New: %v", err)
+		}
+		defer sess.Close()
+
+		// Schedule a background timer that fires AFTER the foreground turn finishes (len(floor) == 0).
+		if _, err := sess.Submit(context.Background(), session.Request{
+			Code: `const bg = require("bg"); setTimeout(() => { bg.check(); }, 15); "scheduled"`,
+		}); err != nil {
+			t.Fatalf("schedule bg timer: %v", err)
+		}
+
+		select {
+		case iErr := <-inspectErrCh:
+			if !errors.Is(iErr, session.ErrBusy) {
+				t.Fatalf("InspectBindings from bg timer sync HostFunc = %v, want ErrBusy", iErr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("deadlock: InspectBindings from bg timer sync HostFunc never returned")
+		}
+		select {
+		case rErr := <-restoreErrCh:
+			if !errors.Is(rErr, session.ErrBusy) {
+				t.Fatalf("RestoreBinding from bg timer sync HostFunc = %v, want ErrBusy", rErr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("deadlock: RestoreBinding from bg timer sync HostFunc never returned")
+		}
+
+		// Session must still be completely responsive afterward.
+		res, err := sess.Submit(context.Background(), session.Request{Code: `40 + 2`})
+		if err != nil || res.Value != int64(42) {
+			t.Fatalf("session unresponsive after bg timer check: (%+v, %v)", res, err)
+		}
+	})
+
+	t.Run("FunctionPrototypeCallAndArrayPrototypePushPollutionHardening", func(t *testing.T) {
+		sess, err := session.New(session.Options{})
+		if err != nil {
+			t.Fatalf("session.New: %v", err)
+		}
+		defer sess.Close()
+
+		if _, err := sess.Submit(context.Background(), session.Request{
+			Code: `
+				let callTrapHits = 0;
+				const keepObj = { a: 1, b: "ok" };
+				Array.prototype.push = function() { return 0; };
+				const d = Object.create(null);
+				d.configurable = true;
+				d.get = function() { callTrapHits++; throw new Error("call-trap"); };
+				Object.defineProperty(Function.prototype, "call", d);
+				help(keepObj);
+			`,
+		}); err != nil {
+			t.Fatalf("pollute Function.prototype.call and Array.prototype.push: %v", err)
+		}
+
+		snaps, err := sess.InspectBindings(session.SnapshotOptions{})
+		if err != nil {
+			t.Fatalf("InspectBindings failed under pollution: %v", err)
+		}
+		var found bool
+		for _, s := range snaps {
+			if s.Name == "keepObj" {
+				found = true
+				if !s.Restorable || !strings.Contains(string(s.ValueJSON), `"a":1`) {
+					t.Fatalf("keepObj snapshot corrupted: %+v", s)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("keepObj missing from snapshot (Array.prototype.push pollution leaked?): %+v", snaps)
+		}
+		chk, err := sess.Submit(context.Background(), session.Request{Code: `callTrapHits`})
+		if err != nil || chk.Value != int64(0) {
+			t.Fatalf("Function.prototype.call getter was triggered: (%+v, %v)", chk, err)
+		}
+	})
+
+	t.Run("SnapshotSurrogatesFloatsNonEnumerableLimitsAndReservedNames", func(t *testing.T) {
+		sess, err := session.New(session.Options{
+			InputLimits: session.InputLimits{
+				MaxBytes: 128,
+				MaxDepth: 3,
+			},
+		})
+		if err != nil {
+			t.Fatalf("session.New: %v", err)
+		}
+		defer sess.Close()
+
+		if _, err := sess.Submit(context.Background(), session.Request{
+			Code: `
+				const loneSurrogate = "\ud83d";
+				const validEmoji = "😀";
+				const tinyFloats = [1e-7, 1e-8, 1e-9, 1e-7, 1e-8];
+				const nonEnumObj = { a: 1 };
+				for (let i = 0; i < 40; i++) {
+					Object.defineProperty(nonEnumObj, "h" + i, { value: i, enumerable: false });
+				}
+				const tooDeep = { a: { b: { c: { d: 1 } } } };
+				const okDepth = { a: { b: { c: 1 } } };
+			`,
+		}); err != nil {
+			t.Fatalf("setup snapshot values: %v", err)
+		}
+
+		snaps, err := sess.InspectBindings(session.SnapshotOptions{
+			MaxVarBytes:   256, // deliberately larger than InputLimits.MaxBytes (128)
+			MaxTotalBytes: 4096,
+		})
+		if err != nil {
+			t.Fatalf("InspectBindings: %v", err)
+		}
+		byName := make(map[string]session.BindingSnapshot, len(snaps))
+		for _, s := range snaps {
+			byName[s.Name] = s
+		}
+
+		if byName["loneSurrogate"].Restorable || byName["loneSurrogate"].UnarchivedReason != "lone_surrogate" {
+			t.Fatalf("loneSurrogate must be marked non-restorable lone_surrogate (no silent U+FFFD corruption), got %+v", byName["loneSurrogate"])
+		}
+		if !byName["validEmoji"].Restorable {
+			t.Fatalf("validEmoji should be Restorable: %+v", byName["validEmoji"])
+		}
+		if !byName["tinyFloats"].Restorable {
+			t.Fatalf("tinyFloats should be Restorable: %+v", byName["tinyFloats"])
+		}
+		if !byName["nonEnumObj"].Restorable || string(byName["nonEnumObj"].ValueJSON) != `{"a":1}` {
+			t.Fatalf("nonEnumObj should be Restorable {\"a\":1}, got %+v", byName["nonEnumObj"])
+		}
+		if byName["tooDeep"].Restorable || byName["tooDeep"].UnarchivedReason != "max_depth_exceeded" {
+			t.Fatalf("tooDeep should be unarchived for max_depth_exceeded under InputLimits.MaxDepth=3, got %+v", byName["tooDeep"])
+		}
+		if !byName["okDepth"].Restorable {
+			t.Fatalf("okDepth should be Restorable under InputLimits.MaxDepth=3, got %+v", byName["okDepth"])
+		}
+
+		// Restore into fresh session with same InputLimits: every Restorable snapshot must restore cleanly!
+		sess2, err := session.New(session.Options{
+			InputLimits: session.InputLimits{
+				MaxBytes: 128,
+				MaxDepth: 3,
+			},
+		})
+		if err != nil {
+			t.Fatalf("session.New 2: %v", err)
+		}
+		defer sess2.Close()
+
+		for _, s := range snaps {
+			if !s.Restorable {
+				continue
+			}
+			if err := sess2.RestoreBinding(s.Name, s.ValueJSON, s.IsConst); err != nil {
+				t.Fatalf("RestoreBinding(%q) failed for Restorable snapshot: %v", s.Name, err)
+			}
+		}
+		chk, err := sess2.Submit(context.Background(), session.Request{
+			Code: `[validEmoji === "😀", nonEnumObj.a, okDepth.a.b.c]`,
+		})
+		if err != nil || !reflect.DeepEqual(chk.Value, []any{true, int64(1), int64(1)}) {
+			t.Fatalf("restored values mismatch: (%+v, %v)", chk, err)
+		}
+
+		// Oversized & overdeep payloads must match BOTH ErrInvalidInput AND specific sentinel!
+		bigErr := sess2.RestoreBinding("big", []byte(`"`+strings.Repeat("a", 200)+`"`), false)
+		if !errors.Is(bigErr, session.ErrInvalidInput) || !errors.Is(bigErr, session.ErrInputSizeExceeded) {
+			t.Fatalf("oversized RestoreBinding err = %v, want ErrInvalidInput + ErrInputSizeExceeded", bigErr)
+		}
+		deepErr := sess2.RestoreBinding("deep", []byte(`[[[[]]]]`), false)
+		if !errors.Is(deepErr, session.ErrInvalidInput) || !errors.Is(deepErr, session.ErrInputDepthExceeded) {
+			t.Fatalf("overdeep RestoreBinding err = %v, want ErrInvalidInput + ErrInputDepthExceeded", deepErr)
+		}
+
+		// Wrapper reserved names and system history names must be rejected.
+		for _, bad := range []string{"inputs", "arguments", "__doro_def", "await", "_error", "_1"} {
+			if err := sess2.RestoreBinding(bad, []byte(`1`), false); !errors.Is(err, session.ErrInvalidInput) {
+				t.Fatalf("RestoreBinding(%q) = %v, want ErrInvalidInput", bad, err)
+			}
+		}
+	})
+
+	t.Run("VirtualPackageLoadedHelpPostNewModuleESMAndThenErrorEdgeCases", func(t *testing.T) {
+		loader := &testPkgSourceLoader{
+			files: map[string]string{
+				"/node_modules/helpers/index.js": `exports.val = 123;`,
+			},
+			pkgs: []string{"helpers"},
+		}
+		reg2 := modules.NewStaticRegistry(loader)
+		sess, err := session.New(session.Options{Modules: reg2})
+		if err != nil {
+			t.Fatalf("session.New: %v", err)
+		}
+		defer sess.Close()
+
+		// Register a native module AFTER session.New and verify require.available() + help() see it.
+		if err := reg2.RegisterNativeWithDescription("late", "Added after New", map[string]any{
+			"ping": session.NewSyncFunc("late.ping", func(context.Context, []any) (any, error) { return "pong", nil }),
+		}); err != nil {
+			t.Fatalf("RegisterNativeWithDescription late: %v", err)
+		}
+
+		res, err := sess.Submit(context.Background(), session.Request{
+			Code: `
+				const h = require("helpers");
+				const l = require("late");
+				({ avail: require.available(), helpText: help(), hv: h.val, lp: l.ping() })
+			`,
+		})
+		if err != nil {
+			t.Fatalf("virtual package + late module test: %v", err)
+		}
+		m := res.Value.(map[string]any)
+		helpText := m["helpText"].(string)
+		if !strings.Contains(helpText, "- helpers (package) [loaded]") {
+			t.Fatalf("loaded virtual package missing [loaded] tag in help():\n%s", helpText)
+		}
+		if !strings.Contains(helpText, "- late (native) [loaded]: Added after New") {
+			t.Fatalf("post-New native module missing in help():\n%s", helpText)
+		}
+
+		// ASI-preceded ESM import must produce ESM hint; api.import(x) and regex must NOT.
+		resASI, err := sess.Submit(context.Background(), session.Request{Code: "const a = 1\nimport fs from 'fs'"})
+		if !errors.Is(err, session.ErrSyntax) || !strings.Contains(resASI.Error.Message, "ESM import/export") {
+			t.Fatalf("ASI-preceded ESM missing hint: %+v", resASI.Error)
+		}
+		resMember, err := sess.Submit(context.Background(), session.Request{Code: "api.import(x)\nconst = ;"})
+		if !errors.Is(err, session.ErrSyntax) || strings.Contains(resMember.Error.Message, "ESM import/export") {
+			t.Fatalf("member call api.import caused false ESM hint: %+v", resMember.Error)
+		}
+		resRegex, err := sess.Submit(context.Background(), session.Request{Code: "const r = /{import x/;\nconst = ;"})
+		if !errors.Is(err, session.ErrSyntax) || strings.Contains(resRegex.Error.Message, "ESM import/export") {
+			t.Fatalf("regex literal caused false ESM hint: %+v", resRegex.Error)
+		}
+
+		// Promise.then calling onFulfilled then throwing must NOT overwrite _error.
+		if _, err := sess.Submit(context.Background(), session.Request{Code: `_error = "keep-me"`}); err != nil {
+			t.Fatalf("seed _error: %v", err)
+		}
+		resThen, err := sess.Submit(context.Background(), session.Request{
+			Code: `({ then(resolve) { resolve(77); throw new Error("post-resolve-boom"); } })`,
+		})
+		if err != nil || resThen.Value != int64(77) {
+			t.Fatalf("then resolve+throw = (%+v, %v), want 77", resThen, err)
+		}
+		errChk, err := sess.Submit(context.Background(), session.Request{Code: `_error`})
+		if err != nil || errChk.Value != "keep-me" {
+			t.Fatalf("_error overwritten after committed success: (%+v, %v), want keep-me", errChk, err)
+		}
+	})
+}
+
+type testPkgSourceLoader struct {
+	files map[string]string
+	pkgs  []string
+}
+
+func (l *testPkgSourceLoader) Load(p string) ([]byte, error) {
+	if s, ok := l.files[p]; ok {
+		return []byte(s), nil
+	}
+	return nil, modules.ErrModuleNotFound
+}
+
+func (l *testPkgSourceLoader) ListPackages() []string {
+	return append([]string(nil), l.pkgs...)
+}

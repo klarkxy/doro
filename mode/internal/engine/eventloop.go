@@ -1,8 +1,11 @@
 package engine
 
 import (
+	"bytes"
 	"errors"
 	"math"
+	"runtime"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -115,9 +118,12 @@ type EventLoop struct {
 	activeInterrupts map[uint64]int64 // tok -> target scope (0 = global/unscoped)
 
 	// activeScope holds the ID of the currently active foreground turn (0 when idle).
+	// goroutineID and jobActive detect reentrant blocking calls made from the loop goroutine itself.
 	// inTimer, execScope, asyncStack, and selfInterruptedScope are accessed exclusively
 	// on the single loop goroutine.
 	activeScope          atomic.Int64
+	goroutineID          atomic.Uint64
+	jobActive            atomic.Bool
 	inTimer              bool
 	execScope            int64
 	asyncStack           []asyncScopeFrame
@@ -596,7 +602,64 @@ func (l *EventLoop) signal() {
 	}
 }
 
+func currentGoroutineID() uint64 {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	line := buf[:n]
+	const prefix = "goroutine "
+	if !bytes.HasPrefix(line, []byte(prefix)) {
+		return 0
+	}
+	rest := line[len(prefix):]
+	sp := bytes.IndexByte(rest, ' ')
+	if sp <= 0 {
+		return 0
+	}
+	id, err := strconv.ParseUint(string(rest[:sp]), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return id
+}
+
+// OnLoopGoroutine reports whether the caller is currently running on this
+// EventLoop's dedicated goroutine (e.g. inside a synchronous HostFunc, timer
+// callback, or console/rejection hook). Fast-paths with a single atomic load
+// whenever the loop is idle.
+func (l *EventLoop) OnLoopGoroutine() bool {
+	if l == nil || !l.jobActive.Load() {
+		return false
+	}
+	id := l.goroutineID.Load()
+	return id != 0 && currentGoroutineID() == id
+}
+
+func (l *EventLoop) runJobSafe(job func(*goja.Runtime)) {
+	l.jobActive.Store(true)
+	defer func() {
+		if rec := recover(); rec != nil {
+			// Never let an uncaught panic (such as *goja.InterruptedError triggered by
+			// exit() inside a bare loop job) escape EventLoop.run and crash the host process.
+			if _, isInt := rec.(*goja.InterruptedError); isInt {
+				l.mu.Lock()
+				if !l.closing && len(l.activeInterrupts) == 0 {
+					l.vm.ClearInterrupt()
+				}
+				l.mu.Unlock()
+			}
+		}
+		l.jobActive.Store(false)
+	}()
+
+	job(l.vm)
+
+	if l.onJobComplete != nil && !l.IsClosing() {
+		l.onJobComplete()
+	}
+}
+
 func (l *EventLoop) run() {
+	l.goroutineID.Store(currentGoroutineID())
 	defer close(l.doneCh)
 	for {
 		l.mu.Lock()
@@ -619,11 +682,7 @@ func (l *EventLoop) run() {
 		}
 		l.mu.Unlock()
 
-		job(l.vm)
-
-		if l.onJobComplete != nil && !l.IsClosing() {
-			l.onJobComplete()
-		}
+		l.runJobSafe(job)
 	}
 }
 

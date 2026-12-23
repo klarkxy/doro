@@ -317,23 +317,23 @@ func (r *Runtime) installBuiltins(vm *goja.Runtime) {
 
 // --- Trap-free, getter-free, prototype-pollution-proof property inspection helpers ---
 
-func (r *Runtime) safeOwnPropNames(vm *goja.Runtime, obj *goja.Object, limit int) ([]string, int, bool) {
+func (r *Runtime) safeOwnPropNamesWithSurrogates(vm *goja.Runtime, obj *goja.Object, limit int) ([]string, map[int]bool, int, bool) {
 	if obj == nil || isJSProxy(obj) || r.safeOwnNamesFn == nil {
-		return nil, 0, false
+		return nil, nil, 0, false
 	}
 	res, err := safeCallCallable(r.safeOwnNamesFn, goja.Undefined(), obj, vm.ToValue(limit))
 	if err != nil || res == nil || goja.IsUndefined(res) || goja.IsNull(res) {
-		return nil, 0, false
+		return nil, nil, 0, false
 	}
 	outObj, ok := res.(*goja.Object)
 	if !ok {
-		return nil, 0, false
+		return nil, nil, 0, false
 	}
 	// outObj has a null prototype (Object.create(null)), so Get() never touches Object.prototype.
 	totalVal := outObj.Get("total")
 	lenVal := outObj.Get("len")
 	if totalVal == nil || lenVal == nil {
-		return nil, 0, false
+		return nil, nil, 0, false
 	}
 	total := int(totalVal.ToInteger())
 	n := int(lenVal.ToInteger())
@@ -341,13 +341,26 @@ func (r *Runtime) safeOwnPropNames(vm *goja.Runtime, obj *goja.Object, limit int
 		n = 0
 	}
 	out := make([]string, 0, min(n, maxDirItems+1))
+	var loneIdx map[int]bool
 	for i := range n {
-		v := outObj.Get(strconv.Itoa(i))
+		idxKey := strconv.Itoa(i)
+		v := outObj.Get(idxKey)
 		if v != nil && goja.IsString(v) {
+			if lv := outObj.Get("lone_" + idxKey); lv != nil && lv.ToBoolean() {
+				if loneIdx == nil {
+					loneIdx = make(map[int]bool)
+				}
+				loneIdx[len(out)] = true
+			}
 			out = append(out, v.String())
 		}
 	}
-	return out, total, true
+	return out, loneIdx, total, true
+}
+
+func (r *Runtime) safeOwnPropNames(vm *goja.Runtime, obj *goja.Object, limit int) ([]string, int, bool) {
+	names, _, total, ok := r.safeOwnPropNamesWithSurrogates(vm, obj, limit)
+	return names, total, ok
 }
 
 type ownPropInfo struct {
@@ -443,20 +456,31 @@ type slotEntry struct {
 	value   goja.Value
 }
 
-func (r *Runtime) listSlotsOnLoop(vm *goja.Runtime) []slotEntry {
+func (r *Runtime) listSlotsOnLoop(vm *goja.Runtime) ([]slotEntry, error) {
 	if r.listSlotsFn == nil {
-		return nil
+		return nil, errors.New("slot enumeration helper unavailable")
 	}
 	val, err := safeCallCallable(r.listSlotsFn, goja.Undefined())
-	if err != nil || val == nil || goja.IsUndefined(val) || goja.IsNull(val) {
-		return nil
+	if err != nil {
+		return nil, err
+	}
+	if val == nil || goja.IsUndefined(val) || goja.IsNull(val) {
+		return nil, errors.New("slot enumeration returned empty result")
 	}
 	arrObj, ok := val.(*goja.Object)
 	if !ok {
-		return nil
+		return nil, errors.New("slot enumeration returned non-object")
 	}
-	n := int(arrObj.Get("length").ToInteger())
-	out := make([]slotEntry, 0, n)
+	// arrObj has null prototype (Object.create(null)) with own "len" and numeric keys.
+	lenVal := arrObj.Get("len")
+	if lenVal == nil || goja.IsUndefined(lenVal) {
+		return nil, errors.New("slot enumeration missing length")
+	}
+	n := int(lenVal.ToInteger())
+	if n < 0 {
+		n = 0
+	}
+	out := make([]slotEntry, 0, min(n, 256))
 	for i := range n {
 		item := arrObj.Get(strconv.Itoa(i))
 		itemObj, ok := item.(*goja.Object)
@@ -481,7 +505,7 @@ func (r *Runtime) listSlotsOnLoop(vm *goja.Runtime) []slotEntry {
 	slices.SortFunc(out, func(a, b slotEntry) int {
 		return strings.Compare(a.name, b.name)
 	})
-	return out
+	return out, nil
 }
 
 func (r *Runtime) listHistoryVarsOnLoop() []string {
@@ -496,8 +520,15 @@ func (r *Runtime) listHistoryVarsOnLoop() []string {
 	if !ok {
 		return nil
 	}
-	n := int(arrObj.Get("length").ToInteger())
-	out := make([]string, 0, n)
+	lenVal := arrObj.Get("len")
+	if lenVal == nil || goja.IsUndefined(lenVal) {
+		return nil
+	}
+	n := int(lenVal.ToInteger())
+	if n < 0 {
+		n = 0
+	}
+	out := make([]string, 0, min(n, 64))
 	for i := range n {
 		v := arrObj.Get(strconv.Itoa(i))
 		if v != nil && goja.IsString(v) {
@@ -517,8 +548,10 @@ func (r *Runtime) listWindowSymbols(vm *goja.Runtime) []string {
 	for _, h := range r.listHistoryVarsOnLoop() {
 		seen[h] = struct{}{}
 	}
-	for _, s := range r.listSlotsOnLoop(vm) {
-		seen[s.name] = struct{}{}
+	if slots, err := r.listSlotsOnLoop(vm); err == nil {
+		for _, s := range slots {
+			seen[s.name] = struct{}{}
+		}
 	}
 
 	out := make([]string, 0, len(seen))
@@ -563,17 +596,13 @@ func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 
 	// 1. Available modules
 	avail := r.modLoader.listAvailableInfos()
-	loadedSet := make(map[string]bool)
-	for _, id := range r.modLoader.listLoaded() {
-		loadedSet[id] = true
-	}
 	b.WriteString("\nModules (load with require(\"<name>\")):\n")
 	if len(avail) == 0 {
 		b.WriteString("  (none registered)\n")
 	} else {
 		for _, info := range avail {
 			status := ""
-			if loadedSet[info.Name] {
+			if r.modLoader.isAvailableLoaded(info) {
 				status = " [loaded]"
 			}
 			line := fmt.Sprintf("  - %s (%s)%s", info.Name, info.Kind, status)
@@ -615,8 +644,7 @@ func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 	b.WriteString("  - _, _error, _n: last result, last error, and turn n result history\n")
 
 	// 4. User top-level globals & history
-	slots := r.listSlotsOnLoop(vm)
-	if len(slots) > 0 {
+	if slots, err := r.listSlotsOnLoop(vm); err == nil && len(slots) > 0 {
 		b.WriteString("\nGlobals:\n")
 		limit := min(len(slots), maxHelpItems)
 		for i := range limit {
@@ -1143,6 +1171,9 @@ func (r *Runtime) InspectBindings(opts SnapshotOptions) ([]BindingSnapshot, erro
 	if r.closed.Load() || r.loop.IsClosing() {
 		return nil, ErrRuntimeClosed
 	}
+	if r.loop.OnLoopGoroutine() {
+		return nil, ErrLoopReentrant
+	}
 	norm := opts.normalize()
 
 	type snapRes struct {
@@ -1164,12 +1195,12 @@ func (r *Runtime) InspectBindings(opts SnapshotOptions) ([]BindingSnapshot, erro
 			done <- snapRes{err: ErrRuntimeClosed}
 			return
 		}
-		items := r.inspectBindingsOnLoop(vm, norm)
+		items, err := r.inspectBindingsOnLoop(vm, norm)
 		if r.closed.Load() || r.loop.IsClosing() {
 			done <- snapRes{err: ErrRuntimeClosed}
 			return
 		}
-		done <- snapRes{items: items}
+		done <- snapRes{items: items, err: err}
 	})
 	if !ok {
 		return nil, ErrRuntimeClosed
@@ -1187,21 +1218,24 @@ func (r *Runtime) InspectBindings(opts SnapshotOptions) ([]BindingSnapshot, erro
 	}
 }
 
-func (r *Runtime) inspectBindingsOnLoop(vm *goja.Runtime, opts SnapshotOptions) []BindingSnapshot {
-	slots := r.listSlotsOnLoop(vm)
+func (r *Runtime) inspectBindingsOnLoop(vm *goja.Runtime, opts SnapshotOptions) ([]BindingSnapshot, error) {
+	slots, err := r.listSlotsOnLoop(vm)
+	if err != nil {
+		return nil, fmt.Errorf("enumerate window slots: %w", err)
+	}
 	if len(slots) == 0 {
-		return nil
+		return nil, nil
 	}
 	out := make([]BindingSnapshot, 0, len(slots))
 	totalUsed := 0
 	for _, s := range slots {
 		if r.closed.Load() || r.loop.IsClosing() {
-			return nil
+			return nil, ErrRuntimeClosed
 		}
 		snap := r.snapshotSlotOnLoop(vm, s, opts, &totalUsed)
 		out = append(out, snap)
 	}
-	return out
+	return out, nil
 }
 
 func (r *Runtime) snapshotSlotOnLoop(vm *goja.Runtime, s slotEntry, opts SnapshotOptions, totalUsed *int) BindingSnapshot {
@@ -1211,8 +1245,22 @@ func (r *Runtime) snapshotSlotOnLoop(vm *goja.Runtime, s slotEntry, opts Snapsho
 		TypeSummary: r.safeTypeSummary(vm, s.value),
 	}
 
+	if !isValidJSIdentifier(s.name) {
+		base.UnarchivedReason = "reserved_identifier"
+		return base
+	}
+
 	remaining := opts.MaxTotalBytes - *totalUsed
 	varBudget := opts.MaxVarBytes
+	// Align snapshot restorability bounds with RestoreBinding's InputLimits so every
+	// Restorable: true snapshot is guaranteed to pass RestoreBinding validation.
+	if r.inputLimits.MaxBytes > 0 && r.inputLimits.MaxBytes < varBudget {
+		varBudget = r.inputLimits.MaxBytes
+	}
+	maxDepth := maxResultJSONDepth
+	if r.inputLimits.MaxDepth > 0 && r.inputLimits.MaxDepth < maxDepth {
+		maxDepth = r.inputLimits.MaxDepth
+	}
 	if remaining <= 0 {
 		base.UnarchivedReason = "total_size_exceeded"
 		return base
@@ -1224,6 +1272,7 @@ func (r *Runtime) snapshotSlotOnLoop(vm *goja.Runtime, s slotEntry, opts Snapsho
 		maxBytes: min(varBudget, remaining),
 		varCap:   varBudget,
 		totalCap: remaining,
+		maxDepth: maxDepth,
 		visiting: make(map[*goja.Object]struct{}),
 	}
 	goVal, reason := st.convert(s.value, 0)
@@ -1236,7 +1285,7 @@ func (r *Runtime) snapshotSlotOnLoop(vm *goja.Runtime, s slotEntry, opts Snapsho
 		base.UnarchivedReason = "json_marshal_error"
 		return base
 	}
-	if len(encoded) > opts.MaxVarBytes {
+	if len(encoded) > varBudget {
 		base.SizeBytes = len(encoded)
 		base.UnarchivedReason = "var_size_exceeded"
 		return base
@@ -1259,6 +1308,7 @@ type snapshotConvertState struct {
 	maxBytes  int
 	varCap    int
 	totalCap  int
+	maxDepth  int
 	usedBytes int
 	visiting  map[*goja.Object]struct{}
 }
@@ -1294,6 +1344,18 @@ func (s *snapshotConvertState) convert(v goja.Value, depth int) (any, string) {
 		return s.convertObject(obj, depth)
 	}
 	if goja.IsString(v) {
+		// Go/goja JSON.parse operates on valid UTF-8 and replaces unpaired UTF-16
+		// surrogates with U+FFFD; mark strings with lone surrogates unarchivable
+		// rather than silently corrupting them on restore.
+		if s.rt.hasLoneSurrogateFn != nil {
+			res, err := safeCallCallable(s.rt.hasLoneSurrogateFn, goja.Undefined(), v)
+			if err != nil {
+				return nil, "inspect_error"
+			}
+			if res != nil && res.ToBoolean() {
+				return nil, "lone_surrogate"
+			}
+		}
 		str := v.String()
 		if r := s.addBytes(len(str) + 2); r != "" {
 			return nil, r
@@ -1314,7 +1376,11 @@ func (s *snapshotConvertState) convert(v goja.Value, depth int) (any, string) {
 			if math.IsNaN(num) || math.IsInf(num, 0) {
 				return nil, "non_finite_number"
 			}
-			if r := s.addBytes(len(strconv.FormatFloat(num, 'g', -1, 64))); r != "" {
+			encodedNum, err := json.Marshal(num)
+			if err != nil {
+				return nil, "non_finite_number"
+			}
+			if r := s.addBytes(len(encodedNum)); r != "" {
 				return nil, r
 			}
 			return num, ""
@@ -1335,6 +1401,8 @@ func (s *snapshotConvertState) convert(v goja.Value, depth int) (any, string) {
 	return nil, "unsupported_type"
 }
 
+const maxInspectOwnKeys = 65536
+
 func (s *snapshotConvertState) convertObject(obj *goja.Object, depth int) (any, string) {
 	if isJSProxy(obj) {
 		return nil, "proxy"
@@ -1348,7 +1416,8 @@ func (s *snapshotConvertState) convertObject(obj *goja.Object, depth int) (any, 
 	if et := obj.ExportType(); et != nil && et.String() == "*goja.Promise" {
 		return nil, "promise"
 	}
-	if depth >= maxResultJSONDepth {
+	// Match validateJSONPayload's 1-based container depth (e.g. {} has depth 1).
+	if depth+1 > s.maxDepth {
 		return nil, "max_depth_exceeded"
 	}
 
@@ -1418,57 +1487,20 @@ func (s *snapshotConvertState) convertObject(obj *goja.Object, depth int) (any, 
 		s.visiting[obj] = struct{}{}
 		defer delete(s.visiting, obj)
 
-		// Each serialized key-value pair takes at least 4 bytes (`"":0`); bound key enumeration
-		// by remaining budget to avoid copying millions of keys for oversized objects.
-		remainingBudget := s.maxBytes - s.usedBytes
-		maxKeys := remainingBudget/4 + 2
-		if maxKeys < 2 {
-			maxKeys = 2
-		}
-		names, total, ok := s.rt.safeOwnPropNames(s.vm, obj, maxKeys)
+		// Bound own-key materialization by a hard inspection cap so objects with many
+		// non-enumerable keys still inspect accurately while huge adversarial objects
+		// cannot stall the EventLoop or cause unbounded allocations.
+		names, loneIdx, total, ok := s.rt.safeOwnPropNamesWithSurrogates(s.vm, obj, maxInspectOwnKeys)
 		if !ok {
 			return nil, "inspect_error"
-		}
-		// Note: non-enumerable properties are skipped, so only reject early if total vastly
-		// exceeds budget; otherwise iterate bounded names and reject if enumerable count overflows.
-		if total > len(names) {
-			// Check if even after skipping non-enumerable keys we still overflowed.
-			out := make(map[string]any, min(len(names), 64))
-			written := 0
-			for _, k := range names {
-				info := s.rt.safeOwnPropDesc(s.vm, obj, k)
-				if info.readErr != nil {
-					return nil, "inspect_error"
-				}
-				if !info.exists || !info.enumerable {
-					continue
-				}
-				if info.isAccessor {
-					return nil, "accessor_property"
-				}
-				sep := 1
-				if written > 0 {
-					sep++
-				}
-				if r := s.addBytes(len(k) + 2 + sep); r != "" {
-					return nil, r
-				}
-				val, reason := s.convert(info.value, depth+1)
-				if reason != "" {
-					return nil, reason
-				}
-				out[k] = val
-				written++
-			}
-			if s.usedBytes+4 > s.varCap {
-				return nil, "var_size_exceeded"
-			}
-			return nil, "total_size_exceeded"
 		}
 
 		out := make(map[string]any, min(len(names), 64))
 		written := 0
-		for _, k := range names {
+		for i, k := range names {
+			if loneIdx[i] {
+				return nil, "lone_surrogate"
+			}
 			info := s.rt.safeOwnPropDesc(s.vm, obj, k)
 			if info.readErr != nil {
 				return nil, "inspect_error"
@@ -1493,6 +1525,10 @@ func (s *snapshotConvertState) convertObject(obj *goja.Object, depth int) (any, 
 			out[k] = val
 			written++
 		}
+		if total > len(names) {
+			// Exceeded hard key inspection cap; refuse partial snapshot.
+			return nil, "inspect_error"
+		}
 		return out, ""
 
 	default:
@@ -1503,8 +1539,18 @@ func (s *snapshotConvertState) convertObject(obj *goja.Object, depth int) (any, 
 // RestoreBinding restores a JSON-serialized top-level binding directly into the
 // runtime's slots table, respecting isConst.
 func (r *Runtime) RestoreBinding(name string, rawJSON []byte, isConst bool) error {
+	return r.RestoreBindingWithGuard(name, rawJSON, isConst, nil)
+}
+
+// RestoreBindingWithGuard restores a JSON-serialized top-level binding into the
+// runtime's slots table, optionally invoking preWriteCheck on the EventLoop
+// immediately before mutating slots.
+func (r *Runtime) RestoreBindingWithGuard(name string, rawJSON []byte, isConst bool, preWriteCheck func() error) error {
 	if r.closed.Load() || r.loop.IsClosing() {
 		return ErrRuntimeClosed
+	}
+	if r.loop.OnLoopGoroutine() {
+		return ErrLoopReentrant
 	}
 	if !isValidJSIdentifier(name) {
 		return &InputError{
@@ -1531,6 +1577,12 @@ func (r *Runtime) RestoreBinding(name string, rawJSON []byte, isConst bool) erro
 		if r.closed.Load() || r.loop.IsClosing() {
 			done <- ErrRuntimeClosed
 			return
+		}
+		if preWriteCheck != nil {
+			if err := preWriteCheck(); err != nil {
+				done <- err
+				return
+			}
 		}
 		if r.jsonParseFn == nil || r.restoreSlotFn == nil {
 			done <- errors.New("runtime slot restore helpers unavailable")
@@ -1591,7 +1643,8 @@ func validateJSONPayload(name string, rawJSON []byte, limits InputLimits) error 
 	}
 	if limits.MaxBytes > 0 && len(rawJSON) > limits.MaxBytes {
 		return &InputError{
-			Category: ErrInputSizeExceeded,
+			Category: ErrInvalidInput,
+			Cause:    ErrInputSizeExceeded,
 			Message:  fmt.Sprintf("binding %q JSON payload size %d exceeds limit %d", name, len(rawJSON), limits.MaxBytes),
 		}
 	}
@@ -1623,7 +1676,8 @@ func validateJSONPayload(name string, rawJSON []byte, limits InputLimits) error 
 				depth++
 				if limits.MaxDepth > 0 && depth > limits.MaxDepth {
 					return &InputError{
-						Category: ErrInputDepthExceeded,
+						Category: ErrInvalidInput,
+						Cause:    ErrInputDepthExceeded,
 						Message:  fmt.Sprintf("binding %q JSON nesting depth exceeds limit %d", name, limits.MaxDepth),
 					}
 				}
@@ -1643,18 +1697,45 @@ func validateJSONPayload(name string, rawJSON []byte, limits InputLimits) error 
 	return nil
 }
 
-// isValidJSIdentifier validates name using goja's own ECMAScript parser so every
-// legal JS identifier (including Unicode ID_Start/ID_Continue, ZWNJ/ZWJ) round-trips
-// while rejecting reserved words, syntax tokens, and "__proto__".
+func isReservedHistoryVarName(name string) bool {
+	if name == "_error" {
+		return true
+	}
+	if len(name) < 2 || name[0] != '_' {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
+		if name[i] < '0' || name[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// isValidJSIdentifier validates name inside an async function body (matching the
+// turn wrapper's execution context) so every legal user top-level binding name
+// round-trips while rejecting reserved words, wrapper parameter/local names,
+// system history names (_error, _<digits>), and "__proto__".
 func isValidJSIdentifier(name string) bool {
 	if name == "" || name == "__proto__" || strings.ContainsAny(name, " \t\r\n;=") {
 		return false
 	}
-	prg, err := parser.ParseFile(nil, "", "let "+name+"=0;", 0, parser.WithDisableSourceMaps)
+	switch name {
+	case "inputs", "arguments", "__doro_def", "__doro_var", "__doro_no_result", "__doro_await":
+		return false
+	}
+	if isReservedHistoryVarName(name) {
+		return false
+	}
+	prg, err := parser.ParseFile(nil, "", "async function _doro_id(){ let "+name+"=0; }", 0, parser.WithDisableSourceMaps)
 	if err != nil || prg == nil || len(prg.Body) != 1 {
 		return false
 	}
-	decl, ok := prg.Body[0].(*ast.LexicalDeclaration)
+	fnDecl, ok := prg.Body[0].(*ast.FunctionDeclaration)
+	if !ok || fnDecl.Function == nil || fnDecl.Function.Body == nil || len(fnDecl.Function.Body.List) != 1 {
+		return false
+	}
+	decl, ok := fnDecl.Function.Body.List[0].(*ast.LexicalDeclaration)
 	if !ok || len(decl.List) != 1 {
 		return false
 	}

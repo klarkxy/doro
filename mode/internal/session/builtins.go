@@ -30,6 +30,12 @@ type (
 // while a foreground turn or floor borrow is active (including from a synchronous HostFunc)
 // returns ErrBusy rather than inspecting mid-turn state or deadlocking the event loop.
 func (s *Session) InspectBindings(opts SnapshotOptions) ([]BindingSnapshot, error) {
+	if s.rt.OnLoopGoroutine() {
+		return nil, &Error{
+			Status:  StatusBusy,
+			Message: "cannot inspect bindings from the event loop goroutine",
+		}
+	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -54,6 +60,12 @@ func (s *Session) InspectBindings(opts SnapshotOptions) ([]BindingSnapshot, erro
 	if err != nil {
 		if errors.Is(err, engine.ErrRuntimeClosed) || s.Closed() {
 			return nil, ErrClosed
+		}
+		if errors.Is(err, engine.ErrLoopReentrant) {
+			return nil, &Error{
+				Status:  StatusBusy,
+				Message: "cannot inspect bindings from the event loop goroutine",
+			}
 		}
 		return nil, err
 	}
@@ -88,6 +100,12 @@ func (s *Session) RestoreBindingWithContext(ctx context.Context, name string, ra
 	if engine.IsSyncHostCall(ctx) {
 		return fmt.Errorf("%w: RestoreBinding cannot be called from a synchronous HostFunc on the event loop; use an async HostFunc", ErrInvalidInput)
 	}
+	if s.rt.OnLoopGoroutine() {
+		return &Error{
+			Status:  StatusBusy,
+			Message: "cannot restore binding from the event loop goroutine",
+		}
+	}
 	if engine.IsBackgroundHostCall(ctx) {
 		return &Error{
 			Status:  StatusBusy,
@@ -107,6 +125,7 @@ func (s *Session) RestoreBindingWithContext(ctx context.Context, name string, ra
 	}
 
 	callerTok, hasTok := floorTokenFromContext(ctx)
+	var ownedTurn bool
 
 	s.mu.Lock()
 	if s.closed {
@@ -137,6 +156,7 @@ func (s *Session) RestoreBindingWithContext(ctx context.Context, name string, ra
 				Message: "cannot restore binding while session is busy with another turn",
 			}
 		}
+		ownedTurn = true
 	}
 	s.maintActive = true
 	s.mu.Unlock()
@@ -146,9 +166,51 @@ func (s *Session) RestoreBindingWithContext(ctx context.Context, name string, ra
 		s.mu.Unlock()
 	}()
 
-	if err := s.rt.RestoreBinding(name, rawJSON, isConst); err != nil {
+	var preWriteCheck func() error
+	if ownedTurn {
+		preWriteCheck = func() error {
+			if err := ctx.Err(); err != nil {
+				status := StatusInterrupted
+				if errors.Is(err, context.DeadlineExceeded) {
+					status = StatusTimeout
+				}
+				return &Error{
+					Status:  status,
+					Message: "cannot restore binding with canceled context: " + err.Error(),
+					Cause:   err,
+				}
+			}
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.closed {
+				return ErrClosed
+			}
+			if len(s.floor) == 0 {
+				return &Error{
+					Status:  StatusBusy,
+					Message: "cannot restore binding after owning turn completed",
+				}
+			}
+			top := s.floor[len(s.floor)-1]
+			if top.id != callerTok.frameID || !top.activeTurn || top.activeTurnID != callerTok.turnID || top.finishing || top.closing {
+				return &Error{
+					Status:  StatusBusy,
+					Message: "cannot restore binding after owning turn completed",
+				}
+			}
+			return nil
+		}
+	}
+
+	if err := s.rt.RestoreBindingWithGuard(name, rawJSON, isConst, preWriteCheck); err != nil {
 		if errors.Is(err, engine.ErrRuntimeClosed) || s.Closed() {
 			return ErrClosed
+		}
+		if errors.Is(err, engine.ErrLoopReentrant) {
+			return &Error{
+				Status:  StatusBusy,
+				Message: "cannot restore binding from the event loop goroutine",
+			}
 		}
 		return err
 	}

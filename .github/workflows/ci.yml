@@ -68,12 +68,14 @@ jobs:
         run: |
           set -euo pipefail
           go vet ./...
+          go vet -tags debug ./...
           (cd mode && go vet ./...)
 
       - name: Test with race detector (root and mode modules)
         run: |
           set -euo pipefail
           go test -race -count=1 ./...
+          go test -tags debug -race -count=1 ./...
           (cd mode && go test -race -count=1 ./...)
 
       - name: Cross-build static doro binaries (CGO_ENABLED=0)

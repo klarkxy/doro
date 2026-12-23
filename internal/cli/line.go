@@ -12,8 +12,10 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/mode"
 )
@@ -26,29 +28,36 @@ const (
 // agentSessionRunner wraps an active *agent.SessionRunner so interactive line mode
 // can rebuild a fresh *mode.Session if JS execution is destroyed by timeout or Ctrl+C.
 type agentSessionRunner struct {
-	opts mode.Options
+	opts     mode.Options
+	debugRec *debuglog.Recorder
 
 	mu     sync.Mutex
 	runner *agent.SessionRunner
 }
 
-func newAgentSessionRunner(opts mode.Options) (*agentSessionRunner, error) {
+func newAgentSessionRunner(opts mode.Options, debugRec *debuglog.Recorder) (*agentSessionRunner, error) {
 	sess, err := mode.New(opts)
 	if err != nil {
 		return nil, err
 	}
 	return &agentSessionRunner{
-		opts:   opts,
-		runner: agent.NewSessionRunner(sess),
+		opts:     opts,
+		debugRec: debugRec,
+		runner:   agent.NewSessionRunner(sess),
 	}, nil
 }
 
 func (r *agentSessionRunner) Execute(ctx context.Context, req agent.ExecRequest) (agent.ExecResult, error) {
+	var start time.Time
+	if debuglog.Enabled && r.debugRec != nil {
+		start = time.Now()
+	}
+
 	r.mu.Lock()
 	cur := r.runner
 	r.mu.Unlock()
 	if cur == nil {
-		return agent.ExecResult{
+		out := agent.ExecResult{
 			Status:            agent.StatusCapabilityMissing,
 			SessionClosed:     true,
 			CapabilityMissing: true,
@@ -57,9 +66,55 @@ func (r *agentSessionRunner) Execute(ctx context.Context, req agent.ExecRequest)
 				Code:    "no_session",
 				Message: "no runtime window is attached",
 			},
-		}, agent.ErrCapabilityMissing
+		}
+		if debuglog.Enabled && r.debugRec != nil {
+			r.recordExec(start, req, out, agent.ErrCapabilityMissing)
+		}
+		return out, agent.ErrCapabilityMissing
 	}
-	return cur.Execute(ctx, req)
+	out, err := cur.Execute(ctx, req)
+	if debuglog.Enabled && r.debugRec != nil {
+		r.recordExec(start, req, out, err)
+	}
+	return out, err
+}
+
+func (r *agentSessionRunner) recordExec(start time.Time, req agent.ExecRequest, out agent.ExecResult, execErr error) {
+	ev := debuglog.Execution{
+		SessionID:               out.SessionID,
+		SessionRebuilt:          out.SessionRebuilt,
+		SessionClosed:           out.SessionClosed,
+		CallID:                  req.CallID,
+		Interrupted:             out.Status == string(mode.StatusCanceled),
+		Code:                    req.Code,
+		Inputs:                  req.Inputs,
+		Duration:                time.Since(start),
+		Status:                  out.Status,
+		IsError:                 execErr != nil,
+		HasResult:               out.HasResult,
+		Result:                  out.Value,
+		IsNull:                  out.IsNull,
+		IsUndefined:             out.IsUndefined,
+		Preview:                 out.Preview,
+		Truncated:               out.Truncated,
+		LogsCount:               len(out.Logs),
+		LogsTruncated:           out.LogsTruncated,
+		LogsDropped:             out.LogsDropped,
+		BackgroundLogsCount:     len(out.BackgroundLogs),
+		BackgroundLogsTruncated: out.BackgroundLogsTruncated,
+		BackgroundLogsDropped:   out.BackgroundLogsDropped,
+		Notice:                  out.Notice,
+	}
+	if out.Error != nil {
+		ev.ErrorStatus = out.Error.Status
+		ev.ErrorMessage = out.Error.Message
+		ev.ErrorFilename = out.Error.Filename
+		ev.ErrorLine = out.Error.Line
+		ev.ErrorColumn = out.Error.Column
+	} else if execErr != nil {
+		ev.ErrorMessage = execErr.Error()
+	}
+	r.debugRec.Record(ev)
 }
 
 func (r *agentSessionRunner) Closed() bool {
@@ -106,8 +161,9 @@ type agentRunOptions struct {
 	MaxToolCalls int
 	ModelConfig  ModelConfig
 	Effective    EffectiveConfig
-	ModeOptions  mode.Options
-	InterruptCh  <-chan struct{}
+	ModeOptions   mode.Options
+	InterruptCh   <-chan struct{}
+	DebugRecorder *debuglog.Recorder
 }
 
 func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
@@ -137,7 +193,7 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 		initialHistory = loaded
 	}
 
-	runner, err := newAgentSessionRunner(opts.ModeOptions)
+	runner, err := newAgentSessionRunner(opts.ModeOptions, opts.DebugRecorder)
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "doro: create session: %v\n", err)
 		return ExitRuntimeError

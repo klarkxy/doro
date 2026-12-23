@@ -246,16 +246,25 @@ func TestModelConfigLocatableErrorAndNoModelConfigForRunReplMCP(t *testing.T) {
 		t.Fatalf("mcp must report ModelConfigUsed=false")
 	}
 
-	// Interactive doro with --trust-mode and NO model config returns a clear locatable error.
+	// doro -p with --trust-mode and NO model config returns a clear locatable error.
 	app, _, stderr = newTestApp("", emptyEnv)
-	if code := app.Run([]string{"--trust-mode"}); code == 0 {
-		t.Fatalf("doro --trust-mode without model config must fail")
+	if code := app.Run([]string{"-p", "hello", "--trust-mode"}); code == 0 {
+		t.Fatalf("doro -p --trust-mode without model config must fail")
 	}
 	errText := stderr.String()
 	for _, want := range []string{"DORO_API_KEY", "config.json", "--config"} {
 		if !strings.Contains(errText, want) {
 			t.Errorf("locatable config error missing %q: %q", want, errText)
 		}
+	}
+
+	// Interactive `doro` WITHOUT model config opens pure JS REPL window cleanly (no exit 2).
+	app, stdout, stderr = newTestApp("1 + 2\n", emptyEnv)
+	if code := app.Run([]string{"--trust-mode"}); code != 0 {
+		t.Fatalf("interactive doro without model config should enter pure JS REPL: code=%d stderr=%q", code, stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != "3" {
+		t.Fatalf("pure JS REPL stdout = %q, want 3", stdout.String())
 	}
 
 	// Explicit --config with missing file reports exact file path.
@@ -574,15 +583,15 @@ func TestDefaultConfigFileMergedWithEnvAPIKey(t *testing.T) {
 }
 
 func TestREPLSoftTimeoutPreservesSessionVariables(t *testing.T) {
-	app, stdout, stderr := newTestApp("const x = 1\nwhile (true) {}\ntypeof x\n.exit\n", emptyEnv)
+	app, stdout, stderr := newTestApp("const x = 1\nwhile (true) {}\ntypeof x\nexit()\n", emptyEnv)
 	if code := app.Run([]string{"repl", "--timeout", "40ms"}); code != 0 {
 		t.Fatalf("repl exit = %d, stderr = %q", code, stderr.String())
 	}
-	if !strings.Contains(stderr.String(), "timeout") || !strings.Contains(stderr.String(), "window and variables preserved") {
+	if !strings.Contains(stderr.String(), "timeout") || !strings.Contains(stderr.String(), "interrupted mid-turn") {
 		t.Fatalf("expected soft-timeout preserved message on stderr, got: %q", stderr.String())
 	}
-	if strings.TrimSpace(stdout.String()) != `"number"` {
-		t.Fatalf("expected soft-interrupted session to keep x (\"number\"), got stdout=%q", stdout.String())
+	if strings.TrimSpace(stdout.String()) != `'number'` {
+		t.Fatalf("expected soft-interrupted session to keep x ('number'), got stdout=%q", stdout.String())
 	}
 }
 

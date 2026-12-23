@@ -118,6 +118,28 @@ func (b *HostBridge) CloseCurrentVMFor(w *Window) error {
 	return nil
 }
 
+// HardInterruptVMFor terminates the bridge's currently attached VM for w
+// without detaching w from the bridge, so a subsequent HostSessionControl.Reset
+// creates a fresh VM and automatically re-bootstraps `session`/`user`/`doro`
+// (and any OnSessionReady hook) for w.
+func (b *HostBridge) HardInterruptVMFor(w *Window) error {
+	b.mu.Lock()
+	if b.win != w {
+		b.mu.Unlock()
+		return nil
+	}
+	vm := b.vm
+	sess := b.sess
+	b.mu.Unlock()
+	if vm != nil {
+		return vm.Close()
+	}
+	if sess != nil {
+		return sess.Close()
+	}
+	return nil
+}
+
 // attachWindow validates that the bridge's session is live, that no other open
 // Window is currently attached, and that the human actor (and mounted global
 // shape on re-attach) matches; binds w to the bridge, and mounts window globals.

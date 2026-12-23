@@ -56,7 +56,7 @@ func TestCLIDebugLogAcrossModesAndVersionTag(t *testing.T) {
 	// 3. doro repl
 	{
 		var stdout, stderr bytes.Buffer
-		app := NewApp("v0.1.0-test", strings.NewReader("let x = 10\nx + 5\n.exit\n"), &stdout, &stderr)
+		app := NewApp("v0.1.0-test", strings.NewReader("let x = 10\nx + 5\n"), &stdout, &stderr)
 		app.Getenv = env
 		if code := app.Run([]string{"repl"}); code != ExitOK {
 			t.Fatalf("repl exit = %d, stderr = %q", code, stderr.String())

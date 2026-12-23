@@ -94,26 +94,34 @@ func TestAgent_ThreeWayParityLineModePrintJSONAndInProcess(t *testing.T) {
 		})
 	}
 
-	// (a) Interactive line mode (`doro --trust-mode --preset parity`).
+	// (a) Interactive window (`doro --trust-mode --preset parity`) using comment sugar `// ...`.
 	var lineSum atomic.Int64
 	var linePerm atomic.Int32
-	appLine, outLine, errLine := newTestApp("compute 21+21\n.exit\n", emptyEnv)
+	appLine, outLine, errLine := newTestApp("// compute 21+21\nexit()\n", emptyEnv)
 	if err := appLine.Presets.Register(makeStorePreset(&lineSum)); err != nil {
 		t.Fatalf("register parity preset: %v", err)
 	}
 	appLine.LLMClient = scriptedTwoStepClient()
 	appLine.PermissionDecider = makeDecider(&linePerm)
 	if code := appLine.Run([]string{"--trust-mode", "--preset", "parity"}); code != ExitOK {
-		t.Fatalf("line mode exit = %d, stderr = %q", code, errLine.String())
+		t.Fatalf("window mode exit = %d, stderr = %q", code, errLine.String())
 	}
-	if !strings.Contains(errLine.String(), "[log] store-step") || !strings.Contains(errLine.String(), "[result] 42") {
-		t.Fatalf("line mode missing tool log/result on stderr:\n%s", errLine.String())
+	if !strings.Contains(outLine.String(), "store-step") || !strings.Contains(outLine.String(), "42") {
+		t.Fatalf("window mode missing tool log/result on stdout:\nstdout:\n%s\nstderr:\n%s", outLine.String(), errLine.String())
 	}
-	if !strings.Contains(errLine.String(), "[usage] model=mock-model-v1 in=32 out=13") {
-		t.Fatalf("line mode missing aggregated usage on stderr:\n%s", errLine.String())
+	var extractedLines []string
+	for _, ln := range strings.Split(outLine.String(), "\n") {
+		if strings.HasPrefix(ln, "  ") {
+			continue
+		}
+		trimmed := strings.TrimSpace(ln)
+		if trimmed == "" || (strings.HasPrefix(trimmed, "'") && strings.HasSuffix(trimmed, "'")) {
+			continue
+		}
+		extractedLines = append(extractedLines, trimmed)
 	}
 	outA := parityOutcome{
-		finalText:      strings.TrimSpace(outLine.String()),
+		finalText:      strings.Join(extractedLines, " "),
 		sideEffectSum:  lineSum.Load(),
 		permissionHits: linePerm.Load(),
 	}
@@ -446,36 +454,37 @@ func TestAgent_InteractiveConfirmAndCtrlCSplit(t *testing.T) {
 		t.Fatalf("timed out waiting for %q; got:\n%s", substr, buf.String())
 	}
 
-	// Turn 1: prompt -> inline 'y' confirm -> T1_OK.
-	writeLine("set keep")
-	waitFor(stderr, "Allow run_code? [y/N]:")
+	// Turn 1: comment sugar -> inline 'y' confirm -> T1_OK.
+	writeLine("// set keep")
+	waitFor(stderr, "Allow run_code? [y/N]")
 	writeLine("y")
 	waitFor(stdout, "T1_OK")
 
 	// Turn 2: model streaming -> Ctrl+C -> window survives!
-	writeLine("slow stream")
+	writeLine("// slow stream")
 	<-streamEntered
 	interruptCh <- struct{}{}
-	waitFor(stderr, "[canceled]")
+	waitFor(stderr, "window and variables preserved")
 
 	// Turn 3: verify `keep` still alive (confirm 'y').
-	writeLine("check keep")
+	writeLine("// check keep")
+	waitFor(stderr, "Allow run_code? [y/N]")
 	writeLine("y")
 	waitFor(stdout, "SURVIVED")
 
 	// Turn 4: JS infinite loop -> confirm 'y' -> Ctrl+C -> soft interrupt preserves window!
-	writeLine("infinite js")
+	writeLine("// infinite js")
 	writeLine("y")
 	<-jsEntered
 	interruptCh <- struct{}{}
-	waitFor(stderr, "variables were preserved")
+	waitFor(stderr, "interrupted (Ctrl+C): window and variables preserved")
 
 	// Turn 5: verify window retained `keep` (confirm 'y').
-	writeLine("check survived")
+	writeLine("// check survived")
 	writeLine("y")
 	waitFor(stdout, "SOFT_SURVIVED_OK")
 
-	writeLine(".exit")
+	writeLine("exit()")
 	_ = pw.Close()
 
 	select {

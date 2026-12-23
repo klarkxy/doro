@@ -88,7 +88,7 @@ type App struct {
 	// for `doro run` (used in tests). When nil, `doro run` listens for os.Interrupt.
 	RunInterrupt <-chan struct{}
 
-	// REPLPrompt forces printing interactive prompts (`doro> ` / `... `) even when
+	// REPLPrompt forces printing interactive prompts (`user › ` / `· `) even when
 	// Stdin is not a terminal (useful for testing prompt behavior).
 	REPLPrompt bool
 
@@ -104,9 +104,17 @@ type App struct {
 	// for `doro` / `doro -p` (used in tests). When nil, os.Interrupt is wired.
 	AgentInterrupt <-chan struct{}
 
-	// AgentPrompt forces printing interactive prompts (`> `) and enabling inline
-	// y/n confirmation prompts in `doro` line mode even when Stdin is not a TTY.
+	// AgentPrompt forces printing interactive prompts (`user › ` / `· `) and enabling
+	// inline y/n confirmation prompts in `doro` even when Stdin is not a TTY.
 	AgentPrompt bool
+
+	// ForceSetupPrompt forces the interactive first-run model setup wizard to run
+	// when no model config is found, even when Stdin/Stdout are not a TTY (for tests).
+	ForceSetupPrompt bool
+
+	// SetupSecretReader optionally overrides non-echoing secret input during
+	// first-run model setup (used in tests without a real PTY).
+	SetupSecretReader func(prompt string) (string, error)
 
 	// Hooks for follow-up issues (#48 run/repl, #50/#51 interactive agent & -p).
 	AgentHandler func(ctx context.Context, inv AgentInvocation) int
@@ -272,17 +280,17 @@ func (a *App) printUsage(w io.Writer) {
 	fmt.Fprintln(w, "doro - session-resident JavaScript Code Mode host and minimal Agent")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Usage:")
-	fmt.Fprintln(w, "  doro [flags]                            Start interactive Agent (line mode; requires model config)")
+	fmt.Fprintln(w, "  doro [flags]                            Open IPython-style JS window (joins Agent when model configured; pure JS REPL otherwise)")
 	fmt.Fprintln(w, "  doro -p <prompt> [flags]                Run one-shot Agent task (--json for event stream)")
 	fmt.Fprintln(w, "  doro run [flags] <file> [args...]       Execute a JavaScript file with coding host layer (no model)")
-	fmt.Fprintln(w, "  doro repl [flags]                       Interactive persistent JS session (no model)")
+	fmt.Fprintln(w, "  doro repl [flags]                       Interactive persistent JS window without Agent (alias for pure JS window)")
 	fmt.Fprintln(w, "  doro mcp [flags]                        Start the MCP stdio server exposing run_code (no model)")
 	fmt.Fprintln(w, "  doro acp [flags]                        Start the ACP stdio server for editors/hosts (requires model config)")
 	fmt.Fprintln(w, "  doro smoke                              Run the offline two-turn README example")
 	fmt.Fprintln(w, "  doro version                            Print version and build metadata")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Common flags:")
-	fmt.Fprintln(w, "  --preset <name>         Enable a registered preset (repeatable or comma-separated; default: zero modules)")
+	fmt.Fprintln(w, "  --preset <name>         Enable a registered preset (repeatable or comma-separated; default: coding for doro/repl/run, zero modules for -p/mcp/acp)")
 	fmt.Fprintln(w, "  --workdir <dir>         Workspace directory for presets such as coding (repeatable or comma-separated; default: cwd)")
 	fmt.Fprintln(w, "  --confine-workdir       Strictly confine fs.* and exec cwd to configured --workdir directories")
 	fmt.Fprintln(w, "  --modules-dir <dir>     Mount a local directory as read-only virtual CommonJS modules")
@@ -297,6 +305,7 @@ func (a *App) printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  --protocol <name>       Override API protocol: anthropic | openai | auto (or DORO_PROTOCOL)")
 	fmt.Fprintln(w, "  --history <path>        Load/save conversation history JSON for explicit continuation")
 	fmt.Fprintln(w, "  --confirm               Prompt inline y/n confirmation before each run_code call")
+	fmt.Fprintln(w, "  --no-setup              Skip interactive first-run model setup wizard and open pure JS REPL directly")
 	fmt.Fprintln(w, "  --max-steps <n>         Maximum model/tool steps per turn (default: 32; 0 = unlimited)")
 }
 
@@ -318,6 +327,7 @@ func (a *App) runAgent(args []string) int {
 		maxToolCalls int
 		historyPath  string
 		confirmFlag  bool
+		noSetupFlag  bool
 		systemExtra  string
 	)
 	fs.StringVar(&promptVal, "p", "", "run a one-shot task with the given prompt (use '-' to read from stdin)")
@@ -333,6 +343,7 @@ func (a *App) runAgent(args []string) int {
 	fs.IntVar(&maxToolCalls, "max-tool-calls", 0, "optional maximum tool calls per turn (0 = unlimited)")
 	fs.StringVar(&historyPath, "history", "", "optional JSON file to load/save conversation history for explicit continuation")
 	fs.BoolVar(&confirmFlag, "confirm", false, "require inline y/n confirmation before each run_code invocation")
+	fs.BoolVar(&noSetupFlag, "no-setup", false, "skip first-run interactive model setup wizard and open pure JS REPL")
 	fs.StringVar(&systemExtra, "system", "", "optional extra system prompt instruction")
 
 	if err := fs.Parse(args); err != nil {
@@ -355,9 +366,17 @@ func (a *App) runAgent(args []string) int {
 	}
 
 	promptSet := false
+	presetExplicit := false
+	timeoutExplicit := false
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "p" || f.Name == "prompt" {
 			promptSet = true
+		}
+		if f.Name == "preset" {
+			presetExplicit = true
+		}
+		if f.Name == "timeout" {
+			timeoutExplicit = true
 		}
 	})
 	markVisitedCommonFlags(fs, &common)
@@ -372,6 +391,14 @@ func (a *App) runAgent(args []string) int {
 	}
 
 	common.Presets = presetsFlag.Values()
+	// Boundary #3: local interactive `doro` defaults to the coding host preset
+	// in v0.1 YOLO mode (unless --preset was explicitly supplied or --trust-mode=false);
+	// `doro -p` stays zero-module by default.
+	if m == ModeAgent && !presetExplicit && common.TrustMode {
+		if _, ok := a.presetRegistry().Get(preset.CodingPresetName); ok {
+			common.Presets = []string{preset.CodingPresetName}
+		}
+	}
 	if err := common.Validate(m); err != nil {
 		fmt.Fprintf(a.stderr(), "doro: %v\n", err)
 		return 2
@@ -391,7 +418,7 @@ func (a *App) runAgent(args []string) int {
 	}
 
 	// SIGTERM terminates cleanly; os.Interrupt (Ctrl+C) is routed separately so
-	// interactive line mode soft-interrupts the active turn (preserving window &
+	// interactive window soft-interrupts the active turn (preserving window &
 	// variables on first Ctrl+C; escalating to destroy & rebuild only on second
 	// Ctrl+C or if execution fails to stop within InterruptGrace).
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
@@ -411,24 +438,14 @@ func (a *App) runAgent(args []string) int {
 		return 2
 	}
 
-	// 1. Recursion guard runs first so nested Agent startups fail fast before any preset or config work.
-	if _, err := CheckNesting(m, common.AllowNested, a.getenv); err != nil {
-		fmt.Fprintf(a.stderr(), "doro: %v\n", err)
-		return 2
-	}
-
-	// 2. Validate presets (metadata only) and enforce unified trust-mode guard.
+	// 1. Validate presets (metadata only).
 	resolvedPresets, err := a.presetRegistry().Resolve(common.Presets)
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "doro: %v\n", err)
 		return 2
 	}
-	if err := CheckTrustMode(m, common.TrustMode, resolvedPresets); err != nil {
-		fmt.Fprintf(a.stderr(), "doro: %v\n", err)
-		return 2
-	}
 
-	// 3. Resolve workspace config (user-level workdirs, confine_workdir, guardrails,
+	// 2. Resolve workspace config (user-level workdirs, confine_workdir, guardrails,
 	// and <PrimaryWorkDir>/.doro.json) before model config so <workdirs[0]>/.doro.json
 	// is consistently checked for both non-secret overrides and forbidden api_key.
 	explicitCLIWD := common.PrimaryWorkDir("")
@@ -440,8 +457,13 @@ func (a *App) runAgent(args []string) int {
 	}
 	effectiveWD := common.PrimaryWorkDir(a.workDir())
 
-	// 4. Model configuration check (only Agent modes touch model config).
-	modelCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+	// 3. Resolve model configuration.
+	// - `doro -p` requires a model (or injected LLMClient) and fails with exit 2 if missing.
+	// - Interactive `doro` joins the Agent when a model is configured, offers a skippable
+	//   first-run setup wizard on interactive TTY when no user config exists, and falls back
+	//   cleanly to pure JS REPL mode when unconfigured (no exit code 2).
+	hasModel := false
+	modelCfg, modelErr := ResolveModelConfigWithOptions(ModelConfigOptions{
 		ConfigPath:      common.ConfigPath,
 		WorkDir:         explicitCLIWD,
 		FallbackWorkDir: effectiveWD,
@@ -451,12 +473,12 @@ func (a *App) runAgent(args []string) int {
 		Model:           modelFlag,
 		MaxTokens:       maxTokens,
 	})
-	if err != nil {
-		if a.LLMClient == nil {
-			fmt.Fprintf(a.stderr(), "doro: %v\n", err)
-			return 2
-		}
-		// Allow injected mock LLMClient in tests without requiring real API credentials.
+	explicitConfigSet := strings.TrimSpace(common.ConfigPath) != "" || strings.TrimSpace(a.getenv(EnvConfigFile)) != ""
+	switch {
+	case modelErr == nil:
+		hasModel = true
+	case a.LLMClient != nil:
+		hasModel = true
 		modelCfg = ModelConfig{
 			Protocol:  strings.ToLower(strings.TrimSpace(protocolFlag)),
 			Model:     strings.TrimSpace(modelFlag),
@@ -464,6 +486,121 @@ func (a *App) runAgent(args []string) int {
 			MaxTokens: maxTokens,
 			Source:    "injected",
 		}
+	case m == ModeAgent && !explicitConfigSet && errors.Is(modelErr, ErrModelConfigMissing):
+		// Missing model config on interactive `doro` (with no explicit --config / DORO_CONFIG):
+		// never exit 2. Offer first-run setup only when trusted interactive TTY & no user config yet.
+		if common.TrustMode && a.shouldRunFirstRunSetup(noSetupFlag, common.ConfigPath) {
+			setupCfg, configured, setupErr := a.runFirstRunSetup()
+			if setupErr != nil {
+				fmt.Fprintf(a.stderr(), "doro: first-run setup: %v\n", setupErr)
+				return 2
+			}
+			if configured {
+				modelCfg = setupCfg
+				hasModel = true
+			}
+		}
+	default:
+		// Explicit --config / DORO_CONFIG missing file or missing api_key, invalid JSON,
+		// workspace .doro.json forbidden api_key, invalid protocol, or `doro -p` without
+		// model config all fail clearly with exit code 2.
+		fmt.Fprintf(a.stderr(), "doro: %v\n", modelErr)
+		return 2
+	}
+
+	// Unconfigured interactive `doro` (when not handled by a custom AgentHandler) is
+	// the exact same pure JS window as `doro repl`: human submissions default to
+	// unlimited timeout unless `--timeout` was explicitly passed.
+	if m == ModeAgent && !hasModel && a.AgentHandler == nil && !timeoutExplicit {
+		common.Timeout = 0
+	}
+
+	// 4. Enforce recursion guard and unified trust-mode guard.
+	// Configured `doro` Agent, `doro -p`, and custom AgentHandler always enforce both
+	// CheckNesting and CheckTrustMode(ModeAgent). Unconfigured pure JS `doro` behaves
+	// identically to `doro repl` (human-authored, no Agent, exempt from Agent recursion
+	// guard; degrades to zero-module pure JS under --trust-mode=false per CLI.md Boundary #4).
+	if m == ModePrompt || hasModel || a.AgentHandler != nil {
+		if _, err := CheckNesting(m, common.AllowNested, a.getenv); err != nil {
+			fmt.Fprintf(a.stderr(), "doro: %v\n", err)
+			return 2
+		}
+		if err := CheckTrustMode(m, common.TrustMode, resolvedPresets); err != nil {
+			fmt.Fprintf(a.stderr(), "doro: %v\n", err)
+			return 2
+		}
+	} else {
+		if err := CheckTrustMode(ModeREPL, common.TrustMode, resolvedPresets); err != nil {
+			fmt.Fprintf(a.stderr(), "doro: %v\n", err)
+			return 2
+		}
+	}
+
+	interruptCh := a.AgentInterrupt
+	if interruptCh == nil {
+		sigCh := make(chan os.Signal, 2)
+		signal.Notify(sigCh, os.Interrupt)
+		defer signal.Stop(sigCh)
+
+		fwd := make(chan struct{}, 2)
+		doneFwd := make(chan struct{})
+		defer close(doneFwd)
+		go func() {
+			for {
+				select {
+				case <-sigCh:
+					select {
+					case fwd <- struct{}{}:
+					default:
+					}
+				case <-doneFwd:
+					return
+				}
+			}
+		}()
+		interruptCh = fwd
+	}
+
+	debugRec := a.openDebugRecorder(m, common, effectiveWD)
+	defer debugRec.Close()
+
+	// Interactive window (`doro`) uses the unified IPython-style TUI + window.Window
+	// (with HostBridge supporting session.reset / HardInterrupt VM rebuild).
+	if m == ModeAgent && a.AgentHandler == nil {
+		var secretValues []string
+		if strings.TrimSpace(modelCfg.APIKey) != "" {
+			secretValues = append(secretValues, modelCfg.APIKey)
+		}
+		// Build once solely to validate preset/module config and collect EffectiveConfig module list;
+		// HostBridge will build per-VM registries on Acquire/Reset.
+		probeRes, err := a.buildModules(ctx, common, secretValues...)
+		if err != nil {
+			fmt.Fprintf(a.stderr(), "doro: %v\n", err)
+			return 1
+		}
+		eff := a.assembleEffectiveConfig(m, common, resolvedPresets, probeRes.Modules)
+		_ = probeRes.Close()
+		if eff.WorkDir == "" {
+			eff.WorkDir = effectiveWD
+		}
+		eff.ModelConfigUsed = hasModel
+
+		return a.runInteractiveWindow(ctx, interactiveWindowOptions{
+			Mode:          ModeAgent,
+			Common:        common,
+			Effective:     eff,
+			HasModel:      hasModel,
+			ModelConfig:   modelCfg,
+			Confirm:       confirmFlag,
+			HistoryPath:   strings.TrimSpace(historyPath),
+			SystemExtra:   systemExtra,
+			MaxSteps:      maxSteps,
+			MaxToolCalls:  maxToolCalls,
+			ToolTimeout:   common.Timeout,
+			ForcePrompt:   a.AgentPrompt,
+			InterruptCh:   interruptCh,
+			DebugRecorder: debugRec,
+		})
 	}
 
 	// 5. Build unified module registry ONCE from presets + optional --modules-dir + --mcp-server.
@@ -498,34 +635,6 @@ func (a *App) runAgent(args []string) int {
 			Stderr:          a.stderr(),
 		})
 	}
-
-	interruptCh := a.AgentInterrupt
-	if interruptCh == nil {
-		sigCh := make(chan os.Signal, 2)
-		signal.Notify(sigCh, os.Interrupt)
-		defer signal.Stop(sigCh)
-
-		fwd := make(chan struct{}, 1)
-		doneFwd := make(chan struct{})
-		defer close(doneFwd)
-		go func() {
-			for {
-				select {
-				case <-sigCh:
-					select {
-					case fwd <- struct{}{}:
-					default:
-					}
-				case <-doneFwd:
-					return
-				}
-			}
-		}()
-		interruptCh = fwd
-	}
-
-	debugRec := a.openDebugRecorder(m, common, effectiveWD)
-	defer debugRec.Close()
 
 	return a.defaultRunAgent(ctx, agentRunOptions{
 		Mode:          m,
@@ -741,8 +850,19 @@ func (a *App) runREPL(args []string) int {
 		return 2
 	}
 
+	presetExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "preset" {
+			presetExplicit = true
+		}
+	})
 	markVisitedCommonFlags(fs, &common)
 	common.Presets = presetsFlag.Values()
+	if !presetExplicit && common.TrustMode {
+		if _, ok := a.presetRegistry().Get(preset.CodingPresetName); ok {
+			common.Presets = []string{preset.CodingPresetName}
+		}
+	}
 	if err := common.Validate(ModeREPL); err != nil {
 		fmt.Fprintf(a.stderr(), "repl: %v\n", err)
 		return 2
@@ -831,7 +951,19 @@ func (a *App) runREPL(args []string) int {
 	debugRec := a.openDebugRecorder(ModeREPL, common, eff.WorkDir)
 	defer debugRec.Close()
 
-	return a.defaultRunREPL(ctx, interruptCh, common.JSONOutput, common.Timeout, modeOpts, debugRec)
+	if !common.JSONOutput {
+		return a.runInteractiveWindow(ctx, interactiveWindowOptions{
+			Mode:          ModeREPL,
+			Common:        common,
+			Effective:     eff,
+			HasModel:      false,
+			ForcePrompt:   a.REPLPrompt,
+			InterruptCh:   interruptCh,
+			DebugRecorder: debugRec,
+		})
+	}
+
+	return a.defaultRunREPL(ctx, interruptCh, common.JSONOutput, common.Timeout, modeOpts, hasCodingPreset(eff.Presets), debugRec)
 }
 
 func (a *App) runMCP(args []string) int {

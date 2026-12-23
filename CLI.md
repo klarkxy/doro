@@ -20,16 +20,16 @@
 
 ## 只给模型一个工具
 
-所有接入模型的入口（`doro` TUI、`-p`、`doro acp`、`doro mcp`）都只向模型暴露一个执行代码的工具 `run_code`。读写文件、执行命令（`$` / `exec`）、下游 MCP 工具以及窗口控制（`session.*`）都作为窗口里的模块或对象提供，Agent 循环本身不内置额外工具。一行表达式也是一个程序：`fs.read("go.mod")` 和几十行的批处理走同一个入口。
+所有接入模型的入口（`doro` TUI、`-p`、`doro acp`、`doro mcp`）都只向模型暴露一个执行代码的工具 `run_code`。其中内置 Agent 入口（TUI、`-p`、ACP）的 `run_code` 只暴露 `code` 与 `inputs`，由前端/宿主为当前会话隐式绑定持久 `session_id`；`doro mcp` 的 `run_code` 额外暴露 `session`（与可选 `timeout_ms`）以供外部多会话调度。读写文件、执行命令（`$` / `exec`）、下游 MCP 工具以及窗口控制（`session.*`）都作为窗口里的模块或对象提供，Agent 循环本身不内置额外工具。一行表达式也是一个程序：`fs.read("go.mod")` 和几十行的批处理走同一个入口。
 
-窗口采用**公共记录原则**：上了屏幕的输入和输出就是公共记录，Agent 的推理过程私有；发给 Agent 的版本与终端显示保持一致折叠，需要完整数据时模型在窗口内读 `_n` 或调用 `session.show(n)` / `session.history()`。循环提供上下文管理与临近 `MaxSteps` 收敛提醒等机制，保留策略由宿主决定；Dorothy 嵌入时由它自己的 Segment 决定。
+窗口采用**公共记录原则**：上了屏幕的输入和输出就是公共记录，Agent 的推理过程私有；发给 Agent 的版本与终端显示保持一致折叠，当前活 VM（同一 `vm_generation`）内需要完整数据时模型在窗口内读 `_n`，VM 重建或归档后通过 `session.show(n)` / `session.history()` 查阅已留存记录（原值不可得时明确报告）。循环提供上下文管理与临近 `MaxSteps` 收敛提醒等机制，保留策略由宿主决定；Dorothy 嵌入时由它自己的 Segment 决定。
 
 ## IPython 式滚动窗口（TUI）
 
 `doro` 的交互式终端参照 IPython 留在终端滚动历史中，不采用固定底部的输入框或全屏界面：
 
 - **提示符与发言权**：一轮结束后在光标处打印下一行提示符，运行期间不显示提示符，Ctrl+C 软中断后恢复。提示符为 `user ›` / `doro ›`，续行用对齐的 `·`，嵌套 `ask` 用缩进表示；输出前面不加前缀，以颜色区分结果、日志和 stderr。状态通过 `session.status()` / `doro.status()` 按需查看。
-- **所有输入保持合法 JS**：在已配置模型的窗口里，纯注释（`// ...` 或 `/* ... */`）是 `await doro.ask("...")` 的语法糖，代码与注释可以混写；未配置模型时注释为空操作，并在首次出现时提示未配置模型。窗口与 Agent 设置也通过 JS 完成（`session.*` / `doro.*`）。
+- **所有输入保持合法 JS**：在已配置模型的窗口里，仅当一次提交解析后不包含任何 JS 语句（只有纯注释 `// ...` 或 `/* ... */`）时，才作为 `await doro.ask("...")` 的语法糖；包含 JS 语句的提交一律按普通 JS 执行（语句中的注释按常规 JS 注释处理）。未配置模型时纯注释为空操作，并在首次出现时提示未配置模型。窗口与 Agent 设置也通过 JS 完成（`session.*` / `doro.*`）。
 - **只追加不回写与按需折叠**：内容进入滚动历史后不再修改。大结果和长段 Agent 代码在打印时折叠，并提示完整值保留在 `_n`（可用 `session.show(n)` 查看，`session.save(file)` 始终导出完整记录）。
 - **编辑体验与回退**：行编辑器支持多行输入、历史、高亮与中文输入法（Windows Terminal 中文 IME 候选框与 CJK 宽度纳入 v0.1 硬性验收）。在 `NO_COLOR`、非 TTY 或输出重定向时自动回退到行模式。
 
@@ -38,8 +38,8 @@
 1. **独立 module。** 仓库根目录 `github.com/klarkxy/doro` 是 CLI 与各前端入口。运行时在 `mode/` 下单独一个 module（`github.com/klarkxy/doro/mode`），模型 SDK、MCP、ACP 和 TUI 依赖都不进 `mode/go.mod`。CLI 打 `vX.Y.Z` 标签，运行时打 `mode/vX.Y.Z`，版本各自独立。
 2. **`mcp` 不碰模型。** 不读取模型配置，没有模型配置也能启动。stdout 只写协议，诊断写 stderr。
 3. **按入口区分能力默认值（`mcp` 保持零模块）。** 能力默认值按调用方与信任边界区分：本机用户直接运行的 `doro`（含无模型纯窗口与 `doro repl`）和 `doro run` 默认提供标准本机能力（`fs`、`$`/`exec`、`cd`/`pwd`/`glob`/`process`）；`doro -p` 与 `doro acp` 默认零模块，由启动参数或用户配置显式启用预设；`doro mcp` 的调用方是外部 Agent，**继续保持默认零模块**，可用能力必须通过启动配置（如 `--preset coding`、`--modules-dir`、`--mcp-server`）显式声明。信任级别与能力集合只能由启动参数或用户级配置设定，窗口内 `session.*` / `doro.*` 均不可提权。
-4. **第一阶段默认 YOLO，多工作区与敏感目标护栏默认生效。** 在细粒度原位审批（[#17](https://github.com/klarkxy/doro/issues/17)）与进程隔离（[#5](https://github.com/klarkxy/doro/issues/5)、[#7](https://github.com/klarkxy/doro/issues/7)）到来前，v0.1 CLI 默认启用信任模式（`--trust-mode=true`）；Agent 入口保留 `--confirm` 按次确认，传入 `--trust-mode=false` 时按信任策略显式拒绝在进程内运行模型代码、MCP 调用或需信任的宿主预设（具体组合见 `internal/preset/TRUST_MODE.md`）。支持一次性配置多个工作区（重复传 `--workdir` 或用户级配置 `workdirs` 数组），`fs.*` 默认随每窗口 `cwd` 自由移动，按需通过 `--confine-workdir` 将 `fs.*`、`glob`、`cd` 与受控 `cwd` 约束在已配置工作区集合内（含符号链接 / NTFS Junction 越界拦截）。无论是否开启目录约束，默认保护 `.git/` 与关键系统目录禁写/禁删，默认读写保护 `.env` / `.env.*`（`.env.example` 等模板除外）、用户级 doro 配置文件（含 `~/.doro/config.json`、`<UserConfigDir>/doro/config.json` 与显式 `--config`/`DORO_CONFIG` 解析路径）、冷归档目录（默认 `~/.doro/sessions/`）以及 `~/.ssh/`、`~/.aws/`、`~/.gnupg/`、`*.pem`、`*.key`、`.netrc` 等凭据路径，并支持通过用户级配置或 CLI 参数扩展保护/放行规则（工作区 `.doro.json` 不可放宽默认护栏或扩大工作区集合）。在进程隔离与命令级审批落地前，`exec`/`$` 子进程内部的文件访问不受 OS 沙箱约束，本护栏用于防无意泄露与误操作，并作为 #17 审批预分类的直接底座。
-5. **Secrets 原则（API key 不进窗口）。** 模型网关与 API key 只能通过用户级配置文件或环境变量提供（首次运行引导以不回显方式写入用户级配置，不经过 JS 窗口）；工作区 `.doro.json` 含非空 `api_key` 时启动报错并提示改用用户级配置或环境变量，`doro.set({ model })` 只允许在已配置模型中切换。v0.1 将 doro 自身模型 key（`DORO_API_KEY`、`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`OPENAI_API_KEY`、`GEMINI_API_KEY` 及当前生效配置的模型 key）从 `process.env` 与子进程环境中剔除，并在宿主返回给窗口及出口结果/日志/错误前将原值打码为 `***`（其他无关环境变量在 v0.1 保持原样）。会话内容中的敏感信息过滤交给个人网关，doro 不处理。
+4. **第一阶段默认 YOLO，多工作区与敏感目标护栏（[#93](https://github.com/klarkxy/doro/issues/93)）默认生效。** 在细粒度原位审批（[#17](https://github.com/klarkxy/doro/issues/17)）与进程隔离（[#5](https://github.com/klarkxy/doro/issues/5)、[#7](https://github.com/klarkxy/doro/issues/7)）到来前，v0.1 CLI 默认启用信任模式（`--trust-mode=true`）；Agent 入口保留 `--confirm` 按次确认，传入 `--trust-mode=false` 时显式拒绝在进程内运行模型生成代码（`doro` 含模型、`-p`、`acp`）、`doro mcp` 或需信任的宿主预设/下游 MCP（纯无模型 `doro`/`repl` 与 `doro run` 仅在零模块状态下允许）。支持一次性配置多个工作区（重复传 `--workdir` 或用户级配置 `workdirs` 数组），`fs.*` 默认随每窗口 `cwd` 自由移动，按需通过 `--confine-workdir` 将 `fs.*`、`glob`、`cd` 与受控 `cwd` 约束在已配置工作区集合内（含符号链接 / NTFS Junction 越界拦截）。无论是否开启目录约束，默认保护 `.git/` 与关键系统目录禁写/禁删，默认读写保护 `.env` / `.env.*`（`.env.example` 等模板除外）、`.doro.json`（模板除外）、用户级 doro 配置文件（含 `~/.doro/config.json`、`<UserConfigDir>/doro/config.json` 与显式 `--config`/`DORO_CONFIG` 解析路径）、冷归档目录（默认 `~/.doro/sessions/`）以及 `~/.ssh/`、`~/.aws/`、`~/.gnupg/`、`*.pem`、`*.key`、`.netrc` 等凭据路径，并支持通过用户级配置或 CLI 参数扩展保护/放行规则（工作区 `.doro.json` 不可放宽默认护栏或扩大工作区集合）。在进程隔离与命令级审批落地前，`exec`/`$` 子进程内部的文件访问不受 OS 沙箱约束，本护栏用于防无意泄露与误操作，并作为 #17 审批预分类的直接底座。
+5. **Secrets 原则（API key 不进窗口，v0.1 见 [#81](https://github.com/klarkxy/doro/issues/81)）。** 模型网关与 API key 只能通过用户级配置文件或环境变量提供（首次运行引导以不回显方式写入用户级配置，不经过 JS 窗口）；工作区 `.doro.json` 含非空 `api_key` 时启动报错并提示改用用户级配置或环境变量，`doro.set({ model })` 只允许在已配置模型中切换。v0.1 交付后将把 doro 自身模型 key（`DORO_API_KEY`、`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`OPENAI_API_KEY`、`GEMINI_API_KEY` 及当前生效配置的模型 key）从 `process.env` 与子进程环境中剔除，并在宿主返回给窗口及出口结果/日志/错误前将原值打码为 `***`（其他无关环境变量在 v0.1 保持原样）。会话内容中的敏感信息过滤交给个人网关，doro 不处理。
 6. **防止递归与 Subagent 边界。** 开启命令能力后，子进程自动继承 `DORO_NESTED` 与嵌套深度标记，默认深度 1 拒绝嵌套启动子 `doro` Agent，仅在显式 `--allow-nested` 时放行。多 Agent / 子 Agent（`doro.new`、`doro.fork`、`@`，[#83](https://github.com/klarkxy/doro/issues/83)）限定为 **TUI / GUI 专属特化能力**，**`doro mcp` 与 `doro acp` 不开放 subagent 能力**（编排权归上游 Harness）。
 
 ## 前端策略差异
@@ -51,7 +51,7 @@
 | 默认能力 | 本机标准能力 | 本机标准能力 | 零模块（须显式 `--preset` 或用户配置） | 零模块（须显式挂载） | 零模块（须显式 `--preset` 或用户配置） |
 | 默认执行期限 | 人提交：无超时（Ctrl+C 软中断）；内置 Agent 单次 `run_code`：30s（支持 `--timeout 0`） | 无超时（支持 `--timeout`） | 单次 `run_code` 30s（支持 `--timeout 0`） | 单次 `run_code` **120s**（支持 `timeout_ms` 覆盖与 `--timeout 0`） | 单次 `run_code` 30s（复用 Agent 循环策略，支持 `--timeout 0`） |
 | 出口展示预算 | 按终端高度折叠，完整值留在当前活 VM 的 `_n` | 流式直接打印 | 按事件流与上下文策略折叠 | 结果默认 `64 KiB` / 日志 `32 KiB`，完整值留在当前活 VM 的 `_n` | 按 ACP 事件流转发 |
-| `Archived` 会话续接 | 打开/attach 直接挂新 VM 并显示归档横幅，不拦截首行输入 | 匿名一次性，结束即 `Closed` | 匿名或按宿主配置；命中已归档命名会话时直接挂新 VM 并附归档提示 | **两拍唤醒**：首次不执行代码，就绪新 VM 并返回 `session_archived`，下轮续跑 | 直接挂新 VM 并通过会话事件通知客户端 |
+| `Archived` 会话续接 | 打开/attach 直接挂新 VM 并显示归档横幅，不拦截首行输入 | 匿名一次性，结束即 `Closed` | 整次任务绑定持久会话并在结束后关闭；若接入已归档命名会话，模型首拍走 `session_archived` 两拍唤醒 | **两拍唤醒**：首次不执行代码，就绪新 VM 并返回 `session_archived`，下轮续跑 | 模型首拍走 `session_archived` 两拍唤醒并同步会话事件通知客户端 |
 | `user.ask()` | 嵌套位置出现提示符（注释返字符串，表达式返回值） | 无人值守抛可捕获异常 | 无人值守抛可捕获异常（`--json` 先发提问事件再报错） | 不适用（调用方为外部 Agent） | 映射为 ACP 客户端提问（见 [#54](https://github.com/klarkxy/doro/issues/54)） |
 
 `doro mcp` 与其他入口共用 Host 热 VM 池（默认 `MaxHotVMs = 64`、`IdleTTL = 30m`，均可配置及设 `0` 关闭），不限制逻辑 Session 总数，并支持 Host 分配全局唯一会话 ID，避免多 subagent 并发撞名。
@@ -67,7 +67,7 @@
 | 正在发生 | Ctrl+C 的效果 |
 | --- | --- |
 | 模型流式输出 | 取消本轮模型请求，窗口和变量保留 |
-| JS 执行中（首次 Ctrl+C） | 向当前栈顶提交发送**软中断**（同步 JS 帧直接退栈中止、不被 `try/catch` 吞掉；外层等待的嵌套 `ask()` 收到可捕获的 Promise 拒绝），**窗口与变量保留**，提示中断发生在中途、部分状态可能已改变，随后恢复提示符 |
+| JS 执行中（首次 Ctrl+C） | 向当前交互提交发送**软中断**（被中断帧直接退栈中止、其自身 `try/catch` 不能吞掉中断信号；仅当程序内部单独取消子 `ask()` 时，未被打断的外层帧才会收到可捕获的 Promise 拒绝），**窗口与变量保留**，提示中断发生在中途、部分状态可能已改变，随后恢复提示符 |
 | 卡在不可中断宿主调用且宽限期满，或卡住期间再次按下 Ctrl+C | 强制销毁当前 VM，报告旧堆变量已清空；逻辑 Session 历史仍留存 |
 
 `doro mcp` 与 Agent 循环触发执行超时时同样先走软中断以保留会话与变量，仅在宽限期满仍停不下来时才销毁 VM。

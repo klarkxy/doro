@@ -42,7 +42,7 @@ type moduleLoader struct {
 	cachedPackages     []modules.ModuleInfo
 	hasCachedAvailable bool
 	cache              map[string]*cjsModule
-	loadedPackages     map[string]struct{}
+	loadedPackages     map[string]string
 	resolvedIDs        map[resolveKey]string
 	loading            []string
 	cycles             [][]string
@@ -65,7 +65,7 @@ func newModuleLoader(rt *Runtime, reg modules.Registry, limits modules.Limits, p
 		cachedPackages:     pkgs,
 		hasCachedAvailable: true,
 		cache:              make(map[string]*cjsModule),
-		loadedPackages:     make(map[string]struct{}),
+		loadedPackages:     make(map[string]string),
 		resolvedIDs:        make(map[resolveKey]string),
 	}
 }
@@ -162,6 +162,18 @@ func (m *moduleLoader) listLoaded() []string {
 	return ids
 }
 
+func (m *moduleLoader) lookupLoadedPackage(name string) (*cjsModule, bool) {
+	id, ok := m.loadedPackages[name]
+	if !ok {
+		return nil, false
+	}
+	entry, ok := m.cache[id]
+	if !ok || entry == nil || !entry.loaded {
+		return nil, false
+	}
+	return entry, true
+}
+
 func (m *moduleLoader) isAvailableLoaded(info modules.ModuleInfo) bool {
 	if info.Kind == "native" {
 		if entry, ok := m.cache["native:"+info.Name]; ok && entry != nil && entry.loaded {
@@ -169,7 +181,7 @@ func (m *moduleLoader) isAvailableLoaded(info modules.ModuleInfo) bool {
 		}
 		return false
 	}
-	if _, ok := m.loadedPackages[info.Name]; ok {
+	if _, ok := m.lookupLoadedPackage(info.Name); ok {
 		return true
 	}
 	if entry, ok := m.cache[info.Name]; ok && entry != nil && entry.loaded {
@@ -375,7 +387,9 @@ func (m *moduleLoader) requireFrom(vm *goja.Runtime, parent *cjsModule, spec str
 	}
 	if resolved.Kind != modules.KindNative {
 		if pkgName := extractPackageNameFromPath(resolved.ID, resolved.PackageRoot); pkgName != "" {
-			m.loadedPackages[pkgName] = struct{}{}
+			if _, exists := m.loadedPackages[pkgName]; !exists {
+				m.loadedPackages[pkgName] = resolved.ID
+			}
 		}
 	}
 	m.resolvedIDs[key] = resolved.ID

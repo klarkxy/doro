@@ -1397,15 +1397,23 @@ func TestBuiltins_MargoRound2Fixes(t *testing.T) {
 
 		res, err := sess.Submit(context.Background(), session.Request{
 			Code: `
+				const beforeHelp = help("helpers");
 				const h = require("helpers");
+				const afterHelp = help("helpers");
 				const l = require("late");
-				({ avail: require.available(), helpText: help(), hv: h.val, lp: l.ping() })
+				({ avail: require.available(), helpText: help(), beforeHelp, afterHelp, hv: h.val, lp: l.ping() })
 			`,
 		})
 		if err != nil {
 			t.Fatalf("virtual package + late module test: %v", err)
 		}
 		m := res.Value.(map[string]any)
+		if beforeHelp, _ := m["beforeHelp"].(string); !strings.Contains(beforeHelp, "not yet loaded") {
+			t.Fatalf("unloaded virtual package help(\"helpers\") = %q, want 'not yet loaded'", beforeHelp)
+		}
+		if afterHelp, _ := m["afterHelp"].(string); !strings.Contains(afterHelp, "val") {
+			t.Fatalf("loaded virtual package help(\"helpers\") = %q, want exported member 'val'", afterHelp)
+		}
 		helpText := m["helpText"].(string)
 		if !strings.Contains(helpText, "- helpers (package) [loaded]") {
 			t.Fatalf("loaded virtual package missing [loaded] tag in help():\n%s", helpText)

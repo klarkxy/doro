@@ -1,0 +1,21 @@
+{
+  "presets": ["coding"],
+  "workdirs": [
+    "/path/to/primary-repo",
+    "/path/to/secondary-repo"
+  ],
+  "confine_workdir": false,
+  "guardrails": {
+    "protected_paths": ["secrets/**"],
+    "protected_write_paths": ["deploy/prod/**"]
+  },
+  "timeout": "120s",
+  "max_result_bytes": 65536,
+  "max_log_bytes": 32768,
+  "max_hot_vms": 64,
+  "idle_ttl": "30m",
+  "archive": {
+    "dir": "~/.doro/sessions",
+    "retention": "168h"
+  }
+}

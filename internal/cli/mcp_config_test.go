@@ -1,0 +1,297 @@
+package cli
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/klarkxy/doro/internal/preset"
+)
+
+func TestLoadMCPConfigFile_ValidMultiWorkDirPoolAndArchive(t *testing.T) {
+	dir := t.TempDir()
+	ws1 := filepath.Join(dir, "repo-a")
+	ws2 := filepath.Join(dir, "repo-b")
+	modsDir := filepath.Join(dir, "mods")
+	archDir := filepath.Join(dir, "archives")
+	for _, d := range []string{ws1, ws2, modsDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfgPath := filepath.Join(dir, "doro.mcp.json")
+	cfgJSON := map[string]any{
+		"presets":          []string{"coding"},
+		"workdirs":         []string{ws1, ws2},
+		"confine_workdir":  true,
+		"guardrails":       map[string]any{"protected_paths": []string{"secrets/**"}, "protected_write_paths": []string{"prod/**"}},
+		"modules_dir":      modsDir,
+		"mcp_servers":      []string{"docs=https://example.com/mcp"},
+		"timeout":          "180s",
+		"max_result_bytes": 131072,
+		"max_log_bytes":    65536,
+		"max_hot_vms":      32,
+		"idle_ttl":         "45m",
+		"namespace":        "team-alpha",
+		"archive": map[string]any{
+			"dir":       archDir,
+			"retention": "72h",
+		},
+	}
+	raw, _ := json.MarshalIndent(cfgJSON, "", "  ")
+	if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	resolved, err := LoadMCPConfigFile(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadMCPConfigFile: %v", err)
+	}
+	if !reflect.DeepEqual(resolved.Presets, []string{"coding"}) ||
+		!reflect.DeepEqual(resolved.WorkDirs, []string{ws1, ws2}) ||
+		resolved.ConfineWorkDir == nil || !*resolved.ConfineWorkDir ||
+		resolved.ModulesDir != modsDir ||
+		resolved.Namespace != "team-alpha" ||
+		resolved.ArchiveDir != archDir ||
+		resolved.Timeout == nil || *resolved.Timeout != 180*time.Second ||
+		resolved.MaxHotVMs == nil || *resolved.MaxHotVMs != 32 ||
+		resolved.IdleTTL == nil || *resolved.IdleTTL != 45*time.Minute ||
+		resolved.ArchiveRetention == nil || *resolved.ArchiveRetention != 72*time.Hour {
+		t.Fatalf("unexpected resolved MCP config: %+v", resolved)
+	}
+
+	// Verify `doro mcp --config <path> --show-config` reflects config and CLI overrides win.
+	app, stdout, stderr := newTestApp(dir, emptyEnv)
+	if code := app.Run([]string{"mcp", "--config", cfgPath, "--timeout", "0", "--show-config"}); code != 0 {
+		t.Fatalf("mcp --config --show-config failed: code=%d stderr=%q", code, stderr.String())
+	}
+	var eff EffectiveConfig
+	if err := json.Unmarshal(stdout.Bytes(), &eff); err != nil {
+		t.Fatalf("decode EffectiveConfig: %v", err)
+	}
+	if !reflect.DeepEqual(eff.Presets, []string{"coding"}) ||
+		!reflect.DeepEqual(eff.WorkDirs, []string{ws1, ws2}) ||
+		!eff.ConfineWorkDir ||
+		eff.MaxSessions != 32 ||
+		eff.TimeoutMS != 0 ||
+		eff.ModelConfigUsed {
+		t.Fatalf("unexpected MCP EffectiveConfig: %+v", eff)
+	}
+}
+
+func TestLoadMCPConfigFile_RejectsUnknownFieldsConflictsAndRedactsSecrets(t *testing.T) {
+	dir := t.TempDir()
+
+	writeCfg := func(name, content string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	// 1. Unknown field rejected strictly.
+	pUnknown := writeCfg("unknown.json", `{"presets":["coding"],"bogus_field":123}`)
+	if _, err := LoadMCPConfigFile(pUnknown); err == nil || !strings.Contains(err.Error(), "bogus_field") {
+		t.Fatalf("expected unknown field error mentioning bogus_field, got %v", err)
+	}
+
+	// 2. Conflicting workdir + workdirs rejected.
+	pWorkdirConflict := writeCfg("wd-conflict.json", `{"workdir":"/a","workdirs":["/b"]}`)
+	if _, err := LoadMCPConfigFile(pWorkdirConflict); err == nil || !strings.Contains(err.Error(), "conflicting") {
+		t.Fatalf("expected workdir/workdirs conflict error, got %v", err)
+	}
+
+	// 3. Conflicting max_hot_vms + max_sessions rejected.
+	pPoolConflict := writeCfg("pool-conflict.json", `{"max_hot_vms":32,"max_sessions":16}`)
+	if _, err := LoadMCPConfigFile(pPoolConflict); err == nil || !strings.Contains(err.Error(), "conflicting") {
+		t.Fatalf("expected max_hot_vms/max_sessions conflict error, got %v", err)
+	}
+
+	// 4. Conflicting archive.disabled=true + archive.dir rejected.
+	pArchConflict := writeCfg("arch-conflict.json", `{"archive":{"disabled":true,"dir":"/tmp/x"}}`)
+	if _, err := LoadMCPConfigFile(pArchConflict); err == nil || !strings.Contains(err.Error(), "conflicting") {
+		t.Fatalf("expected archive conflict error, got %v", err)
+	}
+
+	// 5. Invalid duration reports exact field path.
+	pBadTTL := writeCfg("bad-ttl.json", `{"idle_ttl":"not-a-duration"}`)
+	if _, err := LoadMCPConfigFile(pBadTTL); err == nil || !strings.Contains(err.Error(), `field "idle_ttl"`) {
+		t.Fatalf("expected locatable idle_ttl error, got %v", err)
+	}
+
+	// 6. Secret tokens in invalid mcp_servers spec (including uppercase URL scheme and quoted flags/headers) MUST be redacted!
+	pSecret := writeCfg("secret-err.json", `{"mcp_servers":["bad_spec_without_equals HTTPS://sk_user_secret:top_secret_pw@mcp.example.com/sse?api_key=ghp_super_secret_token --api-key \"sk_quoted_flag_secret\" --github-api-key \"sk_compound_secret\" Authorization: Bearer \"sk_quoted_bearer_secret\""]}`)
+	_, err := LoadMCPConfigFile(pSecret)
+	if err == nil {
+		t.Fatalf("expected validation error for malformed mcp_servers spec")
+	}
+	for _, leaked := range []string{"sk_user_secret", "top_secret_pw", "ghp_super_secret_token", "sk_quoted_flag_secret", "sk_compound_secret", "sk_quoted_bearer_secret"} {
+		if strings.Contains(err.Error(), leaked) {
+			t.Fatalf("config error leaked secret %q: %v", leaked, err)
+		}
+	}
+
+	// 6b. JSON max_sessions <= 0 rejected (must use max_hot_vms: 0 for unlimited).
+	pZeroMaxSess := writeCfg("zero-max-sessions.json", `{"max_sessions":0}`)
+	if _, err := LoadMCPConfigFile(pZeroMaxSess); err == nil || !strings.Contains(err.Error(), "max_hot_vms") {
+		t.Fatalf("expected max_sessions <= 0 error pointing to max_hot_vms, got %v", err)
+	}
+
+	// 7. Conflicting CLI flags (--no-archive + --archive-dir, --max-hot-vms + --max-sessions).
+	app, _, stderr := newTestApp(dir, emptyEnv)
+	if code := app.Run([]string{"mcp", "--no-archive", "--archive-dir", dir}); code != 2 || !strings.Contains(stderr.String(), "conflicting") {
+		t.Fatalf("expected exit 2 conflict for --no-archive + --archive-dir, got code=%d stderr=%q", code, stderr.String())
+	}
+	app, _, stderr = newTestApp(dir, emptyEnv)
+	if code := app.Run([]string{"mcp", "--max-hot-vms", "32", "--max-sessions", "16"}); code != 2 || !strings.Contains(stderr.String(), "conflicting") {
+		t.Fatalf("expected exit 2 conflict for --max-hot-vms + --max-sessions, got code=%d stderr=%q", code, stderr.String())
+	}
+}
+
+func TestLoadMCPConfigFile_RelativePathsAndWorkspaceTrustBoundary(t *testing.T) {
+	root := t.TempDir()
+	cfgDir := filepath.Join(root, "configs")
+	wsDir := filepath.Join(root, "workspace")
+	for _, d := range []string{cfgDir, wsDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Relative paths in config must resolve relative to config file directory, not process CWD.
+	cfgPath := filepath.Join(cfgDir, "doro.mcp.json")
+	cfgContent := `{
+		"workdir": "../workspace",
+		"modules_dir": "./mods",
+		"archive": { "dir": "./archives" }
+	}`
+	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	resolved, err := LoadMCPConfigFileForWorkDir(cfgPath, root)
+	if err != nil {
+		t.Fatalf("LoadMCPConfigFileForWorkDir: %v", err)
+	}
+	if len(resolved.WorkDirs) != 1 || resolved.WorkDirs[0] != wsDir {
+		t.Fatalf("relative workdir resolved to %v, want [%s]", resolved.WorkDirs, wsDir)
+	}
+	if resolved.ModulesDir != filepath.Join(cfgDir, "mods") {
+		t.Fatalf("relative modules_dir resolved to %q, want %q", resolved.ModulesDir, filepath.Join(cfgDir, "mods"))
+	}
+	if resolved.ArchiveDir != filepath.Join(cfgDir, "archives") {
+		t.Fatalf("relative archive.dir resolved to %q, want %q", resolved.ArchiveDir, filepath.Join(cfgDir, "archives"))
+	}
+
+	// Workspace .doro.json passed to --config must NOT allow allowed_paths, workdirs, or confine_workdir.
+	wsCfg := filepath.Join(wsDir, ".doro.json")
+	if err := os.WriteFile(wsCfg, []byte(`{"guardrails":{"allowed_paths":[".env"]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadMCPConfigFileForWorkDir(wsCfg, wsDir); !errors.Is(err, ErrWorkspaceAllowlistNotAllowed) {
+		t.Fatalf("expected ErrWorkspaceAllowlistNotAllowed for workspace .doro.json, got %v", err)
+	}
+
+	if err := os.WriteFile(wsCfg, []byte(`{"confine_workdir":false}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadMCPConfigFileForWorkDir(wsCfg, wsDir); !errors.Is(err, ErrWorkspaceConfinementNotAllowed) {
+		t.Fatalf("expected ErrWorkspaceConfinementNotAllowed for workspace .doro.json confine_workdir, got %v", err)
+	}
+
+	// Secondary workdir .doro.json MUST also be caught by LoadMCPConfigFileForWorkDirs.
+	if _, err := LoadMCPConfigFileForWorkDirs(wsCfg, []string{cfgDir, wsDir}); !errors.Is(err, ErrWorkspaceConfinementNotAllowed) {
+		t.Fatalf("expected ErrWorkspaceConfinementNotAllowed for secondary workdir .doro.json, got %v", err)
+	}
+	// .doro.json declaring workdir pointing to its own directory MUST also be caught even if caller passed a different workdir.
+	if err := os.WriteFile(wsCfg, []byte(`{"workdir":".","guardrails":{"allowed_paths":[".env"]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadMCPConfigFileForWorkDirs(wsCfg, []string{cfgDir}); !errors.Is(err, ErrWorkspaceAllowlistNotAllowed) {
+		t.Fatalf("expected ErrWorkspaceAllowlistNotAllowed for self-targeting .doro.json, got %v", err)
+	}
+}
+
+func TestApplyMCPConfigFile_NoArchiveFalsePreservesConfigArchiveDir(t *testing.T) {
+	cfg := ResolvedMCPConfig{
+		ArchiveDir: "/custom/archives",
+	}
+	common := DefaultCommonFlagsForMode(ModeMCP)
+	pool := DefaultMCPPoolFlags()
+	pool.NoArchive = false
+	pool.NoArchiveSet = true
+	visited := map[string]bool{"no-archive": true}
+
+	applyMCPConfigFile(cfg, &common, &pool, visited)
+	if pool.NoArchive {
+		t.Fatalf("expected NoArchive=false")
+	}
+	if pool.ArchiveDir != "/custom/archives" {
+		t.Fatalf("explicit --no-archive=false wiped config archive.dir: got %q, want /custom/archives", pool.ArchiveDir)
+	}
+}
+
+func TestMCPProtectedPathsBlockArchiveAndConfigRead(t *testing.T) {
+	ws := t.TempDir()
+	archDir := filepath.Join(ws, "state", "cold-archives")
+	if err := os.MkdirAll(archDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	archFile := filepath.Join(archDir, "sess.json")
+	if err := os.WriteFile(archFile, []byte(`{"secret":"state"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgFile := filepath.Join(ws, "config", "doro.mcp.json")
+	if err := os.MkdirAll(filepath.Dir(cfgFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgFile, []byte(`{"mcp_servers":["x=https://tok@example.com"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	siblingFile := filepath.Join(ws, "other", "doro.mcp.json")
+	if err := os.MkdirAll(filepath.Dir(siblingFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(siblingFile, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var protected []string
+	protected = append(protected, protectedPathVariants(archDir, ws)...)
+	protected = append(protected, protectedPathVariants(cfgFile, ws)...)
+
+	guard, err := preset.NewPathGuard([]string{ws}, true, preset.PathGuardConfig{
+		ProtectedPaths: protected,
+	})
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+	for _, target := range []string{archFile, cfgFile} {
+		abs, disp, rErr := guard.ResolvePath(target, false)
+		if rErr != nil {
+			t.Fatalf("ResolvePath(%q): %v", target, rErr)
+		}
+		err := guard.CheckOperation(preset.PathOpRead, disp, abs, disp)
+		if !errors.Is(err, preset.ErrPathGuardDenied) {
+			t.Fatalf("expected PathGuard to deny reading protected path %q, got %v", target, err)
+		}
+		if strings.Contains(err.Error(), ws) {
+			t.Fatalf("confined guardrail error leaked host workspace root %q: %v", ws, err)
+		}
+	}
+	// Sibling file with same basename in another directory must NOT be falsely blocked.
+	absSib, dispSib, rErr := guard.ResolvePath(siblingFile, false)
+	if rErr != nil {
+		t.Fatalf("ResolvePath(%q): %v", siblingFile, rErr)
+	}
+	if err := guard.CheckOperation(preset.PathOpRead, dispSib, absSib, dispSib); err != nil {
+		t.Fatalf("sibling file %q was falsely blocked by protected pattern: %v", siblingFile, err)
+	}
+}

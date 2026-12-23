@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -106,14 +107,24 @@ type ResolvedMCPConfig struct {
 // `doro mcp --config <path>` JSON file. Errors always pinpoint the offending field path
 // and redact embedded URL/header credentials or secrets.
 func LoadMCPConfigFile(path string) (ResolvedMCPConfig, error) {
-	return LoadMCPConfigFileForWorkDir(path, "")
+	return LoadMCPConfigFileForWorkDirs(path, nil)
 }
 
 // LoadMCPConfigFileForWorkDir loads and validates an MCP config file while enforcing
 // workspace `.doro.json` privilege boundaries when path resolves inside workDir.
+func LoadMCPConfigFileForWorkDir(path, workDir string) (ResolvedMCPConfig, error) {
+	if strings.TrimSpace(workDir) == "" {
+		return LoadMCPConfigFileForWorkDirs(path, nil)
+	}
+	return LoadMCPConfigFileForWorkDirs(path, []string{workDir})
+}
+
+// LoadMCPConfigFileForWorkDirs loads and validates an MCP config file while enforcing
+// workspace `.doro.json` privilege boundaries when path resolves inside any candidate
+// workspace directory (including any workdir/workdirs declared in the file itself).
 // Relative paths in the file (`workdir`, `workdirs`, `modules_dir`, `archive.dir`)
 // are resolved relative to the config file's directory.
-func LoadMCPConfigFileForWorkDir(path, workDir string) (ResolvedMCPConfig, error) {
+func LoadMCPConfigFileForWorkDirs(path string, workDirs []string) (ResolvedMCPConfig, error) {
 	cleanPath := strings.TrimSpace(path)
 	if cleanPath == "" {
 		return ResolvedMCPConfig{}, errors.New("mcp config: --config path must not be empty")
@@ -141,9 +152,29 @@ func LoadMCPConfigFileForWorkDir(path, workDir string) (ResolvedMCPConfig, error
 		return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: unexpected trailing JSON data", cleanPath)
 	}
 
-	// Enforce workspace .doro.json trust boundary so an untrusted repository config
-	// passed via --config cannot weaken path guardrails or confinement.
-	if isWorkspaceConfigPath(absPath, workDir) {
+	// Build full candidate workspace list (CLI/process workdirs plus any declared in file)
+	// so a workspace `.doro.json` in a secondary workdir or one that changes workdir
+	// cannot bypass workspace trust boundaries.
+	checkDirs := append([]string(nil), workDirs...)
+	if len(checkDirs) == 0 {
+		checkDirs = append(checkDirs, "")
+	}
+	if wd := strings.TrimSpace(file.WorkDir); wd != "" {
+		checkDirs = append(checkDirs, resolveConfigPath(wd, cfgDir))
+	}
+	for _, rawDir := range file.WorkDirs {
+		if d := strings.TrimSpace(rawDir); d != "" {
+			checkDirs = append(checkDirs, resolveConfigPath(d, cfgDir))
+		}
+	}
+	isWSConfig := false
+	for _, wd := range checkDirs {
+		if isWorkspaceConfigPath(absPath, wd) {
+			isWSConfig = true
+			break
+		}
+	}
+	if isWSConfig {
 		if file.Guardrails != nil && len(file.Guardrails.AllowedPaths) > 0 {
 			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: %w", cleanPath, ErrWorkspaceAllowlistNotAllowed)
 		}
@@ -329,25 +360,53 @@ func expandHomePath(p string) string {
 }
 
 // protectedPathVariants returns canonical absolute and symlink-resolved variants of p
-// so sensitive files/directories (like cold session archives and --config files) cannot
-// be read or modified by presets through alternate path spellings or symlinks.
-func protectedPathVariants(p string) []string {
+// (resolving existing symlink ancestors even when p itself does not exist yet).
+// When workDirs is non-empty and a variant resides inside a workspace root, a relative
+// path pattern is preferred so confined guardrail errors never leak host absolute paths.
+func protectedPathVariants(p string, workDirs ...string) []string {
 	trimmed := strings.TrimSpace(p)
 	if trimmed == "" {
 		return nil
 	}
 	expanded := expandHomePath(trimmed)
+	var canonicalWorkDirs []string
+	for _, wd := range workDirs {
+		wd = strings.TrimSpace(wd)
+		if wd == "" {
+			continue
+		}
+		if abs, err := filepath.Abs(wd); err == nil {
+			canonicalWorkDirs = appendUniqueStrings(canonicalWorkDirs, filepath.Clean(abs))
+			if eval := evalSymlinksWithAncestors(abs); eval != "" {
+				canonicalWorkDirs = appendUniqueStrings(canonicalWorkDirs, eval)
+			}
+		}
+	}
+
 	var out []string
 	add := func(cand string) {
 		cand = filepath.Clean(cand)
-		if cand == "" || slices.Contains(out, cand) {
+		if cand == "" {
 			return
 		}
-		out = append(out, cand)
+		// Prefer workspace-relative pattern when inside a workspace so confined errors
+		// do not expose host absolute path prefixes.
+		for _, root := range canonicalWorkDirs {
+			if rel, err := filepath.Rel(root, cand); err == nil && rel != "" && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+				relSlash := filepath.ToSlash(rel)
+				if !slices.Contains(out, relSlash) {
+					out = append(out, relSlash)
+				}
+				return
+			}
+		}
+		if !slices.Contains(out, cand) {
+			out = append(out, cand)
+		}
 	}
 	if abs, err := filepath.Abs(expanded); err == nil {
 		add(abs)
-		if eval, err := filepath.EvalSymlinks(abs); err == nil {
+		if eval := evalSymlinksWithAncestors(abs); eval != "" {
 			add(eval)
 		}
 	} else {
@@ -356,11 +415,44 @@ func protectedPathVariants(p string) []string {
 	return out
 }
 
-// mergeEnvOverrides overlays overrides onto base (replacing matching keys) before
-// ChildEnv re-enforces recursion-guard markers.
+// evalSymlinksWithAncestors resolves symlinks along path even if the leaf (or trailing
+// subdirectories) do not yet exist on disk, by resolving the deepest existing ancestor.
+func evalSymlinksWithAncestors(abs string) string {
+	clean := filepath.Clean(abs)
+	if eval, err := filepath.EvalSymlinks(clean); err == nil {
+		return filepath.Clean(eval)
+	}
+	var tail []string
+	cur := clean
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return ""
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if eval, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, eval)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...))
+		}
+	}
+}
+
+// mergeEnvOverrides overlays overrides onto base (replacing matching keys using
+// platform-appropriate case sensitivity) before ChildEnv re-enforces recursion-guard markers.
 func mergeEnvOverrides(base []string, overrides map[string]string) []string {
 	if len(overrides) == 0 {
 		return slices.Clone(base)
+	}
+	envKeyEqual := func(a, b string) bool {
+		if runtime.GOOS == "windows" {
+			return strings.EqualFold(a, b)
+		}
+		return a == b
 	}
 	out := make([]string, 0, len(base)+len(overrides))
 	for _, entry := range base {
@@ -368,7 +460,7 @@ func mergeEnvOverrides(base []string, overrides map[string]string) []string {
 		if ok {
 			replaced := false
 			for ovKey := range overrides {
-				if strings.EqualFold(k, ovKey) {
+				if envKeyEqual(k, ovKey) {
 					replaced = true
 					break
 				}
@@ -404,13 +496,13 @@ func cleanStringList(in []string) []string {
 }
 
 var (
-	secretQueryRe   = regexp.MustCompile(`(?i)([?&](?:token|api[-_]?key|apikey|key|secret|password|passwd|auth|access[-_]?token)=)([^&\s"']+)`)
-	secretAuthHdrRe = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*(?:(?:bearer|basic|token|digest|api[-_]?key)\s+)?)([^\s,"'}\]]+)`)
-	secretAPIHdrRe  = regexp.MustCompile(`(?i)((?:x-api-key|api-key|x-auth-token)\s*[:=]\s*)([^\s,"'}\]]+)`)
-	secretSchemeRe  = regexp.MustCompile(`(?i)\b((?:bearer|basic)\s+)([^\s,"'}\]]+)`)
-	secretFlagRe    = regexp.MustCompile(`(?i)(--?(?:api[-_]?key|apikey|token|secret|password|passwd|auth[-_]?token|access[-_]?token)(?:=|\s+))([^\s,"'}\]]+)`)
-	secretKeyValRe  = regexp.MustCompile(`(?i)\b([a-z0-9_-]*(?:api[-_]?key|apikey|secret|token|password|passwd|credential)[a-z0-9_-]*\s*[:=]\s*)([^\s,"'}\]]+)`)
-	urlInErrRe      = regexp.MustCompile(`https?://[^\s"']+`)
+	secretQueryRe   = regexp.MustCompile(`(?i)([?&](?:token|api[-_]?key|apikey|key|secret|password|passwd|auth|access[-_]?token)=)([^&\s"'\\]+)`)
+	secretAuthHdrRe = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*(?:(?:bearer|basic|token|digest|api[-_]?key)\s+)?)(?:\\?"[^"\\]+\\?"|\\?'[^'\\]+\\?'|[^\s,"'}\]]+)`)
+	secretAPIHdrRe  = regexp.MustCompile(`(?i)((?:x-api-key|api-key|x-auth-token)\s*[:=]\s*)(?:\\?"[^"\\]+\\?"|\\?'[^'\\]+\\?'|[^\s,"'}\]]+)`)
+	secretSchemeRe  = regexp.MustCompile(`(?i)\b((?:bearer|basic)\s+)(?:\\?"[^"\\]+\\?"|\\?'[^'\\]+\\?'|[^\s,"'}\]]+)`)
+	secretFlagRe    = regexp.MustCompile(`(?i)(--?(?:api[-_]?key|apikey|token|secret|password|passwd|auth[-_]?token|access[-_]?token)(?:=|\s+))(?:\\?"[^"\\]+\\?"|\\?'[^'\\]+\\?'|[^\s,"'}\]]+)`)
+	secretKeyValRe  = regexp.MustCompile(`(?i)\b([a-z0-9_-]*(?:api[-_]?key|apikey|secret|token|password|passwd|credential)[a-z0-9_-]*\s*[:=]\s*)(?:\\?"[^"\\]+\\?"|\\?'[^'\\]+\\?'|[^\s,"'}\]]+)`)
+	urlInErrRe      = regexp.MustCompile(`(?i)https?://[^\s"'\\]+`)
 )
 
 // redactSecretErrorText strips embedded URL userinfo/query tokens, Authorization/API headers,

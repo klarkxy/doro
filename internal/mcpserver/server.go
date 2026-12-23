@@ -377,6 +377,9 @@ func New(cfg Config) (*Server, error) {
 		if cfg.ModuleFactory != nil {
 			perVMReg, perVMCleanup, err := cfg.ModuleFactory(ctx, spec)
 			if err != nil {
+				if perVMCleanup != nil {
+					_ = perVMCleanup()
+				}
 				return nil, err
 			}
 			baseReg = perVMReg
@@ -455,10 +458,21 @@ func describeMCPCapabilities(reg mode.ModuleRegistry, hasModulesDir bool, virtua
 	}
 
 	var mountParts []string
-	if len(presets) > 0 && len(native) > 0 {
-		sorted := slices.Clone(presets)
-		slices.Sort(sorted)
-		mountParts = append(mountParts, fmt.Sprintf("presets (%s)", strings.Join(sorted, ", ")))
+	if len(presets) > 0 && reg != nil {
+		var verifiedPresets []string
+		for _, p := range presets {
+			name := strings.TrimSpace(p)
+			if name == "" || slices.Contains(verifiedPresets, name) {
+				continue
+			}
+			if _, ok := reg.LookupNative(name); ok {
+				verifiedPresets = append(verifiedPresets, name)
+			}
+		}
+		if len(verifiedPresets) > 0 {
+			slices.Sort(verifiedPresets)
+			mountParts = append(mountParts, fmt.Sprintf("presets (%s)", strings.Join(verifiedPresets, ", ")))
+		}
 	}
 	if len(native) > 0 {
 		mountParts = append(mountParts, fmt.Sprintf("mounted modules (%s)", strings.Join(native, ", ")))
@@ -675,10 +689,10 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 	}
 
 	// Non-blocking per-key serialization ensures concurrent calls to the same logical
-	// session return status: "busy" immediately and never race with hard-destroy
-	// cleanup or destroyedReason delivery.
-	if !s.tryAcquireKey(key) {
-		out := buildHostErrorOutput(key.Name, host.ErrSessionBusy)
+	// session return status: "busy" immediately (or "closed" if Server is closed) and
+	// never race with hard-destroy cleanup or destroyedReason delivery.
+	if acqErr := s.tryAcquireKey(key); acqErr != nil {
+		out := buildHostErrorOutput(key.Name, acqErr)
 		if debuglog.Enabled && s.debugRec != nil {
 			s.recordRunCode(start, in, out, true)
 		}
@@ -735,8 +749,9 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 	}
 
 	// If a hard timeout/interrupt destroyed the physical VM (not an explicit session.close()),
-	// close the logical session while holding this key's exclusive in-flight lock so no
-	// concurrent caller can wake a fresh VM underneath CloseSession.
+	// close the logical session using a detached bounded context while holding this key's
+	// exclusive in-flight lock so a canceled caller ctx cannot skip cleanup and no concurrent
+	// caller can wake a fresh VM underneath CloseSession.
 	if subRes.Result.SessionClosed && subRes.State != host.StateClosed {
 		reason := "was destroyed"
 		switch subRes.Result.Status {
@@ -745,8 +760,12 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 		case mode.StatusCanceled, mode.StatusInterrupted:
 			reason = "was interrupted and destroyed"
 		}
-		_ = s.hostMgr.CloseSession(ctx, key)
-		s.recordDestroyedReason(key, reason)
+		closeCtx, cancelClose := context.WithTimeout(context.Background(), 5*time.Second)
+		closeErr := s.hostMgr.CloseSession(closeCtx, key)
+		cancelClose()
+		if closeErr == nil || errors.Is(closeErr, host.ErrSessionNotFound) || errors.Is(closeErr, host.ErrSessionClosed) {
+			s.recordDestroyedReason(key, reason)
+		}
 	} else if (subRes.Result.Status == mode.StatusTimeout || subRes.Result.Status == mode.StatusInterrupted) && notice == "" {
 		notice = fmt.Sprintf("Execution stopped mid-turn (%s); partial state may have changed, and named session %q and its variables were preserved.", subRes.Result.Status, key.Name)
 	}
@@ -757,10 +776,22 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 	if subRes.State == host.StateClosed {
 		out.SessionClosed = true
 	}
-	if err != nil && out.Error == nil {
-		errOut := buildHostErrorOutput(key.Name, err)
-		out.Status = errOut.Status
-		out.Error = errOut.Error
+	if err != nil {
+		if out.Error == nil {
+			errOut := buildHostErrorOutput(key.Name, err)
+			out.Status = errOut.Status
+			out.Error = errOut.Error
+		} else if !strings.Contains(err.Error(), out.Error.Message) || err.Error() != out.Error.Error() {
+			// Preserve post-turn host errors (e.g. failed scheduled reset/close) alongside JS errors.
+			if strings.Contains(err.Error(), "\n") {
+				suffix := fmt.Sprintf("Post-turn session cleanup error: %v", err)
+				if out.Notice == "" {
+					out.Notice = suffix
+				} else {
+					out.Notice += " " + suffix
+				}
+			}
+		}
 	}
 	if debuglog.Enabled && s.debugRec != nil {
 		s.recordRunCode(start, in, out, err != nil)
@@ -803,20 +834,20 @@ func (s *Server) resolveSessionInput(ctx context.Context, rawSession string) (ho
 	return key, err
 }
 
-func (s *Server) tryAcquireKey(key host.SessionKey) bool {
+func (s *Server) tryAcquireKey(key host.SessionKey) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return false
+		return host.ErrHostClosed
 	}
 	if s.inFlightKeys == nil {
 		s.inFlightKeys = make(map[host.SessionKey]struct{})
 	}
 	if _, busy := s.inFlightKeys[key]; busy {
-		return false
+		return host.ErrSessionBusy
 	}
 	s.inFlightKeys[key] = struct{}{}
-	return true
+	return nil
 }
 
 func (s *Server) releaseKey(key host.SessionKey) {

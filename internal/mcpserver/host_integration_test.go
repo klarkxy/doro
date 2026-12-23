@@ -91,10 +91,15 @@ func TestMCPToolDescription_DynamicPresetsModulesAndDownstreamMCP(t *testing.T) 
 	}
 
 	// Unmounted Presets / MCPServerNames without backing registry entries MUST NOT be falsely advertised.
+	fooOnlyReg := mode.NewStaticRegistry(nil)
+	if err := fooOnlyReg.RegisterNative("foo", map[string]any{}); err != nil {
+		t.Fatal(err)
+	}
 	unmountedSrv, err := New(Config{
 		TrustMode:      true,
 		Presets:        []string{"coding"},
 		MCPServerNames: []string{"ghost"},
+		Modules:        fooOnlyReg,
 	})
 	if err != nil {
 		t.Fatalf("New unmountedSrv: %v", err)
@@ -522,9 +527,86 @@ func TestServer_RealSessionSlotArchiveAndRestore(t *testing.T) {
 	}
 }
 
+func TestServer_LocalCJSModuleSessionRestoreWritesGlobals(t *testing.T) {
+	archiveDir := t.TempDir()
+	workDir := t.TempDir()
+	modDir := t.TempDir()
+	// Local CommonJS module captures restore via its lexical localRequire("session") at top level,
+	// bypassing globalThis.require completely.
+	if err := writeFileForTest(modDir, "restorer.js", `
+		const { restore } = require("session");
+		module.exports = { doRestore: () => restore() };
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	srv1, err := New(Config{
+		TrustMode:  true,
+		WorkDirs:   []string{workDir},
+		ArchiveDir: archiveDir,
+		ModulesDir: modDir,
+	})
+	if err != nil {
+		t.Fatalf("New srv1: %v", err)
+	}
+	cs1, _, cleanup1 := connectTestClient(t, srv1)
+	if r, err := cs1.CallTool(ctx, &mcp.CallToolParams{
+		Name:      RunCodeToolName,
+		Arguments: map[string]any{"session": "cjs-restore", "code": `const secretNum = 1234; secretNum`},
+	}); err != nil || r.IsError {
+		t.Fatalf("seed failed: res=%+v err=%v", r, err)
+	}
+	cleanup1()
+
+	srv2, err := New(Config{
+		TrustMode:  true,
+		WorkDirs:   []string{workDir},
+		ArchiveDir: archiveDir,
+		ModulesDir: modDir,
+	})
+	if err != nil {
+		t.Fatalf("New srv2: %v", err)
+	}
+	cs2, _, cleanup2 := connectTestClient(t, srv2)
+	defer cleanup2()
+
+	// Beat 1 wakes the session.
+	if r, err := cs2.CallTool(ctx, &mcp.CallToolParams{
+		Name:      RunCodeToolName,
+		Arguments: map[string]any{"session": "cjs-restore", "code": `1`},
+	}); err != nil || r.IsError || decodeRunCodeOutput(t, r).Status != "session_archived" {
+		t.Fatalf("expected beat 1 session_archived: res=%+v err=%v", r, err)
+	}
+
+	// Beat 2 NEVER touches global session or top-level require("session"); it only calls restorer.js!
+	r2, err := cs2.CallTool(ctx, &mcp.CallToolParams{
+		Name: RunCodeToolName,
+		Arguments: map[string]any{
+			"session": "cjs-restore",
+			"code": `
+				const rep = await require("restorer").doRestore();
+				({ restored: rep.restored, secretNum: typeof secretNum === "number" ? secretNum : null })
+			`,
+		},
+	})
+	if err != nil || r2.IsError {
+		t.Fatalf("beat 2 via local CJS module failed: res=%+v err=%v", r2, err)
+	}
+	m := decodeRunCodeOutput(t, r2).Result.(map[string]any)
+	if m["secretNum"] != float64(1234) {
+		t.Fatalf("local CJS module session.restore() did not bind secretNum onto globalThis: %+v", m)
+	}
+}
+
 func TestServer_RuntimeIntrospectionHelpAndRequireHelpers(t *testing.T) {
 	modDir := t.TempDir()
 	if err := writeFileForTest(modDir, "helper.js", `module.exports = { greet: (n) => "hi " + n };`); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileForTest(modDir, "sideeffect.js", `globalThis.__sideEffectRan = true; module.exports = { ok: true };`); err != nil {
 		t.Fatal(err)
 	}
 	if err := writeFileForTest(modDir, "node_modules/coolpkg/index.js", `module.exports = { ok: true };`); err != nil {
@@ -562,6 +644,8 @@ func TestServer_RuntimeIntrospectionHelpAndRequireHelpers(t *testing.T) {
 			"code": `
 				const avail = require.available();
 				const before = require.list();
+				const unloadedHelp = help("sideeffect");
+				const sideEffectRan = !!globalThis.__sideEffectRan;
 				const h = require("helper");
 				const after = require.list();
 				const overview = help();
@@ -570,6 +654,8 @@ func TestServer_RuntimeIntrospectionHelpAndRequireHelpers(t *testing.T) {
 					avail,
 					before,
 					after,
+					unloadedHelp,
+					sideEffectRan,
 					greeted: h.greet("doro"),
 					overview,
 					modHelp
@@ -583,6 +669,12 @@ func TestServer_RuntimeIntrospectionHelpAndRequireHelpers(t *testing.T) {
 	m := decodeRunCodeOutput(t, r).Result.(map[string]any)
 	if m["greeted"] != "hi doro" {
 		t.Fatalf("helper module call failed: %+v", m)
+	}
+	if m["sideEffectRan"] != false {
+		t.Fatalf("help(\"sideeffect\") executed unloaded local module top-level code! %+v", m)
+	}
+	if uh, _ := m["unloadedHelp"].(string); !strings.Contains(uh, "not yet loaded") {
+		t.Fatalf("expected read-only unloaded notice from help(\"sideeffect\"), got %q", uh)
 	}
 	overview, _ := m["overview"].(string)
 	modHelp, _ := m["modHelp"].(string)

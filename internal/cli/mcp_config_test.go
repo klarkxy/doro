@@ -126,13 +126,13 @@ func TestLoadMCPConfigFile_RejectsUnknownFieldsConflictsAndRedactsSecrets(t *tes
 		t.Fatalf("expected locatable idle_ttl error, got %v", err)
 	}
 
-	// 6. Secret tokens in invalid mcp_servers spec MUST be redacted in error messages!
-	pSecret := writeCfg("secret-err.json", `{"mcp_servers":["bad_spec_without_equals https://sk_user_secret:top_secret_pw@mcp.example.com/sse?api_key=ghp_super_secret_token --api-key sk_flag_secret Authorization: Bearer sk_bearer_secret"]}`)
+	// 6. Secret tokens in invalid mcp_servers spec (including uppercase URL scheme and quoted flags/headers) MUST be redacted!
+	pSecret := writeCfg("secret-err.json", `{"mcp_servers":["bad_spec_without_equals HTTPS://sk_user_secret:top_secret_pw@mcp.example.com/sse?api_key=ghp_super_secret_token --api-key \"sk_quoted_flag_secret\" Authorization: Bearer \"sk_quoted_bearer_secret\""]}`)
 	_, err := LoadMCPConfigFile(pSecret)
 	if err == nil {
 		t.Fatalf("expected validation error for malformed mcp_servers spec")
 	}
-	for _, leaked := range []string{"sk_user_secret", "top_secret_pw", "ghp_super_secret_token", "sk_flag_secret", "sk_bearer_secret"} {
+	for _, leaked := range []string{"sk_user_secret", "top_secret_pw", "ghp_super_secret_token", "sk_quoted_flag_secret", "sk_quoted_bearer_secret"} {
 		if strings.Contains(err.Error(), leaked) {
 			t.Fatalf("config error leaked secret %q: %v", leaked, err)
 		}
@@ -205,6 +205,18 @@ func TestLoadMCPConfigFile_RelativePathsAndWorkspaceTrustBoundary(t *testing.T) 
 	if _, err := LoadMCPConfigFileForWorkDir(wsCfg, wsDir); !errors.Is(err, ErrWorkspaceConfinementNotAllowed) {
 		t.Fatalf("expected ErrWorkspaceConfinementNotAllowed for workspace .doro.json confine_workdir, got %v", err)
 	}
+
+	// Secondary workdir .doro.json MUST also be caught by LoadMCPConfigFileForWorkDirs.
+	if _, err := LoadMCPConfigFileForWorkDirs(wsCfg, []string{cfgDir, wsDir}); !errors.Is(err, ErrWorkspaceConfinementNotAllowed) {
+		t.Fatalf("expected ErrWorkspaceConfinementNotAllowed for secondary workdir .doro.json, got %v", err)
+	}
+	// .doro.json declaring workdir pointing to its own directory MUST also be caught even if caller passed a different workdir.
+	if err := os.WriteFile(wsCfg, []byte(`{"workdir":".","guardrails":{"allowed_paths":[".env"]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadMCPConfigFileForWorkDirs(wsCfg, []string{cfgDir}); !errors.Is(err, ErrWorkspaceAllowlistNotAllowed) {
+		t.Fatalf("expected ErrWorkspaceAllowlistNotAllowed for self-targeting .doro.json, got %v", err)
+	}
 }
 
 func TestApplyMCPConfigFile_NoArchiveFalsePreservesConfigArchiveDir(t *testing.T) {
@@ -242,8 +254,8 @@ func TestMCPProtectedPathsBlockArchiveAndConfigRead(t *testing.T) {
 	}
 
 	var protected []string
-	protected = append(protected, protectedPathVariants(archDir)...)
-	protected = append(protected, protectedPathVariants(cfgFile)...)
+	protected = append(protected, protectedPathVariants(archDir, ws)...)
+	protected = append(protected, protectedPathVariants(cfgFile, ws)...)
 
 	guard, err := preset.NewPathGuard([]string{ws}, true, preset.PathGuardConfig{
 		ProtectedPaths: protected,
@@ -256,8 +268,12 @@ func TestMCPProtectedPathsBlockArchiveAndConfigRead(t *testing.T) {
 		if rErr != nil {
 			t.Fatalf("ResolvePath(%q): %v", target, rErr)
 		}
-		if err := guard.CheckOperation(preset.PathOpRead, target, abs, disp); !errors.Is(err, preset.ErrPathGuardDenied) {
+		err := guard.CheckOperation(preset.PathOpRead, disp, abs, disp)
+		if !errors.Is(err, preset.ErrPathGuardDenied) {
 			t.Fatalf("expected PathGuard to deny reading protected path %q, got %v", target, err)
+		}
+		if strings.Contains(err.Error(), ws) {
+			t.Fatalf("confined guardrail error leaked host workspace root %q: %v", ws, err)
 		}
 	}
 }

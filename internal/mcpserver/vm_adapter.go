@@ -95,9 +95,50 @@ type mcpSessionVM struct {
 	inspectMu      sync.Mutex
 	inspectSink    []host.SlotEntry
 
-	inSubmit  atomic.Bool
-	closeOnce sync.Once
-	closeErr  error
+	inSubmit    atomic.Bool
+	closeMu     sync.Mutex
+	innerClosed bool
+	cleanupDone bool
+}
+
+type jsRestoreCtxKey struct{}
+
+func withJSWrapperRestore(ctx context.Context) context.Context {
+	return context.WithValue(ctx, jsRestoreCtxKey{}, true)
+}
+
+func isJSWrapperRestore(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(jsRestoreCtxKey{}).(bool)
+	return v
+}
+
+func parseMCPRestoreNamesArg(args []any) ([]string, error) {
+	if len(args) == 0 || args[0] == nil {
+		return nil, nil
+	}
+	switch v := args[0].(type) {
+	case string:
+		name := strings.TrimSpace(v)
+		if name == "" {
+			return nil, fmt.Errorf("%w: restore name must be non-empty", mode.ErrInvalidArgument)
+		}
+		return []string{name}, nil
+	case []any:
+		out := make([]string, 0, len(v))
+		for i, elem := range v {
+			s, ok := elem.(string)
+			if !ok || strings.TrimSpace(s) == "" {
+				return nil, fmt.Errorf("%w: restore names[%d] must be a non-empty string", mode.ErrInvalidArgument, i)
+			}
+			out = append(out, strings.TrimSpace(s))
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("%w: restore expects an optional string or string[]", mode.ErrInvalidArgument)
+	}
 }
 
 type mcpVMBuildConfig struct {
@@ -144,11 +185,41 @@ func newMCPSessionVM(ctx context.Context, cfg mcpVMBuildConfig) (*mcpSessionVM, 
 		},
 	}
 	if !cfg.Spec.Ephemeral && cfg.HostMgr != nil {
-		overlay.sessionExports = host.SessionModuleExports(cfg.HostMgr, cfg.Spec.Key)
+		exports := host.SessionModuleExports(cfg.HostMgr, cfg.Spec.Key)
+		// Wrap session.restore to tag the context with withJSWrapperRestore so RestoreSlots
+		// knows with certainty that our eagerly wrapped JS restore() is awaiting Values
+		// and will write them onto globalThis (as opposed to an external Go caller while
+		// a turn is busy).
+		ctrl := cfg.HostMgr.SessionControl(cfg.Spec.Key)
+		exports["restore"] = mode.NewFunc("session.restore", func(callCtx context.Context, args []any) (any, error) {
+			names, err := parseMCPRestoreNamesArg(args)
+			if err != nil {
+				return nil, err
+			}
+			rep, err := ctrl.Restore(withJSWrapperRestore(callCtx), names)
+			if err != nil {
+				return nil, err
+			}
+			raw, err := json.Marshal(rep)
+			if err != nil {
+				return nil, err
+			}
+			var plain map[string]any
+			if err := json.Unmarshal(raw, &plain); err != nil {
+				return nil, err
+			}
+			return plain, nil
+		})
+		overlay.sessionExports = exports
 	}
 
 	opts := cfg.ModeOpts
 	opts.Modules = overlay
+	// Eagerly priming the cached `session` native module during bootstrap consumes one
+	// loaded-module slot; preserve the caller's configured MaxModules budget.
+	if !cfg.Spec.Ephemeral && cfg.HostMgr != nil && opts.ModuleLimits.MaxModules > 0 {
+		opts.ModuleLimits.MaxModules++
+	}
 
 	inner, err := mode.New(opts)
 	if err != nil {
@@ -161,7 +232,8 @@ func newMCPSessionVM(ctx context.Context, cfg mcpVMBuildConfig) (*mcpSessionVM, 
 	_, vm.hasNativeRest = any(inner).(host.SlotRestorer)
 
 	available := collectAvailableModuleNames(overlay, cfg.VirtualModules)
-	if err := vm.bootstrap(ctx, available); err != nil {
+	nativeNames := overlay.ListNative()
+	if err := vm.bootstrap(ctx, available, nativeNames); err != nil {
 		_ = vm.Close()
 		return nil, fmt.Errorf("mcpserver: bootstrap VM: %w", err)
 	}
@@ -203,21 +275,25 @@ func (v *mcpSessionVM) Closed() bool {
 }
 
 func (v *mcpSessionVM) Close() error {
-	v.closeOnce.Do(func() {
-		var errs []error
-		if v.inner != nil {
-			if err := v.inner.Close(); err != nil {
-				errs = append(errs, err)
-			}
+	v.closeMu.Lock()
+	defer v.closeMu.Unlock()
+
+	var errs []error
+	if v.inner != nil && !v.innerClosed {
+		if err := v.inner.Close(); err != nil {
+			errs = append(errs, err)
+		} else {
+			v.innerClosed = true
 		}
-		if v.cleanup != nil {
-			if err := v.cleanup(); err != nil {
-				errs = append(errs, err)
-			}
+	}
+	if v.cleanup != nil && !v.cleanupDone {
+		if err := v.cleanup(); err != nil {
+			errs = append(errs, err)
+		} else {
+			v.cleanupDone = true
 		}
-		v.closeErr = errors.Join(errs...)
-	})
-	return v.closeErr
+	}
+	return errors.Join(errs...)
 }
 
 func (v *mcpSessionVM) Submit(ctx context.Context, req mode.Request) (mode.Result, error) {
@@ -232,17 +308,21 @@ func (v *mcpSessionVM) Submit(ctx context.Context, req mode.Request) (mode.Resul
 	return v.inner.Submit(ctx, req)
 }
 
-func (v *mcpSessionVM) bootstrap(ctx context.Context, available []string) error {
+func (v *mcpSessionVM) bootstrap(ctx context.Context, available, nativeNames []string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if available == nil {
 		available = []string{}
 	}
+	if nativeNames == nil {
+		nativeNames = []string{}
+	}
 	res, err := v.inner.Submit(ctx, mode.Request{
 		Code: mcpVMBootstrapJS,
 		Inputs: map[string]any{
 			"available":      available,
+			"native":         nativeNames,
 			"isNamed":        v.isNamed,
 			"nativeRestorer": v.hasNativeRest,
 		},
@@ -390,12 +470,28 @@ func (v *mcpSessionVM) RestoreSlots(ctx context.Context, values map[string]json.
 		return host.RestoreReport{Restored: []string{}, Skipped: skipped}, nil
 	}
 
-	// If we are inside an active JS Submit (e.g. `await session.restore()`), avoid reentrant
-	// inner.Submit (which would return ErrBusy); return validNames as Restored so Manager
-	// populates RestoreReport.Values and our JS wrapper binds them onto globalThis.
+	// When called from inside an active JS turn:
+	//   - If invoked via the JS session.restore HostFunc (marked by withJSWrapperRestore),
+	//     return validNames as Restored so Manager populates RestoreReport.Values and our
+	//     eagerly wrapped session.restore writes them onto globalThis (even when invoked
+	//     from inside a local CommonJS module via lexical localRequire("session")).
+	//   - If invoked externally from Go while a JS turn is running, do NOT falsely claim
+	//     slots were written; report them as skipped instead.
 	if v.inSubmit.Load() {
+		if isJSWrapperRestore(ctx) {
+			return host.RestoreReport{
+				Restored: validNames,
+				Skipped:  skipped,
+			}, nil
+		}
+		for _, name := range validNames {
+			skipped = append(skipped, host.SkippedBinding{
+				Name:   name,
+				Reason: "VM is currently executing a turn; snapshot value returned in values only",
+			})
+		}
 		return host.RestoreReport{
-			Restored: validNames,
+			Restored: []string{},
 			Skipped:  skipped,
 		}, nil
 	}
@@ -481,6 +577,7 @@ func isSafeJSBindingName(name string) bool {
 
 const mcpVMBootstrapJS = `(function() {
   const availableList = Array.isArray(inputs.available) ? inputs.available.slice() : [];
+  const nativeSet = new Set(Array.isArray(inputs.native) ? inputs.native : []);
   const isNamed = !!inputs.isNamed;
   const nativeRestorer = !!inputs.nativeRestorer;
   const loadedModules = new Set();
@@ -503,13 +600,23 @@ const mcpVMBootstrapJS = `(function() {
       }
       try {
         const desc = Object.getOwnPropertyDescriptor(globalThis, k);
-        if (desc && desc.configurable === false && desc.writable === false && !desc.set) {
+        if (desc && (desc.get || desc.set)) {
+          if (typeof desc.set === "function") {
+            globalThis[k] = vals[k];
+          } else if (desc.configurable) {
+            Object.defineProperty(globalThis, k, {
+              value: vals[k],
+              writable: true,
+              enumerable: true,
+              configurable: true
+            });
+          } else {
+            skipped.push({ name: k, reason: "binding already exists as read-only accessor" });
+            continue;
+          }
+        } else if (desc && desc.configurable === false && desc.writable === false) {
           skipped.push({ name: k, reason: "binding already exists as non-writable property" });
           continue;
-        }
-        if (desc && (desc.get || desc.set)) {
-          // Existing slot accessor (e.g. const/let/var); try assigning directly first.
-          globalThis[k] = vals[k];
         } else {
           Object.defineProperty(globalThis, k, {
             value: vals[k],
@@ -561,6 +668,19 @@ const mcpVMBootstrapJS = `(function() {
   }
 
   const origRequire = typeof globalThis.require === "function" ? globalThis.require : null;
+  // Eagerly prime & wrap the cached native "session" module exports in place BEFORE any user
+  // code runs, so even local CommonJS modules using their lexical localRequire("session")
+  // receive the wrapped restore() that writes restored bindings onto globalThis.
+  let primedSessionMod = null;
+  if (isNamed && origRequire) {
+    try {
+      primedSessionMod = wrapSessionModule(origRequire("session"));
+    } catch (_) {
+      primedSessionMod = null;
+    }
+  }
+
+  let installedRequire = origRequire;
   const needRequireHelpers = origRequire && (typeof origRequire.available !== "function" || typeof origRequire.list !== "function");
   if (origRequire && (needRequireHelpers || (isNamed && !nativeRestorer))) {
     const wrappedRequire = function(spec) {
@@ -588,10 +708,15 @@ const mcpVMBootstrapJS = `(function() {
       enumerable: false,
       configurable: true
     });
+    installedRequire = wrappedRequire;
   }
 
-  if (isNamed && typeof globalThis.session === "undefined" && typeof globalThis.require === "function") {
-    const getSess = function() { return globalThis.require("session"); };
+  if (isNamed && typeof globalThis.session === "undefined" && installedRequire) {
+    const capturedReq = installedRequire;
+    const getSess = function() {
+      if (primedSessionMod) return primedSessionMod;
+      return capturedReq("session");
+    };
     const sessionFacade = {
       archive: function() { return getSess().archive(); },
       restore: function() {
@@ -620,6 +745,7 @@ const mcpVMBootstrapJS = `(function() {
   if (typeof globalThis.help === "undefined") {
     baseline.push("help");
     const baselineSet = new Set(baseline);
+    const capturedReq = installedRequire;
     function isDoroSlotAccessor(d) {
       if (!d || typeof d.get !== "function" || typeof d.set !== "function") return false;
       try {
@@ -631,36 +757,62 @@ const mcpVMBootstrapJS = `(function() {
       }
     }
     function safeOwnKeys(obj) {
-      const out = [];
-      const names = Object.getOwnPropertyNames(obj);
-      const limit = Math.min(names.length, 64);
-      for (let i = 0; i < limit; i++) {
-        const k = names[i];
-        const d = Object.getOwnPropertyDescriptor(obj, k);
-        if (!d) continue;
-        if (d.get || d.set) {
-          out.push(k + " (accessor)");
-        } else {
-          out.push(k + " (" + typeof d.value + ")");
+      try {
+        const out = [];
+        const names = Object.getOwnPropertyNames(obj);
+        const limit = Math.min(names.length, 64);
+        for (let i = 0; i < limit; i++) {
+          const k = names[i];
+          const d = Object.getOwnPropertyDescriptor(obj, k);
+          if (!d) continue;
+          if (d.get || d.set) {
+            out.push(k + " (accessor)");
+          } else {
+            out.push(k + " (" + typeof d.value + ")");
+          }
         }
+        if (names.length > limit) {
+          out.push("... +" + (names.length - limit) + " more");
+        }
+        return out;
+      } catch (_) {
+        return ["<uninspectable object>"];
       }
-      if (names.length > limit) {
-        out.push("... +" + (names.length - limit) + " more");
+    }
+    function getLoadedList() {
+      if (capturedReq && typeof capturedReq.list === "function") {
+        try {
+          const l = capturedReq.list();
+          if (Array.isArray(l)) return l;
+        } catch (_) {}
       }
-      return out;
+      return Array.from(loadedModules).sort();
+    }
+    function getAvailableList() {
+      if (capturedReq && typeof capturedReq.available === "function") {
+        try {
+          const a = capturedReq.available();
+          if (Array.isArray(a)) return a;
+        } catch (_) {}
+      }
+      return availableList.slice();
     }
     const helpFn = function(topic) {
       if (topic !== undefined) {
         if (typeof topic === "string") {
           const name = topic.trim();
-          const avail = typeof globalThis.require === "function" && typeof globalThis.require.available === "function"
-            ? globalThis.require.available()
-            : availableList;
+          const avail = getAvailableList();
           if (avail.indexOf(name) === -1) {
             return "Module \"" + name + "\" is not available. Available modules: " + (avail.length ? avail.join(", ") : "(none)");
           }
+          const loaded = getLoadedList();
+          // Keep help() strictly read-only: only inspect native or already-loaded modules;
+          // never execute an unloaded local CommonJS module's top-level code.
+          if (!nativeSet.has(name) && loaded.indexOf(name) === -1) {
+            return "Local virtual module \"" + name + "\" is available (not yet loaded; call require(\"" + name + "\") to load it).";
+          }
           try {
-            const mod = globalThis.require(name);
+            const mod = name === "session" && primedSessionMod ? primedSessionMod : capturedReq(name);
             if (mod && (typeof mod === "object" || typeof mod === "function")) {
               return "Module \"" + name + "\" exports: " + safeOwnKeys(mod).join(", ");
             }
@@ -674,31 +826,41 @@ const mcpVMBootstrapJS = `(function() {
         }
         return "Value type: " + typeof topic;
       }
-      const avail = typeof globalThis.require === "function" && typeof globalThis.require.available === "function"
-        ? globalThis.require.available()
-        : availableList;
+      const avail = getAvailableList();
+      const loaded = getLoadedList();
       const userVars = [];
+      let totalUserVars = 0;
       const all = Object.getOwnPropertyNames(globalThis);
-      for (let i = 0; i < all.length && userVars.length < 32; i++) {
+      for (let i = 0; i < all.length; i++) {
         const k = all[i];
         if (baselineSet.has(k) || k.indexOf("__doro_") === 0) continue;
         const d = Object.getOwnPropertyDescriptor(globalThis, k);
         if (!d) continue;
+        let label = "";
         if (d.get || d.set) {
-          if (isDoroSlotAccessor(d)) {
-            userVars.push(k);
-          } else {
-            userVars.push(k + " (accessor)");
-          }
+          label = isDoroSlotAccessor(d) ? k : (k + " (accessor)");
         } else if (d.enumerable) {
-          userVars.push(k);
+          label = k;
+        }
+        if (label) {
+          totalUserVars++;
+          if (userVars.length < 32) {
+            userVars.push(label);
+          }
+        }
+      }
+      let globalsText = "(none)";
+      if (userVars.length > 0) {
+        globalsText = userVars.join(", ");
+        if (totalUserVars > userVars.length) {
+          globalsText += ", ... +" + (totalUserVars - userVars.length) + " more";
         }
       }
       const lines = [
         "doro MCP JavaScript window",
         "Available modules (require.available()): " + (avail.length ? avail.join(", ") : "(none)"),
-        "Loaded modules (require.list()): " + (loadedModules.size ? Array.from(loadedModules).sort().join(", ") : "(none)"),
-        "User globals: " + (userVars.length ? userVars.join(", ") : "(none)")
+        "Loaded modules (require.list()): " + (loaded.length ? loaded.join(", ") : "(none)"),
+        "User globals: " + globalsText
       ];
       if (isNamed) {
         lines.push("Named session controls: session.status(), session.history(limit?), session.archive(), session.restore(names?), session.reset(), session.close()");
@@ -973,12 +1135,23 @@ const mcpRestoreSlotsJS = `(function() {
     try {
       const val = JSON.parse(entries[k]);
       const desc = Object.getOwnPropertyDescriptor(globalThis, k);
-      if (desc && desc.configurable === false && desc.writable === false && !desc.set) {
+      if (desc && (desc.get || desc.set)) {
+        if (typeof desc.set === "function") {
+          globalThis[k] = val;
+        } else if (desc.configurable) {
+          Object.defineProperty(globalThis, k, {
+            value: val,
+            writable: true,
+            enumerable: true,
+            configurable: true
+          });
+        } else {
+          skipped.push({ name: k, reason: "binding already exists as read-only accessor" });
+          continue;
+        }
+      } else if (desc && desc.configurable === false && desc.writable === false) {
         skipped.push({ name: k, reason: "binding already exists as non-writable property" });
         continue;
-      }
-      if (desc && (desc.get || desc.set)) {
-        globalThis[k] = val;
       } else {
         Object.defineProperty(globalThis, k, {
           value: val,

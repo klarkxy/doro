@@ -809,7 +809,7 @@ func (a *App) runMCP(args []string) int {
 
 	// Load explicit `doro mcp --config <path>` (never touches model config / DORO_CONFIG).
 	if strings.TrimSpace(pool.ConfigPath) != "" {
-		mcpCfg, err := LoadMCPConfigFileForWorkDir(pool.ConfigPath, common.PrimaryWorkDir(a.workDir()))
+		mcpCfg, err := LoadMCPConfigFileForWorkDirs(pool.ConfigPath, common.EffectiveWorkDirs(a.workDir()))
 		if err != nil {
 			fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
 			return 2
@@ -875,17 +875,18 @@ func (a *App) runMCP(args []string) int {
 		archiveDir = defaultArchiveDir
 	}
 
+	workDirs := common.EffectiveWorkDirs(a.workDir())
 	// Protect cold session archive directories (both configured and default ~/.doro/sessions)
 	// and any explicit --config file from being read or modified by mounted presets.
 	var protectedInternal []string
 	if archiveDir != "" {
-		protectedInternal = append(protectedInternal, protectedPathVariants(archiveDir)...)
+		protectedInternal = append(protectedInternal, protectedPathVariants(archiveDir, workDirs...)...)
 	}
 	if defaultArchiveDir != "" {
-		protectedInternal = append(protectedInternal, protectedPathVariants(defaultArchiveDir)...)
+		protectedInternal = append(protectedInternal, protectedPathVariants(defaultArchiveDir, workDirs...)...)
 	}
 	if strings.TrimSpace(pool.ConfigPath) != "" {
-		protectedInternal = append(protectedInternal, protectedPathVariants(pool.ConfigPath)...)
+		protectedInternal = append(protectedInternal, protectedPathVariants(pool.ConfigPath, workDirs...)...)
 	}
 	if len(protectedInternal) > 0 {
 		common.Guardrails.ProtectedPaths = appendUniqueStrings(common.Guardrails.ProtectedPaths, protectedInternal...)
@@ -909,7 +910,6 @@ func (a *App) runMCP(args []string) int {
 		mcpNames = append(mcpNames, spec.Name)
 	}
 
-	workDirs := common.EffectiveWorkDirs(a.workDir())
 	debugRec := a.openDebugRecorder(ModeMCP, common, common.PrimaryWorkDir(a.workDir()))
 	defer debugRec.Close()
 

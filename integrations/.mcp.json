@@ -5,7 +5,9 @@
       "args": [
         "mcp",
         "--preset",
-        "coding"
+        "coding",
+        "--workdir",
+        "."
       ]
     }
   }

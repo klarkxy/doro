@@ -127,12 +127,12 @@ func TestLoadMCPConfigFile_RejectsUnknownFieldsConflictsAndRedactsSecrets(t *tes
 	}
 
 	// 6. Secret tokens in invalid mcp_servers spec (including uppercase URL scheme and quoted flags/headers) MUST be redacted!
-	pSecret := writeCfg("secret-err.json", `{"mcp_servers":["bad_spec_without_equals HTTPS://sk_user_secret:top_secret_pw@mcp.example.com/sse?api_key=ghp_super_secret_token --api-key \"sk_quoted_flag_secret\" Authorization: Bearer \"sk_quoted_bearer_secret\""]}`)
+	pSecret := writeCfg("secret-err.json", `{"mcp_servers":["bad_spec_without_equals HTTPS://sk_user_secret:top_secret_pw@mcp.example.com/sse?api_key=ghp_super_secret_token --api-key \"sk_quoted_flag_secret\" --github-api-key \"sk_compound_secret\" Authorization: Bearer \"sk_quoted_bearer_secret\""]}`)
 	_, err := LoadMCPConfigFile(pSecret)
 	if err == nil {
 		t.Fatalf("expected validation error for malformed mcp_servers spec")
 	}
-	for _, leaked := range []string{"sk_user_secret", "top_secret_pw", "ghp_super_secret_token", "sk_quoted_flag_secret", "sk_quoted_bearer_secret"} {
+	for _, leaked := range []string{"sk_user_secret", "top_secret_pw", "ghp_super_secret_token", "sk_quoted_flag_secret", "sk_compound_secret", "sk_quoted_bearer_secret"} {
 		if strings.Contains(err.Error(), leaked) {
 			t.Fatalf("config error leaked secret %q: %v", leaked, err)
 		}
@@ -240,7 +240,7 @@ func TestApplyMCPConfigFile_NoArchiveFalsePreservesConfigArchiveDir(t *testing.T
 
 func TestMCPProtectedPathsBlockArchiveAndConfigRead(t *testing.T) {
 	ws := t.TempDir()
-	archDir := filepath.Join(ws, "cold-archives")
+	archDir := filepath.Join(ws, "state", "cold-archives")
 	if err := os.MkdirAll(archDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -248,8 +248,18 @@ func TestMCPProtectedPathsBlockArchiveAndConfigRead(t *testing.T) {
 	if err := os.WriteFile(archFile, []byte(`{"secret":"state"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfgFile := filepath.Join(ws, "doro.mcp.json")
+	cfgFile := filepath.Join(ws, "config", "doro.mcp.json")
+	if err := os.MkdirAll(filepath.Dir(cfgFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(cfgFile, []byte(`{"mcp_servers":["x=https://tok@example.com"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	siblingFile := filepath.Join(ws, "other", "doro.mcp.json")
+	if err := os.MkdirAll(filepath.Dir(siblingFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(siblingFile, []byte(`{}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -275,5 +285,13 @@ func TestMCPProtectedPathsBlockArchiveAndConfigRead(t *testing.T) {
 		if strings.Contains(err.Error(), ws) {
 			t.Fatalf("confined guardrail error leaked host workspace root %q: %v", ws, err)
 		}
+	}
+	// Sibling file with same basename in another directory must NOT be falsely blocked.
+	absSib, dispSib, rErr := guard.ResolvePath(siblingFile, false)
+	if rErr != nil {
+		t.Fatalf("ResolvePath(%q): %v", siblingFile, rErr)
+	}
+	if err := guard.CheckOperation(preset.PathOpRead, dispSib, absSib, dispSib); err != nil {
+		t.Fatalf("sibling file %q was falsely blocked by protected pattern: %v", siblingFile, err)
 	}
 }

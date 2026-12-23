@@ -168,8 +168,9 @@ func LoadMCPConfigFileForWorkDirs(path string, workDirs []string) (ResolvedMCPCo
 		}
 	}
 	isWSConfig := false
+	resolvedAbsPath := evalSymlinksWithAncestors(absPath)
 	for _, wd := range checkDirs {
-		if isWorkspaceConfigPath(absPath, wd) {
+		if isWorkspaceConfigPath(absPath, wd) || (resolvedAbsPath != "" && isWorkspaceConfigPath(resolvedAbsPath, wd)) {
 			isWSConfig = true
 			break
 		}
@@ -389,15 +390,20 @@ func protectedPathVariants(p string, workDirs ...string) []string {
 		if cand == "" {
 			return
 		}
-		// Prefer workspace-relative pattern when inside a workspace so confined errors
-		// do not expose host absolute path prefixes.
-		for _, root := range canonicalWorkDirs {
-			if rel, err := filepath.Rel(root, cand); err == nil && rel != "" && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
-				relSlash := filepath.ToSlash(rel)
-				if !slices.Contains(out, relSlash) {
-					out = append(out, relSlash)
+		// Prefer workspace-relative pattern for nested paths in single-workspace setups
+		// so confined errors do not expose host absolute path prefixes, without creating
+		// basename-only patterns that could match unrelated files in sibling directories.
+		if len(workDirs) <= 1 {
+			for _, root := range canonicalWorkDirs {
+				if rel, err := filepath.Rel(root, cand); err == nil && rel != "" && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+					relSlash := filepath.ToSlash(rel)
+					if strings.Contains(relSlash, "/") {
+						if !slices.Contains(out, relSlash) {
+							out = append(out, relSlash)
+						}
+						return
+					}
 				}
-				return
 			}
 		}
 		if !slices.Contains(out, cand) {
@@ -500,7 +506,7 @@ var (
 	secretAuthHdrRe = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*(?:(?:bearer|basic|token|digest|api[-_]?key)\s+)?)(?:\\?"[^"\\]+\\?"|\\?'[^'\\]+\\?'|[^\s,"'}\]]+)`)
 	secretAPIHdrRe  = regexp.MustCompile(`(?i)((?:x-api-key|api-key|x-auth-token)\s*[:=]\s*)(?:\\?"[^"\\]+\\?"|\\?'[^'\\]+\\?'|[^\s,"'}\]]+)`)
 	secretSchemeRe  = regexp.MustCompile(`(?i)\b((?:bearer|basic)\s+)(?:\\?"[^"\\]+\\?"|\\?'[^'\\]+\\?'|[^\s,"'}\]]+)`)
-	secretFlagRe    = regexp.MustCompile(`(?i)(--?(?:api[-_]?key|apikey|token|secret|password|passwd|auth[-_]?token|access[-_]?token)(?:=|\s+))(?:\\?"[^"\\]+\\?"|\\?'[^'\\]+\\?'|[^\s,"'}\]]+)`)
+	secretFlagRe    = regexp.MustCompile(`(?i)(--?[a-z0-9_-]*(?:api[-_]?key|apikey|token|secret|password|passwd|auth[-_]?token|access[-_]?token)(?:=|\s+))(?:\\?"[^"\\]+\\?"|\\?'[^'\\]+\\?'|[^\s,"'}\]]+)`)
 	secretKeyValRe  = regexp.MustCompile(`(?i)\b([a-z0-9_-]*(?:api[-_]?key|apikey|secret|token|password|passwd|credential)[a-z0-9_-]*\s*[:=]\s*)(?:\\?"[^"\\]+\\?"|\\?'[^'\\]+\\?'|[^\s,"'}\]]+)`)
 	urlInErrRe      = regexp.MustCompile(`(?i)https?://[^\s"'\\]+`)
 )

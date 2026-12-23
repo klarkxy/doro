@@ -215,10 +215,14 @@ func newMCPSessionVM(ctx context.Context, cfg mcpVMBuildConfig) (*mcpSessionVM, 
 
 	opts := cfg.ModeOpts
 	opts.Modules = overlay
-	// Eagerly priming the cached `session` native module during bootstrap consumes one
-	// loaded-module slot; preserve the caller's configured MaxModules budget.
-	if !cfg.Spec.Ephemeral && cfg.HostMgr != nil && opts.ModuleLimits.MaxModules > 0 {
-		opts.ModuleLimits.MaxModules++
+	// Reserve internal module slots for the eagerly primed `session` module and the
+	// idle SlotInspector bridge so user code reaching MaxModules never breaks archiving.
+	if opts.ModuleLimits.MaxModules > 0 {
+		if !cfg.Spec.Ephemeral && cfg.HostMgr != nil {
+			opts.ModuleLimits.MaxModules += 2
+		} else {
+			opts.ModuleLimits.MaxModules++
+		}
 	}
 
 	inner, err := mode.New(opts)
@@ -487,7 +491,7 @@ func (v *mcpSessionVM) RestoreSlots(ctx context.Context, values map[string]json.
 		for _, name := range validNames {
 			skipped = append(skipped, host.SkippedBinding{
 				Name:   name,
-				Reason: "VM is currently executing a turn; snapshot value returned in values only",
+				Reason: "VM is currently executing a turn; cannot write slots while busy",
 			})
 		}
 		return host.RestoreReport{

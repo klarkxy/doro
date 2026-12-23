@@ -748,11 +748,12 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 		}
 	}
 
-	// If a hard timeout/interrupt destroyed the physical VM (not an explicit session.close()),
-	// close the logical session using a detached bounded context while holding this key's
-	// exclusive in-flight lock so a canceled caller ctx cannot skip cleanup and no concurrent
-	// caller can wake a fresh VM underneath CloseSession.
-	if subRes.Result.SessionClosed && subRes.State != host.StateClosed {
+	// If a hard timeout/interrupt destroyed the physical VM (not an explicit session.close()
+	// or a completed scheduled session.reset() that already attached a fresh VM), close the
+	// logical session using a detached bounded context while holding this key's exclusive
+	// in-flight lock so a canceled caller ctx cannot skip cleanup and no concurrent caller
+	// can wake a fresh VM underneath CloseSession.
+	if subRes.Result.SessionClosed && subRes.State != host.StateClosed && !(subRes.State == host.StateHot && subRes.Result.Status == mode.StatusCompleted) {
 		reason := "was destroyed"
 		switch subRes.Result.Status {
 		case mode.StatusTimeout:
@@ -766,7 +767,7 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 		if closeErr == nil || errors.Is(closeErr, host.ErrSessionNotFound) || errors.Is(closeErr, host.ErrSessionClosed) {
 			s.recordDestroyedReason(key, reason)
 		}
-	} else if (subRes.Result.Status == mode.StatusTimeout || subRes.Result.Status == mode.StatusInterrupted) && notice == "" {
+	} else if (subRes.Result.Status == mode.StatusTimeout || subRes.Result.Status == mode.StatusInterrupted) && !subRes.Result.SessionClosed && subRes.State == host.StateHot && notice == "" {
 		notice = fmt.Sprintf("Execution stopped mid-turn (%s); partial state may have changed, and named session %q and its variables were preserved.", subRes.Result.Status, key.Name)
 	}
 

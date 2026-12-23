@@ -166,6 +166,20 @@ func (r *Renderer) ColorEnabled() bool {
 	return r.theme.Enabled
 }
 
+// AgentCodeFoldLines returns the active Agent code folding threshold.
+func (r *Renderer) AgentCodeFoldLines() int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.agentCodeFoldLines
+}
+
+// ResultFoldLines returns the active result folding threshold.
+func (r *Renderer) ResultFoldLines() int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.resultFoldLines
+}
+
 // SetColor toggles ANSI color output dynamically.
 func (r *Renderer) SetColor(enabled bool) {
 	r.mu.Lock()

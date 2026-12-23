@@ -1,0 +1,1220 @@
+package window
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/tui"
+	"github.com/klarkxy/doro/mode"
+)
+
+const (
+	internalWindowModuleName     = "doro/window"
+	internalWindowDoroModuleName = "doro/window-doro"
+)
+
+const (
+	askSentinelUndefined = "__doro_ask_undefined__"
+	askSentinelTurnVar   = "__doro_ask_turn_var__"
+)
+
+// Config configures a Window coordinating `session`, `user`, and optional `doro`
+// participants over a persistent *mode.Session.
+type Config struct {
+	// HumanActor is the human participant's name (defaults to "user").
+	HumanActor string
+	// UserAsker handles `user.ask(question, opts?)` for the active frontend.
+	// Defaults to UnattendedUserAsker("unattended") when nil.
+	UserAsker UserAsker
+
+	// Agent optionally attaches the `doro` Agent participant. When Agent == nil or
+	// Agent.Client == nil, the window runs in pure REPL mode and comment-only input
+	// is a no-op with a one-time notice ("未配置模型").
+	Agent *DoroConfig
+
+	// ModeOptions configures the underlying *mode.Session (ReentrantActors always
+	// includes HumanActor so `user -> doro -> user.ask` nesting works).
+	ModeOptions mode.Options
+
+	// Renderer optionally shares the active *tui.Renderer (pass the same instance
+	// into tui.Config{Renderer: r}) so `session.set({ fold, color })` updates both
+	// terminal screen rendering and Agent context identically.
+	Renderer *tui.Renderer
+
+	// Read-only metadata surfaced by `session.status()`.
+	WorkDir           string
+	Presets           []string
+	Capabilities      []string
+	RegisteredModules []string
+	TrustMode         bool
+
+	// HostBridge and HostSessionControl attach the Window directly to a host.Manager
+	// logical session so Window and host.Manager execute on the exact same *mode.Session.
+	// Both must be provided together (setting only one is rejected by New).
+	HostBridge         *HostBridge
+	HostSessionControl *host.SessionControl
+
+	// SaveFileFunc authorizes and performs disk writes for `session.save(file)`
+	// (e.g., via PathGuardedSaveFileFunc(guard)). When nil, `session.save` is NOT
+	// mounted on `session` so zero-module / untrusted windows cannot write disk.
+	SaveFileFunc func(ctx context.Context, path string, content []byte) (string, error)
+}
+
+// Window coordinates a persistent JS session, its shared PublicRecord, the
+// `session`/`user`/`doro` global objects, comment-only `doro.ask` syntax sugar,
+// and implements tui.WindowBackend.
+type Window struct {
+	cfg      Config
+	renderer *tui.Renderer
+	record   *PublicRecord
+	user     *UserParticipant
+	doro     *DoroParticipant
+
+	// submitMu serializes top-level Window.Submit calls (non-blocking TryLock -> ErrBusy)
+	// so activeEmit, activeCancel, and per-turn state never interleave or race.
+	submitMu sync.Mutex
+
+	mu             sync.RWMutex
+	sessionID      string
+	vmGeneration   int
+	sess           *mode.Session
+	noModelNoticed bool
+	pendingAction  string // "", "reset", or "close"
+	pendingSess    *mode.Session
+	pendingSubID   uint64
+	pendingDone    chan struct{}
+	pendingErr     error
+	closed         bool
+
+	internalSubmitDepth atomic.Int32
+	submitSeq           atomic.Uint64
+
+	activeMu            sync.RWMutex
+	activeEmit          func(tui.WindowEvent) error
+	activeCancel        context.CancelFunc
+	activeToolCallID    string
+	activeExecDone      <-chan struct{}
+	activeTurnUsedDoro  bool
+	activeExitRequested bool
+	activeExitCode      int
+	activeSubmitID      uint64
+	inTopLevelSubmit    bool
+	lastDoroReply       string
+	hasLastDoroReply    bool
+}
+
+var _ tui.WindowBackend = (*Window)(nil)
+
+// New creates a Window, opens (or attaches via HostBridge to) its underlying
+// *mode.Session with reentrant `user` floor support, and mounts frozen
+// `session`, `user`, and (if configured) `doro` globals.
+func New(cfg Config) (*Window, error) {
+	if (cfg.HostSessionControl != nil) != (cfg.HostBridge != nil) {
+		return nil, fmt.Errorf("%w: HostBridge and HostSessionControl must be provided together so Window executes on the exact same host-managed VM", mode.ErrInvalidArgument)
+	}
+
+	humanActor := strings.TrimSpace(cfg.HumanActor)
+	if humanActor == "" {
+		humanActor = "user"
+	}
+	cfg.HumanActor = humanActor
+
+	asker := cfg.UserAsker
+	if asker == nil {
+		asker = UnattendedUserAsker("unattended")
+	}
+
+	renderer := cfg.Renderer
+	if renderer == nil {
+		renderer = tui.NewRenderer(nil, tui.RenderConfig{
+			Color:      false,
+			HumanActor: humanActor,
+		})
+	}
+
+	w := &Window{
+		cfg:          cfg,
+		renderer:     renderer,
+		record:       NewPublicRecord(renderer),
+		vmGeneration: 1,
+	}
+	w.user = &UserParticipant{
+		win:   w,
+		name:  humanActor,
+		asker: asker,
+	}
+	if cfg.Agent != nil && cfg.Agent.Client != nil {
+		doro, err := newDoroParticipant(w, *cfg.Agent)
+		if err != nil {
+			return nil, err
+		}
+		if doro.Name() == humanActor {
+			return nil, fmt.Errorf("%w: Agent.Name (%q) must differ from HumanActor (%q)", mode.ErrInvalidArgument, doro.Name(), humanActor)
+		}
+		w.doro = doro
+	}
+
+	if cfg.HostBridge != nil {
+		view, err := cfg.HostSessionControl.Status()
+		if err != nil {
+			return nil, fmt.Errorf("%w: HostSessionControl.Status failed: %v", mode.ErrInvalidArgument, err)
+		}
+		ctrlKey := host.SessionKey{Namespace: view.Namespace, Name: view.Name}.Normalize()
+		if ctrlKey != cfg.HostBridge.Key() {
+			return nil, fmt.Errorf("%w: HostBridge key %q does not match HostSessionControl key %q",
+				mode.ErrInvalidArgument, cfg.HostBridge.Key().String(), ctrlKey.String())
+		}
+		if err := cfg.HostBridge.attachWindow(w); err != nil {
+			return nil, err
+		}
+		w.sessionID = view.SessionID
+		w.vmGeneration = view.VMGeneration
+		// Seed PublicRecord with any prior persisted host history so `session.history()`,
+		// `session.show(n)`, and `session.status().turn_count` stay continuous with host.
+		if priorHist, histErr := cfg.HostSessionControl.History(0); histErr == nil && len(priorHist) > 0 {
+			for _, h := range priorHist {
+				actor := h.Participant
+				if actor == "" {
+					actor = humanActor
+				}
+				w.record.Append(PublicTurn{
+					TurnSeq:      int64(h.Turn),
+					Actor:        actor,
+					Timestamp:    h.Timestamp,
+					Code:         h.Code,
+					IsHuman:      actor == humanActor,
+					Status:       h.Status,
+					HasResult:    h.HasResult,
+					Result:       h.ResultSummary,
+					ErrorMessage: h.ErrorMessage,
+				})
+			}
+			// Mark pre-existing persisted host history as already seen so the first
+			// doro.ask() does not dump all old archived turns into its prompt; they
+			// remain queryable via session.history() and session.show(n).
+			if w.doro != nil {
+				w.doro.markSeen(w.record.LatestAppendedSeq())
+			}
+		}
+		return w, nil
+	}
+
+	if err := w.initStandaloneSession(false); err != nil {
+		return nil, err
+	}
+	return w, nil
+}
+
+func (w *Window) windowModuleExports() map[string]any {
+	exports := map[string]any{
+		"session": w.buildSessionExports(),
+		"user":    w.buildUserExports(),
+	}
+	if w.doro != nil {
+		exports["doro"] = w.buildDoroExports()
+	}
+	return exports
+}
+
+func (w *Window) createBootstrappedSession(baseOpts mode.Options) (*mode.Session, error) {
+	opts := baseOpts
+	if !slices.Contains(opts.ReentrantActors, w.user.Name()) {
+		opts.ReentrantActors = append(slices.Clone(opts.ReentrantActors), w.user.Name())
+	}
+	baseOnTurn := opts.OnTurnEvent
+	opts.OnTurnEvent = func(ev mode.TurnEvent) {
+		if w.isInternalSubmitActive() {
+			return
+		}
+		w.onTurnEvent(ev)
+		if baseOnTurn != nil {
+			baseOnTurn(ev)
+		}
+	}
+	baseOnExit := opts.OnExit
+	opts.OnExit = func(code int) {
+		w.recordExitRequest(code)
+		if baseOnExit != nil {
+			baseOnExit(code)
+		}
+	}
+	opts.Modules = &windowOverlayRegistry{
+		base:    opts.Modules,
+		name:    internalWindowModuleName,
+		exports: w.windowModuleExports(),
+	}
+
+	sess, err := mode.New(opts)
+	if err != nil {
+		return nil, fmt.Errorf("window: create session: %w", err)
+	}
+	if err := w.bootstrapSession(sess); err != nil {
+		_ = sess.Close()
+		return nil, err
+	}
+	return sess, nil
+}
+
+func (w *Window) bootstrapSession(sess *mode.Session) error {
+	// Mount frozen `session`, `user` (with native `_<turnSeq>` live-value wrapper
+	// for `user.ask`), and optional `doro`. Native `_`, `_n`, `_error`, `help`,
+	// `dir`, `sleep`, and `exit` are provided directly by mode.Session (#76).
+	bootstrap := `(() => {
+  const w = require("doro/window");
+
+  const rawUser = w.user;
+  const userObj = {
+    name: rawUser.name,
+    status: rawUser.status,
+    ask: async function ask(question, opts) {
+      const res = opts === undefined ? await rawUser.__askRaw(question) : await rawUser.__askRaw(question, opts);
+      if (res && typeof res === "object") {
+        if (res["` + askSentinelUndefined + `"] === true) {
+          return undefined;
+        }
+        if (typeof res["` + askSentinelTurnVar + `"] === "string") {
+          return globalThis[res["` + askSentinelTurnVar + `"]];
+        }
+      }
+      return res;
+    }
+  };
+
+  const defineRO = (name, val) => Object.defineProperty(globalThis, name, {
+    value: Object.freeze(val), writable: false, enumerable: true, configurable: false
+  });
+  defineRO("session", w.session);
+  defineRO("user", userObj);
+  if (w.doro) defineRO("doro", w.doro);
+})();`
+
+	w.internalSubmitDepth.Add(1)
+	defer w.internalSubmitDepth.Add(-1)
+
+	if _, err := sess.Submit(context.Background(), mode.Request{
+		Actor: w.user.Name(),
+		Code:  bootstrap,
+	}); err != nil {
+		return fmt.Errorf("window: mount globals: %w", err)
+	}
+	return nil
+}
+
+func (w *Window) ensureDoroMounted(sess *mode.Session) error {
+	code := `(() => {
+  if (typeof globalThis.doro === "undefined") {
+    const d = require("` + internalWindowDoroModuleName + `");
+    Object.defineProperty(globalThis, "doro", {
+      value: Object.freeze(d), writable: false, enumerable: true, configurable: false
+    });
+  }
+})();`
+	w.internalSubmitDepth.Add(1)
+	defer w.internalSubmitDepth.Add(-1)
+	_, err := sess.Submit(context.Background(), mode.Request{
+		Actor: w.user.Name(),
+		Code:  code,
+	})
+	return err
+}
+
+func (w *Window) isInternalSubmitActive() bool {
+	return w.internalSubmitDepth.Load() > 0
+}
+
+func (w *Window) initStandaloneSession(incrementGen bool) error {
+	sess, err := w.createBootstrappedSession(w.cfg.ModeOptions)
+	if err != nil {
+		return err
+	}
+
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		_ = sess.Close()
+		return mode.ErrClosed
+	}
+	old := w.sess
+	w.sess = sess
+	if w.sessionID == "" {
+		w.sessionID = sess.ID()
+	}
+	if incrementGen {
+		w.vmGeneration++
+	}
+	w.mu.Unlock()
+
+	if old != nil {
+		_ = old.Close()
+	}
+	return nil
+}
+
+func (w *Window) recordExitRequest(code int) {
+	w.activeMu.Lock()
+	if w.inTopLevelSubmit {
+		w.activeExitRequested = true
+		w.activeExitCode = code
+	}
+	w.activeMu.Unlock()
+}
+
+func (w *Window) activeTurnExit() (bool, int) {
+	w.activeMu.RLock()
+	defer w.activeMu.RUnlock()
+	return w.activeExitRequested, w.activeExitCode
+}
+
+// Session returns the current underlying *mode.Session.
+func (w *Window) Session() *mode.Session {
+	return w.currentSession()
+}
+
+func (w *Window) currentSession() *mode.Session {
+	if w.cfg.HostBridge != nil {
+		return w.cfg.HostBridge.CurrentSession()
+	}
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.sess
+}
+
+// Record returns the shared append-only PublicRecord.
+func (w *Window) Record() *PublicRecord {
+	return w.record
+}
+
+// User returns the human Participant.
+func (w *Window) User() *UserParticipant {
+	return w.user
+}
+
+// Doro returns the Agent Participant (nil in pure REPL mode without a model).
+func (w *Window) Doro() *DoroParticipant {
+	return w.doro
+}
+
+// Renderer returns the shared *tui.Renderer.
+func (w *Window) Renderer() *tui.Renderer {
+	return w.renderer
+}
+
+// Closed reports whether the Window has been explicitly closed.
+func (w *Window) Closed() bool {
+	w.mu.RLock()
+	closed := w.closed
+	w.mu.RUnlock()
+	return closed
+}
+
+// Close permanently closes the Window and its underlying *mode.Session.
+func (w *Window) Close() error {
+	w.mu.Lock()
+	w.closed = true
+	sess := w.sess
+	w.sess = nil
+	w.mu.Unlock()
+	if w.cfg.HostBridge != nil {
+		return w.cfg.HostBridge.CloseCurrentVMFor(w)
+	}
+	if sess != nil {
+		return sess.Close()
+	}
+	return nil
+}
+
+// HardInterrupt immediately terminates the active *mode.Session VM (tui.WindowBackend).
+// Unless the Window itself was explicitly closed, the next Submit rebuilds a fresh VM
+// (`vm_generation + 1`) so interactive TUI sessions can continue cleanly after Ctrl+C x2.
+func (w *Window) HardInterrupt() error {
+	if w.cfg.HostBridge != nil {
+		return w.cfg.HostBridge.CloseCurrentVMFor(w)
+	}
+	sess := w.currentSession()
+	if sess != nil {
+		return sess.Close()
+	}
+	return nil
+}
+
+func (w *Window) schedulePostTurnAction(sess *mode.Session, action string) {
+	w.activeMu.RLock()
+	subID := w.activeSubmitID
+	inTop := w.inTopLevelSubmit
+	w.activeMu.RUnlock()
+
+	w.mu.Lock()
+	w.pendingAction = action
+	w.pendingSess = sess
+	if inTop {
+		w.pendingSubID = subID
+	} else {
+		w.pendingSubID = 0
+	}
+	w.mu.Unlock()
+}
+
+// onTurnEvent executes any post-turn reset/close scheduled by a direct
+// `win.Session().Submit(...)` call outside `Window.Submit` immediately after
+// that root turn ends so pending actions never leak into a later unrelated turn.
+func (w *Window) onTurnEvent(ev mode.TurnEvent) {
+	if ev.Kind != mode.TurnEventEnd || ev.FloorDepth != 0 {
+		return
+	}
+	w.mu.Lock()
+	if w.pendingAction == "" || w.pendingSubID != 0 {
+		w.mu.Unlock()
+		return
+	}
+	act := w.pendingAction
+	w.pendingAction = ""
+	w.pendingSess = nil
+	done := make(chan struct{})
+	w.pendingDone = done
+	w.pendingErr = nil
+	w.mu.Unlock()
+
+	go func() {
+		var opErr error
+		switch act {
+		case "close":
+			if w.cfg.HostSessionControl != nil {
+				_, opErr = w.cfg.HostSessionControl.Close(context.Background())
+			}
+			if closeErr := w.Close(); closeErr != nil && opErr == nil {
+				opErr = closeErr
+			}
+		case "reset":
+			if w.cfg.HostSessionControl != nil {
+				_, opErr = w.cfg.HostSessionControl.Reset(context.Background())
+			} else {
+				opErr = w.initStandaloneSession(true)
+			}
+		}
+		w.mu.Lock()
+		w.pendingErr = opErr
+		if w.pendingDone == done {
+			w.pendingDone = nil
+		}
+		w.mu.Unlock()
+		close(done)
+	}()
+}
+
+func (w *Window) waitPendingAsyncAction(ctx context.Context) error {
+	w.mu.RLock()
+	done := w.pendingDone
+	w.mu.RUnlock()
+	if done == nil {
+		return nil
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	w.mu.Lock()
+	err := w.pendingErr
+	w.pendingErr = nil
+	w.mu.Unlock()
+	return err
+}
+
+func (w *Window) pendingActionForSession(sess *mode.Session) string {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if w.pendingAction != "" && (w.pendingSess == nil || w.pendingSess == sess) {
+		return w.pendingAction
+	}
+	return ""
+}
+
+func (w *Window) consumePendingAction(sess *mode.Session, subID uint64) string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.pendingAction != "" && w.pendingSubID == subID && (w.pendingSess == nil || w.pendingSess == sess) {
+		act := w.pendingAction
+		w.pendingAction = ""
+		w.pendingSess = nil
+		w.pendingSubID = 0
+		return act
+	}
+	return ""
+}
+
+func (w *Window) setLastDirectDoroReply(text string) {
+	w.activeMu.Lock()
+	w.lastDoroReply = text
+	w.hasLastDoroReply = true
+	w.activeMu.Unlock()
+}
+
+func (w *Window) lastDirectDoroReply() (string, bool) {
+	w.activeMu.RLock()
+	defer w.activeMu.RUnlock()
+	return w.lastDoroReply, w.hasLastDoroReply
+}
+
+func (w *Window) getActiveEmit() func(tui.WindowEvent) error {
+	w.activeMu.RLock()
+	defer w.activeMu.RUnlock()
+	return w.activeEmit
+}
+
+func (w *Window) cancelActiveSubmit() {
+	w.activeMu.RLock()
+	cancel := w.activeCancel
+	w.activeMu.RUnlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (w *Window) setActiveToolCallID(id string) string {
+	w.activeMu.Lock()
+	prev := w.activeToolCallID
+	w.activeToolCallID = id
+	w.activeMu.Unlock()
+	return prev
+}
+
+func (w *Window) getActiveToolCallID() string {
+	w.activeMu.RLock()
+	defer w.activeMu.RUnlock()
+	return w.activeToolCallID
+}
+
+func (w *Window) setActiveExecDone(ch <-chan struct{}) <-chan struct{} {
+	w.activeMu.Lock()
+	prev := w.activeExecDone
+	w.activeExecDone = ch
+	w.activeMu.Unlock()
+	return prev
+}
+
+func (w *Window) getActiveExecDone() <-chan struct{} {
+	w.activeMu.RLock()
+	defer w.activeMu.RUnlock()
+	return w.activeExecDone
+}
+
+func (w *Window) markActiveTurnUsedDoroAsk() {
+	w.activeMu.Lock()
+	w.activeTurnUsedDoro = true
+	w.activeMu.Unlock()
+}
+
+func (w *Window) ensureLiveSession(ctx context.Context) (*mode.Session, error) {
+	if err := w.waitPendingAsyncAction(ctx); err != nil {
+		return nil, err
+	}
+	if w.Closed() {
+		return nil, mode.ErrClosed
+	}
+	sess := w.currentSession()
+	if sess != nil && !sess.Closed() {
+		return sess, nil
+	}
+	// If the underlying VM died (e.g. HardInterrupt or stuck self-destroy) while
+	// the logical Window is still open, rebuild a fresh VM generation cleanly.
+	if w.cfg.HostSessionControl != nil {
+		if _, err := w.cfg.HostSessionControl.Reset(ctx); err != nil {
+			return nil, err
+		}
+		sess = w.currentSession()
+		if sess == nil || sess.Closed() {
+			return nil, mode.ErrClosed
+		}
+		return sess, nil
+	}
+	if err := w.initStandaloneSession(true); err != nil {
+		return nil, err
+	}
+	return w.currentSession(), nil
+}
+
+// Submit executes one user turn (JS code or comment-only `doro.ask` sugar) and
+// streams WindowEvents to emit, implementing tui.WindowBackend.
+// Concurrent top-level Submit calls return mode.ErrBusy immediately.
+func (w *Window) Submit(ctx context.Context, req tui.SubmitRequest, emit func(tui.WindowEvent) error) (tui.SubmitOutcome, error) {
+	if w.Closed() {
+		return tui.SubmitOutcome{SessionClosed: true, Exit: true}, mode.ErrClosed
+	}
+	if !w.submitMu.TryLock() {
+		return tui.SubmitOutcome{}, mode.ErrBusy
+	}
+	defer w.submitMu.Unlock()
+
+	if w.Closed() {
+		return tui.SubmitOutcome{SessionClosed: true, Exit: true}, mode.ErrClosed
+	}
+
+	actor := strings.TrimSpace(req.Actor)
+	if actor == "" {
+		actor = w.user.Name()
+	}
+	classification := req.Classification
+	if classification.Kind == tui.InputEmpty && strings.TrimSpace(req.Code) != "" {
+		classification = tui.ClassifyInput(req.Code)
+	}
+	if classification.Kind == tui.InputEmpty {
+		return tui.SubmitOutcome{}, nil
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	subID := w.submitSeq.Add(1)
+	w.activeMu.Lock()
+	w.activeEmit = emit
+	w.activeCancel = cancel
+	w.activeToolCallID = ""
+	w.activeTurnUsedDoro = false
+	w.activeExitRequested = false
+	w.activeExitCode = 0
+	w.activeSubmitID = subID
+	w.inTopLevelSubmit = true
+	w.lastDoroReply = ""
+	w.hasLastDoroReply = false
+	w.activeMu.Unlock()
+	defer func() {
+		w.activeMu.Lock()
+		w.activeEmit = nil
+		w.activeCancel = nil
+		w.activeToolCallID = ""
+		w.activeTurnUsedDoro = false
+		w.activeExitRequested = false
+		w.activeExitCode = 0
+		w.activeSubmitID = 0
+		w.inTopLevelSubmit = false
+		w.activeMu.Unlock()
+	}()
+
+	// Comment-only input: syntax sugar for `await doro.ask("...")`.
+	if classification.Kind == tui.InputCommentOnly {
+		// Empty-body comments like `//` or `/**/` are silent no-ops like blank input.
+		if strings.TrimSpace(classification.CommentText) == "" {
+			return tui.SubmitOutcome{}, nil
+		}
+		if w.doro == nil {
+			w.mu.Lock()
+			firstNotice := !w.noModelNoticed
+			w.noModelNoticed = true
+			w.mu.Unlock()
+			if firstNotice && emit != nil {
+				_ = emit(tui.WindowEvent{
+					Type:       tui.EventSystemNotice,
+					FloorDepth: req.FloorDepth,
+					Notice:     "未配置模型，注释不会发给 Agent",
+				})
+			}
+			return tui.SubmitOutcome{}, nil
+		}
+
+		quoted, err := json.Marshal(classification.CommentText)
+		if err != nil {
+			return tui.SubmitOutcome{}, err
+		}
+		execCode := fmt.Sprintf("await doro.ask(%s)", string(quoted))
+		return w.executeHumanTurn(runCtx, actor, req.FloorDepth, req.Code, execCode, classification.CommentText, true, req.AlreadyEchoed, emit)
+	}
+
+	return w.executeHumanTurn(runCtx, actor, req.FloorDepth, req.Code, req.Code, "", false, req.AlreadyEchoed, emit)
+}
+
+func (w *Window) executeHumanTurn(
+	ctx context.Context,
+	actor string,
+	floorDepth int,
+	displayCode string,
+	execCode string,
+	commentText string,
+	isCommentOnly bool,
+	alreadyEchoed bool,
+	emit func(tui.WindowEvent) error,
+) (tui.SubmitOutcome, error) {
+	sess, err := w.ensureLiveSession(ctx)
+	if err != nil {
+		return tui.SubmitOutcome{SessionClosed: true, Exit: w.Closed()}, err
+	}
+
+	// Emit EventInput before execution so PlainMode and structured consumers
+	// record human input consistently with interactive TTY echo.
+	if emit != nil {
+		_ = emit(tui.WindowEvent{
+			Type:          tui.EventInput,
+			Actor:         actor,
+			FloorDepth:    floorDepth,
+			Code:          displayCode,
+			IsHuman:       true,
+			IsCommentOnly: isCommentOnly,
+			AlreadyEchoed: alreadyEchoed,
+		})
+	}
+
+	// Reserve the single monotonic logical TurnSeq BEFORE executing so outer
+	// human turns always precede any nested doro/user turns in PublicRecord.
+	seq := w.record.NextSeq()
+	res, runErr := sess.Submit(ctx, mode.Request{
+		Actor: actor,
+		Code:  execCode,
+	})
+	if res.ExitRequested {
+		w.recordExitRequest(res.ExitCode)
+	}
+
+	// mode natively binds `_` and `_<res.TurnSeq>` to the live untruncated JS value
+	// for every completed turn with a result (single or multi-statement, including Preview).
+	valueBound := res.HasResult && !res.IsUndefined && !res.SessionClosed && res.Error == nil && runErr == nil && res.TurnSeq > 0
+
+	var toolErr *agent.ToolError
+	if res.Error != nil {
+		toolErr = &agent.ToolError{
+			Status:   string(res.Error.Status),
+			Message:  res.Error.Message,
+			Filename: res.Error.Filename,
+			Line:     res.Error.Line,
+			Column:   res.Error.Column,
+			Stack:    res.Error.Stack,
+		}
+	} else if runErr != nil {
+		toolErr = &agent.ToolError{
+			Status:  string(res.Status),
+			Message: runErr.Error(),
+		}
+	}
+
+	turn := PublicTurn{
+		TurnSeq:        seq,
+		VMSeq:          res.TurnSeq,
+		Actor:          actor,
+		FloorDepth:     floorDepth,
+		Code:           displayCode,
+		CommentText:    commentText,
+		IsHuman:        true,
+		IsCommentOnly:  isCommentOnly,
+		Status:         res.Status,
+		HasResult:      res.HasResult,
+		Result:         res.Value,
+		ValueAvailable: valueBound,
+		IsNull:         res.IsNull,
+		IsUndefined:    res.IsUndefined,
+		Preview:        res.Preview,
+		Truncated:      res.Truncated,
+		Logs:           res.Logs,
+		LogsTruncated:  res.LogsTruncated,
+		LogsDropped:    res.LogsDropped,
+		Error:          toolErr,
+	}
+	if toolErr != nil {
+		turn.ErrorMessage = toolErr.Message
+	}
+	seq = w.record.Append(turn)
+
+	w.activeMu.RLock()
+	usedDoro := w.activeTurnUsedDoro
+	w.activeMu.RUnlock()
+	if (isCommentOnly || usedDoro) && w.doro != nil && toolErr == nil {
+		w.doro.markSeen(seq)
+	}
+
+	if emit != nil {
+		tr := &agent.ToolCallResultEvent{
+			Status:        string(res.Status),
+			IsError:       toolErr != nil,
+			HasResult:     res.HasResult,
+			Result:        res.Value,
+			Preview:       res.Preview,
+			Truncated:     res.Truncated,
+			IsNull:        res.IsNull,
+			IsUndefined:   res.IsUndefined,
+			Logs:          res.Logs,
+			LogsTruncated: res.LogsTruncated,
+			LogsDropped:   res.LogsDropped,
+			StatePartial:  res.StatePartial,
+			SessionClosed: res.SessionClosed || sess.Closed(),
+			Error:         toolErr,
+		}
+		turnIdx := 0
+		if valueBound {
+			turnIdx = int(res.TurnSeq)
+		}
+		_ = emit(tui.WindowEvent{
+			Type:       tui.EventToolCallResult,
+			Actor:      actor,
+			FloorDepth: floorDepth,
+			TurnIndex:  turnIdx,
+			ShowIndex:  int(seq),
+			SourceCode: displayCode,
+			ToolResult: tr,
+		})
+	}
+
+	// Surface and record any background timer logs / unhandled promise rejections.
+	if len(res.BackgroundLogs) > 0 || res.BackgroundLogsTruncated || res.BackgroundLogsDropped > 0 {
+		w.record.Append(PublicTurn{
+			Actor:          actor,
+			FloorDepth:     floorDepth,
+			IsHuman:        true,
+			Status:         mode.StatusCompleted,
+			Logs:           res.BackgroundLogs,
+			LogsTruncated:  res.BackgroundLogsTruncated,
+			LogsDropped:    res.BackgroundLogsDropped,
+			BackgroundLogs: true,
+		})
+		if emit != nil {
+			_ = emit(tui.WindowEvent{
+				Type:       tui.EventBackgroundLogs,
+				Actor:      actor,
+				FloorDepth: floorDepth,
+				BackgroundLogs: &agent.BackgroundLogsEvent{
+					Entries:   res.BackgroundLogs,
+					Truncated: res.BackgroundLogsTruncated,
+					Dropped:   res.BackgroundLogsDropped,
+				},
+			})
+		}
+	}
+
+	// Execute any deferred post-turn `session.reset()` or `session.close()`,
+	// or honor JS `exit(code?)` (which leaves the frontend without deleting host archive).
+	w.activeMu.RLock()
+	subID := w.activeSubmitID
+	w.activeMu.RUnlock()
+	pending := w.consumePendingAction(sess, subID)
+	exited, exitCode := w.activeTurnExit()
+	outcome := tui.SubmitOutcome{
+		TurnIndex:     int(seq),
+		Exit:          exited,
+		ExitCode:      exitCode,
+		SessionClosed: res.SessionClosed || sess.Closed(),
+	}
+
+	switch pending {
+	case "close":
+		if w.cfg.HostSessionControl != nil {
+			if _, err := w.cfg.HostSessionControl.Close(context.Background()); err != nil {
+				return outcome, err
+			}
+		}
+		_ = w.Close()
+		outcome.SessionClosed = true
+		outcome.Exit = true
+	case "reset":
+		// Per API.md:143 & CLI.md:71, session.reset() rebuilds the live VM
+		// (`vm_generation + 1`) while preserving logical Session identity & PublicRecord.
+		if w.cfg.HostSessionControl != nil {
+			if _, err := w.cfg.HostSessionControl.Reset(context.Background()); err != nil {
+				return outcome, err
+			}
+		} else {
+			if err := w.initStandaloneSession(true); err != nil {
+				return outcome, err
+			}
+		}
+		outcome.SessionClosed = w.Closed()
+	default:
+		if exited {
+			// `exit(code)` leaves the interactive frontend and detaches/closes the local
+			// Window without deleting a Host-managed logical session's archive or live VM.
+			if w.cfg.HostBridge != nil {
+				w.mu.Lock()
+				w.closed = true
+				w.mu.Unlock()
+				w.cfg.HostBridge.detachWindow(w)
+				outcome.SessionClosed = false
+			} else {
+				_ = w.Close()
+				outcome.SessionClosed = true
+			}
+			outcome.Exit = true
+		}
+	}
+
+	return outcome, nil
+}
+
+func (w *Window) borrowForAgent(ctx context.Context, d *DoroParticipant, question string) (any, error) {
+	sess := w.currentSession()
+	if sess == nil || sess.Closed() {
+		return nil, mode.ErrClosed
+	}
+	return sess.BorrowFloor(ctx, mode.BorrowOptions{TargetActor: d.Name()}, func(floorCtx context.Context) (any, error) {
+		depth := sess.FloorDepth() - 1
+		if depth < 1 {
+			depth = 1
+		}
+		return d.runOnBorrowedFloor(floorCtx, sess, depth, question, w.getActiveEmit())
+	})
+}
+
+func (w *Window) askUser(ctx context.Context, u *UserParticipant, question string, secret bool) (any, error) {
+	sess := w.currentSession()
+	if sess == nil || sess.Closed() {
+		return nil, mode.ErrClosed
+	}
+	fromActor := ""
+	if top, ok := sess.FloorTop(); ok {
+		fromActor = top.Actor
+	}
+	w.mu.RLock()
+	sid := w.sessionID
+	w.mu.RUnlock()
+
+	return sess.BorrowFloor(ctx, mode.BorrowOptions{TargetActor: u.Name()}, func(floorCtx context.Context) (any, error) {
+		depth := sess.FloorDepth() - 1
+		if depth < 1 {
+			depth = 1
+		}
+		reply, err := u.asker(floorCtx, UserAskRequest{
+			SessionID:  sid,
+			ToolCallID: w.getActiveToolCallID(),
+			FromActor:  fromActor,
+			FloorDepth: depth,
+			Question:   question,
+			Secret:     secret,
+		})
+		if err != nil {
+			// Ctrl+C during nested prompting must interrupt the entire floor stack
+			// and wait for the asking turn's evalScope to finish aborting before
+			// returning, so the asking Agent's try/catch can NEVER race ahead and
+			// swallow the Ctrl+C rejection.
+			if errors.Is(err, tui.ErrInterrupted) {
+				execDone := w.getActiveExecDone()
+				sess.InterruptAll()
+				w.cancelActiveSubmit()
+				if execDone != nil {
+					timer := time.NewTimer(2 * time.Second)
+					select {
+					case <-execDone:
+					case <-timer.C:
+					}
+					timer.Stop()
+				}
+				return nil, context.Canceled
+			}
+			return nil, err
+		}
+		if reply.HasDirectValue || !reply.EvaluateAsJS {
+			return reply.DirectValue, nil
+		}
+
+		emit := w.getActiveEmit()
+
+		// TUI semantics: comment-only reply -> string; JS expression/script -> live evaluated value!
+		cls := tui.ClassifyInput(reply.RawInput)
+		if cls.Kind == tui.InputCommentOnly {
+			seq := w.record.NextSeq()
+			w.record.Append(PublicTurn{
+				TurnSeq:        seq,
+				Actor:          u.Name(),
+				FloorDepth:     depth,
+				Code:           reply.RawInput,
+				CommentText:    cls.CommentText,
+				IsHuman:        true,
+				IsCommentOnly:  true,
+				Status:         mode.StatusCompleted,
+				HasResult:      true,
+				Result:         cls.CommentText,
+				ValueAvailable: false,
+			})
+			if emit != nil {
+				_ = emit(tui.WindowEvent{
+					Type:          tui.EventInput,
+					Actor:         u.Name(),
+					FloorDepth:    depth,
+					Code:          reply.RawInput,
+					IsHuman:       true,
+					IsCommentOnly: true,
+				})
+			}
+			return cls.CommentText, nil
+		}
+		if cls.Kind == tui.InputEmpty {
+			return "", nil
+		}
+
+		if emit != nil {
+			_ = emit(tui.WindowEvent{
+				Type:       tui.EventInput,
+				Actor:      u.Name(),
+				FloorDepth: depth,
+				Code:       reply.RawInput,
+				IsHuman:    true,
+			})
+		}
+
+		// Execute reply verbatim on the borrowed `user` floor. mode natively binds
+		// `_<res.TurnSeq>` to the exact live JS value (even for multi-statement scripts,
+		// Map/Set/functions/circular objects, or >64 KiB strings that trigger Preview).
+		seq := w.record.NextSeq()
+		res, subErr := sess.Submit(floorCtx, mode.Request{
+			Actor: u.Name(),
+			Code:  reply.RawInput,
+		})
+		if res.ExitRequested {
+			w.recordExitRequest(res.ExitCode)
+		}
+
+		valueBound := res.HasResult && !res.IsUndefined && !res.SessionClosed && res.Error == nil && subErr == nil && res.TurnSeq > 0
+
+		var toolErr *agent.ToolError
+		if res.Error != nil {
+			toolErr = &agent.ToolError{
+				Status:   string(res.Error.Status),
+				Message:  res.Error.Message,
+				Filename: res.Error.Filename,
+				Line:     res.Error.Line,
+				Column:   res.Error.Column,
+				Stack:    res.Error.Stack,
+			}
+		} else if subErr != nil {
+			toolErr = &agent.ToolError{
+				Status:  string(res.Status),
+				Message: subErr.Error(),
+			}
+		}
+
+		w.record.Append(PublicTurn{
+			TurnSeq:        seq,
+			VMSeq:          res.TurnSeq,
+			Actor:          u.Name(),
+			FloorDepth:     depth,
+			Code:           reply.RawInput,
+			IsHuman:        true,
+			Status:         res.Status,
+			HasResult:      res.HasResult,
+			Result:         res.Value,
+			ValueAvailable: valueBound,
+			IsNull:         res.IsNull,
+			IsUndefined:    res.IsUndefined,
+			Preview:        res.Preview,
+			Truncated:      res.Truncated,
+			Logs:           res.Logs,
+			LogsTruncated:  res.LogsTruncated,
+			LogsDropped:    res.LogsDropped,
+			Error:          toolErr,
+		})
+
+		if emit != nil {
+			turnIdx := 0
+			if valueBound {
+				turnIdx = int(res.TurnSeq)
+			}
+			_ = emit(tui.WindowEvent{
+				Type:       tui.EventToolCallResult,
+				Actor:      u.Name(),
+				FloorDepth: depth,
+				TurnIndex:  turnIdx,
+				ShowIndex:  int(seq),
+				SourceCode: reply.RawInput,
+				ToolResult: &agent.ToolCallResultEvent{
+					Status:        string(res.Status),
+					IsError:       toolErr != nil,
+					HasResult:     res.HasResult,
+					Result:        res.Value,
+					Preview:       res.Preview,
+					Truncated:     res.Truncated,
+					IsNull:        res.IsNull,
+					IsUndefined:   res.IsUndefined,
+					Logs:          res.Logs,
+					LogsTruncated: res.LogsTruncated,
+					LogsDropped:   res.LogsDropped,
+					StatePartial:  res.StatePartial,
+					SessionClosed: res.SessionClosed || sess.Closed(),
+					Error:         toolErr,
+				},
+			})
+		}
+
+		if len(res.BackgroundLogs) > 0 || res.BackgroundLogsTruncated || res.BackgroundLogsDropped > 0 {
+			w.record.Append(PublicTurn{
+				Actor:          u.Name(),
+				FloorDepth:     depth,
+				IsHuman:        true,
+				Status:         mode.StatusCompleted,
+				Logs:           res.BackgroundLogs,
+				LogsTruncated:  res.BackgroundLogsTruncated,
+				LogsDropped:    res.BackgroundLogsDropped,
+				BackgroundLogs: true,
+			})
+			if emit != nil {
+				_ = emit(tui.WindowEvent{
+					Type:       tui.EventBackgroundLogs,
+					Actor:      u.Name(),
+					FloorDepth: depth,
+					BackgroundLogs: &agent.BackgroundLogsEvent{
+						Entries:   res.BackgroundLogs,
+						Truncated: res.BackgroundLogsTruncated,
+						Dropped:   res.BackgroundLogsDropped,
+					},
+				})
+			}
+		}
+
+		if subErr != nil {
+			return nil, subErr
+		}
+		if res.Error != nil {
+			return nil, fmt.Errorf("user.ask reply %s: %s", res.Error.Status, res.Error.Message)
+		}
+		if res.ExitRequested {
+			return nil, mode.ErrClosed
+		}
+		if res.SessionClosed {
+			return nil, mode.ErrClosed
+		}
+		if !res.HasResult || res.IsUndefined {
+			return map[string]any{askSentinelUndefined: true}, nil
+		}
+		if res.TurnSeq > 0 {
+			return map[string]any{askSentinelTurnVar: "_" + strconv.FormatInt(res.TurnSeq, 10)}, nil
+		}
+		return res.Value, nil
+	})
+}
+
+type windowOverlayRegistry struct {
+	base    mode.ModuleRegistry
+	name    string
+	exports map[string]any
+}
+
+func (o *windowOverlayRegistry) LookupNative(name string) (*mode.NativeModule, bool) {
+	if name == o.name {
+		return &mode.NativeModule{
+			Name:    o.name,
+			Exports: o.exports,
+		}, true
+	}
+	if o.base != nil {
+		return o.base.LookupNative(name)
+	}
+	return nil, false
+}
+
+func (o *windowOverlayRegistry) LoadSource(virtualPath string) ([]byte, error) {
+	if o.base != nil {
+		return o.base.LoadSource(virtualPath)
+	}
+	return nil, mode.ErrModuleNotFound
+}
+
+func (o *windowOverlayRegistry) ListNative() []string {
+	var names []string
+	if o.base != nil {
+		names = append(names, o.base.ListNative()...)
+	}
+	slices.Sort(names)
+	return names
+}

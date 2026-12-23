@@ -166,6 +166,30 @@ func (c *InterruptController) HandleCtrlC() InterruptAction {
 	return InterruptHard
 }
 
+// SoftInterruptNoTimer cancels the active turn context (marking SoftInterrupted)
+// without arming the automatic hard-destroy grace timer. Used when a nested
+// interactive prompt (such as `user.ask`) handles Ctrl+C and needs to unwind the
+// floor stack cleanly without risking a spurious 150ms grace_timeout window destroy.
+// A subsequent Ctrl+C via HandleCtrlC still escalates to InterruptHard.
+func (c *InterruptController) SoftInterruptNoTimer() InterruptAction {
+	c.mu.Lock()
+	if !c.executing {
+		c.mu.Unlock()
+		return InterruptClearBuffer
+	}
+	if !c.softSent {
+		c.softSent = true
+		cancel := c.turnCancel
+		c.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		return InterruptSoft
+	}
+	c.mu.Unlock()
+	return InterruptSoft
+}
+
 func (c *InterruptController) escalateHard(reason string, expectedStopCh chan struct{}) {
 	c.mu.Lock()
 	if !c.executing || c.graceStopCh != expectedStopCh || c.hardSent {

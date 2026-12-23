@@ -43,6 +43,7 @@ type WindowEvent struct {
 	Actor      string          `json:"actor,omitempty"`
 	FloorDepth int             `json:"floor_depth,omitempty"`
 	TurnIndex  int             `json:"turn_index,omitempty"`
+	ShowIndex  int             `json:"show_index,omitempty"`
 	Step       int             `json:"step,omitempty"`
 
 	// Input / code submission fields (used by EventInput and EventToolCallStart).
@@ -496,6 +497,7 @@ func (c *TUIConsumer) Consume(ev WindowEvent) error {
 			_, err := c.renderer.WriteResult(tr.Result, ResultRenderOptions{
 				FloorDepth:  ev.FloorDepth,
 				TurnIndex:   ev.TurnIndex,
+				ShowIndex:   ev.ShowIndex,
 				IsUndefined: tr.IsUndefined,
 				IsNull:      tr.IsNull,
 				Preview:     tr.Preview,
@@ -797,6 +799,7 @@ func (p *PlainConsumer) Consume(ev WindowEvent) error {
 			resOut, _ := p.renderer.RenderResult(tr.Result, ResultRenderOptions{
 				FloorDepth:  ev.FloorDepth,
 				TurnIndex:   ev.TurnIndex,
+				ShowIndex:   ev.ShowIndex,
 				IsUndefined: tr.IsUndefined,
 				IsNull:      tr.IsNull,
 				Preview:     tr.Preview,

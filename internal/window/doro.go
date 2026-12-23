@@ -1,0 +1,797 @@
+package window
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/llm"
+	"github.com/klarkxy/doro/internal/tui"
+	"github.com/klarkxy/doro/mode"
+)
+
+// DefaultMaxPublicContextBytes caps how many bytes of unseen public window
+// turns are injected into a single doro.ask() prompt before older turns are
+// summarized with an omission notice. Negative values disable the budget.
+const DefaultMaxPublicContextBytes = 64 * 1024
+
+// DoroConfig configures the `doro` Agent participant attached to a Window.
+type DoroConfig struct {
+	// Name defaults to "doro". Must differ from Config.HumanActor.
+	Name string
+	// Client is the LLM streaming client. When nil, the window runs in pure REPL mode.
+	Client llm.Client
+	// Model is the initial active model name. Required unless AllowedModels is non-empty.
+	Model string
+	// AllowedModels is the strict allowlist of pre-configured models that
+	// `doro.set({ model })` may switch between. When empty and Model != "",
+	// defaults to []string{Model}.
+	AllowedModels []string
+	// System is the optional system prompt supplied by the host.
+	System            string
+	MaxTokens         int
+	MaxSteps          int
+	MaxToolCalls      int
+	PermissionDecider agent.PermissionDecider
+
+	// ToolTimeout sets the per-tool-call soft timeout for Agent `run_code` calls.
+	// Zero defaults to agent.DefaultToolTimeout (30s) unless DisableToolTimeout is true.
+	ToolTimeout        time.Duration
+	DisableToolTimeout bool
+
+	// MaxPublicContextBytes bounds newly seen public turns injected per ask.
+	// Zero uses DefaultMaxPublicContextBytes (64 KiB); negative disables the cap.
+	MaxPublicContextBytes int
+}
+
+// DoroParticipant implements the Agent side (`doro`) of the unified Participant
+// contract. It maintains private LLM conversation history, tracks the last seen
+// public turn sequence (`lastSeenSeq`) for append-only incremental context, and
+// strictly rejects any privilege escalation in `doro.set(...)`.
+type DoroParticipant struct {
+	win                   *Window
+	name                  string
+	client                llm.Client
+	system                string
+	toolTimeout           time.Duration
+	maxPublicContextBytes int
+
+	mu            sync.Mutex
+	model         string
+	allowedModels []string
+	allowedSet    map[string]bool
+	maxTokens     int
+	maxSteps      int
+	maxToolCalls  int
+	decider       agent.PermissionDecider
+
+	history        []llm.Message
+	forgetGen      uint64
+	compactGen     uint64
+	lastSeenSeq    int64
+	totalSteps     int
+	totalToolCalls int
+}
+
+var _ Participant = (*DoroParticipant)(nil)
+
+func newDoroParticipant(win *Window, cfg DoroConfig) (*DoroParticipant, error) {
+	name := strings.TrimSpace(cfg.Name)
+	if name == "" {
+		name = "doro"
+	}
+
+	allowedSet := make(map[string]bool)
+	var allowed []string
+	addModel := func(m string) {
+		m = strings.TrimSpace(m)
+		if m != "" && !allowedSet[m] {
+			allowedSet[m] = true
+			allowed = append(allowed, m)
+		}
+	}
+	for _, m := range cfg.AllowedModels {
+		addModel(m)
+	}
+
+	model := strings.TrimSpace(cfg.Model)
+	// Only default AllowedModels to [Model] when AllowedModels was not supplied.
+	if len(allowed) == 0 && model != "" {
+		addModel(model)
+	}
+	if model == "" && len(allowed) > 0 {
+		model = allowed[0]
+	}
+	if model == "" {
+		return nil, fmt.Errorf("%w: Agent.Model or Agent.AllowedModels is required when Agent.Client is configured", mode.ErrInvalidArgument)
+	}
+
+	toolTimeout := cfg.ToolTimeout
+	if toolTimeout == 0 && !cfg.DisableToolTimeout {
+		toolTimeout = agent.DefaultToolTimeout
+	}
+	maxCtxBytes := cfg.MaxPublicContextBytes
+	if maxCtxBytes == 0 {
+		maxCtxBytes = DefaultMaxPublicContextBytes
+	}
+
+	return &DoroParticipant{
+		win:                   win,
+		name:                  name,
+		client:                cfg.Client,
+		system:                cfg.System,
+		toolTimeout:           toolTimeout,
+		maxPublicContextBytes: maxCtxBytes,
+		model:                 model,
+		allowedModels:         allowed,
+		allowedSet:            allowedSet,
+		maxTokens:             cfg.MaxTokens,
+		maxSteps:              cfg.MaxSteps,
+		maxToolCalls:          cfg.MaxToolCalls,
+		decider:               cfg.PermissionDecider,
+	}, nil
+}
+
+// Name returns the Agent participant's actor name (default "doro").
+func (d *DoroParticipant) Name() string {
+	return d.name
+}
+
+// Status returns read-only status metadata for `doro.status()`.
+func (d *DoroParticipant) Status() ParticipantStatus {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	allowed := slices.Clone(d.allowedModels)
+	if allowed == nil {
+		allowed = []string{}
+	}
+	return ParticipantStatus{
+		Name:            d.name,
+		Kind:            "agent",
+		Available:       d.client != nil,
+		Model:           d.model,
+		AllowedModels:   allowed,
+		ContextMessages: len(d.history),
+		LastSeenTurn:    d.lastSeenSeq,
+		Steps:           d.totalSteps,
+		ToolCalls:       d.totalToolCalls,
+	}
+}
+
+func (d *DoroParticipant) statusMap() map[string]any {
+	st := d.Status()
+	return map[string]any{
+		"name":             st.Name,
+		"kind":             st.Kind,
+		"available":        st.Available,
+		"model":            st.Model,
+		"allowed_models":   st.AllowedModels,
+		"context_messages": st.ContextMessages,
+		"last_seen_turn":   st.LastSeenTurn,
+		"steps":            st.Steps,
+		"tool_calls":       st.ToolCalls,
+	}
+}
+
+// Set updates strictly safe, non-privileged Agent settings (`{ model }`).
+// Attempting to modify trust, capabilities, presets, api_key, endpoint, or any
+// unknown key is strictly refused with ErrPrivilegeEscalation.
+func (d *DoroParticipant) Set(opts map[string]any) (map[string]any, error) {
+	if d.client == nil {
+		return nil, ErrModelNotConfigured
+	}
+	if len(opts) == 0 {
+		return nil, fmt.Errorf("%w: doro.set(opts) requires at least one allowed option (model)", mode.ErrInvalidArgument)
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	var nextModel string
+	hasModel := false
+	for k, v := range opts {
+		switch k {
+		case "model":
+			s, ok := v.(string)
+			if !ok || strings.TrimSpace(s) == "" {
+				return nil, fmt.Errorf("%w: doro.set({ model }) requires a non-empty string", mode.ErrInvalidArgument)
+			}
+			s = strings.TrimSpace(s)
+			if !d.allowedSet[s] {
+				return nil, fmt.Errorf("%w: %q is not in allowed models %v", ErrModelNotAllowed, s, d.allowedModels)
+			}
+			nextModel = s
+			hasModel = true
+		case "trust", "trust_mode", "api_key", "apiKey", "key", "endpoint", "base_url", "baseURL", "presets", "capabilities", "modules", "workdir", "workdirs":
+			return nil, fmt.Errorf("%w: doro.set() cannot modify %q (security/capability and credential settings are immutable inside the window)", ErrPrivilegeEscalation, k)
+		default:
+			return nil, fmt.Errorf("%w: doro.set() does not accept %q (only \"model\" is permitted)", ErrPrivilegeEscalation, k)
+		}
+	}
+
+	if hasModel {
+		d.model = nextModel
+	}
+	return map[string]any{
+		"model":          d.model,
+		"allowed_models": slices.Clone(d.allowedModels),
+	}, nil
+}
+
+// Compact trims older messages in the Agent's private conversation history while
+// preserving the most recent turns (keeping tool_call / tool_result pairs valid).
+func (d *DoroParticipant) Compact() map[string]any {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	before := len(d.history)
+	if before > 4 {
+		// Keep a valid suffix starting at a RoleUser message so tool_call/tool_result pairs stay intact.
+		cut := before - 4
+		for cut < before && d.history[cut].Role != llm.RoleUser {
+			cut++
+		}
+		if cut >= before {
+			for i := before - 5; i > 0; i-- {
+				if d.history[i].Role == llm.RoleUser {
+					cut = i
+					break
+				}
+			}
+		}
+		if cut > 0 && cut < before {
+			d.history = slices.Clone(d.history[cut:])
+			d.compactGen++
+		}
+	}
+	return map[string]any{
+		"before": before,
+		"after":  len(d.history),
+	}
+}
+
+// Forget clears the Agent's private conversation history and advances lastSeenSeq
+// to the latest appended public turn so future asks start cleanly.
+func (d *DoroParticipant) Forget() map[string]any {
+	d.mu.Lock()
+	before := len(d.history)
+	d.history = nil
+	d.forgetGen++
+	d.lastSeenSeq = d.win.record.LatestAppendedSeq()
+	lastSeen := d.lastSeenSeq
+	d.mu.Unlock()
+	return map[string]any{
+		"cleared_messages": before,
+		"last_seen_turn":   lastSeen,
+	}
+}
+
+// markSeen advances lastSeenSeq monotonically so originating ask turns already
+// answered by doro are not replayed as new unseen public turns.
+func (d *DoroParticipant) markSeen(seq int64) {
+	d.mu.Lock()
+	if seq > d.lastSeenSeq {
+		d.lastSeenSeq = seq
+	}
+	d.mu.Unlock()
+}
+
+// Ask lends the window floor to `doro` via mode.Session.BorrowFloor, appends any
+// newly seen public turns (folded identically to the screen) to `doro`'s context,
+// executes the Agent loop inside the shared window, and returns `doro`'s final text.
+//
+// When called directly from Go on an idle window (FloorDepth == 0), Ask starts
+// a root turn via Window.Submit so the floor stack is initialized properly.
+func (d *DoroParticipant) Ask(ctx context.Context, prompt string) (any, error) {
+	if d.client == nil {
+		return nil, ErrModelNotConfigured
+	}
+	question := strings.TrimSpace(prompt)
+	if question == "" {
+		return nil, fmt.Errorf("%w: doro.ask(msg) requires a non-empty prompt string", mode.ErrInvalidArgument)
+	}
+
+	if d.win.Closed() {
+		return nil, mode.ErrClosed
+	}
+
+	sess := d.win.currentSession()
+	// Route through root Window.Submit when idle OR when the underlying VM needs
+	// rebuild after HardInterrupt; capture the exact untruncated FinalText via
+	// Window's Go-side hook so >64 KiB replies never suffer mode.Result Preview truncation.
+	if sess == nil || sess.Closed() || sess.FloorDepth() == 0 {
+		quoted, err := json.Marshal(question)
+		if err != nil {
+			return nil, err
+		}
+		var (
+			gotVal any
+			gotErr error
+		)
+		_, submitErr := d.win.Submit(ctx, tui.SubmitRequest{
+			Actor:      d.win.user.Name(),
+			Code:       fmt.Sprintf("await doro.ask(%s)", string(quoted)),
+			FloorDepth: 0,
+		}, func(ev tui.WindowEvent) error {
+			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil && ev.Actor == d.win.user.Name() && ev.FloorDepth == 0 {
+				if ev.ToolResult.IsError && ev.ToolResult.Error != nil {
+					gotErr = fmt.Errorf("%s", ev.ToolResult.Error.Message)
+				} else if ev.ToolResult.HasResult {
+					gotVal = ev.ToolResult.Result
+				}
+			}
+			return nil
+		})
+		if submitErr != nil {
+			return nil, submitErr
+		}
+		if gotErr != nil {
+			return nil, gotErr
+		}
+		if fullText, ok := d.win.lastDirectDoroReply(); ok {
+			return fullText, nil
+		}
+		return gotVal, nil
+	}
+
+	return d.win.borrowForAgent(ctx, d, question)
+}
+
+func (d *DoroParticipant) runOnBorrowedFloor(
+	floorCtx context.Context,
+	sess *mode.Session,
+	floorDepth int,
+	question string,
+	emit func(tui.WindowEvent) error,
+) (string, error) {
+	d.mu.Lock()
+	model := d.model
+	maxTokens := d.maxTokens
+	maxSteps := d.maxSteps
+	maxToolCalls := d.maxToolCalls
+	decider := d.decider
+	prevHistory := slices.Clone(d.history)
+	startForgetGen := d.forgetGen
+	startCompactGen := d.compactGen
+	seenSeq := d.lastSeenSeq
+	d.mu.Unlock()
+
+	// Gather ONLY newly added public turns since lastSeenSeq (append-only for cache friendliness).
+	newPublicTurns := d.win.record.Since(seenSeq)
+	maxObservedSeq := seenSeq
+	if len(newPublicTurns) > 0 {
+		maxObservedSeq = newPublicTurns[len(newPublicTurns)-1].TurnSeq
+	}
+
+	var userMsgBuilder strings.Builder
+	budget := d.maxPublicContextBytes
+	if budget < 0 {
+		budget = 0
+	}
+	if summary := d.win.record.FormatTurnsForAgentWithBudget(newPublicTurns, budget); summary != "" {
+		userMsgBuilder.WriteString(summary)
+		userMsgBuilder.WriteString("\n\n")
+	}
+	userMsgBuilder.WriteString(question)
+
+	runner := &windowFloorRunner{
+		win:        d.win,
+		sess:       sess,
+		actor:      d.name,
+		floorDepth: floorDepth,
+	}
+
+	loop, err := agent.NewLoop(agent.Config{
+		Client:            d.client,
+		Runner:            runner,
+		Model:             model,
+		System:            d.system,
+		MaxTokens:         maxTokens,
+		ToolTimeout:       d.toolTimeout,
+		Budget:            agent.Budget{MaxSteps: maxSteps, MaxToolCalls: maxToolCalls},
+		PermissionDecider: decider,
+		InitialHistory:    prevHistory,
+	})
+	if err != nil {
+		return "", err
+	}
+
+	var agentEmit func(agent.Event) error
+	agentEmit = func(ev agent.Event) error {
+		switch ev.Type {
+		case agent.EventToolCallStart:
+			if ev.ToolCall != nil {
+				runner.recordCallStart(ev.ToolCall.CallID, ev.ToolCall.Code)
+			}
+		case agent.EventToolCallResult:
+			if ev.ToolResult != nil {
+				if _, exists := runner.turnSeqForCall(ev.ToolResult.CallID); !exists {
+					// Tool call was skipped before Execute (permission denied, unknown tool,
+					// or invalid arguments) yet rendered to screen -> record it in PublicRecord.
+					code := runner.codeForCall(ev.ToolResult.CallID)
+					turn := PublicTurn{
+						Actor:          d.name,
+						FloorDepth:     floorDepth,
+						Code:           code,
+						IsHuman:        false,
+						Status:         mode.Status(ev.ToolResult.Status),
+						HasResult:      ev.ToolResult.HasResult,
+						Result:         ev.ToolResult.Result,
+						ValueAvailable: false,
+						IsNull:         ev.ToolResult.IsNull,
+						IsUndefined:    ev.ToolResult.IsUndefined,
+						Preview:        ev.ToolResult.Preview,
+						Truncated:      ev.ToolResult.Truncated,
+						Logs:           ev.ToolResult.Logs,
+						LogsTruncated:  ev.ToolResult.LogsTruncated,
+						LogsDropped:    ev.ToolResult.LogsDropped,
+						Error:          ev.ToolResult.Error,
+					}
+					if ev.ToolResult.Error != nil {
+						turn.ErrorMessage = ev.ToolResult.Error.Message
+					}
+					seq := d.win.record.Append(turn)
+					runner.recordTurnSeq(ev.ToolResult.CallID, seq)
+				}
+			}
+		case agent.EventBackgroundLogs:
+			if ev.BackgroundLogs != nil && (len(ev.BackgroundLogs.Entries) > 0 || ev.BackgroundLogs.Truncated || ev.BackgroundLogs.Dropped > 0) {
+				d.win.record.Append(PublicTurn{
+					Actor:          d.name,
+					FloorDepth:     floorDepth,
+					IsHuman:        false,
+					Status:         mode.StatusCompleted,
+					Logs:           ev.BackgroundLogs.Entries,
+					LogsTruncated:  ev.BackgroundLogs.Truncated,
+					LogsDropped:    ev.BackgroundLogs.Dropped,
+					BackgroundLogs: true,
+				})
+			}
+		}
+
+		if emit == nil {
+			return nil
+		}
+		we := tui.FromAgentEvent(d.name, floorDepth, ev)
+		if ev.Type == agent.EventToolCallResult && ev.ToolResult != nil {
+			if seq, ok := runner.turnSeqForCall(ev.ToolResult.CallID); ok {
+				we.ShowIndex = int(seq)
+			}
+			if vmSeq, ok := runner.vmSeqForCall(ev.ToolResult.CallID); ok {
+				if runner.valueBoundForCall(ev.ToolResult.CallID) {
+					we.TurnIndex = int(vmSeq)
+				}
+			}
+		}
+		return emit(we)
+	}
+
+	res, runErr := loop.RunTurn(floorCtx, agent.TurnInput{UserMessage: userMsgBuilder.String()}, agentEmit)
+
+	// Detect early exit before agent.Loop.finish committed history (e.g., emit callback error).
+	// In that case, do NOT overwrite d.history or advance lastSeenSeq so unseen turns are not lost.
+	historyCommitted := res.StopReason != ""
+
+	d.mu.Lock()
+	d.totalSteps += res.Steps
+	d.totalToolCalls += res.ToolCalls
+	if historyCommitted {
+		loopHist := loop.History()
+		switch {
+		case d.forgetGen != startForgetGen:
+			// Mid-ask doro.forget() explicitly cleared private history; do not overwrite it,
+			// and advance lastSeenSeq past the forget turn itself so it is not replayed.
+			latestSeq := d.win.record.LatestAppendedSeq()
+			if maxObservedSeq > latestSeq {
+				latestSeq = maxObservedSeq
+			}
+			if latestSeq > d.lastSeenSeq {
+				d.lastSeenSeq = latestSeq
+			}
+		case d.compactGen != startCompactGen:
+			// Mid-ask doro.compact() trimmed older messages; preserve compacted prefix
+			// and append only the new messages generated during this turn.
+			if len(loopHist) > len(prevHistory) {
+				d.history = append(d.history, loopHist[len(prevHistory):]...)
+			}
+			latestSeq := d.win.record.LatestAppendedSeq()
+			if maxObservedSeq > latestSeq {
+				latestSeq = maxObservedSeq
+			}
+			if latestSeq > d.lastSeenSeq {
+				d.lastSeenSeq = latestSeq
+			}
+		default:
+			d.history = loopHist
+			latestSeq := d.win.record.LatestAppendedSeq()
+			if maxObservedSeq > latestSeq {
+				latestSeq = maxObservedSeq
+			}
+			if latestSeq > d.lastSeenSeq {
+				d.lastSeenSeq = latestSeq
+			}
+		}
+	}
+	d.mu.Unlock()
+
+	if historyCommitted {
+		d.win.markActiveTurnUsedDoroAsk()
+	}
+
+	if runErr != nil {
+		return "", runErr
+	}
+	if res.StopReason != agent.StopCompleted {
+		if res.Err != nil {
+			if res.Error != "" {
+				return "", fmt.Errorf("doro stopped (%s): %s: %w", res.StopReason, res.Error, res.Err)
+			}
+			return "", fmt.Errorf("doro stopped (%s): %w", res.StopReason, res.Err)
+		}
+		if res.Error != "" {
+			return "", fmt.Errorf("doro stopped (%s): %s", res.StopReason, res.Error)
+		}
+		return "", fmt.Errorf("doro stopped (%s)", res.StopReason)
+	}
+	d.win.setLastDirectDoroReply(res.FinalText)
+	return res.FinalText, nil
+}
+
+// windowFloorRunner executes `run_code` calls from agent.Loop directly inside
+// the borrowed floor frame of a fixed *mode.Session, recording every turn in
+// PublicRecord and binding `_n` / `_`.
+type windowFloorRunner struct {
+	win        *Window
+	sess       *mode.Session
+	actor      string
+	floorDepth int
+
+	mu           sync.Mutex
+	callTurnSeq  map[string]int64
+	callVMSeq    map[string]int64
+	callCode     map[string]string
+	callValBound map[string]bool
+}
+
+func (r *windowFloorRunner) Closed() bool {
+	exited, _ := r.win.activeTurnExit()
+	return exited || r.win.Closed() || r.sess == nil || r.sess.Closed()
+}
+
+func (r *windowFloorRunner) recordCallStart(callID, code string) {
+	if callID == "" {
+		return
+	}
+	r.mu.Lock()
+	if r.callCode == nil {
+		r.callCode = make(map[string]string)
+	}
+	r.callCode[callID] = code
+	r.mu.Unlock()
+}
+
+func (r *windowFloorRunner) codeForCall(callID string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.callCode == nil {
+		return ""
+	}
+	return r.callCode[callID]
+}
+
+func (r *windowFloorRunner) recordTurnSeq(callID string, seq int64) {
+	if callID == "" {
+		return
+	}
+	r.mu.Lock()
+	if r.callTurnSeq == nil {
+		r.callTurnSeq = make(map[string]int64)
+	}
+	r.callTurnSeq[callID] = seq
+	r.mu.Unlock()
+}
+
+func (r *windowFloorRunner) turnSeqForCall(callID string) (int64, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.callTurnSeq == nil {
+		return 0, false
+	}
+	seq, ok := r.callTurnSeq[callID]
+	return seq, ok
+}
+
+func (r *windowFloorRunner) vmSeqForCall(callID string) (int64, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.callVMSeq == nil {
+		return 0, false
+	}
+	seq, ok := r.callVMSeq[callID]
+	return seq, ok
+}
+
+func (r *windowFloorRunner) valueBoundForCall(callID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.callValBound == nil {
+		return false
+	}
+	return r.callValBound[callID]
+}
+
+func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) (agent.ExecResult, error) {
+	sess := r.sess
+	if sess == nil || sess.Closed() {
+		return agent.ExecResult{
+			Status:            agent.StatusCapabilityMissing,
+			SessionClosed:     true,
+			CapabilityMissing: true,
+			Error: &agent.ToolError{
+				Status:  agent.StatusCapabilityMissing,
+				Code:    "no_session",
+				Message: "no runtime window is attached",
+			},
+		}, agent.ErrCapabilityMissing
+	}
+
+	// Refuse additional run_code steps once session.reset() or session.close()
+	// has been scheduled on this VM so Agent stops cleanly before the VM recycles.
+	if pending := r.win.pendingActionForSession(sess); pending != "" {
+		msg := fmt.Sprintf("session.%s() is already scheduled for this turn; finish your reply so the action can take effect", pending)
+		return agent.ExecResult{
+			Status: string(mode.StatusRuntimeError),
+			Error: &agent.ToolError{
+				Status:  string(mode.StatusRuntimeError),
+				Code:    "session_action_pending",
+				Message: msg,
+			},
+		}, fmt.Errorf("window: %s", msg)
+	}
+
+	prevCallID := r.win.setActiveToolCallID(req.CallID)
+	defer r.win.setActiveToolCallID(prevCallID)
+
+	execDone := make(chan struct{})
+	prevExecDone := r.win.setActiveExecDone(execDone)
+	defer func() {
+		r.win.setActiveExecDone(prevExecDone)
+		close(execDone)
+	}()
+
+	seq := r.win.record.NextSeq()
+	res, err := sess.Submit(ctx, mode.Request{
+		Actor:   r.actor,
+		Code:    req.Code,
+		Inputs:  req.Inputs,
+		Timeout: req.Timeout,
+	})
+	if res.ExitRequested {
+		r.win.recordExitRequest(res.ExitCode)
+		exitErr := &agent.ToolError{
+			Status:  string(mode.StatusClosed),
+			Code:    "exit_requested",
+			Message: fmt.Sprintf("exit(%d) requested", res.ExitCode),
+		}
+		seq = r.win.record.Append(PublicTurn{
+			TurnSeq:       seq,
+			VMSeq:         res.TurnSeq,
+			Actor:         r.actor,
+			FloorDepth:    r.floorDepth,
+			Code:          req.Code,
+			IsHuman:       false,
+			Status:        mode.StatusClosed,
+			Logs:          res.Logs,
+			LogsTruncated: res.LogsTruncated,
+			LogsDropped:   res.LogsDropped,
+			Error:         exitErr,
+			ErrorMessage:  exitErr.Message,
+		})
+		r.mu.Lock()
+		if r.callTurnSeq == nil {
+			r.callTurnSeq = make(map[string]int64)
+		}
+		r.callTurnSeq[req.CallID] = seq
+		r.mu.Unlock()
+		return agent.ExecResult{
+			SessionID:               res.SessionID,
+			Status:                  string(mode.StatusClosed),
+			Logs:                    res.Logs,
+			LogsTruncated:           res.LogsTruncated,
+			LogsDropped:             res.LogsDropped,
+			BackgroundLogs:          res.BackgroundLogs,
+			BackgroundLogsTruncated: res.BackgroundLogsTruncated,
+			BackgroundLogsDropped:   res.BackgroundLogsDropped,
+			StatePartial:            res.StatePartial,
+			SessionClosed:           true,
+			Error:                   exitErr,
+		}, mode.ErrClosed
+	}
+
+	// mode natively binds `_` and `_<res.TurnSeq>` to the live untruncated JS value
+	// for every completed turn with a result (including Preview / Map / >64 KiB).
+	valueBound := res.HasResult && !res.IsUndefined && !res.SessionClosed && res.Error == nil && err == nil && res.TurnSeq > 0
+
+	var toolErr *agent.ToolError
+	if res.Error != nil {
+		toolErr = &agent.ToolError{
+			Status:   string(res.Error.Status),
+			Message:  res.Error.Message,
+			Filename: res.Error.Filename,
+			Line:     res.Error.Line,
+			Column:   res.Error.Column,
+			Stack:    res.Error.Stack,
+		}
+	} else if err != nil {
+		toolErr = &agent.ToolError{
+			Status:  string(res.Status),
+			Message: err.Error(),
+		}
+	}
+
+	turn := PublicTurn{
+		TurnSeq:        seq,
+		VMSeq:          res.TurnSeq,
+		Actor:          r.actor,
+		FloorDepth:     r.floorDepth,
+		Code:           req.Code,
+		IsHuman:        false,
+		Status:         res.Status,
+		HasResult:      res.HasResult,
+		Result:         res.Value,
+		ValueAvailable: valueBound,
+		IsNull:         res.IsNull,
+		IsUndefined:    res.IsUndefined,
+		Preview:        res.Preview,
+		Truncated:      res.Truncated,
+		Logs:           res.Logs,
+		LogsTruncated:  res.LogsTruncated,
+		LogsDropped:    res.LogsDropped,
+		Error:          toolErr,
+	}
+	if toolErr != nil {
+		turn.ErrorMessage = toolErr.Message
+	}
+	seq = r.win.record.Append(turn)
+
+	r.mu.Lock()
+	if r.callTurnSeq == nil {
+		r.callTurnSeq = make(map[string]int64)
+	}
+	if r.callVMSeq == nil {
+		r.callVMSeq = make(map[string]int64)
+	}
+	if r.callValBound == nil {
+		r.callValBound = make(map[string]bool)
+	}
+	r.callTurnSeq[req.CallID] = seq
+	r.callVMSeq[req.CallID] = res.TurnSeq
+	r.callValBound[req.CallID] = valueBound
+	r.mu.Unlock()
+
+	out := agent.ExecResult{
+		SessionID:               res.SessionID,
+		Status:                  string(res.Status),
+		HasResult:               res.HasResult,
+		Value:                   res.Value,
+		Preview:                 res.Preview,
+		Truncated:               res.Truncated,
+		IsNull:                  res.IsNull,
+		IsUndefined:             res.IsUndefined,
+		Logs:                    res.Logs,
+		LogsTruncated:           res.LogsTruncated,
+		LogsDropped:             res.LogsDropped,
+		BackgroundLogs:          res.BackgroundLogs,
+		BackgroundLogsTruncated: res.BackgroundLogsTruncated,
+		BackgroundLogsDropped:   res.BackgroundLogsDropped,
+		StatePartial:            res.StatePartial,
+		SessionClosed:           res.SessionClosed || sess.Closed(),
+		Error:                   toolErr,
+	}
+	return out, err
+}

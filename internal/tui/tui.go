@@ -20,12 +20,16 @@ type SubmitRequest struct {
 	Code           string
 	FloorDepth     int
 	Classification InputClassification
+	// AlreadyEchoed is true when an interactive TTY editor already echoed the
+	// human's typed input on screen so EventInput need not reprint it.
+	AlreadyEchoed bool
 }
 
 // SubmitOutcome reports the backend outcome of a single submitted turn.
 type SubmitOutcome struct {
 	TurnIndex     int
 	Exit          bool
+	ExitCode      int
 	SessionClosed bool
 }
 
@@ -90,7 +94,11 @@ type Config struct {
 	ShowPrompt *bool
 	// LookupEnv optionally overrides os.LookupEnv (used for NO_COLOR detection in tests).
 	LookupEnv func(string) (string, bool)
-	// RenderConfig optionally customizes folding thresholds and inspect limits.
+	// Renderer optionally injects a shared *Renderer (e.g. shared with *window.Window
+	// so `session.set({ fold, color })` updates both terminal output and Agent context).
+	Renderer *Renderer
+	// RenderConfig optionally customizes folding thresholds and inspect limits
+	// when Renderer is nil.
 	RenderConfig RenderConfig
 }
 
@@ -98,17 +106,20 @@ type Config struct {
 // fixed bottom input bar or status bar).
 type TUI struct {
 	cfg        Config
-	actor      string
-	stdin      io.Reader
-	stdout     io.Writer
-	stderr     io.Writer
-	plain      bool
+	actor       string
+	stdin       io.Reader
+	stdout      io.Writer
+	stderr      io.Writer
+	interactive bool
+	plain       bool
 	color      bool
 	ownedEd    bool
 	editor     LineEditor
-	renderer   *Renderer
-	consumer   EventConsumer
-	interrupts *InterruptController
+	renderer     *Renderer
+	consumer     EventConsumer
+	interrupts   *InterruptController
+	exited       bool
+	lastExitCode int
 }
 
 // New constructs a TUI controller, resolving TTY and NO_COLOR fallback automatically.
@@ -139,13 +150,26 @@ func New(cfg Config) *TUI {
 		color = *cfg.ForceColor && !noColor
 	}
 
-	renderCfg := cfg.RenderConfig
-	renderCfg.Color = color
-	if renderCfg.HumanActor == "" {
-		renderCfg.HumanActor = actor
+	renderer := cfg.Renderer
+	if renderer == nil {
+		renderCfg := cfg.RenderConfig
+		renderCfg.Color = color
+		if renderCfg.HumanActor == "" {
+			renderCfg.HumanActor = actor
+		}
+		renderer = NewRenderer(stdout, renderCfg)
+	} else {
+		// Respect NO_COLOR, PlainMode, and explicit ForceColor even with an injected Renderer.
+		if noColor || plain || cfg.ForceColor != nil {
+			renderer.SetColor(color)
+		} else {
+			color = renderer.ColorEnabled()
+		}
 	}
-
-	renderer := NewRenderer(stdout, renderCfg)
+	if noColor || plain {
+		renderer.LockColorOff()
+		color = false
+	}
 	var consumer EventConsumer
 	if plain {
 		consumer = NewPlainConsumerWithRenderer(stdout, stderr, renderer)
@@ -179,12 +203,13 @@ func New(cfg Config) *TUI {
 	}
 
 	return &TUI{
-		cfg:        cfg,
-		actor:      actor,
-		stdin:      stdin,
-		stdout:     stdout,
-		stderr:     stderr,
-		plain:      plain,
+		cfg:         cfg,
+		actor:       actor,
+		stdin:       stdin,
+		stdout:      stdout,
+		stderr:      stderr,
+		interactive: interactive,
+		plain:       plain,
 		color:      color,
 		ownedEd:    ownedEd,
 		editor:     ed,
@@ -199,8 +224,11 @@ func (t *TUI) PlainMode() bool {
 	return t.plain
 }
 
-// ColorEnabled reports whether ANSI color styling is active.
+// ColorEnabled reports whether ANSI color styling is currently active.
 func (t *TUI) ColorEnabled() bool {
+	if t.renderer != nil {
+		return t.renderer.ColorEnabled()
+	}
 	return t.color
 }
 
@@ -217,6 +245,17 @@ func (t *TUI) Consumer() EventConsumer {
 // InterruptController returns the two-stage Ctrl+C controller.
 func (t *TUI) InterruptController() *InterruptController {
 	return t.interrupts
+}
+
+// Exited reports whether the TUI loop ended because the backend requested Exit
+// (e.g. via `exit(code)` or `session.close()`).
+func (t *TUI) Exited() bool {
+	return t.exited
+}
+
+// LastExitCode returns the exit code reported by the backend when Exited() is true.
+func (t *TUI) LastExitCode() int {
+	return t.lastExitCode
 }
 
 // Close releases resources owned by the TUI (such as a default LineEditor).
@@ -283,6 +322,7 @@ func (t *TUI) Run(ctx context.Context) error {
 					Code:           code,
 					FloorDepth:     0,
 					Classification: classification,
+					AlreadyEchoed:  t.interactive && t.cfg.Editor == nil,
 				}, t.consumer.Consume)
 				return submitErr
 			},
@@ -332,7 +372,12 @@ func (t *TUI) Run(ctx context.Context) error {
 			})
 		}
 
-		if ctx.Err() != nil || outcome.Exit {
+		if outcome.Exit {
+			t.exited = true
+			t.lastExitCode = outcome.ExitCode
+			return nil
+		}
+		if ctx.Err() != nil {
 			return nil
 		}
 	}
@@ -342,28 +387,58 @@ func (t *TUI) Run(ctx context.Context) error {
 // When secret is true on an interactive TTY, terminal echo is disabled so secrets
 // never appear in terminal scrollback or editor history.
 func (t *TUI) PromptAsk(ctx context.Context, floorDepth int, question string, secret bool) (string, error) {
+	return t.PromptAskFrom(ctx, "", floorDepth, question, secret)
+}
+
+// PromptAskFrom prompts the user at a nested FloorDepth, annotating AskPromptEvent
+// with fromActor (such as "doro").
+func (t *TUI) PromptAskFrom(ctx context.Context, fromActor string, floorDepth int, question string, secret bool) (string, error) {
 	if floorDepth < 1 {
 		floorDepth = 1
 	}
 	if strings.TrimSpace(question) != "" {
 		if err := t.consumer.Consume(WindowEvent{
 			Type:       EventAskPrompt,
+			Actor:      fromActor,
 			FloorDepth: floorDepth,
 			AskPrompt: &AskPromptEvent{
-				Question: question,
-				Secret:   secret,
+				FromActor: fromActor,
+				Question:  question,
+				Secret:    secret,
 			},
 		}); err != nil {
 			return "", err
 		}
 	}
+	return t.PromptAskInput(ctx, floorDepth, secret)
+}
 
-	primaryPrompt := t.renderer.FormatPrompt(t.actor, floorDepth)
-	if secret {
-		return t.readSecretLine(ctx, primaryPrompt)
+// PromptAskInput reads the human's answer at a nested FloorDepth without emitting
+// an EventAskPrompt (useful when another layer such as JSONEventUserAsker already
+// announced the question). Any Ctrl+C during nested prompting escalates through
+// InterruptController so the root turn is soft-interrupted rather than throwing a
+// catchable error inside the asking Agent.
+func (t *TUI) PromptAskInput(ctx context.Context, floorDepth int, secret bool) (string, error) {
+	if floorDepth < 1 {
+		floorDepth = 1
 	}
-	contPrompt := t.renderer.FormatContPrompt(t.actor, floorDepth)
-	return ReadMultiline(ctx, t.editor, primaryPrompt, contPrompt)
+	primaryPrompt := t.renderer.FormatPrompt(t.actor, floorDepth)
+	var (
+		raw string
+		err error
+	)
+	if secret {
+		raw, err = t.readSecretLine(ctx, primaryPrompt)
+	} else {
+		contPrompt := t.renderer.FormatContPrompt(t.actor, floorDepth)
+		raw, err = ReadMultiline(ctx, t.editor, primaryPrompt, contPrompt)
+	}
+	if errors.Is(err, ErrInterrupted) && t.interrupts != nil {
+		// Route nested Ctrl+C into the active turn's InterruptController without
+		// arming the 150ms hard-destroy timer so floor unwind never destroys vars.
+		_ = t.interrupts.SoftInterruptNoTimer()
+	}
+	return raw, err
 }
 
 func (t *TUI) readSecretLine(ctx context.Context, prompt string) (string, error) {

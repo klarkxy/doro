@@ -68,6 +68,10 @@ type ShellResult struct {
 type ResultRenderOptions struct {
 	FloorDepth  int
 	TurnIndex   int
+	// ShowIndex optionally supplies the public record turn number for
+	// `session.show(n)` when it differs from the live VM `_<TurnIndex>` binding
+	// (e.g., after bootstrap or `session.reset()`).
+	ShowIndex   int
 	IsUndefined bool
 	IsNull      bool
 	Preview     bool
@@ -104,6 +108,7 @@ type Renderer struct {
 	mu                   sync.RWMutex
 	out                  io.Writer
 	theme                Theme
+	colorLockedOff       bool
 	agentCodeFoldLines   int
 	resultFoldLines      int
 	inspectMaxDepth      int
@@ -166,11 +171,46 @@ func (r *Renderer) ColorEnabled() bool {
 	return r.theme.Enabled
 }
 
-// SetColor toggles ANSI color output dynamically.
+// AgentCodeFoldLines returns the active Agent code folding threshold.
+func (r *Renderer) AgentCodeFoldLines() int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.agentCodeFoldLines
+}
+
+// ResultFoldLines returns the active result folding threshold.
+func (r *Renderer) ResultFoldLines() int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.resultFoldLines
+}
+
+// SetColor toggles ANSI color output dynamically unless locked off by NO_COLOR / PlainMode.
 func (r *Renderer) SetColor(enabled bool) {
 	r.mu.Lock()
+	if r.colorLockedOff && enabled {
+		r.mu.Unlock()
+		return
+	}
 	r.theme = DefaultTheme(enabled)
 	r.mu.Unlock()
+}
+
+// LockColorOff permanently disables ANSI color output on this Renderer (used by
+// PlainMode and NO_COLOR so window JS `session.set({ color: true })` cannot
+// re-enable ANSI escapes on plain/NO_COLOR streams).
+func (r *Renderer) LockColorOff() {
+	r.mu.Lock()
+	r.colorLockedOff = true
+	r.theme = DefaultTheme(false)
+	r.mu.Unlock()
+}
+
+// ColorLockedOff reports whether ANSI color output is locked off by NO_COLOR / PlainMode.
+func (r *Renderer) ColorLockedOff() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.colorLockedOff
 }
 
 // SetAgentCodeFoldLines updates the Agent code folding threshold (negative disables folding).
@@ -257,7 +297,7 @@ func (r *Renderer) renderCodeBlock(actor string, floorDepth int, code string, tu
 	}
 	if folded > 0 {
 		b.WriteByte('\n')
-		b.WriteString(formatFoldNotice(floorDepth, folded, turnIndex, theme))
+		b.WriteString(formatFoldNotice(floorDepth, folded, turnIndex, 0, theme))
 	}
 	return b.String(), folded
 }
@@ -386,7 +426,7 @@ func (r *Renderer) RenderResult(val any, opts ResultRenderOptions) (string, int)
 	}
 	if folded > 0 {
 		b.WriteByte('\n')
-		b.WriteString(formatFoldNotice(opts.FloorDepth, folded, opts.TurnIndex, theme))
+		b.WriteString(formatFoldNotice(opts.FloorDepth, folded, opts.TurnIndex, opts.ShowIndex, theme))
 	}
 	previewTag := opts.Preview && !opts.IsUndefined && !opts.IsNull
 	if tag := formatMetaTag(previewTag, opts.Truncated); tag != "" {
@@ -573,11 +613,16 @@ func (r *Renderer) WriteLine(text string) error {
 	return err
 }
 
-func formatFoldNotice(floorDepth, hiddenLines, turnIndex int, theme Theme) string {
+func formatFoldNotice(floorDepth, hiddenLines, turnIndex, showIndex int, theme Theme) string {
 	var msg string
-	if turnIndex > 0 {
+	switch {
+	case turnIndex > 0 && showIndex > 0 && showIndex != turnIndex:
+		msg = fmt.Sprintf("…已折叠 %d 行，_%d 取全部（session.show(%d)）", hiddenLines, turnIndex, showIndex)
+	case turnIndex > 0:
 		msg = fmt.Sprintf("…已折叠 %d 行，_%d 取全部", hiddenLines, turnIndex)
-	} else {
+	case showIndex > 0:
+		msg = fmt.Sprintf("…已折叠 %d 行（session.show(%d)）", hiddenLines, showIndex)
+	default:
 		msg = fmt.Sprintf("…已折叠 %d 行", hiddenLines)
 	}
 	return FloorIndent(floorDepth) + theme.wrap(theme.FoldNotice, msg)

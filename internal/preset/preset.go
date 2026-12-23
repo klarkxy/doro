@@ -39,8 +39,30 @@ type Info struct {
 
 // ApplyOptions supplies host context when applying presets to a module registry.
 type ApplyOptions struct {
-	// WorkDir is the effective working directory for presets that access local files or commands.
+	// WorkDir is the primary effective working directory for presets that access
+	// local files or commands. When WorkDirs is also set, WorkDir is prepended if
+	// not already present.
 	WorkDir string
+
+	// WorkDirs optionally configures multiple workspace root directories.
+	// The first entry (or WorkDir when set) is the initial working directory.
+	WorkDirs []string
+
+	// ConfineWorkDir, when true (--confine-workdir), strictly confines fs.* and
+	// exec cwd to the union of all configured WorkDirs, blocking parent traversals
+	// and escaping symlinks/Windows NTFS junctions. When false (default), relative
+	// paths follow the workspace cwd and explicit cross-directory / absolute paths
+	// are permitted subject to sensitive-path guardrails.
+	ConfineWorkDir bool
+
+	// PathGuard optionally customizes extensible sensitive-path guardrails layered
+	// on top of built-in defaults.
+	PathGuard PathGuardConfig
+
+	// SecretValues optionally registers literal secret values (such as the active
+	// model API key loaded from user config) so child process environments strip
+	// matching entries and captured outputs redact them as "***".
+	SecretValues []string
 
 	// TrustMode reports whether --trust-mode was explicitly enabled by the user.
 	TrustMode bool
@@ -50,6 +72,26 @@ type ApplyOptions struct {
 	ChildEnv func(base []string) []string
 
 	onClose func(func() error)
+}
+
+// EffectiveWorkDirs returns the ordered, deduplicated list of configured workspace
+// directories (combining WorkDir and WorkDirs).
+func (o ApplyOptions) EffectiveWorkDirs() []string {
+	var out []string
+	seen := make(map[string]bool)
+	add := func(dir string) {
+		d := strings.TrimSpace(dir)
+		if d == "" || seen[d] {
+			return
+		}
+		seen[d] = true
+		out = append(out, d)
+	}
+	add(o.WorkDir)
+	for _, d := range o.WorkDirs {
+		add(d)
+	}
+	return out
 }
 
 // RegisterCleanup registers a cleanup callback to be invoked when BuildResult.Close is called.

@@ -82,6 +82,10 @@ type Config struct {
 	// ModuleLimits optionally bounds CommonJS loading depth, count, and total bytes per session.
 	ModuleLimits mode.ModuleLimits
 
+	// InputLimits optionally bounds host-boundary payload size and nesting depth per session.
+	// Zero uses mode defaults (32 MiB / depth 128).
+	InputLimits mode.InputLimits
+
 	// DebugRecorder optionally records execution telemetry in `-tags debug` builds.
 	// In standard release builds this is always a no-op.
 	DebugRecorder *debuglog.Recorder
@@ -193,6 +197,7 @@ func New(cfg Config) (*Server, error) {
 			InterruptGrace:        cfg.InterruptGrace,
 			Modules:               reg,
 			ModuleLimits:          cfg.ModuleLimits,
+			InputLimits:           cfg.InputLimits,
 			MaxResultBytes:        maxResultBytes,
 			MaxLogBytes:           maxLogBytes,
 			MaxBackgroundLogBytes: maxLogBytes,

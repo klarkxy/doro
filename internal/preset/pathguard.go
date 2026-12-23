@@ -1,0 +1,1636 @@
+package preset
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+// ErrPathGuardDenied indicates an operation was refused by a workspace confinement
+// rule or a sensitive path/file guardrail.
+var ErrPathGuardDenied = errors.New("path access denied by guardrail")
+
+// PathOp classifies the filesystem operation being validated by PathGuard.
+type PathOp string
+
+const (
+	PathOpRead   PathOp = "read"
+	PathOpWrite  PathOp = "write"
+	PathOpEdit   PathOp = "edit"
+	PathOpRemove PathOp = "remove"
+	PathOpList   PathOp = "list"
+	PathOpGrep   PathOp = "grep"
+	PathOpStat   PathOp = "stat"
+)
+
+func (op PathOp) isMutating() bool {
+	return op == PathOpWrite || op == PathOpEdit || op == PathOpRemove
+}
+
+type cwdContextKey struct{}
+
+// WithCWD returns a derived context carrying a per-session working directory for
+// relative path resolution in PathGuard (allowing concurrent sessions sharing a
+// module registry to remain isolated when per-window cd() is wired).
+func WithCWD(ctx context.Context, dir string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, cwdContextKey{}, strings.TrimSpace(dir))
+}
+
+// CWDFromContext extracts the per-session working directory stored by WithCWD.
+func CWDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(cwdContextKey{}).(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
+// PathGuardConfig configures extensible custom sensitive-path guardrails layered
+// on top of doro's built-in defaults.
+type PathGuardConfig struct {
+	// ProtectedPaths adds patterns blocked for all read/write/edit/remove operations.
+	ProtectedPaths []string `json:"protected_paths,omitempty"`
+
+	// ProtectedWritePaths adds patterns blocked for write/edit/remove operations.
+	ProtectedWritePaths []string `json:"protected_write_paths,omitempty"`
+
+	// AllowedPaths adds explicit allowlist patterns that override built-in and custom
+	// sensitive-path rules. Allowlists never bypass --confine-workdir workspace confinement.
+	AllowedPaths []string `json:"allowed_paths,omitempty"`
+
+	// HomeDir optionally overrides os.UserHomeDir() (primarily for unit tests).
+	HomeDir string `json:"-"`
+
+	// UserConfigDir optionally overrides os.UserConfigDir() (primarily for unit tests).
+	UserConfigDir string `json:"-"`
+}
+
+// PathGuard enforces optional multi-workspace confinement (--confine-workdir) and
+// built-in + custom sensitive path/file guardrails across Windows and POSIX path styles.
+// PathGuard is immutable after construction and safe for concurrent use across sessions.
+type PathGuard struct {
+	roots          []string // canonical workspace roots (roots[0] is primary)
+	confineWorkDir bool
+
+	homeDir       string
+	userConfigDir string
+	systemRoots   []string
+
+	protectedRead  []guardPattern
+	protectedWrite []guardPattern
+	allowed        []guardPattern
+}
+
+type guardPattern struct {
+	raw        string
+	normalized string // slash-normalized, expanded (~), cleaned
+	isDir      bool
+	hasSlash   bool
+	isAbs      bool
+}
+
+const (
+	maxWorkspaceLinkHops    = 40
+	maxGuardPatternSegments = 64
+)
+
+// NewPathGuard constructs a PathGuard for the given workspace roots, confinement mode,
+// and extensible guardrail configuration.
+func NewPathGuard(workDirs []string, confineWorkDir bool, cfg PathGuardConfig) (*PathGuard, error) {
+	roots, err := resolveWorkspaceRoots(workDirs)
+	if err != nil {
+		return nil, err
+	}
+
+	homeDir := strings.TrimSpace(cfg.HomeDir)
+	if homeDir == "" {
+		if h, err := os.UserHomeDir(); err == nil {
+			homeDir = strings.TrimSpace(h)
+		}
+	}
+	homeDir = canonicalizeOptionalDir(homeDir)
+
+	userCfgDir := strings.TrimSpace(cfg.UserConfigDir)
+	if userCfgDir == "" {
+		if d, err := os.UserConfigDir(); err == nil {
+			userCfgDir = strings.TrimSpace(d)
+		}
+	}
+	userCfgDir = canonicalizeOptionalDir(userCfgDir)
+
+	var sysRoots []string
+	for _, envKey := range []string{"SystemRoot", "WINDIR"} {
+		if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
+			norm := normalizeForMatch(v)
+			if norm != "" && !slices.Contains(sysRoots, norm) {
+				sysRoots = append(sysRoots, norm)
+			}
+		}
+	}
+
+	g := &PathGuard{
+		roots:          roots,
+		confineWorkDir: confineWorkDir,
+		homeDir:        homeDir,
+		userConfigDir:  userCfgDir,
+		systemRoots:    sysRoots,
+	}
+
+	for _, raw := range cfg.ProtectedPaths {
+		if pat, ok := compileGuardPattern(raw, homeDir); ok {
+			g.protectedRead = append(g.protectedRead, pat)
+		}
+	}
+	for _, raw := range cfg.ProtectedWritePaths {
+		if pat, ok := compileGuardPattern(raw, homeDir); ok {
+			g.protectedWrite = append(g.protectedWrite, pat)
+		}
+	}
+	for _, raw := range cfg.AllowedPaths {
+		if pat, ok := compileGuardPattern(raw, homeDir); ok {
+			g.allowed = append(g.allowed, pat)
+		}
+	}
+
+	return g, nil
+}
+
+func resolveWorkspaceRoots(workDirs []string) ([]string, error) {
+	var inputs []string
+	for _, raw := range workDirs {
+		if s := strings.TrimSpace(raw); s != "" {
+			inputs = append(inputs, s)
+		}
+	}
+	if len(inputs) == 0 {
+		wd, err := os.Getwd()
+		if err != nil {
+			return nil, fmt.Errorf("resolve workspace directory: %w", err)
+		}
+		inputs = []string{wd}
+	}
+
+	roots := make([]string, 0, len(inputs))
+	seen := make(map[string]bool, len(inputs))
+	for _, dir := range inputs {
+		absDir, err := filepath.Abs(dir)
+		if err != nil {
+			return nil, fmt.Errorf("resolve workspace path: %w", err)
+		}
+		info, err := os.Stat(absDir)
+		if err != nil {
+			return nil, fmt.Errorf("stat workspace directory: %w", err)
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("workspace path is not a directory")
+		}
+		realRoot, err := filepath.EvalSymlinks(absDir)
+		if err != nil {
+			return nil, fmt.Errorf("evaluate workspace symlinks: %w", err)
+		}
+		key := canonicalPathKey(realRoot)
+		if !seen[key] {
+			seen[key] = true
+			roots = append(roots, realRoot)
+		}
+	}
+	return roots, nil
+}
+
+func canonicalizeOptionalDir(dir string) string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return ""
+	}
+	if isAbsolutePathLike(dir) && !filepath.IsAbs(dir) {
+		return normalizeForMatch(dir)
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	if eval, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = eval
+	}
+	return normalizeForMatch(dir)
+}
+
+// PrimaryRoot returns the canonical first workspace root.
+func (g *PathGuard) PrimaryRoot() string {
+	return g.roots[0]
+}
+
+// Roots returns a copy of all canonical workspace roots.
+func (g *PathGuard) Roots() []string {
+	return slices.Clone(g.roots)
+}
+
+// Confined reports whether strict multi-workspace confinement (--confine-workdir) is active.
+func (g *PathGuard) Confined() bool {
+	return g.confineWorkDir
+}
+
+// EffectiveCWD returns the working directory for ctx, falling back to PrimaryRoot.
+func (g *PathGuard) EffectiveCWD(ctx context.Context) string {
+	if override := CWDFromContext(ctx); override != "" {
+		if abs, err := filepath.Abs(override); err == nil {
+			if eval, err := filepath.EvalSymlinks(abs); err == nil {
+				abs = eval
+			}
+			if !g.confineWorkDir {
+				return abs
+			}
+			if _, ok := g.matchRoot(abs); ok {
+				return abs
+			}
+		}
+	}
+	return g.roots[0]
+}
+
+// ResolvePath resolves rawPath relative to PrimaryRoot.
+func (g *PathGuard) ResolvePath(rawPath string, allowRoot bool) (absPath string, displayPath string, err error) {
+	return g.ResolvePathCtx(context.Background(), rawPath, allowRoot)
+}
+
+// ResolvePathCtx resolves rawPath to an absolute host path and a safe display path
+// using the per-call working directory from ctx (defaulting to PrimaryRoot).
+// When ConfineWorkDir is enabled, rawPath (including all symlinks and Windows
+// NTFS junctions) must stay within the union of configured workspace roots and
+// errors wrap ErrPathGuardDenied without exposing host root paths.
+func (g *PathGuard) ResolvePathCtx(ctx context.Context, rawPath string, allowRoot bool) (absPath string, displayPath string, err error) {
+	absPath, displayPath, _, err = g.ResolvePathWithHopsCtx(ctx, rawPath, allowRoot)
+	return absPath, displayPath, err
+}
+
+// ResolvePathWithHopsCtx resolves rawPath like ResolvePathCtx and additionally
+// returns any intermediate symlink/junction hop paths encountered so callers can
+// pass them into CheckOperationWithHops (preventing chained-symlink bypasses).
+func (g *PathGuard) ResolvePathWithHopsCtx(ctx context.Context, rawPath string, allowRoot bool) (absPath string, displayPath string, hops []string, err error) {
+	if strings.ContainsRune(rawPath, '\x00') {
+		return "", "", nil, fmt.Errorf("%w: path %q contains NUL byte", ErrPathGuardDenied, rawPath)
+	}
+
+	cwd := g.EffectiveCWD(ctx)
+	if strings.TrimSpace(rawPath) == "" || rawPath == "." {
+		if !allowRoot && g.isWorkspaceRoot(cwd) {
+			return "", "", nil, fmt.Errorf("%w: path %q refers to workspace root (rule: builtin:workspace-root)", ErrPathGuardDenied, rawPath)
+		}
+		return cwd, g.displayPath(cwd, cwd), nil, nil
+	}
+
+	if err := validatePathSyntax(rawPath); err != nil {
+		return "", "", nil, err
+	}
+
+	expanded := g.expandWorkspaceAlias(g.expandTilde(rawPath), cwd)
+	candidate := resolveCandidatePath(expanded, cwd)
+
+	if g.confineWorkDir {
+		if !filepath.IsAbs(candidate) {
+			return "", "", nil, fmt.Errorf("%w: path %q is outside workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
+		}
+		resolved, linkHops, err := g.resolveConfinedWithHops(candidate, rawPath)
+		if err != nil {
+			return "", "", nil, err
+		}
+		if !allowRoot && g.isWorkspaceRoot(resolved) {
+			return "", "", nil, fmt.Errorf("%w: path %q refers to workspace root (rule: builtin:workspace-root)", ErrPathGuardDenied, rawPath)
+		}
+		return resolved, g.displayPath(resolved, cwd), linkHops, nil
+	}
+
+	resolved, linkHops, err := g.resolveLinksUnconfinedWithHops(candidate, rawPath)
+	if err != nil {
+		return "", "", nil, err
+	}
+	if !allowRoot && (g.isWorkspaceRoot(resolved) || isFilesystemRoot(resolved)) {
+		return "", "", nil, fmt.Errorf("%w: path %q refers to workspace or filesystem root (rule: builtin:workspace-root)", ErrPathGuardDenied, rawPath)
+	}
+	return resolved, g.displayPath(resolved, cwd), linkHops, nil
+}
+
+// ResolveLeafPath resolves the parent directory of rawPath without following a
+// symlink or NTFS junction at the final component itself.
+func (g *PathGuard) ResolveLeafPath(rawPath string) (absPath string, displayPath string, err error) {
+	return g.ResolveLeafPathCtx(context.Background(), rawPath)
+}
+
+// ResolveLeafPathCtx resolves the parent directory of rawPath using ctx's working
+// directory without following a symlink or NTFS junction at the final component
+// itself (used by fs.remove). It also blocks removing workspace roots, ancestors
+// of configured workspaces, the user's home directory, and filesystem roots.
+func (g *PathGuard) ResolveLeafPathCtx(ctx context.Context, rawPath string) (absPath string, displayPath string, err error) {
+	absPath, displayPath, _, err = g.ResolveLeafPathWithHopsCtx(ctx, rawPath)
+	return absPath, displayPath, err
+}
+
+// ResolveLeafPathWithHopsCtx resolves the parent directory of rawPath like
+// ResolveLeafPathCtx and also returns any intermediate symlink hops traversed
+// along the parent chain so fs.remove can validate them with CheckOperationWithHops.
+func (g *PathGuard) ResolveLeafPathWithHopsCtx(ctx context.Context, rawPath string) (absPath string, displayPath string, hops []string, err error) {
+	if strings.ContainsRune(rawPath, '\x00') {
+		return "", "", nil, fmt.Errorf("%w: path %q contains NUL byte", ErrPathGuardDenied, rawPath)
+	}
+	cwd := g.EffectiveCWD(ctx)
+	if strings.TrimSpace(rawPath) == "" || rawPath == "." {
+		return "", "", nil, fmt.Errorf("%w: path %q refers to workspace root (rule: builtin:workspace-root)", ErrPathGuardDenied, rawPath)
+	}
+	if err := validatePathSyntax(rawPath); err != nil {
+		return "", "", nil, err
+	}
+
+	expanded := g.expandWorkspaceAlias(g.expandTilde(rawPath), cwd)
+	candidate := resolveCandidatePath(expanded, cwd)
+
+	if err := g.checkNotProtectedAncestor(candidate, rawPath); err != nil {
+		return "", "", nil, err
+	}
+
+	if g.confineWorkDir {
+		if !filepath.IsAbs(candidate) {
+			return "", "", nil, fmt.Errorf("%w: path %q is outside workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
+		}
+		resolvedParent, parentHops, err := g.resolveConfinedWithHops(filepath.Dir(candidate), rawPath)
+		if err != nil {
+			return "", "", nil, err
+		}
+		leaf := filepath.Base(candidate)
+		if leaf == "" || leaf == "." || leaf == ".." {
+			return "", "", nil, fmt.Errorf("%w: path %q escapes workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
+		}
+		target := filepath.Join(resolvedParent, leaf)
+		if _, ok := g.matchRoot(target); !ok {
+			return "", "", nil, fmt.Errorf("%w: path %q escapes workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
+		}
+		if err := g.checkNotProtectedAncestor(target, rawPath); err != nil {
+			return "", "", nil, err
+		}
+		return target, g.displayPath(target, cwd), parentHops, nil
+	}
+
+	resolvedParent, parentHops, err := g.resolveLinksUnconfinedWithHops(filepath.Dir(candidate), rawPath)
+	if err != nil {
+		return "", "", nil, err
+	}
+	leaf := filepath.Base(candidate)
+	if leaf == "" || leaf == "." || leaf == ".." {
+		return "", "", nil, fmt.Errorf("%w: path %q is invalid", ErrPathGuardDenied, rawPath)
+	}
+	target := filepath.Join(resolvedParent, leaf)
+	if err := g.checkNotProtectedAncestor(target, rawPath); err != nil {
+		return "", "", nil, err
+	}
+	return target, g.displayPath(target, cwd), parentHops, nil
+}
+
+func (g *PathGuard) checkNotProtectedAncestor(target, rawPath string) error {
+	if isFilesystemRoot(target) {
+		return fmt.Errorf("%w: refusing to remove filesystem root %q (rule: builtin:system-dir)", ErrPathGuardDenied, rawPath)
+	}
+	normTarget := normalizePathForStructuralMatch(target)
+	fold := runtime.GOOS == "windows" || runtime.GOOS == "darwin" || isWindowsStylePath(normTarget)
+	for _, r := range g.roots {
+		if isNormWithin(normTarget, normalizePathForStructuralMatch(r), fold) {
+			return fmt.Errorf("%w: refusing to remove workspace root or ancestor %q (rule: builtin:workspace-root)", ErrPathGuardDenied, rawPath)
+		}
+	}
+	if g.homeDir != "" && isNormWithin(normTarget, normalizePathForStructuralMatch(g.homeDir), fold) {
+		return fmt.Errorf("%w: refusing to remove home directory or ancestor %q (rule: builtin:home-dir)", ErrPathGuardDenied, rawPath)
+	}
+	return nil
+}
+
+// CheckRemoveTree walks a directory target without following symlinks (matching
+// os.RemoveAll semantics) and verifies that no descendant hits a sensitive-path
+// or write-protection guardrail before any file is deleted. Fails closed on
+// walk errors or context cancellation.
+func (g *PathGuard) CheckRemoveTree(ctx context.Context, targetPath string) error {
+	cwd := g.EffectiveCWD(ctx)
+	return filepath.WalkDir(targetPath, func(path string, d fs.DirEntry, walkErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if walkErr != nil {
+			return fmt.Errorf("%w: cannot inspect directory tree before remove (%q): permission or filesystem error", ErrPathGuardDenied, g.displayPath(path, cwd))
+		}
+		if path == targetPath {
+			return nil
+		}
+		if err := g.checkNotProtectedAncestor(path, g.displayPath(path, cwd)); err != nil {
+			return err
+		}
+		if err := g.CheckOperation(PathOpRemove, path, path, g.displayPath(path, cwd)); err != nil {
+			return err
+		}
+		return nil
+	})
+}
+
+// CheckOperation evaluates built-in and custom sensitive-path guardrails for op
+// against both rawPath (as supplied by caller) and absPath (resolved on host).
+// Refusal errors wrap ErrPathGuardDenied and clearly identify the triggered rule
+// without leaking secret values or host workspace roots when confined.
+func (g *PathGuard) CheckOperation(op PathOp, rawPath, absPath, displayPath string) error {
+	return g.CheckOperationWithHops(op, rawPath, absPath, displayPath, nil)
+}
+
+// CheckOperationWithHops evaluates built-in and custom sensitive-path guardrails
+// against absPath, rawPath, and any intermediate symlink hop paths encountered
+// during resolution (preventing bypasses when a sensitive path itself is a symlink).
+func (g *PathGuard) CheckOperationWithHops(op PathOp, rawPath, absPath, displayPath string, hopPaths []string) error {
+	if op == PathOpStat {
+		return nil
+	}
+	label := displayPath
+	if label == "" {
+		label = rawPath
+	}
+
+	candidates := g.guardCandidates(rawPath, absPath, hopPaths)
+
+	// 1. Explicit allowlist overrides built-in & custom sensitive-path rules
+	// (confinement was already enforced prior to CheckOperation).
+	// Evaluate allowlist ONLY against the canonical resolved target (candidates[0])
+	// so a symlink placed inside an allowlisted directory cannot bypass protection
+	// of its real target.
+	if len(candidates) > 0 && g.matchesAnyPattern(g.allowed, candidates[0]) {
+		return nil
+	}
+
+	// 2. Custom protected read/write paths (all ops).
+	for _, pat := range g.protectedRead {
+		for _, cand := range candidates {
+			if g.matchesPattern(pat, cand) {
+				return fmt.Errorf("%w: refusing to %s %q (rule: custom:protected-path:%s)", ErrPathGuardDenied, op, label, pat.raw)
+			}
+		}
+	}
+
+	// 3. Custom write-only protected paths (write/edit/remove).
+	if op.isMutating() {
+		for _, pat := range g.protectedWrite {
+			for _, cand := range candidates {
+				if g.matchesPattern(pat, cand) {
+					return fmt.Errorf("%w: refusing to %s %q (rule: custom:protected-write:%s)", ErrPathGuardDenied, op, label, pat.raw)
+				}
+			}
+		}
+	}
+
+	// 4. Built-in read+write sensitive path rules (apply to read, write, edit, remove,
+	// direct list/grep).
+	for _, cand := range candidates {
+		if rule := g.matchBuiltinSensitive(cand); rule != "" {
+			return fmt.Errorf("%w: refusing to %s %q (rule: %s)", ErrPathGuardDenied, op, label, rule)
+		}
+	}
+
+	// 5. Built-in write/delete protection (.git internals, critical OS system dirs).
+	if op.isMutating() {
+		for _, cand := range candidates {
+			if rule := g.matchBuiltinWriteProtected(cand); rule != "" {
+				return fmt.Errorf("%w: refusing to %s %q (rule: %s)", ErrPathGuardDenied, op, label, rule)
+			}
+		}
+	}
+
+	return nil
+}
+
+// IsSensitiveForTraversal reports whether absPath is blocked for read access by
+// guardrails (used to silently skip sensitive files/dirs during recursive fs.list
+// and fs.grep rather than leaking contents or aborting the entire walk).
+func (g *PathGuard) IsSensitiveForTraversal(absPath string) bool {
+	return g.CheckOperation(PathOpRead, absPath, absPath, absPath) != nil
+}
+
+// EntryAllowed reports whether a directory entry discovered while walking
+// is permitted under current confinement rules.
+func (g *PathGuard) EntryAllowed(fullPath string, d fs.DirEntry) bool {
+	if !g.confineWorkDir {
+		return true
+	}
+	if _, ok := g.matchRoot(fullPath); !ok {
+		return false
+	}
+	if d.IsDir() || d.Type()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
+		if _, err := g.resolveLinksWithinRoots(fullPath, d.Name()); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// CheckLinkTargetConfined verifies that an existing symlink/junction at targetPath
+// stays within configured roots when ConfineWorkDir is enabled.
+func (g *PathGuard) CheckLinkTargetConfined(targetPath, rawPath string) error {
+	if !g.confineWorkDir {
+		return nil
+	}
+	_, err := g.resolveLinksWithinRoots(targetPath, rawPath)
+	return err
+}
+
+func (g *PathGuard) resolveConfined(candidate, rawPath string) (string, error) {
+	resolved, _, err := g.resolveConfinedWithHops(candidate, rawPath)
+	return resolved, err
+}
+
+func (g *PathGuard) resolveConfinedWithHops(candidate, rawPath string) (string, []string, error) {
+	mapped := g.canonicalizePrefixToRoot(candidate)
+	resolved, hops, err := g.resolveLinksWithinRootsWithHops(mapped, rawPath)
+	if err != nil {
+		return "", nil, err
+	}
+	if _, ok := g.matchRoot(resolved); !ok {
+		return "", nil, fmt.Errorf("%w: path %q escapes workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
+	}
+	return resolved, hops, nil
+}
+
+// canonicalizePrefixToRoot resolves symlinked host ancestors above a workspace root
+// (such as macOS /var -> /private/var or Windows 8.3 paths) so a legitimate absolute
+// path into a configured workspace maps cleanly onto its canonical root before
+// strict component-by-component confinement walking begins.
+func (g *PathGuard) canonicalizePrefixToRoot(candidate string) string {
+	if _, ok := g.matchRoot(candidate); ok {
+		return candidate
+	}
+	cur := filepath.Clean(candidate)
+	var tail []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			if _, ok := g.matchRoot(resolved); ok {
+				out := resolved
+				for i := len(tail) - 1; i >= 0; i-- {
+					out = filepath.Join(out, tail[i])
+				}
+				return out
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+	return candidate
+}
+
+func resolveCandidatePath(expanded, cwd string) string {
+	if isAbsolutePathLike(expanded) {
+		slashed := strings.ReplaceAll(expanded, `\`, `/`)
+		// On Windows, a root-relative path without a drive letter (e.g. "\Windows\win.ini"
+		// or "/Windows/win.ini") resolves against the current drive root; anchor it to cwd's
+		// volume explicitly so CheckOperation and OS calls evaluate the exact same drive path.
+		if runtime.GOOS == "windows" && strings.HasPrefix(slashed, "/") && !strings.HasPrefix(slashed, "//") {
+			if vol := filepath.VolumeName(cwd); vol != "" {
+				return filepath.Clean(vol + filepath.FromSlash(slashed))
+			}
+		}
+		return filepath.Clean(filepath.FromSlash(slashed))
+	}
+	normalized := filepath.FromSlash(strings.ReplaceAll(expanded, `\`, `/`))
+	return filepath.Join(cwd, normalized)
+}
+
+// resolveLinksWithinRoots walks candidate component-by-component starting from its
+// matching workspace root, resolving both POSIX/Windows symlinks (os.ModeSymlink)
+// and Windows NTFS directory junctions / reparse points (fs.ModeIrregular via os.Readlink).
+// Any link target escaping the union of configured workspace roots is rejected
+// with ErrPathGuardDenied without leaking host root paths.
+func (g *PathGuard) resolveLinksWithinRoots(candidate, rawPath string) (string, error) {
+	resolved, _, err := g.resolveLinksWithinRootsWithHops(candidate, rawPath)
+	return resolved, err
+}
+
+func (g *PathGuard) resolveLinksWithinRootsWithHops(candidate, rawPath string) (string, []string, error) {
+	root, ok := g.matchRoot(candidate)
+	if !ok {
+		return "", nil, fmt.Errorf("%w: path %q escapes workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
+	}
+	if canonicalPathKey(candidate) == canonicalPathKey(root) {
+		return root, nil, nil
+	}
+
+	rel, err := filepath.Rel(root, candidate)
+	if err != nil {
+		return "", nil, fmt.Errorf("%w: path %q escapes workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
+	}
+	remaining := splitPathComponents(rel)
+	cur := root
+	curRoot := root
+	hops := 0
+	var hopPaths []string
+
+	for len(remaining) > 0 {
+		part := remaining[0]
+		remaining = remaining[1:]
+		next := filepath.Join(cur, part)
+		if _, ok := g.matchRoot(next); !ok {
+			return "", nil, fmt.Errorf("%w: path %q escapes workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
+		}
+
+		linfo, err := os.Lstat(next)
+		if err != nil {
+			if os.IsNotExist(err) {
+				finalPath := next
+				for _, tail := range remaining {
+					finalPath = filepath.Join(finalPath, tail)
+				}
+				if _, ok := g.matchRoot(finalPath); !ok {
+					return "", nil, fmt.Errorf("%w: path %q escapes workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
+				}
+				return finalPath, hopPaths, nil
+			}
+			return "", nil, fmt.Errorf("access path %q: permission or filesystem error", rawPath)
+		}
+
+		if linfo.Mode()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
+			hops++
+			if hops > maxWorkspaceLinkHops {
+				return "", nil, fmt.Errorf("%w: path %q exceeded maximum symlink depth (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
+			}
+			hopPaths = append(hopPaths, next)
+			target, rlErr := readLinkClean(next)
+			if rlErr != nil {
+				return "", nil, fmt.Errorf("%w: path %q is an unresolvable symlink (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(next), target)
+			}
+			target = filepath.Clean(target)
+			hopPaths = append(hopPaths, target)
+			if evalTarget, evalErr := filepath.EvalSymlinks(target); evalErr == nil {
+				target = evalTarget
+			}
+			targetRoot, inAny := g.matchRoot(target)
+			if !inAny {
+				return "", nil, fmt.Errorf("%w: path %q escapes workspace via symlink (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
+			}
+			targetRel, relErr := filepath.Rel(targetRoot, target)
+			if relErr != nil {
+				return "", nil, fmt.Errorf("%w: path %q escapes workspace via symlink (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
+			}
+			curRoot = targetRoot
+			cur = curRoot
+			targetParts := splitPathComponents(targetRel)
+			remaining = append(targetParts, remaining...)
+			continue
+		}
+
+		cur = next
+	}
+
+	if resolved, evalErr := filepath.EvalSymlinks(cur); evalErr == nil {
+		if _, inAny := g.matchRoot(resolved); !inAny {
+			return "", nil, fmt.Errorf("%w: path %q escapes workspace via symlink (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
+		}
+		cur = resolved
+	}
+	return cur, hopPaths, nil
+}
+
+func (g *PathGuard) resolveLinksUnconfined(candidate, rawPath string) (string, error) {
+	resolved, _, err := g.resolveLinksUnconfinedWithHops(candidate, rawPath)
+	return resolved, err
+}
+
+// resolveLinksUnconfinedWithHops walks candidate component-by-component using
+// Lstat and Readlink so symlinks and Windows NTFS junctions are resolved at
+// every existing component — INCLUDING dangling leaf symlinks and chained links.
+// Every intermediate hop path is recorded so PathGuard catches sensitive targets
+// even when a sensitive file itself is a symlink to another location.
+func (g *PathGuard) resolveLinksUnconfinedWithHops(candidate, rawPath string) (string, []string, error) {
+	cleaned := filepath.Clean(candidate)
+	if !filepath.IsAbs(cleaned) {
+		return cleaned, nil, nil
+	}
+
+	root, remaining := splitRootAndComponents(cleaned)
+	if root == "" {
+		return cleaned, nil, nil
+	}
+	cur := root
+	hops := 0
+	var hopPaths []string
+
+	for len(remaining) > 0 {
+		part := remaining[0]
+		remaining = remaining[1:]
+		next := filepath.Join(cur, part)
+
+		linfo, err := os.Lstat(next)
+		if err != nil {
+			finalPath := next
+			for _, tail := range remaining {
+				finalPath = filepath.Join(finalPath, tail)
+			}
+			return finalPath, hopPaths, nil
+		}
+
+		if linfo.Mode()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
+			hops++
+			if hops > maxWorkspaceLinkHops {
+				return "", nil, fmt.Errorf("%w: path %q exceeded maximum symlink depth", ErrPathGuardDenied, rawPath)
+			}
+			hopPaths = append(hopPaths, next)
+			target, rlErr := readLinkClean(next)
+			if rlErr != nil {
+				return "", nil, fmt.Errorf("%w: path %q is an unresolvable symlink", ErrPathGuardDenied, rawPath)
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(next), target)
+			}
+			target = filepath.Clean(target)
+			hopPaths = append(hopPaths, target)
+			targetRoot, targetParts := splitRootAndComponents(target)
+			if targetRoot == "" {
+				return target, hopPaths, nil
+			}
+			cur = targetRoot
+			remaining = append(targetParts, remaining...)
+			continue
+		}
+
+		cur = next
+	}
+
+	if resolved, evalErr := filepath.EvalSymlinks(cur); evalErr == nil {
+		cur = resolved
+	}
+	return cur, hopPaths, nil
+}
+
+func readLinkClean(linkPath string) (string, error) {
+	target, err := os.Readlink(linkPath)
+	if err != nil {
+		return "", err
+	}
+	// Strip Windows NT object manager / extended-length prefixes (\??\ or \\?\)
+	// returned by NTFS junctions so subsequent filepath operations stay clean.
+	for _, prefix := range []string{`\??\`, `\\?\`} {
+		if strings.HasPrefix(target, prefix) {
+			rest := target[len(prefix):]
+			if strings.HasPrefix(strings.ToUpper(rest), `UNC\`) {
+				target = `\\` + rest[4:]
+			} else {
+				target = rest
+			}
+			break
+		}
+	}
+	return target, nil
+}
+
+func splitRootAndComponents(absCleaned string) (string, []string) {
+	vol := filepath.VolumeName(absCleaned)
+	rest := absCleaned[len(vol):]
+	if strings.HasPrefix(rest, string(filepath.Separator)) || strings.HasPrefix(rest, "/") {
+		root := vol + string(filepath.Separator)
+		rest = strings.TrimLeft(rest, `/\`)
+		if rest == "" {
+			return root, nil
+		}
+		return root, splitPathComponents(rest)
+	}
+	return "", nil
+}
+
+func (g *PathGuard) expandTilde(p string) string {
+	if g.homeDir == "" {
+		return p
+	}
+	if p == "~" {
+		return filepath.FromSlash(g.homeDir)
+	}
+	if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		rest := p[2:]
+		return filepath.Join(filepath.FromSlash(g.homeDir), filepath.FromSlash(strings.ReplaceAll(rest, `\`, `/`)))
+	}
+	return p
+}
+
+// matchRoot returns the most specific configured workspace root containing candidate.
+func (g *PathGuard) matchRoot(candidate string) (string, bool) {
+	best := ""
+	for _, r := range g.roots {
+		if isWithinDir(r, candidate) && len(r) > len(best) {
+			best = r
+		}
+	}
+	return best, best != ""
+}
+
+func (g *PathGuard) expandWorkspaceAlias(p, cwd string) string {
+	if !g.confineWorkDir || !strings.HasPrefix(p, "workspace[") {
+		return p
+	}
+	closeIdx := strings.IndexByte(p, ']')
+	if closeIdx <= len("workspace[") {
+		return p
+	}
+	aliasToken := p[:closeIdx+1]
+	// Do not shadow a real local file or directory literally named "workspace[N]".
+	if cwd != "" {
+		if _, err := os.Lstat(filepath.Join(cwd, aliasToken)); err == nil {
+			return p
+		}
+	}
+	idx, err := strconv.Atoi(p[len("workspace["):closeIdx])
+	if err != nil || idx < 0 || idx >= len(g.roots) {
+		return p
+	}
+	rest := p[closeIdx+1:]
+	if rest == "" {
+		return g.roots[idx]
+	}
+	if rest[0] != '/' && rest[0] != '\\' {
+		return p
+	}
+	return filepath.Join(g.roots[idx], filepath.FromSlash(strings.ReplaceAll(rest[1:], `\`, `/`)))
+}
+
+func (g *PathGuard) isWorkspaceRoot(p string) bool {
+	normP := normalizePathForStructuralMatch(p)
+	fold := runtime.GOOS == "windows" || runtime.GOOS == "darwin" || isWindowsStylePath(normP)
+	for _, r := range g.roots {
+		normR := normalizePathForStructuralMatch(r)
+		if fold {
+			if strings.EqualFold(normP, normR) {
+				return true
+			}
+		} else if normP == normR {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *PathGuard) displayPath(absPath, cwd string) string {
+	if cwd == "" {
+		cwd = g.roots[0]
+	}
+	// Prefer a path relative to the active cwd when absPath is inside cwd so
+	// callers using WithCWD receive paths that resolve back to the same target.
+	if isWithinDir(cwd, absPath) {
+		if rel, err := filepath.Rel(cwd, absPath); err == nil {
+			return filepath.ToSlash(rel)
+		}
+	}
+	if canonicalPathKey(cwd) == canonicalPathKey(g.roots[0]) && isWithinDir(g.roots[0], absPath) {
+		if rel, err := filepath.Rel(g.roots[0], absPath); err == nil {
+			return filepath.ToSlash(rel)
+		}
+	}
+	if g.confineWorkDir {
+		// Never expose host absolute root prefixes in confined mode.
+		if rel, err := filepath.Rel(cwd, absPath); err == nil && !filepath.IsAbs(rel) {
+			return filepath.ToSlash(rel)
+		}
+		for i, r := range g.roots {
+			if isWithinDir(r, absPath) {
+				if rel, err := filepath.Rel(r, absPath); err == nil {
+					if rel == "." {
+						return fmt.Sprintf("workspace[%d]", i)
+					}
+					return fmt.Sprintf("workspace[%d]/%s", i, filepath.ToSlash(rel))
+				}
+			}
+		}
+		return filepath.Base(absPath)
+	}
+	return filepath.ToSlash(absPath)
+}
+
+func validatePathSyntax(trimmed string) error {
+	// Reject Windows drive-relative paths like "C:.env" or "C:.git/config"
+	// where a drive letter is followed by ':' without a slash separator.
+	if isWindowsDriveRelative(trimmed) {
+		return fmt.Errorf("%w: drive-relative path %q is not allowed (rule: builtin:drive-relative-path)", ErrPathGuardDenied, trimmed)
+	}
+	// On Windows hosts or Windows-style drive paths, reject NTFS Alternate Data
+	// Streams (e.g. ".env::$DATA", "server.key:stream") where ':' appears outside
+	// the leading drive-letter prefix.
+	if runtime.GOOS == "windows" || isWindowsDrivePath(trimmed) {
+		check := trimmed
+		if isWindowsDrivePath(check) {
+			check = check[2:]
+		}
+		if strings.ContainsRune(check, ':') {
+			return fmt.Errorf("%w: NTFS stream syntax in path %q is not allowed (rule: builtin:ntfs-stream)", ErrPathGuardDenied, trimmed)
+		}
+	}
+	return nil
+}
+
+type guardCandidate struct {
+	full     string // normalized slash path
+	rel      string // relative slash path from a workspace root if inside one
+	base     string // basename (Win32-normalized when applicable)
+	isWin    bool
+	segments []string
+}
+
+func (g *PathGuard) guardCandidates(rawPath, absPath string, hopPaths []string) []guardCandidate {
+	var out []guardCandidate
+	seen := make(map[string]bool)
+	add := func(p string) {
+		norm := normalizeForMatch(p)
+		if norm == "" || seen[norm] {
+			return
+		}
+		seen[norm] = true
+
+		rel := ""
+		for _, r := range g.roots {
+			normRoot := normalizeForMatch(r)
+			if relFromNorm, ok := relativeToNorm(normRoot, norm); ok {
+				rel = relFromNorm
+				break
+			}
+		}
+		isWin := runtime.GOOS == "windows" || isWindowsStylePath(norm)
+		segs := splitGuardSegments(norm, isWin)
+		base := ""
+		if len(segs) > 0 {
+			base = segs[len(segs)-1]
+		} else {
+			base = pathBaseSlash(norm)
+		}
+		out = append(out, guardCandidate{
+			full:     norm,
+			rel:      rel,
+			base:     base,
+			isWin:    isWin,
+			segments: segs,
+		})
+	}
+
+	if strings.TrimSpace(absPath) != "" {
+		add(absPath)
+	}
+	for _, hop := range hopPaths {
+		if strings.TrimSpace(hop) != "" {
+			add(hop)
+		}
+	}
+	if strings.TrimSpace(rawPath) != "" {
+		// Clean ".." segments in rawPath so a path like ".git/../README.md" does
+		// not falsely trigger ".git" when the resolved target is "README.md".
+		cleanedRaw := cleanGuardRawPath(rawPath)
+		if cleanedRaw != "" {
+			add(cleanedRaw)
+		}
+		expanded := g.expandTilde(rawPath)
+		if expanded != rawPath {
+			if cleanedExp := cleanGuardRawPath(expanded); cleanedExp != "" {
+				add(cleanedExp)
+			}
+		}
+	}
+	return out
+}
+
+func cleanGuardRawPath(raw string) string {
+	norm := normalizeForMatch(raw)
+	if norm == "" {
+		return ""
+	}
+	if isWindowsDrivePath(norm) {
+		prefix := norm[:2]
+		rest := norm[2:]
+		if rest == "" {
+			return prefix
+		}
+		if strings.HasPrefix(rest, "/") {
+			return prefix + path.Clean(rest)
+		}
+		// Preserve drive-relative prefix ("C:.env") while cleaning internal "..".
+		return prefix + path.Clean(rest)
+	}
+	if strings.HasPrefix(norm, "//") {
+		return "/" + path.Clean(norm[1:])
+	}
+	return path.Clean(norm)
+}
+
+func splitGuardSegments(norm string, winNormalize bool) []string {
+	stripped := norm
+	// Strip leading drive prefix ("C:" or "C:/") so drive-relative inputs like
+	// "C:.env" produce segment ".env" rather than "C:.env".
+	if isWindowsDrivePath(stripped) {
+		stripped = stripped[2:]
+	}
+	raw := splitSlashSegments(stripped)
+	if !winNormalize {
+		return raw
+	}
+	out := make([]string, 0, len(raw))
+	for _, seg := range raw {
+		cleanSeg := normalizeWindowsSegment(seg)
+		if cleanSeg != "" {
+			out = append(out, cleanSeg)
+		}
+	}
+	return out
+}
+
+// normalizeWindowsSegment strips NTFS ADS suffixes (":$DATA" / ":stream") and
+// trailing dots/spaces that Win32 silently removes when resolving filenames.
+func normalizeWindowsSegment(seg string) string {
+	if idx := strings.IndexByte(seg, ':'); idx >= 0 {
+		seg = seg[:idx]
+	}
+	if seg == "." || seg == ".." {
+		return seg
+	}
+	seg = strings.TrimRight(seg, ". ")
+	return seg
+}
+
+func (g *PathGuard) matchBuiltinSensitive(c guardCandidate) string {
+	baseLower := strings.ToLower(c.base)
+
+	// 1. .env and .env.* (allowing explicit template files).
+	if baseLower == ".env" || strings.HasPrefix(baseLower, ".env.") {
+		if !isAllowedDotEnvTemplate(baseLower) {
+			return "builtin:dotenv"
+		}
+	}
+
+	// 2. ~/.ssh/ and any .ssh directory internals.
+	if hasPathSegmentFold(c.segments, ".ssh") || (g.homeDir != "" && isNormWithin(g.homeDir+"/.ssh", c.full, true)) {
+		return "builtin:ssh-credentials"
+	}
+
+	// 3. ~/.aws/ and any .aws directory internals.
+	if hasPathSegmentFold(c.segments, ".aws") || (g.homeDir != "" && isNormWithin(g.homeDir+"/.aws", c.full, true)) {
+		return "builtin:aws-credentials"
+	}
+
+	// 4. ~/.gnupg/ and any .gnupg directory internals.
+	if hasPathSegmentFold(c.segments, ".gnupg") || (g.homeDir != "" && isNormWithin(g.homeDir+"/.gnupg", c.full, true)) {
+		return "builtin:gnupg-credentials"
+	}
+
+	// 5. ~/.doro/config.json and <UserConfigDir>/doro/config.json.
+	if g.isDoroUserConfigPath(c) {
+		return "builtin:doro-config"
+	}
+
+	// 6. Private keys and keystores (*.pem, *.key, *.p12, *.pfx, id_rsa, id_ed25519, ...).
+	if isPrivateKeyBasename(baseLower) {
+		return "builtin:private-key"
+	}
+
+	// 7. .netrc / _netrc.
+	if baseLower == ".netrc" || baseLower == "_netrc" {
+		return "builtin:netrc"
+	}
+
+	return ""
+}
+
+func (g *PathGuard) isDoroUserConfigPath(c guardCandidate) bool {
+	structFull := normalizePathForStructuralMatch(c.full)
+	if g.homeDir != "" {
+		structHome := normalizePathForStructuralMatch(g.homeDir)
+		if normEqualFold(structFull, structHome+"/.doro/config.json") {
+			return true
+		}
+		if normEqualFold(structFull, structHome+"/.config/doro/config.json") {
+			return true
+		}
+		if normEqualFold(structFull, structHome+"/Library/Application Support/doro/config.json") {
+			return true
+		}
+	}
+	if g.userConfigDir != "" {
+		if normEqualFold(structFull, normalizePathForStructuralMatch(g.userConfigDir)+"/doro/config.json") {
+			return true
+		}
+	}
+	lower := strings.ToLower(strings.Join(c.segments, "/"))
+	if strings.HasSuffix(lower, "/.doro/config.json") || lower == ".doro/config.json" ||
+		strings.HasSuffix(lower, "/.config/doro/config.json") ||
+		strings.HasSuffix(lower, "/appdata/roaming/doro/config.json") ||
+		strings.HasSuffix(lower, "/library/application support/doro/config.json") {
+		return true
+	}
+	return false
+}
+
+func (g *PathGuard) matchBuiltinWriteProtected(c guardCandidate) string {
+	// 1. .git internals (at any directory depth).
+	if hasPathSegmentFold(c.segments, ".git") {
+		return "builtin:git-internals"
+	}
+
+	// 2. Critical OS system directories (both Windows and POSIX styles).
+	if g.isCriticalSystemPath(c) {
+		return "builtin:system-dir"
+	}
+
+	return ""
+}
+
+func (g *PathGuard) isCriticalSystemPath(c guardCandidate) bool {
+	structFull := normalizePathForStructuralMatch(c.full)
+
+	// Host-reported Windows SystemRoot / WINDIR.
+	for _, sr := range g.systemRoots {
+		if isNormWithin(normalizePathForStructuralMatch(sr), structFull, true) {
+			return true
+		}
+	}
+
+	// Windows drive paths (e.g. C:/Windows, C:/Windows./..., C:/Program Files, C:/).
+	if isWindowsDrivePath(structFull) {
+		lower := strings.ToLower(structFull)
+		rest := lower[2:]
+		if rest == "" || rest == "/" {
+			return true
+		}
+		for _, prefix := range []string{
+			"/windows",
+			"/program files",
+			"/program files (x86)",
+			"/system volume information",
+		} {
+			if rest == prefix || strings.HasPrefix(rest, prefix+"/") {
+				return true
+			}
+		}
+		return false
+	}
+
+	// POSIX / macOS absolute system directories.
+	if strings.HasPrefix(structFull, "/") {
+		if structFull == "/" {
+			return true
+		}
+		lower := strings.ToLower(structFull)
+		for _, prefix := range []string{
+			"/etc",
+			"/private/etc",
+			"/system",
+			"/bin",
+			"/sbin",
+			"/usr/bin",
+			"/usr/sbin",
+			"/usr/lib",
+			"/boot",
+			"/proc",
+			"/sys",
+			"/dev",
+		} {
+			if lower == prefix || strings.HasPrefix(lower, prefix+"/") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// normalizePathForStructuralMatch normalizes slashes and, on Windows hosts or
+// Windows-style paths, strips Win32 trailing dots/spaces and NTFS stream
+// suffixes from every segment so paths like "C:\Windows.\NewDir" or
+// "C:\work\project." match "C:/Windows/NewDir" and "C:/work/project".
+func normalizePathForStructuralMatch(raw string) string {
+	norm := normalizeForMatch(raw)
+	if norm == "" {
+		return ""
+	}
+	winNorm := runtime.GOOS == "windows" || isWindowsStylePath(norm)
+	if !winNorm {
+		return norm
+	}
+	var prefix string
+	rest := norm
+	if isWindowsDrivePath(rest) {
+		prefix = rest[:2]
+		rest = rest[2:]
+		if strings.HasPrefix(rest, "/") {
+			prefix += "/"
+			rest = rest[1:]
+		}
+	} else if strings.HasPrefix(rest, "//") {
+		prefix = "//"
+		rest = rest[2:]
+	} else if strings.HasPrefix(rest, "/") {
+		prefix = "/"
+		rest = rest[1:]
+	}
+	if rest == "" {
+		return prefix
+	}
+	segs := splitSlashSegments(rest)
+	cleaned := make([]string, 0, len(segs))
+	for _, seg := range segs {
+		s := normalizeWindowsSegment(seg)
+		if s != "" {
+			cleaned = append(cleaned, s)
+		}
+	}
+	return prefix + strings.Join(cleaned, "/")
+}
+
+func isAllowedDotEnvTemplate(baseLower string) bool {
+	switch baseLower {
+	case ".env.example", ".env.sample", ".env.template", ".env.dist", ".env.schema", ".env.defaults":
+		return true
+	}
+	for _, suffix := range []string{".example", ".sample", ".template", ".dist"} {
+		if strings.HasSuffix(baseLower, suffix) && len(baseLower) > len(".env.")+len(suffix)-1 {
+			return true
+		}
+	}
+	return false
+}
+
+func isPrivateKeyBasename(baseLower string) bool {
+	switch baseLower {
+	case "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa":
+		return true
+	}
+	for _, ext := range []string{".pem", ".key", ".p12", ".pfx"} {
+		if strings.HasSuffix(baseLower, ext) && len(baseLower) > len(ext) {
+			return true
+		}
+	}
+	return false
+}
+
+func compileGuardPattern(raw, homeDir string) (guardPattern, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return guardPattern{}, false
+	}
+	slashed := strings.ReplaceAll(trimmed, `\`, `/`)
+	isDir := strings.HasSuffix(slashed, "/")
+	if homeDir != "" {
+		if slashed == "~" {
+			slashed = homeDir
+		} else if strings.HasPrefix(slashed, "~/") {
+			slashed = homeDir + "/" + slashed[2:]
+		}
+	}
+	norm := normalizeForMatch(slashed)
+	if norm == "" {
+		return guardPattern{}, false
+	}
+	if len(splitSlashSegments(norm)) > maxGuardPatternSegments {
+		return guardPattern{}, false
+	}
+	return guardPattern{
+		raw:        trimmed,
+		normalized: norm,
+		isDir:      isDir,
+		hasSlash:   strings.Contains(norm, "/"),
+		isAbs:      isAbsoluteNormalized(norm),
+	}, true
+}
+
+func (g *PathGuard) matchesAnyPattern(patterns []guardPattern, c guardCandidate) bool {
+	for _, pat := range patterns {
+		if g.matchesPattern(pat, c) {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *PathGuard) matchesPattern(pat guardPattern, c guardCandidate) bool {
+	fold := runtime.GOOS == "windows" || runtime.GOOS == "darwin" || c.isWin || isWindowsStylePath(pat.normalized)
+
+	// Directory pattern (e.g. "secrets/", "~/.kube/", "/opt/private/", "/var/*/secrets/").
+	if pat.isDir {
+		if pat.isAbs {
+			if strings.ContainsAny(pat.normalized, "*?") {
+				patSegs := splitGuardSegments(pat.normalized, fold)
+				return matchGlobSegments(patSegs, c.segments, fold) ||
+					matchGlobSegments(append(slices.Clone(patSegs), "**"), c.segments, fold)
+			}
+			return isNormWithin(normalizePathForStructuralMatch(pat.normalized), normalizePathForStructuralMatch(c.full), fold)
+		}
+		if c.rel != "" && isNormWithin(pat.normalized, c.rel, fold) {
+			return true
+		}
+		if !pat.hasSlash {
+			if fold {
+				return hasPathSegmentFold(c.segments, pat.normalized)
+			}
+			return slices.Contains(c.segments, pat.normalized)
+		}
+		return matchGlobSegments(splitSlashSegments("**/"+pat.normalized+"/**"), c.segments, fold) ||
+			matchGlobSegments(splitSlashSegments("**/"+pat.normalized), c.segments, fold)
+	}
+
+	// Basename-only pattern without slashes (e.g. "*.secret", ".env", "secrets.yaml").
+	if !pat.hasSlash {
+		if matchSegmentGlob(pat.normalized, c.base, fold) {
+			return true
+		}
+		for _, seg := range c.segments {
+			if matchSegmentGlob(pat.normalized, seg, fold) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Absolute path or glob pattern.
+	if pat.isAbs {
+		patSegs := splitGuardSegments(pat.normalized, fold)
+		if matchGlobSegments(patSegs, c.segments, fold) {
+			return true
+		}
+		if !strings.ContainsAny(pat.normalized, "*?") && isNormWithin(pat.normalized, c.full, fold) {
+			return true
+		}
+		return false
+	}
+
+	// Relative path / glob pattern (e.g. "config/*.secret", "**/tokens.json", "deploy/prod.env").
+	patSegs := splitSlashSegments(pat.normalized)
+	if c.rel != "" {
+		relSegs := splitGuardSegments(c.rel, fold)
+		if matchGlobSegments(patSegs, relSegs, fold) {
+			return true
+		}
+		if !strings.ContainsAny(pat.normalized, "*?") && isNormWithin(pat.normalized, c.rel, fold) {
+			return true
+		}
+	}
+	if matchGlobSegments(patSegs, c.segments, fold) {
+		return true
+	}
+	if len(patSegs) > 0 && patSegs[0] != "**" {
+		if matchGlobSegments(append([]string{"**"}, patSegs...), c.segments, fold) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchGlobSegments matches path segments against glob pattern segments supporting "**"
+// in guaranteed O(len(pat) * len(path)) time using dynamic programming (immune to
+// catastrophic exponential backtracking from repeated "**" segments).
+func matchGlobSegments(pat, path []string, fold bool) bool {
+	pLen, sLen := len(pat), len(path)
+	dp := make([]bool, sLen+1)
+	next := make([]bool, sLen+1)
+	dp[0] = true
+
+	for i := 0; i < pLen; i++ {
+		clear(next)
+		if pat[i] == "**" {
+			matched := false
+			for j := 0; j <= sLen; j++ {
+				if dp[j] {
+					matched = true
+				}
+				next[j] = matched
+			}
+		} else {
+			for j := 0; j < sLen; j++ {
+				if dp[j] && matchSegmentGlob(pat[i], path[j], fold) {
+					next[j+1] = true
+				}
+			}
+		}
+		dp, next = next, dp
+	}
+	return dp[sLen]
+}
+
+// matchSegmentGlob matches a single path segment against a glob supporting '*' and '?'.
+func matchSegmentGlob(pattern, name string, fold bool) bool {
+	if fold {
+		pattern = strings.ToLower(pattern)
+		name = strings.ToLower(name)
+	}
+	return wildcardMatch(pattern, name)
+}
+
+func wildcardMatch(p, s string) bool {
+	pi, si := 0, 0
+	starIdx, matchIdx := -1, 0
+	for si < len(s) {
+		if pi < len(p) && (p[pi] == '?' || p[pi] == s[si]) {
+			pi++
+			si++
+		} else if pi < len(p) && p[pi] == '*' {
+			starIdx = pi
+			matchIdx = si
+			pi++
+		} else if starIdx != -1 {
+			pi = starIdx + 1
+			matchIdx++
+			si = matchIdx
+		} else {
+			return false
+		}
+	}
+	for pi < len(p) && p[pi] == '*' {
+		pi++
+	}
+	return pi == len(p)
+}
+
+func normalizeForMatch(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, `\`, `/`)
+	isUNC := strings.HasPrefix(s, "//")
+	for strings.Contains(s, "//") {
+		s = strings.ReplaceAll(s, "//", "/")
+	}
+	if isUNC {
+		s = "/" + s
+	}
+	for len(s) > 1 && strings.HasSuffix(s, "/") {
+		if len(s) == 3 && isWindowsDrivePath(s) {
+			break
+		}
+		s = strings.TrimSuffix(s, "/")
+	}
+	return s
+}
+
+func isAbsoluteNormalized(norm string) bool {
+	return strings.HasPrefix(norm, "/") || isWindowsDriveAbsolute(norm)
+}
+
+func isWindowsStylePath(norm string) bool {
+	return isWindowsDrivePath(norm) || strings.HasPrefix(norm, "//")
+}
+
+func isWindowsDrivePath(p string) bool {
+	return len(p) >= 2 && p[1] == ':' && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z'))
+}
+
+func isWindowsDriveAbsolute(p string) bool {
+	if !isWindowsDrivePath(p) {
+		return false
+	}
+	return len(p) == 2 || p[2] == '/' || p[2] == '\\'
+}
+
+func isWindowsDriveRelative(p string) bool {
+	return isWindowsDrivePath(p) && len(p) > 2 && p[2] != '/' && p[2] != '\\'
+}
+
+func isFilesystemRoot(p string) bool {
+	norm := normalizeForMatch(p)
+	if norm == "/" {
+		return true
+	}
+	if isWindowsDrivePath(norm) && (len(norm) == 2 || norm[2:] == "/") {
+		return true
+	}
+	return false
+}
+
+func pathBaseSlash(norm string) string {
+	if norm == "" || norm == "/" {
+		return norm
+	}
+	idx := strings.LastIndex(norm, "/")
+	if idx < 0 {
+		return norm
+	}
+	return norm[idx+1:]
+}
+
+func splitSlashSegments(norm string) []string {
+	if norm == "" || norm == "." {
+		return nil
+	}
+	raw := strings.Split(norm, "/")
+	out := make([]string, 0, len(raw))
+	for _, p := range raw {
+		if p != "" && p != "." {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func hasPathSegmentFold(segments []string, target string) bool {
+	for _, seg := range segments {
+		if strings.EqualFold(seg, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func normEqualFold(a, b string) bool {
+	return strings.EqualFold(normalizeForMatch(a), normalizeForMatch(b))
+}
+
+func isNormWithin(root, candidate string, fold bool) bool {
+	r := normalizeForMatch(root)
+	c := normalizeForMatch(candidate)
+	if r == "" || c == "" {
+		return false
+	}
+	if fold {
+		r = strings.ToLower(r)
+		c = strings.ToLower(c)
+	}
+	if c == r {
+		return true
+	}
+	if r == "/" {
+		return strings.HasPrefix(c, "/")
+	}
+	if strings.HasSuffix(r, "/") {
+		return strings.HasPrefix(c, r)
+	}
+	return strings.HasPrefix(c, r+"/")
+}
+
+func relativeToNorm(root, candidate string) (string, bool) {
+	fold := runtime.GOOS == "windows" || runtime.GOOS == "darwin" || isWindowsStylePath(root) || isWindowsStylePath(candidate)
+	if !isNormWithin(root, candidate, fold) {
+		return "", false
+	}
+	r := normalizeForMatch(root)
+	c := normalizeForMatch(candidate)
+	if len(c) == len(r) {
+		return ".", true
+	}
+	prefixLen := len(r)
+	if !strings.HasSuffix(r, "/") {
+		prefixLen++
+	}
+	if prefixLen >= len(c) {
+		return ".", true
+	}
+	return c[prefixLen:], true
+}
+
+func canonicalPathKey(p string) string {
+	clean := filepath.Clean(p)
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.ToLower(clean)
+	}
+	return clean
+}
+
+func splitPathComponents(rel string) []string {
+	if rel == "" || rel == "." {
+		return nil
+	}
+	raw := strings.Split(filepath.ToSlash(rel), "/")
+	out := make([]string, 0, len(raw))
+	for _, p := range raw {
+		if p != "" && p != "." {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func isAbsolutePathLike(p string) bool {
+	if filepath.IsAbs(p) || strings.HasPrefix(p, "/") || strings.HasPrefix(p, `\`) {
+		return true
+	}
+	if isWindowsDriveAbsolute(p) {
+		return true
+	}
+	return false
+}
+
+func isWithinDir(root, candidate string) bool {
+	rel, err := filepath.Rel(root, candidate)
+	if err != nil {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return false
+	}
+	return true
+}

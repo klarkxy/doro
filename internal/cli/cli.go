@@ -199,6 +199,23 @@ func (a *App) applyOptionsWithWorkDir(trustMode bool, overrideWorkDir string) pr
 	}
 }
 
+func (a *App) applyOptionsForFlags(common CommonFlags, secretValues []string) preset.ApplyOptions {
+	dirs := common.EffectiveWorkDirs(a.workDir())
+	primary := ""
+	if len(dirs) > 0 {
+		primary = dirs[0]
+	}
+	return preset.ApplyOptions{
+		WorkDir:        primary,
+		WorkDirs:       dirs,
+		ConfineWorkDir: common.ConfineWorkDir,
+		PathGuard:      common.Guardrails,
+		SecretValues:   secretValues,
+		TrustMode:      common.TrustMode,
+		ChildEnv:       ChildEnv,
+	}
+}
+
 // Run dispatches CLI arguments and returns the process exit code.
 func (a *App) Run(args []string) int {
 	if len(args) == 0 {
@@ -254,7 +271,8 @@ func (a *App) printUsage(w io.Writer) {
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Common flags:")
 	fmt.Fprintln(w, "  --preset <name>         Enable a registered preset (repeatable or comma-separated; default: zero modules)")
-	fmt.Fprintln(w, "  --workdir <dir>         Workspace directory for presets such as coding (default: current directory)")
+	fmt.Fprintln(w, "  --workdir <dir>         Workspace directory for presets such as coding (repeatable or comma-separated; default: cwd)")
+	fmt.Fprintln(w, "  --confine-workdir       Strictly confine fs.* and exec cwd to configured --workdir directories")
 	fmt.Fprintln(w, "  --modules-dir <dir>     Mount a local directory as read-only virtual CommonJS modules")
 	fmt.Fprintln(w, "  --mcp-server <n>=<url>  Mount a downstream MCP server as require(\"mcp\") / require(\"mcp/<n>\")")
 	fmt.Fprintln(w, "  --trust-mode            Trusted in-process JS execution (default true / YOLO in v0.1; --trust-mode=false to refuse)")
@@ -330,6 +348,7 @@ func (a *App) runAgent(args []string) int {
 			promptSet = true
 		}
 	})
+	markVisitedCommonFlags(fs, &common)
 
 	m := ModeAgent
 	if promptSet {
@@ -397,19 +416,28 @@ func (a *App) runAgent(args []string) int {
 		return 2
 	}
 
-	// 3. Model configuration check (only Agent modes touch model config).
-	effectiveWD := strings.TrimSpace(common.WorkDir)
-	if effectiveWD == "" {
-		effectiveWD = a.workDir()
+	// 3. Resolve workspace config (user-level workdirs, confine_workdir, guardrails,
+	// and <PrimaryWorkDir>/.doro.json) before model config so <workdirs[0]>/.doro.json
+	// is consistently checked for both non-secret overrides and forbidden api_key.
+	explicitCLIWD := common.PrimaryWorkDir("")
+	if err := a.applyWorkspaceConfig(m, &common); err != nil {
+		if a.LLMClient == nil || !errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintf(a.stderr(), "doro: %v\n", err)
+			return 2
+		}
 	}
+	effectiveWD := common.PrimaryWorkDir(a.workDir())
+
+	// 4. Model configuration check (only Agent modes touch model config).
 	modelCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{
-		ConfigPath: common.ConfigPath,
-		WorkDir:    effectiveWD,
-		Getenv:     a.getenv,
-		Protocol:   protocolFlag,
-		BaseURL:    baseURLFlag,
-		Model:      modelFlag,
-		MaxTokens:  maxTokens,
+		ConfigPath:      common.ConfigPath,
+		WorkDir:         explicitCLIWD,
+		FallbackWorkDir: effectiveWD,
+		Getenv:          a.getenv,
+		Protocol:        protocolFlag,
+		BaseURL:         baseURLFlag,
+		Model:           modelFlag,
+		MaxTokens:       maxTokens,
 	})
 	if err != nil {
 		if a.LLMClient == nil {
@@ -426,8 +454,12 @@ func (a *App) runAgent(args []string) int {
 		}
 	}
 
-	// 4. Build unified module registry ONCE from presets + optional --modules-dir + --mcp-server.
-	buildRes, err := a.buildModules(ctx, common)
+	// 5. Build unified module registry ONCE from presets + optional --modules-dir + --mcp-server.
+	var secretValues []string
+	if strings.TrimSpace(modelCfg.APIKey) != "" {
+		secretValues = append(secretValues, modelCfg.APIKey)
+	}
+	buildRes, err := a.buildModules(ctx, common, secretValues...)
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "doro: %v\n", err)
 		return 1
@@ -519,6 +551,7 @@ func (a *App) runScript(args []string) int {
 		return 2
 	}
 
+	markVisitedCommonFlags(fs, &common)
 	common.Presets = presetsFlag.Values()
 	if err := common.Validate(ModeRun); err != nil {
 		fmt.Fprintf(a.stderr(), "run: %v\n", err)
@@ -549,6 +582,10 @@ func (a *App) runScript(args []string) int {
 		return 2
 	}
 	if err := CheckTrustMode(ModeRun, common.TrustMode, resolvedPresets); err != nil {
+		fmt.Fprintf(a.stderr(), "run: %v\n", err)
+		return 2
+	}
+	if err := a.applyWorkspaceConfig(ModeRun, &common); err != nil {
 		fmt.Fprintf(a.stderr(), "run: %v\n", err)
 		return 2
 	}
@@ -605,6 +642,7 @@ func (a *App) runREPL(args []string) int {
 		return 2
 	}
 
+	markVisitedCommonFlags(fs, &common)
 	common.Presets = presetsFlag.Values()
 	if err := common.Validate(ModeREPL); err != nil {
 		fmt.Fprintf(a.stderr(), "repl: %v\n", err)
@@ -633,6 +671,10 @@ func (a *App) runREPL(args []string) int {
 		return 2
 	}
 	if err := CheckTrustMode(ModeREPL, common.TrustMode, resolvedPresets); err != nil {
+		fmt.Fprintf(a.stderr(), "repl: %v\n", err)
+		return 2
+	}
+	if err := a.applyWorkspaceConfig(ModeREPL, &common); err != nil {
 		fmt.Fprintf(a.stderr(), "repl: %v\n", err)
 		return 2
 	}
@@ -714,6 +756,7 @@ func (a *App) runMCP(args []string) int {
 		return 2
 	}
 
+	markVisitedCommonFlags(fs, &common)
 	common.Presets = presetsFlag.Values()
 	if err := common.Validate(ModeMCP); err != nil {
 		fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
@@ -739,6 +782,10 @@ func (a *App) runMCP(args []string) int {
 		return 2
 	}
 	if err := CheckTrustMode(ModeMCP, common.TrustMode, resolvedPresets); err != nil {
+		fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
+		return 2
+	}
+	if err := a.applyWorkspaceConfig(ModeMCP, &common); err != nil {
 		fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
 		return 2
 	}
@@ -769,6 +816,7 @@ func (a *App) runMCP(args []string) int {
 		NoTimeout:       common.Timeout == 0,
 		MaxResultBytes:  common.MaxResultBytes,
 		MaxLogBytes:     common.MaxLogBytes,
+		InputLimits:     mode.InputLimits{MaxBytes: defaultCLIInputMaxBytes, MaxDepth: defaultCLIInputMaxDepth},
 		DebugRecorder:   debugRec,
 	})
 	if err != nil {
@@ -783,7 +831,7 @@ func (a *App) runMCP(args []string) int {
 	return 0
 }
 
-func (a *App) buildModules(ctx context.Context, common CommonFlags) (*preset.BuildResult, error) {
+func (a *App) buildModules(ctx context.Context, common CommonFlags, secretValues ...string) (*preset.BuildResult, error) {
 	mcpSpecs, err := preset.ParseMCPServerSpecs(common.MCPServers)
 	if err != nil {
 		return nil, err
@@ -800,13 +848,17 @@ func (a *App) buildModules(ctx context.Context, common CommonFlags) (*preset.Bui
 		}
 	}
 
-	res, err := a.presetRegistry().Build(ctx, common.Presets, a.applyOptionsWithWorkDir(common.TrustMode, common.WorkDir), loader)
+	res, err := a.presetRegistry().Build(ctx, common.Presets, a.applyOptionsForFlags(common, secretValues), loader)
 	if err != nil {
 		return nil, err
 	}
 
 	if len(mcpSpecs) > 0 {
-		bridge, err := preset.ConnectMCPBridge(ctx, mcpSpecs, ChildEnv)
+		scrubber := preset.NewSecretScrubberFromEnv(os.Environ(), secretValues...)
+		bridge, err := preset.ConnectMCPBridgeWithOptions(ctx, mcpSpecs, preset.MCPBridgeOptions{
+			ChildEnv: ChildEnv,
+			Secrets:  scrubber,
+		})
 		if err != nil {
 			_ = res.Close()
 			return nil, err
@@ -878,6 +930,15 @@ func executionFromModeResult(code string, inputs map[string]any, duration time.D
 	return ev
 }
 
+const (
+	// defaultCLIInputMaxBytes gives CLI sessions enough cross-boundary headroom
+	// for widened preset ceilings (32 MiB fs.read, 2x32 MiB exec stdout+stderr,
+	// 16 MiB downstream MCP results, plus map/struct envelope overhead) while
+	// keeping exit preview budgets (MaxResultBytes / MaxLogBytes) decoupled.
+	defaultCLIInputMaxBytes = 68 * 1024 * 1024
+	defaultCLIInputMaxDepth = 128
+)
+
 func buildModeOptions(common CommonFlags, reg *mode.StaticRegistry) mode.Options {
 	var modReg mode.ModuleRegistry
 	if reg != nil {
@@ -885,6 +946,7 @@ func buildModeOptions(common CommonFlags, reg *mode.StaticRegistry) mode.Options
 	}
 	return mode.Options{
 		Modules:               modReg,
+		InputLimits:           mode.InputLimits{MaxBytes: defaultCLIInputMaxBytes, MaxDepth: defaultCLIInputMaxDepth},
 		MaxResultBytes:        common.MaxResultBytes,
 		MaxLogBytes:           common.MaxLogBytes,
 		MaxBackgroundLogBytes: common.MaxLogBytes,

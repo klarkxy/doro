@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"image/png"
 	"io"
 	"os"
 	"path/filepath"
@@ -126,6 +128,32 @@ func decodeRunCodeOutput(t *testing.T, res *mcp.CallToolResult) RunCodeOutput {
 		t.Fatalf("unmarshal RunCodeOutput from %s: %v", string(raw), err)
 	}
 	return out
+}
+
+func TestServerIcon(t *testing.T) {
+	srv, err := New(Config{TrustMode: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs, _, cleanup := connectTestClient(t, srv)
+	defer cleanup()
+
+	info := cs.InitializeResult().ServerInfo
+	if info == nil || len(info.Icons) == 0 {
+		t.Fatal("missing server icon")
+	}
+	icon := info.Icons[0]
+	data, ok := strings.CutPrefix(icon.Source, "data:image/png;base64,")
+	if !ok || icon.MIMEType != "image/png" || !reflect.DeepEqual(icon.Sizes, []string{"64x64"}) {
+		t.Fatal("expected an inline 64x64 PNG icon")
+	}
+	img, err := png.Decode(base64.NewDecoder(base64.StdEncoding, strings.NewReader(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if img.Bounds().Dx() != 64 || img.Bounds().Dy() != 64 {
+		t.Fatalf("unexpected icon bounds: %v", img.Bounds())
+	}
 }
 
 func TestNew_RequiresTrustMode(t *testing.T) {

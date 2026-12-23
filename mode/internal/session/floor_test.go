@@ -730,11 +730,13 @@ func TestFloor_InterruptRulesTopCascadeHardDestroyAndUnawaited(t *testing.T) {
 
 		outerErr := <-outerErrCh
 		outerRes := <-outerResCh
-		if !errors.Is(outerErr, session.ErrClosed) || !outerRes.SessionClosed || !sess.Closed() {
-			t.Fatalf("expected outer frame to unblock with ErrClosed + SessionClosed=true: res=%+v err=%v", outerRes, outerErr)
+		// Whichever frame's InterruptGrace timer expires first closes the session with ErrCanceled;
+		// the other frame immediately unblocks with ErrClosed. Both observe SessionClosed: true.
+		if (!errors.Is(outerErr, session.ErrClosed) && !errors.Is(outerErr, session.ErrCanceled)) || !outerRes.SessionClosed || !sess.Closed() {
+			t.Fatalf("expected outer frame to unblock with ErrClosed/ErrCanceled + SessionClosed=true: res=%+v err=%v", outerRes, outerErr)
 		}
-		if !errors.Is(depth1Err, session.ErrCanceled) {
-			t.Fatalf("expected inner stuck frame ErrCanceled, got %v", depth1Err)
+		if !errors.Is(depth1Err, session.ErrCanceled) && !errors.Is(depth1Err, session.ErrClosed) {
+			t.Fatalf("expected inner stuck frame ErrCanceled/ErrClosed, got %v", depth1Err)
 		}
 		if sess.FloorDepth() != 0 {
 			t.Fatalf("FloorDepth = %d, want 0", sess.FloorDepth())

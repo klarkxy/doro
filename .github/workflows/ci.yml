@@ -147,3 +147,28 @@ jobs:
             exit 1
           fi
           /tmp/doro-linux-amd64 smoke
+
+  cross-platform-parity:
+    name: parity (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet host layer & CLI
+        run: go vet ./...
+
+      - name: Run cross-platform JS parity suite & preset host tests
+        run: go test -count=1 -v -run "TestCrossPlatformJSParitySuite|TestDollar|TestWindows|TestUnixBuiltinHints|TestExecProcessTree|TestWindowState|TestGlob" ./internal/preset/...
+
+      - name: Run doro run script runner tests
+        run: go test -count=1 -v -run "TestRun_" ./internal/cli/...

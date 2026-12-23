@@ -57,6 +57,20 @@ func TestIsIncompleteJS(t *testing.T) {
 		{name: "trailing_ternary_colon", src: "cond ? a :", want: true},
 		{name: "trailing_operator_with_comment", src: "1 + // next line", want: true},
 		{name: "trailing_await", src: "await", want: true},
+
+		// Control-flow / function headers ending in `)` continue with `· `
+		{name: "if_header_needs_body", src: "if (x)", want: true},
+		{name: "for_header_needs_body", src: "for (let i = 0; i < 3; i++)", want: true},
+		{name: "while_header_needs_body", src: "while (cond)", want: true},
+		{name: "function_header_needs_body", src: "function f()", want: true},
+		{name: "generator_header_needs_body", src: "function* gen(a)", want: true},
+		{name: "if_single_line_complete", src: "if (x) foo()", want: false},
+		{name: "do_while_complete", src: "do { x++ } while (x < 3)", want: false},
+
+		// Contextual identifier `of` must not hang submission
+		{name: "identifier_of_assign", src: "x = of", want: false},
+		{name: "identifier_of_return", src: "return of", want: false},
+		{name: "for_of_open_paren", src: "for (const x of", want: true},
 	}
 
 	for _, tc := range tests {
@@ -81,6 +95,7 @@ func TestClassifyInput(t *testing.T) {
 		{name: "block_comment", src: "/* 检查测试\n * 别改签名\n */", wantKind: InputCommentOnly, wantText: "检查测试\n别改签名"},
 		{name: "pure_code", src: "const x = 1 + 2", wantKind: InputCode},
 		{name: "mixed_code_and_comment", src: "const r = 1\n// 分析这个结果", wantKind: InputMixed, wantText: "分析这个结果"},
+		{name: "template_expr_comment", src: "const s = `${/* 备注 */ 1}`", wantKind: InputMixed, wantText: "备注"},
 	}
 
 	for _, tc := range tests {

@@ -110,6 +110,15 @@ func IsIncompleteJS(src string) bool {
 	// Tracks whether the previous token was `.` or `?.` so property names like
 	// `obj.delete` or `obj.in` are not mistaken for continuation keywords.
 	prevWasDot := false
+	// Tracks control-flow/function headers whose matching `)` still expects a body
+	// (e.g., `if (x)`, `for (...)`, `while (cond)`, `function f()`, `catch (e)`).
+	pendingHeaderParen := false
+	headerCanHaveName := false
+	var parenIsHeader []bool
+	// Tracks `do { ... } while (cond)` so the trailing `while (...)` completes.
+	pendingDo := false
+	doBlockDepth := -1
+	expectingDoWhile := false
 
 	n := len(src)
 	for i := 0; i < n; i++ {
@@ -264,6 +273,10 @@ func IsIncompleteJS(src string) bool {
 			continue
 		case '(':
 			parenDepth++
+			parenIsHeader = append(parenIsHeader, pendingHeaderParen)
+			pendingHeaderParen = false
+			headerCanHaveName = false
+			expectingDoWhile = false
 			canStartRegex = true
 			lastTokenContinues = true
 			prevWasDot = false
@@ -273,15 +286,25 @@ func IsIncompleteJS(src string) bool {
 			if parenDepth < 0 {
 				return false
 			}
+			isHeader := false
+			if len(parenIsHeader) > 0 {
+				isHeader = parenIsHeader[len(parenIsHeader)-1]
+				parenIsHeader = parenIsHeader[:len(parenIsHeader)-1]
+			}
 			canStartRegex = false
-			lastTokenContinues = false
+			lastTokenContinues = isHeader
 			prevWasDot = false
+			pendingHeaderParen = false
+			headerCanHaveName = false
 			continue
 		case '[':
 			bracketDepth++
 			canStartRegex = true
 			lastTokenContinues = true
 			prevWasDot = false
+			pendingHeaderParen = false
+			headerCanHaveName = false
+			expectingDoWhile = false
 			continue
 		case ']':
 			bracketDepth--
@@ -291,15 +314,26 @@ func IsIncompleteJS(src string) bool {
 			canStartRegex = false
 			lastTokenContinues = false
 			prevWasDot = false
+			pendingHeaderParen = false
+			headerCanHaveName = false
 			continue
 		case '{':
+			if pendingDo && doBlockDepth < 0 {
+				doBlockDepth = braceDepth
+				pendingDo = false
+			}
 			braceDepth++
 			canStartRegex = true
 			lastTokenContinues = true
 			prevWasDot = false
+			pendingHeaderParen = false
+			headerCanHaveName = false
+			expectingDoWhile = false
 			continue
 		case '}':
 			prevWasDot = false
+			pendingHeaderParen = false
+			headerCanHaveName = false
 			if len(templateExprBraces) > 0 && templateExprBraces[len(templateExprBraces)-1] == braceDepth {
 				templateExprBraces = templateExprBraces[:len(templateExprBraces)-1]
 				braceDepth--
@@ -311,6 +345,10 @@ func IsIncompleteJS(src string) bool {
 			if braceDepth < 0 {
 				return false
 			}
+			if doBlockDepth >= 0 && braceDepth == doBlockDepth {
+				doBlockDepth = -1
+				expectingDoWhile = true
+			}
 			canStartRegex = true
 			lastTokenContinues = false
 			continue
@@ -318,6 +356,9 @@ func IsIncompleteJS(src string) bool {
 			canStartRegex = true
 			lastTokenContinues = false
 			prevWasDot = false
+			pendingHeaderParen = false
+			headerCanHaveName = false
+			expectingDoWhile = false
 			continue
 		}
 
@@ -338,9 +379,35 @@ func IsIncompleteJS(src string) bool {
 				canStartRegex = false
 				lastTokenContinues = false
 				prevWasDot = false
+				pendingHeaderParen = false
+				headerCanHaveName = false
+				expectingDoWhile = false
 			} else {
 				canStartRegex = isRegexPrefixKeyword(word)
 				lastTokenContinues = isContinuationKeyword(word)
+				switch {
+				case word == "do":
+					pendingDo = true
+					pendingHeaderParen = false
+					headerCanHaveName = false
+					expectingDoWhile = false
+				case word == "while" && expectingDoWhile:
+					expectingDoWhile = false
+					pendingHeaderParen = false
+					headerCanHaveName = false
+				case isHeaderKeyword(word):
+					pendingHeaderParen = true
+					headerCanHaveName = (word == "function")
+					expectingDoWhile = false
+				case headerCanHaveName:
+					// Keep pendingHeaderParen across a single function name (`function foo(...)`).
+					headerCanHaveName = false
+					expectingDoWhile = false
+				default:
+					pendingHeaderParen = false
+					headerCanHaveName = false
+					expectingDoWhile = false
+				}
 			}
 			continue
 		}
@@ -353,6 +420,9 @@ func IsIncompleteJS(src string) bool {
 			canStartRegex = false
 			lastTokenContinues = false
 			prevWasDot = false
+			pendingHeaderParen = false
+			headerCanHaveName = false
+			expectingDoWhile = false
 			continue
 		}
 
@@ -361,6 +431,12 @@ func IsIncompleteJS(src string) bool {
 		if consumed > 0 {
 			i += consumed - 1
 			prevWasDot = (op == "." || op == "?.")
+			// Keep pendingHeaderParen across generator `function* foo(...)`.
+			if !(op == "*" && headerCanHaveName) {
+				pendingHeaderParen = false
+				headerCanHaveName = false
+			}
+			expectingDoWhile = false
 			switch op {
 			case "++", "--":
 				// Postfix ++ / -- ends an expression cleanly; prefix ++ / -- before EOF
@@ -377,6 +453,7 @@ func IsIncompleteJS(src string) bool {
 		canStartRegex = true
 		lastTokenContinues = false
 		prevWasDot = false
+		pendingHeaderParen = false
 	}
 
 	if state == lexBlockComment || state == lexTemplate || state == lexSingleQuote || state == lexDoubleQuote {
@@ -400,6 +477,8 @@ func ClassifyInput(src string) InputClassification {
 	hasComment := false
 	canStartRegex := true
 	inRegexClass := false
+	braceDepth := 0
+	var templateExprBraces []int
 
 	var comments []string
 	commentStart := 0
@@ -454,6 +533,14 @@ func ClassifyInput(src string) InputClassification {
 			if c == '`' {
 				state = lexNormal
 				canStartRegex = false
+				continue
+			}
+			if c == '$' && i+1 < n && src[i+1] == '{' {
+				i++
+				braceDepth++
+				templateExprBraces = append(templateExprBraces, braceDepth)
+				state = lexNormal
+				canStartRegex = true
 			}
 			continue
 
@@ -523,6 +610,20 @@ func ClassifyInput(src string) InputClassification {
 			}
 		case ')', ']':
 			canStartRegex = false
+		case '{':
+			braceDepth++
+			canStartRegex = true
+		case '}':
+			if len(templateExprBraces) > 0 && templateExprBraces[len(templateExprBraces)-1] == braceDepth {
+				templateExprBraces = templateExprBraces[:len(templateExprBraces)-1]
+				braceDepth--
+				state = lexTemplate
+				continue
+			}
+			if braceDepth > 0 {
+				braceDepth--
+			}
+			canStartRegex = true
 		default:
 			if isJSIdentStart(c) {
 				start := i
@@ -599,10 +700,19 @@ func isRegexPrefixKeyword(word string) bool {
 	}
 }
 
+func isHeaderKeyword(word string) bool {
+	switch word {
+	case "if", "for", "while", "switch", "catch", "with", "function":
+		return true
+	default:
+		return false
+	}
+}
+
 func isContinuationKeyword(word string) bool {
 	switch word {
 	case "const", "let", "var", "function", "class", "new", "typeof", "void", "delete",
-		"in", "of", "instanceof", "await", "else", "import", "export", "extends":
+		"in", "instanceof", "await", "else", "try", "finally", "do", "import", "export", "extends":
 		return true
 	default:
 		return false

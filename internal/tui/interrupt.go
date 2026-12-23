@@ -174,7 +174,10 @@ func (c *InterruptController) escalateHard(reason string, expectedStopCh chan st
 	}
 	c.hardSent = true
 	c.hardReason = reason
-	c.graceTimer = nil
+	if c.graceTimer != nil {
+		c.graceTimer.Stop()
+		c.graceTimer = nil
+	}
 	onHard := c.onHard
 	c.mu.Unlock()
 
@@ -212,11 +215,31 @@ loop:
 			}
 			c.HandleCtrlC()
 		case <-rootCtx.Done():
+			// Graceful shutdown (e.g. SIGTERM): turnCtx is already derived from rootCtx,
+			// so wait for fn to unwind without invoking HardInterrupt unless a soft
+			// interrupt was already in flight and escalates or grace expires.
 			c.mu.Lock()
+			alreadySoft := c.softSent
 			stopCh := c.graceStopCh
+			grace := c.grace
 			c.mu.Unlock()
-			c.escalateHard("root_canceled", stopCh)
-			runErr = <-errCh
+			if alreadySoft {
+				c.escalateHard("root_canceled", stopCh)
+				runErr = <-errCh
+				break loop
+			}
+			if grace > 0 {
+				timer := time.NewTimer(grace)
+				select {
+				case runErr = <-errCh:
+					timer.Stop()
+				case <-timer.C:
+					c.escalateHard("root_canceled", stopCh)
+					runErr = <-errCh
+				}
+			} else {
+				runErr = <-errCh
+			}
 			break loop
 		}
 	}

@@ -125,6 +125,14 @@ func TestCJKErrorCaretAlignment(t *testing.T) {
 			col:       20,
 			wantCaret: 20,
 		},
+		{
+			name:      "multi_codepoint_emoji_grapheme",
+			source:    "const s = \"👍🏽\" + missingVar;",
+			line:      1,
+			// `const s = "` (11 runes, w=11) + `👍🏽` (2 runes, 1 grapheme cluster w=2) + `" + ` (4 runes, w=4) => col 18 is 'm', w=17
+			col:       18,
+			wantCaret: 17,
+		},
 	}
 
 	for _, tc := range tests {
@@ -359,6 +367,34 @@ func TestTaskSummaryAndNoColor(t *testing.T) {
 	}
 	if !NoColorEnabled(func(string) (string, bool) { return "1", true }) {
 		t.Fatal("NO_COLOR=1 should be true")
+	}
+
+	// Custom human Actor name uses human prompt & comment styling in FormatPrompt & RenderShow.
+	rCustom := NewRenderer(nil, RenderConfig{Color: true, HumanActor: "alice"})
+	theme := DefaultTheme(true)
+	if p := rCustom.FormatPrompt("alice", 0); !strings.Contains(p, theme.PromptUser+PromptGlyph+theme.Reset) {
+		t.Fatalf("custom human actor prompt did not use PromptUser: %q", p)
+	}
+	if shown := rCustom.RenderShow(1, "alice", "// 人类注释", false, nil, ResultRenderOptions{}); !strings.Contains(shown, theme.CommentUser+"// 人类注释"+theme.Reset) {
+		t.Fatalf("RenderShow for custom human actor did not use CommentUser: %q", shown)
+	}
+
+	// undefined with Preview:true must not emit a spurious [preview] line.
+	if got, _ := rPlain.RenderResult("undefined", ResultRenderOptions{IsUndefined: true, Preview: true}); got != "undefined" {
+		t.Fatalf("undefined with preview = %q, want %q", got, "undefined")
+	}
+
+	// Single oversized log truncated in place (dropped=0) must not say "省略 0 条".
+	truncLog := rPlain.RenderLogs(0, []mode.LogEntry{{Level: "log", Message: "xxx... [truncated]"}}, true, 0, false)
+	if strings.Contains(truncLog, "0 条") || !strings.Contains(truncLog, "已截断超长日志") {
+		t.Fatalf("unexpected truncated log notice (dropped=0): %q", truncLog)
+	}
+
+	// Backslash-continued string in HighlightJS keeps each line self-contained with ANSI reset.
+	hlStr := HighlightJS("const s = \"a\\\nb\";", true, theme)
+	hlLines := strings.Split(hlStr, "\n")
+	if len(hlLines) != 2 || !strings.HasSuffix(hlLines[0], theme.Reset) || !strings.HasPrefix(hlLines[1], theme.String) {
+		t.Fatalf("multiline backslash string highlight not self-contained per line: %#v", hlLines)
 	}
 
 	// Non-TTY / NO_COLOR disables ANSI on New().

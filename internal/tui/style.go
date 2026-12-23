@@ -169,7 +169,7 @@ func VisibleDisplayWidth(s string) int {
 }
 
 // ExpandTabs replaces tab characters with spaces aligned to tabWidth stops,
-// measuring preceding characters by their terminal display width.
+// measuring preceding segments with DisplayWidth (grapheme-cluster consistent).
 func ExpandTabs(s string, tabWidth int) string {
 	if tabWidth <= 0 {
 		tabWidth = DefaultTabWidth
@@ -180,24 +180,24 @@ func ExpandTabs(s string, tabWidth int) string {
 	var b strings.Builder
 	b.Grow(len(s) + 8)
 	col := 0
-	for _, r := range s {
-		if r == '\t' {
+	segments := strings.Split(s, "\t")
+	for i, seg := range segments {
+		if i > 0 {
 			spaces := tabWidth - (col % tabWidth)
-			for i := 0; i < spaces; i++ {
+			for j := 0; j < spaces; j++ {
 				b.WriteByte(' ')
 			}
 			col += spaces
-			continue
 		}
-		b.WriteRune(r)
-		col += RuneDisplayWidth(r)
+		b.WriteString(seg)
+		col += DisplayWidth(seg)
 	}
 	return b.String()
 }
 
 // CaretVisualOffset computes the 0-based terminal cell column for a 1-based
 // rune column col within line, accounting for CJK double-width characters,
-// zero-width combining marks, and tab expansion.
+// multi-codepoint emoji grapheme clusters, combining marks, and tab expansion.
 func CaretVisualOffset(line string, col int, tabWidth int) int {
 	if col <= 1 {
 		return 0
@@ -205,18 +205,27 @@ func CaretVisualOffset(line string, col int, tabWidth int) int {
 	if tabWidth <= 0 {
 		tabWidth = DefaultTabWidth
 	}
-	visual := 0
+	// Slice the UTF-8 prefix containing the first (col-1) runes.
+	byteEnd := len(line)
 	runeIdx := 1
-	for _, r := range line {
+	for i := range line {
 		if runeIdx >= col {
+			byteEnd = i
 			break
 		}
-		if r == '\t' {
-			visual += tabWidth - (visual % tabWidth)
-		} else {
-			visual += RuneDisplayWidth(r)
-		}
 		runeIdx++
+	}
+	prefix := line[:byteEnd]
+	if !strings.ContainsRune(prefix, '\t') {
+		return DisplayWidth(prefix)
+	}
+	visual := 0
+	segments := strings.Split(prefix, "\t")
+	for i, seg := range segments {
+		if i > 0 {
+			visual += tabWidth - (visual % tabWidth)
+		}
+		visual += DisplayWidth(seg)
 	}
 	return visual
 }
@@ -232,12 +241,18 @@ func FloorIndent(floorDepth int) string {
 // FormatPrompt formats the primary IPython-style prompt for actor at floorDepth:
 // `<indent><dim(actor)> <colored(›)> `.
 func FormatPrompt(actor string, floorDepth int, theme Theme) string {
+	return FormatPromptForRole(actor, floorDepth, actor == "" || actor == "user", theme)
+}
+
+// FormatPromptForRole formats the primary prompt with explicit human vs Agent
+// role coloring so custom human actor names (Config.Actor) retain human styling.
+func FormatPromptForRole(actor string, floorDepth int, isHuman bool, theme Theme) string {
 	if actor == "" {
 		actor = "user"
 	}
 	indent := FloorIndent(floorDepth)
 	glyphColor := theme.PromptAgent
-	if actor == "user" {
+	if isHuman {
 		glyphColor = theme.PromptUser
 	}
 	return indent + theme.wrap(theme.Dim, actor) + " " + theme.wrap(glyphColor, PromptGlyph) + " "
@@ -320,7 +335,7 @@ func HighlightJS(code string, isHuman bool, theme Theme) string {
 				}
 				i++
 			}
-			out.WriteString(theme.wrap(theme.String, code[start:i]))
+			writeMultilineWrapped(&out, theme, theme.String, code[start:i])
 			continue
 		}
 

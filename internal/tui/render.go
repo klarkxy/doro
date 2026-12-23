@@ -53,6 +53,8 @@ type RenderConfig struct {
 	InspectMaxObjectKeys int
 	// TabWidth is the visual tab stop width for error source excerpts (0 -> DefaultTabWidth).
 	TabWidth int
+	// HumanActor is the actor name treated as human for prompt/comment styling (defaults to "user").
+	HumanActor string
 }
 
 // ShellResult represents the structured `$` command result shape `{stdout, stderr, exitCode}`.
@@ -108,6 +110,7 @@ type Renderer struct {
 	inspectMaxArrayItems int
 	inspectMaxObjectKeys int
 	tabWidth             int
+	humanActor           string
 }
 
 // NewRenderer creates a Renderer writing to out (or io.Discard if nil).
@@ -139,6 +142,10 @@ func NewRenderer(out io.Writer, cfg RenderConfig) *Renderer {
 	if tabWidth <= 0 {
 		tabWidth = DefaultTabWidth
 	}
+	humanActor := cfg.HumanActor
+	if humanActor == "" {
+		humanActor = "user"
+	}
 	return &Renderer{
 		out:                  out,
 		theme:                DefaultTheme(cfg.Color),
@@ -148,6 +155,7 @@ func NewRenderer(out io.Writer, cfg RenderConfig) *Renderer {
 		inspectMaxArrayItems: maxArr,
 		inspectMaxObjectKeys: maxObj,
 		tabWidth:             tabWidth,
+		humanActor:           humanActor,
 	}
 }
 
@@ -186,10 +194,17 @@ func (r *Renderer) snapshot() (Theme, int, int, int, int, int, int) {
 		r.inspectMaxDepth, r.inspectMaxArrayItems, r.inspectMaxObjectKeys, r.tabWidth
 }
 
+func (r *Renderer) isHumanActor(actor string) bool {
+	r.mu.RLock()
+	human := r.humanActor
+	r.mu.RUnlock()
+	return actor == "" || actor == human
+}
+
 // FormatPrompt formats the primary prompt (`user › ` / `doro › `) for actor at floorDepth.
 func (r *Renderer) FormatPrompt(actor string, floorDepth int) string {
 	theme, _, _, _, _, _, _ := r.snapshot()
-	return FormatPrompt(actor, floorDepth, theme)
+	return FormatPromptForRole(actor, floorDepth, r.isHumanActor(actor), theme)
 }
 
 // FormatContPrompt formats the aligned multiline continuation prompt (`     · `).
@@ -225,7 +240,7 @@ func (r *Renderer) renderCodeBlock(actor string, floorDepth int, code string, tu
 		visible = hlLines[:agentFold]
 	}
 
-	primary := FormatPrompt(actor, floorDepth, theme)
+	primary := FormatPromptForRole(actor, floorDepth, isHuman, theme)
 	cont := FormatContPrompt(actor, floorDepth, theme)
 
 	var b strings.Builder
@@ -373,7 +388,8 @@ func (r *Renderer) RenderResult(val any, opts ResultRenderOptions) (string, int)
 		b.WriteByte('\n')
 		b.WriteString(formatFoldNotice(opts.FloorDepth, folded, opts.TurnIndex, theme))
 	}
-	if tag := formatMetaTag(opts.Preview, opts.Truncated); tag != "" {
+	previewTag := opts.Preview && !opts.IsUndefined && !opts.IsNull
+	if tag := formatMetaTag(previewTag, opts.Truncated); tag != "" {
 		b.WriteByte('\n')
 		b.WriteString(indent)
 		b.WriteString(theme.wrap(theme.FoldNotice, tag))
@@ -397,7 +413,7 @@ func (r *Renderer) RenderShow(turnIndex int, actor string, code string, hasResul
 	theme, agentFold, _, _, _, _, _ := r.snapshot()
 	var sections []string
 	if strings.TrimSpace(code) != "" {
-		isHuman := actor == "" || actor == "user"
+		isHuman := r.isHumanActor(actor)
 		codeBlock, _ := r.renderCodeBlock(actor, opts.FloorDepth, code, turnIndex, isHuman, true, theme, agentFold)
 		sections = append(sections, codeBlock)
 	}
@@ -437,9 +453,16 @@ func (r *Renderer) RenderLogs(floorDepth int, entries []mode.LogEntry, truncated
 		}
 	}
 	if truncated {
-		notice := fmt.Sprintf("…已省略 %d 条日志", dropped)
-		if background {
+		var notice string
+		switch {
+		case dropped > 0 && background:
 			notice = fmt.Sprintf("…已省略 %d 条后台日志", dropped)
+		case dropped > 0:
+			notice = fmt.Sprintf("…已省略 %d 条日志", dropped)
+		case background:
+			notice = "…已截断超长后台日志"
+		default:
+			notice = "…已截断超长日志"
 		}
 		lines = append(lines, indent+theme.wrap(theme.FoldNotice, notice))
 	}

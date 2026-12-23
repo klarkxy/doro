@@ -141,11 +141,14 @@ func New(cfg Config) *TUI {
 
 	renderCfg := cfg.RenderConfig
 	renderCfg.Color = color
+	if renderCfg.HumanActor == "" {
+		renderCfg.HumanActor = actor
+	}
 
 	renderer := NewRenderer(stdout, renderCfg)
 	var consumer EventConsumer
 	if plain {
-		consumer = NewPlainConsumer(stdout, stderr, renderCfg)
+		consumer = NewPlainConsumerWithRenderer(stdout, stderr, renderer)
 	} else {
 		consumer = NewTUIConsumer(renderer)
 	}
@@ -289,11 +292,27 @@ func (t *TUI) Run(ctx context.Context) error {
 		)
 
 		if intOutcome.HardDestroyed {
-			notice := "interrupted (hard destroy): window closed and previous variables were lost"
-			if intOutcome.HardReason == "second_ctrl_c" {
+			notice := ""
+			switch intOutcome.HardReason {
+			case "second_ctrl_c":
 				notice = "interrupted twice (Ctrl+C): window destroyed and previous variables were lost"
-			} else if intOutcome.HardReason == "grace_timeout" {
+			case "grace_timeout":
 				notice = "interrupted (Ctrl+C): runtime did not stop within grace period; window destroyed"
+			case "root_canceled":
+				// Graceful process/context shutdown; avoid misleading Ctrl+C message.
+			default:
+				notice = "interrupted (hard destroy): window closed and previous variables were lost"
+			}
+			if notice != "" {
+				_ = t.consumer.Consume(WindowEvent{
+					Type:   EventSystemNotice,
+					Notice: notice,
+				})
+			}
+		} else if outcome.SessionClosed {
+			notice := "window closed and previous variables were lost"
+			if intOutcome.SoftInterrupted {
+				notice = "interrupted (Ctrl+C): window closed and previous variables were lost"
 			}
 			_ = t.consumer.Consume(WindowEvent{
 				Type:   EventSystemNotice,
@@ -351,17 +370,24 @@ func (t *TUI) readSecretLine(ctx context.Context, prompt string) (string, error)
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if f, ok := t.stdin.(*os.File); ok && IsTTYFile(f) {
-		if _, err := io.WriteString(t.stderr, prompt); err != nil {
-			return "", err
+	if t.ownedEd {
+		if f, ok := t.stdin.(*os.File); ok && IsTTYFile(f) {
+			pw := t.stdout
+			if t.plain {
+				pw = t.stderr
+			}
+			if _, err := io.WriteString(pw, prompt); err != nil {
+				return "", err
+			}
+			raw, err := term.ReadPassword(int(f.Fd()))
+			_, _ = io.WriteString(pw, "\n")
+			if err != nil {
+				return "", err
+			}
+			return string(raw), nil
 		}
-		raw, err := term.ReadPassword(int(f.Fd()))
-		_, _ = io.WriteString(t.stderr, "\n")
-		if err != nil {
-			return "", err
-		}
-		return string(raw), nil
 	}
-	// Fallback for non-TTY or test LineEditors: read a single line without adding to history.
+	// Fallback for injected LineEditors (e.g. auto.Pilot / tests) or non-TTY:
+	// read a single line without adding to history.
 	return t.editor.ReadLine(ctx, prompt)
 }

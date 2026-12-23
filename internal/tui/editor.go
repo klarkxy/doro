@@ -219,9 +219,15 @@ func (re *ReaderEditor) readLoop(r io.Reader) {
 }
 
 // ReadLine writes prompt (if ShowPrompt is enabled) and reads the next line.
+// Returns io.EOF immediately if Close has been called.
 func (re *ReaderEditor) ReadLine(ctx context.Context, prompt string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
+	}
+	select {
+	case <-re.doneCh:
+		return "", io.EOF
+	default:
 	}
 	if re.showPrompt && prompt != "" {
 		if _, err := io.WriteString(re.w, prompt); err != nil {
@@ -231,6 +237,8 @@ func (re *ReaderEditor) ReadLine(ctx context.Context, prompt string) (string, er
 	select {
 	case <-ctx.Done():
 		return "", ctx.Err()
+	case <-re.doneCh:
+		return "", io.EOF
 	case _, ok := <-re.interruptCh:
 		if !ok {
 			re.interruptCh = nil
@@ -238,6 +246,8 @@ func (re *ReaderEditor) ReadLine(ctx context.Context, prompt string) (string, er
 			select {
 			case <-ctx.Done():
 				return "", ctx.Err()
+			case <-re.doneCh:
+				return "", io.EOF
 			case item, open := <-re.lineCh:
 				if !open {
 					return "", io.EOF
@@ -273,7 +283,9 @@ func (re *ReaderEditor) History() []string {
 	return out
 }
 
-// Close signals the background reader loop to stop.
+// Close signals the background reader loop to stop and immediately unblocks
+// any pending ReadLine call with io.EOF. Note that an in-flight blocking Read
+// on the underlying io.Reader cannot be preempted unless the caller closes it.
 func (re *ReaderEditor) Close() error {
 	re.closeOnce.Do(func() {
 		close(re.doneCh)

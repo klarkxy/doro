@@ -222,10 +222,11 @@ func TestTUIConsumerAndPlainConsumerParity(t *testing.T) {
 		t.Fatalf("PlainConsumer emitted ANSI escape sequences:\n%q", plainStr)
 	}
 
-	// Both must render prompt, folded result with `_3`, `$` non-zero exit, CJK error caret, and summary.
+	// Both must render prompt, folded result with `_3`, `$` non-zero exit, CJK error caret, retry notice, and summary.
 	for name, s := range map[string]string{"tui": StripANSI(tuiStr), "plain": plainStr} {
 		for _, want := range []string{
 			"user › // 检查测试并分析结果",
+			"discarding partial output: transient EOF",
 			"  doro › await $`go test ./...`",
 			"  ok pkg/a",
 			"  exit 1",
@@ -505,5 +506,43 @@ func TestTUIRunIdleCtrlCAndExitOutcome(t *testing.T) {
 	}
 	if !strings.Contains(errBuf.String(), "^C (input cleared") {
 		t.Fatalf("expected idle Ctrl+C notice in stderr:\n%s", errBuf.String())
+	}
+}
+
+func TestPlainModeSharesRendererAndSessionClosedNotice(t *testing.T) {
+	var outBuf, errBuf bytes.Buffer
+	ui := New(Config{
+		Stdin:     strings.NewReader("closeMe()\n"),
+		Stdout:    &outBuf,
+		Stderr:    &errBuf,
+		PlainMode: true,
+		Backend: WindowBackendFunc{
+			SubmitFunc: func(ctx context.Context, req SubmitRequest, emit func(WindowEvent) error) (SubmitOutcome, error) {
+				_ = emit(WindowEvent{
+					Type:      EventToolCallResult,
+					TurnIndex: 1,
+					ToolResult: &agent.ToolCallResultEvent{
+						Status:    agent.StatusCompleted,
+						HasResult: true,
+						Result:    "L1\nL2\nL3\nL4",
+					},
+				})
+				return SubmitOutcome{TurnIndex: 1, SessionClosed: true}, nil
+			},
+		},
+	})
+	defer ui.Close()
+
+	// Dynamically updating fold threshold via ui.Renderer() must affect PlainMode consumer!
+	ui.Renderer().SetResultFoldLines(2)
+
+	if err := ui.Run(context.Background()); err != nil {
+		t.Fatalf("Run error: %v", err)
+	}
+	if !strings.Contains(outBuf.String(), "…已折叠 2 行，_1 取全部") {
+		t.Fatalf("PlainMode did not apply dynamic SetResultFoldLines(2):\n%s", outBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "window closed and previous variables were lost") {
+		t.Fatalf("missing SessionClosed notice:\n%s", errBuf.String())
 	}
 }

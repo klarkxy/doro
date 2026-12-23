@@ -148,6 +148,30 @@ func TestReadMultilineCtrlCClearsBuffer(t *testing.T) {
 	}
 }
 
+func TestReaderEditorCloseUnblocksReadLine(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	defer pw.Close()
+
+	ed := NewReaderEditor(pr, io.Discard, false, nil)
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := ed.ReadLine(context.Background(), "")
+		errCh <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	_ = ed.Close()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, io.EOF) {
+			t.Fatalf("ReadLine after Close err = %v, want io.EOF", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("ReadLine remained blocked after ReaderEditor.Close()")
+	}
+}
+
 func TestInterruptControllerTwoStageAndGrace(t *testing.T) {
 	t.Run("idle_clears_buffer", func(t *testing.T) {
 		ic := NewInterruptController(100 * time.Millisecond)
@@ -157,7 +181,7 @@ func TestInterruptControllerTwoStageAndGrace(t *testing.T) {
 	})
 
 	t.Run("soft_interrupt_preserves_window", func(t *testing.T) {
-		ic := NewInterruptController(500 * time.Millisecond)
+		ic := NewInterruptController(40 * time.Millisecond)
 		intCh := make(chan struct{}, 2)
 		var hardCalls atomic.Int32
 		started := make(chan struct{})
@@ -186,10 +210,39 @@ func TestInterruptControllerTwoStageAndGrace(t *testing.T) {
 		if hardCalls.Load() != 0 {
 			t.Fatalf("onHard called %d times on soft interrupt", hardCalls.Load())
 		}
-		// Wait past grace period to ensure stopped timer never fires late.
-		time.Sleep(50 * time.Millisecond)
+		// Wait well past the 40ms grace period to verify finish() stopped the timer.
+		time.Sleep(110 * time.Millisecond)
 		if hardCalls.Load() != 0 {
 			t.Fatalf("onHard fired after turn finished")
+		}
+	})
+
+	t.Run("root_cancel_graceful_shutdown_no_hard_destroy", func(t *testing.T) {
+		ic := NewInterruptController(200 * time.Millisecond)
+		rootCtx, cancel := context.WithCancel(context.Background())
+		var hardCalls atomic.Int32
+		started := make(chan struct{})
+
+		go func() {
+			<-started
+			cancel()
+		}()
+
+		outcome, err := ic.RunWithInterrupt(
+			rootCtx,
+			nil,
+			func(ctx context.Context) error {
+				close(started)
+				<-ctx.Done()
+				return ctx.Err()
+			},
+			func() { hardCalls.Add(1) },
+		)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if outcome.HardDestroyed || hardCalls.Load() != 0 {
+			t.Fatalf("graceful root cancel should not trigger hard destroy: outcome=%+v hardCalls=%d", outcome, hardCalls.Load())
 		}
 	})
 

@@ -576,7 +576,12 @@ func (c *TUIConsumer) Consume(ev WindowEvent) error {
 			return err
 		}
 		if sr := ev.StreamRetry; sr != nil {
-			msg := fmt.Sprintf("retrying stream (%d/%d) in %dms: %s", sr.Attempt, sr.MaxRetries, sr.DelayMs, sr.Error)
+			var msg string
+			if sr.HadPartialOutput {
+				msg = fmt.Sprintf("retrying stream (%d/%d) in %dms (discarding partial output: %s)", sr.Attempt, sr.MaxRetries, sr.DelayMs, sr.Error)
+			} else {
+				msg = fmt.Sprintf("retrying stream (%d/%d) in %dms: %s", sr.Attempt, sr.MaxRetries, sr.DelayMs, sr.Error)
+			}
 			return c.renderer.WriteLine(c.renderer.RenderSystemNotice(ev.FloorDepth, msg))
 		}
 		return nil
@@ -654,18 +659,29 @@ type PlainConsumer struct {
 // NewPlainConsumer creates a plain line-mode EventConsumer writing primary
 // output to stdout and diagnostics to stderr (defaults to stdout if stderr is nil).
 func NewPlainConsumer(stdout, stderr io.Writer, cfg RenderConfig) *PlainConsumer {
+	plainCfg := cfg
+	plainCfg.Color = false
+	return NewPlainConsumerWithRenderer(stdout, stderr, NewRenderer(stdout, plainCfg))
+}
+
+// NewPlainConsumerWithRenderer creates a plain line-mode EventConsumer sharing r
+// (with ANSI color disabled on r) so dynamic settings like SetResultFoldLines apply.
+func NewPlainConsumerWithRenderer(stdout, stderr io.Writer, r *Renderer) *PlainConsumer {
 	if stdout == nil {
 		stdout = io.Discard
 	}
 	if stderr == nil {
 		stderr = stdout
 	}
-	plainCfg := cfg
-	plainCfg.Color = false
+	if r == nil {
+		r = NewRenderer(stdout, RenderConfig{Color: false})
+	} else {
+		r.SetColor(false)
+	}
 	return &PlainConsumer{
 		stdout:   stdout,
 		stderr:   stderr,
-		renderer: NewRenderer(stdout, plainCfg),
+		renderer: r,
 		tracker:  newSummaryTracker(),
 	}
 }
@@ -860,6 +876,10 @@ func (p *PlainConsumer) Consume(ev WindowEvent) error {
 			return err
 		}
 		if sr := ev.StreamRetry; sr != nil {
+			if sr.HadPartialOutput {
+				_, err := fmt.Fprintf(p.stderr, "%sretrying stream (%d/%d) in %dms (discarding partial output: %s)\n", FloorIndent(ev.FloorDepth), sr.Attempt, sr.MaxRetries, sr.DelayMs, sr.Error)
+				return err
+			}
 			_, err := fmt.Fprintf(p.stderr, "%sretrying stream (%d/%d) in %dms: %s\n", FloorIndent(ev.FloorDepth), sr.Attempt, sr.MaxRetries, sr.DelayMs, sr.Error)
 			return err
 		}

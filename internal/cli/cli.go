@@ -37,13 +37,15 @@ type AgentInvocation struct {
 	Stderr          io.Writer
 }
 
-// RunInvocation carries validated context into the `doro run` handler (#48).
+// RunInvocation carries validated context into the `doro run` handler (#48/#78).
 type RunInvocation struct {
 	ScriptPath      string
+	ScriptArgs      []string
 	InputsRaw       string
 	JSON            bool
 	EffectiveConfig EffectiveConfig
 	ModeOptions     mode.Options
+	Interrupt       <-chan struct{}
 	Stdin           io.Reader
 	Stdout          io.Writer
 	Stderr          io.Writer
@@ -79,6 +81,10 @@ type App struct {
 	// REPLInterrupt optionally supplies a deterministic Ctrl+C interrupt channel
 	// for `doro repl` (used in tests). When nil, `doro repl` listens for os.Interrupt.
 	REPLInterrupt <-chan struct{}
+
+	// RunInterrupt optionally supplies a deterministic Ctrl+C interrupt channel
+	// for `doro run` (used in tests). When nil, `doro run` listens for os.Interrupt.
+	RunInterrupt <-chan struct{}
 
 	// REPLPrompt forces printing interactive prompts (`doro> ` / `... `) even when
 	// Stdin is not a terminal (useful for testing prompt behavior).
@@ -266,7 +272,7 @@ func (a *App) printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  doro [flags]                            Start interactive Agent (line mode; requires model config)")
 	fmt.Fprintln(w, "  doro -p <prompt> [flags]                Run one-shot Agent task (--json for event stream)")
-	fmt.Fprintln(w, "  doro run [flags] <file>                 Execute a JavaScript file in an ephemeral window (no model)")
+	fmt.Fprintln(w, "  doro run [flags] <file> [args...]       Execute a JavaScript file with coding host layer (no model)")
 	fmt.Fprintln(w, "  doro repl [flags]                       Interactive persistent JS session (no model)")
 	fmt.Fprintln(w, "  doro mcp [flags]                        Start the MCP stdio server exposing run_code (no model)")
 	fmt.Fprintln(w, "  doro acp [flags]                        Start the ACP stdio server for editors/hosts (requires model config)")
@@ -555,14 +561,27 @@ func (a *App) runScript(args []string) int {
 		return 2
 	}
 
+	presetExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "preset" {
+			presetExplicit = true
+		}
+	})
 	markVisitedCommonFlags(fs, &common)
 	common.Presets = presetsFlag.Values()
+	if !presetExplicit && common.TrustMode {
+		if _, ok := a.presetRegistry().Get(preset.CodingPresetName); ok {
+			common.Presets = []string{preset.CodingPresetName}
+		}
+	}
 	if err := common.Validate(ModeRun); err != nil {
 		fmt.Fprintf(a.stderr(), "run: %v\n", err)
 		return 2
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// SIGTERM terminates cleanly; os.Interrupt (Ctrl+C) is routed separately so
+	// 1st Ctrl+C cancels execution & child process tree cleanly, and 2nd Ctrl+C forces close.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
 	defer stop()
 
 	if common.ShowConfig {
@@ -574,11 +593,12 @@ func (a *App) runScript(args []string) int {
 		return a.writeEffectiveConfig(eff)
 	}
 
-	if fs.NArg() != 1 {
-		fmt.Fprintln(a.stderr(), "run: usage: doro run [flags] <file>")
+	if fs.NArg() < 1 {
+		fmt.Fprintln(a.stderr(), "run: usage: doro run [flags] <file> [args...]")
 		return 2
 	}
 	scriptPath := fs.Arg(0)
+	scriptArgs := fs.Args()[1:]
 
 	resolvedPresets, err := a.presetRegistry().Resolve(common.Presets)
 	if err != nil {
@@ -594,7 +614,41 @@ func (a *App) runScript(args []string) int {
 		return 2
 	}
 
-	buildRes, err := a.buildModules(ctx, common)
+	ctrl := &runControl{}
+	argv := make([]string, 0, 2+len(scriptArgs))
+	argv = append(argv, "doro", scriptPath)
+	argv = append(argv, scriptArgs...)
+
+	var scriptStdin io.Reader
+	if scriptPath != "-" {
+		scriptStdin = a.stdin()
+	}
+
+	liveStream := !common.JSONOutput && a.RunHandler == nil
+	buildRes, err := a.buildModulesWithApplyHook(ctx, common, func(opts *preset.ApplyOptions) {
+		opts.Argv = argv
+		opts.Stdin = scriptStdin
+		if a.RunHandler == nil {
+			opts.OnExit = ctrl.onExit
+		}
+		if liveStream {
+			opts.OnExecOutput = func(stream, chunk string) {
+				if stream == "stderr" {
+					ctrl.writeLocked(a.stderr(), chunk)
+				} else {
+					ctrl.writeLocked(a.stdout(), chunk)
+				}
+			}
+			opts.OnConsoleOutput = func(level, message string) {
+				switch level {
+				case "warn", "error":
+					ctrl.writeLocked(a.stderr(), message+"\n")
+				default:
+					ctrl.writeLocked(a.stdout(), message+"\n")
+				}
+			}
+		}
+	})
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "run: %v\n", err)
 		if errors.Is(err, ErrTrustModeRequired) {
@@ -607,13 +661,40 @@ func (a *App) runScript(args []string) int {
 	eff := a.assembleEffectiveConfig(ModeRun, common, resolvedPresets, buildRes.Modules)
 	modeOpts := buildModeOptions(common, buildRes.Registry)
 
+	interruptCh := a.RunInterrupt
+	if interruptCh == nil {
+		sigCh := make(chan os.Signal, 2)
+		signal.Notify(sigCh, os.Interrupt)
+		defer signal.Stop(sigCh)
+
+		fwd := make(chan struct{}, 2)
+		doneFwd := make(chan struct{})
+		defer close(doneFwd)
+		go func() {
+			for {
+				select {
+				case <-sigCh:
+					select {
+					case fwd <- struct{}{}:
+					default:
+					}
+				case <-doneFwd:
+					return
+				}
+			}
+		}()
+		interruptCh = fwd
+	}
+
 	if a.RunHandler != nil {
 		return a.RunHandler(ctx, RunInvocation{
 			ScriptPath:      scriptPath,
+			ScriptArgs:      scriptArgs,
 			InputsRaw:       *inputsRaw,
 			JSON:            common.JSONOutput,
 			EffectiveConfig: eff,
 			ModeOptions:     modeOpts,
+			Interrupt:       interruptCh,
 			Stdin:           a.stdin(),
 			Stdout:          a.stdout(),
 			Stderr:          a.stderr(),
@@ -623,7 +704,19 @@ func (a *App) runScript(args []string) int {
 	debugRec := a.openDebugRecorder(ModeRun, common, eff.WorkDir)
 	defer debugRec.Close()
 
-	return a.defaultRunScript(ctx, scriptPath, *inputsRaw, common.JSONOutput, common.Timeout, modeOpts, debugRec)
+	hasCoding := hasCodingPreset(eff.Presets)
+	return a.defaultRunScript(ctx, runScriptOptions{
+		ScriptPath:      scriptPath,
+		InputsRaw:       *inputsRaw,
+		JSON:            common.JSONOutput,
+		Timeout:         common.Timeout,
+		ModeOptions:     modeOpts,
+		HasCodingPreset: hasCoding,
+		LiveConsole:     hasCoding && liveStream,
+		Control:         ctrl,
+		Interrupt:       interruptCh,
+		DebugRecorder:   debugRec,
+	})
 }
 
 func (a *App) runREPL(args []string) int {
@@ -836,6 +929,10 @@ func (a *App) runMCP(args []string) int {
 }
 
 func (a *App) buildModules(ctx context.Context, common CommonFlags, secretValues ...string) (*preset.BuildResult, error) {
+	return a.buildModulesWithApplyHook(ctx, common, nil, secretValues...)
+}
+
+func (a *App) buildModulesWithApplyHook(ctx context.Context, common CommonFlags, hook func(*preset.ApplyOptions), secretValues ...string) (*preset.BuildResult, error) {
 	mcpSpecs, err := preset.ParseMCPServerSpecs(common.MCPServers)
 	if err != nil {
 		return nil, err
@@ -852,7 +949,11 @@ func (a *App) buildModules(ctx context.Context, common CommonFlags, secretValues
 		}
 	}
 
-	res, err := a.presetRegistry().Build(ctx, common.Presets, a.applyOptionsForFlags(common, secretValues), loader)
+	applyOpts := a.applyOptionsForFlags(common, secretValues)
+	if hook != nil {
+		hook(&applyOpts)
+	}
+	res, err := a.presetRegistry().Build(ctx, common.Presets, applyOpts, loader)
 	if err != nil {
 		return nil, err
 	}

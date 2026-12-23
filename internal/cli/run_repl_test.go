@@ -534,3 +534,219 @@ func TestREPL_JSONModeReceipts(t *testing.T) {
 		t.Fatalf("turn 3 preview receipt mismatch: %+v", r3)
 	}
 }
+
+func TestRun_CodingDefaultsArgvShebangExitStdinStreamingAndCtrlC(t *testing.T) {
+	wsDir := t.TempDir()
+
+	writeScript := func(name, body string) string {
+		t.Helper()
+		p := filepath.Join(wsDir, name)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		return p
+	}
+
+	// 1. Default `doro run` (no --preset flag) provides coding globals (fs, exec, cd, pwd, glob, $, process)
+	//    and forwards script arguments into process.argv = ["doro", scriptPath, ...args].
+	if err := os.WriteFile(filepath.Join(wsDir, "sample.txt"), []byte("hello-default"), 0o600); err != nil {
+		t.Fatalf("write sample.txt: %v", err)
+	}
+	argvScript := writeScript("argv.js", `#!/usr/bin/env -S doro run
+const data = (await fs.read("sample.txt")).content;
+const files = await glob("*.txt");
+({
+  argv: process.argv,
+  data,
+  files,
+  hasDollar: typeof $ === "function",
+  hasCD: typeof cd === "function",
+  hasPWD: typeof pwd === "function"
+});
+`)
+	app, stdout, stderr := newTestApp("", emptyEnv)
+	app.WorkDir = wsDir
+	if code := app.Run([]string{"run", argvScript, "alpha", "beta gamma"}); code != ExitOK {
+		t.Fatalf("default run exit = %d, stderr = %q", code, stderr.String())
+	}
+	var argvOut map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout.String())), &argvOut); err != nil {
+		t.Fatalf("unmarshal argv stdout %q: %v", stdout.String(), err)
+	}
+	wantArgv := []any{"doro", argvScript, "alpha", "beta gamma"}
+	if !reflect.DeepEqual(argvOut["argv"], wantArgv) {
+		t.Fatalf("process.argv = %#v, want %#v", argvOut["argv"], wantArgv)
+	}
+	if argvOut["data"] != "hello-default" || argvOut["hasDollar"] != true || argvOut["hasCD"] != true || argvOut["hasPWD"] != true {
+		t.Fatalf("default coding globals mismatch: %#v", argvOut)
+	}
+
+	// 2. Shebang replacement preserves 1-based line numbers on errors.
+	shebangErrScript := writeScript("shebang_err.js", "#!/usr/bin/env -S doro run\nconst ok = 1;\nmissingShebangSymbol.boom\n")
+	app, stdout, stderr = newTestApp("", emptyEnv)
+	app.WorkDir = wsDir
+	if code := app.Run([]string{"run", "--json", shebangErrScript}); code != ExitRuntimeError {
+		t.Fatalf("shebang error exit = %d, want %d (stderr=%q)", code, ExitRuntimeError, stderr.String())
+	}
+	var shebangReceipt mode.Result
+	if err := json.Unmarshal(stdout.Bytes(), &shebangReceipt); err != nil {
+		t.Fatalf("unmarshal shebang error receipt: %v", err)
+	}
+	if shebangReceipt.Error == nil || shebangReceipt.Error.Line != 3 {
+		t.Fatalf("expected error on line 3 after shebang, got: %+v", shebangReceipt.Error)
+	}
+
+	// 3. process.exit(code) returns exact exit code cleanly (even inside try/catch) with no synthetic error on stderr.
+	exitScript := writeScript("exit42.js", `
+console.log("before-exit");
+try {
+  process.exit(42);
+} catch (e) {
+  console.log("MUST_NOT_RUN");
+}
+console.log("ALSO_MUST_NOT_RUN");
+`)
+	app, stdout, stderr = newTestApp("", emptyEnv)
+	app.WorkDir = wsDir
+	if code := app.Run([]string{"run", exitScript}); code != 42 {
+		t.Fatalf("process.exit(42) returned %d, want 42 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != "before-exit" {
+		t.Fatalf("process.exit(42) stdout = %q, want %q", stdout.String(), "before-exit")
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("process.exit(42) should not print synthetic error to stderr, got: %q", stderr.String())
+	}
+
+	// 3b. process.exit(0) returns ExitOK (0) cleanly.
+	exitZeroScript := writeScript("exit0.js", `process.exit(0); console.log("never");`)
+	app, stdout, stderr = newTestApp("", emptyEnv)
+	app.WorkDir = wsDir
+	if code := app.Run([]string{"run", exitZeroScript}); code != ExitOK {
+		t.Fatalf("process.exit(0) returned %d, want 0 (stderr=%q)", code, stderr.String())
+	}
+	if stdout.Len() != 0 || stderr.Len() != 0 {
+		t.Fatalf("process.exit(0) unexpected output: out=%q err=%q", stdout.String(), stderr.String())
+	}
+
+	// 4. process.stdin.text() reads piped stdin when running a script file.
+	stdinScript := writeScript("stdin.js", `(await process.stdin.text()).trim().toUpperCase()`)
+	app, stdout, stderr = newTestApp("hello stdin\n", emptyEnv)
+	app.WorkDir = wsDir
+	if code := app.Run([]string{"run", stdinScript}); code != ExitOK {
+		t.Fatalf("stdin script exit = %d, stderr = %q", code, stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != `"HELLO STDIN"` {
+		t.Fatalf("stdin script stdout = %q, want \"HELLO STDIN\"", stdout.String())
+	}
+
+	// 5. Real-time streaming: console.log emits to stdout BEFORE the script finishes.
+	streamScript := writeScript("stream.js", `
+console.log("FIRST_CHUNK");
+await new Promise(r => setTimeout(r, 250));
+console.log("SECOND_CHUNK");
+`)
+	firstSeen := make(chan struct{})
+	var firstOnce sync.Once
+	liveOut := &callbackWriter{
+		onWrite: func(s string) {
+			if strings.Contains(s, "FIRST_CHUNK") {
+				firstOnce.Do(func() { close(firstSeen) })
+			}
+		},
+	}
+	var liveErr syncBuffer
+	streamApp := NewApp("v0.1.0-test", strings.NewReader(""), liveOut, &liveErr)
+	streamApp.Getenv = emptyEnv
+	streamApp.WorkDir = wsDir
+
+	doneRun := make(chan int, 1)
+	go func() {
+		doneRun <- streamApp.Run([]string{"run", streamScript})
+	}()
+
+	select {
+	case <-firstSeen:
+		// Verify script has NOT completed yet when FIRST_CHUNK was already written!
+		select {
+		case code := <-doneRun:
+			t.Fatalf("script finished too early (exit %d) before streaming could be distinguished", code)
+		default:
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for streamed FIRST_CHUNK")
+	}
+
+	select {
+	case code := <-doneRun:
+		if code != ExitOK {
+			t.Fatalf("stream script exit = %d, stderr = %q", code, liveErr.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("stream script hung")
+	}
+	if !strings.Contains(liveOut.String(), "SECOND_CHUNK") {
+		t.Fatalf("missing SECOND_CHUNK in stdout: %q", liveOut.String())
+	}
+
+	// 6. Ctrl+C interrupts `doro run` cleanly and returns ExitInterrupted (130).
+	loopScript := writeScript("loop.js", `console.log("READY"); while (true) {}`)
+	readyCh := make(chan struct{})
+	var readyOnce sync.Once
+	intOut := &callbackWriter{
+		onWrite: func(s string) {
+			if strings.Contains(s, "READY") {
+				readyOnce.Do(func() { close(readyCh) })
+			}
+		},
+	}
+	var intErr syncBuffer
+	intCh := make(chan struct{}, 2)
+	intApp := NewApp("v0.1.0-test", strings.NewReader(""), intOut, &intErr)
+	intApp.Getenv = emptyEnv
+	intApp.WorkDir = wsDir
+	intApp.RunInterrupt = intCh
+
+	intDone := make(chan int, 1)
+	go func() {
+		intDone <- intApp.Run([]string{"run", loopScript})
+	}()
+
+	select {
+	case <-readyCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("loop script never printed READY")
+	}
+	intCh <- struct{}{}
+
+	select {
+	case code := <-intDone:
+		if code != ExitInterrupted {
+			t.Fatalf("Ctrl+C exit = %d, want %d (stderr=%q)", code, ExitInterrupted, intErr.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("doro run did not exit after Ctrl+C")
+	}
+}
+
+type callbackWriter struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	onWrite func(string)
+}
+
+func (w *callbackWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	n, err := w.buf.Write(p)
+	w.mu.Unlock()
+	if w.onWrite != nil && n > 0 {
+		w.onWrite(string(p[:n]))
+	}
+	return n, err
+}
+
+func (w *callbackWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}

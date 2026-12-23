@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"sync"
@@ -70,6 +71,38 @@ type ApplyOptions struct {
 	// ChildEnv returns a subprocess environment with recursion-guard markers attached.
 	// Presets that spawn child processes (such as coding exec tools) should apply this.
 	ChildEnv func(base []string) []string
+
+	// InitialEnv optionally seeds the per-window process.env map (KEY=VALUE entries).
+	// When nil, os.Environ() is snapshotted and scrubbed of doro API keys.
+	InitialEnv []string
+
+	// EnvCaseInsensitive optionally overrides platform default case sensitivity for
+	// per-window process.env lookup (default: true on Windows, false on Unix).
+	EnvCaseInsensitive *bool
+
+	// Argv optionally sets process.argv for script execution (e.g. ["doro", script, arg1, ...]).
+	Argv []string
+
+	// Stdin optionally provides the readable stream backing process.stdin.text().
+	Stdin io.Reader
+
+	// OnExit is optionally invoked by process.exit(code) before unwinding execution.
+	OnExit func(code int)
+
+	// OnExecOutput is optionally invoked with real-time secret-redacted stdout/stderr
+	// chunks produced by exec.run / $ (when not called with .quiet()).
+	OnExecOutput func(stream, chunk string)
+
+	// OnConsoleOutput is optionally invoked with real-time secret-redacted console
+	// lines (level: "log"|"info"|"debug"|"warn"|"error") in streaming script runners.
+	OnConsoleOutput func(level, message string)
+
+	// WindowState optionally supplies an externally managed per-window cwd/env
+	// state (e.g. preserved across VM generations in a host pool). When nil, each
+	// CodingPreset.Apply allocates a fresh isolated WindowState; callers sharing
+	// one registry across multiple sessions may also attach per-session state via
+	// WithWindowState(ctx, ws).
+	WindowState *WindowState
 
 	onClose func(func() error)
 }

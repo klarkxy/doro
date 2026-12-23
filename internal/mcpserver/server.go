@@ -2,6 +2,8 @@ package mcpserver
 
 import (
 	"context"
+	_ "embed"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +14,9 @@ import (
 	"github.com/klarkxy/doro/mode"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+//go:embed doro.png
+var serverIcon []byte
 
 const (
 	// RunCodeToolName is the sole MCP tool exposed by doro mcp in v0.1.
@@ -168,6 +173,11 @@ func New(cfg Config) (*Server, error) {
 	s.mcpServer = mcp.NewServer(&mcp.Implementation{
 		Name:    "doro",
 		Version: ver,
+		Icons: []mcp.Icon{{
+			Source:   "data:image/png;base64," + base64.StdEncoding.EncodeToString(serverIcon),
+			MIMEType: "image/png",
+			Sizes:    []string{"64x64"},
+		}},
 	}, nil)
 
 	mcp.AddTool(s.mcpServer, &mcp.Tool{

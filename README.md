@@ -1,4 +1,9 @@
-# doro
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/doro-Lockup-Dark.svg">
+    <img src="docs/brand/doro-Lockup.svg" width="235" alt="doro">
+  </picture>
+</h1>
 
 只给模型一个工具的最小 Agent，以及它背后的会话常驻 JS Code Mode：用一段 JavaScript 组合多次工具调用，只把需要的结果交回调用者。
 
@@ -53,6 +58,7 @@ CGO_ENABLED=0 go build -o doro .
 
 ## 查阅
 
+- [鲸尾标志与应用图标](docs/brand/README.md) 提供字标、快捷方式图标和 favicon。支持 MCP 图标的客户端可以直接从 `doro mcp` 读取内嵌图标。
 - [API 参考草案](API.md) 描述调用方式、结果和失败语义。
 - [命令行设计](CLI.md) 描述 `doro` 命令、事件流和版本顺序。
 - [会议纪要与讨论原文](history/README.md) 记录取舍及其上下文。

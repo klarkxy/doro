@@ -61,6 +61,13 @@ func (h *processTreeHandle) afterStart() error {
 
 	proc, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(h.cmd.Process.Pid))
 	if err != nil {
+		// Clear empty job handle so terminate() falls back to cmd.Process.Kill().
+		h.mu.Lock()
+		if h.job != 0 {
+			_ = windows.CloseHandle(h.job)
+			h.job = 0
+		}
+		h.mu.Unlock()
 		return nil
 	}
 	defer windows.CloseHandle(proc)

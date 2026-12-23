@@ -84,7 +84,7 @@ func (w *workspace) fsGlob(ctx context.Context, args []any) (any, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		matched, err := w.globSinglePattern(curCtx, activeCWD, pat, includeHidden, maxEntries-len(results))
+		matched, err := w.globSinglePattern(curCtx, activeCWD, pat, includeHidden, maxEntries)
 		if err != nil {
 			return nil, err
 		}
@@ -150,7 +150,7 @@ func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat str
 			}
 			return nil, err
 		}
-		if pathHasSkippedDir(walkRoot) {
+		if rel, relErr := filepath.Rel(activeCWD, walkRoot); relErr == nil && !strings.HasPrefix(rel, "..") && pathHasSkippedDir(rel) {
 			return nil, nil
 		}
 		patSegs = splitSlashSegments(patRemainder)
@@ -165,7 +165,10 @@ func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat str
 		if statErr != nil {
 			return nil, nil
 		}
-		if pathHasSkippedDir(walkRoot) || w.guard.IsSensitiveForTraversal(walkRoot) {
+		if rel, relErr := filepath.Rel(activeCWD, walkRoot); relErr == nil && !strings.HasPrefix(rel, "..") && pathHasSkippedDir(rel) {
+			return nil, nil
+		}
+		if w.guard.IsSensitiveForTraversal(walkRoot) {
 			return nil, nil
 		}
 		_ = info
@@ -251,12 +254,15 @@ func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat str
 }
 
 // splitGlobStaticPrefix extracts the longest leading directory prefix containing
-// no wildcard characters ('*' or '?').
+// no wildcard characters ('*' or '?'), preserving UNC `//server/share` prefixes.
 func splitGlobStaticPrefix(slashed string) (prefix, remainder string) {
-	isAbsPOSIX := strings.HasPrefix(slashed, "/")
+	isUNC := strings.HasPrefix(slashed, "//")
+	isAbsPOSIX := !isUNC && strings.HasPrefix(slashed, "/")
 	drivePrefix := ""
 	rest := slashed
-	if isWindowsDriveAbsolute(rest) {
+	if isUNC {
+		rest = strings.TrimLeft(slashed, "/")
+	} else if isWindowsDriveAbsolute(rest) {
 		drivePrefix = rest[:2]
 		rest = rest[2:]
 		if strings.HasPrefix(rest, "/") {
@@ -283,6 +289,12 @@ func splitGlobStaticPrefix(slashed string) (prefix, remainder string) {
 	remParts := parts[splitIdx:]
 	remainder = strings.Join(remParts, "/")
 
+	if isUNC {
+		if len(staticParts) == 0 {
+			return "//", remainder
+		}
+		return "//" + strings.Join(staticParts, "/"), remainder
+	}
 	if drivePrefix != "" {
 		if len(staticParts) == 0 {
 			return drivePrefix, remainder

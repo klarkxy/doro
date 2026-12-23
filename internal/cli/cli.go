@@ -620,11 +620,13 @@ func (a *App) runScript(args []string) int {
 		scriptStdin = a.stdin()
 	}
 
-	liveStream := !common.JSONOutput
+	liveStream := !common.JSONOutput && a.RunHandler == nil
 	buildRes, err := a.buildModulesWithApplyHook(ctx, common, func(opts *preset.ApplyOptions) {
 		opts.Argv = argv
 		opts.Stdin = scriptStdin
-		opts.OnExit = ctrl.onExit
+		if a.RunHandler == nil {
+			opts.OnExit = ctrl.onExit
+		}
 		if liveStream {
 			opts.OnExecOutput = func(stream, chunk string) {
 				if stream == "stderr" {

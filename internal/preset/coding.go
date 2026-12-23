@@ -137,6 +137,13 @@ func newWorkspace(opts ApplyOptions) (*workspace, error) {
 	state := opts.WindowState
 	if state == nil {
 		state = newWindowState(guard, secrets, opts)
+	} else if state.secrets != nil {
+		// Merge any workspace-supplied SecretValues into the reused WindowState's scrubber
+		// and share it so fs.* and exec.run redact all window-level secrets consistently.
+		for _, v := range opts.SecretValues {
+			state.secrets.AddValue(v)
+		}
+		secrets = state.secrets
 	}
 
 	return &workspace{
@@ -153,6 +160,13 @@ func (w *workspace) activeState(ctx context.Context) *WindowState {
 		return ws
 	}
 	return w.state
+}
+
+func (w *workspace) activeSecrets(ctx context.Context) *SecretScrubber {
+	if st := w.activeState(ctx); st != nil && st.secrets != nil {
+		return st.secrets
+	}
+	return w.secrets
 }
 
 func (w *workspace) withActiveCWD(ctx context.Context) context.Context {
@@ -274,11 +288,12 @@ func (w *workspace) fsRead(ctx context.Context, args []any) (any, error) {
 	}
 	defer f.Close()
 
+	secrets := w.activeSecrets(ctx)
 	if startLine > 0 || endLine > 0 {
 		if startLine == 0 {
 			startLine = 1
 		}
-		content, truncated, err := readLineRange(ctx, f, startLine, endLine, maxBytes, w.secrets)
+		content, truncated, err := readLineRange(ctx, f, startLine, endLine, maxBytes, secrets)
 		if err != nil {
 			return nil, fmt.Errorf("read %q: %w", displayPath, err)
 		}
@@ -292,7 +307,7 @@ func (w *workspace) fsRead(ctx context.Context, args []any) (any, error) {
 
 	// Read iteratively with lookahead so multiple redacted secrets shortening the
 	// buffer can never pull an incomplete second secret prefix across maxBytes.
-	content, truncated, err := readRedactedBounded(ctx, f, maxBytes, w.secrets)
+	content, truncated, err := readRedactedBounded(ctx, f, maxBytes, secrets)
 	if err != nil {
 		return nil, fmt.Errorf("read %q failed", displayPath)
 	}
@@ -852,7 +867,7 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 			lineNo++
 			line := scanner.Text()
 			if matcher(line) {
-				text := w.secrets.Redact(line)
+				text := w.activeSecrets(ctx).Redact(line)
 				if len(text) > maxGrepLineChars {
 					text = string(truncateUTF8Bytes([]byte(text), maxGrepLineChars)) + "..."
 				}
@@ -1114,10 +1129,11 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	}
 
 	state := w.activeState(ctx)
+	secrets := w.activeSecrets(ctx)
 	resolvedCmd := resolveCommandPath(cmdName, cwdAbs, state)
 	if resolvedCmd == "" && !strings.ContainsAny(cmdName, `/\`) {
 		notFoundErr := &exec.Error{Name: cmdName, Err: exec.ErrNotFound}
-		msg := w.secrets.Redact(notFoundErr.Error())
+		msg := secrets.Redact(notFoundErr.Error())
 		if hint := unixBuiltinHint(cmdName); hint != "" {
 			return nil, fmt.Errorf("exec %q failed: %s (hint: %s)", cmdName, msg, hint)
 		}
@@ -1139,7 +1155,7 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	// Build child env from per-window isolated env (never mutating host os.Environ),
 	// always scrubbing doro API keys and attaching recursion-guard markers.
 	windowEnv := state.Environ()
-	w.secrets.AddFromEnv(os.Environ())
+	secrets.AddFromEnv(os.Environ())
 
 	execTarget := cmdName
 	if resolvedCmd != "" {
@@ -1155,20 +1171,20 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 		}
 	}
 	cmd.Dir = cwdAbs
-	cmd.Env = w.secrets.ScrubEnv(w.childEnv(windowEnv))
+	cmd.Env = secrets.ScrubEnv(w.childEnv(windowEnv))
 	cmd.WaitDelay = execProcessWaitDelay
 
 	procTree := prepareProcessTree(cmd)
 
-	lookahead := w.secrets.MaxSecretLen()
+	lookahead := secrets.MaxSecretLen()
 	captureLimit := min(maxOutput+lookahead, hardExecMaxOutput+lookahead)
 	stdoutBuf := &limitedBuffer{limit: captureLimit}
 	stderrBuf := &limitedBuffer{limit: captureLimit}
 
 	var stdoutStream, stderrStream *redactingStreamWriter
 	if w.onExecOutput != nil && !quiet {
-		stdoutStream = newRedactingStreamWriter("stdout", maxOutput, w.secrets, w.onExecOutput)
-		stderrStream = newRedactingStreamWriter("stderr", maxOutput, w.secrets, w.onExecOutput)
+		stdoutStream = newRedactingStreamWriter("stdout", maxOutput, secrets, w.onExecOutput)
+		stderrStream = newRedactingStreamWriter("stderr", maxOutput, secrets, w.onExecOutput)
 		cmd.Stdout = io.MultiWriter(stdoutBuf, stdoutStream)
 		cmd.Stderr = io.MultiWriter(stderrBuf, stderrStream)
 	} else {
@@ -1191,8 +1207,8 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	}
 	durationMs := time.Since(start).Milliseconds()
 
-	stdoutStr, stdoutTruncated := finalizeExecStream(stdoutBuf, maxOutput, w.secrets)
-	stderrStr, stderrTruncated := finalizeExecStream(stderrBuf, maxOutput, w.secrets)
+	stdoutStr, stdoutTruncated := finalizeExecStream(stdoutBuf, maxOutput, secrets)
+	stderrStr, stderrTruncated := finalizeExecStream(stderrBuf, maxOutput, secrets)
 
 	if stdoutStream != nil {
 		stdoutStream.Flush(stdoutTruncated || runCtx.Err() != nil)
@@ -1222,7 +1238,7 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 		if errors.As(err, &exitErr) {
 			exitCode = int64(exitErr.ExitCode())
 		} else {
-			msg := w.secrets.Redact(err.Error())
+			msg := secrets.Redact(err.Error())
 			if errors.Is(err, exec.ErrNotFound) {
 				if hint := unixBuiltinHint(cmdName); hint != "" {
 					return nil, fmt.Errorf("exec %q failed: %s (hint: %s)", cmdName, msg, hint)

@@ -31,7 +31,7 @@ try {
 }
 const nothrowRes = await $`${exe} fail 7`.nothrow();
 
-// 7. Bare final-line $ without explicit await auto-awaits via mode thenable support
+// 7. .timeout(undefined) is treated as unset (executes normally)
 ({
   r1,
   r2,
@@ -43,5 +43,5 @@ const nothrowRes = await $`${exe} fail 7`.nothrow();
   caughtCode,
   nothrowExit: nothrowRes.exitCode,
   nothrowStderr: nothrowRes.stderr.trim(),
-  bareFinal: (await $`${exe} echo-args final`.json())[0]
+  timeoutUnset: (await $`${exe} echo-args final`.timeout(undefined).json())[0]
 });

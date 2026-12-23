@@ -6,6 +6,9 @@ const rootPwd = pwd();
 const hasBackslashInPwd = rootPwd.indexOf("\\") >= 0;
 
 // glob() from root skips .env and .git/
+const allEntries = await glob("**/*");
+const envDirect = await glob(".env");
+const gitDirect = await glob(".git/**/*");
 const allTxt = await glob("**/*.txt");
 const braced = await glob("src/*.{go,js}");
 
@@ -26,6 +29,7 @@ const roundtripPwd = pwd();
 
 ({
   hasBackslashInPwd,
+  skippedEnvAndGit: !allEntries.includes(".env") && !allEntries.includes(".git/HEAD") && envDirect.length === 0 && gitDirect.length === 0,
   allTxt,
   braced,
   subEndsWithSub: subPwd.endsWith("/sub"),

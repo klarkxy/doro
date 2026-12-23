@@ -75,6 +75,7 @@ type WindowState struct {
 	stdin           io.Reader
 	stdinMu         sync.Mutex
 	stdinAll        *string
+	stdinErr        error
 	onExit          func(code int)
 	onConsoleOutput func(level, message string)
 }
@@ -277,6 +278,9 @@ func (s *WindowState) ReadStdin(ctx context.Context) (string, error) {
 	}
 	s.stdinMu.Lock()
 	defer s.stdinMu.Unlock()
+	if s.stdinErr != nil {
+		return "", s.stdinErr
+	}
 	if s.stdinAll != nil {
 		return *s.stdinAll, nil
 	}
@@ -287,10 +291,12 @@ func (s *WindowState) ReadStdin(ctx context.Context) (string, error) {
 	}
 	data, err := io.ReadAll(io.LimitReader(s.stdin, hardReadMaxBytes+1))
 	if err != nil {
-		return "", fmt.Errorf("read stdin: %w", err)
+		s.stdinErr = fmt.Errorf("read stdin: %w", err)
+		return "", s.stdinErr
 	}
 	if len(data) > hardReadMaxBytes {
-		return "", fmt.Errorf("read stdin: input exceeds maximum size (%d bytes)", hardReadMaxBytes)
+		s.stdinErr = fmt.Errorf("read stdin: input exceeds maximum size (%d bytes)", hardReadMaxBytes)
+		return "", s.stdinErr
 	}
 	text := decodeProcessOutput(data)
 	if s.secrets != nil {
@@ -311,7 +317,9 @@ func (w *workspace) processHostExports() map[string]any {
 			return out, nil
 		}),
 		"platform": runtime.GOOS,
-		"liveLog":  w.state.onConsoleOutput != nil,
+		"liveLog": mode.NewSyncFunc("process.liveLog", func(ctx context.Context, _ []any) (any, error) {
+			return w.activeState(ctx).onConsoleOutput != nil, nil
+		}),
 		"cwd": mode.NewSyncFunc("process.cwd", func(ctx context.Context, _ []any) (any, error) {
 			st := w.activeState(ctx)
 			return filepath.ToSlash(st.EffectiveCWD(ctx)), nil

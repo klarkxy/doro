@@ -29,7 +29,7 @@ const CodingGlobalsBootstrapJS = `"use strict";
   globalThis.process = require("process");
 
   const procHost = coding._process;
-  if (procHost && procHost.liveLog && typeof procHost.emitLog === "function" && globalThis.console) {
+  if (procHost && typeof procHost.emitLog === "function" && globalThis.console) {
     function formatArg(v) {
       if (v === undefined) return "undefined";
       if (v === null) return "null";
@@ -52,12 +52,23 @@ const CodingGlobalsBootstrapJS = `"use strict";
     const levels = ["log", "info", "debug", "warn", "error"];
     for (let i = 0; i < levels.length; i++) {
       const level = levels[i];
+      const orig = typeof globalThis.console[level] === "function"
+        ? globalThis.console[level].bind(globalThis.console)
+        : null;
       globalThis.console[level] = function () {
-        const parts = new Array(arguments.length);
-        for (let j = 0; j < arguments.length; j++) {
-          parts[j] = formatArg(arguments[j]);
+        const isLive = typeof procHost.liveLog === "function" ? !!procHost.liveLog() : !!procHost.liveLog;
+        if (isLive) {
+          const parts = new Array(arguments.length);
+          for (let j = 0; j < arguments.length; j++) {
+            parts[j] = formatArg(arguments[j]);
+          }
+          if (procHost.emitLog(level, parts.join(" "))) {
+            return;
+          }
         }
-        procHost.emitLog(level, parts.join(" "));
+        if (orig) {
+          orig.apply(null, arguments);
+        }
       };
     }
   }
@@ -275,7 +286,7 @@ function runCommand(cmd, args, baseOpts) {
     if (quiet) {
       opts.quiet = true;
     }
-    if (timeoutMs !== null) {
+    if (timeoutMs !== null && timeoutMs !== undefined) {
       opts.timeoutMs = timeoutMs;
     }
     if (stdinStr !== null) {
@@ -300,7 +311,7 @@ function runCommand(cmd, args, baseOpts) {
       return wrapper;
     },
     timeout(ms) {
-      timeoutMs = ms;
+      timeoutMs = ms === undefined ? null : ms;
       return wrapper;
     },
     stdin(text) {

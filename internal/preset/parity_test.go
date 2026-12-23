@@ -207,8 +207,8 @@ func TestCrossPlatformJSParitySuite(t *testing.T) {
 		if m["nothrowExit"] != int64(7) || m["nothrowStderr"] != "failed with 7" {
 			t.Errorf("nothrow mismatch: exit=%v stderr=%v", m["nothrowExit"], m["nothrowStderr"])
 		}
-		if m["bareFinal"] != "final" {
-			t.Errorf("bareFinal = %#v", m["bareFinal"])
+		if m["timeoutUnset"] != "final" {
+			t.Errorf("timeoutUnset = %#v", m["timeoutUnset"])
 		}
 	})
 
@@ -245,6 +245,9 @@ func TestCrossPlatformJSParitySuite(t *testing.T) {
 		m := res.Value.(map[string]any)
 		if m["hasBackslashInPwd"] != false {
 			t.Errorf("pwd() must not contain backslashes: %#v", m)
+		}
+		if m["skippedEnvAndGit"] != true {
+			t.Errorf("glob did not skip .env and .git/: %#v", m)
 		}
 		if !reflect.DeepEqual(m["allTxt"], []any{"root.txt", "sub/note.txt"}) {
 			t.Errorf("allTxt = %#v", m["allTxt"])

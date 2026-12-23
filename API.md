@@ -18,7 +18,7 @@
 | **L4 会话 / 窗口（Session）** | 逻辑工作台 | 逻辑身份（`session_id`、名称、作用域）、每窗口 `cwd`/`env`、公共历史、归档记录与发言权栈 |
 | **L5 虚拟机（VM）** | 可回收计算实例（JS 引擎 + 事件循环 + 活堆） | 仅提供 `Eval`、软中断与强制销毁，以及防宿主崩溃的物理安全阀 |
 
-核心关系为：`Client ↔ Session` 为 `M:N`；`Session ↔ Participant` 为 `1:N`；**`Session ↔ VM` 为 `1 : 0..1`**——释放 VM 不等于销毁 Session。
+核心关系为：`Client ↔ Session` 为 `M:N`；`Session ↔ Participant` 为 `1:N`；**`Session ↔ VM` 为 `1 : 0..1`**——释放 VM 不等于销毁 Session。在 v0.1 中，Host 内嵌于各客户端进程内（`M:N` 并发共享发生在同一 Host 内，跨进程通过冷归档先后接力；跨进程同时实时 attach 留待后续共享本地守护进程提供）。
 
 ### Session 状态机与 Host 热 VM 池
 
@@ -30,15 +30,15 @@
 
 Host 不限制逻辑 Session 总数，通过内存中的**热 VM 池**调度活跃计算实例：
 
-- `MaxHotVMs` 默认 **`64`**，`IdleTTL` 默认 **`30m`**（均可配置，设为 `0` 表示关闭限制；`IdleTTL` 按最后一次前台提交计时，不被残留 `setInterval` 续命）。
+- `MaxHotVMs` 默认 **`64`**，`IdleTTL` 默认 **`30m`**（CLI/JSON 配置中均可设为 `0` 表示关闭限制；Go 结构体保留零值走默认并用显式字段表达不限）。`IdleTTL` 仅对空闲（`!busy` 且发言权栈为空）的 Session 生效，计时从最后一次前台提交完成起算，不被残留 `setInterval` 续命，也绝不中途回收正在运行的任务。
 - 热池满载时，Host 仅按 LRU 将最久未用的空闲（`!busy`）Session 降级为 `Archived` 让出 VM，**绝不打断正在执行（`busy`）的 VM**。
 - 仅当全部热槽同时处于 `busy` 时，才返回可重试的并发过载错误。
 
 ### 冷归档与两拍归档唤醒
 
-- **冷归档落盘**：默认保存在 `~/.doro/sessions/`（默认保留 **7 天**，支持配置目录、保留期或关闭落盘），按工作区集合或显式 `namespace` + 会话名隔离索引，避免不同项目同名会话串台。归档必存元数据（`session_id`、名称、归档时间与原因、`vm_generation`）、`cwd` 与脱敏 `env` 覆盖项、公共历史记录以及顶层绑定清单（变量名、`isConst`、类型/大小摘要）；对纯 JSON 可序列化且未超体积阈值（如单变量 `<= 1 MiB`、整会话 `<= 8 MiB`）的顶层绑定可附带轻量快照供 `session.restore()` 按需取回，闭包/Promise/宿主句柄/超大值明确标注未归档原因。进程优雅退出时自动归档活跃命名会话。
-- **两拍唤醒（面向无时间感模型客户端，如 MCP）**：模型没有墙钟时间概念，首次调用命中 `Archived` Session 时，Host **不执行本次提交的 `code`**（避免基于已失效变量产生半截副作用），而是在**同一个旧 Session 下**挂好新空 VM（`vm_generation + 1`，延续原 `session_id`、`cwd`/`env`、轮次序号与 `session.history()`），返回轻量 `status: "session_archived"` 提示，告知旧 VM 已归档、本次代码未执行、新 VM 已就绪以及旧绑定清单与历史入口。下一次调用无需额外参数，直接在新 VM 上续跑。
-- **人类客户端（TUI）**：打开或 attach 到 `Archived` Session 时直接挂好新 VM 并展示归档横幅，不拦截第一行输入。
+- **冷归档落盘**：默认保存在 `~/.doro/sessions/`（当前用户私有权限，如目录 `0700`、文件 `0600`，且解析后的归档根目录纳入默认 `fs` 读写保护；默认保留 **7 天**，支持配置目录、保留期或关闭落盘），按工作区集合或显式 `namespace` + 会话名隔离索引（会话创建时绑定作用域，不随 `cd()` 漂移），避免不同项目同名会话串台。归档必存元数据（`session_id`、名称、归档时间与原因、`vm_generation`）、`cwd` 与剔除敏感 key 后的 `env` 覆盖项、公共历史记录以及顶层绑定清单（变量名、`isConst`、类型/大小摘要）；对纯 JSON 可序列化且未超体积阈值（如单变量 `<= 1 MiB`、整会话 `<= 8 MiB`）的顶层绑定可附带轻量快照供 `session.restore()` 按需取回，闭包/Promise/宿主句柄/超大值明确标注未归档原因。进程优雅退出时自动归档活跃命名会话。
+- **两拍唤醒（面向无时间感的外部工具调用客户端 `doro mcp`）**：模型没有墙钟时间概念，首次调用命中 `Archived` Session 时，Host **不执行本次提交的 `code`**（避免基于已失效变量产生半截副作用），而是在**同一个旧 Session 下**挂好新空 VM（`vm_generation + 1`，延续原 `session_id`、`cwd`/`env`、轮次序号与 `session.history()`），返回轻量 `status: "session_archived"` 提示，告知旧 VM 已归档、本次代码未执行、新 VM 已就绪以及旧绑定清单与历史入口。下一次调用无需额外参数，直接在新 VM 上续跑。对 `Archived` Session 发起关闭时直接由 `Archived → Closed`（不分配新 VM，并清理/墓碑化对应归档索引以免后续同名提交误命中）。
+- **人类与事件流客户端（TUI / ACP）**：TUI 打开或 attach 到 `Archived` Session 时直接挂好新 VM 并展示归档横幅，不拦截第一行输入；ACP 侧挂好新 VM 并通过会话事件通知客户端。
 - **防撞名**：多 Agent 客户端（如 MCP）支持由 Host 分配全局唯一会话 ID（如 `session: "new"` 语义），避免多个互不知情的 subagent 撞名。
 
 ## 2. 提交代码、执行期限与打断语义
@@ -58,7 +58,7 @@ Host 不限制逻辑 Session 总数，通过内存中的**热 VM 池**调度活�
 | `session` | 宿主选择的窗口名称、已分配的 `session_id` 或唯一分配标记；省略时按匿名一次性窗口处理，用完即 `Closed` |
 | `code` | 一次提交的源码。语法或运行错误都不会触发自动重跑 |
 | `inputs` | 本次提交的数据快照。省略时按空对象处理。宿主可额外绑定函数代理，普通 JSON 不能声明权限或伪造函数 |
-| `timeout_ms` | 可选。由调用方或客户端前端提供的本次执行期限。**窗口本身不内置默认超时**；省略时由外层 `ctx` / 前端策略决定（例如 TUI 与 `doro run` 默认无超时，内置 Agent 循环默认 30s，`doro mcp` 默认 120s 且支持单次 `timeout_ms` 覆盖或 `--timeout 0` 不限） |
+| `timeout_ms` | 可选。由调用方或客户端前端提供的本次执行期限。**窗口本身不内置默认超时**；省略时由外层 `ctx` / 前端策略决定（例如 TUI 中人的交互提交与 `doro run` 默认无超时，内置 Agent 单次 `run_code` 默认 30s，`doro mcp` 默认 120s 且支持单次 `timeout_ms` 覆盖或 `--timeout 0` 不限） |
 | `yield_time_ms` | 后续异步观察扩展：`0` 表示提交即返回，到期后凭执行 ID 继续观察 |
 
 一次完成的示例回执如下（ID 为示例值，实际调用以返回的标识为准）：
@@ -82,8 +82,8 @@ Host 不限制逻辑 Session 总数，通过内存中的**热 VM 池**调度活�
 
 无论是前端 Ctrl+C、调用方取消 `ctx` 还是前端 `timeout_ms` 到期，窗口只提供同一种打断语义：
 
-1. **软中断（默认优先）**：直接中止当前执行（栈顶帧），**Session、活 VM 与已有变量全部保留**；回执以 `interrupted` 标明执行在半途被打断、部分状态可能已改变，后续可继续在原窗口提交代码。对正在运行同步 JS（如死循环）的帧，VM 级软中断绕过 JS 的 `try/catch/finally` 直接退栈，避免脚本吞掉打断信号；而外层帧等待被中断的嵌套 `ask()` 或已取消的异步宿主调用时，会收到可在 JS 中通过 `try/catch` 捕获的 Promise 拒绝。被中断轮次挂起的定时器和未完成 Promise 按运行时清理规则隔离取消，不会在后续轮次意外触发。
-2. **硬销毁（宽限期兜底）**：仅当代码卡在不可中断的宿主调用中超过宽限期，或前端显式发出二次强制中止时，才销毁当前 VM。回执明确标明 VM 已失效/重建，旧堆变量已清空；逻辑 Session 身份与历史记录仍保留。
+1. **软中断（默认优先）**：直接中止当前执行（栈顶帧），**Session、活 VM 与已有变量全部保留**；回执以 `interrupted` 标明执行在半途被打断、部分状态可能已改变，后续可继续在原窗口提交代码。对正在运行同步 JS（如死循环）的帧，VM 级软中断绕过 JS 的 `try/catch/finally` 直接退栈，避免脚本吞掉打断信号；而外层帧等待被中断的嵌套 `ask()` 或已取消的异步宿主调用时，会收到可在 JS 中通过 `try/catch` 捕获的 Promise 拒绝。被中断轮次挂起的定时器按轮次作用域取消，未完成的顶层 `await` 与异步宿主回调通过轮次中止门控拦截，不会在后续轮次意外恢复执行。
+2. **硬销毁（宽限期兜底）**：仅当代码卡在不可中断的宿主调用中超过可配置的宽限期，或前端在卡住期间显式发出二次强制中止时，才销毁当前 VM。回执明确标明 VM 已失效/重建，旧堆变量已清空；逻辑 Session 身份与历史记录仍保留。
 
 ## 3. 求值规则与窗口内置
 
@@ -105,9 +105,9 @@ bad.map(row => row.name)
 | 窗口内接口 | 语义 |
 | --- | --- |
 | `_` | 最近一次成功产生的结果（执行失败不覆盖；用户主动给 `_` 赋值后不再自动覆盖） |
-| `_n`（如 `_1`、`_2`） | 第 n 轮产生的结果。编号在 Session 生命周期内全局递增、不复用；前端预览/出口截断不改窗口内原值，可随时读 `_n` 切片 |
+| `_n`（如 `_1`、`_2`） | 第 n 轮产生的结果（按引用保存于当前活 VM 中）。编号在 Session 生命周期内全局递增、不复用；前端预览/出口截断不改原值，在当前 `vm_generation` 内可随时读 `_n` 切片；VM 重建或冷归档唤醒后通过 `session.history()` / `session.show(n)` 查阅历史或用 `session.restore()` 恢复可序列化绑定 |
 | `_error` | 最近一次执行抛出的错误对象 |
-| `help(x)`、`dir(x)` | 无参时列出当前窗口全部全局量与可用模块（未登记能力标明不可用及原因）；有参时输出宿主登记说明或对象成员。只读、有界，不触发 getter 或 Proxy 陷阱。常见误用（如 `fs.readFileSync`）在报错中直接给出正确写法 |
+| `help(x)`、`dir(x)` | 无参时列出当前窗口全部全局量与可用模块（未登记能力标明不可用及原因）；有参时输出宿主登记说明或普通对象自有成员。只读、有界，不触发 getter；遇到 `Proxy` 默认输出有限占位说明而不展开成员。常见误用（如 `fs.readFileSync`）在报错中直接给出正确写法 |
 | `sleep(ms)` | 异步等待指定毫秒数，响应软中断 |
 | `exit(code?)` | 请求结束当前会话或脚本，具体退出行为由前端决定 |
 | `console.log(...)`、`console.error(...)` | 产生带序号和来源的日志或错误记录 |
@@ -123,7 +123,7 @@ bad.map(row => row.name)
 窗口的执行权建模为**发言权栈**：所有参与者（`user`、内置 `doro`、后续子 Agent）实现同一参与者接口（`name`、`ask`、`status`），唯一原语是 `ask`——把发言权借给对方，等对方在同一个窗口里完成零到多轮执行并给出答复后，再拿回发言权继续运行。
 
 - 外层代码在 `await other.ask(msg)` 处挂起期间，`other` 成为栈顶，可向同一窗口和同一活 VM 提交代码、读写共享变量；完成后答复作为外层表达式结果返回。
-- `_n` 编号跨嵌套全局递增；日志、结果与错误归属当前栈顶帧，事件流记录每轮提交的发起者。
+- `_n` 编号跨嵌套全局递增；执行上下文（取消 `ctx`、定时器作用域、日志帧与宿主句柄范围）按嵌套帧成对压栈与出栈，确保日志、结果与错误准确归属当前栈顶帧，事件流记录每轮提交的发起者。
 - 检测到循环 `ask`（如直接自问或 `doro` 经其他参与者回调自身）时明确报错；交互式人机嵌套（如 `user → doro → user.ask`）允许在最大栈深约束下重入。
 - 软中断沿发言权栈展开：单次打断优先中止当前栈顶帧（外层 `ask()` 收到可捕获的 Promise 拒绝），级联取消时自顶向下按 LIFO 顺序依次展开。
 - **Subagent 客户端边界**：多 Agent / 子 Agent 扩展（`doro.new` / `doro.fork` / `@`）明确限定为 TUI / GUI 专属特化能力，**MCP 与 ACP 不开放 subagent 能力**。
@@ -136,22 +136,22 @@ bad.map(row => row.name)
 | --- | --- | --- |
 | `session.status()` | 跨客户端统一提供 | 只读返回当前工作目录、已挂模块、能力、信任状态、会话状态与 `vm_generation` |
 | `session.history()`、`session.show(n)` | 跨客户端统一提供 | 查看公共执行历史，或展开第 n 轮完整记录 |
-| `session.save(file)` | 跨客户端统一提供 | 将整个会话导出为带注释的合法 JS 文件 |
+| `session.save(file)` | TUI / 交互宿主（须具备写文件能力并受工作区与敏感路径护栏约束） | 将整个会话导出为带注释的合法 JS 文件；零模块 `doro mcp` 不提供隐式宿主写盘 |
 | `session.set({...})` | TUI / 交互宿主 | 调整显示折叠等非提权设置 |
-| `session.archive()` | 跨客户端统一提供 | 查看归档清单与旧历史记录（或显式归档状态） |
+| `session.archive()` | 跨客户端统一提供 | 只读返回最近一次归档的元数据、顶层绑定清单与旧历史入口 |
 | `session.restore(names?)` | 跨客户端统一提供 | 按需从冷归档轻量快照恢复可序列化顶层变量，并报告不可恢复项 |
 | `session.reset()` | 跨客户端统一提供 | 销毁并重建当前活 VM（`vm_generation + 1`），保留逻辑 Session 身份与历史 |
-| `session.close()` | 跨客户端统一提供 | 显式关闭当前逻辑 Session 并释放 VM |
+| `session.close()` | 跨客户端统一提供 | 显式关闭当前逻辑 Session 并释放 VM；对 `Archived` Session 关闭时不唤醒新 VM |
 | `doro.ask(msg)` | 接入内置 Agent 时 | 将发言权借给 `doro` 并等待答复（TUI 中纯注释 `// ...` / `/* ... */` 即其语法糖） |
 | `doro.set({ model })` | 接入内置 Agent 时 | 仅允许在已配置的模型列表中切换，不接受 `api_key`、`endpoint` 或信任提权 |
 | `doro.status()`、`doro.compact()`、`doro.forget()` | 接入内置 Agent 时 | 查看 Agent 状态，压缩或清空 Agent 私有上下文 |
-| `user.name`、`user.status()`、`user.ask(prompt)` | 参与者接口 | 向人提问并借出发言权：TUI 在嵌套位置出现提示符（注释返回字符串，表达式返回值），ACP 映射为客户端提问，`--json` 发提问事件，`-p`/`run` 无人值守时抛可捕获异常。无 `set`/`compact`/`forget` |
+| `user.name`、`user.status()`、`user.ask(prompt)` | 参与者接口 | 向人提问并借出发言权：TUI 在嵌套位置出现提示符（注释返回字符串，表达式返回值），ACP 映射为客户端提问（见 [#54](https://github.com/klarkxy/doro/issues/54)），无人值守入口（`-p`、`run`，含无回答通道的 `-p --json`）抛出可捕获异常（`--json` 同步发出提问事件）。无 `set`/`compact`/`forget` |
 
 ### 能力层全局辅助（登记对应能力时提供）
 
 当宿主启用文件与命令能力时，窗口内提供跨平台一致的 JS 语法糖，底层均为 Go 宿主函数：
 
-- `` $`...` ``：`exec.run` 之上的模板语法糖，**不经过 shell**（参数拆分与反斜杠规则三平台一致，插值不注入，打断时终止整棵进程树），返回 `{stdout, stderr, exitCode}` 及 `.text()` / `.json()` / `.lines()` / `.nothrow()` / `.bytes()`。
+- `` $`...` ``：`exec.run` 之上的模板语法糖，**不经过 shell**（基于 `strings.raw` 保留反斜杠、按空白与单双引号拆分、数组插值展开为多参数、不做 glob/`$VAR`/`~` 展开，插值不注入，打断时终止整棵进程树），返回可链式调用的 thenable，结算结果为 `{stdout, stderr, exitCode}` 并提供 `.text()` / `.json()` / `.lines()` / `.nothrow()` / `.bytes()`；非零退出默认 reject，`.nothrow()` 关闭默认拒绝。
 - `cd(dir)` / `pwd()`：维护每窗口独立工作目录（不调用 `os.Chdir`），`fs.*` 与 `$` 的相对路径同步跟随。
 - `glob(pattern)` 与极简 `process`（`argv`、每窗口独立可写 `env`、`exit(code)`、`cwd()`）。
 
@@ -166,7 +166,7 @@ bad.map(row => row.name)
 | --- | --- | --- |
 | 执行期限 | **窗口不内置默认超时**，由前端传入 `ctx` / `timeout_ms` | TUI / `run` 无超时；内置 Agent 30s；`doro mcp` 默认 **120s**（支持单次覆盖与 `--timeout 0`） |
 | JS 调用栈 | `MaxCallStackSize = 1024`（真死递归返回可恢复 `RangeError`） | — |
-| 跨边界数据（`InputLimits`） | `32 MiB` / 深度 `128`（`0` 表示不限） | `doro mcp` 结果默认 `64 KiB`、日志 `32 KiB`，截断提示在 `_n` 取完整值 |
+| 跨边界数据（`InputLimits`） | `32 MiB` / 深度 `128`（CLI/JSON 配置支持 `0` 不限；Go 结构体零值走默认） | `doro mcp` 结果默认 `64 KiB`、日志 `32 KiB`，截断提示在当前活 VM 的 `_n` 取完整值 |
 | CommonJS `ModuleLimits` | 深度 `64` / 模块数 `512` / 总源码 `32 MiB` | — |
 | 文件与检索（`fs.*`） | `fs.read` 默认 `4 MiB` / 硬顶 `32 MiB`；`fs.list` 默认 `2000` / 硬顶 `50000` 项；`fs.grep` 默认 `500` 条 / 单文件扫描 `16 MiB` | TUI 按终端高度折叠，提示 `session.show(n)` / `_n` |
 | 命令执行（`exec` / `$`） | 不设固定时间硬顶（跟随外层 `ctx` 或显式 `timeoutMs`）；单流 stdout/stderr 默认 `4–8 MiB` / 硬顶 `32 MiB` | 同上 |
@@ -220,17 +220,17 @@ return report.slice(0, 5)
 
 ### Secrets 原则
 
-- **API key 不经过窗口**：模型 API key 只能由用户级配置文件或环境变量提供，不进入窗口变量、公共历史、`process.env` 或 `$`/`exec` 子进程环境；工作区 `.doro.json` 拒绝 `api_key`，`doro.set()` 拒绝 key 与 endpoint；若输出中意外出现自身 key 原值，宿主自动打码为 `***`。
-- **完整 secrets（后续版本）**：规划只进不出的 `secrets` 对象与不透明句柄，以及敏感环境变量脱敏（[#82](https://github.com/klarkxy/doro/issues/82)）。
+- **API key 不经过窗口**：模型 API key 只能由用户级配置文件或环境变量提供；工作区 `.doro.json` 含非空 `api_key` 时启动报错并指路，`doro.set()` 拒绝 key 与 endpoint。v0.1 将 doro 自身模型 key（`DORO_API_KEY`、`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`OPENAI_API_KEY`、`GEMINI_API_KEY` 及当前生效配置的模型 key）从 `process.env` 与 `$`/`exec` 子进程环境中剔除，并在宿主返回给窗口及出口结果、日志、错误、归档前将原值打码为 `***`（其他无关环境变量在 v0.1 保持原样）。
+- **完整 secrets（后续版本）**：规划只进不出的 `secrets` 对象与不透明句柄，以及通用敏感环境变量脱敏（[#82](https://github.com/klarkxy/doro/issues/82)）。
 - **内容过滤归个人网关**：会话文本与工具结果中的业务敏感内容过滤交给个人网关处理，doro 不做内容审查。
 
 ### 多工作区与敏感目标护栏
 
-- 支持一次配置多个工作区（`workdirs`）；未开启 `--confine-workdir` 时，`fs.*` 相对路径随每窗口 `cwd` 移动并允许跨目录访问；开启 `--confine-workdir` 时，所有文件访问（含符号链接与 Windows NTFS Junction）严格约束在已配置工作区集合内。
+- 支持一次配置多个工作区（CLI 重复 `--workdir` 或用户级配置 `workdirs`）；未开启 `--confine-workdir` 时，`fs.*` 相对路径随每窗口 `cwd` 移动并允许跨目录访问；开启 `--confine-workdir` 时，`fs.*`、`glob`、`cd` 与受控 `cwd`（含符号链接与 Windows NTFS Junction）严格约束在已配置工作区集合内。
 - Host / `fs` 能力层默认启用可扩展的敏感目标护栏：
   - **禁写 / 禁删**：`.git/` 内部文件与目录、关键系统目录；
-  - **默认读写保护**：`.env` 与 `.env.*`（放行 `.env.example` / `.env.sample` / `.env.template` 等明确模板）以及常见凭据与密钥路径（`~/.ssh/`、`~/.aws/`、`~/.gnupg/`、`~/.doro/config.json`、`*.pem`、`*.key`、`.netrc` 等）；
-  - 拦截报错明确指出触发规则且不泄露敏感内容，支持配置追加自定义受保护路径或显式放行规则。在进程隔离（#5/#7）与命令级审批（#17）落地前，`exec`/`$` 不受 OS 沙箱约束。
+  - **默认读写保护**：`.env` 与 `.env.*`（放行 `.env.example` / `.env.sample` / `.env.template` 等明确模板）、所有解析后的用户级 doro 配置文件（含 `~/.doro/config.json`、`<UserConfigDir>/doro/config.json` 与显式 `--config`/`DORO_CONFIG` 路径）、解析后的冷归档目录（默认 `~/.doro/sessions/`）以及常见凭据与密钥路径（`~/.ssh/`、`~/.aws/`、`~/.gnupg/`、`*.pem`、`*.key`、`.netrc` 等）；
+  - 拦截报错明确指出触发规则且不泄露敏感内容，支持通过用户级配置或显式 CLI 参数追加自定义受保护路径或放行规则（工作区 `.doro.json` 不可放宽默认护栏或扩大工作区集合）。在进程隔离（#5/#7）与命令级审批（#17）落地前，`exec`/`$` 子进程内部的文件访问不受 OS 沙箱约束。
 
 ### 审批与错误处理
 

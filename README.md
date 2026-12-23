@@ -12,7 +12,7 @@
 - 运行时 **doro mode**（`github.com/klarkxy/doro/mode`）：独立的纯 Go 嵌入式 JS 窗口运行时，不包含模型 SDK、MCP、ACP 或界面依赖。
 - **`doro` 命令**：建在运行时之上的三个核心前端——**MCP**（`doro mcp`）、**TUI**（IPython 式滚动终端窗口 `doro`）和 **ACP**（`doro acp`），另有 `doro run` 与 `doro -p` 等轻量 CLI 变体（未来可扩展 GUI）。直接运行 `doro` 就打开窗口：未配置模型时是纯 JS REPL；配置模型后人与 `doro` 共用同一个窗口，写注释即向 Agent 下指令，写代码直接执行。无论哪个入口，**始终只给模型一个工具 `run_code`**。见[命令行设计](CLI.md)。
 
-> **独立开发中。** 本仓库正按 [窗口优先总单 #72](https://github.com/klarkxy/doro/issues/72) 推进 `doro` v0.1.0 交付。当前主干已实现进程内窗口运行时、`doro mcp`、行模式交互、`-p/--json`、`run`、`repl`、`--preset coding` 与 `--mcp-server`；软中断、发言权栈、`$` 跨平台宿主层、Host 热 VM 池与冷归档、多工作区/敏感路径护栏、IPython 式滚动 TUI 与 `doro acp` 正在 v0.1.0 里程碑内陆续合入。**第一阶段（v0.1）默认 YOLO 运行**，细粒度审批、进程隔离、完整 secrets 句柄、异步观察与 npm 留待后续版本补齐。本文与 [CLI.md](CLI.md)、[API.md](API.md) 描述现行 v0.1 契约。
+> **独立开发中。** 本仓库正按 [窗口优先总单 #72](https://github.com/klarkxy/doro/issues/72) 推进 `doro` v0.1.0 交付。当前主干已实现进程内窗口运行时、`doro mcp`、行模式交互、`-p/--json`、`run`、`repl`、`--preset coding` 与 `--mcp-server`；`doro` 无模型纯 REPL 与 `repl` 合并（[#80](https://github.com/klarkxy/doro/issues/80)）、软中断、发言权栈、`$` 跨平台宿主层、Host 热 VM 池与冷归档、多工作区/敏感路径护栏、IPython 式滚动 TUI 与 `doro acp` 正在 v0.1.0 里程碑内陆续合入。**第一阶段（v0.1）默认 YOLO 运行**，细粒度审批、进程隔离、完整 secrets 句柄、异步观察与 npm 留待后续版本补齐。本文与 [CLI.md](CLI.md)、[API.md](API.md) 描述现行 v0.1 契约。
 
 ## 在同一个窗口里分析两次
 
@@ -36,8 +36,8 @@ failures.map(row => row.name)
 - **五层模型与 `Session ≠ VM`**：架构自顶向下分为**参与者（Participant）→ 客户端（Client）→ 宿主管理器（Host）→ 会话/窗口（Session）→ 虚拟机（VM）**。Session 是长期存在的逻辑工作台（`Hot ⇄ Archived → Closed`），VM 是按需分配、闲时可回收的计算实例（`1 : 0..1`）。Host 通过热 VM 池调度活跃实例（不限制逻辑会话总数），空闲自动冷归档并在续接时唤醒，支持多 Agent / Swarm 并发。
 - **所有输入保持合法 JS**：支持熟悉的 JS 表达式、顶层 `await`、`return`、`throw`、CommonJS 与不经过 shell 的跨平台 `$` 命令模板；底层都是 JS 函数。仅提供 ESM 的包不在支持范围内，也不追求完整 Node.js 兼容。
 - **前端策略与软中断**：窗口只管执行、打断和销毁，不内置默认超时；执行期限、确认交互与出口折叠/截断预算由各客户端前端决定，底层只保留防宿主崩溃（OOM / 栈溢出 / 挂死）的安全阀。打断统一先走**软中断**（窗口和变量保留），仅在宽限期满停不下来或二次强制中止时才销毁 VM。
-- **按入口配置能力与多工作区护栏**：本机直接使用的 `doro` / `doro run` 默认提供标准能力，`doro mcp` 保持默认零模块、须显式配置挂载能力。支持一次性配置多个工作区，`fs.*` 默认随每窗口 `cwd` 移动，需要目录沙箱时可开启 `--confine-workdir`；默认保护 `.git/` 禁写以及 `.env`、凭据与密钥等敏感路径（在进程隔离与命令级审批落地前，`exec`/`$` 不受 OS 沙箱约束）。
-- **Secrets 原则**：模型 API key 绝不经过窗口、会话记录或子进程环境，仅通过用户级配置文件或环境变量提供；会话内容中的敏感信息过滤交给个人网关，doro 本身不处理。
+- **按入口配置能力与多工作区护栏**：本机直接使用的 `doro`（含无模型纯窗口 / `doro repl`）与 `doro run` 默认提供标准能力，`doro mcp` 保持默认零模块、须显式配置挂载能力。支持一次性配置多个工作区，`fs.*` 默认随每窗口 `cwd` 移动，需要目录边界约束时可开启 `--confine-workdir`（约束宿主 `fs.*`/`glob`/`cd` 与受控 `cwd`）；默认保护 `.git/` 禁写以及 `.env`、用户级配置与归档目录、凭据密钥等敏感路径（在进程隔离与命令级审批落地前，`exec`/`$` 子进程内部的文件访问不受 OS 沙箱约束）。
+- **Secrets 原则**：v0.1 中 doro 自身模型 API key（`DORO_API_KEY`、`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`OPENAI_API_KEY`、`GEMINI_API_KEY` 及当前生效配置的模型 key）绝不进入窗口、会话记录、`process.env` 或子进程环境，仅通过用户级配置文件或环境变量提供，输出中若出现原值自动打码为 `***`（其他无关环境变量在 v0.1 保持原样，完整 secrets 句柄见 [#82](https://github.com/klarkxy/doro/issues/82)）；会话内容中的敏感信息过滤交给个人网关，doro 本身不处理。
 - **Subagent 客户端边界**：多 Agent / 子 Agent 协作能力限定在 TUI / GUI 客户端演进；`doro mcp` 与 `doro acp` 不开放 subagent 能力，编排权归上游 Harness。
 
 ## 构建与运行
@@ -55,13 +55,14 @@ go test -count=1 ./... && (cd mode && go test -count=1 ./...)
 CGO_ENABLED=0 go build -o doro .
 ./doro smoke
 
-# 直接打开窗口（未配置模型时为纯 JS REPL；配置模型后可人机共用同一窗口）
+# 直接打开窗口（v0.1 目标：未配置模型时即为纯 JS REPL，待 #80 合入；当前主干纯窗口可运行 ./doro repl，Agent 交互运行 ./doro --preset coding）
 ./doro
+./doro repl
 
 # 一次性任务并以 NDJSON 输出事件流
 ./doro -p "检查当前仓库测试状态" --preset coding --json
 
-# 不经模型直接运行脚本（无模型依赖，也可用 ./doro repl 仅开纯窗口）
+# 不经模型直接运行脚本
 ./doro run script.js
 
 # 启动 MCP run_code 服务（stdio，不读取模型配置，默认零模块；--modules-dir 须指向已存在目录）

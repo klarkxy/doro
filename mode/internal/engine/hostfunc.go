@@ -276,21 +276,21 @@ func (r *Runtime) BindNativeExports(vm *goja.Runtime, moduleName string, exports
 	if err != nil {
 		return nil, err
 	}
-	return r.materializeObject(vm, prepared.entries, fmt.Sprintf("module %q", moduleName)), nil
+	return r.materializeObject(vm, prepared.entries, fmt.Sprintf("module %q", moduleName), true), nil
 }
 
 func (r *Runtime) materializeInputs(vm *goja.Runtime, prepared *preparedObject) *goja.Object {
 	if prepared == nil {
 		return vm.NewObject()
 	}
-	return r.materializeObject(vm, prepared.entries, "inputs")
+	return r.materializeObject(vm, prepared.entries, "inputs", false)
 }
 
-func (r *Runtime) materializeObject(vm *goja.Runtime, entries []preparedEntry, path string) *goja.Object {
+func (r *Runtime) materializeObject(vm *goja.Runtime, entries []preparedEntry, path string, isNative bool) *goja.Object {
 	obj := vm.NewObject()
 	for _, entry := range entries {
 		childPath := path + "." + entry.key
-		jsVal := r.materializeValue(vm, entry.val, childPath)
+		jsVal := r.materializeValue(vm, entry.val, childPath, isNative)
 		// DefineDataProperty installs an own data property even for keys like "__proto__",
 		// preventing prototype-chain mutation.
 		_ = obj.DefineDataProperty(entry.key, jsVal, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
@@ -298,7 +298,7 @@ func (r *Runtime) materializeObject(vm *goja.Runtime, entries []preparedEntry, p
 	return obj
 }
 
-func (r *Runtime) materializeValue(vm *goja.Runtime, pv preparedValue, path string) goja.Value {
+func (r *Runtime) materializeValue(vm *goja.Runtime, pv preparedValue, path string, isNative bool) goja.Value {
 	switch pv.kind {
 	case kindNull:
 		return goja.Null()
@@ -313,22 +313,28 @@ func (r *Runtime) materializeValue(vm *goja.Runtime, pv preparedValue, path stri
 	case kindArray:
 		elems := make([]any, len(pv.arrVal))
 		for i, item := range pv.arrVal {
-			elems[i] = r.materializeValue(vm, item, fmt.Sprintf("%s[%d]", path, i))
+			elems[i] = r.materializeValue(vm, item, fmt.Sprintf("%s[%d]", path, i), isNative)
 		}
 		return vm.NewArray(elems...)
 	case kindObject:
-		return r.materializeObject(vm, pv.objVal, path)
+		return r.materializeObject(vm, pv.objVal, path, isNative)
 	case kindHostFunc:
-		return r.wrapHostFunc(vm, pv.fnVal, path)
+		return r.wrapHostFunc(vm, pv.fnVal, path, isNative)
 	default:
 		return goja.Undefined()
 	}
 }
 
-func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string) goja.Value {
+func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNative bool) goja.Value {
 	name := hf.displayName(path)
 	fnVal := vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		args, valErr := extractJSArgs(r.objectProto, call.Arguments, r.inputLimits)
+		if !r.loop.IsBackgroundExecution() {
+			if scope := r.getScope(r.loop.CurrentExecScope()); scope != nil && scope.exitRequested.Load() {
+				r.loop.SelfInterrupt(scope.seq, exitInterrupt{code: int(scope.exitCode.Load())})
+				return goja.Undefined()
+			}
+		}
 		if valErr == nil {
 			valErr = hf.validateArityAndCustom(args)
 		}
@@ -356,7 +362,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string) goja
 			if retErr != nil {
 				panic(newJSHostError(vm, name, retErr))
 			}
-			return r.materializeValue(vm, retNode, name+" return")
+			return r.materializeValue(vm, retNode, name+" return", false)
 		}
 
 		// Default async path: create Promise on the event loop, run business handler
@@ -404,7 +410,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string) goja
 			}
 
 			scheduleSettle(func(vm *goja.Runtime) {
-				_ = resolve(r.materializeValue(vm, retNode, name+" return"))
+				_ = resolve(r.materializeValue(vm, retNode, name+" return", false))
 			})
 		}()
 
@@ -415,6 +421,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string) goja
 			Name:        name,
 			Description: hf.description,
 			Sync:        hf.sync,
+			Native:      isNative,
 		})
 	}
 	return fnVal

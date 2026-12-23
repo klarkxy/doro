@@ -801,3 +801,317 @@ func TestBuiltins_InspectAndRestoreBindingsNoSideEffectsAndCaps(t *testing.T) {
 		t.Fatalf("RestoreBinding after Close = %v, want ErrClosed", err)
 	}
 }
+
+func TestBuiltins_MargoRound1SecurityAndEdgeCases(t *testing.T) {
+	t.Run("ObjectPrototypeGetPollutionCannotPanicOrTriggerGetters", func(t *testing.T) {
+		sess, err := session.New(session.Options{})
+		if err != nil {
+			t.Fatalf("session.New: %v", err)
+		}
+		defer sess.Close()
+
+		_, err = sess.Submit(context.Background(), session.Request{
+			Code: `
+				let protoCalls = 0;
+				const target = { a: 1, b: "ok" };
+				const defProtoTrap = (prop) => {
+					const d = Object.create(null);
+					d.configurable = true;
+					d.get = function() { protoCalls++; throw new Error("proto-" + prop + "-boom"); };
+					Object.defineProperty(Object.prototype, prop, d);
+				};
+				defProtoTrap("get");
+				defProtoTrap("set");
+				defProtoTrap("enumerable");
+				const h = help(target);
+				({ h, protoCalls })
+			`,
+		})
+		if err != nil {
+			t.Fatalf("help(target) with polluted Object.prototype failed: %v", err)
+		}
+
+		snaps, err := sess.InspectBindings(session.SnapshotOptions{})
+		if err != nil {
+			t.Fatalf("InspectBindings with polluted Object.prototype failed: %v", err)
+		}
+		var foundTarget bool
+		for _, s := range snaps {
+			if s.Name == "target" {
+				foundTarget = true
+				if !s.Restorable || !strings.Contains(string(s.ValueJSON), `"a":1`) {
+					t.Fatalf("target snapshot corrupted by Object.prototype pollution: %+v", s)
+				}
+			}
+		}
+		if !foundTarget {
+			t.Fatalf("target binding missing from snapshot")
+		}
+		chk, err := sess.Submit(context.Background(), session.Request{Code: `protoCalls`})
+		if err != nil || chk.Value != int64(0) {
+			t.Fatalf("Object.prototype getters were invoked: (%+v, %v)", chk, err)
+		}
+	})
+
+	t.Run("SyntaxErrorDoesNotBlockBehindStuckBackgroundTimer", func(t *testing.T) {
+		timerStarted := make(chan struct{})
+		releaseTimer := make(chan struct{})
+		timerDone := make(chan struct{})
+
+		reg := modules.NewStaticRegistry(nil)
+		_ = reg.RegisterNative("p", map[string]any{
+			"block": session.NewSyncFunc("p.block", func(context.Context, []any) (any, error) {
+				close(timerStarted)
+				defer close(timerDone)
+				<-releaseTimer
+				return nil, nil
+			}),
+		})
+
+		sess, err := session.New(session.Options{Modules: reg})
+		if err != nil {
+			t.Fatalf("session.New: %v", err)
+		}
+		defer func() {
+			close(releaseTimer)
+			waitCh(t, timerDone, "timerDone")
+			_ = sess.Close()
+		}()
+
+		if _, err := sess.Submit(context.Background(), session.Request{
+			Code: `setTimeout(() => require("p").block(), 5); "armed"`,
+		}); err != nil {
+			t.Fatalf("arm timer: %v", err)
+		}
+		waitCh(t, timerStarted, "timerStarted")
+
+		done := make(chan error, 1)
+		go func() {
+			_, e := sess.Submit(context.Background(), session.Request{Code: `const = ;`})
+			done <- e
+		}()
+
+		select {
+		case synErr := <-done:
+			if !errors.Is(synErr, session.ErrSyntax) {
+				t.Fatalf("syntax err = %v, want ErrSyntax", synErr)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatalf("syntax error Submit blocked behind background timer!")
+		}
+	})
+
+	t.Run("ExitInsideHostFuncArgGetterStopsSubsequentJS", func(t *testing.T) {
+		reg := modules.NewStaticRegistry(nil)
+		_ = reg.RegisterNative("p", map[string]any{
+			"echo": session.NewFunc("p.echo", func(_ context.Context, args []any) (any, error) {
+				return args[0], nil
+			}),
+		})
+		sess, err := session.New(session.Options{Modules: reg})
+		if err != nil {
+			t.Fatalf("session.New: %v", err)
+		}
+		defer sess.Close()
+
+		res, err := sess.Submit(context.Background(), session.Request{
+			Code: `
+				var afterGetterExit = false;
+				const trap = { get x() { exit(9); return 1; } };
+				try {
+					await require("p").echo(trap);
+					afterGetterExit = true;
+				} catch (e) {
+					afterGetterExit = true;
+				} finally {
+					afterGetterExit = true;
+				}
+			`,
+		})
+		if err != nil || !res.ExitRequested || res.ExitCode != 9 {
+			t.Fatalf("exit in getter = (%+v, %v), want ExitRequested=true ExitCode=9", res, err)
+		}
+		chk, err := sess.Submit(context.Background(), session.Request{Code: `afterGetterExit`})
+		if err != nil || chk.Value != false {
+			t.Fatalf("code ran after exit() in arg getter: (%+v, %v)", chk, err)
+		}
+	})
+
+	t.Run("BusyMutexOnInspectRestoreAndOwnedRestoreWithContext", func(t *testing.T) {
+		var sess *session.Session
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var (
+			syncInspectErr  error
+			syncRestoreErr  error
+			ownedRestoreErr error
+		)
+
+		reg := modules.NewStaticRegistry(nil)
+		_ = reg.RegisterNative("p", map[string]any{
+			"syncProbe": session.NewSyncFunc("p.syncProbe", func(ctx context.Context, _ []any) (any, error) {
+				_, syncInspectErr = sess.InspectBindings(session.SnapshotOptions{})
+				syncRestoreErr = sess.RestoreBindingWithContext(ctx, "z", []byte(`1`), false)
+				return "ok", nil
+			}),
+			"holdAndRestore": session.NewFunc("p.holdAndRestore", func(ctx context.Context, _ []any) (any, error) {
+				close(entered)
+				<-release
+				ownedRestoreErr = sess.RestoreBindingWithContext(ctx, "restoredInTurn", []byte(`77`), true)
+				return "done", ownedRestoreErr
+			}),
+		})
+
+		var err error
+		sess, err = session.New(session.Options{Modules: reg})
+		if err != nil {
+			t.Fatalf("session.New: %v", err)
+		}
+		defer sess.Close()
+
+		// Sync HostFunc calling InspectBindings / RestoreBindingWithContext must fail fast without deadlock.
+		if _, err := sess.Submit(context.Background(), session.Request{Code: `require("p").syncProbe()`}); err != nil {
+			t.Fatalf("syncProbe failed: %v", err)
+		}
+		if !errors.Is(syncInspectErr, session.ErrBusy) || !errors.Is(syncRestoreErr, session.ErrInvalidInput) {
+			t.Fatalf("sync host errs: inspect=%v restore=%v", syncInspectErr, syncRestoreErr)
+		}
+
+		// Concurrent unrelated goroutine calling InspectBindings / RestoreBinding during suspended await -> ErrBusy;
+		// owning top turn's async HostFunc calling RestoreBindingWithContext(ctx, ...) -> succeeds.
+		turnDone := make(chan error, 1)
+		go func() {
+			_, e := sess.Submit(context.Background(), session.Request{
+				Code: `await require("p").holdAndRestore(); restoredInTurn`,
+			})
+			turnDone <- e
+		}()
+		waitCh(t, entered, "holdAndRestore entered")
+
+		if _, err := sess.InspectBindings(session.SnapshotOptions{}); !errors.Is(err, session.ErrBusy) {
+			t.Fatalf("concurrent InspectBindings err = %v, want ErrBusy", err)
+		}
+		if err := sess.RestoreBinding("x", []byte(`1`), false); !errors.Is(err, session.ErrBusy) {
+			t.Fatalf("concurrent RestoreBinding err = %v, want ErrBusy", err)
+		}
+		close(release)
+		if err := <-turnDone; err != nil {
+			t.Fatalf("turn with owned RestoreBindingWithContext failed: %v", err)
+		}
+		if ownedRestoreErr != nil {
+			t.Fatalf("ownedRestoreErr = %v", ownedRestoreErr)
+		}
+		chk, err := sess.Submit(context.Background(), session.Request{Code: `restoredInTurn`})
+		if err != nil || chk.Value != int64(77) {
+			t.Fatalf("restoredInTurn = (%+v, %v), want 77", chk, err)
+		}
+	})
+
+	t.Run("LargeNumberUnicodeIdentNonConfigurableAndHistoryEdgeCases", func(t *testing.T) {
+		reg := modules.NewStaticRegistry(nil)
+		// Single-file virtual module IS discoverable; .txt-only dir is NOT; colon name rejected.
+		if err := reg.RegisterSource("/node_modules/single.js", []byte(`exports.v = 1;`)); err != nil {
+			t.Fatalf("RegisterSource single.js: %v", err)
+		}
+		if err := reg.RegisterSource("/node_modules/broken/readme.txt", []byte(`not js`)); err != nil {
+			t.Fatalf("RegisterSource broken: %v", err)
+		}
+		if err := reg.RegisterNative("bad:name", map[string]any{}); !errors.Is(err, modules.ErrInvalidModuleName) {
+			t.Fatalf("colon module name err = %v, want ErrInvalidModuleName", err)
+		}
+
+		sess, err := session.New(session.Options{Modules: reg})
+		if err != nil {
+			t.Fatalf("session.New: %v", err)
+		}
+		defer sess.Close()
+
+		// 1. require.available() includes single, excludes broken.
+		rAvail, err := sess.Submit(context.Background(), session.Request{Code: `require.available()`})
+		if err != nil || !reflect.DeepEqual(rAvail.Value, []any{"single"}) {
+			t.Fatalf("require.available() = (%+v, %v), want [single]", rAvail, err)
+		}
+
+		// 2. Large exact JS number (2^53 + 2) and Unicode combining-mark identifier round-trip cleanly.
+		if _, err := sess.Submit(context.Background(), session.Request{
+			Code: "const bigExact = 9007199254740994; const café\u0301 = 'ok';",
+		}); err != nil {
+			t.Fatalf("seed big/unicode: %v", err)
+		}
+		snaps, err := sess.InspectBindings(session.SnapshotOptions{})
+		if err != nil {
+			t.Fatalf("InspectBindings: %v", err)
+		}
+		sess2, err := session.New(session.Options{})
+		if err != nil {
+			t.Fatalf("session.New 2: %v", err)
+		}
+		defer sess2.Close()
+		for _, s := range snaps {
+			if !s.Restorable {
+				t.Fatalf("expected %q to be restorable, got %+v", s.Name, s)
+			}
+			if err := sess2.RestoreBinding(s.Name, s.ValueJSON, s.IsConst); err != nil {
+				t.Fatalf("RestoreBinding(%q) failed: %v", s.Name, err)
+			}
+		}
+		rRT, err := sess2.Submit(context.Background(), session.Request{
+			Code: "[bigExact === 9007199254740994, café\u0301]",
+		})
+		if err != nil || !reflect.DeepEqual(rRT.Value, []any{true, "ok"}) {
+			t.Fatalf("round-trip check = (%+v, %v)", rRT, err)
+		}
+
+		// 3. Non-configurable global cannot be silently overwritten by RestoreBinding.
+		if _, err := sess2.Submit(context.Background(), session.Request{
+			Code: `Object.defineProperty(globalThis, "lockedGlobal", { value: 1, configurable: false, writable: false });`,
+		}); err != nil {
+			t.Fatalf("lock global: %v", err)
+		}
+		if err := sess2.RestoreBinding("lockedGlobal", []byte(`2`), true); !errors.Is(err, session.ErrInvalidInput) {
+			t.Fatalf("RestoreBinding on non-configurable global = %v, want ErrInvalidInput", err)
+		}
+
+		// 4. Failing `var _ = throwExpr()` does NOT steal auto-update of `_`;
+		//    non-configurable writable `_error` still updates;
+		//    non-extensible globalThis still updates `_`;
+		//    throwing Promise.prototype.then updates `_error`.
+		sess3, err := session.New(session.Options{})
+		if err != nil {
+			t.Fatalf("session.New 3: %v", err)
+		}
+		defer sess3.Close()
+		if _, err := sess3.Submit(context.Background(), session.Request{Code: `100`}); err != nil {
+			t.Fatalf("seed 100: %v", err)
+		}
+		if _, err := sess3.Submit(context.Background(), session.Request{Code: `var _ = (function(){ throw new Error("init-fail"); })();`}); !errors.Is(err, session.ErrRuntime) {
+			t.Fatalf("var _ init throw = %v, want ErrRuntime", err)
+		}
+		if _, err := sess3.Submit(context.Background(), session.Request{Code: `200`}); err != nil {
+			t.Fatalf("turn 200: %v", err)
+		}
+		if r, err := sess3.Submit(context.Background(), session.Request{Code: `_`}); err != nil || r.Value != int64(200) {
+			t.Fatalf("_ after failed var _ init = (%+v, %v), want 200", r, err)
+		}
+		// Non-configurable writable _error still updates on next failure.
+		if _, err := sess3.Submit(context.Background(), session.Request{
+			Code: `Object.defineProperty(globalThis, "_error", { configurable: false, writable: true, value: "old" });`,
+		}); err != nil {
+			t.Fatalf("redefine _error: %v", err)
+		}
+		_, _ = sess3.Submit(context.Background(), session.Request{Code: `throw new Error("updated-err")`})
+		if r, err := sess3.Submit(context.Background(), session.Request{Code: `_error && _error.message`}); err != nil || r.Value != "updated-err" {
+			t.Fatalf("non-configurable writable _error = (%+v, %v), want updated-err", r, err)
+		}
+
+		// 5. Block comment mentioning `import` does NOT trigger false ESM hint; `import.meta` DOES.
+		resNotESM, err := sess3.Submit(context.Background(), session.Request{Code: "/* import x from 'y' */\nconst = ;"})
+		if !errors.Is(err, session.ErrSyntax) || strings.Contains(resNotESM.Error.Message, "ESM import/export") {
+			t.Fatalf("block comment caused false ESM hint: %+v", resNotESM.Error)
+		}
+		resImportMeta, err := sess3.Submit(context.Background(), session.Request{Code: "const u = import.meta.url;"})
+		if !errors.Is(err, session.ErrSyntax) || !strings.Contains(resImportMeta.Error.Message, "ESM import/export") {
+			t.Fatalf("import.meta missing ESM hint: %+v", resImportMeta.Error)
+		}
+	})
+}

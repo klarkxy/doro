@@ -283,6 +283,7 @@ type Session struct {
 
 	mu          sync.Mutex
 	closed      bool
+	maintActive bool
 	closedCh    chan struct{}
 	floor       []*floorFrame
 	nextFloorID uint64
@@ -468,6 +469,20 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 		turnID     uint64
 	)
 	if len(s.floor) == 0 {
+		if s.maintActive {
+			s.mu.Unlock()
+			turnCancel()
+			se := &Error{
+				Status:  StatusBusy,
+				Message: "session is busy performing a maintenance operation",
+			}
+			return Result{
+				SessionID: s.id,
+				Actor:     actor,
+				Status:    StatusBusy,
+				Error:     se,
+			}, se
+		}
 		if ctxErr := execCtx.Err(); ctxErr != nil {
 			s.mu.Unlock()
 			turnCancel()

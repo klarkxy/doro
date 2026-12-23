@@ -84,7 +84,11 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 	// duplicate const/let/function/class/var collisions, missing const initializer,
 	// illegal break/continue, invalid await inside non-async nested functions, etc.
 	if _, err := goja.CompileAST(prg, false); err != nil {
-		return nil, mapCompileError(filename, userLineCount, err)
+		ev := mapCompileError(filename, userLineCount, err)
+		if looksLikeESM(userCode) {
+			ev.Message = fmt.Sprintf(`%s (hint: ESM import/export syntax is not supported in this window; use CommonJS require("...") instead, or call help() to list available modules)`, ev.Message)
+		}
+		return nil, ev
 	}
 
 	// Rewrite top-level statements in-place on the AST while preserving original file.Idx positions.

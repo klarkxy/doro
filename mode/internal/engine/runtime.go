@@ -177,10 +177,10 @@ type Runtime struct {
 	recordResultFn    goja.Callable
 	recordErrorFn     goja.Callable
 	listHistoryFn     goja.Callable
+	safeGetOwnDescFn  goja.Callable
+	safeOwnNamesFn    goja.Callable
 	objectCtor        *goja.Object
 	objectProto       *goja.Object
-	getOwnPropNamesFn goja.Callable
-	getOwnPropDescFn  goja.Callable
 	mapProto          *goja.Object
 	setProto          *goja.Object
 	mapForEach        goja.Callable
@@ -193,8 +193,13 @@ type Runtime struct {
 	modLoader         *moduleLoader
 
 	// Loop-goroutine-only metadata maps for help() and snapshot classification.
-	hostDocs map[*goja.Object]hostDoc
-	modDocs  map[*goja.Object]moduleDoc
+	// nativeHostDocs holds permanent builtins and native module exports;
+	// inputHostDocs is a ring-evicted map for per-turn Request.Inputs HostFuncs
+	// so temporary input churn can never evict module docs or leak closures.
+	nativeHostDocs map[*goja.Object]hostDoc
+	inputHostDocs  map[*goja.Object]hostDoc
+	inputHostOrder []*goja.Object
+	modDocs        map[*goja.Object]moduleDoc
 
 	unavailableCaps     map[string]string
 	unavailableCapsList []UnavailableCapability
@@ -228,7 +233,10 @@ const slotBootstrapJS = `(function() {
   const slots = Object.create(null);
   const defineProp = Object.defineProperty;
   const getOwnDesc = Object.getOwnPropertyDescriptor;
+  const getOwnNames = Object.getOwnPropertyNames;
   const hasOwn = Object.prototype.hasOwnProperty;
+  const propIsEnum = Object.prototype.propertyIsEnumerable;
+  const createObj = Object.create;
 
   let underscoreVal = undefined;
   let underscoreUserOwned = false;
@@ -254,18 +262,33 @@ const slotBootstrapJS = `(function() {
     value: undefined
   });
 
+  function makeAccessorDesc(getter, setter) {
+    const d = createObj(null);
+    d.configurable = true;
+    d.enumerable = true;
+    d.get = getter;
+    d.set = setter;
+    return d;
+  }
+  function makeDataDesc(val, configurable, enumerable, writable) {
+    const d = createObj(null);
+    if (configurable !== undefined) d.configurable = configurable;
+    if (enumerable !== undefined) d.enumerable = enumerable;
+    if (writable !== undefined) d.writable = writable;
+    d.value = val;
+    return d;
+  }
+
   function install(name, slot) {
-    defineProp(globalThis, name, {
-      configurable: true,
-      enumerable: true,
-      get: function() { return slot.value; },
-      set: function(v) {
-        if (slot.isConst) {
-          throw new TypeError("Assignment to constant variable '" + name + "'.");
-        }
-        slot.value = v;
+    const getter = function() { return slot.value; };
+    const setter = function(v) {
+      if (slot.isConst) {
+        throw new TypeError("Assignment to constant variable '" + name + "'.");
       }
-    });
+      slot.value = v;
+    };
+    defineProp(globalThis, name, makeAccessorDesc(getter, setter));
+    slot.getter = getter;
   }
   function def(name, value, isConst) {
     if (name === "_") {
@@ -273,87 +296,140 @@ const slotBootstrapJS = `(function() {
     }
     let slot = slots[name];
     if (!slot) {
-      slot = { value: value, isConst: !!isConst };
-      slots[name] = slot;
-      install(name, slot);
+      const next = { value: value, isConst: !!isConst, getter: null };
+      install(name, next);
+      slots[name] = next;
     } else {
-      slot.value = value;
-      slot.isConst = !!isConst;
-      if (!hasOwn.call(globalThis, name)) {
+      const desc = getOwnDesc(globalThis, name);
+      if (!desc || !hasOwn.call(desc, "get") || desc.get !== slot.getter) {
         install(name, slot);
       }
+      slot.value = value;
+      slot.isConst = !!isConst;
     }
   }
   function ensureVar(name) {
+    // Do NOT take over _ in hoisted ensureVar("_"): if var _ = throwExpr() fails
+    // before assignment, _ must remain auto-updating until an actual write occurs.
     if (name === "_") {
-      underscoreUserOwned = true;
+      return;
     }
     if (slots[name]) {
       slots[name].isConst = false;
-      if (!hasOwn.call(globalThis, name)) {
+      const desc = getOwnDesc(globalThis, name);
+      if (!desc || !hasOwn.call(desc, "get") || desc.get !== slots[name].getter) {
         install(name, slots[name]);
       }
       return;
     }
     if (hasOwn.call(globalThis, name)) {
       const existing = globalThis[name];
-      const slot = { value: existing, isConst: false };
-      slots[name] = slot;
+      const slot = { value: existing, isConst: false, getter: null };
       install(name, slot);
+      slots[name] = slot;
       return;
     }
-    const slot = { value: undefined, isConst: false };
-    slots[name] = slot;
+    const slot = { value: undefined, isConst: false, getter: null };
     install(name, slot);
+    slots[name] = slot;
   }
   function listSlots() {
     const out = [];
     for (const k in slots) {
-      out.push({ name: k, isConst: slots[k].isConst, value: slots[k].value });
+      const item = createObj(null);
+      item.name = k;
+      item.isConst = slots[k].isConst;
+      item.value = slots[k].value;
+      out.push(item);
     }
     return out;
   }
   function restoreSlot(name, value, isConst) {
+    const existing = getOwnDesc(globalThis, name);
+    const curSlot = slots[name];
+    const isConfigurable = !existing || (hasOwn.call(existing, "configurable") && existing.configurable);
+    const sameSlot = !!(existing && curSlot && hasOwn.call(existing, "get") && existing.get === curSlot.getter);
+    if (existing && !isConfigurable && !sameSlot) {
+      throw new TypeError("Cannot restore non-configurable global '" + name + "'.");
+    }
     def(name, value, !!isConst);
   }
   function recordResult(seq, val) {
     if (seq > 0) {
       const key = "_" + seq;
-      defineProp(globalThis, key, {
-        configurable: true,
-        enumerable: true,
-        writable: true,
-        value: val
-      });
-      historyVars.push(key);
-      if (historyVars.length > 64) {
-        historyVars.shift();
-      }
+      try {
+        defineProp(globalThis, key, makeDataDesc(val, true, true, true));
+        historyVars.push(key);
+        if (historyVars.length > 64) {
+          historyVars.shift();
+        }
+      } catch (_) {}
     }
     if (!underscoreUserOwned) {
-      const desc = getOwnDesc(globalThis, "_");
-      if (desc && desc.get === underscoreGet) {
-        underscoreVal = val;
-      } else {
-        underscoreUserOwned = true;
-      }
-    }
-  }
-  function recordError(errVal) {
-    const desc = getOwnDesc(globalThis, "_error");
-    if (!desc || desc.configurable || desc.writable) {
       try {
-        defineProp(globalThis, "_error", {
-          configurable: true,
-          enumerable: true,
-          writable: true,
-          value: errVal
-        });
+        const desc = getOwnDesc(globalThis, "_");
+        if (!desc) {
+          underscoreUserOwned = true;
+        } else if (hasOwn.call(desc, "get")) {
+          if (desc.get === underscoreGet) {
+            underscoreVal = val;
+          } else {
+            underscoreUserOwned = true;
+          }
+        } else if (hasOwn.call(desc, "value")) {
+          underscoreUserOwned = true;
+        } else {
+          // Descriptor own properties obscured by Object.prototype pollution;
+          // avoid invoking prototype getters while keeping auto-update intact.
+          underscoreVal = val;
+        }
       } catch (_) {}
     }
   }
+  function recordError(errVal) {
+    try {
+      const desc = getOwnDesc(globalThis, "_error");
+      if (!desc || (hasOwn.call(desc, "configurable") && desc.configurable)) {
+        defineProp(globalThis, "_error", makeDataDesc(errVal, true, true, true));
+      } else if (hasOwn.call(desc, "writable") && desc.writable) {
+        defineProp(globalThis, "_error", makeDataDesc(errVal, undefined, undefined, undefined));
+      }
+    } catch (_) {}
+  }
   function listHistory() {
     return historyVars.slice();
+  }
+  function safeGetOwnDesc(obj, key) {
+    const d = getOwnDesc(obj, key);
+    if (!d) return null;
+    const out = createObj(null);
+    out.enumerable = !!propIsEnum.call(obj, key);
+    const hasVal = hasOwn.call(d, "value");
+    const hasGetProp = hasOwn.call(d, "get");
+    const hasSetProp = hasOwn.call(d, "set");
+    if (!hasVal && !hasGetProp && !hasSetProp) {
+      out.unreadable = true;
+      return out;
+    }
+    const hasGet = hasGetProp && d.get !== undefined;
+    const hasSet = hasSetProp && d.set !== undefined;
+    out.isAccessor = hasGet || hasSet || (!hasVal && (hasGetProp || hasSetProp));
+    out.hasGet = hasGet;
+    out.hasSet = hasSet;
+    out.value = (!out.isAccessor && hasVal) ? d.value : undefined;
+    return out;
+  }
+  function safeOwnNames(obj, limit) {
+    const raw = getOwnNames(obj);
+    const total = raw.length;
+    const n = (limit > 0 && total > limit) ? limit : total;
+    const out = createObj(null);
+    out.total = total;
+    out.len = n;
+    for (let i = 0; i < n; i++) {
+      out[i] = raw[i];
+    }
+    return out;
   }
   function wrapAsyncIter(src, guard) {
     if (src == null) return src;
@@ -386,7 +462,9 @@ const slotBootstrapJS = `(function() {
     restoreSlot: restoreSlot,
     recordResult: recordResult,
     recordError: recordError,
-    listHistory: listHistory
+    listHistory: listHistory,
+    safeGetOwnDesc: safeGetOwnDesc,
+    safeOwnNames: safeOwnNames
   };
 })()`
 
@@ -423,6 +501,10 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		copy(hints, opts.MisuseHints)
 	}
 
+	// Snapshot available modules off-loop once during NewRuntime initialization so
+	// help() and require.available() never block the single-threaded EventLoop on external I/O.
+	precomputedAvailable := snapshotAvailableModules(opts.Modules)
+
 	r := &Runtime{
 		onConsole:            opts.OnConsole,
 		onTimerError:         opts.OnTimerError,
@@ -434,7 +516,8 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		baseCtx:              baseCtx,
 		baseCancel:           baseCancel,
 		scopes:               make(map[int64]*evalScope),
-		hostDocs:             make(map[*goja.Object]hostDoc),
+		nativeHostDocs:       make(map[*goja.Object]hostDoc),
+		inputHostDocs:        make(map[*goja.Object]hostDoc),
 		modDocs:              make(map[*goja.Object]moduleDoc),
 		unavailableCaps:      unavailMap,
 		unavailableCapsList:  unavailList,
@@ -496,16 +579,6 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 			if pVal, ok := safeGetProp(ctorObj, "prototype"); ok && pVal != nil {
 				if pObj, ok := pVal.(*goja.Object); ok {
 					r.objectProto = pObj
-				}
-			}
-			if namesVal, ok := safeGetProp(ctorObj, "getOwnPropertyNames"); ok {
-				if fn, ok := goja.AssertFunction(namesVal); ok {
-					r.getOwnPropNamesFn = fn
-				}
-			}
-			if descVal, ok := safeGetProp(ctorObj, "getOwnPropertyDescriptor"); ok {
-				if fn, ok := goja.AssertFunction(descVal); ok {
-					r.getOwnPropDescFn = fn
 				}
 			}
 		}
@@ -570,7 +643,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 			}
 		}
 
-		r.modLoader = newModuleLoader(r, opts.Modules, opts.ModuleLimits)
+		r.modLoader = newModuleLoader(r, opts.Modules, opts.ModuleLimits, precomputedAvailable)
 		_ = vm.Set("require", r.modLoader.makeRequireFunc(vm, nil))
 
 		val, err := vm.RunString(slotBootstrapJS)
@@ -610,6 +683,16 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		if fnVal := obj.Get("listHistory"); fnVal != nil {
 			if fn, ok := goja.AssertFunction(fnVal); ok {
 				r.listHistoryFn = fn
+			}
+		}
+		if fnVal := obj.Get("safeGetOwnDesc"); fnVal != nil {
+			if fn, ok := goja.AssertFunction(fnVal); ok {
+				r.safeGetOwnDescFn = fn
+			}
+		}
+		if fnVal := obj.Get("safeOwnNames"); fnVal != nil {
+			if fn, ok := goja.AssertFunction(fnVal); ok {
+				r.safeOwnNamesFn = fn
 			}
 		}
 		r.installBuiltins(vm)
@@ -858,6 +941,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 
 		fnVal, err := vm.RunProgram(compiled.Program)
 		if err != nil {
+			r.recordGojaErrorOnLoop(vm, err)
 			sendOutcome(outcome{res: ExecResult{TurnSeq: seq}, err: attachSeq(r.mapRuntimeError(filename, err))})
 			return
 		}
@@ -958,6 +1042,10 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		})
 
 		if _, err := thenFn(pObj, onFulfilled, onRejected); err != nil {
+			if scope.exitRequested.Load() {
+				return
+			}
+			r.recordGojaErrorOnLoop(vm, err)
 			sendOutcome(outcome{res: ExecResult{TurnSeq: seq}, err: attachSeq(r.mapRuntimeError(filename, err))})
 		}
 	})
@@ -1000,7 +1088,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 					stuck = !r.clearInterruptSync(r.interruptGrace)
 				}
 			}
-			return ExecResult{TurnSeq: seq}, &EvalError{
+			ev := &EvalError{
 				Kind:     ErrKindInterrupted,
 				TurnSeq:  seq,
 				Message:  ctx.Err().Error(),
@@ -1009,6 +1097,10 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 				Stuck:    stuck,
 				Cause:    ctx.Err(),
 			}
+			if !stuck && !r.closed.Load() {
+				r.recordSyntheticError(ev)
+			}
+			return ExecResult{TurnSeq: seq}, ev
 		}
 		if tok := getInterruptTok(); tok != 0 && !r.closed.Load() {
 			r.loop.EndInterrupt(tok, r.interruptGrace)
@@ -1191,23 +1283,20 @@ func (r *Runtime) recordGojaErrorOnLoop(vm *goja.Runtime, err error) {
 	r.recordTurnErrorOnLoop(vm, vm.NewGoError(err))
 }
 
+// recordSyntheticError queues an asynchronous _error update onto the EventLoop
+// without blocking the caller. Because EventLoop executes jobs strictly FIFO, any
+// subsequent Submit is guaranteed to see the updated _error while syntax errors and
+// soft interrupts never block behind a slow background timer.
 func (r *Runtime) recordSyntheticError(err error) {
 	if err == nil || r.closed.Load() || r.loop.IsClosing() {
 		return
 	}
-	done := make(chan struct{})
-	ok := r.loop.RunOnLoop(func(vm *goja.Runtime) {
-		defer close(done)
+	r.loop.RunOnLoop(func(vm *goja.Runtime) {
+		if r.closed.Load() || r.loop.IsClosing() {
+			return
+		}
 		r.recordTurnErrorOnLoop(vm, vm.NewGoError(err))
 	})
-	if !ok {
-		return
-	}
-	select {
-	case <-done:
-	case <-r.loop.doneCh:
-	case <-r.baseCtx.Done():
-	}
 }
 
 func (r *Runtime) mapRuntimeError(defaultFile string, err error) *EvalError {

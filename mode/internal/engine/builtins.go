@@ -1,18 +1,21 @@
 package engine
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/dop251/goja"
+	"github.com/dop251/goja/ast"
+	"github.com/dop251/goja/parser"
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
@@ -27,8 +30,7 @@ const (
 	maxHelpDepth        = 3
 	maxHelpItems        = 64
 	maxDirItems         = 200
-	maxHostDocsCap      = 4096
-	maxRecordedHistSeqs = 64
+	maxInputHostDocsCap = 256
 )
 
 // UnavailableCapability describes a capability or module that is intentionally
@@ -41,7 +43,7 @@ type UnavailableCapability struct {
 // MisuseHint maps a commonly guessed module or member name to an actionable correction
 // shown when JS tries to require an unmounted alias or call a missing member.
 type MisuseHint struct {
-	Module  string // module name (e.g. "fs", "child_process")
+	Module  string // module name (e.g. "fs", "child_process"); empty matches any missing member
 	Member  string // optional missing member name (e.g. "readFileSync"); empty matches require(Module)
 	Message string // actionable correction (e.g. "fs.readFileSync is not available; use await fs.read(path)")
 }
@@ -84,6 +86,7 @@ type hostDoc struct {
 	Description string
 	Sync        bool
 	Builtin     bool
+	Native      bool
 }
 
 type moduleDoc struct {
@@ -127,18 +130,6 @@ var defaultMemberHints = map[string]MisuseHint{
 	"spawnSync":     {Module: "exec", Member: "spawnSync", Message: "spawnSync is not available; use await exec.run(cmd, args)"},
 }
 
-var jsReservedKeywords = map[string]struct{}{
-	"await": {}, "break": {}, "case": {}, "catch": {}, "class": {}, "const": {},
-	"continue": {}, "debugger": {}, "default": {}, "delete": {}, "do": {}, "else": {},
-	"enum": {}, "export": {}, "extends": {}, "false": {}, "finally": {}, "for": {},
-	"function": {}, "if": {}, "implements": {}, "import": {}, "in": {}, "instanceof": {},
-	"interface": {}, "let": {}, "new": {}, "null": {}, "package": {}, "private": {},
-	"protected": {}, "public": {}, "return": {}, "static": {}, "super": {}, "switch": {},
-	"this": {}, "throw": {}, "true": {}, "try": {}, "typeof": {}, "var": {},
-	"void": {}, "while": {}, "with": {}, "yield": {},
-	"__proto__": {},
-}
-
 func isJSProxy(obj *goja.Object) bool {
 	if obj == nil {
 		return false
@@ -150,13 +141,39 @@ func (r *Runtime) recordHostDoc(obj *goja.Object, doc hostDoc) {
 	if obj == nil {
 		return
 	}
-	if r.hostDocs == nil {
-		r.hostDocs = make(map[*goja.Object]hostDoc)
-	}
-	if !doc.Builtin && len(r.hostDocs) >= maxHostDocsCap {
+	if doc.Builtin || doc.Native {
+		if r.nativeHostDocs == nil {
+			r.nativeHostDocs = make(map[*goja.Object]hostDoc)
+		}
+		r.nativeHostDocs[obj] = doc
 		return
 	}
-	r.hostDocs[obj] = doc
+	if r.inputHostDocs == nil {
+		r.inputHostDocs = make(map[*goja.Object]hostDoc)
+	}
+	if _, exists := r.inputHostDocs[obj]; !exists {
+		if len(r.inputHostOrder) >= maxInputHostDocsCap {
+			oldest := r.inputHostOrder[0]
+			r.inputHostOrder[0] = nil
+			r.inputHostOrder = r.inputHostOrder[1:]
+			delete(r.inputHostDocs, oldest)
+		}
+		r.inputHostOrder = append(r.inputHostOrder, obj)
+	}
+	r.inputHostDocs[obj] = doc
+}
+
+func (r *Runtime) lookupHostDoc(obj *goja.Object) (hostDoc, bool) {
+	if obj == nil {
+		return hostDoc{}, false
+	}
+	if doc, ok := r.nativeHostDocs[obj]; ok {
+		return doc, true
+	}
+	if doc, ok := r.inputHostDocs[obj]; ok {
+		return doc, true
+	}
+	return hostDoc{}, false
 }
 
 func (r *Runtime) recordModuleDoc(obj *goja.Object, doc moduleDoc) {
@@ -298,36 +315,39 @@ func (r *Runtime) installBuiltins(vm *goja.Runtime) {
 	_ = vm.Set("exit", exitVal)
 }
 
-// --- Trap-free, getter-free property inspection helpers ---
+// --- Trap-free, getter-free, prototype-pollution-proof property inspection helpers ---
 
-func (r *Runtime) safeOwnPropNames(obj *goja.Object) ([]string, bool) {
-	if obj == nil || isJSProxy(obj) || r.getOwnPropNamesFn == nil || r.objectCtor == nil {
-		return nil, false
+func (r *Runtime) safeOwnPropNames(vm *goja.Runtime, obj *goja.Object, limit int) ([]string, int, bool) {
+	if obj == nil || isJSProxy(obj) || r.safeOwnNamesFn == nil {
+		return nil, 0, false
 	}
-	res, err := safeCallCallable(r.getOwnPropNamesFn, r.objectCtor, obj)
+	res, err := safeCallCallable(r.safeOwnNamesFn, goja.Undefined(), obj, vm.ToValue(limit))
 	if err != nil || res == nil || goja.IsUndefined(res) || goja.IsNull(res) {
-		return nil, false
+		return nil, 0, false
 	}
-	arrObj, ok := res.(*goja.Object)
+	outObj, ok := res.(*goja.Object)
 	if !ok {
-		return nil, false
+		return nil, 0, false
 	}
-	lenVal := arrObj.Get("length")
-	if lenVal == nil {
-		return nil, false
+	// outObj has a null prototype (Object.create(null)), so Get() never touches Object.prototype.
+	totalVal := outObj.Get("total")
+	lenVal := outObj.Get("len")
+	if totalVal == nil || lenVal == nil {
+		return nil, 0, false
 	}
+	total := int(totalVal.ToInteger())
 	n := int(lenVal.ToInteger())
 	if n < 0 {
 		n = 0
 	}
 	out := make([]string, 0, min(n, maxDirItems+1))
 	for i := range n {
-		v := arrObj.Get(strconv.Itoa(i))
+		v := outObj.Get(strconv.Itoa(i))
 		if v != nil && goja.IsString(v) {
 			out = append(out, v.String())
 		}
 	}
-	return out, true
+	return out, total, true
 }
 
 type ownPropInfo struct {
@@ -336,29 +356,45 @@ type ownPropInfo struct {
 	isAccessor    bool
 	accessorLabel string
 	value         goja.Value
+	readErr       error
 }
 
 func (r *Runtime) safeOwnPropDesc(vm *goja.Runtime, obj *goja.Object, key string) ownPropInfo {
-	if obj == nil || isJSProxy(obj) || r.getOwnPropDescFn == nil || r.objectCtor == nil {
-		return ownPropInfo{}
+	if obj == nil || isJSProxy(obj) || r.safeGetOwnDescFn == nil {
+		return ownPropInfo{readErr: errors.New("descriptor inspection unavailable")}
 	}
-	res, err := safeCallCallable(r.getOwnPropDescFn, r.objectCtor, obj, vm.ToValue(key))
-	if err != nil || res == nil || goja.IsUndefined(res) || goja.IsNull(res) {
-		return ownPropInfo{}
+	res, err := safeCallCallable(r.safeGetOwnDescFn, goja.Undefined(), obj, vm.ToValue(key))
+	if err != nil {
+		return ownPropInfo{readErr: err}
 	}
+	if res == nil || goja.IsUndefined(res) || goja.IsNull(res) {
+		return ownPropInfo{exists: false}
+	}
+	// res has a null prototype (Object.create(null)), so Get() NEVER walks Object.prototype.
 	descObj, ok := res.(*goja.Object)
 	if !ok {
-		return ownPropInfo{}
+		return ownPropInfo{readErr: errors.New("unexpected descriptor object")}
+	}
+	if unred := descObj.Get("unreadable"); unred != nil && unred.ToBoolean() {
+		return ownPropInfo{readErr: errors.New("property descriptor obscured")}
 	}
 	enumerable := false
 	if enumVal := descObj.Get("enumerable"); enumVal != nil {
 		enumerable = enumVal.ToBoolean()
 	}
-	getVal := descObj.Get("get")
-	setVal := descObj.Get("set")
-	hasGet := getVal != nil && !goja.IsUndefined(getVal)
-	hasSet := setVal != nil && !goja.IsUndefined(setVal)
-	if hasGet || hasSet {
+	isAccessor := false
+	if accVal := descObj.Get("isAccessor"); accVal != nil {
+		isAccessor = accVal.ToBoolean()
+	}
+	if isAccessor {
+		hasGet := false
+		hasSet := false
+		if gv := descObj.Get("hasGet"); gv != nil {
+			hasGet = gv.ToBoolean()
+		}
+		if sv := descObj.Get("hasSet"); sv != nil {
+			hasSet = sv.ToBoolean()
+		}
 		label := "[Getter]"
 		if hasGet && hasSet {
 			label = "[Getter/Setter]"
@@ -381,7 +417,7 @@ func (r *Runtime) safeOwnPropDesc(vm *goja.Runtime, obj *goja.Object, key string
 
 func (r *Runtime) safeFuncName(vm *goja.Runtime, obj *goja.Object) string {
 	info := r.safeOwnPropDesc(vm, obj, "name")
-	if info.exists && !info.isAccessor && info.value != nil && goja.IsString(info.value) {
+	if info.readErr == nil && info.exists && !info.isAccessor && info.value != nil && goja.IsString(info.value) {
 		return info.value.String()
 	}
 	return ""
@@ -389,7 +425,7 @@ func (r *Runtime) safeFuncName(vm *goja.Runtime, obj *goja.Object) string {
 
 func (r *Runtime) safeArrayLength(vm *goja.Runtime, obj *goja.Object) (int64, bool) {
 	info := r.safeOwnPropDesc(vm, obj, "length")
-	if !info.exists || info.isAccessor || info.value == nil || !goja.IsNumber(info.value) {
+	if info.readErr != nil || !info.exists || info.isAccessor || info.value == nil || !goja.IsNumber(info.value) {
 		return 0, false
 	}
 	n := info.value.ToInteger()
@@ -427,6 +463,7 @@ func (r *Runtime) listSlotsOnLoop(vm *goja.Runtime) []slotEntry {
 		if !ok {
 			continue
 		}
+		// itemObj has null prototype (Object.create(null)).
 		nameVal := itemObj.Get("name")
 		if nameVal == nil || !goja.IsString(nameVal) {
 			continue
@@ -507,14 +544,13 @@ func (r *Runtime) dirValue(vm *goja.Runtime, v goja.Value) []string {
 	if isJSProxy(obj) {
 		return []string{"[Proxy]"}
 	}
-	names, ok := r.safeOwnPropNames(obj)
+	names, total, ok := r.safeOwnPropNames(vm, obj, maxDirItems)
 	if !ok {
 		return nil
 	}
 	slices.Sort(names)
-	if len(names) > maxDirItems {
-		extra := len(names) - maxDirItems
-		names = append(names[:maxDirItems], fmt.Sprintf("... (%d more)", extra))
+	if total > len(names) {
+		names = append(names, fmt.Sprintf("... (%d more)", total-len(names)))
 	}
 	return names
 }
@@ -544,7 +580,6 @@ func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 			if info.Description != "" {
 				line += ": " + info.Description
 			}
-			// Show exported member names for native modules so models immediately discover APIs.
 			if info.Kind == "native" && r.modLoader.reg != nil {
 				if nm, ok := r.modLoader.reg.LookupNative(info.Name); ok && nm != nil && len(nm.Exports) > 0 {
 					keys := make([]string, 0, len(nm.Exports))
@@ -641,7 +676,7 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 	if isJSProxy(obj) {
 		return "[Proxy (opaque; traps not invoked)]"
 	}
-	if doc, ok := r.hostDocs[obj]; ok {
+	if doc, ok := r.lookupHostDoc(obj); ok {
 		return formatHostDoc(doc)
 	}
 	if mdoc, ok := r.modDocs[obj]; ok {
@@ -717,12 +752,14 @@ func (r *Runtime) formatLoadedModuleHelp(vm *goja.Runtime, obj *goja.Object, mdo
 		b.WriteString(": " + mdoc.Description)
 	}
 	b.WriteString("\n")
-	names, _ := r.safeOwnPropNames(obj)
+	names, total, _ := r.safeOwnPropNames(vm, obj, maxHelpItems)
 	slices.Sort(names)
-	limit := min(len(names), maxHelpItems)
-	for i := range limit {
-		k := names[i]
+	for _, k := range names {
 		info := r.safeOwnPropDesc(vm, obj, k)
+		if info.readErr != nil {
+			b.WriteString(fmt.Sprintf("  - %s: [Unreadable]\n", k))
+			continue
+		}
 		if !info.exists {
 			continue
 		}
@@ -731,7 +768,7 @@ func (r *Runtime) formatLoadedModuleHelp(vm *goja.Runtime, obj *goja.Object, mdo
 			continue
 		}
 		if childObj, ok := info.value.(*goja.Object); ok {
-			if doc, hasDoc := r.hostDocs[childObj]; hasDoc {
+			if doc, hasDoc := r.lookupHostDoc(childObj); hasDoc {
 				mode := "async"
 				if doc.Sync {
 					mode = "sync"
@@ -746,8 +783,8 @@ func (r *Runtime) formatLoadedModuleHelp(vm *goja.Runtime, obj *goja.Object, mdo
 		}
 		b.WriteString(fmt.Sprintf("  - %s: %s\n", k, r.safeTypeSummary(vm, info.value)))
 	}
-	if len(names) > limit {
-		b.WriteString(fmt.Sprintf("  ... (%d more exports)\n", len(names)-limit))
+	if total > len(names) {
+		b.WriteString(fmt.Sprintf("  ... (%d more exports)\n", total-len(names)))
 	}
 	out, _ := truncateUTF8(strings.TrimRight(b.String(), "\n"), maxHelpBytes)
 	return out
@@ -778,7 +815,7 @@ func (r *Runtime) writeSafeInspect(vm *goja.Runtime, b *strings.Builder, v goja.
 			b.WriteString("[Proxy]")
 			return
 		}
-		if doc, hasDoc := r.hostDocs[obj]; hasDoc {
+		if doc, hasDoc := r.lookupHostDoc(obj); hasDoc {
 			b.WriteString(formatHostDoc(doc))
 			return
 		}
@@ -828,6 +865,10 @@ func (r *Runtime) writeSafeInspect(vm *goja.Runtime, b *strings.Builder, v goja.
 					b.WriteString(", ")
 				}
 				info := r.safeOwnPropDesc(vm, obj, strconv.Itoa(i))
+				if info.readErr != nil {
+					b.WriteString("[Unreadable]")
+					continue
+				}
 				if !info.exists {
 					b.WriteString("<empty>")
 					continue
@@ -845,12 +886,12 @@ func (r *Runtime) writeSafeInspect(vm *goja.Runtime, b *strings.Builder, v goja.
 			return
 		}
 
-		names, ok := r.safeOwnPropNames(obj)
+		names, total, ok := r.safeOwnPropNames(vm, obj, maxHelpItems)
 		if !ok {
 			b.WriteString("[" + cls + "]")
 			return
 		}
-		if len(names) == 0 {
+		if total == 0 {
 			if cls != "Object" {
 				b.WriteString(cls + " {}")
 			} else {
@@ -862,17 +903,19 @@ func (r *Runtime) writeSafeInspect(vm *goja.Runtime, b *strings.Builder, v goja.
 			b.WriteString(cls + " ")
 		}
 		b.WriteString("{ ")
-		limit := min(len(names), maxHelpItems)
-		for i := range limit {
+		for i, k := range names {
 			if b.Len() >= maxHelpBytes {
 				break
 			}
 			if i > 0 {
 				b.WriteString(", ")
 			}
-			k := names[i]
 			b.WriteString(k + ": ")
 			info := r.safeOwnPropDesc(vm, obj, k)
+			if info.readErr != nil {
+				b.WriteString("[Unreadable]")
+				continue
+			}
 			if !info.exists {
 				b.WriteString("undefined")
 				continue
@@ -883,8 +926,8 @@ func (r *Runtime) writeSafeInspect(vm *goja.Runtime, b *strings.Builder, v goja.
 			}
 			r.writeSafeInspect(vm, b, info.value, depth+1, visiting)
 		}
-		if len(names) > limit {
-			b.WriteString(fmt.Sprintf(", ... %d more keys", len(names)-limit))
+		if total > len(names) {
+			b.WriteString(fmt.Sprintf(", ... %d more keys", total-len(names)))
 		}
 		b.WriteString(" }")
 		return
@@ -930,7 +973,7 @@ func (r *Runtime) safeTypeSummary(vm *goja.Runtime, v goja.Value) string {
 			return "proxy"
 		}
 		if _, isFn := goja.AssertFunction(obj); isFn {
-			if doc, hasDoc := r.hostDocs[obj]; hasDoc && !doc.Builtin {
+			if doc, hasDoc := r.lookupHostDoc(obj); hasDoc && !doc.Builtin {
 				return "host_function"
 			}
 			return "function"
@@ -946,8 +989,9 @@ func (r *Runtime) safeTypeSummary(vm *goja.Runtime, v goja.Value) string {
 			}
 			return "array"
 		case "Object":
-			if names, ok := r.safeOwnPropNames(obj); ok {
-				return fmt.Sprintf("object(%d keys)", len(names))
+			// Pass limit=1 so we read total count without copying keys into Go.
+			if _, total, ok := r.safeOwnPropNames(vm, obj, 1); ok {
+				return fmt.Sprintf("object(%d keys)", total)
 			}
 			return "object"
 		default:
@@ -979,18 +1023,7 @@ func (r *Runtime) requireHint(spec string) string {
 	}
 
 	hasAvail := func(name string) bool {
-		if r.modLoader == nil || r.modLoader.reg == nil {
-			return false
-		}
-		if _, ok := r.modLoader.reg.LookupNative(name); ok {
-			return true
-		}
-		for _, info := range r.modLoader.listAvailableInfos() {
-			if info.Name == name {
-				return true
-			}
-		}
-		return false
+		return r.modLoader != nil && r.modLoader.hasModule(name)
 	}
 
 	switch spec {
@@ -1036,52 +1069,64 @@ func (r *Runtime) enrichRuntimeError(ev *EvalError) {
 	if ev == nil || ev.Kind != ErrKindRuntime || ev.Message == "" || strings.Contains(ev.Message, "(hint:") {
 		return
 	}
+	if !strings.HasPrefix(ev.Message, "TypeError:") {
+		return
+	}
 	member := extractMissingMember(ev.Message)
 	if member == "" {
 		return
 	}
 
-	// 1. Host-registered custom hints take precedence.
+	moduleActive := func(mod string) bool {
+		if mod == "" {
+			return true
+		}
+		return r.modLoader != nil && r.modLoader.hasModule(mod)
+	}
+
+	// 1. Host-registered custom hints take precedence (scoped to active/registered module when specified).
 	for _, h := range r.misuseHints {
-		if h.Member == member && h.Message != "" {
+		if h.Member == member && h.Message != "" && moduleActive(h.Module) {
 			ev.Message = fmt.Sprintf("%s (hint: %s)", ev.Message, h.Message)
 			return
 		}
 	}
 
-	// 2. Built-in common Node.js member misuse hints.
+	// 2. Built-in common Node.js member misuse hints (only when the target module is registered/available).
 	if h, ok := defaultMemberHints[member]; ok {
-		ev.Message = fmt.Sprintf("%s (hint: %s)", ev.Message, h.Message)
+		if moduleActive(h.Module) {
+			ev.Message = fmt.Sprintf("%s (hint: %s)", ev.Message, h.Message)
+		} else if reason, unavail := r.unavailableCaps[h.Module]; unavail {
+			ev.Message = fmt.Sprintf("%s (hint: %q is unavailable: %s)", ev.Message, h.Module, reason)
+		}
 	}
 }
 
 func extractMissingMember(msg string) string {
-	// Goja emits: "TypeError: Object has no member 'readFileSync'"
-	const marker1 = "Object has no member '"
-	if idx := strings.Index(msg, marker1); idx >= 0 {
-		rest := msg[idx+len(marker1):]
+	// Goja emits exact TypeError formats:
+	//   "TypeError: Object has no member 'readFileSync'"
+	//   "TypeError: Property 'readFileSync' of object ... is not a function"
+	//   "TypeError: fs.readFileSync is not a function"
+	const prefix1 = "TypeError: Object has no member '"
+	if strings.HasPrefix(msg, prefix1) && strings.HasSuffix(msg, "'") {
+		cand := msg[len(prefix1) : len(msg)-1]
+		if !strings.ContainsAny(cand, "' \t\n\r") && cand != "" {
+			return cand
+		}
+	}
+	const prefix2 = "TypeError: Property '"
+	if strings.HasPrefix(msg, prefix2) && strings.HasSuffix(msg, " is not a function") {
+		rest := msg[len(prefix2):]
 		if end := strings.IndexByte(rest, '\''); end > 0 {
 			return rest[:end]
 		}
 	}
-	// Also match: "Property 'readFileSync' of object ... is not a function"
-	const marker2 = "Property '"
-	if idx := strings.Index(msg, marker2); idx >= 0 {
-		rest := msg[idx+len(marker2):]
-		if end := strings.IndexByte(rest, '\''); end > 0 {
-			return rest[:end]
-		}
-	}
-	// Also match: "<expr>.<member> is not a function"
-	const marker3 = " is not a function"
-	if idx := strings.Index(msg, marker3); idx > 0 {
-		prefix := strings.TrimSpace(msg[:idx])
-		if colon := strings.LastIndex(prefix, ":"); colon >= 0 {
-			prefix = strings.TrimSpace(prefix[colon+1:])
-		}
-		if dot := strings.LastIndex(prefix, "."); dot >= 0 && dot+1 < len(prefix) {
-			cand := strings.Trim(prefix[dot+1:], "'\"")
-			if isValidJSIdentifier(cand) {
+	const suffix3 = " is not a function"
+	if strings.HasPrefix(msg, "TypeError: ") && strings.HasSuffix(msg, suffix3) {
+		expr := strings.TrimSpace(msg[len("TypeError: ") : len(msg)-len(suffix3)])
+		if dot := strings.LastIndex(expr, "."); dot >= 0 && dot+1 < len(expr) {
+			cand := expr[dot+1:]
+			if !strings.ContainsAny(cand, " \t\n\r'\"") && isValidJSIdentifier(cand) {
 				return cand
 			}
 		}
@@ -1095,7 +1140,7 @@ func extractMissingMember(msg string) string {
 // strictly read-only without executing JS getters or Proxy traps, enforcing per-binding
 // and total JSON snapshot byte caps.
 func (r *Runtime) InspectBindings(opts SnapshotOptions) ([]BindingSnapshot, error) {
-	if r.closed.Load() {
+	if r.closed.Load() || r.loop.IsClosing() {
 		return nil, ErrRuntimeClosed
 	}
 	norm := opts.normalize()
@@ -1106,7 +1151,24 @@ func (r *Runtime) InspectBindings(opts SnapshotOptions) ([]BindingSnapshot, erro
 	}
 	done := make(chan snapRes, 1)
 	ok := r.loop.RunOnLoop(func(vm *goja.Runtime) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				if r.closed.Load() || r.loop.IsClosing() {
+					done <- snapRes{err: ErrRuntimeClosed}
+					return
+				}
+				done <- snapRes{err: fmt.Errorf("inspect bindings failed: %v", rec)}
+			}
+		}()
+		if r.closed.Load() || r.loop.IsClosing() {
+			done <- snapRes{err: ErrRuntimeClosed}
+			return
+		}
 		items := r.inspectBindingsOnLoop(vm, norm)
+		if r.closed.Load() || r.loop.IsClosing() {
+			done <- snapRes{err: ErrRuntimeClosed}
+			return
+		}
 		done <- snapRes{items: items}
 	})
 	if !ok {
@@ -1114,6 +1176,9 @@ func (r *Runtime) InspectBindings(opts SnapshotOptions) ([]BindingSnapshot, erro
 	}
 	select {
 	case res := <-done:
+		if r.closed.Load() || r.loop.IsClosing() {
+			return nil, ErrRuntimeClosed
+		}
 		return res.items, res.err
 	case <-r.baseCtx.Done():
 		return nil, ErrRuntimeClosed
@@ -1130,6 +1195,9 @@ func (r *Runtime) inspectBindingsOnLoop(vm *goja.Runtime, opts SnapshotOptions) 
 	out := make([]BindingSnapshot, 0, len(slots))
 	totalUsed := 0
 	for _, s := range slots {
+		if r.closed.Load() || r.loop.IsClosing() {
+			return nil
+		}
 		snap := r.snapshotSlotOnLoop(vm, s, opts, &totalUsed)
 		out = append(out, snap)
 	}
@@ -1151,12 +1219,12 @@ func (r *Runtime) snapshotSlotOnLoop(vm *goja.Runtime, s slotEntry, opts Snapsho
 	}
 
 	st := &snapshotConvertState{
-		rt:        r,
-		vm:        vm,
-		maxBytes:  min(varBudget, remaining),
-		varCap:    varBudget,
-		totalCap:  remaining,
-		visiting:  make(map[*goja.Object]struct{}),
+		rt:       r,
+		vm:       vm,
+		maxBytes: min(varBudget, remaining),
+		varCap:   varBudget,
+		totalCap: remaining,
+		visiting: make(map[*goja.Object]struct{}),
 	}
 	goVal, reason := st.convert(s.value, 0)
 	if reason != "" {
@@ -1272,7 +1340,7 @@ func (s *snapshotConvertState) convertObject(obj *goja.Object, depth int) (any, 
 		return nil, "proxy"
 	}
 	if _, isFn := goja.AssertFunction(obj); isFn {
-		if doc, ok := s.rt.hostDocs[obj]; ok && !doc.Builtin {
+		if doc, ok := s.rt.lookupHostDoc(obj); ok && !doc.Builtin {
 			return nil, "host_handle"
 		}
 		return nil, "function"
@@ -1307,7 +1375,7 @@ func (s *snapshotConvertState) convertObject(obj *goja.Object, depth int) (any, 
 		defer delete(s.visiting, obj)
 
 		n := int(rawLen)
-		arr := make([]any, 0, min(n, 256))
+		arr := make([]any, 0, min(n, 64))
 		for i := range n {
 			if i > 0 {
 				if r := s.addBytes(1); r != "" {
@@ -1315,8 +1383,10 @@ func (s *snapshotConvertState) convertObject(obj *goja.Object, depth int) (any, 
 				}
 			}
 			info := s.rt.safeOwnPropDesc(s.vm, obj, strconv.Itoa(i))
+			if info.readErr != nil {
+				return nil, "inspect_error"
+			}
 			if !info.exists {
-				// Sparse array hole serializes as null in JSON.
 				if r := s.addBytes(4); r != "" {
 					return nil, r
 				}
@@ -1348,14 +1418,61 @@ func (s *snapshotConvertState) convertObject(obj *goja.Object, depth int) (any, 
 		s.visiting[obj] = struct{}{}
 		defer delete(s.visiting, obj)
 
-		names, ok := s.rt.safeOwnPropNames(obj)
-		if !ok {
-			return nil, "non_json_object"
+		// Each serialized key-value pair takes at least 4 bytes (`"":0`); bound key enumeration
+		// by remaining budget to avoid copying millions of keys for oversized objects.
+		remainingBudget := s.maxBytes - s.usedBytes
+		maxKeys := remainingBudget/4 + 2
+		if maxKeys < 2 {
+			maxKeys = 2
 		}
-		out := make(map[string]any, len(names))
+		names, total, ok := s.rt.safeOwnPropNames(s.vm, obj, maxKeys)
+		if !ok {
+			return nil, "inspect_error"
+		}
+		// Note: non-enumerable properties are skipped, so only reject early if total vastly
+		// exceeds budget; otherwise iterate bounded names and reject if enumerable count overflows.
+		if total > len(names) {
+			// Check if even after skipping non-enumerable keys we still overflowed.
+			out := make(map[string]any, min(len(names), 64))
+			written := 0
+			for _, k := range names {
+				info := s.rt.safeOwnPropDesc(s.vm, obj, k)
+				if info.readErr != nil {
+					return nil, "inspect_error"
+				}
+				if !info.exists || !info.enumerable {
+					continue
+				}
+				if info.isAccessor {
+					return nil, "accessor_property"
+				}
+				sep := 1
+				if written > 0 {
+					sep++
+				}
+				if r := s.addBytes(len(k) + 2 + sep); r != "" {
+					return nil, r
+				}
+				val, reason := s.convert(info.value, depth+1)
+				if reason != "" {
+					return nil, reason
+				}
+				out[k] = val
+				written++
+			}
+			if s.usedBytes+4 > s.varCap {
+				return nil, "var_size_exceeded"
+			}
+			return nil, "total_size_exceeded"
+		}
+
+		out := make(map[string]any, min(len(names), 64))
 		written := 0
 		for _, k := range names {
 			info := s.rt.safeOwnPropDesc(s.vm, obj, k)
+			if info.readErr != nil {
+				return nil, "inspect_error"
+			}
 			if !info.exists || !info.enumerable {
 				continue
 			}
@@ -1386,7 +1503,7 @@ func (s *snapshotConvertState) convertObject(obj *goja.Object, depth int) (any, 
 // RestoreBinding restores a JSON-serialized top-level binding directly into the
 // runtime's slots table, respecting isConst.
 func (r *Runtime) RestoreBinding(name string, rawJSON []byte, isConst bool) error {
-	if r.closed.Load() {
+	if r.closed.Load() || r.loop.IsClosing() {
 		return ErrRuntimeClosed
 	}
 	if !isValidJSIdentifier(name) {
@@ -1395,34 +1512,36 @@ func (r *Runtime) RestoreBinding(name string, rawJSON []byte, isConst bool) erro
 			Message:  fmt.Sprintf("invalid binding name %q", name),
 		}
 	}
-	if len(rawJSON) == 0 || !json.Valid(rawJSON) {
-		return &InputError{
-			Category: ErrInvalidInput,
-			Message:  fmt.Sprintf("binding %q has invalid JSON payload", name),
-		}
-	}
-	// Validate depth and size limits before crossing into VM.
-	var decoded any
-	if err := json.Unmarshal(rawJSON, &decoded); err != nil {
-		return &InputError{
-			Category: ErrInvalidInput,
-			Cause:    err,
-			Message:  fmt.Sprintf("binding %q JSON decode failed: %v", name, err),
-		}
-	}
-	if _, err := prepareGoValue(decoded, r.inputLimits, false, "restore "+name); err != nil {
+	if err := validateJSONPayload(name, rawJSON, r.inputLimits); err != nil {
 		return err
 	}
 
 	rawCopy := string(rawJSON)
 	done := make(chan error, 1)
 	ok := r.loop.RunOnLoop(func(vm *goja.Runtime) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				if r.closed.Load() || r.loop.IsClosing() {
+					done <- ErrRuntimeClosed
+					return
+				}
+				done <- fmt.Errorf("restore binding %q failed: %v", name, rec)
+			}
+		}()
+		if r.closed.Load() || r.loop.IsClosing() {
+			done <- ErrRuntimeClosed
+			return
+		}
 		if r.jsonParseFn == nil || r.restoreSlotFn == nil {
 			done <- errors.New("runtime slot restore helpers unavailable")
 			return
 		}
 		parsed, err := safeCallCallable(r.jsonParseFn, goja.Undefined(), vm.ToValue(rawCopy))
 		if err != nil {
+			if r.closed.Load() || r.loop.IsClosing() {
+				done <- ErrRuntimeClosed
+				return
+			}
 			done <- &InputError{
 				Category: ErrInvalidInput,
 				Cause:    err,
@@ -1431,7 +1550,15 @@ func (r *Runtime) RestoreBinding(name string, rawJSON []byte, isConst bool) erro
 			return
 		}
 		if _, err := safeCallCallable(r.restoreSlotFn, goja.Undefined(), vm.ToValue(name), parsed, vm.ToValue(isConst)); err != nil {
-			done <- err
+			if r.closed.Load() || r.loop.IsClosing() {
+				done <- ErrRuntimeClosed
+				return
+			}
+			done <- &InputError{
+				Category: ErrInvalidInput,
+				Cause:    err,
+				Message:  fmt.Sprintf("binding %q restore failed: %v", name, err),
+			}
 			return
 		}
 		done <- nil
@@ -1441,6 +1568,9 @@ func (r *Runtime) RestoreBinding(name string, rawJSON []byte, isConst bool) erro
 	}
 	select {
 	case err := <-done:
+		if r.closed.Load() || r.loop.IsClosing() {
+			return ErrRuntimeClosed
+		}
 		return err
 	case <-r.baseCtx.Done():
 		return ErrRuntimeClosed
@@ -1449,23 +1579,88 @@ func (r *Runtime) RestoreBinding(name string, rawJSON []byte, isConst bool) erro
 	}
 }
 
-func isValidJSIdentifier(name string) bool {
-	if name == "" {
-		return false
+// validateJSONPayload validates rawJSON syntax, nesting depth, byte size, and finite
+// IEEE-754 numbers (matching JS Number / InspectBindings round-trip semantics without
+// float64 pre-rounding issues).
+func validateJSONPayload(name string, rawJSON []byte, limits InputLimits) error {
+	if len(rawJSON) == 0 {
+		return &InputError{
+			Category: ErrInvalidInput,
+			Message:  fmt.Sprintf("binding %q has empty JSON payload", name),
+		}
 	}
-	if _, reserved := jsReservedKeywords[name]; reserved {
-		return false
+	if limits.MaxBytes > 0 && len(rawJSON) > limits.MaxBytes {
+		return &InputError{
+			Category: ErrInputSizeExceeded,
+			Message:  fmt.Sprintf("binding %q JSON payload size %d exceeds limit %d", name, len(rawJSON), limits.MaxBytes),
+		}
 	}
-	for i, ch := range name {
-		if i == 0 {
-			if ch != '_' && ch != '$' && !unicode.IsLetter(ch) {
-				return false
+	if !json.Valid(rawJSON) {
+		return &InputError{
+			Category: ErrInvalidInput,
+			Message:  fmt.Sprintf("binding %q has invalid JSON payload", name),
+		}
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(rawJSON))
+	dec.UseNumber()
+	depth := 0
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return &InputError{
+				Category: ErrInvalidInput,
+				Cause:    err,
+				Message:  fmt.Sprintf("binding %q JSON decode failed: %v", name, err),
 			}
-		} else {
-			if ch != '_' && ch != '$' && !unicode.IsLetter(ch) && !unicode.IsDigit(ch) {
-				return false
+		}
+		switch t := tok.(type) {
+		case json.Delim:
+			if t == '{' || t == '[' {
+				depth++
+				if limits.MaxDepth > 0 && depth > limits.MaxDepth {
+					return &InputError{
+						Category: ErrInputDepthExceeded,
+						Message:  fmt.Sprintf("binding %q JSON nesting depth exceeds limit %d", name, limits.MaxDepth),
+					}
+				}
+			} else if t == '}' || t == ']' {
+				depth--
+			}
+		case json.Number:
+			f, err := strconv.ParseFloat(t.String(), 64)
+			if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+				return &InputError{
+					Category: ErrInvalidInput,
+					Message:  fmt.Sprintf("binding %q contains non-finite JSON number %q", name, t.String()),
+				}
 			}
 		}
 	}
-	return true
+	return nil
+}
+
+// isValidJSIdentifier validates name using goja's own ECMAScript parser so every
+// legal JS identifier (including Unicode ID_Start/ID_Continue, ZWNJ/ZWJ) round-trips
+// while rejecting reserved words, syntax tokens, and "__proto__".
+func isValidJSIdentifier(name string) bool {
+	if name == "" || name == "__proto__" || strings.ContainsAny(name, " \t\r\n;=") {
+		return false
+	}
+	prg, err := parser.ParseFile(nil, "", "let "+name+"=0;", 0, parser.WithDisableSourceMaps)
+	if err != nil || prg == nil || len(prg.Body) != 1 {
+		return false
+	}
+	decl, ok := prg.Body[0].(*ast.LexicalDeclaration)
+	if !ok || len(decl.List) != 1 {
+		return false
+	}
+	ident, ok := decl.List[0].Target.(*ast.Identifier)
+	if !ok {
+		return false
+	}
+	return ident.Name.String() == name
 }

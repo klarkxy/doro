@@ -35,25 +35,50 @@ type resolveKey struct {
 // moduleLoader implements a per-Runtime (per-Session) controlled CommonJS loader
 // and cache. It is accessed exclusively on the Runtime's single event loop goroutine.
 type moduleLoader struct {
-	rt          *Runtime
-	reg         modules.Registry
-	limits      modules.Limits
-	cache       map[string]*cjsModule
-	resolvedIDs map[resolveKey]string
-	loading     []string
-	cycles      [][]string
-	loadedCount int
-	totalBytes  int
+	rt              *Runtime
+	reg             modules.Registry
+	limits          modules.Limits
+	cachedAvailable []modules.ModuleInfo
+	cache           map[string]*cjsModule
+	resolvedIDs     map[resolveKey]string
+	loading         []string
+	cycles          [][]string
+	loadedCount     int
+	totalBytes      int
 }
 
-func newModuleLoader(rt *Runtime, reg modules.Registry, limits modules.Limits) *moduleLoader {
+func newModuleLoader(rt *Runtime, reg modules.Registry, limits modules.Limits, precomputedAvailable []modules.ModuleInfo) *moduleLoader {
 	return &moduleLoader{
-		rt:          rt,
-		reg:         reg,
-		limits:      limits.Normalize(),
-		cache:       make(map[string]*cjsModule),
-		resolvedIDs: make(map[resolveKey]string),
+		rt:              rt,
+		reg:             reg,
+		limits:          limits.Normalize(),
+		cachedAvailable: precomputedAvailable,
+		cache:           make(map[string]*cjsModule),
+		resolvedIDs:     make(map[resolveKey]string),
 	}
+}
+
+func snapshotAvailableModules(reg modules.Registry) []modules.ModuleInfo {
+	if reg == nil {
+		return nil
+	}
+	if al, ok := reg.(modules.AvailableLister); ok {
+		return al.ListAvailable()
+	}
+	native := reg.ListNative()
+	out := make([]modules.ModuleInfo, 0, len(native))
+	for _, name := range native {
+		desc := ""
+		if nm, ok := reg.LookupNative(name); ok && nm != nil {
+			desc = nm.Description
+		}
+		out = append(out, modules.ModuleInfo{
+			Name:        name,
+			Kind:        "native",
+			Description: desc,
+		})
+	}
+	return out
 }
 
 func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja.Value {
@@ -126,26 +151,35 @@ func (m *moduleLoader) listLoaded() []string {
 }
 
 func (m *moduleLoader) listAvailableInfos() []modules.ModuleInfo {
-	if m.reg == nil {
-		return nil
+	if len(m.cachedAvailable) > 0 {
+		out := make([]modules.ModuleInfo, len(m.cachedAvailable))
+		copy(out, m.cachedAvailable)
+		return out
 	}
-	if al, ok := m.reg.(modules.AvailableLister); ok {
-		return al.ListAvailable()
+	return snapshotAvailableModules(m.reg)
+}
+
+func (m *moduleLoader) hasModule(name string) bool {
+	if name == "" {
+		return false
 	}
-	native := m.reg.ListNative()
-	out := make([]modules.ModuleInfo, 0, len(native))
-	for _, name := range native {
-		desc := ""
-		if nm, ok := m.reg.LookupNative(name); ok && nm != nil {
-			desc = nm.Description
+	if entry, ok := m.cache["native:"+name]; ok && entry != nil && entry.loaded {
+		return true
+	}
+	if entry, ok := m.cache[name]; ok && entry != nil && entry.loaded {
+		return true
+	}
+	for _, info := range m.cachedAvailable {
+		if info.Name == name {
+			return true
 		}
-		out = append(out, modules.ModuleInfo{
-			Name:        name,
-			Kind:        "native",
-			Description: desc,
-		})
 	}
-	return out
+	if m.reg != nil {
+		if _, ok := m.reg.LookupNative(name); ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *moduleLoader) requireFrom(vm *goja.Runtime, parent *cjsModule, spec string) goja.Value {
@@ -445,19 +479,128 @@ func compileCJSModule(filename, source string) (*goja.Program, int, error) {
 	return compiled, lineCount, nil
 }
 
+// looksLikeESM performs a lightweight lexical scan skipping comments and string/template
+// literals to detect ECMAScript import/export statements or import.meta / dynamic import().
 func looksLikeESM(source string) bool {
-	for _, rawLine := range strings.Split(source, "\n") {
-		line := strings.TrimSpace(rawLine)
-		if line == "" || strings.HasPrefix(line, "//") {
+	n := len(source)
+	i := 0
+	isIdentChar := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+	}
+	skipWSAndComments := func(pos int) int {
+		for pos < n {
+			c := source[pos]
+			if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+				pos++
+				continue
+			}
+			if c == '/' && pos+1 < n {
+				if source[pos+1] == '/' {
+					pos += 2
+					for pos < n && source[pos] != '\n' && source[pos] != '\r' {
+						pos++
+					}
+					continue
+				}
+				if source[pos+1] == '*' {
+					pos += 2
+					for pos+1 < n && !(source[pos] == '*' && source[pos+1] == '/') {
+						pos++
+					}
+					if pos+1 < n {
+						pos += 2
+					} else {
+						pos = n
+					}
+					continue
+				}
+			}
+			break
+		}
+		return pos
+	}
+
+	atStmtStart := true
+	for i < n {
+		c := source[i]
+		// Skip whitespace
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			i++
 			continue
 		}
-		if strings.HasPrefix(line, "import ") || strings.HasPrefix(line, "import{") ||
-			strings.HasPrefix(line, "import*") || strings.HasPrefix(line, "import\"") ||
-			strings.HasPrefix(line, "import'") || strings.Contains(line, "import(") ||
-			strings.HasPrefix(line, "export ") || strings.HasPrefix(line, "export{") ||
-			strings.HasPrefix(line, "export default") {
-			return true
+		// Skip comments
+		if c == '/' && i+1 < n {
+			if source[i+1] == '/' {
+				i += 2
+				for i < n && source[i] != '\n' && source[i] != '\r' {
+					i++
+				}
+				continue
+			}
+			if source[i+1] == '*' {
+				i += 2
+				for i+1 < n && !(source[i] == '*' && source[i+1] == '/') {
+					i++
+				}
+				if i+1 < n {
+					i += 2
+				} else {
+					i = n
+				}
+				continue
+			}
 		}
+		// Skip string and template literals
+		if c == '\'' || c == '"' || c == '`' {
+			quote := c
+			i++
+			for i < n {
+				if source[i] == '\\' {
+					i += 2
+					continue
+				}
+				if source[i] == quote {
+					i++
+					break
+				}
+				i++
+			}
+			atStmtStart = false
+			continue
+		}
+		if c == ';' || c == '{' || c == '}' {
+			atStmtStart = true
+			i++
+			continue
+		}
+		if isIdentChar(c) {
+			start := i
+			for i < n && isIdentChar(source[i]) {
+				i++
+			}
+			word := source[start:i]
+			next := skipWSAndComments(i)
+			if word == "import" && next < n {
+				nc := source[next]
+				// import(...) or import.meta anywhere, or import statement at statement start
+				if nc == '(' || nc == '.' {
+					return true
+				}
+				if atStmtStart && (nc == '{' || nc == '*' || nc == '"' || nc == '\'' || isIdentChar(nc)) {
+					return true
+				}
+			}
+			if word == "export" && atStmtStart && next < n {
+				nc := source[next]
+				if nc == '{' || nc == '*' || isIdentChar(nc) {
+					return true
+				}
+			}
+			atStmtStart = false
+			continue
+		}
+		atStmtStart = false
+		i++
 	}
 	return false
 }

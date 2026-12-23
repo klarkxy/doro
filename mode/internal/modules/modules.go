@@ -272,11 +272,14 @@ func (r *StaticRegistry) ListNative() []string {
 
 // ListAvailable returns the sorted list of all loadable native modules and virtual
 // packages registered in this registry (never exposing host OS filesystem paths).
+// Note: PackageLister implementations should be non-blocking and in-memory.
 func (r *StaticRegistry) ListAvailable() []ModuleInfo {
 	if r == nil {
 		return nil
 	}
 	seen := make(map[string]ModuleInfo)
+	var candidatePkgs []string
+
 	r.mu.RLock()
 	for name := range r.native {
 		seen[name] = ModuleInfo{
@@ -285,18 +288,30 @@ func (r *StaticRegistry) ListAvailable() []ModuleInfo {
 			Description: r.nativeDesc[name],
 		}
 	}
+	pkgSet := make(map[string]struct{})
 	for vp := range r.sources {
 		if pkg, ok := virtualPackageNameFromPath(vp); ok {
 			if _, exists := seen[pkg]; !exists {
-				seen[pkg] = ModuleInfo{
-					Name: pkg,
-					Kind: "package",
-				}
+				pkgSet[pkg] = struct{}{}
 			}
 		}
 	}
+	for pkg := range pkgSet {
+		candidatePkgs = append(candidatePkgs, pkg)
+	}
 	loader := r.loader
 	r.mu.RUnlock()
+
+	// Verify each in-memory candidate package actually resolves via CommonJS rules
+	// (avoiding advertising .txt-only, ESM-only, or broken-exports packages).
+	for _, pkg := range candidatePkgs {
+		if _, err := Resolve(r, "", "", pkg); err == nil {
+			seen[pkg] = ModuleInfo{
+				Name: pkg,
+				Kind: "package",
+			}
+		}
+	}
 
 	if pl, ok := loader.(PackageLister); ok {
 		for _, rawPkg := range pl.ListPackages() {
@@ -329,11 +344,26 @@ func virtualPackageNameFromPath(vp string) (string, bool) {
 	}
 	rest := strings.TrimPrefix(vp, prefix)
 	parts := strings.Split(rest, "/")
-	if len(parts) < 2 {
+	if len(parts) == 1 {
+		// Support single-file virtual modules like /node_modules/foo.js or /node_modules/foo.json.
+		file := parts[0]
+		for _, ext := range []string{".js", ".json"} {
+			if strings.HasSuffix(file, ext) {
+				pkg := strings.TrimSuffix(file, ext)
+				return pkg, isValidPackageName(pkg)
+			}
+		}
 		return "", false
 	}
 	if strings.HasPrefix(parts[0], "@") {
-		if len(parts) < 3 {
+		if len(parts) == 2 {
+			file := parts[1]
+			for _, ext := range []string{".js", ".json"} {
+				if strings.HasSuffix(file, ext) {
+					pkg := parts[0] + "/" + strings.TrimSuffix(file, ext)
+					return pkg, isValidPackageName(pkg)
+				}
+			}
 			return "", false
 		}
 		pkg := parts[0] + "/" + parts[1]
@@ -358,7 +388,8 @@ func ResolveVirtualPath(base, target string) string {
 
 func isValidRegisteredName(name string) bool {
 	if name == "" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "/") ||
-		strings.Contains(name, `\`) || strings.ContainsRune(name, '\x00') || hasDrivePrefix(name) {
+		strings.Contains(name, `\`) || strings.Contains(name, `:`) ||
+		strings.ContainsRune(name, '\x00') || hasDrivePrefix(name) {
 		return false
 	}
 	for _, seg := range strings.Split(name, "/") {

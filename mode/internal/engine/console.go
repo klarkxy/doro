@@ -85,9 +85,16 @@ func tryJSONStringify(vm *goja.Runtime, v goja.Value) (string, bool) {
 	return safeValueString(res), true
 }
 
+func repanicInterrupt(rec any) {
+	if _, ok := rec.(*goja.InterruptedError); ok {
+		panic(rec)
+	}
+}
+
 func safeToString(v goja.Value) (out string, err error) {
 	defer func() {
 		if r := recover(); r != nil {
+			repanicInterrupt(r)
 			err = fmt.Errorf("%v", r)
 		}
 	}()
@@ -120,7 +127,8 @@ func safeGetProp(obj *goja.Object, name string) (val goja.Value, ok bool) {
 		return nil, false
 	}
 	defer func() {
-		if recover() != nil {
+		if rec := recover(); rec != nil {
+			repanicInterrupt(rec)
 			val = nil
 			ok = false
 		}
@@ -134,7 +142,8 @@ func safeExport(obj *goja.Object) (val any, ok bool) {
 		return nil, false
 	}
 	defer func() {
-		if recover() != nil {
+		if rec := recover(); rec != nil {
+			repanicInterrupt(rec)
 			val = nil
 			ok = false
 		}

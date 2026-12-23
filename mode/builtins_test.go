@@ -80,6 +80,7 @@ func TestMode_WindowBuiltinsAndSlotsSnapshotZeroGojaBoundary(t *testing.T) {
 	for _, fn := range []any{
 		(*mode.Session).InspectBindings,
 		(*mode.Session).RestoreBinding,
+		(*mode.Session).RestoreBindingWithContext,
 		(*mode.StaticRegistry).RegisterNativeWithDescription,
 		(*mode.StaticRegistry).ListAvailable,
 	} {

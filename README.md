@@ -1,7 +1,7 @@
 <h1 align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/brand/doro-Lockup-Dark.svg">
-    <img src="docs/brand/doro-Lockup.svg" width="235" alt="doro">
+    <img src="docs/brand/doro-Lockup.svg" width="254" alt="doro 粉色双调鲸鱼标志">
   </picture>
 </h1>
 
@@ -75,7 +75,7 @@ CGO_ENABLED=0 go build -o doro .
 
 ## 查阅
 
-- [鲸尾标志与应用图标](docs/brand/README.md) 提供字标、快捷方式图标和 favicon。支持 MCP 图标的客户端可以直接从 `doro mcp` 读取内嵌图标。
+- [双色鲸鱼标志与应用图标](docs/brand/README.md) 提供横排和竖排标志、桌面图标和 favicon。支持 MCP 图标的客户端可以直接从 `doro mcp` 读取内嵌图标。
 - [API 参考草案](API.md) 描述五层模型、会话生命周期、求值、软中断、窗口对象与安全边界。
 - [命令行设计](CLI.md) 描述 `doro` 各前端入口、边界、IPython 式滚动窗口、事件流与版本顺序。
 - [会议纪要与讨论原文](history/README.md) 记录全部设计演进与历史取舍。

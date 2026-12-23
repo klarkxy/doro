@@ -459,6 +459,9 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 		}
 		we := tui.FromAgentEvent(d.name, floorDepth, ev)
 		if ev.Type == agent.EventToolCallResult && ev.ToolResult != nil {
+			if seq, ok := runner.turnSeqForCall(ev.ToolResult.CallID); ok {
+				we.ShowIndex = int(seq)
+			}
 			if vmSeq, ok := runner.vmSeqForCall(ev.ToolResult.CallID); ok {
 				if runner.valueBoundForCall(ev.ToolResult.CallID) {
 					we.TurnIndex = int(vmSeq)
@@ -669,6 +672,16 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 	})
 	if res.ExitRequested {
 		r.win.recordExitRequest(res.ExitCode)
+		return agent.ExecResult{
+			SessionID:     res.SessionID,
+			Status:        string(mode.StatusClosed),
+			SessionClosed: true,
+			Error: &agent.ToolError{
+				Status:  string(mode.StatusClosed),
+				Code:    "exit_requested",
+				Message: fmt.Sprintf("exit(%d) requested", res.ExitCode),
+			},
+		}, mode.ErrClosed
 	}
 
 	// mode natively binds `_` and `_<res.TurnSeq>` to the live untruncated JS value

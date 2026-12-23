@@ -68,6 +68,10 @@ type ShellResult struct {
 type ResultRenderOptions struct {
 	FloorDepth  int
 	TurnIndex   int
+	// ShowIndex optionally supplies the public record turn number for
+	// `session.show(n)` when it differs from the live VM `_<TurnIndex>` binding
+	// (e.g., after bootstrap or `session.reset()`).
+	ShowIndex   int
 	IsUndefined bool
 	IsNull      bool
 	Preview     bool
@@ -293,7 +297,7 @@ func (r *Renderer) renderCodeBlock(actor string, floorDepth int, code string, tu
 	}
 	if folded > 0 {
 		b.WriteByte('\n')
-		b.WriteString(formatFoldNotice(floorDepth, folded, turnIndex, theme))
+		b.WriteString(formatFoldNotice(floorDepth, folded, turnIndex, 0, theme))
 	}
 	return b.String(), folded
 }
@@ -422,7 +426,7 @@ func (r *Renderer) RenderResult(val any, opts ResultRenderOptions) (string, int)
 	}
 	if folded > 0 {
 		b.WriteByte('\n')
-		b.WriteString(formatFoldNotice(opts.FloorDepth, folded, opts.TurnIndex, theme))
+		b.WriteString(formatFoldNotice(opts.FloorDepth, folded, opts.TurnIndex, opts.ShowIndex, theme))
 	}
 	previewTag := opts.Preview && !opts.IsUndefined && !opts.IsNull
 	if tag := formatMetaTag(previewTag, opts.Truncated); tag != "" {
@@ -609,11 +613,16 @@ func (r *Renderer) WriteLine(text string) error {
 	return err
 }
 
-func formatFoldNotice(floorDepth, hiddenLines, turnIndex int, theme Theme) string {
+func formatFoldNotice(floorDepth, hiddenLines, turnIndex, showIndex int, theme Theme) string {
 	var msg string
-	if turnIndex > 0 {
+	switch {
+	case turnIndex > 0 && showIndex > 0 && showIndex != turnIndex:
+		msg = fmt.Sprintf("…已折叠 %d 行，_%d 取全部（session.show(%d)）", hiddenLines, turnIndex, showIndex)
+	case turnIndex > 0:
 		msg = fmt.Sprintf("…已折叠 %d 行，_%d 取全部", hiddenLines, turnIndex)
-	} else {
+	case showIndex > 0:
+		msg = fmt.Sprintf("…已折叠 %d 行（session.show(%d)）", hiddenLines, showIndex)
+	default:
 		msg = fmt.Sprintf("…已折叠 %d 行", hiddenLines)
 	}
 	return FloorIndent(floorDepth) + theme.wrap(theme.FoldNotice, msg)

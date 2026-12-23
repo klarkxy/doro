@@ -372,7 +372,7 @@ func TestIncrementalFoldedContextAndSessionShowSaveReset(t *testing.T) {
 	p1, p2 := seenPrompts[0], seenPrompts[1]
 	mu.Unlock()
 
-	if !strings.Contains(p1, "L1\nL2\nL3\n…已折叠 3 行，_2 取全部") {
+	if !strings.Contains(p1, "L1\nL2\nL3\n…已折叠 3 行，_2 取全部（session.show(1)）") {
 		t.Fatalf("Ask 1 prompt missing folded Turn 1 matching screen:\n%s", p1)
 	}
 	if strings.Contains(p1, "L6") {
@@ -1513,10 +1513,20 @@ func TestMargoRegressionFixes(t *testing.T) {
 			t.Fatalf("un-awaited session.reset() did not increment vm_generation: %+v", st)
 		}
 
-		// 4. Built-in `exit(7)` exits tui.Run cleanly with Exit:true and ExitCode:7.
-		outExit, err := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `exit(7)`}, nil)
-		if err != nil || !outExit.Exit || outExit.ExitCode != 7 || !outExit.SessionClosed {
-			t.Fatalf("expected exit(7) -> Exit=true ExitCode=7 SessionClosed=true, got %+v err=%v", outExit, err)
+		// 4. Built-in `exit(7)` exits tui.Run cleanly with Exited()==true and LastExitCode()==7.
+		var exitOutBuf, exitErrBuf bytes.Buffer
+		uiExit := tui.New(tui.Config{
+			Stdin:     strings.NewReader("exit(7)\n1 + 1\n"),
+			Stdout:    &exitOutBuf,
+			Stderr:    &exitErrBuf,
+			PlainMode: true,
+			Backend:   win,
+		})
+		if err := uiExit.Run(context.Background()); err != nil {
+			t.Fatalf("uiExit.Run: %v", err)
+		}
+		if !uiExit.Exited() || uiExit.LastExitCode() != 7 {
+			t.Fatalf("expected TUI Exited()=true LastExitCode()=7, got exited=%v code=%d", uiExit.Exited(), uiExit.LastExitCode())
 		}
 	})
 }

@@ -115,9 +115,11 @@ type TUI struct {
 	color      bool
 	ownedEd    bool
 	editor     LineEditor
-	renderer   *Renderer
-	consumer   EventConsumer
-	interrupts *InterruptController
+	renderer     *Renderer
+	consumer     EventConsumer
+	interrupts   *InterruptController
+	exited       bool
+	lastExitCode int
 }
 
 // New constructs a TUI controller, resolving TTY and NO_COLOR fallback automatically.
@@ -245,6 +247,17 @@ func (t *TUI) InterruptController() *InterruptController {
 	return t.interrupts
 }
 
+// Exited reports whether the TUI loop ended because the backend requested Exit
+// (e.g. via `exit(code)` or `session.close()`).
+func (t *TUI) Exited() bool {
+	return t.exited
+}
+
+// LastExitCode returns the exit code reported by the backend when Exited() is true.
+func (t *TUI) LastExitCode() int {
+	return t.lastExitCode
+}
+
 // Close releases resources owned by the TUI (such as a default LineEditor).
 func (t *TUI) Close() error {
 	if t.ownedEd && t.editor != nil {
@@ -359,7 +372,12 @@ func (t *TUI) Run(ctx context.Context) error {
 			})
 		}
 
-		if ctx.Err() != nil || outcome.Exit {
+		if outcome.Exit {
+			t.exited = true
+			t.lastExitCode = outcome.ExitCode
+			return nil
+		}
+		if ctx.Err() != nil {
 			return nil
 		}
 	}

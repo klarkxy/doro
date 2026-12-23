@@ -91,23 +91,23 @@ type Window struct {
 	pendingSubID   uint64
 	pendingDone    chan struct{}
 	pendingErr     error
-	exitRequested  bool
-	exitCode       int
 	closed         bool
 
 	internalSubmitDepth atomic.Int32
 	submitSeq           atomic.Uint64
 
-	activeMu           sync.RWMutex
-	activeEmit         func(tui.WindowEvent) error
-	activeCancel       context.CancelFunc
-	activeToolCallID   string
-	activeExecDone     <-chan struct{}
-	activeTurnUsedDoro bool
-	activeSubmitID     uint64
-	inTopLevelSubmit   bool
-	lastDoroReply      string
-	hasLastDoroReply   bool
+	activeMu            sync.RWMutex
+	activeEmit          func(tui.WindowEvent) error
+	activeCancel        context.CancelFunc
+	activeToolCallID    string
+	activeExecDone      <-chan struct{}
+	activeTurnUsedDoro  bool
+	activeExitRequested bool
+	activeExitCode      int
+	activeSubmitID      uint64
+	inTopLevelSubmit    bool
+	lastDoroReply       string
+	hasLastDoroReply    bool
 }
 
 var _ tui.WindowBackend = (*Window)(nil)
@@ -195,6 +195,12 @@ func New(cfg Config) (*Window, error) {
 					Result:       h.ResultSummary,
 					ErrorMessage: h.ErrorMessage,
 				})
+			}
+			// Mark pre-existing persisted host history as already seen so the first
+			// doro.ask() does not dump all old archived turns into its prompt; they
+			// remain queryable via session.history() and session.show(n).
+			if w.doro != nil {
+				w.doro.markSeen(w.record.LatestAppendedSeq())
 			}
 		}
 		return w, nil
@@ -334,17 +340,18 @@ func (w *Window) initStandaloneSession(incrementGen bool) error {
 }
 
 func (w *Window) recordExitRequest(code int) {
-	w.mu.Lock()
-	w.exitRequested = true
-	w.exitCode = code
-	w.mu.Unlock()
+	w.activeMu.Lock()
+	if w.inTopLevelSubmit {
+		w.activeExitRequested = true
+		w.activeExitCode = code
+	}
+	w.activeMu.Unlock()
 }
 
-// ExitRequested reports whether JS `exit(code?)` was invoked in this Window.
-func (w *Window) ExitRequested() (bool, int) {
-	w.mu.RLock()
-	defer w.mu.RUnlock()
-	return w.exitRequested, w.exitCode
+func (w *Window) activeTurnExit() (bool, int) {
+	w.activeMu.RLock()
+	defer w.activeMu.RUnlock()
+	return w.activeExitRequested, w.activeExitCode
 }
 
 // Session returns the current underlying *mode.Session.
@@ -653,6 +660,8 @@ func (w *Window) Submit(ctx context.Context, req tui.SubmitRequest, emit func(tu
 	w.activeCancel = cancel
 	w.activeToolCallID = ""
 	w.activeTurnUsedDoro = false
+	w.activeExitRequested = false
+	w.activeExitCode = 0
 	w.activeSubmitID = subID
 	w.inTopLevelSubmit = true
 	w.lastDoroReply = ""
@@ -664,6 +673,8 @@ func (w *Window) Submit(ctx context.Context, req tui.SubmitRequest, emit func(tu
 		w.activeCancel = nil
 		w.activeToolCallID = ""
 		w.activeTurnUsedDoro = false
+		w.activeExitRequested = false
+		w.activeExitCode = 0
 		w.activeSubmitID = 0
 		w.inTopLevelSubmit = false
 		w.activeMu.Unlock()
@@ -823,6 +834,7 @@ func (w *Window) executeHumanTurn(
 			Actor:      actor,
 			FloorDepth: floorDepth,
 			TurnIndex:  turnIdx,
+			ShowIndex:  int(seq),
 			SourceCode: displayCode,
 			ToolResult: tr,
 		})
@@ -855,20 +867,17 @@ func (w *Window) executeHumanTurn(
 	}
 
 	// Execute any deferred post-turn `session.reset()` or `session.close()`,
-	// or honor JS `exit(code?)`.
+	// or honor JS `exit(code?)` (which leaves the frontend without deleting host archive).
 	w.activeMu.RLock()
 	subID := w.activeSubmitID
 	w.activeMu.RUnlock()
 	pending := w.consumePendingAction(sess, subID)
-	exited, exitCode := w.ExitRequested()
+	exited, exitCode := w.activeTurnExit()
 	outcome := tui.SubmitOutcome{
 		TurnIndex:     int(seq),
 		Exit:          exited,
 		ExitCode:      exitCode,
 		SessionClosed: res.SessionClosed || sess.Closed(),
-	}
-	if exited && pending == "" {
-		pending = "close"
 	}
 
 	switch pending {
@@ -894,6 +903,21 @@ func (w *Window) executeHumanTurn(
 			}
 		}
 		outcome.SessionClosed = w.Closed()
+	default:
+		if exited {
+			// `exit(code)` leaves the interactive frontend and detaches/closes the local
+			// Window without deleting a Host-managed logical session's archive.
+			if w.cfg.HostBridge != nil {
+				w.mu.Lock()
+				w.closed = true
+				w.mu.Unlock()
+				w.cfg.HostBridge.detachWindow(w)
+			} else {
+				_ = w.Close()
+			}
+			outcome.SessionClosed = true
+			outcome.Exit = true
+		}
 	}
 
 	return outcome, nil
@@ -1071,6 +1095,7 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 				Actor:      u.Name(),
 				FloorDepth: depth,
 				TurnIndex:  turnIdx,
+				ShowIndex:  int(seq),
 				SourceCode: reply.RawInput,
 				ToolResult: &agent.ToolCallResultEvent{
 					Status:        string(res.Status),
@@ -1121,6 +1146,9 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		}
 		if res.Error != nil {
 			return nil, fmt.Errorf("user.ask reply %s: %s", res.Error.Status, res.Error.Message)
+		}
+		if res.ExitRequested {
+			return nil, mode.ErrClosed
 		}
 		if res.SessionClosed {
 			return nil, mode.ErrClosed

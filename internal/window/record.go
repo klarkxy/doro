@@ -118,16 +118,13 @@ func (p *PublicRecord) Append(turn PublicTurn) int64 {
 	}
 	if turn.HasResult {
 		turnIdx := 0
-		if turn.ValueAvailable {
-			if turn.VMSeq > 0 {
-				turnIdx = int(turn.VMSeq)
-			} else {
-				turnIdx = int(turn.TurnSeq)
-			}
+		if turn.ValueAvailable && turn.VMSeq > 0 {
+			turnIdx = int(turn.VMSeq)
 		}
 		folded, hidden := plainRenderer.RenderResult(turn.Result, tui.ResultRenderOptions{
 			FloorDepth:  turn.FloorDepth,
 			TurnIndex:   turnIdx,
+			ShowIndex:   int(turn.TurnSeq),
 			IsUndefined: turn.IsUndefined,
 			IsNull:      turn.IsNull,
 			Preview:     turn.Preview,

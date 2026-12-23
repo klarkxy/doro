@@ -164,6 +164,11 @@ func (w *Window) effectiveModules() []string {
 			out = append(out, name)
 		}
 	}
+	if w.cfg.HostBridge != nil {
+		for _, m := range w.cfg.HostBridge.registeredModules() {
+			add(m)
+		}
+	}
 	if w.cfg.ModeOptions.Modules != nil {
 		for _, m := range w.cfg.ModeOptions.Modules.ListNative() {
 			add(m)

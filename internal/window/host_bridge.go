@@ -26,9 +26,10 @@ type HostBridgeConfig struct {
 	// BaseModeOptions configures newly created *mode.Session instances when
 	// BuildModeOptions is nil.
 	BaseModeOptions mode.Options
-	// BuildModeOptions optionally builds per-generation mode.Options from
-	// host.VMSpec (materializing spec.CWD and spec.Env into preset registries).
-	BuildModeOptions func(ctx context.Context, spec host.VMSpec) (mode.Options, error)
+	// BuildModeOptions optionally builds per-generation mode.Options (and an
+	// optional per-generation cleanup hook invoked when that VM closes) from
+	// host.VMSpec so spec.CWD and spec.Env are materialized into preset registries.
+	BuildModeOptions func(ctx context.Context, spec host.VMSpec) (mode.Options, func() error, error)
 }
 
 // HostBridge binds a *Window directly to the physical *mode.Session VM managed
@@ -39,11 +40,12 @@ type HostBridge struct {
 	key        host.SessionKey
 	humanActor string
 	baseOpts   mode.Options
-	buildOpts  func(ctx context.Context, spec host.VMSpec) (mode.Options, error)
+	buildOpts  func(ctx context.Context, spec host.VMSpec) (mode.Options, func() error, error)
 
-	mu   sync.RWMutex
-	win  *Window
-	sess *mode.Session
+	mu            sync.RWMutex
+	win           *Window
+	sess          *mode.Session
+	activeModules []string
 }
 
 // NewHostBridge creates a HostBridge bound to key using baseOpts (with default
@@ -80,6 +82,12 @@ func (b *HostBridge) CurrentSession() *mode.Session {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return b.sess
+}
+
+func (b *HostBridge) registeredModules() []string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return slices.Clone(b.activeModules)
 }
 
 // attachWindow validates that the bridge's session is live and that the human
@@ -135,9 +143,10 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 		}
 
 		opts := b.baseOpts
+		var cleanup func() error
 		if b.buildOpts != nil {
 			var err error
-			opts, err = b.buildOpts(ctx, spec)
+			opts, cleanup, err = b.buildOpts(ctx, spec)
 			if err != nil {
 				return nil, err
 			}
@@ -146,12 +155,27 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 		// Isolate: ephemeral runs and unrelated session keys must NEVER overwrite
 		// or clear this Window's bound session slot.
 		if spec.Ephemeral || spec.Key.Normalize() != b.key {
-			return mode.New(opts)
+			s, err := mode.New(opts)
+			if err != nil {
+				if cleanup != nil {
+					_ = cleanup()
+				}
+				return nil, err
+			}
+			if cleanup != nil {
+				return &cleanupHostVM{sess: s, cleanup: cleanup}, nil
+			}
+			return s, nil
 		}
 
 		b.mu.RLock()
 		w := b.win
 		b.mu.RUnlock()
+
+		var modNames []string
+		if opts.Modules != nil {
+			modNames = opts.Modules.ListNative()
+		}
 
 		var (
 			sess *mode.Session
@@ -165,16 +189,21 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 			sess, err = b.createDeferredSession(opts)
 		}
 		if err != nil {
+			if cleanup != nil {
+				_ = cleanup()
+			}
 			return nil, err
 		}
 
 		b.mu.Lock()
 		b.sess = sess
+		b.activeModules = modNames
 		b.mu.Unlock()
 
 		return &bridgedHostVM{
-			bridge: b,
-			sess:   sess,
+			bridge:  b,
+			sess:    sess,
+			cleanup: cleanup,
 		}, nil
 	}
 }
@@ -218,8 +247,10 @@ func (b *HostBridge) createDeferredSession(opts mode.Options) (*mode.Session, er
 }
 
 type bridgedHostVM struct {
-	bridge *HostBridge
-	sess   *mode.Session
+	bridge      *HostBridge
+	sess        *mode.Session
+	cleanup     func() error
+	cleanupOnce sync.Once
 }
 
 var _ host.VM = (*bridgedHostVM)(nil)
@@ -237,9 +268,41 @@ func (v *bridgedHostVM) Close() error {
 		v.bridge.sess = nil
 	}
 	v.bridge.mu.Unlock()
-	return v.sess.Close()
+	err := v.sess.Close()
+	if v.cleanup != nil {
+		v.cleanupOnce.Do(func() {
+			if cErr := v.cleanup(); cErr != nil && err == nil {
+				err = cErr
+			}
+		})
+	}
+	return err
 }
 func (v *bridgedHostVM) UnwrapVM() host.VM { return v.sess }
+
+type cleanupHostVM struct {
+	sess        *mode.Session
+	cleanup     func() error
+	cleanupOnce sync.Once
+}
+
+func (v *cleanupHostVM) ID() string { return v.sess.ID() }
+func (v *cleanupHostVM) Submit(ctx context.Context, req mode.Request) (mode.Result, error) {
+	return v.sess.Submit(ctx, req)
+}
+func (v *cleanupHostVM) Closed() bool { return v.sess.Closed() }
+func (v *cleanupHostVM) Close() error {
+	err := v.sess.Close()
+	if v.cleanup != nil {
+		v.cleanupOnce.Do(func() {
+			if cErr := v.cleanup(); cErr != nil && err == nil {
+				err = cErr
+			}
+		})
+	}
+	return err
+}
+func (v *cleanupHostVM) UnwrapVM() host.VM { return v.sess }
 
 // InspectSlots delegates directly to mode.Session.InspectBindings (#76) so host
 // archives capture true IsConst metadata and bounded JSON snapshots (up to 1 MiB

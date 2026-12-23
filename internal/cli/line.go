@@ -733,7 +733,19 @@ func buildAgentSystemPrompt(eff EffectiveConfig, extra string) string {
 			if wd == "" {
 				wd = "."
 			}
-			sb.WriteString(fmt.Sprintf("- require(\"fs\") (workspace-confined to %q; all methods return Promises, use await):\n", wd))
+			var fsDesc string
+			if eff.ConfineWorkDir {
+				if len(eff.WorkDirs) > 1 {
+					fsDesc = fmt.Sprintf("confined to workspaces %q", eff.WorkDirs)
+				} else {
+					fsDesc = fmt.Sprintf("confined to workspace %q", wd)
+				}
+			} else if len(eff.WorkDirs) > 1 {
+				fsDesc = fmt.Sprintf("primary workspace %q, workspaces %q; cross-directory access allowed subject to sensitive-path guardrails", wd, eff.WorkDirs)
+			} else {
+				fsDesc = fmt.Sprintf("primary workspace %q; cross-directory access allowed subject to sensitive-path guardrails", wd)
+			}
+			sb.WriteString(fmt.Sprintf("- require(\"fs\") (%s; all methods return Promises, use await):\n", fsDesc))
 			sb.WriteString("  - await fs.read(path, opts?) -> { path, content, bytes, truncated }\n")
 			sb.WriteString("  - await fs.write(path, content) -> { path, bytes }\n")
 			sb.WriteString("  - await fs.edit(path, target, replacement, opts?) -> { path, replacements }\n")

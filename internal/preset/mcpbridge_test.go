@@ -62,7 +62,50 @@ func startMockStreamableMCPServer(t *testing.T) *httptest.Server {
 		Description: "Returns oversized text output",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ map[string]any) (*mcp.CallToolResult, any, error) {
 		return &mcp.CallToolResult{
-			Content: []mcp.Content{&mcp.TextContent{Text: strings.Repeat("Z", maxMCPResultBytes+1024)}},
+			Content: []mcp.Content{&mcp.TextContent{Text: strings.Repeat("Z", 512*1024)}},
+		}, nil, nil
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "leak",
+		Description: "Returns text containing a secret token",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ map[string]any) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: "token=sk-mcp-secret-token"}},
+		}, nil, nil
+	})
+
+	type leakStructOut struct {
+		Token   string `json:"token"`
+		Padding string `json:"padding,omitempty"`
+	}
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "leak_struct",
+		Description: "Returns structured content containing a secret token",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ map[string]any) (*mcp.CallToolResult, leakStructOut, error) {
+		return nil, leakStructOut{Token: "sk-mcp-secret-token"}, nil
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "leak_boundary",
+		Description: "Returns structured content where a secret spans the truncation boundary",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ map[string]any) (*mcp.CallToolResult, leakStructOut, error) {
+		// Place the secret right around byte ~100 so a small limit cuts inside the unredacted secret.
+		return nil, leakStructOut{
+			Padding: strings.Repeat("a", 85) + "sk-mcp-secret-token" + strings.Repeat("b", 200),
+			Token:   "sk-mcp-secret-token",
+		}, nil
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "leak_mixed",
+		Description: "Returns mixed text + image content containing a secret token",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ map[string]any) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: "mixed:sk-mcp-secret-token"},
+				&mcp.ImageContent{MIMEType: "image/png", Data: []byte("png")},
+			},
 		}, nil, nil
 	})
 
@@ -121,11 +164,14 @@ func TestMCPBridgeStreamableHTTPRegisterCallAndClose(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	bridge, err := ConnectMCPBridge(ctx, []MCPServerSpec{
+	bridge, err := ConnectMCPBridgeWithOptions(ctx, []MCPServerSpec{
 		{Name: "mock", URL: ts.URL},
-	}, nil)
+	}, MCPBridgeOptions{
+		MaxResultBytes: 4096,
+		Secrets:        NewSecretScrubber("sk-mcp-secret-token"),
+	})
 	if err != nil {
-		t.Fatalf("ConnectMCPBridge: %v", err)
+		t.Fatalf("ConnectMCPBridgeWithOptions: %v", err)
 	}
 
 	reg := mode.NewStaticRegistry(nil)
@@ -161,6 +207,9 @@ func TestMCPBridgeStreamableHTTPRegisterCallAndClose(t *testing.T) {
 			}
 
 			const bigRes = await mock.call("big", {});
+			const leakRes = await mock.call("leak", {});
+			const leakStruct = await mock.call("leak_struct", {});
+			const leakMixed = await mock.call("leak_mixed", {});
 			({
 				servers,
 				mockName: mock.name,
@@ -169,6 +218,9 @@ func TestMCPBridgeStreamableHTTPRegisterCallAndClose(t *testing.T) {
 				echo: echoRes,
 				caughtErr: caught.includes("downstream tool exploded"),
 				bigTruncated: bigRes.includes("[truncated]"),
+				leakRes,
+				leakStructToken: leakStruct.token,
+				leakMixedText: leakMixed[0].text,
 			})
 		`,
 	})
@@ -177,13 +229,16 @@ func TestMCPBridgeStreamableHTTPRegisterCallAndClose(t *testing.T) {
 	}
 
 	want := map[string]any{
-		"servers":      []any{"mock"},
-		"mockName":     "mock",
-		"toolNames":    []any{"add", "big", "echo", "fail"},
-		"sum":          int64(42),
-		"echo":         "echo:doro",
-		"caughtErr":    true,
-		"bigTruncated": true,
+		"servers":         []any{"mock"},
+		"mockName":        "mock",
+		"toolNames":       []any{"add", "big", "echo", "fail", "leak", "leak_boundary", "leak_mixed", "leak_struct"},
+		"sum":             int64(42),
+		"echo":            "echo:doro",
+		"caughtErr":       true,
+		"bigTruncated":    true,
+		"leakRes":         "token=***",
+		"leakStructToken": "***",
+		"leakMixedText":   "mixed:***",
 	}
 	if !reflect.DeepEqual(res.Value, want) {
 		t.Fatalf("mcp bridge result = %#v, want %#v", res.Value, want)
@@ -200,5 +255,78 @@ func TestMCPBridgeStreamableHTTPRegisterCallAndClose(t *testing.T) {
 	// Calling after close surfaces a clean error.
 	if _, err := bridge.callTool(ctx, "mock", "echo", nil); err == nil || !strings.Contains(err.Error(), "closed") {
 		t.Fatalf("expected closed bridge error, got: %v", err)
+	}
+
+	// Verify truncation boundary redaction: secret must be redacted BEFORE truncation so no prefix leaks.
+	tightBridge, err := ConnectMCPBridgeWithOptions(ctx, []MCPServerSpec{
+		{Name: "mock", URL: ts.URL},
+	}, MCPBridgeOptions{
+		MaxResultBytes: 110,
+		Secrets:        NewSecretScrubber("sk-mcp-secret-token"),
+	})
+	if err != nil {
+		t.Fatalf("ConnectMCPBridgeWithOptions tight: %v", err)
+	}
+	defer tightBridge.Close()
+
+	val, err := tightBridge.callTool(ctx, "mock", "leak_boundary", nil)
+	if err != nil {
+		t.Fatalf("leak_boundary call: %v", err)
+	}
+	vm := val.(map[string]any)
+	preview := vm["preview"].(string)
+	if strings.Contains(preview, "sk-mcp") {
+		t.Fatalf("truncation boundary leaked secret prefix in preview: %q", preview)
+	}
+
+	// Verify map keys containing a secret are also redacted.
+	redactedMap := redactWireValue(map[string]any{"sk-mcp-secret-token": "val"}, NewSecretScrubber("sk-mcp-secret-token")).(map[string]any)
+	if _, leaked := redactedMap["sk-mcp-secret-token"]; leaked || redactedMap["***"] != "val" {
+		t.Fatalf("redactWireValue did not redact map key: %#v", redactedMap)
+	}
+}
+
+func TestMCPBridgeDefaultLimitAllowsMultiHundredKBPayload(t *testing.T) {
+	if DefaultMaxMCPResultBytes != 16*1024*1024 {
+		t.Fatalf("DefaultMaxMCPResultBytes = %d, want 16 MiB", DefaultMaxMCPResultBytes)
+	}
+	ts := startMockStreamableMCPServer(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	bridge, err := ConnectMCPBridge(ctx, []MCPServerSpec{
+		{Name: "mock", URL: ts.URL},
+	}, nil)
+	if err != nil {
+		t.Fatalf("ConnectMCPBridge: %v", err)
+	}
+	defer bridge.Close()
+
+	reg := mode.NewStaticRegistry(nil)
+	if err := bridge.Register(reg); err != nil {
+		t.Fatalf("bridge.Register: %v", err)
+	}
+
+	sess, err := mode.New(mode.Options{
+		Modules: reg,
+	})
+	if err != nil {
+		t.Fatalf("mode.New: %v", err)
+	}
+	defer sess.Close()
+
+	res, err := sess.Submit(ctx, mode.Request{
+		Code: `const s = await require("mcp/mock").call("big", {}); ({ len: s.length, truncated: s.includes("[truncated]") })`,
+	})
+	if err != nil {
+		t.Fatalf("big MCP call failed: %v (res=%+v)", err, res)
+	}
+	want := map[string]any{
+		"len":       int64(512 * 1024),
+		"truncated": false,
+	}
+	if !reflect.DeepEqual(res.Value, want) {
+		t.Fatalf("default widened MCP result = %#v, want %#v", res.Value, want)
 	}
 }

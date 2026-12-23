@@ -8,10 +8,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/klarkxy/doro/internal/debuglog"
+	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -32,59 +35,256 @@ const (
 
 	// ExitTimeout indicates JS execution exceeded its timeout or was canceled.
 	ExitTimeout = 124
+
+	// ExitInterrupted indicates execution was aborted by user interrupt (Ctrl+C).
+	ExitInterrupted = 130
 )
 
-func (a *App) defaultRunScript(ctx context.Context, scriptPath, inputsRaw string, jsonOut bool, timeout time.Duration, modeOpts mode.Options, debugRec *debuglog.Recorder) int {
+type runScriptOptions struct {
+	ScriptPath      string
+	InputsRaw       string
+	JSON            bool
+	Timeout         time.Duration
+	ModeOptions     mode.Options
+	HasCodingPreset bool
+	LiveConsole     bool
+	Control         *runControl
+	Interrupt       <-chan struct{}
+	DebugRecorder   *debuglog.Recorder
+}
+
+// runControl coordinates process.exit(code) unwinding and synchronized live
+// stdout/stderr streaming for a single `doro run` invocation.
+type runControl struct {
+	mu       sync.Mutex
+	cancelFn context.CancelFunc
+	exited   bool
+	exitCode int
+	outMu    sync.Mutex
+}
+
+func (c *runControl) setCancel(fn context.CancelFunc) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.cancelFn = fn
+	alreadyExited := c.exited
+	c.mu.Unlock()
+	if alreadyExited && fn != nil {
+		fn()
+	}
+}
+
+func (c *runControl) onExit(code int) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if !c.exited {
+		c.exitCode = code
+		c.exited = true
+	}
+	fn := c.cancelFn
+	c.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (c *runControl) hasExited() (int, bool) {
+	if c == nil {
+		return 0, false
+	}
+	c.mu.Lock()
+	exited := c.exited
+	code := c.exitCode
+	c.mu.Unlock()
+	return code, exited
+}
+
+func (c *runControl) writeLocked(w io.Writer, s string) {
+	if w == nil || s == "" {
+		return
+	}
+	c.outMu.Lock()
+	_, _ = io.WriteString(w, s)
+	c.outMu.Unlock()
+}
+
+// stripShebang replaces a leading Unix shebang line (`#!...`) with a JS comment
+// while keeping the line terminator intact so 1-based line numbers stay exact.
+func stripShebang(code string) string {
+	if !strings.HasPrefix(code, "#!") {
+		return code
+	}
+	if idx := strings.IndexByte(code, '\n'); idx >= 0 {
+		if idx > 0 && code[idx-1] == '\r' {
+			return "//\r" + code[idx:]
+		}
+		return "//" + code[idx:]
+	}
+	return "//"
+}
+
+func (a *App) defaultRunScript(ctx context.Context, opts runScriptOptions) int {
 	var (
 		src []byte
 		err error
 	)
-	if scriptPath == "-" {
+	if opts.ScriptPath == "-" {
 		src, err = io.ReadAll(a.stdin())
 	} else {
-		src, err = os.ReadFile(scriptPath)
+		src, err = os.ReadFile(opts.ScriptPath)
 	}
 	if err != nil {
-		fmt.Fprintf(a.stderr(), "run: read %q: %v\n", scriptPath, err)
+		fmt.Fprintf(a.stderr(), "run: read %q: %v\n", opts.ScriptPath, err)
 		return ExitSyntaxError
 	}
 
-	inputs, err := parseRunInputs(inputsRaw)
+	inputs, err := parseRunInputs(opts.InputsRaw)
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "run: %v\n", err)
 		return ExitSyntaxError
 	}
 
 	var start time.Time
-	if debuglog.Enabled && debugRec != nil {
+	if debuglog.Enabled && opts.DebugRecorder != nil {
 		start = time.Now()
 	}
 
-	code := string(src)
-	res, runErr := mode.Run(ctx, modeOpts, mode.Request{
-		Code:    code,
-		Inputs:  inputs,
-		Timeout: timeout,
-	})
-	// mode.Run executes in an ephemeral window that is always closed before returning.
-	res.SessionClosed = true
-	if debuglog.Enabled && debugRec != nil {
-		ev := executionFromModeResult(code, inputs, time.Since(start), res, runErr, false)
-		ev.SessionClosed = true
-		debugRec.Record(ev)
+	code := stripShebang(string(src))
+
+	emitFailure := func(res mode.Result, runErr error) int {
+		res.SessionClosed = true
+		if res.Status == "" {
+			if ctx.Err() != nil {
+				res.Status = mode.StatusCanceled
+			} else {
+				res.Status = mode.StatusRuntimeError
+			}
+		}
+		if res.Error == nil && runErr != nil {
+			res.Error = &mode.Error{
+				Status:        res.Status,
+				Message:       runErr.Error(),
+				SessionClosed: true,
+			}
+		}
+		if debuglog.Enabled && opts.DebugRecorder != nil {
+			ev := executionFromModeResult(code, inputs, time.Since(start), res, runErr, false)
+			ev.SessionClosed = true
+			opts.DebugRecorder.Record(ev)
+		}
+		if opts.JSON {
+			enc := json.NewEncoder(a.stdout())
+			if encErr := enc.Encode(res); encErr != nil {
+				fmt.Fprintf(a.stderr(), "run: encode JSON result: %v\n", encErr)
+				return ExitRuntimeError
+			}
+		} else {
+			writeHumanTurnOutputWithOptions(a.stdout(), a.stderr(), "run", res, runErr, false, false)
+		}
+		return exitCodeForResult(res, runErr)
 	}
 
-	if jsonOut {
+	sess, err := mode.New(opts.ModeOptions)
+	if err != nil {
+		return emitFailure(mode.Result{}, fmt.Errorf("start session: %w", err))
+	}
+	defer sess.Close()
+
+	if opts.HasCodingPreset {
+		if bootRes, err := sess.Submit(ctx, mode.Request{Code: preset.CodingGlobalsBootstrapJS}); err != nil {
+			return emitFailure(bootRes, fmt.Errorf("bootstrap coding globals: %w", err))
+		}
+	}
+
+	turnCtx, turnCancel := context.WithCancel(ctx)
+	defer turnCancel()
+	if opts.Control != nil {
+		opts.Control.setCancel(turnCancel)
+	}
+
+	type submitOutcome struct {
+		res mode.Result
+		err error
+	}
+	done := make(chan submitOutcome, 1)
+	go func() {
+		r, e := sess.Submit(turnCtx, mode.Request{
+			Code:    code,
+			Inputs:  inputs,
+			Timeout: opts.Timeout,
+		})
+		done <- submitOutcome{res: r, err: e}
+	}()
+
+	var (
+		out             submitOutcome
+		userInterrupted bool
+		ctrlCCount      int
+	)
+waitLoop:
+	for {
+		select {
+		case out = <-done:
+			break waitLoop
+		case <-opts.Interrupt:
+			ctrlCCount++
+			userInterrupted = true
+			if ctrlCCount == 1 {
+				turnCancel()
+			} else {
+				_ = sess.Close()
+			}
+		}
+	}
+
+	sess.Close()
+	res, runErr := out.res, out.err
+	// `doro run` executes in an ephemeral window that is always closed before returning.
+	res.SessionClosed = true
+	if debuglog.Enabled && opts.DebugRecorder != nil {
+		ev := executionFromModeResult(code, inputs, time.Since(start), res, runErr, userInterrupted)
+		ev.SessionClosed = true
+		opts.DebugRecorder.Record(ev)
+	}
+
+	if exitCode, exited := opts.Control.hasExited(); exited {
+		if opts.JSON {
+			// Produce a self-consistent JSON receipt reflecting an explicit script exit.
+			res.Status = mode.StatusCompleted
+			res.StatePartial = false
+			res.Error = nil
+			res.SessionClosed = true
+			enc := json.NewEncoder(a.stdout())
+			if err := enc.Encode(res); err != nil {
+				fmt.Fprintf(a.stderr(), "run: encode JSON result: %v\n", err)
+				return ExitRuntimeError
+			}
+		}
+		return exitCode
+	}
+
+	if opts.JSON {
 		enc := json.NewEncoder(a.stdout())
 		if err := enc.Encode(res); err != nil {
 			fmt.Fprintf(a.stderr(), "run: encode JSON result: %v\n", err)
 			return ExitRuntimeError
 		}
 	} else {
-		writeHumanTurnOutput(a.stdout(), a.stderr(), "run", res, runErr, false)
+		writeHumanTurnOutputWithOptions(a.stdout(), a.stderr(), "run", res, runErr, false, opts.LiveConsole)
 	}
 
+	if userInterrupted && (runErr != nil || res.Status != mode.StatusCompleted) {
+		return ExitInterrupted
+	}
 	return exitCodeForResult(res, runErr)
+}
+
+func hasCodingPreset(presets []string) bool {
+	return slices.Contains(presets, preset.CodingPresetName)
 }
 
 // parseRunInputs parses --inputs as either an inline JSON object or @<file>.
@@ -128,26 +328,32 @@ func parseRunInputs(inputsRaw string) (map[string]any, error) {
 }
 
 func writeHumanTurnOutput(stdout, stderr io.Writer, prefix string, res mode.Result, runErr error, showNoResult bool) {
-	for _, entry := range res.BackgroundLogs {
-		if entry.Level != "" && entry.Level != "log" {
-			fmt.Fprintf(stderr, "[background:%s] %s\n", entry.Level, entry.Message)
-		} else {
-			fmt.Fprintf(stderr, "[background] %s\n", entry.Message)
-		}
-	}
-	if res.BackgroundLogsTruncated {
-		fmt.Fprintf(stderr, "[background_logs truncated: %d dropped]\n", res.BackgroundLogsDropped)
-	}
+	writeHumanTurnOutputWithOptions(stdout, stderr, prefix, res, runErr, showNoResult, false)
+}
 
-	for _, entry := range res.Logs {
-		if entry.Level != "" && entry.Level != "log" {
-			fmt.Fprintf(stdout, "[%s] %s\n", entry.Level, entry.Message)
-		} else {
-			fmt.Fprintln(stdout, entry.Message)
+func writeHumanTurnOutputWithOptions(stdout, stderr io.Writer, prefix string, res mode.Result, runErr error, showNoResult, skipLogs bool) {
+	if !skipLogs {
+		for _, entry := range res.BackgroundLogs {
+			if entry.Level != "" && entry.Level != "log" {
+				fmt.Fprintf(stderr, "[background:%s] %s\n", entry.Level, entry.Message)
+			} else {
+				fmt.Fprintf(stderr, "[background] %s\n", entry.Message)
+			}
 		}
-	}
-	if res.LogsTruncated {
-		fmt.Fprintf(stderr, "[logs truncated: %d dropped]\n", res.LogsDropped)
+		if res.BackgroundLogsTruncated {
+			fmt.Fprintf(stderr, "[background_logs truncated: %d dropped]\n", res.BackgroundLogsDropped)
+		}
+
+		for _, entry := range res.Logs {
+			if entry.Level != "" && entry.Level != "log" {
+				fmt.Fprintf(stdout, "[%s] %s\n", entry.Level, entry.Message)
+			} else {
+				fmt.Fprintln(stdout, entry.Message)
+			}
+		}
+		if res.LogsTruncated {
+			fmt.Fprintf(stderr, "[logs truncated: %d dropped]\n", res.LogsDropped)
+		}
 	}
 
 	if res.HasResult {

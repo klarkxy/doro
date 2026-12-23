@@ -396,7 +396,9 @@ func TestServer_E2E_EphemeralNamedTimeoutRebuildAndErrors(t *testing.T) {
 		t.Fatalf("post-soft-timeout survival mismatch: %+v", outSurvive)
 	}
 
-	// 7. --max-sessions cap (MaxSessions=2): "analysis" is #1, "second" is #2, "third" must fail cleanly.
+	// 7. Hot VM pool cap (MaxSessions=2 deprecated alias -> MaxHotVMs=2):
+	// "analysis" (#1) and "second" (#2) fill the hot pool; "third" (#3) MUST succeed via LRU
+	// demotion of idle "analysis" instead of failing with max_sessions_exceeded!
 	if r2, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      RunCodeToolName,
 		Arguments: map[string]any{"session": "second", "code": "2"},
@@ -407,12 +409,15 @@ func TestServer_E2E_EphemeralNamedTimeoutRebuildAndErrors(t *testing.T) {
 		Name:      RunCodeToolName,
 		Arguments: map[string]any{"session": "third", "code": "3"},
 	})
-	if err != nil || !r3.IsError {
-		t.Fatalf("third session should fail with max_sessions_exceeded: res=%+v err=%v", r3, err)
+	if err != nil || r3.IsError {
+		t.Fatalf("third session should succeed via LRU demotion (no max_sessions_exceeded): res=%+v err=%v", r3, err)
 	}
 	outR3 := decodeRunCodeOutput(t, r3)
-	if outR3.Status != "max_sessions_exceeded" {
-		t.Fatalf("expected status max_sessions_exceeded, got %+v", outR3)
+	if outR3.Status != "completed" || outR3.Result != float64(3) {
+		t.Fatalf("third session unexpected output: %+v", outR3)
+	}
+	if srv.ActiveSessions() != 2 {
+		t.Fatalf("expected HotVMs capped at 2 after LRU demotion, got %d", srv.ActiveSessions())
 	}
 
 	// 8. Omitted --modules-dir exposes zero modules.
@@ -566,35 +571,4 @@ func TestServer_ModulesDirMountAndSecurity(t *testing.T) {
 func strconvQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
-}
-
-func TestEvictNamedSession_DoesNotMarkTimedOutIfAlreadyReplaced(t *testing.T) {
-	srv, err := New(Config{TrustMode: true})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer srv.Close()
-
-	s1, _, _, err := srv.acquireNamedSession("work")
-	if err != nil {
-		t.Fatalf("acquire s1: %v", err)
-	}
-	// Close s1 before evictNamedSession runs, then acquire a replacement s2.
-	_ = s1.Close()
-	s2, rebuilt, _, err := srv.acquireNamedSession("work")
-	if err != nil || rebuilt || s2 == s1 {
-		t.Fatalf("acquire s2: s2=%v rebuilt=%v err=%v", s2, rebuilt, err)
-	}
-
-	// Late eviction of stale s1 must neither evict s2 nor mark "work" as destroyed.
-	srv.evictNamedSession("work", s1, "timed out and was destroyed")
-	if srv.ActiveSessions() != 1 {
-		t.Fatalf("stale evict removed active replacement s2")
-	}
-	srv.mu.Lock()
-	isMarked := srv.destroyedReason["work"] != ""
-	srv.mu.Unlock()
-	if isMarked {
-		t.Fatalf("stale evict marked replaced session 'work' as destroyed")
-	}
 }

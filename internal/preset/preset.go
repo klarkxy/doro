@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"sync"
@@ -39,8 +40,30 @@ type Info struct {
 
 // ApplyOptions supplies host context when applying presets to a module registry.
 type ApplyOptions struct {
-	// WorkDir is the effective working directory for presets that access local files or commands.
+	// WorkDir is the primary effective working directory for presets that access
+	// local files or commands. When WorkDirs is also set, WorkDir is prepended if
+	// not already present.
 	WorkDir string
+
+	// WorkDirs optionally configures multiple workspace root directories.
+	// The first entry (or WorkDir when set) is the initial working directory.
+	WorkDirs []string
+
+	// ConfineWorkDir, when true (--confine-workdir), strictly confines fs.* and
+	// exec cwd to the union of all configured WorkDirs, blocking parent traversals
+	// and escaping symlinks/Windows NTFS junctions. When false (default), relative
+	// paths follow the workspace cwd and explicit cross-directory / absolute paths
+	// are permitted subject to sensitive-path guardrails.
+	ConfineWorkDir bool
+
+	// PathGuard optionally customizes extensible sensitive-path guardrails layered
+	// on top of built-in defaults.
+	PathGuard PathGuardConfig
+
+	// SecretValues optionally registers literal secret values (such as the active
+	// model API key loaded from user config) so child process environments strip
+	// matching entries and captured outputs redact them as "***".
+	SecretValues []string
 
 	// TrustMode reports whether --trust-mode was explicitly enabled by the user.
 	TrustMode bool
@@ -49,7 +72,59 @@ type ApplyOptions struct {
 	// Presets that spawn child processes (such as coding exec tools) should apply this.
 	ChildEnv func(base []string) []string
 
+	// InitialEnv optionally seeds the per-window process.env map (KEY=VALUE entries).
+	// When nil, os.Environ() is snapshotted and scrubbed of doro API keys.
+	InitialEnv []string
+
+	// EnvCaseInsensitive optionally overrides platform default case sensitivity for
+	// per-window process.env lookup (default: true on Windows, false on Unix).
+	EnvCaseInsensitive *bool
+
+	// Argv optionally sets process.argv for script execution (e.g. ["doro", script, arg1, ...]).
+	Argv []string
+
+	// Stdin optionally provides the readable stream backing process.stdin.text().
+	Stdin io.Reader
+
+	// OnExit is optionally invoked by process.exit(code) before unwinding execution.
+	OnExit func(code int)
+
+	// OnExecOutput is optionally invoked with real-time secret-redacted stdout/stderr
+	// chunks produced by exec.run / $ (when not called with .quiet()).
+	OnExecOutput func(stream, chunk string)
+
+	// OnConsoleOutput is optionally invoked with real-time secret-redacted console
+	// lines (level: "log"|"info"|"debug"|"warn"|"error") in streaming script runners.
+	OnConsoleOutput func(level, message string)
+
+	// WindowState optionally supplies an externally managed per-window cwd/env
+	// state (e.g. preserved across VM generations in a host pool). When nil, each
+	// CodingPreset.Apply allocates a fresh isolated WindowState; callers sharing
+	// one registry across multiple sessions may also attach per-session state via
+	// WithWindowState(ctx, ws).
+	WindowState *WindowState
+
 	onClose func(func() error)
+}
+
+// EffectiveWorkDirs returns the ordered, deduplicated list of configured workspace
+// directories (combining WorkDir and WorkDirs).
+func (o ApplyOptions) EffectiveWorkDirs() []string {
+	var out []string
+	seen := make(map[string]bool)
+	add := func(dir string) {
+		d := strings.TrimSpace(dir)
+		if d == "" || seen[d] {
+			return
+		}
+		seen[d] = true
+		out = append(out, d)
+	}
+	add(o.WorkDir)
+	for _, d := range o.WorkDirs {
+		add(d)
+	}
+	return out
 }
 
 // RegisterCleanup registers a cleanup callback to be invoked when BuildResult.Close is called.

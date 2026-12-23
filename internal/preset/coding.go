@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -26,27 +28,28 @@ const (
 	// CodingPresetName is the CLI name of the built-in coding preset (`--preset coding`).
 	CodingPresetName = "coding"
 
-	defaultReadMaxBytes  = 512 * 1024 // 512 KiB
-	hardReadMaxBytes     = 768 * 1024 // stays safely inside mode.DefaultMaxInputBytes (1 MiB)
-	maxLineScanFileBytes = 8 * 1024 * 1024
+	// Capability-layer safety valves (#92): sized to let scripts filter multi-MB
+	// files and command outputs inside the window while still preventing host OOM.
+	defaultReadMaxBytes  = 4 * 1024 * 1024  // 4 MiB
+	hardReadMaxBytes     = 32 * 1024 * 1024 // 32 MiB
+	maxLineScanFileBytes = 64 * 1024 * 1024 // 64 MiB
+	maxEditFileBytes     = 32 * 1024 * 1024 // 32 MiB
 
-	defaultListMaxEntries = 500
-	hardListMaxEntries    = 2000
+	defaultListMaxEntries = 2000
+	hardListMaxEntries    = 50000
 
-	defaultGrepMaxMatches = 100
-	hardGrepMaxMatches    = 500
-	maxGrepFileBytes      = 2 * 1024 * 1024
-	maxGrepLineChars      = 500
+	defaultGrepMaxMatches = 500
+	hardGrepMaxMatches    = 5000
+	maxGrepFileBytes      = 16 * 1024 * 1024 // 16 MiB
+	maxGrepLineChars      = 2000
 
-	defaultExecTimeout   = 30 * time.Second
-	maxExecTimeout       = 5 * time.Minute
-	defaultExecMaxOutput = 64 * 1024  // 64 KiB per stream
-	hardExecMaxOutput    = 256 * 1024 // 256 KiB per stream
+	defaultExecMaxOutput = 4 * 1024 * 1024  // 4 MiB per stream
+	hardExecMaxOutput    = 32 * 1024 * 1024 // 32 MiB per stream
 	execProcessWaitDelay = 2 * time.Second
 )
 
-// CodingPreset registers workspace-confined filesystem ("fs"), command execution ("exec"),
-// and combined ("coding") host modules. Because command execution and workspace file I/O
+// CodingPreset registers filesystem ("fs"), command execution ("exec"),
+// and combined ("coding") host modules. Because command execution and file I/O
 // run in-process without isolation or approval in v0.1, this preset requires --trust-mode.
 type CodingPreset struct{}
 
@@ -60,14 +63,15 @@ func (CodingPreset) Name() string { return CodingPresetName }
 
 // Description returns a concise human-readable description of the coding preset.
 func (CodingPreset) Description() string {
-	return "workspace-confined filesystem (fs) and command execution (exec) modules; requires --trust-mode"
+	return "filesystem (fs) and command execution (exec) modules with sensitive-path guardrails; requires --trust-mode"
 }
 
 // RequiresTrustMode always returns true because coding enables local command execution
 // and file writes before v0.3 approval (#17) or process isolation (#5/#7).
 func (CodingPreset) RequiresTrustMode() bool { return true }
 
-// Apply validates trust mode and WorkDir, then registers "fs", "exec", and "coding" modules.
+// Apply validates trust mode and workspace configuration, then registers "fs",
+// "exec", and "coding" modules.
 func (CodingPreset) Apply(_ context.Context, opts ApplyOptions, reg *mode.StaticRegistry) error {
 	if !opts.TrustMode {
 		return fmt.Errorf(
@@ -76,7 +80,7 @@ func (CodingPreset) Apply(_ context.Context, opts ApplyOptions, reg *mode.Static
 		)
 	}
 
-	ws, err := newWorkspace(opts.WorkDir, opts.ChildEnv)
+	ws, err := newWorkspace(opts)
 	if err != nil {
 		return err
 	}
@@ -91,219 +95,106 @@ func (CodingPreset) Apply(_ context.Context, opts ApplyOptions, reg *mode.Static
 		return fmt.Errorf("register exec module: %w", err)
 	}
 	if err := reg.RegisterNative("coding", map[string]any{
-		"fs":      fsExports,
-		"exec":    execExports,
-		"workdir": ".",
+		"fs":       fsExports,
+		"exec":     execExports,
+		"cd":       mode.NewSyncFunc("cd", ws.codingCD),
+		"pwd":      mode.NewSyncFunc("pwd", ws.codingPWD),
+		"glob":     mode.NewFunc("glob", ws.fsGlob),
+		"_process": ws.processHostExports(),
+		"workdir":  ".",
 	}); err != nil {
 		return fmt.Errorf("register coding module: %w", err)
+	}
+	if err := registerDollarModuleSource(reg); err != nil {
+		return fmt.Errorf("register $ module: %w", err)
+	}
+	if err := registerProcessModuleSource(reg); err != nil {
+		return fmt.Errorf("register process module: %w", err)
 	}
 	return nil
 }
 
 type workspace struct {
-	root     string
-	childEnv func([]string) []string
+	guard        *PathGuard
+	state        *WindowState
+	childEnv     func([]string) []string
+	secrets      *SecretScrubber
+	onExecOutput func(stream, chunk string)
 }
 
-func newWorkspace(workDir string, childEnv func([]string) []string) (*workspace, error) {
-	dir := strings.TrimSpace(workDir)
-	if dir == "" {
-		wd, err := os.Getwd()
-		if err != nil {
-			return nil, fmt.Errorf("resolve workspace directory: %w", err)
-		}
-		dir = wd
+func newWorkspace(opts ApplyOptions) (*workspace, error) {
+	guard, err := NewPathGuard(opts.EffectiveWorkDirs(), opts.ConfineWorkDir, opts.PathGuard)
+	if err != nil {
+		return nil, err
 	}
 
-	absDir, err := filepath.Abs(dir)
-	if err != nil {
-		return nil, fmt.Errorf("resolve workspace path: %w", err)
-	}
-	info, err := os.Stat(absDir)
-	if err != nil {
-		return nil, fmt.Errorf("stat workspace directory: %w", err)
-	}
-	if !info.IsDir() {
-		return nil, fmt.Errorf("workspace path is not a directory")
-	}
-	realRoot, err := filepath.EvalSymlinks(absDir)
-	if err != nil {
-		return nil, fmt.Errorf("evaluate workspace symlinks: %w", err)
-	}
-
+	childEnv := opts.ChildEnv
 	if childEnv == nil {
 		childEnv = defaultNestedChildEnv
 	}
 
+	secrets := NewSecretScrubberFromEnv(os.Environ(), opts.SecretValues...)
+	state := opts.WindowState
+	if state == nil {
+		state = newWindowState(guard, secrets, opts)
+	} else if state.secrets != nil {
+		// Merge any workspace-supplied SecretValues into the reused WindowState's scrubber
+		// and share it so fs.* and exec.run redact all window-level secrets consistently.
+		for _, v := range opts.SecretValues {
+			state.secrets.AddValue(v)
+		}
+		secrets = state.secrets
+	}
+
 	return &workspace{
-		root:     realRoot,
-		childEnv: childEnv,
+		guard:        guard,
+		state:        state,
+		childEnv:     childEnv,
+		secrets:      secrets,
+		onExecOutput: opts.OnExecOutput,
 	}, nil
 }
 
-// resolvePath confines rawPath strictly inside w.root, rejecting host absolute paths
-// outside the workspace, parent traversals, and symlinks/junctions escaping w.root.
-// Returned errors never expose w.root or host parent paths.
-func (w *workspace) resolvePath(rawPath string, allowRoot bool) (absPath string, relSlash string, err error) {
-	if strings.ContainsRune(rawPath, '\x00') {
-		return "", "", fmt.Errorf("path %q contains NUL byte", rawPath)
+func (w *workspace) activeState(ctx context.Context) *WindowState {
+	if ws := WindowStateFromContext(ctx); ws != nil {
+		return ws
 	}
-
-	trimmed := strings.TrimSpace(rawPath)
-	if trimmed == "" || trimmed == "." {
-		if !allowRoot {
-			return "", "", fmt.Errorf("path %q refers to workspace root", rawPath)
-		}
-		return w.root, ".", nil
-	}
-
-	var candidate string
-	if isAbsolutePathLike(trimmed) {
-		cleanedAbs := filepath.Clean(filepath.FromSlash(trimmed))
-		if !filepath.IsAbs(cleanedAbs) || !isWithinDir(w.root, cleanedAbs) {
-			return "", "", fmt.Errorf("path %q is outside workspace", rawPath)
-		}
-		candidate = cleanedAbs
-	} else {
-		// Normalize both "/" and "\" cleanly across OSes.
-		normalized := filepath.FromSlash(strings.ReplaceAll(trimmed, `\`, `/`))
-		candidate = filepath.Join(w.root, normalized)
-		if !isWithinDir(w.root, candidate) {
-			return "", "", fmt.Errorf("path %q escapes workspace", rawPath)
-		}
-	}
-
-	// Verify symlinks/junctions on the deepest existing ancestor AND on candidate itself.
-	resolved, err := w.resolveWithinRoot(candidate, rawPath)
-	if err != nil {
-		return "", "", err
-	}
-
-	rel, err := filepath.Rel(w.root, resolved)
-	if err != nil || !isWithinDir(w.root, resolved) {
-		return "", "", fmt.Errorf("path %q escapes workspace", rawPath)
-	}
-	relSlash = filepath.ToSlash(rel)
-	if relSlash == "." && !allowRoot {
-		return "", "", fmt.Errorf("path %q refers to workspace root", rawPath)
-	}
-	return resolved, relSlash, nil
+	return w.state
 }
 
-func (w *workspace) resolveWithinRoot(candidate, rawPath string) (string, error) {
-	resolved, err := w.resolveLinksFromRoot(candidate, rawPath)
-	if err != nil {
-		return "", err
+func (w *workspace) activeSecrets(ctx context.Context) *SecretScrubber {
+	if st := w.activeState(ctx); st != nil && st.secrets != nil {
+		return st.secrets
 	}
-	if !isWithinDir(w.root, resolved) {
-		return "", fmt.Errorf("path %q escapes workspace", rawPath)
-	}
-	return resolved, nil
+	return w.secrets
 }
 
-const maxWorkspaceLinkHops = 40
-
-// resolveLinksFromRoot walks candidate component-by-component starting at w.root,
-// resolving both POSIX/Windows symlinks (os.ModeSymlink) AND Windows NTFS directory
-// junctions / reparse points (fs.ModeIrregular via os.Readlink). Any link escaping
-// w.root or failing resolution is immediately rejected without leaking host paths.
-func (w *workspace) resolveLinksFromRoot(candidate, rawPath string) (string, error) {
-	if !isWithinDir(w.root, candidate) {
-		return "", fmt.Errorf("path %q escapes workspace", rawPath)
+func (w *workspace) withActiveCWD(ctx context.Context) context.Context {
+	if CWDFromContext(ctx) != "" {
+		return ctx
 	}
-	if candidate == w.root {
-		return w.root, nil
-	}
-
-	rel, err := filepath.Rel(w.root, candidate)
-	if err != nil {
-		return "", fmt.Errorf("path %q escapes workspace", rawPath)
-	}
-	remaining := splitPathComponents(rel)
-	cur := w.root
-	hops := 0
-
-	for len(remaining) > 0 {
-		part := remaining[0]
-		remaining = remaining[1:]
-		next := filepath.Join(cur, part)
-		if !isWithinDir(w.root, next) {
-			return "", fmt.Errorf("path %q escapes workspace", rawPath)
-		}
-
-		linfo, err := os.Lstat(next)
-		if err != nil {
-			if os.IsNotExist(err) {
-				// Current component and all trailing components do not exist yet;
-				// cur has already been verified inside w.root.
-				finalPath := next
-				for _, tail := range remaining {
-					finalPath = filepath.Join(finalPath, tail)
-				}
-				if !isWithinDir(w.root, finalPath) {
-					return "", fmt.Errorf("path %q escapes workspace", rawPath)
-				}
-				return finalPath, nil
-			}
-			return "", fmt.Errorf("access path %q: permission or filesystem error", rawPath)
-		}
-
-		if linfo.Mode()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
-			hops++
-			if hops > maxWorkspaceLinkHops {
-				return "", fmt.Errorf("path %q exceeded maximum symlink depth", rawPath)
-			}
-			target, rlErr := os.Readlink(next)
-			if rlErr != nil {
-				return "", fmt.Errorf("path %q is an unresolvable symlink", rawPath)
-			}
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(filepath.Dir(next), target)
-			}
-			target = filepath.Clean(target)
-			if evalTarget, evalErr := filepath.EvalSymlinks(target); evalErr == nil {
-				target = evalTarget
-			}
-			if !isWithinDir(w.root, target) {
-				return "", fmt.Errorf("path %q escapes workspace via symlink", rawPath)
-			}
-			targetRel, relErr := filepath.Rel(w.root, target)
-			if relErr != nil {
-				return "", fmt.Errorf("path %q escapes workspace via symlink", rawPath)
-			}
-			// Re-walk from w.root through the resolved target + remaining components
-			// so chained links inside target are also verified.
-			cur = w.root
-			targetParts := splitPathComponents(targetRel)
-			remaining = append(targetParts, remaining...)
-			continue
-		}
-
-		cur = next
-	}
-
-	// Final belt-and-suspenders EvalSymlinks check on the resolved existing path.
-	if resolved, evalErr := filepath.EvalSymlinks(cur); evalErr == nil {
-		if !isWithinDir(w.root, resolved) {
-			return "", fmt.Errorf("path %q escapes workspace via symlink", rawPath)
-		}
-		cur = resolved
-	}
-	return cur, nil
+	return WithCWD(ctx, w.activeState(ctx).CWD())
 }
 
-func splitPathComponents(rel string) []string {
-	if rel == "" || rel == "." {
-		return nil
+func (w *workspace) codingCD(ctx context.Context, args []any) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	raw := strings.Split(filepath.ToSlash(rel), "/")
-	out := make([]string, 0, len(raw))
-	for _, p := range raw {
-		if p != "" && p != "." {
-			out = append(out, p)
-		}
+	if len(args) < 1 {
+		return nil, fmt.Errorf("%w: cd(dir) requires a directory path", mode.ErrInvalidArgument)
 	}
-	return out
+	dir, ok := args[0].(string)
+	if !ok {
+		return nil, fmt.Errorf("%w: cd(dir) path must be a string", mode.ErrInvalidArgument)
+	}
+	return w.activeState(ctx).CD(ctx, dir)
+}
+
+func (w *workspace) codingPWD(ctx context.Context, _ []any) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return filepath.ToSlash(w.activeState(ctx).EffectiveCWD(ctx)), nil
 }
 
 func (w *workspace) fsModule() map[string]any {
@@ -313,6 +204,7 @@ func (w *workspace) fsModule() map[string]any {
 		"edit":   mode.NewFunc("fs.edit", w.fsEdit),
 		"list":   mode.NewFunc("fs.list", w.fsList),
 		"grep":   mode.NewFunc("fs.grep", w.fsGrep),
+		"glob":   mode.NewFunc("fs.glob", w.fsGlob),
 		"stat":   mode.NewFunc("fs.stat", w.fsStat),
 		"remove": mode.NewFunc("fs.remove", w.fsRemove),
 	}
@@ -328,6 +220,7 @@ func (w *workspace) fsRead(ctx context.Context, args []any) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ctx = w.withActiveCWD(ctx)
 	if len(args) < 1 {
 		return nil, fmt.Errorf("%w: fs.read(path, opts?) requires path", mode.ErrInvalidArgument)
 	}
@@ -370,63 +263,115 @@ func (w *workspace) fsRead(ctx context.Context, args []any) (any, error) {
 		}
 	}
 
-	absPath, relPath, err := w.resolvePath(rawPath, false)
+	absPath, displayPath, hops, err := w.guard.ResolvePathWithHopsCtx(ctx, rawPath, false)
 	if err != nil {
+		return nil, err
+	}
+	if err := w.guard.CheckOperationWithHops(PathOpRead, rawPath, absPath, displayPath, hops); err != nil {
 		return nil, err
 	}
 
 	info, err := os.Stat(absPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("file not found: %q", relPath)
+			return nil, fmt.Errorf("file not found: %q", displayPath)
 		}
-		return nil, fmt.Errorf("cannot read %q", relPath)
+		return nil, fmt.Errorf("cannot read %q", displayPath)
 	}
 	if info.IsDir() {
-		return nil, fmt.Errorf("cannot read directory %q as a file", relPath)
+		return nil, fmt.Errorf("cannot read directory %q as a file", displayPath)
 	}
 
 	f, err := os.Open(absPath)
 	if err != nil {
-		return nil, fmt.Errorf("open %q failed", relPath)
+		return nil, fmt.Errorf("open %q failed", displayPath)
 	}
 	defer f.Close()
 
+	secrets := w.activeSecrets(ctx)
 	if startLine > 0 || endLine > 0 {
 		if startLine == 0 {
 			startLine = 1
 		}
-		content, truncated, err := readLineRange(ctx, f, startLine, endLine, maxBytes)
+		content, truncated, err := readLineRange(ctx, f, startLine, endLine, maxBytes, secrets)
 		if err != nil {
-			return nil, fmt.Errorf("read %q: %w", relPath, err)
+			return nil, fmt.Errorf("read %q: %w", displayPath, err)
 		}
 		return map[string]any{
-			"path":      relPath,
+			"path":      displayPath,
 			"content":   content,
 			"bytes":     int64(len(content)),
 			"truncated": truncated,
 		}, nil
 	}
 
-	data, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)+1))
+	// Read iteratively with lookahead so multiple redacted secrets shortening the
+	// buffer can never pull an incomplete second secret prefix across maxBytes.
+	content, truncated, err := readRedactedBounded(ctx, f, maxBytes, secrets)
 	if err != nil {
-		return nil, fmt.Errorf("read %q failed", relPath)
-	}
-	truncated := false
-	if len(data) > maxBytes {
-		data = truncateUTF8Bytes(data, maxBytes)
-		truncated = true
+		return nil, fmt.Errorf("read %q failed", displayPath)
 	}
 
 	return map[string]any{
-		"path":      relPath,
-		"content":   string(data),
-		"bytes":     int64(len(data)),
+		"path":      displayPath,
+		"content":   content,
+		"bytes":     int64(len(content)),
 		"truncated": truncated,
 	}, nil
 }
 
-func readLineRange(ctx context.Context, r io.Reader, startLine, endLine, maxBytes int) (string, bool, error) {
+func readRedactedBounded(ctx context.Context, r io.Reader, maxBytes int, secrets *SecretScrubber) (string, bool, error) {
+	lookahead := secrets.MaxSecretLen()
+	rawCap := min(int64(hardReadMaxBytes)+int64(lookahead)+1, int64(maxBytes)*4+int64(lookahead)+4096)
+	if rawCap < int64(maxBytes)+int64(lookahead)+1 {
+		rawCap = int64(maxBytes) + int64(lookahead) + 1
+	}
+
+	var buf bytes.Buffer
+	chunk := make([]byte, min(64*1024, max(4096, maxBytes+lookahead+1)))
+	hitEOF := false
+	hitCap := false
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", false, err
+		}
+		redacted := secrets.Redact(buf.String())
+		if len(redacted) > maxBytes {
+			break
+		}
+		if int64(buf.Len()) >= rawCap {
+			hitCap = true
+			break
+		}
+		want := int(min(int64(len(chunk)), rawCap-int64(buf.Len())))
+		n, err := r.Read(chunk[:want])
+		if n > 0 {
+			buf.Write(chunk[:n])
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				hitEOF = true
+				break
+			}
+			return "", false, err
+		}
+	}
+
+	redactedStr := secrets.Redact(buf.String())
+	if hitCap && !hitEOF {
+		redactedStr = secrets.RedactTrailingPrefix(redactedStr)
+	}
+	redacted := []byte(redactedStr)
+	truncated := !hitEOF
+	if len(redacted) > maxBytes {
+		redacted = truncateUTF8Bytes(redacted, maxBytes)
+		truncated = true
+	}
+	return string(redacted), truncated, nil
+}
+
+func readLineRange(ctx context.Context, r io.Reader, startLine, endLine, maxBytes int, secrets *SecretScrubber) (string, bool, error) {
 	limited := io.LimitReader(r, maxLineScanFileBytes+1)
 	br := bufio.NewReader(limited)
 
@@ -451,6 +396,11 @@ func readLineRange(ctx context.Context, r io.Reader, startLine, endLine, maxByte
 				break
 			}
 			if lineNum >= startLine {
+				// Redact each line BEFORE truncating to maxBytes so a secret at
+				// the truncation boundary never leaks a partial prefix.
+				if secrets != nil {
+					line = secrets.Redact(line)
+				}
 				if out.Len()+len(line) > maxBytes {
 					remaining := maxBytes - out.Len()
 					if remaining > 0 {
@@ -477,6 +427,7 @@ func (w *workspace) fsWrite(ctx context.Context, args []any) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ctx = w.withActiveCWD(ctx)
 	if len(args) < 2 {
 		return nil, fmt.Errorf("%w: fs.write(path, content) requires path and content", mode.ErrInvalidArgument)
 	}
@@ -489,45 +440,47 @@ func (w *workspace) fsWrite(ctx context.Context, args []any) (any, error) {
 		return nil, fmt.Errorf("%w: fs.write content must be a string", mode.ErrInvalidArgument)
 	}
 
-	absPath, relPath, err := w.resolvePath(rawPath, false)
+	absPath, displayPath, hops, err := w.guard.ResolvePathWithHopsCtx(ctx, rawPath, false)
 	if err != nil {
 		return nil, err
 	}
-	if isProtectedGitPath(relPath) {
-		return nil, fmt.Errorf("refusing to write inside protected .git directory: %q", relPath)
+	if err := w.guard.CheckOperationWithHops(PathOpWrite, rawPath, absPath, displayPath, hops); err != nil {
+		return nil, err
 	}
 
 	parentDir := filepath.Dir(absPath)
-	if !isWithinDir(w.root, parentDir) {
-		return nil, fmt.Errorf("path %q escapes workspace", rawPath)
+	if w.guard.Confined() {
+		if _, ok := w.guard.matchRoot(parentDir); !ok {
+			return nil, fmt.Errorf("path %q escapes workspace", rawPath)
+		}
 	}
 	if err := os.MkdirAll(parentDir, 0o755); err != nil {
-		return nil, fmt.Errorf("create parent directories for %q failed", relPath)
+		return nil, fmt.Errorf("create parent directories for %q failed", displayPath)
 	}
 
 	// Re-verify parent symlinks after MkdirAll and ensure target is not protected or a directory.
-	absPath, relPath, err = w.resolvePath(rawPath, false)
+	absPath, displayPath, hops, err = w.guard.ResolvePathWithHopsCtx(ctx, rawPath, false)
 	if err != nil {
 		return nil, err
 	}
-	if isProtectedGitPath(relPath) {
-		return nil, fmt.Errorf("refusing to write inside protected .git directory: %q", relPath)
+	if err := w.guard.CheckOperationWithHops(PathOpWrite, rawPath, absPath, displayPath, hops); err != nil {
+		return nil, err
 	}
 	perm := fs.FileMode(0o644)
 	if info, statErr := os.Stat(absPath); statErr == nil {
 		if info.IsDir() {
-			return nil, fmt.Errorf("cannot overwrite directory %q with a file", relPath)
+			return nil, fmt.Errorf("cannot overwrite directory %q with a file", displayPath)
 		}
 		perm = info.Mode().Perm()
 	}
 
 	data := []byte(content)
 	if err := os.WriteFile(absPath, data, perm); err != nil {
-		return nil, fmt.Errorf("write %q failed", relPath)
+		return nil, fmt.Errorf("write %q failed", displayPath)
 	}
 
 	return map[string]any{
-		"path":  relPath,
+		"path":  displayPath,
 		"bytes": int64(len(data)),
 	}, nil
 }
@@ -536,6 +489,7 @@ func (w *workspace) fsEdit(ctx context.Context, args []any) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ctx = w.withActiveCWD(ctx)
 	if len(args) < 3 {
 		return nil, fmt.Errorf("%w: fs.edit(path, target, replacement, opts?) requires path, target, and replacement", mode.ErrInvalidArgument)
 	}
@@ -567,39 +521,39 @@ func (w *workspace) fsEdit(ctx context.Context, args []any) (any, error) {
 		}
 	}
 
-	absPath, relPath, err := w.resolvePath(rawPath, false)
+	absPath, displayPath, hops, err := w.guard.ResolvePathWithHopsCtx(ctx, rawPath, false)
 	if err != nil {
 		return nil, err
 	}
-	if isProtectedGitPath(relPath) {
-		return nil, fmt.Errorf("refusing to edit inside protected .git directory: %q", relPath)
+	if err := w.guard.CheckOperationWithHops(PathOpEdit, rawPath, absPath, displayPath, hops); err != nil {
+		return nil, err
 	}
 
 	info, err := os.Stat(absPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("file not found: %q", relPath)
+			return nil, fmt.Errorf("file not found: %q", displayPath)
 		}
-		return nil, fmt.Errorf("cannot stat %q", relPath)
+		return nil, fmt.Errorf("cannot stat %q", displayPath)
 	}
 	if info.IsDir() {
-		return nil, fmt.Errorf("cannot edit directory %q", relPath)
+		return nil, fmt.Errorf("cannot edit directory %q", displayPath)
 	}
-	if info.Size() > maxLineScanFileBytes {
-		return nil, fmt.Errorf("file %q exceeds maximum editable size (%d bytes)", relPath, maxLineScanFileBytes)
+	if info.Size() > maxEditFileBytes {
+		return nil, fmt.Errorf("file %q exceeds maximum editable size (%d bytes)", displayPath, maxEditFileBytes)
 	}
 
 	raw, err := os.ReadFile(absPath)
 	if err != nil {
-		return nil, fmt.Errorf("read %q failed", relPath)
+		return nil, fmt.Errorf("read %q failed", displayPath)
 	}
 	src := string(raw)
 	count := strings.Count(src, target)
 	if count == 0 {
-		return nil, fmt.Errorf("target text not found in %q", relPath)
+		return nil, fmt.Errorf("target text not found in %q", displayPath)
 	}
 	if count > 1 && !replaceAll {
-		return nil, fmt.Errorf("target text matched %d times in %q; provide more surrounding context or pass { replaceAll: true }", count, relPath)
+		return nil, fmt.Errorf("target text matched %d times in %q; provide more surrounding context or pass { replaceAll: true }", count, displayPath)
 	}
 
 	var updated string
@@ -613,11 +567,11 @@ func (w *workspace) fsEdit(ctx context.Context, args []any) (any, error) {
 	}
 
 	if err := os.WriteFile(absPath, []byte(updated), info.Mode().Perm()); err != nil {
-		return nil, fmt.Errorf("write edited %q failed", relPath)
+		return nil, fmt.Errorf("write edited %q failed", displayPath)
 	}
 
 	return map[string]any{
-		"path":         relPath,
+		"path":         displayPath,
 		"replacements": int64(replacements),
 	}, nil
 }
@@ -626,6 +580,7 @@ func (w *workspace) fsList(ctx context.Context, args []any) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ctx = w.withActiveCWD(ctx)
 	rawDir := "."
 	if len(args) >= 1 && args[0] != nil {
 		s, ok := args[0].(string)
@@ -669,26 +624,30 @@ func (w *workspace) fsList(ctx context.Context, args []any) (any, error) {
 		}
 	}
 
-	absDir, relDir, err := w.resolvePath(rawDir, true)
+	absDir, displayDir, hops, err := w.guard.ResolvePathWithHopsCtx(ctx, rawDir, true)
 	if err != nil {
 		return nil, err
 	}
+	if err := w.guard.CheckOperationWithHops(PathOpList, rawDir, absDir, displayDir, hops); err != nil {
+		return nil, err
+	}
+
 	info, err := os.Stat(absDir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("directory not found: %q", relDir)
+			return nil, fmt.Errorf("directory not found: %q", displayDir)
 		}
-		return nil, fmt.Errorf("cannot list %q", relDir)
+		return nil, fmt.Errorf("cannot list %q", displayDir)
 	}
 	if !info.IsDir() {
-		return nil, fmt.Errorf("path %q is not a directory", relDir)
+		return nil, fmt.Errorf("path %q is not a directory", displayDir)
 	}
 
 	entries := make([]any, 0)
 	if !recursive {
 		dirEntries, err := os.ReadDir(absDir)
 		if err != nil {
-			return nil, fmt.Errorf("read directory %q failed", relDir)
+			return nil, fmt.Errorf("read directory %q failed", displayDir)
 		}
 		for _, de := range dirEntries {
 			if err := ctx.Err(); err != nil {
@@ -699,20 +658,24 @@ func (w *workspace) fsList(ctx context.Context, args []any) (any, error) {
 				continue
 			}
 			full := filepath.Join(absDir, name)
-			if !w.entryWithinRoot(full, de) {
+			if !w.guard.EntryAllowed(full, de) {
 				continue
+			}
+			if w.guard.IsSensitiveForTraversal(full) {
+				continue
+			}
+			if de.Type()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
+				if resolved, evalErr := filepath.EvalSymlinks(full); evalErr == nil && w.guard.IsSensitiveForTraversal(resolved) {
+					continue
+				}
 			}
 			fi, err := de.Info()
 			if err != nil {
 				continue
 			}
-			relPath := name
-			if relDir != "." {
-				relPath = relDir + "/" + name
-			}
 			entries = append(entries, map[string]any{
 				"name":  name,
-				"path":  relPath,
+				"path":  w.guard.displayPath(full, w.guard.EffectiveCWD(ctx)),
 				"isDir": de.IsDir(),
 				"size":  fi.Size(),
 			})
@@ -741,15 +704,22 @@ func (w *workspace) fsList(ctx context.Context, args []any) (any, error) {
 			}
 			return nil
 		}
-		if !w.entryWithinRoot(path, d) {
+		if !w.guard.EntryAllowed(path, d) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		rel, err := filepath.Rel(w.root, path)
-		if err != nil {
+		if w.guard.IsSensitiveForTraversal(path) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
 			return nil
+		}
+		if !d.IsDir() && d.Type()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
+			if resolved, evalErr := filepath.EvalSymlinks(path); evalErr == nil && w.guard.IsSensitiveForTraversal(resolved) {
+				return nil
+			}
 		}
 		fi, err := d.Info()
 		if err != nil {
@@ -757,7 +727,7 @@ func (w *workspace) fsList(ctx context.Context, args []any) (any, error) {
 		}
 		entries = append(entries, map[string]any{
 			"name":  name,
-			"path":  filepath.ToSlash(rel),
+			"path":  w.guard.displayPath(path, w.guard.EffectiveCWD(ctx)),
 			"isDir": d.IsDir(),
 			"size":  fi.Size(),
 		})
@@ -776,6 +746,7 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ctx = w.withActiveCWD(ctx)
 	if len(args) < 1 {
 		return nil, fmt.Errorf("%w: fs.grep(pattern, opts?) requires pattern", mode.ErrInvalidArgument)
 	}
@@ -848,20 +819,24 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 		}
 	}
 
-	absTarget, relTarget, err := w.resolvePath(searchPath, true)
+	absTarget, displayTarget, hops, err := w.guard.ResolvePathWithHopsCtx(ctx, searchPath, true)
 	if err != nil {
 		return nil, err
 	}
+	if err := w.guard.CheckOperationWithHops(PathOpGrep, searchPath, absTarget, displayTarget, hops); err != nil {
+		return nil, err
+	}
+
 	info, err := os.Stat(absTarget)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("path not found: %q", relTarget)
+			return nil, fmt.Errorf("path not found: %q", displayTarget)
 		}
-		return nil, fmt.Errorf("cannot search %q", relTarget)
+		return nil, fmt.Errorf("cannot search %q", displayTarget)
 	}
 
 	matches := make([]any, 0)
-	scanFile := func(filePath, relPath string) error {
+	scanFile := func(filePath, displayPath string) error {
 		fi, err := os.Stat(filePath)
 		if err != nil || !fi.Mode().IsRegular() || fi.Size() > maxGrepFileBytes {
 			return nil
@@ -892,12 +867,12 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 			lineNo++
 			line := scanner.Text()
 			if matcher(line) {
-				text := line
+				text := w.activeSecrets(ctx).Redact(line)
 				if len(text) > maxGrepLineChars {
 					text = string(truncateUTF8Bytes([]byte(text), maxGrepLineChars)) + "..."
 				}
 				matches = append(matches, map[string]any{
-					"path": relPath,
+					"path": displayPath,
 					"line": int64(lineNo),
 					"text": text,
 				})
@@ -910,7 +885,7 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 	}
 
 	if !info.IsDir() {
-		err := scanFile(absTarget, relTarget)
+		err := scanFile(absTarget, displayTarget)
 		if err != nil && !errors.Is(err, errGrepLimitReached) {
 			return nil, err
 		}
@@ -930,7 +905,13 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 		if d.IsDir() && (strings.EqualFold(d.Name(), ".git") || strings.EqualFold(d.Name(), "node_modules")) {
 			return filepath.SkipDir
 		}
-		if !w.entryWithinRoot(path, d) {
+		if !w.guard.EntryAllowed(path, d) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if w.guard.IsSensitiveForTraversal(path) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -939,11 +920,15 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 		if d.IsDir() {
 			return nil
 		}
-		rel, err := filepath.Rel(w.root, path)
-		if err != nil {
-			return nil
+		// Resolve symlinks to files before reading so a symlink to .env or ~/.ssh/id_rsa is skipped.
+		if d.Type()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
+			if resolved, evalErr := filepath.EvalSymlinks(path); evalErr == nil {
+				if w.guard.IsSensitiveForTraversal(resolved) {
+					return nil
+				}
+			}
 		}
-		return scanFile(path, filepath.ToSlash(rel))
+		return scanFile(path, w.guard.displayPath(path, w.guard.EffectiveCWD(ctx)))
 	})
 	if walkErr != nil && !errors.Is(walkErr, errGrepLimitReached) {
 		return nil, walkErr
@@ -957,6 +942,7 @@ func (w *workspace) fsStat(ctx context.Context, args []any) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ctx = w.withActiveCWD(ctx)
 	if len(args) < 1 {
 		return nil, fmt.Errorf("%w: fs.stat(path) requires path", mode.ErrInvalidArgument)
 	}
@@ -965,7 +951,7 @@ func (w *workspace) fsStat(ctx context.Context, args []any) (any, error) {
 		return nil, fmt.Errorf("%w: fs.stat path must be a string", mode.ErrInvalidArgument)
 	}
 
-	absPath, _, err := w.resolvePath(rawPath, true)
+	absPath, _, err := w.guard.ResolvePathCtx(ctx, rawPath, true)
 	if err != nil {
 		return nil, err
 	}
@@ -991,6 +977,7 @@ func (w *workspace) fsRemove(ctx context.Context, args []any) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ctx = w.withActiveCWD(ctx)
 	if len(args) < 1 {
 		return nil, fmt.Errorf("%w: fs.remove(path) requires path", mode.ErrInvalidArgument)
 	}
@@ -999,102 +986,62 @@ func (w *workspace) fsRemove(ctx context.Context, args []any) (any, error) {
 		return nil, fmt.Errorf("%w: fs.remove path must be a non-empty string", mode.ErrInvalidArgument)
 	}
 
-	targetPath, relPath, err := w.resolveLeafPath(rawPath)
+	targetPath, displayPath, hops, err := w.guard.ResolveLeafPathWithHopsCtx(ctx, rawPath)
 	if err != nil {
 		return nil, err
 	}
-	if isProtectedGitPath(relPath) {
-		return nil, fmt.Errorf("refusing to remove protected .git path: %q", relPath)
+	if err := w.guard.CheckOperationWithHops(PathOpRemove, rawPath, targetPath, displayPath, hops); err != nil {
+		return nil, err
 	}
 
 	linfo, err := os.Lstat(targetPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return map[string]any{
-				"path":    relPath,
+				"path":    displayPath,
 				"removed": false,
 			}, nil
 		}
-		return nil, fmt.Errorf("remove %q failed", relPath)
+		return nil, fmt.Errorf("remove %q failed", displayPath)
 	}
 
 	// For symlinks and irregular reparse points (such as Windows junctions),
 	// verify confinement and unlink only the link itself rather than deleting its target.
 	if linfo.Mode()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
-		if _, err := w.resolveLinksFromRoot(targetPath, rawPath); err != nil {
+		if err := w.guard.CheckLinkTargetConfined(targetPath, rawPath); err != nil {
 			return nil, err
 		}
 		if err := os.Remove(targetPath); err != nil {
-			return nil, fmt.Errorf("remove %q failed", relPath)
+			return nil, fmt.Errorf("remove %q failed", displayPath)
 		}
 		return map[string]any{
-			"path":    relPath,
+			"path":    displayPath,
 			"removed": true,
 		}, nil
 	}
 
+	// Before recursively deleting a directory tree, verify no descendant triggers
+	// a sensitive-path or write-protection guardrail (without following symlinks).
+	if linfo.IsDir() {
+		if err := w.guard.CheckRemoveTree(ctx, targetPath); err != nil {
+			return nil, err
+		}
+	}
+
 	if err := os.RemoveAll(targetPath); err != nil {
-		return nil, fmt.Errorf("remove %q failed", relPath)
+		return nil, fmt.Errorf("remove %q failed", displayPath)
 	}
 	return map[string]any{
-		"path":    relPath,
+		"path":    displayPath,
 		"removed": true,
 	}, nil
-}
-
-// resolveLeafPath resolves the parent directory of rawPath within w.root without
-// following a symlink at the final path component itself.
-func (w *workspace) resolveLeafPath(rawPath string) (absPath string, relSlash string, err error) {
-	if strings.ContainsRune(rawPath, '\x00') {
-		return "", "", fmt.Errorf("path %q contains NUL byte", rawPath)
-	}
-	trimmed := strings.TrimSpace(rawPath)
-	if trimmed == "" || trimmed == "." {
-		return "", "", fmt.Errorf("path %q refers to workspace root", rawPath)
-	}
-
-	var candidate string
-	if isAbsolutePathLike(trimmed) {
-		cleanedAbs := filepath.Clean(filepath.FromSlash(trimmed))
-		if !filepath.IsAbs(cleanedAbs) || !isWithinDir(w.root, cleanedAbs) {
-			return "", "", fmt.Errorf("path %q is outside workspace", rawPath)
-		}
-		candidate = cleanedAbs
-	} else {
-		normalized := filepath.FromSlash(strings.ReplaceAll(trimmed, `\`, `/`))
-		candidate = filepath.Join(w.root, normalized)
-		if !isWithinDir(w.root, candidate) {
-			return "", "", fmt.Errorf("path %q escapes workspace", rawPath)
-		}
-	}
-
-	if candidate == w.root {
-		return "", "", fmt.Errorf("path %q refers to workspace root", rawPath)
-	}
-
-	resolvedParent, err := w.resolveWithinRoot(filepath.Dir(candidate), rawPath)
-	if err != nil {
-		return "", "", err
-	}
-	leaf := filepath.Base(candidate)
-	if leaf == "" || leaf == "." || leaf == ".." {
-		return "", "", fmt.Errorf("path %q escapes workspace", rawPath)
-	}
-	target := filepath.Join(resolvedParent, leaf)
-	if !isWithinDir(w.root, target) || target == w.root {
-		return "", "", fmt.Errorf("path %q escapes workspace", rawPath)
-	}
-	rel, err := filepath.Rel(w.root, target)
-	if err != nil {
-		return "", "", fmt.Errorf("path %q escapes workspace", rawPath)
-	}
-	return target, filepath.ToSlash(rel), nil
 }
 
 func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ctx = w.withActiveCWD(ctx)
 	if len(args) < 1 {
 		return nil, fmt.Errorf("%w: exec.run(cmd, args?, opts?) requires cmd", mode.ErrInvalidArgument)
 	}
@@ -1119,10 +1066,12 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 		}
 	}
 
-	cwdAbs := w.root
-	timeout := defaultExecTimeout
+	cwdAbs := w.guard.EffectiveCWD(ctx)
+	var timeout time.Duration
+	hasExplicitTimeout := false
 	maxOutput := defaultExecMaxOutput
 	var stdinText string
+	quiet := false
 
 	if len(args) >= 3 && args[2] != nil {
 		opts, ok := args[2].(map[string]any)
@@ -1134,22 +1083,27 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 			if !ok {
 				return nil, fmt.Errorf("%w: exec.run opts.cwd must be a string", mode.ErrInvalidArgument)
 			}
-			resolvedCwd, relCwd, err := w.resolvePath(cwdStr, true)
+			resolvedCwd, displayCwd, err := w.guard.ResolvePathCtx(ctx, cwdStr, true)
 			if err != nil {
 				return nil, err
 			}
 			fi, err := os.Stat(resolvedCwd)
 			if err != nil || !fi.IsDir() {
-				return nil, fmt.Errorf("exec cwd %q is not an existing directory", relCwd)
+				return nil, fmt.Errorf("exec cwd %q is not an existing directory", displayCwd)
 			}
 			cwdAbs = resolvedCwd
 		}
 		if v, exists := opts["timeoutMs"]; exists && v != nil {
-			ms, err := toPositiveInt(v, "timeoutMs")
+			ms, err := toNonNegativeInt(v, "timeoutMs")
 			if err != nil {
 				return nil, err
 			}
-			timeout = min(time.Duration(ms)*time.Millisecond, maxExecTimeout)
+			if ms > 0 {
+				const maxTimeoutMs = int64(math.MaxInt64 / time.Millisecond)
+				clamped := min(int64(ms), maxTimeoutMs)
+				timeout = time.Duration(clamped) * time.Millisecond
+				hasExplicitTimeout = true
+			}
 		}
 		if v, exists := opts["maxOutputBytes"]; exists && v != nil {
 			n, err := toPositiveInt(v, "maxOutputBytes")
@@ -1165,35 +1119,111 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 			}
 			stdinText = s
 		}
+		if v, exists := opts["quiet"]; exists && v != nil {
+			b, ok := v.(bool)
+			if !ok {
+				return nil, fmt.Errorf("%w: exec.run opts.quiet must be a boolean", mode.ErrInvalidArgument)
+			}
+			quiet = b
+		}
 	}
 
-	runCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	state := w.activeState(ctx)
+	secrets := w.activeSecrets(ctx)
+	resolvedCmd := resolveCommandPath(cmdName, cwdAbs, state)
+	if resolvedCmd == "" && !strings.ContainsAny(cmdName, `/\`) {
+		notFoundErr := &exec.Error{Name: cmdName, Err: exec.ErrNotFound}
+		msg := secrets.Redact(notFoundErr.Error())
+		if hint := unixBuiltinHint(cmdName); hint != "" {
+			return nil, fmt.Errorf("exec %q failed: %s (hint: %s)", cmdName, msg, hint)
+		}
+		return nil, fmt.Errorf("exec %q failed: %s", cmdName, msg)
+	}
+	if runtime.GOOS == "windows" {
+		if err := ValidateBatchArgs(cmdName, resolvedCmd, cmdArgs); err != nil {
+			return nil, err
+		}
+	}
 
-	cmd := exec.CommandContext(runCtx, cmdName, cmdArgs...)
+	runCtx := ctx
+	var cancel context.CancelFunc
+	if hasExplicitTimeout {
+		runCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
+	// Build child env from per-window isolated env (never mutating host os.Environ),
+	// always scrubbing doro API keys and attaching recursion-guard markers.
+	windowEnv := state.Environ()
+	secrets.AddFromEnv(os.Environ())
+
+	execTarget := cmdName
+	if resolvedCmd != "" {
+		execTarget = resolvedCmd
+	}
+	cmd := exec.CommandContext(runCtx, execTarget, cmdArgs...)
+	if resolvedCmd != "" && len(cmd.Args) > 0 {
+		cmd.Args[0] = cmdName
+	}
+	if runtime.GOOS == "windows" {
+		if err := ValidateBatchArgs(cmdName, cmd.Path, cmdArgs); err != nil {
+			return nil, err
+		}
+	}
 	cmd.Dir = cwdAbs
-	cmd.Env = w.childEnv(os.Environ())
+	cmd.Env = secrets.ScrubEnv(w.childEnv(windowEnv))
 	cmd.WaitDelay = execProcessWaitDelay
 
-	stdoutBuf := &limitedBuffer{limit: maxOutput}
-	stderrBuf := &limitedBuffer{limit: maxOutput}
-	cmd.Stdout = stdoutBuf
-	cmd.Stderr = stderrBuf
+	procTree := prepareProcessTree(cmd)
+
+	lookahead := secrets.MaxSecretLen()
+	captureLimit := min(maxOutput+lookahead, hardExecMaxOutput+lookahead)
+	stdoutBuf := &limitedBuffer{limit: captureLimit}
+	stderrBuf := &limitedBuffer{limit: captureLimit}
+
+	var stdoutStream, stderrStream *redactingStreamWriter
+	if w.onExecOutput != nil && !quiet {
+		stdoutStream = newRedactingStreamWriter("stdout", maxOutput, secrets, w.onExecOutput)
+		stderrStream = newRedactingStreamWriter("stderr", maxOutput, secrets, w.onExecOutput)
+		cmd.Stdout = io.MultiWriter(stdoutBuf, stdoutStream)
+		cmd.Stderr = io.MultiWriter(stderrBuf, stderrStream)
+	} else {
+		cmd.Stdout = stdoutBuf
+		cmd.Stderr = stderrBuf
+	}
 	if stdinText != "" {
 		cmd.Stdin = strings.NewReader(stdinText)
 	}
 
 	start := time.Now()
-	err := cmd.Run()
+	var err error
+	if startErr := cmd.Start(); startErr != nil {
+		procTree.close(false)
+		err = startErr
+	} else {
+		_ = procTree.afterStart()
+		err = cmd.Wait()
+		procTree.close(runCtx.Err() != nil)
+	}
 	durationMs := time.Since(start).Milliseconds()
 
-	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+	stdoutStr, stdoutTruncated := finalizeExecStream(stdoutBuf, maxOutput, secrets)
+	stderrStr, stderrTruncated := finalizeExecStream(stderrBuf, maxOutput, secrets)
+
+	if stdoutStream != nil {
+		stdoutStream.Flush(stdoutTruncated || runCtx.Err() != nil)
+	}
+	if stderrStream != nil {
+		stderrStream.Flush(stderrTruncated || runCtx.Err() != nil)
+	}
+
+	if hasExplicitTimeout && errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 		return map[string]any{
 			"exitCode":        int64(-1),
-			"stdout":          stdoutBuf.String(),
-			"stderr":          stderrBuf.String(),
-			"stdoutTruncated": stdoutBuf.Truncated(),
-			"stderrTruncated": stderrBuf.Truncated(),
+			"stdout":          stdoutStr,
+			"stderr":          stderrStr,
+			"stdoutTruncated": stdoutTruncated,
+			"stderrTruncated": stderrTruncated,
 			"timedOut":        true,
 			"durationMs":      durationMs,
 		}, nil
@@ -1208,24 +1238,274 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 		if errors.As(err, &exitErr) {
 			exitCode = int64(exitErr.ExitCode())
 		} else {
-			return nil, fmt.Errorf("exec %q failed: %w", cmdName, err)
+			msg := secrets.Redact(err.Error())
+			if errors.Is(err, exec.ErrNotFound) {
+				if hint := unixBuiltinHint(cmdName); hint != "" {
+					return nil, fmt.Errorf("exec %q failed: %s (hint: %s)", cmdName, msg, hint)
+				}
+			}
+			return nil, fmt.Errorf("exec %q failed: %s", cmdName, msg)
 		}
 	}
 
 	return map[string]any{
 		"exitCode":        exitCode,
-		"stdout":          stdoutBuf.String(),
-		"stderr":          stderrBuf.String(),
-		"stdoutTruncated": stdoutBuf.Truncated(),
-		"stderrTruncated": stderrBuf.Truncated(),
+		"stdout":          stdoutStr,
+		"stderr":          stderrStr,
+		"stdoutTruncated": stdoutTruncated,
+		"stderrTruncated": stderrTruncated,
 		"timedOut":        false,
 		"durationMs":      durationMs,
 	}, nil
 }
 
+func finalizeExecStream(buf *limitedBuffer, maxOutput int, secrets *SecretScrubber) (string, bool) {
+	raw, captureTruncated := buf.Snapshot()
+	decoded := decodeProcessOutput(raw)
+	redactedStr := secrets.Redact(decoded)
+	if captureTruncated {
+		redactedStr = secrets.RedactTrailingPrefix(redactedStr)
+	}
+	redacted := []byte(redactedStr)
+	truncated := captureTruncated
+	if len(redacted) > maxOutput {
+		redacted = truncateUTF8Bytes(redacted, maxOutput)
+		truncated = true
+	}
+	return string(redacted), truncated
+}
+
+func resolveCommandPath(cmdName, cwdAbs string, state *WindowState) string {
+	if state == nil || strings.TrimSpace(cmdName) == "" {
+		return ""
+	}
+	hasSep := strings.ContainsAny(cmdName, `/\`)
+	if runtime.GOOS == "windows" {
+		pathExt, _ := state.EnvGet("PATHEXT")
+		if strings.TrimSpace(pathExt) == "" {
+			pathExt = ".COM;.EXE;.BAT;.CMD"
+		}
+		var exts []string
+		for _, e := range strings.Split(pathExt, ";") {
+			e = strings.TrimSpace(e)
+			if e == "" {
+				continue
+			}
+			if !strings.HasPrefix(e, ".") {
+				e = "." + e
+			}
+			exts = append(exts, e)
+		}
+		findWin := func(base string) string {
+			if filepath.Ext(base) != "" {
+				if fi, err := os.Stat(base); err == nil && !fi.IsDir() {
+					return base
+				}
+			}
+			for _, ext := range exts {
+				cand := base + ext
+				if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+					return cand
+				}
+			}
+			return ""
+		}
+		if hasSep {
+			base := cmdName
+			if !filepath.IsAbs(base) {
+				base = filepath.Join(cwdAbs, base)
+			}
+			return findWin(base)
+		}
+		pathVal, ok := state.EnvGet("PATH")
+		if !ok || strings.TrimSpace(pathVal) == "" {
+			return ""
+		}
+		for _, dir := range filepath.SplitList(pathVal) {
+			// Skip empty or relative PATH entries (such as ".") to preserve Go's
+			// os/exec.ErrDot protection against workspace-planted executable hijacking.
+			if dir == "" || !filepath.IsAbs(dir) {
+				continue
+			}
+			if found := findWin(filepath.Join(dir, cmdName)); found != "" {
+				return found
+			}
+		}
+		return ""
+	}
+
+	// Unix: resolve explicit relative/absolute paths or search absolute window PATH dirs.
+	isExec := func(p string) bool {
+		fi, err := os.Stat(p)
+		return err == nil && !fi.IsDir() && fi.Mode().Perm()&0o111 != 0
+	}
+	if hasSep {
+		base := cmdName
+		if !filepath.IsAbs(base) {
+			base = filepath.Join(cwdAbs, base)
+		}
+		if isExec(base) {
+			return base
+		}
+		return ""
+	}
+	pathVal, ok := state.EnvGet("PATH")
+	if !ok || strings.TrimSpace(pathVal) == "" {
+		return ""
+	}
+	for _, dir := range filepath.SplitList(pathVal) {
+		// Skip empty or relative PATH entries (preserving os/exec.ErrDot protection).
+		if dir == "" || !filepath.IsAbs(dir) {
+			continue
+		}
+		cand := filepath.Join(dir, cmdName)
+		if isExec(cand) {
+			return cand
+		}
+	}
+	return ""
+}
+
+type redactingStreamWriter struct {
+	mu       sync.Mutex
+	stream   string
+	secrets  *SecretScrubber
+	emit     func(stream, chunk string)
+	rawBuf   []byte
+	textBuf  string
+	holdback int
+	maxBytes int
+	emitted  int
+	capped   bool
+}
+
+func newRedactingStreamWriter(stream string, maxBytes int, secrets *SecretScrubber, emit func(stream, chunk string)) *redactingStreamWriter {
+	hold := 0
+	if secrets != nil {
+		if m := secrets.MaxSecretLen(); m > 1 {
+			// Never cap holdback below MaxSecretLen()-1 so arbitrarily long secrets
+			// split across multiple writes are always buffered until full redaction.
+			hold = m - 1
+		}
+	}
+	return &redactingStreamWriter{
+		stream:   stream,
+		secrets:  secrets,
+		emit:     emit,
+		holdback: hold,
+		maxBytes: maxBytes,
+	}
+}
+
+func (w *redactingStreamWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 || w.emit == nil {
+		return len(p), nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.capped {
+		return len(p), nil
+	}
+
+	w.rawBuf = append(w.rawBuf, p...)
+	// Decode immediately when valid UTF-8; for Windows legacy code pages (e.g. CP936),
+	// flush up to the last newline (or cap at 4 KiB) so multi-byte characters stay intact.
+	var decoded string
+	if utf8.Valid(w.rawBuf) {
+		decoded = string(w.rawBuf)
+		w.rawBuf = w.rawBuf[:0]
+	} else if idx := bytes.LastIndexByte(w.rawBuf, '\n'); idx >= 0 {
+		decoded = decodeProcessOutput(w.rawBuf[:idx+1])
+		w.rawBuf = append(w.rawBuf[:0], w.rawBuf[idx+1:]...)
+	} else if len(w.rawBuf) >= 4096 {
+		decoded = decodeProcessOutput(w.rawBuf)
+		w.rawBuf = w.rawBuf[:0]
+	}
+
+	if decoded != "" {
+		w.pushDecodedLocked(decoded)
+	}
+	return len(p), nil
+}
+
+func (w *redactingStreamWriter) emitBoundedLocked(chunk string) {
+	if chunk == "" || w.capped {
+		return
+	}
+	if w.maxBytes > 0 {
+		rem := w.maxBytes - w.emitted
+		if rem <= 0 {
+			w.capped = true
+			return
+		}
+		if len(chunk) > rem {
+			chunk = string(truncateUTF8Bytes([]byte(chunk), rem))
+			w.capped = true
+		}
+	}
+	if chunk != "" {
+		w.emitted += len(chunk)
+		w.emit(w.stream, chunk)
+	}
+}
+
+func (w *redactingStreamWriter) pushDecodedLocked(decoded string) {
+	w.textBuf += decoded
+	if w.secrets != nil {
+		w.textBuf = w.secrets.Redact(w.textBuf)
+	}
+	if w.holdback <= 0 {
+		if w.textBuf != "" {
+			w.emitBoundedLocked(w.textBuf)
+			w.textBuf = ""
+		}
+		return
+	}
+	if len(w.textBuf) > w.holdback {
+		cut := len(w.textBuf) - w.holdback
+		// Keep UTF-8 boundary intact.
+		for cut > 0 && !utf8.RuneStart(w.textBuf[cut]) {
+			cut--
+		}
+		if cut > 0 {
+			w.emitBoundedLocked(w.textBuf[:cut])
+			w.textBuf = w.textBuf[cut:]
+		}
+	}
+}
+
+func (w *redactingStreamWriter) Flush(truncated bool) {
+	if w.emit == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.capped {
+		w.rawBuf = nil
+		w.textBuf = ""
+		return
+	}
+	if len(w.rawBuf) > 0 {
+		w.textBuf += decodeProcessOutput(w.rawBuf)
+		w.rawBuf = w.rawBuf[:0]
+	}
+	if w.textBuf != "" {
+		if w.secrets != nil {
+			w.textBuf = w.secrets.Redact(w.textBuf)
+			if truncated {
+				w.textBuf = w.secrets.RedactTrailingPrefix(w.textBuf)
+			}
+		}
+		w.emitBoundedLocked(w.textBuf)
+		w.textBuf = ""
+	}
+}
+
 type limitedBuffer struct {
 	mu        sync.Mutex
-	limit     int
+	limit     int // internal capture limit (includes secret lookahead)
 	buf       bytes.Buffer
 	truncated bool
 }
@@ -1252,34 +1532,10 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (b *limitedBuffer) Truncated() bool {
+func (b *limitedBuffer) Snapshot() ([]byte, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.truncated
-}
-
-func (b *limitedBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	data := slices.Clone(b.buf.Bytes())
-	if b.truncated {
-		data = truncateUTF8Bytes(data, len(data))
-	}
-	return string(data)
-}
-
-func (w *workspace) entryWithinRoot(fullPath string, d fs.DirEntry) bool {
-	if !isWithinDir(w.root, fullPath) {
-		return false
-	}
-	// Resolve symlinks, Windows NTFS directory junctions (fs.ModeIrregular),
-	// and directories so escaping links/junctions can never be listed or traversed.
-	if d.IsDir() || d.Type()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
-		if _, err := w.resolveLinksFromRoot(fullPath, d.Name()); err != nil {
-			return false
-		}
-	}
-	return true
+	return slices.Clone(b.buf.Bytes()), b.truncated
 }
 
 func shouldSkipDefaultDir(name string, isDir, includeHidden bool) bool {
@@ -1290,35 +1546,6 @@ func shouldSkipDefaultDir(name string, isDir, includeHidden bool) bool {
 		return true
 	}
 	return false
-}
-
-func isProtectedGitPath(relSlash string) bool {
-	lower := strings.ToLower(relSlash)
-	return lower == ".git" || strings.HasPrefix(lower, ".git/")
-}
-
-func isAbsolutePathLike(p string) bool {
-	if filepath.IsAbs(p) || strings.HasPrefix(p, "/") || strings.HasPrefix(p, `\`) {
-		return true
-	}
-	if len(p) >= 2 && p[1] == ':' && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) {
-		return true
-	}
-	return false
-}
-
-func isWithinDir(root, candidate string) bool {
-	rel, err := filepath.Rel(root, candidate)
-	if err != nil {
-		return false
-	}
-	if rel == "." {
-		return true
-	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return false
-	}
-	return true
 }
 
 func toPositiveInt(v any, field string) (int, error) {
@@ -1335,6 +1562,23 @@ func toPositiveInt(v any, field string) (int, error) {
 		return int(n), nil
 	default:
 		return 0, fmt.Errorf("%w: %s must be a positive integer", mode.ErrInvalidArgument, field)
+	}
+}
+
+func toNonNegativeInt(v any, field string) (int, error) {
+	switch n := v.(type) {
+	case int64:
+		if n < 0 {
+			return 0, fmt.Errorf("%w: %s must be >= 0 (got %d)", mode.ErrInvalidArgument, field, n)
+		}
+		return int(n), nil
+	case float64:
+		if n < 0 || n != float64(int64(n)) {
+			return 0, fmt.Errorf("%w: %s must be a non-negative integer", mode.ErrInvalidArgument, field)
+		}
+		return int(n), nil
+	default:
+		return 0, fmt.Errorf("%w: %s must be a non-negative integer", mode.ErrInvalidArgument, field)
 	}
 }
 

@@ -59,6 +59,36 @@ func TestSecretScrubberEnvAndRedaction(t *testing.T) {
 	}
 }
 
+func TestShortPlaceholderSecretPreservesNestingAndOrdinaryOutput(t *testing.T) {
+	baseEnv := []string{
+		"PATH=/usr/bin",
+		"CI=1",
+		"NODE_ENV=test",
+		"DORO_NESTED=1",
+		"DORO_NESTING_DEPTH=1",
+		"DORO_API_KEY=1",
+		"OPENAI_API_KEY=test",
+	}
+
+	scrubber := NewSecretScrubberFromEnv(baseEnv, "1", "test")
+	scrubbed := scrubber.ScrubEnv(baseEnv)
+	joined := strings.Join(scrubbed, "\n")
+
+	for _, forbidden := range []string{"DORO_API_KEY=", "OPENAI_API_KEY="} {
+		if strings.Contains(joined, forbidden) {
+			t.Errorf("ScrubEnv should still strip reserved var %q:\n%s", forbidden, joined)
+		}
+	}
+	for _, kept := range []string{"CI=1", "NODE_ENV=test", "DORO_NESTED=1", "DORO_NESTING_DEPTH=1"} {
+		if !strings.Contains(joined, kept) {
+			t.Errorf("ScrubEnv corrupted unrelated/internal var %q:\n%s", kept, joined)
+		}
+	}
+	if got := scrubber.Redact("version 1.1 latest"); got != "version 1.1 latest" {
+		t.Fatalf("short placeholder key corrupted ordinary output: %q", got)
+	}
+}
+
 func TestExecRunStripsAPIKeysAndRedactsOutputAndWidensStreamCap(t *testing.T) {
 	wsDir := t.TempDir()
 

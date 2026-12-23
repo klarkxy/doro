@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -651,6 +653,132 @@ func TestWorkspaceDoroJSONRejectsAPIKeyAndAllowlist(t *testing.T) {
 	}); err == nil || !strings.Contains(err.Error(), "~/.doro/config.json") {
 		t.Fatalf("expected error rejecting workspace allowed_paths, got: %v", err)
 	}
+
+	// 3. Workspace <WorkDir>/.doro.json MUST NOT override workdirs or confine_workdir.
+	for _, body := range []string{
+		`{"workdirs":["/"]}`,
+		`{"confine_workdir":false}`,
+	} {
+		if err := os.WriteFile(filepath.Join(wsDir, ".doro.json"), []byte(body), 0o600); err != nil {
+			t.Fatalf("write .doro.json %s: %v", body, err)
+		}
+		if _, err := ResolveWorkspaceConfig(WorkspaceConfigOptions{
+			WorkDir: wsDir,
+			Getenv:  mapEnv(map[string]string{"HOME": homeDir}),
+		}); err == nil || !strings.Contains(err.Error(), "workdirs or confine_workdir") {
+			t.Fatalf("expected error rejecting workspace %s, got: %v", body, err)
+		}
+	}
+
+	// 4. Explicit --config pointing to a user-level file outside workspace named .doro.json IS allowed.
+	userDotDoro := filepath.Join(homeDir, ".doro.json")
+	if err := os.WriteFile(userDotDoro, []byte(`{"provider":"openai","model":"gpt-user","api_key":"sk-user-explicit-12345"}`), 0o600); err != nil {
+		t.Fatalf("write user ~/.doro.json: %v", err)
+	}
+	userCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		ConfigPath: userDotDoro,
+		WorkDir:    wsDir,
+		Getenv:     mapEnv(map[string]string{"HOME": homeDir}),
+	})
+	if err != nil || userCfg.Model != "gpt-user" || userCfg.APIKey != "sk-user-explicit-12345" {
+		t.Fatalf("explicit outside .doro.json should succeed, got cfg=%+v err=%v", userCfg, err)
+	}
+}
+
+func TestUserConfigWorkDirsResolvesPrimaryWorkDirDoroJSON(t *testing.T) {
+	parent := t.TempDir()
+	homeDir := filepath.Join(parent, "home")
+	launchDir := filepath.Join(parent, "launch")
+	projA := filepath.Join(parent, "proj-a")
+	for _, d := range []string{filepath.Join(homeDir, ".doro"), launchDir, projA} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	userCfgJSON, _ := json.Marshal(map[string]any{
+		"provider": "openai",
+		"api_key":  "sk-home-user-key-9999",
+		"workdirs": []string{projA},
+	})
+	if err := os.WriteFile(filepath.Join(homeDir, ".doro", "config.json"), userCfgJSON, 0o600); err != nil {
+		t.Fatalf("write ~/.doro/config.json: %v", err)
+	}
+
+	// 1. If <projA>/.doro.json contains api_key, launching from launchDir MUST still reject it!
+	if err := os.WriteFile(filepath.Join(projA, ".doro.json"), []byte(`{"api_key":"sk-bad-in-proja-12345"}`), 0o600); err != nil {
+		t.Fatalf("write projA/.doro.json: %v", err)
+	}
+	app, _, stderr := newTestApp("", mapEnv(map[string]string{"HOME": homeDir}))
+	app.WorkDir = launchDir
+	if code := app.Run([]string{"-p", "hi"}); code != 2 || !strings.Contains(stderr.String(), "api_key") {
+		t.Fatalf("expected startup rejection for projA/.doro.json api_key, got code=%d stderr=%q", code, stderr.String())
+	}
+
+	// 2. Non-secret model & custom protected_paths in <projA>/.doro.json apply cleanly.
+	if err := os.WriteFile(filepath.Join(projA, ".doro.json"), []byte(`{"model":"proj-a-model","guardrails":{"protected_paths":["*.vault"]}}`), 0o600); err != nil {
+		t.Fatalf("write valid projA/.doro.json: %v", err)
+	}
+	var gotInv AgentInvocation
+	app, _, stderr = newTestApp("", mapEnv(map[string]string{"HOME": homeDir}))
+	app.WorkDir = launchDir
+	app.AgentHandler = func(ctx context.Context, inv AgentInvocation) int {
+		gotInv = inv
+		return 0
+	}
+	if code := app.Run([]string{"-p", "hi"}); code != 0 {
+		t.Fatalf("expected success with valid projA/.doro.json: code=%d stderr=%q", code, stderr.String())
+	}
+	if gotInv.ModelConfig.Model != "proj-a-model" || gotInv.EffectiveConfig.WorkDir != projA {
+		t.Fatalf("expected projA model & workdir, got model=%q workdir=%q", gotInv.ModelConfig.Model, gotInv.EffectiveConfig.WorkDir)
+	}
+}
+
+func TestCLIDefaultSessionHandlesMultiMBFileAndMCPPayload(t *testing.T) {
+	wsDir := t.TempDir()
+	// 2 MiB file (> old 1 MiB mode.DefaultMaxInputBytes).
+	bigBytes := strings.Repeat("log-line-payload!\n", 120000) // ~2.16 MiB
+	if err := os.WriteFile(filepath.Join(wsDir, "big.log"), []byte(bigBytes), 0o600); err != nil {
+		t.Fatalf("write big.log: %v", err)
+	}
+	scriptPath := filepath.Join(wsDir, "read_big.js")
+	if err := os.WriteFile(scriptPath, []byte(`const r = await require("fs").read("big.log"); ({ bytes: r.bytes, truncated: r.truncated })`), 0o600); err != nil {
+		t.Fatalf("write read_big.js: %v", err)
+	}
+
+	app, stdout, stderr := newTestApp("", emptyEnv)
+	if code := app.Run([]string{"run", "--preset", "coding", "--workdir", wsDir, scriptPath}); code != 0 {
+		t.Fatalf("doro run multi-MB fs.read failed: code=%d stderr=%q", code, stderr.String())
+	}
+	var res map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout.String())), &res); err != nil {
+		t.Fatalf("unmarshal stdout %q: %v", stdout.String(), err)
+	}
+	if int(res["bytes"].(float64)) != len(bigBytes) || res["truncated"] != false {
+		t.Fatalf("unexpected multi-MB fs.read result: %#v", res)
+	}
+
+	// 2 MiB downstream MCP payload (> old 1 MiB InputLimits and > old 256 KiB MCP cap).
+	srv := mcp.NewServer(&mcp.Implementation{Name: "big-mcp", Version: "1.0.0"}, nil)
+	mcp.AddTool(srv, &mcp.Tool{Name: "big2m", Description: "2MiB text"}, func(ctx context.Context, _ *mcp.CallToolRequest, _ map[string]any) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: strings.Repeat("M", 2*1024*1024)}},
+		}, nil, nil
+	})
+	ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil))
+	defer ts.Close()
+
+	mcpScript := filepath.Join(wsDir, "call_big_mcp.js")
+	if err := os.WriteFile(mcpScript, []byte(`const s = await require("mcp/mock").call("big2m", {}); s.length`), 0o600); err != nil {
+		t.Fatalf("write call_big_mcp.js: %v", err)
+	}
+	app, stdout, stderr = newTestApp("", emptyEnv)
+	if code := app.Run([]string{"run", "--mcp-server", "mock=" + ts.URL, mcpScript}); code != 0 {
+		t.Fatalf("doro run 2MiB MCP call failed: code=%d stderr=%q", code, stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != "2097152" {
+		t.Fatalf("2MiB MCP stdout = %q, want 2097152", stdout.String())
+	}
 }
 
 func TestMultiWorkDirConfineFlagConfigAndMaxStepsZero(t *testing.T) {
@@ -732,16 +860,46 @@ func TestMultiWorkDirConfineFlagConfigAndMaxStepsZero(t *testing.T) {
 		t.Fatalf("config workdirs/confine not applied: %+v", effCfg)
 	}
 
-	// 4. --max-steps 0 is accepted (unlimited) while --max-steps -1 is rejected.
+	// 4. --max-steps 0 is accepted (unlimited) and runs past DefaultAgentMaxSteps (32) in defaultRunAgent,
+	// while --max-steps -1 is rejected.
 	envWithKey := mapEnv(map[string]string{"DORO_API_KEY": "sk-test-max-steps"})
-	app, _, stderr = newTestApp("", envWithKey)
-	called := false
-	app.AgentHandler = func(ctx context.Context, inv AgentInvocation) int {
-		called = true
-		return 0
+	stepCount := 0
+	var handlers []func(context.Context, llm.Request, func(llm.Event) error) (llm.Response, error)
+	for i := 0; i < 34; i++ {
+		callID := fmt.Sprintf("call-%d", i+1)
+		handlers = append(handlers, func(_ context.Context, _ llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			stepCount++
+			tc := llm.ToolCall{
+				ID:        callID,
+				Name:      "run_code",
+				Arguments: json.RawMessage(`{"code":"1 + 1"}`),
+			}
+			_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
+			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonToolUse})
+			return llm.Response{
+				Model:      "mock-model",
+				ToolCalls:  []llm.ToolCall{tc},
+				StopReason: llm.StopReasonToolUse,
+			}, nil
+		})
 	}
-	if code := app.Run([]string{"-p", "hi", "--max-steps", "0"}); code != 0 || !called {
-		t.Fatalf("--max-steps 0 should succeed: code=%d called=%v stderr=%q", code, called, stderr.String())
+	handlers = append(handlers, func(_ context.Context, _ llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+		stepCount++
+		_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "done-after-34-tools"})
+		_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
+		return llm.Response{
+			Model:      "mock-model",
+			Content:    "done-after-34-tools",
+			StopReason: llm.StopReasonEndTurn,
+		}, nil
+	})
+	app, stdout, stderr = newTestApp("", envWithKey)
+	app.LLMClient = llm.NewMockClient(handlers...)
+	if code := app.Run([]string{"-p", "hi", "--max-steps", "0"}); code != 0 {
+		t.Fatalf("--max-steps 0 failed: code=%d stderr=%q", code, stderr.String())
+	}
+	if stepCount != 35 || !strings.Contains(stdout.String(), "done-after-34-tools") {
+		t.Fatalf("--max-steps 0 expected 35 steps & final text, got steps=%d stdout=%q", stepCount, stdout.String())
 	}
 
 	app, _, stderr = newTestApp("", envWithKey)

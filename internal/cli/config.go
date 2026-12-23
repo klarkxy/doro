@@ -272,9 +272,10 @@ func (a *App) applyWorkspaceConfig(m Mode, flags *CommonFlags) error {
 		}
 	}
 	wsCfg, err := ResolveWorkspaceConfig(WorkspaceConfigOptions{
-		ConfigPath: cfgPath,
-		WorkDir:    flags.PrimaryWorkDir(a.workDir()),
-		Getenv:     a.getenv,
+		ConfigPath:      cfgPath,
+		WorkDir:         flags.PrimaryWorkDir(""),
+		FallbackWorkDir: a.workDir(),
+		Getenv:          a.getenv,
 	})
 	if err != nil {
 		return err

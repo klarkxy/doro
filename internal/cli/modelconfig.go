@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -29,6 +30,9 @@ var (
 
 	// ErrWorkspaceAllowlistNotAllowed indicates a workspace .doro.json file attempted to set guardrails.allowed_paths.
 	ErrWorkspaceAllowlistNotAllowed = errors.New("workspace .doro.json must not configure guardrails.allowed_paths")
+
+	// ErrWorkspaceConfinementNotAllowed indicates a workspace .doro.json file attempted to configure workdirs or confine_workdir.
+	ErrWorkspaceConfinementNotAllowed = errors.New("workspace .doro.json must not configure workdirs or confine_workdir")
 )
 
 // ModelConfig holds the model connection settings required to start Agent modes.
@@ -94,16 +98,21 @@ type WorkspaceConfigOptions struct {
 	// ConfigPath optionally points to an explicit config file (used by Agent modes).
 	// Non-agent modes leave this empty so they ignore DORO_CONFIG.
 	ConfigPath string
-	WorkDir    string
-	Getenv     func(string) string
+	// WorkDir is an explicit CLI/caller workspace directory. When empty, user-level
+	// config workdirs[0] (if configured) takes precedence over FallbackWorkDir
+	// before locating <PrimaryWorkDir>/.doro.json.
+	WorkDir         string
+	FallbackWorkDir string
+	Getenv          func(string) string
 }
 
 // ModelConfigOptions configures aligned model configuration resolution across
 // CLI flags, environment variables, and JSON config files.
 type ModelConfigOptions struct {
-	ConfigPath string
-	WorkDir    string
-	Getenv     func(string) string
+	ConfigPath      string
+	WorkDir         string
+	FallbackWorkDir string
+	Getenv          func(string) string
 
 	// Explicit CLI flag overrides (highest precedence).
 	Protocol  string
@@ -150,6 +159,9 @@ func defaultConfigPathForEnv(getenv func(string) string) string {
 		return filepath.Join(appData, "doro", "config.json")
 	}
 	if home := strings.TrimSpace(getenv("HOME")); home != "" {
+		if runtime.GOOS == "darwin" {
+			return filepath.Join(home, "Library", "Application Support", "doro", "config.json")
+		}
 		return filepath.Join(home, ".config", "doro", "config.json")
 	}
 	return filepath.Join(".config", "doro", "config.json")
@@ -169,15 +181,10 @@ func homeDirForEnv(getenv func(string) string, customEnv bool) string {
 	return ""
 }
 
-type configCandidate struct {
-	path        string
-	isWorkspace bool
-}
-
-func defaultConfigCandidates(defaultPath, workDir string, getenv func(string) string, customEnv bool) []configCandidate {
-	var candidates []configCandidate
+func userConfigCandidates(defaultPath string, getenv func(string) string, customEnv bool) []string {
+	var candidates []string
 	seen := make(map[string]bool)
-	addCandidate := func(p string, isWorkspace bool) {
+	addCandidate := func(p string) {
 		p = strings.TrimSpace(p)
 		if p == "" {
 			return
@@ -185,22 +192,21 @@ func defaultConfigCandidates(defaultPath, workDir string, getenv func(string) st
 		clean := filepath.Clean(p)
 		if !seen[clean] {
 			seen[clean] = true
-			candidates = append(candidates, configCandidate{path: clean, isWorkspace: isWorkspace})
+			candidates = append(candidates, clean)
 		}
 	}
 
-	addCandidate(defaultPath, false)
+	addCandidate(defaultPath)
 	if home := homeDirForEnv(getenv, customEnv); home != "" {
-		addCandidate(filepath.Join(home, ".doro", "config.json"), false)
-	}
-	if wd := strings.TrimSpace(workDir); wd != "" {
-		addCandidate(filepath.Join(wd, ".doro.json"), true)
+		addCandidate(filepath.Join(home, ".doro", "config.json"))
 	}
 	return candidates
 }
 
 // ResolveWorkspaceConfig resolves workdirs, confine_workdir, and guardrail settings
-// from config files without requiring model credentials.
+// from user-level and optional workspace-level config files without requiring model
+// credentials. When WorkDir is empty and user-level config defines workdirs,
+// workdirs[0] is used to locate <workdirs[0]>/.doro.json.
 func ResolveWorkspaceConfig(opts WorkspaceConfigOptions) (WorkspaceConfig, error) {
 	customEnv := opts.Getenv != nil
 	getenv := opts.Getenv
@@ -214,9 +220,16 @@ func ResolveWorkspaceConfig(opts WorkspaceConfigOptions) (WorkspaceConfig, error
 		defaultPath = defaultConfigPathForEnv(getenv)
 	}
 
+	effectiveWD := strings.TrimSpace(opts.WorkDir)
+	fallbackWD := strings.TrimSpace(opts.FallbackWorkDir)
+	wsCheckDir := effectiveWD
+	if wsCheckDir == "" {
+		wsCheckDir = fallbackWD
+	}
+
 	var wsCfg WorkspaceConfig
 	if explicitPath != "" {
-		loaded, err := loadConfigFile(explicitPath, isWorkspaceConfigFilename(explicitPath), defaultPath)
+		loaded, err := loadConfigFile(explicitPath, isWorkspaceConfigPath(explicitPath, wsCheckDir), defaultPath)
 		if err != nil {
 			return WorkspaceConfig{}, err
 		}
@@ -224,9 +237,32 @@ func ResolveWorkspaceConfig(opts WorkspaceConfigOptions) (WorkspaceConfig, error
 		return wsCfg, nil
 	}
 
-	for _, cand := range defaultConfigCandidates(defaultPath, opts.WorkDir, getenv, customEnv) {
-		if _, err := os.Stat(cand.path); err == nil {
-			loaded, loadErr := loadConfigFile(cand.path, cand.isWorkspace, defaultPath)
+	// Pass 1: user-level config files (<UserConfigDir>/doro/config.json, ~/.doro/config.json).
+	for _, cand := range userConfigCandidates(defaultPath, getenv, customEnv) {
+		if _, err := os.Stat(cand); err == nil {
+			loaded, loadErr := loadConfigFile(cand, false, defaultPath)
+			if loadErr != nil {
+				return WorkspaceConfig{}, loadErr
+			}
+			mergeWorkspaceConfig(&wsCfg, loaded.workspace)
+		}
+	}
+
+	// Determine effective primary workspace before checking <PrimaryWorkDir>/.doro.json:
+	// explicit CLI WorkDir > user-level workdirs[0] > FallbackWorkDir.
+	primaryWD := effectiveWD
+	if primaryWD == "" && len(wsCfg.WorkDirs) > 0 {
+		primaryWD = wsCfg.WorkDirs[0]
+	}
+	if primaryWD == "" {
+		primaryWD = fallbackWD
+	}
+
+	// Pass 2: optional workspace <PrimaryWorkDir>/.doro.json (strictly validated).
+	if primaryWD != "" {
+		wsFile := filepath.Join(primaryWD, ".doro.json")
+		if _, err := os.Stat(wsFile); err == nil {
+			loaded, loadErr := loadConfigFile(wsFile, true, defaultPath)
 			if loadErr != nil {
 				return WorkspaceConfig{}, loadErr
 			}
@@ -246,9 +282,10 @@ func ResolveModelConfig(configPath string, getenv func(string) string) (ModelCon
 }
 
 // ResolveModelConfigWithOptions resolves model settings from:
-//  1. Explicit --config / DORO_CONFIG file, or default config files in order:
-//     <UserConfigDir>/doro/config.json -> ~/.doro/config.json -> <WorkDir>/.doro.json.
-//     Note: workspace <WorkDir>/.doro.json must NOT contain api_key.
+//  1. Explicit --config / DORO_CONFIG file, or default config files in two passes:
+//     <UserConfigDir>/doro/config.json -> ~/.doro/config.json -> <EffectiveWorkDir>/.doro.json.
+//     Note: workspace <EffectiveWorkDir>/.doro.json must NOT contain api_key, workdirs,
+//     confine_workdir, or guardrails.allowed_paths.
 //  2. Provider fallback env vars (ANTHROPIC_* / OPENAI_*) and DORO_* env vars.
 //  3. Explicit CLI flag overrides (--protocol, --base-url, --model, --max-tokens).
 //
@@ -271,22 +308,47 @@ func ResolveModelConfigWithOptions(opts ModelConfigOptions) (ModelConfig, error)
 		defaultPath = defaultConfigPathForEnv(getenv)
 	}
 
+	explicitWD := strings.TrimSpace(opts.WorkDir)
+	fallbackWD := strings.TrimSpace(opts.FallbackWorkDir)
+	wsCheckDir := explicitWD
+	if wsCheckDir == "" {
+		wsCheckDir = fallbackWD
+	}
+
 	var cfg ModelConfig
 
 	if explicitPath != "" {
-		loaded, err := loadConfigFile(explicitPath, isWorkspaceConfigFilename(explicitPath), defaultPath)
+		loaded, err := loadConfigFile(explicitPath, isWorkspaceConfigPath(explicitPath, wsCheckDir), defaultPath)
 		if err != nil {
 			return ModelConfig{}, err
 		}
 		cfg = loaded.model
 	} else {
-		// Merge candidate default config files in ascending precedence:
-		// 1. <UserConfigDir>/doro/config.json
-		// 2. ~/.doro/config.json
-		// 3. <WorkDir>/.doro.json (non-secret workspace settings only)
-		for _, cand := range defaultConfigCandidates(defaultPath, opts.WorkDir, getenv, customEnv) {
-			if _, err := os.Stat(cand.path); err == nil {
-				loaded, loadErr := loadConfigFile(cand.path, cand.isWorkspace, defaultPath)
+		// Pass 1: user-level config files.
+		var wsCfg WorkspaceConfig
+		for _, cand := range userConfigCandidates(defaultPath, getenv, customEnv) {
+			if _, err := os.Stat(cand); err == nil {
+				loaded, loadErr := loadConfigFile(cand, false, defaultPath)
+				if loadErr != nil {
+					return ModelConfig{}, loadErr
+				}
+				mergeModelConfig(&cfg, loaded.model)
+				mergeWorkspaceConfig(&wsCfg, loaded.workspace)
+			}
+		}
+
+		// Pass 2: workspace <EffectiveWorkDir>/.doro.json (explicit WorkDir > user workdirs[0] > FallbackWorkDir).
+		primaryWD := explicitWD
+		if primaryWD == "" && len(wsCfg.WorkDirs) > 0 {
+			primaryWD = wsCfg.WorkDirs[0]
+		}
+		if primaryWD == "" {
+			primaryWD = fallbackWD
+		}
+		if primaryWD != "" {
+			wsFile := filepath.Join(primaryWD, ".doro.json")
+			if _, err := os.Stat(wsFile); err == nil {
+				loaded, loadErr := loadConfigFile(wsFile, true, defaultPath)
 				if loadErr != nil {
 					return ModelConfig{}, loadErr
 				}
@@ -336,8 +398,47 @@ func ResolveModelConfigWithOptions(opts ModelConfigOptions) (ModelConfig, error)
 	)
 }
 
-func isWorkspaceConfigFilename(path string) bool {
-	return strings.EqualFold(filepath.Base(strings.TrimSpace(path)), ".doro.json")
+// isWorkspaceConfigPath reports whether path actually refers to <workDir>/.doro.json
+// (or a .doro.json located inside workDir) rather than a user-level file outside
+// the workspace that happens to share the filename (such as ~/.doro.json).
+func isWorkspaceConfigPath(path, workDir string) bool {
+	trimmed := strings.TrimSpace(path)
+	if !strings.EqualFold(filepath.Base(trimmed), ".doro.json") {
+		return false
+	}
+	wd := strings.TrimSpace(workDir)
+	if wd == "" {
+		if cur, err := os.Getwd(); err == nil {
+			wd = cur
+		}
+	}
+	if wd == "" {
+		return false
+	}
+	normPath := canonicalizePathForCompare(trimmed)
+	normWD := canonicalizePathForCompare(wd)
+	if normPath == "" || normWD == "" {
+		return false
+	}
+	rel, err := filepath.Rel(normWD, normPath)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+func canonicalizePathForCompare(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	if eval, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = eval
+	}
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(filepath.Clean(abs))
+	}
+	return filepath.Clean(abs)
 }
 
 func mergeModelConfig(dst *ModelConfig, src ModelConfig) {
@@ -412,6 +513,12 @@ func loadConfigFile(path string, isWorkspace bool, userDefaultPath string) (load
 			return loadedConfigFile{}, fmt.Errorf(
 				"%w (%q): configure guardrails.allowed_paths in user-level config (~/.doro/config.json or %s) instead",
 				ErrWorkspaceAllowlistNotAllowed, path, userDefaultPath,
+			)
+		}
+		if len(raw.WorkDirs) > 0 || raw.ConfineWorkDir != nil {
+			return loadedConfigFile{}, fmt.Errorf(
+				"%w (%q): configure workdirs and confine_workdir in user-level config (~/.doro/config.json or %s) or via --workdir / --confine-workdir flags instead",
+				ErrWorkspaceConfinementNotAllowed, path, userDefaultPath,
 			)
 		}
 	}

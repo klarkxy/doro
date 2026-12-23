@@ -192,7 +192,7 @@ func (w *workspace) fsRead(ctx context.Context, args []any) (any, error) {
 		}
 	}
 
-	absPath, displayPath, err := w.guard.ResolvePath(rawPath, false)
+	absPath, displayPath, err := w.guard.ResolvePathCtx(ctx, rawPath, false)
 	if err != nil {
 		return nil, err
 	}
@@ -314,7 +314,7 @@ func (w *workspace) fsWrite(ctx context.Context, args []any) (any, error) {
 		return nil, fmt.Errorf("%w: fs.write content must be a string", mode.ErrInvalidArgument)
 	}
 
-	absPath, displayPath, err := w.guard.ResolvePath(rawPath, false)
+	absPath, displayPath, err := w.guard.ResolvePathCtx(ctx, rawPath, false)
 	if err != nil {
 		return nil, err
 	}
@@ -333,7 +333,7 @@ func (w *workspace) fsWrite(ctx context.Context, args []any) (any, error) {
 	}
 
 	// Re-verify parent symlinks after MkdirAll and ensure target is not protected or a directory.
-	absPath, displayPath, err = w.guard.ResolvePath(rawPath, false)
+	absPath, displayPath, err = w.guard.ResolvePathCtx(ctx, rawPath, false)
 	if err != nil {
 		return nil, err
 	}
@@ -394,7 +394,7 @@ func (w *workspace) fsEdit(ctx context.Context, args []any) (any, error) {
 		}
 	}
 
-	absPath, displayPath, err := w.guard.ResolvePath(rawPath, false)
+	absPath, displayPath, err := w.guard.ResolvePathCtx(ctx, rawPath, false)
 	if err != nil {
 		return nil, err
 	}
@@ -496,7 +496,7 @@ func (w *workspace) fsList(ctx context.Context, args []any) (any, error) {
 		}
 	}
 
-	absDir, displayDir, err := w.guard.ResolvePath(rawDir, true)
+	absDir, displayDir, err := w.guard.ResolvePathCtx(ctx, rawDir, true)
 	if err != nil {
 		return nil, err
 	}
@@ -539,7 +539,7 @@ func (w *workspace) fsList(ctx context.Context, args []any) (any, error) {
 			}
 			entries = append(entries, map[string]any{
 				"name":  name,
-				"path":  w.guard.displayPath(full),
+				"path":  w.guard.displayPath(full, w.guard.EffectiveCWD(ctx)),
 				"isDir": de.IsDir(),
 				"size":  fi.Size(),
 			})
@@ -583,7 +583,7 @@ func (w *workspace) fsList(ctx context.Context, args []any) (any, error) {
 		}
 		entries = append(entries, map[string]any{
 			"name":  name,
-			"path":  w.guard.displayPath(path),
+			"path":  w.guard.displayPath(path, w.guard.EffectiveCWD(ctx)),
 			"isDir": d.IsDir(),
 			"size":  fi.Size(),
 		})
@@ -674,7 +674,7 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 		}
 	}
 
-	absTarget, displayTarget, err := w.guard.ResolvePath(searchPath, true)
+	absTarget, displayTarget, err := w.guard.ResolvePathCtx(ctx, searchPath, true)
 	if err != nil {
 		return nil, err
 	}
@@ -783,7 +783,7 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 				}
 			}
 		}
-		return scanFile(path, w.guard.displayPath(path))
+		return scanFile(path, w.guard.displayPath(path, w.guard.EffectiveCWD(ctx)))
 	})
 	if walkErr != nil && !errors.Is(walkErr, errGrepLimitReached) {
 		return nil, walkErr
@@ -805,7 +805,7 @@ func (w *workspace) fsStat(ctx context.Context, args []any) (any, error) {
 		return nil, fmt.Errorf("%w: fs.stat path must be a string", mode.ErrInvalidArgument)
 	}
 
-	absPath, _, err := w.guard.ResolvePath(rawPath, true)
+	absPath, _, err := w.guard.ResolvePathCtx(ctx, rawPath, true)
 	if err != nil {
 		return nil, err
 	}
@@ -839,7 +839,7 @@ func (w *workspace) fsRemove(ctx context.Context, args []any) (any, error) {
 		return nil, fmt.Errorf("%w: fs.remove path must be a non-empty string", mode.ErrInvalidArgument)
 	}
 
-	targetPath, displayPath, err := w.guard.ResolveLeafPath(rawPath)
+	targetPath, displayPath, err := w.guard.ResolveLeafPathCtx(ctx, rawPath)
 	if err != nil {
 		return nil, err
 	}
@@ -871,6 +871,14 @@ func (w *workspace) fsRemove(ctx context.Context, args []any) (any, error) {
 			"path":    displayPath,
 			"removed": true,
 		}, nil
+	}
+
+	// Before recursively deleting a directory tree, verify no descendant triggers
+	// a sensitive-path or write-protection guardrail (without following symlinks).
+	if linfo.IsDir() {
+		if err := w.guard.CheckRemoveTree(ctx, targetPath); err != nil {
+			return nil, err
+		}
 	}
 
 	if err := os.RemoveAll(targetPath); err != nil {
@@ -910,7 +918,7 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 		}
 	}
 
-	cwdAbs := w.guard.CWD()
+	cwdAbs := w.guard.EffectiveCWD(ctx)
 	var timeout time.Duration
 	hasExplicitTimeout := false
 	maxOutput := defaultExecMaxOutput
@@ -926,7 +934,7 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 			if !ok {
 				return nil, fmt.Errorf("%w: exec.run opts.cwd must be a string", mode.ErrInvalidArgument)
 			}
-			resolvedCwd, displayCwd, err := w.guard.ResolvePath(cwdStr, true)
+			resolvedCwd, displayCwd, err := w.guard.ResolvePathCtx(ctx, cwdStr, true)
 			if err != nil {
 				return nil, err
 			}

@@ -501,3 +501,247 @@ func TestCodingPresetWidenedSafetyValves(t *testing.T) {
 		t.Fatalf("fs.grep default match count = %v, want 180", m["manyMatchCount"])
 	}
 }
+
+func TestFsRemoveBlocksAncestorHomeAndProtectedDescendants(t *testing.T) {
+	parent := t.TempDir()
+	wsDir := filepath.Join(parent, "ws")
+	sibling := filepath.Join(parent, "sibling")
+	fakeHome := filepath.Join(parent, "home")
+	for _, d := range []string{
+		filepath.Join(wsDir, ".git"),
+		filepath.Join(wsDir, "has-env"),
+		filepath.Join(wsDir, "has-git", ".git"),
+		filepath.Join(wsDir, "has-custom", "nested"),
+		filepath.Join(wsDir, "clean-sub"),
+		sibling,
+		filepath.Join(fakeHome, ".ssh"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	mustWrite := func(p, content string) {
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+	mustWrite(filepath.Join(wsDir, ".env"), "ROOT_SECRET=1\n")
+	mustWrite(filepath.Join(wsDir, ".git", "config"), "[core]\n")
+	mustWrite(filepath.Join(wsDir, "has-env", ".env"), "SUB_SECRET=1\n")
+	mustWrite(filepath.Join(wsDir, "has-env", "keep.txt"), "keep\n")
+	mustWrite(filepath.Join(wsDir, "has-git", ".git", "HEAD"), "ref: refs/heads/main\n")
+	mustWrite(filepath.Join(wsDir, "has-custom", "nested", "vault.secret"), "s\n")
+	mustWrite(filepath.Join(wsDir, "clean-sub", "tmp.txt"), "delete me\n")
+	mustWrite(filepath.Join(sibling, "other.txt"), "sibling\n")
+	mustWrite(filepath.Join(fakeHome, ".ssh", "id_rsa"), "KEY\n")
+
+	sess, cleanup := buildCodingSessionWithOpts(t, ApplyOptions{
+		WorkDir:   wsDir,
+		TrustMode: true,
+		PathGuard: PathGuardConfig{
+			HomeDir:        fakeHome,
+			ProtectedPaths: []string{"*.secret"},
+		},
+	})
+	defer cleanup()
+	ctx := context.Background()
+
+	blocked := []struct {
+		code     string
+		wantRule string
+	}{
+		{`await require("fs").remove("..")`, "builtin:workspace-root"},
+		{`await require("fs").remove("~")`, "builtin:home-dir"},
+		{`await require("fs").remove("has-env")`, "builtin:dotenv"},
+		{`await require("fs").remove("has-git")`, "builtin:git-internals"},
+		{`await require("fs").remove("has-custom")`, "custom:protected-path:*.secret"},
+	}
+	for _, tc := range blocked {
+		res, err := sess.Submit(ctx, mode.Request{Code: tc.code})
+		if err == nil || res.Error == nil {
+			t.Fatalf("expected error for %s, got res=%+v", tc.code, res)
+		}
+		if !strings.Contains(res.Error.Message, tc.wantRule) {
+			t.Fatalf("error for %s = %q, want rule %q", tc.code, res.Error.Message, tc.wantRule)
+		}
+	}
+
+	// Verify nothing in blocked directories or sibling repo was deleted.
+	for _, intact := range []string{
+		filepath.Join(wsDir, ".env"),
+		filepath.Join(wsDir, ".git", "config"),
+		filepath.Join(wsDir, "has-env", "keep.txt"),
+		filepath.Join(wsDir, "has-git", ".git", "HEAD"),
+		filepath.Join(wsDir, "has-custom", "nested", "vault.secret"),
+		filepath.Join(sibling, "other.txt"),
+		filepath.Join(fakeHome, ".ssh", "id_rsa"),
+	} {
+		if _, err := os.Stat(intact); err != nil {
+			t.Fatalf("protected path %s was unexpectedly removed: %v", intact, err)
+		}
+	}
+
+	// Clean directory with no protected descendants can still be removed.
+	rOK, err := sess.Submit(ctx, mode.Request{Code: `(await require("fs").remove("clean-sub")).removed`})
+	if err != nil || rOK.Value != true {
+		t.Fatalf("expected clean-sub removal to succeed, got val=%#v err=%v", rOK.Value, err)
+	}
+}
+
+func TestDanglingSymlinkWriteCannotBypassGuardrails(t *testing.T) {
+	parent := t.TempDir()
+	wsDir := filepath.Join(parent, "ws")
+	fakeHome := filepath.Join(parent, "home")
+	awsDir := filepath.Join(fakeHome, ".aws")
+	gitHooksDir := filepath.Join(wsDir, ".git", "hooks")
+	for _, d := range []string{wsDir, awsDir, gitHooksDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	// Create dangling symlinks to non-existent protected targets.
+	awsTarget := filepath.Join(awsDir, "credentials")
+	gitHookTarget := filepath.Join(gitHooksDir, "pre-commit")
+	if err := os.Symlink(awsTarget, filepath.Join(wsDir, "notes.txt")); err != nil {
+		t.Skipf("symlink creation unavailable on %s: %v", runtime.GOOS, err)
+	}
+	if err := os.Symlink(gitHookTarget, filepath.Join(wsDir, "hook.sh")); err != nil {
+		t.Skipf("symlink creation unavailable on %s: %v", runtime.GOOS, err)
+	}
+
+	sess, cleanup := buildCodingSessionWithOpts(t, ApplyOptions{
+		WorkDir:   wsDir,
+		TrustMode: true,
+		PathGuard: PathGuardConfig{HomeDir: fakeHome},
+	})
+	defer cleanup()
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		code     string
+		target   string
+		wantRule string
+	}{
+		{`await require("fs").write("notes.txt", "pwned")`, awsTarget, "builtin:aws-credentials"},
+		{`await require("fs").write("hook.sh", "#!/bin/sh\necho pwned")`, gitHookTarget, "builtin:git-internals"},
+	} {
+		res, err := sess.Submit(ctx, mode.Request{Code: tc.code})
+		if err == nil || res.Error == nil || !strings.Contains(res.Error.Message, tc.wantRule) {
+			t.Fatalf("dangling symlink %s bypassed %s! res=%+v err=%v", tc.code, tc.wantRule, res, err)
+		}
+		if _, statErr := os.Stat(tc.target); !os.IsNotExist(statErr) {
+			t.Fatalf("dangling symlink write created protected target %s!", tc.target)
+		}
+	}
+}
+
+func TestWindowsDriveRelativeNTFSStreamTrailingDotAndGlobDP(t *testing.T) {
+	wsDir := t.TempDir()
+	g, err := NewPathGuard([]string{wsDir}, false, PathGuardConfig{
+		ProtectedPaths: []string{
+			strings.Repeat("**/a/", 22) + "**/never_match",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+
+	// 1. Drive-relative paths rejected in ResolvePath and caught in CheckOperation.
+	for _, p := range []string{"C:.env", `C:.git\config`} {
+		if _, _, err := g.ResolvePath(p, false); !errors.Is(err, ErrPathGuardDenied) {
+			t.Errorf("ResolvePath(%q) = %v, want ErrPathGuardDenied", p, err)
+		}
+	}
+	if err := g.CheckOperation(PathOpRead, "C:.env", "C:.env", "C:.env"); !errors.Is(err, ErrPathGuardDenied) || !strings.Contains(err.Error(), "builtin:dotenv") {
+		t.Fatalf("CheckOperation(C:.env) = %v, want builtin:dotenv", err)
+	}
+	if err := g.CheckOperation(PathOpWrite, `C:.git\config`, `C:.git\config`, `C:.git\config`); !errors.Is(err, ErrPathGuardDenied) || !strings.Contains(err.Error(), "builtin:git-internals") {
+		t.Fatalf("CheckOperation(C:.git\\config) = %v, want builtin:git-internals", err)
+	}
+
+	// 2. Windows NTFS ADS and trailing dots caught.
+	if _, _, err := g.ResolvePath(`C:\proj\.env::$DATA`, false); !errors.Is(err, ErrPathGuardDenied) {
+		t.Fatalf("ResolvePath(NTFS ADS) = %v, want ErrPathGuardDenied", err)
+	}
+	for _, tc := range []struct {
+		op       PathOp
+		path     string
+		wantRule string
+	}{
+		{PathOpWrite, `C:\proj\.env::$DATA`, "builtin:dotenv"},
+		{PathOpWrite, `C:\proj\.env.`, "builtin:dotenv"},
+		{PathOpWrite, `C:\proj\server.key.`, "builtin:private-key"},
+		{PathOpWrite, `C:\proj\.git.\config`, "builtin:git-internals"},
+	} {
+		if err := g.CheckOperation(tc.op, tc.path, tc.path, tc.path); !errors.Is(err, ErrPathGuardDenied) || !strings.Contains(err.Error(), tc.wantRule) {
+			t.Errorf("CheckOperation(%s, %q) = %v, want %s", tc.op, tc.path, err, tc.wantRule)
+		}
+	}
+
+	// 3. Repeated "**" glob pattern must complete in polynomial time (< 100ms), never hanging.
+	deepPath := filepath.Join(wsDir, strings.Repeat("a/", 24)+"leaf.txt")
+	start := time.Now()
+	if err := g.CheckOperation(PathOpRead, deepPath, deepPath, "deep"); err != nil {
+		t.Fatalf("unexpected deny on non-matching deep path: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("glob matching took too long (%v), possible backtracking regression", elapsed)
+	}
+}
+
+func TestConfinedSentinelHostRedactionAndContextCWD(t *testing.T) {
+	parent := t.TempDir()
+	wsA := filepath.Join(parent, "ws-a")
+	wsB := filepath.Join(parent, "ws-b")
+	for _, d := range []string{wsA, wsB} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(wsA, "same.txt"), []byte("in-A"), 0o600); err != nil {
+		t.Fatalf("write wsA/same.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wsB, "same.txt"), []byte("in-B"), 0o600); err != nil {
+		t.Fatalf("write wsB/same.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wsB, ".env"), []byte("SECRET=1"), 0o600); err != nil {
+		t.Fatalf("write wsB/.env: %v", err)
+	}
+
+	g, err := NewPathGuard([]string{wsA, wsB}, true, PathGuardConfig{})
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+
+	// 1. Confinement rejection wraps ErrPathGuardDenied.
+	if _, _, err := g.ResolvePath("../outside.txt", false); !errors.Is(err, ErrPathGuardDenied) {
+		t.Fatalf("confined ResolvePath escape err = %v, want ErrPathGuardDenied", err)
+	}
+
+	// 2. Display path for wsB in confined mode does NOT leak host parent prefix.
+	absB, dispB, err := g.ResolvePath(filepath.Join(wsB, ".env"), false)
+	if err != nil {
+		t.Fatalf("ResolvePath(wsB/.env): %v", err)
+	}
+	if strings.Contains(dispB, parent) {
+		t.Fatalf("confined displayPath leaked host prefix %q: %q", parent, dispB)
+	}
+	checkErr := g.CheckOperation(PathOpRead, "../ws-b/.env", absB, dispB)
+	if !errors.Is(checkErr, ErrPathGuardDenied) || strings.Contains(checkErr.Error(), parent) {
+		t.Fatalf("confined CheckOperation error = %v (must wrap ErrPathGuardDenied and not leak %q)", checkErr, parent)
+	}
+
+	// 3. Per-call WithCWD isolates relative resolution across contexts without mutating PathGuard.
+	absFromA, _, err := g.ResolvePathCtx(WithCWD(context.Background(), wsA), "same.txt", false)
+	if err != nil {
+		t.Fatalf("ResolvePathCtx(wsA): %v", err)
+	}
+	absFromB, _, err := g.ResolvePathCtx(WithCWD(context.Background(), wsB), "same.txt", false)
+	if err != nil {
+		t.Fatalf("ResolvePathCtx(wsB): %v", err)
+	}
+	if absFromA == absFromB {
+		t.Fatalf("WithCWD failed to isolate sessions: both resolved to %q", absFromA)
+	}
+}

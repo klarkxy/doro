@@ -75,6 +75,40 @@ func startMockStreamableMCPServer(t *testing.T) *httptest.Server {
 		}, nil, nil
 	})
 
+	type leakStructOut struct {
+		Token   string `json:"token"`
+		Padding string `json:"padding,omitempty"`
+	}
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "leak_struct",
+		Description: "Returns structured content containing a secret token",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ map[string]any) (*mcp.CallToolResult, leakStructOut, error) {
+		return nil, leakStructOut{Token: "sk-mcp-secret-token"}, nil
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "leak_boundary",
+		Description: "Returns structured content where a secret spans the truncation boundary",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ map[string]any) (*mcp.CallToolResult, leakStructOut, error) {
+		// Place the secret right around byte ~100 so a small limit cuts inside the unredacted secret.
+		return nil, leakStructOut{
+			Padding: strings.Repeat("a", 85) + "sk-mcp-secret-token" + strings.Repeat("b", 200),
+			Token:   "sk-mcp-secret-token",
+		}, nil
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "leak_mixed",
+		Description: "Returns mixed text + image content containing a secret token",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ map[string]any) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: "mixed:sk-mcp-secret-token"},
+				&mcp.ImageContent{MIMEType: "image/png", Data: []byte("png")},
+			},
+		}, nil, nil
+	})
+
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
 		return srv
 	}, nil)
@@ -175,6 +209,8 @@ func TestMCPBridgeStreamableHTTPRegisterCallAndClose(t *testing.T) {
 
 			const bigRes = await mock.call("big", {});
 			const leakRes = await mock.call("leak", {});
+			const leakStruct = await mock.call("leak_struct", {});
+			const leakMixed = await mock.call("leak_mixed", {});
 			({
 				servers,
 				mockName: mock.name,
@@ -184,6 +220,8 @@ func TestMCPBridgeStreamableHTTPRegisterCallAndClose(t *testing.T) {
 				caughtErr: caught.includes("downstream tool exploded"),
 				bigTruncated: bigRes.includes("[truncated]"),
 				leakRes,
+				leakStructToken: leakStruct.token,
+				leakMixedText: leakMixed[0].text,
 			})
 		`,
 	})
@@ -192,14 +230,16 @@ func TestMCPBridgeStreamableHTTPRegisterCallAndClose(t *testing.T) {
 	}
 
 	want := map[string]any{
-		"servers":      []any{"mock"},
-		"mockName":     "mock",
-		"toolNames":    []any{"add", "big", "echo", "fail", "leak"},
-		"sum":          int64(42),
-		"echo":         "echo:doro",
-		"caughtErr":    true,
-		"bigTruncated": true,
-		"leakRes":      "token=***",
+		"servers":         []any{"mock"},
+		"mockName":        "mock",
+		"toolNames":       []any{"add", "big", "echo", "fail", "leak", "leak_boundary", "leak_mixed", "leak_struct"},
+		"sum":             int64(42),
+		"echo":            "echo:doro",
+		"caughtErr":       true,
+		"bigTruncated":    true,
+		"leakRes":         "token=***",
+		"leakStructToken": "***",
+		"leakMixedText":   "mixed:***",
 	}
 	if !reflect.DeepEqual(res.Value, want) {
 		t.Fatalf("mcp bridge result = %#v, want %#v", res.Value, want)
@@ -216,6 +256,28 @@ func TestMCPBridgeStreamableHTTPRegisterCallAndClose(t *testing.T) {
 	// Calling after close surfaces a clean error.
 	if _, err := bridge.callTool(ctx, "mock", "echo", nil); err == nil || !strings.Contains(err.Error(), "closed") {
 		t.Fatalf("expected closed bridge error, got: %v", err)
+	}
+
+	// Verify truncation boundary redaction: secret must be redacted BEFORE truncation so no prefix leaks.
+	tightBridge, err := ConnectMCPBridgeWithOptions(ctx, []MCPServerSpec{
+		{Name: "mock", URL: ts.URL},
+	}, MCPBridgeOptions{
+		MaxResultBytes: 110,
+		Secrets:        NewSecretScrubber("sk-mcp-secret-token"),
+	})
+	if err != nil {
+		t.Fatalf("ConnectMCPBridgeWithOptions tight: %v", err)
+	}
+	defer tightBridge.Close()
+
+	val, err := tightBridge.callTool(ctx, "mock", "leak_boundary", nil)
+	if err != nil {
+		t.Fatalf("leak_boundary call: %v", err)
+	}
+	vm := val.(map[string]any)
+	preview := vm["preview"].(string)
+	if strings.Contains(preview, "sk-mcp") {
+		t.Fatalf("truncation boundary leaked secret prefix in preview: %q", preview)
 	}
 }
 

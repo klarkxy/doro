@@ -403,7 +403,7 @@ func (b *MCPBridge) listTools(ctx context.Context, serverName string) (any, erro
 		}
 		res, err := entry.session.ListTools(ctx, params)
 		if err != nil {
-			return nil, fmt.Errorf("mcp %q list tools: %s", serverName, redactURLInText(err.Error(), entry.rawURL, entry.redacted))
+			return nil, fmt.Errorf("mcp %q list tools: %s", serverName, b.redactErrorText(err.Error(), entry.rawURL, entry.redacted))
 		}
 		for _, t := range res.Tools {
 			schema, err := normalizeWireValue(t.InputSchema)
@@ -442,7 +442,7 @@ func (b *MCPBridge) callTool(ctx context.Context, serverName, toolName string, a
 		Arguments: args,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("mcp %q tool %q: %s", serverName, toolName, redactURLInText(err.Error(), entry.rawURL, entry.redacted))
+		return nil, fmt.Errorf("mcp %q tool %q: %s", serverName, toolName, b.redactErrorText(err.Error(), entry.rawURL, entry.redacted))
 	}
 	if res == nil {
 		return nil, nil
@@ -466,6 +466,7 @@ func (b *MCPBridge) callTool(ctx context.Context, serverName, toolName string, a
 		if err != nil {
 			return nil, fmt.Errorf("mcp %q tool %q decode result: %w", serverName, toolName, err)
 		}
+		val = redactWireValue(val, b.secrets)
 		return b.capResultSize(val, serverName, toolName)
 	}
 
@@ -495,11 +496,12 @@ func (b *MCPBridge) callTool(ctx context.Context, serverName, toolName string, a
 		return joined, nil
 	}
 
-	// Mixed content: serialize via JSON and normalize to plain Go values.
+	// Mixed content: serialize via JSON, normalize, and redact before capping size.
 	normalized, err := normalizeWireValue(res.Content)
 	if err != nil {
 		return nil, fmt.Errorf("mcp %q tool %q decode content: %w", serverName, toolName, err)
 	}
+	normalized = redactWireValue(normalized, b.secrets)
 	return b.capResultSize(normalized, serverName, toolName)
 }
 
@@ -566,6 +568,38 @@ func (b *MCPBridge) maxBytes() int {
 	return DefaultMaxMCPResultBytes
 }
 
+func (b *MCPBridge) redactErrorText(msg, rawURL, redacted string) string {
+	out := redactURLInText(msg, rawURL, redacted)
+	if b != nil && b.secrets != nil {
+		out = b.secrets.Redact(out)
+	}
+	return out
+}
+
+func redactWireValue(v any, secrets *SecretScrubber) any {
+	if secrets == nil || v == nil {
+		return v
+	}
+	switch x := v.(type) {
+	case string:
+		return secrets.Redact(x)
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = redactWireValue(val, secrets)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, val := range x {
+			out[i] = redactWireValue(val, secrets)
+		}
+		return out
+	default:
+		return x
+	}
+}
+
 func (b *MCPBridge) capResultSize(val any, serverName, toolName string) (any, error) {
 	limit := b.maxBytes()
 	raw, err := json.Marshal(val)
@@ -575,10 +609,9 @@ func (b *MCPBridge) capResultSize(val any, serverName, toolName string) (any, er
 	if len(raw) <= limit {
 		return val, nil
 	}
+	// val has already been redacted prior to marshaling, so truncation cannot
+	// expose a partial prefix of a registered secret.
 	preview := string(truncateUTF8Bytes(raw, limit))
-	if b.secrets != nil {
-		preview = b.secrets.Redact(preview)
-	}
 	return map[string]any{
 		"truncated": true,
 		"bytes":     int64(len(raw)),

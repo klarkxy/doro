@@ -423,16 +423,28 @@ func (a *App) runAgent(args []string) int {
 		return 2
 	}
 
-	// 3. Model configuration check (only Agent modes touch model config).
+	// 3. Resolve workspace config (user-level workdirs, confine_workdir, guardrails,
+	// and <PrimaryWorkDir>/.doro.json) before model config so <workdirs[0]>/.doro.json
+	// is consistently checked for both non-secret overrides and forbidden api_key.
+	explicitCLIWD := common.PrimaryWorkDir("")
+	if err := a.applyWorkspaceConfig(m, &common); err != nil {
+		if a.LLMClient == nil || !errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintf(a.stderr(), "doro: %v\n", err)
+			return 2
+		}
+	}
 	effectiveWD := common.PrimaryWorkDir(a.workDir())
+
+	// 4. Model configuration check (only Agent modes touch model config).
 	modelCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{
-		ConfigPath: common.ConfigPath,
-		WorkDir:    effectiveWD,
-		Getenv:     a.getenv,
-		Protocol:   protocolFlag,
-		BaseURL:    baseURLFlag,
-		Model:      modelFlag,
-		MaxTokens:  maxTokens,
+		ConfigPath:      common.ConfigPath,
+		WorkDir:         explicitCLIWD,
+		FallbackWorkDir: effectiveWD,
+		Getenv:          a.getenv,
+		Protocol:        protocolFlag,
+		BaseURL:         baseURLFlag,
+		Model:           modelFlag,
+		MaxTokens:       maxTokens,
 	})
 	if err != nil {
 		if a.LLMClient == nil {
@@ -449,15 +461,7 @@ func (a *App) runAgent(args []string) int {
 		}
 	}
 
-	if err := a.applyWorkspaceConfig(m, &common); err != nil {
-		if a.LLMClient == nil || !errors.Is(err, os.ErrNotExist) {
-			fmt.Fprintf(a.stderr(), "doro: %v\n", err)
-			return 2
-		}
-	}
-	effectiveWD = common.PrimaryWorkDir(a.workDir())
-
-	// 4. Build unified module registry ONCE from presets + optional --modules-dir + --mcp-server.
+	// 5. Build unified module registry ONCE from presets + optional --modules-dir + --mcp-server.
 	var secretValues []string
 	if strings.TrimSpace(modelCfg.APIKey) != "" {
 		secretValues = append(secretValues, modelCfg.APIKey)
@@ -929,6 +933,15 @@ func executionFromModeResult(code string, inputs map[string]any, duration time.D
 	return ev
 }
 
+const (
+	// defaultCLIInputMaxBytes gives CLI sessions enough cross-boundary headroom
+	// for widened preset ceilings (32 MiB fs.read, 2x32 MiB exec stdout+stderr,
+	// 16 MiB downstream MCP results, plus map/struct envelope overhead) while
+	// keeping exit preview budgets (MaxResultBytes / MaxLogBytes) decoupled.
+	defaultCLIInputMaxBytes = 68 * 1024 * 1024
+	defaultCLIInputMaxDepth = 128
+)
+
 func buildModeOptions(common CommonFlags, reg *mode.StaticRegistry) mode.Options {
 	var modReg mode.ModuleRegistry
 	if reg != nil {
@@ -937,6 +950,7 @@ func buildModeOptions(common CommonFlags, reg *mode.StaticRegistry) mode.Options
 	return mode.Options{
 		DefaultTimeout:        common.Timeout,
 		Modules:               modReg,
+		InputLimits:           mode.InputLimits{MaxBytes: defaultCLIInputMaxBytes, MaxDepth: defaultCLIInputMaxDepth},
 		MaxResultBytes:        common.MaxResultBytes,
 		MaxLogBytes:           common.MaxLogBytes,
 		MaxBackgroundLogBytes: common.MaxLogBytes,

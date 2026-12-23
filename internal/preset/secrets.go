@@ -10,6 +10,13 @@ const (
 	// SecretMask is the fixed replacement token used whenever a registered doro
 	// API key literal appears in captured outputs or logs.
 	SecretMask = "***"
+
+	// MinRedactSecretLen is the minimum length required for a registered secret
+	// value to participate in value-based env stripping and substring redaction.
+	// Shorter placeholder values (such as "1" or "test") are still stripped by
+	// reserved env var name (DefaultSecretEnvVars) without corrupting unrelated
+	// env vars (e.g. DORO_NESTED=1, CI=1) or ordinary command output.
+	MinRedactSecretLen = 8
 )
 
 // DefaultSecretEnvVars lists the environment variable names reserved for doro's
@@ -38,13 +45,18 @@ func IsSecretEnvVar(key string) bool {
 	return false
 }
 
+func isProtectedInternalEnvVar(key string) bool {
+	k := strings.TrimSpace(key)
+	return strings.EqualFold(k, "DORO_NESTED") || strings.EqualFold(k, "DORO_NESTING_DEPTH")
+}
+
 // SecretScrubber strips doro's own model API keys from child process
 // environments and redacts registered key literals from text outputs.
 // Unrelated environment variables are left intact.
 type SecretScrubber struct {
 	mu     sync.RWMutex
 	values map[string]struct{}
-	sorted []string // unique non-empty secret values sorted by descending length
+	sorted []string // unique secret values (>= MinRedactSecretLen) sorted by descending length
 }
 
 // NewSecretScrubber creates a SecretScrubber pre-seeded with extraValues.
@@ -67,8 +79,9 @@ func NewSecretScrubberFromEnv(environ []string, extraValues ...string) *SecretSc
 	return s
 }
 
-// AddValue registers a literal secret value for redaction and env-value stripping.
-// Empty or whitespace-only values are ignored.
+// AddValue registers a literal secret value for redaction and value-based env
+// stripping. Values shorter than MinRedactSecretLen are ignored to avoid
+// corrupting ordinary output or unrelated environment variables.
 func (s *SecretScrubber) AddValue(val string) {
 	if s == nil {
 		return
@@ -81,7 +94,7 @@ func (s *SecretScrubber) AddValue(val string) {
 }
 
 // AddFromEnv extracts values of DefaultSecretEnvVars from environ and registers
-// them for redaction.
+// eligible values for redaction.
 func (s *SecretScrubber) AddFromEnv(environ []string) {
 	if s == nil || len(environ) == 0 {
 		return
@@ -105,7 +118,7 @@ func (s *SecretScrubber) AddFromEnv(environ []string) {
 
 func (s *SecretScrubber) addValueLocked(raw string) bool {
 	v := strings.TrimSpace(raw)
-	if v == "" {
+	if len(v) < MinRedactSecretLen {
 		return false
 	}
 	if s.values == nil {
@@ -135,8 +148,9 @@ func (s *SecretScrubber) rebuildSortedLocked() {
 }
 
 // ScrubEnv returns a new environment slice derived from base with all
-// DefaultSecretEnvVars and any env entries whose value equals a registered
-// secret removed. Unrelated environment variables are preserved verbatim.
+// DefaultSecretEnvVars and any non-internal env entries whose value equals a
+// registered secret removed. Unrelated environment variables (and recursion-guard
+// markers DORO_NESTED / DORO_NESTING_DEPTH) are preserved verbatim.
 // It never mutates base.
 func (s *SecretScrubber) ScrubEnv(base []string) []string {
 	var known map[string]struct{}
@@ -161,7 +175,7 @@ func (s *SecretScrubber) ScrubEnv(base []string) []string {
 		if IsSecretEnvVar(k) {
 			continue
 		}
-		if len(known) > 0 {
+		if !isProtectedInternalEnvVar(k) && len(known) > 0 {
 			if _, match := known[strings.TrimSpace(v)]; match {
 				continue
 			}

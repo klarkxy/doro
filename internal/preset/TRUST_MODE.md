@@ -29,19 +29,19 @@ Activating `--preset coding` registers three modules (`require("fs")`, `require(
 
 1. **Zero modules by default**: without `--preset coding`, `require("fs")`, `require("exec")`, and `require("coding")` fail with `capability not found`.
 2. **Multi-workspace & optional strict confinement (`fs` / `exec` cwd)**:
-   - Multiple workspaces can be configured via repeatable or comma-separated `--workdir` flags or `workdirs: [...]` in configuration files; the first workspace is the initial working directory.
-   - **Default (`--confine-workdir=false`)**: `fs.*` is not hard-locked to a single starting directory—relative paths follow the active working directory, and explicit cross-directory or absolute paths are permitted subject to sensitive-path guardrails.
+   - Multiple workspaces can be configured via repeatable or comma-separated `--workdir` flags or `workdirs: [...]` in user-level configuration files; the first workspace is the primary working directory.
+   - **Default (`--confine-workdir=false`)**: `fs.*` is not hard-locked to a single starting directory—relative paths resolve against the primary workspace (or a per-session context cwd once per-window `cd()`/`pwd()` in #78 is wired), and explicit cross-directory or absolute paths are permitted subject to sensitive-path guardrails.
    - **Opt-in strict confinement (`--confine-workdir` / `confine_workdir: true`)**: restricts all `fs.*` paths and `exec.run` `cwd` strictly to the **union** of configured workspaces, rejecting `..` traversals, outside absolute paths, and symlinks / Windows NTFS directory junctions that escape configured workspaces without leaking host parent paths.
 3. **Sensitive path & file guardrails (`PathGuard`)**:
    - **Default write/edit/remove protection**:
      - `.git` / `.git/` internals at any directory depth (`builtin:git-internals`).
      - Critical OS system directories such as `C:\Windows`, `C:\Program Files`, `/etc`, `/System`, `/bin`, `/sbin`, `/usr/bin`, `/boot`, `/proc`, `/sys`, `/dev` (`builtin:system-dir`).
-     - Configured workspace roots and filesystem roots cannot be removed.
+     - Configured workspace roots, ancestors of configured workspaces, the user's home directory, and filesystem roots cannot be removed; recursive directory removal inspects descendants (without following symlinks) and refuses if any protected file or directory would be deleted.
    - **Default read/write/edit/remove protection**:
      - `.env` and `.env.*` (`builtin:dotenv`), while explicitly allowing template files such as `.env.example`, `.env.sample`, `.env.template`, `.env.dist`, and `.env.*.example`.
      - Common credential and key paths: `~/.ssh/` (`builtin:ssh-credentials`), `~/.aws/` (`builtin:aws-credentials`), `~/.gnupg/` (`builtin:gnupg-credentials`), `~/.doro/config.json` & `<UserConfigDir>/doro/config.json` (`builtin:doro-config`), private keys `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa` (`builtin:private-key`), and `.netrc` / `_netrc` (`builtin:netrc`).
-     - Symlinks and NTFS junctions are resolved before guardrail evaluation so a symlink pointing to a protected target cannot bypass the rule.
-   - **Extensible rules**: configuration supports `guardrails.protected_paths` (all operations), `guardrails.protected_write_paths` (mutating operations), and user-level `guardrails.allowed_paths` (explicit exceptions; rejected in workspace `.doro.json` so untrusted repositories cannot weaken guardrails). Refusal errors identify the triggered rule without exposing secret values.
+     - Symlinks and NTFS junctions (including dangling leaf symlinks pointing to non-existent targets) are resolved before guardrail evaluation so a symlink pointing to a protected target cannot bypass the rule. Windows drive-relative paths (`C:.env`) and NTFS Alternate Data Streams (`::$DATA`) are rejected.
+   - **Extensible rules**: configuration supports `guardrails.protected_paths` (all operations), `guardrails.protected_write_paths` (mutating operations), and user-level `guardrails.allowed_paths` (explicit exceptions). Workspace `<WorkDir>/.doro.json` rejects `api_key`, `workdirs`, `confine_workdir`, and `guardrails.allowed_paths` so untrusted repositories cannot inject credentials or weaken confinement/guardrails. Refusal errors wrap `ErrPathGuardDenied` and identify the triggered rule without exposing secret values.
 4. **Secrets v0.1 (`#81`)**:
    - `doro`'s own model API key environment variables (`DORO_API_KEY`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`, `GEMINI_API_KEY`) and any active configured model API key literal are stripped from child process environments (`exec.run` and stdio `--mcp-server` subprocesses) while leaving unrelated environment variables intact.
    - Captured `exec.run` stdout/stderr and downstream MCP text/error outputs redact any registered `doro` API key literal to `***`.

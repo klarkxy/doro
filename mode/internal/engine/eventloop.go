@@ -73,6 +73,29 @@ type timerEntry struct {
 	canceled   bool
 }
 
+type asyncScopeFrame struct {
+	prevExec    int64
+	prevRunning int64
+	scope       int64
+}
+
+type loopAsyncTracker struct {
+	l *EventLoop
+}
+
+func (t *loopAsyncTracker) Grab() any {
+	return t.l.CurrentExecScope()
+}
+
+func (t *loopAsyncTracker) Resumed(v any) {
+	scope, _ := v.(int64)
+	t.l.pushAsyncScope(scope)
+}
+
+func (t *loopAsyncTracker) Exited() {
+	t.l.popAsyncScope()
+}
+
 // EventLoop owns a single goja.Runtime and runs all JS execution and timer
 // callbacks sequentially on one dedicated goroutine.
 type EventLoop struct {
@@ -84,16 +107,18 @@ type EventLoop struct {
 	jobs             []func(*goja.Runtime)
 	timers           map[int64]*timerEntry
 	nextTimerID      int64
+	liveScopes       map[int64]struct{}
 	canceledScopes   map[int64]struct{}
 	runningScope     int64
 	interruptSeq     uint64
-	activeInterrupts map[uint64]struct{}
+	activeInterrupts map[uint64]int64 // tok -> target scope (0 = global/unscoped)
 
 	// activeScope holds the ID of the currently active foreground turn (0 when idle).
-	// inTimer and execScope are accessed exclusively on the single loop goroutine.
+	// inTimer, execScope, and asyncStack are accessed exclusively on the single loop goroutine.
 	activeScope atomic.Int64
 	inTimer     bool
 	execScope   int64
+	asyncStack  []asyncScopeFrame
 
 	wakeupCh  chan struct{}
 	closingCh chan struct{}
@@ -120,8 +145,9 @@ func NewEventLoop(cfg EventLoopConfig) *EventLoop {
 	l := &EventLoop{
 		vm:                 vm,
 		timers:             make(map[int64]*timerEntry),
+		liveScopes:         make(map[int64]struct{}),
 		canceledScopes:     make(map[int64]struct{}),
-		activeInterrupts:   make(map[uint64]struct{}),
+		activeInterrupts:   make(map[uint64]int64),
 		wakeupCh:           make(chan struct{}, 1),
 		closingCh:          make(chan struct{}),
 		doneCh:             make(chan struct{}),
@@ -139,6 +165,7 @@ func NewEventLoop(cfg EventLoopConfig) *EventLoop {
 	}
 
 	l.installGlobals()
+	vm.SetAsyncContextTracker(&loopAsyncTracker{l: l})
 	vm.SetPromiseRejectionTracker(func(p *goja.Promise, op goja.PromiseRejectionOperation) {
 		if l.onPromiseRejection == nil || l.IsClosing() {
 			return
@@ -159,29 +186,162 @@ func NewEventLoop(cfg EventLoopConfig) *EventLoop {
 }
 
 // SetActiveScope updates the active foreground turn scope (0 when no turn is running).
+// For nested/reentrant turns, prefer EnterScope / LeaveScope + RunWithScope.
 func (l *EventLoop) SetActiveScope(scope int64) {
 	l.activeScope.Store(scope)
 }
 
-// IsBackgroundExecution reports whether code currently executing on the loop
-// goroutine belongs to a background context (either no foreground turn is active,
-// or a timer callback from a prior turn is firing). Must be called on the loop goroutine.
-func (l *EventLoop) IsBackgroundExecution() bool {
-	active := l.activeScope.Load()
-	if active == 0 {
-		return true
+// EnterScope marks a foreground turn scope as live (in-flight, including while suspended on await).
+func (l *EventLoop) EnterScope(scope int64) {
+	if scope <= 0 {
+		return
 	}
-	if l.inTimer && l.execScope != active {
-		return true
-	}
-	return false
+	l.mu.Lock()
+	l.liveScopes[scope] = struct{}{}
+	l.mu.Unlock()
 }
 
-func (l *EventLoop) currentOwnerScope() int64 {
-	if l.inTimer {
+// LeaveScope removes a foreground turn scope when the turn finishes or is interrupted.
+func (l *EventLoop) LeaveScope(scope int64) {
+	if scope <= 0 {
+		return
+	}
+	l.mu.Lock()
+	delete(l.liveScopes, scope)
+	l.mu.Unlock()
+}
+
+// CurrentExecScope returns the turn scope currently executing on the loop goroutine.
+// Must be called on the loop goroutine.
+func (l *EventLoop) CurrentExecScope() int64 {
+	if l.execScope != 0 {
 		return l.execScope
 	}
 	return l.activeScope.Load()
+}
+
+// CurrentConsoleContext returns the active turn scope and whether execution is background.
+// Must be called on the loop goroutine.
+func (l *EventLoop) CurrentConsoleContext() (int64, bool) {
+	scope := l.CurrentExecScope()
+	if scope == 0 {
+		return 0, true
+	}
+	l.mu.Lock()
+	_, live := l.liveScopes[scope]
+	hasLiveSet := len(l.liveScopes) > 0
+	l.mu.Unlock()
+	if live {
+		return scope, false
+	}
+	if !hasLiveSet {
+		active := l.activeScope.Load()
+		if active != 0 && (!l.inTimer || l.execScope == active) {
+			return active, false
+		}
+	}
+	return scope, true
+}
+
+// IsBackgroundExecution reports whether code currently executing on the loop
+// goroutine belongs to a background context (either no foreground turn is active,
+// or a timer callback from a finished turn is firing). Must be called on the loop goroutine.
+func (l *EventLoop) IsBackgroundExecution() bool {
+	_, bg := l.CurrentConsoleContext()
+	return bg
+}
+
+func (l *EventLoop) currentOwnerScope() int64 {
+	return l.CurrentExecScope()
+}
+
+func (l *EventLoop) pushAsyncScope(scope int64) {
+	prevExec := l.execScope
+	l.execScope = scope
+	l.mu.Lock()
+	prevRunning := l.runningScope
+	l.runningScope = scope
+	l.mu.Unlock()
+	l.asyncStack = append(l.asyncStack, asyncScopeFrame{
+		prevExec:    prevExec,
+		prevRunning: prevRunning,
+		scope:       scope,
+	})
+}
+
+func (l *EventLoop) popAsyncScope() {
+	n := len(l.asyncStack)
+	if n == 0 {
+		return
+	}
+	top := l.asyncStack[n-1]
+	l.asyncStack = l.asyncStack[:n-1]
+	l.execScope = top.prevExec
+	l.mu.Lock()
+	l.runningScope = top.prevRunning
+	if l.runningScope != top.scope {
+		l.releaseScopeInterruptsLocked(top.scope)
+	}
+	l.mu.Unlock()
+}
+
+// releaseScopeInterruptsLocked removes any active interrupt tokens scoped specifically
+// to scope once that scope exits execution on the loop goroutine, and clears the VM
+// interrupt flag immediately if no other interrupt tokens remain. This prevents an
+// unconsumed interrupt flag from leaking into unrelated queued jobs before EndInterrupt's
+// barrier runs.
+func (l *EventLoop) releaseScopeInterruptsLocked(scope int64) {
+	if scope <= 0 || len(l.activeInterrupts) == 0 {
+		return
+	}
+	changed := false
+	for tok, target := range l.activeInterrupts {
+		if target == scope {
+			delete(l.activeInterrupts, tok)
+			changed = true
+		}
+	}
+	if changed && len(l.activeInterrupts) == 0 && !l.closing && !l.closed {
+		l.vm.ClearInterrupt()
+	}
+}
+
+func (l *EventLoop) restoreScopeOnExit(stackBase int, prevExec, prevRunning, scope int64) {
+	var unwound []int64
+	if len(l.asyncStack) > stackBase {
+		unwound = make([]int64, 0, len(l.asyncStack)-stackBase)
+		for i := len(l.asyncStack) - 1; i >= stackBase; i-- {
+			unwound = append(unwound, l.asyncStack[i].scope)
+		}
+		l.asyncStack = l.asyncStack[:stackBase]
+	}
+	l.execScope = prevExec
+	l.mu.Lock()
+	l.runningScope = prevRunning
+	for _, s := range unwound {
+		if l.runningScope != s {
+			l.releaseScopeInterruptsLocked(s)
+		}
+	}
+	if l.runningScope != scope {
+		l.releaseScopeInterruptsLocked(scope)
+	}
+	l.mu.Unlock()
+}
+
+// WithScopeOnLoop executes fn synchronously on the loop goroutine while attributing
+// both execScope and runningScope to scope (restoring previous values on return).
+// Must be called on the loop goroutine.
+func (l *EventLoop) WithScopeOnLoop(scope int64, fn func()) {
+	stackBase := len(l.asyncStack)
+	prevExec := l.execScope
+	l.execScope = scope
+	l.mu.Lock()
+	prevRunning := l.runningScope
+	l.runningScope = scope
+	l.mu.Unlock()
+	defer l.restoreScopeOnExit(stackBase, prevExec, prevRunning, scope)
+	fn()
 }
 
 func (l *EventLoop) installGlobals() {
@@ -242,24 +402,17 @@ func (l *EventLoop) isScopeCanceledLocked(scope int64) bool {
 	return ok
 }
 
-// RunWithScope queues fn on the event loop goroutine and marks runningScope = scope
-// while fn is actively executing on the VM, so BeginInterruptForScope only interrupts
-// the VM when the target scope's JS is actually running (avoiding killing prior turns' timers).
+// RunWithScope queues fn on the event loop goroutine and binds both execScope and
+// runningScope to scope while fn is actively executing on the VM, so console logs,
+// timers, host functions, and BeginInterruptForScope attribute cleanly across nested turns.
 func (l *EventLoop) RunWithScope(scope int64, fn func(*goja.Runtime)) bool {
 	if fn == nil {
 		return false
 	}
 	return l.RunOnLoop(func(vm *goja.Runtime) {
-		l.mu.Lock()
-		prev := l.runningScope
-		l.runningScope = scope
-		l.mu.Unlock()
-		defer func() {
-			l.mu.Lock()
-			l.runningScope = prev
-			l.mu.Unlock()
-		}()
-		fn(vm)
+		l.WithScopeOnLoop(scope, func() {
+			fn(vm)
+		})
 	})
 }
 
@@ -269,7 +422,8 @@ func (l *EventLoop) BeginInterrupt(v any) uint64 {
 }
 
 // BeginInterruptForScope registers an interrupt token and calls vm.Interrupt(v) only when
-// scope == 0 or the event loop is currently executing JS belonging to scope.
+// scope == 0 or the event loop is currently executing JS belonging to scope (including
+// cross-scope Promise reactions attributed to scope via AsyncContextTracker).
 // If another scope's background timer is currently running while scope is suspended on await,
 // the VM is NOT interrupted (preventing collateral damage to prior turns' timers); the barrier
 // in EndInterrupt still verifies loop responsiveness within InterruptGrace.
@@ -278,7 +432,7 @@ func (l *EventLoop) BeginInterruptForScope(scope int64, v any) uint64 {
 	l.interruptSeq++
 	tok := l.interruptSeq
 	if scope == 0 || l.runningScope == scope {
-		l.activeInterrupts[tok] = struct{}{}
+		l.activeInterrupts[tok] = scope
 		l.vm.Interrupt(v)
 	}
 	l.mu.Unlock()
@@ -579,20 +733,23 @@ func (l *EventLoop) execTimer(id int64, entry *timerEntry) {
 	}
 	l.mu.Unlock()
 
-	prevInTimer := l.inTimer
-	prevExecScope := l.execScope
-	l.mu.Lock()
-	prevRunningScope := l.runningScope
-	l.runningScope = entry.ownerScope
-	l.mu.Unlock()
-	l.inTimer = true
-	l.execScope = entry.ownerScope
-	_, err := entry.fn(goja.Undefined(), entry.args...)
-	l.inTimer = prevInTimer
-	l.execScope = prevExecScope
-	l.mu.Lock()
-	l.runningScope = prevRunningScope
-	l.mu.Unlock()
+	var err error
+	func() {
+		stackBase := len(l.asyncStack)
+		prevInTimer := l.inTimer
+		prevExecScope := l.execScope
+		l.mu.Lock()
+		prevRunningScope := l.runningScope
+		l.runningScope = entry.ownerScope
+		l.mu.Unlock()
+		l.inTimer = true
+		l.execScope = entry.ownerScope
+		defer func() {
+			l.inTimer = prevInTimer
+			l.restoreScopeOnExit(stackBase, prevExecScope, prevRunningScope, entry.ownerScope)
+		}()
+		_, err = entry.fn(goja.Undefined(), entry.args...)
+	}()
 
 	if err != nil {
 		if l.IsClosing() {
@@ -630,20 +787,23 @@ func (l *EventLoop) execImmediate(id int64, entry *timerEntry) {
 	delete(l.timers, id)
 	l.mu.Unlock()
 
-	prevInTimer := l.inTimer
-	prevExecScope := l.execScope
-	l.mu.Lock()
-	prevRunningScope := l.runningScope
-	l.runningScope = entry.ownerScope
-	l.mu.Unlock()
-	l.inTimer = true
-	l.execScope = entry.ownerScope
-	_, err := entry.fn(goja.Undefined(), entry.args...)
-	l.inTimer = prevInTimer
-	l.execScope = prevExecScope
-	l.mu.Lock()
-	l.runningScope = prevRunningScope
-	l.mu.Unlock()
+	var err error
+	func() {
+		stackBase := len(l.asyncStack)
+		prevInTimer := l.inTimer
+		prevExecScope := l.execScope
+		l.mu.Lock()
+		prevRunningScope := l.runningScope
+		l.runningScope = entry.ownerScope
+		l.mu.Unlock()
+		l.inTimer = true
+		l.execScope = entry.ownerScope
+		defer func() {
+			l.inTimer = prevInTimer
+			l.restoreScopeOnExit(stackBase, prevExecScope, prevRunningScope, entry.ownerScope)
+		}()
+		_, err = entry.fn(goja.Undefined(), entry.args...)
+	}()
 
 	if err != nil {
 		if l.IsClosing() {

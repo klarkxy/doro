@@ -3,6 +3,7 @@ package host
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -368,6 +369,7 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 		}
 		busyReleased = true
 		m.withLock(func() {
+			s.postTurn = postTurnNone
 			s.endBusyLocked()
 		})
 	}
@@ -474,17 +476,22 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 	vmDead := res.SessionClosed || vm.raw.Closed()
 
 	var (
-		postArchive *archiveWork
-		turnNum     int
-		finalState  SessionState
-		participant = strings.Clone(strings.TrimSpace(opts.Participant))
+		postArchive    *archiveWork
+		turnNum        int
+		finalState     SessionState
+		finalVMID      = vm.id
+		finalVMGen     = vmGen
+		participant    = strings.Clone(strings.TrimSpace(opts.Participant))
+		scheduledAct   postTurnAction
+		actOldVM       *managedVM
+		actResetSpec   VMSpec
 	)
 
 	m.withLock(func() {
 		s.twoBeatPending = false
 		s.twoBeatPrevArchive = nil
-		s.endBusyLocked()
-		busyReleased = true
+		scheduledAct = s.postTurn
+		s.postTurn = postTurnNone
 
 		s.turnCount++
 		turnNum = s.turnCount
@@ -502,7 +509,41 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 			ErrorMessage:  errMsg,
 		}, m.maxHistoryEntries)
 
-		if s.state == StateHot && !s.closing && !m.closed {
+		if m.closed || s.closing || s.state == StateClosed {
+			scheduledAct = postTurnNone
+			s.endBusyLocked()
+			busyReleased = true
+			finalState = s.state
+			return
+		}
+
+		// Atomically transition busy -> opClosing/opResetting for any in-turn session.close()/reset().
+		if scheduledAct == postTurnClose {
+			s.closing = true
+			s.startOpLocked(opClosing)
+			actOldVM = s.vm
+			s.vm = nil
+			s.endBusyLocked()
+			busyReleased = true
+			finalState = StateClosed
+			return
+		}
+		if scheduledAct == postTurnReset {
+			actOldVM = s.vm
+			s.vm = nil
+			s.state = StateArchived
+			s.startOpLocked(opResetting)
+			actResetSpec = s.vmSpecLocked(s.vmGen + 1)
+			s.endBusyLocked()
+			busyReleased = true
+			finalState = StateArchived
+			return
+		}
+
+		s.endBusyLocked()
+		busyReleased = true
+
+		if s.state == StateHot {
 			s.lastActiveAt = endTime
 			s.lastActiveSeq = m.nextSeqLocked()
 			if vmDead && s.vm == vm {
@@ -528,10 +569,30 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 		finalState = s.state
 	})
 
-	if postArchive != nil {
-		archCtx, cancelArch := m.deriveRunContext(ctx)
-		_, _ = m.finishArchive(archCtx, *postArchive)
-		cancelArch()
+	switch scheduledAct {
+	case postTurnClose:
+		actErr := m.completeScheduledClose(ctx, key, s, actOldVM)
+		res.SessionClosed = (actErr == nil)
+		finalState = StateClosed
+		if actErr != nil {
+			submitErr = errors.Join(submitErr, actErr)
+		}
+	case postTurnReset:
+		resetSnap, actErr := m.completeScheduledReset(ctx, key, s, actOldVM, actResetSpec)
+		if actErr != nil {
+			finalState = StateArchived
+			submitErr = errors.Join(submitErr, actErr)
+		} else {
+			finalState = resetSnap.State
+			finalVMGen = resetSnap.VMGeneration
+			finalVMID = resetSnap.VMID
+		}
+	default:
+		if postArchive != nil {
+			archCtx, cancelArch := m.deriveRunContext(ctx)
+			_, _ = m.finishArchive(archCtx, *postArchive)
+			cancelArch()
+		}
 	}
 
 	var notice string
@@ -543,8 +604,8 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 		SessionID:       sessionID,
 		Key:             key,
 		State:           finalState,
-		VMID:            vm.id,
-		VMGeneration:    vmGen,
+		VMID:            finalVMID,
+		VMGeneration:    finalVMGen,
 		Turn:            turnNum,
 		WokeFromArchive: woke,
 		CodeExecuted:    true,
@@ -2080,4 +2141,295 @@ func (m *Manager) finishArchive(ctx context.Context, w archiveWork) (SessionSnap
 	}
 
 	return snap, errors.Join(saveErr, closeErr)
+}
+
+func (m *Manager) schedulePostTurnAction(key SessionKey, action postTurnAction) (scheduled bool, res SessionActionResult, err error) {
+	key = key.Normalize()
+	if err := key.Validate(); err != nil {
+		return false, SessionActionResult{}, err
+	}
+	actionName := "reset"
+	if action == postTurnClose {
+		actionName = "close"
+	}
+	m.withLock(func() {
+		if m.closed {
+			err = ErrHostClosed
+			return
+		}
+		s, ok := m.sessions[key]
+		if !ok || !s.isInitializedLocked() || s.state == StateClosed || s.closing {
+			err = ErrSessionNotFound
+			return
+		}
+		if !s.busy {
+			return
+		}
+		// Close takes precedence if both reset and close are requested during the same turn.
+		if action == postTurnClose || s.postTurn != postTurnClose {
+			s.postTurn = action
+		}
+		scheduled = true
+		res = SessionActionResult{
+			Action:       actionName,
+			Scheduled:    true,
+			SessionID:    s.id,
+			State:        s.state,
+			VMGeneration: s.vmGen,
+		}
+	})
+	return scheduled, res, err
+}
+
+func (m *Manager) completeScheduledClose(ctx context.Context, key SessionKey, s *logicalSession, vm *managedVM) error {
+	cleaned := false
+	defer func() {
+		if cleaned {
+			return
+		}
+		m.withLock(func() {
+			if vm != nil && !vm.isClosedOK() {
+				m.recordFailedCloseLocked(vm)
+			}
+			m.releaseHotSlotLocked(s)
+			s.state = StateClosed
+			if m.sessions[key] == s {
+				delete(m.sessions, key)
+			}
+			s.finishOpLocked()
+		})
+	}()
+
+	var closeErr error
+	if vm != nil {
+		closeErr = vm.closeOnce()
+		if closeErr != nil {
+			m.withLock(func() { m.recordFailedCloseLocked(vm) })
+		}
+	}
+
+	var delErr error
+	if m.store != nil {
+		delCtx, cancelDel := m.deriveRunContext(ctx)
+		delErr = m.store.Delete(delCtx, key)
+		cancelDel()
+	}
+
+	m.withLock(func() {
+		m.releaseHotSlotLocked(s)
+		s.state = StateClosed
+		if delErr != nil {
+			s.closing = true
+			s.pendingDelete = true
+		} else if m.sessions[key] == s {
+			s.pendingDelete = false
+			delete(m.sessions, key)
+		}
+		s.finishOpLocked()
+	})
+	cleaned = true
+	return errors.Join(closeErr, delErr)
+}
+
+func (m *Manager) completeScheduledReset(ctx context.Context, key SessionKey, s *logicalSession, oldVM *managedVM, spec VMSpec) (SessionSnapshot, error) {
+	completed := false
+	var newVM *managedVM
+	var oldCloseErr error
+
+	defer func() {
+		if completed {
+			return
+		}
+		if oldVM != nil && !oldVM.isClosedOK() {
+			if cErr := oldVM.closeOnce(); cErr != nil {
+				m.withLock(func() { m.recordFailedCloseLocked(oldVM) })
+			}
+		}
+		if newVM != nil && !newVM.isClosedOK() {
+			if cErr := newVM.closeOnce(); cErr != nil {
+				m.withLock(func() { m.recordFailedCloseLocked(newVM) })
+			}
+		}
+		m.withLock(func() {
+			m.releaseHotSlotLocked(s)
+			if s.state != StateClosed {
+				s.state = StateArchived
+			}
+			s.finishOpLocked()
+		})
+	}()
+
+	if oldVM != nil {
+		oldCloseErr = oldVM.closeOnce()
+		if oldCloseErr != nil {
+			m.withLock(func() { m.recordFailedCloseLocked(oldVM) })
+		}
+	}
+
+	var createErr error
+	newVM, createErr = m.createManagedVM(ctx, spec)
+
+	var delErr error
+	if createErr == nil && m.store != nil {
+		delCtx, cancelDel := m.deriveRunContext(ctx)
+		delErr = m.store.Delete(delCtx, key)
+		cancelDel()
+	}
+
+	var (
+		snap     SessionSnapshot
+		finalErr error
+	)
+	m.withLock(func() {
+		if createErr != nil || delErr != nil || m.closed || s.closing || s.state == StateClosed {
+			m.releaseHotSlotLocked(s)
+			if s.state != StateClosed {
+				s.state = StateArchived
+			}
+			s.finishOpLocked()
+			if createErr != nil {
+				finalErr = errors.Join(oldCloseErr, fmt.Errorf("host: scheduled reset VM for session %q: %w", key, createErr))
+			} else if delErr != nil {
+				finalErr = errors.Join(oldCloseErr, fmt.Errorf("host: delete stale archive on scheduled reset %q: %w", key, delErr))
+			} else if m.closed {
+				finalErr = ErrHostClosed
+			} else {
+				finalErr = ErrSessionClosed
+			}
+			return
+		}
+
+		now := m.now()
+		s.vm = newVM
+		s.vmGen++
+		s.state = StateHot
+		s.lastArchive = nil
+		s.twoBeatPending = false
+		s.twoBeatPrevArchive = nil
+		s.lastActiveAt = now
+		s.lastActiveSeq = m.nextSeqLocked()
+		s.finishOpLocked()
+		snap = s.snapshotLocked()
+	})
+	completed = true
+
+	if finalErr != nil {
+		if newVM != nil {
+			if cErr := newVM.closeOnce(); cErr != nil {
+				m.withLock(func() { m.recordFailedCloseLocked(newVM) })
+				finalErr = errors.Join(finalErr, cErr)
+			}
+		}
+		return SessionSnapshot{}, finalErr
+	}
+	return snap, oldCloseErr
+}
+
+func (m *Manager) restoreSessionArchive(ctx context.Context, key SessionKey, names []string) (RestoreReport, error) {
+	key = key.Normalize()
+	if err := key.Validate(); err != nil {
+		return RestoreReport{}, err
+	}
+	if !m.beginInFlight() {
+		return RestoreReport{}, ErrHostClosed
+	}
+	defer m.inFlightWG.Done()
+
+	var (
+		archiveRec *ArchiveRecord
+		vm         *managedVM
+		retErr     error
+	)
+	m.withLock(func() {
+		if m.closed {
+			retErr = ErrHostClosed
+			return
+		}
+		s, ok := m.sessions[key]
+		if !ok || !s.isInitializedLocked() || s.state == StateClosed || s.closing {
+			retErr = ErrSessionNotFound
+			return
+		}
+		archiveRec = cloneArchiveRecord(s.lastArchive)
+		vm = s.vm
+	})
+	if retErr != nil {
+		return RestoreReport{}, retErr
+	}
+
+	// Fall back to ArchiveStore if the in-memory session has no cached LastArchive.
+	if archiveRec == nil && m.store != nil {
+		loadCtx, cancelLoad := m.deriveRunContext(ctx)
+		persisted, err := m.store.Load(loadCtx, key)
+		cancelLoad()
+		if err != nil {
+			return RestoreReport{}, fmt.Errorf("host: load archive for restore %q: %w", key, err)
+		}
+		if persisted != nil {
+			archiveRec = cloneArchiveRecord(&persisted.Archive)
+		}
+	}
+
+	toRestore, skipped := buildRestorePlan(archiveRec, names)
+	if len(toRestore) == 0 {
+		return RestoreReport{
+			Restored: []string{},
+			Skipped:  skipped,
+		}, nil
+	}
+
+	var restoredNames []string
+	if vm != nil {
+		if restorer, ok := findSlotRestorer(vm.raw); ok {
+			vmCtx, cancelVM := m.deriveRunContext(ctx)
+			vmReport, err := restorer.RestoreSlots(vmCtx, toRestore)
+			cancelVM()
+			if err != nil {
+				return RestoreReport{}, fmt.Errorf("host: restore slots into VM for %q: %w", key, err)
+			}
+			restoredNames = append(restoredNames, vmReport.Restored...)
+			skipped = append(skipped, vmReport.Skipped...)
+		} else {
+			for name := range toRestore {
+				restoredNames = append(restoredNames, name)
+			}
+		}
+	} else {
+		for name := range toRestore {
+			restoredNames = append(restoredNames, name)
+		}
+	}
+
+	slices.Sort(restoredNames)
+	slices.SortFunc(skipped, func(a, b SkippedBinding) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
+
+	values := make(map[string]any, len(restoredNames))
+	finalRestored := make([]string, 0, len(restoredNames))
+	for _, name := range restoredNames {
+		raw, ok := toRestore[name]
+		if !ok {
+			continue
+		}
+		var decoded any
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			skipped = append(skipped, SkippedBinding{Name: name, Reason: fmt.Sprintf("decode snapshot JSON: %v", err)})
+			continue
+		}
+		values[name] = decoded
+		finalRestored = append(finalRestored, name)
+	}
+	if len(values) == 0 {
+		values = nil
+	}
+	slices.SortFunc(skipped, func(a, b SkippedBinding) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
+
+	return RestoreReport{
+		Restored: finalRestored,
+		Skipped:  skipped,
+		Values:   values,
+	}, nil
 }

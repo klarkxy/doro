@@ -1,0 +1,635 @@
+package host_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/mode"
+)
+
+// slotTestVM wraps a real *mode.Session and implements SlotInspector + SlotRestorer
+// to test #91 end-to-end (mirroring the #76 mode.Session slot hook contract).
+type slotTestVM struct {
+	inner    *mode.Session
+	mu       sync.Mutex
+	slots    []host.SlotEntry
+	restored map[string]json.RawMessage
+}
+
+func (v *slotTestVM) ID() string   { return v.inner.ID() }
+func (v *slotTestVM) Close() error { return v.inner.Close() }
+func (v *slotTestVM) Closed() bool { return v.inner.Closed() }
+func (v *slotTestVM) Submit(ctx context.Context, req mode.Request) (mode.Result, error) {
+	return v.inner.Submit(ctx, req)
+}
+
+func (v *slotTestVM) InspectSlots(ctx context.Context) ([]host.SlotEntry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return append([]host.SlotEntry(nil), v.slots...), nil
+}
+
+func (v *slotTestVM) RestoreSlots(ctx context.Context, values map[string]json.RawMessage) (host.RestoreReport, error) {
+	if err := ctx.Err(); err != nil {
+		return host.RestoreReport{}, err
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.restored == nil {
+		v.restored = make(map[string]json.RawMessage, len(values))
+	}
+	var restored []string
+	for k, raw := range values {
+		cp := make(json.RawMessage, len(raw))
+		copy(cp, raw)
+		v.restored[k] = cp
+		restored = append(restored, k)
+	}
+	return host.RestoreReport{Restored: restored}, nil
+}
+
+func (v *slotTestVM) restoredKeys() map[string]string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	out := make(map[string]string, len(v.restored))
+	for k, raw := range v.restored {
+		out[k] = string(raw)
+	}
+	return out
+}
+
+func TestFileArchiveStore_PersistenceScopeIsolationSecretFilterAndDisabled(t *testing.T) {
+	dir := t.TempDir()
+	clk := newFakeClock(time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC))
+
+	// NamespaceForWorkspaces must be deterministic, deduplicated, and order-independent.
+	wsA1 := host.NamespaceForWorkspaces("/projects/alpha", "/projects/shared")
+	wsA2 := host.NamespaceForWorkspaces("/projects/shared", "/projects/alpha", "/projects/alpha")
+	wsB := host.NamespaceForWorkspaces("/projects/beta")
+	if wsA1 == "" || wsA1 != wsA2 {
+		t.Fatalf("NamespaceForWorkspaces not deterministic: %q vs %q", wsA1, wsA2)
+	}
+	if wsA1 == wsB {
+		t.Fatalf("distinct workspaces collided on namespace %q", wsA1)
+	}
+
+	cfg := host.DefaultFileArchiveStoreConfig()
+	cfg.Dir = dir
+	cfg.Clock = clk.Now
+	cfg.ExtraSecretKeys = []string{"CORP_CUSTOM_SIGNING"}
+	store, err := host.NewFileArchiveStore(cfg)
+	if err != nil {
+		t.Fatalf("NewFileArchiveStore: %v", err)
+	}
+
+	keyA := host.SessionKey{Namespace: wsA1, Name: "main"}
+	keyB := host.SessionKey{Namespace: wsB, Name: "main"}
+	weirdKey := host.SessionKey{Namespace: "../../etc", Name: "CON:../escape*?"}
+
+	snapA := host.PersistedSession{
+		SessionID:    "sess_alpha_1",
+		Key:          keyA,
+		VMGeneration: 2,
+		TurnCount:    3,
+		CWD:          "/projects/alpha",
+		Env: map[string]string{
+			"APP_ENV":             "staging",
+			"DORO_API_KEY":        "sk-doro-super-secret",
+			"ANTHROPIC_API_KEY":   "sk-ant-secret",
+			"OPENAI_API_KEY":      "sk-openai-secret",
+			"GITHUB_TOKEN":        "ghp_secret_token",
+			"CORP_CUSTOM_SIGNING": "corp-secret-value",
+		},
+		Archive: host.ArchiveRecord{
+			ArchivedAt:   clk.Now(),
+			Reason:       host.ArchiveReasonHostShutdown,
+			VMGeneration: 2,
+		},
+	}
+	snapB := host.PersistedSession{
+		SessionID:    "sess_beta_1",
+		Key:          keyB,
+		VMGeneration: 1,
+		TurnCount:    1,
+		CWD:          "/projects/beta",
+		Env:          map[string]string{"APP_ENV": "prod"},
+		Archive: host.ArchiveRecord{
+			ArchivedAt:   clk.Now(),
+			Reason:       host.ArchiveReasonIdleTTL,
+			VMGeneration: 1,
+		},
+	}
+	snapWeird := host.PersistedSession{
+		SessionID:    "sess_weird_1",
+		Key:          weirdKey,
+		VMGeneration: 1,
+		Archive: host.ArchiveRecord{
+			ArchivedAt:   clk.Now(),
+			Reason:       host.ArchiveReasonManual,
+			VMGeneration: 1,
+		},
+	}
+
+	recA, err := store.Save(context.Background(), snapA, nil)
+	if err != nil {
+		t.Fatalf("Save keyA: %v", err)
+	}
+	if _, err := store.Save(context.Background(), snapB, nil); err != nil {
+		t.Fatalf("Save keyB: %v", err)
+	}
+	if _, err := store.Save(context.Background(), snapWeird, nil); err != nil {
+		t.Fatalf("Save weirdKey: %v", err)
+	}
+
+	// Verify all secret keys were stripped and recorded only by name.
+	wantFiltered := []string{"ANTHROPIC_API_KEY", "CORP_CUSTOM_SIGNING", "DORO_API_KEY", "GITHUB_TOKEN", "OPENAI_API_KEY"}
+	if !reflect.DeepEqual(recA.FilteredEnvKeys, wantFiltered) {
+		t.Fatalf("FilteredEnvKeys = %v, want %v", recA.FilteredEnvKeys, wantFiltered)
+	}
+
+	// Walk all files on disk under dir and ensure zero secret values were written and no path escaped dir.
+	var fileCount int
+	err = filepath.WalkDir(dir, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		fileCount++
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		text := string(raw)
+		for _, secret := range []string{"sk-doro-super-secret", "sk-ant-secret", "sk-openai-secret", "ghp_secret_token", "corp-secret-value"} {
+			if strings.Contains(text, secret) {
+				t.Errorf("secret %q leaked into archive file %s", secret, path)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WalkDir: %v", err)
+	}
+	if fileCount != 3 {
+		t.Fatalf("expected 3 archive files on disk, found %d", fileCount)
+	}
+
+	// Verify scope isolation on Load.
+	loadedA, err := store.Load(context.Background(), keyA)
+	if err != nil || loadedA == nil || loadedA.SessionID != "sess_alpha_1" || loadedA.Env["APP_ENV"] != "staging" || len(loadedA.Env) != 1 {
+		t.Fatalf("Load keyA mismatch: loaded=%+v err=%v", loadedA, err)
+	}
+	loadedB, err := store.Load(context.Background(), keyB)
+	if err != nil || loadedB == nil || loadedB.SessionID != "sess_beta_1" || loadedB.Env["APP_ENV"] != "prod" {
+		t.Fatalf("Load keyB mismatch: loaded=%+v err=%v", loadedB, err)
+	}
+	loadedWeird, err := store.Load(context.Background(), weirdKey)
+	if err != nil || loadedWeird == nil || loadedWeird.SessionID != "sess_weird_1" {
+		t.Fatalf("Load weirdKey mismatch: loaded=%+v err=%v", loadedWeird, err)
+	}
+
+	// List scoped vs ListAll.
+	listA, err := store.List(context.Background(), wsA1)
+	if err != nil || len(listA) != 1 || listA[0].SessionID != "sess_alpha_1" {
+		t.Fatalf("List(wsA1) mismatch: %+v err=%v", listA, err)
+	}
+	all, err := store.ListAll(context.Background())
+	if err != nil || len(all) != 3 {
+		t.Fatalf("ListAll mismatch: len=%d err=%v", len(all), err)
+	}
+
+	// Disabled store creates zero files and returns nil on Load.
+	disabledDir := filepath.Join(t.TempDir(), "should-not-exist")
+	disabledStore, err := host.NewFileArchiveStore(host.FileArchiveStoreConfig{
+		Dir:      disabledDir,
+		Disabled: true,
+	})
+	if err != nil {
+		t.Fatalf("NewFileArchiveStore(disabled): %v", err)
+	}
+	if _, err := disabledStore.Save(context.Background(), snapA, nil); err != nil {
+		t.Fatalf("disabled Save: %v", err)
+	}
+	if _, statErr := os.Stat(disabledDir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("disabled store created directory on disk: statErr=%v", statErr)
+	}
+	if got, err := disabledStore.Load(context.Background(), keyA); err != nil || got != nil {
+		t.Fatalf("disabled Load = (%+v, %v), want (nil, nil)", got, err)
+	}
+}
+
+func TestFileArchiveStore_RetentionExpirationAndPrune(t *testing.T) {
+	dir := t.TempDir()
+	clk := newFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+
+	cfg := host.DefaultFileArchiveStoreConfig()
+	cfg.Dir = dir
+	cfg.Retention = 7 * 24 * time.Hour
+	cfg.AutoPruneInterval = 0 // test explicit PruneExpired and lazy Load expiration deterministically
+	cfg.Clock = clk.Now
+
+	store, err := host.NewFileArchiveStore(cfg)
+	if err != nil {
+		t.Fatalf("NewFileArchiveStore: %v", err)
+	}
+
+	kOld1 := host.SessionKey{Namespace: "ns1", Name: "old-1"}
+	kOld2 := host.SessionKey{Namespace: "ns2", Name: "old-2"}
+	kFresh := host.SessionKey{Namespace: "ns1", Name: "fresh"}
+
+	for _, k := range []host.SessionKey{kOld1, kOld2} {
+		if _, err := store.Save(context.Background(), host.PersistedSession{
+			SessionID: "id_" + k.Name,
+			Key:       k,
+			Archive:   host.ArchiveRecord{ArchivedAt: clk.Now(), Reason: host.ArchiveReasonIdleTTL, VMGeneration: 1},
+		}, nil); err != nil {
+			t.Fatalf("Save %s: %v", k, err)
+		}
+	}
+
+	// Advance 5 days and save kFresh.
+	clk.Advance(5 * 24 * time.Hour)
+	if _, err := store.Save(context.Background(), host.PersistedSession{
+		SessionID: "id_fresh",
+		Key:       kFresh,
+		Archive:   host.ArchiveRecord{ArchivedAt: clk.Now(), Reason: host.ArchiveReasonIdleTTL, VMGeneration: 1},
+	}, nil); err != nil {
+		t.Fatalf("Save fresh: %v", err)
+	}
+
+	// At day 6 (< 7d), all 3 archives are valid.
+	clk.Advance(24 * time.Hour)
+	if n, err := store.PruneExpired(context.Background()); err != nil || n != 0 {
+		t.Fatalf("PruneExpired at day 6 = (%d, %v), want (0, nil)", n, err)
+	}
+
+	// Advance past day 7 (day 7 + 1m): kOld1 & kOld2 expired, kFresh (age 2d) still valid!
+	clk.Advance(24*time.Hour + time.Minute)
+
+	// Lazy expiration on Load removes kOld1 and returns (nil, nil).
+	if got, err := store.Load(context.Background(), kOld1); err != nil || got != nil {
+		t.Fatalf("Load expired kOld1 = (%+v, %v), want (nil, nil)", got, err)
+	}
+
+	// Explicit PruneExpired removes remaining expired kOld2 and keeps kFresh.
+	pruned, err := store.PruneExpired(context.Background())
+	if err != nil || pruned != 1 {
+		t.Fatalf("PruneExpired = (%d, %v), want (1, nil)", pruned, err)
+	}
+
+	gotFresh, err := store.Load(context.Background(), kFresh)
+	if err != nil || gotFresh == nil || gotFresh.SessionID != "id_fresh" {
+		t.Fatalf("kFresh unexpectedly pruned: got=%+v err=%v", gotFresh, err)
+	}
+}
+
+func TestSnapshotExtraction_ThresholdsAndUnarchivedReasons(t *testing.T) {
+	def := host.DefaultSnapshotPolicy()
+	if def.MaxVarBytes != 1<<20 || def.MaxSessionBytes != 8<<20 {
+		t.Fatalf("unexpected default snapshot policy: %+v", def)
+	}
+
+	policy := host.SnapshotPolicy{
+		MaxVarBytes:     32,
+		MaxSessionBytes: 48,
+	}
+
+	entries := []host.SlotEntry{
+		{Name: "a_ok", IsConst: true, Type: "Array", Serializable: true, ValueJSON: json.RawMessage(`[1,2,3,4,5]`)},
+		{Name: "b_ok", Type: "Object", Serializable: true, ValueJSON: json.RawMessage(`{"k":"v","n":1234567890}`)},
+		{Name: "c_session_over", Type: "String", Serializable: true, ValueJSON: json.RawMessage(`"fits-var-exceeds-session"`)},
+		{Name: "d_var_over", Type: "String", Serializable: true, ValueJSON: json.RawMessage(`"` + strings.Repeat("x", 40) + `"`)},
+		{Name: "e_closure", Type: "Function", Serializable: false, DroppedReason: "closure captures lexical scope"},
+		{Name: "f_promise", Type: "Promise", Serializable: false, DroppedReason: "pending promise"},
+	}
+
+	bindings, snaps := host.ExtractBindingsAndSnapshots(entries, policy)
+	if len(bindings) != len(entries) {
+		t.Fatalf("bindings len = %d, want %d", len(bindings), len(entries))
+	}
+	if len(snaps) != 2 || string(snaps["a_ok"]) != `[1,2,3,4,5]` || string(snaps["b_ok"]) != `{"k":"v","n":1234567890}` {
+		t.Fatalf("unexpected snapshots: %v", snaps)
+	}
+
+	byName := make(map[string]host.BindingSummary, len(bindings))
+	for _, b := range bindings {
+		byName[b.Name] = b
+	}
+	if !byName["a_ok"].Restorable || !byName["a_ok"].IsConst || !byName["b_ok"].Restorable {
+		t.Fatalf("expected a_ok and b_ok restorable: %+v", byName)
+	}
+	if byName["c_session_over"].Restorable || !strings.Contains(byName["c_session_over"].DroppedReason, "per-session") {
+		t.Fatalf("expected c_session_over dropped for session limit: %+v", byName["c_session_over"])
+	}
+	if byName["d_var_over"].Restorable || !strings.Contains(byName["d_var_over"].DroppedReason, "per-variable") {
+		t.Fatalf("expected d_var_over dropped for var limit: %+v", byName["d_var_over"])
+	}
+	if byName["e_closure"].Restorable || byName["e_closure"].DroppedReason != "closure captures lexical scope" {
+		t.Fatalf("expected e_closure reason preserved: %+v", byName["e_closure"])
+	}
+	if byName["f_promise"].Restorable || byName["f_promise"].DroppedReason != "pending promise" {
+		t.Fatalf("expected f_promise reason preserved: %+v", byName["f_promise"])
+	}
+}
+
+// End-to-end #91 acceptance test:
+// - Disk FileArchiveStore + graceful Manager.Close() + fresh Manager restart
+// - Scope isolation across workspaces
+// - MCP two-beat wake-up (Beat 1 returns session_archived without executing code; Beat 2 runs seamlessly under same session_id)
+// - TUI direct wake-up (executes first line immediately with archive banner info)
+// - In-window session.archive(), session.restore(names?), session.history(), session.status(), session.reset(), session.close()
+// - Unique session ID allocation via ResolveSessionKey("new")
+func TestColdArchive_TwoBeatWakeCrossRestartAndInWindowSessionControl(t *testing.T) {
+	archiveDir := t.TempDir()
+	clk := newFakeClock(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+
+	wsRepoA := host.NamespaceForWorkspaces("/repos/project-a")
+	wsRepoB := host.NamespaceForWorkspaces("/repos/project-b")
+	keyA := host.SessionKey{Namespace: wsRepoA, Name: "work"}
+	keyB := host.SessionKey{Namespace: wsRepoB, Name: "work"}
+
+	var (
+		vmMu      sync.Mutex
+		latestVMs = make(map[host.SessionKey]*slotTestVM)
+	)
+
+	buildManager := func(seedSlots bool) (*host.Manager, *host.FileArchiveStore) {
+		storeCfg := host.DefaultFileArchiveStoreConfig()
+		storeCfg.Dir = archiveDir
+		storeCfg.Clock = clk.Now
+		storeCfg.SnapshotPolicy = host.SnapshotPolicy{
+			MaxVarBytes:     128,
+			MaxSessionBytes: 512,
+		}
+		store, err := host.NewFileArchiveStore(storeCfg)
+		if err != nil {
+			t.Fatalf("NewFileArchiveStore: %v", err)
+		}
+
+		var mgr *host.Manager
+		mgr, err = host.NewManager(host.Config{
+			MaxHotVMs:    16,
+			IdleTTL:      0,
+			Clock:        clk.Now,
+			ArchiveStore: store,
+			VMFactory: func(_ context.Context, spec host.VMSpec) (host.VM, error) {
+				reg := mode.NewStaticRegistry(nil)
+				if !spec.Ephemeral {
+					if err := reg.RegisterNative("session", host.SessionModuleExports(mgr, spec.Key)); err != nil {
+						return nil, err
+					}
+				}
+				inner, err := mode.New(mode.Options{Modules: reg})
+				if err != nil {
+					return nil, err
+				}
+				svm := &slotTestVM{inner: inner}
+				if seedSlots {
+					svm.slots = []host.SlotEntry{
+						{Name: "report", IsConst: true, Type: "Array", Summary: "Array(3)", Serializable: true, ValueJSON: json.RawMessage(`[10,20,30]`)},
+						{Name: "count", Type: "number", Summary: "42", Serializable: true, ValueJSON: json.RawMessage(`42`)},
+						{Name: "watcher", Type: "Function", Summary: "[Function]", Serializable: false, DroppedReason: "closure"},
+						{Name: "hugeBuf", Type: "String", Summary: "String(200)", Serializable: true, ValueJSON: json.RawMessage(`"` + strings.Repeat("a", 200) + `"`)},
+					}
+				}
+				vmMu.Lock()
+				latestVMs[spec.Key] = svm
+				vmMu.Unlock()
+				return svm, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		return mgr, store
+	}
+
+	// --- Process 1: create sessions in Repo A and Repo B, execute turns, then graceful shutdown ---
+	mgr1, _ := buildManager(true)
+
+	r1, err := mgr1.Submit(context.Background(), keyA, mode.Request{Code: `const x = 1; x`}, host.SubmitOptions{
+		WakePolicy:  host.WakeTwoBeat,
+		Participant: "mcp",
+		CWD:         "/repos/project-a/pkg",
+		Env: map[string]string{
+			"STAGE":        "dev",
+			"DORO_API_KEY": "secret-must-not-persist",
+		},
+	})
+	if err != nil || r1.VMGeneration != 1 || r1.Turn != 1 {
+		t.Fatalf("mgr1 turn 1: res=%+v err=%v", r1, err)
+	}
+	origID := r1.SessionID
+
+	r2, err := mgr1.Submit(context.Background(), keyA, mode.Request{Code: `x + 41`}, host.SubmitOptions{
+		WakePolicy:  host.WakeTwoBeat,
+		Participant: "mcp",
+	})
+	if err != nil || r2.Turn != 2 || r2.Result.Value != int64(42) {
+		t.Fatalf("mgr1 turn 2: res=%+v err=%v", r2, err)
+	}
+
+	// Graceful process shutdown auto-archives live session to disk!
+	if err := mgr1.Close(); err != nil {
+		t.Fatalf("mgr1.Close: %v", err)
+	}
+
+	// --- Process 2: brand-new Manager pointing to the same FileArchiveStore ---
+	clk.Advance(12 * time.Hour)
+	mgr2, _ := buildManager(false)
+	defer mgr2.Close()
+
+	// Repo B's "work" session MUST be completely isolated from Repo A's archive.
+	rB, err := mgr2.Submit(context.Background(), keyB, mode.Request{Code: `"repo-b-fresh"`}, host.SubmitOptions{
+		WakePolicy: host.WakeTwoBeat,
+	})
+	if err != nil || rB.WokeFromArchive || rB.SessionID == origID || rB.VMGeneration != 1 || !rB.CodeExecuted {
+		t.Fatalf("repo-b collided with repo-a archive: res=%+v err=%v", rB, err)
+	}
+
+	// Beat 1 (MCP two-beat wake-up on Repo A's "work"):
+	// MUST NOT execute code, attaches fresh VM (gen 2) under SAME SessionID, returns status "session_archived".
+	beat1, err := mgr2.Submit(context.Background(), keyA, mode.Request{
+		Code: `throw new Error("must-not-execute-on-beat-1")`,
+	}, host.SubmitOptions{
+		WakePolicy:  host.WakeTwoBeat,
+		Participant: "mcp",
+	})
+	if err != nil {
+		t.Fatalf("beat 1 err: %v", err)
+	}
+	if beat1.CodeExecuted ||
+		!beat1.WokeFromArchive ||
+		beat1.Result.Status != host.StatusSessionArchived ||
+		beat1.SessionID != origID ||
+		beat1.VMGeneration != 2 ||
+		beat1.Turn != 2 ||
+		!strings.Contains(beat1.Notice, "report") ||
+		!strings.Contains(beat1.Notice, "watcher (closure)") {
+		t.Fatalf("beat 1 mismatch: %+v", beat1)
+	}
+
+	// Verify CWD & non-secret Env survived restart while secret DORO_API_KEY was stripped.
+	snapA, ok := mgr2.Get(keyA)
+	if !ok || snapA.CWD != "/repos/project-a/pkg" || snapA.Env["STAGE"] != "dev" || snapA.Env["DORO_API_KEY"] != "" {
+		t.Fatalf("cross-restart env mismatch: ok=%v snap=%+v", ok, snapA)
+	}
+
+	// Beat 2 (zero extra params): executes directly on gen 2 VM under same SessionID,
+	// exercising in-window session.archive(), session.restore("report"), session.restore(), session.history(), session.status()!
+	beat2, err := mgr2.Submit(context.Background(), keyA, mode.Request{
+		Code: `
+			const sess = require("session");
+			const arch = await sess.archive();
+			const partial = await sess.restore("report");
+			const full = await sess.restore();
+			const hist = await sess.history();
+			const st = await sess.status();
+			({ arch, partial, full, histLen: hist.length, st })
+		`,
+	}, host.SubmitOptions{
+		WakePolicy:  host.WakeTwoBeat,
+		Participant: "mcp",
+	})
+	if err != nil || !beat2.CodeExecuted || beat2.SessionID != origID || beat2.VMGeneration != 2 || beat2.Turn != 3 {
+		t.Fatalf("beat 2 failed: res=%+v err=%v", beat2, err)
+	}
+
+	outMap, ok := beat2.Result.Value.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map result from beat 2, got %#v", beat2.Result.Value)
+	}
+	archMap := outMap["arch"].(map[string]any)
+	if archMap["has_archive"] != true || archMap["session_id"] != origID {
+		t.Fatalf("session.archive() mismatch: %+v", archMap)
+	}
+	partialMap := outMap["partial"].(map[string]any)
+	if !reflect.DeepEqual(partialMap["restored"], []any{"report"}) {
+		t.Fatalf("session.restore('report') mismatch: %+v", partialMap)
+	}
+	fullMap := outMap["full"].(map[string]any)
+	if !reflect.DeepEqual(fullMap["restored"], []any{"count", "report"}) {
+		t.Fatalf("session.restore() restored mismatch: %+v", fullMap)
+	}
+	skippedList, _ := fullMap["skipped"].([]any)
+	if len(skippedList) != 2 {
+		t.Fatalf("session.restore() expected 2 skipped items (hugeBuf, watcher), got %+v", skippedList)
+	}
+	if outMap["histLen"] != int64(2) {
+		t.Fatalf("session.history() length during turn 3 = %#v, want 2 prior turns", outMap["histLen"])
+	}
+
+	// Confirm SlotRestorer received restored JSON values on the live gen-2 VM.
+	vmMu.Lock()
+	gen2VM := latestVMs[keyA]
+	vmMu.Unlock()
+	restoredMap := gen2VM.restoredKeys()
+	if restoredMap["report"] != `[10,20,30]` || restoredMap["count"] != `42` {
+		t.Fatalf("SlotRestorer did not receive expected snapshots: %+v", restoredMap)
+	}
+
+	// In-window session.reset(): schedules post-turn reset so the turn finishes cleanly and VMGeneration advances 2 -> 3!
+	rReset, err := mgr2.Submit(context.Background(), keyA, mode.Request{
+		Code: `const keepCheck = 123; await require("session").reset()`,
+	}, host.SubmitOptions{})
+	if err != nil || rReset.State != host.StateHot || rReset.VMGeneration != 3 || rReset.SessionID != origID {
+		t.Fatalf("in-window session.reset() failed: res=%+v err=%v", rReset, err)
+	}
+	rResetMap := rReset.Result.Value.(map[string]any)
+	if rResetMap["scheduled"] != true || rResetMap["action"] != "reset" {
+		t.Fatalf("expected scheduled reset response, got %+v", rResetMap)
+	}
+	// Verify JS heap was actually cleared by the reset.
+	rPostReset, err := mgr2.Submit(context.Background(), keyA, mode.Request{Code: `typeof keepCheck`}, host.SubmitOptions{})
+	if err != nil || rPostReset.Result.Value != "undefined" || rPostReset.VMGeneration != 3 {
+		t.Fatalf("in-window reset did not replace VM: res=%+v err=%v", rPostReset, err)
+	}
+
+	// In-window session.close(): schedules post-turn close so the turn completes cleanly, closes VM, and deletes disk archive!
+	rClose, err := mgr2.Submit(context.Background(), keyA, mode.Request{
+		Code: `await require("session").close()`,
+	}, host.SubmitOptions{})
+	if err != nil || rClose.State != host.StateClosed || !rClose.Result.SessionClosed {
+		t.Fatalf("in-window session.close() failed: res=%+v err=%v", rClose, err)
+	}
+	if _, exists := mgr2.Get(keyA); exists {
+		t.Fatalf("session still present after in-window session.close()")
+	}
+
+	// Process 3: verify keyA does NOT resurrect from disk after in-window session.close(),
+	// and verify TUI WakeDirect executes first input directly on keyB after mgr2.Close().
+	if err := mgr2.Close(); err != nil {
+		t.Fatalf("mgr2.Close: %v", err)
+	}
+
+	mgr3, _ := buildManager(false)
+	defer mgr3.Close()
+
+	rA3, err := mgr3.Submit(context.Background(), keyA, mode.Request{Code: `"brand-new"`}, host.SubmitOptions{WakePolicy: host.WakeTwoBeat})
+	if err != nil || rA3.WokeFromArchive || rA3.SessionID == origID || rA3.VMGeneration != 1 {
+		t.Fatalf("closed keyA resurrected across restart: res=%+v err=%v", rA3, err)
+	}
+
+	// TUI WakeDirect on archived keyB executes code immediately without blocking first input.
+	rBDirect, err := mgr3.Submit(context.Background(), keyB, mode.Request{Code: `21 * 2`}, host.SubmitOptions{WakePolicy: host.WakeDirect})
+	if err != nil || !rBDirect.WokeFromArchive || !rBDirect.CodeExecuted || rBDirect.Result.Value != int64(42) || rBDirect.Notice == "" {
+		t.Fatalf("TUI WakeDirect failed: res=%+v err=%v", rBDirect, err)
+	}
+}
+
+func TestManager_ResolveSessionKeyUniqueAllocation(t *testing.T) {
+	mgr, err := host.NewManager(host.DefaultConfig())
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	if _, _, err := mgr.ResolveSessionKey("ns", "   "); !errors.Is(err, host.ErrInvalidSessionName) {
+		t.Fatalf("expected ErrInvalidSessionName, got %v", err)
+	}
+
+	fixed, allocated, err := mgr.ResolveSessionKey("ns-1", "my-session")
+	if err != nil || allocated || fixed.Namespace != "ns-1" || fixed.Name != "my-session" {
+		t.Fatalf("fixed ResolveSessionKey mismatch: key=%+v alloc=%v err=%v", fixed, allocated, err)
+	}
+
+	const n = 50
+	keys := make(chan host.SessionKey, n)
+	var wg sync.WaitGroup
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			k, alloc, err := mgr.ResolveSessionKey("swarm-ws", host.SessionNameNew)
+			if err != nil || !alloc {
+				t.Errorf("ResolveSessionKey(new) failed: k=%+v alloc=%v err=%v", k, alloc, err)
+				return
+			}
+			keys <- k
+		}()
+	}
+	wg.Wait()
+	close(keys)
+
+	seen := make(map[string]bool, n)
+	for k := range keys {
+		if k.Namespace != "swarm-ws" || k.Name == "" || k.Name == host.SessionNameNew || seen[k.Name] {
+			t.Fatalf("invalid or duplicate allocated key: %+v", k)
+		}
+		seen[k.Name] = true
+	}
+}

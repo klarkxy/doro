@@ -296,6 +296,7 @@ func (c *cleanupVM) Submit(ctx context.Context, req mode.Request) (mode.Result, 
 	return c.inner.Submit(ctx, req)
 }
 func (c *cleanupVM) Closed() bool { return c.inner.Closed() }
+func (c *cleanupVM) UnwrapVM() VM { return c.inner }
 func (c *cleanupVM) Close() error {
 	c.once.Do(func() {
 		vmErr := c.inner.Close()

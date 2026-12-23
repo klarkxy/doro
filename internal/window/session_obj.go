@@ -168,8 +168,7 @@ func (w *Window) effectiveModules() []string {
 		for _, m := range w.cfg.HostBridge.registeredModules() {
 			add(m)
 		}
-	}
-	if w.cfg.ModeOptions.Modules != nil {
+	} else if w.cfg.ModeOptions.Modules != nil {
 		for _, m := range w.cfg.ModeOptions.Modules.ListNative() {
 			add(m)
 		}
@@ -358,172 +357,251 @@ func (w *Window) sessionSave(ctx context.Context, rawPath string) (map[string]an
 	}, nil
 }
 
+func (w *Window) sessionHistoryJS(args []any) (any, error) {
+	limit := 0
+	if len(args) >= 1 && args[0] != nil {
+		n, ok := toIntArg(args[0])
+		if !ok || n < 0 {
+			return nil, fmt.Errorf("%w: session.history(limit?) expects a non-negative integer", mode.ErrInvalidArgument)
+		}
+		limit = n
+	}
+	turns := w.record.History(limit)
+	out := make([]any, len(turns))
+	for i, t := range turns {
+		out[i] = map[string]any{
+			"turn_seq":        t.TurnSeq,
+			"actor":           t.Actor,
+			"floor_depth":     t.FloorDepth,
+			"code":            t.Code,
+			"status":          string(t.Status),
+			"has_result":      t.HasResult,
+			"preview":         t.Preview,
+			"truncated":       t.Truncated,
+			"value_available": t.ValueAvailable,
+			"folded_result":   tui.StripANSI(t.FoldedResult),
+			"folded_lines":    t.FoldedLines,
+			"error_message":   t.ErrorMessage,
+		}
+	}
+	return out, nil
+}
+
+func (w *Window) sessionShowJS(args []any) (any, error) {
+	if len(args) < 1 {
+		return nil, fmt.Errorf("%w: session.show(n) requires a turn number", mode.ErrInvalidArgument)
+	}
+	n, ok := toIntArg(args[0])
+	if !ok {
+		return nil, fmt.Errorf("%w: session.show(n) requires an integer turn number", mode.ErrInvalidArgument)
+	}
+	return w.sessionShow(int64(n))
+}
+
+func (w *Window) sessionSetJS(args []any) (any, error) {
+	if len(args) < 1 {
+		return nil, fmt.Errorf("%w: session.set(opts) requires an options object", mode.ErrInvalidArgument)
+	}
+	opts, ok := args[0].(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("%w: session.set(opts) argument must be an object", mode.ErrInvalidArgument)
+	}
+	return w.setSessionDisplaySettings(opts)
+}
+
+func (w *Window) sessionResetJS() (any, error) {
+	sess := w.currentSession()
+	if w.cfg.HostSessionControl != nil {
+		view, err := w.cfg.HostSessionControl.Status()
+		if err != nil {
+			return nil, err
+		}
+		w.schedulePostTurnAction(sess, "reset")
+		return map[string]any{
+			"action":        "reset",
+			"scheduled":     true,
+			"session_id":    view.SessionID,
+			"state":         string(view.State),
+			"vm_generation": view.VMGeneration,
+		}, nil
+	}
+	w.schedulePostTurnAction(sess, "reset")
+	w.mu.RLock()
+	sid := w.sessionID
+	vmGen := w.vmGeneration
+	w.mu.RUnlock()
+	return map[string]any{
+		"action":        "reset",
+		"scheduled":     true,
+		"session_id":    sid,
+		"state":         "hot",
+		"vm_generation": vmGen,
+	}, nil
+}
+
+func (w *Window) sessionCloseJS() (any, error) {
+	sess := w.currentSession()
+	if w.cfg.HostSessionControl != nil {
+		view, err := w.cfg.HostSessionControl.Status()
+		if err != nil {
+			return nil, err
+		}
+		w.schedulePostTurnAction(sess, "close")
+		return map[string]any{
+			"action":        "close",
+			"scheduled":     true,
+			"session_id":    view.SessionID,
+			"state":         string(view.State),
+			"vm_generation": view.VMGeneration,
+		}, nil
+	}
+	w.schedulePostTurnAction(sess, "close")
+	w.mu.RLock()
+	sid := w.sessionID
+	vmGen := w.vmGeneration
+	w.mu.RUnlock()
+	return map[string]any{
+		"action":        "close",
+		"scheduled":     true,
+		"session_id":    sid,
+		"state":         "hot",
+		"vm_generation": vmGen,
+	}, nil
+}
+
+func (w *Window) sessionArchiveJS() (any, error) {
+	if w.cfg.HostSessionControl == nil {
+		return nil, errors.New("session.archive() requires a host-managed session")
+	}
+	view, err := w.cfg.HostSessionControl.ArchiveInfo()
+	if err != nil {
+		return nil, err
+	}
+	return structToPlainMap(view)
+}
+
+func (w *Window) sessionRestoreJS(ctx context.Context, args []any) (any, error) {
+	if w.cfg.HostSessionControl == nil {
+		return nil, errors.New("session.restore() requires a host-managed session")
+	}
+	var names []string
+	if len(args) >= 1 && args[0] != nil {
+		switch v := args[0].(type) {
+		case string:
+			name := strings.TrimSpace(v)
+			if name == "" {
+				return nil, fmt.Errorf("%w: session.restore name must be non-empty", mode.ErrInvalidArgument)
+			}
+			names = []string{name}
+		case []any:
+			names = make([]string, 0, len(v))
+			for _, item := range v {
+				s, ok := item.(string)
+				if !ok || strings.TrimSpace(s) == "" {
+					return nil, fmt.Errorf("%w: session.restore names must be non-empty strings", mode.ErrInvalidArgument)
+				}
+				names = append(names, strings.TrimSpace(s))
+			}
+		default:
+			return nil, fmt.Errorf("%w: session.restore(names?) expects a string or array of variable names", mode.ErrInvalidArgument)
+		}
+	}
+	rep, err := w.cfg.HostSessionControl.Restore(ctx, names)
+	if err != nil {
+		return nil, err
+	}
+	return structToPlainMap(rep)
+}
+
+func (w *Window) sessionSaveJS(ctx context.Context, args []any) (any, error) {
+	if len(args) < 1 {
+		return nil, fmt.Errorf("%w: session.save(file) requires a file path", mode.ErrInvalidArgument)
+	}
+	p, ok := args[0].(string)
+	if !ok {
+		return nil, fmt.Errorf("%w: session.save(file) path must be a string", mode.ErrInvalidArgument)
+	}
+	return w.sessionSave(ctx, p)
+}
+
+func (w *Window) userAskJS(ctx context.Context, args []any) (any, error) {
+	if len(args) < 1 {
+		return nil, fmt.Errorf("%w: user.ask(question, opts?) requires a question string", mode.ErrInvalidArgument)
+	}
+	q, ok := args[0].(string)
+	if !ok {
+		return nil, fmt.Errorf("%w: user.ask question must be a string", mode.ErrInvalidArgument)
+	}
+	secret := false
+	if len(args) >= 2 && args[1] != nil {
+		opts, ok := args[1].(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("%w: user.ask options must be an object", mode.ErrInvalidArgument)
+		}
+		if rawSec, exists := opts["secret"]; exists {
+			b, ok := rawSec.(bool)
+			if !ok {
+				return nil, fmt.Errorf("%w: user.ask options.secret must be a boolean", mode.ErrInvalidArgument)
+			}
+			secret = b
+		}
+	}
+	return w.user.AskWithOptions(ctx, q, secret)
+}
+
+func (w *Window) doroAskJS(ctx context.Context, args []any) (any, error) {
+	if len(args) < 1 {
+		return nil, fmt.Errorf("%w: doro.ask(msg) requires a prompt string", mode.ErrInvalidArgument)
+	}
+	msg, ok := args[0].(string)
+	if !ok {
+		return nil, fmt.Errorf("%w: doro.ask prompt must be a string", mode.ErrInvalidArgument)
+	}
+	return w.doro.Ask(ctx, msg)
+}
+
+func (w *Window) doroSetJS(args []any) (any, error) {
+	if len(args) < 1 {
+		return nil, fmt.Errorf("%w: doro.set(opts) requires an options object", mode.ErrInvalidArgument)
+	}
+	opts, ok := args[0].(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("%w: doro.set(opts) argument must be an object", mode.ErrInvalidArgument)
+	}
+	return w.doro.Set(opts)
+}
+
 func (w *Window) buildSessionExports() map[string]any {
 	exports := map[string]any{
 		"status": mode.NewSyncFunc("session.status", func(_ context.Context, _ []any) (any, error) {
 			return w.sessionStatus()
 		}),
 		"history": mode.NewSyncFunc("session.history", func(_ context.Context, args []any) (any, error) {
-			limit := 0
-			if len(args) >= 1 && args[0] != nil {
-				n, ok := toIntArg(args[0])
-				if !ok || n < 0 {
-					return nil, fmt.Errorf("%w: session.history(limit?) expects a non-negative integer", mode.ErrInvalidArgument)
-				}
-				limit = n
-			}
-			turns := w.record.History(limit)
-			out := make([]any, len(turns))
-			for i, t := range turns {
-				out[i] = map[string]any{
-					"turn_seq":        t.TurnSeq,
-					"actor":           t.Actor,
-					"floor_depth":     t.FloorDepth,
-					"code":            t.Code,
-					"status":          string(t.Status),
-					"has_result":      t.HasResult,
-					"preview":         t.Preview,
-					"truncated":       t.Truncated,
-					"value_available": t.ValueAvailable,
-					"folded_result":   tui.StripANSI(t.FoldedResult),
-					"folded_lines":    t.FoldedLines,
-					"error_message":   t.ErrorMessage,
-				}
-			}
-			return out, nil
+			return w.sessionHistoryJS(args)
 		}),
 		"show": mode.NewSyncFunc("session.show", func(_ context.Context, args []any) (any, error) {
-			if len(args) < 1 {
-				return nil, fmt.Errorf("%w: session.show(n) requires a turn number", mode.ErrInvalidArgument)
-			}
-			n, ok := toIntArg(args[0])
-			if !ok {
-				return nil, fmt.Errorf("%w: session.show(n) requires an integer turn number", mode.ErrInvalidArgument)
-			}
-			return w.sessionShow(int64(n))
+			return w.sessionShowJS(args)
 		}),
 		"set": mode.NewSyncFunc("session.set", func(_ context.Context, args []any) (any, error) {
-			if len(args) < 1 {
-				return nil, fmt.Errorf("%w: session.set(opts) requires an options object", mode.ErrInvalidArgument)
-			}
-			opts, ok := args[0].(map[string]any)
-			if !ok {
-				return nil, fmt.Errorf("%w: session.set(opts) argument must be an object", mode.ErrInvalidArgument)
-			}
-			return w.setSessionDisplaySettings(opts)
+			return w.sessionSetJS(args)
 		}),
 		"reset": mode.NewSyncFunc("session.reset", func(_ context.Context, _ []any) (any, error) {
-			sess := w.currentSession()
-			if w.cfg.HostSessionControl != nil {
-				view, err := w.cfg.HostSessionControl.Status()
-				if err != nil {
-					return nil, err
-				}
-				w.schedulePostTurnAction(sess, "reset")
-				return map[string]any{
-					"action":        "reset",
-					"scheduled":     true,
-					"session_id":    view.SessionID,
-					"state":         string(view.State),
-					"vm_generation": view.VMGeneration,
-				}, nil
-			}
-			w.schedulePostTurnAction(sess, "reset")
-			w.mu.RLock()
-			sid := w.sessionID
-			vmGen := w.vmGeneration
-			w.mu.RUnlock()
-			return map[string]any{
-				"action":        "reset",
-				"scheduled":     true,
-				"session_id":    sid,
-				"state":         "hot",
-				"vm_generation": vmGen,
-			}, nil
+			return w.sessionResetJS()
 		}),
 		"archive": mode.NewFunc("session.archive", func(_ context.Context, _ []any) (any, error) {
-			if w.cfg.HostSessionControl == nil {
-				return nil, errors.New("session.archive() requires a host-managed session")
-			}
-			view, err := w.cfg.HostSessionControl.ArchiveInfo()
-			if err != nil {
-				return nil, err
-			}
-			return structToPlainMap(view)
+			return w.sessionArchiveJS()
 		}),
 		"restore": mode.NewFunc("session.restore", func(ctx context.Context, args []any) (any, error) {
-			if w.cfg.HostSessionControl == nil {
-				return nil, errors.New("session.restore() requires a host-managed session")
-			}
-			var names []string
-			if len(args) >= 1 && args[0] != nil {
-				switch v := args[0].(type) {
-				case string:
-					name := strings.TrimSpace(v)
-					if name == "" {
-						return nil, fmt.Errorf("%w: session.restore name must be non-empty", mode.ErrInvalidArgument)
-					}
-					names = []string{name}
-				case []any:
-					names = make([]string, 0, len(v))
-					for _, item := range v {
-						s, ok := item.(string)
-						if !ok || strings.TrimSpace(s) == "" {
-							return nil, fmt.Errorf("%w: session.restore names must be non-empty strings", mode.ErrInvalidArgument)
-						}
-						names = append(names, strings.TrimSpace(s))
-					}
-				default:
-					return nil, fmt.Errorf("%w: session.restore(names?) expects a string or array of variable names", mode.ErrInvalidArgument)
-				}
-			}
-			rep, err := w.cfg.HostSessionControl.Restore(ctx, names)
-			if err != nil {
-				return nil, err
-			}
-			return structToPlainMap(rep)
+			return w.sessionRestoreJS(ctx, args)
 		}),
 		"close": mode.NewSyncFunc("session.close", func(_ context.Context, _ []any) (any, error) {
-			sess := w.currentSession()
-			if w.cfg.HostSessionControl != nil {
-				view, err := w.cfg.HostSessionControl.Status()
-				if err != nil {
-					return nil, err
-				}
-				w.schedulePostTurnAction(sess, "close")
-				return map[string]any{
-					"action":        "close",
-					"scheduled":     true,
-					"session_id":    view.SessionID,
-					"state":         string(view.State),
-					"vm_generation": view.VMGeneration,
-				}, nil
-			}
-			w.schedulePostTurnAction(sess, "close")
-			w.mu.RLock()
-			sid := w.sessionID
-			vmGen := w.vmGeneration
-			w.mu.RUnlock()
-			return map[string]any{
-				"action":        "close",
-				"scheduled":     true,
-				"session_id":    sid,
-				"state":         "hot",
-				"vm_generation": vmGen,
-			}, nil
+			return w.sessionCloseJS()
 		}),
 	}
 	// Mount `session.save` ONLY when an explicit host-authorized SaveFileFunc is supplied.
 	if w.cfg.SaveFileFunc != nil {
 		exports["save"] = mode.NewFunc("session.save", func(ctx context.Context, args []any) (any, error) {
-			if len(args) < 1 {
-				return nil, fmt.Errorf("%w: session.save(file) requires a file path", mode.ErrInvalidArgument)
-			}
-			p, ok := args[0].(string)
-			if !ok {
-				return nil, fmt.Errorf("%w: session.save(file) path must be a string", mode.ErrInvalidArgument)
-			}
-			return w.sessionSave(ctx, p)
+			return w.sessionSaveJS(ctx, args)
 		})
 	}
 	return exports
@@ -531,33 +609,10 @@ func (w *Window) buildSessionExports() map[string]any {
 
 func (w *Window) buildUserExports() map[string]any {
 	// Strictly ONLY name, ask(msg, opts?), status() — NO set/new/fork/compact/forget!
-	// `__askRaw` is wrapped by bootstrap JS so live VM slots and JS `undefined`
-	// preserve exact references across the Go HostFunc boundary.
 	return map[string]any{
 		"name": w.user.Name(),
 		"__askRaw": mode.NewFunc("user.ask", func(ctx context.Context, args []any) (any, error) {
-			if len(args) < 1 {
-				return nil, fmt.Errorf("%w: user.ask(question, opts?) requires a question string", mode.ErrInvalidArgument)
-			}
-			q, ok := args[0].(string)
-			if !ok {
-				return nil, fmt.Errorf("%w: user.ask question must be a string", mode.ErrInvalidArgument)
-			}
-			secret := false
-			if len(args) >= 2 && args[1] != nil {
-				opts, ok := args[1].(map[string]any)
-				if !ok {
-					return nil, fmt.Errorf("%w: user.ask options must be an object", mode.ErrInvalidArgument)
-				}
-				if rawSec, exists := opts["secret"]; exists {
-					b, ok := rawSec.(bool)
-					if !ok {
-						return nil, fmt.Errorf("%w: user.ask options.secret must be a boolean", mode.ErrInvalidArgument)
-					}
-					secret = b
-				}
-			}
-			return w.user.AskWithOptions(ctx, q, secret)
+			return w.userAskJS(ctx, args)
 		}),
 		"status": mode.NewSyncFunc("user.status", func(_ context.Context, _ []any) (any, error) {
 			return w.user.statusMap(), nil
@@ -572,24 +627,10 @@ func (w *Window) buildDoroExports() map[string]any {
 	return map[string]any{
 		"name": w.doro.Name(),
 		"ask": mode.NewFunc("doro.ask", func(ctx context.Context, args []any) (any, error) {
-			if len(args) < 1 {
-				return nil, fmt.Errorf("%w: doro.ask(msg) requires a prompt string", mode.ErrInvalidArgument)
-			}
-			msg, ok := args[0].(string)
-			if !ok {
-				return nil, fmt.Errorf("%w: doro.ask prompt must be a string", mode.ErrInvalidArgument)
-			}
-			return w.doro.Ask(ctx, msg)
+			return w.doroAskJS(ctx, args)
 		}),
 		"set": mode.NewSyncFunc("doro.set", func(_ context.Context, args []any) (any, error) {
-			if len(args) < 1 {
-				return nil, fmt.Errorf("%w: doro.set(opts) requires an options object", mode.ErrInvalidArgument)
-			}
-			opts, ok := args[0].(map[string]any)
-			if !ok {
-				return nil, fmt.Errorf("%w: doro.set(opts) argument must be an object", mode.ErrInvalidArgument)
-			}
-			return w.doro.Set(opts)
+			return w.doroSetJS(args)
 		}),
 		"status": mode.NewSyncFunc("doro.status", func(_ context.Context, _ []any) (any, error) {
 			return w.doro.statusMap(), nil

@@ -18,7 +18,10 @@ import (
 	"github.com/klarkxy/doro/mode"
 )
 
-const internalWindowModuleName = "doro/window"
+const (
+	internalWindowModuleName     = "doro/window"
+	internalWindowDoroModuleName = "doro/window-doro"
+)
 
 const (
 	askSentinelUndefined = "__doro_ask_undefined__"
@@ -307,6 +310,24 @@ func (w *Window) bootstrapSession(sess *mode.Session) error {
 	return nil
 }
 
+func (w *Window) ensureDoroMounted(sess *mode.Session) error {
+	code := `(() => {
+  if (typeof globalThis.doro === "undefined") {
+    const d = require("` + internalWindowDoroModuleName + `");
+    Object.defineProperty(globalThis, "doro", {
+      value: Object.freeze(d), writable: false, enumerable: true, configurable: false
+    });
+  }
+})();`
+	w.internalSubmitDepth.Add(1)
+	defer w.internalSubmitDepth.Add(-1)
+	_, err := sess.Submit(context.Background(), mode.Request{
+		Actor: w.user.Name(),
+		Code:  code,
+	})
+	return err
+}
+
 func (w *Window) isInternalSubmitActive() bool {
 	return w.internalSubmitDepth.Load() > 0
 }
@@ -405,10 +426,7 @@ func (w *Window) Close() error {
 	w.mu.Unlock()
 	if w.cfg.HostBridge != nil {
 		w.cfg.HostBridge.detachWindow(w)
-		if s := w.cfg.HostBridge.CurrentSession(); s != nil {
-			return s.Close()
-		}
-		return nil
+		return w.cfg.HostBridge.CloseCurrentVM()
 	}
 	if sess != nil {
 		return sess.Close()
@@ -420,6 +438,9 @@ func (w *Window) Close() error {
 // Unless the Window itself was explicitly closed, the next Submit rebuilds a fresh VM
 // (`vm_generation + 1`) so interactive TUI sessions can continue cleanly after Ctrl+C x2.
 func (w *Window) HardInterrupt() error {
+	if w.cfg.HostBridge != nil {
+		return w.cfg.HostBridge.CloseCurrentVM()
+	}
 	sess := w.currentSession()
 	if sess != nil {
 		return sess.Close()

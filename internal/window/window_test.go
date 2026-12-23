@@ -744,6 +744,40 @@ func TestWindowHostSessionControlAndTUIRunIntegration(t *testing.T) {
 		rm["numConst"] != true || rm["objConst"] != false {
 		t.Fatalf("expected restored top-level bindings (sum=50, ok=true, hugeLen=80000, numConst=true, objConst=false), got %#v", restoredVal)
 	}
+
+	// Verify exit(7) under HostBridge detaches win1 without closing/deleting the Host
+	// logical session, and a brand-new win2 can immediately re-attach to the exact same
+	// live VM with variables preserved and working globals!
+	outExit, err := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `exit(7)`}, nil)
+	if err != nil || !outExit.Exit || outExit.ExitCode != 7 {
+		t.Fatalf("HostBridge exit(7) failed: out=%+v err=%v", outExit, err)
+	}
+	win2, err := New(Config{
+		HostBridge:         bridge,
+		HostSessionControl: ctrl,
+	})
+	if err != nil {
+		t.Fatalf("re-attach win2 after exit(7) failed: %v", err)
+	}
+	defer win2.Close()
+
+	var reattachVal any
+	_, err = win2.Submit(context.Background(), tui.SubmitRequest{
+		Actor: "user",
+		Code:  `({ num: savedNum, state: session.status().state, userName: user.name })`,
+	}, func(ev tui.WindowEvent) error {
+		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+			reattachVal = ev.ToolResult.Result
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("win2.Submit after re-attach failed: %v", err)
+	}
+	r2, ok := reattachVal.(map[string]any)
+	if !ok || r2["num"] != int64(42) || r2["state"] != "hot" || r2["userName"] != "user" {
+		t.Fatalf("unexpected win2 re-attach state: %#v", reattachVal)
+	}
 }
 
 func TestAskCycleRejectionSecretUnsupportedAndFrozenGlobals(t *testing.T) {

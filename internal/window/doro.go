@@ -559,7 +559,8 @@ type windowFloorRunner struct {
 }
 
 func (r *windowFloorRunner) Closed() bool {
-	return r.win.Closed() || r.sess == nil || r.sess.Closed()
+	exited, _ := r.win.activeTurnExit()
+	return exited || r.win.Closed() || r.sess == nil || r.sess.Closed()
 }
 
 func (r *windowFloorRunner) recordCallStart(callID, code string) {
@@ -672,15 +673,43 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 	})
 	if res.ExitRequested {
 		r.win.recordExitRequest(res.ExitCode)
+		exitErr := &agent.ToolError{
+			Status:  string(mode.StatusClosed),
+			Code:    "exit_requested",
+			Message: fmt.Sprintf("exit(%d) requested", res.ExitCode),
+		}
+		seq = r.win.record.Append(PublicTurn{
+			TurnSeq:       seq,
+			VMSeq:         res.TurnSeq,
+			Actor:         r.actor,
+			FloorDepth:    r.floorDepth,
+			Code:          req.Code,
+			IsHuman:       false,
+			Status:        mode.StatusClosed,
+			Logs:          res.Logs,
+			LogsTruncated: res.LogsTruncated,
+			LogsDropped:   res.LogsDropped,
+			Error:         exitErr,
+			ErrorMessage:  exitErr.Message,
+		})
+		r.mu.Lock()
+		if r.callTurnSeq == nil {
+			r.callTurnSeq = make(map[string]int64)
+		}
+		r.callTurnSeq[req.CallID] = seq
+		r.mu.Unlock()
 		return agent.ExecResult{
-			SessionID:     res.SessionID,
-			Status:        string(mode.StatusClosed),
-			SessionClosed: true,
-			Error: &agent.ToolError{
-				Status:  string(mode.StatusClosed),
-				Code:    "exit_requested",
-				Message: fmt.Sprintf("exit(%d) requested", res.ExitCode),
-			},
+			SessionID:               res.SessionID,
+			Status:                  string(mode.StatusClosed),
+			Logs:                    res.Logs,
+			LogsTruncated:           res.LogsTruncated,
+			LogsDropped:             res.LogsDropped,
+			BackgroundLogs:          res.BackgroundLogs,
+			BackgroundLogsTruncated: res.BackgroundLogsTruncated,
+			BackgroundLogsDropped:   res.BackgroundLogsDropped,
+			StatePartial:            res.StatePartial,
+			SessionClosed:           true,
+			Error:                   exitErr,
 		}, mode.ErrClosed
 	}
 

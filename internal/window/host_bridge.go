@@ -3,6 +3,7 @@ package window
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -42,10 +43,12 @@ type HostBridge struct {
 	baseOpts   mode.Options
 	buildOpts  func(ctx context.Context, spec host.VMSpec) (mode.Options, func() error, error)
 
-	mu            sync.RWMutex
-	win           *Window
-	sess          *mode.Session
-	activeModules []string
+	mu               sync.RWMutex
+	win              *Window
+	sess             *mode.Session
+	vm               *bridgedHostVM
+	bootstrappedSess *mode.Session
+	activeModules    []string
 }
 
 // NewHostBridge creates a HostBridge bound to key using baseOpts (with default
@@ -90,9 +93,27 @@ func (b *HostBridge) registeredModules() []string {
 	return slices.Clone(b.activeModules)
 }
 
+// CloseCurrentVM closes the bridge's currently attached bridgedHostVM (running
+// any BuildModeOptions cleanup hook once and clearing b.sess/b.activeModules).
+func (b *HostBridge) CloseCurrentVM() error {
+	b.mu.RLock()
+	vm := b.vm
+	sess := b.sess
+	b.mu.RUnlock()
+	if vm != nil {
+		return vm.Close()
+	}
+	if sess != nil {
+		return sess.Close()
+	}
+	return nil
+}
+
 // attachWindow validates that the bridge's session is live and that the human
-// actor matches, binds w to the bridge, and mounts window globals. On any
-// error, b.win is rolled back so the bridge remains cleanly retryable.
+// actor matches, binds w to the bridge, and mounts (or rebinds) window globals.
+// Re-attaching a new Window to an already-bootstrapped live VM (e.g. after a
+// previous Window exited via `exit(code)`) reuses the bridge-delegated globals
+// without redefining non-configurable properties.
 func (b *HostBridge) attachWindow(w *Window) error {
 	if w.user.Name() != b.humanActor {
 		return fmt.Errorf("%w: HostBridge HumanActor (%q) must match Window HumanActor (%q)",
@@ -105,9 +126,27 @@ func (b *HostBridge) attachWindow(w *Window) error {
 		b.mu.Unlock()
 		return fmt.Errorf("window: host bridge has no live session for key %q; call host.Manager.Acquire before window.New", b.key.String())
 	}
+	alreadyBootstrapped := b.bootstrappedSess == sess
 	prevWin := b.win
 	b.win = w
 	b.mu.Unlock()
+
+	if alreadyBootstrapped {
+		// If the newly attached window has `doro` configured and `doro` was not
+		// yet mounted on this VM, mount it safely now; otherwise existing
+		// bridge-delegated globals already forward to `b.win`.
+		if w.doro != nil {
+			if err := w.ensureDoroMounted(sess); err != nil {
+				b.mu.Lock()
+				if b.win == w {
+					b.win = prevWin
+				}
+				b.mu.Unlock()
+				return err
+			}
+		}
+		return nil
+	}
 
 	if err := w.bootstrapSession(sess); err != nil {
 		b.mu.Lock()
@@ -117,7 +156,182 @@ func (b *HostBridge) attachWindow(w *Window) error {
 		b.mu.Unlock()
 		return err
 	}
+	b.mu.Lock()
+	if b.sess == sess {
+		b.bootstrappedSess = sess
+	}
+	b.mu.Unlock()
 	return nil
+}
+
+func (b *HostBridge) activeWindow() (*Window, error) {
+	b.mu.RLock()
+	w := b.win
+	b.mu.RUnlock()
+	if w == nil || w.Closed() {
+		return nil, mode.ErrClosed
+	}
+	return w, nil
+}
+
+// dynamicWindowModuleExports exposes stable JS-facing HostFuncs that dynamically
+// dispatch to whichever *Window is currently attached to this HostBridge, so
+// detaching on `exit()` and re-attaching a new *Window to the same live VM works
+// seamlessly despite per-Runtime CommonJS module caching.
+func (b *HostBridge) dynamicWindowModuleExports() map[string]any {
+	sessionExports := map[string]any{
+		"status": mode.NewSyncFunc("session.status", func(_ context.Context, _ []any) (any, error) {
+			w, err := b.activeWindow()
+			if err != nil {
+				return nil, err
+			}
+			return w.sessionStatus()
+		}),
+		"history": mode.NewSyncFunc("session.history", func(_ context.Context, args []any) (any, error) {
+			w, err := b.activeWindow()
+			if err != nil {
+				return nil, err
+			}
+			return w.sessionHistoryJS(args)
+		}),
+		"show": mode.NewSyncFunc("session.show", func(_ context.Context, args []any) (any, error) {
+			w, err := b.activeWindow()
+			if err != nil {
+				return nil, err
+			}
+			return w.sessionShowJS(args)
+		}),
+		"set": mode.NewSyncFunc("session.set", func(_ context.Context, args []any) (any, error) {
+			w, err := b.activeWindow()
+			if err != nil {
+				return nil, err
+			}
+			return w.sessionSetJS(args)
+		}),
+		"reset": mode.NewSyncFunc("session.reset", func(_ context.Context, _ []any) (any, error) {
+			w, err := b.activeWindow()
+			if err != nil {
+				return nil, err
+			}
+			return w.sessionResetJS()
+		}),
+		"close": mode.NewSyncFunc("session.close", func(_ context.Context, _ []any) (any, error) {
+			w, err := b.activeWindow()
+			if err != nil {
+				return nil, err
+			}
+			return w.sessionCloseJS()
+		}),
+		"archive": mode.NewFunc("session.archive", func(_ context.Context, _ []any) (any, error) {
+			w, err := b.activeWindow()
+			if err != nil {
+				return nil, err
+			}
+			return w.sessionArchiveJS()
+		}),
+		"restore": mode.NewFunc("session.restore", func(ctx context.Context, args []any) (any, error) {
+			w, err := b.activeWindow()
+			if err != nil {
+				return nil, err
+			}
+			return w.sessionRestoreJS(ctx, args)
+		}),
+	}
+	if w, err := b.activeWindow(); err == nil && w.cfg.SaveFileFunc != nil {
+		sessionExports["save"] = mode.NewFunc("session.save", func(ctx context.Context, args []any) (any, error) {
+			cur, err := b.activeWindow()
+			if err != nil {
+				return nil, err
+			}
+			if cur.cfg.SaveFileFunc == nil {
+				return nil, ErrSaveNotPermitted
+			}
+			return cur.sessionSaveJS(ctx, args)
+		})
+	}
+
+	userExports := map[string]any{
+		"name": b.humanActor,
+		"__askRaw": mode.NewFunc("user.ask", func(ctx context.Context, args []any) (any, error) {
+			w, err := b.activeWindow()
+			if err != nil {
+				return nil, err
+			}
+			return w.userAskJS(ctx, args)
+		}),
+		"status": mode.NewSyncFunc("user.status", func(_ context.Context, _ []any) (any, error) {
+			w, err := b.activeWindow()
+			if err != nil {
+				return nil, err
+			}
+			return w.user.statusMap(), nil
+		}),
+	}
+
+	exports := map[string]any{
+		"session": sessionExports,
+		"user":    userExports,
+	}
+	if w, err := b.activeWindow(); err == nil && w.doro != nil {
+		exports["doro"] = b.dynamicDoroExports(w.doro.Name())
+	}
+	return exports
+}
+
+func (b *HostBridge) dynamicDoroExports(name string) map[string]any {
+	return map[string]any{
+		"name": name,
+		"ask": mode.NewFunc("doro.ask", func(ctx context.Context, args []any) (any, error) {
+			w, err := b.activeWindow()
+			if err != nil {
+				return nil, err
+			}
+			if w.doro == nil {
+				return nil, ErrModelNotConfigured
+			}
+			return w.doroAskJS(ctx, args)
+		}),
+		"set": mode.NewSyncFunc("doro.set", func(_ context.Context, args []any) (any, error) {
+			w, err := b.activeWindow()
+			if err != nil {
+				return nil, err
+			}
+			if w.doro == nil {
+				return nil, ErrModelNotConfigured
+			}
+			return w.doroSetJS(args)
+		}),
+		"status": mode.NewSyncFunc("doro.status", func(_ context.Context, _ []any) (any, error) {
+			w, err := b.activeWindow()
+			if err != nil {
+				return nil, err
+			}
+			if w.doro == nil {
+				return nil, ErrModelNotConfigured
+			}
+			return w.doro.statusMap(), nil
+		}),
+		"compact": mode.NewSyncFunc("doro.compact", func(_ context.Context, _ []any) (any, error) {
+			w, err := b.activeWindow()
+			if err != nil {
+				return nil, err
+			}
+			if w.doro == nil {
+				return nil, ErrModelNotConfigured
+			}
+			return w.doro.Compact(), nil
+		}),
+		"forget": mode.NewSyncFunc("doro.forget", func(_ context.Context, _ []any) (any, error) {
+			w, err := b.activeWindow()
+			if err != nil {
+				return nil, err
+			}
+			if w.doro == nil {
+				return nil, ErrModelNotConfigured
+			}
+			return w.doro.Forget(), nil
+		}),
+	}
 }
 
 // detachWindow unbinds w from this bridge on Window.Close so future host VMs
@@ -178,11 +392,19 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 		}
 
 		var (
-			sess *mode.Session
-			err  error
+			sess         *mode.Session
+			err          error
+			bootstrapped bool
 		)
 		if w != nil && !w.Closed() {
-			sess, err = w.createBootstrappedSession(opts)
+			sess, err = b.createDeferredSession(opts)
+			if err == nil {
+				if err = w.bootstrapSession(sess); err != nil {
+					_ = sess.Close()
+				} else {
+					bootstrapped = true
+				}
+			}
 		} else {
 			// Acquire happened before window.New: mount a dynamic proxy registry
 			// whose exports resolve once window.New attaches `w`.
@@ -195,16 +417,23 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 			return nil, err
 		}
 
-		b.mu.Lock()
-		b.sess = sess
-		b.activeModules = modNames
-		b.mu.Unlock()
-
-		return &bridgedHostVM{
+		vm := &bridgedHostVM{
 			bridge:  b,
 			sess:    sess,
 			cleanup: cleanup,
-		}, nil
+		}
+		b.mu.Lock()
+		b.sess = sess
+		b.vm = vm
+		if bootstrapped {
+			b.bootstrappedSess = sess
+		} else {
+			b.bootstrappedSess = nil
+		}
+		b.activeModules = modNames
+		b.mu.Unlock()
+
+		return vm, nil
 	}
 }
 
@@ -247,10 +476,11 @@ func (b *HostBridge) createDeferredSession(opts mode.Options) (*mode.Session, er
 }
 
 type bridgedHostVM struct {
-	bridge      *HostBridge
-	sess        *mode.Session
-	cleanup     func() error
-	cleanupOnce sync.Once
+	bridge    *HostBridge
+	sess      *mode.Session
+	cleanup   func() error
+	closeOnce sync.Once
+	closeErr  error
 }
 
 var _ host.VM = (*bridgedHostVM)(nil)
@@ -263,27 +493,31 @@ func (v *bridgedHostVM) Submit(ctx context.Context, req mode.Request) (mode.Resu
 }
 func (v *bridgedHostVM) Closed() bool { return v.sess.Closed() }
 func (v *bridgedHostVM) Close() error {
-	v.bridge.mu.Lock()
-	if v.bridge.sess == v.sess {
-		v.bridge.sess = nil
-	}
-	v.bridge.mu.Unlock()
-	err := v.sess.Close()
-	if v.cleanup != nil {
-		v.cleanupOnce.Do(func() {
-			if cErr := v.cleanup(); cErr != nil && err == nil {
-				err = cErr
-			}
-		})
-	}
-	return err
+	v.closeOnce.Do(func() {
+		v.bridge.mu.Lock()
+		if v.bridge.sess == v.sess {
+			v.bridge.sess = nil
+			v.bridge.vm = nil
+			v.bridge.bootstrappedSess = nil
+			v.bridge.activeModules = nil
+		}
+		v.bridge.mu.Unlock()
+		sessErr := v.sess.Close()
+		var cleanErr error
+		if v.cleanup != nil {
+			cleanErr = v.cleanup()
+		}
+		v.closeErr = errors.Join(sessErr, cleanErr)
+	})
+	return v.closeErr
 }
 func (v *bridgedHostVM) UnwrapVM() host.VM { return v.sess }
 
 type cleanupHostVM struct {
-	sess        *mode.Session
-	cleanup     func() error
-	cleanupOnce sync.Once
+	sess      *mode.Session
+	cleanup   func() error
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func (v *cleanupHostVM) ID() string { return v.sess.ID() }
@@ -292,15 +526,15 @@ func (v *cleanupHostVM) Submit(ctx context.Context, req mode.Request) (mode.Resu
 }
 func (v *cleanupHostVM) Closed() bool { return v.sess.Closed() }
 func (v *cleanupHostVM) Close() error {
-	err := v.sess.Close()
-	if v.cleanup != nil {
-		v.cleanupOnce.Do(func() {
-			if cErr := v.cleanup(); cErr != nil && err == nil {
-				err = cErr
-			}
-		})
-	}
-	return err
+	v.closeOnce.Do(func() {
+		sessErr := v.sess.Close()
+		var cleanErr error
+		if v.cleanup != nil {
+			cleanErr = v.cleanup()
+		}
+		v.closeErr = errors.Join(sessErr, cleanErr)
+	})
+	return v.closeErr
 }
 func (v *cleanupHostVM) UnwrapVM() host.VM { return v.sess }
 
@@ -419,13 +653,16 @@ type deferredWindowOverlayRegistry struct {
 
 func (d *deferredWindowOverlayRegistry) LookupNative(name string) (*mode.NativeModule, bool) {
 	if name == internalWindowModuleName {
-		d.bridge.mu.RLock()
-		w := d.bridge.win
-		d.bridge.mu.RUnlock()
-		if w != nil {
+		return &mode.NativeModule{
+			Name:    internalWindowModuleName,
+			Exports: d.bridge.dynamicWindowModuleExports(),
+		}, true
+	}
+	if name == internalWindowDoroModuleName {
+		if w, err := d.bridge.activeWindow(); err == nil && w.doro != nil {
 			return &mode.NativeModule{
-				Name:    internalWindowModuleName,
-				Exports: w.windowModuleExports(),
+				Name:    internalWindowDoroModuleName,
+				Exports: d.bridge.dynamicDoroExports(w.doro.Name()),
 			}, true
 		}
 	}

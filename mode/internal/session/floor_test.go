@@ -2,12 +2,14 @@ package session_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -155,8 +157,7 @@ func TestFloor_TwoLevelNestingUserDoroUser(t *testing.T) {
 
 	userAsk := session.NewFunc("user.ask", func(ctx context.Context, _ []any) (any, error) {
 		return sess.BorrowFloor(ctx, session.BorrowOptions{
-			TargetActor:  "user",
-			AllowReentry: true,
+			TargetActor: "user",
 		}, func(childCtx context.Context) (any, error) {
 			r, err := sess.Submit(childCtx, session.Request{
 				Actor: "user",
@@ -208,7 +209,10 @@ func TestFloor_TwoLevelNestingUserDoroUser(t *testing.T) {
 	}
 
 	var err error
-	sess, err = session.New(session.Options{Modules: reg})
+	sess, err = session.New(session.Options{
+		Modules:         reg,
+		ReentrantActors: []string{"user"},
+	})
 	if err != nil {
 		t.Fatalf("session.New: %v", err)
 	}
@@ -277,12 +281,11 @@ func TestFloor_BusyCycleMaxDepthInputsAndLogIsolation(t *testing.T) {
 		}
 	})
 
-	var runAsk func(ctx context.Context, target string, allowReentry bool) (any, error)
-	runAsk = func(ctx context.Context, target string, allowReentry bool) (any, error) {
+	var runAsk func(ctx context.Context, target string) (any, error)
+	runAsk = func(ctx context.Context, target string) (any, error) {
 		top, _ := sess.FloorTop()
 		res, err := sess.BorrowFloor(ctx, session.BorrowOptions{
-			TargetActor:  target,
-			AllowReentry: allowReentry,
+			TargetActor: target,
 		}, func(childCtx context.Context) (any, error) {
 			switch target {
 			case "doro":
@@ -323,7 +326,7 @@ func TestFloor_BusyCycleMaxDepthInputsAndLogIsolation(t *testing.T) {
 						let selfMsg = "";
 						try { await require("sys").askActor("doro"); } catch (e) { selfMsg = e.message; }
 						const dsRes = await require("sys").askActor("ds");
-						const reenterUser = await require("sys").askActor("user", true);
+						const reenterUser = await require("sys").askActor("user");
 						({ selfMsg, dsRes, reenterUser })
 					`,
 				})
@@ -379,14 +382,17 @@ func TestFloor_BusyCycleMaxDepthInputsAndLogIsolation(t *testing.T) {
 	if err := reg.RegisterNative("sys", map[string]any{
 		"gateHold": gateHold,
 		"askActor": session.NewFunc("sys.askActor", func(ctx context.Context, args []any) (any, error) {
-			return runAsk(ctx, fmt.Sprint(args[0]), len(args) > 1 && args[1] == true)
+			return runAsk(ctx, fmt.Sprint(args[0]))
 		}),
 	}); err != nil {
 		t.Fatalf("RegisterNative: %v", err)
 	}
 
 	var err error
-	sess, err = session.New(session.Options{Modules: reg})
+	sess, err = session.New(session.Options{
+		Modules:         reg,
+		ReentrantActors: []string{"user"},
+	})
 	if err != nil {
 		t.Fatalf("session.New: %v", err)
 	}
@@ -621,7 +627,7 @@ func TestFloor_InterruptRulesTopCascadeHardDestroyAndUnawaited(t *testing.T) {
 				return nil, nil
 			}),
 			"userAsk": session.NewFunc("user.ask", func(ctx context.Context, _ []any) (any, error) {
-				return sess.BorrowFloor(ctx, session.BorrowOptions{TargetActor: "user", AllowReentry: true}, func(c context.Context) (any, error) {
+				return sess.BorrowFloor(ctx, session.BorrowOptions{TargetActor: "user"}, func(c context.Context) (any, error) {
 					_, depth2Err = sess.Submit(c, session.Request{
 						Actor: "user",
 						Code:  `const deepest = "reached"; require("p").mark(); while (true) {}`,
@@ -641,7 +647,11 @@ func TestFloor_InterruptRulesTopCascadeHardDestroyAndUnawaited(t *testing.T) {
 		})
 
 		var err error
-		sess, err = session.New(session.Options{Modules: reg, InterruptGrace: 150 * time.Millisecond})
+		sess, err = session.New(session.Options{
+			Modules:         reg,
+			ReentrantActors: []string{"user"},
+			InterruptGrace:  150 * time.Millisecond,
+		})
 		if err != nil {
 			t.Fatalf("session.New: %v", err)
 		}
@@ -686,6 +696,7 @@ func TestFloor_InterruptRulesTopCascadeHardDestroyAndUnawaited(t *testing.T) {
 		stuckEntered := make(chan struct{})
 		stuckRelease := make(chan struct{})
 		stuckFinished := make(chan struct{})
+		depth1Done := make(chan struct{})
 		var depth1Err error
 
 		reg := modules.NewStaticRegistry(nil)
@@ -698,6 +709,7 @@ func TestFloor_InterruptRulesTopCascadeHardDestroyAndUnawaited(t *testing.T) {
 			}),
 			"doroAsk": session.NewFunc("doro.ask", func(ctx context.Context, _ []any) (any, error) {
 				return sess.BorrowFloor(ctx, session.BorrowOptions{TargetActor: "doro"}, func(c context.Context) (any, error) {
+					defer close(depth1Done)
 					_, depth1Err = sess.Submit(c, session.Request{
 						Actor: "doro",
 						Code:  `require("p").hang()`,
@@ -730,6 +742,7 @@ func TestFloor_InterruptRulesTopCascadeHardDestroyAndUnawaited(t *testing.T) {
 
 		outerErr := <-outerErrCh
 		outerRes := <-outerResCh
+		waitCh(t, depth1Done, "depth1Done")
 		// Whichever frame's InterruptGrace timer expires first closes the session with ErrCanceled;
 		// the other frame immediately unblocks with ErrClosed. Both observe SessionClosed: true.
 		if (!errors.Is(outerErr, session.ErrClosed) && !errors.Is(outerErr, session.ErrCanceled)) || !outerRes.SessionClosed || !sess.Closed() {
@@ -836,4 +849,628 @@ func TestFloor_ZeroGoroutineLeaks(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("goroutine leak detected: baseline=%d current=%d", baseline, runtime.NumGoroutine())
+}
+
+func TestFloor_ConcurrentSiblingAsksReturnBusy(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		second string
+	}{
+		{name: "DifferentActors", second: "ds"},
+		{name: "SameActor", second: "doro"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sess *session.Session
+			doroRunning := make(chan struct{})
+			doroRelease := make(chan struct{})
+			secondTried := make(chan struct{})
+			var secondErr error
+
+			reg := modules.NewStaticRegistry(nil)
+			_ = reg.RegisterNative("p", map[string]any{
+				"hold": session.NewFunc("p.hold", func(ctx context.Context, _ []any) (any, error) {
+					close(doroRunning)
+					select {
+					case <-doroRelease:
+						return "doro-ok", nil
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}),
+				"askFirst": session.NewFunc("p.askFirst", func(ctx context.Context, _ []any) (any, error) {
+					return sess.BorrowFloor(ctx, session.BorrowOptions{TargetActor: "doro"}, func(c context.Context) (any, error) {
+						r, err := sess.Submit(c, session.Request{
+							Actor: "doro",
+							Code:  `await require("p").hold()`,
+						})
+						if err != nil {
+							return nil, err
+						}
+						return r.Value, nil
+					})
+				}),
+				"askSecond": session.NewFunc("p.askSecond", func(ctx context.Context, _ []any) (any, error) {
+					<-doroRunning
+					defer close(secondTried)
+					_, secondErr = sess.BorrowFloor(ctx, session.BorrowOptions{TargetActor: tc.second}, func(c context.Context) (any, error) {
+						return "should-never-run", nil
+					})
+					return nil, secondErr
+				}),
+			})
+
+			var err error
+			sess, err = session.New(session.Options{Modules: reg})
+			if err != nil {
+				t.Fatalf("session.New: %v", err)
+			}
+			defer sess.Close()
+
+			go func() {
+				<-secondTried
+				close(doroRelease)
+			}()
+
+			res, err := sess.Submit(context.Background(), session.Request{
+				Actor: "user",
+				Code: `
+					const p1 = require("p").askFirst();
+					const p2 = require("p").askSecond().then(v => ({ ok: v }), e => ({ err: e.message }));
+					const [r1, r2] = await Promise.all([p1, p2]);
+					({ r1, r2 })
+				`,
+			})
+			if err != nil {
+				t.Fatalf("outer Submit failed: %v", err)
+			}
+			if !errors.Is(secondErr, session.ErrBusy) || errors.Is(secondErr, session.ErrAskCycle) {
+				t.Fatalf("second sibling ask err = %v, want ErrBusy (not ErrAskCycle)", secondErr)
+			}
+			m := res.Value.(map[string]any)
+			if m["r1"] != "doro-ok" {
+				t.Fatalf("first sibling result = %#v, want doro-ok", m["r1"])
+			}
+		})
+	}
+}
+
+func TestFloor_StuckBorrowCallbackBoundedByGraceAndCloseWakes(t *testing.T) {
+	var sess *session.Session
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	callbackDone := make(chan struct{})
+
+	reg := modules.NewStaticRegistry(nil)
+	_ = reg.RegisterNative("p", map[string]any{
+		"stuckAsk": session.NewFunc("p.stuckAsk", func(ctx context.Context, _ []any) (any, error) {
+			return sess.BorrowFloor(ctx, session.BorrowOptions{TargetActor: "doro"}, func(c context.Context) (any, error) {
+				defer close(callbackDone)
+				close(entered)
+				<-release
+				return nil, c.Err()
+			})
+		}),
+	})
+
+	var err error
+	sess, err = session.New(session.Options{
+		Modules:        reg,
+		InterruptGrace: 60 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("session.New: %v", err)
+	}
+	defer sess.Close()
+
+	outerErrCh := make(chan error, 1)
+	go func() {
+		_, e := sess.Submit(context.Background(), session.Request{
+			Actor: "user",
+			Code:  `await require("p").stuckAsk()`,
+		})
+		outerErrCh <- e
+	}()
+
+	waitCh(t, entered, "stuck callback entered")
+	sess.InterruptAll()
+
+	select {
+	case outerErr := <-outerErrCh:
+		if !errors.Is(outerErr, session.ErrInterrupted) {
+			t.Fatalf("outerErr = %v, want ErrInterrupted", outerErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("outer Submit hung on stuck BorrowFloor callback")
+	}
+
+	if sess.FloorDepth() != 0 {
+		t.Fatalf("FloorDepth = %d, want 0 after grace detach", sess.FloorDepth())
+	}
+	if _, ok := sess.FloorTop(); ok {
+		t.Fatalf("FloorTop should be empty after detach")
+	}
+	if err := sess.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	// Late return of the detached callback must be a clean, idempotent no-op.
+	close(release)
+	waitCh(t, callbackDone, "late stuck callback exit")
+	if sess.FloorDepth() != 0 {
+		t.Fatalf("FloorDepth after late callback exit = %d, want 0", sess.FloorDepth())
+	}
+}
+
+func TestFloor_ActorNormalizationSyncHostRejectionAndClosingFrame(t *testing.T) {
+	t.Run("TrimSpaceNormalization", func(t *testing.T) {
+		var sess *session.Session
+		var selfCycleErr error
+
+		reg := modules.NewStaticRegistry(nil)
+		_ = reg.RegisterNative("p", map[string]any{
+			"ask": session.NewFunc("p.ask", func(ctx context.Context, args []any) (any, error) {
+				target := fmt.Sprint(args[0])
+				res, err := sess.BorrowFloor(ctx, session.BorrowOptions{TargetActor: target}, func(c context.Context) (any, error) {
+					r, sErr := sess.Submit(c, session.Request{
+						Actor: target,
+						Code:  `10 + 5`,
+					})
+					if sErr != nil {
+						return nil, sErr
+					}
+					return r.Value, nil
+				})
+				if errors.Is(err, session.ErrAskCycle) {
+					selfCycleErr = err
+				}
+				return res, err
+			}),
+		})
+
+		var err error
+		sess, err = session.New(session.Options{Modules: reg})
+		if err != nil {
+			t.Fatalf("session.New: %v", err)
+		}
+		defer sess.Close()
+
+		res, err := sess.Submit(context.Background(), session.Request{
+			Actor: " user ",
+			Code: `
+				const v = await require("p").ask(" doro ");
+				let selfErr = "";
+				try { await require("p").ask("user"); } catch (e) { selfErr = e.message; }
+				({ v, selfErr })
+			`,
+		})
+		if err != nil {
+			t.Fatalf("Submit failed: %v", err)
+		}
+		if res.Actor != "user" {
+			t.Fatalf("normalized res.Actor = %q, want user", res.Actor)
+		}
+		if !errors.Is(selfCycleErr, session.ErrAskCycle) {
+			t.Fatalf("expected normalized self-ask cycle error, got %v", selfCycleErr)
+		}
+		m := res.Value.(map[string]any)
+		if m["v"] != int64(15) {
+			t.Fatalf("nested trimmed actor result = %#v, want 15", m["v"])
+		}
+	})
+
+	t.Run("SyncHostFuncRejectedWithoutDeadlock", func(t *testing.T) {
+		var sess *session.Session
+		var borrowErr, submitErr error
+		reg := modules.NewStaticRegistry(nil)
+		_ = reg.RegisterNative("p", map[string]any{
+			"syncBorrow": session.NewSyncFunc("p.syncBorrow", func(ctx context.Context, _ []any) (any, error) {
+				_, borrowErr = sess.BorrowFloor(ctx, session.BorrowOptions{TargetActor: "doro"}, func(c context.Context) (any, error) {
+					return nil, nil
+				})
+				_, submitErr = sess.Submit(ctx, session.Request{Actor: "doro", Code: `1`})
+				return "done", nil
+			}),
+		})
+
+		var err error
+		sess, err = session.New(session.Options{Modules: reg})
+		if err != nil {
+			t.Fatalf("session.New: %v", err)
+		}
+		defer sess.Close()
+
+		res, err := sess.Submit(context.Background(), session.Request{
+			Actor: "user",
+			Code:  `require("p").syncBorrow()`,
+		})
+		if err != nil || res.Value != "done" {
+			t.Fatalf("sync host rejection test = (%+v, %v)", res, err)
+		}
+		if !errors.Is(borrowErr, session.ErrInvalidInput) || !errors.Is(submitErr, session.ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput from Sync HostFunc: borrow=%v submit=%v", borrowErr, submitErr)
+		}
+	})
+
+	t.Run("ClosingBorrowedFrameRejectsSubmit", func(t *testing.T) {
+		var sess *session.Session
+		borrowed := make(chan struct{})
+		sawCancel := make(chan struct{})
+		allowReturn := make(chan struct{})
+
+		reg := modules.NewStaticRegistry(nil)
+		_ = reg.RegisterNative("p", map[string]any{
+			"ask": session.NewFunc("p.ask", func(ctx context.Context, _ []any) (any, error) {
+				return sess.BorrowFloor(ctx, session.BorrowOptions{TargetActor: "doro"}, func(c context.Context) (any, error) {
+					close(borrowed)
+					<-c.Done()
+					close(sawCancel)
+					<-allowReturn
+					return nil, c.Err()
+				})
+			}),
+		})
+
+		var err error
+		sess, err = session.New(session.Options{Modules: reg})
+		if err != nil {
+			t.Fatalf("session.New: %v", err)
+		}
+		defer sess.Close()
+
+		outerDone := make(chan error, 1)
+		go func() {
+			_, e := sess.Submit(context.Background(), session.Request{
+				Actor: "user",
+				Code:  `try { await require("p").ask(); } catch (e) {} "ok"`,
+			})
+			outerDone <- e
+		}()
+
+		waitCh(t, borrowed, "borrowed")
+		if !sess.InterruptTop() {
+			t.Fatalf("InterruptTop returned false")
+		}
+		waitCh(t, sawCancel, "sawCancel")
+
+		_, lateErr := sess.Submit(context.Background(), session.Request{
+			Actor: "doro",
+			Code:  `globalThis.ranAfterInterrupt = true; 42`,
+		})
+		if !errors.Is(lateErr, session.ErrBusy) {
+			t.Fatalf("Submit on canceled closing borrowed frame = %v, want ErrBusy", lateErr)
+		}
+		close(allowReturn)
+		if e := <-outerDone; e != nil {
+			t.Fatalf("outer Submit failed: %v", e)
+		}
+
+		check, err := sess.Submit(context.Background(), session.Request{Code: `typeof globalThis.ranAfterInterrupt`})
+		if err != nil || check.Value != "undefined" {
+			t.Fatalf("JS ran on closing frame: (%+v, %v)", check, err)
+		}
+	})
+}
+
+func TestFloor_NoTimeoutKeepsBackgroundHostFuncAndCrossScopeThenSoftInterrupt(t *testing.T) {
+	t.Run("NoTimeoutNormalCompletionPreservesBackgroundHostFunc", func(t *testing.T) {
+		warmDone := make(chan struct{})
+		bgWarm := session.NewFunc("bgWarm", func(ctx context.Context, _ []any) (any, error) {
+			defer close(warmDone)
+			select {
+			case <-time.After(50 * time.Millisecond):
+				return "ready", nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		})
+
+		sess, err := session.New(session.Options{})
+		if err != nil {
+			t.Fatalf("session.New: %v", err)
+		}
+		defer sess.Close()
+
+		res, err := sess.Submit(context.Background(), session.Request{
+			Actor:  "user",
+			Inputs: map[string]any{"bgWarm": bgWarm},
+			Code:   `var warmResult = "pending"; inputs.bgWarm().then(v => { warmResult = v; }); "started"`,
+		})
+		if err != nil || res.Value != "started" {
+			t.Fatalf("turn 1 = (%+v, %v)", res, err)
+		}
+		waitCh(t, warmDone, "bgWarm")
+		time.Sleep(30 * time.Millisecond)
+
+		res2, err := sess.Submit(context.Background(), session.Request{
+			Actor: "user",
+			Code:  `warmResult`,
+		})
+		if err != nil || res2.Value != "ready" {
+			t.Fatalf("turn 2 = (%+v, %v), want warmResult=ready", res2, err)
+		}
+		if len(res2.BackgroundLogs) != 0 {
+			t.Fatalf("unexpected background logs (unhandled rejection?): %+v", res2.BackgroundLogs)
+		}
+	})
+
+	t.Run("CrossScopeSharedPromiseThenSoftInterruptPreservesSession", func(t *testing.T) {
+		var sess *session.Session
+		slowGate := make(chan struct{})
+		cbEntered := make(chan struct{})
+		var innerErr error
+
+		reg := modules.NewStaticRegistry(nil)
+		_ = reg.RegisterNative("m", map[string]any{
+			"slowHost": session.NewFunc("m.slowHost", func(ctx context.Context, _ []any) (any, error) {
+				select {
+				case <-slowGate:
+					return "ok", nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}),
+			"markCb": session.NewSyncFunc("m.markCb", func(context.Context, []any) (any, error) {
+				close(cbEntered)
+				return nil, nil
+			}),
+			"doroAsk": session.NewFunc("m.doroAsk", func(ctx context.Context, _ []any) (any, error) {
+				return sess.BorrowFloor(ctx, session.BorrowOptions{TargetActor: "doro"}, func(c context.Context) (any, error) {
+					_, innerErr = sess.Submit(c, session.Request{
+						Actor: "doro",
+						Code:  `await globalThis.hp.then(() => { require("m").markCb(); while (true) {} });`,
+					})
+					return nil, innerErr
+				})
+			}),
+		})
+
+		var err error
+		sess, err = session.New(session.Options{Modules: reg, InterruptGrace: 150 * time.Millisecond})
+		if err != nil {
+			t.Fatalf("session.New: %v", err)
+		}
+		defer sess.Close()
+
+		resCh := make(chan session.Result, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			r, e := sess.Submit(context.Background(), session.Request{
+				Actor: "user",
+				Code: `
+					const kept = "alive";
+					globalThis.hp = require("m").slowHost();
+					let caught = "";
+					try { await require("m").doroAsk(); } catch (e) { caught = e.message; }
+					({ kept, caught })
+				`,
+			})
+			resCh <- r
+			errCh <- e
+		}()
+
+		time.Sleep(40 * time.Millisecond)
+		close(slowGate)
+		waitCh(t, cbEntered, "cbEntered")
+		if !sess.InterruptTop() {
+			t.Fatalf("InterruptTop returned false")
+		}
+
+		if e := <-errCh; e != nil {
+			t.Fatalf("outer Submit should have caught inner interruption cleanly: %v", e)
+		}
+		res := <-resCh
+		if !errors.Is(innerErr, session.ErrInterrupted) {
+			t.Fatalf("innerErr = %v, want ErrInterrupted", innerErr)
+		}
+		if sess.Closed() || res.SessionClosed {
+			t.Fatalf("session was hard-destroyed instead of soft-interrupted: res=%+v", res)
+		}
+		m := res.Value.(map[string]any)
+		if m["kept"] != "alive" || !strings.Contains(fmt.Sprint(m["caught"]), "interrupted") {
+			t.Fatalf("outer result mismatch: %#v", m)
+		}
+	})
+}
+
+func TestFloor_TurnEventOrderingJSONDepthTurnSeqInterruptVsTimeoutAndUncaughtErrors(t *testing.T) {
+	// 1. TurnEventEnd strictly precedes next TurnEventStart and callbacks never run concurrently.
+	var (
+		inCb       atomic.Int32
+		concurrent atomic.Bool
+		evMu       sync.Mutex
+		evSeq      []string
+	)
+	sess, err := session.New(session.Options{
+		OnTurnEvent: func(ev session.TurnEvent) {
+			if inCb.Add(1) > 1 {
+				concurrent.Store(true)
+			}
+			time.Sleep(5 * time.Millisecond)
+			evMu.Lock()
+			evSeq = append(evSeq, fmt.Sprintf("%s:%d", ev.Kind, ev.TurnSeq))
+			evMu.Unlock()
+			inCb.Add(-1)
+		},
+	})
+	if err != nil {
+		t.Fatalf("session.New: %v", err)
+	}
+	defer sess.Close()
+
+	// Root Result JSON includes "floor_depth":0.
+	res1, err := sess.Submit(context.Background(), session.Request{Actor: "user", Code: `1 + 1`})
+	if err != nil {
+		t.Fatalf("turn 1 failed: %v", err)
+	}
+	rawJSON, err := json.Marshal(res1)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	if !strings.Contains(string(rawJSON), `"floor_depth":0`) {
+		t.Fatalf("root Result JSON missing floor_depth:0: %s", rawJSON)
+	}
+
+	// Syntax error carries TurnSeq matching turn-2.js.
+	resSyn, errSyn := sess.Submit(context.Background(), session.Request{Actor: "user", Code: `const = ;`})
+	if !errors.Is(errSyn, session.ErrSyntax) || resSyn.TurnSeq != 2 || resSyn.Error == nil || resSyn.Error.Filename != "turn-2.js" {
+		t.Fatalf("syntax error TurnSeq mismatch: res=%+v err=%v", resSyn, errSyn)
+	}
+
+	// Turn 3 after syntax error has TurnSeq=3; verify serialized start/end events (syntax error didn't emit orphan end).
+	res3, err := sess.Submit(context.Background(), session.Request{Actor: "user", Code: `3`})
+	if err != nil || res3.TurnSeq != 3 {
+		t.Fatalf("turn 3 = (%+v, %v)", res3, err)
+	}
+	if concurrent.Load() {
+		t.Fatalf("OnTurnEvent was invoked concurrently")
+	}
+	wantEv := []string{"turn_start:1", "turn_end:1", "turn_start:3", "turn_end:3"}
+	evMu.Lock()
+	gotEv := append([]string(nil), evSeq...)
+	evMu.Unlock()
+	if !reflect.DeepEqual(gotEv, wantEv) {
+		t.Fatalf("event order = %v, want %v", gotEv, wantEv)
+	}
+
+	// 2. InterruptTop before Request.Timeout expires is classified as StatusInterrupted (not StatusTimeout).
+	entered := make(chan struct{})
+	reg := modules.NewStaticRegistry(nil)
+	_ = reg.RegisterNative("p", map[string]any{
+		"ready": session.NewSyncFunc("p.ready", func(context.Context, []any) (any, error) {
+			close(entered)
+			return nil, nil
+		}),
+	})
+	sess2, err := session.New(session.Options{Modules: reg})
+	if err != nil {
+		t.Fatalf("session.New 2: %v", err)
+	}
+	defer sess2.Close()
+
+	resCh := make(chan session.Result, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		r, e := sess2.Submit(context.Background(), session.Request{
+			Actor:   "user",
+			Timeout: 120 * time.Millisecond,
+			Code:    `require("p").ready(); await new Promise(() => {})`,
+		})
+		resCh <- r
+		errCh <- e
+	}()
+	waitCh(t, entered, "timeout vs interrupt ready")
+	if !sess2.InterruptTop() {
+		t.Fatalf("InterruptTop returned false")
+	}
+	rInt := <-resCh
+	eInt := <-errCh
+	if rInt.Status != session.StatusInterrupted || !errors.Is(eInt, session.ErrInterrupted) || errors.Is(eInt, session.ErrTimeout) {
+		t.Fatalf("manual InterruptTop with Timeout set = (status:%s err:%v), want StatusInterrupted (not ErrTimeout)", rInt.Status, eInt)
+	}
+
+	// 3. Uncaught inner *session.Error (ErrBusy) preserves StatusBusy and does NOT match ErrRuntime;
+	//    uncaught BorrowFloor ErrAskCycle matches errors.Is(err, ErrAskCycle).
+	var sess3 *session.Session
+	reg3 := modules.NewStaticRegistry(nil)
+	_ = reg3.RegisterNative("p", map[string]any{
+		"askBusy": session.NewFunc("p.askBusy", func(ctx context.Context, _ []any) (any, error) {
+			return sess3.BorrowFloor(ctx, session.BorrowOptions{TargetActor: "doro"}, func(c context.Context) (any, error) {
+				_, e := sess3.Submit(c, session.Request{Actor: "wrong-actor", Code: `1`})
+				return nil, e
+			})
+		}),
+		"askSelf": session.NewFunc("p.askSelf", func(ctx context.Context, _ []any) (any, error) {
+			return sess3.BorrowFloor(ctx, session.BorrowOptions{TargetActor: "user"}, func(c context.Context) (any, error) {
+				return nil, nil
+			})
+		}),
+	})
+	sess3, err = session.New(session.Options{Modules: reg3})
+	if err != nil {
+		t.Fatalf("session.New 3: %v", err)
+	}
+	defer sess3.Close()
+
+	resBusy, errBusy := sess3.Submit(context.Background(), session.Request{
+		Actor: "user",
+		Code:  `await require("p").askBusy()`,
+	})
+	if resBusy.Status != session.StatusBusy || !errors.Is(errBusy, session.ErrBusy) || errors.Is(errBusy, session.ErrRuntime) {
+		t.Fatalf("uncaught inner ErrBusy = (status:%s err:%v), want StatusBusy + ErrBusy (not ErrRuntime)", resBusy.Status, errBusy)
+	}
+
+	_, errCyc := sess3.Submit(context.Background(), session.Request{
+		Actor: "user",
+		Code:  `await require("p").askSelf()`,
+	})
+	if !errors.Is(errCyc, session.ErrAskCycle) {
+		t.Fatalf("uncaught BorrowFloor ErrAskCycle = %v, want errors.Is(ErrAskCycle)", errCyc)
+	}
+
+	// 4. Nested Submit drains background logs instead of deferring them to a future root turn.
+	var sess4 *session.Session
+	var nestedRes session.Result
+	reg4 := modules.NewStaticRegistry(nil)
+	_ = reg4.RegisterNative("p", map[string]any{
+		"ask": session.NewFunc("p.ask", func(ctx context.Context, _ []any) (any, error) {
+			return sess4.BorrowFloor(ctx, session.BorrowOptions{TargetActor: "doro"}, func(c context.Context) (any, error) {
+				var e error
+				nestedRes, e = sess4.Submit(c, session.Request{Actor: "doro", Code: `"nested"`})
+				return nestedRes.Value, e
+			})
+		}),
+	})
+	sess4, err = session.New(session.Options{Modules: reg4})
+	if err != nil {
+		t.Fatalf("session.New 4: %v", err)
+	}
+	defer sess4.Close()
+
+	if _, err := sess4.Submit(context.Background(), session.Request{
+		Actor: "user",
+		Code:  `setTimeout(() => console.log("bg-from-turn-1"), 20); "ok"`,
+	}); err != nil {
+		t.Fatalf("seed bg timer: %v", err)
+	}
+	// Start root turn 2 BEFORE the 20ms timer fires; timer fires while root turn 2 awaits ask().
+	if _, err := sess4.Submit(context.Background(), session.Request{
+		Actor: "user",
+		Code:  `await new Promise(r => setTimeout(r, 45)); await require("p").ask()`,
+	}); err != nil {
+		t.Fatalf("turn 2: %v", err)
+	}
+	if len(nestedRes.BackgroundLogs) != 1 || nestedRes.BackgroundLogs[0].Message != "bg-from-turn-1" {
+		t.Fatalf("nested Submit BackgroundLogs = %+v, want [bg-from-turn-1]", nestedRes.BackgroundLogs)
+	}
+}
+
+func TestFloor_OnTurnEventInterruptPreventsExecution(t *testing.T) {
+	var sess *session.Session
+	var err error
+	sess, err = session.New(session.Options{
+		OnTurnEvent: func(ev session.TurnEvent) {
+			if ev.Kind == session.TurnEventStart && ev.TurnSeq == 1 {
+				sess.InterruptTop()
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("session.New: %v", err)
+	}
+	defer sess.Close()
+
+	res, err := sess.Submit(context.Background(), session.Request{
+		Actor: "user",
+		Code:  `globalThis.ranDuringStartCancel = true; 99`,
+	})
+	if !errors.Is(err, session.ErrInterrupted) || res.StatePartial || res.TurnSeq != 1 {
+		t.Fatalf("start-hook cancel = (res:%+v, err:%v), want ErrInterrupted StatePartial=false TurnSeq=1", res, err)
+	}
+	check, err := sess.Submit(context.Background(), session.Request{
+		Actor: "user",
+		Code:  `typeof globalThis.ranDuringStartCancel`,
+	})
+	if err != nil || check.Value != "undefined" {
+		t.Fatalf("JS ran despite TurnEventStart cancel: (%+v, %v)", check, err)
+	}
 }

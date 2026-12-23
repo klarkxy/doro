@@ -176,6 +176,18 @@ func (r *Runtime) getScope(seq int64) *evalScope {
 	return s
 }
 
+type syncHostCallKey struct{}
+
+// IsSyncHostCall reports whether ctx was passed to a synchronous HostFunc handler
+// executing directly on the JS event loop goroutine.
+func IsSyncHostCall(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(syncHostCallKey{}).(bool)
+	return v
+}
+
 func (r *Runtime) deriveCallContext() (context.Context, *evalScope, func()) {
 	var (
 		parent     context.Context
@@ -188,7 +200,11 @@ func (r *Runtime) deriveCallContext() (context.Context, *evalScope, func()) {
 		seq := r.loop.CurrentExecScope()
 		ownerScope = r.getScope(seq)
 		if ownerScope != nil {
-			parent = ownerScope.ctx
+			if ownerScope.hostCtx != nil {
+				parent = ownerScope.hostCtx
+			} else {
+				parent = ownerScope.ctx
+			}
 		}
 	}
 	if parent == nil {
@@ -202,7 +218,14 @@ func (r *Runtime) deriveCallContext() (context.Context, *evalScope, func()) {
 	if r.baseCtx != nil && parent != r.baseCtx {
 		stopAfter = context.AfterFunc(r.baseCtx, cancel)
 	}
+	var unregHost func()
+	if ownerScope != nil {
+		unregHost = ownerScope.registerHostCancel(cancel)
+	}
 	cleanup := func() {
+		if unregHost != nil {
+			unregHost()
+		}
 		if stopAfter != nil {
 			stopAfter()
 		}
@@ -289,6 +312,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string) goja
 		if hf.sync {
 			callCtx, _, cleanup := r.deriveCallContext()
 			defer cleanup()
+			callCtx = context.WithValue(callCtx, syncHostCallKey{}, true)
 
 			res, err := invokeHostHandler(callCtx, hf, args)
 			if err != nil {

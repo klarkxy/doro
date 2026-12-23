@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/dop251/goja"
 )
 
 func TestRuntime_ReentrantEvalSharedVMScopedLogsAndInputs(t *testing.T) {
@@ -174,4 +176,247 @@ func TestRuntime_PostAwaitContinuationInterruptibleAndConcurrentNestedCancel(t *
 
 	r.Close()
 	waitForGoroutines(t, baseline, 2)
+}
+
+func TestRuntime_CrossScopeSharedPromiseThenSoftInterrupt(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{InterruptGrace: 150 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	defer r.Close()
+
+	slowGate := make(chan struct{})
+	cbEntered := make(chan struct{})
+	var innerErr error
+
+	slowHost := NewFunc("slowHost", func(ctx context.Context, _ []any) (any, error) {
+		select {
+		case <-slowGate:
+			return "settled-by-A", nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+	markCb := NewSyncFunc("markCb", func(context.Context, []any) (any, error) {
+		close(cbEntered)
+		return nil, nil
+	})
+	askFn := NewFunc("ask", func(ctx context.Context, _ []any) (any, error) {
+		innerCtx, innerCancel := context.WithCancel(ctx)
+		defer innerCancel()
+		go func() {
+			<-cbEntered
+			innerCancel()
+		}()
+		_, innerErr = r.Eval(innerCtx, `
+			await globalThis.hp.then(() => {
+				inputs.markCb();
+				while (true) {}
+			});
+		`, map[string]any{"markCb": markCb})
+		return nil, innerErr
+	})
+
+	outerDone := make(chan struct{})
+	var outerRes ExecResult
+	var outerErr error
+	go func() {
+		defer close(outerDone)
+		outerRes, outerErr = r.Eval(context.Background(), `
+			const surviving = "ok";
+			globalThis.hp = inputs.slowHost();
+			let caught = "";
+			try {
+				await inputs.ask();
+			} catch (e) {
+				caught = e.message;
+			}
+			({ surviving, caught })
+		`, map[string]any{"slowHost": slowHost, "ask": askFn})
+	}()
+
+	// Give inner turn a moment to attach .then on globalThis.hp, then settle slowHost under scope A.
+	time.Sleep(40 * time.Millisecond)
+	close(slowGate)
+
+	select {
+	case <-outerDone:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("outer eval hung")
+	}
+
+	var evInner *EvalError
+	if !errors.As(innerErr, &evInner) || evInner.Kind != ErrKindInterrupted || evInner.Stuck {
+		t.Fatalf("innerErr = %v (ev=%+v), want non-stuck ErrKindInterrupted", innerErr, evInner)
+	}
+	if outerErr != nil {
+		t.Fatalf("outer should have caught inner rejection cleanly, got err: %v", outerErr)
+	}
+	m, _ := outerRes.Value.(map[string]any)
+	if m["surviving"] != "ok" || m["caught"] == "" {
+		t.Fatalf("unexpected outer result: %#v", outerRes.Value)
+	}
+	if got := mustEval(t, r, `surviving`, nil).Value; got != "ok" {
+		t.Fatalf("runtime corrupted after cross-scope .then soft interrupt: %#v", got)
+	}
+}
+
+func TestRuntime_CrossTurnSharedPromiseContinuationAttribution(t *testing.T) {
+	var (
+		logMu sync.Mutex
+		logs  []ConsoleEntry
+	)
+	r, err := NewRuntime(RuntimeOptions{
+		OnConsole: func(entry ConsoleEntry) {
+			logMu.Lock()
+			logs = append(logs, entry)
+			logMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	defer r.Close()
+
+	afterStarted := make(chan struct{})
+	afterCtxCanceled := make(chan bool, 1)
+
+	afterTask := NewFunc("afterTask", func(ctx context.Context, _ []any) (any, error) {
+		close(afterStarted)
+		<-ctx.Done()
+		afterCtxCanceled <- true
+		return nil, ctx.Err()
+	})
+	doroAsk := NewFunc("doroAsk", func(ctx context.Context, _ []any) (any, error) {
+		res, err := r.Eval(ctx, `
+			var taskP = new Promise(res => setTimeout(() => res("from-inner-timer"), 25));
+			"started"
+		`, nil)
+		if err != nil {
+			return nil, err
+		}
+		return res.Value, nil
+	})
+
+	outerCtx, outerCancel := context.WithCancel(context.Background())
+	defer outerCancel()
+
+	go func() {
+		<-afterStarted
+		outerCancel()
+	}()
+
+	_, outerErr := r.Eval(outerCtx, `
+		await inputs.doroAsk();
+		const v = await taskP;
+		console.log("outer-after-task", v);
+		await inputs.afterTask();
+	`, map[string]any{"doroAsk": doroAsk, "afterTask": afterTask})
+
+	var ev *EvalError
+	if !errors.As(outerErr, &ev) || ev.Kind != ErrKindInterrupted || ev.Stuck {
+		t.Fatalf("outerErr = %v (ev=%+v), want non-stuck ErrKindInterrupted", outerErr, ev)
+	}
+
+	select {
+	case canceled := <-afterCtxCanceled:
+		if !canceled {
+			t.Fatalf("afterTask ctx was not canceled by outer cancel")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("afterTask handler ctx was not bound to outer turn ctx")
+	}
+
+	logMu.Lock()
+	gotLogs := append([]ConsoleEntry(nil), logs...)
+	logMu.Unlock()
+	wantLogs := []ConsoleEntry{
+		{Level: "log", Message: "outer-after-task from-inner-timer", Scope: 1, Background: false},
+	}
+	if !reflect.DeepEqual(gotLogs, wantLogs) {
+		t.Fatalf("cross-turn continuation console logs = %+v, want %+v", gotLogs, wantLogs)
+	}
+}
+
+func TestRuntime_OnScopeStartCancelAndErrorTurnSeq(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	defer r.Close()
+
+	// 1. Cancel inside OnScopeStart -> Started:false, TurnSeq matches allocated seq, JS never runs.
+	ctx, cancel := context.WithCancel(context.Background())
+	var startedSeq int64
+	res1, err1 := r.EvalWithOptions(ctx, `globalThis.shouldNotRun = true; 42`, nil, EvalOptions{
+		OnScopeStart: func(seq int64) {
+			startedSeq = seq
+			cancel()
+		},
+	})
+	var ev1 *EvalError
+	if !errors.As(err1, &ev1) || ev1.Kind != ErrKindInterrupted || ev1.Started || ev1.TurnSeq != startedSeq || res1.TurnSeq != startedSeq {
+		t.Fatalf("OnScopeStart cancel = (res:%+v, err:%v, ev:%+v), want Started=false TurnSeq=%d", res1, err1, ev1, startedSeq)
+	}
+	if got := mustEval(t, r, `typeof globalThis.shouldNotRun`, nil).Value; got != "undefined" {
+		t.Fatalf("JS ran after OnScopeStart cancel: typeof shouldNotRun = %#v", got)
+	}
+
+	// 2. Syntax error carries allocated TurnSeq matching turn-N.js.
+	resSyn, errSyn := r.Eval(context.Background(), `const = ;`, nil)
+	var evSyn *EvalError
+	if !errors.As(errSyn, &evSyn) || evSyn.Kind != ErrKindSyntax || evSyn.TurnSeq != 3 || resSyn.TurnSeq != 3 || evSyn.Filename != "turn-3.js" {
+		t.Fatalf("syntax error = (res:%+v, ev:%+v), want TurnSeq=3 turn-3.js", resSyn, evSyn)
+	}
+
+	// 3. Runtime error carries allocated TurnSeq matching turn-N.js.
+	resRun, errRun := r.Eval(context.Background(), `throw new Error("boom")`, nil)
+	var evRun *EvalError
+	if !errors.As(errRun, &evRun) || evRun.Kind != ErrKindRuntime || evRun.TurnSeq != 4 || resRun.TurnSeq != 4 {
+		t.Fatalf("runtime error = (res:%+v, ev:%+v), want TurnSeq=4", resRun, evRun)
+	}
+}
+
+func TestEventLoop_ScopeInterruptDoesNotBleedIntoQueuedJob(t *testing.T) {
+	loop := NewEventLoop(EventLoopConfig{})
+	defer loop.Terminate()
+
+	entered1 := make(chan struct{})
+	release1 := make(chan struct{})
+	res2Ch := make(chan int64, 1)
+	err2Ch := make(chan error, 1)
+
+	loop.RunWithScope(1, func(vm *goja.Runtime) {
+		close(entered1)
+		<-release1
+		// Exit scope 1 without running any further JS bytecode (so goja never consumes vm.interrupted).
+	})
+
+	<-entered1
+	// Interrupt scope 1 while it is running on the loop, then queue scope 2 BEFORE EndInterrupt.
+	tok := loop.BeginInterruptForScope(1, errors.New("scope-1-canceled"))
+	loop.RunWithScope(2, func(vm *goja.Runtime) {
+		v, err := vm.RunString(`1 + 1`)
+		if err != nil {
+			err2Ch <- err
+			return
+		}
+		res2Ch <- v.ToInteger()
+	})
+	close(release1)
+
+	select {
+	case err := <-err2Ch:
+		t.Fatalf("unrelated scope 2 job was killed by stale scope 1 interrupt: %v", err)
+	case got := <-res2Ch:
+		if got != 2 {
+			t.Fatalf("scope 2 got %d, want 2", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("scope 2 job timed out")
+	}
+
+	if !loop.EndInterrupt(tok, time.Second) {
+		t.Fatalf("EndInterrupt barrier failed")
+	}
 }

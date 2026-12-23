@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/klarkxy/doro/mode/internal/engine"
 )
 
 // DefaultMaxFloorDepth is the default maximum floor stack nesting depth
@@ -14,7 +16,7 @@ const DefaultMaxFloorDepth = 16
 
 var (
 	// ErrAskCycle indicates a cyclic floor borrow (e.g. direct self-ask A -> A,
-	// or indirect cycle A -> B -> A when AllowReentry is false).
+	// or indirect cycle A -> B -> A when TargetActor is not in Options.ReentrantActors).
 	ErrAskCycle = errors.New("doro: cyclic ask detected")
 
 	// ErrMaxFloorDepth indicates the floor stack exceeded its configured nesting depth cap.
@@ -22,22 +24,20 @@ var (
 )
 
 // BorrowOptions configures a nested BorrowFloor call (the runtime primitive underlying ask).
+//
+// Re-entry policy is configured once at the Session level via Options.ReentrantActors
+// (e.g. []string{"user"} so interactive `user -> doro -> user` works while
+// `user -> doro -> user -> doro` and `doro -> ds -> doro` remain rejected with ErrAskCycle).
 type BorrowOptions struct {
 	// TargetActor identifies the participant receiving the floor (e.g. "doro", "user", "ds").
-	// Must be non-empty.
+	// Leading and trailing whitespace is trimmed; must be non-empty.
 	TargetActor string
-
-	// AllowReentry permits TargetActor to appear more than once in the floor stack
-	// (e.g. user -> doro -> user.ask in interactive TUI/ACP), while still forbidding
-	// direct self-ask (top.Actor == TargetActor) and bounding total depth by MaxFloorDepth.
-	// Defaults to false: any repeat actor already on the stack returns ErrAskCycle.
-	AllowReentry bool
 }
 
 // FloorFrameInfo is a read-only snapshot of a floor stack entry.
 type FloorFrameInfo struct {
 	Actor         string `json:"actor,omitempty"`
-	Depth         int    `json:"depth"`
+	Depth         int    `json:"depth"` // 0-based index on the floor stack
 	Borrowed      bool   `json:"borrowed"`
 	ActiveTurn    bool   `json:"active_turn"`
 	ActiveTurnSeq int64  `json:"active_turn_seq,omitempty"`
@@ -51,12 +51,14 @@ const (
 	// receives its globally monotonic TurnSeq, immediately before JS execution begins.
 	TurnEventStart TurnEventKind = "turn_start"
 
-	// TurnEventEnd fires when a started turn finishes (completed, error, or interrupted).
+	// TurnEventEnd fires when a started turn finishes (completed, error, or interrupted),
+	// strictly before the floor slot is released for the next turn.
 	TurnEventEnd TurnEventKind = "turn_end"
 )
 
-// TurnEvent records turn attribution metadata (actor, monotonic TurnSeq, floor depth,
-// and final status) for frontends such as TUI/ACP to render nesting and speaker markers.
+// TurnEvent records session-internal turn attribution metadata (actor, monotonic TurnSeq,
+// 0-based floor depth, and final status). Higher-level adapters (such as internal/agent
+// or TUI/ACP frontends) map TurnEvent onto their own unified event stream.
 type TurnEvent struct {
 	Kind          TurnEventKind `json:"kind"`
 	SessionID     string        `json:"session_id"`
@@ -69,15 +71,42 @@ type TurnEvent struct {
 	SessionClosed bool          `json:"session_closed,omitempty"`
 }
 
+type floorTokenKey struct{}
+
+type floorToken struct {
+	sessionID string
+	frameID   uint64
+	turnID    uint64 // non-zero for an active turn executing on frameID
+}
+
+func withFloorToken(ctx context.Context, tok floorToken) context.Context {
+	return context.WithValue(ctx, floorTokenKey{}, tok)
+}
+
+func floorTokenFromContext(ctx context.Context) (floorToken, bool) {
+	if ctx == nil {
+		return floorToken{}, false
+	}
+	tok, ok := ctx.Value(floorTokenKey{}).(floorToken)
+	return tok, ok
+}
+
+func normalizeActor(actor string) string {
+	return strings.TrimSpace(actor)
+}
+
 type floorFrame struct {
 	id            uint64
 	actor         string
 	depth         int
 	borrowed      bool
-	allowReentry  bool
+	closing       bool
+	popped        bool
 	activeTurn    bool
+	activeTurnID  uint64
 	activeTurnSeq int64
 	turnCancel    context.CancelFunc
+	borrowCtx     context.Context
 	borrowCancel  context.CancelFunc
 	poppedCh      chan struct{}
 }
@@ -111,10 +140,17 @@ func (s *Session) FloorDepth() int {
 // into this Session; submissions from any other actor (or concurrent submissions while a turn
 // is already running on the top frame) return ErrBusy.
 //
+// Prerequisite: BorrowFloor MUST be invoked from an asynchronous HostFunc (off the JS event
+// loop goroutine) with the HostFunc's call ctx propagated. Calling BorrowFloor synchronously
+// from a Sync: true HostFunc on the event loop goroutine returns ErrInvalidInput instead of
+// deadlocking. When ctx carries a turn floor token (automatically propagated by async HostFunc),
+// BorrowFloor verifies that the caller belongs to the currently executing top turn, rejecting
+// concurrent sibling asks (e.g. Promise.all([ask(...), ask(...)])) with ErrBusy.
+//
 // Cycle & depth rules:
-//   - Empty TargetActor -> ErrInvalidInput
+//   - Empty TargetActor (after TrimSpace) -> ErrInvalidInput
 //   - Direct self-ask (top.Actor == TargetActor) -> ErrAskCycle
-//   - Indirect cycle (TargetActor already in stack && !AllowReentry) -> ErrAskCycle
+//   - Indirect cycle (TargetActor already in stack && not in Options.ReentrantActors) -> ErrAskCycle
 //   - Stack depth >= MaxFloorDepth -> ErrMaxFloorDepth
 //   - Stack always unwinds strictly LIFO on return, soft interrupt, or session close.
 func (s *Session) BorrowFloor(ctx context.Context, opts BorrowOptions, fn func(ctx context.Context) (any, error)) (any, error) {
@@ -124,10 +160,18 @@ func (s *Session) BorrowFloor(ctx context.Context, opts BorrowOptions, fn func(c
 	if fn == nil {
 		return nil, fmt.Errorf("%w: BorrowFloor callback must not be nil", ErrInvalidInput)
 	}
-	target := strings.TrimSpace(opts.TargetActor)
+	if engine.IsSyncHostCall(ctx) {
+		return nil, fmt.Errorf("%w: BorrowFloor cannot be called from a synchronous HostFunc on the event loop; use an async HostFunc", ErrInvalidInput)
+	}
+	target := normalizeActor(opts.TargetActor)
 	if target == "" {
 		return nil, fmt.Errorf("%w: BorrowFloor TargetActor must not be empty", ErrInvalidInput)
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	callerTok, hasTok := floorTokenFromContext(ctx)
 
 	s.mu.Lock()
 	if s.closed {
@@ -142,11 +186,20 @@ func (s *Session) BorrowFloor(ctx context.Context, opts BorrowOptions, fn func(c
 		}
 	}
 	top := s.floor[len(s.floor)-1]
-	if !top.activeTurn {
+	if !top.activeTurn || top.closing || (top.borrowCtx != nil && top.borrowCtx.Err() != nil) {
 		s.mu.Unlock()
 		return nil, &Error{
 			Status:  StatusBusy,
-			Message: "cannot borrow floor from an idle floor frame",
+			Message: "cannot borrow floor from an idle or closing floor frame",
+		}
+	}
+	if hasTok {
+		if callerTok.sessionID != s.id || callerTok.frameID != top.id || callerTok.turnID == 0 || callerTok.turnID != top.activeTurnID {
+			s.mu.Unlock()
+			return nil, &Error{
+				Status:  StatusBusy,
+				Message: "floor is already borrowed by another active turn",
+			}
 		}
 	}
 
@@ -155,8 +208,8 @@ func (s *Session) BorrowFloor(ctx context.Context, opts BorrowOptions, fn func(c
 		s.mu.Unlock()
 		return nil, fmt.Errorf("%w: actor %q cannot ask itself", ErrAskCycle, target)
 	}
-	// 2. Indirect cycle (A -> ... -> A) is forbidden unless AllowReentry is true.
-	if !opts.AllowReentry {
+	// 2. Indirect cycle (A -> ... -> A) is forbidden unless target is in Session.ReentrantActors.
+	if !s.isActorReentrantLocked(target) {
 		for _, f := range s.floor {
 			if f.actor == target {
 				s.mu.Unlock()
@@ -173,14 +226,20 @@ func (s *Session) BorrowFloor(ctx context.Context, opts BorrowOptions, fn func(c
 		return nil, fmt.Errorf("%w: depth %d >= limit %d", ErrMaxFloorDepth, len(s.floor), maxDepth)
 	}
 
-	childCtx, borrowCancel := context.WithCancel(ctx)
 	s.nextFloorID++
+	frameID := s.nextFloorID
+	rawChildCtx, borrowCancel := context.WithCancel(ctx)
+	childCtx := withFloorToken(rawChildCtx, floorToken{
+		sessionID: s.id,
+		frameID:   frameID,
+		turnID:    0,
+	})
 	frame := &floorFrame{
-		id:           s.nextFloorID,
+		id:           frameID,
 		actor:        target,
 		depth:        len(s.floor),
 		borrowed:     true,
-		allowReentry: opts.AllowReentry,
+		borrowCtx:    childCtx,
 		borrowCancel: borrowCancel,
 		poppedCh:     make(chan struct{}),
 	}
@@ -188,6 +247,9 @@ func (s *Session) BorrowFloor(ctx context.Context, opts BorrowOptions, fn func(c
 	s.mu.Unlock()
 
 	defer func() {
+		s.mu.Lock()
+		frame.closing = true
+		s.mu.Unlock()
 		borrowCancel()
 		s.popFloorFrame(frame)
 	}()
@@ -195,12 +257,21 @@ func (s *Session) BorrowFloor(ctx context.Context, opts BorrowOptions, fn func(c
 	return fn(childCtx)
 }
 
+func (s *Session) isActorReentrantLocked(actor string) bool {
+	if actor == "" || len(s.reentrantActors) == 0 {
+		return false
+	}
+	_, ok := s.reentrantActors[actor]
+	return ok
+}
+
 // InterruptTop soft-interrupts ONLY the top frame on the floor stack:
 //   - If a turn is actively running on the top frame, cancels that turn's context.
 //     Outer frames stay suspended; if the enclosing BorrowFloor returns the resulting
 //     error, the outer JS `await ask(...)` receives a catchable Promise rejection.
 //   - Otherwise, if the top frame is an idle borrowed frame waiting on the participant,
-//     cancels that borrowed frame's context so the enclosing ask() unwinds cleanly.
+//     marks the frame closing and cancels its borrowed context so the enclosing ask()
+//     unwinds cleanly and no further Submit can be accepted on the canceled frame.
 //
 // Returns true if a frame was signaled, false if the session is idle.
 func (s *Session) InterruptTop() bool {
@@ -212,6 +283,9 @@ func (s *Session) InterruptTop() bool {
 	top := s.floor[len(s.floor)-1]
 	turnCancel := top.turnCancel
 	borrowCancel := top.borrowCancel
+	if turnCancel == nil && borrowCancel != nil {
+		top.closing = true
+	}
 	s.mu.Unlock()
 
 	if turnCancel != nil {
@@ -234,6 +308,9 @@ func (s *Session) InterruptAll() bool {
 	if len(s.floor) == 0 {
 		s.mu.Unlock()
 		return false
+	}
+	for _, f := range s.floor {
+		f.closing = true
 	}
 	cancels := s.collectFloorCancelsLocked()
 	s.mu.Unlock()
@@ -258,10 +335,48 @@ func (s *Session) collectFloorCancelsLocked() []context.CancelFunc {
 	return cancels
 }
 
+func (s *Session) closePoppedLocked(f *floorFrame) {
+	if f == nil || f.popped || f.poppedCh == nil {
+		return
+	}
+	f.popped = true
+	close(f.poppedCh)
+}
+
+// detachFromIndexLocked atomically removes the suffix s.floor[startIdx:] while holding s.mu,
+// marking every removed frame closing and closing its poppedCh idempotently. Strictly
+// truncating a suffix preserves LIFO invariants and guarantees s.floor[i].depth == i.
+func (s *Session) detachFromIndexLocked(startIdx int) {
+	if startIdx < 0 || startIdx >= len(s.floor) {
+		return
+	}
+	for i := len(s.floor) - 1; i >= startIdx; i-- {
+		f := s.floor[i]
+		f.closing = true
+		s.closePoppedLocked(f)
+		s.floor[i] = nil
+	}
+	s.floor = s.floor[:startIdx]
+}
+
 // waitAndCancelChildrenAbove ensures any borrowed child frames strictly above frame
 // are canceled and popped before frame itself exits (preserving strict LIFO stack
 // discipline even when an outer turn returns early or forgets to await ask()).
+// Wait is bounded by InterruptGrace and wakes on Session.Close so an uncooperative
+// BorrowFloor callback cannot hang the outer turn or Close() indefinitely; on timeout
+// the remaining suffix strictly above frame is atomically detached.
 func (s *Session) waitAndCancelChildrenAbove(frame *floorFrame) {
+	grace := s.interruptGrace
+	if grace <= 0 {
+		grace = DefaultInterruptGrace
+	}
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+
 	for {
 		s.mu.Lock()
 		idx := s.indexOfFrameLocked(frame)
@@ -272,10 +387,10 @@ func (s *Session) waitAndCancelChildrenAbove(frame *floorFrame) {
 		top := s.floor[len(s.floor)-1]
 		poppedCh := top.poppedCh
 		closed := s.closed
-		grace := s.interruptGrace
 		cancels := make([]context.CancelFunc, 0, (len(s.floor)-1-idx)*2)
 		for i := len(s.floor) - 1; i > idx; i-- {
 			f := s.floor[i]
+			f.closing = true
 			if f.turnCancel != nil {
 				cancels = append(cancels, f.turnCancel)
 			}
@@ -291,18 +406,35 @@ func (s *Session) waitAndCancelChildrenAbove(frame *floorFrame) {
 		if poppedCh == nil {
 			return
 		}
-		if !closed {
-			<-poppedCh
-			continue
+		if timer == nil {
+			timer = time.NewTimer(grace)
 		}
-		if grace <= 0 {
-			grace = DefaultInterruptGrace
+
+		if closed {
+			select {
+			case <-poppedCh:
+				continue
+			case <-timer.C:
+				s.mu.Lock()
+				if curIdx := s.indexOfFrameLocked(frame); curIdx >= 0 && curIdx < len(s.floor)-1 {
+					s.detachFromIndexLocked(curIdx + 1)
+				}
+				s.mu.Unlock()
+				return
+			}
 		}
-		timer := time.NewTimer(grace)
+
 		select {
 		case <-poppedCh:
-			timer.Stop()
+			continue
+		case <-s.closedCh:
+			continue
 		case <-timer.C:
+			s.mu.Lock()
+			if curIdx := s.indexOfFrameLocked(frame); curIdx >= 0 && curIdx < len(s.floor)-1 {
+				s.detachFromIndexLocked(curIdx + 1)
+			}
+			s.mu.Unlock()
 			return
 		}
 	}
@@ -314,14 +446,9 @@ func (s *Session) popFloorFrame(frame *floorFrame) {
 	s.mu.Lock()
 	idx := s.indexOfFrameLocked(frame)
 	if idx >= 0 {
-		s.floor = append(s.floor[:idx], s.floor[idx+1:]...)
-	}
-	if frame.poppedCh != nil {
-		select {
-		case <-frame.poppedCh:
-		default:
-			close(frame.poppedCh)
-		}
+		s.detachFromIndexLocked(idx)
+	} else {
+		s.closePoppedLocked(frame)
 	}
 	s.mu.Unlock()
 }

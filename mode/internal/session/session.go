@@ -192,8 +192,19 @@ type Options struct {
 	// Zero or negative uses DefaultMaxFloorDepth (16).
 	MaxFloorDepth int
 
+	// ReentrantActors optionally lists actor identifiers permitted to re-enter an
+	// already-active floor stack (e.g. []string{"user"} so interactive `user -> doro -> user`
+	// works while `user -> doro -> user -> doro` and `doro -> ds -> doro` remain rejected
+	// with ErrAskCycle). Direct self-ask (A -> A) is always forbidden, and total depth is
+	// always bounded by MaxFloorDepth. Leading/trailing whitespace is trimmed.
+	ReentrantActors []string
+
 	// OnTurnEvent optionally receives turn lifecycle events (turn_start / turn_end)
-	// carrying TurnSeq, Actor, and FloorDepth for frontends such as TUI/ACP.
+	// carrying TurnSeq, Actor, and 0-based FloorDepth for frontends such as TUI/ACP.
+	// Calls are strictly serialized (never invoked concurrently) and TurnEventEnd always
+	// completes before the floor slot is released for the next turn. Callbacks may safely
+	// invoke read-only queries (FloorTop, FloorDepth, Closed, ID) or InterruptTop/InterruptAll;
+	// calling Submit reentrantly on the occupied slot returns ErrBusy.
 	OnTurnEvent func(TurnEvent)
 }
 
@@ -208,9 +219,15 @@ type Request struct {
 // Result describes the host-facing outcome of one Session.Submit call.
 type Result struct {
 	SessionID               string     `json:"session_id,omitempty"`
+	// TurnSeq is the globally monotonic turn sequence number (1-based) matching turn-N.js.
+	// It is 0 only when Submit failed before sequence allocation (e.g. closed, busy,
+	// invalid input, or pre-canceled context before entering the floor).
 	TurnSeq                 int64      `json:"turn_seq,omitempty"`
 	Actor                   string     `json:"actor,omitempty"`
-	FloorDepth              int        `json:"floor_depth,omitempty"`
+	// FloorDepth is the 0-based floor stack index at which this turn executed (0 for root
+	// turns, 1+ for nested BorrowFloor turns). Distinct from Session.FloorDepth(), which
+	// returns the current count of active frames on the stack.
+	FloorDepth              int        `json:"floor_depth"`
 	Status                  Status     `json:"status"`
 	HasResult               bool       `json:"has_result"`
 	Value                   any        `json:"result,omitempty"`
@@ -235,17 +252,25 @@ type Result struct {
 // Execution interruption uses soft-interrupt first (preserving session & variables),
 // escalating to session destruction only if the event loop cannot stop within InterruptGrace.
 type Session struct {
-	id             string
-	rt             *engine.Runtime
-	maxLogBytes    int
-	maxFloorDepth  int
-	interruptGrace time.Duration
-	onTurnEvent    func(TurnEvent)
+	id              string
+	rt              *engine.Runtime
+	maxLogBytes     int
+	maxFloorDepth   int
+	reentrantActors map[string]struct{}
+	interruptGrace  time.Duration
+	onTurnEvent     func(TurnEvent)
+
+	// eventMu serializes OnTurnEvent callbacks. Lock ordering: s.mu must NEVER be held
+	// while acquiring eventMu or invoking onTurnEvent so callbacks can safely call
+	// FloorTop / FloorDepth / Closed / InterruptTop / InterruptAll without deadlocking.
+	eventMu sync.Mutex
 
 	mu          sync.Mutex
 	closed      bool
+	closedCh    chan struct{}
 	floor       []*floorFrame
 	nextFloorID uint64
+	nextTurnID  uint64
 	turnLogMap  map[int64]*boundedLogBuffer
 	bgLogs      boundedLogBuffer
 }
@@ -265,14 +290,26 @@ func New(opts Options) (*Session, error) {
 		grace = DefaultInterruptGrace
 	}
 
+	var reentrant map[string]struct{}
+	if len(opts.ReentrantActors) > 0 {
+		reentrant = make(map[string]struct{}, len(opts.ReentrantActors))
+		for _, a := range opts.ReentrantActors {
+			if norm := normalizeActor(a); norm != "" {
+				reentrant[norm] = struct{}{}
+			}
+		}
+	}
+
 	s := &Session{
-		id:             newSessionID(),
-		maxLogBytes:    maxLogBytes,
-		maxFloorDepth:  opts.MaxFloorDepth,
-		interruptGrace: grace,
-		onTurnEvent:    opts.OnTurnEvent,
-		turnLogMap:     make(map[int64]*boundedLogBuffer),
-		bgLogs:         newBoundedLogBuffer(maxBgLogBytes),
+		id:              newSessionID(),
+		maxLogBytes:     maxLogBytes,
+		maxFloorDepth:   opts.MaxFloorDepth,
+		reentrantActors: reentrant,
+		interruptGrace:  grace,
+		onTurnEvent:     opts.OnTurnEvent,
+		closedCh:        make(chan struct{}),
+		turnLogMap:      make(map[int64]*boundedLogBuffer),
+		bgLogs:          newBoundedLogBuffer(maxBgLogBytes),
 	}
 
 	rt, err := engine.NewRuntime(engine.RuntimeOptions{
@@ -362,10 +399,35 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	actor := normalizeActor(req.Actor)
+
+	if engine.IsSyncHostCall(ctx) {
+		se := &Error{
+			Status:  StatusInvalidInput,
+			Message: "Submit cannot be called from a synchronous HostFunc on the event loop; use an async HostFunc",
+		}
+		return Result{
+			SessionID: s.id,
+			Actor:     actor,
+			Status:    StatusInvalidInput,
+			Error:     se,
+		}, se
+	}
+
+	execCtx := ctx
+	var timeoutCancel context.CancelFunc
+	if req.Timeout > 0 {
+		execCtx, timeoutCancel = context.WithTimeout(ctx, req.Timeout)
+		defer timeoutCancel()
+	}
+	turnCtx, turnCancel := context.WithCancel(execCtx)
+
+	callerTok, hasTok := floorTokenFromContext(ctx)
 
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
+		turnCancel()
 		se := &Error{
 			Status:        StatusClosed,
 			Message:       "session is closed",
@@ -373,7 +435,7 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 		}
 		return Result{
 			SessionID:     s.id,
-			Actor:         req.Actor,
+			Actor:         actor,
 			Status:        StatusClosed,
 			SessionClosed: true,
 			Error:         se,
@@ -384,102 +446,122 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 		frame      *floorFrame
 		pushedRoot bool
 		depth      int
+		turnID     uint64
 	)
 	if len(s.floor) == 0 {
+		if ctxErr := execCtx.Err(); ctxErr != nil {
+			s.mu.Unlock()
+			turnCancel()
+			return s.makePreCanceledResult(actor, 0, ctxErr)
+		}
 		s.nextFloorID++
+		s.nextTurnID++
+		turnID = s.nextTurnID
 		frame = &floorFrame{
-			id:         s.nextFloorID,
-			actor:      req.Actor,
-			depth:      0,
-			borrowed:   false,
-			activeTurn: true,
-			poppedCh:   make(chan struct{}),
+			id:           s.nextFloorID,
+			actor:        actor,
+			depth:        0,
+			borrowed:     false,
+			activeTurn:   true,
+			activeTurnID: turnID,
+			turnCancel:   turnCancel,
+			poppedCh:     make(chan struct{}),
 		}
 		s.floor = append(s.floor, frame)
 		pushedRoot = true
 		depth = 0
 	} else {
 		top := s.floor[len(s.floor)-1]
-		if !top.borrowed || top.activeTurn || top.actor != req.Actor {
+		tokenMismatch := hasTok && callerTok.sessionID == s.id && callerTok.frameID != top.id
+		if tokenMismatch || !top.borrowed || top.activeTurn || top.closing || (top.borrowCtx != nil && top.borrowCtx.Err() != nil) || top.actor != actor {
 			s.mu.Unlock()
+			turnCancel()
 			se := &Error{
 				Status:  StatusBusy,
 				Message: "session is busy executing another request",
 			}
 			return Result{
 				SessionID: s.id,
-				Actor:     req.Actor,
+				Actor:     actor,
 				Status:    StatusBusy,
 				Error:     se,
 			}, se
 		}
+		if ctxErr := execCtx.Err(); ctxErr != nil {
+			s.mu.Unlock()
+			turnCancel()
+			return s.makePreCanceledResult(actor, top.depth, ctxErr)
+		}
+		s.nextTurnID++
+		turnID = s.nextTurnID
 		top.activeTurn = true
+		top.activeTurnID = turnID
+		top.turnCancel = turnCancel
 		frame = top
 		depth = top.depth
 	}
 
-	var bgSnap logSnapshot
-	if depth == 0 {
-		bgSnap = s.bgLogs.drain()
-	}
+	bgSnap := s.bgLogs.drain()
 	turnBuf := newBoundedLogBuffer(s.maxLogBytes)
 	s.mu.Unlock()
 
-	execCtx := ctx
-	var timeoutCancel context.CancelFunc
-	if req.Timeout > 0 {
-		execCtx, timeoutCancel = context.WithTimeout(ctx, req.Timeout)
-		defer timeoutCancel()
+	tok := floorToken{
+		sessionID: s.id,
+		frameID:   frame.id,
+		turnID:    turnID,
 	}
-
-	turnCtx, turnCancel := context.WithCancel(execCtx)
-	s.mu.Lock()
-	frame.turnCancel = turnCancel
-	s.mu.Unlock()
+	evalCtx := withFloorToken(turnCtx, tok)
+	hostBaseCtx := withFloorToken(execCtx, tok)
 
 	var (
-		turnSeq  int64
-		finished bool
+		turnSeq      int64
+		emittedStart bool
+		prepared     bool
+		released     bool
 	)
-	finishTurn := func() logSnapshot {
+	prepareFinish := func() logSnapshot {
 		turnCancel()
 		// Ensure any unawaited child BorrowFloor frames unwind before releasing this floor slot.
 		s.waitAndCancelChildrenAbove(frame)
 
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if finished {
+		if prepared {
 			return logSnapshot{}
 		}
-		finished = true
+		prepared = true
 		if turnSeq > 0 {
 			delete(s.turnLogMap, turnSeq)
 		}
-		snap := turnBuf.drain()
+		return turnBuf.drain()
+	}
+	releaseSlot := func() {
+		if !prepared {
+			prepareFinish()
+		}
+		s.mu.Lock()
+		if released {
+			s.mu.Unlock()
+			return
+		}
+		released = true
 		frame.activeTurn = false
+		frame.activeTurnID = 0
 		frame.activeTurnSeq = 0
 		frame.turnCancel = nil
 		if pushedRoot {
 			if idx := s.indexOfFrameLocked(frame); idx >= 0 {
-				s.floor = append(s.floor[:idx], s.floor[idx+1:]...)
-			}
-			if frame.poppedCh != nil {
-				select {
-				case <-frame.poppedCh:
-				default:
-					close(frame.poppedCh)
-				}
+				s.detachFromIndexLocked(idx)
+			} else {
+				s.closePoppedLocked(frame)
 			}
 		}
-		return snap
+		s.mu.Unlock()
 	}
-	defer func() {
-		if !finished {
-			finishTurn()
-		}
-	}()
+	defer releaseSlot()
 
-	execRes, err := s.rt.EvalWithOptions(turnCtx, req.Code, req.Inputs, engine.EvalOptions{
+	execRes, err := s.rt.EvalWithOptions(evalCtx, req.Code, req.Inputs, engine.EvalOptions{
+		HostBaseCtx: hostBaseCtx,
 		OnScopeStart: func(seq int64) {
 			s.mu.Lock()
 			turnSeq = seq
@@ -487,39 +569,56 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 			s.turnLogMap[seq] = &turnBuf
 			s.mu.Unlock()
 			if s.onTurnEvent != nil {
+				s.eventMu.Lock()
+				emittedStart = true
 				s.onTurnEvent(TurnEvent{
 					Kind:       TurnEventStart,
 					SessionID:  s.id,
 					TurnSeq:    seq,
-					Actor:      req.Actor,
+					Actor:      actor,
 					FloorDepth: depth,
 					Code:       req.Code,
 				})
+				s.eventMu.Unlock()
 			}
 		},
 	})
 
+	effectiveSeq := turnSeq
+	if effectiveSeq == 0 {
+		if execRes.TurnSeq > 0 {
+			effectiveSeq = execRes.TurnSeq
+		} else if err != nil {
+			var ev *engine.EvalError
+			if errors.As(err, &ev) && ev.TurnSeq > 0 {
+				effectiveSeq = ev.TurnSeq
+			}
+		}
+	}
+
 	emitEnd := func(res Result) {
-		if s.onTurnEvent != nil && turnSeq > 0 {
+		if s.onTurnEvent != nil && emittedStart && effectiveSeq > 0 {
+			s.eventMu.Lock()
 			s.onTurnEvent(TurnEvent{
 				Kind:          TurnEventEnd,
 				SessionID:     s.id,
-				TurnSeq:       turnSeq,
-				Actor:         req.Actor,
+				TurnSeq:       effectiveSeq,
+				Actor:         actor,
 				FloorDepth:    depth,
 				Status:        res.Status,
 				StatePartial:  res.StatePartial,
 				SessionClosed: res.SessionClosed,
 			})
+			s.eventMu.Unlock()
 		}
 	}
 
 	if err == nil {
-		turnSnap := finishTurn()
+		turnSnap := prepareFinish()
 		res := Result{
 			SessionID:               s.id,
-			TurnSeq:                 execRes.TurnSeq,
-			Actor:                   req.Actor,
+			TurnSeq:                 effectiveSeq,
+			Actor:                   actor,
 			FloorDepth:              depth,
 			Status:                  StatusCompleted,
 			HasResult:               execRes.HasResult,
@@ -537,15 +636,39 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 			SessionClosed:           s.Closed(),
 		}
 		emitEnd(res)
+		releaseSlot()
 		return res, nil
 	}
 
-	res, submitErr := s.mapSubmitError(turnCtx, execCtx, req.Actor, depth, turnSeq, err, bgSnap, finishTurn)
+	res, submitErr := s.mapSubmitError(turnCtx, actor, depth, effectiveSeq, err, bgSnap, prepareFinish)
 	emitEnd(res)
+	releaseSlot()
 	return res, submitErr
 }
 
-func (s *Session) mapSubmitError(turnCtx, execCtx context.Context, actor string, depth int, turnSeq int64, err error, bgSnap logSnapshot, finishTurn func() logSnapshot) (Result, error) {
+func (s *Session) makePreCanceledResult(actor string, depth int, cause error) (Result, error) {
+	status := StatusInterrupted
+	if errors.Is(cause, context.DeadlineExceeded) {
+		status = StatusTimeout
+	}
+	se := &Error{
+		Status:        status,
+		Message:       "execution interrupted before starting: " + cause.Error(),
+		SessionClosed: false,
+		Cause:         cause,
+	}
+	return Result{
+		SessionID:     s.id,
+		Actor:         actor,
+		FloorDepth:    depth,
+		Status:        status,
+		StatePartial:  false,
+		SessionClosed: false,
+		Error:         se,
+	}, se
+}
+
+func (s *Session) mapSubmitError(turnCtx context.Context, actor string, depth int, turnSeq int64, err error, bgSnap logSnapshot, finishTurn func() logSnapshot) (Result, error) {
 	makeErrorResult := func(turnSnap logSnapshot, se *Error, partial bool) (Result, error) {
 		return Result{
 			SessionID:               s.id,
@@ -604,12 +727,9 @@ func (s *Session) mapSubmitError(turnCtx, execCtx context.Context, actor string,
 		case engine.ErrKindInterrupted:
 			cause := ev.Cause
 			if cause == nil {
-				cause = execCtx.Err()
-			}
-			if cause == nil {
 				cause = turnCtx.Err()
 			}
-			isTimeout := errors.Is(cause, context.DeadlineExceeded) || errors.Is(execCtx.Err(), context.DeadlineExceeded)
+			isTimeout := errors.Is(cause, context.DeadlineExceeded)
 			rawMsg := ev.Message
 			if rawMsg == "" && cause != nil {
 				rawMsg = cause.Error()
@@ -659,6 +779,32 @@ func (s *Session) mapSubmitError(turnCtx, execCtx context.Context, actor string,
 
 		default:
 			turnSnap := finishTurn()
+			var innerSE *Error
+			if errors.As(ev.Cause, &innerSE) {
+				filename := innerSE.Filename
+				line := innerSE.Line
+				col := innerSE.Column
+				stack := innerSE.Stack
+				if filename == "" {
+					filename = ev.Filename
+					line = ev.Line
+					col = ev.Column
+				}
+				if len(stack) == 0 {
+					stack = convertStack(ev.Stack)
+				}
+				se := &Error{
+					Status:        innerSE.Status,
+					Message:       ev.Message,
+					Filename:      filename,
+					Line:          line,
+					Column:        col,
+					Stack:         stack,
+					SessionClosed: innerSE.SessionClosed || s.Closed(),
+					Cause:         innerSE,
+				}
+				return makeErrorResult(turnSnap, se, false)
+			}
 			se := &Error{
 				Status:   StatusRuntimeError,
 				Message:  ev.Message,
@@ -707,6 +853,10 @@ func (s *Session) Close() error {
 		return nil
 	}
 	s.closed = true
+	close(s.closedCh)
+	for _, f := range s.floor {
+		f.closing = true
+	}
 	cancels := s.collectFloorCancelsLocked()
 	s.mu.Unlock()
 
@@ -726,6 +876,10 @@ func (s *Session) closeWithWait(wait time.Duration) error {
 		return nil
 	}
 	s.closed = true
+	close(s.closedCh)
+	for _, f := range s.floor {
+		f.closing = true
+	}
 	cancels := s.collectFloorCancelsLocked()
 	s.mu.Unlock()
 

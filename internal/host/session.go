@@ -40,6 +40,14 @@ func newLogicalSessionID() string {
 	return fmt.Sprintf("sess_%d_%d", time.Now().UnixNano(), logicalIDCounter.Add(1))
 }
 
+type postTurnAction int
+
+const (
+	postTurnNone postTurnAction = iota
+	postTurnReset
+	postTurnClose
+)
+
 // logicalSession is the internal L4 state machine owned by Manager.
 // All fields are guarded by Manager.mu.
 type logicalSession struct {
@@ -65,14 +73,15 @@ type logicalSession struct {
 	twoBeatTurn        int
 	twoBeatPrevArchive *ArchiveRecord
 
-	busy          bool
-	busyDone      chan struct{}
-	submitCancel  func()
-	closing       bool
-	pendingDelete bool // true if ArchiveStore.Delete failed during CloseSession; blocks resurrection until retried
-	needsPersist  bool // true if ArchiveStore.Save failed during archiving; retried on Manager.Close
-	opKind        sessionOpKind
-	opDone        chan struct{}
+	busy           bool
+	busyDone       chan struct{}
+	submitCancel   func()
+	postTurn       postTurnAction
+	closing        bool
+	pendingDelete  bool // true if ArchiveStore.Delete failed during CloseSession; blocks resurrection until retried
+	needsPersist   bool // true if ArchiveStore.Save failed during archiving; retried on Manager.Close
+	opKind         sessionOpKind
+	opDone         chan struct{}
 }
 
 func (s *logicalSession) isInitializedLocked() bool {
@@ -146,7 +155,7 @@ func (s *logicalSession) snapshotLocked() SessionSnapshot {
 		History:      cloneHistory(s.history),
 		CreatedAt:    s.createdAt,
 		LastActiveAt: s.lastActiveAt,
-		LastArchive:  cloneArchiveRecord(s.lastArchive),
+		LastArchive:  cloneArchiveMetadata(s.lastArchive),
 	}
 }
 

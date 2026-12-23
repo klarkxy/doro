@@ -8,6 +8,7 @@
 package host
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -34,6 +35,10 @@ const (
 	// hits an Archived session: a fresh VM is attached to the logical session, the
 	// submitted code is NOT executed on this turn, and the caller is notified.
 	StatusSessionArchived mode.Status = "session_archived"
+
+	// SessionNameNew is the special session name sentinel requesting Host-allocated
+	// unique session naming (e.g. MCP `session: "new"` to avoid swarm collisions).
+	SessionNameNew = "new"
 )
 
 // Sentinel errors returned by Manager operations.
@@ -196,12 +201,14 @@ type BindingSummary struct {
 
 // ArchiveRecord captures metadata about a session's transition from Hot to Archived.
 type ArchiveRecord struct {
-	ArchivedAt   time.Time        `json:"archived_at"`
-	Reason       ArchiveReason    `json:"reason"`
-	VMGeneration int              `json:"vm_generation"`
-	Bindings     []BindingSummary `json:"bindings,omitempty"`
-	Note         string           `json:"note,omitempty"`
-	Extra        map[string]any   `json:"extra,omitempty"`
+	ArchivedAt      time.Time                  `json:"archived_at"`
+	Reason          ArchiveReason              `json:"reason"`
+	VMGeneration    int                        `json:"vm_generation"`
+	Bindings        []BindingSummary           `json:"bindings,omitempty"`
+	Snapshots       map[string]json.RawMessage `json:"snapshots,omitempty"`
+	FilteredEnvKeys []string                   `json:"filtered_env_keys,omitempty"`
+	Note            string                     `json:"note,omitempty"`
+	Extra           map[string]any             `json:"extra,omitempty"`
 }
 
 // PersistedSession is the serializable logical session payload exchanged with ArchiveStore.
@@ -357,6 +364,39 @@ func deepCloneAny(v any) any {
 	}
 }
 
+func cloneSnapshotMap(in map[string]json.RawMessage) map[string]json.RawMessage {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]json.RawMessage, len(in))
+	for k, v := range in {
+		if v == nil {
+			out[k] = nil
+			continue
+		}
+		cp := make(json.RawMessage, len(v))
+		copy(cp, v)
+		out[k] = cp
+	}
+	return out
+}
+
+func cloneArchiveMetadata(in *ArchiveRecord) *ArchiveRecord {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	cp.Snapshots = nil
+	if len(in.Bindings) > 0 {
+		cp.Bindings = append([]BindingSummary(nil), in.Bindings...)
+	}
+	if len(in.FilteredEnvKeys) > 0 {
+		cp.FilteredEnvKeys = append([]string(nil), in.FilteredEnvKeys...)
+	}
+	cp.Extra = deepCloneAnyMap(in.Extra)
+	return &cp
+}
+
 func cloneArchiveRecord(in *ArchiveRecord) *ArchiveRecord {
 	if in == nil {
 		return nil
@@ -364,6 +404,10 @@ func cloneArchiveRecord(in *ArchiveRecord) *ArchiveRecord {
 	cp := *in
 	if len(in.Bindings) > 0 {
 		cp.Bindings = append([]BindingSummary(nil), in.Bindings...)
+	}
+	cp.Snapshots = cloneSnapshotMap(in.Snapshots)
+	if len(in.FilteredEnvKeys) > 0 {
+		cp.FilteredEnvKeys = append([]string(nil), in.FilteredEnvKeys...)
 	}
 	cp.Extra = deepCloneAnyMap(in.Extra)
 	return &cp
@@ -388,6 +432,18 @@ func mergeArchiveRecord(base ArchiveRecord, enriched *ArchiveRecord) ArchiveReco
 	}
 	if len(merged.Bindings) == 0 && len(base.Bindings) > 0 {
 		merged.Bindings = append([]BindingSummary(nil), base.Bindings...)
+	}
+	if len(base.Snapshots) > 0 {
+		combined := cloneSnapshotMap(base.Snapshots)
+		for k, v := range merged.Snapshots {
+			cp := make(json.RawMessage, len(v))
+			copy(cp, v)
+			combined[k] = cp
+		}
+		merged.Snapshots = combined
+	}
+	if len(merged.FilteredEnvKeys) == 0 && len(base.FilteredEnvKeys) > 0 {
+		merged.FilteredEnvKeys = append([]string(nil), base.FilteredEnvKeys...)
 	}
 	if len(base.Extra) > 0 {
 		combined := deepCloneAnyMap(base.Extra)

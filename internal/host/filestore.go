@@ -1,0 +1,774 @@
+package host
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	// DefaultArchiveRetention is the default retention window for cold disk archives (7 days).
+	DefaultArchiveRetention = 7 * 24 * time.Hour
+
+	// DefaultAutoPruneInterval bounds how often Save triggers a background-free lazy prune pass.
+	DefaultAutoPruneInterval = time.Hour
+
+	// ArchiveSchemaVersion is the on-disk JSON envelope schema version for FileArchiveStore.
+	ArchiveSchemaVersion = 1
+
+	archiveDirPerm  = 0o700
+	archiveFilePerm = 0o600
+)
+
+// DefaultArchiveDir returns the default cold archive root directory (~/.doro/sessions).
+func DefaultArchiveDir() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("host: resolve user home dir for archives: %w", err)
+	}
+	return filepath.Join(home, ".doro", "sessions"), nil
+}
+
+// NamespaceForWorkspaces derives a deterministic, path-safe namespace identifier from
+// a set of workspace directories so same-name sessions (e.g. "main") in different
+// projects never collide across restarts.
+func NamespaceForWorkspaces(workspaces ...string) string {
+	var cleaned []string
+	seen := make(map[string]struct{}, len(workspaces))
+	for _, raw := range workspaces {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if abs, err := filepath.Abs(s); err == nil {
+			s = abs
+		}
+		if resolved, err := filepath.EvalSymlinks(s); err == nil {
+			s = resolved
+		}
+		s = filepath.ToSlash(filepath.Clean(s))
+		if runtime.GOOS == "windows" {
+			s = strings.ToLower(s)
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		cleaned = append(cleaned, s)
+	}
+	if len(cleaned) == 0 {
+		return ""
+	}
+	slices.Sort(cleaned)
+	h := sha256.New()
+	for _, ws := range cleaned {
+		h.Write([]byte(ws))
+		h.Write([]byte{0})
+	}
+	return "ws_" + hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+var (
+	defaultSecretEnvExactKeys = map[string]struct{}{
+		"DATABASE_URL": {},
+		"REDIS_URL":    {},
+		"MONGO_URI":    {},
+		"MONGODB_URI":  {},
+	}
+
+	defaultSecretEnvSegments = map[string]struct{}{
+		"SECRET":      {},
+		"SECRETS":     {},
+		"TOKEN":       {},
+		"TOKENS":      {},
+		"PASSWORD":    {},
+		"PASSWD":      {},
+		"CREDENTIAL":  {},
+		"CREDENTIALS": {},
+		"AUTH":        {},
+		"PAT":         {},
+		"APIKEY":      {},
+		"PRIVATE":     {},
+	}
+
+	defaultSecretEnvSegmentPairs = [][2]string{
+		{"API", "KEY"},
+		{"PRIVATE", "KEY"},
+		{"ACCESS", "KEY"},
+		{"CLIENT", "SECRET"},
+		{"SIGNING", "KEY"},
+		{"WEBHOOK", "URL"},
+	}
+)
+
+// IsSecretEnvKey reports whether an environment variable name looks like a secret
+// that must be stripped before persisting logical session Env overrides to disk.
+// Matching operates on underscore/hyphen word segments (so normal variables such as
+// GIT_AUTHOR_NAME or TOKENIZERS_PARALLELISM are NOT falsely stripped).
+func IsSecretEnvKey(key string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	if upper == "" {
+		return false
+	}
+	if _, exact := defaultSecretEnvExactKeys[upper]; exact {
+		return true
+	}
+	segments := strings.FieldsFunc(upper, func(r rune) bool {
+		return r == '_' || r == '-'
+	})
+	for i, seg := range segments {
+		if _, hit := defaultSecretEnvSegments[seg]; hit {
+			return true
+		}
+		if i+1 < len(segments) {
+			next := segments[i+1]
+			for _, pair := range defaultSecretEnvSegmentPairs {
+				if seg == pair[0] && next == pair[1] {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// FilterSecretEnv returns a copy of env with secret keys removed, plus a sorted list
+// of stripped key names (values are never returned in strippedKeys).
+func FilterSecretEnv(env map[string]string, customFilter func(string) bool, extraSecretKeys []string) (filtered map[string]string, strippedKeys []string) {
+	return filterSecretEnvWithAllow(env, customFilter, extraSecretKeys, nil)
+}
+
+func filterSecretEnvWithAllow(env map[string]string, customFilter func(string) bool, extraSecretKeys, allowKeys []string) (filtered map[string]string, strippedKeys []string) {
+	if len(env) == 0 {
+		return nil, nil
+	}
+	extraSet := make(map[string]struct{}, len(extraSecretKeys))
+	for _, k := range extraSecretKeys {
+		norm := strings.ToUpper(strings.TrimSpace(k))
+		if norm != "" {
+			extraSet[norm] = struct{}{}
+		}
+	}
+	allowSet := make(map[string]struct{}, len(allowKeys))
+	for _, k := range allowKeys {
+		norm := strings.ToUpper(strings.TrimSpace(k))
+		if norm != "" {
+			allowSet[norm] = struct{}{}
+		}
+	}
+
+	filtered = make(map[string]string, len(env))
+	for k, v := range env {
+		norm := strings.ToUpper(strings.TrimSpace(k))
+		if _, allowed := allowSet[norm]; allowed {
+			filtered[k] = v
+			continue
+		}
+		_, isExtra := extraSet[norm]
+		if isExtra || IsSecretEnvKey(k) || (customFilter != nil && customFilter(k)) {
+			strippedKeys = append(strippedKeys, k)
+			continue
+		}
+		filtered[k] = v
+	}
+	if len(filtered) == 0 {
+		filtered = nil
+	}
+	if len(strippedKeys) > 0 {
+		slices.Sort(strippedKeys)
+	}
+	return filtered, strippedKeys
+}
+
+// FileArchiveStoreConfig configures FileArchiveStore.
+type FileArchiveStoreConfig struct {
+	// Dir is the root directory for persisted archives.
+	// Empty uses DefaultArchiveDir() (~/.doro/sessions/) unless Disabled is true.
+	Dir string
+
+	// Disabled turns off all disk persistence (no directories or files are created or read).
+	// Save still inspects VM bindings/snapshots in-memory so session.archive()/restore()
+	// remain usable within a single process lifetime.
+	Disabled bool
+
+	// Retention controls how long persisted archives remain valid after ArchivedAt.
+	// Zero disables expiration (keep indefinitely); negative values are rejected.
+	// DefaultFileArchiveStoreConfig sets this to DefaultArchiveRetention (7 days).
+	Retention time.Duration
+
+	// AutoPruneInterval throttles lazy expired-archive cleanup triggered by Save.
+	// Zero disables automatic pruning on Save (call PruneExpired explicitly; Load still
+	// rejects and removes any expired archive it encounters). Negative values are rejected.
+	AutoPruneInterval time.Duration
+
+	// SnapshotPolicy bounds per-variable and per-session JSON value snapshots.
+	SnapshotPolicy SnapshotPolicy
+
+	// EnvFilter optionally marks additional env keys as secret (stripped before disk write).
+	EnvFilter func(key string) bool
+
+	// ExtraSecretKeys lists additional case-insensitive env key names to strip before disk write.
+	ExtraSecretKeys []string
+
+	// AllowEnvKeys lists case-insensitive env key names explicitly allowed to persist
+	// even if they would otherwise match the default secret filter.
+	AllowEnvKeys []string
+
+	// Clock optionally supplies the time source (defaults to time.Now) for deterministic tests.
+	Clock func() time.Time
+}
+
+// DefaultFileArchiveStoreConfig returns the recommended cold archive configuration
+// (Retention: 7 days, AutoPruneInterval: 1h, SnapshotPolicy: 1 MiB / 8 MiB).
+func DefaultFileArchiveStoreConfig() FileArchiveStoreConfig {
+	return FileArchiveStoreConfig{
+		Retention:         DefaultArchiveRetention,
+		AutoPruneInterval: DefaultAutoPruneInterval,
+		SnapshotPolicy:    DefaultSnapshotPolicy(),
+	}
+}
+
+type diskArchiveEnvelope struct {
+	Version int              `json:"version"`
+	Session PersistedSession `json:"session"`
+}
+
+// FileArchiveStore persists archived logical sessions as atomic JSON files scoped by
+// hashed (Namespace, Name) under ~/.doro/sessions/ (or a configured directory).
+type FileArchiveStore struct {
+	dir               string
+	disabled          bool
+	retention         time.Duration
+	autoPruneInterval time.Duration
+	snapshotPolicy    SnapshotPolicy
+	envFilter         func(string) bool
+	extraSecretKeys   []string
+	allowEnvKeys      []string
+	clock             func() time.Time
+
+	mu        sync.Mutex
+	lastPrune time.Time
+}
+
+// NewFileArchiveStore validates cfg and creates a ready FileArchiveStore.
+func NewFileArchiveStore(cfg FileArchiveStoreConfig) (*FileArchiveStore, error) {
+	if cfg.Retention < 0 {
+		return nil, fmt.Errorf("host: invalid archive Retention %s: must be >= 0", cfg.Retention)
+	}
+	if cfg.AutoPruneInterval < 0 {
+		return nil, fmt.Errorf("host: invalid AutoPruneInterval %s: must be >= 0", cfg.AutoPruneInterval)
+	}
+	if err := cfg.SnapshotPolicy.validate(); err != nil {
+		return nil, err
+	}
+
+	dir := strings.TrimSpace(cfg.Dir)
+	if !cfg.Disabled && dir == "" {
+		var err error
+		dir, err = DefaultArchiveDir()
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	clk := cfg.Clock
+	if clk == nil {
+		clk = time.Now
+	}
+
+	return &FileArchiveStore{
+		dir:               dir,
+		disabled:          cfg.Disabled,
+		retention:         cfg.Retention,
+		autoPruneInterval: cfg.AutoPruneInterval,
+		snapshotPolicy:    cfg.SnapshotPolicy,
+		envFilter:         cfg.EnvFilter,
+		extraSecretKeys:   append([]string(nil), cfg.ExtraSecretKeys...),
+		allowEnvKeys:      append([]string(nil), cfg.AllowEnvKeys...),
+		clock:             clk,
+	}, nil
+}
+
+// Dir returns the configured archive root directory (empty if Disabled with no explicit Dir).
+func (s *FileArchiveStore) Dir() string {
+	return s.dir
+}
+
+// Disabled reports whether disk persistence is disabled.
+func (s *FileArchiveStore) Disabled() bool {
+	return s.disabled
+}
+
+// Save inspects any live vm for top-level bindings and bounded JSON snapshots, strips
+// secret environment keys before disk persistence, atomically writes the archive file
+// (unless Disabled), and returns the enriched *ArchiveRecord.
+func (s *FileArchiveStore) Save(ctx context.Context, snap PersistedSession, vm VM) (*ArchiveRecord, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	key := snap.Key.Normalize()
+	if err := key.Validate(); err != nil {
+		return nil, err
+	}
+	snap.Key = key
+
+	rec := *cloneArchiveRecord(&snap.Archive)
+	if rec.ArchivedAt.IsZero() {
+		rec.ArchivedAt = s.clock()
+	}
+
+	// Inspect live VM bindings & optional value snapshots outside the store lock.
+	// Degrade gracefully on non-context inspection errors so logical metadata, CWD,
+	// Env, and History are still persisted cleanly.
+	if vm != nil {
+		bindings, snapshots, err := InspectAndExtractArchive(ctx, vm, s.snapshotPolicy)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("host: inspect VM slots for archive %q: %w", key, err)
+			}
+			note := fmt.Sprintf("slot inspection skipped: %v", err)
+			if rec.Note == "" {
+				rec.Note = note
+			} else {
+				rec.Note += "; " + note
+			}
+		} else {
+			if len(bindings) > 0 {
+				rec.Bindings = bindings
+			}
+			if len(snapshots) > 0 {
+				rec.Snapshots = snapshots
+			}
+		}
+	}
+
+	// Filter secret env keys before persisting to disk.
+	filteredEnv, strippedKeys := filterSecretEnvWithAllow(snap.Env, s.envFilter, s.extraSecretKeys, s.allowEnvKeys)
+	if len(strippedKeys) > 0 {
+		rec.FilteredEnvKeys = strippedKeys
+	}
+	snap.Env = filteredEnv
+	snap.Archive = rec
+
+	if s.disabled {
+		return cloneArchiveRecord(&rec), nil
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	env := diskArchiveEnvelope{
+		Version: ArchiveSchemaVersion,
+		Session: snap,
+	}
+	payload, err := json.MarshalIndent(env, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("host: marshal archive %q: %w", key, err)
+	}
+	payload = append(payload, '\n')
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	scopePath, filePath := s.pathsForKey(key)
+	if err := os.MkdirAll(scopePath, archiveDirPerm); err != nil {
+		return nil, fmt.Errorf("host: create archive dir: %w", err)
+	}
+	if err := writeFileAtomic(scopePath, filePath, payload); err != nil {
+		return nil, fmt.Errorf("host: write archive %q: %w", key, err)
+	}
+
+	// Lazy throttled pruning of expired archives on disk.
+	if s.retention > 0 && s.autoPruneInterval > 0 {
+		now := s.clock()
+		if s.lastPrune.IsZero() || now.Sub(s.lastPrune) >= s.autoPruneInterval {
+			s.lastPrune = now
+			_, _ = s.pruneExpiredLocked(ctx, now)
+		}
+	}
+
+	return cloneArchiveRecord(&rec), nil
+}
+
+// Load retrieves a persisted archive for key. Returns (nil, nil) if disabled, absent,
+// or expired (expired files are deleted automatically on load).
+func (s *FileArchiveStore) Load(ctx context.Context, key SessionKey) (*PersistedSession, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	key = key.Normalize()
+	if err := key.Validate(); err != nil {
+		return nil, err
+	}
+	if s.disabled {
+		return nil, nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	scopePath, filePath := s.pathsForKey(key)
+	raw, err := os.ReadFile(filePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("host: read archive %q: %w", key, err)
+	}
+
+	var env diskArchiveEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil || env.Version != ArchiveSchemaVersion {
+		// Remove corrupt or incompatible archive files so a damaged file never permanently
+		// bricks wake-up or CloseSession for this session key.
+		_ = os.Remove(filePath)
+		removeDirIfEmpty(scopePath)
+		return nil, nil
+	}
+	if env.Session.Key.Normalize() != key {
+		// Defensive hash-collision guard.
+		return nil, nil
+	}
+
+	if s.isExpired(env.Session.Archive.ArchivedAt, s.clock()) {
+		_ = os.Remove(filePath)
+		removeDirIfEmpty(scopePath)
+		return nil, nil
+	}
+
+	cp := env.Session
+	cp.Env = cloneStringMap(cp.Env)
+	cp.History = cloneHistory(cp.History)
+	cp.Archive = *cloneArchiveRecord(&cp.Archive)
+	if len(cp.Archive.Snapshots) > 0 {
+		compacted := make(map[string]json.RawMessage, len(cp.Archive.Snapshots))
+		for name, raw := range cp.Archive.Snapshots {
+			var buf bytes.Buffer
+			if json.Compact(&buf, raw) == nil {
+				compacted[name] = append(json.RawMessage(nil), buf.Bytes()...)
+			} else {
+				compacted[name] = raw
+			}
+		}
+		cp.Archive.Snapshots = compacted
+	}
+	return &cp, nil
+}
+
+// Delete removes any persisted archive for key. Idempotent when absent or disabled.
+func (s *FileArchiveStore) Delete(ctx context.Context, key SessionKey) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	key = key.Normalize()
+	if err := key.Validate(); err != nil {
+		return err
+	}
+	if s.disabled {
+		return nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	scopePath, filePath := s.pathsForKey(key)
+	if err := os.Remove(filePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("host: delete archive %q: %w", key, err)
+	}
+	removeDirIfEmpty(scopePath)
+	return nil
+}
+
+// PruneExpired scans the archive root directory, deletes all archive files older than
+// Retention, removes empty scope directories, and returns the number of pruned archives.
+func (s *FileArchiveStore) PruneExpired(ctx context.Context) (int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if s.disabled || s.retention <= 0 {
+		return 0, nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := s.clock()
+	s.lastPrune = now
+	return s.pruneExpiredLocked(ctx, now)
+}
+
+// List returns all non-expired persisted archives belonging to namespace, sorted by Name.
+func (s *FileArchiveStore) List(ctx context.Context, namespace string) ([]PersistedSession, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s.disabled {
+		return nil, nil
+	}
+
+	ns := strings.TrimSpace(namespace)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	scopePath := filepath.Join(s.dir, scopeDirName(ns))
+	return s.listScopeLocked(ctx, scopePath, &ns)
+}
+
+// ListAll returns all non-expired persisted archives across all namespaces,
+// sorted by Namespace then Name.
+func (s *FileArchiveStore) ListAll(ctx context.Context) ([]PersistedSession, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s.disabled {
+		return nil, nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("host: read archive root dir: %w", err)
+	}
+
+	var out []PersistedSession
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if !entry.IsDir() || !isArchiveScopeDir(entry.Name()) {
+			continue
+		}
+		scopePath := filepath.Join(s.dir, entry.Name())
+		items, err := s.listScopeLocked(ctx, scopePath, nil)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, items...)
+	}
+
+	slices.SortFunc(out, func(a, b PersistedSession) int {
+		if c := cmp.Compare(a.Key.Namespace, b.Key.Namespace); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Key.Name, b.Key.Name)
+	})
+	return out, nil
+}
+
+func (s *FileArchiveStore) listScopeLocked(ctx context.Context, scopePath string, wantNamespace *string) ([]PersistedSession, error) {
+	files, err := os.ReadDir(scopePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("host: read archive scope dir: %w", err)
+	}
+
+	now := s.clock()
+	var out []PersistedSession
+	for _, f := range files {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if f.IsDir() || !strings.HasSuffix(f.Name(), ".json") {
+			continue
+		}
+		fullPath := filepath.Join(scopePath, f.Name())
+		raw, err := os.ReadFile(fullPath)
+		if err != nil {
+			continue
+		}
+		var env diskArchiveEnvelope
+		if err := json.Unmarshal(raw, &env); err != nil || env.Version != ArchiveSchemaVersion {
+			continue
+		}
+		if s.isExpired(env.Session.Archive.ArchivedAt, now) {
+			_ = os.Remove(fullPath)
+			continue
+		}
+		if wantNamespace != nil && env.Session.Key.Normalize().Namespace != *wantNamespace {
+			continue
+		}
+		out = append(out, env.Session)
+	}
+	removeDirIfEmpty(scopePath)
+
+	slices.SortFunc(out, func(a, b PersistedSession) int {
+		return cmp.Compare(a.Key.Name, b.Key.Name)
+	})
+	return out, nil
+}
+
+func (s *FileArchiveStore) pruneExpiredLocked(ctx context.Context, now time.Time) (int, error) {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("host: read archive root for prune: %w", err)
+	}
+
+	pruned := 0
+	var firstErr error
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return pruned, err
+		}
+		if !entry.IsDir() || !isArchiveScopeDir(entry.Name()) {
+			continue
+		}
+		scopePath := filepath.Join(s.dir, entry.Name())
+		files, err := os.ReadDir(scopePath)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		for _, f := range files {
+			if err := ctx.Err(); err != nil {
+				return pruned, err
+			}
+			if f.IsDir() || !strings.HasSuffix(f.Name(), ".json") {
+				continue
+			}
+			fullPath := filepath.Join(scopePath, f.Name())
+			raw, err := os.ReadFile(fullPath)
+			if err != nil {
+				continue
+			}
+			var env diskArchiveEnvelope
+			if err := json.Unmarshal(raw, &env); err != nil || env.Version != ArchiveSchemaVersion {
+				continue
+			}
+			if s.isExpired(env.Session.Archive.ArchivedAt, now) {
+				if err := os.Remove(fullPath); err == nil {
+					pruned++
+				} else if !errors.Is(err, os.ErrNotExist) && firstErr == nil {
+					firstErr = err
+				}
+			}
+		}
+		removeDirIfEmpty(scopePath)
+	}
+	return pruned, firstErr
+}
+
+func (s *FileArchiveStore) isExpired(archivedAt, now time.Time) bool {
+	if s.retention <= 0 || archivedAt.IsZero() {
+		return false
+	}
+	return now.Sub(archivedAt) >= s.retention
+}
+
+func (s *FileArchiveStore) pathsForKey(key SessionKey) (scopePath, filePath string) {
+	scopePath = filepath.Join(s.dir, scopeDirName(key.Namespace))
+	filePath = filepath.Join(scopePath, sessionFileName(key.Name))
+	return scopePath, filePath
+}
+
+func scopeDirName(namespace string) string {
+	sum := sha256.Sum256([]byte("ns:" + namespace))
+	return "ns_" + hex.EncodeToString(sum[:])[:24]
+}
+
+func isArchiveScopeDir(name string) bool {
+	if len(name) != 27 || !strings.HasPrefix(name, "ns_") {
+		return false
+	}
+	for _, c := range name[3:] {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func sessionFileName(name string) string {
+	sum := sha256.Sum256([]byte("name:" + name))
+	return hex.EncodeToString(sum[:])[:32] + ".json"
+}
+
+func writeFileAtomic(dir, targetPath string, data []byte) error {
+	tmp, err := os.CreateTemp(dir, ".archive-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmpPath, archiveFilePerm)
+
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func removeDirIfEmpty(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err == nil && len(entries) == 0 {
+		_ = os.Remove(dir)
+	}
+}

@@ -118,9 +118,18 @@ func (h *processTreeHandle) close(killTree bool) {
 	if job != 0 {
 		if killTree {
 			_ = windows.TerminateJobObject(job, 1)
+		} else {
+			// Match Unix semantics: on normal command exit, clear KILL_ON_JOB_CLOSE
+			// before closing the handle so intentionally detached background children
+			// are not killed when the parent exits normally.
+			var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+			_, _ = windows.SetInformationJobObject(
+				job,
+				windows.JobObjectExtendedLimitInformation,
+				uintptr(unsafe.Pointer(&info)),
+				uint32(unsafe.Sizeof(info)),
+			)
 		}
-		// Closing a JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE handle also ensures any
-		// orphaned background grandchildren in the job are terminated cleanly.
 		_ = windows.CloseHandle(job)
 	}
 }

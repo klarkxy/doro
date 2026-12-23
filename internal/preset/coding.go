@@ -100,7 +100,7 @@ func (CodingPreset) Apply(_ context.Context, opts ApplyOptions, reg *mode.Static
 		"cd":       mode.NewSyncFunc("cd", ws.codingCD),
 		"pwd":      mode.NewSyncFunc("pwd", ws.codingPWD),
 		"glob":     mode.NewFunc("glob", ws.fsGlob),
-		"_process": ws.state.processHostExports(),
+		"_process": ws.processHostExports(),
 		"workdir":  ".",
 	}); err != nil {
 		return fmt.Errorf("register coding module: %w", err)
@@ -134,7 +134,10 @@ func newWorkspace(opts ApplyOptions) (*workspace, error) {
 	}
 
 	secrets := NewSecretScrubberFromEnv(os.Environ(), opts.SecretValues...)
-	state := newWindowState(guard, secrets, opts)
+	state := opts.WindowState
+	if state == nil {
+		state = newWindowState(guard, secrets, opts)
+	}
 
 	return &workspace{
 		guard:        guard,
@@ -145,11 +148,18 @@ func newWorkspace(opts ApplyOptions) (*workspace, error) {
 	}, nil
 }
 
+func (w *workspace) activeState(ctx context.Context) *WindowState {
+	if ws := WindowStateFromContext(ctx); ws != nil {
+		return ws
+	}
+	return w.state
+}
+
 func (w *workspace) withActiveCWD(ctx context.Context) context.Context {
 	if CWDFromContext(ctx) != "" {
 		return ctx
 	}
-	return WithCWD(ctx, w.state.CWD())
+	return WithCWD(ctx, w.activeState(ctx).CWD())
 }
 
 func (w *workspace) codingCD(ctx context.Context, args []any) (any, error) {
@@ -163,14 +173,14 @@ func (w *workspace) codingCD(ctx context.Context, args []any) (any, error) {
 	if !ok {
 		return nil, fmt.Errorf("%w: cd(dir) path must be a string", mode.ErrInvalidArgument)
 	}
-	return w.state.CD(ctx, dir)
+	return w.activeState(ctx).CD(ctx, dir)
 }
 
 func (w *workspace) codingPWD(ctx context.Context, _ []any) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return w.state.PWD(), nil
+	return filepath.ToSlash(w.activeState(ctx).EffectiveCWD(ctx)), nil
 }
 
 func (w *workspace) fsModule() map[string]any {
@@ -296,7 +306,7 @@ func (w *workspace) fsRead(ctx context.Context, args []any) (any, error) {
 }
 
 func readRedactedBounded(ctx context.Context, r io.Reader, maxBytes int, secrets *SecretScrubber) (string, bool, error) {
-	lookahead := min(secrets.MaxSecretLen(), 4096)
+	lookahead := secrets.MaxSecretLen()
 	rawCap := min(int64(hardReadMaxBytes)+int64(lookahead)+1, int64(maxBytes)*4+int64(lookahead)+4096)
 	if rawCap < int64(maxBytes)+int64(lookahead)+1 {
 		rawCap = int64(maxBytes) + int64(lookahead) + 1
@@ -1103,7 +1113,8 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 		}
 	}
 
-	resolvedCmd := resolveCommandPath(cmdName, cwdAbs, w.state)
+	state := w.activeState(ctx)
+	resolvedCmd := resolveCommandPath(cmdName, cwdAbs, state)
 	if resolvedCmd == "" && !strings.ContainsAny(cmdName, `/\`) {
 		notFoundErr := &exec.Error{Name: cmdName, Err: exec.ErrNotFound}
 		msg := w.secrets.Redact(notFoundErr.Error())
@@ -1127,7 +1138,7 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 
 	// Build child env from per-window isolated env (never mutating host os.Environ),
 	// always scrubbing doro API keys and attaching recursion-guard markers.
-	windowEnv := w.state.Environ()
+	windowEnv := state.Environ()
 	w.secrets.AddFromEnv(os.Environ())
 
 	execTarget := cmdName
@@ -1149,15 +1160,15 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 
 	procTree := prepareProcessTree(cmd)
 
-	lookahead := min(w.secrets.MaxSecretLen(), 4096)
+	lookahead := w.secrets.MaxSecretLen()
 	captureLimit := min(maxOutput+lookahead, hardExecMaxOutput+lookahead)
 	stdoutBuf := &limitedBuffer{limit: captureLimit}
 	stderrBuf := &limitedBuffer{limit: captureLimit}
 
 	var stdoutStream, stderrStream *redactingStreamWriter
 	if w.onExecOutput != nil && !quiet {
-		stdoutStream = newRedactingStreamWriter("stdout", w.secrets, w.onExecOutput)
-		stderrStream = newRedactingStreamWriter("stderr", w.secrets, w.onExecOutput)
+		stdoutStream = newRedactingStreamWriter("stdout", maxOutput, w.secrets, w.onExecOutput)
+		stderrStream = newRedactingStreamWriter("stderr", maxOutput, w.secrets, w.onExecOutput)
 		cmd.Stdout = io.MultiWriter(stdoutBuf, stdoutStream)
 		cmd.Stderr = io.MultiWriter(stderrBuf, stderrStream)
 	} else {
@@ -1180,15 +1191,15 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	}
 	durationMs := time.Since(start).Milliseconds()
 
-	if stdoutStream != nil {
-		stdoutStream.Flush()
-	}
-	if stderrStream != nil {
-		stderrStream.Flush()
-	}
-
 	stdoutStr, stdoutTruncated := finalizeExecStream(stdoutBuf, maxOutput, w.secrets)
 	stderrStr, stderrTruncated := finalizeExecStream(stderrBuf, maxOutput, w.secrets)
+
+	if stdoutStream != nil {
+		stdoutStream.Flush(stdoutTruncated || runCtx.Err() != nil)
+	}
+	if stderrStream != nil {
+		stderrStream.Flush(stderrTruncated || runCtx.Err() != nil)
+	}
 
 	if hasExplicitTimeout && errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 		return map[string]any{
@@ -1295,11 +1306,10 @@ func resolveCommandPath(cmdName, cwdAbs string, state *WindowState) string {
 			return ""
 		}
 		for _, dir := range filepath.SplitList(pathVal) {
-			if dir == "" {
+			// Skip empty or relative PATH entries (such as ".") to preserve Go's
+			// os/exec.ErrDot protection against workspace-planted executable hijacking.
+			if dir == "" || !filepath.IsAbs(dir) {
 				continue
-			}
-			if dir == "." {
-				dir = cwdAbs
 			}
 			if found := findWin(filepath.Join(dir, cmdName)); found != "" {
 				return found
@@ -1308,7 +1318,7 @@ func resolveCommandPath(cmdName, cwdAbs string, state *WindowState) string {
 		return ""
 	}
 
-	// Unix: resolve explicit relative/absolute paths or search window's PATH.
+	// Unix: resolve explicit relative/absolute paths or search absolute window PATH dirs.
 	isExec := func(p string) bool {
 		fi, err := os.Stat(p)
 		return err == nil && !fi.IsDir() && fi.Mode().Perm()&0o111 != 0
@@ -1328,8 +1338,9 @@ func resolveCommandPath(cmdName, cwdAbs string, state *WindowState) string {
 		return ""
 	}
 	for _, dir := range filepath.SplitList(pathVal) {
-		if dir == "" || dir == "." {
-			dir = cwdAbs
+		// Skip empty or relative PATH entries (preserving os/exec.ErrDot protection).
+		if dir == "" || !filepath.IsAbs(dir) {
+			continue
 		}
 		cand := filepath.Join(dir, cmdName)
 		if isExec(cand) {
@@ -1347,13 +1358,18 @@ type redactingStreamWriter struct {
 	rawBuf   []byte
 	textBuf  string
 	holdback int
+	maxBytes int
+	emitted  int
+	capped   bool
 }
 
-func newRedactingStreamWriter(stream string, secrets *SecretScrubber, emit func(stream, chunk string)) *redactingStreamWriter {
+func newRedactingStreamWriter(stream string, maxBytes int, secrets *SecretScrubber, emit func(stream, chunk string)) *redactingStreamWriter {
 	hold := 0
 	if secrets != nil {
 		if m := secrets.MaxSecretLen(); m > 1 {
-			hold = min(m-1, 4096)
+			// Never cap holdback below MaxSecretLen()-1 so arbitrarily long secrets
+			// split across multiple writes are always buffered until full redaction.
+			hold = m - 1
 		}
 	}
 	return &redactingStreamWriter{
@@ -1361,6 +1377,7 @@ func newRedactingStreamWriter(stream string, secrets *SecretScrubber, emit func(
 		secrets:  secrets,
 		emit:     emit,
 		holdback: hold,
+		maxBytes: maxBytes,
 	}
 }
 
@@ -1370,6 +1387,10 @@ func (w *redactingStreamWriter) Write(p []byte) (int, error) {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+
+	if w.capped {
+		return len(p), nil
+	}
 
 	w.rawBuf = append(w.rawBuf, p...)
 	// Decode immediately when valid UTF-8; for Windows legacy code pages (e.g. CP936),
@@ -1392,6 +1413,27 @@ func (w *redactingStreamWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+func (w *redactingStreamWriter) emitBoundedLocked(chunk string) {
+	if chunk == "" || w.capped {
+		return
+	}
+	if w.maxBytes > 0 {
+		rem := w.maxBytes - w.emitted
+		if rem <= 0 {
+			w.capped = true
+			return
+		}
+		if len(chunk) > rem {
+			chunk = string(truncateUTF8Bytes([]byte(chunk), rem))
+			w.capped = true
+		}
+	}
+	if chunk != "" {
+		w.emitted += len(chunk)
+		w.emit(w.stream, chunk)
+	}
+}
+
 func (w *redactingStreamWriter) pushDecodedLocked(decoded string) {
 	w.textBuf += decoded
 	if w.secrets != nil {
@@ -1399,7 +1441,7 @@ func (w *redactingStreamWriter) pushDecodedLocked(decoded string) {
 	}
 	if w.holdback <= 0 {
 		if w.textBuf != "" {
-			w.emit(w.stream, w.textBuf)
+			w.emitBoundedLocked(w.textBuf)
 			w.textBuf = ""
 		}
 		return
@@ -1411,19 +1453,24 @@ func (w *redactingStreamWriter) pushDecodedLocked(decoded string) {
 			cut--
 		}
 		if cut > 0 {
-			w.emit(w.stream, w.textBuf[:cut])
+			w.emitBoundedLocked(w.textBuf[:cut])
 			w.textBuf = w.textBuf[cut:]
 		}
 	}
 }
 
-func (w *redactingStreamWriter) Flush() {
+func (w *redactingStreamWriter) Flush(truncated bool) {
 	if w.emit == nil {
 		return
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
+	if w.capped {
+		w.rawBuf = nil
+		w.textBuf = ""
+		return
+	}
 	if len(w.rawBuf) > 0 {
 		w.textBuf += decodeProcessOutput(w.rawBuf)
 		w.rawBuf = w.rawBuf[:0]
@@ -1431,8 +1478,11 @@ func (w *redactingStreamWriter) Flush() {
 	if w.textBuf != "" {
 		if w.secrets != nil {
 			w.textBuf = w.secrets.Redact(w.textBuf)
+			if truncated {
+				w.textBuf = w.secrets.RedactTrailingPrefix(w.textBuf)
+			}
 		}
-		w.emit(w.stream, w.textBuf)
+		w.emitBoundedLocked(w.textBuf)
 		w.textBuf = ""
 	}
 }

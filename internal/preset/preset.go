@@ -97,6 +97,13 @@ type ApplyOptions struct {
 	// lines (level: "log"|"info"|"debug"|"warn"|"error") in streaming script runners.
 	OnConsoleOutput func(level, message string)
 
+	// WindowState optionally supplies an externally managed per-window cwd/env
+	// state (e.g. preserved across VM generations in a host pool). When nil, each
+	// CodingPreset.Apply allocates a fresh isolated WindowState; callers sharing
+	// one registry across multiple sessions may also attach per-session state via
+	// WithWindowState(ctx, ws).
+	WindowState *WindowState
+
 	onClose func(func() error)
 }
 

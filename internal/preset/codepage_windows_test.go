@@ -21,4 +21,11 @@ func TestWindowsCodePageGBKDecoding(t *testing.T) {
 	if got := decodeProcessOutput(utf8Bytes); got != string(utf8Bytes) {
 		t.Fatalf("decodeProcessOutput(utf8) = %q, want %q", got, string(utf8Bytes))
 	}
+
+	// Embedded NUL byte in CP936 sequence must NOT truncate subsequent text.
+	gbkWithNul := []byte{0xD6, 0xD0, 0x00, 0xCE, 0xC4} // "中\x00文"
+	decodedNul, ok := decodeWindowsCodePage(gbkWithNul, 936, mbErrInvalidChars)
+	if !ok || decodedNul != "中\x00文" {
+		t.Fatalf("decodeWindowsCodePage with NUL = %q (ok=%v), want %q", decodedNul, ok, "中\x00文")
+	}
 }

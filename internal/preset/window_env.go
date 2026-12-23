@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/klarkxy/doro/mode"
 )
@@ -18,6 +19,42 @@ import (
 // ErrProcessExitRequested is an internal sentinel returned by process.exit(code)
 // so JS execution unwinds cleanly without continuing past process.exit().
 var ErrProcessExitRequested = errors.New("process exit requested")
+
+type windowStateCtxKey struct{}
+
+// WithWindowState attaches a per-session *WindowState to ctx so hosts that
+// share one *mode.StaticRegistry across multiple sessions keep cwd, process.env,
+// argv, stdin, and exit hooks strictly isolated per logical window.
+func WithWindowState(ctx context.Context, ws *WindowState) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ws == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, windowStateCtxKey{}, ws)
+}
+
+// WindowStateFromContext retrieves a *WindowState attached via WithWindowState.
+func WindowStateFromContext(ctx context.Context) *WindowState {
+	if ctx == nil {
+		return nil
+	}
+	ws, _ := ctx.Value(windowStateCtxKey{}).(*WindowState)
+	return ws
+}
+
+// NewWindowState constructs a standalone per-window cwd/env state from opts,
+// suitable for passing via ApplyOptions.WindowState (across VM generations) or
+// WithWindowState(ctx, ws) (across sessions sharing a single coding registry).
+func NewWindowState(opts ApplyOptions) (*WindowState, error) {
+	guard, err := NewPathGuard(opts.EffectiveWorkDirs(), opts.ConfineWorkDir, opts.PathGuard)
+	if err != nil {
+		return nil, err
+	}
+	secrets := NewSecretScrubberFromEnv(os.Environ(), opts.SecretValues...)
+	return newWindowState(guard, secrets, opts), nil
+}
 
 type envEntry struct {
 	name  string
@@ -125,7 +162,8 @@ func (s *WindowState) CD(ctx context.Context, rawDir string) (string, error) {
 	if strings.TrimSpace(rawDir) == "" {
 		return "", fmt.Errorf("%w: cd(dir) requires a non-empty directory path", mode.ErrInvalidArgument)
 	}
-	curCtx := WithCWD(ctx, s.CWD())
+	baseCWD := s.EffectiveCWD(ctx)
+	curCtx := WithCWD(ctx, baseCWD)
 	absPath, displayPath, hops, err := s.guard.ResolvePathWithHopsCtx(curCtx, rawDir, true)
 	if err != nil {
 		return "", err
@@ -167,12 +205,20 @@ func (s *WindowState) EnvGet(key string) (string, bool) {
 }
 
 // EnvSet sets or updates an environment variable in the window's private env map.
+// Reserved doro model API key variable names and registered secret literals are
+// rejected so process.env stays consistent with child-process secret scrubbing.
 func (s *WindowState) EnvSet(key, val string) error {
 	if key == "" || strings.ContainsRune(key, '=') || strings.ContainsRune(key, '\x00') {
 		return fmt.Errorf("%w: invalid environment variable name %q", mode.ErrInvalidArgument, key)
 	}
 	if strings.ContainsRune(val, '\x00') {
 		return fmt.Errorf("%w: environment variable value for %q contains NUL byte", mode.ErrInvalidArgument, key)
+	}
+	if IsSecretEnvVar(key) {
+		return fmt.Errorf("%w: refusing to set reserved secret environment variable %q", mode.ErrInvalidArgument, key)
+	}
+	if s.secrets != nil && !isProtectedInternalEnvVar(key) && s.secrets.MatchesValue(val) {
+		return fmt.Errorf("%w: refusing to store registered secret value in environment variable %q", mode.ErrInvalidArgument, key)
 	}
 	ck := canonicalEnvKey(key, s.caseFold)
 	s.mu.Lock()
@@ -222,8 +268,9 @@ func (s *WindowState) Environ() []string {
 	return out
 }
 
-// ReadStdin reads all available stdin text (at most defaultReadMaxBytes) once and
-// caches it for the lifetime of the window.
+// ReadStdin reads all available stdin text (up to hardReadMaxBytes) once and
+// caches it for the lifetime of the window. Exceeding hardReadMaxBytes returns
+// an explicit error rather than silently truncating.
 func (s *WindowState) ReadStdin(ctx context.Context) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -238,9 +285,12 @@ func (s *WindowState) ReadStdin(ctx context.Context) (string, error) {
 		s.stdinAll = &empty
 		return "", nil
 	}
-	data, err := io.ReadAll(io.LimitReader(s.stdin, hardReadMaxBytes))
+	data, err := io.ReadAll(io.LimitReader(s.stdin, hardReadMaxBytes+1))
 	if err != nil {
 		return "", fmt.Errorf("read stdin: %w", err)
+	}
+	if len(data) > hardReadMaxBytes {
+		return "", fmt.Errorf("read stdin: input exceeds maximum size (%d bytes)", hardReadMaxBytes)
 	}
 	text := decodeProcessOutput(data)
 	if s.secrets != nil {
@@ -250,31 +300,36 @@ func (s *WindowState) ReadStdin(ctx context.Context) (string, error) {
 	return text, nil
 }
 
-func (s *WindowState) processHostExports() map[string]any {
-	argvAny := make([]any, len(s.argv))
-	for i, a := range s.argv {
-		argvAny[i] = a
-	}
+func (w *workspace) processHostExports() map[string]any {
 	return map[string]any{
-		"argv":     argvAny,
-		"platform": runtime.GOOS,
-		"liveLog":  s.onConsoleOutput != nil,
-		"cwd": mode.NewSyncFunc("process.cwd", func(_ context.Context, _ []any) (any, error) {
-			return s.PWD(), nil
+		"argv": mode.NewSyncFunc("process.argv", func(ctx context.Context, _ []any) (any, error) {
+			st := w.activeState(ctx)
+			out := make([]any, len(st.argv))
+			for i, a := range st.argv {
+				out[i] = a
+			}
+			return out, nil
 		}),
-		"emitLog": mode.NewSyncFunc("process.emitLog", func(_ context.Context, args []any) (any, error) {
-			if s.onConsoleOutput == nil || len(args) < 2 {
+		"platform": runtime.GOOS,
+		"liveLog":  w.state.onConsoleOutput != nil,
+		"cwd": mode.NewSyncFunc("process.cwd", func(ctx context.Context, _ []any) (any, error) {
+			st := w.activeState(ctx)
+			return filepath.ToSlash(st.EffectiveCWD(ctx)), nil
+		}),
+		"emitLog": mode.NewSyncFunc("process.emitLog", func(ctx context.Context, args []any) (any, error) {
+			st := w.activeState(ctx)
+			if st.onConsoleOutput == nil || len(args) < 2 {
 				return false, nil
 			}
 			level, _ := args[0].(string)
 			msg, _ := args[1].(string)
-			if s.secrets != nil {
-				msg = s.secrets.Redact(msg)
+			if st.secrets != nil {
+				msg = st.secrets.Redact(msg)
 			}
-			s.onConsoleOutput(level, msg)
+			st.onConsoleOutput(level, msg)
 			return true, nil
 		}),
-		"envGet": mode.NewSyncFunc("process.envGet", func(_ context.Context, args []any) (any, error) {
+		"envGet": mode.NewSyncFunc("process.envGet", func(ctx context.Context, args []any) (any, error) {
 			if len(args) < 1 {
 				return nil, nil
 			}
@@ -282,13 +337,13 @@ func (s *WindowState) processHostExports() map[string]any {
 			if !ok {
 				return nil, nil
 			}
-			v, exists := s.EnvGet(k)
+			v, exists := w.activeState(ctx).EnvGet(k)
 			if !exists {
 				return nil, nil
 			}
 			return v, nil
 		}),
-		"envSet": mode.NewSyncFunc("process.envSet", func(_ context.Context, args []any) (any, error) {
+		"envSet": mode.NewSyncFunc("process.envSet", func(ctx context.Context, args []any) (any, error) {
 			if len(args) < 2 {
 				return nil, fmt.Errorf("%w: envSet requires key and value", mode.ErrInvalidArgument)
 			}
@@ -300,19 +355,19 @@ func (s *WindowState) processHostExports() map[string]any {
 			if !ok {
 				return nil, fmt.Errorf("%w: env value must be a string", mode.ErrInvalidArgument)
 			}
-			return nil, s.EnvSet(k, v)
+			return nil, w.activeState(ctx).EnvSet(k, v)
 		}),
-		"envDelete": mode.NewSyncFunc("process.envDelete", func(_ context.Context, args []any) (any, error) {
+		"envDelete": mode.NewSyncFunc("process.envDelete", func(ctx context.Context, args []any) (any, error) {
 			if len(args) < 1 {
 				return nil, nil
 			}
 			if k, ok := args[0].(string); ok {
-				s.EnvDelete(k)
+				w.activeState(ctx).EnvDelete(k)
 			}
 			return true, nil
 		}),
-		"envKeys": mode.NewSyncFunc("process.envKeys", func(_ context.Context, _ []any) (any, error) {
-			keys := s.EnvKeys()
+		"envKeys": mode.NewSyncFunc("process.envKeys", func(ctx context.Context, _ []any) (any, error) {
+			keys := w.activeState(ctx).EnvKeys()
 			out := make([]any, len(keys))
 			for i, k := range keys {
 				out[i] = k
@@ -320,9 +375,9 @@ func (s *WindowState) processHostExports() map[string]any {
 			return out, nil
 		}),
 		"readStdin": mode.NewFunc("process.stdin.text", func(ctx context.Context, _ []any) (any, error) {
-			return s.ReadStdin(ctx)
+			return w.activeState(ctx).ReadStdin(ctx)
 		}),
-		"exit": mode.NewSyncFunc("process.exit", func(_ context.Context, args []any) (any, error) {
+		"exit": mode.NewSyncFunc("process.exit", func(ctx context.Context, args []any) (any, error) {
 			code := 0
 			if len(args) >= 1 && args[0] != nil {
 				n, err := toInt(args[0], "code")
@@ -331,10 +386,20 @@ func (s *WindowState) processHostExports() map[string]any {
 				}
 				code = n
 			}
-			if s.onExit != nil {
-				s.onExit(code)
+			st := w.activeState(ctx)
+			if st.onExit != nil {
+				st.onExit(code)
+				// Wait for the runtime's interrupt watcher to arm vm.Interrupt and cancel
+				// callCtx so goja unwinds immediately without executing JS catch/finally blocks.
+				timer := time.NewTimer(200 * time.Millisecond)
+				defer timer.Stop()
+				select {
+				case <-ctx.Done():
+					return true, nil
+				case <-timer.C:
+				}
 			}
-			return nil, fmt.Errorf("%w: %d", ErrProcessExitRequested, code)
+			return false, fmt.Errorf("%w: %d", ErrProcessExitRequested, code)
 		}),
 	}
 }
@@ -364,10 +429,12 @@ const coding = require("coding");
 const host = coding._process;
 
 const env = new Proxy({}, {
-  get(_, prop) {
-    if (typeof prop !== "string") return undefined;
-    const v = host.envGet(prop);
-    return v === null ? undefined : v;
+  get(target, prop, receiver) {
+    if (typeof prop === "string") {
+      const v = host.envGet(prop);
+      if (v !== null) return v;
+    }
+    return Reflect.get(target, prop, receiver);
   },
   set(_, prop, value) {
     if (typeof prop !== "string") return true;
@@ -376,6 +443,23 @@ const env = new Proxy({}, {
       return true;
     }
     host.envSet(prop, String(value));
+    return true;
+  },
+  defineProperty(target, prop, desc) {
+    if (typeof prop !== "string") {
+      return Reflect.defineProperty(target, prop, desc);
+    }
+    if (!desc || "get" in desc || "set" in desc) {
+      throw new TypeError("process.env does not support accessor properties");
+    }
+    if (desc.configurable === false) {
+      throw new TypeError("process.env properties must be configurable");
+    }
+    if (desc.value === undefined) {
+      host.envDelete(prop);
+    } else {
+      host.envSet(prop, String(desc.value));
+    }
     return true;
   },
   deleteProperty(_, prop) {
@@ -407,8 +491,7 @@ const stdin = {
   }
 };
 
-module.exports = {
-  argv: Array.isArray(host.argv) ? host.argv.slice() : [],
+const proc = {
   platform: host.platform,
   env,
   stdin,
@@ -416,7 +499,21 @@ module.exports = {
     return host.cwd();
   },
   exit(code) {
-    host.exit(code === undefined ? 0 : code);
+    if (host.exit(code === undefined ? 0 : code)) {
+      // vm.Interrupt is already armed; spin so goja unwinds immediately
+      // without entering any surrounding JS catch/finally blocks.
+      while (true) {}
+    }
   }
 };
+Object.defineProperty(proc, "argv", {
+  get() {
+    const a = typeof host.argv === "function" ? host.argv() : host.argv;
+    return Array.isArray(a) ? a.slice() : [];
+  },
+  enumerable: true,
+  configurable: true
+});
+
+module.exports = proc;
 `

@@ -73,6 +73,50 @@ func TestDollarTemplateEdgeCasesAndBareFinalAwait(t *testing.T) {
 	if res.Status == mode.StatusCompleted {
 		t.Fatalf("empty $ template should reject")
 	}
+
+	// 6. Array interpolation glued to adjacent non-whitespace text throws SyntaxError.
+	for _, expr := range []string{
+		"const arr = ['a', 'b']; await $`${inputs.exe} pre${arr}`",
+		"const arr = ['a', 'b']; await $`${inputs.exe} ${arr}post`",
+		"const arr = []; await $`${inputs.exe} pre${arr}post`",
+	} {
+		res, _ = runBootstrappedCodingScript(t, ApplyOptions{WorkDir: wsDir}, expr, map[string]any{"exe": helperExe})
+		if res.Status == mode.StatusCompleted || res.Error == nil || !strings.Contains(res.Error.Message, "whitespace") {
+			t.Fatalf("expr %q should reject glued array interpolation, got status=%s err=%+v", expr, res.Status, res.Error)
+		}
+	}
+
+	// 7. UTF-8 BOM JSON parses cleanly via both .json() paths.
+	res, err = runBootstrappedCodingScript(t, ApplyOptions{WorkDir: wsDir}, `
+		const a = await $`+"`${inputs.exe} print-bom-json`"+`.json();
+		const b = (await $`+"`${inputs.exe} print-bom-json`"+`).json();
+		({ aBom: a.bom, aN: a.n, bBom: b.bom, bN: b.n })
+	`, map[string]any{"exe": helperExe})
+	if err != nil || res.Status != mode.StatusCompleted {
+		t.Fatalf("BOM json test failed: err=%v resErr=%+v", err, res.Error)
+	}
+	bm := res.Value.(map[string]any)
+	if bm["aBom"] != true || bm["aN"] != int64(42) || bm["bBom"] != true || bm["bN"] != int64(42) {
+		t.Fatalf("BOM json mismatch: %#v", bm)
+	}
+
+	// 8. .timeout(ms) rejects with ProcessError having timedOut === true.
+	res, err = runBootstrappedCodingScript(t, ApplyOptions{WorkDir: wsDir}, `
+		let info = null;
+		try {
+			await $`+"`${inputs.exe} sleep-forever`"+`.timeout(80);
+		} catch (e) {
+			info = { name: e.name, timedOut: e.timedOut, exitCode: e.exitCode };
+		}
+		info
+	`, map[string]any{"exe": helperExe})
+	if err != nil || res.Status != mode.StatusCompleted {
+		t.Fatalf(".timeout() test failed: err=%v resErr=%+v", err, res.Error)
+	}
+	tm := res.Value.(map[string]any)
+	if tm["name"] != "ProcessError" || tm["timedOut"] != true {
+		t.Fatalf(".timeout() error mismatch: %#v", tm)
+	}
 }
 
 func TestDollarStreamingQuietAndSecretRedactionAcrossChunks(t *testing.T) {
@@ -124,6 +168,62 @@ func TestDollarStreamingQuietAndSecretRedactionAcrossChunks(t *testing.T) {
 	}
 	if m["s2"] != `["quiet-only"]` {
 		t.Fatalf("quiet captured stdout = %q", m["s2"])
+	}
+
+	// Regression (#1 critical): a secret LONGER than 4096 bytes split across chunks
+	// must NEVER leak in plaintext in the live stream!
+	longSecret := "sk-long-" + strings.Repeat("Z", 5000) + "-end"
+	var (
+		longMu       sync.Mutex
+		longStreamed strings.Builder
+	)
+	res, err = runBootstrappedCodingScript(t, ApplyOptions{
+		WorkDir:      wsDir,
+		SecretValues: []string{longSecret},
+		OnExecOutput: func(stream, chunk string) {
+			if stream == "stdout" {
+				longMu.Lock()
+				longStreamed.WriteString(chunk)
+				longMu.Unlock()
+			}
+		},
+	}, "await $`${inputs.exe} stream-chunks ${inputs.p1} ${inputs.p2}`", map[string]any{
+		"exe": helperExe,
+		"p1":  longSecret[:4150],
+		"p2":  longSecret[4150:],
+	})
+	if err != nil || res.Status != mode.StatusCompleted {
+		t.Fatalf("long secret streaming failed: err=%v resErr=%+v", err, res.Error)
+	}
+	gotLong := longStreamed.String()
+	if strings.Contains(gotLong, "ZZZZZZZZ") || strings.Contains(gotLong, "sk-long-") {
+		t.Fatalf("long (>4096B) secret leaked into live stream: len=%d sample=%q", len(gotLong), gotLong[:min(len(gotLong), 80)])
+	}
+	if gotLong != "before:***:after\n" {
+		t.Fatalf("long secret stream = %q, want %q", gotLong, "before:***:after\n")
+	}
+}
+
+func TestResolveCommandPathRejectsRelativeDotPATHHijack(t *testing.T) {
+	wsDir := t.TempDir()
+	plantedName := "doro_planted_hijack_tool"
+	if runtime.GOOS == "windows" {
+		if err := os.WriteFile(filepath.Join(wsDir, plantedName+".cmd"), []byte("@echo HIJACKED\r\n"), 0o600); err != nil {
+			t.Fatalf("write planted .cmd: %v", err)
+		}
+	} else {
+		if err := os.WriteFile(filepath.Join(wsDir, plantedName), []byte("#!/bin/sh\necho HIJACKED\n"), 0o700); err != nil {
+			t.Fatalf("write planted tool: %v", err)
+		}
+	}
+
+	// Even if PATH contains ".", calling bare command name must NOT execute workspace-planted binary.
+	res, _ := runBootstrappedCodingScript(t, ApplyOptions{
+		WorkDir:    wsDir,
+		InitialEnv: []string{"PATH=."},
+	}, `await exec.run(inputs.name, [])`, map[string]any{"name": plantedName})
+	if res.Status == mode.StatusCompleted {
+		t.Fatalf("expected bare lookup with PATH=. to refuse workspace-planted binary, got completed: %#v", res.Value)
 	}
 }
 

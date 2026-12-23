@@ -698,7 +698,7 @@ func (a *App) runScript(args []string) int {
 	debugRec := a.openDebugRecorder(ModeRun, common, eff.WorkDir)
 	defer debugRec.Close()
 
-	hasCoding := hasCodingModule(buildRes.Modules)
+	hasCoding := hasCodingPreset(eff.Presets)
 	return a.defaultRunScript(ctx, runScriptOptions{
 		ScriptPath:      scriptPath,
 		InputsRaw:       *inputsRaw,

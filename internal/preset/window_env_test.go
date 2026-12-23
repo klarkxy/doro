@@ -291,4 +291,150 @@ func TestGlobPatternsGuardrailsAndBraceExpansion(t *testing.T) {
 	if !reflect.DeepEqual(m["allJs"], []any{"c.js"}) {
 		t.Errorf("allJs = %#v (node_modules should be skipped)", m["allJs"])
 	}
+
+	// Regression tests for glob edge cases:
+	// 1. Unicode rune-aware '?' (Chinese char matches single '?')
+	// 2. Per-segment hidden matching (.github/**/*.yml skips .github/.secret.yml)
+	// 3. Static sensitive/skipped prefixes (.env, .git/*) return empty instead of throwing or leaking
+	// 4. expandBraces quota (64) returns only fully-expanded patterns (zero remaining '{')
+	for _, rel := range []string{"中.txt", ".github/.secret.yml"} {
+		full := filepath.Join(wsDir, filepath.FromSlash(rel))
+		if err := os.WriteFile(full, []byte("u"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+	res2, err := runBootstrappedCodingScript(t, ApplyOptions{WorkDir: wsDir}, `({
+		unicodeQ: await glob("?.txt"),
+		githubOnlyNonHiddenLeaf: await glob(".github/**/*.yml"),
+		staticSensitive: await glob(".env"),
+		staticGit: await glob(".git/*")
+	})`, nil)
+	if err != nil || res2.Status != mode.StatusCompleted {
+		t.Fatalf("glob regression test failed: err=%v resErr=%+v", err, res2.Error)
+	}
+	m2 := res2.Value.(map[string]any)
+	if !reflect.DeepEqual(m2["unicodeQ"], []any{"中.txt"}) {
+		t.Errorf("unicodeQ = %#v, want [中.txt]", m2["unicodeQ"])
+	}
+	if !reflect.DeepEqual(m2["githubOnlyNonHiddenLeaf"], []any{".github/workflows/ci.yml"}) {
+		t.Errorf("githubOnlyNonHiddenLeaf = %#v (should skip .github/.secret.yml)", m2["githubOnlyNonHiddenLeaf"])
+	}
+	if !reflect.DeepEqual(m2["staticSensitive"], []any{}) {
+		t.Errorf("staticSensitive = %#v, want []", m2["staticSensitive"])
+	}
+	if !reflect.DeepEqual(m2["staticGit"], []any{}) {
+		t.Errorf("staticGit = %#v, want []", m2["staticGit"])
+	}
+
+	expanded := expandBraces("{a,b,c,d}{1,2,3,4}{x,y,z,w,v}")
+	if len(expanded) != 64 {
+		t.Fatalf("expandBraces len = %d, want 64", len(expanded))
+	}
+	for _, p := range expanded {
+		if strings.ContainsAny(p, "{}") {
+			t.Fatalf("expandBraces returned unexpanded pattern %q", p)
+		}
+	}
+}
+
+func TestSharedRegistryWithPerSessionWindowStateAndProxySemantics(t *testing.T) {
+	wsDir := t.TempDir()
+	dir1 := filepath.Join(wsDir, "s1")
+	dir2 := filepath.Join(wsDir, "s2")
+	for _, d := range []string{dir1, dir2} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(dir1, "tag.txt"), []byte("S1"), 0o600)
+	_ = os.WriteFile(filepath.Join(dir2, "tag.txt"), []byte("S2"), 0o600)
+
+	// Build ONE shared coding registry and share it across two independent sessions using WithWindowState.
+	reg := NewRegistry()
+	_ = reg.Register(NewCodingPreset())
+	sharedBuild, err := reg.Build(context.Background(), []string{CodingPresetName}, ApplyOptions{
+		WorkDir:      wsDir,
+		TrustMode:    true,
+		SecretValues: []string{"sk-registered-secret-123456"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("shared Build: %v", err)
+	}
+	defer sharedBuild.Close()
+
+	state1, err := NewWindowState(ApplyOptions{WorkDir: wsDir, SecretValues: []string{"sk-registered-secret-123456"}})
+	if err != nil {
+		t.Fatalf("NewWindowState 1: %v", err)
+	}
+	state2, err := NewWindowState(ApplyOptions{WorkDir: wsDir, SecretValues: []string{"sk-registered-secret-123456"}})
+	if err != nil {
+		t.Fatalf("NewWindowState 2: %v", err)
+	}
+
+	sess1, err := mode.New(mode.Options{Modules: sharedBuild.Registry})
+	if err != nil {
+		t.Fatalf("mode.New 1: %v", err)
+	}
+	defer sess1.Close()
+	sess2, err := mode.New(mode.Options{Modules: sharedBuild.Registry})
+	if err != nil {
+		t.Fatalf("mode.New 2: %v", err)
+	}
+	defer sess2.Close()
+
+	ctx1 := WithWindowState(context.Background(), state1)
+	ctx2 := WithWindowState(context.Background(), state2)
+	if err := BootstrapCodingSession(ctx1, sess1); err != nil {
+		t.Fatalf("bootstrap 1: %v", err)
+	}
+	if err := BootstrapCodingSession(ctx2, sess2); err != nil {
+		t.Fatalf("bootstrap 2: %v", err)
+	}
+
+	if _, err := sess1.Submit(ctx1, mode.Request{Code: `cd("s1"); process.env.SESS = "ONE";`}); err != nil {
+		t.Fatalf("sess1 mutate: %v", err)
+	}
+	if _, err := sess2.Submit(ctx2, mode.Request{Code: `cd("s2"); process.env.SESS = "TWO";`}); err != nil {
+		t.Fatalf("sess2 mutate: %v", err)
+	}
+
+	r1, err := sess1.Submit(ctx1, mode.Request{Code: `({ tag: (await fs.read("tag.txt")).content, env: process.env.SESS, str: String(process.env), hasOwn: process.env.hasOwnProperty("SESS") })`})
+	if err != nil || r1.Status != mode.StatusCompleted {
+		t.Fatalf("sess1 read: err=%v resErr=%+v", err, r1.Error)
+	}
+	r2, err := sess2.Submit(ctx2, mode.Request{Code: `
+		Object.defineProperty(process.env, "DEFINED_KEY", { value: "defined-val", enumerable: true, configurable: true, writable: true });
+		let secretErr = "";
+		try { process.env.DORO_API_KEY = "sk-nope-12345678"; } catch (e) { secretErr = String(e.message || e); }
+		let secretValErr = "";
+		try { process.env.ANY_VAR = "sk-registered-secret-123456"; } catch (e) { secretValErr = String(e.message || e); }
+		({ tag: (await fs.read("tag.txt")).content, env: process.env.SESS, defined: process.env.DEFINED_KEY, secretErr, secretValErr })
+	`})
+	if err != nil || r2.Status != mode.StatusCompleted {
+		t.Fatalf("sess2 read: err=%v resErr=%+v", err, r2.Error)
+	}
+
+	m1 := r1.Value.(map[string]any)
+	if m1["tag"] != "S1" || m1["env"] != "ONE" || m1["str"] != "[object Object]" || m1["hasOwn"] != true {
+		t.Fatalf("sess1 shared-registry isolation/proxy mismatch: %#v", m1)
+	}
+	m2 := r2.Value.(map[string]any)
+	if m2["tag"] != "S2" || m2["env"] != "TWO" || m2["defined"] != "defined-val" ||
+		!strings.Contains(m2["secretErr"].(string), "reserved secret") ||
+		!strings.Contains(m2["secretValErr"].(string), "registered secret") {
+		t.Fatalf("sess2 shared-registry/defineProperty/secret mismatch: %#v", m2)
+	}
+
+	// Reusing state1 across a fresh VM generation via ApplyOptions.WindowState preserves cd() and process.env!
+	gen2Res, err := runBootstrappedCodingScript(t, ApplyOptions{
+		WorkDir:     wsDir,
+		WindowState: state1,
+	}, `({ tag: (await fs.read("tag.txt")).content, env: process.env.SESS })`, nil)
+	if err != nil || gen2Res.Status != mode.StatusCompleted {
+		t.Fatalf("gen2 WindowState reuse failed: err=%v resErr=%+v", err, gen2Res.Error)
+	}
+	mg2 := gen2Res.Value.(map[string]any)
+	if mg2["tag"] != "S1" || mg2["env"] != "ONE" {
+		t.Fatalf("gen2 did not preserve WindowState: %#v", mg2)
+	}
 }

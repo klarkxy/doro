@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/klarkxy/doro/internal/debuglog"
@@ -59,8 +58,8 @@ type runScriptOptions struct {
 type runControl struct {
 	mu       sync.Mutex
 	cancelFn context.CancelFunc
-	exited   atomic.Bool
-	exitCode atomic.Int64
+	exited   bool
+	exitCode int
 	outMu    sync.Mutex
 }
 
@@ -70,7 +69,7 @@ func (c *runControl) setCancel(fn context.CancelFunc) {
 	}
 	c.mu.Lock()
 	c.cancelFn = fn
-	alreadyExited := c.exited.Load()
+	alreadyExited := c.exited
 	c.mu.Unlock()
 	if alreadyExited && fn != nil {
 		fn()
@@ -81,10 +80,11 @@ func (c *runControl) onExit(code int) {
 	if c == nil {
 		return
 	}
-	if c.exited.CompareAndSwap(false, true) {
-		c.exitCode.Store(int64(code))
-	}
 	c.mu.Lock()
+	if !c.exited {
+		c.exitCode = code
+		c.exited = true
+	}
 	fn := c.cancelFn
 	c.mu.Unlock()
 	if fn != nil {
@@ -93,10 +93,14 @@ func (c *runControl) onExit(code int) {
 }
 
 func (c *runControl) hasExited() (int, bool) {
-	if c == nil || !c.exited.Load() {
+	if c == nil {
 		return 0, false
 	}
-	return int(c.exitCode.Load()), true
+	c.mu.Lock()
+	exited := c.exited
+	code := c.exitCode
+	c.mu.Unlock()
+	return code, exited
 }
 
 func (c *runControl) writeLocked(w io.Writer, s string) {
@@ -151,17 +155,48 @@ func (a *App) defaultRunScript(ctx context.Context, opts runScriptOptions) int {
 
 	code := stripShebang(string(src))
 
+	emitFailure := func(res mode.Result, runErr error) int {
+		res.SessionClosed = true
+		if res.Status == "" {
+			if ctx.Err() != nil {
+				res.Status = mode.StatusCanceled
+			} else {
+				res.Status = mode.StatusRuntimeError
+			}
+		}
+		if res.Error == nil && runErr != nil {
+			res.Error = &mode.Error{
+				Status:        res.Status,
+				Message:       runErr.Error(),
+				SessionClosed: true,
+			}
+		}
+		if debuglog.Enabled && opts.DebugRecorder != nil {
+			ev := executionFromModeResult(code, inputs, time.Since(start), res, runErr, false)
+			ev.SessionClosed = true
+			opts.DebugRecorder.Record(ev)
+		}
+		if opts.JSON {
+			enc := json.NewEncoder(a.stdout())
+			if encErr := enc.Encode(res); encErr != nil {
+				fmt.Fprintf(a.stderr(), "run: encode JSON result: %v\n", encErr)
+				return ExitRuntimeError
+			}
+		} else {
+			writeHumanTurnOutputWithOptions(a.stdout(), a.stderr(), "run", res, runErr, false, false)
+		}
+		return exitCodeForResult(res, runErr)
+	}
+
 	sess, err := mode.New(opts.ModeOptions)
 	if err != nil {
-		fmt.Fprintf(a.stderr(), "run: start session: %v\n", err)
-		return ExitRuntimeError
+		return emitFailure(mode.Result{}, fmt.Errorf("start session: %w", err))
 	}
 	defer sess.Close()
 
 	if opts.HasCodingPreset {
-		if err := preset.BootstrapCodingSession(ctx, sess); err != nil {
-			fmt.Fprintf(a.stderr(), "run: bootstrap coding globals: %v\n", err)
-			return ExitRuntimeError
+		if bootRes, err := sess.Submit(ctx, mode.Request{Code: preset.CodingGlobalsBootstrapJS}); err != nil {
+			return emitFailure(bootRes, fmt.Errorf("bootstrap coding globals: %w", err))
 		}
 	}
 
@@ -218,10 +253,11 @@ waitLoop:
 
 	if exitCode, exited := opts.Control.hasExited(); exited {
 		if opts.JSON {
-			if res.Status == mode.StatusCanceled || res.Status == mode.StatusInterrupted || (res.Error != nil && strings.Contains(res.Error.Message, preset.ErrProcessExitRequested.Error())) {
-				res.Status = mode.StatusCompleted
-				res.Error = nil
-			}
+			// Produce a self-consistent JSON receipt reflecting an explicit script exit.
+			res.Status = mode.StatusCompleted
+			res.StatePartial = false
+			res.Error = nil
+			res.SessionClosed = true
 			enc := json.NewEncoder(a.stdout())
 			if err := enc.Encode(res); err != nil {
 				fmt.Fprintf(a.stderr(), "run: encode JSON result: %v\n", err)
@@ -247,8 +283,8 @@ waitLoop:
 	return exitCodeForResult(res, runErr)
 }
 
-func hasCodingModule(mods []string) bool {
-	return slices.Contains(mods, "coding")
+func hasCodingPreset(presets []string) bool {
+	return slices.Contains(presets, preset.CodingPresetName)
 }
 
 // parseRunInputs parses --inputs as either an inline JSON object or @<file>.

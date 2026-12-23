@@ -136,6 +136,22 @@ func (s *SecretScrubber) MaxSecretLen() int {
 	return n
 }
 
+// MatchesValue reports whether val (after trimming whitespace) equals any
+// registered secret value.
+func (s *SecretScrubber) MatchesValue(val string) bool {
+	if s == nil {
+		return false
+	}
+	v := strings.TrimSpace(val)
+	if len(v) < MinRedactSecretLen {
+		return false
+	}
+	s.mu.RLock()
+	_, ok := s.values[v]
+	s.mu.RUnlock()
+	return ok
+}
+
 func (s *SecretScrubber) addValueLocked(raw string) bool {
 	v := strings.TrimSpace(raw)
 	if len(v) < MinRedactSecretLen {

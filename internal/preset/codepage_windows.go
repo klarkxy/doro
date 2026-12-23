@@ -3,6 +3,7 @@
 package preset
 
 import (
+	"unicode/utf16"
 	"unicode/utf8"
 	"unsafe"
 
@@ -92,5 +93,7 @@ func decodeWindowsCodePage(raw []byte, codePage uint32, flags uint32) (string, b
 	if written == 0 {
 		return "", false
 	}
-	return windows.UTF16ToString(buf[:written]), true
+	// Decode the exact UTF-16 slice length rather than NUL-terminated UTF16ToString
+	// so embedded NUL bytes never silently truncate subsequent output.
+	return string(utf16.Decode(buf[:written])), true
 }

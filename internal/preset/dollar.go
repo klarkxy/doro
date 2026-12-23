@@ -125,6 +125,13 @@ function splitLinesCRLF(str) {
   return parts;
 }
 
+function parseJSONStripBOM(str) {
+  const s = typeof str === "string" && str.length > 0 && str.charCodeAt(0) === 0xFEFF
+    ? str.slice(1)
+    : str;
+  return JSON.parse(s);
+}
+
 function decorateOutput(res) {
   const out = {
     stdout: res.stdout,
@@ -141,7 +148,7 @@ function decorateOutput(res) {
       enumerable: false
     },
     json: {
-      value() { return JSON.parse(out.stdout); },
+      value() { return parseJSONStripBOM(out.stdout); },
       enumerable: false
     },
     lines: {
@@ -227,7 +234,10 @@ function parseTemplate(strings, values) {
         if (quote !== "") {
           throw new SyntaxError("$ array interpolation cannot be used inside quotes");
         }
-        flush();
+        const nextSeg = i + 1 < rawList.length ? String(rawList[i + 1]) : "";
+        if (hasCur || (nextSeg.length > 0 && !isSpace(nextSeg[0]))) {
+          throw new SyntaxError("$ array interpolation must be separated from adjacent text by whitespace");
+        }
         for (let k = 0; k < val.length; k++) {
           const item = val[k];
           if (item === null || item === undefined) {
@@ -255,6 +265,8 @@ function parseTemplate(strings, values) {
 function runCommand(cmd, args, baseOpts) {
   let allowNonZero = false;
   let quiet = false;
+  let timeoutMs = null;
+  let stdinStr = null;
   let started = null;
 
   function ensureStarted() {
@@ -262,6 +274,12 @@ function runCommand(cmd, args, baseOpts) {
     const opts = Object.assign({}, baseOpts || {});
     if (quiet) {
       opts.quiet = true;
+    }
+    if (timeoutMs !== null) {
+      opts.timeoutMs = timeoutMs;
+    }
+    if (stdinStr !== null) {
+      opts.stdin = stdinStr;
     }
     started = Promise.resolve(execMod.run(cmd, args, opts)).then(function (res) {
       if (!allowNonZero && (res.exitCode !== 0 || res.timedOut)) {
@@ -281,6 +299,14 @@ function runCommand(cmd, args, baseOpts) {
       quiet = flag === undefined ? true : !!flag;
       return wrapper;
     },
+    timeout(ms) {
+      timeoutMs = ms;
+      return wrapper;
+    },
+    stdin(text) {
+      stdinStr = String(text);
+      return wrapper;
+    },
     then(onFulfilled, onRejected) {
       return ensureStarted().then(onFulfilled, onRejected);
     },
@@ -294,7 +320,7 @@ function runCommand(cmd, args, baseOpts) {
       return ensureStarted().then(function (r) { return r.stdout; });
     },
     json() {
-      return ensureStarted().then(function (r) { return JSON.parse(r.stdout); });
+      return ensureStarted().then(function (r) { return parseJSONStripBOM(r.stdout); });
     },
     lines() {
       return ensureStarted().then(function (r) { return splitLinesCRLF(r.stdout); });

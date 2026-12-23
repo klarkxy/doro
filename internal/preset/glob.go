@@ -59,7 +59,7 @@ func (w *workspace) fsGlob(ctx context.Context, args []any) (any, error) {
 	}
 
 	curCtx := w.withActiveCWD(ctx)
-	activeCWD := w.state.EffectiveCWD(ctx)
+	activeCWD := w.activeState(ctx).EffectiveCWD(ctx)
 	if strings.TrimSpace(baseDirRaw) != "" {
 		resolvedBase, displayBase, hops, err := w.guard.ResolvePathWithHopsCtx(curCtx, baseDirRaw, true)
 		if err != nil {
@@ -133,6 +133,9 @@ func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat str
 	var err error
 
 	if basePrefix != "" {
+		if pathHasSkippedDir(basePrefix) {
+			return nil, nil
+		}
 		var disp string
 		var hops []string
 		walkRoot, disp, hops, err = w.guard.ResolvePathWithHopsCtx(ctx, basePrefix, true)
@@ -140,7 +143,15 @@ func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat str
 			return nil, err
 		}
 		if err := w.guard.CheckOperationWithHops(PathOpList, basePrefix, walkRoot, disp, hops); err != nil {
+			// Skip sensitive-path guardrail matches silently (consistent with traversal filtering);
+			// confinement escapes already returned an error from ResolvePathWithHopsCtx above.
+			if errors.Is(err, ErrPathGuardDenied) {
+				return nil, nil
+			}
 			return nil, err
+		}
+		if pathHasSkippedDir(walkRoot) {
+			return nil, nil
 		}
 		patSegs = splitSlashSegments(patRemainder)
 	} else {
@@ -154,7 +165,7 @@ func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat str
 		if statErr != nil {
 			return nil, nil
 		}
-		if w.guard.IsSensitiveForTraversal(walkRoot) {
+		if pathHasSkippedDir(walkRoot) || w.guard.IsSensitiveForTraversal(walkRoot) {
 			return nil, nil
 		}
 		_ = info
@@ -164,15 +175,6 @@ func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat str
 	info, statErr := os.Stat(walkRoot)
 	if statErr != nil || !info.IsDir() {
 		return nil, nil
-	}
-
-	// If pattern explicitly mentions a dot-segment (e.g. ".github/**"), allow hidden entries.
-	patternTargetsHidden := includeHidden
-	for _, seg := range patSegs {
-		if strings.HasPrefix(seg, ".") && seg != "." && seg != ".." {
-			patternTargetsHidden = true
-			break
-		}
 	}
 
 	fold := runtime.GOOS == "windows" || runtime.GOOS == "darwin" || isWindowsStylePath(slashed)
@@ -196,12 +198,6 @@ func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat str
 		name := d.Name()
 		if d.IsDir() && (strings.EqualFold(name, ".git") || strings.EqualFold(name, "node_modules")) {
 			return filepath.SkipDir
-		}
-		if !patternTargetsHidden && strings.HasPrefix(name, ".") {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
 		}
 		if !w.guard.EntryAllowed(path, d) {
 			if d.IsDir() {
@@ -227,7 +223,15 @@ func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat str
 		}
 		relSegs := splitSlashSegments(filepath.ToSlash(rel))
 
-		if matchGlobSegments(patSegs, relSegs, fold) {
+		// Prune hidden directories unless includeHidden is true or the pattern can
+		// explicitly match a dot-prefixed segment at this depth.
+		if d.IsDir() && !includeHidden && strings.HasPrefix(name, ".") {
+			if !globPatternCanMatchHiddenDir(patSegs, relSegs, fold) {
+				return filepath.SkipDir
+			}
+		}
+
+		if matchGlobSegmentsWithHidden(patSegs, relSegs, includeHidden, fold) {
 			matches = append(matches, w.guard.displayPath(path, activeCWD))
 			if len(matches) >= limit {
 				return stopWalk
@@ -294,60 +298,168 @@ func splitGlobStaticPrefix(slashed string) (prefix, remainder string) {
 	return strings.Join(staticParts, "/"), remainder
 }
 
-// expandBraces performs simple single-level/nested `{a,b}` brace expansion
-// (capped at 64 expansions to prevent combinatorial blowup).
+// expandBraces performs single-level and nested `{a,b}` brace expansion,
+// capping the final count at 64 fully-expanded patterns so partially-expanded
+// patterns are never returned when hitting the quota.
 func expandBraces(pattern string) []string {
 	const maxExpansions = 64
-	out := []string{pattern}
-	for {
-		expanded := false
-		var next []string
-		for _, p := range out {
-			openIdx := strings.IndexByte(p, '{')
-			if openIdx < 0 {
-				next = append(next, p)
-				continue
-			}
-			// Find matching '}' accounting for nested braces.
-			depth := 0
-			closeIdx := -1
-			for i := openIdx; i < len(p); i++ {
-				if p[i] == '{' {
-					depth++
-				} else if p[i] == '}' {
-					depth--
-					if depth == 0 {
-						closeIdx = i
-						break
-					}
-				}
-			}
-			if closeIdx < 0 {
-				next = append(next, p)
-				continue
-			}
-			body := p[openIdx+1 : closeIdx]
-			alts := splitTopLevelCommas(body)
-			if len(alts) <= 1 {
-				next = append(next, p)
-				continue
-			}
-			expanded = true
-			prefix := p[:openIdx]
-			suffix := p[closeIdx+1:]
-			for _, alt := range alts {
-				if len(next) >= maxExpansions {
+	queue := []string{pattern}
+	var done []string
+
+	for len(queue) > 0 && len(done) < maxExpansions {
+		p := queue[0]
+		queue = queue[1:]
+
+		openIdx, closeIdx, alts, ok := findFirstExpandableBrace(p)
+		if !ok {
+			done = append(done, p)
+			continue
+		}
+		prefix := p[:openIdx]
+		suffix := p[closeIdx+1:]
+		expanded := make([]string, 0, len(alts))
+		for _, alt := range alts {
+			expanded = append(expanded, prefix+alt+suffix)
+		}
+		// Depth-first prepend so fully-expanded outputs emerge deterministically
+		// in left-to-right order without filling the quota with unexpanded strings.
+		queue = append(expanded, queue...)
+	}
+	return done
+}
+
+func findFirstExpandableBrace(p string) (openIdx, closeIdx int, alts []string, ok bool) {
+	for start := 0; start < len(p); start++ {
+		if p[start] != '{' {
+			continue
+		}
+		depth := 0
+		end := -1
+		for i := start; i < len(p); i++ {
+			if p[i] == '{' {
+				depth++
+			} else if p[i] == '}' {
+				depth--
+				if depth == 0 {
+					end = i
 					break
 				}
-				next = append(next, prefix+alt+suffix)
 			}
 		}
-		out = next
-		if !expanded || len(out) >= maxExpansions {
-			break
+		if end < 0 {
+			return 0, 0, nil, false
+		}
+		parts := splitTopLevelCommas(p[start+1 : end])
+		if len(parts) > 1 {
+			return start, end, parts, true
 		}
 	}
-	return out
+	return 0, 0, nil, false
+}
+
+func pathHasSkippedDir(p string) bool {
+	slashed := strings.ReplaceAll(p, `\`, `/`)
+	for _, seg := range strings.Split(slashed, "/") {
+		if strings.EqualFold(seg, ".git") || strings.EqualFold(seg, "node_modules") {
+			return true
+		}
+	}
+	return false
+}
+
+// globPatternCanMatchHiddenDir checks whether a hidden directory at relSegs
+// could match a prefix of patSegs (only when an explicit dot-prefixed pattern
+// segment corresponds to the dot-prefixed directory).
+func globPatternCanMatchHiddenDir(patSegs, relSegs []string, fold bool) bool {
+	return matchGlobPrefixHidden(patSegs, relSegs, fold)
+}
+
+func matchGlobPrefixHidden(pat, rel []string, fold bool) bool {
+	if len(rel) == 0 {
+		return true
+	}
+	if len(pat) == 0 {
+		return false
+	}
+	if pat[0] == "**" {
+		// "**" skips 0 segments or consumes a non-hidden segment only.
+		if matchGlobPrefixHidden(pat[1:], rel, fold) {
+			return true
+		}
+		if !strings.HasPrefix(rel[0], ".") {
+			return matchGlobPrefixHidden(pat, rel[1:], fold)
+		}
+		return false
+	}
+	if strings.HasPrefix(rel[0], ".") && !strings.HasPrefix(pat[0], ".") {
+		return false
+	}
+	if !wildcardMatchRunes(pat[0], rel[0], fold) {
+		return false
+	}
+	return matchGlobPrefixHidden(pat[1:], rel[1:], fold)
+}
+
+// matchGlobSegmentsWithHidden matches full path segments against patSegs,
+// enforcing per-segment hidden dot-file rules and rune-aware `*`/`?` matching.
+func matchGlobSegmentsWithHidden(pat, path []string, includeHidden, fold bool) bool {
+	if len(pat) == 0 {
+		return len(path) == 0
+	}
+	if pat[0] == "**" {
+		if matchGlobSegmentsWithHidden(pat[1:], path, includeHidden, fold) {
+			return true
+		}
+		if len(path) > 0 && (includeHidden || !strings.HasPrefix(path[0], ".")) {
+			return matchGlobSegmentsWithHidden(pat, path[1:], includeHidden, fold)
+		}
+		return false
+	}
+	if len(path) == 0 {
+		return false
+	}
+	if !includeHidden && strings.HasPrefix(path[0], ".") && !strings.HasPrefix(pat[0], ".") {
+		return false
+	}
+	if !wildcardMatchRunes(pat[0], path[0], fold) {
+		return false
+	}
+	return matchGlobSegmentsWithHidden(pat[1:], path[1:], includeHidden, fold)
+}
+
+// wildcardMatchRunes matches single-segment glob patterns with '*' (0+ runes)
+// and '?' (1 Unicode rune), supporting multi-byte UTF-8 names (e.g. CJK/emoji).
+func wildcardMatchRunes(pattern, text string, fold bool) bool {
+	if fold {
+		pattern = strings.ToLower(pattern)
+		text = strings.ToLower(text)
+	}
+	pr := []rune(pattern)
+	tr := []rune(text)
+	pi, ti := 0, 0
+	starIdx := -1
+	matchIdx := 0
+
+	for ti < len(tr) {
+		if pi < len(pr) && (pr[pi] == '?' || pr[pi] == tr[ti]) {
+			pi++
+			ti++
+		} else if pi < len(pr) && pr[pi] == '*' {
+			starIdx = pi
+			matchIdx = ti
+			pi++
+		} else if starIdx != -1 {
+			pi = starIdx + 1
+			matchIdx++
+			ti = matchIdx
+		} else {
+			return false
+		}
+	}
+	for pi < len(pr) && pr[pi] == '*' {
+		pi++
+	}
+	return pi == len(pr)
 }
 
 func splitTopLevelCommas(s string) []string {

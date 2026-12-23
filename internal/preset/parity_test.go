@@ -42,6 +42,10 @@ func runParityHelper(args []string) int {
 	case "print-utf8":
 		_, _ = os.Stdout.WriteString("你好doro")
 		return 0
+	case "print-bom-json":
+		_, _ = os.Stdout.Write([]byte{0xEF, 0xBB, 0xBF})
+		_, _ = os.Stdout.WriteString(`{"bom":true,"n":42}`)
+		return 0
 	case "fail":
 		code := 1
 		if len(args) >= 2 {

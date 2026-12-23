@@ -5,20 +5,69 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 
+	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/internal/tui"
 	"github.com/klarkxy/doro/mode"
 )
 
-// SessionSetResult reports updated display settings from `session.set(...)`.
-type SessionSetResult struct {
-	AgentCodeFoldLines int  `json:"agent_code_fold"`
-	ResultFoldLines    int  `json:"result_fold"`
-	Color              bool `json:"color"`
+// PathGuardedSaveFileFunc builds a SaveFileFunc hardened with preset.PathGuard
+// (symlink hop resolution, PathOpWrite sensitive-path & workspace confinement,
+// parent-dir creation, post-MkdirAll re-verification, and directory rejection).
+func PathGuardedSaveFileFunc(guard *preset.PathGuard) func(ctx context.Context, path string, content []byte) (string, error) {
+	return func(ctx context.Context, rawPath string, content []byte) (string, error) {
+		if guard == nil {
+			return "", ErrSaveNotPermitted
+		}
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+
+		absPath, displayPath, hops, err := guard.ResolvePathWithHopsCtx(ctx, rawPath, false)
+		if err != nil {
+			return "", err
+		}
+		if err := guard.CheckOperationWithHops(preset.PathOpWrite, rawPath, absPath, displayPath, hops); err != nil {
+			return "", err
+		}
+
+		parentDir := filepath.Dir(absPath)
+		if parentDir != "" && parentDir != "." {
+			if err := os.MkdirAll(parentDir, 0o755); err != nil {
+				return "", fmt.Errorf("session.save: create parent directories for %q failed", displayPath)
+			}
+		}
+
+		// Re-verify symlink hops after MkdirAll and ensure target is not protected or a directory.
+		absPath, displayPath, hops, err = guard.ResolvePathWithHopsCtx(ctx, rawPath, false)
+		if err != nil {
+			return "", err
+		}
+		if err := guard.CheckOperationWithHops(preset.PathOpWrite, rawPath, absPath, displayPath, hops); err != nil {
+			return "", err
+		}
+
+		perm := fs.FileMode(0o600)
+		if info, statErr := os.Stat(absPath); statErr == nil {
+			if info.IsDir() {
+				return "", fmt.Errorf("session.save: cannot overwrite directory %q", displayPath)
+			}
+			perm = info.Mode().Perm()
+		}
+
+		if err := os.WriteFile(absPath, content, perm); err != nil {
+			return "", fmt.Errorf("session.save: write %q failed", displayPath)
+		}
+		return filepath.ToSlash(displayPath), nil
+	}
 }
 
 // setSessionDisplaySettings applies strictly display-only settings (`fold`,
@@ -96,59 +145,95 @@ func (w *Window) setSessionDisplaySettings(opts map[string]any) (map[string]any,
 	}, nil
 }
 
-func (w *Window) sessionStatus() map[string]any {
+func (w *Window) effectiveModules() []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(name string) {
+		name = strings.TrimSpace(name)
+		if name != "" && name != internalWindowModuleName && !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	if w.cfg.ModeOptions.Modules != nil {
+		for _, m := range w.cfg.ModeOptions.Modules.ListNative() {
+			add(m)
+		}
+	}
+	for _, m := range w.cfg.RegisteredModules {
+		add(m)
+	}
+	slices.Sort(out)
+	if out == nil {
+		return []string{}
+	}
+	return out
+}
+
+func (w *Window) sessionStatus() (map[string]any, error) {
 	w.mu.RLock()
-	sess := w.sess
+	sessionID := w.sessionID
+	vmGen := w.vmGeneration
+	closed := w.closed
 	cwd := w.cfg.WorkDir
-	modules := slices.Clone(w.cfg.RegisteredModules)
 	presets := slices.Clone(w.cfg.Presets)
+	capabilities := slices.Clone(w.cfg.Capabilities)
 	trustMode := w.cfg.TrustMode
 	ctrl := w.cfg.HostSessionControl
 	w.mu.RUnlock()
 
-	agentFold := w.renderer.AgentCodeFoldLines()
-	resultFold := w.renderer.ResultFoldLines()
-
-	if modules == nil {
-		modules = []string{}
-	}
+	sess := w.currentSession()
+	modules := w.effectiveModules()
 	if presets == nil {
 		presets = []string{}
 	}
+	if capabilities == nil {
+		capabilities = []string{}
+	}
 
-	sessionID := ""
 	floorDepth := 0
 	if sess != nil {
-		sessionID = sess.ID()
-		floorDepth = sess.FloorDepth()
+		if d := sess.FloorDepth(); d > 0 {
+			floorDepth = d - 1
+		}
+	}
+
+	state := "hot"
+	if closed || sess == nil || sess.Closed() {
+		state = "closed"
 	}
 
 	out := map[string]any{
-		"session_id":  sessionID,
-		"cwd":         cwd,
-		"modules":     modules,
-		"presets":     presets,
-		"trust_mode":  trustMode,
-		"floor_depth": floorDepth,
-		"turn_count":  w.record.Len(),
+		"session_id":    sessionID,
+		"state":         state,
+		"vm_generation": vmGen,
+		"cwd":           cwd,
+		"modules":       modules,
+		"capabilities":  capabilities,
+		"presets":       presets,
+		"trust_mode":    trustMode,
+		"floor_depth":   floorDepth,
+		"turn_count":    w.record.Len(),
 		"fold": map[string]any{
-			"agent_code": agentFold,
-			"result":     resultFold,
+			"agent_code": w.renderer.AgentCodeFoldLines(),
+			"result":     w.renderer.ResultFoldLines(),
 		},
 		"color": w.renderer.ColorEnabled(),
 	}
 	if ctrl != nil {
-		if view, err := ctrl.Status(); err == nil {
-			out["session_id"] = view.SessionID
-			out["state"] = string(view.State)
-			out["vm_generation"] = view.VMGeneration
-			out["has_archive"] = view.HasArchive
-			if view.CWD != "" {
-				out["cwd"] = view.CWD
-			}
+		view, err := ctrl.Status()
+		if err != nil {
+			return nil, fmt.Errorf("session.status: %w", err)
+		}
+		out["session_id"] = view.SessionID
+		out["state"] = string(view.State)
+		out["vm_generation"] = view.VMGeneration
+		out["has_archive"] = view.HasArchive
+		if view.CWD != "" {
+			out["cwd"] = view.CWD
 		}
 	}
-	return out
+	return out, nil
 }
 
 func (w *Window) sessionShow(turnNum int64) (map[string]any, error) {
@@ -159,62 +244,101 @@ func (w *Window) sessionShow(turnNum int64) (map[string]any, error) {
 	if !ok {
 		return nil, fmt.Errorf("window: turn %d not found in public record", turnNum)
 	}
-	rendered := w.renderer.RenderShow(int(t.TurnSeq), t.Actor, t.Code, t.HasResult, t.Result, tui.ResultRenderOptions{
-		FloorDepth:  0,
-		TurnIndex:   int(t.TurnSeq),
-		IsUndefined: t.IsUndefined,
-		IsNull:      t.IsNull,
-		Preview:     t.Preview,
-		Truncated:   t.Truncated,
-		Unfolded:    true,
-	})
-	return map[string]any{
-		"turn_seq":   t.TurnSeq,
-		"actor":      t.Actor,
-		"code":       t.Code,
-		"has_result": t.HasResult,
-		"result":     t.Result,
-		"rendered":   tui.StripANSI(rendered),
-	}, nil
+
+	var renderedParts []string
+	if t.Code != "" || t.HasResult {
+		showBody := w.renderer.RenderShow(int(t.TurnSeq), t.Actor, t.Code, t.HasResult, t.Result, tui.ResultRenderOptions{
+			FloorDepth:  0,
+			TurnIndex:   int(t.TurnSeq),
+			IsUndefined: t.IsUndefined,
+			IsNull:      t.IsNull,
+			Preview:     t.Preview,
+			Truncated:   t.Truncated,
+			Unfolded:    true,
+		})
+		if showBody != "" {
+			renderedParts = append(renderedParts, tui.StripANSI(showBody))
+		}
+	}
+	if len(t.Logs) > 0 || t.LogsTruncated || t.LogsDropped > 0 {
+		logs := tui.StripANSI(w.renderer.RenderLogs(0, t.Logs, t.LogsTruncated, t.LogsDropped, t.BackgroundLogs))
+		if logs != "" {
+			renderedParts = append(renderedParts, logs)
+		}
+	}
+	if t.Error != nil || t.ErrorMessage != "" {
+		errInfo := tui.ErrorInfo{
+			Status:  string(t.Status),
+			Message: t.ErrorMessage,
+			Source:  t.Code,
+		}
+		if t.Error != nil {
+			if t.Error.Status != "" {
+				errInfo.Status = t.Error.Status
+			}
+			if t.Error.Message != "" {
+				errInfo.Message = t.Error.Message
+			}
+			errInfo.Filename = t.Error.Filename
+			errInfo.Line = t.Error.Line
+			errInfo.Column = t.Error.Column
+			errInfo.Stack = t.Error.Stack
+		}
+		errRendered := tui.StripANSI(w.renderer.RenderError(errInfo, 0))
+		if errRendered != "" {
+			renderedParts = append(renderedParts, errRendered)
+		}
+	}
+
+	logsOut := make([]any, len(t.Logs))
+	for i, entry := range t.Logs {
+		logsOut[i] = map[string]any{
+			"level":   entry.Level,
+			"message": entry.Message,
+		}
+	}
+
+	out := map[string]any{
+		"turn_seq":        t.TurnSeq,
+		"actor":           t.Actor,
+		"floor_depth":     t.FloorDepth,
+		"code":            t.Code,
+		"status":          string(t.Status),
+		"has_result":      t.HasResult,
+		"result":          t.Result,
+		"preview":         t.Preview,
+		"truncated":       t.Truncated,
+		"value_available": t.ValueAvailable,
+		"logs":            logsOut,
+		"logs_truncated":  t.LogsTruncated,
+		"logs_dropped":    t.LogsDropped,
+		"error_message":   t.ErrorMessage,
+		"rendered":        strings.Join(renderedParts, "\n"),
+	}
+	if t.Error != nil {
+		if errMap, err := structToPlainMap(t.Error); err == nil {
+			out["error"] = errMap
+		}
+	}
+	return out, nil
 }
 
-func (w *Window) sessionSave(rawPath string) (map[string]any, error) {
+func (w *Window) sessionSave(ctx context.Context, rawPath string) (map[string]any, error) {
 	p := strings.TrimSpace(rawPath)
 	if p == "" {
 		return nil, fmt.Errorf("%w: session.save(file) requires a non-empty file path", mode.ErrInvalidArgument)
 	}
+	if w.cfg.SaveFileFunc == nil {
+		return nil, ErrSaveNotPermitted
+	}
 
 	content := w.record.ExportJS()
-
-	if w.cfg.SaveFileFunc != nil {
-		resolved, err := w.cfg.SaveFileFunc(p, []byte(content))
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{
-			"path":  resolved,
-			"turns": w.record.Len(),
-			"bytes": len(content),
-		}, nil
-	}
-
-	baseDir := strings.TrimSpace(w.cfg.WorkDir)
-	target := p
-	if !filepath.IsAbs(target) && baseDir != "" {
-		target = filepath.Join(baseDir, target)
-	}
-	target = filepath.Clean(target)
-
-	if dir := filepath.Dir(target); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, fmt.Errorf("session.save: create parent dir: %w", err)
-		}
-	}
-	if err := os.WriteFile(target, []byte(content), 0o600); err != nil {
-		return nil, fmt.Errorf("session.save: write %q: %w", target, err)
+	resolved, err := w.cfg.SaveFileFunc(ctx, p, []byte(content))
+	if err != nil {
+		return nil, err
 	}
 	return map[string]any{
-		"path":  filepath.ToSlash(target),
+		"path":  resolved,
 		"turns": w.record.Len(),
 		"bytes": len(content),
 	}, nil
@@ -223,7 +347,7 @@ func (w *Window) sessionSave(rawPath string) (map[string]any, error) {
 func (w *Window) buildSessionExports() map[string]any {
 	exports := map[string]any{
 		"status": mode.NewSyncFunc("session.status", func(_ context.Context, _ []any) (any, error) {
-			return w.sessionStatus(), nil
+			return w.sessionStatus()
 		}),
 		"history": mode.NewSyncFunc("session.history", func(_ context.Context, args []any) (any, error) {
 			limit := 0
@@ -238,15 +362,18 @@ func (w *Window) buildSessionExports() map[string]any {
 			out := make([]any, len(turns))
 			for i, t := range turns {
 				out[i] = map[string]any{
-					"turn_seq":      t.TurnSeq,
-					"actor":         t.Actor,
-					"floor_depth":   t.FloorDepth,
-					"code":          t.Code,
-					"status":        string(t.Status),
-					"has_result":    t.HasResult,
-					"folded_result": tui.StripANSI(t.FoldedResult),
-					"folded_lines":  t.FoldedLines,
-					"error_message": t.ErrorMessage,
+					"turn_seq":        t.TurnSeq,
+					"actor":           t.Actor,
+					"floor_depth":     t.FloorDepth,
+					"code":            t.Code,
+					"status":          string(t.Status),
+					"has_result":      t.HasResult,
+					"preview":         t.Preview,
+					"truncated":       t.Truncated,
+					"value_available": t.ValueAvailable,
+					"folded_result":   tui.StripANSI(t.FoldedResult),
+					"folded_lines":    t.FoldedLines,
+					"error_message":   t.ErrorMessage,
 				}
 			}
 			return out, nil
@@ -261,16 +388,6 @@ func (w *Window) buildSessionExports() map[string]any {
 			}
 			return w.sessionShow(int64(n))
 		}),
-		"save": mode.NewFunc("session.save", func(_ context.Context, args []any) (any, error) {
-			if len(args) < 1 {
-				return nil, fmt.Errorf("%w: session.save(file) requires a file path", mode.ErrInvalidArgument)
-			}
-			p, ok := args[0].(string)
-			if !ok {
-				return nil, fmt.Errorf("%w: session.save(file) path must be a string", mode.ErrInvalidArgument)
-			}
-			return w.sessionSave(p)
-		}),
 		"set": mode.NewSyncFunc("session.set", func(_ context.Context, args []any) (any, error) {
 			if len(args) < 1 {
 				return nil, fmt.Errorf("%w: session.set(opts) requires an options object", mode.ErrInvalidArgument)
@@ -281,18 +398,33 @@ func (w *Window) buildSessionExports() map[string]any {
 			}
 			return w.setSessionDisplaySettings(opts)
 		}),
-		"reset": mode.NewFunc("session.reset", func(ctx context.Context, _ []any) (any, error) {
-			w.schedulePostTurnReset()
+		"reset": mode.NewFunc("session.reset", func(_ context.Context, _ []any) (any, error) {
+			sess := w.currentSession()
 			if w.cfg.HostSessionControl != nil {
-				res, err := w.cfg.HostSessionControl.Reset(ctx)
+				view, err := w.cfg.HostSessionControl.Status()
 				if err != nil {
 					return nil, err
 				}
-				return structToPlainMap(res)
+				w.schedulePostTurnAction(sess, "reset")
+				return map[string]any{
+					"action":        "reset",
+					"scheduled":     true,
+					"session_id":    view.SessionID,
+					"state":         string(view.State),
+					"vm_generation": view.VMGeneration,
+				}, nil
 			}
+			w.schedulePostTurnAction(sess, "reset")
+			w.mu.RLock()
+			sid := w.sessionID
+			vmGen := w.vmGeneration
+			w.mu.RUnlock()
 			return map[string]any{
-				"action":    "reset",
-				"scheduled": true,
+				"action":        "reset",
+				"scheduled":     true,
+				"session_id":    sid,
+				"state":         "hot",
+				"vm_generation": vmGen,
 			}, nil
 		}),
 		"archive": mode.NewFunc("session.archive", func(_ context.Context, _ []any) (any, error) {
@@ -305,7 +437,10 @@ func (w *Window) buildSessionExports() map[string]any {
 			}
 			return structToPlainMap(view)
 		}),
-		"restore": mode.NewFunc("session.restore", func(ctx context.Context, args []any) (any, error) {
+		// __restoreRaw is wrapped by the bootstrap JS `session.restore` function,
+		// which binds decoded values directly onto globalThis inside the live VM
+		// and updates `restored`/`skipped` accurately.
+		"__restoreRaw": mode.NewFunc("session.restore", func(ctx context.Context, args []any) (any, error) {
 			if w.cfg.HostSessionControl == nil {
 				return nil, errors.New("session.restore() requires a host-managed session")
 			}
@@ -337,29 +472,59 @@ func (w *Window) buildSessionExports() map[string]any {
 			}
 			return structToPlainMap(rep)
 		}),
-		"close": mode.NewFunc("session.close", func(ctx context.Context, _ []any) (any, error) {
-			w.schedulePostTurnClose()
+		"close": mode.NewFunc("session.close", func(_ context.Context, _ []any) (any, error) {
+			sess := w.currentSession()
 			if w.cfg.HostSessionControl != nil {
-				res, err := w.cfg.HostSessionControl.Close(ctx)
+				view, err := w.cfg.HostSessionControl.Status()
 				if err != nil {
 					return nil, err
 				}
-				return structToPlainMap(res)
+				w.schedulePostTurnAction(sess, "close")
+				return map[string]any{
+					"action":        "close",
+					"scheduled":     true,
+					"session_id":    view.SessionID,
+					"state":         string(view.State),
+					"vm_generation": view.VMGeneration,
+				}, nil
 			}
+			w.schedulePostTurnAction(sess, "close")
+			w.mu.RLock()
+			sid := w.sessionID
+			vmGen := w.vmGeneration
+			w.mu.RUnlock()
 			return map[string]any{
-				"action":    "close",
-				"scheduled": true,
+				"action":        "close",
+				"scheduled":     true,
+				"session_id":    sid,
+				"state":         "hot",
+				"vm_generation": vmGen,
 			}, nil
 		}),
+	}
+	// Mount `session.save` ONLY when an explicit host-authorized SaveFileFunc is supplied.
+	if w.cfg.SaveFileFunc != nil {
+		exports["save"] = mode.NewFunc("session.save", func(ctx context.Context, args []any) (any, error) {
+			if len(args) < 1 {
+				return nil, fmt.Errorf("%w: session.save(file) requires a file path", mode.ErrInvalidArgument)
+			}
+			p, ok := args[0].(string)
+			if !ok {
+				return nil, fmt.Errorf("%w: session.save(file) path must be a string", mode.ErrInvalidArgument)
+			}
+			return w.sessionSave(ctx, p)
+		})
 	}
 	return exports
 }
 
 func (w *Window) buildUserExports() map[string]any {
 	// Strictly ONLY name, ask(msg, opts?), status() — NO set/new/fork/compact/forget!
+	// `__askRaw` is wrapped by bootstrap JS so live VM slots and JS `undefined`
+	// preserve exact references across the Go HostFunc boundary.
 	return map[string]any{
 		"name": w.user.Name(),
-		"ask": mode.NewFunc("user.ask", func(ctx context.Context, args []any) (any, error) {
+		"__askRaw": mode.NewFunc("user.ask", func(ctx context.Context, args []any) (any, error) {
 			if len(args) < 1 {
 				return nil, fmt.Errorf("%w: user.ask(question, opts?) requires a question string", mode.ErrInvalidArgument)
 			}
@@ -384,7 +549,7 @@ func (w *Window) buildUserExports() map[string]any {
 			return w.user.AskWithOptions(ctx, q, secret)
 		}),
 		"status": mode.NewSyncFunc("user.status", func(_ context.Context, _ []any) (any, error) {
-			return structToPlainMap(w.user.Status())
+			return w.user.statusMap(), nil
 		}),
 	}
 }
@@ -416,7 +581,7 @@ func (w *Window) buildDoroExports() map[string]any {
 			return w.doro.Set(opts)
 		}),
 		"status": mode.NewSyncFunc("doro.status", func(_ context.Context, _ []any) (any, error) {
-			return structToPlainMap(w.doro.Status())
+			return w.doro.statusMap(), nil
 		}),
 		"compact": mode.NewSyncFunc("doro.compact", func(_ context.Context, _ []any) (any, error) {
 			return w.doro.Compact(), nil

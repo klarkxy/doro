@@ -2,10 +2,12 @@ package window
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/llm"
@@ -13,16 +15,22 @@ import (
 	"github.com/klarkxy/doro/mode"
 )
 
+// DefaultMaxPublicContextBytes caps how many bytes of unseen public window
+// turns are injected into a single doro.ask() prompt before older turns are
+// summarized with an omission notice. Negative values disable the budget.
+const DefaultMaxPublicContextBytes = 64 * 1024
+
 // DoroConfig configures the `doro` Agent participant attached to a Window.
 type DoroConfig struct {
-	// Name defaults to "doro".
+	// Name defaults to "doro". Must differ from Config.HumanActor.
 	Name string
 	// Client is the LLM streaming client. When nil, the window runs in pure REPL mode.
 	Client llm.Client
-	// Model is the initial active model name.
+	// Model is the initial active model name. Required unless AllowedModels is non-empty.
 	Model string
-	// AllowedModels is the allowlist of pre-configured models that `doro.set({ model })`
-	// may switch between. If empty and Model != "", defaults to []string{Model}.
+	// AllowedModels is the strict allowlist of pre-configured models that
+	// `doro.set({ model })` may switch between. When empty and Model != "",
+	// defaults to []string{Model}.
 	AllowedModels []string
 	// System is the optional system prompt supplied by the host.
 	System            string
@@ -30,6 +38,15 @@ type DoroConfig struct {
 	MaxSteps          int
 	MaxToolCalls      int
 	PermissionDecider agent.PermissionDecider
+
+	// ToolTimeout sets the per-tool-call soft timeout for Agent `run_code` calls.
+	// Zero defaults to agent.DefaultToolTimeout (30s) unless DisableToolTimeout is true.
+	ToolTimeout        time.Duration
+	DisableToolTimeout bool
+
+	// MaxPublicContextBytes bounds newly seen public turns injected per ask.
+	// Zero uses DefaultMaxPublicContextBytes (64 KiB); negative disables the cap.
+	MaxPublicContextBytes int
 }
 
 // DoroParticipant implements the Agent side (`doro`) of the unified Participant
@@ -37,10 +54,12 @@ type DoroConfig struct {
 // public turn sequence (`lastSeenSeq`) for append-only incremental context, and
 // strictly rejects any privilege escalation in `doro.set(...)`.
 type DoroParticipant struct {
-	win    *Window
-	name   string
-	client llm.Client
-	system string
+	win                   *Window
+	name                  string
+	client                llm.Client
+	system                string
+	toolTimeout           time.Duration
+	maxPublicContextBytes int
 
 	mu            sync.Mutex
 	model         string
@@ -52,6 +71,7 @@ type DoroParticipant struct {
 	decider       agent.PermissionDecider
 
 	history        []llm.Message
+	historyGen     uint64
 	lastSeenSeq    int64
 	totalSteps     int
 	totalToolCalls int
@@ -59,11 +79,12 @@ type DoroParticipant struct {
 
 var _ Participant = (*DoroParticipant)(nil)
 
-func newDoroParticipant(win *Window, cfg DoroConfig) *DoroParticipant {
+func newDoroParticipant(win *Window, cfg DoroConfig) (*DoroParticipant, error) {
 	name := strings.TrimSpace(cfg.Name)
 	if name == "" {
 		name = "doro"
 	}
+
 	allowedSet := make(map[string]bool)
 	var allowed []string
 	addModel := func(m string) {
@@ -76,27 +97,43 @@ func newDoroParticipant(win *Window, cfg DoroConfig) *DoroParticipant {
 	for _, m := range cfg.AllowedModels {
 		addModel(m)
 	}
-	if cfg.Model != "" {
-		addModel(cfg.Model)
-	}
+
 	model := strings.TrimSpace(cfg.Model)
+	// Only default AllowedModels to [Model] when AllowedModels was not supplied.
+	if len(allowed) == 0 && model != "" {
+		addModel(model)
+	}
 	if model == "" && len(allowed) > 0 {
 		model = allowed[0]
 	}
+	if model == "" {
+		return nil, fmt.Errorf("%w: Agent.Model or Agent.AllowedModels is required when Agent.Client is configured", mode.ErrInvalidArgument)
+	}
+
+	toolTimeout := cfg.ToolTimeout
+	if toolTimeout == 0 && !cfg.DisableToolTimeout {
+		toolTimeout = agent.DefaultToolTimeout
+	}
+	maxCtxBytes := cfg.MaxPublicContextBytes
+	if maxCtxBytes == 0 {
+		maxCtxBytes = DefaultMaxPublicContextBytes
+	}
 
 	return &DoroParticipant{
-		win:           win,
-		name:          name,
-		client:        cfg.Client,
-		system:        cfg.System,
-		model:         model,
-		allowedModels: allowed,
-		allowedSet:    allowedSet,
-		maxTokens:     cfg.MaxTokens,
-		maxSteps:      cfg.MaxSteps,
-		maxToolCalls:  cfg.MaxToolCalls,
-		decider:       cfg.PermissionDecider,
-	}
+		win:                   win,
+		name:                  name,
+		client:                cfg.Client,
+		system:                cfg.System,
+		toolTimeout:           toolTimeout,
+		maxPublicContextBytes: maxCtxBytes,
+		model:                 model,
+		allowedModels:         allowed,
+		allowedSet:            allowedSet,
+		maxTokens:             cfg.MaxTokens,
+		maxSteps:              cfg.MaxSteps,
+		maxToolCalls:          cfg.MaxToolCalls,
+		decider:               cfg.PermissionDecider,
+	}, nil
 }
 
 // Name returns the Agent participant's actor name (default "doro").
@@ -108,16 +145,35 @@ func (d *DoroParticipant) Name() string {
 func (d *DoroParticipant) Status() ParticipantStatus {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	allowed := slices.Clone(d.allowedModels)
+	if allowed == nil {
+		allowed = []string{}
+	}
 	return ParticipantStatus{
 		Name:            d.name,
 		Kind:            "agent",
 		Available:       d.client != nil,
 		Model:           d.model,
-		AllowedModels:   slices.Clone(d.allowedModels),
+		AllowedModels:   allowed,
 		ContextMessages: len(d.history),
 		LastSeenTurn:    d.lastSeenSeq,
 		Steps:           d.totalSteps,
 		ToolCalls:       d.totalToolCalls,
+	}
+}
+
+func (d *DoroParticipant) statusMap() map[string]any {
+	st := d.Status()
+	return map[string]any{
+		"name":             st.Name,
+		"kind":             st.Kind,
+		"available":        st.Available,
+		"model":            st.Model,
+		"allowed_models":   st.AllowedModels,
+		"context_messages": st.ContextMessages,
+		"last_seen_turn":   st.LastSeenTurn,
+		"steps":            st.Steps,
+		"tool_calls":       st.ToolCalls,
 	}
 }
 
@@ -180,7 +236,6 @@ func (d *DoroParticipant) Compact() map[string]any {
 			cut++
 		}
 		if cut >= before {
-			// Fallback: scan backward from before-4 to find the latest RoleUser boundary after index 0.
 			for i := before - 5; i > 0; i-- {
 				if d.history[i].Role == llm.RoleUser {
 					cut = i
@@ -192,6 +247,7 @@ func (d *DoroParticipant) Compact() map[string]any {
 			d.history = slices.Clone(d.history[cut:])
 		}
 	}
+	d.historyGen++
 	return map[string]any{
 		"before": before,
 		"after":  len(d.history),
@@ -204,24 +260,18 @@ func (d *DoroParticipant) Forget() map[string]any {
 	d.mu.Lock()
 	before := len(d.history)
 	d.history = nil
+	d.historyGen++
 	d.lastSeenSeq = d.win.record.LastSeq()
+	lastSeen := d.lastSeenSeq
 	d.mu.Unlock()
 	return map[string]any{
 		"cleared_messages": before,
-		"last_seen_turn":   d.lastSeenSeq,
+		"last_seen_turn":   lastSeen,
 	}
 }
 
-// resetForSessionReset clears private history and resets lastSeenSeq to 0 on session.reset().
-func (d *DoroParticipant) resetForSessionReset() {
-	d.mu.Lock()
-	d.history = nil
-	d.lastSeenSeq = 0
-	d.mu.Unlock()
-}
-
-// markSeen advances lastSeenSeq monotonically so originating comment turns
-// already answered by doro are not replayed as new unseen public turns.
+// markSeen advances lastSeenSeq monotonically so originating ask turns already
+// answered by doro are not replayed as new unseen public turns.
 func (d *DoroParticipant) markSeen(seq int64) {
 	d.mu.Lock()
 	if seq > d.lastSeenSeq {
@@ -233,6 +283,9 @@ func (d *DoroParticipant) markSeen(seq int64) {
 // Ask lends the window floor to `doro` via mode.Session.BorrowFloor, appends any
 // newly seen public turns (folded identically to the screen) to `doro`'s context,
 // executes the Agent loop inside the shared window, and returns `doro`'s final text.
+//
+// When called directly from Go on an idle window (FloorDepth == 0), Ask starts
+// a root turn via Window.Submit so the floor stack is initialized properly.
 func (d *DoroParticipant) Ask(ctx context.Context, prompt string) (any, error) {
 	if d.client == nil {
 		return nil, ErrModelNotConfigured
@@ -242,10 +295,49 @@ func (d *DoroParticipant) Ask(ctx context.Context, prompt string) (any, error) {
 		return nil, fmt.Errorf("%w: doro.ask(msg) requires a non-empty prompt string", mode.ErrInvalidArgument)
 	}
 
+	sess := d.win.currentSession()
+	if sess != nil && !sess.Closed() && sess.FloorDepth() == 0 {
+		quoted, err := json.Marshal(question)
+		if err != nil {
+			return nil, err
+		}
+		var (
+			gotVal any
+			gotErr error
+		)
+		_, submitErr := d.win.Submit(ctx, tui.SubmitRequest{
+			Actor:      d.win.user.Name(),
+			Code:       fmt.Sprintf("await doro.ask(%s)", string(quoted)),
+			FloorDepth: 0,
+		}, func(ev tui.WindowEvent) error {
+			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil && ev.Actor == d.win.user.Name() && ev.FloorDepth == 0 {
+				if ev.ToolResult.IsError && ev.ToolResult.Error != nil {
+					gotErr = fmt.Errorf("%s", ev.ToolResult.Error.Message)
+				} else if ev.ToolResult.HasResult {
+					gotVal = ev.ToolResult.Result
+				}
+			}
+			return nil
+		})
+		if submitErr != nil {
+			return nil, submitErr
+		}
+		if gotErr != nil {
+			return nil, gotErr
+		}
+		return gotVal, nil
+	}
+
 	return d.win.borrowForAgent(ctx, d, question)
 }
 
-func (d *DoroParticipant) runOnBorrowedFloor(floorCtx context.Context, floorDepth int, question string, emit func(tui.WindowEvent) error) (string, error) {
+func (d *DoroParticipant) runOnBorrowedFloor(
+	floorCtx context.Context,
+	sess *mode.Session,
+	floorDepth int,
+	question string,
+	emit func(tui.WindowEvent) error,
+) (string, error) {
 	d.mu.Lock()
 	model := d.model
 	maxTokens := d.maxTokens
@@ -253,11 +345,11 @@ func (d *DoroParticipant) runOnBorrowedFloor(floorCtx context.Context, floorDept
 	maxToolCalls := d.maxToolCalls
 	decider := d.decider
 	prevHistory := slices.Clone(d.history)
+	startGen := d.historyGen
 	seenSeq := d.lastSeenSeq
 	d.mu.Unlock()
 
 	// Gather ONLY newly added public turns since lastSeenSeq (append-only for cache friendliness).
-	// Exclude turns that are solely the current ask invocation itself if not yet appended.
 	newPublicTurns := d.win.record.Since(seenSeq)
 	maxObservedSeq := seenSeq
 	if len(newPublicTurns) > 0 {
@@ -265,7 +357,11 @@ func (d *DoroParticipant) runOnBorrowedFloor(floorCtx context.Context, floorDept
 	}
 
 	var userMsgBuilder strings.Builder
-	if summary := d.win.record.FormatTurnsForAgent(newPublicTurns); summary != "" {
+	budget := d.maxPublicContextBytes
+	if budget < 0 {
+		budget = 0
+	}
+	if summary := d.win.record.FormatTurnsForAgentWithBudget(newPublicTurns, budget); summary != "" {
 		userMsgBuilder.WriteString(summary)
 		userMsgBuilder.WriteString("\n\n")
 	}
@@ -273,6 +369,7 @@ func (d *DoroParticipant) runOnBorrowedFloor(floorCtx context.Context, floorDept
 
 	runner := &windowFloorRunner{
 		win:        d.win,
+		sess:       sess,
 		actor:      d.name,
 		floorDepth: floorDepth,
 	}
@@ -283,6 +380,7 @@ func (d *DoroParticipant) runOnBorrowedFloor(floorCtx context.Context, floorDept
 		Model:             model,
 		System:            d.system,
 		MaxTokens:         maxTokens,
+		ToolTimeout:       d.toolTimeout,
 		Budget:            agent.Budget{MaxSteps: maxSteps, MaxToolCalls: maxToolCalls},
 		PermissionDecider: decider,
 		InitialHistory:    prevHistory,
@@ -292,38 +390,110 @@ func (d *DoroParticipant) runOnBorrowedFloor(floorCtx context.Context, floorDept
 	}
 
 	var agentEmit func(agent.Event) error
-	if emit != nil {
-		agentEmit = func(ev agent.Event) error {
-			we := tui.FromAgentEvent(d.name, floorDepth, ev)
-			if ev.Type == agent.EventToolCallResult && ev.ToolResult != nil {
-				if seq, ok := runner.turnSeqForCall(ev.ToolResult.CallID); ok {
+	agentEmit = func(ev agent.Event) error {
+		switch ev.Type {
+		case agent.EventToolCallStart:
+			if ev.ToolCall != nil {
+				runner.recordCallStart(ev.ToolCall.CallID, ev.ToolCall.Code)
+			}
+		case agent.EventToolCallResult:
+			if ev.ToolResult != nil {
+				if _, exists := runner.turnSeqForCall(ev.ToolResult.CallID); !exists {
+					// Tool call was skipped before Execute (permission denied, unknown tool,
+					// or invalid arguments) yet rendered to screen -> record it in PublicRecord.
+					code := runner.codeForCall(ev.ToolResult.CallID)
+					turn := PublicTurn{
+						Actor:          d.name,
+						FloorDepth:     floorDepth,
+						Code:           code,
+						IsHuman:        false,
+						Status:         mode.Status(ev.ToolResult.Status),
+						HasResult:      ev.ToolResult.HasResult,
+						Result:         ev.ToolResult.Result,
+						ValueAvailable: false,
+						IsNull:         ev.ToolResult.IsNull,
+						IsUndefined:    ev.ToolResult.IsUndefined,
+						Preview:        ev.ToolResult.Preview,
+						Truncated:      ev.ToolResult.Truncated,
+						Logs:           ev.ToolResult.Logs,
+						LogsTruncated:  ev.ToolResult.LogsTruncated,
+						LogsDropped:    ev.ToolResult.LogsDropped,
+						Error:          ev.ToolResult.Error,
+					}
+					if ev.ToolResult.Error != nil {
+						turn.ErrorMessage = ev.ToolResult.Error.Message
+					}
+					seq := d.win.record.Append(turn)
+					runner.recordTurnSeq(ev.ToolResult.CallID, seq)
+				}
+			}
+		case agent.EventBackgroundLogs:
+			if ev.BackgroundLogs != nil && (len(ev.BackgroundLogs.Entries) > 0 || ev.BackgroundLogs.Truncated || ev.BackgroundLogs.Dropped > 0) {
+				d.win.record.Append(PublicTurn{
+					Actor:          d.name,
+					FloorDepth:     floorDepth,
+					IsHuman:        false,
+					Status:         mode.StatusCompleted,
+					Logs:           ev.BackgroundLogs.Entries,
+					LogsTruncated:  ev.BackgroundLogs.Truncated,
+					LogsDropped:    ev.BackgroundLogs.Dropped,
+					BackgroundLogs: true,
+				})
+			}
+		}
+
+		if emit == nil {
+			return nil
+		}
+		we := tui.FromAgentEvent(d.name, floorDepth, ev)
+		if ev.Type == agent.EventToolCallResult && ev.ToolResult != nil {
+			if seq, ok := runner.turnSeqForCall(ev.ToolResult.CallID); ok {
+				if runner.valueBoundForCall(ev.ToolResult.CallID) {
 					we.TurnIndex = int(seq)
 				}
 			}
-			return emit(we)
 		}
+		return emit(we)
 	}
 
 	res, runErr := loop.RunTurn(floorCtx, agent.TurnInput{UserMessage: userMsgBuilder.String()}, agentEmit)
 
-	// Advance lastSeenSeq to cover both pre-turn public turns and any turns executed
-	// during this ask so the next ask only sees newly added turns after this point.
-	latestSeq := d.win.record.LastSeq()
-	if maxObservedSeq > latestSeq {
-		latestSeq = maxObservedSeq
-	}
+	// Detect early exit before agent.Loop.finish committed history (e.g., emit callback error).
+	// In that case, do NOT overwrite d.history or advance lastSeenSeq so unseen turns are not lost.
+	historyCommitted := res.StopReason != ""
 
 	d.mu.Lock()
-	d.history = loop.History()
-	d.lastSeenSeq = latestSeq
 	d.totalSteps += res.Steps
 	d.totalToolCalls += res.ToolCalls
+	if historyCommitted {
+		// Only write back loop.History() if Forget()/Compact() did not mutate history mid-ask.
+		if d.historyGen == startGen {
+			d.history = loop.History()
+			latestSeq := d.win.record.LastSeq()
+			if maxObservedSeq > latestSeq {
+				latestSeq = maxObservedSeq
+			}
+			if latestSeq > d.lastSeenSeq {
+				d.lastSeenSeq = latestSeq
+			}
+		}
+	}
 	d.mu.Unlock()
+
+	if historyCommitted {
+		d.win.markActiveTurnUsedDoroAsk()
+	}
 
 	if runErr != nil {
 		return "", runErr
 	}
-	if res.StopReason != agent.StopCompleted && res.FinalText == "" {
+	if res.StopReason != agent.StopCompleted {
+		if res.Err != nil {
+			if res.Error != "" {
+				return "", fmt.Errorf("doro stopped (%s): %s: %w", res.StopReason, res.Error, res.Err)
+			}
+			return "", fmt.Errorf("doro stopped (%s): %w", res.StopReason, res.Err)
+		}
 		if res.Error != "" {
 			return "", fmt.Errorf("doro stopped (%s): %s", res.StopReason, res.Error)
 		}
@@ -333,19 +503,55 @@ func (d *DoroParticipant) runOnBorrowedFloor(floorCtx context.Context, floorDept
 }
 
 // windowFloorRunner executes `run_code` calls from agent.Loop directly inside
-// the borrowed floor frame of *Window, recording every turn in PublicRecord and
-// storing `_n` so both human and Agent can inspect folded results.
+// the borrowed floor frame of a fixed *mode.Session, recording every turn in
+// PublicRecord and binding `_n` / `_`.
 type windowFloorRunner struct {
 	win        *Window
+	sess       *mode.Session
 	actor      string
 	floorDepth int
 
-	mu          sync.Mutex
-	callTurnSeq map[string]int64
+	mu           sync.Mutex
+	callTurnSeq  map[string]int64
+	callCode     map[string]string
+	callValBound map[string]bool
 }
 
 func (r *windowFloorRunner) Closed() bool {
-	return r.win.Closed()
+	return r.win.Closed() || r.sess == nil || r.sess.Closed()
+}
+
+func (r *windowFloorRunner) recordCallStart(callID, code string) {
+	if callID == "" {
+		return
+	}
+	r.mu.Lock()
+	if r.callCode == nil {
+		r.callCode = make(map[string]string)
+	}
+	r.callCode[callID] = code
+	r.mu.Unlock()
+}
+
+func (r *windowFloorRunner) codeForCall(callID string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.callCode == nil {
+		return ""
+	}
+	return r.callCode[callID]
+}
+
+func (r *windowFloorRunner) recordTurnSeq(callID string, seq int64) {
+	if callID == "" {
+		return
+	}
+	r.mu.Lock()
+	if r.callTurnSeq == nil {
+		r.callTurnSeq = make(map[string]int64)
+	}
+	r.callTurnSeq[callID] = seq
+	r.mu.Unlock()
 }
 
 func (r *windowFloorRunner) turnSeqForCall(callID string) (int64, bool) {
@@ -358,8 +564,17 @@ func (r *windowFloorRunner) turnSeqForCall(callID string) (int64, bool) {
 	return seq, ok
 }
 
+func (r *windowFloorRunner) valueBoundForCall(callID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.callValBound == nil {
+		return false
+	}
+	return r.callValBound[callID]
+}
+
 func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) (agent.ExecResult, error) {
-	sess := r.win.currentSession()
+	sess := r.sess
 	if sess == nil || sess.Closed() {
 		return agent.ExecResult{
 			Status:            agent.StatusCapabilityMissing,
@@ -373,44 +588,91 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		}, agent.ErrCapabilityMissing
 	}
 
-	res, err := sess.Submit(ctx, mode.Request{
-		Actor:   r.actor,
-		Code:    req.Code,
-		Inputs:  req.Inputs,
-		Timeout: req.Timeout,
-	})
+	// Refuse additional run_code steps once session.reset() or session.close()
+	// has been scheduled on this VM so Agent stops cleanly before the VM recycles.
+	if pending := r.win.pendingActionForSession(sess); pending != "" {
+		msg := fmt.Sprintf("session.%s() is already scheduled for this turn; finish your reply so the action can take effect", pending)
+		return agent.ExecResult{
+			Status: string(mode.StatusRuntimeError),
+			Error: &agent.ToolError{
+				Status:  string(mode.StatusRuntimeError),
+				Code:    "session_action_pending",
+				Message: msg,
+			},
+		}, fmt.Errorf("window: %s", msg)
+	}
+
+	prevCallID := r.win.setActiveToolCallID(req.CallID)
+	defer r.win.setActiveToolCallID(prevCallID)
+
+	execDone := make(chan struct{})
+	prevExecDone := r.win.setActiveExecDone(execDone)
+	defer func() {
+		r.win.setActiveExecDone(prevExecDone)
+		close(execDone)
+	}()
+
+	seq := r.win.record.NextSeq()
+	res, boundInTurn, err := r.win.submitWithTurnCapture(ctx, sess, r.actor, seq, req.Code, req.Inputs, req.Timeout)
+
+	valueBound := boundInTurn && res.HasResult && !res.IsUndefined && !res.SessionClosed
+	if !valueBound && res.HasResult && !res.IsUndefined && !res.Preview && !res.SessionClosed {
+		if r.win.storeTurnResultBinding(ctx, sess, r.actor, seq, res.Value) {
+			valueBound = true
+		}
+	}
+
+	var toolErr *agent.ToolError
+	if res.Error != nil {
+		toolErr = &agent.ToolError{
+			Status:   string(res.Error.Status),
+			Message:  res.Error.Message,
+			Filename: res.Error.Filename,
+			Line:     res.Error.Line,
+			Column:   res.Error.Column,
+			Stack:    res.Error.Stack,
+		}
+	} else if err != nil {
+		toolErr = &agent.ToolError{
+			Status:  string(res.Status),
+			Message: err.Error(),
+		}
+	}
 
 	turn := PublicTurn{
-		Actor:       r.actor,
-		FloorDepth:  r.floorDepth,
-		Code:        req.Code,
-		IsHuman:     false,
-		Status:      res.Status,
-		HasResult:   res.HasResult,
-		Result:      res.Value,
-		IsNull:      res.IsNull,
-		IsUndefined: res.IsUndefined,
-		Preview:     res.Preview,
-		Truncated:   res.Truncated,
-		Logs:        res.Logs,
+		TurnSeq:        seq,
+		Actor:          r.actor,
+		FloorDepth:     r.floorDepth,
+		Code:           req.Code,
+		IsHuman:        false,
+		Status:         res.Status,
+		HasResult:      res.HasResult,
+		Result:         res.Value,
+		ValueAvailable: valueBound,
+		IsNull:         res.IsNull,
+		IsUndefined:    res.IsUndefined,
+		Preview:        res.Preview,
+		Truncated:      res.Truncated,
+		Logs:           res.Logs,
+		LogsTruncated:  res.LogsTruncated,
+		LogsDropped:    res.LogsDropped,
+		Error:          toolErr,
 	}
-	if res.Error != nil {
-		turn.ErrorMessage = res.Error.Message
-	} else if err != nil {
-		turn.ErrorMessage = err.Error()
+	if toolErr != nil {
+		turn.ErrorMessage = toolErr.Message
 	}
-	seq := r.win.record.Append(turn)
+	r.win.record.Append(turn)
 
 	r.mu.Lock()
 	if r.callTurnSeq == nil {
 		r.callTurnSeq = make(map[string]int64)
 	}
-	r.callTurnSeq[req.CallID] = seq
-	r.mu.Unlock()
-
-	if res.HasResult && !res.IsUndefined && !res.Preview && !res.SessionClosed {
-		r.win.storeTurnResultBinding(ctx, r.actor, seq, res.Value)
+	if r.callValBound == nil {
+		r.callValBound = make(map[string]bool)
 	}
+	r.callTurnSeq[req.CallID] = seq
+	r.callValBound[req.CallID] = valueBound
+	r.mu.Unlock()
 
 	out := agent.ExecResult{
 		SessionID:               res.SessionID,
@@ -429,22 +691,7 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		BackgroundLogsDropped:   res.BackgroundLogsDropped,
 		StatePartial:            res.StatePartial,
 		SessionClosed:           res.SessionClosed || sess.Closed(),
-	}
-	if res.Error != nil {
-		out.Error = &agent.ToolError{
-			Status:   string(res.Error.Status),
-			Message:  res.Error.Message,
-			Filename: res.Error.Filename,
-			Line:     res.Error.Line,
-			Column:   res.Error.Column,
-			Stack:    res.Error.Stack,
-		}
-	}
-	if err != nil && out.Error == nil {
-		out.Error = &agent.ToolError{
-			Status:  out.Status,
-			Message: err.Error(),
-		}
+		Error:                   toolErr,
 	}
 	return out, err
 }

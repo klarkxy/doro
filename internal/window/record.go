@@ -1,11 +1,13 @@
 package window
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/tui"
 	"github.com/klarkxy/doro/mode"
 )
@@ -14,24 +16,32 @@ import (
 // Everything in PublicRecord is visible to both the human and Agent participants;
 // private Agent reasoning/thinking never enters PublicRecord.
 type PublicTurn struct {
-	TurnSeq       int64           `json:"turn_seq"`
-	Actor         string          `json:"actor"`
-	FloorDepth    int             `json:"floor_depth"`
-	Timestamp     time.Time       `json:"timestamp"`
-	Code          string          `json:"code"`
-	IsHuman       bool            `json:"is_human"`
-	IsCommentOnly bool            `json:"is_comment_only,omitempty"`
-	Status        mode.Status     `json:"status"`
-	HasResult     bool            `json:"has_result,omitempty"`
-	Result        any             `json:"result,omitempty"`
-	IsNull        bool            `json:"is_null,omitempty"`
-	IsUndefined   bool            `json:"is_undefined,omitempty"`
-	Preview       bool            `json:"preview,omitempty"`
-	Truncated     bool            `json:"truncated,omitempty"`
-	Logs          []mode.LogEntry `json:"logs,omitempty"`
-	ErrorMessage  string          `json:"error_message,omitempty"`
-	// FoldedResult and FoldedLines mirror the exact screen-folded view so Agent
-	// context matches what the human sees on screen.
+	TurnSeq        int64            `json:"turn_seq"`
+	Actor          string           `json:"actor"`
+	FloorDepth     int              `json:"floor_depth"`
+	Timestamp      time.Time        `json:"timestamp"`
+	Code           string           `json:"code"`
+	CommentText    string           `json:"comment_text,omitempty"`
+	IsHuman        bool             `json:"is_human"`
+	IsCommentOnly  bool             `json:"is_comment_only,omitempty"`
+	Status         mode.Status      `json:"status"`
+	HasResult      bool             `json:"has_result,omitempty"`
+	Result         any              `json:"result,omitempty"`
+	ValueAvailable bool             `json:"value_available,omitempty"`
+	IsNull         bool             `json:"is_null,omitempty"`
+	IsUndefined    bool             `json:"is_undefined,omitempty"`
+	Preview        bool             `json:"preview,omitempty"`
+	Truncated      bool             `json:"truncated,omitempty"`
+	Logs           []mode.LogEntry  `json:"logs,omitempty"`
+	LogsTruncated  bool             `json:"logs_truncated,omitempty"`
+	LogsDropped    int              `json:"logs_dropped,omitempty"`
+	BackgroundLogs bool             `json:"background_logs,omitempty"`
+	ErrorMessage   string           `json:"error_message,omitempty"`
+	Error          *agent.ToolError `json:"error,omitempty"`
+	// FoldedCode, FoldedResult, and FoldedLines freeze the screen-folded view at
+	// append time so immutable scrollback and Agent context remain identical even
+	// if session.set({ fold }) changes thresholds later.
+	FoldedCode   string `json:"folded_code,omitempty"`
 	FoldedResult string `json:"folded_result,omitempty"`
 	FoldedLines  int    `json:"folded_lines,omitempty"`
 }
@@ -56,16 +66,25 @@ func NewPublicRecord(r *tui.Renderer) *PublicRecord {
 	}
 }
 
-// Append adds a turn to the shared public record, computing its screen-aligned
-// folded summary and returning its monotonic public turn sequence number.
+// NextSeq reserves the next monotonic public turn sequence number without
+// appending yet (so in-turn expression capture can bind `_n` to the exact seq).
+func (p *PublicRecord) NextSeq() int64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.nextSeq++
+	return p.nextSeq
+}
+
+// Append adds a turn to the shared public record, freezing its screen-aligned
+// folded code & result views and returning its monotonic public turn sequence.
 func (p *PublicRecord) Append(turn PublicTurn) int64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if turn.TurnSeq <= p.nextSeq {
+	if turn.TurnSeq <= 0 {
 		p.nextSeq++
 		turn.TurnSeq = p.nextSeq
-	} else {
+	} else if turn.TurnSeq > p.nextSeq {
 		p.nextSeq = turn.TurnSeq
 	}
 	if turn.Timestamp.IsZero() {
@@ -74,14 +93,32 @@ func (p *PublicRecord) Append(turn PublicTurn) int64 {
 	if len(turn.Logs) > 0 {
 		turn.Logs = append([]mode.LogEntry(nil), turn.Logs...)
 	}
+	if turn.Error != nil {
+		cpErr := *turn.Error
+		if len(cpErr.Stack) > 0 {
+			cpErr.Stack = append([]mode.StackFrame(nil), cpErr.Stack...)
+		}
+		turn.Error = &cpErr
+		if turn.ErrorMessage == "" {
+			turn.ErrorMessage = cpErr.Message
+		}
+	}
 
+	plainRenderer := p.plainMirrorRenderer()
+	if turn.Code != "" {
+		// Use turnIndex=0 for code blocks (matching screen EventToolCallStart) so
+		// code fold notices never point to the result slot `_n`.
+		renderedCode, _ := plainRenderer.RenderCodeBlock(turn.Actor, turn.FloorDepth, turn.Code, 0, turn.IsHuman)
+		turn.FoldedCode = tui.StripANSI(renderedCode)
+	}
 	if turn.HasResult {
-		// Use an uncolored copy of current fold thresholds so Agent context and
-		// stored folded views contain clean plain text matching screen folding.
-		plainRenderer := p.plainMirrorRenderer()
+		turnIdx := 0
+		if turn.ValueAvailable {
+			turnIdx = int(turn.TurnSeq)
+		}
 		folded, hidden := plainRenderer.RenderResult(turn.Result, tui.ResultRenderOptions{
-			FloorDepth:  0,
-			TurnIndex:   int(turn.TurnSeq),
+			FloorDepth:  turn.FloorDepth,
+			TurnIndex:   turnIdx,
 			IsUndefined: turn.IsUndefined,
 			IsNull:      turn.IsNull,
 			Preview:     turn.Preview,
@@ -97,15 +134,10 @@ func (p *PublicRecord) Append(turn PublicTurn) int64 {
 }
 
 func (p *PublicRecord) plainMirrorRenderer() *tui.Renderer {
-	// Derive an uncolored renderer with the exact same fold thresholds as p.renderer.
-	cfg := tui.RenderConfig{Color: false}
 	if p.renderer != nil {
-		// Copy live fold thresholds via snapshot helper? Since Renderer fields are
-		// private to package tui, RenderResult + StripANSI guarantees 100% identical
-		// folding thresholds even after dynamic session.set({ fold }) updates!
 		return p.renderer
 	}
-	return tui.NewRenderer(nil, cfg)
+	return tui.NewRenderer(nil, tui.RenderConfig{Color: false})
 }
 
 // Get returns the recorded PublicTurn for turnSeq.
@@ -116,14 +148,24 @@ func (p *PublicRecord) Get(turnSeq int64) (PublicTurn, bool) {
 	if !ok || idx < 0 || idx >= len(p.turns) {
 		return PublicTurn{}, false
 	}
-	cp := p.turns[idx]
-	if len(cp.Logs) > 0 {
-		cp.Logs = append([]mode.LogEntry(nil), cp.Logs...)
-	}
-	return cp, true
+	return clonePublicTurn(p.turns[idx]), true
 }
 
-// LastSeq returns the highest recorded turn sequence number (0 if empty).
+func clonePublicTurn(t PublicTurn) PublicTurn {
+	if len(t.Logs) > 0 {
+		t.Logs = append([]mode.LogEntry(nil), t.Logs...)
+	}
+	if t.Error != nil {
+		cp := *t.Error
+		if len(cp.Stack) > 0 {
+			cp.Stack = append([]mode.StackFrame(nil), cp.Stack...)
+		}
+		t.Error = &cp
+	}
+	return t
+}
+
+// LastSeq returns the highest allocated/recorded turn sequence number (0 if empty).
 func (p *PublicRecord) LastSeq() int64 {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -144,11 +186,7 @@ func (p *PublicRecord) Since(afterSeq int64) []PublicTurn {
 	var out []PublicTurn
 	for _, t := range p.turns {
 		if t.TurnSeq > afterSeq {
-			cp := t
-			if len(cp.Logs) > 0 {
-				cp.Logs = append([]mode.LogEntry(nil), cp.Logs...)
-			}
-			out = append(out, cp)
+			out = append(out, clonePublicTurn(t))
 		}
 	}
 	return out
@@ -168,63 +206,119 @@ func (p *PublicRecord) History(limit int) []PublicTurn {
 	}
 	out := make([]PublicTurn, 0, len(p.turns)-start)
 	for _, t := range p.turns[start:] {
-		cp := t
-		if len(cp.Logs) > 0 {
-			cp.Logs = append([]mode.LogEntry(nil), cp.Logs...)
-		}
-		out = append(out, cp)
+		out = append(out, clonePublicTurn(t))
 	}
 	return out
 }
 
-// Reset clears recorded public turns (preserving the renderer reference).
-func (p *PublicRecord) Reset() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.turns = nil
-	p.bySeq = make(map[int64]int)
-	p.nextSeq = 0
+// FormatTurnsForAgent formats newly observed public turns using the exact same
+// screen-aligned folding, logs, and error formatting without a byte cap.
+func (p *PublicRecord) FormatTurnsForAgent(turns []PublicTurn) string {
+	return p.FormatTurnsForAgentWithBudget(turns, 0)
 }
 
-// FormatTurnsForAgent formats a slice of newly observed public turns using the
-// exact same folding as the screen so Agent sees what the human sees.
-func (p *PublicRecord) FormatTurnsForAgent(turns []PublicTurn) string {
+// FormatTurnsForAgentWithBudget formats newly observed public turns using the
+// exact screen-aligned rendering. When maxBytes > 0 and the formatted turns
+// exceed maxBytes, older turns are omitted in favor of the most recent turns
+// with an explicit range notice pointing to session.history() / session.show(n).
+func (p *PublicRecord) FormatTurnsForAgentWithBudget(turns []PublicTurn, maxBytes int) string {
 	if len(turns) == 0 {
 		return ""
 	}
+
+	rendered := make([]string, len(turns))
+	for i, t := range turns {
+		rendered[i] = p.formatSingleTurnForAgent(t)
+	}
+
+	header := "[Recent shared window activity (folded identically to screen; inspect full values via _n, session.show(n), or session.history())]"
+
+	startIdx := 0
+	if maxBytes > 0 {
+		total := len(header) + 1
+		keepFrom := len(rendered)
+		for i := len(rendered) - 1; i >= 0; i-- {
+			entryCost := len(rendered[i]) + 1
+			if total+entryCost > maxBytes && keepFrom < len(rendered) {
+				break
+			}
+			total += entryCost
+			keepFrom = i
+		}
+		startIdx = keepFrom
+	}
+
 	var b strings.Builder
-	b.WriteString("[Recent shared window activity (folded identically to screen; inspect full values via _n, session.show(n), or session.history())]\n")
-	for _, t := range turns {
-		codeRendered := p.renderFoldedCodeForAgent(t)
-		b.WriteString(codeRendered)
+	b.WriteString(header)
+	b.WriteByte('\n')
+	if startIdx > 0 {
+		fmt.Fprintf(&b, "[omitted turns #%d..#%d due to context budget; inspect via session.history() or session.show(n)]\n",
+			turns[0].TurnSeq, turns[startIdx-1].TurnSeq)
+	}
+	for i := startIdx; i < len(rendered); i++ {
+		if rendered[i] == "" {
+			continue
+		}
+		b.WriteString(rendered[i])
 		b.WriteByte('\n')
-		for _, entry := range t.Logs {
-			if entry.Level != "" && entry.Level != "log" {
-				fmt.Fprintf(&b, "[%s] %s\n", entry.Level, entry.Message)
-			} else {
-				fmt.Fprintf(&b, "%s\n", entry.Message)
-			}
-		}
-		if t.HasResult {
-			res := tui.StripANSI(t.FoldedResult)
-			if res != "" {
-				b.WriteString(res)
-				b.WriteByte('\n')
-			}
-		}
-		if t.ErrorMessage != "" {
-			fmt.Fprintf(&b, "error: %s\n", t.ErrorMessage)
-		}
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
 
-func (p *PublicRecord) renderFoldedCodeForAgent(t PublicTurn) string {
-	if p.renderer != nil {
-		rendered, _ := p.renderer.RenderCodeBlock(t.Actor, t.FloorDepth, t.Code, int(t.TurnSeq), t.IsHuman)
-		return tui.StripANSI(rendered)
+func (p *PublicRecord) formatSingleTurnForAgent(t PublicTurn) string {
+	r := p.plainMirrorRenderer()
+	var b strings.Builder
+
+	if t.FoldedCode != "" {
+		b.WriteString(t.FoldedCode)
+		b.WriteByte('\n')
+	} else if t.Code != "" {
+		rendered, _ := r.RenderCodeBlock(t.Actor, t.FloorDepth, t.Code, 0, t.IsHuman)
+		b.WriteString(tui.StripANSI(rendered))
+		b.WriteByte('\n')
 	}
-	return fmt.Sprintf("%s › %s", t.Actor, t.Code)
+
+	if len(t.Logs) > 0 || t.LogsTruncated || t.LogsDropped > 0 {
+		logs := tui.StripANSI(r.RenderLogs(t.FloorDepth, t.Logs, t.LogsTruncated, t.LogsDropped, t.BackgroundLogs))
+		if logs != "" {
+			b.WriteString(logs)
+			b.WriteByte('\n')
+		}
+	}
+
+	if t.HasResult {
+		res := tui.StripANSI(t.FoldedResult)
+		if res != "" {
+			b.WriteString(res)
+			b.WriteByte('\n')
+		}
+	}
+
+	if t.Error != nil || t.ErrorMessage != "" {
+		errInfo := tui.ErrorInfo{
+			Status:  string(t.Status),
+			Message: t.ErrorMessage,
+			Source:  t.Code,
+		}
+		if t.Error != nil {
+			if t.Error.Status != "" {
+				errInfo.Status = t.Error.Status
+			}
+			if t.Error.Message != "" {
+				errInfo.Message = t.Error.Message
+			}
+			errInfo.Filename = t.Error.Filename
+			errInfo.Line = t.Error.Line
+			errInfo.Column = t.Error.Column
+			errInfo.Stack = t.Error.Stack
+		}
+		errRendered := tui.StripANSI(r.RenderError(errInfo, t.FloorDepth))
+		if errRendered != "" {
+			b.WriteString(errRendered)
+			b.WriteByte('\n')
+		}
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 // ExportJS exports the full public session transcript as clean, commented,
@@ -232,26 +326,70 @@ func (p *PublicRecord) renderFoldedCodeForAgent(t PublicTurn) string {
 func (p *PublicRecord) ExportJS() string {
 	p.mu.RLock()
 	turns := make([]PublicTurn, len(p.turns))
-	copy(turns, p.turns)
+	for i, t := range p.turns {
+		turns[i] = clonePublicTurn(t)
+	}
 	p.mu.RUnlock()
 
 	var b strings.Builder
 	b.WriteString("// Exported doro session\n")
 	for _, t := range turns {
 		b.WriteByte('\n')
-		fmt.Fprintf(&b, "// [turn %d] %s", t.TurnSeq, t.Actor)
+		fmt.Fprintf(&b, "// [turn %d] %s", t.TurnSeq, sanitizeJSLineComment(t.Actor))
 		if t.FloorDepth > 0 {
 			fmt.Fprintf(&b, " (depth %d)", t.FloorDepth)
 		}
 		b.WriteByte('\n')
+
 		code := strings.TrimRight(strings.ReplaceAll(t.Code, "\r\n", "\n"), "\n")
-		if code != "" {
+		if t.IsCommentOnly && strings.TrimSpace(t.CommentText) != "" {
+			if code != "" {
+				b.WriteString(code)
+				b.WriteByte('\n')
+			}
+			if quoted, err := json.Marshal(t.CommentText); err == nil {
+				fmt.Fprintf(&b, "await doro.ask(%s);\n", string(quoted))
+			}
+		} else if code != "" {
 			b.WriteString(code)
 			b.WriteByte('\n')
 		}
+
+		if t.HasResult {
+			summary := sanitizeJSLineComment(summarizeResultForExport(t))
+			if summary != "" {
+				fmt.Fprintf(&b, "// => %s\n", summary)
+			}
+		}
 		if t.ErrorMessage != "" {
-			fmt.Fprintf(&b, "// error: %s\n", strings.ReplaceAll(t.ErrorMessage, "\n", " "))
+			fmt.Fprintf(&b, "// error: %s\n", sanitizeJSLineComment(t.ErrorMessage))
 		}
 	}
 	return b.String()
+}
+
+func summarizeResultForExport(t PublicTurn) string {
+	if t.IsUndefined {
+		return "undefined"
+	}
+	if t.IsNull {
+		return "null"
+	}
+	if raw, err := json.Marshal(t.Result); err == nil {
+		return string(raw)
+	}
+	return fmt.Sprint(t.Result)
+}
+
+// sanitizeJSLineComment neutralizes every ECMAScript LineTerminator
+// (\r, \n, U+2028, U+2029) so untrusted text can never break out of a `//` line comment.
+func sanitizeJSLineComment(s string) string {
+	repl := strings.NewReplacer(
+		"\r\n", " ",
+		"\r", " ",
+		"\n", " ",
+		"\u2028", " ",
+		"\u2029", " ",
+	)
+	return repl.Replace(s)
 }

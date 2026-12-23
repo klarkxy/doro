@@ -14,6 +14,7 @@ import (
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/llm"
+	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/internal/tui"
 	"github.com/klarkxy/doro/mode"
 )
@@ -81,16 +82,17 @@ func TestCommentSugarDoroAskAndResultBinding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("comment ask turn failed: %v", err)
 	}
-	// Agent ran 1 tool call (Turn 2 in PublicRecord), outer comment turn recorded as Turn 3 with result "42".
-	if out2.TurnIndex != 3 {
-		t.Fatalf("outer comment turn index = %d, want 3", out2.TurnIndex)
+	// Outer comment turn starts as Turn 2 (doro's nested run_code is Turn 3),
+	// and outer Turn 2 receives doro's final answer "42" bound to `_2`.
+	if out2.TurnIndex != 2 {
+		t.Fatalf("outer comment turn index = %d, want 2", out2.TurnIndex)
 	}
 
-	// Verify `_3` holds doro's final answer "42" and human can immediately process it in JS!
+	// Verify `_2` holds doro's final answer "42" and human can immediately process it in JS!
 	var finalResult any
 	_, err = win.Submit(context.Background(), tui.SubmitRequest{
 		Actor: "user",
-		Code:  "Number(_3) + 8 + doubled",
+		Code:  "Number(_2) + 8 + doubled",
 	}, func(ev tui.WindowEvent) error {
 		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
 			finalResult = ev.ToolResult.Result
@@ -101,7 +103,7 @@ func TestCommentSugarDoroAskAndResultBinding(t *testing.T) {
 		t.Fatalf("turn 4 failed: %v", err)
 	}
 	if finalResult != int64(92) { // 42 + 8 + 42
-		t.Fatalf("Number(_3) + 8 + doubled = %#v, want 92", finalResult)
+		t.Fatalf("Number(_2) + 8 + doubled = %#v, want 92", finalResult)
 	}
 
 	// Private thinking must never appear in PublicRecord.
@@ -177,7 +179,7 @@ func TestNestedUserAskTUIAndUnattendedAndCycle(t *testing.T) {
 		}
 	})
 
-	t.Run("unattended_mode_throws_catchable_error_and_user_has_no_agent_methods", func(t *testing.T) {
+	t.Run("self_ask_rejected_with_err_ask_cycle_and_user_has_no_agent_methods", func(t *testing.T) {
 		win, err := New(Config{
 			UserAsker: UnattendedUserAsker("-p"),
 		})
@@ -225,9 +227,9 @@ func TestNestedUserAskTUIAndUnattendedAndCycle(t *testing.T) {
 				t.Errorf("user must not expose %s, got %v", forbidden, m[forbidden])
 			}
 		}
-		// Calling user.ask() from top-level user triggers ErrAskCycle, so test from doro -> user.ask() in unattended mode!
-		if !strings.Contains(m["askErr"].(string), "cyclic") && !strings.Contains(m["askErr"].(string), "unattended") {
-			t.Fatalf("unexpected askErr: %q", m["askErr"])
+		// Calling user.ask() from top-level user must strictly trigger ErrAskCycle.
+		if !strings.Contains(strings.ToLower(m["askErr"].(string)), strings.ToLower(mode.ErrAskCycle.Error())) {
+			t.Fatalf("expected ErrAskCycle (%q), got %q", mode.ErrAskCycle.Error(), m["askErr"])
 		}
 	})
 
@@ -306,12 +308,18 @@ func TestIncrementalFoldedContextAndSessionShowSaveReset(t *testing.T) {
 
 	renderer := tui.NewRenderer(nil, tui.RenderConfig{Color: false, ResultFoldLines: 3})
 	workDir := t.TempDir()
+	guard, err := preset.NewPathGuard([]string{workDir}, true, preset.PathGuardConfig{})
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
 	win, err := New(Config{
 		Renderer:          renderer,
 		WorkDir:           workDir,
 		Presets:           []string{"coding"},
+		Capabilities:      []string{"fs", "exec"},
 		RegisteredModules: []string{"fs", "exec"},
 		TrustMode:         true,
+		SaveFileFunc:      PathGuardedSaveFileFunc(guard),
 		Agent: &DoroConfig{
 			Client:        mock,
 			Model:         "model-a",
@@ -434,7 +442,15 @@ func TestIncrementalFoldedContextAndSessionShowSaveReset(t *testing.T) {
 		t.Fatalf("unexpected doro status after set+forget: %+v", win.Doro().Status())
 	}
 
-	// Verify `session.reset()` wipes variables & public record cleanly.
+	// Verify `session.reset()` wipes live VM variables, increments vm_generation,
+	// and preserves logical session_id & PublicRecord history (API.md:143).
+	beforeStatus, err := win.sessionStatus()
+	if err != nil {
+		t.Fatalf("sessionStatus before reset: %v", err)
+	}
+	beforeLen := win.Record().Len()
+	beforeID := beforeStatus["session_id"].(string)
+
 	_, err = win.Submit(context.Background(), tui.SubmitRequest{
 		Actor: "user",
 		Code:  `await session.reset()`,
@@ -442,8 +458,15 @@ func TestIncrementalFoldedContextAndSessionShowSaveReset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("session.reset: %v", err)
 	}
-	if win.Record().Len() != 0 {
-		t.Fatalf("PublicRecord not cleared after session.reset(): len=%d", win.Record().Len())
+	if win.Record().Len() <= beforeLen {
+		t.Fatalf("PublicRecord must be preserved across session.reset(): before=%d after=%d", beforeLen, win.Record().Len())
+	}
+	afterStatus, err := win.sessionStatus()
+	if err != nil {
+		t.Fatalf("sessionStatus after reset: %v", err)
+	}
+	if afterStatus["session_id"] != beforeID || afterStatus["vm_generation"] != 2 {
+		t.Fatalf("expected same session_id=%q and vm_generation=2 after reset, got: %+v", beforeID, afterStatus)
 	}
 	var afterReset any
 	_, err = win.Submit(context.Background(), tui.SubmitRequest{
@@ -566,9 +589,24 @@ func TestPureREPLModeNoModelCommentNoticeOnce(t *testing.T) {
 }
 
 func TestWindowHostSessionControlAndTUIRunIntegration(t *testing.T) {
-	mgr, err := host.NewManager(host.Config{DisableReaper: true})
+	// HostSessionControl without HostBridge must be rejected (prevents split-brain VMs).
+	mgrPlain, err := host.NewManager(host.Config{DisableReaper: true})
 	if err != nil {
 		t.Fatalf("host.NewManager: %v", err)
+	}
+	defer mgrPlain.Close()
+	if _, err := New(Config{HostSessionControl: mgrPlain.SessionControl(host.SessionKey{Name: "x"})}); err == nil {
+		t.Fatalf("expected error when HostSessionControl is set without HostBridge")
+	}
+
+	// HostBridge + HostSessionControl executes Window directly on host.Manager's live VM.
+	bridge := NewHostBridge(mode.Options{})
+	mgr, err := host.NewManager(host.Config{
+		DisableReaper: true,
+		VMFactory:     bridge.VMFactory(),
+	})
+	if err != nil {
+		t.Fatalf("host.NewManager(bridge): %v", err)
 	}
 	defer mgr.Close()
 
@@ -579,7 +617,10 @@ func TestWindowHostSessionControlAndTUIRunIntegration(t *testing.T) {
 	ctrl := mgr.SessionControl(key)
 
 	var outBuf, errBuf bytes.Buffer
+	sharedRenderer := tui.NewRenderer(&outBuf, tui.RenderConfig{Color: false, ResultFoldLines: 10})
 	win, err := New(Config{
+		Renderer:           sharedRenderer,
+		HostBridge:         bridge,
 		HostSessionControl: ctrl,
 		UserAsker:          ACPUserAsker(func(_ context.Context, q string, _ bool) (string, error) { return "acp:" + q, nil }),
 	})
@@ -588,23 +629,51 @@ func TestWindowHostSessionControlAndTUIRunIntegration(t *testing.T) {
 	}
 	defer win.Close()
 
-	// Run directly through tui.Run()!
-	script := "const info = await session.archive();\ninfo.name\n"
+	// Run directly through tui.Run() with shared Renderer, verify session.archive().name
+	// and verify session.set({ result_fold: 2 }) immediately folds output on tui.Run's stdout!
+	script := "const info = await session.archive();\ninfo.name\nsession.set({ result_fold: 2 })\nArray.from({length: 5}, (_, i) => 'R' + (i + 1)).join('\\n')\n"
 	if err := tui.Run(context.Background(), tui.Config{
 		Stdin:     strings.NewReader(script),
 		Stdout:    &outBuf,
 		Stderr:    &errBuf,
 		PlainMode: true,
+		Renderer:  sharedRenderer,
 		Backend:   win,
 	}); err != nil {
 		t.Fatalf("tui.Run: %v", err)
 	}
-	if !strings.Contains(outBuf.String(), "'main'") {
-		t.Fatalf("expected session.archive().name == 'main' in TUI output, got:\n%s\nstderr:\n%s", outBuf.String(), errBuf.String())
+	gotOut := outBuf.String()
+	if !strings.Contains(gotOut, "'main'") {
+		t.Fatalf("expected session.archive().name == 'main' in TUI output, got:\n%s\nstderr:\n%s", gotOut, errBuf.String())
+	}
+	if !strings.Contains(gotOut, "R1\nR2\n…已折叠 3 行") {
+		t.Fatalf("expected session.set({ result_fold: 2 }) to fold TUI stdout immediately, got:\n%s", gotOut)
+	}
+
+	// Verify HostSessionControl reset replaces the exact same VM (vm_generation increments).
+	if _, err := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: "const liveVar = 99; liveVar"}, nil); err != nil {
+		t.Fatalf("define liveVar: %v", err)
+	}
+	if _, err := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: "await session.reset()"}, nil); err != nil {
+		t.Fatalf("host session.reset: %v", err)
+	}
+	st, err := win.sessionStatus()
+	if err != nil || st["vm_generation"] != 2 {
+		t.Fatalf("expected vm_generation=2 after host reset, got st=%+v err=%v", st, err)
+	}
+	var afterHostReset any
+	_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: "typeof liveVar"}, func(ev tui.WindowEvent) error {
+		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+			afterHostReset = ev.ToolResult.Result
+		}
+		return nil
+	})
+	if afterHostReset != "undefined" {
+		t.Fatalf("liveVar survived host reset: %#v", afterHostReset)
 	}
 }
 
-func TestAskCycleRejectionAndSecretRedaction(t *testing.T) {
+func TestAskCycleRejectionSecretUnsupportedAndFrozenGlobals(t *testing.T) {
 	// 1. doro trying to call doro.ask() must fail with mode.ErrAskCycle.
 	mock := llm.NewMockClient(
 		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
@@ -656,23 +725,23 @@ func TestAskCycleRejectionAndSecretRedaction(t *testing.T) {
 		t.Fatalf("expected ask cycle error (%q), got: %v", mode.ErrAskCycle.Error(), cycleOut)
 	}
 
-	// Verify secret:true user.ask via JSONEventUserAsker + TUIUserAsker emits EventAskPrompt
-	// and does not leak secret into PublicRecord.
+	// Verify user.ask({ secret: true }) is explicitly rejected until secret handles (#82) land.
 	secretMock := llm.NewMockClient(
 		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 			tc := llm.ToolCall{
 				ID:        "tc-sec",
 				Name:      agent.DefaultToolName,
-				Arguments: json.RawMessage(`{"code":"const pw = await user.ask('enter token', { secret: true }); pw.length"}`),
+				Arguments: json.RawMessage(`{"code":"let errMsg = ''; try { await user.ask('enter token', { secret: true }); } catch (e) { errMsg = e.message; } errMsg"}`),
 			}
 			_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
 			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonToolUse})
 			return llm.Response{ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
 		},
 		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
-			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "got length"})
+			tr := lastToolResultText(req)
+			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: tr})
 			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
-			return llm.Response{Content: "got length", StopReason: llm.StopReasonEndTurn}, nil
+			return llm.Response{Content: tr, StopReason: llm.StopReasonEndTurn}, nil
 		},
 	)
 	var emittedAskEvents []tui.WindowEvent
@@ -693,24 +762,28 @@ func TestAskCycleRejectionAndSecretRedaction(t *testing.T) {
 	}
 	defer winSec.Close()
 
-	_, err = winSec.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `await doro.ask("need secret")`}, nil)
+	var secOut any
+	_, err = winSec.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `await doro.ask("need secret")`}, func(ev tui.WindowEvent) error {
+		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil && ev.Actor == "user" {
+			secOut = ev.ToolResult.Result
+		}
+		return nil
+	})
 	if err != nil {
 		t.Fatalf("Submit secret ask: %v", err)
 	}
-	if len(emittedAskEvents) != 1 || emittedAskEvents[0].Type != tui.EventAskPrompt || emittedAskEvents[0].AskPrompt == nil ||
-		!emittedAskEvents[0].AskPrompt.Secret || emittedAskEvents[0].AskPrompt.Question != "enter token" {
-		t.Fatalf("unexpected emitted JSON ask events: %+v", emittedAskEvents)
+	if !strings.Contains(secOut.(string), "secret handles") {
+		t.Fatalf("expected ErrSecretUnsupported message, got: %v", secOut)
 	}
-	exported := winSec.Record().ExportJS()
-	if strings.Contains(exported, "my-secret-123") {
-		t.Fatalf("secret reply must NOT appear in PublicRecord/ExportJS:\n%s", exported)
+	if len(emittedAskEvents) != 0 {
+		t.Fatalf("rejected secret ask must not emit prompt event, got: %+v", emittedAskEvents)
 	}
 
-	// Verify frozen globals and snake_case status fields.
+	// Verify frozen globals, snake_case status fields, and zero-value numeric fields present in doro.status().
 	var meta any
 	_, err = win.Submit(context.Background(), tui.SubmitRequest{
 		Actor: "user",
-		Code:  `({ frozen: Object.isFrozen(session) && Object.isFrozen(user) && Object.isFrozen(doro), doroModel: doro.status().model, userKind: user.status().kind, sessPresets: session.status().presets })`,
+		Code:  `({ frozen: Object.isFrozen(session) && Object.isFrozen(user) && Object.isFrozen(doro), doroStatus: doro.status(), userKind: user.status().kind, sessPresets: session.status().presets, hasSave: typeof session.save })`,
 	}, func(ev tui.WindowEvent) error {
 		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
 			meta = ev.ToolResult.Result
@@ -721,7 +794,357 @@ func TestAskCycleRejectionAndSecretRedaction(t *testing.T) {
 		t.Fatalf("Submit meta check: %v", err)
 	}
 	m, ok := meta.(map[string]any)
-	if !ok || m["frozen"] != true || m["doroModel"] != "m1" || m["userKind"] != "human" {
+	if !ok || m["frozen"] != true || m["userKind"] != "human" || m["hasSave"] != "undefined" {
 		t.Fatalf("unexpected frozen/status meta: %#v", meta)
 	}
+	ds := m["doroStatus"].(map[string]any)
+	if ds["model"] != "m1" {
+		t.Fatalf("doro.status().model = %v, want m1", ds["model"])
+	}
+	if _, hasCtx := ds["context_messages"]; !hasCtx {
+		t.Fatalf("doro.status() missing context_messages: %+v", ds)
+	}
+}
+
+func TestMargoRegressionFixes(t *testing.T) {
+	t.Run("save_pathguard_blocks_escape_and_sensitive_files", func(t *testing.T) {
+		workDir := t.TempDir()
+		guard, err := preset.NewPathGuard([]string{workDir}, true, preset.PathGuardConfig{})
+		if err != nil {
+			t.Fatalf("NewPathGuard: %v", err)
+		}
+		win, err := New(Config{
+			WorkDir:      workDir,
+			SaveFileFunc: PathGuardedSaveFileFunc(guard),
+		})
+		if err != nil {
+			t.Fatalf("window.New: %v", err)
+		}
+		defer win.Close()
+
+		var res any
+		_, err = win.Submit(context.Background(), tui.SubmitRequest{
+			Actor: "user",
+			Code: `
+				const results = {};
+				for (const [k, p] of Object.entries({
+					escape: "../outside.js",
+					dotEnv: ".env",
+					dotGit: ".git/config",
+					ok: "sub/session.js"
+				})) {
+					try {
+						await session.save(p);
+						results[k] = "OK";
+					} catch (e) {
+						results[k] = "ERR:" + e.message;
+					}
+				}
+				results
+			`,
+		}, func(ev tui.WindowEvent) error {
+			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+				res = ev.ToolResult.Result
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("Submit: %v", err)
+		}
+		m := res.(map[string]any)
+		for _, blocked := range []string{"escape", "dotEnv", "dotGit"} {
+			if !strings.HasPrefix(m[blocked].(string), "ERR:") {
+				t.Fatalf("expected %s to be blocked by PathGuard, got %v", blocked, m[blocked])
+			}
+		}
+		if m["ok"] != "OK" {
+			t.Fatalf("expected workspace-local save to succeed, got %v", m["ok"])
+		}
+	})
+
+	t.Run("mid_ask_doro_forget_is_not_overwritten", func(t *testing.T) {
+		var secondAskHistoryLen int
+		mock := llm.NewMockClient(
+			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+				tc := llm.ToolCall{
+					ID:        "tc-forget",
+					Name:      agent.DefaultToolName,
+					Arguments: json.RawMessage(`{"code":"doro.forget()"}`),
+				}
+				_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
+				_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonToolUse})
+				return llm.Response{ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
+			},
+			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+				_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "forgotten"})
+				_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
+				return llm.Response{Content: "forgotten", StopReason: llm.StopReasonEndTurn}, nil
+			},
+			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+				secondAskHistoryLen = len(req.Messages)
+				_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "fresh"})
+				_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
+				return llm.Response{Content: "fresh", StopReason: llm.StopReasonEndTurn}, nil
+			},
+		)
+		win, err := New(Config{
+			Agent: &DoroConfig{Client: mock, Model: "m1"},
+		})
+		if err != nil {
+			t.Fatalf("window.New: %v", err)
+		}
+		defer win.Close()
+
+		if _, err := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: "// forget yourself"}, nil); err != nil {
+			t.Fatalf("ask 1: %v", err)
+		}
+		if win.Doro().Status().ContextMessages != 0 {
+			t.Fatalf("expected 0 history messages after mid-ask doro.forget(), got %d", win.Doro().Status().ContextMessages)
+		}
+		if _, err := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: "// fresh ask"}, nil); err != nil {
+			t.Fatalf("ask 2: %v", err)
+		}
+		if secondAskHistoryLen != 1 {
+			t.Fatalf("expected fresh ask to have only 1 message (no stale history), got %d", secondAskHistoryLen)
+		}
+	})
+
+	t.Run("non_completed_stop_with_partial_text_fails_doro_ask", func(t *testing.T) {
+		mock := llm.NewMockClient(
+			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+				_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "partial half-finished answer"})
+				return llm.Response{}, errors.New("upstream stream reset")
+			},
+		)
+		win, err := New(Config{
+			Agent: &DoroConfig{Client: mock, Model: "m1"},
+		})
+		if err != nil {
+			t.Fatalf("window.New: %v", err)
+		}
+		defer win.Close()
+
+		var gotErr bool
+		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: "// partial fail"}, func(ev tui.WindowEvent) error {
+			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil && ev.Actor == "user" {
+				gotErr = ev.ToolResult.IsError
+			}
+			return nil
+		})
+		if !gotErr {
+			t.Fatalf("expected doro.ask with stream error + partial text to fail, got IsError=false")
+		}
+	})
+
+	t.Run("live_js_references_undefined_large_preview_and_user_underscore_override", func(t *testing.T) {
+		var askIdx int
+		answers := []string{"sharedObj", "new Map([['k', 7]])", "undefined", `"x".repeat(70000)`}
+		mock := llm.NewMockClient(
+			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+				tc := llm.ToolCall{
+					ID:   "tc-live",
+					Name: agent.DefaultToolName,
+					Arguments: json.RawMessage(`{"code":"const a1 = await user.ask('obj'); const a2 = await user.ask('map'); const a3 = await user.ask('undef'); const a4 = await user.ask('big'); ({ sameRef: a1 === sharedObj, mapVal: a2 instanceof Map && a2.get('k') === 7, isUndef: a3 === undefined, bigLen: a4.length })"}`),
+				}
+				_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
+				_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonToolUse})
+				return llm.Response{ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
+			},
+			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+				tr := lastToolResultText(req)
+				_ = emit(llm.Event{Type: llm.EventTextDelta, Text: tr})
+				_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
+				return llm.Response{Content: tr, StopReason: llm.StopReasonEndTurn}, nil
+			},
+		)
+		win, err := New(Config{
+			Agent: &DoroConfig{Client: mock, Model: "m1"},
+			UserAsker: TUIUserAsker(func(_ context.Context, _ int, _ string, _ bool) (string, error) {
+				ans := answers[askIdx]
+				askIdx++
+				return ans, nil
+			}),
+		})
+		if err != nil {
+			t.Fatalf("window.New: %v", err)
+		}
+		defer win.Close()
+
+		// Setup sharedObj + a >64KiB expression (triggers Preview) and verify `_2` retains live full string!
+		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `const sharedObj = { tag: "live" };`}, nil)
+		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `"Z".repeat(70000)`}, nil)
+
+		var previewCheck any
+		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `_2.length`}, func(ev tui.WindowEvent) error {
+			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+				previewCheck = ev.ToolResult.Result
+			}
+			return nil
+		})
+		if previewCheck != int64(70000) {
+			t.Fatalf("expected live _2.length == 70000 even after Preview, got %#v", previewCheck)
+		}
+
+		// User assigns `_ = 123`; subsequent turns must NOT overwrite `_`.
+		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `_ = 123`}, nil)
+		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `999`}, nil)
+		var underVal any
+		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `_`}, func(ev tui.WindowEvent) error {
+			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+				underVal = ev.ToolResult.Result
+			}
+			return nil
+		})
+		if underVal != int64(123) {
+			t.Fatalf("user-assigned `_` was overwritten: got %#v, want 123", underVal)
+		}
+
+		// Verify live object reference, Map, real JS undefined, and 70000-byte string across user.ask!
+		var liveOut any
+		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `// check live ask`}, func(ev tui.WindowEvent) error {
+			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil && ev.Actor == "user" {
+				liveOut = ev.ToolResult.Result
+			}
+			return nil
+		})
+		s := liveOut.(string)
+		if !strings.Contains(s, `"sameRef":true`) || !strings.Contains(s, `"mapVal":true`) ||
+			!strings.Contains(s, `"isUndef":true`) || !strings.Contains(s, `"bigLen":70000`) {
+			t.Fatalf("live JS user.ask check failed: %s", s)
+		}
+	})
+
+	t.Run("ctrl_c_during_nested_user_ask_aborts_doro_uncatchably", func(t *testing.T) {
+		mock := llm.NewMockClient(
+			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+				tc := llm.ToolCall{
+					ID:        "tc-ctrlc",
+					Name:      agent.DefaultToolName,
+					Arguments: json.RawMessage(`{"code":"let caught = false; try { await user.ask('waiting...'); } catch (e) { caught = true; } globalThis.swallowedCtrlC = caught; caught"}`),
+				}
+				_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
+				_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonToolUse})
+				return llm.Response{ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
+			},
+		)
+		win, err := New(Config{
+			Agent: &DoroConfig{Client: mock, Model: "m1"},
+			UserAsker: TUIUserAsker(func(_ context.Context, _ int, _ string, _ bool) (string, error) {
+				return "", tui.ErrInterrupted
+			}),
+		})
+		if err != nil {
+			t.Fatalf("window.New: %v", err)
+		}
+		defer win.Close()
+
+		var status string
+		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `// ask me`}, func(ev tui.WindowEvent) error {
+			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil && ev.Actor == "user" {
+				status = ev.ToolResult.Status
+			}
+			return nil
+		})
+		if status != string(mode.StatusInterrupted) && status != string(mode.StatusCanceled) {
+			t.Fatalf("expected interrupted/canceled status on nested Ctrl+C, got %q", status)
+		}
+		var swallowed any
+		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `typeof globalThis.swallowedCtrlC`}, func(ev tui.WindowEvent) error {
+			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+				swallowed = ev.ToolResult.Result
+			}
+			return nil
+		})
+		if swallowed != "undefined" {
+			t.Fatalf("doro try/catch must NOT swallow nested Ctrl+C: swallowedCtrlC=%v", swallowed)
+		}
+	})
+
+	t.Run("hard_interrupt_rebuilds_vm_and_session_close_exits", func(t *testing.T) {
+		win, err := New(Config{})
+		if err != nil {
+			t.Fatalf("window.New: %v", err)
+		}
+		defer win.Close()
+
+		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `const beforeHard = 77; beforeHard`}, nil)
+		if err := win.HardInterrupt(); err != nil {
+			t.Fatalf("HardInterrupt: %v", err)
+		}
+		// Next turn must rebuild a fresh VM (`vm_generation == 2`) cleanly rather than failing permanently.
+		var got any
+		_, err = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `({ prev: typeof beforeHard, gen: session.status().vm_generation })`}, func(ev tui.WindowEvent) error {
+			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+				got = ev.ToolResult.Result
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("Submit after HardInterrupt failed: %v", err)
+		}
+		m := got.(map[string]any)
+		if m["prev"] != "undefined" || m["gen"] != int64(2) {
+			t.Fatalf("unexpected state after HardInterrupt rebuild: %+v", m)
+		}
+
+		// Explicit session.close() sets Exit:true and subsequent Submit returns Exit:true + ErrClosed.
+		outClose, err := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `await session.close()`}, nil)
+		if err != nil || !outClose.Exit || !outClose.SessionClosed {
+			t.Fatalf("expected Exit=true SessionClosed=true from session.close(), got %+v err=%v", outClose, err)
+		}
+		outAfter, errAfter := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `1 + 1`}, nil)
+		if !errors.Is(errAfter, mode.ErrClosed) || !outAfter.Exit {
+			t.Fatalf("expected ErrClosed + Exit=true after close, got %+v err=%v", outAfter, errAfter)
+		}
+	})
+
+	t.Run("config_validation_empty_comment_export_sanitization_and_explicit_ask_dedup", func(t *testing.T) {
+		mock := llm.NewMockClient()
+		// Empty model & AllowedModels rejected.
+		if _, err := New(Config{Agent: &DoroConfig{Client: mock}}); err == nil {
+			t.Fatalf("expected error for Client with empty Model and AllowedModels")
+		}
+		// Actor name collision rejected.
+		if _, err := New(Config{HumanActor: "doro", Agent: &DoroConfig{Client: mock, Model: "m1"}}); err == nil {
+			t.Fatalf("expected error for HumanActor == Agent.Name")
+		}
+		// Strict AllowedModels does not silently include excluded cfg.Model.
+		winStrict, err := New(Config{Agent: &DoroConfig{Client: mock, Model: "legacy", AllowedModels: []string{"m1", "m2"}}})
+		if err != nil {
+			t.Fatalf("window.New(strict): %v", err)
+		}
+		defer winStrict.Close()
+		if _, err := winStrict.Doro().Set(map[string]any{"model": "legacy"}); !errors.Is(err, ErrModelNotAllowed) {
+			t.Fatalf("expected excluded initial model to be rejected, got %v", err)
+		}
+		// Empty-body comment (`//` / `/**/`) is a silent no-op.
+		before := winStrict.Record().Len()
+		if _, err := winStrict.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: "//   "}, nil); err != nil {
+			t.Fatalf("empty comment err: %v", err)
+		}
+		if winStrict.Record().Len() != before {
+			t.Fatalf("empty comment should not append to PublicRecord")
+		}
+
+		// ExportJS sanitizes \r, U+2028, U+2029 and emits runnable `await doro.ask(...)`.
+		rec := NewPublicRecord(nil)
+		rec.Append(PublicTurn{
+			Actor:         "user",
+			Code:          "// hello",
+			CommentText:   "hello",
+			IsHuman:       true,
+			IsCommentOnly: true,
+			Status:        mode.StatusCompleted,
+			HasResult:     true,
+			Result:        "world",
+			ErrorMessage:  "bad\rline\u2028break\u2029here",
+		})
+		exported := rec.ExportJS()
+		if !strings.Contains(exported, `await doro.ask("hello");`) {
+			t.Fatalf("ExportJS missing runnable await doro.ask:\n%s", exported)
+		}
+		if strings.ContainsAny(exported, "\r\u2028\u2029") {
+			t.Fatalf("ExportJS failed to sanitize JS line terminators:\n%q", exported)
+		}
+	})
 }

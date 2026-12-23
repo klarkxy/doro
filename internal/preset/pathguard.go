@@ -215,6 +215,9 @@ func canonicalizeOptionalDir(dir string) string {
 	if dir == "" {
 		return ""
 	}
+	if isAbsolutePathLike(dir) && !filepath.IsAbs(dir) {
+		return normalizeForMatch(dir)
+	}
 	if abs, err := filepath.Abs(dir); err == nil {
 		dir = abs
 	}

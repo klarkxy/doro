@@ -1,0 +1,417 @@
+// Package host decouples logical Sessions (L4) from physical JS runtime VMs (L5)
+// and implements the Host Hot VM Pool scheduler (L3).
+//
+// A logical Session has a 1 : 0..1 relationship with a physical VM:
+//   - StateHot:      1 live VM attached
+//   - StateArchived: 0 VMs attached; logical identity, CWD, Env, history, and archive metadata preserved
+//   - StateClosed:   terminal; VM closed and logical session removed from active management
+package host
+
+import (
+	"errors"
+	"fmt"
+	"maps"
+	"strings"
+	"time"
+
+	"github.com/klarkxy/doro/mode"
+)
+
+const (
+	// DefaultMaxHotVMs is the default maximum number of simultaneously live Hot VMs
+	// managed by a Host Manager. Zero disables the hot VM cap (unlimited).
+	DefaultMaxHotVMs = 64
+
+	// DefaultIdleTTL is the default foreground-inactivity duration after which an
+	// idle Hot session is automatically demoted to StateArchived. Zero disables TTL.
+	DefaultIdleTTL = 30 * time.Minute
+
+	// DefaultShutdownArchiveTimeout bounds archive hooks invoked during Manager.Close
+	// so a slow or stuck persistence store cannot hang host shutdown indefinitely.
+	DefaultShutdownArchiveTimeout = 10 * time.Second
+
+	// StatusSessionArchived is returned by Submit under WakeTwoBeat when a request
+	// hits an Archived session: a fresh VM is attached to the logical session, the
+	// submitted code is NOT executed on this turn, and the caller is notified.
+	StatusSessionArchived mode.Status = "session_archived"
+)
+
+// Sentinel errors returned by Manager operations.
+var (
+	// ErrPoolBusy indicates every Hot VM slot (up to MaxHotVMs) is simultaneously
+	// busy executing a foreground turn, so no idle VM can be demoted via LRU.
+	// Callers may retry once an active turn finishes.
+	ErrPoolBusy = errors.New("host: hot VM pool is busy")
+
+	// ErrSessionBusy indicates the target logical session is currently executing
+	// another foreground turn or exclusive lifecycle transition.
+	ErrSessionBusy = errors.New("host: session is busy")
+
+	// ErrSessionNotFound indicates no active or archived logical session exists for the key.
+	ErrSessionNotFound = errors.New("host: session not found")
+
+	// ErrSessionClosed indicates the target logical session was concurrently closed.
+	ErrSessionClosed = errors.New("host: session is closed")
+
+	// ErrInvalidSessionName indicates an empty or invalid logical session name.
+	ErrInvalidSessionName = errors.New("host: invalid session name")
+
+	// ErrHostClosed indicates the Host Manager has been closed.
+	ErrHostClosed = errors.New("host: manager is closed")
+)
+
+// PoolBusyError is a structured, retryable overload error wrapping ErrPoolBusy.
+type PoolBusyError struct {
+	MaxHotVMs int
+	HotVMs    int
+	BusyVMs   int
+}
+
+func (e *PoolBusyError) Error() string {
+	return fmt.Sprintf("%s (%d/%d hot VMs busy; retry after a running turn completes)", ErrPoolBusy.Error(), e.BusyVMs, e.MaxHotVMs)
+}
+
+// Unwrap returns ErrPoolBusy so errors.Is(err, ErrPoolBusy) matches.
+func (e *PoolBusyError) Unwrap() error { return ErrPoolBusy }
+
+// Retryable reports that callers may retry once a busy turn completes.
+func (e *PoolBusyError) Retryable() bool { return true }
+
+// SessionKey uniquely addresses a logical Session within a Host Manager.
+// Namespace isolates sessions across workspaces or projects (empty string is the default namespace).
+type SessionKey struct {
+	Namespace string `json:"namespace,omitempty"`
+	Name      string `json:"name"`
+}
+
+// Normalize trims surrounding whitespace from Namespace and Name and detaches
+// backing string memory so short names never pin large padded buffers.
+func (k SessionKey) Normalize() SessionKey {
+	ns := strings.TrimSpace(k.Namespace)
+	if ns != "" {
+		ns = strings.Clone(ns)
+	}
+	name := strings.TrimSpace(k.Name)
+	if name != "" {
+		name = strings.Clone(name)
+	}
+	return SessionKey{
+		Namespace: ns,
+		Name:      name,
+	}
+}
+
+// Validate checks that Name is non-empty after normalization.
+func (k SessionKey) Validate() error {
+	if strings.TrimSpace(k.Name) == "" {
+		return ErrInvalidSessionName
+	}
+	return nil
+}
+
+// String returns a human-readable display identifier for logs and notices.
+// File-backed ArchiveStore implementations should encode Namespace and Name separately
+// (e.g. via hashing or length-prefixed encoding) rather than using String() as a path.
+func (k SessionKey) String() string {
+	n := k.Normalize()
+	if n.Namespace == "" {
+		return n.Name
+	}
+	return n.Namespace + "/" + n.Name
+}
+
+// SessionState represents the lifecycle state of a logical Session.
+type SessionState string
+
+const (
+	// StateHot means the logical Session currently has 1 live physical VM attached.
+	StateHot SessionState = "hot"
+
+	// StateArchived means the physical VM has been closed and released, while the
+	// logical Session identity, CWD, Env, history, and archive metadata remain preserved.
+	StateArchived SessionState = "archived"
+
+	// StateClosed is the terminal state: the physical VM is closed and the session
+	// is removed from active management.
+	StateClosed SessionState = "closed"
+)
+
+// ArchiveReason explains why a Hot session was demoted to Archived.
+type ArchiveReason string
+
+const (
+	ArchiveReasonIdleTTL      ArchiveReason = "idle_ttl"
+	ArchiveReasonLRUEviction  ArchiveReason = "lru_eviction"
+	ArchiveReasonManual       ArchiveReason = "manual"
+	ArchiveReasonHostShutdown ArchiveReason = "host_shutdown"
+	ArchiveReasonVMClosed     ArchiveReason = "vm_closed"
+)
+
+// WakePolicy controls how Manager.Submit handles a request targeting a StateArchived session.
+type WakePolicy int
+
+const (
+	// WakeDirect attaches a fresh VM to the archived logical session (incrementing
+	// VMGeneration) and immediately executes the submitted code. Suitable for human
+	// clients (e.g. TUI) that display an archive banner without blocking input.
+	WakeDirect WakePolicy = iota
+
+	// WakeTwoBeat attaches a fresh VM to the archived logical session (incrementing
+	// VMGeneration) so the session transitions back to StateHot, but does NOT execute
+	// the submitted code on this first turn. Instead Submit returns StatusSessionArchived
+	// with PreviousArchive and Notice so model clients (e.g. MCP) can react before
+	// executing on the next turn without extra parameters.
+	//
+	// If the newly woken VM is evicted again by LRU/IdleTTL before the model sends
+	// Beat 2, Beat 2 still executes directly rather than looping on StatusSessionArchived.
+	WakeTwoBeat
+)
+
+// TurnRecord stores lightweight public history metadata for one executed turn,
+// preserved on the logical Session across VM archive/wake generations.
+type TurnRecord struct {
+	Turn          int           `json:"turn"`
+	VMGeneration  int           `json:"vm_generation"`
+	Participant   string        `json:"participant,omitempty"`
+	Timestamp     time.Time     `json:"timestamp"`
+	Duration      time.Duration `json:"duration"`
+	Code          string        `json:"code"`
+	Status        mode.Status   `json:"status"`
+	HasResult     bool          `json:"has_result,omitempty"`
+	ResultSummary string        `json:"result_summary,omitempty"`
+	ErrorMessage  string        `json:"error_message,omitempty"`
+}
+
+// BindingSummary describes a top-level VM binding captured before archiving.
+// Populated by an optional ArchiveObserver or ArchiveStore (e.g. cold persistence in #91).
+type BindingSummary struct {
+	Name          string `json:"name"`
+	IsConst       bool   `json:"is_const,omitempty"`
+	Type          string `json:"type"`
+	SizeBytes     int    `json:"size_bytes,omitempty"`
+	Summary       string `json:"summary,omitempty"`
+	Restorable    bool   `json:"restorable,omitempty"`
+	DroppedReason string `json:"dropped_reason,omitempty"`
+}
+
+// ArchiveRecord captures metadata about a session's transition from Hot to Archived.
+type ArchiveRecord struct {
+	ArchivedAt   time.Time        `json:"archived_at"`
+	Reason       ArchiveReason    `json:"reason"`
+	VMGeneration int              `json:"vm_generation"`
+	Bindings     []BindingSummary `json:"bindings,omitempty"`
+	Note         string           `json:"note,omitempty"`
+	Extra        map[string]any   `json:"extra,omitempty"`
+}
+
+// PersistedSession is the serializable logical session payload exchanged with ArchiveStore.
+type PersistedSession struct {
+	SessionID    string            `json:"session_id"`
+	Key          SessionKey        `json:"key"`
+	VMGeneration int               `json:"vm_generation"`
+	TurnCount    int               `json:"turn_count"`
+	CWD          string            `json:"cwd,omitempty"`
+	Env          map[string]string `json:"env,omitempty"`
+	History      []TurnRecord      `json:"history,omitempty"`
+	CreatedAt    time.Time         `json:"created_at"`
+	LastActiveAt time.Time         `json:"last_active_at"`
+	Archive      ArchiveRecord     `json:"archive"`
+}
+
+// SessionSnapshot is an immutable point-in-time view of a logical Session.
+type SessionSnapshot struct {
+	SessionID    string            `json:"session_id"`
+	Key          SessionKey        `json:"key"`
+	State        SessionState      `json:"state"`
+	VMID         string            `json:"vm_id,omitempty"`
+	VMGeneration int               `json:"vm_generation"`
+	TurnCount    int               `json:"turn_count"`
+	Busy         bool              `json:"busy"`
+	CWD          string            `json:"cwd,omitempty"`
+	Env          map[string]string `json:"env,omitempty"`
+	History      []TurnRecord      `json:"history,omitempty"`
+	CreatedAt    time.Time         `json:"created_at"`
+	LastActiveAt time.Time         `json:"last_active_at"`
+	LastArchive  *ArchiveRecord    `json:"last_archive,omitempty"`
+}
+
+// Stats reports point-in-time host pool counters and configuration.
+type Stats struct {
+	LogicalSessions     int           `json:"logical_sessions"`
+	HotVMs              int           `json:"hot_vms"`
+	BusyVMs             int           `json:"busy_vms"`
+	IdleVMs             int           `json:"idle_vms"`
+	ArchivedSessions    int           `json:"archived_sessions"`
+	MaxHotVMs           int           `json:"max_hot_vms"`
+	IdleTTL             time.Duration `json:"idle_ttl"`
+	ActiveEphemeral     int           `json:"active_ephemeral"`
+	TotalEphemeralRuns  uint64        `json:"total_ephemeral_runs"`
+	TotalIdleDemotions  uint64        `json:"total_idle_demotions"`
+	TotalLRUDemotions   uint64        `json:"total_lru_demotions"`
+	TotalPoolBusyErrors uint64        `json:"total_pool_busy_errors"`
+	Closed              bool          `json:"closed"`
+}
+
+// AcquireOptions configures Manager.Acquire when creating or waking a named session.
+type AcquireOptions struct {
+	// CWD sets the initial logical working directory when creating a new logical session.
+	// Ignored when acquiring an already existing session.
+	CWD string
+
+	// Env sets initial logical environment overrides when creating a new logical session.
+	// Ignored when acquiring an already existing session.
+	Env map[string]string
+}
+
+// AcquireResult describes the outcome of Manager.Acquire.
+type AcquireResult struct {
+	Session         SessionSnapshot `json:"session"`
+	Created         bool            `json:"created,omitempty"`
+	WokeFromArchive bool            `json:"woke_from_archive,omitempty"`
+	PreviousArchive *ArchiveRecord  `json:"previous_archive,omitempty"`
+	Notice          string          `json:"notice,omitempty"`
+}
+
+// SubmitOptions configures a foreground turn submitted via Manager.Submit.
+type SubmitOptions struct {
+	// WakePolicy controls whether hitting an Archived session executes immediately
+	// (WakeDirect) or wakes the VM and returns StatusSessionArchived without running
+	// the submitted code (WakeTwoBeat).
+	WakePolicy WakePolicy
+
+	// Participant identifies who submitted the turn (e.g. "user", "doro", "mcp")
+	// for public TurnRecord history metadata.
+	Participant string
+
+	// CWD sets the initial logical working directory if a brand-new logical session is created.
+	CWD string
+
+	// Env sets initial logical environment overrides if a brand-new logical session is created.
+	Env map[string]string
+}
+
+// SubmitResult describes the outcome of Manager.Submit or Manager.RunEphemeral.
+// SessionID is always the stable logical Session identity across VM generations;
+// VMID and Result.SessionID identify the physical VM instance for that turn.
+type SubmitResult struct {
+	SessionID       string         `json:"session_id,omitempty"`
+	Key             SessionKey     `json:"key,omitempty"`
+	State           SessionState   `json:"state"`
+	VMID            string         `json:"vm_id,omitempty"`
+	VMGeneration    int            `json:"vm_generation"`
+	Turn            int            `json:"turn,omitempty"`
+	Ephemeral       bool           `json:"ephemeral,omitempty"`
+	WokeFromArchive bool           `json:"woke_from_archive,omitempty"`
+	CodeExecuted    bool           `json:"code_executed"`
+	Notice          string         `json:"notice,omitempty"`
+	PreviousArchive *ArchiveRecord `json:"previous_archive,omitempty"`
+	Result          mode.Result    `json:"result"`
+}
+
+// EphemeralOptions configures Manager.RunEphemeral.
+type EphemeralOptions struct {
+	CWD string
+	Env map[string]string
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	return maps.Clone(in)
+}
+
+func deepCloneAnyMap(in map[string]any) map[string]any {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		out[k] = deepCloneAny(v)
+	}
+	return out
+}
+
+func deepCloneAny(v any) any {
+	switch val := v.(type) {
+	case map[string]any:
+		return deepCloneAnyMap(val)
+	case map[string]string:
+		return cloneStringMap(val)
+	case []any:
+		if val == nil {
+			return nil
+		}
+		out := make([]any, len(val))
+		for i, elem := range val {
+			out[i] = deepCloneAny(elem)
+		}
+		return out
+	case []string:
+		if val == nil {
+			return nil
+		}
+		return append([]string(nil), val...)
+	default:
+		return v
+	}
+}
+
+func cloneArchiveRecord(in *ArchiveRecord) *ArchiveRecord {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	if len(in.Bindings) > 0 {
+		cp.Bindings = append([]BindingSummary(nil), in.Bindings...)
+	}
+	cp.Extra = deepCloneAnyMap(in.Extra)
+	return &cp
+}
+
+func mergeArchiveRecord(base ArchiveRecord, enriched *ArchiveRecord) ArchiveRecord {
+	if enriched == nil {
+		return base
+	}
+	merged := *cloneArchiveRecord(enriched)
+	if merged.ArchivedAt.IsZero() {
+		merged.ArchivedAt = base.ArchivedAt
+	}
+	if merged.Reason == "" {
+		merged.Reason = base.Reason
+	}
+	if merged.VMGeneration == 0 {
+		merged.VMGeneration = base.VMGeneration
+	}
+	if merged.Note == "" {
+		merged.Note = base.Note
+	}
+	if len(merged.Bindings) == 0 && len(base.Bindings) > 0 {
+		merged.Bindings = append([]BindingSummary(nil), base.Bindings...)
+	}
+	if len(base.Extra) > 0 {
+		combined := deepCloneAnyMap(base.Extra)
+		for k, v := range merged.Extra {
+			combined[k] = v
+		}
+		merged.Extra = combined
+	}
+	return merged
+}
+
+func cloneHistory(in []TurnRecord) []TurnRecord {
+	if len(in) == 0 {
+		return nil
+	}
+	return append([]TurnRecord(nil), in...)
+}
+
+func trimAndCloneHistory(in []TurnRecord, maxEntries int) []TurnRecord {
+	if len(in) == 0 {
+		return nil
+	}
+	if maxEntries > 0 && len(in) > maxEntries {
+		in = in[len(in)-maxEntries:]
+	}
+	return append([]TurnRecord(nil), in...)
+}

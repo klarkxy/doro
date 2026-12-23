@@ -1,10 +1,14 @@
 package llm
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -69,7 +73,11 @@ type APIError struct {
 	Message    string
 	RequestID  string
 	RetryAfter time.Duration
-	Err        error
+	// Transient marks stream interruptions (e.g. unexpected EOF or mid-stream
+	// socket drop) that are safe to retry, distinguishing them from
+	// deterministic protocol/decoding ErrKindStream failures.
+	Transient bool
+	Err       error
 }
 
 // Error returns a concise diagnostic message with secrets redacted.
@@ -128,9 +136,72 @@ func (e *APIError) IsRetryable() bool {
 	switch e.Kind {
 	case ErrKindRateLimit, ErrKindServer, ErrKindNetwork:
 		return true
+	case ErrKindStream:
+		return e.Transient
 	default:
 		return false
 	}
+}
+
+// IsRetryableError reports whether err represents a transient upstream,
+// transport, timeout, or mid-stream error that is safe to retry.
+// Explicit cancellation, configuration errors, auth failures, bad requests,
+// and invalid tool arguments are never retryable.
+func IsRetryableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.IsRetryable()
+	}
+	var cfgErr *ConfigError
+	if errors.As(err, &cfgErr) {
+		return false
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	if errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.ETIMEDOUT) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"unexpected eof",
+		"connection reset",
+		"broken pipe",
+		"forcibly closed",
+		"connection aborted",
+		"tls handshake timeout",
+		"i/o timeout",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// RetryAfterOf extracts the provider-requested Retry-After delay if present.
+func RetryAfterOf(err error) time.Duration {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr.RetryAfter > 0 {
+		return apiErr.RetryAfter
+	}
+	return 0
 }
 
 // ErrorKindOf extracts the ErrorKind from an error if available.

@@ -233,38 +233,67 @@ func (m *moduleLoader) hasModule(name string) bool {
 			return true
 		}
 	}
+	if m.reg != nil {
+		if _, ok := m.reg.LookupNative(name); ok {
+			return true
+		}
+	}
 	return false
 }
 
 func extractPackageNameFromPath(id, pkgRoot string) string {
-	for _, p := range []string{pkgRoot, id} {
-		if p == "" {
-			continue
-		}
-		const marker = "/node_modules/"
-		idx := strings.LastIndex(p, marker)
-		if idx < 0 {
-			continue
-		}
-		rest := p[idx+len(marker):]
-		if rest == "" {
-			continue
-		}
-		if strings.HasPrefix(rest, "@") {
-			parts := strings.SplitN(rest, "/", 3)
-			if len(parts) >= 2 {
-				name := parts[0] + "/" + parts[1]
-				return strings.TrimSuffix(strings.TrimSuffix(name, ".js"), ".json")
+	const marker = "/node_modules/"
+	// When pkgRoot is known (directory package), preserve exact directory name
+	// without stripping .js/.json/.cjs (a package directory may legally be named "foo.js").
+	if pkgRoot != "" {
+		if idx := strings.LastIndex(pkgRoot, marker); idx >= 0 {
+			rest := strings.TrimSuffix(pkgRoot[idx+len(marker):], "/")
+			if rest != "" {
+				if strings.HasPrefix(rest, "@") {
+					parts := strings.SplitN(rest, "/", 3)
+					if len(parts) >= 2 {
+						return parts[0] + "/" + parts[1]
+					}
+				} else {
+					parts := strings.SplitN(rest, "/", 2)
+					if len(parts) >= 1 && parts[0] != "" {
+						return parts[0]
+					}
+				}
 			}
-			continue
 		}
-		parts := strings.SplitN(rest, "/", 2)
-		if len(parts) >= 1 && parts[0] != "" {
-			name := parts[0]
-			if len(parts) == 1 {
-				name = strings.TrimSuffix(strings.TrimSuffix(name, ".js"), ".json")
+	}
+	// Single-file package directly under /node_modules/<pkg>.(js|cjs|json).
+	if id != "" {
+		if idx := strings.LastIndex(id, marker); idx >= 0 {
+			rest := id[idx+len(marker):]
+			if rest != "" {
+				stripSingleFileExt := func(name string) string {
+					for _, ext := range []string{".js", ".cjs", ".json"} {
+						if strings.HasSuffix(name, ext) {
+							return strings.TrimSuffix(name, ext)
+						}
+					}
+					return name
+				}
+				if strings.HasPrefix(rest, "@") {
+					parts := strings.SplitN(rest, "/", 3)
+					if len(parts) == 2 {
+						return parts[0] + "/" + stripSingleFileExt(parts[1])
+					}
+					if len(parts) >= 3 {
+						return parts[0] + "/" + parts[1]
+					}
+				} else {
+					parts := strings.SplitN(rest, "/", 2)
+					if len(parts) == 1 {
+						return stripSingleFileExt(parts[0])
+					}
+					if len(parts) >= 2 && parts[0] != "" {
+						return parts[0]
+					}
+				}
 			}
-			return name
 		}
 	}
 	return ""
@@ -773,6 +802,14 @@ func looksLikeESM(source string) bool {
 			continue
 		}
 		if c == '.' {
+			// Spread/rest operator `...` is NOT member access (`...import("x")`).
+			if i+2 < n && source[i+1] == '.' && source[i+2] == '.' {
+				atStmtStart = false
+				prevWasDot = false
+				regexAllowed = true
+				i += 3
+				continue
+			}
 			atStmtStart = false
 			prevWasDot = true
 			regexAllowed = false

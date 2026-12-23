@@ -166,25 +166,24 @@ func (s *Session) RestoreBindingWithContext(ctx context.Context, name string, ra
 		s.mu.Unlock()
 	}()
 
-	var preWriteCheck func() error
-	if ownedTurn {
-		preWriteCheck = func() error {
-			if err := ctx.Err(); err != nil {
-				status := StatusInterrupted
-				if errors.Is(err, context.DeadlineExceeded) {
-					status = StatusTimeout
-				}
-				return &Error{
-					Status:  status,
-					Message: "cannot restore binding with canceled context: " + err.Error(),
-					Cause:   err,
-				}
+	preWriteCheck := func() error {
+		if err := ctx.Err(); err != nil {
+			status := StatusInterrupted
+			if errors.Is(err, context.DeadlineExceeded) {
+				status = StatusTimeout
 			}
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			if s.closed {
-				return ErrClosed
+			return &Error{
+				Status:  status,
+				Message: "cannot restore binding with canceled context: " + err.Error(),
+				Cause:   err,
 			}
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.closed {
+			return ErrClosed
+		}
+		if ownedTurn {
 			if len(s.floor) == 0 {
 				return &Error{
 					Status:  StatusBusy,
@@ -198,11 +197,11 @@ func (s *Session) RestoreBindingWithContext(ctx context.Context, name string, ra
 					Message: "cannot restore binding after owning turn completed",
 				}
 			}
-			return nil
 		}
+		return nil
 	}
 
-	if err := s.rt.RestoreBindingWithGuard(name, rawJSON, isConst, preWriteCheck); err != nil {
+	if err := s.rt.RestoreBindingWithGuard(ctx, name, rawJSON, isConst, preWriteCheck); err != nil {
 		if errors.Is(err, engine.ErrRuntimeClosed) || s.Closed() {
 			return ErrClosed
 		}
@@ -210,6 +209,20 @@ func (s *Session) RestoreBindingWithContext(ctx context.Context, name string, ra
 			return &Error{
 				Status:  StatusBusy,
 				Message: "cannot restore binding from the event loop goroutine",
+			}
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return &Error{
+				Status:  StatusTimeout,
+				Message: "restore binding timed out: " + err.Error(),
+				Cause:   err,
+			}
+		}
+		if errors.Is(err, context.Canceled) {
+			return &Error{
+				Status:  StatusInterrupted,
+				Message: "restore binding canceled: " + err.Error(),
+				Cause:   err,
 			}
 		}
 		return err

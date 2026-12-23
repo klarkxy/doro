@@ -924,7 +924,11 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		err error
 	}
 	doneCh := make(chan outcome, 1)
+	var outcomeSent atomic.Bool
 	sendOutcome := func(out outcome) {
+		if !outcomeSent.CompareAndSwap(false, true) {
+			return
+		}
 		select {
 		case doneCh <- out:
 		default:
@@ -940,10 +944,6 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 	)
 	scope.onExitFunc = func(code int) {
 		intMu.Lock()
-		if completed {
-			intMu.Unlock()
-			return
-		}
 		completed = true
 		intMu.Unlock()
 		sendOutcome(outcome{
@@ -999,10 +999,20 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		// (e.g. exit() called inside a Promise.prototype.then getter or error toString()).
 		defer func() {
 			if rec := recover(); rec != nil {
+				if scope.exitRequested.Load() {
+					sendOutcome(outcome{
+						res: ExecResult{
+							TurnSeq:       seq,
+							ExitRequested: true,
+							ExitCode:      int(scope.exitCode.Load()),
+						},
+					})
+					return
+				}
 				if _, isInt := rec.(*goja.InterruptedError); isInt {
 					return
 				}
-				if scope.exitRequested.Load() || scope.aborted.Load() {
+				if scope.aborted.Load() {
 					return
 				}
 				intMu.Lock()
@@ -1022,6 +1032,27 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 				sendOutcome(outcome{res: ExecResult{TurnSeq: seq}, err: ev})
 			}
 		}()
+
+		commitRuntimeError := func(err error) {
+			if scope.exitRequested.Load() || scope.aborted.Load() {
+				return
+			}
+			// Map the error BEFORE committing completed so any user toString()/getter
+			// invoking exit() still delivers the exit outcome cleanly without hanging.
+			mapped := attachSeq(r.mapRuntimeError(filename, err))
+			if scope.exitRequested.Load() || scope.aborted.Load() {
+				return
+			}
+			intMu.Lock()
+			if completed || intTok != 0 || scope.aborted.Load() || scope.exitRequested.Load() {
+				intMu.Unlock()
+				return
+			}
+			completed = true
+			intMu.Unlock()
+			r.recordGojaErrorOnLoop(vm, err)
+			sendOutcome(outcome{res: ExecResult{TurnSeq: seq}, err: mapped})
+		}
 
 		abortBeforeStart := func() bool {
 			ctxErr := ctx.Err()
@@ -1055,18 +1086,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 
 		fnVal, err := vm.RunProgram(compiled.Program)
 		if err != nil {
-			if scope.exitRequested.Load() || scope.aborted.Load() {
-				return
-			}
-			intMu.Lock()
-			if completed || intTok != 0 || scope.aborted.Load() {
-				intMu.Unlock()
-				return
-			}
-			completed = true
-			intMu.Unlock()
-			r.recordGojaErrorOnLoop(vm, err)
-			sendOutcome(outcome{res: ExecResult{TurnSeq: seq}, err: attachSeq(r.mapRuntimeError(filename, err))})
+			commitRuntimeError(err)
 			return
 		}
 		fn, ok := goja.AssertFunction(fnVal)
@@ -1092,18 +1112,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		started.Store(true)
 		retVal, err := fn(goja.Undefined(), jsInputs, r.defFn, r.varFn, r.noResSym, awaitGuard)
 		if err != nil {
-			if scope.exitRequested.Load() || scope.aborted.Load() {
-				return
-			}
-			intMu.Lock()
-			if completed || intTok != 0 || scope.aborted.Load() {
-				intMu.Unlock()
-				return
-			}
-			completed = true
-			intMu.Unlock()
-			r.recordGojaErrorOnLoop(vm, err)
-			sendOutcome(outcome{res: ExecResult{TurnSeq: seq}, err: attachSeq(r.mapRuntimeError(filename, err))})
+			commitRuntimeError(err)
 			return
 		}
 		if scope.exitRequested.Load() || scope.aborted.Load() {
@@ -1158,36 +1167,31 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			return goja.Undefined()
 		})
 		onRejected := vm.ToValue(func(call goja.FunctionCall) goja.Value {
-			if scope.aborted.Load() {
+			if scope.exitRequested.Load() || scope.aborted.Load() {
 				return goja.Undefined()
 			}
 			reason := call.Argument(0)
+			// Map rejection reason BEFORE committing completed so any user toString()/getter
+			// invoking exit() still delivers the exit outcome cleanly without hanging.
+			mapped := attachSeq(r.mapRejectedReason(filename, reason))
+			if scope.exitRequested.Load() || scope.aborted.Load() {
+				return goja.Undefined()
+			}
 			r.flushUnhandledRejections()
 			intMu.Lock()
-			if intTok != 0 || scope.aborted.Load() {
+			if completed || intTok != 0 || scope.aborted.Load() || scope.exitRequested.Load() {
 				intMu.Unlock()
 				return goja.Undefined()
 			}
 			completed = true
 			intMu.Unlock()
 			r.recordTurnErrorOnLoop(vm, reason)
-			sendOutcome(outcome{res: ExecResult{TurnSeq: seq}, err: attachSeq(r.mapRejectedReason(filename, reason))})
+			sendOutcome(outcome{res: ExecResult{TurnSeq: seq}, err: mapped})
 			return goja.Undefined()
 		})
 
 		if _, err := thenFn(pObj, onFulfilled, onRejected); err != nil {
-			if scope.exitRequested.Load() || scope.aborted.Load() {
-				return
-			}
-			intMu.Lock()
-			if completed || intTok != 0 || scope.aborted.Load() {
-				intMu.Unlock()
-				return
-			}
-			completed = true
-			intMu.Unlock()
-			r.recordGojaErrorOnLoop(vm, err)
-			sendOutcome(outcome{res: ExecResult{TurnSeq: seq}, err: attachSeq(r.mapRuntimeError(filename, err))})
+			commitRuntimeError(err)
 		}
 	})
 

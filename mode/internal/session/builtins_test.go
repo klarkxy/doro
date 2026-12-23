@@ -1445,6 +1445,137 @@ func TestBuiltins_MargoRound2Fixes(t *testing.T) {
 	})
 }
 
+func TestBuiltins_MargoRound3Fixes(t *testing.T) {
+	t.Run("ExitInsideThrownErrorAndRejectedReasonToStringDoesNotHang", func(t *testing.T) {
+		cases := []struct {
+			name string
+			code string
+			want int
+		}{
+			{
+				name: "syncThrowToStringExit",
+				code: `throw { toString() { exit(5); return "never"; } }`,
+				want: 5,
+			},
+			{
+				name: "rejectedPromiseToStringExit",
+				code: `Promise.reject({ toString() { exit(6); return "never"; } })`,
+				want: 6,
+			},
+			{
+				name: "thenThrowToStringExit",
+				code: `Promise.prototype.then = function() { throw { toString() { exit(8); return "never"; } }; }; 1`,
+				want: 8,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var onExitCode int
+				var onExitCalled bool
+				sess, err := session.New(session.Options{
+					OnExit: func(code int) {
+						onExitCalled = true
+						onExitCode = code
+					},
+				})
+				if err != nil {
+					t.Fatalf("session.New: %v", err)
+				}
+				defer sess.Close()
+
+				// Use context.Background() (no timeout) in a goroutine to prove Submit never hangs!
+				type subOut struct {
+					res session.Result
+					err error
+				}
+				ch := make(chan subOut, 1)
+				go func() {
+					res, err := sess.Submit(context.Background(), session.Request{Code: tc.code})
+					ch <- subOut{res: res, err: err}
+				}()
+
+				select {
+				case out := <-ch:
+					if out.err != nil {
+						t.Fatalf("Submit(%s) returned error: %v", tc.name, out.err)
+					}
+					if !out.res.ExitRequested || out.res.ExitCode != tc.want {
+						t.Fatalf("Submit(%s) = %+v, want ExitRequested=true ExitCode=%d", tc.name, out.res, tc.want)
+					}
+					if !onExitCalled || onExitCode != tc.want {
+						t.Fatalf("OnExit = (%v, %d), want (true, %d)", onExitCalled, onExitCode, tc.want)
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatalf("Submit(%s) hung instead of delivering exit(%d)", tc.name, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("IdleRestoreBindingWithContextHonorsTimeoutAndDoesNotMutate", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		done := make(chan struct{})
+
+		reg := modules.NewStaticRegistry(nil)
+		_ = reg.RegisterNative("p", map[string]any{
+			"block": session.NewSyncFunc("p.block", func(context.Context, []any) (any, error) {
+				close(started)
+				defer close(done)
+				<-release
+				return nil, nil
+			}),
+		})
+
+		sess, err := session.New(session.Options{Modules: reg})
+		if err != nil {
+			t.Fatalf("session.New: %v", err)
+		}
+		defer func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+			sess.Close()
+		}()
+
+		if _, err := sess.Submit(context.Background(), session.Request{
+			Code: `const p = require("p"); setTimeout(() => p.block(), 10); "ok"`,
+		}); err != nil {
+			t.Fatalf("schedule blocking bg timer: %v", err)
+		}
+		<-started
+
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		rErr := sess.RestoreBindingWithContext(ctx, "shouldNotExist", []byte(`999`), false)
+		if !errors.Is(rErr, session.ErrTimeout) {
+			t.Fatalf("idle RestoreBindingWithContext under blocked loop = %v, want ErrTimeout", rErr)
+		}
+
+		// Release timer and ensure the canceled restore job did NOT write the binding.
+		close(release)
+		<-done
+		chk, err := sess.Submit(context.Background(), session.Request{Code: `typeof shouldNotExist`})
+		if err != nil || chk.Value != "undefined" {
+			t.Fatalf("canceled RestoreBindingWithContext mutated binding: (%+v, %v)", chk, err)
+		}
+	})
+
+	t.Run("SpreadDynamicImportESMHint", func(t *testing.T) {
+		sess, err := session.New(session.Options{})
+		if err != nil {
+			t.Fatalf("session.New: %v", err)
+		}
+		defer sess.Close()
+		res, err := sess.Submit(context.Background(), session.Request{Code: `const a = [...import("x")];`})
+		if !errors.Is(err, session.ErrSyntax) || !strings.Contains(res.Error.Message, "ESM import/export") {
+			t.Fatalf("spread dynamic import missing ESM hint: %+v", res.Error)
+		}
+	})
+}
+
 type testPkgSourceLoader struct {
 	files map[string]string
 	pkgs  []string

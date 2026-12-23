@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"math"
 	"runtime"
 	"strconv"
@@ -646,16 +647,21 @@ func (l *EventLoop) runJobSafe(job func(*goja.Runtime)) {
 					l.vm.ClearInterrupt()
 				}
 				l.mu.Unlock()
+			} else if l.onTimerError != nil && !l.IsClosing() {
+				l.onTimerError(&EvalError{
+					Kind:     ErrKindRuntime,
+					Message:  fmt.Sprintf("internal event loop panic: %v", rec),
+					Filename: "<eventloop>",
+				})
 			}
+		}
+		if l.onJobComplete != nil && !l.IsClosing() {
+			l.onJobComplete()
 		}
 		l.jobActive.Store(false)
 	}()
 
 	job(l.vm)
-
-	if l.onJobComplete != nil && !l.IsClosing() {
-		l.onJobComplete()
-	}
 }
 
 func (l *EventLoop) run() {

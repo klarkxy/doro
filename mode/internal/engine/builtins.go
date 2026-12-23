@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1344,6 +1345,12 @@ func (s *snapshotConvertState) convert(v goja.Value, depth int) (any, string) {
 		return s.convertObject(obj, depth)
 	}
 	if goja.IsString(v) {
+		// Check byte budget BEFORE scanning UTF-16 code units so multi-MB strings
+		// under small SnapshotOptions budgets reject immediately without stalling the loop.
+		str := v.String()
+		if r := s.addBytes(len(str) + 2); r != "" {
+			return nil, r
+		}
 		// Go/goja JSON.parse operates on valid UTF-8 and replaces unpaired UTF-16
 		// surrogates with U+FFFD; mark strings with lone surrogates unarchivable
 		// rather than silently corrupting them on restore.
@@ -1355,10 +1362,6 @@ func (s *snapshotConvertState) convert(v goja.Value, depth int) (any, string) {
 			if res != nil && res.ToBoolean() {
 				return nil, "lone_surrogate"
 			}
-		}
-		str := v.String()
-		if r := s.addBytes(len(str) + 2); r != "" {
-			return nil, r
 		}
 		return str, ""
 	}
@@ -1494,6 +1497,9 @@ func (s *snapshotConvertState) convertObject(obj *goja.Object, depth int) (any, 
 		if !ok {
 			return nil, "inspect_error"
 		}
+		if total > len(names) {
+			return nil, "too_many_keys"
+		}
 
 		out := make(map[string]any, min(len(names), 64))
 		written := 0
@@ -1525,10 +1531,6 @@ func (s *snapshotConvertState) convertObject(obj *goja.Object, depth int) (any, 
 			out[k] = val
 			written++
 		}
-		if total > len(names) {
-			// Exceeded hard key inspection cap; refuse partial snapshot.
-			return nil, "inspect_error"
-		}
 		return out, ""
 
 	default:
@@ -1539,18 +1541,24 @@ func (s *snapshotConvertState) convertObject(obj *goja.Object, depth int) (any, 
 // RestoreBinding restores a JSON-serialized top-level binding directly into the
 // runtime's slots table, respecting isConst.
 func (r *Runtime) RestoreBinding(name string, rawJSON []byte, isConst bool) error {
-	return r.RestoreBindingWithGuard(name, rawJSON, isConst, nil)
+	return r.RestoreBindingWithGuard(context.Background(), name, rawJSON, isConst, nil)
 }
 
 // RestoreBindingWithGuard restores a JSON-serialized top-level binding into the
-// runtime's slots table, optionally invoking preWriteCheck on the EventLoop
-// immediately before mutating slots.
-func (r *Runtime) RestoreBindingWithGuard(name string, rawJSON []byte, isConst bool, preWriteCheck func() error) error {
+// runtime's slots table, honoring ctx cancellation while waiting on the EventLoop
+// and optionally invoking preWriteCheck immediately before mutating slots.
+func (r *Runtime) RestoreBindingWithGuard(ctx context.Context, name string, rawJSON []byte, isConst bool, preWriteCheck func() error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if r.closed.Load() || r.loop.IsClosing() {
 		return ErrRuntimeClosed
 	}
 	if r.loop.OnLoopGoroutine() {
 		return ErrLoopReentrant
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if !isValidJSIdentifier(name) {
 		return &InputError{
@@ -1576,6 +1584,10 @@ func (r *Runtime) RestoreBindingWithGuard(name string, rawJSON []byte, isConst b
 		}()
 		if r.closed.Load() || r.loop.IsClosing() {
 			done <- ErrRuntimeClosed
+			return
+		}
+		if err := ctx.Err(); err != nil {
+			done <- err
 			return
 		}
 		if preWriteCheck != nil {
@@ -1624,6 +1636,8 @@ func (r *Runtime) RestoreBindingWithGuard(name string, rawJSON []byte, isConst b
 			return ErrRuntimeClosed
 		}
 		return err
+	case <-ctx.Done():
+		return ctx.Err()
 	case <-r.baseCtx.Done():
 		return ErrRuntimeClosed
 	case <-r.loop.doneCh:

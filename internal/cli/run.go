@@ -9,7 +9,9 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
+	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -32,7 +34,7 @@ const (
 	ExitTimeout = 124
 )
 
-func (a *App) defaultRunScript(ctx context.Context, scriptPath, inputsRaw string, jsonOut bool, modeOpts mode.Options) int {
+func (a *App) defaultRunScript(ctx context.Context, scriptPath, inputsRaw string, jsonOut bool, modeOpts mode.Options, debugRec *debuglog.Recorder) int {
 	var (
 		src []byte
 		err error
@@ -53,10 +55,21 @@ func (a *App) defaultRunScript(ctx context.Context, scriptPath, inputsRaw string
 		return ExitSyntaxError
 	}
 
+	var start time.Time
+	if debuglog.Enabled && debugRec != nil {
+		start = time.Now()
+	}
+
+	code := string(src)
 	res, runErr := mode.Run(ctx, modeOpts, mode.Request{
-		Code:   string(src),
+		Code:   code,
 		Inputs: inputs,
 	})
+	if debuglog.Enabled && debugRec != nil {
+		ev := executionFromModeResult(code, inputs, time.Since(start), res, runErr, false)
+		ev.SessionClosed = true
+		debugRec.Record(ev)
+	}
 
 	if jsonOut {
 		enc := json.NewEncoder(a.stdout())

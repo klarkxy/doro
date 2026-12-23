@@ -29,14 +29,14 @@ Agent 只向模型提供一个执行代码的工具。读写文件、执行命�
 1. **独立 module。** 仓库根目录 `github.com/klarkxy/doro` 是 CLI。运行时在 `mode/` 下单独一个 module（`github.com/klarkxy/doro/mode`），模型 SDK、MCP、ACP 和 TUI 依赖都不进它的 `go.mod`。CLI 打 `vX.Y.Z` 标签，运行时打 `mode/vX.Y.Z`，版本各自独立。
 2. **`mcp` 不碰模型。** 不读取模型配置，没有模型配置也能启动。stdout 只写协议，诊断写 stderr。
 3. **默认零模块。** 所有模式都一样，文件和命令能力只经显式预设开启，如 `--preset coding`。MCP 的调用方是另一个 Agent，它能拿到什么必须由启动配置写明。
-4. **第一阶段默认 YOLO，权限后续补齐。** 在审批（[#17](https://github.com/klarkxy/doro/issues/17)）与进程隔离（[#5](https://github.com/klarkxy/doro/issues/5)、[#7](https://github.com/klarkxy/doro/issues/7)）到来前，v0.1 默认启用信任模式（`--trust-mode` 默认 `true`，即 YOLO），降低开箱接入任意 Harness、ACP 与 TUI 的摩擦。仍保留 `--confirm` 用于按次 `y/n` 确认，以及 `--trust-mode=false` 用于显式拒绝非信任执行；`coding` 预设的工作区边界与防递归守卫持续生效。
+4. **第一阶段默认 YOLO，权限后续补齐。** 在审批（[#17](https://github.com/klarkxy/doro/issues/17)）与进程隔离（[#5](https://github.com/klarkxy/doro/issues/5)、[#7](https://github.com/klarkxy/doro/issues/7)）到来前，v0.1 默认启用信任模式（`--trust-mode` 默认 `true`，即 YOLO），降低开箱接入任意 Harness、ACP 与 TUI 的摩擦。Agent 模式下仍保留 `--confirm` 用于按次 `y/n` 确认，以及 `--trust-mode=false` 用于显式拒绝非信任执行；`coding` 预设的工作区边界与防递归守卫持续生效。
 5. **防止递归。** 开启命令预设后，模型可能调用 `doro` 拉起自身。检测到嵌套时默认拒绝启动 Agent，显式允许才放行。
 
 ## 事件流
 
 行模式、`--json`、ACP 和 TUI 消费同一份事件流：模型文本增量、代码提交、执行结果、`background_logs`、权限请求与答复、用量和本轮结束。循环和审批逻辑不放进任何界面，因此几个入口的结果、权限和副作用一致。
 
-事件从第一版起按 ACP 的会话更新、工具调用、权限请求和取消的形状定义。第二版加 ACP 时只是多一个消费者。
+事件从第一版起按 ACP 的会话更新、工具调用、权限请求和取消的形状定义。接入 ACP 时只是多一个消费者。
 
 ## 中断
 

@@ -4,7 +4,7 @@
 
 Before interactive fine-grained approval (#17) and process/sandbox isolation (#5, #7) are implemented, `doro` executes JavaScript **in-process** with the host process's OS identity.
 
-In Phase 1 (`v0.1`), the `doro` CLI defaults to **YOLO mode** (`--trust-mode=true` by default) so interactive Agent, `-p`, `doro mcp`, `doro acp`, `--preset coding`, and `--mcp-server` work out of the box without blocking on permission ceremonies. Fine-grained permissions and approvals will be added incrementally in later releases.
+In Phase 1 (`v0.1`), the `doro` CLI defaults to **YOLO mode** (`--trust-mode=true` by default) so interactive Agent, `-p`, `doro mcp`, `doro acp` (planned, #54), `--preset coding`, and `--mcp-server` work out of the box without blocking on permission ceremonies. Fine-grained permissions and approvals will be added incrementally in later releases.
 
 - Even when you trust the model provider, **both model-generated JavaScript and untrusted file/tool outputs read by scripts can contain prompt injection**.
 - Pass `--confirm` in Agent modes if you want an inline `y/n` prompt before each `run_code` invocation.

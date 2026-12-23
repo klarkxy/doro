@@ -2,6 +2,8 @@ package mcpserver
 
 import (
 	"context"
+	_ "embed"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,9 +11,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/mode"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+//go:embed doro.png
+var serverIcon []byte
 
 const (
 	// RunCodeToolName is the sole MCP tool exposed by doro mcp in v0.1.
@@ -42,6 +48,10 @@ type Config struct {
 	// When non-nil, it takes precedence over ModulesDir.
 	Modules mode.ModuleRegistry
 
+	// HasLocalModules indicates that a caller-supplied Modules registry already
+	// includes a local directory loader (such as --modules-dir wired by the CLI).
+	HasLocalModules bool
+
 	// MaxSessions bounds the number of active named sessions. Zero uses DefaultMaxSessions (16).
 	MaxSessions int
 
@@ -56,6 +66,10 @@ type Config struct {
 
 	// ModuleLimits optionally bounds CommonJS loading depth, count, and total bytes per session.
 	ModuleLimits mode.ModuleLimits
+
+	// DebugRecorder optionally records execution telemetry in `-tags debug` builds.
+	// In standard release builds this is always a no-op.
+	DebugRecorder *debuglog.Recorder
 }
 
 // RunCodeInput defines the MCP input schema for the run_code tool.
@@ -93,6 +107,7 @@ type Server struct {
 	cfg         Config
 	modeOpts    mode.Options
 	maxSessions int
+	debugRec    *debuglog.Recorder
 	mcpServer   *mcp.Server
 
 	mu       sync.Mutex
@@ -137,12 +152,14 @@ func New(cfg Config) (*Server, error) {
 	}
 
 	reg := cfg.Modules
+	hasLocalModules := cfg.HasLocalModules
 	if reg == nil && strings.TrimSpace(cfg.ModulesDir) != "" {
 		dirReg, err := NewDirModuleRegistry(cfg.ModulesDir)
 		if err != nil {
 			return nil, err
 		}
 		reg = dirReg
+		hasLocalModules = true
 	}
 
 	ver := strings.TrimSpace(cfg.Version)
@@ -161,22 +178,70 @@ func New(cfg Config) (*Server, error) {
 			MaxBackgroundLogBytes: maxLogBytes,
 		},
 		maxSessions: maxSessions,
+		debugRec:    cfg.DebugRecorder,
 		sessions:    make(map[string]*mode.Session),
 		timedOut:    make(map[string]bool),
 	}
 
+	toolDesc, serverInstructions := describeMCPCapabilities(reg, hasLocalModules)
+
 	s.mcpServer = mcp.NewServer(&mcp.Implementation{
 		Name:    "doro",
 		Version: ver,
-	}, nil)
+		Icons: []mcp.Icon{{
+			Source:   "data:image/png;base64," + base64.StdEncoding.EncodeToString(serverIcon),
+			MIMEType: "image/png",
+			Sizes:    []string{"64x64"},
+		}},
+	}, &mcp.ServerOptions{
+		Instructions: serverInstructions,
+	})
 
 	mcp.AddTool(s.mcpServer, &mcp.Tool{
 		Name:        RunCodeToolName,
-		Description: "Evaluate JavaScript in a doro mode window. Omit session for a temporary one-shot window, or provide a session name to retain variables across calls.",
+		Description: toolDesc,
 		InputSchema: runCodeInputSchema,
 	}, s.handleRunCode)
 
 	return s, nil
+}
+
+func describeMCPCapabilities(reg mode.ModuleRegistry, hasModulesDir bool) (toolDesc, serverInstructions string) {
+	var native []string
+	if reg != nil {
+		native = reg.ListNative()
+	}
+
+	var mountParts []string
+	if len(native) > 0 {
+		mountParts = append(mountParts, fmt.Sprintf("mounted modules (%s)", strings.Join(native, ", ")))
+	}
+	if hasModulesDir {
+		mountParts = append(mountParts, "local virtual modules")
+	}
+
+	if len(mountParts) > 0 {
+		mounted := strings.Join(mountParts, " and ")
+		toolDesc = fmt.Sprintf(
+			"Execute JavaScript in a powerful, open-ended doro window with require() access to %s. "+
+				"Omit session for a one-shot run, or provide a session name to keep variables and state across calls. "+
+				"Reach for this whenever writing code is cleaner, faster, or more expressive than chaining individual tools—such as multi-step analysis, batch inspection, data processing, scripting, or open-ended exploration.",
+			mounted,
+		)
+		serverInstructions = fmt.Sprintf(
+			"doro provides a powerful, open-ended JavaScript window via run_code with require() access to %s. "+
+				"Feel free to reach for it whenever solving a task in code is cleaner or faster than chaining separate tools; use a named session to keep state across turns.",
+			mounted,
+		)
+		return toolDesc, serverInstructions
+	}
+
+	toolDesc = "Execute JavaScript in a flexible, open-ended doro window. " +
+		"Omit session for a one-shot run, or provide a session name to keep variables and state across calls. " +
+		"Reach for this whenever writing code is cleaner or faster for computation, parsing, transformation, or multi-step exploration."
+	serverInstructions = "doro provides a flexible, open-ended JavaScript window via run_code. " +
+		"Feel free to reach for it for computation, parsing, data transformation, or multi-step exploration; use a named session to keep state across turns."
+	return toolDesc, serverInstructions
 }
 
 var runCodeInputSchema = json.RawMessage(`{
@@ -253,6 +318,11 @@ func (s *Server) Close() error {
 }
 
 func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in RunCodeInput) (*mcp.CallToolResult, RunCodeOutput, error) {
+	var start time.Time
+	if debuglog.Enabled && s.debugRec != nil {
+		start = time.Now()
+	}
+
 	sessionName := strings.TrimSpace(in.Session)
 	req := mode.Request{
 		Code:   in.Code,
@@ -264,6 +334,9 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 		out := buildRunCodeOutput("", res, false, "")
 		// Ephemeral sessions are always closed immediately after mode.Run finishes.
 		out.SessionClosed = true
+		if debuglog.Enabled && s.debugRec != nil {
+			s.recordRunCode(start, in, out, err != nil)
+		}
 		return buildToolResult(out, err != nil)
 	}
 
@@ -283,6 +356,9 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 				Message: capErr.Error(),
 			},
 		}
+		if debuglog.Enabled && s.debugRec != nil {
+			s.recordRunCode(start, in, out, true)
+		}
 		return buildToolResult(out, true)
 	}
 
@@ -292,7 +368,45 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 	}
 
 	out := buildRunCodeOutput(sessionName, res, rebuilt, notice)
+	if debuglog.Enabled && s.debugRec != nil {
+		s.recordRunCode(start, in, out, err != nil)
+	}
 	return buildToolResult(out, err != nil)
+}
+
+func (s *Server) recordRunCode(start time.Time, in RunCodeInput, out RunCodeOutput, isError bool) {
+	ev := debuglog.Execution{
+		Session:                 out.Session,
+		SessionID:               out.SessionID,
+		SessionRebuilt:          out.SessionRebuilt,
+		SessionClosed:           out.SessionClosed,
+		Code:                    in.Code,
+		Inputs:                  in.Inputs,
+		Duration:                time.Since(start),
+		Status:                  out.Status,
+		IsError:                 isError,
+		HasResult:               out.HasResult,
+		Result:                  out.Result,
+		IsNull:                  out.IsNull,
+		IsUndefined:             out.IsUndefined,
+		Preview:                 out.Preview,
+		Truncated:               out.Truncated,
+		LogsCount:               len(out.Logs),
+		LogsTruncated:           out.LogsTruncated,
+		LogsDropped:             out.LogsDropped,
+		BackgroundLogsCount:     len(out.BackgroundLogs),
+		BackgroundLogsTruncated: out.BackgroundLogsTruncated,
+		BackgroundLogsDropped:   out.BackgroundLogsDropped,
+		Notice:                  out.Notice,
+	}
+	if out.Error != nil {
+		ev.ErrorStatus = string(out.Error.Status)
+		ev.ErrorMessage = out.Error.Message
+		ev.ErrorFilename = out.Error.Filename
+		ev.ErrorLine = out.Error.Line
+		ev.ErrorColumn = out.Error.Column
+	}
+	s.debugRec.Record(ev)
 }
 
 func buildToolResult(out RunCodeOutput, isError bool) (*mcp.CallToolResult, RunCodeOutput, error) {

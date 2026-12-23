@@ -29,7 +29,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          # 1. Runtime module (mode/) guardrails: sole direct dep is goja; no goja_nodejs, MCP, model SDKs, ACP, or TUI deps; no direct goja imports on boundary packages.
+          # 1. Runtime module (mode/) go.mod guardrails:
+          #    - sole direct dependency must be github.com/dop251/goja
+          #    - all requires (direct + indirect) must stay within the audited goja runtime allowlist
           mode_direct_deps="$(cd mode && go mod edit -json | jq -r '.Require[]? | select((.Indirect // false) | not) | .Path' | sort)"
           if [ "$mode_direct_deps" != "github.com/dop251/goja" ]; then
             echo "ERROR: mode/go.mod must only directly require github.com/dop251/goja, got:"
@@ -37,43 +39,67 @@ jobs:
             exit 1
           fi
 
-          forbidden_pattern='^(github\.com/dop251/goja_nodejs|github\.com/modelcontextprotocol|github\.com/openai|github\.com/anthropics|github\.com/sashabaranov/go-openai|google\.golang\.org/genai|github\.com/charmbracelet|github\.com/rivo/tview|github\.com/gdamore/tcell|github\.com/jroimartin/gocui)(/|$)|agent-client-protocol|agentclientprotocol|(^|/)acp(/|$)'
-
-          mode_gomod_reqs="$(cd mode && go mod edit -json | jq -r '.Require[]?.Path')"
-          if grep -Eiq "$forbidden_pattern" <<< "$mode_gomod_reqs"; then
-            echo "ERROR: forbidden dependency detected in mode/go.mod:"
-            grep -Ei "$forbidden_pattern" <<< "$mode_gomod_reqs"
+          allowed_mode_reqs="$(printf '%s\n' \
+            'github.com/dlclark/regexp2/v2' \
+            'github.com/dop251/goja' \
+            'github.com/go-sourcemap/sourcemap' \
+            'github.com/google/pprof' \
+            'golang.org/x/text' | sort)"
+          mode_gomod_reqs="$(cd mode && go mod edit -json | jq -r '.Require[]?.Path' | sort)"
+          unexpected_mode_reqs="$(comm -23 <(printf '%s\n' "$mode_gomod_reqs") <(printf '%s\n' "$allowed_mode_reqs"))"
+          if [ -n "$unexpected_mode_reqs" ]; then
+            echo "ERROR: unexpected dependency in mode/go.mod (model SDK, MCP, ACP, TUI, or unaudited deps are forbidden):"
+            echo "$unexpected_mode_reqs"
             exit 1
           fi
 
-          mode_deps="$(cd mode && go list -deps ./...)"
-          if grep -Eiq "$forbidden_pattern" <<< "$mode_deps"; then
-            echo "ERROR: forbidden dependency detected in mode/ module:"
-            grep -Ei "$forbidden_pattern" <<< "$mode_deps"
+          # Root go.mod must never require goja_nodejs.
+          root_gomod_reqs="$(go mod edit -json | jq -r '.Require[]?.Path')"
+          if grep -Eq '^github\.com/dop251/goja_nodejs(/|$)' <<< "$root_gomod_reqs"; then
+            echo "ERROR: forbidden dependency github.com/dop251/goja_nodejs detected in root go.mod:"
+            grep -E '^github\.com/dop251/goja_nodejs(/|$)' <<< "$root_gomod_reqs"
             exit 1
           fi
 
-          mode_boundary_imports="$(cd mode && go list -f '{{range .Imports}}{{.}}{{"\n"}}{{end}}' . ./internal/session ./internal/modules)"
-          if grep -Eq '^github\.com/dop251/goja(/|$)' <<< "$mode_boundary_imports"; then
-            echo "ERROR: goja must not be imported directly by mode, mode/internal/session, or mode/internal/modules:"
-            grep -E '^github\.com/dop251/goja(/|$)' <<< "$mode_boundary_imports"
-            exit 1
-          fi
+          forbidden_pattern='^(github\.com/dop251/goja_nodejs|github\.com/modelcontextprotocol|github\.com/openai|github\.com/anthropics|github\.com/sashabaranov/go-openai|google\.golang\.org/genai|github\.com/charmbracelet|github\.com/rivo/tview|github\.com/gdamore/tcell|github\.com/jroimartin/gocui)(/|$)|agent-client-protocol|agentclientprotocol|(^|/)(acp|acp-go|go-acp)(/|$)'
 
-          # 2. Root CLI module guardrails: no goja_nodejs anywhere, no direct goja imports in root CLI packages.
-          root_deps="$(go list -deps ./...)"
-          if grep -Eq '^github\.com/dop251/goja_nodejs(/|$)' <<< "$root_deps"; then
-            echo "ERROR: forbidden dependency github.com/dop251/goja_nodejs detected in root module:"
-            grep -E '^github\.com/dop251/goja_nodejs(/|$)' <<< "$root_deps"
-            exit 1
-          fi
+          # 2. Package-graph & boundary import guardrails across all release OS targets, default/debug tags, and tests.
+          for goos in linux darwin windows; do
+            for tags in "" "debug"; do
+              tag_args=()
+              if [ -n "$tags" ]; then
+                tag_args=(-tags "$tags")
+              fi
 
-          root_direct_imports="$(go list -f '{{range .Imports}}{{.}}{{"\n"}}{{end}}' ./...)"
-          if grep -Eq '^github\.com/dop251/goja(/|$)' <<< "$root_direct_imports"; then
-            echo "ERROR: root CLI packages must not import goja directly:"
-            grep -E '^github\.com/dop251/goja(/|$)' <<< "$root_direct_imports"
-            exit 1
-          fi
+              mode_deps="$(cd mode && CGO_ENABLED=0 GOOS="$goos" GOARCH=amd64 go list "${tag_args[@]}" -test -deps ./...)"
+              if grep -Eiq "$forbidden_pattern" <<< "$mode_deps"; then
+                echo "ERROR: forbidden dependency detected in mode/ module (GOOS=${goos}, tags=${tags:-none}):"
+                grep -Ei "$forbidden_pattern" <<< "$mode_deps"
+                exit 1
+              fi
+
+              mode_boundary_imports="$(cd mode && CGO_ENABLED=0 GOOS="$goos" GOARCH=amd64 go list "${tag_args[@]}" -f '{{range .Imports}}{{.}}{{"\n"}}{{end}}{{range .TestImports}}{{.}}{{"\n"}}{{end}}{{range .XTestImports}}{{.}}{{"\n"}}{{end}}' . ./internal/session ./internal/modules)"
+              if grep -Eq '^github\.com/dop251/goja(/|$)' <<< "$mode_boundary_imports"; then
+                echo "ERROR: goja must not be imported directly by mode, mode/internal/session, or mode/internal/modules (GOOS=${goos}, tags=${tags:-none}):"
+                grep -E '^github\.com/dop251/goja(/|$)' <<< "$mode_boundary_imports"
+                exit 1
+              fi
+
+              root_deps="$(CGO_ENABLED=0 GOOS="$goos" GOARCH=amd64 go list "${tag_args[@]}" -test -deps ./...)"
+              if grep -Eq '^github\.com/dop251/goja_nodejs(/|$)' <<< "$root_deps"; then
+                echo "ERROR: forbidden dependency github.com/dop251/goja_nodejs detected in root module (GOOS=${goos}, tags=${tags:-none}):"
+                grep -E '^github\.com/dop251/goja_nodejs(/|$)' <<< "$root_deps"
+                exit 1
+              fi
+
+              root_direct_imports="$(CGO_ENABLED=0 GOOS="$goos" GOARCH=amd64 go list "${tag_args[@]}" -f '{{range .Imports}}{{.}}{{"\n"}}{{end}}{{range .TestImports}}{{.}}{{"\n"}}{{end}}{{range .XTestImports}}{{.}}{{"\n"}}{{end}}' ./...)"
+              if grep -Eq '^github\.com/dop251/goja(/|$)' <<< "$root_direct_imports"; then
+                echo "ERROR: root CLI packages must not import goja directly (GOOS=${goos}, tags=${tags:-none}):"
+                grep -E '^github\.com/dop251/goja(/|$)' <<< "$root_direct_imports"
+                exit 1
+              fi
+            done
+          done
 
       - name: Vet (root and mode modules)
         run: |
@@ -90,22 +116,34 @@ jobs:
           (cd mode && go test -race -count=1 ./...)
 
       - name: Cross-build static doro binaries (CGO_ENABLED=0)
+        id: build
         run: |
           set -euo pipefail
           commit="$(git rev-parse --short HEAD)"
           build_date="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          echo "commit=${commit}" >> "$GITHUB_OUTPUT"
+          echo "build_date=${build_date}" >> "$GITHUB_OUTPUT"
           ldflags="-s -w -X main.version=v0.1.0-ci -X main.commit=${commit} -X main.buildDate=${build_date}"
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "$ldflags" -o /tmp/doro-windows-amd64.exe .
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$ldflags" -o /tmp/doro-linux-amd64 .
           ls -lh /tmp/doro-windows-amd64.exe /tmp/doro-linux-amd64
 
       - name: Run linux/amd64 doro smoke binary
+        env:
+          COMMIT: ${{ steps.build.outputs.commit }}
+          BUILD_DATE: ${{ steps.build.outputs.build_date }}
         run: |
           set -euo pipefail
-          commit="$(git rev-parse --short HEAD)"
           ver_out="$(/tmp/doro-linux-amd64 version)"
           echo "$ver_out"
-          grep -Fq "doro v0.1.0-ci (" <<< "$ver_out"
-          grep -Fq "commit ${commit}" <<< "$ver_out"
-          ! grep -Fq ", debug)" <<< "$ver_out"
+          for expected in "doro v0.1.0-ci (" "commit ${COMMIT}," "built ${BUILD_DATE}," "linux/amd64)"; do
+            if ! grep -Fq "$expected" <<< "$ver_out"; then
+              echo "ERROR: version output missing '${expected}': ${ver_out}" >&2
+              exit 1
+            fi
+          done
+          if grep -Fq ", debug)" <<< "$ver_out"; then
+            echo "ERROR: release binary must not contain debug tag: ${ver_out}" >&2
+            exit 1
+          fi
           /tmp/doro-linux-amd64 smoke

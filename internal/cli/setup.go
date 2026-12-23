@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"golang.org/x/term"
 
@@ -141,8 +143,10 @@ func (a *App) runFirstRunSetup() (ModelConfig, bool, error) {
 		switch proto {
 		case "openai":
 			models = []string{"gpt-4o"}
-		default:
+		case "anthropic":
 			models = []string{"claude-sonnet-4-20250514"}
+		default:
+			return ModelConfig{}, false, errors.New("protocol \"auto\" requires an explicit model name (no file was written)")
 		}
 	}
 
@@ -200,10 +204,31 @@ func (a *App) readSetupSecret(prompt string, in io.Reader) (string, error) {
 	}
 	errOut := a.stderr()
 	if f, ok := in.(*os.File); ok && tui.IsTTYFile(f) {
+		fd := int(f.Fd())
+		oldState, stateErr := term.GetState(fd)
 		if _, err := io.WriteString(errOut, prompt); err != nil {
 			return "", err
 		}
-		raw, err := term.ReadPassword(int(f.Fd()))
+		// Ensure terminal echo is restored even if SIGINT/SIGTERM arrives while reading the API key.
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+		stopSig := make(chan struct{})
+		go func() {
+			select {
+			case <-sigCh:
+				if stateErr == nil && oldState != nil {
+					_ = term.Restore(fd, oldState)
+				}
+				_, _ = io.WriteString(errOut, "\n")
+			case <-stopSig:
+			}
+		}()
+		raw, err := term.ReadPassword(fd)
+		signal.Stop(sigCh)
+		close(stopSig)
+		if stateErr == nil && oldState != nil {
+			_ = term.Restore(fd, oldState)
+		}
 		_, _ = io.WriteString(errOut, "\n")
 		if err != nil {
 			return "", err

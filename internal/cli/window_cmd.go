@@ -307,7 +307,7 @@ func (b *cliWindowBackend) Submit(ctx context.Context, req tui.SubmitRequest, em
 			recMu       sync.Mutex
 			callStarts  = make(map[string]*agent.ToolCallStartEvent)
 			callStartAt = make(map[string]time.Time)
-			pendingBG   *agent.BackgroundLogsEvent
+			pendingBG   = make(map[int]*agent.BackgroundLogsEvent)
 		)
 		wrappedEmit = func(ev tui.WindowEvent) error {
 			switch ev.Type {
@@ -323,7 +323,7 @@ func (b *cliWindowBackend) Submit(ctx context.Context, req tui.SubmitRequest, em
 				if ev.BackgroundLogs != nil {
 					recMu.Lock()
 					cp := *ev.BackgroundLogs
-					pendingBG = &cp
+					pendingBG[ev.FloorDepth] = &cp
 					recMu.Unlock()
 				}
 			case tui.EventToolCallResult:
@@ -333,8 +333,8 @@ func (b *cliWindowBackend) Submit(ctx context.Context, req tui.SubmitRequest, em
 					delete(callStarts, tr.CallID)
 					callStart, hasCallStart := callStartAt[tr.CallID]
 					delete(callStartAt, tr.CallID)
-					bg := pendingBG
-					pendingBG = nil
+					bg := pendingBG[ev.FloorDepth]
+					delete(pendingBG, ev.FloorDepth)
 					recMu.Unlock()
 
 					code := ev.SourceCode

@@ -704,12 +704,16 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 	w.activeSubmitID = subID
 	w.inTopLevelSubmit = true
 	w.activeToolCallID = req.CallID
+	w.activeExitRequested = false
+	w.activeExitCode = 0
 	w.activeMu.Unlock()
 	defer func() {
 		w.activeMu.Lock()
 		w.activeSubmitID = 0
 		w.inTopLevelSubmit = false
 		w.activeToolCallID = ""
+		w.activeExitRequested = false
+		w.activeExitCode = 0
 		w.activeMu.Unlock()
 	}()
 
@@ -718,36 +722,12 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 		actor = w.doro.Name()
 	}
 
+	turnSeq := w.record.NextSeq()
 	res, runErr := sess.Submit(ctx, mode.Request{
 		Actor:   actor,
 		Code:    req.Code,
 		Inputs:  req.Inputs,
 		Timeout: req.Timeout,
-	})
-
-	turnSeq := w.record.NextSeq()
-	var errMsg string
-	if res.Error != nil {
-		errMsg = res.Error.Message
-	} else if runErr != nil {
-		errMsg = runErr.Error()
-	}
-	w.record.Append(PublicTurn{
-		TurnSeq:      turnSeq,
-		VMSeq:        res.TurnSeq,
-		Actor:        actor,
-		Timestamp:    time.Now().UTC(),
-		Code:         req.Code,
-		IsHuman:      false,
-		Status:       res.Status,
-		HasResult:    res.HasResult,
-		Result:       res.Value,
-		IsUndefined:  res.IsUndefined,
-		IsNull:       res.IsNull,
-		Preview:      res.Preview,
-		Truncated:    res.Truncated,
-		Logs:         res.Logs,
-		ErrorMessage: errMsg,
 	})
 
 	out := agent.ExecResult{
@@ -768,7 +748,9 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 		StatePartial:            res.StatePartial,
 		SessionClosed:           res.SessionClosed || sess.Closed(),
 	}
+	var errMsg string
 	if res.Error != nil {
+		errMsg = res.Error.Message
 		out.Error = &agent.ToolError{
 			Status:   string(res.Error.Status),
 			Message:  res.Error.Message,
@@ -778,10 +760,57 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 			Stack:    res.Error.Stack,
 		}
 	} else if runErr != nil {
+		errMsg = runErr.Error()
 		out.Error = &agent.ToolError{
 			Status:  out.Status,
 			Message: runErr.Error(),
 		}
+	}
+
+	if len(res.BackgroundLogs) > 0 || res.BackgroundLogsTruncated {
+		w.record.Append(PublicTurn{
+			TurnSeq:       w.record.NextSeq(),
+			Actor:         actor,
+			Timestamp:     time.Now().UTC(),
+			Status:        mode.StatusCompleted,
+			Logs:          res.BackgroundLogs,
+			LogsTruncated:  res.BackgroundLogsTruncated,
+			LogsDropped:    res.BackgroundLogsDropped,
+			BackgroundLogs: true,
+		})
+	}
+
+	valueAvail := res.HasResult && !res.IsUndefined && res.TurnSeq > 0 && !out.SessionClosed
+	w.record.Append(PublicTurn{
+		TurnSeq:        turnSeq,
+		VMSeq:          res.TurnSeq,
+		Actor:          actor,
+		Timestamp:      time.Now().UTC(),
+		Code:           req.Code,
+		IsHuman:        false,
+		Status:         res.Status,
+		HasResult:      res.HasResult,
+		Result:         res.Value,
+		IsUndefined:    res.IsUndefined,
+		IsNull:         res.IsNull,
+		Preview:        res.Preview,
+		Truncated:      res.Truncated,
+		ValueAvailable: valueAvail,
+		Logs:           res.Logs,
+		LogsTruncated:  res.LogsTruncated,
+		LogsDropped:    res.LogsDropped,
+		Error:          out.Error,
+		ErrorMessage:   errMsg,
+	})
+
+	// If script called exit(code), close the window cleanly so subsequent tool steps
+	// observe SessionClosed rather than continuing on an exited session.
+	if exited, _ := w.activeTurnExit(); exited {
+		if w.cfg.HostSessionControl != nil {
+			_, _ = w.cfg.HostSessionControl.Close(context.Background())
+		}
+		_ = w.Close()
+		out.SessionClosed = true
 	}
 
 	// Synchronously consume any post-turn session.reset() / session.close()

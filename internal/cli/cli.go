@@ -508,9 +508,10 @@ func (a *App) runAgent(args []string) int {
 		return 2
 	}
 
-	// Unconfigured interactive `doro` is the exact same pure JS window as `doro repl`:
-	// human submissions default to unlimited timeout unless `--timeout` was explicitly passed.
-	if m == ModeAgent && !hasModel && !timeoutExplicit {
+	// Unconfigured interactive `doro` (when not handled by a custom AgentHandler) is
+	// the exact same pure JS window as `doro repl`: human submissions default to
+	// unlimited timeout unless `--timeout` was explicitly passed.
+	if m == ModeAgent && !hasModel && a.AgentHandler == nil && !timeoutExplicit {
 		common.Timeout = 0
 	}
 

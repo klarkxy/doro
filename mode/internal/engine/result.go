@@ -39,6 +39,7 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 	maxBytes := normalizeMaxResultBytes(r.maxResultBytes)
 	defer func() {
 		if rec := recover(); rec != nil {
+			repanicInterrupt(rec)
 			msg, trunc := truncateUTF8(fmt.Sprintf("[Unserializable value: %v]", rec), maxBytes)
 			res = ExecResult{
 				HasResult: true,

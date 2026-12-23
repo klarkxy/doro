@@ -193,6 +193,13 @@ func (s *Session) BorrowFloor(ctx context.Context, opts BorrowOptions, fn func(c
 		s.mu.Unlock()
 		return nil, ErrClosed
 	}
+	if s.maintActive {
+		s.mu.Unlock()
+		return nil, &Error{
+			Status:  StatusBusy,
+			Message: "cannot borrow floor while a maintenance operation is active",
+		}
+	}
 	if len(s.floor) == 0 {
 		s.mu.Unlock()
 		return nil, &Error{

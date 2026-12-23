@@ -1069,6 +1069,7 @@ func safeGetPropErr(obj *goja.Object, name string) (val goja.Value, err error) {
 	}
 	defer func() {
 		if rec := recover(); rec != nil {
+			repanicInterrupt(rec)
 			val = nil
 			if e, ok := rec.(error); ok {
 				err = e
@@ -1086,6 +1087,7 @@ func safeObjectKeys(obj *goja.Object) (keys []string, err error) {
 	}
 	defer func() {
 		if rec := recover(); rec != nil {
+			repanicInterrupt(rec)
 			keys = nil
 			if e, ok := rec.(error); ok {
 				err = e

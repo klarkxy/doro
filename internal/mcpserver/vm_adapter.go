@@ -72,6 +72,44 @@ func (r *vmOverlayRegistry) ListNative() []string {
 	return out
 }
 
+func (r *vmOverlayRegistry) ListAvailable() []mode.ModuleInfo {
+	seen := make(map[string]mode.ModuleInfo)
+	if r.base != nil {
+		if al, ok := r.base.(mode.AvailableLister); ok {
+			for _, info := range al.ListAvailable() {
+				if info.Name == "" || strings.HasPrefix(info.Name, internalInspectModulePrefix) {
+					continue
+				}
+				seen[info.Name] = info
+			}
+		} else {
+			for _, name := range r.base.ListNative() {
+				if name == "" || strings.HasPrefix(name, internalInspectModulePrefix) {
+					continue
+				}
+				desc := ""
+				if nm, ok := r.base.LookupNative(name); ok && nm != nil {
+					desc = nm.Description
+				}
+				seen[name] = mode.ModuleInfo{Name: name, Kind: "native", Description: desc}
+			}
+		}
+	}
+	if r.sessionExports != nil {
+		if _, exists := seen["session"]; !exists {
+			seen["session"] = mode.ModuleInfo{Name: "session", Kind: "native"}
+		}
+	}
+	out := make([]mode.ModuleInfo, 0, len(seen))
+	for _, info := range seen {
+		out = append(out, info)
+	}
+	slices.SortFunc(out, func(a, b mode.ModuleInfo) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	return out
+}
+
 // mcpSessionVM adapts *mode.Session to host.VM, host.SlotInspector, and host.SlotRestorer.
 //
 // Responsibilities:

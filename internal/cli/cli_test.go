@@ -101,7 +101,7 @@ func TestSubcommandsUsageAndACPExposed(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &eff); err != nil {
 		t.Fatalf("unmarshal acp --show-config JSON: %v\nraw=%s", err, stdout.String())
 	}
-	if eff.Mode != ModeACP || !eff.ModelConfigUsed || !eff.TrustMode {
+	if eff.Mode != modeACP || !eff.ModelConfigUsed || !eff.TrustMode {
 		t.Fatalf("unexpected acp EffectiveConfig: %+v", eff)
 	}
 

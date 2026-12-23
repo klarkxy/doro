@@ -696,3 +696,155 @@ func TestACPDisconnectCleansUpHostSessions(t *testing.T) {
 		t.Fatalf("HostManager not cleaned up after disconnect: %+v", stats)
 	}
 }
+
+func TestACPReviewPolishRegressions(t *testing.T) {
+	t.Run("reject_invalid_elicitation_and_concurrent_asks", func(t *testing.T) {
+		inFlight := make(chan struct{}, 2)
+		releaseFirst := make(chan struct{})
+		var firstOnce sync.Once
+
+		mock := llm.NewMockClient(
+			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+				tc := llm.ToolCall{
+					ID:        "ask-val",
+					Name:      agent.DefaultToolName,
+					Arguments: json.RawMessage(`{"code":"const user = require('user'); let badErr=''; try { await user.ask('invalid?'); } catch (e) { badErr = e.message; } const p1 = user.ask('first').catch(e => 'busy:' + e.message); const p2 = user.ask('second').catch(e => 'busy:' + e.message); const [r1, r2] = await Promise.all([p1, p2]); ({ badErr, r1, r2 })"}`),
+				}
+				_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
+				_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonToolUse})
+				return llm.Response{ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
+			},
+			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+				content := lastToolResultContent(req)
+				_ = emit(llm.Event{Type: llm.EventTextDelta, Text: content})
+				_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
+				return llm.Response{Content: content, StopReason: llm.StopReasonEndTurn}, nil
+			},
+		)
+
+		h := startPipeHarness(t, Config{LLMClient: mock, WorkDir: t.TempDir()})
+		h.client.onElicitation = func(_ context.Context, req acpsdk.CreateElicitationRequest) (acpsdk.CreateElicitationResponse, error) {
+			if req.Form != nil && req.Form.Message == "invalid?" {
+				// Missing required string field "answer".
+				b := acpsdk.ElicitationContentValueBoolean(true)
+				return acpsdk.CreateElicitationResponse{
+					Accept: &acpsdk.CreateElicitationAccept{
+						Action:  "accept",
+						Content: map[string]acpsdk.ElicitationContentValue{"answer": {Boolean: &b}},
+					},
+				}, nil
+			}
+			firstOnce.Do(func() {
+				inFlight <- struct{}{}
+				<-releaseFirst
+			})
+			okStr := acpsdk.ElicitationContentValueString("ok-first")
+			return acpsdk.CreateElicitationResponse{
+				Accept: &acpsdk.CreateElicitationAccept{
+					Action:  "accept",
+					Content: map[string]acpsdk.ElicitationContentValue{"answer": {String: &okStr}},
+				},
+			}, nil
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		_, _ = h.clientConn.Initialize(ctx, acpsdk.InitializeRequest{
+			ProtocolVersion: acpsdk.ProtocolVersionNumber,
+			ClientCapabilities: acpsdk.ClientCapabilities{
+				Elicitation: &acpsdk.ElicitationCapabilities{Form: &acpsdk.ElicitationFormCapabilities{}},
+			},
+		})
+		sess, err := h.clientConn.NewSession(ctx, acpsdk.NewSessionRequest{Cwd: t.TempDir(), McpServers: []acpsdk.McpServer{}})
+		if err != nil {
+			t.Fatalf("NewSession: %v", err)
+		}
+
+		go func() {
+			<-inFlight
+			time.Sleep(30 * time.Millisecond)
+			close(releaseFirst)
+		}()
+
+		resp, err := h.clientConn.Prompt(ctx, acpsdk.PromptRequest{
+			SessionId: sess.SessionId,
+			Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("test elicitation validation")},
+		})
+		if err != nil || resp.StopReason != acpsdk.StopReasonEndTurn {
+			t.Fatalf("Prompt: resp=%+v err=%v", resp, err)
+		}
+		got := h.client.collectedAgentText()
+		if !strings.Contains(got, `missing required string field`) || !strings.Contains(got, `ok-first`) || !strings.Contains(got, `concurrent user.ask()`) {
+			t.Fatalf("unexpected elicitation validation output: %s", got)
+		}
+	})
+
+	t.Run("reject_unsupported_client_mcp_servers_and_archive_two_beat", func(t *testing.T) {
+		mock := llm.NewMockClient(
+			// Step 1 after archive: hits WakeTwoBeat -> receives session_archived without executing code.
+			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+				tc := llm.ToolCall{ID: "w1", Name: agent.DefaultToolName, Arguments: json.RawMessage(`{"code":"1 + 1"}`)}
+				_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
+				_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonToolUse})
+				return llm.Response{ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
+			},
+			// Step 2: model re-submits after seeing session_archived -> executes normally!
+			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+				if !strings.Contains(lastToolResultContent(req), "session_archived") {
+					t.Errorf("expected session_archived warning on beat 1, got: %s", lastToolResultContent(req))
+				}
+				tc := llm.ToolCall{ID: "w2", Name: agent.DefaultToolName, Arguments: json.RawMessage(`{"code":"20 + 22"}`)}
+				_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
+				_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonToolUse})
+				return llm.Response{ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
+			},
+			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+				content := lastToolResultContent(req)
+				_ = emit(llm.Event{Type: llm.EventTextDelta, Text: content})
+				_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
+				return llm.Response{Content: content, StopReason: llm.StopReasonEndTurn}, nil
+			},
+		)
+
+		h := startPipeHarness(t, Config{LLMClient: mock, WorkDir: t.TempDir()})
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		_, _ = h.clientConn.Initialize(ctx, acpsdk.InitializeRequest{ProtocolVersion: acpsdk.ProtocolVersionNumber})
+
+		// Client-supplied MCP servers must be rejected cleanly since mcpCapabilities are false.
+		if _, err := h.clientConn.NewSession(ctx, acpsdk.NewSessionRequest{
+			Cwd: t.TempDir(),
+			McpServers: []acpsdk.McpServer{
+				{Stdio: &acpsdk.McpServerStdio{Name: "ext", Command: "echo", Args: []string{}, Env: []acpsdk.EnvVariable{}}},
+			},
+		}); err == nil {
+			t.Fatal("expected NewSession with unsupported client mcpServers to fail")
+		}
+
+		sess, err := h.clientConn.NewSession(ctx, acpsdk.NewSessionRequest{Cwd: t.TempDir(), McpServers: []acpsdk.McpServer{}})
+		if err != nil {
+			t.Fatalf("NewSession: %v", err)
+		}
+
+		// Archive the session via HostManager to simulate idle demotion, then prompt.
+		h.srv.mu.RLock()
+		key := h.srv.sessions[string(sess.SessionId)].key
+		h.srv.mu.RUnlock()
+		if _, err := h.srv.HostManager().Archive(ctx, key, "test"); err != nil {
+			t.Fatalf("Archive: %v", err)
+		}
+
+		resp, err := h.clientConn.Prompt(ctx, acpsdk.PromptRequest{
+			SessionId: sess.SessionId,
+			Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("run after archive")},
+		})
+		if err != nil || resp.StopReason != acpsdk.StopReasonEndTurn {
+			t.Fatalf("Prompt after archive: resp=%+v err=%v", resp, err)
+		}
+		if !strings.Contains(h.client.collectedAgentText(), "42") {
+			t.Fatalf("beat 2 did not execute cleanly after WakeTwoBeat: %s", h.client.collectedAgentText())
+		}
+	})
+}

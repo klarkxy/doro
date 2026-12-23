@@ -2,6 +2,7 @@ package acp
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -98,10 +99,34 @@ func (r *hostSessionRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		Timeout: req.Timeout,
 		Actor:   "doro",
 	}, host.SubmitOptions{
-		WakePolicy:  host.WakeDirect,
+		WakePolicy:  host.WakeTwoBeat,
 		Participant: "doro",
 		CWD:         r.cwd,
 	})
+
+	// Under WakeTwoBeat, hitting an Archived session attaches a fresh VM without
+	// executing submitted code so the model is explicitly warned that prior vars were lost.
+	if subRes.Result.Status == host.StatusSessionArchived {
+		notice := subRes.Notice
+		if notice == "" {
+			notice = "Session was archived while idle; attached a fresh VM (previous variables were lost). Re-submit code to execute in the new window."
+		}
+		out := agent.ExecResult{
+			SessionID:      subRes.SessionID,
+			Status:         string(host.StatusSessionArchived),
+			SessionRebuilt: true,
+			Notice:         notice,
+			Error: &agent.ToolError{
+				Status:  string(host.StatusSessionArchived),
+				Code:    string(host.StatusSessionArchived),
+				Message: notice,
+			},
+		}
+		if debuglog.Enabled && r.debugRec != nil {
+			r.recordExec(start, req, out, errors.New(notice))
+		}
+		return out, nil
+	}
 
 	res := subRes.Result
 	sessClosed := res.SessionClosed

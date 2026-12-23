@@ -61,8 +61,14 @@ type Config struct {
 	// creates and owns a *host.Manager whose VMs are closed on Server.Close().
 	HostManager *host.Manager
 	// VMFactory optionally supplies the VMFactory used when HostManager is nil.
+	// Note: custom VMFactory or HostManager callers that want `require("user").ask()`
+	// can mount Server.UserModuleExports(sessionID) into their registry.
 	VMFactory host.VMFactory
-	// ModeOptions configures the default VMFactory when both HostManager and VMFactory are nil.
+	// SessionOptionsBuilder optionally builds per-session mode.Options (and an
+	// optional per-VM cleanup callback) from host.VMSpec so per-session cwd and
+	// presets are materialized cleanly alongside the `user` module overlay.
+	SessionOptionsBuilder func(ctx context.Context, spec host.VMSpec) (mode.Options, func() error, error)
+	// ModeOptions configures the default VMFactory when HostManager, VMFactory, and SessionOptionsBuilder are nil.
 	ModeOptions mode.Options
 	// WorkDir is the fallback working directory when NewSession omits cwd.
 	WorkDir string
@@ -92,6 +98,7 @@ type acpSession struct {
 	mu         sync.Mutex
 	updatedAt  time.Time
 	running    bool
+	asking     bool
 	turnCancel context.CancelFunc
 	turnDone   chan struct{}
 	closed     bool
@@ -160,11 +167,23 @@ func NewServer(cfg Config) (*Server, error) {
 		switch {
 		case cfg.VMFactory != nil:
 			hostCfg.VMFactory = cfg.VMFactory
+		case cfg.SessionOptionsBuilder != nil:
+			builder := cfg.SessionOptionsBuilder
+			hostCfg.VMFactory = host.ModeVMFactoryWithBuilder(func(ctx context.Context, spec host.VMSpec) (mode.Options, func() error, error) {
+				opts, cleanup, err := builder(ctx, spec)
+				if err != nil {
+					return mode.Options{}, nil, err
+				}
+				if mountUser {
+					opts.Modules = newOverlayRegistry(opts.Modules, "user", s.UserModuleExports(spec.Key.Name))
+				}
+				return opts, cleanup, nil
+			})
 		case mountUser:
 			baseOpts := cfg.ModeOptions
 			hostCfg.VMFactory = host.ModeVMFactoryWithBuilder(func(_ context.Context, spec host.VMSpec) (mode.Options, func() error, error) {
 				opts := baseOpts
-				opts.Modules = newOverlayRegistry(baseOpts.Modules, "user", s.userModuleExports(spec.Key.Name))
+				opts.Modules = newOverlayRegistry(baseOpts.Modules, "user", s.UserModuleExports(spec.Key.Name))
 				return opts, nil, nil
 			})
 		default:
@@ -200,14 +219,34 @@ func (s *Server) getConn() *acpsdk.AgentSideConnection {
 	return s.conn
 }
 
-func (s *Server) activeToolCallID(sessionID string) string {
+func (s *Server) beginSessionAsk(sessionID string) (string, func(), error) {
 	s.mu.RLock()
 	sess := s.sessions[sessionID]
 	s.mu.RUnlock()
 	if sess == nil || sess.runner == nil {
-		return ""
+		return "", nil, ErrAskBackground
 	}
-	return sess.runner.ActiveCallID()
+	callID := sess.runner.ActiveCallID()
+	if callID == "" {
+		return "", nil, ErrAskBackground
+	}
+	sess.mu.Lock()
+	if sess.asking {
+		sess.mu.Unlock()
+		return "", nil, ErrAskBusy
+	}
+	sess.asking = true
+	sess.mu.Unlock()
+
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			sess.mu.Lock()
+			sess.asking = false
+			sess.mu.Unlock()
+		})
+	}
+	return callID, release, nil
 }
 
 // Serve runs the ACP server over in (client -> agent) and out (agent -> client)
@@ -260,8 +299,17 @@ func (s *Server) Close() error {
 			}
 		}
 
-		// Wait for all active Prompt calls to unwind before closing the Host Manager.
-		s.wg.Wait()
+		// Wait for active Prompt calls to unwind (bounded by DefaultShutdownTimeout
+		// so a stuck synchronous callback cannot deadlock server shutdown).
+		waitDone := make(chan struct{})
+		go func() {
+			s.wg.Wait()
+			close(waitDone)
+		}()
+		select {
+		case <-waitDone:
+		case <-time.After(DefaultShutdownTimeout):
+		}
 
 		closeCtx, cancel := context.WithTimeout(context.Background(), DefaultShutdownTimeout)
 		defer cancel()
@@ -339,6 +387,12 @@ func (s *Server) NewSession(ctx context.Context, params acpsdk.NewSessionRequest
 		return acpsdk.NewSessionResponse{}, acpsdk.NewInternalError(map[string]any{"error": "server is closed"})
 	}
 
+	if len(params.McpServers) > 0 {
+		return acpsdk.NewSessionResponse{}, acpsdk.NewInvalidParams(map[string]any{
+			"error": "client-supplied mcpServers are not supported by this ACP server (mcpCapabilities are disabled)",
+		})
+	}
+
 	cwd := strings.TrimSpace(params.Cwd)
 	if cwd == "" {
 		cwd = strings.TrimSpace(s.cfg.WorkDir)
@@ -368,11 +422,6 @@ func (s *Server) NewSession(ctx context.Context, params acpsdk.NewSessionRequest
 		}
 	}
 
-	maxSteps := s.cfg.MaxSteps
-	if maxSteps == 0 {
-		maxSteps = DefaultMaxSteps
-	}
-
 	loop, err := agent.NewLoop(agent.Config{
 		Client:            s.cfg.LLMClient,
 		Runner:            runner,
@@ -380,7 +429,7 @@ func (s *Server) NewSession(ctx context.Context, params acpsdk.NewSessionRequest
 		System:            s.cfg.System,
 		MaxTokens:         s.cfg.MaxTokens,
 		ToolTimeout:       s.cfg.ToolTimeout,
-		Budget:            agent.Budget{MaxSteps: maxSteps, MaxToolCalls: s.cfg.MaxToolCalls},
+		Budget:            agent.Budget{MaxSteps: s.cfg.MaxSteps, MaxToolCalls: s.cfg.MaxToolCalls},
 		PermissionDecider: decider,
 	})
 	if err != nil {
@@ -421,6 +470,11 @@ func (s *Server) Prompt(ctx context.Context, params acpsdk.PromptRequest) (acpsd
 	s.mu.RLock()
 	closed := s.closed
 	sess := s.sessions[sessionID]
+	if !closed && sess != nil {
+		// Increment WaitGroup under RLock while closed==false so Close() cannot
+		// race s.wg.Wait() against a concurrent Prompt entry.
+		s.wg.Add(1)
+	}
 	s.mu.RUnlock()
 	if closed {
 		return acpsdk.PromptResponse{}, acpsdk.NewInternalError(map[string]any{"error": "server is closed"})
@@ -430,6 +484,7 @@ func (s *Server) Prompt(ctx context.Context, params acpsdk.PromptRequest) (acpsd
 			"error": fmt.Sprintf("unknown sessionId %q", sessionID),
 		})
 	}
+	defer s.wg.Done()
 
 	promptText := extractPromptText(params.Prompt)
 	if promptText == "" {
@@ -437,9 +492,6 @@ func (s *Server) Prompt(ctx context.Context, params acpsdk.PromptRequest) (acpsd
 			"error": "prompt must contain at least one non-empty text or resource block",
 		})
 	}
-
-	s.wg.Add(1)
-	defer s.wg.Done()
 
 	// Serialize turns per session; if an older turn was canceled, wait for it to finish.
 	sess.promptMu.Lock()
@@ -485,8 +537,10 @@ func (s *Server) Prompt(ctx context.Context, params acpsdk.PromptRequest) (acpsd
 
 	turnRes, err := sess.loop.RunTurn(turnCtx, agent.TurnInput{UserMessage: promptText}, emit)
 	if turnCtx.Err() != nil || turnRes.StopReason == agent.StopCanceled {
-		// Per ACP spec, session/cancel MUST return StopReasonCancelled.
-		return acpsdk.PromptResponse{StopReason: acpsdk.StopReasonCancelled}, nil
+		// Per ACP spec, session/cancel MUST return StopReasonCancelled, while still
+		// preserving usage, notice, and session_closed metadata from the partial turn.
+		turnRes.StopReason = agent.StopCanceled
+		return buildPromptResponse(turnRes, emitState)
 	}
 	if err != nil {
 		return acpsdk.PromptResponse{}, acpsdk.NewInternalError(map[string]any{"error": err.Error()})
@@ -550,7 +604,11 @@ func (s *Server) CloseSession(ctx context.Context, params acpsdk.CloseSessionReq
 	if sess.runner != nil {
 		sess.runner.MarkClosed()
 	}
-	if err := s.host.CloseSession(ctx, sess.key); err != nil && !errors.Is(err, host.ErrSessionNotFound) {
+	// Always use a bounded, non-canceled context to close the host session once
+	// removed from s.sessions so a canceled caller ctx cannot leak the VM.
+	closeCtx, closeCancel := context.WithTimeout(context.WithoutCancel(ctx), DefaultShutdownTimeout)
+	defer closeCancel()
+	if err := s.host.CloseSession(closeCtx, sess.key); err != nil && !errors.Is(err, host.ErrSessionNotFound) {
 		return acpsdk.CloseSessionResponse{}, acpsdk.NewInternalError(map[string]any{"error": err.Error()})
 	}
 	return acpsdk.CloseSessionResponse{}, nil

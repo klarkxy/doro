@@ -11,11 +11,14 @@ import (
 	"syscall"
 
 	"github.com/klarkxy/doro/internal/acp"
+	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/llm"
+	"github.com/klarkxy/doro/internal/mcpserver"
+	"github.com/klarkxy/doro/mode"
 )
 
-// ModeACP identifies the `doro acp` stdio Agent Client Protocol server mode.
-const ModeACP Mode = "acp"
+// modeACP identifies the `doro acp` stdio Agent Client Protocol server mode internally.
+const modeACP Mode = "acp"
 
 func (a *App) runACP(args []string) int {
 	fs := flag.NewFlagSet("acp", flag.ContinueOnError)
@@ -84,7 +87,7 @@ func (a *App) runACP(args []string) int {
 			fmt.Fprintf(a.stderr(), "acp: %v\n", err)
 			return 2
 		}
-		eff.Mode = ModeACP
+		eff.Mode = modeACP
 		return a.writeEffectiveConfig(eff)
 	}
 
@@ -136,6 +139,10 @@ func (a *App) runACP(args []string) int {
 	client := a.LLMClient
 	modelName := strings.TrimSpace(modelCfg.Model)
 	resolvedMaxTokens := modelCfg.MaxTokens
+	if resolvedMaxTokens < 0 {
+		fmt.Fprintf(a.stderr(), "acp: invalid max_tokens %d (must be >= 0)\n", resolvedMaxTokens)
+		return 2
+	}
 	if client == nil {
 		llmCfg := modelCfg.ToLLMConfig()
 		c, err := llm.NewClient(llmCfg)
@@ -148,7 +155,8 @@ func (a *App) runACP(args []string) int {
 		resolvedMaxTokens = llmCfg.MaxTokens
 	}
 
-	// 4. Build unified module registry from presets + optional --modules-dir + --mcp-server.
+	// 4. Build unified module registry once for validation / shared MCP bridge, and
+	// materialize per-session CWD into preset registries when --workdir is not pinned.
 	buildRes, err := a.buildModules(ctx, common)
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
@@ -157,7 +165,7 @@ func (a *App) runACP(args []string) int {
 	defer buildRes.Close()
 
 	eff := a.assembleEffectiveConfig(ModeAgent, common, resolvedPresets, buildRes.Modules)
-	eff.Mode = ModeACP
+	eff.Mode = modeACP
 	if eff.WorkDir == "" {
 		eff.WorkDir = effectiveWD
 	}
@@ -165,24 +173,57 @@ func (a *App) runACP(args []string) int {
 	modeOpts := buildModeOptions(common, buildRes.Registry)
 	systemPrompt := buildAgentSystemPrompt(eff, systemExtra)
 
-	debugRec := a.openDebugRecorder(ModeACP, common, effectiveWD)
+	var loader mode.SourceLoader
+	if strings.TrimSpace(common.ModulesDir) != "" {
+		loader, err = mcpserver.NewDirSourceLoader(common.ModulesDir)
+		if err != nil {
+			fmt.Fprintf(a.stderr(), "acp: %v\n", err)
+			return 1
+		}
+	}
+
+	// Build per-session mode.Options so NewSession.Cwd takes effect on coding presets
+	// when --workdir was not explicitly pinned, while reusing any process-level MCP bridge.
+	var sessionBuilder func(context.Context, host.VMSpec) (mode.Options, func() error, error)
+	if strings.TrimSpace(common.WorkDir) == "" && len(common.Presets) > 0 && len(common.MCPServers) == 0 {
+		pinnedPresets := append([]string(nil), common.Presets...)
+		baseOpts := modeOpts
+		sessionBuilder = func(buildCtx context.Context, spec host.VMSpec) (mode.Options, func() error, error) {
+			wd := strings.TrimSpace(spec.CWD)
+			if wd == "" {
+				wd = effectiveWD
+			}
+			perSessRes, buildErr := a.presetRegistry().Build(buildCtx, pinnedPresets, a.applyOptionsWithWorkDir(common.TrustMode, wd), loader)
+			if buildErr != nil {
+				return mode.Options{}, nil, buildErr
+			}
+			opts := baseOpts
+			if perSessRes.Registry != nil {
+				opts.Modules = perSessRes.Registry
+			}
+			return opts, perSessRes.Close, nil
+		}
+	}
+
+	debugRec := a.openDebugRecorder(modeACP, common, effectiveWD)
 	defer debugRec.Close()
 
 	srv, err := acp.NewServer(acp.Config{
-		Version:           a.version(),
-		LLMClient:         client,
-		Model:             modelName,
-		System:            systemPrompt,
-		MaxTokens:         resolvedMaxTokens,
-		MaxSteps:          maxSteps,
-		MaxToolCalls:      maxToolCalls,
-		ToolTimeout:       common.Timeout,
-		Confirm:           confirmFlag,
-		PermissionDecider: a.PermissionDecider,
-		ModeOptions:       modeOpts,
-		WorkDir:           effectiveWD,
-		Stderr:            a.stderr(),
-		DebugRecorder:     debugRec,
+		Version:               a.version(),
+		LLMClient:             client,
+		Model:                 modelName,
+		System:                systemPrompt,
+		MaxTokens:             resolvedMaxTokens,
+		MaxSteps:              maxSteps,
+		MaxToolCalls:          maxToolCalls,
+		ToolTimeout:           common.Timeout,
+		Confirm:               confirmFlag,
+		PermissionDecider:     a.PermissionDecider,
+		SessionOptionsBuilder: sessionBuilder,
+		ModeOptions:           modeOpts,
+		WorkDir:               effectiveWD,
+		Stderr:                a.stderr(),
+		DebugRecorder:         debugRec,
 	})
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "acp: %v\n", err)

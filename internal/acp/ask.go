@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 
 	acpsdk "github.com/coder/acp-go-sdk"
@@ -26,6 +25,15 @@ var (
 
 	// ErrAskSecretUnsupported indicates secret input was requested, which is deferred to #82.
 	ErrAskSecretUnsupported = errors.New("acp: user.ask({ secret: true }) is not supported in v0.1 (planned for #82)")
+
+	// ErrAskInvalidResponse indicates the ACP client accepted elicitation without a valid string "answer" field.
+	ErrAskInvalidResponse = errors.New("acp: client elicitation response missing required string field \"answer\"")
+
+	// ErrAskBusy indicates another user.ask() prompt is already in flight for this session.
+	ErrAskBusy = errors.New("acp: concurrent user.ask() calls are not allowed in the same session")
+
+	// ErrAskBackground indicates user.ask() was invoked outside an active foreground turn (e.g. background timer).
+	ErrAskBackground = errors.New("acp: user.ask() cannot be called from a background callback outside an active turn")
 )
 
 // AskRequest represents an agent-to-user question originating from `user.ask(question, opts?)`.
@@ -109,7 +117,7 @@ func (s *Server) AskUser(ctx context.Context, req AskRequest) (string, error) {
 
 	switch {
 	case resp.Accept != nil:
-		return extractElicitationAnswer(resp.Accept.Content), nil
+		return extractElicitationAnswer(resp.Accept.Content)
 	case resp.Decline != nil:
 		return "", ErrAskDeclined
 	case resp.Cancel != nil:
@@ -119,42 +127,18 @@ func (s *Server) AskUser(ctx context.Context, req AskRequest) (string, error) {
 	}
 }
 
-func extractElicitationAnswer(content map[string]acpsdk.ElicitationContentValue) string {
-	if len(content) == 0 {
-		return ""
+func extractElicitationAnswer(content map[string]acpsdk.ElicitationContentValue) (string, error) {
+	v, ok := content["answer"]
+	if !ok || v.String == nil {
+		return "", ErrAskInvalidResponse
 	}
-	if v, ok := content["answer"]; ok {
-		return elicitationValueToString(v)
-	}
-	// Fallback: pick first deterministic key if client returned an alternate single field.
-	keys := make([]string, 0, len(content))
-	for k := range content {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	return elicitationValueToString(content[keys[0]])
+	return string(*v.String), nil
 }
 
-func elicitationValueToString(v acpsdk.ElicitationContentValue) string {
-	switch {
-	case v.String != nil:
-		return string(*v.String)
-	case v.Integer != nil:
-		return strconv.FormatInt(int64(*v.Integer), 10)
-	case v.Number != nil:
-		return strconv.FormatFloat(float64(*v.Number), 'g', -1, 64)
-	case v.Boolean != nil:
-		return strconv.FormatBool(bool(*v.Boolean))
-	case v.StringArray != nil:
-		return strings.Join([]string(*v.StringArray), "\n")
-	default:
-		return ""
-	}
-}
-
-// userModuleExports returns native exports for `require("user")` bound to an
+// UserModuleExports returns native exports for `require("user")` bound to an
 // ACP session, mapping `await user.ask(question, opts?)` to Server.AskUser.
-func (s *Server) userModuleExports(sessionID string) map[string]any {
+// Custom HostManager/VMFactory embedders may mount these exports directly.
+func (s *Server) UserModuleExports(sessionID string) map[string]any {
 	return map[string]any{
 		"name": "user",
 		"ask": mode.NewFunc("user.ask", func(ctx context.Context, args []any) (any, error) {
@@ -179,7 +163,12 @@ func (s *Server) userModuleExports(sessionID string) map[string]any {
 					secret = b
 				}
 			}
-			callID := s.activeToolCallID(sessionID)
+			callID, release, err := s.beginSessionAsk(sessionID)
+			if err != nil {
+				return nil, err
+			}
+			defer release()
+
 			return s.AskUser(ctx, AskRequest{
 				SessionID:  sessionID,
 				ToolCallID: callID,

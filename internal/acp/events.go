@@ -83,17 +83,23 @@ func (d *acpPermissionDecider) Decide(ctx context.Context, req agent.PermissionR
 		},
 	})
 	if err != nil {
+		if ctx.Err() != nil {
+			return agent.PermissionReply{
+				Decision: agent.PermissionDeny,
+				Reason:   "permission request canceled",
+			}, ctx.Err()
+		}
 		return agent.PermissionReply{
 			Decision: agent.PermissionDeny,
-			Reason:   fmt.Sprintf("permission request failed: %v", err),
-		}, err
+			Reason:   "permission request failed due to ACP transport error",
+		}, fmt.Errorf("acp permission RPC failed: %w", err)
 	}
 
 	if resp.Outcome.Cancelled != nil {
 		return agent.PermissionReply{
 			Decision: agent.PermissionDeny,
 			Reason:   "permission request cancelled by client",
-		}, nil
+		}, context.Canceled
 	}
 	if resp.Outcome.Selected != nil && resp.Outcome.Selected.OptionId == permOptionAllowOnce {
 		return agent.PermissionReply{
@@ -331,7 +337,7 @@ func buildPromptResponse(turnRes agent.TurnResult, state *turnEmitState) (acpsdk
 	}
 
 	meta := map[string]any{}
-	if reason == agent.StopPendingVerification {
+	if reason == agent.StopPendingVerification || reason == agent.StopBudgetExhausted {
 		meta["doro_stop_reason"] = string(reason)
 	}
 	if turnRes.Notice != "" {

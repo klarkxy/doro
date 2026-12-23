@@ -1,0 +1,200 @@
+package preset
+
+import (
+	"slices"
+	"strings"
+	"sync"
+)
+
+const (
+	// SecretMask is the fixed replacement token used whenever a registered doro
+	// API key literal appears in captured outputs or logs.
+	SecretMask = "***"
+)
+
+// DefaultSecretEnvVars lists the environment variable names reserved for doro's
+// own model provider credentials. These are stripped from child process
+// environments and their values are redacted from captured outputs.
+var DefaultSecretEnvVars = []string{
+	"DORO_API_KEY",
+	"ANTHROPIC_API_KEY",
+	"ANTHROPIC_AUTH_TOKEN",
+	"OPENAI_API_KEY",
+	"GEMINI_API_KEY",
+}
+
+// IsSecretEnvVar reports whether key names one of doro's reserved model API key
+// environment variables (case-insensitive for Windows compatibility).
+func IsSecretEnvVar(key string) bool {
+	k := strings.TrimSpace(key)
+	if k == "" {
+		return false
+	}
+	for _, name := range DefaultSecretEnvVars {
+		if strings.EqualFold(k, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// SecretScrubber strips doro's own model API keys from child process
+// environments and redacts registered key literals from text outputs.
+// Unrelated environment variables are left intact.
+type SecretScrubber struct {
+	mu     sync.RWMutex
+	values map[string]struct{}
+	sorted []string // unique non-empty secret values sorted by descending length
+}
+
+// NewSecretScrubber creates a SecretScrubber pre-seeded with extraValues.
+func NewSecretScrubber(extraValues ...string) *SecretScrubber {
+	s := &SecretScrubber{
+		values: make(map[string]struct{}),
+	}
+	for _, v := range extraValues {
+		s.addValueLocked(v)
+	}
+	s.rebuildSortedLocked()
+	return s
+}
+
+// NewSecretScrubberFromEnv creates a SecretScrubber populated from both
+// DefaultSecretEnvVars found in environ and any explicit extraValues.
+func NewSecretScrubberFromEnv(environ []string, extraValues ...string) *SecretScrubber {
+	s := NewSecretScrubber(extraValues...)
+	s.AddFromEnv(environ)
+	return s
+}
+
+// AddValue registers a literal secret value for redaction and env-value stripping.
+// Empty or whitespace-only values are ignored.
+func (s *SecretScrubber) AddValue(val string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.addValueLocked(val) {
+		s.rebuildSortedLocked()
+	}
+	s.mu.Unlock()
+}
+
+// AddFromEnv extracts values of DefaultSecretEnvVars from environ and registers
+// them for redaction.
+func (s *SecretScrubber) AddFromEnv(environ []string) {
+	if s == nil || len(environ) == 0 {
+		return
+	}
+	s.mu.Lock()
+	changed := false
+	for _, entry := range environ {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok || !IsSecretEnvVar(k) {
+			continue
+		}
+		if s.addValueLocked(v) {
+			changed = true
+		}
+	}
+	if changed {
+		s.rebuildSortedLocked()
+	}
+	s.mu.Unlock()
+}
+
+func (s *SecretScrubber) addValueLocked(raw string) bool {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return false
+	}
+	if s.values == nil {
+		s.values = make(map[string]struct{})
+	}
+	if _, exists := s.values[v]; exists {
+		return false
+	}
+	s.values[v] = struct{}{}
+	return true
+}
+
+func (s *SecretScrubber) rebuildSortedLocked() {
+	out := make([]string, 0, len(s.values))
+	for v := range s.values {
+		out = append(out, v)
+	}
+	// Sort longest first so a shorter secret that is a substring of a longer
+	// secret never leaves partial fragments behind.
+	slices.SortFunc(out, func(a, b string) int {
+		if len(a) != len(b) {
+			return len(b) - len(a)
+		}
+		return strings.Compare(a, b)
+	})
+	s.sorted = out
+}
+
+// ScrubEnv returns a new environment slice derived from base with all
+// DefaultSecretEnvVars and any env entries whose value equals a registered
+// secret removed. Unrelated environment variables are preserved verbatim.
+// It never mutates base.
+func (s *SecretScrubber) ScrubEnv(base []string) []string {
+	var known map[string]struct{}
+	if s != nil {
+		s.mu.RLock()
+		if len(s.values) > 0 {
+			known = make(map[string]struct{}, len(s.values))
+			for k := range s.values {
+				known[k] = struct{}{}
+			}
+		}
+		s.mu.RUnlock()
+	}
+
+	out := make([]string, 0, len(base))
+	for _, entry := range base {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			out = append(out, entry)
+			continue
+		}
+		if IsSecretEnvVar(k) {
+			continue
+		}
+		if len(known) > 0 {
+			if _, match := known[strings.TrimSpace(v)]; match {
+				continue
+			}
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+// Redact replaces every occurrence of any registered secret value in text with "***".
+func (s *SecretScrubber) Redact(text string) string {
+	if s == nil || text == "" {
+		return text
+	}
+	s.mu.RLock()
+	vals := slices.Clone(s.sorted)
+	s.mu.RUnlock()
+	if len(vals) == 0 {
+		return text
+	}
+	out := text
+	for _, secret := range vals {
+		if strings.Contains(out, secret) {
+			out = strings.ReplaceAll(out, secret, SecretMask)
+		}
+	}
+	return out
+}
+
+// RedactBytes returns a copy of data with registered secret values replaced by "***".
+func (s *SecretScrubber) RedactBytes(data []byte) []byte {
+	if s == nil || len(data) == 0 {
+		return data
+	}
+	return []byte(s.Redact(string(data)))
+}

@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/klarkxy/doro/internal/llm"
+	"github.com/klarkxy/doro/internal/preset"
 )
 
 const (
@@ -18,8 +20,16 @@ const (
 	EnvConfigFile = "DORO_CONFIG"
 )
 
-// ErrModelConfigMissing indicates that required model configuration could not be located.
-var ErrModelConfigMissing = errors.New("model configuration not found")
+var (
+	// ErrModelConfigMissing indicates that required model configuration could not be located.
+	ErrModelConfigMissing = errors.New("model configuration not found")
+
+	// ErrWorkspaceAPIKeyNotAllowed indicates a workspace .doro.json file attempted to set api_key.
+	ErrWorkspaceAPIKeyNotAllowed = errors.New("workspace .doro.json must not contain api_key")
+
+	// ErrWorkspaceAllowlistNotAllowed indicates a workspace .doro.json file attempted to set guardrails.allowed_paths.
+	ErrWorkspaceAllowlistNotAllowed = errors.New("workspace .doro.json must not configure guardrails.allowed_paths")
+)
 
 // ModelConfig holds the model connection settings required to start Agent modes.
 // APIKey is excluded from JSON serialization and formatted diagnostics to avoid secret leaks.
@@ -70,6 +80,24 @@ func (c ModelConfig) ToLLMConfig() llm.Config {
 	}
 }
 
+// WorkspaceConfig holds non-secret workspace and guardrail settings resolved from
+// user-level and optional workspace-level JSON configuration files.
+type WorkspaceConfig struct {
+	WorkDirs          []string
+	ConfineWorkDir    bool
+	ConfineWorkDirSet bool
+	Guardrails        preset.PathGuardConfig
+}
+
+// WorkspaceConfigOptions configures resolution of non-secret workspace settings.
+type WorkspaceConfigOptions struct {
+	// ConfigPath optionally points to an explicit config file (used by Agent modes).
+	// Non-agent modes leave this empty so they ignore DORO_CONFIG.
+	ConfigPath string
+	WorkDir    string
+	Getenv     func(string) string
+}
+
 // ModelConfigOptions configures aligned model configuration resolution across
 // CLI flags, environment variables, and JSON config files.
 type ModelConfigOptions struct {
@@ -85,13 +113,21 @@ type ModelConfigOptions struct {
 }
 
 type fileModelConfig struct {
-	Provider  string `json:"provider"`
-	Protocol  string `json:"protocol"`
-	Model     string `json:"model"`
-	BaseURL   string `json:"base_url"`
-	APIKey    string `json:"api_key"`
-	MaxTokens int    `json:"max_tokens"`
-	Timeout   string `json:"timeout"`
+	Provider       string                  `json:"provider"`
+	Protocol       string                  `json:"protocol"`
+	Model          string                  `json:"model"`
+	BaseURL        string                  `json:"base_url"`
+	APIKey         *string                 `json:"api_key"`
+	MaxTokens      int                     `json:"max_tokens"`
+	Timeout        string                  `json:"timeout"`
+	WorkDirs       []string                `json:"workdirs"`
+	ConfineWorkDir *bool                   `json:"confine_workdir"`
+	Guardrails     *preset.PathGuardConfig `json:"guardrails"`
+}
+
+type loadedConfigFile struct {
+	model     ModelConfig
+	workspace WorkspaceConfig
 }
 
 // DefaultConfigPath returns the default user-level doro config file path.
@@ -133,6 +169,73 @@ func homeDirForEnv(getenv func(string) string, customEnv bool) string {
 	return ""
 }
 
+type configCandidate struct {
+	path        string
+	isWorkspace bool
+}
+
+func defaultConfigCandidates(defaultPath, workDir string, getenv func(string) string, customEnv bool) []configCandidate {
+	var candidates []configCandidate
+	seen := make(map[string]bool)
+	addCandidate := func(p string, isWorkspace bool) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		if !seen[clean] {
+			seen[clean] = true
+			candidates = append(candidates, configCandidate{path: clean, isWorkspace: isWorkspace})
+		}
+	}
+
+	addCandidate(defaultPath, false)
+	if home := homeDirForEnv(getenv, customEnv); home != "" {
+		addCandidate(filepath.Join(home, ".doro", "config.json"), false)
+	}
+	if wd := strings.TrimSpace(workDir); wd != "" {
+		addCandidate(filepath.Join(wd, ".doro.json"), true)
+	}
+	return candidates
+}
+
+// ResolveWorkspaceConfig resolves workdirs, confine_workdir, and guardrail settings
+// from config files without requiring model credentials.
+func ResolveWorkspaceConfig(opts WorkspaceConfigOptions) (WorkspaceConfig, error) {
+	customEnv := opts.Getenv != nil
+	getenv := opts.Getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+
+	explicitPath := strings.TrimSpace(opts.ConfigPath)
+	defaultPath := DefaultConfigPath()
+	if customEnv {
+		defaultPath = defaultConfigPathForEnv(getenv)
+	}
+
+	var wsCfg WorkspaceConfig
+	if explicitPath != "" {
+		loaded, err := loadConfigFile(explicitPath, isWorkspaceConfigFilename(explicitPath), defaultPath)
+		if err != nil {
+			return WorkspaceConfig{}, err
+		}
+		mergeWorkspaceConfig(&wsCfg, loaded.workspace)
+		return wsCfg, nil
+	}
+
+	for _, cand := range defaultConfigCandidates(defaultPath, opts.WorkDir, getenv, customEnv) {
+		if _, err := os.Stat(cand.path); err == nil {
+			loaded, loadErr := loadConfigFile(cand.path, cand.isWorkspace, defaultPath)
+			if loadErr != nil {
+				return WorkspaceConfig{}, loadErr
+			}
+			mergeWorkspaceConfig(&wsCfg, loaded.workspace)
+		}
+	}
+	return wsCfg, nil
+}
+
 // ResolveModelConfig locates model credentials/settings for Agent modes (doro / doro -p).
 // Non-agent modes (doro mcp, doro run, doro repl) MUST NOT call this function.
 func ResolveModelConfig(configPath string, getenv func(string) string) (ModelConfig, error) {
@@ -145,6 +248,7 @@ func ResolveModelConfig(configPath string, getenv func(string) string) (ModelCon
 // ResolveModelConfigWithOptions resolves model settings from:
 //  1. Explicit --config / DORO_CONFIG file, or default config files in order:
 //     <UserConfigDir>/doro/config.json -> ~/.doro/config.json -> <WorkDir>/.doro.json.
+//     Note: workspace <WorkDir>/.doro.json must NOT contain api_key.
 //  2. Provider fallback env vars (ANTHROPIC_* / OPENAI_*) and DORO_* env vars.
 //  3. Explicit CLI flag overrides (--protocol, --base-url, --model, --max-tokens).
 //
@@ -170,45 +274,23 @@ func ResolveModelConfigWithOptions(opts ModelConfigOptions) (ModelConfig, error)
 	var cfg ModelConfig
 
 	if explicitPath != "" {
-		loaded, err := loadModelConfigFile(explicitPath)
+		loaded, err := loadConfigFile(explicitPath, isWorkspaceConfigFilename(explicitPath), defaultPath)
 		if err != nil {
 			return ModelConfig{}, err
 		}
-		cfg = loaded
+		cfg = loaded.model
 	} else {
 		// Merge candidate default config files in ascending precedence:
 		// 1. <UserConfigDir>/doro/config.json
 		// 2. ~/.doro/config.json
-		// 3. <WorkDir>/.doro.json
-		var candidates []string
-		seen := make(map[string]bool)
-		addCandidate := func(p string) {
-			p = strings.TrimSpace(p)
-			if p == "" {
-				return
-			}
-			clean := filepath.Clean(p)
-			if !seen[clean] {
-				seen[clean] = true
-				candidates = append(candidates, clean)
-			}
-		}
-
-		addCandidate(defaultPath)
-		if home := homeDirForEnv(getenv, customEnv); home != "" {
-			addCandidate(filepath.Join(home, ".doro", "config.json"))
-		}
-		if wd := strings.TrimSpace(opts.WorkDir); wd != "" {
-			addCandidate(filepath.Join(wd, ".doro.json"))
-		}
-
-		for _, cand := range candidates {
-			if _, err := os.Stat(cand); err == nil {
-				loaded, loadErr := loadModelConfigFile(cand)
+		// 3. <WorkDir>/.doro.json (non-secret workspace settings only)
+		for _, cand := range defaultConfigCandidates(defaultPath, opts.WorkDir, getenv, customEnv) {
+			if _, err := os.Stat(cand.path); err == nil {
+				loaded, loadErr := loadConfigFile(cand.path, cand.isWorkspace, defaultPath)
 				if loadErr != nil {
 					return ModelConfig{}, loadErr
 				}
-				mergeModelConfig(&cfg, loaded)
+				mergeModelConfig(&cfg, loaded.model)
 			}
 		}
 	}
@@ -249,9 +331,13 @@ func ResolveModelConfigWithOptions(opts ModelConfigOptions) (ModelConfig, error)
 		checkedPath = explicitPath
 	}
 	return ModelConfig{}, fmt.Errorf(
-		"%w: set DORO_API_KEY (or ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN / OPENAI_API_KEY) with DORO_MODEL / DORO_BASE_URL, or configure api_key in %s / ~/.doro/config.json / .doro.json (or pass --config <path> / %s)",
+		"%w: set DORO_API_KEY (or ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN / OPENAI_API_KEY) with DORO_MODEL / DORO_BASE_URL, or configure api_key in %s / ~/.doro/config.json (or pass --config <path> / %s)",
 		ErrModelConfigMissing, checkedPath, EnvConfigFile,
 	)
+}
+
+func isWorkspaceConfigFilename(path string) bool {
+	return strings.EqualFold(filepath.Base(strings.TrimSpace(path)), ".doro.json")
 }
 
 func mergeModelConfig(dst *ModelConfig, src ModelConfig) {
@@ -281,20 +367,60 @@ func mergeModelConfig(dst *ModelConfig, src ModelConfig) {
 	}
 }
 
-func loadModelConfigFile(path string) (ModelConfig, error) {
+func mergeWorkspaceConfig(dst *WorkspaceConfig, src WorkspaceConfig) {
+	if len(src.WorkDirs) > 0 {
+		dst.WorkDirs = slices.Clone(src.WorkDirs)
+	}
+	if src.ConfineWorkDirSet {
+		dst.ConfineWorkDir = src.ConfineWorkDir
+		dst.ConfineWorkDirSet = true
+	}
+	dst.Guardrails.ProtectedPaths = appendUniqueStrings(dst.Guardrails.ProtectedPaths, src.Guardrails.ProtectedPaths...)
+	dst.Guardrails.ProtectedWritePaths = appendUniqueStrings(dst.Guardrails.ProtectedWritePaths, src.Guardrails.ProtectedWritePaths...)
+	dst.Guardrails.AllowedPaths = appendUniqueStrings(dst.Guardrails.AllowedPaths, src.Guardrails.AllowedPaths...)
+}
+
+func appendUniqueStrings(dst []string, items ...string) []string {
+	for _, raw := range items {
+		s := strings.TrimSpace(raw)
+		if s == "" || slices.Contains(dst, s) {
+			continue
+		}
+		dst = append(dst, s)
+	}
+	return dst
+}
+
+func loadConfigFile(path string, isWorkspace bool, userDefaultPath string) (loadedConfigFile, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return ModelConfig{}, fmt.Errorf("read model config %q: %w", path, err)
+		return loadedConfigFile{}, fmt.Errorf("read model config %q: %w", path, err)
 	}
 	var raw fileModelConfig
 	if err := json.Unmarshal(data, &raw); err != nil {
-		return ModelConfig{}, fmt.Errorf("parse model config %q: invalid JSON syntax", path)
+		return loadedConfigFile{}, fmt.Errorf("parse model config %q: invalid JSON syntax", path)
 	}
+
+	if isWorkspace {
+		if raw.APIKey != nil {
+			return loadedConfigFile{}, fmt.Errorf(
+				"%w (%q): move api_key to user-level config (~/.doro/config.json or %s) or set DORO_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY",
+				ErrWorkspaceAPIKeyNotAllowed, path, userDefaultPath,
+			)
+		}
+		if raw.Guardrails != nil && len(raw.Guardrails.AllowedPaths) > 0 {
+			return loadedConfigFile{}, fmt.Errorf(
+				"%w (%q): configure guardrails.allowed_paths in user-level config (~/.doro/config.json or %s) instead",
+				ErrWorkspaceAllowlistNotAllowed, path, userDefaultPath,
+			)
+		}
+	}
+
 	var timeout time.Duration
 	if t := strings.TrimSpace(raw.Timeout); t != "" {
 		d, err := parseModelTimeout(t)
 		if err != nil {
-			return ModelConfig{}, fmt.Errorf("parse model config %q: invalid timeout %q", path, t)
+			return loadedConfigFile{}, fmt.Errorf("parse model config %q: invalid timeout %q", path, t)
 		}
 		timeout = d
 	}
@@ -306,15 +432,50 @@ func loadModelConfigFile(path string) (ModelConfig, error) {
 	if prov == "" {
 		prov = proto
 	}
-	return ModelConfig{
-		Provider:  prov,
-		Protocol:  proto,
-		Model:     strings.TrimSpace(raw.Model),
-		BaseURL:   strings.TrimSpace(raw.BaseURL),
-		APIKey:    strings.TrimSpace(raw.APIKey),
-		MaxTokens: raw.MaxTokens,
-		Timeout:   timeout,
-		Source:    "file:" + path,
+	apiKey := ""
+	if raw.APIKey != nil {
+		apiKey = strings.TrimSpace(*raw.APIKey)
+	}
+
+	cfgDir := filepath.Dir(path)
+	var workDirs []string
+	for _, wd := range raw.WorkDirs {
+		trimmed := strings.TrimSpace(wd)
+		if trimmed == "" {
+			continue
+		}
+		if !filepath.IsAbs(trimmed) {
+			trimmed = filepath.Clean(filepath.Join(cfgDir, trimmed))
+		}
+		workDirs = appendUniqueStrings(workDirs, trimmed)
+	}
+
+	var wsCfg WorkspaceConfig
+	wsCfg.WorkDirs = workDirs
+	if raw.ConfineWorkDir != nil {
+		wsCfg.ConfineWorkDir = *raw.ConfineWorkDir
+		wsCfg.ConfineWorkDirSet = true
+	}
+	if raw.Guardrails != nil {
+		wsCfg.Guardrails = preset.PathGuardConfig{
+			ProtectedPaths:      appendUniqueStrings(nil, raw.Guardrails.ProtectedPaths...),
+			ProtectedWritePaths: appendUniqueStrings(nil, raw.Guardrails.ProtectedWritePaths...),
+			AllowedPaths:        appendUniqueStrings(nil, raw.Guardrails.AllowedPaths...),
+		}
+	}
+
+	return loadedConfigFile{
+		model: ModelConfig{
+			Provider:  prov,
+			Protocol:  proto,
+			Model:     strings.TrimSpace(raw.Model),
+			BaseURL:   strings.TrimSpace(raw.BaseURL),
+			APIKey:    apiKey,
+			MaxTokens: raw.MaxTokens,
+			Timeout:   timeout,
+			Source:    "file:" + path,
+		},
+		workspace: wsCfg,
 	}, nil
 }
 

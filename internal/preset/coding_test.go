@@ -15,20 +15,25 @@ import (
 	"github.com/klarkxy/doro/mode"
 )
 
-func buildCodingSession(t *testing.T, workDir string) (*mode.Session, func()) {
+func buildCodingSessionWithOpts(t *testing.T, applyOpts ApplyOptions, modeOpts ...mode.Options) (*mode.Session, func()) {
 	t.Helper()
 	reg := DefaultRegistry()
-	res, err := reg.Build(context.Background(), []string{CodingPresetName}, ApplyOptions{
-		WorkDir:   workDir,
-		TrustMode: true,
-	}, nil)
+	res, err := reg.Build(context.Background(), []string{CodingPresetName}, applyOpts, nil)
 	if err != nil {
 		t.Fatalf("Build coding preset: %v", err)
 	}
-	sess, err := mode.New(mode.Options{
+	mo := mode.Options{
 		DefaultTimeout: 15 * time.Second,
 		Modules:        res.Registry,
-	})
+	}
+	if len(modeOpts) > 0 {
+		mo = modeOpts[0]
+		if mo.DefaultTimeout == 0 {
+			mo.DefaultTimeout = 15 * time.Second
+		}
+		mo.Modules = res.Registry
+	}
+	sess, err := mode.New(mo)
 	if err != nil {
 		_ = res.Close()
 		t.Fatalf("mode.New: %v", err)
@@ -37,6 +42,23 @@ func buildCodingSession(t *testing.T, workDir string) (*mode.Session, func()) {
 		_ = sess.Close()
 		_ = res.Close()
 	}
+}
+
+func buildCodingSession(t *testing.T, workDir string) (*mode.Session, func()) {
+	t.Helper()
+	return buildCodingSessionWithOpts(t, ApplyOptions{
+		WorkDir:   workDir,
+		TrustMode: true,
+	})
+}
+
+func buildConfinedCodingSession(t *testing.T, workDirs ...string) (*mode.Session, func()) {
+	t.Helper()
+	return buildCodingSessionWithOpts(t, ApplyOptions{
+		WorkDirs:       workDirs,
+		ConfineWorkDir: true,
+		TrustMode:      true,
+	})
 }
 
 func TestCodingPresetRequiresTrustModeAndZeroModulesWithoutPreset(t *testing.T) {
@@ -227,7 +249,7 @@ func TestCodingPresetWorkspaceConfinementAndProtectedPaths(t *testing.T) {
 		symlinkCreated = true
 	}
 
-	sess, cleanup := buildCodingSession(t, wsDir)
+	sess, cleanup := buildConfinedCodingSession(t, wsDir)
 	defer cleanup()
 	ctx := context.Background()
 
@@ -445,7 +467,7 @@ func TestCodingPresetListAndGrepBlockEscapingDirLinksAndJunctions(t *testing.T) 
 		t.Skipf("could not create escaping dir link/junction on %s: %v", runtime.GOOS, linkErr)
 	}
 
-	sess, cleanup := buildCodingSession(t, wsDir)
+	sess, cleanup := buildConfinedCodingSession(t, wsDir)
 	defer cleanup()
 	ctx := context.Background()
 

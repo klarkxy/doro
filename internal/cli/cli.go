@@ -203,6 +203,23 @@ func (a *App) applyOptionsWithWorkDir(trustMode bool, overrideWorkDir string) pr
 	}
 }
 
+func (a *App) applyOptionsForFlags(common CommonFlags, secretValues []string) preset.ApplyOptions {
+	dirs := common.EffectiveWorkDirs(a.workDir())
+	primary := ""
+	if len(dirs) > 0 {
+		primary = dirs[0]
+	}
+	return preset.ApplyOptions{
+		WorkDir:        primary,
+		WorkDirs:       dirs,
+		ConfineWorkDir: common.ConfineWorkDir,
+		PathGuard:      common.Guardrails,
+		SecretValues:   secretValues,
+		TrustMode:      common.TrustMode,
+		ChildEnv:       ChildEnv,
+	}
+}
+
 // Run dispatches CLI arguments and returns the process exit code.
 func (a *App) Run(args []string) int {
 	if len(args) == 0 {
@@ -262,7 +279,8 @@ func (a *App) printUsage(w io.Writer) {
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Common flags:")
 	fmt.Fprintln(w, "  --preset <name>         Enable a registered preset (repeatable or comma-separated; default: zero modules)")
-	fmt.Fprintln(w, "  --workdir <dir>         Workspace directory for presets such as coding (default: current directory)")
+	fmt.Fprintln(w, "  --workdir <dir>         Workspace directory for presets such as coding (repeatable or comma-separated; default: cwd)")
+	fmt.Fprintln(w, "  --confine-workdir       Strictly confine fs.* and exec cwd to configured --workdir directories")
 	fmt.Fprintln(w, "  --modules-dir <dir>     Mount a local directory as read-only virtual CommonJS modules")
 	fmt.Fprintln(w, "  --mcp-server <n>=<url>  Mount a downstream MCP server as require(\"mcp\") / require(\"mcp/<n>\")")
 	fmt.Fprintln(w, "  --trust-mode            Trusted in-process JS execution (default true / YOLO in v0.1; --trust-mode=false to refuse)")
@@ -275,7 +293,7 @@ func (a *App) printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  --protocol <name>       Override API protocol: anthropic | openai | auto (or DORO_PROTOCOL)")
 	fmt.Fprintln(w, "  --history <path>        Load/save conversation history JSON for explicit continuation")
 	fmt.Fprintln(w, "  --confirm               Prompt inline y/n confirmation before each run_code call")
-	fmt.Fprintln(w, "  --max-steps <n>         Maximum model/tool steps per turn (default: 32)")
+	fmt.Fprintln(w, "  --max-steps <n>         Maximum model/tool steps per turn (default: 32; 0 = unlimited)")
 }
 
 func (a *App) runAgent(args []string) int {
@@ -307,7 +325,7 @@ func (a *App) runAgent(args []string) int {
 	fs.StringVar(&baseURLFlag, "base-url", "", "override model API base URL")
 	fs.StringVar(&protocolFlag, "protocol", "", "override model API protocol (anthropic | openai | auto)")
 	fs.IntVar(&maxTokens, "max-tokens", 0, "optional per-step max output tokens")
-	fs.IntVar(&maxSteps, "max-steps", DefaultAgentMaxSteps, "maximum model/tool steps per turn")
+	fs.IntVar(&maxSteps, "max-steps", DefaultAgentMaxSteps, "maximum model/tool steps per turn (0 = unlimited)")
 	fs.IntVar(&maxToolCalls, "max-tool-calls", 0, "optional maximum tool calls per turn (0 = unlimited)")
 	fs.StringVar(&historyPath, "history", "", "optional JSON file to load/save conversation history for explicit continuation")
 	fs.BoolVar(&confirmFlag, "confirm", false, "require inline y/n confirmation before each run_code invocation")
@@ -338,6 +356,7 @@ func (a *App) runAgent(args []string) int {
 			promptSet = true
 		}
 	})
+	markVisitedCommonFlags(fs, &common)
 
 	m := ModeAgent
 	if promptSet {
@@ -358,8 +377,8 @@ func (a *App) runAgent(args []string) int {
 		fmt.Fprintf(a.stderr(), "doro: --max-tokens must be >= 0 (got %d)\n", maxTokens)
 		return 2
 	}
-	if maxSteps <= 0 {
-		fmt.Fprintf(a.stderr(), "doro: --max-steps must be > 0 (got %d)\n", maxSteps)
+	if maxSteps < 0 {
+		fmt.Fprintf(a.stderr(), "doro: --max-steps must be >= 0 (got %d)\n", maxSteps)
 		return 2
 	}
 	if maxToolCalls < 0 {
@@ -405,10 +424,7 @@ func (a *App) runAgent(args []string) int {
 	}
 
 	// 3. Model configuration check (only Agent modes touch model config).
-	effectiveWD := strings.TrimSpace(common.WorkDir)
-	if effectiveWD == "" {
-		effectiveWD = a.workDir()
-	}
+	effectiveWD := common.PrimaryWorkDir(a.workDir())
 	modelCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{
 		ConfigPath: common.ConfigPath,
 		WorkDir:    effectiveWD,
@@ -433,8 +449,20 @@ func (a *App) runAgent(args []string) int {
 		}
 	}
 
+	if err := a.applyWorkspaceConfig(m, &common); err != nil {
+		if a.LLMClient == nil || !errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintf(a.stderr(), "doro: %v\n", err)
+			return 2
+		}
+	}
+	effectiveWD = common.PrimaryWorkDir(a.workDir())
+
 	// 4. Build unified module registry ONCE from presets + optional --modules-dir + --mcp-server.
-	buildRes, err := a.buildModules(ctx, common)
+	var secretValues []string
+	if strings.TrimSpace(modelCfg.APIKey) != "" {
+		secretValues = append(secretValues, modelCfg.APIKey)
+	}
+	buildRes, err := a.buildModules(ctx, common, secretValues...)
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "doro: %v\n", err)
 		return 1
@@ -525,6 +553,7 @@ func (a *App) runScript(args []string) int {
 		return 2
 	}
 
+	markVisitedCommonFlags(fs, &common)
 	common.Presets = presetsFlag.Values()
 	if err := common.Validate(ModeRun); err != nil {
 		fmt.Fprintf(a.stderr(), "run: %v\n", err)
@@ -555,6 +584,10 @@ func (a *App) runScript(args []string) int {
 		return 2
 	}
 	if err := CheckTrustMode(ModeRun, common.TrustMode, resolvedPresets); err != nil {
+		fmt.Fprintf(a.stderr(), "run: %v\n", err)
+		return 2
+	}
+	if err := a.applyWorkspaceConfig(ModeRun, &common); err != nil {
 		fmt.Fprintf(a.stderr(), "run: %v\n", err)
 		return 2
 	}
@@ -611,6 +644,7 @@ func (a *App) runREPL(args []string) int {
 		return 2
 	}
 
+	markVisitedCommonFlags(fs, &common)
 	common.Presets = presetsFlag.Values()
 	if err := common.Validate(ModeREPL); err != nil {
 		fmt.Fprintf(a.stderr(), "repl: %v\n", err)
@@ -638,6 +672,10 @@ func (a *App) runREPL(args []string) int {
 		return 2
 	}
 	if err := CheckTrustMode(ModeREPL, common.TrustMode, resolvedPresets); err != nil {
+		fmt.Fprintf(a.stderr(), "repl: %v\n", err)
+		return 2
+	}
+	if err := a.applyWorkspaceConfig(ModeREPL, &common); err != nil {
 		fmt.Fprintf(a.stderr(), "repl: %v\n", err)
 		return 2
 	}
@@ -719,6 +757,7 @@ func (a *App) runMCP(args []string) int {
 		return 2
 	}
 
+	markVisitedCommonFlags(fs, &common)
 	common.Presets = presetsFlag.Values()
 	if err := common.Validate(ModeMCP); err != nil {
 		fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
@@ -744,6 +783,10 @@ func (a *App) runMCP(args []string) int {
 		return 2
 	}
 	if err := CheckTrustMode(ModeMCP, common.TrustMode, resolvedPresets); err != nil {
+		fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
+		return 2
+	}
+	if err := a.applyWorkspaceConfig(ModeMCP, &common); err != nil {
 		fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
 		return 2
 	}
@@ -787,7 +830,7 @@ func (a *App) runMCP(args []string) int {
 	return 0
 }
 
-func (a *App) buildModules(ctx context.Context, common CommonFlags) (*preset.BuildResult, error) {
+func (a *App) buildModules(ctx context.Context, common CommonFlags, secretValues ...string) (*preset.BuildResult, error) {
 	mcpSpecs, err := preset.ParseMCPServerSpecs(common.MCPServers)
 	if err != nil {
 		return nil, err
@@ -804,13 +847,17 @@ func (a *App) buildModules(ctx context.Context, common CommonFlags) (*preset.Bui
 		}
 	}
 
-	res, err := a.presetRegistry().Build(ctx, common.Presets, a.applyOptionsWithWorkDir(common.TrustMode, common.WorkDir), loader)
+	res, err := a.presetRegistry().Build(ctx, common.Presets, a.applyOptionsForFlags(common, secretValues), loader)
 	if err != nil {
 		return nil, err
 	}
 
 	if len(mcpSpecs) > 0 {
-		bridge, err := preset.ConnectMCPBridge(ctx, mcpSpecs, ChildEnv)
+		scrubber := preset.NewSecretScrubberFromEnv(os.Environ(), secretValues...)
+		bridge, err := preset.ConnectMCPBridgeWithOptions(ctx, mcpSpecs, preset.MCPBridgeOptions{
+			ChildEnv: ChildEnv,
+			Secrets:  scrubber,
+		})
 		if err != nil {
 			_ = res.Close()
 			return nil, err

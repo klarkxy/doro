@@ -19,9 +19,21 @@ import (
 
 const (
 	defaultMCPConnectTimeout = 15 * time.Second
-	maxMCPResultBytes        = 256 * 1024 // 256 KiB cap to stay safely inside mode.DefaultMaxInputBytes
+	// DefaultMaxMCPResultBytes is the default per-call result size safety valve (16 MiB).
+	DefaultMaxMCPResultBytes = 16 * 1024 * 1024
 	maxMCPToolsPages         = 32
 )
+
+// MCPBridgeOptions configures downstream MCP bridge behavior.
+type MCPBridgeOptions struct {
+	// ChildEnv attaches recursion-guard markers to stdio MCP subprocesses.
+	ChildEnv func([]string) []string
+	// MaxResultBytes caps a single MCP tool result payload (defaults to DefaultMaxMCPResultBytes when <= 0).
+	MaxResultBytes int
+	// Secrets optionally scrubs doro API keys from stdio MCP subprocess environments
+	// and redacts registered key literals from returned text/errors.
+	Secrets *SecretScrubber
+}
 
 // MCPServerSpec describes one downstream MCP server to mount into doro mode.
 // Either URL (Streamable HTTP) or Command (stdio subprocess) must be set.
@@ -125,33 +137,57 @@ type mcpServerEntry struct {
 // MCPBridge holds active client sessions to one or more downstream MCP servers
 // and exposes them as `require("mcp")` and `require("mcp/<name>")`.
 type MCPBridge struct {
-	mu       sync.RWMutex
-	sessions map[string]mcpServerEntry
-	names    []string
-	closed   bool
+	mu             sync.RWMutex
+	sessions       map[string]mcpServerEntry
+	names          []string
+	maxResultBytes int
+	secrets        *SecretScrubber
+	closed         bool
 
 	closeOnce sync.Once
 }
 
-// ConnectMCPBridge connects to all configured downstream MCP servers.
+// ConnectMCPBridge connects to all configured downstream MCP servers using default options.
 // If any connection fails, all already-established sessions are closed before returning the error.
 func ConnectMCPBridge(ctx context.Context, specs []MCPServerSpec, childEnv func([]string) []string) (*MCPBridge, error) {
+	return ConnectMCPBridgeWithOptions(ctx, specs, MCPBridgeOptions{
+		ChildEnv: childEnv,
+	})
+}
+
+// ConnectMCPBridgeWithOptions connects to all configured downstream MCP servers with explicit options.
+// If any connection fails, all already-established sessions are closed before returning the error.
+func ConnectMCPBridgeWithOptions(ctx context.Context, specs []MCPServerSpec, opts MCPBridgeOptions) (*MCPBridge, error) {
+	maxBytes := opts.MaxResultBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxMCPResultBytes
+	}
+	secrets := opts.Secrets
+	if secrets == nil {
+		secrets = NewSecretScrubberFromEnv(os.Environ())
+	}
+
 	if len(specs) == 0 {
 		return &MCPBridge{
-			sessions: make(map[string]mcpServerEntry),
-			names:    []string{},
+			sessions:       make(map[string]mcpServerEntry),
+			names:          []string{},
+			maxResultBytes: maxBytes,
+			secrets:        secrets,
 		}, nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	childEnv := opts.ChildEnv
 	if childEnv == nil {
 		childEnv = defaultNestedChildEnv
 	}
 
 	bridge := &MCPBridge{
-		sessions: make(map[string]mcpServerEntry, len(specs)),
-		names:    make([]string, 0, len(specs)),
+		sessions:       make(map[string]mcpServerEntry, len(specs)),
+		names:          make([]string, 0, len(specs)),
+		maxResultBytes: maxBytes,
+		secrets:        secrets,
 	}
 
 	for _, spec := range specs {
@@ -164,7 +200,7 @@ func ConnectMCPBridge(ctx context.Context, specs []MCPServerSpec, childEnv func(
 			return nil, fmt.Errorf("duplicate MCP server name %q", spec.Name)
 		}
 
-		transport, err := buildMCPTransport(spec, childEnv)
+		transport, err := buildMCPTransport(spec, childEnv, secrets)
 		if err != nil {
 			_ = bridge.Close()
 			return nil, err
@@ -180,7 +216,7 @@ func ConnectMCPBridge(ctx context.Context, specs []MCPServerSpec, childEnv func(
 		if err != nil {
 			_ = bridge.Close()
 			redacted := spec.RedactedEndpoint()
-			return nil, fmt.Errorf("connect downstream MCP server %q (%s): %s", spec.Name, redacted, redactURLInText(err.Error(), spec.URL, redacted))
+			return nil, fmt.Errorf("connect downstream MCP server %q (%s): %s", spec.Name, redacted, secrets.Redact(redactURLInText(err.Error(), spec.URL, redacted)))
 		}
 
 		bridge.sessions[spec.Name] = mcpServerEntry{
@@ -195,7 +231,7 @@ func ConnectMCPBridge(ctx context.Context, specs []MCPServerSpec, childEnv func(
 	return bridge, nil
 }
 
-func buildMCPTransport(spec MCPServerSpec, childEnv func([]string) []string) (mcp.Transport, error) {
+func buildMCPTransport(spec MCPServerSpec, childEnv func([]string) []string, secrets *SecretScrubber) (mcp.Transport, error) {
 	if strings.TrimSpace(spec.URL) != "" {
 		return &mcp.StreamableClientTransport{
 			Endpoint:             spec.URL,
@@ -204,7 +240,13 @@ func buildMCPTransport(spec MCPServerSpec, childEnv func([]string) []string) (mc
 	}
 	if strings.TrimSpace(spec.Command) != "" {
 		cmd := exec.Command(spec.Command, spec.Args...)
-		cmd.Env = childEnv(os.Environ())
+		rawEnv := os.Environ()
+		if secrets != nil {
+			secrets.AddFromEnv(rawEnv)
+			cmd.Env = secrets.ScrubEnv(childEnv(rawEnv))
+		} else {
+			cmd.Env = childEnv(rawEnv)
+		}
 		return &mcp.CommandTransport{Command: cmd}, nil
 	}
 	return nil, fmt.Errorf("MCP server %q has neither URL nor Command configured", spec.Name)
@@ -410,6 +452,9 @@ func (b *MCPBridge) callTool(ctx context.Context, serverName, toolName string, a
 		if msg == "" {
 			msg = "downstream MCP tool returned error"
 		}
+		if b.secrets != nil {
+			msg = b.secrets.Redact(msg)
+		}
 		if len(msg) > 4096 {
 			msg = string(truncateUTF8Bytes([]byte(msg), 4096)) + "..."
 		}
@@ -421,7 +466,7 @@ func (b *MCPBridge) callTool(ctx context.Context, serverName, toolName string, a
 		if err != nil {
 			return nil, fmt.Errorf("mcp %q tool %q decode result: %w", serverName, toolName, err)
 		}
-		return capResultSize(val, serverName, toolName)
+		return b.capResultSize(val, serverName, toolName)
 	}
 
 	if len(res.Content) == 0 {
@@ -441,8 +486,11 @@ func (b *MCPBridge) callTool(ctx context.Context, serverName, toolName string, a
 	}
 	if allText {
 		joined := strings.Join(textParts, "\n")
-		if len(joined) > maxMCPResultBytes {
-			joined = string(truncateUTF8Bytes([]byte(joined), maxMCPResultBytes)) + "\n...[truncated]"
+		if b.secrets != nil {
+			joined = b.secrets.Redact(joined)
+		}
+		if len(joined) > b.maxBytes() {
+			joined = string(truncateUTF8Bytes([]byte(joined), b.maxBytes())) + "\n...[truncated]"
 		}
 		return joined, nil
 	}
@@ -452,7 +500,7 @@ func (b *MCPBridge) callTool(ctx context.Context, serverName, toolName string, a
 	if err != nil {
 		return nil, fmt.Errorf("mcp %q tool %q decode content: %w", serverName, toolName, err)
 	}
-	return capResultSize(normalized, serverName, toolName)
+	return b.capResultSize(normalized, serverName, toolName)
 }
 
 func extractMCPText(content []mcp.Content) string {
@@ -511,20 +559,31 @@ func convertJSONNumbers(v any) any {
 	}
 }
 
-func capResultSize(val any, serverName, toolName string) (any, error) {
+func (b *MCPBridge) maxBytes() int {
+	if b != nil && b.maxResultBytes > 0 {
+		return b.maxResultBytes
+	}
+	return DefaultMaxMCPResultBytes
+}
+
+func (b *MCPBridge) capResultSize(val any, serverName, toolName string) (any, error) {
+	limit := b.maxBytes()
 	raw, err := json.Marshal(val)
 	if err != nil {
 		return nil, err
 	}
-	if len(raw) <= maxMCPResultBytes {
+	if len(raw) <= limit {
 		return val, nil
 	}
-	preview := string(truncateUTF8Bytes(raw, maxMCPResultBytes))
+	preview := string(truncateUTF8Bytes(raw, limit))
+	if b.secrets != nil {
+		preview = b.secrets.Redact(preview)
+	}
 	return map[string]any{
 		"truncated": true,
 		"bytes":     int64(len(raw)),
 		"preview":   preview,
-		"notice":    fmt.Sprintf("mcp %q tool %q result exceeded %d bytes and was truncated", serverName, toolName, maxMCPResultBytes),
+		"notice":    fmt.Sprintf("mcp %q tool %q result exceeded %d bytes and was truncated", serverName, toolName, limit),
 	}, nil
 }
 

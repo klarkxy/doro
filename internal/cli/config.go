@@ -34,23 +34,59 @@ func (m Mode) usesModelConfig() bool {
 }
 
 // CommonFlags holds CLI flags shared across execution modes so presets, limits,
-// modules-dir, and trust mode resolve identically everywhere.
+// modules-dir, workspaces, guardrails, and trust mode resolve identically everywhere.
 type CommonFlags struct {
-	Presets        []string
-	ModulesDir     string
-	WorkDir        string
-	MCPServers     []string
-	TrustMode      bool
-	Timeout        time.Duration
-	MaxResultBytes int
-	MaxLogBytes    int
-	ShowConfig     bool
+	Presets           []string
+	ModulesDir        string
+	WorkDir           string
+	WorkDirs          []string
+	ConfineWorkDir    bool
+	ConfineWorkDirSet bool
+	Guardrails        preset.PathGuardConfig
+	MCPServers        []string
+	TrustMode         bool
+	Timeout           time.Duration
+	MaxResultBytes    int
+	MaxLogBytes       int
+	ShowConfig        bool
 
 	// Mode-specific optional fields reflected in EffectiveConfig when applicable.
 	MaxSessions int
 	AllowNested bool
 	JSONOutput  bool
 	ConfigPath  string
+}
+
+// EffectiveWorkDirs returns the ordered, deduplicated workspace directories from
+// WorkDirs and WorkDir, falling back to fallbackWD when neither is set.
+func (f CommonFlags) EffectiveWorkDirs(fallbackWD string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	add := func(dir string) {
+		d := strings.TrimSpace(dir)
+		if d == "" || seen[d] {
+			return
+		}
+		seen[d] = true
+		out = append(out, d)
+	}
+	for _, d := range f.WorkDirs {
+		add(d)
+	}
+	add(f.WorkDir)
+	if len(out) == 0 {
+		add(fallbackWD)
+	}
+	return out
+}
+
+// PrimaryWorkDir returns the first configured workspace directory (or fallbackWD).
+func (f CommonFlags) PrimaryWorkDir(fallbackWD string) string {
+	dirs := f.EffectiveWorkDirs(fallbackWD)
+	if len(dirs) == 0 {
+		return ""
+	}
+	return dirs[0]
 }
 
 // DefaultCommonFlags returns a CommonFlags populated with runtime defaults.
@@ -80,6 +116,8 @@ type EffectiveConfig struct {
 	RegisteredModules []string             `json:"registered_modules"`
 	ModulesDir        string               `json:"modules_dir,omitempty"`
 	WorkDir           string               `json:"workdir,omitempty"`
+	WorkDirs          []string             `json:"workdirs,omitempty"`
+	ConfineWorkDir    bool                 `json:"confine_workdir,omitempty"`
 	MCPServers        []EffectiveMCPServer `json:"mcp_servers,omitempty"`
 	TrustMode         bool                 `json:"trust_mode"`
 	TrustModeRequired bool                 `json:"trust_mode_required"`
@@ -156,6 +194,37 @@ func (p *presetListFlag) Values() []string {
 	return slices.Clone(p.values)
 }
 
+type workdirListFlag struct {
+	dst *CommonFlags
+}
+
+func (w *workdirListFlag) String() string {
+	if w == nil || w.dst == nil || len(w.dst.WorkDirs) == 0 {
+		return ""
+	}
+	return strings.Join(w.dst.WorkDirs, ",")
+}
+
+func (w *workdirListFlag) Set(raw string) error {
+	parts := strings.Split(raw, ",")
+	if len(parts) == 0 {
+		return errors.New("workdir must not be empty")
+	}
+	for _, part := range parts {
+		dir := strings.TrimSpace(part)
+		if dir == "" {
+			return fmt.Errorf("empty directory in --workdir %q", raw)
+		}
+		if !slices.Contains(w.dst.WorkDirs, dir) {
+			w.dst.WorkDirs = append(w.dst.WorkDirs, dir)
+		}
+	}
+	if len(w.dst.WorkDirs) > 0 {
+		w.dst.WorkDir = w.dst.WorkDirs[0]
+	}
+	return nil
+}
+
 type mcpServerListFlag []string
 
 func (m *mcpServerListFlag) String() string {
@@ -176,13 +245,51 @@ func (m *mcpServerListFlag) Set(raw string) error {
 func registerCommonFlags(fs *flag.FlagSet, dst *CommonFlags, presetsFlag *presetListFlag) {
 	fs.Var(presetsFlag, "preset", "explicitly enable a registered module preset (repeatable or comma-separated; default: none)")
 	fs.StringVar(&dst.ModulesDir, "modules-dir", "", "optional local directory mounted as read-only virtual CommonJS modules")
-	fs.StringVar(&dst.WorkDir, "workdir", "", "workspace root directory for presets such as coding (defaults to current working directory)")
+	fs.Var(&workdirListFlag{dst: dst}, "workdir", "workspace root directory for presets such as coding (repeatable or comma-separated; first is initial cwd)")
+	fs.BoolVar(&dst.ConfineWorkDir, "confine-workdir", false, "strictly confine fs.* and exec cwd to configured --workdir directories (including symlink/junction checks)")
 	fs.Var((*mcpServerListFlag)(&dst.MCPServers), "mcp-server", "mount a downstream MCP server as name=url or name=stdio:cmd (repeatable)")
 	fs.BoolVar(&dst.TrustMode, "trust-mode", true, "enable trusted in-process JS execution (default true / YOLO in v0.1; pass --trust-mode=false to refuse)")
 	fs.DurationVar(&dst.Timeout, "timeout", mode.DefaultTimeout, "per-call JavaScript execution timeout")
 	fs.IntVar(&dst.MaxResultBytes, "max-result-bytes", mode.DefaultMaxResultBytes, "maximum serialized result/preview size in bytes")
 	fs.IntVar(&dst.MaxLogBytes, "max-log-bytes", mode.DefaultMaxLogBytes, "maximum foreground and background log buffer size in bytes")
 	fs.BoolVar(&dst.ShowConfig, "show-config", false, "print the resolved effective configuration as JSON and exit")
+}
+
+func markVisitedCommonFlags(fs *flag.FlagSet, dst *CommonFlags) {
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "confine-workdir" {
+			dst.ConfineWorkDirSet = true
+		}
+	})
+}
+
+func (a *App) applyWorkspaceConfig(m Mode, flags *CommonFlags) error {
+	cfgPath := ""
+	if m.usesModelConfig() {
+		cfgPath = strings.TrimSpace(flags.ConfigPath)
+		if cfgPath == "" {
+			cfgPath = strings.TrimSpace(a.getenv(EnvConfigFile))
+		}
+	}
+	wsCfg, err := ResolveWorkspaceConfig(WorkspaceConfigOptions{
+		ConfigPath: cfgPath,
+		WorkDir:    flags.PrimaryWorkDir(a.workDir()),
+		Getenv:     a.getenv,
+	})
+	if err != nil {
+		return err
+	}
+	if len(flags.WorkDirs) == 0 && strings.TrimSpace(flags.WorkDir) == "" && len(wsCfg.WorkDirs) > 0 {
+		flags.WorkDirs = slices.Clone(wsCfg.WorkDirs)
+		flags.WorkDir = wsCfg.WorkDirs[0]
+	}
+	if !flags.ConfineWorkDirSet && wsCfg.ConfineWorkDirSet {
+		flags.ConfineWorkDir = wsCfg.ConfineWorkDir
+	}
+	flags.Guardrails.ProtectedPaths = appendUniqueStrings(flags.Guardrails.ProtectedPaths, wsCfg.Guardrails.ProtectedPaths...)
+	flags.Guardrails.ProtectedWritePaths = appendUniqueStrings(flags.Guardrails.ProtectedWritePaths, wsCfg.Guardrails.ProtectedWritePaths...)
+	flags.Guardrails.AllowedPaths = appendUniqueStrings(flags.Guardrails.AllowedPaths, wsCfg.Guardrails.AllowedPaths...)
+	return nil
 }
 
 // EffectiveConfig resolves the effective configuration for mode m and flags without starting execution.
@@ -224,9 +331,13 @@ func (a *App) EffectiveConfig(ctx context.Context, m Mode, flags CommonFlags) (E
 		}
 	}
 
+	if err := a.applyWorkspaceConfig(m, &flags); err != nil {
+		return EffectiveConfig{}, err
+	}
+
 	registeredModules := []string{}
 	if len(resolved) > 0 && (!anyPresetNeedsTrust || flags.TrustMode) {
-		buildRes, err := reg.Build(ctx, presetNames, a.applyOptionsWithWorkDir(flags.TrustMode, flags.WorkDir), nil)
+		buildRes, err := reg.Build(ctx, presetNames, a.applyOptionsForFlags(flags, nil), nil)
 		if err != nil {
 			return EffectiveConfig{}, err
 		}
@@ -280,13 +391,21 @@ func (a *App) assembleEffectiveConfig(m Mode, flags CommonFlags, resolved []pres
 	}
 	nesting := DetectNesting(a.getenv)
 
+	workDirs := flags.EffectiveWorkDirs("")
+	primaryWD := ""
+	if len(workDirs) > 0 {
+		primaryWD = workDirs[0]
+	}
+
 	cfg := EffectiveConfig{
 		Mode:              m,
 		Presets:           presetNames,
 		PresetDetails:     presetDetails,
 		RegisteredModules: slices.Clone(registeredModules),
 		ModulesDir:        strings.TrimSpace(flags.ModulesDir),
-		WorkDir:           strings.TrimSpace(flags.WorkDir),
+		WorkDir:           primaryWD,
+		WorkDirs:          workDirs,
+		ConfineWorkDir:    flags.ConfineWorkDir,
 		MCPServers:        effMCP,
 		TrustMode:         flags.TrustMode,
 		TrustModeRequired: policy.Required,

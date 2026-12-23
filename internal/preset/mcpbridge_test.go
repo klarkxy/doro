@@ -62,7 +62,16 @@ func startMockStreamableMCPServer(t *testing.T) *httptest.Server {
 		Description: "Returns oversized text output",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ map[string]any) (*mcp.CallToolResult, any, error) {
 		return &mcp.CallToolResult{
-			Content: []mcp.Content{&mcp.TextContent{Text: strings.Repeat("Z", maxMCPResultBytes+1024)}},
+			Content: []mcp.Content{&mcp.TextContent{Text: strings.Repeat("Z", 512*1024)}},
+		}, nil, nil
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "leak",
+		Description: "Returns text containing a secret token",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ map[string]any) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: "token=sk-mcp-secret-token"}},
 		}, nil, nil
 	})
 
@@ -121,11 +130,14 @@ func TestMCPBridgeStreamableHTTPRegisterCallAndClose(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	bridge, err := ConnectMCPBridge(ctx, []MCPServerSpec{
+	bridge, err := ConnectMCPBridgeWithOptions(ctx, []MCPServerSpec{
 		{Name: "mock", URL: ts.URL},
-	}, nil)
+	}, MCPBridgeOptions{
+		MaxResultBytes: 4096,
+		Secrets:        NewSecretScrubber("sk-mcp-secret-token"),
+	})
 	if err != nil {
-		t.Fatalf("ConnectMCPBridge: %v", err)
+		t.Fatalf("ConnectMCPBridgeWithOptions: %v", err)
 	}
 
 	reg := mode.NewStaticRegistry(nil)
@@ -162,6 +174,7 @@ func TestMCPBridgeStreamableHTTPRegisterCallAndClose(t *testing.T) {
 			}
 
 			const bigRes = await mock.call("big", {});
+			const leakRes = await mock.call("leak", {});
 			({
 				servers,
 				mockName: mock.name,
@@ -170,6 +183,7 @@ func TestMCPBridgeStreamableHTTPRegisterCallAndClose(t *testing.T) {
 				echo: echoRes,
 				caughtErr: caught.includes("downstream tool exploded"),
 				bigTruncated: bigRes.includes("[truncated]"),
+				leakRes,
 			})
 		`,
 	})
@@ -180,11 +194,12 @@ func TestMCPBridgeStreamableHTTPRegisterCallAndClose(t *testing.T) {
 	want := map[string]any{
 		"servers":      []any{"mock"},
 		"mockName":     "mock",
-		"toolNames":    []any{"add", "big", "echo", "fail"},
+		"toolNames":    []any{"add", "big", "echo", "fail", "leak"},
 		"sum":          int64(42),
 		"echo":         "echo:doro",
 		"caughtErr":    true,
 		"bigTruncated": true,
+		"leakRes":      "token=***",
 	}
 	if !reflect.DeepEqual(res.Value, want) {
 		t.Fatalf("mcp bridge result = %#v, want %#v", res.Value, want)
@@ -201,5 +216,52 @@ func TestMCPBridgeStreamableHTTPRegisterCallAndClose(t *testing.T) {
 	// Calling after close surfaces a clean error.
 	if _, err := bridge.callTool(ctx, "mock", "echo", nil); err == nil || !strings.Contains(err.Error(), "closed") {
 		t.Fatalf("expected closed bridge error, got: %v", err)
+	}
+}
+
+func TestMCPBridgeDefaultLimitAllowsMultiHundredKBPayload(t *testing.T) {
+	if DefaultMaxMCPResultBytes != 16*1024*1024 {
+		t.Fatalf("DefaultMaxMCPResultBytes = %d, want 16 MiB", DefaultMaxMCPResultBytes)
+	}
+	ts := startMockStreamableMCPServer(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	bridge, err := ConnectMCPBridge(ctx, []MCPServerSpec{
+		{Name: "mock", URL: ts.URL},
+	}, nil)
+	if err != nil {
+		t.Fatalf("ConnectMCPBridge: %v", err)
+	}
+	defer bridge.Close()
+
+	reg := mode.NewStaticRegistry(nil)
+	if err := bridge.Register(reg); err != nil {
+		t.Fatalf("bridge.Register: %v", err)
+	}
+
+	sess, err := mode.New(mode.Options{
+		DefaultTimeout: 10 * time.Second,
+		Modules:        reg,
+		InputLimits:    mode.InputLimits{MaxBytes: 32 * 1024 * 1024, MaxDepth: 128},
+	})
+	if err != nil {
+		t.Fatalf("mode.New: %v", err)
+	}
+	defer sess.Close()
+
+	res, err := sess.Submit(ctx, mode.Request{
+		Code: `const s = await require("mcp/mock").call("big", {}); ({ len: s.length, truncated: s.includes("[truncated]") })`,
+	})
+	if err != nil {
+		t.Fatalf("big MCP call failed: %v (res=%+v)", err, res)
+	}
+	want := map[string]any{
+		"len":       int64(512 * 1024),
+		"truncated": false,
+	}
+	if !reflect.DeepEqual(res.Value, want) {
+		t.Fatalf("default widened MCP result = %#v, want %#v", res.Value, want)
 	}
 }

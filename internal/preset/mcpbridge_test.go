@@ -181,8 +181,7 @@ func TestMCPBridgeStreamableHTTPRegisterCallAndClose(t *testing.T) {
 	}
 
 	sess, err := mode.New(mode.Options{
-		DefaultTimeout: 10 * time.Second,
-		Modules:        reg,
+		Modules: reg,
 	})
 	if err != nil {
 		_ = bridge.Close()
@@ -279,6 +278,12 @@ func TestMCPBridgeStreamableHTTPRegisterCallAndClose(t *testing.T) {
 	if strings.Contains(preview, "sk-mcp") {
 		t.Fatalf("truncation boundary leaked secret prefix in preview: %q", preview)
 	}
+
+	// Verify map keys containing a secret are also redacted.
+	redactedMap := redactWireValue(map[string]any{"sk-mcp-secret-token": "val"}, NewSecretScrubber("sk-mcp-secret-token")).(map[string]any)
+	if _, leaked := redactedMap["sk-mcp-secret-token"]; leaked || redactedMap["***"] != "val" {
+		t.Fatalf("redactWireValue did not redact map key: %#v", redactedMap)
+	}
 }
 
 func TestMCPBridgeDefaultLimitAllowsMultiHundredKBPayload(t *testing.T) {
@@ -304,9 +309,7 @@ func TestMCPBridgeDefaultLimitAllowsMultiHundredKBPayload(t *testing.T) {
 	}
 
 	sess, err := mode.New(mode.Options{
-		DefaultTimeout: 10 * time.Second,
-		Modules:        reg,
-		InputLimits:    mode.InputLimits{MaxBytes: 32 * 1024 * 1024, MaxDepth: 128},
+		Modules: reg,
 	})
 	if err != nil {
 		t.Fatalf("mode.New: %v", err)

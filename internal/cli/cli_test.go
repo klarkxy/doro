@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/klarkxy/doro/internal/llm"
+	"github.com/klarkxy/doro/internal/mcpserver"
 	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -363,10 +364,43 @@ func TestZeroModulesByDefaultAndPresetConsistencyAcrossAllModes(t *testing.T) {
 		if !reflect.DeepEqual(eff.RegisteredModules, baseline.RegisteredModules) {
 			t.Errorf("mode %s registered_modules = %v, want %v", eff.Mode, eff.RegisteredModules, baseline.RegisteredModules)
 		}
-		if eff.Timeout != baseline.Timeout || eff.MaxResultBytes != baseline.MaxResultBytes || eff.MaxLogBytes != baseline.MaxLogBytes {
+		wantMaxLog := baseline.MaxLogBytes
+		if eff.Mode == ModeMCP {
+			wantMaxLog = mcpserver.DefaultMaxLogBytes
+		}
+		if eff.Timeout != baseline.Timeout || eff.MaxResultBytes != baseline.MaxResultBytes || eff.MaxLogBytes != wantMaxLog {
 			t.Errorf("mode %s limits mismatch: got (%s,%d,%d) want (%s,%d,%d)",
 				eff.Mode, eff.Timeout, eff.MaxResultBytes, eff.MaxLogBytes,
-				baseline.Timeout, baseline.MaxResultBytes, baseline.MaxLogBytes)
+				baseline.Timeout, baseline.MaxResultBytes, wantMaxLog)
+		}
+	}
+
+	// 5. Per-mode default timeouts (#74/#92) and --timeout 0 unlimited support.
+	modeDefaults := []struct {
+		args        []string
+		wantTimeout string
+		wantLog     int
+	}{
+		{[]string{"--show-config"}, "30s", mode.DefaultMaxLogBytes},
+		{[]string{"-p", "hi", "--show-config"}, "30s", mode.DefaultMaxLogBytes},
+		{[]string{"run", "--show-config"}, "0s", mode.DefaultMaxLogBytes},
+		{[]string{"repl", "--show-config"}, "0s", mode.DefaultMaxLogBytes},
+		{[]string{"mcp", "--show-config"}, "2m0s", mcpserver.DefaultMaxLogBytes},
+		{[]string{"mcp", "--timeout", "0", "--show-config"}, "0s", mcpserver.DefaultMaxLogBytes},
+		{[]string{"--timeout", "0", "--show-config"}, "0s", mode.DefaultMaxLogBytes},
+	}
+	for _, tc := range modeDefaults {
+		app, stdout, stderr = newTestApp("", emptyEnv)
+		if code := app.Run(tc.args); code != 0 {
+			t.Fatalf("args %v failed: code=%d stderr=%q", tc.args, code, stderr.String())
+		}
+		var eff EffectiveConfig
+		if err := json.Unmarshal(stdout.Bytes(), &eff); err != nil {
+			t.Fatalf("args %v invalid JSON %q: %v", tc.args, stdout.String(), err)
+		}
+		if eff.Timeout != tc.wantTimeout || eff.MaxLogBytes != tc.wantLog {
+			t.Errorf("args %v: got (timeout=%s, maxLog=%d), want (%s, %d)",
+				tc.args, eff.Timeout, eff.MaxLogBytes, tc.wantTimeout, tc.wantLog)
 		}
 	}
 }
@@ -524,16 +558,16 @@ func TestDefaultConfigFileMergedWithEnvAPIKey(t *testing.T) {
 	}
 }
 
-func TestREPLRecreatesSessionAfterTimeoutWithoutLeaking(t *testing.T) {
+func TestREPLSoftTimeoutPreservesSessionVariables(t *testing.T) {
 	app, stdout, stderr := newTestApp("const x = 1\nwhile (true) {}\ntypeof x\n.exit\n", emptyEnv)
 	if code := app.Run([]string{"repl", "--timeout", "40ms"}); code != 0 {
 		t.Fatalf("repl exit = %d, stderr = %q", code, stderr.String())
 	}
-	if !strings.Contains(stderr.String(), "timeout") {
-		t.Fatalf("expected timeout error on stderr, got: %q", stderr.String())
+	if !strings.Contains(stderr.String(), "timeout") || !strings.Contains(stderr.String(), "window and variables preserved") {
+		t.Fatalf("expected soft-timeout preserved message on stderr, got: %q", stderr.String())
 	}
-	if strings.TrimSpace(stdout.String()) != `"undefined"` {
-		t.Fatalf("expected recreated session to lose x (\"undefined\"), got stdout=%q", stdout.String())
+	if strings.TrimSpace(stdout.String()) != `"number"` {
+		t.Fatalf("expected soft-interrupted session to keep x (\"number\"), got stdout=%q", stdout.String())
 	}
 }
 
@@ -671,6 +705,7 @@ func TestWorkspaceDoroJSONRejectsAPIKeyAndAllowlist(t *testing.T) {
 	}
 
 	// 4. Explicit --config pointing to a user-level file outside workspace named .doro.json IS allowed.
+	_ = os.Remove(filepath.Join(wsDir, ".doro.json"))
 	userDotDoro := filepath.Join(homeDir, ".doro.json")
 	if err := os.WriteFile(userDotDoro, []byte(`{"provider":"openai","model":"gpt-user","api_key":"sk-user-explicit-12345"}`), 0o600); err != nil {
 		t.Fatalf("write user ~/.doro.json: %v", err)
@@ -732,6 +767,41 @@ func TestUserConfigWorkDirsResolvesPrimaryWorkDirDoroJSON(t *testing.T) {
 	if gotInv.ModelConfig.Model != "proj-a-model" || gotInv.EffectiveConfig.WorkDir != projA {
 		t.Fatalf("expected projA model & workdir, got model=%q workdir=%q", gotInv.ModelConfig.Model, gotInv.EffectiveConfig.WorkDir)
 	}
+
+	// 3. Explicit --config MUST NOT drop user-level confine_workdir/workdirs or skip workspace .doro.json api_key validation.
+	userCfgConfined, _ := json.Marshal(map[string]any{
+		"workdirs":        []string{projA},
+		"confine_workdir": true,
+	})
+	if err := os.WriteFile(filepath.Join(homeDir, ".doro", "config.json"), userCfgConfined, 0o600); err != nil {
+		t.Fatalf("write confined ~/.doro/config.json: %v", err)
+	}
+	explicitModelCfg := filepath.Join(parent, "explicit-model.json")
+	if err := os.WriteFile(explicitModelCfg, []byte(`{"provider":"openai","model":"gpt-explicit","api_key":"sk-explicit-key-8888"}`), 0o600); err != nil {
+		t.Fatalf("write explicit-model.json: %v", err)
+	}
+	app, _, stderr = newTestApp("", mapEnv(map[string]string{"HOME": homeDir}))
+	app.WorkDir = launchDir
+	app.AgentHandler = func(ctx context.Context, inv AgentInvocation) int {
+		gotInv = inv
+		return 0
+	}
+	if code := app.Run([]string{"-p", "hi", "--config", explicitModelCfg}); code != 0 {
+		t.Fatalf("explicit --config with user confine_workdir failed: code=%d stderr=%q", code, stderr.String())
+	}
+	if !gotInv.EffectiveConfig.ConfineWorkDir || gotInv.EffectiveConfig.WorkDir != projA {
+		t.Fatalf("explicit --config dropped user confine_workdir/workdirs: %+v", gotInv.EffectiveConfig)
+	}
+
+	// If projA/.doro.json contains api_key, explicit --config MUST still fail startup!
+	if err := os.WriteFile(filepath.Join(projA, ".doro.json"), []byte(`{"api_key":"sk-still-forbidden-1234"}`), 0o600); err != nil {
+		t.Fatalf("write bad projA/.doro.json: %v", err)
+	}
+	app, _, stderr = newTestApp("", mapEnv(map[string]string{"HOME": homeDir}))
+	app.WorkDir = launchDir
+	if code := app.Run([]string{"-p", "hi", "--config", explicitModelCfg}); code != 2 || !strings.Contains(stderr.String(), "api_key") {
+		t.Fatalf("explicit --config bypassed workspace .doro.json api_key check: code=%d stderr=%q", code, stderr.String())
+	}
 }
 
 func TestCLIDefaultSessionHandlesMultiMBFileAndMCPPayload(t *testing.T) {
@@ -778,6 +848,63 @@ func TestCLIDefaultSessionHandlesMultiMBFileAndMCPPayload(t *testing.T) {
 	}
 	if strings.TrimSpace(stdout.String()) != "2097152" {
 		t.Fatalf("2MiB MCP stdout = %q, want 2097152", stdout.String())
+	}
+
+	// Verify mcpserver.New accepts widened InputLimits and reads a 2 MiB file cleanly via run_code.
+	buildRes, err := preset.DefaultRegistry().Build(context.Background(), []string{preset.CodingPresetName}, preset.ApplyOptions{
+		WorkDir:   wsDir,
+		TrustMode: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Build coding preset for mcpserver: %v", err)
+	}
+	defer buildRes.Close()
+
+	mcpSrv, err := mcpserver.New(mcpserver.Config{
+		TrustMode:   true,
+		Modules:     buildRes.Registry,
+		InputLimits: mode.InputLimits{MaxBytes: defaultCLIInputMaxBytes, MaxDepth: defaultCLIInputMaxDepth},
+	})
+	if err != nil {
+		t.Fatalf("mcpserver.New: %v", err)
+	}
+	defer mcpSrv.Close()
+
+	mcpCtx, mcpCancel := context.WithCancel(context.Background())
+	defer mcpCancel()
+	tServer, tClient := mcp.NewInMemoryTransports()
+	srvDone := make(chan error, 1)
+	go func() {
+		srvDone <- mcpSrv.ServeTransport(mcpCtx, tServer)
+	}()
+	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "cli-test", Version: "1.0.0"}, nil)
+	cs, err := mcpClient.Connect(mcpCtx, tClient, nil)
+	if err != nil {
+		t.Fatalf("mcp client connect: %v", err)
+	}
+	defer func() {
+		_ = cs.Close()
+		mcpCancel()
+		<-srvDone
+	}()
+
+	toolRes, err := cs.CallTool(mcpCtx, &mcp.CallToolParams{
+		Name: "run_code",
+		Arguments: map[string]any{
+			"code": `const r = await require("fs").read("big.log"); ({ bytes: r.bytes, truncated: r.truncated })`,
+		},
+	})
+	if err != nil || toolRes.IsError {
+		t.Fatalf("mcpserver multi-MB fs.read failed: res=%+v err=%v", toolRes, err)
+	}
+	rawOut, _ := json.Marshal(toolRes.StructuredContent)
+	var mcpOut mcpserver.RunCodeOutput
+	if err := json.Unmarshal(rawOut, &mcpOut); err != nil {
+		t.Fatalf("decode mcp RunCodeOutput %s: %v", string(rawOut), err)
+	}
+	rm, ok := mcpOut.Result.(map[string]any)
+	if !ok || int(rm["bytes"].(float64)) != len(bigBytes) || rm["truncated"] != false {
+		t.Fatalf("mcpserver multi-MB fs.read result = %#v, want bytes=%d truncated=false", mcpOut.Result, len(bigBytes))
 	}
 }
 

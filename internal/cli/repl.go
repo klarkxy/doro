@@ -51,7 +51,7 @@ func drainInterrupts(ch <-chan struct{}) {
 	}
 }
 
-func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, jsonOut bool, modeOpts mode.Options, debugRec *debuglog.Recorder) int {
+func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, jsonOut bool, timeout time.Duration, modeOpts mode.Options, debugRec *debuglog.Recorder) int {
 	sess, err := mode.New(modeOpts)
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "repl: create session: %v\n", err)
@@ -111,13 +111,17 @@ func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, j
 
 		resCh := make(chan replSubmitOutcome, 1)
 		go func() {
-			res, runErr := sess.Submit(turnCtx, mode.Request{Code: code})
+			res, runErr := sess.Submit(turnCtx, mode.Request{
+				Code:    code,
+				Timeout: timeout,
+			})
 			resCh <- replSubmitOutcome{res: res, err: runErr}
 		}()
 
 		var (
 			out           replSubmitOutcome
 			interrupted   bool
+			hardDestroyed bool
 			terminatedSig bool
 		)
 		select {
@@ -125,11 +129,34 @@ func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, j
 		case <-interruptCh:
 			interrupted = true
 			turnCancel()
-			out = <-resCh
+			// First Ctrl+C requests a soft interrupt (preserving window & variables).
+			// A second Ctrl+C while execution is still unwinding escalates to destroying the window.
+			select {
+			case out = <-resCh:
+			case <-interruptCh:
+				hardDestroyed = true
+				_ = sess.Close()
+				out = <-resCh
+			case <-ctx.Done():
+				terminatedSig = true
+				_ = sess.Close()
+				out = <-resCh
+			}
 		case <-ctx.Done():
 			terminatedSig = true
 			turnCancel()
 			out = <-resCh
+		}
+
+		if hardDestroyed && out.res.Status == mode.StatusClosed {
+			out.res.Status = mode.StatusCanceled
+			out.res.StatePartial = true
+			out.res.SessionClosed = true
+			out.res.Error = &mode.Error{
+				Status:        mode.StatusCanceled,
+				Message:       "execution hard-interrupted (second Ctrl+C); window destroyed",
+				SessionClosed: true,
+			}
 		}
 
 		if debuglog.Enabled && debugRec != nil {
@@ -160,12 +187,20 @@ func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, j
 			}
 			sess = fresh
 			switch {
+			case hardDestroyed:
+				fmt.Fprintln(a.stderr(), "repl: interrupted twice (Ctrl+C): window destroyed and previous variables were lost; started a fresh window")
 			case interrupted:
-				fmt.Fprintln(a.stderr(), "repl: interrupted (Ctrl+C): window destroyed and previous variables were lost; started a fresh window")
+				fmt.Fprintln(a.stderr(), "repl: interrupted (Ctrl+C): runtime did not stop within grace period; window destroyed and previous variables were lost; started a fresh window")
 			case out.res.Status == mode.StatusTimeout:
-				fmt.Fprintln(a.stderr(), "repl: timeout: window destroyed and previous variables were lost; started a fresh window")
+				fmt.Fprintln(a.stderr(), "repl: timeout: runtime did not stop within grace period; window destroyed and previous variables were lost; started a fresh window")
 			default:
 				fmt.Fprintln(a.stderr(), "repl: window destroyed and previous variables were lost; started a fresh window")
+			}
+		} else if interrupted || out.res.Status == mode.StatusInterrupted || out.res.Status == mode.StatusTimeout {
+			if out.res.Status == mode.StatusTimeout {
+				fmt.Fprintln(a.stderr(), "repl: timeout (soft interrupt): window and variables preserved (partial state may have changed)")
+			} else {
+				fmt.Fprintln(a.stderr(), "repl: interrupted (Ctrl+C): window and variables preserved (partial state may have changed)")
 			}
 		}
 		return ExitOK, false

@@ -59,13 +59,14 @@ type SecretScrubber struct {
 	sorted []string // unique secret values (>= MinRedactSecretLen) sorted by descending length
 }
 
-// NewSecretScrubber creates a SecretScrubber pre-seeded with extraValues.
+// NewSecretScrubber creates a SecretScrubber pre-seeded with explicitly
+// configured extraValues (e.g. active model API key from config).
 func NewSecretScrubber(extraValues ...string) *SecretScrubber {
 	s := &SecretScrubber{
 		values: make(map[string]struct{}),
 	}
 	for _, v := range extraValues {
-		s.addValueLocked(v)
+		s.addExplicitValueLocked(v)
 	}
 	s.rebuildSortedLocked()
 	return s
@@ -79,22 +80,22 @@ func NewSecretScrubberFromEnv(environ []string, extraValues ...string) *SecretSc
 	return s
 }
 
-// AddValue registers a literal secret value for redaction and value-based env
-// stripping. Values shorter than MinRedactSecretLen are ignored to avoid
-// corrupting ordinary output or unrelated environment variables.
+// AddValue registers an explicit literal secret value for redaction and
+// value-based env stripping. Empty or whitespace-only values are ignored.
 func (s *SecretScrubber) AddValue(val string) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
-	if s.addValueLocked(val) {
+	if s.addExplicitValueLocked(val) {
 		s.rebuildSortedLocked()
 	}
 	s.mu.Unlock()
 }
 
 // AddFromEnv extracts values of DefaultSecretEnvVars from environ and registers
-// eligible values for redaction.
+// values of at least MinRedactSecretLen bytes for redaction (shorter env
+// placeholders are still stripped by reserved env var name in ScrubEnv).
 func (s *SecretScrubber) AddFromEnv(environ []string) {
 	if s == nil || len(environ) == 0 {
 		return
@@ -106,7 +107,7 @@ func (s *SecretScrubber) AddFromEnv(environ []string) {
 		if !ok || !IsSecretEnvVar(k) {
 			continue
 		}
-		if s.addValueLocked(v) {
+		if s.addEnvValueLocked(v) {
 			changed = true
 		}
 	}
@@ -116,9 +117,9 @@ func (s *SecretScrubber) AddFromEnv(environ []string) {
 	s.mu.Unlock()
 }
 
-func (s *SecretScrubber) addValueLocked(raw string) bool {
+func (s *SecretScrubber) addExplicitValueLocked(raw string) bool {
 	v := strings.TrimSpace(raw)
-	if len(v) < MinRedactSecretLen {
+	if v == "" {
 		return false
 	}
 	if s.values == nil {
@@ -129,6 +130,14 @@ func (s *SecretScrubber) addValueLocked(raw string) bool {
 	}
 	s.values[v] = struct{}{}
 	return true
+}
+
+func (s *SecretScrubber) addEnvValueLocked(raw string) bool {
+	v := strings.TrimSpace(raw)
+	if len(v) < MinRedactSecretLen {
+		return false
+	}
+	return s.addExplicitValueLocked(v)
 }
 
 func (s *SecretScrubber) rebuildSortedLocked() {

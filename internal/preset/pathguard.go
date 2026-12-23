@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -284,23 +285,12 @@ func (g *PathGuard) ResolvePathCtx(ctx context.Context, rawPath string, allowRoo
 	}
 
 	expanded := g.expandTilde(trimmed)
-	var candidate string
-	if isAbsolutePathLike(expanded) {
-		cleanedAbs := filepath.Clean(filepath.FromSlash(strings.ReplaceAll(expanded, `\`, `/`)))
-		if !filepath.IsAbs(cleanedAbs) {
-			if g.confineWorkDir {
-				return "", "", fmt.Errorf("%w: path %q is outside workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
-			}
-			candidate = cleanedAbs
-		} else {
-			candidate = cleanedAbs
-		}
-	} else {
-		normalized := filepath.FromSlash(strings.ReplaceAll(expanded, `\`, `/`))
-		candidate = filepath.Join(cwd, normalized)
-	}
+	candidate := resolveCandidatePath(expanded, cwd)
 
 	if g.confineWorkDir {
+		if !filepath.IsAbs(candidate) {
+			return "", "", fmt.Errorf("%w: path %q is outside workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
+		}
 		resolved, err := g.resolveConfined(candidate, rawPath)
 		if err != nil {
 			return "", "", err
@@ -345,25 +335,15 @@ func (g *PathGuard) ResolveLeafPathCtx(ctx context.Context, rawPath string) (abs
 	}
 
 	expanded := g.expandTilde(trimmed)
-	var candidate string
-	if isAbsolutePathLike(expanded) {
-		cleanedAbs := filepath.Clean(filepath.FromSlash(strings.ReplaceAll(expanded, `\`, `/`)))
-		if !filepath.IsAbs(cleanedAbs) && g.confineWorkDir {
-			return "", "", fmt.Errorf("%w: path %q is outside workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
-		}
-		candidate = cleanedAbs
-	} else {
-		normalized := filepath.FromSlash(strings.ReplaceAll(expanded, `\`, `/`))
-		candidate = filepath.Join(cwd, normalized)
-	}
+	candidate := resolveCandidatePath(expanded, cwd)
 
 	if err := g.checkNotProtectedAncestor(candidate, rawPath); err != nil {
 		return "", "", err
 	}
 
 	if g.confineWorkDir {
-		if _, ok := g.matchRoot(candidate); !ok {
-			return "", "", fmt.Errorf("%w: path %q escapes workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
+		if !filepath.IsAbs(candidate) {
+			return "", "", fmt.Errorf("%w: path %q is outside workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
 		}
 		resolvedParent, err := g.resolveConfined(filepath.Dir(candidate), rawPath)
 		if err != nil {
@@ -403,7 +383,7 @@ func (g *PathGuard) checkNotProtectedAncestor(target, rawPath string) error {
 		return fmt.Errorf("%w: refusing to remove filesystem root %q (rule: builtin:system-dir)", ErrPathGuardDenied, rawPath)
 	}
 	normTarget := normalizeForMatch(target)
-	fold := runtime.GOOS == "windows" || isWindowsStylePath(normTarget)
+	fold := runtime.GOOS == "windows" || runtime.GOOS == "darwin" || isWindowsStylePath(normTarget)
 	for _, r := range g.roots {
 		if isNormWithin(normTarget, normalizeForMatch(r), fold) {
 			return fmt.Errorf("%w: refusing to remove workspace root or ancestor %q (rule: builtin:workspace-root)", ErrPathGuardDenied, rawPath)
@@ -540,7 +520,8 @@ func (g *PathGuard) CheckLinkTargetConfined(targetPath, rawPath string) error {
 }
 
 func (g *PathGuard) resolveConfined(candidate, rawPath string) (string, error) {
-	resolved, err := g.resolveLinksWithinRoots(candidate, rawPath)
+	mapped := g.canonicalizePrefixToRoot(candidate)
+	resolved, err := g.resolveLinksWithinRoots(mapped, rawPath)
 	if err != nil {
 		return "", err
 	}
@@ -548,6 +529,53 @@ func (g *PathGuard) resolveConfined(candidate, rawPath string) (string, error) {
 		return "", fmt.Errorf("%w: path %q escapes workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
 	}
 	return resolved, nil
+}
+
+// canonicalizePrefixToRoot resolves symlinked host ancestors above a workspace root
+// (such as macOS /var -> /private/var or Windows 8.3 paths) so a legitimate absolute
+// path into a configured workspace maps cleanly onto its canonical root before
+// strict component-by-component confinement walking begins.
+func (g *PathGuard) canonicalizePrefixToRoot(candidate string) string {
+	if _, ok := g.matchRoot(candidate); ok {
+		return candidate
+	}
+	cur := filepath.Clean(candidate)
+	var tail []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			if _, ok := g.matchRoot(resolved); ok {
+				out := resolved
+				for i := len(tail) - 1; i >= 0; i-- {
+					out = filepath.Join(out, tail[i])
+				}
+				return out
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+	return candidate
+}
+
+func resolveCandidatePath(expanded, cwd string) string {
+	if isAbsolutePathLike(expanded) {
+		slashed := strings.ReplaceAll(expanded, `\`, `/`)
+		// On Windows, a root-relative path without a drive letter (e.g. "\Windows\win.ini"
+		// or "/Windows/win.ini") resolves against the current drive root; anchor it to cwd's
+		// volume explicitly so CheckOperation and OS calls evaluate the exact same drive path.
+		if runtime.GOOS == "windows" && strings.HasPrefix(slashed, "/") && !strings.HasPrefix(slashed, "//") {
+			if vol := filepath.VolumeName(cwd); vol != "" {
+				return filepath.Clean(vol + filepath.FromSlash(slashed))
+			}
+		}
+		return filepath.Clean(filepath.FromSlash(slashed))
+	}
+	normalized := filepath.FromSlash(strings.ReplaceAll(expanded, `\`, `/`))
+	return filepath.Join(cwd, normalized)
 }
 
 // resolveLinksWithinRoots walks candidate component-by-component starting from its
@@ -784,7 +812,14 @@ func (g *PathGuard) displayPath(absPath, cwd string) string {
 	if cwd == "" {
 		cwd = g.roots[0]
 	}
-	if isWithinDir(g.roots[0], absPath) {
+	// Prefer a path relative to the active cwd when absPath is inside cwd so
+	// callers using WithCWD receive paths that resolve back to the same target.
+	if isWithinDir(cwd, absPath) {
+		if rel, err := filepath.Rel(cwd, absPath); err == nil {
+			return filepath.ToSlash(rel)
+		}
+	}
+	if canonicalPathKey(cwd) == canonicalPathKey(g.roots[0]) && isWithinDir(g.roots[0], absPath) {
 		if rel, err := filepath.Rel(g.roots[0], absPath); err == nil {
 			return filepath.ToSlash(rel)
 		}
@@ -876,14 +911,44 @@ func (g *PathGuard) guardCandidates(rawPath, absPath string) []guardCandidate {
 	if strings.TrimSpace(absPath) != "" {
 		add(absPath)
 	}
-	if strings.TrimSpace(rawPath) != "" {
-		add(rawPath)
-		expanded := g.expandTilde(strings.TrimSpace(rawPath))
-		if expanded != rawPath {
-			add(expanded)
+	if trimmedRaw := strings.TrimSpace(rawPath); trimmedRaw != "" {
+		// Clean ".." segments in rawPath so a path like ".git/../README.md" does
+		// not falsely trigger ".git" when the resolved target is "README.md".
+		cleanedRaw := cleanGuardRawPath(trimmedRaw)
+		if cleanedRaw != "" {
+			add(cleanedRaw)
+		}
+		expanded := g.expandTilde(trimmedRaw)
+		if expanded != trimmedRaw {
+			if cleanedExp := cleanGuardRawPath(expanded); cleanedExp != "" {
+				add(cleanedExp)
+			}
 		}
 	}
 	return out
+}
+
+func cleanGuardRawPath(raw string) string {
+	norm := normalizeForMatch(raw)
+	if norm == "" {
+		return ""
+	}
+	if isWindowsDrivePath(norm) {
+		prefix := norm[:2]
+		rest := norm[2:]
+		if rest == "" {
+			return prefix
+		}
+		if strings.HasPrefix(rest, "/") {
+			return prefix + path.Clean(rest)
+		}
+		// Preserve drive-relative prefix ("C:.env") while cleaning internal "..".
+		return prefix + path.Clean(rest)
+	}
+	if strings.HasPrefix(norm, "//") {
+		return "/" + path.Clean(norm[1:])
+	}
+	return path.Clean(norm)
 }
 
 func splitGuardSegments(norm string, winNormalize bool) []string {
@@ -1126,7 +1191,7 @@ func (g *PathGuard) matchesAnyPattern(patterns []guardPattern, c guardCandidate)
 }
 
 func (g *PathGuard) matchesPattern(pat guardPattern, c guardCandidate) bool {
-	fold := runtime.GOOS == "windows" || c.isWin || isWindowsStylePath(pat.normalized)
+	fold := runtime.GOOS == "windows" || runtime.GOOS == "darwin" || c.isWin || isWindowsStylePath(pat.normalized)
 
 	// Directory pattern (e.g. "secrets/", "~/.kube/", "/opt/private/").
 	if pat.isDir {
@@ -1375,7 +1440,7 @@ func isNormWithin(root, candidate string, fold bool) bool {
 }
 
 func relativeToNorm(root, candidate string) (string, bool) {
-	fold := runtime.GOOS == "windows" || isWindowsStylePath(root) || isWindowsStylePath(candidate)
+	fold := runtime.GOOS == "windows" || runtime.GOOS == "darwin" || isWindowsStylePath(root) || isWindowsStylePath(candidate)
 	if !isNormWithin(root, candidate, fold) {
 		return "", false
 	}
@@ -1396,7 +1461,7 @@ func relativeToNorm(root, candidate string) (string, bool) {
 
 func canonicalPathKey(p string) string {
 	clean := filepath.Clean(p)
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
 		return strings.ToLower(clean)
 	}
 	return clean

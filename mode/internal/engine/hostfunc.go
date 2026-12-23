@@ -154,22 +154,34 @@ func (h *HostFunc) validateArityAndCustom(args []any) (err error) {
 	return nil
 }
 
-func (r *Runtime) setActiveContext(ctx context.Context) {
+func (r *Runtime) setActiveScope(ctx context.Context, scope *evalScope) {
 	r.ctxMu.Lock()
 	r.activeCtx = ctx
+	r.activeScope = scope
 	r.ctxMu.Unlock()
 }
 
-func (r *Runtime) clearActiveContext() {
+func (r *Runtime) clearActiveScope() {
 	r.ctxMu.Lock()
 	r.activeCtx = nil
+	r.activeScope = nil
 	r.ctxMu.Unlock()
 }
 
-func (r *Runtime) deriveCallContext() (context.Context, func()) {
-	r.ctxMu.RLock()
-	parent := r.activeCtx
-	r.ctxMu.RUnlock()
+func (r *Runtime) deriveCallContext() (context.Context, *evalScope, func()) {
+	var (
+		parent     context.Context
+		ownerScope *evalScope
+	)
+	// When invoked from a prior completed turn's background timer callback while
+	// another foreground turn is suspended on await, do NOT bind to the foreground
+	// turn's ctx or abort scope.
+	if !r.loop.IsBackgroundExecution() {
+		r.ctxMu.RLock()
+		parent = r.activeCtx
+		ownerScope = r.activeScope
+		r.ctxMu.RUnlock()
+	}
 	if parent == nil {
 		parent = r.baseCtx
 	}
@@ -187,7 +199,7 @@ func (r *Runtime) deriveCallContext() (context.Context, func()) {
 		}
 		cancel()
 	}
-	return callCtx, cleanup
+	return callCtx, ownerScope, cleanup
 }
 
 // BindNativeExports validates and materializes a host-registered native module's
@@ -266,7 +278,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string) goja
 		}
 
 		if hf.sync {
-			callCtx, cleanup := r.deriveCallContext()
+			callCtx, _, cleanup := r.deriveCallContext()
 			defer cleanup()
 
 			res, err := invokeHostHandler(callCtx, hf, args)
@@ -281,15 +293,27 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string) goja
 		}
 
 		// Default async path: create Promise on the event loop, run business handler
-		// in a goroutine, validate return value off-loop, and settle back via RunOnLoop.
+		// in a goroutine, validate return value off-loop, and settle back via RunOnLoop
+		// (skipping settlement if the owning turn was soft-interrupted).
 		promise, resolve, reject := vm.NewPromise()
-		callCtx, cleanup := r.deriveCallContext()
+		callCtx, ownerScope, cleanup := r.deriveCallContext()
+		scheduleSettle := func(fn func(*goja.Runtime)) {
+			if ownerScope != nil && ownerScope.aborted.Load() {
+				return
+			}
+			r.loop.RunOnLoop(func(vm *goja.Runtime) {
+				if ownerScope != nil && ownerScope.aborted.Load() {
+					return
+				}
+				fn(vm)
+			})
+		}
 		go func() {
 			defer cleanup()
 
 			res, err := invokeHostHandler(callCtx, hf, args)
 			if err != nil {
-				r.loop.RunOnLoop(func(vm *goja.Runtime) {
+				scheduleSettle(func(vm *goja.Runtime) {
 					_ = reject(newJSHostError(vm, name, err))
 				})
 				return
@@ -297,13 +321,13 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string) goja
 
 			retNode, retErr := prepareGoValue(res, r.inputLimits, false, name+" return")
 			if retErr != nil {
-				r.loop.RunOnLoop(func(vm *goja.Runtime) {
+				scheduleSettle(func(vm *goja.Runtime) {
 					_ = reject(newJSHostError(vm, name, retErr))
 				})
 				return
 			}
 
-			r.loop.RunOnLoop(func(vm *goja.Runtime) {
+			scheduleSettle(func(vm *goja.Runtime) {
 				_ = resolve(r.materializeValue(vm, retNode, name+" return"))
 			})
 		}()

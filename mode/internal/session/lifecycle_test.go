@@ -156,39 +156,70 @@ func TestSession_TwoIndependentSessionsAndBusy(t *testing.T) {
 	}
 }
 
-func TestSession_TimeoutDestroysWindowAndFreshWindowHasNoOldVars(t *testing.T) {
-	sess1, err := session.New(session.Options{
-		DefaultTimeout: 5 * time.Second,
-	})
+func TestSession_SoftTimeoutPreservesWindowAndVars(t *testing.T) {
+	sess1, err := session.New(session.Options{})
 	if err != nil {
 		t.Fatalf("session.New 1: %v", err)
 	}
 	defer sess1.Close()
 
 	ctx := context.Background()
-	if _, err := sess1.Submit(ctx, session.Request{Code: `const legacy = "old-state"`}); err != nil {
+	if _, err := sess1.Submit(ctx, session.Request{Code: `const legacy = "kept-state"`}); err != nil {
 		t.Fatalf("seed turn: %v", err)
 	}
 
-	// Infinite loop hits timeout -> destroys session and flags SessionClosed: true.
-	resTO, err := sess1.Submit(ctx, session.Request{
-		Code:    `while (true) {}`,
-		Timeout: 60 * time.Millisecond,
+	// Infinite loop hits timeout -> soft interrupt preserves session & variables (StatePartial: true, SessionClosed: false).
+	entered := make(chan struct{})
+	reg := modules.NewStaticRegistry(nil)
+	_ = reg.RegisterNative("p", map[string]any{
+		"ready": session.NewSyncFunc("p.ready", func(context.Context, []any) (any, error) {
+			close(entered)
+			return nil, nil
+		}),
 	})
-	if !errors.Is(err, session.ErrTimeout) || resTO.Status != session.StatusTimeout || !resTO.SessionClosed || resTO.SessionID != sess1.ID() {
-		t.Fatalf("timeout result mismatch: res=%+v err=%v", resTO, err)
+	_ = sess1.Close()
+	sess1, err = session.New(session.Options{Modules: reg})
+	if err != nil {
+		t.Fatalf("session.New 1b: %v", err)
 	}
-	if !sess1.Closed() {
-		t.Fatalf("expected timed-out session to be closed")
+	defer sess1.Close()
+	if _, err := sess1.Submit(ctx, session.Request{Code: `const legacy = "kept-state"`}); err != nil {
+		t.Fatalf("seed turn: %v", err)
+	}
+	toCtx, toCancel := context.WithCancel(ctx)
+	defer toCancel()
+	go func() {
+		<-entered
+		toCancel()
+	}()
+	resTO, err := sess1.Submit(toCtx, session.Request{
+		Code: `let partial = 7; require("p").ready(); while (true) {}`,
+	})
+	if !errors.Is(err, session.ErrInterrupted) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected ErrInterrupted wrapping Canceled, got %v", err)
+	}
+	if resTO.Status != session.StatusInterrupted || resTO.SessionClosed || !resTO.StatePartial || resTO.SessionID != sess1.ID() {
+		t.Fatalf("soft interrupt result mismatch: res=%+v err=%v", resTO, err)
+	}
+	if sess1.Closed() {
+		t.Fatalf("expected soft-interrupted session to remain open")
 	}
 
-	// Old session cannot be reused.
+	// Same session remains usable and retains prior + partial variables.
+	resAfter, err := sess1.Submit(ctx, session.Request{Code: `[legacy, partial]`})
+	if err != nil || !reflect.DeepEqual(resAfter.Value, []any{"kept-state", int64(7)}) {
+		t.Fatalf("post-soft-timeout submit failed: res=%+v err=%v", resAfter, err)
+	}
+
+	// Explicit Close marks session closed and prevents reuse; fresh session has distinct ID and clean globals.
+	if err := sess1.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
 	resClosed, err := sess1.Submit(ctx, session.Request{Code: `legacy`})
 	if !errors.Is(err, session.ErrClosed) || resClosed.Status != session.StatusClosed || !resClosed.SessionClosed || resClosed.SessionID != sess1.ID() {
 		t.Fatalf("expected StatusClosed on dead session, got res=%+v err=%v", resClosed, err)
 	}
 
-	// New session has a distinct ID and none of the old variables.
 	sess2, err := session.New(session.Options{})
 	if err != nil {
 		t.Fatalf("session.New 2: %v", err)

@@ -7,7 +7,6 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/klarkxy/doro/mode"
 )
@@ -70,7 +69,7 @@ func TestShortPlaceholderSecretPreservesNestingAndOrdinaryOutput(t *testing.T) {
 		"OPENAI_API_KEY=test",
 	}
 
-	scrubber := NewSecretScrubberFromEnv(baseEnv, "1", "test")
+	scrubber := NewSecretScrubberFromEnv(baseEnv)
 	scrubbed := scrubber.ScrubEnv(baseEnv)
 	joined := strings.Join(scrubbed, "\n")
 
@@ -85,7 +84,18 @@ func TestShortPlaceholderSecretPreservesNestingAndOrdinaryOutput(t *testing.T) {
 		}
 	}
 	if got := scrubber.Redact("version 1.1 latest"); got != "version 1.1 latest" {
-		t.Fatalf("short placeholder key corrupted ordinary output: %q", got)
+		t.Fatalf("short env placeholder key corrupted ordinary output: %q", got)
+	}
+
+	// Explicitly registered short active API key IS still redacted and stripped (while still protecting DORO_NESTED).
+	explicitShort := NewSecretScrubber("tok123")
+	if got := explicitShort.Redact("auth=tok123"); got != "auth=***" {
+		t.Fatalf("explicit short secret not redacted: %q", got)
+	}
+	scrubbedShort := explicitShort.ScrubEnv([]string{"DORO_NESTED=tok123", "ALIAS=tok123", "KEEP=ok"})
+	joinedShort := strings.Join(scrubbedShort, "\n")
+	if strings.Contains(joinedShort, "ALIAS=") || !strings.Contains(joinedShort, "DORO_NESTED=tok123") || !strings.Contains(joinedShort, "KEEP=ok") {
+		t.Fatalf("explicit short ScrubEnv unexpected: %q", joinedShort)
 	}
 }
 
@@ -146,9 +156,6 @@ func main() {
 		WorkDir:      wsDir,
 		TrustMode:    true,
 		SecretValues: []string{cfgActiveKey},
-	}, mode.Options{
-		DefaultTimeout: 20 * time.Second,
-		InputLimits:    mode.InputLimits{MaxBytes: 32 * 1024 * 1024, MaxDepth: 128},
 	})
 	defer cleanup()
 	ctx := context.Background()

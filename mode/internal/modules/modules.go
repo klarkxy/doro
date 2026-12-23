@@ -12,13 +12,13 @@ import (
 
 const (
 	// DefaultMaxModuleDepth is the default maximum nested require() call depth per session.
-	DefaultMaxModuleDepth = 32
+	DefaultMaxModuleDepth = 64
 
 	// DefaultMaxModules is the default maximum number of distinct modules loaded per session.
-	DefaultMaxModules = 128
+	DefaultMaxModules = 512
 
-	// DefaultMaxTotalBytes is the default maximum total source bytes loaded across all modules in a session (4 MiB).
-	DefaultMaxTotalBytes = 4 * 1024 * 1024
+	// DefaultMaxTotalBytes is the default maximum total source bytes loaded across all modules in a session (32 MiB).
+	DefaultMaxTotalBytes = 32 * 1024 * 1024
 )
 
 var (

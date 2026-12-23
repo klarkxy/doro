@@ -24,6 +24,7 @@ const (
 	StatusInvalidInput Status = session.StatusInvalidInput
 	StatusSyntaxError  Status = session.StatusSyntaxError
 	StatusRuntimeError Status = session.StatusRuntimeError
+	StatusInterrupted  Status = session.StatusInterrupted
 	StatusTimeout      Status = session.StatusTimeout
 	StatusCanceled     Status = session.StatusCanceled
 	StatusClosed       Status = session.StatusClosed
@@ -34,6 +35,7 @@ const (
 var (
 	ErrSyntax              = session.ErrSyntax
 	ErrRuntime             = session.ErrRuntime
+	ErrInterrupted         = session.ErrInterrupted
 	ErrTimeout             = session.ErrTimeout
 	ErrCanceled            = session.ErrCanceled
 	ErrClosed              = session.ErrClosed
@@ -46,9 +48,10 @@ var (
 	ErrSubpathNotExported  = modules.ErrSubpathNotExported
 )
 
-// Default session execution and output limits.
+// Default session physical safety valves and output limits.
+// Execution deadlines are owned by callers/frontends rather than Session.
 const (
-	DefaultTimeout               = session.DefaultTimeout
+	DefaultInterruptGrace        = session.DefaultInterruptGrace
 	DefaultMaxResultBytes        = session.DefaultMaxResultBytes
 	DefaultMaxCallStackSize      = session.DefaultMaxCallStackSize
 	DefaultMaxLogBytes           = session.DefaultMaxLogBytes

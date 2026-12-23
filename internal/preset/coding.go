@@ -225,6 +225,7 @@ func (w *workspace) fsRead(ctx context.Context, args []any) (any, error) {
 		if err != nil {
 			return nil, fmt.Errorf("read %q: %w", displayPath, err)
 		}
+		content = w.secrets.Redact(content)
 		return map[string]any{
 			"path":      displayPath,
 			"content":   content,
@@ -243,10 +244,11 @@ func (w *workspace) fsRead(ctx context.Context, args []any) (any, error) {
 		truncated = true
 	}
 
+	content := w.secrets.Redact(string(data))
 	return map[string]any{
 		"path":      displayPath,
-		"content":   string(data),
-		"bytes":     int64(len(data)),
+		"content":   content,
+		"bytes":     int64(len(content)),
 		"truncated": truncated,
 	}, nil
 }
@@ -533,6 +535,14 @@ func (w *workspace) fsList(ctx context.Context, args []any) (any, error) {
 			if !w.guard.EntryAllowed(full, de) {
 				continue
 			}
+			if w.guard.IsSensitiveForTraversal(full) {
+				continue
+			}
+			if de.Type()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
+				if resolved, evalErr := filepath.EvalSymlinks(full); evalErr == nil && w.guard.IsSensitiveForTraversal(resolved) {
+					continue
+				}
+			}
 			fi, err := de.Info()
 			if err != nil {
 				continue
@@ -574,8 +584,16 @@ func (w *workspace) fsList(ctx context.Context, args []any) (any, error) {
 			}
 			return nil
 		}
-		if d.IsDir() && w.guard.IsSensitiveForTraversal(path) {
-			return filepath.SkipDir
+		if w.guard.IsSensitiveForTraversal(path) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !d.IsDir() && d.Type()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
+			if resolved, evalErr := filepath.EvalSymlinks(path); evalErr == nil && w.guard.IsSensitiveForTraversal(resolved) {
+				return nil
+			}
 		}
 		fi, err := d.Info()
 		if err != nil {
@@ -722,7 +740,7 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 			lineNo++
 			line := scanner.Text()
 			if matcher(line) {
-				text := line
+				text := w.secrets.Redact(line)
 				if len(text) > maxGrepLineChars {
 					text = string(truncateUTF8Bytes([]byte(text), maxGrepLineChars)) + "..."
 				}

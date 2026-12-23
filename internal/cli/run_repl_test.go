@@ -295,9 +295,11 @@ func TestREPL_Issue3EvalSemanticsBackgroundLogsPreviewAndMultiline(t *testing.T)
 	}
 }
 
-func TestREPL_CtrlCDestroysWindowAndStartsFreshWindow(t *testing.T) {
+func TestREPL_CtrlCSoftInterruptPreservesWindowAndSecondCtrlCDestroys(t *testing.T) {
 	entered := make(chan struct{})
-	interruptCh := make(chan struct{}, 2)
+	stuckEntered := make(chan struct{})
+	stuckRelease := make(chan struct{})
+	interruptCh := make(chan struct{}, 4)
 
 	pr, pw := io.Pipe()
 	stdout := &syncBuffer{}
@@ -307,8 +309,8 @@ func TestREPL_CtrlCDestroysWindowAndStartsFreshWindow(t *testing.T) {
 	app.Getenv = emptyEnv
 	app.REPLInterrupt = interruptCh
 
-	// Register a test preset exposing a synchronous probe so the test triggers
-	// Ctrl+C deterministically the instant JS enters the infinite loop.
+	// Register a test preset exposing synchronous probes so the test triggers
+	// Ctrl+C deterministically during an infinite loop and during a stuck host call.
 	if err := app.Presets.Register(preset.FuncPreset{
 		PresetName:        "probe",
 		PresetDescription: "test probe for deterministic Ctrl+C",
@@ -322,6 +324,15 @@ func TestREPL_CtrlCDestroysWindowAndStartsFreshWindow(t *testing.T) {
 					}
 					return nil, nil
 				}),
+				"stuck": mode.NewSyncFunc("probe.stuck", func(context.Context, []any) (any, error) {
+					select {
+					case <-stuckEntered:
+					default:
+						close(stuckEntered)
+					}
+					<-stuckRelease
+					return "never", nil
+				}),
 			})
 		},
 	}); err != nil {
@@ -330,7 +341,7 @@ func TestREPL_CtrlCDestroysWindowAndStartsFreshWindow(t *testing.T) {
 
 	exitCh := make(chan int, 1)
 	go func() {
-		exitCh <- app.Run([]string{"repl", "--preset", "probe", "--timeout", "10s"})
+		exitCh <- app.Run([]string{"repl", "--preset", "probe"})
 	}()
 
 	writeLine := func(line string) {
@@ -353,10 +364,24 @@ func TestREPL_CtrlCDestroysWindowAndStartsFreshWindow(t *testing.T) {
 		t.Fatalf("REPL never entered infinite loop")
 	}
 
-	// Send Ctrl+C while JS is executing while(true){}!
+	// 1st Ctrl+C during while(true){} -> soft interrupt! Window & `secret` MUST survive!
 	interruptCh <- struct{}{}
 
-	// Turn 3: verify prior variable is undefined in the fresh window, and fresh window works.
+	// Turn 3: verify `secret` survived the soft interrupt!
+	writeLine(`secret`)
+
+	// Turn 4: enter a stuck sync host call and press Ctrl+C TWICE -> escalates to destroying window!
+	writeLine(`require("probe").stuck()`)
+	select {
+	case <-stuckEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("REPL never entered stuck host call")
+	}
+	interruptCh <- struct{}{}
+	time.Sleep(15 * time.Millisecond)
+	interruptCh <- struct{}{}
+
+	// Turn 5: verify prior variable is undefined in the fresh window, and fresh window works.
 	writeLine(`typeof secret`)
 	writeLine(`const fresh = 7 * 6; fresh`)
 	writeLine(`.exit`)
@@ -367,17 +392,21 @@ func TestREPL_CtrlCDestroysWindowAndStartsFreshWindow(t *testing.T) {
 		if code != ExitOK {
 			t.Fatalf("repl exit = %d, want 0 (stderr=%q)", code, stderr.String())
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(4 * time.Second):
 		t.Fatalf("REPL hung after Ctrl+C / .exit; stdout=%q stderr=%q", stdout.String(), stderr.String())
 	}
+	close(stuckRelease)
 
 	errStr := stderr.String()
-	if !strings.Contains(errStr, "Ctrl+C") || !strings.Contains(errStr, "window destroyed") || !strings.Contains(errStr, "lost") {
-		t.Fatalf("expected clear Ctrl+C window-destroyed & lost-variables notice on stderr, got:\n%s", errStr)
+	if !strings.Contains(errStr, "window and variables preserved") {
+		t.Fatalf("expected soft-interrupt preserved notice on stderr, got:\n%s", errStr)
+	}
+	if !strings.Contains(errStr, "window destroyed") || !strings.Contains(errStr, "lost") {
+		t.Fatalf("expected second Ctrl+C window-destroyed & lost-variables notice on stderr, got:\n%s", errStr)
 	}
 
 	outLines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
-	want := []string{`"window-1-only"`, `"undefined"`, "42"}
+	want := []string{`"window-1-only"`, `"window-1-only"`, `"undefined"`, "42"}
 	if !reflect.DeepEqual(outLines, want) {
 		t.Fatalf("stdout lines = %v, want %v\nstderr:\n%s", outLines, want, errStr)
 	}

@@ -26,6 +26,9 @@ func TestPathGuardBuiltinRulesWindowsAndPOSIX(t *testing.T) {
 	if err := os.MkdirAll(userCfgDir, 0o755); err != nil {
 		t.Fatalf("mkdir userCfg: %v", err)
 	}
+	if evalCfg, err := filepath.EvalSymlinks(userCfgDir); err == nil {
+		userCfgDir = evalCfg
+	}
 
 	g, err := NewPathGuard([]string{wsDir}, false, PathGuardConfig{
 		HomeDir:       homeDir,
@@ -461,9 +464,6 @@ func TestCodingPresetWidenedSafetyValves(t *testing.T) {
 	sess, cleanup := buildCodingSessionWithOpts(t, ApplyOptions{
 		WorkDir:   wsDir,
 		TrustMode: true,
-	}, mode.Options{
-		DefaultTimeout: 20 * time.Second,
-		InputLimits:    mode.InputLimits{MaxBytes: 32 * 1024 * 1024, MaxDepth: 128},
 	})
 	defer cleanup()
 	ctx := context.Background()
@@ -732,16 +732,97 @@ func TestConfinedSentinelHostRedactionAndContextCWD(t *testing.T) {
 		t.Fatalf("confined CheckOperation error = %v (must wrap ErrPathGuardDenied and not leak %q)", checkErr, parent)
 	}
 
-	// 3. Per-call WithCWD isolates relative resolution across contexts without mutating PathGuard.
-	absFromA, _, err := g.ResolvePathCtx(WithCWD(context.Background(), wsA), "same.txt", false)
+	// 3. Per-call WithCWD isolates relative resolution and returns cwd-relative displayPath.
+	absFromA, dispFromA, err := g.ResolvePathCtx(WithCWD(context.Background(), wsA), "same.txt", false)
 	if err != nil {
 		t.Fatalf("ResolvePathCtx(wsA): %v", err)
 	}
-	absFromB, _, err := g.ResolvePathCtx(WithCWD(context.Background(), wsB), "same.txt", false)
+	absFromB, dispFromB, err := g.ResolvePathCtx(WithCWD(context.Background(), wsB), "same.txt", false)
 	if err != nil {
 		t.Fatalf("ResolvePathCtx(wsB): %v", err)
 	}
 	if absFromA == absFromB {
 		t.Fatalf("WithCWD failed to isolate sessions: both resolved to %q", absFromA)
+	}
+	if dispFromA != "same.txt" || dispFromB != "same.txt" {
+		t.Fatalf("WithCWD displayPaths = (%q, %q), want (\"same.txt\", \"same.txt\")", dispFromA, dispFromB)
+	}
+
+	// 4. Cleaning ".." in rawPath avoids false positive on ".git/../same.txt".
+	if err := g.CheckOperation(PathOpWrite, ".git/../same.txt", filepath.Join(wsA, "same.txt"), "same.txt"); err != nil {
+		t.Fatalf(".git/../same.txt should not trigger builtin:git-internals, got: %v", err)
+	}
+
+	// 5. On Windows, root-relative "\Windows\win.ini" anchors to drive root and hits builtin:system-dir.
+	if runtime.GOOS == "windows" {
+		gUnconfined, err := NewPathGuard([]string{wsA}, false, PathGuardConfig{})
+		if err != nil {
+			t.Fatalf("NewPathGuard unconfined: %v", err)
+		}
+		absWin, dispWin, err := gUnconfined.ResolvePath(`\Windows\win.ini`, false)
+		if err != nil {
+			t.Fatalf("ResolvePath(\\Windows\\win.ini): %v", err)
+		}
+		if err := gUnconfined.CheckOperation(PathOpWrite, `\Windows\win.ini`, absWin, dispWin); !errors.Is(err, ErrPathGuardDenied) || !strings.Contains(err.Error(), "builtin:system-dir") {
+			t.Fatalf("expected builtin:system-dir for \\Windows\\win.ini, got abs=%q err=%v", absWin, err)
+		}
+	}
+}
+
+func TestFsReadGrepRedactsActiveSecretAndFsListHidesSensitiveFiles(t *testing.T) {
+	wsDir := t.TempDir()
+	const activeSecret = "sk-active-file-secret-4242"
+	if err := os.WriteFile(filepath.Join(wsDir, "notes.txt"), []byte("line1\nkey="+activeSecret+"\n"), 0o600); err != nil {
+		t.Fatalf("write notes.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, ".env"), []byte("SECRET=1\n"), 0o600); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "tls.key"), []byte("PRIVATE"), 0o600); err != nil {
+		t.Fatalf("write tls.key: %v", err)
+	}
+
+	sess, cleanup := buildCodingSessionWithOpts(t, ApplyOptions{
+		WorkDir:      wsDir,
+		TrustMode:    true,
+		SecretValues: []string{activeSecret},
+	})
+	defer cleanup()
+	ctx := context.Background()
+
+	res, err := sess.Submit(ctx, mode.Request{
+		Code: `
+			const fs = require("fs");
+			const rd = await fs.read("notes.txt");
+			const gr = await fs.grep("key=");
+			const ls = await fs.list(".", { includeHidden: true });
+			const lsRec = await fs.list(".", { recursive: true, includeHidden: true });
+			({
+				content: rd.content,
+				bytes: rd.bytes,
+				grepText: gr[0].text,
+				lsNames: ls.map(e => e.name),
+				lsRecNames: lsRec.map(e => e.name),
+			})
+		`,
+	})
+	if err != nil {
+		t.Fatalf("fs secret/list check failed: %v (res=%+v)", err, res)
+	}
+	m := res.Value.(map[string]any)
+	wantContent := "line1\nkey=***\n"
+	if m["content"] != wantContent || m["bytes"] != int64(len(wantContent)) {
+		t.Fatalf("fs.read did not redact active secret: content=%q bytes=%v", m["content"], m["bytes"])
+	}
+	if m["grepText"] != "key=***" {
+		t.Fatalf("fs.grep did not redact active secret: %q", m["grepText"])
+	}
+	for _, field := range []string{"lsNames", "lsRecNames"} {
+		for _, item := range m[field].([]any) {
+			name := item.(string)
+			if name == ".env" || name == "tls.key" {
+				t.Fatalf("fs.list (%s) exposed sensitive file %q", field, name)
+			}
+		}
 	}
 }

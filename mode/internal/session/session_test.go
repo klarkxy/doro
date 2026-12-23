@@ -14,9 +14,7 @@ import (
 )
 
 func TestSession_OfflineReadmeTwoTurnExample(t *testing.T) {
-	sess, err := session.New(session.Options{
-		DefaultTimeout: 5 * time.Second,
-	})
+	sess, err := session.New(session.Options{})
 	if err != nil {
 		t.Fatalf("session.New: %v", err)
 	}
@@ -92,22 +90,31 @@ func TestSession_DistinguishableErrorsAndLifecycle(t *testing.T) {
 		t.Fatalf("session broken after syntax/runtime errors: res=%+v err=%v", rAlive, err)
 	}
 
-	// 3. Timeout -> StatusTimeout / ErrTimeout, destroys session!
+	// 3. Timeout -> soft interrupt (StatusTimeout / ErrTimeout / ErrInterrupted), session and variables survive!
 	resTO, err := sess.Submit(ctx, session.Request{
 		Code:    "while (true) {}",
 		Timeout: 60 * time.Millisecond,
 	})
-	if !errors.Is(err, session.ErrTimeout) || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("expected ErrTimeout wrapping DeadlineExceeded, got %v", err)
+	if !errors.Is(err, session.ErrTimeout) || !errors.Is(err, session.ErrInterrupted) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected ErrTimeout + ErrInterrupted wrapping DeadlineExceeded, got %v", err)
 	}
-	if resTO.Status != session.StatusTimeout || !resTO.SessionClosed || !sess.Closed() {
-		t.Fatalf("timeout should destroy session: res=%+v closed=%v", resTO, sess.Closed())
+	if resTO.Status != session.StatusTimeout || resTO.SessionClosed || !resTO.StatePartial || sess.Closed() {
+		t.Fatalf("soft timeout should preserve session: res=%+v closed=%v", resTO, sess.Closed())
 	}
 
-	// 4. Subsequent submit on timed-out (closed) session -> StatusClosed / ErrClosed.
+	// Variable `keep` survived soft timeout!
+	rKept, err := sess.Submit(ctx, session.Request{Code: "keep"})
+	if err != nil || rKept.Value != int64(99) {
+		t.Fatalf("expected keep=99 after soft timeout, got res=%+v err=%v", rKept, err)
+	}
+
+	// 4. Explicit Close() marks session closed; subsequent submit -> StatusClosed / ErrClosed.
+	if err := sess.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
 	resClosed, err := sess.Submit(ctx, session.Request{Code: "keep"})
 	if !errors.Is(err, session.ErrClosed) {
-		t.Fatalf("expected ErrClosed after timeout, got %v", err)
+		t.Fatalf("expected ErrClosed after Close, got %v", err)
 	}
 	if resClosed.Status != session.StatusClosed || !resClosed.SessionClosed {
 		t.Fatalf("closed result mismatch: %+v", resClosed)
@@ -127,12 +134,16 @@ func TestSession_DistinguishableErrorsAndLifecycle(t *testing.T) {
 	wg.Wait()
 }
 
-func TestSession_ContextCancelDestroysSession(t *testing.T) {
+func TestSession_ContextCancelSoftInterruptsAndPreservesSession(t *testing.T) {
 	sess, err := session.New(session.Options{})
 	if err != nil {
 		t.Fatalf("session.New: %v", err)
 	}
 	defer sess.Close()
+
+	if _, err := sess.Submit(context.Background(), session.Request{Code: `const keep = "alive"`}); err != nil {
+		t.Fatalf("seed submit: %v", err)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
@@ -143,11 +154,16 @@ func TestSession_ContextCancelDestroysSession(t *testing.T) {
 	res, err := sess.Submit(ctx, session.Request{
 		Code: "await new Promise(() => {})",
 	})
-	if !errors.Is(err, session.ErrCanceled) || !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected ErrCanceled wrapping context.Canceled, got %v", err)
+	if !errors.Is(err, session.ErrInterrupted) || !errors.Is(err, session.ErrCanceled) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected ErrInterrupted + ErrCanceled wrapping context.Canceled, got %v", err)
 	}
-	if res.Status != session.StatusCanceled || !res.SessionClosed || !sess.Closed() {
-		t.Fatalf("cancel should destroy session: res=%+v closed=%v", res, sess.Closed())
+	if res.Status != session.StatusInterrupted || res.SessionClosed || !res.StatePartial || sess.Closed() {
+		t.Fatalf("soft cancel should preserve session: res=%+v closed=%v", res, sess.Closed())
+	}
+
+	check, err := sess.Submit(context.Background(), session.Request{Code: `keep`})
+	if err != nil || check.Value != "alive" {
+		t.Fatalf("session variable lost after soft cancel: res=%+v err=%v", check, err)
 	}
 }
 
@@ -326,42 +342,55 @@ func TestSession_PriorTurnTimerDoesNotPolluteNextTurnLogs(t *testing.T) {
 
 func TestSession_TimeoutPreventsConcurrentSubmitOnDoomedSession(t *testing.T) {
 	started := make(chan struct{})
+	release := make(chan struct{})
 	reg := modules.NewStaticRegistry(nil)
 	_ = reg.RegisterNative("gate", map[string]any{
-		"enter": session.NewSyncFunc("gate.enter", func(context.Context, []any) (any, error) {
+		"block": session.NewSyncFunc("gate.block", func(context.Context, []any) (any, error) {
 			select {
 			case <-started:
 			default:
 				close(started)
 			}
+			<-release
 			return nil, nil
 		}),
 	})
 
-	sess, err := session.New(session.Options{Modules: reg})
+	sess, err := session.New(session.Options{
+		Modules:        reg,
+		InterruptGrace: 40 * time.Millisecond,
+	})
 	if err != nil {
 		t.Fatalf("session.New: %v", err)
 	}
-	defer sess.Close()
+	defer func() {
+		close(release)
+		_ = sess.Close()
+	}()
 
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	var unexpectedErr error
 	var errMu sync.Mutex
 
-	// Start a turn that will time out and destroy the session.
+	// Start a stuck sync host call and trigger cancellation deterministically once entered.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	timeoutDone := make(chan error, 1)
 	go func() {
-		_, sErr := sess.Submit(context.Background(), session.Request{
-			Code:    `require("gate").enter(); while (true) {}`,
-			Timeout: 50 * time.Millisecond,
+		_, sErr := sess.Submit(ctx, session.Request{
+			Code: `require("gate").block()`,
 		})
 		timeoutDone <- sErr
 	}()
 
-	<-started
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("gate.block was never entered")
+	}
 
-	// Concurrently hammer Submit across the timeout transition; every call must see ErrBusy or ErrClosed, never succeed.
+	// Concurrently hammer Submit across the hard-destroy transition; every call must see ErrBusy or ErrClosed, never succeed.
 	for range 4 {
 		wg.Add(1)
 		go func() {
@@ -385,12 +414,13 @@ func TestSession_TimeoutPreventsConcurrentSubmitOnDoomedSession(t *testing.T) {
 		}()
 	}
 
+	cancel()
 	sErr := <-timeoutDone
 	close(stop)
 	wg.Wait()
 
-	if !errors.Is(sErr, session.ErrTimeout) {
-		t.Fatalf("expected ErrTimeout, got %v", sErr)
+	if !errors.Is(sErr, session.ErrCanceled) {
+		t.Fatalf("expected ErrCanceled, got %v", sErr)
 	}
 	if unexpectedErr != nil {
 		t.Fatal(unexpectedErr)
@@ -398,7 +428,7 @@ func TestSession_TimeoutPreventsConcurrentSubmitOnDoomedSession(t *testing.T) {
 }
 
 func TestSession_PerTurnInputsAliceBobAndConsoleSeparation(t *testing.T) {
-	sess, err := session.New(session.Options{DefaultTimeout: 5 * time.Second})
+	sess, err := session.New(session.Options{})
 	if err != nil {
 		t.Fatalf("session.New: %v", err)
 	}
@@ -506,7 +536,7 @@ func TestSession_ControlledModulesAndNoGojaExposure(t *testing.T) {
 }
 
 func TestSession_InfiniteRecursionReturnsRuntimeErrorAndStaysHealthy(t *testing.T) {
-	sess, err := session.New(session.Options{DefaultTimeout: 5 * time.Second})
+	sess, err := session.New(session.Options{})
 	if err != nil {
 		t.Fatalf("session.New: %v", err)
 	}

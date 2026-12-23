@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/mcpserver"
 	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
@@ -89,16 +90,45 @@ func (f CommonFlags) PrimaryWorkDir(fallbackWD string) string {
 	return dirs[0]
 }
 
-// DefaultCommonFlags returns a CommonFlags populated with runtime defaults.
+// DefaultTimeoutForMode returns the frontend-owned default per-call execution
+// timeout for mode m (0 means unlimited).
+func DefaultTimeoutForMode(m Mode) time.Duration {
+	switch m {
+	case ModeAgent, ModePrompt:
+		return agent.DefaultToolTimeout
+	case ModeMCP:
+		return mcpserver.DefaultTimeout
+	case ModeRun, ModeREPL:
+		return 0
+	default:
+		return 0
+	}
+}
+
+// DefaultMaxLogBytesForMode returns the default log buffer budget for mode m.
+func DefaultMaxLogBytesForMode(m Mode) int {
+	if m == ModeMCP {
+		return mcpserver.DefaultMaxLogBytes
+	}
+	return mode.DefaultMaxLogBytes
+}
+
+// DefaultCommonFlags returns a CommonFlags populated with Agent-mode defaults.
+// Use DefaultCommonFlagsForMode for mode-specific defaults (e.g. unlimited timeout for run/repl, 120s for mcp).
+func DefaultCommonFlags() CommonFlags {
+	return DefaultCommonFlagsForMode(ModeAgent)
+}
+
+// DefaultCommonFlagsForMode returns a CommonFlags populated with defaults for mode m.
 // Phase 1 (v0.1) defaults to YOLO (TrustMode: true); finer-grained permission
 // policies and interactive approvals are deferred to later releases.
-func DefaultCommonFlags() CommonFlags {
+func DefaultCommonFlagsForMode(m Mode) CommonFlags {
 	return CommonFlags{
 		Presets:        []string{},
 		TrustMode:      true,
-		Timeout:        mode.DefaultTimeout,
+		Timeout:        DefaultTimeoutForMode(m),
 		MaxResultBytes: mode.DefaultMaxResultBytes,
-		MaxLogBytes:    mode.DefaultMaxLogBytes,
+		MaxLogBytes:    DefaultMaxLogBytesForMode(m),
 	}
 }
 
@@ -135,8 +165,8 @@ type EffectiveConfig struct {
 
 // Validate checks shared numeric bounds and flag syntax across all modes.
 func (f CommonFlags) Validate(m Mode) error {
-	if f.Timeout <= 0 {
-		return fmt.Errorf("--timeout must be > 0 (got %s)", f.Timeout)
+	if f.Timeout < 0 {
+		return fmt.Errorf("--timeout must be >= 0 (0 = unlimited; got %s)", f.Timeout)
 	}
 	if f.MaxResultBytes <= 0 {
 		return fmt.Errorf("--max-result-bytes must be > 0 (got %d)", f.MaxResultBytes)
@@ -249,9 +279,9 @@ func registerCommonFlags(fs *flag.FlagSet, dst *CommonFlags, presetsFlag *preset
 	fs.BoolVar(&dst.ConfineWorkDir, "confine-workdir", false, "strictly confine fs.* and exec cwd to configured --workdir directories (including symlink/junction checks)")
 	fs.Var((*mcpServerListFlag)(&dst.MCPServers), "mcp-server", "mount a downstream MCP server as name=url or name=stdio:cmd (repeatable)")
 	fs.BoolVar(&dst.TrustMode, "trust-mode", true, "enable trusted in-process JS execution (default true / YOLO in v0.1; pass --trust-mode=false to refuse)")
-	fs.DurationVar(&dst.Timeout, "timeout", mode.DefaultTimeout, "per-call JavaScript execution timeout")
-	fs.IntVar(&dst.MaxResultBytes, "max-result-bytes", mode.DefaultMaxResultBytes, "maximum serialized result/preview size in bytes")
-	fs.IntVar(&dst.MaxLogBytes, "max-log-bytes", mode.DefaultMaxLogBytes, "maximum foreground and background log buffer size in bytes")
+	fs.DurationVar(&dst.Timeout, "timeout", dst.Timeout, "per-call JavaScript execution timeout (0 = unlimited)")
+	fs.IntVar(&dst.MaxResultBytes, "max-result-bytes", dst.MaxResultBytes, "maximum serialized result/preview size in bytes")
+	fs.IntVar(&dst.MaxLogBytes, "max-log-bytes", dst.MaxLogBytes, "maximum foreground and background log buffer size in bytes")
 	fs.BoolVar(&dst.ShowConfig, "show-config", false, "print the resolved effective configuration as JSON and exit")
 }
 
@@ -295,14 +325,11 @@ func (a *App) applyWorkspaceConfig(m Mode, flags *CommonFlags) error {
 
 // EffectiveConfig resolves the effective configuration for mode m and flags without starting execution.
 func (a *App) EffectiveConfig(ctx context.Context, m Mode, flags CommonFlags) (EffectiveConfig, error) {
-	if flags.Timeout == 0 {
-		flags.Timeout = mode.DefaultTimeout
-	}
 	if flags.MaxResultBytes == 0 {
 		flags.MaxResultBytes = mode.DefaultMaxResultBytes
 	}
 	if flags.MaxLogBytes == 0 {
-		flags.MaxLogBytes = mode.DefaultMaxLogBytes
+		flags.MaxLogBytes = DefaultMaxLogBytesForMode(m)
 	}
 	if m == ModeMCP && flags.MaxSessions == 0 {
 		flags.MaxSessions = mcpserver.DefaultMaxSessions
@@ -392,7 +419,7 @@ func (a *App) assembleEffectiveConfig(m Mode, flags CommonFlags, resolved []pres
 	}
 	nesting := DetectNesting(a.getenv)
 
-	workDirs := flags.EffectiveWorkDirs("")
+	workDirs := flags.EffectiveWorkDirs(a.workDir())
 	primaryWD := ""
 	if len(workDirs) > 0 {
 		primaryWD = workDirs[0]

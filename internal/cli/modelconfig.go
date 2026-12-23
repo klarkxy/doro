@@ -228,16 +228,10 @@ func ResolveWorkspaceConfig(opts WorkspaceConfigOptions) (WorkspaceConfig, error
 	}
 
 	var wsCfg WorkspaceConfig
-	if explicitPath != "" {
-		loaded, err := loadConfigFile(explicitPath, isWorkspaceConfigPath(explicitPath, wsCheckDir), defaultPath)
-		if err != nil {
-			return WorkspaceConfig{}, err
-		}
-		mergeWorkspaceConfig(&wsCfg, loaded.workspace)
-		return wsCfg, nil
-	}
 
-	// Pass 1: user-level config files (<UserConfigDir>/doro/config.json, ~/.doro/config.json).
+	// Pass 1: always load user-level config files (<UserConfigDir>/doro/config.json,
+	// ~/.doro/config.json) so setting --config / DORO_CONFIG for model credentials
+	// never silently drops user-level workdirs, confine_workdir, or guardrails.
 	for _, cand := range userConfigCandidates(defaultPath, getenv, customEnv) {
 		if _, err := os.Stat(cand); err == nil {
 			loaded, loadErr := loadConfigFile(cand, false, defaultPath)
@@ -248,8 +242,16 @@ func ResolveWorkspaceConfig(opts WorkspaceConfigOptions) (WorkspaceConfig, error
 		}
 	}
 
+	if explicitPath != "" {
+		loaded, err := loadConfigFile(explicitPath, isWorkspaceConfigPath(explicitPath, wsCheckDir), defaultPath)
+		if err != nil {
+			return WorkspaceConfig{}, err
+		}
+		mergeWorkspaceConfig(&wsCfg, loaded.workspace)
+	}
+
 	// Determine effective primary workspace before checking <PrimaryWorkDir>/.doro.json:
-	// explicit CLI WorkDir > user-level workdirs[0] > FallbackWorkDir.
+	// explicit CLI WorkDir > user/config workdirs[0] > FallbackWorkDir.
 	primaryWD := effectiveWD
 	if primaryWD == "" && len(wsCfg.WorkDirs) > 0 {
 		primaryWD = wsCfg.WorkDirs[0]
@@ -258,7 +260,9 @@ func ResolveWorkspaceConfig(opts WorkspaceConfigOptions) (WorkspaceConfig, error
 		primaryWD = fallbackWD
 	}
 
-	// Pass 2: optional workspace <PrimaryWorkDir>/.doro.json (strictly validated).
+	// Pass 2: always inspect optional workspace <PrimaryWorkDir>/.doro.json so
+	// forbidden keys (api_key, allowed_paths, workdirs, confine_workdir) are never
+	// bypassed when --config / DORO_CONFIG is set.
 	if primaryWD != "" {
 		wsFile := filepath.Join(primaryWD, ".doro.json")
 		if _, err := os.Stat(wsFile); err == nil {
@@ -323,6 +327,23 @@ func ResolveModelConfigWithOptions(opts ModelConfigOptions) (ModelConfig, error)
 			return ModelConfig{}, err
 		}
 		cfg = loaded.model
+		// Still validate <PrimaryWorkDir>/.doro.json if present so forbidden
+		// api_key in a workspace config is never bypassed by --config / DORO_CONFIG.
+		primaryWD := explicitWD
+		if primaryWD == "" && len(loaded.workspace.WorkDirs) > 0 {
+			primaryWD = loaded.workspace.WorkDirs[0]
+		}
+		if primaryWD == "" {
+			primaryWD = fallbackWD
+		}
+		if primaryWD != "" {
+			wsFile := filepath.Join(primaryWD, ".doro.json")
+			if _, statErr := os.Stat(wsFile); statErr == nil {
+				if _, loadErr := loadConfigFile(wsFile, true, defaultPath); loadErr != nil {
+					return ModelConfig{}, loadErr
+				}
+			}
+		}
 	} else {
 		// Pass 1: user-level config files.
 		var wsCfg WorkspaceConfig

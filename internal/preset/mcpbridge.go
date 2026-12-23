@@ -586,7 +586,7 @@ func redactWireValue(v any, secrets *SecretScrubber) any {
 	case map[string]any:
 		out := make(map[string]any, len(x))
 		for k, val := range x {
-			out[k] = redactWireValue(val, secrets)
+			out[secrets.Redact(k)] = redactWireValue(val, secrets)
 		}
 		return out
 	case []any:

@@ -386,6 +386,16 @@ func mergeArchiveRecord(base ArchiveRecord, enriched *ArchiveRecord) ArchiveReco
 	if merged.Note == "" {
 		merged.Note = base.Note
 	}
+	if len(merged.Bindings) == 0 && len(base.Bindings) > 0 {
+		merged.Bindings = append([]BindingSummary(nil), base.Bindings...)
+	}
+	if len(base.Extra) > 0 {
+		combined := deepCloneAnyMap(base.Extra)
+		for k, v := range merged.Extra {
+			combined[k] = v
+		}
+		merged.Extra = combined
+	}
 	return merged
 }
 

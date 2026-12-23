@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -189,13 +190,52 @@ func composeChildEnv(baseFn func([]string) []string, overrides map[string]string
 		if baseFn != nil {
 			env = baseFn(base)
 		} else {
-			env = append([]string(nil), base...)
+			// Preserve preset's default recursion-guard markers even when session Env overrides are present.
+			env = defaultNestedChildEnv(base)
 		}
 		if len(envCopy) == 0 {
 			return env
 		}
-		return applyEnvOverrides(env, envCopy)
+		// Apply session overrides, then re-enforce recursion-guard markers if BaseChildEnv was nil.
+		env = applyEnvOverrides(env, envCopy)
+		if baseFn == nil {
+			env = ensureRecursionGuardMarkers(base, env)
+		}
+		return env
 	}
+}
+
+func defaultNestedChildEnv(base []string) []string {
+	return ensureRecursionGuardMarkers(base, base)
+}
+
+func ensureRecursionGuardMarkers(source, target []string) []string {
+	depth := 0
+	for _, entry := range source {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(k, "DORO_NESTING_DEPTH") {
+			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+				depth = max(depth, n)
+			} else if strings.TrimSpace(v) != "" {
+				depth = max(depth, 1)
+			}
+		} else if strings.EqualFold(k, "DORO_NESTED") && strings.TrimSpace(v) != "" && v != "0" && !strings.EqualFold(v, "false") {
+			depth = max(depth, 1)
+		}
+	}
+	out := make([]string, 0, len(target)+2)
+	for _, entry := range target {
+		k, _, ok := strings.Cut(entry, "=")
+		if ok && (strings.EqualFold(k, "DORO_NESTED") || strings.EqualFold(k, "DORO_NESTING_DEPTH")) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	out = append(out, "DORO_NESTED=1", "DORO_NESTING_DEPTH="+strconv.Itoa(depth+1))
+	return out
 }
 
 func applyEnvOverrides(base []string, overrides map[string]string) []string {

@@ -65,12 +65,14 @@ type logicalSession struct {
 	twoBeatTurn        int
 	twoBeatPrevArchive *ArchiveRecord
 
-	busy         bool
-	busyDone     chan struct{}
-	submitCancel func()
-	closing      bool
-	opKind       sessionOpKind
-	opDone       chan struct{}
+	busy          bool
+	busyDone      chan struct{}
+	submitCancel  func()
+	closing       bool
+	pendingDelete bool // true if ArchiveStore.Delete failed during CloseSession; blocks resurrection until retried
+	needsPersist  bool // true if ArchiveStore.Save failed during archiving; retried on Manager.Close
+	opKind        sessionOpKind
+	opDone        chan struct{}
 }
 
 func (s *logicalSession) isInitializedLocked() bool {

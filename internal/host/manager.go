@@ -426,10 +426,8 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 			return
 		}
 
-		if continuingFromTwoBeat {
-			if effectivePrev == nil && s.twoBeatPrevArchive != nil {
-				effectivePrev = cloneArchiveRecord(s.twoBeatPrevArchive)
-			}
+		if continuingFromTwoBeat && s.twoBeatPrevArchive != nil {
+			effectivePrev = cloneArchiveRecord(s.twoBeatPrevArchive)
 		}
 
 		vm = s.vm
@@ -938,6 +936,9 @@ func (m *Manager) CloseSession(ctx context.Context, key SessionKey) error {
 	if err := key.Validate(); err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if !m.beginInFlight() {
 		return ErrHostClosed
 	}
@@ -1077,7 +1078,13 @@ func (m *Manager) CloseSession(ctx context.Context, key SessionKey) error {
 		m.withLock(func() {
 			m.releaseHotSlotLocked(tombstone)
 			tombstone.state = StateClosed
-			if m.sessions[key] == tombstone {
+			if delErr != nil {
+				// Keep tombstone in m.sessions until ArchiveStore.Delete succeeds so
+				// subsequent Submit/Acquire cannot resurrect the old session from disk.
+				tombstone.closing = true
+				tombstone.pendingDelete = true
+			} else if m.sessions[key] == tombstone {
+				tombstone.pendingDelete = false
 				delete(m.sessions, key)
 			}
 			tombstone.finishOpLocked()
@@ -1107,6 +1114,10 @@ func (m *Manager) UpdateEnvironment(key SessionKey, cwd *string, envSet map[stri
 		s, ok := m.sessions[key]
 		if !ok || !s.isInitializedLocked() || s.state == StateClosed || s.closing {
 			err = ErrSessionNotFound
+			return
+		}
+		if s.opKind != opNone {
+			err = ErrSessionBusy
 			return
 		}
 		if cwd != nil {
@@ -1402,8 +1413,12 @@ func (m *Manager) Close() error {
 	// 4. Wait for all in-flight operations to drain completely.
 	m.inFlightWG.Wait()
 
-	// 5. Final cleanup pass for any straggler or previously failed-close VMs.
-	var stragglers []*managedVM
+	// 5. Final cleanup pass for any straggler or previously failed-close VMs,
+	// plus best-effort persistence for any Archived session whose in-flight Save was canceled by Close.
+	var (
+		stragglers      []*managedVM
+		retryPersist    []PersistedSession
+	)
 	m.withLock(func() {
 		for _, s := range m.sessions {
 			if s.vm != nil {
@@ -1411,6 +1426,10 @@ func (m *Manager) Close() error {
 				s.vm = nil
 			}
 			m.releaseHotSlotLocked(s)
+			if m.store != nil && s.state == StateArchived && s.needsPersist && s.lastArchive != nil {
+				s.needsPersist = false
+				retryPersist = append(retryPersist, s.persistedLocked(*s.lastArchive))
+			}
 		}
 		for vm := range m.ephemeralVMs {
 			stragglers = append(stragglers, vm)
@@ -1421,6 +1440,16 @@ func (m *Manager) Close() error {
 			m.pendingCloseVMs = nil
 		}
 	})
+
+	if len(retryPersist) > 0 {
+		retryCtx, cancelRetry := context.WithTimeout(context.Background(), m.shutdownArchiveTimeout)
+		for _, snap := range retryPersist {
+			if _, err := m.store.Save(retryCtx, snap, nil); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		cancelRetry()
+	}
 
 	for _, vm := range stragglers {
 		if err := vm.closeOnce(); err != nil {
@@ -1492,6 +1521,12 @@ func (m *Manager) ensureHotSession(
 				}
 
 				if existing.state == StateClosed || existing.closing {
+					if existing.pendingDelete {
+						// Previous CloseSession failed ArchiveStore.Delete; refuse resurrection
+						// until CloseSession succeeds in purging the persisted archive.
+						retErr = ErrSessionClosed
+						return
+					}
 					delete(m.sessions, key)
 					// Loop cleanly to create a fresh session.
 					return
@@ -1586,10 +1621,10 @@ func (m *Manager) ensureHotSession(
 				if !vmDead {
 					if markBusy {
 						checkSession.beginBusyLocked()
+						now := m.now()
+						checkSession.lastActiveAt = now
+						checkSession.lastActiveSeq = m.nextSeqLocked()
 					}
-					now := m.now()
-					checkSession.lastActiveAt = now
-					checkSession.lastActiveSeq = m.nextSeqLocked()
 					s = checkSession
 					snap = checkSession.snapshotLocked()
 					confirmedHit = true
@@ -2023,6 +2058,7 @@ func (m *Manager) finishArchive(ctx context.Context, w archiveWork) (SessionSnap
 	m.withLock(func() {
 		if w.session.state == StateArchived {
 			w.session.lastArchive = cloneArchiveRecord(&persisted.Archive)
+			w.session.needsPersist = (saveErr != nil)
 		}
 		if w.releaseHotSlot {
 			m.releaseHotSlotLocked(w.session)

@@ -628,6 +628,12 @@ func TestManager_FullPoolLRUDemotionAndBusyPoolOverload(t *testing.T) {
 	if _, err := mgr.Acquire(context.Background(), k2, host.AcquireOptions{}); !errors.Is(err, host.ErrPoolBusy) {
 		t.Fatalf("expected ErrPoolBusy acquiring archived s2 while pool all busy, got %v", err)
 	}
+	if snap2After, ok := mgr.Get(k2); !ok || snap2After.State != host.StateArchived || snap2After.VMID != "" {
+		t.Fatalf("failed Acquire mutated archived s2: ok=%v snap=%+v", ok, snap2After)
+	}
+	if stMid := mgr.Stats(); stMid.HotVMs != 2 {
+		t.Fatalf("failed Acquire altered HotVMs = %d, want 2", stMid.HotVMs)
+	}
 	// s4 must not have left a ghost entry in registry.
 	if _, exists := mgr.Get(k4); exists {
 		t.Fatalf("failed s4 left ghost session in registry")
@@ -973,10 +979,11 @@ func TestManager_TwoBeatWakeArchiveStoreResetAndLifecycle(t *testing.T) {
 	}
 
 	mu.Lock()
-	if wokenCount < 2 || archivedCount < 2 {
-		t.Fatalf("expected observer callbacks woken>=2 archived>=2, got woken=%d archived=%d", wokenCount, archivedCount)
-	}
+	gotWoken, gotArchived := wokenCount, archivedCount
 	mu.Unlock()
+	if gotWoken < 2 || gotArchived < 2 {
+		t.Fatalf("expected observer callbacks woken>=2 archived>=2, got woken=%d archived=%d", gotWoken, gotArchived)
+	}
 }
 
 // Verify both #74 soft-interrupt preservation (timeout keeps VM Hot and preserves variables)
@@ -1634,6 +1641,16 @@ func TestManager_PanicSafetyLeavesNoDeadlockOrLeakedSlots(t *testing.T) {
 	if st := mgr.Stats(); st.HotVMs != 0 || st.ArchivedSessions != 1 {
 		t.Fatalf("hot slot or state corrupted after archive hook panic: %+v", st)
 	}
+
+	// Verify opDone is closed on the original key and the single hot slot (MaxHotVMs=1) is reusable.
+	checkCtx, cancelCheck := context.WithTimeout(context.Background(), time.Second)
+	defer cancelCheck()
+	if _, err := mgr.Archive(checkCtx, key, host.ArchiveReasonManual); err != nil {
+		t.Fatalf("idempotent Archive after panic failed/blocked: %v", err)
+	}
+	if _, err := mgr.Acquire(checkCtx, host.SessionKey{Name: "after-panic-slot"}, host.AcquireOptions{}); err != nil {
+		t.Fatalf("Acquire new key after archive panic failed (hot slot leaked): %v", err)
+	}
 }
 
 // Verifies PresetVMFactory materializes VMSpec.CWD and VMSpec.Env across creation, archive wake, and Reset (P1 #7).
@@ -1667,6 +1684,12 @@ func TestPresetVMFactory_MaterializesCWDAndEnvAcrossGenerations(t *testing.T) {
 	defer mgr.Close()
 
 	key := host.SessionKey{Name: "preset-env"}
+	readEnvJS := `const exec = require("exec"); const r = await exec.run(inputs.processEnvCmd.cmd, inputs.processEnvCmd.args); r.stdout`
+	envCmd := map[string]any{"cmd": "sh", "args": []any{"-c", "printf '%s|%s' \"$DORO_TEST_TAG\" \"$DORO_NESTED\""}}
+	if runtime.GOOS == "windows" {
+		envCmd = map[string]any{"cmd": "cmd", "args": []any{"/c", "echo %DORO_TEST_TAG%^|%DORO_NESTED%"}}
+	}
+
 	r1, err := mgr.Submit(context.Background(), key, mode.Request{
 		Code: `const fs = require("fs"); fs.read("marker.txt")`,
 	}, host.SubmitOptions{
@@ -1678,6 +1701,13 @@ func TestPresetVMFactory_MaterializesCWDAndEnvAcrossGenerations(t *testing.T) {
 	}
 	if !strings.Contains(fmt.Sprint(r1.Result.Value), "from-dir-A") {
 		t.Fatalf("gen 1 expected content from dirA, got %#v", r1.Result.Value)
+	}
+	rEnv1, err := mgr.Submit(context.Background(), key, mode.Request{
+		Code:   readEnvJS,
+		Inputs: map[string]any{"processEnvCmd": envCmd},
+	}, host.SubmitOptions{})
+	if err != nil || !strings.Contains(fmt.Sprint(rEnv1.Result.Value), "gen1|1") {
+		t.Fatalf("gen 1 env/nesting mismatch: res=%+v err=%v", rEnv1, err)
 	}
 
 	// Update logical CWD to dirB and Env to gen2, then Archive and wake.
@@ -1697,9 +1727,16 @@ func TestPresetVMFactory_MaterializesCWDAndEnvAcrossGenerations(t *testing.T) {
 	if !strings.Contains(fmt.Sprint(r2.Result.Value), "from-dir-B") {
 		t.Fatalf("gen 2 did not materialize updated CWD dirB: got %#v", r2.Result.Value)
 	}
+	rEnv2, err := mgr.Submit(context.Background(), key, mode.Request{
+		Code:   readEnvJS,
+		Inputs: map[string]any{"processEnvCmd": envCmd},
+	}, host.SubmitOptions{})
+	if err != nil || !strings.Contains(fmt.Sprint(rEnv2.Result.Value), "gen2|1") {
+		t.Fatalf("gen 2 env/nesting mismatch: res=%+v err=%v", rEnv2, err)
+	}
 
-	// Verify Reset also materializes updated CWD back to dirA.
-	if _, err := mgr.UpdateEnvironment(key, &dirA, nil, nil); err != nil {
+	// Verify Reset also materializes updated CWD back to dirA and Env to gen3.
+	if _, err := mgr.UpdateEnvironment(key, &dirA, map[string]string{"DORO_TEST_TAG": "gen3"}, nil); err != nil {
 		t.Fatalf("UpdateEnvironment dirA: %v", err)
 	}
 	if _, err := mgr.Reset(context.Background(), key); err != nil {
@@ -1714,6 +1751,13 @@ func TestPresetVMFactory_MaterializesCWDAndEnvAcrossGenerations(t *testing.T) {
 	if !strings.Contains(fmt.Sprint(r3.Result.Value), "from-dir-A") {
 		t.Fatalf("gen 3 after Reset did not materialize dirA: got %#v", r3.Result.Value)
 	}
+	rEnv3, err := mgr.Submit(context.Background(), key, mode.Request{
+		Code:   readEnvJS,
+		Inputs: map[string]any{"processEnvCmd": envCmd},
+	}, host.SubmitOptions{})
+	if err != nil || !strings.Contains(fmt.Sprint(rEnv3.Result.Value), "gen3|1") {
+		t.Fatalf("gen 3 env/nesting mismatch: res=%+v err=%v", rEnv3, err)
+	}
 }
 
 func writeTestFile(dir, name, content string) error {
@@ -1725,22 +1769,40 @@ func writeTestFile(dir, name, content string) error {
 // VMFactory (nil,nil) is rejected cleanly (P2 #21), and Extra deep-copy prevents aliasing (P2 #30).
 func TestManager_TwoBeatLRUContinuityNilFactoryAndExtraIsolation(t *testing.T) {
 	store := newMemoryArchiveStore()
+	var alphaSaves atomic.Int32
 	store.onSave = func(_ context.Context, snap host.PersistedSession, _ host.VM) (*host.ArchiveRecord, error) {
-		rec := snap.Archive
-		rec.Bindings = []host.BindingSummary{
-			{Name: "data", Restorable: true, Type: "Array"},
-			{Name: "watcher", Restorable: false, Type: "Function", DroppedReason: "closure"},
+		// Only attach bindings/Extra on alpha's FIRST archive (NOT on subsequent empty-VM LRU eviction)
+		// to prove Beat 2 preserves the original archive's bindings even after intermediate eviction.
+		if snap.Key.Name == "alpha" && alphaSaves.Add(1) == 1 {
+			rec := snap.Archive
+			rec.Bindings = []host.BindingSummary{
+				{Name: "data", Restorable: true, Type: "Array"},
+				{Name: "watcher", Restorable: false, Type: "Function", DroppedReason: "closure"},
+			}
+			rec.Extra = map[string]any{
+				"nested": map[string]any{"version": 1},
+			}
+			return &rec, nil
 		}
-		rec.Extra = map[string]any{
-			"nested": map[string]any{"version": 1},
-		}
-		return &rec, nil
+		// Partial record from store (Note only) must preserve observer Bindings/Extra when merged.
+		return &host.ArchiveRecord{Note: "store-saved"}, nil
 	}
 
 	mgr, err := host.NewManager(host.Config{
 		MaxHotVMs:         1,
 		MaxHistoryEntries: 2,
 		ArchiveStore:      store,
+		ArchiveObserver: host.ArchiveObserverFuncs{
+			BeforeArchive: func(_ context.Context, snap host.PersistedSession, _ host.VM) *host.ArchiveRecord {
+				if snap.Key.Name == "beta" {
+					return &host.ArchiveRecord{
+						Bindings: []host.BindingSummary{{Name: "obsVar", Restorable: true, Type: "Number"}},
+						Extra:    map[string]any{"fromObserver": true},
+					}
+				}
+				return nil
+			},
+		},
 	})
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
@@ -1770,6 +1832,11 @@ func TestManager_TwoBeatLRUContinuityNilFactoryAndExtraIsolation(t *testing.T) {
 		t.Fatalf("beat1 Notice missing restorable/dropped details: %q", beat1.Notice)
 	}
 
+	// Verify beta's archive merged BOTH observer Bindings/Extra AND store Note without clobbering.
+	if snapB, ok := mgr.Get(kB); !ok || snapB.LastArchive == nil || len(snapB.LastArchive.Bindings) != 1 || snapB.LastArchive.Extra["fromObserver"] != true || snapB.LastArchive.Note != "store-saved" {
+		t.Fatalf("observer+store ArchiveRecord merge clobbered fields: ok=%v snap=%+v", ok, snapB)
+	}
+
 	// Mutate nested Extra on beat1 snapshot -> must NOT mutate Manager internal state!
 	beat1.PreviousArchive.Extra["nested"].(map[string]any)["version"] = 999
 	snapA, _ := mgr.Get(kA)
@@ -1782,10 +1849,13 @@ func TestManager_TwoBeatLRUContinuityNilFactoryAndExtraIsolation(t *testing.T) {
 		t.Fatalf("beta evicts alpha before beat2: %v", err)
 	}
 
-	// Beat 2 on alpha MUST execute directly instead of looping on StatusSessionArchived!
+	// Beat 2 on alpha MUST execute directly AND preserve original PreviousArchive bindings (not empty-VM eviction)!
 	beat2, err := mgr.Submit(context.Background(), kA, mode.Request{Code: `42`}, host.SubmitOptions{WakePolicy: host.WakeTwoBeat})
 	if err != nil || !beat2.CodeExecuted || beat2.Result.Value != int64(42) {
 		t.Fatalf("beat2 looped or failed after intermediate eviction: res=%+v err=%v", beat2, err)
+	}
+	if beat2.PreviousArchive == nil || len(beat2.PreviousArchive.Bindings) != 2 || !strings.Contains(beat2.Notice, "watcher (closure)") {
+		t.Fatalf("beat2 lost original PreviousArchive context after intermediate eviction: %+v", beat2)
 	}
 
 	// Verify (nil, nil) from VMFactory returns an error cleanly and never panics in RunEphemeral or leaks slots.

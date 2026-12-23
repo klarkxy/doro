@@ -74,6 +74,7 @@ func TestCommonJS_TwoLevelDepsCacheReuseAndExports(t *testing.T) {
 				cache: typeof require.cache,
 				reload: typeof require.reload,
 				list: typeof require.list,
+				available: typeof require.available,
 			},
 		})
 	`, nil)
@@ -90,6 +91,12 @@ func TestCommonJS_TwoLevelDepsCacheReuseAndExports(t *testing.T) {
 	}
 	extra := m1["noExtraProps"].(map[string]any)
 	for k, v := range extra {
+		if k == "list" || k == "available" {
+			if v != "function" {
+				t.Errorf("require.%s should be function (#76/#87), got %v", k, v)
+			}
+			continue
+		}
 		if v != "undefined" {
 			t.Errorf("require.%s should be undefined in v0.1, got %v", k, v)
 		}

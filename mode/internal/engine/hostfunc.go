@@ -22,6 +22,10 @@ type HostFuncOptions struct {
 	// Name identifies this capability in diagnostic and error messages.
 	Name string
 
+	// Description optionally provides a concise one-line usage summary read directly
+	// by help(fn) and help(module).
+	Description string
+
 	// Sync opts into synchronous execution directly on the JS event loop goroutine.
 	// By default (Sync == false), host functions are async: they return a JS Promise,
 	// execute the Go handler in a goroutine, and settle the Promise back on the VM
@@ -53,6 +57,7 @@ type HostFuncOptions struct {
 // (maps, slices, primitives) can never construct or forge a HostFunc.
 type HostFunc struct {
 	name         string
+	description  string
 	sync         bool
 	minArgs      int
 	maxArgs      int
@@ -66,6 +71,7 @@ type HostFunc struct {
 func NewHostFunc(opts HostFuncOptions, handler HostFuncHandler) *HostFunc {
 	return &HostFunc{
 		name:         opts.Name,
+		description:  opts.Description,
 		sync:         opts.Sync,
 		minArgs:      opts.MinArgs,
 		maxArgs:      opts.MaxArgs,
@@ -95,6 +101,14 @@ func (h *HostFunc) Name() string {
 		return ""
 	}
 	return h.name
+}
+
+// Description returns the optional one-line usage description surfaced by help().
+func (h *HostFunc) Description() string {
+	if h == nil {
+		return ""
+	}
+	return h.description
 }
 
 // IsSync reports whether this host function explicitly opted into synchronous execution.
@@ -313,7 +327,7 @@ func (r *Runtime) materializeValue(vm *goja.Runtime, pv preparedValue, path stri
 
 func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string) goja.Value {
 	name := hf.displayName(path)
-	return vm.ToValue(func(call goja.FunctionCall) goja.Value {
+	fnVal := vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		args, valErr := extractJSArgs(r.objectProto, call.Arguments, r.inputLimits)
 		if valErr == nil {
 			valErr = hf.validateArityAndCustom(args)
@@ -396,6 +410,14 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string) goja
 
 		return vm.ToValue(promise)
 	})
+	if fnObj, ok := fnVal.(*goja.Object); ok {
+		r.recordHostDoc(fnObj, hostDoc{
+			Name:        name,
+			Description: hf.description,
+			Sync:        hf.sync,
+		})
+	}
+	return fnVal
 }
 
 func invokeHostHandler(ctx context.Context, hf *HostFunc, args []any) (res any, err error) {

@@ -206,6 +206,19 @@ type Options struct {
 	// invoke read-only queries (FloorTop, FloorDepth, Closed, ID) or InterruptTop/InterruptAll;
 	// calling Submit reentrantly on the occupied slot returns ErrBusy.
 	OnTurnEvent func(TurnEvent)
+
+	// UnavailableCapabilities optionally lists capabilities/modules that are intentionally
+	// not mounted in this window along with reasons shown by help() and require().
+	UnavailableCapabilities []UnavailableCapability
+
+	// MisuseHints optionally registers common-misuse hints surfaced by require() and
+	// runtime errors (in addition to built-in ESM and Node-core misuse hints).
+	MisuseHints []MisuseHint
+
+	// OnExit optionally receives exit(code?) notifications from JS turns.
+	// Invoked outside Session's internal lock after the turn releases its floor slot,
+	// so the callback may safely call Session.Close().
+	OnExit func(code int)
 }
 
 // Request describes one turn submitted to a Session.
@@ -243,6 +256,8 @@ type Result struct {
 	BackgroundLogsDropped   int        `json:"background_logs_dropped,omitempty"`
 	StatePartial            bool       `json:"state_partial,omitempty"`
 	SessionClosed           bool       `json:"session_closed,omitempty"`
+	ExitRequested           bool       `json:"exit_requested,omitempty"`
+	ExitCode                int        `json:"exit_code,omitempty"`
 	Error                   *Error     `json:"error,omitempty"`
 }
 
@@ -259,6 +274,7 @@ type Session struct {
 	reentrantActors map[string]struct{}
 	interruptGrace  time.Duration
 	onTurnEvent     func(TurnEvent)
+	onExit          func(code int)
 
 	// eventMu serializes OnTurnEvent callbacks. Lock ordering: s.mu must NEVER be held
 	// while acquiring eventMu or invoking onTurnEvent so callbacks can safely call
@@ -307,18 +323,21 @@ func New(opts Options) (*Session, error) {
 		reentrantActors: reentrant,
 		interruptGrace:  grace,
 		onTurnEvent:     opts.OnTurnEvent,
+		onExit:          opts.OnExit,
 		closedCh:        make(chan struct{}),
 		turnLogMap:      make(map[int64]*boundedLogBuffer),
 		bgLogs:          newBoundedLogBuffer(maxBgLogBytes),
 	}
 
 	rt, err := engine.NewRuntime(engine.RuntimeOptions{
-		Modules:          opts.Modules,
-		InputLimits:      opts.InputLimits,
-		ModuleLimits:     opts.ModuleLimits,
-		MaxResultBytes:   opts.MaxResultBytes,
-		MaxCallStackSize: opts.MaxCallStackSize,
-		InterruptGrace:   opts.InterruptGrace,
+		Modules:                 opts.Modules,
+		InputLimits:             opts.InputLimits,
+		ModuleLimits:            opts.ModuleLimits,
+		MaxResultBytes:          opts.MaxResultBytes,
+		MaxCallStackSize:        opts.MaxCallStackSize,
+		InterruptGrace:          opts.InterruptGrace,
+		UnavailableCapabilities: opts.UnavailableCapabilities,
+		MisuseHints:             opts.MisuseHints,
 		OnConsole: func(entry engine.ConsoleEntry) {
 			s.appendConsole(LogEntry{Level: entry.Level, Message: entry.Message}, entry.Scope, entry.Background)
 		},
@@ -642,9 +661,14 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 			BackgroundLogsTruncated: bgSnap.truncated,
 			BackgroundLogsDropped:   bgSnap.dropped,
 			SessionClosed:           s.Closed(),
+			ExitRequested:           execRes.ExitRequested,
+			ExitCode:                execRes.ExitCode,
 		}
 		emitEnd(res)
 		releaseSlot()
+		if res.ExitRequested && s.onExit != nil {
+			s.onExit(res.ExitCode)
+		}
 		return res, nil
 	}
 

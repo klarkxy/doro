@@ -36,7 +36,11 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 
 	prg, err := parser.ParseFile(nil, filename, wrapped, 0, parser.WithDisableSourceMaps)
 	if err != nil {
-		return nil, mapParseError(filename, userLineCount, err)
+		ev := mapParseError(filename, userLineCount, err)
+		if looksLikeESM(userCode) {
+			ev.Message = fmt.Sprintf(`%s (hint: ESM import/export syntax is not supported in this window; use CommonJS require("...") instead, or call help() to list available modules)`, ev.Message)
+		}
+		return nil, ev
 	}
 
 	// Guard against unbalanced braces escaping the async wrapper, e.g. "}); evil(); (async function(){".

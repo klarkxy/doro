@@ -23,9 +23,27 @@ type evalScope struct {
 	hostCtx context.Context
 	aborted atomic.Bool
 
+	exitRequested atomic.Bool
+	exitCode      atomic.Int64
+	onExitFunc    func(code int)
+
 	hostMu      sync.Mutex
 	nextHostID  uint64
 	hostCancels map[uint64]context.CancelFunc
+}
+
+func (s *evalScope) triggerExit(code int) {
+	if s == nil {
+		return
+	}
+	if !s.exitRequested.CompareAndSwap(false, true) {
+		return
+	}
+	s.exitCode.Store(int64(code))
+	s.aborted.Store(true)
+	if s.onExitFunc != nil {
+		s.onExitFunc(code)
+	}
 }
 
 func (s *evalScope) registerHostCancel(cancel context.CancelFunc) func() {
@@ -73,13 +91,15 @@ var ErrRuntimeClosed = errors.New("engine runtime is closed")
 
 // ExecResult represents the outcome of evaluating one turn of JS code.
 type ExecResult struct {
-	TurnSeq   int64
-	HasResult bool
-	Value     any
-	Preview   bool
-	Truncated bool
-	IsNull    bool
-	IsUndef   bool
+	TurnSeq       int64
+	HasResult     bool
+	Value         any
+	Preview       bool
+	Truncated     bool
+	IsNull        bool
+	IsUndef       bool
+	ExitRequested bool
+	ExitCode      int
 }
 
 // EvalOptions configures optional per-turn hooks for Runtime.EvalWithOptions.
@@ -135,26 +155,50 @@ type RuntimeOptions struct {
 
 	// OnUnhandledRejection receives unhandled Promise rejections remaining after a job completes.
 	OnUnhandledRejection func(evt PromiseRejectionEvent)
+
+	// UnavailableCapabilities optionally lists unmounted capabilities and their reasons
+	// for display in help() and require() error messages.
+	UnavailableCapabilities []UnavailableCapability
+
+	// MisuseHints optionally registers additional common-misuse hints surfaced by
+	// require() and runtime errors.
+	MisuseHints []MisuseHint
 }
 
 // Runtime hosts a single JS execution environment backed by a dedicated EventLoop.
 type Runtime struct {
-	loop        *EventLoop
-	defFn           goja.Value
-	varFn           goja.Value
-	noResSym        goja.Value
-	wrapAsyncIterFn goja.Callable
-	objectProto *goja.Object
-	mapProto    *goja.Object
-	setProto    *goja.Object
-	mapForEach     goja.Callable
-	setForEach     goja.Callable
-	dateToISO      goja.Callable
-	jsonParseFn    goja.Callable
-	promiseCtor    *goja.Object
-	promiseResolve goja.Callable
-	promiseThen    goja.Callable
-	modLoader      *moduleLoader
+	loop              *EventLoop
+	defFn             goja.Value
+	varFn             goja.Value
+	noResSym          goja.Value
+	wrapAsyncIterFn   goja.Callable
+	listSlotsFn       goja.Callable
+	restoreSlotFn     goja.Callable
+	recordResultFn    goja.Callable
+	recordErrorFn     goja.Callable
+	listHistoryFn     goja.Callable
+	objectCtor        *goja.Object
+	objectProto       *goja.Object
+	getOwnPropNamesFn goja.Callable
+	getOwnPropDescFn  goja.Callable
+	mapProto          *goja.Object
+	setProto          *goja.Object
+	mapForEach        goja.Callable
+	setForEach        goja.Callable
+	dateToISO         goja.Callable
+	jsonParseFn       goja.Callable
+	promiseCtor       *goja.Object
+	promiseResolve    goja.Callable
+	promiseThen       goja.Callable
+	modLoader         *moduleLoader
+
+	// Loop-goroutine-only metadata maps for help() and snapshot classification.
+	hostDocs map[*goja.Object]hostDoc
+	modDocs  map[*goja.Object]moduleDoc
+
+	unavailableCaps     map[string]string
+	unavailableCapsList []UnavailableCapability
+	misuseHints         []MisuseHint
 
 	turnSeq   atomic.Int64
 	turnLines sync.Map // filename -> userLineCount (int)
@@ -182,8 +226,36 @@ type Runtime struct {
 
 const slotBootstrapJS = `(function() {
   const slots = Object.create(null);
+  const defineProp = Object.defineProperty;
+  const getOwnDesc = Object.getOwnPropertyDescriptor;
+  const hasOwn = Object.prototype.hasOwnProperty;
+
+  let underscoreVal = undefined;
+  let underscoreUserOwned = false;
+  const historyVars = [];
+
+  function underscoreGet() {
+    return underscoreVal;
+  }
+  function underscoreSet(v) {
+    underscoreUserOwned = true;
+    underscoreVal = v;
+  }
+  defineProp(globalThis, "_", {
+    configurable: true,
+    enumerable: true,
+    get: underscoreGet,
+    set: underscoreSet
+  });
+  defineProp(globalThis, "_error", {
+    configurable: true,
+    enumerable: true,
+    writable: true,
+    value: undefined
+  });
+
   function install(name, slot) {
-    Object.defineProperty(globalThis, name, {
+    defineProp(globalThis, name, {
       configurable: true,
       enumerable: true,
       get: function() { return slot.value; },
@@ -196,6 +268,9 @@ const slotBootstrapJS = `(function() {
     });
   }
   function def(name, value, isConst) {
+    if (name === "_") {
+      underscoreUserOwned = true;
+    }
     let slot = slots[name];
     if (!slot) {
       slot = { value: value, isConst: !!isConst };
@@ -204,20 +279,23 @@ const slotBootstrapJS = `(function() {
     } else {
       slot.value = value;
       slot.isConst = !!isConst;
-      if (!Object.prototype.hasOwnProperty.call(globalThis, name)) {
+      if (!hasOwn.call(globalThis, name)) {
         install(name, slot);
       }
     }
   }
   function ensureVar(name) {
+    if (name === "_") {
+      underscoreUserOwned = true;
+    }
     if (slots[name]) {
       slots[name].isConst = false;
-      if (!Object.prototype.hasOwnProperty.call(globalThis, name)) {
+      if (!hasOwn.call(globalThis, name)) {
         install(name, slots[name]);
       }
       return;
     }
-    if (Object.prototype.hasOwnProperty.call(globalThis, name)) {
+    if (hasOwn.call(globalThis, name)) {
       const existing = globalThis[name];
       const slot = { value: existing, isConst: false };
       slots[name] = slot;
@@ -227,6 +305,55 @@ const slotBootstrapJS = `(function() {
     const slot = { value: undefined, isConst: false };
     slots[name] = slot;
     install(name, slot);
+  }
+  function listSlots() {
+    const out = [];
+    for (const k in slots) {
+      out.push({ name: k, isConst: slots[k].isConst, value: slots[k].value });
+    }
+    return out;
+  }
+  function restoreSlot(name, value, isConst) {
+    def(name, value, !!isConst);
+  }
+  function recordResult(seq, val) {
+    if (seq > 0) {
+      const key = "_" + seq;
+      defineProp(globalThis, key, {
+        configurable: true,
+        enumerable: true,
+        writable: true,
+        value: val
+      });
+      historyVars.push(key);
+      if (historyVars.length > 64) {
+        historyVars.shift();
+      }
+    }
+    if (!underscoreUserOwned) {
+      const desc = getOwnDesc(globalThis, "_");
+      if (desc && desc.get === underscoreGet) {
+        underscoreVal = val;
+      } else {
+        underscoreUserOwned = true;
+      }
+    }
+  }
+  function recordError(errVal) {
+    const desc = getOwnDesc(globalThis, "_error");
+    if (!desc || desc.configurable || desc.writable) {
+      try {
+        defineProp(globalThis, "_error", {
+          configurable: true,
+          enumerable: true,
+          writable: true,
+          value: errVal
+        });
+      } catch (_) {}
+    }
+  }
+  function listHistory() {
+    return historyVars.slice();
   }
   function wrapAsyncIter(src, guard) {
     if (src == null) return src;
@@ -250,7 +377,17 @@ const slotBootstrapJS = `(function() {
       }
     };
   }
-  return { def: def, ensureVar: ensureVar, noResult: Symbol("doro.no_result"), wrapAsyncIter: wrapAsyncIter };
+  return {
+    def: def,
+    ensureVar: ensureVar,
+    noResult: Symbol("doro.no_result"),
+    wrapAsyncIter: wrapAsyncIter,
+    listSlots: listSlots,
+    restoreSlot: restoreSlot,
+    recordResult: recordResult,
+    recordError: recordError,
+    listHistory: listHistory
+  };
 })()`
 
 // NewRuntime creates and initializes a new JS Runtime and its single-goroutine EventLoop.
@@ -260,6 +397,32 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 	if grace <= 0 {
 		grace = DefaultInterruptGrace
 	}
+	var unavailMap map[string]string
+	var unavailList []UnavailableCapability
+	if len(opts.UnavailableCapabilities) > 0 {
+		unavailMap = make(map[string]string, len(opts.UnavailableCapabilities))
+		unavailList = make([]UnavailableCapability, 0, len(opts.UnavailableCapabilities))
+		for _, uc := range opts.UnavailableCapabilities {
+			name := strings.TrimSpace(uc.Name)
+			if name == "" {
+				continue
+			}
+			reason := strings.TrimSpace(uc.Reason)
+			if reason == "" {
+				reason = "not mounted in this window"
+			}
+			if _, exists := unavailMap[name]; !exists {
+				unavailList = append(unavailList, UnavailableCapability{Name: name, Reason: reason})
+			}
+			unavailMap[name] = reason
+		}
+	}
+	var hints []MisuseHint
+	if len(opts.MisuseHints) > 0 {
+		hints = make([]MisuseHint, len(opts.MisuseHints))
+		copy(hints, opts.MisuseHints)
+	}
+
 	r := &Runtime{
 		onConsole:            opts.OnConsole,
 		onTimerError:         opts.OnTimerError,
@@ -271,6 +434,11 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		baseCtx:              baseCtx,
 		baseCancel:           baseCancel,
 		scopes:               make(map[int64]*evalScope),
+		hostDocs:             make(map[*goja.Object]hostDoc),
+		modDocs:              make(map[*goja.Object]moduleDoc),
+		unavailableCaps:      unavailMap,
+		unavailableCapsList:  unavailList,
+		misuseHints:          hints,
 	}
 
 	r.loop = NewEventLoop(EventLoopConfig{
@@ -323,9 +491,21 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		})
 
 		if objCtor := vm.Get("Object"); objCtor != nil && !goja.IsUndefined(objCtor) && !goja.IsNull(objCtor) {
-			if pVal, ok := safeGetProp(objCtor.ToObject(vm), "prototype"); ok && pVal != nil {
+			ctorObj := objCtor.ToObject(vm)
+			r.objectCtor = ctorObj
+			if pVal, ok := safeGetProp(ctorObj, "prototype"); ok && pVal != nil {
 				if pObj, ok := pVal.(*goja.Object); ok {
 					r.objectProto = pObj
+				}
+			}
+			if namesVal, ok := safeGetProp(ctorObj, "getOwnPropertyNames"); ok {
+				if fn, ok := goja.AssertFunction(namesVal); ok {
+					r.getOwnPropNamesFn = fn
+				}
+			}
+			if descVal, ok := safeGetProp(ctorObj, "getOwnPropertyDescriptor"); ok {
+				if fn, ok := goja.AssertFunction(descVal); ok {
+					r.getOwnPropDescFn = fn
 				}
 			}
 		}
@@ -407,6 +587,32 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 				r.wrapAsyncIterFn = wFn
 			}
 		}
+		if fnVal := obj.Get("listSlots"); fnVal != nil {
+			if fn, ok := goja.AssertFunction(fnVal); ok {
+				r.listSlotsFn = fn
+			}
+		}
+		if fnVal := obj.Get("restoreSlot"); fnVal != nil {
+			if fn, ok := goja.AssertFunction(fnVal); ok {
+				r.restoreSlotFn = fn
+			}
+		}
+		if fnVal := obj.Get("recordResult"); fnVal != nil {
+			if fn, ok := goja.AssertFunction(fnVal); ok {
+				r.recordResultFn = fn
+			}
+		}
+		if fnVal := obj.Get("recordError"); fnVal != nil {
+			if fn, ok := goja.AssertFunction(fnVal); ok {
+				r.recordErrorFn = fn
+			}
+		}
+		if fnVal := obj.Get("listHistory"); fnVal != nil {
+			if fn, ok := goja.AssertFunction(fnVal); ok {
+				r.listHistoryFn = fn
+			}
+		}
+		r.installBuiltins(vm)
 		initErr <- nil
 	})
 	if !ok {
@@ -496,7 +702,9 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 
 	compiled, err := CompileTurn(filename, code)
 	if err != nil {
-		return ExecResult{TurnSeq: seq}, attachSeq(err)
+		err = attachSeq(err)
+		r.recordSyntheticError(err)
+		return ExecResult{TurnSeq: seq}, err
 	}
 	r.turnLines.Store(filename, compiled.LineCount)
 
@@ -561,6 +769,22 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		interrupted atomic.Bool
 		started     atomic.Bool
 	)
+	scope.onExitFunc = func(code int) {
+		intMu.Lock()
+		if completed {
+			intMu.Unlock()
+			return
+		}
+		completed = true
+		intMu.Unlock()
+		sendOutcome(outcome{
+			res: ExecResult{
+				TurnSeq:       seq,
+				ExitRequested: true,
+				ExitCode:      code,
+			},
+		})
+	}
 	beginInterrupt := func(cause error) uint64 {
 		intMu.Lock()
 		if completed {
@@ -660,7 +884,14 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		started.Store(true)
 		retVal, err := fn(goja.Undefined(), jsInputs, r.defFn, r.varFn, r.noResSym, awaitGuard)
 		if err != nil {
+			if scope.exitRequested.Load() {
+				return
+			}
+			r.recordGojaErrorOnLoop(vm, err)
 			sendOutcome(outcome{res: ExecResult{TurnSeq: seq}, err: attachSeq(r.mapRuntimeError(filename, err))})
+			return
+		}
+		if scope.exitRequested.Load() {
 			return
 		}
 
@@ -678,6 +909,10 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			}
 			completed = true
 			intMu.Unlock()
+			// Record live untruncated JS value in _ and _<seq> only after committing completion.
+			if v != nil && (r.noResSym == nil || !v.SameAs(r.noResSym)) {
+				r.recordTurnResultOnLoop(vm, seq, v)
+			}
 			sendOutcome(outcome{res: res})
 		}
 
@@ -708,6 +943,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			if scope.aborted.Load() {
 				return goja.Undefined()
 			}
+			reason := call.Argument(0)
 			r.flushUnhandledRejections()
 			intMu.Lock()
 			if intTok != 0 || scope.aborted.Load() {
@@ -716,7 +952,8 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			}
 			completed = true
 			intMu.Unlock()
-			sendOutcome(outcome{res: ExecResult{TurnSeq: seq}, err: attachSeq(r.mapRejectedReason(filename, call.Argument(0)))})
+			r.recordTurnErrorOnLoop(vm, reason)
+			sendOutcome(outcome{res: ExecResult{TurnSeq: seq}, err: attachSeq(r.mapRejectedReason(filename, reason))})
 			return goja.Undefined()
 		})
 
@@ -807,7 +1044,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		if tok != 0 {
 			responsive = r.loop.EndInterrupt(tok, r.interruptGrace)
 		}
-		return ExecResult{TurnSeq: seq}, &EvalError{
+		ev := &EvalError{
 			Kind:     ErrKindInterrupted,
 			TurnSeq:  seq,
 			Message:  ctx.Err().Error(),
@@ -816,6 +1053,10 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			Stuck:    !responsive,
 			Cause:    ctx.Err(),
 		}
+		if responsive && !r.closed.Load() {
+			r.recordSyntheticError(ev)
+		}
+		return ExecResult{TurnSeq: seq}, ev
 
 	case <-r.baseCtx.Done():
 		close(stopWatch)
@@ -920,6 +1161,55 @@ func (r *Runtime) clearInterruptSync(maxWait time.Duration) bool {
 	return false
 }
 
+func (r *Runtime) recordTurnResultOnLoop(vm *goja.Runtime, seq int64, v goja.Value) {
+	if r.recordResultFn == nil {
+		return
+	}
+	_, _ = safeCallCallable(r.recordResultFn, goja.Undefined(), vm.ToValue(seq), v)
+}
+
+func (r *Runtime) recordTurnErrorOnLoop(vm *goja.Runtime, errVal goja.Value) {
+	if r.recordErrorFn == nil {
+		return
+	}
+	_, _ = safeCallCallable(r.recordErrorFn, goja.Undefined(), errVal)
+}
+
+func (r *Runtime) recordGojaErrorOnLoop(vm *goja.Runtime, err error) {
+	if err == nil {
+		return
+	}
+	var intErr *goja.InterruptedError
+	if errors.As(err, &intErr) {
+		return
+	}
+	var ex *goja.Exception
+	if errors.As(err, &ex) {
+		r.recordTurnErrorOnLoop(vm, ex.Value())
+		return
+	}
+	r.recordTurnErrorOnLoop(vm, vm.NewGoError(err))
+}
+
+func (r *Runtime) recordSyntheticError(err error) {
+	if err == nil || r.closed.Load() || r.loop.IsClosing() {
+		return
+	}
+	done := make(chan struct{})
+	ok := r.loop.RunOnLoop(func(vm *goja.Runtime) {
+		defer close(done)
+		r.recordTurnErrorOnLoop(vm, vm.NewGoError(err))
+	})
+	if !ok {
+		return
+	}
+	select {
+	case <-done:
+	case <-r.loop.doneCh:
+	case <-r.baseCtx.Done():
+	}
+}
+
 func (r *Runtime) mapRuntimeError(defaultFile string, err error) *EvalError {
 	var intErr *goja.InterruptedError
 	if errors.As(err, &intErr) {
@@ -964,15 +1254,19 @@ func (r *Runtime) mapRuntimeError(defaultFile string, err error) *EvalError {
 
 	var ex *goja.Exception
 	if errors.As(err, &ex) {
-		return r.exceptionToEvalError(defaultFile, ex)
+		ev := r.exceptionToEvalError(defaultFile, ex)
+		r.enrichRuntimeError(ev)
+		return ev
 	}
 
-	return &EvalError{
+	ev := &EvalError{
 		Kind:     ErrKindRuntime,
 		Message:  err.Error(),
 		Filename: defaultFile,
 		Cause:    err,
 	}
+	r.enrichRuntimeError(ev)
+	return ev
 }
 
 func (r *Runtime) exceptionToEvalError(defaultFile string, ex *goja.Exception) *EvalError {
@@ -1031,6 +1325,7 @@ func (r *Runtime) mapRejectedReason(defaultFile string, reason goja.Value) *Eval
 			}
 		}
 	}
+	r.enrichRuntimeError(ev)
 	return ev
 }
 

@@ -68,6 +68,7 @@ type timerEntry struct {
 	immediate  bool
 	delay      time.Duration
 	fn         goja.Callable
+	goFn       func(*goja.Runtime)
 	args       []goja.Value
 	timer      *time.Timer
 	canceled   bool
@@ -114,11 +115,13 @@ type EventLoop struct {
 	activeInterrupts map[uint64]int64 // tok -> target scope (0 = global/unscoped)
 
 	// activeScope holds the ID of the currently active foreground turn (0 when idle).
-	// inTimer, execScope, and asyncStack are accessed exclusively on the single loop goroutine.
-	activeScope atomic.Int64
-	inTimer     bool
-	execScope   int64
-	asyncStack  []asyncScopeFrame
+	// inTimer, execScope, asyncStack, and selfInterruptedScope are accessed exclusively
+	// on the single loop goroutine.
+	activeScope          atomic.Int64
+	inTimer              bool
+	execScope            int64
+	asyncStack           []asyncScopeFrame
+	selfInterruptedScope int64
 
 	wakeupCh  chan struct{}
 	closingCh chan struct{}
@@ -269,6 +272,15 @@ func (l *EventLoop) pushAsyncScope(scope int64) {
 	})
 }
 
+// SelfInterrupt requests an immediate VM interrupt on the event loop goroutine
+// scoped to the currently executing scope (e.g. builtin exit()). The interrupt
+// flag is guaranteed to be cleared as soon as scope exits if not already consumed.
+// Must be called on the event loop goroutine.
+func (l *EventLoop) SelfInterrupt(scope int64, v any) {
+	l.selfInterruptedScope = scope
+	l.vm.Interrupt(v)
+}
+
 func (l *EventLoop) popAsyncScope() {
 	n := len(l.asyncStack)
 	if n == 0 {
@@ -281,6 +293,12 @@ func (l *EventLoop) popAsyncScope() {
 	l.runningScope = top.prevRunning
 	if l.runningScope != top.scope {
 		l.releaseScopeInterruptsLocked(top.scope)
+		if l.selfInterruptedScope == top.scope {
+			l.selfInterruptedScope = 0
+			if len(l.activeInterrupts) == 0 && !l.closing && !l.closed {
+				l.vm.ClearInterrupt()
+			}
+		}
 	}
 	l.mu.Unlock()
 }
@@ -325,6 +343,12 @@ func (l *EventLoop) restoreScopeOnExit(stackBase int, prevExec, prevRunning, sco
 	}
 	if l.runningScope != scope {
 		l.releaseScopeInterruptsLocked(scope)
+	}
+	if l.selfInterruptedScope != 0 && (prevRunning == 0 || l.selfInterruptedScope == scope) {
+		l.selfInterruptedScope = 0
+		if len(l.activeInterrupts) == 0 && !l.closing && !l.closed {
+			l.vm.ClearInterrupt()
+		}
 	}
 	l.mu.Unlock()
 }
@@ -721,6 +745,37 @@ func (l *EventLoop) fireTimer(id int64, entry *timerEntry) {
 	l.signal()
 }
 
+// ScheduleCallback schedules a one-shot Go callback on the event loop after delay,
+// owned by ownerScope so CancelScopeTimers(ownerScope) and Terminate() cancel it cleanly
+// without leaking timers. Returns false if the loop is closing or ownerScope is canceled.
+func (l *EventLoop) ScheduleCallback(ownerScope int64, delay time.Duration, fn func(*goja.Runtime)) bool {
+	if fn == nil {
+		return false
+	}
+	if delay < 0 {
+		delay = 0
+	}
+	l.mu.Lock()
+	l.nextTimerID++
+	id := l.nextTimerID
+	if l.closing || l.closed || l.isScopeCanceledLocked(ownerScope) {
+		l.mu.Unlock()
+		return false
+	}
+	entry := &timerEntry{
+		id:         id,
+		ownerScope: ownerScope,
+		delay:      delay,
+		goFn:       fn,
+	}
+	l.timers[id] = entry
+	entry.timer = time.AfterFunc(delay, func() {
+		l.fireTimer(id, entry)
+	})
+	l.mu.Unlock()
+	return true
+}
+
 func (l *EventLoop) execTimer(id int64, entry *timerEntry) {
 	l.mu.Lock()
 	if l.closing || l.closed || entry.canceled || l.isScopeCanceledLocked(entry.ownerScope) {
@@ -748,6 +803,10 @@ func (l *EventLoop) execTimer(id int64, entry *timerEntry) {
 			l.inTimer = prevInTimer
 			l.restoreScopeOnExit(stackBase, prevExecScope, prevRunningScope, entry.ownerScope)
 		}()
+		if entry.goFn != nil {
+			entry.goFn(l.vm)
+			return
+		}
 		_, err = entry.fn(goja.Undefined(), entry.args...)
 	}()
 

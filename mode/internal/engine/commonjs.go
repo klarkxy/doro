@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/dop251/goja"
@@ -56,7 +57,7 @@ func newModuleLoader(rt *Runtime, reg modules.Registry, limits modules.Limits) *
 }
 
 func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja.Value {
-	return vm.ToValue(func(call goja.FunctionCall) goja.Value {
+	reqVal := vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		if len(call.Arguments) == 0 || !goja.IsString(call.Argument(0)) {
 			panic(vm.NewTypeError("require() expects a non-empty module name string"))
 		}
@@ -67,6 +68,84 @@ func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja
 		}
 		return m.requireFrom(vm, parent, spec)
 	})
+
+	if reqObj, ok := reqVal.(*goja.Object); ok {
+		m.rt.recordHostDoc(reqObj, hostDoc{
+			Name:        "require(name)",
+			Description: "Load a registered native or virtual CommonJS module; see require.available() and require.list()",
+			Sync:        true,
+			Builtin:     true,
+		})
+		listFn := vm.ToValue(func(goja.FunctionCall) goja.Value {
+			loaded := m.listLoaded()
+			elems := make([]any, len(loaded))
+			for i, id := range loaded {
+				elems[i] = id
+			}
+			return vm.NewArray(elems...)
+		})
+		if listObj, ok := listFn.(*goja.Object); ok {
+			m.rt.recordHostDoc(listObj, hostDoc{
+				Name:        "require.list()",
+				Description: "Return sorted IDs of modules currently loaded in this window",
+				Sync:        true,
+				Builtin:     true,
+			})
+		}
+		availFn := vm.ToValue(func(goja.FunctionCall) goja.Value {
+			avail := m.listAvailableInfos()
+			elems := make([]any, len(avail))
+			for i, info := range avail {
+				elems[i] = info.Name
+			}
+			return vm.NewArray(elems...)
+		})
+		if availObj, ok := availFn.(*goja.Object); ok {
+			m.rt.recordHostDoc(availObj, hostDoc{
+				Name:        "require.available()",
+				Description: "Return sorted names of modules available to require() in this window",
+				Sync:        true,
+				Builtin:     true,
+			})
+		}
+		_ = reqObj.DefineDataProperty("list", listFn, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
+		_ = reqObj.DefineDataProperty("available", availFn, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
+	}
+	return reqVal
+}
+
+func (m *moduleLoader) listLoaded() []string {
+	ids := make([]string, 0, len(m.cache))
+	for id, entry := range m.cache {
+		if entry != nil && entry.loaded {
+			ids = append(ids, strings.TrimPrefix(id, "native:"))
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+func (m *moduleLoader) listAvailableInfos() []modules.ModuleInfo {
+	if m.reg == nil {
+		return nil
+	}
+	if al, ok := m.reg.(modules.AvailableLister); ok {
+		return al.ListAvailable()
+	}
+	native := m.reg.ListNative()
+	out := make([]modules.ModuleInfo, 0, len(native))
+	for _, name := range native {
+		desc := ""
+		if nm, ok := m.reg.LookupNative(name); ok && nm != nil {
+			desc = nm.Description
+		}
+		out = append(out, modules.ModuleInfo{
+			Name:        name,
+			Kind:        "native",
+			Description: desc,
+		})
+	}
+	return out
 }
 
 func (m *moduleLoader) requireFrom(vm *goja.Runtime, parent *cjsModule, spec string) goja.Value {
@@ -153,6 +232,11 @@ func (m *moduleLoader) wrapResolveError(vm *goja.Runtime, spec string, err error
 		chainSuffix = fmt.Sprintf(" (required from %s)", strings.Join(m.loading, " -> "))
 	}
 	if errors.Is(err, modules.ErrModuleNotFound) {
+		hint := m.rt.requireHint(spec)
+		if hint != "" {
+			return vm.NewGoError(fmt.Errorf("%w: %w: module %q is not registered by host%s (%s)",
+				ErrCapabilityNotFound, err, spec, chainSuffix, hint))
+		}
 		return vm.NewGoError(fmt.Errorf("%w: %w: module %q is not registered by host%s",
 			ErrCapabilityNotFound, err, spec, chainSuffix))
 	}
@@ -164,6 +248,10 @@ func (m *moduleLoader) loadNative(vm *goja.Runtime, resolved *modules.ResolvedMo
 	if err != nil {
 		panic(vm.NewGoError(fmt.Errorf("failed to bind registered module %q: %w", resolved.Native.Name, err)))
 	}
+	m.rt.recordModuleDoc(expObj, moduleDoc{
+		Name:        resolved.Native.Name,
+		Description: resolved.Native.Description,
+	})
 
 	modObj := vm.NewObject()
 	_ = modObj.Set("id", resolved.ID)

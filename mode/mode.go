@@ -50,7 +50,7 @@ var (
 	ErrSubpathNotExported  = modules.ErrSubpathNotExported
 )
 
-// Default session physical safety valves and output limits.
+// Default session physical safety valves, snapshot bounds, and output limits.
 // Execution deadlines are owned by callers/frontends rather than Session.
 const (
 	DefaultInterruptGrace        = session.DefaultInterruptGrace
@@ -59,6 +59,8 @@ const (
 	DefaultMaxLogBytes           = session.DefaultMaxLogBytes
 	DefaultMaxBackgroundLogBytes = session.DefaultMaxBackgroundLogBytes
 	DefaultMaxFloorDepth         = session.DefaultMaxFloorDepth
+	DefaultMaxVarSnapshotBytes   = session.DefaultMaxVarSnapshotBytes
+	DefaultMaxTotalSnapshotBytes = session.DefaultMaxTotalSnapshotBytes
 )
 
 // Default CommonJS module loading limits per session.
@@ -68,19 +70,23 @@ const (
 	DefaultMaxTotalBytes  = modules.DefaultMaxTotalBytes
 )
 
-// Host-facing session, floor stack, and diagnostic types (zero goja exposure).
+// Host-facing session, floor stack, introspection, snapshot, and diagnostic types (zero goja exposure).
 type (
-	StackFrame     = session.StackFrame
-	Error          = session.Error
-	LogEntry       = session.LogEntry
-	BorrowOptions  = session.BorrowOptions
-	FloorFrameInfo = session.FloorFrameInfo
-	TurnEventKind  = session.TurnEventKind
-	TurnEvent      = session.TurnEvent
-	Options        = session.Options
-	Request        = session.Request
-	Result         = session.Result
-	Session        = session.Session
+	StackFrame            = session.StackFrame
+	Error                 = session.Error
+	LogEntry              = session.LogEntry
+	BorrowOptions         = session.BorrowOptions
+	FloorFrameInfo        = session.FloorFrameInfo
+	TurnEventKind         = session.TurnEventKind
+	TurnEvent             = session.TurnEvent
+	UnavailableCapability = session.UnavailableCapability
+	MisuseHint            = session.MisuseHint
+	SnapshotOptions       = session.SnapshotOptions
+	BindingSnapshot       = session.BindingSnapshot
+	Options               = session.Options
+	Request               = session.Request
+	Result                = session.Result
+	Session               = session.Session
 )
 
 // Turn lifecycle event kinds emitted by Options.OnTurnEvent.
@@ -93,8 +99,11 @@ const (
 type (
 	SourceLoader     = modules.SourceLoader
 	SourceLoaderFunc = modules.SourceLoaderFunc
+	PackageLister    = modules.PackageLister
 	NativeModule     = modules.NativeModule
+	ModuleInfo       = modules.ModuleInfo
 	ModuleRegistry   = modules.Registry
+	AvailableLister  = modules.AvailableLister
 	StaticRegistry   = modules.StaticRegistry
 	ModuleLimits     = modules.Limits
 )

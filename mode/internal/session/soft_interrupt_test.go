@@ -142,10 +142,10 @@ func TestSession_SoftInterruptThreeScenarios(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
-		var start time.Time
+		startCh := make(chan time.Time, 1)
 		go func() {
 			<-started
-			start = time.Now()
+			startCh <- time.Now()
 			cancel()
 		}()
 
@@ -153,7 +153,7 @@ func TestSession_SoftInterruptThreeScenarios(t *testing.T) {
 			Code: `require("stuck").hang()`,
 		})
 		waitCh(t, started, "stuck.hang entry")
-		elapsed := time.Since(start)
+		elapsed := time.Since(<-startCh)
 
 		if !errors.Is(err, session.ErrCanceled) || !res.SessionClosed || !sess.Closed() {
 			t.Fatalf("stuck host call should destroy session: res=%+v err=%v closed=%v", res, err, sess.Closed())
@@ -298,7 +298,7 @@ func TestSession_SoftInterruptCancelsTurnTimersAndIsolatesPromises(t *testing.T)
 		Code: `
 			try {
 				throw {};
-			} catch ({ a = (require("slow").ready("t4"), await new Promise(r => { globalThis.zombieCatchRes = r; })) }) {
+			} catch ({ a = await new Promise(r => { globalThis.zombieCatchRes = r; require("slow").ready("t4"); }) }) {
 				zombieCatchAwait = true;
 			}
 		`,
@@ -319,8 +319,7 @@ func TestSession_SoftInterruptCancelsTurnTimersAndIsolatesPromises(t *testing.T)
 				[Symbol.asyncIterator]() {
 					return {
 						next() {
-							require("slow").ready("t5");
-							return new Promise(r => { globalThis.zombieForRes = r; });
+							return new Promise(r => { globalThis.zombieForRes = r; require("slow").ready("t5"); });
 						}
 					};
 				}

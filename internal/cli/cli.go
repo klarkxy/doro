@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/mcpserver"
 	"github.com/klarkxy/doro/internal/preset"
@@ -210,7 +211,11 @@ func (a *App) Run(args []string) int {
 
 	switch args[0] {
 	case "version", "-v", "--version":
-		fmt.Fprintf(a.stdout(), "doro %s (%s, %s/%s)\n", a.version(), runtime.Version(), runtime.GOOS, runtime.GOARCH)
+		if debuglog.BuildTag != "" {
+			fmt.Fprintf(a.stdout(), "doro %s (%s, %s/%s, %s)\n", a.version(), runtime.Version(), runtime.GOOS, runtime.GOARCH, debuglog.BuildTag)
+		} else {
+			fmt.Fprintf(a.stdout(), "doro %s (%s, %s/%s)\n", a.version(), runtime.Version(), runtime.GOOS, runtime.GOARCH)
+		}
 		return 0
 
 	case "help", "-h", "--help":
@@ -482,19 +487,23 @@ func (a *App) runAgent(args []string) int {
 		interruptCh = fwd
 	}
 
+	debugRec := a.openDebugRecorder(m, common, effectiveWD)
+	defer debugRec.Close()
+
 	return a.defaultRunAgent(ctx, agentRunOptions{
-		Mode:         m,
-		Prompt:       promptVal,
-		JSON:         common.JSONOutput,
-		Confirm:      confirmFlag,
-		HistoryPath:  strings.TrimSpace(historyPath),
-		SystemExtra:  systemExtra,
-		MaxSteps:     maxSteps,
-		MaxToolCalls: maxToolCalls,
-		ModelConfig:  modelCfg,
-		Effective:    eff,
-		ModeOptions:  modeOpts,
-		InterruptCh:  interruptCh,
+		Mode:          m,
+		Prompt:        promptVal,
+		JSON:          common.JSONOutput,
+		Confirm:       confirmFlag,
+		HistoryPath:   strings.TrimSpace(historyPath),
+		SystemExtra:   systemExtra,
+		MaxSteps:      maxSteps,
+		MaxToolCalls:  maxToolCalls,
+		ModelConfig:   modelCfg,
+		Effective:     eff,
+		ModeOptions:   modeOpts,
+		InterruptCh:   interruptCh,
+		DebugRecorder: debugRec,
 	})
 }
 
@@ -576,7 +585,10 @@ func (a *App) runScript(args []string) int {
 		})
 	}
 
-	return a.defaultRunScript(ctx, scriptPath, *inputsRaw, common.JSONOutput, modeOpts)
+	debugRec := a.openDebugRecorder(ModeRun, common, eff.WorkDir)
+	defer debugRec.Close()
+
+	return a.defaultRunScript(ctx, scriptPath, *inputsRaw, common.JSONOutput, modeOpts, debugRec)
 }
 
 func (a *App) runREPL(args []string) int {
@@ -680,7 +692,10 @@ func (a *App) runREPL(args []string) int {
 		})
 	}
 
-	return a.defaultRunREPL(ctx, interruptCh, common.JSONOutput, modeOpts)
+	debugRec := a.openDebugRecorder(ModeREPL, common, eff.WorkDir)
+	defer debugRec.Close()
+
+	return a.defaultRunREPL(ctx, interruptCh, common.JSONOutput, modeOpts, debugRec)
 }
 
 func (a *App) runMCP(args []string) int {
@@ -745,6 +760,9 @@ func (a *App) runMCP(args []string) int {
 		modulesReg = buildRes.Registry
 	}
 
+	debugRec := a.openDebugRecorder(ModeMCP, common, common.WorkDir)
+	defer debugRec.Close()
+
 	srv, err := mcpserver.New(mcpserver.Config{
 		Version:        a.version(),
 		TrustMode:      common.TrustMode,
@@ -754,6 +772,7 @@ func (a *App) runMCP(args []string) int {
 		Timeout:        common.Timeout,
 		MaxResultBytes: common.MaxResultBytes,
 		MaxLogBytes:    common.MaxLogBytes,
+		DebugRecorder:  debugRec,
 	})
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
@@ -806,6 +825,60 @@ func (a *App) buildModules(ctx context.Context, common CommonFlags) (*preset.Bui
 	}
 
 	return res, nil
+}
+
+func (a *App) openDebugRecorder(m Mode, common CommonFlags, workDir string) *debuglog.Recorder {
+	if !debuglog.Enabled {
+		return nil
+	}
+	wd := strings.TrimSpace(workDir)
+	if wd == "" {
+		wd = strings.TrimSpace(common.WorkDir)
+	}
+	if wd == "" {
+		wd = a.workDir()
+	}
+	return debuglog.OpenFromEnv(a.getenv, debuglog.Meta{
+		Mode:    string(m),
+		Version: a.version(),
+		WorkDir: wd,
+		Presets: common.Presets,
+	}, a.stderr())
+}
+
+func executionFromModeResult(code string, inputs map[string]any, duration time.Duration, res mode.Result, runErr error, interrupted bool) debuglog.Execution {
+	ev := debuglog.Execution{
+		SessionID:               res.SessionID,
+		SessionClosed:           res.SessionClosed,
+		Interrupted:             interrupted,
+		Code:                    code,
+		Inputs:                  inputs,
+		Duration:                duration,
+		Status:                  string(res.Status),
+		IsError:                 runErr != nil,
+		HasResult:               res.HasResult,
+		Result:                  res.Value,
+		IsNull:                  res.IsNull,
+		IsUndefined:             res.IsUndefined,
+		Preview:                 res.Preview,
+		Truncated:               res.Truncated,
+		LogsCount:               len(res.Logs),
+		LogsTruncated:           res.LogsTruncated,
+		LogsDropped:             res.LogsDropped,
+		BackgroundLogsCount:     len(res.BackgroundLogs),
+		BackgroundLogsTruncated: res.BackgroundLogsTruncated,
+		BackgroundLogsDropped:   res.BackgroundLogsDropped,
+	}
+	if res.Error != nil {
+		ev.ErrorStatus = string(res.Error.Status)
+		ev.ErrorMessage = res.Error.Message
+		ev.ErrorFilename = res.Error.Filename
+		ev.ErrorLine = res.Error.Line
+		ev.ErrorColumn = res.Error.Column
+	} else if runErr != nil {
+		ev.ErrorMessage = runErr.Error()
+	}
+	return ev
 }
 
 func buildModeOptions(common CommonFlags, reg *mode.StaticRegistry) mode.Options {

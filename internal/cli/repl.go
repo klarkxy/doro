@@ -9,8 +9,10 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 	"unicode"
 
+	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -49,7 +51,7 @@ func drainInterrupts(ch <-chan struct{}) {
 	}
 }
 
-func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, jsonOut bool, modeOpts mode.Options) int {
+func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, jsonOut bool, modeOpts mode.Options, debugRec *debuglog.Recorder) int {
 	sess, err := mode.New(modeOpts)
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "repl: create session: %v\n", err)
@@ -102,6 +104,11 @@ func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, j
 		turnCtx, turnCancel := context.WithCancel(ctx)
 		defer turnCancel()
 
+		var start time.Time
+		if debuglog.Enabled && debugRec != nil {
+			start = time.Now()
+		}
+
 		resCh := make(chan replSubmitOutcome, 1)
 		go func() {
 			res, runErr := sess.Submit(turnCtx, mode.Request{Code: code})
@@ -123,6 +130,10 @@ func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, j
 			terminatedSig = true
 			turnCancel()
 			out = <-resCh
+		}
+
+		if debuglog.Enabled && debugRec != nil {
+			debugRec.Record(executionFromModeResult(code, nil, time.Since(start), out.res, out.err, interrupted))
 		}
 
 		if terminatedSig {

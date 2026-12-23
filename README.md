@@ -11,7 +11,7 @@
 
 项目包含两部分：运行时 doro mode（`github.com/klarkxy/doro/mode`）给宿主嵌入；`doro` 命令是建在它之上的最小 Agent，只给模型一个执行代码的工具，同时提供 MCP 和 ACP 入口。见[命令行设计](CLI.md)。
 
-> **独立开发中，先做 [v0.1 最小形态](https://github.com/klarkxy/doro/milestone/1)。** 进程内、可信输入下的同步窗口：多轮 JS、inputs、宿主函数、宿主登记的 CommonJS 和一个 MCP `run_code` 入口（`doro mcp`）。隔离、审批、异步观察和 npm 等 v0.1 稳定后再规划。Agent 部分另有里程碑，从行模式开始。下例展示目标用法。
+> **独立开发中。** 运行时 `doro mode` 的 [v0.1 最小形态](https://github.com/klarkxy/doro/milestone/1)（进程内同步窗口、多轮 JS、`inputs`、宿主函数、宿主登记 CommonJS、`doro mcp`）与 `doro` 行模式 Agent（`doro`、`-p/--json`、`run`、`repl`、`--preset coding`、`--mcp-server`）均已实现。**第一阶段（v0.1）默认 YOLO 运行**，细粒度审批、进程隔离、异步观察与 npm 留待后续版本补齐；`doro` v0.1.0 目标还将纳入任意 Harness 接入增强、`doro acp` 与特色 TUI。下例展示目标用法。
 
 ## 在同一个窗口里分析两次
 
@@ -52,8 +52,22 @@ go test -count=1 ./... && (cd mode && go test -count=1 ./...)
 CGO_ENABLED=0 go build -o doro .
 ./doro smoke
 
-# 启动最小 MCP run_code 服务（stdio，须显式开启信任模式）
-./doro mcp --trust-mode --modules-dir ./modules
+# 启动交互式 Agent（行模式，第一阶段默认 YOLO；需配置模型 API）
+./doro --preset coding
+
+# 一次性任务并以 NDJSON 输出事件流
+./doro -p "检查当前仓库测试状态" --preset coding --json
+
+# 不经模型直接运行脚本或进入交互式 REPL
+./doro run script.js
+./doro repl
+
+# 启动 MCP run_code 服务（stdio，不读取模型配置；--modules-dir 须指向已存在目录）
+./doro mcp --preset coding
+./doro mcp --modules-dir ./modules
+
+# 需要每次执行前人工确认时可开启 --confirm；如需显式关闭 YOLO 可传 --trust-mode=false
+./doro --preset coding --confirm
 ~~~
 
 ## 查阅

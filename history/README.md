@@ -69,6 +69,26 @@
 
 **Dorothy 改为接入方。** Dorothy 通过 ACP 或原生嵌入接入 doro。它现有的 `doro` 命令让出名字，改为 `dorothy`。`doro code` 先只做按会话运行的编程形态；长期驻留项目的部分仍是 Dorothy 的项目形态，doro 不依赖 Life Loop。
 
+## 后续讨论原文 · 2026-12-23
+
+- [2026-12-23　窗口优先与 TUI](2026-12-23-doro-window-and-tui.md)　艾薇娜 × Claude Opus 5.5。code mode 不再是 Agent 的附属品，人和 Agent 共用同一个 JS 窗口（讨论中提及的临时梳理文档 `doro-window-exploration.md` 未入库，核心结论见下文补录与 [#72](https://github.com/klarkxy/doro/issues/72)）。
+
+## 会后补录 · 2026-12-23
+
+以下决定来自上面这场讨论，任务总单见 [#72](https://github.com/klarkxy/doro/issues/72)。上文"会后补录 · 2026-12-22 深夜"中的中断语义、"所有模式默认零模块"、显式开启信任模式与原版本顺序/第三版全屏 TUI，以本节及 v0.1 默认 YOLO 调整为准。
+
+**窗口优先。** 灵感来自 Python 的 `>>>`。窗口（Session）才是产品，人、模型、普通程序都是它的用户。doro 运行时有三个前端：MCP、TUI、ACP，本批改动进入 doro v0.1.0。直接运行 `doro` 就打开窗口，没有配置模型时是纯 REPL。
+
+**窗口不管输入端是谁。** 窗口只提供执行、打断、销毁；超时、确认、渲染是前端的策略。打断只有一种语义：先软中断，变量保留，停不下来才销毁窗口。
+
+**所有输入保持合法 JS。** 语法糖只借已有约定（`$`、`_`、`help`、`cd`、`glob`、极简 `process`），底层都是 JS 函数。`$` 不经过 shell，跨平台行为一致，差异只在 Go 宿主函数里处理。
+
+**IPython 式 TUI。** 留在终端里滚动，没有固定的输入框和状态栏。提示符 `user ›` / `doro ›`，输出前面什么都不加。只有注释的输入就是给 doro 的指令，即 `doro.ask()` 的语法糖。设置也用 JS：`session.*` 管窗口和界面，`doro.*` 管 Agent。
+
+**参与者平等。** `user`、`doro` 和以后的子 Agent 实现同一接口，唯一的原语是 `ask`，窗口的锁改为发言权栈。上了屏幕的就是公共记录，Agent 的推理私有，AI 看到的和人看到的一致。
+
+**secrets。** API key 不经过窗口。完整设计是只进不出的 `secrets` 与不透明句柄，env 中像 secret 的变量同样以句柄出现；v0.1 只处理 doro 自己的 key。会话中的敏感内容过滤交给个人网关。
+
 ## 后续讨论原文 · 2026-12-23（会话与 VM 解耦及限制重划）
 
 - [2026-12-23　会话与 VM 解耦及限制重划](2026-12-23-session-vm-limits.md)　艾薇娜 × Gemini 4 Neon。自顶向下拆分五层模型与 `Session ≠ VM`，用 Host 热 VM 池与两拍归档唤醒解决多 Agent/Swarm 并发爆限与跨天续接，重划窗内安全阀、多工作区与敏感路径保护，以及 subagent 客户端边界。结论见下文“会后补录 · 2026-12-23（会话与 VM 解耦及限制重划）”。

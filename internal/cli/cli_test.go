@@ -84,7 +84,7 @@ func TestSubcommandsUsageAndNoACPExposed(t *testing.T) {
 		t.Fatalf("--help exit = %d, stderr = %q", code, stderr.String())
 	}
 	usage := stdout.String()
-	for _, want := range []string{"doro --trust-mode", "doro -p", "doro run", "doro repl", "doro mcp", "doro smoke", "doro version"} {
+	for _, want := range []string{"doro [flags]", "doro -p", "doro run", "doro repl", "doro mcp", "doro smoke", "doro version"} {
 		if !strings.Contains(usage, want) {
 			t.Errorf("usage missing %q:\n%s", want, usage)
 		}
@@ -106,10 +106,10 @@ func TestSubcommandsUsageAndNoACPExposed(t *testing.T) {
 func TestTrustModeEnforcementAcrossModes(t *testing.T) {
 	envWithKey := mapEnv(map[string]string{"DORO_API_KEY": "sk-test-secret-do-not-leak"})
 
-	// 1. Interactive doro without --trust-mode is refused even when API key exists.
+	// 1. Interactive doro with explicit --trust-mode=false is refused even when API key exists.
 	app, stdout, stderr := newTestApp("", envWithKey)
-	if code := app.Run(nil); code == 0 {
-		t.Fatalf("doro without --trust-mode must fail")
+	if code := app.Run([]string{"--trust-mode=false"}); code == 0 {
+		t.Fatalf("doro --trust-mode=false must fail")
 	}
 	if !strings.Contains(stderr.String(), "--trust-mode") {
 		t.Fatalf("expected --trust-mode explanation, got: %q", stderr.String())
@@ -118,19 +118,32 @@ func TestTrustModeEnforcementAcrossModes(t *testing.T) {
 		t.Fatalf("secret leaked in refusal output")
 	}
 
-	// 2. doro -p without --trust-mode is refused.
+	// 2. doro -p with explicit --trust-mode=false is refused; default YOLO proceeds to handler.
 	app, _, stderr = newTestApp("", envWithKey)
-	if code := app.Run([]string{"-p", "hello"}); code == 0 {
-		t.Fatalf("doro -p without --trust-mode must fail")
+	if code := app.Run([]string{"-p", "hello", "--trust-mode=false"}); code == 0 {
+		t.Fatalf("doro -p --trust-mode=false must fail")
 	}
 	if !strings.Contains(stderr.String(), "--trust-mode") {
 		t.Fatalf("expected --trust-mode explanation for -p, got: %q", stderr.String())
 	}
 
-	// 3. doro mcp without --trust-mode is refused strictly on stderr with zero bytes on stdout.
+	var defaultYOLOInv AgentInvocation
+	app, _, stderr = newTestApp("", envWithKey)
+	app.AgentHandler = func(ctx context.Context, inv AgentInvocation) int {
+		defaultYOLOInv = inv
+		return 0
+	}
+	if code := app.Run([]string{"-p", "hello"}); code != 0 {
+		t.Fatalf("doro -p default YOLO failed: code=%d stderr=%q", code, stderr.String())
+	}
+	if !defaultYOLOInv.EffectiveConfig.TrustMode {
+		t.Fatalf("expected TrustMode=true by default (YOLO), got false")
+	}
+
+	// 3. doro mcp with explicit --trust-mode=false is refused strictly on stderr with zero bytes on stdout.
 	app, stdout, stderr = newTestApp("", envWithKey)
-	if code := app.Run([]string{"mcp"}); code == 0 {
-		t.Fatalf("doro mcp without --trust-mode must fail")
+	if code := app.Run([]string{"mcp", "--trust-mode=false"}); code == 0 {
+		t.Fatalf("doro mcp --trust-mode=false must fail")
 	}
 	if stdout.Len() != 0 {
 		t.Fatalf("doro mcp refusal must not write to stdout, got %q", stdout.String())
@@ -139,7 +152,7 @@ func TestTrustModeEnforcementAcrossModes(t *testing.T) {
 		t.Fatalf("expected --trust-mode explanation for mcp, got: %q", stderr.String())
 	}
 
-	// 4. doro run and doro repl work WITHOUT --trust-mode (human-authored input).
+	// 4. doro run and doro repl work even with --trust-mode=false when no trusted preset is enabled.
 	tmpDir := t.TempDir()
 	scriptPath := filepath.Join(tmpDir, "ok.js")
 	if err := os.WriteFile(scriptPath, []byte("20 + 22"), 0o600); err != nil {
@@ -147,26 +160,26 @@ func TestTrustModeEnforcementAcrossModes(t *testing.T) {
 	}
 
 	app, stdout, stderr = newTestApp("", emptyEnv)
-	if code := app.Run([]string{"run", scriptPath}); code != 0 {
-		t.Fatalf("doro run without --trust-mode failed: code=%d stderr=%q", code, stderr.String())
+	if code := app.Run([]string{"run", "--trust-mode=false", scriptPath}); code != 0 {
+		t.Fatalf("doro run --trust-mode=false failed: code=%d stderr=%q", code, stderr.String())
 	}
 	if strings.TrimSpace(stdout.String()) != "42" {
 		t.Fatalf("doro run stdout = %q, want 42", stdout.String())
 	}
 
 	app, stdout, stderr = newTestApp("const x = 10\nx + 5\n.exit\n", emptyEnv)
-	if code := app.Run([]string{"repl"}); code != 0 {
-		t.Fatalf("doro repl without --trust-mode failed: code=%d stderr=%q", code, stderr.String())
+	if code := app.Run([]string{"repl", "--trust-mode=false"}); code != 0 {
+		t.Fatalf("doro repl --trust-mode=false failed: code=%d stderr=%q", code, stderr.String())
 	}
 	if strings.TrimSpace(stdout.String()) != "15" {
 		t.Fatalf("doro repl stdout = %q, want 15", stdout.String())
 	}
 
-	// 5. doro run / repl with a preset that RequiresTrustMode() MUST require --trust-mode.
+	// 5. doro run with a trusted preset refuses --trust-mode=false, and succeeds by default (YOLO).
 	app, _, stderr = newTestApp("", emptyEnv)
 	registerDemoPresets(t, app.Presets)
-	if code := app.Run([]string{"run", "--preset", "shell", scriptPath}); code == 0 {
-		t.Fatalf("doro run --preset shell without --trust-mode must fail")
+	if code := app.Run([]string{"run", "--preset", "shell", "--trust-mode=false", scriptPath}); code == 0 {
+		t.Fatalf("doro run --preset shell --trust-mode=false must fail")
 	}
 	if !strings.Contains(stderr.String(), "--trust-mode") {
 		t.Fatalf("expected --trust-mode explanation for trusted preset, got: %q", stderr.String())
@@ -174,8 +187,8 @@ func TestTrustModeEnforcementAcrossModes(t *testing.T) {
 
 	app, stdout, stderr = newTestApp("", emptyEnv)
 	registerDemoPresets(t, app.Presets)
-	if code := app.Run([]string{"run", "--preset", "shell", "--trust-mode", scriptPath}); code != 0 {
-		t.Fatalf("doro run --preset shell --trust-mode failed: code=%d stderr=%q", code, stderr.String())
+	if code := app.Run([]string{"run", "--preset", "shell", scriptPath}); code != 0 {
+		t.Fatalf("doro run --preset shell (default YOLO) failed: code=%d stderr=%q", code, stderr.String())
 	}
 	if strings.TrimSpace(stdout.String()) != "42" {
 		t.Fatalf("stdout = %q, want 42", stdout.String())
@@ -532,25 +545,25 @@ func TestCLICodingPresetAndMCPServerFlags(t *testing.T) {
 		t.Fatalf("write read.js: %v", err)
 	}
 
-	// 1. --preset coding without --trust-mode is refused even in `doro run`.
+	// 1. --preset coding with explicit --trust-mode=false is refused even in `doro run`.
 	app, _, stderr := newTestApp("", emptyEnv)
-	if code := app.Run([]string{"run", "--preset", "coding", "--workdir", wsDir, scriptPath}); code == 0 {
-		t.Fatalf("doro run --preset coding without --trust-mode must fail")
+	if code := app.Run([]string{"run", "--preset", "coding", "--trust-mode=false", "--workdir", wsDir, scriptPath}); code == 0 {
+		t.Fatalf("doro run --preset coding --trust-mode=false must fail")
 	}
 	if !strings.Contains(stderr.String(), "--trust-mode") {
 		t.Fatalf("expected --trust-mode refusal, got: %q", stderr.String())
 	}
 
-	// 2. --preset coding WITH --trust-mode succeeds end-to-end.
+	// 2. --preset coding succeeds end-to-end by default (YOLO in v0.1).
 	app, stdout, stderr := newTestApp("", emptyEnv)
-	if code := app.Run([]string{"run", "--preset", "coding", "--trust-mode", "--workdir", wsDir, scriptPath}); code != 0 {
-		t.Fatalf("doro run --preset coding --trust-mode failed: code=%d stderr=%q", code, stderr.String())
+	if code := app.Run([]string{"run", "--preset", "coding", "--workdir", wsDir, scriptPath}); code != 0 {
+		t.Fatalf("doro run --preset coding failed: code=%d stderr=%q", code, stderr.String())
 	}
 	if strings.TrimSpace(stdout.String()) != `"hello coding preset"` {
 		t.Fatalf("unexpected stdout: %q", stdout.String())
 	}
 
-	// 3. Downstream --mcp-server requires --trust-mode, redacts query in --show-config, and runs end-to-end.
+	// 3. Downstream --mcp-server refuses --trust-mode=false, redacts query in --show-config, and runs end-to-end by default.
 	srv := mcp.NewServer(&mcp.Implementation{Name: "cli-test-mcp", Version: "1.0.0"}, nil)
 	type pingOut struct {
 		OK bool `json:"ok"`
@@ -566,19 +579,19 @@ func TestCLICodingPresetAndMCPServerFlags(t *testing.T) {
 		t.Fatalf("write call_mcp.js: %v", err)
 	}
 
-	// Without --trust-mode: refused with exit code 2!
+	// With --trust-mode=false: refused with exit code 2!
 	app, _, stderr = newTestApp("", emptyEnv)
-	if code := app.Run([]string{"run", "--mcp-server", "mock=" + ts.URL, mcpScript}); code != 2 {
-		t.Fatalf("doro run --mcp-server without --trust-mode exit = %d, want 2", code)
+	if code := app.Run([]string{"run", "--mcp-server", "mock=" + ts.URL, "--trust-mode=false", mcpScript}); code != 2 {
+		t.Fatalf("doro run --mcp-server --trust-mode=false exit = %d, want 2", code)
 	}
 	if !strings.Contains(stderr.String(), "--trust-mode") {
 		t.Fatalf("expected --trust-mode refusal for --mcp-server, got: %q", stderr.String())
 	}
 
-	// With --trust-mode: executes downstream MCP tool and closes cleanly!
+	// By default (YOLO): executes downstream MCP tool and closes cleanly!
 	app, stdout, stderr = newTestApp("", emptyEnv)
-	if code := app.Run([]string{"run", "--mcp-server", "mock=" + ts.URL, "--trust-mode", mcpScript}); code != 0 {
-		t.Fatalf("doro run --mcp-server --trust-mode failed: code=%d stderr=%q", code, stderr.String())
+	if code := app.Run([]string{"run", "--mcp-server", "mock=" + ts.URL, mcpScript}); code != 0 {
+		t.Fatalf("doro run --mcp-server failed: code=%d stderr=%q", code, stderr.String())
 	}
 	if strings.TrimSpace(stdout.String()) != "true" {
 		t.Fatalf("unexpected mcp stdout: %q", stdout.String())

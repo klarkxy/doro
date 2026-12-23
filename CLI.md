@@ -2,18 +2,18 @@
 
 [首页](README.md) · [API 参考草案](API.md) · [讨论记录](history/README.md) · [命令行总单](https://github.com/klarkxy/doro/issues/46)
 
-本文描述 `doro` 命令的目标形态，尚无可运行版本。项目分两部分：运行时 doro mode 给宿主嵌入；`doro` 命令是建在运行时之上的最小 Agent，同时提供 MCP 和 ACP 入口，以后的 `doro code` 等形态也挂在它下面。命令本身也是一个宿主，与 Dorothy 等嵌入方地位相同。
+本文描述 `doro` 命令的设计与当前实现状态。项目分两部分：运行时 doro mode 给宿主嵌入；`doro` 命令是建在运行时之上的最小 Agent，同时提供 MCP 和 ACP 入口，以后的 `doro code` 等形态也挂在它下面。命令本身也是一个宿主，与 Dorothy 等嵌入方地位相同。
 
 ## 命令
 
-| 命令 | 用途 | 计划 |
+| 命令 | 用途 | 状态 / 计划 |
 | --- | --- | --- |
-| `doro` | 交互式 Agent，行模式。需要模型配置 | 第一版 |
-| `doro -p "..."` | 一次性任务。`--json` 逐行输出事件 | 第一版 |
-| `doro run task.js` | 在临时窗口执行脚本，不调用模型 | 第一版 |
-| `doro repl` | 人逐段提交代码到一个常驻窗口 | 第一版 |
-| `doro mcp` | MCP stdio 服务，暴露 `run_code` | 运行时 v0.1.0（[#43](https://github.com/klarkxy/doro/issues/43)），完整配置见 [#24](https://github.com/klarkxy/doro/issues/24) |
-| `doro acp` | ACP 服务端 | 第二版 |
+| `doro` | 交互式 Agent（行模式已实现，特色 TUI 纳入 v0.1）。需要模型配置 | v0.1（行模式已实现，TUI 待实现） |
+| `doro -p "..."` | 一次性任务。`--json` 逐行输出事件 | v0.1（已实现） |
+| `doro run task.js` | 在临时窗口执行脚本，不调用模型 | v0.1（已实现） |
+| `doro repl` | 人逐段提交代码到一个常驻窗口 | v0.1（已实现） |
+| `doro mcp` | MCP stdio 服务，暴露 `run_code`，可挂载预设与下游 `--mcp-server` | v0.1（已实现，通用 Harness 插件/配置增强待补齐） |
+| `doro acp` | ACP 服务端（v0.1 默认 YOLO，复用同一事件流） | v0.1（待实现，[#54](https://github.com/klarkxy/doro/issues/54)） |
 | `doro code` | 按会话运行的编程形态 | 待排期（[#57](https://github.com/klarkxy/doro/issues/57)） |
 
 `run` 和 `repl` 不经模型就能验证跨轮绑定、末尾表达式和报错形态。内部 Worker 入口不列入用户命令。
@@ -29,14 +29,14 @@ Agent 只向模型提供一个执行代码的工具。读写文件、执行命�
 1. **独立 module。** 仓库根目录 `github.com/klarkxy/doro` 是 CLI。运行时在 `mode/` 下单独一个 module（`github.com/klarkxy/doro/mode`），模型 SDK、MCP、ACP 和 TUI 依赖都不进它的 `go.mod`。CLI 打 `vX.Y.Z` 标签，运行时打 `mode/vX.Y.Z`，版本各自独立。
 2. **`mcp` 不碰模型。** 不读取模型配置，没有模型配置也能启动。stdout 只写协议，诊断写 stderr。
 3. **默认零模块。** 所有模式都一样，文件和命令能力只经显式预设开启，如 `--preset coding`。MCP 的调用方是另一个 Agent，它能拿到什么必须由启动配置写明。
-4. **信任模式按命令声明。** 审批（[#17](https://github.com/klarkxy/doro/issues/17)）到来前，交互式 Agent、`-p` 和 `mcp` 运行模型写的代码，须显式开启信任模式。模型代码和读入的文件内容都可能带注入，进程内运行没有隔离。`run` 和 `repl` 的输入来自人，默认放行。
+4. **第一阶段默认 YOLO，权限后续补齐。** 在审批（[#17](https://github.com/klarkxy/doro/issues/17)）与进程隔离（[#5](https://github.com/klarkxy/doro/issues/5)、[#7](https://github.com/klarkxy/doro/issues/7)）到来前，v0.1 默认启用信任模式（`--trust-mode` 默认 `true`，即 YOLO），降低开箱接入任意 Harness、ACP 与 TUI 的摩擦。Agent 模式下仍保留 `--confirm` 用于按次 `y/n` 确认，以及 `--trust-mode=false` 用于显式拒绝非信任执行；`coding` 预设的工作区边界与防递归守卫持续生效。
 5. **防止递归。** 开启命令预设后，模型可能调用 `doro` 拉起自身。检测到嵌套时默认拒绝启动 Agent，显式允许才放行。
 
 ## 事件流
 
 行模式、`--json`、ACP 和 TUI 消费同一份事件流：模型文本增量、代码提交、执行结果、`background_logs`、权限请求与答复、用量和本轮结束。循环和审批逻辑不放进任何界面，因此几个入口的结果、权限和副作用一致。
 
-事件从第一版起按 ACP 的会话更新、工具调用、权限请求和取消的形状定义。第二版加 ACP 时只是多一个消费者。
+事件从第一版起按 ACP 的会话更新、工具调用、权限请求和取消的形状定义。接入 ACP 时只是多一个消费者。
 
 ## 中断
 
@@ -51,13 +51,12 @@ Agent 只向模型提供一个执行代码的工具。读写文件、执行命�
 
 | 阶段 | 内容 | 前置 |
 | --- | --- | --- |
-| [第一版 · 行模式](https://github.com/klarkxy/doro/milestone/7) | 单工具循环、行模式交互、`-p`/`--json`、`run`、`repl`、coding 预设、默认配置对照 | 运行时 v0.1.0 |
-| [第二版 · ACP](https://github.com/klarkxy/doro/milestone/8) | `doro acp` | 审批（v0.3.0） |
-| [第三版 · TUI](https://github.com/klarkxy/doro/milestone/9) | 全屏 TUI，行模式保留为回退。中文输入法与 CJK 宽度纳入验收 | 事件模型经 ACP 验证 |
-| 待排期 | `doro code` | 第一版稳定 |
+| **`doro` v0.1.0（默认 YOLO）** | 行模式交互、`-p`/`--json`、`run`、`repl`、`coding` 预设、任意 Harness 可接入的 MCP/插件增强、`doro acp` 与特色 TUI（保留行模式为回退，中文输入法与 CJK 宽度纳入验收） | 运行时 `mode/v0.1.0` |
+| 后续版本（权限与运行时增强） | 细粒度运行时审批（[#17](https://github.com/klarkxy/doro/issues/17)）映射至 ACP/TUI、进程隔离、异步交互窗口、npm 包加载 | 运行时 `mode/v0.2+` / `v0.3+` |
+| 待排期 | `doro code` | `doro` v0.1.0 稳定 |
 | 以后 | GUI | 优先由 ACP 客户端代替 |
 
-ACP 排在 TUI 之前：它的价值依赖权限请求，必须等审批；它没有渲染和输入法问题，又有现成客户端帮助验证事件模型。两者可以对调，代价是 TUI 更早面对事件模型返工。具体版本号发布时按版本规则确定，不走 npm 分发。
+第一阶段先以默认 YOLO 交付完整可用的 MCP/插件、ACP 与特色 TUI 体验，具体版本号发布时按版本规则确定，不走 npm 分发；权限审批与隔离在后续版本渐进补齐，不重写事件模型。
 
 ## 与 Dorothy 的关系
 

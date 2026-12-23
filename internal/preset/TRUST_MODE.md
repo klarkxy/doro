@@ -1,28 +1,31 @@
-# Trust Mode (`--trust-mode`) & `coding` Preset
+# Trust Mode (`--trust-mode` / YOLO Default) & `coding` Preset
 
-## Why `--trust-mode` exists
+## Phase 1 (v0.1) Default: YOLO
 
-Before interactive approval (#17) and process/sandbox isolation (#5, #7) are implemented, `doro` executes JavaScript **in-process** with the host process's OS identity.
+Before interactive fine-grained approval (#17) and process/sandbox isolation (#5, #7) are implemented, `doro` executes JavaScript **in-process** with the host process's OS identity.
 
-Even when you trust the model provider, **both model-generated JavaScript and untrusted file/tool outputs read by scripts can contain prompt injection**. A script running with `--preset coding` or `--mcp-server` can modify workspace files, run local CLI tools, or invoke downstream MCP tools without per-call confirmation.
+In Phase 1 (`v0.1`), the `doro` CLI defaults to **YOLO mode** (`--trust-mode=true` by default) so interactive Agent, `-p`, `doro mcp`, `doro acp` (planned, #54), `--preset coding`, and `--mcp-server` work out of the box without blocking on permission ceremonies. Fine-grained permissions and approvals will be added incrementally in later releases.
 
-Passing `--trust-mode` explicitly acknowledges that you are running in a trusted environment without isolation or per-call approval.
+- Even when you trust the model provider, **both model-generated JavaScript and untrusted file/tool outputs read by scripts can contain prompt injection**.
+- Pass `--confirm` in Agent modes if you want an inline `y/n` prompt before each `run_code` invocation.
+- Pass `--trust-mode=false` to explicitly refuse modes or capabilities that run untrusted code in-process.
+- Go package callers (`preset.Registry.Build`, `mcpserver.New`) still require explicit `TrustMode: true` in their structs so library embedders opt in deliberately.
 
-## Matrix of Trust-Mode Requirements
+## Matrix of Trust-Mode Policy (`--trust-mode=false` behavior)
 
-| Mode / Capability | Requires `--trust-mode`? | Rationale |
-| --- | --- | --- |
-| `doro` (interactive Agent) | **Yes** | Runs model-generated JS in-process without isolation or approval |
-| `doro -p "..."` (one-shot Agent) | **Yes** | Runs model-generated JS in-process without isolation or approval |
-| `doro mcp` | **Yes** | Runs caller-supplied (typically another Agent's) JS in-process |
-| `doro run <file>` (zero modules) | No | Human-authored script, zero host capabilities |
-| `doro repl` (zero modules) | No | Human-authored input, zero host capabilities |
-| `--preset coding` (in any mode) | **Yes** | Registers workspace file writes and local command execution (`fs`, `exec`, `coding`) |
-| `--mcp-server <name>=<endpoint>` (in any mode) | **Yes** | Connects to downstream MCP servers and exposes external tools (`mcp`, `mcp/<name>`) |
+| Mode / Capability | Default in CLI (v0.1) | Refused when `--trust-mode=false`? | Rationale |
+| --- | --- | --- | --- |
+| `doro` (interactive Agent) | Allowed (YOLO) | **Yes** | Runs model-generated JS in-process without isolation or approval |
+| `doro -p "..."` (one-shot Agent) | Allowed (YOLO) | **Yes** | Runs model-generated JS in-process without isolation or approval |
+| `doro mcp` | Allowed (YOLO) | **Yes** | Runs caller-supplied (typically another Agent's) JS in-process |
+| `doro run <file>` (zero modules) | Allowed | No | Human-authored script, zero host capabilities |
+| `doro repl` (zero modules) | Allowed | No | Human-authored input, zero host capabilities |
+| `--preset coding` (in any mode) | Allowed (YOLO) | **Yes** | Registers workspace file writes and local command execution (`fs`, `exec`, `coding`) |
+| `--mcp-server <name>=<endpoint>` (in any mode) | Allowed (YOLO) | **Yes** | Connects to downstream MCP servers and exposes external tools (`mcp`, `mcp/<n>`) |
 
 ## `coding` Preset Boundaries
 
-Activating `--preset coding --trust-mode` registers three modules (`require("fs")`, `require("exec")`, and `require("coding")`):
+Activating `--preset coding` registers three modules (`require("fs")`, `require("exec")`, and `require("coding")`):
 
 1. **Zero modules by default**: without `--preset coding`, `require("fs")`, `require("exec")`, and `require("coding")` fail with `capability not found`.
 2. **Workspace confinement (`fs`)**:

@@ -154,18 +154,26 @@ func (h *HostFunc) validateArityAndCustom(args []any) (err error) {
 	return nil
 }
 
-func (r *Runtime) setActiveScope(ctx context.Context, scope *evalScope) {
-	r.ctxMu.Lock()
-	r.activeCtx = ctx
-	r.activeScope = scope
-	r.ctxMu.Unlock()
+func (r *Runtime) registerScope(s *evalScope) {
+	r.scopeMu.Lock()
+	r.scopes[s.seq] = s
+	r.scopeMu.Unlock()
 }
 
-func (r *Runtime) clearActiveScope() {
-	r.ctxMu.Lock()
-	r.activeCtx = nil
-	r.activeScope = nil
-	r.ctxMu.Unlock()
+func (r *Runtime) unregisterScope(seq int64) {
+	r.scopeMu.Lock()
+	delete(r.scopes, seq)
+	r.scopeMu.Unlock()
+}
+
+func (r *Runtime) getScope(seq int64) *evalScope {
+	if seq <= 0 {
+		return nil
+	}
+	r.scopeMu.RLock()
+	s := r.scopes[seq]
+	r.scopeMu.RUnlock()
+	return s
 }
 
 func (r *Runtime) deriveCallContext() (context.Context, *evalScope, func()) {
@@ -174,13 +182,14 @@ func (r *Runtime) deriveCallContext() (context.Context, *evalScope, func()) {
 		ownerScope *evalScope
 	)
 	// When invoked from a prior completed turn's background timer callback while
-	// another foreground turn is suspended on await, do NOT bind to the foreground
+	// another foreground turn is suspended on await, do NOT bind to any foreground
 	// turn's ctx or abort scope.
 	if !r.loop.IsBackgroundExecution() {
-		r.ctxMu.RLock()
-		parent = r.activeCtx
-		ownerScope = r.activeScope
-		r.ctxMu.RUnlock()
+		seq := r.loop.CurrentExecScope()
+		ownerScope = r.getScope(seq)
+		if ownerScope != nil {
+			parent = ownerScope.ctx
+		}
 	}
 	if parent == nil {
 		parent = r.baseCtx
@@ -293,20 +302,29 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string) goja
 		}
 
 		// Default async path: create Promise on the event loop, run business handler
-		// in a goroutine, validate return value off-loop, and settle back via RunOnLoop
+		// in a goroutine, validate return value off-loop, and settle back via RunWithScope
 		// (skipping settlement if the owning turn was soft-interrupted).
 		promise, resolve, reject := vm.NewPromise()
 		callCtx, ownerScope, cleanup := r.deriveCallContext()
+		var ownerSeq int64
+		if ownerScope != nil {
+			ownerSeq = ownerScope.seq
+		}
 		scheduleSettle := func(fn func(*goja.Runtime)) {
 			if ownerScope != nil && ownerScope.aborted.Load() {
 				return
 			}
-			r.loop.RunOnLoop(func(vm *goja.Runtime) {
+			wrapped := func(vm *goja.Runtime) {
 				if ownerScope != nil && ownerScope.aborted.Load() {
 					return
 				}
 				fn(vm)
-			})
+			}
+			if ownerSeq > 0 {
+				r.loop.RunWithScope(ownerSeq, wrapped)
+			} else {
+				r.loop.RunOnLoop(wrapped)
+			}
 		}
 		go func() {
 			defer cleanup()

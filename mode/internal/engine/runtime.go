@@ -28,12 +28,21 @@ var ErrRuntimeClosed = errors.New("engine runtime is closed")
 
 // ExecResult represents the outcome of evaluating one turn of JS code.
 type ExecResult struct {
+	TurnSeq   int64
 	HasResult bool
 	Value     any
 	Preview   bool
 	Truncated bool
 	IsNull    bool
 	IsUndef   bool
+}
+
+// EvalOptions configures optional per-turn hooks for Runtime.EvalWithOptions.
+type EvalOptions struct {
+	// OnScopeStart is invoked synchronously after syntax/compile succeeds and
+	// before the turn job is queued onto the EventLoop, providing the globally
+	// monotonic turn sequence number for per-turn log routing and event emission.
+	OnScopeStart func(seq int64)
 }
 
 // RuntimeOptions configures an engine Runtime.
@@ -111,9 +120,8 @@ type Runtime struct {
 	interruptGrace time.Duration
 	baseCtx        context.Context
 	baseCancel     context.CancelFunc
-	ctxMu          sync.RWMutex
-	activeCtx      context.Context
-	activeScope    *evalScope
+	scopeMu        sync.RWMutex
+	scopes         map[int64]*evalScope
 
 	logMu  sync.Mutex
 	logs   []ConsoleEntry
@@ -210,6 +218,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		interruptGrace:       grace,
 		baseCtx:              baseCtx,
 		baseCancel:           baseCancel,
+		scopes:               make(map[int64]*evalScope),
 	}
 
 	r.loop = NewEventLoop(EventLoopConfig{
@@ -230,7 +239,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 
 	initErr := make(chan error, 1)
 	ok := r.loop.RunOnLoop(func(vm *goja.Runtime) {
-		installConsole(vm, r.loop.IsBackgroundExecution, func(entry ConsoleEntry) {
+		installConsole(vm, r.loop.CurrentConsoleContext, func(entry ConsoleEntry) {
 			if r.loop.IsClosing() {
 				return
 			}
@@ -404,6 +413,13 @@ func (r *Runtime) ClearLogs() {
 // Eval compiles and evaluates one turn of JS code with per-turn inputs.
 // Syntax errors are returned before any JS execution occurs.
 func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) (ExecResult, error) {
+	return r.EvalWithOptions(ctx, code, inputs, EvalOptions{})
+}
+
+// EvalWithOptions compiles and evaluates one turn of JS code with optional per-turn hooks.
+// Supports reentrant/nested evaluations on the same Runtime while an outer turn is suspended
+// on an async await (with empty JS call stack).
+func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[string]any, opts EvalOptions) (ExecResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -429,6 +445,7 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 			Kind:     ErrKindInterrupted,
 			Message:  err.Error(),
 			Filename: filename,
+			Started:  false,
 			Cause:    err,
 		}
 	}
@@ -437,10 +454,16 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 		seq: seq,
 		ctx: ctx,
 	}
-	r.loop.SetActiveScope(seq)
-	defer r.loop.SetActiveScope(0)
-	r.setActiveScope(ctx, scope)
-	defer r.clearActiveScope()
+	r.registerScope(scope)
+	r.loop.EnterScope(seq)
+	defer func() {
+		r.loop.LeaveScope(seq)
+		r.unregisterScope(seq)
+	}()
+
+	if opts.OnScopeStart != nil {
+		opts.OnScopeStart(seq)
+	}
 
 	type outcome struct {
 		res ExecResult
@@ -536,6 +559,7 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 				return
 			}
 			res := r.buildResult(vm, v)
+			res.TurnSeq = seq
 			r.flushUnhandledRejections()
 			intMu.Lock()
 			if intTok != 0 || scope.aborted.Load() {
@@ -715,14 +739,18 @@ func (r *Runtime) makeAwaitGuard(vm *goja.Runtime, scope *evalScope) goja.Value 
 			if scope.aborted.Load() {
 				return goja.Undefined()
 			}
-			_ = resolve(c.Argument(0))
+			r.loop.WithScopeOnLoop(scope.seq, func() {
+				_ = resolve(c.Argument(0))
+			})
 			return goja.Undefined()
 		})
 		onRejected := vm.ToValue(func(c goja.FunctionCall) goja.Value {
 			if scope.aborted.Load() {
 				return goja.Undefined()
 			}
-			_ = reject(c.Argument(0))
+			r.loop.WithScopeOnLoop(scope.seq, func() {
+				_ = reject(c.Argument(0))
+			})
 			return goja.Undefined()
 		})
 		if _, err := r.promiseThen(srcVal, onFulfilled, onRejected); err != nil {

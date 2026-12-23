@@ -11,10 +11,11 @@ import (
 type ConsoleEntry struct {
 	Level      string
 	Message    string
+	Scope      int64
 	Background bool
 }
 
-func installConsole(vm *goja.Runtime, isBackground func() bool, sink func(ConsoleEntry)) {
+func installConsole(vm *goja.Runtime, currentScope func() (int64, bool), sink func(ConsoleEntry)) {
 	consoleObj := vm.NewObject()
 	emit := func(level string) func(goja.FunctionCall) goja.Value {
 		return func(call goja.FunctionCall) goja.Value {
@@ -23,13 +24,15 @@ func installConsole(vm *goja.Runtime, isBackground func() bool, sink func(Consol
 				parts[i] = formatConsoleArg(vm, arg)
 			}
 			if sink != nil {
+				var scope int64
 				bg := false
-				if isBackground != nil {
-					bg = isBackground()
+				if currentScope != nil {
+					scope, bg = currentScope()
 				}
 				sink(ConsoleEntry{
 					Level:      level,
 					Message:    strings.Join(parts, " "),
+					Scope:      scope,
 					Background: bg,
 				})
 			}

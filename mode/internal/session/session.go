@@ -187,10 +187,19 @@ type Options struct {
 	// MaxBackgroundLogBytes bounds background timer logs and unhandled Promise rejections
 	// buffered between turns. Zero uses DefaultMaxBackgroundLogBytes (16 KiB).
 	MaxBackgroundLogBytes int
+
+	// MaxFloorDepth bounds the maximum floor stack nesting depth (root + nested BorrowFloor).
+	// Zero or negative uses DefaultMaxFloorDepth (16).
+	MaxFloorDepth int
+
+	// OnTurnEvent optionally receives turn lifecycle events (turn_start / turn_end)
+	// carrying TurnSeq, Actor, and FloorDepth for frontends such as TUI/ACP.
+	OnTurnEvent func(TurnEvent)
 }
 
 // Request describes one turn submitted to a Session.
 type Request struct {
+	Actor   string
 	Code    string
 	Inputs  map[string]any
 	Timeout time.Duration
@@ -199,6 +208,9 @@ type Request struct {
 // Result describes the host-facing outcome of one Session.Submit call.
 type Result struct {
 	SessionID               string     `json:"session_id,omitempty"`
+	TurnSeq                 int64      `json:"turn_seq,omitempty"`
+	Actor                   string     `json:"actor,omitempty"`
+	FloorDepth              int        `json:"floor_depth,omitempty"`
 	Status                  Status     `json:"status"`
 	HasResult               bool       `json:"has_result"`
 	Value                   any        `json:"result,omitempty"`
@@ -218,18 +230,24 @@ type Result struct {
 }
 
 // Session is a host-facing persistent JS execution window.
-// Only one foreground Submit runs at a time; concurrent submits return ErrBusy.
+// Floor ownership is managed by a floor stack supporting nested reentrant submissions
+// via BorrowFloor; non-top-of-stack and concurrent submits return ErrBusy.
 // Execution interruption uses soft-interrupt first (preserving session & variables),
 // escalating to session destruction only if the event loop cannot stop within InterruptGrace.
 type Session struct {
-	id string
-	rt *engine.Runtime
+	id             string
+	rt             *engine.Runtime
+	maxLogBytes    int
+	maxFloorDepth  int
+	interruptGrace time.Duration
+	onTurnEvent    func(TurnEvent)
 
-	mu       sync.Mutex
-	busy     bool
-	closed   bool
-	turnLogs boundedLogBuffer
-	bgLogs   boundedLogBuffer
+	mu          sync.Mutex
+	closed      bool
+	floor       []*floorFrame
+	nextFloorID uint64
+	turnLogMap  map[int64]*boundedLogBuffer
+	bgLogs      boundedLogBuffer
 }
 
 // New creates a new persistent JS Session with a unique, non-reusable instance ID.
@@ -242,11 +260,19 @@ func New(opts Options) (*Session, error) {
 	if maxBgLogBytes <= 0 {
 		maxBgLogBytes = DefaultMaxBackgroundLogBytes
 	}
+	grace := opts.InterruptGrace
+	if grace <= 0 {
+		grace = DefaultInterruptGrace
+	}
 
 	s := &Session{
-		id:       newSessionID(),
-		turnLogs: newBoundedLogBuffer(maxLogBytes),
-		bgLogs:   newBoundedLogBuffer(maxBgLogBytes),
+		id:             newSessionID(),
+		maxLogBytes:    maxLogBytes,
+		maxFloorDepth:  opts.MaxFloorDepth,
+		interruptGrace: grace,
+		onTurnEvent:    opts.OnTurnEvent,
+		turnLogMap:     make(map[int64]*boundedLogBuffer),
+		bgLogs:         newBoundedLogBuffer(maxBgLogBytes),
 	}
 
 	rt, err := engine.NewRuntime(engine.RuntimeOptions{
@@ -257,7 +283,7 @@ func New(opts Options) (*Session, error) {
 		MaxCallStackSize: opts.MaxCallStackSize,
 		InterruptGrace:   opts.InterruptGrace,
 		OnConsole: func(entry engine.ConsoleEntry) {
-			s.appendConsole(LogEntry{Level: entry.Level, Message: entry.Message}, entry.Background)
+			s.appendConsole(LogEntry{Level: entry.Level, Message: entry.Message}, entry.Scope, entry.Background)
 		},
 		OnTimerError: func(evalErr *engine.EvalError) {
 			if evalErr == nil {
@@ -302,13 +328,16 @@ func (s *Session) ID() string {
 	return s.id
 }
 
-func (s *Session) appendConsole(entry LogEntry, background bool) {
+func (s *Session) appendConsole(entry LogEntry, scope int64, background bool) {
 	s.mu.Lock()
-	if s.busy && !background {
-		s.turnLogs.append(entry)
-	} else {
-		s.bgLogs.append(entry)
+	if !background && scope > 0 {
+		if buf, ok := s.turnLogMap[scope]; ok {
+			buf.append(entry)
+			s.mu.Unlock()
+			return
+		}
 	}
+	s.bgLogs.append(entry)
 	s.mu.Unlock()
 }
 
@@ -344,38 +373,104 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 		}
 		return Result{
 			SessionID:     s.id,
+			Actor:         req.Actor,
 			Status:        StatusClosed,
 			SessionClosed: true,
 			Error:         se,
 		}, se
 	}
-	if s.busy {
-		s.mu.Unlock()
-		se := &Error{
-			Status:  StatusBusy,
-			Message: "session is busy executing another request",
+
+	var (
+		frame      *floorFrame
+		pushedRoot bool
+		depth      int
+	)
+	if len(s.floor) == 0 {
+		s.nextFloorID++
+		frame = &floorFrame{
+			id:         s.nextFloorID,
+			actor:      req.Actor,
+			depth:      0,
+			borrowed:   false,
+			activeTurn: true,
+			poppedCh:   make(chan struct{}),
 		}
-		return Result{
-			SessionID: s.id,
-			Status:    StatusBusy,
-			Error:     se,
-		}, se
+		s.floor = append(s.floor, frame)
+		pushedRoot = true
+		depth = 0
+	} else {
+		top := s.floor[len(s.floor)-1]
+		if !top.borrowed || top.activeTurn || top.actor != req.Actor {
+			s.mu.Unlock()
+			se := &Error{
+				Status:  StatusBusy,
+				Message: "session is busy executing another request",
+			}
+			return Result{
+				SessionID: s.id,
+				Actor:     req.Actor,
+				Status:    StatusBusy,
+				Error:     se,
+			}, se
+		}
+		top.activeTurn = true
+		frame = top
+		depth = top.depth
 	}
-	s.busy = true
-	bgSnap := s.bgLogs.drain()
-	s.turnLogs.drain()
+
+	var bgSnap logSnapshot
+	if depth == 0 {
+		bgSnap = s.bgLogs.drain()
+	}
+	turnBuf := newBoundedLogBuffer(s.maxLogBytes)
 	s.mu.Unlock()
 
-	var finished bool
+	execCtx := ctx
+	var timeoutCancel context.CancelFunc
+	if req.Timeout > 0 {
+		execCtx, timeoutCancel = context.WithTimeout(ctx, req.Timeout)
+		defer timeoutCancel()
+	}
+
+	turnCtx, turnCancel := context.WithCancel(execCtx)
+	s.mu.Lock()
+	frame.turnCancel = turnCancel
+	s.mu.Unlock()
+
+	var (
+		turnSeq  int64
+		finished bool
+	)
 	finishTurn := func() logSnapshot {
+		turnCancel()
+		// Ensure any unawaited child BorrowFloor frames unwind before releasing this floor slot.
+		s.waitAndCancelChildrenAbove(frame)
+
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if finished {
 			return logSnapshot{}
 		}
 		finished = true
-		snap := s.turnLogs.drain()
-		s.busy = false
+		if turnSeq > 0 {
+			delete(s.turnLogMap, turnSeq)
+		}
+		snap := turnBuf.drain()
+		frame.activeTurn = false
+		frame.activeTurnSeq = 0
+		frame.turnCancel = nil
+		if pushedRoot {
+			if idx := s.indexOfFrameLocked(frame); idx >= 0 {
+				s.floor = append(s.floor[:idx], s.floor[idx+1:]...)
+			}
+			if frame.poppedCh != nil {
+				select {
+				case <-frame.poppedCh:
+				default:
+					close(frame.poppedCh)
+				}
+			}
+		}
 		return snap
 	}
 	defer func() {
@@ -384,18 +479,48 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 		}
 	}()
 
-	execCtx := ctx
-	var cancel context.CancelFunc
-	if req.Timeout > 0 {
-		execCtx, cancel = context.WithTimeout(ctx, req.Timeout)
-		defer cancel()
+	execRes, err := s.rt.EvalWithOptions(turnCtx, req.Code, req.Inputs, engine.EvalOptions{
+		OnScopeStart: func(seq int64) {
+			s.mu.Lock()
+			turnSeq = seq
+			frame.activeTurnSeq = seq
+			s.turnLogMap[seq] = &turnBuf
+			s.mu.Unlock()
+			if s.onTurnEvent != nil {
+				s.onTurnEvent(TurnEvent{
+					Kind:       TurnEventStart,
+					SessionID:  s.id,
+					TurnSeq:    seq,
+					Actor:      req.Actor,
+					FloorDepth: depth,
+					Code:       req.Code,
+				})
+			}
+		},
+	})
+
+	emitEnd := func(res Result) {
+		if s.onTurnEvent != nil && turnSeq > 0 {
+			s.onTurnEvent(TurnEvent{
+				Kind:          TurnEventEnd,
+				SessionID:     s.id,
+				TurnSeq:       turnSeq,
+				Actor:         req.Actor,
+				FloorDepth:    depth,
+				Status:        res.Status,
+				StatePartial:  res.StatePartial,
+				SessionClosed: res.SessionClosed,
+			})
+		}
 	}
 
-	execRes, err := s.rt.Eval(execCtx, req.Code, req.Inputs)
 	if err == nil {
 		turnSnap := finishTurn()
-		return Result{
+		res := Result{
 			SessionID:               s.id,
+			TurnSeq:                 execRes.TurnSeq,
+			Actor:                   req.Actor,
+			FloorDepth:              depth,
 			Status:                  StatusCompleted,
 			HasResult:               execRes.HasResult,
 			Value:                   execRes.Value,
@@ -410,16 +535,23 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 			BackgroundLogsTruncated: bgSnap.truncated,
 			BackgroundLogsDropped:   bgSnap.dropped,
 			SessionClosed:           s.Closed(),
-		}, nil
+		}
+		emitEnd(res)
+		return res, nil
 	}
 
-	return s.mapSubmitError(execCtx, err, bgSnap, finishTurn)
+	res, submitErr := s.mapSubmitError(turnCtx, execCtx, req.Actor, depth, turnSeq, err, bgSnap, finishTurn)
+	emitEnd(res)
+	return res, submitErr
 }
 
-func (s *Session) mapSubmitError(execCtx context.Context, err error, bgSnap logSnapshot, finishTurn func() logSnapshot) (Result, error) {
+func (s *Session) mapSubmitError(turnCtx, execCtx context.Context, actor string, depth int, turnSeq int64, err error, bgSnap logSnapshot, finishTurn func() logSnapshot) (Result, error) {
 	makeErrorResult := func(turnSnap logSnapshot, se *Error, partial bool) (Result, error) {
 		return Result{
 			SessionID:               s.id,
+			TurnSeq:                 turnSeq,
+			Actor:                   actor,
+			FloorDepth:              depth,
 			Status:                  se.Status,
 			Logs:                    turnSnap.entries,
 			LogsTruncated:           turnSnap.truncated,
@@ -474,6 +606,9 @@ func (s *Session) mapSubmitError(execCtx context.Context, err error, bgSnap logS
 			if cause == nil {
 				cause = execCtx.Err()
 			}
+			if cause == nil {
+				cause = turnCtx.Err()
+			}
 			isTimeout := errors.Is(cause, context.DeadlineExceeded) || errors.Is(execCtx.Err(), context.DeadlineExceeded)
 			rawMsg := ev.Message
 			if rawMsg == "" && cause != nil {
@@ -503,7 +638,7 @@ func (s *Session) mapSubmitError(execCtx context.Context, err error, bgSnap logS
 			}
 
 			// Hard escalation: runtime failed to stop within InterruptGrace (e.g. stuck sync host call).
-			// Close while s.busy is held, detaching immediately since grace was already spent.
+			// Close while the floor slot is held, detaching immediately since grace was already spent.
 			_ = s.closeWithWait(0)
 			turnSnap := finishTurn()
 			status := StatusCanceled
@@ -562,7 +697,8 @@ func convertStack(frames []engine.StackFrame) []StackFrame {
 	return out
 }
 
-// Close destroys the session and terminates its underlying JS runtime and event loop.
+// Close destroys the session and terminates its underlying JS runtime and event loop,
+// canceling all active turns and borrowed floor frames.
 // Calling Close repeatedly is safe and idempotent.
 func (s *Session) Close() error {
 	s.mu.Lock()
@@ -571,8 +707,12 @@ func (s *Session) Close() error {
 		return nil
 	}
 	s.closed = true
+	cancels := s.collectFloorCancelsLocked()
 	s.mu.Unlock()
 
+	for _, c := range cancels {
+		c()
+	}
 	if s.rt != nil {
 		s.rt.Close()
 	}
@@ -586,8 +726,12 @@ func (s *Session) closeWithWait(wait time.Duration) error {
 		return nil
 	}
 	s.closed = true
+	cancels := s.collectFloorCancelsLocked()
 	s.mu.Unlock()
 
+	for _, c := range cancels {
+		c()
+	}
 	if s.rt != nil {
 		s.rt.CloseTimeout(wait)
 	}

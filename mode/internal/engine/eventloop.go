@@ -84,6 +84,7 @@ type EventLoop struct {
 	jobs             []func(*goja.Runtime)
 	timers           map[int64]*timerEntry
 	nextTimerID      int64
+	liveScopes       map[int64]struct{}
 	canceledScopes   map[int64]struct{}
 	runningScope     int64
 	interruptSeq     uint64
@@ -120,6 +121,7 @@ func NewEventLoop(cfg EventLoopConfig) *EventLoop {
 	l := &EventLoop{
 		vm:                 vm,
 		timers:             make(map[int64]*timerEntry),
+		liveScopes:         make(map[int64]struct{}),
 		canceledScopes:     make(map[int64]struct{}),
 		activeInterrupts:   make(map[uint64]struct{}),
 		wakeupCh:           make(chan struct{}, 1),
@@ -159,29 +161,92 @@ func NewEventLoop(cfg EventLoopConfig) *EventLoop {
 }
 
 // SetActiveScope updates the active foreground turn scope (0 when no turn is running).
+// For nested/reentrant turns, prefer EnterScope / LeaveScope + RunWithScope.
 func (l *EventLoop) SetActiveScope(scope int64) {
 	l.activeScope.Store(scope)
 }
 
-// IsBackgroundExecution reports whether code currently executing on the loop
-// goroutine belongs to a background context (either no foreground turn is active,
-// or a timer callback from a prior turn is firing). Must be called on the loop goroutine.
-func (l *EventLoop) IsBackgroundExecution() bool {
-	active := l.activeScope.Load()
-	if active == 0 {
-		return true
+// EnterScope marks a foreground turn scope as live (in-flight, including while suspended on await).
+func (l *EventLoop) EnterScope(scope int64) {
+	if scope <= 0 {
+		return
 	}
-	if l.inTimer && l.execScope != active {
-		return true
-	}
-	return false
+	l.mu.Lock()
+	l.liveScopes[scope] = struct{}{}
+	l.mu.Unlock()
 }
 
-func (l *EventLoop) currentOwnerScope() int64 {
-	if l.inTimer {
+// LeaveScope removes a foreground turn scope when the turn finishes or is interrupted.
+func (l *EventLoop) LeaveScope(scope int64) {
+	if scope <= 0 {
+		return
+	}
+	l.mu.Lock()
+	delete(l.liveScopes, scope)
+	l.mu.Unlock()
+}
+
+// CurrentExecScope returns the turn scope currently executing on the loop goroutine.
+// Must be called on the loop goroutine.
+func (l *EventLoop) CurrentExecScope() int64 {
+	if l.execScope != 0 {
 		return l.execScope
 	}
 	return l.activeScope.Load()
+}
+
+// CurrentConsoleContext returns the active turn scope and whether execution is background.
+// Must be called on the loop goroutine.
+func (l *EventLoop) CurrentConsoleContext() (int64, bool) {
+	scope := l.CurrentExecScope()
+	if scope == 0 {
+		return 0, true
+	}
+	l.mu.Lock()
+	_, live := l.liveScopes[scope]
+	hasLiveSet := len(l.liveScopes) > 0
+	l.mu.Unlock()
+	if live {
+		return scope, false
+	}
+	if !hasLiveSet {
+		active := l.activeScope.Load()
+		if active != 0 && (!l.inTimer || l.execScope == active) {
+			return active, false
+		}
+	}
+	return scope, true
+}
+
+// IsBackgroundExecution reports whether code currently executing on the loop
+// goroutine belongs to a background context (either no foreground turn is active,
+// or a timer callback from a finished turn is firing). Must be called on the loop goroutine.
+func (l *EventLoop) IsBackgroundExecution() bool {
+	_, bg := l.CurrentConsoleContext()
+	return bg
+}
+
+func (l *EventLoop) currentOwnerScope() int64 {
+	return l.CurrentExecScope()
+}
+
+// WithScopeOnLoop executes fn synchronously on the loop goroutine while attributing
+// both execScope and runningScope to scope (restoring previous values on return).
+// Must be called on the loop goroutine.
+func (l *EventLoop) WithScopeOnLoop(scope int64, fn func()) {
+	prevExec := l.execScope
+	l.execScope = scope
+	l.mu.Lock()
+	prevRunning := l.runningScope
+	l.runningScope = scope
+	l.mu.Unlock()
+	defer func() {
+		l.execScope = prevExec
+		l.mu.Lock()
+		l.runningScope = prevRunning
+		l.mu.Unlock()
+	}()
+	fn()
 }
 
 func (l *EventLoop) installGlobals() {
@@ -242,24 +307,17 @@ func (l *EventLoop) isScopeCanceledLocked(scope int64) bool {
 	return ok
 }
 
-// RunWithScope queues fn on the event loop goroutine and marks runningScope = scope
-// while fn is actively executing on the VM, so BeginInterruptForScope only interrupts
-// the VM when the target scope's JS is actually running (avoiding killing prior turns' timers).
+// RunWithScope queues fn on the event loop goroutine and binds both execScope and
+// runningScope to scope while fn is actively executing on the VM, so console logs,
+// timers, host functions, and BeginInterruptForScope attribute cleanly across nested turns.
 func (l *EventLoop) RunWithScope(scope int64, fn func(*goja.Runtime)) bool {
 	if fn == nil {
 		return false
 	}
 	return l.RunOnLoop(func(vm *goja.Runtime) {
-		l.mu.Lock()
-		prev := l.runningScope
-		l.runningScope = scope
-		l.mu.Unlock()
-		defer func() {
-			l.mu.Lock()
-			l.runningScope = prev
-			l.mu.Unlock()
-		}()
-		fn(vm)
+		l.WithScopeOnLoop(scope, func() {
+			fn(vm)
+		})
 	})
 }
 

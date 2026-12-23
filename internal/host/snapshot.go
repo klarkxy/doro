@@ -8,7 +8,47 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/klarkxy/doro/mode"
 )
+
+type snapshotPolicyCtxKey struct{}
+type restoreConstMapCtxKey struct{}
+
+func withSnapshotPolicy(ctx context.Context, policy SnapshotPolicy) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, snapshotPolicyCtxKey{}, policy)
+}
+
+func snapshotPolicyFromContext(ctx context.Context) SnapshotPolicy {
+	if ctx == nil {
+		return DefaultSnapshotPolicy()
+	}
+	if p, ok := ctx.Value(snapshotPolicyCtxKey{}).(SnapshotPolicy); ok {
+		return p
+	}
+	return DefaultSnapshotPolicy()
+}
+
+func withRestoreConstMap(ctx context.Context, isConst map[string]bool) context.Context {
+	if len(isConst) == 0 {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, restoreConstMapCtxKey{}, isConst)
+}
+
+func restoreConstMapFromContext(ctx context.Context) map[string]bool {
+	if ctx == nil {
+		return nil
+	}
+	m, _ := ctx.Value(restoreConstMapCtxKey{}).(map[string]bool)
+	return m
+}
 
 const (
 	// DefaultMaxVarSnapshotBytes is the default per-variable JSON snapshot limit (1 MiB).
@@ -108,6 +148,9 @@ func findSlotInspector(vm VM) (SlotInspector, bool) {
 		if insp, ok := cur.(SlotInspector); ok {
 			return insp, true
 		}
+		if sess, ok := cur.(*mode.Session); ok {
+			return NewModeVM(sess), true
+		}
 		u, ok := cur.(vmUnwrapper)
 		if !ok {
 			return nil, false
@@ -125,6 +168,9 @@ func findSlotRestorer(vm VM) (SlotRestorer, bool) {
 	for cur := vm; cur != nil; {
 		if rest, ok := cur.(SlotRestorer); ok {
 			return rest, true
+		}
+		if sess, ok := cur.(*mode.Session); ok {
+			return NewModeVM(sess), true
 		}
 		u, ok := cur.(vmUnwrapper)
 		if !ok {
@@ -149,7 +195,7 @@ func InspectAndExtractArchive(ctx context.Context, vm VM, policy SnapshotPolicy)
 	if !ok {
 		return nil, nil, nil
 	}
-	entries, err := insp.InspectSlots(ctx)
+	entries, err := insp.InspectSlots(withSnapshotPolicy(ctx, policy))
 	if err != nil {
 		return nil, nil, err
 	}

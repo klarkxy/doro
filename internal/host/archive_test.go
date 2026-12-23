@@ -708,3 +708,122 @@ func TestFileArchiveStore_CorruptArchiveSelfHealsAndUnrelatedDirUntouched(t *tes
 		t.Fatalf("corrupt archive file was not cleaned up: %v", err)
 	}
 }
+
+func TestNativeModeSessionArchiveAndRestorePreservesConst(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	newMgr := func(t *testing.T) *host.Manager {
+		t.Helper()
+		store, err := host.NewFileArchiveStore(host.FileArchiveStoreConfig{
+			Dir:            dir,
+			SnapshotPolicy: host.DefaultSnapshotPolicy(),
+		})
+		if err != nil {
+			t.Fatalf("NewFileArchiveStore: %v", err)
+		}
+		var mgr *host.Manager
+		mgr, err = host.NewManager(host.Config{
+			MaxHotVMs:     4,
+			DisableReaper: true,
+			ArchiveStore:  store,
+			VMFactory: host.ModeVMFactoryWithBuilder(func(_ context.Context, spec host.VMSpec) (mode.Options, func() error, error) {
+				reg := mode.NewStaticRegistry(nil)
+				if !spec.Ephemeral && mgr != nil {
+					if err := reg.RegisterNative("session", host.SessionModuleExports(mgr, spec.Key)); err != nil {
+						return mode.Options{}, nil, err
+					}
+				}
+				return mode.Options{Modules: reg}, nil, nil
+			}),
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		return mgr
+	}
+
+	key := host.SessionKey{Namespace: "native-slots-e2e", Name: "main"}
+
+	// --- Manager 1: declare const, let, and non-serializable function, then shut down ---
+	mgr1 := newMgr(t)
+	res1, err := mgr1.Submit(ctx, key, mode.Request{
+		Code: `
+			const a = { k: 1 };
+			let b = 42;
+			const fn = () => 1;
+			({ a, b })
+		`,
+	}, host.SubmitOptions{Participant: "test"})
+	if err != nil || res1.Result.Status != mode.StatusCompleted {
+		t.Fatalf("mgr1 Submit failed: res=%+v err=%v", res1, err)
+	}
+	if err := mgr1.Close(); err != nil {
+		t.Fatalf("mgr1 Close: %v", err)
+	}
+
+	// --- Manager 2: restart pointing at same FileArchiveStore ---
+	mgr2 := newMgr(t)
+	defer func() { _ = mgr2.Close() }()
+
+	// Beat 1: WakeTwoBeat intercepts with StatusSessionArchived and binding manifest.
+	beat1, err := mgr2.Submit(ctx, key, mode.Request{
+		Code: `throw new Error("must-not-run-on-beat-1")`,
+	}, host.SubmitOptions{WakePolicy: host.WakeTwoBeat, Participant: "test"})
+	if err != nil {
+		t.Fatalf("mgr2 beat1 error: %v", err)
+	}
+	if !beat1.WokeFromArchive || beat1.CodeExecuted || beat1.Result.Status != host.StatusSessionArchived {
+		t.Fatalf("unexpected beat1 result: %+v", beat1)
+	}
+	if beat1.SessionID != res1.SessionID || beat1.VMGeneration != 2 {
+		t.Fatalf("beat1 identity mismatch: got (%s, gen=%d), want (%s, gen=2)", beat1.SessionID, beat1.VMGeneration, res1.SessionID)
+	}
+	if !strings.Contains(beat1.Notice, "a") || !strings.Contains(beat1.Notice, "b") || !strings.Contains(beat1.Notice, "fn") {
+		t.Fatalf("beat1 notice missing binding manifest entries: %q", beat1.Notice)
+	}
+
+	// Beat 2: session.restore() restores `a` (preserving const!) and `b` (let) while reporting `fn` unarchived.
+	beat2, err := mgr2.Submit(ctx, key, mode.Request{
+		Code: `
+			const arch = await require("session").archive();
+			const rep = await require("session").restore();
+			let aConstProtected = false;
+			try {
+				a = { k: 999 };
+			} catch (e) {
+				aConstProtected = e instanceof TypeError;
+			}
+			b = 100;
+			const fnMeta = arch.bindings.find(x => x.name === "fn");
+			({
+				restored: rep.restored,
+				aK: a.k,
+				bVal: b,
+				aConstProtected,
+				fnRestorable: fnMeta ? fnMeta.restorable : null,
+				fnReason: fnMeta ? fnMeta.unarchived_reason : ""
+			})
+		`,
+	}, host.SubmitOptions{WakePolicy: host.WakeTwoBeat, Participant: "test"})
+	if err != nil || beat2.Result.Status != mode.StatusCompleted {
+		t.Fatalf("mgr2 beat2 failed: res=%+v err=%v", beat2, err)
+	}
+	m, ok := beat2.Result.Value.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected beat2 value: %#v", beat2.Result.Value)
+	}
+	if m["aK"] != int64(1) && m["aK"] != float64(1) {
+		t.Fatalf("restored a.k = %v, want 1", m["aK"])
+	}
+	if m["bVal"] != int64(100) && m["bVal"] != float64(100) {
+		t.Fatalf("mutated let b = %v, want 100", m["bVal"])
+	}
+	if m["aConstProtected"] != true {
+		t.Fatalf("const binding `a` became mutable after restore! %+v", m)
+	}
+	if m["fnRestorable"] != false || m["fnReason"] == "" {
+		t.Fatalf("expected fn marked unarchived with reason, got %+v", m)
+	}
+}

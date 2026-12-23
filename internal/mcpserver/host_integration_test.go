@@ -403,8 +403,20 @@ func TestServer_PoolBusyRetryableAndTruncationHint(t *testing.T) {
 		t.Fatalf("retry after busy1 finished failed: res=%+v err=%v", rRetry, err)
 	}
 	outRetry := decodeRunCodeOutput(t, rRetry)
-	if !outRetry.Truncated || !strings.Contains(outRetry.Notice, "named-session variable") || strings.Contains(outRetry.Notice, "_n") {
-		t.Fatalf("expected truncated=true with honest variable slicing notice (no _n claim), got %+v", outRetry)
+	if !outRetry.Truncated || !strings.Contains(outRetry.Notice, "available in _") {
+		t.Fatalf("expected truncated=true with _ slicing notice, got %+v", outRetry)
+	}
+	// Verify full untruncated value is actually accessible in _ on the next turn.
+	rSlice, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      RunCodeToolName,
+		Arguments: map[string]any{"session": "other", "code": `({ len: _.length, head: _.slice(0, 4) })`},
+	})
+	if err != nil || rSlice.IsError {
+		t.Fatalf("slicing _ on follow-up turn failed: res=%+v err=%v", rSlice, err)
+	}
+	ms := decodeRunCodeOutput(t, rSlice).Result.(map[string]any)
+	if ms["len"] != float64(400) || ms["head"] != "zzzz" {
+		t.Fatalf("unexpected _ slice result: %+v", ms)
 	}
 }
 
@@ -414,7 +426,7 @@ func TestServer_RealSessionSlotArchiveAndRestore(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	// --- Server 1: define serializable + non-serializable bindings + hostile getter ---
+	// --- Server 1: define serializable const/let + non-serializable bindings + hostile getter ---
 	srv1, err := New(Config{
 		TrustMode:  true,
 		WorkDirs:   []string{workDir},
@@ -435,7 +447,8 @@ func TestServer_RealSessionSlotArchiveAndRestore(t *testing.T) {
 				let payload = { tag: "ok", items: [1, 2, 3] };
 				const helperFn = (x) => x + 1;
 				let getterTriggered = 0;
-				Object.defineProperty(globalThis, "trapGetter", {
+				const trapObj = {};
+				Object.defineProperty(trapObj, "x", {
 					enumerable: true,
 					configurable: true,
 					get() { getterTriggered++; return "boom"; }
@@ -449,7 +462,7 @@ func TestServer_RealSessionSlotArchiveAndRestore(t *testing.T) {
 	}
 	outSeed := decodeRunCodeOutput(t, rSeed)
 
-	// Shut down server 1 cleanly -> InspectSlots captures real bindings without invoking trapGetter!
+	// Shut down server 1 cleanly -> native InspectBindings captures real bindings without invoking getter!
 	cleanup1()
 
 	// --- Server 2: restart pointing at same ArchiveDir & WorkDirs ---
@@ -484,7 +497,7 @@ func TestServer_RealSessionSlotArchiveAndRestore(t *testing.T) {
 		t.Fatalf("beat 1 notice missing archived variable names: %q", outBeat1.Notice)
 	}
 
-	// Beat 2: call global session.restore() directly (no require needed) and immediately read variables!
+	// Beat 2: call global session.restore() directly (no require needed) and verify const/let semantics!
 	rBeat2, err := cs2.CallTool(ctx, &mcp.CallToolParams{
 		Name: RunCodeToolName,
 		Arguments: map[string]any{
@@ -492,13 +505,21 @@ func TestServer_RealSessionSlotArchiveAndRestore(t *testing.T) {
 			"code": `
 				const arch = await session.archive();
 				const rep = await session.restore();
+				let constProtected = false;
+				try {
+					answer = 99;
+				} catch (e) {
+					constProtected = e instanceof TypeError;
+				}
+				payload.tag = "updated";
 				({
 					restored: rep.restored,
 					answer: answer,
+					constProtected: constProtected,
 					tag: payload.tag,
 					count: payload.items.length,
 					getterTriggered: getterTriggered,
-					hasTrapDropped: arch.bindings.some(b => b.name === "trapGetter" && !b.restorable),
+					hasTrapDropped: arch.bindings.some(b => b.name === "trapObj" && !b.restorable),
 					hasFnDropped: arch.bindings.some(b => b.name === "helperFn" && !b.restorable)
 				})
 			`,
@@ -508,14 +529,17 @@ func TestServer_RealSessionSlotArchiveAndRestore(t *testing.T) {
 		t.Fatalf("beat 2 restore failed: res=%+v err=%v", rBeat2, err)
 	}
 	m2 := decodeRunCodeOutput(t, rBeat2).Result.(map[string]any)
-	if m2["answer"] != float64(42) || m2["tag"] != "ok" || m2["count"] != float64(3) {
+	if m2["answer"] != float64(42) || m2["tag"] != "updated" || m2["count"] != float64(3) {
 		t.Fatalf("restored bindings not bound into JS scope: %+v", m2)
+	}
+	if m2["constProtected"] != true {
+		t.Fatalf("const binding `answer` was not protected after restore: %+v", m2)
 	}
 	if m2["getterTriggered"] != float64(0) {
 		t.Fatalf("hostile getter was invoked during archive inspection! %+v", m2)
 	}
 	if m2["hasTrapDropped"] != true || m2["hasFnDropped"] != true {
-		t.Fatalf("expected trapGetter and helperFn marked non-restorable: %+v", m2)
+		t.Fatalf("expected trapObj and helperFn marked non-restorable: %+v", m2)
 	}
 
 	// Turn 3: verify restored variables persist into subsequent turns too.
@@ -904,5 +928,230 @@ func TestServer_ConcurrentSameKeyBusyAndCWDMaterialization(t *testing.T) {
 	})
 	if err != nil || rB.IsError || decodeRunCodeOutput(t, rB).Result != "from-B" {
 		t.Fatalf("expected updated CWD wsB to read from-B: res=%+v err=%v", rB, err)
+	}
+}
+
+// TestMCP_V01_CompletionCriterion3_And_LimitsE2E verifies #72 Completion Criterion #3
+// and #92 safety-valve decoupling end-to-end over MCP without TUI:
+//   - 20+ concurrent swarm sessions via hot VM pool (`session: "new"`)
+//   - soft interrupt preserving session variables
+//   - native #76 builtins (`help()`, `require.available()`, `_`, `_n`)
+//   - #92 multi-MB in-window processing (`fs.read` > 768 KiB) + bounded LLM egress truncation + `_` slicing
+//   - #92 call stack depth 1024 (medium recursion passes, infinite recursion recovers with RangeError)
+//   - cross-restart two-beat archive wake-up + `session.restore()` preserving const/let
+func TestMCP_V01_CompletionCriterion3_And_LimitsE2E(t *testing.T) {
+	ws := t.TempDir()
+	archiveDir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Seed a ~1.5 MiB log file (> old 768 KiB cap) containing a few ERROR markers.
+	var logBuilder strings.Builder
+	for i := range 20000 {
+		if i%5000 == 0 {
+			fmt.Fprintf(&logBuilder, "ERROR line=%d payload=%s\n", i, strings.Repeat("x", 60))
+		} else {
+			fmt.Fprintf(&logBuilder, "INFO  line=%d payload=%s\n", i, strings.Repeat("a", 60))
+		}
+	}
+	if logBuilder.Len() < 1024*1024 {
+		t.Fatalf("expected >1 MiB test log, got %d bytes", logBuilder.Len())
+	}
+	if err := writeFileForTest(ws, "big.log", logBuilder.String()); err != nil {
+		t.Fatal(err)
+	}
+
+	buildCodingServer := func(t *testing.T) (*Server, func()) {
+		t.Helper()
+		reg := preset.NewRegistry()
+		if err := reg.Register(preset.NewCodingPreset()); err != nil {
+			t.Fatal(err)
+		}
+		buildRes, err := reg.Build(ctx, []string{"coding"}, preset.ApplyOptions{
+			WorkDirs:       []string{ws},
+			ConfineWorkDir: true,
+			TrustMode:      true,
+		}, nil)
+		if err != nil {
+			t.Fatalf("coding build: %v", err)
+		}
+		srv, err := New(Config{
+			TrustMode:  true,
+			Presets:    []string{"coding"},
+			Modules:    buildRes.Registry,
+			WorkDirs:   []string{ws},
+			ArchiveDir: archiveDir,
+			MaxHotVMs:  DefaultMaxHotVMs,
+		})
+		if err != nil {
+			_ = buildRes.Close()
+			t.Fatalf("mcpserver.New: %v", err)
+		}
+		return srv, func() { _ = buildRes.Close() }
+	}
+
+	srv1, closePresets1 := buildCodingServer(t)
+	defer closePresets1()
+	cs1, _, cleanup1 := connectTestClient(t, srv1)
+
+	// 1. 20 concurrent swarm sessions via session:"new"
+	const swarmCount = 20
+	var wg sync.WaitGroup
+	errs := make(chan error, swarmCount)
+	for i := range swarmCount {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			r, err := cs1.CallTool(ctx, &mcp.CallToolParams{
+				Name:      RunCodeToolName,
+				Arguments: map[string]any{"session": "new", "code": fmt.Sprintf("const wid = %d; wid", idx)},
+			})
+			if err != nil || r.IsError {
+				errs <- fmt.Errorf("swarm worker %d failed: res=%+v err=%v", idx, r, err)
+				return
+			}
+			out := decodeRunCodeOutput(t, r)
+			if out.Result != float64(idx) {
+				errs <- fmt.Errorf("swarm worker %d result = %v, want %d", idx, out.Result, idx)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+
+	// 2. Native #76 introspection + #92 multi-MB in-window fs.read + compact summary + call stack depth
+	rWork, err := cs1.CallTool(ctx, &mcp.CallToolParams{
+		Name: RunCodeToolName,
+		Arguments: map[string]any{
+			"session": "v01-e2e",
+			"code": `
+				const kept = "alive";
+				let counter = 10;
+				const fs = require("fs");
+				const avail = require.available();
+				const h = help();
+				const doc = await fs.read("big.log");
+				const errorLines = doc.content.split("\n").filter(l => l.startsWith("ERROR"));
+				function recurse(n) { return n <= 0 ? 0 : 1 + recurse(n - 1); }
+				const depth400 = recurse(400);
+				({
+					bytes: doc.content.length,
+					errorCount: errorLines.length,
+					depth400,
+					hasFs: avail.includes("fs"),
+					hasHelp: typeof h === "string" && h.includes("fs")
+				})
+			`,
+		},
+	})
+	if err != nil || rWork.IsError {
+		t.Fatalf("multi-MB & introspection turn failed: res=%+v err=%v", rWork, err)
+	}
+	outWork := decodeRunCodeOutput(t, rWork)
+	mw := outWork.Result.(map[string]any)
+	if mw["bytes"].(float64) < 1024*1024 || mw["errorCount"] != float64(4) || mw["depth400"] != float64(400) || mw["hasFs"] != true || mw["hasHelp"] != true {
+		t.Fatalf("unexpected multi-MB/introspection summary: %+v", mw)
+	}
+
+	// 3. Infinite recursion returns recoverable RangeError while keeping session alive.
+	rStack, err := cs1.CallTool(ctx, &mcp.CallToolParams{
+		Name:      RunCodeToolName,
+		Arguments: map[string]any{"session": "v01-e2e", "code": `function boom() { return 1 + boom(); } boom()`},
+	})
+	if err != nil || !rStack.IsError {
+		t.Fatalf("expected stack overflow runtime_error: res=%+v err=%v", rStack, err)
+	}
+	outStack := decodeRunCodeOutput(t, rStack)
+	if outStack.Status != "runtime_error" || outStack.SessionClosed {
+		t.Fatalf("expected recoverable runtime_error with SessionClosed=false, got %+v", outStack)
+	}
+
+	// 4. Soft interrupt via per-call timeout_ms preserves session and variables!
+	rTimeout, err := cs1.CallTool(ctx, &mcp.CallToolParams{
+		Name: RunCodeToolName,
+		Arguments: map[string]any{
+			"session":    "v01-e2e",
+			"timeout_ms": 80,
+			"code":       `while (true) {}`,
+		},
+	})
+	if err != nil || !rTimeout.IsError {
+		t.Fatalf("expected soft timeout error: res=%+v err=%v", rTimeout, err)
+	}
+	outTimeout := decodeRunCodeOutput(t, rTimeout)
+	if outTimeout.Status != "timeout" || outTimeout.SessionClosed {
+		t.Fatalf("expected soft timeout preserving session (SessionClosed=false), got %+v", outTimeout)
+	}
+
+	// 5. Large return value (> 64 KiB) is truncated at MCP egress while full value stays in _ for slicing!
+	rBigOut, err := cs1.CallTool(ctx, &mcp.CallToolParams{
+		Name:      RunCodeToolName,
+		Arguments: map[string]any{"session": "v01-e2e", "code": `"HEAD:" + "Q".repeat(90000) + ":TAIL"`},
+	})
+	if err != nil || rBigOut.IsError {
+		t.Fatalf("large output turn failed: res=%+v err=%v", rBigOut, err)
+	}
+	outBig := decodeRunCodeOutput(t, rBigOut)
+	if !outBig.Truncated || !strings.Contains(outBig.Notice, "available in _") {
+		t.Fatalf("expected truncated=true with _ slicing hint, got %+v", outBig)
+	}
+
+	rVerifyAfter, err := cs1.CallTool(ctx, &mcp.CallToolParams{
+		Name: RunCodeToolName,
+		Arguments: map[string]any{
+			"session": "v01-e2e",
+			"code":    `({ kept, counter, fullLen: _.length, tail: _.slice(-5) })`,
+		},
+	})
+	if err != nil || rVerifyAfter.IsError {
+		t.Fatalf("post-timeout & _ slice turn failed: res=%+v err=%v", rVerifyAfter, err)
+	}
+	ma := decodeRunCodeOutput(t, rVerifyAfter).Result.(map[string]any)
+	if ma["kept"] != "alive" || ma["counter"] != float64(10) || ma["fullLen"] != float64(90010) || ma["tail"] != ":TAIL" {
+		t.Fatalf("post-timeout variables or _ slicing mismatch: %+v", ma)
+	}
+
+	// 6. Restart server -> Beat 1 archive notice -> Beat 2 session.restore() preserves const & let!
+	cleanup1()
+
+	srv2, closePresets2 := buildCodingServer(t)
+	defer closePresets2()
+	cs2, _, cleanup2 := connectTestClient(t, srv2)
+	defer cleanup2()
+
+	rWake1, err := cs2.CallTool(ctx, &mcp.CallToolParams{
+		Name:      RunCodeToolName,
+		Arguments: map[string]any{"session": "v01-e2e", "code": `kept`},
+	})
+	if err != nil || rWake1.IsError {
+		t.Fatalf("wake beat 1 failed: res=%+v err=%v", rWake1, err)
+	}
+	outWake1 := decodeRunCodeOutput(t, rWake1)
+	if outWake1.Status != "session_archived" || outWake1.SessionID != outWork.SessionID || outWake1.VMGeneration != 2 {
+		t.Fatalf("unexpected wake beat 1: %+v", outWake1)
+	}
+
+	rWake2, err := cs2.CallTool(ctx, &mcp.CallToolParams{
+		Name: RunCodeToolName,
+		Arguments: map[string]any{
+			"session": "v01-e2e",
+			"code": `
+				await session.restore(["kept", "counter"]);
+				let keptIsConst = false;
+				try { kept = "mutated"; } catch (e) { keptIsConst = e instanceof TypeError; }
+				counter = 20;
+				({ kept, counter, keptIsConst })
+			`,
+		},
+	})
+	if err != nil || rWake2.IsError {
+		t.Fatalf("wake beat 2 restore failed: res=%+v err=%v", rWake2, err)
+	}
+	mw2 := decodeRunCodeOutput(t, rWake2).Result.(map[string]any)
+	if mw2["kept"] != "alive" || mw2["counter"] != float64(20) || mw2["keptIsConst"] != true {
+		t.Fatalf("unexpected restored state on beat 2: %+v", mw2)
 	}
 }

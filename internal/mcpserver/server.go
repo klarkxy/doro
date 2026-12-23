@@ -386,12 +386,11 @@ func New(cfg Config) (*Server, error) {
 			cleanup = perVMCleanup
 		}
 		return newMCPSessionVM(ctx, mcpVMBuildConfig{
-			ModeOpts:       baseModeOpts,
-			BaseRegistry:   baseReg,
-			Cleanup:        cleanup,
-			HostMgr:        hostMgr,
-			Spec:           spec,
-			VirtualModules: virtualModules,
+			ModeOpts:     baseModeOpts,
+			BaseRegistry: baseReg,
+			Cleanup:      cleanup,
+			HostMgr:      hostMgr,
+			Spec:         spec,
 		})
 	}
 
@@ -863,7 +862,11 @@ func appendTruncationHint(notice string, res mode.Result, named bool) string {
 	}
 	var hint string
 	if named {
-		hint = "Output was truncated to fit the MCP response budget; assign large results to a named-session variable and slice or summarize them in a follow-up turn."
+		if res.TurnSeq > 0 {
+			hint = fmt.Sprintf("Output was truncated to fit the MCP response budget; the full untruncated value remains available in _ (and _%d) or in named-session variables for slicing.", res.TurnSeq)
+		} else {
+			hint = "Output was truncated to fit the MCP response budget; the full untruncated value remains available in _ or in named-session variables for slicing."
+		}
 	} else {
 		hint = "Output was truncated to fit the MCP response budget; use a named session to retain and slice large values across turns."
 	}

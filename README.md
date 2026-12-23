@@ -40,6 +40,45 @@ failures.map(row => row.name)
 - **Secrets 原则**：v0.1 中 doro 自身模型 API key（`DORO_API_KEY`、`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`OPENAI_API_KEY`、`GEMINI_API_KEY` 及当前生效配置的模型 key）绝不进入窗口、会话记录、`process.env` 或子进程环境，仅通过用户级配置文件或环境变量提供，输出中若出现原值自动打码为 `***`（其他无关环境变量在 v0.1 保持原样，完整 secrets 句柄见 [#82](https://github.com/klarkxy/doro/issues/82)）；会话内容中的敏感信息过滤交给个人网关，doro 本身不处理。
 - **Subagent 客户端边界**：多 Agent / 子 Agent 协作能力限定在 TUI / GUI 客户端演进；`doro mcp` 与 `doro acp` 不开放 subagent 能力，编排权归上游 Harness。
 
+## 安装与校验
+
+`doro` 以纯 Go（`CGO_ENABLED=0`）单文件二进制分发，无 Node.js / Python / npm 等外部运行时依赖。从 [GitHub Releases](https://github.com/klarkxy/doro/releases) 下载对应平台文件及 `SHA256SUMS.txt`：
+
+- **Windows**：`doro-windows-amd64.exe`、`doro-windows-arm64.exe`
+- **macOS**：`doro-darwin-arm64`、`doro-darwin-amd64`
+- **Linux**：`doro-linux-amd64`、`doro-linux-arm64`
+
+~~~sh
+# Linux / macOS 校验并安装
+sha256sum -c --ignore-missing SHA256SUMS.txt   # macOS 可用 shasum -a 256 -c --ignore-missing SHA256SUMS.txt
+chmod +x doro-linux-amd64 && mv doro-linux-amd64 /usr/local/bin/doro
+doro version
+~~~
+
+~~~powershell
+# Windows (PowerShell) 校验并运行
+Get-FileHash .\doro-windows-amd64.exe -Algorithm SHA256
+.\doro-windows-amd64.exe version
+~~~
+
+> 发布遵循双 module 独立打标：CLI 二进制发布标签为 `vX.Y.Z`，运行时库模块标签为 `mode/vX.Y.Z`。
+
+## 多 Harness 快速接入（`doro mcp`）
+
+任意支持 MCP stdio 的 Agent Harness（Claude Code、Cursor、Codex、Antigravity、DeepSeek Harness 等）均可零代码接入单一工具 `run_code`；仓库在 [`integrations/`](integrations/README.md) 中提供现成模板与 Skill：
+
+- 通用 MCP 配置模板：[`integrations/.mcp.json`](integrations/.mcp.json)（或带完整池化/归档/护栏示例的 [`integrations/doro.mcp.example.json`](integrations/doro.mcp.example.json)）
+- 通用 Code Mode Skill：[`integrations/doro-code-mode/SKILL.md`](integrations/doro-code-mode/SKILL.md)
+- 各 Harness 分步接入指引：[`integrations/README.md`](integrations/README.md)
+
+~~~sh
+# 使用配置文件启动 doro mcp（默认零模块，须显式开启 --trust-mode）
+doro mcp --config integrations/doro.mcp.example.json --trust-mode
+
+# 或直接以预设启动（ACP 编辑器集成可用 doro acp）
+doro mcp --preset coding --workdir . --trust-mode
+~~~
+
 ## 构建与运行
 
 需要 Go >= 1.26，纯 Go（`CGO_ENABLED=0`），仓库包含两个 module：
@@ -55,19 +94,19 @@ go test -count=1 ./... && (cd mode && go test -count=1 ./...)
 CGO_ENABLED=0 go build -o doro .
 ./doro smoke
 
-# 直接打开窗口（v0.1 目标：未配置模型时即为纯 JS REPL，待 #80 合入；当前主干纯窗口可运行 ./doro repl，Agent 交互运行 ./doro --preset coding）
+# 直接打开窗口（未配置模型时为纯 JS REPL；配置模型后人与 doro 共用同一窗口）
 ./doro
-./doro repl
+./doro --preset coding
 
 # 一次性任务并以 NDJSON 输出事件流
 ./doro -p "检查当前仓库测试状态" --preset coding --json
 
-# 不经模型直接运行脚本
+# 不经模型直接运行脚本（支持 $、cd/pwd/glob、process）
 ./doro run script.js
 
 # 启动 MCP run_code 服务（stdio，不读取模型配置，默认零模块；--modules-dir 须指向已存在目录）
-./doro mcp --preset coding
-./doro mcp --modules-dir ./modules
+./doro mcp --preset coding --trust-mode
+./doro mcp --modules-dir ./modules --trust-mode
 
 # 需要每次执行前人工确认时开启 --confirm；显式关闭默认 YOLO 可传 --trust-mode=false
 ./doro --preset coding --confirm

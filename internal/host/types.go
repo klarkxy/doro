@@ -26,6 +26,10 @@ const (
 	// idle Hot session is automatically demoted to StateArchived. Zero disables TTL.
 	DefaultIdleTTL = 30 * time.Minute
 
+	// DefaultShutdownArchiveTimeout bounds archive hooks invoked during Manager.Close
+	// so a slow or stuck persistence store cannot hang host shutdown indefinitely.
+	DefaultShutdownArchiveTimeout = 10 * time.Second
+
 	// StatusSessionArchived is returned by Submit under WakeTwoBeat when a request
 	// hits an Archived session: a fresh VM is attached to the logical session, the
 	// submitted code is NOT executed on this turn, and the caller is notified.
@@ -40,11 +44,14 @@ var (
 	ErrPoolBusy = errors.New("host: hot VM pool is busy")
 
 	// ErrSessionBusy indicates the target logical session is currently executing
-	// another foreground turn or lifecycle transition.
+	// another foreground turn or exclusive lifecycle transition.
 	ErrSessionBusy = errors.New("host: session is busy")
 
 	// ErrSessionNotFound indicates no active or archived logical session exists for the key.
 	ErrSessionNotFound = errors.New("host: session not found")
+
+	// ErrSessionClosed indicates the target logical session was concurrently closed.
+	ErrSessionClosed = errors.New("host: session is closed")
 
 	// ErrInvalidSessionName indicates an empty or invalid logical session name.
 	ErrInvalidSessionName = errors.New("host: invalid session name")
@@ -77,11 +84,20 @@ type SessionKey struct {
 	Name      string `json:"name"`
 }
 
-// Normalize trims surrounding whitespace from Namespace and Name.
+// Normalize trims surrounding whitespace from Namespace and Name and detaches
+// backing string memory so short names never pin large padded buffers.
 func (k SessionKey) Normalize() SessionKey {
+	ns := strings.TrimSpace(k.Namespace)
+	if ns != "" {
+		ns = strings.Clone(ns)
+	}
+	name := strings.TrimSpace(k.Name)
+	if name != "" {
+		name = strings.Clone(name)
+	}
 	return SessionKey{
-		Namespace: strings.TrimSpace(k.Namespace),
-		Name:      strings.TrimSpace(k.Name),
+		Namespace: ns,
+		Name:      name,
 	}
 }
 
@@ -93,7 +109,9 @@ func (k SessionKey) Validate() error {
 	return nil
 }
 
-// String returns a human-readable key identifier.
+// String returns a human-readable display identifier for logs and notices.
+// File-backed ArchiveStore implementations should encode Namespace and Name separately
+// (e.g. via hashing or length-prefixed encoding) rather than using String() as a path.
 func (k SessionKey) String() string {
 	n := k.Normalize()
 	if n.Namespace == "" {
@@ -141,8 +159,11 @@ const (
 	// WakeTwoBeat attaches a fresh VM to the archived logical session (incrementing
 	// VMGeneration) so the session transitions back to StateHot, but does NOT execute
 	// the submitted code on this first turn. Instead Submit returns StatusSessionArchived
-	// with Archive metadata and Notice so model clients (e.g. MCP) can react before
+	// with PreviousArchive and Notice so model clients (e.g. MCP) can react before
 	// executing on the next turn without extra parameters.
+	//
+	// If the newly woken VM is evicted again by LRU/IdleTTL before the model sends
+	// Beat 2, Beat 2 still executes directly rather than looping on StatusSessionArchived.
 	WakeTwoBeat
 )
 
@@ -270,6 +291,8 @@ type SubmitOptions struct {
 }
 
 // SubmitResult describes the outcome of Manager.Submit or Manager.RunEphemeral.
+// SessionID is always the stable logical Session identity across VM generations;
+// VMID and Result.SessionID identify the physical VM instance for that turn.
 type SubmitResult struct {
 	SessionID       string         `json:"session_id,omitempty"`
 	Key             SessionKey     `json:"key,omitempty"`
@@ -298,11 +321,40 @@ func cloneStringMap(in map[string]string) map[string]string {
 	return maps.Clone(in)
 }
 
-func cloneAnyMap(in map[string]any) map[string]any {
+func deepCloneAnyMap(in map[string]any) map[string]any {
 	if len(in) == 0 {
 		return nil
 	}
-	return maps.Clone(in)
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		out[k] = deepCloneAny(v)
+	}
+	return out
+}
+
+func deepCloneAny(v any) any {
+	switch val := v.(type) {
+	case map[string]any:
+		return deepCloneAnyMap(val)
+	case map[string]string:
+		return cloneStringMap(val)
+	case []any:
+		if val == nil {
+			return nil
+		}
+		out := make([]any, len(val))
+		for i, elem := range val {
+			out[i] = deepCloneAny(elem)
+		}
+		return out
+	case []string:
+		if val == nil {
+			return nil
+		}
+		return append([]string(nil), val...)
+	default:
+		return v
+	}
 }
 
 func cloneArchiveRecord(in *ArchiveRecord) *ArchiveRecord {
@@ -313,13 +365,43 @@ func cloneArchiveRecord(in *ArchiveRecord) *ArchiveRecord {
 	if len(in.Bindings) > 0 {
 		cp.Bindings = append([]BindingSummary(nil), in.Bindings...)
 	}
-	cp.Extra = cloneAnyMap(in.Extra)
+	cp.Extra = deepCloneAnyMap(in.Extra)
 	return &cp
+}
+
+func mergeArchiveRecord(base ArchiveRecord, enriched *ArchiveRecord) ArchiveRecord {
+	if enriched == nil {
+		return base
+	}
+	merged := *cloneArchiveRecord(enriched)
+	if merged.ArchivedAt.IsZero() {
+		merged.ArchivedAt = base.ArchivedAt
+	}
+	if merged.Reason == "" {
+		merged.Reason = base.Reason
+	}
+	if merged.VMGeneration == 0 {
+		merged.VMGeneration = base.VMGeneration
+	}
+	if merged.Note == "" {
+		merged.Note = base.Note
+	}
+	return merged
 }
 
 func cloneHistory(in []TurnRecord) []TurnRecord {
 	if len(in) == 0 {
 		return nil
+	}
+	return append([]TurnRecord(nil), in...)
+}
+
+func trimAndCloneHistory(in []TurnRecord, maxEntries int) []TurnRecord {
+	if len(in) == 0 {
+		return nil
+	}
+	if maxEntries > 0 && len(in) > maxEntries {
+		in = in[len(in)-maxEntries:]
 	}
 	return append([]TurnRecord(nil), in...)
 }

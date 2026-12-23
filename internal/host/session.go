@@ -24,7 +24,11 @@ const (
 	opClosing
 )
 
-const maxTurnSummaryBytes = 256
+const (
+	maxTurnSummaryBytes     = 256
+	maxNoticeBindingNames   = 16
+	maxNoticeBindingsBytes  = 1024
+)
 
 var logicalIDCounter atomic.Uint64
 
@@ -42,7 +46,7 @@ type logicalSession struct {
 	id            string
 	key           SessionKey
 	state         SessionState
-	vm            VM
+	vm            *managedVM
 	vmGen         int
 	hasHotSlot    bool
 	turnCount     int
@@ -54,9 +58,19 @@ type logicalSession struct {
 	lastActiveSeq uint64
 	lastArchive   *ArchiveRecord
 
-	busy   bool
-	opKind sessionOpKind
-	opDone chan struct{}
+	// Two-beat wake continuity: if Beat 1 already warned the caller and the fresh VM
+	// is evicted again by LRU/IdleTTL before Beat 2 arrives (turnCount unchanged),
+	// Beat 2 executes directly instead of looping on StatusSessionArchived.
+	twoBeatPending     bool
+	twoBeatTurn        int
+	twoBeatPrevArchive *ArchiveRecord
+
+	busy         bool
+	busyDone     chan struct{}
+	submitCancel func()
+	closing      bool
+	opKind       sessionOpKind
+	opDone       chan struct{}
 }
 
 func (s *logicalSession) isInitializedLocked() bool {
@@ -64,7 +78,7 @@ func (s *logicalSession) isInitializedLocked() bool {
 }
 
 func (s *logicalSession) isEvictableIdleLocked() bool {
-	return s.state == StateHot && !s.busy && s.opKind == opNone && s.vm != nil
+	return s.state == StateHot && !s.busy && !s.closing && s.opKind == opNone && s.vm != nil
 }
 
 func (s *logicalSession) startOpLocked(kind sessionOpKind) chan struct{} {
@@ -82,6 +96,29 @@ func (s *logicalSession) finishOpLocked() {
 	}
 }
 
+func (s *logicalSession) beginBusyLocked() {
+	s.busy = true
+	if s.busyDone == nil {
+		s.busyDone = make(chan struct{})
+	}
+}
+
+func (s *logicalSession) endBusyLocked() {
+	s.busy = false
+	s.submitCancel = nil
+	if s.busyDone != nil {
+		close(s.busyDone)
+		s.busyDone = nil
+	}
+}
+
+func (s *logicalSession) vmIDLocked() string {
+	if s.vm == nil {
+		return ""
+	}
+	return s.vm.id
+}
+
 func (s *logicalSession) vmSpecLocked(nextGen int) VMSpec {
 	return VMSpec{
 		SessionID:    s.id,
@@ -94,15 +131,11 @@ func (s *logicalSession) vmSpecLocked(nextGen int) VMSpec {
 }
 
 func (s *logicalSession) snapshotLocked() SessionSnapshot {
-	var vmID string
-	if s.vm != nil {
-		vmID = s.vm.ID()
-	}
 	return SessionSnapshot{
 		SessionID:    s.id,
 		Key:          s.key,
 		State:        s.state,
-		VMID:         vmID,
+		VMID:         s.vmIDLocked(),
 		VMGeneration: s.vmGen,
 		TurnCount:    s.turnCount,
 		Busy:         s.busy,
@@ -131,12 +164,21 @@ func (s *logicalSession) persistedLocked(rec ArchiveRecord) PersistedSession {
 }
 
 func (s *logicalSession) recordTurnLocked(rec TurnRecord, maxHistory int) {
-	s.history = append(s.history, rec)
-	if maxHistory > 0 && len(s.history) > maxHistory {
-		trimmed := make([]TurnRecord, maxHistory)
-		copy(trimmed, s.history[len(s.history)-maxHistory:])
-		s.history = trimmed
+	if maxHistory > 0 && len(s.history) >= maxHistory {
+		// Shift in-place when at capacity to avoid O(maxHistory) reallocation every turn.
+		if len(s.history) > maxHistory {
+			trim := len(s.history) - maxHistory + 1
+			copy(s.history, s.history[trim:])
+			clear(s.history[len(s.history)-trim:])
+			s.history = s.history[:maxHistory-1]
+			s.history = append(s.history, rec)
+			return
+		}
+		copy(s.history, s.history[1:])
+		s.history[len(s.history)-1] = rec
+		return
 	}
+	s.history = append(s.history, rec)
 }
 
 func summarizeModeResult(res mode.Result) (summary string, errMsg string) {
@@ -179,7 +221,6 @@ func truncateUTF8(s string, maxBytes int) string {
 		cut = i
 	}
 	if cut == 0 {
-		// Single rune exceeds limit; fall back cleanly.
 		_, size := utf8.DecodeRuneInString(s)
 		if size <= maxBytes {
 			return s[:size]
@@ -204,16 +245,59 @@ func formatWakeNotice(key SessionKey, prev *ArchiveRecord, newGen int, codeExecu
 		}
 	}
 	if !codeExecuted {
-		fmt.Fprintf(&b, ". Your code was not executed on this turn; a fresh VM (generation %d) is now attached to the same logical session with CWD, environment, and history preserved. Send your next turn to continue.", newGen)
+		fmt.Fprintf(&b, ". Your code was not executed on this turn; a fresh empty VM (generation %d) is now attached to the same logical session with CWD, environment, and public history preserved (previous top-level variables are not preloaded). Inspect prior turns via session.history() or restore saved bindings on demand via session.restore(), then send your next turn to continue.", newGen)
 	} else {
-		fmt.Fprintf(&b, ". A fresh VM (generation %d) was attached to the same logical session with CWD, environment, and history preserved.", newGen)
+		fmt.Fprintf(&b, ". A fresh empty VM (generation %d) was attached to the same logical session with CWD, environment, and public history preserved (previous top-level variables are not preloaded; inspect prior turns via session.history() or restore via session.restore()).", newGen)
 	}
+
 	if prev != nil && len(prev.Bindings) > 0 {
-		names := make([]string, 0, len(prev.Bindings))
+		var restorable, dropped []string
 		for _, binding := range prev.Bindings {
-			names = append(names, binding.Name)
+			if binding.Restorable {
+				restorable = append(restorable, binding.Name)
+			} else if binding.DroppedReason != "" {
+				dropped = append(dropped, fmt.Sprintf("%s (%s)", binding.Name, binding.DroppedReason))
+			} else {
+				dropped = append(dropped, binding.Name)
+			}
 		}
-		fmt.Fprintf(&b, " Previous top-level bindings: %s.", strings.Join(names, ", "))
+		if len(restorable) > 0 {
+			fmt.Fprintf(&b, " Restorable previous bindings: %s.", formatBoundedList(restorable))
+		}
+		if len(dropped) > 0 {
+			fmt.Fprintf(&b, " Non-restorable previous bindings: %s.", formatBoundedList(dropped))
+		}
+	}
+	return b.String()
+}
+
+func formatBoundedList(items []string) string {
+	if len(items) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	shown := 0
+	for i, item := range items {
+		if shown >= maxNoticeBindingNames {
+			break
+		}
+		sep := ""
+		if i > 0 {
+			sep = ", "
+		}
+		if b.Len()+len(sep)+len(item) > maxNoticeBindingsBytes {
+			if shown == 0 {
+				b.WriteString(truncateUTF8(item, maxNoticeBindingsBytes))
+				shown = 1
+			}
+			break
+		}
+		b.WriteString(sep)
+		b.WriteString(item)
+		shown++
+	}
+	if remaining := len(items) - shown; remaining > 0 {
+		fmt.Fprintf(&b, " (+%d more)", remaining)
 	}
 	return b.String()
 }

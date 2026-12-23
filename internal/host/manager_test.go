@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -1048,12 +1051,12 @@ func TestManager_ConcurrencyStress(t *testing.T) {
 						policy = host.WakeTwoBeat
 					}
 					_, err := mgr.Submit(ctx, key, mode.Request{Code: `1 + 2`}, host.SubmitOptions{WakePolicy: policy})
-					if err != nil && !errors.Is(err, host.ErrSessionBusy) && !errors.Is(err, host.ErrPoolBusy) && !errors.Is(err, host.ErrHostClosed) && !errors.Is(err, mode.ErrClosed) && !errors.Is(err, host.ErrSessionNotFound) {
+					if err != nil && !errors.Is(err, host.ErrSessionBusy) && !errors.Is(err, host.ErrPoolBusy) && !errors.Is(err, host.ErrHostClosed) && !errors.Is(err, host.ErrSessionClosed) && !errors.Is(err, mode.ErrClosed) && !errors.Is(err, host.ErrSessionNotFound) {
 						errs <- fmt.Errorf("submit %s: %w", key, err)
 					}
 				case 3:
 					_, err := mgr.Acquire(ctx, key, host.AcquireOptions{})
-					if err != nil && !errors.Is(err, host.ErrPoolBusy) && !errors.Is(err, host.ErrHostClosed) && !errors.Is(err, host.ErrSessionNotFound) {
+					if err != nil && !errors.Is(err, host.ErrPoolBusy) && !errors.Is(err, host.ErrHostClosed) && !errors.Is(err, host.ErrSessionClosed) && !errors.Is(err, host.ErrSessionNotFound) {
 						errs <- fmt.Errorf("acquire %s: %w", key, err)
 					}
 				case 4:
@@ -1069,7 +1072,7 @@ func TestManager_ConcurrencyStress(t *testing.T) {
 						}
 					} else {
 						_, err := mgr.Reset(ctx, key)
-						if err != nil && !errors.Is(err, host.ErrSessionBusy) && !errors.Is(err, host.ErrPoolBusy) && !errors.Is(err, host.ErrSessionNotFound) && !errors.Is(err, host.ErrHostClosed) {
+						if err != nil && !errors.Is(err, host.ErrSessionBusy) && !errors.Is(err, host.ErrPoolBusy) && !errors.Is(err, host.ErrSessionNotFound) && !errors.Is(err, host.ErrSessionClosed) && !errors.Is(err, host.ErrHostClosed) {
 							errs <- fmt.Errorf("reset %s: %w", key, err)
 						}
 					}
@@ -1207,5 +1210,535 @@ func TestManager_CloseBusySessionAndCloseManagerWhileBusy(t *testing.T) {
 	}
 	if err := mgr.Close(); err != nil {
 		t.Fatalf("mgr.Close: %v", err)
+	}
+}
+
+
+// ctxOnlyVM blocks in Submit strictly on ctx.Done() and does NOT interrupt Submit in Close(),
+// verifying Manager.Close cancels Submit and RunEphemeral via closeCtx (P1 #1).
+type ctxOnlyVM struct {
+	id      string
+	entered chan struct{}
+	closed  atomic.Bool
+	closeFn func() error
+}
+
+func (v *ctxOnlyVM) ID() string { return v.id }
+func (v *ctxOnlyVM) Submit(ctx context.Context, _ mode.Request) (mode.Result, error) {
+	select {
+	case <-v.entered:
+	default:
+		close(v.entered)
+	}
+	<-ctx.Done()
+	return mode.Result{SessionID: v.id, Status: mode.StatusCanceled}, ctx.Err()
+}
+func (v *ctxOnlyVM) Close() error {
+	if v.closeFn != nil {
+		if err := v.closeFn(); err != nil {
+			return err
+		}
+	}
+	v.closed.Store(true)
+	return nil
+}
+func (v *ctxOnlyVM) Closed() bool { return v.closed.Load() }
+
+func TestManager_CloseCancelsSubmitAndEphemeralViaContext(t *testing.T) {
+	namedVM := &ctxOnlyVM{id: "ctx-named", entered: make(chan struct{})}
+	ephVM := &ctxOnlyVM{id: "ctx-eph", entered: make(chan struct{})}
+
+	mgr, err := host.NewManager(host.Config{
+		MaxHotVMs: 4,
+		VMFactory: func(_ context.Context, spec host.VMSpec) (host.VM, error) {
+			if spec.Ephemeral {
+				return ephVM, nil
+			}
+			return namedVM, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	namedDone := make(chan error, 1)
+	go func() {
+		_, e := mgr.Submit(context.Background(), host.SessionKey{Name: "ctx-s"}, mode.Request{Code: "1"}, host.SubmitOptions{})
+		namedDone <- e
+	}()
+	ephDone := make(chan error, 1)
+	go func() {
+		_, e := mgr.RunEphemeral(context.Background(), mode.Request{Code: "1"}, host.EphemeralOptions{})
+		ephDone <- e
+	}()
+
+	<-namedVM.entered
+	<-ephVM.entered
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- mgr.Close() }()
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Manager.Close returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Manager.Close hung waiting for ctx-only VM Submit / RunEphemeral")
+	}
+
+	if err := <-namedDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("named Submit err = %v, want context.Canceled", err)
+	}
+	if err := <-ephDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("ephemeral Submit err = %v, want context.Canceled", err)
+	}
+}
+
+// Verifies CloseSession tombstone prevents concurrent Submit from resurrecting a closed SessionID
+// from ArchiveStore while Delete is in flight (P1 #2), and closing a disk-only archive returns nil (P3 #36).
+func TestManager_CloseSessionTombstonePreventsResurrectionAndClosesDiskOnly(t *testing.T) {
+	store := newMemoryArchiveStore()
+	deleteEntered := make(chan struct{})
+	deleteRelease := make(chan struct{})
+	var interceptDelete atomic.Bool
+
+	wrappedStore := &hookedArchiveStore{
+		inner: store,
+		onDelete: func(ctx context.Context, key host.SessionKey) error {
+			if interceptDelete.CompareAndSwap(true, false) {
+				close(deleteEntered)
+				<-deleteRelease
+			}
+			return store.Delete(ctx, key)
+		},
+	}
+
+	mgr, err := host.NewManager(host.Config{
+		MaxHotVMs:    4,
+		ArchiveStore: wrappedStore,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	key := host.SessionKey{Name: "tombstone"}
+	r1, err := mgr.Submit(context.Background(), key, mode.Request{Code: `1`}, host.SubmitOptions{})
+	if err != nil {
+		t.Fatalf("submit 1: %v", err)
+	}
+	if _, err := mgr.Archive(context.Background(), key, host.ArchiveReasonManual); err != nil {
+		t.Fatalf("archive: %v", err)
+	}
+	// Wake again so disk store still holds the old archive while session is Hot.
+	if _, err := mgr.Acquire(context.Background(), key, host.AcquireOptions{}); err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+
+	interceptDelete.Store(true)
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- mgr.CloseSession(context.Background(), key) }()
+
+	<-deleteEntered
+
+	// Start concurrent Submit while Delete is blocked: must wait on tombstone and NOT resurrect r1.SessionID!
+	resCh := make(chan host.SubmitResult, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		r, e := mgr.Submit(context.Background(), key, mode.Request{Code: `2`}, host.SubmitOptions{})
+		resCh <- r
+		errCh <- e
+	}()
+
+	time.Sleep(30 * time.Millisecond)
+	close(deleteRelease)
+
+	if err := <-closeDone; err != nil {
+		t.Fatalf("CloseSession: %v", err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("concurrent Submit: %v", err)
+	}
+	r2 := <-resCh
+	if r2.SessionID == r1.SessionID || r2.VMGeneration != 1 || r2.WokeFromArchive {
+		t.Fatalf("closed session was resurrected from disk: r1=%+v r2=%+v", r1, r2)
+	}
+
+	// Disk-only CloseSession test: seed archive in store for a key not loaded in memory.
+	diskKey := host.SessionKey{Name: "disk-only-session"}
+	_, _ = store.Save(context.Background(), host.PersistedSession{
+		SessionID:    "sess_disk_only",
+		Key:          diskKey,
+		VMGeneration: 2,
+		Archive:      host.ArchiveRecord{Reason: host.ArchiveReasonHostShutdown, VMGeneration: 2},
+	}, nil)
+	if err := mgr.CloseSession(context.Background(), diskKey); err != nil {
+		t.Fatalf("CloseSession(disk-only) = %v, want nil", err)
+	}
+	if err := mgr.CloseSession(context.Background(), diskKey); !errors.Is(err, host.ErrSessionNotFound) {
+		t.Fatalf("second CloseSession(disk-only) = %v, want ErrSessionNotFound", err)
+	}
+}
+
+type hookedArchiveStore struct {
+	inner    *memoryArchiveStore
+	onSave   func(ctx context.Context, snap host.PersistedSession, vm host.VM) (*host.ArchiveRecord, error)
+	onDelete func(ctx context.Context, key host.SessionKey) error
+}
+
+func (h *hookedArchiveStore) Save(ctx context.Context, snap host.PersistedSession, vm host.VM) (*host.ArchiveRecord, error) {
+	if h.onSave != nil {
+		return h.onSave(ctx, snap, vm)
+	}
+	return h.inner.Save(ctx, snap, vm)
+}
+func (h *hookedArchiveStore) Load(ctx context.Context, key host.SessionKey) (*host.PersistedSession, error) {
+	return h.inner.Load(ctx, key)
+}
+func (h *hookedArchiveStore) Delete(ctx context.Context, key host.SessionKey) error {
+	if h.onDelete != nil {
+		return h.onDelete(ctx, key)
+	}
+	return h.inner.Delete(ctx, key)
+}
+
+// Verifies Manager.Close cancels closeCtx BEFORE waiting for a reaper blocked inside ArchiveStore.Save (P1 #3 & #4),
+// and bounds shutdown archive hooks via ShutdownArchiveTimeout.
+func TestManager_CloseUnblocksBlockedReaperAndBoundsShutdownArchive(t *testing.T) {
+	saveEntered := make(chan struct{})
+	store := &hookedArchiveStore{
+		inner: newMemoryArchiveStore(),
+		onSave: func(ctx context.Context, snap host.PersistedSession, vm host.VM) (*host.ArchiveRecord, error) {
+			select {
+			case <-saveEntered:
+			default:
+				close(saveEntered)
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+
+	mgr, err := host.NewManager(host.Config{
+		MaxHotVMs:              4,
+		IdleTTL:                30 * time.Millisecond,
+		ReapInterval:           10 * time.Millisecond,
+		ShutdownArchiveTimeout: 80 * time.Millisecond,
+		ArchiveStore:           store,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	if _, err := mgr.Submit(context.Background(), host.SessionKey{Name: "reap-stuck"}, mode.Request{Code: `1`}, host.SubmitOptions{}); err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+
+	// Wait until background reaper enters Save and blocks on ctx.Done().
+	select {
+	case <-saveEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("reaper never entered Save")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- mgr.Close() }()
+
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Manager.Close deadlocked with reaper blocked in ArchiveStore.Save")
+	}
+
+	// Also verify shutdown archival itself respects ShutdownArchiveTimeout when a Save hook blocks forever.
+	mgr2, err := host.NewManager(host.Config{
+		MaxHotVMs:              4,
+		IdleTTL:                0,
+		ShutdownArchiveTimeout: 80 * time.Millisecond,
+		ArchiveStore: &hookedArchiveStore{
+			inner: newMemoryArchiveStore(),
+			onSave: func(ctx context.Context, _ host.PersistedSession, _ host.VM) (*host.ArchiveRecord, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager 2: %v", err)
+	}
+	if _, err := mgr2.Submit(context.Background(), host.SessionKey{Name: "shutdown-stuck"}, mode.Request{Code: `1`}, host.SubmitOptions{}); err != nil {
+		t.Fatalf("submit 2: %v", err)
+	}
+
+	start := time.Now()
+	closeErr := mgr2.Close()
+	elapsed := time.Since(start)
+	if !errors.Is(closeErr, context.DeadlineExceeded) {
+		t.Fatalf("Manager.Close err = %v, want context.DeadlineExceeded", closeErr)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("Manager.Close took %v, expected bounded ~80ms shutdown timeout", elapsed)
+	}
+}
+
+// Verifies panic safety across VM.Submit, VM.Closed, VMFactory, and ArchiveObserver (P1 #5 & #6).
+type panicVM struct {
+	id           string
+	panicSubmit  bool
+	panicClosed  bool
+	closedCalled atomic.Bool
+}
+
+func (p *panicVM) ID() string { return p.id }
+func (p *panicVM) Submit(context.Context, mode.Request) (mode.Result, error) {
+	if p.panicSubmit {
+		panic("boom-submit")
+	}
+	return mode.Result{SessionID: p.id, Status: mode.StatusCompleted}, nil
+}
+func (p *panicVM) Close() error {
+	p.closedCalled.Store(true)
+	return nil
+}
+func (p *panicVM) Closed() bool {
+	if p.panicClosed {
+		panic("boom-closed")
+	}
+	return p.closedCalled.Load()
+}
+
+func TestManager_PanicSafetyLeavesNoDeadlockOrLeakedSlots(t *testing.T) {
+	pvm := &panicVM{id: "pvm-1", panicSubmit: true}
+	var panicObserver atomic.Bool
+
+	mgr, err := host.NewManager(host.Config{
+		MaxHotVMs: 1,
+		VMFactory: func(_ context.Context, _ host.VMSpec) (host.VM, error) {
+			return pvm, nil
+		},
+		ArchiveObserver: host.ArchiveObserverFuncs{
+			BeforeArchive: func(context.Context, host.PersistedSession, host.VM) *host.ArchiveRecord {
+				if panicObserver.Load() {
+					panic("boom-observer")
+				}
+				return nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	key := host.SessionKey{Name: "panic-sess"}
+	func() {
+		defer func() { _ = recover() }()
+		_, _ = mgr.Submit(context.Background(), key, mode.Request{Code: "1"}, host.SubmitOptions{})
+	}()
+
+	// Manager must NOT be deadlocked and s.busy must be released!
+	st := mgr.Stats()
+	if st.BusyVMs != 0 || st.HotVMs != 1 {
+		t.Fatalf("expected busy released after VM.Submit panic, got %+v", st)
+	}
+
+	// Panic in VM.Closed() on next Submit must not deadlock Manager.
+	pvm.panicSubmit = false
+	pvm.panicClosed = true
+	func() {
+		defer func() { _ = recover() }()
+		_, _ = mgr.Submit(context.Background(), key, mode.Request{Code: "2"}, host.SubmitOptions{})
+	}()
+	pvm.panicClosed = false
+
+	// Panic in OnBeforeArchive must STILL close the physical VM, release the hot slot, and unblock opDone!
+	panicObserver.Store(true)
+	func() {
+		defer func() { _ = recover() }()
+		_, _ = mgr.Archive(context.Background(), key, host.ArchiveReasonManual)
+	}()
+	panicObserver.Store(false)
+
+	if !pvm.closedCalled.Load() {
+		t.Fatalf("physical VM was not closed after OnBeforeArchive panic")
+	}
+	if st := mgr.Stats(); st.HotVMs != 0 || st.ArchivedSessions != 1 {
+		t.Fatalf("hot slot or state corrupted after archive hook panic: %+v", st)
+	}
+}
+
+// Verifies PresetVMFactory materializes VMSpec.CWD and VMSpec.Env across creation, archive wake, and Reset (P1 #7).
+func TestPresetVMFactory_MaterializesCWDAndEnvAcrossGenerations(t *testing.T) {
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	if err := writeTestFile(dirA, "marker.txt", "from-dir-A"); err != nil {
+		t.Fatalf("write dirA: %v", err)
+	}
+	if err := writeTestFile(dirB, "marker.txt", "from-dir-B"); err != nil {
+		t.Fatalf("write dirB: %v", err)
+	}
+
+	presetReg := preset.NewRegistry()
+	if err := presetReg.Register(preset.NewCodingPreset()); err != nil {
+		t.Fatalf("register coding preset: %v", err)
+	}
+
+	mgr, err := host.NewManager(host.Config{
+		MaxHotVMs:  4,
+		DefaultCWD: dirA,
+		VMFactory: host.PresetVMFactory(host.PresetVMConfig{
+			Registry:  presetReg,
+			Presets:   []string{preset.CodingPresetName},
+			TrustMode: true,
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	key := host.SessionKey{Name: "preset-env"}
+	r1, err := mgr.Submit(context.Background(), key, mode.Request{
+		Code: `const fs = require("fs"); fs.read("marker.txt")`,
+	}, host.SubmitOptions{
+		CWD: dirA,
+		Env: map[string]string{"DORO_TEST_TAG": "gen1"},
+	})
+	if err != nil {
+		t.Fatalf("gen 1 fs.read: %v", err)
+	}
+	if !strings.Contains(fmt.Sprint(r1.Result.Value), "from-dir-A") {
+		t.Fatalf("gen 1 expected content from dirA, got %#v", r1.Result.Value)
+	}
+
+	// Update logical CWD to dirB and Env to gen2, then Archive and wake.
+	if _, err := mgr.UpdateEnvironment(key, &dirB, map[string]string{"DORO_TEST_TAG": "gen2"}, nil); err != nil {
+		t.Fatalf("UpdateEnvironment: %v", err)
+	}
+	if _, err := mgr.Archive(context.Background(), key, host.ArchiveReasonManual); err != nil {
+		t.Fatalf("Archive: %v", err)
+	}
+
+	r2, err := mgr.Submit(context.Background(), key, mode.Request{
+		Code: `const fs = require("fs"); fs.read("marker.txt")`,
+	}, host.SubmitOptions{WakePolicy: host.WakeDirect})
+	if err != nil {
+		t.Fatalf("gen 2 fs.read: %v", err)
+	}
+	if !strings.Contains(fmt.Sprint(r2.Result.Value), "from-dir-B") {
+		t.Fatalf("gen 2 did not materialize updated CWD dirB: got %#v", r2.Result.Value)
+	}
+
+	// Verify Reset also materializes updated CWD back to dirA.
+	if _, err := mgr.UpdateEnvironment(key, &dirA, nil, nil); err != nil {
+		t.Fatalf("UpdateEnvironment dirA: %v", err)
+	}
+	if _, err := mgr.Reset(context.Background(), key); err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+	r3, err := mgr.Submit(context.Background(), key, mode.Request{
+		Code: `const fs = require("fs"); fs.read("marker.txt")`,
+	}, host.SubmitOptions{})
+	if err != nil {
+		t.Fatalf("gen 3 fs.read: %v", err)
+	}
+	if !strings.Contains(fmt.Sprint(r3.Result.Value), "from-dir-A") {
+		t.Fatalf("gen 3 after Reset did not materialize dirA: got %#v", r3.Result.Value)
+	}
+}
+
+func writeTestFile(dir, name, content string) error {
+	return os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600)
+}
+
+// Verifies WakeTwoBeat does not loop if Beat 1's fresh VM is evicted by LRU before Beat 2 (P2 #10),
+// Result.SessionID matches VMID on Beat 1 (P2 #12), Notice distinguishes restorable vs dropped bindings (P3 #39/#40),
+// VMFactory (nil,nil) is rejected cleanly (P2 #21), and Extra deep-copy prevents aliasing (P2 #30).
+func TestManager_TwoBeatLRUContinuityNilFactoryAndExtraIsolation(t *testing.T) {
+	store := newMemoryArchiveStore()
+	store.onSave = func(_ context.Context, snap host.PersistedSession, _ host.VM) (*host.ArchiveRecord, error) {
+		rec := snap.Archive
+		rec.Bindings = []host.BindingSummary{
+			{Name: "data", Restorable: true, Type: "Array"},
+			{Name: "watcher", Restorable: false, Type: "Function", DroppedReason: "closure"},
+		}
+		rec.Extra = map[string]any{
+			"nested": map[string]any{"version": 1},
+		}
+		return &rec, nil
+	}
+
+	mgr, err := host.NewManager(host.Config{
+		MaxHotVMs:         1,
+		MaxHistoryEntries: 2,
+		ArchiveStore:      store,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	kA := host.SessionKey{Name: "alpha"}
+	kB := host.SessionKey{Name: "beta"}
+
+	if _, err := mgr.Submit(context.Background(), kA, mode.Request{Code: `1`}, host.SubmitOptions{WakePolicy: host.WakeTwoBeat}); err != nil {
+		t.Fatalf("alpha turn 1: %v", err)
+	}
+	// Evict alpha via beta (MaxHotVMs=1).
+	if _, err := mgr.Submit(context.Background(), kB, mode.Request{Code: `2`}, host.SubmitOptions{WakePolicy: host.WakeTwoBeat}); err != nil {
+		t.Fatalf("beta turn 1: %v", err)
+	}
+
+	// Beat 1 on alpha -> intercepted with StatusSessionArchived; Result.SessionID == VMID; rich Notice.
+	beat1, err := mgr.Submit(context.Background(), kA, mode.Request{Code: `throw new Error("no")`}, host.SubmitOptions{WakePolicy: host.WakeTwoBeat})
+	if err != nil {
+		t.Fatalf("beat1: %v", err)
+	}
+	if beat1.CodeExecuted || beat1.Result.Status != host.StatusSessionArchived || beat1.Result.SessionID != beat1.VMID {
+		t.Fatalf("beat1 mismatch: %+v", beat1)
+	}
+	if !strings.Contains(beat1.Notice, "Restorable previous bindings: data") || !strings.Contains(beat1.Notice, "watcher (closure)") {
+		t.Fatalf("beat1 Notice missing restorable/dropped details: %q", beat1.Notice)
+	}
+
+	// Mutate nested Extra on beat1 snapshot -> must NOT mutate Manager internal state!
+	beat1.PreviousArchive.Extra["nested"].(map[string]any)["version"] = 999
+	snapA, _ := mgr.Get(kA)
+	if snapA.LastArchive.Extra["nested"].(map[string]any)["version"] != 1 {
+		t.Fatalf("Extra deep copy failed: internal state was mutated")
+	}
+
+	// Evict alpha AGAIN with beta before Beat 2 arrives!
+	if _, err := mgr.Submit(context.Background(), kB, mode.Request{Code: `3`}, host.SubmitOptions{WakePolicy: host.WakeDirect}); err != nil {
+		t.Fatalf("beta evicts alpha before beat2: %v", err)
+	}
+
+	// Beat 2 on alpha MUST execute directly instead of looping on StatusSessionArchived!
+	beat2, err := mgr.Submit(context.Background(), kA, mode.Request{Code: `42`}, host.SubmitOptions{WakePolicy: host.WakeTwoBeat})
+	if err != nil || !beat2.CodeExecuted || beat2.Result.Value != int64(42) {
+		t.Fatalf("beat2 looped or failed after intermediate eviction: res=%+v err=%v", beat2, err)
+	}
+
+	// Verify (nil, nil) from VMFactory returns an error cleanly and never panics in RunEphemeral or leaks slots.
+	nilMgr, err := host.NewManager(host.Config{
+		MaxHotVMs: 1,
+		VMFactory: func(context.Context, host.VMSpec) (host.VM, error) {
+			return nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager(nil factory): %v", err)
+	}
+	defer nilMgr.Close()
+
+	if _, err := nilMgr.Acquire(context.Background(), host.SessionKey{Name: "x"}, host.AcquireOptions{}); err == nil {
+		t.Fatalf("expected error from (nil,nil) VMFactory on Acquire")
+	}
+	if _, err := nilMgr.RunEphemeral(context.Background(), mode.Request{Code: "1"}, host.EphemeralOptions{}); err == nil {
+		t.Fatalf("expected error from (nil,nil) VMFactory on RunEphemeral")
+	}
+	if st := nilMgr.Stats(); st.HotVMs != 0 || st.LogicalSessions != 0 {
+		t.Fatalf("nil VMFactory leaked slot/session: %+v", st)
 	}
 }

@@ -279,7 +279,9 @@ func (l *EventLoop) popAsyncScope() {
 	l.execScope = top.prevExec
 	l.mu.Lock()
 	l.runningScope = top.prevRunning
-	l.releaseScopeInterruptsLocked(top.scope)
+	if l.runningScope != top.scope {
+		l.releaseScopeInterruptsLocked(top.scope)
+	}
 	l.mu.Unlock()
 }
 
@@ -317,9 +319,13 @@ func (l *EventLoop) restoreScopeOnExit(stackBase int, prevExec, prevRunning, sco
 	l.mu.Lock()
 	l.runningScope = prevRunning
 	for _, s := range unwound {
-		l.releaseScopeInterruptsLocked(s)
+		if l.runningScope != s {
+			l.releaseScopeInterruptsLocked(s)
+		}
 	}
-	l.releaseScopeInterruptsLocked(scope)
+	if l.runningScope != scope {
+		l.releaseScopeInterruptsLocked(scope)
+	}
 	l.mu.Unlock()
 }
 

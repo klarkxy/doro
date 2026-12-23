@@ -101,6 +101,7 @@ type floorFrame struct {
 	depth         int
 	borrowed      bool
 	closing       bool
+	finishing     bool
 	popped        bool
 	activeTurn    bool
 	activeTurnID  uint64
@@ -163,12 +164,26 @@ func (s *Session) BorrowFloor(ctx context.Context, opts BorrowOptions, fn func(c
 	if engine.IsSyncHostCall(ctx) {
 		return nil, fmt.Errorf("%w: BorrowFloor cannot be called from a synchronous HostFunc on the event loop; use an async HostFunc", ErrInvalidInput)
 	}
+	if engine.IsBackgroundHostCall(ctx) {
+		return nil, &Error{
+			Status:  StatusBusy,
+			Message: "background host call cannot borrow session floor",
+		}
+	}
 	target := normalizeActor(opts.TargetActor)
 	if target == "" {
 		return nil, fmt.Errorf("%w: BorrowFloor TargetActor must not be empty", ErrInvalidInput)
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		status := StatusInterrupted
+		if errors.Is(err, context.DeadlineExceeded) {
+			status = StatusTimeout
+		}
+		return nil, &Error{
+			Status:  status,
+			Message: "cannot borrow floor with canceled context: " + err.Error(),
+			Cause:   err,
+		}
 	}
 
 	callerTok, hasTok := floorTokenFromContext(ctx)
@@ -186,7 +201,7 @@ func (s *Session) BorrowFloor(ctx context.Context, opts BorrowOptions, fn func(c
 		}
 	}
 	top := s.floor[len(s.floor)-1]
-	if !top.activeTurn || top.closing || (top.borrowCtx != nil && top.borrowCtx.Err() != nil) {
+	if !top.activeTurn || top.finishing || top.closing || (top.borrowCtx != nil && top.borrowCtx.Err() != nil) {
 		s.mu.Unlock()
 		return nil, &Error{
 			Status:  StatusBusy,
@@ -344,19 +359,31 @@ func (s *Session) closePoppedLocked(f *floorFrame) {
 }
 
 // detachFromIndexLocked atomically removes the suffix s.floor[startIdx:] while holding s.mu,
-// marking every removed frame closing and closing its poppedCh idempotently. Strictly
-// truncating a suffix preserves LIFO invariants and guarantees s.floor[i].depth == i.
-func (s *Session) detachFromIndexLocked(startIdx int) {
+// marking every removed frame closing, closing its poppedCh idempotently, and returning any
+// cancel funcs (and whether any detached frame still had an active JS turn) so the caller can
+// cancel them outside s.mu. Strictly truncating a suffix preserves LIFO invariants and
+// guarantees s.floor[i].depth == i.
+func (s *Session) detachFromIndexLocked(startIdx int) (cancels []context.CancelFunc, hadActiveTurn bool) {
 	if startIdx < 0 || startIdx >= len(s.floor) {
-		return
+		return nil, false
 	}
 	for i := len(s.floor) - 1; i >= startIdx; i-- {
 		f := s.floor[i]
 		f.closing = true
+		if f.activeTurn {
+			hadActiveTurn = true
+		}
+		if f.turnCancel != nil {
+			cancels = append(cancels, f.turnCancel)
+		}
+		if f.borrowCancel != nil {
+			cancels = append(cancels, f.borrowCancel)
+		}
 		s.closePoppedLocked(f)
 		s.floor[i] = nil
 	}
 	s.floor = s.floor[:startIdx]
+	return cancels, hadActiveTurn
 }
 
 // waitAndCancelChildrenAbove ensures any borrowed child frames strictly above frame
@@ -364,7 +391,7 @@ func (s *Session) detachFromIndexLocked(startIdx int) {
 // discipline even when an outer turn returns early or forgets to await ask()).
 // Wait is bounded by InterruptGrace and wakes on Session.Close so an uncooperative
 // BorrowFloor callback cannot hang the outer turn or Close() indefinitely; on timeout
-// the remaining suffix strictly above frame is atomically detached.
+// the remaining suffix strictly above frame is atomically detached and canceled.
 func (s *Session) waitAndCancelChildrenAbove(frame *floorFrame) {
 	grace := s.interruptGrace
 	if grace <= 0 {
@@ -376,6 +403,27 @@ func (s *Session) waitAndCancelChildrenAbove(frame *floorFrame) {
 			timer.Stop()
 		}
 	}()
+
+	detachAbove := func() {
+		var (
+			cancels   []context.CancelFunc
+			hadActive bool
+		)
+		s.mu.Lock()
+		if curIdx := s.indexOfFrameLocked(frame); curIdx >= 0 && curIdx < len(s.floor)-1 {
+			cancels, hadActive = s.detachFromIndexLocked(curIdx + 1)
+		}
+		s.mu.Unlock()
+		for _, c := range cancels {
+			c()
+		}
+		if hadActive {
+			// A detached child still had an active JS turn that did not unwind within
+			// InterruptGrace; escalate session closure immediately so parent Result.SessionClosed
+			// stays consistent with subsequent session state.
+			_ = s.closeWithWait(0)
+		}
+	}
 
 	for {
 		s.mu.Lock()
@@ -415,11 +463,7 @@ func (s *Session) waitAndCancelChildrenAbove(frame *floorFrame) {
 			case <-poppedCh:
 				continue
 			case <-timer.C:
-				s.mu.Lock()
-				if curIdx := s.indexOfFrameLocked(frame); curIdx >= 0 && curIdx < len(s.floor)-1 {
-					s.detachFromIndexLocked(curIdx + 1)
-				}
-				s.mu.Unlock()
+				detachAbove()
 				return
 			}
 		}
@@ -430,11 +474,7 @@ func (s *Session) waitAndCancelChildrenAbove(frame *floorFrame) {
 		case <-s.closedCh:
 			continue
 		case <-timer.C:
-			s.mu.Lock()
-			if curIdx := s.indexOfFrameLocked(frame); curIdx >= 0 && curIdx < len(s.floor)-1 {
-				s.detachFromIndexLocked(curIdx + 1)
-			}
-			s.mu.Unlock()
+			detachAbove()
 			return
 		}
 	}
@@ -444,13 +484,16 @@ func (s *Session) popFloorFrame(frame *floorFrame) {
 	s.waitAndCancelChildrenAbove(frame)
 
 	s.mu.Lock()
-	idx := s.indexOfFrameLocked(frame)
-	if idx >= 0 {
-		s.detachFromIndexLocked(idx)
+	var cancels []context.CancelFunc
+	if idx := s.indexOfFrameLocked(frame); idx >= 0 {
+		cancels, _ = s.detachFromIndexLocked(idx)
 	} else {
 		s.closePoppedLocked(frame)
 	}
 	s.mu.Unlock()
+	for _, c := range cancels {
+		c()
+	}
 }
 
 func (s *Session) indexOfFrameLocked(frame *floorFrame) int {

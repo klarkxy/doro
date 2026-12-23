@@ -177,6 +177,7 @@ func (r *Runtime) getScope(seq int64) *evalScope {
 }
 
 type syncHostCallKey struct{}
+type bgHostCallKey struct{}
 
 // IsSyncHostCall reports whether ctx was passed to a synchronous HostFunc handler
 // executing directly on the JS event loop goroutine.
@@ -188,14 +189,26 @@ func IsSyncHostCall(ctx context.Context) bool {
 	return v
 }
 
+// IsBackgroundHostCall reports whether ctx originated from a HostFunc invoked inside
+// a background execution context (e.g. a finished turn's timer or background continuation).
+func IsBackgroundHostCall(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(bgHostCallKey{}).(bool)
+	return v
+}
+
 func (r *Runtime) deriveCallContext() (context.Context, *evalScope, func()) {
 	var (
 		parent     context.Context
 		ownerScope *evalScope
+		isBg       bool
 	)
 	// When invoked from a prior completed turn's background timer callback while
 	// another foreground turn is suspended on await, do NOT bind to any foreground
-	// turn's ctx or abort scope.
+	// turn's ctx or abort scope, and tag the context as background so Session.BorrowFloor
+	// rejects floor borrows from background continuations.
 	if !r.loop.IsBackgroundExecution() {
 		seq := r.loop.CurrentExecScope()
 		ownerScope = r.getScope(seq)
@@ -205,7 +218,11 @@ func (r *Runtime) deriveCallContext() (context.Context, *evalScope, func()) {
 			} else {
 				parent = ownerScope.ctx
 			}
+		} else {
+			isBg = true
 		}
+	} else {
+		isBg = true
 	}
 	if parent == nil {
 		parent = r.baseCtx
@@ -214,6 +231,9 @@ func (r *Runtime) deriveCallContext() (context.Context, *evalScope, func()) {
 		parent = context.Background()
 	}
 	callCtx, cancel := context.WithCancel(parent)
+	if isBg {
+		callCtx = context.WithValue(callCtx, bgHostCallKey{}, true)
+	}
 	var stopAfter func() bool
 	if r.baseCtx != nil && parent != r.baseCtx {
 		stopAfter = context.AfterFunc(r.baseCtx, cancel)

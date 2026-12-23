@@ -1474,3 +1474,139 @@ func TestFloor_OnTurnEventInterruptPreventsExecution(t *testing.T) {
 		t.Fatalf("JS ran despite TurnEventStart cancel: (%+v, %v)", check, err)
 	}
 }
+
+func TestFloor_Round2P2GuardsBackgroundBorrowStaleTurnAndFinishingWindow(t *testing.T) {
+	// 1. Background timer HostFunc cannot borrow floor on top of another active foreground turn.
+	var sess *session.Session
+	bgBorrowErrCh := make(chan error, 1)
+	fgReady := make(chan struct{})
+	fgRelease := make(chan struct{})
+
+	reg := modules.NewStaticRegistry(nil)
+	_ = reg.RegisterNative("p", map[string]any{
+		"bgBorrow": session.NewFunc("p.bgBorrow", func(ctx context.Context, _ []any) (any, error) {
+			_, err := sess.BorrowFloor(ctx, session.BorrowOptions{TargetActor: "doro"}, func(c context.Context) (any, error) {
+				return "should-not-borrow", nil
+			})
+			bgBorrowErrCh <- err
+			return nil, err
+		}),
+		"hold": session.NewFunc("p.hold", func(ctx context.Context, _ []any) (any, error) {
+			close(fgReady)
+			select {
+			case <-fgRelease:
+				return "held", nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}),
+	})
+
+	var err error
+	sess, err = session.New(session.Options{Modules: reg})
+	if err != nil {
+		t.Fatalf("session.New: %v", err)
+	}
+	defer sess.Close()
+
+	// Schedule a background timer from turn 1 that will call bgBorrow() while turn 2 is active.
+	if _, err := sess.Submit(context.Background(), session.Request{
+		Actor: "user",
+		Code:  `setTimeout(() => { require("p").bgBorrow().catch(() => {}); }, 25); "armed"`,
+	}); err != nil {
+		t.Fatalf("turn 1: %v", err)
+	}
+
+	fgDone := make(chan error, 1)
+	go func() {
+		_, e := sess.Submit(context.Background(), session.Request{
+			Actor: "user",
+			Code:  `await require("p").hold()`,
+		})
+		fgDone <- e
+	}()
+	waitCh(t, fgReady, "fgReady")
+
+	select {
+	case bgErr := <-bgBorrowErrCh:
+		if !errors.Is(bgErr, session.ErrBusy) {
+			t.Fatalf("background BorrowFloor err = %v, want ErrBusy", bgErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("background BorrowFloor never ran")
+	}
+	close(fgRelease)
+	if e := <-fgDone; e != nil {
+		t.Fatalf("fg turn failed: %v", e)
+	}
+
+	// 2. Stale turn ctx (non-zero turnID) cannot Submit on an idle borrowed frame;
+	//    pre-canceled BorrowFloor returns structured *session.Error;
+	//    BorrowFloor during TurnEventEnd (frame.finishing == true) returns ErrBusy.
+	var (
+		sess2           *session.Session
+		capturedTurnCtx context.Context
+		staleSubmitErr  error
+		endBorrowErr    error
+	)
+	reg2 := modules.NewStaticRegistry(nil)
+	_ = reg2.RegisterNative("p", map[string]any{
+		"captureCtx": session.NewFunc("p.captureCtx", func(ctx context.Context, _ []any) (any, error) {
+			capturedTurnCtx = ctx
+			return "ok", nil
+		}),
+		"ask": session.NewFunc("p.ask", func(ctx context.Context, _ []any) (any, error) {
+			return sess2.BorrowFloor(ctx, session.BorrowOptions{TargetActor: "doro"}, func(c context.Context) (any, error) {
+				if _, err := sess2.Submit(c, session.Request{
+					Actor: "doro",
+					Code:  `await require("p").captureCtx()`,
+				}); err != nil {
+					return nil, err
+				}
+				// Now borrowed frame is idle again; submitting with the previous turn's ctx must fail with ErrBusy.
+				_, staleSubmitErr = sess2.Submit(capturedTurnCtx, session.Request{
+					Actor: "doro",
+					Code:  `123`,
+				})
+				return "done", nil
+			})
+		}),
+	})
+	sess2, err = session.New(session.Options{
+		Modules: reg2,
+		OnTurnEvent: func(ev session.TurnEvent) {
+			if ev.Kind == session.TurnEventEnd && ev.TurnSeq == 1 {
+				_, endBorrowErr = sess2.BorrowFloor(context.Background(), session.BorrowOptions{TargetActor: "doro"}, func(c context.Context) (any, error) {
+					return nil, nil
+				})
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("session.New 2: %v", err)
+	}
+	defer sess2.Close()
+
+	preCtx, preCancel := context.WithCancel(context.Background())
+	preCancel()
+	_, preBorrowErr := sess2.BorrowFloor(preCtx, session.BorrowOptions{TargetActor: "doro"}, func(c context.Context) (any, error) {
+		return nil, nil
+	})
+	var preSE *session.Error
+	if !errors.As(preBorrowErr, &preSE) || !errors.Is(preBorrowErr, session.ErrInterrupted) || !errors.Is(preBorrowErr, context.Canceled) {
+		t.Fatalf("pre-canceled BorrowFloor err = %v, want structured *session.Error wrapping ErrInterrupted+Canceled", preBorrowErr)
+	}
+
+	if _, err := sess2.Submit(context.Background(), session.Request{
+		Actor: "user",
+		Code:  `await require("p").ask()`,
+	}); err != nil {
+		t.Fatalf("sess2 outer Submit failed: %v", err)
+	}
+	if !errors.Is(staleSubmitErr, session.ErrBusy) {
+		t.Fatalf("stale turn ctx Submit on idle borrowed frame = %v, want ErrBusy", staleSubmitErr)
+	}
+	if !errors.Is(endBorrowErr, session.ErrBusy) {
+		t.Fatalf("BorrowFloor during TurnEventEnd (finishing window) = %v, want ErrBusy", endBorrowErr)
+	}
+}

@@ -472,8 +472,8 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 		depth = 0
 	} else {
 		top := s.floor[len(s.floor)-1]
-		tokenMismatch := hasTok && callerTok.sessionID == s.id && callerTok.frameID != top.id
-		if tokenMismatch || !top.borrowed || top.activeTurn || top.closing || (top.borrowCtx != nil && top.borrowCtx.Err() != nil) || top.actor != actor {
+		tokenMismatch := hasTok && callerTok.sessionID == s.id && (callerTok.frameID != top.id || callerTok.turnID != 0)
+		if tokenMismatch || !top.borrowed || top.activeTurn || top.finishing || top.closing || (top.borrowCtx != nil && top.borrowCtx.Err() != nil) || top.actor != actor {
 			s.mu.Unlock()
 			turnCancel()
 			se := &Error{
@@ -520,6 +520,9 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 		released     bool
 	)
 	prepareFinish := func() logSnapshot {
+		s.mu.Lock()
+		frame.finishing = true
+		s.mu.Unlock()
 		turnCancel()
 		// Ensure any unawaited child BorrowFloor frames unwind before releasing this floor slot.
 		s.waitAndCancelChildrenAbove(frame)
@@ -546,17 +549,22 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 		}
 		released = true
 		frame.activeTurn = false
+		frame.finishing = false
 		frame.activeTurnID = 0
 		frame.activeTurnSeq = 0
 		frame.turnCancel = nil
+		var detachedCancels []context.CancelFunc
 		if pushedRoot {
 			if idx := s.indexOfFrameLocked(frame); idx >= 0 {
-				s.detachFromIndexLocked(idx)
+				detachedCancels, _ = s.detachFromIndexLocked(idx)
 			} else {
 				s.closePoppedLocked(frame)
 			}
 		}
 		s.mu.Unlock()
+		for _, c := range detachedCancels {
+			c()
+		}
 	}
 	defer releaseSlot()
 

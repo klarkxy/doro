@@ -2399,8 +2399,19 @@ func (m *Manager) restoreSessionArchive(ctx context.Context, key SessionKey, nam
 	)
 	if vm != nil {
 		if restorer, ok := findSlotRestorer(vm.raw); ok {
+			var isConstByName map[string]bool
+			if archiveRec != nil && len(archiveRec.Bindings) > 0 {
+				for _, b := range archiveRec.Bindings {
+					if b.IsConst {
+						if isConstByName == nil {
+							isConstByName = make(map[string]bool)
+						}
+						isConstByName[b.Name] = true
+					}
+				}
+			}
 			vmCtx, cancelVM := m.deriveRunContext(ctx)
-			vmReport, err := restorer.RestoreSlots(vmCtx, toRestore)
+			vmReport, err := restorer.RestoreSlots(withRestoreConstMap(vmCtx, isConstByName), toRestore)
 			cancelVM()
 			if err != nil {
 				return RestoreReport{}, fmt.Errorf("host: restore slots into VM for %q: %w", key, err)

@@ -1,7 +1,9 @@
 package host
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"runtime"
@@ -23,6 +25,9 @@ import (
 //   - Close MUST be idempotent and safe to call concurrently with an in-flight Submit
 //     to interrupt and terminate execution.
 //   - ID MUST return a stable identifier for the lifetime of the VM.
+//   - Decorator VMs wrapping *ModeVM or *mode.Session SHOULD implement `UnwrapVM() VM`
+//     (or forward SlotInspector/SlotRestorer) so Host archiving can inspect and restore
+//     top-level VM bindings cleanly.
 type VM interface {
 	ID() string
 	Submit(ctx context.Context, req mode.Request) (mode.Result, error)
@@ -45,7 +50,156 @@ type VMSpec struct {
 // Returning (nil, nil) is treated as a factory error; successful calls MUST return a non-nil VM.
 type VMFactory func(ctx context.Context, spec VMSpec) (VM, error)
 
-// ModeVMFactory returns a VMFactory backed by *mode.Session using static opts.
+// ModeVM adapts *mode.Session to host.VM, host.SlotInspector, and host.SlotRestorer
+// using mode.Session's native InspectBindings and RestoreBindingWithContext APIs (#76).
+type ModeVM struct {
+	session *mode.Session
+}
+
+// NewModeVM wraps sess in a ModeVM implementing VM, SlotInspector, and SlotRestorer.
+func NewModeVM(sess *mode.Session) *ModeVM {
+	if sess == nil {
+		return nil
+	}
+	return &ModeVM{session: sess}
+}
+
+// Session returns the underlying *mode.Session.
+func (m *ModeVM) Session() *mode.Session {
+	if m == nil {
+		return nil
+	}
+	return m.session
+}
+
+func (m *ModeVM) ID() string { return m.session.ID() }
+func (m *ModeVM) Submit(ctx context.Context, req mode.Request) (mode.Result, error) {
+	return m.session.Submit(ctx, req)
+}
+func (m *ModeVM) Close() error { return m.session.Close() }
+func (m *ModeVM) Closed() bool { return m.session.Closed() }
+
+// InspectSlots implements SlotInspector via mode.Session.InspectBindings (#76).
+// Inspection is strictly read-only and never invokes JS getters or Proxy traps.
+func (m *ModeVM) InspectSlots(ctx context.Context) ([]SlotEntry, error) {
+	if m == nil || m.session == nil || m.session.Closed() {
+		return nil, nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	policy := snapshotPolicyFromContext(ctx)
+	maxVar, maxSession := policy.effective()
+	snaps, err := m.session.InspectBindings(mode.SnapshotOptions{
+		MaxVarBytes:   maxVar,
+		MaxTotalBytes: maxSession,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if len(snaps) == 0 {
+		return nil, nil
+	}
+	entries := make([]SlotEntry, 0, len(snaps))
+	for _, snap := range snaps {
+		var rawJSON json.RawMessage
+		if len(snap.ValueJSON) > 0 {
+			rawJSON = json.RawMessage(bytes.Clone(snap.ValueJSON))
+		}
+		entries = append(entries, SlotEntry{
+			Name:          snap.Name,
+			IsConst:       snap.IsConst,
+			Type:          snap.TypeSummary,
+			Summary:       snap.TypeSummary,
+			Serializable:  snap.Restorable,
+			ValueJSON:     rawJSON,
+			SizeBytes:     snap.SizeBytes,
+			DroppedReason: snap.UnarchivedReason,
+		})
+	}
+	return entries, nil
+}
+
+// RestoreSlots implements SlotRestorer via mode.Session.RestoreBindingWithContext (#76),
+// preserving original const/let mutability from archive metadata when provided via context.
+func (m *ModeVM) RestoreSlots(ctx context.Context, values map[string]json.RawMessage) (RestoreReport, error) {
+	if m == nil || m.session == nil || m.session.Closed() {
+		return RestoreReport{Restored: []string{}}, mode.ErrClosed
+	}
+	if len(values) == 0 {
+		return RestoreReport{Restored: []string{}}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return RestoreReport{}, err
+	}
+
+	isConstByName := restoreConstMapFromContext(ctx)
+	names := make([]string, 0, len(values))
+	for name := range values {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	rep := RestoreReport{
+		Restored: make([]string, 0, len(names)),
+	}
+	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return rep, err
+		}
+		if isReservedRuntimeBinding(name) {
+			rep.Skipped = append(rep.Skipped, SkippedBinding{
+				Name:   name,
+				Reason: "reserved runtime global cannot be overwritten by archive restore",
+			})
+			continue
+		}
+		err := m.session.RestoreBindingWithContext(ctx, name, values[name], isConstByName[name])
+		if err == nil {
+			rep.Restored = append(rep.Restored, name)
+			continue
+		}
+		if errors.Is(err, mode.ErrClosed) ||
+			errors.Is(err, mode.ErrBusy) ||
+			errors.Is(err, mode.ErrTimeout) ||
+			errors.Is(err, mode.ErrInterrupted) ||
+			errors.Is(err, context.Canceled) ||
+			errors.Is(err, context.DeadlineExceeded) {
+			return rep, err
+		}
+		rep.Skipped = append(rep.Skipped, SkippedBinding{
+			Name:   name,
+			Reason: err.Error(),
+		})
+	}
+	return rep, nil
+}
+
+var reservedRuntimeBindings = map[string]struct{}{
+	"__proto__": {}, "prototype": {}, "constructor": {},
+	"globalThis": {}, "require": {}, "session": {}, "help": {}, "dir": {},
+	"exit": {}, "console": {}, "inputs": {}, "arguments": {}, "eval": {},
+	"undefined": {}, "NaN": {}, "Infinity": {},
+}
+
+func isReservedRuntimeBinding(name string) bool {
+	if _, bad := reservedRuntimeBindings[name]; bad {
+		return true
+	}
+	return strings.HasPrefix(name, "__doro_")
+}
+
+// ModeVMFactory returns a VMFactory backed by *ModeVM (*mode.Session) using static opts.
 //
 // Note: Because mode.Options itself carries no CWD/Env fields, ModeVMFactory does not
 // materialize VMSpec.CWD or VMSpec.Env into module registries. Callers that mount
@@ -58,7 +212,11 @@ func ModeVMFactory(opts mode.Options) VMFactory {
 				return nil, err
 			}
 		}
-		return mode.New(opts)
+		sess, err := mode.New(opts)
+		if err != nil {
+			return nil, err
+		}
+		return NewModeVM(sess), nil
 	}
 }
 
@@ -74,7 +232,11 @@ func ModeVMFactoryWithBuilder(build func(ctx context.Context, spec VMSpec) (mode
 			}
 		}
 		if build == nil {
-			return mode.New(mode.Options{})
+			sess, err := mode.New(mode.Options{})
+			if err != nil {
+				return nil, err
+			}
+			return NewModeVM(sess), nil
 		}
 		opts, cleanup, err := build(ctx, spec)
 		if err != nil {
@@ -87,10 +249,11 @@ func ModeVMFactoryWithBuilder(build func(ctx context.Context, spec VMSpec) (mode
 			}
 			return nil, err
 		}
+		mvm := NewModeVM(sess)
 		if cleanup == nil {
-			return sess, nil
+			return mvm, nil
 		}
-		return &cleanupVM{inner: sess, cleanup: cleanup}, nil
+		return &cleanupVM{inner: mvm, cleanup: cleanup}, nil
 	}
 }
 

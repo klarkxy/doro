@@ -1,0 +1,241 @@
+package acp
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+
+	acpsdk "github.com/coder/acp-go-sdk"
+
+	"github.com/klarkxy/doro/mode"
+)
+
+var (
+	// ErrAskUnsupported indicates the connected ACP client does not advertise
+	// form elicitation support (or no connection is active) to handle user.ask().
+	ErrAskUnsupported = errors.New("acp: client does not support form elicitation for user.ask()")
+
+	// ErrAskDeclined indicates the user declined the user.ask() prompt.
+	ErrAskDeclined = errors.New("acp: user declined prompt")
+
+	// ErrAskCanceled indicates the user.ask() prompt was canceled.
+	ErrAskCanceled = errors.New("acp: user.ask() canceled")
+
+	// ErrAskSecretUnsupported indicates secret input was requested, which is deferred to #82.
+	ErrAskSecretUnsupported = errors.New("acp: user.ask({ secret: true }) is not supported in v0.1 (planned for #82)")
+)
+
+// AskRequest represents an agent-to-user question originating from `user.ask(question, opts?)`.
+type AskRequest struct {
+	SessionID  string
+	ToolCallID string
+	Question   string
+	// Secret reserves the option slot for #82 password/secret handles; rejected in v0.1.
+	Secret bool
+}
+
+// AskHandler handles `user.ask()` invocations. When nil on Server Config, the server
+// maps `user.ask()` to ACP `elicitation/create` (form mode) over the active connection.
+type AskHandler func(ctx context.Context, req AskRequest) (string, error)
+
+// AskUser delegates a `user.ask()` question to the configured AskHandler or to
+// the connected ACP client via standard ACP `elicitation/create` (form mode).
+func (s *Server) AskUser(ctx context.Context, req AskRequest) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("%w: %v", ErrAskCanceled, err)
+	}
+	if req.Secret {
+		return "", ErrAskSecretUnsupported
+	}
+	question := strings.TrimSpace(req.Question)
+	if question == "" {
+		question = "Input requested by doro"
+	}
+	req.Question = question
+
+	if s.cfg.AskHandler != nil {
+		return s.cfg.AskHandler(ctx, req)
+	}
+
+	s.mu.RLock()
+	conn := s.conn
+	caps := s.clientCaps
+	s.mu.RUnlock()
+
+	if conn == nil || caps.Elicitation == nil || caps.Elicitation.Form == nil {
+		return "", ErrAskUnsupported
+	}
+
+	scope := &acpsdk.ElicitationSessionScope{
+		SessionId: acpsdk.SessionId(req.SessionID),
+	}
+	if req.ToolCallID != "" {
+		tcID := acpsdk.ToolCallId(req.ToolCallID)
+		scope.ToolCallId = &tcID
+	}
+
+	title := "Answer"
+	desc := "Reply to doro"
+	elicitReq := acpsdk.CreateElicitationRequest{
+		Form: &acpsdk.CreateElicitationForm{
+			Mode:    "form",
+			Message: question,
+			Session: scope,
+			RequestedSchema: acpsdk.ElicitationSchema{
+				Type:     acpsdk.ElicitationSchemaTypeObject,
+				Required: []string{"answer"},
+				Properties: map[string]acpsdk.ElicitationPropertySchema{
+					"answer": {
+						String: &acpsdk.ElicitationPropertySchemaString{
+							Title:       &title,
+							Description: &desc,
+						},
+					},
+				},
+			},
+		},
+	}
+
+	resp, err := conn.CreateElicitation(ctx, elicitReq)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			return "", fmt.Errorf("%w: %v", ErrAskCanceled, err)
+		}
+		return "", fmt.Errorf("acp: elicitation/create failed: %w", err)
+	}
+
+	switch {
+	case resp.Accept != nil:
+		return extractElicitationAnswer(resp.Accept.Content), nil
+	case resp.Decline != nil:
+		return "", ErrAskDeclined
+	case resp.Cancel != nil:
+		return "", ErrAskCanceled
+	default:
+		return "", ErrAskDeclined
+	}
+}
+
+func extractElicitationAnswer(content map[string]acpsdk.ElicitationContentValue) string {
+	if len(content) == 0 {
+		return ""
+	}
+	if v, ok := content["answer"]; ok {
+		return elicitationValueToString(v)
+	}
+	// Fallback: pick first deterministic key if client returned an alternate single field.
+	keys := make([]string, 0, len(content))
+	for k := range content {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return elicitationValueToString(content[keys[0]])
+}
+
+func elicitationValueToString(v acpsdk.ElicitationContentValue) string {
+	switch {
+	case v.String != nil:
+		return string(*v.String)
+	case v.Integer != nil:
+		return strconv.FormatInt(int64(*v.Integer), 10)
+	case v.Number != nil:
+		return strconv.FormatFloat(float64(*v.Number), 'g', -1, 64)
+	case v.Boolean != nil:
+		return strconv.FormatBool(bool(*v.Boolean))
+	case v.StringArray != nil:
+		return strings.Join([]string(*v.StringArray), "\n")
+	default:
+		return ""
+	}
+}
+
+// userModuleExports returns native exports for `require("user")` bound to an
+// ACP session, mapping `await user.ask(question, opts?)` to Server.AskUser.
+func (s *Server) userModuleExports(sessionID string) map[string]any {
+	return map[string]any{
+		"name": "user",
+		"ask": mode.NewFunc("user.ask", func(ctx context.Context, args []any) (any, error) {
+			if len(args) < 1 {
+				return nil, fmt.Errorf("%w: user.ask(question, opts?) requires a question string", mode.ErrInvalidArgument)
+			}
+			question, ok := args[0].(string)
+			if !ok {
+				return nil, fmt.Errorf("%w: user.ask question must be a string", mode.ErrInvalidArgument)
+			}
+			secret := false
+			if len(args) >= 2 && args[1] != nil {
+				opts, ok := args[1].(map[string]any)
+				if !ok {
+					return nil, fmt.Errorf("%w: user.ask options must be an object", mode.ErrInvalidArgument)
+				}
+				if rawSecret, exists := opts["secret"]; exists {
+					b, ok := rawSecret.(bool)
+					if !ok {
+						return nil, fmt.Errorf("%w: user.ask options.secret must be a boolean", mode.ErrInvalidArgument)
+					}
+					secret = b
+				}
+			}
+			callID := s.activeToolCallID(sessionID)
+			return s.AskUser(ctx, AskRequest{
+				SessionID:  sessionID,
+				ToolCallID: callID,
+				Question:   question,
+				Secret:     secret,
+			})
+		}),
+	}
+}
+
+// overlayRegistry overlays a single native module (e.g. "user") on top of an
+// optional base mode.ModuleRegistry without mutating the base registry.
+type overlayRegistry struct {
+	base    mode.ModuleRegistry
+	name    string
+	exports map[string]any
+}
+
+func newOverlayRegistry(base mode.ModuleRegistry, name string, exports map[string]any) mode.ModuleRegistry {
+	return &overlayRegistry{
+		base:    base,
+		name:    name,
+		exports: exports,
+	}
+}
+
+func (o *overlayRegistry) LookupNative(name string) (*mode.NativeModule, bool) {
+	if o.base != nil {
+		if mod, ok := o.base.LookupNative(name); ok {
+			return mod, true
+		}
+	}
+	if name == o.name {
+		return &mode.NativeModule{
+			Name:    o.name,
+			Exports: o.exports,
+		}, true
+	}
+	return nil, false
+}
+
+func (o *overlayRegistry) LoadSource(virtualPath string) ([]byte, error) {
+	if o.base != nil {
+		return o.base.LoadSource(virtualPath)
+	}
+	return nil, mode.ErrModuleNotFound
+}
+
+func (o *overlayRegistry) ListNative() []string {
+	var names []string
+	if o.base != nil {
+		names = append(names, o.base.ListNative()...)
+	}
+	if !slices.Contains(names, o.name) {
+		names = append(names, o.name)
+	}
+	slices.Sort(names)
+	return names
+}

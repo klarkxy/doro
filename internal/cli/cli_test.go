@@ -78,29 +78,44 @@ func registerDemoPresets(t *testing.T, reg *preset.Registry) {
 	}
 }
 
-func TestSubcommandsUsageAndNoACPExposed(t *testing.T) {
+func TestSubcommandsUsageAndACPExposed(t *testing.T) {
 	app, stdout, stderr := newTestApp("", emptyEnv)
 
 	if code := app.Run([]string{"--help"}); code != 0 {
 		t.Fatalf("--help exit = %d, stderr = %q", code, stderr.String())
 	}
 	usage := stdout.String()
-	for _, want := range []string{"doro [flags]", "doro -p", "doro run", "doro repl", "doro mcp", "doro smoke", "doro version"} {
+	for _, want := range []string{"doro [flags]", "doro -p", "doro run", "doro repl", "doro mcp", "doro acp", "doro smoke", "doro version"} {
 		if !strings.Contains(usage, want) {
 			t.Errorf("usage missing %q:\n%s", want, usage)
 		}
 	}
-	if strings.Contains(strings.ToLower(usage), "acp") {
-		t.Errorf("usage must not expose acp in v1:\n%s", usage)
-	}
 
+	// `doro acp --show-config` emits JSON with mode="acp" and zero stderr noise.
 	stdout.Reset()
 	stderr.Reset()
-	if code := app.Run([]string{"acp"}); code != 2 {
-		t.Fatalf("doro acp should fail as unknown command (exit 2), got %d", code)
+	if code := app.Run([]string{"acp", "--show-config"}); code != 0 {
+		t.Fatalf("doro acp --show-config exit = %d, stderr = %q", code, stderr.String())
 	}
-	if !strings.Contains(stderr.String(), `unknown command "acp"`) {
-		t.Fatalf("unexpected stderr for acp: %q", stderr.String())
+	var eff EffectiveConfig
+	if err := json.Unmarshal(stdout.Bytes(), &eff); err != nil {
+		t.Fatalf("unmarshal acp --show-config JSON: %v\nraw=%s", err, stdout.String())
+	}
+	if eff.Mode != ModeACP || !eff.ModelConfigUsed || !eff.TrustMode {
+		t.Fatalf("unexpected acp EffectiveConfig: %+v", eff)
+	}
+
+	// `doro acp --trust-mode=false` refuses strictly on stderr with zero bytes on stdout.
+	stdout.Reset()
+	stderr.Reset()
+	if code := app.Run([]string{"acp", "--trust-mode=false"}); code != 2 {
+		t.Fatalf("doro acp --trust-mode=false exit = %d, want 2", code)
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("doro acp refusal must not write to stdout, got %q", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "--trust-mode") {
+		t.Fatalf("expected --trust-mode explanation for acp, got %q", stderr.String())
 	}
 }
 

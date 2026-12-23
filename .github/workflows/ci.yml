@@ -126,7 +126,8 @@ jobs:
           ldflags="-s -w -X main.version=v0.1.0-ci -X main.commit=${commit} -X main.buildDate=${build_date}"
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "$ldflags" -o /tmp/doro-windows-amd64.exe .
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$ldflags" -o /tmp/doro-linux-amd64 .
-          ls -lh /tmp/doro-windows-amd64.exe /tmp/doro-linux-amd64
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "$ldflags" -o /tmp/doro-darwin-arm64 .
+          ls -lh /tmp/doro-windows-amd64.exe /tmp/doro-linux-amd64 /tmp/doro-darwin-arm64
 
       - name: Run linux/amd64 doro smoke binary
         env:
@@ -155,7 +156,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15-intel, windows-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@v4

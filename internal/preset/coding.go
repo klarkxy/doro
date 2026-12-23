@@ -234,30 +234,70 @@ func (w *workspace) fsRead(ctx context.Context, args []any) (any, error) {
 		}, nil
 	}
 
-	// Read with extra lookahead equal to the longest registered secret so we can
-	// redact BEFORE truncating to maxBytes and never leak a secret prefix across
-	// the cut boundary.
-	lookahead := min(w.secrets.MaxSecretLen(), 4096)
-	readLimit := int64(maxBytes) + int64(lookahead) + 1
-	data, err := io.ReadAll(io.LimitReader(f, readLimit))
+	// Read iteratively with lookahead so multiple redacted secrets shortening the
+	// buffer can never pull an incomplete second secret prefix across maxBytes.
+	content, truncated, err := readRedactedBounded(ctx, f, maxBytes, w.secrets)
 	if err != nil {
 		return nil, fmt.Errorf("read %q failed", displayPath)
 	}
-	rawTruncated := len(data) > maxBytes
-	redacted := []byte(w.secrets.Redact(string(data)))
-	truncated := rawTruncated
-	if len(redacted) > maxBytes {
-		redacted = truncateUTF8Bytes(redacted, maxBytes)
-		truncated = true
-	}
 
-	content := string(redacted)
 	return map[string]any{
 		"path":      displayPath,
 		"content":   content,
 		"bytes":     int64(len(content)),
 		"truncated": truncated,
 	}, nil
+}
+
+func readRedactedBounded(ctx context.Context, r io.Reader, maxBytes int, secrets *SecretScrubber) (string, bool, error) {
+	lookahead := min(secrets.MaxSecretLen(), 4096)
+	rawCap := min(int64(hardReadMaxBytes)+int64(lookahead)+1, int64(maxBytes)*4+int64(lookahead)+4096)
+	if rawCap < int64(maxBytes)+int64(lookahead)+1 {
+		rawCap = int64(maxBytes) + int64(lookahead) + 1
+	}
+
+	var buf bytes.Buffer
+	chunk := make([]byte, min(64*1024, max(4096, maxBytes+lookahead+1)))
+	hitEOF := false
+	hitCap := false
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", false, err
+		}
+		redacted := secrets.Redact(buf.String())
+		if len(redacted) > maxBytes {
+			break
+		}
+		if int64(buf.Len()) >= rawCap {
+			hitCap = true
+			break
+		}
+		want := int(min(int64(len(chunk)), rawCap-int64(buf.Len())))
+		n, err := r.Read(chunk[:want])
+		if n > 0 {
+			buf.Write(chunk[:n])
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				hitEOF = true
+				break
+			}
+			return "", false, err
+		}
+	}
+
+	redactedStr := secrets.Redact(buf.String())
+	if hitCap && !hitEOF {
+		redactedStr = secrets.RedactTrailingPrefix(redactedStr)
+	}
+	redacted := []byte(redactedStr)
+	truncated := !hitEOF
+	if len(redacted) > maxBytes {
+		redacted = truncateUTF8Bytes(redacted, maxBytes)
+		truncated = true
+	}
+	return string(redacted), truncated, nil
 }
 
 func readLineRange(ctx context.Context, r io.Reader, startLine, endLine, maxBytes int, secrets *SecretScrubber) (string, bool, error) {
@@ -510,11 +550,11 @@ func (w *workspace) fsList(ctx context.Context, args []any) (any, error) {
 		}
 	}
 
-	absDir, displayDir, err := w.guard.ResolvePathCtx(ctx, rawDir, true)
+	absDir, displayDir, hops, err := w.guard.ResolvePathWithHopsCtx(ctx, rawDir, true)
 	if err != nil {
 		return nil, err
 	}
-	if err := w.guard.CheckOperation(PathOpList, rawDir, absDir, displayDir); err != nil {
+	if err := w.guard.CheckOperationWithHops(PathOpList, rawDir, absDir, displayDir, hops); err != nil {
 		return nil, err
 	}
 
@@ -704,11 +744,11 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 		}
 	}
 
-	absTarget, displayTarget, err := w.guard.ResolvePathCtx(ctx, searchPath, true)
+	absTarget, displayTarget, hops, err := w.guard.ResolvePathWithHopsCtx(ctx, searchPath, true)
 	if err != nil {
 		return nil, err
 	}
-	if err := w.guard.CheckOperation(PathOpGrep, searchPath, absTarget, displayTarget); err != nil {
+	if err := w.guard.CheckOperationWithHops(PathOpGrep, searchPath, absTarget, displayTarget, hops); err != nil {
 		return nil, err
 	}
 
@@ -869,11 +909,11 @@ func (w *workspace) fsRemove(ctx context.Context, args []any) (any, error) {
 		return nil, fmt.Errorf("%w: fs.remove path must be a non-empty string", mode.ErrInvalidArgument)
 	}
 
-	targetPath, displayPath, err := w.guard.ResolveLeafPathCtx(ctx, rawPath)
+	targetPath, displayPath, hops, err := w.guard.ResolveLeafPathWithHopsCtx(ctx, rawPath)
 	if err != nil {
 		return nil, err
 	}
-	if err := w.guard.CheckOperation(PathOpRemove, rawPath, targetPath, displayPath); err != nil {
+	if err := w.guard.CheckOperationWithHops(PathOpRemove, rawPath, targetPath, displayPath, hops); err != nil {
 		return nil, err
 	}
 
@@ -1018,8 +1058,9 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	cmd.WaitDelay = execProcessWaitDelay
 
 	lookahead := min(w.secrets.MaxSecretLen(), 4096)
-	stdoutBuf := &limitedBuffer{limit: maxOutput + lookahead, reportLimit: maxOutput}
-	stderrBuf := &limitedBuffer{limit: maxOutput + lookahead, reportLimit: maxOutput}
+	captureLimit := min(maxOutput+lookahead, hardExecMaxOutput+lookahead)
+	stdoutBuf := &limitedBuffer{limit: captureLimit}
+	stderrBuf := &limitedBuffer{limit: captureLimit}
 	cmd.Stdout = stdoutBuf
 	cmd.Stderr = stderrBuf
 	if stdinText != "" {
@@ -1070,9 +1111,13 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 }
 
 func finalizeExecStream(buf *limitedBuffer, maxOutput int, secrets *SecretScrubber) (string, bool) {
-	raw, exceeded := buf.Snapshot()
-	redacted := []byte(secrets.Redact(string(raw)))
-	truncated := exceeded
+	raw, captureTruncated := buf.Snapshot()
+	redactedStr := secrets.Redact(string(raw))
+	if captureTruncated {
+		redactedStr = secrets.RedactTrailingPrefix(redactedStr)
+	}
+	redacted := []byte(redactedStr)
+	truncated := captureTruncated
 	if len(redacted) > maxOutput {
 		redacted = truncateUTF8Bytes(redacted, maxOutput)
 		truncated = true
@@ -1081,21 +1126,15 @@ func finalizeExecStream(buf *limitedBuffer, maxOutput int, secrets *SecretScrubb
 }
 
 type limitedBuffer struct {
-	mu          sync.Mutex
-	limit       int // internal capture limit (includes secret lookahead)
-	reportLimit int // logical user-requested maxOutputBytes
-	totalBytes  int
-	buf         bytes.Buffer
-	truncated   bool
+	mu        sync.Mutex
+	limit     int // internal capture limit (includes secret lookahead)
+	buf       bytes.Buffer
+	truncated bool
 }
 
 func (b *limitedBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.totalBytes += len(p)
-	if b.reportLimit > 0 && b.totalBytes > b.reportLimit {
-		b.truncated = true
-	}
 	if b.limit <= 0 {
 		if len(p) > 0 {
 			b.truncated = true

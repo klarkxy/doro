@@ -104,9 +104,13 @@ func TestShortPlaceholderSecretPreservesNestingAndOrdinaryOutput(t *testing.T) {
 func TestFsReadAndExecTruncateAfterSecretRedaction(t *testing.T) {
 	wsDir := t.TempDir()
 	const secret = "sk-boundary-secret-token-98765"
-	// Place secret starting at byte 10 so maxBytes=20 cuts directly inside the secret.
+	// Single secret spanning maxBytes=20.
 	if err := os.WriteFile(filepath.Join(wsDir, "cut.txt"), []byte("0123456789"+secret+"TAIL"), 0o600); err != nil {
 		t.Fatalf("write cut.txt: %v", err)
+	}
+	// Two secrets where redacting the first shortens the buffer and pulls a second secret to the cut boundary.
+	if err := os.WriteFile(filepath.Join(wsDir, "two.txt"), []byte(secret+strings.Repeat("A", 75)+secret+"END"), 0o600); err != nil {
+		t.Fatalf("write two.txt: %v", err)
 	}
 
 	sess, cleanup := buildCodingSessionWithOpts(t, ApplyOptions{
@@ -121,20 +125,28 @@ func TestFsReadAndExecTruncateAfterSecretRedaction(t *testing.T) {
 			const fs = require("fs");
 			const r1 = await fs.read("cut.txt", { maxBytes: 20 });
 			const r2 = await fs.read("cut.txt", { startLine: 1, endLine: 1, maxBytes: 20 });
-			({ c1: r1.content, t1: r1.truncated, c2: r2.content })
+			const r3 = await fs.read("two.txt", { maxBytes: 100 });
+			({ c1: r1.content, t1: r1.truncated, c2: r2.content, c3: r3.content })
 		`,
 	})
 	if err != nil {
 		t.Fatalf("boundary fs.read failed: %v (res=%+v)", err, res)
 	}
 	m := res.Value.(map[string]any)
-	for _, k := range []string{"c1", "c2"} {
-		if strings.Contains(m[k].(string), "sk-bound") {
-			t.Fatalf("fs.read %s leaked secret prefix across truncation boundary: %q", k, m[k])
-		}
+	if m["c1"] != "0123456789***TAIL" || m["c2"] != "0123456789***TAIL" || m["t1"] != false {
+		t.Fatalf("expected full redacted content without false truncation, got %#v", m)
 	}
-	if m["t1"] != true {
-		t.Fatalf("expected truncated=true when raw file exceeded maxBytes, got %#v", m)
+	if c3 := m["c3"].(string); strings.Contains(c3, secret[:8]) {
+		t.Fatalf("two-secret truncation leaked prefix of second secret: %q", c3)
+	}
+
+	// Verify finalizeExecStream also scrubs a trailing partial secret prefix when capture buffer caps out.
+	scrubber := NewSecretScrubber(secret)
+	buf := &limitedBuffer{limit: 100}
+	_, _ = buf.Write([]byte(secret + strings.Repeat("A", 55) + secret))
+	out, trunc := finalizeExecStream(buf, 80, scrubber)
+	if !trunc || strings.Contains(out, secret[:8]) {
+		t.Fatalf("finalizeExecStream leaked partial secret prefix: trunc=%v out=%q", trunc, out)
 	}
 }
 

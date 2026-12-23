@@ -295,7 +295,7 @@ func (g *PathGuard) ResolvePathWithHopsCtx(ctx context.Context, rawPath string, 
 		return "", "", nil, err
 	}
 
-	expanded := g.expandWorkspaceAlias(g.expandTilde(rawPath))
+	expanded := g.expandWorkspaceAlias(g.expandTilde(rawPath), cwd)
 	candidate := resolveCandidatePath(expanded, cwd)
 
 	if g.confineWorkDir {
@@ -333,59 +333,67 @@ func (g *PathGuard) ResolveLeafPath(rawPath string) (absPath string, displayPath
 // itself (used by fs.remove). It also blocks removing workspace roots, ancestors
 // of configured workspaces, the user's home directory, and filesystem roots.
 func (g *PathGuard) ResolveLeafPathCtx(ctx context.Context, rawPath string) (absPath string, displayPath string, err error) {
+	absPath, displayPath, _, err = g.ResolveLeafPathWithHopsCtx(ctx, rawPath)
+	return absPath, displayPath, err
+}
+
+// ResolveLeafPathWithHopsCtx resolves the parent directory of rawPath like
+// ResolveLeafPathCtx and also returns any intermediate symlink hops traversed
+// along the parent chain so fs.remove can validate them with CheckOperationWithHops.
+func (g *PathGuard) ResolveLeafPathWithHopsCtx(ctx context.Context, rawPath string) (absPath string, displayPath string, hops []string, err error) {
 	if strings.ContainsRune(rawPath, '\x00') {
-		return "", "", fmt.Errorf("%w: path %q contains NUL byte", ErrPathGuardDenied, rawPath)
+		return "", "", nil, fmt.Errorf("%w: path %q contains NUL byte", ErrPathGuardDenied, rawPath)
 	}
 	cwd := g.EffectiveCWD(ctx)
 	if strings.TrimSpace(rawPath) == "" || rawPath == "." {
-		return "", "", fmt.Errorf("%w: path %q refers to workspace root (rule: builtin:workspace-root)", ErrPathGuardDenied, rawPath)
+		return "", "", nil, fmt.Errorf("%w: path %q refers to workspace root (rule: builtin:workspace-root)", ErrPathGuardDenied, rawPath)
 	}
 	if err := validatePathSyntax(rawPath); err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
 
-	expanded := g.expandWorkspaceAlias(g.expandTilde(rawPath))
+	expanded := g.expandWorkspaceAlias(g.expandTilde(rawPath), cwd)
 	candidate := resolveCandidatePath(expanded, cwd)
 
 	if err := g.checkNotProtectedAncestor(candidate, rawPath); err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
 
 	if g.confineWorkDir {
 		if !filepath.IsAbs(candidate) {
-			return "", "", fmt.Errorf("%w: path %q is outside workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
+			return "", "", nil, fmt.Errorf("%w: path %q is outside workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
 		}
-		resolvedParent, err := g.resolveConfined(filepath.Dir(candidate), rawPath)
+		resolvedParent, parentHops, err := g.resolveConfinedWithHops(filepath.Dir(candidate), rawPath)
 		if err != nil {
-			return "", "", err
+			return "", "", nil, err
 		}
 		leaf := filepath.Base(candidate)
 		if leaf == "" || leaf == "." || leaf == ".." {
-			return "", "", fmt.Errorf("%w: path %q escapes workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
+			return "", "", nil, fmt.Errorf("%w: path %q escapes workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
 		}
 		target := filepath.Join(resolvedParent, leaf)
 		if _, ok := g.matchRoot(target); !ok {
-			return "", "", fmt.Errorf("%w: path %q escapes workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
+			return "", "", nil, fmt.Errorf("%w: path %q escapes workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
 		}
 		if err := g.checkNotProtectedAncestor(target, rawPath); err != nil {
-			return "", "", err
+			return "", "", nil, err
 		}
-		return target, g.displayPath(target, cwd), nil
+		return target, g.displayPath(target, cwd), parentHops, nil
 	}
 
-	resolvedParent, err := g.resolveLinksUnconfined(filepath.Dir(candidate), rawPath)
+	resolvedParent, parentHops, err := g.resolveLinksUnconfinedWithHops(filepath.Dir(candidate), rawPath)
 	if err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
 	leaf := filepath.Base(candidate)
 	if leaf == "" || leaf == "." || leaf == ".." {
-		return "", "", fmt.Errorf("%w: path %q is invalid", ErrPathGuardDenied, rawPath)
+		return "", "", nil, fmt.Errorf("%w: path %q is invalid", ErrPathGuardDenied, rawPath)
 	}
 	target := filepath.Join(resolvedParent, leaf)
 	if err := g.checkNotProtectedAncestor(target, rawPath); err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
-	return target, g.displayPath(target, cwd), nil
+	return target, g.displayPath(target, cwd), parentHops, nil
 }
 
 func (g *PathGuard) checkNotProtectedAncestor(target, rawPath string) error {
@@ -828,13 +836,20 @@ func (g *PathGuard) matchRoot(candidate string) (string, bool) {
 	return best, best != ""
 }
 
-func (g *PathGuard) expandWorkspaceAlias(p string) string {
+func (g *PathGuard) expandWorkspaceAlias(p, cwd string) string {
 	if !g.confineWorkDir || !strings.HasPrefix(p, "workspace[") {
 		return p
 	}
 	closeIdx := strings.IndexByte(p, ']')
 	if closeIdx <= len("workspace[") {
 		return p
+	}
+	aliasToken := p[:closeIdx+1]
+	// Do not shadow a real local file or directory literally named "workspace[N]".
+	if cwd != "" {
+		if _, err := os.Lstat(filepath.Join(cwd, aliasToken)); err == nil {
+			return p
+		}
 	}
 	idx, err := strconv.Atoi(p[len("workspace["):closeIdx])
 	if err != nil || idx < 0 || idx >= len(g.roots) {

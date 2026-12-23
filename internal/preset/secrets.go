@@ -232,3 +232,34 @@ func (s *SecretScrubber) RedactBytes(data []byte) []byte {
 	}
 	return []byte(s.Redact(string(data)))
 }
+
+// RedactTrailingPrefix redacts a trailing partial prefix of any registered secret
+// (of length >= 4) that may have been split at the end of a hard-capped buffer.
+func (s *SecretScrubber) RedactTrailingPrefix(text string) string {
+	if s == nil || len(text) < 4 {
+		return text
+	}
+	s.mu.RLock()
+	vals := slices.Clone(s.sorted)
+	s.mu.RUnlock()
+	if len(vals) == 0 {
+		return text
+	}
+	longestPrefix := 0
+	for _, secret := range vals {
+		maxCheck := min(len(secret)-1, len(text))
+		for n := maxCheck; n >= 4; n-- {
+			if n <= longestPrefix {
+				break
+			}
+			if strings.HasSuffix(text, secret[:n]) {
+				longestPrefix = n
+				break
+			}
+		}
+	}
+	if longestPrefix >= 4 {
+		return text[:len(text)-longestPrefix] + SecretMask
+	}
+	return text
+}

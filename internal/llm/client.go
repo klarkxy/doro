@@ -104,7 +104,7 @@ func classifyTransportError(ctx context.Context, proto Protocol, err error, secr
 			Err:      ctxErr,
 		}
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) {
 		return &APIError{
 			Kind:     ErrKindCanceled,
 			Protocol: proto,
@@ -112,6 +112,8 @@ func classifyTransportError(ctx context.Context, proto Protocol, err error, secr
 			Err:      err,
 		}
 	}
+	// When ctx.Err() == nil, deadline/timeout errors come from transport or
+	// http.Client timeouts rather than caller cancellation and are retryable.
 	return &APIError{
 		Kind:     ErrKindNetwork,
 		Protocol: proto,
@@ -128,12 +130,19 @@ func classifyStreamReadError(ctx context.Context, proto Protocol, err error, sec
 			Err:      ctxErr,
 		}
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) {
 		return &APIError{
 			Kind:     ErrKindCanceled,
 			Protocol: proto,
 			Message:  "stream canceled",
 			Err:      err,
+		}
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return &APIError{
+			Kind:     ErrKindNetwork,
+			Protocol: proto,
+			Message:  RedactSecrets(err.Error(), secret),
 		}
 	}
 	return &APIError{
@@ -170,6 +179,14 @@ func classifyHTTPError(proto Protocol, resp *http.Response, secret string) error
 		code = firstNonEmpty(env.Error.Type, stringifyAny(env.Error.Code))
 		msg = firstNonEmpty(env.Error.Message, env.Message)
 	}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && code != "" {
+		switch proto {
+		case ProtocolAnthropic:
+			kind = classifyAnthropicEventError(code)
+		case ProtocolOpenAI:
+			kind = classifyOpenAIEventError(code)
+		}
+	}
 	if msg == "" {
 		raw := strings.TrimSpace(string(bodyBytes))
 		if raw != "" {
@@ -197,6 +214,8 @@ func kindFromStatus(status int) ErrorKind {
 	switch {
 	case status == http.StatusUnauthorized || status == http.StatusForbidden:
 		return ErrKindAuth
+	case status == http.StatusRequestTimeout:
+		return ErrKindNetwork
 	case status == http.StatusTooManyRequests:
 		return ErrKindRateLimit
 	case status >= 400 && status < 500:

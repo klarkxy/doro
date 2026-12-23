@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -623,5 +624,40 @@ func TestModelConfig_AlignedPathsOverridesAndRedaction(t *testing.T) {
 	gotEnv := []string{cfgEnv.Protocol, cfgEnv.BaseURL, cfgEnv.Model}
 	if !reflect.DeepEqual(gotEnv, wantEnv) {
 		t.Fatalf("anthropic env fallback = %v, want %v", gotEnv, wantEnv)
+	}
+}
+
+func TestAgent_MaxStepsZeroUnlimitedAndNegativeRejected(t *testing.T) {
+	// --max-steps -1 is rejected with exit code 2.
+	appNeg, _, errNeg := newTestApp("", emptyEnv)
+	if code := appNeg.Run([]string{"-p", "hi", "--max-steps", "-1", "--trust-mode"}); code != ExitSyntaxError {
+		t.Fatalf("--max-steps -1 exit = %d, want %d (stderr=%q)", code, ExitSyntaxError, errNeg.String())
+	}
+
+	// --max-steps 0 means unlimited and allows exceeding DefaultAgentMaxSteps (32).
+	const totalSteps = DefaultAgentMaxSteps + 3
+	step := 0
+	appZero, outZero, errZero := newTestApp("", emptyEnv)
+	appZero.LLMClient = llm.ClientFunc(func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+		step++
+		if step == totalSteps {
+			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "unlimited-ok"})
+			return llm.Response{Model: "m1", Content: "unlimited-ok", StopReason: llm.StopReasonEndTurn}, nil
+		}
+		return llm.Response{
+			Model: "m1",
+			ToolCalls: []llm.ToolCall{{
+				ID:        fmt.Sprintf("c%d", step),
+				Name:      "run_code",
+				Arguments: json.RawMessage(`{"code":"1"}`),
+			}},
+			StopReason: llm.StopReasonToolUse,
+		}, nil
+	})
+	if code := appZero.Run([]string{"-p", "run many", "--max-steps", "0", "--trust-mode"}); code != ExitOK {
+		t.Fatalf("--max-steps 0 exit = %d, want %d (stderr=%q)", code, ExitOK, errZero.String())
+	}
+	if strings.TrimSpace(outZero.String()) != "unlimited-ok" || step != totalSteps {
+		t.Fatalf("--max-steps 0 output=%q steps=%d, want unlimited-ok/%d", outZero.String(), step, totalSteps)
 	}
 }

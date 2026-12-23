@@ -64,6 +64,9 @@ type Config struct {
 	StopSequences []string
 	// Budget bounds steps, tool calls, tokens, and wall-clock duration per RunTurn.
 	Budget Budget
+	// StreamRetry configures bounded exponential backoff retries for transient
+	// model streaming and transport errors. Zero value enables defaults (max 3 retries).
+	StreamRetry StreamRetryPolicy
 	// ToolTimeout optionally bounds each individual Runner.Execute call.
 	ToolTimeout time.Duration
 	// Compactor optionally compacts history before each LLM call.
@@ -137,6 +140,9 @@ func NewLoop(cfg Config) (*Loop, error) {
 	}
 	if cfg.ToolTimeout < 0 {
 		return nil, fmt.Errorf("agent: invalid ToolTimeout %s", cfg.ToolTimeout)
+	}
+	if err := cfg.StreamRetry.validate(); err != nil {
+		return nil, err
 	}
 
 	copied := cfg
@@ -304,7 +310,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 			return finish(StopBudgetExhausted, lastText, runnerClosed(), "", "duration budget exhausted", err)
 		}
 
-		if steps >= maxSteps {
+		if maxSteps > 0 && steps >= maxSteps {
 			return finish(StopMaxTurns, lastText, runnerClosed(), "", fmt.Sprintf("max steps (%d) reached", maxSteps), nil)
 		}
 		if budget.MaxTotalTokens > 0 && usageAcc.BudgetedTokens() >= budget.MaxTotalTokens {
@@ -328,90 +334,177 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 
 		steps++
 		stepNum := steps
+
+		baseReqMessages := cloneMessages(working)
+		reqTools := []llm.ToolDef{toolDef}
+		toolsDisabled := false
+
+		// Near-MaxSteps convergence soft reminder & final-step no-tools wrap-up.
+		if reminderEv, ok := buildLimitReminder(stepNum, maxSteps); ok {
+			if reminderEv.ToolsDisabled {
+				reqTools = nil
+				toolsDisabled = true
+			}
+			baseReqMessages = append(baseReqMessages, llm.TextMessage(llm.RoleUser, reminderEv.Message))
+			if err := send(Event{
+				Type:          EventLimitReminder,
+				Step:          stepNum,
+				LimitReminder: &reminderEv,
+			}); err != nil {
+				return TurnResult{}, err
+			}
+		}
+
 		var (
+			resp         llm.Response
+			streamErr    error
 			partialText  strings.Builder
-			emitErr      error
 			sawStepUsage bool
+			attemptUsage llm.Usage
 		)
 
-		sendStream := func(ev Event) error {
-			if err := send(ev); err != nil {
-				emitErr = err
-				return err
-			}
-			return nil
-		}
+		maxRetries := l.cfg.StreamRetry.effectiveMaxRetries()
+		for attempt := 0; ; attempt++ {
+			partialText.Reset()
+			sawStepUsage = false
+			attemptUsage = llm.Usage{}
+			var (
+				emitErr          error
+				hadPartialOutput bool
+			)
 
-		req := llm.Request{
-			Model:         l.cfg.Model,
-			System:        systemPrompt,
-			Messages:      cloneMessages(working),
-			Tools:         []llm.ToolDef{toolDef},
-			MaxTokens:     l.cfg.MaxTokens,
-			Temperature:   l.cfg.Temperature,
-			StopSequences: l.cfg.StopSequences,
-		}
-
-		resp, err := l.cfg.Client.Stream(turnCtx, req, func(ev llm.Event) error {
-			switch ev.Type {
-			case llm.EventTextDelta:
-				partialText.WriteString(ev.Text)
-				return sendStream(Event{
-					Type: EventTextDelta,
-					Step: stepNum,
-					Text: ev.Text,
-				})
-			case llm.EventThinkingDelta:
-				return sendStream(Event{
-					Type:     EventThinkingDelta,
-					Step:     stepNum,
-					Thinking: ev.Thinking,
-				})
-			case llm.EventUsage:
-				if ev.Model != "" {
-					actualModel = ev.Model
+			sendStream := func(ev Event) error {
+				if err := send(ev); err != nil {
+					emitErr = err
+					return err
 				}
-				if ev.Usage != nil && !ev.Usage.IsEmpty() {
-					sawStepUsage = true
+				return nil
+			}
+
+			req := llm.Request{
+				Model:         l.cfg.Model,
+				System:        systemPrompt,
+				Messages:      cloneMessages(baseReqMessages),
+				Tools:         reqTools,
+				MaxTokens:     l.cfg.MaxTokens,
+				Temperature:   l.cfg.Temperature,
+				StopSequences: l.cfg.StopSequences,
+			}
+
+			resp, streamErr = l.cfg.Client.Stream(turnCtx, req, func(ev llm.Event) error {
+				switch ev.Type {
+				case llm.EventTextDelta:
+					if ev.Text != "" {
+						hadPartialOutput = true
+					}
+					partialText.WriteString(ev.Text)
 					return sendStream(Event{
-						Type: EventUsage,
+						Type: EventTextDelta,
 						Step: stepNum,
-						Usage: &UsageEvent{
-							Model: actualModel,
-							Usage: ev.Usage.Clone(),
-						},
+						Text: ev.Text,
 					})
+				case llm.EventThinkingDelta:
+					if ev.Thinking != "" {
+						hadPartialOutput = true
+					}
+					return sendStream(Event{
+						Type:     EventThinkingDelta,
+						Step:     stepNum,
+						Thinking: ev.Thinking,
+					})
+				case llm.EventUsage:
+					if ev.Model != "" {
+						actualModel = ev.Model
+					}
+					if ev.Usage != nil && !ev.Usage.IsEmpty() {
+						attemptUsage.Merge(*ev.Usage)
+						sawStepUsage = true
+						return sendStream(Event{
+							Type: EventUsage,
+							Step: stepNum,
+							Usage: &UsageEvent{
+								Model: actualModel,
+								Usage: ev.Usage.Clone(),
+							},
+						})
+					}
 				}
-			}
-			return nil
-		})
+				return nil
+			})
 
-		if err != nil {
+			if streamErr == nil {
+				break
+			}
+
 			if emitErr != nil {
 				return TurnResult{}, emitErr
 			}
+
+			// Preserve any real provider-reported usage emitted before the stream failed.
+			if !attemptUsage.IsEmpty() {
+				usageAcc.Add(attemptUsage)
+			}
+
 			// Ctrl+C during model streaming: cancel this turn ONLY, preserving the JS window & variables!
-			if ctx.Err() != nil || llm.ErrorKindOf(err) == llm.ErrKindCanceled {
+			if ctx.Err() != nil || turnCtx.Err() != nil || llm.ErrorKindOf(streamErr) == llm.ErrKindCanceled {
 				if ctx.Err() == nil && turnCtx.Err() != nil {
 					return finish(StopBudgetExhausted, partialText.String(), runnerClosed(), "", "duration budget exhausted during model stream", turnCtx.Err())
 				}
-				return finish(StopCanceled, partialText.String(), runnerClosed(), "", "model stream canceled", err)
+				return finish(StopCanceled, partialText.String(), runnerClosed(), "", "model stream canceled", streamErr)
 			}
-			return finish(StopStreamError, partialText.String(), runnerClosed(), "", err.Error(), err)
+
+			if attempt >= maxRetries || !llm.IsRetryableError(streamErr) {
+				return finish(StopStreamError, partialText.String(), runnerClosed(), "", streamErr.Error(), streamErr)
+			}
+
+			if budget.MaxTotalTokens > 0 && usageAcc.BudgetedTokens() >= budget.MaxTotalTokens {
+				return finish(StopBudgetExhausted, partialText.String(), runnerClosed(), "", fmt.Sprintf("token budget (%d) exhausted", budget.MaxTotalTokens), nil)
+			}
+
+			retryNum := attempt + 1
+			delay := l.cfg.StreamRetry.backoffDelay(retryNum, streamErr)
+			if err := send(Event{
+				Type: EventStreamRetry,
+				Step: stepNum,
+				StreamRetry: &StreamRetryEvent{
+					Attempt:          retryNum,
+					MaxRetries:       maxRetries,
+					DelayMs:          delay.Milliseconds(),
+					ErrorKind:        llm.ErrorKindOf(streamErr),
+					Error:            streamErr.Error(),
+					HadPartialOutput: hadPartialOutput,
+				},
+			}); err != nil {
+				return TurnResult{}, err
+			}
+
+			if sleepErr := l.cfg.StreamRetry.sleep(turnCtx, delay); sleepErr != nil {
+				if ctx.Err() != nil {
+					return finish(StopCanceled, partialText.String(), runnerClosed(), "", "canceled during stream retry backoff", ctx.Err())
+				}
+				if turnCtx.Err() != nil {
+					return finish(StopBudgetExhausted, partialText.String(), runnerClosed(), "", "duration budget exhausted during stream retry backoff", turnCtx.Err())
+				}
+				return finish(StopStreamError, partialText.String(), runnerClosed(), "", sleepErr.Error(), sleepErr)
+			}
 		}
 
 		if resp.Model != "" {
 			actualModel = resp.Model
 		}
-		if !resp.Usage.IsEmpty() {
-			usageAcc.Add(resp.Usage)
+		stepUsage := resp.Usage
+		if stepUsage.IsEmpty() && !attemptUsage.IsEmpty() {
+			stepUsage = attemptUsage
+		}
+		if !stepUsage.IsEmpty() {
+			usageAcc.Add(stepUsage)
 			if !sawStepUsage {
 				if err := send(Event{
 					Type: EventUsage,
 					Step: stepNum,
 					Usage: &UsageEvent{
 						Model: actualModel,
-						Usage: resp.Usage.Clone(),
+						Usage: stepUsage.Clone(),
 					},
 				}); err != nil {
 					return TurnResult{}, err
@@ -430,6 +523,25 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 		// No tool calls -> natural completion.
 		if len(resp.ToolCalls) == 0 {
 			return finish(StopCompleted, resp.Content, runnerClosed(), "", "", nil)
+		}
+
+		// Final wrap-up step disallows further tool execution even if a model
+		// emits tool calls despite tools being omitted from the request.
+		if toolsDisabled {
+			for _, tc := range resp.ToolCalls {
+				payload := marshalToolFeedback(ToolCallResultEvent{
+					CallID:   tc.ID,
+					ToolName: tc.Name,
+					Status:   StatusBudgetExhausted,
+					IsError:  true,
+					Error: &ToolError{
+						Status:  StatusBudgetExhausted,
+						Message: fmt.Sprintf("max steps (%d) reached; tool execution disabled on final step", maxSteps),
+					},
+				}, nil)
+				working = append(working, llm.ToolResultMessage(tc.ID, tc.Name, payload, true))
+			}
+			return finish(StopMaxTurns, lastText, runnerClosed(), "final wrap-up step disallowed further tool execution", fmt.Sprintf("max steps (%d) reached", maxSteps), nil)
 		}
 
 		// Execute each validated tool call sequentially in this persistent window.

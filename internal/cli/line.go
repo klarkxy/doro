@@ -201,8 +201,9 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 	defer func() { _ = runner.Close() }()
 
 	maxSteps := opts.MaxSteps
-	if maxSteps <= 0 {
-		maxSteps = DefaultAgentMaxSteps
+	if maxSteps < 0 {
+		fmt.Fprintf(a.stderr(), "doro: invalid max-steps %d\n", maxSteps)
+		return ExitSyntaxError
 	}
 
 	systemPrompt := buildAgentSystemPrompt(opts.Effective, opts.SystemExtra)
@@ -615,6 +616,22 @@ func (r *lineEventRenderer) Handle(ev agent.Event) error {
 			if tr.Notice != "" {
 				fmt.Fprintf(r.stderr, "[notice] %s\n", tr.Notice)
 			}
+		}
+
+	case agent.EventLimitReminder:
+		r.finishTextLine()
+		if lr := ev.LimitReminder; lr != nil {
+			if lr.FinalStep {
+				fmt.Fprintf(r.stderr, "[limit_reminder] final step (%d/%d): tools disabled, synthesizing final answer\n", lr.Step, lr.MaxSteps)
+			} else {
+				fmt.Fprintf(r.stderr, "[limit_reminder] step %d/%d (%d remaining): converging to final answer\n", lr.Step, lr.MaxSteps, lr.RemainingSteps)
+			}
+		}
+
+	case agent.EventStreamRetry:
+		r.finishTextLine()
+		if sr := ev.StreamRetry; sr != nil {
+			fmt.Fprintf(r.stderr, "[stream_retry %d/%d] retrying in %dms (%s)\n", sr.Attempt, sr.MaxRetries, sr.DelayMs, sr.Error)
 		}
 
 	case agent.EventTurnEnd:

@@ -470,7 +470,10 @@ func TestBudgetExhaustionAndStreamDisconnect(t *testing.T) {
 				Message: "unexpected EOF before message_stop",
 			}
 		})
-		loop, err := NewLoop(Config{Client: mockLLM})
+		loop, err := NewLoop(Config{
+			Client:      mockLLM,
+			StreamRetry: StreamRetryPolicy{Disable: true},
+		})
 		if err != nil {
 			t.Fatal(err)
 		}

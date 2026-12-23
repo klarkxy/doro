@@ -14,6 +14,8 @@
 | `permission_reply` | Response to `session/request_permission` (`outcome: { outcome: "selected", optionId }` or `cancelled`) | Records the single-use (`scope: "once"`) decision in the unified audit/JSON stream. |
 | `turn_end` | Response to `session/prompt` (`stopReason`) | Maps `completed` -> `end_turn`, `max_turns` -> `max_turn_requests`, `budget_exhausted` -> `max_tokens` (or `_meta`), `canceled` -> `cancelled`, `permission_denied` -> `refusal`. `stream_error` maps to JSON-RPC error; `pending_verification` has **no direct ACP counterpart yet** (carried via `_meta` / extension). |
 | `background_logs` | **No direct ACP counterpart yet** (`doro` extension) | Asynchronous timer logs and unhandled promise rejections buffered by `mode.Session` between turns. In v2 ACP, emit via custom notification or `session/update` `_meta` extension. |
+| `limit_reminder` | **No direct ACP counterpart yet** (`doro` extension) | Near-`MaxSteps` convergence soft reminder or final-step no-tools wrap-up injected before calling the model (when `MaxSteps >= 4`). |
+| `stream_retry` | **No direct ACP counterpart yet** (`doro` extension) | Bounded exponential backoff retry notification emitted after a transient upstream/transport/stream failure before re-attempting the step. |
 | `usage` | **No direct ACP counterpart yet** (`doro` extension) | Reports actual returned `model` string and nullable `*int64` token counts (missing provider metrics omitted/`null`, never zero-filled). In v2 ACP, emit via `_meta` on `session/prompt` response or custom notification. |
 
 ## Concrete JSON Event Stream Sample (NDJSON)

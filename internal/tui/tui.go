@@ -105,11 +105,12 @@ type Config struct {
 // fixed bottom input bar or status bar).
 type TUI struct {
 	cfg        Config
-	actor      string
-	stdin      io.Reader
-	stdout     io.Writer
-	stderr     io.Writer
-	plain      bool
+	actor       string
+	stdin       io.Reader
+	stdout      io.Writer
+	stderr      io.Writer
+	interactive bool
+	plain       bool
 	color      bool
 	ownedEd    bool
 	editor     LineEditor
@@ -155,7 +156,12 @@ func New(cfg Config) *TUI {
 		}
 		renderer = NewRenderer(stdout, renderCfg)
 	} else {
-		color = renderer.ColorEnabled()
+		// Respect NO_COLOR, PlainMode, and explicit ForceColor even with an injected Renderer.
+		if noColor || plain || cfg.ForceColor != nil {
+			renderer.SetColor(color)
+		} else {
+			color = renderer.ColorEnabled()
+		}
 	}
 	var consumer EventConsumer
 	if plain {
@@ -190,12 +196,13 @@ func New(cfg Config) *TUI {
 	}
 
 	return &TUI{
-		cfg:        cfg,
-		actor:      actor,
-		stdin:      stdin,
-		stdout:     stdout,
-		stderr:     stderr,
-		plain:      plain,
+		cfg:         cfg,
+		actor:       actor,
+		stdin:       stdin,
+		stdout:      stdout,
+		stderr:      stderr,
+		interactive: interactive,
+		plain:       plain,
 		color:      color,
 		ownedEd:    ownedEd,
 		editor:     ed,
@@ -294,7 +301,7 @@ func (t *TUI) Run(ctx context.Context) error {
 					Code:           code,
 					FloorDepth:     0,
 					Classification: classification,
-					AlreadyEchoed:  !t.plain && t.cfg.Editor == nil,
+					AlreadyEchoed:  t.interactive && t.cfg.Editor == nil,
 				}, t.consumer.Consume)
 				return submitErr
 			},
@@ -401,9 +408,9 @@ func (t *TUI) PromptAskInput(ctx context.Context, floorDepth int, secret bool) (
 		raw, err = ReadMultiline(ctx, t.editor, primaryPrompt, contPrompt)
 	}
 	if errors.Is(err, ErrInterrupted) && t.interrupts != nil {
-		// Route nested Ctrl+C into the active turn's InterruptController so the
-		// root submit context cancels and unwinds the entire floor stack cleanly.
-		_ = t.interrupts.HandleCtrlC()
+		// Route nested Ctrl+C into the active turn's InterruptController without
+		// arming the 150ms hard-destroy timer so floor unwind never destroys vars.
+		_ = t.interrupts.SoftInterruptNoTimer()
 	}
 	return raw, err
 }

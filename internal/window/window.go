@@ -88,10 +88,12 @@ type Window struct {
 	noModelNoticed bool
 	pendingAction  string // "", "reset", or "close"
 	pendingSess    *mode.Session
+	pendingSubID   uint64
 	closed         bool
 
 	internalSubmitDepth atomic.Int32
 	askSlotSeq          atomic.Int64
+	submitSeq           atomic.Uint64
 
 	activeMu           sync.RWMutex
 	activeEmit         func(tui.WindowEvent) error
@@ -99,7 +101,10 @@ type Window struct {
 	activeToolCallID   string
 	activeExecDone     <-chan struct{}
 	activeTurnUsedDoro bool
+	activeSubmitID     uint64
 	inTopLevelSubmit   bool
+	lastDoroReply      string
+	hasLastDoroReply   bool
 }
 
 var _ tui.WindowBackend = (*Window)(nil)
@@ -108,8 +113,8 @@ var _ tui.WindowBackend = (*Window)(nil)
 // *mode.Session with reentrant `user` floor support, and mounts frozen
 // `session`, `user`, and (if configured) `doro` globals.
 func New(cfg Config) (*Window, error) {
-	if cfg.HostSessionControl != nil && cfg.HostBridge == nil {
-		return nil, fmt.Errorf("%w: HostSessionControl requires HostBridge so Window executes on the same host-managed VM", mode.ErrInvalidArgument)
+	if (cfg.HostSessionControl != nil) != (cfg.HostBridge != nil) {
+		return nil, fmt.Errorf("%w: HostBridge and HostSessionControl must be provided together so Window executes on the exact same host-managed VM", mode.ErrInvalidArgument)
 	}
 
 	humanActor := strings.TrimSpace(cfg.HumanActor)
@@ -195,6 +200,7 @@ func (w *Window) createBootstrappedSession(baseOpts mode.Options) (*mode.Session
 		if w.isInternalSubmitActive() {
 			return
 		}
+		w.onTurnEvent(ev)
 		if baseOnTurn != nil {
 			baseOnTurn(ev)
 		}
@@ -222,6 +228,7 @@ func (w *Window) bootstrapSession(sess *mode.Session) error {
 	// `user.ask` live-slot wrapper, and `session.restore` top-level binding writer.
 	bootstrap := `(() => {
   const w = require("doro/window");
+  const baselineGlobals = new Set(Object.getOwnPropertyNames(globalThis));
   const slots = new Map();
   let underscoreVal = undefined;
   let underscoreUserSet = false;
@@ -229,19 +236,22 @@ func (w *Window) bootstrapSession(sess *mode.Session) error {
 
   const isValidIdent = (s) => typeof s === "string" && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(s);
 
+  const underscoreGetter = function () { return underscoreVal; };
+  const underscoreSetter = function (v) {
+    underscoreVal = v;
+    if (!underscoreInternal) {
+      underscoreUserSet = true;
+    }
+  };
+
   const installUnderscore = () => {
     const desc = Object.getOwnPropertyDescriptor(globalThis, "_");
     if (desc && !desc.configurable) return;
     Object.defineProperty(globalThis, "_", {
       enumerable: true,
       configurable: true,
-      get() { return underscoreVal; },
-      set(v) {
-        underscoreVal = v;
-        if (!underscoreInternal) {
-          underscoreUserSet = true;
-        }
-      }
+      get: underscoreGetter,
+      set: underscoreSetter
     });
   };
   installUnderscore();
@@ -249,14 +259,16 @@ func (w *Window) bootstrapSession(sess *mode.Session) error {
   const setUnderscoreIfAllowed = (val) => {
     if (underscoreUserSet) return;
     const desc = Object.getOwnPropertyDescriptor(globalThis, "_");
-    if (!desc || typeof desc.set !== "function") {
-      // User redeclared globalThis._ as a data property.
+    // Only write if our exact accessor is still installed; const/let/var _ replaces it.
+    if (!desc || desc.get !== underscoreGetter || desc.set !== underscoreSetter) {
       underscoreUserSet = true;
       return;
     }
     underscoreInternal = true;
     try {
       globalThis._ = val;
+    } catch {
+      underscoreUserSet = true;
     } finally {
       underscoreInternal = false;
     }
@@ -264,7 +276,11 @@ func (w *Window) bootstrapSession(sess *mode.Session) error {
 
   const bindTurnValue = (seq, val) => {
     if (val !== undefined) {
-      globalThis["_" + seq] = val;
+      try {
+        globalThis["_" + seq] = val;
+      } catch {
+        // Ignore if user previously declared const _<seq> as read-only.
+      }
       setUnderscoreIfAllowed(val);
     }
     return val;
@@ -281,8 +297,44 @@ func (w *Window) bootstrapSession(sess *mode.Session) error {
     return v;
   };
 
+  const inspectSlots = () => {
+    const out = [];
+    for (const name of Object.getOwnPropertyNames(globalThis)) {
+      if (baselineGlobals.has(name) || name === "session" || name === "user" || name === "doro" || name === "_" || name === "__doro_win_internal__" || /^_[0-9]+$/.test(name)) {
+        continue;
+      }
+      let val;
+      let isConst = false;
+      try {
+        const desc = Object.getOwnPropertyDescriptor(globalThis, name);
+        if (desc && desc.writable === false && typeof desc.set !== "function") {
+          isConst = true;
+        }
+        val = globalThis[name];
+      } catch {
+        continue;
+      }
+      const t = val === null ? "null" : typeof val;
+      if (t === "function" || t === "symbol" || t === "undefined") {
+        out.push({ name, is_const: isConst, type: t, serializable: false, dropped_reason: "non-serializable (" + t + ")" });
+        continue;
+      }
+      try {
+        const s = JSON.stringify(val);
+        if (typeof s === "string") {
+          out.push({ name, is_const: isConst, type: t, serializable: true, value_json: s, size_bytes: s.length });
+        } else {
+          out.push({ name, is_const: isConst, type: t, serializable: false, dropped_reason: "non-serializable" });
+        }
+      } catch (e) {
+        out.push({ name, is_const: isConst, type: t, serializable: false, dropped_reason: String(e && e.message || "non-serializable") });
+      }
+    }
+    return out;
+  };
+
   Object.defineProperty(globalThis, "__doro_win_internal__", {
-    value: Object.freeze({ bindTurnValue, captureSlot, consumeSlot }),
+    value: Object.freeze({ bindTurnValue, captureSlot, consumeSlot, inspectSlots }),
     writable: false,
     enumerable: false,
     configurable: false
@@ -463,10 +515,54 @@ func (w *Window) HardInterrupt() error {
 }
 
 func (w *Window) schedulePostTurnAction(sess *mode.Session, action string) {
+	w.activeMu.RLock()
+	subID := w.activeSubmitID
+	inTop := w.inTopLevelSubmit
+	w.activeMu.RUnlock()
+
 	w.mu.Lock()
 	w.pendingAction = action
 	w.pendingSess = sess
+	if inTop {
+		w.pendingSubID = subID
+	} else {
+		w.pendingSubID = 0
+	}
 	w.mu.Unlock()
+}
+
+// onTurnEvent executes any post-turn reset/close scheduled by a direct
+// `win.Session().Submit(...)` call outside `Window.Submit` immediately after
+// that root turn ends so pending actions never leak into a later unrelated turn.
+func (w *Window) onTurnEvent(ev mode.TurnEvent) {
+	if ev.Kind != mode.TurnEventEnd || ev.FloorDepth != 0 {
+		return
+	}
+	w.mu.Lock()
+	if w.pendingAction == "" || w.pendingSubID != 0 {
+		w.mu.Unlock()
+		return
+	}
+	act := w.pendingAction
+	w.pendingAction = ""
+	w.pendingSess = nil
+	w.mu.Unlock()
+
+	go func() {
+		switch act {
+		case "close":
+			if w.cfg.HostSessionControl != nil {
+				_, _ = w.cfg.HostSessionControl.Close(context.Background())
+			}
+			_ = w.Close()
+		case "reset":
+			if w.cfg.HostSessionControl != nil {
+				_, _ = w.cfg.HostSessionControl.Reset(context.Background())
+			} else {
+				_ = w.initStandaloneSession(true)
+			}
+		}
+	}()
 }
 
 func (w *Window) pendingActionForSession(sess *mode.Session) string {
@@ -478,16 +574,30 @@ func (w *Window) pendingActionForSession(sess *mode.Session) string {
 	return ""
 }
 
-func (w *Window) consumePendingAction(sess *mode.Session) string {
+func (w *Window) consumePendingAction(sess *mode.Session, subID uint64) string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.pendingAction != "" && (w.pendingSess == nil || w.pendingSess == sess) {
+	if w.pendingAction != "" && w.pendingSubID == subID && (w.pendingSess == nil || w.pendingSess == sess) {
 		act := w.pendingAction
 		w.pendingAction = ""
 		w.pendingSess = nil
+		w.pendingSubID = 0
 		return act
 	}
 	return ""
+}
+
+func (w *Window) setLastDirectDoroReply(text string) {
+	w.activeMu.Lock()
+	w.lastDoroReply = text
+	w.hasLastDoroReply = true
+	w.activeMu.Unlock()
+}
+
+func (w *Window) lastDirectDoroReply() (string, bool) {
+	w.activeMu.RLock()
+	defer w.activeMu.RUnlock()
+	return w.lastDoroReply, w.hasLastDoroReply
 }
 
 func (w *Window) getActiveEmit() func(tui.WindowEvent) error {
@@ -596,12 +706,16 @@ func (w *Window) Submit(ctx context.Context, req tui.SubmitRequest, emit func(tu
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	subID := w.submitSeq.Add(1)
 	w.activeMu.Lock()
 	w.activeEmit = emit
 	w.activeCancel = cancel
 	w.activeToolCallID = ""
 	w.activeTurnUsedDoro = false
+	w.activeSubmitID = subID
 	w.inTopLevelSubmit = true
+	w.lastDoroReply = ""
+	w.hasLastDoroReply = false
 	w.activeMu.Unlock()
 	defer func() {
 		w.activeMu.Lock()
@@ -609,6 +723,7 @@ func (w *Window) Submit(ctx context.Context, req tui.SubmitRequest, emit func(tu
 		w.activeCancel = nil
 		w.activeToolCallID = ""
 		w.activeTurnUsedDoro = false
+		w.activeSubmitID = 0
 		w.inTopLevelSubmit = false
 		w.activeMu.Unlock()
 	}()
@@ -767,7 +882,10 @@ func (w *Window) executeHumanTurn(
 	}
 
 	// Execute any deferred post-turn `session.reset()` or `session.close()`.
-	pending := w.consumePendingAction(sess)
+	w.activeMu.RLock()
+	subID := w.activeSubmitID
+	w.activeMu.RUnlock()
+	pending := w.consumePendingAction(sess, subID)
 	outcome := tui.SubmitOutcome{
 		TurnIndex:     int(seq),
 		SessionClosed: res.SessionClosed || sess.Closed(),
@@ -823,9 +941,7 @@ func (w *Window) submitWithTurnCapture(
 			Inputs:  inputs,
 			Timeout: timeout,
 		})
-		if res.Error != nil && res.Error.Line > 1 {
-			res.Error.Line--
-		}
+		adjustWrappedErrorLines(res.Error)
 		return res, err == nil && res.Error == nil, err
 	}
 	res, err := sess.Submit(ctx, mode.Request{
@@ -984,9 +1100,7 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 				Actor: u.Name(),
 				Code:  wrapped,
 			})
-			if res.Error != nil && res.Error.Line > 1 {
-				res.Error.Line--
-			}
+			adjustWrappedErrorLines(res.Error)
 			boundInTurn = subErr == nil && res.Error == nil
 		} else {
 			res, subErr = sess.Submit(floorCtx, mode.Request{
@@ -1072,6 +1186,12 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		if subErr != nil {
 			return nil, subErr
 		}
+		if res.Error != nil {
+			return nil, fmt.Errorf("user.ask reply %s: %s", res.Error.Status, res.Error.Message)
+		}
+		if res.SessionClosed {
+			return nil, mode.ErrClosed
+		}
 		if slotID != "" {
 			return map[string]any{askSentinelSlotKey: slotID}, nil
 		}
@@ -1082,13 +1202,34 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 	})
 }
 
+// adjustWrappedErrorLines shifts Line and matching Stack frame line numbers
+// back by 1 for expressions wrapped with a 1-line capture prefix.
+func adjustWrappedErrorLines(err *mode.Error) {
+	if err == nil {
+		return
+	}
+	if err.Line > 1 {
+		err.Line--
+	}
+	for i := range err.Stack {
+		if err.Stack[i].Line > 1 && (err.Filename == "" || err.Stack[i].Filename == "" || err.Stack[i].Filename == err.Filename) {
+			err.Stack[i].Line--
+		}
+	}
+}
+
 // isSafeSingleExpression conservatively checks whether code is a guaranteed
 // single non-assignment JS expression safe to wrap as `fn((\n<code>\n))`
-// without changing syntax semantics, ASI boundaries, or assignment-suppression
-// rules (API.md:97-98).
+// without changing syntax semantics, ASI boundaries, regex literals, comments,
+// or assignment-suppression rules (API.md:97-98). When uncertain, it returns
+// false so execution falls back cleanly to unwrapped sess.Submit.
 func isSafeSingleExpression(code string) bool {
 	s := strings.TrimSpace(code)
 	if s == "" {
+		return false
+	}
+	// Reject ECMAScript Unicode line terminators conservatively.
+	if strings.ContainsAny(s, "\u2028\u2029") {
 		return false
 	}
 	// Block statements (`{ ... }`) must never be turned into object expressions.
@@ -1113,8 +1254,6 @@ func isSafeSingleExpression(code string) bool {
 		inSingle     bool
 		inDouble     bool
 		inTemplate   bool
-		inLineComm   bool
-		inBlockComm  bool
 		escaped      bool
 	)
 
@@ -1125,19 +1264,6 @@ func isSafeSingleExpression(code string) bool {
 			next = s[i+1]
 		}
 
-		if inLineComm {
-			if ch == '\n' {
-				inLineComm = false
-			}
-			continue
-		}
-		if inBlockComm {
-			if ch == '*' && next == '/' {
-				inBlockComm = false
-				i++
-			}
-			continue
-		}
 		if inSingle {
 			if escaped {
 				escaped = false
@@ -1178,22 +1304,16 @@ func isSafeSingleExpression(code string) bool {
 			if ch == '`' {
 				inTemplate = false
 			}
-			// Conservatively bail out on `${...}` template interpolation to avoid complex brace tracking.
 			if ch == '$' && next == '{' {
 				return false
 			}
 			continue
 		}
 
-		if ch == '/' && next == '/' {
-			inLineComm = true
-			i++
-			continue
-		}
-		if ch == '/' && next == '*' {
-			inBlockComm = true
-			i++
-			continue
+		// Conservatively reject unquoted `/` (comments or regex literals or division)
+		// so leading comments or regexes containing `//` are never misparsed.
+		if ch == '/' {
+			return false
 		}
 		if ch == '\'' {
 			inSingle = true
@@ -1253,7 +1373,7 @@ func isSafeSingleExpression(code string) bool {
 	}
 
 	return parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 &&
-		!inSingle && !inDouble && !inTemplate && !inBlockComm
+		!inSingle && !inDouble && !inTemplate
 }
 
 func hasLeadingKeyword(s, kw string) bool {

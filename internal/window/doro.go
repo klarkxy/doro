@@ -71,7 +71,8 @@ type DoroParticipant struct {
 	decider       agent.PermissionDecider
 
 	history        []llm.Message
-	historyGen     uint64
+	forgetGen      uint64
+	compactGen     uint64
 	lastSeenSeq    int64
 	totalSteps     int
 	totalToolCalls int
@@ -245,9 +246,9 @@ func (d *DoroParticipant) Compact() map[string]any {
 		}
 		if cut > 0 && cut < before {
 			d.history = slices.Clone(d.history[cut:])
+			d.compactGen++
 		}
 	}
-	d.historyGen++
 	return map[string]any{
 		"before": before,
 		"after":  len(d.history),
@@ -255,13 +256,13 @@ func (d *DoroParticipant) Compact() map[string]any {
 }
 
 // Forget clears the Agent's private conversation history and advances lastSeenSeq
-// to the current public record head so future asks start cleanly.
+// to the latest appended public turn so future asks start cleanly.
 func (d *DoroParticipant) Forget() map[string]any {
 	d.mu.Lock()
 	before := len(d.history)
 	d.history = nil
-	d.historyGen++
-	d.lastSeenSeq = d.win.record.LastSeq()
+	d.forgetGen++
+	d.lastSeenSeq = d.win.record.LatestAppendedSeq()
 	lastSeen := d.lastSeenSeq
 	d.mu.Unlock()
 	return map[string]any{
@@ -295,8 +296,15 @@ func (d *DoroParticipant) Ask(ctx context.Context, prompt string) (any, error) {
 		return nil, fmt.Errorf("%w: doro.ask(msg) requires a non-empty prompt string", mode.ErrInvalidArgument)
 	}
 
+	if d.win.Closed() {
+		return nil, mode.ErrClosed
+	}
+
 	sess := d.win.currentSession()
-	if sess != nil && !sess.Closed() && sess.FloorDepth() == 0 {
+	// Route through root Window.Submit when idle OR when the underlying VM needs
+	// rebuild after HardInterrupt; capture the exact untruncated FinalText via
+	// Window's Go-side hook so >64 KiB replies never suffer mode.Result Preview truncation.
+	if sess == nil || sess.Closed() || sess.FloorDepth() == 0 {
 		quoted, err := json.Marshal(question)
 		if err != nil {
 			return nil, err
@@ -325,6 +333,9 @@ func (d *DoroParticipant) Ask(ctx context.Context, prompt string) (any, error) {
 		if gotErr != nil {
 			return nil, gotErr
 		}
+		if fullText, ok := d.win.lastDirectDoroReply(); ok {
+			return fullText, nil
+		}
 		return gotVal, nil
 	}
 
@@ -345,7 +356,8 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 	maxToolCalls := d.maxToolCalls
 	decider := d.decider
 	prevHistory := slices.Clone(d.history)
-	startGen := d.historyGen
+	startForgetGen := d.forgetGen
+	startCompactGen := d.compactGen
 	seenSeq := d.lastSeenSeq
 	d.mu.Unlock()
 
@@ -466,10 +478,26 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 	d.totalSteps += res.Steps
 	d.totalToolCalls += res.ToolCalls
 	if historyCommitted {
-		// Only write back loop.History() if Forget()/Compact() did not mutate history mid-ask.
-		if d.historyGen == startGen {
-			d.history = loop.History()
-			latestSeq := d.win.record.LastSeq()
+		loopHist := loop.History()
+		switch {
+		case d.forgetGen != startForgetGen:
+			// Mid-ask doro.forget() explicitly cleared private history; do not overwrite it.
+		case d.compactGen != startCompactGen:
+			// Mid-ask doro.compact() trimmed older messages; preserve compacted prefix
+			// and append only the new messages generated during this turn.
+			if len(loopHist) > len(prevHistory) {
+				d.history = append(d.history, loopHist[len(prevHistory):]...)
+			}
+			latestSeq := d.win.record.LatestAppendedSeq()
+			if maxObservedSeq > latestSeq {
+				latestSeq = maxObservedSeq
+			}
+			if latestSeq > d.lastSeenSeq {
+				d.lastSeenSeq = latestSeq
+			}
+		default:
+			d.history = loopHist
+			latestSeq := d.win.record.LatestAppendedSeq()
 			if maxObservedSeq > latestSeq {
 				latestSeq = maxObservedSeq
 			}
@@ -499,6 +527,7 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 		}
 		return "", fmt.Errorf("doro stopped (%s)", res.StopReason)
 	}
+	d.win.setLastDirectDoroReply(res.FinalText)
 	return res.FinalText, nil
 }
 

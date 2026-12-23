@@ -128,8 +128,23 @@ func (p *PublicRecord) Append(turn PublicTurn) int64 {
 		turn.FoldedLines = hidden
 	}
 
-	p.bySeq[turn.TurnSeq] = len(p.turns)
-	p.turns = append(p.turns, turn)
+	// Insert in strict ascending TurnSeq order so nested turns that finish
+	// before their outer turn never reorder History(), Since(), or ExportJS().
+	insertAt := len(p.turns)
+	for insertAt > 0 && p.turns[insertAt-1].TurnSeq > turn.TurnSeq {
+		insertAt--
+	}
+	if insertAt == len(p.turns) {
+		p.bySeq[turn.TurnSeq] = len(p.turns)
+		p.turns = append(p.turns, turn)
+	} else {
+		p.turns = append(p.turns, PublicTurn{})
+		copy(p.turns[insertAt+1:], p.turns[insertAt:])
+		p.turns[insertAt] = turn
+		for i := insertAt; i < len(p.turns); i++ {
+			p.bySeq[p.turns[i].TurnSeq] = i
+		}
+	}
 	return turn.TurnSeq
 }
 
@@ -165,11 +180,22 @@ func clonePublicTurn(t PublicTurn) PublicTurn {
 	return t
 }
 
-// LastSeq returns the highest allocated/recorded turn sequence number (0 if empty).
+// LastSeq returns the highest allocated turn sequence number (0 if empty).
 func (p *PublicRecord) LastSeq() int64 {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.nextSeq
+}
+
+// LatestAppendedSeq returns the highest TurnSeq actually committed into turns
+// (0 if empty), ignoring reserved-but-not-yet-appended outer turns.
+func (p *PublicRecord) LatestAppendedSeq() int64 {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if len(p.turns) == 0 {
+		return 0
+	}
+	return p.turns[len(p.turns)-1].TurnSeq
 }
 
 // Len returns the number of recorded public turns.

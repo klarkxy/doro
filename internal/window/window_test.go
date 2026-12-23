@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/host"
@@ -589,7 +590,7 @@ func TestPureREPLModeNoModelCommentNoticeOnce(t *testing.T) {
 }
 
 func TestWindowHostSessionControlAndTUIRunIntegration(t *testing.T) {
-	// HostSessionControl without HostBridge must be rejected (prevents split-brain VMs).
+	// HostSessionControl without HostBridge OR HostBridge without HostSessionControl must be rejected.
 	mgrPlain, err := host.NewManager(host.Config{DisableReaper: true})
 	if err != nil {
 		t.Fatalf("host.NewManager: %v", err)
@@ -598,23 +599,48 @@ func TestWindowHostSessionControlAndTUIRunIntegration(t *testing.T) {
 	if _, err := New(Config{HostSessionControl: mgrPlain.SessionControl(host.SessionKey{Name: "x"})}); err == nil {
 		t.Fatalf("expected error when HostSessionControl is set without HostBridge")
 	}
+	if _, err := New(Config{HostBridge: NewHostBridge(host.SessionKey{Name: "x"}, mode.Options{})}); err == nil {
+		t.Fatalf("expected error when HostBridge is set without HostSessionControl")
+	}
 
 	// HostBridge + HostSessionControl executes Window directly on host.Manager's live VM.
-	bridge := NewHostBridge(mode.Options{})
+	key := host.SessionKey{Namespace: "tui", Name: "main"}
+	bridge := NewHostBridge(key, mode.Options{})
+	store, err := host.NewFileArchiveStore(host.FileArchiveStoreConfig{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("NewFileArchiveStore: %v", err)
+	}
 	mgr, err := host.NewManager(host.Config{
 		DisableReaper: true,
 		VMFactory:     bridge.VMFactory(),
+		ArchiveStore:  store,
 	})
 	if err != nil {
 		t.Fatalf("host.NewManager(bridge): %v", err)
 	}
 	defer mgr.Close()
 
-	key := host.SessionKey{Namespace: "tui", Name: "main"}
 	if _, err := mgr.Acquire(context.Background(), key, host.AcquireOptions{CWD: t.TempDir()}); err != nil {
 		t.Fatalf("Acquire: %v", err)
 	}
 	ctrl := mgr.SessionControl(key)
+
+	// Acquire an unrelated session and run an ephemeral VM on the SAME manager:
+	// neither may overwrite or clear `bridge.CurrentSession()`!
+	beforeSess := bridge.CurrentSession()
+	otherKey := host.SessionKey{Namespace: "mcp", Name: "other"}
+	if _, err := mgr.Acquire(context.Background(), otherKey, host.AcquireOptions{CWD: t.TempDir()}); err != nil {
+		t.Fatalf("Acquire(other): %v", err)
+	}
+	if _, err := mgr.RunEphemeral(context.Background(), mode.Request{Code: "1 + 1"}, host.EphemeralOptions{}); err != nil {
+		t.Fatalf("RunEphemeral: %v", err)
+	}
+	if err := mgr.CloseSession(context.Background(), otherKey); err != nil {
+		t.Fatalf("CloseSession(other): %v", err)
+	}
+	if bridge.CurrentSession() != beforeSess || beforeSess.Closed() {
+		t.Fatalf("other session / ephemeral VM clobbered HostBridge session slot")
+	}
 
 	var outBuf, errBuf bytes.Buffer
 	sharedRenderer := tui.NewRenderer(&outBuf, tui.RenderConfig{Color: false, ResultFoldLines: 10})
@@ -670,6 +696,38 @@ func TestWindowHostSessionControlAndTUIRunIntegration(t *testing.T) {
 	})
 	if afterHostReset != "undefined" {
 		t.Fatalf("liveVar survived host reset: %#v", afterHostReset)
+	}
+
+	// Verify real end-to-end host.Manager.Archive -> Acquire -> session.restore()
+	// restores user-defined top-level bindings directly into the new live VM!
+	if _, err := win.Submit(context.Background(), tui.SubmitRequest{
+		Actor: "user",
+		Code:  `const savedNum = 42; let savedObj = { ok: true };`,
+	}, nil); err != nil {
+		t.Fatalf("define vars before archive: %v", err)
+	}
+	if _, err := mgr.Archive(context.Background(), key, host.ArchiveReasonManual); err != nil {
+		t.Fatalf("mgr.Archive: %v", err)
+	}
+	if _, err := mgr.Acquire(context.Background(), key, host.AcquireOptions{}); err != nil {
+		t.Fatalf("mgr.Acquire after archive: %v", err)
+	}
+	var restoredVal any
+	_, err = win.Submit(context.Background(), tui.SubmitRequest{
+		Actor: "user",
+		Code:  `const rep = await session.restore(["savedNum", "savedObj"]); ({ restored: rep.restored, sum: savedNum + 8, ok: savedObj.ok })`,
+	}, func(ev tui.WindowEvent) error {
+		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+			restoredVal = ev.ToolResult.Result
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("session.restore end-to-end: %v", err)
+	}
+	rm, ok := restoredVal.(map[string]any)
+	if !ok || rm["sum"] != int64(50) || rm["ok"] != true {
+		t.Fatalf("expected restored top-level bindings (sum=50, ok=true), got %#v", restoredVal)
 	}
 }
 
@@ -1145,6 +1203,222 @@ func TestMargoRegressionFixes(t *testing.T) {
 		}
 		if strings.ContainsAny(exported, "\r\u2028\u2029") {
 			t.Fatalf("ExportJS failed to sanitize JS line terminators:\n%q", exported)
+		}
+
+		// Verify explicit JS `await doro.ask(...)` outer turn is NOT replayed in next ask.
+		var explicitPrompts []string
+		explicitMock := llm.NewMockClient(
+			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+				explicitPrompts = append(explicitPrompts, req.Messages[len(req.Messages)-1].Content)
+				_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "FIRST_ANS"})
+				_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
+				return llm.Response{Content: "FIRST_ANS", StopReason: llm.StopReasonEndTurn}, nil
+			},
+			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+				explicitPrompts = append(explicitPrompts, req.Messages[len(req.Messages)-1].Content)
+				_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "SECOND_ANS"})
+				_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
+				return llm.Response{Content: "SECOND_ANS", StopReason: llm.StopReasonEndTurn}, nil
+			},
+		)
+		winDedup, err := New(Config{Agent: &DoroConfig{Client: explicitMock, Model: "m1"}})
+		if err != nil {
+			t.Fatalf("window.New(dedup): %v", err)
+		}
+		defer winDedup.Close()
+		_, _ = winDedup.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `await doro.ask("EXPLICIT_FIRST_Q")`}, nil)
+		_, _ = winDedup.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `await doro.ask("EXPLICIT_SECOND_Q")`}, nil)
+		if len(explicitPrompts) != 2 {
+			t.Fatalf("expected 2 prompts, got %d", len(explicitPrompts))
+		}
+		if strings.Contains(explicitPrompts[1], "EXPLICIT_FIRST_Q") || strings.Contains(explicitPrompts[1], "FIRST_ANS") {
+			t.Fatalf("explicit JS doro.ask outer turn was replayed in 2nd ask:\n%s", explicitPrompts[1])
+		}
+	})
+
+	t.Run("public_record_strict_ascending_order_and_user_ask_eval_error_propagates", func(t *testing.T) {
+		mock := llm.NewMockClient(
+			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+				tc := llm.ToolCall{
+					ID:        "tc-err-ask",
+					Name:      agent.DefaultToolName,
+					Arguments: json.RawMessage(`{"code":"let caught = ''; try { await user.ask('bad expr?'); } catch (e) { caught = 'ERR:' + e.message; } caught"}`),
+				}
+				_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
+				_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonToolUse})
+				return llm.Response{ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
+			},
+			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+				tr := lastToolResultText(req)
+				_ = emit(llm.Event{Type: llm.EventTextDelta, Text: tr})
+				_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
+				return llm.Response{Content: tr, StopReason: llm.StopReasonEndTurn}, nil
+			},
+		)
+		win, err := New(Config{
+			Agent: &DoroConfig{Client: mock, Model: "m1"},
+			UserAsker: TUIUserAsker(func(_ context.Context, _ int, _ string, _ bool) (string, error) {
+				return "nonExistentVar.boom", nil
+			}),
+		})
+		if err != nil {
+			t.Fatalf("window.New: %v", err)
+		}
+		defer win.Close()
+
+		var ans any
+		_, err = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: "// trigger bad reply"}, func(ev tui.WindowEvent) error {
+			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil && ev.Actor == "user" && ev.FloorDepth == 0 {
+				ans = ev.ToolResult.Result
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("Submit: %v", err)
+		}
+		if !strings.Contains(ans.(string), "ERR:") {
+			t.Fatalf("expected user.ask reply ReferenceError to reject promise instead of undefined, got: %v", ans)
+		}
+
+		// PublicRecord must be strictly sorted by ascending TurnSeq (outer turn 1 BEFORE nested turn 2 & 3).
+		hist := win.Record().History(0)
+		if len(hist) < 3 {
+			t.Fatalf("expected >=3 recorded turns, got %d", len(hist))
+		}
+		for i := 1; i < len(hist); i++ {
+			if hist[i].TurnSeq <= hist[i-1].TurnSeq {
+				t.Fatalf("PublicRecord out of order: %+v", hist)
+			}
+		}
+		if hist[0].Actor != "user" || !hist[0].IsCommentOnly {
+			t.Fatalf("expected outer human comment turn first in sorted history, got %+v", hist[0])
+		}
+	})
+
+	t.Run("const_and_let_underscore_regex_leading_comment_and_direct_go_ask_large_reply", func(t *testing.T) {
+		bigReply := strings.Repeat("A", 70000)
+		mock := llm.NewMockClient(
+			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+				_ = emit(llm.Event{Type: llm.EventTextDelta, Text: bigReply})
+				_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
+				return llm.Response{Content: bigReply, StopReason: llm.StopReasonEndTurn}, nil
+			},
+		)
+		win, err := New(Config{Agent: &DoroConfig{Client: mock, Model: "m1"}})
+		if err != nil {
+			t.Fatalf("window.New: %v", err)
+		}
+		defer win.Close()
+
+		// 1. User declares `const _ = 55`: subsequent single expressions must NOT throw TypeError!
+		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `const _ = 55;`}, nil)
+		var v1 any
+		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `1 + 2`}, func(ev tui.WindowEvent) error {
+			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+				if ev.ToolResult.IsError {
+					t.Errorf("unexpected error after const _: %+v", ev.ToolResult.Error)
+				}
+				v1 = ev.ToolResult.Result
+			}
+			return nil
+		})
+		if v1 != int64(3) {
+			t.Fatalf("1 + 2 after const _ = %#v, want 3", v1)
+		}
+		var underVal any
+		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `_`}, func(ev tui.WindowEvent) error {
+			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+				underVal = ev.ToolResult.Result
+			}
+			return nil
+		})
+		if underVal != int64(55) {
+			t.Fatalf("const _ was modified: got %#v, want 55", underVal)
+		}
+
+		// 2. Leading block comment before declaration and regex with `//` execute cleanly.
+		var reVal any
+		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `/* c */ const rx = /a\/\/b/; rx.test("a//b")`}, func(ev tui.WindowEvent) error {
+			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+				reVal = ev.ToolResult.Result
+			}
+			return nil
+		})
+		if reVal != true {
+			t.Fatalf("leading comment + regex failed: %#v", reVal)
+		}
+
+		// 3. Direct Go win.Doro().Ask works after HardInterrupt AND returns full >64KiB reply untruncated.
+		_ = win.HardInterrupt()
+		gotReply, err := win.Doro().Ask(context.Background(), "send big text")
+		if err != nil {
+			t.Fatalf("Go Doro().Ask after HardInterrupt failed: %v", err)
+		}
+		if s, ok := gotReply.(string); !ok || len(s) != 70000 {
+			t.Fatalf("expected full 70000-byte reply from Go Ask, got len=%d ok=%v", len(s), ok)
+		}
+	})
+
+	t.Run("max_steps_stop_with_partial_text_fails_and_direct_session_reset_does_not_leak", func(t *testing.T) {
+		mock := llm.NewMockClient(
+			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+				tc := llm.ToolCall{
+					ID:        "tc-step1",
+					Name:      agent.DefaultToolName,
+					Arguments: json.RawMessage(`{"code":"1 + 1"}`),
+				}
+				_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "partial step 1 text"})
+				_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
+				_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonToolUse})
+				return llm.Response{Content: "partial step 1 text", ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
+			},
+		)
+		win, err := New(Config{
+			Agent: &DoroConfig{Client: mock, Model: "m1", MaxSteps: 1},
+		})
+		if err != nil {
+			t.Fatalf("window.New: %v", err)
+		}
+		defer win.Close()
+
+		var isErr bool
+		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: "// exceed max steps"}, func(ev tui.WindowEvent) error {
+			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil && ev.Actor == "user" {
+				isErr = ev.ToolResult.IsError
+			}
+			return nil
+		})
+		if !isErr {
+			t.Fatalf("expected MaxSteps stop with partial FinalText to fail doro.ask")
+		}
+
+		// Direct win.Session().Submit calling session.reset() must execute immediately
+		// via OnTurnEvent rather than leaking into the next unrelated Window.Submit.
+		_, err = win.Session().Submit(context.Background(), mode.Request{Actor: "user", Code: `await session.reset()`})
+		if err != nil {
+			t.Fatalf("direct Session().Submit(reset): %v", err)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			st, _ := win.sessionStatus()
+			if st["vm_generation"] == 2 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		st, _ := win.sessionStatus()
+		if st["vm_generation"] != 2 {
+			t.Fatalf("direct Session().Submit(reset) did not trigger post-turn reset: %+v", st)
+		}
+
+		// Also verify injected colored Renderer still respects NO_COLOR=1 in tui.New.
+		r := tui.NewRenderer(nil, tui.RenderConfig{Color: true})
+		ui := tui.New(tui.Config{
+			Renderer:  r,
+			LookupEnv: func(k string) (string, bool) { return "1", k == "NO_COLOR" },
+		})
+		if ui.ColorEnabled() || r.ColorEnabled() {
+			t.Fatalf("expected NO_COLOR=1 to disable color even with injected Renderer")
 		}
 	})
 }

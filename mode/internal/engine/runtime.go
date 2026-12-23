@@ -20,7 +20,52 @@ const DefaultInterruptGrace = 150 * time.Millisecond
 type evalScope struct {
 	seq     int64
 	ctx     context.Context
+	hostCtx context.Context
 	aborted atomic.Bool
+
+	hostMu      sync.Mutex
+	nextHostID  uint64
+	hostCancels map[uint64]context.CancelFunc
+}
+
+func (s *evalScope) registerHostCancel(cancel context.CancelFunc) func() {
+	if s == nil || cancel == nil {
+		return nil
+	}
+	s.hostMu.Lock()
+	if s.aborted.Load() {
+		s.hostMu.Unlock()
+		cancel()
+		return nil
+	}
+	if s.hostCancels == nil {
+		s.hostCancels = make(map[uint64]context.CancelFunc)
+	}
+	s.nextHostID++
+	id := s.nextHostID
+	s.hostCancels[id] = cancel
+	s.hostMu.Unlock()
+	return func() {
+		s.hostMu.Lock()
+		delete(s.hostCancels, id)
+		s.hostMu.Unlock()
+	}
+}
+
+func (s *evalScope) cancelHostCalls() {
+	if s == nil {
+		return
+	}
+	s.hostMu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(s.hostCancels))
+	for id, fn := range s.hostCancels {
+		cancels = append(cancels, fn)
+		delete(s.hostCancels, id)
+	}
+	s.hostMu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
 }
 
 // ErrRuntimeClosed indicates that the engine Runtime has been closed.
@@ -28,12 +73,28 @@ var ErrRuntimeClosed = errors.New("engine runtime is closed")
 
 // ExecResult represents the outcome of evaluating one turn of JS code.
 type ExecResult struct {
+	TurnSeq   int64
 	HasResult bool
 	Value     any
 	Preview   bool
 	Truncated bool
 	IsNull    bool
 	IsUndef   bool
+}
+
+// EvalOptions configures optional per-turn hooks for Runtime.EvalWithOptions.
+type EvalOptions struct {
+	// OnScopeStart is invoked synchronously after syntax/compile succeeds and
+	// before the turn job is queued onto the EventLoop, providing the globally
+	// monotonic turn sequence number for per-turn log routing and event emission.
+	OnScopeStart func(seq int64)
+
+	// HostBaseCtx optionally overrides the parent context used for async HostFunc calls
+	// launched during this turn (defaulting to the eval ctx). When set to a context that
+	// outlives a turn's cancel handle on normal completion, background async HostFunc calls
+	// launched by a no-timeout turn survive normal completion while still being canceled
+	// immediately if this turn is interrupted, timed out, or closed.
+	HostBaseCtx context.Context
 }
 
 // RuntimeOptions configures an engine Runtime.
@@ -111,9 +172,8 @@ type Runtime struct {
 	interruptGrace time.Duration
 	baseCtx        context.Context
 	baseCancel     context.CancelFunc
-	ctxMu          sync.RWMutex
-	activeCtx      context.Context
-	activeScope    *evalScope
+	scopeMu        sync.RWMutex
+	scopes         map[int64]*evalScope
 
 	logMu  sync.Mutex
 	logs   []ConsoleEntry
@@ -210,6 +270,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		interruptGrace:       grace,
 		baseCtx:              baseCtx,
 		baseCancel:           baseCancel,
+		scopes:               make(map[int64]*evalScope),
 	}
 
 	r.loop = NewEventLoop(EventLoopConfig{
@@ -230,7 +291,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 
 	initErr := make(chan error, 1)
 	ok := r.loop.RunOnLoop(func(vm *goja.Runtime) {
-		installConsole(vm, r.loop.IsBackgroundExecution, func(entry ConsoleEntry) {
+		installConsole(vm, r.loop.CurrentConsoleContext, func(entry ConsoleEntry) {
 			if r.loop.IsClosing() {
 				return
 			}
@@ -404,6 +465,13 @@ func (r *Runtime) ClearLogs() {
 // Eval compiles and evaluates one turn of JS code with per-turn inputs.
 // Syntax errors are returned before any JS execution occurs.
 func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) (ExecResult, error) {
+	return r.EvalWithOptions(ctx, code, inputs, EvalOptions{})
+}
+
+// EvalWithOptions compiles and evaluates one turn of JS code with optional per-turn hooks.
+// Supports reentrant/nested evaluations on the same Runtime while an outer turn is suspended
+// on an async await (with empty JS call stack).
+func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[string]any, opts EvalOptions) (ExecResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -418,29 +486,61 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 
 	seq := r.turnSeq.Add(1)
 	filename := fmt.Sprintf("turn-%d.js", seq)
+	attachSeq := func(e error) error {
+		var ev *EvalError
+		if errors.As(e, &ev) && ev.TurnSeq == 0 {
+			ev.TurnSeq = seq
+		}
+		return e
+	}
+
 	compiled, err := CompileTurn(filename, code)
 	if err != nil {
-		return ExecResult{}, err
+		return ExecResult{TurnSeq: seq}, attachSeq(err)
 	}
 	r.turnLines.Store(filename, compiled.LineCount)
 
 	if err := ctx.Err(); err != nil {
-		return ExecResult{}, &EvalError{
+		return ExecResult{TurnSeq: seq}, &EvalError{
 			Kind:     ErrKindInterrupted,
+			TurnSeq:  seq,
 			Message:  err.Error(),
 			Filename: filename,
+			Started:  false,
 			Cause:    err,
 		}
 	}
 
-	scope := &evalScope{
-		seq: seq,
-		ctx: ctx,
+	hostCtx := opts.HostBaseCtx
+	if hostCtx == nil {
+		hostCtx = ctx
 	}
-	r.loop.SetActiveScope(seq)
-	defer r.loop.SetActiveScope(0)
-	r.setActiveScope(ctx, scope)
-	defer r.clearActiveScope()
+	scope := &evalScope{
+		seq:     seq,
+		ctx:     ctx,
+		hostCtx: hostCtx,
+	}
+	r.registerScope(scope)
+	r.loop.EnterScope(seq)
+	defer func() {
+		r.loop.LeaveScope(seq)
+		r.unregisterScope(seq)
+	}()
+
+	if opts.OnScopeStart != nil {
+		opts.OnScopeStart(seq)
+		if err := ctx.Err(); err != nil {
+			scope.aborted.Store(true)
+			return ExecResult{TurnSeq: seq}, &EvalError{
+				Kind:     ErrKindInterrupted,
+				TurnSeq:  seq,
+				Message:  err.Error(),
+				Filename: filename,
+				Started:  false,
+				Cause:    err,
+			}
+		}
+	}
 
 	type outcome struct {
 		res ExecResult
@@ -463,17 +563,25 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 	)
 	beginInterrupt := func(cause error) uint64 {
 		intMu.Lock()
-		defer intMu.Unlock()
 		if completed {
+			intMu.Unlock()
 			return 0
 		}
+		var tok uint64
+		var cancelHosts bool
 		if intTok == 0 {
 			interrupted.Store(true)
 			scope.aborted.Store(true)
 			r.loop.CancelScopeTimers(seq)
 			intTok = r.loop.BeginInterruptForScope(seq, cause)
+			cancelHosts = true
 		}
-		return intTok
+		tok = intTok
+		intMu.Unlock()
+		if cancelHosts {
+			scope.cancelHostCalls()
+		}
+		return tok
 	}
 	getInterruptTok := func() uint64 {
 		intMu.Lock()
@@ -494,40 +602,65 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 	}()
 
 	scheduled := r.loop.RunWithScope(seq, func(vm *goja.Runtime) {
-		if scope.aborted.Load() || interrupted.Load() {
-			sendOutcome(outcome{err: &EvalError{
-				Kind:     ErrKindInterrupted,
-				Message:  fmt.Sprint(ctx.Err()),
-				Filename: filename,
-				Started:  false,
-				Cause:    ctx.Err(),
-			}})
+		abortBeforeStart := func() bool {
+			ctxErr := ctx.Err()
+			if !scope.aborted.Load() && !interrupted.Load() && ctxErr == nil {
+				return false
+			}
+			intMu.Lock()
+			scope.aborted.Store(true)
+			interrupted.Store(true)
+			completed = true
+			intMu.Unlock()
+			r.loop.CancelScopeTimers(seq)
+			scope.cancelHostCalls()
+			sendOutcome(outcome{
+				res: ExecResult{TurnSeq: seq},
+				err: &EvalError{
+					Kind:     ErrKindInterrupted,
+					TurnSeq:  seq,
+					Message:  fmt.Sprint(ctxErr),
+					Filename: filename,
+					Started:  false,
+					Cause:    ctxErr,
+				},
+			})
+			return true
+		}
+		if abortBeforeStart() {
 			return
 		}
 		r.loop.ClearInterruptIfActive()
 
 		fnVal, err := vm.RunProgram(compiled.Program)
 		if err != nil {
-			sendOutcome(outcome{err: r.mapRuntimeError(filename, err)})
+			sendOutcome(outcome{res: ExecResult{TurnSeq: seq}, err: attachSeq(r.mapRuntimeError(filename, err))})
 			return
 		}
 		fn, ok := goja.AssertFunction(fnVal)
 		if !ok {
-			sendOutcome(outcome{err: &EvalError{
-				Kind:     ErrKindRuntime,
-				Message:  "rewritten program did not evaluate to function",
-				Filename: filename,
-			}})
+			sendOutcome(outcome{
+				res: ExecResult{TurnSeq: seq},
+				err: &EvalError{
+					Kind:     ErrKindRuntime,
+					TurnSeq:  seq,
+					Message:  "rewritten program did not evaluate to function",
+					Filename: filename,
+				},
+			})
 			return
 		}
 
 		jsInputs := r.materializeInputs(vm, preparedInputs)
 		awaitGuard := r.makeAwaitGuard(vm, scope)
 
+		if abortBeforeStart() {
+			return
+		}
 		started.Store(true)
 		retVal, err := fn(goja.Undefined(), jsInputs, r.defFn, r.varFn, r.noResSym, awaitGuard)
 		if err != nil {
-			sendOutcome(outcome{err: r.mapRuntimeError(filename, err)})
+			sendOutcome(outcome{res: ExecResult{TurnSeq: seq}, err: attachSeq(r.mapRuntimeError(filename, err))})
 			return
 		}
 
@@ -536,6 +669,7 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 				return
 			}
 			res := r.buildResult(vm, v)
+			res.TurnSeq = seq
 			r.flushUnhandledRejections()
 			intMu.Lock()
 			if intTok != 0 || scope.aborted.Load() {
@@ -582,12 +716,12 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 			}
 			completed = true
 			intMu.Unlock()
-			sendOutcome(outcome{err: r.mapRejectedReason(filename, call.Argument(0))})
+			sendOutcome(outcome{res: ExecResult{TurnSeq: seq}, err: attachSeq(r.mapRejectedReason(filename, call.Argument(0)))})
 			return goja.Undefined()
 		})
 
 		if _, err := thenFn(pObj, onFulfilled, onRejected); err != nil {
-			sendOutcome(outcome{err: r.mapRuntimeError(filename, err)})
+			sendOutcome(outcome{res: ExecResult{TurnSeq: seq}, err: attachSeq(r.mapRuntimeError(filename, err))})
 		}
 	})
 
@@ -597,17 +731,26 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 		if tok := getInterruptTok(); tok != 0 {
 			r.loop.EndInterrupt(tok, 0)
 		}
-		return ExecResult{}, ErrRuntimeClosed
+		return ExecResult{TurnSeq: seq}, ErrRuntimeClosed
 	}
 
 	finalizeOutcome := func(out outcome) (ExecResult, error) {
+		if out.res.TurnSeq == 0 {
+			out.res.TurnSeq = seq
+		}
 		if r.closed.Load() {
 			if tok := getInterruptTok(); tok != 0 {
 				r.loop.EndInterrupt(tok, 0)
 			}
 			var ev *EvalError
 			if errors.As(out.err, &ev) && ev.Kind == ErrKindInterrupted {
-				return ExecResult{}, ErrRuntimeClosed
+				return ExecResult{TurnSeq: seq}, ErrRuntimeClosed
+			}
+		}
+		if out.err != nil {
+			var ev *EvalError
+			if errors.As(out.err, &ev) && ev.Kind == ErrKindInterrupted && !ev.Started && getInterruptTok() == 0 {
+				return ExecResult{TurnSeq: seq}, attachSeq(out.err)
 			}
 		}
 		if out.err != nil && ctx.Err() != nil && errors.Is(out.err, ctx.Err()) {
@@ -620,8 +763,9 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 					stuck = !r.clearInterruptSync(r.interruptGrace)
 				}
 			}
-			return ExecResult{}, &EvalError{
+			return ExecResult{TurnSeq: seq}, &EvalError{
 				Kind:     ErrKindInterrupted,
+				TurnSeq:  seq,
 				Message:  ctx.Err().Error(),
 				Filename: filename,
 				Started:  started.Load(),
@@ -632,7 +776,7 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 		if tok := getInterruptTok(); tok != 0 && !r.closed.Load() {
 			r.loop.EndInterrupt(tok, r.interruptGrace)
 		}
-		return out.res, out.err
+		return out.res, attachSeq(out.err)
 	}
 
 	select {
@@ -656,15 +800,16 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 			if tok := getInterruptTok(); tok != 0 {
 				r.loop.EndInterrupt(tok, 0)
 			}
-			return ExecResult{}, ErrRuntimeClosed
+			return ExecResult{TurnSeq: seq}, ErrRuntimeClosed
 		}
 		tok := beginInterrupt(ctx.Err())
 		responsive := true
 		if tok != 0 {
 			responsive = r.loop.EndInterrupt(tok, r.interruptGrace)
 		}
-		return ExecResult{}, &EvalError{
+		return ExecResult{TurnSeq: seq}, &EvalError{
 			Kind:     ErrKindInterrupted,
+			TurnSeq:  seq,
 			Message:  ctx.Err().Error(),
 			Filename: filename,
 			Started:  started.Load(),
@@ -678,7 +823,7 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 		if tok := getInterruptTok(); tok != 0 {
 			r.loop.EndInterrupt(tok, 0)
 		}
-		return ExecResult{}, ErrRuntimeClosed
+		return ExecResult{TurnSeq: seq}, ErrRuntimeClosed
 
 	case <-r.loop.doneCh:
 		close(stopWatch)
@@ -686,7 +831,7 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 		if tok := getInterruptTok(); tok != 0 {
 			r.loop.EndInterrupt(tok, 0)
 		}
-		return ExecResult{}, ErrRuntimeClosed
+		return ExecResult{TurnSeq: seq}, ErrRuntimeClosed
 	}
 }
 
@@ -715,14 +860,18 @@ func (r *Runtime) makeAwaitGuard(vm *goja.Runtime, scope *evalScope) goja.Value 
 			if scope.aborted.Load() {
 				return goja.Undefined()
 			}
-			_ = resolve(c.Argument(0))
+			r.loop.WithScopeOnLoop(scope.seq, func() {
+				_ = resolve(c.Argument(0))
+			})
 			return goja.Undefined()
 		})
 		onRejected := vm.ToValue(func(c goja.FunctionCall) goja.Value {
 			if scope.aborted.Load() {
 				return goja.Undefined()
 			}
-			_ = reject(c.Argument(0))
+			r.loop.WithScopeOnLoop(scope.seq, func() {
+				_ = reject(c.Argument(0))
+			})
 			return goja.Undefined()
 		})
 		if _, err := r.promiseThen(srcVal, onFulfilled, onRejected); err != nil {

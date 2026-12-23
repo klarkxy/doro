@@ -40,6 +40,8 @@ var (
 	ErrCanceled            = session.ErrCanceled
 	ErrClosed              = session.ErrClosed
 	ErrBusy                = session.ErrBusy
+	ErrAskCycle            = session.ErrAskCycle
+	ErrMaxFloorDepth       = session.ErrMaxFloorDepth
 	ErrModuleNotFound      = modules.ErrModuleNotFound
 	ErrInvalidModuleName   = modules.ErrInvalidModuleName
 	ErrInvalidSpecifier    = modules.ErrInvalidSpecifier
@@ -56,6 +58,7 @@ const (
 	DefaultMaxCallStackSize      = session.DefaultMaxCallStackSize
 	DefaultMaxLogBytes           = session.DefaultMaxLogBytes
 	DefaultMaxBackgroundLogBytes = session.DefaultMaxBackgroundLogBytes
+	DefaultMaxFloorDepth         = session.DefaultMaxFloorDepth
 )
 
 // Default CommonJS module loading limits per session.
@@ -65,15 +68,25 @@ const (
 	DefaultMaxTotalBytes  = modules.DefaultMaxTotalBytes
 )
 
-// Host-facing session and diagnostic types (zero goja exposure).
+// Host-facing session, floor stack, and diagnostic types (zero goja exposure).
 type (
-	StackFrame = session.StackFrame
-	Error      = session.Error
-	LogEntry   = session.LogEntry
-	Options    = session.Options
-	Request    = session.Request
-	Result     = session.Result
-	Session    = session.Session
+	StackFrame     = session.StackFrame
+	Error          = session.Error
+	LogEntry       = session.LogEntry
+	BorrowOptions  = session.BorrowOptions
+	FloorFrameInfo = session.FloorFrameInfo
+	TurnEventKind  = session.TurnEventKind
+	TurnEvent      = session.TurnEvent
+	Options        = session.Options
+	Request        = session.Request
+	Result         = session.Result
+	Session        = session.Session
+)
+
+// Turn lifecycle event kinds emitted by Options.OnTurnEvent.
+const (
+	TurnEventStart TurnEventKind = session.TurnEventStart
+	TurnEventEnd   TurnEventKind = session.TurnEventEnd
 )
 
 // Controlled module registry boundary types.

@@ -22,6 +22,7 @@ type StackFrame struct {
 // EvalError represents a syntax, runtime, or interrupt error with user-source position.
 type EvalError struct {
 	Kind     ErrorKind
+	TurnSeq  int64 // globally monotonic turn sequence number (0 if error occurred before sequence allocation)
 	Message  string
 	Filename string
 	Line     int // 1-based line in user source (0 if unknown)

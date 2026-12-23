@@ -91,7 +91,8 @@ type TurnInput struct {
 	// conversation handoff externally.
 	History        []llm.Message
 	ReplaceHistory bool
-	// Budget optionally overrides Config.Budget for this turn when non-zero.
+	// Budget, when non-nil, replaces Config.Budget for this turn (zero fields
+	// inside the replacement Budget mean unlimited).
 	Budget *Budget
 	// System optionally overrides Config.System for this turn when non-nil.
 	System *string
@@ -365,6 +366,13 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 
 		maxRetries := l.cfg.StreamRetry.effectiveMaxRetries()
 		for attempt := 0; ; attempt++ {
+			if err := turnCtx.Err(); err != nil {
+				if ctx.Err() != nil {
+					return finish(StopCanceled, partialText.String(), runnerClosed(), "", "turn canceled before model stream attempt", ctx.Err())
+				}
+				return finish(StopBudgetExhausted, partialText.String(), runnerClosed(), "", "duration budget exhausted before model stream attempt", err)
+			}
+
 			partialText.Reset()
 			sawStepUsage = false
 			attemptUsage = llm.Usage{}
@@ -433,6 +441,12 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 			})
 
 			if streamErr == nil {
+				if err := turnCtx.Err(); err != nil {
+					if ctx.Err() != nil {
+						return finish(StopCanceled, partialText.String(), runnerClosed(), "", "model stream canceled", ctx.Err())
+					}
+					return finish(StopBudgetExhausted, partialText.String(), runnerClosed(), "", "duration budget exhausted during model stream", err)
+				}
 				break
 			}
 
@@ -541,7 +555,11 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 				}, nil)
 				working = append(working, llm.ToolResultMessage(tc.ID, tc.Name, payload, true))
 			}
-			return finish(StopMaxTurns, lastText, runnerClosed(), "final wrap-up step disallowed further tool execution", fmt.Sprintf("max steps (%d) reached", maxSteps), nil)
+			const wrapUpNotice = "final wrap-up step disallowed further tool execution"
+			if strings.TrimSpace(lastText) != "" {
+				return finish(StopCompleted, lastText, runnerClosed(), wrapUpNotice, "", nil)
+			}
+			return finish(StopMaxTurns, lastText, runnerClosed(), wrapUpNotice, fmt.Sprintf("max steps (%d) reached", maxSteps), nil)
 		}
 
 		// Execute each validated tool call sequentially in this persistent window.

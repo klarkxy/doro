@@ -140,6 +140,9 @@ type LimitReminderEvent struct {
 }
 
 // StreamRetryEvent records a bounded retry attempt after a transient model stream error.
+// When HadPartialOutput is true, prior text_delta/thinking_delta events emitted
+// for the same Step were discarded from the turn transcript and consumers
+// buffering per-step output should reset that step's buffer before the retry.
 type StreamRetryEvent struct {
 	Attempt          int           `json:"attempt"`
 	MaxRetries       int           `json:"max_retries"`

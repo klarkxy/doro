@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -138,7 +141,15 @@ func classifyStreamReadError(ctx context.Context, proto Protocol, err error, sec
 			Err:      err,
 		}
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, errSSEEventTooLarge) {
+		return &APIError{
+			Kind:      ErrKindStream,
+			Protocol:  proto,
+			Message:   RedactSecrets(err.Error(), secret),
+			Transient: false,
+		}
+	}
+	if isTimeoutError(err) {
 		return &APIError{
 			Kind:     ErrKindNetwork,
 			Protocol: proto,
@@ -146,10 +157,19 @@ func classifyStreamReadError(ctx context.Context, proto Protocol, err error, sec
 		}
 	}
 	return &APIError{
-		Kind:     ErrKindStream,
-		Protocol: proto,
-		Message:  RedactSecrets(err.Error(), secret),
+		Kind:      ErrKindStream,
+		Protocol:  proto,
+		Message:   RedactSecrets(err.Error(), secret),
+		Transient: true,
 	}
+}
+
+func isTimeoutError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 type providerErrorEnvelope struct {
@@ -179,12 +199,18 @@ func classifyHTTPError(proto Protocol, resp *http.Response, secret string) error
 		code = firstNonEmpty(env.Error.Type, stringifyAny(env.Error.Code))
 		msg = firstNonEmpty(env.Error.Message, env.Message)
 	}
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 && code != "" {
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		// 2xx application/json is never a transient network failure by itself;
+		// classify from the parsed error envelope and default to non-retryable stream error.
+		errType := env.Error.Type
+		errCode := stringifyAny(env.Error.Code)
 		switch proto {
 		case ProtocolAnthropic:
-			kind = classifyAnthropicEventError(code)
+			kind = classifyAnthropicEventError(errType, errCode)
 		case ProtocolOpenAI:
-			kind = classifyOpenAIEventError(code)
+			kind = classifyOpenAIEventError(errType, errCode)
+		default:
+			kind = ErrKindStream
 		}
 	}
 	if msg == "" {
@@ -232,7 +258,11 @@ func parseRetryAfter(val string) time.Duration {
 	if val == "" {
 		return 0
 	}
-	if secs, err := strconv.Atoi(val); err == nil && secs > 0 {
+	if secs, err := strconv.ParseInt(val, 10, 64); err == nil && secs > 0 {
+		const maxRetryAfterSecs = math.MaxInt64 / int64(time.Second)
+		if secs >= maxRetryAfterSecs {
+			return time.Duration(math.MaxInt64)
+		}
 		return time.Duration(secs) * time.Second
 	}
 	if t, err := http.ParseTime(val); err == nil {
@@ -241,6 +271,14 @@ func parseRetryAfter(val string) time.Duration {
 		}
 	}
 	return 0
+}
+
+func classifyNumericStatusCode(raw string) (ErrorKind, bool) {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n < 400 || n >= 600 {
+		return "", false
+	}
+	return kindFromStatus(n), true
 }
 
 func firstNonEmpty(vals ...string) string {

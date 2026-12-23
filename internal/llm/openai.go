@@ -351,9 +351,10 @@ func (c *openAIClient) consumeStream(ctx context.Context, body io.Reader, emit f
 		if errors.Is(err, io.EOF) {
 			if !sawDone {
 				return Response{}, &APIError{
-					Kind:     ErrKindStream,
-					Protocol: ProtocolOpenAI,
-					Message:  "unexpected EOF before [DONE]",
+					Kind:      ErrKindStream,
+					Protocol:  ProtocolOpenAI,
+					Message:   "unexpected EOF before [DONE]",
+					Transient: true,
 				}
 			}
 			break
@@ -381,9 +382,10 @@ func (c *openAIClient) consumeStream(ctx context.Context, body io.Reader, emit f
 		}
 
 		if chunk.Error != nil {
-			code := firstNonEmpty(chunk.Error.Type, stringifyAny(chunk.Error.Code))
+			errCode := stringifyAny(chunk.Error.Code)
+			code := firstNonEmpty(chunk.Error.Type, errCode)
 			return Response{}, &APIError{
-				Kind:     classifyOpenAIEventError(code),
+				Kind:     classifyOpenAIEventError(chunk.Error.Type, errCode),
 				Protocol: ProtocolOpenAI,
 				Code:     RedactSecrets(code, secret),
 				Message:  RedactSecrets(firstNonEmpty(chunk.Error.Message, "stream error chunk"), secret),
@@ -561,17 +563,25 @@ func mapOpenAIFinishReason(r string) StopReason {
 	}
 }
 
-func classifyOpenAIEventError(code string) ErrorKind {
-	switch strings.ToLower(code) {
-	case "authentication_error", "invalid_api_key", "permission_error":
-		return ErrKindAuth
-	case "rate_limit_exceeded", "rate_limit_error", "insufficient_quota":
-		return ErrKindRateLimit
-	case "invalid_request_error", "bad_request":
-		return ErrKindBadRequest
-	case "server_error", "overloaded":
-		return ErrKindServer
-	default:
-		return ErrKindStream
+func classifyOpenAIEventError(codes ...string) ErrorKind {
+	for _, raw := range codes {
+		c := strings.ToLower(strings.TrimSpace(raw))
+		if c == "" {
+			continue
+		}
+		if k, ok := classifyNumericStatusCode(c); ok {
+			return k
+		}
+		switch c {
+		case "authentication_error", "invalid_api_key", "permission_error", "unauthorized", "forbidden":
+			return ErrKindAuth
+		case "rate_limit_exceeded", "rate_limit_error", "insufficient_quota":
+			return ErrKindRateLimit
+		case "invalid_request_error", "bad_request", "context_length_exceeded", "model_not_found", "invalid_model":
+			return ErrKindBadRequest
+		case "server_error", "overloaded", "overloaded_error", "service_unavailable", "internal_error":
+			return ErrKindServer
+		}
 	}
+	return ErrKindStream
 }

@@ -73,7 +73,11 @@ type APIError struct {
 	Message    string
 	RequestID  string
 	RetryAfter time.Duration
-	Err        error
+	// Transient marks stream interruptions (e.g. unexpected EOF or mid-stream
+	// socket drop) that are safe to retry, distinguishing them from
+	// deterministic protocol/decoding ErrKindStream failures.
+	Transient bool
+	Err       error
 }
 
 // Error returns a concise diagnostic message with secrets redacted.
@@ -130,8 +134,10 @@ func (e *APIError) IsRetryable() bool {
 		return false
 	}
 	switch e.Kind {
-	case ErrKindRateLimit, ErrKindServer, ErrKindNetwork, ErrKindStream:
+	case ErrKindRateLimit, ErrKindServer, ErrKindNetwork:
 		return true
+	case ErrKindStream:
+		return e.Transient
 	default:
 		return false
 	}

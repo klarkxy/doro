@@ -631,7 +631,11 @@ func (r *lineEventRenderer) Handle(ev agent.Event) error {
 	case agent.EventStreamRetry:
 		r.finishTextLine()
 		if sr := ev.StreamRetry; sr != nil {
-			fmt.Fprintf(r.stderr, "[stream_retry %d/%d] retrying in %dms (%s)\n", sr.Attempt, sr.MaxRetries, sr.DelayMs, sr.Error)
+			if sr.HadPartialOutput {
+				fmt.Fprintf(r.stderr, "[stream_retry %d/%d] retrying in %dms (discarding partial output: %s)\n", sr.Attempt, sr.MaxRetries, sr.DelayMs, sr.Error)
+			} else {
+				fmt.Fprintf(r.stderr, "[stream_retry %d/%d] retrying in %dms (%s)\n", sr.Attempt, sr.MaxRetries, sr.DelayMs, sr.Error)
+			}
 		}
 
 	case agent.EventTurnEnd:

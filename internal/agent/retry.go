@@ -49,6 +49,9 @@ func (p StreamRetryPolicy) validate() error {
 	if p.MaxDelay < 0 {
 		return fmt.Errorf("agent: invalid StreamRetry.MaxDelay %s", p.MaxDelay)
 	}
+	if p.MaxDelay > 0 && p.BaseDelay > 0 && p.MaxDelay < p.BaseDelay {
+		return fmt.Errorf("agent: invalid StreamRetry.MaxDelay %s < BaseDelay %s", p.MaxDelay, p.BaseDelay)
+	}
 	return nil
 }
 
@@ -70,15 +73,14 @@ func (p StreamRetryPolicy) effectiveBaseDelay() time.Duration {
 }
 
 func (p StreamRetryPolicy) effectiveMaxDelay() time.Duration {
+	if p.MaxDelay > 0 {
+		return p.MaxDelay
+	}
 	base := p.effectiveBaseDelay()
-	maxD := p.MaxDelay
-	if maxD <= 0 {
-		maxD = DefaultStreamRetryMaxDelay
+	if DefaultStreamRetryMaxDelay < base {
+		return base
 	}
-	if maxD < base {
-		maxD = base
-	}
-	return maxD
+	return DefaultStreamRetryMaxDelay
 }
 
 // backoffDelay computes bounded exponential backoff for 1-indexed retry attempt,
@@ -88,6 +90,9 @@ func (p StreamRetryPolicy) backoffDelay(attempt int, err error) time.Duration {
 	maxD := p.effectiveMaxDelay()
 
 	delay := base
+	if delay > maxD {
+		delay = maxD
+	}
 	for i := 1; i < attempt; i++ {
 		if delay >= maxD || delay > maxD/2 {
 			delay = maxD
@@ -113,7 +118,10 @@ func (p StreamRetryPolicy) sleep(ctx context.Context, d time.Duration) error {
 		return err
 	}
 	if p.Sleep != nil {
-		return p.Sleep(ctx, d)
+		if err := p.Sleep(ctx, d); err != nil {
+			return err
+		}
+		return ctx.Err()
 	}
 	if d <= 0 {
 		return nil
@@ -124,6 +132,6 @@ func (p StreamRetryPolicy) sleep(ctx context.Context, d time.Duration) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-timer.C:
-		return nil
+		return ctx.Err()
 	}
 }

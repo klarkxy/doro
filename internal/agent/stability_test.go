@@ -291,50 +291,98 @@ func TestFinalStepGracefulWrapUpDisablesToolsAndCompletes(t *testing.T) {
 }
 
 func TestFinalStepDisallowsToolExecutionIfModelIgnoresNoTools(t *testing.T) {
-	step := 0
-	mockLLM := llm.ClientFunc(func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
-		step++
-		return llm.Response{
-			Model:   "m1",
-			Content: fmt.Sprintf("step-%d text", step),
-			ToolCalls: []llm.ToolCall{{
-				ID:        fmt.Sprintf("call_%d", step),
-				Name:      DefaultToolName,
-				Arguments: json.RawMessage(`{"code":"1"}`),
-			}},
-			StopReason: llm.StopReasonToolUse,
-		}, nil
+	t.Run("with wrap-up text completes cleanly without executing tool", func(t *testing.T) {
+		step := 0
+		mockLLM := llm.ClientFunc(func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			step++
+			return llm.Response{
+				Model:   "m1",
+				Content: fmt.Sprintf("step-%d text", step),
+				ToolCalls: []llm.ToolCall{{
+					ID:        fmt.Sprintf("call_%d", step),
+					Name:      DefaultToolName,
+					Arguments: json.RawMessage(`{"code":"1"}`),
+				}},
+				StopReason: llm.StopReasonToolUse,
+			}, nil
+		})
+
+		execCount := 0
+		loop, err := NewLoop(Config{
+			Client: mockLLM,
+			Runner: RunnerFunc(func(ctx context.Context, req ExecRequest) (ExecResult, error) {
+				execCount++
+				return ExecResult{Status: StatusCompleted, HasResult: true, Value: 1}, nil
+			}),
+			Budget: Budget{MaxSteps: 4},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := loop.RunTurn(context.Background(), TurnInput{UserMessage: "stubborn"}, nil)
+		if err != nil {
+			t.Fatalf("RunTurn failed: %v", err)
+		}
+		if res.StopReason != StopCompleted {
+			t.Fatalf("StopReason = %q, want %q when final wrap-up produced text", res.StopReason, StopCompleted)
+		}
+		if res.Notice == "" {
+			t.Fatalf("expected wrap-up Notice explaining disallowed tool execution")
+		}
+		if res.Steps != 4 || execCount != 3 {
+			t.Fatalf("steps=%d execCount=%d, want 4/3 (step 4 tool call must NOT execute)", res.Steps, execCount)
+		}
+		if res.FinalText != "step-4 text" {
+			t.Fatalf("FinalText = %q, want %q", res.FinalText, "step-4 text")
+		}
+		if err := ValidateMessagePairs(res.History); err != nil {
+			t.Fatalf("history pair violation when final step tool call disallowed: %v", err)
+		}
 	})
 
-	execCount := 0
-	loop, err := NewLoop(Config{
-		Client: mockLLM,
-		Runner: RunnerFunc(func(ctx context.Context, req ExecRequest) (ExecResult, error) {
-			execCount++
-			return ExecResult{Status: StatusCompleted, HasResult: true, Value: 1}, nil
-		}),
-		Budget: Budget{MaxSteps: 4},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Run("with empty text returns StopMaxTurns without executing tool", func(t *testing.T) {
+		step := 0
+		mockLLM := llm.ClientFunc(func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			step++
+			return llm.Response{
+				Model: "m1",
+				ToolCalls: []llm.ToolCall{{
+					ID:        fmt.Sprintf("call_%d", step),
+					Name:      DefaultToolName,
+					Arguments: json.RawMessage(`{"code":"1"}`),
+				}},
+				StopReason: llm.StopReasonToolUse,
+			}, nil
+		})
 
-	res, err := loop.RunTurn(context.Background(), TurnInput{UserMessage: "stubborn"}, nil)
-	if err != nil {
-		t.Fatalf("RunTurn failed: %v", err)
-	}
-	if res.StopReason != StopMaxTurns {
-		t.Fatalf("StopReason = %q, want %q", res.StopReason, StopMaxTurns)
-	}
-	if res.Steps != 4 || execCount != 3 {
-		t.Fatalf("steps=%d execCount=%d, want 4/3 (step 4 tool call must NOT execute)", res.Steps, execCount)
-	}
-	if res.FinalText != "step-4 text" {
-		t.Fatalf("FinalText = %q, want %q", res.FinalText, "step-4 text")
-	}
-	if err := ValidateMessagePairs(res.History); err != nil {
-		t.Fatalf("history pair violation when final step tool call disallowed: %v", err)
-	}
+		execCount := 0
+		loop, err := NewLoop(Config{
+			Client: mockLLM,
+			Runner: RunnerFunc(func(ctx context.Context, req ExecRequest) (ExecResult, error) {
+				execCount++
+				return ExecResult{Status: StatusCompleted, HasResult: true, Value: 1}, nil
+			}),
+			Budget: Budget{MaxSteps: 4},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := loop.RunTurn(context.Background(), TurnInput{UserMessage: "stubborn-empty"}, nil)
+		if err != nil {
+			t.Fatalf("RunTurn failed: %v", err)
+		}
+		if res.StopReason != StopMaxTurns {
+			t.Fatalf("StopReason = %q, want %q when final wrap-up returned no text", res.StopReason, StopMaxTurns)
+		}
+		if res.Steps != 4 || execCount != 3 {
+			t.Fatalf("steps=%d execCount=%d, want 4/3", res.Steps, execCount)
+		}
+		if err := ValidateMessagePairs(res.History); err != nil {
+			t.Fatalf("history pair violation: %v", err)
+		}
+	})
 }
 
 func TestUnlimitedMaxStepsZeroAllowsManyStepsWithoutReminder(t *testing.T) {
@@ -422,9 +470,10 @@ func TestStreamRetrySucceedsWithoutDuplicatingToolsAndPreservesUsage(t *testing.
 			partialU := llm.Usage{InputTokens: llm.Int64Ptr(150)}
 			_ = emit(llm.Event{Type: llm.EventUsage, Model: "m-retry", Usage: &partialU})
 			return llm.Response{}, &llm.APIError{
-				Kind:     llm.ErrKindStream,
-				Protocol: llm.ProtocolAnthropic,
-				Message:  "unexpected EOF before message_stop",
+				Kind:      llm.ErrKindStream,
+				Protocol:  llm.ProtocolAnthropic,
+				Message:   "unexpected EOF before message_stop",
+				Transient: true,
 			}
 		},
 		// Step 2 attempt 2: fails with HTTP 429 + Retry-After: 2s (before any output).
@@ -595,6 +644,7 @@ func TestStreamRetryNonRetryable4xxNeverRetries(t *testing.T) {
 		{name: "401 unauthorized", err: &llm.APIError{Kind: llm.ErrKindAuth, StatusCode: 401, Message: "bad key"}},
 		{name: "403 forbidden", err: &llm.APIError{Kind: llm.ErrKindAuth, StatusCode: 403, Message: "forbidden"}},
 		{name: "invalid tool args", err: &llm.APIError{Kind: llm.ErrKindInvalidToolArgs, Message: "truncated tool JSON"}},
+		{name: "deterministic stream protocol error", err: &llm.APIError{Kind: llm.ErrKindStream, Message: "invalid SSE JSON", Transient: false}},
 		{name: "config error", err: &llm.ConfigError{Field: "model", Message: "missing"}},
 	}
 
@@ -753,5 +803,57 @@ func TestStreamRetryEndToEndWithHTTPClient(t *testing.T) {
 	}
 	if res.Usage.TotalTokens == nil || *res.Usage.TotalTokens != 30 {
 		t.Fatalf("unexpected usage: %+v", res.Usage)
+	}
+}
+
+func TestStreamRetryPolicyValidationAndCustomSleepCancelGuard(t *testing.T) {
+	// MaxDelay < BaseDelay is rejected by NewLoop.
+	if _, err := NewLoop(Config{
+		Client: llm.NewMockClient(),
+		StreamRetry: StreamRetryPolicy{
+			BaseDelay: 5 * time.Second,
+			MaxDelay:  1 * time.Second,
+		},
+	}); err == nil {
+		t.Fatalf("expected error when MaxDelay < BaseDelay")
+	}
+
+	// MaxDelay smaller than DefaultStreamRetryBaseDelay caps delay strictly.
+	policy := StreamRetryPolicy{MaxDelay: 100 * time.Millisecond}
+	if got := policy.backoffDelay(1, &llm.APIError{Kind: llm.ErrKindRateLimit, RetryAfter: 5 * time.Second}); got != 100*time.Millisecond {
+		t.Fatalf("backoffDelay = %s, want 100ms cap", got)
+	}
+
+	// Custom Sleep that cancels ctx and returns nil must NOT invoke Stream again.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	calls := 0
+	loop, err := NewLoop(Config{
+		Client: llm.ClientFunc(func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			calls++
+			if calls == 1 {
+				return llm.Response{}, &llm.APIError{Kind: llm.ErrKindNetwork, Message: "reset"}
+			}
+			return llm.Response{Content: "should never run"}, nil
+		}),
+		StreamRetry: StreamRetryPolicy{
+			MaxRetries: 2,
+			Sleep: func(ctx context.Context, d time.Duration) error {
+				cancel()
+				return nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := loop.RunTurn(ctx, TurnInput{UserMessage: "hi"}, nil)
+	if err != nil {
+		t.Fatalf("RunTurn fatal err: %v", err)
+	}
+	if res.StopReason != StopCanceled || !errors.Is(res.Err, context.Canceled) || calls != 1 {
+		t.Fatalf("expected StopCanceled with calls=1, got stop=%q err=%v calls=%d", res.StopReason, res.Err, calls)
 	}
 }

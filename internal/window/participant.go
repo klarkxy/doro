@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/klarkxy/doro/internal/tui"
 )
@@ -169,6 +170,7 @@ func JSONEventUserAsker(emit func(tui.WindowEvent) error, responder UserAsker) U
 		if emit != nil {
 			if err := emit(tui.WindowEvent{
 				Type:       tui.EventAskPrompt,
+				Timestamp:  time.Now().UTC(),
 				Actor:      req.FromActor,
 				FloorDepth: req.FloorDepth,
 				AskPrompt: &tui.AskPromptEvent{

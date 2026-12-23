@@ -215,16 +215,26 @@ func userConfigCandidates(defaultPath string, getenv func(string) string, custom
 }
 
 // UserDoroConfigPath returns the canonical user-level `~/.doro/config.json` path
-// written by the first-run setup wizard (falling back to DefaultConfigPath when
-// no home directory is available).
+// written by the first-run setup wizard (falling back to an absolute user config
+// directory when home is unavailable, or "" if no absolute user config directory
+// can be resolved so setup never writes secrets into the current working directory).
 func UserDoroConfigPath(getenv func(string) string, customEnv bool) string {
 	if home := homeDirForEnv(getenv, customEnv); home != "" {
-		return filepath.Join(home, ".doro", "config.json")
+		p := filepath.Join(home, ".doro", "config.json")
+		if filepath.IsAbs(p) {
+			return p
+		}
 	}
+	var fallback string
 	if customEnv {
-		return defaultConfigPathForEnv(getenv)
+		fallback = defaultConfigPathForEnv(getenv)
+	} else {
+		fallback = DefaultConfigPath()
 	}
-	return DefaultConfigPath()
+	if filepath.IsAbs(fallback) {
+		return fallback
+	}
+	return ""
 }
 
 // HasExistingUserConfig reports whether any standard user-level doro config file

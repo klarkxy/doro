@@ -135,28 +135,15 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		return ExitRuntimeError
 	}
 
-	// Bootstrap coding globals (`$`, `cd`, `pwd`, `glob`, `process`) on the initial VM
-	// and on any subsequent VM generation created by reset/HardInterrupt.
-	var bootstrapCodingMu sync.Mutex
-	var lastCodingSess *mode.Session
-	ensureCodingGlobals := func(sess *mode.Session) error {
-		if !hasCoding || sess == nil || sess.Closed() {
-			return nil
-		}
-		bootstrapCodingMu.Lock()
-		defer bootstrapCodingMu.Unlock()
-		if lastCodingSess == sess {
-			return nil
-		}
-		if _, err := sess.Submit(ctx, mode.Request{Code: preset.CodingGlobalsBootstrapJS}); err != nil {
+	var onSessionReady func(context.Context, *mode.Session) error
+	if hasCoding {
+		onSessionReady = func(readyCtx context.Context, sess *mode.Session) error {
+			if sess == nil || sess.Closed() {
+				return nil
+			}
+			_, err := sess.Submit(readyCtx, mode.Request{Code: preset.CodingGlobalsBootstrapJS})
 			return err
 		}
-		lastCodingSess = sess
-		return nil
-	}
-	if err := ensureCodingGlobals(bridge.CurrentSession()); err != nil {
-		fmt.Fprintf(a.stderr(), "doro: bootstrap coding globals: %v\n", err)
-		return ExitRuntimeError
 	}
 
 	lookupEnv := func(key string) (string, bool) {
@@ -242,6 +229,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		HostBridge:         bridge,
 		HostSessionControl: ctrl,
 		SaveFileFunc:       saveFunc,
+		OnSessionReady:     onSessionReady,
 	})
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "doro: init window: %v\n", err)
@@ -249,14 +237,13 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	}
 	defer func() { _ = win.Close() }()
 
-	// Wrap win so coding globals re-bootstrap after reset/HardInterrupt and
-	// debuglog records completed executions without ever logging API keys.
+	// Wrap win for human-turn timeout enforcement on pure JS windows (both `doro repl`
+	// and unconfigured `doro`) and debuglog recording without ever logging API keys.
 	backend := &cliWindowBackend{
-		win:                 win,
-		ensureCodingGlobals: ensureCodingGlobals,
-		turnTimeout:         opts.Common.Timeout,
-		applyHumanTimeout:   opts.Mode == ModeREPL && opts.Common.Timeout > 0,
-		debugRec:            opts.DebugRecorder,
+		win:               win,
+		turnTimeout:       opts.Common.Timeout,
+		applyHumanTimeout: (!opts.HasModel || opts.Mode == ModeREPL) && opts.Common.Timeout > 0,
+		debugRec:          opts.DebugRecorder,
 	}
 
 	showPrompt := interactive || opts.ForcePrompt
@@ -295,20 +282,13 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 }
 
 type cliWindowBackend struct {
-	win                 *window.Window
-	ensureCodingGlobals func(*mode.Session) error
-	turnTimeout         time.Duration
-	applyHumanTimeout   bool
-	debugRec            *debuglog.Recorder
+	win               *window.Window
+	turnTimeout       time.Duration
+	applyHumanTimeout bool
+	debugRec          *debuglog.Recorder
 }
 
 func (b *cliWindowBackend) Submit(ctx context.Context, req tui.SubmitRequest, emit func(tui.WindowEvent) error) (tui.SubmitOutcome, error) {
-	if s := b.win.Session(); s != nil && !s.Closed() {
-		if err := b.ensureCodingGlobals(s); err != nil {
-			return tui.SubmitOutcome{}, err
-		}
-	}
-
 	submitCtx := ctx
 	var cancel context.CancelFunc
 	if b.applyHumanTimeout && b.turnTimeout > 0 {
@@ -323,42 +303,91 @@ func (b *cliWindowBackend) Submit(ctx context.Context, req tui.SubmitRequest, em
 
 	wrappedEmit := emit
 	if debuglog.Enabled && b.debugRec != nil {
+		var (
+			recMu       sync.Mutex
+			callStarts  = make(map[string]*agent.ToolCallStartEvent)
+			callStartAt = make(map[string]time.Time)
+			pendingBG   *agent.BackgroundLogsEvent
+		)
 		wrappedEmit = func(ev tui.WindowEvent) error {
-			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
-				tr := ev.ToolResult
-				sessID := ""
-				if s := b.win.Session(); s != nil {
-					sessID = s.ID()
+			switch ev.Type {
+			case tui.EventToolCallStart:
+				if ev.ToolCall != nil && ev.ToolCall.CallID != "" {
+					recMu.Lock()
+					cp := *ev.ToolCall
+					callStarts[cp.CallID] = &cp
+					callStartAt[cp.CallID] = time.Now()
+					recMu.Unlock()
 				}
-				rec := debuglog.Execution{
-					SessionID:               sessID,
-					SessionClosed:           tr.SessionClosed,
-					Interrupted:             tr.Status == string(mode.StatusCanceled) || tr.Status == string(mode.StatusInterrupted),
-					Code:                    ev.SourceCode,
-					Duration:                time.Since(start),
-					Status:                  tr.Status,
-					IsError:                 tr.IsError,
-					HasResult:               tr.HasResult,
-					Result:                  tr.Result,
-					IsNull:                  tr.IsNull,
-					IsUndefined:             tr.IsUndefined,
-					Preview:                 tr.Preview,
-					Truncated:               tr.Truncated,
-					LogsCount:               len(tr.Logs),
-					LogsTruncated:           tr.LogsTruncated,
-					LogsDropped:             tr.LogsDropped,
-					BackgroundLogsCount:     0,
-					BackgroundLogsTruncated: false,
-					BackgroundLogsDropped:   0,
+			case tui.EventBackgroundLogs:
+				if ev.BackgroundLogs != nil {
+					recMu.Lock()
+					cp := *ev.BackgroundLogs
+					pendingBG = &cp
+					recMu.Unlock()
 				}
-				if tr.Error != nil {
-					rec.ErrorStatus = tr.Error.Status
-					rec.ErrorMessage = tr.Error.Message
-					rec.ErrorFilename = tr.Error.Filename
-					rec.ErrorLine = tr.Error.Line
-					rec.ErrorColumn = tr.Error.Column
+			case tui.EventToolCallResult:
+				if tr := ev.ToolResult; tr != nil {
+					recMu.Lock()
+					tc := callStarts[tr.CallID]
+					delete(callStarts, tr.CallID)
+					callStart, hasCallStart := callStartAt[tr.CallID]
+					delete(callStartAt, tr.CallID)
+					bg := pendingBG
+					pendingBG = nil
+					recMu.Unlock()
+
+					code := ev.SourceCode
+					var inputs map[string]any
+					if tc != nil {
+						if tc.Code != "" {
+							code = tc.Code
+						}
+						inputs = tc.Inputs
+					}
+					dur := time.Since(start)
+					if hasCallStart {
+						dur = time.Since(callStart)
+					}
+					sessID := ""
+					if s := b.win.Session(); s != nil {
+						sessID = s.ID()
+					}
+					rec := debuglog.Execution{
+						SessionID:     sessID,
+						SessionClosed: tr.SessionClosed,
+						CallID:        tr.CallID,
+						Interrupted:   tr.Status == string(mode.StatusCanceled) || tr.Status == string(mode.StatusInterrupted),
+						Code:          code,
+						Inputs:        inputs,
+						Duration:      dur,
+						Status:        tr.Status,
+						IsError:       tr.IsError,
+						HasResult:     tr.HasResult,
+						Result:        tr.Result,
+						IsNull:        tr.IsNull,
+						IsUndefined:   tr.IsUndefined,
+						Preview:       tr.Preview,
+						Truncated:     tr.Truncated,
+						LogsCount:     len(tr.Logs),
+						LogsTruncated: tr.LogsTruncated,
+						LogsDropped:   tr.LogsDropped,
+						Notice:        tr.Notice,
+					}
+					if bg != nil {
+						rec.BackgroundLogsCount = len(bg.Entries)
+						rec.BackgroundLogsTruncated = bg.Truncated
+						rec.BackgroundLogsDropped = bg.Dropped
+					}
+					if tr.Error != nil {
+						rec.ErrorStatus = tr.Error.Status
+						rec.ErrorMessage = tr.Error.Message
+						rec.ErrorFilename = tr.Error.Filename
+						rec.ErrorLine = tr.Error.Line
+						rec.ErrorColumn = tr.Error.Column
+					}
+					b.debugRec.Record(rec)
 				}
-				b.debugRec.Record(rec)
 			}
 			if emit != nil {
 				return emit(ev)
@@ -367,12 +396,7 @@ func (b *cliWindowBackend) Submit(ctx context.Context, req tui.SubmitRequest, em
 		}
 	}
 
-	out, err := b.win.Submit(submitCtx, req, wrappedEmit)
-	// Ensure newly created VM (after reset or HardInterrupt rebuild) gets coding globals.
-	if s := b.win.Session(); s != nil && !s.Closed() {
-		_ = b.ensureCodingGlobals(s)
-	}
-	return out, err
+	return b.win.Submit(submitCtx, req, wrappedEmit)
 }
 
 func (b *cliWindowBackend) HardInterrupt() error {
@@ -380,11 +404,12 @@ func (b *cliWindowBackend) HardInterrupt() error {
 }
 
 // buildPrintModeWindowRunner creates a *window.Window wired for unattended
-// `doro -p` / `doro -p --json` so `session`/`user` are mounted identically to
-// TUI and ACP, and `user.ask()` emits a structured ask_prompt NDJSON event
-// (in `--json` mode) before throwing a catchable ErrUnattended error.
+// `doro -p` / `doro -p --json` so `session`/`user` (and coding globals when
+// `--preset coding` is enabled) are mounted and re-bootstrapped across
+// `session.reset()` identically to TUI, and `user.ask()` emits a structured
+// ask_prompt NDJSON event (in `--json` mode) before throwing ErrUnattended.
 func buildPrintModeWindowRunner(
-	ctx context.Context,
+	_ context.Context,
 	modeOpts mode.Options,
 	eff EffectiveConfig,
 	jsonMode bool,
@@ -398,6 +423,17 @@ func buildPrintModeWindowRunner(
 		}, nil)
 	}
 
+	var onSessionReady func(context.Context, *mode.Session) error
+	if hasCodingPreset(eff.Presets) {
+		onSessionReady = func(readyCtx context.Context, sess *mode.Session) error {
+			if sess == nil || sess.Closed() {
+				return nil
+			}
+			_, err := sess.Submit(readyCtx, mode.Request{Code: preset.CodingGlobalsBootstrapJS})
+			return err
+		}
+	}
+
 	win, err := window.New(window.Config{
 		HumanActor:        "user",
 		UserAsker:         asker,
@@ -407,15 +443,10 @@ func buildPrintModeWindowRunner(
 		Capabilities:      eff.RegisteredModules,
 		RegisteredModules: eff.RegisteredModules,
 		TrustMode:         eff.TrustMode,
+		OnSessionReady:    onSessionReady,
 	})
 	if err != nil {
 		return nil, nil, err
-	}
-	if hasCodingPreset(eff.Presets) && win.Session() != nil {
-		if _, err := win.Session().Submit(ctx, mode.Request{Code: preset.CodingGlobalsBootstrapJS}); err != nil {
-			_ = win.Close()
-			return nil, nil, fmt.Errorf("bootstrap coding globals: %w", err)
-		}
 	}
 	return win, &printModeWindowRunner{win: win, debugRec: debugRec}, nil
 }
@@ -441,65 +472,42 @@ func (r *printModeWindowRunner) Execute(ctx context.Context, req agent.ExecReque
 	if debuglog.Enabled && r.debugRec != nil {
 		start = time.Now()
 	}
-	sess := r.win.Session()
-	if sess == nil || sess.Closed() {
-		return agent.ExecResult{
-			Status:            agent.StatusCapabilityMissing,
-			SessionClosed:     true,
-			CapabilityMissing: true,
-			Error: &agent.ToolError{
-				Status:  agent.StatusCapabilityMissing,
-				Code:    "no_session",
-				Message: "no runtime window is attached",
-			},
-		}, agent.ErrCapabilityMissing
-	}
-
-	res, err := sess.Submit(ctx, mode.Request{
-		Actor:   "doro",
-		Code:    req.Code,
-		Inputs:  req.Inputs,
-		Timeout: req.Timeout,
-	})
-	out := agent.ExecResult{
-		SessionID:               res.SessionID,
-		Status:                  string(res.Status),
-		HasResult:               res.HasResult,
-		Value:                   res.Value,
-		Preview:                 res.Preview,
-		Truncated:               res.Truncated,
-		IsNull:                  res.IsNull,
-		IsUndefined:             res.IsUndefined,
-		Logs:                    res.Logs,
-		LogsTruncated:           res.LogsTruncated,
-		LogsDropped:             res.LogsDropped,
-		BackgroundLogs:          res.BackgroundLogs,
-		BackgroundLogsTruncated: res.BackgroundLogsTruncated,
-		BackgroundLogsDropped:   res.BackgroundLogsDropped,
-		StatePartial:            res.StatePartial,
-		SessionClosed:           res.SessionClosed || sess.Closed(),
-	}
-	if res.Error != nil {
-		out.Error = &agent.ToolError{
-			Status:   string(res.Error.Status),
-			Message:  res.Error.Message,
-			Filename: res.Error.Filename,
-			Line:     res.Error.Line,
-			Column:   res.Error.Column,
-			Stack:    res.Error.Stack,
-		}
-	} else if err != nil {
-		out.Error = &agent.ToolError{
-			Status:  out.Status,
-			Message: err.Error(),
-		}
-	}
-
+	out, err := r.win.ExecuteAgentTool(ctx, req)
 	if debuglog.Enabled && r.debugRec != nil {
-		ev := executionFromModeResult(req.Code, req.Inputs, time.Since(start), res, err,
-			out.Status == string(mode.StatusCanceled) || out.Status == string(mode.StatusInterrupted))
-		ev.CallID = req.CallID
-		ev.Notice = out.Notice
+		ev := debuglog.Execution{
+			SessionID:               out.SessionID,
+			SessionRebuilt:          out.SessionRebuilt,
+			SessionClosed:           out.SessionClosed,
+			CallID:                  req.CallID,
+			Interrupted:             out.Status == string(mode.StatusCanceled) || out.Status == string(mode.StatusInterrupted),
+			Code:                    req.Code,
+			Inputs:                  req.Inputs,
+			Duration:                time.Since(start),
+			Status:                  out.Status,
+			IsError:                 err != nil,
+			HasResult:               out.HasResult,
+			Result:                  out.Value,
+			IsNull:                  out.IsNull,
+			IsUndefined:             out.IsUndefined,
+			Preview:                 out.Preview,
+			Truncated:               out.Truncated,
+			LogsCount:               len(out.Logs),
+			LogsTruncated:           out.LogsTruncated,
+			LogsDropped:             out.LogsDropped,
+			BackgroundLogsCount:     len(out.BackgroundLogs),
+			BackgroundLogsTruncated: out.BackgroundLogsTruncated,
+			BackgroundLogsDropped:   out.BackgroundLogsDropped,
+			Notice:                  out.Notice,
+		}
+		if out.Error != nil {
+			ev.ErrorStatus = out.Error.Status
+			ev.ErrorMessage = out.Error.Message
+			ev.ErrorFilename = out.Error.Filename
+			ev.ErrorLine = out.Error.Line
+			ev.ErrorColumn = out.Error.Column
+		} else if err != nil {
+			ev.ErrorMessage = err.Error()
+		}
 		r.debugRec.Record(ev)
 	}
 	return out, err

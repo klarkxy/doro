@@ -109,11 +109,19 @@ func TestAgent_ThreeWayParityLineModePrintJSONAndInProcess(t *testing.T) {
 	if !strings.Contains(outLine.String(), "store-step") || !strings.Contains(outLine.String(), "42") {
 		t.Fatalf("window mode missing tool log/result on stdout:\nstdout:\n%s\nstderr:\n%s", outLine.String(), errLine.String())
 	}
-	if !strings.Contains(outLine.String(), "Computing...") || !strings.Contains(outLine.String(), "Answer is 42.") {
-		t.Fatalf("window mode missing streamed agent text on stdout:\n%s", outLine.String())
+	var extractedLines []string
+	for _, ln := range strings.Split(outLine.String(), "\n") {
+		if strings.HasPrefix(ln, "  ") {
+			continue
+		}
+		trimmed := strings.TrimSpace(ln)
+		if trimmed == "" || (strings.HasPrefix(trimmed, "'") && strings.HasSuffix(trimmed, "'")) {
+			continue
+		}
+		extractedLines = append(extractedLines, trimmed)
 	}
 	outA := parityOutcome{
-		finalText:      "Computing... Answer is 42.",
+		finalText:      strings.Join(extractedLines, " "),
 		sideEffectSum:  lineSum.Load(),
 		permissionHits: linePerm.Load(),
 	}

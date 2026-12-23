@@ -434,8 +434,8 @@ func TestWindowCLI_MultiTurnChineseInterleavedAskCtrlCAndFolding(t *testing.T) {
 	writeLine(`_.split("\n")[14]`)
 	waitFor(stdout, "'第15行中文内容'")
 
-	writeLine(`const hist = session.history(); const big = hist.find(h => h.output && h.output.includes("已折叠")); session.show(big.seq)`)
-	waitFor(stdout, "第15行中文内容")
+	writeLine(`const hist = session.history(); const big = hist.find(h => h.folded_result && h.folded_result.includes("已折叠")); session.show(big.turn_seq).result.split("\n")[15]`)
+	waitFor(stdout, "'第16行中文内容'")
 
 	writeLine(`exit(0)`)
 	_ = pw.Close()
@@ -447,6 +447,10 @@ func TestWindowCLI_MultiTurnChineseInterleavedAskCtrlCAndFolding(t *testing.T) {
 		}
 	case <-time.After(4 * time.Second):
 		t.Fatalf("multi-turn Chinese session hung;\nstdout:\n%s\nstderr:\n%s", stdout.String(), stderr.String())
+	}
+
+	if strings.Contains(stderr.String(), "runtime_error") || strings.Contains(stderr.String(), "TypeError") {
+		t.Fatalf("unexpected runtime error during Chinese session (e.g. session.show):\n%s", stderr.String())
 	}
 
 	// Verify NO_COLOR=1 emitted zero ANSI escape sequences.
@@ -686,6 +690,17 @@ func TestWindowCLI_ThreeWayParityTUIPrintJSONAndACP(t *testing.T) {
 			t.Fatalf("-p --json ask line %d invalid JSON %q: %v", i, line, err)
 		}
 		if raw["type"] == string(tui.EventAskPrompt) {
+			ts, _ := raw["timestamp"].(string)
+			if ts == "" || strings.HasPrefix(ts, "0001-") {
+				t.Fatalf("ask_prompt missing non-zero timestamp: %+v", raw)
+			}
+			if raw["actor"] != "doro" {
+				t.Fatalf("ask_prompt actor = %v, want doro", raw["actor"])
+			}
+			ap, _ := raw["ask_prompt"].(map[string]any)
+			if ap == nil || ap["question"] != "Need confirmation?" || ap["from_actor"] != "doro" {
+				t.Fatalf("ask_prompt payload mismatch: %+v", raw)
+			}
 			askPromptSeen = true
 		}
 	}
@@ -698,4 +713,224 @@ func TestWindowCLI_ThreeWayParityTUIPrintJSONAndACP(t *testing.T) {
 
 	// Ensure bytes import stays used cleanly if needed in assertions.
 	_ = bytes.TrimSpace(rawTUIFile)
+}
+
+func TestWindowCLI_MargoRegressionFixes(t *testing.T) {
+	// 1. Setup with protocol=auto and blank Base URL fails BEFORE writing ~/.doro/config.json.
+	t.Run("setup_auto_blank_baseurl_does_not_write_broken_config", func(t *testing.T) {
+		homeDir := t.TempDir()
+		env := mapEnv(map[string]string{"HOME": homeDir, "USERPROFILE": homeDir})
+		stdin := strings.Join([]string{"auto", "", "m-auto"}, "\n") + "\n"
+		app, _, stderr := newTestApp(stdin, env)
+		app.WorkDir = t.TempDir()
+		app.ForceSetupPrompt = true
+		app.SetupSecretReader = func(string) (string, error) { return "sk-auto-test", nil }
+		if code := app.Run(nil); code != ExitSyntaxError {
+			t.Fatalf("auto with blank base_url exit = %d, want 2 (stderr=%q)", code, stderr.String())
+		}
+		if _, err := os.Stat(filepath.Join(homeDir, ".doro", "config.json")); !os.IsNotExist(err) {
+			t.Fatalf("invalid auto config must NOT be written to ~/.doro/config.json")
+		}
+	})
+
+	// 2. Empty env (no HOME/USERPROFILE/XDG_CONFIG_HOME/APPDATA) never writes relative .config/doro/config.json into CWD.
+	t.Run("empty_env_never_writes_relative_config_to_cwd", func(t *testing.T) {
+		if p := UserDoroConfigPath(emptyEnv, true); p != "" {
+			t.Fatalf("UserDoroConfigPath(emptyEnv) = %q, want empty", p)
+		}
+		wsDir := t.TempDir()
+		app, stdout, stderr := newTestApp("3 + 4\n", emptyEnv)
+		app.WorkDir = wsDir
+		app.ForceSetupPrompt = true
+		if code := app.Run(nil); code != ExitOK {
+			t.Fatalf("empty env pure REPL exit = %d, stderr = %q", code, stderr.String())
+		}
+		if strings.TrimSpace(stdout.String()) != "7" {
+			t.Fatalf("stdout = %q, want 7", stdout.String())
+		}
+		if _, err := os.Stat(filepath.Join(wsDir, ".config", "doro", "config.json")); !os.IsNotExist(err) {
+			t.Fatalf("must never write relative .config/doro/config.json into workspace")
+		}
+	})
+
+	// 3. Explicit --config file missing api_key fails with exit 2 (never silently falls back to pure REPL).
+	t.Run("explicit_config_missing_api_key_exits_2", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "nokey.json")
+		if err := os.WriteFile(cfgPath, []byte(`{"protocol":"openai","model":"gpt-4o"}`), 0o600); err != nil {
+			t.Fatalf("write nokey.json: %v", err)
+		}
+		app, _, stderr := newTestApp("1 + 1\n", emptyEnv)
+		app.WorkDir = t.TempDir()
+		if code := app.Run([]string{"--config", cfgPath}); code != ExitSyntaxError {
+			t.Fatalf("explicit --config missing api_key exit = %d, want 2 (stderr=%q)", code, stderr.String())
+		}
+	})
+
+	// 4. Unconfigured `doro --timeout 40ms` enforces human timeout identically to `doro repl --timeout 40ms`.
+	t.Run("unconfigured_doro_respects_explicit_timeout", func(t *testing.T) {
+		app, stdout, stderr := newTestApp("const k = 1\nwhile (true) {}\ntypeof k\nexit(0)\n", emptyEnv)
+		app.WorkDir = t.TempDir()
+		if code := app.Run([]string{"--no-setup", "--timeout", "40ms"}); code != ExitOK {
+			t.Fatalf("doro --timeout exit = %d, stderr = %q", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "timeout") {
+			t.Fatalf("expected timeout notice on stderr, got: %q", stderr.String())
+		}
+		if strings.TrimSpace(stdout.String()) != "'number'" {
+			t.Fatalf("expected variable k preserved after soft timeout, stdout = %q", stdout.String())
+		}
+	})
+
+	// 5. HardInterrupt (Ctrl+C x2) on HostBridge-backed `doro` rebuilds VM with
+	// `session`, `user`, `doro`, AND coding globals (`$`, `pwd`) intact!
+	t.Run("hard_interrupt_rebuild_remounts_window_and_coding_globals", func(t *testing.T) {
+		stuckEntered := make(chan struct{})
+		stuckRelease := make(chan struct{})
+		interruptCh := make(chan struct{}, 4)
+
+		pr, pw := io.Pipe()
+		stdout := &syncBuffer{}
+		stderr := &syncBuffer{}
+
+		app := NewApp("v0.1.0-test", pr, stdout, stderr)
+		app.WorkDir = t.TempDir()
+		app.Getenv = emptyEnv
+		app.AgentInterrupt = interruptCh
+
+		if err := app.Presets.Register(preset.FuncPreset{
+			PresetName:        "stuckprobe",
+			PresetDescription: "stuck host call for Ctrl+C x2",
+			ApplyFunc: func(_ context.Context, _ preset.ApplyOptions, reg *mode.StaticRegistry) error {
+				return reg.RegisterNative("stuckprobe", map[string]any{
+					"block": mode.NewSyncFunc("stuckprobe.block", func(context.Context, []any) (any, error) {
+						select {
+						case <-stuckEntered:
+						default:
+							close(stuckEntered)
+						}
+						<-stuckRelease
+						return "never", nil
+					}),
+				})
+			},
+		}); err != nil {
+			t.Fatalf("register stuckprobe: %v", err)
+		}
+
+		app.LLMClient = llm.NewMockClient(
+			func(_ context.Context, _ llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+				_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "DORO_AFTER_HARD_RESET_OK"})
+				return llm.Response{Model: "m1", Content: "DORO_AFTER_HARD_RESET_OK", StopReason: llm.StopReasonEndTurn}, nil
+			},
+		)
+
+		exitCh := make(chan int, 1)
+		go func() {
+			exitCh <- app.Run([]string{"--preset", "coding,stuckprobe"})
+		}()
+
+		writeLine := func(s string) {
+			t.Helper()
+			if _, err := io.WriteString(pw, s+"\n"); err != nil {
+				t.Fatalf("write %q: %v", s, err)
+			}
+		}
+		waitOut := func(substr string) {
+			t.Helper()
+			deadline := time.Now().Add(4 * time.Second)
+			for time.Now().Before(deadline) {
+				if strings.Contains(stdout.String(), substr) {
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			t.Fatalf("timed out waiting for %q;\nstdout:\n%s\nstderr:\n%s", substr, stdout.String(), stderr.String())
+		}
+
+		writeLine(`const beforeHard = 99; beforeHard`)
+		waitOut("99")
+
+		writeLine(`require("stuckprobe").block()`)
+		select {
+		case <-stuckEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("stuckprobe never entered")
+		}
+		// Trigger HardInterrupt via 2x Ctrl+C.
+		interruptCh <- struct{}{}
+		time.Sleep(15 * time.Millisecond)
+		interruptCh <- struct{}{}
+
+		// Immediately verify on the VERY FIRST turn after HardInterrupt that:
+		// beforeHard is gone, AND session, user, doro, $, pwd are all mounted!
+		writeLine(`JSON.stringify({ old: typeof beforeHard, session: typeof session, user: typeof user, doro: typeof doro, dollar: typeof $, pwd: typeof pwd })`)
+		waitOut(`"old":"undefined"`)
+		waitOut(`"session":"object"`)
+		waitOut(`"user":"object"`)
+		waitOut(`"doro":"object"`)
+		waitOut(`"dollar":"function"`)
+		waitOut(`"pwd":"function"`)
+
+		// Verify comment sugar `// ...` still works after HardInterrupt rebuild!
+		writeLine(`// still alive after hard reset?`)
+		waitOut("DORO_AFTER_HARD_RESET_OK")
+
+		writeLine(`exit(0)`)
+		_ = pw.Close()
+		close(stuckRelease)
+
+		select {
+		case code := <-exitCh:
+			if code != ExitOK {
+				t.Fatalf("hard reset window exit = %d, stderr = %q", code, stderr.String())
+			}
+		case <-time.After(4 * time.Second):
+			t.Fatalf("window hung after hard reset")
+		}
+	})
+
+	// 6. `doro -p --preset coding` synchronously applies `session.reset()`,
+	// preserves coding globals (`$`), and records turns into `session.history()`.
+	t.Run("print_mode_session_reset_is_synchronous_and_keeps_coding_globals", func(t *testing.T) {
+		var sawAfterReset bool
+		app, stdout, stderr := newTestApp("", emptyEnv)
+		app.WorkDir = t.TempDir()
+		app.LLMClient = llm.NewMockClient(
+			func(_ context.Context, _ llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+				tc := llm.ToolCall{
+					ID:        "reset-step-1",
+					Name:      "run_code",
+					Arguments: json.RawMessage(`{"code":"const transientVal = 777; session.reset(); transientVal"}`),
+				}
+				_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
+				return llm.Response{Model: "m1", ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
+			},
+			func(_ context.Context, _ llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+				tc := llm.ToolCall{
+					ID:        "reset-step-2",
+					Name:      "run_code",
+					Arguments: json.RawMessage(`{"code":"({ oldType: typeof transientVal, dollar: typeof $, histLen: session.history().length })"}`),
+				}
+				_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
+				return llm.Response{Model: "m1", ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
+			},
+			func(_ context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+				last := req.Messages[len(req.Messages)-1]
+				if last.ToolResult != nil &&
+					strings.Contains(last.ToolResult.Content, `"oldType":"undefined"`) &&
+					strings.Contains(last.ToolResult.Content, `"dollar":"function"`) &&
+					strings.Contains(last.ToolResult.Content, `"histLen":1`) {
+					sawAfterReset = true
+				}
+				_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "RESET_PARITY_OK"})
+				return llm.Response{Model: "m1", Content: "RESET_PARITY_OK", StopReason: llm.StopReasonEndTurn}, nil
+			},
+		)
+		if code := app.Run([]string{"-p", "reset and check", "--preset", "coding"}); code != ExitOK {
+			t.Fatalf("-p reset test exit = %d, stderr = %q", code, stderr.String())
+		}
+		if !sawAfterReset {
+			t.Fatalf("expected post-reset tool step to see oldType=undefined, dollar=function, histLen=1; stdout=%q stderr=%q", stdout.String(), stderr.String())
+		}
+	})
 }

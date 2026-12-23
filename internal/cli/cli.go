@@ -367,12 +367,16 @@ func (a *App) runAgent(args []string) int {
 
 	promptSet := false
 	presetExplicit := false
+	timeoutExplicit := false
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "p" || f.Name == "prompt" {
 			promptSet = true
 		}
 		if f.Name == "preset" {
 			presetExplicit = true
+		}
+		if f.Name == "timeout" {
+			timeoutExplicit = true
 		}
 	})
 	markVisitedCommonFlags(fs, &common)
@@ -469,6 +473,7 @@ func (a *App) runAgent(args []string) int {
 		Model:           modelFlag,
 		MaxTokens:       maxTokens,
 	})
+	explicitConfigSet := strings.TrimSpace(common.ConfigPath) != "" || strings.TrimSpace(a.getenv(EnvConfigFile)) != ""
 	switch {
 	case modelErr == nil:
 		hasModel = true
@@ -481,9 +486,9 @@ func (a *App) runAgent(args []string) int {
 			MaxTokens: maxTokens,
 			Source:    "injected",
 		}
-	case m == ModeAgent && errors.Is(modelErr, ErrModelConfigMissing):
-		// Missing model config on interactive `doro`: never exit 2.
-		// Offer first-run setup only when trusted interactive TTY & no user config yet.
+	case m == ModeAgent && !explicitConfigSet && errors.Is(modelErr, ErrModelConfigMissing):
+		// Missing model config on interactive `doro` (with no explicit --config / DORO_CONFIG):
+		// never exit 2. Offer first-run setup only when trusted interactive TTY & no user config yet.
 		if common.TrustMode && a.shouldRunFirstRunSetup(noSetupFlag, common.ConfigPath) {
 			setupCfg, configured, setupErr := a.runFirstRunSetup()
 			if setupErr != nil {
@@ -496,16 +501,24 @@ func (a *App) runAgent(args []string) int {
 			}
 		}
 	default:
-		// Explicit --config missing, invalid JSON, workspace .doro.json forbidden api_key,
-		// invalid protocol, or `doro -p` with missing model config all fail clearly.
+		// Explicit --config / DORO_CONFIG missing file or missing api_key, invalid JSON,
+		// workspace .doro.json forbidden api_key, invalid protocol, or `doro -p` without
+		// model config all fail clearly with exit code 2.
 		fmt.Fprintf(a.stderr(), "doro: %v\n", modelErr)
 		return 2
 	}
 
+	// Unconfigured interactive `doro` is the exact same pure JS window as `doro repl`:
+	// human submissions default to unlimited timeout unless `--timeout` was explicitly passed.
+	if m == ModeAgent && !hasModel && !timeoutExplicit {
+		common.Timeout = 0
+	}
+
 	// 4. Enforce recursion guard and unified trust-mode guard.
-	// Pure unconfigured `doro --trust-mode=false` (without trusted presets) degrades to
-	// zero-module pure JS REPL per CLI.md Boundary #4; configured Agent or `doro -p`
-	// always requires --trust-mode and enforces the nesting guard.
+	// Configured `doro` Agent, `doro -p`, and custom AgentHandler always enforce both
+	// CheckNesting and CheckTrustMode(ModeAgent). Unconfigured pure JS `doro` behaves
+	// identically to `doro repl` (human-authored, no Agent, exempt from Agent recursion
+	// guard; degrades to zero-module pure JS under --trust-mode=false per CLI.md Boundary #4).
 	if m == ModePrompt || hasModel || a.AgentHandler != nil {
 		if _, err := CheckNesting(m, common.AllowNested, a.getenv); err != nil {
 			fmt.Fprintf(a.stderr(), "doro: %v\n", err)

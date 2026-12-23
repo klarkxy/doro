@@ -199,14 +199,24 @@ func TestACP_ThreeWayParityWithLineModeAndInProcess(t *testing.T) {
 	if code := appLine.Run([]string{"--preset", "parity"}); code != ExitOK {
 		t.Fatalf("window mode exit = %d, stderr = %q", code, errLine.String())
 	}
-	if !strings.Contains(outLine.String(), "Computing...") || !strings.Contains(outLine.String(), "Answer is 42.") {
-		t.Fatalf("window mode stdout missing expected agent text:\n%s", outLine.String())
-	}
 	if !strings.Contains(outLine.String(), "store-step") || !strings.Contains(outLine.String(), "42") {
 		t.Fatalf("window mode stdout missing tool log/result:\n%s", outLine.String())
 	}
+	// Extract the actual streamed Agent text lines from window stdout (excluding
+	// indented tool log/result lines and the JS return literal `'...'` from `doro.ask`).
+	var extractedAgentLines []string
+	for _, ln := range strings.Split(outLine.String(), "\n") {
+		if strings.HasPrefix(ln, "  ") {
+			continue
+		}
+		trimmed := strings.TrimSpace(ln)
+		if trimmed == "" || (strings.HasPrefix(trimmed, "'") && strings.HasSuffix(trimmed, "'")) {
+			continue
+		}
+		extractedAgentLines = append(extractedAgentLines, trimmed)
+	}
 	outLineMode := parityOutcome{
-		finalText:      outACP.finalText, // verified above alongside window tool log/result
+		finalText:      normText(strings.Join(extractedAgentLines, " ")),
 		sideEffectSum:  lineSum.Load(),
 		permissionHits: linePerm.Load(),
 	}

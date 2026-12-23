@@ -11,6 +11,7 @@ import (
 
 	"golang.org/x/term"
 
+	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/tui"
 )
 
@@ -32,13 +33,19 @@ func (a *App) shouldRunFirstRunSetup(noSetup bool, explicitConfigPath string) bo
 		return false
 	}
 	customEnv := a.Getenv != nil
+	if UserDoroConfigPath(a.getenv, customEnv) == "" {
+		return false
+	}
 	if HasExistingUserConfig(a.getenv, customEnv) {
 		return false
 	}
 	if a.ForceSetupPrompt {
 		return true
 	}
-	return tui.IsInteractiveIO(a.stdin(), a.stdout())
+	// Require stdin, stdout, AND stderr to be interactive TTYs because setup prompts
+	// are written to stderr; redirected stderr (e.g. `doro 2>err.log`) would otherwise
+	// hide prompts and appear hung waiting for input.
+	return tui.IsInteractiveIO(a.stdin(), a.stdout()) && tui.IsInteractiveIO(a.stdin(), a.stderr())
 }
 
 // runFirstRunSetup interactively guides a first-time user to configure a model
@@ -112,9 +119,17 @@ func (a *App) runFirstRunSetup() (ModelConfig, bool, error) {
 		return ModelConfig{}, false, fmt.Errorf("unsupported protocol %q (use anthropic, openai, or auto)", proto)
 	}
 
-	baseURL, err := readLine("模型网关 Base URL（留空使用官方默认地址）: ")
+	baseURLPrompt := "模型网关 Base URL（留空使用官方默认地址）: "
+	if proto == "auto" {
+		baseURLPrompt = "模型网关 Base URL（protocol=auto 时必填，例如 https://gateway.example/v1）: "
+	}
+	baseURL, err := readLine(baseURLPrompt)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return ModelConfig{}, false, err
+	}
+	baseURL = strings.TrimSpace(baseURL)
+	if proto == "auto" && baseURL == "" {
+		return ModelConfig{}, false, errors.New("protocol \"auto\" requires a non-empty Base URL (no file was written)")
 	}
 
 	modelsRaw, err := readLine("模型名称（多个模型用逗号分隔，第一个为默认模型）: ")
@@ -145,9 +160,28 @@ func (a *App) runFirstRunSetup() (ModelConfig, bool, error) {
 	}
 
 	cfgPath := UserDoroConfigPath(a.getenv, a.Getenv != nil)
+	if cfgPath == "" {
+		return ModelConfig{}, false, errors.New("cannot resolve user home/config directory for ~/.doro/config.json; use --config or environment variables instead")
+	}
+
+	candidate := ModelConfig{
+		Provider: proto,
+		Protocol: proto,
+		Model:    models[0],
+		Models:   models,
+		BaseURL:  baseURL,
+		APIKey:   apiKey,
+		Source:   cfgPath,
+	}
+	// Validate protocol, base URL, model, and key BEFORE writing ~/.doro/config.json
+	// so invalid settings never persist a broken user config file.
+	if _, err := llm.NewClient(candidate.ToLLMConfig()); err != nil {
+		return ModelConfig{}, false, fmt.Errorf("invalid model configuration (not saved): %w", err)
+	}
+
 	filePayload := setupConfigFile{
 		Protocol: proto,
-		BaseURL:  strings.TrimSpace(baseURL),
+		BaseURL:  baseURL,
 		Model:    models[0],
 		Models:   models,
 		APIKey:   apiKey,
@@ -157,15 +191,7 @@ func (a *App) runFirstRunSetup() (ModelConfig, bool, error) {
 	}
 	fmt.Fprintf(errOut, "已写入用户配置 %s（权限 0600），正在启动窗口...\n", cfgPath)
 
-	return ModelConfig{
-		Provider: proto,
-		Protocol: proto,
-		Model:    models[0],
-		Models:   models,
-		BaseURL:  strings.TrimSpace(baseURL),
-		APIKey:   apiKey,
-		Source:   cfgPath,
-	}, true, nil
+	return candidate, true, nil
 }
 
 func (a *App) readSetupSecret(prompt string, in io.Reader) (string, error) {
@@ -211,6 +237,9 @@ func parseModelListCSV(raw string) []string {
 
 func writeUserConfigAtomic(path string, cfg setupConfigFile) error {
 	clean := filepath.Clean(path)
+	if !filepath.IsAbs(clean) {
+		return fmt.Errorf("refusing to write user config to non-absolute path %q", path)
+	}
 	dir := filepath.Dir(clean)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create config directory %q: %w", dir, err)

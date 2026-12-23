@@ -68,6 +68,11 @@ type Config struct {
 	// (e.g., via PathGuardedSaveFileFunc(guard)). When nil, `session.save` is NOT
 	// mounted on `session` so zero-module / untrusted windows cannot write disk.
 	SaveFileFunc func(ctx context.Context, path string, content []byte) (string, error)
+
+	// OnSessionReady optionally runs additional host-level bootstrap code on every
+	// newly created or reset *mode.Session (such as coding preset globals `$`, `cd`,
+	// `pwd`, `glob`, `process`) immediately after `session`/`user`/`doro` are mounted.
+	OnSessionReady func(ctx context.Context, sess *mode.Session) error
 }
 
 // Window coordinates a persistent JS session, its shared PublicRecord, the
@@ -307,6 +312,11 @@ func (w *Window) bootstrapSession(sess *mode.Session) error {
 	}); err != nil {
 		return fmt.Errorf("window: mount globals: %w", err)
 	}
+	if w.cfg.OnSessionReady != nil {
+		if err := w.cfg.OnSessionReady(context.Background(), sess); err != nil {
+			return fmt.Errorf("window: session ready hook: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -438,7 +448,7 @@ func (w *Window) Close() error {
 // (`vm_generation + 1`) so interactive TUI sessions can continue cleanly after Ctrl+C x2.
 func (w *Window) HardInterrupt() error {
 	if w.cfg.HostBridge != nil {
-		return w.cfg.HostBridge.CloseCurrentVMFor(w)
+		return w.cfg.HostBridge.HardInterruptVMFor(w)
 	}
 	sess := w.currentSession()
 	if sess != nil {
@@ -641,6 +651,165 @@ func (w *Window) ensureLiveSession(ctx context.Context) (*mode.Session, error) {
 		return nil, err
 	}
 	return w.currentSession(), nil
+}
+
+// ExecuteAgentTool executes one Agent `run_code` request through the Window's
+// synchronized lifecycle, recording the turn in PublicRecord and synchronously
+// applying any post-turn `session.reset()` or `session.close()` before returning.
+// Intended for non-interactive frontends such as `doro -p` / `doro -p --json`.
+func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (agent.ExecResult, error) {
+	if w.Closed() {
+		return agent.ExecResult{
+			Status:            agent.StatusCapabilityMissing,
+			SessionClosed:     true,
+			CapabilityMissing: true,
+			Error: &agent.ToolError{
+				Status:  agent.StatusCapabilityMissing,
+				Code:    "no_session",
+				Message: "no runtime window is attached",
+			},
+		}, agent.ErrCapabilityMissing
+	}
+
+	w.submitMu.Lock()
+	defer w.submitMu.Unlock()
+
+	if w.Closed() {
+		return agent.ExecResult{
+			Status:            agent.StatusCapabilityMissing,
+			SessionClosed:     true,
+			CapabilityMissing: true,
+			Error: &agent.ToolError{
+				Status:  agent.StatusCapabilityMissing,
+				Code:    "no_session",
+				Message: "no runtime window is attached",
+			},
+		}, agent.ErrCapabilityMissing
+	}
+
+	sess, err := w.ensureLiveSession(ctx)
+	if err != nil {
+		return agent.ExecResult{
+			Status:        string(mode.StatusClosed),
+			SessionClosed: true,
+			Error: &agent.ToolError{
+				Status:  string(mode.StatusClosed),
+				Message: err.Error(),
+			},
+		}, err
+	}
+
+	subID := w.submitSeq.Add(1)
+	w.activeMu.Lock()
+	w.activeSubmitID = subID
+	w.inTopLevelSubmit = true
+	w.activeToolCallID = req.CallID
+	w.activeMu.Unlock()
+	defer func() {
+		w.activeMu.Lock()
+		w.activeSubmitID = 0
+		w.inTopLevelSubmit = false
+		w.activeToolCallID = ""
+		w.activeMu.Unlock()
+	}()
+
+	actor := "doro"
+	if w.doro != nil && w.doro.Name() != "" {
+		actor = w.doro.Name()
+	}
+
+	res, runErr := sess.Submit(ctx, mode.Request{
+		Actor:   actor,
+		Code:    req.Code,
+		Inputs:  req.Inputs,
+		Timeout: req.Timeout,
+	})
+
+	turnSeq := w.record.NextSeq()
+	var errMsg string
+	if res.Error != nil {
+		errMsg = res.Error.Message
+	} else if runErr != nil {
+		errMsg = runErr.Error()
+	}
+	w.record.Append(PublicTurn{
+		TurnSeq:      turnSeq,
+		VMSeq:        res.TurnSeq,
+		Actor:        actor,
+		Timestamp:    time.Now().UTC(),
+		Code:         req.Code,
+		IsHuman:      false,
+		Status:       res.Status,
+		HasResult:    res.HasResult,
+		Result:       res.Value,
+		IsUndefined:  res.IsUndefined,
+		IsNull:       res.IsNull,
+		Preview:      res.Preview,
+		Truncated:    res.Truncated,
+		Logs:         res.Logs,
+		ErrorMessage: errMsg,
+	})
+
+	out := agent.ExecResult{
+		SessionID:               res.SessionID,
+		Status:                  string(res.Status),
+		HasResult:               res.HasResult,
+		Value:                   res.Value,
+		Preview:                 res.Preview,
+		Truncated:               res.Truncated,
+		IsNull:                  res.IsNull,
+		IsUndefined:             res.IsUndefined,
+		Logs:                    res.Logs,
+		LogsTruncated:           res.LogsTruncated,
+		LogsDropped:             res.LogsDropped,
+		BackgroundLogs:          res.BackgroundLogs,
+		BackgroundLogsTruncated: res.BackgroundLogsTruncated,
+		BackgroundLogsDropped:   res.BackgroundLogsDropped,
+		StatePartial:            res.StatePartial,
+		SessionClosed:           res.SessionClosed || sess.Closed(),
+	}
+	if res.Error != nil {
+		out.Error = &agent.ToolError{
+			Status:   string(res.Error.Status),
+			Message:  res.Error.Message,
+			Filename: res.Error.Filename,
+			Line:     res.Error.Line,
+			Column:   res.Error.Column,
+			Stack:    res.Error.Stack,
+		}
+	} else if runErr != nil {
+		out.Error = &agent.ToolError{
+			Status:  out.Status,
+			Message: runErr.Error(),
+		}
+	}
+
+	// Synchronously consume any post-turn session.reset() / session.close()
+	// BEFORE returning so the next Agent tool step never races with VM teardown/rebuild.
+	switch w.consumePendingAction(sess, subID) {
+	case "close":
+		if w.cfg.HostSessionControl != nil {
+			_, _ = w.cfg.HostSessionControl.Close(context.Background())
+		}
+		_ = w.Close()
+		out.SessionClosed = true
+	case "reset":
+		var resetErr error
+		if w.cfg.HostSessionControl != nil {
+			_, resetErr = w.cfg.HostSessionControl.Reset(context.Background())
+		} else {
+			resetErr = w.initStandaloneSession(true)
+		}
+		if resetErr != nil {
+			out.Notice = fmt.Sprintf("window reset failed: %v", resetErr)
+			out.SessionClosed = true
+		} else {
+			out.SessionRebuilt = true
+			out.SessionClosed = false
+		}
+	}
+
+	return out, runErr
 }
 
 // Submit executes one user turn (JS code or comment-only `doro.ask` sugar) and

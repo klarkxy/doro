@@ -10,6 +10,7 @@ const (
 	MinSafeInteger       = session.MinSafeInteger
 	DefaultMaxInputDepth = session.DefaultMaxInputDepth
 	DefaultMaxInputBytes = session.DefaultMaxInputBytes
+	UnlimitedInputLimit  = session.UnlimitedInputLimit
 )
 
 // Validation and capability sentinel errors (zero goja exposure).

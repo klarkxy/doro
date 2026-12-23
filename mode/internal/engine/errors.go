@@ -27,6 +27,8 @@ type EvalError struct {
 	Line     int // 1-based line in user source (0 if unknown)
 	Column   int // 1-based column in user source (0 if unknown)
 	Stack    []StackFrame
+	Started  bool // true when user JS execution had started before interruption
+	Stuck    bool // true when an interrupt failed to stop the event loop within InterruptGrace
 	Cause    error
 }
 

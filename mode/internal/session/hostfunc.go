@@ -10,6 +10,7 @@ const (
 	MinSafeInteger       = engine.MinSafeInteger
 	DefaultMaxInputDepth = engine.DefaultMaxInputDepth
 	DefaultMaxInputBytes = engine.DefaultMaxInputBytes
+	UnlimitedInputLimit  = engine.UnlimitedInputLimit
 )
 
 // Validation and capability sentinel errors (zero goja exposure).

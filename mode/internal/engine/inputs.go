@@ -25,11 +25,15 @@ const (
 
 	// DefaultMaxInputDepth is the default maximum container nesting depth for values
 	// crossing the host <-> JS boundary.
-	DefaultMaxInputDepth = 32
+	DefaultMaxInputDepth = 128
 
-	// DefaultMaxInputBytes is the default maximum estimated encoded byte size (1 MiB)
+	// DefaultMaxInputBytes is the default maximum estimated encoded byte size (32 MiB)
 	// for values crossing the host <-> JS boundary.
-	DefaultMaxInputBytes = 1 << 20
+	DefaultMaxInputBytes = 32 << 20
+
+	// UnlimitedInputLimit disables the corresponding InputLimits cap when assigned
+	// to MaxDepth or MaxBytes (0 selects the package default).
+	UnlimitedInputLimit = -1
 )
 
 var (
@@ -57,17 +61,19 @@ var (
 
 // InputLimits bounds the nesting depth and estimated encoded byte size of structured
 // values crossing the Go <-> JS boundary (turn inputs, native module exports,
-// host function arguments, and host function return values). Zero values use defaults.
+// host function arguments, and host function return values).
+// Zero values select package defaults (DefaultMaxInputDepth / DefaultMaxInputBytes);
+// negative values (such as UnlimitedInputLimit) disable the corresponding cap.
 type InputLimits struct {
 	MaxDepth int
 	MaxBytes int
 }
 
 func (l InputLimits) normalize() InputLimits {
-	if l.MaxDepth <= 0 {
+	if l.MaxDepth == 0 {
 		l.MaxDepth = DefaultMaxInputDepth
 	}
-	if l.MaxBytes <= 0 {
+	if l.MaxBytes == 0 {
 		l.MaxBytes = DefaultMaxInputBytes
 	}
 	return l
@@ -157,6 +163,9 @@ func (s *goPrepState) fail(cause error, path, msg string) error {
 }
 
 func (s *goPrepState) addBytes(n int, path string) error {
+	if s.limits.MaxBytes < 0 {
+		return nil
+	}
 	if n < 0 || s.usedBytes > s.limits.MaxBytes-n {
 		return s.fail(
 			ErrInputSizeExceeded,
@@ -169,6 +178,9 @@ func (s *goPrepState) addBytes(n int, path string) error {
 }
 
 func (s *goPrepState) checkDepth(depth int, path string) error {
+	if s.limits.MaxDepth < 0 {
+		return nil
+	}
 	if depth > s.limits.MaxDepth {
 		return s.fail(
 			ErrInputDepthExceeded,
@@ -755,6 +767,9 @@ func (s *jsExtractState) fail(cause error, path, msg string) error {
 }
 
 func (s *jsExtractState) addBytes(n int, path string) error {
+	if s.limits.MaxBytes < 0 {
+		return nil
+	}
 	if n < 0 || s.usedBytes > s.limits.MaxBytes-n {
 		return s.fail(
 			ErrInputSizeExceeded,
@@ -767,6 +782,9 @@ func (s *jsExtractState) addBytes(n int, path string) error {
 }
 
 func (s *jsExtractState) checkDepth(depth int, path string) error {
+	if s.limits.MaxDepth < 0 {
+		return nil
+	}
 	if depth > s.limits.MaxDepth {
 		return s.fail(
 			ErrInputDepthExceeded,
@@ -927,7 +945,7 @@ func (s *jsExtractState) extractObject(obj *goja.Object, depth int, path string)
 			return nil, s.fail(ErrUnsupportedType, path, fmt.Sprintf("failed reading array length: %v", err))
 		}
 		rawLen := lenVal.ToInteger()
-		if rawLen < 0 || rawLen > int64(s.limits.MaxBytes) {
+		if rawLen < 0 || (s.limits.MaxBytes > 0 && rawLen > int64(s.limits.MaxBytes)) {
 			return nil, s.fail(
 				ErrInputSizeExceeded,
 				path,

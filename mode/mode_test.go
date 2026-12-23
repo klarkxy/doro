@@ -6,7 +6,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/klarkxy/doro/mode"
 )
@@ -25,8 +24,7 @@ func TestMode_TwoTurnAndBoundary(t *testing.T) {
 	}
 
 	sess, err := mode.New(mode.Options{
-		DefaultTimeout: 5 * time.Second,
-		Modules:        reg,
+		Modules: reg,
 	})
 	if err != nil {
 		t.Fatalf("mode.New: %v", err)
@@ -83,7 +81,7 @@ func TestMode_TwoTurnAndBoundary(t *testing.T) {
 }
 
 func TestMode_ErrorLineMappingAndSingleEvalSurface(t *testing.T) {
-	sess, err := mode.New(mode.Options{DefaultTimeout: 5 * time.Second})
+	sess, err := mode.New(mode.Options{})
 	if err != nil {
 		t.Fatalf("mode.New: %v", err)
 	}
@@ -142,9 +140,8 @@ func TestMode_ControlledCommonJSAndIsolation(t *testing.T) {
 	}
 
 	s1, err := mode.New(mode.Options{
-		DefaultTimeout: 5 * time.Second,
-		Modules:        reg,
-		ModuleLimits:   mode.ModuleLimits{MaxDepth: 8, MaxModules: 16},
+		Modules:      reg,
+		ModuleLimits: mode.ModuleLimits{MaxDepth: 8, MaxModules: 16},
 	})
 	if err != nil {
 		t.Fatalf("mode.New s1: %v", err)
@@ -152,8 +149,7 @@ func TestMode_ControlledCommonJSAndIsolation(t *testing.T) {
 	defer s1.Close()
 
 	s2, err := mode.New(mode.Options{
-		DefaultTimeout: 5 * time.Second,
-		Modules:        reg,
+		Modules: reg,
 	})
 	if err != nil {
 		t.Fatalf("mode.New s2: %v", err)

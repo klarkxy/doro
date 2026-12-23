@@ -1,0 +1,324 @@
+name: Release
+
+# Dual-module independent tagging:
+# - CLI releases are tagged `vX.Y.Z` (triggers this workflow and publishes static Go binaries).
+# - Runtime library releases are tagged `mode/vX.Y.Z` (Go module tag only; does not match `v*`).
+# - No npm distribution is used; `doro` ships as pure-Go (`CGO_ENABLED=0`) single binaries.
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional version string for dry-run build (e.g. v0.1.0-dryrun)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Verify dependency graph guardrails (mode and root modules)
+        run: |
+          set -euo pipefail
+
+          # 1. Runtime module (mode/) go.mod guardrails:
+          #    - sole direct dependency must be github.com/dop251/goja
+          #    - all requires (direct + indirect) must stay within the audited goja runtime allowlist
+          mode_direct_deps="$(cd mode && go mod edit -json | jq -r '.Require[]? | select((.Indirect // false) | not) | .Path' | sort)"
+          if [ "$mode_direct_deps" != "github.com/dop251/goja" ]; then
+            echo "ERROR: mode/go.mod must only directly require github.com/dop251/goja, got:"
+            echo "$mode_direct_deps"
+            exit 1
+          fi
+
+          allowed_mode_reqs="$(printf '%s\n' \
+            'github.com/dlclark/regexp2/v2' \
+            'github.com/dop251/goja' \
+            'github.com/go-sourcemap/sourcemap' \
+            'github.com/google/pprof' \
+            'golang.org/x/text' | sort)"
+          mode_gomod_reqs="$(cd mode && go mod edit -json | jq -r '.Require[]?.Path' | sort)"
+          unexpected_mode_reqs="$(comm -23 <(printf '%s\n' "$mode_gomod_reqs") <(printf '%s\n' "$allowed_mode_reqs"))"
+          if [ -n "$unexpected_mode_reqs" ]; then
+            echo "ERROR: unexpected dependency in mode/go.mod (model SDK, MCP, ACP, TUI, or unaudited deps are forbidden):"
+            echo "$unexpected_mode_reqs"
+            exit 1
+          fi
+
+          # Root go.mod must never require goja_nodejs.
+          root_gomod_reqs="$(go mod edit -json | jq -r '.Require[]?.Path')"
+          if grep -Eq '^github\.com/dop251/goja_nodejs(/|$)' <<< "$root_gomod_reqs"; then
+            echo "ERROR: forbidden dependency github.com/dop251/goja_nodejs detected in root go.mod:"
+            grep -E '^github\.com/dop251/goja_nodejs(/|$)' <<< "$root_gomod_reqs"
+            exit 1
+          fi
+
+          forbidden_pattern='^(github\.com/dop251/goja_nodejs|github\.com/modelcontextprotocol|github\.com/openai|github\.com/anthropics|github\.com/sashabaranov/go-openai|google\.golang\.org/genai|github\.com/charmbracelet|github\.com/rivo/tview|github\.com/gdamore/tcell|github\.com/jroimartin/gocui)(/|$)|agent-client-protocol|agentclientprotocol|(^|/)(acp|acp-go|go-acp)(/|$)'
+
+          # 2. Package-graph & boundary import guardrails across all release OS targets, default/debug tags, and tests.
+          for goos in linux darwin windows; do
+            for tags in "" "debug"; do
+              tag_args=()
+              if [ -n "$tags" ]; then
+                tag_args=(-tags "$tags")
+              fi
+
+              mode_deps="$(cd mode && CGO_ENABLED=0 GOOS="$goos" GOARCH=amd64 go list "${tag_args[@]}" -test -deps ./...)"
+              if grep -Eiq "$forbidden_pattern" <<< "$mode_deps"; then
+                echo "ERROR: forbidden dependency detected in mode/ package graph (GOOS=${goos}, tags=${tags:-none}):"
+                grep -Ei "$forbidden_pattern" <<< "$mode_deps"
+                exit 1
+              fi
+
+              mode_boundary_imports="$(cd mode && CGO_ENABLED=0 GOOS="$goos" GOARCH=amd64 go list "${tag_args[@]}" -f '{{range .Imports}}{{.}}{{"\n"}}{{end}}{{range .TestImports}}{{.}}{{"\n"}}{{end}}{{range .XTestImports}}{{.}}{{"\n"}}{{end}}' . ./internal/session ./internal/modules)"
+              if grep -Eq '^github\.com/dop251/goja(/|$)' <<< "$mode_boundary_imports"; then
+                echo "ERROR: goja must not be imported directly by mode, mode/internal/session, or mode/internal/modules (GOOS=${goos}, tags=${tags:-none}):"
+                grep -E '^github\.com/dop251/goja(/|$)' <<< "$mode_boundary_imports"
+                exit 1
+              fi
+
+              root_deps="$(CGO_ENABLED=0 GOOS="$goos" GOARCH=amd64 go list "${tag_args[@]}" -test -deps ./...)"
+              if grep -Eq '^github\.com/dop251/goja_nodejs(/|$)' <<< "$root_deps"; then
+                echo "ERROR: forbidden dependency github.com/dop251/goja_nodejs detected in root module (GOOS=${goos}, tags=${tags:-none}):"
+                grep -E '^github\.com/dop251/goja_nodejs(/|$)' <<< "$root_deps"
+                exit 1
+              fi
+
+              root_direct_imports="$(CGO_ENABLED=0 GOOS="$goos" GOARCH=amd64 go list "${tag_args[@]}" -f '{{range .Imports}}{{.}}{{"\n"}}{{end}}{{range .TestImports}}{{.}}{{"\n"}}{{end}}{{range .XTestImports}}{{.}}{{"\n"}}{{end}}' ./...)"
+              if grep -Eq '^github\.com/dop251/goja(/|$)' <<< "$root_direct_imports"; then
+                echo "ERROR: root CLI packages must not import goja directly (GOOS=${goos}, tags=${tags:-none}):"
+                grep -E '^github\.com/dop251/goja(/|$)' <<< "$root_direct_imports"
+                exit 1
+              fi
+            done
+          done
+
+      - name: Vet (root and mode modules)
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go vet -tags debug ./...
+          (cd mode && go vet ./...)
+
+      - name: Test with race detector (root and mode modules)
+        run: |
+          set -euo pipefail
+          go test -race -count=1 ./...
+          go test -tags debug -race -count=1 ./...
+          (cd mode && go test -race -count=1 ./...)
+
+  build:
+    name: build
+    needs: verify
+    runs-on: ubuntu-latest
+    outputs:
+      full_commit: ${{ steps.meta.outputs.full_commit }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Resolve build metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_FULL: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          full_commit="$(git rev-parse HEAD)"
+          commit="$(git rev-parse --short HEAD)"
+          build_date="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            if [[ "$REF_FULL" != refs/tags/v* || "$REF_NAME" == mode/* ]]; then
+              echo "ERROR: unexpected tag ref for CLI release: $REF_FULL"
+              exit 1
+            fi
+            version="$REF_NAME"
+          else
+            if [ -n "$INPUT_VERSION" ]; then
+              version="$INPUT_VERSION"
+            else
+              version="v0.0.0-dryrun.${commit}"
+            fi
+          fi
+
+          if ! [[ "$version" =~ ^[A-Za-z0-9._+-]{1,128}$ ]]; then
+            echo "ERROR: invalid version string (must match ^[A-Za-z0-9._+-]{1,128}$): $version"
+            exit 1
+          fi
+
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "commit=${commit}" >> "$GITHUB_OUTPUT"
+          echo "full_commit=${full_commit}" >> "$GITHUB_OUTPUT"
+          echo "build_date=${build_date}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release metadata: version=${version} commit=${commit} (${full_commit}) build_date=${build_date}"
+
+      - name: Cross-compile static single-file binaries (CGO_ENABLED=0)
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+          BUILD_DATE: ${{ steps.meta.outputs.build_date }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.buildDate=${BUILD_DATE}"
+
+          targets=(
+            "windows amd64 doro-windows-amd64.exe"
+            "windows arm64 doro-windows-arm64.exe"
+            "darwin arm64 doro-darwin-arm64"
+            "darwin amd64 doro-darwin-amd64"
+            "linux amd64 doro-linux-amd64"
+            "linux arm64 doro-linux-arm64"
+          )
+
+          for target in "${targets[@]}"; do
+            read -r goos goarch artifact <<< "$target"
+            echo "Building ${goos}/${goarch} -> dist/${artifact}"
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+              go build -trimpath -ldflags "$ldflags" -o "dist/${artifact}" .
+          done
+
+          ls -lh dist/
+
+      - name: Verify linux/amd64 static binary, version metadata, and smoke test
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+          BUILD_DATE: ${{ steps.meta.outputs.build_date }}
+        run: |
+          set -euo pipefail
+          file_info="$(file dist/doro-linux-amd64)"
+          echo "$file_info"
+          if ! grep -q "statically linked" <<< "$file_info"; then
+            echo "ERROR: expected statically linked linux/amd64 binary, got: $file_info"
+            exit 1
+          fi
+
+          ver_out="$(./dist/doro-linux-amd64 version)"
+          echo "version output: $ver_out"
+          for expected in "doro ${VERSION} (" "commit ${COMMIT}," "built ${BUILD_DATE}," "linux/amd64)"; do
+            if ! grep -Fq "$expected" <<< "$ver_out"; then
+              echo "ERROR: version output missing '${expected}': ${ver_out}"
+              exit 1
+            fi
+          done
+          if grep -Fq ", debug)" <<< "$ver_out"; then
+            echo "ERROR: release binary must not contain debug tag: ${ver_out}"
+            exit 1
+          fi
+
+          ./dist/doro-linux-amd64 smoke
+
+      - name: Generate and verify SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            LC_ALL=C sha256sum \
+              doro-darwin-amd64 \
+              doro-darwin-arm64 \
+              doro-linux-amd64 \
+              doro-linux-arm64 \
+              doro-windows-amd64.exe \
+              doro-windows-arm64.exe \
+              > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: doro-release-artifacts-${{ github.run_attempt }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: publish
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: doro-release-artifacts-${{ github.run_attempt }}
+          path: dist
+
+      - name: Re-verify SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          FULL_COMMIT: ${{ needs.build.outputs.full_commit }}
+        run: |
+          set -euo pipefail
+          if [[ "$RELEASE_TAG" != v* || "$RELEASE_TAG" == mode/* ]]; then
+            echo "ERROR: refusing to publish non-CLI tag: $RELEASE_TAG"
+            exit 1
+          fi
+
+          # Guard against moved/re-pointed tags before mutating any GitHub Release.
+          ref_json="$(gh api "repos/${GH_REPO}/git/ref/tags/${RELEASE_TAG}")"
+          obj_type="$(jq -r '.object.type' <<< "$ref_json")"
+          obj_sha="$(jq -r '.object.sha' <<< "$ref_json")"
+          while [ "$obj_type" = "tag" ]; do
+            tag_json="$(gh api "repos/${GH_REPO}/git/tags/${obj_sha}")"
+            obj_type="$(jq -r '.object.type' <<< "$tag_json")"
+            obj_sha="$(jq -r '.object.sha' <<< "$tag_json")"
+          done
+          if [ "$obj_sha" != "$FULL_COMMIT" ]; then
+            echo "ERROR: remote tag ${RELEASE_TAG} points to ${obj_sha}, expected built commit ${FULL_COMMIT}; refusing to publish stale artifacts"
+            exit 1
+          fi
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            # Existing release: refresh binary/checksum assets while preserving manually edited release notes/draft state.
+            gh release upload "$RELEASE_TAG" dist/* --clobber
+          else
+            extra_flags=()
+            base_tag="${RELEASE_TAG%%+*}"
+            if [[ "$base_tag" == *-* ]]; then
+              extra_flags+=(--prerelease)
+            fi
+            gh release create "$RELEASE_TAG" dist/* \
+              --verify-tag \
+              --title "doro ${RELEASE_TAG}" \
+              --generate-notes \
+              "${extra_flags[@]}"
+          fi

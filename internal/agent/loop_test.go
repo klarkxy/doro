@@ -247,7 +247,7 @@ func TestCtrlCDuringModelStreamPreservesWindow(t *testing.T) {
 	}
 }
 
-func TestCtrlCDuringJSExecutionDestroysWindow(t *testing.T) {
+func TestCtrlCDuringJSExecutionSoftInterruptsAndPreservesWindow(t *testing.T) {
 	sess, err := mode.New(mode.Options{})
 	if err != nil {
 		t.Fatal(err)
@@ -267,7 +267,7 @@ func TestCtrlCDuringJSExecutionDestroysWindow(t *testing.T) {
 			ToolCalls: []llm.ToolCall{{
 				ID:        "call_spin",
 				Name:      DefaultToolName,
-				Arguments: json.RawMessage(`{"code":"while (true) {}"}`),
+				Arguments: json.RawMessage(`{"code":"let touched = 1; while (true) {}"}`),
 			}},
 			StopReason: llm.StopReasonToolUse,
 		}, nil
@@ -301,14 +301,20 @@ func TestCtrlCDuringJSExecutionDestroysWindow(t *testing.T) {
 	if res.StopReason != StopCanceled {
 		t.Fatalf("StopReason = %q, want %q", res.StopReason, StopCanceled)
 	}
-	if !res.SessionClosed || !sess.Closed() {
-		t.Fatalf("expected window to be destroyed on JS execution cancel (res.SessionClosed=%v, sess.Closed=%v)", res.SessionClosed, sess.Closed())
+	if res.SessionClosed || sess.Closed() {
+		t.Fatalf("expected window to survive soft interrupt on JS execution cancel (res.SessionClosed=%v, sess.Closed=%v)", res.SessionClosed, sess.Closed())
 	}
-	if toolResultEv == nil || !toolResultEv.SessionClosed || toolResultEv.Notice == "" {
-		t.Fatalf("expected tool_call_result with SessionClosed and lost-variables notice, got %+v", toolResultEv)
+	if toolResultEv == nil || toolResultEv.SessionClosed || !toolResultEv.StatePartial || toolResultEv.Notice == "" {
+		t.Fatalf("expected tool_call_result with SessionClosed=false, StatePartial=true, and notice, got %+v", toolResultEv)
 	}
 	if err := ValidateMessagePairs(res.History); err != nil {
 		t.Fatalf("history pair violation after cancel: %v", err)
+	}
+
+	// Verify previously bound variable survived soft interrupt!
+	check, err := sess.Submit(context.Background(), mode.Request{Code: "beforeLoop"})
+	if err != nil || !check.HasResult || check.Value != int64(999) {
+		t.Fatalf("expected beforeLoop === 999 to survive soft interrupt, got res=%+v err=%v", check, err)
 	}
 }
 

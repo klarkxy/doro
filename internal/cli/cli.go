@@ -11,7 +11,6 @@ import (
 	"io"
 	"os"
 	"os/signal"
-	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -22,11 +21,6 @@ import (
 	"github.com/klarkxy/doro/internal/mcpserver"
 	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
-)
-
-const (
-	// DefaultVersion is reported by `doro version` when App.Version is unset.
-	DefaultVersion = "v0.1.0-dev"
 )
 
 // AgentInvocation carries validated context into the Agent loop handler (#50/#51).
@@ -68,11 +62,13 @@ type REPLInvocation struct {
 
 // App is the configurable doro CLI application.
 type App struct {
-	Version string
-	Presets *preset.Registry
-	Stdin   io.Reader
-	Stdout  io.Writer
-	Stderr  io.Writer
+	Version   string
+	Commit    string
+	BuildDate string
+	Presets   *preset.Registry
+	Stdin     io.Reader
+	Stdout    io.Writer
+	Stderr    io.Writer
 
 	// WorkDir optionally overrides os.Getwd() for preset ApplyOptions.
 	WorkDir string
@@ -211,11 +207,7 @@ func (a *App) Run(args []string) int {
 
 	switch args[0] {
 	case "version", "-v", "--version":
-		if debuglog.BuildTag != "" {
-			fmt.Fprintf(a.stdout(), "doro %s (%s, %s/%s, %s)\n", a.version(), runtime.Version(), runtime.GOOS, runtime.GOARCH, debuglog.BuildTag)
-		} else {
-			fmt.Fprintf(a.stdout(), "doro %s (%s, %s/%s)\n", a.version(), runtime.Version(), runtime.GOOS, runtime.GOARCH)
-		}
+		fmt.Fprintln(a.stdout(), a.versionString())
 		return 0
 
 	case "help", "-h", "--help":

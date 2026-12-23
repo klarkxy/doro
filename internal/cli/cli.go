@@ -241,6 +241,9 @@ func (a *App) Run(args []string) int {
 	case "mcp":
 		return a.runMCP(args[1:])
 
+	case "acp":
+		return a.runACP(args[1:])
+
 	case "run":
 		return a.runScript(args[1:])
 
@@ -266,6 +269,7 @@ func (a *App) printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  doro run [flags] <file>                 Execute a JavaScript file in an ephemeral window (no model)")
 	fmt.Fprintln(w, "  doro repl [flags]                       Interactive persistent JS session (no model)")
 	fmt.Fprintln(w, "  doro mcp [flags]                        Start the MCP stdio server exposing run_code (no model)")
+	fmt.Fprintln(w, "  doro acp [flags]                        Start the ACP stdio server for editors/hosts (requires model config)")
 	fmt.Fprintln(w, "  doro smoke                              Run the offline two-turn README example")
 	fmt.Fprintln(w, "  doro version                            Print version and build metadata")
 	fmt.Fprintln(w, "")
@@ -334,7 +338,7 @@ func (a *App) runAgent(args []string) int {
 	if fs.NArg() > 0 {
 		first := fs.Arg(0)
 		switch first {
-		case "mcp", "run", "repl", "smoke", "version":
+		case "mcp", "acp", "run", "repl", "smoke", "version":
 			fmt.Fprintf(a.stderr(), "doro: place subcommand %q before flags (e.g. doro %s [flags])\n", first, first)
 		default:
 			fmt.Fprintf(a.stderr(), "doro: unexpected positional arguments: %v\n", fs.Args())

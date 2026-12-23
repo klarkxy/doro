@@ -3,6 +3,7 @@ module github.com/klarkxy/doro
 go 1.26.0
 
 require (
+	github.com/coder/acp-go-sdk v0.20.0
 	github.com/klarkxy/doro/mode v0.0.0
 	github.com/mattn/go-isatty v0.0.22
 	github.com/mattn/go-runewidth v0.0.23

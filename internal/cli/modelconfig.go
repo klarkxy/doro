@@ -227,6 +227,7 @@ func ResolveWorkspaceConfig(opts WorkspaceConfigOptions) (WorkspaceConfig, error
 		wsCheckDir = fallbackWD
 	}
 
+	homeDir := homeDirForEnv(getenv, customEnv)
 	var wsCfg WorkspaceConfig
 
 	// Pass 1: always load user-level config files (<UserConfigDir>/doro/config.json,
@@ -234,7 +235,7 @@ func ResolveWorkspaceConfig(opts WorkspaceConfigOptions) (WorkspaceConfig, error
 	// never silently drops user-level workdirs, confine_workdir, or guardrails.
 	for _, cand := range userConfigCandidates(defaultPath, getenv, customEnv) {
 		if _, err := os.Stat(cand); err == nil {
-			loaded, loadErr := loadConfigFile(cand, false, defaultPath)
+			loaded, loadErr := loadConfigFile(cand, false, false, defaultPath, homeDir)
 			if loadErr != nil {
 				return WorkspaceConfig{}, loadErr
 			}
@@ -243,7 +244,7 @@ func ResolveWorkspaceConfig(opts WorkspaceConfigOptions) (WorkspaceConfig, error
 	}
 
 	if explicitPath != "" {
-		loaded, err := loadConfigFile(explicitPath, isWorkspaceConfigPath(explicitPath, wsCheckDir), defaultPath)
+		loaded, err := loadConfigFile(explicitPath, isWorkspaceConfigPath(explicitPath, wsCheckDir), false, defaultPath, homeDir)
 		if err != nil {
 			return WorkspaceConfig{}, err
 		}
@@ -266,7 +267,7 @@ func ResolveWorkspaceConfig(opts WorkspaceConfigOptions) (WorkspaceConfig, error
 	if primaryWD != "" {
 		wsFile := filepath.Join(primaryWD, ".doro.json")
 		if _, err := os.Stat(wsFile); err == nil {
-			loaded, loadErr := loadConfigFile(wsFile, true, defaultPath)
+			loaded, loadErr := loadConfigFile(wsFile, true, false, defaultPath, homeDir)
 			if loadErr != nil {
 				return WorkspaceConfig{}, loadErr
 			}
@@ -319,10 +320,11 @@ func ResolveModelConfigWithOptions(opts ModelConfigOptions) (ModelConfig, error)
 		wsCheckDir = fallbackWD
 	}
 
+	homeDir := homeDirForEnv(getenv, customEnv)
 	var cfg ModelConfig
 
 	if explicitPath != "" {
-		loaded, err := loadConfigFile(explicitPath, isWorkspaceConfigPath(explicitPath, wsCheckDir), defaultPath)
+		loaded, err := loadConfigFile(explicitPath, isWorkspaceConfigPath(explicitPath, wsCheckDir), true, defaultPath, homeDir)
 		if err != nil {
 			return ModelConfig{}, err
 		}
@@ -339,7 +341,7 @@ func ResolveModelConfigWithOptions(opts ModelConfigOptions) (ModelConfig, error)
 		if primaryWD != "" {
 			wsFile := filepath.Join(primaryWD, ".doro.json")
 			if _, statErr := os.Stat(wsFile); statErr == nil {
-				if _, loadErr := loadConfigFile(wsFile, true, defaultPath); loadErr != nil {
+				if _, loadErr := loadConfigFile(wsFile, true, true, defaultPath, homeDir); loadErr != nil {
 					return ModelConfig{}, loadErr
 				}
 			}
@@ -349,7 +351,7 @@ func ResolveModelConfigWithOptions(opts ModelConfigOptions) (ModelConfig, error)
 		var wsCfg WorkspaceConfig
 		for _, cand := range userConfigCandidates(defaultPath, getenv, customEnv) {
 			if _, err := os.Stat(cand); err == nil {
-				loaded, loadErr := loadConfigFile(cand, false, defaultPath)
+				loaded, loadErr := loadConfigFile(cand, false, true, defaultPath, homeDir)
 				if loadErr != nil {
 					return ModelConfig{}, loadErr
 				}
@@ -369,7 +371,7 @@ func ResolveModelConfigWithOptions(opts ModelConfigOptions) (ModelConfig, error)
 		if primaryWD != "" {
 			wsFile := filepath.Join(primaryWD, ".doro.json")
 			if _, err := os.Stat(wsFile); err == nil {
-				loaded, loadErr := loadConfigFile(wsFile, true, defaultPath)
+				loaded, loadErr := loadConfigFile(wsFile, true, true, defaultPath, homeDir)
 				if loadErr != nil {
 					return ModelConfig{}, loadErr
 				}
@@ -513,7 +515,7 @@ func appendUniqueStrings(dst []string, items ...string) []string {
 	return dst
 }
 
-func loadConfigFile(path string, isWorkspace bool, userDefaultPath string) (loadedConfigFile, error) {
+func loadConfigFile(path string, isWorkspace, validateModelFields bool, userDefaultPath, homeDir string) (loadedConfigFile, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return loadedConfigFile{}, fmt.Errorf("read model config %q: %w", path, err)
@@ -545,12 +547,14 @@ func loadConfigFile(path string, isWorkspace bool, userDefaultPath string) (load
 	}
 
 	var timeout time.Duration
-	if t := strings.TrimSpace(raw.Timeout); t != "" {
-		d, err := parseModelTimeout(t)
-		if err != nil {
-			return loadedConfigFile{}, fmt.Errorf("parse model config %q: invalid timeout %q", path, t)
+	if validateModelFields {
+		if t := strings.TrimSpace(raw.Timeout); t != "" {
+			d, err := parseModelTimeout(t)
+			if err != nil {
+				return loadedConfigFile{}, fmt.Errorf("parse model config %q: invalid timeout %q", path, t)
+			}
+			timeout = d
 		}
-		timeout = d
 	}
 	proto := strings.ToLower(strings.TrimSpace(raw.Protocol))
 	prov := strings.ToLower(strings.TrimSpace(raw.Provider))
@@ -571,6 +575,13 @@ func loadConfigFile(path string, isWorkspace bool, userDefaultPath string) (load
 		trimmed := strings.TrimSpace(wd)
 		if trimmed == "" {
 			continue
+		}
+		if homeDir != "" {
+			if trimmed == "~" {
+				trimmed = homeDir
+			} else if strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`) {
+				trimmed = filepath.Join(homeDir, filepath.FromSlash(strings.ReplaceAll(trimmed[2:], `\`, `/`)))
+			}
 		}
 		if !filepath.IsAbs(trimmed) {
 			trimmed = filepath.Clean(filepath.Join(cfgDir, trimmed))

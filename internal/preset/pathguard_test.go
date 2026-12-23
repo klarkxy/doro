@@ -660,7 +660,7 @@ func TestWindowsDriveRelativeNTFSStreamTrailingDotAndGlobDP(t *testing.T) {
 		t.Fatalf("CheckOperation(C:.git\\config) = %v, want builtin:git-internals", err)
 	}
 
-	// 2. Windows NTFS ADS and trailing dots caught.
+	// 2. Windows NTFS ADS, trailing dots on sensitive files, workspace root, home dir, and OS system dirs caught.
 	if _, _, err := g.ResolvePath(`C:\proj\.env::$DATA`, false); !errors.Is(err, ErrPathGuardDenied) {
 		t.Fatalf("ResolvePath(NTFS ADS) = %v, want ErrPathGuardDenied", err)
 	}
@@ -673,10 +673,33 @@ func TestWindowsDriveRelativeNTFSStreamTrailingDotAndGlobDP(t *testing.T) {
 		{PathOpWrite, `C:\proj\.env.`, "builtin:dotenv"},
 		{PathOpWrite, `C:\proj\server.key.`, "builtin:private-key"},
 		{PathOpWrite, `C:\proj\.git.\config`, "builtin:git-internals"},
+		{PathOpWrite, `C:\Windows.\NewDir\x`, "builtin:system-dir"},
+		{PathOpRemove, `C:\Program Files .\App`, "builtin:system-dir"},
 	} {
 		if err := g.CheckOperation(tc.op, tc.path, tc.path, tc.path); !errors.Is(err, ErrPathGuardDenied) || !strings.Contains(err.Error(), tc.wantRule) {
 			t.Errorf("CheckOperation(%s, %q) = %v, want %s", tc.op, tc.path, err, tc.wantRule)
 		}
+	}
+
+	// Trailing dot on workspace root or home dir MUST still be rejected by checkNotProtectedAncestor / ResolveLeafPath.
+	if runtime.GOOS == "windows" {
+		if _, _, err := g.ResolveLeafPath(wsDir + "."); !errors.Is(err, ErrPathGuardDenied) || !strings.Contains(err.Error(), "builtin:workspace-root") {
+			t.Fatalf("ResolveLeafPath(wsDir.) = %v, want builtin:workspace-root", err)
+		}
+	}
+	winGuard, err := NewPathGuard([]string{wsDir}, false, PathGuardConfig{
+		HomeDir:        `C:\Users\alice`,
+		ProtectedPaths: []string{"/opt/*/secrets/"},
+	})
+	if err != nil {
+		t.Fatalf("NewPathGuard winGuard: %v", err)
+	}
+	if err := winGuard.checkNotProtectedAncestor(`C:\Users\alice.`, `C:\Users\alice.`); !errors.Is(err, ErrPathGuardDenied) || !strings.Contains(err.Error(), "builtin:home-dir") {
+		t.Fatalf("checkNotProtectedAncestor(C:\\Users\\alice.) = %v, want builtin:home-dir", err)
+	}
+	// Wildcard absolute directory pattern must match descendants.
+	if err := winGuard.CheckOperation(PathOpRead, "/opt/prod/secrets/db.yaml", "/opt/prod/secrets/db.yaml", "/opt/prod/secrets/db.yaml"); !errors.Is(err, ErrPathGuardDenied) {
+		t.Fatalf("wildcard absolute dir pattern did not match: %v", err)
 	}
 
 	// 3. Repeated "**" glob pattern must complete in polynomial time (< 100ms), never hanging.
@@ -732,7 +755,8 @@ func TestConfinedSentinelHostRedactionAndContextCWD(t *testing.T) {
 		t.Fatalf("confined CheckOperation error = %v (must wrap ErrPathGuardDenied and not leak %q)", checkErr, parent)
 	}
 
-	// 3. Per-call WithCWD isolates relative resolution and returns cwd-relative displayPath.
+	// 3. Per-call WithCWD isolates relative resolution and returns cwd-relative displayPath,
+	// and workspace[N]/... aliases round-trip cleanly in confined mode.
 	absFromA, dispFromA, err := g.ResolvePathCtx(WithCWD(context.Background(), wsA), "same.txt", false)
 	if err != nil {
 		t.Fatalf("ResolvePathCtx(wsA): %v", err)
@@ -746,6 +770,10 @@ func TestConfinedSentinelHostRedactionAndContextCWD(t *testing.T) {
 	}
 	if dispFromA != "same.txt" || dispFromB != "same.txt" {
 		t.Fatalf("WithCWD displayPaths = (%q, %q), want (\"same.txt\", \"same.txt\")", dispFromA, dispFromB)
+	}
+	absAliasB, _, err := g.ResolvePath("workspace[1]/same.txt", false)
+	if err != nil || absAliasB != absFromB {
+		t.Fatalf("workspace[1]/same.txt resolved to (%q, %v), want %q", absAliasB, err, absFromB)
 	}
 
 	// 4. Cleaning ".." in rawPath avoids false positive on ".git/../same.txt".

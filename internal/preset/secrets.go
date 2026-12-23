@@ -59,14 +59,16 @@ type SecretScrubber struct {
 	sorted []string // unique secret values (>= MinRedactSecretLen) sorted by descending length
 }
 
-// NewSecretScrubber creates a SecretScrubber pre-seeded with explicitly
-// configured extraValues (e.g. active model API key from config).
+// NewSecretScrubber creates a SecretScrubber pre-seeded with extraValues.
+// Values shorter than MinRedactSecretLen are ignored for substring redaction
+// and value-based env stripping to avoid corrupting ordinary output or unrelated
+// environment variables (reserved env var names are still always stripped).
 func NewSecretScrubber(extraValues ...string) *SecretScrubber {
 	s := &SecretScrubber{
 		values: make(map[string]struct{}),
 	}
 	for _, v := range extraValues {
-		s.addExplicitValueLocked(v)
+		s.addValueLocked(v)
 	}
 	s.rebuildSortedLocked()
 	return s
@@ -80,14 +82,14 @@ func NewSecretScrubberFromEnv(environ []string, extraValues ...string) *SecretSc
 	return s
 }
 
-// AddValue registers an explicit literal secret value for redaction and
-// value-based env stripping. Empty or whitespace-only values are ignored.
+// AddValue registers a literal secret value for redaction and value-based env
+// stripping when its trimmed length is at least MinRedactSecretLen bytes.
 func (s *SecretScrubber) AddValue(val string) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
-	if s.addExplicitValueLocked(val) {
+	if s.addValueLocked(val) {
 		s.rebuildSortedLocked()
 	}
 	s.mu.Unlock()
@@ -107,7 +109,7 @@ func (s *SecretScrubber) AddFromEnv(environ []string) {
 		if !ok || !IsSecretEnvVar(k) {
 			continue
 		}
-		if s.addEnvValueLocked(v) {
+		if s.addValueLocked(v) {
 			changed = true
 		}
 	}
@@ -117,9 +119,26 @@ func (s *SecretScrubber) AddFromEnv(environ []string) {
 	s.mu.Unlock()
 }
 
-func (s *SecretScrubber) addExplicitValueLocked(raw string) bool {
+// MaxSecretLen returns the byte length of the longest registered secret value
+// (0 when no secrets are registered). Callers truncating output can buffer this
+// much extra lookahead and redact before truncating so a secret spanning the
+// cut boundary never leaks a partial prefix.
+func (s *SecretScrubber) MaxSecretLen() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.RLock()
+	n := 0
+	if len(s.sorted) > 0 {
+		n = len(s.sorted[0])
+	}
+	s.mu.RUnlock()
+	return n
+}
+
+func (s *SecretScrubber) addValueLocked(raw string) bool {
 	v := strings.TrimSpace(raw)
-	if v == "" {
+	if len(v) < MinRedactSecretLen {
 		return false
 	}
 	if s.values == nil {
@@ -130,14 +149,6 @@ func (s *SecretScrubber) addExplicitValueLocked(raw string) bool {
 	}
 	s.values[v] = struct{}{}
 	return true
-}
-
-func (s *SecretScrubber) addEnvValueLocked(raw string) bool {
-	v := strings.TrimSpace(raw)
-	if len(v) < MinRedactSecretLen {
-		return false
-	}
-	return s.addExplicitValueLocked(v)
 }
 
 func (s *SecretScrubber) rebuildSortedLocked() {

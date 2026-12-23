@@ -87,15 +87,54 @@ func TestShortPlaceholderSecretPreservesNestingAndOrdinaryOutput(t *testing.T) {
 		t.Fatalf("short env placeholder key corrupted ordinary output: %q", got)
 	}
 
-	// Explicitly registered short active API key IS still redacted and stripped (while still protecting DORO_NESTED).
-	explicitShort := NewSecretScrubber("tok123")
-	if got := explicitShort.Redact("auth=tok123"); got != "auth=***" {
-		t.Fatalf("explicit short secret not redacted: %q", got)
+	// Short local gateway tokens (< MinRedactSecretLen) passed explicitly do NOT
+	// corrupt ordinary text ("localhost") or unrelated env vars (NODE_ENV=test, CI=1).
+	explicitShort := NewSecretScrubber("local", "1", "test")
+	if got := explicitShort.Redact("http://localhost:3425 version 1.1 latest"); got != "http://localhost:3425 version 1.1 latest" {
+		t.Fatalf("short explicit token corrupted ordinary output: %q", got)
 	}
-	scrubbedShort := explicitShort.ScrubEnv([]string{"DORO_NESTED=tok123", "ALIAS=tok123", "KEEP=ok"})
+	scrubbedShort := explicitShort.ScrubEnv([]string{"DORO_API_KEY=local", "DORO_NESTED=1", "CI=1", "NODE_ENV=test"})
 	joinedShort := strings.Join(scrubbedShort, "\n")
-	if strings.Contains(joinedShort, "ALIAS=") || !strings.Contains(joinedShort, "DORO_NESTED=tok123") || !strings.Contains(joinedShort, "KEEP=ok") {
-		t.Fatalf("explicit short ScrubEnv unexpected: %q", joinedShort)
+	if strings.Contains(joinedShort, "DORO_API_KEY=") || !strings.Contains(joinedShort, "DORO_NESTED=1") ||
+		!strings.Contains(joinedShort, "CI=1") || !strings.Contains(joinedShort, "NODE_ENV=test") {
+		t.Fatalf("short explicit token ScrubEnv unexpected: %q", joinedShort)
+	}
+}
+
+func TestFsReadAndExecTruncateAfterSecretRedaction(t *testing.T) {
+	wsDir := t.TempDir()
+	const secret = "sk-boundary-secret-token-98765"
+	// Place secret starting at byte 10 so maxBytes=20 cuts directly inside the secret.
+	if err := os.WriteFile(filepath.Join(wsDir, "cut.txt"), []byte("0123456789"+secret+"TAIL"), 0o600); err != nil {
+		t.Fatalf("write cut.txt: %v", err)
+	}
+
+	sess, cleanup := buildCodingSessionWithOpts(t, ApplyOptions{
+		WorkDir:      wsDir,
+		TrustMode:    true,
+		SecretValues: []string{secret},
+	})
+	defer cleanup()
+
+	res, err := sess.Submit(context.Background(), mode.Request{
+		Code: `
+			const fs = require("fs");
+			const r1 = await fs.read("cut.txt", { maxBytes: 20 });
+			const r2 = await fs.read("cut.txt", { startLine: 1, endLine: 1, maxBytes: 20 });
+			({ c1: r1.content, t1: r1.truncated, c2: r2.content })
+		`,
+	})
+	if err != nil {
+		t.Fatalf("boundary fs.read failed: %v (res=%+v)", err, res)
+	}
+	m := res.Value.(map[string]any)
+	for _, k := range []string{"c1", "c2"} {
+		if strings.Contains(m[k].(string), "sk-bound") {
+			t.Fatalf("fs.read %s leaked secret prefix across truncation boundary: %q", k, m[k])
+		}
+	}
+	if m["t1"] != true {
+		t.Fatalf("expected truncated=true when raw file exceeded maxBytes, got %#v", m)
 	}
 }
 

@@ -967,10 +967,16 @@ func TestMultiWorkDirConfineFlagConfigAndMaxStepsZero(t *testing.T) {
 		t.Fatalf("expected confined multi-workdir run to reject outside path")
 	}
 
-	// 3. Config file `workdirs` and `confine_workdir: true` apply automatically when CLI flags are omitted.
+	// 3. Config file `workdirs` (including `~/` expansion) and `confine_workdir: true` apply automatically
+	// when CLI flags are omitted, and an invalid model-only `timeout` does NOT break non-agent `doro run`.
+	tildeRepo := filepath.Join(homeDir, "my-repo")
+	if err := os.MkdirAll(tildeRepo, 0o755); err != nil {
+		t.Fatalf("mkdir tildeRepo: %v", err)
+	}
 	cfgJSON, _ := json.Marshal(map[string]any{
-		"workdirs":        []string{wsA, wsB},
+		"workdirs":        []string{"~/my-repo", wsB},
 		"confine_workdir": true,
+		"timeout":         "not-a-valid-model-timeout",
 	})
 	if err := os.WriteFile(filepath.Join(homeDir, ".doro", "config.json"), cfgJSON, 0o600); err != nil {
 		t.Fatalf("write home config.json: %v", err)
@@ -983,7 +989,7 @@ func TestMultiWorkDirConfineFlagConfigAndMaxStepsZero(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &effCfg); err != nil {
 		t.Fatalf("unmarshal config EffectiveConfig: %v", err)
 	}
-	if !reflect.DeepEqual(effCfg.WorkDirs, []string{wsA, wsB}) || !effCfg.ConfineWorkDir {
+	if !reflect.DeepEqual(effCfg.WorkDirs, []string{tildeRepo, wsB}) || !effCfg.ConfineWorkDir {
 		t.Fatalf("config workdirs/confine not applied: %+v", effCfg)
 	}
 

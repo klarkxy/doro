@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -687,9 +688,37 @@ func TestServer_RuntimeIntrospectionHelpAndRequireHelpers(t *testing.T) {
 	if !strings.Contains(modHelp, "greet") {
 		t.Fatalf("help(\"helper\") missing exported greet: %q", modHelp)
 	}
+	availList, _ := m["avail"].([]any)
+	availStrs := make([]string, 0, len(availList))
+	for _, item := range availList {
+		if s, ok := item.(string); ok {
+			availStrs = append(availStrs, s)
+		}
+	}
+	for _, want := range []string{"helper", "coolpkg", "sideeffect", "session"} {
+		if !slices.Contains(availStrs, want) {
+			t.Fatalf("require.available() = %v, missing %q", availStrs, want)
+		}
+	}
+	beforeList, _ := m["before"].([]any)
+	for _, item := range beforeList {
+		if s, _ := item.(string); strings.Contains(s, "helper") || strings.Contains(s, "sideeffect") {
+			t.Fatalf("require.list() before loading should not contain helper/sideeffect: %+v", beforeList)
+		}
+	}
 	afterList, _ := m["after"].([]any)
-	if len(afterList) != 1 || afterList[0] != "helper" {
-		t.Fatalf("require.list() after loading helper = %+v, want [helper]", afterList)
+	var hasHelper, hasSideEffect bool
+	for _, item := range afterList {
+		s, _ := item.(string)
+		if s == "helper" || s == "/node_modules/helper.js" {
+			hasHelper = true
+		}
+		if strings.Contains(s, "sideeffect") {
+			hasSideEffect = true
+		}
+	}
+	if !hasHelper || hasSideEffect {
+		t.Fatalf("require.list() after loading helper = %+v, want helper loaded without sideeffect", afterList)
 	}
 }
 

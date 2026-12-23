@@ -142,9 +142,22 @@ func hasModuleEntry(realRoot, dir string) bool {
 	return false
 }
 
+type dirSourceLoader struct {
+	realRoot string
+}
+
+func (l *dirSourceLoader) Load(virtualPath string) ([]byte, error) {
+	return loadVirtualFileFromDir(l.realRoot, virtualPath)
+}
+
+func (l *dirSourceLoader) ListPackages() []string {
+	return ScanDirModuleNames(l.realRoot)
+}
+
 // NewDirSourceLoader validates dir and returns a read-only virtual CommonJS
-// SourceLoader confined to dir. Host OS paths are never exposed in virtual IDs
-// or errors, and symlinks escaping dir are strictly rejected.
+// SourceLoader (also implementing mode.PackageLister) confined to dir. Host OS
+// paths are never exposed in virtual IDs or errors, and symlinks escaping dir
+// are strictly rejected.
 func NewDirSourceLoader(dir string) (mode.SourceLoader, error) {
 	dir = strings.TrimSpace(dir)
 	if dir == "" {
@@ -167,9 +180,7 @@ func NewDirSourceLoader(dir string) (mode.SourceLoader, error) {
 		return nil, fmt.Errorf("evaluate modules-dir symlinks: %w", err)
 	}
 
-	return mode.SourceLoaderFunc(func(virtualPath string) ([]byte, error) {
-		return loadVirtualFileFromDir(realRoot, virtualPath)
-	}), nil
+	return &dirSourceLoader{realRoot: realRoot}, nil
 }
 
 // NewDirModuleRegistry mounts a host local directory as a read-only virtual

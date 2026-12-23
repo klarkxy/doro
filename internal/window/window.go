@@ -84,7 +84,6 @@ type Window struct {
 	mu             sync.RWMutex
 	sessionID      string
 	vmGeneration   int
-	turnSeqOffset  int64
 	sess           *mode.Session
 	noModelNoticed bool
 	pendingAction  string // "", "reset", or "close"
@@ -92,6 +91,8 @@ type Window struct {
 	pendingSubID   uint64
 	pendingDone    chan struct{}
 	pendingErr     error
+	exitRequested  bool
+	exitCode       int
 	closed         bool
 
 	internalSubmitDepth atomic.Int32
@@ -175,6 +176,27 @@ func New(cfg Config) (*Window, error) {
 		}
 		w.sessionID = view.SessionID
 		w.vmGeneration = view.VMGeneration
+		// Seed PublicRecord with any prior persisted host history so `session.history()`,
+		// `session.show(n)`, and `session.status().turn_count` stay continuous with host.
+		if priorHist, histErr := cfg.HostSessionControl.History(0); histErr == nil && len(priorHist) > 0 {
+			for _, h := range priorHist {
+				actor := h.Participant
+				if actor == "" {
+					actor = humanActor
+				}
+				w.record.Append(PublicTurn{
+					TurnSeq:      int64(h.Turn),
+					Actor:        actor,
+					Timestamp:    h.Timestamp,
+					Code:         h.Code,
+					IsHuman:      actor == humanActor,
+					Status:       h.Status,
+					HasResult:    h.HasResult,
+					Result:       h.ResultSummary,
+					ErrorMessage: h.ErrorMessage,
+				})
+			}
+		}
 		return w, nil
 	}
 
@@ -208,6 +230,13 @@ func (w *Window) createBootstrappedSession(baseOpts mode.Options) (*mode.Session
 		w.onTurnEvent(ev)
 		if baseOnTurn != nil {
 			baseOnTurn(ev)
+		}
+	}
+	baseOnExit := opts.OnExit
+	opts.OnExit = func(code int) {
+		w.recordExitRequest(code)
+		if baseOnExit != nil {
+			baseOnExit(code)
 		}
 	}
 	opts.Modules = &windowOverlayRegistry{
@@ -295,7 +324,6 @@ func (w *Window) initStandaloneSession(incrementGen bool) error {
 	}
 	if incrementGen {
 		w.vmGeneration++
-		w.turnSeqOffset = w.record.LastSeq()
 	}
 	w.mu.Unlock()
 
@@ -305,14 +333,18 @@ func (w *Window) initStandaloneSession(incrementGen bool) error {
 	return nil
 }
 
-func (w *Window) logicalSeqForVMSeq(vmSeq int64) int64 {
-	if vmSeq <= 0 {
-		return w.record.NextSeq()
-	}
+func (w *Window) recordExitRequest(code int) {
+	w.mu.Lock()
+	w.exitRequested = true
+	w.exitCode = code
+	w.mu.Unlock()
+}
+
+// ExitRequested reports whether JS `exit(code?)` was invoked in this Window.
+func (w *Window) ExitRequested() (bool, int) {
 	w.mu.RLock()
-	offset := w.turnSeqOffset
-	w.mu.RUnlock()
-	return offset + vmSeq
+	defer w.mu.RUnlock()
+	return w.exitRequested, w.exitCode
 }
 
 // Session returns the current underlying *mode.Session.
@@ -438,11 +470,6 @@ func (w *Window) onTurnEvent(ev mode.TurnEvent) {
 		case "reset":
 			if w.cfg.HostSessionControl != nil {
 				_, opErr = w.cfg.HostSessionControl.Reset(context.Background())
-				if opErr == nil {
-					w.mu.Lock()
-					w.turnSeqOffset = w.record.LastSeq()
-					w.mu.Unlock()
-				}
 			} else {
 				opErr = w.initStandaloneSession(true)
 			}
@@ -577,9 +604,6 @@ func (w *Window) ensureLiveSession(ctx context.Context) (*mode.Session, error) {
 		if _, err := w.cfg.HostSessionControl.Reset(ctx); err != nil {
 			return nil, err
 		}
-		w.mu.Lock()
-		w.turnSeqOffset = w.record.LastSeq()
-		w.mu.Unlock()
 		sess = w.currentSession()
 		if sess == nil || sess.Closed() {
 			return nil, mode.ErrClosed
@@ -707,15 +731,20 @@ func (w *Window) executeHumanTurn(
 		})
 	}
 
+	// Reserve the single monotonic logical TurnSeq BEFORE executing so outer
+	// human turns always precede any nested doro/user turns in PublicRecord.
+	seq := w.record.NextSeq()
 	res, runErr := sess.Submit(ctx, mode.Request{
 		Actor: actor,
 		Code:  execCode,
 	})
+	if res.ExitRequested {
+		w.recordExitRequest(res.ExitCode)
+	}
 
 	// mode natively binds `_` and `_<res.TurnSeq>` to the live untruncated JS value
 	// for every completed turn with a result (single or multi-statement, including Preview).
 	valueBound := res.HasResult && !res.IsUndefined && !res.SessionClosed && res.Error == nil && runErr == nil && res.TurnSeq > 0
-	seq := w.logicalSeqForVMSeq(res.TurnSeq)
 
 	var toolErr *agent.ToolError
 	if res.Error != nil {
@@ -799,14 +828,47 @@ func (w *Window) executeHumanTurn(
 		})
 	}
 
-	// Execute any deferred post-turn `session.reset()` or `session.close()`.
+	// Surface and record any background timer logs / unhandled promise rejections.
+	if len(res.BackgroundLogs) > 0 || res.BackgroundLogsTruncated || res.BackgroundLogsDropped > 0 {
+		w.record.Append(PublicTurn{
+			Actor:          actor,
+			FloorDepth:     floorDepth,
+			IsHuman:        true,
+			Status:         mode.StatusCompleted,
+			Logs:           res.BackgroundLogs,
+			LogsTruncated:  res.BackgroundLogsTruncated,
+			LogsDropped:    res.BackgroundLogsDropped,
+			BackgroundLogs: true,
+		})
+		if emit != nil {
+			_ = emit(tui.WindowEvent{
+				Type:       tui.EventBackgroundLogs,
+				Actor:      actor,
+				FloorDepth: floorDepth,
+				BackgroundLogs: &agent.BackgroundLogsEvent{
+					Entries:   res.BackgroundLogs,
+					Truncated: res.BackgroundLogsTruncated,
+					Dropped:   res.BackgroundLogsDropped,
+				},
+			})
+		}
+	}
+
+	// Execute any deferred post-turn `session.reset()` or `session.close()`,
+	// or honor JS `exit(code?)`.
 	w.activeMu.RLock()
 	subID := w.activeSubmitID
 	w.activeMu.RUnlock()
 	pending := w.consumePendingAction(sess, subID)
+	exited, exitCode := w.ExitRequested()
 	outcome := tui.SubmitOutcome{
 		TurnIndex:     int(seq),
+		Exit:          exited,
+		ExitCode:      exitCode,
 		SessionClosed: res.SessionClosed || sess.Closed(),
+	}
+	if exited && pending == "" {
+		pending = "close"
 	}
 
 	switch pending {
@@ -826,9 +888,6 @@ func (w *Window) executeHumanTurn(
 			if _, err := w.cfg.HostSessionControl.Reset(context.Background()); err != nil {
 				return outcome, err
 			}
-			w.mu.Lock()
-			w.turnSeqOffset = w.record.LastSeq()
-			w.mu.Unlock()
 		} else {
 			if err := w.initStandaloneSession(true); err != nil {
 				return outcome, err
@@ -953,13 +1012,16 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		// Execute reply verbatim on the borrowed `user` floor. mode natively binds
 		// `_<res.TurnSeq>` to the exact live JS value (even for multi-statement scripts,
 		// Map/Set/functions/circular objects, or >64 KiB strings that trigger Preview).
+		seq := w.record.NextSeq()
 		res, subErr := sess.Submit(floorCtx, mode.Request{
 			Actor: u.Name(),
 			Code:  reply.RawInput,
 		})
+		if res.ExitRequested {
+			w.recordExitRequest(res.ExitCode)
+		}
 
 		valueBound := res.HasResult && !res.IsUndefined && !res.SessionClosed && res.Error == nil && subErr == nil && res.TurnSeq > 0
-		seq := w.logicalSeqForVMSeq(res.TurnSeq)
 
 		var toolErr *agent.ToolError
 		if res.Error != nil {
@@ -1027,6 +1089,31 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 					Error:         toolErr,
 				},
 			})
+		}
+
+		if len(res.BackgroundLogs) > 0 || res.BackgroundLogsTruncated || res.BackgroundLogsDropped > 0 {
+			w.record.Append(PublicTurn{
+				Actor:          u.Name(),
+				FloorDepth:     depth,
+				IsHuman:        true,
+				Status:         mode.StatusCompleted,
+				Logs:           res.BackgroundLogs,
+				LogsTruncated:  res.BackgroundLogsTruncated,
+				LogsDropped:    res.BackgroundLogsDropped,
+				BackgroundLogs: true,
+			})
+			if emit != nil {
+				_ = emit(tui.WindowEvent{
+					Type:       tui.EventBackgroundLogs,
+					Actor:      u.Name(),
+					FloorDepth: depth,
+					BackgroundLogs: &agent.BackgroundLogsEvent{
+						Entries:   res.BackgroundLogs,
+						Truncated: res.BackgroundLogsTruncated,
+						Dropped:   res.BackgroundLogsDropped,
+					},
+				})
+			}
 		}
 
 		if subErr != nil {

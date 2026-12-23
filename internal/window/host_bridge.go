@@ -23,8 +23,12 @@ type HostBridgeConfig struct {
 	// HumanActor is the human actor name (defaults to "user") registered in
 	// mode.Options.ReentrantActors before window.New attaches.
 	HumanActor string
-	// BaseModeOptions configures newly created *mode.Session instances.
+	// BaseModeOptions configures newly created *mode.Session instances when
+	// BuildModeOptions is nil.
 	BaseModeOptions mode.Options
+	// BuildModeOptions optionally builds per-generation mode.Options from
+	// host.VMSpec (materializing spec.CWD and spec.Env into preset registries).
+	BuildModeOptions func(ctx context.Context, spec host.VMSpec) (mode.Options, error)
 }
 
 // HostBridge binds a *Window directly to the physical *mode.Session VM managed
@@ -35,6 +39,7 @@ type HostBridge struct {
 	key        host.SessionKey
 	humanActor string
 	baseOpts   mode.Options
+	buildOpts  func(ctx context.Context, spec host.VMSpec) (mode.Options, error)
 
 	mu   sync.RWMutex
 	win  *Window
@@ -60,6 +65,7 @@ func NewHostBridgeWithConfig(cfg HostBridgeConfig) *HostBridge {
 		key:        cfg.Key.Normalize(),
 		humanActor: humanActor,
 		baseOpts:   cfg.BaseModeOptions,
+		buildOpts:  cfg.BuildModeOptions,
 	}
 }
 
@@ -128,10 +134,19 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 			}
 		}
 
+		opts := b.baseOpts
+		if b.buildOpts != nil {
+			var err error
+			opts, err = b.buildOpts(ctx, spec)
+			if err != nil {
+				return nil, err
+			}
+		}
+
 		// Isolate: ephemeral runs and unrelated session keys must NEVER overwrite
 		// or clear this Window's bound session slot.
 		if spec.Ephemeral || spec.Key.Normalize() != b.key {
-			return mode.New(b.baseOpts)
+			return mode.New(opts)
 		}
 
 		b.mu.RLock()
@@ -143,11 +158,11 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 			err  error
 		)
 		if w != nil && !w.Closed() {
-			sess, err = w.createBootstrappedSession(b.baseOpts)
+			sess, err = w.createBootstrappedSession(opts)
 		} else {
 			// Acquire happened before window.New: mount a dynamic proxy registry
 			// whose exports resolve once window.New attaches `w`.
-			sess, err = b.createDeferredSession()
+			sess, err = b.createDeferredSession(opts)
 		}
 		if err != nil {
 			return nil, err
@@ -164,8 +179,7 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 	}
 }
 
-func (b *HostBridge) createDeferredSession() (*mode.Session, error) {
-	opts := b.baseOpts
+func (b *HostBridge) createDeferredSession(opts mode.Options) (*mode.Session, error) {
 	opts.Modules = &deferredWindowOverlayRegistry{
 		base:   opts.Modules,
 		bridge: b,
@@ -183,6 +197,18 @@ func (b *HostBridge) createDeferredSession() (*mode.Session, error) {
 		}
 		if baseOnTurn != nil {
 			baseOnTurn(ev)
+		}
+	}
+	baseOnExit := opts.OnExit
+	opts.OnExit = func(code int) {
+		b.mu.RLock()
+		w := b.win
+		b.mu.RUnlock()
+		if w != nil {
+			w.recordExitRequest(code)
+		}
+		if baseOnExit != nil {
+			baseOnExit(code)
 		}
 	}
 	if !containsString(opts.ReentrantActors, b.humanActor) {

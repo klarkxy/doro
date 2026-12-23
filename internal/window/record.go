@@ -82,7 +82,11 @@ func (p *PublicRecord) Append(turn PublicTurn) int64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	// Guarantee strictly unique monotonic TurnSeq values (never duplicate an existing seq).
 	if turn.TurnSeq <= 0 {
+		p.nextSeq++
+		turn.TurnSeq = p.nextSeq
+	} else if _, exists := p.bySeq[turn.TurnSeq]; exists {
 		p.nextSeq++
 		turn.TurnSeq = p.nextSeq
 	} else if turn.TurnSeq > p.nextSeq {

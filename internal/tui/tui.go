@@ -29,6 +29,7 @@ type SubmitRequest struct {
 type SubmitOutcome struct {
 	TurnIndex     int
 	Exit          bool
+	ExitCode      int
 	SessionClosed bool
 }
 

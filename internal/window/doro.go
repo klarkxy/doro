@@ -660,17 +660,20 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		close(execDone)
 	}()
 
+	seq := r.win.record.NextSeq()
 	res, err := sess.Submit(ctx, mode.Request{
 		Actor:   r.actor,
 		Code:    req.Code,
 		Inputs:  req.Inputs,
 		Timeout: req.Timeout,
 	})
+	if res.ExitRequested {
+		r.win.recordExitRequest(res.ExitCode)
+	}
 
 	// mode natively binds `_` and `_<res.TurnSeq>` to the live untruncated JS value
 	// for every completed turn with a result (including Preview / Map / >64 KiB).
 	valueBound := res.HasResult && !res.IsUndefined && !res.SessionClosed && res.Error == nil && err == nil && res.TurnSeq > 0
-	seq := r.win.logicalSeqForVMSeq(res.TurnSeq)
 
 	var toolErr *agent.ToolError
 	if res.Error != nil {

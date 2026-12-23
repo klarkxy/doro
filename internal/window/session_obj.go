@@ -82,12 +82,19 @@ func (w *Window) setSessionDisplaySettings(opts map[string]any) (map[string]any,
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	agentFold := w.renderer.AgentCodeFoldLines()
-	resultFold := w.renderer.ResultFoldLines()
-	color := w.renderer.ColorEnabled()
-	hasAgentFold := false
-	hasResultFold := false
-	hasColor := false
+	// Validate all keys first and capture values deterministically so `fold`
+	// applies as the base threshold and explicit `result_fold` / `agent_code_fold`
+	// always take precedence regardless of Go map iteration order.
+	var (
+		foldAll        int
+		hasFoldAll     bool
+		specificAgent  int
+		hasAgentFold   bool
+		specificResult int
+		hasResultFold  bool
+		color          = w.renderer.ColorEnabled()
+		hasColor       bool
+	)
 
 	for k, v := range opts {
 		switch k {
@@ -96,23 +103,21 @@ func (w *Window) setSessionDisplaySettings(opts map[string]any) (map[string]any,
 			if !ok {
 				return nil, fmt.Errorf("%w: session.set({ fold }) requires an integer", mode.ErrInvalidArgument)
 			}
-			agentFold = n
-			resultFold = n
-			hasAgentFold = true
-			hasResultFold = true
+			foldAll = n
+			hasFoldAll = true
 		case "result_fold":
 			n, ok := toIntArg(v)
 			if !ok {
 				return nil, fmt.Errorf("%w: session.set({ result_fold }) requires an integer", mode.ErrInvalidArgument)
 			}
-			resultFold = n
+			specificResult = n
 			hasResultFold = true
 		case "agent_code_fold":
 			n, ok := toIntArg(v)
 			if !ok {
 				return nil, fmt.Errorf("%w: session.set({ agent_code_fold }) requires an integer", mode.ErrInvalidArgument)
 			}
-			agentFold = n
+			specificAgent = n
 			hasAgentFold = true
 		case "color":
 			b, ok := v.(bool)
@@ -128,11 +133,15 @@ func (w *Window) setSessionDisplaySettings(opts map[string]any) (map[string]any,
 		}
 	}
 
+	if hasFoldAll {
+		w.renderer.SetAgentCodeFoldLines(foldAll)
+		w.renderer.SetResultFoldLines(foldAll)
+	}
 	if hasAgentFold {
-		w.renderer.SetAgentCodeFoldLines(agentFold)
+		w.renderer.SetAgentCodeFoldLines(specificAgent)
 	}
 	if hasResultFold {
-		w.renderer.SetResultFoldLines(resultFold)
+		w.renderer.SetResultFoldLines(specificResult)
 	}
 	if hasColor {
 		w.renderer.SetColor(color)
@@ -398,7 +407,7 @@ func (w *Window) buildSessionExports() map[string]any {
 			}
 			return w.setSessionDisplaySettings(opts)
 		}),
-		"reset": mode.NewFunc("session.reset", func(_ context.Context, _ []any) (any, error) {
+		"reset": mode.NewSyncFunc("session.reset", func(_ context.Context, _ []any) (any, error) {
 			sess := w.currentSession()
 			if w.cfg.HostSessionControl != nil {
 				view, err := w.cfg.HostSessionControl.Status()
@@ -469,7 +478,7 @@ func (w *Window) buildSessionExports() map[string]any {
 			}
 			return structToPlainMap(rep)
 		}),
-		"close": mode.NewFunc("session.close", func(_ context.Context, _ []any) (any, error) {
+		"close": mode.NewSyncFunc("session.close", func(_ context.Context, _ []any) (any, error) {
 			sess := w.currentSession()
 			if w.cfg.HostSessionControl != nil {
 				view, err := w.cfg.HostSessionControl.Status()

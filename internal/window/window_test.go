@@ -63,16 +63,16 @@ func TestCommentSugarDoroAskAndResultBinding(t *testing.T) {
 	}
 	defer win.Close()
 
-	// Turn 1 (VM TurnSeq 2 after bootstrap): human defines `seed = 21`.
+	// Turn 1: human defines `seed = 21` (PublicRecord TurnSeq 1, VM TurnSeq 2).
 	out1, err := win.Submit(context.Background(), tui.SubmitRequest{
 		Actor: "user",
 		Code:  "const seed = 21; seed",
 	}, nil)
-	if err != nil || out1.TurnIndex != 2 {
+	if err != nil || out1.TurnIndex != 1 {
 		t.Fatalf("turn 1: out=%+v err=%v", out1, err)
 	}
 
-	// Turn 2 (VM TurnSeq 3): human writes a comment-only instruction -> sugar for `await doro.ask(...)`.
+	// Turn 2: human writes a comment-only instruction -> sugar for `await doro.ask(...)`.
 	var events []tui.WindowEvent
 	out2, err := win.Submit(context.Background(), tui.SubmitRequest{
 		Actor: "user",
@@ -84,10 +84,9 @@ func TestCommentSugarDoroAskAndResultBinding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("comment ask turn failed: %v", err)
 	}
-	// Outer comment turn is VM TurnSeq 3 (doro's nested run_code is TurnSeq 4),
-	// and outer Turn 3 receives doro's final answer "42" bound natively to `_3`.
-	if out2.TurnIndex != 3 {
-		t.Fatalf("outer comment turn index = %d, want 3", out2.TurnIndex)
+	// PublicRecord TurnSeq is 2; VM TurnSeq is 3 (after bootstrap=1, seed=2), so `_3` holds "42".
+	if out2.TurnIndex != 2 {
+		t.Fatalf("outer comment turn index = %d, want 2", out2.TurnIndex)
 	}
 
 	// Verify `_3` holds doro's final answer "42" and human can immediately process it in JS!
@@ -386,11 +385,11 @@ func TestIncrementalFoldedContextAndSessionShowSaveReset(t *testing.T) {
 		t.Fatalf("Ask 2 prompt replayed already-seen Turn 1 (should be incremental):\n%s", p2)
 	}
 
-	// Verify `session.show(2)` returns the full unfolded result including L6!
+	// Verify `session.show(1)` returns the full unfolded result including L6!
 	var showRes any
 	_, err = win.Submit(context.Background(), tui.SubmitRequest{
 		Actor: "user",
-		Code:  "session.show(2)",
+		Code:  "session.show(1)",
 	}, func(ev tui.WindowEvent) error {
 		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
 			showRes = ev.ToolResult.Result
@@ -398,11 +397,11 @@ func TestIncrementalFoldedContextAndSessionShowSaveReset(t *testing.T) {
 		return nil
 	})
 	if err != nil {
-		t.Fatalf("session.show(2): %v", err)
+		t.Fatalf("session.show(1): %v", err)
 	}
 	showMap := showRes.(map[string]any)
 	if !strings.Contains(showMap["rendered"].(string), "L6") {
-		t.Fatalf("session.show(2) should be unfolded with L6:\n%v", showMap["rendered"])
+		t.Fatalf("session.show(1) should be unfolded with L6:\n%v", showMap["rendered"])
 	}
 
 	// Verify `session.save("exported.js")` writes full unfolded commented JS!
@@ -418,7 +417,7 @@ func TestIncrementalFoldedContextAndSessionShowSaveReset(t *testing.T) {
 		t.Fatalf("read exported.js: %v", err)
 	}
 	savedStr := string(savedBytes)
-	if !strings.Contains(savedStr, "// [turn 2] user") || !strings.Contains(savedStr, "FRESH_TURN_DATA") {
+	if !strings.Contains(savedStr, "// [turn 1] user") || !strings.Contains(savedStr, "FRESH_TURN_DATA") {
 		t.Fatalf("unexpected exported.js:\n%s", savedStr)
 	}
 
@@ -1051,19 +1050,25 @@ func TestMargoRegressionFixes(t *testing.T) {
 		defer win.Close()
 
 		// Setup sharedObj + a multi-statement >64KiB expression (triggers Preview)
-		// and verify native `_<TurnIndex>` retains the full live 70,000-byte string!
+		// and verify native `_<VMSeq>` retains the full live 70,000-byte string!
 		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `const sharedObj = { tag: "live" };`}, nil)
-		bigOut, _ := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `const bigMulti = "Z".repeat(70000); bigMulti`}, nil)
+		var bigVMIdx int
+		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `const bigMulti = "Z".repeat(70000); bigMulti`}, func(ev tui.WindowEvent) error {
+			if ev.Type == tui.EventToolCallResult && ev.TurnIndex > 0 {
+				bigVMIdx = ev.TurnIndex
+			}
+			return nil
+		})
 
 		var previewCheck any
-		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: fmt.Sprintf("_%d.length", bigOut.TurnIndex)}, func(ev tui.WindowEvent) error {
+		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: fmt.Sprintf("_%d.length", bigVMIdx)}, func(ev tui.WindowEvent) error {
 			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
 				previewCheck = ev.ToolResult.Result
 			}
 			return nil
 		})
 		if previewCheck != int64(70000) {
-			t.Fatalf("expected live _%d.length == 70000 even for multi-statement Preview, got %#v", bigOut.TurnIndex, previewCheck)
+			t.Fatalf("expected live _%d.length == 70000 even for multi-statement Preview, got %#v", bigVMIdx, previewCheck)
 		}
 
 		// User assigns `_ = 123`; subsequent turns must NOT overwrite `_`.
@@ -1446,6 +1451,72 @@ func TestMargoRegressionFixes(t *testing.T) {
 		r.SetColor(true)
 		if ui.ColorEnabled() || r.ColorEnabled() {
 			t.Fatalf("expected NO_COLOR lock to prevent re-enabling color via session.set({ color: true })")
+		}
+	})
+
+	t.Run("exit_builtin_sync_reset_deterministic_fold_and_unique_comment_reply_seq", func(t *testing.T) {
+		// 1. Nested comment reply TurnSeq never collides with outer/nested turns.
+		mock := llm.NewMockClient(
+			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+				tc := llm.ToolCall{
+					ID:        "tc-cseq",
+					Name:      agent.DefaultToolName,
+					Arguments: json.RawMessage(`{"code":"await user.ask('ok?')"}`),
+				}
+				_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
+				_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonToolUse})
+				return llm.Response{ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
+			},
+			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+				_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "done"})
+				_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
+				return llm.Response{Content: "done", StopReason: llm.StopReasonEndTurn}, nil
+			},
+		)
+		win, err := New(Config{
+			Agent: &DoroConfig{Client: mock, Model: "m1"},
+			UserAsker: TUIUserAsker(func(_ context.Context, _ int, _ string, _ bool) (string, error) {
+				return "// 是的", nil
+			}),
+		})
+		if err != nil {
+			t.Fatalf("window.New: %v", err)
+		}
+		defer win.Close()
+
+		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `1 + 1`}, nil)
+		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `// check`}, nil)
+		hist := win.Record().History(0)
+		seen := make(map[int64]bool)
+		for i, h := range hist {
+			if seen[h.TurnSeq] {
+				t.Fatalf("duplicate TurnSeq %d in PublicRecord: %+v", h.TurnSeq, hist)
+			}
+			seen[h.TurnSeq] = true
+			if i > 0 && h.TurnSeq <= hist[i-1].TurnSeq {
+				t.Fatalf("non-ascending TurnSeq in PublicRecord: %+v", hist)
+			}
+		}
+
+		// 2. Deterministic session.set({ fold, result_fold }) precedence.
+		for i := 0; i < 10; i++ {
+			outMap, err := win.setSessionDisplaySettings(map[string]any{"fold": 10, "result_fold": 3})
+			if err != nil || outMap["agent_code_fold"] != 10 || outMap["result_fold"] != 3 {
+				t.Fatalf("non-deterministic session.set({fold, result_fold}): %+v err=%v", outMap, err)
+			}
+		}
+
+		// 3. Un-awaited session.reset() schedules synchronously before turn ends.
+		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `const tempBeforeSyncReset = 1; session.reset();`}, nil)
+		st, _ := win.sessionStatus()
+		if st["vm_generation"] != 2 {
+			t.Fatalf("un-awaited session.reset() did not increment vm_generation: %+v", st)
+		}
+
+		// 4. Built-in `exit(7)` exits tui.Run cleanly with Exit:true and ExitCode:7.
+		outExit, err := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `exit(7)`}, nil)
+		if err != nil || !outExit.Exit || outExit.ExitCode != 7 || !outExit.SessionClosed {
+			t.Fatalf("expected exit(7) -> Exit=true ExitCode=7 SessionClosed=true, got %+v err=%v", outExit, err)
 		}
 	})
 }

@@ -39,7 +39,7 @@ type PromiseRejectionEvent struct {
 // EventLoopConfig configures hooks on an EventLoop.
 type EventLoopConfig struct {
 	// MaxCallStackSize bounds maximum JS function call depth.
-	// Zero or negative values use DefaultMaxCallStackSize (256).
+	// Zero or negative values use DefaultMaxCallStackSize (1024).
 	MaxCallStackSize int
 
 	// OnTimerError is called on the event loop goroutine when a timer or immediate
@@ -85,6 +85,7 @@ type EventLoop struct {
 	timers           map[int64]*timerEntry
 	nextTimerID      int64
 	canceledScopes   map[int64]struct{}
+	runningScope     int64
 	interruptSeq     uint64
 	activeInterrupts map[uint64]struct{}
 
@@ -241,14 +242,45 @@ func (l *EventLoop) isScopeCanceledLocked(scope int64) bool {
 	return ok
 }
 
-// BeginInterrupt registers an active interrupt token and interrupts the VM.
-// Refcounting ensures concurrent callers cannot prematurely clear each other's interrupt.
+// RunWithScope queues fn on the event loop goroutine and marks runningScope = scope
+// while fn is actively executing on the VM, so BeginInterruptForScope only interrupts
+// the VM when the target scope's JS is actually running (avoiding killing prior turns' timers).
+func (l *EventLoop) RunWithScope(scope int64, fn func(*goja.Runtime)) bool {
+	if fn == nil {
+		return false
+	}
+	return l.RunOnLoop(func(vm *goja.Runtime) {
+		l.mu.Lock()
+		prev := l.runningScope
+		l.runningScope = scope
+		l.mu.Unlock()
+		defer func() {
+			l.mu.Lock()
+			l.runningScope = prev
+			l.mu.Unlock()
+		}()
+		fn(vm)
+	})
+}
+
+// BeginInterrupt registers an active interrupt token and interrupts the VM unconditionally.
 func (l *EventLoop) BeginInterrupt(v any) uint64 {
+	return l.BeginInterruptForScope(0, v)
+}
+
+// BeginInterruptForScope registers an interrupt token and calls vm.Interrupt(v) only when
+// scope == 0 or the event loop is currently executing JS belonging to scope.
+// If another scope's background timer is currently running while scope is suspended on await,
+// the VM is NOT interrupted (preventing collateral damage to prior turns' timers); the barrier
+// in EndInterrupt still verifies loop responsiveness within InterruptGrace.
+func (l *EventLoop) BeginInterruptForScope(scope int64, v any) uint64 {
 	l.mu.Lock()
 	l.interruptSeq++
 	tok := l.interruptSeq
-	l.activeInterrupts[tok] = struct{}{}
-	l.vm.Interrupt(v)
+	if scope == 0 || l.runningScope == scope {
+		l.activeInterrupts[tok] = struct{}{}
+		l.vm.Interrupt(v)
+	}
 	l.mu.Unlock()
 	return tok
 }
@@ -549,11 +581,18 @@ func (l *EventLoop) execTimer(id int64, entry *timerEntry) {
 
 	prevInTimer := l.inTimer
 	prevExecScope := l.execScope
+	l.mu.Lock()
+	prevRunningScope := l.runningScope
+	l.runningScope = entry.ownerScope
+	l.mu.Unlock()
 	l.inTimer = true
 	l.execScope = entry.ownerScope
 	_, err := entry.fn(goja.Undefined(), entry.args...)
 	l.inTimer = prevInTimer
 	l.execScope = prevExecScope
+	l.mu.Lock()
+	l.runningScope = prevRunningScope
+	l.mu.Unlock()
 
 	if err != nil {
 		if l.IsClosing() {
@@ -593,11 +632,18 @@ func (l *EventLoop) execImmediate(id int64, entry *timerEntry) {
 
 	prevInTimer := l.inTimer
 	prevExecScope := l.execScope
+	l.mu.Lock()
+	prevRunningScope := l.runningScope
+	l.runningScope = entry.ownerScope
+	l.mu.Unlock()
 	l.inTimer = true
 	l.execScope = entry.ownerScope
 	_, err := entry.fn(goja.Undefined(), entry.args...)
 	l.inTimer = prevInTimer
 	l.execScope = prevExecScope
+	l.mu.Lock()
+	l.runningScope = prevRunningScope
+	l.mu.Unlock()
 
 	if err != nil {
 		if l.IsClosing() {

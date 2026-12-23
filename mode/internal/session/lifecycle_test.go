@@ -169,15 +169,37 @@ func TestSession_SoftTimeoutPreservesWindowAndVars(t *testing.T) {
 	}
 
 	// Infinite loop hits timeout -> soft interrupt preserves session & variables (StatePartial: true, SessionClosed: false).
-	resTO, err := sess1.Submit(ctx, session.Request{
-		Code:    `let partial = 7; while (true) {}`,
-		Timeout: 60 * time.Millisecond,
+	entered := make(chan struct{})
+	reg := modules.NewStaticRegistry(nil)
+	_ = reg.RegisterNative("p", map[string]any{
+		"ready": session.NewSyncFunc("p.ready", func(context.Context, []any) (any, error) {
+			close(entered)
+			return nil, nil
+		}),
 	})
-	if !errors.Is(err, session.ErrTimeout) || !errors.Is(err, session.ErrInterrupted) || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("expected ErrTimeout + ErrInterrupted wrapping DeadlineExceeded, got %v", err)
+	_ = sess1.Close()
+	sess1, err = session.New(session.Options{Modules: reg})
+	if err != nil {
+		t.Fatalf("session.New 1b: %v", err)
 	}
-	if resTO.Status != session.StatusTimeout || resTO.SessionClosed || !resTO.StatePartial || resTO.SessionID != sess1.ID() {
-		t.Fatalf("soft timeout result mismatch: res=%+v err=%v", resTO, err)
+	defer sess1.Close()
+	if _, err := sess1.Submit(ctx, session.Request{Code: `const legacy = "kept-state"`}); err != nil {
+		t.Fatalf("seed turn: %v", err)
+	}
+	toCtx, toCancel := context.WithCancel(ctx)
+	defer toCancel()
+	go func() {
+		<-entered
+		toCancel()
+	}()
+	resTO, err := sess1.Submit(toCtx, session.Request{
+		Code: `let partial = 7; require("p").ready(); while (true) {}`,
+	})
+	if !errors.Is(err, session.ErrInterrupted) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected ErrInterrupted wrapping Canceled, got %v", err)
+	}
+	if resTO.Status != session.StatusInterrupted || resTO.SessionClosed || !resTO.StatePartial || resTO.SessionID != sess1.ID() {
+		t.Fatalf("soft interrupt result mismatch: res=%+v err=%v", resTO, err)
 	}
 	if sess1.Closed() {
 		t.Fatalf("expected soft-interrupted session to remain open")

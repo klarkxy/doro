@@ -480,6 +480,18 @@ func rewriteStmtAwaits(stmt ast.Statement) {
 			rewriteBindingAwaits(into.Binding)
 		}
 		s.Source = rewriteExprAwaits(s.Source)
+		if s.Await && s.Source != nil {
+			pos := s.Source.Idx0()
+			s.Source = &ast.CallExpression{
+				Callee: &ast.DotExpression{
+					Left:       &ast.Identifier{Name: "__doro_await", Idx: pos},
+					Identifier: ast.Identifier{Name: "iter", Idx: pos},
+				},
+				LeftParenthesis:  pos,
+				ArgumentList:     []ast.Expression{s.Source},
+				RightParenthesis: s.Source.Idx1(),
+			}
+		}
 		rewriteStmtAwaits(s.Body)
 	case *ast.WhileStatement:
 		s.Test = rewriteExprAwaits(s.Test)
@@ -499,8 +511,13 @@ func rewriteStmtAwaits(stmt ast.Statement) {
 		if s.Body != nil {
 			rewriteStmtAwaits(s.Body)
 		}
-		if s.Catch != nil && s.Catch.Body != nil {
-			rewriteStmtAwaits(s.Catch.Body)
+		if s.Catch != nil {
+			if s.Catch.Parameter != nil {
+				rewritePatternAwaits(s.Catch.Parameter)
+			}
+			if s.Catch.Body != nil {
+				rewriteStmtAwaits(s.Catch.Body)
+			}
 		}
 		if s.Finally != nil {
 			rewriteStmtAwaits(s.Finally)

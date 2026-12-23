@@ -373,17 +373,22 @@ func TestSession_TimeoutPreventsConcurrentSubmitOnDoomedSession(t *testing.T) {
 	var unexpectedErr error
 	var errMu sync.Mutex
 
-	// Start a stuck sync host call that exceeds InterruptGrace and destroys the session.
+	// Start a stuck sync host call and trigger cancellation deterministically once entered.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	timeoutDone := make(chan error, 1)
 	go func() {
-		_, sErr := sess.Submit(context.Background(), session.Request{
-			Code:    `require("gate").block()`,
-			Timeout: 40 * time.Millisecond,
+		_, sErr := sess.Submit(ctx, session.Request{
+			Code: `require("gate").block()`,
 		})
 		timeoutDone <- sErr
 	}()
 
-	<-started
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("gate.block was never entered")
+	}
 
 	// Concurrently hammer Submit across the hard-destroy transition; every call must see ErrBusy or ErrClosed, never succeed.
 	for range 4 {
@@ -409,12 +414,13 @@ func TestSession_TimeoutPreventsConcurrentSubmitOnDoomedSession(t *testing.T) {
 		}()
 	}
 
+	cancel()
 	sErr := <-timeoutDone
 	close(stop)
 	wg.Wait()
 
-	if !errors.Is(sErr, session.ErrTimeout) {
-		t.Fatalf("expected ErrTimeout, got %v", sErr)
+	if !errors.Is(sErr, session.ErrCanceled) {
+		t.Fatalf("expected ErrCanceled, got %v", sErr)
 	}
 	if unexpectedErr != nil {
 		t.Fatal(unexpectedErr)

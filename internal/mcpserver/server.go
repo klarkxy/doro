@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -127,10 +128,10 @@ type Server struct {
 	debugRec       *debuglog.Recorder
 	mcpServer      *mcp.Server
 
-	mu       sync.Mutex
-	sessions map[string]*mode.Session
-	timedOut map[string]bool
-	closed   bool
+	mu              sync.Mutex
+	sessions        map[string]*mode.Session
+	destroyedReason map[string]string
+	closed          bool
 }
 
 // New validates cfg, mounts any configured --modules-dir, and creates a ready MCP Server.
@@ -196,11 +197,11 @@ func New(cfg Config) (*Server, error) {
 			MaxLogBytes:           maxLogBytes,
 			MaxBackgroundLogBytes: maxLogBytes,
 		},
-		defaultTimeout: timeout,
-		maxSessions:    maxSessions,
-		debugRec:       cfg.DebugRecorder,
-		sessions:       make(map[string]*mode.Session),
-		timedOut:       make(map[string]bool),
+		defaultTimeout:  timeout,
+		maxSessions:     maxSessions,
+		debugRec:        cfg.DebugRecorder,
+		sessions:        make(map[string]*mode.Session),
+		destroyedReason: make(map[string]string),
 	}
 
 	toolDesc, serverInstructions := describeMCPCapabilities(reg, hasLocalModules)
@@ -333,7 +334,7 @@ func (s *Server) Close() error {
 		active = append(active, sess)
 		delete(s.sessions, name)
 	}
-	s.timedOut = nil
+	s.destroyedReason = nil
 	s.mu.Unlock()
 
 	for _, sess := range active {
@@ -351,13 +352,14 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 	sessionName := strings.TrimSpace(in.Session)
 	callTimeout := s.defaultTimeout
 	if in.TimeoutMS != nil {
-		if *in.TimeoutMS < 0 {
+		const maxTimeoutMS = int64(math.MaxInt64 / time.Millisecond)
+		if *in.TimeoutMS < 0 || *in.TimeoutMS > maxTimeoutMS {
 			out := RunCodeOutput{
 				Session: sessionName,
 				Status:  string(mode.StatusInvalidInput),
 				Error: &mode.Error{
 					Status:  mode.StatusInvalidInput,
-					Message: fmt.Sprintf("invalid timeout_ms %d: must be >= 0", *in.TimeoutMS),
+					Message: fmt.Sprintf("invalid timeout_ms %d: must be between 0 and %d", *in.TimeoutMS, maxTimeoutMS),
 				},
 			}
 			if debuglog.Enabled && s.debugRec != nil {
@@ -412,8 +414,15 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 	}
 
 	res, err := sess.Submit(ctx, req)
-	if res.SessionClosed || sess.Closed() {
-		s.evictNamedSession(sessionName, sess, res.Status == mode.StatusTimeout)
+	if res.SessionClosed {
+		reason := "was destroyed"
+		switch res.Status {
+		case mode.StatusTimeout:
+			reason = "timed out and was destroyed"
+		case mode.StatusCanceled, mode.StatusInterrupted:
+			reason = "was interrupted and destroyed"
+		}
+		s.evictNamedSession(sessionName, sess, reason)
 	} else if (res.Status == mode.StatusTimeout || res.Status == mode.StatusInterrupted) && notice == "" {
 		notice = fmt.Sprintf("Execution stopped mid-turn (%s); partial state may have changed, and named session %q and its variables were preserved.", res.Status, sessionName)
 	}
@@ -509,25 +518,25 @@ func (s *Server) acquireNamedSession(name string) (sess *mode.Session, rebuilt b
 	}
 	s.sessions[name] = fresh
 
-	if s.timedOut[name] {
+	if reason, ok := s.destroyedReason[name]; ok {
 		rebuilt = true
-		delete(s.timedOut, name)
-		notice = fmt.Sprintf("Previous session %q timed out and was destroyed; a fresh session was created and all previous variables were lost.", name)
+		delete(s.destroyedReason, name)
+		notice = fmt.Sprintf("Previous session %q %s; a fresh session was created and all previous variables were lost.", name, reason)
 	}
 	return fresh, rebuilt, notice, nil
 }
 
-func (s *Server) evictNamedSession(name string, target *mode.Session, dueToTimeout bool) {
+func (s *Server) evictNamedSession(name string, target *mode.Session, reason string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if current, ok := s.sessions[name]; ok && current == target {
 		delete(s.sessions, name)
-		if dueToTimeout && !s.closed {
-			if len(s.timedOut) >= maxTimedOutHistory {
-				clear(s.timedOut)
+		if reason != "" && !s.closed {
+			if len(s.destroyedReason) >= maxTimedOutHistory {
+				clear(s.destroyedReason)
 			}
-			s.timedOut[name] = true
+			s.destroyedReason[name] = reason
 		}
 	}
 }

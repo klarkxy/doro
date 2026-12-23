@@ -198,14 +198,28 @@ func (r *SessionRunner) Execute(ctx context.Context, req ExecRequest) (ExecResul
 	case mode.StatusInterrupted, mode.StatusCanceled:
 		if sessClosed {
 			out.Notice = "Execution interrupted and did not stop within grace period; the JS window was destroyed and previous variables were lost."
-		} else {
+		} else if res.StatePartial {
 			out.Notice = "Execution interrupted mid-turn; the JS window and variables were preserved, though partial state may have changed."
+		} else {
+			out.Notice = "Execution interrupted before starting; the JS window and variables were preserved."
 		}
 	case mode.StatusTimeout:
 		if sessClosed {
 			out.Notice = "Execution timed out and did not stop within grace period; the JS window was destroyed and previous variables were lost."
-		} else {
+		} else if res.StatePartial {
 			out.Notice = "Execution timed out mid-turn; the JS window and variables were preserved, though partial state may have changed."
+		} else {
+			out.Notice = "Execution timed out before starting; the JS window and variables were preserved."
+		}
+	case mode.StatusClosed:
+		if ctx.Err() != nil {
+			out.Status = string(mode.StatusCanceled)
+			out.StatePartial = true
+			out.Notice = "Execution hard-interrupted; the JS window was destroyed and previous variables were lost."
+			if out.Error != nil {
+				out.Error.Status = string(mode.StatusCanceled)
+				out.Error.Message = "execution hard-interrupted; window destroyed"
+			}
 		}
 	}
 

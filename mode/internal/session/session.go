@@ -487,14 +487,19 @@ func (s *Session) mapSubmitError(execCtx context.Context, err error, bgSnap logS
 				if isTimeout {
 					status = StatusTimeout
 				}
+				partial := ev.Started
+				msg := "execution interrupted before starting: " + rawMsg
+				if partial {
+					msg = "execution interrupted mid-turn (partial state may have changed): " + rawMsg
+				}
 				se := &Error{
 					Status:        status,
-					Message:       "execution interrupted mid-turn (partial state may have changed): " + rawMsg,
+					Message:       msg,
 					Filename:      ev.Filename,
 					SessionClosed: false,
 					Cause:         cause,
 				}
-				return makeErrorResult(turnSnap, se, true)
+				return makeErrorResult(turnSnap, se, partial)
 			}
 
 			// Hard escalation: runtime failed to stop within InterruptGrace (e.g. stuck sync host call).

@@ -148,6 +148,17 @@ func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, j
 			out = <-resCh
 		}
 
+		if hardDestroyed && out.res.Status == mode.StatusClosed {
+			out.res.Status = mode.StatusCanceled
+			out.res.StatePartial = true
+			out.res.SessionClosed = true
+			out.res.Error = &mode.Error{
+				Status:        mode.StatusCanceled,
+				Message:       "execution hard-interrupted (second Ctrl+C); window destroyed",
+				SessionClosed: true,
+			}
+		}
+
 		if debuglog.Enabled && debugRec != nil {
 			debugRec.Record(executionFromModeResult(code, nil, time.Since(start), out.res, out.err, interrupted))
 		}

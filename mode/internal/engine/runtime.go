@@ -79,9 +79,10 @@ type RuntimeOptions struct {
 // Runtime hosts a single JS execution environment backed by a dedicated EventLoop.
 type Runtime struct {
 	loop        *EventLoop
-	defFn       goja.Value
-	varFn       goja.Value
-	noResSym    goja.Value
+	defFn           goja.Value
+	varFn           goja.Value
+	noResSym        goja.Value
+	wrapAsyncIterFn goja.Callable
 	objectProto *goja.Object
 	mapProto    *goja.Object
 	setProto    *goja.Object
@@ -167,7 +168,29 @@ const slotBootstrapJS = `(function() {
     slots[name] = slot;
     install(name, slot);
   }
-  return { def: def, ensureVar: ensureVar, noResult: Symbol("doro.no_result") };
+  function wrapAsyncIter(src, guard) {
+    if (src == null) return src;
+    return {
+      [Symbol.asyncIterator]: function() {
+        const getAsync = src[Symbol.asyncIterator];
+        const iter = typeof getAsync === "function"
+          ? getAsync.call(src)
+          : src[Symbol.iterator]();
+        return {
+          next: function(v) { return guard(iter.next(v)); },
+          return: function(v) {
+            if (typeof iter.return === "function") return guard(iter.return(v));
+            return Promise.resolve({ done: true, value: v });
+          },
+          throw: function(e) {
+            if (typeof iter.throw === "function") return guard(iter.throw(e));
+            return Promise.reject(e);
+          }
+        };
+      }
+    };
+  }
+  return { def: def, ensureVar: ensureVar, noResult: Symbol("doro.no_result"), wrapAsyncIter: wrapAsyncIter };
 })()`
 
 // NewRuntime creates and initializes a new JS Runtime and its single-goroutine EventLoop.
@@ -318,6 +341,11 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		r.defFn = obj.Get("def")
 		r.varFn = obj.Get("ensureVar")
 		r.noResSym = obj.Get("noResult")
+		if wVal := obj.Get("wrapAsyncIter"); wVal != nil {
+			if wFn, ok := goja.AssertFunction(wVal); ok {
+				r.wrapAsyncIterFn = wFn
+			}
+		}
 		initErr <- nil
 	})
 	if !ok {
@@ -429,16 +457,21 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 	var (
 		intMu       sync.Mutex
 		intTok      uint64
+		completed   bool
 		interrupted atomic.Bool
+		started     atomic.Bool
 	)
 	beginInterrupt := func(cause error) uint64 {
 		intMu.Lock()
 		defer intMu.Unlock()
+		if completed {
+			return 0
+		}
 		if intTok == 0 {
 			interrupted.Store(true)
 			scope.aborted.Store(true)
 			r.loop.CancelScopeTimers(seq)
-			intTok = r.loop.BeginInterrupt(cause)
+			intTok = r.loop.BeginInterruptForScope(seq, cause)
 		}
 		return intTok
 	}
@@ -460,12 +493,13 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 		}
 	}()
 
-	scheduled := r.loop.RunOnLoop(func(vm *goja.Runtime) {
+	scheduled := r.loop.RunWithScope(seq, func(vm *goja.Runtime) {
 		if scope.aborted.Load() || interrupted.Load() {
 			sendOutcome(outcome{err: &EvalError{
 				Kind:     ErrKindInterrupted,
 				Message:  fmt.Sprint(ctx.Err()),
 				Filename: filename,
+				Started:  false,
 				Cause:    ctx.Err(),
 			}})
 			return
@@ -490,6 +524,7 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 		jsInputs := r.materializeInputs(vm, preparedInputs)
 		awaitGuard := r.makeAwaitGuard(vm, scope)
 
+		started.Store(true)
 		retVal, err := fn(goja.Undefined(), jsInputs, r.defFn, r.varFn, r.noResSym, awaitGuard)
 		if err != nil {
 			sendOutcome(outcome{err: r.mapRuntimeError(filename, err)})
@@ -502,6 +537,13 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 			}
 			res := r.buildResult(vm, v)
 			r.flushUnhandledRejections()
+			intMu.Lock()
+			if intTok != 0 || scope.aborted.Load() {
+				intMu.Unlock()
+				return
+			}
+			completed = true
+			intMu.Unlock()
 			sendOutcome(outcome{res: res})
 		}
 
@@ -533,6 +575,13 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 				return goja.Undefined()
 			}
 			r.flushUnhandledRejections()
+			intMu.Lock()
+			if intTok != 0 || scope.aborted.Load() {
+				intMu.Unlock()
+				return goja.Undefined()
+			}
+			completed = true
+			intMu.Unlock()
 			sendOutcome(outcome{err: r.mapRejectedReason(filename, call.Argument(0))})
 			return goja.Undefined()
 		})
@@ -562,11 +611,10 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 			}
 		}
 		if out.err != nil && ctx.Err() != nil && errors.Is(out.err, ctx.Err()) {
-			scope.aborted.Store(true)
-			r.loop.CancelScopeTimers(seq)
+			tok := beginInterrupt(ctx.Err())
 			stuck := false
 			if !r.closed.Load() {
-				if tok := getInterruptTok(); tok != 0 {
+				if tok != 0 {
 					stuck = !r.loop.EndInterrupt(tok, r.interruptGrace)
 				} else {
 					stuck = !r.clearInterruptSync(r.interruptGrace)
@@ -576,6 +624,7 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 				Kind:     ErrKindInterrupted,
 				Message:  ctx.Err().Error(),
 				Filename: filename,
+				Started:  started.Load(),
 				Stuck:    stuck,
 				Cause:    ctx.Err(),
 			}
@@ -595,7 +644,7 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 	case <-ctx.Done():
 		close(stopWatch)
 		<-watchDone
-		// Prefer an already-completed successful result if doneCh raced with ctx.Done().
+		// Prefer an already-completed successful result if doneCh committed before beginInterrupt.
 		select {
 		case out := <-doneCh:
 			if out.err == nil {
@@ -610,11 +659,15 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 			return ExecResult{}, ErrRuntimeClosed
 		}
 		tok := beginInterrupt(ctx.Err())
-		responsive := r.loop.EndInterrupt(tok, r.interruptGrace)
+		responsive := true
+		if tok != 0 {
+			responsive = r.loop.EndInterrupt(tok, r.interruptGrace)
+		}
 		return ExecResult{}, &EvalError{
 			Kind:     ErrKindInterrupted,
 			Message:  ctx.Err().Error(),
 			Filename: filename,
+			Started:  started.Load(),
 			Stuck:    !responsive,
 			Cause:    ctx.Err(),
 		}
@@ -637,8 +690,12 @@ func (r *Runtime) Eval(ctx context.Context, code string, inputs map[string]any) 
 	}
 }
 
+// makeAwaitGuard creates the per-turn __doro_await(val) gate (and __doro_await.iter(src)
+// for `for await` loops). Consistent with goja's vm.Interrupt semantics (which unwinds
+// tight loops without running JS catch/finally), an aborted turn's top-level awaits never
+// settle so dead turns cannot resume as zombies in later turns.
 func (r *Runtime) makeAwaitGuard(vm *goja.Runtime, scope *evalScope) goja.Value {
-	return vm.ToValue(func(call goja.FunctionCall) goja.Value {
+	guardVal := vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		if scope.aborted.Load() {
 			p, _, _ := vm.NewPromise()
 			return vm.ToValue(p)
@@ -673,6 +730,20 @@ func (r *Runtime) makeAwaitGuard(vm *goja.Runtime, scope *evalScope) goja.Value 
 		}
 		return vm.ToValue(gated)
 	})
+	if guardObj := guardVal.ToObject(vm); guardObj != nil {
+		_ = guardObj.Set("iter", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			src := call.Argument(0)
+			if r.wrapAsyncIterFn == nil {
+				return src
+			}
+			wrapped, err := r.wrapAsyncIterFn(goja.Undefined(), src, guardVal)
+			if err != nil {
+				return src
+			}
+			return wrapped
+		}))
+	}
+	return guardVal
 }
 
 func (r *Runtime) clearInterruptSync(maxWait time.Duration) bool {

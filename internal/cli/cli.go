@@ -368,8 +368,9 @@ func (a *App) runAgent(args []string) int {
 	}
 
 	// SIGTERM terminates cleanly; os.Interrupt (Ctrl+C) is routed separately so
-	// interactive line mode cancels only the active turn (preserving window on
-	// model stream cancel, destroying & recreating window on JS cancel).
+	// interactive line mode soft-interrupts the active turn (preserving window &
+	// variables on first Ctrl+C; escalating to destroy & rebuild only on second
+	// Ctrl+C or if execution fails to stop within InterruptGrace).
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
 	defer stop()
 
@@ -619,8 +620,9 @@ func (a *App) runREPL(args []string) int {
 	}
 
 	// SIGTERM exits the REPL process cleanly; os.Interrupt (Ctrl+C) is routed
-	// separately so interrupting active JS destroys only the window and keeps
-	// the REPL alive with a fresh window.
+	// separately so first Ctrl+C soft-interrupts active JS while preserving the
+	// window and variables, and a second Ctrl+C (or grace expiry) destroys and
+	// recreates a fresh window.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
 	defer stop()
 

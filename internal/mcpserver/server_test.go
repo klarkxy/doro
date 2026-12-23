@@ -586,15 +586,15 @@ func TestEvictNamedSession_DoesNotMarkTimedOutIfAlreadyReplaced(t *testing.T) {
 		t.Fatalf("acquire s2: s2=%v rebuilt=%v err=%v", s2, rebuilt, err)
 	}
 
-	// Late eviction of stale s1 must neither evict s2 nor mark "work" as timedOut.
-	srv.evictNamedSession("work", s1, true)
+	// Late eviction of stale s1 must neither evict s2 nor mark "work" as destroyed.
+	srv.evictNamedSession("work", s1, "timed out and was destroyed")
 	if srv.ActiveSessions() != 1 {
 		t.Fatalf("stale evict removed active replacement s2")
 	}
 	srv.mu.Lock()
-	isMarked := srv.timedOut["work"]
+	isMarked := srv.destroyedReason["work"] != ""
 	srv.mu.Unlock()
 	if isMarked {
-		t.Fatalf("stale evict marked replaced session 'work' as timedOut")
+		t.Fatalf("stale evict marked replaced session 'work' as destroyed")
 	}
 }

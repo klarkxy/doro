@@ -872,14 +872,14 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 				(errors.Is(execErr, mode.ErrInterrupted) && !errors.Is(execErr, mode.ErrTimeout))
 			if isCanceled {
 				status := execRes.Status
-				if status == "" || status == StatusCompleted {
-					status = string(mode.StatusInterrupted)
+				if status == "" || status == StatusCompleted || status == string(mode.StatusClosed) {
+					status = string(mode.StatusCanceled)
 				}
 				sessClosed := execRes.SessionClosed || runnerClosed()
 				notice := execRes.Notice
 				if notice == "" {
 					if sessClosed {
-						notice = "Execution interrupted and did not stop within grace period; the JS window was destroyed and previous variables were lost."
+						notice = "Execution interrupted; the JS window was destroyed and previous variables were lost."
 					} else {
 						notice = "Execution interrupted mid-turn; the JS window and variables were preserved, though partial state may have changed."
 					}

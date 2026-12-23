@@ -169,10 +169,19 @@ func (r *Runtime) clearActiveScope() {
 }
 
 func (r *Runtime) deriveCallContext() (context.Context, *evalScope, func()) {
-	r.ctxMu.RLock()
-	parent := r.activeCtx
-	ownerScope := r.activeScope
-	r.ctxMu.RUnlock()
+	var (
+		parent     context.Context
+		ownerScope *evalScope
+	)
+	// When invoked from a prior completed turn's background timer callback while
+	// another foreground turn is suspended on await, do NOT bind to the foreground
+	// turn's ctx or abort scope.
+	if !r.loop.IsBackgroundExecution() {
+		r.ctxMu.RLock()
+		parent = r.activeCtx
+		ownerScope = r.activeScope
+		r.ctxMu.RUnlock()
+	}
 	if parent == nil {
 		parent = r.baseCtx
 	}

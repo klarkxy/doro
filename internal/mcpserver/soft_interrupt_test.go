@@ -2,6 +2,7 @@ package mcpserver
 
 import (
 	"context"
+	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -117,16 +118,38 @@ func TestServer_TimeoutOverridesSoftInterruptAndStuckRebuild(t *testing.T) {
 		t.Fatalf("timeout_ms=0 result mismatch: %+v", outZero)
 	}
 
-	// 4. Stuck sync host call exceeding grace destroys named session; next call rebuilds with SessionRebuilt: true!
+	// 3b. Overflowing timeout_ms (math.MaxInt64) is rejected cleanly as invalid_input instead of wrapping negative.
+	rHuge, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: RunCodeToolName,
+		Arguments: map[string]any{
+			"session":    "work",
+			"timeout_ms": math.MaxInt64,
+			"code":       `1 + 1`,
+		},
+	})
+	if err != nil || !rHuge.IsError {
+		t.Fatalf("overflowing timeout_ms should fail with IsError:true: res=%+v err=%v", rHuge, err)
+	}
+	outHuge := decodeRunCodeOutput(t, rHuge)
+	if outHuge.Status != string(mode.StatusInvalidInput) {
+		t.Fatalf("overflowing timeout_ms status = %q, want invalid_input", outHuge.Status)
+	}
+
+	// 4. Stuck sync host call exceeding grace destroys named session (both on cancel and timeout);
+	// next call rebuilds with SessionRebuilt: true and accurate notice!
 	rStuck, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name: RunCodeToolName,
 		Arguments: map[string]any{
 			"session":    "work",
-			"timeout_ms": 40,
+			"timeout_ms": 150,
 			"code":       `require("probe").hang()`,
 		},
 	})
-	<-started
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("probe.hang was never entered")
+	}
 	if err != nil || !rStuck.IsError {
 		t.Fatalf("stuck call should fail with IsError:true: res=%+v err=%v", rStuck, err)
 	}

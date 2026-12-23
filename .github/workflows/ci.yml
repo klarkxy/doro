@@ -29,16 +29,27 @@ jobs:
         run: |
           set -euo pipefail
 
-          # 1. Runtime module (mode/) guardrails: no goja_nodejs, no MCP SDK, no direct goja imports on boundary packages.
-          mode_deps="$(cd mode && go list -deps ./...)"
-          if grep -Eq '^github\.com/dop251/goja_nodejs(/|$)' <<< "$mode_deps"; then
-            echo "ERROR: forbidden dependency github.com/dop251/goja_nodejs detected in mode/ module:"
-            grep -E '^github\.com/dop251/goja_nodejs(/|$)' <<< "$mode_deps"
+          # 1. Runtime module (mode/) guardrails: sole direct dep is goja; no goja_nodejs, MCP, model SDKs, ACP, or TUI deps; no direct goja imports on boundary packages.
+          mode_direct_deps="$(cd mode && go mod edit -json | jq -r '.Require[]? | select((.Indirect // false) | not) | .Path' | sort)"
+          if [ "$mode_direct_deps" != "github.com/dop251/goja" ]; then
+            echo "ERROR: mode/go.mod must only directly require github.com/dop251/goja, got:"
+            echo "$mode_direct_deps"
             exit 1
           fi
-          if grep -Eq '^github\.com/modelcontextprotocol/' <<< "$mode_deps"; then
-            echo "ERROR: MCP SDK must not enter mode/ runtime module:"
-            grep -E '^github\.com/modelcontextprotocol/' <<< "$mode_deps"
+
+          forbidden_pattern='^(github\.com/dop251/goja_nodejs|github\.com/modelcontextprotocol|github\.com/openai|github\.com/anthropics|github\.com/sashabaranov/go-openai|google\.golang\.org/genai|github\.com/charmbracelet|github\.com/rivo/tview|github\.com/gdamore/tcell|github\.com/jroimartin/gocui)(/|$)|agent-client-protocol|agentclientprotocol|(^|/)acp(/|$)'
+
+          mode_gomod_reqs="$(cd mode && go mod edit -json | jq -r '.Require[]?.Path')"
+          if grep -Eiq "$forbidden_pattern" <<< "$mode_gomod_reqs"; then
+            echo "ERROR: forbidden dependency detected in mode/go.mod:"
+            grep -Ei "$forbidden_pattern" <<< "$mode_gomod_reqs"
+            exit 1
+          fi
+
+          mode_deps="$(cd mode && go list -deps ./...)"
+          if grep -Eiq "$forbidden_pattern" <<< "$mode_deps"; then
+            echo "ERROR: forbidden dependency detected in mode/ module:"
+            grep -Ei "$forbidden_pattern" <<< "$mode_deps"
             exit 1
           fi
 
@@ -81,12 +92,20 @@ jobs:
       - name: Cross-build static doro binaries (CGO_ENABLED=0)
         run: |
           set -euo pipefail
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /tmp/doro-windows-amd64.exe .
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/doro-linux-amd64 .
+          commit="$(git rev-parse --short HEAD)"
+          build_date="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          ldflags="-s -w -X main.version=v0.1.0-ci -X main.commit=${commit} -X main.buildDate=${build_date}"
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "$ldflags" -o /tmp/doro-windows-amd64.exe .
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$ldflags" -o /tmp/doro-linux-amd64 .
           ls -lh /tmp/doro-windows-amd64.exe /tmp/doro-linux-amd64
 
       - name: Run linux/amd64 doro smoke binary
         run: |
           set -euo pipefail
-          /tmp/doro-linux-amd64 version
+          commit="$(git rev-parse --short HEAD)"
+          ver_out="$(/tmp/doro-linux-amd64 version)"
+          echo "$ver_out"
+          grep -Fq "doro v0.1.0-ci (" <<< "$ver_out"
+          grep -Fq "commit ${commit}" <<< "$ver_out"
+          ! grep -Fq ", debug)" <<< "$ver_out"
           /tmp/doro-linux-amd64 smoke

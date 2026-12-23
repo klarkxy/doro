@@ -122,8 +122,7 @@ func TestSession_AsyncHostFuncsPromiseAllAndModulePath(t *testing.T) {
 	}
 
 	sess, err := session.New(session.Options{
-		DefaultTimeout: 5 * time.Second,
-		Modules:        reg,
+		Modules: reg,
 	})
 	if err != nil {
 		t.Fatalf("session.New: %v", err)

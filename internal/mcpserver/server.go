@@ -26,6 +26,12 @@ const (
 	// DefaultMaxSessions is the default cap on concurrent named sessions.
 	DefaultMaxSessions = 16
 
+	// DefaultTimeout is the default per-call execution timeout for doro mcp (120s).
+	DefaultTimeout = 120 * time.Second
+
+	// DefaultMaxLogBytes is the default foreground/background log budget for doro mcp (32 KiB).
+	DefaultMaxLogBytes = 32 * 1024
+
 	maxTimedOutHistory = 1024
 )
 
@@ -55,13 +61,21 @@ type Config struct {
 	// MaxSessions bounds the number of active named sessions. Zero uses DefaultMaxSessions (16).
 	MaxSessions int
 
-	// Timeout bounds each run_code execution. Zero uses mode.DefaultTimeout (30s).
+	// Timeout bounds each run_code execution. Zero uses DefaultTimeout (120s)
+	// unless NoTimeout is true.
 	Timeout time.Duration
+
+	// NoTimeout disables the default per-call timeout (equivalent to --timeout 0).
+	NoTimeout bool
+
+	// InterruptGrace optionally overrides soft-interrupt grace duration before
+	// destroying an unresponsive session. Zero uses mode.DefaultInterruptGrace.
+	InterruptGrace time.Duration
 
 	// MaxResultBytes bounds serialized JSON results and previews. Zero uses mode.DefaultMaxResultBytes (64 KiB).
 	MaxResultBytes int
 
-	// MaxLogBytes bounds foreground logs and background_logs buffers. Zero uses mode.DefaultMaxLogBytes (16 KiB).
+	// MaxLogBytes bounds foreground logs and background_logs buffers. Zero uses DefaultMaxLogBytes (32 KiB).
 	MaxLogBytes int
 
 	// ModuleLimits optionally bounds CommonJS loading depth, count, and total bytes per session.
@@ -74,9 +88,10 @@ type Config struct {
 
 // RunCodeInput defines the MCP input schema for the run_code tool.
 type RunCodeInput struct {
-	Code    string         `json:"code" jsonschema:"JavaScript source code to evaluate in the session"`
-	Inputs  map[string]any `json:"inputs,omitempty" jsonschema:"Optional JSON object exposed to the script as per-turn inputs"`
-	Session string         `json:"session,omitempty" jsonschema:"Optional named session to persist variables across calls; omit for an ephemeral one-shot window"`
+	Code      string         `json:"code" jsonschema:"JavaScript source code to evaluate in the session"`
+	Inputs    map[string]any `json:"inputs,omitempty" jsonschema:"Optional JSON object exposed to the script as per-turn inputs"`
+	Session   string         `json:"session,omitempty" jsonschema:"Optional named session to persist variables across calls; omit for an ephemeral one-shot window"`
+	TimeoutMS *int64         `json:"timeout_ms,omitempty" jsonschema:"Optional per-call execution timeout in milliseconds (0 = no timeout; overrides server default)"`
 }
 
 // RunCodeOutput defines the structured JSON response for the run_code tool.
@@ -85,6 +100,7 @@ type RunCodeOutput struct {
 	SessionID               string          `json:"session_id,omitempty"`
 	SessionRebuilt          bool            `json:"session_rebuilt,omitempty"`
 	Notice                  string          `json:"notice,omitempty"`
+	StatePartial            bool            `json:"state_partial,omitempty"`
 	SessionClosed           bool            `json:"session_closed,omitempty"`
 	Status                  string          `json:"status"`
 	HasResult               bool            `json:"has_result"`
@@ -104,11 +120,12 @@ type RunCodeOutput struct {
 
 // Server exposes doro mode over MCP stdio with a single run_code tool.
 type Server struct {
-	cfg         Config
-	modeOpts    mode.Options
-	maxSessions int
-	debugRec    *debuglog.Recorder
-	mcpServer   *mcp.Server
+	cfg            Config
+	modeOpts       mode.Options
+	defaultTimeout time.Duration
+	maxSessions    int
+	debugRec       *debuglog.Recorder
+	mcpServer      *mcp.Server
 
 	mu       sync.Mutex
 	sessions map[string]*mode.Session
@@ -125,7 +142,7 @@ func New(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("invalid --max-sessions %d: must be >= 1", cfg.MaxSessions)
 	}
 	if cfg.Timeout < 0 {
-		return nil, fmt.Errorf("invalid --timeout %s: must be > 0", cfg.Timeout)
+		return nil, fmt.Errorf("invalid --timeout %s: must be >= 0", cfg.Timeout)
 	}
 	if cfg.MaxResultBytes < 0 {
 		return nil, fmt.Errorf("invalid --max-result-bytes %d: must be > 0", cfg.MaxResultBytes)
@@ -139,8 +156,10 @@ func New(cfg Config) (*Server, error) {
 		maxSessions = DefaultMaxSessions
 	}
 	timeout := cfg.Timeout
-	if timeout == 0 {
-		timeout = mode.DefaultTimeout
+	if cfg.NoTimeout {
+		timeout = 0
+	} else if timeout == 0 {
+		timeout = DefaultTimeout
 	}
 	maxResultBytes := cfg.MaxResultBytes
 	if maxResultBytes == 0 {
@@ -148,7 +167,7 @@ func New(cfg Config) (*Server, error) {
 	}
 	maxLogBytes := cfg.MaxLogBytes
 	if maxLogBytes == 0 {
-		maxLogBytes = mode.DefaultMaxLogBytes
+		maxLogBytes = DefaultMaxLogBytes
 	}
 
 	reg := cfg.Modules
@@ -170,17 +189,18 @@ func New(cfg Config) (*Server, error) {
 	s := &Server{
 		cfg: cfg,
 		modeOpts: mode.Options{
-			DefaultTimeout:        timeout,
+			InterruptGrace:        cfg.InterruptGrace,
 			Modules:               reg,
 			ModuleLimits:          cfg.ModuleLimits,
 			MaxResultBytes:        maxResultBytes,
 			MaxLogBytes:           maxLogBytes,
 			MaxBackgroundLogBytes: maxLogBytes,
 		},
-		maxSessions: maxSessions,
-		debugRec:    cfg.DebugRecorder,
-		sessions:    make(map[string]*mode.Session),
-		timedOut:    make(map[string]bool),
+		defaultTimeout: timeout,
+		maxSessions:    maxSessions,
+		debugRec:       cfg.DebugRecorder,
+		sessions:       make(map[string]*mode.Session),
+		timedOut:       make(map[string]bool),
 	}
 
 	toolDesc, serverInstructions := describeMCPCapabilities(reg, hasLocalModules)
@@ -258,6 +278,11 @@ var runCodeInputSchema = json.RawMessage(`{
 		"session": {
 			"type": "string",
 			"description": "Optional named session to persist variables across calls; omit for an ephemeral one-shot window"
+		},
+		"timeout_ms": {
+			"type": "integer",
+			"minimum": 0,
+			"description": "Optional per-call execution timeout in milliseconds (0 disables timeout; overrides server default)"
 		}
 	},
 	"required": ["code"],
@@ -324,9 +349,33 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 	}
 
 	sessionName := strings.TrimSpace(in.Session)
+	callTimeout := s.defaultTimeout
+	if in.TimeoutMS != nil {
+		if *in.TimeoutMS < 0 {
+			out := RunCodeOutput{
+				Session: sessionName,
+				Status:  string(mode.StatusInvalidInput),
+				Error: &mode.Error{
+					Status:  mode.StatusInvalidInput,
+					Message: fmt.Sprintf("invalid timeout_ms %d: must be >= 0", *in.TimeoutMS),
+				},
+			}
+			if debuglog.Enabled && s.debugRec != nil {
+				s.recordRunCode(start, in, out, true)
+			}
+			return buildToolResult(out, true)
+		}
+		if *in.TimeoutMS == 0 {
+			callTimeout = 0
+		} else {
+			callTimeout = time.Duration(*in.TimeoutMS) * time.Millisecond
+		}
+	}
+
 	req := mode.Request{
-		Code:   in.Code,
-		Inputs: in.Inputs,
+		Code:    in.Code,
+		Inputs:  in.Inputs,
+		Timeout: callTimeout,
 	}
 
 	if sessionName == "" {
@@ -363,8 +412,10 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 	}
 
 	res, err := sess.Submit(ctx, req)
-	if res.Status == mode.StatusTimeout || res.SessionClosed {
+	if res.SessionClosed || sess.Closed() {
 		s.evictNamedSession(sessionName, sess, res.Status == mode.StatusTimeout)
+	} else if (res.Status == mode.StatusTimeout || res.Status == mode.StatusInterrupted) && notice == "" {
+		notice = fmt.Sprintf("Execution stopped mid-turn (%s); partial state may have changed, and named session %q and its variables were preserved.", res.Status, sessionName)
 	}
 
 	out := buildRunCodeOutput(sessionName, res, rebuilt, notice)
@@ -487,6 +538,7 @@ func buildRunCodeOutput(sessionName string, res mode.Result, rebuilt bool, notic
 		SessionID:               res.SessionID,
 		SessionRebuilt:          rebuilt,
 		Notice:                  notice,
+		StatePartial:            res.StatePartial,
 		SessionClosed:           res.SessionClosed,
 		Status:                  string(res.Status),
 		HasResult:               res.HasResult,

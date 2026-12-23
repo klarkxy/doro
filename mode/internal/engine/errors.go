@@ -27,6 +27,7 @@ type EvalError struct {
 	Line     int // 1-based line in user source (0 if unknown)
 	Column   int // 1-based column in user source (0 if unknown)
 	Stack    []StackFrame
+	Stuck    bool // true when an interrupt failed to stop the event loop within InterruptGrace
 	Cause    error
 }
 

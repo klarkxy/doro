@@ -19,6 +19,9 @@ import (
 // overridden by the host.
 const DefaultToolName = "run_code"
 
+// DefaultToolTimeout is the default per-tool JS execution timeout for Agent frontends (30s).
+const DefaultToolTimeout = 30 * time.Second
+
 // defaultToolDescription factually describes the doro mode execution window
 // without prescribing coding style or referencing unmounted capabilities.
 const defaultToolDescription = "Evaluate JavaScript in a persistent window. Top-level const/let/function/class bindings persist across calls and may be redeclared. Return a JSON value via return or a trailing non-assignment expression; console.log writes to logs; optional inputs passes structured JSON for this call."
@@ -861,16 +864,25 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 				return finish(StopPendingVerification, lastText, resEv.SessionClosed, notice, errObj.Message, execErr)
 			}
 
-			// 2. Ctrl+C / cancel during JS execution -> equivalent to timeout (window destroyed, no retry).
-			isCanceled := turnCtx.Err() != nil || execRes.Status == string(mode.StatusCanceled) || errors.Is(execErr, mode.ErrCanceled)
+			// 2. Ctrl+C / cancel during JS execution -> soft interrupt (window survives unless stuck past grace).
+			isCanceled := turnCtx.Err() != nil ||
+				execRes.Status == string(mode.StatusCanceled) ||
+				execRes.Status == string(mode.StatusInterrupted) ||
+				errors.Is(execErr, mode.ErrCanceled) ||
+				(errors.Is(execErr, mode.ErrInterrupted) && !errors.Is(execErr, mode.ErrTimeout))
 			if isCanceled {
 				status := execRes.Status
 				if status == "" || status == StatusCompleted {
-					status = string(mode.StatusCanceled)
+					status = string(mode.StatusInterrupted)
 				}
+				sessClosed := execRes.SessionClosed || runnerClosed()
 				notice := execRes.Notice
 				if notice == "" {
-					notice = "Execution interrupted; the JS window was destroyed and previous variables were lost."
+					if sessClosed {
+						notice = "Execution interrupted and did not stop within grace period; the JS window was destroyed and previous variables were lost."
+					} else {
+						notice = "Execution interrupted mid-turn; the JS window and variables were preserved, though partial state may have changed."
+					}
 				}
 				errObj := execRes.Error
 				if errObj == nil {
@@ -885,7 +897,6 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 						Message: msg,
 					}
 				}
-				sessClosed := execRes.SessionClosed || runnerClosed()
 				resEv := ToolCallResultEvent{
 					CallID:         tc.ID,
 					ToolName:       tc.Name,
@@ -895,6 +906,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 					LogsTruncated:  execRes.LogsTruncated,
 					LogsDropped:    execRes.LogsDropped,
 					Error:          errObj,
+					StatePartial:   execRes.StatePartial,
 					SessionClosed:  sessClosed,
 					SessionRebuilt: execRes.SessionRebuilt,
 					Notice:         notice,
@@ -959,6 +971,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 				LogsTruncated:  execRes.LogsTruncated,
 				LogsDropped:    execRes.LogsDropped,
 				Error:          errObj,
+				StatePartial:   execRes.StatePartial,
 				SessionClosed:  execRes.SessionClosed || runnerClosed(),
 				SessionRebuilt: execRes.SessionRebuilt,
 				Notice:         execRes.Notice,
@@ -1028,6 +1041,7 @@ type toolFeedbackPayload struct {
 	BackgroundLogsTruncated bool            `json:"background_logs_truncated,omitempty"`
 	BackgroundLogsDropped   int             `json:"background_logs_dropped,omitempty"`
 	Error                   *ToolError      `json:"error,omitempty"`
+	StatePartial            bool            `json:"state_partial,omitempty"`
 	SessionClosed           bool            `json:"session_closed,omitempty"`
 	SessionRebuilt          bool            `json:"session_rebuilt,omitempty"`
 	Notice                  string          `json:"notice,omitempty"`
@@ -1047,6 +1061,7 @@ func marshalToolFeedback(ev ToolCallResultEvent, bg *BackgroundLogsEvent) string
 		LogsTruncated:  ev.LogsTruncated,
 		LogsDropped:    ev.LogsDropped,
 		Error:          ev.Error,
+		StatePartial:   ev.StatePartial,
 		SessionClosed:  ev.SessionClosed,
 		SessionRebuilt: ev.SessionRebuilt,
 		Notice:         ev.Notice,

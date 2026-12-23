@@ -34,7 +34,7 @@ const (
 	ExitTimeout = 124
 )
 
-func (a *App) defaultRunScript(ctx context.Context, scriptPath, inputsRaw string, jsonOut bool, modeOpts mode.Options, debugRec *debuglog.Recorder) int {
+func (a *App) defaultRunScript(ctx context.Context, scriptPath, inputsRaw string, jsonOut bool, timeout time.Duration, modeOpts mode.Options, debugRec *debuglog.Recorder) int {
 	var (
 		src []byte
 		err error
@@ -62,9 +62,12 @@ func (a *App) defaultRunScript(ctx context.Context, scriptPath, inputsRaw string
 
 	code := string(src)
 	res, runErr := mode.Run(ctx, modeOpts, mode.Request{
-		Code:   code,
-		Inputs: inputs,
+		Code:    code,
+		Inputs:  inputs,
+		Timeout: timeout,
 	})
+	// mode.Run executes in an ephemeral window that is always closed before returning.
+	res.SessionClosed = true
 	if debuglog.Enabled && debugRec != nil {
 		ev := executionFromModeResult(code, inputs, time.Since(start), res, runErr, false)
 		ev.SessionClosed = true
@@ -218,7 +221,7 @@ func exitCodeForResult(res mode.Result, runErr error) int {
 	switch res.Status {
 	case mode.StatusSyntaxError:
 		return ExitSyntaxError
-	case mode.StatusTimeout, mode.StatusCanceled:
+	case mode.StatusTimeout, mode.StatusCanceled, mode.StatusInterrupted:
 		return ExitTimeout
 	default:
 		return ExitRuntimeError

@@ -10,7 +10,6 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/klarkxy/doro/mode"
 )
@@ -26,8 +25,7 @@ func buildCodingSession(t *testing.T, workDir string) (*mode.Session, func()) {
 		t.Fatalf("Build coding preset: %v", err)
 	}
 	sess, err := mode.New(mode.Options{
-		DefaultTimeout: 15 * time.Second,
-		Modules:        res.Registry,
+		Modules: res.Registry,
 	})
 	if err != nil {
 		_ = res.Close()

@@ -360,55 +360,40 @@ func TestServer_E2E_EphemeralNamedTimeoutRebuildAndErrors(t *testing.T) {
 		t.Fatalf("expected MCP protocol error for unknown tool")
 	}
 
-	// 6. Timeout destroys named session; next call on same name rebuilds with session_rebuilt:true and notice!
+	// 6. Soft timeout preserves named session & variables (SessionClosed: false, StatePartial: true)!
 	tTO, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name: RunCodeToolName,
 		Arguments: map[string]any{
 			"session": "analysis",
-			"code":    "while (true) {}",
+			"code":    "let touchedInTimeout = 77; while (true) {}",
 		},
 	})
 	if err != nil || !tTO.IsError {
 		t.Fatalf("timeout should return tool IsError:true: res=%+v err=%v", tTO, err)
 	}
 	outTO := decodeRunCodeOutput(t, tTO)
-	if outTO.Status != "timeout" || !outTO.SessionClosed || outTO.SessionID != outT1.SessionID {
-		t.Fatalf("timeout output mismatch: %+v", outTO)
+	if outTO.Status != "timeout" || outTO.SessionClosed || !outTO.StatePartial || outTO.SessionID != outT1.SessionID {
+		t.Fatalf("soft timeout output mismatch: %+v", outTO)
 	}
-	if srv.ActiveSessions() != 0 {
-		t.Fatalf("timed-out session should be evicted, got ActiveSessions=%d", srv.ActiveSessions())
+	if srv.ActiveSessions() != 1 {
+		t.Fatalf("soft-timed-out session should remain active, got ActiveSessions=%d", srv.ActiveSessions())
 	}
 
-	tRebuild, err := cs.CallTool(ctx, &mcp.CallToolParams{
+	// Subsequent call on the same named session still sees prior variables and same SessionID!
+	tSurvive, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name: RunCodeToolName,
 		Arguments: map[string]any{
 			"session": "analysis",
-			"code":    "typeof failures",
+			"code":    "[failures.length, touchedInTimeout]",
 		},
 	})
-	if err != nil || tRebuild.IsError {
-		t.Fatalf("post-timeout rebuild call failed: res=%+v err=%v", tRebuild, err)
+	if err != nil || tSurvive.IsError {
+		t.Fatalf("post-soft-timeout call failed: res=%+v err=%v", tSurvive, err)
 	}
-	outRebuild := decodeRunCodeOutput(t, tRebuild)
-	if !outRebuild.SessionRebuilt || outRebuild.SessionID == "" || outRebuild.SessionID == outT1.SessionID ||
-		outRebuild.Result != "undefined" || !strings.Contains(strings.ToLower(outRebuild.Notice), "lost") {
-		t.Fatalf("rebuild output mismatch: %+v", outRebuild)
-	}
-
-	// Subsequent call after rebuild clears session_rebuilt and notice.
-	tAfter, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name: RunCodeToolName,
-		Arguments: map[string]any{
-			"session": "analysis",
-			"code":    "1 + 1",
-		},
-	})
-	if err != nil || tAfter.IsError {
-		t.Fatalf("post-rebuild call failed: res=%+v err=%v", tAfter, err)
-	}
-	outAfter := decodeRunCodeOutput(t, tAfter)
-	if outAfter.SessionRebuilt || outAfter.Notice != "" || outAfter.SessionID != outRebuild.SessionID {
-		t.Fatalf("post-rebuild follow-up mismatch: %+v", outAfter)
+	outSurvive := decodeRunCodeOutput(t, tSurvive)
+	if outSurvive.SessionRebuilt || outSurvive.SessionID != outT1.SessionID ||
+		!reflect.DeepEqual(outSurvive.Result, []any{float64(1), float64(77)}) {
+		t.Fatalf("post-soft-timeout survival mismatch: %+v", outSurvive)
 	}
 
 	// 7. --max-sessions cap (MaxSessions=2): "analysis" is #1, "second" is #2, "third" must fail cleanly.

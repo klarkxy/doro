@@ -11,16 +11,16 @@ import (
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
-// Default session limits per v0.1 contract.
+// Default session limits (physical safety valves; execution deadlines belong to callers/frontends).
 const (
-	// DefaultTimeout is applied to Submit calls that have neither Request.Timeout
-	// nor a deadline on ctx when Options.DefaultTimeout is zero.
-	DefaultTimeout = 30 * time.Second
+	// DefaultInterruptGrace is the default grace period a soft interrupt waits for
+	// the event loop to stop before escalating to session destruction.
+	DefaultInterruptGrace = engine.DefaultInterruptGrace
 
 	// DefaultMaxResultBytes is the default maximum byte size for JSON results and previews (64 KiB).
 	DefaultMaxResultBytes = engine.DefaultMaxResultBytes
 
-	// DefaultMaxCallStackSize is the default maximum JS function call depth per session (256).
+	// DefaultMaxCallStackSize is the default maximum JS function call depth per session (1024).
 	DefaultMaxCallStackSize = engine.DefaultMaxCallStackSize
 
 	// DefaultMaxLogBytes is the default maximum byte size for per-turn foreground console logs (16 KiB).
@@ -38,6 +38,7 @@ const (
 	StatusInvalidInput Status = "invalid_input"
 	StatusSyntaxError  Status = "syntax_error"
 	StatusRuntimeError Status = "runtime_error"
+	StatusInterrupted  Status = "interrupted"
 	StatusTimeout      Status = "timeout"
 	StatusCanceled     Status = "canceled"
 	StatusClosed       Status = "closed"
@@ -51,10 +52,16 @@ var (
 	// ErrRuntime indicates an uncaught JS exception or rejected Promise during execution.
 	ErrRuntime = errors.New("doro: runtime error")
 
-	// ErrTimeout indicates execution exceeded its deadline and the session was destroyed.
+	// ErrInterrupted indicates execution was interrupted mid-turn; the session and
+	// variables survive unless SessionClosed is true (partial state may have changed).
+	ErrInterrupted = errors.New("doro: execution interrupted")
+
+	// ErrTimeout indicates execution exceeded its caller-supplied deadline.
+	// The session survives unless execution could not stop within InterruptGrace (SessionClosed: true).
 	ErrTimeout = errors.New("doro: execution timed out")
 
-	// ErrCanceled indicates execution was canceled by context and the session was destroyed.
+	// ErrCanceled indicates execution was canceled by context.
+	// The session survives unless execution could not stop within InterruptGrace (SessionClosed: true).
 	ErrCanceled = errors.New("doro: execution canceled")
 
 	// ErrClosed indicates the session has already been closed or was closed during execution.
@@ -93,17 +100,27 @@ func (e *Error) Error() string {
 }
 
 func (e *Error) Unwrap() []error {
-	sentinel := statusSentinel(e.Status)
-	if sentinel == nil {
-		if e.Cause == nil {
-			return nil
+	var out []error
+	add := func(err error) {
+		if err == nil {
+			return
 		}
-		return []error{e.Cause}
+		for _, existing := range out {
+			if existing == err {
+				return
+			}
+		}
+		out = append(out, err)
 	}
-	if e.Cause == nil || e.Cause == sentinel {
-		return []error{sentinel}
+	add(statusSentinel(e.Status))
+	switch e.Status {
+	case StatusInterrupted:
+		add(ErrCanceled)
+	case StatusTimeout, StatusCanceled:
+		add(ErrInterrupted)
 	}
-	return []error{sentinel, e.Cause}
+	add(e.Cause)
+	return out
 }
 
 func statusSentinel(st Status) error {
@@ -114,6 +131,8 @@ func statusSentinel(st Status) error {
 		return ErrSyntax
 	case StatusRuntimeError:
 		return ErrRuntime
+	case StatusInterrupted:
+		return ErrInterrupted
 	case StatusTimeout:
 		return ErrTimeout
 	case StatusCanceled:
@@ -134,16 +153,20 @@ type LogEntry struct {
 }
 
 // Options configures a new Session.
+// Deadlines are no longer enforced by Session by default; callers supply deadlines
+// via Submit's ctx or Request.Timeout.
 type Options struct {
-	// DefaultTimeout is applied to Submit calls that have neither Request.Timeout
-	// nor a deadline on ctx. Zero uses DefaultTimeout (30s).
-	DefaultTimeout time.Duration
+	// InterruptGrace bounds how long soft-interrupt waits for the JS event loop to
+	// stop before destroying the session (e.g. when stuck in a synchronous host call).
+	// Zero uses DefaultInterruptGrace (150ms).
+	InterruptGrace time.Duration
 
 	// Modules provides an optional controlled module registry exposed to require().
 	Modules modules.Registry
 
 	// InputLimits bounds nesting depth and estimated byte size of structured values
-	// crossing the Go <-> JS boundary. Zero values use defaults (depth 32, 1 MiB).
+	// crossing the Go <-> JS boundary. Zero values use defaults (depth 128, 32 MiB);
+	// negative values (UnlimitedInputLimit) disable the corresponding cap.
 	InputLimits InputLimits
 
 	// ModuleLimits bounds CommonJS module loading depth, distinct module count,
@@ -155,7 +178,7 @@ type Options struct {
 	MaxResultBytes int
 
 	// MaxCallStackSize bounds maximum JS function call depth per session.
-	// Zero or negative values use DefaultMaxCallStackSize (256).
+	// Zero or negative values use DefaultMaxCallStackSize (1024).
 	MaxCallStackSize int
 
 	// MaxLogBytes bounds per-turn foreground console logs. Zero uses DefaultMaxLogBytes (16 KiB).
@@ -189,17 +212,18 @@ type Result struct {
 	BackgroundLogs          []LogEntry `json:"background_logs,omitempty"`
 	BackgroundLogsTruncated bool       `json:"background_logs_truncated,omitempty"`
 	BackgroundLogsDropped   int        `json:"background_logs_dropped,omitempty"`
+	StatePartial            bool       `json:"state_partial,omitempty"`
 	SessionClosed           bool       `json:"session_closed,omitempty"`
 	Error                   *Error     `json:"error,omitempty"`
 }
 
 // Session is a host-facing persistent JS execution window.
 // Only one foreground Submit runs at a time; concurrent submits return ErrBusy.
-// Execution timeout or cancellation destroys the session to avoid partial/corrupted state.
+// Execution interruption uses soft-interrupt first (preserving session & variables),
+// escalating to session destruction only if the event loop cannot stop within InterruptGrace.
 type Session struct {
-	id             string
-	rt             *engine.Runtime
-	defaultTimeout time.Duration
+	id string
+	rt *engine.Runtime
 
 	mu       sync.Mutex
 	busy     bool
@@ -210,10 +234,6 @@ type Session struct {
 
 // New creates a new persistent JS Session with a unique, non-reusable instance ID.
 func New(opts Options) (*Session, error) {
-	defaultTimeout := opts.DefaultTimeout
-	if defaultTimeout <= 0 {
-		defaultTimeout = DefaultTimeout
-	}
 	maxLogBytes := opts.MaxLogBytes
 	if maxLogBytes <= 0 {
 		maxLogBytes = DefaultMaxLogBytes
@@ -224,10 +244,9 @@ func New(opts Options) (*Session, error) {
 	}
 
 	s := &Session{
-		id:             newSessionID(),
-		defaultTimeout: defaultTimeout,
-		turnLogs:       newBoundedLogBuffer(maxLogBytes),
-		bgLogs:         newBoundedLogBuffer(maxBgLogBytes),
+		id:       newSessionID(),
+		turnLogs: newBoundedLogBuffer(maxLogBytes),
+		bgLogs:   newBoundedLogBuffer(maxBgLogBytes),
 	}
 
 	rt, err := engine.NewRuntime(engine.RuntimeOptions{
@@ -236,6 +255,7 @@ func New(opts Options) (*Session, error) {
 		ModuleLimits:     opts.ModuleLimits,
 		MaxResultBytes:   opts.MaxResultBytes,
 		MaxCallStackSize: opts.MaxCallStackSize,
+		InterruptGrace:   opts.InterruptGrace,
 		OnConsole: func(entry engine.ConsoleEntry) {
 			s.appendConsole(LogEntry{Level: entry.Level, Message: entry.Message}, entry.Background)
 		},
@@ -366,14 +386,8 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 
 	execCtx := ctx
 	var cancel context.CancelFunc
-	timeout := req.Timeout
-	if timeout <= 0 {
-		if _, hasDeadline := ctx.Deadline(); !hasDeadline && s.defaultTimeout > 0 {
-			timeout = s.defaultTimeout
-		}
-	}
-	if timeout > 0 {
-		execCtx, cancel = context.WithTimeout(ctx, timeout)
+	if req.Timeout > 0 {
+		execCtx, cancel = context.WithTimeout(ctx, req.Timeout)
 		defer cancel()
 	}
 
@@ -403,7 +417,7 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 }
 
 func (s *Session) mapSubmitError(execCtx context.Context, err error, bgSnap logSnapshot, finishTurn func() logSnapshot) (Result, error) {
-	makeErrorResult := func(turnSnap logSnapshot, se *Error) (Result, error) {
+	makeErrorResult := func(turnSnap logSnapshot, se *Error, partial bool) (Result, error) {
 		return Result{
 			SessionID:               s.id,
 			Status:                  se.Status,
@@ -413,6 +427,7 @@ func (s *Session) mapSubmitError(execCtx context.Context, err error, bgSnap logS
 			BackgroundLogs:          bgSnap.entries,
 			BackgroundLogsTruncated: bgSnap.truncated,
 			BackgroundLogsDropped:   bgSnap.dropped,
+			StatePartial:            partial,
 			SessionClosed:           se.SessionClosed,
 			Error:                   se,
 		}, se
@@ -426,7 +441,7 @@ func (s *Session) mapSubmitError(execCtx context.Context, err error, bgSnap logS
 			SessionClosed: true,
 			Cause:         err,
 		}
-		return makeErrorResult(turnSnap, se)
+		return makeErrorResult(turnSnap, se, false)
 	}
 
 	if errors.Is(err, engine.ErrInvalidInput) {
@@ -436,7 +451,7 @@ func (s *Session) mapSubmitError(execCtx context.Context, err error, bgSnap logS
 			Message: err.Error(),
 			Cause:   err,
 		}
-		return makeErrorResult(turnSnap, se)
+		return makeErrorResult(turnSnap, se, false)
 	}
 
 	var ev *engine.EvalError
@@ -452,33 +467,55 @@ func (s *Session) mapSubmitError(execCtx context.Context, err error, bgSnap logS
 				Column:   ev.Column,
 				Cause:    ev,
 			}
-			return makeErrorResult(turnSnap, se)
+			return makeErrorResult(turnSnap, se, false)
 
 		case engine.ErrKindInterrupted:
-			// Timeout or cancellation destroys the entire session per v0.1 contract.
-			// Close while s.busy is still held so no concurrent Submit can slip into a doomed session.
-			_ = s.Close()
-			turnSnap := finishTurn()
-			status := StatusCanceled
-			msg := ev.Message
 			cause := ev.Cause
 			if cause == nil {
 				cause = execCtx.Err()
 			}
-			if errors.Is(cause, context.DeadlineExceeded) || errors.Is(execCtx.Err(), context.DeadlineExceeded) {
+			isTimeout := errors.Is(cause, context.DeadlineExceeded) || errors.Is(execCtx.Err(), context.DeadlineExceeded)
+			rawMsg := ev.Message
+			if rawMsg == "" && cause != nil {
+				rawMsg = cause.Error()
+			}
+
+			if !ev.Stuck {
+				// Soft interrupt succeeded within InterruptGrace: keep session and variables alive.
+				turnSnap := finishTurn()
+				status := StatusInterrupted
+				if isTimeout {
+					status = StatusTimeout
+				}
+				se := &Error{
+					Status:        status,
+					Message:       "execution interrupted mid-turn (partial state may have changed): " + rawMsg,
+					Filename:      ev.Filename,
+					SessionClosed: false,
+					Cause:         cause,
+				}
+				return makeErrorResult(turnSnap, se, true)
+			}
+
+			// Hard escalation: runtime failed to stop within InterruptGrace (e.g. stuck sync host call).
+			// Close while s.busy is held, detaching immediately since grace was already spent.
+			_ = s.closeWithWait(0)
+			turnSnap := finishTurn()
+			status := StatusCanceled
+			if isTimeout {
 				status = StatusTimeout
-				if msg == "" {
-					msg = context.DeadlineExceeded.Error()
+				if rawMsg == "" {
+					rawMsg = context.DeadlineExceeded.Error()
 				}
 			}
 			se := &Error{
 				Status:        status,
-				Message:       msg,
+				Message:       rawMsg + " (runtime unresponsive within interrupt grace; session destroyed)",
 				Filename:      ev.Filename,
 				SessionClosed: true,
 				Cause:         cause,
 			}
-			return makeErrorResult(turnSnap, se)
+			return makeErrorResult(turnSnap, se, true)
 
 		default:
 			turnSnap := finishTurn()
@@ -491,7 +528,7 @@ func (s *Session) mapSubmitError(execCtx context.Context, err error, bgSnap logS
 				Stack:    convertStack(ev.Stack),
 				Cause:    ev,
 			}
-			return makeErrorResult(turnSnap, se)
+			return makeErrorResult(turnSnap, se, false)
 		}
 	}
 
@@ -501,7 +538,7 @@ func (s *Session) mapSubmitError(execCtx context.Context, err error, bgSnap logS
 		Message: err.Error(),
 		Cause:   err,
 	}
-	return makeErrorResult(turnSnap, se)
+	return makeErrorResult(turnSnap, se, false)
 }
 
 func convertStack(frames []engine.StackFrame) []StackFrame {
@@ -533,6 +570,21 @@ func (s *Session) Close() error {
 
 	if s.rt != nil {
 		s.rt.Close()
+	}
+	return nil
+}
+
+func (s *Session) closeWithWait(wait time.Duration) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	s.mu.Unlock()
+
+	if s.rt != nil {
+		s.rt.CloseTimeout(wait)
 	}
 	return nil
 }

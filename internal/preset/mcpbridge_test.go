@@ -135,8 +135,7 @@ func TestMCPBridgeStreamableHTTPRegisterCallAndClose(t *testing.T) {
 	}
 
 	sess, err := mode.New(mode.Options{
-		DefaultTimeout: 10 * time.Second,
-		Modules:        reg,
+		Modules: reg,
 	})
 	if err != nil {
 		_ = bridge.Close()

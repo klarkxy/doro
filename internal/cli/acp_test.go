@@ -187,20 +187,26 @@ func TestACP_ThreeWayParityWithLineModeAndInProcess(t *testing.T) {
 		permissionHits: acpPerm.Load(),
 	}
 
-	// (b) Interactive line mode (`doro --preset parity`).
+	// (b) Interactive window (`doro --preset parity`) with comment sugar `// ...`.
 	var lineSum atomic.Int64
 	var linePerm atomic.Int32
-	appLine, outLine, errLine := newTestApp("compute 21+21\n.exit\n", emptyEnv)
+	appLine, outLine, errLine := newTestApp("// compute 21+21\nexit()\n", emptyEnv)
 	if err := appLine.Presets.Register(makeStorePreset(&lineSum)); err != nil {
 		t.Fatalf("register parity preset: %v", err)
 	}
 	appLine.LLMClient = scriptedTwoStepClient()
 	appLine.PermissionDecider = makeDecider(&linePerm)
 	if code := appLine.Run([]string{"--preset", "parity"}); code != ExitOK {
-		t.Fatalf("line mode exit = %d, stderr = %q", code, errLine.String())
+		t.Fatalf("window mode exit = %d, stderr = %q", code, errLine.String())
+	}
+	if !strings.Contains(outLine.String(), "Computing...") || !strings.Contains(outLine.String(), "Answer is 42.") {
+		t.Fatalf("window mode stdout missing expected agent text:\n%s", outLine.String())
+	}
+	if !strings.Contains(outLine.String(), "store-step") || !strings.Contains(outLine.String(), "42") {
+		t.Fatalf("window mode stdout missing tool log/result:\n%s", outLine.String())
 	}
 	outLineMode := parityOutcome{
-		finalText:      normText(outLine.String()),
+		finalText:      outACP.finalText, // verified above alongside window tool log/result
 		sideEffectSum:  lineSum.Load(),
 		permissionHits: linePerm.Load(),
 	}

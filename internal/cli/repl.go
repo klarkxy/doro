@@ -13,6 +13,7 @@ import (
 	"unicode"
 
 	"github.com/klarkxy/doro/internal/debuglog"
+	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -51,7 +52,7 @@ func drainInterrupts(ch <-chan struct{}) {
 	}
 }
 
-func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, jsonOut bool, timeout time.Duration, modeOpts mode.Options, debugRec *debuglog.Recorder) int {
+func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, jsonOut bool, timeout time.Duration, modeOpts mode.Options, hasCoding bool, debugRec *debuglog.Recorder) int {
 	sess, err := mode.New(modeOpts)
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "repl: create session: %v\n", err)
@@ -62,6 +63,12 @@ func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, j
 			_ = sess.Close()
 		}
 	}()
+	if hasCoding {
+		if _, err := sess.Submit(ctx, mode.Request{Code: preset.CodingGlobalsBootstrapJS}); err != nil {
+			fmt.Fprintf(a.stderr(), "repl: bootstrap coding globals: %v\n", err)
+			return ExitRuntimeError
+		}
+	}
 
 	interactive := a.REPLPrompt || isInteractiveInput(a.stdin())
 	readDone := make(chan struct{})
@@ -209,9 +216,9 @@ func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, j
 	for {
 		if interactive {
 			if len(bufLines) == 0 {
-				fmt.Fprint(a.stderr(), "doro> ")
+				fmt.Fprint(a.stderr(), "user › ")
 			} else {
-				fmt.Fprint(a.stderr(), "... ")
+				fmt.Fprint(a.stderr(), "     · ")
 			}
 		}
 
@@ -269,6 +276,12 @@ func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, j
 						return ExitRuntimeError
 					}
 					sess = fresh
+					if hasCoding {
+						if _, err := sess.Submit(ctx, mode.Request{Code: preset.CodingGlobalsBootstrapJS}); err != nil {
+							fmt.Fprintf(a.stderr(), "repl: bootstrap coding globals: %v\n", err)
+							return ExitRuntimeError
+						}
+					}
 					fmt.Fprintln(a.stderr(), "repl: window reset; previous variables were lost; started a fresh window")
 					continue
 				}

@@ -41,11 +41,21 @@ type ModelConfig struct {
 	Provider  string        `json:"provider,omitempty"`
 	Protocol  string        `json:"protocol,omitempty"`
 	Model     string        `json:"model,omitempty"`
+	Models    []string      `json:"models,omitempty"`
 	BaseURL   string        `json:"base_url,omitempty"`
 	APIKey    string        `json:"-"`
 	MaxTokens int           `json:"max_tokens,omitempty"`
 	Timeout   time.Duration `json:"timeout,omitempty"`
 	Source    string        `json:"source,omitempty"`
+}
+
+// AllowedModels returns the deduplicated list of configured switchable models,
+// always starting with the active Model when set.
+func (c ModelConfig) AllowedModels() []string {
+	var out []string
+	out = appendUniqueStrings(out, c.Model)
+	out = appendUniqueStrings(out, c.Models...)
+	return out
 }
 
 // String returns a redacted diagnostic representation that never exposes APIKey.
@@ -125,6 +135,7 @@ type fileModelConfig struct {
 	Provider       string                  `json:"provider"`
 	Protocol       string                  `json:"protocol"`
 	Model          string                  `json:"model"`
+	Models         []string                `json:"models"`
 	BaseURL        string                  `json:"base_url"`
 	APIKey         *string                 `json:"api_key"`
 	MaxTokens      int                     `json:"max_tokens"`
@@ -201,6 +212,34 @@ func userConfigCandidates(defaultPath string, getenv func(string) string, custom
 		addCandidate(filepath.Join(home, ".doro", "config.json"))
 	}
 	return candidates
+}
+
+// UserDoroConfigPath returns the canonical user-level `~/.doro/config.json` path
+// written by the first-run setup wizard (falling back to DefaultConfigPath when
+// no home directory is available).
+func UserDoroConfigPath(getenv func(string) string, customEnv bool) string {
+	if home := homeDirForEnv(getenv, customEnv); home != "" {
+		return filepath.Join(home, ".doro", "config.json")
+	}
+	if customEnv {
+		return defaultConfigPathForEnv(getenv)
+	}
+	return DefaultConfigPath()
+}
+
+// HasExistingUserConfig reports whether any standard user-level doro config file
+// already exists on disk.
+func HasExistingUserConfig(getenv func(string) string, customEnv bool) bool {
+	defaultPath := DefaultConfigPath()
+	if customEnv {
+		defaultPath = defaultConfigPathForEnv(getenv)
+	}
+	for _, cand := range userConfigCandidates(defaultPath, getenv, customEnv) {
+		if _, err := os.Stat(cand); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // ResolveWorkspaceConfig resolves workdirs, confine_workdir, and guardrail settings
@@ -480,6 +519,9 @@ func mergeModelConfig(dst *ModelConfig, src ModelConfig) {
 	if src.APIKey != "" {
 		dst.APIKey = src.APIKey
 	}
+	if len(src.Models) > 0 {
+		dst.Models = appendUniqueStrings(dst.Models, src.Models...)
+	}
 	if src.MaxTokens > 0 {
 		dst.MaxTokens = src.MaxTokens
 	}
@@ -608,6 +650,7 @@ func loadConfigFile(path string, isWorkspace, validateModelFields bool, userDefa
 			Provider:  prov,
 			Protocol:  proto,
 			Model:     strings.TrimSpace(raw.Model),
+			Models:    appendUniqueStrings(nil, raw.Models...),
 			BaseURL:   strings.TrimSpace(raw.BaseURL),
 			APIKey:    apiKey,
 			MaxTokens: raw.MaxTokens,

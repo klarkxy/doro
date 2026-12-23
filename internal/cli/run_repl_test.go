@@ -229,9 +229,9 @@ func TestREPL_Issue3EvalSemanticsBackgroundLogsPreviewAndMultiline(t *testing.T)
 		`setTimeout(() => { console.log("bg-fired") }, 15); "armed"`,
 		`await new Promise(r => setTimeout(r, 60)); "draining"`,
 		`"after-bg"`,
-		`.reset`,
+		`session.reset()`,
 		`typeof x`,
-		`.exit`,
+		`exit()`,
 	}, "\n") + "\n"
 
 	app, stdout, stderr := newTestApp(script, emptyEnv)
@@ -242,20 +242,21 @@ func TestREPL_Issue3EvalSemanticsBackgroundLogsPreviewAndMultiline(t *testing.T)
 	outStr := stdout.String()
 	errStr := stderr.String()
 
-	// Cross-turn persistence & redeclaration: 10 then 20.
+	// Cross-turn persistence & redeclaration: 10 then 20; verbatim multiline string & JS literals.
 	outLines := strings.Split(strings.TrimSpace(outStr), "\n")
 	wantSubseq := []string{
 		"10",
 		"20",
 		"100",
 		"42",
-		`"hello\nworld 3"`,
+		"hello",
+		"world 3",
 		"6",
 		"42",
-		`"armed"`,
-		`"draining"`,
-		`"after-bg"`,
-		`"undefined"`,
+		"'armed'",
+		"'draining'",
+		"'after-bg'",
+		"'undefined'",
 	}
 	idx := 0
 	for _, want := range wantSubseq {
@@ -277,21 +278,13 @@ func TestREPL_Issue3EvalSemanticsBackgroundLogsPreviewAndMultiline(t *testing.T)
 	if !strings.Contains(errStr, "constant") {
 		t.Fatalf("expected const read-only TypeError on stderr, got:\n%s", errStr)
 	}
-	// Trailing assignment & declarations report [has_result: false].
-	if !strings.Contains(errStr, "[has_result: false]") {
-		t.Fatalf("expected [has_result: false] display on stderr, got:\n%s", errStr)
-	}
 	// Preview marker displayed for Set.
-	if !strings.Contains(errStr, "[preview]") || !strings.Contains(outStr, "Set") {
+	if !strings.Contains(outStr, "[preview]") || !strings.Contains(outStr, "Set") {
 		t.Fatalf("expected Set preview display, stdout=%q stderr=%q", outStr, errStr)
 	}
-	// Background log from prior timer delivered and labeled.
-	if !strings.Contains(errStr, "[background] bg-fired") {
-		t.Fatalf("expected [background] bg-fired on stderr, got:\n%s", errStr)
-	}
-	// .reset notice displayed.
-	if !strings.Contains(errStr, "window reset") {
-		t.Fatalf("expected window reset notice on stderr, got:\n%s", errStr)
+	// Background log from prior timer delivered on stderr.
+	if !strings.Contains(errStr, "bg-fired") {
+		t.Fatalf("expected bg-fired background log on stderr, got:\n%s", errStr)
 	}
 }
 
@@ -384,7 +377,7 @@ func TestREPL_CtrlCSoftInterruptPreservesWindowAndSecondCtrlCDestroys(t *testing
 	// Turn 5: verify prior variable is undefined in the fresh window, and fresh window works.
 	writeLine(`typeof secret`)
 	writeLine(`const fresh = 7 * 6; fresh`)
-	writeLine(`.exit`)
+	writeLine(`exit()`)
 	_ = pw.Close()
 
 	select {
@@ -393,7 +386,7 @@ func TestREPL_CtrlCSoftInterruptPreservesWindowAndSecondCtrlCDestroys(t *testing
 			t.Fatalf("repl exit = %d, want 0 (stderr=%q)", code, stderr.String())
 		}
 	case <-time.After(4 * time.Second):
-		t.Fatalf("REPL hung after Ctrl+C / .exit; stdout=%q stderr=%q", stdout.String(), stderr.String())
+		t.Fatalf("REPL hung after Ctrl+C / exit(); stdout=%q stderr=%q", stdout.String(), stderr.String())
 	}
 	close(stuckRelease)
 
@@ -406,7 +399,7 @@ func TestREPL_CtrlCSoftInterruptPreservesWindowAndSecondCtrlCDestroys(t *testing
 	}
 
 	outLines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
-	want := []string{`"window-1-only"`, `"window-1-only"`, `"undefined"`, "42"}
+	want := []string{`'window-1-only'`, `'window-1-only'`, `'undefined'`, "42"}
 	if !reflect.DeepEqual(outLines, want) {
 		t.Fatalf("stdout lines = %v, want %v\nstderr:\n%s", outLines, want, errStr)
 	}
@@ -448,17 +441,17 @@ func TestREPL_CtrlCDuringMultilineClearsBufferWithoutDestroyingSession(t *testin
 	}
 
 	writeLine(`const survivor = "still-here"`)
-	waitStderr("[has_result: false]")
+	waitStderr(`const survivor = "still-here"`)
 
-	// Start a multiline block, wait for continuation prompt "... ", then hit Ctrl+C.
+	// Start a multiline block, wait for continuation prompt "· ", then hit Ctrl+C.
 	writeLine(`function unfinished() {`)
-	waitStderr("... ")
+	waitStderr("· ")
 	interruptCh <- struct{}{}
-	waitStderr("multiline input cleared")
+	waitStderr("input cleared")
 
 	// Session variable must still be intact!
 	writeLine(`survivor`)
-	writeLine(`.exit`)
+	writeLine(`exit()`)
 	_ = pw.Close()
 
 	select {
@@ -470,7 +463,7 @@ func TestREPL_CtrlCDuringMultilineClearsBufferWithoutDestroyingSession(t *testin
 		t.Fatalf("REPL hung")
 	}
 
-	if strings.TrimSpace(stdout.String()) != `"still-here"` {
+	if strings.TrimSpace(stdout.String()) != `'still-here'` {
 		t.Fatalf("session variable lost after multiline Ctrl+C: stdout=%q stderr=%q", stdout.String(), stderr.String())
 	}
 }

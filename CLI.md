@@ -8,12 +8,12 @@
 
 | 命令 | 用途 | 状态 / 计划 |
 | --- | --- | --- |
-| `doro` | 直接打开 IPython 式滚动终端窗口。配置了模型时人与 `doro` 共用同一窗口（注释即指令，代码直接执行）；未配置模型时就是纯 JS REPL | v0.1（当前主干支持需模型配置的行模式；无模型纯 REPL、IPython 式 TUI 与首次运行配置待 [#55](https://github.com/klarkxy/doro/issues/55)、[#80](https://github.com/klarkxy/doro/issues/80) 合入） |
-| `doro -p "..."` | 一次性 Agent 任务。`--json` 逐行输出 NDJSON 事件流，支持 `--timeout 0` 与 `--max-steps 0` | v0.1（基础已实现；收敛提醒与 `--timeout 0`/`--max-steps 0` 待 [#86](https://github.com/klarkxy/doro/issues/86)、[#92](https://github.com/klarkxy/doro/issues/92) 合入） |
-| `doro run task.js [args...]` | 在匿名临时窗口执行脚本，不调用模型；支持参数、stdin、流式输出与 shebang（`#!/usr/bin/env -S doro run`），结束即关闭释放 VM | v0.1（基础已实现；标准库与无超时策略待 [#77](https://github.com/klarkxy/doro/issues/77)、[#78](https://github.com/klarkxy/doro/issues/78)、[#92](https://github.com/klarkxy/doro/issues/92) 合入） |
-| `doro repl` | 不接 Agent 的纯 JS 窗口（待 [#80](https://github.com/klarkxy/doro/issues/80) 合入后与无模型 `doro` 合并并保留为别名） | v0.1（当前主干可用；后续作为别名保留） |
-| `doro mcp` | MCP stdio 服务，仅暴露单工具 `run_code`；显式挂载能力与下游 `--mcp-server`，由 Host 热 VM 池调度多会话并支持两拍归档唤醒 | v0.1（基础已实现；热 VM 池与两拍唤醒等增强待 [#87](https://github.com/klarkxy/doro/issues/87)、[#90](https://github.com/klarkxy/doro/issues/90)–[#93](https://github.com/klarkxy/doro/issues/93) 合入） |
-| `doro acp` | ACP stdio 服务端（v0.1 默认 YOLO，复用同一事件流，`user.ask()` 映射为客户端提问） | v0.1（待实现，[#54](https://github.com/klarkxy/doro/issues/54)） |
+| `doro` | 直接打开 IPython 式滚动终端窗口。配置了模型时人与 `doro` 共用同一窗口（注释即指令，代码直接执行）；未配置模型时就是纯 JS REPL | v0.1（已实现 IPython 式 TUI、无模型纯 REPL、首次运行配置与非 TTY 行模式回退） |
+| `doro -p "..."` | 一次性 Agent 任务。`--json` 逐行输出 NDJSON 事件流，支持 `--timeout 0` 与 `--max-steps 0` | v0.1（已实现，含收敛提醒、无人值守 `user.ask()` 与 `--timeout 0`/`--max-steps 0`） |
+| `doro run task.js [args...]` | 在匿名临时窗口执行脚本，不调用模型；支持参数、stdin、流式输出与 shebang（`#!/usr/bin/env -S doro run`），结束即关闭释放 VM | v0.1（已实现，含 `$`/`cd`/`pwd`/`glob`/`process` 标准宿主层与默认无超时） |
+| `doro repl` | 不接 Agent 的纯 JS 窗口（与无模型 `doro` 共用同一 IPython 式滚动窗口并保留为别名） | v0.1（已实现，保留为无模型纯窗口别名；`--json` 保留逐轮结构化结果） |
+| `doro mcp` | MCP stdio 服务，仅暴露单工具 `run_code`；显式挂载能力与下游 `--mcp-server`，由 Host 热 VM 池调度多会话并支持两拍归档唤醒 | v0.1（已实现，含热 VM 池、冷归档与两拍唤醒） |
+| `doro acp` | ACP stdio 服务端（v0.1 默认 YOLO，复用同一事件流，`user.ask()` 映射为客户端提问） | v0.1（已实现） |
 | `doro code` | 按会话运行的编程形态 | 待排期（[#57](https://github.com/klarkxy/doro/issues/57)） |
 
 内部 Worker 入口不列入用户命令。

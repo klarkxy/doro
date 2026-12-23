@@ -194,13 +194,6 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 		initialHistory = loaded
 	}
 
-	runner, err := newAgentSessionRunner(opts.ModeOptions, opts.DebugRecorder)
-	if err != nil {
-		fmt.Fprintf(a.stderr(), "doro: create session: %v\n", err)
-		return ExitRuntimeError
-	}
-	defer func() { _ = runner.Close() }()
-
 	maxSteps := opts.MaxSteps
 	if maxSteps < 0 {
 		fmt.Fprintf(a.stderr(), "doro: invalid max-steps %d\n", maxSteps)
@@ -225,6 +218,18 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 			}
 		}
 
+		var emitJSON func(any) error
+		if opts.JSON {
+			emitJSON = jsonEncoderLine(a.stdout())
+		}
+
+		win, winRunner, err := buildPrintModeWindowRunner(ctx, opts.ModeOptions, opts.Effective, opts.JSON, emitJSON, opts.DebugRecorder)
+		if err != nil {
+			fmt.Fprintf(a.stderr(), "doro: create window: %v\n", err)
+			return ExitRuntimeError
+		}
+		defer func() { _ = win.Close() }()
+
 		decider := a.PermissionDecider
 		if decider == nil && opts.Confirm {
 			// Non-interactive -p mode never blocks waiting for interactive stdin.
@@ -238,7 +243,7 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 
 		loop, err := agent.NewLoop(agent.Config{
 			Client:            client,
-			Runner:            runner,
+			Runner:            winRunner,
 			Model:             modelName,
 			System:            systemPrompt,
 			MaxTokens:         maxTokens,
@@ -252,7 +257,13 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 			return ExitRuntimeError
 		}
 
-		res, runErr := runAgentTurnWithInterrupt(ctx, opts.InterruptCh, loop, agent.TurnInput{UserMessage: prompt}, a.makeAgentEmitter(opts.JSON), func() { _ = runner.Close() })
+		emitter := a.makeAgentEmitter(opts.JSON)
+		if opts.JSON && emitJSON != nil {
+			emitter = func(ev agent.Event) error {
+				return emitJSON(ev)
+			}
+		}
+		res, runErr := runAgentTurnWithInterrupt(ctx, opts.InterruptCh, loop, agent.TurnInput{UserMessage: prompt}, emitter, func() { _ = winRunner.Close() })
 		if opts.HistoryPath != "" {
 			if saveErr := saveHistoryFile(opts.HistoryPath, loop.History()); saveErr != nil {
 				fmt.Fprintf(a.stderr(), "doro: save --history %q: %v\n", opts.HistoryPath, saveErr)
@@ -265,6 +276,13 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 		}
 		return exitCodeForStopReason(res.StopReason)
 	}
+
+	runner, err := newAgentSessionRunner(opts.ModeOptions, opts.DebugRecorder)
+	if err != nil {
+		fmt.Fprintf(a.stderr(), "doro: create session: %v\n", err)
+		return ExitRuntimeError
+	}
+	defer func() { _ = runner.Close() }()
 
 	// Interactive line mode (`doro`).
 	interactive := a.AgentPrompt || isInteractiveInput(a.stdin())

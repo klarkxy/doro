@@ -34,6 +34,7 @@ type DoroConfig struct {
 	AllowedModels []string
 	// System is the optional system prompt supplied by the host.
 	System            string
+	InitialHistory    []llm.Message
 	MaxTokens         int
 	MaxSteps          int
 	MaxToolCalls      int
@@ -134,7 +135,15 @@ func newDoroParticipant(win *Window, cfg DoroConfig) (*DoroParticipant, error) {
 		maxSteps:              cfg.MaxSteps,
 		maxToolCalls:          cfg.MaxToolCalls,
 		decider:               cfg.PermissionDecider,
+		history:               slices.Clone(cfg.InitialHistory),
 	}, nil
+}
+
+// History returns a shallow clone of the Agent's private conversation history.
+func (d *DoroParticipant) History() []llm.Message {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return slices.Clone(d.history)
 }
 
 // Name returns the Agent participant's actor name (default "doro").

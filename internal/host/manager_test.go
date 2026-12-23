@@ -979,39 +979,107 @@ func TestManager_TwoBeatWakeArchiveStoreResetAndLifecycle(t *testing.T) {
 	mu.Unlock()
 }
 
-// Verify that if a physical VM closes itself during Submit (e.g. mode.Session timeout),
-// Manager cleanly transitions the logical session to StateArchived, frees its hot slot,
-// and attaches a fresh VM (VMGeneration+1) on the next turn.
-func TestManager_VMTimeoutSelfCloseTransitionsToArchivedAndWakesCleanly(t *testing.T) {
+// Verify both #74 soft-interrupt preservation (timeout keeps VM Hot and preserves variables)
+// and physical VM self-closing recovery (transitions cleanly to StateArchived, passes vm=nil
+// to ArchiveStore.Save, frees its hot slot, and wakes with VMGeneration+1).
+func TestManager_SoftInterruptPreservesHotVMAndSelfCloseArchivesCleanly(t *testing.T) {
+	// Part A: #74 soft interrupt keeps the physical VM Hot and preserves top-level variables.
 	mgr, err := host.NewManager(host.Config{MaxHotVMs: 2})
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
 	defer mgr.Close()
 
-	key := host.SessionKey{Name: "timeout-test"}
+	key := host.SessionKey{Name: "soft-timeout-test"}
 	r1, err := mgr.Submit(context.Background(), key, mode.Request{Code: `const kept = 1; kept`}, host.SubmitOptions{})
 	if err != nil || r1.VMGeneration != 1 {
 		t.Fatalf("turn 1 failed: res=%+v err=%v", r1, err)
 	}
 
-	// Trigger VM timeout -> mode.Session closes itself.
 	rTO, err := mgr.Submit(context.Background(), key, mode.Request{
 		Code:    `while (true) {}`,
 		Timeout: 50 * time.Millisecond,
 	}, host.SubmitOptions{})
-	if !errors.Is(err, mode.ErrTimeout) || rTO.State != host.StateArchived {
-		t.Fatalf("expected ErrTimeout + StateArchived, got res=%+v err=%v", rTO, err)
+	if !errors.Is(err, mode.ErrTimeout) || rTO.State != host.StateHot || rTO.Result.SessionClosed {
+		t.Fatalf("expected #74 soft-interrupt timeout keeping StateHot, got res=%+v err=%v", rTO, err)
 	}
-	if st := mgr.Stats(); st.HotVMs != 0 || st.ArchivedSessions != 1 {
+	rAfterSoft, err := mgr.Submit(context.Background(), key, mode.Request{Code: `kept`}, host.SubmitOptions{})
+	if err != nil || rAfterSoft.VMGeneration != 1 || rAfterSoft.Result.Value != int64(1) {
+		t.Fatalf("expected variable preserved after soft interrupt, got res=%+v err=%v", rAfterSoft, err)
+	}
+
+	// Part B: When a physical VM closes itself (e.g. hard destruction), Manager archives it
+	// with vm=nil to ArchiveStore.Save, frees its hot slot, and wakes fresh at VMGeneration=2.
+	var sawNilVMOnSelfClose atomic.Bool
+	store := newMemoryArchiveStore()
+	store.onSave = func(_ context.Context, snap host.PersistedSession, vm host.VM) (*host.ArchiveRecord, error) {
+		if snap.Archive.Reason == host.ArchiveReasonVMClosed && vm == nil {
+			sawNilVMOnSelfClose.Store(true)
+		}
+		return nil, nil
+	}
+
+	var gen atomic.Int32
+	baseFactory := host.ModeVMFactory(mode.Options{})
+	mgr2, err := host.NewManager(host.Config{
+		MaxHotVMs:    2,
+		ArchiveStore: store,
+		VMFactory: func(ctx context.Context, spec host.VMSpec) (host.VM, error) {
+			vm, err := baseFactory(ctx, spec)
+			if err != nil {
+				return nil, err
+			}
+			if gen.Add(1) == 1 {
+				return &selfClosingVM{inner: vm}, nil
+			}
+			return vm, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager 2: %v", err)
+	}
+	defer mgr2.Close()
+
+	key2 := host.SessionKey{Name: "hard-close-test"}
+	rSeed, err := mgr2.Submit(context.Background(), key2, mode.Request{Code: `const legacy = 7; legacy`}, host.SubmitOptions{})
+	if err != nil || rSeed.VMGeneration != 1 {
+		t.Fatalf("seed turn failed: res=%+v err=%v", rSeed, err)
+	}
+
+	rClosed, err := mgr2.Submit(context.Background(), key2, mode.Request{Code: `TRIGGER_SELF_CLOSE`}, host.SubmitOptions{})
+	if !errors.Is(err, mode.ErrClosed) || rClosed.State != host.StateArchived {
+		t.Fatalf("expected ErrClosed + StateArchived on VM self-close, got res=%+v err=%v", rClosed, err)
+	}
+	if !sawNilVMOnSelfClose.Load() {
+		t.Fatalf("expected ArchiveStore.Save to receive vm=nil when archiving an already-closed VM")
+	}
+	if st := mgr2.Stats(); st.HotVMs != 0 || st.ArchivedSessions != 1 {
 		t.Fatalf("hot slot leaked after VM self-close: %+v", st)
 	}
 
-	// Next turn wakes seamlessly with VMGeneration == 2 and same logical SessionID!
-	rWake, err := mgr.Submit(context.Background(), key, mode.Request{Code: `typeof kept`}, host.SubmitOptions{WakePolicy: host.WakeDirect})
-	if err != nil || !rWake.WokeFromArchive || rWake.SessionID != r1.SessionID || rWake.VMGeneration != 2 || rWake.Result.Value != "undefined" {
+	rWake, err := mgr2.Submit(context.Background(), key2, mode.Request{Code: `typeof legacy`}, host.SubmitOptions{WakePolicy: host.WakeDirect})
+	if err != nil || !rWake.WokeFromArchive || rWake.SessionID != rSeed.SessionID || rWake.VMGeneration != 2 || rWake.Result.Value != "undefined" {
 		t.Fatalf("wake after VM self-close failed: res=%+v err=%v", rWake, err)
 	}
+}
+
+type selfClosingVM struct {
+	inner host.VM
+}
+
+func (v *selfClosingVM) ID() string   { return v.inner.ID() }
+func (v *selfClosingVM) Close() error { return v.inner.Close() }
+func (v *selfClosingVM) Closed() bool { return v.inner.Closed() }
+func (v *selfClosingVM) Submit(ctx context.Context, req mode.Request) (mode.Result, error) {
+	if req.Code == "TRIGGER_SELF_CLOSE" {
+		_ = v.inner.Close()
+		return mode.Result{
+			SessionID:     v.inner.ID(),
+			Status:        mode.StatusClosed,
+			SessionClosed: true,
+		}, mode.ErrClosed
+	}
+	return v.inner.Submit(ctx, req)
 }
 
 // Concurrency stress test for acquire / submit / archive / reset / close / sweep / ephemeral races.

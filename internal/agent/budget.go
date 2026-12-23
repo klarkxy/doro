@@ -1,17 +1,22 @@
 package agent
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/klarkxy/doro/internal/llm"
 )
 
-// DefaultMaxSteps is applied when Budget.MaxSteps is zero.
+// DefaultMaxSteps is a recommended finite per-turn step budget for callers
+// that want to cap model/tool iterations.
 const DefaultMaxSteps = 16
 
+// MinMaxStepsForReminder is the minimum MaxSteps budget required to activate
+// near-MaxSteps convergence soft reminders and final-step wrap-up.
+const MinMaxStepsForReminder = 4
+
 // Budget constrains a single RunTurn execution across model steps, tool calls,
-// reported token usage, and wall-clock duration. Zero values mean unlimited
-// (except MaxSteps, which defaults to DefaultMaxSteps when zero).
+// reported token usage, and wall-clock duration. Zero values mean unlimited.
 type Budget struct {
 	MaxSteps       int
 	MaxToolCalls   int
@@ -21,9 +26,60 @@ type Budget struct {
 
 func (b Budget) effectiveMaxSteps() int {
 	if b.MaxSteps <= 0 {
-		return DefaultMaxSteps
+		return 0
 	}
 	return b.MaxSteps
+}
+
+// limitReminderThreshold returns how many remaining steps (inclusive of the
+// current step) trigger near-MaxSteps convergence reminders. Returns 0 when
+// MaxSteps is unlimited or below MinMaxStepsForReminder.
+func limitReminderThreshold(maxSteps int) int {
+	if maxSteps < MinMaxStepsForReminder {
+		return 0
+	}
+	if maxSteps >= 6 {
+		return 3
+	}
+	return 2
+}
+
+// buildLimitReminder constructs the convergence reminder or final-step wrap-up
+// event for upcoming 1-indexed stepNum when maxSteps >= MinMaxStepsForReminder
+// and remaining steps are within the reminder threshold.
+func buildLimitReminder(stepNum, maxSteps int) (LimitReminderEvent, bool) {
+	threshold := limitReminderThreshold(maxSteps)
+	if threshold == 0 || stepNum <= 0 || stepNum > maxSteps {
+		return LimitReminderEvent{}, false
+	}
+	remaining := maxSteps - stepNum + 1
+	if remaining > threshold {
+		return LimitReminderEvent{}, false
+	}
+	if remaining == 1 {
+		return LimitReminderEvent{
+			Step:           stepNum,
+			MaxSteps:       maxSteps,
+			RemainingSteps: 1,
+			FinalStep:      true,
+			ToolsDisabled:  true,
+			Message: fmt.Sprintf(
+				"[System budget notice] This is the final step (%d of %d) and tools are now disabled. Do not attempt to call any tools. Produce your concise, complete final answer now based on all evidence gathered so far, clearly noting anything that remained unverified.",
+				stepNum, maxSteps,
+			),
+		}, true
+	}
+	return LimitReminderEvent{
+		Step:           stepNum,
+		MaxSteps:       maxSteps,
+		RemainingSteps: remaining,
+		FinalStep:      false,
+		ToolsDisabled:  false,
+		Message: fmt.Sprintf(
+			"[System budget notice] You have %d steps remaining (step %d of %d, and the final step will have tools disabled). Stop further exploration and synthesize your final answer from the evidence already gathered. Only run a tool if one last verification is strictly necessary.",
+			remaining, stepNum, maxSteps,
+		),
+	}, true
 }
 
 // usageAccumulator sums provider-reported token counts across steps without

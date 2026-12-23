@@ -10,6 +10,8 @@ import (
 
 const maxSSEEventBytes = 16 << 20 // 16 MiB safety cap per single SSE event
 
+var errSSEEventTooLarge = errors.New("SSE event exceeds maximum size")
+
 // sseEvent represents one Server-Sent Event frame.
 type sseEvent struct {
 	Event string
@@ -83,7 +85,7 @@ func (r *sseReader) Next() (sseEvent, error) {
 
 		totalSize += len(line)
 		if totalSize > maxSSEEventBytes {
-			return sseEvent{}, fmt.Errorf("SSE event exceeds maximum size of %d bytes", maxSSEEventBytes)
+			return sseEvent{}, fmt.Errorf("%w of %d bytes", errSSEEventTooLarge, maxSSEEventBytes)
 		}
 
 		field, value, hasColon := strings.Cut(line, ":")

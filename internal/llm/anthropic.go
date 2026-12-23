@@ -282,9 +282,10 @@ func (c *anthropicClient) consumeStream(ctx context.Context, body io.Reader, emi
 		if errors.Is(err, io.EOF) {
 			if !sawStop {
 				return Response{}, &APIError{
-					Kind:     ErrKindStream,
-					Protocol: ProtocolAnthropic,
-					Message:  "unexpected EOF before message_stop",
+					Kind:      ErrKindStream,
+					Protocol:  ProtocolAnthropic,
+					Message:   "unexpected EOF before message_stop",
+					Transient: true,
 				}
 			}
 			break
@@ -627,17 +628,25 @@ func mapAnthropicStopReason(r string) StopReason {
 	}
 }
 
-func classifyAnthropicEventError(errType string) ErrorKind {
-	switch errType {
-	case "authentication_error", "permission_error":
-		return ErrKindAuth
-	case "rate_limit_error":
-		return ErrKindRateLimit
-	case "invalid_request_error", "not_found_error", "request_too_large":
-		return ErrKindBadRequest
-	case "api_error", "overloaded_error":
-		return ErrKindServer
-	default:
-		return ErrKindStream
+func classifyAnthropicEventError(codes ...string) ErrorKind {
+	for _, raw := range codes {
+		c := strings.ToLower(strings.TrimSpace(raw))
+		if c == "" {
+			continue
+		}
+		if k, ok := classifyNumericStatusCode(c); ok {
+			return k
+		}
+		switch c {
+		case "authentication_error", "permission_error", "invalid_api_key":
+			return ErrKindAuth
+		case "rate_limit_error", "rate_limit_exceeded":
+			return ErrKindRateLimit
+		case "invalid_request_error", "not_found_error", "request_too_large", "context_length_exceeded":
+			return ErrKindBadRequest
+		case "api_error", "overloaded_error", "server_error":
+			return ErrKindServer
+		}
 	}
+	return ErrKindStream
 }

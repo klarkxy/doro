@@ -275,7 +275,7 @@ func (a *App) printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  --protocol <name>       Override API protocol: anthropic | openai | auto (or DORO_PROTOCOL)")
 	fmt.Fprintln(w, "  --history <path>        Load/save conversation history JSON for explicit continuation")
 	fmt.Fprintln(w, "  --confirm               Prompt inline y/n confirmation before each run_code call")
-	fmt.Fprintln(w, "  --max-steps <n>         Maximum model/tool steps per turn (default: 32)")
+	fmt.Fprintln(w, "  --max-steps <n>         Maximum model/tool steps per turn (default: 32; 0 = unlimited)")
 }
 
 func (a *App) runAgent(args []string) int {
@@ -307,7 +307,7 @@ func (a *App) runAgent(args []string) int {
 	fs.StringVar(&baseURLFlag, "base-url", "", "override model API base URL")
 	fs.StringVar(&protocolFlag, "protocol", "", "override model API protocol (anthropic | openai | auto)")
 	fs.IntVar(&maxTokens, "max-tokens", 0, "optional per-step max output tokens")
-	fs.IntVar(&maxSteps, "max-steps", DefaultAgentMaxSteps, "maximum model/tool steps per turn")
+	fs.IntVar(&maxSteps, "max-steps", DefaultAgentMaxSteps, "maximum model/tool steps per turn (0 = unlimited)")
 	fs.IntVar(&maxToolCalls, "max-tool-calls", 0, "optional maximum tool calls per turn (0 = unlimited)")
 	fs.StringVar(&historyPath, "history", "", "optional JSON file to load/save conversation history for explicit continuation")
 	fs.BoolVar(&confirmFlag, "confirm", false, "require inline y/n confirmation before each run_code invocation")
@@ -358,8 +358,8 @@ func (a *App) runAgent(args []string) int {
 		fmt.Fprintf(a.stderr(), "doro: --max-tokens must be >= 0 (got %d)\n", maxTokens)
 		return 2
 	}
-	if maxSteps <= 0 {
-		fmt.Fprintf(a.stderr(), "doro: --max-steps must be > 0 (got %d)\n", maxSteps)
+	if maxSteps < 0 {
+		fmt.Fprintf(a.stderr(), "doro: --max-steps must be >= 0 (got %d)\n", maxSteps)
 		return 2
 	}
 	if maxToolCalls < 0 {

@@ -27,6 +27,10 @@ const (
 	EventPermissionRequest EventType = "permission_request"
 	// EventPermissionReply records the host approval/denial decision (ACP: request_permission response).
 	EventPermissionReply EventType = "permission_reply"
+	// EventLimitReminder reports a near-MaxSteps convergence soft reminder or final-step wrap-up (doro extension).
+	EventLimitReminder EventType = "limit_reminder"
+	// EventStreamRetry reports a bounded backoff retry after a transient model stream error (doro extension).
+	EventStreamRetry EventType = "stream_retry"
 	// EventUsage reports actual model name and nullable provider token usage (doro extension).
 	EventUsage EventType = "usage"
 	// EventTurnEnd signals loop completion or control handoff (ACP: session/prompt response).
@@ -59,6 +63,8 @@ type Event struct {
 	BackgroundLogs    *BackgroundLogsEvent    `json:"background_logs,omitempty"`
 	PermissionRequest *PermissionRequestEvent `json:"permission_request,omitempty"`
 	PermissionReply   *PermissionReplyEvent   `json:"permission_reply,omitempty"`
+	LimitReminder     *LimitReminderEvent     `json:"limit_reminder,omitempty"`
+	StreamRetry       *StreamRetryEvent       `json:"stream_retry,omitempty"`
 	Usage             *UsageEvent             `json:"usage,omitempty"`
 	TurnEnd           *TurnEndEvent           `json:"turn_end,omitempty"`
 }
@@ -121,6 +127,29 @@ type PermissionReplyEvent struct {
 	Decision  PermissionDecision `json:"decision"`
 	Reason    string             `json:"reason,omitempty"`
 	Scope     string             `json:"scope"`
+}
+
+// LimitReminderEvent records a near-MaxSteps convergence prompt or final-step wrap-up.
+type LimitReminderEvent struct {
+	Step           int    `json:"step"`
+	MaxSteps       int    `json:"max_steps"`
+	RemainingSteps int    `json:"remaining_steps"`
+	FinalStep      bool   `json:"final_step,omitempty"`
+	ToolsDisabled  bool   `json:"tools_disabled,omitempty"`
+	Message        string `json:"message"`
+}
+
+// StreamRetryEvent records a bounded retry attempt after a transient model stream error.
+// When HadPartialOutput is true, prior text_delta/thinking_delta events emitted
+// for the same Step were discarded from the turn transcript and consumers
+// buffering per-step output should reset that step's buffer before the retry.
+type StreamRetryEvent struct {
+	Attempt          int           `json:"attempt"`
+	MaxRetries       int           `json:"max_retries"`
+	DelayMs          int64         `json:"delay_ms"`
+	ErrorKind        llm.ErrorKind `json:"error_kind,omitempty"`
+	Error            string        `json:"error"`
+	HadPartialOutput bool          `json:"had_partial_output,omitempty"`
 }
 
 // UsageEvent reports model identity and nullable token metrics from the provider.

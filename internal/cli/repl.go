@@ -10,10 +10,10 @@ import (
 	"os"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/tui"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -288,16 +288,14 @@ func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, j
 			}
 
 			// Explicit backslash line continuation (strip trailing '\' and read next line).
-			lineCont := false
-			if hasTrailingLineContinuation(rawLine) {
-				rawLine = strings.TrimRight(rawLine, " \t")
-				rawLine = rawLine[:len(rawLine)-1]
-				lineCont = true
+			strippedLine, lineCont := tui.StripTrailingLineContinuation(rawLine)
+			if lineCont {
+				rawLine = strippedLine
 			}
 
 			bufLines = append(bufLines, rawLine)
 			combined := strings.Join(bufLines, "\n")
-			if lineCont || isIncompleteJS(combined) {
+			if lineCont || tui.IsIncompleteJS(combined) {
 				continue
 			}
 
@@ -310,265 +308,5 @@ func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, j
 				return exitCode
 			}
 		}
-	}
-}
-
-func hasTrailingLineContinuation(line string) bool {
-	trimmedRight := strings.TrimRight(line, " \t")
-	if !strings.HasSuffix(trimmedRight, `\`) {
-		return false
-	}
-	// Count consecutive trailing backslashes; odd count means an unescaped trailing '\'.
-	count := 0
-	for i := len(trimmedRight) - 1; i >= 0 && trimmedRight[i] == '\\'; i-- {
-		count++
-	}
-	return count%2 == 1
-}
-
-type lexMode int
-
-const (
-	lexNormal lexMode = iota
-	lexSingleQuote
-	lexDoubleQuote
-	lexTemplate
-	lexLineComment
-	lexBlockComment
-	lexRegex
-)
-
-// isIncompleteJS inspects src and reports whether it appears to need additional
-// input lines (unclosed braces/parens/brackets, unclosed template literal, or
-// unclosed block comment). Unmatched closing delimiters return false immediately
-// so syntax errors are submitted and reported instead of hanging.
-func isIncompleteJS(src string) bool {
-	mode := lexNormal
-	parenDepth := 0
-	bracketDepth := 0
-	braceDepth := 0
-
-	// Stack of brace depths where each open `${` inside a template literal began.
-	var templateExprBraces []int
-
-	// Heuristic tracking whether a '/' can start a regex literal rather than division.
-	canStartRegex := true
-	inRegexClass := false
-
-	n := len(src)
-	for i := 0; i < n; i++ {
-		c := src[i]
-
-		switch mode {
-		case lexLineComment:
-			if c == '\n' {
-				mode = lexNormal
-			}
-			continue
-
-		case lexBlockComment:
-			if c == '*' && i+1 < n && src[i+1] == '/' {
-				i++
-				mode = lexNormal
-			}
-			continue
-
-		case lexSingleQuote:
-			if c == '\\' {
-				if i+1 < n {
-					i++
-				}
-				continue
-			}
-			if c == '\'' || c == '\n' {
-				mode = lexNormal
-				canStartRegex = false
-			}
-			continue
-
-		case lexDoubleQuote:
-			if c == '\\' {
-				if i+1 < n {
-					i++
-				}
-				continue
-			}
-			if c == '"' || c == '\n' {
-				mode = lexNormal
-				canStartRegex = false
-			}
-			continue
-
-		case lexRegex:
-			if c == '\\' {
-				if i+1 < n {
-					i++
-				}
-				continue
-			}
-			if c == '\n' {
-				mode = lexNormal
-				inRegexClass = false
-				canStartRegex = false
-				continue
-			}
-			if inRegexClass {
-				if c == ']' {
-					inRegexClass = false
-				}
-				continue
-			}
-			if c == '[' {
-				inRegexClass = true
-				continue
-			}
-			if c == '/' {
-				mode = lexNormal
-				canStartRegex = false
-			}
-			continue
-
-		case lexTemplate:
-			if c == '\\' {
-				if i+1 < n {
-					i++
-				}
-				continue
-			}
-			if c == '`' {
-				mode = lexNormal
-				canStartRegex = false
-				continue
-			}
-			if c == '$' && i+1 < n && src[i+1] == '{' {
-				i++
-				braceDepth++
-				templateExprBraces = append(templateExprBraces, braceDepth)
-				mode = lexNormal
-				canStartRegex = true
-			}
-			continue
-		}
-
-		// lexNormal
-		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
-			continue
-		}
-
-		if c == '/' && i+1 < n {
-			next := src[i+1]
-			if next == '/' {
-				i++
-				mode = lexLineComment
-				continue
-			}
-			if next == '*' {
-				i++
-				mode = lexBlockComment
-				continue
-			}
-		}
-
-		switch c {
-		case '\'':
-			mode = lexSingleQuote
-			continue
-		case '"':
-			mode = lexDoubleQuote
-			continue
-		case '`':
-			mode = lexTemplate
-			continue
-		case '/':
-			if canStartRegex {
-				mode = lexRegex
-				inRegexClass = false
-			} else {
-				canStartRegex = true
-			}
-			continue
-		case '(':
-			parenDepth++
-			canStartRegex = true
-			continue
-		case ')':
-			parenDepth--
-			if parenDepth < 0 {
-				return false
-			}
-			canStartRegex = false
-			continue
-		case '[':
-			bracketDepth++
-			canStartRegex = true
-			continue
-		case ']':
-			bracketDepth--
-			if bracketDepth < 0 {
-				return false
-			}
-			canStartRegex = false
-			continue
-		case '{':
-			braceDepth++
-			canStartRegex = true
-			continue
-		case '}':
-			if len(templateExprBraces) > 0 && templateExprBraces[len(templateExprBraces)-1] == braceDepth {
-				templateExprBraces = templateExprBraces[:len(templateExprBraces)-1]
-				braceDepth--
-				mode = lexTemplate
-				continue
-			}
-			braceDepth--
-			if braceDepth < 0 {
-				return false
-			}
-			canStartRegex = true
-			continue
-		}
-
-		// Identifiers / keywords.
-		if isIdentStart(c) {
-			start := i
-			for i+1 < n && isIdentPart(src[i+1]) {
-				i++
-			}
-			word := src[start : i+1]
-			canStartRegex = isRegexPrefixKeyword(word)
-			continue
-		}
-
-		// Numbers.
-		if c >= '0' && c <= '9' {
-			for i+1 < n && (isIdentPart(src[i+1]) || src[i+1] == '.') {
-				i++
-			}
-			canStartRegex = false
-			continue
-		}
-
-		// Operators & punctuation generally allow a regex literal to follow.
-		canStartRegex = true
-	}
-
-	return mode == lexBlockComment || mode == lexTemplate ||
-		parenDepth > 0 || bracketDepth > 0 || braceDepth > 0
-}
-
-func isIdentStart(c byte) bool {
-	return c == '_' || c == '$' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0x80
-}
-
-func isIdentPart(c byte) bool {
-	return isIdentStart(c) || (c >= '0' && c <= '9') || unicode.IsDigit(rune(c))
-}
-
-func isRegexPrefixKeyword(word string) bool {
-	switch word {
-	case "return", "throw", "case", "in", "of", "instanceof", "typeof", "void", "delete", "new", "await", "yield", "else", "do":
-		return true
-	default:
-		return false
 	}
 }

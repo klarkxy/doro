@@ -195,12 +195,6 @@ func NewEventLoop(cfg EventLoopConfig) *EventLoop {
 	return l
 }
 
-// SetActiveScope updates the active foreground turn scope (0 when no turn is running).
-// For nested/reentrant turns, prefer EnterScope / LeaveScope + RunWithScope.
-func (l *EventLoop) SetActiveScope(scope int64) {
-	l.activeScope.Store(scope)
-}
-
 // EnterScope marks a foreground turn scope as live (in-flight, including while suspended on await).
 func (l *EventLoop) EnterScope(scope int64) {
 	if scope <= 0 {
@@ -445,11 +439,6 @@ func (l *EventLoop) RunWithScope(scope int64, fn func(*goja.Runtime)) bool {
 			fn(vm)
 		})
 	})
-}
-
-// BeginInterrupt registers an active interrupt token and interrupts the VM unconditionally.
-func (l *EventLoop) BeginInterrupt(v any) uint64 {
-	return l.BeginInterruptForScope(0, v)
 }
 
 // BeginInterruptForScope registers an interrupt token and calls vm.Interrupt(v) only when

@@ -68,13 +68,6 @@ func NewInterruptController(grace time.Duration) *InterruptController {
 	return &InterruptController{grace: grace}
 }
 
-// Executing reports whether a turn is currently active.
-func (c *InterruptController) Executing() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.executing
-}
-
 // BeginExecution enters the executing state and returns a cancelable turn
 // context along with a finish callback that MUST be called when execution ends.
 // onHard is invoked at most once if execution escalates to hard destroy.

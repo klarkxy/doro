@@ -186,13 +186,6 @@ func clonePublicTurn(t PublicTurn) PublicTurn {
 	return t
 }
 
-// LastSeq returns the highest allocated turn sequence number (0 if empty).
-func (p *PublicRecord) LastSeq() int64 {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.nextSeq
-}
-
 // LatestAppendedSeq returns the highest TurnSeq actually committed into turns
 // (0 if empty), ignoring reserved-but-not-yet-appended outer turns.
 func (p *PublicRecord) LatestAppendedSeq() int64 {
@@ -241,12 +234,6 @@ func (p *PublicRecord) History(limit int) []PublicTurn {
 		out = append(out, clonePublicTurn(t))
 	}
 	return out
-}
-
-// FormatTurnsForAgent formats newly observed public turns using the exact same
-// screen-aligned folding, logs, and error formatting without a byte cap.
-func (p *PublicRecord) FormatTurnsForAgent(turns []PublicTurn) string {
-	return p.FormatTurnsForAgentWithBudget(turns, 0)
 }
 
 // FormatTurnsForAgentWithBudget formats newly observed public turns using the

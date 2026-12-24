@@ -7,10 +7,6 @@ import (
 	"github.com/klarkxy/doro/internal/llm"
 )
 
-// DefaultMaxSteps is a recommended finite per-turn step budget for callers
-// that want to cap model/tool iterations.
-const DefaultMaxSteps = 16
-
 // MinMaxStepsForReminder is the minimum MaxSteps budget required to activate
 // near-MaxSteps convergence soft reminders and final-step wrap-up.
 const MinMaxStepsForReminder = 4

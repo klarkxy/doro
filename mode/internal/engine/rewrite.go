@@ -3,6 +3,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/dop251/goja"
 	"github.com/dop251/goja/ast"
@@ -25,11 +26,37 @@ type RewrittenProgram struct {
 	LineCount int
 }
 
+const (
+	maxTurnCacheEntries   = 256
+	maxTurnCacheCodeBytes = 64 * 1024
+)
+
+type turnCacheKey struct {
+	filename string
+	userCode string
+}
+
+var (
+	turnCacheMu sync.RWMutex
+	turnCache   = make(map[turnCacheKey]*RewrittenProgram)
+)
+
 // CompileTurn parses, validates, rewrites, and compiles one user submission.
 // Syntax and early static errors are returned before any runtime execution occurs.
 func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 	if filename == "" {
 		filename = "<turn>"
+	}
+	cacheable := len(userCode) <= maxTurnCacheCodeBytes && (filename == "turn-1.js" || filename == "<turn>")
+	var key turnCacheKey
+	if cacheable {
+		key = turnCacheKey{filename: filename, userCode: userCode}
+		turnCacheMu.RLock()
+		if cached, ok := turnCache[key]; ok {
+			turnCacheMu.RUnlock()
+			return cached, nil
+		}
+		turnCacheMu.RUnlock()
 	}
 	userLineCount := countUserLines(userCode)
 	wrapped := wrapperHeader + userCode + wrapperFooter
@@ -79,16 +106,18 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 		}
 	}
 
-	// Static validation pass using goja's own compiler BEFORE rewriting.
-	// Enforces all ECMAScript early errors within a single turn:
-	// duplicate const/let/function/class/var collisions, missing const initializer,
-	// illegal break/continue, invalid await inside non-async nested functions, etc.
-	if _, err := goja.CompileAST(prg, false); err != nil {
-		ev := mapCompileError(filename, userLineCount, err)
-		if looksLikeESM(userCode) {
-			ev.Message = fmt.Sprintf(`%s (hint: ESM import/export syntax is not supported in this window; use CommonJS require("...") instead, or call help() to list available modules)`, ev.Message)
+	// Static validation pass using goja's own compiler BEFORE rewriting, only when
+	// the turn contains declarations or control-flow blocks whose bindings will be
+	// rewritten to __doro_def/__doro_var. Pure expression/return turns are validated
+	// identically by the single post-rewrite CompileAST call below.
+	if needsPreRewriteValidation(fnLit.Body.List) {
+		if _, err := goja.CompileAST(prg, false); err != nil {
+			ev := mapCompileError(filename, userLineCount, err)
+			if looksLikeESM(userCode) {
+				ev.Message = fmt.Sprintf(`%s (hint: ESM import/export syntax is not supported in this window; use CommonJS require("...") instead, or call help() to list available modules)`, ev.Message)
+			}
+			return nil, ev
 		}
-		return nil, ev
 	}
 
 	// Rewrite top-level statements in-place on the AST while preserving original file.Idx positions.
@@ -96,15 +125,39 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 
 	compiled, err := goja.CompileAST(prg, false)
 	if err != nil {
-		return nil, mapCompileError(filename, userLineCount, err)
+		ev := mapCompileError(filename, userLineCount, err)
+		if looksLikeESM(userCode) {
+			ev.Message = fmt.Sprintf(`%s (hint: ESM import/export syntax is not supported in this window; use CommonJS require("...") instead, or call help() to list available modules)`, ev.Message)
+		}
+		return nil, ev
 	}
 
-	return &RewrittenProgram{
+	res := &RewrittenProgram{
 		Program:   compiled,
 		Filename:  filename,
 		UserCode:  userCode,
 		LineCount: userLineCount,
-	}, nil
+	}
+	if cacheable {
+		turnCacheMu.Lock()
+		if len(turnCache) >= maxTurnCacheEntries {
+			clear(turnCache)
+		}
+		turnCache[key] = res
+		turnCacheMu.Unlock()
+	}
+	return res, nil
+}
+
+func needsPreRewriteValidation(stmts []ast.Statement) bool {
+	for _, stmt := range stmts {
+		switch stmt.(type) {
+		case *ast.ExpressionStatement, *ast.ReturnStatement, *ast.EmptyStatement:
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 func rewriteTopLevel(fnLit *ast.FunctionLiteral) {

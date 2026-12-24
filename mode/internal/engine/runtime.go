@@ -235,6 +235,19 @@ type Runtime struct {
 	closed atomic.Bool
 }
 
+var (
+	slotBootstrapOnce sync.Once
+	slotBootstrapProg *goja.Program
+	slotBootstrapErr  error
+)
+
+func compiledSlotBootstrap() (*goja.Program, error) {
+	slotBootstrapOnce.Do(func() {
+		slotBootstrapProg, slotBootstrapErr = goja.Compile("<doro-bootstrap>", slotBootstrapJS, false)
+	})
+	return slotBootstrapProg, slotBootstrapErr
+}
+
 const slotBootstrapJS = `(function(takePendingErr) {
   const slots = Object.create(null);
   const defineProp = Object.defineProperty;
@@ -706,7 +719,12 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		r.modLoader = newModuleLoader(r, opts.Modules, opts.ModuleLimits, precomputedAvailable)
 		_ = vm.Set("require", r.modLoader.makeRequireFunc(vm, nil))
 
-		bootFactoryVal, err := vm.RunString(slotBootstrapJS)
+		bootProg, err := compiledSlotBootstrap()
+		if err != nil {
+			initErr <- err
+			return
+		}
+		bootFactoryVal, err := vm.RunProgram(bootProg)
 		if err != nil {
 			initErr <- err
 			return

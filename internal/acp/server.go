@@ -29,8 +29,6 @@ import (
 const (
 	// DefaultVersion is advertised in AgentInfo when Config.Version is empty.
 	DefaultVersion = "0.1.0"
-	// DefaultMaxSteps matches the CLI Agent default step budget.
-	DefaultMaxSteps = 32
 	// DefaultShutdownTimeout bounds host.Manager cleanup on client disconnect.
 	DefaultShutdownTimeout = 5 * time.Second
 )

@@ -2,7 +2,7 @@
 
 [首页](README.md) · [命令行设计](CLI.md) · [讨论记录](history/README.md) · [窗口优先总单](https://github.com/klarkxy/doro/issues/72) · [交付计划](https://github.com/klarkxy/doro/issues/1)
 
-本文描述 `doro mode` 运行时与 Host 窗口层的 v0.1 目标契约（主干中已落地与待合入项的对应状态见 [README.md](README.md) 与 [CLI.md](CLI.md)）。字段名和错误码用于对齐样例，随实现验证；0.x 阶段不承诺公开 Go SDK 稳定性。以下 `exec`、`read` 等表示宿主操作，代码块里的 JS 在窗口内运行。宿主可把执行操作映射为单一 `run_code` 工具入口，`doro mcp` 即如此。
+本文描述 `doro mode` 运行时与 Host 窗口层的 v0.1 现行契约（CLI 入口与前端策略见 [README.md](README.md) 与 [CLI.md](CLI.md)）。字段名和错误码用于对齐样例，随实现验证；0.x 阶段不承诺公开 Go SDK 稳定性。以下 `exec`、`read` 等表示宿主操作，代码块里的 JS 在窗口内运行。宿主可把执行操作映射为单一 `run_code` 工具入口，`doro mcp` 即如此。
 
 > **v0.1 契约范围。** v0.1 涵盖五层模型与 `Session ≠ VM`、Host 热 VM 池与两拍归档唤醒、同步 `exec`（含调用方期限与软中断）、发言权栈与 `ask`、第 3 节求值规则与窗口内置（`_`、`_n`、`_error`、`help`、`dir`、`sleep`、`exit`）、`session`/`doro`/`user` 窗口对象、`console` 与 `background_logs`、宿主登记的 CommonJS `require(name)`，以及机制层物理安全阀、多工作区与敏感路径护栏和 secrets v0.1。结果能转 JSON 的直接返回，否则返回有界预览并标明 `preview: true`；提交结束后残留定时器的日志和未处理 Promise 拒绝随下一次提交以 `background_logs` 返回。异步观察（`yield_time_ms`、`read`、`write`、`wait`、游标）、`npm` 包按需安装、完整 secrets 句柄与细粒度原位审批在 v0.1 稳定后再规划。
 
@@ -208,7 +208,7 @@ return report.slice(0, 5)
 | --- | --- | --- |
 | `require(name)` | v0.1 | 按宿主登记模块同步取得模块，加载成功后在本活 VM 内复用实例 |
 | `require.resolve(name)` | 后续扩展 | 查询可见的来源身份；不得泄露宿主私有路径 |
-| `require.list()`、`require.available()` | 后续扩展 | 分别列出已加载和当前可直接加载的包 |
+| `require.list()`、`require.available()` | v0.1 | 分别列出已加载和当前可直接加载的包 |
 | `require.reload(name)` | 后续扩展 | 显式重新初始化当前目标。成功后更新本窗口缓存，失败保留旧实例。不递归更新，不自动升版 |
 | `require.dependencies()` | 后续扩展 | 读取已解析版本摘要。完整依赖锁的持久化由宿主负责 |
 | `require("npm")` | 后续扩展 | 提供异步的 `search`、`info`、`versions`、`readme`、`install`，来源为配置的 Registry |

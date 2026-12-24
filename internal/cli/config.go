@@ -113,12 +113,6 @@ func DefaultMaxLogBytesForMode(m Mode) int {
 	return mode.DefaultMaxLogBytes
 }
 
-// DefaultCommonFlags returns a CommonFlags populated with Agent-mode defaults.
-// Use DefaultCommonFlagsForMode for mode-specific defaults (e.g. unlimited timeout for run/repl, 120s for mcp).
-func DefaultCommonFlags() CommonFlags {
-	return DefaultCommonFlagsForMode(ModeAgent)
-}
-
 // DefaultCommonFlagsForMode returns a CommonFlags populated with defaults for mode m.
 // Phase 1 (v0.1) defaults to YOLO (TrustMode: true); finer-grained permission
 // policies and interactive approvals are deferred to later releases.

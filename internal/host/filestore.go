@@ -144,12 +144,6 @@ func IsSecretEnvKey(key string) bool {
 	return false
 }
 
-// FilterSecretEnv returns a copy of env with secret keys removed, plus a sorted list
-// of stripped key names (values are never returned in strippedKeys).
-func FilterSecretEnv(env map[string]string, customFilter func(string) bool, extraSecretKeys []string) (filtered map[string]string, strippedKeys []string) {
-	return filterSecretEnvWithAllow(env, customFilter, extraSecretKeys, nil)
-}
-
 func filterSecretEnvWithAllow(env map[string]string, customFilter func(string) bool, extraSecretKeys, allowKeys []string) (filtered map[string]string, strippedKeys []string) {
 	if len(env) == 0 {
 		return nil, nil

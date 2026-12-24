@@ -82,12 +82,18 @@ type PathGuardConfig struct {
 // built-in + custom sensitive path/file guardrails across Windows and POSIX path styles.
 // PathGuard is immutable after construction and safe for concurrent use across sessions.
 type PathGuard struct {
-	roots          []string // canonical workspace roots (roots[0] is primary)
-	confineWorkDir bool
+	roots             []string // canonical workspace roots (roots[0] is primary)
+	normRoots         []string // normalizeForMatch(r) for each root
+	confineWorkDir    bool
 
-	homeDir       string
-	userConfigDir string
-	systemRoots   []string
+	homeDir           string
+	homeSSH           string
+	homeAWS           string
+	homeGNUPG         string
+	userConfigDir     string
+	doroConfigPaths   []string // precomputed structural paths for doro user config files
+	systemRoots       []string
+	structSystemRoots []string
 
 	protectedRead  []guardPattern
 	protectedWrite []guardPattern
@@ -95,11 +101,20 @@ type PathGuard struct {
 }
 
 type guardPattern struct {
-	raw        string
-	normalized string // slash-normalized, expanded (~), cleaned
-	isDir      bool
-	hasSlash   bool
-	isAbs      bool
+	raw           string
+	normalized    string // slash-normalized, expanded (~), cleaned
+	structNorm    string // normalizePathForStructuralMatch(normalized)
+	isDir         bool
+	hasSlash      bool
+	isAbs         bool
+	hasWildcard   bool
+	isWinStyle    bool
+	segs          []string
+	winSegs       []string
+	dirWildSegs   []string
+	starStarSegs  []string
+	relDirAnySegs []string
+	relDirEndSegs []string
 }
 
 const (
@@ -141,12 +156,43 @@ func NewPathGuard(workDirs []string, confineWorkDir bool, cfg PathGuardConfig) (
 		}
 	}
 
+	normRoots := make([]string, len(roots))
+	for i, r := range roots {
+		normRoots[i] = normalizeForMatch(r)
+	}
+	structSysRoots := make([]string, len(sysRoots))
+	for i, sr := range sysRoots {
+		structSysRoots[i] = normalizePathForStructuralMatch(sr)
+	}
+	var doroConfigPaths []string
+	var homeSSH, homeAWS, homeGNUPG string
+	if homeDir != "" {
+		homeSSH = homeDir + "/.ssh"
+		homeAWS = homeDir + "/.aws"
+		homeGNUPG = homeDir + "/.gnupg"
+		structHome := normalizePathForStructuralMatch(homeDir)
+		doroConfigPaths = append(doroConfigPaths,
+			structHome+"/.doro/config.json",
+			structHome+"/.config/doro/config.json",
+			structHome+"/Library/Application Support/doro/config.json",
+		)
+	}
+	if userCfgDir != "" {
+		doroConfigPaths = append(doroConfigPaths, normalizePathForStructuralMatch(userCfgDir)+"/doro/config.json")
+	}
+
 	g := &PathGuard{
-		roots:          roots,
-		confineWorkDir: confineWorkDir,
-		homeDir:        homeDir,
-		userConfigDir:  userCfgDir,
-		systemRoots:    sysRoots,
+		roots:             roots,
+		normRoots:         normRoots,
+		confineWorkDir:    confineWorkDir,
+		homeDir:           homeDir,
+		homeSSH:           homeSSH,
+		homeAWS:           homeAWS,
+		homeGNUPG:         homeGNUPG,
+		userConfigDir:     userCfgDir,
+		doroConfigPaths:   doroConfigPaths,
+		systemRoots:       sysRoots,
+		structSystemRoots: structSysRoots,
 	}
 
 	for _, raw := range cfg.ProtectedPaths {
@@ -230,11 +276,6 @@ func canonicalizeOptionalDir(dir string) string {
 // PrimaryRoot returns the canonical first workspace root.
 func (g *PathGuard) PrimaryRoot() string {
 	return g.roots[0]
-}
-
-// Roots returns a copy of all canonical workspace roots.
-func (g *PathGuard) Roots() []string {
-	return slices.Clone(g.roots)
 }
 
 // Confined reports whether strict multi-workspace confinement (--confine-workdir) is active.
@@ -466,14 +507,15 @@ func (g *PathGuard) CheckOperationWithHops(op PathOp, rawPath, absPath, displayP
 	// Evaluate allowlist ONLY against the canonical resolved target (candidates[0])
 	// so a symlink placed inside an allowlisted directory cannot bypass protection
 	// of its real target.
-	if len(candidates) > 0 && g.matchesAnyPattern(g.allowed, candidates[0]) {
+	if len(candidates) > 0 && g.matchesAnyPattern(g.allowed, &candidates[0]) {
 		return nil
 	}
 
 	// 2. Custom protected read/write paths (all ops).
-	for _, pat := range g.protectedRead {
-		for _, cand := range candidates {
-			if g.matchesPattern(pat, cand) {
+	for i := range g.protectedRead {
+		pat := &g.protectedRead[i]
+		for j := range candidates {
+			if g.matchesPattern(pat, &candidates[j]) {
 				return fmt.Errorf("%w: refusing to %s %q (rule: custom:protected-path:%s)", ErrPathGuardDenied, op, label, pat.raw)
 			}
 		}
@@ -481,9 +523,10 @@ func (g *PathGuard) CheckOperationWithHops(op PathOp, rawPath, absPath, displayP
 
 	// 3. Custom write-only protected paths (write/edit/remove).
 	if op.isMutating() {
-		for _, pat := range g.protectedWrite {
-			for _, cand := range candidates {
-				if g.matchesPattern(pat, cand) {
+		for i := range g.protectedWrite {
+			pat := &g.protectedWrite[i]
+			for j := range candidates {
+				if g.matchesPattern(pat, &candidates[j]) {
 					return fmt.Errorf("%w: refusing to %s %q (rule: custom:protected-write:%s)", ErrPathGuardDenied, op, label, pat.raw)
 				}
 			}
@@ -492,16 +535,16 @@ func (g *PathGuard) CheckOperationWithHops(op PathOp, rawPath, absPath, displayP
 
 	// 4. Built-in read+write sensitive path rules (apply to read, write, edit, remove,
 	// direct list/grep).
-	for _, cand := range candidates {
-		if rule := g.matchBuiltinSensitive(cand); rule != "" {
+	for j := range candidates {
+		if rule := g.matchBuiltinSensitive(&candidates[j]); rule != "" {
 			return fmt.Errorf("%w: refusing to %s %q (rule: %s)", ErrPathGuardDenied, op, label, rule)
 		}
 	}
 
 	// 5. Built-in write/delete protection (.git internals, critical OS system dirs).
 	if op.isMutating() {
-		for _, cand := range candidates {
-			if rule := g.matchBuiltinWriteProtected(cand); rule != "" {
+		for j := range candidates {
+			if rule := g.matchBuiltinWriteProtected(&candidates[j]); rule != "" {
 				return fmt.Errorf("%w: refusing to %s %q (rule: %s)", ErrPathGuardDenied, op, label, rule)
 			}
 		}
@@ -514,7 +557,7 @@ func (g *PathGuard) CheckOperationWithHops(op PathOp, rawPath, absPath, displayP
 // guardrails (used to silently skip sensitive files/dirs during recursive fs.list
 // and fs.grep rather than leaking contents or aborting the entire walk).
 func (g *PathGuard) IsSensitiveForTraversal(absPath string) bool {
-	return g.CheckOperation(PathOpRead, absPath, absPath, absPath) != nil
+	return g.CheckOperationWithHops(PathOpRead, "", absPath, absPath, nil) != nil
 }
 
 // EntryAllowed reports whether a directory entry discovered while walking
@@ -542,11 +585,6 @@ func (g *PathGuard) CheckLinkTargetConfined(targetPath, rawPath string) error {
 	}
 	_, err := g.resolveLinksWithinRoots(targetPath, rawPath)
 	return err
-}
-
-func (g *PathGuard) resolveConfined(candidate, rawPath string) (string, error) {
-	resolved, _, err := g.resolveConfinedWithHops(candidate, rawPath)
-	return resolved, err
 }
 
 func (g *PathGuard) resolveConfinedWithHops(candidate, rawPath string) (string, []string, error) {
@@ -703,11 +741,6 @@ func (g *PathGuard) resolveLinksWithinRootsWithHops(candidate, rawPath string) (
 		cur = resolved
 	}
 	return cur, hopPaths, nil
-}
-
-func (g *PathGuard) resolveLinksUnconfined(candidate, rawPath string) (string, error) {
-	resolved, _, err := g.resolveLinksUnconfinedWithHops(candidate, rawPath)
-	return resolved, err
 }
 
 // resolveLinksUnconfinedWithHops walks candidate component-by-component using
@@ -939,46 +972,66 @@ func validatePathSyntax(trimmed string) error {
 }
 
 type guardCandidate struct {
-	full     string // normalized slash path
-	rel      string // relative slash path from a workspace root if inside one
-	base     string // basename (Win32-normalized when applicable)
-	isWin    bool
-	segments []string
+	full       string // normalized slash path
+	structFull string // structural match form (lazily computed or same as full)
+	rel        string // relative slash path from a workspace root if inside one
+	base       string // basename (Win32-normalized when applicable)
+	baseLower  string // strings.ToLower(base)
+	isWin      bool
+	segments   []string
+	relSegs    []string // lazily computed segments of rel (win-normalized if needed)
+	relSegsSet bool
+}
+
+func (g *PathGuard) makeGuardCandidate(norm string) guardCandidate {
+	rel := ""
+	for _, normRoot := range g.normRoots {
+		if relFromNorm, ok := relativeToPreNorm(normRoot, norm); ok {
+			rel = relFromNorm
+			break
+		}
+	}
+	isWin := runtime.GOOS == "windows" || isWindowsStylePath(norm)
+	segs := splitGuardSegments(norm, isWin)
+	base := ""
+	if len(segs) > 0 {
+		base = segs[len(segs)-1]
+	} else {
+		base = pathBaseSlash(norm)
+	}
+	return guardCandidate{
+		full:       norm,
+		structFull: normalizePreNormForStructuralMatch(norm, isWin),
+		rel:        rel,
+		base:       base,
+		baseLower:  asciiOrUnicodeLower(base),
+		isWin:      isWin,
+		segments:   segs,
+	}
 }
 
 func (g *PathGuard) guardCandidates(rawPath, absPath string, hopPaths []string) []guardCandidate {
-	var out []guardCandidate
-	seen := make(map[string]bool)
+	// Fast path: single resolved path with no rawPath or symlink hops (e.g. IsSensitiveForTraversal).
+	if rawPath == "" && len(hopPaths) == 0 {
+		norm := normalizeForMatch(absPath)
+		if norm == "" {
+			return nil
+		}
+		return []guardCandidate{g.makeGuardCandidate(norm)}
+	}
+
+	out := make([]guardCandidate, 0, 2+len(hopPaths))
 	add := func(p string) {
 		norm := normalizeForMatch(p)
-		if norm == "" || seen[norm] {
+		if norm == "" {
 			return
 		}
-		seen[norm] = true
-
-		rel := ""
-		for _, r := range g.roots {
-			normRoot := normalizeForMatch(r)
-			if relFromNorm, ok := relativeToNorm(normRoot, norm); ok {
-				rel = relFromNorm
-				break
+		for i := range out {
+			if out[i].full == norm {
+				return
 			}
 		}
-		isWin := runtime.GOOS == "windows" || isWindowsStylePath(norm)
-		segs := splitGuardSegments(norm, isWin)
-		base := ""
-		if len(segs) > 0 {
-			base = segs[len(segs)-1]
-		} else {
-			base = pathBaseSlash(norm)
-		}
-		out = append(out, guardCandidate{
-			full:     norm,
-			rel:      rel,
-			base:     base,
-			isWin:    isWin,
-			segments: segs,
-		})
+		out = append(out, g.makeGuardCandidate(norm))
 	}
 
 	if strings.TrimSpace(absPath) != "" {
@@ -996,10 +1049,12 @@ func (g *PathGuard) guardCandidates(rawPath, absPath string, hopPaths []string) 
 		if cleanedRaw != "" {
 			add(cleanedRaw)
 		}
-		expanded := g.expandTilde(rawPath)
-		if expanded != rawPath {
-			if cleanedExp := cleanGuardRawPath(expanded); cleanedExp != "" {
-				add(cleanedExp)
+		if strings.HasPrefix(strings.TrimSpace(rawPath), "~") {
+			expanded := g.expandTilde(rawPath)
+			if expanded != rawPath {
+				if cleanedExp := cleanGuardRawPath(expanded); cleanedExp != "" {
+					add(cleanedExp)
+				}
 			}
 		}
 	}
@@ -1063,8 +1118,8 @@ func normalizeWindowsSegment(seg string) string {
 	return seg
 }
 
-func (g *PathGuard) matchBuiltinSensitive(c guardCandidate) string {
-	baseLower := strings.ToLower(c.base)
+func (g *PathGuard) matchBuiltinSensitive(c *guardCandidate) string {
+	baseLower := c.baseLower
 
 	// 1. .env and .env.* (allowing explicit template files).
 	if baseLower == ".env" || strings.HasPrefix(baseLower, ".env.") {
@@ -1074,22 +1129,22 @@ func (g *PathGuard) matchBuiltinSensitive(c guardCandidate) string {
 	}
 
 	// 2. ~/.ssh/ and any .ssh directory internals.
-	if hasPathSegmentFold(c.segments, ".ssh") || (g.homeDir != "" && isNormWithin(g.homeDir+"/.ssh", c.full, true)) {
+	if hasPathSegmentFold(c.segments, ".ssh") || (g.homeSSH != "" && isPreNormWithin(g.homeSSH, c.full, true)) {
 		return "builtin:ssh-credentials"
 	}
 
 	// 3. ~/.aws/ and any .aws directory internals.
-	if hasPathSegmentFold(c.segments, ".aws") || (g.homeDir != "" && isNormWithin(g.homeDir+"/.aws", c.full, true)) {
+	if hasPathSegmentFold(c.segments, ".aws") || (g.homeAWS != "" && isPreNormWithin(g.homeAWS, c.full, true)) {
 		return "builtin:aws-credentials"
 	}
 
 	// 4. ~/.gnupg/ and any .gnupg directory internals.
-	if hasPathSegmentFold(c.segments, ".gnupg") || (g.homeDir != "" && isNormWithin(g.homeDir+"/.gnupg", c.full, true)) {
+	if hasPathSegmentFold(c.segments, ".gnupg") || (g.homeGNUPG != "" && isPreNormWithin(g.homeGNUPG, c.full, true)) {
 		return "builtin:gnupg-credentials"
 	}
 
 	// 5. ~/.doro/config.json and <UserConfigDir>/doro/config.json.
-	if g.isDoroUserConfigPath(c) {
+	if baseLower == "config.json" && g.isDoroUserConfigPath(c) {
 		return "builtin:doro-config"
 	}
 
@@ -1106,36 +1161,36 @@ func (g *PathGuard) matchBuiltinSensitive(c guardCandidate) string {
 	return ""
 }
 
-func (g *PathGuard) isDoroUserConfigPath(c guardCandidate) bool {
-	structFull := normalizePathForStructuralMatch(c.full)
-	if g.homeDir != "" {
-		structHome := normalizePathForStructuralMatch(g.homeDir)
-		if normEqualFold(structFull, structHome+"/.doro/config.json") {
-			return true
-		}
-		if normEqualFold(structFull, structHome+"/.config/doro/config.json") {
-			return true
-		}
-		if normEqualFold(structFull, structHome+"/Library/Application Support/doro/config.json") {
+func (g *PathGuard) isDoroUserConfigPath(c *guardCandidate) bool {
+	structFull := c.structFull
+	for _, cfgPath := range g.doroConfigPaths {
+		if strings.EqualFold(structFull, cfgPath) {
 			return true
 		}
 	}
-	if g.userConfigDir != "" {
-		if normEqualFold(structFull, normalizePathForStructuralMatch(g.userConfigDir)+"/doro/config.json") {
+	n := len(c.segments)
+	if n >= 2 && strings.EqualFold(c.segments[n-1], "config.json") {
+		parent := c.segments[n-2]
+		if strings.EqualFold(parent, ".doro") {
 			return true
 		}
-	}
-	lower := strings.ToLower(strings.Join(c.segments, "/"))
-	if strings.HasSuffix(lower, "/.doro/config.json") || lower == ".doro/config.json" ||
-		strings.HasSuffix(lower, "/.config/doro/config.json") ||
-		strings.HasSuffix(lower, "/appdata/roaming/doro/config.json") ||
-		strings.HasSuffix(lower, "/library/application support/doro/config.json") {
-		return true
+		if strings.EqualFold(parent, "doro") && n >= 3 {
+			grand := c.segments[n-3]
+			if strings.EqualFold(grand, ".config") {
+				return true
+			}
+			if n >= 4 && strings.EqualFold(grand, "roaming") && strings.EqualFold(c.segments[n-4], "appdata") {
+				return true
+			}
+			if n >= 4 && strings.EqualFold(grand, "application support") && strings.EqualFold(c.segments[n-4], "library") {
+				return true
+			}
+		}
 	}
 	return false
 }
 
-func (g *PathGuard) matchBuiltinWriteProtected(c guardCandidate) string {
+func (g *PathGuard) matchBuiltinWriteProtected(c *guardCandidate) string {
 	// 1. .git internals (at any directory depth).
 	if hasPathSegmentFold(c.segments, ".git") {
 		return "builtin:git-internals"
@@ -1149,20 +1204,19 @@ func (g *PathGuard) matchBuiltinWriteProtected(c guardCandidate) string {
 	return ""
 }
 
-func (g *PathGuard) isCriticalSystemPath(c guardCandidate) bool {
-	structFull := normalizePathForStructuralMatch(c.full)
+func (g *PathGuard) isCriticalSystemPath(c *guardCandidate) bool {
+	structFull := c.structFull
 
 	// Host-reported Windows SystemRoot / WINDIR.
-	for _, sr := range g.systemRoots {
-		if isNormWithin(normalizePathForStructuralMatch(sr), structFull, true) {
+	for _, sr := range g.structSystemRoots {
+		if isPreNormWithin(sr, structFull, true) {
 			return true
 		}
 	}
 
 	// Windows drive paths (e.g. C:/Windows, C:/Windows./..., C:/Program Files, C:/).
 	if isWindowsDrivePath(structFull) {
-		lower := strings.ToLower(structFull)
-		rest := lower[2:]
+		rest := structFull[2:]
 		if rest == "" || rest == "/" {
 			return true
 		}
@@ -1172,7 +1226,7 @@ func (g *PathGuard) isCriticalSystemPath(c guardCandidate) bool {
 			"/program files (x86)",
 			"/system volume information",
 		} {
-			if rest == prefix || strings.HasPrefix(rest, prefix+"/") {
+			if hasPathPrefixFold(rest, prefix) {
 				return true
 			}
 		}
@@ -1184,7 +1238,6 @@ func (g *PathGuard) isCriticalSystemPath(c guardCandidate) bool {
 		if structFull == "/" {
 			return true
 		}
-		lower := strings.ToLower(structFull)
 		for _, prefix := range []string{
 			"/etc",
 			"/private/etc",
@@ -1199,7 +1252,7 @@ func (g *PathGuard) isCriticalSystemPath(c guardCandidate) bool {
 			"/sys",
 			"/dev",
 		} {
-			if lower == prefix || strings.HasPrefix(lower, prefix+"/") {
+			if hasPathPrefixFold(structFull, prefix) {
 				return true
 			}
 		}
@@ -1217,9 +1270,43 @@ func normalizePathForStructuralMatch(raw string) string {
 		return ""
 	}
 	winNorm := runtime.GOOS == "windows" || isWindowsStylePath(norm)
-	if !winNorm {
+	return normalizePreNormForStructuralMatch(norm, winNorm)
+}
+
+func normalizePreNormForStructuralMatch(norm string, winNorm bool) string {
+	if norm == "" || !winNorm {
 		return norm
 	}
+	// Fast check: if no segment after an optional drive prefix contains ':' or
+	// ends with '.' or ' ', norm is already in structural match form (0 allocs).
+	start := 0
+	if isWindowsDrivePath(norm) {
+		start = 2
+	}
+	needsClean := false
+	for i := start; i < len(norm); i++ {
+		c := norm[i]
+		if c == ':' {
+			needsClean = true
+			break
+		}
+		if (c == '.' || c == ' ') && (i+1 == len(norm) || norm[i+1] == '/') {
+			// Skip "." and ".." segments which normalizeWindowsSegment preserves.
+			segStart := i
+			for segStart > start && norm[segStart-1] != '/' {
+				segStart--
+			}
+			seg := norm[segStart : i+1]
+			if seg != "." && seg != ".." {
+				needsClean = true
+				break
+			}
+		}
+	}
+	if !needsClean {
+		return norm
+	}
+
 	var prefix string
 	rest := norm
 	if isWindowsDrivePath(rest) {
@@ -1294,41 +1381,72 @@ func compileGuardPattern(raw, homeDir string) (guardPattern, bool) {
 	if norm == "" {
 		return guardPattern{}, false
 	}
-	if len(splitSlashSegments(norm)) > maxGuardPatternSegments {
+	segs := splitSlashSegments(norm)
+	if len(segs) > maxGuardPatternSegments {
 		return guardPattern{}, false
 	}
-	return guardPattern{
-		raw:        trimmed,
-		normalized: norm,
-		isDir:      isDir,
-		hasSlash:   strings.Contains(norm, "/"),
-		isAbs:      isAbsoluteNormalized(norm),
-	}, true
+	hasSlash := strings.Contains(norm, "/")
+	isAbs := isAbsoluteNormalized(norm)
+	hasWildcard := strings.ContainsAny(norm, "*?")
+	isWinStyle := isWindowsStylePath(norm)
+	winSegs := splitGuardSegments(norm, true)
+
+	p := guardPattern{
+		raw:         trimmed,
+		normalized:  norm,
+		structNorm:  normalizePathForStructuralMatch(norm),
+		isDir:       isDir,
+		hasSlash:    hasSlash,
+		isAbs:       isAbs,
+		hasWildcard: hasWildcard,
+		isWinStyle:  isWinStyle,
+		segs:        segs,
+		winSegs:     winSegs,
+	}
+	if isDir && isAbs && hasWildcard {
+		p.dirWildSegs = append(slices.Clone(winSegs), "**")
+	}
+	if isDir && !isAbs && hasSlash {
+		p.relDirAnySegs = splitSlashSegments("**/" + norm + "/**")
+		p.relDirEndSegs = splitSlashSegments("**/" + norm)
+	}
+	if !isDir && hasSlash && !isAbs && len(segs) > 0 && segs[0] != "**" {
+		p.starStarSegs = append([]string{"**"}, segs...)
+	}
+	return p, true
 }
 
-func (g *PathGuard) matchesAnyPattern(patterns []guardPattern, c guardCandidate) bool {
-	for _, pat := range patterns {
-		if g.matchesPattern(pat, c) {
+func (g *PathGuard) matchesAnyPattern(patterns []guardPattern, c *guardCandidate) bool {
+	for i := range patterns {
+		if g.matchesPattern(&patterns[i], c) {
 			return true
 		}
 	}
 	return false
 }
 
-func (g *PathGuard) matchesPattern(pat guardPattern, c guardCandidate) bool {
-	fold := runtime.GOOS == "windows" || runtime.GOOS == "darwin" || c.isWin || isWindowsStylePath(pat.normalized)
+func (g *PathGuard) matchesPattern(pat *guardPattern, c *guardCandidate) bool {
+	fold := runtime.GOOS == "windows" || runtime.GOOS == "darwin" || c.isWin || pat.isWinStyle
 
 	// Directory pattern (e.g. "secrets/", "~/.kube/", "/opt/private/", "/var/*/secrets/").
 	if pat.isDir {
 		if pat.isAbs {
-			if strings.ContainsAny(pat.normalized, "*?") {
-				patSegs := splitGuardSegments(pat.normalized, fold)
-				return matchGlobSegments(patSegs, c.segments, fold) ||
-					matchGlobSegments(append(slices.Clone(patSegs), "**"), c.segments, fold)
+			if pat.hasWildcard {
+				patSegs := pat.segs
+				if fold {
+					patSegs = pat.winSegs
+				}
+				if matchGlobSegments(patSegs, c.segments, fold) {
+					return true
+				}
+				if fold {
+					return matchGlobSegments(pat.dirWildSegs, c.segments, true)
+				}
+				return matchGlobSegments(append(slices.Clone(patSegs), "**"), c.segments, false)
 			}
-			return isNormWithin(normalizePathForStructuralMatch(pat.normalized), normalizePathForStructuralMatch(c.full), fold)
+			return isPreNormWithin(pat.structNorm, c.structFull, fold)
 		}
-		if c.rel != "" && isNormWithin(pat.normalized, c.rel, fold) {
+		if c.rel != "" && isPreNormWithin(pat.normalized, c.rel, fold) {
 			return true
 		}
 		if !pat.hasSlash {
@@ -1337,8 +1455,8 @@ func (g *PathGuard) matchesPattern(pat guardPattern, c guardCandidate) bool {
 			}
 			return slices.Contains(c.segments, pat.normalized)
 		}
-		return matchGlobSegments(splitSlashSegments("**/"+pat.normalized+"/**"), c.segments, fold) ||
-			matchGlobSegments(splitSlashSegments("**/"+pat.normalized), c.segments, fold)
+		return matchGlobSegments(pat.relDirAnySegs, c.segments, fold) ||
+			matchGlobSegments(pat.relDirEndSegs, c.segments, fold)
 	}
 
 	// Basename-only pattern without slashes (e.g. "*.secret", ".env", "secrets.yaml").
@@ -1356,32 +1474,38 @@ func (g *PathGuard) matchesPattern(pat guardPattern, c guardCandidate) bool {
 
 	// Absolute path or glob pattern.
 	if pat.isAbs {
-		patSegs := splitGuardSegments(pat.normalized, fold)
+		patSegs := pat.segs
+		if fold {
+			patSegs = pat.winSegs
+		}
 		if matchGlobSegments(patSegs, c.segments, fold) {
 			return true
 		}
-		if !strings.ContainsAny(pat.normalized, "*?") && isNormWithin(pat.normalized, c.full, fold) {
+		if !pat.hasWildcard && isPreNormWithin(pat.normalized, c.full, fold) {
 			return true
 		}
 		return false
 	}
 
 	// Relative path / glob pattern (e.g. "config/*.secret", "**/tokens.json", "deploy/prod.env").
-	patSegs := splitSlashSegments(pat.normalized)
+	patSegs := pat.segs
 	if c.rel != "" {
-		relSegs := splitGuardSegments(c.rel, fold)
-		if matchGlobSegments(patSegs, relSegs, fold) {
+		if !c.relSegsSet {
+			c.relSegs = splitGuardSegments(c.rel, fold)
+			c.relSegsSet = true
+		}
+		if matchGlobSegments(patSegs, c.relSegs, fold) {
 			return true
 		}
-		if !strings.ContainsAny(pat.normalized, "*?") && isNormWithin(pat.normalized, c.rel, fold) {
+		if !pat.hasWildcard && isPreNormWithin(pat.normalized, c.rel, fold) {
 			return true
 		}
 	}
 	if matchGlobSegments(patSegs, c.segments, fold) {
 		return true
 	}
-	if len(patSegs) > 0 && patSegs[0] != "**" {
-		if matchGlobSegments(append([]string{"**"}, patSegs...), c.segments, fold) {
+	if len(pat.starStarSegs) > 0 {
+		if matchGlobSegments(pat.starStarSegs, c.segments, fold) {
 			return true
 		}
 	}
@@ -1393,8 +1517,15 @@ func (g *PathGuard) matchesPattern(pat guardPattern, c guardCandidate) bool {
 // catastrophic exponential backtracking from repeated "**" segments).
 func matchGlobSegments(pat, path []string, fold bool) bool {
 	pLen, sLen := len(pat), len(path)
-	dp := make([]bool, sLen+1)
-	next := make([]bool, sLen+1)
+	var dpBuf, nextBuf [64]bool
+	var dp, next []bool
+	if sLen+1 <= len(dpBuf) {
+		dp = dpBuf[:sLen+1]
+		next = nextBuf[:sLen+1]
+	} else {
+		dp = make([]bool, sLen+1)
+		next = make([]bool, sLen+1)
+	}
 	dp[0] = true
 
 	for i := 0; i < pLen; i++ {
@@ -1421,11 +1552,64 @@ func matchGlobSegments(pat, path []string, fold bool) bool {
 
 // matchSegmentGlob matches a single path segment against a glob supporting '*' and '?'.
 func matchSegmentGlob(pattern, name string, fold bool) bool {
-	if fold {
-		pattern = strings.ToLower(pattern)
-		name = strings.ToLower(name)
+	if !fold {
+		return wildcardMatch(pattern, name)
 	}
-	return wildcardMatch(pattern, name)
+	if isASCII(pattern) && isASCII(name) {
+		return wildcardMatchASCIIFold(pattern, name)
+	}
+	return wildcardMatch(strings.ToLower(pattern), strings.ToLower(name))
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiLowerByte(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func asciiOrUnicodeLower(s string) string {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 || (c >= 'A' && c <= 'Z') {
+			return strings.ToLower(s)
+		}
+	}
+	return s
+}
+
+func wildcardMatchASCIIFold(p, s string) bool {
+	pi, si := 0, 0
+	starIdx, matchIdx := -1, 0
+	for si < len(s) {
+		if pi < len(p) && (p[pi] == '?' || asciiLowerByte(p[pi]) == asciiLowerByte(s[si])) {
+			pi++
+			si++
+		} else if pi < len(p) && p[pi] == '*' {
+			starIdx = pi
+			matchIdx = si
+			pi++
+		} else if starIdx != -1 {
+			pi = starIdx + 1
+			matchIdx++
+			si = matchIdx
+		} else {
+			return false
+		}
+	}
+	for pi < len(p) && p[pi] == '*' {
+		pi++
+	}
+	return pi == len(p)
 }
 
 func wildcardMatch(p, s string) bool {
@@ -1524,9 +1708,18 @@ func splitSlashSegments(norm string) []string {
 	if norm == "" || norm == "." {
 		return nil
 	}
-	raw := strings.Split(norm, "/")
-	out := make([]string, 0, len(raw))
-	for _, p := range raw {
+	count := 1 + strings.Count(norm, "/")
+	out := make([]string, 0, count)
+	for len(norm) > 0 {
+		idx := strings.IndexByte(norm, '/')
+		var p string
+		if idx < 0 {
+			p = norm
+			norm = ""
+		} else {
+			p = norm[:idx]
+			norm = norm[idx+1:]
+		}
 		if p != "" && p != "." {
 			out = append(out, p)
 		}
@@ -1543,44 +1736,58 @@ func hasPathSegmentFold(segments []string, target string) bool {
 	return false
 }
 
-func normEqualFold(a, b string) bool {
-	return strings.EqualFold(normalizeForMatch(a), normalizeForMatch(b))
-}
-
-func isNormWithin(root, candidate string, fold bool) bool {
-	r := normalizeForMatch(root)
-	c := normalizeForMatch(candidate)
-	if r == "" || c == "" {
+func hasPathPrefixFold(p, prefix string) bool {
+	if len(p) < len(prefix) {
 		return false
 	}
-	if fold {
-		r = strings.ToLower(r)
-		c = strings.ToLower(c)
+	if !strings.EqualFold(p[:len(prefix)], prefix) {
+		return false
 	}
-	if c == r {
-		return true
+	return len(p) == len(prefix) || p[len(prefix)] == '/'
+}
+
+func isPreNormWithin(r, c string, fold bool) bool {
+	if r == "" || c == "" {
+		return false
 	}
 	if r == "/" {
 		return strings.HasPrefix(c, "/")
 	}
-	if strings.HasSuffix(r, "/") {
-		return strings.HasPrefix(c, r)
+	if len(c) < len(r) {
+		return false
 	}
-	return strings.HasPrefix(c, r+"/")
+	matchPrefix := func(a, b string) bool {
+		if fold {
+			return strings.EqualFold(a, b)
+		}
+		return a == b
+	}
+	if !matchPrefix(c[:len(r)], r) {
+		return false
+	}
+	if len(c) == len(r) {
+		return true
+	}
+	if r[len(r)-1] == '/' {
+		return true
+	}
+	return c[len(r)] == '/'
 }
 
-func relativeToNorm(root, candidate string) (string, bool) {
-	fold := runtime.GOOS == "windows" || runtime.GOOS == "darwin" || isWindowsStylePath(root) || isWindowsStylePath(candidate)
-	if !isNormWithin(root, candidate, fold) {
+func isNormWithin(root, candidate string, fold bool) bool {
+	return isPreNormWithin(normalizeForMatch(root), normalizeForMatch(candidate), fold)
+}
+
+func relativeToPreNorm(r, c string) (string, bool) {
+	fold := runtime.GOOS == "windows" || runtime.GOOS == "darwin" || isWindowsStylePath(r) || isWindowsStylePath(c)
+	if !isPreNormWithin(r, c, fold) {
 		return "", false
 	}
-	r := normalizeForMatch(root)
-	c := normalizeForMatch(candidate)
 	if len(c) == len(r) {
 		return ".", true
 	}
 	prefixLen := len(r)
-	if !strings.HasSuffix(r, "/") {
+	if r[len(r)-1] != '/' {
 		prefixLen++
 	}
 	if prefixLen >= len(c) {

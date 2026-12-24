@@ -12,7 +12,7 @@
 - 运行时 **doro mode**（`github.com/klarkxy/doro/mode`）：独立的纯 Go 嵌入式 JS 窗口运行时，不包含模型 SDK、MCP、ACP 或界面依赖。
 - **`doro` 命令**：建在运行时之上的三个核心前端——**MCP**（`doro mcp`）、**TUI**（IPython 式滚动终端窗口 `doro`）和 **ACP**（`doro acp`），另有 `doro run` 与 `doro -p` 等轻量 CLI 变体（未来可扩展 GUI）。直接运行 `doro` 就打开窗口：未配置模型时是纯 JS REPL；配置模型后人与 `doro` 共用同一个窗口，写注释即向 Agent 下指令，写代码直接执行。无论哪个入口，**始终只给模型一个工具 `run_code`**。见[命令行设计](CLI.md)。
 
-> **独立开发中。** 本仓库正按 [窗口优先总单 #72](https://github.com/klarkxy/doro/issues/72) 推进 `doro` v0.1.0 交付。当前主干已实现进程内窗口运行时、`doro mcp`、行模式交互、`-p/--json`、`run`、`repl`、`--preset coding` 与 `--mcp-server`；`doro` 无模型纯 REPL 与 `repl` 合并（[#80](https://github.com/klarkxy/doro/issues/80)）、软中断（[#74](https://github.com/klarkxy/doro/issues/74)）、发言权栈（[#75](https://github.com/klarkxy/doro/issues/75)）、`$` 跨平台宿主层（[#77](https://github.com/klarkxy/doro/issues/77)）、secrets v0.1（[#81](https://github.com/klarkxy/doro/issues/81)）、Host 热 VM 池与冷归档（[#90](https://github.com/klarkxy/doro/issues/90)、[#91](https://github.com/klarkxy/doro/issues/91)）、多工作区/敏感路径护栏（[#93](https://github.com/klarkxy/doro/issues/93)）、IPython 式滚动 TUI（[#55](https://github.com/klarkxy/doro/issues/55)）与 `doro acp`（[#54](https://github.com/klarkxy/doro/issues/54)）正在 v0.1.0 里程碑内陆续合入。**第一阶段（v0.1）默认 YOLO 运行**，细粒度审批、进程隔离、完整 secrets 句柄、异步观察与 npm 留待后续版本补齐。本文与 [CLI.md](CLI.md)、[API.md](API.md) 描述 v0.1 目标契约。
+> **独立开发中（v0.1.0 里程碑）。** 当前主干已完整落地 [窗口优先总单 #72](https://github.com/klarkxy/doro/issues/72) 规划的 v0.1 核心能力：进程内窗口运行时与内置工具（`_`/`_n`/`_error`/`help`/`dir`/`sleep`/`exit`）、软中断与发言权栈（[#74](https://github.com/klarkxy/doro/issues/74)、[#75](https://github.com/klarkxy/doro/issues/75)）、`$` 跨平台宿主层与 `doro run`（[#77](https://github.com/klarkxy/doro/issues/77)、[#78](https://github.com/klarkxy/doro/issues/78)）、Host 热 VM 池与冷归档两拍唤醒（[#90](https://github.com/klarkxy/doro/issues/90)、[#91](https://github.com/klarkxy/doro/issues/91)）、多工作区与敏感路径护栏（[#93](https://github.com/klarkxy/doro/issues/93)）、secrets v0.1（[#81](https://github.com/klarkxy/doro/issues/81)）、统一 IPython 式滚动 TUI / 无模型纯 REPL 与首次运行引导（[#55](https://github.com/klarkxy/doro/issues/55)、[#80](https://github.com/klarkxy/doro/issues/80)）、`doro mcp`（含 `--config` 与下游 `--mcp-server`）、`doro -p/--json` 与 `doro acp`（[#54](https://github.com/klarkxy/doro/issues/54)）。**第一阶段（v0.1）默认 YOLO 运行**（`--trust-mode=true`），细粒度审批、进程隔离、完整 secrets 句柄、异步观察与 npm 留待后续版本补齐。本文与 [CLI.md](CLI.md)、[API.md](API.md) 描述现行 v0.1 契约。
 
 ## 在同一个窗口里分析两次
 
@@ -72,11 +72,11 @@ Get-FileHash .\doro-windows-amd64.exe -Algorithm SHA256
 - 各 Harness 分步接入指引：[`integrations/README.md`](integrations/README.md)
 
 ~~~sh
-# 使用配置文件启动 doro mcp（默认零模块，须显式开启 --trust-mode）
-doro mcp --config integrations/doro.mcp.example.json --trust-mode
+# 使用配置文件启动 doro mcp（默认零模块；v0.1 默认启用 --trust-mode=true）
+doro mcp --config integrations/doro.mcp.example.json
 
 # 或直接以预设启动（ACP 编辑器集成可用 doro acp）
-doro mcp --preset coding --workdir . --trust-mode
+doro mcp --preset coding --workdir .
 ~~~
 
 ## 构建与运行
@@ -94,10 +94,9 @@ go test -count=1 ./... && (cd mode && go test -count=1 ./...)
 CGO_ENABLED=0 go build -o doro .
 ./doro smoke
 
-# 直接打开窗口（v0.1 目标：未配置模型时即为纯 JS REPL，待 #80 合入；当前纯窗口可运行 ./doro repl，Agent 交互运行 ./doro --preset coding）
+# 直接打开 IPython 式滚动窗口（未配置模型时即为纯 JS REPL；配置模型后人与 doro 共用同一窗口，默认启用 coding 预设）
 ./doro
 ./doro repl
-./doro --preset coding
 
 # 一次性任务并以 NDJSON 输出事件流
 ./doro -p "检查当前仓库测试状态" --preset coding --json
@@ -106,8 +105,8 @@ CGO_ENABLED=0 go build -o doro .
 ./doro run script.js
 
 # 启动 MCP run_code 服务（stdio，不读取模型配置，默认零模块；--modules-dir 须指向已存在目录）
-./doro mcp --preset coding --trust-mode
-./doro mcp --modules-dir ./modules --trust-mode
+./doro mcp --preset coding
+./doro mcp --modules-dir ./modules
 
 # 需要每次执行前人工确认时开启 --confirm；显式关闭默认 YOLO 可传 --trust-mode=false
 ./doro --preset coding --confirm

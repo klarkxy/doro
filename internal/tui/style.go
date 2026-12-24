@@ -134,11 +134,6 @@ func DisplayWidth(s string) int {
 	return widthCondition.StringWidth(s)
 }
 
-// RuneDisplayWidth returns the terminal cell width of a single rune.
-func RuneDisplayWidth(r rune) int {
-	return widthCondition.RuneWidth(r)
-}
-
 // StripANSI removes ANSI CSI escape sequences (such as SGR color codes) from s.
 func StripANSI(s string) string {
 	if !strings.ContainsRune(s, '\x1b') {

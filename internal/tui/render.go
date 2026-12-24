@@ -206,13 +206,6 @@ func (r *Renderer) LockColorOff() {
 	r.mu.Unlock()
 }
 
-// ColorLockedOff reports whether ANSI color output is locked off by NO_COLOR / PlainMode.
-func (r *Renderer) ColorLockedOff() bool {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.colorLockedOff
-}
-
 // SetAgentCodeFoldLines updates the Agent code folding threshold (negative disables folding).
 func (r *Renderer) SetAgentCodeFoldLines(lines int) {
 	r.mu.Lock()

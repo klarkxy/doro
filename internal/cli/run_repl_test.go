@@ -468,37 +468,6 @@ func TestREPL_CtrlCDuringMultilineClearsBufferWithoutDestroyingSession(t *testin
 	}
 }
 
-func TestIsIncompleteJS(t *testing.T) {
-	cases := []struct {
-		src  string
-		want bool
-	}{
-		{"1 + 1", false},
-		{"const x = 1;", false},
-		{"const y = ;", false},
-		{"}", false},
-		{")", false},
-		{"function f() {", true},
-		{"function f() {\n  return 1;\n}", false},
-		{"const a = [1, 2", true},
-		{"const a = [1, 2]", false},
-		{"const s = `hello", true},
-		{"const s = `hello ${", true},
-		{"const s = `hello ${1 + 2}`", false},
-		{"/* open comment", true},
-		{"/* closed */ 1", false},
-		{"const x = 10 / 2", false},
-		{"const r = /a\\/b/g", false},
-		{"const s = 'unclosed single quote", false},
-		{"// comment with { open brace", false},
-	}
-	for _, tc := range cases {
-		if got := isIncompleteJS(tc.src); got != tc.want {
-			t.Errorf("isIncompleteJS(%q) = %v, want %v", tc.src, got, tc.want)
-		}
-	}
-}
-
 func TestREPL_JSONModeReceipts(t *testing.T) {
 	script := "const a = 1\na + 41\nnew Set([1])\n.exit\n"
 	app, stdout, stderr := newTestApp(script, emptyEnv)

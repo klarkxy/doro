@@ -117,18 +117,21 @@ type TurnInput struct {
 
 // TurnResult summarizes the outcome of a single RunTurn call.
 type TurnResult struct {
-	StopReason    StopReason     `json:"stop_reason"`
-	FinalText     string         `json:"final_text,omitempty"`
-	Model         string         `json:"model,omitempty"`
-	Steps         int            `json:"steps"`
-	ToolCalls     int            `json:"tool_calls"`
-	SessionClosed bool           `json:"session_closed,omitempty"`
-	Notice        string         `json:"notice,omitempty"`
-	Error         string         `json:"error,omitempty"`
-	Err           error          `json:"-"`
-	Usage         llm.Usage      `json:"usage,omitempty"`
-	UsageCoverage *UsageCoverage `json:"usage_coverage,omitempty"`
-	History       []llm.Message  `json:"history,omitempty"`
+	StopReason    StopReason      `json:"stop_reason"`
+	Outcome       OutcomeCategory `json:"outcome,omitempty"`
+	ErrorCategory OutcomeCategory `json:"error_category,omitempty"`
+	FinalText     string          `json:"final_text,omitempty"`
+	Model         string          `json:"model,omitempty"`
+	Steps         int             `json:"steps"`
+	ToolCalls     int             `json:"tool_calls"`
+	DurationMs    int64           `json:"duration_ms"`
+	SessionClosed bool            `json:"session_closed,omitempty"`
+	Notice        string          `json:"notice,omitempty"`
+	Error         string          `json:"error,omitempty"`
+	Err           error           `json:"-"`
+	Usage         llm.Usage       `json:"usage,omitempty"`
+	UsageCoverage *UsageCoverage  `json:"usage_coverage,omitempty"`
+	History       []llm.Message   `json:"history,omitempty"`
 }
 
 // Loop is a stateful, isolated single-tool Agent Loop shared by CLI, ACP, and
@@ -293,11 +296,13 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 		appendedUserMsg = true
 	}
 
+	turnStart := l.nowTime()
+
 	turnCtx := ctx
 	var cancelTurn context.CancelFunc
 	var turnDeadline time.Time
 	if budget.MaxDuration > 0 {
-		turnDeadline = l.nowTime().Add(budget.MaxDuration)
+		turnDeadline = turnStart.Add(budget.MaxDuration)
 		turnCtx, cancelTurn = context.WithTimeout(ctx, budget.MaxDuration)
 		defer cancelTurn()
 	}
@@ -352,12 +357,24 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 			c := *cov
 			covCopy = &c
 		}
+		durationMs := l.nowTime().Sub(turnStart).Milliseconds()
+		if durationMs < 0 {
+			durationMs = 0
+		}
+		outcome := OutcomeForTurn(stop, cause)
+		var errCat OutcomeCategory
+		if outcome != OutcomeCompleted {
+			errCat = outcome
+		}
 		res := TurnResult{
 			StopReason:    stop,
+			Outcome:       outcome,
+			ErrorCategory: errCat,
 			FinalText:     finalText,
 			Model:         actualModel,
 			Steps:         steps,
 			ToolCalls:     toolCalls,
+			DurationMs:    durationMs,
 			SessionClosed: sessClosed,
 			Notice:        notice,
 			Error:         errMsg,
@@ -371,10 +388,13 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 			Step: steps,
 			TurnEnd: &TurnEndEvent{
 				StopReason:    stop,
+				Outcome:       outcome,
+				ErrorCategory: errCat,
 				FinalText:     finalText,
 				Model:         actualModel,
 				Steps:         steps,
 				ToolCalls:     toolCalls,
+				DurationMs:    durationMs,
 				SessionClosed: sessClosed,
 				Notice:        notice,
 				Error:         errMsg,

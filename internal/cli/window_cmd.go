@@ -21,21 +21,24 @@ import (
 )
 
 type interactiveWindowOptions struct {
-	Mode          Mode
-	Common        CommonFlags
-	Effective     EffectiveConfig
-	HasModel      bool
-	ModelConfig   ModelConfig
-	Confirm       bool
-	HistoryPath   string
-	SystemExtra   string
-	MaxSteps      int
-	MaxToolCalls  int
-	ToolTimeout   time.Duration
-	ForcePrompt   bool
-	InterruptCh   <-chan struct{}
-	DebugRecorder *debuglog.Recorder
-	InitialBuild  *preset.BuildResult
+	Mode           Mode
+	Common         CommonFlags
+	Effective      EffectiveConfig
+	HasModel       bool
+	ModelConfig    ModelConfig
+	Confirm        bool
+	HistoryPath    string
+	SystemPrompt   ResolvedSystemPrompt
+	SystemExtra    string
+	MaxSteps       int
+	MaxToolCalls   int
+	MaxDuration    time.Duration
+	MaxTotalTokens int64
+	ToolTimeout    time.Duration
+	ForcePrompt    bool
+	InterruptCh    <-chan struct{}
+	DebugRecorder  *debuglog.Recorder
+	InitialBuild   *preset.BuildResult
 }
 
 // runInteractiveWindow runs the unified IPython-style scrolling terminal window
@@ -246,7 +249,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 			})
 		}
 
-		systemPrompt := a.buildAgentSystemPrompt(opts.Effective, opts.SystemExtra)
+		systemPrompt := a.buildAgentSystemPromptWithConfig(opts.Effective, opts.SystemPrompt, opts.SystemExtra)
 		mcCopy := opts.ModelConfig
 		var defaultCompactor agent.Compactor = agent.NewThinkingPruner(agent.ThinkingPrunerConfig{})
 		if mcCopy.EnvContextWindowSet && mcCopy.EnvContextWindow == 0 && mcCopy.CLIContextWindow == 0 {
@@ -265,6 +268,8 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 			Capabilities:       mcCopy.Capabilities,
 			MaxSteps:           opts.MaxSteps,
 			MaxToolCalls:       opts.MaxToolCalls,
+			MaxDuration:        opts.MaxDuration,
+			MaxTotalTokens:     opts.MaxTotalTokens,
 			ToolTimeout:        opts.ToolTimeout,
 			DisableToolTimeout: opts.ToolTimeout == 0,
 			Compactor:          defaultCompactor,

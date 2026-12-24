@@ -9,7 +9,7 @@
 | 命令 | 用途 | 状态 / 计划 |
 | --- | --- | --- |
 | `doro` | 直接打开 IPython 式滚动终端窗口。配置了模型时人与 `doro` 共用同一窗口（注释即指令，代码直接执行）；未配置模型时就是纯 JS REPL | v0.1（已实现 IPython 式 TUI、无模型纯 REPL、首次运行配置与非 TTY 行模式回退） |
-| `doro -p "..."` | 一次性 Agent 任务。`--json` 逐行输出 NDJSON 事件流，支持 `--timeout 0` 与 `--max-steps 0` | v0.1（已实现，含收敛提醒、无人值守 `user.ask()` 与 `--timeout 0`/`--max-steps 0`） |
+| `doro -p "..."` | 一次性 Agent 任务。支持 System Prompt 覆盖/追加、`-o` 原子落盘、`--effort`/`--max-duration`/`--max-tokens-budget`/`--context-window` 预算参数与 `--json` NDJSON 事件流 | v0.1（已实现，含收敛提醒、无人值守 `user.ask()`、原子 `-o` 落盘与机器可读退出分类） |
 | `doro run task.js [args...]` | 在匿名临时窗口执行脚本，不调用模型；支持参数、stdin、流式输出与 shebang（`#!/usr/bin/env -S doro run`），结束即关闭释放 VM | v0.1（已实现，含 `$`/`cd`/`pwd`/`glob`/`process` 标准宿主层与默认无超时） |
 | `doro repl` | 不接 Agent 的纯 JS 窗口（与无模型 `doro` 共用同一 IPython 式滚动窗口并保留为别名） | v0.1（已实现，保留为无模型纯窗口别名；`--json` 保留逐轮结构化结果） |
 | `doro mcp` | MCP stdio 服务，仅暴露单工具 `run_code`；显式挂载能力与下游 `--mcp-server`，由 Host 热 VM 池调度多会话并支持两拍归档唤醒 | v0.1（已实现，含热 VM 池、冷归档与两拍唤醒） |
@@ -56,9 +56,24 @@
 
 `doro mcp` 与其他入口共用 Host 热 VM 池（默认 `MaxHotVMs = 64`、`IdleTTL = 30m`，均可配置及设 `0` 关闭），不限制逻辑 Session 总数，并支持 Host 分配全局唯一会话 ID，避免多 subagent 并发撞名。
 
-## 事件流
+## 事件流与 Headless CLI 契约
 
-行模式、`--json`、TUI 和 ACP 消费同一份 ACP 形状的事件流：发起者身份（人 / Agent）、模型文本与推理增量、代码提交、执行结果、`background_logs`、`user.ask()` 与权限请求/答复、收敛提醒、用量和本轮结束。循环、能力边界和审批逻辑不放进任何界面层，因此各入口的结果、权限和副作用保持一致。
+行模式、`--json`、TUI 和 ACP 消费同一份 ACP 形状的事件流：发起者身份（人 / Agent）、模型文本与推理增量、代码提交、执行结果、`background_logs`、`user.ask()` 与权限请求/答复、`context_pruned`、`limit_reminder`、`loop_guard`、`stream_retry`、用量和本轮结束（`turn_end`）。循环、能力边界和审批逻辑不放进任何界面层，因此各入口的结果、权限和副作用保持一致。
+
+面向脚本、CI、调度器与 benchmark harness 的 Headless CLI 参数（覆盖 `-p` / TUI Agent / `doro acp`，不触碰无模型的 `doro mcp`）：
+
+- **System Prompt 控制**：
+  - `--system-prompt <text>` / `--system-prompt-file <path>`：完整替换内置基础 System Prompt（二者互斥）；仅替换模型指令文本，绝不改变 `run_code` 工具能力、预设、权限、执行期限或运行时护栏。
+  - `--append-system-prompt <text>` / `--append-system-prompt-file <path>`：可重复传参，按命令行出现顺序追加到基础 Prompt 之后；保留 `--system <text>` 作为 `--append-system-prompt` 兼容别名。
+  - 所有 Prompt 文件读取与 UTF-8 编码校验均在发起任何模型请求前前置失败（退出码 `2`）。
+- **最终结果原子落盘（`-o` / `--output-last-message <path>`，仅 `-p`）**：
+  - 仅在模型正常完成（`completed`）且最终正文满足输出契约后，通过目标同目录临时文件 + 原子替换写入 UTF-8 文件（含 Windows 覆盖已有目标文件）。
+  - 失败时保留既有目标文件、清理临时产物并明确报错；stdout 普通模式、`--json` NDJSON、stderr 诊断与 `-o` 文件四通道完全解耦。
+- **预算与模型参数**：
+  - `--effort <default|off|minimal|low|medium|high|xhigh>`（或 `DORO_EFFORT`）、`--context-window <int>`（或 `DORO_CONTEXT_WINDOW`；未设置表示容量未知）、`--max-steps <n>`（默认 32，`0` 为不限）、`--max-tool-calls <n>`、`--max-duration <duration>`（整轮墙钟上限，`0` 为不限）、`--max-tokens-budget <int64>`（整轮累计 Token 上限，`0` 为不限，独立于单步 `--max-tokens` 与 `--context-window`）。
+- **`--json` 结束事件与机器可读结果类别**：
+  - 每次 `RunTurn` / `-p --json` 仅发出一条权威 `turn_end` 事件，包含 `outcome`、`duration_ms`、非 `completed` 结果时的独立 `error_category`（以及已执行 `RunTurn` 时的 `stop_reason`、`usage_coverage` 与完整可空 `usage`：`input_tokens`、`output_tokens`、`reasoning_tokens`、`cache_read_tokens`、`cache_write_tokens`、`total_tokens`；前置 CLI `config_error` 未进入 `RunTurn`，省略 `stop_reason` 与 `usage_coverage`）。
+  - 机器可读结果类别覆盖 `completed`（退出码 `0`）、`config_error`（退出码 `2`）、`canceled`（退出码 `124`），以及 `stream_error` / `budget_exhausted` / `context_limit` / `output_invalid` / `output_write_error` / `permission_denied` / `pending_verification`（退出码 `1`）。
 
 ## 中断
 

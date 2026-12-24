@@ -39,16 +39,19 @@ type Config struct {
 	Version string
 	// LLMClient is the model client used by each session's agent.Loop (required).
 	LLMClient llm.Client
-	// Model, System, MaxTokens, MaxSteps, MaxToolCalls, and ToolTimeout configure agent.Loop.
-	Model        string
-	Protocol     llm.Protocol
-	System       string
-	MaxTokens    int
-	MaxSteps     int
-	MaxToolCalls int
-	ToolTimeout  time.Duration
-	Capabilities llm.Capabilities
-	Compat       llm.CompatConfig
+	// Model, System, MaxTokens, Effort, budget limits, and ToolTimeout configure agent.Loop.
+	Model          string
+	Protocol       llm.Protocol
+	System         string
+	MaxTokens      int
+	Effort         llm.ReasoningEffort
+	MaxSteps       int
+	MaxToolCalls   int
+	MaxDuration    time.Duration
+	MaxTotalTokens int64
+	ToolTimeout    time.Duration
+	Capabilities   llm.Capabilities
+	Compat         llm.CompatConfig
 	// Compactor optionally configures history compaction on each session loop (nil = disabled).
 	Compactor agent.Compactor
 
@@ -137,6 +140,15 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	if cfg.MaxToolCalls < 0 {
 		return nil, fmt.Errorf("acp: MaxToolCalls must be >= 0 (got %d)", cfg.MaxToolCalls)
+	}
+	if cfg.MaxDuration < 0 {
+		return nil, fmt.Errorf("acp: MaxDuration must be >= 0 (got %s)", cfg.MaxDuration)
+	}
+	if cfg.MaxTotalTokens < 0 {
+		return nil, fmt.Errorf("acp: MaxTotalTokens must be >= 0 (got %d)", cfg.MaxTotalTokens)
+	}
+	if err := cfg.Effort.Validate(); err != nil {
+		return nil, fmt.Errorf("acp: %w", err)
 	}
 	if strings.TrimSpace(cfg.Version) == "" {
 		cfg.Version = DefaultVersion
@@ -432,10 +444,11 @@ func (s *Server) NewSession(ctx context.Context, params acpsdk.NewSessionRequest
 		Protocol:          s.cfg.Protocol,
 		System:            s.cfg.System,
 		MaxTokens:         s.cfg.MaxTokens,
+		Effort:            s.cfg.Effort,
 		Capabilities:      s.cfg.Capabilities,
 		Compat:            s.cfg.Compat,
 		ToolTimeout:       s.cfg.ToolTimeout,
-		Budget:            agent.Budget{MaxSteps: s.cfg.MaxSteps, MaxToolCalls: s.cfg.MaxToolCalls},
+		Budget:            agent.Budget{MaxSteps: s.cfg.MaxSteps, MaxToolCalls: s.cfg.MaxToolCalls, MaxDuration: s.cfg.MaxDuration, MaxTotalTokens: s.cfg.MaxTotalTokens},
 		Compactor:         s.cfg.Compactor,
 		PermissionDecider: decider,
 	})

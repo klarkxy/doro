@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/debuglog"
@@ -25,23 +26,36 @@ const (
 )
 
 type agentRunOptions struct {
-	Mode          Mode
-	Prompt        string
-	JSON          bool
-	Confirm       bool
-	HistoryPath   string
-	SystemExtra   string
-	MaxSteps      int
-	MaxToolCalls  int
-	ToolTimeout   time.Duration
-	ModelConfig   ModelConfig
-	Effective     EffectiveConfig
-	ModeOptions   mode.Options
-	InterruptCh   <-chan struct{}
-	DebugRecorder *debuglog.Recorder
+	Mode           Mode
+	Prompt         string
+	JSON           bool
+	OutputPath     string
+	Confirm        bool
+	HistoryPath    string
+	SystemPrompt   ResolvedSystemPrompt
+	SystemExtra    string
+	MaxSteps       int
+	MaxToolCalls   int
+	MaxDuration    time.Duration
+	MaxTotalTokens int64
+	ToolTimeout    time.Duration
+	ModelConfig    ModelConfig
+	Effective      EffectiveConfig
+	ModeOptions    mode.Options
+	InterruptCh    <-chan struct{}
+	DebugRecorder  *debuglog.Recorder
 }
 
 func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
+	failConfig := func(format string, args ...any) int {
+		msg := fmt.Sprintf(format, args...)
+		fmt.Fprintf(a.stderr(), "doro: %s\n", msg)
+		if opts.JSON {
+			emitCLIConfigErrorJSON(a.stdout(), msg)
+		}
+		return ExitSyntaxError
+	}
+
 	client := a.LLMClient
 	modelName := strings.TrimSpace(opts.ModelConfig.Model)
 	maxTokens := opts.ModelConfig.MaxTokens
@@ -56,8 +70,7 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 		llmCfg := opts.ModelConfig.ToLLMConfig()
 		c, err := llm.NewClient(llmCfg)
 		if err != nil {
-			fmt.Fprintf(a.stderr(), "doro: %v\n", err)
-			return ExitSyntaxError
+			return failConfig("%v", err)
 		}
 		client = c
 		modelName = llmCfg.Model
@@ -69,8 +82,7 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 	} else {
 		historyProto = resolveInjectedHistoryProtocol(client, opts.ModelConfig)
 		if resolved, err := opts.ModelConfig.ResolveForModelWithClient(modelName, client, true); err != nil {
-			fmt.Fprintf(a.stderr(), "doro: %v\n", err)
-			return ExitSyntaxError
+			return failConfig("%v", err)
 		} else {
 			maxTokens = resolved.MaxTokens
 			effort = resolved.Effort
@@ -86,8 +98,7 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 	if opts.HistoryPath != "" {
 		rawLoaded, err := loadHistoryFile(opts.HistoryPath)
 		if err != nil {
-			fmt.Fprintf(a.stderr(), "doro: load --history %q: %v\n", opts.HistoryPath, err)
-			return ExitSyntaxError
+			return failConfig("load --history %q: %v", opts.HistoryPath, err)
 		}
 		rawInitialHistory = rawLoaded
 		initialHistory = llm.FilterMessagesForProtocol(rawLoaded, historyProto)
@@ -95,24 +106,21 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 
 	maxSteps := opts.MaxSteps
 	if maxSteps < 0 {
-		fmt.Fprintf(a.stderr(), "doro: invalid max-steps %d\n", maxSteps)
-		return ExitSyntaxError
+		return failConfig("invalid max-steps %d", maxSteps)
 	}
 
-	systemPrompt := a.buildAgentSystemPrompt(opts.Effective, opts.SystemExtra)
+	systemPrompt := a.buildAgentSystemPromptWithConfig(opts.Effective, opts.SystemPrompt, opts.SystemExtra)
 
 	// One-shot prompt mode (-p). Interactive `doro` runs via runInteractiveWindow.
 	prompt := opts.Prompt
 	if strings.TrimSpace(prompt) == "-" {
 		raw, readErr := io.ReadAll(a.stdin())
 		if readErr != nil {
-			fmt.Fprintf(a.stderr(), "doro: read prompt from stdin: %v\n", readErr)
-			return ExitSyntaxError
+			return failConfig("read prompt from stdin: %v", readErr)
 		}
 		prompt = strings.TrimSpace(string(raw))
 		if prompt == "" {
-			fmt.Fprintln(a.stderr(), "doro: stdin prompt must not be empty")
-			return ExitSyntaxError
+			return failConfig("stdin prompt must not be empty")
 		}
 	}
 
@@ -124,7 +132,11 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 	bootstrapScripts := a.presetRegistry().BootstrapScripts(opts.Effective.Presets)
 	win, winRunner, err := buildPrintModeWindowRunner(ctx, opts.ModeOptions, opts.Effective, bootstrapScripts, opts.JSON, emitJSON, opts.DebugRecorder)
 	if err != nil {
-		fmt.Fprintf(a.stderr(), "doro: create window: %v\n", err)
+		msg := fmt.Sprintf("create window: %v", err)
+		fmt.Fprintf(a.stderr(), "doro: %s\n", msg)
+		if opts.JSON {
+			emitCLITerminalErrorJSON(a.stdout(), agent.OutcomeStreamError, msg)
+		}
 		return ExitRuntimeError
 	}
 	defer func() { _ = win.Close() }()
@@ -157,35 +169,124 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 		Capabilities:      caps,
 		Compat:            compat,
 		ToolTimeout:       opts.ToolTimeout,
-		Budget:            agent.Budget{MaxSteps: maxSteps, MaxToolCalls: opts.MaxToolCalls},
+		Budget:            agent.Budget{MaxSteps: maxSteps, MaxToolCalls: opts.MaxToolCalls, MaxDuration: opts.MaxDuration, MaxTotalTokens: opts.MaxTotalTokens},
 		Compactor:         compactor,
 		PermissionDecider: decider,
 		InitialHistory:    initialHistory,
 	})
 	if err != nil {
-		fmt.Fprintf(a.stderr(), "doro: initialize agent loop: %v\n", err)
-		return ExitRuntimeError
+		return failConfig("initialize agent loop: %v", err)
 	}
 
-	emitter := a.makeAgentEmitter(opts.JSON)
+	baseEmitter := a.makeAgentEmitter(opts.JSON)
 	if opts.JSON && emitJSON != nil {
-		emitter = func(ev agent.Event) error {
+		baseEmitter = func(ev agent.Event) error {
 			return emitJSON(ev)
 		}
 	}
-	res, runErr := runAgentTurnWithInterrupt(ctx, opts.InterruptCh, loop, agent.TurnInput{UserMessage: prompt}, emitter, func() { _ = winRunner.Close() })
-	if opts.HistoryPath != "" {
-		toSave := mergePreservedHistoryPrefix(rawInitialHistory, loop.History())
-		if saveErr := saveHistoryFile(opts.HistoryPath, toSave); saveErr != nil {
-			fmt.Fprintf(a.stderr(), "doro: save --history %q: %v\n", opts.HistoryPath, saveErr)
-			return ExitRuntimeError
+
+	// Hold the single authoritative turn_end event until post-turn CLI output
+	// validation and atomic -o publication complete, guaranteeing exactly one
+	// authoritative turn_end event per RunTurn without ever emitting two.
+	var (
+		bufferedTurnEnd *agent.Event
+		emitFailed      bool
+	)
+	emitter := func(ev agent.Event) error {
+		if ev.Type == agent.EventTurnEnd {
+			cp := ev
+			if ev.TurnEnd != nil {
+				te := *ev.TurnEnd
+				cp.TurnEnd = &te
+			}
+			bufferedTurnEnd = &cp
+			return nil
+		}
+		if err := baseEmitter(ev); err != nil {
+			emitFailed = true
+			return err
+		}
+		return nil
+	}
+	flushTurnEnd := func() {
+		if bufferedTurnEnd != nil {
+			_ = baseEmitter(*bufferedTurnEnd)
+			bufferedTurnEnd = nil
 		}
 	}
+
+	res, runErr := runAgentTurnWithInterrupt(ctx, opts.InterruptCh, loop, agent.TurnInput{UserMessage: prompt}, emitter, func() { _ = winRunner.Close() })
+
+	// 1. Handle unexpected RunTurn errors (e.g. compactor failure) first while still
+	//    persisting history if requested and guaranteeing one terminal turn_end in --json.
 	if runErr != nil {
+		if opts.HistoryPath != "" {
+			toSave := mergePreservedHistoryPrefix(rawInitialHistory, loop.History())
+			if saveErr := saveHistoryFile(opts.HistoryPath, toSave); saveErr != nil {
+				fmt.Fprintf(a.stderr(), "doro: save --history %q: %v\n", opts.HistoryPath, saveErr)
+			}
+		}
+		if bufferedTurnEnd != nil {
+			flushTurnEnd()
+		} else if opts.JSON && !emitFailed {
+			emitCLITerminalErrorJSON(a.stdout(), agent.OutcomeStreamError, runErr.Error())
+		}
 		fmt.Fprintf(a.stderr(), "doro: %v\n", runErr)
 		return ExitRuntimeError
 	}
-	return exitCodeForStopReason(res.StopReason)
+
+	// 2. Publish -o / --output-last-message independently of --history save so a
+	//    completed turn's validated answer is never lost to an unrelated history write error.
+	exitCode := exitCodeForStopReason(res.StopReason)
+	if opts.OutputPath != "" && res.StopReason == agent.StopCompleted {
+		if !utf8.ValidString(res.FinalText) {
+			errMsg := "final output is not valid UTF-8"
+			if bufferedTurnEnd != nil && bufferedTurnEnd.TurnEnd != nil {
+				bufferedTurnEnd.TurnEnd.Outcome = agent.OutcomeOutputInvalid
+				bufferedTurnEnd.TurnEnd.ErrorCategory = agent.OutcomeOutputInvalid
+				bufferedTurnEnd.TurnEnd.Error = errMsg
+			}
+			if opts.JSON || bufferedTurnEnd == nil {
+				fmt.Fprintf(a.stderr(), "doro: [%s] %s\n", agent.OutcomeOutputInvalid, errMsg)
+			}
+			exitCode = ExitRuntimeError
+		} else if writeErr := writeAtomicUTF8File(opts.OutputPath, res.FinalText); writeErr != nil {
+			errMsg := fmt.Sprintf("write output file %q: %v", opts.OutputPath, writeErr)
+			if bufferedTurnEnd != nil && bufferedTurnEnd.TurnEnd != nil {
+				bufferedTurnEnd.TurnEnd.Outcome = agent.OutcomeOutputWriteError
+				bufferedTurnEnd.TurnEnd.ErrorCategory = agent.OutcomeOutputWriteError
+				bufferedTurnEnd.TurnEnd.Error = errMsg
+			}
+			if opts.JSON || bufferedTurnEnd == nil {
+				fmt.Fprintf(a.stderr(), "doro: [%s] %s\n", agent.OutcomeOutputWriteError, errMsg)
+			}
+			exitCode = ExitRuntimeError
+		}
+	}
+
+	// 3. Save --history if requested. Preserve any existing non-completed turn_end
+	//    outcome/error (e.g. stream_error, budget_exhausted, canceled, output_write_error)
+	//    rather than overwriting the real turn result.
+	if opts.HistoryPath != "" {
+		toSave := mergePreservedHistoryPrefix(rawInitialHistory, loop.History())
+		if saveErr := saveHistoryFile(opts.HistoryPath, toSave); saveErr != nil {
+			errMsg := fmt.Sprintf("save --history %q: %v", opts.HistoryPath, saveErr)
+			if bufferedTurnEnd != nil && bufferedTurnEnd.TurnEnd != nil && bufferedTurnEnd.TurnEnd.Outcome == agent.OutcomeCompleted {
+				bufferedTurnEnd.TurnEnd.Outcome = agent.OutcomeOutputWriteError
+				bufferedTurnEnd.TurnEnd.ErrorCategory = agent.OutcomeOutputWriteError
+				bufferedTurnEnd.TurnEnd.Error = errMsg
+				if opts.JSON {
+					fmt.Fprintf(a.stderr(), "doro: [%s] %s\n", agent.OutcomeOutputWriteError, errMsg)
+				}
+			} else {
+				fmt.Fprintf(a.stderr(), "doro: %s\n", errMsg)
+			}
+			exitCode = ExitRuntimeError
+		}
+	}
+
+	flushTurnEnd()
+	return exitCode
 }
 
 type agentTurnOutcome struct {
@@ -435,6 +536,12 @@ func (r *lineEventRenderer) Handle(ev agent.Event) error {
 				} else {
 					fmt.Fprintf(r.stderr, "[%s]\n", te.StopReason)
 				}
+			} else if te.ErrorCategory != "" {
+				if te.Error != "" {
+					fmt.Fprintf(r.stderr, "[%s] %s\n", te.ErrorCategory, te.Error)
+				} else {
+					fmt.Fprintf(r.stderr, "[%s]\n", te.ErrorCategory)
+				}
 			}
 		}
 	}
@@ -480,6 +587,22 @@ func exitCodeForStopReason(reason agent.StopReason) int {
 
 func (a *App) buildAgentSystemPrompt(eff EffectiveConfig, extra string) string {
 	return buildAgentSystemPromptWithRegistry(a.presetRegistry(), eff, extra)
+}
+
+func (a *App) buildAgentSystemPromptWithConfig(eff EffectiveConfig, sp ResolvedSystemPrompt, legacyExtra string) string {
+	if sp.IsZero() {
+		return buildAgentSystemPromptWithRegistry(a.presetRegistry(), eff, legacyExtra)
+	}
+	defaultBase := ""
+	if !sp.ReplaceBase {
+		defaultBase = buildAgentSystemPromptWithRegistry(a.presetRegistry(), eff, "")
+	}
+	if trimmed := strings.TrimSpace(legacyExtra); trimmed != "" {
+		cp := sp
+		cp.Appends = append(slices.Clone(sp.Appends), trimmed)
+		return cp.Build(defaultBase)
+	}
+	return sp.Build(defaultBase)
 }
 
 func buildAgentSystemPrompt(eff EffectiveConfig, extra string) string {

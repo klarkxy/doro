@@ -50,6 +50,8 @@ type DoroConfig struct {
 	Capabilities      llm.Capabilities
 	MaxSteps          int
 	MaxToolCalls      int
+	MaxDuration       time.Duration
+	MaxTotalTokens    int64
 	Compactor         agent.Compactor
 	PermissionDecider agent.PermissionDecider
 
@@ -90,10 +92,12 @@ type DoroParticipant struct {
 	effort        llm.ReasoningEffort
 	capabilities  llm.Capabilities
 	compat        llm.CompatConfig
-	maxSteps      int
-	maxToolCalls  int
-	compactor     agent.Compactor
-	decider       agent.PermissionDecider
+	maxSteps       int
+	maxToolCalls   int
+	maxDuration    time.Duration
+	maxTotalTokens int64
+	compactor      agent.Compactor
+	decider        agent.PermissionDecider
 
 	history         []llm.Message
 	contextBaseline agent.ContextBaselineSnapshot
@@ -136,6 +140,13 @@ func newDoroParticipant(win *Window, cfg DoroConfig) (*DoroParticipant, error) {
 	}
 	if model == "" {
 		return nil, fmt.Errorf("%w: Agent.Model or Agent.AllowedModels is required when Agent.Client is configured", mode.ErrInvalidArgument)
+	}
+
+	if cfg.MaxDuration < 0 {
+		return nil, fmt.Errorf("%w: Agent.MaxDuration must be >= 0 (got %s)", mode.ErrInvalidArgument, cfg.MaxDuration)
+	}
+	if cfg.MaxTotalTokens < 0 {
+		return nil, fmt.Errorf("%w: Agent.MaxTotalTokens must be >= 0 (got %d)", mode.ErrInvalidArgument, cfg.MaxTotalTokens)
 	}
 
 	toolTimeout := cfg.ToolTimeout
@@ -197,6 +208,8 @@ func newDoroParticipant(win *Window, cfg DoroConfig) (*DoroParticipant, error) {
 		compat:                effCompat,
 		maxSteps:              cfg.MaxSteps,
 		maxToolCalls:          cfg.MaxToolCalls,
+		maxDuration:           cfg.MaxDuration,
+		maxTotalTokens:        cfg.MaxTotalTokens,
 		compactor:             cfg.Compactor,
 		decider:               cfg.PermissionDecider,
 		history:               llm.CloneMessages(cfg.InitialHistory),
@@ -571,6 +584,8 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 	effort := d.effort
 	maxSteps := d.maxSteps
 	maxToolCalls := d.maxToolCalls
+	maxDuration := d.maxDuration
+	maxTotalTokens := d.maxTotalTokens
 	compactor := d.compactor
 	decider := d.decider
 	caps := d.capabilities
@@ -623,7 +638,7 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 		Capabilities:      caps,
 		Compat:            compat,
 		ToolTimeout:       d.toolTimeout,
-		Budget:            agent.Budget{MaxSteps: maxSteps, MaxToolCalls: maxToolCalls},
+		Budget:            agent.Budget{MaxSteps: maxSteps, MaxToolCalls: maxToolCalls, MaxDuration: maxDuration, MaxTotalTokens: maxTotalTokens},
 		Compactor:         compactor,
 		PermissionDecider: decider,
 		InitialHistory:    prevHistory,

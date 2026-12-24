@@ -89,6 +89,15 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 				fmt.Fprintf(a.stderr(), "doro: %v\n", err)
 				return ExitSyntaxError
 			}
+			if cs, ok := c.(llm.CompatResolverSetter); ok {
+				cs.SetCompatResolver(func(m string) llm.CompatConfig {
+					compat := (llm.CompatConfig{}).Merge(mcForCaps.Compat)
+					if opt, ok := mcForCaps.lookupModelOption(strings.TrimSpace(m)); ok && opt.Compat != nil {
+						compat = compat.Merge(*opt.Compat)
+					}
+					return compat
+				})
+			}
 			client = c
 			modelName = llmCfg.Model
 			maxTokens = llmCfg.MaxTokens

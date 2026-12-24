@@ -10,12 +10,28 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 )
 
+// CompatResolverSetter is implemented by OpenAI-compatible clients so multi-model
+// hosts (e.g. interactive windows using ToBaseLLMConfig) can supply per-model
+// CompatConfig overlays for runtime model switches without mutating shared Config.
+type CompatResolverSetter interface {
+	SetCompatResolver(fn func(model string) CompatConfig)
+}
+
 type openAIClient struct {
-	cfg          Config
-	httpClient   *http.Client
-	capsResolver func(model string) Capabilities
+	cfg            Config
+	httpClient     *http.Client
+	capsResolver   func(model string) Capabilities
+	compatMu       sync.RWMutex
+	compatResolver func(model string) CompatConfig
+}
+
+func (c *openAIClient) SetCompatResolver(fn func(model string) CompatConfig) {
+	c.compatMu.Lock()
+	c.compatResolver = fn
+	c.compatMu.Unlock()
 }
 
 func (c *openAIClient) Protocol() Protocol {
@@ -43,15 +59,74 @@ func (c *openAIClient) resolveCapabilities(model string) (Capabilities, error) {
 	return base, nil
 }
 
+func (c *openAIClient) resolveCompat(model string) (CompatConfig, error) {
+	m := strings.TrimSpace(model)
+	if m == "" {
+		m = strings.TrimSpace(c.cfg.Model)
+	}
+	if err := c.cfg.Compat.Validate(); err != nil {
+		return CompatConfig{}, err
+	}
+	eff := defaultOpenAICompat(m).Merge(c.cfg.Compat)
+	c.compatMu.RLock()
+	resolver := c.compatResolver
+	c.compatMu.RUnlock()
+	if resolver != nil {
+		ov := resolver(m)
+		if err := ov.Validate(); err != nil {
+			return CompatConfig{}, err
+		}
+		eff = eff.Merge(ov)
+	}
+	return eff, nil
+}
+
+func defaultOpenAICompat(model string) CompatConfig {
+	m := strings.ToLower(strings.TrimSpace(model))
+	base := m
+	if idx := strings.LastIndex(base, "/"); idx >= 0 {
+		base = base[idx+1:]
+	}
+
+	maxTokensField := "max_tokens"
+	if isOpenAIReasoningModelName(base) {
+		maxTokensField = "max_completion_tokens"
+	}
+
+	devRole := false
+	streamUsage := true
+	preserveTurnReasoning := strings.HasPrefix(base, "deepseek-reasoner") || strings.HasPrefix(base, "deepseek-r1")
+
+	return CompatConfig{
+		MaxTokensField:        maxTokensField,
+		ReasoningEffortField:  "reasoning_effort",
+		ReasoningContentField: "reasoning_content",
+		SupportsDeveloperRole: &devRole,
+		SupportsStreamUsage:   &streamUsage,
+		PreserveTurnReasoning: &preserveTurnReasoning,
+	}
+}
+
+func isOpenAIReasoningModelName(base string) bool {
+	for _, prefix := range []string{"o1", "o3", "o4", "gpt-5"} {
+		if base == prefix || strings.HasPrefix(base, prefix+"-") || strings.HasPrefix(base, prefix+"_") || strings.HasPrefix(base, prefix+".") {
+			return true
+		}
+	}
+	return false
+}
+
 type openAIRequest struct {
-	Model         string               `json:"model"`
-	Messages      []openAIMessage      `json:"messages"`
-	Tools         []openAITool         `json:"tools,omitempty"`
-	Stream        bool                 `json:"stream"`
-	StreamOptions *openAIStreamOptions `json:"stream_options,omitempty"`
-	MaxTokens     int                  `json:"max_tokens,omitempty"`
-	Temperature   *float64             `json:"temperature,omitempty"`
-	Stop          []string             `json:"stop,omitempty"`
+	Model               string               `json:"model"`
+	Messages            []openAIMessage      `json:"messages"`
+	Tools               []openAITool         `json:"tools,omitempty"`
+	Stream              bool                 `json:"stream"`
+	StreamOptions       *openAIStreamOptions `json:"stream_options,omitempty"`
+	MaxTokens           int                  `json:"max_tokens,omitempty"`
+	MaxCompletionTokens int                  `json:"max_completion_tokens,omitempty"`
+	ReasoningEffort     string               `json:"reasoning_effort,omitempty"`
+	Temperature         *float64             `json:"temperature,omitempty"`
+	Stop                []string             `json:"stop,omitempty"`
 }
 
 type openAIStreamOptions struct {
@@ -59,11 +134,13 @@ type openAIStreamOptions struct {
 }
 
 type openAIMessage struct {
-	Role       string           `json:"role"`
-	Content    any              `json:"content,omitempty"`
-	Name       string           `json:"name,omitempty"`
-	ToolCallID string           `json:"tool_call_id,omitempty"`
-	ToolCalls  []openAIToolCall `json:"tool_calls,omitempty"`
+	Role             string           `json:"role"`
+	Content          any              `json:"content,omitempty"`
+	ReasoningContent string           `json:"reasoning_content,omitempty"`
+	Reasoning        string           `json:"reasoning,omitempty"`
+	Name             string           `json:"name,omitempty"`
+	ToolCallID       string           `json:"tool_call_id,omitempty"`
+	ToolCalls        []openAIToolCall `json:"tool_calls,omitempty"`
 }
 
 type openAIToolCall struct {
@@ -108,7 +185,7 @@ func (c *openAIClient) Stream(ctx context.Context, req Request, emit func(Event)
 		}
 	}
 
-	payload, err := c.buildPayload(req)
+	payload, compat, err := c.buildPayload(req)
 	if err != nil {
 		return Response{}, err
 	}
@@ -144,10 +221,10 @@ func (c *openAIClient) Stream(ctx context.Context, req Request, emit func(Event)
 		return Response{}, classifyHTTPError(ProtocolOpenAI, httpResp, secret)
 	}
 
-	return c.consumeStream(ctx, httpResp.Body, emit, secret)
+	return c.consumeStream(ctx, httpResp.Body, compat, emit, secret)
 }
 
-func (c *openAIClient) buildPayload(req Request) (openAIRequest, error) {
+func (c *openAIClient) buildPayload(req Request) (openAIRequest, CompatConfig, error) {
 	model := strings.TrimSpace(req.Model)
 	if model == "" {
 		model = strings.TrimSpace(c.cfg.Model)
@@ -158,36 +235,60 @@ func (c *openAIClient) buildPayload(req Request) (openAIRequest, error) {
 	}
 	caps, err := c.resolveCapabilities(model)
 	if err != nil {
-		return openAIRequest{}, &APIError{
+		return openAIRequest{}, CompatConfig{}, &APIError{
 			Kind:     ErrKindBadRequest,
 			Protocol: ProtocolOpenAI,
 			Err:      err,
 		}
 	}
 	if err := ValidateEffort(eff, caps); err != nil {
-		return openAIRequest{}, &APIError{
+		return openAIRequest{}, CompatConfig{}, &APIError{
 			Kind:     ErrKindBadRequest,
 			Protocol: ProtocolOpenAI,
 			Err:      err,
 		}
 	}
+	compat, err := c.resolveCompat(model)
+	if err != nil {
+		return openAIRequest{}, CompatConfig{}, &APIError{
+			Kind:     ErrKindBadRequest,
+			Protocol: ProtocolOpenAI,
+			Err:      err,
+		}
+	}
+
 	maxTokens := req.MaxTokens
 	if maxTokens <= 0 {
 		maxTokens = c.cfg.MaxTokens
 	}
 
+	sysRole := "system"
+	if compat.SupportsDeveloperRole != nil && *compat.SupportsDeveloperRole {
+		sysRole = "developer"
+	}
+
+	preserveReasoning := compat.PreserveTurnReasoning != nil && *compat.PreserveTurnReasoning && compat.ReasoningContentField != "none"
+	lastUserIdx := -1
+	if preserveReasoning {
+		for i, m := range req.Messages {
+			if m.Role == RoleUser {
+				lastUserIdx = i
+			}
+		}
+	}
+
 	var msgs []openAIMessage
 	if s := strings.TrimSpace(req.System); s != "" {
 		msgs = append(msgs, openAIMessage{
-			Role:    "system",
+			Role:    sysRole,
 			Content: s,
 		})
 	}
-	for _, m := range req.Messages {
+	for i, m := range req.Messages {
 		switch m.Role {
 		case RoleSystem:
 			msgs = append(msgs, openAIMessage{
-				Role:    "system",
+				Role:    sysRole,
 				Content: m.TextContent(),
 			})
 		case RoleUser:
@@ -203,6 +304,16 @@ func (c *openAIClient) buildPayload(req Request) (openAIRequest, error) {
 			calls := m.ToolCalls()
 			if text != "" || len(calls) == 0 {
 				om.Content = text
+			}
+			if preserveReasoning && i > lastUserIdx {
+				if reasoning := openAIThinkingContent(m); reasoning != "" {
+					switch compat.ReasoningContentField {
+					case "reasoning":
+						om.Reasoning = reasoning
+					case "reasoning_content", "":
+						om.ReasoningContent = reasoning
+					}
+				}
 			}
 			for _, tc := range calls {
 				args := string(bytes.TrimSpace(tc.Arguments))
@@ -222,7 +333,7 @@ func (c *openAIClient) buildPayload(req Request) (openAIRequest, error) {
 		case RoleTool:
 			results := m.ToolResults()
 			if len(results) == 0 {
-				return openAIRequest{}, &APIError{
+				return openAIRequest{}, CompatConfig{}, &APIError{
 					Kind:     ErrKindBadRequest,
 					Protocol: ProtocolOpenAI,
 					Message:  "tool message missing tool_result",
@@ -237,7 +348,7 @@ func (c *openAIClient) buildPayload(req Request) (openAIRequest, error) {
 				})
 			}
 		default:
-			return openAIRequest{}, &APIError{
+			return openAIRequest{}, CompatConfig{}, &APIError{
 				Kind:     ErrKindBadRequest,
 				Protocol: ProtocolOpenAI,
 				Message:  fmt.Sprintf("unsupported message role %q", m.Role),
@@ -261,16 +372,84 @@ func (c *openAIClient) buildPayload(req Request) (openAIRequest, error) {
 		})
 	}
 
-	return openAIRequest{
-		Model:         model,
-		Messages:      msgs,
-		Tools:         tools,
-		Stream:        true,
-		StreamOptions: &openAIStreamOptions{IncludeUsage: true},
-		MaxTokens:     maxTokens,
-		Temperature:   req.Temperature,
-		Stop:          req.StopSequences,
-	}, nil
+	out := openAIRequest{
+		Model:       model,
+		Messages:    msgs,
+		Tools:       tools,
+		Stream:      true,
+		Temperature: req.Temperature,
+		Stop:        req.StopSequences,
+	}
+	if compat.SupportsStreamUsage == nil || *compat.SupportsStreamUsage {
+		out.StreamOptions = &openAIStreamOptions{IncludeUsage: true}
+	}
+	if maxTokens > 0 {
+		switch compat.MaxTokensField {
+		case "max_completion_tokens":
+			out.MaxCompletionTokens = maxTokens
+		default:
+			out.MaxTokens = maxTokens
+		}
+	}
+	if compat.ReasoningEffortField != "none" {
+		out.ReasoningEffort = mapOpenAIWireEffort(eff, caps)
+	}
+	return out, compat, nil
+}
+
+// openAIThinkingContent extracts ordered reasoning text from BlockThinking blocks
+// belonging to ProtocolOpenAI (or protocol-neutral blocks), strictly excluding
+// foreign-protocol thinking blocks (e.g. Anthropic) for cross-protocol isolation.
+func openAIThinkingContent(m Message) string {
+	var first string
+	var sb strings.Builder
+	count := 0
+	for _, b := range m.Blocks {
+		if b.Type != BlockThinking || b.Thinking == nil || b.Thinking.Text == "" {
+			continue
+		}
+		p := NormalizeProtocol(b.Thinking.Protocol)
+		if p != "" && p != ProtocolOpenAI {
+			continue
+		}
+		if count == 0 {
+			first = b.Thinking.Text
+		} else {
+			if count == 1 {
+				sb.WriteString(first)
+			}
+			sb.WriteString(b.Thinking.Text)
+		}
+		count++
+	}
+	if count <= 1 {
+		return first
+	}
+	return sb.String()
+}
+
+func mapOpenAIWireEffort(eff ReasoningEffort, caps Capabilities) string {
+	switch eff.Effective() {
+	case EffortDefault:
+		return ""
+	case EffortOff:
+		if caps.Reasoning.IsUnsupported() {
+			return ""
+		}
+		return "none"
+	case EffortMinimal:
+		return "minimal"
+	case EffortLow:
+		return "low"
+	case EffortMedium:
+		return "medium"
+	case EffortHigh:
+		return "high"
+	case EffortXHigh:
+		return "xhigh"
+	default:
+		return ""
+	}
 }
 
 type openAIStreamChunk struct {
@@ -302,10 +481,11 @@ type openAIStreamChunk struct {
 }
 
 type openAIUsage struct {
-	PromptTokens        *int64 `json:"prompt_tokens"`
-	CompletionTokens    *int64 `json:"completion_tokens"`
-	TotalTokens         *int64 `json:"total_tokens"`
-	PromptTokensDetails *struct {
+	PromptTokens         *int64 `json:"prompt_tokens"`
+	CompletionTokens     *int64 `json:"completion_tokens"`
+	TotalTokens          *int64 `json:"total_tokens"`
+	PromptCacheHitTokens *int64 `json:"prompt_cache_hit_tokens"`
+	PromptTokensDetails  *struct {
 		CachedTokens *int64 `json:"cached_tokens"`
 	} `json:"prompt_tokens_details"`
 	CompletionTokensDetails *struct {
@@ -318,8 +498,10 @@ func (u *openAIUsage) toUsage() Usage {
 		return Usage{}
 	}
 	var cacheRead *int64
-	if u.PromptTokensDetails != nil {
+	if u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens != nil {
 		cacheRead = cloneInt64Ptr(u.PromptTokensDetails.CachedTokens)
+	} else if u.PromptCacheHitTokens != nil {
+		cacheRead = cloneInt64Ptr(u.PromptCacheHitTokens)
 	}
 	var reasoning *int64
 	if u.CompletionTokensDetails != nil {
@@ -342,7 +524,7 @@ type openAIToolAcc struct {
 	argsBuf strings.Builder
 }
 
-func (c *openAIClient) consumeStream(ctx context.Context, body io.Reader, emit func(Event) error, secret string) (Response, error) {
+func (c *openAIClient) consumeStream(ctx context.Context, body io.Reader, compat CompatConfig, emit func(Event) error, secret string) (Response, error) {
 	reader := newSSEReader(body)
 
 	var (
@@ -458,9 +640,20 @@ func (c *openAIClient) consumeStream(ctx context.Context, body io.Reader, emit f
 			if ch.Index != 0 {
 				continue
 			}
-			thinking := ch.Delta.ReasoningContent
-			if thinking == "" {
+			var thinking string
+			switch compat.ReasoningContentField {
+			case "none":
+				thinking = ""
+			case "reasoning":
 				thinking = ch.Delta.Reasoning
+				if thinking == "" {
+					thinking = ch.Delta.ReasoningContent
+				}
+			default:
+				thinking = ch.Delta.ReasoningContent
+				if thinking == "" {
+					thinking = ch.Delta.Reasoning
+				}
 			}
 			if thinking != "" {
 				thinkingBuf.WriteString(thinking)

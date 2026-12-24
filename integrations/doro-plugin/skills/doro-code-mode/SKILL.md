@@ -39,13 +39,13 @@ Prefer `run_code` over chaining many individual tool calls or writing brittle on
 ## 3. Common Capabilities (`--preset coding`)
 
 When `--preset coding` is enabled, `require.available()` exposes:
-- `require("fs")`: `read`, `write`, `edit`, `list`, `grep`, `glob`, `stat`, `remove` (call `help("fs")` for options like `startLine`/`endLine`).
+- `require("fs")`: `read`, `write`, `edit`, `list`, `grep`, `glob`, `stat`, `remove`. Key shapes: `await fs.read(path, { startLine?, endLine?, maxBytes? })` returns `{ path, content, bytes, truncated }` (read text from `.content`); `help("fs")` lists export names and sync/async status.
 - `require("exec")`: `exec.run(...)` for structured subprocess execution.
 - `require("$")`: zero-shell tagged template over `exec.run` with identical behavior on Windows, macOS, and Linux:
   - Backslashes are literal (`C:\path` stays `C:\path`), no shell glob/variable expansion.
   - Scalar `${arg}` is always one argument; array `${args}` expands into multiple arguments.
-  - Returns a thenable resolving to `{ stdout, stderr, exitCode, ... }` with helpers `.text()`, `.lines()`, `.json()`, `.bytes()`, and `.nothrow()` (non-zero exits reject by default unless `.nothrow()` is chained).
-- `require("coding")`: bundles `{ fs, exec, cd, pwd, glob }`.
+  - Returns a chainable thenable (`.nothrow()`, `.quiet()`, `.timeout(ms)`, `.stdin(str)`) resolving to `{ stdout, stderr, exitCode, ... }`; non-zero exits reject by default unless `.nothrow()` is chained before `await`. Both the wrapper and resolved result expose `.text()`, `.lines()`, `.json()`, and `.bytes()`.
+- `require("coding")`: bundles `{ fs, exec, cd, pwd, glob, workdir }`.
 - `require("process")`: window-scoped `cwd()`, `env`, `platform`, `argv` (doro model API keys are automatically scrubbed from env and output).
 - **Optional mounts**: downstream MCP servers appear as `require("mcp")` / `require("mcp/<name>")` (`--mcp-server`), and local CommonJS modules via `--modules-dir`.
 
@@ -70,7 +70,7 @@ const changed = await $`git status --short`.lines();
 // 3. Cross-turn drill-down in a named session (turn 1 stores data; turn 2 slices it)
 // Turn 1 (session: "log-audit"):
 const fs = require("fs");
-const rows = (await fs.read("app.jsonl")).split(/\r?\n/).filter(Boolean).map(JSON.parse);
+const rows = (await fs.read("app.jsonl")).content.split(/\r?\n/).filter(Boolean).map(JSON.parse);
 ({ total: rows.length, errors: rows.filter(r => r.level === "error").length });
 // Turn 2 (session: "log-audit"):
 rows.filter(r => r.level === "error").slice(0, 5);
@@ -81,7 +81,7 @@ rows.filter(r => r.level === "error").slice(0, 5);
 - **One-shot calculation**: omit `session` for an ephemeral window that closes immediately after the turn.
 - **Persistent state across turns**: pass a descriptive `session` name (e.g. `session: "pr-42-audit"`).
 - **Parallel subagents / Swarm**: pass `session: "new"` on your first call to receive a unique, collision-free session name in the response's `session` field, then reuse that returned name on subsequent turns so parallel workers never collide on `"work"` or `"main"`.
-- **In-window session controls** (available in named sessions via global `session.*` or `require("session")`):
+- **In-window session controls** (in `doro mcp` named sessions, available via global `session.*` or `require("session")`; CLI/TUI windows expose global `session` only):
   - `await session.status()` — inspect logical `session_id`, `vm_generation`, `turn_count`, and archive state.
   - `await session.history(limit?)` — read prior turns preserved across VM generations.
   - `await session.archive()` — view the last archive manifest (restorable vs dropped bindings).

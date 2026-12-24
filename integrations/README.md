@@ -67,10 +67,12 @@ args = ["mcp", "--preset", "coding"]
 
 ### Option A: Universal Agent Plugin (Recommended)
 
-Copy [`integrations/doro-plugin/`](./doro-plugin/README.md) to `~/.gemini/config/plugins/doro/` (`%USERPROFILE%\.gemini\config\plugins\doro\` on Windows). This bundles:
-- `plugin.json` & `mcp.json` (Agent Plugins 1.1.0 standard) plus `mcp_config.json` (eager-loaded `doro_mode` / `run_code` fallback when `enable-agent-plugins-spec` is off)
+Copy [`integrations/doro-plugin/`](./doro-plugin/README.md) to `~/.gemini/config/plugins/doro/` (`%USERPROFILE%\.gemini\config\plugins\doro\` on Windows), and remove any duplicate standalone `"doro"` entry from `~/.gemini/config/mcp_config.json`. This bundles:
+- `plugin.json` & `mcp.json` (Agent Plugins 1.1.0 standard, server key `mode`, tool `run_code`) plus `mcp_config.json` (eager-loaded `run_code` fallback for Antigravity installations with the Agent Plugins spec flag off)
 - `rules/AGENTS.md` (concise routing rule so Antigravity reaches for `doro` when scripting/filtering beats chaining tools)
 - `skills/doro-code-mode/SKILL.md` (progressive-disclosure usage, exploration, and session lifecycle guide)
+
+> Tip: add `"--workdir", "/path/to/code"` to `args` (or set `workdirs` in `~/.doro/config.json`) if your host spawns plugin MCP servers from `$HOME` rather than your project directory.
 
 ### Option B: Standalone MCP + Skill
 

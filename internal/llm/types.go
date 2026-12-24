@@ -634,6 +634,8 @@ func (tr ToolResult) Clone() ToolResult {
 }
 
 // Request defines a model streaming invocation.
+// Effort carries the unified reasoning intensity level (validated against model
+// capabilities here; per-protocol wire encoding is wired in HRN-03/04/05).
 type Request struct {
 	Model         string            `json:"model,omitempty"`
 	System        string            `json:"system,omitempty"`
@@ -750,22 +752,24 @@ func (u Usage) ContextInputTokens(proto Protocol) *int64 {
 	return cloneInt64Ptr(u.InputTokens)
 }
 
-// EffectiveTotalTokens returns the total token count for u without double-counting
-// ReasoningTokens or cache breakdowns:
+// EffectiveTotalTokens returns the total token count for u using protocol-aware
+// input semantics without double-counting ReasoningTokens or OpenAI cache subsets:
 //   - Uses TotalTokens directly when reported by the provider.
-//   - Otherwise sums reported InputTokens and OutputTokens (using ReasoningTokens
-//     only if OutputTokens itself was omitted).
+//   - Otherwise sums ContextInputTokens(proto) (including Anthropic's separate
+//     cache_read/cache_write partitions without double-counting OpenAI cached_tokens)
+//     plus OutputTokens (falling back to ReasoningTokens only if OutputTokens is nil).
 //   - Returns nil when none of those metrics are reported.
-func (u Usage) EffectiveTotalTokens() *int64 {
+func (u Usage) EffectiveTotalTokens(proto Protocol) *int64 {
 	if u.TotalTokens != nil {
 		return cloneInt64Ptr(u.TotalTokens)
 	}
-	if u.InputTokens == nil && u.OutputTokens == nil && u.ReasoningTokens == nil {
+	in := u.ContextInputTokens(proto)
+	if in == nil && u.OutputTokens == nil && u.ReasoningTokens == nil {
 		return nil
 	}
 	var sum int64
-	if u.InputTokens != nil {
-		sum += *u.InputTokens
+	if in != nil {
+		sum += *in
 	}
 	if u.OutputTokens != nil {
 		sum += *u.OutputTokens

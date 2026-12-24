@@ -103,25 +103,41 @@ func CapabilityBool(v bool) CapabilityState {
 	return CapabilityUnsupported
 }
 
+// NormalizeCapabilityState converts raw string variants into canonical
+// CapabilityState values (unknown/empty, supported, or unsupported).
+func NormalizeCapabilityState(raw string) CapabilityState {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "unknown":
+		return CapabilityUnknown
+	case "supported", "true":
+		return CapabilitySupported
+	case "unsupported", "false":
+		return CapabilityUnsupported
+	default:
+		return CapabilityState(strings.ToLower(strings.TrimSpace(raw)))
+	}
+}
+
 // IsKnown reports whether s is explicitly supported or unsupported.
 func (s CapabilityState) IsKnown() bool {
-	return s == CapabilitySupported || s == CapabilityUnsupported
+	n := NormalizeCapabilityState(string(s))
+	return n == CapabilitySupported || n == CapabilityUnsupported
 }
 
 // IsSupported reports whether s is explicitly CapabilitySupported.
 func (s CapabilityState) IsSupported() bool {
-	return s == CapabilitySupported
+	return NormalizeCapabilityState(string(s)) == CapabilitySupported
 }
 
 // IsUnsupported reports whether s is explicitly CapabilityUnsupported.
 func (s CapabilityState) IsUnsupported() bool {
-	return s == CapabilityUnsupported
+	return NormalizeCapabilityState(string(s)) == CapabilityUnsupported
 }
 
-// Validate checks that s is unknown, supported, or unsupported.
+// Validate checks that s is unknown ("" or "unknown"), supported, or unsupported.
 func (s CapabilityState) Validate(field string) error {
-	switch CapabilityState(strings.ToLower(strings.TrimSpace(string(s)))) {
-	case CapabilityUnknown, CapabilitySupported, CapabilityUnsupported:
+	switch strings.ToLower(strings.TrimSpace(string(s))) {
+	case "", "unknown", string(CapabilitySupported), string(CapabilityUnsupported):
 		return nil
 	default:
 		return &ConfigError{
@@ -217,23 +233,45 @@ func (c Capabilities) Validate() error {
 	return nil
 }
 
+// Normalize returns a copy of c with tri-state fields converted to canonical forms.
+func (c Capabilities) Normalize() Capabilities {
+	out := c
+	if out.Reasoning.IsKnown() {
+		out.Reasoning = NormalizeCapabilityState(string(out.Reasoning))
+	} else if strings.EqualFold(strings.TrimSpace(string(out.Reasoning)), "unknown") {
+		out.Reasoning = CapabilityUnknown
+	}
+	if out.PromptCaching.IsKnown() {
+		out.PromptCaching = NormalizeCapabilityState(string(out.PromptCaching))
+	} else if strings.EqualFold(strings.TrimSpace(string(out.PromptCaching)), "unknown") {
+		out.PromptCaching = CapabilityUnknown
+	}
+	if out.StructuredOutput.IsKnown() {
+		out.StructuredOutput = NormalizeCapabilityState(string(out.StructuredOutput))
+	} else if strings.EqualFold(strings.TrimSpace(string(out.StructuredOutput)), "unknown") {
+		out.StructuredOutput = CapabilityUnknown
+	}
+	return out
+}
+
 // Merge overlays non-unknown fields from override on top of c and returns the result.
 func (c Capabilities) Merge(override Capabilities) Capabilities {
-	out := c
-	if override.Reasoning.IsKnown() {
-		out.Reasoning = override.Reasoning
+	out := c.Normalize()
+	ov := override.Normalize()
+	if ov.Reasoning.IsKnown() {
+		out.Reasoning = ov.Reasoning
 	}
-	if override.PromptCaching.IsKnown() {
-		out.PromptCaching = override.PromptCaching
+	if ov.PromptCaching.IsKnown() {
+		out.PromptCaching = ov.PromptCaching
 	}
-	if override.StructuredOutput.IsKnown() {
-		out.StructuredOutput = override.StructuredOutput
+	if ov.StructuredOutput.IsKnown() {
+		out.StructuredOutput = ov.StructuredOutput
 	}
-	if override.ContextWindow > 0 {
-		out.ContextWindow = override.ContextWindow
+	if ov.ContextWindow > 0 {
+		out.ContextWindow = ov.ContextWindow
 	}
-	if override.MaxOutputTokens > 0 {
-		out.MaxOutputTokens = override.MaxOutputTokens
+	if ov.MaxOutputTokens > 0 {
+		out.MaxOutputTokens = ov.MaxOutputTokens
 	}
 	return out
 }
@@ -338,12 +376,13 @@ func (c CompatConfig) IsEmpty() bool {
 		c.PreserveTurnReasoning == nil
 }
 
-// Clone returns a deep copy of CompatConfig so pointer fields are never shared.
+// Clone returns a deep copy of CompatConfig with enum strings normalized so
+// pointer fields are never shared and formatting is consistent across loaders.
 func (c CompatConfig) Clone() CompatConfig {
 	return CompatConfig{
-		MaxTokensField:        c.MaxTokensField,
-		ReasoningEffortField:  c.ReasoningEffortField,
-		ReasoningContentField: c.ReasoningContentField,
+		MaxTokensField:        strings.ToLower(strings.TrimSpace(c.MaxTokensField)),
+		ReasoningEffortField:  strings.ToLower(strings.TrimSpace(c.ReasoningEffortField)),
+		ReasoningContentField: strings.ToLower(strings.TrimSpace(c.ReasoningContentField)),
 		SupportsDeveloperRole: cloneBoolPtr(c.SupportsDeveloperRole),
 		SupportsStreamUsage:   cloneBoolPtr(c.SupportsStreamUsage),
 		PreserveTurnReasoning: cloneBoolPtr(c.PreserveTurnReasoning),

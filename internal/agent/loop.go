@@ -239,13 +239,18 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 		defer cancelTurn()
 	}
 
+	var clientProto llm.Protocol
+	if pp, ok := l.cfg.Client.(llm.ProtocolProvider); ok {
+		clientProto = pp.Protocol()
+	}
+
 	var (
 		seq         int64
 		steps       int
 		toolCalls   int
 		actualModel string
 		lastText    string
-		usageAcc    usageAccumulator
+		usageAcc    = usageAccumulator{protocol: clientProto}
 		permCounter int
 	)
 

@@ -81,29 +81,43 @@ func buildLimitReminder(stepNum, maxSteps int) (LimitReminderEvent, bool) {
 // usageAccumulator separates three distinct token accounting scopes:
 //  1. Single-request Usage (tracked via LastRequest)
 //  2. Cumulative Usage across steps (tracked via Snapshot, preserving nil for
-//     unreported provider metrics and never double-counting ReasoningTokens or cache)
+//     unreported provider metrics, clearing TotalTokens if only a subset of
+//     requests reported it, and never double-counting ReasoningTokens or cache)
 //  3. Context Occupancy (derived strictly from the latest single request, never
 //     from cumulative totals)
 type usageAccumulator struct {
-	cumulative  llm.Usage
-	lastRequest llm.Usage
-	budgeted    int64
+	protocol           llm.Protocol
+	cumulative         llm.Usage
+	lastRequest        llm.Usage
+	budgeted           int64
+	sawAny             bool
+	missedAnyTotal     bool
 }
 
 func (a *usageAccumulator) Add(u llm.Usage) {
 	if u.IsEmpty() {
 		return
 	}
+	a.sawAny = true
+	if u.TotalTokens == nil {
+		a.missedAnyTotal = true
+	}
 	a.cumulative.Add(u)
 	a.lastRequest = u.Clone()
-	if stepTotal := u.EffectiveTotalTokens(); stepTotal != nil && *stepTotal > 0 {
+	if stepTotal := u.EffectiveTotalTokens(a.protocol); stepTotal != nil && *stepTotal > 0 {
 		a.budgeted += *stepTotal
 	}
 }
 
 // Snapshot returns cumulative token usage across all recorded requests.
+// If any recorded request omitted TotalTokens, cumulative TotalTokens is left
+// nil rather than returning a misleading partial sum.
 func (a *usageAccumulator) Snapshot() llm.Usage {
-	return a.cumulative.Clone()
+	out := a.cumulative.Clone()
+	if a.missedAnyTotal {
+		out.TotalTokens = nil
+	}
+	return out
 }
 
 // LastRequest returns the most recently recorded single-request Usage.
@@ -114,11 +128,15 @@ func (a *usageAccumulator) LastRequest() llm.Usage {
 // ContextOccupancy derives single-request context window occupancy from the
 // latest recorded request (never from cumulative turn usage).
 func (a *usageAccumulator) ContextOccupancy(proto llm.Protocol, contextWindow int) llm.ContextOccupancy {
+	if proto == "" {
+		proto = a.protocol
+	}
 	return llm.ContextOccupancyFromRequestUsage(a.lastRequest, proto, contextWindow)
 }
 
 // BudgetedTokens returns cumulative reported tokens for budget enforcement
-// without double-counting ReasoningTokens or cache breakdowns.
+// using protocol-aware input semantics without double-counting ReasoningTokens
+// or OpenAI cache subsets.
 func (a *usageAccumulator) BudgetedTokens() int64 {
 	return a.budgeted
 }

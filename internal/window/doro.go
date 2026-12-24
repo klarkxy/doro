@@ -290,9 +290,6 @@ func (d *DoroParticipant) Set(opts map[string]any) (map[string]any, error) {
 		return nil, fmt.Errorf("%w: doro.set(opts) requires at least one allowed option (model)", mode.ErrInvalidArgument)
 	}
 
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
 	var nextModel string
 	hasModel := false
 	for k, v := range opts {
@@ -302,11 +299,7 @@ func (d *DoroParticipant) Set(opts map[string]any) (map[string]any, error) {
 			if !ok || strings.TrimSpace(s) == "" {
 				return nil, fmt.Errorf("%w: doro.set({ model }) requires a non-empty string", mode.ErrInvalidArgument)
 			}
-			s = strings.TrimSpace(s)
-			if !d.allowedSet[s] {
-				return nil, fmt.Errorf("%w: %q is not in allowed models %v", ErrModelNotAllowed, s, d.allowedModels)
-			}
-			nextModel = s
+			nextModel = strings.TrimSpace(s)
 			hasModel = true
 		case "trust", "trust_mode", "api_key", "apiKey", "key", "endpoint", "base_url", "baseURL", "presets", "capabilities", "modules", "workdir", "workdirs":
 			return nil, fmt.Errorf("%w: doro.set() cannot modify %q (security/capability and credential settings are immutable inside the window)", ErrPrivilegeEscalation, k)
@@ -315,24 +308,57 @@ func (d *DoroParticipant) Set(opts map[string]any) (map[string]any, error) {
 		}
 	}
 
+	d.mu.Lock()
+	if hasModel && !d.allowedSet[nextModel] {
+		allowed := slices.Clone(d.allowedModels)
+		d.mu.Unlock()
+		return nil, fmt.Errorf("%w: %q is not in allowed models %v", ErrModelNotAllowed, nextModel, allowed)
+	}
+	resolver := d.resolveModel
+	client := d.client
+	baseCaps := d.baseCapabilities
+	curEffort := d.effort
+	d.mu.Unlock()
+
+	// Invoke any external ResolveModel callback outside d.mu so callbacks that
+	// inspect participant status/history never deadlock.
+	var (
+		resolvedProfile ResolvedModelProfile
+		hasResolved     bool
+		fallbackCaps    llm.Capabilities
+	)
 	if hasModel {
-		if d.resolveModel != nil {
-			profile, err := d.resolveModel(nextModel)
+		if resolver != nil {
+			profile, err := resolver(nextModel)
 			if err != nil {
 				return nil, fmt.Errorf("%w: switch model to %q: %v", mode.ErrInvalidArgument, nextModel, err)
 			}
-			d.model = nextModel
-			d.maxTokens = profile.MaxTokens
-			d.effort = profile.Effort
-			d.capabilities = profile.Capabilities
-			d.compat = profile.Compat.Clone()
+			resolvedProfile = profile
+			hasResolved = true
 		} else {
-			nextCaps := resolveFallbackCapabilities(d.client, nextModel, d.baseCapabilities)
-			if err := llm.ValidateEffort(d.effort, nextCaps); err != nil {
+			fallbackCaps = resolveFallbackCapabilities(client, nextModel, baseCaps)
+			if err := llm.ValidateEffort(curEffort, fallbackCaps); err != nil {
+				return nil, fmt.Errorf("%w: switch model to %q: %v", mode.ErrInvalidArgument, nextModel, err)
+			}
+		}
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if hasModel {
+		if hasResolved {
+			d.model = nextModel
+			d.maxTokens = resolvedProfile.MaxTokens
+			d.effort = resolvedProfile.Effort
+			d.capabilities = resolvedProfile.Capabilities
+			d.compat = resolvedProfile.Compat.Clone()
+		} else {
+			if err := llm.ValidateEffort(d.effort, fallbackCaps); err != nil {
 				return nil, fmt.Errorf("%w: switch model to %q: %v", mode.ErrInvalidArgument, nextModel, err)
 			}
 			d.model = nextModel
-			d.capabilities = nextCaps
+			d.capabilities = fallbackCaps
 		}
 	}
 	res := map[string]any{

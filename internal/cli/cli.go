@@ -490,20 +490,35 @@ func (a *App) runAgent(args []string) int {
 	switch {
 	case modelErr == nil:
 		hasModel = true
-	case a.LLMClient != nil && errors.Is(modelErr, ErrModelConfigMissing):
+	case a.LLMClient != nil && (errors.Is(modelErr, ErrModelConfigMissing) || errors.Is(modelErr, os.ErrNotExist)):
 		hasModel = true
-		modelCfg = ModelConfig{
-			Protocol:         strings.ToLower(strings.TrimSpace(protocolFlag)),
-			Model:            strings.TrimSpace(modelFlag),
-			BaseURL:          strings.TrimSpace(baseURLFlag),
-			MaxTokens:        maxTokens,
-			CLIMaxTokens:     maxTokens,
-			Effort:           parsedEffort,
-			CLIEffort:        parsedEffort,
-			ContextWindow:    contextWindowFlag,
-			CLIContextWindow: contextWindowFlag,
-			Source:           "injected",
+		if errors.Is(modelErr, os.ErrNotExist) {
+			modelCfg = ModelConfig{}
+			_ = applyEnvModelConfig(&modelCfg, a.getenv, strings.ToLower(strings.TrimSpace(protocolFlag)))
+			if v := strings.ToLower(strings.TrimSpace(protocolFlag)); v != "" {
+				modelCfg.Protocol = v
+				modelCfg.Provider = v
+			}
+			if v := strings.TrimSpace(modelFlag); v != "" {
+				modelCfg.Model = v
+			}
+			if v := strings.TrimSpace(baseURLFlag); v != "" {
+				modelCfg.BaseURL = v
+			}
+			if maxTokens > 0 {
+				modelCfg.MaxTokens = maxTokens
+				modelCfg.CLIMaxTokens = maxTokens
+			}
+			if parsedEffort != "" {
+				modelCfg.Effort = parsedEffort
+				modelCfg.CLIEffort = parsedEffort
+			}
+			if contextWindowFlag > 0 {
+				modelCfg.ContextWindow = contextWindowFlag
+				modelCfg.CLIContextWindow = contextWindowFlag
+			}
 		}
+		modelCfg.Source = "injected"
 	case m == ModeAgent && !explicitConfigSet && errors.Is(modelErr, ErrModelConfigMissing):
 		// Missing model config on interactive `doro` (with no explicit --config / DORO_CONFIG):
 		// never exit 2. Offer first-run setup only when trusted interactive TTY & no user config yet.

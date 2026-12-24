@@ -28,14 +28,23 @@ func TestUsageAccumulatorThreeScopesAndNoDoubleCount(t *testing.T) {
 	})
 
 	// 1. Cumulative Usage across steps.
+	// Step 2 omitted TotalTokens, so cumulative TotalTokens must stay nil rather than a partial sum!
 	cum := acc.Snapshot()
 	if cum.InputTokens == nil || *cum.InputTokens != 320 ||
 		cum.OutputTokens == nil || *cum.OutputTokens != 100 ||
 		cum.CacheReadTokens == nil || *cum.CacheReadTokens != 130 ||
 		cum.ReasoningTokens == nil || *cum.ReasoningTokens != 60 ||
 		cum.CacheWriteTokens != nil ||
-		cum.TotalTokens == nil || *cum.TotalTokens != 140 {
+		cum.TotalTokens != nil {
 		t.Fatalf("unexpected cumulative Snapshot(): %+v", cum)
+	}
+
+	// When EVERY step reports TotalTokens, cumulative TotalTokens equals their sum.
+	var fullTotalAcc usageAccumulator
+	fullTotalAcc.Add(llm.Usage{InputTokens: llm.Int64Ptr(100), OutputTokens: llm.Int64Ptr(40), TotalTokens: llm.Int64Ptr(140)})
+	fullTotalAcc.Add(llm.Usage{InputTokens: llm.Int64Ptr(220), OutputTokens: llm.Int64Ptr(60), TotalTokens: llm.Int64Ptr(280)})
+	if snap := fullTotalAcc.Snapshot(); snap.TotalTokens == nil || *snap.TotalTokens != 420 {
+		t.Fatalf("expected cumulative TotalTokens=420 when all steps report it, got %+v", snap)
 	}
 
 	// BudgetedTokens sums Step 1 (140) + Step 2 (220+60=280) = 420 without double-counting reasoning or cache.
@@ -61,8 +70,8 @@ func TestUsageAccumulatorThreeScopesAndNoDoubleCount(t *testing.T) {
 		t.Fatalf("ContextOccupancy(OpenAI).Ratio() = (%v, %v), want ~0.22", ratio, ok)
 	}
 
-	// Anthropic single-request context occupancy sums input + cache_read + cache_write.
-	var anthAcc usageAccumulator
+	// Anthropic single-request context occupancy & BudgetedTokens both include cache_read + cache_write partitions.
+	anthAcc := usageAccumulator{protocol: llm.ProtocolAnthropic}
 	anthAcc.Add(llm.Usage{
 		InputTokens:      llm.Int64Ptr(100),
 		CacheReadTokens:  llm.Int64Ptr(50),
@@ -73,6 +82,9 @@ func TestUsageAccumulatorThreeScopesAndNoDoubleCount(t *testing.T) {
 	occAnth := anthAcc.ContextOccupancy(llm.ProtocolAnthropic, 1000)
 	if occAnth.InputTokens == nil || *occAnth.InputTokens != 175 {
 		t.Fatalf("ContextOccupancy(Anthropic).InputTokens = %v, want 175", occAnth.InputTokens)
+	}
+	if got := anthAcc.BudgetedTokens(); got != 205 {
+		t.Fatalf("Anthropic BudgetedTokens() = %d, want 205 (175 input+cache + 30 output, no reasoning double-count)", got)
 	}
 }
 

@@ -27,10 +27,11 @@ func (c *openAIClient) Capabilities(model string) Capabilities {
 	if m == "" {
 		m = strings.TrimSpace(c.cfg.Model)
 	}
+	base := MergeCapabilities(DefaultCapabilities(ProtocolOpenAI, m), c.cfg.Capabilities)
 	if c.capsResolver != nil {
-		return c.capsResolver(m)
+		return base.Merge(c.capsResolver(m))
 	}
-	return MergeCapabilities(DefaultCapabilities(ProtocolOpenAI, m), c.cfg.Capabilities)
+	return base
 }
 
 type openAIRequest struct {
@@ -150,7 +151,6 @@ func (c *openAIClient) buildPayload(req Request) (openAIRequest, error) {
 		return openAIRequest{}, &APIError{
 			Kind:     ErrKindBadRequest,
 			Protocol: ProtocolOpenAI,
-			Message:  err.Error(),
 			Err:      err,
 		}
 	}

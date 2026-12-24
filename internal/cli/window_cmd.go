@@ -75,13 +75,15 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 
 		var historyProto llm.Protocol
 		if client == nil {
-			llmCfg := opts.ModelConfig.ToLLMConfig()
+			// Build shared multi-model client from base (global/env/CLI) config ONLY so
+			// initial model's per-model model_options (like max_tokens) never leak into
+			// other models after runtime doro.set({ model }). Per-model effort is
+			// validated and supplied per request by DoroParticipant.ResolveModel.
+			llmCfg := opts.ModelConfig.ToBaseLLMConfig()
+			llmCfg.Effort = ""
 			mcForCaps := opts.ModelConfig
 			c, err := llm.NewClient(llmCfg, llm.WithCapabilitiesResolver(func(m string) llm.Capabilities {
-				if resolved, resErr := mcForCaps.ResolveForModel(m); resErr == nil {
-					return resolved.Capabilities
-				}
-				return llm.DefaultCapabilities(llmCfg.ResolvedProtocol(), m)
+				return mcForCaps.perModelOverlayCapabilities(m)
 			}))
 			if err != nil {
 				fmt.Fprintf(a.stderr(), "doro: %v\n", err)
@@ -249,7 +251,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 			DisableToolTimeout: opts.ToolTimeout == 0,
 			PermissionDecider:  decider,
 			ResolveModel: func(targetModel string) (window.ResolvedModelProfile, error) {
-				resolved, err := mcCopy.ResolveForModel(targetModel)
+				resolved, err := mcCopy.ResolveForModelWithClient(targetModel, client, a.LLMClient != nil)
 				if err != nil {
 					return window.ResolvedModelProfile{}, err
 				}

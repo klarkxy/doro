@@ -126,6 +126,14 @@ func (c Config) LogValue() slog.Value {
 // Validate checks that Config has all required fields and valid values.
 // Error messages never contain raw secret values.
 func (c Config) Validate() error {
+	if err := c.validateBase(); err != nil {
+		return err
+	}
+	effectiveCaps := MergeCapabilities(DefaultCapabilities(c.ResolvedProtocol(), c.Model), c.Capabilities)
+	return ValidateEffort(c.Effort, effectiveCaps)
+}
+
+func (c Config) validateBase() error {
 	proto := Protocol(strings.ToLower(strings.TrimSpace(string(c.Protocol))))
 	switch proto {
 	case "", ProtocolAuto, ProtocolAnthropic, ProtocolOpenAI:
@@ -187,8 +195,7 @@ func (c Config) Validate() error {
 	if err := c.Compat.Validate(); err != nil {
 		return err
 	}
-	effectiveCaps := MergeCapabilities(DefaultCapabilities(c.ResolvedProtocol(), c.Model), c.Capabilities)
-	if err := ValidateEffort(c.Effort, effectiveCaps); err != nil {
+	if err := c.Effort.Validate(); err != nil {
 		return err
 	}
 	return nil
@@ -317,7 +324,9 @@ func LoadConfig(opts LoadConfigOptions) (Config, error) {
 	}
 
 	// Layer 4 (highest precedence): explicit caller overrides.
-	applyOverride(&cfg, opts.Override)
+	if err := applyOverride(&cfg, opts.Override); err != nil {
+		return cfg, err
+	}
 
 	if err := cfg.Validate(); err != nil {
 		return cfg, err
@@ -567,7 +576,16 @@ func applyDoroEnv(cfg *Config, getenv func(string) string) error {
 	return nil
 }
 
-func applyOverride(cfg *Config, ov Config) {
+func applyOverride(cfg *Config, ov Config) error {
+	if err := ov.Capabilities.Validate(); err != nil {
+		return err
+	}
+	if err := ov.Compat.Validate(); err != nil {
+		return err
+	}
+	if err := ov.Effort.Validate(); err != nil {
+		return err
+	}
 	if v := strings.TrimSpace(string(ov.Protocol)); v != "" {
 		cfg.Protocol = Protocol(strings.ToLower(v))
 	}
@@ -591,6 +609,7 @@ func applyOverride(cfg *Config, ov Config) {
 	}
 	cfg.Capabilities = cfg.Capabilities.Merge(ov.Capabilities)
 	cfg.Compat = cfg.Compat.Merge(ov.Compat)
+	return nil
 }
 
 func parseDuration(raw string) (time.Duration, error) {

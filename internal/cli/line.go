@@ -61,7 +61,7 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 		historyProto = llmCfg.ResolvedProtocol()
 	} else {
 		historyProto = resolveInjectedHistoryProtocol(client, opts.ModelConfig)
-		if resolved, err := opts.ModelConfig.ResolveForModel(modelName); err != nil {
+		if resolved, err := opts.ModelConfig.ResolveForModelWithClient(modelName, client, true); err != nil {
 			fmt.Fprintf(a.stderr(), "doro: %v\n", err)
 			return ExitSyntaxError
 		} else {

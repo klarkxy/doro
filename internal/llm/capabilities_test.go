@@ -44,8 +44,9 @@ func TestUsageReasoningTokensAndThreeScopes(t *testing.T) {
 		t.Fatalf("unexpected serialized Usage JSON: %s", raw)
 	}
 
-	// EffectiveTotalTokens MUST NOT double-count ReasoningTokens or CacheReadTokens.
-	if got := merged.EffectiveTotalTokens(); got == nil || *got != 150 {
+	// EffectiveTotalTokens MUST NOT double-count ReasoningTokens or OpenAI CacheReadTokens,
+	// and MUST include Anthropic's separate cache_read/cache_write input partitions.
+	if got := merged.EffectiveTotalTokens(ProtocolOpenAI); got == nil || *got != 150 {
 		t.Fatalf("EffectiveTotalTokens(in=100,out=50,reasoning=30) = %v, want 150", got)
 	}
 	withTotal := Usage{
@@ -55,14 +56,23 @@ func TestUsageReasoningTokensAndThreeScopes(t *testing.T) {
 		ReasoningTokens: Int64Ptr(30),
 		TotalTokens:     Int64Ptr(150),
 	}
-	if got := withTotal.EffectiveTotalTokens(); got == nil || *got != 150 {
+	if got := withTotal.EffectiveTotalTokens(ProtocolOpenAI); got == nil || *got != 150 {
 		t.Fatalf("EffectiveTotalTokens(withTotal) = %v, want 150", got)
 	}
-	if got := onlyReasoning.EffectiveTotalTokens(); got == nil || *got != 15 {
+	if got := onlyReasoning.EffectiveTotalTokens(ProtocolOpenAI); got == nil || *got != 15 {
 		t.Fatalf("EffectiveTotalTokens(onlyReasoning) = %v, want 15", got)
 	}
-	if got := empty.EffectiveTotalTokens(); got != nil {
+	if got := empty.EffectiveTotalTokens(ProtocolOpenAI); got != nil {
 		t.Fatalf("EffectiveTotalTokens(empty) = %v, want nil", *got)
+	}
+	anthWithCache := Usage{
+		InputTokens:      Int64Ptr(200),
+		CacheReadTokens:  Int64Ptr(15000),
+		CacheWriteTokens: Int64Ptr(2000),
+		OutputTokens:     Int64Ptr(300),
+	}
+	if got := anthWithCache.EffectiveTotalTokens(ProtocolAnthropic); got == nil || *got != 17500 {
+		t.Fatalf("EffectiveTotalTokens(Anthropic with cache) = %v, want 17500", got)
 	}
 
 	// ContextOccupancy distinguishes Anthropic cache partitions vs OpenAI cached subset.
@@ -127,7 +137,7 @@ func TestOpenAIStreamingReasoningTokensParsedWithoutDoubleCount(t *testing.T) {
 		resp.Usage.TotalTokens == nil || *resp.Usage.TotalTokens != 200 {
 		t.Fatalf("unexpected OpenAI usage: %+v", resp.Usage)
 	}
-	if got := resp.Usage.EffectiveTotalTokens(); got == nil || *got != 200 {
+	if got := resp.Usage.EffectiveTotalTokens(ProtocolOpenAI); got == nil || *got != 200 {
 		t.Fatalf("EffectiveTotalTokens = %v, want 200", got)
 	}
 }
@@ -177,6 +187,21 @@ func TestCapabilitiesTriStateAndMergePrecedence(t *testing.T) {
 	}
 	if err := (Capabilities{ContextWindow: -1}).Validate(); err == nil {
 		t.Fatalf("expected error for negative context_window")
+	}
+
+	// CapabilityState Validate, IsKnown, and Merge must agree on casing and "unknown".
+	if err := CapabilityState("unknown").Validate("reasoning"); err != nil {
+		t.Fatalf("CapabilityState(\"unknown\").Validate() failed: %v", err)
+	}
+	mixedCase := CapabilityState(" Supported ")
+	if err := mixedCase.Validate("reasoning"); err != nil {
+		t.Fatalf("mixedCase.Validate() failed: %v", err)
+	}
+	if !mixedCase.IsKnown() || !mixedCase.IsSupported() {
+		t.Fatalf("mixedCase IsKnown/IsSupported mismatch")
+	}
+	if got := (Capabilities{}).Merge(Capabilities{Reasoning: mixedCase}).Reasoning; got != CapabilitySupported {
+		t.Fatalf("Merge(mixedCase) = %q, want %q", got, CapabilitySupported)
 	}
 }
 
@@ -230,7 +255,8 @@ func TestReasoningEffortLevelsAndCapabilityEnforcement(t *testing.T) {
 	})
 	client, _ := newOpenAITestClient(t, handler, "sk-openai-effort")
 
-	// gpt-4o defaults to Reasoning=unsupported -> Request{Effort: EffortHigh} fails cleanly.
+	// gpt-4o defaults to Reasoning=unsupported -> Request{Effort: EffortHigh} fails cleanly
+	// without duplicating the error message text.
 	_, err := client.Stream(context.Background(), Request{
 		Model:    "gpt-4o",
 		Effort:   EffortHigh,
@@ -238,6 +264,9 @@ func TestReasoningEffortLevelsAndCapabilityEnforcement(t *testing.T) {
 	}, nil)
 	if err == nil || ErrorKindOf(err) != ErrKindBadRequest {
 		t.Fatalf("expected ErrKindBadRequest for high effort on gpt-4o, got %v", err)
+	}
+	if strings.Count(err.Error(), "requires reasoning capability") != 1 {
+		t.Fatalf("APIError duplicated effort error text: %v", err)
 	}
 
 	// Custom model (unknown reasoning) accepts EffortHigh.
@@ -247,6 +276,56 @@ func TestReasoningEffortLevelsAndCapabilityEnforcement(t *testing.T) {
 		Messages: []Message{TextMessage(RoleUser, "hi")},
 	}, nil); err != nil {
 		t.Fatalf("expected custom model with unknown reasoning to accept EffortHigh: %v", err)
+	}
+
+	// NewClient must honor WithCapabilitiesResolver when validating Config.Effort,
+	// and a partial resolver must not drop Config.Capabilities declarations.
+	resClient, err := NewClient(Config{
+		Protocol: ProtocolOpenAI,
+		BaseURL:  "https://example.invalid/v1",
+		Model:    "gpt-4o",
+		APIKey:   NewSecret("sk-test"),
+		Effort:   EffortHigh,
+	}, WithCapabilitiesResolver(func(string) Capabilities {
+		return Capabilities{Reasoning: CapabilitySupported}
+	}))
+	if err != nil {
+		t.Fatalf("NewClient should honor WithCapabilitiesResolver for Effort validation: %v", err)
+	}
+	if cp, ok := resClient.(CapabilitiesProvider); !ok || !cp.Capabilities("gpt-4o").Reasoning.IsSupported() {
+		t.Fatalf("expected resolver override to mark gpt-4o reasoning supported")
+	}
+
+	partialClient, err := NewClient(Config{
+		Protocol:     ProtocolOpenAI,
+		BaseURL:      "https://example.invalid/v1",
+		Model:        "custom-model",
+		APIKey:       NewSecret("sk-test"),
+		Capabilities: Capabilities{Reasoning: CapabilityUnsupported},
+	}, WithCapabilitiesResolver(func(string) Capabilities {
+		return Capabilities{ContextWindow: 32768}
+	}))
+	if err != nil {
+		t.Fatalf("NewClient partial resolver: %v", err)
+	}
+	pcaps := partialClient.(CapabilitiesProvider).Capabilities("custom-model")
+	if !pcaps.Reasoning.IsUnsupported() || pcaps.ContextWindow != 32768 {
+		t.Fatalf("partial WithCapabilitiesResolver dropped Config.Capabilities: %+v", pcaps)
+	}
+
+	// LoadConfig must validate Override.Capabilities before merging.
+	if _, err := LoadConfig(LoadConfigOptions{
+		SkipFiles: true,
+		Getenv:    func(string) string { return "" },
+		Override: Config{
+			Protocol:     ProtocolOpenAI,
+			BaseURL:      "https://example.invalid/v1",
+			Model:        "gpt-4o",
+			APIKey:       NewSecret("sk-test"),
+			Capabilities: Capabilities{Reasoning: CapabilityState("bogus")},
+		},
+	}); err == nil {
+		t.Fatalf("expected LoadConfig to reject invalid Override.Capabilities")
 	}
 }
 

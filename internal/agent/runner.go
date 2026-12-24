@@ -57,11 +57,14 @@ type ExecRequest struct {
 // ExecResult describes the structured outcome returned by a Runner.
 type ExecResult struct {
 	SessionID               string
+	Index                   int64
+	VMGeneration            int
 	Status                  string
 	HasResult               bool
 	Value                   any
 	Preview                 bool
 	Truncated               bool
+	SourceTruncated         bool
 	IsNull                  bool
 	IsUndefined             bool
 	Logs                    []mode.LogEntry
@@ -166,6 +169,8 @@ func (r *SessionRunner) Execute(ctx context.Context, req ExecRequest) (ExecResul
 	sessClosed := res.SessionClosed || sess.Closed()
 	out := ExecResult{
 		SessionID:               res.SessionID,
+		Index:                   res.TurnSeq,
+		VMGeneration:            1,
 		Status:                  string(res.Status),
 		HasResult:               res.HasResult,
 		Value:                   res.Value,

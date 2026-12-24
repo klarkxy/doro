@@ -27,6 +27,7 @@ const (
 	EventPermissionRequest WindowEventType = "permission_request"
 	EventPermissionReply   WindowEventType = "permission_reply"
 	EventLimitReminder     WindowEventType = "limit_reminder"
+	EventLoopGuard         WindowEventType = "loop_guard"
 	EventStreamRetry       WindowEventType = "stream_retry"
 	EventUsage             WindowEventType = "usage"
 	EventAskPrompt         WindowEventType = "ask_prompt"
@@ -63,6 +64,7 @@ type WindowEvent struct {
 	PermissionRequest *agent.PermissionRequestEvent `json:"permission_request,omitempty"`
 	PermissionReply   *agent.PermissionReplyEvent   `json:"permission_reply,omitempty"`
 	LimitReminder     *agent.LimitReminderEvent     `json:"limit_reminder,omitempty"`
+	LoopGuard         *agent.LoopGuardEvent         `json:"loop_guard,omitempty"`
 	StreamRetry       *agent.StreamRetryEvent       `json:"stream_retry,omitempty"`
 	Usage             *agent.UsageEvent             `json:"usage,omitempty"`
 	TurnEnd           *agent.TurnEndEvent           `json:"turn_end,omitempty"`
@@ -104,6 +106,7 @@ func FromAgentEvent(actor string, floorDepth int, ev agent.Event) WindowEvent {
 		PermissionRequest: ev.PermissionRequest,
 		PermissionReply:   ev.PermissionReply,
 		LimitReminder:     ev.LimitReminder,
+		LoopGuard:         ev.LoopGuard,
 		StreamRetry:       ev.StreamRetry,
 		Usage:             ev.Usage,
 		TurnEnd:           ev.TurnEnd,
@@ -128,6 +131,8 @@ func FromAgentEvent(actor string, floorDepth int, ev agent.Event) WindowEvent {
 		we.Type = EventPermissionReply
 	case agent.EventLimitReminder:
 		we.Type = EventLimitReminder
+	case agent.EventLoopGuard:
+		we.Type = EventLoopGuard
 	case agent.EventStreamRetry:
 		we.Type = EventStreamRetry
 	case agent.EventUsage:
@@ -573,6 +578,15 @@ func (c *TUIConsumer) Consume(ev WindowEvent) error {
 		}
 		return nil
 
+	case EventLoopGuard:
+		if err := c.finishTextLine(); err != nil {
+			return err
+		}
+		if lg := ev.LoopGuard; lg != nil && lg.Message != "" {
+			return c.renderer.WriteLine(c.renderer.RenderSystemNotice(ev.FloorDepth, lg.Message))
+		}
+		return nil
+
 	case EventStreamRetry:
 		if err := c.finishTextLine(); err != nil {
 			return err
@@ -870,6 +884,16 @@ func (p *PlainConsumer) Consume(ev WindowEvent) error {
 				return err
 			}
 			_, err := fmt.Fprintf(p.stderr, "%sstep %d/%d (%d remaining)\n", FloorIndent(ev.FloorDepth), lr.Step, lr.MaxSteps, lr.RemainingSteps)
+			return err
+		}
+		return nil
+
+	case EventLoopGuard:
+		if err := p.finishTextLine(); err != nil {
+			return err
+		}
+		if lg := ev.LoopGuard; lg != nil && lg.Message != "" {
+			_, err := fmt.Fprintf(p.stderr, "%s%s\n", FloorIndent(ev.FloorDepth), lg.Message)
 			return err
 		}
 		return nil

@@ -19,12 +19,13 @@ func (f mockStreamFunc) Stream(ctx context.Context, req llm.Request, emit func(l
 
 func decodeToolFeedback(t *testing.T, msg llm.Message) toolFeedbackPayload {
 	t.Helper()
-	if msg.Role != llm.RoleTool || msg.ToolResult == nil {
+	tr := msg.ToolResult()
+	if msg.Role != llm.RoleTool || tr == nil {
 		t.Fatalf("expected RoleTool message, got %+v", msg)
 	}
 	var p toolFeedbackPayload
-	if err := json.Unmarshal([]byte(msg.ToolResult.Content), &p); err != nil {
-		t.Fatalf("unmarshal tool feedback %q: %v", msg.ToolResult.Content, err)
+	if err := json.Unmarshal([]byte(tr.Content), &p); err != nil {
+		t.Fatalf("unmarshal tool feedback %q: %v", tr.Content, err)
 	}
 	return p
 }

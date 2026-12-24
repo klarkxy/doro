@@ -1636,8 +1636,8 @@ func TestNestedDoroAsk_PendingResetSuppressesTurnRefHint(t *testing.T) {
 		},
 		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 			last := req.Messages[len(req.Messages)-1]
-			if last.ToolResult != nil {
-				seenFeedback = last.ToolResult.Content
+			if tr := last.ToolResult(); tr != nil {
+				seenFeedback = tr.Content
 			}
 			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "reset scheduled"})
 			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})

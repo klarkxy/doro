@@ -364,8 +364,8 @@ func TestWindowCLI_MultiTurnChineseInterleavedAskCtrlCAndFolding(t *testing.T) {
 		// Step 2: doro responds in Chinese confirming the combined value.
 		func(_ context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 			last := req.Messages[len(req.Messages)-1]
-			if last.ToolResult == nil || !strings.Contains(last.ToolResult.Content, "苹果、香蕉、橘子:确认通过") {
-				t.Errorf("expected Chinese tool result with user.ask answer, got %+v", last.ToolResult)
+			if tr := last.ToolResult(); tr == nil || !strings.Contains(tr.Content, "苹果、香蕉、橘子:确认通过") {
+				t.Errorf("expected Chinese tool result with user.ask answer, got %+v", tr)
 			}
 			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "已完成中文汇总：苹果、香蕉、橘子:确认通过"})
 			return llm.Response{Model: "mock-cn", Content: "已完成中文汇总：苹果、香蕉、橘子:确认通过", StopReason: llm.StopReasonEndTurn}, nil
@@ -473,8 +473,8 @@ func TestWindowCLI_ThreeWayParityTUIPrintJSONAndACP(t *testing.T) {
 			},
 			func(_ context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 				last := req.Messages[len(req.Messages)-1]
-				if last.ToolResult == nil || !strings.Contains(last.ToolResult.Content, "42") {
-					t.Errorf("expected tool result 42, got %+v", last.ToolResult)
+				if tr := last.ToolResult(); tr == nil || !strings.Contains(tr.Content, "42") {
+					t.Errorf("expected tool result 42, got %+v", tr)
 				}
 				_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "PARITY_DONE=42"})
 				return llm.Response{Model: "parity-model", Content: "PARITY_DONE=42", StopReason: llm.StopReasonEndTurn}, nil
@@ -674,7 +674,7 @@ func TestWindowCLI_ThreeWayParityTUIPrintJSONAndACP(t *testing.T) {
 		},
 		func(_ context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 			last := req.Messages[len(req.Messages)-1]
-			if last.ToolResult != nil && strings.Contains(last.ToolResult.Content, "CAUGHT:") {
+			if tr := last.ToolResult(); tr != nil && strings.Contains(tr.Content, "CAUGHT:") {
 				caughtUnattended = true
 			}
 			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "handled unattended ask"})
@@ -916,10 +916,10 @@ func TestWindowCLI_MargoRegressionFixes(t *testing.T) {
 			},
 			func(_ context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 				last := req.Messages[len(req.Messages)-1]
-				if last.ToolResult != nil &&
-					strings.Contains(last.ToolResult.Content, `"oldType":"undefined"`) &&
-					strings.Contains(last.ToolResult.Content, `"dollar":"function"`) &&
-					strings.Contains(last.ToolResult.Content, `"histLen":1`) {
+				if tr := last.ToolResult(); tr != nil &&
+					strings.Contains(tr.Content, `"oldType":"undefined"`) &&
+					strings.Contains(tr.Content, `"dollar":"function"`) &&
+					strings.Contains(tr.Content, `"histLen":1`) {
 					sawAfterReset = true
 				}
 				_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "RESET_PARITY_OK"})

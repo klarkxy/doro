@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -18,19 +19,177 @@ const (
 	RoleTool      Role = "tool"
 )
 
+// BlockType identifies the semantic kind of a ContentBlock.
+type BlockType string
+
+const (
+	// BlockText carries plain text content.
+	BlockText BlockType = "text"
+	// BlockThinking carries model reasoning/thinking text and optional protocol metadata.
+	BlockThinking BlockType = "thinking"
+	// BlockToolCall carries a complete, JSON-validated tool invocation.
+	BlockToolCall BlockType = "tool_call"
+	// BlockToolResult carries the execution result for a prior ToolCall.
+	BlockToolResult BlockType = "tool_result"
+	// BlockProvider carries an opaque, protocol-specific payload preserved for
+	// lossless round-trips within the same protocol only.
+	BlockProvider BlockType = "provider"
+)
+
+// ThinkingBlock carries reasoning text along with optional protocol metadata
+// (such as Anthropic thinking signatures) required for same-protocol replay.
+type ThinkingBlock struct {
+	Text      string   `json:"text,omitempty"`
+	Signature string   `json:"signature,omitempty"`
+	Protocol  Protocol `json:"protocol,omitempty"`
+}
+
+// Clone returns a copy of ThinkingBlock.
+func (t ThinkingBlock) Clone() ThinkingBlock {
+	return t
+}
+
+// ProviderPayload carries opaque, protocol-specific structured data that must
+// only be handed back to the matching protocol adapter and never forwarded
+// across protocols or exposed to public events, window history, or debug logs.
+type ProviderPayload struct {
+	Protocol Protocol        `json:"protocol"`
+	Kind     string          `json:"kind"`
+	Data     json.RawMessage `json:"data,omitempty"`
+}
+
+// Clone returns a deep copy of ProviderPayload.
+func (p ProviderPayload) Clone() ProviderPayload {
+	return ProviderPayload{
+		Protocol: p.Protocol,
+		Kind:     p.Kind,
+		Data:     cloneRawMessage(p.Data),
+	}
+}
+
+// ContentBlock is a single ordered semantic unit within a Message.
+type ContentBlock struct {
+	Type       BlockType        `json:"type"`
+	Text       string           `json:"text,omitempty"`
+	Thinking   *ThinkingBlock   `json:"thinking,omitempty"`
+	ToolCall   *ToolCall        `json:"tool_call,omitempty"`
+	ToolResult *ToolResult      `json:"tool_result,omitempty"`
+	Provider   *ProviderPayload `json:"provider,omitempty"`
+}
+
+// Clone returns a deep copy of ContentBlock with no shared mutable slices or pointers.
+func (b ContentBlock) Clone() ContentBlock {
+	cp := ContentBlock{
+		Type: b.Type,
+		Text: b.Text,
+	}
+	if b.Thinking != nil {
+		t := b.Thinking.Clone()
+		cp.Thinking = &t
+	}
+	if b.ToolCall != nil {
+		tc := b.ToolCall.Clone()
+		cp.ToolCall = &tc
+	}
+	if b.ToolResult != nil {
+		tr := b.ToolResult.Clone()
+		cp.ToolResult = &tr
+	}
+	if b.Provider != nil {
+		p := b.Provider.Clone()
+		cp.Provider = &p
+	}
+	return cp
+}
+
+// TextBlock constructs a BlockText ContentBlock.
+func TextBlock(text string) ContentBlock {
+	return ContentBlock{
+		Type: BlockText,
+		Text: text,
+	}
+}
+
+// ThinkingContentBlock constructs a BlockThinking ContentBlock.
+func ThinkingContentBlock(text, signature string, protocol Protocol) ContentBlock {
+	return ContentBlock{
+		Type: BlockThinking,
+		Thinking: &ThinkingBlock{
+			Text:      text,
+			Signature: signature,
+			Protocol:  NormalizeProtocol(protocol),
+		},
+	}
+}
+
+// ToolCallBlock constructs a BlockToolCall ContentBlock with a deep copy of tc.
+func ToolCallBlock(tc ToolCall) ContentBlock {
+	cp := tc.Clone()
+	return ContentBlock{
+		Type:     BlockToolCall,
+		ToolCall: &cp,
+	}
+}
+
+// ToolResultBlock constructs a BlockToolResult ContentBlock with a copy of tr.
+func ToolResultBlock(tr ToolResult) ContentBlock {
+	cp := tr.Clone()
+	return ContentBlock{
+		Type:       BlockToolResult,
+		ToolResult: &cp,
+	}
+}
+
+// ProviderBlock constructs a BlockProvider ContentBlock with a deep copy of data.
+func ProviderBlock(protocol Protocol, kind string, data json.RawMessage) ContentBlock {
+	return ContentBlock{
+		Type: BlockProvider,
+		Provider: &ProviderPayload{
+			Protocol: NormalizeProtocol(protocol),
+			Kind:     strings.TrimSpace(kind),
+			Data:     cloneRawMessage(data),
+		},
+	}
+}
+
 // Message represents a single turn or tool result in a model conversation.
+// Blocks is the single authoritative content representation.
 type Message struct {
-	Role       Role        `json:"role"`
-	Content    string      `json:"content,omitempty"`
-	ToolCalls  []ToolCall  `json:"tool_calls,omitempty"`
-	ToolResult *ToolResult `json:"tool_result,omitempty"`
+	Role   Role           `json:"role"`
+	Blocks []ContentBlock `json:"blocks,omitempty"`
+}
+
+// BlocksMessage constructs a message with a deep copy of the given ordered blocks.
+func BlocksMessage(role Role, blocks ...ContentBlock) Message {
+	return Message{
+		Role:   role,
+		Blocks: cloneContentBlocks(blocks),
+	}
 }
 
 // TextMessage constructs a plain-text message for the given role.
 func TextMessage(role Role, content string) Message {
+	if content == "" {
+		return Message{Role: role}
+	}
 	return Message{
-		Role:    role,
-		Content: content,
+		Role:   role,
+		Blocks: []ContentBlock{TextBlock(content)},
+	}
+}
+
+// AssistantMessage constructs a RoleAssistant message with optional text and tool calls.
+func AssistantMessage(content string, toolCalls ...ToolCall) Message {
+	var blocks []ContentBlock
+	if content != "" {
+		blocks = append(blocks, TextBlock(content))
+	}
+	for _, tc := range toolCalls {
+		blocks = append(blocks, ToolCallBlock(tc))
+	}
+	return Message{
+		Role:   RoleAssistant,
+		Blocks: blocks,
 	}
 }
 
@@ -38,13 +197,360 @@ func TextMessage(role Role, content string) Message {
 func ToolResultMessage(callID, name, content string, isError bool) Message {
 	return Message{
 		Role: RoleTool,
-		ToolResult: &ToolResult{
-			ToolCallID: callID,
-			Name:       name,
-			Content:    content,
-			IsError:    isError,
+		Blocks: []ContentBlock{
+			ToolResultBlock(ToolResult{
+				ToolCallID: callID,
+				Name:       name,
+				Content:    content,
+				IsError:    isError,
+			}),
 		},
 	}
+}
+
+// TextContent returns the concatenated text of all BlockText blocks in order.
+func (m Message) TextContent() string {
+	var first string
+	var sb strings.Builder
+	count := 0
+	for _, b := range m.Blocks {
+		if b.Type != BlockText {
+			continue
+		}
+		if count == 0 {
+			first = b.Text
+		} else {
+			if count == 1 {
+				sb.WriteString(first)
+			}
+			sb.WriteString(b.Text)
+		}
+		count++
+	}
+	if count <= 1 {
+		return first
+	}
+	return sb.String()
+}
+
+// ThinkingContent returns the concatenated reasoning text of all BlockThinking blocks in order.
+func (m Message) ThinkingContent() string {
+	var first string
+	var sb strings.Builder
+	count := 0
+	for _, b := range m.Blocks {
+		if b.Type != BlockThinking || b.Thinking == nil {
+			continue
+		}
+		if count == 0 {
+			first = b.Thinking.Text
+		} else {
+			if count == 1 {
+				sb.WriteString(first)
+			}
+			sb.WriteString(b.Thinking.Text)
+		}
+		count++
+	}
+	if count <= 1 {
+		return first
+	}
+	return sb.String()
+}
+
+// HasToolCalls reports whether m contains at least one BlockToolCall.
+func (m Message) HasToolCalls() bool {
+	for _, b := range m.Blocks {
+		if b.Type == BlockToolCall && b.ToolCall != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// ToolCalls returns deep copies of all BlockToolCall blocks in order.
+func (m Message) ToolCalls() []ToolCall {
+	var out []ToolCall
+	for _, b := range m.Blocks {
+		if b.Type == BlockToolCall && b.ToolCall != nil {
+			out = append(out, b.ToolCall.Clone())
+		}
+	}
+	return out
+}
+
+// ToolResult returns a copy of the first BlockToolResult in m, or nil if none exists.
+func (m Message) ToolResult() *ToolResult {
+	for _, b := range m.Blocks {
+		if b.Type == BlockToolResult && b.ToolResult != nil {
+			tr := b.ToolResult.Clone()
+			return &tr
+		}
+	}
+	return nil
+}
+
+// ToolResults returns copies of all BlockToolResult blocks in order.
+func (m Message) ToolResults() []ToolResult {
+	var out []ToolResult
+	for _, b := range m.Blocks {
+		if b.Type == BlockToolResult && b.ToolResult != nil {
+			out = append(out, b.ToolResult.Clone())
+		}
+	}
+	return out
+}
+
+// HasProviderPayloads reports whether m contains any BlockProvider blocks.
+func (m Message) HasProviderPayloads() bool {
+	for _, b := range m.Blocks {
+		if b.Type == BlockProvider && b.Provider != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// ProviderPayloadsFor returns deep copies of BlockProvider payloads scoped to
+// the given concrete protocol. Empty or ProtocolAuto never matches any payload.
+func (m Message) ProviderPayloadsFor(proto Protocol) []ProviderPayload {
+	target := NormalizeProtocol(proto)
+	if !IsConcreteProtocol(target) {
+		return nil
+	}
+	var out []ProviderPayload
+	for _, b := range m.Blocks {
+		if b.Type == BlockProvider && b.Provider != nil && NormalizeProtocol(b.Provider.Protocol) == target {
+			out = append(out, b.Provider.Clone())
+		}
+	}
+	return out
+}
+
+// Clone returns a deep copy of Message with no shared mutable backing arrays or pointers.
+func (m Message) Clone() Message {
+	return Message{
+		Role:   m.Role,
+		Blocks: cloneContentBlocks(m.Blocks),
+	}
+}
+
+// FilterForProtocol returns a deep copy of m containing only blocks safe for
+// target protocol: BlockProvider payloads from other protocols (or when target
+// is empty/auto) are dropped, and cross-protocol thinking signatures/protocol
+// tags are cleared while keeping portable text, tool calls, tool results, and
+// readable thinking text intact.
+func (m Message) FilterForProtocol(target Protocol) Message {
+	targetNorm := NormalizeProtocol(target)
+	concrete := IsConcreteProtocol(targetNorm)
+	if len(m.Blocks) == 0 {
+		return Message{Role: m.Role}
+	}
+	out := make([]ContentBlock, 0, len(m.Blocks))
+	for _, b := range m.Blocks {
+		switch b.Type {
+		case BlockProvider:
+			if !concrete || b.Provider == nil || NormalizeProtocol(b.Provider.Protocol) != targetNorm {
+				continue
+			}
+			out = append(out, b.Clone())
+		case BlockThinking:
+			if b.Thinking == nil {
+				continue
+			}
+			cp := b.Clone()
+			tbProto := NormalizeProtocol(cp.Thinking.Protocol)
+			if tbProto != "" {
+				if !concrete || tbProto != targetNorm {
+					cp.Thinking.Signature = ""
+					cp.Thinking.Protocol = ""
+				} else {
+					cp.Thinking.Protocol = tbProto
+				}
+			} else if !concrete {
+				cp.Thinking.Signature = ""
+			}
+			out = append(out, cp)
+		default:
+			out = append(out, b.Clone())
+		}
+	}
+	if len(out) == 0 {
+		out = nil
+	}
+	return Message{
+		Role:   m.Role,
+		Blocks: out,
+	}
+}
+
+// StripProviderPayloads returns a deep copy of m with all BlockProvider blocks
+// removed and protocol-private thinking signatures cleared, suitable for public
+// views, cross-protocol export, or debug output.
+func (m Message) StripProviderPayloads() Message {
+	return m.FilterForProtocol("")
+}
+
+// UnmarshalJSON decodes either the canonical Blocks representation or legacy
+// flat JSON messages (content / tool_calls / tool_result) into Message.Blocks.
+func (m *Message) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*m = Message{}
+		return nil
+	}
+
+	var wire struct {
+		Role       Role            `json:"role"`
+		Blocks     *[]ContentBlock `json:"blocks"`
+		Content    string          `json:"content"`
+		ToolCalls  []ToolCall      `json:"tool_calls"`
+		ToolResult *ToolResult     `json:"tool_result"`
+	}
+	if err := json.Unmarshal(trimmed, &wire); err != nil {
+		return err
+	}
+
+	if wire.Blocks != nil {
+		validated := make([]ContentBlock, 0, len(*wire.Blocks))
+		for i, b := range *wire.Blocks {
+			norm, err := validateDecodedBlock(b)
+			if err != nil {
+				return fmt.Errorf("message block[%d]: %w", i, err)
+			}
+			validated = append(validated, norm)
+		}
+		if len(validated) == 0 {
+			validated = nil
+		}
+		*m = Message{
+			Role:   wire.Role,
+			Blocks: validated,
+		}
+		return nil
+	}
+
+	// Legacy JSON compatibility: convert content / tool_calls / tool_result into Blocks.
+	var blocks []ContentBlock
+	if wire.Content != "" {
+		blocks = append(blocks, TextBlock(wire.Content))
+	}
+	for _, tc := range wire.ToolCalls {
+		blocks = append(blocks, ToolCallBlock(tc))
+	}
+	if wire.ToolResult != nil {
+		blocks = append(blocks, ToolResultBlock(*wire.ToolResult))
+	}
+	*m = Message{
+		Role:   wire.Role,
+		Blocks: blocks,
+	}
+	return nil
+}
+
+func validateDecodedBlock(b ContentBlock) (ContentBlock, error) {
+	switch b.Type {
+	case BlockText:
+		return TextBlock(b.Text), nil
+	case BlockThinking:
+		if b.Thinking == nil {
+			return ContentBlock{}, fmt.Errorf("thinking block missing thinking payload")
+		}
+		return ThinkingContentBlock(b.Thinking.Text, b.Thinking.Signature, b.Thinking.Protocol), nil
+	case BlockToolCall:
+		if b.ToolCall == nil {
+			return ContentBlock{}, fmt.Errorf("tool_call block missing tool_call payload")
+		}
+		return ToolCallBlock(*b.ToolCall), nil
+	case BlockToolResult:
+		if b.ToolResult == nil {
+			return ContentBlock{}, fmt.Errorf("tool_result block missing tool_result payload")
+		}
+		return ToolResultBlock(*b.ToolResult), nil
+	case BlockProvider:
+		if b.Provider == nil {
+			return ContentBlock{}, fmt.Errorf("provider block missing provider payload")
+		}
+		proto := NormalizeProtocol(b.Provider.Protocol)
+		if !IsConcreteProtocol(proto) {
+			return ContentBlock{}, fmt.Errorf("provider block requires a concrete protocol, got %q", b.Provider.Protocol)
+		}
+		kind := strings.TrimSpace(b.Provider.Kind)
+		if kind == "" {
+			return ContentBlock{}, fmt.Errorf("provider block missing kind")
+		}
+		return ProviderBlock(proto, kind, b.Provider.Data), nil
+	default:
+		return ContentBlock{}, fmt.Errorf("unsupported content block type %q", b.Type)
+	}
+}
+
+// CloneMessages returns a deep copy of msgs with no shared mutable slices or pointers.
+func CloneMessages(msgs []Message) []Message {
+	if len(msgs) == 0 {
+		return nil
+	}
+	out := make([]Message, len(msgs))
+	for i, m := range msgs {
+		out[i] = m.Clone()
+	}
+	return out
+}
+
+// FilterMessagesForProtocol returns a deep copy of msgs with cross-protocol
+// provider payloads and thinking signatures filtered for target protocol.
+func FilterMessagesForProtocol(msgs []Message, target Protocol) []Message {
+	if len(msgs) == 0 {
+		return nil
+	}
+	out := make([]Message, len(msgs))
+	for i, m := range msgs {
+		out[i] = m.FilterForProtocol(target)
+	}
+	return out
+}
+
+// StripProviderPayloads returns a deep copy of msgs with all protocol-private
+// payloads and thinking signatures removed.
+func StripProviderPayloads(msgs []Message) []Message {
+	return FilterMessagesForProtocol(msgs, "")
+}
+
+// NormalizeProtocol lowercases and trims a Protocol identifier.
+func NormalizeProtocol(p Protocol) Protocol {
+	return Protocol(strings.ToLower(strings.TrimSpace(string(p))))
+}
+
+// IsConcreteProtocol reports whether p identifies a specific wire protocol
+// (non-empty and not ProtocolAuto).
+func IsConcreteProtocol(p Protocol) bool {
+	np := NormalizeProtocol(p)
+	return np != "" && np != ProtocolAuto
+}
+
+func cloneContentBlocks(blocks []ContentBlock) []ContentBlock {
+	if len(blocks) == 0 {
+		return nil
+	}
+	out := make([]ContentBlock, len(blocks))
+	for i, b := range blocks {
+		out[i] = b.Clone()
+	}
+	return out
+}
+
+func cloneRawMessage(raw json.RawMessage) json.RawMessage {
+	if raw == nil {
+		return nil
+	}
+	out := make(json.RawMessage, len(raw))
+	copy(out, raw)
+	return out
+}
+
+func isValidJSONObject(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && trimmed[0] == '{' && json.Valid(trimmed)
 }
 
 // ToolDef describes a callable tool exposed to the model.
@@ -61,12 +567,26 @@ type ToolCall struct {
 	Arguments json.RawMessage `json:"arguments"`
 }
 
+// Clone returns a deep copy of ToolCall.
+func (tc ToolCall) Clone() ToolCall {
+	return ToolCall{
+		ID:        tc.ID,
+		Name:      tc.Name,
+		Arguments: cloneRawMessage(tc.Arguments),
+	}
+}
+
 // ToolResult represents the output returned to the model for a previous ToolCall.
 type ToolResult struct {
 	ToolCallID string `json:"tool_call_id"`
 	Name       string `json:"name,omitempty"`
 	Content    string `json:"content"`
 	IsError    bool   `json:"is_error,omitempty"`
+}
+
+// Clone returns a copy of ToolResult.
+func (tr ToolResult) Clone() ToolResult {
+	return tr
 }
 
 // Request defines a model streaming invocation.
@@ -191,13 +711,44 @@ type Event struct {
 }
 
 // Response is the aggregated result of a completed Stream call.
+// Blocks preserves the exact ordered semantic blocks (including thinking,
+// text, tool calls, and protocol-scoped provider payloads). Content, Thinking,
+// and ToolCalls remain populated as convenience summaries.
 type Response struct {
-	Model      string     `json:"model,omitempty"`
-	Content    string     `json:"content,omitempty"`
-	Thinking   string     `json:"thinking,omitempty"`
-	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
-	Usage      Usage      `json:"usage,omitempty"`
-	StopReason StopReason `json:"stop_reason,omitempty"`
+	Model      string         `json:"model,omitempty"`
+	Blocks     []ContentBlock `json:"blocks,omitempty"`
+	Content    string         `json:"content,omitempty"`
+	Thinking   string         `json:"thinking,omitempty"`
+	ToolCalls  []ToolCall     `json:"tool_calls,omitempty"`
+	Usage      Usage          `json:"usage,omitempty"`
+	StopReason StopReason     `json:"stop_reason,omitempty"`
+}
+
+// Message builds the authoritative RoleAssistant Message from Response.
+// When Blocks is populated, its exact block ordering and provider payloads are
+// preserved via deep copy. Otherwise it synthesizes blocks from Thinking,
+// Content, and ToolCalls.
+func (r Response) Message() Message {
+	if len(r.Blocks) > 0 {
+		return Message{
+			Role:   RoleAssistant,
+			Blocks: cloneContentBlocks(r.Blocks),
+		}
+	}
+	var blocks []ContentBlock
+	if r.Thinking != "" {
+		blocks = append(blocks, ThinkingContentBlock(r.Thinking, "", ""))
+	}
+	if r.Content != "" {
+		blocks = append(blocks, TextBlock(r.Content))
+	}
+	for _, tc := range r.ToolCalls {
+		blocks = append(blocks, ToolCallBlock(tc))
+	}
+	return Message{
+		Role:   RoleAssistant,
+		Blocks: blocks,
+	}
 }
 
 // Client is the pluggable model streaming interface consumed by Agent Loops

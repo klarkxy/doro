@@ -45,6 +45,7 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 	modelName := strings.TrimSpace(opts.ModelConfig.Model)
 	maxTokens := opts.ModelConfig.MaxTokens
 
+	var historyProto llm.Protocol
 	if client == nil {
 		llmCfg := opts.ModelConfig.ToLLMConfig()
 		c, err := llm.NewClient(llmCfg)
@@ -55,11 +56,14 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 		client = c
 		modelName = llmCfg.Model
 		maxTokens = llmCfg.MaxTokens
+		historyProto = llmCfg.ResolvedProtocol()
+	} else {
+		historyProto = resolveInjectedHistoryProtocol(opts.ModelConfig)
 	}
 
 	var initialHistory []llm.Message
 	if opts.HistoryPath != "" {
-		loaded, err := loadHistoryFile(opts.HistoryPath)
+		loaded, err := loadHistoryFileForProtocol(opts.HistoryPath, historyProto)
 		if err != nil {
 			fmt.Fprintf(a.stderr(), "doro: load --history %q: %v\n", opts.HistoryPath, err)
 			return ExitSyntaxError
@@ -478,6 +482,25 @@ func buildAgentSystemPrompt(eff EffectiveConfig, extra string) string {
 	return strings.Join(sections, "\n\n")
 }
 
+// resolveInjectedHistoryProtocol determines the concrete protocol for history
+// filtering when an in-process llm.Client was injected (e.g. tests or embedders).
+// When the caller explicitly configured a protocol/base_url/model, we resolve it;
+// otherwise we return empty so loadHistoryFileForProtocol strips private payloads
+// conservatively.
+func resolveInjectedHistoryProtocol(mc ModelConfig) llm.Protocol {
+	llmCfg := mc.ToLLMConfig()
+	if p := llm.NormalizeProtocol(llmCfg.Protocol); llm.IsConcreteProtocol(p) {
+		return p
+	}
+	if strings.TrimSpace(llmCfg.BaseURL) != "" || strings.TrimSpace(llmCfg.Model) != "" {
+		return llmCfg.ResolvedProtocol()
+	}
+	return ""
+}
+
+// loadHistoryFile decodes a conversation history JSON file in either the
+// canonical ContentBlock format or legacy flat (content/tool_calls/tool_result)
+// format and verifies tool_call/tool_result pairing invariants.
 func loadHistoryFile(path string) ([]llm.Message, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -497,6 +520,19 @@ func loadHistoryFile(path string) ([]llm.Message, error) {
 		return nil, fmt.Errorf("corrupted history pairing: %w", err)
 	}
 	return msgs, nil
+}
+
+// loadHistoryFileForProtocol loads history and filters protocol-private
+// ProviderPayload blocks and thinking signatures for targetProto. Same-protocol
+// payloads are preserved; cross-protocol payloads (or all private payloads when
+// targetProto is unknown/auto) are stripped while preserving portable text,
+// tool calls, tool results, and readable thinking text.
+func loadHistoryFileForProtocol(path string, targetProto llm.Protocol) ([]llm.Message, error) {
+	msgs, err := loadHistoryFile(path)
+	if err != nil || len(msgs) == 0 {
+		return msgs, err
+	}
+	return llm.FilterMessagesForProtocol(msgs, targetProto), nil
 }
 
 func saveHistoryFile(path string, msgs []llm.Message) error {

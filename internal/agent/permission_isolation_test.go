@@ -86,7 +86,7 @@ func TestPermissionDenyFeedbackToModelAndMissingCapability(t *testing.T) {
 			},
 			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 				last := req.Messages[len(req.Messages)-1]
-				if last.Role != llm.RoleTool || last.ToolResult == nil || !last.ToolResult.IsError || !strings.Contains(last.ToolResult.Content, "permission_denied") {
+				if tr := last.ToolResult(); last.Role != llm.RoleTool || tr == nil || !tr.IsError || !strings.Contains(tr.Content, "permission_denied") {
 					t.Fatalf("expected permission_denied feedback, got %+v", last)
 				}
 				return llm.Response{Content: "Understood, I will not run that."}, nil
@@ -138,8 +138,8 @@ func TestPermissionDenyFeedbackToModelAndMissingCapability(t *testing.T) {
 				if len(req.Messages) < 4 {
 					t.Fatalf("expected 2 tool results, got %d messages", len(req.Messages))
 				}
-				tr1 := req.Messages[len(req.Messages)-2].ToolResult
-				tr2 := req.Messages[len(req.Messages)-1].ToolResult
+				tr1 := req.Messages[len(req.Messages)-2].ToolResult()
+				tr2 := req.Messages[len(req.Messages)-1].ToolResult()
 				if tr1 == nil || !tr1.IsError || !strings.Contains(tr1.Content, StatusCapabilityMissing) {
 					t.Fatalf("expected capability_missing for unknown tool, got %+v", tr1)
 				}
@@ -173,7 +173,7 @@ func TestPermissionDenyFeedbackToModelAndMissingCapability(t *testing.T) {
 				}, nil
 			},
 			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
-				last := req.Messages[len(req.Messages)-1].ToolResult
+				last := req.Messages[len(req.Messages)-1].ToolResult()
 				if last == nil || !strings.Contains(last.Content, StatusCapabilityMissing) {
 					t.Fatalf("expected capability_missing for nil runner, got %+v", last)
 				}
@@ -240,10 +240,10 @@ func TestParallelLoopInstancesDoNotShareStateWindowOrCapabilities(t *testing.T) 
 				func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 					// Ensure history only contains this worker's own user prompt.
 					wantPrompt := fmt.Sprintf("prompt-%d", workerID)
-					if len(req.Messages) != 3 || req.Messages[0].Content != wantPrompt {
+					if len(req.Messages) != 3 || req.Messages[0].TextContent() != wantPrompt {
 						return llm.Response{}, fmt.Errorf("worker %d saw foreign history: %+v", workerID, req.Messages)
 					}
-					return llm.Response{Content: req.Messages[2].ToolResult.Content}, nil
+					return llm.Response{Content: req.Messages[2].ToolResult().Content}, nil
 				},
 			)
 

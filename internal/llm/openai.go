@@ -143,21 +143,23 @@ func (c *openAIClient) buildPayload(req Request) (openAIRequest, error) {
 		case RoleSystem:
 			msgs = append(msgs, openAIMessage{
 				Role:    "system",
-				Content: m.Content,
+				Content: m.TextContent(),
 			})
 		case RoleUser:
 			msgs = append(msgs, openAIMessage{
 				Role:    "user",
-				Content: m.Content,
+				Content: m.TextContent(),
 			})
 		case RoleAssistant:
 			om := openAIMessage{
 				Role: "assistant",
 			}
-			if m.Content != "" || len(m.ToolCalls) == 0 {
-				om.Content = m.Content
+			text := m.TextContent()
+			calls := m.ToolCalls()
+			if text != "" || len(calls) == 0 {
+				om.Content = text
 			}
-			for _, tc := range m.ToolCalls {
+			for _, tc := range calls {
 				args := string(bytes.TrimSpace(tc.Arguments))
 				if args == "" {
 					args = "{}"
@@ -173,19 +175,22 @@ func (c *openAIClient) buildPayload(req Request) (openAIRequest, error) {
 			}
 			msgs = append(msgs, om)
 		case RoleTool:
-			if m.ToolResult == nil {
+			results := m.ToolResults()
+			if len(results) == 0 {
 				return openAIRequest{}, &APIError{
 					Kind:     ErrKindBadRequest,
 					Protocol: ProtocolOpenAI,
 					Message:  "tool message missing tool_result",
 				}
 			}
-			msgs = append(msgs, openAIMessage{
-				Role:       "tool",
-				ToolCallID: m.ToolResult.ToolCallID,
-				Name:       m.ToolResult.Name,
-				Content:    m.ToolResult.Content,
-			})
+			for _, tr := range results {
+				msgs = append(msgs, openAIMessage{
+					Role:       "tool",
+					ToolCallID: tr.ToolCallID,
+					Name:       tr.Name,
+					Content:    tr.Content,
+				})
+			}
 		default:
 			return openAIRequest{}, &APIError{
 				Kind:     ErrKindBadRequest,
@@ -529,6 +534,15 @@ func (c *openAIClient) consumeStream(ctx context.Context, body io.Reader, emit f
 
 	resp.Content = textBuf.String()
 	resp.Thinking = thinkingBuf.String()
+	if resp.Thinking != "" {
+		resp.Blocks = append(resp.Blocks, ThinkingContentBlock(resp.Thinking, "", ProtocolOpenAI))
+	}
+	if resp.Content != "" {
+		resp.Blocks = append(resp.Blocks, TextBlock(resp.Content))
+	}
+	for _, tc := range resp.ToolCalls {
+		resp.Blocks = append(resp.Blocks, ToolCallBlock(tc))
+	}
 
 	var doneUsage *Usage
 	if !resp.Usage.IsEmpty() {

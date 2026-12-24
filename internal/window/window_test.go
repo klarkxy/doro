@@ -23,8 +23,8 @@ import (
 
 func lastToolResultText(req llm.Request) string {
 	for i := len(req.Messages) - 1; i >= 0; i-- {
-		if req.Messages[i].ToolResult != nil {
-			return req.Messages[i].ToolResult.Content
+		if tr := req.Messages[i].ToolResult(); tr != nil {
+			return tr.Content
 		}
 	}
 	return ""
@@ -290,7 +290,7 @@ func TestIncrementalFoldedContextAndSessionShowSaveReset(t *testing.T) {
 		// Ask 1: record prompt delivered to model and respond directly.
 		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 			mu.Lock()
-			seenPrompts = append(seenPrompts, req.Messages[len(req.Messages)-1].Content)
+			seenPrompts = append(seenPrompts, req.Messages[len(req.Messages)-1].TextContent())
 			mu.Unlock()
 			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "saw turn 1"})
 			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
@@ -299,7 +299,7 @@ func TestIncrementalFoldedContextAndSessionShowSaveReset(t *testing.T) {
 		// Ask 2: record ONLY incremental turns added since Ask 1!
 		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 			mu.Lock()
-			seenPrompts = append(seenPrompts, req.Messages[len(req.Messages)-1].Content)
+			seenPrompts = append(seenPrompts, req.Messages[len(req.Messages)-1].TextContent())
 			mu.Unlock()
 			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "saw turn 3 only"})
 			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
@@ -997,7 +997,7 @@ func TestMargoRegressionFixes(t *testing.T) {
 			},
 			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 				secondAskHistoryLen = len(req.Messages)
-				secondAskPrompt = req.Messages[len(req.Messages)-1].Content
+				secondAskPrompt = req.Messages[len(req.Messages)-1].TextContent()
 				_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "fresh"})
 				_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
 				return llm.Response{Content: "fresh", StopReason: llm.StopReasonEndTurn}, nil
@@ -1278,13 +1278,13 @@ func TestMargoRegressionFixes(t *testing.T) {
 		var explicitPrompts []string
 		explicitMock := llm.NewMockClient(
 			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
-				explicitPrompts = append(explicitPrompts, req.Messages[len(req.Messages)-1].Content)
+				explicitPrompts = append(explicitPrompts, req.Messages[len(req.Messages)-1].TextContent())
 				_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "FIRST_ANS"})
 				_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
 				return llm.Response{Content: "FIRST_ANS", StopReason: llm.StopReasonEndTurn}, nil
 			},
 			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
-				explicitPrompts = append(explicitPrompts, req.Messages[len(req.Messages)-1].Content)
+				explicitPrompts = append(explicitPrompts, req.Messages[len(req.Messages)-1].TextContent())
 				_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "SECOND_ANS"})
 				_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
 				return llm.Response{Content: "SECOND_ANS", StopReason: llm.StopReasonEndTurn}, nil

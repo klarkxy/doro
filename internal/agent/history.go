@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 
 	"github.com/klarkxy/doro/internal/llm"
@@ -87,17 +86,26 @@ func groupHistoryUnits(msgs []llm.Message) [][]llm.Message {
 	var units [][]llm.Message
 	for i := 0; i < len(msgs); {
 		m := msgs[i]
-		if m.Role == llm.RoleAssistant && len(m.ToolCalls) > 0 {
-			expected := make(map[string]struct{}, len(m.ToolCalls))
-			for _, tc := range m.ToolCalls {
+		calls := m.ToolCalls()
+		if m.Role == llm.RoleAssistant && len(calls) > 0 {
+			expected := make(map[string]struct{}, len(calls))
+			for _, tc := range calls {
 				if tc.ID != "" {
 					expected[tc.ID] = struct{}{}
 				}
 			}
 			j := i + 1
 			for j < len(msgs) && msgs[j].Role == llm.RoleTool {
-				if len(expected) > 0 && msgs[j].ToolResult != nil {
-					if _, ok := expected[msgs[j].ToolResult.ToolCallID]; !ok {
+				if len(expected) > 0 {
+					results := msgs[j].ToolResults()
+					matched := len(results) > 0
+					for _, tr := range results {
+						if _, ok := expected[tr.ToolCallID]; !ok {
+							matched = false
+							break
+						}
+					}
+					if !matched {
 						break
 					}
 				}
@@ -122,28 +130,38 @@ func ValidateMessagePairs(msgs []llm.Message) error {
 		case llm.RoleTool:
 			return fmt.Errorf("orphaned tool result at index %d (tool_call_id=%q) without preceding assistant tool_use", i, toolResultID(m))
 		case llm.RoleAssistant:
-			if len(m.ToolCalls) == 0 {
+			calls := m.ToolCalls()
+			if len(calls) == 0 {
 				i++
 				continue
 			}
-			pending := make(map[string]bool, len(m.ToolCalls))
-			for _, tc := range m.ToolCalls {
-				pending[tc.ID] = true
+			pending := make(map[string]int, len(calls))
+			for _, tc := range calls {
+				pending[tc.ID]++
 			}
 			j := i + 1
 			for j < len(msgs) && msgs[j].Role == llm.RoleTool {
-				if msgs[j].ToolResult == nil {
+				results := msgs[j].ToolResults()
+				if len(results) == 0 {
 					return fmt.Errorf("tool message at index %d missing tool_result", j)
 				}
-				id := msgs[j].ToolResult.ToolCallID
-				if !pending[id] {
-					return fmt.Errorf("tool result at index %d references unexpected tool_call_id %q", j, id)
+				for _, tr := range results {
+					if pending[tr.ToolCallID] <= 0 {
+						return fmt.Errorf("tool result at index %d references unexpected tool_call_id %q", j, tr.ToolCallID)
+					}
+					pending[tr.ToolCallID]--
+					if pending[tr.ToolCallID] == 0 {
+						delete(pending, tr.ToolCallID)
+					}
 				}
-				delete(pending, id)
 				j++
 			}
 			if len(pending) > 0 {
-				return fmt.Errorf("assistant message at index %d has %d unmatched tool_call(s)", i, len(pending))
+				unmatched := 0
+				for _, count := range pending {
+					unmatched += count
+				}
+				return fmt.Errorf("assistant message at index %d has %d unmatched tool_call(s)", i, unmatched)
 			}
 			i = j
 		default:
@@ -154,51 +172,42 @@ func ValidateMessagePairs(msgs []llm.Message) error {
 }
 
 func toolResultID(m llm.Message) string {
-	if m.ToolResult == nil {
+	tr := m.ToolResult()
+	if tr == nil {
 		return ""
 	}
-	return m.ToolResult.ToolCallID
+	return tr.ToolCallID
 }
 
 func countMessagesChars(msgs []llm.Message) int {
 	n := 0
 	for _, m := range msgs {
-		n += len(m.Content)
-		for _, tc := range m.ToolCalls {
-			n += len(tc.ID) + len(tc.Name) + len(tc.Arguments)
-		}
-		if m.ToolResult != nil {
-			n += len(m.ToolResult.ToolCallID) + len(m.ToolResult.Name) + len(m.ToolResult.Content)
+		for _, b := range m.Blocks {
+			switch b.Type {
+			case llm.BlockText:
+				n += len(b.Text)
+			case llm.BlockThinking:
+				if b.Thinking != nil {
+					n += len(b.Thinking.Text) + len(b.Thinking.Signature)
+				}
+			case llm.BlockToolCall:
+				if b.ToolCall != nil {
+					n += len(b.ToolCall.ID) + len(b.ToolCall.Name) + len(b.ToolCall.Arguments)
+				}
+			case llm.BlockToolResult:
+				if b.ToolResult != nil {
+					n += len(b.ToolResult.ToolCallID) + len(b.ToolResult.Name) + len(b.ToolResult.Content)
+				}
+			case llm.BlockProvider:
+				if b.Provider != nil {
+					n += len(b.Provider.Data)
+				}
+			}
 		}
 	}
 	return n
 }
 
 func cloneMessages(msgs []llm.Message) []llm.Message {
-	if len(msgs) == 0 {
-		return nil
-	}
-	out := make([]llm.Message, len(msgs))
-	for i, m := range msgs {
-		cp := llm.Message{
-			Role:    m.Role,
-			Content: m.Content,
-		}
-		if len(m.ToolCalls) > 0 {
-			cp.ToolCalls = make([]llm.ToolCall, len(m.ToolCalls))
-			for j, tc := range m.ToolCalls {
-				cp.ToolCalls[j] = llm.ToolCall{
-					ID:        tc.ID,
-					Name:      tc.Name,
-					Arguments: append(json.RawMessage(nil), tc.Arguments...),
-				}
-			}
-		}
-		if m.ToolResult != nil {
-			tr := *m.ToolResult
-			cp.ToolResult = &tr
-		}
-		out[i] = cp
-	}
-	return out
+	return llm.CloneMessages(msgs)
 }

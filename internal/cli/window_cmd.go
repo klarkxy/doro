@@ -72,6 +72,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		allowedModels = opts.ModelConfig.AllowedModels()
 		maxTokens = opts.ModelConfig.MaxTokens
 
+		var historyProto llm.Protocol
 		if client == nil {
 			llmCfg := opts.ModelConfig.ToLLMConfig()
 			c, err := llm.NewClient(llmCfg)
@@ -82,6 +83,9 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 			client = c
 			modelName = llmCfg.Model
 			maxTokens = llmCfg.MaxTokens
+			historyProto = llmCfg.ResolvedProtocol()
+		} else {
+			historyProto = resolveInjectedHistoryProtocol(opts.ModelConfig)
 		}
 		if modelName == "" && len(allowedModels) > 0 {
 			modelName = allowedModels[0]
@@ -94,7 +98,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		}
 
 		if opts.HistoryPath != "" {
-			loaded, err := loadHistoryFile(opts.HistoryPath)
+			loaded, err := loadHistoryFileForProtocol(opts.HistoryPath, historyProto)
 			if err != nil {
 				fmt.Fprintf(a.stderr(), "doro: load --history %q: %v\n", opts.HistoryPath, err)
 				return ExitSyntaxError

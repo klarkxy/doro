@@ -22,13 +22,22 @@ const maxErrorBodyBytes = 64 << 10 // 64 KiB cap for HTTP error diagnostics
 type ClientOption func(*clientOptions)
 
 type clientOptions struct {
-	httpClient *http.Client
+	httpClient   *http.Client
+	capsResolver func(model string) Capabilities
 }
 
 // WithHTTPClient overrides the underlying *http.Client used for API requests.
 func WithHTTPClient(hc *http.Client) ClientOption {
 	return func(o *clientOptions) {
 		o.httpClient = hc
+	}
+}
+
+// WithCapabilitiesResolver supplies a dynamic per-model Capabilities resolver
+// used by the client when requests switch models at runtime (e.g. doro.set({model})).
+func WithCapabilitiesResolver(fn func(model string) Capabilities) ClientOption {
+	return func(o *clientOptions) {
+		o.capsResolver = fn
 	}
 }
 
@@ -61,13 +70,15 @@ func NewClient(cfg Config, opts ...ClientOption) (Client, error) {
 	switch proto {
 	case ProtocolAnthropic:
 		return &anthropicClient{
-			cfg:        cfg,
-			httpClient: hc,
+			cfg:          cfg,
+			httpClient:   hc,
+			capsResolver: co.capsResolver,
 		}, nil
 	case ProtocolOpenAI:
 		return &openAIClient{
-			cfg:        cfg,
-			httpClient: hc,
+			cfg:          cfg,
+			httpClient:   hc,
+			capsResolver: co.capsResolver,
 		}, nil
 	default:
 		return nil, &ConfigError{

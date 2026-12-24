@@ -44,6 +44,7 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 	client := a.LLMClient
 	modelName := strings.TrimSpace(opts.ModelConfig.Model)
 	maxTokens := opts.ModelConfig.MaxTokens
+	effort := opts.ModelConfig.Effort
 
 	var historyProto llm.Protocol
 	if client == nil {
@@ -56,9 +57,17 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 		client = c
 		modelName = llmCfg.Model
 		maxTokens = llmCfg.MaxTokens
+		effort = llmCfg.Effort
 		historyProto = llmCfg.ResolvedProtocol()
 	} else {
 		historyProto = resolveInjectedHistoryProtocol(client, opts.ModelConfig)
+		if resolved, err := opts.ModelConfig.ResolveForModel(modelName); err != nil {
+			fmt.Fprintf(a.stderr(), "doro: %v\n", err)
+			return ExitSyntaxError
+		} else {
+			maxTokens = resolved.MaxTokens
+			effort = resolved.Effort
+		}
 	}
 
 	var (
@@ -127,6 +136,7 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 		Model:             modelName,
 		System:            systemPrompt,
 		MaxTokens:         maxTokens,
+		Effort:            effort,
 		ToolTimeout:       opts.ToolTimeout,
 		Budget:            agent.Budget{MaxSteps: maxSteps, MaxToolCalls: opts.MaxToolCalls},
 		PermissionDecider: decider,
@@ -398,6 +408,9 @@ func formatUsageSummary(model string, u llm.Usage) string {
 	}
 	if u.CacheWriteTokens != nil {
 		parts = append(parts, fmt.Sprintf("cache_write=%d", *u.CacheWriteTokens))
+	}
+	if u.ReasoningTokens != nil {
+		parts = append(parts, fmt.Sprintf("reasoning=%d", *u.ReasoningTokens))
 	}
 	if u.TotalTokens != nil {
 		parts = append(parts, fmt.Sprintf("total=%d", *u.TotalTokens))

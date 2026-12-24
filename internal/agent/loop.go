@@ -61,6 +61,8 @@ type Config struct {
 	System string
 	// MaxTokens optionally sets per-step max output tokens on llm.Request.
 	MaxTokens int
+	// Effort optionally sets the unified reasoning effort level on llm.Request.
+	Effort llm.ReasoningEffort
 	// Temperature optionally sets sampling temperature on llm.Request.
 	Temperature *float64
 	// StopSequences optionally sets stop sequences on llm.Request.
@@ -147,6 +149,9 @@ func NewLoop(cfg Config) (*Loop, error) {
 	}
 	if err := cfg.StreamRetry.validate(); err != nil {
 		return nil, err
+	}
+	if err := cfg.Effort.Validate(); err != nil {
+		return nil, fmt.Errorf("agent: %w", err)
 	}
 
 	copied := cfg
@@ -398,6 +403,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 				Messages:      cloneMessages(baseReqMessages),
 				Tools:         reqTools,
 				MaxTokens:     l.cfg.MaxTokens,
+				Effort:        l.cfg.Effort,
 				Temperature:   l.cfg.Temperature,
 				StopSequences: l.cfg.StopSequences,
 			}

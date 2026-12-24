@@ -76,7 +76,13 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		var historyProto llm.Protocol
 		if client == nil {
 			llmCfg := opts.ModelConfig.ToLLMConfig()
-			c, err := llm.NewClient(llmCfg)
+			mcForCaps := opts.ModelConfig
+			c, err := llm.NewClient(llmCfg, llm.WithCapabilitiesResolver(func(m string) llm.Capabilities {
+				if resolved, resErr := mcForCaps.ResolveForModel(m); resErr == nil {
+					return resolved.Capabilities
+				}
+				return llm.DefaultCapabilities(llmCfg.ResolvedProtocol(), m)
+			}))
 			if err != nil {
 				fmt.Fprintf(a.stderr(), "doro: %v\n", err)
 				return ExitSyntaxError
@@ -226,6 +232,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		}
 
 		systemPrompt := buildAgentSystemPrompt(opts.Effective, opts.SystemExtra)
+		mcCopy := opts.ModelConfig
 		doroCfg = &window.DoroConfig{
 			Name:               "doro",
 			Client:             client,
@@ -234,11 +241,26 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 			System:             systemPrompt,
 			InitialHistory:     initialHistory,
 			MaxTokens:          maxTokens,
+			Effort:             mcCopy.Effort,
+			Capabilities:       mcCopy.Capabilities,
 			MaxSteps:           opts.MaxSteps,
 			MaxToolCalls:       opts.MaxToolCalls,
 			ToolTimeout:        opts.ToolTimeout,
 			DisableToolTimeout: opts.ToolTimeout == 0,
 			PermissionDecider:  decider,
+			ResolveModel: func(targetModel string) (window.ResolvedModelProfile, error) {
+				resolved, err := mcCopy.ResolveForModel(targetModel)
+				if err != nil {
+					return window.ResolvedModelProfile{}, err
+				}
+				return window.ResolvedModelProfile{
+					Model:        resolved.Model,
+					MaxTokens:    resolved.MaxTokens,
+					Effort:       resolved.Effort,
+					Capabilities: resolved.Capabilities,
+					Compat:       resolved.Compat,
+				}, nil
+			},
 		}
 	}
 

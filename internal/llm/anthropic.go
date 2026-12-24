@@ -18,12 +18,24 @@ const (
 )
 
 type anthropicClient struct {
-	cfg        Config
-	httpClient *http.Client
+	cfg          Config
+	httpClient   *http.Client
+	capsResolver func(model string) Capabilities
 }
 
 func (c *anthropicClient) Protocol() Protocol {
 	return ProtocolAnthropic
+}
+
+func (c *anthropicClient) Capabilities(model string) Capabilities {
+	m := strings.TrimSpace(model)
+	if m == "" {
+		m = strings.TrimSpace(c.cfg.Model)
+	}
+	if c.capsResolver != nil {
+		return c.capsResolver(m)
+	}
+	return MergeCapabilities(DefaultCapabilities(ProtocolAnthropic, m), c.cfg.Capabilities)
 }
 
 type anthropicRequest struct {
@@ -136,6 +148,18 @@ func (c *anthropicClient) buildPayload(req Request) (anthropicRequest, error) {
 	model := strings.TrimSpace(req.Model)
 	if model == "" {
 		model = strings.TrimSpace(c.cfg.Model)
+	}
+	eff := req.Effort
+	if eff == "" {
+		eff = c.cfg.Effort
+	}
+	if err := ValidateEffort(eff, c.Capabilities(model)); err != nil {
+		return anthropicRequest{}, &APIError{
+			Kind:     ErrKindBadRequest,
+			Protocol: ProtocolAnthropic,
+			Message:  err.Error(),
+			Err:      err,
+		}
 	}
 	maxTokens := req.MaxTokens
 	if maxTokens <= 0 {

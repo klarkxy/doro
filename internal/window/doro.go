@@ -20,6 +20,16 @@ import (
 // summarized with an omission notice. Negative values disable the budget.
 const DefaultMaxPublicContextBytes = 64 * 1024
 
+// ResolvedModelProfile holds effective per-model parameters resolved on startup
+// and whenever the active model changes via `doro.set({ model })`.
+type ResolvedModelProfile struct {
+	Model        string
+	MaxTokens    int
+	Effort       llm.ReasoningEffort
+	Capabilities llm.Capabilities
+	Compat       llm.CompatConfig
+}
+
 // DoroConfig configures the `doro` Agent participant attached to a Window.
 type DoroConfig struct {
 	// Name defaults to "doro". Must differ from Config.HumanActor.
@@ -36,9 +46,16 @@ type DoroConfig struct {
 	System            string
 	InitialHistory    []llm.Message
 	MaxTokens         int
+	Effort            llm.ReasoningEffort
+	Capabilities      llm.Capabilities
 	MaxSteps          int
 	MaxToolCalls      int
 	PermissionDecider agent.PermissionDecider
+
+	// ResolveModel optionally re-resolves effective model capabilities, context
+	// window, max tokens, effort, and compat settings on initialization and
+	// whenever `doro.set({ model })` switches models.
+	ResolveModel func(model string) (ResolvedModelProfile, error)
 
 	// ToolTimeout sets the per-tool-call soft timeout for Agent `run_code` calls.
 	// Zero defaults to agent.DefaultToolTimeout (30s) unless DisableToolTimeout is true.
@@ -61,12 +78,17 @@ type DoroParticipant struct {
 	system                string
 	toolTimeout           time.Duration
 	maxPublicContextBytes int
+	resolveModel          func(model string) (ResolvedModelProfile, error)
+	baseCapabilities      llm.Capabilities
 
 	mu            sync.Mutex
 	model         string
 	allowedModels []string
 	allowedSet    map[string]bool
 	maxTokens     int
+	effort        llm.ReasoningEffort
+	capabilities  llm.Capabilities
+	compat        llm.CompatConfig
 	maxSteps      int
 	maxToolCalls  int
 	decider       agent.PermissionDecider
@@ -121,6 +143,23 @@ func newDoroParticipant(win *Window, cfg DoroConfig) (*DoroParticipant, error) {
 		maxCtxBytes = DefaultMaxPublicContextBytes
 	}
 
+	effMaxTokens := cfg.MaxTokens
+	effEffort := cfg.Effort
+	effCaps := resolveFallbackCapabilities(cfg.Client, model, cfg.Capabilities)
+	var effCompat llm.CompatConfig
+	if cfg.ResolveModel != nil {
+		profile, err := cfg.ResolveModel(model)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", mode.ErrInvalidArgument, err)
+		}
+		effMaxTokens = profile.MaxTokens
+		effEffort = profile.Effort
+		effCaps = profile.Capabilities
+		effCompat = profile.Compat.Clone()
+	} else if err := llm.ValidateEffort(effEffort, effCaps); err != nil {
+		return nil, fmt.Errorf("%w: %v", mode.ErrInvalidArgument, err)
+	}
+
 	return &DoroParticipant{
 		win:                   win,
 		name:                  name,
@@ -128,15 +167,30 @@ func newDoroParticipant(win *Window, cfg DoroConfig) (*DoroParticipant, error) {
 		system:                cfg.System,
 		toolTimeout:           toolTimeout,
 		maxPublicContextBytes: maxCtxBytes,
+		resolveModel:          cfg.ResolveModel,
+		baseCapabilities:      cfg.Capabilities,
 		model:                 model,
 		allowedModels:         allowed,
 		allowedSet:            allowedSet,
-		maxTokens:             cfg.MaxTokens,
+		maxTokens:             effMaxTokens,
+		effort:                effEffort,
+		capabilities:          effCaps,
+		compat:                effCompat,
 		maxSteps:              cfg.MaxSteps,
 		maxToolCalls:          cfg.MaxToolCalls,
 		decider:               cfg.PermissionDecider,
 		history:               llm.CloneMessages(cfg.InitialHistory),
 	}, nil
+}
+
+func resolveFallbackCapabilities(client llm.Client, model string, base llm.Capabilities) llm.Capabilities {
+	var adapterCaps llm.Capabilities
+	if cp, ok := client.(llm.CapabilitiesProvider); ok {
+		adapterCaps = cp.Capabilities(model)
+	} else if pp, ok := client.(llm.ProtocolProvider); ok {
+		adapterCaps = llm.DefaultCapabilities(pp.Protocol(), model)
+	}
+	return llm.MergeCapabilities(adapterCaps, base)
 }
 
 // History returns a deep copy of the Agent's private conversation history.
@@ -159,12 +213,20 @@ func (d *DoroParticipant) Status() ParticipantStatus {
 	if allowed == nil {
 		allowed = []string{}
 	}
+	capsCopy := d.capabilities
+	var capsPtr *llm.Capabilities
+	if !capsCopy.IsEmpty() {
+		capsPtr = &capsCopy
+	}
 	return ParticipantStatus{
 		Name:            d.name,
 		Kind:            "agent",
 		Available:       d.client != nil,
 		Model:           d.model,
 		AllowedModels:   allowed,
+		Effort:          d.effort,
+		ContextWindow:   d.capabilities.ContextWindow,
+		Capabilities:    capsPtr,
 		ContextMessages: len(d.history),
 		LastSeenTurn:    d.lastSeenSeq,
 		Steps:           d.totalSteps,
@@ -174,7 +236,7 @@ func (d *DoroParticipant) Status() ParticipantStatus {
 
 func (d *DoroParticipant) statusMap() map[string]any {
 	st := d.Status()
-	return map[string]any{
+	out := map[string]any{
 		"name":             st.Name,
 		"kind":             st.Kind,
 		"available":        st.Available,
@@ -185,6 +247,36 @@ func (d *DoroParticipant) statusMap() map[string]any {
 		"steps":            st.Steps,
 		"tool_calls":       st.ToolCalls,
 	}
+	if st.ContextWindow > 0 {
+		out["context_window"] = st.ContextWindow
+	}
+	if st.Effort != "" {
+		out["effort"] = string(st.Effort)
+	}
+	if st.Capabilities != nil {
+		out["capabilities"] = capabilitiesToMap(*st.Capabilities)
+	}
+	return out
+}
+
+func capabilitiesToMap(c llm.Capabilities) map[string]any {
+	m := map[string]any{}
+	if c.Reasoning.IsKnown() {
+		m["reasoning"] = string(c.Reasoning)
+	}
+	if c.PromptCaching.IsKnown() {
+		m["prompt_caching"] = string(c.PromptCaching)
+	}
+	if c.StructuredOutput.IsKnown() {
+		m["structured_output"] = string(c.StructuredOutput)
+	}
+	if c.ContextWindow > 0 {
+		m["context_window"] = c.ContextWindow
+	}
+	if c.MaxOutputTokens > 0 {
+		m["max_output_tokens"] = c.MaxOutputTokens
+	}
+	return m
 }
 
 // Set updates strictly safe, non-privileged Agent settings (`{ model }`).
@@ -224,12 +316,39 @@ func (d *DoroParticipant) Set(opts map[string]any) (map[string]any, error) {
 	}
 
 	if hasModel {
-		d.model = nextModel
+		if d.resolveModel != nil {
+			profile, err := d.resolveModel(nextModel)
+			if err != nil {
+				return nil, fmt.Errorf("%w: switch model to %q: %v", mode.ErrInvalidArgument, nextModel, err)
+			}
+			d.model = nextModel
+			d.maxTokens = profile.MaxTokens
+			d.effort = profile.Effort
+			d.capabilities = profile.Capabilities
+			d.compat = profile.Compat.Clone()
+		} else {
+			nextCaps := resolveFallbackCapabilities(d.client, nextModel, d.baseCapabilities)
+			if err := llm.ValidateEffort(d.effort, nextCaps); err != nil {
+				return nil, fmt.Errorf("%w: switch model to %q: %v", mode.ErrInvalidArgument, nextModel, err)
+			}
+			d.model = nextModel
+			d.capabilities = nextCaps
+		}
 	}
-	return map[string]any{
+	res := map[string]any{
 		"model":          d.model,
 		"allowed_models": slices.Clone(d.allowedModels),
-	}, nil
+	}
+	if d.capabilities.ContextWindow > 0 {
+		res["context_window"] = d.capabilities.ContextWindow
+	}
+	if d.effort != "" {
+		res["effort"] = string(d.effort)
+	}
+	if !d.capabilities.IsEmpty() {
+		res["capabilities"] = capabilitiesToMap(d.capabilities)
+	}
+	return res, nil
 }
 
 // Compact trims older messages in the Agent's private conversation history while
@@ -361,6 +480,7 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 	d.mu.Lock()
 	model := d.model
 	maxTokens := d.maxTokens
+	effort := d.effort
 	maxSteps := d.maxSteps
 	maxToolCalls := d.maxToolCalls
 	decider := d.decider
@@ -401,6 +521,7 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 		Model:             model,
 		System:            d.system,
 		MaxTokens:         maxTokens,
+		Effort:            effort,
 		ToolTimeout:       d.toolTimeout,
 		Budget:            agent.Budget{MaxSteps: maxSteps, MaxToolCalls: maxToolCalls},
 		PermissionDecider: decider,

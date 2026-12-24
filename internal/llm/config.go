@@ -89,12 +89,15 @@ func (s Secret) LogValue() slog.Value {
 
 // Config configures a model API client.
 type Config struct {
-	Protocol  Protocol      `json:"protocol,omitempty"`
-	BaseURL   string        `json:"base_url,omitempty"`
-	Model     string        `json:"model,omitempty"`
-	APIKey    Secret        `json:"api_key"`
-	Timeout   time.Duration `json:"timeout,omitempty"`
-	MaxTokens int           `json:"max_tokens,omitempty"`
+	Protocol     Protocol        `json:"protocol,omitempty"`
+	BaseURL      string          `json:"base_url,omitempty"`
+	Model        string          `json:"model,omitempty"`
+	APIKey       Secret          `json:"api_key"`
+	Timeout      time.Duration   `json:"timeout,omitempty"`
+	MaxTokens    int             `json:"max_tokens,omitempty"`
+	Effort       ReasoningEffort `json:"effort,omitempty"`
+	Capabilities Capabilities    `json:"capabilities,omitempty"`
+	Compat       CompatConfig    `json:"compat,omitempty"`
 }
 
 // String returns a redacted human-readable summary of Config.
@@ -178,6 +181,16 @@ func (c Config) Validate() error {
 			Message: fmt.Sprintf("timeout must be >= 0, got %s", c.Timeout),
 		}
 	}
+	if err := c.Capabilities.Validate(); err != nil {
+		return err
+	}
+	if err := c.Compat.Validate(); err != nil {
+		return err
+	}
+	effectiveCaps := MergeCapabilities(DefaultCapabilities(c.ResolvedProtocol(), c.Model), c.Capabilities)
+	if err := ValidateEffort(c.Effort, effectiveCaps); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -245,12 +258,16 @@ type LoadConfigOptions struct {
 }
 
 type fileConfig struct {
-	Protocol  string `json:"protocol"`
-	BaseURL   string `json:"base_url"`
-	Model     string `json:"model"`
-	APIKey    Secret `json:"api_key"`
-	Timeout   string `json:"timeout"`
-	MaxTokens int    `json:"max_tokens"`
+	Protocol      string          `json:"protocol"`
+	BaseURL       string          `json:"base_url"`
+	Model         string          `json:"model"`
+	APIKey        Secret          `json:"api_key"`
+	Timeout       string          `json:"timeout"`
+	MaxTokens     int             `json:"max_tokens"`
+	Effort        ReasoningEffort `json:"effort"`
+	ContextWindow int             `json:"context_window"`
+	Capabilities  Capabilities    `json:"capabilities"`
+	Compat        CompatConfig    `json:"compat"`
 }
 
 // LoadConfig resolves model configuration from explicit overrides, environment
@@ -368,6 +385,29 @@ func mergeFileConfig(dst *Config, fc fileConfig, source string) error {
 	if fc.MaxTokens != 0 {
 		dst.MaxTokens = fc.MaxTokens
 	}
+	if v := NormalizeEffort(string(fc.Effort)); v != "" {
+		dst.Effort = v
+	}
+	fileCaps := fc.Capabilities
+	if fc.ContextWindow != 0 {
+		if fc.ContextWindow < 0 {
+			return &ConfigError{
+				Field:   "context_window",
+				Message: fmt.Sprintf("invalid context_window %d in %s", fc.ContextWindow, source),
+			}
+		}
+		if fileCaps.ContextWindow == 0 {
+			fileCaps.ContextWindow = fc.ContextWindow
+		}
+	}
+	if err := fileCaps.Validate(); err != nil {
+		return err
+	}
+	dst.Capabilities = dst.Capabilities.Merge(fileCaps)
+	if err := fc.Compat.Validate(); err != nil {
+		return err
+	}
+	dst.Compat = dst.Compat.Merge(fc.Compat)
 	if v := strings.TrimSpace(fc.Timeout); v != "" {
 		d, err := parseDuration(v)
 		if err != nil {
@@ -507,6 +547,23 @@ func applyDoroEnv(cfg *Config, getenv func(string) string) error {
 		}
 		cfg.Timeout = d
 	}
+	if v := strings.TrimSpace(getenv("DORO_EFFORT")); v != "" {
+		eff, err := ParseReasoningEffort(v)
+		if err != nil {
+			return err
+		}
+		cfg.Effort = eff
+	}
+	if v := strings.TrimSpace(getenv("DORO_CONTEXT_WINDOW")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return &ConfigError{
+				Field:   "context_window",
+				Message: fmt.Sprintf("invalid DORO_CONTEXT_WINDOW %q", v),
+			}
+		}
+		cfg.Capabilities.ContextWindow = n
+	}
 	return nil
 }
 
@@ -529,6 +586,11 @@ func applyOverride(cfg *Config, ov Config) {
 	if ov.MaxTokens != 0 {
 		cfg.MaxTokens = ov.MaxTokens
 	}
+	if v := NormalizeEffort(string(ov.Effort)); v != "" {
+		cfg.Effort = v
+	}
+	cfg.Capabilities = cfg.Capabilities.Merge(ov.Capabilities)
+	cfg.Compat = cfg.Compat.Merge(ov.Compat)
 }
 
 func parseDuration(raw string) (time.Duration, error) {

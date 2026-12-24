@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/tui"
 )
 
@@ -39,15 +40,18 @@ var (
 
 // ParticipantStatus is the read-only status snapshot returned by Participant.Status().
 type ParticipantStatus struct {
-	Name            string   `json:"name"`
-	Kind            string   `json:"kind"` // "human" or "agent"
-	Available       bool     `json:"available"`
-	Model           string   `json:"model,omitempty"`
-	AllowedModels   []string `json:"allowed_models,omitempty"`
-	ContextMessages int      `json:"context_messages"`
-	LastSeenTurn    int64    `json:"last_seen_turn"`
-	Steps           int      `json:"steps"`
-	ToolCalls       int      `json:"tool_calls"`
+	Name            string              `json:"name"`
+	Kind            string              `json:"kind"` // "human" or "agent"
+	Available       bool                `json:"available"`
+	Model           string              `json:"model,omitempty"`
+	AllowedModels   []string            `json:"allowed_models,omitempty"`
+	Effort          llm.ReasoningEffort `json:"effort,omitempty"`
+	ContextWindow   int                 `json:"context_window,omitempty"`
+	Capabilities    *llm.Capabilities   `json:"capabilities,omitempty"`
+	ContextMessages int                 `json:"context_messages"`
+	LastSeenTurn    int64               `json:"last_seen_turn"`
+	Steps           int                 `json:"steps"`
+	ToolCalls       int                 `json:"tool_calls"`
 }
 
 // Participant is the unified contract implemented by both the human (`user`)

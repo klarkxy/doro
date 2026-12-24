@@ -372,6 +372,19 @@ func (w *Window) Session() *mode.Session {
 	return w.currentSession()
 }
 
+func (w *Window) currentVMGeneration() int {
+	w.mu.RLock()
+	vmGen := w.vmGeneration
+	ctrl := w.cfg.HostSessionControl
+	w.mu.RUnlock()
+	if ctrl != nil {
+		if view, err := ctrl.Status(); err == nil && view.VMGeneration > 0 {
+			return view.VMGeneration
+		}
+	}
+	return vmGen
+}
+
 func (w *Window) currentSession() *mode.Session {
 	if w.cfg.HostBridge != nil {
 		return w.cfg.HostBridge.CurrentSession()
@@ -714,6 +727,8 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 
 	out := agent.ExecResult{
 		SessionID:               res.SessionID,
+		Index:                   res.TurnSeq,
+		VMGeneration:            w.currentVMGeneration(),
 		Status:                  string(res.Status),
 		HasResult:               res.HasResult,
 		Value:                   res.Value,
@@ -817,6 +832,8 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 		} else {
 			out.SessionRebuilt = true
 			out.SessionClosed = false
+			out.Index = 0
+			out.VMGeneration = w.currentVMGeneration()
 		}
 	}
 

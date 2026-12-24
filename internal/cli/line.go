@@ -342,6 +342,12 @@ func (r *lineEventRenderer) Handle(ev agent.Event) error {
 			}
 		}
 
+	case agent.EventLoopGuard:
+		r.finishTextLine()
+		if lg := ev.LoopGuard; lg != nil && lg.Message != "" {
+			fmt.Fprintf(r.stderr, "[loop_guard] %s\n", lg.Message)
+		}
+
 	case agent.EventStreamRetry:
 		r.finishTextLine()
 		if sr := ev.StreamRetry; sr != nil {

@@ -1571,3 +1571,52 @@ func TestMargoRegressionFixes(t *testing.T) {
 		}
 	})
 }
+
+func TestWindowExecuteAgentTool_IndexAndVMGenerationAcrossReset(t *testing.T) {
+	win, err := New(Config{
+		ModeOptions: mode.Options{MaxResultBytes: 128},
+	})
+	if err != nil {
+		t.Fatalf("window.New: %v", err)
+	}
+	defer win.Close()
+
+	// Turn 1: live VM gen 1, positive Index.
+	r1, err := win.ExecuteAgentTool(context.Background(), agent.ExecRequest{
+		CallID:   "c1",
+		ToolName: agent.DefaultToolName,
+		Code:     "'x'.repeat(200)",
+	})
+	if err != nil {
+		t.Fatalf("turn 1 failed: %v", err)
+	}
+	if r1.Index <= 0 || r1.VMGeneration != 1 || !r1.Truncated || r1.SessionRebuilt {
+		t.Fatalf("turn 1 unexpected metadata: %+v", r1)
+	}
+
+	// Turn 2: session.reset() rebuilds VM -> SessionRebuilt=true, Index cleared to 0, VMGeneration=2.
+	r2, err := win.ExecuteAgentTool(context.Background(), agent.ExecRequest{
+		CallID:   "c2",
+		ToolName: agent.DefaultToolName,
+		Code:     "session.reset(); 'y'.repeat(200)",
+	})
+	if err != nil {
+		t.Fatalf("turn 2 failed: %v", err)
+	}
+	if !r2.SessionRebuilt || r2.Index != 0 || r2.VMGeneration != 2 {
+		t.Fatalf("turn 2 after reset unexpected metadata: %+v", r2)
+	}
+
+	// Turn 3: fresh VM gen 2 has a new positive Index and no SessionRebuilt.
+	r3, err := win.ExecuteAgentTool(context.Background(), agent.ExecRequest{
+		CallID:   "c3",
+		ToolName: agent.DefaultToolName,
+		Code:     "123",
+	})
+	if err != nil {
+		t.Fatalf("turn 3 failed: %v", err)
+	}
+	if r3.Index <= 0 || r3.VMGeneration != 2 || r3.SessionRebuilt {
+		t.Fatalf("turn 3 unexpected metadata: %+v", r3)
+	}
+}

@@ -113,6 +113,7 @@ func (r *hostSessionRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		}
 		out := agent.ExecResult{
 			SessionID:      subRes.SessionID,
+			VMGeneration:   subRes.VMGeneration,
 			Status:         string(host.StatusSessionArchived),
 			SessionRebuilt: true,
 			Notice:         notice,
@@ -132,6 +133,8 @@ func (r *hostSessionRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 	sessClosed := res.SessionClosed
 	out := agent.ExecResult{
 		SessionID:               subRes.SessionID,
+		Index:                   res.TurnSeq,
+		VMGeneration:            subRes.VMGeneration,
 		Status:                  string(res.Status),
 		HasResult:               res.HasResult,
 		Value:                   res.Value,

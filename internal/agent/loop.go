@@ -242,6 +242,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 		lastText    string
 		usageAcc    usageAccumulator
 		permCounter int
+		guard       = newLoopGuard()
 	)
 
 	send := func(ev Event) error {
@@ -555,7 +556,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 						Status:  StatusBudgetExhausted,
 						Message: fmt.Sprintf("max steps (%d) reached; tool execution disabled on final step", maxSteps),
 					},
-				}, nil)
+				}, nil, "")
 				working = append(working, llm.ToolResultMessage(tc.ID, tc.Name, payload, true))
 			}
 			const wrapUpNotice = "final wrap-up step disallowed further tool execution"
@@ -579,7 +580,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 							Status:  status,
 							Message: reason,
 						},
-					}, nil)
+					}, nil, "")
 					working = append(working, llm.ToolResultMessage(rem.ID, rem.Name, payload, true))
 				}
 			}
@@ -621,7 +622,18 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 				}); err != nil {
 					return TurnResult{}, err
 				}
-				working = append(working, llm.ToolResultMessage(tc.ID, tc.Name, marshalToolFeedback(resEv, nil), true))
+				var guardMsg string
+				if guardEv, triggered := guard.Observe(tc.Name, tc.ID, false, "", nil, resEv, nil); triggered {
+					guardMsg = guardEv.Message
+					if err := send(Event{
+						Type:      EventLoopGuard,
+						Step:      stepNum,
+						LoopGuard: guardEv,
+					}); err != nil {
+						return TurnResult{}, err
+					}
+				}
+				working = append(working, llm.ToolResultMessage(tc.ID, tc.Name, marshalToolFeedback(resEv, nil, guardMsg), true))
 				continue
 			}
 
@@ -657,7 +669,18 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 				}); err != nil {
 					return TurnResult{}, err
 				}
-				working = append(working, llm.ToolResultMessage(tc.ID, tc.Name, marshalToolFeedback(resEv, nil), true))
+				var guardMsg string
+				if guardEv, triggered := guard.Observe(tc.Name, tc.ID, false, "", nil, resEv, nil); triggered {
+					guardMsg = guardEv.Message
+					if err := send(Event{
+						Type:      EventLoopGuard,
+						Step:      stepNum,
+						LoopGuard: guardEv,
+					}); err != nil {
+						return TurnResult{}, err
+					}
+				}
+				working = append(working, llm.ToolResultMessage(tc.ID, tc.Name, marshalToolFeedback(resEv, nil, guardMsg), true))
 				continue
 			}
 
@@ -760,7 +783,20 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 					}); err != nil {
 						return TurnResult{}, err
 					}
-					working = append(working, llm.ToolResultMessage(tc.ID, tc.Name, marshalToolFeedback(resEv, nil), true))
+					var guardMsg string
+					if l.cfg.OnPermissionDeny != DenyStopTurn {
+						if guardEv, triggered := guard.Observe(tc.Name, tc.ID, false, "", nil, resEv, nil); triggered {
+							guardMsg = guardEv.Message
+							if err := send(Event{
+								Type:      EventLoopGuard,
+								Step:      stepNum,
+								LoopGuard: guardEv,
+							}); err != nil {
+								return TurnResult{}, err
+							}
+						}
+					}
+					working = append(working, llm.ToolResultMessage(tc.ID, tc.Name, marshalToolFeedback(resEv, nil, guardMsg), true))
 					if l.cfg.OnPermissionDeny == DenyStopTurn {
 						appendSkippedRemaining(idx+1, StatusPermissionDenied, "skipped after permission denial")
 						return finish(StopPermissionDenied, lastText, runnerClosed(), "", reason, decErr)
@@ -789,7 +825,18 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 				}); err != nil {
 					return TurnResult{}, err
 				}
-				working = append(working, llm.ToolResultMessage(tc.ID, tc.Name, marshalToolFeedback(resEv, nil), true))
+				var guardMsg string
+				if guardEv, triggered := guard.Observe(tc.Name, tc.ID, false, "", nil, resEv, nil); triggered {
+					guardMsg = guardEv.Message
+					if err := send(Event{
+						Type:      EventLoopGuard,
+						Step:      stepNum,
+						LoopGuard: guardEv,
+					}); err != nil {
+						return TurnResult{}, err
+					}
+				}
+				working = append(working, llm.ToolResultMessage(tc.ID, tc.Name, marshalToolFeedback(resEv, nil, guardMsg), true))
 				continue
 			}
 
@@ -841,6 +888,8 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 				resEv := ToolCallResultEvent{
 					CallID:         tc.ID,
 					ToolName:       tc.Name,
+					Index:          execRes.Index,
+					VMGeneration:   execRes.VMGeneration,
 					Status:         StatusUnconfirmedWrite,
 					IsError:        true,
 					Logs:           execRes.Logs,
@@ -859,7 +908,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 				}); err != nil {
 					return TurnResult{}, err
 				}
-				working = append(working, llm.ToolResultMessage(tc.ID, tc.Name, marshalToolFeedback(resEv, bgEv), true))
+				working = append(working, llm.ToolResultMessage(tc.ID, tc.Name, marshalToolFeedback(resEv, bgEv, ""), true))
 				appendSkippedRemaining(idx+1, StatusUnconfirmedWrite, "skipped: prior tool call requires external verification")
 				return finish(StopPendingVerification, lastText, resEv.SessionClosed, notice, errObj.Message, execErr)
 			}
@@ -900,6 +949,8 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 				resEv := ToolCallResultEvent{
 					CallID:         tc.ID,
 					ToolName:       tc.Name,
+					Index:          execRes.Index,
+					VMGeneration:   execRes.VMGeneration,
 					Status:         status,
 					IsError:        true,
 					Logs:           execRes.Logs,
@@ -918,7 +969,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 				}); err != nil {
 					return TurnResult{}, err
 				}
-				working = append(working, llm.ToolResultMessage(tc.ID, tc.Name, marshalToolFeedback(resEv, bgEv), true))
+				working = append(working, llm.ToolResultMessage(tc.ID, tc.Name, marshalToolFeedback(resEv, bgEv, ""), true))
 				appendSkippedRemaining(idx+1, status, "skipped after execution cancellation")
 
 				if ctx.Err() == nil && turnCtx.Err() != nil {
@@ -959,6 +1010,8 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 			resEv := ToolCallResultEvent{
 				CallID:         tc.ID,
 				ToolName:       tc.Name,
+				Index:          execRes.Index,
+				VMGeneration:   execRes.VMGeneration,
 				Status:         status,
 				IsError:        isError,
 				HasResult:      execRes.HasResult,
@@ -976,6 +1029,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 				SessionRebuilt: execRes.SessionRebuilt,
 				Notice:         execRes.Notice,
 			}
+			resEv.Notice = appendNotice(resEv.Notice, buildResultTruncationHint(resEv))
 			if err := send(Event{
 				Type:       EventToolCallResult,
 				Step:       stepNum,
@@ -983,7 +1037,18 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 			}); err != nil {
 				return TurnResult{}, err
 			}
-			working = append(working, llm.ToolResultMessage(tc.ID, tc.Name, marshalToolFeedback(resEv, bgEv), isError))
+			var guardMsg string
+			if guardEv, triggered := guard.Observe(tc.Name, tc.ID, true, parsedArgs.Code, parsedArgs.Inputs, resEv, bgEv); triggered {
+				guardMsg = guardEv.Message
+				if err := send(Event{
+					Type:      EventLoopGuard,
+					Step:      stepNum,
+					LoopGuard: guardEv,
+				}); err != nil {
+					return TurnResult{}, err
+				}
+			}
+			working = append(working, llm.ToolResultMessage(tc.ID, tc.Name, marshalToolFeedback(resEv, bgEv, guardMsg), isError))
 		}
 	}
 }
@@ -1027,6 +1092,8 @@ func parseRunCodeArguments(raw json.RawMessage) (runCodeArgs, error) {
 }
 
 type toolFeedbackPayload struct {
+	Index                   int64           `json:"index,omitempty"`
+	VMGeneration            int             `json:"vm_generation,omitempty"`
 	Status                  string          `json:"status"`
 	HasResult               bool            `json:"has_result"`
 	Result                  any             `json:"result,omitempty"`
@@ -1048,8 +1115,10 @@ type toolFeedbackPayload struct {
 	Unconfirmed             bool            `json:"unconfirmed,omitempty"`
 }
 
-func marshalToolFeedback(ev ToolCallResultEvent, bg *BackgroundLogsEvent) string {
+func marshalToolFeedback(ev ToolCallResultEvent, bg *BackgroundLogsEvent, extraNotice string) string {
 	p := toolFeedbackPayload{
+		Index:          ev.Index,
+		VMGeneration:   ev.VMGeneration,
 		Status:         ev.Status,
 		HasResult:      ev.HasResult,
 		Result:         ev.Result,
@@ -1064,7 +1133,7 @@ func marshalToolFeedback(ev ToolCallResultEvent, bg *BackgroundLogsEvent) string
 		StatePartial:   ev.StatePartial,
 		SessionClosed:  ev.SessionClosed,
 		SessionRebuilt: ev.SessionRebuilt,
-		Notice:         ev.Notice,
+		Notice:         appendNotice(ev.Notice, extraNotice),
 		Unconfirmed:    ev.Unconfirmed,
 	}
 	if bg != nil {

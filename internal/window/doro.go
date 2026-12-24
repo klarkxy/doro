@@ -709,6 +709,7 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		r.mu.Unlock()
 		return agent.ExecResult{
 			SessionID:               res.SessionID,
+			VMGeneration:            r.win.currentVMGeneration(),
 			Status:                  string(mode.StatusClosed),
 			Logs:                    res.Logs,
 			LogsTruncated:           res.LogsTruncated,
@@ -785,6 +786,8 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 
 	out := agent.ExecResult{
 		SessionID:               res.SessionID,
+		Index:                   res.TurnSeq,
+		VMGeneration:            r.win.currentVMGeneration(),
 		Status:                  string(res.Status),
 		HasResult:               res.HasResult,
 		Value:                   res.Value,

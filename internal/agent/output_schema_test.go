@@ -361,4 +361,43 @@ func TestLoopOutputSchema_RepairDisallowsToolCallsAndRespectsBudgets(t *testing.
 			t.Fatalf("expected OutcomeOutputInvalid, got %q", res.Outcome)
 		}
 	})
+
+	t.Run("insufficient context window skips repair before emitting will_repair=true", func(t *testing.T) {
+		client := llm.NewMockClient(
+			func(_ context.Context, _ llm.Request, _ func(llm.Event) error) (llm.Response, error) {
+				return llm.Response{
+					Model:      "gpt-5",
+					Content:    strings.Repeat("not json ", 60),
+					Usage:      llm.Usage{InputTokens: llm.Int64Ptr(850), OutputTokens: llm.Int64Ptr(50)},
+					StopReason: llm.StopReasonEndTurn,
+				}, nil
+			},
+		)
+		loop, err := NewLoop(Config{
+			Client:       client,
+			Protocol:     llm.ProtocolOpenAIResponses,
+			Model:        "gpt-5",
+			MaxTokens:    100,
+			Capabilities: llm.Capabilities{ContextWindow: 1000},
+			Compactor:    NewThinkingPruner(ThinkingPrunerConfig{}),
+			OutputSchema: schema,
+			Budget:       Budget{MaxSteps: 5},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var valEvs []OutputValidationFailedEvent
+		res, err := loop.RunTurn(context.Background(), TurnInput{UserMessage: "hi"}, func(ev Event) error {
+			if ev.Type == EventOutputValidationFailed && ev.OutputValidationFailed != nil {
+				valEvs = append(valEvs, *ev.OutputValidationFailed)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Outcome != OutcomeOutputInvalid || res.Steps != 1 || len(valEvs) != 1 || valEvs[0].WillRepair || valEvs[0].SkipReason != "context_budget_exhausted" {
+			t.Fatalf("expected context_budget_exhausted skip with OutcomeOutputInvalid, got res=%+v valEvs=%+v", res, valEvs)
+		}
+	})
 }

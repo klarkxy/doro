@@ -902,6 +902,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 			if repairAttempted {
 				attemptNum = 2
 			}
+			candidateRepairPrompt := buildOutputRepairPrompt(l.cfg.OutputSchema, valErr)
 			canRepair, skipReason := checkOutputRepairEligibility(
 				ctx,
 				turnCtx,
@@ -913,6 +914,37 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 				turnDeadline,
 				l.nowTime(),
 			)
+			// Pre-check context window headroom before committing will_repair=true so
+			// insufficient context window skips repair cleanly with outcome="output_invalid"
+			// rather than emitting will_repair=true followed by context_limit.
+			if canRepair {
+				if tp, ok := l.cfg.Compactor.(*ThinkingPruner); ok && tp != nil {
+					estProto := clientProto
+					if !llm.IsConcreteProtocol(estProto) {
+						estProto = tp.cfg.Protocol
+					}
+					nextEst := estimateContextOccupancy(
+						&baseline,
+						working,
+						systemPrompt+"\n\n"+candidateRepairPrompt,
+						nil,
+						estProto,
+						effectiveCtxWindow,
+						tp.cfg.ReservedOutputTokens,
+						l.cfg.MaxTokens,
+						caps.MaxOutputTokens,
+					)
+					baseMsgCount := 0
+					if baseline.valid {
+						baseMsgCount = baseline.msgCount
+					}
+					dryPrune := tp.evaluateAndPrune(cloneMessages(working), nextEst, resolvePrunePolicy(tp), baseMsgCount)
+					if dryPrune.ExceedsWindow {
+						canRepair = false
+						skipReason = "context_budget_exhausted"
+					}
+				}
+			}
 			if sendErr := send(Event{
 				Type: EventOutputValidationFailed,
 				Step: stepNum,
@@ -928,7 +960,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 			if canRepair {
 				repairAttempted = true
 				pendingRepair = true
-				repairPrompt = buildOutputRepairPrompt(l.cfg.OutputSchema, valErr)
+				repairPrompt = candidateRepairPrompt
 				return false, TurnResult{}, nil
 			}
 			cause := fmt.Errorf("%w: %v", ErrOutputValidationFailed, valErr)

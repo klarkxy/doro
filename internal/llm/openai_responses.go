@@ -441,7 +441,7 @@ func (c *openAIResponsesClient) buildResponsesTextConfig(req Request, caps Capab
 			Err:      err,
 		}
 	}
-	if !caps.StructuredOutput.IsSupported() {
+	if !caps.StructuredOutput.IsSupported() || !req.OutputSchema.IsNativeObjectSchema() {
 		return nil, nil
 	}
 	strict := req.OutputSchema.IsStrictNativeCompatible()

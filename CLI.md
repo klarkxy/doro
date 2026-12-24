@@ -58,7 +58,7 @@
 
 ## 事件流与 Headless CLI 契约
 
-行模式、`--json`、TUI 和 ACP 消费同一份 ACP 形状的事件流：发起者身份（人 / Agent）、模型文本与推理增量、代码提交、执行结果、`background_logs`、`user.ask()` 与权限请求/答复、`context_pruned`、`limit_reminder`、`loop_guard`、`stream_retry`、用量和本轮结束（`turn_end`）。循环、能力边界和审批逻辑不放进任何界面层，因此各入口的结果、权限和副作用保持一致。
+行模式、`--json`、TUI 和 ACP 消费同一份 ACP 形状的事件流：发起者身份（人 / Agent）、模型文本与推理增量、代码提交、执行结果、`background_logs`、`user.ask()` 与权限请求/答复、`context_pruned`、`limit_reminder`、`loop_guard`、`stream_retry`、`output_validation_failed`、用量和本轮结束（`turn_end`）。循环、能力边界和审批逻辑不放进任何界面层，因此各入口的结果、权限和副作用保持一致。
 
 面向脚本、CI、调度器与 benchmark harness 的 Headless CLI 参数（覆盖 `-p` / TUI Agent / `doro acp`，不触碰无模型的 `doro mcp`）：
 

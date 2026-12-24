@@ -516,7 +516,7 @@ func (c *anthropicClient) buildPayload(req Request) (anthropicRequest, error) {
 				Err:      err,
 			}
 		}
-		if caps.StructuredOutput.IsSupported() {
+		if caps.StructuredOutput.IsSupported() && req.OutputSchema.IsStrictNativeCompatible() {
 			if outputCfg == nil {
 				outputCfg = &anthropicOutputConfig{}
 			}

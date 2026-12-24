@@ -59,9 +59,10 @@ const (
 
 // OutcomeCategory is the normalized machine-readable result or error category
 // exposed on TurnEndEvent / TurnResult and headless CLI --json streams.
-// Agent loop runs map StopReason + cause into agent-level categories; CLI-only
-// categories (config_error, output_invalid, output_write_error) are assigned
-// strictly at the CLI boundary without polluting agent.StopReason.
+// Agent loop runs map StopReason + cause (including ErrContextLimitExceeded and
+// ErrOutputValidationFailed) into agent-level categories; CLI-only categories
+// (config_error, output_write_error) are assigned at the CLI boundary without
+// polluting agent.StopReason.
 type OutcomeCategory string
 
 const (

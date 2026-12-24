@@ -291,12 +291,20 @@ func MergeCapabilities(layers ...Capabilities) Capabilities {
 // CapabilityUnknown / 0 so user config or CLI flags can declare them explicitly.
 func DefaultCapabilities(proto Protocol, model string) Capabilities {
 	p := NormalizeProtocol(proto)
-	m := strings.ToLower(strings.TrimSpace(model))
+	raw := strings.ToLower(strings.TrimSpace(model))
+	m := raw
+	if idx := strings.LastIndex(m, "/"); idx >= 0 {
+		m = m[idx+1:]
+	}
 
 	var caps Capabilities
 	switch p {
 	case ProtocolAnthropic:
 		caps.PromptCaching = CapabilitySupported
+		// Handle Bedrock/namespaced prefixes such as "us.anthropic.claude-sonnet-4-...".
+		if idx := strings.Index(m, "claude-"); idx > 0 {
+			m = m[idx:]
+		}
 		switch {
 		case strings.HasPrefix(m, "claude-sonnet-4"),
 			strings.HasPrefix(m, "claude-opus-4"),
@@ -314,6 +322,18 @@ func DefaultCapabilities(proto Protocol, model string) Capabilities {
 			caps.Reasoning = CapabilityUnsupported
 			caps.StructuredOutput = CapabilityUnsupported
 			caps.ContextWindow = 200000
+		default:
+			if major, minor, ok := parseClaudeModelVersion(raw); ok {
+				if major < 3 || (major == 3 && minor <= 5) {
+					caps.Reasoning = CapabilityUnsupported
+					caps.StructuredOutput = CapabilityUnsupported
+				} else if major >= 4 {
+					caps.Reasoning = CapabilitySupported
+					caps.StructuredOutput = CapabilitySupported
+				} else if major == 3 && minor >= 7 {
+					caps.Reasoning = CapabilitySupported
+				}
+			}
 		}
 	case ProtocolOpenAI:
 		switch {

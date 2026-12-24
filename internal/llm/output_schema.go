@@ -6,11 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -35,7 +38,9 @@ type OutputSchema struct {
 	Raw         json.RawMessage `json:"schema"`
 
 	wireName         string
+	nativeObject     bool
 	strictCompatible bool
+	mu               *sync.Mutex
 	resolved         *jsonschema.Resolved
 }
 
@@ -158,6 +163,9 @@ func CompileOutputSchema(name string, raw []byte) (*OutputSchema, error) {
 			Cause:   err,
 		}
 	}
+	if err := validateNoDirectRefCycle(&schema, rootObj); err != nil {
+		return nil, err
+	}
 
 	var compact bytes.Buffer
 	if err := json.Compact(&compact, trimmed); err != nil {
@@ -181,7 +189,9 @@ func CompileOutputSchema(name string, raw []byte) (*OutputSchema, error) {
 		Description:      strings.TrimSpace(schema.Description),
 		Raw:              cloneRawMessage(compact.Bytes()),
 		wireName:         sanitizeOutputSchemaWireName(displayName),
+		nativeObject:     schema.Type == "object" && len(schema.Types) == 0,
 		strictCompatible: isStrictNativeSchema(&schema),
+		mu:               &sync.Mutex{},
 		resolved:         resolved,
 	}, nil
 }
@@ -196,7 +206,9 @@ func (s *OutputSchema) Clone() *OutputSchema {
 		Description:      s.Description,
 		Raw:              cloneRawMessage(s.Raw),
 		wireName:         s.wireName,
+		nativeObject:     s.nativeObject,
 		strictCompatible: s.strictCompatible,
+		mu:               s.mu,
 		resolved:         s.resolved,
 	}
 }
@@ -220,8 +232,18 @@ func (s *OutputSchema) SchemaBytes() json.RawMessage {
 	return cloneRawMessage(s.Raw)
 }
 
+// IsNativeObjectSchema reports whether the root schema has type "object",
+// which is required by OpenAI Chat/Responses native json_schema constraints.
+func (s *OutputSchema) IsNativeObjectSchema() bool {
+	if s == nil {
+		return false
+	}
+	return s.nativeObject
+}
+
 // IsStrictNativeCompatible reports whether the compiled schema satisfies the
-// strict structured-output subset accepted by OpenAI strict:true mode.
+// strict structured-output subset accepted by OpenAI strict:true mode and
+// Anthropic output_config.format.
 func (s *OutputSchema) IsStrictNativeCompatible() bool {
 	if s == nil {
 		return false
@@ -247,6 +269,12 @@ func (s *OutputSchema) ValidateCompiled() error {
 // JSON value (no surrounding prose, markdown fences, or trailing tokens) that
 // conforms strictly to the compiled JSON Schema.
 func (s *OutputSchema) ValidateJSON(text string) error {
+	if s == nil {
+		return &ConfigError{
+			Field:   "output_schema",
+			Message: "output schema is nil",
+		}
+	}
 	if err := s.ValidateCompiled(); err != nil {
 		return err
 	}
@@ -259,6 +287,7 @@ func (s *OutputSchema) ValidateJSON(text string) error {
 	}
 
 	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber()
 	var value any
 	if err := dec.Decode(&value); err != nil {
 		return fmt.Errorf("output is not valid JSON: %w", err)
@@ -267,10 +296,63 @@ func (s *OutputSchema) ValidateJSON(text string) error {
 	if err := dec.Decode(&trailing); err != io.EOF {
 		return errors.New("output must be a single JSON value with no surrounding prose or trailing content")
 	}
-	if err := s.resolved.Validate(value); err != nil {
+	normVal, err := normalizeJSONNumbers(value)
+	if err != nil {
+		return err
+	}
+	if s.mu != nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+	}
+	if err := s.resolved.Validate(normVal); err != nil {
 		return fmt.Errorf("output failed JSON Schema validation: %w", err)
 	}
 	return nil
+}
+
+// normalizeJSONNumbers converts json.Number tokens into exact int64/uint64 or
+// finite float64 values so google/jsonschema-go classifies types accurately
+// (json.Number has underlying Kind String) while preserving exact 64-bit
+// integer precision beyond float64's 2^53 safe integer limit.
+func normalizeJSONNumbers(v any) (any, error) {
+	switch x := v.(type) {
+	case json.Number:
+		raw := string(x)
+		if !strings.ContainsAny(raw, ".eE") {
+			if i, err := strconv.ParseInt(raw, 10, 64); err == nil {
+				return i, nil
+			}
+			if u, err := strconv.ParseUint(raw, 10, 64); err == nil {
+				return u, nil
+			}
+			return nil, fmt.Errorf("output integer %s exceeds 64-bit exact integer range", raw)
+		}
+		f, err := strconv.ParseFloat(raw, 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil, fmt.Errorf("output number %s is out of finite float64 range", raw)
+		}
+		return f, nil
+	case map[string]any:
+		for k, elem := range x {
+			nv, err := normalizeJSONNumbers(elem)
+			if err != nil {
+				return nil, err
+			}
+			x[k] = nv
+		}
+		return x, nil
+	case []any:
+		for i, elem := range x {
+			nv, err := normalizeJSONNumbers(elem)
+			if err != nil {
+				return nil, err
+			}
+			x[i] = nv
+		}
+		return x, nil
+	default:
+		return v, nil
+	}
 }
 
 // OutputSchemaPromptInstruction formats a concise fallback instruction for
@@ -549,4 +631,97 @@ func isFalseSchema(s *jsonschema.Schema) bool {
 	// and marshals back to `false`.
 	raw, err := json.Marshal(s)
 	return err == nil && bytes.Equal(bytes.TrimSpace(raw), []byte("false"))
+}
+
+// validateNoDirectRefCycle rejects non-productive local $ref cycles (such as
+// {"$ref":"#"} or mutually-referencing $defs that never descend into object
+// properties or array items) so validation can never recurse infinitely.
+func validateNoDirectRefCycle(_ *jsonschema.Schema, root map[string]any) error {
+	var checkNode func(node map[string]any, ptr string) error
+	checkNode = func(node map[string]any, ptr string) error {
+		if node == nil {
+			return nil
+		}
+		if _, hasRef := node["$ref"].(string); hasRef {
+			seen := map[string]bool{ptr: true}
+			cur := node
+			for {
+				ref, ok := cur["$ref"].(string)
+				if !ok || !strings.HasPrefix(ref, "#") {
+					break
+				}
+				if seen[ref] {
+					return &ConfigError{
+						Field:   "output_schema",
+						Message: fmt.Sprintf("circular non-productive $ref cycle detected at %s -> %s", ptr, ref),
+					}
+				}
+				seen[ref] = true
+				target := resolveLocalJSONPointer(root, ref)
+				if target == nil {
+					break
+				}
+				cur = target
+			}
+		}
+		for _, mapKey := range []string{"$defs", "definitions", "properties", "patternProperties", "dependentSchemas"} {
+			if subMap, ok := node[mapKey].(map[string]any); ok {
+				for k, v := range subMap {
+					if child, ok := v.(map[string]any); ok {
+						if err := checkNode(child, ptr+"/"+escapeJSONPointer(mapKey)+"/"+escapeJSONPointer(k)); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
+		for _, sliceKey := range []string{"allOf", "anyOf", "oneOf", "prefixItems"} {
+			if arr, ok := node[sliceKey].([]any); ok {
+				for i, v := range arr {
+					if child, ok := v.(map[string]any); ok {
+						if err := checkNode(child, fmt.Sprintf("%s/%s/%d", ptr, sliceKey, i)); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
+		for _, singleKey := range []string{"items", "additionalProperties", "additionalItems", "contains", "not", "if", "then", "else", "propertyNames", "unevaluatedProperties", "unevaluatedItems"} {
+			if child, ok := node[singleKey].(map[string]any); ok {
+				if err := checkNode(child, ptr+"/"+singleKey); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return checkNode(root, "#")
+}
+
+func resolveLocalJSONPointer(root map[string]any, ref string) map[string]any {
+	if ref == "#" || ref == "#/" {
+		return root
+	}
+	if !strings.HasPrefix(ref, "#/") {
+		return nil
+	}
+	parts := strings.Split(ref[2:], "/")
+	var cur any = root
+	for _, p := range parts {
+		unescaped := strings.ReplaceAll(strings.ReplaceAll(p, "~1", "/"), "~0", "~")
+		m, ok := cur.(map[string]any)
+		if !ok {
+			return nil
+		}
+		cur, ok = m[unescaped]
+		if !ok {
+			return nil
+		}
+	}
+	out, _ := cur.(map[string]any)
+	return out
+}
+
+func escapeJSONPointer(s string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(s, "~", "~0"), "/", "~1")
 }

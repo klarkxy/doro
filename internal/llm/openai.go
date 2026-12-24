@@ -451,7 +451,7 @@ func (c *openAIClient) buildPayload(req Request) (openAIRequest, CompatConfig, e
 				Err:      err,
 			}
 		}
-		if caps.StructuredOutput.IsSupported() {
+		if caps.StructuredOutput.IsSupported() && req.OutputSchema.IsNativeObjectSchema() {
 			strict := req.OutputSchema.IsStrictNativeCompatible()
 			out.ResponseFormat = &openAIResponseFormat{
 				Type: "json_schema",

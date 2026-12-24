@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -369,6 +370,156 @@ func TestProtocolNativeOutputSchemaEncodingAndToolPreservation(t *testing.T) {
 		}
 		if req2.System == nil || !strings.Contains(req2.System.Text, "[Output Schema Requirement]") || len(req2.Tools) != 1 {
 			t.Fatalf("req2 expected prompt fallback in system + tools intact, got sys=%+v", req2.System)
+		}
+	})
+}
+
+func TestOutputSchemaReviewRegressions(t *testing.T) {
+	t.Run("nil OutputSchema ValidateJSON returns ConfigError without panicking", func(t *testing.T) {
+		var nilSchema *OutputSchema
+		err := nilSchema.ValidateJSON(`{}`)
+		if err == nil {
+			t.Fatalf("expected error on nil OutputSchema.ValidateJSON")
+		}
+		var cfgErr *ConfigError
+		if !errors.As(err, &cfgErr) {
+			t.Fatalf("expected *ConfigError, got %T: %v", err, err)
+		}
+	})
+
+	t.Run("large integers beyond 2^53 validated with exact precision via json.Number", func(t *testing.T) {
+		s, err := CompileOutputSchema("bigint", []byte(`{
+			"type": "object",
+			"properties": {"id": {"type": "integer", "maximum": 9007199254740992}},
+			"required": ["id"],
+			"additionalProperties": false
+		}`))
+		if err != nil {
+			t.Fatalf("CompileOutputSchema: %v", err)
+		}
+		if err := s.ValidateJSON(`{"id":9007199254740992}`); err != nil {
+			t.Fatalf("expected 9007199254740992 to pass: %v", err)
+		}
+		if err := s.ValidateJSON(`{"id":9007199254740993}`); err == nil {
+			t.Fatalf("expected 9007199254740993 (> maximum 9007199254740992) to fail without float64 rounding")
+		}
+	})
+
+	t.Run("direct circular $ref rejected while productive recursive schema works", func(t *testing.T) {
+		if _, err := CompileOutputSchema("self", []byte(`{"$ref":"#"}`)); err == nil {
+			t.Fatalf("expected error for direct self-referential cycle")
+		}
+		if _, err := CompileOutputSchema("mutual", []byte(`{"$defs":{"a":{"$ref":"#/$defs/b"},"b":{"$ref":"#/$defs/a"}},"$ref":"#/$defs/a"}`)); err == nil {
+			t.Fatalf("expected error for mutual non-productive $ref cycle")
+		}
+		tree, err := CompileOutputSchema("tree", []byte(`{
+			"type": "object",
+			"properties": {
+				"name": {"type": "string"},
+				"child": {"$ref": "#"}
+			},
+			"required": ["name"]
+		}`))
+		if err != nil {
+			t.Fatalf("productive recursive tree schema should compile: %v", err)
+		}
+		if err := tree.ValidateJSON(`{"name":"root","child":{"name":"leaf"}}`); err != nil {
+			t.Fatalf("valid tree instance failed: %v", err)
+		}
+	})
+
+	t.Run("concurrent ValidateJSON across cloned schemas is race-free", func(t *testing.T) {
+		s, err := CompileOutputSchema("conc", []byte(`{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"],"additionalProperties":false}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		for i := 0; i < 8; i++ {
+			cp := s.Clone()
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for j := 0; j < 20; j++ {
+					if err := cp.ValidateJSON(`{"n":1}`); err != nil {
+						t.Errorf("concurrent valid failed: %v", err)
+					}
+					if err := cp.ValidateJSON(`{"n":"bad"}`); err == nil {
+						t.Errorf("concurrent invalid passed")
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	})
+
+	t.Run("provider-prefixed models match DefaultCapabilities consistently", func(t *testing.T) {
+		if c := DefaultCapabilities(ProtocolOpenAI, "openai/gpt-5"); !c.StructuredOutput.IsSupported() || !c.Reasoning.IsSupported() {
+			t.Fatalf("DefaultCapabilities(openai, openai/gpt-5) = %+v", c)
+		}
+		if c := DefaultCapabilities(ProtocolOpenAIResponses, "openai/gpt-5"); !c.StructuredOutput.IsSupported() || !c.Reasoning.IsSupported() {
+			t.Fatalf("DefaultCapabilities(openai-responses, openai/gpt-5) = %+v", c)
+		}
+		if c := DefaultCapabilities(ProtocolAnthropic, "anthropic/claude-sonnet-4-6"); !c.StructuredOutput.IsSupported() || !c.Reasoning.IsSupported() {
+			t.Fatalf("DefaultCapabilities(anthropic, anthropic/claude-sonnet-4-6) = %+v", c)
+		}
+		if c := DefaultCapabilities(ProtocolAnthropic, "us.anthropic.claude-sonnet-4-5-20250929-v1:0"); !c.StructuredOutput.IsSupported() {
+			t.Fatalf("DefaultCapabilities(anthropic, bedrock claude-sonnet-4-5) = %+v", c)
+		}
+	})
+
+	t.Run("non-strict schema uses prompt fallback on Anthropic and non-object root uses prompt fallback on OpenAI", func(t *testing.T) {
+		nonStrictObj, err := CompileOutputSchema("ns", []byte(`{"type":"object","properties":{"x":{"type":"integer","minimum":1}},"required":["x"]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		arraySchema, err := CompileOutputSchema("arr", []byte(`{"type":"array","items":{"type":"string"}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Anthropic: non-strict schema avoids 400 by falling back to prompt instruction.
+		anthHandler := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Event: "message_start", Data: `{"type":"message_start","message":{"id":"m1","model":"claude-sonnet-4-6","usage":{"input_tokens":10,"output_tokens":1}}}`},
+				{Event: "message_delta", Data: `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}`},
+				{Event: "message_stop", Data: `{"type":"message_stop"}`},
+			},
+		})
+		anthClient, _ := newAnthropicTestClient(t, anthHandler, "sk-ant-fb")
+		if _, err := anthClient.Stream(context.Background(), Request{
+			Model:        "claude-sonnet-4-6",
+			Messages:     []Message{TextMessage(RoleUser, "hi")},
+			OutputSchema: nonStrictObj,
+		}, nil); err != nil {
+			t.Fatalf("anthropic stream: %v", err)
+		}
+		var sentAnth anthropicRequest
+		_ = json.Unmarshal(anthHandler.Recorded()[0].Body, &sentAnth)
+		if sentAnth.OutputConfig != nil && sentAnth.OutputConfig.Format != nil {
+			t.Fatalf("Anthropic should use prompt fallback for non-strict schema, got %+v", sentAnth.OutputConfig)
+		}
+		if sentAnth.System == nil || !strings.Contains(sentAnth.System.Text, "[Output Schema Requirement]") {
+			t.Fatalf("Anthropic missing prompt fallback: %+v", sentAnth.System)
+		}
+
+		// OpenAI Responses: top-level array schema falls back to prompt instruction.
+		respHandler := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Event: "response.completed", Data: `{"type":"response.completed","response":{"id":"r1","model":"gpt-5","status":"completed"}}`},
+			},
+		})
+		respClient, _ := newOpenAIResponsesTestClient(t, respHandler, "gpt-5", "sk-resp-fb")
+		if _, err := respClient.Stream(context.Background(), Request{
+			Model:        "gpt-5",
+			Messages:     []Message{TextMessage(RoleUser, "hi")},
+			OutputSchema: arraySchema,
+		}, nil); err != nil {
+			t.Fatalf("responses stream: %v", err)
+		}
+		var sentResp openAIResponsesRequest
+		_ = json.Unmarshal(respHandler.Recorded()[0].Body, &sentResp)
+		if sentResp.Text != nil || !strings.Contains(sentResp.Instructions, "[Output Schema Requirement]") {
+			t.Fatalf("Responses should use prompt fallback for array root schema, got text=%+v instr=%q", sentResp.Text, sentResp.Instructions)
 		}
 	})
 }

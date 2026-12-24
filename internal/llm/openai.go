@@ -458,6 +458,7 @@ func isSyntheticLoopReminder(m Message) bool {
 	}
 	text := strings.TrimSpace(m.Blocks[0].Text)
 	return strings.HasPrefix(text, "[System budget notice]") ||
+		strings.HasPrefix(text, "[System context limit notice]") ||
 		strings.HasPrefix(text, "[System context notice]")
 }
 

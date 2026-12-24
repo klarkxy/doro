@@ -709,9 +709,14 @@ func TestOpenAIDeepSeekMultiTurnToolCallReasoningReplay(t *testing.T) {
 
 	history = append(history, r2.Message(), ToolResultMessage("call_2", "run_code", "4", false))
 
-	// Step 3 (final answer for turn 1) WITH a synthetic trailing RoleUser budget reminder
-	// appended after ToolResult (mirroring agent.Loop near MaxSteps): active-turn reasoning MUST STILL replay!
-	step3Msgs := append(CloneMessages(history), TextMessage(RoleUser, "[System budget notice] 1 step remaining; wrap up."))
+	// Step 3 (final answer for turn 1) WITH synthetic trailing RoleUser reminders
+	// appended after ToolResult (mirroring agent.Loop budget + context_limit notices):
+	// active-turn reasoning MUST STILL replay!
+	step3Msgs := append(
+		CloneMessages(history),
+		TextMessage(RoleUser, "[System context limit notice] Context occupancy is at 92%; converge soon."),
+		TextMessage(RoleUser, "[System budget notice] 1 step remaining; wrap up."),
+	)
 	r3, err := client.Stream(ctx, Request{Messages: step3Msgs}, nil)
 	if err != nil {
 		t.Fatalf("step 3 failed: %v", err)

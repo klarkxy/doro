@@ -3,7 +3,6 @@ package preset
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/klarkxy/doro/mode"
@@ -64,6 +63,11 @@ func (ReadOnlyPreset) OwnedModules() []string {
 	return []string{"fs", ReadOnlyPresetName}
 }
 
+// ConflictingPresets declares that readonly cannot be combined with coding.
+func (ReadOnlyPreset) ConflictingPresets() []string {
+	return []string{CodingPresetName}
+}
+
 // GlobalsBootstrapJS returns the JS snippet installing read-only convenience globals.
 func (ReadOnlyPreset) GlobalsBootstrapJS() string {
 	return ReadOnlyGlobalsBootstrapJS
@@ -73,7 +77,7 @@ func (ReadOnlyPreset) GlobalsBootstrapJS() string {
 // with ReadOnlyPreset's registration logic.
 func (ReadOnlyPreset) PromptSection(ctx PromptContext) string {
 	wsScope := formatWorkspaceScope(ctx)
-	accessHint := `via require("fs") / require("readonly")`
+	accessHint := `bind first via const fs = require("fs"), { cd, pwd, glob } = require("readonly")`
 	if ctx.GlobalsBootstrapped {
 		accessHint = `globals fs, readonly, cd, pwd, glob and require("fs") / require("readonly")`
 	}
@@ -89,16 +93,16 @@ func (ReadOnlyPreset) PromptSection(ctx PromptContext) string {
 	sb.WriteString(fmt.Sprintf("Preset %q (%s; %s; %s):\n", ReadOnlyPresetName, boundary, accessHint, wsScope))
 	sb.WriteString("- require(\"fs\") (read-only; all methods return Promises, use await):\n")
 	writeReadOnlyFSGuidance(&sb)
-	sb.WriteString("- require(\"readonly\") -> { fs, cd, pwd, glob, workdir }; use cd(dir)/pwd() for per-window cwd (synced across fs.* and glob) and Promise.all([...]) for parallel reads/searches.")
+	if ctx.GlobalsBootstrapped {
+		sb.WriteString("- require(\"readonly\") -> { fs, cd, pwd, glob, workdir }; use cd(dir)/pwd() for per-window cwd (synced across fs.* and glob) and Promise.all([...]) for parallel reads/searches.")
+	} else {
+		sb.WriteString("- require(\"readonly\") -> { fs, cd, pwd, glob, workdir }; load with const { cd, pwd, glob } = require(\"readonly\") for per-window cwd (synced across fs.* and glob) and use Promise.all([...]) for parallel reads/searches.")
+	}
 	return sb.String()
 }
 
 // Apply positively registers ONLY read-only filesystem and workspace helper modules.
 func (ReadOnlyPreset) Apply(_ context.Context, opts ApplyOptions, reg *mode.StaticRegistry) error {
-	if slices.Contains(reg.ListNative(), "fs") {
-		return fmt.Errorf("%w: preset %q cannot be combined with another preset that already registers \"fs\" (e.g. coding)", ErrPresetConflict, ReadOnlyPresetName)
-	}
-
 	ws, err := newWorkspace(opts)
 	if err != nil {
 		return err
@@ -141,6 +145,12 @@ func (w *workspace) readOnlyFSModule() map[string]any {
 }
 
 func formatWorkspaceScope(ctx PromptContext) string {
+	if ctx.DynamicWorkDir {
+		if ctx.ConfineWorkDir {
+			return "confined to each session's working directory"
+		}
+		return "anchored to each session's working directory; cross-directory access allowed subject to sensitive-path guardrails"
+	}
 	wd := strings.TrimSpace(ctx.WorkDir)
 	if wd == "" {
 		wd = "."

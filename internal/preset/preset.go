@@ -41,6 +41,7 @@ type PromptContext struct {
 	WorkDir             string
 	WorkDirs            []string
 	ConfineWorkDir      bool
+	DynamicWorkDir      bool // true when each session may choose its own CWD (e.g. unpinned ACP)
 	GlobalsBootstrapped bool
 	HasOtherCaps        bool
 }
@@ -56,6 +57,12 @@ type PromptProvider interface {
 // bootstrap code that installs convenience window globals for its modules.
 type GlobalsProvider interface {
 	GlobalsBootstrapJS() string
+}
+
+// ConflictProvider is optionally implemented by a Preset to declare mutually
+// exclusive preset names enforced symmetrically during Registry.Resolve.
+type ConflictProvider interface {
+	ConflictingPresets() []string
 }
 
 // Info describes a registered preset's static metadata.
@@ -339,6 +346,18 @@ func (r *Registry) Resolve(names []string) ([]Preset, error) {
 		seen[name] = true
 		resolved = append(resolved, p)
 	}
+	for _, p := range resolved {
+		cp, ok := p.(ConflictProvider)
+		if !ok {
+			continue
+		}
+		for _, conflict := range cp.ConflictingPresets() {
+			c := strings.TrimSpace(conflict)
+			if c != "" && seen[c] {
+				return nil, fmt.Errorf("%w: presets %q and %q cannot be combined", ErrPresetConflict, strings.TrimSpace(p.Name()), c)
+			}
+		}
+	}
 	return resolved, nil
 }
 
@@ -409,14 +428,16 @@ func (r *Registry) Build(ctx context.Context, names []string, opts ApplyOptions,
 	return res, nil
 }
 
-// BootstrapScript returns the combined JS bootstrap code for all selected
-// presets that implement GlobalsProvider (in deduplicated selection order).
-func (r *Registry) BootstrapScript(names []string) string {
+// BootstrapScripts returns the individual JS bootstrap snippets for all
+// selected presets that implement GlobalsProvider (in deduplicated selection
+// order). Running each snippet in its own Submit call isolates lexical
+// declarations, ASI boundaries, and "use strict" directives across presets.
+func (r *Registry) BootstrapScripts(names []string) []string {
 	if r == nil || len(names) == 0 {
-		return ""
+		return nil
 	}
 	seen := make(map[string]bool, len(names))
-	var parts []string
+	var scripts []string
 	for _, raw := range names {
 		name := strings.TrimSpace(raw)
 		if name == "" || seen[name] {
@@ -432,10 +453,43 @@ func (r *Registry) BootstrapScript(names []string) string {
 			continue
 		}
 		if code := strings.TrimSpace(gp.GlobalsBootstrapJS()); code != "" {
-			parts = append(parts, code)
+			scripts = append(scripts, code)
 		}
 	}
-	return strings.Join(parts, "\n")
+	return scripts
+}
+
+// BootstrapSession executes each selected preset's GlobalsBootstrapJS snippet
+// in its own Submit call so snippets never collide on top-level lexical bindings,
+// ASI boundaries, or "use strict" prologues.
+func (r *Registry) BootstrapSession(ctx context.Context, sess *mode.Session, names []string) error {
+	if sess == nil || sess.Closed() {
+		return nil
+	}
+	for _, script := range r.BootstrapScripts(names) {
+		if _, err := sess.Submit(ctx, mode.Request{Code: script}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// BootstrapScript returns the combined JS bootstrap code for all selected
+// presets that implement GlobalsProvider, isolating each snippet in an IIFE
+// boundary to prevent cross-snippet lexical or ASI collisions.
+func (r *Registry) BootstrapScript(names []string) string {
+	scripts := r.BootstrapScripts(names)
+	if len(scripts) == 0 {
+		return ""
+	}
+	if len(scripts) == 1 {
+		return scripts[0]
+	}
+	wrapped := make([]string, len(scripts))
+	for i, s := range scripts {
+		wrapped[i] = ";(function(){\n" + s + "\n})();"
+	}
+	return strings.Join(wrapped, "\n")
 }
 
 func isValidPresetName(name string) bool {

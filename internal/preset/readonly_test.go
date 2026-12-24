@@ -264,6 +264,9 @@ func TestReadOnlyAndCodingPresetsConflictInBothOrders(t *testing.T) {
 		{CodingPresetName, ReadOnlyPresetName},
 		{ReadOnlyPresetName, CodingPresetName},
 	} {
+		if _, err := reg.Resolve(order); !errors.Is(err, ErrPresetConflict) {
+			t.Fatalf("Resolve(%v) = %v, want ErrPresetConflict", order, err)
+		}
 		_, err := reg.Build(context.Background(), order, ApplyOptions{
 			WorkDir:   wsDir,
 			TrustMode: true,
@@ -271,5 +274,58 @@ func TestReadOnlyAndCodingPresetsConflictInBothOrders(t *testing.T) {
 		if !errors.Is(err, ErrPresetConflict) {
 			t.Fatalf("Build(%v) = %v, want ErrPresetConflict", order, err)
 		}
+	}
+}
+
+type testGlobalsPreset struct {
+	name   string
+	script string
+}
+
+func (p testGlobalsPreset) Name() string               { return p.name }
+func (p testGlobalsPreset) Description() string        { return p.name }
+func (p testGlobalsPreset) RequiresTrustMode() bool    { return false }
+func (p testGlobalsPreset) GlobalsBootstrapJS() string { return p.script }
+func (p testGlobalsPreset) Apply(_ context.Context, _ ApplyOptions, reg *mode.StaticRegistry) error {
+	return reg.RegisterNative(p.name, map[string]any{"name": p.name})
+}
+
+func TestRegistryBootstrapSessionIsolatesLexicalAndASIBoundaries(t *testing.T) {
+	reg := NewRegistry()
+	if err := reg.Register(testGlobalsPreset{
+		name:   "pa",
+		script: `const mod = require("pa"); globalThis.aVal = mod.name`,
+	}); err != nil {
+		t.Fatalf("register pa: %v", err)
+	}
+	if err := reg.Register(testGlobalsPreset{
+		name:   "pb",
+		script: `const mod = require("pb"); (function(){ globalThis.bVal = mod.name; })()`,
+	}); err != nil {
+		t.Fatalf("register pb: %v", err)
+	}
+
+	res, err := reg.Build(context.Background(), []string{"pa", "pb"}, ApplyOptions{}, nil)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	defer res.Close()
+
+	sess, err := mode.New(mode.Options{Modules: res.Registry})
+	if err != nil {
+		t.Fatalf("mode.New: %v", err)
+	}
+	defer sess.Close()
+
+	if err := reg.BootstrapSession(context.Background(), sess, []string{"pa", "pb"}); err != nil {
+		t.Fatalf("BootstrapSession failed: %v", err)
+	}
+	r, err := sess.Submit(context.Background(), mode.Request{Code: `({ a: aVal, b: bVal })`})
+	if err != nil {
+		t.Fatalf("verify bootstrapped globals: %v", err)
+	}
+	want := map[string]any{"a": "pa", "b": "pb"}
+	if !reflect.DeepEqual(r.Value, want) {
+		t.Fatalf("got %#v, want %#v", r.Value, want)
 	}
 }

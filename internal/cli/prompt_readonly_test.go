@@ -168,15 +168,81 @@ func TestDynamicSystemPromptCombinations(t *testing.T) {
 			}
 		}
 
-		// In ACP mode, globals are not bootstrapped so prompt guides require(...) instead.
+		// In ACP mode, globals are not bootstrapped so prompt guides explicit require(...) bindings.
 		effACP := effCoding
 		effACP.Mode = modeACP
 		spACP := buildAgentSystemPrompt(effACP, "")
 		if strings.Contains(spACP, "globals fs, exec, $") {
 			t.Errorf("ACP prompt should not advertise unbootstrapped globals:\n%s", spACP)
 		}
-		if !strings.Contains(spACP, `via require("fs"), require("exec")`) {
-			t.Errorf("ACP prompt missing require(...) guidance:\n%s", spACP)
+		if !strings.Contains(spACP, `bind first via const fs = require("fs")`) {
+			t.Errorf("ACP prompt missing explicit require(...) binding guidance:\n%s", spACP)
+		}
+
+		// Unpinned ACP readonly describes per-session working directory instead of a fixed startup dir.
+		effACPRO := EffectiveConfig{
+			Mode:              modeACP,
+			Presets:           []string{preset.ReadOnlyPresetName},
+			RegisteredModules: []string{"fs", preset.ReadOnlyPresetName},
+			ConfineWorkDir:    true,
+		}
+		spACPRO := buildAgentSystemPrompt(effACPRO, "")
+		for _, want := range []string{
+			"confined to each session's working directory",
+			`bind first via const fs = require("fs"), { cd, pwd, glob } = require("readonly")`,
+		} {
+			if !strings.Contains(spACPRO, want) {
+				t.Errorf("unpinned ACP readonly prompt missing %q:\n%s", want, spACPRO)
+			}
+		}
+	})
+
+	t.Run("empty_prompt_provider_and_mcp_submodule_edge_cases", func(t *testing.T) {
+		reg := preset.DefaultRegistry()
+		if err := reg.Register(emptyPromptPreset{}); err != nil {
+			t.Fatalf("register empty prompt preset: %v", err)
+		}
+		// 1. Empty PromptSection must NOT swallow its OwnedModules into silence.
+		effEmpty := EffectiveConfig{
+			Mode:              ModePrompt,
+			Presets:           []string{preset.ReadOnlyPresetName, "silent"},
+			RegisteredModules: []string{"fs", preset.ReadOnlyPresetName, "silent/mod"},
+			WorkDir:           "/repo",
+		}
+		spEmpty := buildAgentSystemPromptWithRegistry(reg, effEmpty, "")
+		if !strings.Contains(spEmpty, `require("silent/mod")`) {
+			t.Errorf("empty PromptProvider swallowed module silent/mod:\n%s", spEmpty)
+		}
+		if !strings.Contains(spEmpty, "other mounted modules/MCP tools below") {
+			t.Errorf("readonly paired with silent/mod should note other capabilities:\n%s", spEmpty)
+		}
+
+		// 2. Standalone mcp/writer module without mcp hub must still appear and mark HasOtherCaps=true.
+		effSubMCP := EffectiveConfig{
+			Mode:              ModePrompt,
+			Presets:           []string{preset.ReadOnlyPresetName},
+			RegisteredModules: []string{"fs", preset.ReadOnlyPresetName, "mcp/writer"},
+			WorkDir:           "/repo",
+		}
+		spSubMCP := buildAgentSystemPromptWithRegistry(reg, effSubMCP, "")
+		if !strings.Contains(spSubMCP, `require("mcp/writer")`) || strings.Contains(spSubMCP, `require("mcp")`) {
+			t.Errorf("standalone mcp/writer prompt mismatch:\n%s", spSubMCP)
+		}
+		if !strings.Contains(spSubMCP, "other mounted modules/MCP tools below") {
+			t.Errorf("readonly + mcp/writer must not claim whole window has no write/exec modules:\n%s", spSubMCP)
+		}
+
+		// 3. MCPServers metadata alone (when mcp is NOT in RegisteredModules) must NOT advertise require("mcp").
+		effMetaOnly := EffectiveConfig{
+			Mode:              ModePrompt,
+			Presets:           []string{preset.ReadOnlyPresetName},
+			RegisteredModules: []string{"fs", preset.ReadOnlyPresetName},
+			MCPServers:        []EffectiveMCPServer{{Name: "gh", Endpoint: "http://127.0.0.1:9999/mcp"}},
+			WorkDir:           "/repo",
+		}
+		spMetaOnly := buildAgentSystemPromptWithRegistry(reg, effMetaOnly, "")
+		if strings.Contains(spMetaOnly, `require("mcp")`) || strings.Contains(spMetaOnly, `require("mcp/gh")`) {
+			t.Errorf("unmounted MCPServers metadata should not advertise require(mcp):\n%s", spMetaOnly)
 		}
 	})
 
@@ -216,6 +282,17 @@ func (customPromptPreset) PromptSection(preset.PromptContext) string {
 }
 func (customPromptPreset) Apply(_ context.Context, _ preset.ApplyOptions, reg *mode.StaticRegistry) error {
 	return reg.RegisterNative("metrics", map[string]any{"ok": true})
+}
+
+type emptyPromptPreset struct{}
+
+func (emptyPromptPreset) Name() string                           { return "silent" }
+func (emptyPromptPreset) Description() string                    { return "silent module" }
+func (emptyPromptPreset) RequiresTrustMode() bool                { return false }
+func (emptyPromptPreset) OwnedModules() []string                 { return []string{"silent/mod"} }
+func (emptyPromptPreset) PromptSection(preset.PromptContext) string { return "" }
+func (emptyPromptPreset) Apply(_ context.Context, _ preset.ApplyOptions, reg *mode.StaticRegistry) error {
+	return reg.RegisterNative("silent/mod", map[string]any{"ok": true})
 }
 
 func TestCLIReadOnlyPresetEndToEnd_PromptRunAndSessionExportBlocked(t *testing.T) {
@@ -292,5 +369,32 @@ func TestCLIReadOnlyPresetEndToEnd_PromptRunAndSessionExportBlocked(t *testing.T
 		if !strings.Contains(outStr, want) {
 			t.Fatalf("doro -p --preset readonly output missing %q: %s", want, outStr)
 		}
+	}
+
+	// 3. Conflicting presets (`--preset coding,readonly`) consistently exit with ExitSyntaxError (2)
+	// before model-config checks across -p, run, and --show-config --trust-mode=false.
+	for _, argv := range [][]string{
+		{"-p", "hi", "--preset", "coding,readonly"},
+		{"-p", "hi", "--preset", "coding,readonly", "--show-config", "--trust-mode=false"},
+		{"run", "--preset", "coding,readonly", scriptPath},
+		{"repl", "--preset", "coding,readonly", "--json"},
+	} {
+		appC, _, stderrC := newTestApp(wsDir, emptyEnv)
+		if c := appC.Run(argv); c != ExitSyntaxError {
+			t.Errorf("Run(%v) exit = %d, want %d (stderr=%q)", argv, c, ExitSyntaxError, stderrC.String())
+		} else if !strings.Contains(stderrC.String(), "conflicting presets") {
+			t.Errorf("Run(%v) stderr = %q, want conflicting presets", argv, stderrC.String())
+		}
+	}
+
+	// 4. `doro repl --preset readonly --json` keeps readonly globals across .reset.
+	replInput := "(await fs.read('hello.txt')).content.trim()\n.reset\n({ f: typeof fs, w: typeof fs.write, r: typeof readonly })\n.exit\n"
+	appRepl, stdoutRepl, stderrRepl := newTestApp(replInput, emptyEnv)
+	appRepl.WorkDir = wsDir
+	if c := appRepl.Run([]string{"repl", "--preset", "readonly", "--trust-mode=false", "--workdir", wsDir, "--json"}); c != ExitOK {
+		t.Fatalf("repl --preset readonly exit=%d stderr=%q stdout=%q", c, stderrRepl.String(), stdoutRepl.String())
+	}
+	if !strings.Contains(stdoutRepl.String(), `"world"`) || !strings.Contains(stdoutRepl.String(), `"f":"object"`) || !strings.Contains(stdoutRepl.String(), `"w":"undefined"`) {
+		t.Fatalf("unexpected repl --preset readonly output: %s", stdoutRepl.String())
 	}
 }

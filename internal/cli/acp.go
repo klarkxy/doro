@@ -166,7 +166,13 @@ func (a *App) runACP(args []string) int {
 
 	eff := a.assembleEffectiveConfig(ModeAgent, common, resolvedPresets, buildRes.Modules)
 	eff.Mode = modeACP
-	if eff.WorkDir == "" {
+	dynamicSessionWD := strings.TrimSpace(common.WorkDir) == "" && len(common.Presets) > 0 && len(common.MCPServers) == 0
+	if dynamicSessionWD {
+		// Each ACP session/new chooses its own cwd; keep WorkDir unset in prompt
+		// so the system prompt describes per-session scoping instead of the process startup dir.
+		eff.WorkDir = ""
+		eff.WorkDirs = nil
+	} else if eff.WorkDir == "" {
 		eff.WorkDir = effectiveWD
 	}
 
@@ -182,18 +188,22 @@ func (a *App) runACP(args []string) int {
 		}
 	}
 
-	// Build per-session mode.Options so NewSession.Cwd takes effect on coding presets
-	// when --workdir was not explicitly pinned, while reusing any process-level MCP bridge.
+	// Build per-session mode.Options so NewSession.Cwd takes effect on presets
+	// when --workdir was not explicitly pinned, preserving ConfineWorkDir and guardrails.
 	var sessionBuilder func(context.Context, host.VMSpec) (mode.Options, func() error, error)
-	if strings.TrimSpace(common.WorkDir) == "" && len(common.Presets) > 0 && len(common.MCPServers) == 0 {
+	if dynamicSessionWD {
 		pinnedPresets := append([]string(nil), common.Presets...)
 		baseOpts := modeOpts
+		baseCommon := common
 		sessionBuilder = func(buildCtx context.Context, spec host.VMSpec) (mode.Options, func() error, error) {
 			wd := strings.TrimSpace(spec.CWD)
 			if wd == "" {
 				wd = effectiveWD
 			}
-			perSessRes, buildErr := a.presetRegistry().Build(buildCtx, pinnedPresets, a.applyOptionsWithWorkDir(common.TrustMode, wd), loader)
+			sessCommon := baseCommon
+			sessCommon.WorkDir = wd
+			sessCommon.WorkDirs = []string{wd}
+			perSessRes, buildErr := a.presetRegistry().Build(buildCtx, pinnedPresets, a.applyOptionsForFlags(sessCommon, nil), loader)
 			if buildErr != nil {
 				return mode.Options{}, nil, buildErr
 			}

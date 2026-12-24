@@ -104,8 +104,8 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 		emitJSON = jsonEncoderLine(a.stdout())
 	}
 
-	bootstrapJS := a.presetRegistry().BootstrapScript(opts.Effective.Presets)
-	win, winRunner, err := buildPrintModeWindowRunner(ctx, opts.ModeOptions, opts.Effective, bootstrapJS, opts.JSON, emitJSON, opts.DebugRecorder)
+	bootstrapScripts := a.presetRegistry().BootstrapScripts(opts.Effective.Presets)
+	win, winRunner, err := buildPrintModeWindowRunner(ctx, opts.ModeOptions, opts.Effective, bootstrapScripts, opts.JSON, emitJSON, opts.DebugRecorder)
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "doro: create window: %v\n", err)
 		return ExitRuntimeError
@@ -450,7 +450,6 @@ func buildAgentSystemPromptWithRegistry(reg *preset.Registry, eff EffectiveConfi
 	// Resolve active presets that provide co-located prompt sections.
 	var activeProviders []preset.PromptProvider
 	seenPreset := make(map[string]bool)
-	ownedModules := make(map[string]bool)
 
 	addPreset := func(name string) {
 		name = strings.TrimSpace(name)
@@ -464,9 +463,6 @@ func buildAgentSystemPromptWithRegistry(reg *preset.Registry, eff EffectiveConfi
 		seenPreset[name] = true
 		if pp, ok := p.(preset.PromptProvider); ok {
 			activeProviders = append(activeProviders, pp)
-			for _, m := range pp.OwnedModules() {
-				ownedModules[m] = true
-			}
 		}
 	}
 
@@ -485,7 +481,50 @@ func buildAgentSystemPromptWithRegistry(reg *preset.Registry, eff EffectiveConfi
 		}
 	}
 
-	hasMCP := slices.Contains(eff.RegisteredModules, "mcp") || len(eff.MCPServers) > 0
+	// Determine actually mounted MCP modules from RegisteredModules (do not advertise
+	// require("mcp") solely from MCPServers metadata when the module is not mounted).
+	hasMCPHub := slices.Contains(eff.RegisteredModules, "mcp")
+	var mcpSubModules []string
+	for _, m := range eff.RegisteredModules {
+		if strings.HasPrefix(m, "mcp/") {
+			mcpSubModules = append(mcpSubModules, m)
+		}
+	}
+	if hasMCPHub {
+		for _, srv := range eff.MCPServers {
+			mod := "mcp/" + srv.Name
+			if !slices.Contains(mcpSubModules, mod) {
+				mcpSubModules = append(mcpSubModules, mod)
+			}
+		}
+	}
+	slices.Sort(mcpSubModules)
+	mcpSubModules = slices.Compact(mcpSubModules)
+	hasMCP := hasMCPHub || len(mcpSubModules) > 0
+	hasModulesDir := strings.TrimSpace(eff.ModulesDir) != ""
+
+	baseCtx := preset.PromptContext{
+		WorkDir:             eff.WorkDir,
+		WorkDirs:            eff.WorkDirs,
+		ConfineWorkDir:      eff.ConfineWorkDir,
+		DynamicWorkDir:      eff.Mode == modeACP && strings.TrimSpace(eff.WorkDir) == "",
+		GlobalsBootstrapped: eff.Mode != modeACP,
+	}
+
+	// First pass: identify providers that actually produce a non-empty prompt section
+	// so empty-output providers neither swallow OwnedModules nor inflate HasOtherCaps.
+	var nonEmptyProviders []preset.PromptProvider
+	ownedModules := make(map[string]bool)
+	for _, pp := range activeProviders {
+		if strings.TrimSpace(pp.PromptSection(baseCtx)) == "" {
+			continue
+		}
+		nonEmptyProviders = append(nonEmptyProviders, pp)
+		for _, m := range pp.OwnedModules() {
+			ownedModules[m] = true
+		}
+	}
+
 	var customModules []string
 	for _, m := range eff.RegisteredModules {
 		if ownedModules[m] || m == "mcp" || strings.HasPrefix(m, "mcp/") {
@@ -495,19 +534,12 @@ func buildAgentSystemPromptWithRegistry(reg *preset.Registry, eff EffectiveConfi
 	}
 	slices.Sort(customModules)
 	customModules = slices.Compact(customModules)
-	hasModulesDir := strings.TrimSpace(eff.ModulesDir) != ""
 
-	hasOtherCaps := len(activeProviders) > 1 || hasMCP || len(customModules) > 0 || hasModulesDir
-	pctx := preset.PromptContext{
-		WorkDir:             eff.WorkDir,
-		WorkDirs:            eff.WorkDirs,
-		ConfineWorkDir:      eff.ConfineWorkDir,
-		GlobalsBootstrapped: eff.Mode != modeACP,
-		HasOtherCaps:        hasOtherCaps,
-	}
+	pctx := baseCtx
+	pctx.HasOtherCaps = len(nonEmptyProviders) > 1 || hasMCP || len(customModules) > 0 || hasModulesDir
 
 	var capParts []string
-	for _, pp := range activeProviders {
+	for _, pp := range nonEmptyProviders {
 		if sec := strings.TrimSpace(pp.PromptSection(pctx)); sec != "" {
 			capParts = append(capParts, sec)
 		}
@@ -515,18 +547,12 @@ func buildAgentSystemPromptWithRegistry(reg *preset.Registry, eff EffectiveConfi
 
 	if hasMCP {
 		var sb strings.Builder
-		sb.WriteString("MCP modules:\n")
-		sb.WriteString("- require(\"mcp\") -> { servers(), async tools(serverName), async call(serverName, toolName, args?) }")
-		if len(eff.MCPServers) > 0 {
-			for _, srv := range eff.MCPServers {
-				sb.WriteString(fmt.Sprintf("\n- require(\"mcp/%s\") -> { name, async tools(), async call(toolName, args?) }", srv.Name))
-			}
-		} else {
-			for _, m := range eff.RegisteredModules {
-				if strings.HasPrefix(m, "mcp/") {
-					sb.WriteString(fmt.Sprintf("\n- require(%q) -> { name, async tools(), async call(toolName, args?) }", m))
-				}
-			}
+		sb.WriteString("MCP modules:")
+		if hasMCPHub {
+			sb.WriteString("\n- require(\"mcp\") -> { servers(), async tools(serverName), async call(serverName, toolName, args?) }")
+		}
+		for _, m := range mcpSubModules {
+			sb.WriteString(fmt.Sprintf("\n- require(%q) -> { name, async tools(), async call(toolName, args?) }", m))
 		}
 		capParts = append(capParts, sb.String())
 	}
@@ -538,7 +564,7 @@ func buildAgentSystemPromptWithRegistry(reg *preset.Registry, eff EffectiveConfi
 			sb.WriteString(fmt.Sprintf("\n- require(%q)", m))
 		}
 		if hasModulesDir {
-			sb.WriteString("\n- Virtual CommonJS modules from --modules-dir are also available via require(...).")
+			sb.WriteString("\n- Virtual CommonJS modules from --modules-dir can be loaded directly via require(\"<pkg>\").")
 		}
 		capParts = append(capParts, sb.String())
 	}

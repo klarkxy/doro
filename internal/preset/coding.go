@@ -89,6 +89,11 @@ func (CodingPreset) OwnedModules() []string {
 	return []string{"fs", "exec", CodingPresetName}
 }
 
+// ConflictingPresets declares that coding cannot be combined with readonly.
+func (CodingPreset) ConflictingPresets() []string {
+	return []string{ReadOnlyPresetName}
+}
+
 // GlobalsBootstrapJS returns the JS snippet installing coding convenience globals.
 func (CodingPreset) GlobalsBootstrapJS() string {
 	return CodingGlobalsBootstrapJS
@@ -98,7 +103,7 @@ func (CodingPreset) GlobalsBootstrapJS() string {
 // with CodingPreset's registration logic.
 func (CodingPreset) PromptSection(ctx PromptContext) string {
 	wsScope := formatWorkspaceScope(ctx)
-	accessHint := `via require("fs"), require("exec"), require("$"), require("coding"), require("process")`
+	accessHint := `bind first via const fs = require("fs"), exec = require("exec"), $ = require("$"), { cd, pwd, glob } = require("coding")`
 	if ctx.GlobalsBootstrapped {
 		accessHint = `globals fs, exec, $, cd, pwd, glob, process, coding and require(...)`
 	}
@@ -113,7 +118,11 @@ func (CodingPreset) PromptSection(ctx PromptContext) string {
 	sb.WriteString("- require(\"exec\") & require(\"$\"):\n")
 	sb.WriteString("  - await exec.run(cmd, args?, { cwd?, timeoutMs?, maxOutputBytes?, stdin?, quiet? }?) -> { exitCode, stdout, stderr, stdoutTruncated, stderrTruncated, timedOut, durationMs }\n")
 	sb.WriteString("  - $`cmd arg` (no shell; .text(), .json(), .lines(), .bytes(), .nothrow())\n")
-	sb.WriteString("- require(\"coding\") -> { fs, exec, cd, pwd, glob, workdir }; use cd(dir)/pwd() for per-window cwd (synced across fs.*, glob, $) and Promise.all([...]) for parallel I/O/commands.")
+	if ctx.GlobalsBootstrapped {
+		sb.WriteString("- require(\"coding\") -> { fs, exec, cd, pwd, glob, workdir }; use cd(dir)/pwd() for per-window cwd (synced across fs.*, glob, $) and Promise.all([...]) for parallel I/O/commands.")
+	} else {
+		sb.WriteString("- require(\"coding\") -> { fs, exec, cd, pwd, glob, workdir }; load via require(...) before calling fs/exec/$/cd/pwd/glob, and use Promise.all([...]) for parallel I/O/commands.")
+	}
 	return sb.String()
 }
 
@@ -125,9 +134,6 @@ func (CodingPreset) Apply(_ context.Context, opts ApplyOptions, reg *mode.Static
 			"%w: preset %q exposes filesystem writes and local command execution in-process without isolation (#5/#7) or approval (#17); model-generated code and read files may carry prompt injection — pass --trust-mode to explicitly opt in",
 			ErrPresetRequiresTrustMode, CodingPresetName,
 		)
-	}
-	if slices.Contains(reg.ListNative(), "fs") {
-		return fmt.Errorf("%w: preset %q cannot be combined with another preset that already registers \"fs\" (e.g. readonly)", ErrPresetConflict, CodingPresetName)
 	}
 
 	ws, err := newWorkspace(opts)

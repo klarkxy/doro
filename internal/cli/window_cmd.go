@@ -163,13 +163,17 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	}
 
 	var onSessionReady func(context.Context, *mode.Session) error
-	if bootstrapJS := a.presetRegistry().BootstrapScript(opts.Effective.Presets); bootstrapJS != "" {
+	if scripts := a.presetRegistry().BootstrapScripts(opts.Effective.Presets); len(scripts) > 0 {
 		onSessionReady = func(readyCtx context.Context, sess *mode.Session) error {
 			if sess == nil || sess.Closed() {
 				return nil
 			}
-			_, err := sess.Submit(readyCtx, mode.Request{Code: bootstrapJS})
-			return err
+			for _, script := range scripts {
+				if _, err := sess.Submit(readyCtx, mode.Request{Code: script}); err != nil {
+					return err
+				}
+			}
+			return nil
 		}
 	}
 
@@ -440,7 +444,7 @@ func buildPrintModeWindowRunner(
 	_ context.Context,
 	modeOpts mode.Options,
 	eff EffectiveConfig,
-	bootstrapJS string,
+	bootstrapScripts []string,
 	jsonMode bool,
 	emitJSON func(any) error,
 	debugRec *debuglog.Recorder,
@@ -453,13 +457,17 @@ func buildPrintModeWindowRunner(
 	}
 
 	var onSessionReady func(context.Context, *mode.Session) error
-	if bootstrapJS != "" {
+	if len(bootstrapScripts) > 0 {
 		onSessionReady = func(readyCtx context.Context, sess *mode.Session) error {
 			if sess == nil || sess.Closed() {
 				return nil
 			}
-			_, err := sess.Submit(readyCtx, mode.Request{Code: bootstrapJS})
-			return err
+			for _, script := range bootstrapScripts {
+				if _, err := sess.Submit(readyCtx, mode.Request{Code: script}); err != nil {
+					return err
+				}
+			}
+			return nil
 		}
 	}
 

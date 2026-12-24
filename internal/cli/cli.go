@@ -768,18 +768,18 @@ func (a *App) runScript(args []string) int {
 	defer debugRec.Close()
 
 	hasCoding := hasCodingPreset(eff.Presets)
-	bootstrapJS := a.presetRegistry().BootstrapScript(eff.Presets)
+	bootstrapScripts := a.presetRegistry().BootstrapScripts(eff.Presets)
 	return a.defaultRunScript(ctx, runScriptOptions{
-		ScriptPath:    scriptPath,
-		InputsRaw:     *inputsRaw,
-		JSON:          common.JSONOutput,
-		Timeout:       common.Timeout,
-		ModeOptions:   modeOpts,
-		BootstrapJS:   bootstrapJS,
-		LiveConsole:   hasCoding && liveStream,
-		Control:       ctrl,
-		Interrupt:     interruptCh,
-		DebugRecorder: debugRec,
+		ScriptPath:       scriptPath,
+		InputsRaw:        *inputsRaw,
+		JSON:             common.JSONOutput,
+		Timeout:          common.Timeout,
+		ModeOptions:      modeOpts,
+		BootstrapScripts: bootstrapScripts,
+		LiveConsole:      hasCoding && liveStream,
+		Control:          ctrl,
+		Interrupt:        interruptCh,
+		DebugRecorder:    debugRec,
 	})
 }
 
@@ -896,7 +896,7 @@ func (a *App) runREPL(args []string) int {
 	}
 
 	defer buildRes.Close()
-	return a.defaultRunREPL(ctx, interruptCh, common.JSONOutput, common.Timeout, modeOpts, a.presetRegistry().BootstrapScript(eff.Presets), debugRec)
+	return a.defaultRunREPL(ctx, interruptCh, common.JSONOutput, common.Timeout, modeOpts, a.presetRegistry().BootstrapScripts(eff.Presets), debugRec)
 }
 
 func (a *App) runMCP(args []string) int {

@@ -577,12 +577,16 @@ func TestOpenAICompatSwitchesAndEffortMapping(t *testing.T) {
 		if rawO1Mini["messages"].([]any)[0].(map[string]any)["role"] != "system" {
 			t.Fatalf("o1-mini must default to system role, got %v", rawO1Mini["messages"])
 		}
+		// Separator consistency: o1-mini_x matches o1-mini defaults just like o1-mini-2024-09-12.
+		if c := defaultOpenAICompat("o1-mini_x"); c.ReasoningEffortField != "none" || c.SupportsDeveloperRole == nil || *c.SupportsDeveloperRole {
+			t.Fatalf("o1-mini_x compat mismatch: %+v", c)
+		}
 	})
 
-	t.Run("EffortOff and EffortHigh on gpt-4o and namespaced openai/gpt-4o behave identically", func(t *testing.T) {
-		handler := NewMockHandler(okStep, okStep)
+	t.Run("EffortOff and EffortHigh on gpt-4o and namespaced openai/gpt-4o or o1/gpt-4o behave identically", func(t *testing.T) {
+		handler := NewMockHandler(okStep, okStep, okStep)
 		client, _ := newOpenAITestClient(t, handler, "sk-4o")
-		for _, m := range []string{"gpt-4o", "openai/gpt-4o"} {
+		for _, m := range []string{"gpt-4o", "openai/gpt-4o", "o1/gpt-4o"} {
 			if _, err := client.Stream(context.Background(), Request{
 				Model:    m,
 				Effort:   EffortOff,
@@ -756,6 +760,59 @@ func TestOpenAIDeepSeekMultiTurnToolCallReasoningReplay(t *testing.T) {
 	for i, msg := range sent4.Messages {
 		if msg.ReasoningContent != "" || msg.Reasoning != "" {
 			t.Fatalf("step 4 (new user turn) unexpectedly replayed prior turn reasoning on msg[%d]: %+v", i, msg)
+		}
+	}
+
+	// Step 5: Previous turn ended immediately after RoleTool (e.g. DenyStopTurn / cancel / MaxSteps)
+	// followed by a REAL new user message -> MUST start a new turn and NOT replay prior reasoning!
+	toolEndedHandler := NewMockHandler(
+		MockStep{
+			Chunks: []MockChunk{
+				{Data: `{"model":"deepseek-reasoner","choices":[{"index":0,"delta":{"content":"fresh-turn"},"finish_reason":"stop"}]}`},
+				{Data: `[DONE]`},
+			},
+		},
+		MockStep{
+			Chunks: []MockChunk{
+				{Data: `{"model":"deepseek-reasoner","choices":[{"index":0,"delta":{"content":"no-user"},"finish_reason":"stop"}]}`},
+				{Data: `[DONE]`},
+			},
+		},
+	)
+	toolEndedSrv := httptest.NewServer(toolEndedHandler)
+	defer toolEndedSrv.Close()
+	toolEndedClient, err := NewClient(Config{
+		Protocol: ProtocolOpenAI,
+		BaseURL:  toolEndedSrv.URL,
+		Model:    "deepseek-reasoner",
+		APIKey:   NewSecret("sk-ds"),
+	}, WithHTTPClient(toolEndedSrv.Client()))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	abortedPrevTurn := []Message{
+		TextMessage(RoleUser, "turn 1"),
+		r1.Message(),
+		ToolResultMessage("call_1", "run_code", "permission denied", true),
+		TextMessage(RoleUser, "try another approach"),
+	}
+	if _, err := toolEndedClient.Stream(ctx, Request{Messages: abortedPrevTurn}, nil); err != nil {
+		t.Fatalf("tool-ended turn 2 failed: %v", err)
+	}
+	// History with NO real RoleUser (lastUserIdx == -1) must NOT replay assistant reasoning.
+	if _, err := toolEndedClient.Stream(ctx, Request{Messages: []Message{r1.Message()}}, nil); err != nil {
+		t.Fatalf("no-user-turn stream failed: %v", err)
+	}
+	teRecs := toolEndedHandler.Recorded()
+	for idx, rec := range teRecs {
+		var sent openAIRequest
+		if err := json.Unmarshal(rec.Body, &sent); err != nil {
+			t.Fatalf("unmarshal teRecs[%d]: %v", idx, err)
+		}
+		for mi, msg := range sent.Messages {
+			if msg.ReasoningContent != "" || msg.Reasoning != "" {
+				t.Fatalf("teRecs[%d] msg[%d] unexpectedly replayed reasoning: %+v", idx, mi, msg)
+			}
 		}
 	}
 }

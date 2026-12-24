@@ -48,11 +48,12 @@ func (c *openAIClient) resolveCapabilities(model string) (Capabilities, error) {
 	if m == "" {
 		m = strings.TrimSpace(c.cfg.Model)
 	}
-	baseCaps := DefaultCapabilities(ProtocolOpenAI, m)
+	var baseCaps Capabilities
+	if short := openAIBaseModelName(m); short != "" && short != strings.ToLower(m) {
+		baseCaps = DefaultCapabilities(ProtocolOpenAI, short)
+	}
 	if baseCaps.IsEmpty() {
-		if short := openAIBaseModelName(m); short != "" && short != strings.ToLower(m) {
-			baseCaps = DefaultCapabilities(ProtocolOpenAI, short)
-		}
+		baseCaps = DefaultCapabilities(ProtocolOpenAI, m)
 	}
 	base := MergeCapabilities(baseCaps, c.cfg.Capabilities)
 	if c.capsResolver != nil {
@@ -104,15 +105,14 @@ func defaultOpenAICompat(model string) CompatConfig {
 	}
 
 	reasoningEffortField := "reasoning_effort"
-	if base == "o1-mini" || strings.HasPrefix(base, "o1-mini-") || base == "o1-preview" || strings.HasPrefix(base, "o1-preview-") {
+	legacyO1NoDevOrEffort := isOpenAILegacyO1MiniOrPreview(base)
+	if legacyO1NoDevOrEffort {
 		reasoningEffortField = "none"
 	}
 
 	// OpenAI o1/o3/o4/gpt-5 models expect the "developer" role (o1/o3-mini reject "system"),
 	// except legacy o1-mini/o1-preview. Explicit compat.supports_developer_role always overrides.
-	devRole := isOpenAIReasoningModelName(base) &&
-		base != "o1-mini" && !strings.HasPrefix(base, "o1-mini-") &&
-		base != "o1-preview" && !strings.HasPrefix(base, "o1-preview-")
+	devRole := isOpenAIReasoningModelName(base) && !legacyO1NoDevOrEffort
 
 	streamUsage := true
 	preserveTurnReasoning := strings.HasPrefix(base, "deepseek-reasoner") || strings.HasPrefix(base, "deepseek-r1")
@@ -127,13 +127,21 @@ func defaultOpenAICompat(model string) CompatConfig {
 	}
 }
 
+func hasModelTokenPrefix(base, prefix string) bool {
+	return base == prefix || strings.HasPrefix(base, prefix+"-") || strings.HasPrefix(base, prefix+"_") || strings.HasPrefix(base, prefix+".")
+}
+
 func isOpenAIReasoningModelName(base string) bool {
 	for _, prefix := range []string{"o1", "o3", "o4", "gpt-5"} {
-		if base == prefix || strings.HasPrefix(base, prefix+"-") || strings.HasPrefix(base, prefix+"_") || strings.HasPrefix(base, prefix+".") {
+		if hasModelTokenPrefix(base, prefix) {
 			return true
 		}
 	}
 	return false
+}
+
+func isOpenAILegacyO1MiniOrPreview(base string) bool {
+	return hasModelTokenPrefix(base, "o1-mini") || hasModelTokenPrefix(base, "o1-preview")
 }
 
 // isOpenAILegacyOSeriesModel reports whether base is an OpenAI o1/o3/o4 model
@@ -141,7 +149,7 @@ func isOpenAIReasoningModelName(base string) bool {
 // (rejecting "none", "minimal", and "xhigh").
 func isOpenAILegacyOSeriesModel(base string) bool {
 	for _, prefix := range []string{"o1", "o3", "o4"} {
-		if base == prefix || strings.HasPrefix(base, prefix+"-") || strings.HasPrefix(base, prefix+"_") || strings.HasPrefix(base, prefix+".") {
+		if hasModelTokenPrefix(base, prefix) {
 			return true
 		}
 	}
@@ -333,7 +341,7 @@ func (c *openAIClient) buildPayload(req Request) (openAIRequest, CompatConfig, e
 			if text != "" || len(calls) == 0 {
 				om.Content = text
 			}
-			if preserveReasoning && i > lastUserIdx {
+			if preserveReasoning && lastUserIdx >= 0 && i > lastUserIdx {
 				if reasoning := openAIThinkingContent(m); reasoning != "" {
 					switch compat.ReasoningContentField {
 					case "reasoning":
@@ -425,26 +433,32 @@ func (c *openAIClient) buildPayload(req Request) (openAIRequest, CompatConfig, e
 	return out, compat, nil
 }
 
-// activeTurnUserIndex returns the index of the RoleUser message that started the
-// active user turn. Synthetic RoleUser reminders appended immediately after a
-// RoleTool message (e.g. agent.Loop budget/convergence notices during an ongoing
-// tool-call chain) do not reset the active turn boundary.
+// activeTurnUserIndex returns the index of the latest real RoleUser message that
+// started the active user turn. Transient synthetic reminders appended by
+// agent.Loop (prefixed with "[System budget notice]" or "[System context notice]")
+// do not reset the active turn boundary, whereas real user messages always start
+// a new turn even if the previous turn ended on a RoleTool result.
 func activeTurnUserIndex(msgs []Message) int {
 	lastRealUser := -1
 	for i, m := range msgs {
 		if m.Role != RoleUser {
 			continue
 		}
-		prev := i - 1
-		for prev >= 0 && msgs[prev].Role == RoleUser {
-			prev--
-		}
-		if prev >= 0 && msgs[prev].Role == RoleTool {
+		if isSyntheticLoopReminder(m) {
 			continue
 		}
 		lastRealUser = i
 	}
 	return lastRealUser
+}
+
+func isSyntheticLoopReminder(m Message) bool {
+	if m.Role != RoleUser || len(m.Blocks) != 1 || m.Blocks[0].Type != BlockText {
+		return false
+	}
+	text := strings.TrimSpace(m.Blocks[0].Text)
+	return strings.HasPrefix(text, "[System budget notice]") ||
+		strings.HasPrefix(text, "[System context notice]")
 }
 
 // openAIThinkingContent extracts ordered reasoning text from BlockThinking blocks

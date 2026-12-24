@@ -141,7 +141,53 @@ func TestOpenAICompatGlobalAndModelOptionsEndToEnd(t *testing.T) {
 		t.Fatalf("gw-reasoning tool-call follow-up missing replayed reasoning_content: %s", recs[2].Body)
 	}
 
-	// 4. Invalid compat enum in config.json is rejected cleanly on load.
+	// 4. Injected App.LLMClient also receives config.json global + model_options compat overrides.
+	injHandler := llm.NewMockHandler(
+		llm.MockStep{
+			Chunks: []llm.MockChunk{
+				{Data: `{"model":"gw-reasoning","choices":[{"index":0,"delta":{"content":"injected-ok"},"finish_reason":"stop"}]}`},
+				{Data: `[DONE]`},
+			},
+		},
+	)
+	injSrv := httptest.NewServer(injHandler)
+	defer injSrv.Close()
+	injClient, err := llm.NewClient(llm.Config{
+		Protocol: llm.ProtocolOpenAI,
+		BaseURL:  injSrv.URL,
+		APIKey:   llm.NewSecret("sk-injected"),
+		Model:    "gw-default",
+	}, llm.WithHTTPClient(injSrv.Client()))
+	if err != nil {
+		t.Fatalf("NewClient injected: %v", err)
+	}
+	injScript := strings.Join([]string{
+		`doro.set({ model: "gw-reasoning" })`,
+		`// ask injected`,
+		`exit(0)`,
+	}, "\n") + "\n"
+	injApp, _, injStderr := newTestApp(injScript, env)
+	injApp.WorkDir = wsDir
+	injApp.LLMClient = injClient
+	if code := injApp.Run(nil); code != ExitOK {
+		t.Fatalf("injected client interactive window exit = %d, stderr = %q", code, injStderr.String())
+	}
+	injRecs := injHandler.Recorded()
+	if len(injRecs) != 1 {
+		t.Fatalf("expected 1 injected HTTP request, got %d", len(injRecs))
+	}
+	var injReq map[string]any
+	if err := json.Unmarshal(injRecs[0].Body, &injReq); err != nil {
+		t.Fatalf("unmarshal injReq: %v", err)
+	}
+	if injReq["model"] != "gw-reasoning" || injReq["max_completion_tokens"] != float64(1024) || injReq["stream_options"] == nil || injReq["reasoning_effort"] != "high" {
+		t.Fatalf("injected gw-reasoning wire payload mismatch: %v", injReq)
+	}
+	if injReq["messages"].([]any)[0].(map[string]any)["role"] != "developer" {
+		t.Fatalf("injected gw-reasoning role mismatch: %v", injReq["messages"])
+	}
+
+	// 5. Invalid compat enum in config.json is rejected cleanly on load.
 	badCfgPath := filepath.Join(t.TempDir(), "bad_config.json")
 	badJSON := `{"protocol":"openai","base_url":"https://example.invalid/v1","api_key":"sk-x","model":"m","compat":{"max_tokens_field":"invalid_field"}}`
 	if err := os.WriteFile(badCfgPath, []byte(badJSON), 0o600); err != nil {

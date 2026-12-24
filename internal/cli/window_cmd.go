@@ -89,17 +89,21 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 				fmt.Fprintf(a.stderr(), "doro: %v\n", err)
 				return ExitSyntaxError
 			}
-			if cs, ok := c.(llm.CompatResolverSetter); ok {
-				cs.SetCompatResolver(func(m string) llm.CompatConfig {
-					return resolveCompatOverlayForModel(mcForCaps, m)
-				})
-			}
 			client = c
 			modelName = llmCfg.Model
 			maxTokens = llmCfg.MaxTokens
 			historyProto = llmCfg.ResolvedProtocol()
 		} else {
 			historyProto = resolveInjectedHistoryProtocol(client, opts.ModelConfig)
+		}
+		if cs, ok := client.(llm.CompatResolverSetter); ok {
+			mcForCompat := opts.ModelConfig
+			cs.SetCompatResolver(func(m string) llm.CompatConfig {
+				return resolveCompatOverlayForModel(mcForCompat, m)
+			})
+			if a.LLMClient != nil {
+				defer cs.SetCompatResolver(nil)
+			}
 		}
 		if modelName == "" && len(allowedModels) > 0 {
 			modelName = allowedModels[0]

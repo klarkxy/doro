@@ -22,6 +22,10 @@ type anthropicClient struct {
 	httpClient *http.Client
 }
 
+func (c *anthropicClient) Protocol() Protocol {
+	return ProtocolAnthropic
+}
+
 type anthropicRequest struct {
 	Model         string             `json:"model"`
 	MaxTokens     int                `json:"max_tokens"`
@@ -156,25 +160,8 @@ func (c *anthropicClient) buildPayload(req Request) (anthropicRequest, error) {
 		case RoleUser:
 			var blocks []anthropicContentBlock
 			for _, b := range m.Blocks {
-				switch b.Type {
-				case BlockText:
+				if b.Type == BlockText {
 					blocks = append(blocks, anthropicContentBlock{Type: "text", Text: b.Text})
-				case BlockToolResult:
-					if b.ToolResult != nil {
-						blocks = append(blocks, anthropicContentBlock{
-							Type:      "tool_result",
-							ToolUseID: b.ToolResult.ToolCallID,
-							Content:   b.ToolResult.Content,
-							IsError:   b.ToolResult.IsError,
-						})
-					}
-				case BlockProvider:
-					if b.Provider != nil && NormalizeProtocol(b.Provider.Protocol) == ProtocolAnthropic && isValidJSONObject(b.Provider.Data) {
-						blocks = append(blocks, anthropicContentBlock{
-							Type: b.Provider.Kind,
-							Raw:  cloneRawMessage(bytes.TrimSpace(b.Provider.Data)),
-						})
-					}
 				}
 			}
 			if len(blocks) == 0 {
@@ -197,8 +184,9 @@ func (c *anthropicClient) buildPayload(req Request) (anthropicRequest, error) {
 						blocks = append(blocks, anthropicContentBlock{Type: "text", Text: b.Text})
 					}
 				case BlockThinking:
-					// Anthropic requires a valid signature when replaying thinking blocks;
-					// never forward unsigned or cross-protocol thinking blocks.
+					// Anthropic Messages API accepts signed thinking blocks in assistant history
+					// (required when extended thinking is active, ignored otherwise); never
+					// forward unsigned or cross-protocol thinking blocks.
 					if b.Thinking != nil && NormalizeProtocol(b.Thinking.Protocol) == ProtocolAnthropic && b.Thinking.Signature != "" {
 						blocks = append(blocks, anthropicContentBlock{
 							Type:      "thinking",
@@ -221,11 +209,13 @@ func (c *anthropicClient) buildPayload(req Request) (anthropicRequest, error) {
 						Input: cloneRawMessage(input),
 					})
 				case BlockProvider:
-					// Strictly enforce protocol isolation: only replay Anthropic-owned payloads.
-					if b.Provider != nil && NormalizeProtocol(b.Provider.Protocol) == ProtocolAnthropic && isValidJSONObject(b.Provider.Data) {
+					// Strictly enforce protocol isolation and valid Anthropic block shape:
+					// only replay Anthropic-owned payloads whose JSON object carries a "type"
+					// matching Kind (e.g. redacted_thinking).
+					if raw, ok := validAnthropicProviderBlock(b.Provider); ok {
 						blocks = append(blocks, anthropicContentBlock{
 							Type: b.Provider.Kind,
-							Raw:  cloneRawMessage(bytes.TrimSpace(b.Provider.Data)),
+							Raw:  raw,
 						})
 					}
 				}
@@ -760,6 +750,27 @@ func assembleAnthropicBlocks(blocks map[int]*anthropicBlockState, fallbackText, 
 		}
 	}
 	return out
+}
+
+func validAnthropicProviderBlock(p *ProviderPayload) (json.RawMessage, bool) {
+	if p == nil || NormalizeProtocol(p.Protocol) != ProtocolAnthropic {
+		return nil, false
+	}
+	kind := strings.TrimSpace(p.Kind)
+	if kind == "" || !isValidJSONObject(p.Data) {
+		return nil, false
+	}
+	trimmed := bytes.TrimSpace(p.Data)
+	var hdr struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(trimmed, &hdr); err != nil {
+		return nil, false
+	}
+	if strings.TrimSpace(hdr.Type) == "" || hdr.Type != kind {
+		return nil, false
+	}
+	return cloneRawMessage(trimmed), true
 }
 
 func mapAnthropicStopReason(r string) StopReason {

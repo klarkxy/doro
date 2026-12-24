@@ -286,10 +286,52 @@ func TestCloneMessagesAndValidatePairsWithBlocksAndProviderPayloads(t *testing.T
 				llm.ToolResultMessage("c1", DefaultToolName, "1", false),
 			},
 		},
+		{
+			name: "tool_result inside user message rejected",
+			msgs: []llm.Message{
+				llm.BlocksMessage(llm.RoleUser, llm.ToolResultBlock(llm.ToolResult{ToolCallID: "c1", Name: DefaultToolName, Content: "1"})),
+			},
+		},
+		{
+			name: "tool_call inside user message rejected",
+			msgs: []llm.Message{
+				llm.BlocksMessage(llm.RoleUser, llm.ToolCallBlock(llm.ToolCall{ID: "c1", Name: DefaultToolName, Arguments: json.RawMessage(`{"code":"1"}`)})),
+			},
+		},
+		{
+			name: "tool_result inside assistant message rejected",
+			msgs: []llm.Message{
+				llm.BlocksMessage(llm.RoleAssistant, llm.ToolResultBlock(llm.ToolResult{ToolCallID: "c1", Name: DefaultToolName, Content: "1"})),
+			},
+		},
 	}
 	for _, tc := range invalidCases {
 		if err := ValidateMessagePairs(tc.msgs); err == nil {
 			t.Errorf("%s: expected pairing error, got nil", tc.name)
+		}
+	}
+
+	// Empty-ID + normal-ID tool calls must stay grouped atomically by WindowCompactor.
+	mixedIDs := []llm.Message{
+		llm.TextMessage(llm.RoleUser, "turn 1"),
+		llm.AssistantMessage("",
+			llm.ToolCall{ID: "", Name: DefaultToolName, Arguments: json.RawMessage(`{"code":"1"}`)},
+			llm.ToolCall{ID: "c2", Name: DefaultToolName, Arguments: json.RawMessage(`{"code":"2"}`)},
+		),
+		llm.ToolResultMessage("", DefaultToolName, "1", false),
+		llm.ToolResultMessage("c2", DefaultToolName, "2", false),
+		llm.TextMessage(llm.RoleUser, "turn 2"),
+	}
+	if err := ValidateMessagePairs(mixedIDs); err != nil {
+		t.Fatalf("ValidateMessagePairs(mixedIDs): %v", err)
+	}
+	for maxMsgs := 1; maxMsgs <= len(mixedIDs); maxMsgs++ {
+		compacted, err := (WindowCompactor{MaxMessages: maxMsgs}).Compact(context.Background(), mixedIDs)
+		if err != nil {
+			t.Fatalf("Compact(MaxMessages=%d): %v", maxMsgs, err)
+		}
+		if err := ValidateMessagePairs(compacted); err != nil {
+			t.Fatalf("Compact(MaxMessages=%d) split mixed-ID pair: %v\nmsgs=%+v", maxMsgs, err, compacted)
 		}
 	}
 

@@ -88,25 +88,33 @@ func groupHistoryUnits(msgs []llm.Message) [][]llm.Message {
 		m := msgs[i]
 		calls := m.ToolCalls()
 		if m.Role == llm.RoleAssistant && len(calls) > 0 {
-			expected := make(map[string]struct{}, len(calls))
+			expected := make(map[string]int, len(calls))
 			for _, tc := range calls {
-				if tc.ID != "" {
-					expected[tc.ID] = struct{}{}
-				}
+				expected[tc.ID]++
 			}
 			j := i + 1
 			for j < len(msgs) && msgs[j].Role == llm.RoleTool {
-				if len(expected) > 0 {
-					results := msgs[j].ToolResults()
-					matched := len(results) > 0
-					for _, tr := range results {
-						if _, ok := expected[tr.ToolCallID]; !ok {
-							matched = false
-							break
-						}
-					}
-					if !matched {
+				results := msgs[j].ToolResults()
+				if len(results) == 0 {
+					break
+				}
+				// Verify every result in msgs[j] matches a remaining expected call ID.
+				needed := make(map[string]int, len(results))
+				matched := true
+				for _, tr := range results {
+					needed[tr.ToolCallID]++
+					if needed[tr.ToolCallID] > expected[tr.ToolCallID] {
+						matched = false
 						break
+					}
+				}
+				if !matched {
+					break
+				}
+				for id, cnt := range needed {
+					expected[id] -= cnt
+					if expected[id] == 0 {
+						delete(expected, id)
 					}
 				}
 				j++
@@ -122,7 +130,8 @@ func groupHistoryUnits(msgs []llm.Message) [][]llm.Message {
 }
 
 // ValidateMessagePairs verifies that every assistant ToolCall is followed by a
-// matching RoleTool result and no RoleTool result is orphaned.
+// matching RoleTool result, no RoleTool result is orphaned, and tool_call /
+// tool_result blocks only appear on their valid roles.
 func ValidateMessagePairs(msgs []llm.Message) error {
 	for i := 0; i < len(msgs); {
 		m := msgs[i]
@@ -130,6 +139,9 @@ func ValidateMessagePairs(msgs []llm.Message) error {
 		case llm.RoleTool:
 			return fmt.Errorf("orphaned tool result at index %d (tool_call_id=%q) without preceding assistant tool_use", i, toolResultID(m))
 		case llm.RoleAssistant:
+			if len(m.ToolResults()) > 0 {
+				return fmt.Errorf("assistant message at index %d must not contain tool_result blocks", i)
+			}
 			calls := m.ToolCalls()
 			if len(calls) == 0 {
 				i++
@@ -141,6 +153,9 @@ func ValidateMessagePairs(msgs []llm.Message) error {
 			}
 			j := i + 1
 			for j < len(msgs) && msgs[j].Role == llm.RoleTool {
+				if msgs[j].HasToolCalls() {
+					return fmt.Errorf("tool message at index %d must not contain tool_call blocks", j)
+				}
 				results := msgs[j].ToolResults()
 				if len(results) == 0 {
 					return fmt.Errorf("tool message at index %d missing tool_result", j)
@@ -165,6 +180,12 @@ func ValidateMessagePairs(msgs []llm.Message) error {
 			}
 			i = j
 		default:
+			if m.HasToolCalls() {
+				return fmt.Errorf("%s message at index %d must not contain tool_call blocks", m.Role, i)
+			}
+			if len(m.ToolResults()) > 0 {
+				return fmt.Errorf("%s message at index %d must not contain tool_result blocks", m.Role, i)
+			}
 			i++
 		}
 	}

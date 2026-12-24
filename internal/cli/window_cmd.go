@@ -55,12 +55,13 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		}
 	}()
 	var (
-		client         llm.Client
-		modelName      string
-		allowedModels  []string
-		maxTokens      int
-		initialHistory []llm.Message
-		secretValues   []string
+		client            llm.Client
+		modelName         string
+		allowedModels     []string
+		maxTokens         int
+		rawInitialHistory []llm.Message
+		initialHistory    []llm.Message
+		secretValues      []string
 	)
 
 	if opts.HasModel {
@@ -85,7 +86,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 			maxTokens = llmCfg.MaxTokens
 			historyProto = llmCfg.ResolvedProtocol()
 		} else {
-			historyProto = resolveInjectedHistoryProtocol(opts.ModelConfig)
+			historyProto = resolveInjectedHistoryProtocol(client, opts.ModelConfig)
 		}
 		if modelName == "" && len(allowedModels) > 0 {
 			modelName = allowedModels[0]
@@ -98,12 +99,13 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		}
 
 		if opts.HistoryPath != "" {
-			loaded, err := loadHistoryFileForProtocol(opts.HistoryPath, historyProto)
+			rawLoaded, err := loadHistoryFile(opts.HistoryPath)
 			if err != nil {
 				fmt.Fprintf(a.stderr(), "doro: load --history %q: %v\n", opts.HistoryPath, err)
 				return ExitSyntaxError
 			}
-			initialHistory = loaded
+			rawInitialHistory = rawLoaded
+			initialHistory = llm.FilterMessagesForProtocol(rawLoaded, historyProto)
 		}
 	}
 
@@ -290,7 +292,8 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	runErr := ui.Run(ctx)
 
 	if opts.HasModel && opts.HistoryPath != "" && win.Doro() != nil {
-		if saveErr := saveHistoryFile(opts.HistoryPath, win.Doro().History()); saveErr != nil {
+		toSave := mergePreservedHistoryPrefix(rawInitialHistory, win.Doro().History())
+		if saveErr := saveHistoryFile(opts.HistoryPath, toSave); saveErr != nil {
 			fmt.Fprintf(a.stderr(), "doro: save --history %q: %v\n", opts.HistoryPath, saveErr)
 			return ExitRuntimeError
 		}

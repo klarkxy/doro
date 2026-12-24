@@ -759,6 +759,29 @@ func TestAgent_HistoryLegacyJSONAndCrossProtocolFiltering(t *testing.T) {
 		t.Fatalf("cross-protocol history did not sanitize thinking properly: %+v", seenCrossProto[1].Blocks)
 	}
 
+	// Non-destructive persistence: switching back to --protocol anthropic after a cross-protocol
+	// OpenAI run must still recover the original Anthropic payloads preserved on disk.
+	var seenReturnAnth []llm.Message
+	appReturn, _, errReturn := newTestApp("", emptyEnv)
+	appReturn.LLMClient = llm.NewMockClient(func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+		seenReturnAnth = llm.CloneMessages(req.Messages)
+		return llm.Response{Model: "claude-sonnet-4-5", Content: "back", StopReason: llm.StopReasonEndTurn}, nil
+	})
+	if code := appReturn.Run([]string{"-p", "return", "--protocol", "anthropic", "--history", protoFile, "--trust-mode"}); code != ExitOK {
+		t.Fatalf("return-protocol --history exit = %d, stderr = %q", code, errReturn.String())
+	}
+	if len(seenReturnAnth) < 2 || len(seenReturnAnth[1].ProviderPayloadsFor(llm.ProtocolAnthropic)) != 1 || seenReturnAnth[1].Blocks[0].Thinking.Signature != "sig-anth-persist" {
+		t.Fatalf("cross-protocol run destroyed original Anthropic payloads on disk: %+v", seenReturnAnth)
+	}
+
+	// Verify resolveInjectedHistoryProtocol ignores non-wire provider labels like "deepseek".
+	if got := resolveInjectedHistoryProtocol(llm.NewMockClient(), ModelConfig{Provider: "deepseek"}); got != "" {
+		t.Fatalf("resolveInjectedHistoryProtocol(provider=deepseek) = %q, want empty", got)
+	}
+	if got := resolveInjectedHistoryProtocol(llm.NewMockClient(), ModelConfig{Protocol: "anthropic"}); got != llm.ProtocolAnthropic {
+		t.Fatalf("resolveInjectedHistoryProtocol(protocol=anthropic) = %q, want anthropic", got)
+	}
+
 	// 3. Corrupted block JSON in --history fails cleanly with ExitSyntaxError.
 	badFile := filepath.Join(dir, "bad_history.json")
 	if err := os.WriteFile(badFile, []byte(`[{"role":"assistant","blocks":[{"type":"bogus"}]}]`), 0o600); err != nil {

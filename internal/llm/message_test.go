@@ -189,6 +189,11 @@ func TestMessageJSONLegacyAndCanonicalRoundTrip(t *testing.T) {
 		`{"role":"assistant","blocks":[{"type":"unknown"}]}`,
 		`{"role":"assistant","blocks":[{"type":"thinking"}]}`,
 		`{"role":"assistant","blocks":[{"type":"tool_call"}]}`,
+		`{"role":"assistant","blocks":[{"type":"tool_call","tool_call":{"id":"c1","name":"","arguments":{}}}]}`,
+		`{"role":"assistant","blocks":[{"type":"tool_call","tool_call":{"id":"c1","name":"run_code","arguments":[1,2]}}]}`,
+		`{"role":"assistant","blocks":[{"type":"tool_call","tool_call":{"id":"c1","name":"run_code","arguments":"abc"}}]}`,
+		`{"role":"assistant","tool_calls":[{"id":"c1","name":"run_code","arguments":[1,2]}]}`,
+		`{"role":"assistant","tool_calls":[{"id":"c1","name":"","arguments":{}}]}`,
 		`{"role":"tool","blocks":[{"type":"tool_result"}]}`,
 		`{"role":"assistant","blocks":[{"type":"provider"}]}`,
 		`{"role":"assistant","blocks":[{"type":"provider","provider":{"protocol":"auto","kind":"x"}}]}`,
@@ -249,6 +254,75 @@ func TestFilterMessagesForProtocolAndStripProviderPayloads(t *testing.T) {
 	}
 	if stripped[0].TextContent() != "calling tool" || len(stripped[0].ToolCalls()) != 1 {
 		t.Fatalf("StripProviderPayloads altered portable blocks: %+v", stripped[0].Blocks)
+	}
+
+	// Thinking block with empty/unknown protocol must also have its signature cleared
+	// even when filtering for a concrete protocol.
+	unknownSig := BlocksMessage(RoleAssistant, ThinkingContentBlock("untagged thought", "orphan-sig", ""))
+	filteredConcrete := unknownSig.FilterForProtocol(ProtocolOpenAI)
+	if filteredConcrete.Blocks[0].Thinking.Text != "untagged thought" || filteredConcrete.Blocks[0].Thinking.Signature != "" {
+		t.Fatalf("expected untagged thinking signature to be cleared, got %+v", filteredConcrete.Blocks[0].Thinking)
+	}
+}
+
+func TestResponseMessagePartialBlocksBackfillAndAnthropicProviderValidation(t *testing.T) {
+	// Custom Client returning partial Blocks + flat Content/ToolCalls must not lose Content/ToolCalls.
+	partialResp := Response{
+		Blocks: []ContentBlock{
+			ThinkingContentBlock("plan", "", ProtocolOpenAI),
+		},
+		Content: "answer",
+		ToolCalls: []ToolCall{{
+			ID:        "c1",
+			Name:      "run_code",
+			Arguments: json.RawMessage(`{"code":"1+1"}`),
+		}},
+	}
+	msg := partialResp.Message()
+	if msg.ThinkingContent() != "plan" || msg.TextContent() != "answer" || len(msg.ToolCalls()) != 1 || msg.ToolCalls()[0].ID != "c1" {
+		t.Fatalf("Response.Message() failed to backfill partial blocks: %+v", msg)
+	}
+
+	// Anthropic buildPayload must ignore ProviderPayload on RoleUser and malformed ProviderPayload
+	// whose JSON Data lacks matching "type".
+	anthHandler := NewMockHandler(MockStep{
+		Chunks: []MockChunk{
+			{Event: "message_start", Data: `{"type":"message_start","message":{"model":"claude-sonnet-4-5"}}`},
+			{Event: "content_block_start", Data: `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"ok"}}`},
+			{Event: "content_block_stop", Data: `{"type":"content_block_stop","index":0}`},
+			{Event: "message_delta", Data: `{"type":"message_delta","delta":{"stop_reason":"end_turn"}}`},
+			{Event: "message_stop", Data: `{"type":"message_stop"}`},
+		},
+	})
+	anthClient, _ := newAnthropicTestClient(t, anthHandler, "sk-ant-validate")
+	if pp, ok := anthClient.(ProtocolProvider); !ok || pp.Protocol() != ProtocolAnthropic {
+		t.Fatalf("anthropicClient must implement ProtocolProvider with ProtocolAnthropic")
+	}
+
+	_, err := anthClient.Stream(context.Background(), Request{
+		Messages: []Message{
+			BlocksMessage(
+				RoleUser,
+				TextBlock("hi"),
+				ProviderBlock(ProtocolAnthropic, "redacted_thinking", json.RawMessage(`{"type":"redacted_thinking","data":"user_should_not_send"}`)),
+			),
+			BlocksMessage(
+				RoleAssistant,
+				ProviderBlock(ProtocolAnthropic, "redacted_thinking", json.RawMessage(`{"data":"missing_type_field"}`)),
+				ProviderBlock(ProtocolAnthropic, "redacted_thinking", json.RawMessage(`{"type":"wrong_kind","data":"mismatched_type"}`)),
+				TextBlock("clean"),
+			),
+			TextMessage(RoleUser, "next"),
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Anthropic Stream failed: %v", err)
+	}
+	body := string(anthHandler.Recorded()[0].Body)
+	for _, forbidden := range []string{"user_should_not_send", "missing_type_field", "mismatched_type"} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("Anthropic request unexpectedly included invalid provider payload %q: %s", forbidden, body)
+		}
 	}
 }
 

@@ -17,6 +17,10 @@ type openAIClient struct {
 	httpClient *http.Client
 }
 
+func (c *openAIClient) Protocol() Protocol {
+	return ProtocolOpenAI
+}
+
 type openAIRequest struct {
 	Model         string               `json:"model"`
 	Messages      []openAIMessage      `json:"messages"`

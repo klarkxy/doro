@@ -360,15 +360,11 @@ func (m Message) FilterForProtocol(target Protocol) Message {
 			}
 			cp := b.Clone()
 			tbProto := NormalizeProtocol(cp.Thinking.Protocol)
-			if tbProto != "" {
-				if !concrete || tbProto != targetNorm {
-					cp.Thinking.Signature = ""
-					cp.Thinking.Protocol = ""
-				} else {
-					cp.Thinking.Protocol = tbProto
-				}
-			} else if !concrete {
+			if concrete && tbProto == targetNorm {
+				cp.Thinking.Protocol = tbProto
+			} else {
 				cp.Thinking.Signature = ""
+				cp.Thinking.Protocol = ""
 			}
 			out = append(out, cp)
 		default:
@@ -435,8 +431,12 @@ func (m *Message) UnmarshalJSON(data []byte) error {
 	if wire.Content != "" {
 		blocks = append(blocks, TextBlock(wire.Content))
 	}
-	for _, tc := range wire.ToolCalls {
-		blocks = append(blocks, ToolCallBlock(tc))
+	for i, tc := range wire.ToolCalls {
+		norm, err := validateDecodedToolCall(tc)
+		if err != nil {
+			return fmt.Errorf("legacy tool_calls[%d]: %w", i, err)
+		}
+		blocks = append(blocks, ToolCallBlock(norm))
 	}
 	if wire.ToolResult != nil {
 		blocks = append(blocks, ToolResultBlock(*wire.ToolResult))
@@ -461,7 +461,11 @@ func validateDecodedBlock(b ContentBlock) (ContentBlock, error) {
 		if b.ToolCall == nil {
 			return ContentBlock{}, fmt.Errorf("tool_call block missing tool_call payload")
 		}
-		return ToolCallBlock(*b.ToolCall), nil
+		norm, err := validateDecodedToolCall(*b.ToolCall)
+		if err != nil {
+			return ContentBlock{}, err
+		}
+		return ToolCallBlock(norm), nil
 	case BlockToolResult:
 		if b.ToolResult == nil {
 			return ContentBlock{}, fmt.Errorf("tool_result block missing tool_result payload")
@@ -483,6 +487,29 @@ func validateDecodedBlock(b ContentBlock) (ContentBlock, error) {
 	default:
 		return ContentBlock{}, fmt.Errorf("unsupported content block type %q", b.Type)
 	}
+}
+
+func validateDecodedToolCall(tc ToolCall) (ToolCall, error) {
+	if strings.TrimSpace(tc.Name) == "" {
+		return ToolCall{}, fmt.Errorf("tool_call missing name")
+	}
+	raw := strings.TrimSpace(string(tc.Arguments))
+	if raw == "" {
+		return ToolCall{
+			ID:        tc.ID,
+			Name:      tc.Name,
+			Arguments: json.RawMessage(`{}`),
+		}, nil
+	}
+	validArgs, err := validateToolArguments(raw)
+	if err != nil {
+		return ToolCall{}, fmt.Errorf("tool_call %q: %w", tc.Name, err)
+	}
+	return ToolCall{
+		ID:        tc.ID,
+		Name:      tc.Name,
+		Arguments: validArgs,
+	}, nil
 }
 
 // CloneMessages returns a deep copy of msgs with no shared mutable slices or pointers.
@@ -526,6 +553,23 @@ func NormalizeProtocol(p Protocol) Protocol {
 func IsConcreteProtocol(p Protocol) bool {
 	np := NormalizeProtocol(p)
 	return np != "" && np != ProtocolAuto
+}
+
+// IsKnownWireProtocol reports whether p is a wire protocol supported by
+// built-in doro LLM adapters.
+func IsKnownWireProtocol(p Protocol) bool {
+	switch NormalizeProtocol(p) {
+	case ProtocolAnthropic, ProtocolOpenAI:
+		return true
+	default:
+		return false
+	}
+}
+
+// ProtocolProvider may be implemented by a Client to advertise its concrete
+// wire protocol for protocol-aware history loading and isolation.
+type ProtocolProvider interface {
+	Protocol() Protocol
 }
 
 func cloneContentBlocks(blocks []ContentBlock) []ContentBlock {
@@ -726,13 +770,41 @@ type Response struct {
 
 // Message builds the authoritative RoleAssistant Message from Response.
 // When Blocks is populated, its exact block ordering and provider payloads are
-// preserved via deep copy. Otherwise it synthesizes blocks from Thinking,
-// Content, and ToolCalls.
+// preserved via deep copy; if a custom Client populated only partial Blocks
+// alongside flat Thinking/Content/ToolCalls fields, missing block categories
+// are backfilled from the flat summary fields.
 func (r Response) Message() Message {
 	if len(r.Blocks) > 0 {
+		blocks := cloneContentBlocks(r.Blocks)
+		var hasThinking, hasText, hasToolCall bool
+		for _, b := range blocks {
+			switch b.Type {
+			case BlockThinking:
+				if b.Thinking != nil {
+					hasThinking = true
+				}
+			case BlockText:
+				hasText = true
+			case BlockToolCall:
+				if b.ToolCall != nil {
+					hasToolCall = true
+				}
+			}
+		}
+		if r.Thinking != "" && !hasThinking {
+			blocks = append([]ContentBlock{ThinkingContentBlock(r.Thinking, "", "")}, blocks...)
+		}
+		if r.Content != "" && !hasText {
+			blocks = append(blocks, TextBlock(r.Content))
+		}
+		if len(r.ToolCalls) > 0 && !hasToolCall {
+			for _, tc := range r.ToolCalls {
+				blocks = append(blocks, ToolCallBlock(tc))
+			}
+		}
 		return Message{
 			Role:   RoleAssistant,
-			Blocks: cloneContentBlocks(r.Blocks),
+			Blocks: blocks,
 		}
 	}
 	var blocks []ContentBlock

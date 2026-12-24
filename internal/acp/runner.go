@@ -93,6 +93,7 @@ func (r *hostSessionRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		r.mu.Unlock()
 	}()
 
+	prevSnap, hasPrev := r.mgr.Get(r.key)
 	subRes, err := r.mgr.Submit(ctx, r.key, mode.Request{
 		Code:    req.Code,
 		Inputs:  req.Inputs,
@@ -113,6 +114,7 @@ func (r *hostSessionRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		}
 		out := agent.ExecResult{
 			SessionID:      subRes.SessionID,
+			VMGeneration:   subRes.VMGeneration,
 			Status:         string(host.StatusSessionArchived),
 			SessionRebuilt: true,
 			Notice:         notice,
@@ -129,9 +131,30 @@ func (r *hostSessionRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 	}
 
 	res := subRes.Result
-	sessClosed := res.SessionClosed
+	// Only infer post-turn VM rebuild when Submit actually ran and returned a
+	// populated state (zero-value SubmitResult on pre-exec cancel/busy/closed
+	// errors must never be misreported as a VM rebuild).
+	postTurnRebuilt := subRes.CodeExecuted && subRes.State != "" && !subRes.WokeFromArchive &&
+		((hasPrev && prevSnap.State == host.StateHot &&
+			((prevSnap.VMID != "" && subRes.VMID != "" && subRes.VMID != prevSnap.VMID) ||
+				(prevSnap.VMGeneration > 0 && subRes.VMGeneration > prevSnap.VMGeneration))) ||
+			(!hasPrev && subRes.VMGeneration > 1))
+	sessArchived := subRes.State == host.StateArchived
+	sessRebuilt := subRes.WokeFromArchive || postTurnRebuilt
+	sessClosed := res.SessionClosed || subRes.State == host.StateClosed ||
+		errors.Is(err, host.ErrSessionClosed) || errors.Is(err, host.ErrHostClosed)
+	vmGen := subRes.VMGeneration
+	if vmGen == 0 && hasPrev && prevSnap.State == host.StateHot && !sessClosed && !sessArchived {
+		vmGen = prevSnap.VMGeneration
+	}
+	turnIndex := res.TurnSeq
+	if sessRebuilt || sessClosed || sessArchived {
+		turnIndex = 0
+	}
 	out := agent.ExecResult{
 		SessionID:               subRes.SessionID,
+		Index:                   turnIndex,
+		VMGeneration:            vmGen,
 		Status:                  string(res.Status),
 		HasResult:               res.HasResult,
 		Value:                   res.Value,
@@ -147,7 +170,13 @@ func (r *hostSessionRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		BackgroundLogsDropped:   res.BackgroundLogsDropped,
 		StatePartial:            res.StatePartial,
 		SessionClosed:           sessClosed,
-		SessionRebuilt:          subRes.WokeFromArchive,
+		SessionRebuilt:          sessRebuilt,
+	}
+	switch {
+	case postTurnRebuilt:
+		out.Notice = "Session VM was rebuilt after this turn; previous variables were cleared."
+	case sessArchived:
+		out.Notice = "Session was archived after this turn; previous variables were cleared (submit again to wake a fresh VM)."
 	}
 	if out.SessionID == "" {
 		out.SessionID = res.SessionID

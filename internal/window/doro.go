@@ -856,6 +856,7 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		r.mu.Unlock()
 		return agent.ExecResult{
 			SessionID:               res.SessionID,
+			VMGeneration:            r.win.currentVMGeneration(),
 			Status:                  string(mode.StatusClosed),
 			Logs:                    res.Logs,
 			LogsTruncated:           res.LogsTruncated,
@@ -870,8 +871,11 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 	}
 
 	// mode natively binds `_` and `_<res.TurnSeq>` to the live untruncated JS value
-	// for every completed turn with a result (including Preview / Map / >64 KiB).
-	valueBound := res.HasResult && !res.IsUndefined && !res.SessionClosed && res.Error == nil && err == nil && res.TurnSeq > 0
+	// for every completed turn with a result (including Preview / Map / >64 KiB),
+	// EXCEPT when a post-turn session.reset() or session.close() was scheduled
+	// (which blocks subsequent run_code steps and destroys the VM at root turn end).
+	pendingAct := r.win.pendingActionForSession(sess)
+	valueBound := res.HasResult && !res.IsUndefined && !res.SessionClosed && res.Error == nil && err == nil && res.TurnSeq > 0 && pendingAct == ""
 
 	var toolErr *agent.ToolError
 	if res.Error != nil {
@@ -930,8 +934,27 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 	r.callValBound[req.CallID] = valueBound
 	r.mu.Unlock()
 
+	turnIndex := res.TurnSeq
+	vmGen := r.win.currentVMGeneration()
+	sessClosed := res.SessionClosed || sess.Closed()
+	sessRebuilt := false
+	var notice string
+	switch pendingAct {
+	case "reset":
+		turnIndex = 0
+		vmGen = 0
+		sessRebuilt = true
+		notice = "session.reset() is scheduled after this turn; previous variables will be cleared and further run_code calls are disabled until reset completes."
+	case "close":
+		turnIndex = 0
+		sessClosed = true
+		notice = "session.close() is scheduled after this turn; the window will close and further run_code calls are disabled."
+	}
+
 	out := agent.ExecResult{
 		SessionID:               res.SessionID,
+		Index:                   turnIndex,
+		VMGeneration:            vmGen,
 		Status:                  string(res.Status),
 		HasResult:               res.HasResult,
 		Value:                   res.Value,
@@ -946,7 +969,9 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		BackgroundLogsTruncated: res.BackgroundLogsTruncated,
 		BackgroundLogsDropped:   res.BackgroundLogsDropped,
 		StatePartial:            res.StatePartial,
-		SessionClosed:           res.SessionClosed || sess.Closed(),
+		SessionClosed:           sessClosed,
+		SessionRebuilt:          sessRebuilt,
+		Notice:                  notice,
 		Error:                   toolErr,
 	}
 	return out, err

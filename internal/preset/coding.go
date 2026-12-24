@@ -38,14 +38,28 @@ const (
 	defaultListMaxEntries = 2000
 	hardListMaxEntries    = 50000
 
-	defaultGrepMaxMatches = 500
-	hardGrepMaxMatches    = 5000
-	maxGrepFileBytes      = 16 * 1024 * 1024 // 16 MiB
-	maxGrepLineChars      = 2000
+	defaultGrepMaxMatches      = 500
+	hardGrepMaxMatches         = 5000
+	defaultGrepMaxFiles        = 20000
+	defaultGrepMaxHunkLines    = 500
+	defaultGrepMaxContextLines = 5000
+	defaultGrepMaxOutputBytes  = 8 * 1024 * 1024 // 8 MiB (well under mode's 32 MiB InputLimits)
+	maxGrepContext             = 10
+	maxGrepFileBytes           = 16 * 1024 * 1024 // 16 MiB
+	maxGrepLineChars           = 2000
 
 	defaultExecMaxOutput = 4 * 1024 * 1024  // 4 MiB per stream
 	hardExecMaxOutput    = 32 * 1024 * 1024 // 32 MiB per stream
 	execProcessWaitDelay = 2 * time.Second
+)
+
+// Package-level safety caps for fs.grep so unit tests can exercise truncation
+// boundaries deterministically without allocating huge fixtures on disk.
+var (
+	grepMaxScannedFiles = defaultGrepMaxFiles
+	grepMaxHunkLines    = defaultGrepMaxHunkLines
+	grepMaxContextLines = defaultGrepMaxContextLines
+	grepMaxOutputBytes  = defaultGrepMaxOutputBytes
 )
 
 // CodingPreset registers filesystem ("fs"), command execution ("exec"),
@@ -231,6 +245,7 @@ func (w *workspace) fsRead(ctx context.Context, args []any) (any, error) {
 
 	var startLine, endLine int
 	maxBytes := defaultReadMaxBytes
+	numbered := false
 
 	if len(args) >= 2 && args[1] != nil {
 		opts, ok := args[1].(map[string]any)
@@ -261,6 +276,13 @@ func (w *workspace) fsRead(ctx context.Context, args []any) (any, error) {
 			}
 			maxBytes = min(n, hardReadMaxBytes)
 		}
+		if v, exists := opts["numbered"]; exists && v != nil {
+			b, ok := v.(bool)
+			if !ok {
+				return nil, fmt.Errorf("%w: numbered must be a boolean", mode.ErrInvalidArgument)
+			}
+			numbered = b
+		}
 	}
 
 	absPath, displayPath, hops, err := w.guard.ResolvePathWithHopsCtx(ctx, rawPath, false)
@@ -289,11 +311,11 @@ func (w *workspace) fsRead(ctx context.Context, args []any) (any, error) {
 	defer f.Close()
 
 	secrets := w.activeSecrets(ctx)
-	if startLine > 0 || endLine > 0 {
+	if startLine > 0 || endLine > 0 || numbered {
 		if startLine == 0 {
 			startLine = 1
 		}
-		content, truncated, err := readLineRange(ctx, f, startLine, endLine, maxBytes, secrets)
+		content, truncated, err := readLineRange(ctx, f, startLine, endLine, maxBytes, numbered, secrets)
 		if err != nil {
 			return nil, fmt.Errorf("read %q: %w", displayPath, err)
 		}
@@ -371,7 +393,10 @@ func readRedactedBounded(ctx context.Context, r io.Reader, maxBytes int, secrets
 	return string(redacted), truncated, nil
 }
 
-func readLineRange(ctx context.Context, r io.Reader, startLine, endLine, maxBytes int, secrets *SecretScrubber) (string, bool, error) {
+func readLineRange(ctx context.Context, r io.Reader, startLine, endLine, maxBytes int, numbered bool, secrets *SecretScrubber) (string, bool, error) {
+	if secrets != nil && secrets.HasMultilineSecret() {
+		return readLineRangeMultilineSecrets(ctx, r, startLine, endLine, maxBytes, numbered, secrets)
+	}
 	limited := io.LimitReader(r, maxLineScanFileBytes+1)
 	br := bufio.NewReader(limited)
 
@@ -396,10 +421,13 @@ func readLineRange(ctx context.Context, r io.Reader, startLine, endLine, maxByte
 				break
 			}
 			if lineNum >= startLine {
-				// Redact each line BEFORE truncating to maxBytes so a secret at
-				// the truncation boundary never leaks a partial prefix.
+				// Redact each line BEFORE adding line-number prefix or truncating to
+				// maxBytes so a secret at the truncation boundary never leaks a partial prefix.
 				if secrets != nil {
 					line = secrets.Redact(line)
+				}
+				if numbered {
+					line = strconv.Itoa(lineNum) + ": " + line
 				}
 				if out.Len()+len(line) > maxBytes {
 					remaining := maxBytes - out.Len()
@@ -410,6 +438,25 @@ func readLineRange(ctx context.Context, r io.Reader, startLine, endLine, maxByte
 					break
 				}
 				out.WriteString(line)
+				if endLine > 0 && lineNum == endLine {
+					break
+				}
+				if out.Len() == maxBytes {
+					if err != nil {
+						if errors.Is(err, io.EOF) {
+							break
+						}
+						return "", false, err
+					}
+					// Check whether another byte remains within the requested range without
+					// reading an arbitrarily large subsequent line into memory.
+					if _, peekErr := br.Peek(1); peekErr == nil {
+						truncated = true
+					} else if !errors.Is(peekErr, io.EOF) {
+						return "", false, peekErr
+					}
+					break
+				}
 			}
 		}
 		if err != nil {
@@ -421,6 +468,164 @@ func readLineRange(ctx context.Context, r io.Reader, startLine, endLine, maxByte
 	}
 
 	return out.String(), truncated, nil
+}
+
+// readLineRangeMultilineSecrets streams chunks through a secret-lookahead window
+// so registered secrets containing newlines are redacted across line boundaries
+// (preserving newline count so physical line numbers stay aligned) BEFORE lines
+// are split, numbered, or truncated to maxBytes.
+func readLineRangeMultilineSecrets(ctx context.Context, r io.Reader, startLine, endLine, maxBytes int, numbered bool, secrets *SecretScrubber) (string, bool, error) {
+	lookahead := secrets.MaxSecretLen()
+	chunkSize := max(64*1024, lookahead*2)
+	chunk := make([]byte, chunkSize)
+
+	var out bytes.Buffer
+	var pending []byte
+	redactedPos := 0 // bytes in pending[:redactedPos] have already been redacted (except tail overlap)
+	lineNum := 0
+	totalRead := 0
+	hitEOF := false
+	hitScanCap := false
+
+	emitLine := func(line string, hasMoreAfter bool) (done bool, truncated bool) {
+		lineNum++
+		if endLine > 0 && lineNum > endLine {
+			return true, false
+		}
+		if lineNum < startLine {
+			return false, false
+		}
+		if numbered {
+			line = strconv.Itoa(lineNum) + ": " + line
+		}
+		if out.Len()+len(line) > maxBytes {
+			remaining := maxBytes - out.Len()
+			if remaining > 0 {
+				out.Write(truncateUTF8Bytes([]byte(line), remaining))
+			}
+			return true, true
+		}
+		out.WriteString(line)
+		if endLine > 0 && lineNum == endLine {
+			return true, false
+		}
+		if out.Len() == maxBytes {
+			return true, hasMoreAfter
+		}
+		return false, false
+	}
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", false, err
+		}
+		if !hitEOF && !hitScanCap {
+			want := min(len(chunk), maxLineScanFileBytes+1-totalRead)
+			if want <= 0 {
+				hitScanCap = true
+			} else {
+				n, err := r.Read(chunk[:want])
+				if n > 0 {
+					if totalRead+n > maxLineScanFileBytes {
+						keep := maxLineScanFileBytes - totalRead
+						if keep > 0 {
+							pending = append(pending, chunk[:keep]...)
+						}
+						totalRead = maxLineScanFileBytes + 1
+						hitScanCap = true
+					} else {
+						pending = append(pending, chunk[:n]...)
+						totalRead += n
+					}
+				}
+				if err != nil {
+					if errors.Is(err, io.EOF) {
+						hitEOF = true
+					} else {
+						return "", false, err
+					}
+				}
+			}
+		}
+
+		// Redact only the newly arrived tail plus lookahead overlap in O(chunk) time
+		// rather than rescanning the entire pending buffer on every read.
+		winStart := max(0, redactedPos-lookahead)
+		for winStart > 0 && !utf8.RuneStart(pending[winStart]) {
+			winStart--
+		}
+		tail := secrets.RedactPreservingLines(string(pending[winStart:]))
+		if hitScanCap && !hitEOF {
+			tail = secrets.RedactTrailingPrefix(tail)
+		}
+		pending = append(pending[:winStart], tail...)
+		redactedPos = len(pending)
+
+		safeEnd := len(pending)
+		if !hitEOF && !hitScanCap {
+			safeEnd = len(pending) - lookahead
+			if safeEnd < 0 {
+				safeEnd = 0
+			}
+			for safeEnd > 0 && !utf8.RuneStart(pending[safeEnd]) {
+				safeEnd--
+			}
+		}
+
+		// Peel complete lines strictly within pending[:safeEnd].
+		consumed := 0
+		for consumed < safeEnd {
+			nl := bytes.IndexByte(pending[consumed:safeEnd], '\n')
+			if nl < 0 {
+				break
+			}
+			line := string(pending[consumed : consumed+nl+1])
+			consumed += nl + 1
+
+			hasMore := len(pending)-consumed > 0 || !hitEOF
+			if done, trunc := emitLine(line, hasMore); done {
+				return out.String(), trunc, nil
+			}
+		}
+		if consumed > 0 {
+			remaining := copy(pending, pending[consumed:])
+			pending = pending[:remaining]
+			redactedPos = max(0, redactedPos-consumed)
+			safeEnd -= consumed
+		}
+
+		// Handle very long single lines without '\n' in bounded O(1) memory:
+		// - If we are still before startLine, discard already-redacted prefix bytes
+		//   (preserving lookahead) so pending never grows unboundedly.
+		// - If we are at/after startLine and have enough safe bytes to fill the
+		//   remaining maxBytes budget, emit immediately and stop.
+		if !hitEOF && !hitScanCap && safeEnd > 0 {
+			if lineNum+1 < startLine {
+				remaining := copy(pending, pending[safeEnd:])
+				pending = pending[:remaining]
+				redactedPos = max(0, redactedPos-safeEnd)
+			} else if safeEnd > maxBytes-out.Len() {
+				line := string(pending[:safeEnd])
+				if numbered {
+					line = strconv.Itoa(lineNum+1) + ": " + line
+				}
+				remBudget := maxBytes - out.Len()
+				if remBudget > 0 {
+					out.Write(truncateUTF8Bytes([]byte(line), remBudget))
+				}
+				return out.String(), true, nil
+			}
+		}
+
+		if hitEOF || hitScanCap {
+			if len(pending) > 0 {
+				if done, trunc := emitLine(string(pending), hitScanCap && !hitEOF); done {
+					return out.String(), trunc, nil
+				}
+			}
+			return out.String(), hitScanCap && !hitEOF, nil
+		}
+	}
 }
 
 func (w *workspace) fsWrite(ctx context.Context, args []any) (any, error) {
@@ -759,6 +964,11 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 	useRegex := false
 	caseInsensitive := false
 	maxMatches := defaultGrepMaxMatches
+	grepMode := "content"
+	contextLines := 0
+	offset := 0
+	noIgnore := false
+	rawGlob := ""
 
 	if len(args) >= 2 && args[1] != nil {
 		opts, ok := args[1].(map[string]any)
@@ -795,6 +1005,52 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 			}
 			maxMatches = min(n, hardGrepMaxMatches)
 		}
+		if v, exists := opts["glob"]; exists && v != nil {
+			s, ok := v.(string)
+			if !ok {
+				return nil, fmt.Errorf("%w: glob must be a string", mode.ErrInvalidArgument)
+			}
+			if strings.ContainsRune(s, '\x00') {
+				return nil, fmt.Errorf("%w: grep glob pattern contains NUL byte", ErrPathGuardDenied)
+			}
+			rawGlob = s
+		}
+		if v, exists := opts["context"]; exists && v != nil {
+			n, err := toNonNegativeInt(v, "context")
+			if err != nil {
+				return nil, err
+			}
+			if n > maxGrepContext {
+				return nil, fmt.Errorf("%w: context must be between 0 and %d (got %d)", mode.ErrInvalidArgument, maxGrepContext, n)
+			}
+			contextLines = n
+		}
+		if v, exists := opts["mode"]; exists && v != nil {
+			s, ok := v.(string)
+			if !ok {
+				return nil, fmt.Errorf("%w: grep mode must be a string", mode.ErrInvalidArgument)
+			}
+			switch s {
+			case "content", "files", "count":
+				grepMode = s
+			default:
+				return nil, fmt.Errorf("%w: grep mode must be one of \"content\", \"files\", \"count\" (got %q)", mode.ErrInvalidArgument, s)
+			}
+		}
+		if v, exists := opts["offset"]; exists && v != nil {
+			n, err := toNonNegativeInt(v, "offset")
+			if err != nil {
+				return nil, err
+			}
+			offset = n
+		}
+		if v, exists := opts["noIgnore"]; exists && v != nil {
+			b, ok := v.(bool)
+			if !ok {
+				return nil, fmt.Errorf("%w: noIgnore must be a boolean", mode.ErrInvalidArgument)
+			}
+			noIgnore = b
+		}
 	}
 
 	var matcher func(string) bool
@@ -819,6 +1075,11 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 		}
 	}
 
+	globFilter, err := compileGrepGlob(rawGlob)
+	if err != nil {
+		return nil, err
+	}
+
 	absTarget, displayTarget, hops, err := w.guard.ResolvePathWithHopsCtx(ctx, searchPath, true)
 	if err != nil {
 		return nil, err
@@ -835,12 +1096,62 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 		return nil, fmt.Errorf("cannot search %q", displayTarget)
 	}
 
+	secrets := w.activeSecrets(ctx)
+	hasMultilineSecret := secrets != nil && secrets.HasMultilineSecret()
+	activeCWD := w.guard.EffectiveCWD(ctx)
 	matches := make([]any, 0)
+	seenItems := 0
+	scannedFiles := 0
+	emittedContextLines := 0
+	emittedBytes := 0
+	truncated := false
+	truncatedReason := ""
+
+	// emitItem applies deterministic offset/maxMatches pagination with lookahead-by-1
+	// so truncated is true if and only if at least one more result exists past the page.
+	emitItem := func(item any, byteCost int) error {
+		seenItems++
+		if seenItems <= offset {
+			return nil
+		}
+		if len(matches) >= maxMatches {
+			truncated = true
+			truncatedReason = "maxMatches"
+			return errGrepLimitReached
+		}
+		if len(matches) > 0 && emittedBytes+byteCost > grepMaxOutputBytes {
+			truncated = true
+			truncatedReason = "maxOutput"
+			return errGrepLimitReached
+		}
+		emittedBytes += byteCost
+		matches = append(matches, item)
+		return nil
+	}
+
+	formatLine := func(line string) string {
+		text := secrets.Redact(line)
+		if len(text) > maxGrepLineChars {
+			text = string(truncateUTF8Bytes([]byte(text), maxGrepLineChars)) + "..."
+		}
+		return text
+	}
+
 	scanFile := func(filePath, displayPath string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		fi, err := os.Stat(filePath)
 		if err != nil || !fi.Mode().IsRegular() || fi.Size() > maxGrepFileBytes {
 			return nil
 		}
+		if scannedFiles >= grepMaxScannedFiles {
+			truncated = true
+			truncatedReason = "maxFiles"
+			return errGrepLimitReached
+		}
+		scannedFiles++
+
 		f, err := os.Open(filePath)
 		if err != nil {
 			return nil
@@ -856,84 +1167,422 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 		if bytes.IndexByte(data[:probeLen], 0) >= 0 {
 			return nil
 		}
+		if hasMultilineSecret {
+			data = []byte(secrets.RedactPreservingLines(string(data)))
+		}
 
-		scanner := bufio.NewScanner(bytes.NewReader(data))
-		scanner.Buffer(make([]byte, 0, 64*1024), maxGrepFileBytes)
-		lineNo := 0
-		for scanner.Scan() {
+		switch grepMode {
+		case "files":
+			rem := data
+			for len(rem) > 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				line, next := nextGrepLine(rem)
+				rem = next
+				if matcher(line) {
+					return emitItem(displayPath, len(displayPath)+16)
+				}
+			}
+			return nil
+
+		case "count":
+			var count int64
+			rem := data
+			for len(rem) > 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				line, next := nextGrepLine(rem)
+				rem = next
+				if matcher(line) {
+					count++
+				}
+			}
+			if count > 0 {
+				return emitItem(map[string]any{
+					"path":  displayPath,
+					"count": count,
+				}, len(displayPath)+32)
+			}
+			return nil
+
+		default: // "content"
+			if contextLines == 0 {
+				lineNo := 0
+				rem := data
+				for len(rem) > 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					line, next := nextGrepLine(rem)
+					rem = next
+					lineNo++
+					if matcher(line) {
+						text := formatLine(line)
+						if err := emitItem(map[string]any{
+							"path": displayPath,
+							"line": int64(lineNo),
+							"text": text,
+						}, len(displayPath)+len(text)+48); err != nil {
+							return err
+						}
+					}
+				}
+				return nil
+			}
+
+			// context > 0: stream lines in a single pass with O(contextLines) buffers,
+			// merging overlapping/adjacent context ranges on the fly while bounding total
+			// context lines and output bytes so large matching files never OOM or exceed
+			// mode's cross-boundary InputLimits.
+			type numberedRawLine struct {
+				lineNo int
+				raw    string
+			}
+			prevBuf := make([]numberedRawLine, 0, contextLines)
+			gapBuf := make([]numberedRawLine, 0, contextLines)
+
+			inHunk := false
+			hunkEmitting := false
+			hunkLineCount := 0
+			trailingRemaining := 0
+			hunkStartLine := 0
+			hunkEndLine := 0
+			var hunkMatchLines []any
+			var hunkLines []any
+
+			appendHunkLine := func(ln int, raw string, isMatch bool) bool {
+				ft := formatLine(raw)
+				cost := len(ft) + 48
+				if emittedContextLines >= grepMaxContextLines || emittedBytes+cost > grepMaxOutputBytes {
+					return false
+				}
+				emittedContextLines++
+				emittedBytes += cost
+				if hunkStartLine == 0 {
+					hunkStartLine = ln
+				}
+				hunkEndLine = ln
+				if isMatch {
+					hunkMatchLines = append(hunkMatchLines, int64(ln))
+				}
+				hunkLines = append(hunkLines, map[string]any{
+					"line":  int64(ln),
+					"text":  ft,
+					"match": isMatch,
+				})
+				return true
+			}
+
+			flushHunk := func() {
+				if !inHunk {
+					return
+				}
+				seenItems++
+				if hunkEmitting && len(hunkMatchLines) > 0 {
+					matches = append(matches, map[string]any{
+						"path":       displayPath,
+						"startLine":  int64(hunkStartLine),
+						"endLine":    int64(hunkEndLine),
+						"matchLines": hunkMatchLines,
+						"lines":      hunkLines,
+					})
+				}
+				inHunk = false
+				hunkEmitting = false
+				hunkLineCount = 0
+				trailingRemaining = 0
+				hunkStartLine = 0
+				hunkEndLine = 0
+				hunkMatchLines = nil
+				hunkLines = nil
+				gapBuf = gapBuf[:0]
+			}
+
+			hitOutputCap := func() error {
+				if hunkEmitting && len(hunkMatchLines) > 0 {
+					flushHunk()
+				}
+				truncated = true
+				truncatedReason = "maxOutput"
+				return errGrepLimitReached
+			}
+
+			openNewHunk := func(matchLineNo int, rawLine string, before []numberedRawLine) error {
+				if seenItems >= offset && len(matches) >= maxMatches {
+					truncated = true
+					truncatedReason = "maxMatches"
+					return errGrepLimitReached
+				}
+				inHunk = true
+				hunkEmitting = seenItems >= offset
+				hunkLineCount = len(before) + 1
+				if hunkEmitting {
+					emittedBytes += len(displayPath) + 64
+					for _, pl := range before {
+						if !appendHunkLine(pl.lineNo, pl.raw, false) {
+							return hitOutputCap()
+						}
+					}
+					if !appendHunkLine(matchLineNo, rawLine, true) {
+						return hitOutputCap()
+					}
+				}
+				trailingRemaining = contextLines
+				return nil
+			}
+
+			lineNo := 0
+			rem := data
+			for len(rem) > 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				rawLine, next := nextGrepLine(rem)
+				rem = next
+				lineNo++
+
+				if matcher(rawLine) {
+					if !inHunk {
+						if err := openNewHunk(lineNo, rawLine, prevBuf); err != nil {
+							return err
+						}
+						prevBuf = prevBuf[:0]
+					} else if hunkLineCount+len(gapBuf)+1 > grepMaxHunkLines {
+						// Deterministically split oversized merged hunks into consecutive
+						// paginated hunks (applied identically while skipping offset and
+						// while emitting) so callers can page through every match cleanly.
+						savedGap := slices.Clone(gapBuf)
+						flushHunk()
+						if err := openNewHunk(lineNo, rawLine, savedGap); err != nil {
+							return err
+						}
+					} else {
+						// Merging into an already-open hunk (overlapping or directly adjacent).
+						hunkLineCount += len(gapBuf) + 1
+						if hunkEmitting {
+							// Verify the bridged gap lines plus this match line fit within both
+							// line and byte budgets so we never append orphan trailing gap lines.
+							if emittedContextLines+len(gapBuf)+1 > grepMaxContextLines {
+								return hitOutputCap()
+							}
+							formattedGap := make([]string, len(gapBuf))
+							neededBytes := 0
+							for i, gl := range gapBuf {
+								ft := formatLine(gl.raw)
+								formattedGap[i] = ft
+								neededBytes += len(ft) + 48
+							}
+							formattedMatch := formatLine(rawLine)
+							neededBytes += len(formattedMatch) + 48
+							if emittedBytes+neededBytes > grepMaxOutputBytes {
+								return hitOutputCap()
+							}
+							for i, gl := range gapBuf {
+								emittedContextLines++
+								emittedBytes += len(formattedGap[i]) + 48
+								hunkEndLine = gl.lineNo
+								hunkLines = append(hunkLines, map[string]any{
+									"line":  int64(gl.lineNo),
+									"text":  formattedGap[i],
+									"match": false,
+								})
+							}
+							emittedContextLines++
+							emittedBytes += len(formattedMatch) + 48
+							hunkEndLine = lineNo
+							hunkMatchLines = append(hunkMatchLines, int64(lineNo))
+							hunkLines = append(hunkLines, map[string]any{
+								"line":  int64(lineNo),
+								"text":  formattedMatch,
+								"match": true,
+							})
+						}
+						gapBuf = gapBuf[:0]
+						trailingRemaining = contextLines
+					}
+					continue
+				}
+
+				// Non-matching line.
+				if inHunk {
+					if trailingRemaining > 0 && hunkLineCount < grepMaxHunkLines {
+						hunkLineCount++
+						if hunkEmitting {
+							if !appendHunkLine(lineNo, rawLine, false) {
+								return hitOutputCap()
+							}
+						}
+						trailingRemaining--
+					} else if trailingRemaining > 0 {
+						// Current hunk reached grepMaxHunkLines during trailing context:
+						// close it cleanly and begin tracking prevBuf for any later match.
+						flushHunk()
+						prevBuf = append(prevBuf[:0], numberedRawLine{lineNo: lineNo, raw: rawLine})
+					} else if len(gapBuf) < contextLines {
+						gapBuf = append(gapBuf, numberedRawLine{lineNo: lineNo, raw: rawLine})
+					} else {
+						// More than contextLines non-matching lines after the open hunk's end:
+						// any future match is guaranteed not to overlap or be adjacent.
+						// Shift last contextLines of (gapBuf + current) into prevBuf before flushing.
+						prevBuf = prevBuf[:0]
+						if contextLines > 1 {
+							prevBuf = append(prevBuf, gapBuf[1:]...)
+						}
+						prevBuf = append(prevBuf, numberedRawLine{lineNo: lineNo, raw: rawLine})
+						flushHunk()
+					}
+				} else {
+					if len(prevBuf) == contextLines {
+						copy(prevBuf, prevBuf[1:])
+						prevBuf[contextLines-1] = numberedRawLine{lineNo: lineNo, raw: rawLine}
+					} else {
+						prevBuf = append(prevBuf, numberedRawLine{lineNo: lineNo, raw: rawLine})
+					}
+				}
+			}
+
+			if inHunk {
+				flushHunk()
+			}
+			return nil
+		}
+	}
+
+	buildResult := func() map[string]any {
+		res := map[string]any{
+			"mode":      grepMode,
+			"matches":   matches,
+			"offset":    int64(offset),
+			"truncated": truncated,
+		}
+		if truncated && truncatedReason != "" {
+			res["truncatedReason"] = truncatedReason
+		}
+		return res
+	}
+
+	if !info.IsDir() {
+		// Match against filepath.Base(absTarget) — i.e., path relative to the target's
+		// containing directory — for consistent, CWD-independent semantics with directory grep.
+		if globFilter == nil || globFilter.Match(filepath.Base(absTarget)) {
+			err := scanFile(absTarget, displayTarget)
+			if err != nil && !errors.Is(err, errGrepLimitReached) {
+				return nil, err
+			}
+		}
+		return buildResult(), nil
+	}
+
+	var ignoreStack *gitignoreStack
+	if !noIgnore {
+		ignoreStack = loadAncestorGitignores(w.guard, absTarget)
+	}
+
+	var walkDir func(dir string) error
+	walkDir = func(dir string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		pushed := false
+		if ignoreStack != nil {
+			pushed = ignoreStack.PushDir(w.guard, dir)
+		}
+		if pushed {
+			defer ignoreStack.Pop()
+		}
+
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return nil
+		}
+		// os.ReadDir sorts entries by lexical UTF-8 filename order, guaranteeing
+		// stable deterministic traversal order across platforms.
+		for _, d := range entries {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			lineNo++
-			line := scanner.Text()
-			if matcher(line) {
-				text := w.activeSecrets(ctx).Redact(line)
-				if len(text) > maxGrepLineChars {
-					text = string(truncateUTF8Bytes([]byte(text), maxGrepLineChars)) + "..."
+			name := d.Name()
+			full := filepath.Join(dir, name)
+			isDir := d.IsDir()
+
+			// Always skip .git internals; skip node_modules by default unless noIgnore is set.
+			if isDir && strings.EqualFold(name, ".git") {
+				continue
+			}
+			if isDir && !noIgnore && strings.EqualFold(name, "node_modules") {
+				continue
+			}
+
+			// PathGuard confinement and sensitive-path rules ALWAYS apply, even with noIgnore: true.
+			if !w.guard.EntryAllowed(full, d) {
+				continue
+			}
+			if w.guard.IsSensitiveForTraversal(full) {
+				continue
+			}
+			isLink := d.Type()&(os.ModeSymlink|fs.ModeIrregular) != 0
+			if isLink {
+				resolved, evalErr := filepath.EvalSymlinks(full)
+				if evalErr != nil {
+					continue
 				}
-				matches = append(matches, map[string]any{
-					"path": displayPath,
-					"line": int64(lineNo),
-					"text": text,
-				})
-				if len(matches) >= maxMatches {
-					return errGrepLimitReached
+				if w.guard.IsSensitiveForTraversal(resolved) {
+					continue
 				}
+			}
+
+			// Respect .gitignore rules (including nested .gitignore & negation) unless noIgnore is true.
+			if ignoreStack != nil && ignoreStack.IsIgnored(full, isDir) {
+				continue
+			}
+
+			if isDir {
+				// Never descend into symlink/junction directories (matches filepath.WalkDir).
+				if isLink {
+					continue
+				}
+				if err := walkDir(full); err != nil {
+					return err
+				}
+				continue
+			}
+
+			if globFilter != nil {
+				rel, relErr := filepath.Rel(absTarget, full)
+				if relErr != nil || !globFilter.Match(filepath.ToSlash(rel)) {
+					continue
+				}
+			}
+
+			if err := scanFile(full, w.guard.displayPath(full, activeCWD)); err != nil {
+				return err
 			}
 		}
 		return nil
 	}
 
-	if !info.IsDir() {
-		err := scanFile(absTarget, displayTarget)
-		if err != nil && !errors.Is(err, errGrepLimitReached) {
-			return nil, err
-		}
-		return matches, nil
-	}
-
-	walkErr := filepath.WalkDir(absTarget, func(path string, d fs.DirEntry, walkErr error) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if walkErr != nil {
-			return nil
-		}
-		if path == absTarget {
-			return nil
-		}
-		if d.IsDir() && (strings.EqualFold(d.Name(), ".git") || strings.EqualFold(d.Name(), "node_modules")) {
-			return filepath.SkipDir
-		}
-		if !w.guard.EntryAllowed(path, d) {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if w.guard.IsSensitiveForTraversal(path) {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if d.IsDir() {
-			return nil
-		}
-		// Resolve symlinks to files before reading so a symlink to .env or ~/.ssh/id_rsa is skipped.
-		if d.Type()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
-			if resolved, evalErr := filepath.EvalSymlinks(path); evalErr == nil {
-				if w.guard.IsSensitiveForTraversal(resolved) {
-					return nil
-				}
-			}
-		}
-		return scanFile(path, w.guard.displayPath(path, w.guard.EffectiveCWD(ctx)))
-	})
+	walkErr := walkDir(absTarget)
 	if walkErr != nil && !errors.Is(walkErr, errGrepLimitReached) {
 		return nil, walkErr
 	}
-	return matches, nil
+	return buildResult(), nil
+}
+
+func nextGrepLine(data []byte) (string, []byte) {
+	idx := bytes.IndexByte(data, '\n')
+	var raw, rest []byte
+	if idx < 0 {
+		raw = data
+	} else {
+		raw = data[:idx]
+		rest = data[idx+1:]
+	}
+	if len(raw) > 0 && raw[len(raw)-1] == '\r' {
+		raw = raw[:len(raw)-1]
+	}
+	return string(raw), rest
 }
 
 var errGrepLimitReached = errors.New("grep match limit reached")

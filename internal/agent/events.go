@@ -29,6 +29,8 @@ const (
 	EventPermissionReply EventType = "permission_reply"
 	// EventLimitReminder reports a near-MaxSteps convergence soft reminder or final-step wrap-up (doro extension).
 	EventLimitReminder EventType = "limit_reminder"
+	// EventLoopGuard reports a deterministic repetitive-loop warning without terminating the turn (doro extension).
+	EventLoopGuard EventType = "loop_guard"
 	// EventStreamRetry reports a bounded backoff retry after a transient model stream error (doro extension).
 	EventStreamRetry EventType = "stream_retry"
 	// EventUsage reports actual model name and nullable provider token usage (doro extension).
@@ -64,6 +66,7 @@ type Event struct {
 	PermissionRequest *PermissionRequestEvent `json:"permission_request,omitempty"`
 	PermissionReply   *PermissionReplyEvent   `json:"permission_reply,omitempty"`
 	LimitReminder     *LimitReminderEvent     `json:"limit_reminder,omitempty"`
+	LoopGuard         *LoopGuardEvent         `json:"loop_guard,omitempty"`
 	StreamRetry       *StreamRetryEvent       `json:"stream_retry,omitempty"`
 	Usage             *UsageEvent             `json:"usage,omitempty"`
 	TurnEnd           *TurnEndEvent           `json:"turn_end,omitempty"`
@@ -82,6 +85,8 @@ type ToolCallStartEvent struct {
 type ToolCallResultEvent struct {
 	CallID         string          `json:"call_id"`
 	ToolName       string          `json:"tool_name"`
+	Index          int64           `json:"index,omitempty"`
+	VMGeneration   int             `json:"vm_generation,omitempty"`
 	Status         string          `json:"status"`
 	IsError        bool            `json:"is_error,omitempty"`
 	HasResult      bool            `json:"has_result"`
@@ -138,6 +143,27 @@ type LimitReminderEvent struct {
 	FinalStep      bool   `json:"final_step,omitempty"`
 	ToolsDisabled  bool   `json:"tools_disabled,omitempty"`
 	Message        string `json:"message"`
+}
+
+// LoopGuardReason identifies which deterministic loop condition fired.
+type LoopGuardReason string
+
+const (
+	// LoopGuardRepeatedCall indicates 3+ consecutive identical normalized code+inputs calls with unchanged results.
+	LoopGuardRepeatedCall LoopGuardReason = "repeated_call"
+	// LoopGuardRepeatedError indicates 3+ consecutive identical error kind+message outcomes.
+	LoopGuardRepeatedError LoopGuardReason = "repeated_error"
+)
+
+// LoopGuardEvent records a warn-only deterministic repetition reminder emitted
+// without terminating the turn.
+type LoopGuardEvent struct {
+	Reason    LoopGuardReason `json:"reason"`
+	Count     int             `json:"count"`
+	CallID    string          `json:"call_id,omitempty"`
+	ToolName  string          `json:"tool_name,omitempty"`
+	ErrorKind string          `json:"error_kind,omitempty"`
+	Message   string          `json:"message"`
 }
 
 // StreamRetryEvent records a bounded retry attempt after a transient model stream error.

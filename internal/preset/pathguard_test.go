@@ -213,13 +213,22 @@ func TestPathGuardCustomPatternsAndAllowlistWithSymlinkSafety(t *testing.T) {
 		}
 	}
 
-	// 3. Recursive fs.grep skips protected files (.env, secrets/db.yaml, app.token) without leaking secrets.
-	rGrep, err := sess.Submit(ctx, mode.Request{Code: `await require("fs").grep("secret", { caseInsensitive: true })`})
-	if err != nil {
-		t.Fatalf("fs.grep failed: %v (res=%+v)", err, rGrep)
-	}
-	if matches := rGrep.Value.([]any); len(matches) != 0 {
-		t.Fatalf("fs.grep leaked protected file content: %#v", matches)
+	// 3. Recursive fs.grep (with and without noIgnore) skips protected files (.env, secrets/db.yaml, app.token) without leaking secrets.
+	for _, code := range []string{
+		`await require("fs").grep("secret", { caseInsensitive: true })`,
+		`await require("fs").grep("secret", { caseInsensitive: true, noIgnore: true })`,
+	} {
+		rGrep, err := sess.Submit(ctx, mode.Request{Code: code})
+		if err != nil {
+			t.Fatalf("fs.grep (%s) failed: %v (res=%+v)", code, err, rGrep)
+		}
+		resMap, ok := rGrep.Value.(map[string]any)
+		if !ok {
+			t.Fatalf("fs.grep (%s) expected object result, got %#v", code, rGrep.Value)
+		}
+		if matches := resMap["matches"].([]any); len(matches) != 0 {
+			t.Fatalf("fs.grep (%s) leaked protected file content: %#v", code, matches)
+		}
 	}
 
 	// 4. Symlink inside allowlisted directory pointing to .env MUST STILL be blocked!
@@ -479,8 +488,8 @@ func TestCodingPresetWidenedSafetyValves(t *testing.T) {
 				readBytes: rd.bytes,
 				readTruncated: rd.truncated,
 				listCount: listed.length,
-				bigGrepCount: bigGrep.length,
-				manyMatchCount: manyMatches.length,
+				bigGrepCount: bigGrep.matches.length,
+				manyMatchCount: manyMatches.matches.length,
 			})
 		`,
 	})
@@ -828,7 +837,7 @@ func TestFsReadGrepRedactsActiveSecretAndFsListHidesSensitiveFiles(t *testing.T)
 			({
 				content: rd.content,
 				bytes: rd.bytes,
-				grepText: gr[0].text,
+				grepText: gr.matches[0].text,
 				lsNames: ls.map(e => e.name),
 				lsRecNames: lsRec.map(e => e.name),
 			})

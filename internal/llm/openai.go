@@ -48,7 +48,13 @@ func (c *openAIClient) resolveCapabilities(model string) (Capabilities, error) {
 	if m == "" {
 		m = strings.TrimSpace(c.cfg.Model)
 	}
-	base := MergeCapabilities(DefaultCapabilities(ProtocolOpenAI, m), c.cfg.Capabilities)
+	baseCaps := DefaultCapabilities(ProtocolOpenAI, m)
+	if baseCaps.IsEmpty() {
+		if short := openAIBaseModelName(m); short != "" && short != strings.ToLower(m) {
+			baseCaps = DefaultCapabilities(ProtocolOpenAI, short)
+		}
+	}
+	base := MergeCapabilities(baseCaps, c.cfg.Capabilities)
 	if c.capsResolver != nil {
 		ov := c.capsResolver(m)
 		if err := ov.Validate(); err != nil {
@@ -81,25 +87,39 @@ func (c *openAIClient) resolveCompat(model string) (CompatConfig, error) {
 	return eff, nil
 }
 
-func defaultOpenAICompat(model string) CompatConfig {
-	m := strings.ToLower(strings.TrimSpace(model))
-	base := m
+func openAIBaseModelName(model string) string {
+	base := strings.ToLower(strings.TrimSpace(model))
 	if idx := strings.LastIndex(base, "/"); idx >= 0 {
 		base = base[idx+1:]
 	}
+	return base
+}
+
+func defaultOpenAICompat(model string) CompatConfig {
+	base := openAIBaseModelName(model)
 
 	maxTokensField := "max_tokens"
 	if isOpenAIReasoningModelName(base) {
 		maxTokensField = "max_completion_tokens"
 	}
 
-	devRole := false
+	reasoningEffortField := "reasoning_effort"
+	if base == "o1-mini" || strings.HasPrefix(base, "o1-mini-") || base == "o1-preview" || strings.HasPrefix(base, "o1-preview-") {
+		reasoningEffortField = "none"
+	}
+
+	// OpenAI o1/o3/o4/gpt-5 models expect the "developer" role (o1/o3-mini reject "system"),
+	// except legacy o1-mini/o1-preview. Explicit compat.supports_developer_role always overrides.
+	devRole := isOpenAIReasoningModelName(base) &&
+		base != "o1-mini" && !strings.HasPrefix(base, "o1-mini-") &&
+		base != "o1-preview" && !strings.HasPrefix(base, "o1-preview-")
+
 	streamUsage := true
 	preserveTurnReasoning := strings.HasPrefix(base, "deepseek-reasoner") || strings.HasPrefix(base, "deepseek-r1")
 
 	return CompatConfig{
 		MaxTokensField:        maxTokensField,
-		ReasoningEffortField:  "reasoning_effort",
+		ReasoningEffortField:  reasoningEffortField,
 		ReasoningContentField: "reasoning_content",
 		SupportsDeveloperRole: &devRole,
 		SupportsStreamUsage:   &streamUsage,
@@ -109,6 +129,18 @@ func defaultOpenAICompat(model string) CompatConfig {
 
 func isOpenAIReasoningModelName(base string) bool {
 	for _, prefix := range []string{"o1", "o3", "o4", "gpt-5"} {
+		if base == prefix || strings.HasPrefix(base, prefix+"-") || strings.HasPrefix(base, prefix+"_") || strings.HasPrefix(base, prefix+".") {
+			return true
+		}
+	}
+	return false
+}
+
+// isOpenAILegacyOSeriesModel reports whether base is an OpenAI o1/o3/o4 model
+// whose Chat Completions reasoning_effort parameter only accepts low/medium/high
+// (rejecting "none", "minimal", and "xhigh").
+func isOpenAILegacyOSeriesModel(base string) bool {
+	for _, prefix := range []string{"o1", "o3", "o4"} {
 		if base == prefix || strings.HasPrefix(base, prefix+"-") || strings.HasPrefix(base, prefix+"_") || strings.HasPrefix(base, prefix+".") {
 			return true
 		}
@@ -270,11 +302,7 @@ func (c *openAIClient) buildPayload(req Request) (openAIRequest, CompatConfig, e
 	preserveReasoning := compat.PreserveTurnReasoning != nil && *compat.PreserveTurnReasoning && compat.ReasoningContentField != "none"
 	lastUserIdx := -1
 	if preserveReasoning {
-		for i, m := range req.Messages {
-			if m.Role == RoleUser {
-				lastUserIdx = i
-			}
-		}
+		lastUserIdx = activeTurnUserIndex(req.Messages)
 	}
 
 	var msgs []openAIMessage
@@ -392,14 +420,36 @@ func (c *openAIClient) buildPayload(req Request) (openAIRequest, CompatConfig, e
 		}
 	}
 	if compat.ReasoningEffortField != "none" {
-		out.ReasoningEffort = mapOpenAIWireEffort(eff, caps)
+		out.ReasoningEffort = mapOpenAIWireEffort(model, eff, caps)
 	}
 	return out, compat, nil
 }
 
+// activeTurnUserIndex returns the index of the RoleUser message that started the
+// active user turn. Synthetic RoleUser reminders appended immediately after a
+// RoleTool message (e.g. agent.Loop budget/convergence notices during an ongoing
+// tool-call chain) do not reset the active turn boundary.
+func activeTurnUserIndex(msgs []Message) int {
+	lastRealUser := -1
+	for i, m := range msgs {
+		if m.Role != RoleUser {
+			continue
+		}
+		prev := i - 1
+		for prev >= 0 && msgs[prev].Role == RoleUser {
+			prev--
+		}
+		if prev >= 0 && msgs[prev].Role == RoleTool {
+			continue
+		}
+		lastRealUser = i
+	}
+	return lastRealUser
+}
+
 // openAIThinkingContent extracts ordered reasoning text from BlockThinking blocks
-// belonging to ProtocolOpenAI (or protocol-neutral blocks), strictly excluding
-// foreign-protocol thinking blocks (e.g. Anthropic) for cross-protocol isolation.
+// belonging to ProtocolOpenAI or protocol-neutral blocks (Protocol == ""),
+// excluding blocks explicitly tagged with a foreign protocol (e.g. Anthropic).
 func openAIThinkingContent(m Message) string {
 	var first string
 	var sb strings.Builder
@@ -428,16 +478,21 @@ func openAIThinkingContent(m Message) string {
 	return sb.String()
 }
 
-func mapOpenAIWireEffort(eff ReasoningEffort, caps Capabilities) string {
+func mapOpenAIWireEffort(model string, eff ReasoningEffort, caps Capabilities) string {
+	legacyO := isOpenAILegacyOSeriesModel(openAIBaseModelName(model))
 	switch eff.Effective() {
 	case EffortDefault:
 		return ""
 	case EffortOff:
-		if caps.Reasoning.IsUnsupported() {
+		// Non-reasoning models and OpenAI o1/o3/o4 models reject reasoning_effort="none".
+		if caps.Reasoning.IsUnsupported() || legacyO {
 			return ""
 		}
 		return "none"
 	case EffortMinimal:
+		if legacyO {
+			return "low"
+		}
 		return "minimal"
 	case EffortLow:
 		return "low"
@@ -446,6 +501,9 @@ func mapOpenAIWireEffort(eff ReasoningEffort, caps Capabilities) string {
 	case EffortHigh:
 		return "high"
 	case EffortXHigh:
+		if legacyO {
+			return "high"
+		}
 		return "xhigh"
 	default:
 		return ""

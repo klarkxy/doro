@@ -91,11 +91,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 			}
 			if cs, ok := c.(llm.CompatResolverSetter); ok {
 				cs.SetCompatResolver(func(m string) llm.CompatConfig {
-					compat := (llm.CompatConfig{}).Merge(mcForCaps.Compat)
-					if opt, ok := mcForCaps.lookupModelOption(strings.TrimSpace(m)); ok && opt.Compat != nil {
-						compat = compat.Merge(*opt.Compat)
-					}
-					return compat
+					return resolveCompatOverlayForModel(mcForCaps, m)
 				})
 			}
 			client = c
@@ -581,6 +577,14 @@ func (r *printModeWindowRunner) Execute(ctx context.Context, req agent.ExecReque
 		r.debugRec.Record(ev)
 	}
 	return out, err
+}
+
+func resolveCompatOverlayForModel(mc ModelConfig, model string) llm.CompatConfig {
+	compat := (llm.CompatConfig{}).Merge(mc.Compat)
+	if opt, ok := mc.lookupModelOption(strings.TrimSpace(model)); ok && opt.Compat != nil {
+		compat = compat.Merge(*opt.Compat)
+	}
+	return compat
 }
 
 func jsonEncoderLine(w io.Writer) func(any) error {

@@ -462,26 +462,24 @@ func TestOpenAICompatSwitchesAndEffortMapping(t *testing.T) {
 		}
 	})
 
-	t.Run("developer role, max_completion_tokens, and effort levels default vs off vs high", func(t *testing.T) {
-		handler := NewMockHandler(okStep, okStep, okStep, okStep)
+	t.Run("o3-mini defaults to developer role and max_completion_tokens and clamps legacy effort levels", func(t *testing.T) {
+		handler := NewMockHandler(okStep, okStep, okStep, okStep, okStep)
 		srv := httptest.NewServer(handler)
 		defer srv.Close()
 
+		// Zero explicit Compat: o3-mini must automatically use developer role & max_completion_tokens!
 		client, err := NewClient(Config{
 			Protocol:  ProtocolOpenAI,
 			BaseURL:   srv.URL,
 			Model:     "o3-mini",
 			APIKey:    NewSecret("sk-o3"),
 			MaxTokens: 2048,
-			Compat: CompatConfig{
-				SupportsDeveloperRole: boolPtr(true),
-			},
 		}, WithHTTPClient(srv.Client()))
 		if err != nil {
 			t.Fatalf("NewClient: %v", err)
 		}
 
-		for _, eff := range []ReasoningEffort{EffortDefault, EffortOff, EffortHigh, EffortXHigh} {
+		for _, eff := range []ReasoningEffort{EffortDefault, EffortOff, EffortMinimal, EffortHigh, EffortXHigh} {
 			_, err := client.Stream(context.Background(), Request{
 				System: "dev instructions",
 				Effort: eff,
@@ -496,13 +494,13 @@ func TestOpenAICompatSwitchesAndEffortMapping(t *testing.T) {
 		}
 
 		recs := handler.Recorded()
-		wantEfforts := []string{"", "none", "high", "xhigh"}
+		// OpenAI o3-mini only accepts low/medium/high (rejects "none", "minimal", "xhigh").
+		wantEfforts := []string{"", "", "low", "high", "high"}
 		for i, wantEff := range wantEfforts {
 			var raw map[string]any
 			if err := json.Unmarshal(recs[i].Body, &raw); err != nil {
 				t.Fatalf("unmarshal rec[%d]: %v", i, err)
 			}
-			// o3-mini defaults to max_completion_tokens.
 			if raw["max_completion_tokens"] != float64(2048) {
 				t.Fatalf("rec[%d] max_completion_tokens = %v, want 2048", i, raw["max_completion_tokens"])
 			}
@@ -512,12 +510,12 @@ func TestOpenAICompatSwitchesAndEffortMapping(t *testing.T) {
 			gotEff, exists := raw["reasoning_effort"]
 			if wantEff == "" {
 				if exists {
-					t.Fatalf("rec[%d] EffortDefault should omit reasoning_effort, got %v", i, gotEff)
+					t.Fatalf("rec[%d] should omit reasoning_effort, got %v", i, gotEff)
 				}
 			} else if gotEff != wantEff {
 				t.Fatalf("rec[%d] reasoning_effort = %v, want %q", i, gotEff, wantEff)
 			}
-			// Both req.System and RoleSystem messages must use "developer" role.
+			// Both req.System and RoleSystem messages must default to "developer" role on o3-mini.
 			msgs := raw["messages"].([]any)
 			if msgs[0].(map[string]any)["role"] != "developer" || msgs[1].(map[string]any)["role"] != "developer" {
 				t.Fatalf("rec[%d] expected developer role for system messages: %#v", i, msgs)
@@ -525,21 +523,88 @@ func TestOpenAICompatSwitchesAndEffortMapping(t *testing.T) {
 		}
 	})
 
-	t.Run("EffortOff on non-reasoning gpt-4o omits reasoning_effort", func(t *testing.T) {
-		handler := NewMockHandler(okStep)
-		client, _ := newOpenAITestClient(t, handler, "sk-4o")
-		_, err := client.Stream(context.Background(), Request{
-			Model:    "gpt-4o",
-			Effort:   EffortOff,
-			Messages: []Message{TextMessage(RoleUser, "hi")},
-		}, nil)
+	t.Run("gpt-5 sends full effort spectrum including off->none, minimal, xhigh; o1-mini omits reasoning_effort", func(t *testing.T) {
+		handler := NewMockHandler(okStep, okStep, okStep, okStep, okStep)
+		srv := httptest.NewServer(handler)
+		defer srv.Close()
+
+		client, err := NewClient(Config{
+			Protocol: ProtocolOpenAI,
+			BaseURL:  srv.URL,
+			Model:    "gpt-5",
+			APIKey:   NewSecret("sk-gpt5"),
+		}, WithHTTPClient(srv.Client()))
 		if err != nil {
-			t.Fatalf("Stream(gpt-4o, EffortOff) failed: %v", err)
+			t.Fatalf("NewClient: %v", err)
 		}
-		var raw map[string]any
-		_ = json.Unmarshal(handler.Recorded()[0].Body, &raw)
-		if _, exists := raw["reasoning_effort"]; exists {
-			t.Fatalf("EffortOff on non-reasoning gpt-4o must omit reasoning_effort: %v", raw)
+
+		for _, eff := range []ReasoningEffort{EffortDefault, EffortOff, EffortMinimal, EffortXHigh} {
+			if _, err := client.Stream(context.Background(), Request{
+				System:   "sys",
+				Effort:   eff,
+				Messages: []Message{TextMessage(RoleUser, "hi")},
+			}, nil); err != nil {
+				t.Fatalf("gpt-5 Stream(%q): %v", eff, err)
+			}
+		}
+		// o1-mini defaults reasoning_effort_field=none and supports_developer_role=false.
+		if _, err := client.Stream(context.Background(), Request{
+			Model:    "o1-mini",
+			System:   "sys",
+			Effort:   EffortHigh,
+			Messages: []Message{TextMessage(RoleUser, "hi")},
+		}, nil); err != nil {
+			t.Fatalf("o1-mini Stream: %v", err)
+		}
+
+		recs := handler.Recorded()
+		wantGPT5 := []string{"", "none", "minimal", "xhigh"}
+		for i, want := range wantGPT5 {
+			var raw map[string]any
+			_ = json.Unmarshal(recs[i].Body, &raw)
+			got, exists := raw["reasoning_effort"]
+			if want == "" && exists {
+				t.Fatalf("gpt-5 rec[%d] should omit reasoning_effort, got %v", i, got)
+			} else if want != "" && got != want {
+				t.Fatalf("gpt-5 rec[%d] reasoning_effort = %v, want %q", i, got, want)
+			}
+		}
+		var rawO1Mini map[string]any
+		_ = json.Unmarshal(recs[4].Body, &rawO1Mini)
+		if _, exists := rawO1Mini["reasoning_effort"]; exists {
+			t.Fatalf("o1-mini must omit reasoning_effort by default, got %v", rawO1Mini)
+		}
+		if rawO1Mini["messages"].([]any)[0].(map[string]any)["role"] != "system" {
+			t.Fatalf("o1-mini must default to system role, got %v", rawO1Mini["messages"])
+		}
+	})
+
+	t.Run("EffortOff and EffortHigh on gpt-4o and namespaced openai/gpt-4o behave identically", func(t *testing.T) {
+		handler := NewMockHandler(okStep, okStep)
+		client, _ := newOpenAITestClient(t, handler, "sk-4o")
+		for _, m := range []string{"gpt-4o", "openai/gpt-4o"} {
+			if _, err := client.Stream(context.Background(), Request{
+				Model:    m,
+				Effort:   EffortOff,
+				Messages: []Message{TextMessage(RoleUser, "hi")},
+			}, nil); err != nil {
+				t.Fatalf("Stream(%s, EffortOff) failed: %v", m, err)
+			}
+			// Active effort on known non-reasoning model (bare or namespaced) must be rejected locally.
+			if _, err := client.Stream(context.Background(), Request{
+				Model:    m,
+				Effort:   EffortHigh,
+				Messages: []Message{TextMessage(RoleUser, "hi")},
+			}, nil); err == nil {
+				t.Fatalf("Stream(%s, EffortHigh) should be rejected locally", m)
+			}
+		}
+		for i, rec := range handler.Recorded() {
+			var raw map[string]any
+			_ = json.Unmarshal(rec.Body, &raw)
+			if _, exists := raw["reasoning_effort"]; exists {
+				t.Fatalf("rec[%d] EffortOff on non-reasoning model must omit reasoning_effort: %v", i, raw)
+			}
 		}
 	})
 }
@@ -640,8 +705,10 @@ func TestOpenAIDeepSeekMultiTurnToolCallReasoningReplay(t *testing.T) {
 
 	history = append(history, r2.Message(), ToolResultMessage("call_2", "run_code", "4", false))
 
-	// Step 3 (final answer for turn 1)
-	r3, err := client.Stream(ctx, Request{Messages: history}, nil)
+	// Step 3 (final answer for turn 1) WITH a synthetic trailing RoleUser budget reminder
+	// appended after ToolResult (mirroring agent.Loop near MaxSteps): active-turn reasoning MUST STILL replay!
+	step3Msgs := append(CloneMessages(history), TextMessage(RoleUser, "[System budget notice] 1 step remaining; wrap up."))
+	r3, err := client.Stream(ctx, Request{Messages: step3Msgs}, nil)
 	if err != nil {
 		t.Fatalf("step 3 failed: %v", err)
 	}

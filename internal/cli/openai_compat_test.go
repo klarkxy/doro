@@ -1,27 +1,47 @@
 package cli
 
 import (
-	"context"
 	"encoding/json"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/klarkxy/doro/internal/llm"
 )
 
 func TestOpenAICompatGlobalAndModelOptionsEndToEnd(t *testing.T) {
-	cfgDir := t.TempDir()
-	cfgPath := filepath.Join(cfgDir, "config.json")
-
-	okStep := llm.MockStep{
-		Chunks: []llm.MockChunk{
-			{Data: `{"model":"m","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}`},
-			{Data: `[DONE]`},
-		},
+	homeDir := t.TempDir()
+	wsDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(homeDir, ".doro"), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	handler := llm.NewMockHandler(okStep, okStep)
+
+	// Step 1: gw-default responds with plain text.
+	// Step 2: after doro.set({ model: "gw-reasoning" }), model thinks and calls run_code.
+	// Step 3: model receives tool result (with replayed reasoning_content!) and replies.
+	handler := llm.NewMockHandler(
+		llm.MockStep{
+			Chunks: []llm.MockChunk{
+				{Data: `{"model":"gw-default","choices":[{"index":0,"delta":{"content":"default-ok"},"finish_reason":"stop"}]}`},
+				{Data: `[DONE]`},
+			},
+		},
+		llm.MockStep{
+			Chunks: []llm.MockChunk{
+				{Data: `{"model":"gw-reasoning","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"model-opt-thought"}}]}`},
+				{Data: `{"model":"gw-reasoning","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_r1","type":"function","function":{"name":"run_code","arguments":"{\"code\":\"2+2\"}"}}]},"finish_reason":"tool_calls"}]}`},
+				{Data: `[DONE]`},
+			},
+		},
+		llm.MockStep{
+			Chunks: []llm.MockChunk{
+				{Data: `{"model":"gw-reasoning","choices":[{"index":0,"delta":{"content":"reasoning-ok"},"finish_reason":"stop"}]}`},
+				{Data: `[DONE]`},
+			},
+		},
+	)
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
 
@@ -40,6 +60,7 @@ func TestOpenAICompatGlobalAndModelOptionsEndToEnd(t *testing.T) {
   },
   "model_options": {
     "gw-reasoning": {
+      "effort": "high",
       "capabilities": { "reasoning": true },
       "compat": {
         "max_tokens_field": "max_completion_tokens",
@@ -51,94 +72,77 @@ func TestOpenAICompatGlobalAndModelOptionsEndToEnd(t *testing.T) {
     }
   }
 }`
-	if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(homeDir, ".doro", "config.json"), []byte(cfgJSON), 0o600); err != nil {
 		t.Fatalf("write config.json: %v", err)
 	}
 
-	mc, err := ResolveModelConfigWithOptions(ModelConfigOptions{
-		ConfigPath: cfgPath,
-		Getenv:     emptyEnv,
-	})
-	if err != nil {
-		t.Fatalf("ResolveModelConfigWithOptions: %v", err)
-	}
+	// Drive the REAL interactive window via App.Run (App.LLMClient == nil) so
+	// window_cmd.go's production SetCompatResolver wiring is exercised end-to-end!
+	script := strings.Join([]string{
+		`// ask gw-default`,
+		`doro.set({ model: "gw-reasoning" })`,
+		`// ask gw-reasoning`,
+		`exit(0)`,
+	}, "\n") + "\n"
 
-	// Build a shared multi-model client the exact same way window_cmd.go does.
-	baseCfg := mc.ToBaseLLMConfig()
-	client, err := llm.NewClient(baseCfg,
-		llm.WithHTTPClient(srv.Client()),
-		llm.WithCapabilitiesResolver(func(m string) llm.Capabilities {
-			return mc.perModelOverlayCapabilities(m)
-		}),
-	)
-	if err != nil {
-		t.Fatalf("llm.NewClient: %v", err)
-	}
-	if cs, ok := client.(llm.CompatResolverSetter); ok {
-		cs.SetCompatResolver(func(m string) llm.CompatConfig {
-			compat := (llm.CompatConfig{}).Merge(mc.Compat)
-			if opt, ok := mc.lookupModelOption(m); ok && opt.Compat != nil {
-				compat = compat.Merge(*opt.Compat)
-			}
-			return compat
-		})
-	} else {
-		t.Fatalf("expected openAIClient to implement CompatResolverSetter")
-	}
+	env := mapEnv(map[string]string{"HOME": homeDir, "USERPROFILE": homeDir})
+	app, _, stderr := newTestApp(script, env)
+	app.WorkDir = wsDir
 
-	// 1. Default model uses global compat: max_tokens, system role, no stream_options, no reasoning_effort.
-	if _, err := client.Stream(context.Background(), llm.Request{
-		Model:    "gw-default",
-		System:   "sys",
-		Effort:   llm.EffortHigh,
-		Messages: []llm.Message{llm.TextMessage(llm.RoleUser, "hi")},
-	}, nil); err != nil {
-		t.Fatalf("gw-default stream: %v", err)
-	}
-
-	// 2. Switched model uses model_options compat override: max_completion_tokens, developer role,
-	//    stream_options.include_usage=true, reasoning_effort="high", and preserves active-turn reasoning.
-	if _, err := client.Stream(context.Background(), llm.Request{
-		Model:  "gw-reasoning",
-		System: "sys",
-		Effort: llm.EffortHigh,
-		Messages: []llm.Message{
-			llm.TextMessage(llm.RoleUser, "solve"),
-			llm.BlocksMessage(llm.RoleAssistant,
-				llm.ThinkingContentBlock("model-opt-thought", "", llm.ProtocolOpenAI),
-				llm.ToolCallBlock(llm.ToolCall{ID: "c1", Name: "run_code", Arguments: json.RawMessage(`{"code":"1"}`)}),
-			),
-			llm.ToolResultMessage("c1", "run_code", "1", false),
-		},
-	}, nil); err != nil {
-		t.Fatalf("gw-reasoning stream: %v", err)
+	if code := app.Run(nil); code != ExitOK {
+		t.Fatalf("interactive window real HTTP exit = %d, stderr = %q", code, stderr.String())
 	}
 
 	recs := handler.Recorded()
-	var r0, r1 map[string]any
-	_ = json.Unmarshal(recs[0].Body, &r0)
-	_ = json.Unmarshal(recs[1].Body, &r1)
+	if len(recs) != 3 {
+		t.Fatalf("expected 3 HTTP requests (default + reasoning tool-call + reasoning final), got %d", len(recs))
+	}
 
-	if r0["max_tokens"] != float64(1024) || r0["stream_options"] != nil || r0["reasoning_effort"] != nil {
+	var r0, r1, r2 map[string]any
+	if err := json.Unmarshal(recs[0].Body, &r0); err != nil {
+		t.Fatalf("unmarshal r0: %v", err)
+	}
+	if err := json.Unmarshal(recs[1].Body, &r1); err != nil {
+		t.Fatalf("unmarshal r1: %v", err)
+	}
+	if err := json.Unmarshal(recs[2].Body, &r2); err != nil {
+		t.Fatalf("unmarshal r2: %v", err)
+	}
+
+	// 1. gw-default uses global compat: max_tokens, system role, no stream_options, no reasoning_effort.
+	if r0["model"] != "gw-default" || r0["max_tokens"] != float64(1024) || r0["stream_options"] != nil || r0["reasoning_effort"] != nil {
 		t.Fatalf("gw-default wire payload mismatch: %v", r0)
 	}
 	if r0["messages"].([]any)[0].(map[string]any)["role"] != "system" {
 		t.Fatalf("gw-default role mismatch: %v", r0["messages"])
 	}
 
-	if r1["max_completion_tokens"] != float64(1024) || r1["stream_options"] == nil || r1["reasoning_effort"] != "high" {
+	// 2. Switched gw-reasoning uses model_options compat override on the REAL HTTP client!
+	if r1["model"] != "gw-reasoning" || r1["max_completion_tokens"] != float64(1024) || r1["stream_options"] == nil || r1["reasoning_effort"] != "high" {
 		t.Fatalf("gw-reasoning wire payload mismatch: %v", r1)
 	}
-	msgs1 := r1["messages"].([]any)
-	if msgs1[0].(map[string]any)["role"] != "developer" {
-		t.Fatalf("gw-reasoning role mismatch: %v", msgs1[0])
+	if _, hasOld := r1["max_tokens"]; hasOld {
+		t.Fatalf("gw-reasoning unexpectedly sent max_tokens: %v", r1)
 	}
-	if msgs1[2].(map[string]any)["reasoning_content"] != "model-opt-thought" {
-		t.Fatalf("gw-reasoning missing replayed reasoning_content: %v", msgs1[2])
+	if r1["messages"].([]any)[0].(map[string]any)["role"] != "developer" {
+		t.Fatalf("gw-reasoning role mismatch: %v", r1["messages"])
 	}
 
-	// 3. Invalid compat enum in config.json is rejected on load.
-	badCfgPath := filepath.Join(cfgDir, "bad_config.json")
+	// 3. Tool-call follow-up on gw-reasoning replays active-turn reasoning_content!
+	foundReplay := false
+	for _, rawMsg := range r2["messages"].([]any) {
+		mm := rawMsg.(map[string]any)
+		if mm["role"] == "assistant" && mm["reasoning_content"] == "model-opt-thought" {
+			foundReplay = true
+			break
+		}
+	}
+	if !foundReplay {
+		t.Fatalf("gw-reasoning tool-call follow-up missing replayed reasoning_content: %s", recs[2].Body)
+	}
+
+	// 4. Invalid compat enum in config.json is rejected cleanly on load.
+	badCfgPath := filepath.Join(t.TempDir(), "bad_config.json")
 	badJSON := `{"protocol":"openai","base_url":"https://example.invalid/v1","api_key":"sk-x","model":"m","compat":{"max_tokens_field":"invalid_field"}}`
 	if err := os.WriteFile(badCfgPath, []byte(badJSON), 0o600); err != nil {
 		t.Fatalf("write bad_config.json: %v", err)

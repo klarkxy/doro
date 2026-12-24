@@ -69,6 +69,7 @@ Get-FileHash .\doro-windows-amd64.exe -Algorithm SHA256
 
 - 通用 MCP 配置模板：[`integrations/.mcp.json`](integrations/.mcp.json)（或带完整池化/归档/护栏示例的 [`integrations/doro.mcp.example.json`](integrations/doro.mcp.example.json)）
 - 通用 Code Mode Skill：[`integrations/doro-code-mode/SKILL.md`](integrations/doro-code-mode/SKILL.md)
+- 通用 Agent Plugin（符合 Agent Plugins 1.1.0 标准，兼容 Antigravity 等多宿主）：[`integrations/doro-plugin/`](integrations/doro-plugin/README.md)（打包 `plugin.json`、`mcp.json`、精简路由规则与按需 Skill）
 - 各 Harness 分步接入指引：[`integrations/README.md`](integrations/README.md)
 
 ~~~sh

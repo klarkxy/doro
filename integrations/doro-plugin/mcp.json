@@ -1,0 +1,18 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/mcp.schema.json",
+  "mcpServers": {
+    "mode": {
+      "type": "stdio",
+      "command": "doro",
+      "args": [
+        "mcp",
+        "--preset",
+        "coding",
+        "--max-hot-vms",
+        "64",
+        "--idle-ttl",
+        "30m"
+      ]
+    }
+  }
+}

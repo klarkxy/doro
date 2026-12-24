@@ -1,0 +1,22 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "doro",
+  "displayName": "doro",
+  "version": "0.1.0",
+  "description": "Persistent JavaScript code-mode window (run_code) for multi-step analysis, batch filtering, stateful cross-turn scripting, and cross-platform command orchestration.",
+  "author": {
+    "name": "klarkxy",
+    "url": "https://github.com/klarkxy"
+  },
+  "homepage": "https://github.com/klarkxy/doro",
+  "repository": "https://github.com/klarkxy/doro",
+  "license": "Apache-2.0",
+  "keywords": [
+    "doro",
+    "code-mode",
+    "javascript",
+    "mcp",
+    "sandbox",
+    "repl"
+  ]
+}

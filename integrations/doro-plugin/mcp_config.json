@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "mode": {
+      "command": "doro",
+      "args": [
+        "mcp",
+        "--preset",
+        "coding",
+        "--max-hot-vms",
+        "64",
+        "--idle-ttl",
+        "30m"
+      ],
+      "tools": {
+        "run_code": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

@@ -54,9 +54,10 @@ func isProtectedInternalEnvVar(key string) bool {
 // environments and redacts registered key literals from text outputs.
 // Unrelated environment variables are left intact.
 type SecretScrubber struct {
-	mu     sync.RWMutex
-	values map[string]struct{}
-	sorted []string // unique secret values (>= MinRedactSecretLen) sorted by descending length
+	mu           sync.RWMutex
+	values       map[string]struct{}
+	sorted       []string // unique secret values (>= MinRedactSecretLen) sorted by descending length
+	hasMultiline bool
 }
 
 // NewSecretScrubber creates a SecretScrubber pre-seeded with extraValues.
@@ -136,6 +137,17 @@ func (s *SecretScrubber) MaxSecretLen() int {
 	return n
 }
 
+// HasMultilineSecret reports whether any registered secret literal contains a newline.
+func (s *SecretScrubber) HasMultilineSecret() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	v := s.hasMultiline
+	s.mu.RUnlock()
+	return v
+}
+
 // MatchesValue reports whether val (after trimming whitespace) equals any
 // registered secret value.
 func (s *SecretScrubber) MatchesValue(val string) bool {
@@ -164,6 +176,9 @@ func (s *SecretScrubber) addValueLocked(raw string) bool {
 		return false
 	}
 	s.values[v] = struct{}{}
+	if strings.ContainsAny(v, "\r\n") {
+		s.hasMultiline = true
+	}
 	return true
 }
 

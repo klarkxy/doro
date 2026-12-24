@@ -65,13 +65,17 @@ func loadAncestorGitignores(guard *PathGuard, targetDir string) *gitignoreStack 
 // findGitignoreBoundary determines the outermost ancestor directory from which
 // .gitignore files apply to targetDir:
 //  1. The nearest ancestor (or targetDir itself) containing ".git" (file or dir),
-//     stopping before escaping a matched workspace root.
+//     stopping before escaping a confined workspace root when ConfineWorkDir is enabled.
+//     When unconfined (default), continues above wsRoot so monorepo subdirectories
+//     inherit the enclosing repository root's .gitignore.
 //  2. Otherwise, the enclosing workspace root if targetDir is inside one.
 //  3. Otherwise, targetDir itself.
 func findGitignoreBoundary(guard *PathGuard, targetDir string) string {
 	cleanTarget := filepath.Clean(targetDir)
 	wsRoot := ""
+	confined := false
 	if guard != nil {
+		confined = guard.Confined()
 		if root, ok := guard.matchRoot(cleanTarget); ok {
 			wsRoot = filepath.Clean(root)
 		}
@@ -82,7 +86,7 @@ func findGitignoreBoundary(guard *PathGuard, targetDir string) string {
 		if hasDotGitEntry(cur) {
 			return cur
 		}
-		if wsRoot != "" && sameCleanPath(cur, wsRoot) {
+		if confined && wsRoot != "" && sameCleanPath(cur, wsRoot) {
 			return wsRoot
 		}
 		parent := filepath.Dir(cur)
@@ -90,7 +94,7 @@ func findGitignoreBoundary(guard *PathGuard, targetDir string) string {
 			break
 		}
 		// Never walk above a confined workspace root.
-		if guard != nil && guard.Confined() {
+		if confined {
 			if _, ok := guard.matchRoot(parent); !ok {
 				return cur
 			}
@@ -149,6 +153,7 @@ func (s *gitignoreStack) IsIgnored(absPath string, isDir bool) bool {
 	if s == nil || len(s.frames) == 0 {
 		return false
 	}
+	fold := runtime.GOOS == "windows" || runtime.GOOS == "darwin"
 	ignored := false
 	for i := range s.frames {
 		frame := &s.frames[i]
@@ -172,9 +177,9 @@ func (s *gitignoreStack) IsIgnored(absPath string, isDir bool) bool {
 			}
 			var matched bool
 			if rule.anchored {
-				matched = matchPathSegments(rule.segs, relSegs, false, true)
+				matched = matchPathSegments(rule.segs, relSegs, fold, true)
 			} else {
-				matched = fnmatchSegment(rule.segs[0], base, false, true)
+				matched = fnmatchSegment(rule.segs[0], base, fold, true)
 			}
 			if matched {
 				ignored = !rule.negated
@@ -345,87 +350,6 @@ func collapseDoubleStars(segs []string) []string {
 		out = append(out, seg)
 	}
 	return out
-}
-
-// grepGlobMatcher compiles a user-supplied fs.grep opts.glob filter (supporting
-// {a,b} brace expansion, **, *, ?, and [...] character classes).
-type grepGlobMatcher struct {
-	patterns []grepGlobPattern
-	fold     bool
-}
-
-type grepGlobPattern struct {
-	hasSlash bool
-	segs     []string
-}
-
-func compileGrepGlob(raw string) *grepGlobMatcher {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return nil
-	}
-	expanded := expandBraces(trimmed)
-	fold := runtime.GOOS == "windows" || runtime.GOOS == "darwin"
-	patterns := make([]grepGlobPattern, 0, len(expanded))
-	for _, pat := range expanded {
-		p := strings.ReplaceAll(strings.TrimSpace(pat), `\`, `/`)
-		for strings.HasPrefix(p, "./") {
-			p = p[2:]
-		}
-		p = strings.TrimLeft(p, "/")
-		p = strings.TrimRight(p, "/")
-		if p == "" {
-			continue
-		}
-		if !strings.Contains(p, "/") {
-			patterns = append(patterns, grepGlobPattern{
-				hasSlash: false,
-				segs:     []string{p},
-			})
-		} else {
-			segs := collapseDoubleStars(splitSlashSegments(p))
-			if len(segs) > 0 {
-				patterns = append(patterns, grepGlobPattern{
-					hasSlash: true,
-					segs:     segs,
-				})
-			}
-		}
-	}
-	if len(patterns) == 0 {
-		return nil
-	}
-	return &grepGlobMatcher{
-		patterns: patterns,
-		fold:     fold,
-	}
-}
-
-// Match reports whether relSlash (forward-slash relative path from grep root)
-// matches any compiled pattern.
-func (m *grepGlobMatcher) Match(relSlash string) bool {
-	if m == nil {
-		return true
-	}
-	relSlash = strings.TrimPrefix(strings.ReplaceAll(relSlash, `\`, `/`), "./")
-	relSegs := splitSlashSegments(relSlash)
-	if len(relSegs) == 0 {
-		return false
-	}
-	base := relSegs[len(relSegs)-1]
-	for i := range m.patterns {
-		p := &m.patterns[i]
-		if !p.hasSlash {
-			if fnmatchSegment(p.segs[0], base, m.fold, false) {
-				return true
-			}
-		} else {
-			if matchPathSegments(p.segs, relSegs, m.fold, false) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // matchPathSegments matches pathSegs against patSegs with "**" wildcard support

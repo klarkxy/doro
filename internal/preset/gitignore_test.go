@@ -3,6 +3,7 @@ package preset
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -152,6 +153,10 @@ func TestGrepGlobMatcher(t *testing.T) {
 		{"sub/*.txt", "sub/deep/a.txt", false},
 		{"sub/*.txt", "a.txt", false},
 		{"./sub/*.txt", "sub/a.txt", true},
+		{"/*.go", "main.go", true},
+		{"/*.go", "sub/main.go", false},
+		{"./*.go", "main.go", true},
+		{"./*.go", "sub/main.go", false},
 		{"src/**", "src/a.go", true},
 		{"src/**", "src/nested/b.go", true},
 		{"file[0-9].txt", "dir/file7.txt", true},
@@ -161,13 +166,71 @@ func TestGrepGlobMatcher(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		m := compileGrepGlob(tc.glob)
+		m, err := compileGrepGlob(tc.glob)
+		if err != nil {
+			t.Fatalf("compileGrepGlob(%q) err = %v", tc.glob, err)
+		}
 		if m == nil {
 			t.Fatalf("compileGrepGlob(%q) = nil", tc.glob)
 		}
 		if got := m.Match(tc.rel); got != tc.want {
 			t.Errorf("glob(%q).Match(%q) = %v, want %v", tc.glob, tc.rel, got, tc.want)
 		}
+	}
+
+	// Brace expansion exceeding maxGrepGlobExpansions returns an explicit error
+	// instead of silently dropping patterns.
+	if _, err := compileGrepGlob("{a,b,c,d}{1,2,3,4}{w,x,y,z}{p,q,r,s}{m,n}"); err == nil {
+		t.Fatalf("expected error for excessive brace expansion (>256 patterns)")
+	}
+}
+
+func TestGitignoreCaseSensitivityByOS(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte("*.log\n"), 0o600); err != nil {
+		t.Fatalf("write .gitignore: %v", err)
+	}
+	stack := &gitignoreStack{}
+	if !stack.PushDir(nil, root) {
+		t.Fatalf("PushDir failed")
+	}
+	wantUpper := runtime.GOOS == "windows" || runtime.GOOS == "darwin"
+	if got := stack.IsIgnored(filepath.Join(root, "DEBUG.LOG"), false); got != wantUpper {
+		t.Fatalf("IsIgnored(DEBUG.LOG) on %s = %v, want %v", runtime.GOOS, got, wantUpper)
+	}
+}
+
+func TestGitignoreMonorepoAncestorDiscovery(t *testing.T) {
+	repo := t.TempDir()
+	pkgDir := filepath.Join(repo, "packages", "app")
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir .git: %v", err)
+	}
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatalf("mkdir pkgDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("*.log\n"), 0o600); err != nil {
+		t.Fatalf("write repo .gitignore: %v", err)
+	}
+
+	// Unconfined workdir at packages/app MUST still discover repo/.gitignore via .git!
+	unconfinedGuard, err := NewPathGuard([]string{pkgDir}, false, PathGuardConfig{})
+	if err != nil {
+		t.Fatalf("NewPathGuard unconfined: %v", err)
+	}
+	uStack := loadAncestorGitignores(unconfinedGuard, pkgDir)
+	if !uStack.IsIgnored(filepath.Join(pkgDir, "debug.log"), false) {
+		t.Fatalf("unconfined monorepo subdir failed to inherit repo/.gitignore")
+	}
+
+	// Confined workdir at packages/app MUST NOT walk above its confined workspace root.
+	confinedGuard, err := NewPathGuard([]string{pkgDir}, true, PathGuardConfig{})
+	if err != nil {
+		t.Fatalf("NewPathGuard confined: %v", err)
+	}
+	cStack := loadAncestorGitignores(confinedGuard, pkgDir)
+	if cStack.IsIgnored(filepath.Join(pkgDir, "debug.log"), false) {
+		t.Fatalf("confined workdir unexpectedly walked above its workspace root")
 	}
 }
 

@@ -496,3 +496,128 @@ func splitTopLevelCommas(s string) []string {
 	out = append(out, s[start:])
 	return out
 }
+
+const maxGrepGlobExpansions = 256
+
+// expandBracesChecked expands `{a,b}` brace groups up to maxExpansions patterns,
+// returning an error instead of silently dropping patterns when the limit is exceeded.
+func expandBracesChecked(pattern string, maxExpansions int) ([]string, error) {
+	queue := []string{pattern}
+	var done []string
+
+	for len(queue) > 0 {
+		p := queue[0]
+		queue = queue[1:]
+
+		openIdx, closeIdx, alts, ok := findFirstExpandableBrace(p)
+		if !ok {
+			if len(done) >= maxExpansions {
+				return nil, fmt.Errorf("%w: grep glob brace expansion exceeds maximum of %d patterns", mode.ErrInvalidArgument, maxExpansions)
+			}
+			done = append(done, p)
+			continue
+		}
+		if len(done)+len(queue)+len(alts) > maxExpansions {
+			return nil, fmt.Errorf("%w: grep glob brace expansion exceeds maximum of %d patterns", mode.ErrInvalidArgument, maxExpansions)
+		}
+		prefix := p[:openIdx]
+		suffix := p[closeIdx+1:]
+		expanded := make([]string, 0, len(alts))
+		for _, alt := range alts {
+			expanded = append(expanded, prefix+alt+suffix)
+		}
+		queue = append(expanded, queue...)
+	}
+	return done, nil
+}
+
+// grepGlobMatcher compiles a user-supplied fs.grep opts.glob filter (supporting
+// {a,b} brace expansion, **, *, ?, and [...] character classes).
+type grepGlobMatcher struct {
+	patterns []grepGlobPattern
+	fold     bool
+}
+
+type grepGlobPattern struct {
+	anchored bool
+	segs     []string
+}
+
+func compileGrepGlob(raw string) (*grepGlobMatcher, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	expanded, err := expandBracesChecked(trimmed, maxGrepGlobExpansions)
+	if err != nil {
+		return nil, err
+	}
+	fold := runtime.GOOS == "windows" || runtime.GOOS == "darwin"
+	patterns := make([]grepGlobPattern, 0, len(expanded))
+	for _, pat := range expanded {
+		p := strings.ReplaceAll(strings.TrimSpace(pat), `\`, `/`)
+		if p == "" {
+			continue
+		}
+		// Record whether the pattern contains any path separator BEFORE stripping
+		// leading "/" or "./", so root-anchored patterns like "/*.go" or "./*.go"
+		// stay anchored to the search root instead of degrading to basename matches.
+		anchored := strings.Contains(p, "/")
+		for strings.HasPrefix(p, "./") {
+			p = p[2:]
+		}
+		p = strings.TrimLeft(p, "/")
+		p = strings.TrimRight(p, "/")
+		if p == "" {
+			continue
+		}
+		if !anchored {
+			patterns = append(patterns, grepGlobPattern{
+				anchored: false,
+				segs:     []string{p},
+			})
+		} else {
+			segs := collapseDoubleStars(splitSlashSegments(p))
+			if len(segs) > 0 {
+				patterns = append(patterns, grepGlobPattern{
+					anchored: true,
+					segs:     segs,
+				})
+			}
+		}
+	}
+	if len(patterns) == 0 {
+		return nil, nil
+	}
+	return &grepGlobMatcher{
+		patterns: patterns,
+		fold:     fold,
+	}, nil
+}
+
+// Match reports whether relSlash (forward-slash relative path from grep root)
+// matches any compiled pattern.
+func (m *grepGlobMatcher) Match(relSlash string) bool {
+	if m == nil {
+		return true
+	}
+	relSlash = strings.TrimPrefix(strings.ReplaceAll(relSlash, `\`, `/`), "./")
+	relSegs := splitSlashSegments(relSlash)
+	if len(relSegs) == 0 {
+		return false
+	}
+	base := relSegs[len(relSegs)-1]
+	for i := range m.patterns {
+		p := &m.patterns[i]
+		if !p.anchored {
+			if fnmatchSegment(p.segs[0], base, m.fold, false) {
+				return true
+			}
+		} else {
+			if matchPathSegments(p.segs, relSegs, m.fold, false) {
+				return true
+			}
+		}
+	}
+	return false
+}

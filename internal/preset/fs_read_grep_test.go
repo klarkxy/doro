@@ -541,3 +541,122 @@ func TestFsGrepScanFileLimitTruncation(t *testing.T) {
 		t.Fatalf("expected truncated=false when file count == cap, got %#v", mExact)
 	}
 }
+
+func TestFsReadAndGrepRedactMultilineSecrets(t *testing.T) {
+	wsDir := t.TempDir()
+	const multilineSecret = "sk-part-one-123\nsk-part-two-456"
+	body := "header " + multilineSecret + " footer\nnormal line\n"
+	if err := os.WriteFile(filepath.Join(wsDir, "multi.txt"), []byte(body), 0o600); err != nil {
+		t.Fatalf("write multi.txt: %v", err)
+	}
+
+	sess, cleanup := buildCodingSessionWithOpts(t, ApplyOptions{
+		WorkDir:      wsDir,
+		TrustMode:    true,
+		SecretValues: []string{multilineSecret},
+	})
+	defer cleanup()
+
+	res, err := sess.Submit(context.Background(), mode.Request{
+		Code: `
+			const fs = require("fs");
+			const rPlain = await fs.read("multi.txt");
+			const rNum = await fs.read("multi.txt", { numbered: true });
+			const rRange = await fs.read("multi.txt", { startLine: 1, endLine: 2, numbered: true });
+			const gCtx = await fs.grep("normal", { context: 1 });
+			({
+				plain: rPlain.content,
+				num: rNum.content,
+				range: rRange.content,
+				grepHunk: gCtx.matches[0],
+			})
+		`,
+	})
+	if err != nil {
+		t.Fatalf("multiline secret test failed: %v (res=%+v)", err, res)
+	}
+	m := res.Value.(map[string]any)
+	if m["plain"] != "header *** footer\nnormal line\n" {
+		t.Fatalf("plain = %q", m["plain"])
+	}
+	if m["num"] != "1: header *** footer\n2: normal line\n" {
+		t.Fatalf("numbered leaked or mismatched multiline secret: %q", m["num"])
+	}
+	if m["range"] != "1: header *** footer\n2: normal line\n" {
+		t.Fatalf("range leaked or mismatched multiline secret: %q", m["range"])
+	}
+	hunk := m["grepHunk"].(map[string]any)
+	lines := hunk["lines"].([]any)
+	if lines[0].(map[string]any)["text"] != "header *** footer" {
+		t.Fatalf("grep context leaked multiline secret: %#v", lines)
+	}
+}
+
+func TestFsGrepContextOutputCapAndSingleFileGlobConsistency(t *testing.T) {
+	wsDir := t.TempDir()
+	// 1. Dense matching file: every line matches; context=5 would merge into one huge hunk.
+	var dense strings.Builder
+	for i := 1; i <= 50; i++ {
+		fmt.Fprintf(&dense, "MATCH line %02d\n", i)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "dense.txt"), []byte(dense.String()), 0o600); err != nil {
+		t.Fatalf("write dense.txt: %v", err)
+	}
+	// 2. Subdir file to verify single-file vs directory glob consistency & root-anchored globs.
+	if err := os.MkdirAll(filepath.Join(wsDir, "sub"), 0o755); err != nil {
+		t.Fatalf("mkdir sub: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "root.go"), []byte("MATCH root\n"), 0o600); err != nil {
+		t.Fatalf("write root.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "sub", "a.go"), []byte("MATCH sub\n"), 0o600); err != nil {
+		t.Fatalf("write sub/a.go: %v", err)
+	}
+
+	origLines := grepMaxContextLines
+	grepMaxContextLines = 12
+	t.Cleanup(func() { grepMaxContextLines = origLines })
+
+	sess, cleanup := buildCodingSession(t, wsDir)
+	defer cleanup()
+	ctx := context.Background()
+
+	res, err := sess.Submit(ctx, mode.Request{
+		Code: `
+			const fs = require("fs");
+			const dense = await fs.grep("MATCH", { path: "dense.txt", context: 5 });
+			// Consistent single-file vs directory glob semantics:
+			const fileMatch = await fs.grep("MATCH", { path: "sub/a.go", glob: "*.go", mode: "files" });
+			const fileSubSlash = await fs.grep("MATCH", { path: "sub/a.go", glob: "sub/*.go", mode: "files" });
+			const dirSubSlash = await fs.grep("MATCH", { path: "sub", glob: "sub/*.go", mode: "files" });
+			// Root-anchored glob "/*.go" matches root.go ONLY, not sub/a.go.
+			const rootAnchored = await fs.grep("MATCH", { glob: "/*.go", mode: "files" });
+			({
+				denseTrunc: dense.truncated,
+				denseReason: dense.truncatedReason,
+				denseHunkCount: dense.matches.length,
+				denseLineCount: dense.matches[0].lines.length,
+				fileMatch: fileMatch.matches,
+				fileSubSlash: fileSubSlash.matches,
+				dirSubSlash: dirSubSlash.matches,
+				rootAnchored: rootAnchored.matches,
+			})
+		`,
+	})
+	if err != nil {
+		t.Fatalf("context cap / glob consistency failed: %v (res=%+v)", err, res)
+	}
+	m := res.Value.(map[string]any)
+	if m["denseTrunc"] != true || m["denseReason"] != "maxOutput" || m["denseHunkCount"] != int64(1) || m["denseLineCount"] != int64(12) {
+		t.Fatalf("dense context cap mismatch: %#v", m)
+	}
+	if !reflect.DeepEqual(m["fileMatch"], []any{"sub/a.go"}) {
+		t.Fatalf("fileMatch = %#v", m["fileMatch"])
+	}
+	if !reflect.DeepEqual(m["fileSubSlash"], []any{}) || !reflect.DeepEqual(m["dirSubSlash"], []any{}) {
+		t.Fatalf("single-file and dir glob mismatch: file=%#v dir=%#v", m["fileSubSlash"], m["dirSubSlash"])
+	}
+	if !reflect.DeepEqual(m["rootAnchored"], []any{"root.go"}) {
+		t.Fatalf("rootAnchored = %#v, want [root.go]", m["rootAnchored"])
+	}
+}

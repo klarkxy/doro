@@ -21,7 +21,8 @@ const (
 	// after pruning.
 	DefaultWarnThreshold = 0.90
 
-	defaultReservedOutputTokens = 4096
+	defaultReservedOutputTokens  = 4096
+	anthropicMinReservedOutTokens = 4096
 )
 
 // ErrContextLimitExceeded indicates estimated request input tokens exceed the
@@ -62,7 +63,24 @@ type ContextEstimate struct {
 	Ratio           float64             `json:"ratio,omitempty"`
 	Source          OccupancySource     `json:"source"`
 	Confidence      OccupancyConfidence `json:"confidence"`
-	Reliable        bool                `json:"reliable"`
+	// Reliable is true when anchored on a provider input-token baseline
+	// (OccupancySourceProviderDelta). Heuristic estimates have ContextWindow > 0
+	// (enabling soft pruning/reminders) but Reliable == false so low-confidence
+	// byte heuristics do not emit misleading "reliable" token counts or hard-fail
+	// requests that the provider may still accept.
+	Reliable bool `json:"reliable"`
+}
+
+// ContextBaselineSnapshot captures the Loop's latest provider-anchored input
+// token baseline so hosts that reconstruct a Loop per turn (such as
+// window.DoroParticipant) can hand off provider_delta continuity across turns.
+type ContextBaselineSnapshot struct {
+	Valid               bool
+	Model               string
+	InputTokens         int64
+	MsgCount            int
+	OverheadChars       int
+	PrunedCharsSinceRef int
 }
 
 // ThinkingPrunerConfig configures the built-in ThinkingPruner Compactor.
@@ -79,8 +97,14 @@ type ThinkingPrunerConfig struct {
 	// ContextWindow optionally overrides the active model's context window
 	// (useful for standalone Compact calls or explicit host overrides; 0 uses Capabilities).
 	ContextWindow int
+	// Protocol optionally sets the concrete wire protocol used for standalone
+	// Compact calls (and as fallback when Loop has no ProtocolProvider).
+	Protocol llm.Protocol
+	// Compat optionally sets compatibility flags for standalone Compact calls.
+	Compat llm.CompatConfig
 	// Policy optionally overrides the protocol reasoning retention policy.
-	// When nil, derived from Client / Config.Protocol / Config.Compat.
+	// When nil, RunTurn derives it from Client / Config.Protocol / Config.Model /
+	// Config.Compat, and standalone Compact derives it from Config.Protocol / Config.Compat.
 	Policy *llm.ReasoningPrunePolicy
 }
 
@@ -107,6 +131,11 @@ func (c ThinkingPrunerConfig) normalized() (ThinkingPrunerConfig, error) {
 	if out.ContextWindow < 0 {
 		return ThinkingPrunerConfig{}, fmt.Errorf("agent: invalid ThinkingPruner ContextWindow %d", out.ContextWindow)
 	}
+	if err := out.Compat.Validate(); err != nil {
+		return ThinkingPrunerConfig{}, fmt.Errorf("agent: %w", err)
+	}
+	out.Protocol = llm.NormalizeProtocol(out.Protocol)
+	out.Compat = out.Compat.Clone()
 	if c.Policy != nil {
 		p := *c.Policy
 		out.Policy = &p
@@ -126,13 +155,11 @@ type ThinkingPruner struct {
 	lastPrunedCount int
 }
 
-// NewThinkingPruner constructs a validated ThinkingPruner. Invalid thresholds
-// panic only via Must-style helpers; NewThinkingPruner returns a safe default
-// when called with zero config and exposes Validate for explicit checking.
+// NewThinkingPruner constructs a ThinkingPruner with cfg. Invalid thresholds
+// are surfaced via Validate() and agent.NewLoop().
 func NewThinkingPruner(cfg ThinkingPrunerConfig) *ThinkingPruner {
 	norm, err := cfg.normalized()
 	if err != nil {
-		// Preserve raw cfg so Loop.NewLoop / Validate can surface the error cleanly.
 		return &ThinkingPruner{cfg: cfg}
 	}
 	return &ThinkingPruner{cfg: norm}
@@ -150,18 +177,24 @@ func (p *ThinkingPruner) Validate() error {
 // LastPrunedMessageCount returns the history length covered by the most recent
 // prune pass (for cache-stability diagnostics and tests).
 func (p *ThinkingPruner) LastPrunedMessageCount() int {
+	if p == nil {
+		return 0
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.lastPrunedCount
 }
 
 // Compact implements Compactor for standalone use outside RunTurn.
-// When ContextWindow is unknown (<= 0), messages are returned unmodified.
+// When ContextWindow is unknown (<= 0) or p is nil, messages are returned unmodified.
 func (p *ThinkingPruner) Compact(ctx context.Context, messages []llm.Message) ([]llm.Message, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+	}
+	if p == nil {
+		return cloneMessages(messages), nil
 	}
 	norm, err := p.cfg.normalized()
 	if err != nil {
@@ -170,31 +203,42 @@ func (p *ThinkingPruner) Compact(ctx context.Context, messages []llm.Message) ([
 	if norm.ContextWindow <= 0 {
 		return cloneMessages(messages), nil
 	}
-	policy := llm.DefaultReasoningPrunePolicy("", llm.CompatConfig{})
+	policy := llm.DefaultReasoningPrunePolicy(norm.Protocol, norm.Compat)
 	if norm.Policy != nil {
 		policy = *norm.Policy
 	}
-	est := estimateContextOccupancy(nil, messages, "", nil, norm.ContextWindow, norm.ReservedOutputTokens, 0, 0)
-	res := p.evaluateAndPrune(messages, est, policy)
+	est := estimateContextOccupancy(nil, messages, "", nil, norm.Protocol, norm.ContextWindow, norm.ReservedOutputTokens, 0, 0)
+	res := p.evaluateAndPrune(messages, est, policy, 0)
 	return res.Messages, nil
 }
 
 type prunePassResult struct {
-	Messages         []llm.Message
-	Pruned           bool
-	RemovedBlocks    int
-	RemovedChars     int
-	EstimateBefore   ContextEstimate
-	EstimateAfter    ContextEstimate
-	WarnContextLimit bool
-	ExceedsWindow    bool
+	Messages            []llm.Message
+	Pruned              bool
+	RemovedBlocks       int
+	RemovedChars        int
+	RemovedBaselineChar int
+	EstimateBefore      ContextEstimate
+	EstimateAfter       ContextEstimate
+	WarnContextLimit    bool
+	ExceedsWindow       bool
 }
 
 func (p *ThinkingPruner) evaluateAndPrune(
 	messages []llm.Message,
 	est ContextEstimate,
 	policy llm.ReasoningPrunePolicy,
+	baselineMsgCount int,
 ) prunePassResult {
+	out := prunePassResult{
+		Messages:       messages,
+		EstimateBefore: est,
+		EstimateAfter:  est,
+	}
+	if p == nil {
+		return out
+	}
+
 	norm, err := p.cfg.normalized()
 	if err != nil {
 		norm = ThinkingPrunerConfig{
@@ -203,15 +247,9 @@ func (p *ThinkingPruner) evaluateAndPrune(
 		}
 	}
 
-	out := prunePassResult{
-		Messages:       messages,
-		EstimateBefore: est,
-		EstimateAfter:  est,
-	}
-
-	// Without a reliable declared context window, skip automatic percentage
+	// Without a declared positive context window, skip automatic percentage
 	// pruning cleanly and preserve existing budgets and provider error handling.
-	if !est.Reliable || est.ContextWindow <= 0 {
+	if est.ContextWindow <= 0 {
 		return out
 	}
 
@@ -227,16 +265,27 @@ func (p *ThinkingPruner) evaluateAndPrune(
 
 	// At or above PruneThreshold -> inspect whether any removable historical
 	// thinking blocks exist before mutating history (avoid unnecessary cache busts).
+	// Never strip all blocks from an assistant message that has no non-thinking
+	// content, so we never produce invalid empty assistant turns.
 	activeStart := llm.ActiveTurnStartIndex(messages)
+	msgCanPrune := make([]bool, len(messages))
 	removableCount := 0
 	for i, m := range messages {
-		if m.Role != llm.RoleAssistant {
+		if m.Role != llm.RoleAssistant || len(m.Blocks) == 0 {
 			continue
 		}
+		prunableInMsg := 0
+		keptInMsg := 0
 		for _, b := range m.Blocks {
 			if policy.CanPruneBlock(i, activeStart, m.Role, b) {
-				removableCount++
+				prunableInMsg++
+			} else {
+				keptInMsg++
 			}
+		}
+		if prunableInMsg > 0 && keptInMsg > 0 {
+			msgCanPrune[i] = true
+			removableCount += prunableInMsg
 		}
 	}
 
@@ -244,25 +293,24 @@ func (p *ThinkingPruner) evaluateAndPrune(
 		prunedMsgs := make([]llm.Message, len(messages))
 		removedBlocks := 0
 		removedChars := 0
+		removedBaselineChars := 0
 		for i, m := range messages {
-			if m.Role != llm.RoleAssistant || len(m.Blocks) == 0 {
+			if !msgCanPrune[i] {
 				prunedMsgs[i] = m.Clone()
 				continue
 			}
 			var kept []llm.ContentBlock
-			msgChanged := false
 			for _, b := range m.Blocks {
 				if policy.CanPruneBlock(i, activeStart, m.Role, b) {
 					removedBlocks++
-					removedChars += blockCharSize(b)
-					msgChanged = true
+					sz := blockCharSize(b)
+					removedChars += sz
+					if baselineMsgCount > 0 && i < baselineMsgCount {
+						removedBaselineChars += sz
+					}
 					continue
 				}
 				kept = append(kept, b.Clone())
-			}
-			if !msgChanged {
-				prunedMsgs[i] = m.Clone()
-				continue
 			}
 			prunedMsgs[i] = llm.Message{
 				Role:   m.Role,
@@ -278,6 +326,7 @@ func (p *ThinkingPruner) evaluateAndPrune(
 		out.Pruned = true
 		out.RemovedBlocks = removedBlocks
 		out.RemovedChars = removedChars
+		out.RemovedBaselineChar = removedBaselineChars
 
 		after := est
 		removedTokens := estimateTokensFromChars(removedChars)
@@ -289,7 +338,11 @@ func (p *ThinkingPruner) evaluateAndPrune(
 	}
 
 	// Post-prune checks against available window and WarnThreshold (90%).
-	if out.EstimateAfter.EstimatedTokens > int64(out.EstimateAfter.AvailableWindow) {
+	// Hard-stop with ErrContextLimitExceeded only when backed by a reliable
+	// provider_delta baseline (or when AvailableWindow <= 0); low-confidence
+	// heuristic estimates trigger the soft context_limit convergence reminder
+	// instead of false-failing a request the provider may still accept.
+	if out.EstimateAfter.Reliable && out.EstimateAfter.EstimatedTokens > int64(out.EstimateAfter.AvailableWindow) {
 		out.ExceedsWindow = true
 	} else if out.EstimateAfter.Ratio >= norm.WarnThreshold {
 		out.WarnContextLimit = true
@@ -323,13 +376,38 @@ func (b *contextBaseline) record(model string, inputTokens int64, msgCount int, 
 	b.prunedCharsSinceRef = 0
 }
 
-func (b *contextBaseline) recordPrunedChars(n int) {
+func (b *contextBaseline) recordPrunedBaselineChars(n int) {
 	if b.valid && n > 0 {
 		b.prunedCharsSinceRef += n
 	}
 }
 
-func resolveReservedOutputTokens(contextWindow, explicitReserved, reqMaxTokens, capMaxOutput int) int {
+func (b contextBaseline) snapshot() ContextBaselineSnapshot {
+	return ContextBaselineSnapshot{
+		Valid:               b.valid,
+		Model:               b.model,
+		InputTokens:         b.inputTokens,
+		MsgCount:            b.msgCount,
+		OverheadChars:       b.overheadChars,
+		PrunedCharsSinceRef: b.prunedCharsSinceRef,
+	}
+}
+
+func baselineFromSnapshot(s ContextBaselineSnapshot) contextBaseline {
+	if !s.Valid || s.InputTokens <= 0 || s.MsgCount < 0 {
+		return contextBaseline{}
+	}
+	return contextBaseline{
+		valid:               true,
+		model:               s.Model,
+		inputTokens:         s.InputTokens,
+		msgCount:            s.MsgCount,
+		overheadChars:       s.OverheadChars,
+		prunedCharsSinceRef: s.PrunedCharsSinceRef,
+	}
+}
+
+func resolveReservedOutputTokens(proto llm.Protocol, contextWindow, explicitReserved, reqMaxTokens, capMaxOutput int) int {
 	if contextWindow <= 0 {
 		return 0
 	}
@@ -341,6 +419,9 @@ func resolveReservedOutputTokens(contextWindow, explicitReserved, reqMaxTokens, 
 	}
 	if capMaxOutput > 0 {
 		return min(capMaxOutput, contextWindow/4)
+	}
+	if llm.NormalizeProtocol(proto) == llm.ProtocolAnthropic {
+		return min(anthropicMinReservedOutTokens, contextWindow)
 	}
 	return min(defaultReservedOutputTokens, contextWindow/8)
 }
@@ -403,6 +484,7 @@ func estimateContextOccupancy(
 	msgs []llm.Message,
 	system string,
 	tools []llm.ToolDef,
+	proto llm.Protocol,
 	contextWindow int,
 	explicitReserved int,
 	reqMaxTokens int,
@@ -416,7 +498,7 @@ func estimateContextOccupancy(
 		}
 	}
 
-	reserved := resolveReservedOutputTokens(contextWindow, explicitReserved, reqMaxTokens, capMaxOutput)
+	reserved := resolveReservedOutputTokens(proto, contextWindow, explicitReserved, reqMaxTokens, capMaxOutput)
 	available := contextWindow - reserved
 	if available < 0 {
 		available = 0
@@ -474,18 +556,22 @@ func estimateContextOccupancy(
 		Ratio:           ratio,
 		Source:          OccupancySourceHeuristic,
 		Confidence:      OccupancyConfidenceLow,
-		Reliable:        true,
+		Reliable:        false,
 	}
 }
 
-func buildContextLimitReminder(stepNum int, est ContextEstimate) LimitReminderEvent {
+func buildContextLimitReminder(stepNum int, est ContextEstimate, pruned bool) LimitReminderEvent {
 	pct := int(math.Round(est.Ratio * 100))
+	qualifier := "(no removable historical thinking blocks available)"
+	if pruned {
+		qualifier = "even after pruning removable historical thinking blocks"
+	}
 	return LimitReminderEvent{
 		Reason: LimitReminderReasonContextLimit,
 		Step:   stepNum,
 		Message: fmt.Sprintf(
-			"[System context limit notice] Context window occupancy is ~%d%% (%d / %d available tokens, window %d) even after pruning removable thinking blocks. Stop further exploration and synthesize your concise final answer now.",
-			pct, est.EstimatedTokens, est.AvailableWindow, est.ContextWindow,
+			"[System context limit notice] Context window occupancy is ~%d%% (%d / %d available tokens, window %d) %s. Stop further exploration and synthesize your concise final answer now.",
+			pct, est.EstimatedTokens, est.AvailableWindow, est.ContextWindow, qualifier,
 		),
 	}
 }

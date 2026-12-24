@@ -41,6 +41,7 @@ type Config struct {
 	LLMClient llm.Client
 	// Model, System, MaxTokens, MaxSteps, MaxToolCalls, and ToolTimeout configure agent.Loop.
 	Model        string
+	Protocol     llm.Protocol
 	System       string
 	MaxTokens    int
 	MaxSteps     int
@@ -48,7 +49,7 @@ type Config struct {
 	ToolTimeout  time.Duration
 	Capabilities llm.Capabilities
 	Compat       llm.CompatConfig
-	// Compactor optionally overrides the default ThinkingPruner on each session loop.
+	// Compactor optionally configures history compaction on each session loop (nil = disabled).
 	Compactor agent.Compactor
 
 	// Confirm enables per-tool-call ACP `session/request_permission` prompts.
@@ -424,22 +425,18 @@ func (s *Server) NewSession(ctx context.Context, params acpsdk.NewSessionRequest
 		}
 	}
 
-	compactor := s.cfg.Compactor
-	if compactor == nil {
-		compactor = agent.NewThinkingPruner(agent.ThinkingPrunerConfig{})
-	}
-
 	loop, err := agent.NewLoop(agent.Config{
 		Client:            s.cfg.LLMClient,
 		Runner:            runner,
 		Model:             s.cfg.Model,
+		Protocol:          s.cfg.Protocol,
 		System:            s.cfg.System,
 		MaxTokens:         s.cfg.MaxTokens,
 		Capabilities:      s.cfg.Capabilities,
 		Compat:            s.cfg.Compat,
 		ToolTimeout:       s.cfg.ToolTimeout,
 		Budget:            agent.Budget{MaxSteps: s.cfg.MaxSteps, MaxToolCalls: s.cfg.MaxToolCalls},
-		Compactor:         compactor,
+		Compactor:         s.cfg.Compactor,
 		PermissionDecider: decider,
 	})
 	if err != nil {

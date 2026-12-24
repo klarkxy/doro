@@ -95,10 +95,11 @@ type DoroParticipant struct {
 	compactor     agent.Compactor
 	decider       agent.PermissionDecider
 
-	history        []llm.Message
-	modelGen       uint64
-	forgetGen      uint64
-	compactGen     uint64
+	history         []llm.Message
+	contextBaseline agent.ContextBaselineSnapshot
+	modelGen        uint64
+	forgetGen       uint64
+	compactGen      uint64
 	lastSeenSeq    int64
 	totalSteps     int
 	totalToolCalls int
@@ -410,12 +411,14 @@ func (d *DoroParticipant) Set(opts map[string]any) (map[string]any, error) {
 			d.effort = resolvedProfile.Effort
 			d.capabilities = resolvedProfile.Capabilities
 			d.compat = resolvedProfile.Compat
+			d.contextBaseline = agent.ContextBaselineSnapshot{}
 		} else {
 			if err := llm.ValidateEffort(d.effort, fallbackCaps); err != nil {
 				return nil, fmt.Errorf("%w: switch model to %q: %v", mode.ErrInvalidArgument, nextModel, err)
 			}
 			d.model = nextModel
 			d.capabilities = fallbackCaps
+			d.contextBaseline = agent.ContextBaselineSnapshot{}
 		}
 	}
 	res := map[string]any{
@@ -457,6 +460,7 @@ func (d *DoroParticipant) Compact() map[string]any {
 		}
 		if cut > 0 && cut < before {
 			d.history = llm.CloneMessages(d.history[cut:])
+			d.contextBaseline = agent.ContextBaselineSnapshot{}
 			d.compactGen++
 		}
 	}
@@ -472,6 +476,7 @@ func (d *DoroParticipant) Forget() map[string]any {
 	d.mu.Lock()
 	before := len(d.history)
 	d.history = nil
+	d.contextBaseline = agent.ContextBaselineSnapshot{}
 	d.forgetGen++
 	d.lastSeenSeq = d.win.record.LatestAppendedSeq()
 	lastSeen := d.lastSeenSeq
@@ -571,6 +576,7 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 	caps := d.capabilities
 	compat := d.compat.Clone()
 	prevHistory := llm.CloneMessages(d.history)
+	prevBaseline := d.contextBaseline
 	startForgetGen := d.forgetGen
 	startCompactGen := d.compactGen
 	seenSeq := d.lastSeenSeq
@@ -601,8 +607,10 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 		floorDepth: floorDepth,
 	}
 
-	if compactor == nil {
-		compactor = agent.NewThinkingPruner(agent.ThinkingPrunerConfig{})
+	var initBaseline *agent.ContextBaselineSnapshot
+	if prevBaseline.Valid {
+		cp := prevBaseline
+		initBaseline = &cp
 	}
 
 	loop, err := agent.NewLoop(agent.Config{
@@ -619,6 +627,7 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 		Compactor:         compactor,
 		PermissionDecider: decider,
 		InitialHistory:    prevHistory,
+		InitialBaseline:   initBaseline,
 	})
 	if err != nil {
 		return "", err
@@ -731,6 +740,7 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 			}
 		default:
 			d.history = loopHist
+			d.contextBaseline = loop.ContextBaseline()
 			latestSeq := d.win.record.LatestAppendedSeq()
 			if maxObservedSeq > latestSeq {
 				latestSeq = maxObservedSeq

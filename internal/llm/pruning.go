@@ -1,5 +1,7 @@
 package llm
 
+import "strings"
+
 // ReasoningPrunePolicy defines which reasoning/thinking blocks in conversation
 // history may safely be pruned by a Thinking Pruner without violating wire
 // protocol requirements or dropping opaque/signed payloads.
@@ -23,6 +25,15 @@ type ReasoningPrunePolicyProvider interface {
 // DefaultReasoningPrunePolicy derives conservative protocol retention rules
 // from the active protocol and compatibility switches.
 func DefaultReasoningPrunePolicy(proto Protocol, compat CompatConfig) ReasoningPrunePolicy {
+	return DefaultReasoningPrunePolicyForModel(proto, "", compat)
+}
+
+// DefaultReasoningPrunePolicyForModel derives conservative protocol retention
+// rules from the active protocol, model name, and compatibility switches.
+// Models known to require active-turn reasoning replay (such as DeepSeek
+// Reasoner / R1 on OpenAI-compatible endpoints) default to PreserveTurnReasoning=true
+// unless explicitly overridden via CompatConfig.PreserveTurnReasoning.
+func DefaultReasoningPrunePolicyForModel(proto Protocol, model string, compat CompatConfig) ReasoningPrunePolicy {
 	p := NormalizeProtocol(proto)
 	preserveTurn := false
 	if compat.PreserveTurnReasoning != nil {
@@ -31,6 +42,11 @@ func DefaultReasoningPrunePolicy(proto Protocol, compat CompatConfig) ReasoningP
 		// Anthropic, OpenAI Responses, and unknown protocols conservatively
 		// preserve reasoning blocks within the active user turn.
 		preserveTurn = true
+	} else {
+		m := strings.ToLower(strings.TrimSpace(model))
+		if strings.HasPrefix(m, "deepseek-reasoner") || strings.HasPrefix(m, "deepseek-r1") {
+			preserveTurn = true
+		}
 	}
 	return ReasoningPrunePolicy{
 		Protocol:              p,
@@ -73,16 +89,20 @@ func (p ReasoningPrunePolicy) CanPruneBlock(msgIdx, activeTurnStart int, role Ro
 		return false
 	}
 
-	inActiveTurn := activeTurnStart < 0 || msgIdx >= activeTurnStart
 	activeProto := NormalizeProtocol(p.Protocol)
+	// When the active wire protocol is unknown/auto, removability cannot be
+	// verified safely -> preserve conservatively.
+	if !IsConcreteProtocol(activeProto) {
+		return false
+	}
+
+	inActiveTurn := activeTurnStart < 0 || msgIdx >= activeTurnStart
 	blockProto := NormalizeProtocol(b.Thinking.Protocol)
 
-	// Blocks tagged with a non-empty protocol that cannot be verified against
-	// the active protocol are preserved conservatively ("unknown removability").
-	if blockProto != "" {
-		if !IsConcreteProtocol(activeProto) || blockProto != activeProto {
-			return false
-		}
+	// Blocks tagged with a non-empty protocol that does not match the active
+	// protocol are preserved conservatively ("unknown removability").
+	if blockProto != "" && blockProto != activeProto {
+		return false
 	}
 
 	// Signed thinking blocks carry cryptographic/protocol integrity constraints.
@@ -91,14 +111,14 @@ func (p ReasoningPrunePolicy) CanPruneBlock(msgIdx, activeTurnStart int, role Ro
 			return false
 		}
 		// Anthropic Messages API permits omitting thinking blocks from completed
-		// user turns prior to the latest user turn; for any other or unknown
-		// protocol, keep signed thinking payloads intact.
+		// user turns prior to the latest user turn; for any other protocol,
+		// keep signed thinking payloads intact.
 		return activeProto == ProtocolAnthropic && blockProto == ProtocolAnthropic
 	}
 
 	// Unsigned reasoning blocks inside the active user turn are preserved when
 	// required by the protocol or compat setting (e.g. DeepSeek Reasoner
-	// PreserveTurnReasoning, Anthropic, OpenAI Responses, or unknown protocol).
+	// PreserveTurnReasoning, Anthropic, or OpenAI Responses).
 	if inActiveTurn {
 		if p.PreserveTurnReasoning {
 			return false
@@ -106,7 +126,7 @@ func (p ReasoningPrunePolicy) CanPruneBlock(msgIdx, activeTurnStart int, role Ro
 		return activeProto == ProtocolOpenAI
 	}
 
-	// Completed historical user turns: plain unsigned thinking blocks without
-	// signature or foreign protocol tag are safe to prune.
+	// Completed historical user turns under a known concrete protocol: plain
+	// unsigned thinking blocks without signature or foreign tag are safe to prune.
 	return true
 }

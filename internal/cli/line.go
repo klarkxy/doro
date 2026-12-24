@@ -645,28 +645,67 @@ func resolveInjectedHistoryProtocol(client llm.Client, mc ModelConfig) llm.Proto
 }
 
 // mergePreservedHistoryPrefix preserves protocol-scoped payloads from rawLoaded
-// on unchanged prefix messages when saving history back to disk, so running a
-// cross-protocol turn against an existing --history file never destroys prior
-// turns' provider payloads while still respecting compaction or doro.forget().
+// on corresponding prefix messages when saving history back to disk, so running
+// a cross-protocol turn against an existing --history file never destroys prior
+// turns' provider payloads while still respecting compaction, thinking pruning,
+// or doro.forget().
 func mergePreservedHistoryPrefix(rawLoaded, current []llm.Message) []llm.Message {
 	merged := llm.CloneMessages(current)
 	if len(rawLoaded) == 0 || len(merged) < len(rawLoaded) {
 		return merged
 	}
+	exactPortable := make([]bool, len(rawLoaded))
 	for i := range rawLoaded {
-		if !messagesEqualPortable(rawLoaded[i], merged[i]) {
+		if messagesEqualPortable(rawLoaded[i], merged[i]) {
+			exactPortable[i] = true
+			continue
+		}
+		if !messagesEqualNonThinkingPortable(rawLoaded[i], merged[i]) {
 			return merged
 		}
 	}
 	for i := range rawLoaded {
-		if rawLoaded[i].HasProviderPayloads() || hasThinkingSignature(rawLoaded[i]) {
-			// Only restore rawLoaded[i] if current[i] does not already carry newer same-protocol payloads.
+		if !rawLoaded[i].HasProviderPayloads() && !hasThinkingSignature(rawLoaded[i]) {
+			continue
+		}
+		if exactPortable[i] {
+			// Unchanged message: restore full rawLoaded message if current has no newer same-protocol payloads.
 			if !merged[i].HasProviderPayloads() && !hasThinkingSignature(merged[i]) {
 				merged[i] = rawLoaded[i].Clone()
+			}
+			continue
+		}
+		// Thinking blocks were pruned on this prefix message: keep the pruned
+		// thinking state (do NOT resurrect deleted thinking), while restoring
+		// any stripped foreign BlockProvider payloads so cross-protocol data survives.
+		if rawLoaded[i].HasProviderPayloads() && !merged[i].HasProviderPayloads() {
+			for _, b := range rawLoaded[i].Blocks {
+				if b.Type == llm.BlockProvider && b.Provider != nil {
+					merged[i].Blocks = append(merged[i].Blocks, b.Clone())
+				}
 			}
 		}
 	}
 	return merged
+}
+
+func messagesEqualNonThinkingPortable(a, b llm.Message) bool {
+	if a.Role != b.Role {
+		return false
+	}
+	strip := func(m llm.Message) llm.Message {
+		out := llm.Message{Role: m.Role}
+		for _, blk := range m.Blocks {
+			if blk.Type == llm.BlockThinking || blk.Type == llm.BlockProvider {
+				continue
+			}
+			out.Blocks = append(out.Blocks, blk.Clone())
+		}
+		return out
+	}
+	rawA, errA := json.Marshal(strip(a))
+	rawB, errB := json.Marshal(strip(b))
+	return errA == nil && errB == nil && string(rawA) == string(rawB)
 }
 
 func hasThinkingSignature(m llm.Message) bool {

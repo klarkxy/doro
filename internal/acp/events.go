@@ -3,6 +3,7 @@ package acp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -343,7 +344,12 @@ func buildPromptResponse(turnRes agent.TurnResult, state *turnEmitState) (acpsdk
 	}
 
 	meta := map[string]any{}
-	if reason == agent.StopPendingVerification || reason == agent.StopBudgetExhausted {
+	if errors.Is(turnRes.Err, agent.ErrContextLimitExceeded) {
+		meta["doro_stop_reason"] = "context_limit_exceeded"
+		if turnRes.Error != "" {
+			meta["doro_error"] = turnRes.Error
+		}
+	} else if reason == agent.StopPendingVerification || reason == agent.StopBudgetExhausted {
 		meta["doro_stop_reason"] = string(reason)
 	}
 	if turnRes.Notice != "" {

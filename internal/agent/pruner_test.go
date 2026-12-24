@@ -92,8 +92,9 @@ func TestThinkingPruner_BatchPrunesHistoricalThinkingPreservingAllOtherContent(t
 	if pe.Step != 1 || pe.RemovedBlocks != 2 || pe.Source != OccupancySourceHeuristic || pe.ContextWindow != 1000 || pe.AvailableWindow != 900 {
 		t.Fatalf("unexpected context_pruned event: %+v", pe)
 	}
-	if pe.EstimatedTokensBefore == nil || pe.EstimatedTokensAfter == nil || *pe.EstimatedTokensBefore <= *pe.EstimatedTokensAfter {
-		t.Fatalf("expected EstimatedTokensBefore > EstimatedTokensAfter, got %+v", pe)
+	// Heuristic estimates are low-confidence (Reliable=false) so EstimatedTokensBefore/After are omitted.
+	if pe.EstimatedTokensBefore != nil || pe.EstimatedTokensAfter != nil {
+		t.Fatalf("heuristic context_pruned should omit unreliable token estimates, got %+v", pe)
 	}
 
 	// Verify BOTH historical thinking blocks were removed, while ALL user inputs,
@@ -150,8 +151,8 @@ func TestThinkingPruner_ProtocolRetentionConstraints(t *testing.T) {
 
 		pruner := NewThinkingPruner(ThinkingPrunerConfig{ContextWindow: 1000, ReservedOutputTokens: 100})
 		pol := llm.DefaultReasoningPrunePolicy(llm.ProtocolAnthropic, llm.CompatConfig{})
-		est := estimateContextOccupancy(nil, msgs, "", nil, 1000, 100, 0, 0)
-		res := pruner.evaluateAndPrune(msgs, est, pol)
+		est := estimateContextOccupancy(nil, msgs, "", nil, llm.ProtocolAnthropic, 1000, 100, 0, 0)
+		res := pruner.evaluateAndPrune(msgs, est, pol, 0)
 
 		if !res.Pruned || res.RemovedBlocks != 1 {
 			t.Fatalf("expected exactly 1 old Anthropic thinking block pruned, got pruned=%v removed=%d", res.Pruned, res.RemovedBlocks)
@@ -193,11 +194,10 @@ func TestThinkingPruner_ProtocolRetentionConstraints(t *testing.T) {
 		}
 
 		pruner := NewThinkingPruner(ThinkingPrunerConfig{ContextWindow: 1000, ReservedOutputTokens: 100})
-		pol := llm.DefaultReasoningPrunePolicy(llm.ProtocolOpenAI, llm.CompatConfig{
-			PreserveTurnReasoning: boolPtr(true),
-		})
-		est := estimateContextOccupancy(nil, msgs, "", nil, 1000, 100, 0, 0)
-		res := pruner.evaluateAndPrune(msgs, est, pol)
+		// DeepSeek Reasoner defaults to PreserveTurnReasoning=true even without explicit compat flag.
+		pol := llm.DefaultReasoningPrunePolicyForModel(llm.ProtocolOpenAI, "deepseek-reasoner", llm.CompatConfig{})
+		est := estimateContextOccupancy(nil, msgs, "", nil, llm.ProtocolOpenAI, 1000, 100, 0, 0)
+		res := pruner.evaluateAndPrune(msgs, est, pol, 0)
 
 		if !res.Pruned || res.RemovedBlocks != 1 {
 			t.Fatalf("expected 1 prior-turn thinking pruned, got pruned=%v removed=%d", res.Pruned, res.RemovedBlocks)
@@ -233,8 +233,8 @@ func TestThinkingPruner_ProtocolRetentionConstraints(t *testing.T) {
 		pol := llm.DefaultReasoningPrunePolicy(llm.ProtocolOpenAI, llm.CompatConfig{
 			PreserveTurnReasoning: boolPtr(false),
 		})
-		est := estimateContextOccupancy(nil, msgs, "", nil, 600, 100, 0, 0)
-		res := pruner.evaluateAndPrune(msgs, est, pol)
+		est := estimateContextOccupancy(nil, msgs, "", nil, llm.ProtocolOpenAI, 600, 100, 0, 0)
+		res := pruner.evaluateAndPrune(msgs, est, pol, 0)
 
 		if !res.Pruned || res.RemovedBlocks != 1 {
 			t.Fatalf("expected only the 1 plain unsigned OpenAI thinking block pruned, got pruned=%v removed=%d", res.Pruned, res.RemovedBlocks)
@@ -242,6 +242,38 @@ func TestThinkingPruner_ProtocolRetentionConstraints(t *testing.T) {
 		// Remaining blocks in assistant message: signed, foreign, provider, unknown, tool_call = 5 blocks.
 		if len(res.Messages[1].Blocks) != 5 {
 			t.Fatalf("expected 5 preserved blocks, got %d: %+v", len(res.Messages[1].Blocks), res.Messages[1].Blocks)
+		}
+	})
+
+	t.Run("unknown_protocol_preserves_all_thinking_and_never_creates_empty_assistant", func(t *testing.T) {
+		big := strings.Repeat("thought ", 220)
+		msgs := []llm.Message{
+			llm.TextMessage(llm.RoleUser, "turn 1"),
+			llm.BlocksMessage(llm.RoleAssistant,
+				llm.ThinkingContentBlock(big, "", ""),
+				llm.TextBlock("reply"),
+			),
+			llm.TextMessage(llm.RoleUser, "turn 2"),
+		}
+		pruner := NewThinkingPruner(ThinkingPrunerConfig{ContextWindow: 500, ReservedOutputTokens: 100})
+		pol := llm.DefaultReasoningPrunePolicy("", llm.CompatConfig{})
+		est := estimateContextOccupancy(nil, msgs, "", nil, "", 500, 100, 0, 0)
+		res := pruner.evaluateAndPrune(msgs, est, pol, 0)
+		if res.Pruned || res.RemovedBlocks != 0 {
+			t.Fatalf("unknown protocol must preserve all thinking blocks, got pruned=%v removed=%d", res.Pruned, res.RemovedBlocks)
+		}
+
+		// Thinking-only assistant message must not be emptied into an invalid shell even on concrete protocol.
+		thinkingOnly := []llm.Message{
+			llm.TextMessage(llm.RoleUser, "turn 1"),
+			llm.BlocksMessage(llm.RoleAssistant, llm.ThinkingContentBlock(big, "", llm.ProtocolOpenAI)),
+			llm.TextMessage(llm.RoleUser, "turn 2"),
+		}
+		polOA := llm.DefaultReasoningPrunePolicy(llm.ProtocolOpenAI, llm.CompatConfig{})
+		estOA := estimateContextOccupancy(nil, thinkingOnly, "", nil, llm.ProtocolOpenAI, 500, 100, 0, 0)
+		resOA := pruner.evaluateAndPrune(thinkingOnly, estOA, polOA, 0)
+		if resOA.Pruned || len(resOA.Messages[1].Blocks) != 1 {
+			t.Fatalf("thinking-only assistant message must not be emptied, got pruned=%v blocks=%d", resOA.Pruned, len(resOA.Messages[1].Blocks))
 		}
 	})
 }
@@ -469,13 +501,13 @@ func TestThinkingPruner_ContextLimitReminderAt90PercentAndErrorOver100Percent(t 
 	})
 
 	t.Run("exceeds_available_window_returns_explicit_context_limit_error", func(t *testing.T) {
-		// AvailableWindow = 500 - 100 = 400.
-		// Non-prunable text alone is ~600 tokens (> 400).
+		// Provider-anchored baseline (Reliable=true) where AvailableWindow = 500 - 100 = 400
+		// and even after pruning 50 tokens of historical thinking, estimated tokens remain > 400.
 		initial := []llm.Message{
 			llm.TextMessage(llm.RoleUser, "old user"),
 			llm.BlocksMessage(llm.RoleAssistant,
 				llm.ThinkingContentBlock(strings.Repeat("t", 200), "", llm.ProtocolOpenAI),
-				llm.TextBlock(strings.Repeat("x", 2400)),
+				llm.TextBlock(strings.Repeat("x", 1600)),
 			),
 		}
 
@@ -491,16 +523,23 @@ func TestThinkingPruner_ContextLimitReminderAt90PercentAndErrorOver100Percent(t 
 
 		loop, err := NewLoop(Config{
 			Client:         client,
+			Model:          "gpt-test",
 			MaxTokens:      100,
 			Compactor:      NewThinkingPruner(ThinkingPrunerConfig{}),
 			InitialHistory: initial,
+			InitialBaseline: &ContextBaselineSnapshot{
+				Valid:       true,
+				Model:       "gpt-test",
+				InputTokens: 520,
+				MsgCount:    len(initial),
+			},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 
 		var prunedEv *ContextPrunedEvent
-		res, err := loop.RunTurn(context.Background(), TurnInput{UserMessage: "next"}, func(ev Event) error {
+		res, err := loop.RunTurn(context.Background(), TurnInput{UserMessage: "unsent next prompt"}, func(ev Event) error {
 			if ev.Type == EventContextPruned && ev.ContextPruned != nil {
 				cp := *ev.ContextPruned
 				prunedEv = &cp
@@ -513,11 +552,39 @@ func TestThinkingPruner_ContextLimitReminderAt90PercentAndErrorOver100Percent(t 
 		if streamCalls != 0 {
 			t.Fatalf("oversized request should not have been sent to provider, got %d calls", streamCalls)
 		}
-		if prunedEv == nil || prunedEv.RemovedBlocks != 1 {
-			t.Fatalf("expected pruner to attempt removing historical thinking before failing, got %+v", prunedEv)
+		if prunedEv == nil || prunedEv.RemovedBlocks != 1 || prunedEv.EstimatedTokensBefore == nil || prunedEv.EstimatedTokensAfter == nil {
+			t.Fatalf("expected reliable provider_delta context_pruned before failing, got %+v", prunedEv)
 		}
 		if res.StopReason != StopBudgetExhausted || !errors.Is(res.Err, ErrContextLimitExceeded) || !strings.Contains(res.Error, "context window limit exceeded") {
 			t.Fatalf("expected explicit context limit error, got res=%+v", res)
+		}
+		// Unsent user prompt must NOT be committed into persisted history on pre-request failure.
+		if len(res.History) != len(initial) {
+			t.Fatalf("unsent user message leaked into persisted history: len=%d want=%d", len(res.History), len(initial))
+		}
+	})
+
+	t.Run("typed_nil_thinking_pruner_does_not_panic", func(t *testing.T) {
+		var nilPruner *ThinkingPruner
+		loop, err := NewLoop(Config{
+			Client: &capMockClient{
+				proto: llm.ProtocolOpenAI,
+				stream: func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+					return llm.Response{Content: "ok"}, nil
+				},
+			},
+			Compactor: nilPruner,
+		})
+		if err != nil {
+			t.Fatalf("NewLoop with typed-nil ThinkingPruner failed: %v", err)
+		}
+		res, err := loop.RunTurn(context.Background(), TurnInput{UserMessage: "hi"}, nil)
+		if err != nil || res.StopReason != StopCompleted {
+			t.Fatalf("RunTurn with typed-nil ThinkingPruner failed: res=%+v err=%v", res, err)
+		}
+		out, err := nilPruner.Compact(context.Background(), []llm.Message{llm.TextMessage(llm.RoleUser, "hi")})
+		if err != nil || len(out) != 1 {
+			t.Fatalf("nilPruner.Compact failed: out=%+v err=%v", out, err)
 		}
 	})
 }

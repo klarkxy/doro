@@ -9,8 +9,10 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/klarkxy/doro/internal/acp"
+	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/mcpserver"
@@ -29,25 +31,33 @@ func (a *App) runACP(args []string) int {
 	registerCommonFlags(fs, &common, &presetsFlag)
 
 	var (
-		modelFlag    string
-		baseURLFlag  string
-		protocolFlag string
-		maxTokens    int
-		maxSteps     int
-		maxToolCalls int
-		confirmFlag  bool
-		systemExtra  string
+		modelFlag         string
+		baseURLFlag       string
+		protocolFlag      string
+		effortFlag        string
+		contextWindowFlag int
+		maxTokens         int
+		maxSteps          int
+		maxToolCalls      int
+		maxDuration       time.Duration
+		maxTokensBudget   int64
+		confirmFlag       bool
+		sysPromptFlags    systemPromptFlags
 	)
 	fs.BoolVar(&common.AllowNested, "allow-nested", false, "explicitly allow starting doro acp when DORO_NESTED=1 is detected")
 	fs.StringVar(&common.ConfigPath, "config", "", "path to JSON model configuration file")
 	fs.StringVar(&modelFlag, "model", "", "override model name")
 	fs.StringVar(&baseURLFlag, "base-url", "", "override model API base URL")
 	fs.StringVar(&protocolFlag, "protocol", "", "override model API protocol (anthropic | openai | openai-responses | auto)")
+	fs.StringVar(&effortFlag, "effort", "", "override reasoning effort (default | off | minimal | low | medium | high | xhigh)")
+	fs.IntVar(&contextWindowFlag, "context-window", 0, "override model context window in tokens")
 	fs.IntVar(&maxTokens, "max-tokens", 0, "optional per-step max output tokens")
 	fs.IntVar(&maxSteps, "max-steps", DefaultAgentMaxSteps, "maximum model/tool steps per turn (0 = unlimited)")
 	fs.IntVar(&maxToolCalls, "max-tool-calls", 0, "optional maximum tool calls per turn (0 = unlimited)")
+	fs.DurationVar(&maxDuration, "max-duration", 0, "optional maximum wall-clock duration per turn (0 = unlimited)")
+	fs.Int64Var(&maxTokensBudget, "max-tokens-budget", 0, "optional maximum cumulative token budget per turn (0 = unlimited)")
 	fs.BoolVar(&confirmFlag, "confirm", false, "require per-call ACP session/request_permission approval before run_code")
-	fs.StringVar(&systemExtra, "system", "", "optional extra system prompt instruction")
+	sysPromptFlags.register(fs)
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -69,12 +79,34 @@ func (a *App) runACP(args []string) int {
 		fmt.Fprintf(a.stderr(), "acp: --max-tokens must be >= 0 (got %d)\n", maxTokens)
 		return 2
 	}
+	if contextWindowFlag < 0 {
+		fmt.Fprintf(a.stderr(), "acp: --context-window must be >= 0 (got %d)\n", contextWindowFlag)
+		return 2
+	}
+	parsedEffort, err := llm.ParseReasoningEffort(effortFlag)
+	if err != nil {
+		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
+		return 2
+	}
 	if maxSteps < 0 {
 		fmt.Fprintf(a.stderr(), "acp: --max-steps must be >= 0 (got %d)\n", maxSteps)
 		return 2
 	}
 	if maxToolCalls < 0 {
 		fmt.Fprintf(a.stderr(), "acp: --max-tool-calls must be >= 0 (got %d)\n", maxToolCalls)
+		return 2
+	}
+	if maxDuration < 0 {
+		fmt.Fprintf(a.stderr(), "acp: --max-duration must be >= 0 (got %s)\n", maxDuration)
+		return 2
+	}
+	if maxTokensBudget < 0 {
+		fmt.Fprintf(a.stderr(), "acp: --max-tokens-budget must be >= 0 (got %d)\n", maxTokensBudget)
+		return 2
+	}
+	resolvedSystemPrompt, err := sysPromptFlags.resolve()
+	if err != nil {
+		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
 		return 2
 	}
 
@@ -121,6 +153,8 @@ func (a *App) runACP(args []string) int {
 		BaseURL:              baseURLFlag,
 		Model:                modelFlag,
 		MaxTokens:            maxTokens,
+		Effort:               string(parsedEffort),
+		ContextWindow:        contextWindowFlag,
 		SkipEffortValidation: a.LLMClient != nil,
 	})
 	if err != nil {
@@ -129,12 +163,29 @@ func (a *App) runACP(args []string) int {
 			return 2
 		}
 		if errors.Is(err, os.ErrNotExist) {
-			modelCfg = ModelConfig{
-				Protocol:     strings.ToLower(strings.TrimSpace(protocolFlag)),
-				Model:        strings.TrimSpace(modelFlag),
-				BaseURL:      strings.TrimSpace(baseURLFlag),
-				MaxTokens:    maxTokens,
-				CLIMaxTokens: maxTokens,
+			modelCfg = ModelConfig{}
+			_ = applyEnvModelConfig(&modelCfg, a.getenv, strings.ToLower(strings.TrimSpace(protocolFlag)))
+			if v := strings.ToLower(strings.TrimSpace(protocolFlag)); v != "" {
+				modelCfg.Protocol = v
+				modelCfg.Provider = v
+			}
+			if v := strings.TrimSpace(modelFlag); v != "" {
+				modelCfg.Model = v
+			}
+			if v := strings.TrimSpace(baseURLFlag); v != "" {
+				modelCfg.BaseURL = v
+			}
+			if maxTokens > 0 {
+				modelCfg.MaxTokens = maxTokens
+				modelCfg.CLIMaxTokens = maxTokens
+			}
+			if parsedEffort != "" {
+				modelCfg.Effort = parsedEffort
+				modelCfg.CLIEffort = parsedEffort
+			}
+			if contextWindowFlag > 0 {
+				modelCfg.ContextWindow = contextWindowFlag
+				modelCfg.CLIContextWindow = contextWindowFlag
 			}
 		}
 		modelCfg.Source = "injected"
@@ -143,6 +194,12 @@ func (a *App) runACP(args []string) int {
 	client := a.LLMClient
 	modelName := strings.TrimSpace(modelCfg.Model)
 	resolvedMaxTokens := modelCfg.MaxTokens
+	resolvedEffort := modelCfg.Effort
+	var (
+		resolvedProto  llm.Protocol
+		resolvedCaps   llm.Capabilities
+		resolvedCompat llm.CompatConfig
+	)
 	if resolvedMaxTokens < 0 {
 		fmt.Fprintf(a.stderr(), "acp: invalid max_tokens %d (must be >= 0)\n", resolvedMaxTokens)
 		return 2
@@ -157,6 +214,21 @@ func (a *App) runACP(args []string) int {
 		client = c
 		modelName = llmCfg.Model
 		resolvedMaxTokens = llmCfg.MaxTokens
+		resolvedEffort = llmCfg.Effort
+		resolvedProto = llmCfg.ResolvedProtocol()
+		resolvedCaps = llmCfg.Capabilities
+		resolvedCompat = llmCfg.Compat
+	} else {
+		resolvedProto = resolveInjectedHistoryProtocol(client, modelCfg)
+		if resolved, err := modelCfg.ResolveForModelWithClient(modelName, client, true); err != nil {
+			fmt.Fprintf(a.stderr(), "acp: %v\n", err)
+			return 2
+		} else {
+			resolvedMaxTokens = resolved.MaxTokens
+			resolvedEffort = resolved.Effort
+			resolvedCaps = resolved.Capabilities
+			resolvedCompat = resolved.Compat
+		}
 	}
 
 	// 4. Build unified module registry once for validation / shared MCP bridge, and
@@ -181,7 +253,7 @@ func (a *App) runACP(args []string) int {
 	}
 
 	modeOpts := buildModeOptions(common, buildRes.Registry)
-	systemPrompt := a.buildAgentSystemPrompt(eff, systemExtra)
+	systemPrompt := a.buildAgentSystemPromptWithConfig(eff, resolvedSystemPrompt, "")
 
 	var loader mode.SourceLoader
 	if strings.TrimSpace(common.ModulesDir) != "" {
@@ -222,15 +294,28 @@ func (a *App) runACP(args []string) int {
 	debugRec := a.openDebugRecorder(modeACP, common, effectiveWD)
 	defer debugRec.Close()
 
+	var compactor agent.Compactor = agent.NewThinkingPruner(agent.ThinkingPrunerConfig{})
+	if modelCfg.EnvContextWindowSet && modelCfg.EnvContextWindow == 0 && modelCfg.CLIContextWindow == 0 {
+		// Explicit DORO_CONTEXT_WINDOW=0 marks context_window unknown -> skip automatic percentage pruning.
+		compactor = nil
+	}
+
 	srv, err := acp.NewServer(acp.Config{
 		Version:               a.version(),
 		LLMClient:             client,
 		Model:                 modelName,
+		Protocol:              resolvedProto,
 		System:                systemPrompt,
 		MaxTokens:             resolvedMaxTokens,
+		Effort:                resolvedEffort,
 		MaxSteps:              maxSteps,
 		MaxToolCalls:          maxToolCalls,
+		MaxDuration:           maxDuration,
+		MaxTotalTokens:        maxTokensBudget,
 		ToolTimeout:           common.Timeout,
+		Capabilities:          resolvedCaps,
+		Compat:                resolvedCompat,
+		Compactor:             compactor,
 		Confirm:               confirmFlag,
 		PermissionDecider:     a.PermissionDecider,
 		SessionOptionsBuilder: sessionBuilder,

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/klarkxy/doro/internal/llm"
@@ -53,6 +54,50 @@ const (
 	StopPendingVerification StopReason = "pending_verification"
 	StopPermissionDenied    StopReason = "permission_denied"
 )
+
+// OutcomeCategory is the normalized machine-readable result or error category
+// exposed on TurnEndEvent / TurnResult and headless CLI --json streams.
+// Agent loop runs map StopReason + cause into agent-level categories; CLI-only
+// categories (config_error, output_invalid, output_write_error) are assigned
+// strictly at the CLI boundary without polluting agent.StopReason.
+type OutcomeCategory string
+
+const (
+	OutcomeCompleted           OutcomeCategory = "completed"
+	OutcomeConfigError         OutcomeCategory = "config_error"
+	OutcomeStreamError         OutcomeCategory = "stream_error"
+	OutcomeBudgetExhausted     OutcomeCategory = "budget_exhausted"
+	OutcomeContextLimit        OutcomeCategory = "context_limit"
+	OutcomeOutputInvalid       OutcomeCategory = "output_invalid"
+	OutcomeOutputWriteError    OutcomeCategory = "output_write_error"
+	OutcomePermissionDenied    OutcomeCategory = "permission_denied"
+	OutcomePendingVerification OutcomeCategory = "pending_verification"
+	OutcomeCanceled            OutcomeCategory = "canceled"
+)
+
+// OutcomeForTurn derives the canonical machine-readable OutcomeCategory from a
+// RunTurn StopReason and optional underlying error.
+func OutcomeForTurn(stop StopReason, cause error) OutcomeCategory {
+	if errors.Is(cause, ErrContextLimitExceeded) {
+		return OutcomeContextLimit
+	}
+	switch stop {
+	case StopCompleted:
+		return OutcomeCompleted
+	case StopStreamError:
+		return OutcomeStreamError
+	case StopBudgetExhausted, StopMaxTurns:
+		return OutcomeBudgetExhausted
+	case StopPermissionDenied:
+		return OutcomePermissionDenied
+	case StopPendingVerification:
+		return OutcomePendingVerification
+	case StopCanceled:
+		return OutcomeCanceled
+	default:
+		return OutcomeStreamError
+	}
+}
 
 // Event is a single JSON-serializable agent loop event shaped for ACP mapping.
 type Event struct {
@@ -249,16 +294,20 @@ type UsageEvent struct {
 	Usage llm.Usage `json:"usage"`
 }
 
-// TurnEndEvent concludes a RunTurn invocation with a normalized StopReason.
+// TurnEndEvent concludes a RunTurn invocation with a normalized StopReason,
+// machine-readable Outcome/ErrorCategory, elapsed duration, and nullable usage.
 type TurnEndEvent struct {
-	StopReason    StopReason     `json:"stop_reason"`
-	FinalText     string         `json:"final_text,omitempty"`
-	Model         string         `json:"model,omitempty"`
-	Steps         int            `json:"steps"`
-	ToolCalls     int            `json:"tool_calls"`
-	SessionClosed bool           `json:"session_closed,omitempty"`
-	Notice        string         `json:"notice,omitempty"`
-	Error         string         `json:"error,omitempty"`
-	Usage         *llm.Usage     `json:"usage,omitempty"`
-	UsageCoverage *UsageCoverage `json:"usage_coverage,omitempty"`
+	StopReason    StopReason      `json:"stop_reason,omitempty"`
+	Outcome       OutcomeCategory `json:"outcome,omitempty"`
+	ErrorCategory OutcomeCategory `json:"error_category,omitempty"`
+	FinalText     string          `json:"final_text,omitempty"`
+	Model         string          `json:"model,omitempty"`
+	Steps         int             `json:"steps"`
+	ToolCalls     int             `json:"tool_calls"`
+	DurationMs    int64           `json:"duration_ms"`
+	SessionClosed bool            `json:"session_closed,omitempty"`
+	Notice        string          `json:"notice,omitempty"`
+	Error         string          `json:"error,omitempty"`
+	Usage         *llm.Usage      `json:"usage,omitempty"`
+	UsageCoverage *UsageCoverage  `json:"usage_coverage,omitempty"`
 }

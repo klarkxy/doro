@@ -365,6 +365,23 @@ func buildPromptResponse(turnRes agent.TurnResult, state *turnEmitState) (acpsdk
 	if turnRes.SessionClosed {
 		meta["doro_session_closed"] = true
 	}
+	durationMs := turnRes.DurationMs
+	if durationMs == 0 && state.lastTurnEnd != nil && state.lastTurnEnd.DurationMs > 0 {
+		durationMs = state.lastTurnEnd.DurationMs
+	}
+	if durationMs > 0 || (state.lastTurnEnd != nil && state.lastTurnEnd.Outcome != "") {
+		meta["doro_duration_ms"] = durationMs
+	}
+	outcome := turnRes.Outcome
+	if outcome == "" && state.lastTurnEnd != nil {
+		outcome = state.lastTurnEnd.Outcome
+	}
+	if outcome != "" {
+		meta["doro_outcome"] = string(outcome)
+		if outcome != agent.OutcomeCompleted {
+			meta["doro_error_category"] = string(outcome)
+		}
+	}
 
 	var usage *llm.Usage
 	if !turnRes.Usage.IsEmpty() {

@@ -30,6 +30,10 @@ type AgentInvocation struct {
 	Mode            Mode
 	Prompt          string
 	JSON            bool
+	OutputPath      string
+	SystemPrompt    ResolvedSystemPrompt
+	MaxDuration     time.Duration
+	MaxTotalTokens  int64
 	ModelConfig     ModelConfig
 	EffectiveConfig EffectiveConfig
 	ModeOptions     mode.Options
@@ -295,16 +299,23 @@ func (a *App) printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  --show-config           Print effective configuration as JSON and exit")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Agent flags (doro / doro -p):")
-	fmt.Fprintln(w, "  --config <path>         Path to JSON model configuration file (or DORO_CONFIG)")
-	fmt.Fprintln(w, "  --model <name>          Override model name (or DORO_MODEL)")
-	fmt.Fprintln(w, "  --base-url <url>        Override model API base URL (or DORO_BASE_URL)")
-	fmt.Fprintln(w, "  --protocol <name>       Override API protocol: anthropic | openai | openai-responses | auto (or DORO_PROTOCOL)")
-	fmt.Fprintln(w, "  --effort <level>        Override reasoning effort: default | off | minimal | low | medium | high | xhigh (or DORO_EFFORT)")
-	fmt.Fprintln(w, "  --context-window <n>    Override model context window in tokens (or DORO_CONTEXT_WINDOW)")
-	fmt.Fprintln(w, "  --history <path>        Load/save conversation history JSON for explicit continuation")
-	fmt.Fprintln(w, "  --confirm               Prompt inline y/n confirmation before each run_code call")
-	fmt.Fprintln(w, "  --no-setup              Skip interactive first-run model setup wizard and open pure JS REPL directly")
-	fmt.Fprintln(w, "  --max-steps <n>         Maximum model/tool steps per turn (default: 32; 0 = unlimited)")
+	fmt.Fprintln(w, "  --config <path>                   Path to JSON model configuration file (or DORO_CONFIG)")
+	fmt.Fprintln(w, "  --model <name>                    Override model name (or DORO_MODEL)")
+	fmt.Fprintln(w, "  --base-url <url>                  Override model API base URL (or DORO_BASE_URL)")
+	fmt.Fprintln(w, "  --protocol <name>                 Override API protocol: anthropic | openai | openai-responses | auto (or DORO_PROTOCOL)")
+	fmt.Fprintln(w, "  --effort <level>                  Override reasoning effort: default | off | minimal | low | medium | high | xhigh (or DORO_EFFORT)")
+	fmt.Fprintln(w, "  --context-window <n>              Override model context window in tokens (or DORO_CONTEXT_WINDOW)")
+	fmt.Fprintln(w, "  --system-prompt <text>            Replace built-in base system prompt (mutually exclusive with --system-prompt-file)")
+	fmt.Fprintln(w, "  --system-prompt-file <path>       Replace built-in base system prompt from UTF-8 file")
+	fmt.Fprintln(w, "  --append-system-prompt <text>     Append text to system prompt in CLI order (repeatable; alias: --system)")
+	fmt.Fprintln(w, "  --append-system-prompt-file <p>   Append UTF-8 file contents to system prompt in CLI order (repeatable)")
+	fmt.Fprintln(w, "  -o, --output-last-message <path>  Write final answer text atomically as UTF-8 to file (with -p)")
+	fmt.Fprintln(w, "  --history <path>                  Load/save conversation history JSON for explicit continuation")
+	fmt.Fprintln(w, "  --confirm                         Prompt inline y/n confirmation before each run_code call")
+	fmt.Fprintln(w, "  --no-setup                        Skip interactive first-run model setup wizard and open pure JS REPL directly")
+	fmt.Fprintln(w, "  --max-steps <n>                   Maximum model/tool steps per turn (default: 32; 0 = unlimited)")
+	fmt.Fprintln(w, "  --max-duration <dur>              Maximum wall-clock duration per turn (e.g. 2m; 0 = unlimited)")
+	fmt.Fprintln(w, "  --max-tokens-budget <n>           Maximum cumulative token budget per turn (0 = unlimited)")
 }
 
 func (a *App) runAgent(args []string) int {
@@ -325,10 +336,13 @@ func (a *App) runAgent(args []string) int {
 		maxTokens         int
 		maxSteps          int
 		maxToolCalls      int
+		maxDuration       time.Duration
+		maxTokensBudget   int64
 		historyPath       string
 		confirmFlag       bool
 		noSetupFlag       bool
-		systemExtra       string
+		sysPromptFlags    systemPromptFlags
+		outPathFlags      outputPathFlags
 	)
 	fs.StringVar(&promptVal, "p", "", "run a one-shot task with the given prompt (use '-' to read from stdin)")
 	fs.StringVar(&promptVal, "prompt", "", "alias for -p")
@@ -343,26 +357,21 @@ func (a *App) runAgent(args []string) int {
 	fs.IntVar(&maxTokens, "max-tokens", 0, "optional per-step max output tokens")
 	fs.IntVar(&maxSteps, "max-steps", DefaultAgentMaxSteps, "maximum model/tool steps per turn (0 = unlimited)")
 	fs.IntVar(&maxToolCalls, "max-tool-calls", 0, "optional maximum tool calls per turn (0 = unlimited)")
+	fs.DurationVar(&maxDuration, "max-duration", 0, "optional maximum wall-clock duration per turn (0 = unlimited)")
+	fs.Int64Var(&maxTokensBudget, "max-tokens-budget", 0, "optional maximum cumulative token budget per turn (0 = unlimited)")
 	fs.StringVar(&historyPath, "history", "", "optional JSON file to load/save conversation history for explicit continuation")
 	fs.BoolVar(&confirmFlag, "confirm", false, "require inline y/n confirmation before each run_code invocation")
 	fs.BoolVar(&noSetupFlag, "no-setup", false, "skip first-run interactive model setup wizard and open pure JS REPL")
-	fs.StringVar(&systemExtra, "system", "", "optional extra system prompt instruction")
+	sysPromptFlags.register(fs)
+	outPathFlags.register(fs)
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			a.printUsage(a.stdout())
 			return 0
 		}
-		return 2
-	}
-
-	if fs.NArg() > 0 {
-		first := fs.Arg(0)
-		switch first {
-		case "mcp", "acp", "run", "repl", "smoke", "version":
-			fmt.Fprintf(a.stderr(), "doro: place subcommand %q before flags (e.g. doro %s [flags])\n", first, first)
-		default:
-			fmt.Fprintf(a.stderr(), "doro: unexpected positional arguments: %v\n", fs.Args())
+		if argsLookLikePromptJSON(args) {
+			emitCLIConfigErrorJSON(a.stdout(), err.Error())
 		}
 		return 2
 	}
@@ -386,10 +395,29 @@ func (a *App) runAgent(args []string) int {
 	m := ModeAgent
 	if promptSet {
 		m = ModePrompt
-		if strings.TrimSpace(promptVal) == "" {
-			fmt.Fprintln(a.stderr(), "doro: -p/--prompt must not be empty")
-			return 2
+	}
+
+	failConfig := func(format string, aArgs ...any) int {
+		msg := fmt.Sprintf(format, aArgs...)
+		fmt.Fprintf(a.stderr(), "doro: %s\n", msg)
+		if m == ModePrompt && common.JSONOutput && !common.ShowConfig {
+			emitCLIConfigErrorJSON(a.stdout(), msg)
 		}
+		return 2
+	}
+
+	if fs.NArg() > 0 {
+		first := fs.Arg(0)
+		switch first {
+		case "mcp", "acp", "run", "repl", "smoke", "version":
+			return failConfig("place subcommand %q before flags (e.g. doro %s [flags])", first, first)
+		default:
+			return failConfig("unexpected positional arguments: %v", fs.Args())
+		}
+	}
+
+	if promptSet && strings.TrimSpace(promptVal) == "" {
+		return failConfig("-p/--prompt must not be empty")
 	}
 
 	common.Presets = presetsFlag.Values()
@@ -402,30 +430,41 @@ func (a *App) runAgent(args []string) int {
 		}
 	}
 	if err := common.Validate(m); err != nil {
-		fmt.Fprintf(a.stderr(), "doro: %v\n", err)
-		return 2
+		return failConfig("%v", err)
 	}
 
 	if maxTokens < 0 {
-		fmt.Fprintf(a.stderr(), "doro: --max-tokens must be >= 0 (got %d)\n", maxTokens)
-		return 2
+		return failConfig("--max-tokens must be >= 0 (got %d)", maxTokens)
 	}
 	if contextWindowFlag < 0 {
-		fmt.Fprintf(a.stderr(), "doro: --context-window must be >= 0 (got %d)\n", contextWindowFlag)
-		return 2
+		return failConfig("--context-window must be >= 0 (got %d)", contextWindowFlag)
 	}
 	parsedEffort, err := llm.ParseReasoningEffort(effortFlag)
 	if err != nil {
-		fmt.Fprintf(a.stderr(), "doro: %v\n", err)
-		return 2
+		return failConfig("%v", err)
 	}
 	if maxSteps < 0 {
-		fmt.Fprintf(a.stderr(), "doro: --max-steps must be >= 0 (got %d)\n", maxSteps)
-		return 2
+		return failConfig("--max-steps must be >= 0 (got %d)", maxSteps)
 	}
 	if maxToolCalls < 0 {
-		fmt.Fprintf(a.stderr(), "doro: --max-tool-calls must be >= 0 (got %d)\n", maxToolCalls)
-		return 2
+		return failConfig("--max-tool-calls must be >= 0 (got %d)", maxToolCalls)
+	}
+	if maxDuration < 0 {
+		return failConfig("--max-duration must be >= 0 (got %s)", maxDuration)
+	}
+	if maxTokensBudget < 0 {
+		return failConfig("--max-tokens-budget must be >= 0 (got %d)", maxTokensBudget)
+	}
+	resolvedSystemPrompt, err := sysPromptFlags.resolve()
+	if err != nil {
+		return failConfig("%v", err)
+	}
+	outputPath, outputPathSet, err := outPathFlags.resolve()
+	if err != nil {
+		return failConfig("%v", err)
+	}
+	if m == ModeAgent && outputPathSet {
+		return failConfig("-o/--output-last-message requires -p <prompt>")
 	}
 
 	// SIGTERM terminates cleanly; os.Interrupt (Ctrl+C) is routed separately so
@@ -452,8 +491,7 @@ func (a *App) runAgent(args []string) int {
 	// 1. Validate presets (metadata only).
 	resolvedPresets, err := a.presetRegistry().Resolve(common.Presets)
 	if err != nil {
-		fmt.Fprintf(a.stderr(), "doro: %v\n", err)
-		return 2
+		return failConfig("%v", err)
 	}
 
 	// 2. Resolve workspace config (user-level workdirs, confine_workdir, guardrails,
@@ -462,8 +500,7 @@ func (a *App) runAgent(args []string) int {
 	explicitCLIWD := common.PrimaryWorkDir("")
 	if err := a.applyWorkspaceConfig(m, &common); err != nil {
 		if a.LLMClient == nil || !errors.Is(err, os.ErrNotExist) {
-			fmt.Fprintf(a.stderr(), "doro: %v\n", err)
-			return 2
+			return failConfig("%v", err)
 		}
 	}
 	effectiveWD := common.PrimaryWorkDir(a.workDir())
@@ -538,8 +575,7 @@ func (a *App) runAgent(args []string) int {
 		// Explicit --config / DORO_CONFIG missing file or missing api_key, invalid JSON,
 		// workspace .doro.json forbidden api_key, invalid protocol, or `doro -p` without
 		// model config all fail clearly with exit code 2.
-		fmt.Fprintf(a.stderr(), "doro: %v\n", modelErr)
-		return 2
+		return failConfig("%v", modelErr)
 	}
 
 	// Unconfigured interactive `doro` (when not handled by a custom AgentHandler) is
@@ -556,17 +592,14 @@ func (a *App) runAgent(args []string) int {
 	// guard; degrades to zero-module pure JS under --trust-mode=false per CLI.md Boundary #4).
 	if m == ModePrompt || hasModel || a.AgentHandler != nil {
 		if _, err := CheckNesting(m, common.AllowNested, a.getenv); err != nil {
-			fmt.Fprintf(a.stderr(), "doro: %v\n", err)
-			return 2
+			return failConfig("%v", err)
 		}
 		if err := CheckTrustMode(m, common.TrustMode, resolvedPresets); err != nil {
-			fmt.Fprintf(a.stderr(), "doro: %v\n", err)
-			return 2
+			return failConfig("%v", err)
 		}
 	} else {
 		if err := CheckTrustMode(ModeREPL, common.TrustMode, resolvedPresets); err != nil {
-			fmt.Fprintf(a.stderr(), "doro: %v\n", err)
-			return 2
+			return failConfig("%v", err)
 		}
 	}
 
@@ -597,21 +630,23 @@ func (a *App) runAgent(args []string) int {
 		eff.ModelConfigUsed = hasModel
 
 		return a.runInteractiveWindow(ctx, interactiveWindowOptions{
-			Mode:          ModeAgent,
-			Common:        common,
-			Effective:     eff,
-			HasModel:      hasModel,
-			ModelConfig:   modelCfg,
-			Confirm:       confirmFlag,
-			HistoryPath:   strings.TrimSpace(historyPath),
-			SystemExtra:   systemExtra,
-			MaxSteps:      maxSteps,
-			MaxToolCalls:  maxToolCalls,
-			ToolTimeout:   common.Timeout,
-			ForcePrompt:   a.AgentPrompt,
-			InterruptCh:   interruptCh,
-			DebugRecorder: debugRec,
-			InitialBuild:  initialBuild,
+			Mode:           ModeAgent,
+			Common:         common,
+			Effective:      eff,
+			HasModel:       hasModel,
+			ModelConfig:    modelCfg,
+			Confirm:        confirmFlag,
+			HistoryPath:    strings.TrimSpace(historyPath),
+			SystemPrompt:   resolvedSystemPrompt,
+			MaxSteps:       maxSteps,
+			MaxToolCalls:   maxToolCalls,
+			MaxDuration:    maxDuration,
+			MaxTotalTokens: maxTokensBudget,
+			ToolTimeout:    common.Timeout,
+			ForcePrompt:    a.AgentPrompt,
+			InterruptCh:    interruptCh,
+			DebugRecorder:  debugRec,
+			InitialBuild:   initialBuild,
 		})
 	}
 
@@ -622,7 +657,11 @@ func (a *App) runAgent(args []string) int {
 	}
 	buildRes, err := a.buildModules(ctx, common, secretValues...)
 	if err != nil {
-		fmt.Fprintf(a.stderr(), "doro: %v\n", err)
+		msg := err.Error()
+		fmt.Fprintf(a.stderr(), "doro: %s\n", msg)
+		if m == ModePrompt && common.JSONOutput {
+			emitCLIConfigErrorJSON(a.stdout(), msg)
+		}
 		return 1
 	}
 	defer buildRes.Close()
@@ -638,6 +677,10 @@ func (a *App) runAgent(args []string) int {
 			Mode:            m,
 			Prompt:          promptVal,
 			JSON:            common.JSONOutput,
+			OutputPath:      outputPath,
+			SystemPrompt:    resolvedSystemPrompt,
+			MaxDuration:     maxDuration,
+			MaxTotalTokens:  maxTokensBudget,
 			ModelConfig:     modelCfg,
 			EffectiveConfig: eff,
 			ModeOptions:     modeOpts,
@@ -649,21 +692,45 @@ func (a *App) runAgent(args []string) int {
 	}
 
 	return a.defaultRunAgent(ctx, agentRunOptions{
-		Mode:          m,
-		Prompt:        promptVal,
-		JSON:          common.JSONOutput,
-		Confirm:       confirmFlag,
-		HistoryPath:   strings.TrimSpace(historyPath),
-		SystemExtra:   systemExtra,
-		MaxSteps:      maxSteps,
-		MaxToolCalls:  maxToolCalls,
-		ToolTimeout:   common.Timeout,
-		ModelConfig:   modelCfg,
-		Effective:     eff,
-		ModeOptions:   modeOpts,
-		InterruptCh:   interruptCh,
-		DebugRecorder: debugRec,
+		Mode:           m,
+		Prompt:         promptVal,
+		JSON:           common.JSONOutput,
+		OutputPath:     outputPath,
+		Confirm:        confirmFlag,
+		HistoryPath:    strings.TrimSpace(historyPath),
+		SystemPrompt:   resolvedSystemPrompt,
+		MaxSteps:       maxSteps,
+		MaxToolCalls:   maxToolCalls,
+		MaxDuration:    maxDuration,
+		MaxTotalTokens: maxTokensBudget,
+		ToolTimeout:    common.Timeout,
+		ModelConfig:    modelCfg,
+		Effective:      eff,
+		ModeOptions:    modeOpts,
+		InterruptCh:    interruptCh,
+		DebugRecorder:  debugRec,
 	})
+}
+
+func argsLookLikePromptJSON(args []string) bool {
+	hasPrompt := false
+	hasJSON := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		switch {
+		case arg == "-p" || arg == "--prompt":
+			hasPrompt = true
+			i++ // skip flag value
+		case strings.HasPrefix(arg, "-p=") || strings.HasPrefix(arg, "--prompt="):
+			hasPrompt = true
+		case arg == "--json" || arg == "-json" || arg == "--json=true" || arg == "-json=true":
+			hasJSON = true
+		}
+	}
+	return hasPrompt && hasJSON
 }
 
 func (a *App) runScript(args []string) int {

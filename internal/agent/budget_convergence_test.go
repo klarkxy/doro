@@ -404,16 +404,17 @@ func TestClampStepMaxTokensWhenConfigMaxTokensZero(t *testing.T) {
 	if got := clampStepMaxTokens(0, 150, 4096, 128000, llm.ProtocolOpenAI, llm.EffortDefault, true); got != 150 {
 		t.Fatalf("in convergence with remaining < capMaxOutput: got %d, want 150", got)
 	}
-	if got := clampStepMaxTokens(0, 50000, 4096, 128000, llm.ProtocolOpenAI, llm.EffortDefault, true); got != 0 {
-		t.Fatalf("in convergence with remaining >= capMaxOutput: got %d, want 0", got)
+	if got := clampStepMaxTokens(0, 50000, 4096, 128000, llm.ProtocolOpenAI, llm.EffortDefault, true); got != 4096 {
+		t.Fatalf("in convergence with remaining >= capMaxOutput: got %d, want 4096", got)
 	}
-	// When Capabilities.MaxOutputTokens is unknown (0), never synthesize an
-	// out-of-range MaxTokens larger than the safe default cap (4096 or contextWindow/4).
-	if got := clampStepMaxTokens(0, 150000, 0, 128000, llm.ProtocolOpenAI, llm.EffortDefault, true); got != 0 {
-		t.Fatalf("unknown MaxOutputTokens with huge remaining: got %d, want 0", got)
+	// When Capabilities.MaxOutputTokens is unknown (0), cap to safe fallback
+	// min(rem, defaultReservedOutputTokens, contextWindow/4) rather than leaving
+	// MaxTokens unbounded (0) or blowing past ContextWindow.
+	if got := clampStepMaxTokens(0, 150000, 0, 128000, llm.ProtocolOpenAI, llm.EffortDefault, true); got != defaultReservedOutputTokens {
+		t.Fatalf("unknown MaxOutputTokens with huge remaining: got %d, want %d", got, defaultReservedOutputTokens)
 	}
-	if got := clampStepMaxTokens(0, 600, 0, 2000, llm.ProtocolOpenAI, llm.EffortDefault, true); got != 0 {
-		t.Fatalf("unknown MaxOutputTokens with remaining >= contextWindow/4: got %d, want 0", got)
+	if got := clampStepMaxTokens(0, 600, 0, 2000, llm.ProtocolOpenAI, llm.EffortDefault, true); got != 500 {
+		t.Fatalf("unknown MaxOutputTokens with remaining >= contextWindow/4: got %d, want 500", got)
 	}
 	if got := clampStepMaxTokens(0, 150, 0, 2000, llm.ProtocolOpenAI, llm.EffortDefault, true); got != 150 {
 		t.Fatalf("unknown MaxOutputTokens with small remaining: got %d, want 150", got)
@@ -565,6 +566,15 @@ func TestStreamRetryEntersTokenConvergenceAndClampsMaxTokens(t *testing.T) {
 	if len(seenMaxTokens) != 2 || seenMaxTokens[0] != 0 || seenMaxTokens[1] != 3500 {
 		t.Fatalf("seenMaxTokens = %v, want [0 3500]", seenMaxTokens)
 	}
+
+	// If retry succeeds without reporting usage after attempt 1 reported partial
+	// usage, UsageCoverage must be partial (never none while TurnResult.Usage is non-empty).
+	var acc usageAccumulator
+	acc.AddAttempt(llm.Usage{InputTokens: llm.Int64Ptr(100), OutputTokens: llm.Int64Ptr(20)})
+	acc.RecordStep(llm.Usage{})
+	if cov := acc.Coverage(); cov == nil || cov.Status != UsageCoveragePartial || cov.ReportedSteps != 0 || cov.TotalSteps != 1 {
+		t.Fatalf("expected partial UsageCoverage after retry attempt usage + empty completed step, got %+v", cov)
+	}
 }
 
 func TestEarlierContextDeadlineTightensTimeLimitReminder(t *testing.T) {
@@ -605,6 +615,34 @@ func TestEarlierContextDeadlineTightensTimeLimitReminder(t *testing.T) {
 	}
 	if seenTools != 0 {
 		t.Fatalf("expected tools disabled under tight ctx deadline, got %d tools", seenTools)
+	}
+
+	// If the model ignores disabled tools on a ctx-tightened final step and emits
+	// empty text + tool call, StopReason must be StopCanceled (consistent with ctx deadline).
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel2()
+	loop2, err := NewLoop(Config{
+		Client: llm.ClientFunc(func(sctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			return llm.Response{
+				Model: "m1",
+				ToolCalls: []llm.ToolCall{{
+					ID:        "c1",
+					Name:      DefaultToolName,
+					Arguments: json.RawMessage(`{"code":"1"}`),
+				}},
+			}, nil
+		}),
+		Budget: Budget{MaxDuration: 100 * time.Second},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res2, err := loop2.RunTurn(ctx2, TurnInput{UserMessage: "ignore disabled"}, nil)
+	if err != nil {
+		t.Fatalf("RunTurn failed: %v", err)
+	}
+	if res2.StopReason != StopCanceled {
+		t.Fatalf("StopReason = %q, want %q when final wrap-up was driven by outer ctx deadline", res2.StopReason, StopCanceled)
 	}
 }
 

@@ -292,16 +292,17 @@ func clampStepMaxTokens(
 			upperBound = contextWindow / 4
 		}
 	}
-	if upperBound > 0 && rem >= upperBound {
-		return 0
+	clamped := rem
+	if upperBound > 0 && clamped > upperBound {
+		clamped = upperBound
 	}
-	if rem < minFloor {
-		if upperBound > 0 && minFloor >= upperBound {
+	if clamped < minFloor {
+		if upperBound > 0 && minFloor > upperBound {
 			return 0
 		}
 		return minFloor
 	}
-	return rem
+	return clamped
 }
 
 func limitReasonOrder(reason string) int {
@@ -469,7 +470,7 @@ func mergeLimitReminders(stepNum int, triggers []LimitReminderEvent) (LimitRemin
 	return merged, true
 }
 
-func finalStepStopOutcome(reminder LimitReminderEvent, maxSteps int, budget Budget) (StopReason, string) {
+func finalStepStopOutcome(reminder LimitReminderEvent, maxSteps int, budget Budget, timeLimitFromCtx bool) (StopReason, string) {
 	switch reminder.Reason {
 	case LimitReminderReasonStepLimit:
 		if maxSteps > 0 {
@@ -477,6 +478,9 @@ func finalStepStopOutcome(reminder LimitReminderEvent, maxSteps int, budget Budg
 		}
 		return StopMaxTurns, "max steps reached"
 	case LimitReminderReasonTimeLimit:
+		if timeLimitFromCtx {
+			return StopCanceled, "context deadline wrap-up limit reached"
+		}
 		if budget.MaxDuration > 0 {
 			return StopBudgetExhausted, fmt.Sprintf("duration budget (%s) wrap-up limit reached", formatBudgetDuration(budget.MaxDuration))
 		}
@@ -555,10 +559,15 @@ func (a *usageAccumulator) RecordStep(u llm.Usage) {
 	a.totalSteps++
 	if u.IsEmpty() {
 		a.lastRequest = llm.Usage{}
+		if a.sawAny {
+			a.sawPartialAttempt = true
+		}
 		return
 	}
 	if u.EffectiveTotalTokens(a.protocol) != nil {
 		a.reportedSteps++
+	} else if a.sawAny {
+		a.sawPartialAttempt = true
 	}
 	a.AddAttempt(u)
 	a.lastRequest = u.Clone()

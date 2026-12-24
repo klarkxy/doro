@@ -432,7 +432,10 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 			}
 			return finish(StopBudgetExhausted, lastText, runnerClosed(), "", "duration budget exhausted", err)
 		}
-		var remainingDuration time.Duration
+		var (
+			remainingDuration time.Duration
+			timeLimitFromCtx  bool
+		)
 		if budget.MaxDuration > 0 {
 			remainingDuration = turnDeadline.Sub(l.nowTime())
 			if remainingDuration <= 0 {
@@ -444,6 +447,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 			if ctxDeadline, ok := ctx.Deadline(); ok {
 				if ctxRem := ctxDeadline.Sub(l.nowTime()); ctxRem < remainingDuration {
 					remainingDuration = ctxRem
+					timeLimitFromCtx = true
 				}
 			}
 		}
@@ -486,8 +490,14 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 
 		caps := resolveCapabilities()
 		effectiveCtxWindow := caps.ContextWindow
-		if tp, ok := l.cfg.Compactor.(*ThinkingPruner); ok && tp != nil && tp.cfg.ContextWindow > 0 {
-			effectiveCtxWindow = tp.cfg.ContextWindow
+		clampProto := clientProto
+		if tp, ok := l.cfg.Compactor.(*ThinkingPruner); ok && tp != nil {
+			if tp.cfg.ContextWindow > 0 {
+				effectiveCtxWindow = tp.cfg.ContextWindow
+			}
+			if !llm.IsConcreteProtocol(clampProto) {
+				clampProto = tp.cfg.Protocol
+			}
 		}
 
 		// Optional history compaction before each LLM call.
@@ -650,7 +660,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 					rem,
 					caps.MaxOutputTokens,
 					effectiveCtxWindow,
-					clientProto,
+					clampProto,
 					l.cfg.Effort,
 					inConv,
 				)
@@ -827,7 +837,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 		// Final wrap-up step disallows further tool execution even if a model
 		// emits tool calls despite tools being omitted from the request.
 		if toolsDisabled {
-			stopReason, stopDetail := finalStepStopOutcome(mergedReminder, maxSteps, budget)
+			stopReason, stopDetail := finalStepStopOutcome(mergedReminder, maxSteps, budget, timeLimitFromCtx)
 			for _, tc := range respToolCalls {
 				payload := marshalToolFeedback(ToolCallResultEvent{
 					CallID:   tc.ID,

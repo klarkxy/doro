@@ -36,6 +36,8 @@ const (
 	EventLoopGuard EventType = "loop_guard"
 	// EventStreamRetry reports a bounded backoff retry after a transient model stream error (doro extension).
 	EventStreamRetry EventType = "stream_retry"
+	// EventOutputValidationFailed reports local JSON Schema validation failure on a final answer (doro extension).
+	EventOutputValidationFailed EventType = "output_validation_failed"
 	// EventUsage reports actual model name and nullable provider token usage (doro extension).
 	EventUsage EventType = "usage"
 	// EventTurnEnd signals loop completion or control handoff (ACP: session/prompt response).
@@ -78,6 +80,9 @@ const (
 // OutcomeForTurn derives the canonical machine-readable OutcomeCategory from a
 // RunTurn StopReason and optional underlying error.
 func OutcomeForTurn(stop StopReason, cause error) OutcomeCategory {
+	if errors.Is(cause, ErrOutputValidationFailed) {
+		return OutcomeOutputInvalid
+	}
 	if errors.Is(cause, ErrContextLimitExceeded) {
 		return OutcomeContextLimit
 	}
@@ -114,10 +119,11 @@ type Event struct {
 	PermissionReply   *PermissionReplyEvent   `json:"permission_reply,omitempty"`
 	LimitReminder     *LimitReminderEvent     `json:"limit_reminder,omitempty"`
 	ContextPruned     *ContextPrunedEvent     `json:"context_pruned,omitempty"`
-	LoopGuard         *LoopGuardEvent         `json:"loop_guard,omitempty"`
-	StreamRetry       *StreamRetryEvent       `json:"stream_retry,omitempty"`
-	Usage             *UsageEvent             `json:"usage,omitempty"`
-	TurnEnd           *TurnEndEvent           `json:"turn_end,omitempty"`
+	LoopGuard              *LoopGuardEvent              `json:"loop_guard,omitempty"`
+	StreamRetry            *StreamRetryEvent            `json:"stream_retry,omitempty"`
+	OutputValidationFailed *OutputValidationFailedEvent `json:"output_validation_failed,omitempty"`
+	Usage                  *UsageEvent                  `json:"usage,omitempty"`
+	TurnEnd                *TurnEndEvent                `json:"turn_end,omitempty"`
 }
 
 // ToolCallStartEvent carries validated single-tool invocation inputs.
@@ -286,6 +292,16 @@ type StreamRetryEvent struct {
 	ErrorKind        llm.ErrorKind `json:"error_kind,omitempty"`
 	Error            string        `json:"error"`
 	HadPartialOutput bool          `json:"had_partial_output,omitempty"`
+}
+
+// OutputValidationFailedEvent records a local JSON Schema validation failure
+// on the model's final answer and whether a single tool-disabled repair turn
+// will be attempted within remaining turn budgets.
+type OutputValidationFailedEvent struct {
+	Attempt    int    `json:"attempt"`
+	Error      string `json:"error"`
+	WillRepair bool   `json:"will_repair"`
+	SkipReason string `json:"skip_reason,omitempty"`
 }
 
 // UsageEvent reports model identity and nullable token metrics from the provider.

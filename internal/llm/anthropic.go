@@ -43,12 +43,21 @@ func (c *anthropicClient) resolveCapabilities(model string) (Capabilities, error
 		m = strings.TrimSpace(c.cfg.Model)
 	}
 	defaults := DefaultCapabilities(ProtocolAnthropic, m)
-	if !defaults.Reasoning.IsKnown() {
+	if !defaults.Reasoning.IsKnown() || !defaults.StructuredOutput.IsKnown() {
 		if major, minor, ok := parseClaudeModelVersion(m); ok {
-			if major < 3 || (major == 3 && minor <= 5) {
-				defaults.Reasoning = CapabilityUnsupported
-			} else if major >= 4 || (major == 3 && minor >= 7) {
-				defaults.Reasoning = CapabilitySupported
+			if !defaults.Reasoning.IsKnown() {
+				if major < 3 || (major == 3 && minor <= 5) {
+					defaults.Reasoning = CapabilityUnsupported
+				} else if major >= 4 || (major == 3 && minor >= 7) {
+					defaults.Reasoning = CapabilitySupported
+				}
+			}
+			if !defaults.StructuredOutput.IsKnown() {
+				if major < 3 || (major == 3 && minor <= 5) {
+					defaults.StructuredOutput = CapabilityUnsupported
+				} else if major >= 4 {
+					defaults.StructuredOutput = CapabilitySupported
+				}
 			}
 		}
 	}
@@ -135,7 +144,13 @@ type anthropicThinkingConfig struct {
 }
 
 type anthropicOutputConfig struct {
-	Effort string `json:"effort,omitempty"`
+	Effort string                 `json:"effort,omitempty"`
+	Format *anthropicOutputFormat `json:"format,omitempty"`
+}
+
+type anthropicOutputFormat struct {
+	Type   string          `json:"type"`
+	Schema json.RawMessage `json:"schema"`
 }
 
 type anthropicRequest struct {
@@ -490,6 +505,27 @@ func (c *anthropicClient) buildPayload(req Request) (anthropicRequest, error) {
 			Kind:     ErrKindBadRequest,
 			Protocol: ProtocolAnthropic,
 			Err:      err,
+		}
+	}
+
+	if req.OutputSchema != nil {
+		if err := req.OutputSchema.ValidateCompiled(); err != nil {
+			return anthropicRequest{}, &APIError{
+				Kind:     ErrKindBadRequest,
+				Protocol: ProtocolAnthropic,
+				Err:      err,
+			}
+		}
+		if caps.StructuredOutput.IsSupported() {
+			if outputCfg == nil {
+				outputCfg = &anthropicOutputConfig{}
+			}
+			outputCfg.Format = &anthropicOutputFormat{
+				Type:   "json_schema",
+				Schema: req.OutputSchema.SchemaBytes(),
+			}
+		} else if instr := OutputSchemaPromptInstruction(req.OutputSchema); instr != "" {
+			systemParts = append(systemParts, instr)
 		}
 	}
 

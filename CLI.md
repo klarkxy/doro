@@ -67,8 +67,12 @@
   - `--append-system-prompt <text>` / `--append-system-prompt-file <path>`：可重复传参，按命令行出现顺序追加到基础 Prompt 之后；保留 `--system <text>` 作为 `--append-system-prompt` 兼容别名。
   - 所有 Prompt 文件读取与 UTF-8 编码校验均在发起任何模型请求前前置失败（退出码 `2`）。
 - **最终结果原子落盘（`-o` / `--output-last-message <path>`，仅 `-p`）**：
-  - 仅在模型正常完成（`completed`）且最终正文满足输出契约后，通过目标同目录临时文件 + 原子替换写入 UTF-8 文件（含 Windows 覆盖已有目标文件）。
+  - 仅在模型正常完成（`completed`）且最终正文满足输出契约（含 `--output-schema` 本地校验通过）后，通过目标同目录临时文件 + 原子替换写入 UTF-8 文件（含 Windows 覆盖已有目标文件）。
   - 失败时保留既有目标文件、清理临时产物并明确报错；stdout 普通模式、`--json` NDJSON、stderr 诊断与 `-o` 文件四通道完全解耦。
+- **通用结构化输出（`--output-schema <path>`，仅 `-p`）**：
+  - 启动期前置读取并校验本地 JSON Schema（支持 Draft 2020-12 与 Draft-07）；默认禁止外部 `$ref`/`$dynamicRef` 加载，明确拒绝不支持方言、`$vocabulary`、未强制校验的 `format`/content 关键字及未知关键字，失败返回 `config_error`（退出码 `2`）且不发起模型请求。
+  - 采用两层保障且绝不阻断中间 `run_code` 调用：第一层按模型 `capabilities.structured_output` 下发原生约束（OpenAI Chat `response_format`、OpenAI Responses `text.format`、Anthropic `output_config.format`），不支持或未知能力时回退为 Prompt 级 Schema 指令；第二层始终以本地权威 JSON Schema 校验为准（最终回答必须为单个合法且符合 Schema 的 JSON 值，不含多余说明或 Markdown 代码围栏）。
+  - 本地校验失败时发出 `output_validation_failed` 事件；在剩余步数/时间/Token/上下文预算允许时触发**最多一次禁用工具的纠偏请求**（仅修正输出格式，绝不重跑脚本）。纠偏仍失败或预算不允许时，不覆写 `-o` 文件，发出 `outcome="output_invalid"` 的终态 `turn_end` 并返回退出码 `1`。
 - **预算与模型参数**：
   - `--effort <default|off|minimal|low|medium|high|xhigh>`（或 `DORO_EFFORT`）、`--context-window <int>`（或 `DORO_CONTEXT_WINDOW`；未设置表示容量未知）、`--max-steps <n>`（默认 32，`0` 为不限）、`--max-tool-calls <n>`、`--max-duration <duration>`（整轮墙钟上限，`0` 为不限）、`--max-tokens-budget <int64>`（整轮累计 Token 上限，`0` 为不限，独立于单步 `--max-tokens` 与 `--context-window`）。
 - **`--json` 结束事件与机器可读结果类别**：

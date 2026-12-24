@@ -30,6 +30,7 @@ type agentRunOptions struct {
 	Prompt         string
 	JSON           bool
 	OutputPath     string
+	OutputSchema   *llm.OutputSchema
 	Confirm        bool
 	HistoryPath    string
 	SystemPrompt   ResolvedSystemPrompt
@@ -166,6 +167,7 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 		System:            systemPrompt,
 		MaxTokens:         maxTokens,
 		Effort:            effort,
+		OutputSchema:      opts.OutputSchema,
 		Capabilities:      caps,
 		Compat:            compat,
 		ToolTimeout:       opts.ToolTimeout,
@@ -237,8 +239,9 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 
 	// 2. Publish -o / --output-last-message independently of --history save so a
 	//    completed turn's validated answer is never lost to an unrelated history write error.
-	exitCode := exitCodeForStopReason(res.StopReason)
-	if opts.OutputPath != "" && res.StopReason == agent.StopCompleted {
+	//    Never write or overwrite -o when output validation failed (OutcomeOutputInvalid).
+	exitCode := exitCodeForTurnResult(res)
+	if opts.OutputPath != "" && res.StopReason == agent.StopCompleted && res.Outcome == agent.OutcomeCompleted {
 		if !utf8.ValidString(res.FinalText) {
 			errMsg := "final output is not valid UTF-8"
 			if bufferedTurnEnd != nil && bufferedTurnEnd.TurnEnd != nil {
@@ -517,6 +520,18 @@ func (r *lineEventRenderer) Handle(ev agent.Event) error {
 			}
 		}
 
+	case agent.EventOutputValidationFailed:
+		r.finishTextLine()
+		if ov := ev.OutputValidationFailed; ov != nil {
+			if ov.WillRepair {
+				fmt.Fprintf(r.stderr, "[output_validation_failed] attempt %d: %s (triggering single tool-disabled repair)\n", ov.Attempt, ov.Error)
+			} else if ov.SkipReason != "" {
+				fmt.Fprintf(r.stderr, "[output_validation_failed] attempt %d: %s (repair skipped: %s)\n", ov.Attempt, ov.Error, ov.SkipReason)
+			} else {
+				fmt.Fprintf(r.stderr, "[output_validation_failed] attempt %d: %s\n", ov.Attempt, ov.Error)
+			}
+		}
+
 	case agent.EventTurnEnd:
 		r.finishTextLine()
 		if te := ev.TurnEnd; te != nil {
@@ -572,6 +587,13 @@ func formatUsageSummary(model string, u llm.Usage) string {
 		parts = append(parts, fmt.Sprintf("total=%d", *u.TotalTokens))
 	}
 	return strings.Join(parts, " ")
+}
+
+func exitCodeForTurnResult(res agent.TurnResult) int {
+	if res.StopReason == agent.StopCompleted && res.Outcome != "" && res.Outcome != agent.OutcomeCompleted {
+		return ExitRuntimeError
+	}
+	return exitCodeForStopReason(res.StopReason)
 }
 
 func exitCodeForStopReason(reason agent.StopReason) int {

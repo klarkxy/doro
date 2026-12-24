@@ -643,6 +643,7 @@ type Request struct {
 	Tools         []ToolDef         `json:"tools,omitempty"`
 	MaxTokens     int               `json:"max_tokens,omitempty"`
 	Effort        ReasoningEffort   `json:"effort,omitempty"`
+	OutputSchema  *OutputSchema     `json:"output_schema,omitempty"`
 	Temperature   *float64          `json:"temperature,omitempty"`
 	StopSequences []string          `json:"stop_sequences,omitempty"`
 	Metadata      map[string]string `json:"metadata,omitempty"`

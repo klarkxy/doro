@@ -298,10 +298,13 @@ func DefaultCapabilities(proto Protocol, model string) Capabilities {
 	case ProtocolAnthropic:
 		caps.PromptCaching = CapabilitySupported
 		switch {
-		case strings.HasPrefix(m, "claude-3-7-"),
-			strings.HasPrefix(m, "claude-sonnet-4"),
+		case strings.HasPrefix(m, "claude-sonnet-4"),
 			strings.HasPrefix(m, "claude-opus-4"),
 			strings.HasPrefix(m, "claude-haiku-4"):
+			caps.Reasoning = CapabilitySupported
+			caps.StructuredOutput = CapabilitySupported
+			caps.ContextWindow = 200000
+		case strings.HasPrefix(m, "claude-3-7-"):
 			caps.Reasoning = CapabilitySupported
 			caps.ContextWindow = 200000
 		case strings.HasPrefix(m, "claude-3-5-"),
@@ -309,6 +312,7 @@ func DefaultCapabilities(proto Protocol, model string) Capabilities {
 			strings.HasPrefix(m, "claude-3-sonnet"),
 			strings.HasPrefix(m, "claude-3-haiku"):
 			caps.Reasoning = CapabilityUnsupported
+			caps.StructuredOutput = CapabilityUnsupported
 			caps.ContextWindow = 200000
 		}
 	case ProtocolOpenAI:

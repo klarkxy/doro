@@ -31,6 +31,7 @@ type AgentInvocation struct {
 	Prompt          string
 	JSON            bool
 	OutputPath      string
+	OutputSchema    *llm.OutputSchema
 	SystemPrompt    ResolvedSystemPrompt
 	MaxDuration     time.Duration
 	MaxTotalTokens  int64
@@ -310,6 +311,7 @@ func (a *App) printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  --append-system-prompt <text>     Append text to system prompt in CLI order (repeatable; alias: --system)")
 	fmt.Fprintln(w, "  --append-system-prompt-file <p>   Append UTF-8 file contents to system prompt in CLI order (repeatable)")
 	fmt.Fprintln(w, "  -o, --output-last-message <path>  Write final answer text atomically as UTF-8 to file (with -p)")
+	fmt.Fprintln(w, "  --output-schema <path>            Validate final answer against a local JSON Schema file (with -p)")
 	fmt.Fprintln(w, "  --history <path>                  Load/save conversation history JSON for explicit continuation")
 	fmt.Fprintln(w, "  --confirm                         Prompt inline y/n confirmation before each run_code call")
 	fmt.Fprintln(w, "  --no-setup                        Skip interactive first-run model setup wizard and open pure JS REPL directly")
@@ -343,6 +345,8 @@ func (a *App) runAgent(args []string) int {
 		noSetupFlag       bool
 		sysPromptFlags    systemPromptFlags
 		outPathFlags      outputPathFlags
+		outputSchemaPath  string
+		outputSchemaSet   bool
 	)
 	fs.StringVar(&promptVal, "p", "", "run a one-shot task with the given prompt (use '-' to read from stdin)")
 	fs.StringVar(&promptVal, "prompt", "", "alias for -p")
@@ -364,6 +368,14 @@ func (a *App) runAgent(args []string) int {
 	fs.BoolVar(&noSetupFlag, "no-setup", false, "skip first-run interactive model setup wizard and open pure JS REPL")
 	sysPromptFlags.register(fs)
 	outPathFlags.register(fs)
+	fs.Var(funcFlagValue{
+		get: func() string { return outputSchemaPath },
+		set: func(v string) error {
+			outputSchemaSet = true
+			outputSchemaPath = v
+			return nil
+		},
+	}, "output-schema", "validate final answer against a local JSON Schema file (with -p)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -464,6 +476,12 @@ func (a *App) runAgent(args []string) int {
 	}
 	if m == ModeAgent && outputPathSet {
 		return failConfig("-o/--output-last-message requires -p <prompt>")
+	}
+	if outputSchemaSet && strings.TrimSpace(outputSchemaPath) == "" {
+		return failConfig("--output-schema path must not be empty")
+	}
+	if m == ModeAgent && outputSchemaSet {
+		return failConfig("--output-schema requires -p <prompt>")
 	}
 
 	// SIGTERM terminates cleanly; os.Interrupt (Ctrl+C) is routed separately so
@@ -604,11 +622,18 @@ func (a *App) runAgent(args []string) int {
 		}
 	}
 
-	// 4b. Load and validate any referenced system prompt files before building
-	// modules or issuing any model call (after --show-config and guardrails).
+	// 4b. Load and validate any referenced system prompt files and output schema
+	// before building modules or issuing any model call (after --show-config and guardrails).
 	resolvedSystemPrompt, err := sysPromptFlags.resolve()
 	if err != nil {
 		return failConfig("%v", err)
+	}
+	var compiledOutputSchema *llm.OutputSchema
+	if outputSchemaSet {
+		compiledOutputSchema, err = llm.LoadOutputSchemaFile(outputSchemaPath)
+		if err != nil {
+			return failConfig("%v", err)
+		}
 	}
 
 	interruptCh, stopInterrupts := forwardInterrupts(a.AgentInterrupt, 2)
@@ -681,6 +706,7 @@ func (a *App) runAgent(args []string) int {
 			Prompt:          promptVal,
 			JSON:            common.JSONOutput,
 			OutputPath:      outputPath,
+			OutputSchema:    compiledOutputSchema,
 			SystemPrompt:    resolvedSystemPrompt,
 			MaxDuration:     maxDuration,
 			MaxTotalTokens:  maxTokensBudget,
@@ -699,6 +725,7 @@ func (a *App) runAgent(args []string) int {
 		Prompt:         promptVal,
 		JSON:           common.JSONOutput,
 		OutputPath:     outputPath,
+		OutputSchema:   compiledOutputSchema,
 		Confirm:        confirmFlag,
 		HistoryPath:    strings.TrimSpace(historyPath),
 		SystemPrompt:   resolvedSystemPrompt,

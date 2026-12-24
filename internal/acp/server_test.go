@@ -848,3 +848,41 @@ func TestACPReviewPolishRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestBuildPromptResponseBudgetMetaAndUsageCoverage(t *testing.T) {
+	resp, err := buildPromptResponse(agent.TurnResult{
+		StopReason: agent.StopBudgetExhausted,
+		Error:      "duration budget (1m0s) wrap-up limit reached",
+		Model:      "m1",
+		Usage:      llm.Usage{InputTokens: llm.Int64Ptr(100), OutputTokens: llm.Int64Ptr(25)},
+		UsageCoverage: &agent.UsageCoverage{
+			ReportedSteps: 1,
+			TotalSteps:    2,
+			Status:        agent.UsageCoveragePartial,
+		},
+	}, &turnEmitState{})
+	if err != nil {
+		t.Fatalf("buildPromptResponse failed: %v", err)
+	}
+	if resp.StopReason != acpsdk.StopReasonMaxTokens {
+		t.Fatalf("StopReason = %q, want %q", resp.StopReason, acpsdk.StopReasonMaxTokens)
+	}
+	rawMeta, err := json.Marshal(resp.Meta)
+	if err != nil {
+		t.Fatalf("marshal Meta: %v", err)
+	}
+	var meta map[string]any
+	if err := json.Unmarshal(rawMeta, &meta); err != nil {
+		t.Fatalf("unmarshal Meta: %v", err)
+	}
+	if meta["doro_stop_reason"] != string(agent.StopBudgetExhausted) {
+		t.Fatalf("doro_stop_reason = %v, want %q", meta["doro_stop_reason"], agent.StopBudgetExhausted)
+	}
+	if meta["doro_error"] != "duration budget (1m0s) wrap-up limit reached" {
+		t.Fatalf("doro_error = %v, want duration budget detail", meta["doro_error"])
+	}
+	cov, ok := meta["doro_usage_coverage"].(map[string]any)
+	if !ok || cov["status"] != string(agent.UsageCoveragePartial) || cov["reported_steps"] != float64(1) || cov["total_steps"] != float64(2) {
+		t.Fatalf("unexpected doro_usage_coverage: %#v", meta["doro_usage_coverage"])
+	}
+}

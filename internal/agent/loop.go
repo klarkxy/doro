@@ -438,6 +438,14 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 			if remainingDuration <= 0 {
 				return finish(StopBudgetExhausted, lastText, runnerClosed(), "", "duration budget exhausted", context.DeadlineExceeded)
 			}
+			// If the outer ctx carries an even earlier deadline, tighten the
+			// reminder's remaining duration so time_limit convergence reflects
+			// actual available wall time before hard cancellation.
+			if ctxDeadline, ok := ctx.Deadline(); ok {
+				if ctxRem := ctxDeadline.Sub(l.nowTime()); ctxRem < remainingDuration {
+					remainingDuration = ctxRem
+				}
+			}
 		}
 
 		if maxSteps > 0 && steps >= maxSteps {
@@ -477,10 +485,9 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 		}
 
 		caps := resolveCapabilities()
-		stepMaxTokens := l.cfg.MaxTokens
-		if budget.MaxTotalTokens > 0 {
-			remainingTokens := budget.MaxTotalTokens - usageAcc.BudgetedTokens()
-			stepMaxTokens = clampStepMaxTokens(l.cfg.MaxTokens, remainingTokens, caps.MaxOutputTokens, hasTokenReminder)
+		effectiveCtxWindow := caps.ContextWindow
+		if tp, ok := l.cfg.Compactor.(*ThinkingPruner); ok && tp != nil && tp.cfg.ContextWindow > 0 {
+			effectiveCtxWindow = tp.cfg.ContextWindow
 		}
 
 		// Optional history compaction before each LLM call.
@@ -488,10 +495,6 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 		// retention constraints; custom embedder Compactors override it completely.
 		if tp, ok := l.cfg.Compactor.(*ThinkingPruner); ok {
 			if tp != nil {
-				ctxWin := caps.ContextWindow
-				if tp.cfg.ContextWindow > 0 {
-					ctxWin = tp.cfg.ContextWindow
-				}
 				estProto := clientProto
 				if !llm.IsConcreteProtocol(estProto) {
 					estProto = tp.cfg.Protocol
@@ -502,9 +505,9 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 					systemPrompt,
 					reqTools,
 					estProto,
-					ctxWin,
+					effectiveCtxWindow,
 					tp.cfg.ReservedOutputTokens,
-					stepMaxTokens,
+					l.cfg.MaxTokens,
 					caps.MaxOutputTokens,
 				)
 				baseMsgCount := 0
@@ -614,6 +617,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 		maxRetries := l.cfg.StreamRetry.effectiveMaxRetries()
 		for attempt := 0; ; attempt++ {
 			if err := turnCtx.Err(); err != nil {
+				usageAcc.RecordInterruptedStep(llm.Usage{})
 				if ctx.Err() != nil {
 					return finish(StopCanceled, partialText.String(), runnerClosed(), "", "turn canceled before model stream attempt", ctx.Err())
 				}
@@ -636,10 +640,20 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 				return nil
 			}
 
-			attemptMaxTokens := stepMaxTokens
+			attemptMaxTokens := l.cfg.MaxTokens
 			if budget.MaxTotalTokens > 0 {
-				rem := budget.MaxTotalTokens - usageAcc.BudgetedTokens()
-				attemptMaxTokens = clampStepMaxTokens(stepMaxTokens, rem, caps.MaxOutputTokens, hasTokenReminder)
+				used := usageAcc.BudgetedTokens()
+				rem := budget.MaxTotalTokens - used
+				inConv := hasTokenReminder || isInTokenConvergenceWindow(budget.MaxTotalTokens, used)
+				attemptMaxTokens = clampStepMaxTokens(
+					l.cfg.MaxTokens,
+					rem,
+					caps.MaxOutputTokens,
+					effectiveCtxWindow,
+					clientProto,
+					l.cfg.Effort,
+					inConv,
+				)
 			}
 
 			req := llm.Request{
@@ -699,9 +713,9 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 					// Preserve any provider-reported usage even if the turn context
 					// expired or was canceled right as the stream completed.
 					if !resp.Usage.IsEmpty() {
-						usageAcc.AddAttempt(resp.Usage)
-					} else if !attemptUsage.IsEmpty() {
-						usageAcc.AddAttempt(attemptUsage)
+						usageAcc.RecordStep(resp.Usage)
+					} else {
+						usageAcc.RecordInterruptedStep(attemptUsage)
 					}
 					if ctx.Err() != nil {
 						return finish(StopCanceled, partialText.String(), runnerClosed(), "", "model stream canceled", ctx.Err())
@@ -725,6 +739,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 
 			// Ctrl+C during model streaming: cancel this turn ONLY, preserving the JS window & variables!
 			if ctx.Err() != nil || turnCtx.Err() != nil || llm.ErrorKindOf(streamErr) == llm.ErrKindCanceled {
+				usageAcc.RecordInterruptedStep(llm.Usage{})
 				if ctx.Err() == nil && turnCtx.Err() != nil {
 					return finish(StopBudgetExhausted, partialText.String(), runnerClosed(), "", "duration budget exhausted during model stream", turnCtx.Err())
 				}
@@ -732,10 +747,12 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 			}
 
 			if attempt >= maxRetries || !llm.IsRetryableError(streamErr) {
+				usageAcc.RecordInterruptedStep(llm.Usage{})
 				return finish(StopStreamError, partialText.String(), runnerClosed(), "", streamErr.Error(), streamErr)
 			}
 
 			if budget.MaxTotalTokens > 0 && usageAcc.BudgetedTokens() >= budget.MaxTotalTokens {
+				usageAcc.RecordInterruptedStep(llm.Usage{})
 				return finish(StopBudgetExhausted, partialText.String(), runnerClosed(), "", fmt.Sprintf("token budget (%d) exhausted", budget.MaxTotalTokens), nil)
 			}
 
@@ -757,6 +774,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 			}
 
 			if sleepErr := l.cfg.StreamRetry.sleep(turnCtx, delay); sleepErr != nil {
+				usageAcc.RecordInterruptedStep(llm.Usage{})
 				if ctx.Err() != nil {
 					return finish(StopCanceled, partialText.String(), runnerClosed(), "", "canceled during stream retry backoff", ctx.Err())
 				}

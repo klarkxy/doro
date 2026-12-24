@@ -3,6 +3,9 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -299,7 +302,8 @@ func TestTokenBudgetSoftFinalClampingAndIndependence(t *testing.T) {
 	soft := reminders[0]
 	if soft.Reason != LimitReminderReasonTokenLimit || soft.FinalStep || soft.ToolsDisabled ||
 		soft.MaxTotalTokens != 1000 || soft.UsedTokens != 850 || soft.RemainingTokens == nil || *soft.RemainingTokens != 150 ||
-		soft.UsageCoverage != string(UsageCoverageComplete) {
+		soft.UsageCoverage == nil || soft.UsageCoverage.Status != UsageCoverageComplete ||
+		soft.UsageCoverage.ReportedSteps != 2 || soft.UsageCoverage.TotalSteps != 2 {
 		t.Fatalf("unexpected soft token reminder: %+v", soft)
 	}
 	final := reminders[1]
@@ -379,7 +383,9 @@ func TestTokenBudgetPartialUsageCoverageReporting(t *testing.T) {
 	if len(reminders) != 1 {
 		t.Fatalf("expected 1 token reminder, got %+v", reminders)
 	}
-	if reminders[0].UsageCoverage != string(UsageCoveragePartial) || !strings.Contains(reminders[0].Message, "1/2 prior steps") {
+	if reminders[0].UsageCoverage == nil || reminders[0].UsageCoverage.Status != UsageCoveragePartial ||
+		reminders[0].UsageCoverage.ReportedSteps != 1 || reminders[0].UsageCoverage.TotalSteps != 2 ||
+		!strings.Contains(reminders[0].Message, "1/2 prior steps") {
 		t.Fatalf("expected partial coverage info in reminder, got %+v", reminders[0])
 	}
 	if res.UsageCoverage == nil || res.UsageCoverage.Status != UsageCoveragePartial ||
@@ -392,17 +398,267 @@ func TestTokenBudgetPartialUsageCoverageReporting(t *testing.T) {
 }
 
 func TestClampStepMaxTokensWhenConfigMaxTokensZero(t *testing.T) {
-	if got := clampStepMaxTokens(0, 500, 4096, false); got != 0 {
+	if got := clampStepMaxTokens(0, 500, 4096, 128000, llm.ProtocolOpenAI, llm.EffortDefault, false); got != 0 {
 		t.Fatalf("before convergence with Config.MaxTokens=0: got %d, want 0", got)
 	}
-	if got := clampStepMaxTokens(0, 150, 4096, true); got != 150 {
+	if got := clampStepMaxTokens(0, 150, 4096, 128000, llm.ProtocolOpenAI, llm.EffortDefault, true); got != 150 {
 		t.Fatalf("in convergence with remaining < capMaxOutput: got %d, want 150", got)
 	}
-	if got := clampStepMaxTokens(0, 50000, 4096, true); got != 0 {
+	if got := clampStepMaxTokens(0, 50000, 4096, 128000, llm.ProtocolOpenAI, llm.EffortDefault, true); got != 0 {
 		t.Fatalf("in convergence with remaining >= capMaxOutput: got %d, want 0", got)
 	}
-	if got := clampStepMaxTokens(1000, 250, 4096, false); got != 250 {
+	// When Capabilities.MaxOutputTokens is unknown (0), never synthesize an
+	// out-of-range MaxTokens larger than the safe default cap (4096 or contextWindow/4).
+	if got := clampStepMaxTokens(0, 150000, 0, 128000, llm.ProtocolOpenAI, llm.EffortDefault, true); got != 0 {
+		t.Fatalf("unknown MaxOutputTokens with huge remaining: got %d, want 0", got)
+	}
+	if got := clampStepMaxTokens(0, 600, 0, 2000, llm.ProtocolOpenAI, llm.EffortDefault, true); got != 0 {
+		t.Fatalf("unknown MaxOutputTokens with remaining >= contextWindow/4: got %d, want 0", got)
+	}
+	if got := clampStepMaxTokens(0, 150, 0, 2000, llm.ProtocolOpenAI, llm.EffortDefault, true); got != 150 {
+		t.Fatalf("unknown MaxOutputTokens with small remaining: got %d, want 150", got)
+	}
+	if got := clampStepMaxTokens(1000, 250, 4096, 128000, llm.ProtocolOpenAI, llm.EffortDefault, false); got != 250 {
 		t.Fatalf("configured MaxTokens > remaining: got %d, want 250", got)
+	}
+	// Anthropic active thinking effort must never clamp below minAnthropicThinkingMaxTokens (1280 > 1024).
+	if got := clampStepMaxTokens(0, 500, 0, 200000, llm.ProtocolAnthropic, llm.EffortHigh, true); got != minAnthropicThinkingMaxTokens {
+		t.Fatalf("Anthropic active effort with remaining=500: got %d, want %d", got, minAnthropicThinkingMaxTokens)
+	}
+	if got := clampStepMaxTokens(4096, 500, 0, 200000, llm.ProtocolAnthropic, llm.EffortHigh, true); got != minAnthropicThinkingMaxTokens {
+		t.Fatalf("Anthropic active effort with configured=4096 remaining=500: got %d, want %d", got, minAnthropicThinkingMaxTokens)
+	}
+	if got := clampStepMaxTokens(4096, 2000, 0, 200000, llm.ProtocolAnthropic, llm.EffortHigh, true); got != 2000 {
+		t.Fatalf("Anthropic active effort with configured=4096 remaining=2000: got %d, want 2000", got)
+	}
+}
+
+func TestTokenBudgetClampWithAnthropicActiveThinkingSucceeds(t *testing.T) {
+	reqCount := 0
+	var seenMaxTokens []int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqCount++
+		var body struct {
+			MaxTokens int `json:"max_tokens"`
+			Thinking  *struct {
+				Type         string `json:"type"`
+				BudgetTokens int    `json:"budget_tokens"`
+			} `json:"thinking"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode request %d: %v", reqCount, err)
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		seenMaxTokens = append(seenMaxTokens, body.MaxTokens)
+		if body.Thinking == nil || body.Thinking.Type != "enabled" || body.MaxTokens <= body.Thinking.BudgetTokens || body.Thinking.BudgetTokens < 1024 {
+			t.Errorf("request %d violated Anthropic thinking constraint: max_tokens=%d thinking=%+v", reqCount, body.MaxTokens, body.Thinking)
+			http.Error(w, "invalid thinking budget", http.StatusBadRequest)
+			return
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		if reqCount == 1 {
+			// Consume 4500 of 5000 tokens -> remaining 500 (final window, < 1024).
+			// Include a signed thinking block before tool_use so Anthropic keeps
+			// active thinking enabled on step 2 as well.
+			fmt.Fprint(w,
+				"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":4000}}}\n\n"+
+					"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n"+
+					"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"checking\"}}\n\n"+
+					"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_test_1\"}}\n\n"+
+					"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"+
+					"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"run_code\"}}\n\n"+
+					"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"code\\\":\\\"1\\\"}\"}}\n\n"+
+					"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n"+
+					"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":500}}\n\n"+
+					"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+			)
+			return
+		}
+		fmt.Fprint(w,
+			"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m2\",\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":200}}}\n\n"+
+				"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"+
+				"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"final answer\"}}\n\n"+
+				"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"+
+				"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":40}}\n\n"+
+				"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+		)
+	}))
+	defer srv.Close()
+
+	client, err := llm.NewClient(llm.Config{
+		Protocol: llm.ProtocolAnthropic,
+		APIKey:   llm.NewSecret("test-key"),
+		BaseURL:  srv.URL,
+		Model:    "claude-sonnet-4-5",
+	})
+	if err != nil {
+		t.Fatalf("llm.NewClient: %v", err)
+	}
+
+	loop, err := NewLoop(Config{
+		Client:   client,
+		Protocol: llm.ProtocolAnthropic,
+		Model:    "claude-sonnet-4-5",
+		Effort:   llm.EffortHigh,
+		Runner: RunnerFunc(func(ctx context.Context, req ExecRequest) (ExecResult, error) {
+			return ExecResult{Status: StatusCompleted, HasResult: true, Value: 1}, nil
+		}),
+		Budget: Budget{MaxTotalTokens: 5000},
+	})
+	if err != nil {
+		t.Fatalf("NewLoop: %v", err)
+	}
+
+	res, err := loop.RunTurn(context.Background(), TurnInput{UserMessage: "think and converge"}, nil)
+	if err != nil {
+		t.Fatalf("RunTurn failed: %v", err)
+	}
+	if res.StopReason != StopCompleted || res.FinalText != "final answer" {
+		t.Fatalf("expected StopCompleted with final answer (not stream_error), got: %+v", res)
+	}
+	if len(seenMaxTokens) != 2 || seenMaxTokens[1] != minAnthropicThinkingMaxTokens {
+		t.Fatalf("seenMaxTokens = %v, want step 2 clamped safely to %d", seenMaxTokens, minAnthropicThinkingMaxTokens)
+	}
+}
+
+func TestStreamRetryEntersTokenConvergenceAndClampsMaxTokens(t *testing.T) {
+	attempt := 0
+	var seenMaxTokens []int
+	mockLLM := llm.ClientFunc(func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+		attempt++
+		seenMaxTokens = append(seenMaxTokens, req.MaxTokens)
+		if attempt == 1 {
+			// Emit partial usage pushing remaining from 20000 down to 3500 (<= 20% soft threshold 4000).
+			_ = emit(llm.Event{
+				Type:  llm.EventUsage,
+				Model: "m1",
+				Usage: &llm.Usage{InputTokens: llm.Int64Ptr(16000), OutputTokens: llm.Int64Ptr(500)},
+			})
+			return llm.Response{}, &llm.APIError{Kind: llm.ErrKindNetwork, Message: "transient reset"}
+		}
+		return llm.Response{
+			Model:   "m1",
+			Content: "recovered",
+			Usage:   llm.Usage{InputTokens: llm.Int64Ptr(100), OutputTokens: llm.Int64Ptr(20)},
+		}, nil
+	})
+
+	loop, err := NewLoop(Config{
+		Client:       mockLLM,
+		Capabilities: llm.Capabilities{MaxOutputTokens: 4096},
+		Budget:       Budget{MaxTotalTokens: 20000},
+		StreamRetry: StreamRetryPolicy{
+			MaxRetries: 2,
+			Sleep:      func(ctx context.Context, d time.Duration) error { return nil },
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := loop.RunTurn(context.Background(), TurnInput{UserMessage: "retry clamp"}, nil)
+	if err != nil || res.StopReason != StopCompleted {
+		t.Fatalf("RunTurn failed: res=%+v err=%v", res, err)
+	}
+	if len(seenMaxTokens) != 2 || seenMaxTokens[0] != 0 || seenMaxTokens[1] != 3500 {
+		t.Fatalf("seenMaxTokens = %v, want [0 3500]", seenMaxTokens)
+	}
+}
+
+func TestEarlierContextDeadlineTightensTimeLimitReminder(t *testing.T) {
+	// Outer ctx has a 2s deadline while Budget.MaxDuration is 100s (soft=15s, final=5s).
+	// Even on step 1, remaining duration should reflect the 2s ctx deadline -> final time_limit reminder.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	var seenTools int
+	mockLLM := llm.ClientFunc(func(sctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+		seenTools = len(req.Tools)
+		return llm.Response{Model: "m1", Content: "quick final"}, nil
+	})
+
+	loop, err := NewLoop(Config{
+		Client: mockLLM,
+		Budget: Budget{MaxDuration: 100 * time.Second},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var reminders []LimitReminderEvent
+	res, err := loop.RunTurn(ctx, TurnInput{UserMessage: "tight ctx"}, func(ev Event) error {
+		if ev.Type == EventLimitReminder && ev.LimitReminder != nil {
+			reminders = append(reminders, *ev.LimitReminder)
+		}
+		return nil
+	})
+	if err != nil || res.StopReason != StopCompleted {
+		t.Fatalf("RunTurn failed: res=%+v err=%v", res, err)
+	}
+	if len(reminders) != 1 || reminders[0].Reason != LimitReminderReasonTimeLimit || !reminders[0].FinalStep || !reminders[0].ToolsDisabled {
+		t.Fatalf("expected final time_limit reminder from tighter ctx deadline, got %+v", reminders)
+	}
+	if reminders[0].RemainingDurationMs == nil || *reminders[0].RemainingDurationMs > 2000 {
+		t.Fatalf("expected RemainingDurationMs <= 2000ms, got %+v", reminders[0].RemainingDurationMs)
+	}
+	if seenTools != 0 {
+		t.Fatalf("expected tools disabled under tight ctx deadline, got %d tools", seenTools)
+	}
+}
+
+func TestTokenClampDoesNotDriftThinkingPrunerAvailableWindow(t *testing.T) {
+	// ContextWindow=8000, Config.MaxTokens=4096 -> stable AvailableWindow=3904.
+	// Step 1 reports InputTokens=3750 (~92% of 3904 even after omitting tool schema
+	// on the final step -> >= 90% WarnThreshold), OutputTokens=50,
+	// with MaxTotalTokens=4000 -> remaining=200 (clamps req.MaxTokens to 200).
+	// ThinkingPruner MUST still use stable AvailableWindow=3904 and fire context_limit,
+	// rather than drifting AvailableWindow up to 7800!
+	step := 0
+	mockLLM := llm.ClientFunc(func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+		step++
+		if step == 1 {
+			return llm.Response{
+				Model: "m1",
+				ToolCalls: []llm.ToolCall{{
+					ID:        "c1",
+					Name:      DefaultToolName,
+					Arguments: json.RawMessage(`{"code":"1"}`),
+				}},
+				Usage: llm.Usage{InputTokens: llm.Int64Ptr(3750), OutputTokens: llm.Int64Ptr(50)},
+			}, nil
+		}
+		return llm.Response{Model: "m1", Content: "done"}, nil
+	})
+
+	loop, err := NewLoop(Config{
+		Client:    mockLLM,
+		Runner:    RunnerFunc(func(ctx context.Context, req ExecRequest) (ExecResult, error) { return ExecResult{Status: StatusCompleted, HasResult: true, Value: 1}, nil }),
+		MaxTokens: 4096,
+		Compactor: NewThinkingPruner(ThinkingPrunerConfig{ContextWindow: 8000}),
+		Budget:    Budget{MaxTotalTokens: 4000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var step2Rem *LimitReminderEvent
+	res, err := loop.RunTurn(context.Background(), TurnInput{UserMessage: "stable window"}, func(ev Event) error {
+		if ev.Type == EventLimitReminder && ev.Step == 2 && ev.LimitReminder != nil {
+			cp := *ev.LimitReminder
+			step2Rem = &cp
+		}
+		return nil
+	})
+	if err != nil || res.StopReason != StopCompleted {
+		t.Fatalf("RunTurn failed: res=%+v err=%v", res, err)
+	}
+	if step2Rem == nil || step2Rem.ContextOccupancy == nil {
+		t.Fatalf("expected merged token_limit + context_limit reminder on step 2, got %+v", step2Rem)
+	}
+	if step2Rem.ContextOccupancy.AvailableWindow != 3904 {
+		t.Fatalf("AvailableWindow drifted to %d, want stable 3904", step2Rem.ContextOccupancy.AvailableWindow)
 	}
 }
 
@@ -623,6 +879,10 @@ func TestCancelTimeoutAndPendingVerificationPreserveUsageAndStopSemantics(t *tes
 		if turnEndUsage == nil || *turnEndUsage.InputTokens != 250 || *turnEndUsage.OutputTokens != 30 {
 			t.Fatalf("TurnEndEvent.Usage lost tokens on cancel: %+v", turnEndUsage)
 		}
+		if res.UsageCoverage == nil || res.UsageCoverage.Status != UsageCoveragePartial ||
+			res.UsageCoverage.ReportedSteps != 1 || res.UsageCoverage.TotalSteps != 2 {
+			t.Fatalf("expected partial UsageCoverage (1/2) on mid-step-2 cancel, got %+v", res.UsageCoverage)
+		}
 	})
 
 	t.Run("real MaxDuration timeout mid-stream returns StopBudgetExhausted and preserves usage", func(t *testing.T) {
@@ -665,6 +925,10 @@ func TestCancelTimeoutAndPendingVerificationPreserveUsageAndStopSemantics(t *tes
 		if turnEndUsage == nil || *turnEndUsage.InputTokens != 77 || *turnEndUsage.OutputTokens != 11 {
 			t.Fatalf("TurnEndEvent.Usage lost tokens on duration timeout: %+v", turnEndUsage)
 		}
+		if res.UsageCoverage == nil || res.UsageCoverage.Status != UsageCoveragePartial ||
+			res.UsageCoverage.ReportedSteps != 0 || res.UsageCoverage.TotalSteps != 1 {
+			t.Fatalf("expected partial UsageCoverage (0/1) on timed-out step with partial usage, got %+v", res.UsageCoverage)
+		}
 	})
 
 	t.Run("stream finishing right as MaxDuration expires still preserves resp.Usage", func(t *testing.T) {
@@ -696,6 +960,10 @@ func TestCancelTimeoutAndPendingVerificationPreserveUsageAndStopSemantics(t *tes
 		if res.Usage.InputTokens == nil || *res.Usage.InputTokens != 88 ||
 			res.Usage.OutputTokens == nil || *res.Usage.OutputTokens != 12 {
 			t.Fatalf("TurnResult.Usage lost resp.Usage on deadline race: %+v", res.Usage)
+		}
+		if res.UsageCoverage == nil || res.UsageCoverage.Status != UsageCoverageComplete ||
+			res.UsageCoverage.ReportedSteps != 1 || res.UsageCoverage.TotalSteps != 1 {
+			t.Fatalf("expected complete UsageCoverage (1/1) when full resp.Usage arrived on deadline race, got %+v", res.UsageCoverage)
 		}
 	})
 

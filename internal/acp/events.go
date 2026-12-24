@@ -351,6 +351,11 @@ func buildPromptResponse(turnRes agent.TurnResult, state *turnEmitState) (acpsdk
 		}
 	} else if reason == agent.StopPendingVerification || reason == agent.StopBudgetExhausted {
 		meta["doro_stop_reason"] = string(reason)
+		if turnRes.Error != "" {
+			meta["doro_error"] = turnRes.Error
+		} else if state.lastTurnEnd != nil && state.lastTurnEnd.Error != "" {
+			meta["doro_error"] = state.lastTurnEnd.Error
+		}
 	}
 	if turnRes.Notice != "" {
 		meta["doro_notice"] = turnRes.Notice

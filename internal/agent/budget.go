@@ -19,6 +19,11 @@ const (
 
 	tokenSoftRemainingPercent  = 20
 	tokenFinalRemainingPercent = 10
+
+	// minAnthropicThinkingMaxTokens keeps clamped MaxTokens strictly above
+	// Anthropic's 1024-token minimum thinking budget while leaving headroom
+	// for a concise final answer (1024 thinking + 256 text).
+	minAnthropicThinkingMaxTokens = 1280
 )
 
 // Budget constrains a single RunTurn execution across model steps, tool calls,
@@ -178,23 +183,29 @@ func int64Percent(v, pct int64) int64 {
 	return (v/100)*pct + ((v%100)*pct)/100
 }
 
-// buildTokenLimitReminder constructs a token_limit reminder when cumulative
-// reported token usage approaches Budget.MaxTotalTokens.
-func buildTokenLimitReminder(stepNum int, maxTotalTokens, usedTokens int64, cov *UsageCoverage) (LimitReminderEvent, bool) {
-	if maxTotalTokens <= 0 || usedTokens <= 0 || usedTokens >= maxTotalTokens || stepNum <= 0 {
-		return LimitReminderEvent{}, false
+func isInTokenConvergenceWindow(maxTotalTokens, usedTokens int64) bool {
+	if maxTotalTokens <= 0 || usedTokens <= 0 || usedTokens >= maxTotalTokens {
+		return false
 	}
 	remaining := maxTotalTokens - usedTokens
 	softThreshold := max(int64(1), int64Percent(maxTotalTokens, tokenSoftRemainingPercent))
-	finalThreshold := max(int64(1), int64Percent(maxTotalTokens, tokenFinalRemainingPercent))
-	if remaining > softThreshold {
+	return remaining <= softThreshold
+}
+
+// buildTokenLimitReminder constructs a token_limit reminder when cumulative
+// reported token usage approaches Budget.MaxTotalTokens.
+func buildTokenLimitReminder(stepNum int, maxTotalTokens, usedTokens int64, cov *UsageCoverage) (LimitReminderEvent, bool) {
+	if !isInTokenConvergenceWindow(maxTotalTokens, usedTokens) || stepNum <= 0 {
 		return LimitReminderEvent{}, false
 	}
+	remaining := maxTotalTokens - usedTokens
+	finalThreshold := max(int64(1), int64Percent(maxTotalTokens, tokenFinalRemainingPercent))
 
-	var covStatus string
+	var covCopy *UsageCoverage
 	var covNote string
 	if cov != nil {
-		covStatus = string(cov.Status)
+		c := *cov
+		covCopy = &c
 		if cov.Status == UsageCoveragePartial {
 			covNote = fmt.Sprintf(" (usage reported on %d/%d prior steps)", cov.ReportedSteps, cov.TotalSteps)
 		}
@@ -208,7 +219,7 @@ func buildTokenLimitReminder(stepNum int, maxTotalTokens, usedTokens int64, cov 
 			MaxTotalTokens:  maxTotalTokens,
 			UsedTokens:      usedTokens,
 			RemainingTokens: &remaining,
-			UsageCoverage:   covStatus,
+			UsageCoverage:   covCopy,
 			FinalStep:       true,
 			ToolsDisabled:   true,
 			Message: fmt.Sprintf(
@@ -224,7 +235,7 @@ func buildTokenLimitReminder(stepNum int, maxTotalTokens, usedTokens int64, cov 
 		MaxTotalTokens:  maxTotalTokens,
 		UsedTokens:      usedTokens,
 		RemainingTokens: &remaining,
-		UsageCoverage:   covStatus,
+		UsageCoverage:   covCopy,
 		FinalStep:       false,
 		ToolsDisabled:   false,
 		Message: fmt.Sprintf(
@@ -236,23 +247,59 @@ func buildTokenLimitReminder(stepNum int, maxTotalTokens, usedTokens int64, cov 
 
 // clampStepMaxTokens clamps per-request MaxTokens down to the remaining
 // cumulative token budget when feasible, while keeping Budget.MaxTotalTokens
-// independent from Config.MaxTokens and Capabilities.ContextWindow.
-func clampStepMaxTokens(configuredMaxTokens int, remainingTokens int64, capMaxOutput int, inTokenConvergence bool) int {
+// independent from Config.MaxTokens and Capabilities.ContextWindow, respecting
+// protocol thinking-budget floors (e.g. Anthropic's 1024-token minimum) and
+// avoiding out-of-range synthesized MaxTokens when MaxOutputTokens is unknown.
+func clampStepMaxTokens(
+	configuredMaxTokens int,
+	remainingTokens int64,
+	capMaxOutput int,
+	contextWindow int,
+	proto llm.Protocol,
+	effort llm.ReasoningEffort,
+	inTokenConvergence bool,
+) int {
 	if remainingTokens <= 0 {
 		return configuredMaxTokens
 	}
-	rem := int(min(remainingTokens, int64(math.MaxInt)))
-	if configuredMaxTokens > 0 {
-		if rem < configuredMaxTokens {
-			return rem
-		}
-		return configuredMaxTokens
+	minFloor := 1
+	if llm.NormalizeProtocol(proto) == llm.ProtocolAnthropic && effort.Effective().IsActive() {
+		minFloor = minAnthropicThinkingMaxTokens
 	}
+	rem := int(min(remainingTokens, int64(math.MaxInt)))
+
+	if configuredMaxTokens > 0 {
+		if rem >= configuredMaxTokens {
+			return configuredMaxTokens
+		}
+		if rem < minFloor {
+			if minFloor < configuredMaxTokens {
+				return minFloor
+			}
+			return configuredMaxTokens
+		}
+		return rem
+	}
+
 	if !inTokenConvergence {
 		return 0
 	}
-	if capMaxOutput > 0 && rem >= capMaxOutput {
+
+	upperBound := capMaxOutput
+	if upperBound <= 0 {
+		upperBound = defaultReservedOutputTokens
+		if contextWindow > 0 && contextWindow/4 > 0 && contextWindow/4 < upperBound {
+			upperBound = contextWindow / 4
+		}
+	}
+	if upperBound > 0 && rem >= upperBound {
 		return 0
+	}
+	if rem < minFloor {
+		if upperBound > 0 && minFloor >= upperBound {
+			return 0
+		}
+		return minFloor
 	}
 	return rem
 }
@@ -294,8 +341,8 @@ func formatMergedTriggerDetail(ev LimitReminderEvent) string {
 			rem = *ev.RemainingTokens
 		}
 		covSuffix := ""
-		if ev.UsageCoverage == string(UsageCoveragePartial) {
-			covSuffix = ", partial usage coverage"
+		if ev.UsageCoverage != nil && ev.UsageCoverage.Status == UsageCoveragePartial {
+			covSuffix = fmt.Sprintf(", usage reported on %d/%d prior steps", ev.UsageCoverage.ReportedSteps, ev.UsageCoverage.TotalSteps)
 		}
 		return fmt.Sprintf("token_limit: %d remaining of %d total tokens (%d used%s)", rem, ev.MaxTotalTokens, ev.UsedTokens, covSuffix)
 	case LimitReminderReasonContextLimit:
@@ -390,8 +437,9 @@ func mergeLimitReminders(stepNum int, triggers []LimitReminderEvent) (LimitRemin
 			v := *t.RemainingTokens
 			merged.RemainingTokens = &v
 		}
-		if t.UsageCoverage != "" {
-			merged.UsageCoverage = t.UsageCoverage
+		if t.UsageCoverage != nil {
+			cp := *t.UsageCoverage
+			merged.UsageCoverage = &cp
 		}
 		if t.ContextOccupancy != nil {
 			cp := *t.ContextOccupancy
@@ -454,14 +502,15 @@ func finalStepStopOutcome(reminder LimitReminderEvent, maxSteps int, budget Budg
 //  3. Context Occupancy (derived strictly from the latest single request, never
 //     from cumulative totals)
 type usageAccumulator struct {
-	protocol       llm.Protocol
-	cumulative     llm.Usage
-	lastRequest    llm.Usage
-	budgeted       int64
-	sawAny         bool
-	missedAnyTotal bool
-	totalSteps     int
-	reportedSteps  int
+	protocol          llm.Protocol
+	cumulative        llm.Usage
+	lastRequest       llm.Usage
+	budgeted          int64
+	sawAny            bool
+	missedAnyTotal    bool
+	totalSteps        int
+	reportedSteps     int
+	sawPartialAttempt bool
 }
 
 func (a *usageAccumulator) Add(u llm.Usage) {
@@ -484,6 +533,21 @@ func (a *usageAccumulator) AddAttempt(u llm.Usage) {
 	}
 }
 
+// RecordInterruptedStep accounts for a model step that started but terminated
+// early (due to cancellation, duration timeout, or stream error) before
+// reaching RecordStep. Any optional partial usage u is added via AddAttempt.
+func (a *usageAccumulator) RecordInterruptedStep(u llm.Usage) {
+	a.totalSteps++
+	if !u.IsEmpty() {
+		a.AddAttempt(u)
+		if u.EffectiveTotalTokens(a.protocol) != nil {
+			a.sawPartialAttempt = true
+		}
+	} else if a.sawAny {
+		a.sawPartialAttempt = true
+	}
+}
+
 // RecordStep records a completed step's single-request usage. When u is empty
 // (provider omitted usage for this step), LastRequest is cleared so
 // ContextOccupancy never reports stale occupancy from an earlier step.
@@ -500,8 +564,8 @@ func (a *usageAccumulator) RecordStep(u llm.Usage) {
 	a.lastRequest = u.Clone()
 }
 
-// Coverage reports how many completed steps supplied token usage. Returns nil
-// when no model steps have completed yet.
+// Coverage reports how many attempted/completed steps supplied complete token
+// usage. Returns nil when no model steps have been attempted yet.
 func (a *usageAccumulator) Coverage() *UsageCoverage {
 	if a.totalSteps <= 0 {
 		return nil
@@ -510,7 +574,7 @@ func (a *usageAccumulator) Coverage() *UsageCoverage {
 	switch {
 	case a.reportedSteps >= a.totalSteps:
 		status = UsageCoverageComplete
-	case a.reportedSteps > 0:
+	case a.reportedSteps > 0 || a.sawPartialAttempt:
 		status = UsageCoveragePartial
 	}
 	return &UsageCoverage{

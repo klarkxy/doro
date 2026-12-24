@@ -141,7 +141,8 @@ type PermissionReplyEvent struct {
 const (
 	// LimitReminderReasonStepLimit identifies near-MaxSteps convergence reminders.
 	LimitReminderReasonStepLimit = "step_limit"
-	// LimitReminderReasonMaxSteps is a backwards-compatible alias for LimitReminderReasonStepLimit.
+	// LimitReminderReasonMaxSteps is a Go source-compatibility alias for
+	// LimitReminderReasonStepLimit (the emitted wire value is "step_limit").
 	LimitReminderReasonMaxSteps = LimitReminderReasonStepLimit
 	// LimitReminderReasonTimeLimit identifies near-MaxDuration wrap-up/final reminders.
 	LimitReminderReasonTimeLimit = "time_limit"
@@ -167,7 +168,7 @@ type LimitReminderEvent struct {
 	MaxTotalTokens      int64            `json:"max_total_tokens,omitempty"`
 	UsedTokens          int64            `json:"used_tokens,omitempty"`
 	RemainingTokens     *int64           `json:"remaining_tokens,omitempty"`
-	UsageCoverage       string           `json:"usage_coverage,omitempty"`
+	UsageCoverage       *UsageCoverage   `json:"usage_coverage,omitempty"`
 	ContextOccupancy    *ContextEstimate `json:"context_occupancy,omitempty"`
 	FinalStep           bool             `json:"final_step,omitempty"`
 	ToolsDisabled       bool             `json:"tools_disabled,omitempty"`

@@ -83,17 +83,16 @@ type ToolCallStartEvent struct {
 
 // ToolCallResultEvent carries structured execution results for a tool call.
 type ToolCallResultEvent struct {
-	CallID          string          `json:"call_id"`
-	ToolName        string          `json:"tool_name"`
-	Index           int64           `json:"index,omitempty"`
-	VMGeneration    int             `json:"vm_generation,omitempty"`
-	Status          string          `json:"status"`
-	IsError         bool            `json:"is_error,omitempty"`
-	HasResult       bool            `json:"has_result"`
-	Result          any             `json:"result,omitempty"`
-	Preview         bool            `json:"preview,omitempty"`
-	Truncated       bool            `json:"truncated,omitempty"`
-	SourceTruncated bool            `json:"source_truncated,omitempty"`
+	CallID         string          `json:"call_id"`
+	ToolName       string          `json:"tool_name"`
+	Index          int64           `json:"index,omitempty"`
+	VMGeneration   int             `json:"vm_generation,omitempty"`
+	Status         string          `json:"status"`
+	IsError        bool            `json:"is_error,omitempty"`
+	HasResult      bool            `json:"has_result"`
+	Result         any             `json:"result,omitempty"`
+	Preview        bool            `json:"preview,omitempty"`
+	Truncated      bool            `json:"truncated,omitempty"`
 	IsNull         bool            `json:"is_null,omitempty"`
 	IsUndefined    bool            `json:"is_undefined,omitempty"`
 	Logs           []mode.LogEntry `json:"logs,omitempty"`

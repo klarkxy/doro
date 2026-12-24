@@ -196,9 +196,6 @@ func emitAgentEvent(
 		if tr.VMGeneration > 0 {
 			rawOut["vm_generation"] = tr.VMGeneration
 		}
-		if tr.SourceTruncated {
-			rawOut["source_truncated"] = true
-		}
 		if tr.HasResult {
 			rawOut["result"] = tr.Result
 		}

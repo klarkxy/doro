@@ -166,10 +166,12 @@ func (g *loopGuard) Observe(
 	ev ToolCallResultEvent,
 	bg *BackgroundLogsEvent,
 ) (*LoopGuardEvent, bool) {
-	// Never treat truncated result/log previews as proof of an unchanged outcome:
-	// progressing fields past the truncation cutoff produce identical prefixes.
-	outcomeTruncated := ev.Truncated || ev.LogsTruncated || (bg != nil && bg.Truncated)
-	if !hasValidCode || outcomeTruncated {
+	// Never treat truncated results/logs or lossy non-JSON previews as proof of an
+	// unchanged outcome: progressing fields past the truncation cutoff or hidden
+	// behind preview placeholders (depth cap, Map/Set own props, functions) produce
+	// identical preview strings.
+	outcomeLossy := ev.Truncated || ev.LogsTruncated || (bg != nil && bg.Truncated) || (ev.Preview && !ev.IsUndefined)
+	if !hasValidCode || outcomeLossy {
 		g.lastCallKey = ""
 		g.callStreak = 0
 		g.callWarned = false
@@ -249,8 +251,8 @@ func (g *loopGuard) Observe(
 // lossy preview of a data-source envelope whose truncation flags were cut off
 // before they could be verified false. Failing closed prevents misleading
 // "_<index> holds the full untruncated value" hints when the source itself truncated.
-func isDataSourceTruncatedOrUnverified(ev ToolCallResultEvent) bool {
-	if ev.SourceTruncated {
+func isDataSourceTruncatedOrUnverified(ev ToolCallResultEvent, sourceTruncated bool) bool {
+	if sourceTruncated {
 		return true
 	}
 	switch v := ev.Result.(type) {
@@ -343,12 +345,12 @@ func matchEnvelopeAfterNumber(s, prefix, next string) bool {
 	return strings.HasPrefix(rest[i:], next)
 }
 
-// buildResultTruncationHint returns a type-accurate _<index> hint ONLY when the
-// turn completed cleanly in a live VM, its output was truncated by the feedback
+// buildResultTruncationHint returns a _<index> hint ONLY when the turn
+// completed cleanly in a live VM, its output was truncated by the feedback
 // budget, the result is neither data-source truncated nor an unverified
 // data-source envelope preview, and the return value is genuinely retained in
 // _<index>.
-func buildResultTruncationHint(ev ToolCallResultEvent) string {
+func buildResultTruncationHint(ev ToolCallResultEvent, sourceTruncated bool) string {
 	if !ev.Truncated {
 		return ""
 	}
@@ -361,7 +363,7 @@ func buildResultTruncationHint(ev ToolCallResultEvent) string {
 	if ev.Index <= 0 || !ev.HasResult || ev.IsUndefined || ev.IsNull {
 		return ""
 	}
-	if isDataSourceTruncatedOrUnverified(ev) {
+	if isDataSourceTruncatedOrUnverified(ev, sourceTruncated) {
 		return ""
 	}
 
@@ -370,28 +372,21 @@ func buildResultTruncationHint(ev ToolCallResultEvent) string {
 		genSuffix = fmt.Sprintf(" (vm_generation %d)", ev.VMGeneration)
 	}
 
+	// Only emit container-specific method hints when we have the actual Go
+	// container (not a Preview string, since a raw JSON string starting with '{'
+	// or '[' is formatted without outer quotes in Preview mode).
 	var action string
-	switch v := ev.Result.(type) {
-	case string:
-		trimmed := strings.TrimSpace(v)
-		switch {
-		case strings.HasPrefix(trimmed, "Map("):
-			action = fmt.Sprintf("Inspect _%d directly (e.g., _%d.size, Array.from(_%d.entries()).slice(...)) instead of re-fetching.", ev.Index, ev.Index, ev.Index)
-		case strings.HasPrefix(trimmed, "Set("):
-			action = fmt.Sprintf("Inspect _%d directly (e.g., _%d.size, Array.from(_%d).slice(...)) instead of re-fetching.", ev.Index, ev.Index, ev.Index)
-		case strings.HasPrefix(trimmed, "["):
+	if !ev.Preview {
+		switch ev.Result.(type) {
+		case []any:
 			action = fmt.Sprintf("Slice or filter _%d directly instead of re-fetching.", ev.Index)
-		case strings.HasPrefix(trimmed, "{"):
-			action = fmt.Sprintf("Inspect keys or fields on _%d directly (e.g., Object.keys(_%d)) instead of re-fetching.", ev.Index, ev.Index)
+		case map[string]any:
+			action = fmt.Sprintf("Inspect keys or fields on _%d directly instead of re-fetching.", ev.Index)
 		default:
-			action = fmt.Sprintf("Slice or inspect _%d directly instead of re-fetching.", ev.Index)
+			action = fmt.Sprintf("Inspect or slice _%d directly in JS instead of re-fetching.", ev.Index)
 		}
-	case []any:
-		action = fmt.Sprintf("Slice or filter _%d directly instead of re-fetching.", ev.Index)
-	case map[string]any:
-		action = fmt.Sprintf("Inspect keys or fields on _%d directly (e.g., Object.keys(_%d)) instead of re-fetching.", ev.Index, ev.Index)
-	default:
-		action = fmt.Sprintf("Inspect _%d directly instead of re-fetching.", ev.Index)
+	} else {
+		action = fmt.Sprintf("Inspect or slice _%d directly in JS instead of re-fetching.", ev.Index)
 	}
 
 	return fmt.Sprintf(

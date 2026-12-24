@@ -969,6 +969,46 @@ func TestLoopGuard_TruncatedProgressingPollingAndInvalidArgs(t *testing.T) {
 		}
 	})
 
+	t.Run("lossy_preview_without_truncated_flag_does_not_false_trigger", func(t *testing.T) {
+		sess, err := mode.New(mode.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+
+		step := 0
+		mockLLM := mockStreamFunc(func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			step++
+			if step <= 3 {
+				// Map own property changes each turn while mode Preview stays "Map(0) {}" with Truncated=false.
+				return llm.Response{ToolCalls: []llm.ToolCall{{
+					ID:        fmt.Sprintf("mp%d", step),
+					Name:      DefaultToolName,
+					Arguments: json.RawMessage(`{"code":"globalThis.k = (globalThis.k || 0) + 1; const m = new Map(); m.tick = globalThis.k; m"}`),
+				}}}, nil
+			}
+			return llm.Response{Content: "done"}, nil
+		})
+
+		loop, err := NewLoop(Config{Client: mockLLM, Runner: NewSessionRunner(sess)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var guardCount int
+		res, err := loop.RunTurn(context.Background(), TurnInput{UserMessage: "map poll"}, func(ev Event) error {
+			if ev.Type == EventLoopGuard {
+				guardCount++
+			}
+			return nil
+		})
+		if err != nil || res.StopReason != StopCompleted {
+			t.Fatalf("RunTurn failed: res=%+v err=%v", res, err)
+		}
+		if guardCount != 0 {
+			t.Fatalf("expected 0 loop_guard events for lossy non-JSON Preview, got %d", guardCount)
+		}
+	})
+
 	t.Run("repeated_invalid_arguments_triggers_once", func(t *testing.T) {
 		step := 0
 		mockLLM := mockStreamFunc(func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
@@ -1073,7 +1113,7 @@ func TestTurnRef_RealModePreviewSourceTruncationAndTypeAwareHints(t *testing.T) 
 		}
 	})
 
-	t.Run("real_mode_type_aware_hints_for_map_set_object_and_array", func(t *testing.T) {
+	t.Run("real_mode_neutral_hints_for_map_set_object_array_and_json_string", func(t *testing.T) {
 		cases := []struct {
 			name        string
 			code        string
@@ -1083,25 +1123,31 @@ func TestTurnRef_RealModePreviewSourceTruncationAndTypeAwareHints(t *testing.T) 
 			{
 				name:        "map_truncated_by_preview_items",
 				code:        `new Map(Array.from({ length: 150 }, (_, i) => [i, i]))`,
-				wantContain: "Array.from(_1.entries())",
-				forbid:      "Slice or filter _1",
+				wantContain: "Inspect or slice _1 directly in JS",
+				forbid:      "Object.keys(_1)",
 			},
 			{
 				name:        "set_truncated_by_preview_items",
 				code:        `new Set(Array.from({ length: 150 }, (_, i) => i))`,
-				wantContain: "Array.from(_1)",
+				wantContain: "Inspect or slice _1 directly in JS",
 				forbid:      "Slice or filter _1",
 			},
 			{
 				name:        "plain_object_truncated",
 				code:        `({ items: Array.from({ length: 100 }, (_, i) => 'v' + i) })`,
-				wantContain: "Object.keys(_1)",
-				forbid:      "Slice or filter _1",
+				wantContain: "Inspect or slice _1 directly in JS",
+				forbid:      "Object.keys(_1)",
+			},
+			{
+				name:        "json_string_starting_with_brace_does_not_suggest_object_keys",
+				code:        `JSON.stringify({ items: Array.from({ length: 100 }, (_, i) => 'v' + i) })`,
+				wantContain: "Inspect or slice _1 directly in JS",
+				forbid:      "Object.keys(_1)",
 			},
 			{
 				name:        "array_truncated",
 				code:        `Array.from({ length: 100 }, (_, i) => 'v' + i)`,
-				wantContain: "Slice or filter _1",
+				wantContain: "Inspect or slice _1 directly in JS",
 				forbid:      "Object.keys(_1)",
 			},
 		}

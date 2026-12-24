@@ -788,12 +788,14 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 	r.mu.Unlock()
 
 	turnIndex := res.TurnSeq
+	vmGen := r.win.currentVMGeneration()
 	sessClosed := res.SessionClosed || sess.Closed()
 	sessRebuilt := false
 	var notice string
 	switch pendingAct {
 	case "reset":
 		turnIndex = 0
+		vmGen = 0
 		sessRebuilt = true
 		notice = "session.reset() is scheduled after this turn; previous variables will be cleared and further run_code calls are disabled until reset completes."
 	case "close":
@@ -805,7 +807,7 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 	out := agent.ExecResult{
 		SessionID:               res.SessionID,
 		Index:                   turnIndex,
-		VMGeneration:            r.win.currentVMGeneration(),
+		VMGeneration:            vmGen,
 		Status:                  string(res.Status),
 		HasResult:               res.HasResult,
 		Value:                   res.Value,

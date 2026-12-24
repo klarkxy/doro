@@ -1668,8 +1668,8 @@ func TestNestedDoroAsk_PendingResetSuppressesTurnRefHint(t *testing.T) {
 	if toolEv == nil {
 		t.Fatalf("missing tool_call_result event for nested-reset")
 	}
-	if toolEv.Index != 0 || !toolEv.SessionRebuilt {
-		t.Fatalf("expected Index=0 SessionRebuilt=true when session.reset() scheduled inside nested ask, got %+v", toolEv)
+	if toolEv.Index != 0 || !toolEv.SessionRebuilt || toolEv.VMGeneration != 0 {
+		t.Fatalf("expected Index=0 SessionRebuilt=true VMGeneration=0 when session.reset() scheduled inside nested ask, got %+v", toolEv)
 	}
 	if strings.Contains(seenFeedback, "Slice or filter") || strings.Contains(seenFeedback, "retained in _") {
 		t.Fatalf("feedback must not emit _n slicing hint when session.reset() is pending, got %s", seenFeedback)

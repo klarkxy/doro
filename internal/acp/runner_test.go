@@ -83,4 +83,67 @@ func TestHostSessionRunner_PostTurnResetClearsIndexAndMarksRebuilt(t *testing.T)
 	if r3.Index != 1 || r3.VMGeneration != 2 || r3.SessionRebuilt {
 		t.Fatalf("turn 3 unexpected result: %+v", r3)
 	}
+
+	// Pre-execution cancel must NOT misreport SessionRebuilt=true or "variables were cleared".
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	rCancel, cancelErr := runner.Execute(canceledCtx, agent.ExecRequest{
+		CallID:   "c4",
+		ToolName: agent.DefaultToolName,
+		Code:     "42",
+	})
+	if cancelErr == nil {
+		t.Fatalf("expected error on pre-canceled Submit, got res=%+v", rCancel)
+	}
+	if rCancel.SessionRebuilt || rCancel.SessionClosed || rCancel.VMGeneration != 2 {
+		t.Fatalf("pre-exec cancel must preserve live VM state without false rebuild: %+v", rCancel)
+	}
+}
+
+func TestHostSessionRunner_ArchivedAfterFailedResetDoesNotReportSessionClosed(t *testing.T) {
+	ctx := context.Background()
+	key := host.SessionKey{Namespace: "acp", Name: "archive-test"}
+
+	var mgr *host.Manager
+	var err error
+	builds := 0
+	mgr, err = host.NewManager(host.Config{
+		DisableReaper: true,
+		VMFactory: func(vmCtx context.Context, spec host.VMSpec) (host.VM, error) {
+			builds++
+			if builds > 1 {
+				return nil, context.DeadlineExceeded
+			}
+			reg := mode.NewStaticRegistry(nil)
+			if err := reg.RegisterNative("session", host.SessionModuleExports(mgr, spec.Key)); err != nil {
+				return nil, err
+			}
+			sess, err := mode.New(mode.Options{Modules: reg, MaxResultBytes: 64})
+			if err != nil {
+				return nil, err
+			}
+			return host.NewModeVM(sess), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("host.NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	if _, err := mgr.Acquire(ctx, key, host.AcquireOptions{CWD: t.TempDir()}); err != nil {
+		t.Fatalf("mgr.Acquire: %v", err)
+	}
+	runner := newHostSessionRunner(mgr, key, t.TempDir(), nil)
+
+	res, _ := runner.Execute(ctx, agent.ExecRequest{
+		CallID:   "r-fail",
+		ToolName: agent.DefaultToolName,
+		Code:     "await require('session').reset(); 'x'.repeat(200)",
+	})
+	if res.SessionClosed {
+		t.Fatalf("recoverable Archived state after failed reset must not set SessionClosed=true: %+v", res)
+	}
+	if res.Index != 0 {
+		t.Fatalf("Archived state must clear Index to 0 so _n is never suggested: %+v", res)
+	}
 }

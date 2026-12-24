@@ -241,7 +241,7 @@ func TestAgent_ThreeWayParityLineModePrintJSONAndInProcess(t *testing.T) {
 func TestAgent_PrintModeStdinPipeNonInteractiveAndExitCodes(t *testing.T) {
 	// 1. `-p -` reads prompt from piped stdin and streams response.
 	client := llm.NewMockClient(func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
-		last := req.Messages[len(req.Messages)-1].Content
+		last := req.Messages[len(req.Messages)-1].TextContent()
 		reply := "echo:" + last
 		_ = emit(llm.Event{Type: llm.EventTextDelta, Text: reply})
 		return llm.Response{Model: "m1", Content: reply, StopReason: llm.StopReasonEndTurn}, nil
@@ -340,7 +340,7 @@ func TestAgent_ExplicitContinuationViaHistoryFile(t *testing.T) {
 	if strings.TrimSpace(out2.String()) != "You said alpha." {
 		t.Fatalf("turn 2 stdout = %q", out2.String())
 	}
-	if len(seenMsgs) != 3 || seenMsgs[0].Content != "remember alpha" || seenMsgs[1].Content != "Remembered alpha." || seenMsgs[2].Content != "what did I say?" {
+	if len(seenMsgs) != 3 || seenMsgs[0].TextContent() != "remember alpha" || seenMsgs[1].TextContent() != "Remembered alpha." || seenMsgs[2].TextContent() != "what did I say?" {
 		t.Fatalf("resumed history mismatch: %+v", seenMsgs)
 	}
 }
@@ -404,8 +404,8 @@ func TestAgent_InteractiveConfirmAndCtrlCSplit(t *testing.T) {
 		// Turn 3 (step 2): reply with tool result.
 		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 			last := req.Messages[len(req.Messages)-1]
-			if last.ToolResult == nil || !strings.Contains(last.ToolResult.Content, "alive") {
-				t.Errorf("expected keep='alive' after model-stream cancel, got %+v", last.ToolResult)
+			if tr := last.ToolResult(); tr == nil || !strings.Contains(tr.Content, "alive") {
+				t.Errorf("expected keep='alive' after model-stream cancel, got %+v", tr)
 			}
 			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "SURVIVED\n"})
 			return llm.Response{Model: "m1", Content: "SURVIVED\n", StopReason: llm.StopReasonEndTurn}, nil
@@ -423,8 +423,8 @@ func TestAgent_InteractiveConfirmAndCtrlCSplit(t *testing.T) {
 		// Turn 5 (step 2): finish.
 		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 			last := req.Messages[len(req.Messages)-1]
-			if last.ToolResult == nil || !strings.Contains(last.ToolResult.Content, "alive") {
-				t.Errorf("expected keep === 'alive' after soft JS Ctrl+C, got %+v", last.ToolResult)
+			if tr := last.ToolResult(); tr == nil || !strings.Contains(tr.Content, "alive") {
+				t.Errorf("expected keep === 'alive' after soft JS Ctrl+C, got %+v", tr)
 			}
 			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "SOFT_SURVIVED_OK\n"})
 			return llm.Response{Model: "m1", Content: "SOFT_SURVIVED_OK\n", StopReason: llm.StopReasonEndTurn}, nil
@@ -525,7 +525,7 @@ func TestAgent_CleanTeardownAndNoSelfRecursionWithCodingPreset(t *testing.T) {
 		},
 		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 			last := req.Messages[len(req.Messages)-1]
-			if last.ToolResult != nil && strings.Contains(last.ToolResult.Content, `"1"`) {
+			if tr := last.ToolResult(); tr != nil && strings.Contains(tr.Content, `"1"`) {
 				childSawNested = true
 			}
 			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "DONE"})
@@ -668,5 +668,128 @@ func TestAgent_MaxStepsZeroUnlimitedAndNegativeRejected(t *testing.T) {
 	}
 	if strings.TrimSpace(outZero.String()) != "unlimited-ok" || step != totalSteps {
 		t.Fatalf("--max-steps 0 output=%q steps=%d, want unlimited-ok/%d", outZero.String(), step, totalSteps)
+	}
+}
+
+func TestAgent_HistoryLegacyJSONAndCrossProtocolFiltering(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Legacy JSON history (content / tool_calls / tool_result) loads cleanly and re-saves in canonical Blocks format.
+	legacyFile := filepath.Join(dir, "legacy_history.json")
+	legacyJSON := `[
+  {"role": "user", "content": "calc 6*7"},
+  {"role": "assistant", "content": "computing", "tool_calls": [{"id": "c1", "name": "run_code", "arguments": {"code": "6*7"}}]},
+  {"role": "tool", "tool_result": {"tool_call_id": "c1", "name": "run_code", "content": "{\"status\":\"completed\",\"result\":42}", "is_error": false}},
+  {"role": "assistant", "content": "42"}
+]`
+	if err := os.WriteFile(legacyFile, []byte(legacyJSON), 0o600); err != nil {
+		t.Fatalf("write legacy history: %v", err)
+	}
+
+	var seenLegacy []llm.Message
+	appLegacy, outLegacy, errLegacy := newTestApp("", emptyEnv)
+	appLegacy.LLMClient = llm.NewMockClient(func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+		seenLegacy = llm.CloneMessages(req.Messages)
+		_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "Still 42."})
+		return llm.Response{Model: "m1", Content: "Still 42.", StopReason: llm.StopReasonEndTurn}, nil
+	})
+	if code := appLegacy.Run([]string{"-p", "confirm?", "--history", legacyFile, "--trust-mode"}); code != ExitOK {
+		t.Fatalf("legacy --history exit = %d, stderr = %q", code, errLegacy.String())
+	}
+	if strings.TrimSpace(outLegacy.String()) != "Still 42." {
+		t.Fatalf("legacy --history stdout = %q", outLegacy.String())
+	}
+	if len(seenLegacy) != 5 || seenLegacy[1].TextContent() != "computing" || len(seenLegacy[1].ToolCalls()) != 1 || seenLegacy[2].ToolResult() == nil || seenLegacy[2].ToolResult().ToolCallID != "c1" {
+		t.Fatalf("legacy history not decoded properly: %+v", seenLegacy)
+	}
+	savedRaw, err := os.ReadFile(legacyFile)
+	if err != nil {
+		t.Fatalf("read saved history: %v", err)
+	}
+	if !strings.Contains(string(savedRaw), `"blocks"`) || strings.Contains(string(savedRaw), `"tool_calls"`) {
+		t.Fatalf("expected saved history to use canonical blocks JSON, got:\n%s", savedRaw)
+	}
+
+	// 2. ProviderPayload persistence: same-protocol reload keeps Anthropic payloads; cross-protocol strips them.
+	protoFile := filepath.Join(dir, "proto_history.json")
+	anthSeed := []llm.Message{
+		llm.TextMessage(llm.RoleUser, "first"),
+		llm.BlocksMessage(
+			llm.RoleAssistant,
+			llm.ThinkingContentBlock("anth plan", "sig-anth-persist", llm.ProtocolAnthropic),
+			llm.ProviderBlock(llm.ProtocolAnthropic, "redacted_thinking", json.RawMessage(`{"type":"redacted_thinking","data":"anth-secret-blob"}`)),
+			llm.TextBlock("done"),
+		),
+	}
+	if err := saveHistoryFile(protoFile, anthSeed); err != nil {
+		t.Fatalf("saveHistoryFile: %v", err)
+	}
+
+	// Same protocol (anthropic): preserves signature + redacted_thinking.
+	var seenSameProto []llm.Message
+	appSame, _, errSame := newTestApp("", emptyEnv)
+	appSame.LLMClient = llm.NewMockClient(func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+		seenSameProto = llm.CloneMessages(req.Messages)
+		return llm.Response{Model: "claude-sonnet-4-5", Content: "ok", StopReason: llm.StopReasonEndTurn}, nil
+	})
+	if code := appSame.Run([]string{"-p", "next", "--protocol", "anthropic", "--history", protoFile, "--trust-mode"}); code != ExitOK {
+		t.Fatalf("same-protocol --history exit = %d, stderr = %q", code, errSame.String())
+	}
+	if len(seenSameProto) != 3 || len(seenSameProto[1].ProviderPayloadsFor(llm.ProtocolAnthropic)) != 1 || seenSameProto[1].Blocks[0].Thinking.Signature != "sig-anth-persist" {
+		t.Fatalf("same-protocol history lost Anthropic payload: %+v", seenSameProto)
+	}
+
+	// Cross protocol (openai): strips Anthropic provider payload & signature, keeps readable thinking & text.
+	var seenCrossProto []llm.Message
+	appCross, _, errCross := newTestApp("", emptyEnv)
+	appCross.LLMClient = llm.NewMockClient(func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+		seenCrossProto = llm.CloneMessages(req.Messages)
+		return llm.Response{Model: "gpt-4o", Content: "ok", StopReason: llm.StopReasonEndTurn}, nil
+	})
+	if code := appCross.Run([]string{"-p", "switch", "--protocol", "openai", "--history", protoFile, "--trust-mode"}); code != ExitOK {
+		t.Fatalf("cross-protocol --history exit = %d, stderr = %q", code, errCross.String())
+	}
+	if len(seenCrossProto) < 2 {
+		t.Fatalf("expected cross-protocol history messages, got %+v", seenCrossProto)
+	}
+	if seenCrossProto[1].HasProviderPayloads() {
+		t.Fatalf("cross-protocol history leaked Anthropic provider payload: %+v", seenCrossProto[1].Blocks)
+	}
+	if seenCrossProto[1].ThinkingContent() != "anth plan" || seenCrossProto[1].Blocks[0].Thinking.Signature != "" || seenCrossProto[1].TextContent() != "done" {
+		t.Fatalf("cross-protocol history did not sanitize thinking properly: %+v", seenCrossProto[1].Blocks)
+	}
+
+	// Non-destructive persistence: switching back to --protocol anthropic after a cross-protocol
+	// OpenAI run must still recover the original Anthropic payloads preserved on disk.
+	var seenReturnAnth []llm.Message
+	appReturn, _, errReturn := newTestApp("", emptyEnv)
+	appReturn.LLMClient = llm.NewMockClient(func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+		seenReturnAnth = llm.CloneMessages(req.Messages)
+		return llm.Response{Model: "claude-sonnet-4-5", Content: "back", StopReason: llm.StopReasonEndTurn}, nil
+	})
+	if code := appReturn.Run([]string{"-p", "return", "--protocol", "anthropic", "--history", protoFile, "--trust-mode"}); code != ExitOK {
+		t.Fatalf("return-protocol --history exit = %d, stderr = %q", code, errReturn.String())
+	}
+	if len(seenReturnAnth) < 2 || len(seenReturnAnth[1].ProviderPayloadsFor(llm.ProtocolAnthropic)) != 1 || seenReturnAnth[1].Blocks[0].Thinking.Signature != "sig-anth-persist" {
+		t.Fatalf("cross-protocol run destroyed original Anthropic payloads on disk: %+v", seenReturnAnth)
+	}
+
+	// Verify resolveInjectedHistoryProtocol ignores non-wire provider labels like "deepseek".
+	if got := resolveInjectedHistoryProtocol(llm.NewMockClient(), ModelConfig{Provider: "deepseek"}); got != "" {
+		t.Fatalf("resolveInjectedHistoryProtocol(provider=deepseek) = %q, want empty", got)
+	}
+	if got := resolveInjectedHistoryProtocol(llm.NewMockClient(), ModelConfig{Protocol: "anthropic"}); got != llm.ProtocolAnthropic {
+		t.Fatalf("resolveInjectedHistoryProtocol(protocol=anthropic) = %q, want anthropic", got)
+	}
+
+	// 3. Corrupted block JSON in --history fails cleanly with ExitSyntaxError.
+	badFile := filepath.Join(dir, "bad_history.json")
+	if err := os.WriteFile(badFile, []byte(`[{"role":"assistant","blocks":[{"type":"bogus"}]}]`), 0o600); err != nil {
+		t.Fatalf("write bad history: %v", err)
+	}
+	appBad, _, _ := newTestApp("", emptyEnv)
+	appBad.LLMClient = llm.NewMockClient()
+	if code := appBad.Run([]string{"-p", "hi", "--history", badFile, "--trust-mode"}); code != ExitSyntaxError {
+		t.Fatalf("bad --history exit = %d, want %d", code, ExitSyntaxError)
 	}
 }

@@ -95,7 +95,7 @@ func TestMultiTurnExecutionErrorCorrectionAndBackgroundLogs(t *testing.T) {
 		// Step 2: inspect runtime error feedback, then send invalid tool arguments (missing code)
 		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 			last := req.Messages[len(req.Messages)-1]
-			if last.Role != llm.RoleTool || last.ToolResult == nil || !last.ToolResult.IsError || !strings.Contains(last.ToolResult.Content, "runtime_error") {
+			if tr := last.ToolResult(); last.Role != llm.RoleTool || tr == nil || !tr.IsError || !strings.Contains(tr.Content, "runtime_error") {
 				t.Fatalf("expected runtime_error tool feedback, got %+v", last)
 			}
 			return llm.Response{
@@ -112,7 +112,7 @@ func TestMultiTurnExecutionErrorCorrectionAndBackgroundLogs(t *testing.T) {
 		// Step 3: inspect invalid_arguments feedback, then fix and pass code + inputs + schedule background timer log
 		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 			last := req.Messages[len(req.Messages)-1]
-			if last.Role != llm.RoleTool || last.ToolResult == nil || !last.ToolResult.IsError || !strings.Contains(last.ToolResult.Content, StatusInvalidArguments) {
+			if tr := last.ToolResult(); last.Role != llm.RoleTool || tr == nil || !tr.IsError || !strings.Contains(tr.Content, StatusInvalidArguments) {
 				t.Fatalf("expected invalid_arguments feedback, got %+v", last)
 			}
 			return llm.Response{
@@ -143,7 +143,7 @@ func TestMultiTurnExecutionErrorCorrectionAndBackgroundLogs(t *testing.T) {
 		// Step 5: final answer after seeing result 42
 		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 			last := req.Messages[len(req.Messages)-1]
-			if last.Role != llm.RoleTool || last.ToolResult == nil || !strings.Contains(last.ToolResult.Content, `"result":42`) {
+			if tr := last.ToolResult(); last.Role != llm.RoleTool || tr == nil || !strings.Contains(tr.Content, `"result":42`) {
 				t.Fatalf("expected result 42 feedback, got %+v", last)
 			}
 			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "Answer is 42"})

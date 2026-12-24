@@ -24,9 +24,9 @@ func TestNearMaxStepsSoftReminderTriggersAndProducesFinalText(t *testing.T) {
 		mockLLM := llm.ClientFunc(func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 			step++
 			lastMsg := req.Messages[len(req.Messages)-1]
-			hasNotice := lastMsg.Role == llm.RoleUser && strings.Contains(lastMsg.Content, "System budget notice")
+			hasNotice := lastMsg.Role == llm.RoleUser && strings.Contains(lastMsg.TextContent(), "System budget notice")
 			if step < 4 && hasNotice {
-				t.Errorf("step %d unexpectedly received limit reminder: %q", step, lastMsg.Content)
+				t.Errorf("step %d unexpectedly received limit reminder: %q", step, lastMsg.TextContent())
 			}
 			if step == 4 {
 				sawReminderInReq = hasNotice
@@ -92,7 +92,7 @@ func TestNearMaxStepsSoftReminderTriggersAndProducesFinalText(t *testing.T) {
 		}
 		// Ephemeral reminder must NOT pollute persisted conversation history.
 		for _, m := range res.History {
-			if strings.Contains(m.Content, "System budget notice") {
+			if strings.Contains(m.TextContent(), "System budget notice") {
 				t.Fatalf("ephemeral limit reminder leaked into persisted history: %+v", m)
 			}
 		}
@@ -159,7 +159,7 @@ func TestNearMaxStepsDoesNotTriggerWhenMaxStepsBelow4(t *testing.T) {
 					t.Errorf("step %d: expected tool %q exposed when MaxSteps=%d, got %+v", step, DefaultToolName, maxSteps, req.Tools)
 				}
 				for _, m := range req.Messages {
-					if strings.Contains(m.Content, "System budget notice") {
+					if strings.Contains(m.TextContent(), "System budget notice") {
 						t.Errorf("step %d: unexpected limit reminder when MaxSteps=%d", step, maxSteps)
 					}
 				}
@@ -211,8 +211,8 @@ func TestFinalStepGracefulWrapUpDisablesToolsAndCompletes(t *testing.T) {
 		seenToolCounts = append(seenToolCounts, len(req.Tools))
 		if len(req.Tools) == 0 {
 			last := req.Messages[len(req.Messages)-1]
-			if !strings.Contains(last.Content, "final step") || !strings.Contains(last.Content, "tools are now disabled") {
-				t.Errorf("final step prompt missing wrap-up instructions: %q", last.Content)
+			if !strings.Contains(last.TextContent(), "final step") || !strings.Contains(last.TextContent(), "tools are now disabled") {
+				t.Errorf("final step prompt missing wrap-up instructions: %q", last.TextContent())
 			}
 			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "Final synthesized answer after 3 tool steps."})
 			return llm.Response{
@@ -490,7 +490,7 @@ func TestStreamRetrySucceedsWithoutDuplicatingToolsAndPreservesUsage(t *testing.
 		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 			// Verify Step 1's tool result is intact in req.Messages and no corrupted partial assistant turn was added.
 			last := req.Messages[len(req.Messages)-1]
-			if last.Role != llm.RoleTool || last.ToolResult == nil || !strings.Contains(last.ToolResult.Content, `"result":1`) {
+			if tr := last.ToolResult(); last.Role != llm.RoleTool || tr == nil || !strings.Contains(tr.Content, `"result":1`) {
 				t.Errorf("unexpected last message on retry attempt: %+v", last)
 			}
 			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "Clean final answer (n=1)."})
@@ -569,7 +569,7 @@ func TestStreamRetrySucceedsWithoutDuplicatingToolsAndPreservesUsage(t *testing.
 	}
 	// Persisted transcript must contain clean final assistant message only.
 	lastMsg := res.History[len(res.History)-1]
-	if lastMsg.Role != llm.RoleAssistant || lastMsg.Content != "Clean final answer (n=1)." {
+	if lastMsg.Role != llm.RoleAssistant || lastMsg.TextContent() != "Clean final answer (n=1)." {
 		t.Fatalf("corrupted final assistant message in history: %+v", lastMsg)
 	}
 	if err := ValidateMessagePairs(res.History); err != nil {

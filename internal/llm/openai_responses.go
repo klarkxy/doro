@@ -1,0 +1,1626 @@
+package llm
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"sort"
+	"strings"
+)
+
+const (
+	openAIResponsesProviderKindReasoning        = "reasoning"
+	openAIResponsesProviderKindFunctionCallMeta = "function_call_meta"
+)
+
+type openAIResponsesClient struct {
+	cfg          Config
+	httpClient   *http.Client
+	capsResolver func(model string) Capabilities
+}
+
+func (c *openAIResponsesClient) Protocol() Protocol {
+	return ProtocolOpenAIResponses
+}
+
+func (c *openAIResponsesClient) Capabilities(model string) Capabilities {
+	caps, _ := c.resolveCapabilities(model)
+	return caps
+}
+
+func (c *openAIResponsesClient) resolveCapabilities(model string) (Capabilities, error) {
+	m := strings.TrimSpace(model)
+	if m == "" {
+		m = strings.TrimSpace(c.cfg.Model)
+	}
+	base := MergeCapabilities(DefaultCapabilities(ProtocolOpenAIResponses, m), c.cfg.Capabilities)
+	if c.capsResolver != nil {
+		ov := c.capsResolver(m)
+		if err := ov.Validate(); err != nil {
+			return base, err
+		}
+		return base.Merge(ov), nil
+	}
+	return base, nil
+}
+
+type openAIResponsesRequest struct {
+	Model           string                    `json:"model"`
+	Instructions    string                    `json:"instructions,omitempty"`
+	Input           []any                     `json:"input"`
+	Tools           []openAIResponsesTool     `json:"tools,omitempty"`
+	Stream          bool                      `json:"stream"`
+	Store           *bool                     `json:"store,omitempty"`
+	Include         []string                  `json:"include,omitempty"`
+	MaxOutputTokens int                       `json:"max_output_tokens,omitempty"`
+	Reasoning       *openAIResponsesReasoning `json:"reasoning,omitempty"`
+	Text            *openAIResponsesText      `json:"text,omitempty"`
+	Temperature     *float64                  `json:"temperature,omitempty"`
+	Metadata        map[string]string         `json:"metadata,omitempty"`
+}
+
+type openAIResponsesReasoning struct {
+	Effort  string `json:"effort,omitempty"`
+	Summary string `json:"summary,omitempty"`
+}
+
+// openAIResponsesText configures Responses API output text formatting.
+// Format is the clean extension point reserved for structured outputs (HRN-12 / #126).
+type openAIResponsesText struct {
+	Format *openAIResponsesTextFormat `json:"format,omitempty"`
+}
+
+// openAIResponsesTextFormat encodes Responses API text.format options
+// (such as {"type":"text"} or {"type":"json_schema",...}).
+type openAIResponsesTextFormat struct {
+	Type        string          `json:"type"`
+	Name        string          `json:"name,omitempty"`
+	Description string          `json:"description,omitempty"`
+	Schema      json.RawMessage `json:"schema,omitempty"`
+	Strict      *bool           `json:"strict,omitempty"`
+}
+
+type openAIResponsesTool struct {
+	Type        string          `json:"type"`
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Parameters  json.RawMessage `json:"parameters,omitempty"`
+}
+
+type openAIResponsesMessageItem struct {
+	Type    string                       `json:"type"`
+	Role    string                       `json:"role"`
+	Content []openAIResponsesContentPart `json:"content"`
+}
+
+type openAIResponsesContentPart struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type openAIResponsesFunctionCallItem struct {
+	Type      string `json:"type"`
+	ID        string `json:"id,omitempty"`
+	CallID    string `json:"call_id"`
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+type openAIResponsesFunctionCallOutputItem struct {
+	Type   string `json:"type"`
+	CallID string `json:"call_id"`
+	Output string `json:"output"`
+}
+
+type openAIResponsesFunctionCallMeta struct {
+	ItemID string `json:"item_id"`
+	CallID string `json:"call_id"`
+}
+
+func (c *openAIResponsesClient) Stream(ctx context.Context, req Request, emit func(Event) error) (Response, error) {
+	secret := c.cfg.APIKey.Value()
+	if err := ctx.Err(); err != nil {
+		return Response{}, classifyTransportError(ctx, ProtocolOpenAIResponses, err, secret)
+	}
+
+	endpoint, err := resolveEndpointURL(
+		c.cfg.BaseURL,
+		[]string{"/v1/responses", "/responses"},
+		"/responses",
+		"/v1/responses",
+	)
+	if err != nil {
+		return Response{}, &ConfigError{
+			Field:   "base_url",
+			Message: "failed to resolve OpenAI Responses endpoint",
+			Cause:   err,
+		}
+	}
+
+	payload, err := c.buildPayload(req)
+	if err != nil {
+		return Response{}, err
+	}
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return Response{}, &APIError{
+			Kind:     ErrKindBadRequest,
+			Protocol: ProtocolOpenAIResponses,
+			Message:  "failed to encode OpenAI Responses request payload",
+			Err:      err,
+		}
+	}
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return Response{}, classifyTransportError(ctx, ProtocolOpenAIResponses, err, secret)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "text/event-stream")
+	httpReq.Header.Set("Authorization", "Bearer "+secret)
+
+	httpResp, err := c.httpClient.Do(httpReq)
+	if err != nil {
+		return Response{}, classifyTransportError(ctx, ProtocolOpenAIResponses, err, secret)
+	}
+	defer httpResp.Body.Close()
+
+	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+		return Response{}, classifyHTTPError(ProtocolOpenAIResponses, httpResp, secret)
+	}
+
+	if ct := strings.ToLower(httpResp.Header.Get("Content-Type")); strings.HasPrefix(ct, "application/json") {
+		return Response{}, classifyHTTPError(ProtocolOpenAIResponses, httpResp, secret)
+	}
+
+	requestID := firstNonEmpty(
+		httpResp.Header.Get("request-id"),
+		httpResp.Header.Get("x-request-id"),
+	)
+	return c.consumeStream(ctx, httpResp.Body, requestID, emit, secret)
+}
+
+func (c *openAIResponsesClient) buildPayload(req Request) (openAIResponsesRequest, error) {
+	model := strings.TrimSpace(req.Model)
+	if model == "" {
+		model = strings.TrimSpace(c.cfg.Model)
+	}
+	eff := req.Effort
+	if eff == "" {
+		eff = c.cfg.Effort
+	}
+	caps, err := c.resolveCapabilities(model)
+	if err != nil {
+		return openAIResponsesRequest{}, &APIError{
+			Kind:     ErrKindBadRequest,
+			Protocol: ProtocolOpenAIResponses,
+			Err:      err,
+		}
+	}
+	if err := ValidateEffort(eff, caps); err != nil {
+		return openAIResponsesRequest{}, &APIError{
+			Kind:     ErrKindBadRequest,
+			Protocol: ProtocolOpenAIResponses,
+			Err:      err,
+		}
+	}
+
+	maxOutputTokens := req.MaxTokens
+	if maxOutputTokens <= 0 {
+		maxOutputTokens = c.cfg.MaxTokens
+	}
+
+	var instructionParts []string
+	if s := strings.TrimSpace(req.System); s != "" {
+		instructionParts = append(instructionParts, s)
+	}
+
+	input := make([]any, 0, len(req.Messages))
+	hasHistoryReasoning := false
+
+	for _, m := range req.Messages {
+		switch m.Role {
+		case RoleSystem:
+			if s := strings.TrimSpace(m.TextContent()); s != "" {
+				instructionParts = append(instructionParts, s)
+			}
+
+		case RoleUser:
+			var parts []openAIResponsesContentPart
+			for _, b := range m.Blocks {
+				if b.Type == BlockText {
+					parts = append(parts, openAIResponsesContentPart{
+						Type: "input_text",
+						Text: b.Text,
+					})
+				}
+			}
+			if len(parts) == 0 {
+				parts = append(parts, openAIResponsesContentPart{
+					Type: "input_text",
+					Text: "",
+				})
+			}
+			input = append(input, openAIResponsesMessageItem{
+				Type:    "message",
+				Role:    "user",
+				Content: parts,
+			})
+
+		case RoleAssistant:
+			fcMeta := extractResponsesFunctionCallMeta(m.Blocks)
+			startLen := len(input)
+			for _, b := range m.Blocks {
+				switch b.Type {
+				case BlockProvider:
+					if b.Provider == nil || NormalizeProtocol(b.Provider.Protocol) != ProtocolOpenAIResponses {
+						continue
+					}
+					if strings.TrimSpace(b.Provider.Kind) == openAIResponsesProviderKindFunctionCallMeta {
+						continue
+					}
+					if raw, ok := validOpenAIResponsesProviderItem(b.Provider); ok {
+						if strings.TrimSpace(b.Provider.Kind) == openAIResponsesProviderKindReasoning {
+							hasHistoryReasoning = true
+						}
+						input = append(input, raw)
+					}
+				case BlockThinking:
+					// Readable thinking text is kept for UI/history and cross-protocol
+					// views; Responses API wire reasoning items are replayed verbatim
+					// via same-protocol BlockProvider("reasoning") only.
+				case BlockText:
+					if b.Text != "" {
+						input = append(input, openAIResponsesMessageItem{
+							Type: "message",
+							Role: "assistant",
+							Content: []openAIResponsesContentPart{
+								{Type: "output_text", Text: b.Text},
+							},
+						})
+					}
+				case BlockToolCall:
+					if b.ToolCall == nil {
+						continue
+					}
+					args := string(bytes.TrimSpace(b.ToolCall.Arguments))
+					if args == "" {
+						args = "{}"
+					}
+					input = append(input, openAIResponsesFunctionCallItem{
+						Type:      "function_call",
+						ID:        fcMeta[b.ToolCall.ID],
+						CallID:    b.ToolCall.ID,
+						Name:      b.ToolCall.Name,
+						Arguments: args,
+					})
+				}
+			}
+			if len(input) == startLen {
+				input = append(input, openAIResponsesMessageItem{
+					Type: "message",
+					Role: "assistant",
+					Content: []openAIResponsesContentPart{
+						{Type: "output_text", Text: ""},
+					},
+				})
+			}
+
+		case RoleTool:
+			results := m.ToolResults()
+			if len(results) == 0 {
+				return openAIResponsesRequest{}, &APIError{
+					Kind:     ErrKindBadRequest,
+					Protocol: ProtocolOpenAIResponses,
+					Message:  "tool message missing tool_result",
+				}
+			}
+			for _, tr := range results {
+				input = append(input, openAIResponsesFunctionCallOutputItem{
+					Type:   "function_call_output",
+					CallID: tr.ToolCallID,
+					Output: tr.Content,
+				})
+			}
+
+		default:
+			return openAIResponsesRequest{}, &APIError{
+				Kind:     ErrKindBadRequest,
+				Protocol: ProtocolOpenAIResponses,
+				Message:  fmt.Sprintf("unsupported message role %q", m.Role),
+			}
+		}
+	}
+
+	var tools []openAIResponsesTool
+	for _, t := range req.Tools {
+		params := t.Parameters
+		if len(bytes.TrimSpace(params)) == 0 {
+			params = json.RawMessage(`{"type":"object","properties":{}}`)
+		}
+		tools = append(tools, openAIResponsesTool{
+			Type:        "function",
+			Name:        t.Name,
+			Description: t.Description,
+			Parameters:  params,
+		})
+	}
+
+	effNorm := eff.Effective()
+	var reasoning *openAIResponsesReasoning
+	switch {
+	case effNorm.IsActive():
+		reasoning = &openAIResponsesReasoning{Effort: string(effNorm)}
+	case effNorm.IsOff():
+		if !caps.Reasoning.IsUnsupported() {
+			reasoning = &openAIResponsesReasoning{Effort: "none"}
+		}
+	}
+
+	var include []string
+	if !effNorm.IsOff() && !caps.Reasoning.IsUnsupported() &&
+		(effNorm.IsActive() || caps.Reasoning.IsSupported() || hasHistoryReasoning) {
+		include = []string{"reasoning.encrypted_content"}
+	}
+
+	textCfg, err := c.buildResponsesTextConfig(req)
+	if err != nil {
+		return openAIResponsesRequest{}, err
+	}
+
+	var metadata map[string]string
+	if len(req.Metadata) > 0 {
+		metadata = make(map[string]string, len(req.Metadata))
+		for k, v := range req.Metadata {
+			metadata[k] = v
+		}
+	}
+
+	// doro owns full conversation history locally; explicitly disable server-side
+	// state persistence so encrypted_content round-trip works in stateless mode.
+	storeFalse := false
+
+	return openAIResponsesRequest{
+		Model:           model,
+		Instructions:    strings.Join(instructionParts, "\n\n"),
+		Input:           input,
+		Tools:           tools,
+		Stream:          true,
+		Store:           &storeFalse,
+		Include:         include,
+		MaxOutputTokens: maxOutputTokens,
+		Reasoning:       reasoning,
+		Text:            textCfg,
+		Temperature:     req.Temperature,
+		Metadata:        metadata,
+	}, nil
+}
+
+// buildResponsesTextConfig is the extension point for structured output text.format
+// encoding (to be wired in HRN-12 / #126).
+func (c *openAIResponsesClient) buildResponsesTextConfig(_ Request) (*openAIResponsesText, error) {
+	return nil, nil
+}
+
+type openAIResponsesUsage struct {
+	InputTokens        *int64 `json:"input_tokens"`
+	OutputTokens       *int64 `json:"output_tokens"`
+	TotalTokens        *int64 `json:"total_tokens"`
+	InputTokensDetails *struct {
+		CachedTokens *int64 `json:"cached_tokens"`
+	} `json:"input_tokens_details"`
+	OutputTokensDetails *struct {
+		ReasoningTokens *int64 `json:"reasoning_tokens"`
+	} `json:"output_tokens_details"`
+}
+
+func (u *openAIResponsesUsage) toUsage() Usage {
+	if u == nil {
+		return Usage{}
+	}
+	var cacheRead *int64
+	if u.InputTokensDetails != nil {
+		cacheRead = cloneInt64Ptr(u.InputTokensDetails.CachedTokens)
+	}
+	var reasoning *int64
+	if u.OutputTokensDetails != nil {
+		reasoning = cloneInt64Ptr(u.OutputTokensDetails.ReasoningTokens)
+	}
+	return Usage{
+		InputTokens:     cloneInt64Ptr(u.InputTokens),
+		OutputTokens:    cloneInt64Ptr(u.OutputTokens),
+		CacheReadTokens: cacheRead,
+		ReasoningTokens: reasoning,
+		TotalTokens:     cloneInt64Ptr(u.TotalTokens),
+	}
+}
+
+type openAIResponsesResponseObj struct {
+	ID                string            `json:"id"`
+	Model             string            `json:"model"`
+	Status            string            `json:"status"`
+	Output            []json.RawMessage `json:"output"`
+	Usage             *openAIResponsesUsage `json:"usage"`
+	IncompleteDetails *struct {
+		Reason string `json:"reason"`
+	} `json:"incomplete_details"`
+	Error *struct {
+		Type    string `json:"type"`
+		Code    any    `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+type openAIResponsesOutputItem struct {
+	ID               string `json:"id"`
+	Type             string `json:"type"`
+	Status           string `json:"status"`
+	Role             string `json:"role"`
+	CallID           string `json:"call_id"`
+	Name             string `json:"name"`
+	Arguments        string `json:"arguments"`
+	EncryptedContent string `json:"encrypted_content"`
+	Content          []struct {
+		Type    string `json:"type"`
+		Text    string `json:"text"`
+		Refusal string `json:"refusal"`
+	} `json:"content"`
+	Summary []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"summary"`
+}
+
+type responsesItemState struct {
+	outputIndex       int
+	seq               int
+	itemID            string
+	itemType          string
+	status            string
+	callID            string
+	name              string
+	textBuf           strings.Builder
+	thinkingBuf       strings.Builder
+	argsBuf           strings.Builder
+	sawArgsDelta      bool
+	doneArgs          string
+	sawArgsDone       bool
+	itemArgs          string
+	itemDone          bool
+	rawItem           json.RawMessage
+	hasEncrypted      bool
+	sawTextDelta      map[int]bool
+	sawRefusalDelta   map[int]bool
+	sawSummaryDelta   map[int]bool
+	sawReasoningDelta map[int]bool
+	toolCall          *ToolCall
+}
+
+func (c *openAIResponsesClient) consumeStream(ctx context.Context, body io.Reader, requestID string, emit func(Event) error, secret string) (Response, error) {
+	reader := newSSEReader(body)
+
+	var (
+		resp             Response
+		textBuf          strings.Builder
+		thinkingBuf      strings.Builder
+		byIndex          = make(map[int]*responsesItemState)
+		byItemID         = make(map[string]*responsesItemState)
+		byCallID         = make(map[string]*responsesItemState)
+		items            []*responsesItemState
+		terminalStatus   string
+		incompleteReason string
+	)
+
+	registerItem := func(st *responsesItemState) {
+		byIndex[st.outputIndex] = st
+		if st.itemID != "" {
+			byItemID[st.itemID] = st
+		}
+		if st.callID != "" {
+			byCallID[st.callID] = st
+		}
+	}
+
+	findItem := func(itemID string, outputIndex *int) *responsesItemState {
+		if itemID != "" {
+			if st, ok := byItemID[itemID]; ok {
+				return st
+			}
+		}
+		if outputIndex != nil {
+			if st, ok := byIndex[*outputIndex]; ok {
+				if itemID != "" && st.itemID == "" {
+					st.itemID = itemID
+					byItemID[itemID] = st
+				}
+				return st
+			}
+		}
+		return nil
+	}
+
+	getOrCreateItem := func(itemID, callID, itemType string, outputIndex *int) *responsesItemState {
+		if itemID != "" {
+			if st, ok := byItemID[itemID]; ok {
+				if callID != "" && st.callID == "" {
+					st.callID = callID
+					byCallID[callID] = st
+				}
+				if itemType != "" && st.itemType == "" {
+					st.itemType = itemType
+				}
+				return st
+			}
+		}
+		if callID != "" {
+			if st, ok := byCallID[callID]; ok {
+				if itemID != "" && st.itemID == "" {
+					st.itemID = itemID
+					byItemID[itemID] = st
+				}
+				if itemType != "" && st.itemType == "" {
+					st.itemType = itemType
+				}
+				return st
+			}
+		}
+		idx := len(items)
+		if outputIndex != nil {
+			idx = *outputIndex
+			if existing, ok := byIndex[idx]; ok {
+				if itemID != "" && existing.itemID != "" && existing.itemID != itemID {
+					// Distinct item_id reusing an index: allocate separate state.
+					st := &responsesItemState{
+						outputIndex: idx,
+						seq:         len(items),
+						itemID:      itemID,
+						callID:      callID,
+						itemType:    itemType,
+					}
+					items = append(items, st)
+					registerItem(st)
+					return st
+				}
+				if itemID != "" && existing.itemID == "" {
+					existing.itemID = itemID
+				}
+				if callID != "" && existing.callID == "" {
+					existing.callID = callID
+				}
+				if itemType != "" && existing.itemType == "" {
+					existing.itemType = itemType
+				}
+				registerItem(existing)
+				return existing
+			}
+		}
+		st := &responsesItemState{
+			outputIndex: idx,
+			seq:         len(items),
+			itemID:      itemID,
+			callID:      callID,
+			itemType:    itemType,
+		}
+		items = append(items, st)
+		registerItem(st)
+		return st
+	}
+
+	emitUsageIfPresent := func(u *openAIResponsesUsage) error {
+		if u == nil {
+			return nil
+		}
+		converted := u.toUsage()
+		if converted.IsEmpty() {
+			return nil
+		}
+		resp.Usage.Merge(converted)
+		evUsage := resp.Usage.Clone()
+		return emitEvent(emit, Event{
+			Type:  EventUsage,
+			Model: resp.Model,
+			Usage: &evUsage,
+		})
+	}
+
+	reconcileOutputItem := func(outputIndex *int, raw json.RawMessage, isDone bool, fromTerminal bool) error {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			return nil
+		}
+		var item openAIResponsesOutputItem
+		if err := json.Unmarshal(trimmed, &item); err != nil {
+			return &APIError{
+				Kind:     ErrKindStream,
+				Protocol: ProtocolOpenAIResponses,
+				Message:  "failed to decode OpenAI Responses output item",
+				Err:      err,
+			}
+		}
+		st := getOrCreateItem(item.ID, item.CallID, item.Type, outputIndex)
+		if item.Status != "" {
+			st.status = item.Status
+		} else if isDone && !fromTerminal && strings.EqualFold(strings.TrimSpace(st.status), "in_progress") {
+			st.status = "completed"
+		}
+		if item.Name != "" {
+			st.name = item.Name
+		}
+		if item.CallID != "" {
+			st.callID = item.CallID
+			byCallID[item.CallID] = st
+		}
+		if item.ID != "" {
+			st.itemID = item.ID
+			byItemID[item.ID] = st
+		}
+		if isDone {
+			if !fromTerminal || item.Status == "completed" {
+				st.itemDone = true
+			}
+		}
+
+		switch item.Type {
+		case "message":
+			if isDone && st.textBuf.Len() == 0 {
+				var backfill strings.Builder
+				for _, part := range item.Content {
+					switch part.Type {
+					case "output_text", "text":
+						backfill.WriteString(part.Text)
+					case "refusal":
+						backfill.WriteString(firstNonEmpty(part.Refusal, part.Text))
+					}
+				}
+				if backfill.Len() > 0 {
+					s := backfill.String()
+					st.textBuf.WriteString(s)
+					textBuf.WriteString(s)
+					if err := emitEvent(emit, Event{
+						Type: EventTextDelta,
+						Text: s,
+					}); err != nil {
+						return err
+					}
+				}
+			}
+
+		case "reasoning":
+			if isValidJSONObject(trimmed) {
+				hasEnc := strings.TrimSpace(item.EncryptedContent) != ""
+				// Keep the richest reasoning payload (never clobber encrypted_content
+				// with a terminal summary object that omits it).
+				if len(st.rawItem) == 0 || !fromTerminal || hasEnc || !st.hasEncrypted {
+					st.rawItem = cloneRawMessage(trimmed)
+					if hasEnc {
+						st.hasEncrypted = true
+					}
+				}
+			}
+			if isDone && st.thinkingBuf.Len() == 0 {
+				var backfill strings.Builder
+				for _, sp := range item.Summary {
+					if sp.Text != "" {
+						backfill.WriteString(sp.Text)
+					}
+				}
+				if backfill.Len() == 0 {
+					for _, cp := range item.Content {
+						if cp.Text != "" {
+							backfill.WriteString(cp.Text)
+						}
+					}
+				}
+				if backfill.Len() > 0 {
+					s := backfill.String()
+					st.thinkingBuf.WriteString(s)
+					thinkingBuf.WriteString(s)
+					if err := emitEvent(emit, Event{
+						Type:     EventThinkingDelta,
+						Thinking: s,
+					}); err != nil {
+						return err
+					}
+				}
+			}
+
+		case "function_call":
+			if item.Arguments != "" {
+				st.itemArgs = item.Arguments
+			}
+			if !isDone && !fromTerminal {
+				if err := emitEvent(emit, Event{
+					Type:          EventToolCallDelta,
+					ToolCallIndex: st.outputIndex,
+					ToolCallID:    firstNonEmpty(st.callID, st.itemID),
+					ToolCallName:  st.name,
+				}); err != nil {
+					return err
+				}
+			}
+
+		default:
+			if isValidJSONObject(trimmed) {
+				if len(st.rawItem) == 0 || !fromTerminal {
+					st.rawItem = cloneRawMessage(trimmed)
+				}
+			}
+		}
+		return nil
+	}
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return Response{}, classifyStreamReadError(ctx, ProtocolOpenAIResponses, err, secret)
+		}
+
+		frame, err := reader.Next()
+		if errors.Is(err, io.EOF) {
+			if terminalStatus == "" {
+				return Response{}, &APIError{
+					Kind:      ErrKindStream,
+					Protocol:  ProtocolOpenAIResponses,
+					RequestID: RedactSecrets(requestID, secret),
+					Message:   "unexpected EOF before terminal response event",
+					Transient: true,
+				}
+			}
+			break
+		}
+		if err != nil {
+			return Response{}, classifyStreamReadError(ctx, ProtocolOpenAIResponses, err, secret)
+		}
+
+		data := strings.TrimSpace(frame.Data)
+		if data == "" {
+			continue
+		}
+		if data == "[DONE]" {
+			if terminalStatus == "" {
+				return Response{}, &APIError{
+					Kind:      ErrKindStream,
+					Protocol:  ProtocolOpenAIResponses,
+					RequestID: RedactSecrets(requestID, secret),
+					Message:   "unexpected [DONE] before terminal response event",
+					Transient: true,
+				}
+			}
+			break
+		}
+
+		var envelope struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal([]byte(data), &envelope); err != nil {
+			return Response{}, &APIError{
+				Kind:      ErrKindStream,
+				Protocol:  ProtocolOpenAIResponses,
+				RequestID: RedactSecrets(requestID, secret),
+				Message:   fmt.Sprintf("invalid OpenAI Responses SSE JSON: %s", RedactSecrets(err.Error(), secret)),
+			}
+		}
+
+		evType := firstNonEmpty(envelope.Type, frame.Event)
+		switch evType {
+		case "error":
+			var errEv struct {
+				Type    string `json:"type"`
+				Code    any    `json:"code"`
+				Message string `json:"message"`
+				Error   *struct {
+					Type    string `json:"type"`
+					Code    any    `json:"code"`
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			_ = json.Unmarshal([]byte(data), &errEv)
+			var errType, errCode, errMsg string
+			if errEv.Error != nil {
+				errType = errEv.Error.Type
+				errCode = stringifyAny(errEv.Error.Code)
+				errMsg = errEv.Error.Message
+			}
+			if errCode == "" {
+				errCode = stringifyAny(errEv.Code)
+			}
+			if errMsg == "" {
+				errMsg = errEv.Message
+			}
+			code := firstNonEmpty(errCode, errType)
+			return Response{}, &APIError{
+				Kind:      classifyOpenAIResponsesEventError(errType, errCode),
+				Protocol:  ProtocolOpenAIResponses,
+				Code:      RedactSecrets(code, secret),
+				Message:   RedactSecrets(firstNonEmpty(errMsg, "stream error event"), secret),
+				RequestID: RedactSecrets(requestID, secret),
+			}
+
+		case "response.created", "response.in_progress", "response.queued":
+			var ev struct {
+				Response *openAIResponsesResponseObj `json:"response"`
+			}
+			if err := json.Unmarshal([]byte(data), &ev); err != nil {
+				return Response{}, &APIError{
+					Kind:      ErrKindStream,
+					Protocol:  ProtocolOpenAIResponses,
+					RequestID: RedactSecrets(requestID, secret),
+					Message:   fmt.Sprintf("failed to decode %s", evType),
+					Err:       err,
+				}
+			}
+			if ev.Response != nil && ev.Response.Model != "" {
+				resp.Model = ev.Response.Model
+			}
+
+		case "response.output_item.added":
+			var ev struct {
+				OutputIndex *int            `json:"output_index"`
+				Item        json.RawMessage `json:"item"`
+			}
+			if err := json.Unmarshal([]byte(data), &ev); err != nil {
+				return Response{}, &APIError{
+					Kind:      ErrKindStream,
+					Protocol:  ProtocolOpenAIResponses,
+					RequestID: RedactSecrets(requestID, secret),
+					Message:   "failed to decode response.output_item.added",
+					Err:       err,
+				}
+			}
+			if err := reconcileOutputItem(ev.OutputIndex, ev.Item, false, false); err != nil {
+				return Response{}, err
+			}
+
+		case "response.output_item.done":
+			var ev struct {
+				OutputIndex *int            `json:"output_index"`
+				Item        json.RawMessage `json:"item"`
+			}
+			if err := json.Unmarshal([]byte(data), &ev); err != nil {
+				return Response{}, &APIError{
+					Kind:      ErrKindStream,
+					Protocol:  ProtocolOpenAIResponses,
+					RequestID: RedactSecrets(requestID, secret),
+					Message:   "failed to decode response.output_item.done",
+					Err:       err,
+				}
+			}
+			if err := reconcileOutputItem(ev.OutputIndex, ev.Item, true, false); err != nil {
+				return Response{}, err
+			}
+
+		case "response.output_text.delta":
+			var ev struct {
+				ItemID       string `json:"item_id"`
+				OutputIndex  *int   `json:"output_index"`
+				ContentIndex int    `json:"content_index"`
+				Delta        string `json:"delta"`
+			}
+			if err := json.Unmarshal([]byte(data), &ev); err != nil {
+				return Response{}, &APIError{
+					Kind:      ErrKindStream,
+					Protocol:  ProtocolOpenAIResponses,
+					RequestID: RedactSecrets(requestID, secret),
+					Message:   "failed to decode response.output_text.delta",
+					Err:       err,
+				}
+			}
+			if ev.Delta != "" {
+				st := getOrCreateItem(ev.ItemID, "", "message", ev.OutputIndex)
+				if st.sawTextDelta == nil {
+					st.sawTextDelta = make(map[int]bool)
+				}
+				st.sawTextDelta[ev.ContentIndex] = true
+				st.textBuf.WriteString(ev.Delta)
+				textBuf.WriteString(ev.Delta)
+				if err := emitEvent(emit, Event{
+					Type: EventTextDelta,
+					Text: ev.Delta,
+				}); err != nil {
+					return Response{}, err
+				}
+			}
+
+		case "response.output_text.done":
+			var ev struct {
+				ItemID       string `json:"item_id"`
+				OutputIndex  *int   `json:"output_index"`
+				ContentIndex int    `json:"content_index"`
+				Text         string `json:"text"`
+			}
+			if err := json.Unmarshal([]byte(data), &ev); err != nil {
+				return Response{}, &APIError{
+					Kind:      ErrKindStream,
+					Protocol:  ProtocolOpenAIResponses,
+					RequestID: RedactSecrets(requestID, secret),
+					Message:   "failed to decode response.output_text.done",
+					Err:       err,
+				}
+			}
+			if ev.Text != "" {
+				st := getOrCreateItem(ev.ItemID, "", "message", ev.OutputIndex)
+				if st.sawTextDelta == nil {
+					st.sawTextDelta = make(map[int]bool)
+				}
+				if !st.sawTextDelta[ev.ContentIndex] {
+					st.sawTextDelta[ev.ContentIndex] = true
+					st.textBuf.WriteString(ev.Text)
+					textBuf.WriteString(ev.Text)
+					if err := emitEvent(emit, Event{
+						Type: EventTextDelta,
+						Text: ev.Text,
+					}); err != nil {
+						return Response{}, err
+					}
+				}
+			}
+
+		case "response.refusal.delta":
+			var ev struct {
+				ItemID       string `json:"item_id"`
+				OutputIndex  *int   `json:"output_index"`
+				ContentIndex int    `json:"content_index"`
+				Delta        string `json:"delta"`
+			}
+			if err := json.Unmarshal([]byte(data), &ev); err != nil {
+				return Response{}, &APIError{
+					Kind:      ErrKindStream,
+					Protocol:  ProtocolOpenAIResponses,
+					RequestID: RedactSecrets(requestID, secret),
+					Message:   "failed to decode response.refusal.delta",
+					Err:       err,
+				}
+			}
+			if ev.Delta != "" {
+				st := getOrCreateItem(ev.ItemID, "", "message", ev.OutputIndex)
+				if st.sawRefusalDelta == nil {
+					st.sawRefusalDelta = make(map[int]bool)
+				}
+				st.sawRefusalDelta[ev.ContentIndex] = true
+				st.textBuf.WriteString(ev.Delta)
+				textBuf.WriteString(ev.Delta)
+				if err := emitEvent(emit, Event{
+					Type: EventTextDelta,
+					Text: ev.Delta,
+				}); err != nil {
+					return Response{}, err
+				}
+			}
+
+		case "response.refusal.done":
+			var ev struct {
+				ItemID       string `json:"item_id"`
+				OutputIndex  *int   `json:"output_index"`
+				ContentIndex int    `json:"content_index"`
+				Refusal      string `json:"refusal"`
+			}
+			if err := json.Unmarshal([]byte(data), &ev); err != nil {
+				return Response{}, &APIError{
+					Kind:      ErrKindStream,
+					Protocol:  ProtocolOpenAIResponses,
+					RequestID: RedactSecrets(requestID, secret),
+					Message:   "failed to decode response.refusal.done",
+					Err:       err,
+				}
+			}
+			if ev.Refusal != "" {
+				st := getOrCreateItem(ev.ItemID, "", "message", ev.OutputIndex)
+				if st.sawRefusalDelta == nil {
+					st.sawRefusalDelta = make(map[int]bool)
+				}
+				if !st.sawRefusalDelta[ev.ContentIndex] {
+					st.sawRefusalDelta[ev.ContentIndex] = true
+					st.textBuf.WriteString(ev.Refusal)
+					textBuf.WriteString(ev.Refusal)
+					if err := emitEvent(emit, Event{
+						Type: EventTextDelta,
+						Text: ev.Refusal,
+					}); err != nil {
+						return Response{}, err
+					}
+				}
+			}
+
+		case "response.reasoning_summary_text.delta":
+			var ev struct {
+				ItemID       string `json:"item_id"`
+				OutputIndex  *int   `json:"output_index"`
+				SummaryIndex int    `json:"summary_index"`
+				Delta        string `json:"delta"`
+			}
+			if err := json.Unmarshal([]byte(data), &ev); err != nil {
+				return Response{}, &APIError{
+					Kind:      ErrKindStream,
+					Protocol:  ProtocolOpenAIResponses,
+					RequestID: RedactSecrets(requestID, secret),
+					Message:   "failed to decode response.reasoning_summary_text.delta",
+					Err:       err,
+				}
+			}
+			if ev.Delta != "" {
+				st := getOrCreateItem(ev.ItemID, "", "reasoning", ev.OutputIndex)
+				if st.sawSummaryDelta == nil {
+					st.sawSummaryDelta = make(map[int]bool)
+				}
+				st.sawSummaryDelta[ev.SummaryIndex] = true
+				st.thinkingBuf.WriteString(ev.Delta)
+				thinkingBuf.WriteString(ev.Delta)
+				if err := emitEvent(emit, Event{
+					Type:     EventThinkingDelta,
+					Thinking: ev.Delta,
+				}); err != nil {
+					return Response{}, err
+				}
+			}
+
+		case "response.reasoning_summary_text.done":
+			var ev struct {
+				ItemID       string `json:"item_id"`
+				OutputIndex  *int   `json:"output_index"`
+				SummaryIndex int    `json:"summary_index"`
+				Text         string `json:"text"`
+			}
+			if err := json.Unmarshal([]byte(data), &ev); err != nil {
+				return Response{}, &APIError{
+					Kind:      ErrKindStream,
+					Protocol:  ProtocolOpenAIResponses,
+					RequestID: RedactSecrets(requestID, secret),
+					Message:   "failed to decode response.reasoning_summary_text.done",
+					Err:       err,
+				}
+			}
+			if ev.Text != "" {
+				st := getOrCreateItem(ev.ItemID, "", "reasoning", ev.OutputIndex)
+				if st.sawSummaryDelta == nil {
+					st.sawSummaryDelta = make(map[int]bool)
+				}
+				if !st.sawSummaryDelta[ev.SummaryIndex] {
+					st.sawSummaryDelta[ev.SummaryIndex] = true
+					st.thinkingBuf.WriteString(ev.Text)
+					thinkingBuf.WriteString(ev.Text)
+					if err := emitEvent(emit, Event{
+						Type:     EventThinkingDelta,
+						Thinking: ev.Text,
+					}); err != nil {
+						return Response{}, err
+					}
+				}
+			}
+
+		case "response.reasoning_text.delta":
+			var ev struct {
+				ItemID       string `json:"item_id"`
+				OutputIndex  *int   `json:"output_index"`
+				ContentIndex int    `json:"content_index"`
+				Delta        string `json:"delta"`
+			}
+			if err := json.Unmarshal([]byte(data), &ev); err != nil {
+				return Response{}, &APIError{
+					Kind:      ErrKindStream,
+					Protocol:  ProtocolOpenAIResponses,
+					RequestID: RedactSecrets(requestID, secret),
+					Message:   "failed to decode response.reasoning_text.delta",
+					Err:       err,
+				}
+			}
+			if ev.Delta != "" {
+				st := getOrCreateItem(ev.ItemID, "", "reasoning", ev.OutputIndex)
+				if st.sawReasoningDelta == nil {
+					st.sawReasoningDelta = make(map[int]bool)
+				}
+				st.sawReasoningDelta[ev.ContentIndex] = true
+				st.thinkingBuf.WriteString(ev.Delta)
+				thinkingBuf.WriteString(ev.Delta)
+				if err := emitEvent(emit, Event{
+					Type:     EventThinkingDelta,
+					Thinking: ev.Delta,
+				}); err != nil {
+					return Response{}, err
+				}
+			}
+
+		case "response.reasoning_text.done":
+			var ev struct {
+				ItemID       string `json:"item_id"`
+				OutputIndex  *int   `json:"output_index"`
+				ContentIndex int    `json:"content_index"`
+				Text         string `json:"text"`
+			}
+			if err := json.Unmarshal([]byte(data), &ev); err != nil {
+				return Response{}, &APIError{
+					Kind:      ErrKindStream,
+					Protocol:  ProtocolOpenAIResponses,
+					RequestID: RedactSecrets(requestID, secret),
+					Message:   "failed to decode response.reasoning_text.done",
+					Err:       err,
+				}
+			}
+			if ev.Text != "" {
+				st := getOrCreateItem(ev.ItemID, "", "reasoning", ev.OutputIndex)
+				if st.sawReasoningDelta == nil {
+					st.sawReasoningDelta = make(map[int]bool)
+				}
+				if !st.sawReasoningDelta[ev.ContentIndex] {
+					st.sawReasoningDelta[ev.ContentIndex] = true
+					st.thinkingBuf.WriteString(ev.Text)
+					thinkingBuf.WriteString(ev.Text)
+					if err := emitEvent(emit, Event{
+						Type:     EventThinkingDelta,
+						Thinking: ev.Text,
+					}); err != nil {
+						return Response{}, err
+					}
+				}
+			}
+
+		case "response.function_call_arguments.delta":
+			var ev struct {
+				ItemID      string `json:"item_id"`
+				OutputIndex *int   `json:"output_index"`
+				Delta       string `json:"delta"`
+			}
+			if err := json.Unmarshal([]byte(data), &ev); err != nil {
+				return Response{}, &APIError{
+					Kind:      ErrKindStream,
+					Protocol:  ProtocolOpenAIResponses,
+					RequestID: RedactSecrets(requestID, secret),
+					Message:   "failed to decode response.function_call_arguments.delta",
+					Err:       err,
+				}
+			}
+			st := findItem(ev.ItemID, ev.OutputIndex)
+			if st == nil || st.itemType != "function_call" || st.itemDone {
+				return Response{}, &APIError{
+					Kind:      ErrKindStream,
+					Protocol:  ProtocolOpenAIResponses,
+					RequestID: RedactSecrets(requestID, secret),
+					Message:   fmt.Sprintf("received function_call_arguments.delta for unknown, closed, or non-function item (item_id=%q)", ev.ItemID),
+				}
+			}
+			st.sawArgsDelta = true
+			st.argsBuf.WriteString(ev.Delta)
+			// Observe fragment only; NEVER emit EventToolCallReady before atomic stream-end validation.
+			if err := emitEvent(emit, Event{
+				Type:           EventToolCallDelta,
+				ToolCallIndex:  st.outputIndex,
+				ToolCallID:     firstNonEmpty(st.callID, st.itemID),
+				ToolCallName:   st.name,
+				ArgumentsDelta: ev.Delta,
+			}); err != nil {
+				return Response{}, err
+			}
+
+		case "response.function_call_arguments.done":
+			var ev struct {
+				ItemID      string `json:"item_id"`
+				OutputIndex *int   `json:"output_index"`
+				Name        string `json:"name"`
+				Arguments   string `json:"arguments"`
+			}
+			if err := json.Unmarshal([]byte(data), &ev); err != nil {
+				return Response{}, &APIError{
+					Kind:      ErrKindStream,
+					Protocol:  ProtocolOpenAIResponses,
+					RequestID: RedactSecrets(requestID, secret),
+					Message:   "failed to decode response.function_call_arguments.done",
+					Err:       err,
+				}
+			}
+			st := findItem(ev.ItemID, ev.OutputIndex)
+			if st == nil || st.itemType != "function_call" {
+				return Response{}, &APIError{
+					Kind:      ErrKindStream,
+					Protocol:  ProtocolOpenAIResponses,
+					RequestID: RedactSecrets(requestID, secret),
+					Message:   fmt.Sprintf("received function_call_arguments.done for unknown or non-function item (item_id=%q)", ev.ItemID),
+				}
+			}
+			if ev.Name != "" && st.name == "" {
+				st.name = ev.Name
+			}
+			st.doneArgs = ev.Arguments
+			st.sawArgsDone = true
+
+		case "response.completed", "response.incomplete":
+			var ev struct {
+				Response *openAIResponsesResponseObj `json:"response"`
+			}
+			if err := json.Unmarshal([]byte(data), &ev); err != nil {
+				return Response{}, &APIError{
+					Kind:      ErrKindStream,
+					Protocol:  ProtocolOpenAIResponses,
+					RequestID: RedactSecrets(requestID, secret),
+					Message:   fmt.Sprintf("failed to decode %s", evType),
+					Err:       err,
+				}
+			}
+			if evType == "response.completed" {
+				terminalStatus = "completed"
+			} else {
+				terminalStatus = "incomplete"
+			}
+			if ev.Response != nil {
+				if ev.Response.Model != "" {
+					resp.Model = ev.Response.Model
+				}
+				if ev.Response.Status != "" {
+					switch strings.ToLower(strings.TrimSpace(ev.Response.Status)) {
+					case "incomplete":
+						terminalStatus = "incomplete"
+					case "failed":
+						if err := emitUsageIfPresent(ev.Response.Usage); err != nil {
+							return Response{}, err
+						}
+						return Response{}, responsesFailedError(ev.Response, requestID, secret)
+					case "cancelled", "canceled":
+						if err := emitUsageIfPresent(ev.Response.Usage); err != nil {
+							return Response{}, err
+						}
+						return Response{}, &APIError{
+							Kind:      ErrKindCanceled,
+							Protocol:  ProtocolOpenAIResponses,
+							RequestID: RedactSecrets(requestID, secret),
+							Message:   "response canceled",
+							Err:       ctx.Err(),
+						}
+					}
+				}
+				if ev.Response.IncompleteDetails != nil {
+					incompleteReason = strings.ToLower(strings.TrimSpace(ev.Response.IncompleteDetails.Reason))
+				}
+				for i, rawItem := range ev.Response.Output {
+					idx := i
+					if err := reconcileOutputItem(&idx, rawItem, true, true); err != nil {
+						return Response{}, err
+					}
+				}
+				if err := emitUsageIfPresent(ev.Response.Usage); err != nil {
+					return Response{}, err
+				}
+			}
+			// Terminal event reached; finish stream cleanly without requiring trailing [DONE].
+			goto finalize
+
+		case "response.failed":
+			var ev struct {
+				Response *openAIResponsesResponseObj `json:"response"`
+			}
+			if err := json.Unmarshal([]byte(data), &ev); err != nil {
+				return Response{}, &APIError{
+					Kind:      ErrKindStream,
+					Protocol:  ProtocolOpenAIResponses,
+					RequestID: RedactSecrets(requestID, secret),
+					Message:   "failed to decode response.failed",
+					Err:       err,
+				}
+			}
+			if ev.Response != nil {
+				if ev.Response.Model != "" {
+					resp.Model = ev.Response.Model
+				}
+				if err := emitUsageIfPresent(ev.Response.Usage); err != nil {
+					return Response{}, err
+				}
+			}
+			return Response{}, responsesFailedError(ev.Response, requestID, secret)
+
+		case "response.cancelled", "response.canceled":
+			var ev struct {
+				Response *openAIResponsesResponseObj `json:"response"`
+			}
+			_ = json.Unmarshal([]byte(data), &ev)
+			if ev.Response != nil {
+				if ev.Response.Model != "" {
+					resp.Model = ev.Response.Model
+				}
+				if err := emitUsageIfPresent(ev.Response.Usage); err != nil {
+					return Response{}, err
+				}
+			}
+			return Response{}, &APIError{
+				Kind:      ErrKindCanceled,
+				Protocol:  ProtocolOpenAIResponses,
+				RequestID: RedactSecrets(requestID, secret),
+				Message:   "response canceled",
+				Err:       ctx.Err(),
+			}
+
+		default:
+			// Ignore informational lifecycle/annotation events such as
+			// response.content_part.added/done, response.reasoning_summary_part.added/done,
+			// response.output_text.annotation.added, etc.
+		}
+	}
+
+finalize:
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].outputIndex != items[j].outputIndex {
+			return items[i].outputIndex < items[j].outputIndex
+		}
+		return items[i].seq < items[j].seq
+	})
+
+	// Validate all function_call items atomically BEFORE emitting any EventToolCallReady.
+	type validatedCall struct {
+		item *responsesItemState
+		call ToolCall
+	}
+	var validated []validatedCall
+
+	for _, st := range items {
+		if st.itemType != "function_call" {
+			continue
+		}
+		statusLower := strings.ToLower(strings.TrimSpace(st.status))
+		if statusLower == "incomplete" ||
+			(statusLower == "in_progress" && !st.itemDone && !st.sawArgsDone) ||
+			(terminalStatus == "incomplete" && !st.itemDone && !st.sawArgsDone) {
+			return Response{}, &APIError{
+				Kind:      ErrKindInvalidToolArgs,
+				Protocol:  ProtocolOpenAIResponses,
+				RequestID: RedactSecrets(requestID, secret),
+				Message:   fmt.Sprintf("incomplete function_call %q (output_index=%d, call_id=%q)", st.name, st.outputIndex, st.callID),
+			}
+		}
+		if strings.TrimSpace(st.name) == "" {
+			return Response{}, &APIError{
+				Kind:      ErrKindInvalidToolArgs,
+				Protocol:  ProtocolOpenAIResponses,
+				RequestID: RedactSecrets(requestID, secret),
+				Message:   fmt.Sprintf("function_call at output_index %d (call_id=%q) missing function name", st.outputIndex, st.callID),
+			}
+		}
+		callID := firstNonEmpty(st.callID, st.itemID)
+		if callID == "" {
+			return Response{}, &APIError{
+				Kind:      ErrKindInvalidToolArgs,
+				Protocol:  ProtocolOpenAIResponses,
+				RequestID: RedactSecrets(requestID, secret),
+				Message:   fmt.Sprintf("function_call %q (output_index=%d) missing call_id", st.name, st.outputIndex),
+			}
+		}
+
+		var rawArgs string
+		switch {
+		case st.sawArgsDelta:
+			rawArgs = st.argsBuf.String()
+		case st.sawArgsDone:
+			rawArgs = st.doneArgs
+		default:
+			rawArgs = st.itemArgs
+		}
+		validArgs, err := validateToolArguments(rawArgs)
+		if err != nil {
+			return Response{}, &APIError{
+				Kind:      ErrKindInvalidToolArgs,
+				Protocol:  ProtocolOpenAIResponses,
+				RequestID: RedactSecrets(requestID, secret),
+				Message:   fmt.Sprintf("function_call %q (output_index=%d, call_id=%q): %v", st.name, st.outputIndex, callID, err),
+			}
+		}
+
+		tc := ToolCall{
+			ID:        callID,
+			Name:      st.name,
+			Arguments: validArgs,
+		}
+		validated = append(validated, validatedCall{item: st, call: tc})
+	}
+
+	for _, vc := range validated {
+		tcStored := vc.call.Clone()
+		vc.item.toolCall = &tcStored
+		resp.ToolCalls = append(resp.ToolCalls, vc.call)
+		tcCopy := vc.call.Clone()
+		if err := emitEvent(emit, Event{
+			Type:          EventToolCallReady,
+			ToolCallIndex: vc.item.outputIndex,
+			ToolCallID:    tcCopy.ID,
+			ToolCallName:  tcCopy.Name,
+			ToolCall:      &tcCopy,
+		}); err != nil {
+			return Response{}, err
+		}
+	}
+
+	resp.Content = textBuf.String()
+	resp.Thinking = thinkingBuf.String()
+	resp.Blocks = assembleOpenAIResponsesBlocks(items, resp.Content, resp.Thinking)
+
+	switch terminalStatus {
+	case "incomplete":
+		if incompleteReason == "max_output_tokens" {
+			resp.StopReason = StopReasonMaxTokens
+		} else {
+			resp.StopReason = StopReasonOther
+		}
+	default:
+		if len(resp.ToolCalls) > 0 {
+			resp.StopReason = StopReasonToolUse
+		} else {
+			resp.StopReason = StopReasonEndTurn
+		}
+	}
+
+	var doneUsage *Usage
+	if !resp.Usage.IsEmpty() {
+		u := resp.Usage.Clone()
+		doneUsage = &u
+	}
+	if err := emitEvent(emit, Event{
+		Type:       EventDone,
+		Model:      resp.Model,
+		StopReason: resp.StopReason,
+		Usage:      doneUsage,
+	}); err != nil {
+		return Response{}, err
+	}
+
+	return resp, nil
+}
+
+func assembleOpenAIResponsesBlocks(items []*responsesItemState, fallbackText, fallbackThinking string) []ContentBlock {
+	if len(items) == 0 {
+		var out []ContentBlock
+		if fallbackThinking != "" {
+			out = append(out, ThinkingContentBlock(fallbackThinking, "", ProtocolOpenAIResponses))
+		}
+		if fallbackText != "" {
+			out = append(out, TextBlock(fallbackText))
+		}
+		return out
+	}
+
+	out := make([]ContentBlock, 0, len(items))
+	for _, st := range items {
+		switch st.itemType {
+		case "reasoning":
+			if st.thinkingBuf.Len() > 0 {
+				out = append(out, ThinkingContentBlock(st.thinkingBuf.String(), "", ProtocolOpenAIResponses))
+			}
+			if raw := buildReasoningProviderPayload(st); len(raw) > 0 {
+				out = append(out, ProviderBlock(ProtocolOpenAIResponses, openAIResponsesProviderKindReasoning, raw))
+			}
+		case "message":
+			if st.textBuf.Len() > 0 {
+				out = append(out, TextBlock(st.textBuf.String()))
+			}
+		case "function_call":
+			if st.toolCall != nil {
+				out = append(out, ToolCallBlock(*st.toolCall))
+				if st.itemID != "" {
+					if metaBytes, err := json.Marshal(openAIResponsesFunctionCallMeta{
+						ItemID: st.itemID,
+						CallID: st.toolCall.ID,
+					}); err == nil {
+						out = append(out, ProviderBlock(ProtocolOpenAIResponses, openAIResponsesProviderKindFunctionCallMeta, metaBytes))
+					}
+				}
+			}
+		default:
+			if len(bytes.TrimSpace(st.rawItem)) > 0 && isValidJSONObject(st.rawItem) {
+				out = append(out, ProviderBlock(ProtocolOpenAIResponses, st.itemType, st.rawItem))
+			}
+		}
+	}
+	return out
+}
+
+func buildReasoningProviderPayload(st *responsesItemState) json.RawMessage {
+	if len(bytes.TrimSpace(st.rawItem)) > 0 && isValidJSONObject(st.rawItem) {
+		return cloneRawMessage(bytes.TrimSpace(st.rawItem))
+	}
+	// If only deltas arrived without an output_item.added/done raw object, preserve
+	// the item only when it has a server item ID or summary text.
+	if st.itemID == "" && st.thinkingBuf.Len() == 0 {
+		return nil
+	}
+	item := map[string]any{
+		"type": "reasoning",
+	}
+	if st.itemID != "" {
+		item["id"] = st.itemID
+	}
+	if st.thinkingBuf.Len() > 0 {
+		item["summary"] = []map[string]string{
+			{"type": "summary_text", "text": st.thinkingBuf.String()},
+		}
+	} else {
+		item["summary"] = []any{}
+	}
+	b, err := json.Marshal(item)
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
+func extractResponsesFunctionCallMeta(blocks []ContentBlock) map[string]string {
+	var out map[string]string
+	for _, b := range blocks {
+		if b.Type != BlockProvider || b.Provider == nil {
+			continue
+		}
+		if NormalizeProtocol(b.Provider.Protocol) != ProtocolOpenAIResponses {
+			continue
+		}
+		if strings.TrimSpace(b.Provider.Kind) != openAIResponsesProviderKindFunctionCallMeta {
+			continue
+		}
+		var meta openAIResponsesFunctionCallMeta
+		if err := json.Unmarshal(b.Provider.Data, &meta); err != nil {
+			continue
+		}
+		if strings.TrimSpace(meta.CallID) != "" && strings.TrimSpace(meta.ItemID) != "" {
+			if out == nil {
+				out = make(map[string]string)
+			}
+			out[meta.CallID] = meta.ItemID
+		}
+	}
+	return out
+}
+
+func validOpenAIResponsesProviderItem(p *ProviderPayload) (json.RawMessage, bool) {
+	if p == nil || NormalizeProtocol(p.Protocol) != ProtocolOpenAIResponses {
+		return nil, false
+	}
+	kind := strings.TrimSpace(p.Kind)
+	if kind == "" || kind == openAIResponsesProviderKindFunctionCallMeta {
+		return nil, false
+	}
+	raw := bytes.TrimSpace(p.Data)
+	if !isValidJSONObject(raw) {
+		return nil, false
+	}
+	var hdr struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(raw, &hdr); err != nil || strings.TrimSpace(hdr.Type) != kind {
+		return nil, false
+	}
+	return cloneRawMessage(raw), true
+}
+
+func responsesFailedError(r *openAIResponsesResponseObj, requestID, secret string) error {
+	var errType, errCode, errMsg string
+	if r != nil && r.Error != nil {
+		errType = r.Error.Type
+		errCode = stringifyAny(r.Error.Code)
+		errMsg = r.Error.Message
+	}
+	code := firstNonEmpty(errCode, errType)
+	return &APIError{
+		Kind:      classifyOpenAIResponsesEventError(errType, errCode),
+		Protocol:  ProtocolOpenAIResponses,
+		Code:      RedactSecrets(code, secret),
+		Message:   RedactSecrets(firstNonEmpty(errMsg, "response failed"), secret),
+		RequestID: RedactSecrets(requestID, secret),
+	}
+}
+
+func classifyOpenAIResponsesEventError(codes ...string) ErrorKind {
+	for _, raw := range codes {
+		c := strings.ToLower(strings.TrimSpace(raw))
+		if c == "" {
+			continue
+		}
+		if k, ok := classifyNumericStatusCode(c); ok {
+			return k
+		}
+		switch c {
+		case "authentication_error", "invalid_api_key", "permission_error", "unauthorized", "forbidden":
+			return ErrKindAuth
+		case "rate_limit_exceeded", "rate_limit_error", "insufficient_quota", "too_many_requests":
+			return ErrKindRateLimit
+		case "invalid_request_error", "bad_request", "context_length_exceeded", "model_not_found", "invalid_model", "invalid_prompt", "unsupported_parameter", "invalid_value":
+			return ErrKindBadRequest
+		case "server_error", "overloaded", "overloaded_error", "service_unavailable", "internal_error", "engine_overloaded", "model_error":
+			return ErrKindServer
+		}
+	}
+	return ErrKindStream
+}

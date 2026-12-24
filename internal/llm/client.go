@@ -46,7 +46,8 @@ func WithCapabilitiesResolver(fn func(model string) Capabilities) ClientOption {
 
 // NewClient constructs a streaming Client for the configured model provider.
 // It validates cfg up front (taking any WithCapabilitiesResolver into account)
-// and resolves ProtocolAuto to either ProtocolAnthropic or ProtocolOpenAI.
+// and resolves ProtocolAuto to ProtocolAnthropic, ProtocolOpenAI, or
+// ProtocolOpenAIResponses.
 func NewClient(cfg Config, opts ...ClientOption) (Client, error) {
 	var co clientOptions
 	for _, opt := range opts {
@@ -91,6 +92,12 @@ func NewClient(cfg Config, opts ...ClientOption) (Client, error) {
 		}, nil
 	case ProtocolOpenAI:
 		return &openAIClient{
+			cfg:          cfg,
+			httpClient:   hc,
+			capsResolver: co.capsResolver,
+		}, nil
+	case ProtocolOpenAIResponses:
+		return &openAIResponsesClient{
 			cfg:          cfg,
 			httpClient:   hc,
 			capsResolver: co.capsResolver,
@@ -235,6 +242,8 @@ func classifyHTTPError(proto Protocol, resp *http.Response, secret string) error
 			kind = classifyAnthropicEventError(errType, errCode)
 		case ProtocolOpenAI:
 			kind = classifyOpenAIEventError(errType, errCode)
+		case ProtocolOpenAIResponses:
+			kind = classifyOpenAIResponsesEventError(errType, errCode)
 		default:
 			kind = ErrKindStream
 		}

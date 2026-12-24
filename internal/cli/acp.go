@@ -42,7 +42,7 @@ func (a *App) runACP(args []string) int {
 	fs.StringVar(&common.ConfigPath, "config", "", "path to JSON model configuration file")
 	fs.StringVar(&modelFlag, "model", "", "override model name")
 	fs.StringVar(&baseURLFlag, "base-url", "", "override model API base URL")
-	fs.StringVar(&protocolFlag, "protocol", "", "override model API protocol (anthropic | openai | auto)")
+	fs.StringVar(&protocolFlag, "protocol", "", "override model API protocol (anthropic | openai | openai-responses | auto)")
 	fs.IntVar(&maxTokens, "max-tokens", 0, "optional per-step max output tokens")
 	fs.IntVar(&maxSteps, "max-steps", DefaultAgentMaxSteps, "maximum model/tool steps per turn (0 = unlimited)")
 	fs.IntVar(&maxToolCalls, "max-tool-calls", 0, "optional maximum tool calls per turn (0 = unlimited)")

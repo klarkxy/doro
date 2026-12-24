@@ -559,7 +559,7 @@ func IsConcreteProtocol(p Protocol) bool {
 // built-in doro LLM adapters.
 func IsKnownWireProtocol(p Protocol) bool {
 	switch NormalizeProtocol(p) {
-	case ProtocolAnthropic, ProtocolOpenAI:
+	case ProtocolAnthropic, ProtocolOpenAI, ProtocolOpenAIResponses:
 		return true
 	default:
 		return false

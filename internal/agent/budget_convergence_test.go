@@ -644,6 +644,79 @@ func TestEarlierContextDeadlineTightensTimeLimitReminder(t *testing.T) {
 	if res2.StopReason != StopCanceled {
 		t.Fatalf("StopReason = %q, want %q when final wrap-up was driven by outer ctx deadline", res2.StopReason, StopCanceled)
 	}
+
+	// If outer ctx.Deadline() has already elapsed according to Loop's clock
+	// (ctxRem <= 0), RunTurn must return StopCanceled immediately without calling Client.Stream.
+	ctx3, cancel3 := context.WithDeadline(context.Background(), time.Now().Add(10*time.Second))
+	defer cancel3()
+	streamCalled := false
+	loop3, err := NewLoop(Config{
+		Client: llm.ClientFunc(func(sctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			streamCalled = true
+			return llm.Response{Model: "m1", Content: "unexpected"}, nil
+		}),
+		Budget: Budget{MaxDuration: 100 * time.Second},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	futureNow := time.Now().Add(20 * time.Second)
+	loop3.now = func() time.Time { return futureNow }
+	res3, err := loop3.RunTurn(ctx3, TurnInput{UserMessage: "expired ctx clock"}, nil)
+	if err != nil {
+		t.Fatalf("RunTurn failed: %v", err)
+	}
+	if res3.StopReason != StopCanceled || streamCalled {
+		t.Fatalf("got StopReason=%q streamCalled=%v, want canceled/false", res3.StopReason, streamCalled)
+	}
+
+	// If turnCtx is canceled before attempt 0 invokes Client.Stream (e.g. during
+	// EventLimitReminder emit on step 2 after step 1 completed with usage),
+	// UsageCoverage must NOT inflate TotalSteps for the unstarted step 2.
+	ctx4, cancel4 := context.WithCancel(context.Background())
+	defer cancel4()
+	step4 := 0
+	loop4, err := NewLoop(Config{
+		Client: llm.ClientFunc(func(sctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			step4++
+			if step4 == 1 {
+				return llm.Response{
+					Model: "m1",
+					ToolCalls: []llm.ToolCall{{
+						ID:        "c1",
+						Name:      DefaultToolName,
+						Arguments: json.RawMessage(`{"code":"1"}`),
+					}},
+					Usage: llm.Usage{InputTokens: llm.Int64Ptr(850), OutputTokens: llm.Int64Ptr(10)},
+				}, nil
+			}
+			t.Errorf("step 2 Client.Stream should not be invoked after cancel in EventLimitReminder")
+			return llm.Response{Model: "m1", Content: "unexpected"}, nil
+		}),
+		Runner: RunnerFunc(func(ctx context.Context, req ExecRequest) (ExecResult, error) {
+			return ExecResult{Status: StatusCompleted, HasResult: true, Value: 1}, nil
+		}),
+		Budget: Budget{MaxTotalTokens: 1000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res4, err := loop4.RunTurn(ctx4, TurnInput{UserMessage: "cancel before attempt 0"}, func(ev Event) error {
+		if ev.Type == EventLimitReminder {
+			cancel4()
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("RunTurn failed: %v", err)
+	}
+	if res4.StopReason != StopCanceled {
+		t.Fatalf("StopReason = %q, want %q", res4.StopReason, StopCanceled)
+	}
+	if res4.UsageCoverage == nil || res4.UsageCoverage.Status != UsageCoverageComplete ||
+		res4.UsageCoverage.ReportedSteps != 1 || res4.UsageCoverage.TotalSteps != 1 {
+		t.Fatalf("unstarted attempt 0 inflated UsageCoverage: %+v, want complete 1/1", res4.UsageCoverage)
+	}
 }
 
 func TestTokenClampDoesNotDriftThinkingPrunerAvailableWindow(t *testing.T) {

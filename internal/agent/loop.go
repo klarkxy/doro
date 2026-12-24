@@ -445,7 +445,11 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 			// reminder's remaining duration so time_limit convergence reflects
 			// actual available wall time before hard cancellation.
 			if ctxDeadline, ok := ctx.Deadline(); ok {
-				if ctxRem := ctxDeadline.Sub(l.nowTime()); ctxRem < remainingDuration {
+				ctxRem := ctxDeadline.Sub(l.nowTime())
+				if ctxRem <= 0 {
+					return finish(StopCanceled, lastText, runnerClosed(), "", "turn canceled", context.DeadlineExceeded)
+				}
+				if ctxRem < remainingDuration {
 					remainingDuration = ctxRem
 					timeLimitFromCtx = true
 				}
@@ -627,7 +631,9 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 		maxRetries := l.cfg.StreamRetry.effectiveMaxRetries()
 		for attempt := 0; ; attempt++ {
 			if err := turnCtx.Err(); err != nil {
-				usageAcc.RecordInterruptedStep(llm.Usage{})
+				if attempt > 0 {
+					usageAcc.RecordInterruptedStep(llm.Usage{})
+				}
 				if ctx.Err() != nil {
 					return finish(StopCanceled, partialText.String(), runnerClosed(), "", "turn canceled before model stream attempt", ctx.Err())
 				}

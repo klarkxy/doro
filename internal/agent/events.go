@@ -27,8 +27,10 @@ const (
 	EventPermissionRequest EventType = "permission_request"
 	// EventPermissionReply records the host approval/denial decision (ACP: request_permission response).
 	EventPermissionReply EventType = "permission_reply"
-	// EventLimitReminder reports a near-MaxSteps convergence soft reminder or final-step wrap-up (doro extension).
+	// EventLimitReminder reports a near-MaxSteps convergence soft reminder, context_limit reminder, or final-step wrap-up (doro extension).
 	EventLimitReminder EventType = "limit_reminder"
+	// EventContextPruned reports a batch pruning pass of removable historical thinking blocks (doro extension).
+	EventContextPruned EventType = "context_pruned"
 	// EventLoopGuard reports a deterministic repetitive-loop warning without terminating the turn (doro extension).
 	EventLoopGuard EventType = "loop_guard"
 	// EventStreamRetry reports a bounded backoff retry after a transient model stream error (doro extension).
@@ -66,6 +68,7 @@ type Event struct {
 	PermissionRequest *PermissionRequestEvent `json:"permission_request,omitempty"`
 	PermissionReply   *PermissionReplyEvent   `json:"permission_reply,omitempty"`
 	LimitReminder     *LimitReminderEvent     `json:"limit_reminder,omitempty"`
+	ContextPruned     *ContextPrunedEvent     `json:"context_pruned,omitempty"`
 	LoopGuard         *LoopGuardEvent         `json:"loop_guard,omitempty"`
 	StreamRetry       *StreamRetryEvent       `json:"stream_retry,omitempty"`
 	Usage             *UsageEvent             `json:"usage,omitempty"`
@@ -135,14 +138,36 @@ type PermissionReplyEvent struct {
 	Scope     string             `json:"scope"`
 }
 
-// LimitReminderEvent records a near-MaxSteps convergence prompt or final-step wrap-up.
+const (
+	// LimitReminderReasonMaxSteps identifies near-MaxSteps convergence reminders.
+	LimitReminderReasonMaxSteps = "max_steps"
+	// LimitReminderReasonContextLimit identifies high context-window occupancy reminders (>= 90% after pruning).
+	LimitReminderReasonContextLimit = "context_limit"
+)
+
+// LimitReminderEvent records a convergence reminder (near-MaxSteps or context_limit) or final-step wrap-up.
 type LimitReminderEvent struct {
+	Reason         string `json:"reason,omitempty"`
 	Step           int    `json:"step"`
-	MaxSteps       int    `json:"max_steps"`
-	RemainingSteps int    `json:"remaining_steps"`
+	MaxSteps       int    `json:"max_steps,omitempty"`
+	RemainingSteps int    `json:"remaining_steps,omitempty"`
 	FinalStep      bool   `json:"final_step,omitempty"`
 	ToolsDisabled  bool   `json:"tools_disabled,omitempty"`
 	Message        string `json:"message"`
+}
+
+// ContextPrunedEvent records a Thinking Pruner batch cleanup of removable
+// historical reasoning blocks. Estimated token fields are omitted when
+// occupancy cannot be reliably estimated.
+type ContextPrunedEvent struct {
+	Step                  int                 `json:"step"`
+	RemovedBlocks         int                 `json:"removed_blocks"`
+	EstimatedTokensBefore *int64              `json:"estimated_tokens_before,omitempty"`
+	EstimatedTokensAfter  *int64              `json:"estimated_tokens_after,omitempty"`
+	ContextWindow         int                 `json:"context_window,omitempty"`
+	AvailableWindow       int                 `json:"available_window,omitempty"`
+	Source                OccupancySource     `json:"source"`
+	Confidence            OccupancyConfidence `json:"confidence,omitempty"`
 }
 
 // LoopGuardReason identifies which deterministic loop condition fired.

@@ -54,6 +54,7 @@ func buildLimitReminder(stepNum, maxSteps int) (LimitReminderEvent, bool) {
 	}
 	if remaining == 1 {
 		return LimitReminderEvent{
+			Reason:         LimitReminderReasonMaxSteps,
 			Step:           stepNum,
 			MaxSteps:       maxSteps,
 			RemainingSteps: 1,
@@ -66,6 +67,7 @@ func buildLimitReminder(stepNum, maxSteps int) (LimitReminderEvent, bool) {
 		}, true
 	}
 	return LimitReminderEvent{
+		Reason:         LimitReminderReasonMaxSteps,
 		Step:           stepNum,
 		MaxSteps:       maxSteps,
 		RemainingSteps: remaining,

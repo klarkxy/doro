@@ -581,3 +581,54 @@ func TestLoopGuardEventRenderingInTUIAndPlainConsumer(t *testing.T) {
 		t.Fatalf("PlainConsumer did not render loop_guard message to stderr: %q", plainErr.String())
 	}
 }
+
+func TestContextPrunedAndContextLimitEventRendering(t *testing.T) {
+	before, after := int64(820), int64(540)
+	prunedEv := FromAgentEvent("doro", 1, agent.Event{
+		Type: agent.EventContextPruned,
+		Step: 2,
+		ContextPruned: &agent.ContextPrunedEvent{
+			Step:                  2,
+			RemovedBlocks:         3,
+			EstimatedTokensBefore: &before,
+			EstimatedTokensAfter:  &after,
+			Source:                agent.OccupancySourceProviderDelta,
+		},
+	})
+	limitEv := FromAgentEvent("doro", 1, agent.Event{
+		Type: agent.EventLimitReminder,
+		Step: 2,
+		LimitReminder: &agent.LimitReminderEvent{
+			Reason:  agent.LimitReminderReasonContextLimit,
+			Step:    2,
+			Message: "[System context limit notice] high occupancy",
+		},
+	})
+	if prunedEv.Type != EventContextPruned || prunedEv.ContextPruned == nil {
+		t.Fatalf("FromAgentEvent failed for EventContextPruned: %+v", prunedEv)
+	}
+
+	var tuiOut bytes.Buffer
+	tc := NewTUIConsumer(NewRenderer(&tuiOut, RenderConfig{Color: false}))
+	if err := tc.Consume(prunedEv); err != nil {
+		t.Fatalf("TUIConsumer.Consume(pruned): %v", err)
+	}
+	if err := tc.Consume(limitEv); err != nil {
+		t.Fatalf("TUIConsumer.Consume(limit): %v", err)
+	}
+	if !strings.Contains(tuiOut.String(), "pruned 3 historical thinking block(s)") || !strings.Contains(tuiOut.String(), "high occupancy") {
+		t.Fatalf("TUIConsumer output missing context_pruned / context_limit: %q", tuiOut.String())
+	}
+
+	var plainOut, plainErr bytes.Buffer
+	pc := NewPlainConsumer(&plainOut, &plainErr, RenderConfig{Color: false})
+	if err := pc.Consume(prunedEv); err != nil {
+		t.Fatalf("PlainConsumer.Consume(pruned): %v", err)
+	}
+	if err := pc.Consume(limitEv); err != nil {
+		t.Fatalf("PlainConsumer.Consume(limit): %v", err)
+	}
+	if !strings.Contains(plainErr.String(), "pruned 3 historical thinking block(s)") || !strings.Contains(plainErr.String(), "high occupancy") {
+		t.Fatalf("PlainConsumer stderr missing context_pruned / context_limit: %q", plainErr.String())
+	}
+}

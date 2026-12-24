@@ -46,6 +46,10 @@ type Config struct {
 	MaxSteps     int
 	MaxToolCalls int
 	ToolTimeout  time.Duration
+	Capabilities llm.Capabilities
+	Compat       llm.CompatConfig
+	// Compactor optionally overrides the default ThinkingPruner on each session loop.
+	Compactor agent.Compactor
 
 	// Confirm enables per-tool-call ACP `session/request_permission` prompts.
 	// Default is false (v0.1 YOLO policy).
@@ -420,14 +424,22 @@ func (s *Server) NewSession(ctx context.Context, params acpsdk.NewSessionRequest
 		}
 	}
 
+	compactor := s.cfg.Compactor
+	if compactor == nil {
+		compactor = agent.NewThinkingPruner(agent.ThinkingPrunerConfig{})
+	}
+
 	loop, err := agent.NewLoop(agent.Config{
 		Client:            s.cfg.LLMClient,
 		Runner:            runner,
 		Model:             s.cfg.Model,
 		System:            s.cfg.System,
 		MaxTokens:         s.cfg.MaxTokens,
+		Capabilities:      s.cfg.Capabilities,
+		Compat:            s.cfg.Compat,
 		ToolTimeout:       s.cfg.ToolTimeout,
 		Budget:            agent.Budget{MaxSteps: s.cfg.MaxSteps, MaxToolCalls: s.cfg.MaxToolCalls},
+		Compactor:         compactor,
 		PermissionDecider: decider,
 	})
 	if err != nil {

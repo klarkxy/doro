@@ -50,6 +50,7 @@ type DoroConfig struct {
 	Capabilities      llm.Capabilities
 	MaxSteps          int
 	MaxToolCalls      int
+	Compactor         agent.Compactor
 	PermissionDecider agent.PermissionDecider
 
 	// ResolveModel optionally re-resolves effective model capabilities, context
@@ -91,6 +92,7 @@ type DoroParticipant struct {
 	compat        llm.CompatConfig
 	maxSteps      int
 	maxToolCalls  int
+	compactor     agent.Compactor
 	decider       agent.PermissionDecider
 
 	history        []llm.Message
@@ -194,6 +196,7 @@ func newDoroParticipant(win *Window, cfg DoroConfig) (*DoroParticipant, error) {
 		compat:                effCompat,
 		maxSteps:              cfg.MaxSteps,
 		maxToolCalls:          cfg.MaxToolCalls,
+		compactor:             cfg.Compactor,
 		decider:               cfg.PermissionDecider,
 		history:               llm.CloneMessages(cfg.InitialHistory),
 	}, nil
@@ -563,7 +566,10 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 	effort := d.effort
 	maxSteps := d.maxSteps
 	maxToolCalls := d.maxToolCalls
+	compactor := d.compactor
 	decider := d.decider
+	caps := d.capabilities
+	compat := d.compat.Clone()
 	prevHistory := llm.CloneMessages(d.history)
 	startForgetGen := d.forgetGen
 	startCompactGen := d.compactGen
@@ -595,6 +601,10 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 		floorDepth: floorDepth,
 	}
 
+	if compactor == nil {
+		compactor = agent.NewThinkingPruner(agent.ThinkingPrunerConfig{})
+	}
+
 	loop, err := agent.NewLoop(agent.Config{
 		Client:            d.client,
 		Runner:            runner,
@@ -602,8 +612,11 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 		System:            d.system,
 		MaxTokens:         maxTokens,
 		Effort:            effort,
+		Capabilities:      caps,
+		Compat:            compat,
 		ToolTimeout:       d.toolTimeout,
 		Budget:            agent.Budget{MaxSteps: maxSteps, MaxToolCalls: maxToolCalls},
+		Compactor:         compactor,
 		PermissionDecider: decider,
 		InitialHistory:    prevHistory,
 	})

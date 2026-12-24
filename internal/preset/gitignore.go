@@ -81,15 +81,19 @@ func findGitignoreBoundary(guard *PathGuard, targetDir string) string {
 		}
 	}
 
+	tmpDir := filepath.Clean(os.TempDir())
 	cur := cleanTarget
 	for {
-		if hasDotGitEntry(cur) {
+		// Never treat filesystem root or the shared OS temp directory as a git repo root
+		// (prevents stray /tmp/.git or /.git from masking unconfined workspaces).
+		parent := filepath.Dir(cur)
+		isRootOrTmp := parent == cur || (tmpDir != "" && sameCleanPath(cur, tmpDir))
+		if !isRootOrTmp && hasDotGitEntry(cur) {
 			return cur
 		}
 		if confined && wsRoot != "" && sameCleanPath(cur, wsRoot) {
 			return wsRoot
 		}
-		parent := filepath.Dir(cur)
 		if parent == cur {
 			break
 		}

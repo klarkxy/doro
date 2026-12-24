@@ -559,6 +559,15 @@ func compileGrepGlob(raw string) (*grepGlobMatcher, error) {
 		if p == "" {
 			continue
 		}
+		// Treat trailing "/" as a directory prefix glob (e.g. "sub/" -> "sub/**")
+		// before checking anchoring so directory globs match files beneath them.
+		if strings.HasSuffix(p, "/") {
+			p = strings.TrimRight(p, "/")
+			if p == "" {
+				continue
+			}
+			p += "/**"
+		}
 		// Record whether the pattern contains any path separator BEFORE stripping
 		// leading "/" or "./", so root-anchored patterns like "/*.go" or "./*.go"
 		// stay anchored to the search root instead of degrading to basename matches.
@@ -567,7 +576,6 @@ func compileGrepGlob(raw string) (*grepGlobMatcher, error) {
 			p = p[2:]
 		}
 		p = strings.TrimLeft(p, "/")
-		p = strings.TrimRight(p, "/")
 		if p == "" {
 			continue
 		}

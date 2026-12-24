@@ -256,6 +256,51 @@ func (s *SecretScrubber) Redact(text string) string {
 	return out
 }
 
+// RedactPreservingLines replaces every registered secret in text with "***"
+// while preserving newline structure (\r\n / \n) inside multi-line secrets so
+// physical file line numbers remain aligned for line-range reads and grep.
+func (s *SecretScrubber) RedactPreservingLines(text string) string {
+	if s == nil || text == "" {
+		return text
+	}
+	s.mu.RLock()
+	vals := slices.Clone(s.sorted)
+	s.mu.RUnlock()
+	if len(vals) == 0 {
+		return text
+	}
+	out := text
+	for _, secret := range vals {
+		if strings.Contains(out, secret) {
+			out = strings.ReplaceAll(out, secret, maskPreservingLines(secret))
+		}
+	}
+	return out
+}
+
+func maskPreservingLines(secret string) string {
+	if !strings.ContainsAny(secret, "\r\n") {
+		return SecretMask
+	}
+	var sb strings.Builder
+	rem := secret
+	for {
+		idx := strings.IndexByte(rem, '\n')
+		if idx < 0 {
+			sb.WriteString(SecretMask)
+			break
+		}
+		sb.WriteString(SecretMask)
+		if idx > 0 && rem[idx-1] == '\r' {
+			sb.WriteString("\r\n")
+		} else {
+			sb.WriteByte('\n')
+		}
+		rem = rem[idx+1:]
+	}
+	return sb.String()
+}
+
 // RedactTrailingPrefix redacts a trailing partial prefix of any registered secret
 // (of length >= 4) that may have been split at the end of a hard-capped buffer.
 func (s *SecretScrubber) RedactTrailingPrefix(text string) string {

@@ -41,6 +41,7 @@ const (
 	defaultGrepMaxMatches      = 500
 	hardGrepMaxMatches         = 5000
 	defaultGrepMaxFiles        = 20000
+	defaultGrepMaxHunkLines    = 500
 	defaultGrepMaxContextLines = 5000
 	defaultGrepMaxOutputBytes  = 8 * 1024 * 1024 // 8 MiB (well under mode's 32 MiB InputLimits)
 	maxGrepContext             = 10
@@ -56,6 +57,7 @@ const (
 // boundaries deterministically without allocating huge fixtures on disk.
 var (
 	grepMaxScannedFiles = defaultGrepMaxFiles
+	grepMaxHunkLines    = defaultGrepMaxHunkLines
 	grepMaxContextLines = defaultGrepMaxContextLines
 	grepMaxOutputBytes  = defaultGrepMaxOutputBytes
 )
@@ -470,14 +472,16 @@ func readLineRange(ctx context.Context, r io.Reader, startLine, endLine, maxByte
 
 // readLineRangeMultilineSecrets streams chunks through a secret-lookahead window
 // so registered secrets containing newlines are redacted across line boundaries
-// BEFORE lines are split, numbered, or truncated to maxBytes.
+// (preserving newline count so physical line numbers stay aligned) BEFORE lines
+// are split, numbered, or truncated to maxBytes.
 func readLineRangeMultilineSecrets(ctx context.Context, r io.Reader, startLine, endLine, maxBytes int, numbered bool, secrets *SecretScrubber) (string, bool, error) {
 	lookahead := secrets.MaxSecretLen()
-	chunkSize := min(64*1024, max(4096, lookahead*2))
+	chunkSize := max(64*1024, lookahead*2)
 	chunk := make([]byte, chunkSize)
 
 	var out bytes.Buffer
-	var pending string
+	var pending []byte
+	redactedPos := 0 // bytes in pending[:redactedPos] have already been redacted (except tail overlap)
 	lineNum := 0
 	totalRead := 0
 	hitEOF := false
@@ -525,12 +529,12 @@ func readLineRangeMultilineSecrets(ctx context.Context, r io.Reader, startLine, 
 					if totalRead+n > maxLineScanFileBytes {
 						keep := maxLineScanFileBytes - totalRead
 						if keep > 0 {
-							pending += string(chunk[:keep])
+							pending = append(pending, chunk[:keep]...)
 						}
 						totalRead = maxLineScanFileBytes + 1
 						hitScanCap = true
 					} else {
-						pending += string(chunk[:n])
+						pending = append(pending, chunk[:n]...)
 						totalRead += n
 					}
 				}
@@ -544,10 +548,18 @@ func readLineRangeMultilineSecrets(ctx context.Context, r io.Reader, startLine, 
 			}
 		}
 
-		pending = secrets.Redact(pending)
-		if hitScanCap && !hitEOF {
-			pending = secrets.RedactTrailingPrefix(pending)
+		// Redact only the newly arrived tail plus lookahead overlap in O(chunk) time
+		// rather than rescanning the entire pending buffer on every read.
+		winStart := max(0, redactedPos-lookahead)
+		for winStart > 0 && !utf8.RuneStart(pending[winStart]) {
+			winStart--
 		}
+		tail := secrets.RedactPreservingLines(string(pending[winStart:]))
+		if hitScanCap && !hitEOF {
+			tail = secrets.RedactTrailingPrefix(tail)
+		}
+		pending = append(pending[:winStart], tail...)
+		redactedPos = len(pending)
 
 		safeEnd := len(pending)
 		if !hitEOF && !hitScanCap {
@@ -561,37 +573,53 @@ func readLineRangeMultilineSecrets(ctx context.Context, r io.Reader, startLine, 
 		}
 
 		// Peel complete lines strictly within pending[:safeEnd].
-		for safeEnd > 0 {
-			nl := strings.IndexByte(pending[:safeEnd], '\n')
+		consumed := 0
+		for consumed < safeEnd {
+			nl := bytes.IndexByte(pending[consumed:safeEnd], '\n')
 			if nl < 0 {
 				break
 			}
-			line := pending[:nl+1]
-			pending = pending[nl+1:]
-			safeEnd -= nl + 1
+			line := string(pending[consumed : consumed+nl+1])
+			consumed += nl + 1
 
-			hasMore := len(pending) > 0 || !hitEOF
+			hasMore := len(pending)-consumed > 0 || !hitEOF
 			if done, trunc := emitLine(line, hasMore); done {
 				return out.String(), trunc, nil
 			}
 		}
+		if consumed > 0 {
+			remaining := copy(pending, pending[consumed:])
+			pending = pending[:remaining]
+			redactedPos = max(0, redactedPos-consumed)
+			safeEnd -= consumed
+		}
 
-		// Guard against an arbitrarily long single line with no '\n' exceeding maxBytes.
-		if !hitEOF && !hitScanCap && safeEnd > maxBytes && lineNum+1 >= startLine {
-			line := pending[:safeEnd]
-			if numbered {
-				line = strconv.Itoa(lineNum+1) + ": " + line
+		// Handle very long single lines without '\n' in bounded O(1) memory:
+		// - If we are still before startLine, discard already-redacted prefix bytes
+		//   (preserving lookahead) so pending never grows unboundedly.
+		// - If we are at/after startLine and have enough safe bytes to fill the
+		//   remaining maxBytes budget, emit immediately and stop.
+		if !hitEOF && !hitScanCap && safeEnd > 0 {
+			if lineNum+1 < startLine {
+				remaining := copy(pending, pending[safeEnd:])
+				pending = pending[:remaining]
+				redactedPos = max(0, redactedPos-safeEnd)
+			} else if safeEnd > maxBytes-out.Len() {
+				line := string(pending[:safeEnd])
+				if numbered {
+					line = strconv.Itoa(lineNum+1) + ": " + line
+				}
+				remBudget := maxBytes - out.Len()
+				if remBudget > 0 {
+					out.Write(truncateUTF8Bytes([]byte(line), remBudget))
+				}
+				return out.String(), true, nil
 			}
-			remaining := maxBytes - out.Len()
-			if remaining > 0 {
-				out.Write(truncateUTF8Bytes([]byte(line), remaining))
-			}
-			return out.String(), true, nil
 		}
 
 		if hitEOF || hitScanCap {
 			if len(pending) > 0 {
-				if done, trunc := emitLine(pending, hitScanCap && !hitEOF); done {
+				if done, trunc := emitLine(string(pending), hitScanCap && !hitEOF); done {
 					return out.String(), trunc, nil
 				}
 			}
@@ -1140,7 +1168,7 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 			return nil
 		}
 		if hasMultilineSecret {
-			data = []byte(secrets.Redact(string(data)))
+			data = []byte(secrets.RedactPreservingLines(string(data)))
 		}
 
 		switch grepMode {
@@ -1217,6 +1245,7 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 
 			inHunk := false
 			hunkEmitting := false
+			hunkLineCount := 0
 			trailingRemaining := 0
 			hunkStartLine := 0
 			hunkEndLine := 0
@@ -1262,6 +1291,7 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 				}
 				inHunk = false
 				hunkEmitting = false
+				hunkLineCount = 0
 				trailingRemaining = 0
 				hunkStartLine = 0
 				hunkEndLine = 0
@@ -1279,6 +1309,30 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 				return errGrepLimitReached
 			}
 
+			openNewHunk := func(matchLineNo int, rawLine string, before []numberedRawLine) error {
+				if seenItems >= offset && len(matches) >= maxMatches {
+					truncated = true
+					truncatedReason = "maxMatches"
+					return errGrepLimitReached
+				}
+				inHunk = true
+				hunkEmitting = seenItems >= offset
+				hunkLineCount = len(before) + 1
+				if hunkEmitting {
+					emittedBytes += len(displayPath) + 64
+					for _, pl := range before {
+						if !appendHunkLine(pl.lineNo, pl.raw, false) {
+							return hitOutputCap()
+						}
+					}
+					if !appendHunkLine(matchLineNo, rawLine, true) {
+						return hitOutputCap()
+					}
+				}
+				trailingRemaining = contextLines
+				return nil
+			}
+
 			lineNo := 0
 			rem := data
 			for len(rem) > 0 {
@@ -1291,29 +1345,22 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 
 				if matcher(rawLine) {
 					if !inHunk {
-						// Starting a new hunk: check pagination/limit BEFORE allocating lines.
-						if seenItems >= offset && len(matches) >= maxMatches {
-							truncated = true
-							truncatedReason = "maxMatches"
-							return errGrepLimitReached
-						}
-						inHunk = true
-						hunkEmitting = seenItems >= offset
-						if hunkEmitting {
-							emittedBytes += len(displayPath) + 64
-							for _, pl := range prevBuf {
-								if !appendHunkLine(pl.lineNo, pl.raw, false) {
-									return hitOutputCap()
-								}
-							}
-							if !appendHunkLine(lineNo, rawLine, true) {
-								return hitOutputCap()
-							}
+						if err := openNewHunk(lineNo, rawLine, prevBuf); err != nil {
+							return err
 						}
 						prevBuf = prevBuf[:0]
-						trailingRemaining = contextLines
+					} else if hunkLineCount+len(gapBuf)+1 > grepMaxHunkLines {
+						// Deterministically split oversized merged hunks into consecutive
+						// paginated hunks (applied identically while skipping offset and
+						// while emitting) so callers can page through every match cleanly.
+						savedGap := slices.Clone(gapBuf)
+						flushHunk()
+						if err := openNewHunk(lineNo, rawLine, savedGap); err != nil {
+							return err
+						}
 					} else {
 						// Merging into an already-open hunk (overlapping or directly adjacent).
+						hunkLineCount += len(gapBuf) + 1
 						if hunkEmitting {
 							// Verify the bridged gap lines plus this match line fit within both
 							// line and byte budgets so we never append orphan trailing gap lines.
@@ -1360,13 +1407,19 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 
 				// Non-matching line.
 				if inHunk {
-					if trailingRemaining > 0 {
+					if trailingRemaining > 0 && hunkLineCount < grepMaxHunkLines {
+						hunkLineCount++
 						if hunkEmitting {
 							if !appendHunkLine(lineNo, rawLine, false) {
 								return hitOutputCap()
 							}
 						}
 						trailingRemaining--
+					} else if trailingRemaining > 0 {
+						// Current hunk reached grepMaxHunkLines during trailing context:
+						// close it cleanly and begin tracking prevBuf for any later match.
+						flushHunk()
+						prevBuf = append(prevBuf[:0], numberedRawLine{lineNo: lineNo, raw: rawLine})
 					} else if len(gapBuf) < contextLines {
 						gapBuf = append(gapBuf, numberedRawLine{lineNo: lineNo, raw: rawLine})
 					} else {

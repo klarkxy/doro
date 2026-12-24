@@ -351,6 +351,11 @@ func buildPromptResponse(turnRes agent.TurnResult, state *turnEmitState) (acpsdk
 		}
 	} else if reason == agent.StopPendingVerification || reason == agent.StopBudgetExhausted {
 		meta["doro_stop_reason"] = string(reason)
+		if turnRes.Error != "" {
+			meta["doro_error"] = turnRes.Error
+		} else if state.lastTurnEnd != nil && state.lastTurnEnd.Error != "" {
+			meta["doro_error"] = state.lastTurnEnd.Error
+		}
 	}
 	if turnRes.Notice != "" {
 		meta["doro_notice"] = turnRes.Notice
@@ -393,6 +398,13 @@ func buildPromptResponse(turnRes agent.TurnResult, state *turnEmitState) (acpsdk
 				CachedWriteTokens: usage.CacheWriteTokens,
 			}
 		}
+	}
+	cov := turnRes.UsageCoverage
+	if cov == nil && state.lastTurnEnd != nil {
+		cov = state.lastTurnEnd.UsageCoverage
+	}
+	if cov != nil {
+		meta["doro_usage_coverage"] = cov
 	}
 	if len(meta) > 0 {
 		if encoded, err := acpsdk.NewMeta(meta); err == nil {

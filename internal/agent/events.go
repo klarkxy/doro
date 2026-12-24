@@ -27,7 +27,7 @@ const (
 	EventPermissionRequest EventType = "permission_request"
 	// EventPermissionReply records the host approval/denial decision (ACP: request_permission response).
 	EventPermissionReply EventType = "permission_reply"
-	// EventLimitReminder reports a near-MaxSteps convergence soft reminder, context_limit reminder, or final-step wrap-up (doro extension).
+	// EventLimitReminder reports a unified convergence reminder (step_limit, time_limit, token_limit, context_limit) or final-step wrap-up (doro extension).
 	EventLimitReminder EventType = "limit_reminder"
 	// EventContextPruned reports a batch pruning pass of removable historical thinking blocks (doro extension).
 	EventContextPruned EventType = "context_pruned"
@@ -139,21 +139,60 @@ type PermissionReplyEvent struct {
 }
 
 const (
-	// LimitReminderReasonMaxSteps identifies near-MaxSteps convergence reminders.
-	LimitReminderReasonMaxSteps = "max_steps"
+	// LimitReminderReasonStepLimit identifies near-MaxSteps convergence reminders.
+	LimitReminderReasonStepLimit = "step_limit"
+	// LimitReminderReasonMaxSteps is a Go source-compatibility alias for
+	// LimitReminderReasonStepLimit (the emitted wire value is "step_limit").
+	LimitReminderReasonMaxSteps = LimitReminderReasonStepLimit
+	// LimitReminderReasonTimeLimit identifies near-MaxDuration wrap-up/final reminders.
+	LimitReminderReasonTimeLimit = "time_limit"
+	// LimitReminderReasonTokenLimit identifies near-MaxTotalTokens convergence reminders.
+	LimitReminderReasonTokenLimit = "token_limit"
 	// LimitReminderReasonContextLimit identifies high context-window occupancy reminders (>= 90% after pruning).
 	LimitReminderReasonContextLimit = "context_limit"
 )
 
-// LimitReminderEvent records a convergence reminder (near-MaxSteps or context_limit) or final-step wrap-up.
+// LimitReminderEvent records a unified convergence reminder (step_limit,
+// time_limit, token_limit, context_limit) or final-step wrap-up. When multiple
+// limits trigger on the same step, they are merged into a single event using
+// the strictest convergence policy (e.g., if any trigger enters its final-answer
+// window, FinalStep and ToolsDisabled are true).
 type LimitReminderEvent struct {
-	Reason         string `json:"reason,omitempty"`
-	Step           int    `json:"step"`
-	MaxSteps       int    `json:"max_steps,omitempty"`
-	RemainingSteps int    `json:"remaining_steps,omitempty"`
-	FinalStep      bool   `json:"final_step,omitempty"`
-	ToolsDisabled  bool   `json:"tools_disabled,omitempty"`
-	Message        string `json:"message"`
+	Reason              string           `json:"reason,omitempty"`
+	Reasons             []string         `json:"reasons,omitempty"`
+	Step                int              `json:"step"`
+	MaxSteps            int              `json:"max_steps,omitempty"`
+	RemainingSteps      int              `json:"remaining_steps,omitempty"`
+	MaxDurationMs       int64            `json:"max_duration_ms,omitempty"`
+	RemainingDurationMs *int64           `json:"remaining_duration_ms,omitempty"`
+	MaxTotalTokens      int64            `json:"max_total_tokens,omitempty"`
+	UsedTokens          int64            `json:"used_tokens,omitempty"`
+	RemainingTokens     *int64           `json:"remaining_tokens,omitempty"`
+	UsageCoverage       *UsageCoverage   `json:"usage_coverage,omitempty"`
+	ContextOccupancy    *ContextEstimate `json:"context_occupancy,omitempty"`
+	FinalStep           bool             `json:"final_step,omitempty"`
+	ToolsDisabled       bool             `json:"tools_disabled,omitempty"`
+	Message             string           `json:"message"`
+}
+
+// UsageCoverageStatus reports whether completed model steps supplied token usage.
+type UsageCoverageStatus string
+
+const (
+	// UsageCoverageNone means no completed step reported token usage.
+	UsageCoverageNone UsageCoverageStatus = "none"
+	// UsageCoveragePartial means some, but not all, completed steps reported token usage.
+	UsageCoveragePartial UsageCoverageStatus = "partial"
+	// UsageCoverageComplete means every completed step reported token usage.
+	UsageCoverageComplete UsageCoverageStatus = "complete"
+)
+
+// UsageCoverage summarizes provider token usage reporting completeness across
+// completed LLM steps in a turn.
+type UsageCoverage struct {
+	ReportedSteps int                 `json:"reported_steps"`
+	TotalSteps    int                 `json:"total_steps"`
+	Status        UsageCoverageStatus `json:"status"`
 }
 
 // ContextPrunedEvent records a Thinking Pruner batch cleanup of removable
@@ -212,13 +251,14 @@ type UsageEvent struct {
 
 // TurnEndEvent concludes a RunTurn invocation with a normalized StopReason.
 type TurnEndEvent struct {
-	StopReason    StopReason `json:"stop_reason"`
-	FinalText     string     `json:"final_text,omitempty"`
-	Model         string     `json:"model,omitempty"`
-	Steps         int        `json:"steps"`
-	ToolCalls     int        `json:"tool_calls"`
-	SessionClosed bool       `json:"session_closed,omitempty"`
-	Notice        string     `json:"notice,omitempty"`
-	Error         string     `json:"error,omitempty"`
-	Usage         *llm.Usage `json:"usage,omitempty"`
+	StopReason    StopReason     `json:"stop_reason"`
+	FinalText     string         `json:"final_text,omitempty"`
+	Model         string         `json:"model,omitempty"`
+	Steps         int            `json:"steps"`
+	ToolCalls     int            `json:"tool_calls"`
+	SessionClosed bool           `json:"session_closed,omitempty"`
+	Notice        string         `json:"notice,omitempty"`
+	Error         string         `json:"error,omitempty"`
+	Usage         *llm.Usage     `json:"usage,omitempty"`
+	UsageCoverage *UsageCoverage `json:"usage_coverage,omitempty"`
 }

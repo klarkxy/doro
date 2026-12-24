@@ -117,27 +117,36 @@ type TurnInput struct {
 
 // TurnResult summarizes the outcome of a single RunTurn call.
 type TurnResult struct {
-	StopReason    StopReason    `json:"stop_reason"`
-	FinalText     string        `json:"final_text,omitempty"`
-	Model         string        `json:"model,omitempty"`
-	Steps         int           `json:"steps"`
-	ToolCalls     int           `json:"tool_calls"`
-	SessionClosed bool          `json:"session_closed,omitempty"`
-	Notice        string        `json:"notice,omitempty"`
-	Error         string        `json:"error,omitempty"`
-	Err           error         `json:"-"`
-	Usage         llm.Usage     `json:"usage,omitempty"`
-	History       []llm.Message `json:"history,omitempty"`
+	StopReason    StopReason     `json:"stop_reason"`
+	FinalText     string         `json:"final_text,omitempty"`
+	Model         string         `json:"model,omitempty"`
+	Steps         int            `json:"steps"`
+	ToolCalls     int            `json:"tool_calls"`
+	SessionClosed bool           `json:"session_closed,omitempty"`
+	Notice        string         `json:"notice,omitempty"`
+	Error         string         `json:"error,omitempty"`
+	Err           error          `json:"-"`
+	Usage         llm.Usage      `json:"usage,omitempty"`
+	UsageCoverage *UsageCoverage `json:"usage_coverage,omitempty"`
+	History       []llm.Message  `json:"history,omitempty"`
 }
 
 // Loop is a stateful, isolated single-tool Agent Loop shared by CLI, ACP, and
 // host embedders. Parallel Loop instances share zero mutable state.
 type Loop struct {
 	cfg Config
+	now func() time.Time
 
 	mu           sync.Mutex
 	history      []llm.Message
 	lastBaseline contextBaseline
+}
+
+func (l *Loop) nowTime() time.Time {
+	if l != nil && l.now != nil {
+		return l.now()
+	}
+	return time.Now()
 }
 
 // NewLoop validates cfg and creates an isolated Loop instance.
@@ -286,7 +295,9 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 
 	turnCtx := ctx
 	var cancelTurn context.CancelFunc
+	var turnDeadline time.Time
 	if budget.MaxDuration > 0 {
+		turnDeadline = l.nowTime().Add(budget.MaxDuration)
 		turnCtx, cancelTurn = context.WithTimeout(ctx, budget.MaxDuration)
 		defer cancelTurn()
 	}
@@ -335,6 +346,12 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 			uc := u.Clone()
 			usagePtr = &uc
 		}
+		cov := usageAcc.Coverage()
+		var covCopy *UsageCoverage
+		if cov != nil {
+			c := *cov
+			covCopy = &c
+		}
 		res := TurnResult{
 			StopReason:    stop,
 			FinalText:     finalText,
@@ -346,6 +363,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 			Error:         errMsg,
 			Err:           cause,
 			Usage:         u,
+			UsageCoverage: cov,
 			History:       cloneMessages(working),
 		}
 		if err := send(Event{
@@ -361,6 +379,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 				Notice:        notice,
 				Error:         errMsg,
 				Usage:         usagePtr,
+				UsageCoverage: covCopy,
 			},
 		}); err != nil {
 			return res, err
@@ -413,6 +432,29 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 			}
 			return finish(StopBudgetExhausted, lastText, runnerClosed(), "", "duration budget exhausted", err)
 		}
+		var (
+			remainingDuration time.Duration
+			timeLimitFromCtx  bool
+		)
+		if budget.MaxDuration > 0 {
+			remainingDuration = turnDeadline.Sub(l.nowTime())
+			if remainingDuration <= 0 {
+				return finish(StopBudgetExhausted, lastText, runnerClosed(), "", "duration budget exhausted", context.DeadlineExceeded)
+			}
+			// If the outer ctx carries an even earlier deadline, tighten the
+			// reminder's remaining duration so time_limit convergence reflects
+			// actual available wall time before hard cancellation.
+			if ctxDeadline, ok := ctx.Deadline(); ok {
+				ctxRem := ctxDeadline.Sub(l.nowTime())
+				if ctxRem <= 0 {
+					return finish(StopCanceled, lastText, runnerClosed(), "", "turn canceled", context.DeadlineExceeded)
+				}
+				if ctxRem < remainingDuration {
+					remainingDuration = ctxRem
+					timeLimitFromCtx = true
+				}
+			}
+		}
 
 		if maxSteps > 0 && steps >= maxSteps {
 			return finish(StopMaxTurns, lastText, runnerClosed(), "", fmt.Sprintf("max steps (%d) reached", maxSteps), nil)
@@ -424,27 +466,49 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 		upcomingStep := steps + 1
 		reqTools := []llm.ToolDef{toolDef}
 		toolsDisabled := false
-		stepReminderEv, hasStepReminder := buildLimitReminder(upcomingStep, maxSteps)
-		if hasStepReminder && stepReminderEv.ToolsDisabled {
-			reqTools = nil
-			toolsDisabled = true
+		var limitTriggers []LimitReminderEvent
+
+		if stepReminderEv, ok := buildLimitReminder(upcomingStep, maxSteps); ok {
+			limitTriggers = append(limitTriggers, stepReminderEv)
+			if stepReminderEv.ToolsDisabled {
+				reqTools = nil
+				toolsDisabled = true
+			}
+		}
+		if timeReminderEv, ok := buildTimeLimitReminder(upcomingStep, budget.MaxDuration, remainingDuration); ok {
+			limitTriggers = append(limitTriggers, timeReminderEv)
+			if timeReminderEv.ToolsDisabled {
+				reqTools = nil
+				toolsDisabled = true
+			}
+		}
+		var hasTokenReminder bool
+		if tokenReminderEv, ok := buildTokenLimitReminder(upcomingStep, budget.MaxTotalTokens, usageAcc.BudgetedTokens(), usageAcc.Coverage()); ok {
+			hasTokenReminder = true
+			limitTriggers = append(limitTriggers, tokenReminderEv)
+			if tokenReminderEv.ToolsDisabled {
+				reqTools = nil
+				toolsDisabled = true
+			}
 		}
 
-		var (
-			contextReminderEv    LimitReminderEvent
-			hasContextReminder   bool
-		)
+		caps := resolveCapabilities()
+		effectiveCtxWindow := caps.ContextWindow
+		clampProto := clientProto
+		if tp, ok := l.cfg.Compactor.(*ThinkingPruner); ok && tp != nil {
+			if tp.cfg.ContextWindow > 0 {
+				effectiveCtxWindow = tp.cfg.ContextWindow
+			}
+			if !llm.IsConcreteProtocol(clampProto) {
+				clampProto = tp.cfg.Protocol
+			}
+		}
 
 		// Optional history compaction before each LLM call.
 		// Built-in ThinkingPruner uses context occupancy estimation and protocol
 		// retention constraints; custom embedder Compactors override it completely.
 		if tp, ok := l.cfg.Compactor.(*ThinkingPruner); ok {
 			if tp != nil {
-				caps := resolveCapabilities()
-				ctxWin := caps.ContextWindow
-				if tp.cfg.ContextWindow > 0 {
-					ctxWin = tp.cfg.ContextWindow
-				}
 				estProto := clientProto
 				if !llm.IsConcreteProtocol(estProto) {
 					estProto = tp.cfg.Protocol
@@ -455,7 +519,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 					systemPrompt,
 					reqTools,
 					estProto,
-					ctxWin,
+					effectiveCtxWindow,
 					tp.cfg.ReservedOutputTokens,
 					l.cfg.MaxTokens,
 					caps.MaxOutputTokens,
@@ -509,8 +573,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 					return finish(StopBudgetExhausted, lastText, runnerClosed(), "", errMsg, ErrContextLimitExceeded)
 				}
 				if pruneRes.WarnContextLimit {
-					contextReminderEv = buildContextLimitReminder(upcomingStep, pruneRes.EstimateAfter, pruneRes.Pruned)
-					hasContextReminder = true
+					limitTriggers = append(limitTriggers, buildContextLimitReminder(upcomingStep, pruneRes.EstimateAfter, pruneRes.Pruned))
 				}
 			}
 		} else if l.cfg.Compactor != nil {
@@ -518,6 +581,9 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 			if err != nil {
 				if ctx.Err() != nil {
 					return finish(StopCanceled, lastText, runnerClosed(), "", "turn canceled during compaction", ctx.Err())
+				}
+				if turnCtx.Err() != nil {
+					return finish(StopBudgetExhausted, lastText, runnerClosed(), "", "duration budget exhausted during compaction", turnCtx.Err())
 				}
 				return TurnResult{}, fmt.Errorf("agent: history compaction failed: %w", err)
 			}
@@ -535,23 +601,17 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 
 		baseReqMessages := cloneMessages(working)
 
-		// Near-MaxSteps convergence soft reminder & final-step no-tools wrap-up.
-		if hasStepReminder {
-			baseReqMessages = append(baseReqMessages, llm.TextMessage(llm.RoleUser, stepReminderEv.Message))
-			if err := send(Event{
-				Type:          EventLimitReminder,
-				Step:          stepNum,
-				LimitReminder: &stepReminderEv,
-			}); err != nil {
-				return TurnResult{}, err
+		mergedReminder, hasMergedReminder := mergeLimitReminders(stepNum, limitTriggers)
+		if hasMergedReminder {
+			if mergedReminder.ToolsDisabled {
+				reqTools = nil
+				toolsDisabled = true
 			}
-		}
-		if hasContextReminder {
-			baseReqMessages = append(baseReqMessages, llm.TextMessage(llm.RoleUser, contextReminderEv.Message))
+			baseReqMessages = append(baseReqMessages, llm.TextMessage(llm.RoleUser, mergedReminder.Message))
 			if err := send(Event{
 				Type:          EventLimitReminder,
 				Step:          stepNum,
-				LimitReminder: &contextReminderEv,
+				LimitReminder: &mergedReminder,
 			}); err != nil {
 				return TurnResult{}, err
 			}
@@ -571,6 +631,9 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 		maxRetries := l.cfg.StreamRetry.effectiveMaxRetries()
 		for attempt := 0; ; attempt++ {
 			if err := turnCtx.Err(); err != nil {
+				if attempt > 0 {
+					usageAcc.RecordInterruptedStep(llm.Usage{})
+				}
 				if ctx.Err() != nil {
 					return finish(StopCanceled, partialText.String(), runnerClosed(), "", "turn canceled before model stream attempt", ctx.Err())
 				}
@@ -593,12 +656,28 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 				return nil
 			}
 
+			attemptMaxTokens := l.cfg.MaxTokens
+			if budget.MaxTotalTokens > 0 {
+				used := usageAcc.BudgetedTokens()
+				rem := budget.MaxTotalTokens - used
+				inConv := hasTokenReminder || isInTokenConvergenceWindow(budget.MaxTotalTokens, used)
+				attemptMaxTokens = clampStepMaxTokens(
+					l.cfg.MaxTokens,
+					rem,
+					caps.MaxOutputTokens,
+					effectiveCtxWindow,
+					clampProto,
+					l.cfg.Effort,
+					inConv,
+				)
+			}
+
 			req := llm.Request{
 				Model:         l.cfg.Model,
 				System:        systemPrompt,
 				Messages:      cloneMessages(baseReqMessages),
 				Tools:         reqTools,
-				MaxTokens:     l.cfg.MaxTokens,
+				MaxTokens:     attemptMaxTokens,
 				Effort:        l.cfg.Effort,
 				Temperature:   l.cfg.Temperature,
 				StopSequences: l.cfg.StopSequences,
@@ -647,6 +726,13 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 
 			if streamErr == nil {
 				if err := turnCtx.Err(); err != nil {
+					// Preserve any provider-reported usage even if the turn context
+					// expired or was canceled right as the stream completed.
+					if !resp.Usage.IsEmpty() {
+						usageAcc.RecordStep(resp.Usage)
+					} else {
+						usageAcc.RecordInterruptedStep(attemptUsage)
+					}
 					if ctx.Err() != nil {
 						return finish(StopCanceled, partialText.String(), runnerClosed(), "", "model stream canceled", ctx.Err())
 					}
@@ -663,10 +749,13 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 			// in cumulative/budget totals without clobbering LastRequest occupancy.
 			if !attemptUsage.IsEmpty() {
 				usageAcc.AddAttempt(attemptUsage)
+			} else if !resp.Usage.IsEmpty() {
+				usageAcc.AddAttempt(resp.Usage)
 			}
 
 			// Ctrl+C during model streaming: cancel this turn ONLY, preserving the JS window & variables!
 			if ctx.Err() != nil || turnCtx.Err() != nil || llm.ErrorKindOf(streamErr) == llm.ErrKindCanceled {
+				usageAcc.RecordInterruptedStep(llm.Usage{})
 				if ctx.Err() == nil && turnCtx.Err() != nil {
 					return finish(StopBudgetExhausted, partialText.String(), runnerClosed(), "", "duration budget exhausted during model stream", turnCtx.Err())
 				}
@@ -674,10 +763,12 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 			}
 
 			if attempt >= maxRetries || !llm.IsRetryableError(streamErr) {
+				usageAcc.RecordInterruptedStep(llm.Usage{})
 				return finish(StopStreamError, partialText.String(), runnerClosed(), "", streamErr.Error(), streamErr)
 			}
 
 			if budget.MaxTotalTokens > 0 && usageAcc.BudgetedTokens() >= budget.MaxTotalTokens {
+				usageAcc.RecordInterruptedStep(llm.Usage{})
 				return finish(StopBudgetExhausted, partialText.String(), runnerClosed(), "", fmt.Sprintf("token budget (%d) exhausted", budget.MaxTotalTokens), nil)
 			}
 
@@ -699,6 +790,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 			}
 
 			if sleepErr := l.cfg.StreamRetry.sleep(turnCtx, delay); sleepErr != nil {
+				usageAcc.RecordInterruptedStep(llm.Usage{})
 				if ctx.Err() != nil {
 					return finish(StopCanceled, partialText.String(), runnerClosed(), "", "canceled during stream retry backoff", ctx.Err())
 				}
@@ -751,6 +843,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 		// Final wrap-up step disallows further tool execution even if a model
 		// emits tool calls despite tools being omitted from the request.
 		if toolsDisabled {
+			stopReason, stopDetail := finalStepStopOutcome(mergedReminder, maxSteps, budget, timeLimitFromCtx)
 			for _, tc := range respToolCalls {
 				payload := marshalToolFeedback(ToolCallResultEvent{
 					CallID:   tc.ID,
@@ -759,7 +852,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 					IsError:  true,
 					Error: &ToolError{
 						Status:  StatusBudgetExhausted,
-						Message: fmt.Sprintf("max steps (%d) reached; tool execution disabled on final step", maxSteps),
+						Message: stopDetail + "; tool execution disabled on final step",
 					},
 				}, nil, "")
 				working = append(working, llm.ToolResultMessage(tc.ID, tc.Name, payload, true))
@@ -768,7 +861,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 			if strings.TrimSpace(lastText) != "" {
 				return finish(StopCompleted, lastText, runnerClosed(), wrapUpNotice, "", nil)
 			}
-			return finish(StopMaxTurns, lastText, runnerClosed(), wrapUpNotice, fmt.Sprintf("max steps (%d) reached", maxSteps), nil)
+			return finish(stopReason, lastText, runnerClosed(), wrapUpNotice, stopDetail, nil)
 		}
 
 		// Execute each validated tool call sequentially in this persistent window.

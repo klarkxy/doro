@@ -631,4 +631,35 @@ func TestContextPrunedAndContextLimitEventRendering(t *testing.T) {
 	if !strings.Contains(plainErr.String(), "pruned 3 historical thinking block(s)") || !strings.Contains(plainErr.String(), "high occupancy") {
 		t.Fatalf("PlainConsumer stderr missing context_pruned / context_limit: %q", plainErr.String())
 	}
+
+	// Verify time_limit / merged reminders render their message instead of "step N/0".
+	remMs := int64(4000)
+	mergedEv := FromAgentEvent("doro", 1, agent.Event{
+		Type: agent.EventLimitReminder,
+		Step: 2,
+		LimitReminder: &agent.LimitReminderEvent{
+			Reason:              agent.LimitReminderReasonTimeLimit,
+			Reasons:             []string{agent.LimitReminderReasonTimeLimit, agent.LimitReminderReasonTokenLimit},
+			Step:                2,
+			MaxDurationMs:       100000,
+			RemainingDurationMs: &remMs,
+			FinalStep:           true,
+			ToolsDisabled:       true,
+			Message:             "[System budget notice] Multiple limits reached (time_limit, token_limit) and tools are now disabled.",
+		},
+	})
+	tuiOut.Reset()
+	if err := tc.Consume(mergedEv); err != nil {
+		t.Fatalf("TUIConsumer.Consume(merged): %v", err)
+	}
+	if !strings.Contains(tuiOut.String(), "Multiple limits reached") || strings.Contains(tuiOut.String(), "(2/0)") {
+		t.Fatalf("unexpected TUIConsumer merged reminder output: %q", tuiOut.String())
+	}
+	plainErr.Reset()
+	if err := pc.Consume(mergedEv); err != nil {
+		t.Fatalf("PlainConsumer.Consume(merged): %v", err)
+	}
+	if !strings.Contains(plainErr.String(), "Multiple limits reached") || strings.Contains(plainErr.String(), "(2/0)") {
+		t.Fatalf("unexpected PlainConsumer merged reminder output: %q", plainErr.String())
+	}
 }

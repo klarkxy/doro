@@ -92,6 +92,19 @@ const (
 //   - comment-only inputs such as `// ask doro` or complete `/* ... */`
 //   - complete JS statements and expressions (including postfix `++`/`--`)
 func IsIncompleteJS(src string) bool {
+	return scanIncompleteJS(src, true)
+}
+
+// IsUnclosedBlockJS reports whether src has unclosed delimiters (`()`, `[]`, `{}`),
+// an unclosed template literal, or an unclosed `/* ... */` block comment.
+// Unlike IsIncompleteJS, unclosed single/double-quoted strings terminate at newline
+// and trailing operators/headers do not trigger continuation, preserving strict
+// line-oriented submission boundaries (e.g. `doro repl --json`).
+func IsUnclosedBlockJS(src string) bool {
+	return scanIncompleteJS(src, false)
+}
+
+func scanIncompleteJS(src string, interactive bool) bool {
 	state := lexNormal
 	parenDepth := 0
 	bracketDepth := 0
@@ -145,7 +158,7 @@ func IsIncompleteJS(src string) bool {
 				}
 				continue
 			}
-			if c == '\'' {
+			if c == '\'' || (!interactive && c == '\n') {
 				state = lexNormal
 				canStartRegex = false
 				lastTokenContinues = false
@@ -159,7 +172,7 @@ func IsIncompleteJS(src string) bool {
 				}
 				continue
 			}
-			if c == '"' {
+			if c == '"' || (!interactive && c == '\n') {
 				state = lexNormal
 				canStartRegex = false
 				lastTokenContinues = false
@@ -456,13 +469,16 @@ func IsIncompleteJS(src string) bool {
 		pendingHeaderParen = false
 	}
 
-	if state == lexBlockComment || state == lexTemplate || state == lexSingleQuote || state == lexDoubleQuote {
+	if state == lexBlockComment || state == lexTemplate {
+		return true
+	}
+	if interactive && (state == lexSingleQuote || state == lexDoubleQuote) {
 		return true
 	}
 	if parenDepth > 0 || bracketDepth > 0 || braceDepth > 0 {
 		return true
 	}
-	return lastTokenContinues
+	return interactive && lastTokenContinues
 }
 
 // ClassifyInput inspects a complete JS input string and classifies it as empty,

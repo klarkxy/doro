@@ -151,8 +151,16 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 
 func needsPreRewriteValidation(stmts []ast.Statement) bool {
 	for _, stmt := range stmts {
-		switch stmt.(type) {
-		case *ast.ExpressionStatement, *ast.ReturnStatement, *ast.EmptyStatement:
+		switch s := stmt.(type) {
+		case *ast.ExpressionStatement:
+			// Preserve pre-rewrite static validation whenever a top-level string
+			// literal expression exists so directive prologues (e.g. "use strict"
+			// following an octal escape string) are validated before the trailing
+			// expression is rewritten into a return statement.
+			if _, isStr := s.Expression.(*ast.StringLiteral); isStr {
+				return true
+			}
+		case *ast.ReturnStatement, *ast.EmptyStatement:
 		default:
 			return true
 		}

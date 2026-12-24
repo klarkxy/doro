@@ -557,6 +557,14 @@ func (g *PathGuard) CheckOperationWithHops(op PathOp, rawPath, absPath, displayP
 // guardrails (used to silently skip sensitive files/dirs during recursive fs.list
 // and fs.grep rather than leaking contents or aborting the entire walk).
 func (g *PathGuard) IsSensitiveForTraversal(absPath string) bool {
+	// Fast path skips redundant rawPath normalization when absPath is a clean local
+	// path whose cleanGuardRawPath would be identical to normalizeForMatch(absPath).
+	// UNC paths (// or \\), tilde prefixes, and ".." segments fall back to full
+	// rawPath candidate generation for exact parity with CheckOperation.
+	if strings.HasPrefix(absPath, "//") || strings.HasPrefix(absPath, `\\`) ||
+		strings.HasPrefix(absPath, "~") || strings.Contains(absPath, "..") {
+		return g.CheckOperationWithHops(PathOpRead, absPath, absPath, absPath, nil) != nil
+	}
 	return g.CheckOperationWithHops(PathOpRead, "", absPath, absPath, nil) != nil
 }
 
@@ -972,15 +980,17 @@ func validatePathSyntax(trimmed string) error {
 }
 
 type guardCandidate struct {
-	full       string // normalized slash path
-	structFull string // structural match form (lazily computed or same as full)
-	rel        string // relative slash path from a workspace root if inside one
-	base       string // basename (Win32-normalized when applicable)
-	baseLower  string // strings.ToLower(base)
-	isWin      bool
-	segments   []string
-	relSegs    []string // lazily computed segments of rel (win-normalized if needed)
-	relSegsSet bool
+	full            string // normalized slash path
+	structFull      string // structural match form
+	rel             string // relative slash path from a workspace root if inside one
+	base            string // basename (Win32-normalized when applicable)
+	baseLower       string // strings.ToLower(base)
+	isWin           bool
+	segments        []string
+	relSegsPlain    []string // lazily computed segments of rel (fold=false)
+	relSegsPlainSet bool
+	relSegsWin      []string // lazily computed segments of rel (fold=true)
+	relSegsWinSet   bool
 }
 
 func (g *PathGuard) makeGuardCandidate(norm string) guardCandidate {
@@ -1144,7 +1154,7 @@ func (g *PathGuard) matchBuiltinSensitive(c *guardCandidate) string {
 	}
 
 	// 5. ~/.doro/config.json and <UserConfigDir>/doro/config.json.
-	if baseLower == "config.json" && g.isDoroUserConfigPath(c) {
+	if strings.EqualFold(c.base, "config.json") && g.isDoroUserConfigPath(c) {
 		return "builtin:doro-config"
 	}
 
@@ -1174,15 +1184,15 @@ func (g *PathGuard) isDoroUserConfigPath(c *guardCandidate) bool {
 		if strings.EqualFold(parent, ".doro") {
 			return true
 		}
-		if strings.EqualFold(parent, "doro") && n >= 3 {
+		if strings.EqualFold(parent, "doro") && n >= 4 {
 			grand := c.segments[n-3]
 			if strings.EqualFold(grand, ".config") {
 				return true
 			}
-			if n >= 4 && strings.EqualFold(grand, "roaming") && strings.EqualFold(c.segments[n-4], "appdata") {
+			if n >= 5 && strings.EqualFold(grand, "roaming") && strings.EqualFold(c.segments[n-4], "appdata") {
 				return true
 			}
-			if n >= 4 && strings.EqualFold(grand, "application support") && strings.EqualFold(c.segments[n-4], "library") {
+			if n >= 5 && strings.EqualFold(grand, "application support") && strings.EqualFold(c.segments[n-4], "library") {
 				return true
 			}
 		}
@@ -1490,11 +1500,21 @@ func (g *PathGuard) matchesPattern(pat *guardPattern, c *guardCandidate) bool {
 	// Relative path / glob pattern (e.g. "config/*.secret", "**/tokens.json", "deploy/prod.env").
 	patSegs := pat.segs
 	if c.rel != "" {
-		if !c.relSegsSet {
-			c.relSegs = splitGuardSegments(c.rel, fold)
-			c.relSegsSet = true
+		var relSegs []string
+		if fold {
+			if !c.relSegsWinSet {
+				c.relSegsWin = splitGuardSegments(c.rel, true)
+				c.relSegsWinSet = true
+			}
+			relSegs = c.relSegsWin
+		} else {
+			if !c.relSegsPlainSet {
+				c.relSegsPlain = splitGuardSegments(c.rel, false)
+				c.relSegsPlainSet = true
+			}
+			relSegs = c.relSegsPlain
 		}
-		if matchGlobSegments(patSegs, c.relSegs, fold) {
+		if matchGlobSegments(patSegs, relSegs, fold) {
 			return true
 		}
 		if !pat.hasWildcard && isPreNormWithin(pat.normalized, c.rel, fold) {

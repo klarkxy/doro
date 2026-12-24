@@ -552,6 +552,12 @@ func TestRuntime_DirectiveProloguePreserved(t *testing.T) {
 	if !resStr.HasResult || resStr.Value != "hello" {
 		t.Fatalf("lone string literal: got %+v, want hello", resStr)
 	}
+
+	// Directive prologue with an octal escape before a trailing "use strict"
+	// must be rejected statically before the trailing literal is rewritten to return.
+	if _, err := r.Eval(context.Background(), "'\\1'\n\"use strict\"", nil); err == nil {
+		t.Fatalf("expected strict-mode octal escape before trailing \"use strict\" to fail static validation")
+	}
 }
 
 func TestRuntime_OnConsoleSkipsInternalBuffer(t *testing.T) {

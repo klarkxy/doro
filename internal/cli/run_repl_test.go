@@ -497,6 +497,73 @@ func TestREPL_JSONModeReceipts(t *testing.T) {
 	}
 }
 
+func TestREPL_JSONModeMultilineAndDotCommands(t *testing.T) {
+	cases := []struct {
+		name         string
+		input        string
+		wantStatuses []mode.Status
+		wantLastVal  any
+	}{
+		{
+			name:         "unclosed_single_quote_does_not_swallow_next_turn_or_exit",
+			input:        "const s = 'abc\n1 + 1\n.exit\n2 + 2\n",
+			wantStatuses: []mode.Status{mode.StatusSyntaxError, mode.StatusCompleted},
+			wantLastVal:  float64(2),
+		},
+		{
+			name:         "trailing_operator_submits_each_line_and_honors_exit",
+			input:        "1 +\n2\n.exit\n",
+			wantStatuses: []mode.Status{mode.StatusSyntaxError, mode.StatusCompleted},
+			wantLastVal:  float64(2),
+		},
+		{
+			name:         "if_header_without_brace_submits_each_line",
+			input:        "if (x)\n1 + 1\n.exit\n",
+			wantStatuses: []mode.Status{mode.StatusSyntaxError, mode.StatusCompleted},
+			wantLastVal:  float64(2),
+		},
+		{
+			name:         "residual_cr_before_space_is_not_line_continuation",
+			input:        "1\\\r \n + 2\n.exit\n",
+			wantStatuses: []mode.Status{mode.StatusSyntaxError, mode.StatusCompleted},
+			wantLastVal:  float64(2),
+		},
+		{
+			name:         "unclosed_brace_buffers_multiline_then_submits",
+			input:        "function add(a, b) {\n  return a + b;\n}\nadd(20, 22)\n.exit\n",
+			wantStatuses: []mode.Status{mode.StatusCompleted, mode.StatusCompleted},
+			wantLastVal:  float64(42),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			app, stdout, stderr := newTestApp(tc.input, emptyEnv)
+			if code := app.Run([]string{"repl", "--json"}); code != ExitOK {
+				t.Fatalf("repl --json exit = %d, stderr = %q", code, stderr.String())
+			}
+			lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+			if len(lines) != len(tc.wantStatuses) {
+				t.Fatalf("expected %d receipts, got %d:\n%s", len(tc.wantStatuses), len(lines), stdout.String())
+			}
+			var last mode.Result
+			for i, wantStatus := range tc.wantStatuses {
+				var r mode.Result
+				if err := json.Unmarshal([]byte(lines[i]), &r); err != nil {
+					t.Fatalf("line %d invalid JSON %q: %v", i, lines[i], err)
+				}
+				if r.Status != wantStatus {
+					t.Fatalf("receipt %d status = %q, want %q (line=%s)", i, r.Status, wantStatus, lines[i])
+				}
+				last = r
+			}
+			if tc.wantLastVal != nil && last.Value != tc.wantLastVal {
+				t.Fatalf("last receipt value = %#v, want %#v", last.Value, tc.wantLastVal)
+			}
+		})
+	}
+}
+
 func TestRun_CodingDefaultsArgvShebangExitStdinStreamingAndCtrlC(t *testing.T) {
 	wsDir := t.TempDir()
 

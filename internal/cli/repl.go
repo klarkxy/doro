@@ -288,14 +288,16 @@ func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, j
 			}
 
 			// Explicit backslash line continuation (strip trailing '\' and read next line).
-			strippedLine, lineCont := tui.StripTrailingLineContinuation(rawLine)
-			if lineCont {
-				rawLine = strippedLine
+			lineCont := false
+			if hasTrailingLineContinuation(rawLine) {
+				rawLine = strings.TrimRight(rawLine, " \t")
+				rawLine = rawLine[:len(rawLine)-1]
+				lineCont = true
 			}
 
 			bufLines = append(bufLines, rawLine)
 			combined := strings.Join(bufLines, "\n")
-			if lineCont || tui.IsIncompleteJS(combined) {
+			if lineCont || tui.IsUnclosedBlockJS(combined) {
 				continue
 			}
 
@@ -309,4 +311,16 @@ func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, j
 			}
 		}
 	}
+}
+
+func hasTrailingLineContinuation(line string) bool {
+	trimmedRight := strings.TrimRight(line, " \t")
+	if !strings.HasSuffix(trimmedRight, `\`) {
+		return false
+	}
+	count := 0
+	for i := len(trimmedRight) - 1; i >= 0 && trimmedRight[i] == '\\'; i-- {
+		count++
+	}
+	return count%2 == 1
 }

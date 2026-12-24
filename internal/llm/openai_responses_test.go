@@ -309,8 +309,8 @@ func TestOpenAIResponsesStreamingTextReasoningAndUsage(t *testing.T) {
 	if sent.MaxOutputTokens != 2048 || sent.Reasoning == nil || sent.Reasoning.Effort != "medium" {
 		t.Fatalf("unexpected max_output_tokens/reasoning: %+v", sent)
 	}
-	if len(sent.Tools) != 1 || sent.Tools[0].Type != "function" || sent.Tools[0].Name != "run_code" {
-		t.Fatalf("expected flat Responses API function tool, got %+v", sent.Tools)
+	if len(sent.Tools) != 1 || sent.Tools[0].Type != "function" || sent.Tools[0].Name != "run_code" || sent.Tools[0].Strict == nil || *sent.Tools[0].Strict {
+		t.Fatalf("expected flat Responses API function tool with strict=false, got %+v", sent.Tools)
 	}
 	if sent.Metadata["trace"] != "t1" {
 		t.Fatalf("Metadata = %+v, want trace=t1", sent.Metadata)
@@ -947,4 +947,300 @@ func TestOpenAIResponsesContextCancellationMidStream(t *testing.T) {
 	if elapsed > 2*time.Second {
 		t.Fatalf("cancellation took too long: %s", elapsed)
 	}
+}
+
+func TestOpenAIResponsesReviewRegressions(t *testing.T) {
+	const secret = "sk-resp-reg-secret-777"
+
+	t.Run("auto-detect rejects non-suffix /v1/responses paths", func(t *testing.T) {
+		for _, base := range []string{
+			"http://127.0.0.1:8080/v1/responses/tenant",
+			"http://127.0.0.1:8080/v1/responses_proxy",
+		} {
+			got := (Config{Protocol: ProtocolAuto, BaseURL: base, Model: "custom"}).ResolvedProtocol()
+			if got == ProtocolOpenAIResponses {
+				t.Fatalf("ResolvedProtocol(%q) = %q, must not false-match mid-path /v1/responses", base, got)
+			}
+		}
+	})
+
+	t.Run("buildPayload rejects stop_sequences and empty call_id, omits thinking-only assistant turn, and requests include on unknown models", func(t *testing.T) {
+		handler := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Event: "response.completed", Data: `{"type":"response.completed","response":{"id":"resp_reg","model":"custom-gw","status":"completed","output":[{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok"}]}]}}`},
+			},
+		})
+		client, _ := newOpenAIResponsesTestClient(t, handler, "custom-gw", secret)
+
+		// StopSequences must be rejected rather than silently dropped.
+		if _, err := client.Stream(context.Background(), Request{
+			Messages:      []Message{TextMessage(RoleUser, "hi")},
+			StopSequences: []string{"STOP"},
+		}, nil); ErrorKindOf(err) != ErrKindBadRequest {
+			t.Fatalf("expected ErrKindBadRequest for StopSequences, got %v", err)
+		}
+
+		// Empty ToolCall.ID rejected.
+		if _, err := client.Stream(context.Background(), Request{
+			Messages: []Message{
+				TextMessage(RoleUser, "hi"),
+				AssistantMessage("", ToolCall{ID: "", Name: "run_code", Arguments: json.RawMessage(`{"code":"1"}`)}),
+			},
+		}, nil); ErrorKindOf(err) != ErrKindBadRequest {
+			t.Fatalf("expected ErrKindBadRequest for empty ToolCall.ID, got %v", err)
+		}
+
+		// Empty ToolResult.ToolCallID rejected.
+		if _, err := client.Stream(context.Background(), Request{
+			Messages: []Message{
+				TextMessage(RoleUser, "hi"),
+				ToolResultMessage("", "run_code", "1", false),
+			},
+		}, nil); ErrorKindOf(err) != ErrKindBadRequest {
+			t.Fatalf("expected ErrKindBadRequest for empty ToolResult.ToolCallID, got %v", err)
+		}
+
+		// Thinking-only assistant message & unencrypted reasoning BlockProvider are omitted (no empty output_text, no dangling rs_* ID);
+		// unknown model under default effort still requests include: ["reasoning.encrypted_content"].
+		if _, err := client.Stream(context.Background(), Request{
+			Messages: []Message{
+				TextMessage(RoleUser, "first"),
+				BlocksMessage(RoleAssistant,
+					ThinkingContentBlock("only thought", "", ProtocolOpenAIResponses),
+					ProviderBlock(ProtocolOpenAIResponses, "reasoning", json.RawMessage(`{"id":"rs_no_enc","type":"reasoning","summary":[{"type":"summary_text","text":"only thought"}]}`)),
+				),
+				TextMessage(RoleUser, "second"),
+			},
+		}, nil); err != nil {
+			t.Fatalf("Stream failed: %v", err)
+		}
+		recs := handler.Recorded()
+		if len(recs) != 1 {
+			t.Fatalf("expected 1 HTTP request, got %d", len(recs))
+		}
+		var sent struct {
+			Include []string         `json:"include"`
+			Input   []map[string]any `json:"input"`
+		}
+		if err := json.Unmarshal(recs[0].Body, &sent); err != nil {
+			t.Fatalf("unmarshal sent: %v", err)
+		}
+		if len(sent.Include) != 1 || sent.Include[0] != "reasoning.encrypted_content" {
+			t.Fatalf("unknown model default effort include = %v, want [reasoning.encrypted_content]", sent.Include)
+		}
+		if len(sent.Input) != 2 {
+			t.Fatalf("expected 2 user items (thinking-only assistant & unencrypted reasoning omitted), got %d: %s", len(sent.Input), recs[0].Body)
+		}
+		if strings.Contains(string(recs[0].Body), "rs_no_enc") {
+			t.Fatalf("unencrypted reasoning rs_* ID must not be replayed under store:false: %s", recs[0].Body)
+		}
+	})
+
+	t.Run("unencrypted reasoning output keeps BlockThinking without storing replayable BlockProvider", func(t *testing.T) {
+		handler := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Event: "response.output_item.added", Data: `{"type":"response.output_item.added","output_index":0,"item":{"id":"rs_plain","type":"reasoning","status":"in_progress","summary":[]}}`},
+				{Event: "response.reasoning_summary_text.delta", Data: `{"type":"response.reasoning_summary_text.delta","item_id":"rs_plain","output_index":0,"summary_index":0,"delta":"plain thought"}`},
+				{Event: "response.output_item.done", Data: `{"type":"response.output_item.done","output_index":0,"item":{"id":"rs_plain","type":"reasoning","status":"completed","summary":[{"type":"summary_text","text":"plain thought"}]}}`},
+				{Event: "response.completed", Data: `{"type":"response.completed","response":{"id":"resp_plain","model":"gpt-5","status":"completed"}}`},
+			},
+		})
+		client, _ := newOpenAIResponsesTestClient(t, handler, "gpt-5", secret)
+		resp, err := client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "hi")}}, nil)
+		if err != nil {
+			t.Fatalf("Stream failed: %v", err)
+		}
+		if resp.Thinking != "plain thought" {
+			t.Fatalf("Thinking = %q, want %q", resp.Thinking, "plain thought")
+		}
+		if len(resp.Message().ProviderPayloadsFor(ProtocolOpenAIResponses)) != 0 {
+			t.Fatalf("unencrypted reasoning item must not be stored as replayable ProviderPayload: %+v", resp.Blocks)
+		}
+	})
+
+	t.Run("response.completed null response fails as ErrKindStream", func(t *testing.T) {
+		handler := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Event: "response.completed", Data: `{"type":"response.completed","response":null}`},
+			},
+		})
+		client, _ := newOpenAIResponsesTestClient(t, handler, "gpt-5", secret)
+		_, err := client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "hi")}}, nil)
+		if ErrorKindOf(err) != ErrKindStream {
+			t.Fatalf("expected ErrKindStream for null response, got %v", err)
+		}
+	})
+
+	t.Run("mismatched item_id does not merge into another item at same output_index", func(t *testing.T) {
+		handler := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Event: "response.output_item.added", Data: `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_a","type":"function_call","status":"in_progress","call_id":"call_a","name":"run_code","arguments":""}}`},
+				{Event: "response.function_call_arguments.delta", Data: `{"type":"response.function_call_arguments.delta","item_id":"fc_other","output_index":0,"delta":"{\"code\":\"bad\"}"}`},
+			},
+		})
+		client, _ := newOpenAIResponsesTestClient(t, handler, "gpt-5", secret)
+		_, err := client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "hi")}}, nil)
+		if ErrorKindOf(err) != ErrKindStream {
+			t.Fatalf("expected ErrKindStream for mismatched item_id, got %v", err)
+		}
+	})
+
+	t.Run("missing output_index does not clobber byIndex and binds when real index arrives", func(t *testing.T) {
+		handler := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				// First item arrives without output_index.
+				{Event: "response.output_item.added", Data: `{"type":"response.output_item.added","item":{"id":"fc_second","type":"function_call","status":"in_progress","call_id":"call_2","name":"run_code","arguments":""}}`},
+				// Second item explicitly has output_index: 0.
+				{Event: "response.output_item.added", Data: `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_first","type":"function_call","status":"in_progress","call_id":"call_1","name":"run_code","arguments":""}}`},
+				// Index-only delta for output_index: 0 MUST route to fc_first, not fc_second.
+				{Event: "response.function_call_arguments.delta", Data: `{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"code\":\"1\"}"}`},
+				// Authoritative output_index: 1 later arrives for fc_second.
+				{Event: "response.output_item.done", Data: `{"type":"response.output_item.done","output_index":1,"item":{"id":"fc_second","type":"function_call","status":"completed","call_id":"call_2","name":"run_code","arguments":"{\"code\":\"2\"}"}}`},
+				{Event: "response.output_item.done", Data: `{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_first","type":"function_call","status":"completed","call_id":"call_1","name":"run_code","arguments":"{\"code\":\"1\"}"}}`},
+				{Event: "response.completed", Data: `{"type":"response.completed","response":{"id":"resp_idx","model":"gpt-5","status":"completed"}}`},
+			},
+		})
+		client, _ := newOpenAIResponsesTestClient(t, handler, "gpt-5", secret)
+		resp, err := client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "hi")}}, nil)
+		if err != nil {
+			t.Fatalf("Stream failed: %v", err)
+		}
+		if len(resp.ToolCalls) != 2 || resp.ToolCalls[0].ID != "call_1" || string(resp.ToolCalls[0].Arguments) != `{"code":"1"}` ||
+			resp.ToolCalls[1].ID != "call_2" || string(resp.ToolCalls[1].Arguments) != `{"code":"2"}` {
+			t.Fatalf("unexpected ToolCalls ordering/args: %+v", resp.ToolCalls)
+		}
+	})
+
+	t.Run("completed output omitting status on function_call and authoritative done arguments win over subset deltas", func(t *testing.T) {
+		handler := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Event: "response.output_item.added", Data: `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_s","type":"function_call","status":"in_progress","call_id":"call_s","name":"run_code","arguments":""}}`},
+				// Subset/throttled delta only.
+				{Event: "response.function_call_arguments.delta", Data: `{"type":"response.function_call_arguments.delta","item_id":"fc_s","output_index":0,"delta":"{\"code\":"}`},
+				// Terminal response.completed provides full arguments and omits status.
+				{Event: "response.completed", Data: `{"type":"response.completed","response":{"id":"resp_s","model":"gpt-5","status":"completed","output":[{"id":"fc_s","type":"function_call","call_id":"call_s","name":"run_code","arguments":"{\"code\":\"final\"}"}]}}`},
+			},
+		})
+		client, _ := newOpenAIResponsesTestClient(t, handler, "gpt-5", secret)
+		resp, err := client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "hi")}}, nil)
+		if err != nil {
+			t.Fatalf("Stream failed: %v", err)
+		}
+		if len(resp.ToolCalls) != 1 || string(resp.ToolCalls[0].Arguments) != `{"code":"final"}` {
+			t.Fatalf("unexpected ToolCalls: %+v", resp.ToolCalls)
+		}
+	})
+
+	t.Run("delayed call_id holds deltas and missing call_id is rejected instead of substituting item_id", func(t *testing.T) {
+		// Delayed call_id arrives in output_item.done -> all emitted deltas carry call_delayed.
+		handlerDelayed := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Event: "response.output_item.added", Data: `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_delayed","type":"function_call","status":"in_progress","name":"run_code","arguments":""}}`},
+				{Event: "response.function_call_arguments.delta", Data: `{"type":"response.function_call_arguments.delta","item_id":"fc_delayed","output_index":0,"delta":"{\"code\":\"ok\"}"}`},
+				{Event: "response.output_item.done", Data: `{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_delayed","type":"function_call","status":"completed","call_id":"call_delayed","name":"run_code","arguments":"{\"code\":\"ok\"}"}}`},
+				{Event: "response.completed", Data: `{"type":"response.completed","response":{"id":"resp_d","model":"gpt-5","status":"completed"}}`},
+			},
+		})
+		clientD, _ := newOpenAIResponsesTestClient(t, handlerDelayed, "gpt-5", secret)
+		var deltaIDs []string
+		resp, err := clientD.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "hi")}}, func(ev Event) error {
+			if ev.Type == EventToolCallDelta {
+				deltaIDs = append(deltaIDs, ev.ToolCallID)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("delayed call_id Stream failed: %v", err)
+		}
+		if len(deltaIDs) != 2 || deltaIDs[0] != "call_delayed" || deltaIDs[1] != "call_delayed" || resp.ToolCalls[0].ID != "call_delayed" {
+			t.Fatalf("unexpected delayed call_id deltas=%v calls=%+v", deltaIDs, resp.ToolCalls)
+		}
+
+		// Completely missing call_id must fail with ErrKindInvalidToolArgs (never substitute fc_missing).
+		handlerMissing := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Event: "response.output_item.added", Data: `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_missing","type":"function_call","status":"in_progress","name":"run_code","arguments":""}}`},
+				{Event: "response.output_item.done", Data: `{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_missing","type":"function_call","status":"completed","name":"run_code","arguments":"{\"code\":\"ok\"}"}}`},
+				{Event: "response.completed", Data: `{"type":"response.completed","response":{"id":"resp_m","model":"gpt-5","status":"completed"}}`},
+			},
+		})
+		clientM, _ := newOpenAIResponsesTestClient(t, handlerMissing, "gpt-5", secret)
+		if _, err := clientM.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "hi")}}, nil); ErrorKindOf(err) != ErrKindInvalidToolArgs {
+			t.Fatalf("expected ErrKindInvalidToolArgs for missing call_id, got %v", err)
+		}
+	})
+
+	t.Run("per-part content backfill and typeless unknown item history round-trip safety", func(t *testing.T) {
+		handler := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Event: "response.output_item.added", Data: `{"type":"response.output_item.added","output_index":0,"item":{"id":"msg_parts","type":"message","role":"assistant","status":"in_progress","content":[]}}`},
+				// Part 0 streamed via delta; part 1 delivered only on output_item.done.
+				{Event: "response.output_text.delta", Data: `{"type":"response.output_text.delta","item_id":"msg_parts","output_index":0,"content_index":0,"delta":"part0 "}`},
+				{Event: "response.output_item.done", Data: `{"type":"response.output_item.done","output_index":0,"item":{"id":"msg_parts","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"part0 "},{"type":"output_text","text":"part1"}]}}`},
+				// Typeless unknown item must not produce invalid Kind=="" BlockProvider.
+				{Event: "response.output_item.done", Data: `{"type":"response.output_item.done","output_index":1,"item":{"id":"weird_1"}}`},
+				{Event: "response.completed", Data: `{"type":"response.completed","response":{"id":"resp_p","model":"gpt-5","status":"completed"}}`},
+			},
+		})
+		client, _ := newOpenAIResponsesTestClient(t, handler, "gpt-5", secret)
+		resp, err := client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "hi")}}, nil)
+		if err != nil {
+			t.Fatalf("Stream failed: %v", err)
+		}
+		if resp.Content != "part0 part1" {
+			t.Fatalf("Content = %q, want %q", resp.Content, "part0 part1")
+		}
+		// Persisted Message must round-trip cleanly through JSON Unmarshal.
+		msgBytes, err := json.Marshal(resp.Message())
+		if err != nil {
+			t.Fatalf("marshal Message: %v", err)
+		}
+		var reloaded Message
+		if err := json.Unmarshal(msgBytes, &reloaded); err != nil {
+			t.Fatalf("reloaded Message failed Unmarshal (invalid BlockProvider leaked): %v (json=%s)", err, msgBytes)
+		}
+	})
+
+	t.Run("error code takes precedence over generic type, unknown response.failed is retryable, and server cancel wraps context.Canceled", func(t *testing.T) {
+		handler := NewMockHandler(
+			// 1: 200 JSON with generic type=invalid_request_error + specific code=rate_limit_exceeded -> retryable ErrKindRateLimit.
+			MockStep{
+				StatusCode:  http.StatusOK,
+				ContentType: "application/json",
+				Body:        `{"error":{"type":"invalid_request_error","code":"rate_limit_exceeded","message":"quota"}}`,
+			},
+			// 2: SSE error with generic type=invalid_request_error + specific code=invalid_api_key -> ErrKindAuth.
+			MockStep{
+				Chunks: []MockChunk{
+					{Event: "error", Data: `{"type":"error","error":{"type":"invalid_request_error","code":"invalid_api_key","message":"bad key"}}`},
+				},
+			},
+			// 3: response.failed with unrecognized code -> retryable transient ErrKindStream.
+			MockStep{
+				Chunks: []MockChunk{
+					{Event: "response.failed", Data: `{"type":"response.failed","response":{"id":"resp_u","model":"gpt-5","status":"failed","error":{"code":"upstream_blip","message":"transient"}}}`},
+				},
+			},
+			// 4: response.cancelled wraps context.Canceled.
+			MockStep{
+				Chunks: []MockChunk{
+					{Event: "response.cancelled", Data: `{"type":"response.cancelled","response":{"id":"resp_c","model":"gpt-5","status":"cancelled"}}`},
+				},
+			},
+		)
+		client, _ := newOpenAIResponsesTestClient(t, handler, "gpt-5", secret)
+
+		if _, err := client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "1")}}, nil); ErrorKindOf(err) != ErrKindRateLimit || !IsRetryableError(err) {
+			t.Fatalf("case 1 expected retryable ErrKindRateLimit, got %v", err)
+		}
+		if _, err := client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "2")}}, nil); ErrorKindOf(err) != ErrKindAuth || IsRetryableError(err) {
+			t.Fatalf("case 2 expected non-retryable ErrKindAuth, got %v", err)
+		}
+		if _, err := client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "3")}}, nil); ErrorKindOf(err) != ErrKindStream || !IsRetryableError(err) {
+			t.Fatalf("case 3 expected retryable transient ErrKindStream, got %v", err)
+		}
+		if _, err := client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "4")}}, nil); ErrorKindOf(err) != ErrKindCanceled || !errors.Is(err, context.Canceled) {
+			t.Fatalf("case 4 expected ErrKindCanceled wrapping context.Canceled, got %v", err)
+		}
+	})
 }

@@ -243,7 +243,7 @@ func classifyHTTPError(proto Protocol, resp *http.Response, secret string) error
 		case ProtocolOpenAI:
 			kind = classifyOpenAIEventError(errType, errCode)
 		case ProtocolOpenAIResponses:
-			kind = classifyOpenAIResponsesEventError(errType, errCode)
+			kind = classifyOpenAIResponsesEventError(errCode, errType)
 		default:
 			kind = ErrKindStream
 		}

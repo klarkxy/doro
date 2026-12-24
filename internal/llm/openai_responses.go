@@ -89,6 +89,7 @@ type openAIResponsesTool struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description,omitempty"`
 	Parameters  json.RawMessage `json:"parameters,omitempty"`
+	Strict      *bool           `json:"strict,omitempty"`
 }
 
 type openAIResponsesMessageItem struct {
@@ -208,6 +209,13 @@ func (c *openAIResponsesClient) buildPayload(req Request) (openAIResponsesReques
 			Err:      err,
 		}
 	}
+	if len(req.StopSequences) > 0 {
+		return openAIResponsesRequest{}, &APIError{
+			Kind:     ErrKindBadRequest,
+			Protocol: ProtocolOpenAIResponses,
+			Message:  "stop_sequences is not supported by openai-responses protocol",
+		}
+	}
 
 	maxOutputTokens := req.MaxTokens
 	if maxOutputTokens <= 0 {
@@ -220,7 +228,6 @@ func (c *openAIResponsesClient) buildPayload(req Request) (openAIResponsesReques
 	}
 
 	input := make([]any, 0, len(req.Messages))
-	hasHistoryReasoning := false
 
 	for _, m := range req.Messages {
 		switch m.Role {
@@ -232,7 +239,7 @@ func (c *openAIResponsesClient) buildPayload(req Request) (openAIResponsesReques
 		case RoleUser:
 			var parts []openAIResponsesContentPart
 			for _, b := range m.Blocks {
-				if b.Type == BlockText {
+				if b.Type == BlockText && b.Text != "" {
 					parts = append(parts, openAIResponsesContentPart{
 						Type: "input_text",
 						Text: b.Text,
@@ -240,10 +247,7 @@ func (c *openAIResponsesClient) buildPayload(req Request) (openAIResponsesReques
 				}
 			}
 			if len(parts) == 0 {
-				parts = append(parts, openAIResponsesContentPart{
-					Type: "input_text",
-					Text: "",
-				})
+				continue
 			}
 			input = append(input, openAIResponsesMessageItem{
 				Type:    "message",
@@ -253,7 +257,6 @@ func (c *openAIResponsesClient) buildPayload(req Request) (openAIResponsesReques
 
 		case RoleAssistant:
 			fcMeta := extractResponsesFunctionCallMeta(m.Blocks)
-			startLen := len(input)
 			for _, b := range m.Blocks {
 				switch b.Type {
 				case BlockProvider:
@@ -264,9 +267,6 @@ func (c *openAIResponsesClient) buildPayload(req Request) (openAIResponsesReques
 						continue
 					}
 					if raw, ok := validOpenAIResponsesProviderItem(b.Provider); ok {
-						if strings.TrimSpace(b.Provider.Kind) == openAIResponsesProviderKindReasoning {
-							hasHistoryReasoning = true
-						}
 						input = append(input, raw)
 					}
 				case BlockThinking:
@@ -287,27 +287,26 @@ func (c *openAIResponsesClient) buildPayload(req Request) (openAIResponsesReques
 					if b.ToolCall == nil {
 						continue
 					}
+					callID := strings.TrimSpace(b.ToolCall.ID)
+					if callID == "" {
+						return openAIResponsesRequest{}, &APIError{
+							Kind:     ErrKindBadRequest,
+							Protocol: ProtocolOpenAIResponses,
+							Message:  fmt.Sprintf("assistant tool_call %q missing call_id for openai-responses", b.ToolCall.Name),
+						}
+					}
 					args := string(bytes.TrimSpace(b.ToolCall.Arguments))
 					if args == "" {
 						args = "{}"
 					}
 					input = append(input, openAIResponsesFunctionCallItem{
 						Type:      "function_call",
-						ID:        fcMeta[b.ToolCall.ID],
-						CallID:    b.ToolCall.ID,
+						ID:        fcMeta[callID],
+						CallID:    callID,
 						Name:      b.ToolCall.Name,
 						Arguments: args,
 					})
 				}
-			}
-			if len(input) == startLen {
-				input = append(input, openAIResponsesMessageItem{
-					Type: "message",
-					Role: "assistant",
-					Content: []openAIResponsesContentPart{
-						{Type: "output_text", Text: ""},
-					},
-				})
 			}
 
 		case RoleTool:
@@ -320,9 +319,17 @@ func (c *openAIResponsesClient) buildPayload(req Request) (openAIResponsesReques
 				}
 			}
 			for _, tr := range results {
+				callID := strings.TrimSpace(tr.ToolCallID)
+				if callID == "" {
+					return openAIResponsesRequest{}, &APIError{
+						Kind:     ErrKindBadRequest,
+						Protocol: ProtocolOpenAIResponses,
+						Message:  fmt.Sprintf("tool_result %q missing call_id for openai-responses", tr.Name),
+					}
+				}
 				input = append(input, openAIResponsesFunctionCallOutputItem{
 					Type:   "function_call_output",
-					CallID: tr.ToolCallID,
+					CallID: callID,
 					Output: tr.Content,
 				})
 			}
@@ -342,11 +349,17 @@ func (c *openAIResponsesClient) buildPayload(req Request) (openAIResponsesReques
 		if len(bytes.TrimSpace(params)) == 0 {
 			params = json.RawMessage(`{"type":"object","properties":{}}`)
 		}
+		// OpenAI /v1/responses FunctionTool.strict defaults to true server-side,
+		// which rejects optional tool properties (such as run_code's optional
+		// "inputs") unless every property is listed in "required". Explicitly set
+		// strict: false because ToolDef schemas are standard JSON Schema.
+		strictFalse := false
 		tools = append(tools, openAIResponsesTool{
 			Type:        "function",
 			Name:        t.Name,
 			Description: t.Description,
 			Parameters:  params,
+			Strict:      &strictFalse,
 		})
 	}
 
@@ -361,9 +374,12 @@ func (c *openAIResponsesClient) buildPayload(req Request) (openAIResponsesReques
 		}
 	}
 
+	// Request encrypted_content on any model not known to lack reasoning (including
+	// CapabilityUnknown gateway/aliased deployments) unless reasoning is explicitly
+	// turned off, so store:false multi-turn replay receives encrypted reasoning
+	// items from the very first turn.
 	var include []string
-	if !effNorm.IsOff() && !caps.Reasoning.IsUnsupported() &&
-		(effNorm.IsActive() || caps.Reasoning.IsSupported() || hasHistoryReasoning) {
+	if !effNorm.IsOff() && !caps.Reasoning.IsUnsupported() {
 		include = []string{"reasoning.encrypted_content"}
 	}
 
@@ -440,10 +456,10 @@ func (u *openAIResponsesUsage) toUsage() Usage {
 }
 
 type openAIResponsesResponseObj struct {
-	ID                string            `json:"id"`
-	Model             string            `json:"model"`
-	Status            string            `json:"status"`
-	Output            []json.RawMessage `json:"output"`
+	ID                string                `json:"id"`
+	Model             string                `json:"model"`
+	Status            string                `json:"status"`
+	Output            []json.RawMessage     `json:"output"`
 	Usage             *openAIResponsesUsage `json:"usage"`
 	IncompleteDetails *struct {
 		Reason string `json:"reason"`
@@ -477,6 +493,7 @@ type openAIResponsesOutputItem struct {
 
 type responsesItemState struct {
 	outputIndex       int
+	hasOutputIndex    bool
 	seq               int
 	itemID            string
 	itemType          string
@@ -489,8 +506,12 @@ type responsesItemState struct {
 	sawArgsDelta      bool
 	doneArgs          string
 	sawArgsDone       bool
-	itemArgs          string
+	addedArgs         string
+	doneItemArgs      string
+	hasDoneItemArgs   bool
 	itemDone          bool
+	emittedAddedDelta bool
+	pendingArgDeltas  []string
 	rawItem           json.RawMessage
 	hasEncrypted      bool
 	sawTextDelta      map[int]bool
@@ -498,6 +519,13 @@ type responsesItemState struct {
 	sawSummaryDelta   map[int]bool
 	sawReasoningDelta map[int]bool
 	toolCall          *ToolCall
+}
+
+func (st *responsesItemState) effectiveToolIndex() int {
+	if st.hasOutputIndex {
+		return st.outputIndex
+	}
+	return st.seq
 }
 
 func (c *openAIResponsesClient) consumeStream(ctx context.Context, body io.Reader, requestID string, emit func(Event) error, secret string) (Response, error) {
@@ -515,8 +543,23 @@ func (c *openAIResponsesClient) consumeStream(ctx context.Context, body io.Reade
 		incompleteReason string
 	)
 
+	bindOutputIndex := func(st *responsesItemState, idx int) {
+		if st.hasOutputIndex && st.outputIndex == idx {
+			byIndex[idx] = st
+			return
+		}
+		if st.hasOutputIndex && byIndex[st.outputIndex] == st {
+			delete(byIndex, st.outputIndex)
+		}
+		st.outputIndex = idx
+		st.hasOutputIndex = true
+		byIndex[idx] = st
+	}
+
 	registerItem := func(st *responsesItemState) {
-		byIndex[st.outputIndex] = st
+		if st.hasOutputIndex {
+			byIndex[st.outputIndex] = st
+		}
 		if st.itemID != "" {
 			byItemID[st.itemID] = st
 		}
@@ -525,15 +568,56 @@ func (c *openAIResponsesClient) consumeStream(ctx context.Context, body io.Reade
 		}
 	}
 
+	flushPendingFunctionCallDeltas := func(st *responsesItemState) error {
+		if st.itemType != "function_call" || st.callID == "" {
+			return nil
+		}
+		if !st.emittedAddedDelta {
+			st.emittedAddedDelta = true
+			if err := emitEvent(emit, Event{
+				Type:          EventToolCallDelta,
+				ToolCallIndex: st.effectiveToolIndex(),
+				ToolCallID:    st.callID,
+				ToolCallName:  st.name,
+			}); err != nil {
+				return err
+			}
+		}
+		if len(st.pendingArgDeltas) > 0 {
+			pending := st.pendingArgDeltas
+			st.pendingArgDeltas = nil
+			for _, d := range pending {
+				if err := emitEvent(emit, Event{
+					Type:           EventToolCallDelta,
+					ToolCallIndex:  st.effectiveToolIndex(),
+					ToolCallID:     st.callID,
+					ToolCallName:   st.name,
+					ArgumentsDelta: d,
+				}); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	// findItem looks up an existing item without ever merging a mismatched itemID
+	// into another item occupying the same output_index.
 	findItem := func(itemID string, outputIndex *int) *responsesItemState {
 		if itemID != "" {
 			if st, ok := byItemID[itemID]; ok {
+				if outputIndex != nil && !st.hasOutputIndex {
+					bindOutputIndex(st, *outputIndex)
+				}
 				return st
 			}
 		}
 		if outputIndex != nil {
 			if st, ok := byIndex[*outputIndex]; ok {
-				if itemID != "" && st.itemID == "" {
+				if itemID != "" {
+					if st.itemID != "" && st.itemID != itemID {
+						return nil
+					}
 					st.itemID = itemID
 					byItemID[itemID] = st
 				}
@@ -553,6 +637,9 @@ func (c *openAIResponsesClient) consumeStream(ctx context.Context, body io.Reade
 				if itemType != "" && st.itemType == "" {
 					st.itemType = itemType
 				}
+				if outputIndex != nil && !st.hasOutputIndex {
+					bindOutputIndex(st, *outputIndex)
+				}
 				return st
 			}
 		}
@@ -565,21 +652,25 @@ func (c *openAIResponsesClient) consumeStream(ctx context.Context, body io.Reade
 				if itemType != "" && st.itemType == "" {
 					st.itemType = itemType
 				}
+				if outputIndex != nil && !st.hasOutputIndex {
+					bindOutputIndex(st, *outputIndex)
+				}
 				return st
 			}
 		}
-		idx := len(items)
 		if outputIndex != nil {
-			idx = *outputIndex
+			idx := *outputIndex
 			if existing, ok := byIndex[idx]; ok {
-				if itemID != "" && existing.itemID != "" && existing.itemID != itemID {
-					// Distinct item_id reusing an index: allocate separate state.
+				if (itemID != "" && existing.itemID != "" && existing.itemID != itemID) ||
+					(callID != "" && existing.callID != "" && existing.callID != callID) {
+					// Distinct item reusing an index: allocate separate state.
 					st := &responsesItemState{
-						outputIndex: idx,
-						seq:         len(items),
-						itemID:      itemID,
-						callID:      callID,
-						itemType:    itemType,
+						outputIndex:    idx,
+						hasOutputIndex: true,
+						seq:            len(items),
+						itemID:         itemID,
+						callID:         callID,
+						itemType:       itemType,
 					}
 					items = append(items, st)
 					registerItem(st)
@@ -597,13 +688,26 @@ func (c *openAIResponsesClient) consumeStream(ctx context.Context, body io.Reade
 				registerItem(existing)
 				return existing
 			}
+			st := &responsesItemState{
+				outputIndex:    idx,
+				hasOutputIndex: true,
+				seq:            len(items),
+				itemID:         itemID,
+				callID:         callID,
+				itemType:       itemType,
+			}
+			items = append(items, st)
+			registerItem(st)
+			return st
 		}
+
+		// No authoritative output_index yet: track by seq/itemID/callID only and
+		// do NOT publish a guessed index into byIndex.
 		st := &responsesItemState{
-			outputIndex: idx,
-			seq:         len(items),
-			itemID:      itemID,
-			callID:      callID,
-			itemType:    itemType,
+			seq:      len(items),
+			itemID:   itemID,
+			callID:   callID,
+			itemType: itemType,
 		}
 		items = append(items, st)
 		registerItem(st)
@@ -627,7 +731,7 @@ func (c *openAIResponsesClient) consumeStream(ctx context.Context, body io.Reade
 		})
 	}
 
-	reconcileOutputItem := func(outputIndex *int, raw json.RawMessage, isDone bool, fromTerminal bool) error {
+	reconcileOutputItem := func(outputIndex *int, raw json.RawMessage, isDone, fromTerminal, terminalCompleted bool) error {
 		trimmed := bytes.TrimSpace(raw)
 		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 			return nil
@@ -635,16 +739,18 @@ func (c *openAIResponsesClient) consumeStream(ctx context.Context, body io.Reade
 		var item openAIResponsesOutputItem
 		if err := json.Unmarshal(trimmed, &item); err != nil {
 			return &APIError{
-				Kind:     ErrKindStream,
-				Protocol: ProtocolOpenAIResponses,
-				Message:  "failed to decode OpenAI Responses output item",
-				Err:      err,
+				Kind:      ErrKindStream,
+				Protocol:  ProtocolOpenAIResponses,
+				RequestID: RedactSecrets(requestID, secret),
+				Message:   "failed to decode OpenAI Responses output item",
+				Err:       err,
 			}
 		}
-		st := getOrCreateItem(item.ID, item.CallID, item.Type, outputIndex)
+		itemType := strings.TrimSpace(item.Type)
+		st := getOrCreateItem(item.ID, item.CallID, itemType, outputIndex)
 		if item.Status != "" {
 			st.status = item.Status
-		} else if isDone && !fromTerminal && strings.EqualFold(strings.TrimSpace(st.status), "in_progress") {
+		} else if isDone && (!fromTerminal || terminalCompleted) && strings.EqualFold(strings.TrimSpace(st.status), "in_progress") {
 			st.status = "completed"
 		}
 		if item.Name != "" {
@@ -659,32 +765,56 @@ func (c *openAIResponsesClient) consumeStream(ctx context.Context, body io.Reade
 			byItemID[item.ID] = st
 		}
 		if isDone {
-			if !fromTerminal || item.Status == "completed" {
+			statusLower := strings.ToLower(strings.TrimSpace(item.Status))
+			if !fromTerminal {
+				st.itemDone = true
+			} else if statusLower == "completed" || (terminalCompleted && statusLower != "incomplete" && statusLower != "in_progress") {
 				st.itemDone = true
 			}
 		}
 
-		switch item.Type {
+		switch itemType {
 		case "message":
-			if isDone && st.textBuf.Len() == 0 {
-				var backfill strings.Builder
-				for _, part := range item.Content {
+			if isDone {
+				for idx, part := range item.Content {
 					switch part.Type {
 					case "output_text", "text":
-						backfill.WriteString(part.Text)
+						if part.Text == "" {
+							continue
+						}
+						if st.sawTextDelta == nil {
+							st.sawTextDelta = make(map[int]bool)
+						}
+						if !st.sawTextDelta[idx] {
+							st.sawTextDelta[idx] = true
+							st.textBuf.WriteString(part.Text)
+							textBuf.WriteString(part.Text)
+							if err := emitEvent(emit, Event{
+								Type: EventTextDelta,
+								Text: part.Text,
+							}); err != nil {
+								return err
+							}
+						}
 					case "refusal":
-						backfill.WriteString(firstNonEmpty(part.Refusal, part.Text))
-					}
-				}
-				if backfill.Len() > 0 {
-					s := backfill.String()
-					st.textBuf.WriteString(s)
-					textBuf.WriteString(s)
-					if err := emitEvent(emit, Event{
-						Type: EventTextDelta,
-						Text: s,
-					}); err != nil {
-						return err
+						s := firstNonEmpty(part.Refusal, part.Text)
+						if s == "" {
+							continue
+						}
+						if st.sawRefusalDelta == nil {
+							st.sawRefusalDelta = make(map[int]bool)
+						}
+						if !st.sawRefusalDelta[idx] {
+							st.sawRefusalDelta[idx] = true
+							st.textBuf.WriteString(s)
+							textBuf.WriteString(s)
+							if err := emitEvent(emit, Event{
+								Type: EventTextDelta,
+								Text: s,
+							}); err != nil {
+								return err
+							}
+						}
 					}
 				}
 			}
@@ -701,50 +831,64 @@ func (c *openAIResponsesClient) consumeStream(ctx context.Context, body io.Reade
 					}
 				}
 			}
-			if isDone && st.thinkingBuf.Len() == 0 {
-				var backfill strings.Builder
-				for _, sp := range item.Summary {
-					if sp.Text != "" {
-						backfill.WriteString(sp.Text)
+			if isDone {
+				for idx, sp := range item.Summary {
+					if sp.Text == "" {
+						continue
 					}
-				}
-				if backfill.Len() == 0 {
-					for _, cp := range item.Content {
-						if cp.Text != "" {
-							backfill.WriteString(cp.Text)
+					if st.sawSummaryDelta == nil {
+						st.sawSummaryDelta = make(map[int]bool)
+					}
+					if !st.sawSummaryDelta[idx] {
+						st.sawSummaryDelta[idx] = true
+						st.thinkingBuf.WriteString(sp.Text)
+						thinkingBuf.WriteString(sp.Text)
+						if err := emitEvent(emit, Event{
+							Type:     EventThinkingDelta,
+							Thinking: sp.Text,
+						}); err != nil {
+							return err
 						}
 					}
 				}
-				if backfill.Len() > 0 {
-					s := backfill.String()
-					st.thinkingBuf.WriteString(s)
-					thinkingBuf.WriteString(s)
-					if err := emitEvent(emit, Event{
-						Type:     EventThinkingDelta,
-						Thinking: s,
-					}); err != nil {
-						return err
+				for idx, cp := range item.Content {
+					if cp.Text == "" {
+						continue
+					}
+					if st.sawReasoningDelta == nil {
+						st.sawReasoningDelta = make(map[int]bool)
+					}
+					if !st.sawReasoningDelta[idx] {
+						st.sawReasoningDelta[idx] = true
+						st.thinkingBuf.WriteString(cp.Text)
+						thinkingBuf.WriteString(cp.Text)
+						if err := emitEvent(emit, Event{
+							Type:     EventThinkingDelta,
+							Thinking: cp.Text,
+						}); err != nil {
+							return err
+						}
 					}
 				}
 			}
 
 		case "function_call":
 			if item.Arguments != "" {
-				st.itemArgs = item.Arguments
+				if isDone {
+					st.doneItemArgs = item.Arguments
+					st.hasDoneItemArgs = true
+				} else {
+					st.addedArgs = item.Arguments
+				}
 			}
-			if !isDone && !fromTerminal {
-				if err := emitEvent(emit, Event{
-					Type:          EventToolCallDelta,
-					ToolCallIndex: st.outputIndex,
-					ToolCallID:    firstNonEmpty(st.callID, st.itemID),
-					ToolCallName:  st.name,
-				}); err != nil {
+			if !fromTerminal {
+				if err := flushPendingFunctionCallDeltas(st); err != nil {
 					return err
 				}
 			}
 
 		default:
-			if isValidJSONObject(trimmed) {
+			if itemType != "" && isValidJSONObject(trimmed) {
 				if len(st.rawItem) == 0 || !fromTerminal {
 					st.rawItem = cloneRawMessage(trimmed)
 				}
@@ -832,7 +976,7 @@ func (c *openAIResponsesClient) consumeStream(ctx context.Context, body io.Reade
 			}
 			code := firstNonEmpty(errCode, errType)
 			return Response{}, &APIError{
-				Kind:      classifyOpenAIResponsesEventError(errType, errCode),
+				Kind:      classifyOpenAIResponsesEventError(errCode, errType),
 				Protocol:  ProtocolOpenAIResponses,
 				Code:      RedactSecrets(code, secret),
 				Message:   RedactSecrets(firstNonEmpty(errMsg, "stream error event"), secret),
@@ -870,7 +1014,7 @@ func (c *openAIResponsesClient) consumeStream(ctx context.Context, body io.Reade
 					Err:       err,
 				}
 			}
-			if err := reconcileOutputItem(ev.OutputIndex, ev.Item, false, false); err != nil {
+			if err := reconcileOutputItem(ev.OutputIndex, ev.Item, false, false, false); err != nil {
 				return Response{}, err
 			}
 
@@ -888,7 +1032,7 @@ func (c *openAIResponsesClient) consumeStream(ctx context.Context, body io.Reade
 					Err:       err,
 				}
 			}
-			if err := reconcileOutputItem(ev.OutputIndex, ev.Item, true, false); err != nil {
+			if err := reconcileOutputItem(ev.OutputIndex, ev.Item, true, false, false); err != nil {
 				return Response{}, err
 			}
 
@@ -1182,15 +1326,23 @@ func (c *openAIResponsesClient) consumeStream(ctx context.Context, body io.Reade
 			}
 			st.sawArgsDelta = true
 			st.argsBuf.WriteString(ev.Delta)
-			// Observe fragment only; NEVER emit EventToolCallReady before atomic stream-end validation.
-			if err := emitEvent(emit, Event{
-				Type:           EventToolCallDelta,
-				ToolCallIndex:  st.outputIndex,
-				ToolCallID:     firstNonEmpty(st.callID, st.itemID),
-				ToolCallName:   st.name,
-				ArgumentsDelta: ev.Delta,
-			}); err != nil {
-				return Response{}, err
+			// Observe fragment only; NEVER emit EventToolCallReady before atomic stream-end validation,
+			// and hold delta emission until call_id is known so ToolCallID is always consistent.
+			if st.callID == "" {
+				st.pendingArgDeltas = append(st.pendingArgDeltas, ev.Delta)
+			} else {
+				if err := flushPendingFunctionCallDeltas(st); err != nil {
+					return Response{}, err
+				}
+				if err := emitEvent(emit, Event{
+					Type:           EventToolCallDelta,
+					ToolCallIndex:  st.effectiveToolIndex(),
+					ToolCallID:     st.callID,
+					ToolCallName:   st.name,
+					ArgumentsDelta: ev.Delta,
+				}); err != nil {
+					return Response{}, err
+				}
 			}
 
 		case "response.function_call_arguments.done":
@@ -1237,49 +1389,50 @@ func (c *openAIResponsesClient) consumeStream(ctx context.Context, body io.Reade
 					Err:       err,
 				}
 			}
+			if ev.Response == nil {
+				return Response{}, &APIError{
+					Kind:      ErrKindStream,
+					Protocol:  ProtocolOpenAIResponses,
+					RequestID: RedactSecrets(requestID, secret),
+					Message:   fmt.Sprintf("%s missing response object", evType),
+				}
+			}
 			if evType == "response.completed" {
 				terminalStatus = "completed"
 			} else {
 				terminalStatus = "incomplete"
 			}
-			if ev.Response != nil {
-				if ev.Response.Model != "" {
-					resp.Model = ev.Response.Model
-				}
-				if ev.Response.Status != "" {
-					switch strings.ToLower(strings.TrimSpace(ev.Response.Status)) {
-					case "incomplete":
-						terminalStatus = "incomplete"
-					case "failed":
-						if err := emitUsageIfPresent(ev.Response.Usage); err != nil {
-							return Response{}, err
-						}
-						return Response{}, responsesFailedError(ev.Response, requestID, secret)
-					case "cancelled", "canceled":
-						if err := emitUsageIfPresent(ev.Response.Usage); err != nil {
-							return Response{}, err
-						}
-						return Response{}, &APIError{
-							Kind:      ErrKindCanceled,
-							Protocol:  ProtocolOpenAIResponses,
-							RequestID: RedactSecrets(requestID, secret),
-							Message:   "response canceled",
-							Err:       ctx.Err(),
-						}
-					}
-				}
-				if ev.Response.IncompleteDetails != nil {
-					incompleteReason = strings.ToLower(strings.TrimSpace(ev.Response.IncompleteDetails.Reason))
-				}
-				for i, rawItem := range ev.Response.Output {
-					idx := i
-					if err := reconcileOutputItem(&idx, rawItem, true, true); err != nil {
+			if ev.Response.Model != "" {
+				resp.Model = ev.Response.Model
+			}
+			if ev.Response.Status != "" {
+				switch strings.ToLower(strings.TrimSpace(ev.Response.Status)) {
+				case "incomplete":
+					terminalStatus = "incomplete"
+				case "failed":
+					if err := emitUsageIfPresent(ev.Response.Usage); err != nil {
 						return Response{}, err
 					}
+					return Response{}, responsesFailedError(ev.Response, requestID, secret)
+				case "cancelled", "canceled":
+					if err := emitUsageIfPresent(ev.Response.Usage); err != nil {
+						return Response{}, err
+					}
+					return Response{}, responsesCanceledError(ctx, requestID, secret)
 				}
-				if err := emitUsageIfPresent(ev.Response.Usage); err != nil {
+			}
+			if ev.Response.IncompleteDetails != nil {
+				incompleteReason = strings.ToLower(strings.TrimSpace(ev.Response.IncompleteDetails.Reason))
+			}
+			terminalCompleted := terminalStatus == "completed"
+			for i, rawItem := range ev.Response.Output {
+				idx := i
+				if err := reconcileOutputItem(&idx, rawItem, true, true, terminalCompleted); err != nil {
 					return Response{}, err
 				}
+			}
+			if err := emitUsageIfPresent(ev.Response.Usage); err != nil {
+				return Response{}, err
 			}
 			// Terminal event reached; finish stream cleanly without requiring trailing [DONE].
 			goto finalize
@@ -1320,13 +1473,7 @@ func (c *openAIResponsesClient) consumeStream(ctx context.Context, body io.Reade
 					return Response{}, err
 				}
 			}
-			return Response{}, &APIError{
-				Kind:      ErrKindCanceled,
-				Protocol:  ProtocolOpenAIResponses,
-				RequestID: RedactSecrets(requestID, secret),
-				Message:   "response canceled",
-				Err:       ctx.Err(),
-			}
+			return Response{}, responsesCanceledError(ctx, requestID, secret)
 
 		default:
 			// Ignore informational lifecycle/annotation events such as
@@ -1337,7 +1484,10 @@ func (c *openAIResponsesClient) consumeStream(ctx context.Context, body io.Reade
 
 finalize:
 	sort.Slice(items, func(i, j int) bool {
-		if items[i].outputIndex != items[j].outputIndex {
+		if items[i].hasOutputIndex != items[j].hasOutputIndex {
+			return items[i].hasOutputIndex
+		}
+		if items[i].hasOutputIndex && items[i].outputIndex != items[j].outputIndex {
 			return items[i].outputIndex < items[j].outputIndex
 		}
 		return items[i].seq < items[j].seq
@@ -1362,7 +1512,7 @@ finalize:
 				Kind:      ErrKindInvalidToolArgs,
 				Protocol:  ProtocolOpenAIResponses,
 				RequestID: RedactSecrets(requestID, secret),
-				Message:   fmt.Sprintf("incomplete function_call %q (output_index=%d, call_id=%q)", st.name, st.outputIndex, st.callID),
+				Message:   fmt.Sprintf("incomplete function_call %q (output_index=%d, call_id=%q)", st.name, st.effectiveToolIndex(), st.callID),
 			}
 		}
 		if strings.TrimSpace(st.name) == "" {
@@ -1370,27 +1520,33 @@ finalize:
 				Kind:      ErrKindInvalidToolArgs,
 				Protocol:  ProtocolOpenAIResponses,
 				RequestID: RedactSecrets(requestID, secret),
-				Message:   fmt.Sprintf("function_call at output_index %d (call_id=%q) missing function name", st.outputIndex, st.callID),
+				Message:   fmt.Sprintf("function_call at output_index %d (call_id=%q) missing function name", st.effectiveToolIndex(), st.callID),
 			}
 		}
-		callID := firstNonEmpty(st.callID, st.itemID)
+		callID := strings.TrimSpace(st.callID)
 		if callID == "" {
 			return Response{}, &APIError{
 				Kind:      ErrKindInvalidToolArgs,
 				Protocol:  ProtocolOpenAIResponses,
 				RequestID: RedactSecrets(requestID, secret),
-				Message:   fmt.Sprintf("function_call %q (output_index=%d) missing call_id", st.name, st.outputIndex),
+				Message:   fmt.Sprintf("function_call %q (output_index=%d) missing call_id", st.name, st.effectiveToolIndex()),
 			}
 		}
 
+		// Prefer authoritative completed arguments (output_item.done / response.completed.output,
+		// then function_call_arguments.done) over raw streamed fragments so throttled/partial
+		// deltas never override the final snapshot, while still validating raw deltas when no
+		// completion snapshot was sent.
 		var rawArgs string
 		switch {
-		case st.sawArgsDelta:
-			rawArgs = st.argsBuf.String()
+		case st.hasDoneItemArgs:
+			rawArgs = st.doneItemArgs
 		case st.sawArgsDone:
 			rawArgs = st.doneArgs
+		case st.sawArgsDelta:
+			rawArgs = st.argsBuf.String()
 		default:
-			rawArgs = st.itemArgs
+			rawArgs = st.addedArgs
 		}
 		validArgs, err := validateToolArguments(rawArgs)
 		if err != nil {
@@ -1398,7 +1554,7 @@ finalize:
 				Kind:      ErrKindInvalidToolArgs,
 				Protocol:  ProtocolOpenAIResponses,
 				RequestID: RedactSecrets(requestID, secret),
-				Message:   fmt.Sprintf("function_call %q (output_index=%d, call_id=%q): %v", st.name, st.outputIndex, callID, err),
+				Message:   fmt.Sprintf("function_call %q (output_index=%d, call_id=%q): %v", st.name, st.effectiveToolIndex(), callID, err),
 			}
 		}
 
@@ -1410,6 +1566,13 @@ finalize:
 		validated = append(validated, validatedCall{item: st, call: tc})
 	}
 
+	// Flush any held function_call deltas whose call_id arrived only in terminal output.
+	for _, vc := range validated {
+		if err := flushPendingFunctionCallDeltas(vc.item); err != nil {
+			return Response{}, err
+		}
+	}
+
 	for _, vc := range validated {
 		tcStored := vc.call.Clone()
 		vc.item.toolCall = &tcStored
@@ -1417,7 +1580,7 @@ finalize:
 		tcCopy := vc.call.Clone()
 		if err := emitEvent(emit, Event{
 			Type:          EventToolCallReady,
-			ToolCallIndex: vc.item.outputIndex,
+			ToolCallIndex: vc.item.effectiveToolIndex(),
 			ToolCallID:    tcCopy.ID,
 			ToolCallName:  tcCopy.Name,
 			ToolCall:      &tcCopy,
@@ -1501,8 +1664,17 @@ func assembleOpenAIResponsesBlocks(items []*responsesItemState, fallbackText, fa
 				}
 			}
 		default:
-			if len(bytes.TrimSpace(st.rawItem)) > 0 && isValidJSONObject(st.rawItem) {
-				out = append(out, ProviderBlock(ProtocolOpenAIResponses, st.itemType, st.rawItem))
+			kind := strings.TrimSpace(st.itemType)
+			if kind == "" {
+				continue
+			}
+			candidate := &ProviderPayload{
+				Protocol: ProtocolOpenAIResponses,
+				Kind:     kind,
+				Data:     st.rawItem,
+			}
+			if raw, ok := validOpenAIResponsesProviderItem(candidate); ok {
+				out = append(out, ProviderBlock(ProtocolOpenAIResponses, kind, raw))
 			}
 		}
 	}
@@ -1510,32 +1682,13 @@ func assembleOpenAIResponsesBlocks(items []*responsesItemState, fallbackText, fa
 }
 
 func buildReasoningProviderPayload(st *responsesItemState) json.RawMessage {
-	if len(bytes.TrimSpace(st.rawItem)) > 0 && isValidJSONObject(st.rawItem) {
-		return cloneRawMessage(bytes.TrimSpace(st.rawItem))
-	}
-	// If only deltas arrived without an output_item.added/done raw object, preserve
-	// the item only when it has a server item ID or summary text.
-	if st.itemID == "" && st.thinkingBuf.Len() == 0 {
+	// Under stateless store:false mode, only reasoning items carrying non-empty
+	// encrypted_content can be replayed safely without referencing unstored rs_* IDs.
+	raw := bytes.TrimSpace(st.rawItem)
+	if !st.hasEncrypted || len(raw) == 0 || !isValidJSONObject(raw) {
 		return nil
 	}
-	item := map[string]any{
-		"type": "reasoning",
-	}
-	if st.itemID != "" {
-		item["id"] = st.itemID
-	}
-	if st.thinkingBuf.Len() > 0 {
-		item["summary"] = []map[string]string{
-			{"type": "summary_text", "text": st.thinkingBuf.String()},
-		}
-	} else {
-		item["summary"] = []any{}
-	}
-	b, err := json.Marshal(item)
-	if err != nil {
-		return nil
-	}
-	return b
+	return cloneRawMessage(raw)
 }
 
 func extractResponsesFunctionCallMeta(blocks []ContentBlock) map[string]string {
@@ -1577,12 +1730,30 @@ func validOpenAIResponsesProviderItem(p *ProviderPayload) (json.RawMessage, bool
 		return nil, false
 	}
 	var hdr struct {
-		Type string `json:"type"`
+		Type             string `json:"type"`
+		EncryptedContent string `json:"encrypted_content"`
 	}
 	if err := json.Unmarshal(raw, &hdr); err != nil || strings.TrimSpace(hdr.Type) != kind {
 		return nil, false
 	}
+	if kind == openAIResponsesProviderKindReasoning && strings.TrimSpace(hdr.EncryptedContent) == "" {
+		return nil, false
+	}
 	return cloneRawMessage(raw), true
+}
+
+func responsesCanceledError(ctx context.Context, requestID, secret string) error {
+	cause := ctx.Err()
+	if cause == nil {
+		cause = context.Canceled
+	}
+	return &APIError{
+		Kind:      ErrKindCanceled,
+		Protocol:  ProtocolOpenAIResponses,
+		RequestID: RedactSecrets(requestID, secret),
+		Message:   "response canceled",
+		Err:       cause,
+	}
 }
 
 func responsesFailedError(r *openAIResponsesResponseObj, requestID, secret string) error {
@@ -1593,12 +1764,17 @@ func responsesFailedError(r *openAIResponsesResponseObj, requestID, secret strin
 		errMsg = r.Error.Message
 	}
 	code := firstNonEmpty(errCode, errType)
+	kind := classifyOpenAIResponsesEventError(errCode, errType)
 	return &APIError{
-		Kind:      classifyOpenAIResponsesEventError(errType, errCode),
+		Kind:      kind,
 		Protocol:  ProtocolOpenAIResponses,
 		Code:      RedactSecrets(code, secret),
 		Message:   RedactSecrets(firstNonEmpty(errMsg, "response failed"), secret),
 		RequestID: RedactSecrets(requestID, secret),
+		// Unrecognized/absent response.failed codes default to transient upstream
+		// stream failures so callers can retry safely, while explicit auth/bad_request
+		// codes remain non-retryable.
+		Transient: kind == ErrKindStream,
 	}
 }
 
@@ -1618,8 +1794,10 @@ func classifyOpenAIResponsesEventError(codes ...string) ErrorKind {
 			return ErrKindRateLimit
 		case "invalid_request_error", "bad_request", "context_length_exceeded", "model_not_found", "invalid_model", "invalid_prompt", "unsupported_parameter", "invalid_value":
 			return ErrKindBadRequest
-		case "server_error", "overloaded", "overloaded_error", "service_unavailable", "internal_error", "engine_overloaded", "model_error":
+		case "server_error", "overloaded", "overloaded_error", "service_unavailable", "internal_error", "engine_overloaded", "model_error", "model_overloaded", "temporarily_unavailable":
 			return ErrKindServer
+		case "timeout", "request_timeout", "gateway_timeout", "upstream_timeout":
+			return ErrKindNetwork
 		}
 	}
 	return ErrKindStream

@@ -231,7 +231,7 @@ func detectProtocolStrict(baseURL, model string) Protocol {
 		if strings.Contains(p, "/messages") || strings.Contains(h, "anthropic") {
 			return ProtocolAnthropic
 		}
-		if strings.HasSuffix(p, "/responses") || strings.Contains(p, "/v1/responses") {
+		if strings.HasSuffix(p, "/responses") {
 			return ProtocolOpenAIResponses
 		}
 		if strings.Contains(p, "/chat/completions") || strings.Contains(h, "openai") {

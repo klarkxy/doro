@@ -374,13 +374,17 @@ func (r *lineEventRenderer) Handle(ev agent.Event) error {
 	case agent.EventLimitReminder:
 		r.finishTextLine()
 		if lr := ev.LimitReminder; lr != nil {
+			isPureStep := len(lr.Reasons) <= 1 && (lr.Reason == "" || lr.Reason == agent.LimitReminderReasonStepLimit || lr.Reason == "max_steps") && lr.MaxSteps > 0
+			isPureContext := len(lr.Reasons) <= 1 && lr.Reason == agent.LimitReminderReasonContextLimit
 			switch {
-			case lr.Reason == agent.LimitReminderReasonContextLimit:
+			case isPureContext:
 				fmt.Fprintf(r.stderr, "[context_limit] %s\n", lr.Message)
-			case lr.FinalStep:
+			case isPureStep && lr.FinalStep:
 				fmt.Fprintf(r.stderr, "[limit_reminder] final step (%d/%d): tools disabled, synthesizing final answer\n", lr.Step, lr.MaxSteps)
-			default:
+			case isPureStep:
 				fmt.Fprintf(r.stderr, "[limit_reminder] step %d/%d (%d remaining): converging to final answer\n", lr.Step, lr.MaxSteps, lr.RemainingSteps)
+			default:
+				fmt.Fprintf(r.stderr, "[limit_reminder] %s\n", lr.Message)
 			}
 		}
 
@@ -416,7 +420,11 @@ func (r *lineEventRenderer) Handle(ev agent.Event) error {
 		r.finishTextLine()
 		if te := ev.TurnEnd; te != nil {
 			if te.Usage != nil && !te.Usage.IsEmpty() {
-				fmt.Fprintf(r.stderr, "[usage] %s\n", formatUsageSummary(te.Model, *te.Usage))
+				summary := formatUsageSummary(te.Model, *te.Usage)
+				if te.UsageCoverage != nil && te.UsageCoverage.Status == agent.UsageCoveragePartial {
+					summary += fmt.Sprintf(" coverage=partial(%d/%d)", te.UsageCoverage.ReportedSteps, te.UsageCoverage.TotalSteps)
+				}
+				fmt.Fprintf(r.stderr, "[usage] %s\n", summary)
 			}
 			if te.Notice != "" {
 				fmt.Fprintf(r.stderr, "[notice] %s\n", te.Notice)

@@ -394,6 +394,13 @@ func buildPromptResponse(turnRes agent.TurnResult, state *turnEmitState) (acpsdk
 			}
 		}
 	}
+	cov := turnRes.UsageCoverage
+	if cov == nil && state.lastTurnEnd != nil {
+		cov = state.lastTurnEnd.UsageCoverage
+	}
+	if cov != nil {
+		meta["doro_usage_coverage"] = cov
+	}
 	if len(meta) > 0 {
 		if encoded, err := acpsdk.NewMeta(meta); err == nil {
 			resp.Meta = encoded

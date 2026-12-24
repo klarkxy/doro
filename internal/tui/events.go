@@ -574,13 +574,14 @@ func (c *TUIConsumer) Consume(ev WindowEvent) error {
 		}
 		if lr := ev.LimitReminder; lr != nil {
 			var msg string
+			isPureStep := len(lr.Reasons) <= 1 && (lr.Reason == "" || lr.Reason == agent.LimitReminderReasonStepLimit || lr.Reason == "max_steps") && lr.MaxSteps > 0
 			switch {
-			case lr.Reason == agent.LimitReminderReasonContextLimit:
-				msg = lr.Message
-			case lr.FinalStep:
+			case isPureStep && lr.FinalStep:
 				msg = fmt.Sprintf("final step (%d/%d): wrapping up", lr.Step, lr.MaxSteps)
-			default:
+			case isPureStep:
 				msg = fmt.Sprintf("step %d/%d (%d remaining)", lr.Step, lr.MaxSteps, lr.RemainingSteps)
+			default:
+				msg = lr.Message
 			}
 			return c.renderer.WriteLine(c.renderer.RenderSystemNotice(ev.FloorDepth, msg))
 		}
@@ -901,15 +902,16 @@ func (p *PlainConsumer) Consume(ev WindowEvent) error {
 			return err
 		}
 		if lr := ev.LimitReminder; lr != nil {
+			isPureStep := len(lr.Reasons) <= 1 && (lr.Reason == "" || lr.Reason == agent.LimitReminderReasonStepLimit || lr.Reason == "max_steps") && lr.MaxSteps > 0
 			switch {
-			case lr.Reason == agent.LimitReminderReasonContextLimit:
-				_, err := fmt.Fprintf(p.stderr, "%s%s\n", FloorIndent(ev.FloorDepth), lr.Message)
-				return err
-			case lr.FinalStep:
+			case isPureStep && lr.FinalStep:
 				_, err := fmt.Fprintf(p.stderr, "%sfinal step (%d/%d): wrapping up\n", FloorIndent(ev.FloorDepth), lr.Step, lr.MaxSteps)
 				return err
-			default:
+			case isPureStep:
 				_, err := fmt.Fprintf(p.stderr, "%sstep %d/%d (%d remaining)\n", FloorIndent(ev.FloorDepth), lr.Step, lr.MaxSteps, lr.RemainingSteps)
+				return err
+			default:
+				_, err := fmt.Fprintf(p.stderr, "%s%s\n", FloorIndent(ev.FloorDepth), lr.Message)
 				return err
 			}
 		}

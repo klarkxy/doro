@@ -566,9 +566,12 @@ func buildContextLimitReminder(stepNum int, est ContextEstimate, pruned bool) Li
 	if pruned {
 		qualifier = "even after pruning removable historical thinking blocks"
 	}
+	estCopy := est
 	return LimitReminderEvent{
-		Reason: LimitReminderReasonContextLimit,
-		Step:   stepNum,
+		Reason:           LimitReminderReasonContextLimit,
+		Reasons:          []string{LimitReminderReasonContextLimit},
+		Step:             stepNum,
+		ContextOccupancy: &estCopy,
 		Message: fmt.Sprintf(
 			"[System context limit notice] Context window occupancy is ~%d%% (%d / %d available tokens, window %d) %s. Stop further exploration and synthesize your concise final answer now.",
 			pct, est.EstimatedTokens, est.AvailableWindow, est.ContextWindow, qualifier,

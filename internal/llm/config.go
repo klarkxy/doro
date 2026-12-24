@@ -17,9 +17,10 @@ import (
 type Protocol string
 
 const (
-	ProtocolAuto      Protocol = "auto"
-	ProtocolAnthropic Protocol = "anthropic"
-	ProtocolOpenAI    Protocol = "openai"
+	ProtocolAuto            Protocol = "auto"
+	ProtocolAnthropic       Protocol = "anthropic"
+	ProtocolOpenAI          Protocol = "openai"
+	ProtocolOpenAIResponses Protocol = "openai-responses"
 )
 
 // DefaultTimeout is the default HTTP client timeout applied when none is configured.
@@ -136,11 +137,11 @@ func (c Config) Validate() error {
 func (c Config) validateBase() error {
 	proto := Protocol(strings.ToLower(strings.TrimSpace(string(c.Protocol))))
 	switch proto {
-	case "", ProtocolAuto, ProtocolAnthropic, ProtocolOpenAI:
+	case "", ProtocolAuto, ProtocolAnthropic, ProtocolOpenAI, ProtocolOpenAIResponses:
 	default:
 		return &ConfigError{
 			Field:   "protocol",
-			Message: fmt.Sprintf("unsupported protocol %q (expected %q, %q, or %q)", c.Protocol, ProtocolAnthropic, ProtocolOpenAI, ProtocolAuto),
+			Message: fmt.Sprintf("unsupported protocol %q (expected %q, %q, %q, or %q)", c.Protocol, ProtocolAnthropic, ProtocolOpenAI, ProtocolOpenAIResponses, ProtocolAuto),
 		}
 	}
 
@@ -201,15 +202,17 @@ func (c Config) validateBase() error {
 	return nil
 }
 
-// ResolvedProtocol returns the concrete wire protocol (ProtocolAnthropic or
-// ProtocolOpenAI), applying deterministic auto-detection when Protocol is empty
-// or ProtocolAuto.
+// ResolvedProtocol returns the concrete wire protocol (ProtocolAnthropic,
+// ProtocolOpenAI, or ProtocolOpenAIResponses), applying deterministic
+// auto-detection when Protocol is empty or ProtocolAuto.
 func (c Config) ResolvedProtocol() Protocol {
 	switch Protocol(strings.ToLower(strings.TrimSpace(string(c.Protocol)))) {
 	case ProtocolAnthropic:
 		return ProtocolAnthropic
 	case ProtocolOpenAI:
 		return ProtocolOpenAI
+	case ProtocolOpenAIResponses:
+		return ProtocolOpenAIResponses
 	}
 	return detectProtocol(c.BaseURL, c.Model)
 }
@@ -223,10 +226,13 @@ func detectProtocol(baseURL, model string) Protocol {
 
 func detectProtocolStrict(baseURL, model string) Protocol {
 	if u, err := url.Parse(strings.TrimSpace(baseURL)); err == nil {
-		p := strings.ToLower(u.Path)
+		p := strings.TrimRight(strings.ToLower(u.Path), "/")
 		h := strings.ToLower(u.Hostname())
 		if strings.Contains(p, "/messages") || strings.Contains(h, "anthropic") {
 			return ProtocolAnthropic
+		}
+		if strings.HasSuffix(p, "/responses") {
+			return ProtocolOpenAIResponses
 		}
 		if strings.Contains(p, "/chat/completions") || strings.Contains(h, "openai") {
 			return ProtocolOpenAI
@@ -431,10 +437,10 @@ func mergeFileConfig(dst *Config, fc fileConfig, source string) error {
 }
 
 func resolveProtocolHint(override Config, getenv func(string) string, fileCfg Config) Protocol {
-	if p := Protocol(strings.ToLower(strings.TrimSpace(string(override.Protocol)))); p == ProtocolAnthropic || p == ProtocolOpenAI {
+	if p := Protocol(strings.ToLower(strings.TrimSpace(string(override.Protocol)))); IsKnownWireProtocol(p) {
 		return p
 	}
-	if p := Protocol(strings.ToLower(strings.TrimSpace(getenv("DORO_PROTOCOL")))); p == ProtocolAnthropic || p == ProtocolOpenAI {
+	if p := Protocol(strings.ToLower(strings.TrimSpace(getenv("DORO_PROTOCOL")))); IsKnownWireProtocol(p) {
 		return p
 	}
 	if p := detectProtocolStrict(override.BaseURL, override.Model); p != ProtocolAuto {
@@ -443,7 +449,7 @@ func resolveProtocolHint(override Config, getenv func(string) string, fileCfg Co
 	if p := detectProtocolStrict(getenv("DORO_BASE_URL"), getenv("DORO_MODEL")); p != ProtocolAuto {
 		return p
 	}
-	if fileCfg.Protocol == ProtocolAnthropic || fileCfg.Protocol == ProtocolOpenAI {
+	if IsKnownWireProtocol(fileCfg.Protocol) {
 		return fileCfg.Protocol
 	}
 	// Decide from which provider env group is populated.
@@ -486,7 +492,7 @@ func applyProviderEnvFallback(cfg *Config, getenv func(string) string, hint Prot
 		}
 	}
 
-	applyOpenAI := func() {
+	applyOpenAI := func(targetProto Protocol) {
 		if v := strings.TrimSpace(getenv("OPENAI_BASE_URL")); v != "" {
 			cfg.BaseURL = v
 		}
@@ -499,14 +505,16 @@ func applyProviderEnvFallback(cfg *Config, getenv func(string) string, hint Prot
 		if cfg.Protocol == "" || cfg.Protocol == ProtocolAuto {
 			if strings.TrimSpace(getenv("OPENAI_BASE_URL")) != "" ||
 				strings.TrimSpace(getenv("OPENAI_API_KEY")) != "" {
-				cfg.Protocol = ProtocolOpenAI
+				cfg.Protocol = targetProto
 			}
 		}
 	}
 
 	switch hint {
 	case ProtocolOpenAI:
-		applyOpenAI()
+		applyOpenAI(ProtocolOpenAI)
+	case ProtocolOpenAIResponses:
+		applyOpenAI(ProtocolOpenAIResponses)
 	case ProtocolAnthropic:
 		applyAnthropic()
 	default:
@@ -518,7 +526,7 @@ func applyProviderEnvFallback(cfg *Config, getenv func(string) string, hint Prot
 			applyAnthropic()
 		} else if strings.TrimSpace(getenv("OPENAI_API_KEY")) != "" ||
 			strings.TrimSpace(getenv("OPENAI_BASE_URL")) != "" {
-			applyOpenAI()
+			applyOpenAI(ProtocolOpenAI)
 		}
 	}
 }

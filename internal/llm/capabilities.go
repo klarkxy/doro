@@ -333,6 +333,24 @@ func DefaultCapabilities(proto Protocol, model string) Capabilities {
 		case strings.HasPrefix(m, "deepseek-chat"):
 			caps.Reasoning = CapabilityUnsupported
 		}
+	case ProtocolOpenAIResponses:
+		switch {
+		case strings.HasPrefix(m, "o1"),
+			strings.HasPrefix(m, "o3"),
+			strings.HasPrefix(m, "o4"),
+			strings.HasPrefix(m, "gpt-5"),
+			strings.HasPrefix(m, "codex-"):
+			caps.Reasoning = CapabilitySupported
+			caps.StructuredOutput = CapabilitySupported
+		case strings.HasPrefix(m, "gpt-4.1"):
+			caps.Reasoning = CapabilityUnsupported
+			caps.StructuredOutput = CapabilitySupported
+			caps.ContextWindow = 1047576
+		case strings.HasPrefix(m, "gpt-4o"):
+			caps.Reasoning = CapabilityUnsupported
+			caps.StructuredOutput = CapabilitySupported
+			caps.ContextWindow = 128000
+		}
 	}
 	return caps
 }

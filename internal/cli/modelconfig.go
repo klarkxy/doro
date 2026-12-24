@@ -360,7 +360,7 @@ func (c ModelConfig) baseConnectionLLMConfig() (llm.Protocol, string, string) {
 	baseURL := strings.TrimSpace(c.BaseURL)
 	if baseURL == "" {
 		switch protoStr {
-		case string(llm.ProtocolOpenAI):
+		case string(llm.ProtocolOpenAI), string(llm.ProtocolOpenAIResponses):
 			baseURL = "https://api.openai.com/v1"
 		case string(llm.ProtocolAnthropic):
 			baseURL = "https://api.anthropic.com"
@@ -1253,7 +1253,7 @@ func applyEnvModelConfig(cfg *ModelConfig, getenv func(string) string, cliProtoH
 		{envName: "OPENAI_API_KEY", provider: "openai"},
 		{envName: "GEMINI_API_KEY", provider: "gemini"},
 	}
-	if hint == "openai" {
+	if hint == string(llm.ProtocolOpenAI) || hint == string(llm.ProtocolOpenAIResponses) {
 		providerCandidates = []envKey{
 			{envName: "OPENAI_API_KEY", provider: "openai"},
 			{envName: "ANTHROPIC_API_KEY", provider: "anthropic"},
@@ -1294,7 +1294,9 @@ func applyEnvModelConfig(cfg *ModelConfig, getenv func(string) string, cliProtoH
 			}
 		}
 	}
-	if cfg.Provider == "openai" || cfg.Protocol == "openai" {
+	if cfg.Provider == string(llm.ProtocolOpenAI) || cfg.Protocol == string(llm.ProtocolOpenAI) ||
+		cfg.Provider == string(llm.ProtocolOpenAIResponses) || cfg.Protocol == string(llm.ProtocolOpenAIResponses) ||
+		hint == string(llm.ProtocolOpenAIResponses) {
 		if cfg.Model == "" {
 			if v := strings.TrimSpace(getenv("OPENAI_MODEL")); v != "" {
 				cfg.Model = v

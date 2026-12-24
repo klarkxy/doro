@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/debuglog"
-	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/internal/tui"
 	"github.com/klarkxy/doro/mode"
 )
@@ -52,8 +51,22 @@ func drainInterrupts(ch <-chan struct{}) {
 	}
 }
 
-func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, jsonOut bool, timeout time.Duration, modeOpts mode.Options, hasCoding bool, debugRec *debuglog.Recorder) int {
-	sess, err := mode.New(modeOpts)
+func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, jsonOut bool, timeout time.Duration, modeOpts mode.Options, bootstrapScripts []string, debugRec *debuglog.Recorder) int {
+	newBootstrappedSession := func() (*mode.Session, error) {
+		s, err := mode.New(modeOpts)
+		if err != nil {
+			return nil, err
+		}
+		for _, script := range bootstrapScripts {
+			if _, err := s.Submit(ctx, mode.Request{Code: script}); err != nil {
+				_ = s.Close()
+				return nil, fmt.Errorf("bootstrap preset globals: %w", err)
+			}
+		}
+		return s, nil
+	}
+
+	sess, err := newBootstrappedSession()
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "repl: create session: %v\n", err)
 		return ExitRuntimeError
@@ -63,12 +76,6 @@ func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, j
 			_ = sess.Close()
 		}
 	}()
-	if hasCoding {
-		if _, err := sess.Submit(ctx, mode.Request{Code: preset.CodingGlobalsBootstrapJS}); err != nil {
-			fmt.Fprintf(a.stderr(), "repl: bootstrap coding globals: %v\n", err)
-			return ExitRuntimeError
-		}
-	}
 
 	interactive := a.REPLPrompt || isInteractiveInput(a.stdin())
 	readDone := make(chan struct{})
@@ -187,7 +194,7 @@ func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, j
 		if out.res.SessionClosed || sess.Closed() {
 			_ = sess.Close()
 			sess = nil
-			fresh, err := mode.New(modeOpts)
+			fresh, err := newBootstrappedSession()
 			if err != nil {
 				fmt.Fprintf(a.stderr(), "repl: recreate session: %v\n", err)
 				return ExitRuntimeError, true
@@ -270,18 +277,12 @@ func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, j
 				case ".reset":
 					_ = sess.Close()
 					sess = nil
-					fresh, err := mode.New(modeOpts)
+					fresh, err := newBootstrappedSession()
 					if err != nil {
 						fmt.Fprintf(a.stderr(), "repl: reset session: %v\n", err)
 						return ExitRuntimeError
 					}
 					sess = fresh
-					if hasCoding {
-						if _, err := sess.Submit(ctx, mode.Request{Code: preset.CodingGlobalsBootstrapJS}); err != nil {
-							fmt.Fprintf(a.stderr(), "repl: bootstrap coding globals: %v\n", err)
-							return ExitRuntimeError
-						}
-					}
 					fmt.Fprintln(a.stderr(), "repl: window reset; previous variables were lost; started a fresh window")
 					continue
 				}

@@ -171,13 +171,17 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	}
 
 	var onSessionReady func(context.Context, *mode.Session) error
-	if hasCoding {
+	if scripts := a.presetRegistry().BootstrapScripts(opts.Effective.Presets); len(scripts) > 0 {
 		onSessionReady = func(readyCtx context.Context, sess *mode.Session) error {
 			if sess == nil || sess.Closed() {
 				return nil
 			}
-			_, err := sess.Submit(readyCtx, mode.Request{Code: preset.CodingGlobalsBootstrapJS})
-			return err
+			for _, script := range scripts {
+				if _, err := sess.Submit(readyCtx, mode.Request{Code: script}); err != nil {
+					return err
+				}
+			}
+			return nil
 		}
 	}
 
@@ -233,7 +237,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 			})
 		}
 
-		systemPrompt := buildAgentSystemPrompt(opts.Effective, opts.SystemExtra)
+		systemPrompt := a.buildAgentSystemPrompt(opts.Effective, opts.SystemExtra)
 		mcCopy := opts.ModelConfig
 		doroCfg = &window.DoroConfig{
 			Name:               "doro",
@@ -464,6 +468,7 @@ func buildPrintModeWindowRunner(
 	_ context.Context,
 	modeOpts mode.Options,
 	eff EffectiveConfig,
+	bootstrapScripts []string,
 	jsonMode bool,
 	emitJSON func(any) error,
 	debugRec *debuglog.Recorder,
@@ -476,13 +481,17 @@ func buildPrintModeWindowRunner(
 	}
 
 	var onSessionReady func(context.Context, *mode.Session) error
-	if hasCodingPreset(eff.Presets) {
+	if len(bootstrapScripts) > 0 {
 		onSessionReady = func(readyCtx context.Context, sess *mode.Session) error {
 			if sess == nil || sess.Closed() {
 				return nil
 			}
-			_, err := sess.Submit(readyCtx, mode.Request{Code: preset.CodingGlobalsBootstrapJS})
-			return err
+			for _, script := range bootstrapScripts {
+				if _, err := sess.Submit(readyCtx, mode.Request{Code: script}); err != nil {
+					return err
+				}
+			}
+			return nil
 		}
 	}
 

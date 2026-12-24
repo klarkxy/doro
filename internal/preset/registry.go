@@ -10,6 +10,7 @@ import "github.com/klarkxy/doro/mode"
 func DefaultRegistry() *Registry {
 	reg := NewRegistry()
 	_ = reg.Register(NewCodingPreset())
+	_ = reg.Register(NewReadOnlyPreset())
 	return reg
 }
 

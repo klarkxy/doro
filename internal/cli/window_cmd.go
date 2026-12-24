@@ -96,6 +96,15 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		} else {
 			historyProto = resolveInjectedHistoryProtocol(client, opts.ModelConfig)
 		}
+		if cs, ok := client.(llm.CompatResolverSetter); ok {
+			mcForCompat := opts.ModelConfig
+			cs.SetCompatResolver(func(m string) llm.CompatConfig {
+				return resolveCompatOverlayForModel(mcForCompat, m)
+			})
+			if a.LLMClient != nil {
+				defer cs.SetCompatResolver(nil)
+			}
+		}
 		if modelName == "" && len(allowedModels) > 0 {
 			modelName = allowedModels[0]
 		}
@@ -578,6 +587,14 @@ func (r *printModeWindowRunner) Execute(ctx context.Context, req agent.ExecReque
 		r.debugRec.Record(ev)
 	}
 	return out, err
+}
+
+func resolveCompatOverlayForModel(mc ModelConfig, model string) llm.CompatConfig {
+	compat := (llm.CompatConfig{}).Merge(mc.Compat)
+	if opt, ok := mc.lookupModelOption(strings.TrimSpace(model)); ok && opt.Compat != nil {
+		compat = compat.Merge(*opt.Compat)
+	}
+	return compat
 }
 
 func jsonEncoderLine(w io.Writer) func(any) error {

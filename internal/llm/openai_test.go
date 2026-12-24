@@ -398,3 +398,619 @@ func TestOpenAIContextCancellationMidStream(t *testing.T) {
 		t.Fatalf("cancellation took too long: %s", elapsed)
 	}
 }
+
+func boolPtr(v bool) *bool { return &v }
+
+func TestOpenAICompatSwitchesAndEffortMapping(t *testing.T) {
+	okStep := MockStep{
+		Chunks: []MockChunk{
+			{Data: `{"model":"test-model","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}`},
+			{Data: `[DONE]`},
+		},
+	}
+
+	t.Run("restricted gateway disables stream_options, developer role, and reasoning_effort", func(t *testing.T) {
+		handler := NewMockHandler(okStep)
+		srv := httptest.NewServer(handler)
+		defer srv.Close()
+
+		client, err := NewClient(Config{
+			Protocol:  ProtocolOpenAI,
+			BaseURL:   srv.URL,
+			Model:     "custom-gateway-model",
+			APIKey:    NewSecret("sk-gw"),
+			MaxTokens: 512,
+			Compat: CompatConfig{
+				MaxTokensField:        "max_tokens",
+				ReasoningEffortField:  "none",
+				SupportsDeveloperRole: boolPtr(false),
+				SupportsStreamUsage:   boolPtr(false),
+			},
+		}, WithHTTPClient(srv.Client()))
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		_, err = client.Stream(context.Background(), Request{
+			System:   "sys prompt",
+			Effort:   EffortHigh,
+			Messages: []Message{TextMessage(RoleUser, "hello")},
+		}, nil)
+		if err != nil {
+			t.Fatalf("Stream failed: %v", err)
+		}
+
+		var raw map[string]any
+		if err := json.Unmarshal(handler.Recorded()[0].Body, &raw); err != nil {
+			t.Fatalf("unmarshal sent body: %v", err)
+		}
+		if _, exists := raw["stream_options"]; exists {
+			t.Fatalf("stream_options must be omitted when supports_stream_usage=false: %v", raw)
+		}
+		if _, exists := raw["reasoning_effort"]; exists {
+			t.Fatalf("reasoning_effort must be omitted when reasoning_effort_field=none: %v", raw)
+		}
+		if _, exists := raw["max_completion_tokens"]; exists {
+			t.Fatalf("max_completion_tokens must be omitted when max_tokens_field=max_tokens: %v", raw)
+		}
+		if got := raw["max_tokens"]; got != float64(512) {
+			t.Fatalf("max_tokens = %v, want 512", got)
+		}
+		msgs := raw["messages"].([]any)
+		if role := msgs[0].(map[string]any)["role"]; role != "system" {
+			t.Fatalf("system role = %v, want system", role)
+		}
+	})
+
+	t.Run("o3-mini defaults to developer role and max_completion_tokens and clamps legacy effort levels", func(t *testing.T) {
+		handler := NewMockHandler(okStep, okStep, okStep, okStep, okStep)
+		srv := httptest.NewServer(handler)
+		defer srv.Close()
+
+		// Zero explicit Compat: o3-mini must automatically use developer role & max_completion_tokens!
+		client, err := NewClient(Config{
+			Protocol:  ProtocolOpenAI,
+			BaseURL:   srv.URL,
+			Model:     "o3-mini",
+			APIKey:    NewSecret("sk-o3"),
+			MaxTokens: 2048,
+		}, WithHTTPClient(srv.Client()))
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		for _, eff := range []ReasoningEffort{EffortDefault, EffortOff, EffortMinimal, EffortHigh, EffortXHigh} {
+			_, err := client.Stream(context.Background(), Request{
+				System: "dev instructions",
+				Effort: eff,
+				Messages: []Message{
+					TextMessage(RoleSystem, "extra sys"),
+					TextMessage(RoleUser, "hi"),
+				},
+			}, nil)
+			if err != nil {
+				t.Fatalf("Stream(effort=%q) failed: %v", eff, err)
+			}
+		}
+
+		recs := handler.Recorded()
+		// OpenAI o3-mini only accepts low/medium/high (rejects "none", "minimal", "xhigh").
+		wantEfforts := []string{"", "", "low", "high", "high"}
+		for i, wantEff := range wantEfforts {
+			var raw map[string]any
+			if err := json.Unmarshal(recs[i].Body, &raw); err != nil {
+				t.Fatalf("unmarshal rec[%d]: %v", i, err)
+			}
+			if raw["max_completion_tokens"] != float64(2048) {
+				t.Fatalf("rec[%d] max_completion_tokens = %v, want 2048", i, raw["max_completion_tokens"])
+			}
+			if _, exists := raw["max_tokens"]; exists {
+				t.Fatalf("rec[%d] unexpected max_tokens alongside max_completion_tokens", i)
+			}
+			gotEff, exists := raw["reasoning_effort"]
+			if wantEff == "" {
+				if exists {
+					t.Fatalf("rec[%d] should omit reasoning_effort, got %v", i, gotEff)
+				}
+			} else if gotEff != wantEff {
+				t.Fatalf("rec[%d] reasoning_effort = %v, want %q", i, gotEff, wantEff)
+			}
+			// Both req.System and RoleSystem messages must default to "developer" role on o3-mini.
+			msgs := raw["messages"].([]any)
+			if msgs[0].(map[string]any)["role"] != "developer" || msgs[1].(map[string]any)["role"] != "developer" {
+				t.Fatalf("rec[%d] expected developer role for system messages: %#v", i, msgs)
+			}
+		}
+	})
+
+	t.Run("gpt-5 sends full effort spectrum including off->none, minimal, xhigh; o1-mini omits reasoning_effort", func(t *testing.T) {
+		handler := NewMockHandler(okStep, okStep, okStep, okStep, okStep)
+		srv := httptest.NewServer(handler)
+		defer srv.Close()
+
+		client, err := NewClient(Config{
+			Protocol: ProtocolOpenAI,
+			BaseURL:  srv.URL,
+			Model:    "gpt-5",
+			APIKey:   NewSecret("sk-gpt5"),
+		}, WithHTTPClient(srv.Client()))
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		for _, eff := range []ReasoningEffort{EffortDefault, EffortOff, EffortMinimal, EffortXHigh} {
+			if _, err := client.Stream(context.Background(), Request{
+				System:   "sys",
+				Effort:   eff,
+				Messages: []Message{TextMessage(RoleUser, "hi")},
+			}, nil); err != nil {
+				t.Fatalf("gpt-5 Stream(%q): %v", eff, err)
+			}
+		}
+		// o1-mini defaults reasoning_effort_field=none and supports_developer_role=false.
+		if _, err := client.Stream(context.Background(), Request{
+			Model:    "o1-mini",
+			System:   "sys",
+			Effort:   EffortHigh,
+			Messages: []Message{TextMessage(RoleUser, "hi")},
+		}, nil); err != nil {
+			t.Fatalf("o1-mini Stream: %v", err)
+		}
+
+		recs := handler.Recorded()
+		wantGPT5 := []string{"", "none", "minimal", "xhigh"}
+		for i, want := range wantGPT5 {
+			var raw map[string]any
+			_ = json.Unmarshal(recs[i].Body, &raw)
+			got, exists := raw["reasoning_effort"]
+			if want == "" && exists {
+				t.Fatalf("gpt-5 rec[%d] should omit reasoning_effort, got %v", i, got)
+			} else if want != "" && got != want {
+				t.Fatalf("gpt-5 rec[%d] reasoning_effort = %v, want %q", i, got, want)
+			}
+		}
+		var rawO1Mini map[string]any
+		_ = json.Unmarshal(recs[4].Body, &rawO1Mini)
+		if _, exists := rawO1Mini["reasoning_effort"]; exists {
+			t.Fatalf("o1-mini must omit reasoning_effort by default, got %v", rawO1Mini)
+		}
+		if rawO1Mini["messages"].([]any)[0].(map[string]any)["role"] != "system" {
+			t.Fatalf("o1-mini must default to system role, got %v", rawO1Mini["messages"])
+		}
+		// Separator consistency: o1-mini_x matches o1-mini defaults just like o1-mini-2024-09-12.
+		if c := defaultOpenAICompat("o1-mini_x"); c.ReasoningEffortField != "none" || c.SupportsDeveloperRole == nil || *c.SupportsDeveloperRole {
+			t.Fatalf("o1-mini_x compat mismatch: %+v", c)
+		}
+	})
+
+	t.Run("EffortOff and EffortHigh on gpt-4o and namespaced openai/gpt-4o or o1/gpt-4o behave identically", func(t *testing.T) {
+		handler := NewMockHandler(okStep, okStep, okStep)
+		client, _ := newOpenAITestClient(t, handler, "sk-4o")
+		for _, m := range []string{"gpt-4o", "openai/gpt-4o", "o1/gpt-4o"} {
+			if _, err := client.Stream(context.Background(), Request{
+				Model:    m,
+				Effort:   EffortOff,
+				Messages: []Message{TextMessage(RoleUser, "hi")},
+			}, nil); err != nil {
+				t.Fatalf("Stream(%s, EffortOff) failed: %v", m, err)
+			}
+			// Active effort on known non-reasoning model (bare or namespaced) must be rejected locally.
+			if _, err := client.Stream(context.Background(), Request{
+				Model:    m,
+				Effort:   EffortHigh,
+				Messages: []Message{TextMessage(RoleUser, "hi")},
+			}, nil); err == nil {
+				t.Fatalf("Stream(%s, EffortHigh) should be rejected locally", m)
+			}
+		}
+		for i, rec := range handler.Recorded() {
+			var raw map[string]any
+			_ = json.Unmarshal(rec.Body, &raw)
+			if _, exists := raw["reasoning_effort"]; exists {
+				t.Fatalf("rec[%d] EffortOff on non-reasoning model must omit reasoning_effort: %v", i, raw)
+			}
+		}
+	})
+}
+
+func TestOpenAIDeepSeekMultiTurnToolCallReasoningReplay(t *testing.T) {
+	// Step 1: Model thinks and calls run_code (call_1).
+	// Step 2: Model receives call_1 tool result (with step 1's reasoning_content replayed!),
+	//         thinks again, and calls run_code (call_2).
+	// Step 3: Model receives call_2 tool result (with BOTH step 1 & step 2 reasoning_content
+	//         replayed!), and returns final text.
+	// Step 4: New user turn -> prior completed user turn's reasoning_content MUST NOT be replayed!
+	handler := NewMockHandler(
+		MockStep{
+			Chunks: []MockChunk{
+				{Data: `{"model":"deepseek-reasoner","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"step1-thought-A "}}]}`},
+				{Data: `{"model":"deepseek-reasoner","choices":[{"index":0,"delta":{"reasoning_content":"step1-thought-B"}}]}`},
+				{Data: `{"model":"deepseek-reasoner","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"run_code","arguments":"{\"code\":\"1+1\"}"}}]},"finish_reason":"tool_calls"}]}`},
+				{Data: `{"model":"deepseek-reasoner","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":45,"total_tokens":145,"prompt_cache_hit_tokens":30,"completion_tokens_details":{"reasoning_tokens":25}}}`},
+				{Data: `[DONE]`},
+			},
+		},
+		MockStep{
+			Chunks: []MockChunk{
+				{Data: `{"model":"deepseek-reasoner","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"step2-thought"}}]}`},
+				{Data: `{"model":"deepseek-reasoner","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_2","type":"function","function":{"name":"run_code","arguments":"{\"code\":\"2+2\"}"}}]},"finish_reason":"tool_calls"}]}`},
+				{Data: `{"model":"deepseek-reasoner","choices":[],"usage":{"prompt_tokens":150,"completion_tokens":35,"prompt_tokens_details":{"cached_tokens":40},"completion_tokens_details":{"reasoning_tokens":18}}}`},
+				{Data: `[DONE]`},
+			},
+		},
+		MockStep{
+			Chunks: []MockChunk{
+				{Data: `{"model":"deepseek-reasoner","choices":[{"index":0,"delta":{"reasoning_content":"final-thought"}}]}`},
+				{Data: `{"model":"deepseek-reasoner","choices":[{"index":0,"delta":{"content":"Result is 4"},"finish_reason":"stop"}]}`},
+				{Data: `[DONE]`},
+			},
+		},
+		MockStep{
+			Chunks: []MockChunk{
+				{Data: `{"model":"deepseek-reasoner","choices":[{"index":0,"delta":{"content":"Follow-up ok"},"finish_reason":"stop"}]}`},
+				{Data: `[DONE]`},
+			},
+		},
+	)
+
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	// deepseek-reasoner defaults PreserveTurnReasoning=true automatically.
+	client, err := NewClient(Config{
+		Protocol: ProtocolOpenAI,
+		BaseURL:  srv.URL,
+		Model:    "deepseek-reasoner",
+		APIKey:   NewSecret("sk-ds"),
+	}, WithHTTPClient(srv.Client()))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	ctx := context.Background()
+	history := []Message{TextMessage(RoleUser, "compute 1+1 then 2+2")}
+
+	// Step 1
+	r1, err := client.Stream(ctx, Request{Messages: history}, nil)
+	if err != nil {
+		t.Fatalf("step 1 failed: %v", err)
+	}
+	if r1.Thinking != "step1-thought-A step1-thought-B" {
+		t.Fatalf("r1.Thinking = %q", r1.Thinking)
+	}
+	// Verify DeepSeek prompt_cache_hit_tokens + reasoning_tokens without double-counting.
+	if r1.Usage.InputTokens == nil || *r1.Usage.InputTokens != 100 ||
+		r1.Usage.OutputTokens == nil || *r1.Usage.OutputTokens != 45 ||
+		r1.Usage.CacheReadTokens == nil || *r1.Usage.CacheReadTokens != 30 ||
+		r1.Usage.ReasoningTokens == nil || *r1.Usage.ReasoningTokens != 25 {
+		t.Fatalf("r1.Usage mismatch: %+v", r1.Usage)
+	}
+	if ctxIn := r1.Usage.ContextInputTokens(ProtocolOpenAI); ctxIn == nil || *ctxIn != 100 {
+		t.Fatalf("ContextInputTokens = %v, want 100 (no cache double-count)", ctxIn)
+	}
+
+	history = append(history, r1.Message(), ToolResultMessage("call_1", "run_code", "2", false))
+
+	// Step 2
+	r2, err := client.Stream(ctx, Request{Messages: history}, nil)
+	if err != nil {
+		t.Fatalf("step 2 failed: %v", err)
+	}
+	// Verify TotalTokens omitted -> EffectiveTotalTokens sums Input + Output WITHOUT adding ReasoningTokens or CacheReadTokens!
+	if r2.Usage.TotalTokens != nil {
+		t.Fatalf("r2.Usage.TotalTokens = %v, want nil", *r2.Usage.TotalTokens)
+	}
+	if effTotal := r2.Usage.EffectiveTotalTokens(ProtocolOpenAI); effTotal == nil || *effTotal != 185 {
+		t.Fatalf("r2 EffectiveTotalTokens = %v, want 185 (150+35, no double-count of 40 cached or 18 reasoning)", effTotal)
+	}
+	if r2.Usage.CacheReadTokens == nil || *r2.Usage.CacheReadTokens != 40 || r2.Usage.ReasoningTokens == nil || *r2.Usage.ReasoningTokens != 18 {
+		t.Fatalf("r2 detail usage mismatch: %+v", r2.Usage)
+	}
+
+	history = append(history, r2.Message(), ToolResultMessage("call_2", "run_code", "4", false))
+
+	// Step 3 (final answer for turn 1) WITH synthetic trailing RoleUser reminders
+	// appended after ToolResult (mirroring agent.Loop budget + context_limit notices):
+	// active-turn reasoning MUST STILL replay!
+	step3Msgs := append(
+		CloneMessages(history),
+		TextMessage(RoleUser, "[System context limit notice] Context occupancy is at 92%; converge soon."),
+		TextMessage(RoleUser, "[System budget notice] 1 step remaining; wrap up."),
+	)
+	r3, err := client.Stream(ctx, Request{Messages: step3Msgs}, nil)
+	if err != nil {
+		t.Fatalf("step 3 failed: %v", err)
+	}
+	if r3.Content != "Result is 4" {
+		t.Fatalf("r3.Content = %q", r3.Content)
+	}
+
+	// Step 4: start a NEW user turn; prior turn's assistant reasoning must NOT be replayed.
+	history = append(history, r3.Message(), TextMessage(RoleUser, "next question"))
+	if _, err := client.Stream(ctx, Request{Messages: history}, nil); err != nil {
+		t.Fatalf("step 4 failed: %v", err)
+	}
+
+	recs := handler.Recorded()
+	if len(recs) != 4 {
+		t.Fatalf("expected 4 recorded requests, got %d", len(recs))
+	}
+
+	// Inspect Step 2 wire payload: assistant message[1] must carry reasoning_content="step1-thought-A step1-thought-B".
+	var sent2 openAIRequest
+	if err := json.Unmarshal(recs[1].Body, &sent2); err != nil {
+		t.Fatalf("unmarshal sent2: %v", err)
+	}
+	if sent2.Messages[1].ReasoningContent != "step1-thought-A step1-thought-B" {
+		t.Fatalf("step 2 missing replayed reasoning_content: %+v", sent2.Messages[1])
+	}
+
+	// Inspect Step 3 wire payload: BOTH assistant messages [1] and [3] in active turn replay reasoning_content!
+	var sent3 openAIRequest
+	if err := json.Unmarshal(recs[2].Body, &sent3); err != nil {
+		t.Fatalf("unmarshal sent3: %v", err)
+	}
+	if sent3.Messages[1].ReasoningContent != "step1-thought-A step1-thought-B" {
+		t.Fatalf("step 3 msg[1] reasoning_content = %q", sent3.Messages[1].ReasoningContent)
+	}
+	if sent3.Messages[3].ReasoningContent != "step2-thought" {
+		t.Fatalf("step 3 msg[3] reasoning_content = %q", sent3.Messages[3].ReasoningContent)
+	}
+
+	// Inspect Step 4 wire payload: ALL prior completed turn assistant messages must omit reasoning_content.
+	var sent4 openAIRequest
+	if err := json.Unmarshal(recs[3].Body, &sent4); err != nil {
+		t.Fatalf("unmarshal sent4: %v", err)
+	}
+	for i, msg := range sent4.Messages {
+		if msg.ReasoningContent != "" || msg.Reasoning != "" {
+			t.Fatalf("step 4 (new user turn) unexpectedly replayed prior turn reasoning on msg[%d]: %+v", i, msg)
+		}
+	}
+
+	// Step 5: Previous turn ended immediately after RoleTool (e.g. DenyStopTurn / cancel / MaxSteps)
+	// followed by a REAL new user message -> MUST start a new turn and NOT replay prior reasoning!
+	toolEndedHandler := NewMockHandler(
+		MockStep{
+			Chunks: []MockChunk{
+				{Data: `{"model":"deepseek-reasoner","choices":[{"index":0,"delta":{"content":"fresh-turn"},"finish_reason":"stop"}]}`},
+				{Data: `[DONE]`},
+			},
+		},
+		MockStep{
+			Chunks: []MockChunk{
+				{Data: `{"model":"deepseek-reasoner","choices":[{"index":0,"delta":{"content":"no-user"},"finish_reason":"stop"}]}`},
+				{Data: `[DONE]`},
+			},
+		},
+	)
+	toolEndedSrv := httptest.NewServer(toolEndedHandler)
+	defer toolEndedSrv.Close()
+	toolEndedClient, err := NewClient(Config{
+		Protocol: ProtocolOpenAI,
+		BaseURL:  toolEndedSrv.URL,
+		Model:    "deepseek-reasoner",
+		APIKey:   NewSecret("sk-ds"),
+	}, WithHTTPClient(toolEndedSrv.Client()))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	abortedPrevTurn := []Message{
+		TextMessage(RoleUser, "turn 1"),
+		r1.Message(),
+		ToolResultMessage("call_1", "run_code", "permission denied", true),
+		TextMessage(RoleUser, "try another approach"),
+	}
+	if _, err := toolEndedClient.Stream(ctx, Request{Messages: abortedPrevTurn}, nil); err != nil {
+		t.Fatalf("tool-ended turn 2 failed: %v", err)
+	}
+	// History with NO real RoleUser (lastUserIdx == -1) must NOT replay assistant reasoning.
+	if _, err := toolEndedClient.Stream(ctx, Request{Messages: []Message{r1.Message()}}, nil); err != nil {
+		t.Fatalf("no-user-turn stream failed: %v", err)
+	}
+	teRecs := toolEndedHandler.Recorded()
+	for idx, rec := range teRecs {
+		var sent openAIRequest
+		if err := json.Unmarshal(rec.Body, &sent); err != nil {
+			t.Fatalf("unmarshal teRecs[%d]: %v", idx, err)
+		}
+		for mi, msg := range sent.Messages {
+			if msg.ReasoningContent != "" || msg.Reasoning != "" {
+				t.Fatalf("teRecs[%d] msg[%d] unexpectedly replayed reasoning: %+v", idx, mi, msg)
+			}
+		}
+	}
+}
+
+func TestOpenAIReasoningContentFieldVariantsAndCrossProtocolIsolation(t *testing.T) {
+	t.Run("reasoning field replays in 'reasoning' and excludes foreign-protocol thinking", func(t *testing.T) {
+		handler := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Data: `{"model":"custom-r","choices":[{"index":0,"delta":{"reasoning":"from-reasoning-field"}}]}`},
+				{Data: `{"model":"custom-r","choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]}`},
+				{Data: `[DONE]`},
+			},
+		})
+		srv := httptest.NewServer(handler)
+		defer srv.Close()
+
+		client, err := NewClient(Config{
+			Protocol: ProtocolOpenAI,
+			BaseURL:  srv.URL,
+			Model:    "custom-r",
+			APIKey:   NewSecret("sk-r"),
+			Compat: CompatConfig{
+				ReasoningContentField: "reasoning",
+				PreserveTurnReasoning: boolPtr(true),
+			},
+		}, WithHTTPClient(srv.Client()))
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		// Mix an OpenAI thinking block (must replay) with a foreign Anthropic thinking block (must NOT replay).
+		msgs := []Message{
+			TextMessage(RoleUser, "q"),
+			BlocksMessage(RoleAssistant,
+				ThinkingContentBlock("anthropic-private-thought", "sig-anth", ProtocolAnthropic),
+				ThinkingContentBlock("openai-thought", "", ProtocolOpenAI),
+				ToolCallBlock(ToolCall{ID: "c1", Name: "run_code", Arguments: json.RawMessage(`{"code":"1"}`)}),
+			),
+			ToolResultMessage("c1", "run_code", "1", false),
+		}
+
+		resp, err := client.Stream(context.Background(), Request{Messages: msgs}, nil)
+		if err != nil {
+			t.Fatalf("Stream failed: %v", err)
+		}
+		if resp.Thinking != "from-reasoning-field" {
+			t.Fatalf("resp.Thinking = %q, want from-reasoning-field", resp.Thinking)
+		}
+
+		var sent openAIRequest
+		if err := json.Unmarshal(handler.Recorded()[0].Body, &sent); err != nil {
+			t.Fatalf("unmarshal sent: %v", err)
+		}
+		if sent.Messages[1].Reasoning != "openai-thought" || sent.Messages[1].ReasoningContent != "" {
+			t.Fatalf("expected reasoning='openai-thought' and empty reasoning_content, got %+v", sent.Messages[1])
+		}
+	})
+
+	t.Run("reasoning_content_field=none suppresses both parsing and replay", func(t *testing.T) {
+		handler := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Data: `{"model":"custom-r","choices":[{"index":0,"delta":{"reasoning_content":"ignored-thought","content":"plain"},"finish_reason":"stop"}]}`},
+				{Data: `[DONE]`},
+			},
+		})
+		srv := httptest.NewServer(handler)
+		defer srv.Close()
+
+		client, err := NewClient(Config{
+			Protocol: ProtocolOpenAI,
+			BaseURL:  srv.URL,
+			Model:    "deepseek-reasoner",
+			APIKey:   NewSecret("sk-none"),
+			Compat: CompatConfig{
+				ReasoningContentField: "none",
+				PreserveTurnReasoning: boolPtr(true),
+			},
+		}, WithHTTPClient(srv.Client()))
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		msgs := []Message{
+			TextMessage(RoleUser, "q"),
+			BlocksMessage(RoleAssistant,
+				ThinkingContentBlock("do-not-send", "", ProtocolOpenAI),
+				ToolCallBlock(ToolCall{ID: "c1", Name: "run_code", Arguments: json.RawMessage(`{"code":"1"}`)}),
+			),
+			ToolResultMessage("c1", "run_code", "1", false),
+		}
+		resp, err := client.Stream(context.Background(), Request{Messages: msgs}, nil)
+		if err != nil {
+			t.Fatalf("Stream failed: %v", err)
+		}
+		if resp.Thinking != "" {
+			t.Fatalf("expected empty Thinking when reasoning_content_field=none, got %q", resp.Thinking)
+		}
+		var sent openAIRequest
+		_ = json.Unmarshal(handler.Recorded()[0].Body, &sent)
+		if sent.Messages[1].ReasoningContent != "" || sent.Messages[1].Reasoning != "" {
+			t.Fatalf("reasoning_content_field=none must not replay reasoning: %+v", sent.Messages[1])
+		}
+	})
+}
+
+func TestOpenAICompatValidationAndDynamicResolver(t *testing.T) {
+	// Invalid compat enum values rejected at NewClient.
+	for _, bad := range []CompatConfig{
+		{MaxTokensField: "max_out"},
+		{ReasoningEffortField: "thinking_level"},
+		{ReasoningContentField: "thought"},
+	} {
+		_, err := NewClient(Config{
+			Protocol: ProtocolOpenAI,
+			BaseURL:  "https://example.invalid/v1",
+			Model:    "gpt-4o",
+			APIKey:   NewSecret("sk-test"),
+			Compat:   bad,
+		})
+		if err == nil {
+			t.Fatalf("NewClient should reject invalid compat %+v", bad)
+		}
+		var cfgErr *ConfigError
+		if !errors.As(err, &cfgErr) {
+			t.Fatalf("expected *ConfigError for invalid compat %+v, got %T: %v", bad, err, err)
+		}
+	}
+
+	// Dynamic CompatResolverSetter switches compat per model cleanly and rejects invalid overrides.
+	okStep := MockStep{
+		Chunks: []MockChunk{
+			{Data: `{"model":"m","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}`},
+			{Data: `[DONE]`},
+		},
+	}
+	handler := NewMockHandler(okStep, okStep)
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	client, err := NewClient(Config{
+		Protocol:  ProtocolOpenAI,
+		BaseURL:   srv.URL,
+		Model:     "model-a",
+		APIKey:    NewSecret("sk-multi"),
+		MaxTokens: 1000,
+	}, WithHTTPClient(srv.Client()))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	setter, ok := client.(CompatResolverSetter)
+	if !ok {
+		t.Fatalf("openAIClient must implement CompatResolverSetter")
+	}
+	setter.SetCompatResolver(func(model string) CompatConfig {
+		switch model {
+		case "model-a":
+			return CompatConfig{
+				MaxTokensField:      "max_tokens",
+				SupportsStreamUsage: boolPtr(false),
+			}
+		case "model-b":
+			return CompatConfig{
+				MaxTokensField:        "max_completion_tokens",
+				SupportsDeveloperRole: boolPtr(true),
+				SupportsStreamUsage:   boolPtr(true),
+			}
+		default:
+			return CompatConfig{MaxTokensField: "bogus_field"}
+		}
+	})
+
+	if _, err := client.Stream(context.Background(), Request{Model: "model-a", System: "s", Messages: []Message{TextMessage(RoleUser, "a")}}, nil); err != nil {
+		t.Fatalf("model-a stream: %v", err)
+	}
+	if _, err := client.Stream(context.Background(), Request{Model: "model-b", System: "s", Messages: []Message{TextMessage(RoleUser, "b")}}, nil); err != nil {
+		t.Fatalf("model-b stream: %v", err)
+	}
+	if _, err := client.Stream(context.Background(), Request{Model: "model-bad", Messages: []Message{TextMessage(RoleUser, "bad")}}, nil); err == nil {
+		t.Fatalf("expected error for invalid dynamic compat override")
+	}
+
+	recs := handler.Recorded()
+	var rawA, rawB map[string]any
+	_ = json.Unmarshal(recs[0].Body, &rawA)
+	_ = json.Unmarshal(recs[1].Body, &rawB)
+	if _, hasSO := rawA["stream_options"]; hasSO || rawA["max_tokens"] != float64(1000) {
+		t.Fatalf("model-a compat not applied: %v", rawA)
+	}
+	if _, hasSO := rawB["stream_options"]; !hasSO || rawB["max_completion_tokens"] != float64(1000) {
+		t.Fatalf("model-b compat not applied: %v", rawB)
+	}
+	if rawB["messages"].([]any)[0].(map[string]any)["role"] != "developer" {
+		t.Fatalf("model-b developer role not applied: %v", rawB["messages"])
+	}
+}

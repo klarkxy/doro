@@ -52,13 +52,10 @@ func TestAnthropicStreamingTextThinkingModelAndUsage(t *testing.T) {
 		System: "Be concise.",
 		Messages: []Message{
 			TextMessage(RoleUser, "hi"),
-			{
-				Role: RoleAssistant,
-				ToolCalls: []ToolCall{
-					{ID: "call_a", Name: "run_code", Arguments: json.RawMessage(`{"code":"1+1"}`)},
-					{ID: "call_b", Name: "run_code", Arguments: json.RawMessage(`{"code":"2+2"}`)},
-				},
-			},
+			AssistantMessage("",
+				ToolCall{ID: "call_a", Name: "run_code", Arguments: json.RawMessage(`{"code":"1+1"}`)},
+				ToolCall{ID: "call_b", Name: "run_code", Arguments: json.RawMessage(`{"code":"2+2"}`)},
+			),
 			ToolResultMessage("call_a", "run_code", "2", false),
 			ToolResultMessage("call_b", "run_code", "4", false),
 		},

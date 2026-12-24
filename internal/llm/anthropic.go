@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 )
 
@@ -19,6 +20,10 @@ const (
 type anthropicClient struct {
 	cfg        Config
 	httpClient *http.Client
+}
+
+func (c *anthropicClient) Protocol() Protocol {
+	return ProtocolAnthropic
 }
 
 type anthropicRequest struct {
@@ -40,12 +45,23 @@ type anthropicMessage struct {
 type anthropicContentBlock struct {
 	Type      string          `json:"type"`
 	Text      string          `json:"text,omitempty"`
+	Thinking  string          `json:"thinking,omitempty"`
+	Signature string          `json:"signature,omitempty"`
 	ID        string          `json:"id,omitempty"`
 	Name      string          `json:"name,omitempty"`
 	Input     json.RawMessage `json:"input,omitempty"`
 	ToolUseID string          `json:"tool_use_id,omitempty"`
 	Content   string          `json:"content,omitempty"`
 	IsError   bool            `json:"is_error,omitempty"`
+	Raw       json.RawMessage `json:"-"`
+}
+
+func (b anthropicContentBlock) MarshalJSON() ([]byte, error) {
+	if len(b.Raw) > 0 {
+		return b.Raw, nil
+	}
+	type wire anthropicContentBlock
+	return json.Marshal(wire(b))
 }
 
 type anthropicTool struct {
@@ -138,35 +154,71 @@ func (c *anthropicClient) buildPayload(req Request) (anthropicRequest, error) {
 	for _, m := range req.Messages {
 		switch m.Role {
 		case RoleSystem:
-			if s := strings.TrimSpace(m.Content); s != "" {
+			if s := strings.TrimSpace(m.TextContent()); s != "" {
 				systemParts = append(systemParts, s)
 			}
 		case RoleUser:
-			block := anthropicContentBlock{Type: "text", Text: m.Content}
+			var blocks []anthropicContentBlock
+			for _, b := range m.Blocks {
+				if b.Type == BlockText {
+					blocks = append(blocks, anthropicContentBlock{Type: "text", Text: b.Text})
+				}
+			}
+			if len(blocks) == 0 {
+				blocks = append(blocks, anthropicContentBlock{Type: "text", Text: ""})
+			}
 			if len(msgs) > 0 && msgs[len(msgs)-1].Role == "user" {
-				msgs[len(msgs)-1].Content = append(msgs[len(msgs)-1].Content, block)
+				msgs[len(msgs)-1].Content = append(msgs[len(msgs)-1].Content, blocks...)
 			} else {
 				msgs = append(msgs, anthropicMessage{
 					Role:    "user",
-					Content: []anthropicContentBlock{block},
+					Content: blocks,
 				})
 			}
 		case RoleAssistant:
 			var blocks []anthropicContentBlock
-			if m.Content != "" {
-				blocks = append(blocks, anthropicContentBlock{Type: "text", Text: m.Content})
-			}
-			for _, tc := range m.ToolCalls {
-				input := tc.Arguments
-				if len(bytes.TrimSpace(input)) == 0 {
-					input = json.RawMessage(`{}`)
+			for _, b := range m.Blocks {
+				switch b.Type {
+				case BlockText:
+					if b.Text != "" {
+						blocks = append(blocks, anthropicContentBlock{Type: "text", Text: b.Text})
+					}
+				case BlockThinking:
+					// Anthropic Messages API accepts signed thinking blocks in assistant history
+					// (required when extended thinking is active, ignored otherwise); never
+					// forward unsigned or cross-protocol thinking blocks.
+					if b.Thinking != nil && NormalizeProtocol(b.Thinking.Protocol) == ProtocolAnthropic && b.Thinking.Signature != "" {
+						blocks = append(blocks, anthropicContentBlock{
+							Type:      "thinking",
+							Thinking:  b.Thinking.Text,
+							Signature: b.Thinking.Signature,
+						})
+					}
+				case BlockToolCall:
+					if b.ToolCall == nil {
+						continue
+					}
+					input := b.ToolCall.Arguments
+					if len(bytes.TrimSpace(input)) == 0 {
+						input = json.RawMessage(`{}`)
+					}
+					blocks = append(blocks, anthropicContentBlock{
+						Type:  "tool_use",
+						ID:    b.ToolCall.ID,
+						Name:  b.ToolCall.Name,
+						Input: cloneRawMessage(input),
+					})
+				case BlockProvider:
+					// Strictly enforce protocol isolation and valid Anthropic block shape:
+					// only replay Anthropic-owned payloads whose JSON object carries a "type"
+					// matching Kind (e.g. redacted_thinking).
+					if raw, ok := validAnthropicProviderBlock(b.Provider); ok {
+						blocks = append(blocks, anthropicContentBlock{
+							Type: b.Provider.Kind,
+							Raw:  raw,
+						})
+					}
 				}
-				blocks = append(blocks, anthropicContentBlock{
-					Type:  "tool_use",
-					ID:    tc.ID,
-					Name:  tc.Name,
-					Input: input,
-				})
 			}
 			if len(blocks) == 0 {
 				blocks = append(blocks, anthropicContentBlock{Type: "text", Text: ""})
@@ -176,26 +228,30 @@ func (c *anthropicClient) buildPayload(req Request) (anthropicRequest, error) {
 				Content: blocks,
 			})
 		case RoleTool:
-			if m.ToolResult == nil {
+			results := m.ToolResults()
+			if len(results) == 0 {
 				return anthropicRequest{}, &APIError{
 					Kind:     ErrKindBadRequest,
 					Protocol: ProtocolAnthropic,
 					Message:  "tool message missing tool_result",
 				}
 			}
-			block := anthropicContentBlock{
-				Type:      "tool_result",
-				ToolUseID: m.ToolResult.ToolCallID,
-				Content:   m.ToolResult.Content,
-				IsError:   m.ToolResult.IsError,
+			blocks := make([]anthropicContentBlock, 0, len(results))
+			for _, tr := range results {
+				blocks = append(blocks, anthropicContentBlock{
+					Type:      "tool_result",
+					ToolUseID: tr.ToolCallID,
+					Content:   tr.Content,
+					IsError:   tr.IsError,
+				})
 			}
 			// Coalesce consecutive tool_result blocks into a single user turn as required by Anthropic.
 			if len(msgs) > 0 && msgs[len(msgs)-1].Role == "user" {
-				msgs[len(msgs)-1].Content = append(msgs[len(msgs)-1].Content, block)
+				msgs[len(msgs)-1].Content = append(msgs[len(msgs)-1].Content, blocks...)
 			} else {
 				msgs = append(msgs, anthropicMessage{
 					Role:    "user",
-					Content: []anthropicContentBlock{block},
+					Content: blocks,
 				})
 			}
 		default:
@@ -256,8 +312,13 @@ type anthropicBlockState struct {
 	blockType    string
 	id           string
 	name         string
+	textBuf      strings.Builder
+	thinkingBuf  strings.Builder
+	signatureBuf strings.Builder
 	initialInput string
 	argsBuf      strings.Builder
+	rawBlock     json.RawMessage
+	toolCall     *ToolCall
 	sawDelta     bool
 	closed       bool
 }
@@ -363,15 +424,8 @@ func (c *anthropicClient) consumeStream(ctx context.Context, body io.Reader, emi
 
 		case "content_block_start":
 			var cbs struct {
-				Index        int `json:"index"`
-				ContentBlock struct {
-					Type     string          `json:"type"`
-					Text     string          `json:"text"`
-					Thinking string          `json:"thinking"`
-					ID       string          `json:"id"`
-					Name     string          `json:"name"`
-					Input    json.RawMessage `json:"input"`
-				} `json:"content_block"`
+				Index        int             `json:"index"`
+				ContentBlock json.RawMessage `json:"content_block"`
 			}
 			if err := json.Unmarshal([]byte(data), &cbs); err != nil {
 				return Response{}, &APIError{
@@ -381,34 +435,56 @@ func (c *anthropicClient) consumeStream(ctx context.Context, body io.Reader, emi
 					Err:      err,
 				}
 			}
+			var cb struct {
+				Type      string          `json:"type"`
+				Text      string          `json:"text"`
+				Thinking  string          `json:"thinking"`
+				Signature string          `json:"signature"`
+				ID        string          `json:"id"`
+				Name      string          `json:"name"`
+				Input     json.RawMessage `json:"input"`
+			}
+			if err := json.Unmarshal(cbs.ContentBlock, &cb); err != nil {
+				return Response{}, &APIError{
+					Kind:     ErrKindStream,
+					Protocol: ProtocolAnthropic,
+					Message:  "failed to decode Anthropic content_block_start content_block",
+					Err:      err,
+				}
+			}
 			blk := &anthropicBlockState{
 				index:     cbs.Index,
-				blockType: cbs.ContentBlock.Type,
-				id:        cbs.ContentBlock.ID,
-				name:      cbs.ContentBlock.Name,
+				blockType: cb.Type,
+				id:        cb.ID,
+				name:      cb.Name,
 			}
-			if len(bytes.TrimSpace(cbs.ContentBlock.Input)) > 0 && string(bytes.TrimSpace(cbs.ContentBlock.Input)) != "null" {
-				blk.initialInput = string(bytes.TrimSpace(cbs.ContentBlock.Input))
+			if len(bytes.TrimSpace(cb.Input)) > 0 && string(bytes.TrimSpace(cb.Input)) != "null" {
+				blk.initialInput = string(bytes.TrimSpace(cb.Input))
 			}
 			blocks[cbs.Index] = blk
 
-			switch cbs.ContentBlock.Type {
+			switch cb.Type {
 			case "text":
-				if cbs.ContentBlock.Text != "" {
-					textBuf.WriteString(cbs.ContentBlock.Text)
+				if cb.Text != "" {
+					blk.textBuf.WriteString(cb.Text)
+					textBuf.WriteString(cb.Text)
 					if err := emitEvent(emit, Event{
 						Type: EventTextDelta,
-						Text: cbs.ContentBlock.Text,
+						Text: cb.Text,
 					}); err != nil {
 						return Response{}, err
 					}
 				}
 			case "thinking":
-				if cbs.ContentBlock.Thinking != "" {
-					thinkingBuf.WriteString(cbs.ContentBlock.Thinking)
+				if cb.Signature != "" {
+					blk.signatureBuf.WriteString(cb.Signature)
+				}
+				if cb.Thinking != "" {
+					blk.thinkingBuf.WriteString(cb.Thinking)
+					thinkingBuf.WriteString(cb.Thinking)
 					if err := emitEvent(emit, Event{
 						Type:     EventThinkingDelta,
-						Thinking: cbs.ContentBlock.Thinking,
+						Thinking: cb.Thinking,
 					}); err != nil {
 						return Response{}, err
 					}
@@ -423,6 +499,12 @@ func (c *anthropicClient) consumeStream(ctx context.Context, body io.Reader, emi
 				}); err != nil {
 					return Response{}, err
 				}
+			default:
+				// Preserve protocol-private content blocks (such as redacted_thinking)
+				// verbatim without emitting them on the public event stream.
+				if isValidJSONObject(cbs.ContentBlock) {
+					blk.rawBlock = cloneRawMessage(bytes.TrimSpace(cbs.ContentBlock))
+				}
 			}
 
 		case "content_block_delta":
@@ -432,6 +514,7 @@ func (c *anthropicClient) consumeStream(ctx context.Context, body io.Reader, emi
 					Type        string `json:"type"`
 					Text        string `json:"text"`
 					Thinking    string `json:"thinking"`
+					Signature   string `json:"signature"`
 					PartialJSON string `json:"partial_json"`
 				} `json:"delta"`
 			}
@@ -446,6 +529,9 @@ func (c *anthropicClient) consumeStream(ctx context.Context, body io.Reader, emi
 			switch cbd.Delta.Type {
 			case "text_delta":
 				if cbd.Delta.Text != "" {
+					if blk, ok := blocks[cbd.Index]; ok {
+						blk.textBuf.WriteString(cbd.Delta.Text)
+					}
 					textBuf.WriteString(cbd.Delta.Text)
 					if err := emitEvent(emit, Event{
 						Type: EventTextDelta,
@@ -456,12 +542,22 @@ func (c *anthropicClient) consumeStream(ctx context.Context, body io.Reader, emi
 				}
 			case "thinking_delta":
 				if cbd.Delta.Thinking != "" {
+					if blk, ok := blocks[cbd.Index]; ok {
+						blk.thinkingBuf.WriteString(cbd.Delta.Thinking)
+					}
 					thinkingBuf.WriteString(cbd.Delta.Thinking)
 					if err := emitEvent(emit, Event{
 						Type:     EventThinkingDelta,
 						Thinking: cbd.Delta.Thinking,
 					}); err != nil {
 						return Response{}, err
+					}
+				}
+			case "signature_delta":
+				// Keep protocol signature private inside the thinking block; never emit publicly.
+				if cbd.Delta.Signature != "" {
+					if blk, ok := blocks[cbd.Index]; ok {
+						blk.signatureBuf.WriteString(cbd.Delta.Signature)
 					}
 				}
 			case "input_json_delta":
@@ -528,6 +624,8 @@ func (c *anthropicClient) consumeStream(ctx context.Context, body io.Reader, emi
 					Name:      blk.name,
 					Arguments: validArgs,
 				}
+				tcStored := tc.Clone()
+				blk.toolCall = &tcStored
 				resp.ToolCalls = append(resp.ToolCalls, tc)
 				tcCopy := ToolCall{
 					ID:        tc.ID,
@@ -589,6 +687,7 @@ func (c *anthropicClient) consumeStream(ctx context.Context, body io.Reader, emi
 			sawStop = true
 			resp.Content = textBuf.String()
 			resp.Thinking = thinkingBuf.String()
+			resp.Blocks = assembleAnthropicBlocks(blocks, resp.Content, resp.Thinking)
 			var doneUsage *Usage
 			if !resp.Usage.IsEmpty() {
 				u := resp.Usage.Clone()
@@ -607,7 +706,71 @@ func (c *anthropicClient) consumeStream(ctx context.Context, body io.Reader, emi
 
 	resp.Content = textBuf.String()
 	resp.Thinking = thinkingBuf.String()
+	resp.Blocks = assembleAnthropicBlocks(blocks, resp.Content, resp.Thinking)
 	return resp, nil
+}
+
+func assembleAnthropicBlocks(blocks map[int]*anthropicBlockState, fallbackText, fallbackThinking string) []ContentBlock {
+	if len(blocks) == 0 {
+		var out []ContentBlock
+		if fallbackThinking != "" {
+			out = append(out, ThinkingContentBlock(fallbackThinking, "", ProtocolAnthropic))
+		}
+		if fallbackText != "" {
+			out = append(out, TextBlock(fallbackText))
+		}
+		return out
+	}
+	indices := make([]int, 0, len(blocks))
+	for idx := range blocks {
+		indices = append(indices, idx)
+	}
+	sort.Ints(indices)
+
+	out := make([]ContentBlock, 0, len(indices))
+	for _, idx := range indices {
+		blk := blocks[idx]
+		switch blk.blockType {
+		case "text":
+			if blk.textBuf.Len() > 0 {
+				out = append(out, TextBlock(blk.textBuf.String()))
+			}
+		case "thinking":
+			if blk.thinkingBuf.Len() > 0 || blk.signatureBuf.Len() > 0 {
+				out = append(out, ThinkingContentBlock(blk.thinkingBuf.String(), blk.signatureBuf.String(), ProtocolAnthropic))
+			}
+		case "tool_use":
+			if blk.toolCall != nil {
+				out = append(out, ToolCallBlock(*blk.toolCall))
+			}
+		default:
+			if len(bytes.TrimSpace(blk.rawBlock)) > 0 {
+				out = append(out, ProviderBlock(ProtocolAnthropic, blk.blockType, blk.rawBlock))
+			}
+		}
+	}
+	return out
+}
+
+func validAnthropicProviderBlock(p *ProviderPayload) (json.RawMessage, bool) {
+	if p == nil || NormalizeProtocol(p.Protocol) != ProtocolAnthropic {
+		return nil, false
+	}
+	kind := strings.TrimSpace(p.Kind)
+	if kind == "" || !isValidJSONObject(p.Data) {
+		return nil, false
+	}
+	trimmed := bytes.TrimSpace(p.Data)
+	var hdr struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(trimmed, &hdr); err != nil {
+		return nil, false
+	}
+	if strings.TrimSpace(hdr.Type) == "" || hdr.Type != kind {
+		return nil, false
+	}
+	return cloneRawMessage(trimmed), true
 }
 
 func mapAnthropicStopReason(r string) StopReason {

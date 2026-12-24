@@ -194,8 +194,8 @@ func startPipeHarness(t *testing.T, cfg Config) *acpPipeHarness {
 
 func lastToolResultContent(req llm.Request) string {
 	for i := len(req.Messages) - 1; i >= 0; i-- {
-		if req.Messages[i].ToolResult != nil {
-			return req.Messages[i].ToolResult.Content
+		if tr := req.Messages[i].ToolResult(); tr != nil {
+			return tr.Content
 		}
 	}
 	return ""

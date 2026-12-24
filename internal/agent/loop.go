@@ -529,24 +529,20 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 				}
 			}
 		}
-		lastText = resp.Content
-
-		assistantMsg := llm.Message{
-			Role:      llm.RoleAssistant,
-			Content:   resp.Content,
-			ToolCalls: resp.ToolCalls,
-		}
+		assistantMsg := resp.Message()
+		lastText = assistantMsg.TextContent()
 		working = append(working, assistantMsg)
 
+		respToolCalls := assistantMsg.ToolCalls()
 		// No tool calls -> natural completion.
-		if len(resp.ToolCalls) == 0 {
-			return finish(StopCompleted, resp.Content, runnerClosed(), "", "", nil)
+		if len(respToolCalls) == 0 {
+			return finish(StopCompleted, lastText, runnerClosed(), "", "", nil)
 		}
 
 		// Final wrap-up step disallows further tool execution even if a model
 		// emits tool calls despite tools being omitted from the request.
 		if toolsDisabled {
-			for _, tc := range resp.ToolCalls {
+			for _, tc := range respToolCalls {
 				payload := marshalToolFeedback(ToolCallResultEvent{
 					CallID:   tc.ID,
 					ToolName: tc.Name,
@@ -567,10 +563,10 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 		}
 
 		// Execute each validated tool call sequentially in this persistent window.
-		for idx, tc := range resp.ToolCalls {
+		for idx, tc := range respToolCalls {
 			appendSkippedRemaining := func(from int, status, reason string) {
-				for k := from; k < len(resp.ToolCalls); k++ {
-					rem := resp.ToolCalls[k]
+				for k := from; k < len(respToolCalls); k++ {
+					rem := respToolCalls[k]
 					payload := marshalToolFeedback(ToolCallResultEvent{
 						CallID:   rem.ID,
 						ToolName: rem.Name,

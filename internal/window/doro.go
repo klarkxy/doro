@@ -135,15 +135,15 @@ func newDoroParticipant(win *Window, cfg DoroConfig) (*DoroParticipant, error) {
 		maxSteps:              cfg.MaxSteps,
 		maxToolCalls:          cfg.MaxToolCalls,
 		decider:               cfg.PermissionDecider,
-		history:               slices.Clone(cfg.InitialHistory),
+		history:               llm.CloneMessages(cfg.InitialHistory),
 	}, nil
 }
 
-// History returns a shallow clone of the Agent's private conversation history.
+// History returns a deep copy of the Agent's private conversation history.
 func (d *DoroParticipant) History() []llm.Message {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return slices.Clone(d.history)
+	return llm.CloneMessages(d.history)
 }
 
 // Name returns the Agent participant's actor name (default "doro").
@@ -254,7 +254,7 @@ func (d *DoroParticipant) Compact() map[string]any {
 			}
 		}
 		if cut > 0 && cut < before {
-			d.history = slices.Clone(d.history[cut:])
+			d.history = llm.CloneMessages(d.history[cut:])
 			d.compactGen++
 		}
 	}
@@ -364,7 +364,7 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 	maxSteps := d.maxSteps
 	maxToolCalls := d.maxToolCalls
 	decider := d.decider
-	prevHistory := slices.Clone(d.history)
+	prevHistory := llm.CloneMessages(d.history)
 	startForgetGen := d.forgetGen
 	startCompactGen := d.compactGen
 	seenSeq := d.lastSeenSeq

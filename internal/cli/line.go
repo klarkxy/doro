@@ -45,6 +45,7 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 	modelName := strings.TrimSpace(opts.ModelConfig.Model)
 	maxTokens := opts.ModelConfig.MaxTokens
 
+	var historyProto llm.Protocol
 	if client == nil {
 		llmCfg := opts.ModelConfig.ToLLMConfig()
 		c, err := llm.NewClient(llmCfg)
@@ -55,16 +56,23 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 		client = c
 		modelName = llmCfg.Model
 		maxTokens = llmCfg.MaxTokens
+		historyProto = llmCfg.ResolvedProtocol()
+	} else {
+		historyProto = resolveInjectedHistoryProtocol(client, opts.ModelConfig)
 	}
 
-	var initialHistory []llm.Message
+	var (
+		rawInitialHistory []llm.Message
+		initialHistory    []llm.Message
+	)
 	if opts.HistoryPath != "" {
-		loaded, err := loadHistoryFile(opts.HistoryPath)
+		rawLoaded, err := loadHistoryFile(opts.HistoryPath)
 		if err != nil {
 			fmt.Fprintf(a.stderr(), "doro: load --history %q: %v\n", opts.HistoryPath, err)
 			return ExitSyntaxError
 		}
-		initialHistory = loaded
+		rawInitialHistory = rawLoaded
+		initialHistory = llm.FilterMessagesForProtocol(rawLoaded, historyProto)
 	}
 
 	maxSteps := opts.MaxSteps
@@ -137,7 +145,8 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 	}
 	res, runErr := runAgentTurnWithInterrupt(ctx, opts.InterruptCh, loop, agent.TurnInput{UserMessage: prompt}, emitter, func() { _ = winRunner.Close() })
 	if opts.HistoryPath != "" {
-		if saveErr := saveHistoryFile(opts.HistoryPath, loop.History()); saveErr != nil {
+		toSave := mergePreservedHistoryPrefix(rawInitialHistory, loop.History())
+		if saveErr := saveHistoryFile(opts.HistoryPath, toSave); saveErr != nil {
 			fmt.Fprintf(a.stderr(), "doro: save --history %q: %v\n", opts.HistoryPath, saveErr)
 			return ExitRuntimeError
 		}
@@ -484,6 +493,68 @@ func buildAgentSystemPrompt(eff EffectiveConfig, extra string) string {
 	return strings.Join(sections, "\n\n")
 }
 
+// resolveInjectedHistoryProtocol determines the concrete wire protocol for
+// history filtering when an in-process llm.Client was injected (e.g. tests or
+// embedders). It prefers the client's declared ProtocolProvider, then falls
+// back only to an explicit known wire protocol on mc.Protocol (never treating
+// arbitrary provider labels like "deepseek"/"gemini" as wire protocols).
+func resolveInjectedHistoryProtocol(client llm.Client, mc ModelConfig) llm.Protocol {
+	if pp, ok := client.(llm.ProtocolProvider); ok {
+		if p := llm.NormalizeProtocol(pp.Protocol()); llm.IsConcreteProtocol(p) {
+			return p
+		}
+	}
+	if p := llm.NormalizeProtocol(llm.Protocol(mc.Protocol)); llm.IsKnownWireProtocol(p) {
+		return p
+	}
+	return ""
+}
+
+// mergePreservedHistoryPrefix preserves protocol-scoped payloads from rawLoaded
+// on unchanged prefix messages when saving history back to disk, so running a
+// cross-protocol turn against an existing --history file never destroys prior
+// turns' provider payloads while still respecting compaction or doro.forget().
+func mergePreservedHistoryPrefix(rawLoaded, current []llm.Message) []llm.Message {
+	merged := llm.CloneMessages(current)
+	if len(rawLoaded) == 0 || len(merged) < len(rawLoaded) {
+		return merged
+	}
+	for i := range rawLoaded {
+		if !messagesEqualPortable(rawLoaded[i], merged[i]) {
+			return merged
+		}
+	}
+	for i := range rawLoaded {
+		if rawLoaded[i].HasProviderPayloads() || hasThinkingSignature(rawLoaded[i]) {
+			// Only restore rawLoaded[i] if current[i] does not already carry newer same-protocol payloads.
+			if !merged[i].HasProviderPayloads() && !hasThinkingSignature(merged[i]) {
+				merged[i] = rawLoaded[i].Clone()
+			}
+		}
+	}
+	return merged
+}
+
+func hasThinkingSignature(m llm.Message) bool {
+	for _, b := range m.Blocks {
+		if b.Type == llm.BlockThinking && b.Thinking != nil && b.Thinking.Signature != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func messagesEqualPortable(a, b llm.Message) bool {
+	sa := a.StripProviderPayloads()
+	sb := b.StripProviderPayloads()
+	rawA, errA := json.Marshal(sa)
+	rawB, errB := json.Marshal(sb)
+	return errA == nil && errB == nil && string(rawA) == string(rawB)
+}
+
+// loadHistoryFile decodes a conversation history JSON file in either the
+// canonical ContentBlock format or legacy flat (content/tool_calls/tool_result)
+// format and verifies tool_call/tool_result pairing invariants.
 func loadHistoryFile(path string) ([]llm.Message, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -503,6 +574,19 @@ func loadHistoryFile(path string) ([]llm.Message, error) {
 		return nil, fmt.Errorf("corrupted history pairing: %w", err)
 	}
 	return msgs, nil
+}
+
+// loadHistoryFileForProtocol loads history and filters protocol-private
+// ProviderPayload blocks and thinking signatures for targetProto. Same-protocol
+// payloads are preserved; cross-protocol payloads (or all private payloads when
+// targetProto is unknown/auto) are stripped while preserving portable text,
+// tool calls, tool results, and readable thinking text.
+func loadHistoryFileForProtocol(path string, targetProto llm.Protocol) ([]llm.Message, error) {
+	msgs, err := loadHistoryFile(path)
+	if err != nil || len(msgs) == 0 {
+		return msgs, err
+	}
+	return llm.FilterMessagesForProtocol(msgs, targetProto), nil
 }
 
 func saveHistoryFile(path string, msgs []llm.Message) error {

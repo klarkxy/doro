@@ -37,9 +37,9 @@ func TestAgentLoop_ToolTimeoutSoftInterruptPreservesWindowAndStuckDestroys(t *te
 			},
 			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 				last := req.Messages[len(req.Messages)-1]
-				if last.ToolResult == nil || !strings.Contains(last.ToolResult.Content, `"status":"timeout"`) ||
-					!strings.Contains(last.ToolResult.Content, `"state_partial":true`) {
-					t.Errorf("expected soft timeout feedback, got %+v", last.ToolResult)
+				if tr := last.ToolResult(); tr == nil || !strings.Contains(tr.Content, `"status":"timeout"`) ||
+					!strings.Contains(tr.Content, `"state_partial":true`) {
+					t.Errorf("expected soft timeout feedback, got %+v", tr)
 				}
 				return llm.Response{
 					Model: "m1",
@@ -53,8 +53,8 @@ func TestAgentLoop_ToolTimeoutSoftInterruptPreservesWindowAndStuckDestroys(t *te
 			},
 			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 				last := req.Messages[len(req.Messages)-1]
-				if last.ToolResult == nil || !strings.Contains(last.ToolResult.Content, `"result":42`) {
-					t.Errorf("expected seed=42 to survive soft timeout, got %+v", last.ToolResult)
+				if tr := last.ToolResult(); tr == nil || !strings.Contains(tr.Content, `"result":42`) {
+					t.Errorf("expected seed=42 to survive soft timeout, got %+v", tr)
 				}
 				return llm.Response{
 					Model:      "m1",

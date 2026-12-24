@@ -72,7 +72,7 @@
 - **预算与模型参数**：
   - `--effort <default|off|minimal|low|medium|high|xhigh>`（或 `DORO_EFFORT`）、`--context-window <int>`（或 `DORO_CONTEXT_WINDOW`；未设置表示容量未知）、`--max-steps <n>`（默认 32，`0` 为不限）、`--max-tool-calls <n>`、`--max-duration <duration>`（整轮墙钟上限，`0` 为不限）、`--max-tokens-budget <int64>`（整轮累计 Token 上限，`0` 为不限，独立于单步 `--max-tokens` 与 `--context-window`）。
 - **`--json` 结束事件与机器可读结果类别**：
-  - 每次 `RunTurn` / `-p --json` 仅发出一条权威 `turn_end` 事件，包含 `stop_reason`、`outcome`、失败时的独立 `error_category`、`duration_ms`、`usage_coverage` 与完整可空 `usage`（`input_tokens`、`output_tokens`、`reasoning_tokens`、`cache_read_tokens`、`cache_write_tokens`、`total_tokens`）。
+  - 每次 `RunTurn` / `-p --json` 仅发出一条权威 `turn_end` 事件，包含 `outcome`、`duration_ms`、非 `completed` 结果时的独立 `error_category`（以及已执行 `RunTurn` 时的 `stop_reason`、`usage_coverage` 与完整可空 `usage`：`input_tokens`、`output_tokens`、`reasoning_tokens`、`cache_read_tokens`、`cache_write_tokens`、`total_tokens`；前置 CLI `config_error` 未进入 `RunTurn`，省略 `stop_reason` 与 `usage_coverage`）。
   - 机器可读结果类别覆盖 `completed`（退出码 `0`）、`config_error`（退出码 `2`）、`canceled`（退出码 `124`），以及 `stream_error` / `budget_exhausted` / `context_limit` / `output_invalid` / `output_write_error` / `permission_denied` / `pending_verification`（退出码 `1`）。
 
 ## 中断

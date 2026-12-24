@@ -455,8 +455,7 @@ func (a *App) runAgent(args []string) int {
 	if maxTokensBudget < 0 {
 		return failConfig("--max-tokens-budget must be >= 0 (got %d)", maxTokensBudget)
 	}
-	resolvedSystemPrompt, err := sysPromptFlags.resolve()
-	if err != nil {
+	if err := sysPromptFlags.validateSyntax(); err != nil {
 		return failConfig("%v", err)
 	}
 	outputPath, outputPathSet, err := outPathFlags.resolve()
@@ -532,7 +531,9 @@ func (a *App) runAgent(args []string) int {
 		hasModel = true
 		if errors.Is(modelErr, os.ErrNotExist) {
 			modelCfg = ModelConfig{}
-			_ = applyEnvModelConfig(&modelCfg, a.getenv, strings.ToLower(strings.TrimSpace(protocolFlag)))
+			if envErr := applyEnvModelConfig(&modelCfg, a.getenv, strings.ToLower(strings.TrimSpace(protocolFlag))); envErr != nil {
+				return failConfig("%v", envErr)
+			}
 			if v := strings.ToLower(strings.TrimSpace(protocolFlag)); v != "" {
 				modelCfg.Protocol = v
 				modelCfg.Provider = v
@@ -603,6 +604,13 @@ func (a *App) runAgent(args []string) int {
 		}
 	}
 
+	// 4b. Load and validate any referenced system prompt files before building
+	// modules or issuing any model call (after --show-config and guardrails).
+	resolvedSystemPrompt, err := sysPromptFlags.resolve()
+	if err != nil {
+		return failConfig("%v", err)
+	}
+
 	interruptCh, stopInterrupts := forwardInterrupts(a.AgentInterrupt, 2)
 	defer stopInterrupts()
 
@@ -657,12 +665,7 @@ func (a *App) runAgent(args []string) int {
 	}
 	buildRes, err := a.buildModules(ctx, common, secretValues...)
 	if err != nil {
-		msg := err.Error()
-		fmt.Fprintf(a.stderr(), "doro: %s\n", msg)
-		if m == ModePrompt && common.JSONOutput {
-			emitCLIConfigErrorJSON(a.stdout(), msg)
-		}
-		return 1
+		return failConfig("%v", err)
 	}
 	defer buildRes.Close()
 

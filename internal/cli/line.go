@@ -132,7 +132,11 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 	bootstrapScripts := a.presetRegistry().BootstrapScripts(opts.Effective.Presets)
 	win, winRunner, err := buildPrintModeWindowRunner(ctx, opts.ModeOptions, opts.Effective, bootstrapScripts, opts.JSON, emitJSON, opts.DebugRecorder)
 	if err != nil {
-		fmt.Fprintf(a.stderr(), "doro: create window: %v\n", err)
+		msg := fmt.Sprintf("create window: %v", err)
+		fmt.Fprintf(a.stderr(), "doro: %s\n", msg)
+		if opts.JSON {
+			emitCLITerminalErrorJSON(a.stdout(), agent.OutcomeStreamError, msg)
+		}
 		return ExitRuntimeError
 	}
 	defer func() { _ = win.Close() }()
@@ -171,8 +175,7 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 		InitialHistory:    initialHistory,
 	})
 	if err != nil {
-		fmt.Fprintf(a.stderr(), "doro: initialize agent loop: %v\n", err)
-		return ExitRuntimeError
+		return failConfig("initialize agent loop: %v", err)
 	}
 
 	baseEmitter := a.makeAgentEmitter(opts.JSON)
@@ -185,7 +188,10 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 	// Hold the single authoritative turn_end event until post-turn CLI output
 	// validation and atomic -o publication complete, guaranteeing exactly one
 	// authoritative turn_end event per RunTurn without ever emitting two.
-	var bufferedTurnEnd *agent.Event
+	var (
+		bufferedTurnEnd *agent.Event
+		emitFailed      bool
+	)
 	emitter := func(ev agent.Event) error {
 		if ev.Type == agent.EventTurnEnd {
 			cp := ev
@@ -196,7 +202,11 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 			bufferedTurnEnd = &cp
 			return nil
 		}
-		return baseEmitter(ev)
+		if err := baseEmitter(ev); err != nil {
+			emitFailed = true
+			return err
+		}
+		return nil
 	}
 	flushTurnEnd := func() {
 		if bufferedTurnEnd != nil {
@@ -206,33 +216,28 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 	}
 
 	res, runErr := runAgentTurnWithInterrupt(ctx, opts.InterruptCh, loop, agent.TurnInput{UserMessage: prompt}, emitter, func() { _ = winRunner.Close() })
-	if opts.HistoryPath != "" {
-		toSave := mergePreservedHistoryPrefix(rawInitialHistory, loop.History())
-		if saveErr := saveHistoryFile(opts.HistoryPath, toSave); saveErr != nil {
-			errMsg := fmt.Sprintf("save --history %q: %v", opts.HistoryPath, saveErr)
-			if bufferedTurnEnd != nil && bufferedTurnEnd.TurnEnd != nil {
-				bufferedTurnEnd.TurnEnd.Outcome = agent.OutcomeOutputWriteError
-				bufferedTurnEnd.TurnEnd.ErrorCategory = agent.OutcomeOutputWriteError
-				bufferedTurnEnd.TurnEnd.Error = errMsg
-				flushTurnEnd()
-				if opts.JSON {
-					fmt.Fprintf(a.stderr(), "doro: [%s] %s\n", agent.OutcomeOutputWriteError, errMsg)
-				}
-			} else {
-				fmt.Fprintf(a.stderr(), "doro: [%s] %s\n", agent.OutcomeOutputWriteError, errMsg)
-			}
-			return ExitRuntimeError
-		}
-	}
+
+	// 1. Handle unexpected RunTurn errors (e.g. compactor failure) first while still
+	//    persisting history if requested and guaranteeing one terminal turn_end in --json.
 	if runErr != nil {
-		flushTurnEnd()
+		if opts.HistoryPath != "" {
+			toSave := mergePreservedHistoryPrefix(rawInitialHistory, loop.History())
+			if saveErr := saveHistoryFile(opts.HistoryPath, toSave); saveErr != nil {
+				fmt.Fprintf(a.stderr(), "doro: save --history %q: %v\n", opts.HistoryPath, saveErr)
+			}
+		}
+		if bufferedTurnEnd != nil {
+			flushTurnEnd()
+		} else if opts.JSON && !emitFailed {
+			emitCLITerminalErrorJSON(a.stdout(), agent.OutcomeStreamError, runErr.Error())
+		}
 		fmt.Fprintf(a.stderr(), "doro: %v\n", runErr)
 		return ExitRuntimeError
 	}
 
-	// Publish -o / --output-last-message ONLY after a completed turn whose final
-	// text satisfies the output contract. On failure, preserve any existing file
-	// and report the exact CLI error category in the single authoritative turn_end.
+	// 2. Publish -o / --output-last-message independently of --history save so a
+	//    completed turn's validated answer is never lost to an unrelated history write error.
+	exitCode := exitCodeForStopReason(res.StopReason)
 	if opts.OutputPath != "" && res.StopReason == agent.StopCompleted {
 		if !utf8.ValidString(res.FinalText) {
 			errMsg := "final output is not valid UTF-8"
@@ -240,34 +245,48 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 				bufferedTurnEnd.TurnEnd.Outcome = agent.OutcomeOutputInvalid
 				bufferedTurnEnd.TurnEnd.ErrorCategory = agent.OutcomeOutputInvalid
 				bufferedTurnEnd.TurnEnd.Error = errMsg
-				flushTurnEnd()
-				if opts.JSON {
-					fmt.Fprintf(a.stderr(), "doro: [%s] %s\n", agent.OutcomeOutputInvalid, errMsg)
-				}
-			} else {
+			}
+			if opts.JSON || bufferedTurnEnd == nil {
 				fmt.Fprintf(a.stderr(), "doro: [%s] %s\n", agent.OutcomeOutputInvalid, errMsg)
 			}
-			return ExitRuntimeError
-		}
-		if writeErr := writeAtomicUTF8File(opts.OutputPath, res.FinalText); writeErr != nil {
+			exitCode = ExitRuntimeError
+		} else if writeErr := writeAtomicUTF8File(opts.OutputPath, res.FinalText); writeErr != nil {
 			errMsg := fmt.Sprintf("write output file %q: %v", opts.OutputPath, writeErr)
 			if bufferedTurnEnd != nil && bufferedTurnEnd.TurnEnd != nil {
 				bufferedTurnEnd.TurnEnd.Outcome = agent.OutcomeOutputWriteError
 				bufferedTurnEnd.TurnEnd.ErrorCategory = agent.OutcomeOutputWriteError
 				bufferedTurnEnd.TurnEnd.Error = errMsg
-				flushTurnEnd()
+			}
+			if opts.JSON || bufferedTurnEnd == nil {
+				fmt.Fprintf(a.stderr(), "doro: [%s] %s\n", agent.OutcomeOutputWriteError, errMsg)
+			}
+			exitCode = ExitRuntimeError
+		}
+	}
+
+	// 3. Save --history if requested. Preserve any existing non-completed turn_end
+	//    outcome/error (e.g. stream_error, budget_exhausted, canceled, output_write_error)
+	//    rather than overwriting the real turn result.
+	if opts.HistoryPath != "" {
+		toSave := mergePreservedHistoryPrefix(rawInitialHistory, loop.History())
+		if saveErr := saveHistoryFile(opts.HistoryPath, toSave); saveErr != nil {
+			errMsg := fmt.Sprintf("save --history %q: %v", opts.HistoryPath, saveErr)
+			if bufferedTurnEnd != nil && bufferedTurnEnd.TurnEnd != nil && bufferedTurnEnd.TurnEnd.Outcome == agent.OutcomeCompleted {
+				bufferedTurnEnd.TurnEnd.Outcome = agent.OutcomeOutputWriteError
+				bufferedTurnEnd.TurnEnd.ErrorCategory = agent.OutcomeOutputWriteError
+				bufferedTurnEnd.TurnEnd.Error = errMsg
 				if opts.JSON {
 					fmt.Fprintf(a.stderr(), "doro: [%s] %s\n", agent.OutcomeOutputWriteError, errMsg)
 				}
 			} else {
-				fmt.Fprintf(a.stderr(), "doro: [%s] %s\n", agent.OutcomeOutputWriteError, errMsg)
+				fmt.Fprintf(a.stderr(), "doro: %s\n", errMsg)
 			}
-			return ExitRuntimeError
+			exitCode = ExitRuntimeError
 		}
 	}
 
 	flushTurnEnd()
-	return exitCodeForStopReason(res.StopReason)
+	return exitCode
 }
 
 type agentTurnOutcome struct {

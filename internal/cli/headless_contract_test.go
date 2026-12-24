@@ -739,6 +739,99 @@ func TestHeadlessJSONEventStreamDurationUsageEventsAndOutcomeCategories(t *testi
 			t.Fatalf("OutcomeForTurn(wrapped ErrContextLimitExceeded) = %q, want %q", got, agent.OutcomeContextLimit)
 		}
 	})
+
+	// 3. Regression tests for margo P2/P3 findings:
+	//    - --show-config & nesting guard take precedence over prompt file disk I/O
+	//    - buildModules failure in -p --json returns ExitSyntaxError (2) matching config_error
+	//    - --history save failure does not block -o publication or clobber stream_error outcome
+	//    - injected client + missing --config still rejects invalid DORO_EFFORT env var
+	t.Run("precedence, buildModules config_error exit 2, history-vs-o isolation, and injected env validation", func(t *testing.T) {
+		dir := t.TempDir()
+		missingPrompt := filepath.Join(dir, "missing-prompt.md")
+
+		// --show-config should print config cleanly without reading --system-prompt-file.
+		appShow, outShow, errShow := newTestApp("", emptyEnv)
+		if code := appShow.Run([]string{"-p", "hi", "--show-config", "--system-prompt-file", missingPrompt}); code != ExitOK {
+			t.Fatalf("--show-config exit = %d, want 0 (stderr=%q)", code, errShow.String())
+		}
+		if !strings.Contains(outShow.String(), `"mode": "prompt"`) {
+			t.Fatalf("expected EffectiveConfig JSON, got %q", outShow.String())
+		}
+
+		// Recursion guard runs before --system-prompt-file disk read in doro acp.
+		nestedEnv := func(k string) string {
+			if k == EnvNested {
+				return "1"
+			}
+			return ""
+		}
+		appNested, _, errNested := newTestApp("", nestedEnv)
+		if code := appNested.Run([]string{"acp", "--system-prompt-file", missingPrompt}); code != ExitSyntaxError {
+			t.Fatalf("nested acp exit = %d, want %d", code, ExitSyntaxError)
+		}
+		if !strings.Contains(errNested.String(), "nested") && !strings.Contains(errNested.String(), "DORO_NESTED") {
+			t.Fatalf("expected recursion guard error before file read, got %q", errNested.String())
+		}
+
+		// buildModules failure (e.g. non-existent --modules-dir) in -p --json returns exit 2 + config_error.
+		appModErr, outModErr, _ := newTestApp("", emptyEnv)
+		appModErr.LLMClient = llm.NewMockClient()
+		if code := appModErr.Run([]string{"-p", "hi", "--json", "--modules-dir", filepath.Join(dir, "no-such-dir")}); code != ExitSyntaxError {
+			t.Fatalf("buildModules failure exit = %d, want %d", code, ExitSyntaxError)
+		}
+		teMod := assertSingleTurnEnd(t, decodeNDJSONEvents(t, outModErr.String()))
+		if teMod.Outcome != agent.OutcomeConfigError || teMod.ErrorCategory != agent.OutcomeConfigError {
+			t.Fatalf("expected config_error on buildModules failure, got %+v", teMod)
+		}
+
+		// --history save failure (path becomes a directory during the turn) still publishes -o
+		// on completed turn and preserves stream_error outcome when the turn itself failed.
+		histPath1 := filepath.Join(dir, "hist-save-fail-1")
+		outFile := filepath.Join(dir, "published.txt")
+		appHistFail, outHistFail, _ := newTestApp("", emptyEnv)
+		appHistFail.LLMClient = llm.NewMockClient(func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			_ = os.MkdirAll(histPath1, 0o755)
+			return llm.Response{Content: "PUBLISHED_DESPITE_HIST_ERR", StopReason: llm.StopReasonEndTurn}, nil
+		})
+		if code := appHistFail.Run([]string{"-p", "hi", "--json", "-o", outFile, "--history", histPath1}); code != ExitRuntimeError {
+			t.Fatalf("history-save-fail exit = %d, want %d", code, ExitRuntimeError)
+		}
+		if got, err := os.ReadFile(outFile); err != nil || string(got) != "PUBLISHED_DESPITE_HIST_ERR" {
+			t.Fatalf("-o file should still be published when --history save fails, got %q err=%v", string(got), err)
+		}
+		teHF := assertSingleTurnEnd(t, decodeNDJSONEvents(t, outHistFail.String()))
+		if teHF.Outcome != agent.OutcomeOutputWriteError {
+			t.Fatalf("expected output_write_error on history save failure after completed turn, got %+v", teHF)
+		}
+
+		// When turn fails with stream_error AND history save fails, preserve stream_error in turn_end.
+		histPath2 := filepath.Join(dir, "hist-save-fail-2")
+		appStreamHistFail, outSHF, _ := newTestApp("", emptyEnv)
+		appStreamHistFail.LLMClient = llm.NewMockClient(func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			_ = os.MkdirAll(histPath2, 0o755)
+			return llm.Response{}, &llm.APIError{Kind: llm.ErrKindBadRequest, Message: "upstream_400"}
+		})
+		if code := appStreamHistFail.Run([]string{"-p", "hi", "--json", "--history", histPath2}); code != ExitRuntimeError {
+			t.Fatalf("stream+history fail exit = %d, want %d", code, ExitRuntimeError)
+		}
+		teSHF := assertSingleTurnEnd(t, decodeNDJSONEvents(t, outSHF.String()))
+		if teSHF.Outcome != agent.OutcomeStreamError || !strings.Contains(teSHF.Error, "upstream_400") {
+			t.Fatalf("history save failure must not overwrite stream_error turn_end, got %+v", teSHF)
+		}
+
+		// Injected client with missing --config must still reject invalid DORO_EFFORT env var.
+		badEnv := func(k string) string {
+			if k == "DORO_EFFORT" {
+				return "bogus_level"
+			}
+			return ""
+		}
+		appBadEnv, _, errBadEnv := newTestApp("", badEnv)
+		appBadEnv.LLMClient = llm.NewMockClient()
+		if code := appBadEnv.Run([]string{"acp", "--config", filepath.Join(dir, "missing.json")}); code != ExitSyntaxError {
+			t.Fatalf("injected acp with bad DORO_EFFORT exit = %d, want %d (stderr=%q)", code, ExitSyntaxError, errBadEnv.String())
+		}
+	})
 }
 
 type protocolMockClient struct {

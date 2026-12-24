@@ -77,13 +77,24 @@ func writeAtomicUTF8File(path, content string) error {
 	if !utf8.ValidString(content) {
 		return errors.New("final output is not valid UTF-8")
 	}
+	// Resolve symlinks when target is an existing symlink so atomic rename
+	// updates the symlink target file instead of replacing the symlink entry.
+	if linfo, err := os.Lstat(target); err == nil && linfo.Mode()&os.ModeSymlink != 0 {
+		resolved, err := filepath.EvalSymlinks(target)
+		if err != nil {
+			return fmt.Errorf("resolve output symlink %q: %w", target, err)
+		}
+		target = resolved
+	}
+
 	perm := os.FileMode(0o644)
 	if info, err := os.Stat(target); err == nil {
 		if info.IsDir() {
 			return fmt.Errorf("output path %q is a directory", target)
 		}
 		if p := info.Mode().Perm(); p != 0 {
-			perm = p
+			// Keep owner-writable bit on temp file so cleanup/rename never gets stuck on Windows read-only bits.
+			perm = p | 0o200
 		}
 	}
 
@@ -127,10 +138,10 @@ func writeAtomicUTF8File(path, content string) error {
 	return nil
 }
 
-// emitCLIConfigErrorJSON writes a single machine-readable terminal turn_end
-// event with outcome/error_category="config_error" for -p --json invocations
-// that fail CLI validation or config loading before RunTurn starts.
-func emitCLIConfigErrorJSON(w io.Writer, msg string) {
+// emitCLITerminalErrorJSON writes a single machine-readable terminal turn_end
+// event with the given OutcomeCategory for -p --json invocations that fail
+// before or outside agent.Loop.finish().
+func emitCLITerminalErrorJSON(w io.Writer, cat agent.OutcomeCategory, msg string) {
 	if w == nil {
 		return
 	}
@@ -139,11 +150,18 @@ func emitCLIConfigErrorJSON(w io.Writer, msg string) {
 		Seq:       1,
 		Timestamp: time.Now().UTC(),
 		TurnEnd: &agent.TurnEndEvent{
-			Outcome:       agent.OutcomeConfigError,
-			ErrorCategory: agent.OutcomeConfigError,
+			Outcome:       cat,
+			ErrorCategory: cat,
 			DurationMs:    0,
 			Error:         strings.TrimSpace(msg),
 		},
 	}
 	_ = json.NewEncoder(w).Encode(ev)
+}
+
+// emitCLIConfigErrorJSON writes a single machine-readable terminal turn_end
+// event with outcome/error_category="config_error" for -p --json invocations
+// that fail CLI validation or config loading before RunTurn starts.
+func emitCLIConfigErrorJSON(w io.Writer, msg string) {
+	emitCLITerminalErrorJSON(w, agent.OutcomeConfigError, msg)
 }

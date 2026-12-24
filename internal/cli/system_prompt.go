@@ -120,22 +120,50 @@ func (f *systemPromptFlags) register(fs *flag.FlagSet) {
 	}, "system", "compatible alias for --append-system-prompt")
 }
 
-// resolve validates flag exclusivity and reads/validates all referenced UTF-8
-// files eagerly so errors fail fast before any model request is initiated.
+// validateSyntax checks flag mutual exclusion, inline UTF-8 validity, and
+// non-empty file path syntax without performing any disk I/O (safe to run
+// before --show-config and recursion/trust guardrails).
+func (f *systemPromptFlags) validateSyntax() error {
+	if f == nil {
+		return nil
+	}
+	if f.replaceTextSet && f.replaceFileSet {
+		return errors.New("--system-prompt and --system-prompt-file are mutually exclusive")
+	}
+	if f.replaceTextSet && !utf8.ValidString(f.replaceText) {
+		return errors.New("--system-prompt must be valid UTF-8")
+	}
+	if f.replaceFileSet && strings.TrimSpace(f.replaceFile) == "" {
+		return errors.New("--system-prompt-file path must not be empty")
+	}
+	for _, entry := range f.appends {
+		switch entry.kind {
+		case appendKindText:
+			if !utf8.ValidString(entry.value) {
+				return fmt.Errorf("%s must be valid UTF-8", entry.flagName)
+			}
+		case appendKindFile:
+			if strings.TrimSpace(entry.value) == "" {
+				return fmt.Errorf("%s path must not be empty", entry.flagName)
+			}
+		}
+	}
+	return nil
+}
+
+// resolve validates flag syntax and reads/validates all referenced UTF-8 files
+// eagerly so errors fail fast before any model request is initiated.
 func (f *systemPromptFlags) resolve() (ResolvedSystemPrompt, error) {
 	if f == nil {
 		return ResolvedSystemPrompt{}, nil
 	}
-	if f.replaceTextSet && f.replaceFileSet {
-		return ResolvedSystemPrompt{}, errors.New("--system-prompt and --system-prompt-file are mutually exclusive")
+	if err := f.validateSyntax(); err != nil {
+		return ResolvedSystemPrompt{}, err
 	}
 
 	var out ResolvedSystemPrompt
 	switch {
 	case f.replaceTextSet:
-		if !utf8.ValidString(f.replaceText) {
-			return ResolvedSystemPrompt{}, errors.New("--system-prompt must be valid UTF-8")
-		}
 		out.ReplaceBase = true
 		out.BaseText = f.replaceText
 	case f.replaceFileSet:
@@ -152,9 +180,6 @@ func (f *systemPromptFlags) resolve() (ResolvedSystemPrompt, error) {
 		for _, entry := range f.appends {
 			switch entry.kind {
 			case appendKindText:
-				if !utf8.ValidString(entry.value) {
-					return ResolvedSystemPrompt{}, fmt.Errorf("%s must be valid UTF-8", entry.flagName)
-				}
 				out.Appends = append(out.Appends, entry.value)
 			case appendKindFile:
 				text, err := readUTF8PromptFile(entry.flagName, entry.value)

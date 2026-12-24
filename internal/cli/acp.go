@@ -104,8 +104,7 @@ func (a *App) runACP(args []string) int {
 		fmt.Fprintf(a.stderr(), "acp: --max-tokens-budget must be >= 0 (got %d)\n", maxTokensBudget)
 		return 2
 	}
-	resolvedSystemPrompt, err := sysPromptFlags.resolve()
-	if err != nil {
+	if err := sysPromptFlags.validateSyntax(); err != nil {
 		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
 		return 2
 	}
@@ -140,6 +139,14 @@ func (a *App) runACP(args []string) int {
 		return 2
 	}
 
+	// 2b. Load and validate any referenced system prompt files after --show-config
+	// and recursion/trust guards, before model/server startup.
+	resolvedSystemPrompt, err := sysPromptFlags.resolve()
+	if err != nil {
+		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
+		return 2
+	}
+
 	// 3. Resolve model configuration (or allow injected LLMClient in tests/embedders).
 	effectiveWD := strings.TrimSpace(common.WorkDir)
 	if effectiveWD == "" {
@@ -164,7 +171,10 @@ func (a *App) runACP(args []string) int {
 		}
 		if errors.Is(err, os.ErrNotExist) {
 			modelCfg = ModelConfig{}
-			_ = applyEnvModelConfig(&modelCfg, a.getenv, strings.ToLower(strings.TrimSpace(protocolFlag)))
+			if envErr := applyEnvModelConfig(&modelCfg, a.getenv, strings.ToLower(strings.TrimSpace(protocolFlag))); envErr != nil {
+				fmt.Fprintf(a.stderr(), "acp: %v\n", envErr)
+				return 2
+			}
 			if v := strings.ToLower(strings.TrimSpace(protocolFlag)); v != "" {
 				modelCfg.Protocol = v
 				modelCfg.Provider = v

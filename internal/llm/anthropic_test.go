@@ -436,3 +436,777 @@ func TestAnthropicContextCancellationMidStream(t *testing.T) {
 		t.Fatalf("cancellation took too long: %s", elapsed)
 	}
 }
+
+func newAnthropicCustomTestClient(t *testing.T, handler http.Handler, cfg Config, opts ...ClientOption) Client {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	cfg.Protocol = ProtocolAnthropic
+	cfg.BaseURL = srv.URL
+	if cfg.Model == "" {
+		cfg.Model = "claude-sonnet-4-5-20250929"
+	}
+	if cfg.APIKey.IsEmpty() {
+		cfg.APIKey = NewSecret("sk-ant-test-key")
+	}
+	allOpts := append([]ClientOption{WithHTTPClient(srv.Client())}, opts...)
+	client, err := NewClient(cfg, allOpts...)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	return client
+}
+
+func simpleAnthropicOKStep(model, text string) MockStep {
+	if model == "" {
+		model = "claude-sonnet-4-5-20250929"
+	}
+	return MockStep{
+		Chunks: []MockChunk{
+			{Event: "message_start", Data: `{"type":"message_start","message":{"model":"` + model + `","usage":{"input_tokens":10}}}`},
+			{Event: "content_block_start", Data: `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"` + text + `"}}`},
+			{Event: "content_block_stop", Data: `{"type":"content_block_stop","index":0}`},
+			{Event: "message_delta", Data: `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}`},
+			{Event: "message_stop", Data: `{"type":"message_stop"}`},
+		},
+	}
+}
+
+func countCacheControlMarkers(t *testing.T, raw []byte) int {
+	t.Helper()
+	var parsed any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("unmarshal raw request JSON: %v", err)
+	}
+	var walk func(v any) int
+	walk = func(v any) int {
+		switch x := v.(type) {
+		case map[string]any:
+			n := 0
+			for k, val := range x {
+				if k == "cache_control" {
+					n++
+				}
+				n += walk(val)
+			}
+			return n
+		case []any:
+			n := 0
+			for _, elem := range x {
+				n += walk(elem)
+			}
+			return n
+		default:
+			return 0
+		}
+	}
+	return walk(parsed)
+}
+
+func TestAnthropicPromptCachingPlacementLimitAndOptOut(t *testing.T) {
+	t.Run("places tools, system, and 2 rolling history breakpoints within cap of 4 and never on thinking/redacted", func(t *testing.T) {
+		handler := NewMockHandler(
+			simpleAnthropicOKStep("claude-sonnet-4-5-20250929", "t1"),
+			simpleAnthropicOKStep("claude-sonnet-4-5-20250929", "t2"),
+			simpleAnthropicOKStep("claude-sonnet-4-5-20250929", "t3"),
+		)
+		client := newAnthropicCustomTestClient(t, handler, Config{Model: "claude-sonnet-4-5-20250929"})
+
+		tools := []ToolDef{
+			{Name: "tool_a", Description: "first", Parameters: json.RawMessage(`{"type":"object"}`)},
+			{Name: "run_code", Description: "second", Parameters: json.RawMessage(`{"type":"object","properties":{"code":{"type":"string"}}}`)},
+		}
+
+		// Turn 1: [U0] -> tools[-1], system, U0 (3 breakpoints).
+		h1 := []Message{TextMessage(RoleUser, "start")}
+		if _, err := client.Stream(context.Background(), Request{System: "sys prompt", Tools: tools, Messages: h1}, nil); err != nil {
+			t.Fatalf("turn 1 failed: %v", err)
+		}
+
+		// Turn 2: [U0, A0(thinking+redacted+tool_use), U1(tool_result)] -> tools[-1], system, U0, U1 (4 breakpoints).
+		a0 := BlocksMessage(RoleAssistant,
+			ThinkingContentBlock("plan 1", "sig_1", ProtocolAnthropic),
+			ProviderBlock(ProtocolAnthropic, "redacted_thinking", json.RawMessage(`{"type":"redacted_thinking","data":"red_1"}`)),
+			ToolCallBlock(ToolCall{ID: "call_1", Name: "run_code", Arguments: json.RawMessage(`{"code":"1"}`)}),
+		)
+		h2 := append(CloneMessages(h1), a0, ToolResultMessage("call_1", "run_code", "1", false))
+		if _, err := client.Stream(context.Background(), Request{System: "sys prompt", Tools: tools, Messages: h2}, nil); err != nil {
+			t.Fatalf("turn 2 failed: %v", err)
+		}
+
+		// Turn 3: [U0, A0, U1, A1(thinking only), U2] -> tools[-1], system, U1 (previous user), U2 (tail) (4 breakpoints).
+		a1 := BlocksMessage(RoleAssistant,
+			ThinkingContentBlock("plan 2", "sig_2", ProtocolAnthropic),
+			ProviderBlock(ProtocolAnthropic, "redacted_thinking", json.RawMessage(`{"type":"redacted_thinking","data":"red_2"}`)),
+		)
+		h3 := append(CloneMessages(h2), a1, BlocksMessage(RoleUser, TextBlock("continue"), TextBlock("")))
+		if _, err := client.Stream(context.Background(), Request{System: "sys prompt", Tools: tools, Messages: h3}, nil); err != nil {
+			t.Fatalf("turn 3 failed: %v", err)
+		}
+
+		recs := handler.Recorded()
+		if len(recs) != 3 {
+			t.Fatalf("recorded = %d, want 3", len(recs))
+		}
+
+		// Turn 1 assertions.
+		if got := countCacheControlMarkers(t, recs[0].Body); got != 3 {
+			t.Fatalf("turn 1 cache_control count = %d, want 3: %s", got, recs[0].Body)
+		}
+		var req1 anthropicRequest
+		if err := json.Unmarshal(recs[0].Body, &req1); err != nil {
+			t.Fatalf("unmarshal req1: %v", err)
+		}
+		if req1.Tools[0].CacheControl != nil || req1.Tools[1].CacheControl == nil || req1.Tools[1].CacheControl.Type != "ephemeral" {
+			t.Fatalf("expected cache_control only on last tool, got %+v", req1.Tools)
+		}
+		if req1.System == nil || len(req1.System.Blocks) != 1 || req1.System.Blocks[0].CacheControl == nil || req1.System.Blocks[0].CacheControl.Type != "ephemeral" {
+			t.Fatalf("expected system block array with ephemeral cache_control, got %+v", req1.System)
+		}
+		if req1.Messages[0].Content[0].CacheControl == nil {
+			t.Fatalf("expected cache_control on U0 in turn 1")
+		}
+
+		// Turn 2 assertions: breakpoints on U0 and U1 (total 4).
+		if got := countCacheControlMarkers(t, recs[1].Body); got != 4 {
+			t.Fatalf("turn 2 cache_control count = %d, want 4: %s", got, recs[1].Body)
+		}
+		var req2 anthropicRequest
+		if err := json.Unmarshal(recs[1].Body, &req2); err != nil {
+			t.Fatalf("unmarshal req2: %v", err)
+		}
+		if req2.Messages[0].Content[0].CacheControl == nil || req2.Messages[2].Content[0].CacheControl == nil {
+			t.Fatalf("turn 2 expected cache_control on U0 and U1, got %+v", req2.Messages)
+		}
+		for _, blk := range req2.Messages[1].Content {
+			if blk.CacheControl != nil {
+				t.Fatalf("turn 2 unexpectedly cached A0 block %+v", blk)
+			}
+		}
+
+		// Turn 3 assertions: rolling window moved from (U0, U1) -> (U1, U2); trailing empty text block skipped; total <= 4.
+		if got := countCacheControlMarkers(t, recs[2].Body); got != 4 {
+			t.Fatalf("turn 3 cache_control count = %d, want 4: %s", got, recs[2].Body)
+		}
+		var req3 anthropicRequest
+		if err := json.Unmarshal(recs[2].Body, &req3); err != nil {
+			t.Fatalf("unmarshal req3: %v", err)
+		}
+		if req3.Messages[0].Content[0].CacheControl != nil {
+			t.Fatalf("turn 3 should have rolled prefix breakpoint off U0")
+		}
+		if req3.Messages[2].Content[0].CacheControl == nil {
+			t.Fatalf("turn 3 expected rolling prefix breakpoint on U1")
+		}
+		// U2 has [TextBlock("continue"), TextBlock("")]: cache_control must land on index 0 ("continue"), NOT index 1 ("").
+		if req3.Messages[4].Content[0].CacheControl == nil || req3.Messages[4].Content[1].CacheControl != nil {
+			t.Fatalf("turn 3 expected cache_control on non-empty text block of U2, got %+v", req3.Messages[4].Content)
+		}
+		// Verify thinking/redacted_thinking never got cache_control in raw JSON.
+		for _, msg := range req3.Messages {
+			for _, blk := range msg.Content {
+				if (blk.Type == "thinking" || blk.Type == "redacted_thinking") && blk.CacheControl != nil {
+					t.Fatalf("cache_control placed on forbidden block type %q", blk.Type)
+				}
+			}
+		}
+	})
+
+	t.Run("long history without tools or system still stays bounded at 2 message breakpoints", func(t *testing.T) {
+		handler := NewMockHandler(simpleAnthropicOKStep("claude-sonnet-4-5-20250929", "ok"))
+		client := newAnthropicCustomTestClient(t, handler, Config{Model: "claude-sonnet-4-5-20250929"})
+
+		var msgs []Message
+		for i := 0; i < 6; i++ {
+			msgs = append(msgs, TextMessage(RoleUser, "u"), TextMessage(RoleAssistant, "a"))
+		}
+		msgs = append(msgs, TextMessage(RoleUser, "final"))
+
+		if _, err := client.Stream(context.Background(), Request{Messages: msgs}, nil); err != nil {
+			t.Fatalf("Stream failed: %v", err)
+		}
+		if got := countCacheControlMarkers(t, handler.Recorded()[0].Body); got != 2 {
+			t.Fatalf("cache_control count = %d, want 2: %s", got, handler.Recorded()[0].Body)
+		}
+	})
+
+	t.Run("explicit opt-out via Capabilities or WithCapabilitiesResolver disables all cache_control and uses string system", func(t *testing.T) {
+		handler := NewMockHandler(
+			simpleAnthropicOKStep("gateway-model", "ok1"),
+			simpleAnthropicOKStep("gateway-no-cache", "ok2"),
+		)
+		// Opt-out via Config.Capabilities.
+		client1 := newAnthropicCustomTestClient(t, handler, Config{
+			Model:        "gateway-model",
+			Capabilities: Capabilities{PromptCaching: CapabilityUnsupported},
+		})
+		if _, err := client1.Stream(context.Background(), Request{
+			System: "plain system",
+			Tools:  []ToolDef{{Name: "run_code", Parameters: json.RawMessage(`{"type":"object"}`)}},
+			Messages: []Message{
+				TextMessage(RoleUser, "hello"),
+				TextMessage(RoleAssistant, "hi"),
+				TextMessage(RoleUser, "again"),
+			},
+		}, nil); err != nil {
+			t.Fatalf("client1 Stream failed: %v", err)
+		}
+
+		// Opt-out dynamically via WithCapabilitiesResolver on switched model.
+		client2 := newAnthropicCustomTestClient(t, handler, Config{
+			Model: "claude-sonnet-4-5-20250929",
+		}, WithCapabilitiesResolver(func(model string) Capabilities {
+			if model == "gateway-no-cache" {
+				return Capabilities{PromptCaching: CapabilityUnsupported}
+			}
+			return Capabilities{}
+		}))
+		if _, err := client2.Stream(context.Background(), Request{
+			Model:    "gateway-no-cache",
+			System:   "gateway system",
+			Tools:    []ToolDef{{Name: "run_code", Parameters: json.RawMessage(`{"type":"object"}`)}},
+			Messages: []Message{TextMessage(RoleUser, "hello")},
+		}, nil); err != nil {
+			t.Fatalf("client2 Stream failed: %v", err)
+		}
+
+		recs := handler.Recorded()
+		for i, rec := range recs {
+			if got := countCacheControlMarkers(t, rec.Body); got != 0 {
+				t.Fatalf("rec[%d] cache_control count = %d, want 0: %s", i, got, rec.Body)
+			}
+			var rawMap map[string]json.RawMessage
+			if err := json.Unmarshal(rec.Body, &rawMap); err != nil {
+				t.Fatalf("unmarshal rec[%d]: %v", i, err)
+			}
+			var sysStr string
+			if err := json.Unmarshal(rawMap["system"], &sysStr); err != nil {
+				t.Fatalf("rec[%d] expected plain JSON string system when caching disabled, got %s", i, rawMap["system"])
+			}
+		}
+	})
+}
+
+func TestAnthropicThinkingEffortMappingExtendedAndAdaptive(t *testing.T) {
+	tempVal := 0.3
+
+	cases := []struct {
+		name           string
+		model          string
+		effort         ReasoningEffort
+		wantErr        bool
+		wantThinkType  string
+		wantBudget     int
+		wantOutEffort  string
+		wantMaxTokens  int
+		wantTempKept   bool
+	}{
+		// Extended thinking (Claude 4.5 / 3.7 / 4.0)
+		{name: "sonnet-4.5 default", model: "claude-sonnet-4-5-20250929", effort: EffortDefault, wantMaxTokens: 16384, wantTempKept: true},
+		{name: "sonnet-4.5 off", model: "claude-sonnet-4-5-20250929", effort: EffortOff, wantThinkType: "disabled", wantMaxTokens: 16384, wantTempKept: true},
+		{name: "sonnet-4.5 minimal", model: "claude-sonnet-4-5-20250929", effort: EffortMinimal, wantThinkType: "enabled", wantBudget: 1024, wantMaxTokens: 16384},
+		{name: "sonnet-4.5 low", model: "claude-sonnet-4-5-20250929", effort: EffortLow, wantThinkType: "enabled", wantBudget: 2048, wantMaxTokens: 16384},
+		{name: "sonnet-4.5 medium", model: "claude-sonnet-4-5-20250929", effort: EffortMedium, wantThinkType: "enabled", wantBudget: 4096, wantMaxTokens: 16384},
+		{name: "sonnet-4.5 high", model: "claude-sonnet-4-5-20250929", effort: EffortHigh, wantThinkType: "enabled", wantBudget: 8192, wantMaxTokens: 16384},
+		{name: "sonnet-4.5 xhigh expands default max_tokens", model: "claude-sonnet-4-5-20250929", effort: EffortXHigh, wantThinkType: "enabled", wantBudget: 16384, wantMaxTokens: 20480},
+		{name: "sonnet-4 dated uses extended not adaptive", model: "claude-sonnet-4-20250514", effort: EffortMedium, wantThinkType: "enabled", wantBudget: 4096, wantMaxTokens: 16384},
+		{name: "claude-3-7-sonnet uses extended", model: "claude-3-7-sonnet-20250219", effort: EffortHigh, wantThinkType: "enabled", wantBudget: 8192, wantMaxTokens: 16384},
+
+		// Adaptive thinking (Claude 4.6+ / Claude 5+)
+		{name: "opus-4.6 default", model: "claude-opus-4-6", effort: EffortDefault, wantMaxTokens: 16384, wantTempKept: true},
+		{name: "opus-4.6 off", model: "claude-opus-4-6", effort: EffortOff, wantThinkType: "disabled", wantMaxTokens: 16384, wantTempKept: true},
+		{name: "opus-4.6 minimal -> low", model: "claude-opus-4-6", effort: EffortMinimal, wantThinkType: "adaptive", wantOutEffort: "low", wantMaxTokens: 16384},
+		{name: "opus-4.6 low", model: "claude-opus-4-6", effort: EffortLow, wantThinkType: "adaptive", wantOutEffort: "low", wantMaxTokens: 16384},
+		{name: "sonnet-4.6 medium", model: "claude-sonnet-4-6-20260217", effort: EffortMedium, wantThinkType: "adaptive", wantOutEffort: "medium", wantMaxTokens: 16384},
+		{name: "opus-4.6 dot high", model: "claude-opus-4.6", effort: EffortHigh, wantThinkType: "adaptive", wantOutEffort: "high", wantMaxTokens: 16384},
+		{name: "opus-4.6 xhigh -> max", model: "claude-opus-4-6", effort: EffortXHigh, wantThinkType: "adaptive", wantOutEffort: "max", wantMaxTokens: 16384},
+		{name: "claude-sonnet-5 off", model: "anthropic/claude-sonnet-5", effort: EffortOff, wantThinkType: "disabled", wantMaxTokens: 16384, wantTempKept: true},
+		{name: "claude-sonnet-5 high", model: "anthropic/claude-sonnet-5", effort: EffortHigh, wantThinkType: "adaptive", wantOutEffort: "high", wantMaxTokens: 16384},
+
+		// Legacy non-reasoning models
+		{name: "claude-3-5-sonnet default", model: "claude-3-5-sonnet-20241022", effort: EffortDefault, wantMaxTokens: 8192, wantTempKept: true},
+		{name: "claude-3-5-sonnet off omits thinking", model: "claude-3-5-sonnet-20241022", effort: EffortOff, wantMaxTokens: 8192, wantTempKept: true},
+		{name: "claude-3-5-sonnet high rejected", model: "claude-3-5-sonnet-20241022", effort: EffortHigh, wantErr: true},
+		{name: "claude-3-haiku default", model: "claude-3-haiku-20240307", effort: EffortDefault, wantMaxTokens: 4096, wantTempKept: true},
+
+		// Custom unknown gateway model
+		{name: "custom model off omits thinking", model: "my-custom-claude", effort: EffortOff, wantMaxTokens: 16384, wantTempKept: true},
+		{name: "custom model medium uses extended", model: "my-custom-claude", effort: EffortMedium, wantThinkType: "enabled", wantBudget: 4096, wantMaxTokens: 16384},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := NewMockHandler(simpleAnthropicOKStep(tc.model, "ok"))
+			client := newAnthropicCustomTestClient(t, handler, Config{Model: tc.model})
+
+			_, err := client.Stream(context.Background(), Request{
+				Model:       tc.model,
+				Effort:      tc.effort,
+				Temperature: &tempVal,
+				Messages:    []Message{TextMessage(RoleUser, "hi")},
+			}, nil)
+			if tc.wantErr {
+				if err == nil || ErrorKindOf(err) != ErrKindBadRequest {
+					t.Fatalf("expected ErrKindBadRequest, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Stream failed: %v", err)
+			}
+
+			var sent anthropicRequest
+			if err := json.Unmarshal(handler.Recorded()[0].Body, &sent); err != nil {
+				t.Fatalf("unmarshal sent: %v", err)
+			}
+			if sent.MaxTokens != tc.wantMaxTokens {
+				t.Fatalf("max_tokens = %d, want %d", sent.MaxTokens, tc.wantMaxTokens)
+			}
+			if tc.wantThinkType == "" {
+				if sent.Thinking != nil {
+					t.Fatalf("expected nil thinking, got %+v", sent.Thinking)
+				}
+			} else {
+				if sent.Thinking == nil || sent.Thinking.Type != tc.wantThinkType || sent.Thinking.BudgetTokens != tc.wantBudget {
+					t.Fatalf("thinking = %+v, want type=%q budget=%d", sent.Thinking, tc.wantThinkType, tc.wantBudget)
+				}
+			}
+			if tc.wantOutEffort == "" {
+				if sent.OutputConfig != nil {
+					t.Fatalf("expected nil output_config, got %+v", sent.OutputConfig)
+				}
+			} else {
+				if sent.OutputConfig == nil || sent.OutputConfig.Effort != tc.wantOutEffort {
+					t.Fatalf("output_config = %+v, want effort=%q", sent.OutputConfig, tc.wantOutEffort)
+				}
+			}
+			if tc.wantTempKept {
+				if sent.Temperature == nil || *sent.Temperature != tempVal {
+					t.Fatalf("expected temperature %v kept, got %v", tempVal, sent.Temperature)
+				}
+			} else {
+				if sent.Temperature != nil {
+					t.Fatalf("expected temperature omitted when thinking enabled, got %v", *sent.Temperature)
+				}
+			}
+		})
+	}
+}
+
+func TestAnthropicDefaultMaxTokensBumpOverridesAndConstraints(t *testing.T) {
+	t.Run("explicit Config and Request MaxTokens override default", func(t *testing.T) {
+		handler := NewMockHandler(
+			simpleAnthropicOKStep("claude-sonnet-4-5-20250929", "1"),
+			simpleAnthropicOKStep("claude-sonnet-4-5-20250929", "2"),
+		)
+		client := newAnthropicCustomTestClient(t, handler, Config{
+			Model:     "claude-sonnet-4-5-20250929",
+			MaxTokens: 6000,
+		})
+		if _, err := client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "a")}}, nil); err != nil {
+			t.Fatalf("cfg override failed: %v", err)
+		}
+		if _, err := client.Stream(context.Background(), Request{MaxTokens: 32768, Messages: []Message{TextMessage(RoleUser, "b")}}, nil); err != nil {
+			t.Fatalf("req override failed: %v", err)
+		}
+
+		var r1, r2 anthropicRequest
+		_ = json.Unmarshal(handler.Recorded()[0].Body, &r1)
+		_ = json.Unmarshal(handler.Recorded()[1].Body, &r2)
+		if r1.MaxTokens != 6000 {
+			t.Fatalf("r1.MaxTokens = %d, want 6000", r1.MaxTokens)
+		}
+		if r2.MaxTokens != 32768 {
+			t.Fatalf("r2.MaxTokens = %d, want 32768", r2.MaxTokens)
+		}
+	})
+
+	t.Run("Capabilities.MaxOutputTokens clamps default, explicit, and xhigh expansion", func(t *testing.T) {
+		handler := NewMockHandler(
+			simpleAnthropicOKStep("claude-sonnet-4-5-20250929", "1"),
+			simpleAnthropicOKStep("claude-sonnet-4-5-20250929", "2"),
+			simpleAnthropicOKStep("claude-sonnet-4-5-20250929", "3"),
+		)
+		client := newAnthropicCustomTestClient(t, handler, Config{
+			Model:        "claude-sonnet-4-5-20250929",
+			Capabilities: Capabilities{MaxOutputTokens: 8192},
+		})
+		// Default 16384 clamped to 8192.
+		if _, err := client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "a")}}, nil); err != nil {
+			t.Fatalf("step 1: %v", err)
+		}
+		// Explicit 20000 clamped to 8192.
+		if _, err := client.Stream(context.Background(), Request{MaxTokens: 20000, Messages: []Message{TextMessage(RoleUser, "b")}}, nil); err != nil {
+			t.Fatalf("step 2: %v", err)
+		}
+		// EffortXHigh cannot exceed MaxOutputTokens=8192 and clamps budget_tokens to 6144 (< 8192).
+		if _, err := client.Stream(context.Background(), Request{Effort: EffortXHigh, Messages: []Message{TextMessage(RoleUser, "c")}}, nil); err != nil {
+			t.Fatalf("step 3: %v", err)
+		}
+
+		var r1, r2, r3 anthropicRequest
+		_ = json.Unmarshal(handler.Recorded()[0].Body, &r1)
+		_ = json.Unmarshal(handler.Recorded()[1].Body, &r2)
+		_ = json.Unmarshal(handler.Recorded()[2].Body, &r3)
+		if r1.MaxTokens != 8192 || r2.MaxTokens != 8192 || r3.MaxTokens != 8192 {
+			t.Fatalf("expected all max_tokens clamped to 8192, got %d, %d, %d", r1.MaxTokens, r2.MaxTokens, r3.MaxTokens)
+		}
+		if r3.Thinking == nil || r3.Thinking.BudgetTokens != 6144 || r3.Thinking.BudgetTokens >= r3.MaxTokens {
+			t.Fatalf("expected clamped budget_tokens=6144 < max_tokens=8192, got %+v", r3.Thinking)
+		}
+	})
+
+	t.Run("explicit small max_tokens clamps extended budget and rejects <= 1024", func(t *testing.T) {
+		handler := NewMockHandler(
+			simpleAnthropicOKStep("claude-sonnet-4-5-20250929", "ok"),
+			simpleAnthropicOKStep("claude-opus-4-6", "adaptive-ok"),
+		)
+		client := newAnthropicCustomTestClient(t, handler, Config{Model: "claude-sonnet-4-5-20250929"})
+
+		// Explicit 4096 + EffortHigh (8192 desired) -> max_tokens stays 4096, budget clamps to 3072.
+		if _, err := client.Stream(context.Background(), Request{
+			MaxTokens: 4096,
+			Effort:    EffortHigh,
+			Messages:  []Message{TextMessage(RoleUser, "hi")},
+		}, nil); err != nil {
+			t.Fatalf("4096 + EffortHigh failed: %v", err)
+		}
+		var r1 anthropicRequest
+		_ = json.Unmarshal(handler.Recorded()[0].Body, &r1)
+		if r1.MaxTokens != 4096 || r1.Thinking == nil || r1.Thinking.BudgetTokens != 3072 {
+			t.Fatalf("got max_tokens=%d thinking=%+v, want 4096 / budget 3072", r1.MaxTokens, r1.Thinking)
+		}
+
+		// Explicit 1024 + extended thinking fails cleanly (max_tokens must be > 1024).
+		if _, err := client.Stream(context.Background(), Request{
+			MaxTokens: 1024,
+			Effort:    EffortMinimal,
+			Messages:  []Message{TextMessage(RoleUser, "hi")},
+		}, nil); err == nil || ErrorKindOf(err) != ErrKindBadRequest {
+			t.Fatalf("expected ErrKindBadRequest for max_tokens=1024 with extended thinking, got %v", err)
+		}
+
+		// Negative Request.MaxTokens fails cleanly.
+		if _, err := client.Stream(context.Background(), Request{
+			MaxTokens: -5,
+			Messages:  []Message{TextMessage(RoleUser, "hi")},
+		}, nil); err == nil || ErrorKindOf(err) != ErrKindBadRequest {
+			t.Fatalf("expected ErrKindBadRequest for negative Request.MaxTokens, got %v", err)
+		}
+
+		// Adaptive thinking on claude-opus-4-6 has no budget_tokens constraint and accepts max_tokens=1024.
+		if _, err := client.Stream(context.Background(), Request{
+			Model:     "claude-opus-4-6",
+			MaxTokens: 1024,
+			Effort:    EffortHigh,
+			Messages:  []Message{TextMessage(RoleUser, "hi")},
+		}, nil); err != nil {
+			t.Fatalf("adaptive model with max_tokens=1024 failed: %v", err)
+		}
+	})
+}
+
+func TestAnthropicMultiTurnThinkingSignatureAndRedactedRoundTrip(t *testing.T) {
+	const (
+		sig1A    = "sig_turn1_partA_"
+		sig1B    = "partB_999"
+		sigEmpty = "sig_empty_thinking_777"
+		redacted = "EmwKAhgB_redacted_opaque_turn1"
+	)
+
+	handler := NewMockHandler(
+		// Turn 1: chunked thinking_delta + chunked signature_delta, redacted_thinking,
+		// empty-text signed thinking block, text, and two interleaved tool_use blocks.
+		MockStep{
+			Chunks: []MockChunk{
+				{Event: "message_start", Data: `{"type":"message_start","message":{"model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":100,"cache_creation_input_tokens":80}}}`},
+				{Event: "content_block_start", Data: `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`},
+				{Event: "content_block_delta", Data: `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step one; "}}`},
+				{Event: "content_block_delta", Data: `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step two"}}`},
+				{Event: "content_block_delta", Data: `{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"` + sig1A + `"}}`},
+				{Event: "content_block_delta", Data: `{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"` + sig1B + `"}}`},
+				{Event: "content_block_stop", Data: `{"type":"content_block_stop","index":0}`},
+				{Event: "content_block_start", Data: `{"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"` + redacted + `"}}`},
+				{Event: "content_block_stop", Data: `{"type":"content_block_stop","index":1}`},
+				{Event: "content_block_start", Data: `{"type":"content_block_start","index":2,"content_block":{"type":"thinking","thinking":""}}`},
+				{Event: "content_block_delta", Data: `{"type":"content_block_delta","index":2,"delta":{"type":"signature_delta","signature":"` + sigEmpty + `"}}`},
+				{Event: "content_block_stop", Data: `{"type":"content_block_stop","index":2}`},
+				{Event: "content_block_start", Data: `{"type":"content_block_start","index":3,"content_block":{"type":"text","text":"Executing."}}`},
+				{Event: "content_block_stop", Data: `{"type":"content_block_stop","index":3}`},
+				{Event: "content_block_start", Data: `{"type":"content_block_start","index":4,"content_block":{"type":"tool_use","id":"toolu_a","name":"run_code","input":{}}}`},
+				{Event: "content_block_delta", Data: `{"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":"{\"code\":\"6*7\"}"}}`},
+				{Event: "content_block_stop", Data: `{"type":"content_block_stop","index":4}`},
+				{Event: "message_delta", Data: `{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":45}}`},
+				{Event: "message_stop", Data: `{"type":"message_stop"}`},
+			},
+		},
+		// Turn 2: replays full turn 1 assistant blocks -> another thinking + final text.
+		MockStep{
+			Chunks: []MockChunk{
+				{Event: "message_start", Data: `{"type":"message_start","message":{"model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":20,"cache_read_input_tokens":180}}}`},
+				{Event: "content_block_start", Data: `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"verified 42","signature":"sig_turn2"}}`},
+				{Event: "content_block_stop", Data: `{"type":"content_block_stop","index":0}`},
+				{Event: "content_block_start", Data: `{"type":"content_block_start","index":1,"content_block":{"type":"text","text":"42"}}`},
+				{Event: "content_block_stop", Data: `{"type":"content_block_stop","index":1}`},
+				{Event: "message_delta", Data: `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":15}}`},
+				{Event: "message_stop", Data: `{"type":"message_stop"}`},
+			},
+		},
+		// Turn 3: switching to legacy claude-3-5-sonnet strips thinking & redacted_thinking cleanly.
+		simpleAnthropicOKStep("claude-3-5-sonnet-20241022", "legacy ok"),
+	)
+
+	client := newAnthropicCustomTestClient(t, handler, Config{Model: "claude-sonnet-4-5-20250929"})
+
+	var emitted []string
+	resp1, err := client.Stream(context.Background(), Request{
+		Effort:   EffortMedium,
+		Messages: []Message{TextMessage(RoleUser, "compute 6*7")},
+	}, func(ev Event) error {
+		b, _ := json.Marshal(ev)
+		emitted = append(emitted, string(b))
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("turn 1 failed: %v", err)
+	}
+
+	// Private signatures and redacted data must NEVER appear in public Event stream.
+	evDump := strings.Join(emitted, "\n")
+	for _, secret := range []string{sig1A, sig1B, sigEmpty, redacted} {
+		if strings.Contains(evDump, secret) {
+			t.Fatalf("private payload %q leaked into public events: %s", secret, evDump)
+		}
+	}
+
+	// Verify 5 ordered blocks from turn 1.
+	if len(resp1.Blocks) != 5 {
+		t.Fatalf("len(resp1.Blocks) = %d, want 5: %+v", len(resp1.Blocks), resp1.Blocks)
+	}
+	if resp1.Blocks[0].Thinking.Text != "step one; step two" || resp1.Blocks[0].Thinking.Signature != sig1A+sig1B {
+		t.Fatalf("block 0 mismatch: %+v", resp1.Blocks[0].Thinking)
+	}
+	if resp1.Blocks[1].Type != BlockProvider || resp1.Blocks[1].Provider.Kind != "redacted_thinking" {
+		t.Fatalf("block 1 mismatch: %+v", resp1.Blocks[1])
+	}
+	if resp1.Blocks[2].Type != BlockThinking || resp1.Blocks[2].Thinking.Text != "" || resp1.Blocks[2].Thinking.Signature != sigEmpty {
+		t.Fatalf("block 2 (empty signed thinking) mismatch: %+v", resp1.Blocks[2].Thinking)
+	}
+
+	// Turn 2: replay turn 1 history + tool_result.
+	history := []Message{
+		TextMessage(RoleUser, "compute 6*7"),
+		resp1.Message(),
+		ToolResultMessage("toolu_a", "run_code", "42", false),
+	}
+	resp2, err := client.Stream(context.Background(), Request{
+		Effort:   EffortMedium,
+		Messages: history,
+	}, nil)
+	if err != nil {
+		t.Fatalf("turn 2 failed: %v", err)
+	}
+	if resp2.Content != "42" {
+		t.Fatalf("resp2.Content = %q, want 42", resp2.Content)
+	}
+
+	// Inspect raw wire JSON of Turn 2 assistant blocks: exact order, signatures intact,
+	// empty thinking still has `"thinking":""` key, and zero cache_control on thinking/redacted.
+	var wireTurn2 struct {
+		Messages []struct {
+			Role    string            `json:"role"`
+			Content []json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(handler.Recorded()[1].Body, &wireTurn2); err != nil {
+		t.Fatalf("unmarshal turn 2 wire: %v", err)
+	}
+	aBlocks := wireTurn2.Messages[1].Content
+	if len(aBlocks) != 5 {
+		t.Fatalf("turn 2 assistant wire blocks = %d, want 5: %s", len(aBlocks), handler.Recorded()[1].Body)
+	}
+	wantOrder := []string{"thinking", "redacted_thinking", "thinking", "text", "tool_use"}
+	for i, raw := range aBlocks {
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("unmarshal block %d: %v", i, err)
+		}
+		if m["type"] != wantOrder[i] {
+			t.Fatalf("block[%d].type = %v, want %q", i, m["type"], wantOrder[i])
+		}
+		if i == 0 && (m["thinking"] != "step one; step two" || m["signature"] != sig1A+sig1B) {
+			t.Fatalf("block[0] mismatch: %v", m)
+		}
+		if i == 1 && m["data"] != redacted {
+			t.Fatalf("block[1] redacted_thinking mismatch: %v", m)
+		}
+		if i == 2 {
+			if _, hasThinkingKey := m["thinking"]; !hasThinkingKey || m["thinking"] != "" || m["signature"] != sigEmpty {
+				t.Fatalf("block[2] must always serialize \"thinking\":\"\" alongside signature, got %s", raw)
+			}
+		}
+		if m["type"] == "thinking" || m["type"] == "redacted_thinking" {
+			if _, hasCC := m["cache_control"]; hasCC {
+				t.Fatalf("forbidden cache_control on %v block: %s", m["type"], raw)
+			}
+		}
+	}
+
+	// Turn 3: switch model to claude-3-5-sonnet (Reasoning=unsupported) -> thinking & redacted_thinking must be omitted.
+	history = append(history, resp2.Message(), TextMessage(RoleUser, "summarize"))
+	if _, err := client.Stream(context.Background(), Request{
+		Model:    "claude-3-5-sonnet-20241022",
+		Messages: history,
+	}, nil); err != nil {
+		t.Fatalf("turn 3 legacy switch failed: %v", err)
+	}
+	turn3Body := string(handler.Recorded()[2].Body)
+	for _, forbidden := range []string{sig1A, sigEmpty, redacted, "sig_turn2", `"type":"thinking"`, `"type":"redacted_thinking"`} {
+		if strings.Contains(turn3Body, forbidden) {
+			t.Fatalf("legacy non-reasoning model received forbidden %q: %s", forbidden, turn3Body)
+		}
+	}
+}
+
+func TestAnthropicStreamRetryDiscardsPartialStateAndRebuilds(t *testing.T) {
+	cases := []struct {
+		name     string
+		failStep MockStep
+		wantKind ErrorKind
+	}{
+		{
+			name: "mid-stream EOF after partial thinking, signature, redacted, text, and tool args",
+			failStep: MockStep{
+				Chunks: []MockChunk{
+					{Event: "message_start", Data: `{"type":"message_start","message":{"model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":50}}}`},
+					{Event: "content_block_start", Data: `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`},
+					{Event: "content_block_delta", Data: `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"STALE_THINKING_ATTEMPT_1"}}`},
+					{Event: "content_block_delta", Data: `{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"STALE_SIG_ATTEMPT_1"}}`},
+					{Event: "content_block_stop", Data: `{"type":"content_block_stop","index":0}`},
+					{Event: "content_block_start", Data: `{"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"STALE_REDACTED_ATTEMPT_1"}}`},
+					{Event: "content_block_stop", Data: `{"type":"content_block_stop","index":1}`},
+					{Event: "content_block_start", Data: `{"type":"content_block_start","index":2,"content_block":{"type":"text","text":"STALE_TEXT_ATTEMPT_1"}}`},
+					{Event: "content_block_stop", Data: `{"type":"content_block_stop","index":2}`},
+					{Event: "content_block_start", Data: `{"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"toolu_stale","name":"run_code","input":{}}}`},
+					{Event: "content_block_delta", Data: `{"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{\"code\":\"stale"}}`},
+					// Unexpected EOF before content_block_stop / message_stop!
+				},
+			},
+			wantKind: ErrKindStream,
+		},
+		{
+			name: "in-stream SSE overloaded_error mid-thinking",
+			failStep: MockStep{
+				Chunks: []MockChunk{
+					{Event: "message_start", Data: `{"type":"message_start","message":{"model":"claude-sonnet-4-5-20250929"}}`},
+					{Event: "content_block_start", Data: `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"STALE_THINKING_ATTEMPT_1"}}`},
+					{Event: "content_block_delta", Data: `{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"STALE_SIG_ATTEMPT_1"}}`},
+					{Event: "error", Data: `{"type":"error","error":{"type":"overloaded_error","message":"temporarily overloaded"}}`},
+				},
+			},
+			wantKind: ErrKindServer,
+		},
+		{
+			name: "HTTP 529 overloaded with Retry-After",
+			failStep: MockStep{
+				StatusCode: 529,
+				Headers:    map[string]string{"Retry-After": "2"},
+				Body:       `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`,
+			},
+			wantKind: ErrKindServer,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := NewMockHandler(
+				tc.failStep,
+				// Attempt 2 (retry): clean complete response.
+				MockStep{
+					Chunks: []MockChunk{
+						{Event: "message_start", Data: `{"type":"message_start","message":{"model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":50}}}`},
+						{Event: "content_block_start", Data: `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`},
+						{Event: "content_block_delta", Data: `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"CLEAN_THINKING_ATTEMPT_2"}}`},
+						{Event: "content_block_delta", Data: `{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"CLEAN_SIG_ATTEMPT_2"}}`},
+						{Event: "content_block_stop", Data: `{"type":"content_block_stop","index":0}`},
+						{Event: "content_block_start", Data: `{"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"CLEAN_REDACTED_ATTEMPT_2"}}`},
+						{Event: "content_block_stop", Data: `{"type":"content_block_stop","index":1}`},
+						{Event: "content_block_start", Data: `{"type":"content_block_start","index":2,"content_block":{"type":"text","text":"CLEAN_TEXT_ATTEMPT_2"}}`},
+						{Event: "content_block_stop", Data: `{"type":"content_block_stop","index":2}`},
+						{Event: "content_block_start", Data: `{"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"toolu_clean","name":"run_code","input":{}}}`},
+						{Event: "content_block_delta", Data: `{"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{\"code\":\"2+2\"}"}}`},
+						{Event: "content_block_stop", Data: `{"type":"content_block_stop","index":3}`},
+						{Event: "message_delta", Data: `{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":30}}`},
+						{Event: "message_stop", Data: `{"type":"message_stop"}`},
+					},
+				},
+				// Turn 2: verifies only clean attempt 2 blocks are replayed.
+				simpleAnthropicOKStep("claude-sonnet-4-5-20250929", "done"),
+			)
+
+			client := newAnthropicCustomTestClient(t, handler, Config{Model: "claude-sonnet-4-5-20250929"})
+			req := Request{
+				Effort:   EffortMedium,
+				Messages: []Message{TextMessage(RoleUser, "compute 2+2")},
+			}
+
+			// Attempt 1 fails with a retryable error and zero finalized output.
+			var ready1, done1 int
+			resp1, err := client.Stream(context.Background(), req, func(ev Event) error {
+				if ev.Type == EventToolCallReady {
+					ready1++
+				}
+				if ev.Type == EventDone {
+					done1++
+				}
+				return nil
+			})
+			if err == nil {
+				t.Fatalf("expected attempt 1 to fail")
+			}
+			if ErrorKindOf(err) != tc.wantKind || !IsRetryableError(err) {
+				t.Fatalf("attempt 1 err = %v (kind=%q, retryable=%v), want kind=%q retryable=true", err, ErrorKindOf(err), IsRetryableError(err), tc.wantKind)
+			}
+			if ready1 != 0 || done1 != 0 || len(resp1.Blocks) != 0 || resp1.Content != "" || resp1.Thinking != "" {
+				t.Fatalf("failed attempt 1 must return empty response and zero ready/done events, got resp=%+v ready=%d done=%d", resp1, ready1, done1)
+			}
+
+			// Attempt 2 (retry) succeeds with cleanly rebuilt blocks.
+			resp2, err := client.Stream(context.Background(), req, nil)
+			if err != nil {
+				t.Fatalf("attempt 2 retry failed: %v", err)
+			}
+			if resp2.Thinking != "CLEAN_THINKING_ATTEMPT_2" || resp2.Content != "CLEAN_TEXT_ATTEMPT_2" || len(resp2.ToolCalls) != 1 || resp2.ToolCalls[0].ID != "toolu_clean" {
+				t.Fatalf("attempt 2 response mismatch: %+v", resp2)
+			}
+			if len(resp2.Blocks) != 4 || resp2.Blocks[0].Thinking.Signature != "CLEAN_SIG_ATTEMPT_2" {
+				t.Fatalf("attempt 2 blocks mismatch: %+v", resp2.Blocks)
+			}
+
+			// Turn 2 replays ONLY attempt 2's blocks, with zero trace of attempt 1's partial outputs.
+			_, err = client.Stream(context.Background(), Request{
+				Effort: EffortMedium,
+				Messages: []Message{
+					TextMessage(RoleUser, "compute 2+2"),
+					resp2.Message(),
+					ToolResultMessage("toolu_clean", "run_code", "4", false),
+				},
+			}, nil)
+			if err != nil {
+				t.Fatalf("turn 2 failed: %v", err)
+			}
+			turn2Body := string(handler.Recorded()[2].Body)
+			for _, stale := range []string{"STALE_THINKING_ATTEMPT_1", "STALE_SIG_ATTEMPT_1", "STALE_REDACTED_ATTEMPT_1", "STALE_TEXT_ATTEMPT_1", "toolu_stale"} {
+				if strings.Contains(turn2Body, stale) {
+					t.Fatalf("turn 2 leaked stale attempt 1 output %q: %s", stale, turn2Body)
+				}
+			}
+			for _, clean := range []string{"CLEAN_THINKING_ATTEMPT_2", "CLEAN_SIG_ATTEMPT_2", "CLEAN_REDACTED_ATTEMPT_2", "CLEAN_TEXT_ATTEMPT_2", "toolu_clean"} {
+				if !strings.Contains(turn2Body, clean) {
+					t.Fatalf("turn 2 missing rebuilt attempt 2 output %q: %s", clean, turn2Body)
+				}
+			}
+		})
+	}
+}

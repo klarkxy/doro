@@ -13,8 +13,13 @@ import (
 )
 
 const (
-	anthropicVersion          = "2023-06-01"
-	anthropicDefaultMaxTokens = 4096
+	anthropicVersion               = "2023-06-01"
+	anthropicDefaultMaxTokens      = 16384
+	anthropicLegacyClaude3Max      = 4096
+	anthropicLegacyClaude35Max     = 8192
+	anthropicMinThinkingBudget     = 1024
+	anthropicThinkingOutputReserve = 4096
+	anthropicMaxCacheBreakpoints   = 4
 )
 
 type anthropicClient struct {
@@ -48,15 +53,92 @@ func (c *anthropicClient) resolveCapabilities(model string) (Capabilities, error
 	return base, nil
 }
 
+type anthropicCacheControl struct {
+	Type string `json:"type"`
+}
+
+func ephemeralCacheControl() *anthropicCacheControl {
+	return &anthropicCacheControl{Type: "ephemeral"}
+}
+
+type anthropicSystemBlock struct {
+	Type         string                 `json:"type"`
+	Text         string                 `json:"text"`
+	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
+}
+
+// anthropicSystem encodes as a plain JSON string when prompt caching is
+// disabled (for legacy/compatible gateway compatibility) and as an array of
+// text blocks with cache_control when prompt caching is enabled. It unmarshals
+// both wire representations transparently.
+type anthropicSystem struct {
+	Text   string
+	Blocks []anthropicSystemBlock
+}
+
+func (s anthropicSystem) IsEmpty() bool {
+	return s.Text == "" && len(s.Blocks) == 0
+}
+
+func (s anthropicSystem) MarshalJSON() ([]byte, error) {
+	if len(s.Blocks) > 0 {
+		return json.Marshal(s.Blocks)
+	}
+	return json.Marshal(s.Text)
+}
+
+func (s *anthropicSystem) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*s = anthropicSystem{}
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var str string
+		if err := json.Unmarshal(trimmed, &str); err != nil {
+			return err
+		}
+		*s = anthropicSystem{Text: str}
+		return nil
+	}
+	var blocks []anthropicSystemBlock
+	if err := json.Unmarshal(trimmed, &blocks); err != nil {
+		return err
+	}
+	var sb strings.Builder
+	for i, b := range blocks {
+		if i > 0 {
+			sb.WriteString("\n\n")
+		}
+		sb.WriteString(b.Text)
+	}
+	*s = anthropicSystem{
+		Text:   sb.String(),
+		Blocks: blocks,
+	}
+	return nil
+}
+
+type anthropicThinkingConfig struct {
+	Type         string `json:"type"`
+	BudgetTokens int    `json:"budget_tokens,omitempty"`
+}
+
+type anthropicOutputConfig struct {
+	Effort string `json:"effort,omitempty"`
+}
+
 type anthropicRequest struct {
-	Model         string             `json:"model"`
-	MaxTokens     int                `json:"max_tokens"`
-	Stream        bool               `json:"stream"`
-	System        string             `json:"system,omitempty"`
-	Messages      []anthropicMessage `json:"messages"`
-	Tools         []anthropicTool    `json:"tools,omitempty"`
-	Temperature   *float64           `json:"temperature,omitempty"`
-	StopSequences []string           `json:"stop_sequences,omitempty"`
+	Model         string                   `json:"model"`
+	MaxTokens     int                      `json:"max_tokens"`
+	Stream        bool                     `json:"stream"`
+	System        *anthropicSystem         `json:"system,omitempty"`
+	Messages      []anthropicMessage       `json:"messages"`
+	Tools         []anthropicTool          `json:"tools,omitempty"`
+	Thinking      *anthropicThinkingConfig `json:"thinking,omitempty"`
+	OutputConfig  *anthropicOutputConfig   `json:"output_config,omitempty"`
+	Temperature   *float64                 `json:"temperature,omitempty"`
+	StopSequences []string                 `json:"stop_sequences,omitempty"`
 }
 
 type anthropicMessage struct {
@@ -65,31 +147,104 @@ type anthropicMessage struct {
 }
 
 type anthropicContentBlock struct {
-	Type      string          `json:"type"`
-	Text      string          `json:"text,omitempty"`
-	Thinking  string          `json:"thinking,omitempty"`
-	Signature string          `json:"signature,omitempty"`
-	ID        string          `json:"id,omitempty"`
-	Name      string          `json:"name,omitempty"`
-	Input     json.RawMessage `json:"input,omitempty"`
-	ToolUseID string          `json:"tool_use_id,omitempty"`
-	Content   string          `json:"content,omitempty"`
-	IsError   bool            `json:"is_error,omitempty"`
-	Raw       json.RawMessage `json:"-"`
+	Type         string                 `json:"type"`
+	Text         string                 `json:"text,omitempty"`
+	Thinking     string                 `json:"thinking,omitempty"`
+	Signature    string                 `json:"signature,omitempty"`
+	ID           string                 `json:"id,omitempty"`
+	Name         string                 `json:"name,omitempty"`
+	Input        json.RawMessage        `json:"input,omitempty"`
+	ToolUseID    string                 `json:"tool_use_id,omitempty"`
+	Content      string                 `json:"content,omitempty"`
+	IsError      bool                   `json:"is_error,omitempty"`
+	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
+	Raw          json.RawMessage        `json:"-"`
+}
+
+func (b anthropicContentBlock) isCacheable() bool {
+	if len(b.Raw) > 0 {
+		return false
+	}
+	switch b.Type {
+	case "text":
+		return b.Text != ""
+	case "tool_use", "tool_result":
+		return true
+	default:
+		return false
+	}
 }
 
 func (b anthropicContentBlock) MarshalJSON() ([]byte, error) {
 	if len(b.Raw) > 0 {
 		return b.Raw, nil
 	}
-	type wire anthropicContentBlock
-	return json.Marshal(wire(b))
+	switch b.Type {
+	case "text":
+		return json.Marshal(struct {
+			Type         string                 `json:"type"`
+			Text         string                 `json:"text"`
+			CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
+		}{
+			Type:         "text",
+			Text:         b.Text,
+			CacheControl: b.CacheControl,
+		})
+	case "thinking":
+		// Anthropic requires "thinking" to always be serialized (even when empty)
+		// and does not permit cache_control on thinking blocks.
+		return json.Marshal(struct {
+			Type      string `json:"type"`
+			Thinking  string `json:"thinking"`
+			Signature string `json:"signature"`
+		}{
+			Type:      "thinking",
+			Thinking:  b.Thinking,
+			Signature: b.Signature,
+		})
+	case "tool_use":
+		input := b.Input
+		if len(bytes.TrimSpace(input)) == 0 {
+			input = json.RawMessage(`{}`)
+		}
+		return json.Marshal(struct {
+			Type         string                 `json:"type"`
+			ID           string                 `json:"id"`
+			Name         string                 `json:"name"`
+			Input        json.RawMessage        `json:"input"`
+			CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
+		}{
+			Type:         "tool_use",
+			ID:           b.ID,
+			Name:         b.Name,
+			Input:        input,
+			CacheControl: b.CacheControl,
+		})
+	case "tool_result":
+		return json.Marshal(struct {
+			Type         string                 `json:"type"`
+			ToolUseID    string                 `json:"tool_use_id"`
+			Content      string                 `json:"content"`
+			IsError      bool                   `json:"is_error,omitempty"`
+			CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
+		}{
+			Type:         "tool_result",
+			ToolUseID:    b.ToolUseID,
+			Content:      b.Content,
+			IsError:      b.IsError,
+			CacheControl: b.CacheControl,
+		})
+	default:
+		type wire anthropicContentBlock
+		return json.Marshal(wire(b))
+	}
 }
 
 type anthropicTool struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	InputSchema json.RawMessage `json:"input_schema"`
+	Name         string                 `json:"name"`
+	Description  string                 `json:"description,omitempty"`
+	InputSchema  json.RawMessage        `json:"input_schema"`
+	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
 }
 
 func (c *anthropicClient) Stream(ctx context.Context, req Request, emit func(Event) error) (Response, error) {
@@ -178,12 +333,13 @@ func (c *anthropicClient) buildPayload(req Request) (anthropicRequest, error) {
 			Err:      err,
 		}
 	}
-	maxTokens := req.MaxTokens
-	if maxTokens <= 0 {
-		maxTokens = c.cfg.MaxTokens
-	}
-	if maxTokens <= 0 {
-		maxTokens = anthropicDefaultMaxTokens
+	maxTokens, thinkingCfg, outputCfg, err := resolveAnthropicThinkingAndMaxTokens(model, eff, caps, req.MaxTokens, c.cfg.MaxTokens)
+	if err != nil {
+		return anthropicRequest{}, &APIError{
+			Kind:     ErrKindBadRequest,
+			Protocol: ProtocolAnthropic,
+			Err:      err,
+		}
 	}
 
 	var systemParts []string
@@ -226,9 +382,9 @@ func (c *anthropicClient) buildPayload(req Request) (anthropicRequest, error) {
 					}
 				case BlockThinking:
 					// Anthropic Messages API accepts signed thinking blocks in assistant history
-					// (required when extended thinking is active, ignored otherwise); never
-					// forward unsigned or cross-protocol thinking blocks.
-					if b.Thinking != nil && NormalizeProtocol(b.Thinking.Protocol) == ProtocolAnthropic && b.Thinking.Signature != "" {
+					// on reasoning-capable/unknown models; never forward unsigned, cross-protocol,
+					// or reasoning-unsupported thinking blocks.
+					if !caps.Reasoning.IsUnsupported() && b.Thinking != nil && NormalizeProtocol(b.Thinking.Protocol) == ProtocolAnthropic && b.Thinking.Signature != "" {
 						blocks = append(blocks, anthropicContentBlock{
 							Type:      "thinking",
 							Thinking:  b.Thinking.Text,
@@ -252,8 +408,12 @@ func (c *anthropicClient) buildPayload(req Request) (anthropicRequest, error) {
 				case BlockProvider:
 					// Strictly enforce protocol isolation and valid Anthropic block shape:
 					// only replay Anthropic-owned payloads whose JSON object carries a "type"
-					// matching Kind (e.g. redacted_thinking).
+					// matching Kind (e.g. redacted_thinking). Skip redacted_thinking when
+					// targeting a model explicitly known not to support reasoning.
 					if raw, ok := validAnthropicProviderBlock(b.Provider); ok {
+						if b.Provider.Kind == "redacted_thinking" && caps.Reasoning.IsUnsupported() {
+							continue
+						}
 						blocks = append(blocks, anthropicContentBlock{
 							Type: b.Provider.Kind,
 							Raw:  raw,
@@ -317,16 +477,324 @@ func (c *anthropicClient) buildPayload(req Request) (anthropicRequest, error) {
 		})
 	}
 
-	return anthropicRequest{
+	var sys *anthropicSystem
+	if joined := strings.Join(systemParts, "\n\n"); joined != "" {
+		sys = &anthropicSystem{Text: joined}
+	}
+
+	// Anthropic rejects temperature != 1 when thinking is active; omit temperature
+	// whenever thinking is enabled so requests stay valid even if a caller sets one.
+	temp := req.Temperature
+	if thinkingCfg != nil && thinkingCfg.Type != "disabled" {
+		temp = nil
+	}
+
+	payload := anthropicRequest{
 		Model:         model,
 		MaxTokens:     maxTokens,
 		Stream:        true,
-		System:        strings.Join(systemParts, "\n\n"),
+		System:        sys,
 		Messages:      msgs,
 		Tools:         tools,
-		Temperature:   req.Temperature,
+		Thinking:      thinkingCfg,
+		OutputConfig:  outputCfg,
+		Temperature:   temp,
 		StopSequences: req.StopSequences,
-	}, nil
+	}
+
+	if caps.PromptCaching.IsSupported() {
+		applyAnthropicCacheControl(&payload)
+	}
+
+	return payload, nil
+}
+
+func applyAnthropicCacheControl(req *anthropicRequest) {
+	if req == nil {
+		return
+	}
+	remaining := anthropicMaxCacheBreakpoints
+
+	// 1. Tools prefix breakpoint (Anthropic evaluates cache prefix in order: tools -> system -> messages).
+	if remaining > 0 && len(req.Tools) > 0 {
+		req.Tools[len(req.Tools)-1].CacheControl = ephemeralCacheControl()
+		remaining--
+	}
+
+	// 2. System prompt breakpoint.
+	if remaining > 0 && req.System != nil && !req.System.IsEmpty() {
+		if len(req.System.Blocks) == 0 {
+			req.System.Blocks = []anthropicSystemBlock{{
+				Type: "text",
+				Text: req.System.Text,
+			}}
+		}
+		req.System.Blocks[len(req.System.Blocks)-1].CacheControl = ephemeralCacheControl()
+		remaining--
+	}
+
+	// 3. Rolling history breakpoints in messages (up to 2, bounded by remaining budget).
+	msgBudget := remaining
+	if msgBudget > 2 {
+		msgBudget = 2
+	}
+	if msgBudget <= 0 || len(req.Messages) == 0 {
+		return
+	}
+
+	type cacheTarget struct {
+		msgIdx   int
+		blockIdx int
+		role     string
+	}
+	var targets []cacheTarget
+	for i := range req.Messages {
+		for j := len(req.Messages[i].Content) - 1; j >= 0; j-- {
+			if req.Messages[i].Content[j].isCacheable() {
+				targets = append(targets, cacheTarget{
+					msgIdx:   i,
+					blockIdx: j,
+					role:     req.Messages[i].Role,
+				})
+				break
+			}
+		}
+	}
+	if len(targets) == 0 {
+		return
+	}
+
+	// Always mark the latest cacheable message tail to warm the cache for the next turn.
+	tail := targets[len(targets)-1]
+	req.Messages[tail.msgIdx].Content[tail.blockIdx].CacheControl = ephemeralCacheControl()
+	msgBudget--
+	if msgBudget == 0 || len(targets) < 2 {
+		return
+	}
+
+	// Also mark the previous cacheable message of the same role (typically the prior
+	// user/tool_result turn) so multi-turn agent loops hit the exact tail cache written
+	// on the previous step; fall back to the immediately preceding cacheable message.
+	prev := targets[len(targets)-2]
+	for i := len(targets) - 2; i >= 0; i-- {
+		if targets[i].role == tail.role {
+			prev = targets[i]
+			break
+		}
+	}
+	req.Messages[prev.msgIdx].Content[prev.blockIdx].CacheControl = ephemeralCacheControl()
+}
+
+func resolveAnthropicThinkingAndMaxTokens(
+	model string,
+	eff ReasoningEffort,
+	caps Capabilities,
+	reqMaxTokens, cfgMaxTokens int,
+) (maxTokens int, thinking *anthropicThinkingConfig, outputCfg *anthropicOutputConfig, err error) {
+	if reqMaxTokens < 0 {
+		return 0, nil, nil, &ConfigError{
+			Field:   "max_tokens",
+			Message: fmt.Sprintf("max_tokens must be >= 0, got %d", reqMaxTokens),
+		}
+	}
+	explicitMax := reqMaxTokens
+	if explicitMax <= 0 {
+		explicitMax = cfgMaxTokens
+	}
+	hasExplicit := explicitMax > 0
+
+	defaultCap := anthropicDefaultMaxTokensForModel(model)
+	isLegacyCap := defaultCap < anthropicDefaultMaxTokens
+
+	if hasExplicit {
+		maxTokens = explicitMax
+	} else {
+		maxTokens = defaultCap
+	}
+	if caps.MaxOutputTokens > 0 && maxTokens > caps.MaxOutputTokens {
+		maxTokens = caps.MaxOutputTokens
+	}
+
+	effectiveEffort := eff.Effective()
+	switch {
+	case effectiveEffort == EffortDefault:
+		return maxTokens, nil, nil, nil
+
+	case effectiveEffort == EffortOff:
+		if caps.Reasoning.IsSupported() || (!caps.Reasoning.IsUnsupported() && isAnthropicAdaptiveThinkingModel(model)) {
+			return maxTokens, &anthropicThinkingConfig{Type: "disabled"}, nil, nil
+		}
+		return maxTokens, nil, nil, nil
+
+	case effectiveEffort.IsActive():
+		if isAnthropicAdaptiveThinkingModel(model) {
+			return maxTokens,
+				&anthropicThinkingConfig{Type: "adaptive"},
+				&anthropicOutputConfig{Effort: mapAnthropicAdaptiveEffort(effectiveEffort)},
+				nil
+		}
+
+		desiredBudget := anthropicThinkingBudgetForEffort(effectiveEffort)
+		if !hasExplicit && !isLegacyCap {
+			target := desiredBudget + anthropicThinkingOutputReserve
+			if caps.MaxOutputTokens > 0 && target > caps.MaxOutputTokens {
+				target = caps.MaxOutputTokens
+			}
+			if target > maxTokens {
+				maxTokens = target
+			}
+		}
+
+		budget, err := clampAnthropicThinkingBudget(desiredBudget, maxTokens)
+		if err != nil {
+			return 0, nil, nil, err
+		}
+		return maxTokens, &anthropicThinkingConfig{
+			Type:         "enabled",
+			BudgetTokens: budget,
+		}, nil, nil
+	}
+
+	return maxTokens, nil, nil, nil
+}
+
+func parseClaudeModelVersion(model string) (major, minor int, ok bool) {
+	m := strings.ToLower(strings.TrimSpace(model))
+	idx := strings.Index(m, "claude-")
+	if idx < 0 {
+		return 0, 0, false
+	}
+	rest := m[idx+len("claude-"):]
+	tokens := strings.FieldsFunc(rest, func(r rune) bool {
+		return r == '-' || r == '.' || r == '_' || r == ':' || r == '/'
+	})
+	if len(tokens) == 0 {
+		return 0, 0, false
+	}
+
+	parseSmallInt := func(s string) (int, bool) {
+		if len(s) == 0 || len(s) > 2 {
+			return 0, false
+		}
+		n := 0
+		for i := 0; i < len(s); i++ {
+			if s[i] < '0' || s[i] > '9' {
+				return 0, false
+			}
+			n = n*10 + int(s[i]-'0')
+		}
+		return n, true
+	}
+
+	// Pattern 1: claude-<major>[-<minor>]-... (e.g. claude-3-5-sonnet, claude-3-haiku, claude-2.1)
+	if maj, ok := parseSmallInt(tokens[0]); ok {
+		min := 0
+		if len(tokens) > 1 {
+			if mVal, ok := parseSmallInt(tokens[1]); ok {
+				min = mVal
+			}
+		}
+		return maj, min, true
+	}
+
+	// Pattern 2: claude-<family>-<major>[-<minor>]-... (e.g. claude-sonnet-4-5, claude-opus-4-6, claude-instant-1.2)
+	switch tokens[0] {
+	case "opus", "sonnet", "haiku", "instant":
+		if len(tokens) > 1 {
+			if maj, ok := parseSmallInt(tokens[1]); ok {
+				min := 0
+				if len(tokens) > 2 {
+					if mVal, ok := parseSmallInt(tokens[2]); ok {
+						min = mVal
+					}
+				}
+				return maj, min, true
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+func isAnthropicAdaptiveThinkingModel(model string) bool {
+	major, minor, ok := parseClaudeModelVersion(model)
+	if !ok {
+		return false
+	}
+	return major >= 5 || (major == 4 && minor >= 6)
+}
+
+func anthropicDefaultMaxTokensForModel(model string) int {
+	major, minor, ok := parseClaudeModelVersion(model)
+	if !ok {
+		return anthropicDefaultMaxTokens
+	}
+	switch {
+	case major < 3 || (major == 3 && minor == 0):
+		return anthropicLegacyClaude3Max
+	case major == 3 && minor <= 5:
+		return anthropicLegacyClaude35Max
+	default:
+		return anthropicDefaultMaxTokens
+	}
+}
+
+func mapAnthropicAdaptiveEffort(eff ReasoningEffort) string {
+	switch eff.Effective() {
+	case EffortMinimal, EffortLow:
+		return "low"
+	case EffortMedium:
+		return "medium"
+	case EffortHigh:
+		return "high"
+	case EffortXHigh:
+		return "max"
+	default:
+		return ""
+	}
+}
+
+func anthropicThinkingBudgetForEffort(eff ReasoningEffort) int {
+	switch eff.Effective() {
+	case EffortMinimal:
+		return 1024
+	case EffortLow:
+		return 2048
+	case EffortMedium:
+		return 4096
+	case EffortHigh:
+		return 8192
+	case EffortXHigh:
+		return 16384
+	default:
+		return anthropicMinThinkingBudget
+	}
+}
+
+func clampAnthropicThinkingBudget(desired, maxTokens int) (int, error) {
+	if maxTokens <= anthropicMinThinkingBudget {
+		return 0, &ConfigError{
+			Field:   "max_tokens",
+			Message: fmt.Sprintf("max_tokens (%d) must be greater than minimum Anthropic thinking budget (%d)", maxTokens, anthropicMinThinkingBudget),
+		}
+	}
+	if desired < anthropicMinThinkingBudget {
+		desired = anthropicMinThinkingBudget
+	}
+	reserve := maxTokens / 4
+	if reserve > anthropicThinkingOutputReserve {
+		reserve = anthropicThinkingOutputReserve
+	}
+	if reserve < 1 {
+		reserve = 1
+	}
+	maxBudget := maxTokens - reserve
+	if maxBudget < anthropicMinThinkingBudget {
+		maxBudget = anthropicMinThinkingBudget
+	}
+	if desired > maxBudget {
+		return maxBudget, nil
+	}
+	return desired, nil
 }
 
 type anthropicUsage struct {
@@ -543,7 +1011,7 @@ func (c *anthropicClient) consumeStream(ctx context.Context, body io.Reader, emi
 			default:
 				// Preserve protocol-private content blocks (such as redacted_thinking)
 				// verbatim without emitting them on the public event stream.
-				if isValidJSONObject(cbs.ContentBlock) {
+				if strings.TrimSpace(cb.Type) != "" && isValidJSONObject(cbs.ContentBlock) {
 					blk.rawBlock = cloneRawMessage(bytes.TrimSpace(cbs.ContentBlock))
 				}
 			}
@@ -571,6 +1039,9 @@ func (c *anthropicClient) consumeStream(ctx context.Context, body io.Reader, emi
 			case "text_delta":
 				if cbd.Delta.Text != "" {
 					if blk, ok := blocks[cbd.Index]; ok {
+						if blk.closed || blk.blockType != "text" {
+							continue
+						}
 						blk.textBuf.WriteString(cbd.Delta.Text)
 					}
 					textBuf.WriteString(cbd.Delta.Text)
@@ -584,6 +1055,9 @@ func (c *anthropicClient) consumeStream(ctx context.Context, body io.Reader, emi
 			case "thinking_delta":
 				if cbd.Delta.Thinking != "" {
 					if blk, ok := blocks[cbd.Index]; ok {
+						if blk.closed || blk.blockType != "thinking" {
+							continue
+						}
 						blk.thinkingBuf.WriteString(cbd.Delta.Thinking)
 					}
 					thinkingBuf.WriteString(cbd.Delta.Thinking)
@@ -597,7 +1071,7 @@ func (c *anthropicClient) consumeStream(ctx context.Context, body io.Reader, emi
 			case "signature_delta":
 				// Keep protocol signature private inside the thinking block; never emit publicly.
 				if cbd.Delta.Signature != "" {
-					if blk, ok := blocks[cbd.Index]; ok {
+					if blk, ok := blocks[cbd.Index]; ok && !blk.closed && blk.blockType == "thinking" {
 						blk.signatureBuf.WriteString(cbd.Delta.Signature)
 					}
 				}

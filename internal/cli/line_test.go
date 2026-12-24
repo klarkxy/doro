@@ -801,3 +801,47 @@ func TestAgent_HistoryLegacyJSONAndCrossProtocolFiltering(t *testing.T) {
 		t.Fatalf("bad --history exit = %d, want %d", code, ExitSyntaxError)
 	}
 }
+
+func TestMergePreservedHistoryPrefix_SurvivesThinkingPruning(t *testing.T) {
+	redacted := llm.ProviderBlock(llm.ProtocolAnthropic, "redacted_thinking", json.RawMessage(`{"type":"redacted_thinking","data":"opaque-keep"}`))
+	rawLoaded := []llm.Message{
+		llm.TextMessage(llm.RoleUser, "turn 1"),
+		llm.BlocksMessage(llm.RoleAssistant,
+			llm.ThinkingContentBlock("old thinking pruned during run", "sig-1", llm.ProtocolAnthropic),
+			redacted,
+			llm.TextBlock("reply 1"),
+		),
+		llm.TextMessage(llm.RoleUser, "turn 2"),
+		llm.BlocksMessage(llm.RoleAssistant,
+			llm.ThinkingContentBlock("unpruned thinking", "sig-2", llm.ProtocolAnthropic),
+			redacted,
+			llm.TextBlock("reply 2"),
+		),
+	}
+
+	// Simulate cross-protocol load (Anthropic payloads stripped) + ThinkingPruner removing turn 1 thinking.
+	current := []llm.Message{
+		llm.TextMessage(llm.RoleUser, "turn 1"),
+		llm.BlocksMessage(llm.RoleAssistant, llm.TextBlock("reply 1")), // thinking pruned!
+		llm.TextMessage(llm.RoleUser, "turn 2"),
+		llm.BlocksMessage(llm.RoleAssistant,
+			llm.ThinkingContentBlock("unpruned thinking", "", ""),
+			llm.TextBlock("reply 2"),
+		),
+		llm.TextMessage(llm.RoleUser, "turn 3"),
+		llm.TextMessage(llm.RoleAssistant, "reply 3"),
+	}
+
+	merged := mergePreservedHistoryPrefix(rawLoaded, current)
+	// Turn 1: pruned thinking must NOT be resurrected, while foreign BlockProvider is restored.
+	if merged[1].ThinkingContent() != "" {
+		t.Fatalf("pruned thinking should not be resurrected, got %q", merged[1].ThinkingContent())
+	}
+	if len(merged[1].ProviderPayloadsFor(llm.ProtocolAnthropic)) != 1 {
+		t.Fatalf("foreign BlockProvider on pruned message should be preserved: %+v", merged[1].Blocks)
+	}
+	// Turn 2: subsequent unchanged prefix message MUST still recover its Anthropic signature & BlockProvider.
+	if len(merged[3].ProviderPayloadsFor(llm.ProtocolAnthropic)) != 1 || merged[3].Blocks[0].Thinking.Signature != "sig-2" {
+		t.Fatalf("subsequent turn's Anthropic payloads were lost after earlier thinking prune: %+v", merged[3].Blocks)
+	}
+}

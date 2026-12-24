@@ -41,11 +41,16 @@ type Config struct {
 	LLMClient llm.Client
 	// Model, System, MaxTokens, MaxSteps, MaxToolCalls, and ToolTimeout configure agent.Loop.
 	Model        string
+	Protocol     llm.Protocol
 	System       string
 	MaxTokens    int
 	MaxSteps     int
 	MaxToolCalls int
 	ToolTimeout  time.Duration
+	Capabilities llm.Capabilities
+	Compat       llm.CompatConfig
+	// Compactor optionally configures history compaction on each session loop (nil = disabled).
+	Compactor agent.Compactor
 
 	// Confirm enables per-tool-call ACP `session/request_permission` prompts.
 	// Default is false (v0.1 YOLO policy).
@@ -424,10 +429,14 @@ func (s *Server) NewSession(ctx context.Context, params acpsdk.NewSessionRequest
 		Client:            s.cfg.LLMClient,
 		Runner:            runner,
 		Model:             s.cfg.Model,
+		Protocol:          s.cfg.Protocol,
 		System:            s.cfg.System,
 		MaxTokens:         s.cfg.MaxTokens,
+		Capabilities:      s.cfg.Capabilities,
+		Compat:            s.cfg.Compat,
 		ToolTimeout:       s.cfg.ToolTimeout,
 		Budget:            agent.Budget{MaxSteps: s.cfg.MaxSteps, MaxToolCalls: s.cfg.MaxToolCalls},
+		Compactor:         s.cfg.Compactor,
 		PermissionDecider: decider,
 	})
 	if err != nil {

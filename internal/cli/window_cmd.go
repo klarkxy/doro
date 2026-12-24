@@ -239,6 +239,11 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 
 		systemPrompt := a.buildAgentSystemPrompt(opts.Effective, opts.SystemExtra)
 		mcCopy := opts.ModelConfig
+		var defaultCompactor agent.Compactor = agent.NewThinkingPruner(agent.ThinkingPrunerConfig{})
+		if mcCopy.EnvContextWindowSet && mcCopy.EnvContextWindow == 0 && mcCopy.CLIContextWindow == 0 {
+			// Explicit DORO_CONTEXT_WINDOW=0 marks context_window unknown -> skip automatic percentage pruning.
+			defaultCompactor = nil
+		}
 		doroCfg = &window.DoroConfig{
 			Name:               "doro",
 			Client:             client,
@@ -253,6 +258,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 			MaxToolCalls:       opts.MaxToolCalls,
 			ToolTimeout:        opts.ToolTimeout,
 			DisableToolTimeout: opts.ToolTimeout == 0,
+			Compactor:          defaultCompactor,
 			PermissionDecider:  decider,
 			ResolveModel: func(targetModel string) (window.ResolvedModelProfile, error) {
 				resolved, err := mcCopy.ResolveForModelWithClient(targetModel, client, a.LLMClient != nil)

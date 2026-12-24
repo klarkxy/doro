@@ -47,7 +47,11 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 	maxTokens := opts.ModelConfig.MaxTokens
 	effort := opts.ModelConfig.Effort
 
-	var historyProto llm.Protocol
+	var (
+		historyProto llm.Protocol
+		caps         llm.Capabilities
+		compat       llm.CompatConfig
+	)
 	if client == nil {
 		llmCfg := opts.ModelConfig.ToLLMConfig()
 		c, err := llm.NewClient(llmCfg)
@@ -60,6 +64,8 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 		maxTokens = llmCfg.MaxTokens
 		effort = llmCfg.Effort
 		historyProto = llmCfg.ResolvedProtocol()
+		caps = llmCfg.Capabilities
+		compat = llmCfg.Compat
 	} else {
 		historyProto = resolveInjectedHistoryProtocol(client, opts.ModelConfig)
 		if resolved, err := opts.ModelConfig.ResolveForModelWithClient(modelName, client, true); err != nil {
@@ -68,6 +74,8 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 		} else {
 			maxTokens = resolved.MaxTokens
 			effort = resolved.Effort
+			caps = resolved.Capabilities
+			compat = resolved.Compat
 		}
 	}
 
@@ -132,15 +140,25 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 		})
 	}
 
+	var compactor agent.Compactor = agent.NewThinkingPruner(agent.ThinkingPrunerConfig{})
+	if opts.ModelConfig.EnvContextWindowSet && opts.ModelConfig.EnvContextWindow == 0 && opts.ModelConfig.CLIContextWindow == 0 {
+		// Explicit DORO_CONTEXT_WINDOW=0 marks context_window unknown -> skip automatic percentage pruning.
+		compactor = nil
+	}
+
 	loop, err := agent.NewLoop(agent.Config{
 		Client:            client,
 		Runner:            winRunner,
 		Model:             modelName,
+		Protocol:          historyProto,
 		System:            systemPrompt,
 		MaxTokens:         maxTokens,
 		Effort:            effort,
+		Capabilities:      caps,
+		Compat:            compat,
 		ToolTimeout:       opts.ToolTimeout,
 		Budget:            agent.Budget{MaxSteps: maxSteps, MaxToolCalls: opts.MaxToolCalls},
+		Compactor:         compactor,
 		PermissionDecider: decider,
 		InitialHistory:    initialHistory,
 	})
@@ -356,10 +374,25 @@ func (r *lineEventRenderer) Handle(ev agent.Event) error {
 	case agent.EventLimitReminder:
 		r.finishTextLine()
 		if lr := ev.LimitReminder; lr != nil {
-			if lr.FinalStep {
+			switch {
+			case lr.Reason == agent.LimitReminderReasonContextLimit:
+				fmt.Fprintf(r.stderr, "[context_limit] %s\n", lr.Message)
+			case lr.FinalStep:
 				fmt.Fprintf(r.stderr, "[limit_reminder] final step (%d/%d): tools disabled, synthesizing final answer\n", lr.Step, lr.MaxSteps)
-			} else {
+			default:
 				fmt.Fprintf(r.stderr, "[limit_reminder] step %d/%d (%d remaining): converging to final answer\n", lr.Step, lr.MaxSteps, lr.RemainingSteps)
+			}
+		}
+
+	case agent.EventContextPruned:
+		r.finishTextLine()
+		if cp := ev.ContextPruned; cp != nil {
+			if cp.EstimatedTokensBefore != nil && cp.EstimatedTokensAfter != nil {
+				fmt.Fprintf(r.stderr, "[context_pruned] step %d: removed %d thinking block(s) (~%d -> ~%d tokens, source=%s)\n",
+					cp.Step, cp.RemovedBlocks, *cp.EstimatedTokensBefore, *cp.EstimatedTokensAfter, cp.Source)
+			} else {
+				fmt.Fprintf(r.stderr, "[context_pruned] step %d: removed %d thinking block(s) (source=%s)\n",
+					cp.Step, cp.RemovedBlocks, cp.Source)
 			}
 		}
 
@@ -612,28 +645,67 @@ func resolveInjectedHistoryProtocol(client llm.Client, mc ModelConfig) llm.Proto
 }
 
 // mergePreservedHistoryPrefix preserves protocol-scoped payloads from rawLoaded
-// on unchanged prefix messages when saving history back to disk, so running a
-// cross-protocol turn against an existing --history file never destroys prior
-// turns' provider payloads while still respecting compaction or doro.forget().
+// on corresponding prefix messages when saving history back to disk, so running
+// a cross-protocol turn against an existing --history file never destroys prior
+// turns' provider payloads while still respecting compaction, thinking pruning,
+// or doro.forget().
 func mergePreservedHistoryPrefix(rawLoaded, current []llm.Message) []llm.Message {
 	merged := llm.CloneMessages(current)
 	if len(rawLoaded) == 0 || len(merged) < len(rawLoaded) {
 		return merged
 	}
+	exactPortable := make([]bool, len(rawLoaded))
 	for i := range rawLoaded {
-		if !messagesEqualPortable(rawLoaded[i], merged[i]) {
+		if messagesEqualPortable(rawLoaded[i], merged[i]) {
+			exactPortable[i] = true
+			continue
+		}
+		if !messagesEqualNonThinkingPortable(rawLoaded[i], merged[i]) {
 			return merged
 		}
 	}
 	for i := range rawLoaded {
-		if rawLoaded[i].HasProviderPayloads() || hasThinkingSignature(rawLoaded[i]) {
-			// Only restore rawLoaded[i] if current[i] does not already carry newer same-protocol payloads.
+		if !rawLoaded[i].HasProviderPayloads() && !hasThinkingSignature(rawLoaded[i]) {
+			continue
+		}
+		if exactPortable[i] {
+			// Unchanged message: restore full rawLoaded message if current has no newer same-protocol payloads.
 			if !merged[i].HasProviderPayloads() && !hasThinkingSignature(merged[i]) {
 				merged[i] = rawLoaded[i].Clone()
+			}
+			continue
+		}
+		// Thinking blocks were pruned on this prefix message: keep the pruned
+		// thinking state (do NOT resurrect deleted thinking), while restoring
+		// any stripped foreign BlockProvider payloads so cross-protocol data survives.
+		if rawLoaded[i].HasProviderPayloads() && !merged[i].HasProviderPayloads() {
+			for _, b := range rawLoaded[i].Blocks {
+				if b.Type == llm.BlockProvider && b.Provider != nil {
+					merged[i].Blocks = append(merged[i].Blocks, b.Clone())
+				}
 			}
 		}
 	}
 	return merged
+}
+
+func messagesEqualNonThinkingPortable(a, b llm.Message) bool {
+	if a.Role != b.Role {
+		return false
+	}
+	strip := func(m llm.Message) llm.Message {
+		out := llm.Message{Role: m.Role}
+		for _, blk := range m.Blocks {
+			if blk.Type == llm.BlockThinking || blk.Type == llm.BlockProvider {
+				continue
+			}
+			out.Blocks = append(out.Blocks, blk.Clone())
+		}
+		return out
+	}
+	rawA, errA := json.Marshal(strip(a))
+	rawB, errB := json.Marshal(strip(b))
+	return errA == nil && errB == nil && string(rawA) == string(rawB)
 }
 
 func hasThinkingSignature(m llm.Message) bool {

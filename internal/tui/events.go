@@ -27,6 +27,7 @@ const (
 	EventPermissionRequest WindowEventType = "permission_request"
 	EventPermissionReply   WindowEventType = "permission_reply"
 	EventLimitReminder     WindowEventType = "limit_reminder"
+	EventContextPruned     WindowEventType = "context_pruned"
 	EventLoopGuard         WindowEventType = "loop_guard"
 	EventStreamRetry       WindowEventType = "stream_retry"
 	EventUsage             WindowEventType = "usage"
@@ -64,6 +65,7 @@ type WindowEvent struct {
 	PermissionRequest *agent.PermissionRequestEvent `json:"permission_request,omitempty"`
 	PermissionReply   *agent.PermissionReplyEvent   `json:"permission_reply,omitempty"`
 	LimitReminder     *agent.LimitReminderEvent     `json:"limit_reminder,omitempty"`
+	ContextPruned     *agent.ContextPrunedEvent     `json:"context_pruned,omitempty"`
 	LoopGuard         *agent.LoopGuardEvent         `json:"loop_guard,omitempty"`
 	StreamRetry       *agent.StreamRetryEvent       `json:"stream_retry,omitempty"`
 	Usage             *agent.UsageEvent             `json:"usage,omitempty"`
@@ -106,6 +108,7 @@ func FromAgentEvent(actor string, floorDepth int, ev agent.Event) WindowEvent {
 		PermissionRequest: ev.PermissionRequest,
 		PermissionReply:   ev.PermissionReply,
 		LimitReminder:     ev.LimitReminder,
+		ContextPruned:     ev.ContextPruned,
 		LoopGuard:         ev.LoopGuard,
 		StreamRetry:       ev.StreamRetry,
 		Usage:             ev.Usage,
@@ -131,6 +134,8 @@ func FromAgentEvent(actor string, floorDepth int, ev agent.Event) WindowEvent {
 		we.Type = EventPermissionReply
 	case agent.EventLimitReminder:
 		we.Type = EventLimitReminder
+	case agent.EventContextPruned:
+		we.Type = EventContextPruned
 	case agent.EventLoopGuard:
 		we.Type = EventLoopGuard
 	case agent.EventStreamRetry:
@@ -569,10 +574,27 @@ func (c *TUIConsumer) Consume(ev WindowEvent) error {
 		}
 		if lr := ev.LimitReminder; lr != nil {
 			var msg string
-			if lr.FinalStep {
+			switch {
+			case lr.Reason == agent.LimitReminderReasonContextLimit:
+				msg = lr.Message
+			case lr.FinalStep:
 				msg = fmt.Sprintf("final step (%d/%d): wrapping up", lr.Step, lr.MaxSteps)
-			} else {
+			default:
 				msg = fmt.Sprintf("step %d/%d (%d remaining)", lr.Step, lr.MaxSteps, lr.RemainingSteps)
+			}
+			return c.renderer.WriteLine(c.renderer.RenderSystemNotice(ev.FloorDepth, msg))
+		}
+		return nil
+
+	case EventContextPruned:
+		if err := c.finishTextLine(); err != nil {
+			return err
+		}
+		if cp := ev.ContextPruned; cp != nil {
+			msg := fmt.Sprintf("pruned %d historical thinking block(s) (source=%s)", cp.RemovedBlocks, cp.Source)
+			if cp.EstimatedTokensBefore != nil && cp.EstimatedTokensAfter != nil {
+				msg = fmt.Sprintf("pruned %d historical thinking block(s) (~%d -> ~%d tokens, source=%s)",
+					cp.RemovedBlocks, *cp.EstimatedTokensBefore, *cp.EstimatedTokensAfter, cp.Source)
 			}
 			return c.renderer.WriteLine(c.renderer.RenderSystemNotice(ev.FloorDepth, msg))
 		}
@@ -879,11 +901,32 @@ func (p *PlainConsumer) Consume(ev WindowEvent) error {
 			return err
 		}
 		if lr := ev.LimitReminder; lr != nil {
-			if lr.FinalStep {
+			switch {
+			case lr.Reason == agent.LimitReminderReasonContextLimit:
+				_, err := fmt.Fprintf(p.stderr, "%s%s\n", FloorIndent(ev.FloorDepth), lr.Message)
+				return err
+			case lr.FinalStep:
 				_, err := fmt.Fprintf(p.stderr, "%sfinal step (%d/%d): wrapping up\n", FloorIndent(ev.FloorDepth), lr.Step, lr.MaxSteps)
 				return err
+			default:
+				_, err := fmt.Fprintf(p.stderr, "%sstep %d/%d (%d remaining)\n", FloorIndent(ev.FloorDepth), lr.Step, lr.MaxSteps, lr.RemainingSteps)
+				return err
 			}
-			_, err := fmt.Fprintf(p.stderr, "%sstep %d/%d (%d remaining)\n", FloorIndent(ev.FloorDepth), lr.Step, lr.MaxSteps, lr.RemainingSteps)
+		}
+		return nil
+
+	case EventContextPruned:
+		if err := p.finishTextLine(); err != nil {
+			return err
+		}
+		if cp := ev.ContextPruned; cp != nil {
+			if cp.EstimatedTokensBefore != nil && cp.EstimatedTokensAfter != nil {
+				_, err := fmt.Fprintf(p.stderr, "%spruned %d historical thinking block(s) (~%d -> ~%d tokens, source=%s)\n",
+					FloorIndent(ev.FloorDepth), cp.RemovedBlocks, *cp.EstimatedTokensBefore, *cp.EstimatedTokensAfter, cp.Source)
+				return err
+			}
+			_, err := fmt.Fprintf(p.stderr, "%spruned %d historical thinking block(s) (source=%s)\n",
+				FloorIndent(ev.FloorDepth), cp.RemovedBlocks, cp.Source)
 			return err
 		}
 		return nil

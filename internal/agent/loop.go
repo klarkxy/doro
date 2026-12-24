@@ -66,6 +66,12 @@ type Config struct {
 	MaxTokens int
 	// Effort optionally sets the unified reasoning effort level on llm.Request.
 	Effort llm.ReasoningEffort
+	// Capabilities optionally overrides model capabilities (such as ContextWindow
+	// and MaxOutputTokens) on top of Client.(llm.CapabilitiesProvider).
+	Capabilities llm.Capabilities
+	// Compat optionally supplies wire compatibility flags (such as
+	// PreserveTurnReasoning) used by protocol-aware thinking pruning.
+	Compat llm.CompatConfig
 	// Temperature optionally sets sampling temperature on llm.Request.
 	Temperature *float64
 	// StopSequences optionally sets stop sequences on llm.Request.
@@ -88,6 +94,9 @@ type Config struct {
 	OnPermissionDeny DenyAction
 	// InitialHistory optionally seeds the loop's conversation history (deep-copied).
 	InitialHistory []llm.Message
+	// InitialBaseline optionally restores a prior provider input-token baseline
+	// when a host reconstructs a Loop between turns on the same history.
+	InitialBaseline *ContextBaselineSnapshot
 }
 
 // TurnInput supplies per-turn input and optional embedder history override.
@@ -126,8 +135,9 @@ type TurnResult struct {
 type Loop struct {
 	cfg Config
 
-	mu      sync.Mutex
-	history []llm.Message
+	mu           sync.Mutex
+	history      []llm.Message
+	lastBaseline contextBaseline
 }
 
 // NewLoop validates cfg and creates an isolated Loop instance.
@@ -156,8 +166,25 @@ func NewLoop(cfg Config) (*Loop, error) {
 	if err := cfg.Effort.Validate(); err != nil {
 		return nil, fmt.Errorf("agent: %w", err)
 	}
+	if err := cfg.Capabilities.Validate(); err != nil {
+		return nil, fmt.Errorf("agent: %w", err)
+	}
+	if err := cfg.Compat.Validate(); err != nil {
+		return nil, fmt.Errorf("agent: %w", err)
+	}
+	if tp, ok := cfg.Compactor.(*ThinkingPruner); ok {
+		if tp == nil {
+			// Normalize typed-nil *ThinkingPruner to untyped nil so RunTurn never panics.
+			cfg.Compactor = nil
+		} else if err := tp.Validate(); err != nil {
+			return nil, err
+		}
+	}
 
 	copied := cfg
+	copied.Capabilities = cfg.Capabilities.Normalize()
+	copied.Compat = cfg.Compat.Clone()
+	copied.InitialBaseline = nil
 	copied.ToolName = strings.TrimSpace(cfg.ToolName)
 	if copied.ToolName == "" {
 		copied.ToolName = DefaultToolName
@@ -175,9 +202,15 @@ func NewLoop(cfg Config) (*Loop, error) {
 	}
 	copied.InitialHistory = nil
 
+	var initBaseline contextBaseline
+	if cfg.InitialBaseline != nil {
+		initBaseline = baselineFromSnapshot(*cfg.InitialBaseline)
+	}
+
 	return &Loop{
-		cfg:     copied,
-		history: cloneMessages(cfg.InitialHistory),
+		cfg:          copied,
+		history:      cloneMessages(cfg.InitialHistory),
+		lastBaseline: initBaseline,
 	}, nil
 }
 
@@ -203,6 +236,15 @@ func (l *Loop) SetHistory(msgs []llm.Message) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.history = cloneMessages(msgs)
+	l.lastBaseline.reset()
+}
+
+// ContextBaseline returns a snapshot of the latest provider-anchored input
+// token baseline for hosts that reconstruct a Loop across turns.
+func (l *Loop) ContextBaseline() ContextBaselineSnapshot {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.lastBaseline.snapshot()
 }
 
 // RunTurn executes one user turn (potentially spanning multiple model <-> tool
@@ -228,11 +270,18 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 	}
 
 	working := cloneMessages(l.history)
+	baseline := l.lastBaseline
 	if input.ReplaceHistory || input.History != nil {
 		working = cloneMessages(input.History)
+		baseline.reset()
 	}
+	if baseline.valid && baseline.model != "" && l.cfg.Model != "" && baseline.model != l.cfg.Model {
+		baseline.reset()
+	}
+	appendedUserMsg := false
 	if input.UserMessage != "" {
 		working = append(working, llm.TextMessage(llm.RoleUser, input.UserMessage))
+		appendedUserMsg = true
 	}
 
 	turnCtx := ctx
@@ -279,6 +328,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 
 	finish := func(stop StopReason, finalText string, sessClosed bool, notice string, errMsg string, cause error) (TurnResult, error) {
 		l.history = cloneMessages(working)
+		l.lastBaseline = baseline
 		u := usageAcc.Snapshot()
 		var usagePtr *llm.Usage
 		if !u.IsEmpty() {
@@ -321,6 +371,40 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 	maxSteps := budget.effectiveMaxSteps()
 	toolDef := l.ToolDefinition()
 
+	resolveCapabilities := func() llm.Capabilities {
+		effectiveModel := actualModel
+		if effectiveModel == "" {
+			effectiveModel = l.cfg.Model
+		}
+		var clientCaps llm.Capabilities
+		if cp, ok := l.cfg.Client.(llm.CapabilitiesProvider); ok {
+			clientCaps = cp.Capabilities(effectiveModel)
+		}
+		return clientCaps.Merge(l.cfg.Capabilities)
+	}
+
+	resolvePrunePolicy := func(tp *ThinkingPruner) llm.ReasoningPrunePolicy {
+		if tp != nil && tp.cfg.Policy != nil {
+			return *tp.cfg.Policy
+		}
+		effectiveModel := actualModel
+		if effectiveModel == "" {
+			effectiveModel = l.cfg.Model
+		}
+		if pp, ok := l.cfg.Client.(llm.ReasoningPrunePolicyProvider); ok {
+			pol := pp.ReasoningPrunePolicy(effectiveModel)
+			if l.cfg.Compat.PreserveTurnReasoning != nil {
+				pol.PreserveTurnReasoning = *l.cfg.Compat.PreserveTurnReasoning
+			}
+			return pol
+		}
+		proto := clientProto
+		if !llm.IsConcreteProtocol(proto) && tp != nil {
+			proto = tp.cfg.Protocol
+		}
+		return llm.DefaultReasoningPrunePolicyForModel(proto, effectiveModel, l.cfg.Compat)
+	}
+
 	for {
 		// Check cancellation / wall-clock budget before starting a new step.
 		if err := turnCtx.Err(); err != nil {
@@ -337,8 +421,99 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 			return finish(StopBudgetExhausted, lastText, runnerClosed(), "", fmt.Sprintf("token budget (%d) exhausted", budget.MaxTotalTokens), nil)
 		}
 
-		// Optional host-provided compaction (must keep tool_use/tool_result intact).
-		if l.cfg.Compactor != nil {
+		upcomingStep := steps + 1
+		reqTools := []llm.ToolDef{toolDef}
+		toolsDisabled := false
+		stepReminderEv, hasStepReminder := buildLimitReminder(upcomingStep, maxSteps)
+		if hasStepReminder && stepReminderEv.ToolsDisabled {
+			reqTools = nil
+			toolsDisabled = true
+		}
+
+		var (
+			contextReminderEv    LimitReminderEvent
+			hasContextReminder   bool
+		)
+
+		// Optional history compaction before each LLM call.
+		// Built-in ThinkingPruner uses context occupancy estimation and protocol
+		// retention constraints; custom embedder Compactors override it completely.
+		if tp, ok := l.cfg.Compactor.(*ThinkingPruner); ok {
+			if tp != nil {
+				caps := resolveCapabilities()
+				ctxWin := caps.ContextWindow
+				if tp.cfg.ContextWindow > 0 {
+					ctxWin = tp.cfg.ContextWindow
+				}
+				estProto := clientProto
+				if !llm.IsConcreteProtocol(estProto) {
+					estProto = tp.cfg.Protocol
+				}
+				est := estimateContextOccupancy(
+					&baseline,
+					working,
+					systemPrompt,
+					reqTools,
+					estProto,
+					ctxWin,
+					tp.cfg.ReservedOutputTokens,
+					l.cfg.MaxTokens,
+					caps.MaxOutputTokens,
+				)
+				baseMsgCount := 0
+				if baseline.valid {
+					baseMsgCount = baseline.msgCount
+				}
+				pruneRes := tp.evaluateAndPrune(working, est, resolvePrunePolicy(tp), baseMsgCount)
+				if pruneRes.Pruned {
+					if err := ValidateMessagePairs(pruneRes.Messages); err != nil {
+						return TurnResult{}, fmt.Errorf("agent: thinking pruner violated tool_use/tool_result pairing: %w", err)
+					}
+					working = pruneRes.Messages
+					baseline.recordPrunedBaselineChars(pruneRes.RemovedBaselineChar)
+
+					prunedEv := ContextPrunedEvent{
+						Step:            upcomingStep,
+						RemovedBlocks:   pruneRes.RemovedBlocks,
+						ContextWindow:   pruneRes.EstimateBefore.ContextWindow,
+						AvailableWindow: pruneRes.EstimateBefore.AvailableWindow,
+						Source:          pruneRes.EstimateBefore.Source,
+						Confidence:      pruneRes.EstimateBefore.Confidence,
+					}
+					if pruneRes.EstimateBefore.Reliable {
+						before := pruneRes.EstimateBefore.EstimatedTokens
+						after := pruneRes.EstimateAfter.EstimatedTokens
+						prunedEv.EstimatedTokensBefore = &before
+						prunedEv.EstimatedTokensAfter = &after
+					}
+					if err := send(Event{
+						Type:          EventContextPruned,
+						Step:          upcomingStep,
+						ContextPruned: &prunedEv,
+					}); err != nil {
+						return TurnResult{}, err
+					}
+				}
+				if pruneRes.ExceedsWindow {
+					// If no model call has been sent yet this turn, do not persist the
+					// unsent user prompt into history so subsequent retries stay clean.
+					if steps == 0 && appendedUserMsg && len(working) > 0 {
+						working = working[:len(working)-1]
+					}
+					errMsg := fmt.Sprintf(
+						"context window limit exceeded (estimated %d tokens > available %d of %d)",
+						pruneRes.EstimateAfter.EstimatedTokens,
+						pruneRes.EstimateAfter.AvailableWindow,
+						pruneRes.EstimateAfter.ContextWindow,
+					)
+					return finish(StopBudgetExhausted, lastText, runnerClosed(), "", errMsg, ErrContextLimitExceeded)
+				}
+				if pruneRes.WarnContextLimit {
+					contextReminderEv = buildContextLimitReminder(upcomingStep, pruneRes.EstimateAfter, pruneRes.Pruned)
+					hasContextReminder = true
+				}
+			}
+		} else if l.cfg.Compactor != nil {
 			compacted, err := l.cfg.Compactor.Compact(turnCtx, cloneMessages(working))
 			if err != nil {
 				if ctx.Err() != nil {
@@ -349,6 +524,9 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 			if err := ValidateMessagePairs(compacted); err != nil {
 				return TurnResult{}, fmt.Errorf("agent: compactor violated tool_use/tool_result pairing: %w", err)
 			}
+			if len(compacted) != len(working) {
+				baseline.reset()
+			}
 			working = compacted
 		}
 
@@ -356,24 +534,31 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 		stepNum := steps
 
 		baseReqMessages := cloneMessages(working)
-		reqTools := []llm.ToolDef{toolDef}
-		toolsDisabled := false
 
 		// Near-MaxSteps convergence soft reminder & final-step no-tools wrap-up.
-		if reminderEv, ok := buildLimitReminder(stepNum, maxSteps); ok {
-			if reminderEv.ToolsDisabled {
-				reqTools = nil
-				toolsDisabled = true
-			}
-			baseReqMessages = append(baseReqMessages, llm.TextMessage(llm.RoleUser, reminderEv.Message))
+		if hasStepReminder {
+			baseReqMessages = append(baseReqMessages, llm.TextMessage(llm.RoleUser, stepReminderEv.Message))
 			if err := send(Event{
 				Type:          EventLimitReminder,
 				Step:          stepNum,
-				LimitReminder: &reminderEv,
+				LimitReminder: &stepReminderEv,
 			}); err != nil {
 				return TurnResult{}, err
 			}
 		}
+		if hasContextReminder {
+			baseReqMessages = append(baseReqMessages, llm.TextMessage(llm.RoleUser, contextReminderEv.Message))
+			if err := send(Event{
+				Type:          EventLimitReminder,
+				Step:          stepNum,
+				LimitReminder: &contextReminderEv,
+			}); err != nil {
+				return TurnResult{}, err
+			}
+		}
+
+		sentBaseMsgCount := len(working)
+		sentOverheadChars := overheadCharSize(systemPrompt, reqTools)
 
 		var (
 			resp         llm.Response
@@ -532,6 +717,13 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 			stepUsage = attemptUsage
 		}
 		usageAcc.RecordStep(stepUsage)
+		if inTok := stepUsage.ContextInputTokens(clientProto); inTok != nil && *inTok > 0 {
+			// Record configured request model alias (not provider snapshot ID) so
+			// aliases like "claude-sonnet-4" do not spuriously reset the baseline.
+			baseline.record(l.cfg.Model, *inTok, sentBaseMsgCount, sentOverheadChars)
+		} else {
+			baseline.reset()
+		}
 		if !stepUsage.IsEmpty() {
 			if !sawStepUsage {
 				if err := send(Event{

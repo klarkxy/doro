@@ -1008,17 +1008,18 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 			}
 
 			resEv := ToolCallResultEvent{
-				CallID:         tc.ID,
-				ToolName:       tc.Name,
-				Index:          execRes.Index,
-				VMGeneration:   execRes.VMGeneration,
-				Status:         status,
-				IsError:        isError,
-				HasResult:      execRes.HasResult,
-				Result:         execRes.Value,
-				Preview:        execRes.Preview,
-				Truncated:      execRes.Truncated,
-				IsNull:         execRes.IsNull,
+				CallID:          tc.ID,
+				ToolName:        tc.Name,
+				Index:           execRes.Index,
+				VMGeneration:    execRes.VMGeneration,
+				Status:          status,
+				IsError:         isError,
+				HasResult:       execRes.HasResult,
+				Result:          execRes.Value,
+				Preview:         execRes.Preview,
+				Truncated:       execRes.Truncated,
+				SourceTruncated: execRes.SourceTruncated,
+				IsNull:          execRes.IsNull,
 				IsUndefined:    execRes.IsUndefined,
 				Logs:           execRes.Logs,
 				LogsTruncated:  execRes.LogsTruncated,
@@ -1099,6 +1100,7 @@ type toolFeedbackPayload struct {
 	Result                  any             `json:"result,omitempty"`
 	Preview                 bool            `json:"preview,omitempty"`
 	Truncated               bool            `json:"truncated,omitempty"`
+	SourceTruncated         bool            `json:"source_truncated,omitempty"`
 	IsNull                  bool            `json:"is_null,omitempty"`
 	IsUndefined             bool            `json:"is_undefined,omitempty"`
 	Logs                    []mode.LogEntry `json:"logs,omitempty"`
@@ -1122,9 +1124,10 @@ func marshalToolFeedback(ev ToolCallResultEvent, bg *BackgroundLogsEvent, extraN
 		Status:         ev.Status,
 		HasResult:      ev.HasResult,
 		Result:         ev.Result,
-		Preview:        ev.Preview,
-		Truncated:      ev.Truncated,
-		IsNull:         ev.IsNull,
+		Preview:         ev.Preview,
+		Truncated:       ev.Truncated,
+		SourceTruncated: ev.SourceTruncated,
+		IsNull:          ev.IsNull,
 		IsUndefined:    ev.IsUndefined,
 		Logs:           ev.Logs,
 		LogsTruncated:  ev.LogsTruncated,

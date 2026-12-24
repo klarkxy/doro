@@ -1620,3 +1620,58 @@ func TestWindowExecuteAgentTool_IndexAndVMGenerationAcrossReset(t *testing.T) {
 		t.Fatalf("turn 3 unexpected metadata: %+v", r3)
 	}
 }
+
+func TestNestedDoroAsk_PendingResetSuppressesTurnRefHint(t *testing.T) {
+	var seenFeedback string
+	mock := llm.NewMockClient(
+		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			tc := llm.ToolCall{
+				ID:        "nested-reset",
+				Name:      agent.DefaultToolName,
+				Arguments: json.RawMessage(`{"code":"const big = Array.from({length: 200}, (_, i) => i); session.reset(); big"}`),
+			}
+			_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
+			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonToolUse})
+			return llm.Response{ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
+		},
+		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			last := req.Messages[len(req.Messages)-1]
+			if last.ToolResult != nil {
+				seenFeedback = last.ToolResult.Content
+			}
+			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "reset scheduled"})
+			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
+			return llm.Response{Content: "reset scheduled", StopReason: llm.StopReasonEndTurn}, nil
+		},
+	)
+
+	win, err := New(Config{
+		ModeOptions: mode.Options{MaxResultBytes: 64},
+		Agent:       &DoroConfig{Client: mock, Model: "m1"},
+	})
+	if err != nil {
+		t.Fatalf("window.New: %v", err)
+	}
+	defer win.Close()
+
+	var toolEv *agent.ToolCallResultEvent
+	_, err = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: "// run reset"}, func(ev tui.WindowEvent) error {
+		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil && ev.ToolResult.CallID == "nested-reset" {
+			cp := *ev.ToolResult
+			toolEv = &cp
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("win.Submit: %v", err)
+	}
+	if toolEv == nil {
+		t.Fatalf("missing tool_call_result event for nested-reset")
+	}
+	if toolEv.Index != 0 || !toolEv.SessionRebuilt {
+		t.Fatalf("expected Index=0 SessionRebuilt=true when session.reset() scheduled inside nested ask, got %+v", toolEv)
+	}
+	if strings.Contains(seenFeedback, "Slice or filter") || strings.Contains(seenFeedback, "retained in _") {
+		t.Fatalf("feedback must not emit _n slicing hint when session.reset() is pending, got %s", seenFeedback)
+	}
+}

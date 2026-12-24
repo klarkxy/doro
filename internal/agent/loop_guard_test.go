@@ -721,6 +721,20 @@ func TestTurnRef_DataSourceTruncationDoesNotMislead(t *testing.T) {
 			wantHint: false,
 		},
 		{
+			name: "explicit_source_truncated_flag",
+			execRes: ExecResult{
+				Index:           8,
+				VMGeneration:    1,
+				Status:          StatusCompleted,
+				HasResult:       true,
+				Preview:         true,
+				Truncated:       true,
+				SourceTruncated: true,
+				Value:           "opaque preview... [truncated]",
+			},
+			wantHint: false,
+		},
+		{
 			name: "fs_read_not_source_truncated_but_output_budget_truncated",
 			execRes: ExecResult{
 				Index:        7,
@@ -913,8 +927,8 @@ func TestTurnRef_NoHintWhenUnavailableOrVMInvalidated(t *testing.T) {
 	}
 }
 
-func TestLoopGuard_RepeatedTruncatedOutputAndInvalidArgs(t *testing.T) {
-	t.Run("repeated_truncated_output_still_triggers_despite_changing_turn_index", func(t *testing.T) {
+func TestLoopGuard_TruncatedProgressingPollingAndInvalidArgs(t *testing.T) {
+	t.Run("progressing_polling_past_truncation_cutoff_does_not_false_trigger", func(t *testing.T) {
 		sess, err := mode.New(mode.Options{MaxResultBytes: 64})
 		if err != nil {
 			t.Fatal(err)
@@ -924,18 +938,15 @@ func TestLoopGuard_RepeatedTruncatedOutputAndInvalidArgs(t *testing.T) {
 		step := 0
 		mockLLM := mockStreamFunc(func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 			step++
-			if step <= 3 {
+			if step <= 4 {
+				// Changes occur past the 64-byte preview cutoff; all 4 previews have identical prefix.
 				return llm.Response{ToolCalls: []llm.ToolCall{{
 					ID:        fmt.Sprintf("tr%d", step),
 					Name:      DefaultToolName,
-					Arguments: json.RawMessage(`{"code":"'z'.repeat(200)"}`),
+					Arguments: json.RawMessage(`{"code":"globalThis.n = (globalThis.n || 0) + 1; ({ blob: 'x'.repeat(300), tick: globalThis.n })"}`),
 				}}}, nil
 			}
-			fb := decodeToolFeedback(t, req.Messages[len(req.Messages)-1])
-			if !strings.Contains(fb.Notice, "_3") || !strings.Contains(strings.ToLower(fb.Notice), "loop guard") {
-				t.Fatalf("expected both _3 hint and loop guard reminder on 3rd identical truncated call, got %q", fb.Notice)
-			}
-			return llm.Response{Content: "sliced"}, nil
+			return llm.Response{Content: "done"}, nil
 		})
 
 		loop, err := NewLoop(Config{Client: mockLLM, Runner: NewSessionRunner(sess)})
@@ -943,7 +954,7 @@ func TestLoopGuard_RepeatedTruncatedOutputAndInvalidArgs(t *testing.T) {
 			t.Fatal(err)
 		}
 		var guardEvents []*LoopGuardEvent
-		res, err := loop.RunTurn(context.Background(), TurnInput{UserMessage: "repeat trunc"}, func(ev Event) error {
+		res, err := loop.RunTurn(context.Background(), TurnInput{UserMessage: "big poll"}, func(ev Event) error {
 			if ev.Type == EventLoopGuard && ev.LoopGuard != nil {
 				cp := *ev.LoopGuard
 				guardEvents = append(guardEvents, &cp)
@@ -953,8 +964,8 @@ func TestLoopGuard_RepeatedTruncatedOutputAndInvalidArgs(t *testing.T) {
 		if err != nil || res.StopReason != StopCompleted {
 			t.Fatalf("RunTurn failed: res=%+v err=%v", res, err)
 		}
-		if len(guardEvents) != 1 || guardEvents[0].Reason != LoopGuardRepeatedCall || guardEvents[0].Count != 3 {
-			t.Fatalf("expected 1 repeated_call loop_guard event, got %+v", guardEvents)
+		if len(guardEvents) != 0 {
+			t.Fatalf("expected 0 loop_guard events when output is truncated (cannot prove unchanged tail), got %+v", guardEvents)
 		}
 	})
 
@@ -989,6 +1000,153 @@ func TestLoopGuard_RepeatedTruncatedOutputAndInvalidArgs(t *testing.T) {
 		}
 		if len(guardEvents) != 1 || guardEvents[0].Reason != LoopGuardRepeatedError || guardEvents[0].Count != 3 {
 			t.Fatalf("expected 1 repeated_error loop_guard event for invalid_arguments, got %+v", guardEvents)
+		}
+	})
+}
+
+func TestTurnRef_RealModePreviewSourceTruncationAndTypeAwareHints(t *testing.T) {
+	t.Run("real_mode_preview_envelopes_fail_closed_when_source_flags_cut_off", func(t *testing.T) {
+		cases := []struct {
+			name string
+			code string
+		}{
+			{
+				name: "fs_read_preview_truncated",
+				// Sorted key order produced by mode prepareMap for fs.read.
+				code: `({ bytes: 100000, content: 'a'.repeat(500), path: 'big.log', truncated: true })`,
+			},
+			{
+				name: "exec_run_preview_truncated",
+				// Sorted key order produced by mode prepareMap for exec.run.
+				code: `({ durationMs: 15, exitCode: 0, stderr: '', stderrTruncated: false, stdout: 'b'.repeat(500), stdoutTruncated: true, timedOut: false })`,
+			},
+			{
+				name: "dollar_exec_preview_truncated",
+				// JS property order produced by internal/preset/dollar.go decorateOutput.
+				code: `({ stdout: 'c'.repeat(500), stderr: '', exitCode: 0, stdoutTruncated: true, stderrTruncated: false, timedOut: false, durationMs: 15 })`,
+			},
+			{
+				name: "mcp_structured_cap_preview_truncated",
+				// Sorted key order produced by mode prepareMap for mcpbridge capResultSize.
+				code: `({ bytes: 20000000, notice: 'mcp "srv" tool "fetch" result exceeded 16777216 bytes and was truncated', preview: 'd'.repeat(500), truncated: true })`,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				sess, err := mode.New(mode.Options{MaxResultBytes: 128})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer sess.Close()
+
+				var fb toolFeedbackPayload
+				step := 0
+				mockLLM := mockStreamFunc(func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+					step++
+					if step == 1 {
+						args, _ := json.Marshal(map[string]any{"code": tc.code})
+						return llm.Response{ToolCalls: []llm.ToolCall{{
+							ID:        "src1",
+							Name:      DefaultToolName,
+							Arguments: args,
+						}}}, nil
+					}
+					fb = decodeToolFeedback(t, req.Messages[len(req.Messages)-1])
+					return llm.Response{Content: "ok"}, nil
+				})
+
+				loop, err := NewLoop(Config{Client: mockLLM, Runner: NewSessionRunner(sess)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := loop.RunTurn(context.Background(), TurnInput{UserMessage: "check"}, nil); err != nil {
+					t.Fatal(err)
+				}
+				if !fb.Preview || !fb.Truncated {
+					t.Fatalf("expected real mode Preview=true Truncated=true, got preview=%v truncated=%v result=%#v", fb.Preview, fb.Truncated, fb.Result)
+				}
+				if strings.Contains(fb.Notice, "_1") {
+					t.Fatalf("real mode source-truncated preview %q must not emit _1 hint, got notice=%q", fb.Result, fb.Notice)
+				}
+			})
+		}
+	})
+
+	t.Run("real_mode_type_aware_hints_for_map_set_object_and_array", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			code        string
+			wantContain string
+			forbid      string
+		}{
+			{
+				name:        "map_truncated_by_preview_items",
+				code:        `new Map(Array.from({ length: 150 }, (_, i) => [i, i]))`,
+				wantContain: "Array.from(_1.entries())",
+				forbid:      "Slice or filter _1",
+			},
+			{
+				name:        "set_truncated_by_preview_items",
+				code:        `new Set(Array.from({ length: 150 }, (_, i) => i))`,
+				wantContain: "Array.from(_1)",
+				forbid:      "Slice or filter _1",
+			},
+			{
+				name:        "plain_object_truncated",
+				code:        `({ items: Array.from({ length: 100 }, (_, i) => 'v' + i) })`,
+				wantContain: "Object.keys(_1)",
+				forbid:      "Slice or filter _1",
+			},
+			{
+				name:        "array_truncated",
+				code:        `Array.from({ length: 100 }, (_, i) => 'v' + i)`,
+				wantContain: "Slice or filter _1",
+				forbid:      "Object.keys(_1)",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				sess, err := mode.New(mode.Options{MaxResultBytes: 128})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer sess.Close()
+
+				var fb toolFeedbackPayload
+				step := 0
+				mockLLM := mockStreamFunc(func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+					step++
+					if step == 1 {
+						args, _ := json.Marshal(map[string]any{"code": tc.code})
+						return llm.Response{ToolCalls: []llm.ToolCall{{
+							ID:        "type1",
+							Name:      DefaultToolName,
+							Arguments: args,
+						}}}, nil
+					}
+					fb = decodeToolFeedback(t, req.Messages[len(req.Messages)-1])
+					return llm.Response{Content: "ok"}, nil
+				})
+
+				loop, err := NewLoop(Config{Client: mockLLM, Runner: NewSessionRunner(sess)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := loop.RunTurn(context.Background(), TurnInput{UserMessage: "type"}, nil); err != nil {
+					t.Fatal(err)
+				}
+				if !fb.Truncated {
+					t.Fatalf("expected truncated result for %s, got %+v", tc.name, fb)
+				}
+				if !strings.Contains(fb.Notice, tc.wantContain) {
+					t.Fatalf("%s: notice = %q, want substring %q", tc.name, fb.Notice, tc.wantContain)
+				}
+				if tc.forbid != "" && strings.Contains(fb.Notice, tc.forbid) {
+					t.Fatalf("%s: notice = %q must not contain %q", tc.name, fb.Notice, tc.forbid)
+				}
+			})
 		}
 	})
 }

@@ -546,3 +546,38 @@ func TestPlainModeSharesRendererAndSessionClosedNotice(t *testing.T) {
 		t.Fatalf("missing SessionClosed notice:\n%s", errBuf.String())
 	}
 }
+
+func TestLoopGuardEventRenderingInTUIAndPlainConsumer(t *testing.T) {
+	ev := FromAgentEvent("doro", 1, agent.Event{
+		Type: agent.EventLoopGuard,
+		Step: 3,
+		LoopGuard: &agent.LoopGuardEvent{
+			Reason:   agent.LoopGuardRepeatedCall,
+			Count:    3,
+			CallID:   "c3",
+			ToolName: agent.DefaultToolName,
+			Message:  "Loop guard: repeated 3 times.",
+		},
+	})
+	if ev.Type != EventLoopGuard || ev.LoopGuard == nil || ev.LoopGuard.Message != "Loop guard: repeated 3 times." {
+		t.Fatalf("FromAgentEvent failed for EventLoopGuard: %+v", ev)
+	}
+
+	var tuiOut bytes.Buffer
+	tc := NewTUIConsumer(NewRenderer(&tuiOut, RenderConfig{Color: false}))
+	if err := tc.Consume(ev); err != nil {
+		t.Fatalf("TUIConsumer.Consume: %v", err)
+	}
+	if !strings.Contains(tuiOut.String(), "Loop guard: repeated 3 times.") {
+		t.Fatalf("TUIConsumer did not render loop_guard message: %q", tuiOut.String())
+	}
+
+	var plainOut, plainErr bytes.Buffer
+	pc := NewPlainConsumer(&plainOut, &plainErr, RenderConfig{Color: false})
+	if err := pc.Consume(ev); err != nil {
+		t.Fatalf("PlainConsumer.Consume: %v", err)
+	}
+	if !strings.Contains(plainErr.String(), "Loop guard: repeated 3 times.") {
+		t.Fatalf("PlainConsumer did not render loop_guard message to stderr: %q", plainErr.String())
+	}
+}

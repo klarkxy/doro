@@ -64,6 +64,7 @@ type ExecResult struct {
 	Value                   any
 	Preview                 bool
 	Truncated               bool
+	SourceTruncated         bool
 	IsNull                  bool
 	IsUndefined             bool
 	Logs                    []mode.LogEntry

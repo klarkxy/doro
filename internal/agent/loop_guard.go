@@ -166,7 +166,10 @@ func (g *loopGuard) Observe(
 	ev ToolCallResultEvent,
 	bg *BackgroundLogsEvent,
 ) (*LoopGuardEvent, bool) {
-	if !hasValidCode {
+	// Never treat truncated result/log previews as proof of an unchanged outcome:
+	// progressing fields past the truncation cutoff produce identical prefixes.
+	outcomeTruncated := ev.Truncated || ev.LogsTruncated || (bg != nil && bg.Truncated)
+	if !hasValidCode || outcomeTruncated {
 		g.lastCallKey = ""
 		g.callStreak = 0
 		g.callWarned = false
@@ -222,7 +225,7 @@ func (g *loopGuard) Observe(
 		}, true
 	}
 
-	// Suppress a secondary repeated_call alert while already inside an warned
+	// Suppress a secondary repeated_call alert while already inside a warned
 	// unbroken error streak so consecutive calls never spam two alerts back-to-back.
 	if callTriggered && !g.errWarned {
 		g.callWarned = true
@@ -241,11 +244,16 @@ func (g *loopGuard) Observe(
 	return nil, false
 }
 
-// isDataSourceTruncated reports whether a tool result value carries explicit
-// data-source truncation markers (fs.read, exec.run, or downstream MCP),
-// distinct from output-budget truncation performed at the feedback boundary.
-func isDataSourceTruncated(val any) bool {
-	switch v := val.(type) {
+// isDataSourceTruncatedOrUnverified reports whether a tool result either carries
+// explicit data-source truncation markers (fs.read, exec.run, $, or MCP) or is a
+// lossy preview of a data-source envelope whose truncation flags were cut off
+// before they could be verified false. Failing closed prevents misleading
+// "_<index> holds the full untruncated value" hints when the source itself truncated.
+func isDataSourceTruncatedOrUnverified(ev ToolCallResultEvent) bool {
+	if ev.SourceTruncated {
+		return true
+	}
+	switch v := ev.Result.(type) {
 	case map[string]any:
 		for _, key := range []string{"truncated", "stdoutTruncated", "stderrTruncated", "stdout_truncated", "stderr_truncated"} {
 			if b, ok := v[key].(bool); ok && b {
@@ -260,8 +268,14 @@ func isDataSourceTruncated(val any) bool {
 			return true
 		}
 		trimmed := strings.TrimSpace(v)
-		// Preview strings of source-truncated objects where the boolean flag
-		// appears as the leading property before any truncated body.
+		// Unserializable preview fallback from engine panic recovery.
+		if strings.HasPrefix(trimmed, "[Unserializable value:") {
+			return true
+		}
+		if !strings.HasPrefix(trimmed, "{") {
+			return false
+		}
+		// Explicit leading source-truncation flags.
 		for _, prefix := range []string{
 			`{"truncated":true`,
 			`{ truncated: true`,
@@ -274,17 +288,66 @@ func isDataSourceTruncated(val any) bool {
 				return true
 			}
 		}
+		// MCP structured cap envelope: { bytes: <N>, notice: "mcp ...
+		if matchEnvelopeAfterNumber(trimmed, `{ bytes: `, `, notice: "mcp `) ||
+			matchEnvelopeAfterNumber(trimmed, `{"bytes":`, `,"notice":"mcp `) {
+			return true
+		}
+		// fs.read envelope: { bytes: <N>, content: ... — fail closed unless truncated: false is verified.
+		if matchEnvelopeAfterNumber(trimmed, `{ bytes: `, `, content: `) ||
+			matchEnvelopeAfterNumber(trimmed, `{"bytes":`, `,"content":`) {
+			verifiedFalse := strings.Contains(trimmed, "truncated: false") || strings.Contains(trimmed, `"truncated":false`)
+			explicitTrue := strings.Contains(trimmed, "truncated: true") || strings.Contains(trimmed, `"truncated":true`)
+			return explicitTrue || !verifiedFalse
+		}
+		// exec.run envelope: { durationMs: <N>, exitCode: ... — fail closed unless both flags are verified false.
+		if matchEnvelopeAfterNumber(trimmed, `{ durationMs: `, `, exitCode: `) ||
+			matchEnvelopeAfterNumber(trimmed, `{"durationMs":`, `,"exitCode":`) {
+			return !bothExecFlagsVerifiedFalse(trimmed)
+		}
+		// $ (dollar) envelope: { stdout: "..." — fail closed unless both flags are verified false.
+		if strings.HasPrefix(trimmed, `{ stdout: "`) || strings.HasPrefix(trimmed, `{"stdout":"`) {
+			return !bothExecFlagsVerifiedFalse(trimmed)
+		}
 		return false
 	default:
 		return false
 	}
 }
 
-// buildResultTruncationHint returns an explicit _<index> slicing hint ONLY when
-// the turn completed cleanly in a live VM, its output was truncated by the
-// feedback budget (including mode's Preview+Truncated output truncation), the
-// result itself is not data-source truncated, and the complete untruncated value
-// is genuinely retained in _<index>.
+func bothExecFlagsVerifiedFalse(s string) bool {
+	previewOK := strings.Contains(s, "stderrTruncated: false") && strings.Contains(s, "stdoutTruncated: false")
+	jsonOK := strings.Contains(s, `"stderrTruncated":false`) && strings.Contains(s, `"stdoutTruncated":false`)
+	return previewOK || jsonOK
+}
+
+// matchEnvelopeAfterNumber checks whether s starts with prefix followed by a
+// decimal integer (optional leading '-') and immediately followed by next.
+func matchEnvelopeAfterNumber(s, prefix, next string) bool {
+	if !strings.HasPrefix(s, prefix) {
+		return false
+	}
+	rest := s[len(prefix):]
+	i := 0
+	if i < len(rest) && rest[i] == '-' {
+		i++
+	}
+	digits := 0
+	for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
+		i++
+		digits++
+	}
+	if digits == 0 {
+		return false
+	}
+	return strings.HasPrefix(rest[i:], next)
+}
+
+// buildResultTruncationHint returns a type-accurate _<index> hint ONLY when the
+// turn completed cleanly in a live VM, its output was truncated by the feedback
+// budget, the result is neither data-source truncated nor an unverified
+// data-source envelope preview, and the return value is genuinely retained in
+// _<index>.
 func buildResultTruncationHint(ev ToolCallResultEvent) string {
 	if !ev.Truncated {
 		return ""
@@ -298,18 +361,42 @@ func buildResultTruncationHint(ev ToolCallResultEvent) string {
 	if ev.Index <= 0 || !ev.HasResult || ev.IsUndefined || ev.IsNull {
 		return ""
 	}
-	if isDataSourceTruncated(ev.Result) {
+	if isDataSourceTruncatedOrUnverified(ev) {
 		return ""
 	}
+
+	genSuffix := ""
 	if ev.VMGeneration > 0 {
-		return fmt.Sprintf(
-			"Output was truncated to fit the feedback budget; the full untruncated value is retained in _%d (vm_generation %d). Slice or filter _%d directly instead of re-fetching.",
-			ev.Index, ev.VMGeneration, ev.Index,
-		)
+		genSuffix = fmt.Sprintf(" (vm_generation %d)", ev.VMGeneration)
 	}
+
+	var action string
+	switch v := ev.Result.(type) {
+	case string:
+		trimmed := strings.TrimSpace(v)
+		switch {
+		case strings.HasPrefix(trimmed, "Map("):
+			action = fmt.Sprintf("Inspect _%d directly (e.g., _%d.size, Array.from(_%d.entries()).slice(...)) instead of re-fetching.", ev.Index, ev.Index, ev.Index)
+		case strings.HasPrefix(trimmed, "Set("):
+			action = fmt.Sprintf("Inspect _%d directly (e.g., _%d.size, Array.from(_%d).slice(...)) instead of re-fetching.", ev.Index, ev.Index, ev.Index)
+		case strings.HasPrefix(trimmed, "["):
+			action = fmt.Sprintf("Slice or filter _%d directly instead of re-fetching.", ev.Index)
+		case strings.HasPrefix(trimmed, "{"):
+			action = fmt.Sprintf("Inspect keys or fields on _%d directly (e.g., Object.keys(_%d)) instead of re-fetching.", ev.Index, ev.Index)
+		default:
+			action = fmt.Sprintf("Slice or inspect _%d directly instead of re-fetching.", ev.Index)
+		}
+	case []any:
+		action = fmt.Sprintf("Slice or filter _%d directly instead of re-fetching.", ev.Index)
+	case map[string]any:
+		action = fmt.Sprintf("Inspect keys or fields on _%d directly (e.g., Object.keys(_%d)) instead of re-fetching.", ev.Index, ev.Index)
+	default:
+		action = fmt.Sprintf("Inspect _%d directly instead of re-fetching.", ev.Index)
+	}
+
 	return fmt.Sprintf(
-		"Output was truncated to fit the feedback budget; the full untruncated value is retained in _%d. Slice or filter _%d directly instead of re-fetching.",
-		ev.Index, ev.Index,
+		"Output was truncated to fit the feedback budget; the full return value of this turn is retained in _%d%s. %s",
+		ev.Index, genSuffix, action,
 	)
 }
 

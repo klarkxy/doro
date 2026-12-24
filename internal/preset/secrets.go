@@ -54,9 +54,10 @@ func isProtectedInternalEnvVar(key string) bool {
 // environments and redacts registered key literals from text outputs.
 // Unrelated environment variables are left intact.
 type SecretScrubber struct {
-	mu     sync.RWMutex
-	values map[string]struct{}
-	sorted []string // unique secret values (>= MinRedactSecretLen) sorted by descending length
+	mu           sync.RWMutex
+	values       map[string]struct{}
+	sorted       []string // unique secret values (>= MinRedactSecretLen) sorted by descending length
+	hasMultiline bool
 }
 
 // NewSecretScrubber creates a SecretScrubber pre-seeded with extraValues.
@@ -136,6 +137,17 @@ func (s *SecretScrubber) MaxSecretLen() int {
 	return n
 }
 
+// HasMultilineSecret reports whether any registered secret literal contains a newline.
+func (s *SecretScrubber) HasMultilineSecret() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	v := s.hasMultiline
+	s.mu.RUnlock()
+	return v
+}
+
 // MatchesValue reports whether val (after trimming whitespace) equals any
 // registered secret value.
 func (s *SecretScrubber) MatchesValue(val string) bool {
@@ -164,6 +176,9 @@ func (s *SecretScrubber) addValueLocked(raw string) bool {
 		return false
 	}
 	s.values[v] = struct{}{}
+	if strings.ContainsAny(v, "\r\n") {
+		s.hasMultiline = true
+	}
 	return true
 }
 
@@ -239,6 +254,51 @@ func (s *SecretScrubber) Redact(text string) string {
 		}
 	}
 	return out
+}
+
+// RedactPreservingLines replaces every registered secret in text with "***"
+// while preserving newline structure (\r\n / \n) inside multi-line secrets so
+// physical file line numbers remain aligned for line-range reads and grep.
+func (s *SecretScrubber) RedactPreservingLines(text string) string {
+	if s == nil || text == "" {
+		return text
+	}
+	s.mu.RLock()
+	vals := slices.Clone(s.sorted)
+	s.mu.RUnlock()
+	if len(vals) == 0 {
+		return text
+	}
+	out := text
+	for _, secret := range vals {
+		if strings.Contains(out, secret) {
+			out = strings.ReplaceAll(out, secret, maskPreservingLines(secret))
+		}
+	}
+	return out
+}
+
+func maskPreservingLines(secret string) string {
+	if !strings.ContainsAny(secret, "\r\n") {
+		return SecretMask
+	}
+	var sb strings.Builder
+	rem := secret
+	for {
+		idx := strings.IndexByte(rem, '\n')
+		if idx < 0 {
+			sb.WriteString(SecretMask)
+			break
+		}
+		sb.WriteString(SecretMask)
+		if idx > 0 && rem[idx-1] == '\r' {
+			sb.WriteString("\r\n")
+		} else {
+			sb.WriteByte('\n')
+		}
+		rem = rem[idx+1:]
+	}
+	return sb.String()
 }
 
 // RedactTrailingPrefix redacts a trailing partial prefix of any registered secret

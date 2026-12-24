@@ -171,8 +171,10 @@ func TestAdd(t *testing.T) {
 			({
 				hasGit: paths.some(p => p.startsWith(".git")),
 				goFiles: paths.filter(p => p.endsWith(".go")).sort(),
-				todoCount: todos.length,
-				funcMatch: funcs[0].path + ":" + funcs[0].line,
+				todoMode: todos.mode,
+				todoTruncated: todos.truncated,
+				todoCount: todos.matches.length,
+				funcMatch: funcs.matches[0].path + ":" + funcs.matches[0].line,
 			})
 		`,
 	})
@@ -180,10 +182,12 @@ func TestAdd(t *testing.T) {
 		t.Fatalf("list/grep turn failed: %v (res=%+v)", err, r2)
 	}
 	want2 := map[string]any{
-		"hasGit":    false,
-		"goFiles":   []any{"math.go", "math_test.go"},
-		"todoCount": int64(2),
-		"funcMatch": "math.go:4",
+		"hasGit":        false,
+		"goFiles":       []any{"math.go", "math_test.go"},
+		"todoMode":      "content",
+		"todoTruncated": false,
+		"todoCount":     int64(2),
+		"funcMatch":     "math.go:4",
 	}
 	if !reflect.DeepEqual(r2.Value, want2) {
 		t.Fatalf("list/grep value = %#v, want %#v", r2.Value, want2)
@@ -466,16 +470,18 @@ func TestCodingPresetListAndGrepBlockEscapingDirLinksAndJunctions(t *testing.T) 
 	defer cleanup()
 	ctx := context.Background()
 
-	// Both recursive fs.list and fs.grep MUST skip the escaping junction/symlink dir!
+	// Both recursive fs.list and fs.grep (including noIgnore: true) MUST skip the escaping junction/symlink dir!
 	res, err := sess.Submit(ctx, mode.Request{
 		Code: `
 			const fs = require("fs");
 			const listed = await fs.list(".", { recursive: true });
-			const matches = await fs.grep("NEEDLE_");
+			const grepDefault = await fs.grep("NEEDLE_");
+			const grepNoIgnore = await fs.grep("NEEDLE_", { noIgnore: true });
 			({
 				paths: listed.map(e => e.path),
-				matchPaths: matches.map(m => m.path),
-				matchTexts: matches.map(m => m.text),
+				matchPaths: grepDefault.matches.map(m => m.path),
+				matchTexts: grepDefault.matches.map(m => m.text),
+				noIgnorePaths: grepNoIgnore.matches.map(m => m.path),
 			})
 		`,
 	})
@@ -483,9 +489,10 @@ func TestCodingPresetListAndGrepBlockEscapingDirLinksAndJunctions(t *testing.T) 
 		t.Fatalf("list/grep with escaping junction failed: %v (res=%+v)", err, res)
 	}
 	want := map[string]any{
-		"paths":      []any{"inside.txt"},
-		"matchPaths": []any{"inside.txt"},
-		"matchTexts": []any{"NEEDLE_INSIDE_OK"},
+		"paths":         []any{"inside.txt"},
+		"matchPaths":    []any{"inside.txt"},
+		"matchTexts":    []any{"NEEDLE_INSIDE_OK"},
+		"noIgnorePaths": []any{"inside.txt"},
 	}
 	if !reflect.DeepEqual(res.Value, want) {
 		t.Fatalf("junction confinement breached! got %#v, want %#v", res.Value, want)

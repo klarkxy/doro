@@ -28,15 +28,24 @@ func (c *anthropicClient) Protocol() Protocol {
 }
 
 func (c *anthropicClient) Capabilities(model string) Capabilities {
+	caps, _ := c.resolveCapabilities(model)
+	return caps
+}
+
+func (c *anthropicClient) resolveCapabilities(model string) (Capabilities, error) {
 	m := strings.TrimSpace(model)
 	if m == "" {
 		m = strings.TrimSpace(c.cfg.Model)
 	}
 	base := MergeCapabilities(DefaultCapabilities(ProtocolAnthropic, m), c.cfg.Capabilities)
 	if c.capsResolver != nil {
-		return base.Merge(c.capsResolver(m))
+		ov := c.capsResolver(m)
+		if err := ov.Validate(); err != nil {
+			return base, err
+		}
+		return base.Merge(ov), nil
 	}
-	return base
+	return base, nil
 }
 
 type anthropicRequest struct {
@@ -154,7 +163,15 @@ func (c *anthropicClient) buildPayload(req Request) (anthropicRequest, error) {
 	if eff == "" {
 		eff = c.cfg.Effort
 	}
-	if err := ValidateEffort(eff, c.Capabilities(model)); err != nil {
+	caps, err := c.resolveCapabilities(model)
+	if err != nil {
+		return anthropicRequest{}, &APIError{
+			Kind:     ErrKindBadRequest,
+			Protocol: ProtocolAnthropic,
+			Err:      err,
+		}
+	}
+	if err := ValidateEffort(eff, caps); err != nil {
 		return anthropicRequest{}, &APIError{
 			Kind:     ErrKindBadRequest,
 			Protocol: ProtocolAnthropic,

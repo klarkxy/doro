@@ -475,16 +475,17 @@ func (a *App) runAgent(args []string) int {
 	//   cleanly to pure JS REPL mode when unconfigured (no exit code 2).
 	hasModel := false
 	modelCfg, modelErr := ResolveModelConfigWithOptions(ModelConfigOptions{
-		ConfigPath:      common.ConfigPath,
-		WorkDir:         explicitCLIWD,
-		FallbackWorkDir: effectiveWD,
-		Getenv:          a.getenv,
-		Protocol:        protocolFlag,
-		BaseURL:         baseURLFlag,
-		Model:           modelFlag,
-		MaxTokens:       maxTokens,
-		Effort:          string(parsedEffort),
-		ContextWindow:   contextWindowFlag,
+		ConfigPath:           common.ConfigPath,
+		WorkDir:              explicitCLIWD,
+		FallbackWorkDir:      effectiveWD,
+		Getenv:               a.getenv,
+		Protocol:             protocolFlag,
+		BaseURL:              baseURLFlag,
+		Model:                modelFlag,
+		MaxTokens:            maxTokens,
+		Effort:               string(parsedEffort),
+		ContextWindow:        contextWindowFlag,
+		SkipEffortValidation: a.LLMClient != nil,
 	})
 	explicitConfigSet := strings.TrimSpace(common.ConfigPath) != "" || strings.TrimSpace(a.getenv(EnvConfigFile)) != ""
 	switch {

@@ -95,6 +95,12 @@ type usageAccumulator struct {
 }
 
 func (a *usageAccumulator) Add(u llm.Usage) {
+	a.RecordStep(u)
+}
+
+// AddAttempt records partial usage from a failed streaming attempt into
+// cumulative totals and budget without overwriting LastRequest / ContextOccupancy.
+func (a *usageAccumulator) AddAttempt(u llm.Usage) {
 	if u.IsEmpty() {
 		return
 	}
@@ -103,10 +109,21 @@ func (a *usageAccumulator) Add(u llm.Usage) {
 		a.missedAnyTotal = true
 	}
 	a.cumulative.Add(u)
-	a.lastRequest = u.Clone()
 	if stepTotal := u.EffectiveTotalTokens(a.protocol); stepTotal != nil && *stepTotal > 0 {
 		a.budgeted += *stepTotal
 	}
+}
+
+// RecordStep records a completed step's single-request usage. When u is empty
+// (provider omitted usage for this step), LastRequest is cleared so
+// ContextOccupancy never reports stale occupancy from an earlier step.
+func (a *usageAccumulator) RecordStep(u llm.Usage) {
+	if u.IsEmpty() {
+		a.lastRequest = llm.Usage{}
+		return
+	}
+	a.AddAttempt(u)
+	a.lastRequest = u.Clone()
 }
 
 // Snapshot returns cumulative token usage across all recorded requests.

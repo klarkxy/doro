@@ -118,9 +118,11 @@ type ModelConfig struct {
 	Source        string                 `json:"source,omitempty"`
 
 	// Explicit environment overrides (beat config files & model_options; lose to CLI flags).
-	EnvEffort        llm.ReasoningEffort `json:"-"`
-	EnvContextWindow int                 `json:"-"`
-	EnvMaxTokens     int                 `json:"-"`
+	EnvEffort           llm.ReasoningEffort `json:"-"`
+	EnvContextWindow    int                 `json:"-"`
+	EnvContextWindowSet bool                `json:"-"`
+	EnvMaxTokens        int                 `json:"-"`
+	EnvMaxTokensSet     bool                `json:"-"`
 
 	// Explicit CLI flag overrides preserved across dynamic model switches (highest precedence).
 	CLIEffort        llm.ReasoningEffort `json:"-"`
@@ -216,7 +218,7 @@ func (c ModelConfig) ResolveForModelWithClient(model string, client llm.Client, 
 	if v := llm.NormalizeEffort(string(c.EnvEffort)); v != "" {
 		effort = v
 	}
-	if c.EnvMaxTokens > 0 {
+	if c.EnvMaxTokensSet || c.EnvMaxTokens > 0 {
 		maxTokens = c.EnvMaxTokens
 	}
 
@@ -232,6 +234,9 @@ func (c ModelConfig) ResolveForModelWithClient(model string, client llm.Client, 
 	}
 
 	effectiveCaps := llm.MergeCapabilities(adapterCaps, globalCaps, perModelCaps, envCaps, cliCaps)
+	if c.EnvContextWindowSet && c.EnvContextWindow == 0 && c.CLIContextWindow == 0 {
+		effectiveCaps.ContextWindow = 0
+	}
 	if err := effectiveCaps.Validate(); err != nil {
 		return ResolvedModelSettings{}, err
 	}
@@ -390,13 +395,17 @@ func (c ModelConfig) ToBaseLLMConfig() llm.Config {
 	}
 
 	maxTokens := c.MaxTokens
-	if c.EnvMaxTokens > 0 {
+	if c.EnvMaxTokensSet || c.EnvMaxTokens > 0 {
 		maxTokens = c.EnvMaxTokens
 	}
 	if c.CLIMaxTokens > 0 {
 		maxTokens = c.CLIMaxTokens
 	}
 
+	caps := llm.MergeCapabilities(globalCaps, envCaps, cliCaps)
+	if c.EnvContextWindowSet && c.EnvContextWindow == 0 && c.CLIContextWindow == 0 {
+		caps.ContextWindow = 0
+	}
 	return llm.Config{
 		Protocol:     proto,
 		BaseURL:      baseURL,
@@ -405,7 +414,7 @@ func (c ModelConfig) ToBaseLLMConfig() llm.Config {
 		Timeout:      c.Timeout,
 		MaxTokens:    maxTokens,
 		Effort:       effort,
-		Capabilities: llm.MergeCapabilities(globalCaps, envCaps, cliCaps),
+		Capabilities: caps,
 		Compat:       (llm.CompatConfig{}).Merge(c.Compat),
 	}
 }
@@ -429,6 +438,9 @@ func (c ModelConfig) ToLLMConfig() llm.Config {
 			cliCaps.ContextWindow = c.CLIContextWindow
 		}
 		cfg.Capabilities = llm.MergeCapabilities(foldContextWindow(c.Capabilities, c.ContextWindow), perModelCaps, envCaps, cliCaps)
+		if c.EnvContextWindowSet && c.EnvContextWindow == 0 && c.CLIContextWindow == 0 {
+			cfg.Capabilities.ContextWindow = 0
+		}
 		if opt.Compat != nil {
 			cfg.Compat = cfg.Compat.Merge(*opt.Compat)
 		}
@@ -437,7 +449,7 @@ func (c ModelConfig) ToLLMConfig() llm.Config {
 				cfg.Effort = v
 			}
 		}
-		if c.CLIMaxTokens == 0 && c.EnvMaxTokens == 0 && opt.MaxTokens > 0 {
+		if c.CLIMaxTokens == 0 && !c.EnvMaxTokensSet && c.EnvMaxTokens == 0 && opt.MaxTokens > 0 {
 			cfg.MaxTokens = opt.MaxTokens
 		}
 	}
@@ -475,12 +487,13 @@ type ModelConfigOptions struct {
 	Getenv          func(string) string
 
 	// Explicit CLI flag overrides (highest precedence).
-	Protocol      string
-	BaseURL       string
-	Model         string
-	MaxTokens     int
-	Effort        string
-	ContextWindow int
+	Protocol             string
+	BaseURL              string
+	Model                string
+	MaxTokens            int
+	Effort               string
+	ContextWindow        int
+	SkipEffortValidation bool
 }
 
 type fileModelConfig struct {
@@ -830,8 +843,10 @@ func ResolveModelConfigWithOptions(opts ModelConfigOptions) (ModelConfig, error)
 	}
 
 	if cfg.APIKey != "" {
-		if _, err := cfg.ResolveForModel(cfg.Model); err != nil {
-			return ModelConfig{}, err
+		if !opts.SkipEffortValidation {
+			if _, err := cfg.ResolveForModel(cfg.Model); err != nil {
+				return ModelConfig{}, err
+			}
 		}
 		return cfg, nil
 	}
@@ -1193,6 +1208,7 @@ func applyEnvModelConfig(cfg *ModelConfig, getenv func(string) string, cliProtoH
 		}
 		cfg.MaxTokens = n
 		cfg.EnvMaxTokens = n
+		cfg.EnvMaxTokensSet = true
 	}
 	if v := strings.TrimSpace(getenv("DORO_TIMEOUT")); v != "" {
 		d, err := parseModelTimeout(v)
@@ -1216,6 +1232,7 @@ func applyEnvModelConfig(cfg *ModelConfig, getenv func(string) string, cliProtoH
 		}
 		cfg.ContextWindow = n
 		cfg.EnvContextWindow = n
+		cfg.EnvContextWindowSet = true
 	}
 
 	hint := cliProtoHint

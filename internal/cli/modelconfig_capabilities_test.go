@@ -557,4 +557,54 @@ func TestModelConfig_EnvPrecedenceCrossFileContextWindowAndValidation(t *testing
 	if !reentered {
 		t.Fatalf("expected ResolveModel to re-enter Doro().Status() without deadlock")
 	}
+
+	// 7. Explicit DORO_MAX_TOKENS=0 / DORO_CONTEXT_WINDOW=0 override file model_options.
+	cfgEnvZero, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		WorkDir: wsDir,
+		Getenv: mapEnv(map[string]string{
+			"HOME":                homeDir,
+			"USERPROFILE":         homeDir,
+			"DORO_MAX_TOKENS":     "0",
+			"DORO_CONTEXT_WINDOW": "0",
+		}),
+	})
+	if err != nil {
+		t.Fatalf("ResolveModelConfigWithOptions env zero: %v", err)
+	}
+	zeroRes, err := cfgEnvZero.ResolveForModel("o3-mini")
+	if err != nil {
+		t.Fatalf("ResolveForModel(o3-mini zero env): %v", err)
+	}
+	if zeroRes.MaxTokens != 0 || zeroRes.Capabilities.ContextWindow != 0 {
+		t.Fatalf("expected DORO_MAX_TOKENS=0 & DORO_CONTEXT_WINDOW=0 to override model_options, got %+v", zeroRes)
+	}
+
+	// 8. Doro.Set rejects invalid ResolveModel profiles (conflicting effort / negative max_tokens) without mutating model.
+	winBad, err := window.New(window.Config{
+		Agent: &window.DoroConfig{
+			Client:        llm.NewMockClient(),
+			Model:         "m1",
+			AllowedModels: []string{"m1", "m2"},
+			ResolveModel: func(target string) (window.ResolvedModelProfile, error) {
+				if target == "m2" {
+					return window.ResolvedModelProfile{
+						Model:        "m2",
+						Effort:       llm.EffortHigh,
+						Capabilities: llm.Capabilities{Reasoning: llm.CapabilityUnsupported},
+					}, nil
+				}
+				return window.ResolvedModelProfile{Model: target}, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("window.New winBad: %v", err)
+	}
+	defer winBad.Close()
+	if _, err := winBad.Doro().Set(map[string]any{"model": "m2"}); err == nil {
+		t.Fatalf("expected Doro.Set to reject conflicting effort/capabilities profile")
+	}
+	if winBad.Doro().Status().Model != "m1" {
+		t.Fatalf("failed Doro.Set mutated active model to %q", winBad.Doro().Status().Model)
+	}
 }

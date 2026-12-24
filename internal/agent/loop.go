@@ -56,6 +56,9 @@ type Config struct {
 	ToolDescription string
 	// Model optionally overrides the model name passed in llm.Request.
 	Model string
+	// Protocol optionally specifies the active wire protocol for usage/cache
+	// accounting when Client does not implement llm.ProtocolProvider.
+	Protocol llm.Protocol
 	// System is the optional system prompt supplied by the host. Empty is valid
 	// (zero-module, no-coding-prompt conversation works out of the box).
 	System string
@@ -239,9 +242,11 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 		defer cancelTurn()
 	}
 
-	var clientProto llm.Protocol
-	if pp, ok := l.cfg.Client.(llm.ProtocolProvider); ok {
-		clientProto = pp.Protocol()
+	clientProto := llm.NormalizeProtocol(l.cfg.Protocol)
+	if !llm.IsConcreteProtocol(clientProto) {
+		if pp, ok := l.cfg.Client.(llm.ProtocolProvider); ok {
+			clientProto = pp.Protocol()
+		}
 	}
 
 	var (
@@ -469,9 +474,10 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 				return TurnResult{}, emitErr
 			}
 
-			// Preserve any real provider-reported usage emitted before the stream failed.
+			// Preserve any real provider-reported usage emitted before the stream failed
+			// in cumulative/budget totals without clobbering LastRequest occupancy.
 			if !attemptUsage.IsEmpty() {
-				usageAcc.Add(attemptUsage)
+				usageAcc.AddAttempt(attemptUsage)
 			}
 
 			// Ctrl+C during model streaming: cancel this turn ONLY, preserving the JS window & variables!
@@ -525,8 +531,8 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 		if stepUsage.IsEmpty() && !attemptUsage.IsEmpty() {
 			stepUsage = attemptUsage
 		}
+		usageAcc.RecordStep(stepUsage)
 		if !stepUsage.IsEmpty() {
-			usageAcc.Add(stepUsage)
 			if !sawStepUsage {
 				if err := send(Event{
 					Type: EventUsage,

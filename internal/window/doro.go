@@ -94,6 +94,7 @@ type DoroParticipant struct {
 	decider       agent.PermissionDecider
 
 	history        []llm.Message
+	modelGen       uint64
 	forgetGen      uint64
 	compactGen     uint64
 	lastSeenSeq    int64
@@ -152,12 +153,27 @@ func newDoroParticipant(win *Window, cfg DoroConfig) (*DoroParticipant, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", mode.ErrInvalidArgument, err)
 		}
-		effMaxTokens = profile.MaxTokens
-		effEffort = profile.Effort
-		effCaps = profile.Capabilities
-		effCompat = profile.Compat.Clone()
-	} else if err := llm.ValidateEffort(effEffort, effCaps); err != nil {
-		return nil, fmt.Errorf("%w: %v", mode.ErrInvalidArgument, err)
+		norm, err := normalizeAndValidateProfile(profile)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", mode.ErrInvalidArgument, err)
+		}
+		effMaxTokens = norm.MaxTokens
+		effEffort = norm.Effort
+		effCaps = norm.Capabilities
+		effCompat = norm.Compat
+	} else {
+		norm, err := normalizeAndValidateProfile(ResolvedModelProfile{
+			Model:        model,
+			MaxTokens:    effMaxTokens,
+			Effort:       effEffort,
+			Capabilities: effCaps,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", mode.ErrInvalidArgument, err)
+		}
+		effMaxTokens = norm.MaxTokens
+		effEffort = norm.Effort
+		effCaps = norm.Capabilities
 	}
 
 	return &DoroParticipant{
@@ -259,7 +275,32 @@ func (d *DoroParticipant) statusMap() map[string]any {
 	return out
 }
 
+func normalizeAndValidateProfile(p ResolvedModelProfile) (ResolvedModelProfile, error) {
+	if p.MaxTokens < 0 {
+		return ResolvedModelProfile{}, fmt.Errorf("max_tokens must be >= 0 (got %d)", p.MaxTokens)
+	}
+	if err := p.Capabilities.Validate(); err != nil {
+		return ResolvedModelProfile{}, err
+	}
+	if err := p.Compat.Validate(); err != nil {
+		return ResolvedModelProfile{}, err
+	}
+	eff := llm.NormalizeEffort(string(p.Effort))
+	normCaps := p.Capabilities.Normalize()
+	if err := llm.ValidateEffort(eff, normCaps); err != nil {
+		return ResolvedModelProfile{}, err
+	}
+	return ResolvedModelProfile{
+		Model:        strings.TrimSpace(p.Model),
+		MaxTokens:    p.MaxTokens,
+		Effort:       eff,
+		Capabilities: normCaps,
+		Compat:       p.Compat.Clone(),
+	}, nil
+}
+
 func capabilitiesToMap(c llm.Capabilities) map[string]any {
+	c = c.Normalize()
 	m := map[string]any{}
 	if c.Reasoning.IsKnown() {
 		m["reasoning"] = string(c.Reasoning)
@@ -314,6 +355,11 @@ func (d *DoroParticipant) Set(opts map[string]any) (map[string]any, error) {
 		d.mu.Unlock()
 		return nil, fmt.Errorf("%w: %q is not in allowed models %v", ErrModelNotAllowed, nextModel, allowed)
 	}
+	var myGen uint64
+	if hasModel {
+		d.modelGen++
+		myGen = d.modelGen
+	}
 	resolver := d.resolveModel
 	client := d.client
 	baseCaps := d.baseCapabilities
@@ -333,10 +379,17 @@ func (d *DoroParticipant) Set(opts map[string]any) (map[string]any, error) {
 			if err != nil {
 				return nil, fmt.Errorf("%w: switch model to %q: %v", mode.ErrInvalidArgument, nextModel, err)
 			}
-			resolvedProfile = profile
+			norm, err := normalizeAndValidateProfile(profile)
+			if err != nil {
+				return nil, fmt.Errorf("%w: switch model to %q: %v", mode.ErrInvalidArgument, nextModel, err)
+			}
+			resolvedProfile = norm
 			hasResolved = true
 		} else {
-			fallbackCaps = resolveFallbackCapabilities(client, nextModel, baseCaps)
+			fallbackCaps = resolveFallbackCapabilities(client, nextModel, baseCaps).Normalize()
+			if err := fallbackCaps.Validate(); err != nil {
+				return nil, fmt.Errorf("%w: switch model to %q: %v", mode.ErrInvalidArgument, nextModel, err)
+			}
 			if err := llm.ValidateEffort(curEffort, fallbackCaps); err != nil {
 				return nil, fmt.Errorf("%w: switch model to %q: %v", mode.ErrInvalidArgument, nextModel, err)
 			}
@@ -346,13 +399,14 @@ func (d *DoroParticipant) Set(opts map[string]any) (map[string]any, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if hasModel {
+	// Only commit if no newer concurrent Set call superseded this generation.
+	if hasModel && d.modelGen == myGen {
 		if hasResolved {
 			d.model = nextModel
 			d.maxTokens = resolvedProfile.MaxTokens
 			d.effort = resolvedProfile.Effort
 			d.capabilities = resolvedProfile.Capabilities
-			d.compat = resolvedProfile.Compat.Clone()
+			d.compat = resolvedProfile.Compat
 		} else {
 			if err := llm.ValidateEffort(d.effort, fallbackCaps); err != nil {
 				return nil, fmt.Errorf("%w: switch model to %q: %v", mode.ErrInvalidArgument, nextModel, err)

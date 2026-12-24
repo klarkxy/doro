@@ -327,6 +327,29 @@ func TestReasoningEffortLevelsAndCapabilityEnforcement(t *testing.T) {
 	}); err == nil {
 		t.Fatalf("expected LoadConfig to reject invalid Override.Capabilities")
 	}
+
+	// Invalid capabilities returned by WithCapabilitiesResolver on a switched model must be rejected on Stream.
+	badSwitchClient, err := NewClient(Config{
+		Protocol: ProtocolOpenAI,
+		BaseURL:  "https://example.invalid/v1",
+		Model:    "init-model",
+		APIKey:   NewSecret("sk-test"),
+	}, WithCapabilitiesResolver(func(m string) Capabilities {
+		if m == "init-model" {
+			return Capabilities{Reasoning: CapabilitySupported}
+		}
+		return Capabilities{Reasoning: CapabilityState("bogus"), ContextWindow: -1}
+	}))
+	if err != nil {
+		t.Fatalf("NewClient badSwitchClient: %v", err)
+	}
+	if _, err := badSwitchClient.Stream(context.Background(), Request{
+		Model:    "switched-model",
+		Effort:   EffortHigh,
+		Messages: []Message{TextMessage(RoleUser, "hi")},
+	}, nil); err == nil || ErrorKindOf(err) != ErrKindBadRequest {
+		t.Fatalf("expected ErrKindBadRequest for invalid switched-model resolver capabilities, got %v", err)
+	}
 }
 
 func TestCompatConfigValidationAndMerge(t *testing.T) {

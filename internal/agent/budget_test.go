@@ -86,6 +86,20 @@ func TestUsageAccumulatorThreeScopesAndNoDoubleCount(t *testing.T) {
 	if got := anthAcc.BudgetedTokens(); got != 205 {
 		t.Fatalf("Anthropic BudgetedTokens() = %d, want 205 (175 input+cache + 30 output, no reasoning double-count)", got)
 	}
+
+	// Failed attempt usage updates cumulative/budget without clobbering LastRequest;
+	// a completed step with omitted usage clears LastRequest so ContextOccupancy never returns stale ratios.
+	anthAcc.AddAttempt(llm.Usage{InputTokens: llm.Int64Ptr(999)})
+	if lastAnth := anthAcc.LastRequest(); lastAnth.InputTokens == nil || *lastAnth.InputTokens != 100 {
+		t.Fatalf("AddAttempt clobbered LastRequest: %+v", lastAnth)
+	}
+	anthAcc.RecordStep(llm.Usage{})
+	if !anthAcc.LastRequest().IsEmpty() {
+		t.Fatalf("RecordStep(empty) did not clear stale LastRequest: %+v", anthAcc.LastRequest())
+	}
+	if _, ok := anthAcc.ContextOccupancy(llm.ProtocolAnthropic, 1000).Ratio(); ok {
+		t.Fatalf("expected ContextOccupancy.Ratio() ok=false after step with omitted usage")
+	}
 }
 
 func TestLoopPassesEffortAndAccumulatesReasoningTokens(t *testing.T) {

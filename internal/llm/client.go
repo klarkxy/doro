@@ -22,7 +22,8 @@ const maxErrorBodyBytes = 64 << 10 // 64 KiB cap for HTTP error diagnostics
 type ClientOption func(*clientOptions)
 
 type clientOptions struct {
-	httpClient *http.Client
+	httpClient   *http.Client
+	capsResolver func(model string) Capabilities
 }
 
 // WithHTTPClient overrides the underlying *http.Client used for API requests.
@@ -32,18 +33,42 @@ func WithHTTPClient(hc *http.Client) ClientOption {
 	}
 }
 
-// NewClient constructs a streaming Client for the configured model provider.
-// It validates cfg up front and resolves ProtocolAuto to either
-// ProtocolAnthropic or ProtocolOpenAI.
-func NewClient(cfg Config, opts ...ClientOption) (Client, error) {
-	if err := cfg.Validate(); err != nil {
-		return nil, err
+// WithCapabilitiesResolver supplies a dynamic per-model Capabilities overlay
+// resolver used by the client when requests switch models at runtime
+// (e.g. doro.set({model})). Returned fields are merged on top of
+// DefaultCapabilities(proto, model) and Config.Capabilities so partial overrides
+// never drop baseline or global declarations.
+func WithCapabilitiesResolver(fn func(model string) Capabilities) ClientOption {
+	return func(o *clientOptions) {
+		o.capsResolver = fn
 	}
+}
+
+// NewClient constructs a streaming Client for the configured model provider.
+// It validates cfg up front (taking any WithCapabilitiesResolver into account)
+// and resolves ProtocolAuto to either ProtocolAnthropic or ProtocolOpenAI.
+func NewClient(cfg Config, opts ...ClientOption) (Client, error) {
 	var co clientOptions
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&co)
 		}
+	}
+	if err := cfg.validateBase(); err != nil {
+		return nil, err
+	}
+
+	proto := cfg.ResolvedProtocol()
+	effectiveCaps := MergeCapabilities(DefaultCapabilities(proto, cfg.Model), cfg.Capabilities)
+	if co.capsResolver != nil {
+		resCaps := co.capsResolver(strings.TrimSpace(cfg.Model))
+		if err := resCaps.Validate(); err != nil {
+			return nil, err
+		}
+		effectiveCaps = effectiveCaps.Merge(resCaps)
+	}
+	if err := ValidateEffort(cfg.Effort, effectiveCaps); err != nil {
+		return nil, err
 	}
 
 	hc := co.httpClient
@@ -57,17 +82,18 @@ func NewClient(cfg Config, opts ...ClientOption) (Client, error) {
 		}
 	}
 
-	proto := cfg.ResolvedProtocol()
 	switch proto {
 	case ProtocolAnthropic:
 		return &anthropicClient{
-			cfg:        cfg,
-			httpClient: hc,
+			cfg:          cfg,
+			httpClient:   hc,
+			capsResolver: co.capsResolver,
 		}, nil
 	case ProtocolOpenAI:
 		return &openAIClient{
-			cfg:        cfg,
-			httpClient: hc,
+			cfg:          cfg,
+			httpClient:   hc,
+			capsResolver: co.capsResolver,
 		}, nil
 	default:
 		return nil, &ConfigError{

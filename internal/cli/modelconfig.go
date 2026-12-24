@@ -35,18 +35,99 @@ var (
 	ErrWorkspaceConfinementNotAllowed = errors.New("workspace .doro.json must not configure workdirs or confine_workdir")
 )
 
+// ModelOption defines optional per-model overrides indexed by model name in
+// config.json's `model_options` map.
+type ModelOption struct {
+	Effort        llm.ReasoningEffort `json:"effort,omitempty"`
+	MaxTokens     int                 `json:"max_tokens,omitempty"`
+	ContextWindow int                 `json:"context_window,omitempty"`
+	Capabilities  *llm.Capabilities   `json:"capabilities,omitempty"`
+	Compat        *llm.CompatConfig   `json:"compat,omitempty"`
+}
+
+// Clone returns a deep copy of ModelOption.
+func (o ModelOption) Clone() ModelOption {
+	cp := ModelOption{
+		Effort:        o.Effort,
+		MaxTokens:     o.MaxTokens,
+		ContextWindow: o.ContextWindow,
+	}
+	if o.Capabilities != nil {
+		c := *o.Capabilities
+		cp.Capabilities = &c
+	}
+	if o.Compat != nil {
+		c := o.Compat.Clone()
+		cp.Compat = &c
+	}
+	return cp
+}
+
+// Validate checks per-model override bounds and enum values.
+func (o ModelOption) Validate(modelName string) error {
+	if err := o.Effort.Validate(); err != nil {
+		return fmt.Errorf("model_options[%q]: %w", modelName, err)
+	}
+	if o.MaxTokens < 0 {
+		return fmt.Errorf("model_options[%q]: max_tokens must be >= 0 (got %d)", modelName, o.MaxTokens)
+	}
+	if o.ContextWindow < 0 {
+		return fmt.Errorf("model_options[%q]: context_window must be >= 0 (got %d)", modelName, o.ContextWindow)
+	}
+	if o.Capabilities != nil {
+		if err := o.Capabilities.Validate(); err != nil {
+			return fmt.Errorf("model_options[%q]: %w", modelName, err)
+		}
+	}
+	if o.Compat != nil {
+		if err := o.Compat.Validate(); err != nil {
+			return fmt.Errorf("model_options[%q]: %w", modelName, err)
+		}
+	}
+	return nil
+}
+
+// ResolvedModelSettings holds the effective merged settings for a concrete model
+// after applying precedence: adapter defaults -> global user config ->
+// model_options[model] -> CLI flags.
+type ResolvedModelSettings struct {
+	Protocol     llm.Protocol
+	Model        string
+	MaxTokens    int
+	Effort       llm.ReasoningEffort
+	Capabilities llm.Capabilities
+	Compat       llm.CompatConfig
+}
+
 // ModelConfig holds the model connection settings required to start Agent modes.
 // APIKey is excluded from JSON serialization and formatted diagnostics to avoid secret leaks.
 type ModelConfig struct {
-	Provider  string        `json:"provider,omitempty"`
-	Protocol  string        `json:"protocol,omitempty"`
-	Model     string        `json:"model,omitempty"`
-	Models    []string      `json:"models,omitempty"`
-	BaseURL   string        `json:"base_url,omitempty"`
-	APIKey    string        `json:"-"`
-	MaxTokens int           `json:"max_tokens,omitempty"`
-	Timeout   time.Duration `json:"timeout,omitempty"`
-	Source    string        `json:"source,omitempty"`
+	Provider      string                 `json:"provider,omitempty"`
+	Protocol      string                 `json:"protocol,omitempty"`
+	Model         string                 `json:"model,omitempty"`
+	Models        []string               `json:"models,omitempty"`
+	BaseURL       string                 `json:"base_url,omitempty"`
+	APIKey        string                 `json:"-"`
+	MaxTokens     int                    `json:"max_tokens,omitempty"`
+	ContextWindow int                    `json:"context_window,omitempty"`
+	Effort        llm.ReasoningEffort    `json:"effort,omitempty"`
+	Capabilities  llm.Capabilities       `json:"capabilities,omitempty"`
+	Compat        llm.CompatConfig       `json:"compat,omitempty"`
+	ModelOptions  map[string]ModelOption `json:"model_options,omitempty"`
+	Timeout       time.Duration          `json:"timeout,omitempty"`
+	Source        string                 `json:"source,omitempty"`
+
+	// Explicit environment overrides (beat config files & model_options; lose to CLI flags).
+	EnvEffort           llm.ReasoningEffort `json:"-"`
+	EnvContextWindow    int                 `json:"-"`
+	EnvContextWindowSet bool                `json:"-"`
+	EnvMaxTokens        int                 `json:"-"`
+	EnvMaxTokensSet     bool                `json:"-"`
+
+	// Explicit CLI flag overrides preserved across dynamic model switches (highest precedence).
+	CLIEffort        llm.ReasoningEffort `json:"-"`
+	CLIContextWindow int                 `json:"-"`
+	CLIMaxTokens     int                 `json:"-"`
 }
 
 // AllowedModels returns the deduplicated list of configured switchable models,
@@ -68,9 +149,210 @@ func (c ModelConfig) String() string {
 		c.Provider, c.Protocol, c.Model, c.BaseURL, keyState, c.Source)
 }
 
-// ToLLMConfig converts ModelConfig into an internal/llm.Config with Secret redaction
-// and provider-appropriate default BaseURL when omitted.
-func (c ModelConfig) ToLLMConfig() llm.Config {
+// ResolveForModel resolves effective Capabilities, ContextWindow, Effort,
+// MaxTokens, and Compat for model with strict precedence:
+// adapter default -> global user config -> model_options[model] -> env -> CLI override.
+func (c ModelConfig) ResolveForModel(model string) (ResolvedModelSettings, error) {
+	return c.ResolveForModelWithClient(model, nil, false)
+}
+
+// ResolveForModelWithClient resolves effective settings for model while honoring
+// an active client's fixed wire protocol (ProtocolProvider) and, for externally
+// injected clients, its declared CapabilitiesProvider baseline.
+func (c ModelConfig) ResolveForModelWithClient(model string, client llm.Client, clientInjected bool) (ResolvedModelSettings, error) {
+	target := strings.TrimSpace(model)
+	if target == "" {
+		target = strings.TrimSpace(c.Model)
+	}
+
+	if err := c.validateGlobalLayers(); err != nil {
+		return ResolvedModelSettings{}, err
+	}
+
+	proto := c.resolvedWireProtocol(target)
+	if client != nil {
+		if pp, ok := client.(llm.ProtocolProvider); ok {
+			if p := llm.NormalizeProtocol(pp.Protocol()); llm.IsConcreteProtocol(p) {
+				proto = p
+			}
+		}
+	}
+
+	adapterCaps := llm.DefaultCapabilities(proto, target)
+	if clientInjected && client != nil {
+		if cp, ok := client.(llm.CapabilitiesProvider); ok {
+			adapterCaps = cp.Capabilities(target)
+		}
+	}
+
+	globalCaps := foldContextWindow(c.Capabilities, c.ContextWindow)
+	var perModelCaps llm.Capabilities
+	compat := (llm.CompatConfig{}).Merge(c.Compat)
+	effort := llm.NormalizeEffort(string(c.Effort))
+	maxTokens := c.MaxTokens
+
+	if opt, ok := c.lookupModelOption(target); ok {
+		if err := opt.Validate(target); err != nil {
+			return ResolvedModelSettings{}, err
+		}
+		if opt.Capabilities != nil {
+			perModelCaps = foldContextWindow(*opt.Capabilities, opt.ContextWindow)
+		} else if opt.ContextWindow > 0 {
+			perModelCaps.ContextWindow = opt.ContextWindow
+		}
+		if opt.Compat != nil {
+			compat = compat.Merge(*opt.Compat)
+		}
+		if v := llm.NormalizeEffort(string(opt.Effort)); v != "" {
+			effort = v
+		}
+		if opt.MaxTokens > 0 {
+			maxTokens = opt.MaxTokens
+		}
+	}
+
+	var envCaps llm.Capabilities
+	if c.EnvContextWindow > 0 {
+		envCaps.ContextWindow = c.EnvContextWindow
+	}
+	if v := llm.NormalizeEffort(string(c.EnvEffort)); v != "" {
+		effort = v
+	}
+	if c.EnvMaxTokensSet || c.EnvMaxTokens > 0 {
+		maxTokens = c.EnvMaxTokens
+	}
+
+	var cliCaps llm.Capabilities
+	if c.CLIContextWindow > 0 {
+		cliCaps.ContextWindow = c.CLIContextWindow
+	}
+	if v := llm.NormalizeEffort(string(c.CLIEffort)); v != "" {
+		effort = v
+	}
+	if c.CLIMaxTokens > 0 {
+		maxTokens = c.CLIMaxTokens
+	}
+
+	effectiveCaps := llm.MergeCapabilities(adapterCaps, globalCaps, perModelCaps, envCaps, cliCaps)
+	if c.EnvContextWindowSet && c.EnvContextWindow == 0 && c.CLIContextWindow == 0 {
+		effectiveCaps.ContextWindow = 0
+	}
+	if err := effectiveCaps.Validate(); err != nil {
+		return ResolvedModelSettings{}, err
+	}
+	if err := compat.Validate(); err != nil {
+		return ResolvedModelSettings{}, err
+	}
+	if err := llm.ValidateEffort(effort, effectiveCaps); err != nil {
+		return ResolvedModelSettings{}, err
+	}
+
+	return ResolvedModelSettings{
+		Protocol:     proto,
+		Model:        target,
+		MaxTokens:    maxTokens,
+		Effort:       effort,
+		Capabilities: effectiveCaps,
+		Compat:       compat,
+	}, nil
+}
+
+func (c ModelConfig) validateGlobalLayers() error {
+	if c.MaxTokens < 0 {
+		return fmt.Errorf("max_tokens must be >= 0 (got %d)", c.MaxTokens)
+	}
+	if c.ContextWindow < 0 {
+		return fmt.Errorf("context_window must be >= 0 (got %d)", c.ContextWindow)
+	}
+	if c.EnvMaxTokens < 0 {
+		return fmt.Errorf("env max_tokens must be >= 0 (got %d)", c.EnvMaxTokens)
+	}
+	if c.EnvContextWindow < 0 {
+		return fmt.Errorf("env context_window must be >= 0 (got %d)", c.EnvContextWindow)
+	}
+	if c.CLIMaxTokens < 0 {
+		return fmt.Errorf("cli max_tokens must be >= 0 (got %d)", c.CLIMaxTokens)
+	}
+	if c.CLIContextWindow < 0 {
+		return fmt.Errorf("cli context_window must be >= 0 (got %d)", c.CLIContextWindow)
+	}
+	if err := c.Capabilities.Validate(); err != nil {
+		return err
+	}
+	if err := c.Compat.Validate(); err != nil {
+		return err
+	}
+	if err := c.Effort.Validate(); err != nil {
+		return err
+	}
+	if err := c.EnvEffort.Validate(); err != nil {
+		return err
+	}
+	if err := c.CLIEffort.Validate(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// foldContextWindow folds a layer's top-level context_window into its
+// Capabilities.ContextWindow using one uniform rule across all layers.
+func foldContextWindow(caps llm.Capabilities, topLevelWindow int) llm.Capabilities {
+	out := caps.Normalize()
+	if topLevelWindow > 0 && out.ContextWindow == 0 {
+		out.ContextWindow = topLevelWindow
+	}
+	return out
+}
+
+// perModelOverlayCapabilities returns the capability override layer for model
+// (model_options[model] -> env -> CLI) suitable for llm.WithCapabilitiesResolver
+// on top of a client constructed with ToBaseLLMConfig.
+func (c ModelConfig) perModelOverlayCapabilities(model string) llm.Capabilities {
+	var perModelCaps llm.Capabilities
+	if opt, ok := c.lookupModelOption(strings.TrimSpace(model)); ok {
+		if opt.Capabilities != nil {
+			perModelCaps = foldContextWindow(*opt.Capabilities, opt.ContextWindow)
+		} else if opt.ContextWindow > 0 {
+			perModelCaps.ContextWindow = opt.ContextWindow
+		}
+	}
+	var envCaps, cliCaps llm.Capabilities
+	if c.EnvContextWindow > 0 {
+		envCaps.ContextWindow = c.EnvContextWindow
+	}
+	if c.CLIContextWindow > 0 {
+		cliCaps.ContextWindow = c.CLIContextWindow
+	}
+	return llm.MergeCapabilities(perModelCaps, envCaps, cliCaps)
+}
+
+func (c ModelConfig) lookupModelOption(model string) (ModelOption, bool) {
+	if len(c.ModelOptions) == 0 || model == "" {
+		return ModelOption{}, false
+	}
+	if opt, ok := c.ModelOptions[model]; ok {
+		return opt, true
+	}
+	return ModelOption{}, false
+}
+
+func (c ModelConfig) resolvedWireProtocol(model string) llm.Protocol {
+	protoStr := strings.ToLower(strings.TrimSpace(c.Protocol))
+	if protoStr == "" {
+		protoStr = strings.ToLower(strings.TrimSpace(c.Provider))
+	}
+	tmp := llm.Config{
+		Protocol: llm.Protocol(protoStr),
+		BaseURL:  strings.TrimSpace(c.BaseURL),
+		Model:    model,
+	}
+	if protoStr == "" && tmp.BaseURL == "" && tmp.Model == "" {
+		return ""
+	}
+	return tmp.ResolvedProtocol()
+}
+
+func (c ModelConfig) baseConnectionLLMConfig() (llm.Protocol, string, string) {
 	protoStr := strings.ToLower(strings.TrimSpace(c.Protocol))
 	if protoStr == "" {
 		protoStr = strings.ToLower(strings.TrimSpace(c.Provider))
@@ -84,14 +366,94 @@ func (c ModelConfig) ToLLMConfig() llm.Config {
 			baseURL = "https://api.anthropic.com"
 		}
 	}
-	return llm.Config{
-		Protocol:  llm.Protocol(protoStr),
-		BaseURL:   baseURL,
-		Model:     strings.TrimSpace(c.Model),
-		APIKey:    llm.NewSecret(c.APIKey),
-		Timeout:   c.Timeout,
-		MaxTokens: c.MaxTokens,
+	return llm.Protocol(protoStr), baseURL, strings.TrimSpace(c.Model)
+}
+
+// ToBaseLLMConfig converts ModelConfig into an internal/llm.Config carrying ONLY
+// shared global/env/CLI defaults (without baking the initial model's per-model
+// model_options into the shared client). Multi-model interactive windows use this
+// alongside llm.WithCapabilitiesResolver and DoroConfig.ResolveModel so switching
+// models never falls back to the initial model's max_tokens, effort, or capabilities.
+func (c ModelConfig) ToBaseLLMConfig() llm.Config {
+	proto, baseURL, model := c.baseConnectionLLMConfig()
+
+	globalCaps := foldContextWindow(c.Capabilities, c.ContextWindow)
+	var envCaps, cliCaps llm.Capabilities
+	if c.EnvContextWindow > 0 {
+		envCaps.ContextWindow = c.EnvContextWindow
 	}
+	if c.CLIContextWindow > 0 {
+		cliCaps.ContextWindow = c.CLIContextWindow
+	}
+
+	effort := llm.NormalizeEffort(string(c.Effort))
+	if v := llm.NormalizeEffort(string(c.EnvEffort)); v != "" {
+		effort = v
+	}
+	if v := llm.NormalizeEffort(string(c.CLIEffort)); v != "" {
+		effort = v
+	}
+
+	maxTokens := c.MaxTokens
+	if c.EnvMaxTokensSet || c.EnvMaxTokens > 0 {
+		maxTokens = c.EnvMaxTokens
+	}
+	if c.CLIMaxTokens > 0 {
+		maxTokens = c.CLIMaxTokens
+	}
+
+	caps := llm.MergeCapabilities(globalCaps, envCaps, cliCaps)
+	if c.EnvContextWindowSet && c.EnvContextWindow == 0 && c.CLIContextWindow == 0 {
+		caps.ContextWindow = 0
+	}
+	return llm.Config{
+		Protocol:     proto,
+		BaseURL:      baseURL,
+		Model:        model,
+		APIKey:       llm.NewSecret(c.APIKey),
+		Timeout:      c.Timeout,
+		MaxTokens:    maxTokens,
+		Effort:       effort,
+		Capabilities: caps,
+		Compat:       (llm.CompatConfig{}).Merge(c.Compat),
+	}
+}
+
+// ToLLMConfig converts ModelConfig into an internal/llm.Config resolved for c.Model
+// with Secret redaction and provider-appropriate default BaseURL when omitted.
+func (c ModelConfig) ToLLMConfig() llm.Config {
+	cfg := c.ToBaseLLMConfig()
+	if opt, ok := c.lookupModelOption(cfg.Model); ok {
+		var perModelCaps llm.Capabilities
+		if opt.Capabilities != nil {
+			perModelCaps = foldContextWindow(*opt.Capabilities, opt.ContextWindow)
+		} else if opt.ContextWindow > 0 {
+			perModelCaps.ContextWindow = opt.ContextWindow
+		}
+		var envCaps, cliCaps llm.Capabilities
+		if c.EnvContextWindow > 0 {
+			envCaps.ContextWindow = c.EnvContextWindow
+		}
+		if c.CLIContextWindow > 0 {
+			cliCaps.ContextWindow = c.CLIContextWindow
+		}
+		cfg.Capabilities = llm.MergeCapabilities(foldContextWindow(c.Capabilities, c.ContextWindow), perModelCaps, envCaps, cliCaps)
+		if c.EnvContextWindowSet && c.EnvContextWindow == 0 && c.CLIContextWindow == 0 {
+			cfg.Capabilities.ContextWindow = 0
+		}
+		if opt.Compat != nil {
+			cfg.Compat = cfg.Compat.Merge(*opt.Compat)
+		}
+		if c.CLIEffort == "" && c.EnvEffort == "" {
+			if v := llm.NormalizeEffort(string(opt.Effort)); v != "" {
+				cfg.Effort = v
+			}
+		}
+		if c.CLIMaxTokens == 0 && !c.EnvMaxTokensSet && c.EnvMaxTokens == 0 && opt.MaxTokens > 0 {
+			cfg.MaxTokens = opt.MaxTokens
+		}
+	}
+	return cfg
 }
 
 // WorkspaceConfig holds non-secret workspace and guardrail settings resolved from
@@ -125,10 +487,13 @@ type ModelConfigOptions struct {
 	Getenv          func(string) string
 
 	// Explicit CLI flag overrides (highest precedence).
-	Protocol  string
-	BaseURL   string
-	Model     string
-	MaxTokens int
+	Protocol             string
+	BaseURL              string
+	Model                string
+	MaxTokens            int
+	Effort               string
+	ContextWindow        int
+	SkipEffortValidation bool
 }
 
 type fileModelConfig struct {
@@ -139,6 +504,11 @@ type fileModelConfig struct {
 	BaseURL        string                  `json:"base_url"`
 	APIKey         *string                 `json:"api_key"`
 	MaxTokens      int                     `json:"max_tokens"`
+	ContextWindow  int                     `json:"context_window"`
+	Effort         llm.ReasoningEffort     `json:"effort"`
+	Capabilities   *llm.Capabilities       `json:"capabilities"`
+	Compat         *llm.CompatConfig       `json:"compat"`
+	ModelOptions   map[string]ModelOption  `json:"model_options"`
 	Timeout        string                  `json:"timeout"`
 	WorkDirs       []string                `json:"workdirs"`
 	ConfineWorkDir *bool                   `json:"confine_workdir"`
@@ -448,6 +818,22 @@ func ResolveModelConfigWithOptions(opts ModelConfigOptions) (ModelConfig, error)
 	}
 	if opts.MaxTokens > 0 {
 		cfg.MaxTokens = opts.MaxTokens
+		cfg.CLIMaxTokens = opts.MaxTokens
+	}
+	if v := strings.TrimSpace(opts.Effort); v != "" {
+		eff, err := llm.ParseReasoningEffort(v)
+		if err != nil {
+			return ModelConfig{}, err
+		}
+		cfg.Effort = eff
+		cfg.CLIEffort = eff
+	}
+	if opts.ContextWindow < 0 {
+		return ModelConfig{}, fmt.Errorf("context_window must be >= 0 (got %d)", opts.ContextWindow)
+	}
+	if opts.ContextWindow > 0 {
+		cfg.ContextWindow = opts.ContextWindow
+		cfg.CLIContextWindow = opts.ContextWindow
 	}
 	if cfg.Protocol == "" && cfg.Provider != "" {
 		cfg.Protocol = strings.ToLower(cfg.Provider)
@@ -457,6 +843,11 @@ func ResolveModelConfigWithOptions(opts ModelConfigOptions) (ModelConfig, error)
 	}
 
 	if cfg.APIKey != "" {
+		if !opts.SkipEffortValidation {
+			if _, err := cfg.ResolveForModel(cfg.Model); err != nil {
+				return ModelConfig{}, err
+			}
+		}
 		return cfg, nil
 	}
 
@@ -464,7 +855,9 @@ func ResolveModelConfigWithOptions(opts ModelConfigOptions) (ModelConfig, error)
 	if explicitPath != "" {
 		checkedPath = explicitPath
 	}
-	return ModelConfig{}, fmt.Errorf(
+	// Return the already-merged non-secret cfg alongside ErrModelConfigMissing so
+	// callers with an injected llm.Client preserve env/file non-secret overrides.
+	return cfg, fmt.Errorf(
 		"%w: set DORO_API_KEY (or ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN / OPENAI_API_KEY) with DORO_MODEL / DORO_BASE_URL, or configure api_key in %s / ~/.doro/config.json (or pass --config <path> / %s)",
 		ErrModelConfigMissing, checkedPath, EnvConfigFile,
 	)
@@ -535,12 +928,67 @@ func mergeModelConfig(dst *ModelConfig, src ModelConfig) {
 	if src.MaxTokens > 0 {
 		dst.MaxTokens = src.MaxTokens
 	}
+	if src.Effort != "" {
+		dst.Effort = src.Effort
+	}
+	dstCaps := foldContextWindow(dst.Capabilities, dst.ContextWindow)
+	srcCaps := foldContextWindow(src.Capabilities, src.ContextWindow)
+	dst.Capabilities = dstCaps.Merge(srcCaps)
+	dst.ContextWindow = dst.Capabilities.ContextWindow
+	dst.Compat = (llm.CompatConfig{}).Merge(dst.Compat).Merge(src.Compat)
+	if len(src.ModelOptions) > 0 {
+		if dst.ModelOptions == nil {
+			dst.ModelOptions = make(map[string]ModelOption, len(src.ModelOptions))
+		}
+		for name, opt := range src.ModelOptions {
+			if existing, ok := dst.ModelOptions[name]; ok {
+				dst.ModelOptions[name] = mergeModelOption(existing, opt)
+			} else {
+				dst.ModelOptions[name] = opt.Clone()
+			}
+		}
+	}
 	if src.Timeout > 0 {
 		dst.Timeout = src.Timeout
 	}
 	if src.Source != "" {
 		dst.Source = src.Source
 	}
+}
+
+func mergeModelOption(base, override ModelOption) ModelOption {
+	out := base.Clone()
+	if override.Effort != "" {
+		out.Effort = override.Effort
+	}
+	if override.MaxTokens > 0 {
+		out.MaxTokens = override.MaxTokens
+	}
+	var baseCaps llm.Capabilities
+	if out.Capabilities != nil {
+		baseCaps = *out.Capabilities
+	}
+	baseCaps = foldContextWindow(baseCaps, out.ContextWindow)
+	var ovCaps llm.Capabilities
+	if override.Capabilities != nil {
+		ovCaps = *override.Capabilities
+	}
+	ovCaps = foldContextWindow(ovCaps, override.ContextWindow)
+	mergedCaps := baseCaps.Merge(ovCaps)
+	if !mergedCaps.IsEmpty() {
+		out.Capabilities = &mergedCaps
+	}
+	out.ContextWindow = mergedCaps.ContextWindow
+	if override.Compat != nil {
+		if out.Compat == nil {
+			c := (llm.CompatConfig{}).Merge(*override.Compat)
+			out.Compat = &c
+		} else {
+			merged := (llm.CompatConfig{}).Merge(*out.Compat).Merge(*override.Compat)
+			out.Compat = &merged
+		}
+	}
+	return out
 }
 
 func mergeWorkspaceConfig(dst *WorkspaceConfig, src WorkspaceConfig) {
@@ -598,7 +1046,13 @@ func loadConfigFile(path string, isWorkspace, validateModelFields bool, userDefa
 		}
 	}
 
-	var timeout time.Duration
+	var (
+		timeout   time.Duration
+		effort    llm.ReasoningEffort
+		caps      llm.Capabilities
+		compat    llm.CompatConfig
+		modelOpts map[string]ModelOption
+	)
 	if validateModelFields {
 		if t := strings.TrimSpace(raw.Timeout); t != "" {
 			d, err := parseModelTimeout(t)
@@ -606,6 +1060,63 @@ func loadConfigFile(path string, isWorkspace, validateModelFields bool, userDefa
 				return loadedConfigFile{}, fmt.Errorf("parse model config %q: invalid timeout %q", path, t)
 			}
 			timeout = d
+		}
+		if raw.MaxTokens < 0 {
+			return loadedConfigFile{}, fmt.Errorf("parse model config %q: max_tokens must be >= 0 (got %d)", path, raw.MaxTokens)
+		}
+		if raw.ContextWindow < 0 {
+			return loadedConfigFile{}, fmt.Errorf("parse model config %q: context_window must be >= 0 (got %d)", path, raw.ContextWindow)
+		}
+		if raw.Effort != "" {
+			parsedEff, err := llm.ParseReasoningEffort(string(raw.Effort))
+			if err != nil {
+				return loadedConfigFile{}, fmt.Errorf("parse model config %q: %w", path, err)
+			}
+			effort = parsedEff
+		}
+		if raw.Capabilities != nil {
+			if err := raw.Capabilities.Validate(); err != nil {
+				return loadedConfigFile{}, fmt.Errorf("parse model config %q: %w", path, err)
+			}
+			caps = raw.Capabilities.Normalize()
+		}
+		caps = foldContextWindow(caps, raw.ContextWindow)
+		if raw.Compat != nil {
+			if err := raw.Compat.Validate(); err != nil {
+				return loadedConfigFile{}, fmt.Errorf("parse model config %q: %w", path, err)
+			}
+			compat = (llm.CompatConfig{}).Merge(*raw.Compat)
+		}
+		if len(raw.ModelOptions) > 0 {
+			modelOpts = make(map[string]ModelOption, len(raw.ModelOptions))
+			for rawName, opt := range raw.ModelOptions {
+				name := strings.TrimSpace(rawName)
+				if name == "" {
+					return loadedConfigFile{}, fmt.Errorf("parse model config %q: model_options key must not be empty", path)
+				}
+				if _, exists := modelOpts[name]; exists {
+					return loadedConfigFile{}, fmt.Errorf("parse model config %q: duplicate model_options key %q after trimming whitespace", path, name)
+				}
+				if err := opt.Validate(name); err != nil {
+					return loadedConfigFile{}, fmt.Errorf("parse model config %q: %w", path, err)
+				}
+				normOpt := opt.Clone()
+				normOpt.Effort = llm.NormalizeEffort(string(normOpt.Effort))
+				var optCaps llm.Capabilities
+				if normOpt.Capabilities != nil {
+					optCaps = *normOpt.Capabilities
+				}
+				optCaps = foldContextWindow(optCaps, normOpt.ContextWindow)
+				if !optCaps.IsEmpty() {
+					normOpt.Capabilities = &optCaps
+				}
+				normOpt.ContextWindow = optCaps.ContextWindow
+				if normOpt.Compat != nil {
+					c := (llm.CompatConfig{}).Merge(*normOpt.Compat)
+					normOpt.Compat = &c
+				}
+				modelOpts[name] = normOpt
+			}
 		}
 	}
 	proto := strings.ToLower(strings.TrimSpace(raw.Protocol))
@@ -657,15 +1168,20 @@ func loadConfigFile(path string, isWorkspace, validateModelFields bool, userDefa
 
 	return loadedConfigFile{
 		model: ModelConfig{
-			Provider:  prov,
-			Protocol:  proto,
-			Model:     strings.TrimSpace(raw.Model),
-			Models:    appendUniqueStrings(nil, raw.Models...),
-			BaseURL:   strings.TrimSpace(raw.BaseURL),
-			APIKey:    apiKey,
-			MaxTokens: raw.MaxTokens,
-			Timeout:   timeout,
-			Source:    "file:" + path,
+			Provider:      prov,
+			Protocol:      proto,
+			Model:         strings.TrimSpace(raw.Model),
+			Models:        appendUniqueStrings(nil, raw.Models...),
+			BaseURL:       strings.TrimSpace(raw.BaseURL),
+			APIKey:        apiKey,
+			MaxTokens:     raw.MaxTokens,
+			ContextWindow: caps.ContextWindow,
+			Effort:        effort,
+			Capabilities:  caps,
+			Compat:        compat,
+			ModelOptions:  modelOpts,
+			Timeout:       timeout,
+			Source:        "file:" + path,
 		},
 		workspace: wsCfg,
 	}, nil
@@ -691,6 +1207,8 @@ func applyEnvModelConfig(cfg *ModelConfig, getenv func(string) string, cliProtoH
 			return fmt.Errorf("invalid DORO_MAX_TOKENS %q", v)
 		}
 		cfg.MaxTokens = n
+		cfg.EnvMaxTokens = n
+		cfg.EnvMaxTokensSet = true
 	}
 	if v := strings.TrimSpace(getenv("DORO_TIMEOUT")); v != "" {
 		d, err := parseModelTimeout(v)
@@ -698,6 +1216,23 @@ func applyEnvModelConfig(cfg *ModelConfig, getenv func(string) string, cliProtoH
 			return fmt.Errorf("invalid DORO_TIMEOUT %q", v)
 		}
 		cfg.Timeout = d
+	}
+	if v := strings.TrimSpace(getenv("DORO_EFFORT")); v != "" {
+		eff, err := llm.ParseReasoningEffort(v)
+		if err != nil {
+			return fmt.Errorf("invalid DORO_EFFORT: %w", err)
+		}
+		cfg.Effort = eff
+		cfg.EnvEffort = eff
+	}
+	if v := strings.TrimSpace(getenv("DORO_CONTEXT_WINDOW")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return fmt.Errorf("invalid DORO_CONTEXT_WINDOW %q", v)
+		}
+		cfg.ContextWindow = n
+		cfg.EnvContextWindow = n
+		cfg.EnvContextWindowSet = true
 	}
 
 	hint := cliProtoHint

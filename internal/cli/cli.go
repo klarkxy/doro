@@ -299,6 +299,8 @@ func (a *App) printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  --model <name>          Override model name (or DORO_MODEL)")
 	fmt.Fprintln(w, "  --base-url <url>        Override model API base URL (or DORO_BASE_URL)")
 	fmt.Fprintln(w, "  --protocol <name>       Override API protocol: anthropic | openai | auto (or DORO_PROTOCOL)")
+	fmt.Fprintln(w, "  --effort <level>        Override reasoning effort: default | off | minimal | low | medium | high | xhigh (or DORO_EFFORT)")
+	fmt.Fprintln(w, "  --context-window <n>    Override model context window in tokens (or DORO_CONTEXT_WINDOW)")
 	fmt.Fprintln(w, "  --history <path>        Load/save conversation history JSON for explicit continuation")
 	fmt.Fprintln(w, "  --confirm               Prompt inline y/n confirmation before each run_code call")
 	fmt.Fprintln(w, "  --no-setup              Skip interactive first-run model setup wizard and open pure JS REPL directly")
@@ -314,17 +316,19 @@ func (a *App) runAgent(args []string) int {
 	registerCommonFlags(fs, &common, &presetsFlag)
 
 	var (
-		promptVal    string
-		modelFlag    string
-		baseURLFlag  string
-		protocolFlag string
-		maxTokens    int
-		maxSteps     int
-		maxToolCalls int
-		historyPath  string
-		confirmFlag  bool
-		noSetupFlag  bool
-		systemExtra  string
+		promptVal         string
+		modelFlag         string
+		baseURLFlag       string
+		protocolFlag      string
+		effortFlag        string
+		contextWindowFlag int
+		maxTokens         int
+		maxSteps          int
+		maxToolCalls      int
+		historyPath       string
+		confirmFlag       bool
+		noSetupFlag       bool
+		systemExtra       string
 	)
 	fs.StringVar(&promptVal, "p", "", "run a one-shot task with the given prompt (use '-' to read from stdin)")
 	fs.StringVar(&promptVal, "prompt", "", "alias for -p")
@@ -334,6 +338,8 @@ func (a *App) runAgent(args []string) int {
 	fs.StringVar(&modelFlag, "model", "", "override model name")
 	fs.StringVar(&baseURLFlag, "base-url", "", "override model API base URL")
 	fs.StringVar(&protocolFlag, "protocol", "", "override model API protocol (anthropic | openai | auto)")
+	fs.StringVar(&effortFlag, "effort", "", "override reasoning effort (default | off | minimal | low | medium | high | xhigh)")
+	fs.IntVar(&contextWindowFlag, "context-window", 0, "override model context window in tokens")
 	fs.IntVar(&maxTokens, "max-tokens", 0, "optional per-step max output tokens")
 	fs.IntVar(&maxSteps, "max-steps", DefaultAgentMaxSteps, "maximum model/tool steps per turn (0 = unlimited)")
 	fs.IntVar(&maxToolCalls, "max-tool-calls", 0, "optional maximum tool calls per turn (0 = unlimited)")
@@ -404,6 +410,15 @@ func (a *App) runAgent(args []string) int {
 		fmt.Fprintf(a.stderr(), "doro: --max-tokens must be >= 0 (got %d)\n", maxTokens)
 		return 2
 	}
+	if contextWindowFlag < 0 {
+		fmt.Fprintf(a.stderr(), "doro: --context-window must be >= 0 (got %d)\n", contextWindowFlag)
+		return 2
+	}
+	parsedEffort, err := llm.ParseReasoningEffort(effortFlag)
+	if err != nil {
+		fmt.Fprintf(a.stderr(), "doro: %v\n", err)
+		return 2
+	}
 	if maxSteps < 0 {
 		fmt.Fprintf(a.stderr(), "doro: --max-steps must be >= 0 (got %d)\n", maxSteps)
 		return 2
@@ -460,28 +475,51 @@ func (a *App) runAgent(args []string) int {
 	//   cleanly to pure JS REPL mode when unconfigured (no exit code 2).
 	hasModel := false
 	modelCfg, modelErr := ResolveModelConfigWithOptions(ModelConfigOptions{
-		ConfigPath:      common.ConfigPath,
-		WorkDir:         explicitCLIWD,
-		FallbackWorkDir: effectiveWD,
-		Getenv:          a.getenv,
-		Protocol:        protocolFlag,
-		BaseURL:         baseURLFlag,
-		Model:           modelFlag,
-		MaxTokens:       maxTokens,
+		ConfigPath:           common.ConfigPath,
+		WorkDir:              explicitCLIWD,
+		FallbackWorkDir:      effectiveWD,
+		Getenv:               a.getenv,
+		Protocol:             protocolFlag,
+		BaseURL:              baseURLFlag,
+		Model:                modelFlag,
+		MaxTokens:            maxTokens,
+		Effort:               string(parsedEffort),
+		ContextWindow:        contextWindowFlag,
+		SkipEffortValidation: a.LLMClient != nil,
 	})
 	explicitConfigSet := strings.TrimSpace(common.ConfigPath) != "" || strings.TrimSpace(a.getenv(EnvConfigFile)) != ""
 	switch {
 	case modelErr == nil:
 		hasModel = true
-	case a.LLMClient != nil:
+	case a.LLMClient != nil && (errors.Is(modelErr, ErrModelConfigMissing) || errors.Is(modelErr, os.ErrNotExist)):
 		hasModel = true
-		modelCfg = ModelConfig{
-			Protocol:  strings.ToLower(strings.TrimSpace(protocolFlag)),
-			Model:     strings.TrimSpace(modelFlag),
-			BaseURL:   strings.TrimSpace(baseURLFlag),
-			MaxTokens: maxTokens,
-			Source:    "injected",
+		if errors.Is(modelErr, os.ErrNotExist) {
+			modelCfg = ModelConfig{}
+			_ = applyEnvModelConfig(&modelCfg, a.getenv, strings.ToLower(strings.TrimSpace(protocolFlag)))
+			if v := strings.ToLower(strings.TrimSpace(protocolFlag)); v != "" {
+				modelCfg.Protocol = v
+				modelCfg.Provider = v
+			}
+			if v := strings.TrimSpace(modelFlag); v != "" {
+				modelCfg.Model = v
+			}
+			if v := strings.TrimSpace(baseURLFlag); v != "" {
+				modelCfg.BaseURL = v
+			}
+			if maxTokens > 0 {
+				modelCfg.MaxTokens = maxTokens
+				modelCfg.CLIMaxTokens = maxTokens
+			}
+			if parsedEffort != "" {
+				modelCfg.Effort = parsedEffort
+				modelCfg.CLIEffort = parsedEffort
+			}
+			if contextWindowFlag > 0 {
+				modelCfg.ContextWindow = contextWindowFlag
+				modelCfg.CLIContextWindow = contextWindowFlag
+			}
 		}
+		modelCfg.Source = "injected"
 	case m == ModeAgent && !explicitConfigSet && errors.Is(modelErr, ErrModelConfigMissing):
 		// Missing model config on interactive `doro` (with no explicit --config / DORO_CONFIG):
 		// never exit 2. Offer first-run setup only when trusted interactive TTY & no user config yet.

@@ -114,26 +114,30 @@ func (a *App) runACP(args []string) int {
 		effectiveWD = a.workDir()
 	}
 	modelCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{
-		ConfigPath: common.ConfigPath,
-		WorkDir:    effectiveWD,
-		Getenv:     a.getenv,
-		Protocol:   protocolFlag,
-		BaseURL:    baseURLFlag,
-		Model:      modelFlag,
-		MaxTokens:  maxTokens,
+		ConfigPath:           common.ConfigPath,
+		WorkDir:              effectiveWD,
+		Getenv:               a.getenv,
+		Protocol:             protocolFlag,
+		BaseURL:              baseURLFlag,
+		Model:                modelFlag,
+		MaxTokens:            maxTokens,
+		SkipEffortValidation: a.LLMClient != nil,
 	})
 	if err != nil {
-		if a.LLMClient == nil {
+		if a.LLMClient == nil || (!errors.Is(err, ErrModelConfigMissing) && !errors.Is(err, os.ErrNotExist)) {
 			fmt.Fprintf(a.stderr(), "acp: %v\n", err)
 			return 2
 		}
-		modelCfg = ModelConfig{
-			Protocol:  strings.ToLower(strings.TrimSpace(protocolFlag)),
-			Model:     strings.TrimSpace(modelFlag),
-			BaseURL:   strings.TrimSpace(baseURLFlag),
-			MaxTokens: maxTokens,
-			Source:    "injected",
+		if errors.Is(err, os.ErrNotExist) {
+			modelCfg = ModelConfig{
+				Protocol:     strings.ToLower(strings.TrimSpace(protocolFlag)),
+				Model:        strings.TrimSpace(modelFlag),
+				BaseURL:      strings.TrimSpace(baseURLFlag),
+				MaxTokens:    maxTokens,
+				CLIMaxTokens: maxTokens,
+			}
 		}
+		modelCfg.Source = "injected"
 	}
 
 	client := a.LLMClient

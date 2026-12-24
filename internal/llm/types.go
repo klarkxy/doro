@@ -634,12 +634,15 @@ func (tr ToolResult) Clone() ToolResult {
 }
 
 // Request defines a model streaming invocation.
+// Effort carries the unified reasoning intensity level (validated against model
+// capabilities here; per-protocol wire encoding is wired in HRN-03/04/05).
 type Request struct {
 	Model         string            `json:"model,omitempty"`
 	System        string            `json:"system,omitempty"`
 	Messages      []Message         `json:"messages"`
 	Tools         []ToolDef         `json:"tools,omitempty"`
 	MaxTokens     int               `json:"max_tokens,omitempty"`
+	Effort        ReasoningEffort   `json:"effort,omitempty"`
 	Temperature   *float64          `json:"temperature,omitempty"`
 	StopSequences []string          `json:"stop_sequences,omitempty"`
 	Metadata      map[string]string `json:"metadata,omitempty"`
@@ -648,11 +651,21 @@ type Request struct {
 // Usage captures token accounting reported by the model provider.
 // Fields are nullable pointers so omitted provider metrics remain nil rather
 // than being fabricated or filled with zero.
+//
+// Accounting semantics:
+//   - ReasoningTokens reports the reasoning/thinking token subset (already
+//     included in OutputTokens where reported by providers such as OpenAI);
+//     never add ReasoningTokens on top of OutputTokens or TotalTokens.
+//   - CacheReadTokens / CacheWriteTokens follow provider semantics (Anthropic
+//     reports them alongside non-cached InputTokens; OpenAI reports cached_tokens
+//     as a subset of prompt_tokens). Use ContextInputTokens(proto) when deriving
+//     single-request context occupancy.
 type Usage struct {
 	InputTokens      *int64 `json:"input_tokens,omitempty"`
 	OutputTokens     *int64 `json:"output_tokens,omitempty"`
 	CacheReadTokens  *int64 `json:"cache_read_tokens,omitempty"`
 	CacheWriteTokens *int64 `json:"cache_write_tokens,omitempty"`
+	ReasoningTokens  *int64 `json:"reasoning_tokens,omitempty"`
 	TotalTokens      *int64 `json:"total_tokens,omitempty"`
 }
 
@@ -662,6 +675,7 @@ func (u Usage) IsEmpty() bool {
 		u.OutputTokens == nil &&
 		u.CacheReadTokens == nil &&
 		u.CacheWriteTokens == nil &&
+		u.ReasoningTokens == nil &&
 		u.TotalTokens == nil
 }
 
@@ -672,6 +686,7 @@ func (u Usage) Clone() Usage {
 		OutputTokens:     cloneInt64Ptr(u.OutputTokens),
 		CacheReadTokens:  cloneInt64Ptr(u.CacheReadTokens),
 		CacheWriteTokens: cloneInt64Ptr(u.CacheWriteTokens),
+		ReasoningTokens:  cloneInt64Ptr(u.ReasoningTokens),
 		TotalTokens:      cloneInt64Ptr(u.TotalTokens),
 	}
 }
@@ -690,9 +705,90 @@ func (u *Usage) Merge(other Usage) {
 	if other.CacheWriteTokens != nil {
 		u.CacheWriteTokens = cloneInt64Ptr(other.CacheWriteTokens)
 	}
+	if other.ReasoningTokens != nil {
+		u.ReasoningTokens = cloneInt64Ptr(other.ReasoningTokens)
+	}
 	if other.TotalTokens != nil {
 		u.TotalTokens = cloneInt64Ptr(other.TotalTokens)
 	}
+}
+
+// Add accumulates each non-nil field of other onto u while keeping never-reported
+// fields nil (never fabricating 0).
+func (u *Usage) Add(other Usage) {
+	u.InputTokens = addInt64Ptr(u.InputTokens, other.InputTokens)
+	u.OutputTokens = addInt64Ptr(u.OutputTokens, other.OutputTokens)
+	u.CacheReadTokens = addInt64Ptr(u.CacheReadTokens, other.CacheReadTokens)
+	u.CacheWriteTokens = addInt64Ptr(u.CacheWriteTokens, other.CacheWriteTokens)
+	u.ReasoningTokens = addInt64Ptr(u.ReasoningTokens, other.ReasoningTokens)
+	u.TotalTokens = addInt64Ptr(u.TotalTokens, other.TotalTokens)
+}
+
+// ContextInputTokens computes the single-request input context footprint for
+// proto without double-counting provider cache subsets:
+//   - ProtocolAnthropic: input_tokens + cache_read_tokens + cache_write_tokens
+//     (Anthropic reports cached partitions separately from input_tokens).
+//   - ProtocolOpenAI / others: input_tokens directly (cached_tokens is already
+//     a subset of prompt_tokens).
+//
+// Returns nil when no relevant input token metric was reported.
+func (u Usage) ContextInputTokens(proto Protocol) *int64 {
+	if NormalizeProtocol(proto) == ProtocolAnthropic {
+		if u.InputTokens == nil && u.CacheReadTokens == nil && u.CacheWriteTokens == nil {
+			return nil
+		}
+		var sum int64
+		if u.InputTokens != nil {
+			sum += *u.InputTokens
+		}
+		if u.CacheReadTokens != nil {
+			sum += *u.CacheReadTokens
+		}
+		if u.CacheWriteTokens != nil {
+			sum += *u.CacheWriteTokens
+		}
+		return &sum
+	}
+	return cloneInt64Ptr(u.InputTokens)
+}
+
+// EffectiveTotalTokens returns the total token count for u using protocol-aware
+// input semantics without double-counting ReasoningTokens or OpenAI cache subsets:
+//   - Uses TotalTokens directly when reported by the provider.
+//   - Otherwise sums ContextInputTokens(proto) (including Anthropic's separate
+//     cache_read/cache_write partitions without double-counting OpenAI cached_tokens)
+//     plus OutputTokens (falling back to ReasoningTokens only if OutputTokens is nil).
+//   - Returns nil when none of those metrics are reported.
+func (u Usage) EffectiveTotalTokens(proto Protocol) *int64 {
+	if u.TotalTokens != nil {
+		return cloneInt64Ptr(u.TotalTokens)
+	}
+	in := u.ContextInputTokens(proto)
+	if in == nil && u.OutputTokens == nil && u.ReasoningTokens == nil {
+		return nil
+	}
+	var sum int64
+	if in != nil {
+		sum += *in
+	}
+	if u.OutputTokens != nil {
+		sum += *u.OutputTokens
+	} else if u.ReasoningTokens != nil {
+		sum += *u.ReasoningTokens
+	}
+	return &sum
+}
+
+func addInt64Ptr(dst, delta *int64) *int64 {
+	if delta == nil {
+		return dst
+	}
+	if dst == nil {
+		v := *delta
+		return &v
+	}
+	v := *dst + *delta
+	return &v
 }
 
 func cloneInt64Ptr(p *int64) *int64 {

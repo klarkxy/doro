@@ -75,8 +75,16 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 
 		var historyProto llm.Protocol
 		if client == nil {
-			llmCfg := opts.ModelConfig.ToLLMConfig()
-			c, err := llm.NewClient(llmCfg)
+			// Build shared multi-model client from base (global/env/CLI) config ONLY so
+			// initial model's per-model model_options (like max_tokens) never leak into
+			// other models after runtime doro.set({ model }). Per-model effort is
+			// validated and supplied per request by DoroParticipant.ResolveModel.
+			llmCfg := opts.ModelConfig.ToBaseLLMConfig()
+			llmCfg.Effort = ""
+			mcForCaps := opts.ModelConfig
+			c, err := llm.NewClient(llmCfg, llm.WithCapabilitiesResolver(func(m string) llm.Capabilities {
+				return mcForCaps.perModelOverlayCapabilities(m)
+			}))
 			if err != nil {
 				fmt.Fprintf(a.stderr(), "doro: %v\n", err)
 				return ExitSyntaxError
@@ -230,6 +238,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		}
 
 		systemPrompt := a.buildAgentSystemPrompt(opts.Effective, opts.SystemExtra)
+		mcCopy := opts.ModelConfig
 		doroCfg = &window.DoroConfig{
 			Name:               "doro",
 			Client:             client,
@@ -238,11 +247,26 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 			System:             systemPrompt,
 			InitialHistory:     initialHistory,
 			MaxTokens:          maxTokens,
+			Effort:             mcCopy.Effort,
+			Capabilities:       mcCopy.Capabilities,
 			MaxSteps:           opts.MaxSteps,
 			MaxToolCalls:       opts.MaxToolCalls,
 			ToolTimeout:        opts.ToolTimeout,
 			DisableToolTimeout: opts.ToolTimeout == 0,
 			PermissionDecider:  decider,
+			ResolveModel: func(targetModel string) (window.ResolvedModelProfile, error) {
+				resolved, err := mcCopy.ResolveForModelWithClient(targetModel, client, a.LLMClient != nil)
+				if err != nil {
+					return window.ResolvedModelProfile{}, err
+				}
+				return window.ResolvedModelProfile{
+					Model:        resolved.Model,
+					MaxTokens:    resolved.MaxTokens,
+					Effort:       resolved.Effort,
+					Capabilities: resolved.Capabilities,
+					Compat:       resolved.Compat,
+				}, nil
+			},
 		}
 	}
 

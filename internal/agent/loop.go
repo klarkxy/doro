@@ -56,11 +56,16 @@ type Config struct {
 	ToolDescription string
 	// Model optionally overrides the model name passed in llm.Request.
 	Model string
+	// Protocol optionally specifies the active wire protocol for usage/cache
+	// accounting when Client does not implement llm.ProtocolProvider.
+	Protocol llm.Protocol
 	// System is the optional system prompt supplied by the host. Empty is valid
 	// (zero-module, no-coding-prompt conversation works out of the box).
 	System string
 	// MaxTokens optionally sets per-step max output tokens on llm.Request.
 	MaxTokens int
+	// Effort optionally sets the unified reasoning effort level on llm.Request.
+	Effort llm.ReasoningEffort
 	// Temperature optionally sets sampling temperature on llm.Request.
 	Temperature *float64
 	// StopSequences optionally sets stop sequences on llm.Request.
@@ -148,6 +153,9 @@ func NewLoop(cfg Config) (*Loop, error) {
 	if err := cfg.StreamRetry.validate(); err != nil {
 		return nil, err
 	}
+	if err := cfg.Effort.Validate(); err != nil {
+		return nil, fmt.Errorf("agent: %w", err)
+	}
 
 	copied := cfg
 	copied.ToolName = strings.TrimSpace(cfg.ToolName)
@@ -234,13 +242,20 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 		defer cancelTurn()
 	}
 
+	clientProto := llm.NormalizeProtocol(l.cfg.Protocol)
+	if !llm.IsConcreteProtocol(clientProto) {
+		if pp, ok := l.cfg.Client.(llm.ProtocolProvider); ok {
+			clientProto = pp.Protocol()
+		}
+	}
+
 	var (
 		seq         int64
 		steps       int
 		toolCalls   int
 		actualModel string
 		lastText    string
-		usageAcc    usageAccumulator
+		usageAcc    = usageAccumulator{protocol: clientProto}
 		permCounter int
 		guard       = newLoopGuard()
 	)
@@ -399,6 +414,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 				Messages:      cloneMessages(baseReqMessages),
 				Tools:         reqTools,
 				MaxTokens:     l.cfg.MaxTokens,
+				Effort:        l.cfg.Effort,
 				Temperature:   l.cfg.Temperature,
 				StopSequences: l.cfg.StopSequences,
 			}
@@ -458,9 +474,10 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 				return TurnResult{}, emitErr
 			}
 
-			// Preserve any real provider-reported usage emitted before the stream failed.
+			// Preserve any real provider-reported usage emitted before the stream failed
+			// in cumulative/budget totals without clobbering LastRequest occupancy.
 			if !attemptUsage.IsEmpty() {
-				usageAcc.Add(attemptUsage)
+				usageAcc.AddAttempt(attemptUsage)
 			}
 
 			// Ctrl+C during model streaming: cancel this turn ONLY, preserving the JS window & variables!
@@ -514,8 +531,8 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 		if stepUsage.IsEmpty() && !attemptUsage.IsEmpty() {
 			stepUsage = attemptUsage
 		}
+		usageAcc.RecordStep(stepUsage)
 		if !stepUsage.IsEmpty() {
-			usageAcc.Add(stepUsage)
 			if !sawStepUsage {
 				if err := send(Event{
 					Type: EventUsage,

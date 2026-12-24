@@ -78,66 +78,82 @@ func buildLimitReminder(stepNum, maxSteps int) (LimitReminderEvent, bool) {
 	}, true
 }
 
-// usageAccumulator sums provider-reported token counts across steps without
-// fabricating zero values for fields the provider never reported.
+// usageAccumulator separates three distinct token accounting scopes:
+//  1. Single-request Usage (tracked via LastRequest)
+//  2. Cumulative Usage across steps (tracked via Snapshot, preserving nil for
+//     unreported provider metrics, clearing TotalTokens if only a subset of
+//     requests reported it, and never double-counting ReasoningTokens or cache)
+//  3. Context Occupancy (derived strictly from the latest single request, never
+//     from cumulative totals)
 type usageAccumulator struct {
-	input      *int64
-	output     *int64
-	cacheRead  *int64
-	cacheWrite *int64
-	total      *int64
+	protocol           llm.Protocol
+	cumulative         llm.Usage
+	lastRequest        llm.Usage
+	budgeted           int64
+	sawAny             bool
+	missedAnyTotal     bool
 }
 
 func (a *usageAccumulator) Add(u llm.Usage) {
-	a.input = addOptInt64(a.input, u.InputTokens)
-	a.output = addOptInt64(a.output, u.OutputTokens)
-	a.cacheRead = addOptInt64(a.cacheRead, u.CacheReadTokens)
-	a.cacheWrite = addOptInt64(a.cacheWrite, u.CacheWriteTokens)
-	a.total = addOptInt64(a.total, u.TotalTokens)
+	a.RecordStep(u)
 }
 
+// AddAttempt records partial usage from a failed streaming attempt into
+// cumulative totals and budget without overwriting LastRequest / ContextOccupancy.
+func (a *usageAccumulator) AddAttempt(u llm.Usage) {
+	if u.IsEmpty() {
+		return
+	}
+	a.sawAny = true
+	if u.TotalTokens == nil {
+		a.missedAnyTotal = true
+	}
+	a.cumulative.Add(u)
+	if stepTotal := u.EffectiveTotalTokens(a.protocol); stepTotal != nil && *stepTotal > 0 {
+		a.budgeted += *stepTotal
+	}
+}
+
+// RecordStep records a completed step's single-request usage. When u is empty
+// (provider omitted usage for this step), LastRequest is cleared so
+// ContextOccupancy never reports stale occupancy from an earlier step.
+func (a *usageAccumulator) RecordStep(u llm.Usage) {
+	if u.IsEmpty() {
+		a.lastRequest = llm.Usage{}
+		return
+	}
+	a.AddAttempt(u)
+	a.lastRequest = u.Clone()
+}
+
+// Snapshot returns cumulative token usage across all recorded requests.
+// If any recorded request omitted TotalTokens, cumulative TotalTokens is left
+// nil rather than returning a misleading partial sum.
 func (a *usageAccumulator) Snapshot() llm.Usage {
-	return llm.Usage{
-		InputTokens:      cloneInt64Ptr(a.input),
-		OutputTokens:     cloneInt64Ptr(a.output),
-		CacheReadTokens:  cloneInt64Ptr(a.cacheRead),
-		CacheWriteTokens: cloneInt64Ptr(a.cacheWrite),
-		TotalTokens:      cloneInt64Ptr(a.total),
+	out := a.cumulative.Clone()
+	if a.missedAnyTotal {
+		out.TotalTokens = nil
 	}
+	return out
 }
 
-// BudgetedTokens returns total reported tokens for budget enforcement.
-// Uses TotalTokens when reported; otherwise sums reported InputTokens and OutputTokens.
+// LastRequest returns the most recently recorded single-request Usage.
+func (a *usageAccumulator) LastRequest() llm.Usage {
+	return a.lastRequest.Clone()
+}
+
+// ContextOccupancy derives single-request context window occupancy from the
+// latest recorded request (never from cumulative turn usage).
+func (a *usageAccumulator) ContextOccupancy(proto llm.Protocol, contextWindow int) llm.ContextOccupancy {
+	if proto == "" {
+		proto = a.protocol
+	}
+	return llm.ContextOccupancyFromRequestUsage(a.lastRequest, proto, contextWindow)
+}
+
+// BudgetedTokens returns cumulative reported tokens for budget enforcement
+// using protocol-aware input semantics without double-counting ReasoningTokens
+// or OpenAI cache subsets.
 func (a *usageAccumulator) BudgetedTokens() int64 {
-	if a.total != nil {
-		return *a.total
-	}
-	var sum int64
-	if a.input != nil {
-		sum += *a.input
-	}
-	if a.output != nil {
-		sum += *a.output
-	}
-	return sum
-}
-
-func addOptInt64(dst *int64, delta *int64) *int64 {
-	if delta == nil {
-		return dst
-	}
-	if dst == nil {
-		v := *delta
-		return &v
-	}
-	v := *dst + *delta
-	return &v
-}
-
-func cloneInt64Ptr(p *int64) *int64 {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
+	return a.budgeted
 }

@@ -18,12 +18,34 @@ const (
 )
 
 type anthropicClient struct {
-	cfg        Config
-	httpClient *http.Client
+	cfg          Config
+	httpClient   *http.Client
+	capsResolver func(model string) Capabilities
 }
 
 func (c *anthropicClient) Protocol() Protocol {
 	return ProtocolAnthropic
+}
+
+func (c *anthropicClient) Capabilities(model string) Capabilities {
+	caps, _ := c.resolveCapabilities(model)
+	return caps
+}
+
+func (c *anthropicClient) resolveCapabilities(model string) (Capabilities, error) {
+	m := strings.TrimSpace(model)
+	if m == "" {
+		m = strings.TrimSpace(c.cfg.Model)
+	}
+	base := MergeCapabilities(DefaultCapabilities(ProtocolAnthropic, m), c.cfg.Capabilities)
+	if c.capsResolver != nil {
+		ov := c.capsResolver(m)
+		if err := ov.Validate(); err != nil {
+			return base, err
+		}
+		return base.Merge(ov), nil
+	}
+	return base, nil
 }
 
 type anthropicRequest struct {
@@ -136,6 +158,25 @@ func (c *anthropicClient) buildPayload(req Request) (anthropicRequest, error) {
 	model := strings.TrimSpace(req.Model)
 	if model == "" {
 		model = strings.TrimSpace(c.cfg.Model)
+	}
+	eff := req.Effort
+	if eff == "" {
+		eff = c.cfg.Effort
+	}
+	caps, err := c.resolveCapabilities(model)
+	if err != nil {
+		return anthropicRequest{}, &APIError{
+			Kind:     ErrKindBadRequest,
+			Protocol: ProtocolAnthropic,
+			Err:      err,
+		}
+	}
+	if err := ValidateEffort(eff, caps); err != nil {
+		return anthropicRequest{}, &APIError{
+			Kind:     ErrKindBadRequest,
+			Protocol: ProtocolAnthropic,
+			Err:      err,
+		}
 	}
 	maxTokens := req.MaxTokens
 	if maxTokens <= 0 {

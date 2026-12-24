@@ -13,12 +13,34 @@ import (
 )
 
 type openAIClient struct {
-	cfg        Config
-	httpClient *http.Client
+	cfg          Config
+	httpClient   *http.Client
+	capsResolver func(model string) Capabilities
 }
 
 func (c *openAIClient) Protocol() Protocol {
 	return ProtocolOpenAI
+}
+
+func (c *openAIClient) Capabilities(model string) Capabilities {
+	caps, _ := c.resolveCapabilities(model)
+	return caps
+}
+
+func (c *openAIClient) resolveCapabilities(model string) (Capabilities, error) {
+	m := strings.TrimSpace(model)
+	if m == "" {
+		m = strings.TrimSpace(c.cfg.Model)
+	}
+	base := MergeCapabilities(DefaultCapabilities(ProtocolOpenAI, m), c.cfg.Capabilities)
+	if c.capsResolver != nil {
+		ov := c.capsResolver(m)
+		if err := ov.Validate(); err != nil {
+			return base, err
+		}
+		return base.Merge(ov), nil
+	}
+	return base, nil
 }
 
 type openAIRequest struct {
@@ -129,6 +151,25 @@ func (c *openAIClient) buildPayload(req Request) (openAIRequest, error) {
 	model := strings.TrimSpace(req.Model)
 	if model == "" {
 		model = strings.TrimSpace(c.cfg.Model)
+	}
+	eff := req.Effort
+	if eff == "" {
+		eff = c.cfg.Effort
+	}
+	caps, err := c.resolveCapabilities(model)
+	if err != nil {
+		return openAIRequest{}, &APIError{
+			Kind:     ErrKindBadRequest,
+			Protocol: ProtocolOpenAI,
+			Err:      err,
+		}
+	}
+	if err := ValidateEffort(eff, caps); err != nil {
+		return openAIRequest{}, &APIError{
+			Kind:     ErrKindBadRequest,
+			Protocol: ProtocolOpenAI,
+			Err:      err,
+		}
 	}
 	maxTokens := req.MaxTokens
 	if maxTokens <= 0 {
@@ -267,6 +308,9 @@ type openAIUsage struct {
 	PromptTokensDetails *struct {
 		CachedTokens *int64 `json:"cached_tokens"`
 	} `json:"prompt_tokens_details"`
+	CompletionTokensDetails *struct {
+		ReasoningTokens *int64 `json:"reasoning_tokens"`
+	} `json:"completion_tokens_details"`
 }
 
 func (u *openAIUsage) toUsage() Usage {
@@ -277,10 +321,15 @@ func (u *openAIUsage) toUsage() Usage {
 	if u.PromptTokensDetails != nil {
 		cacheRead = cloneInt64Ptr(u.PromptTokensDetails.CachedTokens)
 	}
+	var reasoning *int64
+	if u.CompletionTokensDetails != nil {
+		reasoning = cloneInt64Ptr(u.CompletionTokensDetails.ReasoningTokens)
+	}
 	return Usage{
 		InputTokens:     cloneInt64Ptr(u.PromptTokens),
 		OutputTokens:    cloneInt64Ptr(u.CompletionTokens),
 		CacheReadTokens: cacheRead,
+		ReasoningTokens: reasoning,
 		TotalTokens:     cloneInt64Ptr(u.TotalTokens),
 	}
 }

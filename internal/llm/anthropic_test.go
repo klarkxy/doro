@@ -599,9 +599,10 @@ func TestAnthropicPromptCachingPlacementLimitAndOptOut(t *testing.T) {
 		if req3.Messages[2].Content[0].CacheControl == nil {
 			t.Fatalf("turn 3 expected rolling prefix breakpoint on U1")
 		}
-		// U2 has [TextBlock("continue"), TextBlock("")]: cache_control must land on index 0 ("continue"), NOT index 1 ("").
-		if req3.Messages[4].Content[0].CacheControl == nil || req3.Messages[4].Content[1].CacheControl != nil {
-			t.Fatalf("turn 3 expected cache_control on non-empty text block of U2, got %+v", req3.Messages[4].Content)
+		// U2 had [TextBlock("continue"), TextBlock("")]: empty text block must be omitted
+		// on the wire and cache_control must land on the non-empty "continue" block.
+		if len(req3.Messages[4].Content) != 1 || req3.Messages[4].Content[0].Text != "continue" || req3.Messages[4].Content[0].CacheControl == nil {
+			t.Fatalf("turn 3 expected single cached non-empty text block in U2, got %+v", req3.Messages[4].Content)
 		}
 		// Verify thinking/redacted_thinking never got cache_control in raw JSON.
 		for _, msg := range req3.Messages {
@@ -1209,4 +1210,198 @@ func TestAnthropicStreamRetryDiscardsPartialStateAndRebuilds(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAnthropicEdgeCasesEmptyToolResultThinkingSwitchHistoryAndStreamGuards(t *testing.T) {
+	t.Run("empty tool_result omits content key and avoids cache_control", func(t *testing.T) {
+		handler := NewMockHandler(simpleAnthropicOKStep("claude-sonnet-4-5-20250929", "ok"))
+		client := newAnthropicCustomTestClient(t, handler, Config{Model: "claude-sonnet-4-5-20250929"})
+
+		_, err := client.Stream(context.Background(), Request{
+			Messages: []Message{
+				TextMessage(RoleUser, "run noop"),
+				AssistantMessage("", ToolCall{ID: "call_empty", Name: "noop", Arguments: json.RawMessage(`{}`)}),
+				ToolResultMessage("call_empty", "noop", "", false),
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("Stream failed: %v", err)
+		}
+		var wire struct {
+			Messages []struct {
+				Role    string           `json:"role"`
+				Content []map[string]any `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.Unmarshal(handler.Recorded()[0].Body, &wire); err != nil {
+			t.Fatalf("unmarshal wire: %v", err)
+		}
+		trBlock := wire.Messages[2].Content[0]
+		if _, hasContent := trBlock["content"]; hasContent {
+			t.Fatalf("empty tool_result must omit \"content\" key, got %v", trBlock)
+		}
+		if _, hasCC := trBlock["cache_control"]; hasCC {
+			t.Fatalf("empty tool_result must not carry cache_control, got %v", trBlock)
+		}
+	})
+
+	t.Run("switching to non-reasoning model omits thinking-only assistant turn instead of emitting empty text", func(t *testing.T) {
+		handler := NewMockHandler(simpleAnthropicOKStep("claude-3-5-haiku-20241022", "ok"))
+		client := newAnthropicCustomTestClient(t, handler, Config{Model: "claude-3-5-haiku-20241022"})
+
+		_, err := client.Stream(context.Background(), Request{
+			Messages: []Message{
+				TextMessage(RoleUser, "first question"),
+				BlocksMessage(RoleAssistant,
+					ThinkingContentBlock("exhausted max_tokens while thinking", "sig_only", ProtocolAnthropic),
+					ProviderBlock(ProtocolAnthropic, "redacted_thinking", json.RawMessage(`{"type":"redacted_thinking","data":"red_only"}`)),
+				),
+				TextMessage(RoleUser, "follow up"),
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("Stream failed: %v", err)
+		}
+		body := string(handler.Recorded()[0].Body)
+		if strings.Contains(body, `"text":""`) {
+			t.Fatalf("must not emit empty text block on wire: %s", body)
+		}
+		var sent anthropicRequest
+		if err := json.Unmarshal(handler.Recorded()[0].Body, &sent); err != nil {
+			t.Fatalf("unmarshal sent: %v", err)
+		}
+		// Thinking-only assistant message is omitted and adjacent user turns coalesce cleanly.
+		if len(sent.Messages) != 1 || sent.Messages[0].Role != "user" || len(sent.Messages[0].Content) != 2 {
+			t.Fatalf("expected coalesced single user message with 2 text blocks, got %+v", sent.Messages)
+		}
+	})
+
+	t.Run("active effort downgrades on unsigned active tool-use chain and resumes on fresh user turn", func(t *testing.T) {
+		handler := NewMockHandler(
+			simpleAnthropicOKStep("claude-sonnet-4-5-20250929", "finished tool"),
+			simpleAnthropicOKStep("claude-sonnet-4-5-20250929", "new turn"),
+		)
+		client := newAnthropicCustomTestClient(t, handler, Config{Model: "claude-sonnet-4-5-20250929"})
+
+		// Step 1: trailing tool_result references an assistant tool_use with NO thinking block.
+		_, err := client.Stream(context.Background(), Request{
+			Effort: EffortXHigh,
+			Messages: []Message{
+				TextMessage(RoleUser, "run code"),
+				AssistantMessage("", ToolCall{ID: "call_1", Name: "run_code", Arguments: json.RawMessage(`{"code":"1"}`)}),
+				ToolResultMessage("call_1", "run_code", "1", false),
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("step 1 failed: %v", err)
+		}
+
+		// Step 2: once assistant answered and a fresh user turn starts, thinking is re-enabled.
+		_, err = client.Stream(context.Background(), Request{
+			Effort: EffortHigh,
+			Messages: []Message{
+				TextMessage(RoleUser, "run code"),
+				AssistantMessage("", ToolCall{ID: "call_1", Name: "run_code", Arguments: json.RawMessage(`{"code":"1"}`)}),
+				ToolResultMessage("call_1", "run_code", "1", false),
+				TextMessage(RoleAssistant, "Result is 1."),
+				TextMessage(RoleUser, "now explain why"),
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("step 2 failed: %v", err)
+		}
+
+		var r1, r2 anthropicRequest
+		_ = json.Unmarshal(handler.Recorded()[0].Body, &r1)
+		_ = json.Unmarshal(handler.Recorded()[1].Body, &r2)
+		if r1.Thinking != nil || r1.MaxTokens != 16384 {
+			t.Fatalf("step 1 should downgrade thinking and keep default 16384 max_tokens, got thinking=%+v max_tokens=%d", r1.Thinking, r1.MaxTokens)
+		}
+		if r2.Thinking == nil || r2.Thinking.Type != "enabled" || r2.Thinking.BudgetTokens != 8192 {
+			t.Fatalf("step 2 should enable thinking on fresh user turn, got %+v", r2.Thinking)
+		}
+	})
+
+	t.Run("provider-prefixed legacy models reject active effort and embedded aliases avoid false adaptive match", func(t *testing.T) {
+		handler := NewMockHandler(simpleAnthropicOKStep("my-proxy-claude-5-fast", "ok"))
+		client := newAnthropicCustomTestClient(t, handler, Config{Model: "claude-sonnet-4-5-20250929"})
+
+		for _, legacy := range []string{
+			"anthropic/claude-3-5-sonnet-20241022",
+			"us.anthropic.claude-3-haiku-20240307-v1:0",
+			"claude-2.1",
+		} {
+			if _, err := client.Stream(context.Background(), Request{
+				Model:    legacy,
+				Effort:   EffortHigh,
+				Messages: []Message{TextMessage(RoleUser, "hi")},
+			}, nil); err == nil || ErrorKindOf(err) != ErrKindBadRequest {
+				t.Fatalf("expected ErrKindBadRequest for active effort on %q, got %v", legacy, err)
+			}
+		}
+
+		// Arbitrary alias embedding "claude-5" in the middle must NOT falsely trigger adaptive thinking.
+		if _, err := client.Stream(context.Background(), Request{
+			Model:    "my-proxy-claude-5-fast",
+			Effort:   EffortMedium,
+			Messages: []Message{TextMessage(RoleUser, "hi")},
+		}, nil); err != nil {
+			t.Fatalf("custom alias failed: %v", err)
+		}
+		var sent anthropicRequest
+		_ = json.Unmarshal(handler.Recorded()[0].Body, &sent)
+		if sent.Thinking == nil || sent.Thinking.Type != "enabled" || sent.OutputConfig != nil {
+			t.Fatalf("embedded alias should use extended thinking (not adaptive), got thinking=%+v output_config=%+v", sent.Thinking, sent.OutputConfig)
+		}
+	})
+
+	t.Run("unknown-index, closed-block, mismatched, and post-message_stop deltas stay synchronized", func(t *testing.T) {
+		handler := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Event: "message_start", Data: `{"type":"message_start","message":{"model":"claude-sonnet-4-5-20250929"}}`},
+				{Event: "content_block_start", Data: `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`},
+				{Event: "content_block_delta", Data: `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"valid thought"}}`},
+				{Event: "content_block_delta", Data: `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"WRONG_TYPE_DELTA"}}`},
+				{Event: "content_block_delta", Data: `{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_ok"}}`},
+				{Event: "content_block_stop", Data: `{"type":"content_block_stop","index":0}`},
+				{Event: "content_block_delta", Data: `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"CLOSED_DELTA"}}`},
+				{Event: "content_block_delta", Data: `{"type":"content_block_delta","index":99,"delta":{"type":"thinking_delta","thinking":"ORPHAN_THINKING"}}`},
+				{Event: "content_block_delta", Data: `{"type":"content_block_delta","index":99,"delta":{"type":"text_delta","text":"ORPHAN_TEXT"}}`},
+				{Event: "content_block_start", Data: `{"type":"content_block_start","index":1,"content_block":{"type":"text","text":"final answer"}}`},
+				// Leave index 1 unclosed to verify message_stop still stops processing immediately.
+				{Event: "message_delta", Data: `{"type":"message_delta","delta":{"stop_reason":"end_turn"}}`},
+				{Event: "message_stop", Data: `{"type":"message_stop"}`},
+				{Event: "content_block_delta", Data: `{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"AFTER_STOP"}}`},
+			},
+		})
+		client := newAnthropicCustomTestClient(t, handler, Config{Model: "claude-sonnet-4-5-20250929"})
+
+		var events []Event
+		resp, err := client.Stream(context.Background(), Request{
+			Messages: []Message{TextMessage(RoleUser, "test")},
+		}, func(ev Event) error {
+			events = append(events, ev)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("Stream failed: %v", err)
+		}
+		if resp.Thinking != "valid thought" || resp.Content != "final answer" {
+			t.Fatalf("resp summaries = (thinking=%q, content=%q), want (%q, %q)", resp.Thinking, resp.Content, "valid thought", "final answer")
+		}
+		msg := resp.Message()
+		if msg.ThinkingContent() != resp.Thinking || msg.TextContent() != resp.Content {
+			t.Fatalf("Response.Message() out of sync with resp summaries: msg=(%q,%q) resp=(%q,%q)", msg.ThinkingContent(), msg.TextContent(), resp.Thinking, resp.Content)
+		}
+		if len(events) == 0 || events[len(events)-1].Type != EventDone {
+			t.Fatalf("EventDone must be the final event emitted, got %+v", events)
+		}
+		for _, ev := range events {
+			for _, bad := range []string{"WRONG_TYPE_DELTA", "CLOSED_DELTA", "ORPHAN_THINKING", "ORPHAN_TEXT", "AFTER_STOP"} {
+				if strings.Contains(ev.Text, bad) || strings.Contains(ev.Thinking, bad) {
+					t.Fatalf("unexpected stray delta %q emitted in event %+v", bad, ev)
+				}
+			}
+		}
+	})
 }

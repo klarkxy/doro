@@ -42,7 +42,17 @@ func (c *anthropicClient) resolveCapabilities(model string) (Capabilities, error
 	if m == "" {
 		m = strings.TrimSpace(c.cfg.Model)
 	}
-	base := MergeCapabilities(DefaultCapabilities(ProtocolAnthropic, m), c.cfg.Capabilities)
+	defaults := DefaultCapabilities(ProtocolAnthropic, m)
+	if !defaults.Reasoning.IsKnown() {
+		if major, minor, ok := parseClaudeModelVersion(m); ok {
+			if major < 3 || (major == 3 && minor <= 5) {
+				defaults.Reasoning = CapabilityUnsupported
+			} else if major >= 4 || (major == 3 && minor >= 7) {
+				defaults.Reasoning = CapabilitySupported
+			}
+		}
+	}
+	base := MergeCapabilities(defaults, c.cfg.Capabilities)
 	if c.capsResolver != nil {
 		ov := c.capsResolver(m)
 		if err := ov.Validate(); err != nil {
@@ -168,8 +178,10 @@ func (b anthropicContentBlock) isCacheable() bool {
 	switch b.Type {
 	case "text":
 		return b.Text != ""
-	case "tool_use", "tool_result":
+	case "tool_use":
 		return true
+	case "tool_result":
+		return b.Content != ""
 	default:
 		return false
 	}
@@ -224,7 +236,7 @@ func (b anthropicContentBlock) MarshalJSON() ([]byte, error) {
 		return json.Marshal(struct {
 			Type         string                 `json:"type"`
 			ToolUseID    string                 `json:"tool_use_id"`
-			Content      string                 `json:"content"`
+			Content      string                 `json:"content,omitempty"`
 			IsError      bool                   `json:"is_error,omitempty"`
 			CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
 		}{
@@ -333,15 +345,6 @@ func (c *anthropicClient) buildPayload(req Request) (anthropicRequest, error) {
 			Err:      err,
 		}
 	}
-	maxTokens, thinkingCfg, outputCfg, err := resolveAnthropicThinkingAndMaxTokens(model, eff, caps, req.MaxTokens, c.cfg.MaxTokens)
-	if err != nil {
-		return anthropicRequest{}, &APIError{
-			Kind:     ErrKindBadRequest,
-			Protocol: ProtocolAnthropic,
-			Err:      err,
-		}
-	}
-
 	var systemParts []string
 	if s := strings.TrimSpace(req.System); s != "" {
 		systemParts = append(systemParts, s)
@@ -357,7 +360,7 @@ func (c *anthropicClient) buildPayload(req Request) (anthropicRequest, error) {
 		case RoleUser:
 			var blocks []anthropicContentBlock
 			for _, b := range m.Blocks {
-				if b.Type == BlockText {
+				if b.Type == BlockText && b.Text != "" {
 					blocks = append(blocks, anthropicContentBlock{Type: "text", Text: b.Text})
 				}
 			}
@@ -421,13 +424,21 @@ func (c *anthropicClient) buildPayload(req Request) (anthropicRequest, error) {
 					}
 				}
 			}
+			// Omit empty assistant messages (e.g. a thinking-only turn stripped when
+			// switching to a non-reasoning model) rather than emitting an invalid
+			// empty text block (`{"type":"text","text":""}`). Adjacent user turns
+			// will coalesce cleanly to preserve Anthropic's role alternation.
 			if len(blocks) == 0 {
-				blocks = append(blocks, anthropicContentBlock{Type: "text", Text: ""})
+				continue
 			}
-			msgs = append(msgs, anthropicMessage{
-				Role:    "assistant",
-				Content: blocks,
-			})
+			if len(msgs) > 0 && msgs[len(msgs)-1].Role == "assistant" {
+				msgs[len(msgs)-1].Content = append(msgs[len(msgs)-1].Content, blocks...)
+			} else {
+				msgs = append(msgs, anthropicMessage{
+					Role:    "assistant",
+					Content: blocks,
+				})
+			}
 		case RoleTool:
 			results := m.ToolResults()
 			if len(results) == 0 {
@@ -461,6 +472,24 @@ func (c *anthropicClient) buildPayload(req Request) (anthropicRequest, error) {
 				Protocol: ProtocolAnthropic,
 				Message:  fmt.Sprintf("unsupported message role %q", m.Role),
 			}
+		}
+	}
+
+	effectiveEffort := eff
+	if effectiveEffort.IsActive() && !anthropicHistorySupportsThinking(msgs) {
+		// Anthropic rejects enabling thinking while continuing an active tool-use
+		// chain whose assistant turn(s) lack signed thinking/redacted_thinking
+		// blocks (e.g. resumed from EffortDefault/EffortOff or cross-protocol history).
+		// Downgrade this step to EffortDefault so the model can safely finish the turn.
+		effectiveEffort = EffortDefault
+	}
+
+	maxTokens, thinkingCfg, outputCfg, err := resolveAnthropicThinkingAndMaxTokens(model, effectiveEffort, caps, req.MaxTokens, c.cfg.MaxTokens)
+	if err != nil {
+		return anthropicRequest{}, &APIError{
+			Kind:     ErrKindBadRequest,
+			Protocol: ProtocolAnthropic,
+			Err:      err,
 		}
 	}
 
@@ -507,6 +536,38 @@ func (c *anthropicClient) buildPayload(req Request) (anthropicRequest, error) {
 	}
 
 	return payload, nil
+}
+
+// anthropicHistorySupportsThinking checks whether the encoded message sequence
+// satisfies Anthropic's requirement that active tool-use continuations (the
+// assistant turn(s) preceding trailing tool_result blocks) begin with a signed
+// thinking or redacted_thinking block when thinking is enabled.
+func anthropicHistorySupportsThinking(msgs []anthropicMessage) bool {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		m := msgs[i]
+		if m.Role != "user" {
+			break
+		}
+		hasToolResult := false
+		for _, b := range m.Content {
+			if b.Type == "tool_result" {
+				hasToolResult = true
+				break
+			}
+		}
+		if !hasToolResult {
+			break
+		}
+		if i == 0 || msgs[i-1].Role != "assistant" {
+			return false
+		}
+		prev := msgs[i-1]
+		if len(prev.Content) == 0 || (prev.Content[0].Type != "thinking" && prev.Content[0].Type != "redacted_thinking") {
+			return false
+		}
+		i--
+	}
+	return true
 }
 
 func applyAnthropicCacheControl(req *anthropicRequest) {
@@ -660,11 +721,23 @@ func resolveAnthropicThinkingAndMaxTokens(
 
 func parseClaudeModelVersion(model string) (major, minor int, ok bool) {
 	m := strings.ToLower(strings.TrimSpace(model))
-	idx := strings.Index(m, "claude-")
-	if idx < 0 {
+	// Strip known provider path prefix (e.g. "anthropic/claude-opus-4-6") or
+	// Bedrock prefix (e.g. "anthropic.claude-3-5-sonnet-..." / "us.anthropic.claude-...").
+	if slash := strings.LastIndex(m, "/"); slash >= 0 {
+		m = m[slash+1:]
+	}
+	if strings.HasPrefix(m, "anthropic.") {
+		m = strings.TrimPrefix(m, "anthropic.")
+	} else if idx := strings.Index(m, ".anthropic."); idx > 0 {
+		region := m[:idx]
+		if !strings.ContainsAny(region, " /") {
+			m = m[idx+len(".anthropic."):]
+		}
+	}
+	if !strings.HasPrefix(m, "claude-") {
 		return 0, 0, false
 	}
-	rest := m[idx+len("claude-"):]
+	rest := strings.TrimPrefix(m, "claude-")
 	tokens := strings.FieldsFunc(rest, func(r rune) bool {
 		return r == '-' || r == '.' || r == '_' || r == ':' || r == '/'
 	})
@@ -836,11 +909,9 @@ func (c *anthropicClient) consumeStream(ctx context.Context, body io.Reader, emi
 	reader := newSSEReader(body)
 
 	var (
-		resp        Response
-		textBuf     strings.Builder
-		thinkingBuf strings.Builder
-		blocks      = make(map[int]*anthropicBlockState)
-		sawStop     bool
+		resp    Response
+		blocks  = make(map[int]*anthropicBlockState)
+		sawStop bool
 	)
 
 	for {
@@ -976,7 +1047,6 @@ func (c *anthropicClient) consumeStream(ctx context.Context, body io.Reader, emi
 			case "text":
 				if cb.Text != "" {
 					blk.textBuf.WriteString(cb.Text)
-					textBuf.WriteString(cb.Text)
 					if err := emitEvent(emit, Event{
 						Type: EventTextDelta,
 						Text: cb.Text,
@@ -990,7 +1060,6 @@ func (c *anthropicClient) consumeStream(ctx context.Context, body io.Reader, emi
 				}
 				if cb.Thinking != "" {
 					blk.thinkingBuf.WriteString(cb.Thinking)
-					thinkingBuf.WriteString(cb.Thinking)
 					if err := emitEvent(emit, Event{
 						Type:     EventThinkingDelta,
 						Thinking: cb.Thinking,
@@ -1038,13 +1107,11 @@ func (c *anthropicClient) consumeStream(ctx context.Context, body io.Reader, emi
 			switch cbd.Delta.Type {
 			case "text_delta":
 				if cbd.Delta.Text != "" {
-					if blk, ok := blocks[cbd.Index]; ok {
-						if blk.closed || blk.blockType != "text" {
-							continue
-						}
-						blk.textBuf.WriteString(cbd.Delta.Text)
+					blk, ok := blocks[cbd.Index]
+					if !ok || blk.closed || blk.blockType != "text" {
+						continue
 					}
-					textBuf.WriteString(cbd.Delta.Text)
+					blk.textBuf.WriteString(cbd.Delta.Text)
 					if err := emitEvent(emit, Event{
 						Type: EventTextDelta,
 						Text: cbd.Delta.Text,
@@ -1054,13 +1121,11 @@ func (c *anthropicClient) consumeStream(ctx context.Context, body io.Reader, emi
 				}
 			case "thinking_delta":
 				if cbd.Delta.Thinking != "" {
-					if blk, ok := blocks[cbd.Index]; ok {
-						if blk.closed || blk.blockType != "thinking" {
-							continue
-						}
-						blk.thinkingBuf.WriteString(cbd.Delta.Thinking)
+					blk, ok := blocks[cbd.Index]
+					if !ok || blk.closed || blk.blockType != "thinking" {
+						continue
 					}
-					thinkingBuf.WriteString(cbd.Delta.Thinking)
+					blk.thinkingBuf.WriteString(cbd.Delta.Thinking)
 					if err := emitEvent(emit, Event{
 						Type:     EventThinkingDelta,
 						Thinking: cbd.Delta.Thinking,
@@ -1200,9 +1265,7 @@ func (c *anthropicClient) consumeStream(ctx context.Context, body io.Reader, emi
 				}
 			}
 			sawStop = true
-			resp.Content = textBuf.String()
-			resp.Thinking = thinkingBuf.String()
-			resp.Blocks = assembleAnthropicBlocks(blocks, resp.Content, resp.Thinking)
+			resp.Blocks, resp.Content, resp.Thinking = assembleAnthropicBlocks(blocks)
 			var doneUsage *Usage
 			if !resp.Usage.IsEmpty() {
 				u := resp.Usage.Clone()
@@ -1216,25 +1279,17 @@ func (c *anthropicClient) consumeStream(ctx context.Context, body io.Reader, emi
 			}); err != nil {
 				return Response{}, err
 			}
+			return resp, nil
 		}
 	}
 
-	resp.Content = textBuf.String()
-	resp.Thinking = thinkingBuf.String()
-	resp.Blocks = assembleAnthropicBlocks(blocks, resp.Content, resp.Thinking)
+	resp.Blocks, resp.Content, resp.Thinking = assembleAnthropicBlocks(blocks)
 	return resp, nil
 }
 
-func assembleAnthropicBlocks(blocks map[int]*anthropicBlockState, fallbackText, fallbackThinking string) []ContentBlock {
+func assembleAnthropicBlocks(blocks map[int]*anthropicBlockState) (assembled []ContentBlock, textSummary, thinkingSummary string) {
 	if len(blocks) == 0 {
-		var out []ContentBlock
-		if fallbackThinking != "" {
-			out = append(out, ThinkingContentBlock(fallbackThinking, "", ProtocolAnthropic))
-		}
-		if fallbackText != "" {
-			out = append(out, TextBlock(fallbackText))
-		}
-		return out
+		return nil, "", ""
 	}
 	indices := make([]int, 0, len(blocks))
 	for idx := range blocks {
@@ -1242,29 +1297,37 @@ func assembleAnthropicBlocks(blocks map[int]*anthropicBlockState, fallbackText, 
 	}
 	sort.Ints(indices)
 
-	out := make([]ContentBlock, 0, len(indices))
+	var (
+		textSB     strings.Builder
+		thinkingSB strings.Builder
+	)
+	assembled = make([]ContentBlock, 0, len(indices))
 	for _, idx := range indices {
 		blk := blocks[idx]
 		switch blk.blockType {
 		case "text":
 			if blk.textBuf.Len() > 0 {
-				out = append(out, TextBlock(blk.textBuf.String()))
+				t := blk.textBuf.String()
+				textSB.WriteString(t)
+				assembled = append(assembled, TextBlock(t))
 			}
 		case "thinking":
 			if blk.thinkingBuf.Len() > 0 || blk.signatureBuf.Len() > 0 {
-				out = append(out, ThinkingContentBlock(blk.thinkingBuf.String(), blk.signatureBuf.String(), ProtocolAnthropic))
+				th := blk.thinkingBuf.String()
+				thinkingSB.WriteString(th)
+				assembled = append(assembled, ThinkingContentBlock(th, blk.signatureBuf.String(), ProtocolAnthropic))
 			}
 		case "tool_use":
 			if blk.toolCall != nil {
-				out = append(out, ToolCallBlock(*blk.toolCall))
+				assembled = append(assembled, ToolCallBlock(*blk.toolCall))
 			}
 		default:
 			if len(bytes.TrimSpace(blk.rawBlock)) > 0 {
-				out = append(out, ProviderBlock(ProtocolAnthropic, blk.blockType, blk.rawBlock))
+				assembled = append(assembled, ProviderBlock(ProtocolAnthropic, blk.blockType, blk.rawBlock))
 			}
 		}
 	}
-	return out
+	return assembled, textSB.String(), thinkingSB.String()
 }
 
 func validAnthropicProviderBlock(p *ProviderPayload) (json.RawMessage, bool) {

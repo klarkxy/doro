@@ -35,11 +35,25 @@ type interactiveWindowOptions struct {
 	ForcePrompt   bool
 	InterruptCh   <-chan struct{}
 	DebugRecorder *debuglog.Recorder
+	InitialBuild  *preset.BuildResult
 }
 
 // runInteractiveWindow runs the unified IPython-style scrolling terminal window
 // shared by `doro` (both with configured model and pure REPL) and `doro repl`.
 func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOptions) int {
+	var (
+		initialBuildMu sync.Mutex
+		initialBuild   = opts.InitialBuild
+	)
+	defer func() {
+		initialBuildMu.Lock()
+		rem := initialBuild
+		initialBuild = nil
+		initialBuildMu.Unlock()
+		if rem != nil {
+			_ = rem.Close()
+		}
+	}()
 	var (
 		client         llm.Client
 		modelName      string
@@ -110,9 +124,16 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 			if strings.TrimSpace(spec.CWD) != "" && len(genCommon.WorkDirs) == 0 && strings.TrimSpace(genCommon.WorkDir) == "" {
 				genCommon.WorkDir = spec.CWD
 			}
-			buildRes, err := a.buildModules(vmCtx, genCommon, secretValues...)
-			if err != nil {
-				return mode.Options{}, nil, err
+			initialBuildMu.Lock()
+			buildRes := initialBuild
+			initialBuild = nil
+			initialBuildMu.Unlock()
+			if buildRes == nil {
+				var err error
+				buildRes, err = a.buildModules(vmCtx, genCommon, secretValues...)
+				if err != nil {
+					return mode.Options{}, nil, err
+				}
 			}
 			mOpts := buildModeOptions(genCommon, buildRes.Registry)
 			return mOpts, buildRes.Close, nil

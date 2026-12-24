@@ -199,10 +199,6 @@ func (a *App) workDir() string {
 	return wd
 }
 
-func (a *App) applyOptions(trustMode bool) preset.ApplyOptions {
-	return a.applyOptionsWithWorkDir(trustMode, "")
-}
-
 func (a *App) applyOptionsWithWorkDir(trustMode bool, overrideWorkDir string) preset.ApplyOptions {
 	wd := strings.TrimSpace(overrideWorkDir)
 	if wd == "" {
@@ -536,30 +532,8 @@ func (a *App) runAgent(args []string) int {
 		}
 	}
 
-	interruptCh := a.AgentInterrupt
-	if interruptCh == nil {
-		sigCh := make(chan os.Signal, 2)
-		signal.Notify(sigCh, os.Interrupt)
-		defer signal.Stop(sigCh)
-
-		fwd := make(chan struct{}, 2)
-		doneFwd := make(chan struct{})
-		defer close(doneFwd)
-		go func() {
-			for {
-				select {
-				case <-sigCh:
-					select {
-					case fwd <- struct{}{}:
-					default:
-					}
-				case <-doneFwd:
-					return
-				}
-			}
-		}()
-		interruptCh = fwd
-	}
+	interruptCh, stopInterrupts := forwardInterrupts(a.AgentInterrupt, 2)
+	defer stopInterrupts()
 
 	debugRec := a.openDebugRecorder(m, common, effectiveWD)
 	defer debugRec.Close()
@@ -571,15 +545,14 @@ func (a *App) runAgent(args []string) int {
 		if strings.TrimSpace(modelCfg.APIKey) != "" {
 			secretValues = append(secretValues, modelCfg.APIKey)
 		}
-		// Build once solely to validate preset/module config and collect EffectiveConfig module list;
-		// HostBridge will build per-VM registries on Acquire/Reset.
-		probeRes, err := a.buildModules(ctx, common, secretValues...)
+		// Build once and hand ownership to runInteractiveWindow for VM generation 1,
+		// avoiding double preset/MCP-server initialization on startup.
+		initialBuild, err := a.buildModules(ctx, common, secretValues...)
 		if err != nil {
 			fmt.Fprintf(a.stderr(), "doro: %v\n", err)
 			return 1
 		}
-		eff := a.assembleEffectiveConfig(m, common, resolvedPresets, probeRes.Modules)
-		_ = probeRes.Close()
+		eff := a.assembleEffectiveConfig(m, common, resolvedPresets, initialBuild.Modules)
 		if eff.WorkDir == "" {
 			eff.WorkDir = effectiveWD
 		}
@@ -600,6 +573,7 @@ func (a *App) runAgent(args []string) int {
 			ForcePrompt:   a.AgentPrompt,
 			InterruptCh:   interruptCh,
 			DebugRecorder: debugRec,
+			InitialBuild:  initialBuild,
 		})
 	}
 
@@ -772,30 +746,8 @@ func (a *App) runScript(args []string) int {
 	eff := a.assembleEffectiveConfig(ModeRun, common, resolvedPresets, buildRes.Modules)
 	modeOpts := buildModeOptions(common, buildRes.Registry)
 
-	interruptCh := a.RunInterrupt
-	if interruptCh == nil {
-		sigCh := make(chan os.Signal, 2)
-		signal.Notify(sigCh, os.Interrupt)
-		defer signal.Stop(sigCh)
-
-		fwd := make(chan struct{}, 2)
-		doneFwd := make(chan struct{})
-		defer close(doneFwd)
-		go func() {
-			for {
-				select {
-				case <-sigCh:
-					select {
-					case fwd <- struct{}{}:
-					default:
-					}
-				case <-doneFwd:
-					return
-				}
-			}
-		}()
-		interruptCh = fwd
-	}
+	interruptCh, stopInterrupts := forwardInterrupts(a.RunInterrupt, 2)
+	defer stopInterrupts()
 
 	if a.RunHandler != nil {
 		return a.RunHandler(ctx, RunInvocation{
@@ -906,37 +858,15 @@ func (a *App) runREPL(args []string) int {
 		}
 		return 1
 	}
-	defer buildRes.Close()
 
 	eff := a.assembleEffectiveConfig(ModeREPL, common, resolvedPresets, buildRes.Modules)
 	modeOpts := buildModeOptions(common, buildRes.Registry)
 
-	interruptCh := a.REPLInterrupt
-	if interruptCh == nil {
-		sigCh := make(chan os.Signal, 2)
-		signal.Notify(sigCh, os.Interrupt)
-		defer signal.Stop(sigCh)
-
-		fwd := make(chan struct{}, 1)
-		doneFwd := make(chan struct{})
-		defer close(doneFwd)
-		go func() {
-			for {
-				select {
-				case <-sigCh:
-					select {
-					case fwd <- struct{}{}:
-					default:
-					}
-				case <-doneFwd:
-					return
-				}
-			}
-		}()
-		interruptCh = fwd
-	}
+	interruptCh, stopInterrupts := forwardInterrupts(a.REPLInterrupt, 1)
+	defer stopInterrupts()
 
 	if a.REPLHandler != nil {
+		defer buildRes.Close()
 		return a.REPLHandler(ctx, REPLInvocation{
 			JSON:            common.JSONOutput,
 			EffectiveConfig: eff,
@@ -960,9 +890,11 @@ func (a *App) runREPL(args []string) int {
 			ForcePrompt:   a.REPLPrompt,
 			InterruptCh:   interruptCh,
 			DebugRecorder: debugRec,
+			InitialBuild:  buildRes,
 		})
 	}
 
+	defer buildRes.Close()
 	return a.defaultRunREPL(ctx, interruptCh, common.JSONOutput, common.Timeout, modeOpts, hasCodingPreset(eff.Presets), debugRec)
 }
 
@@ -1277,6 +1209,34 @@ func (a *App) buildModulesWithApplyHook(ctx context.Context, common CommonFlags,
 	}
 
 	return res, nil
+}
+
+func forwardInterrupts(override <-chan struct{}, bufSize int) (<-chan struct{}, func()) {
+	if override != nil {
+		return override, func() {}
+	}
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt)
+
+	fwd := make(chan struct{}, bufSize)
+	doneFwd := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-sigCh:
+				select {
+				case fwd <- struct{}{}:
+				default:
+				}
+			case <-doneFwd:
+				return
+			}
+		}
+	}()
+	return fwd, func() {
+		signal.Stop(sigCh)
+		close(doneFwd)
+	}
 }
 
 func (a *App) openDebugRecorder(m Mode, common CommonFlags, workDir string) *debuglog.Recorder {

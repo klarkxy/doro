@@ -237,11 +237,6 @@ func (t *TUI) Renderer() *Renderer {
 	return t.renderer
 }
 
-// Consumer returns the active EventConsumer (TUIConsumer or PlainConsumer).
-func (t *TUI) Consumer() EventConsumer {
-	return t.consumer
-}
-
 // InterruptController returns the two-stage Ctrl+C controller.
 func (t *TUI) InterruptController() *InterruptController {
 	return t.interrupts

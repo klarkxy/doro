@@ -854,3 +854,72 @@ func TestFsReadGrepRedactsActiveSecretAndFsListHidesSensitiveFiles(t *testing.T)
 		}
 	}
 }
+
+func TestPathGuard_MargoPR112Regressions(t *testing.T) {
+	ws := t.TempDir()
+	otherHome := t.TempDir()
+	otherCfg := t.TempDir()
+
+	// 1. IsSensitiveForTraversal parity with CheckOperation across UNC, tilde, and ".." paths.
+	gUNC, err := NewPathGuard([]string{ws}, false, PathGuardConfig{
+		HomeDir:        otherHome,
+		UserConfigDir:  otherCfg,
+		ProtectedPaths: []string{"//server/share/secrets/sub/", "/server/share/secrets/sub/"},
+	})
+	if err != nil {
+		t.Fatalf("NewPathGuard UNC: %v", err)
+	}
+	for _, tc := range []struct {
+		path string
+		want bool
+	}{
+		{"//server/share/secrets/sub/token.txt", true},
+		{"//server/share/public/readme.txt", false},
+		{"~/.ssh/id_rsa", true},
+		{filepath.Join(ws, "a", "..", ".env"), true},
+	} {
+		gotTrav := gUNC.IsSensitiveForTraversal(tc.path)
+		gotDirect := gUNC.CheckOperation(PathOpRead, tc.path, tc.path, tc.path) != nil
+		if gotTrav != gotDirect || gotTrav != tc.want {
+			t.Fatalf("path %q: IsSensitiveForTraversal=%v, CheckOperationBlocked=%v, want=%v", tc.path, gotTrav, gotDirect, tc.want)
+		}
+	}
+
+	// 2. EqualFold parity for config.j\u017fon (U+017F long s) vs builtin:doro-config.
+	gCfg, err := NewPathGuard([]string{ws}, false, PathGuardConfig{
+		HomeDir:       otherHome,
+		UserConfigDir: otherCfg,
+	})
+	if err != nil {
+		t.Fatalf("NewPathGuard cfg: %v", err)
+	}
+	longSTarget := filepath.ToSlash(otherHome) + "/.doro/config.j\u017fon"
+	if err := gCfg.CheckOperation(PathOpRead, longSTarget, longSTarget, longSTarget); err == nil {
+		t.Fatalf("expected builtin:doro-config to block EqualFold variant %q", longSTarget)
+	}
+
+	// 3. Root-level .config/doro/config.json without leading segment must not be falsely blocked.
+	for _, rootPath := range []string{
+		"C:/.config/doro/config.json",
+		"C:/appdata/roaming/doro/config.json",
+		"C:/library/Application Support/doro/config.json",
+	} {
+		if err := gCfg.CheckOperation(PathOpRead, rootPath, rootPath, rootPath); err != nil {
+			t.Fatalf("root-level path %q should not trigger builtin:doro-config: %v", rootPath, err)
+		}
+	}
+
+	// 4. AllowedPaths relSegs caching must stay isolated across fold=false vs fold=true patterns.
+	gFold, err := NewPathGuard([]string{ws}, false, PathGuardConfig{
+		HomeDir:       otherHome,
+		UserConfigDir: otherCfg,
+		AllowedPaths:  []string{"nomatch/z", "C:f*/.env"},
+	})
+	if err != nil {
+		t.Fatalf("NewPathGuard fold: %v", err)
+	}
+	foldTarget := gFold.PrimaryRoot() + "/C:C:foo/.env"
+	if err := gFold.CheckOperation(PathOpRead, foldTarget, foldTarget, foldTarget); err == nil {
+		t.Fatalf("mixed fold AllowedPaths must not allow %q past builtin:dotenv", foldTarget)
+	}
+}

@@ -241,14 +241,6 @@ func (s *SecretScrubber) Redact(text string) string {
 	return out
 }
 
-// RedactBytes returns a copy of data with registered secret values replaced by "***".
-func (s *SecretScrubber) RedactBytes(data []byte) []byte {
-	if s == nil || len(data) == 0 {
-		return data
-	}
-	return []byte(s.Redact(string(data)))
-}
-
 // RedactTrailingPrefix redacts a trailing partial prefix of any registered secret
 // (of length >= 4) that may have been split at the end of a hard-capped buffer.
 func (s *SecretScrubber) RedactTrailingPrefix(text string) string {

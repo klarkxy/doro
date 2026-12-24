@@ -142,11 +142,6 @@ func (s *WindowState) CWD() string {
 	return cwd
 }
 
-// PWD returns the window's current working directory normalized with forward slashes.
-func (s *WindowState) PWD() string {
-	return filepath.ToSlash(s.CWD())
-}
-
 // EffectiveCWD returns the context override CWD (if WithCWD was attached) or the
 // window's current mutable cwd.
 func (s *WindowState) EffectiveCWD(ctx context.Context) string {

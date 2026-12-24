@@ -320,24 +320,6 @@ func (w *Window) bootstrapSession(sess *mode.Session) error {
 	return nil
 }
 
-func (w *Window) ensureDoroMounted(sess *mode.Session) error {
-	code := `(() => {
-  if (typeof globalThis.doro === "undefined") {
-    const d = require("` + internalWindowDoroModuleName + `");
-    Object.defineProperty(globalThis, "doro", {
-      value: Object.freeze(d), writable: false, enumerable: true, configurable: false
-    });
-  }
-})();`
-	w.internalSubmitDepth.Add(1)
-	defer w.internalSubmitDepth.Add(-1)
-	_, err := sess.Submit(context.Background(), mode.Request{
-		Actor: w.user.Name(),
-		Code:  code,
-	})
-	return err
-}
-
 func (w *Window) isInternalSubmitActive() bool {
 	return w.internalSubmitDepth.Load() > 0
 }

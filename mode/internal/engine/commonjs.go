@@ -6,6 +6,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/dop251/goja"
 	"github.com/dop251/goja/ast"
@@ -560,7 +561,39 @@ func (m *moduleLoader) loadJS(vm *goja.Runtime, resolved *modules.ResolvedModule
 	return exports
 }
 
+const (
+	maxCJSCacheEntries     = 256
+	maxCJSCacheSourceBytes = 128 * 1024
+)
+
+type cjsCacheKey struct {
+	filename string
+	source   string
+}
+
+type cjsCacheEntry struct {
+	prog      *goja.Program
+	lineCount int
+}
+
+var (
+	cjsCacheMu sync.RWMutex
+	cjsCache   = make(map[cjsCacheKey]cjsCacheEntry)
+)
+
 func compileCJSModule(filename, source string) (*goja.Program, int, error) {
+	cacheable := len(source) <= maxCJSCacheSourceBytes
+	var key cjsCacheKey
+	if cacheable {
+		key = cjsCacheKey{filename: filename, source: source}
+		cjsCacheMu.RLock()
+		if cached, ok := cjsCache[key]; ok {
+			cjsCacheMu.RUnlock()
+			return cached.prog, cached.lineCount, nil
+		}
+		cjsCacheMu.RUnlock()
+	}
+
 	lineCount := countUserLines(source)
 	wrapped := cjsWrapperHeader + source + cjsWrapperFooter
 
@@ -611,6 +644,14 @@ func compileCJSModule(filename, source string) (*goja.Program, int, error) {
 	compiled, err := goja.CompileAST(prg, false)
 	if err != nil {
 		return nil, 0, mapCompileError(filename, lineCount, err)
+	}
+	if cacheable {
+		cjsCacheMu.Lock()
+		if len(cjsCache) >= maxCJSCacheEntries {
+			clear(cjsCache)
+		}
+		cjsCache[key] = cjsCacheEntry{prog: compiled, lineCount: lineCount}
+		cjsCacheMu.Unlock()
 	}
 	return compiled, lineCount, nil
 }

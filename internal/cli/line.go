@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,7 +10,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/klarkxy/doro/internal/agent"
@@ -24,131 +22,6 @@ const (
 	// DefaultAgentMaxSteps is the default per-turn step budget for CLI agent runs.
 	DefaultAgentMaxSteps = 32
 )
-
-// agentSessionRunner wraps an active *agent.SessionRunner so interactive line mode
-// can rebuild a fresh *mode.Session if JS execution is destroyed by timeout or Ctrl+C.
-type agentSessionRunner struct {
-	opts     mode.Options
-	debugRec *debuglog.Recorder
-
-	mu     sync.Mutex
-	runner *agent.SessionRunner
-}
-
-func newAgentSessionRunner(opts mode.Options, debugRec *debuglog.Recorder) (*agentSessionRunner, error) {
-	sess, err := mode.New(opts)
-	if err != nil {
-		return nil, err
-	}
-	return &agentSessionRunner{
-		opts:     opts,
-		debugRec: debugRec,
-		runner:   agent.NewSessionRunner(sess),
-	}, nil
-}
-
-func (r *agentSessionRunner) Execute(ctx context.Context, req agent.ExecRequest) (agent.ExecResult, error) {
-	var start time.Time
-	if debuglog.Enabled && r.debugRec != nil {
-		start = time.Now()
-	}
-
-	r.mu.Lock()
-	cur := r.runner
-	r.mu.Unlock()
-	if cur == nil {
-		out := agent.ExecResult{
-			Status:            agent.StatusCapabilityMissing,
-			SessionClosed:     true,
-			CapabilityMissing: true,
-			Error: &agent.ToolError{
-				Status:  agent.StatusCapabilityMissing,
-				Code:    "no_session",
-				Message: "no runtime window is attached",
-			},
-		}
-		if debuglog.Enabled && r.debugRec != nil {
-			r.recordExec(start, req, out, agent.ErrCapabilityMissing)
-		}
-		return out, agent.ErrCapabilityMissing
-	}
-	out, err := cur.Execute(ctx, req)
-	if debuglog.Enabled && r.debugRec != nil {
-		r.recordExec(start, req, out, err)
-	}
-	return out, err
-}
-
-func (r *agentSessionRunner) recordExec(start time.Time, req agent.ExecRequest, out agent.ExecResult, execErr error) {
-	ev := debuglog.Execution{
-		SessionID:               out.SessionID,
-		SessionRebuilt:          out.SessionRebuilt,
-		SessionClosed:           out.SessionClosed,
-		CallID:                  req.CallID,
-		Interrupted:             out.Status == string(mode.StatusCanceled) || out.Status == string(mode.StatusInterrupted),
-		Code:                    req.Code,
-		Inputs:                  req.Inputs,
-		Duration:                time.Since(start),
-		Status:                  out.Status,
-		IsError:                 execErr != nil,
-		HasResult:               out.HasResult,
-		Result:                  out.Value,
-		IsNull:                  out.IsNull,
-		IsUndefined:             out.IsUndefined,
-		Preview:                 out.Preview,
-		Truncated:               out.Truncated,
-		LogsCount:               len(out.Logs),
-		LogsTruncated:           out.LogsTruncated,
-		LogsDropped:             out.LogsDropped,
-		BackgroundLogsCount:     len(out.BackgroundLogs),
-		BackgroundLogsTruncated: out.BackgroundLogsTruncated,
-		BackgroundLogsDropped:   out.BackgroundLogsDropped,
-		Notice:                  out.Notice,
-	}
-	if out.Error != nil {
-		ev.ErrorStatus = out.Error.Status
-		ev.ErrorMessage = out.Error.Message
-		ev.ErrorFilename = out.Error.Filename
-		ev.ErrorLine = out.Error.Line
-		ev.ErrorColumn = out.Error.Column
-	} else if execErr != nil {
-		ev.ErrorMessage = execErr.Error()
-	}
-	r.debugRec.Record(ev)
-}
-
-func (r *agentSessionRunner) Closed() bool {
-	r.mu.Lock()
-	cur := r.runner
-	r.mu.Unlock()
-	return cur == nil || cur.Closed()
-}
-
-func (r *agentSessionRunner) Rebuild() error {
-	sess, err := mode.New(r.opts)
-	if err != nil {
-		return err
-	}
-	r.mu.Lock()
-	old := r.runner
-	r.runner = agent.NewSessionRunner(sess)
-	r.mu.Unlock()
-	if old != nil {
-		_ = old.Close()
-	}
-	return nil
-}
-
-func (r *agentSessionRunner) Close() error {
-	r.mu.Lock()
-	old := r.runner
-	r.runner = nil
-	r.mu.Unlock()
-	if old != nil {
-		return old.Close()
-	}
-	return nil
-}
 
 type agentRunOptions struct {
 	Mode          Mode
@@ -202,135 +75,47 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 
 	systemPrompt := buildAgentSystemPrompt(opts.Effective, opts.SystemExtra)
 
-	// One-shot prompt mode (-p).
-	if opts.Mode == ModePrompt {
-		prompt := opts.Prompt
-		if strings.TrimSpace(prompt) == "-" {
-			raw, readErr := io.ReadAll(a.stdin())
-			if readErr != nil {
-				fmt.Fprintf(a.stderr(), "doro: read prompt from stdin: %v\n", readErr)
-				return ExitSyntaxError
-			}
-			prompt = strings.TrimSpace(string(raw))
-			if prompt == "" {
-				fmt.Fprintln(a.stderr(), "doro: stdin prompt must not be empty")
-				return ExitSyntaxError
-			}
+	// One-shot prompt mode (-p). Interactive `doro` runs via runInteractiveWindow.
+	prompt := opts.Prompt
+	if strings.TrimSpace(prompt) == "-" {
+		raw, readErr := io.ReadAll(a.stdin())
+		if readErr != nil {
+			fmt.Fprintf(a.stderr(), "doro: read prompt from stdin: %v\n", readErr)
+			return ExitSyntaxError
 		}
-
-		var emitJSON func(any) error
-		if opts.JSON {
-			emitJSON = jsonEncoderLine(a.stdout())
+		prompt = strings.TrimSpace(string(raw))
+		if prompt == "" {
+			fmt.Fprintln(a.stderr(), "doro: stdin prompt must not be empty")
+			return ExitSyntaxError
 		}
-
-		win, winRunner, err := buildPrintModeWindowRunner(ctx, opts.ModeOptions, opts.Effective, opts.JSON, emitJSON, opts.DebugRecorder)
-		if err != nil {
-			fmt.Fprintf(a.stderr(), "doro: create window: %v\n", err)
-			return ExitRuntimeError
-		}
-		defer func() { _ = win.Close() }()
-
-		decider := a.PermissionDecider
-		if decider == nil && opts.Confirm {
-			// Non-interactive -p mode never blocks waiting for interactive stdin.
-			decider = agent.PermissionDeciderFunc(func(_ context.Context, _ agent.PermissionRequest) (agent.PermissionReply, error) {
-				return agent.PermissionReply{
-					Decision: agent.PermissionDeny,
-					Reason:   "non-interactive -p mode cannot prompt for y/n confirmation",
-				}, nil
-			})
-		}
-
-		loop, err := agent.NewLoop(agent.Config{
-			Client:            client,
-			Runner:            winRunner,
-			Model:             modelName,
-			System:            systemPrompt,
-			MaxTokens:         maxTokens,
-			ToolTimeout:       opts.ToolTimeout,
-			Budget:            agent.Budget{MaxSteps: maxSteps, MaxToolCalls: opts.MaxToolCalls},
-			PermissionDecider: decider,
-			InitialHistory:    initialHistory,
-		})
-		if err != nil {
-			fmt.Fprintf(a.stderr(), "doro: initialize agent loop: %v\n", err)
-			return ExitRuntimeError
-		}
-
-		emitter := a.makeAgentEmitter(opts.JSON)
-		if opts.JSON && emitJSON != nil {
-			emitter = func(ev agent.Event) error {
-				return emitJSON(ev)
-			}
-		}
-		res, runErr := runAgentTurnWithInterrupt(ctx, opts.InterruptCh, loop, agent.TurnInput{UserMessage: prompt}, emitter, func() { _ = winRunner.Close() })
-		if opts.HistoryPath != "" {
-			if saveErr := saveHistoryFile(opts.HistoryPath, loop.History()); saveErr != nil {
-				fmt.Fprintf(a.stderr(), "doro: save --history %q: %v\n", opts.HistoryPath, saveErr)
-				return ExitRuntimeError
-			}
-		}
-		if runErr != nil {
-			fmt.Fprintf(a.stderr(), "doro: %v\n", runErr)
-			return ExitRuntimeError
-		}
-		return exitCodeForStopReason(res.StopReason)
 	}
 
-	runner, err := newAgentSessionRunner(opts.ModeOptions, opts.DebugRecorder)
+	var emitJSON func(any) error
+	if opts.JSON {
+		emitJSON = jsonEncoderLine(a.stdout())
+	}
+
+	win, winRunner, err := buildPrintModeWindowRunner(ctx, opts.ModeOptions, opts.Effective, opts.JSON, emitJSON, opts.DebugRecorder)
 	if err != nil {
-		fmt.Fprintf(a.stderr(), "doro: create session: %v\n", err)
+		fmt.Fprintf(a.stderr(), "doro: create window: %v\n", err)
 		return ExitRuntimeError
 	}
-	defer func() { _ = runner.Close() }()
-
-	// Interactive line mode (`doro`).
-	interactive := a.AgentPrompt || isInteractiveInput(a.stdin())
-	readDone := make(chan struct{})
-	defer close(readDone)
-
-	lineCh := make(chan replLine)
-	go func() {
-		defer close(lineCh)
-		reader := bufio.NewReaderSize(a.stdin(), 64*1024)
-		for {
-			line, readErr := reader.ReadString('\n')
-			if len(line) > 0 || readErr == nil {
-				line = strings.TrimSuffix(line, "\n")
-				line = strings.TrimSuffix(line, "\r")
-				select {
-				case lineCh <- replLine{text: line}:
-				case <-readDone:
-					return
-				case <-ctx.Done():
-					return
-				}
-			}
-			if readErr != nil {
-				if !errors.Is(readErr, io.EOF) {
-					select {
-					case lineCh <- replLine{err: readErr}:
-					case <-readDone:
-					case <-ctx.Done():
-					}
-				}
-				return
-			}
-		}
-	}()
+	defer func() { _ = win.Close() }()
 
 	decider := a.PermissionDecider
 	if decider == nil && opts.Confirm {
-		decider = &inlineConfirmDecider{
-			interactive: interactive,
-			lineCh:      lineCh,
-			stderr:      a.stderr(),
-		}
+		// Non-interactive -p mode never blocks waiting for interactive stdin.
+		decider = agent.PermissionDeciderFunc(func(_ context.Context, _ agent.PermissionRequest) (agent.PermissionReply, error) {
+			return agent.PermissionReply{
+				Decision: agent.PermissionDeny,
+				Reason:   "non-interactive -p mode cannot prompt for y/n confirmation",
+			}, nil
+		})
 	}
 
 	loop, err := agent.NewLoop(agent.Config{
 		Client:            client,
-		Runner:            runner,
+		Runner:            winRunner,
 		Model:             modelName,
 		System:            systemPrompt,
 		MaxTokens:         maxTokens,
@@ -344,87 +129,24 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 		return ExitRuntimeError
 	}
 
-	for {
-		if interactive {
-			fmt.Fprint(a.stderr(), "> ")
-		}
-
-		select {
-		case <-ctx.Done():
-			return ExitOK
-
-		case <-opts.InterruptCh:
-			fmt.Fprintln(a.stderr(), "doro: ^C (use .exit or Ctrl+D to quit)")
-			continue
-
-		case item, ok := <-lineCh:
-			if !ok {
-				return ExitOK
-			}
-			if item.err != nil {
-				fmt.Fprintf(a.stderr(), "doro: read stdin: %v\n", item.err)
-				return ExitRuntimeError
-			}
-
-			trimmed := strings.TrimSpace(item.text)
-			if trimmed == "" {
-				continue
-			}
-
-			switch trimmed {
-			case ".exit", ".quit":
-				if opts.HistoryPath != "" {
-					if saveErr := saveHistoryFile(opts.HistoryPath, loop.History()); saveErr != nil {
-						fmt.Fprintf(a.stderr(), "doro: save --history %q: %v\n", opts.HistoryPath, saveErr)
-						return ExitRuntimeError
-					}
-				}
-				return ExitOK
-
-			case ".help":
-				fmt.Fprintln(a.stderr(), "Commands: .reset (clear history and start fresh JS window), .exit / .quit (exit), .help")
-				continue
-
-			case ".reset":
-				loop.SetHistory(nil)
-				if err := runner.Rebuild(); err != nil {
-					fmt.Fprintf(a.stderr(), "doro: reset session: %v\n", err)
-					return ExitRuntimeError
-				}
-				fmt.Fprintln(a.stderr(), "doro: history cleared and JS window reset; started a fresh window")
-				continue
-			}
-
-			res, runErr := runAgentTurnWithInterrupt(ctx, opts.InterruptCh, loop, agent.TurnInput{UserMessage: trimmed}, a.makeAgentEmitter(false), func() { _ = runner.Close() })
-			if opts.HistoryPath != "" {
-				if saveErr := saveHistoryFile(opts.HistoryPath, loop.History()); saveErr != nil {
-					fmt.Fprintf(a.stderr(), "doro: save --history %q: %v\n", opts.HistoryPath, saveErr)
-					return ExitRuntimeError
-				}
-			}
-			if runErr != nil {
-				fmt.Fprintf(a.stderr(), "doro: %v\n", runErr)
-				return ExitRuntimeError
-			}
-
-			// If SIGTERM fired during the turn, exit cleanly.
-			if ctx.Err() != nil {
-				return ExitOK
-			}
-
-			// If JS execution destroyed the window (timeout or Ctrl+C during JS),
-			// rebuild a fresh window immediately so the next turn starts cleanly.
-			// When Ctrl+C canceled only model streaming, runner.Closed() is false
-			// and the existing window + variables stay intact!
-			if res.SessionClosed || runner.Closed() {
-				if err := runner.Rebuild(); err != nil {
-					fmt.Fprintf(a.stderr(), "doro: recreate session: %v\n", err)
-					return ExitRuntimeError
-				}
-				fmt.Fprintln(a.stderr(), "doro: JS window was destroyed and previous variables were lost; started a fresh window")
-			}
+	emitter := a.makeAgentEmitter(opts.JSON)
+	if opts.JSON && emitJSON != nil {
+		emitter = func(ev agent.Event) error {
+			return emitJSON(ev)
 		}
 	}
+	res, runErr := runAgentTurnWithInterrupt(ctx, opts.InterruptCh, loop, agent.TurnInput{UserMessage: prompt}, emitter, func() { _ = winRunner.Close() })
+	if opts.HistoryPath != "" {
+		if saveErr := saveHistoryFile(opts.HistoryPath, loop.History()); saveErr != nil {
+			fmt.Fprintf(a.stderr(), "doro: save --history %q: %v\n", opts.HistoryPath, saveErr)
+			return ExitRuntimeError
+		}
+	}
+	if runErr != nil {
+		fmt.Fprintf(a.stderr(), "doro: %v\n", runErr)
+		return ExitRuntimeError
+	}
+	return exitCodeForStopReason(res.StopReason)
 }
 
 type agentTurnOutcome struct {
@@ -477,50 +199,6 @@ func runAgentTurnWithInterrupt(
 		turnCancel()
 		out := <-doneCh
 		return out.res, out.err
-	}
-}
-
-type inlineConfirmDecider struct {
-	interactive bool
-	lineCh      <-chan replLine
-	stderr      io.Writer
-}
-
-func (d *inlineConfirmDecider) Decide(ctx context.Context, req agent.PermissionRequest) (agent.PermissionReply, error) {
-	if !d.interactive {
-		return agent.PermissionReply{
-			Decision: agent.PermissionDeny,
-			Reason:   "non-interactive stdin cannot prompt for y/n confirmation",
-		}, nil
-	}
-	fmt.Fprintf(d.stderr, "Allow %s? [y/N]: ", req.ToolName)
-	select {
-	case <-ctx.Done():
-		return agent.PermissionReply{
-			Decision: agent.PermissionDeny,
-			Reason:   "canceled while awaiting confirmation",
-		}, ctx.Err()
-	case item, ok := <-d.lineCh:
-		if !ok {
-			return agent.PermissionReply{
-				Decision: agent.PermissionDeny,
-				Reason:   "stdin closed while awaiting confirmation",
-			}, nil
-		}
-		if item.err != nil {
-			return agent.PermissionReply{
-				Decision: agent.PermissionDeny,
-				Reason:   item.err.Error(),
-			}, item.err
-		}
-		ans := strings.ToLower(strings.TrimSpace(item.text))
-		if ans == "y" || ans == "yes" {
-			return agent.PermissionReply{Decision: agent.PermissionAllow}, nil
-		}
-		return agent.PermissionReply{
-			Decision: agent.PermissionDeny,
-			Reason:   "user declined confirmation",
-		}, nil
 	}
 }
 

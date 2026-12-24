@@ -41,16 +41,16 @@ const (
 )
 
 type runScriptOptions struct {
-	ScriptPath      string
-	InputsRaw       string
-	JSON            bool
-	Timeout         time.Duration
-	ModeOptions     mode.Options
-	HasCodingPreset bool
-	LiveConsole     bool
-	Control         *runControl
-	Interrupt       <-chan struct{}
-	DebugRecorder   *debuglog.Recorder
+	ScriptPath       string
+	InputsRaw        string
+	JSON             bool
+	Timeout          time.Duration
+	ModeOptions      mode.Options
+	BootstrapScripts []string
+	LiveConsole      bool
+	Control          *runControl
+	Interrupt        <-chan struct{}
+	DebugRecorder    *debuglog.Recorder
 }
 
 // runControl coordinates process.exit(code) unwinding and synchronized live
@@ -194,9 +194,9 @@ func (a *App) defaultRunScript(ctx context.Context, opts runScriptOptions) int {
 	}
 	defer sess.Close()
 
-	if opts.HasCodingPreset {
-		if bootRes, err := sess.Submit(ctx, mode.Request{Code: preset.CodingGlobalsBootstrapJS}); err != nil {
-			return emitFailure(bootRes, fmt.Errorf("bootstrap coding globals: %w", err))
+	for _, script := range opts.BootstrapScripts {
+		if bootRes, err := sess.Submit(ctx, mode.Request{Code: script}); err != nil {
+			return emitFailure(bootRes, fmt.Errorf("bootstrap preset globals: %w", err))
 		}
 	}
 

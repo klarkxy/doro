@@ -99,8 +99,9 @@ CGO_ENABLED=0 go build -o doro .
 ./doro
 ./doro repl
 
-# 一次性 Headless 任务：输出 NDJSON 事件流、原子落盘最终正文并配置预算与推理强度
-./doro -p "检查当前仓库测试状态" --preset readonly --json -o result.txt \
+# 一次性 Headless 任务：输出 NDJSON 事件流、按 JSON Schema 校验结构化结果并原子落盘
+./doro -p "检查当前仓库测试状态" --preset readonly --json -o result.json \
+  --output-schema ./result.schema.json \
   --effort medium --max-duration 2m --max-tokens-budget 50000 \
   --append-system-prompt "仅输出关键结论"
 

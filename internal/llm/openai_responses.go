@@ -37,7 +37,14 @@ func (c *openAIResponsesClient) resolveCapabilities(model string) (Capabilities,
 	if m == "" {
 		m = strings.TrimSpace(c.cfg.Model)
 	}
-	base := MergeCapabilities(DefaultCapabilities(ProtocolOpenAIResponses, m), c.cfg.Capabilities)
+	var baseCaps Capabilities
+	if short := openAIBaseModelName(m); short != "" && short != strings.ToLower(m) {
+		baseCaps = DefaultCapabilities(ProtocolOpenAIResponses, short)
+	}
+	if baseCaps.IsEmpty() {
+		baseCaps = DefaultCapabilities(ProtocolOpenAIResponses, m)
+	}
+	base := MergeCapabilities(baseCaps, c.cfg.Capabilities)
 	if c.capsResolver != nil {
 		ov := c.capsResolver(m)
 		if err := ov.Validate(); err != nil {
@@ -383,9 +390,14 @@ func (c *openAIResponsesClient) buildPayload(req Request) (openAIResponsesReques
 		include = []string{"reasoning.encrypted_content"}
 	}
 
-	textCfg, err := c.buildResponsesTextConfig(req)
+	textCfg, err := c.buildResponsesTextConfig(req, caps)
 	if err != nil {
 		return openAIResponsesRequest{}, err
+	}
+	if req.OutputSchema != nil && textCfg == nil {
+		if instr := OutputSchemaPromptInstruction(req.OutputSchema); instr != "" {
+			instructionParts = append(instructionParts, instr)
+		}
 	}
 
 	var metadata map[string]string
@@ -416,10 +428,32 @@ func (c *openAIResponsesClient) buildPayload(req Request) (openAIResponsesReques
 	}, nil
 }
 
-// buildResponsesTextConfig is the extension point for structured output text.format
-// encoding (to be wired in HRN-12 / #126).
-func (c *openAIResponsesClient) buildResponsesTextConfig(_ Request) (*openAIResponsesText, error) {
-	return nil, nil
+// buildResponsesTextConfig encodes Responses API text.format when the request
+// carries an OutputSchema and the resolved model supports native structured outputs.
+func (c *openAIResponsesClient) buildResponsesTextConfig(req Request, caps Capabilities) (*openAIResponsesText, error) {
+	if req.OutputSchema == nil {
+		return nil, nil
+	}
+	if err := req.OutputSchema.ValidateCompiled(); err != nil {
+		return nil, &APIError{
+			Kind:     ErrKindBadRequest,
+			Protocol: ProtocolOpenAIResponses,
+			Err:      err,
+		}
+	}
+	if !caps.StructuredOutput.IsSupported() || !req.OutputSchema.IsNativeObjectSchema() {
+		return nil, nil
+	}
+	strict := req.OutputSchema.IsStrictNativeCompatible()
+	return &openAIResponsesText{
+		Format: &openAIResponsesTextFormat{
+			Type:        "json_schema",
+			Name:        req.OutputSchema.WireName(),
+			Description: req.OutputSchema.Description,
+			Schema:      req.OutputSchema.SchemaBytes(),
+			Strict:      &strict,
+		},
+	}, nil
 }
 
 type openAIResponsesUsage struct {

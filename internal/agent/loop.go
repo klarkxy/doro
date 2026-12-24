@@ -66,6 +66,9 @@ type Config struct {
 	MaxTokens int
 	// Effort optionally sets the unified reasoning effort level on llm.Request.
 	Effort llm.ReasoningEffort
+	// OutputSchema optionally constrains and validates the model's final answer
+	// against a compiled local JSON Schema, with at most one tool-disabled repair turn.
+	OutputSchema *llm.OutputSchema
 	// Capabilities optionally overrides model capabilities (such as ContextWindow
 	// and MaxOutputTokens) on top of Client.(llm.CapabilitiesProvider).
 	Capabilities llm.Capabilities
@@ -184,6 +187,9 @@ func NewLoop(cfg Config) (*Loop, error) {
 	if err := cfg.Compat.Validate(); err != nil {
 		return nil, fmt.Errorf("agent: %w", err)
 	}
+	if err := cfg.OutputSchema.ValidateCompiled(); err != nil {
+		return nil, fmt.Errorf("agent: %w", err)
+	}
 	if tp, ok := cfg.Compactor.(*ThinkingPruner); ok {
 		if tp == nil {
 			// Normalize typed-nil *ThinkingPruner to untyped nil so RunTurn never panics.
@@ -196,6 +202,7 @@ func NewLoop(cfg Config) (*Loop, error) {
 	copied := cfg
 	copied.Capabilities = cfg.Capabilities.Normalize()
 	copied.Compat = cfg.Compat.Clone()
+	copied.OutputSchema = cfg.OutputSchema.Clone()
 	copied.InitialBaseline = nil
 	copied.ToolName = strings.TrimSpace(cfg.ToolName)
 	if copied.ToolName == "" {
@@ -315,14 +322,17 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 	}
 
 	var (
-		seq         int64
-		steps       int
-		toolCalls   int
-		actualModel string
-		lastText    string
-		usageAcc    = usageAccumulator{protocol: clientProto}
-		permCounter int
-		guard       = newLoopGuard()
+		seq             int64
+		steps           int
+		toolCalls       int
+		actualModel     string
+		lastText        string
+		usageAcc        = usageAccumulator{protocol: clientProto}
+		permCounter     int
+		guard           = newLoopGuard()
+		repairAttempted bool
+		pendingRepair   bool
+		repairPrompt    string
 	)
 
 	send := func(ev Event) error {
@@ -484,8 +494,14 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 		}
 
 		upcomingStep := steps + 1
+		inRepairStep := pendingRepair
+		pendingRepair = false
 		reqTools := []llm.ToolDef{toolDef}
 		toolsDisabled := false
+		if inRepairStep {
+			reqTools = nil
+			toolsDisabled = true
+		}
 		var limitTriggers []LimitReminderEvent
 
 		if stepReminderEv, ok := buildLimitReminder(upcomingStep, maxSteps); ok {
@@ -533,10 +549,14 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 				if !llm.IsConcreteProtocol(estProto) {
 					estProto = tp.cfg.Protocol
 				}
+				estSystem := systemPrompt
+				if inRepairStep && repairPrompt != "" {
+					estSystem = estSystem + "\n\n" + repairPrompt
+				}
 				est := estimateContextOccupancy(
 					&baseline,
 					working,
-					systemPrompt,
+					estSystem,
 					reqTools,
 					estProto,
 					effectiveCtxWindow,
@@ -627,7 +647,11 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 				reqTools = nil
 				toolsDisabled = true
 			}
-			baseReqMessages = append(baseReqMessages, llm.TextMessage(llm.RoleUser, mergedReminder.Message))
+			msgText := mergedReminder.Message
+			if inRepairStep && repairPrompt != "" {
+				msgText = msgText + "\n\n" + repairPrompt
+			}
+			baseReqMessages = append(baseReqMessages, llm.TextMessage(llm.RoleUser, msgText))
 			if err := send(Event{
 				Type:          EventLimitReminder,
 				Step:          stepNum,
@@ -635,6 +659,8 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 			}); err != nil {
 				return TurnResult{}, err
 			}
+		} else if inRepairStep && repairPrompt != "" {
+			baseReqMessages = append(baseReqMessages, llm.TextMessage(llm.RoleUser, repairPrompt))
 		}
 
 		sentBaseMsgCount := len(working)
@@ -699,6 +725,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 				Tools:         reqTools,
 				MaxTokens:     attemptMaxTokens,
 				Effort:        l.cfg.Effort,
+				OutputSchema:  l.cfg.OutputSchema,
 				Temperature:   l.cfg.Temperature,
 				StopSequences: l.cfg.StopSequences,
 			}
@@ -852,18 +879,111 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 		}
 		assistantMsg := resp.Message()
 		lastText = assistantMsg.TextContent()
-		working = append(working, assistantMsg)
-
-		respToolCalls := assistantMsg.ToolCalls()
-		// No tool calls -> natural completion.
-		if len(respToolCalls) == 0 {
-			return finish(StopCompleted, lastText, runnerClosed(), "", "", nil)
+		if inRepairStep && len(working) > 0 && working[len(working)-1].Role == llm.RoleAssistant && !working[len(working)-1].HasToolCalls() {
+			// Replace the failed draft assistant message so persisted history keeps
+			// valid alternating roles without storing the ephemeral repair prompt.
+			working[len(working)-1] = assistantMsg
+			baseline.reset()
+		} else {
+			working = append(working, assistantMsg)
 		}
 
-		// Final wrap-up step disallows further tool execution even if a model
+		validateFinalOutput := func(candidateText, notice string) (done bool, res TurnResult, err error) {
+			if l.cfg.OutputSchema == nil {
+				r, fErr := finish(StopCompleted, candidateText, runnerClosed(), notice, "", nil)
+				return true, r, fErr
+			}
+			valErr := l.cfg.OutputSchema.ValidateJSON(candidateText)
+			if valErr == nil {
+				r, fErr := finish(StopCompleted, candidateText, runnerClosed(), notice, "", nil)
+				return true, r, fErr
+			}
+			attemptNum := 1
+			if repairAttempted {
+				attemptNum = 2
+			}
+			candidateRepairPrompt := buildOutputRepairPrompt(l.cfg.OutputSchema, valErr)
+			canRepair, skipReason := checkOutputRepairEligibility(
+				ctx,
+				turnCtx,
+				repairAttempted,
+				steps,
+				maxSteps,
+				budget,
+				usageAcc.BudgetedTokens(),
+				turnDeadline,
+				l.nowTime(),
+			)
+			// Pre-check context window headroom before committing will_repair=true so
+			// insufficient context window skips repair cleanly with outcome="output_invalid"
+			// rather than emitting will_repair=true followed by context_limit.
+			if canRepair {
+				if tp, ok := l.cfg.Compactor.(*ThinkingPruner); ok && tp != nil {
+					estProto := clientProto
+					if !llm.IsConcreteProtocol(estProto) {
+						estProto = tp.cfg.Protocol
+					}
+					nextEst := estimateContextOccupancy(
+						&baseline,
+						working,
+						systemPrompt+"\n\n"+candidateRepairPrompt,
+						nil,
+						estProto,
+						effectiveCtxWindow,
+						tp.cfg.ReservedOutputTokens,
+						l.cfg.MaxTokens,
+						caps.MaxOutputTokens,
+					)
+					baseMsgCount := 0
+					if baseline.valid {
+						baseMsgCount = baseline.msgCount
+					}
+					dryPrune := tp.evaluateAndPrune(cloneMessages(working), nextEst, resolvePrunePolicy(tp), baseMsgCount)
+					if dryPrune.ExceedsWindow {
+						canRepair = false
+						skipReason = "context_budget_exhausted"
+					}
+				}
+			}
+			if sendErr := send(Event{
+				Type: EventOutputValidationFailed,
+				Step: stepNum,
+				OutputValidationFailed: &OutputValidationFailedEvent{
+					Attempt:    attemptNum,
+					Error:      valErr.Error(),
+					WillRepair: canRepair,
+					SkipReason: skipReason,
+				},
+			}); sendErr != nil {
+				return true, TurnResult{}, sendErr
+			}
+			if canRepair {
+				repairAttempted = true
+				pendingRepair = true
+				repairPrompt = candidateRepairPrompt
+				return false, TurnResult{}, nil
+			}
+			cause := fmt.Errorf("%w: %v", ErrOutputValidationFailed, valErr)
+			r, fErr := finish(StopCompleted, candidateText, runnerClosed(), notice, valErr.Error(), cause)
+			return true, r, fErr
+		}
+
+		respToolCalls := assistantMsg.ToolCalls()
+		// No tool calls -> natural completion (or single tool-disabled schema repair).
+		if len(respToolCalls) == 0 {
+			if done, res, err := validateFinalOutput(lastText, ""); done {
+				return res, err
+			}
+			continue
+		}
+
+		// Final wrap-up or repair step disallows further tool execution even if a model
 		// emits tool calls despite tools being omitted from the request.
 		if toolsDisabled {
 			stopReason, stopDetail := finalStepStopOutcome(mergedReminder, maxSteps, budget, timeLimitFromCtx)
+			if inRepairStep {
+				stopDetail = "output schema repair step disallowed tool execution"
+			}
 			for _, tc := range respToolCalls {
 				payload := marshalToolFeedback(ToolCallResultEvent{
 					CallID:   tc.ID,
@@ -877,9 +997,15 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 				}, nil, "")
 				working = append(working, llm.ToolResultMessage(tc.ID, tc.Name, payload, true))
 			}
-			const wrapUpNotice = "final wrap-up step disallowed further tool execution"
-			if strings.TrimSpace(lastText) != "" {
-				return finish(StopCompleted, lastText, runnerClosed(), wrapUpNotice, "", nil)
+			wrapUpNotice := "final wrap-up step disallowed further tool execution"
+			if inRepairStep {
+				wrapUpNotice = "output schema repair step disallowed tool execution"
+			}
+			if inRepairStep || strings.TrimSpace(lastText) != "" {
+				if done, res, err := validateFinalOutput(lastText, wrapUpNotice); done {
+					return res, err
+				}
+				continue
 			}
 			return finish(stopReason, lastText, runnerClosed(), wrapUpNotice, stopDetail, nil)
 		}

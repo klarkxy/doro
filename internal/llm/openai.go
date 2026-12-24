@@ -157,16 +157,29 @@ func isOpenAILegacyOSeriesModel(base string) bool {
 }
 
 type openAIRequest struct {
-	Model               string               `json:"model"`
-	Messages            []openAIMessage      `json:"messages"`
-	Tools               []openAITool         `json:"tools,omitempty"`
-	Stream              bool                 `json:"stream"`
-	StreamOptions       *openAIStreamOptions `json:"stream_options,omitempty"`
-	MaxTokens           int                  `json:"max_tokens,omitempty"`
-	MaxCompletionTokens int                  `json:"max_completion_tokens,omitempty"`
-	ReasoningEffort     string               `json:"reasoning_effort,omitempty"`
-	Temperature         *float64             `json:"temperature,omitempty"`
-	Stop                []string             `json:"stop,omitempty"`
+	Model               string                `json:"model"`
+	Messages            []openAIMessage       `json:"messages"`
+	Tools               []openAITool          `json:"tools,omitempty"`
+	Stream              bool                  `json:"stream"`
+	StreamOptions       *openAIStreamOptions  `json:"stream_options,omitempty"`
+	MaxTokens           int                   `json:"max_tokens,omitempty"`
+	MaxCompletionTokens int                   `json:"max_completion_tokens,omitempty"`
+	ReasoningEffort     string                `json:"reasoning_effort,omitempty"`
+	ResponseFormat      *openAIResponseFormat `json:"response_format,omitempty"`
+	Temperature         *float64              `json:"temperature,omitempty"`
+	Stop                []string              `json:"stop,omitempty"`
+}
+
+type openAIResponseFormat struct {
+	Type       string                      `json:"type"`
+	JSONSchema *openAIResponseFormatSchema `json:"json_schema,omitempty"`
+}
+
+type openAIResponseFormatSchema struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Schema      json.RawMessage `json:"schema"`
+	Strict      *bool           `json:"strict,omitempty"`
 }
 
 type openAIStreamOptions struct {
@@ -430,6 +443,40 @@ func (c *openAIClient) buildPayload(req Request) (openAIRequest, CompatConfig, e
 	if compat.ReasoningEffortField != "none" {
 		out.ReasoningEffort = mapOpenAIWireEffort(model, eff, caps)
 	}
+	if req.OutputSchema != nil {
+		if err := req.OutputSchema.ValidateCompiled(); err != nil {
+			return openAIRequest{}, CompatConfig{}, &APIError{
+				Kind:     ErrKindBadRequest,
+				Protocol: ProtocolOpenAI,
+				Err:      err,
+			}
+		}
+		if caps.StructuredOutput.IsSupported() && req.OutputSchema.IsNativeObjectSchema() {
+			strict := req.OutputSchema.IsStrictNativeCompatible()
+			out.ResponseFormat = &openAIResponseFormat{
+				Type: "json_schema",
+				JSONSchema: &openAIResponseFormatSchema{
+					Name:        req.OutputSchema.WireName(),
+					Description: req.OutputSchema.Description,
+					Schema:      req.OutputSchema.SchemaBytes(),
+					Strict:      &strict,
+				},
+			}
+		} else if instr := OutputSchemaPromptInstruction(req.OutputSchema); instr != "" {
+			if len(out.Messages) > 0 && (out.Messages[0].Role == "system" || out.Messages[0].Role == "developer") {
+				if existing, ok := out.Messages[0].Content.(string); ok && strings.TrimSpace(existing) != "" {
+					out.Messages[0].Content = existing + "\n\n" + instr
+				} else {
+					out.Messages[0].Content = instr
+				}
+			} else {
+				out.Messages = append([]openAIMessage{{
+					Role:    sysRole,
+					Content: instr,
+				}}, out.Messages...)
+			}
+		}
+	}
 	return out, compat, nil
 }
 
@@ -459,7 +506,8 @@ func isSyntheticLoopReminder(m Message) bool {
 	text := strings.TrimSpace(m.Blocks[0].Text)
 	return strings.HasPrefix(text, "[System budget notice]") ||
 		strings.HasPrefix(text, "[System context limit notice]") ||
-		strings.HasPrefix(text, "[System context notice]")
+		strings.HasPrefix(text, "[System context notice]") ||
+		strings.HasPrefix(text, "[System output schema notice]")
 }
 
 // openAIThinkingContent extracts ordered reasoning text from BlockThinking blocks

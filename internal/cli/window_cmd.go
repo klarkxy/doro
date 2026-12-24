@@ -163,12 +163,12 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	}
 
 	var onSessionReady func(context.Context, *mode.Session) error
-	if hasCoding {
+	if bootstrapJS := a.presetRegistry().BootstrapScript(opts.Effective.Presets); bootstrapJS != "" {
 		onSessionReady = func(readyCtx context.Context, sess *mode.Session) error {
 			if sess == nil || sess.Closed() {
 				return nil
 			}
-			_, err := sess.Submit(readyCtx, mode.Request{Code: preset.CodingGlobalsBootstrapJS})
+			_, err := sess.Submit(readyCtx, mode.Request{Code: bootstrapJS})
 			return err
 		}
 	}
@@ -225,7 +225,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 			})
 		}
 
-		systemPrompt := buildAgentSystemPrompt(opts.Effective, opts.SystemExtra)
+		systemPrompt := a.buildAgentSystemPrompt(opts.Effective, opts.SystemExtra)
 		doroCfg = &window.DoroConfig{
 			Name:               "doro",
 			Client:             client,
@@ -440,6 +440,7 @@ func buildPrintModeWindowRunner(
 	_ context.Context,
 	modeOpts mode.Options,
 	eff EffectiveConfig,
+	bootstrapJS string,
 	jsonMode bool,
 	emitJSON func(any) error,
 	debugRec *debuglog.Recorder,
@@ -452,12 +453,12 @@ func buildPrintModeWindowRunner(
 	}
 
 	var onSessionReady func(context.Context, *mode.Session) error
-	if hasCodingPreset(eff.Presets) {
+	if bootstrapJS != "" {
 		onSessionReady = func(readyCtx context.Context, sess *mode.Session) error {
 			if sess == nil || sess.Closed() {
 				return nil
 			}
-			_, err := sess.Submit(readyCtx, mode.Request{Code: preset.CodingGlobalsBootstrapJS})
+			_, err := sess.Submit(readyCtx, mode.Request{Code: bootstrapJS})
 			return err
 		}
 	}

@@ -326,7 +326,7 @@ func TestZeroModulesByDefaultAndPresetConsistencyAcrossAllModes(t *testing.T) {
 	if code := app.Run([]string{"run", "--preset", "nonexistent", scriptPath}); code != 2 {
 		t.Fatalf("unknown preset exit = %d, want 2", code)
 	}
-	if !strings.Contains(stderr.String(), "demo, shell") {
+	if !strings.Contains(stderr.String(), "coding, demo, readonly, shell") {
 		t.Fatalf("unknown preset error should list known presets, got: %q", stderr.String())
 	}
 

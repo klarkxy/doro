@@ -15,6 +15,7 @@ import (
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/llm"
+	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -81,7 +82,7 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 		return ExitSyntaxError
 	}
 
-	systemPrompt := buildAgentSystemPrompt(opts.Effective, opts.SystemExtra)
+	systemPrompt := a.buildAgentSystemPrompt(opts.Effective, opts.SystemExtra)
 
 	// One-shot prompt mode (-p). Interactive `doro` runs via runInteractiveWindow.
 	prompt := opts.Prompt
@@ -103,7 +104,8 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 		emitJSON = jsonEncoderLine(a.stdout())
 	}
 
-	win, winRunner, err := buildPrintModeWindowRunner(ctx, opts.ModeOptions, opts.Effective, opts.JSON, emitJSON, opts.DebugRecorder)
+	bootstrapJS := a.presetRegistry().BootstrapScript(opts.Effective.Presets)
+	win, winRunner, err := buildPrintModeWindowRunner(ctx, opts.ModeOptions, opts.Effective, bootstrapJS, opts.JSON, emitJSON, opts.DebugRecorder)
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "doro: create window: %v\n", err)
 		return ExitRuntimeError
@@ -422,69 +424,129 @@ func exitCodeForStopReason(reason agent.StopReason) int {
 	}
 }
 
+func (a *App) buildAgentSystemPrompt(eff EffectiveConfig, extra string) string {
+	return buildAgentSystemPromptWithRegistry(a.presetRegistry(), eff, extra)
+}
+
 func buildAgentSystemPrompt(eff EffectiveConfig, extra string) string {
+	return buildAgentSystemPromptWithRegistry(preset.DefaultRegistry(), eff, extra)
+}
+
+func buildAgentSystemPromptWithRegistry(reg *preset.Registry, eff EffectiveConfig, extra string) string {
+	if reg == nil {
+		reg = preset.DefaultRegistry()
+	}
+
 	var sections []string
 
-	hasCoding := slices.Contains(eff.RegisteredModules, "fs") || slices.Contains(eff.RegisteredModules, "exec")
-	hasMCP := slices.Contains(eff.RegisteredModules, "mcp")
-	hasCustomModules := false
-	for _, m := range eff.RegisteredModules {
-		if m != "fs" && m != "exec" && m != "coding" && m != "mcp" && !strings.HasPrefix(m, "mcp/") {
-			hasCustomModules = true
-			break
+	// Core persistent JS window guidance (always present, including zero-module mode).
+	sections = append(sections, strings.Join([]string{
+		"You have one tool: `run_code({ code, inputs? })`, executing JavaScript (with top-level `await`) in a persistent window.",
+		"- Window state: top-level bindings persist across turns; `_` is the previous return value and `_<n>` references turn `n`'s untruncated value; `inputs` carries structured JSON arguments.",
+		"- Process, filter, and aggregate large data inside the window before returning concise results; inspect globals/modules with `help()`, `dir(x)`, and `require.available()`.",
+		"- Errors or interrupts may leave partial state from statements that ran before the failure—check existing bindings before retrying mutating steps.",
+	}, "\n"))
+
+	// Resolve active presets that provide co-located prompt sections.
+	var activeProviders []preset.PromptProvider
+	seenPreset := make(map[string]bool)
+	ownedModules := make(map[string]bool)
+
+	addPreset := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" || seenPreset[name] {
+			return
+		}
+		p, ok := reg.Get(name)
+		if !ok {
+			return
+		}
+		seenPreset[name] = true
+		if pp, ok := p.(preset.PromptProvider); ok {
+			activeProviders = append(activeProviders, pp)
+			for _, m := range pp.OwnedModules() {
+				ownedModules[m] = true
+			}
 		}
 	}
 
-	if hasCoding || hasMCP || hasCustomModules || eff.ModulesDir != "" {
+	for _, name := range eff.Presets {
+		addPreset(name)
+	}
+	// Fallback when callers populate RegisteredModules without Presets (e.g. unit tests).
+	if len(eff.Presets) == 0 && len(eff.RegisteredModules) > 0 {
+		hasFS := slices.Contains(eff.RegisteredModules, "fs")
+		hasExec := slices.Contains(eff.RegisteredModules, "exec")
+		hasRO := slices.Contains(eff.RegisteredModules, preset.ReadOnlyPresetName)
+		if hasFS && hasExec {
+			addPreset(preset.CodingPresetName)
+		} else if hasFS && hasRO {
+			addPreset(preset.ReadOnlyPresetName)
+		}
+	}
+
+	hasMCP := slices.Contains(eff.RegisteredModules, "mcp") || len(eff.MCPServers) > 0
+	var customModules []string
+	for _, m := range eff.RegisteredModules {
+		if ownedModules[m] || m == "mcp" || strings.HasPrefix(m, "mcp/") {
+			continue
+		}
+		customModules = append(customModules, m)
+	}
+	slices.Sort(customModules)
+	customModules = slices.Compact(customModules)
+	hasModulesDir := strings.TrimSpace(eff.ModulesDir) != ""
+
+	hasOtherCaps := len(activeProviders) > 1 || hasMCP || len(customModules) > 0 || hasModulesDir
+	pctx := preset.PromptContext{
+		WorkDir:             eff.WorkDir,
+		WorkDirs:            eff.WorkDirs,
+		ConfineWorkDir:      eff.ConfineWorkDir,
+		GlobalsBootstrapped: eff.Mode != modeACP,
+		HasOtherCaps:        hasOtherCaps,
+	}
+
+	var capParts []string
+	for _, pp := range activeProviders {
+		if sec := strings.TrimSpace(pp.PromptSection(pctx)); sec != "" {
+			capParts = append(capParts, sec)
+		}
+	}
+
+	if hasMCP {
 		var sb strings.Builder
-		sb.WriteString("You can call the run_code tool to execute JavaScript (with top-level await) in a persistent window.\n")
-		sb.WriteString("Mounted modules available via require(...):\n")
-		if hasCoding {
-			wd := eff.WorkDir
-			if wd == "" {
-				wd = "."
-			}
-			var fsDesc string
-			if eff.ConfineWorkDir {
-				if len(eff.WorkDirs) > 1 {
-					fsDesc = fmt.Sprintf("confined to workspaces %q", eff.WorkDirs)
-				} else {
-					fsDesc = fmt.Sprintf("confined to workspace %q", wd)
-				}
-			} else if len(eff.WorkDirs) > 1 {
-				fsDesc = fmt.Sprintf("primary workspace %q, workspaces %q; cross-directory access allowed subject to sensitive-path guardrails", wd, eff.WorkDirs)
-			} else {
-				fsDesc = fmt.Sprintf("primary workspace %q; cross-directory access allowed subject to sensitive-path guardrails", wd)
-			}
-			sb.WriteString(fmt.Sprintf("- require(\"fs\") (%s; all methods return Promises, use await):\n", fsDesc))
-			sb.WriteString("  - await fs.read(path, opts?) -> { path, content, bytes, truncated }\n")
-			sb.WriteString("  - await fs.write(path, content) -> { path, bytes }\n")
-			sb.WriteString("  - await fs.edit(path, target, replacement, opts?) -> { path, replacements }\n")
-			sb.WriteString("  - await fs.list(dir?, opts?) -> [{ name, path, isDir, size }]\n")
-			sb.WriteString("  - await fs.grep(pattern, opts?) -> [{ path, line, text }]\n")
-			sb.WriteString("  - await fs.stat(path) -> { exists, isDir, size }\n")
-			sb.WriteString("  - await fs.remove(path) -> { path, removed }\n")
-			sb.WriteString("- require(\"exec\"):\n")
-			sb.WriteString("  - await exec.run(cmd, args?, opts?) -> { exitCode, stdout, stderr, stdoutTruncated, stderrTruncated, timedOut, durationMs }\n")
-			sb.WriteString("- require(\"coding\") -> { fs, exec, workdir }\n")
-		}
-		if hasMCP {
-			sb.WriteString("- require(\"mcp\") -> { servers(), async tools(serverName), async call(serverName, toolName, args?) }\n")
+		sb.WriteString("MCP modules:\n")
+		sb.WriteString("- require(\"mcp\") -> { servers(), async tools(serverName), async call(serverName, toolName, args?) }")
+		if len(eff.MCPServers) > 0 {
 			for _, srv := range eff.MCPServers {
-				sb.WriteString(fmt.Sprintf("- require(\"mcp/%s\") -> { name, async tools(), async call(toolName, args?) }\n", srv.Name))
+				sb.WriteString(fmt.Sprintf("\n- require(\"mcp/%s\") -> { name, async tools(), async call(toolName, args?) }", srv.Name))
 			}
-		}
-		if hasCustomModules {
+		} else {
 			for _, m := range eff.RegisteredModules {
-				if m != "fs" && m != "exec" && m != "coding" && m != "mcp" && !strings.HasPrefix(m, "mcp/") {
-					sb.WriteString(fmt.Sprintf("- require(%q)\n", m))
+				if strings.HasPrefix(m, "mcp/") {
+					sb.WriteString(fmt.Sprintf("\n- require(%q) -> { name, async tools(), async call(toolName, args?) }", m))
 				}
 			}
 		}
-		if eff.ModulesDir != "" {
-			sb.WriteString("- Virtual CommonJS modules from --modules-dir are also available via require(...).\n")
+		capParts = append(capParts, sb.String())
+	}
+
+	if len(customModules) > 0 || hasModulesDir {
+		var sb strings.Builder
+		sb.WriteString("Additional mounted modules:")
+		for _, m := range customModules {
+			sb.WriteString(fmt.Sprintf("\n- require(%q)", m))
 		}
-		sections = append(sections, strings.TrimSpace(sb.String()))
+		if hasModulesDir {
+			sb.WriteString("\n- Virtual CommonJS modules from --modules-dir are also available via require(...).")
+		}
+		capParts = append(capParts, sb.String())
+	}
+
+	if len(capParts) == 0 {
+		sections = append(sections, "Mounted capabilities: none (pure in-window JavaScript only; no host filesystem, command, or MCP modules are mounted).")
+	} else {
+		sections = append(sections, strings.Join(capParts, "\n"))
 	}
 
 	if trimmed := strings.TrimSpace(extra); trimmed != "" {

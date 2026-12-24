@@ -10,14 +10,17 @@ import (
 	"github.com/klarkxy/doro/mode"
 )
 
-func TestDefaultRegistryRegistersCodingButDefaultsToZeroActiveModules(t *testing.T) {
+func TestDefaultRegistryRegistersCodingAndReadOnlyButDefaultsToZeroActiveModules(t *testing.T) {
 	reg := DefaultRegistry()
-	if names := reg.Names(); !reflect.DeepEqual(names, []string{CodingPresetName}) {
-		t.Fatalf("DefaultRegistry().Names() = %v, want [%s]", names, CodingPresetName)
+	wantNames := []string{CodingPresetName, ReadOnlyPresetName}
+	if names := reg.Names(); !reflect.DeepEqual(names, wantNames) {
+		t.Fatalf("DefaultRegistry().Names() = %v, want %v", names, wantNames)
 	}
 	list := reg.List()
-	if len(list) != 1 || list[0].Name != CodingPresetName || !list[0].RequiresTrustMode {
-		t.Fatalf("DefaultRegistry().List() = %+v, want coding with RequiresTrustMode=true", list)
+	if len(list) != 2 ||
+		list[0].Name != CodingPresetName || !list[0].RequiresTrustMode ||
+		list[1].Name != ReadOnlyPresetName || list[1].RequiresTrustMode {
+		t.Fatalf("DefaultRegistry().List() = %+v, want [coding(trust=true), readonly(trust=false)]", list)
 	}
 
 	// Omitting presets MUST still build zero modules across all modes.

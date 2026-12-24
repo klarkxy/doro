@@ -602,9 +602,17 @@ func TestModelConfig_AlignedPathsOverridesAndRedaction(t *testing.T) {
 		t.Fatalf("llm.Config JSON leaked secret")
 	}
 
-	// Verify zero-module system prompt stays empty when no modules/presets/extra are set.
-	if sp := buildAgentSystemPrompt(EffectiveConfig{}, ""); sp != "" {
-		t.Fatalf("zero-module system prompt should be empty, got %q", sp)
+	// Verify zero-module system prompt emits concise window guidance without claiming any host modules.
+	spZero := buildAgentSystemPrompt(EffectiveConfig{}, "")
+	for _, want := range []string{"run_code", "help()", "dir(x)", "require.available()", "Mounted capabilities: none"} {
+		if !strings.Contains(spZero, want) {
+			t.Fatalf("zero-module system prompt missing %q:\n%s", want, spZero)
+		}
+	}
+	for _, forbidden := range []string{`require("fs")`, `require("exec")`, `require("mcp")`} {
+		if strings.Contains(spZero, forbidden) {
+			t.Fatalf("zero-module system prompt unexpectedly mentioned %q:\n%s", forbidden, spZero)
+		}
 	}
 	// Verify custom registered module appears in system prompt.
 	eff := EffectiveConfig{

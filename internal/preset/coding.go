@@ -84,6 +84,39 @@ func (CodingPreset) Description() string {
 // and file writes before v0.3 approval (#17) or process isolation (#5/#7).
 func (CodingPreset) RequiresTrustMode() bool { return true }
 
+// OwnedModules returns the native module names registered by CodingPreset.
+func (CodingPreset) OwnedModules() []string {
+	return []string{"fs", "exec", CodingPresetName}
+}
+
+// GlobalsBootstrapJS returns the JS snippet installing coding convenience globals.
+func (CodingPreset) GlobalsBootstrapJS() string {
+	return CodingGlobalsBootstrapJS
+}
+
+// PromptSection returns the concise model-facing capability description co-located
+// with CodingPreset's registration logic.
+func (CodingPreset) PromptSection(ctx PromptContext) string {
+	wsScope := formatWorkspaceScope(ctx)
+	accessHint := `via require("fs"), require("exec"), require("$"), require("coding"), require("process")`
+	if ctx.GlobalsBootstrapped {
+		accessHint = `globals fs, exec, $, cd, pwd, glob, process, coding and require(...)`
+	}
+
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("Preset %q (%s; %s):\n", CodingPresetName, accessHint, wsScope))
+	sb.WriteString("- require(\"fs\") (all methods return Promises, use await):\n")
+	writeReadOnlyFSGuidance(&sb)
+	sb.WriteString("  - await fs.write(path, content) -> { path, bytes }\n")
+	sb.WriteString("  - await fs.edit(path, target, replacement, { replaceAll? }?) -> { path, replacements }\n")
+	sb.WriteString("  - await fs.remove(path) -> { path, removed }\n")
+	sb.WriteString("- require(\"exec\") & require(\"$\"):\n")
+	sb.WriteString("  - await exec.run(cmd, args?, { cwd?, timeoutMs?, maxOutputBytes?, stdin?, quiet? }?) -> { exitCode, stdout, stderr, stdoutTruncated, stderrTruncated, timedOut, durationMs }\n")
+	sb.WriteString("  - $`cmd arg` (no shell; .text(), .json(), .lines(), .bytes(), .nothrow())\n")
+	sb.WriteString("- require(\"coding\") -> { fs, exec, cd, pwd, glob, workdir }; use cd(dir)/pwd() for per-window cwd (synced across fs.*, glob, $) and Promise.all([...]) for parallel I/O/commands.")
+	return sb.String()
+}
+
 // Apply validates trust mode and workspace configuration, then registers "fs",
 // "exec", and "coding" modules.
 func (CodingPreset) Apply(_ context.Context, opts ApplyOptions, reg *mode.StaticRegistry) error {
@@ -92,6 +125,9 @@ func (CodingPreset) Apply(_ context.Context, opts ApplyOptions, reg *mode.Static
 			"%w: preset %q exposes filesystem writes and local command execution in-process without isolation (#5/#7) or approval (#17); model-generated code and read files may carry prompt injection — pass --trust-mode to explicitly opt in",
 			ErrPresetRequiresTrustMode, CodingPresetName,
 		)
+	}
+	if slices.Contains(reg.ListNative(), "fs") {
+		return fmt.Errorf("%w: preset %q cannot be combined with another preset that already registers \"fs\" (e.g. readonly)", ErrPresetConflict, CodingPresetName)
 	}
 
 	ws, err := newWorkspace(opts)
@@ -102,21 +138,33 @@ func (CodingPreset) Apply(_ context.Context, opts ApplyOptions, reg *mode.Static
 	fsExports := ws.fsModule()
 	execExports := ws.execModule()
 
-	if err := reg.RegisterNative("fs", fsExports); err != nil {
+	if err := reg.RegisterNativeWithDescription(
+		"fs",
+		"filesystem read/write/edit/list/grep/glob/stat/remove with sensitive-path guardrails",
+		fsExports,
+	); err != nil {
 		return fmt.Errorf("register fs module: %w", err)
 	}
-	if err := reg.RegisterNative("exec", execExports); err != nil {
+	if err := reg.RegisterNativeWithDescription(
+		"exec",
+		"direct subprocess execution (exec.run) with secret scrubbing and output bounds",
+		execExports,
+	); err != nil {
 		return fmt.Errorf("register exec module: %w", err)
 	}
-	if err := reg.RegisterNative("coding", map[string]any{
-		"fs":       fsExports,
-		"exec":     execExports,
-		"cd":       mode.NewSyncFunc("cd", ws.codingCD),
-		"pwd":      mode.NewSyncFunc("pwd", ws.codingPWD),
-		"glob":     mode.NewFunc("glob", ws.fsGlob),
-		"_process": ws.processHostExports(),
-		"workdir":  ".",
-	}); err != nil {
+	if err := reg.RegisterNativeWithDescription(
+		"coding",
+		"coding workspace facade ({ fs, exec, cd, pwd, glob, workdir })",
+		map[string]any{
+			"fs":       fsExports,
+			"exec":     execExports,
+			"cd":       mode.NewSyncFunc("cd", ws.codingCD),
+			"pwd":      mode.NewSyncFunc("pwd", ws.codingPWD),
+			"glob":     mode.NewFunc("glob", ws.fsGlob),
+			"_process": ws.processHostExports(),
+			"workdir":  ".",
+		},
+	); err != nil {
 		return fmt.Errorf("register coding module: %w", err)
 	}
 	if err := registerDollarModuleSource(reg); err != nil {

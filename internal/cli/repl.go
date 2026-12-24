@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/debuglog"
-	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/internal/tui"
 	"github.com/klarkxy/doro/mode"
 )
@@ -52,7 +51,7 @@ func drainInterrupts(ch <-chan struct{}) {
 	}
 }
 
-func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, jsonOut bool, timeout time.Duration, modeOpts mode.Options, hasCoding bool, debugRec *debuglog.Recorder) int {
+func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, jsonOut bool, timeout time.Duration, modeOpts mode.Options, bootstrapJS string, debugRec *debuglog.Recorder) int {
 	sess, err := mode.New(modeOpts)
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "repl: create session: %v\n", err)
@@ -63,9 +62,9 @@ func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, j
 			_ = sess.Close()
 		}
 	}()
-	if hasCoding {
-		if _, err := sess.Submit(ctx, mode.Request{Code: preset.CodingGlobalsBootstrapJS}); err != nil {
-			fmt.Fprintf(a.stderr(), "repl: bootstrap coding globals: %v\n", err)
+	if bootstrapJS != "" {
+		if _, err := sess.Submit(ctx, mode.Request{Code: bootstrapJS}); err != nil {
+			fmt.Fprintf(a.stderr(), "repl: bootstrap preset globals: %v\n", err)
 			return ExitRuntimeError
 		}
 	}
@@ -276,9 +275,9 @@ func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, j
 						return ExitRuntimeError
 					}
 					sess = fresh
-					if hasCoding {
-						if _, err := sess.Submit(ctx, mode.Request{Code: preset.CodingGlobalsBootstrapJS}); err != nil {
-							fmt.Fprintf(a.stderr(), "repl: bootstrap coding globals: %v\n", err)
+					if bootstrapJS != "" {
+						if _, err := sess.Submit(ctx, mode.Request{Code: bootstrapJS}); err != nil {
+							fmt.Fprintf(a.stderr(), "repl: bootstrap preset globals: %v\n", err)
 							return ExitRuntimeError
 						}
 					}

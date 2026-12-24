@@ -171,7 +171,7 @@ func (a *App) runACP(args []string) int {
 	}
 
 	modeOpts := buildModeOptions(common, buildRes.Registry)
-	systemPrompt := buildAgentSystemPrompt(eff, systemExtra)
+	systemPrompt := a.buildAgentSystemPrompt(eff, systemExtra)
 
 	var loader mode.SourceLoader
 	if strings.TrimSpace(common.ModulesDir) != "" {

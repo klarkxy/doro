@@ -29,7 +29,34 @@ var (
 
 	// ErrPresetRequiresTrustMode indicates a preset cannot be applied without --trust-mode.
 	ErrPresetRequiresTrustMode = errors.New("preset requires --trust-mode")
+
+	// ErrPresetConflict indicates two selected presets register conflicting capabilities
+	// (such as combining coding and readonly presets).
+	ErrPresetConflict = errors.New("conflicting presets")
 )
+
+// PromptContext supplies effective runtime and workspace metadata when rendering
+// a preset's concise, model-facing system prompt section.
+type PromptContext struct {
+	WorkDir             string
+	WorkDirs            []string
+	ConfineWorkDir      bool
+	GlobalsBootstrapped bool
+	HasOtherCaps        bool
+}
+
+// PromptProvider is optionally implemented by a Preset to co-locate its concise
+// model-facing capability description alongside its module registration logic.
+type PromptProvider interface {
+	PromptSection(ctx PromptContext) string
+	OwnedModules() []string
+}
+
+// GlobalsProvider is optionally implemented by a Preset to supply JavaScript
+// bootstrap code that installs convenience window globals for its modules.
+type GlobalsProvider interface {
+	GlobalsBootstrapJS() string
+}
 
 // Info describes a registered preset's static metadata.
 type Info struct {
@@ -380,6 +407,35 @@ func (r *Registry) Build(ctx context.Context, names []string, opts ApplyOptions,
 	}
 	res.Modules = mods
 	return res, nil
+}
+
+// BootstrapScript returns the combined JS bootstrap code for all selected
+// presets that implement GlobalsProvider (in deduplicated selection order).
+func (r *Registry) BootstrapScript(names []string) string {
+	if r == nil || len(names) == 0 {
+		return ""
+	}
+	seen := make(map[string]bool, len(names))
+	var parts []string
+	for _, raw := range names {
+		name := strings.TrimSpace(raw)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		p, ok := r.Get(name)
+		if !ok {
+			continue
+		}
+		gp, ok := p.(GlobalsProvider)
+		if !ok {
+			continue
+		}
+		if code := strings.TrimSpace(gp.GlobalsBootstrapJS()); code != "" {
+			parts = append(parts, code)
+		}
+	}
+	return strings.Join(parts, "\n")
 }
 
 func isValidPresetName(name string) bool {

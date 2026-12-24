@@ -50,7 +50,7 @@ Activating `--preset coding` registers three modules (`require("fs")`, `require(
 5. **Capability-layer safety valves (`#92`)**:
    - `fs.read`: default `4 MiB`, hard cap `32 MiB`; line-scan cap `64 MiB`; `fs.edit` cap `32 MiB`.
    - `fs.list`: default `2000` entries, hard cap `50000`.
-   - `fs.grep`: default `500` matches (cap `5000`), single-file scan cap `16 MiB`.
+   - `fs.grep`: default `500` items (cap `5000`), file-scan cap `20000` files, single-file scan cap `16 MiB`; respects `.gitignore` (including nested `.gitignore` and negation rules) by default (`noIgnore: true` disables `.gitignore`/`node_modules` filtering only and never bypasses `PathGuard` sensitive-path or workspace-confinement rules).
    - `exec.run`: executed directly without an implicit shell wrapper (`exec.CommandContext`); no hardcoded 5-minute ceiling (follows the outer context or explicit `timeoutMs`); stdout and stderr default to `4 MiB` per stream (capped at `32 MiB`) with explicit `stdoutTruncated` / `stderrTruncated` flags.
    - Downstream MCP bridge (`mcp`): default `16 MiB` result size valve (configurable).
    - Every child process automatically inherits recursion-guard markers (`DORO_NESTED=1` and incremented `DORO_NESTING_DEPTH`) so commands cannot accidentally spawn nested `doro` Agent loops unless `--allow-nested` is explicitly passed.

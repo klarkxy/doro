@@ -1009,12 +1009,15 @@ func (c *openAIResponsesClient) consumeStream(ctx context.Context, body io.Reade
 				errMsg = errEv.Message
 			}
 			code := firstNonEmpty(errCode, errType)
+			msg := firstNonEmpty(errMsg, "stream error event")
+			kind := classifyOpenAIResponsesEventError(errCode, errType)
 			return Response{}, &APIError{
-				Kind:      classifyOpenAIResponsesEventError(errCode, errType),
+				Kind:      kind,
 				Protocol:  ProtocolOpenAIResponses,
 				Code:      RedactSecrets(code, secret),
-				Message:   RedactSecrets(firstNonEmpty(errMsg, "stream error event"), secret),
+				Message:   RedactSecrets(msg, secret),
 				RequestID: RedactSecrets(requestID, secret),
+				Transient: kind == ErrKindStream && isTransientTransportMessage(msg),
 			}
 
 		case "response.created", "response.in_progress", "response.queued":
@@ -1828,9 +1831,9 @@ func classifyOpenAIResponsesEventError(codes ...string) ErrorKind {
 			return ErrKindRateLimit
 		case "invalid_request_error", "bad_request", "context_length_exceeded", "model_not_found", "invalid_model", "invalid_prompt", "unsupported_parameter", "invalid_value":
 			return ErrKindBadRequest
-		case "server_error", "overloaded", "overloaded_error", "service_unavailable", "internal_error", "engine_overloaded", "model_error", "model_overloaded", "temporarily_unavailable":
+		case "api_error", "server_error", "overloaded", "overloaded_error", "service_unavailable", "internal_error", "upstream_error", "bad_gateway", "engine_overloaded", "model_error", "model_overloaded", "temporarily_unavailable":
 			return ErrKindServer
-		case "timeout", "request_timeout", "gateway_timeout", "upstream_timeout":
+		case "timeout", "timeout_error", "request_timeout", "gateway_timeout", "upstream_timeout", "connection_error", "connection_lost":
 			return ErrKindNetwork
 		}
 	}

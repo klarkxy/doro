@@ -95,6 +95,7 @@ func (ReadOnlyPreset) PromptSection(ctx PromptContext) string {
 	} else {
 		sb.WriteString("- require(\"readonly\") -> { fs, cd, pwd, glob, workdir }; load with const { cd, pwd, glob } = require(\"readonly\") for per-window cwd (synced across fs.* and glob) and use Promise.all([...]) for parallel reads/searches.")
 	}
+	writeReportingDisciplineGuidance(&sb)
 	return sb.String()
 }
 
@@ -170,4 +171,8 @@ func writeReadOnlyFSGuidance(sb *strings.Builder) {
 	sb.WriteString("  - await fs.grep(pattern, { path?, regex?, caseInsensitive?, glob?, context?, mode?, offset?, maxMatches?, noIgnore? }?) -> { mode, matches, offset, truncated, truncatedReason? } (respects .gitignore by default; mode: \"content\"|\"files\"|\"count\"; context: 0-10 merged hunks)\n")
 	sb.WriteString("  - await fs.glob(pattern, { cwd?, includeHidden?, maxEntries? }?) -> [path]\n")
 	sb.WriteString("  - await fs.stat(path) -> { exists, isDir, size }\n")
+}
+
+func writeReportingDisciplineGuidance(sb *strings.Builder) {
+	sb.WriteString("\n- Reporting discipline: report only concrete issues and conclusions verified against code paths or execution evidence; stay scoped to the requested task or changes rather than flagging unrelated pre-existing code, intentional design trade-offs, or speculative style preferences as defects.")
 }

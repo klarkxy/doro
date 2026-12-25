@@ -745,11 +745,34 @@ func (c *openAIClient) consumeStream(ctx context.Context, body io.Reader, compat
 		if chunk.Error != nil {
 			errCode := stringifyAny(chunk.Error.Code)
 			code := firstNonEmpty(chunk.Error.Type, errCode)
+			msg := firstNonEmpty(chunk.Error.Message, "stream error chunk")
+			kind := classifyOpenAIEventError(chunk.Error.Type, errCode)
 			return Response{}, &APIError{
-				Kind:     classifyOpenAIEventError(chunk.Error.Type, errCode),
-				Protocol: ProtocolOpenAI,
-				Code:     RedactSecrets(code, secret),
-				Message:  RedactSecrets(firstNonEmpty(chunk.Error.Message, "stream error chunk"), secret),
+				Kind:      kind,
+				Protocol:  ProtocolOpenAI,
+				Code:      RedactSecrets(code, secret),
+				Message:   RedactSecrets(msg, secret),
+				Transient: kind == ErrKindStream && isTransientTransportMessage(msg),
+			}
+		}
+
+		if strings.EqualFold(strings.TrimSpace(frame.Event), "error") {
+			var flatErr struct {
+				Type    string `json:"type"`
+				Code    any    `json:"code"`
+				Message string `json:"message"`
+			}
+			_ = json.Unmarshal([]byte(data), &flatErr)
+			errCode := stringifyAny(flatErr.Code)
+			code := firstNonEmpty(flatErr.Type, errCode)
+			msg := firstNonEmpty(flatErr.Message, "stream error event")
+			kind := classifyOpenAIEventError(flatErr.Type, errCode)
+			return Response{}, &APIError{
+				Kind:      kind,
+				Protocol:  ProtocolOpenAI,
+				Code:      RedactSecrets(code, secret),
+				Message:   RedactSecrets(msg, secret),
+				Transient: kind == ErrKindStream && isTransientTransportMessage(msg),
 			}
 		}
 
@@ -956,12 +979,14 @@ func classifyOpenAIEventError(codes ...string) ErrorKind {
 		switch c {
 		case "authentication_error", "invalid_api_key", "permission_error", "unauthorized", "forbidden":
 			return ErrKindAuth
-		case "rate_limit_exceeded", "rate_limit_error", "insufficient_quota":
+		case "rate_limit_exceeded", "rate_limit_error", "insufficient_quota", "too_many_requests":
 			return ErrKindRateLimit
 		case "invalid_request_error", "bad_request", "context_length_exceeded", "model_not_found", "invalid_model":
 			return ErrKindBadRequest
-		case "server_error", "overloaded", "overloaded_error", "service_unavailable", "internal_error":
+		case "api_error", "server_error", "overloaded", "overloaded_error", "service_unavailable", "internal_error", "upstream_error", "bad_gateway", "engine_overloaded", "model_error", "model_overloaded", "temporarily_unavailable":
 			return ErrKindServer
+		case "timeout", "timeout_error", "request_timeout", "gateway_timeout", "upstream_timeout", "connection_error", "connection_lost":
+			return ErrKindNetwork
 		}
 	}
 	return ErrKindStream

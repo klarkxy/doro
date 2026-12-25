@@ -178,15 +178,45 @@ func IsRetryableError(err error) bool {
 		errors.Is(err, syscall.ETIMEDOUT) {
 		return true
 	}
-	lower := strings.ToLower(err.Error())
+	if isTransientTransportMessage(err.Error()) {
+		return true
+	}
+	return false
+}
+
+// isTransientTransportMessage reports whether a raw transport or gateway error
+// message indicates a transient connection drop, HTTP/2 reset, socket read/write
+// failure, or upstream timeout that is safe to retry.
+func isTransientTransportMessage(msg string) bool {
+	lower := strings.ToLower(strings.TrimSpace(msg))
+	if lower == "" {
+		return false
+	}
 	for _, needle := range []string{
 		"unexpected eof",
 		"connection reset",
 		"broken pipe",
 		"forcibly closed",
 		"connection aborted",
+		"connection lost",
+		"connection closed",
+		"stream closed",
+		"mid-reply",
+		"http2: client connection",
+		"http2: response body closed",
+		"http2: server sent goaway",
+		"wsarecv",
+		"wsasend",
 		"tls handshake timeout",
 		"i/o timeout",
+		"timed out",
+		"context deadline exceeded",
+		"use of closed network connection",
+		"server closed idle connection",
+		"bad gateway",
+		"service unavailable",
+		"temporarily unavailable",
+		"gateway timeout",
 	} {
 		if strings.Contains(lower, needle) {
 			return true

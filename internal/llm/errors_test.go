@@ -46,6 +46,9 @@ func TestAPIErrorIsRetryableAndIsRetryableError(t *testing.T) {
 		{name: "net_timeout", err: fakeTimeoutNetErr{}, want: true},
 		{name: "econnreset", err: fmt.Errorf("read tcp: %w", syscall.ECONNRESET), want: true},
 		{name: "epipe", err: fmt.Errorf("write tcp: %w", syscall.EPIPE), want: true},
+		{name: "magpie_http2_force_closed", err: errors.New("Remote magpie: connection lost mid-reply (http2: client connection force closed via ClientConn.Close)"), want: true},
+		{name: "magpie_http2_lost", err: errors.New("Remote magpie: connection lost mid-reply (http2: client connection lost)"), want: true},
+		{name: "windows_wsarecv", err: errors.New("Remote magpie: connection lost mid-reply (read tcp 127.0.0.1:1234->127.0.0.1:443: wsarecv: A connection attempt failed)"), want: true},
 		{name: "arbitrary_error", err: errors.New("invalid json schema"), want: false},
 	}
 
@@ -130,6 +133,8 @@ func TestHTTPStatusClassificationRetryability(t *testing.T) {
 		{name: "200 json unknown type with known code", status: http.StatusOK, body: `{"error":{"type":"gateway_error","code":"invalid_api_key","message":"bad key"}}`, wantKind: ErrKindAuth, retryable: false},
 		{name: "200 json context_length_exceeded", status: http.StatusOK, body: `{"error":{"code":"context_length_exceeded","message":"too long"}}`, wantKind: ErrKindBadRequest, retryable: false},
 		{name: "200 json overloaded", status: http.StatusOK, body: `{"error":{"type":"overloaded_error","message":"busy"}}`, wantKind: ErrKindServer, retryable: true},
+		{name: "200 json generic gateway connection lost", status: http.StatusOK, body: `{"error":{"type":"gateway_error","message":"Remote magpie: connection lost mid-reply (http2: client connection lost)"}}`, wantKind: ErrKindStream, retryable: true},
+		{name: "200 json bad request mentioning timeout stays non-retryable", status: http.StatusOK, body: `{"error":{"type":"invalid_request_error","message":"timeout parameter out of range"}}`, wantKind: ErrKindBadRequest, retryable: false},
 	}
 
 	for _, tc := range cases {

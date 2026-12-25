@@ -82,6 +82,21 @@ func buildLimitReminder(stepNum, maxSteps int) (LimitReminderEvent, bool) {
 			),
 		}, true
 	}
+	if remaining == 2 {
+		return LimitReminderEvent{
+			Reason:         LimitReminderReasonStepLimit,
+			Reasons:        []string{LimitReminderReasonStepLimit},
+			Step:           stepNum,
+			MaxSteps:       maxSteps,
+			RemainingSteps: remaining,
+			FinalStep:      false,
+			ToolsDisabled:  false,
+			Message: fmt.Sprintf(
+				"[System budget notice] You have 2 steps remaining (step %d of %d; this is the last step with tools enabled, and the final step will have tools disabled). Stop further exploration and synthesize your final answer from the evidence already gathered. Only run a tool if one last verification is strictly necessary.",
+				stepNum, maxSteps,
+			),
+		}, true
+	}
 	return LimitReminderEvent{
 		Reason:         LimitReminderReasonStepLimit,
 		Reasons:        []string{LimitReminderReasonStepLimit},

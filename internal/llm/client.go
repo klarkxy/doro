@@ -228,9 +228,14 @@ func classifyHTTPError(proto Protocol, resp *http.Response, secret string) error
 	var code, msg string
 
 	var env providerErrorEnvelope
+	var hasErrorEnvelope bool
 	if len(bodyBytes) > 0 && json.Unmarshal(bodyBytes, &env) == nil {
 		code = firstNonEmpty(env.Error.Type, stringifyAny(env.Error.Code))
 		msg = firstNonEmpty(env.Error.Message, env.Message)
+		hasErrorEnvelope = strings.EqualFold(strings.TrimSpace(env.Type), "error") ||
+			strings.TrimSpace(env.Error.Type) != "" ||
+			env.Error.Code != nil ||
+			strings.TrimSpace(env.Error.Message) != ""
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		// 2xx application/json is never a transient network failure by itself;
@@ -260,6 +265,11 @@ func classifyHTTPError(proto Protocol, resp *http.Response, secret string) error
 		}
 	}
 
+	transient := resp.StatusCode >= 200 && resp.StatusCode < 300 &&
+		kind == ErrKindStream &&
+		hasErrorEnvelope &&
+		isTransientTransportMessage(msg)
+
 	return &APIError{
 		Kind:       kind,
 		Protocol:   proto,
@@ -268,6 +278,7 @@ func classifyHTTPError(proto Protocol, resp *http.Response, secret string) error
 		Message:    RedactSecrets(msg, secret),
 		RequestID:  RedactSecrets(requestID, secret),
 		RetryAfter: retryAfter,
+		Transient:  transient,
 	}
 }
 

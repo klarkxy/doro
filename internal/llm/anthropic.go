@@ -994,17 +994,25 @@ func (c *anthropicClient) consumeStream(ctx context.Context, body io.Reader, emi
 
 		case "error":
 			var errEv struct {
-				Error struct {
+				Code    any    `json:"code"`
+				Message string `json:"message"`
+				Error   struct {
 					Type    string `json:"type"`
+					Code    any    `json:"code"`
 					Message string `json:"message"`
 				} `json:"error"`
 			}
 			_ = json.Unmarshal([]byte(data), &errEv)
+			errCode := firstNonEmpty(stringifyAny(errEv.Error.Code), stringifyAny(errEv.Code))
+			code := firstNonEmpty(errEv.Error.Type, errCode)
+			msg := firstNonEmpty(errEv.Error.Message, errEv.Message, "stream error event")
+			kind := classifyAnthropicEventError(errEv.Error.Type, errCode)
 			return Response{}, &APIError{
-				Kind:     classifyAnthropicEventError(errEv.Error.Type),
-				Protocol: ProtocolAnthropic,
-				Code:     RedactSecrets(errEv.Error.Type, secret),
-				Message:  RedactSecrets(firstNonEmpty(errEv.Error.Message, "stream error event"), secret),
+				Kind:      kind,
+				Protocol:  ProtocolAnthropic,
+				Code:      RedactSecrets(code, secret),
+				Message:   RedactSecrets(msg, secret),
+				Transient: kind == ErrKindStream && isTransientTransportMessage(msg),
 			}
 
 		case "message_start":
@@ -1417,12 +1425,14 @@ func classifyAnthropicEventError(codes ...string) ErrorKind {
 		switch c {
 		case "authentication_error", "permission_error", "invalid_api_key":
 			return ErrKindAuth
-		case "rate_limit_error", "rate_limit_exceeded":
+		case "rate_limit_error", "rate_limit_exceeded", "too_many_requests":
 			return ErrKindRateLimit
 		case "invalid_request_error", "not_found_error", "request_too_large", "context_length_exceeded":
 			return ErrKindBadRequest
-		case "api_error", "overloaded_error", "server_error":
+		case "api_error", "overloaded_error", "overloaded", "server_error", "service_unavailable", "internal_error", "upstream_error", "bad_gateway", "temporarily_unavailable":
 			return ErrKindServer
+		case "timeout", "timeout_error", "request_timeout", "gateway_timeout", "upstream_timeout", "connection_error", "connection_lost":
+			return ErrKindNetwork
 		}
 	}
 	return ErrKindStream

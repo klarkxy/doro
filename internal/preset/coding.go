@@ -123,6 +123,8 @@ func (CodingPreset) PromptSection(ctx PromptContext) string {
 	} else {
 		sb.WriteString("- require(\"coding\") -> { fs, exec, cd, pwd, glob, workdir }; load via require(...) before calling fs/exec/$/cd/pwd/glob, and use Promise.all([...]) for parallel I/O/commands.")
 	}
+	sb.WriteString("\n- Workspace hygiene: for read-only analysis, inspection, or review tasks, do not modify tracked files or leave temporary/untracked files in the workspace (keep scratch data in JS window memory; if an external tool must write temporary files, use the system temp directory when permitted or delete them before finishing).")
+	writeReportingDisciplineGuidance(&sb)
 	return sb.String()
 }
 

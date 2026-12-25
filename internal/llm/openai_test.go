@@ -362,6 +362,85 @@ func TestOpenAIHTTPErrorsAndSecretRedaction(t *testing.T) {
 			t.Fatalf("stream error leaked API key: %v", err)
 		}
 	})
+
+	t.Run("in-stream api_error and transient gateway disconnect chunks", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			chunks    []MockChunk
+			wantKind  ErrorKind
+			retryable bool
+		}{
+			{
+				name: "magpie api_error mid-reply http2 force closed",
+				chunks: []MockChunk{
+					{Data: `{"model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{"content":"partial"}}]}`},
+					{Data: `{"error":{"type":"api_error","message":"Remote magpie: connection lost mid-reply (http2: client connection force closed via ClientConn.Close)"}}`},
+				},
+				wantKind:  ErrKindServer,
+				retryable: true,
+			},
+			{
+				name: "generic gateway error code with transient connection lost message",
+				chunks: []MockChunk{
+					{Data: `{"error":{"type":"gateway_proxy_error","message":"Remote magpie: connection lost mid-reply (read tcp 127.0.0.1: wsarecv: A connection attempt failed)"}}`},
+				},
+				wantKind:  ErrKindStream,
+				retryable: true,
+			},
+			{
+				name: "flat SSE event error frame with api_error",
+				chunks: []MockChunk{
+					{Event: "error", Data: `{"type":"api_error","message":"Remote magpie: connection lost mid-reply (http2: client connection lost)"}`},
+				},
+				wantKind:  ErrKindServer,
+				retryable: true,
+			},
+			{
+				name: "timeout error code classified as retryable network error",
+				chunks: []MockChunk{
+					{Data: `{"error":{"type":"upstream_timeout","message":"upstream timed out"}}`},
+				},
+				wantKind:  ErrKindNetwork,
+				retryable: true,
+			},
+			{
+				name: "bad request mentioning timeout remains non-retryable",
+				chunks: []MockChunk{
+					{Data: `{"error":{"type":"invalid_request_error","message":"connection lost parameter invalid"}}`},
+				},
+				wantKind:  ErrKindBadRequest,
+				retryable: false,
+			},
+			{
+				name: "unknown non-transient stream error stays non-retryable",
+				chunks: []MockChunk{
+					{Data: `{"error":{"type":"custom_validation_error","message":"unsupported tool schema"}}`},
+				},
+				wantKind:  ErrKindStream,
+				retryable: false,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				handler := NewMockHandler(MockStep{Chunks: tc.chunks})
+				client, _ := newOpenAITestClient(t, handler, secret)
+
+				_, err := client.Stream(context.Background(), Request{
+					Messages: []Message{TextMessage(RoleUser, "hi")},
+				}, nil)
+				if err == nil {
+					t.Fatalf("expected error")
+				}
+				if ErrorKindOf(err) != tc.wantKind {
+					t.Fatalf("ErrorKindOf(err) = %q, want %q (err=%v)", ErrorKindOf(err), tc.wantKind, err)
+				}
+				if IsRetryableError(err) != tc.retryable {
+					t.Fatalf("IsRetryableError(err) = %v, want %v (err=%v)", IsRetryableError(err), tc.retryable, err)
+				}
+			})
+		}
+	})
 }
 
 func TestOpenAIContextCancellationMidStream(t *testing.T) {

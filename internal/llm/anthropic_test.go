@@ -398,6 +398,62 @@ func TestAnthropicHTTPErrorsAndSecretRedaction(t *testing.T) {
 			t.Fatalf("SSE error leaked API key: %v", err)
 		}
 	})
+
+	t.Run("in-stream SSE transient gateway error vs non-retryable error", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			data      string
+			wantKind  ErrorKind
+			retryable bool
+		}{
+			{
+				name:      "api_error mid-reply connection lost",
+				data:      `{"type":"error","error":{"type":"api_error","message":"Remote magpie: connection lost mid-reply (http2: client connection lost)"}}`,
+				wantKind:  ErrKindServer,
+				retryable: true,
+			},
+			{
+				name:      "unknown type with transient connection lost message",
+				data:      `{"type":"error","error":{"type":"gateway_error","message":"Remote magpie: connection lost mid-reply (http2: client connection force closed)"}}`,
+				wantKind:  ErrKindStream,
+				retryable: true,
+			},
+			{
+				name:      "upstream_timeout code",
+				data:      `{"type":"error","error":{"type":"upstream_timeout","message":"gateway timed out"}}`,
+				wantKind:  ErrKindNetwork,
+				retryable: true,
+			},
+			{
+				name:      "invalid_request_error stays non-retryable",
+				data:      `{"type":"error","error":{"type":"invalid_request_error","message":"connection lost in prompt validation"}}`,
+				wantKind:  ErrKindBadRequest,
+				retryable: false,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				handler := NewMockHandler(MockStep{
+					Chunks: []MockChunk{
+						{Event: "message_start", Data: `{"type":"message_start","message":{"model":"claude-sonnet-4-5"}}`},
+						{Event: "error", Data: tc.data},
+					},
+				})
+				client, _ := newAnthropicTestClient(t, handler, secret)
+
+				_, err := client.Stream(context.Background(), Request{
+					Messages: []Message{TextMessage(RoleUser, "hi")},
+				}, nil)
+				if err == nil {
+					t.Fatalf("expected error")
+				}
+				if ErrorKindOf(err) != tc.wantKind || IsRetryableError(err) != tc.retryable {
+					t.Fatalf("got kind=%q retryable=%v, want %q/%v (err=%v)", ErrorKindOf(err), IsRetryableError(err), tc.wantKind, tc.retryable, err)
+				}
+			})
+		}
+	})
 }
 
 func TestAnthropicContextCancellationMidStream(t *testing.T) {

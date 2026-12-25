@@ -1,7 +1,9 @@
 package preset
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -70,6 +72,44 @@ func BenchmarkPathGuardCheckOperation(b *testing.B) {
 	for b.Loop() {
 		if err := g.CheckOperation(PathOpWrite, "internal/preset/coding.go", target, "internal/preset/coding.go"); err != nil {
 			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkReadRedactedBounded(b *testing.B) {
+	ctx := context.Background()
+	sizes := []struct {
+		name string
+		size int
+	}{
+		{name: "1MiB", size: 1 << 20},
+		{name: "4MiB", size: 4 << 20},
+		{name: "16MiB", size: 16 << 20},
+	}
+	secretCounts := []int{0, 10}
+
+	for _, sz := range sizes {
+		data := bytes.Repeat([]byte("line of ordinary source code content 0123456789abcdef\n"), sz.size/54+1)[:sz.size]
+		for _, numSecrets := range secretCounts {
+			var secrets []string
+			for i := 0; i < numSecrets; i++ {
+				secrets = append(secrets, fmt.Sprintf("sk-bench-secret-token-%02d-abcdefghijklmnop", i))
+			}
+			scrubber := NewSecretScrubber(secrets...)
+			b.Run(fmt.Sprintf("%s/%dsecrets", sz.name, numSecrets), func(b *testing.B) {
+				b.SetBytes(int64(len(data)))
+				b.ReportAllocs()
+				b.ResetTimer()
+				for b.Loop() {
+					out, truncated, err := readRedactedBounded(ctx, bytes.NewReader(data), len(data), scrubber)
+					if err != nil {
+						b.Fatal(err)
+					}
+					if truncated || len(out) != len(data) {
+						b.Fatalf("unexpected result: truncated=%v len=%d want=%d", truncated, len(out), len(data))
+					}
+				}
+			})
 		}
 	}
 }

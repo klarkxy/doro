@@ -150,6 +150,166 @@ func TestFsReadAndExecTruncateAfterSecretRedaction(t *testing.T) {
 	}
 }
 
+func TestReadRedactedBoundedSlidingWindow(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("secret spans 64 KiB chunk boundary", func(t *testing.T) {
+		const secret = "sk-chunk-boundary-secret-1234567890"
+		scrubber := NewSecretScrubber(secret)
+		prefix := strings.Repeat("A", 64*1024-10)
+		suffix := strings.Repeat("B", 1024)
+		input := prefix + secret + suffix
+
+		got, truncated, err := readRedactedBounded(ctx, strings.NewReader(input), 128*1024, scrubber)
+		if err != nil {
+			t.Fatalf("readRedactedBounded error: %v", err)
+		}
+		if truncated {
+			t.Fatalf("expected truncated=false, got true")
+		}
+		want := prefix + SecretMask + suffix
+		if got != want {
+			t.Fatalf("chunk boundary redaction mismatch: len(got)=%d len(want)=%d containsSecret=%v", len(got), len(want), strings.Contains(got, secret[:8]))
+		}
+	})
+
+	t.Run("multi-secret shrinkage across maxBytes", func(t *testing.T) {
+		const secret = "sk-shrinkage-secret-token-abcdef123456"
+		scrubber := NewSecretScrubber(secret)
+		// Many secrets shrink from 38 bytes to 3 bytes each, pulling later secrets into maxBytes.
+		input := strings.Repeat(secret+"X", 20) + secret + "TAIL"
+		got, truncated, err := readRedactedBounded(ctx, strings.NewReader(input), 80, scrubber)
+		if err != nil {
+			t.Fatalf("readRedactedBounded error: %v", err)
+		}
+		if !truncated {
+			t.Fatalf("expected truncated=true, got false")
+		}
+		if len(got) != 80 {
+			t.Fatalf("len(got) = %d, want 80", len(got))
+		}
+		if strings.Contains(got, secret[:8]) {
+			t.Fatalf("multi-secret shrinkage leaked secret prefix: %q", got)
+		}
+		want := strings.Repeat(SecretMask+"X", 20)
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("rawCap hit redacts trailing partial secret prefix", func(t *testing.T) {
+		// Use a large secret so rawCap is reached with redacted output still <= maxBytes.
+		secret := "sk-rawcap-prefix-" + strings.Repeat("Z", 1983) // 2000 bytes
+		scrubber := NewSecretScrubber(secret)
+		maxBytes := 500
+		// rawCap = 500*4 + 2000 + 4096 = 8096 bytes -> 4 full secrets (8000 bytes) + 96-byte prefix.
+		input := strings.Repeat(secret, 5)
+
+		got, truncated, err := readRedactedBounded(ctx, strings.NewReader(input), maxBytes, scrubber)
+		if err != nil {
+			t.Fatalf("readRedactedBounded error: %v", err)
+		}
+		if !truncated {
+			t.Fatalf("expected truncated=true on rawCap hit, got false")
+		}
+		if strings.Contains(got, "sk-rawcap") {
+			t.Fatalf("rawCap hit leaked trailing secret prefix: %q", got)
+		}
+		want := strings.Repeat(SecretMask, 5)
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("exact maxBytes EOF fit with and without secrets", func(t *testing.T) {
+		const secret = "sk-exact-fit-secret-12345"
+		scrubber := NewSecretScrubber(secret)
+
+		// With secrets: redacted output length equals maxBytes exactly at EOF.
+		input := strings.Repeat("A", 17) + secret // 17 + 3 = 20 bytes after redaction
+		got, truncated, err := readRedactedBounded(ctx, strings.NewReader(input), 20, scrubber)
+		if err != nil {
+			t.Fatalf("readRedactedBounded error: %v", err)
+		}
+		if truncated {
+			t.Fatalf("expected truncated=false on exact redacted maxBytes fit, got true")
+		}
+		if got != strings.Repeat("A", 17)+SecretMask {
+			t.Fatalf("got %q, want %q", got, strings.Repeat("A", 17)+SecretMask)
+		}
+
+		// One byte over maxBytes at EOF must truncate.
+		gotOver, truncOver, err := readRedactedBounded(ctx, strings.NewReader(input+"!"), 20, scrubber)
+		if err != nil {
+			t.Fatalf("readRedactedBounded error: %v", err)
+		}
+		if !truncOver {
+			t.Fatalf("expected truncated=true when redacted output exceeds maxBytes by 1")
+		}
+		if gotOver != strings.Repeat("A", 17)+SecretMask {
+			t.Fatalf("got %q, want %q", gotOver, strings.Repeat("A", 17)+SecretMask)
+		}
+	})
+
+	t.Run("zero-secret fast path", func(t *testing.T) {
+		for _, scrubber := range []*SecretScrubber{nil, NewSecretScrubber()} {
+			exact := strings.Repeat("x", 100)
+			got, truncated, err := readRedactedBounded(ctx, strings.NewReader(exact), 100, scrubber)
+			if err != nil {
+				t.Fatalf("exact zero-secret error: %v", err)
+			}
+			if truncated || got != exact {
+				t.Fatalf("exact zero-secret: truncated=%v len=%d", truncated, len(got))
+			}
+
+			over := strings.Repeat("x", 100) + "y"
+			got, truncated, err = readRedactedBounded(ctx, strings.NewReader(over), 100, scrubber)
+			if err != nil {
+				t.Fatalf("over zero-secret error: %v", err)
+			}
+			if !truncated || got != exact {
+				t.Fatalf("over zero-secret: truncated=%v len=%d", truncated, len(got))
+			}
+
+			// UTF-8 boundary truncation.
+			utf8Str := "abc" + "éé" // 3 + 2 + 2 = 7 bytes
+			got, truncated, err = readRedactedBounded(ctx, strings.NewReader(utf8Str), 4, scrubber)
+			if err != nil {
+				t.Fatalf("utf8 zero-secret error: %v", err)
+			}
+			if !truncated || got != "abc" {
+				t.Fatalf("utf8 zero-secret: truncated=%v got=%q", truncated, got)
+			}
+
+			// Cancelled context returns error.
+			cctx, cancel := context.WithCancel(ctx)
+			cancel()
+			if _, _, err := readRedactedBounded(cctx, strings.NewReader(exact), 100, scrubber); err == nil {
+				t.Fatalf("expected context cancellation error")
+			}
+		}
+	})
+
+	t.Run("binary continuation bytes do not stall sliding window", func(t *testing.T) {
+		const secret = "sk-binary-window-secret-9999"
+		scrubber := NewSecretScrubber(secret)
+		// 128 KiB of invalid UTF-8 continuation bytes with a secret across the 64 KiB boundary.
+		half := strings.Repeat("\x80", 64*1024-8)
+		input := half + secret + half
+		got, truncated, err := readRedactedBounded(ctx, strings.NewReader(input), 256*1024, scrubber)
+		if err != nil {
+			t.Fatalf("readRedactedBounded error: %v", err)
+		}
+		if truncated {
+			t.Fatalf("expected truncated=false")
+		}
+		want := half + SecretMask + half
+		if got != want {
+			t.Fatalf("binary sliding window mismatch: len(got)=%d len(want)=%d", len(got), len(want))
+		}
+	})
+}
+
 func TestExecRunStripsAPIKeysAndRedactsOutputAndWidensStreamCap(t *testing.T) {
 	wsDir := t.TempDir()
 

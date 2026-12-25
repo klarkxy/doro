@@ -413,6 +413,24 @@ func TestAnthropicHTTPErrorsAndSecretRedaction(t *testing.T) {
 				retryable: true,
 			},
 			{
+				name:      "flat event:error with top-level api_error type followed by message_stop",
+				data:      `{"type":"api_error","message":"Remote magpie: connection lost mid-reply"}`,
+				wantKind:  ErrKindServer,
+				retryable: true,
+			},
+			{
+				name:      "model_overloaded server error code",
+				data:      `{"type":"error","error":{"type":"model_overloaded","message":"Model is currently overloaded"}}`,
+				wantKind:  ErrKindServer,
+				retryable: true,
+			},
+			{
+				name:      "engine_overloaded server error code",
+				data:      `{"type":"error","error":{"type":"engine_overloaded","message":"Engine overloaded"}}`,
+				wantKind:  ErrKindServer,
+				retryable: true,
+			},
+			{
 				name:      "unknown type with transient connection lost message",
 				data:      `{"type":"error","error":{"type":"gateway_error","message":"Remote magpie: connection lost mid-reply (http2: client connection force closed)"}}`,
 				wantKind:  ErrKindStream,
@@ -438,6 +456,7 @@ func TestAnthropicHTTPErrorsAndSecretRedaction(t *testing.T) {
 					Chunks: []MockChunk{
 						{Event: "message_start", Data: `{"type":"message_start","message":{"model":"claude-sonnet-4-5"}}`},
 						{Event: "error", Data: tc.data},
+						{Event: "message_stop", Data: `{"type":"message_stop"}`},
 					},
 				})
 				client, _ := newAnthropicTestClient(t, handler, secret)

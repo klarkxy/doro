@@ -901,6 +901,24 @@ func TestStreamRetryJitterBoundsAndValidation(t *testing.T) {
 	if len(seen) < 2 {
 		t.Fatalf("expected default jitter to vary delays across samples, got %v", seen)
 	}
+
+	// Extreme MaxInt64 delays must saturate cleanly without int64 overflow to 1ms.
+	maxPolicyExact := StreamRetryPolicy{
+		BaseDelay: time.Duration(math.MaxInt64),
+		MaxDelay:  time.Duration(math.MaxInt64),
+		RandFloat: func() float64 { return 0.5 },
+	}
+	if got := maxPolicyExact.backoffDelay(1, nil); got != time.Duration(math.MaxInt64) {
+		t.Fatalf("MaxInt64 delay with r=0.5 = %v, want MaxInt64", got)
+	}
+	maxPolicyHigh := StreamRetryPolicy{
+		BaseDelay: time.Duration(math.MaxInt64),
+		MaxDelay:  time.Duration(math.MaxInt64),
+		RandFloat: func() float64 { return 0.99 },
+	}
+	if got := maxPolicyHigh.backoffDelay(1, nil); got != time.Duration(math.MaxInt64) {
+		t.Fatalf("MaxInt64 delay with r=0.99 = %v, want MaxInt64", got)
+	}
 }
 
 func TestStreamRetryOpenAIMidReplyGatewayErrorAndTCPDropPreservesJSState(t *testing.T) {

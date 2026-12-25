@@ -983,6 +983,9 @@ func (c *openAIResponsesClient) consumeStream(ctx context.Context, body io.Reade
 		}
 
 		evType := firstNonEmpty(envelope.Type, frame.Event)
+		if strings.EqualFold(strings.TrimSpace(frame.Event), "error") {
+			evType = "error"
+		}
 		switch evType {
 		case "error":
 			var errEv struct {
@@ -1001,6 +1004,12 @@ func (c *openAIResponsesClient) consumeStream(ctx context.Context, body io.Reade
 				errType = errEv.Error.Type
 				errCode = stringifyAny(errEv.Error.Code)
 				errMsg = errEv.Error.Message
+			}
+			if errType == "" {
+				topType := strings.TrimSpace(errEv.Type)
+				if !strings.EqualFold(topType, "error") {
+					errType = topType
+				}
 			}
 			if errCode == "" {
 				errCode = stringifyAny(errEv.Code)
@@ -1816,26 +1825,5 @@ func responsesFailedError(r *openAIResponsesResponseObj, requestID, secret strin
 }
 
 func classifyOpenAIResponsesEventError(codes ...string) ErrorKind {
-	for _, raw := range codes {
-		c := strings.ToLower(strings.TrimSpace(raw))
-		if c == "" {
-			continue
-		}
-		if k, ok := classifyNumericStatusCode(c); ok {
-			return k
-		}
-		switch c {
-		case "authentication_error", "invalid_api_key", "permission_error", "unauthorized", "forbidden":
-			return ErrKindAuth
-		case "rate_limit_exceeded", "rate_limit_error", "insufficient_quota", "too_many_requests":
-			return ErrKindRateLimit
-		case "invalid_request_error", "bad_request", "context_length_exceeded", "model_not_found", "invalid_model", "invalid_prompt", "unsupported_parameter", "invalid_value":
-			return ErrKindBadRequest
-		case "api_error", "server_error", "overloaded", "overloaded_error", "service_unavailable", "internal_error", "upstream_error", "bad_gateway", "engine_overloaded", "model_error", "model_overloaded", "temporarily_unavailable":
-			return ErrKindServer
-		case "timeout", "timeout_error", "request_timeout", "gateway_timeout", "upstream_timeout", "connection_error", "connection_lost":
-			return ErrKindNetwork
-		}
-	}
-	return ErrKindStream
+	return classifyProviderEventError(codes...)
 }

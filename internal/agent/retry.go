@@ -141,16 +141,24 @@ func (p StreamRetryPolicy) backoffDelay(attempt int, err error) time.Duration {
 			r = math.Nextafter(1.0, 0)
 		}
 		factor := 1.0 + jitter*(2*r-1.0)
-		jittered := time.Duration(math.Round(float64(delay) * factor))
-		if jittered < time.Millisecond && delay >= time.Millisecond {
-			jittered = time.Millisecond
-		} else if jittered <= 0 {
-			jittered = 1
+		if factor != 1.0 {
+			v := float64(delay) * factor
+			rounded := math.Round(v)
+			if rounded >= float64(maxD) || rounded >= float64(math.MaxInt64) {
+				delay = maxD
+			} else {
+				jittered := time.Duration(rounded)
+				if jittered < time.Millisecond && delay >= time.Millisecond {
+					jittered = time.Millisecond
+				} else if jittered <= 0 {
+					jittered = 1
+				}
+				if jittered > maxD {
+					jittered = maxD
+				}
+				delay = jittered
+			}
 		}
-		if jittered > maxD {
-			jittered = maxD
-		}
-		delay = jittered
 	}
 
 	if ra := llm.RetryAfterOf(err); ra > 0 {

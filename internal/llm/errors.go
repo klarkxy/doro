@@ -184,6 +184,38 @@ func IsRetryableError(err error) bool {
 	return false
 }
 
+// classifyProviderEventError classifies provider/gateway error codes and types
+// consistently across OpenAI, Anthropic, and OpenAI Responses protocols.
+//
+// Callers should pass specific error codes before broader wrapper types (e.g.
+// errCode before errType) so explicit codes such as "invalid_api_key",
+// "context_length_exceeded", "rate_limit_exceeded", or numeric HTTP statuses
+// take precedence over generic wrappers like "api_error" or "invalid_request_error".
+func classifyProviderEventError(codes ...string) ErrorKind {
+	for _, raw := range codes {
+		c := strings.ToLower(strings.TrimSpace(raw))
+		if c == "" {
+			continue
+		}
+		if k, ok := classifyNumericStatusCode(c); ok {
+			return k
+		}
+		switch c {
+		case "authentication_error", "invalid_api_key", "permission_error", "unauthorized", "forbidden":
+			return ErrKindAuth
+		case "rate_limit_exceeded", "rate_limit_error", "insufficient_quota", "too_many_requests":
+			return ErrKindRateLimit
+		case "invalid_request_error", "bad_request", "not_found_error", "request_too_large", "context_length_exceeded", "model_not_found", "invalid_model", "invalid_prompt", "unsupported_parameter", "invalid_value":
+			return ErrKindBadRequest
+		case "api_error", "server_error", "overloaded", "overloaded_error", "service_unavailable", "internal_error", "upstream_error", "bad_gateway", "engine_overloaded", "model_error", "model_overloaded", "temporarily_unavailable":
+			return ErrKindServer
+		case "timeout", "timeout_error", "request_timeout", "gateway_timeout", "upstream_timeout", "connection_error", "connection_lost":
+			return ErrKindNetwork
+		}
+	}
+	return ErrKindStream
+}
+
 // isTransientTransportMessage reports whether a raw transport or gateway error
 // message indicates a transient connection drop, HTTP/2 reset, socket read/write
 // failure, or upstream timeout that is safe to retry.

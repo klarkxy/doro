@@ -134,6 +134,10 @@ func TestHTTPStatusClassificationRetryability(t *testing.T) {
 		{name: "200 json context_length_exceeded", status: http.StatusOK, body: `{"error":{"code":"context_length_exceeded","message":"too long"}}`, wantKind: ErrKindBadRequest, retryable: false},
 		{name: "200 json overloaded", status: http.StatusOK, body: `{"error":{"type":"overloaded_error","message":"busy"}}`, wantKind: ErrKindServer, retryable: true},
 		{name: "200 json generic gateway connection lost", status: http.StatusOK, body: `{"error":{"type":"gateway_error","message":"Remote magpie: connection lost mid-reply (http2: client connection lost)"}}`, wantKind: ErrKindStream, retryable: true},
+		{name: "200 json flat type error with top-level rate_limit_exceeded code", status: http.StatusOK, body: `{"type":"error","code":"rate_limit_exceeded","message":"slow down"}`, wantKind: ErrKindRateLimit, retryable: true},
+		{name: "200 json flat top-level code with connection lost message", status: http.StatusOK, body: `{"code":"gateway_error","message":"Remote magpie: connection lost mid-reply"}`, wantKind: ErrKindStream, retryable: true},
+		{name: "200 json string error with connection lost message", status: http.StatusOK, body: `{"error":"Remote magpie: connection lost mid-reply"}`, wantKind: ErrKindStream, retryable: true},
+		{name: "200 json api_error wrapper with context_length_exceeded code stays bad_request", status: http.StatusOK, body: `{"error":{"type":"api_error","code":"context_length_exceeded","message":"too long"}}`, wantKind: ErrKindBadRequest, retryable: false},
 		{name: "200 json bad request mentioning timeout stays non-retryable", status: http.StatusOK, body: `{"error":{"type":"invalid_request_error","message":"timeout parameter out of range"}}`, wantKind: ErrKindBadRequest, retryable: false},
 	}
 

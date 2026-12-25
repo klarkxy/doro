@@ -206,12 +206,15 @@ func isTimeoutError(err error) bool {
 }
 
 type providerErrorEnvelope struct {
-	Type  string `json:"type"`
-	Error struct {
-		Type    string `json:"type"`
-		Code    any    `json:"code"`
-		Message string `json:"message"`
-	} `json:"error"`
+	Type    string          `json:"type"`
+	Code    any             `json:"code"`
+	Error   json.RawMessage `json:"error"`
+	Message string          `json:"message"`
+}
+
+type providerNestedError struct {
+	Type    string `json:"type"`
+	Code    any    `json:"code"`
 	Message string `json:"message"`
 }
 
@@ -226,29 +229,53 @@ func classifyHTTPError(proto Protocol, resp *http.Response, secret string) error
 
 	kind := kindFromStatus(resp.StatusCode)
 	var code, msg string
-
-	var env providerErrorEnvelope
+	var errType, errCode, topType, topCode string
 	var hasErrorEnvelope bool
-	if len(bodyBytes) > 0 && json.Unmarshal(bodyBytes, &env) == nil {
-		code = firstNonEmpty(env.Error.Type, stringifyAny(env.Error.Code))
-		msg = firstNonEmpty(env.Error.Message, env.Message)
-		hasErrorEnvelope = strings.EqualFold(strings.TrimSpace(env.Type), "error") ||
-			strings.TrimSpace(env.Error.Type) != "" ||
-			env.Error.Code != nil ||
-			strings.TrimSpace(env.Error.Message) != ""
+
+	if len(bodyBytes) > 0 {
+		var env providerErrorEnvelope
+		if json.Unmarshal(bodyBytes, &env) == nil {
+			topCode = stringifyAny(env.Code)
+			if t := strings.TrimSpace(env.Type); t != "" && !strings.EqualFold(t, "error") {
+				topType = t
+			}
+			var nested providerNestedError
+			var errStr string
+			trimmedErr := strings.TrimSpace(string(env.Error))
+			if trimmedErr != "" && trimmedErr != "null" {
+				if json.Unmarshal(env.Error, &nested) == nil {
+					errType = nested.Type
+					errCode = stringifyAny(nested.Code)
+					hasErrorEnvelope = hasErrorEnvelope ||
+						strings.TrimSpace(nested.Type) != "" ||
+						nested.Code != nil ||
+						strings.TrimSpace(nested.Message) != ""
+				} else if json.Unmarshal(env.Error, &errStr) == nil && strings.TrimSpace(errStr) != "" {
+					hasErrorEnvelope = true
+				}
+			}
+			hasErrorEnvelope = hasErrorEnvelope ||
+				strings.EqualFold(strings.TrimSpace(env.Type), "error") ||
+				env.Code != nil ||
+				strings.TrimSpace(env.Message) != ""
+
+			code = firstNonEmpty(errType, errCode, topCode, topType)
+			msg = firstNonEmpty(nested.Message, errStr, env.Message)
+		} else {
+			// Non-JSON payload returned with an application/json error status or header.
+			hasErrorEnvelope = true
+		}
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		// 2xx application/json is never a transient network failure by itself;
 		// classify from the parsed error envelope and default to non-retryable stream error.
-		errType := env.Error.Type
-		errCode := stringifyAny(env.Error.Code)
 		switch proto {
 		case ProtocolAnthropic:
-			kind = classifyAnthropicEventError(errType, errCode)
+			kind = classifyAnthropicEventError(errCode, errType, topCode, topType)
 		case ProtocolOpenAI:
-			kind = classifyOpenAIEventError(errType, errCode)
+			kind = classifyOpenAIEventError(errCode, errType, topCode, topType)
 		case ProtocolOpenAIResponses:
-			kind = classifyOpenAIResponsesEventError(errCode, errType)
+			kind = classifyOpenAIResponsesEventError(errCode, errType, topCode, topType)
 		default:
 			kind = ErrKindStream
 		}

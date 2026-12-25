@@ -574,6 +574,9 @@ func mapOpenAIWireEffort(model string, eff ReasoningEffort, caps Capabilities) s
 }
 
 type openAIStreamChunk struct {
+	Type    string `json:"type"`
+	Code    any    `json:"code"`
+	Message string `json:"message"`
 	Model   string `json:"model"`
 	Choices []struct {
 		Index int `json:"index"`
@@ -746,7 +749,7 @@ func (c *openAIClient) consumeStream(ctx context.Context, body io.Reader, compat
 			errCode := stringifyAny(chunk.Error.Code)
 			code := firstNonEmpty(chunk.Error.Type, errCode)
 			msg := firstNonEmpty(chunk.Error.Message, "stream error chunk")
-			kind := classifyOpenAIEventError(chunk.Error.Type, errCode)
+			kind := classifyOpenAIEventError(errCode, chunk.Error.Type)
 			return Response{}, &APIError{
 				Kind:      kind,
 				Protocol:  ProtocolOpenAI,
@@ -756,23 +759,26 @@ func (c *openAIClient) consumeStream(ctx context.Context, body io.Reader, compat
 			}
 		}
 
-		if strings.EqualFold(strings.TrimSpace(frame.Event), "error") {
-			var flatErr struct {
-				Type    string `json:"type"`
-				Code    any    `json:"code"`
-				Message string `json:"message"`
+		isSSEErrorEvent := strings.EqualFold(strings.TrimSpace(frame.Event), "error")
+		isFlatErrorType := strings.EqualFold(strings.TrimSpace(chunk.Type), "error")
+		if isSSEErrorEvent || isFlatErrorType || (len(chunk.Choices) == 0 && chunk.Usage == nil && (strings.TrimSpace(chunk.Type) != "" || chunk.Code != nil)) {
+			errCode := stringifyAny(chunk.Code)
+			flatType := strings.TrimSpace(chunk.Type)
+			if strings.EqualFold(flatType, "error") {
+				flatType = ""
 			}
-			_ = json.Unmarshal([]byte(data), &flatErr)
-			errCode := stringifyAny(flatErr.Code)
-			code := firstNonEmpty(flatErr.Type, errCode)
-			msg := firstNonEmpty(flatErr.Message, "stream error event")
-			kind := classifyOpenAIEventError(flatErr.Type, errCode)
-			return Response{}, &APIError{
-				Kind:      kind,
-				Protocol:  ProtocolOpenAI,
-				Code:      RedactSecrets(code, secret),
-				Message:   RedactSecrets(msg, secret),
-				Transient: kind == ErrKindStream && isTransientTransportMessage(msg),
+			kind := classifyOpenAIEventError(errCode, flatType)
+			msg := strings.TrimSpace(chunk.Message)
+			if isSSEErrorEvent || isFlatErrorType || kind != ErrKindStream || (msg != "" && isTransientTransportMessage(msg)) {
+				code := firstNonEmpty(flatType, errCode)
+				msg = firstNonEmpty(msg, "stream error event")
+				return Response{}, &APIError{
+					Kind:      kind,
+					Protocol:  ProtocolOpenAI,
+					Code:      RedactSecrets(code, secret),
+					Message:   RedactSecrets(msg, secret),
+					Transient: kind == ErrKindStream && isTransientTransportMessage(msg),
+				}
 			}
 		}
 
@@ -968,26 +974,5 @@ func mapOpenAIFinishReason(r string) StopReason {
 }
 
 func classifyOpenAIEventError(codes ...string) ErrorKind {
-	for _, raw := range codes {
-		c := strings.ToLower(strings.TrimSpace(raw))
-		if c == "" {
-			continue
-		}
-		if k, ok := classifyNumericStatusCode(c); ok {
-			return k
-		}
-		switch c {
-		case "authentication_error", "invalid_api_key", "permission_error", "unauthorized", "forbidden":
-			return ErrKindAuth
-		case "rate_limit_exceeded", "rate_limit_error", "insufficient_quota", "too_many_requests":
-			return ErrKindRateLimit
-		case "invalid_request_error", "bad_request", "context_length_exceeded", "model_not_found", "invalid_model":
-			return ErrKindBadRequest
-		case "api_error", "server_error", "overloaded", "overloaded_error", "service_unavailable", "internal_error", "upstream_error", "bad_gateway", "engine_overloaded", "model_error", "model_overloaded", "temporarily_unavailable":
-			return ErrKindServer
-		case "timeout", "timeout_error", "request_timeout", "gateway_timeout", "upstream_timeout", "connection_error", "connection_lost":
-			return ErrKindNetwork
-		}
-	}
-	return ErrKindStream
+	return classifyProviderEventError(codes...)
 }

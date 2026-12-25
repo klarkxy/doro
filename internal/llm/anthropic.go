@@ -988,12 +988,16 @@ func (c *anthropicClient) consumeStream(ctx context.Context, body io.Reader, emi
 		}
 
 		evType := firstNonEmpty(envelope.Type, frame.Event)
+		if strings.EqualFold(strings.TrimSpace(frame.Event), "error") {
+			evType = "error"
+		}
 		switch evType {
 		case "ping":
 			continue
 
 		case "error":
 			var errEv struct {
+				Type    string `json:"type"`
 				Code    any    `json:"code"`
 				Message string `json:"message"`
 				Error   struct {
@@ -1003,10 +1007,15 @@ func (c *anthropicClient) consumeStream(ctx context.Context, body io.Reader, emi
 				} `json:"error"`
 			}
 			_ = json.Unmarshal([]byte(data), &errEv)
+			topType := strings.TrimSpace(errEv.Type)
+			if strings.EqualFold(topType, "error") {
+				topType = ""
+			}
+			errType := firstNonEmpty(errEv.Error.Type, topType)
 			errCode := firstNonEmpty(stringifyAny(errEv.Error.Code), stringifyAny(errEv.Code))
-			code := firstNonEmpty(errEv.Error.Type, errCode)
+			code := firstNonEmpty(errType, errCode)
 			msg := firstNonEmpty(errEv.Error.Message, errEv.Message, "stream error event")
-			kind := classifyAnthropicEventError(errEv.Error.Type, errCode)
+			kind := classifyAnthropicEventError(errCode, errType)
 			return Response{}, &APIError{
 				Kind:      kind,
 				Protocol:  ProtocolAnthropic,
@@ -1414,26 +1423,5 @@ func mapAnthropicStopReason(r string) StopReason {
 }
 
 func classifyAnthropicEventError(codes ...string) ErrorKind {
-	for _, raw := range codes {
-		c := strings.ToLower(strings.TrimSpace(raw))
-		if c == "" {
-			continue
-		}
-		if k, ok := classifyNumericStatusCode(c); ok {
-			return k
-		}
-		switch c {
-		case "authentication_error", "permission_error", "invalid_api_key":
-			return ErrKindAuth
-		case "rate_limit_error", "rate_limit_exceeded", "too_many_requests":
-			return ErrKindRateLimit
-		case "invalid_request_error", "not_found_error", "request_too_large", "context_length_exceeded":
-			return ErrKindBadRequest
-		case "api_error", "overloaded_error", "overloaded", "server_error", "service_unavailable", "internal_error", "upstream_error", "bad_gateway", "temporarily_unavailable":
-			return ErrKindServer
-		case "timeout", "timeout_error", "request_timeout", "gateway_timeout", "upstream_timeout", "connection_error", "connection_lost":
-			return ErrKindNetwork
-		}
-	}
-	return ErrKindStream
+	return classifyProviderEventError(codes...)
 }

@@ -396,6 +396,42 @@ func TestOpenAIHTTPErrorsAndSecretRedaction(t *testing.T) {
 				retryable: true,
 			},
 			{
+				name: "flat data-only type=error frame followed by DONE does not silently succeed",
+				chunks: []MockChunk{
+					{Data: `{"model":"m","choices":[{"index":0,"delta":{"content":"partial"}}]}`},
+					{Data: `{"type":"error","code":"overloaded_error","message":"Overloaded"}`},
+					{Data: `[DONE]`},
+				},
+				wantKind:  ErrKindServer,
+				retryable: true,
+			},
+			{
+				name: "flat data-only api_error frame followed by DONE does not silently succeed",
+				chunks: []MockChunk{
+					{Data: `{"model":"m","choices":[{"index":0,"delta":{"content":"partial"}}]}`},
+					{Data: `{"type":"api_error","message":"Remote magpie: connection lost mid-reply"}`},
+					{Data: `[DONE]`},
+				},
+				wantKind:  ErrKindServer,
+				retryable: true,
+			},
+			{
+				name: "api_error wrapper with explicit context_length_exceeded code stays non-retryable bad_request",
+				chunks: []MockChunk{
+					{Data: `{"error":{"type":"api_error","code":"context_length_exceeded","message":"too many tokens"}}`},
+				},
+				wantKind:  ErrKindBadRequest,
+				retryable: false,
+			},
+			{
+				name: "api_error wrapper with numeric 401 code stays non-retryable auth",
+				chunks: []MockChunk{
+					{Data: `{"error":{"type":"api_error","code":401,"message":"bad key"}}`},
+				},
+				wantKind:  ErrKindAuth,
+				retryable: false,
+			},
+			{
 				name: "timeout error code classified as retryable network error",
 				chunks: []MockChunk{
 					{Data: `{"error":{"type":"upstream_timeout","message":"upstream timed out"}}`},

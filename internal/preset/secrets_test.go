@@ -308,6 +308,88 @@ func TestReadRedactedBoundedSlidingWindow(t *testing.T) {
 			t.Fatalf("binary sliding window mismatch: len(got)=%d len(want)=%d", len(got), len(want))
 		}
 	})
+
+	t.Run("cross-chunk nested secret does not leak longer secret", func(t *testing.T) {
+		sShort := "short12345"
+		p := "sk-live-abcdefgh"
+		q := strings.Repeat("Q", 74)
+		sLong := p + sShort + q // 100 bytes
+		scrubber := NewSecretScrubber(sLong, sShort)
+
+		// sLong starts at 65510; sShort sits at [65526, 65536) right at the 64 KiB chunk boundary,
+		// while q begins in the second chunk at 65536.
+		input := strings.Repeat("A", 65510) + sLong + "TAIL"
+		got, truncated, err := readRedactedBounded(ctx, strings.NewReader(input), 128*1024, scrubber)
+		if err != nil {
+			t.Fatalf("readRedactedBounded error: %v", err)
+		}
+		if truncated {
+			t.Fatalf("expected truncated=false, got true")
+		}
+		want := scrubber.Redact(input)
+		if got != want {
+			t.Fatalf("cross-chunk nested secret mismatch: len(got)=%d len(want)=%d containsPrefix=%v containsBody=%v",
+				len(got), len(want), strings.Contains(got, p), strings.Contains(got, q[:8]))
+		}
+	})
+
+	t.Run("cross-chunk partially overlapping secrets preserve longest-first precedence", func(t *testing.T) {
+		sShort := "OVERLAP12345"                   // 12 bytes
+		sLong := "12345" + strings.Repeat("L", 95) // 100 bytes
+		scrubber := NewSecretScrubber(sLong, sShort)
+
+		// Place sShort at [65434, 65446) straddling limit=65436, and sLong at [65441, 65541)
+		// extending past the 64 KiB chunk boundary.
+		input := strings.Repeat("A", 65434) + "OVERLAP" + sLong + "TAIL"
+		got, truncated, err := readRedactedBounded(ctx, strings.NewReader(input), 128*1024, scrubber)
+		if err != nil {
+			t.Fatalf("readRedactedBounded error: %v", err)
+		}
+		if truncated {
+			t.Fatalf("expected truncated=false, got true")
+		}
+		want := scrubber.Redact(input)
+		if got != want {
+			t.Fatalf("cross-chunk overlapping secrets mismatch: len(got)=%d len(want)=%d", len(got), len(want))
+		}
+	})
+
+	t.Run("secret containing mask token is not double-redacted across chunks", func(t *testing.T) {
+		s := "abc***def" // 9 bytes
+		scrubber := NewSecretScrubber(s)
+
+		// "abc" + s + "def" ends exactly at byte 65536; single-pass Redact produces "abc***def"
+		// which must not be re-redacted on the next chunk.
+		input := strings.Repeat("A", 65521) + "abc" + s + "def" + strings.Repeat("B", 100)
+		got, truncated, err := readRedactedBounded(ctx, strings.NewReader(input), 128*1024, scrubber)
+		if err != nil {
+			t.Fatalf("readRedactedBounded error: %v", err)
+		}
+		if truncated {
+			t.Fatalf("expected truncated=false, got true")
+		}
+		want := scrubber.Redact(input)
+		if got != want {
+			t.Fatalf("mask-containing secret mismatch: len(got)=%d len(want)=%d", len(got), len(want))
+		}
+	})
+
+	t.Run("repeating-character secret makes forward progress across chunks", func(t *testing.T) {
+		const secret = "AAAAAAAA"
+		scrubber := NewSecretScrubber(secret)
+		input := strings.Repeat("A", 128*1024+5)
+		got, truncated, err := readRedactedBounded(ctx, strings.NewReader(input), 256*1024, scrubber)
+		if err != nil {
+			t.Fatalf("readRedactedBounded error: %v", err)
+		}
+		if truncated {
+			t.Fatalf("expected truncated=false, got true")
+		}
+		want := scrubber.Redact(input)
+		if got != want {
+			t.Fatalf("repeating-character secret mismatch: len(got)=%d len(want)=%d", len(got), len(want))
+		}
+	})
 }
 
 func TestExecRunStripsAPIKeysAndRedactsOutputAndWidensStreamCap(t *testing.T) {
@@ -412,7 +494,7 @@ func main() {
 	// 3. Large stdout (512 KiB > old 256 KiB cap) succeeds untruncated inside the window by default,
 	// and timeoutMs > 5m (e.g. 600000ms) is accepted without error.
 	rLarge, err := sess.Submit(ctx, mode.Request{
-		Code: `const res = await require("exec").run(inputs.bin, ["large"], { timeoutMs: 600000 }); ({ len: res.stdout.length, truncated: res.stdoutTruncated })`,
+		Code:   `const res = await require("exec").run(inputs.bin, ["large"], { timeoutMs: 600000 }); ({ len: res.stdout.length, truncated: res.stdoutTruncated })`,
 		Inputs: map[string]any{"bin": binPath},
 	})
 	if err != nil {

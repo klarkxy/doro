@@ -110,6 +110,32 @@ func BenchmarkReadRedactedBounded(b *testing.B) {
 					}
 				}
 			})
+			if numSecrets > 0 {
+				// Embed secrets periodically (every 16 KiB, including across 64 KiB chunk boundaries)
+				// to benchmark actual match-and-replace allocation and throughput.
+				hitData := append([]byte(nil), data...)
+				expectedShrink := 0
+				for off, idx := 16*1024-10, 0; off+len(secrets[0]) < len(hitData); off, idx = off+16*1024, idx+1 {
+					sec := secrets[idx%len(secrets)]
+					copy(hitData[off:], sec)
+					expectedShrink += len(sec) - len(SecretMask)
+				}
+				wantLen := len(hitData) - expectedShrink
+				b.Run(fmt.Sprintf("%s/%dsecrets_hits", sz.name, numSecrets), func(b *testing.B) {
+					b.SetBytes(int64(len(hitData)))
+					b.ReportAllocs()
+					b.ResetTimer()
+					for b.Loop() {
+						out, truncated, err := readRedactedBounded(ctx, bytes.NewReader(hitData), len(hitData), scrubber)
+						if err != nil {
+							b.Fatal(err)
+						}
+						if truncated || len(out) != wantLen {
+							b.Fatalf("unexpected hit result: truncated=%v len=%d want=%d", truncated, len(out), wantLen)
+						}
+					}
+				})
+			}
 		}
 	}
 }

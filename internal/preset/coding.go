@@ -460,20 +460,11 @@ func readRedactedBounded(ctx context.Context, r io.Reader, maxBytes int, secrets
 		if n > 0 {
 			totalRawRead += int64(n)
 			pending = append(pending, chunk[:n]...)
-			redacted := secrets.Redact(string(pending))
-			pending = append(pending[:0], redacted...)
-
-			safeEnd := len(pending) - lookahead
-			if safeEnd > 0 {
-				minSafe := max(0, safeEnd-(utf8.UTFMax-1))
-				for safeEnd > minSafe && !utf8.RuneStart(pending[safeEnd]) {
-					safeEnd--
-				}
-				if safeEnd > 0 {
-					out = append(out, pending[:safeEnd]...)
-					remaining := copy(pending, pending[safeEnd:])
-					pending = pending[:remaining]
-				}
+			var consumed int
+			out, consumed = secrets.appendRedactedWindowPrefix(out, pending, lookahead)
+			if consumed > 0 {
+				remaining := copy(pending, pending[consumed:])
+				pending = pending[:remaining]
 			}
 		}
 		if err != nil {
@@ -486,12 +477,11 @@ func readRedactedBounded(ctx context.Context, r io.Reader, maxBytes int, secrets
 	}
 
 	if len(out) <= maxBytes && len(pending) > 0 {
+		tail := secrets.Redact(string(pending))
 		if hitCap && !hitEOF {
-			tail := secrets.RedactTrailingPrefix(string(pending))
-			out = append(out, tail...)
-		} else {
-			out = append(out, pending...)
+			tail = secrets.RedactTrailingPrefix(tail)
 		}
+		out = append(out, tail...)
 	}
 	truncated := !hitEOF
 	if len(out) > maxBytes {

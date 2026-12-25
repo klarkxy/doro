@@ -1,9 +1,11 @@
 package preset
 
 import (
+	"bytes"
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 const (
@@ -57,6 +59,7 @@ type SecretScrubber struct {
 	mu           sync.RWMutex
 	values       map[string]struct{}
 	sorted       []string // unique secret values (>= MinRedactSecretLen) sorted by descending length
+	sortedBytes  [][]byte // byte-slice view of sorted for zero-allocation scanning
 	hasMultiline bool
 }
 
@@ -195,7 +198,12 @@ func (s *SecretScrubber) rebuildSortedLocked() {
 		}
 		return strings.Compare(a, b)
 	})
+	outBytes := make([][]byte, len(out))
+	for i, v := range out {
+		outBytes[i] = []byte(v)
+	}
 	s.sorted = out
+	s.sortedBytes = outBytes
 }
 
 // ScrubEnv returns a new environment slice derived from base with all
@@ -330,4 +338,215 @@ func (s *SecretScrubber) RedactTrailingPrefix(text string) string {
 		return text[:len(text)-longestPrefix] + SecretMask
 	}
 	return text
+}
+
+type redactPiece struct {
+	text     string
+	rawStart int
+	rawEnd   int
+	masked   bool
+}
+
+func alignUTF8WindowCut(raw []byte, minPos, limit int) int {
+	cut := limit
+	minSafe := max(minPos, cut-(utf8.UTFMax-1))
+	for cut > minSafe && !utf8.RuneStart(raw[cut]) {
+		cut--
+	}
+	return cut
+}
+
+func replaceRedactPieces(pieces []redactPiece, cur, secret string) ([]redactPiece, string) {
+	nextPieces := make([]redactPiece, 0, len(pieces)+4)
+	var nextCur strings.Builder
+	nextCur.Grow(len(cur))
+
+	pIdx := 0
+	pStartInCur := 0
+	pOff := 0
+	searchPos := 0
+
+	emitSlice := func(p redactPiece, from, to int) {
+		if from >= to {
+			return
+		}
+		if p.masked {
+			nextPieces = append(nextPieces, redactPiece{
+				text:     p.text[from:to],
+				rawStart: p.rawStart,
+				rawEnd:   p.rawEnd,
+				masked:   true,
+			})
+		} else {
+			nextPieces = append(nextPieces, redactPiece{
+				text:     p.text[from:to],
+				rawStart: p.rawStart + from,
+				rawEnd:   p.rawStart + to,
+				masked:   false,
+			})
+		}
+		nextCur.WriteString(p.text[from:to])
+	}
+
+	for {
+		rel := strings.Index(cur[searchPos:], secret)
+		if rel < 0 {
+			break
+		}
+		mStart := searchPos + rel
+		mEnd := mStart + len(secret)
+
+		for pIdx < len(pieces) && pStartInCur+len(pieces[pIdx].text) <= mStart {
+			emitSlice(pieces[pIdx], pOff, len(pieces[pIdx].text))
+			pStartInCur += len(pieces[pIdx].text)
+			pIdx++
+			pOff = 0
+		}
+
+		startP := pieces[pIdx]
+		startInP := mStart - pStartInCur
+		emitSlice(startP, pOff, startInP)
+
+		matchRawStart := startP.rawStart + startInP
+		if startP.masked {
+			matchRawStart = startP.rawStart
+		}
+
+		for pIdx < len(pieces) && pStartInCur+len(pieces[pIdx].text) < mEnd {
+			pStartInCur += len(pieces[pIdx].text)
+			pIdx++
+			pOff = 0
+		}
+
+		endP := pieces[pIdx]
+		endInP := mEnd - pStartInCur
+		matchRawEnd := endP.rawStart + endInP
+		if endP.masked {
+			matchRawEnd = endP.rawEnd
+		}
+		if endInP == len(endP.text) {
+			pStartInCur += len(endP.text)
+			pIdx++
+			pOff = 0
+		} else {
+			pOff = endInP
+		}
+
+		nextPieces = append(nextPieces, redactPiece{
+			text:     SecretMask,
+			rawStart: matchRawStart,
+			rawEnd:   matchRawEnd,
+			masked:   true,
+		})
+		nextCur.WriteString(SecretMask)
+		searchPos = mEnd
+	}
+
+	for pIdx < len(pieces) {
+		emitSlice(pieces[pIdx], pOff, len(pieces[pIdx].text))
+		pStartInCur += len(pieces[pIdx].text)
+		pIdx++
+		pOff = 0
+	}
+
+	return nextPieces, nextCur.String()
+}
+
+// appendRedactedWindowPrefix redacts a safe prefix of raw (which must hold
+// unredacted bytes) while keeping at least max(lookahead, MaxSecretLen) raw
+// bytes uncommitted so that cross-chunk overlapping/nested secrets are never
+// corrupted by shorter inner matches and emitted "***" masks are never re-fed
+// into Redact.
+//
+// It appends the redacted prefix to dst and returns the updated slice along
+// with the number of raw bytes consumed from raw.
+func (s *SecretScrubber) appendRedactedWindowPrefix(dst, raw []byte, lookahead int) ([]byte, int) {
+	if s == nil {
+		if len(raw) <= lookahead {
+			return dst, 0
+		}
+		cut := alignUTF8WindowCut(raw, 0, len(raw)-lookahead)
+		return append(dst, raw[:cut]...), cut
+	}
+
+	s.mu.RLock()
+	vals := slices.Clone(s.sorted)
+	valsBytes := slices.Clone(s.sortedBytes)
+	s.mu.RUnlock()
+
+	if len(vals) == 0 {
+		if len(raw) <= lookahead {
+			return dst, 0
+		}
+		cut := alignUTF8WindowCut(raw, 0, len(raw)-lookahead)
+		return append(dst, raw[:cut]...), cut
+	}
+
+	holdback := max(lookahead, len(vals[0]))
+	if len(raw) <= holdback {
+		return dst, 0
+	}
+	limit := len(raw) - holdback
+
+	matched := false
+	for _, sb := range valsBytes {
+		if bytes.Contains(raw, sb) {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		cut := alignUTF8WindowCut(raw, 0, limit)
+		return append(dst, raw[:cut]...), cut
+	}
+
+	rawStr := string(raw)
+	pieces := []redactPiece{{
+		text:     rawStr,
+		rawStart: 0,
+		rawEnd:   len(raw),
+		masked:   false,
+	}}
+	cur := rawStr
+	for _, secret := range vals {
+		if !strings.Contains(cur, secret) {
+			continue
+		}
+		pieces, cur = replaceRedactPieces(pieces, cur, secret)
+	}
+
+	stopIdx := 0
+	for stopIdx < len(pieces) && pieces[stopIdx].rawEnd <= limit {
+		stopIdx++
+	}
+	if stopIdx == len(pieces) {
+		for _, p := range pieces {
+			dst = append(dst, p.text...)
+		}
+		return dst, len(raw)
+	}
+
+	stopP := pieces[stopIdx]
+	if !stopP.masked {
+		cut := alignUTF8WindowCut(raw, stopP.rawStart, limit)
+		for i := 0; i < stopIdx; i++ {
+			dst = append(dst, pieces[i].text...)
+		}
+		if cut > stopP.rawStart {
+			dst = append(dst, stopP.text[:cut-stopP.rawStart]...)
+		}
+		return dst, cut
+	}
+
+	cut := stopP.rawStart
+	for stopIdx > 0 && pieces[stopIdx-1].rawEnd > cut {
+		stopIdx--
+		if pieces[stopIdx].rawStart < cut {
+			cut = pieces[stopIdx].rawStart
+		}
+	}
+	for i := 0; i < stopIdx; i++ {
+		dst = append(dst, pieces[i].text...)
+	}
+	return dst, cut
 }

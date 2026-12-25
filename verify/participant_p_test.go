@@ -318,20 +318,22 @@ func TestVerify_P02(t *testing.T) {
 			}
 
 			// Step 2: Agent processes human's data.
-			var ask1Out any
-			if _, err := win.Submit(context.Background(), tui.SubmitRequest{
+			var ask1Stream strings.Builder
+			ask1Submit, err := win.Submit(context.Background(), tui.SubmitRequest{
 				Actor: "user",
 				Code:  `// compute subtotal and total into summary`,
 			}, func(ev tui.WindowEvent) error {
-				if ev.Type == tui.EventToolCallResult && ev.Actor == "user" && ev.FloorDepth == 0 && ev.ToolResult != nil {
-					ask1Out = ev.ToolResult.Result
+				if ev.Type == tui.EventTextDelta {
+					ask1Stream.WriteString(ev.Text)
 				}
 				return nil
-			}); err != nil {
+			})
+			if err != nil {
 				t.Fatalf("agent process ledger: %v", err)
 			}
-			if ask1Out != "INITIAL_TOTAL=66" {
-				t.Fatalf("ask1 reply = %#v, want INITIAL_TOTAL=66", ask1Out)
+			ask1Rec, ok := win.Record().Get(int64(ask1Submit.TurnIndex))
+			if !ok || !ask1Rec.HasResult || ask1Rec.Result != "INITIAL_TOTAL=66" || ask1Stream.String() != "INITIAL_TOTAL=66" {
+				t.Fatalf("ask1 reply = record:%#v stream:%q, want INITIAL_TOTAL=66", ask1Rec.Result, ask1Stream.String())
 			}
 
 			// Step 3: Human edits live value and inspects Agent's `summary`.
@@ -353,20 +355,22 @@ func TestVerify_P02(t *testing.T) {
 			}
 
 			// Step 4: Agent continues computing on the human-edited live value.
-			var ask2Out any
-			if _, err := win.Submit(context.Background(), tui.SubmitRequest{
+			var ask2Stream strings.Builder
+			ask2Submit, err := win.Submit(context.Background(), tui.SubmitRequest{
 				Actor: "user",
 				Code:  `// recompute on edited ledger and compute delta`,
 			}, func(ev tui.WindowEvent) error {
-				if ev.Type == tui.EventToolCallResult && ev.Actor == "user" && ev.FloorDepth == 0 && ev.ToolResult != nil {
-					ask2Out = ev.ToolResult.Result
+				if ev.Type == tui.EventTextDelta {
+					ask2Stream.WriteString(ev.Text)
 				}
 				return nil
-			}); err != nil {
+			})
+			if err != nil {
 				t.Fatalf("agent recompute: %v", err)
 			}
-			if ask2Out != "UPDATED_TOTAL=120 DELTA=54" {
-				t.Fatalf("ask2 reply = %#v, want UPDATED_TOTAL=120 DELTA=54", ask2Out)
+			ask2Rec, ok := win.Record().Get(int64(ask2Submit.TurnIndex))
+			if !ok || !ask2Rec.HasResult || ask2Rec.Result != "UPDATED_TOTAL=120 DELTA=54" || ask2Stream.String() != "UPDATED_TOTAL=120 DELTA=54" {
+				t.Fatalf("ask2 reply = record:%#v stream:%q, want UPDATED_TOTAL=120 DELTA=54", ask2Rec.Result, ask2Stream.String())
 			}
 
 			// Step 5: Human reads Agent's newly bound variables directly in live VM.
@@ -557,20 +561,22 @@ func TestVerify_P03(t *testing.T) {
 			}
 
 			// 2. Execute legitimate nested user -> doro -> user.ask plus direct doro self-ask & indirect cycle.
-			var askRes any
-			if _, err := win.Submit(context.Background(), tui.SubmitRequest{
+			var askStream strings.Builder
+			askSubmit, err := win.Submit(context.Background(), tui.SubmitRequest{
 				Actor: "user",
 				Code:  `// run nested ask and cycle checks`,
 			}, func(ev tui.WindowEvent) error {
-				if ev.Type == tui.EventToolCallResult && ev.Actor == "user" && ev.FloorDepth == 0 && ev.ToolResult != nil {
-					askRes = ev.ToolResult.Result
+				if ev.Type == tui.EventTextDelta {
+					askStream.WriteString(ev.Text)
 				}
 				return nil
-			}); err != nil {
+			})
+			if err != nil {
 				t.Fatalf("nested ask turn: %v", err)
 			}
-			if askRes != "P03_OK" {
-				t.Fatalf("askRes = %#v, want P03_OK", askRes)
+			askRec, ok := win.Record().Get(int64(askSubmit.TurnIndex))
+			if !ok || !askRec.HasResult || askRec.Result != "P03_OK" || askStream.String() != "P03_OK" {
+				t.Fatalf("askRes = record:%#v stream:%q, want P03_OK", askRec.Result, askStream.String())
 			}
 			if len(askDepths) != 3 || askDepths[0] != 2 || askDepths[1] != 2 || askDepths[2] != 2 {
 				t.Fatalf("expected nested user.ask floor depths [2 2 2], got %v", askDepths)
@@ -1029,14 +1035,33 @@ func TestVerify_P05(t *testing.T) {
 
 			evalJS := func(code string) any {
 				t.Helper()
-				var res any
-				if _, err := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: code}, func(ev tui.WindowEvent) error {
+				var (
+					res      any
+					hasRes   bool
+					streamed strings.Builder
+				)
+				out, err := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: code}, func(ev tui.WindowEvent) error {
 					if ev.Type == tui.EventToolCallResult && ev.Actor == "user" && ev.FloorDepth == 0 && ev.ToolResult != nil {
 						res = ev.ToolResult.Result
+						hasRes = true
+					} else if ev.Type == tui.EventTextDelta {
+						streamed.WriteString(ev.Text)
 					}
 					return nil
-				}); err != nil {
+				})
+				if err != nil {
 					t.Fatalf("Submit %q: %v", code, err)
+				}
+				if hasRes {
+					return res
+				}
+				// Comment-only doro.ask turns stream via EventTextDelta and suppress
+				// duplicate EventToolCallResult while preserving PublicRecord.
+				if rec, ok := win.Record().Get(int64(out.TurnIndex)); ok && rec.HasResult {
+					if s, ok := rec.Result.(string); ok && streamed.Len() > 0 && s != streamed.String() {
+						t.Fatalf("Submit %q: record %q != streamed %q", code, s, streamed.String())
+					}
+					return rec.Result
 				}
 				return res
 			}

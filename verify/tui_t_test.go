@@ -725,7 +725,7 @@ func TestVerify_T06(t *testing.T) {
 	if code := app.Run([]string{"--no-setup"}); code != 0 {
 		t.Fatalf("folding live window exit=%d stderr=%q", code, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "…已折叠 7 行，_") || !strings.Contains(stdout.String(), "取全部") || !strings.Contains(stdout.String(), "session.show(2)") || !strings.Contains(stdout.String(), "'ROW_9'") {
+	if !strings.Contains(stdout.String(), "…已折叠 7 行，_2 取全部") || !strings.Contains(stdout.String(), "'ROW_9'") {
 		t.Fatalf("folding live window output mismatch:\n%s", stdout.String())
 	}
 

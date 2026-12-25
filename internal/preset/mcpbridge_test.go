@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -487,19 +488,49 @@ func TestMCPBridgeConnectBoundedConcurrency(t *testing.T) {
 
 func TestMCPBridgeConnectFailFastAndCleanup(t *testing.T) {
 	var healthyClosed atomic.Bool
-	healthy := startDelayedMockStreamableMCPServer(t, 0, 0, func(r *http.Request) {
+	healthyInitialized := make(chan struct{})
+	var healthyInitOnce sync.Once
+	healthySrv := mcp.NewServer(&mcp.Implementation{
+		Name:    "mock-healthy",
+		Version: "1.0.0",
+	}, nil)
+	healthyHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
+		return healthySrv
+	}, nil)
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
 			healthyClosed.Store(true)
 		}
-	})
+		healthyHandler.ServeHTTP(w, r)
+		// The second POST during MCP Streamable HTTP handshake carries Mcp-Session-Id
+		// (notifications/initialized). Flush and signal once it completes.
+		if r.Method == http.MethodPost && r.Header.Get("Mcp-Session-Id") != "" {
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			healthyInitOnce.Do(func() { close(healthyInitialized) })
+		}
+	}))
+	t.Cleanup(healthy.Close)
 
 	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Brief delay so healthy server finishes connecting before failure triggers cleanup.
-		timer := time.NewTimer(100 * time.Millisecond)
+		// Wait for healthy server's initialization handshake to complete before failing
+		// so cleanup of already-established sessions is deterministically exercised.
+		waitTimer := time.NewTimer(5 * time.Second)
+		defer waitTimer.Stop()
 		select {
-		case <-timer.C:
+		case <-healthyInitialized:
+		case <-waitTimer.C:
 		case <-r.Context().Done():
-			timer.Stop()
+			return
+		}
+		// Allow healthy's client goroutine to finish reading the initialized response
+		// and store the established session before triggering cancellation.
+		graceTimer := time.NewTimer(20 * time.Millisecond)
+		defer graceTimer.Stop()
+		select {
+		case <-graceTimer.C:
+		case <-r.Context().Done():
 			return
 		}
 		http.Error(w, "boom secret=sk-fail-fast-secret", http.StatusInternalServerError)
@@ -641,8 +672,13 @@ func TestMCPBridgeConnectDeterministicValidation(t *testing.T) {
 }
 
 func TestMCPBridgeConnectPreCancelledContext(t *testing.T) {
-	ts1 := startDelayedMockStreamableMCPServer(t, 200*time.Millisecond, 0, nil)
-	ts2 := startDelayedMockStreamableMCPServer(t, 200*time.Millisecond, 0, nil)
+	var hits atomic.Int64
+	ts1 := startDelayedMockStreamableMCPServer(t, 200*time.Millisecond, 0, func(*http.Request) {
+		hits.Add(1)
+	})
+	ts2 := startDelayedMockStreamableMCPServer(t, 200*time.Millisecond, 0, func(*http.Request) {
+		hits.Add(1)
+	})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -659,6 +695,12 @@ func TestMCPBridgeConnectPreCancelledContext(t *testing.T) {
 	}
 	if err == nil {
 		t.Fatalf("expected error for cancelled context")
+	}
+	if !strings.Contains(err.Error(), context.Canceled.Error()) {
+		t.Errorf("expected context canceled error, got: %v", err)
+	}
+	if hits.Load() != 0 {
+		t.Errorf("expected 0 server requests for pre-cancelled context, got %d", hits.Load())
 	}
 	if elapsed > time.Second {
 		t.Errorf("cancelled connect took %v, expected prompt exit", elapsed)

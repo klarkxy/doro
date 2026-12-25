@@ -211,6 +211,13 @@ func ConnectMCPBridgeWithOptions(ctx context.Context, specs []MCPServerSpec, opt
 		}
 	}
 
+	formatConnectErr := func(p preparedMCPServer, err error) error {
+		return fmt.Errorf("connect downstream MCP server %q (%s): %s", p.spec.Name, p.redacted, secrets.Redact(redactURLInText(err.Error(), p.spec.URL, p.redacted)))
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, formatConnectErr(prepared[0], err)
+	}
+
 	groupCtx, cancelGroup := context.WithCancel(ctx)
 	defer cancelGroup()
 
@@ -227,9 +234,6 @@ func ConnectMCPBridgeWithOptions(ctx context.Context, specs []MCPServerSpec, opt
 			firstErr = err
 			cancelGroup()
 		})
-	}
-	formatConnectErr := func(p preparedMCPServer, err error) error {
-		return fmt.Errorf("connect downstream MCP server %q (%s): %s", p.spec.Name, p.redacted, secrets.Redact(redactURLInText(err.Error(), p.spec.URL, p.redacted)))
 	}
 
 	for i, item := range prepared {

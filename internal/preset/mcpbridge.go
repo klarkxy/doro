@@ -19,6 +19,7 @@ import (
 
 const (
 	defaultMCPConnectTimeout = 15 * time.Second
+	maxMCPConnectConcurrency = 8
 	// DefaultMaxMCPResultBytes is the default per-call result size safety valve (16 MiB).
 	DefaultMaxMCPResultBytes = 16 * 1024 * 1024
 	maxMCPToolsPages         = 32
@@ -183,48 +184,112 @@ func ConnectMCPBridgeWithOptions(ctx context.Context, specs []MCPServerSpec, opt
 		childEnv = defaultNestedChildEnv
 	}
 
-	bridge := &MCPBridge{
-		sessions:       make(map[string]mcpServerEntry, len(specs)),
-		names:          make([]string, 0, len(specs)),
-		maxResultBytes: maxBytes,
-		secrets:        secrets,
+	type preparedMCPServer struct {
+		spec      MCPServerSpec
+		transport mcp.Transport
+		redacted  string
 	}
-
-	for _, spec := range specs {
+	prepared := make([]preparedMCPServer, len(specs))
+	seen := make(map[string]struct{}, len(specs))
+	for i, spec := range specs {
 		if !isValidPresetName(spec.Name) {
-			_ = bridge.Close()
 			return nil, fmt.Errorf("invalid MCP server name %q", spec.Name)
 		}
-		if _, dup := bridge.sessions[spec.Name]; dup {
-			_ = bridge.Close()
+		if _, dup := seen[spec.Name]; dup {
 			return nil, fmt.Errorf("duplicate MCP server name %q", spec.Name)
 		}
+		seen[spec.Name] = struct{}{}
 
 		transport, err := buildMCPTransport(spec, childEnv, secrets)
 		if err != nil {
-			_ = bridge.Close()
 			return nil, err
 		}
-
-		connCtx, cancel := context.WithTimeout(ctx, defaultMCPConnectTimeout)
-		client := mcp.NewClient(&mcp.Implementation{
-			Name:    "doro-mcp-bridge",
-			Version: "v0.1.0",
-		}, nil)
-		cs, err := client.Connect(connCtx, transport, nil)
-		cancel()
-		if err != nil {
-			_ = bridge.Close()
-			redacted := spec.RedactedEndpoint()
-			return nil, fmt.Errorf("connect downstream MCP server %q (%s): %s", spec.Name, redacted, secrets.Redact(redactURLInText(err.Error(), spec.URL, redacted)))
+		prepared[i] = preparedMCPServer{
+			spec:      spec,
+			transport: transport,
+			redacted:  spec.RedactedEndpoint(),
 		}
+	}
 
-		bridge.sessions[spec.Name] = mcpServerEntry{
-			session:  cs,
-			rawURL:   spec.URL,
-			redacted: spec.RedactedEndpoint(),
+	groupCtx, cancelGroup := context.WithCancel(ctx)
+	defer cancelGroup()
+
+	sem := make(chan struct{}, maxMCPConnectConcurrency)
+	sessions := make([]*mcp.ClientSession, len(prepared))
+
+	var (
+		wg       sync.WaitGroup
+		errOnce  sync.Once
+		firstErr error
+	)
+	recordErr := func(err error) {
+		errOnce.Do(func() {
+			firstErr = err
+			cancelGroup()
+		})
+	}
+	formatConnectErr := func(p preparedMCPServer, err error) error {
+		return fmt.Errorf("connect downstream MCP server %q (%s): %s", p.spec.Name, p.redacted, secrets.Redact(redactURLInText(err.Error(), p.spec.URL, p.redacted)))
+	}
+
+	for i, item := range prepared {
+		wg.Add(1)
+		go func(idx int, p preparedMCPServer) {
+			defer wg.Done()
+
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-groupCtx.Done():
+				recordErr(formatConnectErr(p, groupCtx.Err()))
+				return
+			}
+
+			if err := groupCtx.Err(); err != nil {
+				recordErr(formatConnectErr(p, err))
+				return
+			}
+
+			connCtx, cancel := context.WithTimeout(groupCtx, defaultMCPConnectTimeout)
+			client := mcp.NewClient(&mcp.Implementation{
+				Name:    "doro-mcp-bridge",
+				Version: "v0.1.0",
+			}, nil)
+			cs, err := client.Connect(connCtx, p.transport, nil)
+			cancel()
+			if err != nil {
+				recordErr(formatConnectErr(p, err))
+				return
+			}
+			sessions[idx] = cs
+		}(i, item)
+	}
+	wg.Wait()
+
+	if firstErr != nil {
+		opened := make([]*mcp.ClientSession, 0, len(sessions))
+		for _, cs := range sessions {
+			if cs != nil {
+				opened = append(opened, cs)
+			}
 		}
-		bridge.names = append(bridge.names, spec.Name)
+		_ = closeSessionsConcurrently(opened)
+		return nil, firstErr
+	}
+
+	bridge := &MCPBridge{
+		sessions:       make(map[string]mcpServerEntry, len(prepared)),
+		names:          make([]string, 0, len(prepared)),
+		maxResultBytes: maxBytes,
+		secrets:        secrets,
+	}
+	for i, p := range prepared {
+		bridge.sessions[p.spec.Name] = mcpServerEntry{
+			session:  sessions[i],
+			rawURL:   p.spec.URL,
+			redacted: p.redacted,
+		}
+		bridge.names = append(bridge.names, p.spec.Name)
 	}
 
 	slices.Sort(bridge.names)
@@ -355,7 +420,7 @@ func (b *MCPBridge) Close() error {
 	if b == nil {
 		return nil
 	}
-	var errs []error
+	var closeErr error
 	b.closeOnce.Do(func() {
 		b.mu.Lock()
 		b.closed = true
@@ -366,12 +431,28 @@ func (b *MCPBridge) Close() error {
 		}
 		b.mu.Unlock()
 
-		for _, cs := range sessions {
-			if err := cs.Close(); err != nil {
-				errs = append(errs, err)
-			}
-		}
+		closeErr = closeSessionsConcurrently(sessions)
 	})
+	return closeErr
+}
+
+func closeSessionsConcurrently(sessions []*mcp.ClientSession) error {
+	switch len(sessions) {
+	case 0:
+		return nil
+	case 1:
+		return sessions[0].Close()
+	}
+	errs := make([]error, len(sessions))
+	var wg sync.WaitGroup
+	for i, cs := range sessions {
+		wg.Add(1)
+		go func(idx int, s *mcp.ClientSession) {
+			defer wg.Done()
+			errs[idx] = s.Close()
+		}(i, cs)
+	}
+	wg.Wait()
 	return errors.Join(errs...)
 }
 

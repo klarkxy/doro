@@ -1952,3 +1952,91 @@ func TestExportJS_NestedTurnsCommentedAuditAndReplayable(t *testing.T) {
 		t.Fatalf("replay asked = %v, want [\"double base and confirm\"]", asked)
 	}
 }
+
+func TestHostBridgeRestoreSlotsPreservesConstMutability(t *testing.T) {
+	key := host.SessionKey{Namespace: "test", Name: "const-restore"}
+	bridge := NewHostBridge(key, mode.Options{})
+	store, err := host.NewFileArchiveStore(host.FileArchiveStoreConfig{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("NewFileArchiveStore: %v", err)
+	}
+	mgr, err := host.NewManager(host.Config{
+		DisableReaper: true,
+		VMFactory:     bridge.VMFactory(),
+		ArchiveStore:  store,
+	})
+	if err != nil {
+		t.Fatalf("host.NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	ctx := context.Background()
+	if _, err := mgr.Acquire(ctx, key, host.AcquireOptions{CWD: t.TempDir()}); err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	ctrl := mgr.SessionControl(key)
+	win, err := New(Config{
+		HostBridge:         bridge,
+		HostSessionControl: ctrl,
+		UserAsker:          UnattendedUserAsker("test"),
+	})
+	if err != nil {
+		t.Fatalf("window.New: %v", err)
+	}
+	defer win.Close()
+
+	if _, err := win.Submit(ctx, tui.SubmitRequest{
+		Actor: "user",
+		Code:  `const fixedVal = 42; let mutableVal = 10; ({ fixedVal, mutableVal })`,
+	}, nil); err != nil {
+		t.Fatalf("define bindings: %v", err)
+	}
+
+	if _, err := mgr.Archive(ctx, key, host.ArchiveReasonManual); err != nil {
+		t.Fatalf("mgr.Archive: %v", err)
+	}
+	if _, err := mgr.Acquire(ctx, key, host.AcquireOptions{}); err != nil {
+		t.Fatalf("mgr.Acquire after archive: %v", err)
+	}
+	if _, err := win.Submit(ctx, tui.SubmitRequest{
+		Actor: "user",
+		Code:  `await session.restore(["fixedVal", "mutableVal"])`,
+	}, nil); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+
+	var got map[string]any
+	if _, err := win.Submit(ctx, tui.SubmitRequest{
+		Actor: "user",
+		Code: `
+let constReassignErr = "";
+try {
+  fixedVal = 99;
+} catch (e) {
+  constReassignErr = e && e.name ? e.name + ": " + e.message : String(e);
+}
+mutableVal = 20;
+({ fixedVal, mutableVal, constReassignErr })
+`,
+	}, func(ev tui.WindowEvent) error {
+		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+			if m, ok := ev.ToolResult.Result.(map[string]any); ok {
+				got = m
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify restored mutability: %v", err)
+	}
+
+	if got == nil {
+		t.Fatalf("expected object result from mutability check")
+	}
+	if got["fixedVal"] != int64(42) || got["mutableVal"] != int64(20) {
+		t.Fatalf("unexpected values after restore: %+v", got)
+	}
+	errStr, _ := got["constReassignErr"].(string)
+	if !strings.Contains(errStr, "TypeError") {
+		t.Fatalf("expected TypeError when reassigning restored const binding, got %q (result=%+v)", errStr, got)
+	}
+}

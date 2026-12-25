@@ -647,6 +647,7 @@ func (v *bridgedHostVM) RestoreSlots(ctx context.Context, values map[string]json
 		return host.RestoreReport{}, err
 	}
 
+	isConstByName := host.RestoreConstMapFromContext(ctx)
 	names := make([]string, 0, len(values))
 	for name := range values {
 		names = append(names, name)
@@ -658,6 +659,9 @@ func (v *bridgedHostVM) RestoreSlots(ctx context.Context, values map[string]json
 		Values:   make(map[string]any, len(names)),
 	}
 	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return rep, err
+		}
 		raw := values[name]
 		if isReservedWindowGlobal(name) {
 			rep.Skipped = append(rep.Skipped, host.SkippedBinding{
@@ -666,7 +670,15 @@ func (v *bridgedHostVM) RestoreSlots(ctx context.Context, values map[string]json
 			})
 			continue
 		}
-		if err := v.sess.RestoreBindingWithContext(ctx, name, raw, false); err != nil {
+		if err := v.sess.RestoreBindingWithContext(ctx, name, raw, isConstByName[name]); err != nil {
+			if errors.Is(err, mode.ErrClosed) ||
+				errors.Is(err, mode.ErrBusy) ||
+				errors.Is(err, mode.ErrTimeout) ||
+				errors.Is(err, mode.ErrInterrupted) ||
+				errors.Is(err, context.Canceled) ||
+				errors.Is(err, context.DeadlineExceeded) {
+				return rep, err
+			}
 			rep.Skipped = append(rep.Skipped, host.SkippedBinding{
 				Name:   name,
 				Reason: err.Error(),

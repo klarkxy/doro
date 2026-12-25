@@ -848,6 +848,83 @@ console.log("ALSO_MUST_NOT_RUN");
 	}
 }
 
+func TestRunUnattendedUserGlobal(t *testing.T) {
+	wsDir := t.TempDir()
+	emptyEnv := func(string) string { return "" }
+
+	script := `
+const hasUser = typeof user === "object" && user !== null && typeof user.ask === "function";
+const frozen = Object.isFrozen(user);
+const keys = Object.keys(user).sort();
+const status = user.status();
+let askErr = "";
+try {
+  await user.ask("Proceed?");
+} catch (e) {
+  askErr = e && e.message ? e.message : String(e);
+}
+let secretErr = "";
+try {
+  await user.ask("Token?", { secret: true });
+} catch (e) {
+  secretErr = e && e.message ? e.message : String(e);
+}
+const mods = require.available();
+({ hasUser, frozen, keys, name: user.name, status, askErr, secretErr, mods })
+`
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		wantMods int
+	}{
+		{name: "default_coding", args: []string{"run", "--json", "-"}},
+		{name: "zero_module_no_trust", args: []string{"run", "--trust-mode=false", "--json", "-"}, wantMods: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app, stdout, stderr := newTestApp(script, emptyEnv)
+			app.WorkDir = wsDir
+			if code := app.Run(tc.args); code != ExitOK {
+				t.Fatalf("doro %v returned %d, want 0 (stdout=%q stderr=%q)", tc.args, code, stdout.String(), stderr.String())
+			}
+			var receipt mode.Result
+			if err := json.Unmarshal(stdout.Bytes(), &receipt); err != nil {
+				t.Fatalf("unmarshal receipt: %v (raw=%q)", err, stdout.String())
+			}
+			if receipt.TurnSeq != 1 {
+				t.Fatalf("TurnSeq = %d, want 1 (silent bootstrap)", receipt.TurnSeq)
+			}
+			m, ok := receipt.Value.(map[string]any)
+			if !ok {
+				t.Fatalf("expected object result, got %#v", receipt.Value)
+			}
+			if m["hasUser"] != true || m["frozen"] != true || m["name"] != "user" {
+				t.Fatalf("unexpected user object properties: %+v", m)
+			}
+			statusMap, _ := m["status"].(map[string]any)
+			if statusMap["name"] != "user" || statusMap["kind"] != "human" || statusMap["available"] != false {
+				t.Fatalf("unexpected user.status(): %+v", statusMap)
+			}
+			askErr, _ := m["askErr"].(string)
+			if !strings.Contains(strings.ToLower(askErr), "unattended") {
+				t.Fatalf("user.ask() error = %q, want unattended error", askErr)
+			}
+			secretErr, _ := m["secretErr"].(string)
+			if !strings.Contains(strings.ToLower(secretErr), "secret") {
+				t.Fatalf("user.ask({secret:true}) error = %q, want secret unsupported error", secretErr)
+			}
+			mods, _ := m["mods"].([]any)
+			for _, item := range mods {
+				if item == internalRunUserModuleName {
+					t.Fatalf("internal module %q leaked into require.available(): %v", internalRunUserModuleName, mods)
+				}
+			}
+			if tc.name == "zero_module_no_trust" && len(mods) != tc.wantMods {
+				t.Fatalf("zero-module mode require.available() = %v, want empty", mods)
+			}
+		})
+	}
+}
+
 type callbackWriter struct {
 	mu      sync.Mutex
 	buf     bytes.Buffer

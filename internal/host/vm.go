@@ -143,7 +143,7 @@ func (m *ModeVM) RestoreSlots(ctx context.Context, values map[string]json.RawMes
 		return RestoreReport{}, err
 	}
 
-	isConstByName := restoreConstMapFromContext(ctx)
+	isConstByName := RestoreConstMapFromContext(ctx)
 	names := make([]string, 0, len(values))
 	for name := range values {
 		names = append(names, name)

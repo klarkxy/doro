@@ -15,8 +15,129 @@ import (
 
 	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/window"
 	"github.com/klarkxy/doro/mode"
 )
+
+const internalRunUserModuleName = "doro/run_user"
+
+// runUserBootstrapJS mounts a read-only frozen global `user` participant in
+// `doro run` so unattended scripts get a catchable window.ErrUnattended when
+// calling `await user.ask(...)` instead of ReferenceError (CLI.md, API.md).
+const runUserBootstrapJS = `"use strict";
+(function () {
+  const u = require("` + internalRunUserModuleName + `");
+  Object.defineProperty(globalThis, "user", {
+    value: Object.freeze({
+      name: u.name,
+      status: u.status,
+      ask: u.ask,
+    }),
+    writable: false,
+    enumerable: true,
+    configurable: false,
+  });
+})();
+`
+
+type runUserOverlayRegistry struct {
+	base    mode.ModuleRegistry
+	exports map[string]any
+}
+
+func (o *runUserOverlayRegistry) LookupNative(name string) (*mode.NativeModule, bool) {
+	if name == internalRunUserModuleName {
+		return &mode.NativeModule{
+			Name:    internalRunUserModuleName,
+			Exports: o.exports,
+		}, true
+	}
+	if o.base != nil {
+		return o.base.LookupNative(name)
+	}
+	return nil, false
+}
+
+func (o *runUserOverlayRegistry) LoadSource(virtualPath string) ([]byte, error) {
+	if o.base != nil {
+		return o.base.LoadSource(virtualPath)
+	}
+	return nil, mode.ErrModuleNotFound
+}
+
+func (o *runUserOverlayRegistry) ListNative() []string {
+	if o.base == nil {
+		return nil
+	}
+	names := slices.Clone(o.base.ListNative())
+	slices.Sort(names)
+	return names
+}
+
+func (o *runUserOverlayRegistry) ListAvailable() []mode.ModuleInfo {
+	if o.base == nil {
+		return nil
+	}
+	if al, ok := o.base.(mode.AvailableLister); ok {
+		return al.ListAvailable()
+	}
+	names := o.ListNative()
+	out := make([]mode.ModuleInfo, 0, len(names))
+	for _, name := range names {
+		desc := ""
+		if nm, ok := o.base.LookupNative(name); ok && nm != nil {
+			desc = nm.Description
+		}
+		out = append(out, mode.ModuleInfo{Name: name, Kind: "native", Description: desc})
+	}
+	return out
+}
+
+func buildRunUserExports() map[string]any {
+	unattended := window.UnattendedUserAsker("run")
+	return map[string]any{
+		"name": "user",
+		"status": mode.NewSyncFunc("user.status", func(_ context.Context, _ []any) (any, error) {
+			return map[string]any{
+				"name":      "user",
+				"kind":      "human",
+				"available": false,
+			}, nil
+		}),
+		"ask": mode.NewFunc("user.ask", func(ctx context.Context, args []any) (any, error) {
+			if len(args) < 1 {
+				return nil, fmt.Errorf("%w: user.ask(question, opts?) requires a question string", mode.ErrInvalidArgument)
+			}
+			question, ok := args[0].(string)
+			if !ok {
+				return nil, fmt.Errorf("%w: user.ask question must be a string", mode.ErrInvalidArgument)
+			}
+			secret := false
+			if len(args) >= 2 && args[1] != nil {
+				opts, ok := args[1].(map[string]any)
+				if !ok {
+					return nil, fmt.Errorf("%w: user.ask options must be an object", mode.ErrInvalidArgument)
+				}
+				if rawSec, exists := opts["secret"]; exists {
+					b, ok := rawSec.(bool)
+					if !ok {
+						return nil, fmt.Errorf("%w: user.ask options.secret must be a boolean", mode.ErrInvalidArgument)
+					}
+					secret = b
+				}
+			}
+			if secret {
+				return nil, window.ErrSecretUnsupported
+			}
+			_, err := unattended(ctx, window.UserAskRequest{
+				FromActor: "run",
+				Question:  question,
+				Secret:    false,
+			})
+			return nil, err
+		}),
+	}
+}
 
 // Exit codes returned by `doro run` and other CLI commands.
 // They distinguish normal completion, script/runtime failures, syntax/CLI/file
@@ -192,6 +313,10 @@ func (a *App) defaultRunScript(ctx context.Context, opts runScriptOptions) int {
 	if opts.Control != nil && modeOpts.OnExit == nil {
 		modeOpts.OnExit = opts.Control.onExit
 	}
+	modeOpts.Modules = &runUserOverlayRegistry{
+		base:    modeOpts.Modules,
+		exports: buildRunUserExports(),
+	}
 
 	sess, err := mode.New(modeOpts)
 	if err != nil {
@@ -199,7 +324,10 @@ func (a *App) defaultRunScript(ctx context.Context, opts runScriptOptions) int {
 	}
 	defer sess.Close()
 
-	if bootRes, err := bootstrapModeSession(ctx, sess, opts.BootstrapScripts); err != nil {
+	bootstrapScripts := make([]string, 0, 1+len(opts.BootstrapScripts))
+	bootstrapScripts = append(bootstrapScripts, runUserBootstrapJS)
+	bootstrapScripts = append(bootstrapScripts, opts.BootstrapScripts...)
+	if bootRes, err := bootstrapModeSession(ctx, sess, bootstrapScripts); err != nil {
 		return emitFailure(bootRes, fmt.Errorf("bootstrap preset globals: %w", err))
 	}
 

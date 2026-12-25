@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -42,12 +43,18 @@ func withRestoreConstMap(ctx context.Context, isConst map[string]bool) context.C
 	return context.WithValue(ctx, restoreConstMapCtxKey{}, isConst)
 }
 
-func restoreConstMapFromContext(ctx context.Context) map[string]bool {
+// RestoreConstMapFromContext returns a copy of the archive binding mutability
+// map (binding name -> isConst) attached to ctx by host.Manager during restore,
+// or nil if none was provided.
+func RestoreConstMapFromContext(ctx context.Context) map[string]bool {
 	if ctx == nil {
 		return nil
 	}
 	m, _ := ctx.Value(restoreConstMapCtxKey{}).(map[string]bool)
-	return m
+	if len(m) == 0 {
+		return nil
+	}
+	return maps.Clone(m)
 }
 
 const (

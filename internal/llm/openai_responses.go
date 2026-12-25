@@ -974,6 +974,16 @@ func (c *openAIResponsesClient) consumeStream(ctx context.Context, body io.Reade
 			Type string `json:"type"`
 		}
 		if err := json.Unmarshal([]byte(data), &envelope); err != nil {
+			if strings.EqualFold(strings.TrimSpace(frame.Event), "error") {
+				redacted := truncateDiagnosticText(RedactSecrets(data, secret), 512)
+				return Response{}, &APIError{
+					Kind:      ErrKindStream,
+					Protocol:  ProtocolOpenAIResponses,
+					RequestID: RedactSecrets(requestID, secret),
+					Message:   redacted,
+					Transient: isTransientTransportMessage(redacted),
+				}
+			}
 			return Response{}, &APIError{
 				Kind:      ErrKindStream,
 				Protocol:  ProtocolOpenAIResponses,

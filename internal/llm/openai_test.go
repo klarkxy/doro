@@ -396,6 +396,14 @@ func TestOpenAIHTTPErrorsAndSecretRedaction(t *testing.T) {
 				retryable: true,
 			},
 			{
+				name: "plain-text SSE event error frame with transient connection lost",
+				chunks: []MockChunk{
+					{Event: "error", Data: `Remote magpie: connection lost mid-reply (http2: client connection lost) for Bearer ` + secret},
+				},
+				wantKind:  ErrKindStream,
+				retryable: true,
+			},
+			{
 				name: "flat data-only type=error frame followed by DONE does not silently succeed",
 				chunks: []MockChunk{
 					{Data: `{"model":"m","choices":[{"index":0,"delta":{"content":"partial"}}]}`},
@@ -473,6 +481,9 @@ func TestOpenAIHTTPErrorsAndSecretRedaction(t *testing.T) {
 				}
 				if IsRetryableError(err) != tc.retryable {
 					t.Fatalf("IsRetryableError(err) = %v, want %v (err=%v)", IsRetryableError(err), tc.retryable, err)
+				}
+				if strings.Contains(err.Error(), secret) {
+					t.Fatalf("error leaked API key: %v", err)
 				}
 			})
 		}

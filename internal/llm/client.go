@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const maxErrorBodyBytes = 64 << 10 // 64 KiB cap for HTTP error diagnostics
@@ -352,6 +353,18 @@ func classifyNumericStatusCode(raw string) (ErrorKind, bool) {
 		return "", false
 	}
 	return kindFromStatus(n), true
+}
+
+func truncateDiagnosticText(raw string, maxBytes int) string {
+	s := strings.TrimSpace(raw)
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "..."
 }
 
 func firstNonEmpty(vals ...string) string {

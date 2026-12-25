@@ -419,6 +419,12 @@ func TestAnthropicHTTPErrorsAndSecretRedaction(t *testing.T) {
 				retryable: true,
 			},
 			{
+				name:      "plain-text event:error with transient connection lost",
+				data:      `Remote magpie: connection lost mid-reply (http2: client connection lost)`,
+				wantKind:  ErrKindStream,
+				retryable: true,
+			},
+			{
 				name:      "model_overloaded server error code",
 				data:      `{"type":"error","error":{"type":"model_overloaded","message":"Model is currently overloaded"}}`,
 				wantKind:  ErrKindServer,

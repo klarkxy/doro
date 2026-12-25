@@ -738,6 +738,15 @@ func (c *openAIClient) consumeStream(ctx context.Context, body io.Reader, compat
 
 		var chunk openAIStreamChunk
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			if strings.EqualFold(strings.TrimSpace(frame.Event), "error") {
+				redacted := truncateDiagnosticText(RedactSecrets(data, secret), 512)
+				return Response{}, &APIError{
+					Kind:      ErrKindStream,
+					Protocol:  ProtocolOpenAI,
+					Message:   redacted,
+					Transient: isTransientTransportMessage(redacted),
+				}
+			}
 			return Response{}, &APIError{
 				Kind:     ErrKindStream,
 				Protocol: ProtocolOpenAI,

@@ -11,12 +11,42 @@ const (
 	ErrKindInterrupted ErrorKind = "InterruptedError"
 )
 
+const (
+	// maxStackFrames is the maximum number of stack frames emitted verbatim
+	// before collapsing middle frames into a single omission marker.
+	maxStackFrames      = 32
+	stackHeadFrameCount = 15
+	stackTailFrameCount = 15
+)
+
 // StackFrame describes a single mapped JS stack frame.
 type StackFrame struct {
 	FuncName string
 	Filename string
 	Line     int // 1-based line in user source (0 if unknown)
 	Column   int // 1-based column in user source (0 if unknown)
+}
+
+func omittedFramesMarker(omitted int) StackFrame {
+	return StackFrame{
+		FuncName: fmt.Sprintf("... (%d frames omitted)", omitted),
+	}
+}
+
+// collapseStackFrames bounds deep stack traces (such as stack overflow from
+// infinite recursion) by keeping the head stackHeadFrameCount frames, a single
+// omission summary marker, and the tail stackTailFrameCount frames whenever
+// len(frames) > maxStackFrames.
+func collapseStackFrames(frames []StackFrame) []StackFrame {
+	if len(frames) <= maxStackFrames {
+		return frames
+	}
+	omitted := len(frames) - stackHeadFrameCount - stackTailFrameCount
+	out := make([]StackFrame, 0, stackHeadFrameCount+1+stackTailFrameCount)
+	out = append(out, frames[:stackHeadFrameCount]...)
+	out = append(out, omittedFramesMarker(omitted))
+	out = append(out, frames[len(frames)-stackTailFrameCount:]...)
+	return out
 }
 
 // EvalError represents a syntax, runtime, or interrupt error with user-source position.

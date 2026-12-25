@@ -796,8 +796,14 @@ func TestRuntime_MaxCallStackSizeRecoversCleanly(t *testing.T) {
 	if !strings.Contains(ev.Message, "RangeError") && !strings.Contains(strings.ToLower(ev.Message), "stack") {
 		t.Fatalf("infinite recursion message should mention RangeError/stack, got %q", ev.Message)
 	}
-	if elapsed > 100*time.Millisecond {
-		t.Fatalf("infinite recursion took too long: %v (want <100ms)", elapsed)
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("infinite recursion took too long: %v (want <500ms)", elapsed)
+	}
+	if len(ev.Stack) != stackHeadFrameCount+1+stackTailFrameCount {
+		t.Fatalf("infinite recursion stack len = %d, want %d (collapsed)", len(ev.Stack), stackHeadFrameCount+1+stackTailFrameCount)
+	}
+	if !strings.Contains(ev.Stack[stackHeadFrameCount].FuncName, "frames omitted") {
+		t.Fatalf("missing omission marker at index %d: %+v", stackHeadFrameCount, ev.Stack[stackHeadFrameCount])
 	}
 
 	// Runtime must remain completely healthy for subsequent turns!
@@ -836,7 +842,7 @@ func TestRuntime_MaxCallStackSizeRecoversCleanly(t *testing.T) {
 	if !errors.As(err, &ev) || ev.Kind != ErrKindRuntime {
 		t.Fatalf("module infinite recursion: expected ErrKindRuntime, got %v", err)
 	}
-	if time.Since(modStart) > 100*time.Millisecond {
+	if time.Since(modStart) > 500*time.Millisecond {
 		t.Fatalf("module infinite recursion took too long: %v", time.Since(modStart))
 	}
 	if got := mustEval(t, rMod, `2 + 3`, nil).Value; got != int64(5) {

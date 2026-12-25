@@ -353,11 +353,17 @@ func TestSession_PreviewsTruncationAndBoundedLogsOverflow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("schedule bg burst failed: %v", err)
 	}
-	time.Sleep(80 * time.Millisecond)
-
-	resBg, err := sess.Submit(ctx, session.Request{Code: `"after-bg"`})
-	if err != nil {
-		t.Fatalf("after-bg turn failed: %v", err)
+	var resBg session.Result
+	bgDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(bgDeadline) {
+		resBg, err = sess.Submit(ctx, session.Request{Code: `"after-bg"`})
+		if err != nil {
+			t.Fatalf("after-bg turn failed: %v", err)
+		}
+		if resBg.BackgroundLogsTruncated && resBg.BackgroundLogsDropped > 0 && len(resBg.BackgroundLogs) > 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
 	if !resBg.BackgroundLogsTruncated || resBg.BackgroundLogsDropped <= 0 || len(resBg.BackgroundLogs) == 0 {
 		t.Fatalf("expected background log overflow with dropped count, got truncated=%v dropped=%d logs=%+v",
@@ -469,7 +475,7 @@ func TestSession_CloseIdleAndRunningZeroLeaksAndOneShotParity(t *testing.T) {
 		{Code: `new Set([1, 2])`},
 		{Code: `const x = ;`},
 		{Code: `throw new Error("boom")`},
-		{Code: `while (true) {}`, Timeout: 40 * time.Millisecond},
+		{Code: `while (true) {}`, Timeout: 150 * time.Millisecond},
 	}
 	for i, req := range runCases {
 		rOne, eOne := session.Run(context.Background(), session.Options{}, req)

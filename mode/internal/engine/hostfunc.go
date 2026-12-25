@@ -170,7 +170,7 @@ func (h *HostFunc) validateArityAndCustom(args []any) (err error) {
 
 func (r *Runtime) registerScope(s *evalScope) {
 	r.scopeMu.Lock()
-	r.scopes[s.seq] = s
+	r.scopes[s.scopeID] = s
 	r.scopeMu.Unlock()
 }
 
@@ -331,7 +331,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 		args, valErr := extractJSArgs(r.objectProto, call.Arguments, r.inputLimits)
 		if !r.loop.IsBackgroundExecution() {
 			if scope := r.getScope(r.loop.CurrentExecScope()); scope != nil && scope.exitRequested.Load() {
-				r.loop.SelfInterrupt(scope.seq, exitInterrupt{code: int(scope.exitCode.Load())})
+				r.loop.SelfInterrupt(scope.scopeID, exitInterrupt{code: int(scope.exitCode.Load())})
 				return goja.Undefined()
 			}
 		}
@@ -372,7 +372,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 		callCtx, ownerScope, cleanup := r.deriveCallContext()
 		var ownerSeq int64
 		if ownerScope != nil {
-			ownerSeq = ownerScope.seq
+			ownerSeq = ownerScope.scopeID
 		}
 		scheduleSettle := func(fn func(*goja.Runtime)) {
 			if ownerScope != nil && ownerScope.aborted.Load() {

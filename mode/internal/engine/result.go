@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -40,7 +41,11 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			repanicInterrupt(rec)
-			msg, trunc := truncateUTF8(fmt.Sprintf("[Unserializable value: %v]", rec), maxBytes)
+			raw := fmt.Sprintf("[Unserializable value: %v]", rec)
+			if r.redact != nil {
+				raw = r.redact(raw)
+			}
+			msg, trunc := truncateUTF8(raw, maxBytes)
 			res = ExecResult{
 				HasResult: true,
 				Value:     msg,
@@ -60,7 +65,11 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 		return ExecResult{HasResult: true, IsNull: true, Value: nil}
 	}
 	if goja.IsUndefined(v) {
-		preview, trunc := truncateUTF8("undefined", maxBytes)
+		raw := "undefined"
+		if r.redact != nil {
+			raw = r.redact(raw)
+		}
+		preview, trunc := truncateUTF8(raw, maxBytes)
 		return ExecResult{
 			HasResult: true,
 			IsUndef:   true,
@@ -72,6 +81,9 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 
 	val, ok, oversized := r.tryConvertJSONResult(v, maxBytes)
 	if ok {
+		if r.redact != nil {
+			val = redactValue(val, r.redact)
+		}
 		encoded, err := json.Marshal(val)
 		if err == nil {
 			if len(encoded) <= maxBytes {
@@ -325,10 +337,49 @@ func (r *Runtime) formatPreview(vm *goja.Runtime, v goja.Value, maxBytes int) (s
 	}
 	f.writeValue(v, 0)
 	s := f.buf.String()
+	if r.redact != nil {
+		s = r.redact(s)
+	}
 	if f.truncated || len(s) > maxBytes {
 		return forceTruncateUTF8(s, maxBytes), true
 	}
 	return s, false
+}
+
+// redactValue recursively applies redact to string values and map keys/values
+// in converted Go egress values without touching any live JS objects in the VM.
+func redactValue(v any, redact func(string) string) any {
+	if redact == nil || v == nil {
+		return v
+	}
+	switch x := v.(type) {
+	case string:
+		return redact(x)
+	case []any:
+		out := make([]any, len(x))
+		for i, elem := range x {
+			out[i] = redactValue(elem, redact)
+		}
+		return out
+	case map[string]any:
+		if len(x) == 0 {
+			return map[string]any{}
+		}
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		if len(keys) > 1 {
+			slices.Sort(keys)
+		}
+		out := make(map[string]any, len(x))
+		for _, k := range keys {
+			out[redact(k)] = redactValue(x[k], redact)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 func (f *previewFormatter) writeStr(s string) bool {
@@ -391,9 +442,10 @@ func (f *previewFormatter) writeValue(v goja.Value, depth int) {
 			f.writeStr(str)
 			return
 		}
-		// Avoid quoting gigantic strings before checking bounds.
-		if len(str) > f.maxBytes {
-			f.writeStr(strconv.Quote(trimToUTF8Bytes(str, f.maxBytes)))
+		// Avoid quoting gigantic strings before checking bounds while keeping
+		// enough slack for redaction to match secrets near the truncation boundary.
+		if len(str) > f.maxBytes+64 {
+			f.writeStr(strconv.Quote(trimToUTF8Bytes(str, f.maxBytes+64)))
 			f.truncated = true
 			return
 		}

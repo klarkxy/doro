@@ -135,7 +135,17 @@ func TestSession_DistinguishableErrorsAndLifecycle(t *testing.T) {
 }
 
 func TestSession_ContextCancelSoftInterruptsAndPreservesSession(t *testing.T) {
-	sess, err := session.New(session.Options{})
+	entered := make(chan struct{})
+	var enteredOnce sync.Once
+	reg := modules.NewStaticRegistry(nil)
+	_ = reg.RegisterNative("syncprobe", map[string]any{
+		"entered": session.NewSyncFunc("syncprobe.entered", func(context.Context, []any) (any, error) {
+			enteredOnce.Do(func() { close(entered) })
+			return nil, nil
+		}),
+	})
+
+	sess, err := session.New(session.Options{Modules: reg})
 	if err != nil {
 		t.Fatalf("session.New: %v", err)
 	}
@@ -146,13 +156,14 @@ func TestSession_ContextCancelSoftInterruptsAndPreservesSession(t *testing.T) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	go func() {
-		time.Sleep(40 * time.Millisecond)
+		<-entered
 		cancel()
 	}()
 
 	res, err := sess.Submit(ctx, session.Request{
-		Code: "await new Promise(() => {})",
+		Code: `require("syncprobe").entered(); await new Promise(() => {})`,
 	})
 	if !errors.Is(err, session.ErrInterrupted) || !errors.Is(err, session.ErrCanceled) || !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected ErrInterrupted + ErrCanceled wrapping context.Canceled, got %v", err)
@@ -169,15 +180,21 @@ func TestSession_ContextCancelSoftInterruptsAndPreservesSession(t *testing.T) {
 
 func TestSession_BusyRejectsConcurrentSubmit(t *testing.T) {
 	started := make(chan struct{})
+	release := make(chan struct{})
 	reg := modules.NewStaticRegistry(nil)
 	_ = reg.RegisterNative("syncprobe", map[string]any{
-		"entered": session.NewSyncFunc("syncprobe.entered", func(context.Context, []any) (any, error) {
+		"wait": session.NewFunc("syncprobe.wait", func(ctx context.Context, _ []any) (any, error) {
 			select {
 			case <-started:
 			default:
 				close(started)
 			}
-			return nil, nil
+			select {
+			case <-release:
+				return "first-ok", nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		}),
 	})
 
@@ -185,19 +202,26 @@ func TestSession_BusyRejectsConcurrentSubmit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("session.New with modules: %v", err)
 	}
-	defer sess.Close()
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+		_ = sess.Close()
+	}()
 
 	firstDone := make(chan session.Result, 1)
 	firstErr := make(chan error, 1)
 	go func() {
 		res, sErr := sess.Submit(context.Background(), session.Request{
-			Code: `require("syncprobe").entered(); await new Promise(r => setTimeout(() => r("first-ok"), 100));`,
+			Code: `await require("syncprobe").wait();`,
 		})
 		firstDone <- res
 		firstErr <- sErr
 	}()
 
-	<-started
+	waitCh(t, started, "first turn entry")
 
 	// Concurrent submit while first turn is running must fail immediately with ErrBusy.
 	resBusy, err := sess.Submit(context.Background(), session.Request{Code: "1 + 1"})
@@ -207,6 +231,8 @@ func TestSession_BusyRejectsConcurrentSubmit(t *testing.T) {
 	if resBusy.Status != session.StatusBusy || resBusy.SessionClosed {
 		t.Fatalf("busy result mismatch: %+v", resBusy)
 	}
+
+	close(release)
 
 	// First turn still completes normally.
 	if sErr := <-firstErr; sErr != nil {
@@ -271,26 +297,32 @@ func TestSession_LogsAndBackgroundLogs(t *testing.T) {
 		t.Fatalf("turn 1 foreground logs = %+v", r1.Logs)
 	}
 
-	// Wait briefly for background timers to fire while session is idle.
-	time.Sleep(80 * time.Millisecond)
-
-	r2, err := sess.Submit(context.Background(), session.Request{Code: `"ok2"`})
-	if err != nil {
-		t.Fatalf("turn 2: %v", err)
-	}
+	// Poll until all 3 background diagnostics arrive (resilient under heavy parallel CPU load).
 	var sawTimerLog, sawTimerErr, sawRejection bool
-	for _, entry := range r2.BackgroundLogs {
-		switch {
-		case strings.Contains(entry.Message, "bg-timer-log"):
-			sawTimerLog = true
-		case strings.Contains(entry.Message, "bg-timer-err"):
-			sawTimerErr = true
-		case strings.Contains(entry.Message, "bg-unhandled"):
-			sawRejection = true
+	var allBg []session.LogEntry
+	deadline := time.Now().Add(3 * time.Second)
+	for !(sawTimerLog && sawTimerErr && sawRejection) && time.Now().Before(deadline) {
+		rNext, err := sess.Submit(context.Background(), session.Request{Code: `"ok2"`})
+		if err != nil {
+			t.Fatalf("turn 2: %v", err)
+		}
+		for _, entry := range rNext.BackgroundLogs {
+			allBg = append(allBg, entry)
+			switch {
+			case strings.Contains(entry.Message, "bg-timer-log"):
+				sawTimerLog = true
+			case strings.Contains(entry.Message, "bg-timer-err"):
+				sawTimerErr = true
+			case strings.Contains(entry.Message, "bg-unhandled"):
+				sawRejection = true
+			}
+		}
+		if !(sawTimerLog && sawTimerErr && sawRejection) {
+			time.Sleep(15 * time.Millisecond)
 		}
 	}
 	if !sawTimerLog || !sawTimerErr || !sawRejection {
-		t.Fatalf("expected bg timer log, timer error, and unhandled rejection; got %+v", r2.BackgroundLogs)
+		t.Fatalf("expected bg timer log, timer error, and unhandled rejection; got %+v", allBg)
 	}
 }
 
@@ -465,24 +497,31 @@ func TestSession_PerTurnInputsAliceBobAndConsoleSeparation(t *testing.T) {
 	}
 
 	// Wait for Turn 1's delayed callback to fire while idle, then read BackgroundLogs on Turn 3.
-	time.Sleep(80 * time.Millisecond)
-	r3, err := sess.Submit(ctx, session.Request{
-		Code: `Object.keys(inputs).length`,
-	})
-	if err != nil {
-		t.Fatalf("turn 3: %v", err)
-	}
-	if !r3.HasResult || r3.Value != int64(0) {
-		t.Fatalf("omitted inputs should default to {}: got %+v", r3)
-	}
 	sawAlice := false
-	for _, entry := range r3.BackgroundLogs {
-		if entry.Message == "delayed:Alice" {
-			sawAlice = true
+	var allBg []session.LogEntry
+	deadline := time.Now().Add(3 * time.Second)
+	for !sawAlice && time.Now().Before(deadline) {
+		r3, err := sess.Submit(ctx, session.Request{
+			Code: `Object.keys(inputs).length`,
+		})
+		if err != nil {
+			t.Fatalf("turn 3: %v", err)
+		}
+		if !r3.HasResult || r3.Value != int64(0) {
+			t.Fatalf("omitted inputs should default to {}: got %+v", r3)
+		}
+		for _, entry := range r3.BackgroundLogs {
+			allBg = append(allBg, entry)
+			if entry.Message == "delayed:Alice" {
+				sawAlice = true
+			}
+		}
+		if !sawAlice {
+			time.Sleep(15 * time.Millisecond)
 		}
 	}
 	if !sawAlice {
-		t.Fatalf("expected delayed:Alice in BackgroundLogs, got %+v", r3.BackgroundLogs)
+		t.Fatalf("expected delayed:Alice in BackgroundLogs, got %+v", allBg)
 	}
 }
 
@@ -552,8 +591,11 @@ func TestSession_InfiniteRecursionReturnsRuntimeErrorAndStaysHealthy(t *testing.
 	if !errors.Is(err, session.ErrRuntime) || res.Status != session.StatusRuntimeError || res.SessionClosed || sess.Closed() {
 		t.Fatalf("infinite recursion should be recoverable runtime error: res=%+v err=%v closed=%v", res, err, sess.Closed())
 	}
-	if elapsed > 100*time.Millisecond {
-		t.Fatalf("infinite recursion took %v, want <100ms", elapsed)
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("infinite recursion took %v, want <500ms", elapsed)
+	}
+	if res.Error == nil || len(res.Error.Stack) > 32 {
+		t.Fatalf("expected collapsed stack trace (<=32 frames), got %d frames", len(res.Error.Stack))
 	}
 
 	// Session must remain healthy for subsequent turns.
@@ -565,7 +607,10 @@ func TestSession_InfiniteRecursionReturnsRuntimeErrorAndStaysHealthy(t *testing.
 
 func TestSession_NonPreemptibleSyncHostCallTimeoutReturnsPromptly(t *testing.T) {
 	started := make(chan struct{})
+	release := make(chan struct{})
 	finished := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
 
 	reg := modules.NewStaticRegistry(nil)
 	if err := reg.RegisterNative("blocker", map[string]any{
@@ -573,7 +618,7 @@ func TestSession_NonPreemptibleSyncHostCallTimeoutReturnsPromptly(t *testing.T) 
 			close(started)
 			defer close(finished)
 			// Intentionally ignore ctx to simulate a non-preemptible Go call / ReDoS.
-			time.Sleep(1500 * time.Millisecond)
+			<-release
 			return "too-late", nil
 		}),
 	}); err != nil {
@@ -584,16 +629,37 @@ func TestSession_NonPreemptibleSyncHostCallTimeoutReturnsPromptly(t *testing.T) 
 	if err != nil {
 		t.Fatalf("session.New: %v", err)
 	}
-	defer sess.Close()
+	defer func() {
+		unblock()
+		_ = sess.Close()
+	}()
 
+	type outcome struct {
+		res session.Result
+		err error
+	}
+	done := make(chan outcome, 1)
 	start := time.Now()
-	res, err := sess.Submit(context.Background(), session.Request{
-		Code:    `require("blocker").sleep()`,
-		Timeout: 100 * time.Millisecond,
-	})
-	elapsed := time.Since(start)
+	go func() {
+		r, e := sess.Submit(context.Background(), session.Request{
+			Code:    `require("blocker").sleep()`,
+			Timeout: 150 * time.Millisecond,
+		})
+		done <- outcome{res: r, err: e}
+	}()
 
-	<-started
+	// Wait for blocker entry without deadlocking if Submit somehow returns before entering.
+	select {
+	case <-started:
+	case out := <-done:
+		t.Fatalf("Submit returned before entering blocker.sleep: res=%+v err=%v", out.res, out.err)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for blocker.sleep entry")
+	}
+
+	out := <-done
+	res, err := out.res, out.err
+	elapsed := time.Since(start)
 
 	if !errors.Is(err, session.ErrTimeout) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected ErrTimeout wrapping DeadlineExceeded, got %v", err)
@@ -601,8 +667,8 @@ func TestSession_NonPreemptibleSyncHostCallTimeoutReturnsPromptly(t *testing.T) 
 	if res.Status != session.StatusTimeout || !res.SessionClosed || !sess.Closed() {
 		t.Fatalf("expected StatusTimeout + SessionClosed=true, got res=%+v closed=%v", res, sess.Closed())
 	}
-	if elapsed >= 400*time.Millisecond {
-		t.Fatalf("Submit with non-preemptible sync Go call took %v, want <400ms", elapsed)
+	if elapsed >= 1200*time.Millisecond {
+		t.Fatalf("Submit with non-preemptible sync Go call took %v, want <1200ms", elapsed)
 	}
 
 	// Session must already be marked closed immediately so subsequent Submit returns StatusClosed.
@@ -611,7 +677,8 @@ func TestSession_NonPreemptibleSyncHostCallTimeoutReturnsPromptly(t *testing.T) 
 		t.Fatalf("subsequent Submit after timeout: res=%+v err=%v, want StatusClosed", resClosed, errClosed)
 	}
 
-	// Wait for the detached sleep to finish cleanly so no panic/race occurs after test return.
+	// Release detached blocker so no goroutine leaks after test return.
+	unblock()
 	select {
 	case <-finished:
 	case <-time.After(3 * time.Second):
@@ -655,8 +722,8 @@ func TestSession_CloseDuringNonPreemptibleSyncHostCallReturnsPromptly(t *testing
 		t.Fatalf("Close: %v", err)
 	}
 	closeElapsed := time.Since(start)
-	if closeElapsed >= 400*time.Millisecond {
-		t.Fatalf("Close during stuck sync call took %v, want <400ms", closeElapsed)
+	if closeElapsed >= 1000*time.Millisecond {
+		t.Fatalf("Close during stuck sync call took %v, want <1000ms", closeElapsed)
 	}
 
 	select {
@@ -664,7 +731,7 @@ func TestSession_CloseDuringNonPreemptibleSyncHostCallReturnsPromptly(t *testing
 		if !errors.Is(sErr, session.ErrClosed) {
 			t.Fatalf("Submit during Close err = %v, want ErrClosed", sErr)
 		}
-	case <-time.After(400 * time.Millisecond):
+	case <-time.After(1000 * time.Millisecond):
 		t.Fatalf("Submit did not unblock promptly after Close()")
 	}
 

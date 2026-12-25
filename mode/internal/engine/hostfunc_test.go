@@ -892,16 +892,30 @@ func TestHostFunc_AsyncContextCanceledOnTimeoutAndClose(t *testing.T) {
 		return nil, ctx.Err()
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	evalDone := make(chan struct{})
+	go func() {
+		select {
+		case <-started:
+			cancel()
+		case <-evalDone:
+		}
+	}()
+
 	_, err = r.Eval(ctx, `await inputs.waitForever()`, map[string]any{"waitForever": waitFn})
+	close(evalDone)
 	var ev *EvalError
 	if !errors.As(err, &ev) || ev.Kind != ErrKindInterrupted {
 		t.Fatalf("expected ErrKindInterrupted, got %v", err)
 	}
 
-	<-started
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("async host function never started")
+	}
 	select {
 	case cErr := <-canceled:
 		if !errors.Is(cErr, context.DeadlineExceeded) && !errors.Is(cErr, context.Canceled) {
@@ -909,5 +923,34 @@ func TestHostFunc_AsyncContextCanceledOnTimeoutAndClose(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("async host function context was not canceled on timeout")
+	}
+
+	// Regression check for UAT #12: repeatedly racing ctx cancel with an async HostFunc
+	// returning ctx.Err() must never deadlock EvalWithOptions when doneCh already has
+	// the rejected error outcome while completed == true.
+	for i := range 30 {
+		iterStarted := make(chan struct{})
+		var iterOnce sync.Once
+		iterWait := NewFunc("iterWait", func(ctx context.Context, _ []any) (any, error) {
+			iterOnce.Do(func() { close(iterStarted) })
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		iCtx, iCancel := context.WithCancel(context.Background())
+		iDone := make(chan struct{})
+		go func() {
+			select {
+			case <-iterStarted:
+				iCancel()
+			case <-iDone:
+			}
+		}()
+		_, iErr := r.Eval(iCtx, `await inputs.iterWait()`, map[string]any{"iterWait": iterWait})
+		close(iDone)
+		iCancel()
+		var iEv *EvalError
+		if !errors.As(iErr, &iEv) || iEv.Kind != ErrKindInterrupted {
+			t.Fatalf("iter %d: expected ErrKindInterrupted, got %v", i, iErr)
+		}
 	}
 }

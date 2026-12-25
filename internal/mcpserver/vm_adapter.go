@@ -117,11 +117,13 @@ type mcpSessionVM struct {
 }
 
 type mcpVMBuildConfig struct {
-	ModeOpts     mode.Options
-	BaseRegistry mode.ModuleRegistry
-	Cleanup      func() error
-	HostMgr      *host.Manager
-	Spec         host.VMSpec
+	ModeOpts         mode.Options
+	BaseRegistry     mode.ModuleRegistry
+	Presets          []string
+	BootstrapScripts []string
+	Cleanup          func() error
+	HostMgr          *host.Manager
+	Spec             host.VMSpec
 }
 
 func newMCPSessionVM(ctx context.Context, cfg mcpVMBuildConfig) (*mcpSessionVM, error) {
@@ -164,11 +166,10 @@ func newMCPSessionVM(ctx context.Context, cfg mcpVMBuildConfig) (*mcpSessionVM, 
 		cwd:     strings.TrimSpace(cfg.Spec.CWD),
 	}
 
-	if isNamed {
-		if err := vm.bootstrapNamedSessionGlobal(ctx); err != nil {
-			_ = vm.Close()
-			return nil, fmt.Errorf("mcpserver: bootstrap session global: %w", err)
-		}
+	bootstrapScripts := resolveVMBootstrapScripts(cfg.BootstrapScripts, cfg.Presets, cfg.BaseRegistry)
+	if err := vm.bootstrapSession(ctx, isNamed, bootstrapScripts); err != nil {
+		_ = vm.Close()
+		return nil, err
 	}
 	return vm, nil
 }
@@ -227,14 +228,76 @@ func (v *mcpSessionVM) RestoreSlots(ctx context.Context, values map[string]json.
 	return v.inner.RestoreSlots(ctx, values)
 }
 
-func (v *mcpSessionVM) bootstrapNamedSessionGlobal(ctx context.Context) error {
+func (v *mcpSessionVM) bootstrapSession(ctx context.Context, isNamed bool, presetScripts []string) error {
+	if isNamed {
+		if err := v.runBootstrapScript(ctx, mcpSessionGlobalBootstrapJS); err != nil {
+			return fmt.Errorf("mcpserver: bootstrap session global: %w", err)
+		}
+	}
+	for _, script := range presetScripts {
+		if strings.TrimSpace(script) == "" {
+			continue
+		}
+		if err := v.runBootstrapScript(ctx, script); err != nil {
+			return fmt.Errorf("mcpserver: bootstrap preset globals: %w", err)
+		}
+	}
+	return nil
+}
+
+// runBootstrapScript silently executes VM bootstrap scripts without incrementing
+// turn_seq or populating _ / _<n> / _error.
+func (v *mcpSessionVM) runBootstrapScript(ctx context.Context, code string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	_, err := v.inner.Submit(ctx, mode.Request{
-		Code: mcpSessionGlobalBootstrapJS,
+		Code:     code,
+		Internal: true,
 	})
 	return err
+}
+
+func resolveVMBootstrapScripts(explicit, presets []string, reg mode.ModuleRegistry) []string {
+	if len(explicit) > 0 {
+		out := make([]string, 0, len(explicit))
+		for _, s := range explicit {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		return out
+	}
+	if len(presets) == 0 || reg == nil {
+		return nil
+	}
+	var out []string
+	seenCoding := false
+	for _, p := range presets {
+		if strings.TrimSpace(p) == preset.CodingPresetName && !seenCoding {
+			seenCoding = true
+			if hasCodingBootstrapModules(reg) {
+				out = append(out, preset.CodingGlobalsBootstrapJS)
+			}
+		}
+	}
+	return out
+}
+
+func hasCodingBootstrapModules(reg mode.ModuleRegistry) bool {
+	if reg == nil {
+		return false
+	}
+	if _, ok := reg.LookupNative(preset.CodingPresetName); !ok {
+		return false
+	}
+	if _, err := reg.LoadSource("/node_modules/$/index.js"); err != nil {
+		return false
+	}
+	if _, err := reg.LoadSource("/node_modules/process/index.js"); err != nil {
+		return false
+	}
+	return true
 }
 
 // mcpSessionGlobalBootstrapJS installs a non-enumerable `globalThis.session` facade

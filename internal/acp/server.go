@@ -76,6 +76,10 @@ type Config struct {
 	SessionOptionsBuilder func(ctx context.Context, spec host.VMSpec) (mode.Options, func() error, error)
 	// ModeOptions configures the default VMFactory when HostManager, VMFactory, and SessionOptionsBuilder are nil.
 	ModeOptions mode.Options
+	// BootstrapScripts lists optional JS snippets (such as preset convenience globals
+	// for coding/readonly) executed on each newly created session VM generation before
+	// the first turn runs.
+	BootstrapScripts []string
 	// WorkDir is the fallback working directory when NewSession omits cwd.
 	WorkDir string
 	// MaxHotVMs overrides host.DefaultMaxHotVMs when NewServer creates HostManager (0 -> default).
@@ -179,12 +183,24 @@ func NewServer(cfg Config) (*Server, error) {
 		}
 
 		mountUser := cfg.MountUserModule == nil || *cfg.MountUserModule
+		var explicitBootstrapScripts []string
+		for _, script := range cfg.BootstrapScripts {
+			if strings.TrimSpace(script) != "" {
+				explicitBootstrapScripts = append(explicitBootstrapScripts, script)
+			}
+		}
+		bootstrapScripts := slices.Clone(explicitBootstrapScripts)
+		if mountUser {
+			bootstrapScripts = append(bootstrapScripts, acpUserGlobalBootstrapJS)
+		}
+
+		var baseFactory host.VMFactory
 		switch {
 		case cfg.VMFactory != nil:
-			hostCfg.VMFactory = cfg.VMFactory
+			hostCfg.VMFactory = wrapVMFactoryWithBootstrap(cfg.VMFactory, explicitBootstrapScripts)
 		case cfg.SessionOptionsBuilder != nil:
 			builder := cfg.SessionOptionsBuilder
-			hostCfg.VMFactory = host.ModeVMFactoryWithBuilder(func(ctx context.Context, spec host.VMSpec) (mode.Options, func() error, error) {
+			baseFactory = host.ModeVMFactoryWithBuilder(func(ctx context.Context, spec host.VMSpec) (mode.Options, func() error, error) {
 				opts, cleanup, err := builder(ctx, spec)
 				if err != nil {
 					return mode.Options{}, nil, err
@@ -196,13 +212,18 @@ func NewServer(cfg Config) (*Server, error) {
 			})
 		case mountUser:
 			baseOpts := cfg.ModeOptions
-			hostCfg.VMFactory = host.ModeVMFactoryWithBuilder(func(_ context.Context, spec host.VMSpec) (mode.Options, func() error, error) {
+			baseFactory = host.ModeVMFactoryWithBuilder(func(_ context.Context, spec host.VMSpec) (mode.Options, func() error, error) {
 				opts := baseOpts
 				opts.Modules = newOverlayRegistry(baseOpts.Modules, "user", s.UserModuleExports(spec.Key.Name))
 				return opts, nil, nil
 			})
+		case len(bootstrapScripts) > 0:
+			baseFactory = host.ModeVMFactory(cfg.ModeOptions)
 		default:
 			hostCfg.ModeOptions = cfg.ModeOptions
+		}
+		if baseFactory != nil {
+			hostCfg.VMFactory = wrapVMFactoryWithBootstrap(baseFactory, bootstrapScripts)
 		}
 
 		mgr, err := host.NewManager(hostCfg)
@@ -689,4 +710,56 @@ func (s *Server) SetSessionConfigOption(_ context.Context, _ acpsdk.SetSessionCo
 // SetSessionMode is not advertised in AgentCapabilities.
 func (s *Server) SetSessionMode(_ context.Context, _ acpsdk.SetSessionModeRequest) (acpsdk.SetSessionModeResponse, error) {
 	return acpsdk.SetSessionModeResponse{}, acpsdk.NewMethodNotFound(acpsdk.AgentMethodSessionSetMode)
+}
+
+// bootstrapSessionVM silently executes host-provided bootstrap scripts (preset
+// convenience globals and global `user` binding) on a newly created mode.Session
+// without incrementing turn_seq or binding _ / _<n> / _error.
+func bootstrapSessionVM(ctx context.Context, sess *mode.Session, scripts []string) error {
+	if sess == nil || sess.Closed() {
+		return nil
+	}
+	for _, script := range scripts {
+		if strings.TrimSpace(script) == "" {
+			continue
+		}
+		if err := sess.Bootstrap(ctx, script); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func unwrapModeSession(vm host.VM) *mode.Session {
+	for vm != nil {
+		if mvm, ok := vm.(*host.ModeVM); ok {
+			return mvm.Session()
+		}
+		u, ok := vm.(interface{ UnwrapVM() host.VM })
+		if !ok {
+			return nil
+		}
+		vm = u.UnwrapVM()
+	}
+	return nil
+}
+
+func wrapVMFactoryWithBootstrap(base host.VMFactory, scripts []string) host.VMFactory {
+	if base == nil || len(scripts) == 0 {
+		return base
+	}
+	cloned := slices.Clone(scripts)
+	return func(ctx context.Context, spec host.VMSpec) (host.VM, error) {
+		vm, err := base(ctx, spec)
+		if err != nil {
+			return nil, err
+		}
+		if sess := unwrapModeSession(vm); sess != nil {
+			if bErr := bootstrapSessionVM(ctx, sess, cloned); bErr != nil {
+				_ = vm.Close()
+				return nil, fmt.Errorf("acp: bootstrap session: %w", bErr)
+			}
+		}
+		return vm, nil
+	}
 }

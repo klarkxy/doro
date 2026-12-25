@@ -288,6 +288,10 @@ func markVisitedCommonFlags(fs *flag.FlagSet, dst *CommonFlags) {
 }
 
 func (a *App) applyWorkspaceConfig(m Mode, flags *CommonFlags) error {
+	return a.applyWorkspaceConfigWithFallback(m, flags, a.workDir())
+}
+
+func (a *App) applyWorkspaceConfigWithFallback(m Mode, flags *CommonFlags, fallbackWD string) error {
 	cfgPath := ""
 	if m.usesModelConfig() {
 		cfgPath = strings.TrimSpace(flags.ConfigPath)
@@ -298,7 +302,7 @@ func (a *App) applyWorkspaceConfig(m Mode, flags *CommonFlags) error {
 	wsCfg, err := ResolveWorkspaceConfig(WorkspaceConfigOptions{
 		ConfigPath:      cfgPath,
 		WorkDir:         flags.PrimaryWorkDir(""),
-		FallbackWorkDir: a.workDir(),
+		FallbackWorkDir: fallbackWD,
 		Getenv:          a.getenv,
 	})
 	if err != nil {

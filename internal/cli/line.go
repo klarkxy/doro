@@ -707,7 +707,7 @@ func buildAgentSystemPromptWithRegistry(reg *preset.Registry, eff EffectiveConfi
 		WorkDirs:            eff.WorkDirs,
 		ConfineWorkDir:      eff.ConfineWorkDir,
 		DynamicWorkDir:      eff.Mode == modeACP && strings.TrimSpace(eff.WorkDir) == "",
-		GlobalsBootstrapped: eff.Mode != modeACP,
+		GlobalsBootstrapped: true,
 	}
 
 	// First pass: identify providers that actually produce a non-empty prompt section

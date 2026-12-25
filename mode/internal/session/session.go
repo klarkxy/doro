@@ -219,6 +219,14 @@ type Options struct {
 	// Invoked outside Session's internal lock after the turn releases its floor slot,
 	// so the callback may safely call Session.Close().
 	OnExit func(code int)
+
+	// Redact optionally scrubs sensitive strings (e.g. API keys, secrets) from all
+	// serialized egress data returned by Session.Submit / Session.Bootstrap:
+	// Result.Value (recursively across strings, slices, and map keys/values, without
+	// mutating live JS objects inside the VM), Preview strings, Logs, BackgroundLogs,
+	// and Error (Message, Filename, Stack frames, and wrapped Cause string).
+	// When nil, no redaction is performed.
+	Redact func(string) string
 }
 
 // Request describes one turn submitted to a Session.
@@ -227,6 +235,12 @@ type Request struct {
 	Code    string
 	Inputs  map[string]any
 	Timeout time.Duration
+
+	// Internal executes setup/bootstrap code in the live VM without allocating or
+	// incrementing TurnSeq, without binding _ / _<n> / _error, without draining
+	// BackgroundLogs, and without emitting OnTurnEvent / OnExit callbacks.
+	// Cancellation, timeouts, floor mutual exclusion, and Redact still apply.
+	Internal bool
 }
 
 // Result describes the host-facing outcome of one Session.Submit call.
@@ -275,6 +289,7 @@ type Session struct {
 	interruptGrace  time.Duration
 	onTurnEvent     func(TurnEvent)
 	onExit          func(code int)
+	redact          func(string) string
 
 	// eventMu serializes OnTurnEvent callbacks. Lock ordering: s.mu must NEVER be held
 	// while acquiring eventMu or invoking onTurnEvent so callbacks can safely call
@@ -325,6 +340,7 @@ func New(opts Options) (*Session, error) {
 		interruptGrace:  grace,
 		onTurnEvent:     opts.OnTurnEvent,
 		onExit:          opts.OnExit,
+		redact:          opts.Redact,
 		closedCh:        make(chan struct{}),
 		turnLogMap:      make(map[int64]*boundedLogBuffer),
 		bgLogs:          newBoundedLogBuffer(maxBgLogBytes),
@@ -339,6 +355,7 @@ func New(opts Options) (*Session, error) {
 		InterruptGrace:          opts.InterruptGrace,
 		UnavailableCapabilities: opts.UnavailableCapabilities,
 		MisuseHints:             opts.MisuseHints,
+		Redact:                  opts.Redact,
 		OnConsole: func(entry engine.ConsoleEntry) {
 			s.appendConsole(LogEntry{Level: entry.Level, Message: entry.Message}, entry.Scope, entry.Background)
 		},
@@ -385,7 +402,56 @@ func (s *Session) ID() string {
 	return s.id
 }
 
+func (s *Session) redactString(v string) string {
+	if s.redact == nil || v == "" {
+		return v
+	}
+	return s.redact(v)
+}
+
+type redactedError struct {
+	cause error
+	msg   string
+}
+
+func (e *redactedError) Error() string {
+	return e.msg
+}
+
+func (e *redactedError) Unwrap() error {
+	return e.cause
+}
+
+func (s *Session) redactError(se *Error) {
+	if s.redact == nil || se == nil {
+		return
+	}
+	se.Message = s.redactString(se.Message)
+	se.Filename = s.redactString(se.Filename)
+	if len(se.Stack) > 0 {
+		cloned := make([]StackFrame, len(se.Stack))
+		for i, f := range se.Stack {
+			cloned[i] = StackFrame{
+				FuncName: s.redactString(f.FuncName),
+				Filename: s.redactString(f.Filename),
+				Line:     f.Line,
+				Column:   f.Column,
+			}
+		}
+		se.Stack = cloned
+	}
+	if se.Cause != nil {
+		se.Cause = &redactedError{
+			cause: se.Cause,
+			msg:   s.redactString(se.Cause.Error()),
+		}
+	}
+}
+
 func (s *Session) appendConsole(entry LogEntry, scope int64, background bool) {
+	if s.redact != nil {
+		entry.Message = s.redactString(entry.Message)
+	}
 	s.mu.Lock()
 	if !background && scope > 0 {
 		if buf, ok := s.turnLogMap[scope]; ok {
@@ -399,6 +465,9 @@ func (s *Session) appendConsole(entry LogEntry, scope int64, background bool) {
 }
 
 func (s *Session) appendBackground(entry LogEntry) {
+	if s.redact != nil {
+		entry.Message = s.redactString(entry.Message)
+	}
 	s.mu.Lock()
 	s.bgLogs.append(entry)
 	s.mu.Unlock()
@@ -410,6 +479,17 @@ func (s *Session) Closed() bool {
 	closed := s.closed
 	s.mu.Unlock()
 	return closed
+}
+
+// Bootstrap executes internal setup JS in the live VM without incrementing
+// turn_seq, binding _ / _<n> / _error, draining background logs, or emitting
+// OnTurnEvent / OnExit callbacks. Cancellation and timeouts on ctx are honored.
+func (s *Session) Bootstrap(ctx context.Context, code string) error {
+	_, err := s.Submit(ctx, Request{
+		Code:     code,
+		Internal: true,
+	})
+	return err
 }
 
 // Submit evaluates one JS turn synchronously in the session.
@@ -536,7 +616,10 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 		depth = top.depth
 	}
 
-	bgSnap := s.bgLogs.drain()
+	var bgSnap logSnapshot
+	if !req.Internal {
+		bgSnap = s.bgLogs.drain()
+	}
 	turnBuf := newBoundedLogBuffer(s.maxLogBytes)
 	s.mu.Unlock()
 
@@ -550,6 +633,7 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 
 	var (
 		turnSeq      int64
+		logScopeID   int64
 		emittedStart bool
 		prepared     bool
 		released     bool
@@ -568,8 +652,8 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 			return logSnapshot{}
 		}
 		prepared = true
-		if turnSeq > 0 {
-			delete(s.turnLogMap, turnSeq)
+		if logScopeID > 0 {
+			delete(s.turnLogMap, logScopeID)
 		}
 		return turnBuf.drain()
 	}
@@ -604,12 +688,21 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 	defer releaseSlot()
 
 	execRes, err := s.rt.EvalWithOptions(evalCtx, req.Code, req.Inputs, engine.EvalOptions{
+		Internal:    req.Internal,
 		HostBaseCtx: hostBaseCtx,
+		OnLogScopeStart: func(scopeID int64) {
+			s.mu.Lock()
+			logScopeID = scopeID
+			s.turnLogMap[scopeID] = &turnBuf
+			s.mu.Unlock()
+		},
 		OnScopeStart: func(seq int64) {
+			if req.Internal {
+				return
+			}
 			s.mu.Lock()
 			turnSeq = seq
 			frame.activeTurnSeq = seq
-			s.turnLogMap[seq] = &turnBuf
 			s.mu.Unlock()
 			if s.onTurnEvent != nil {
 				s.eventMu.Lock()
@@ -628,7 +721,7 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 	})
 
 	effectiveSeq := turnSeq
-	if effectiveSeq == 0 {
+	if !req.Internal && effectiveSeq == 0 {
 		if execRes.TurnSeq > 0 {
 			effectiveSeq = execRes.TurnSeq
 		} else if err != nil {
@@ -640,7 +733,7 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 	}
 
 	emitEnd := func(res Result) {
-		if s.onTurnEvent != nil && emittedStart && effectiveSeq > 0 {
+		if !req.Internal && s.onTurnEvent != nil && emittedStart && effectiveSeq > 0 {
 			s.eventMu.Lock()
 			s.onTurnEvent(TurnEvent{
 				Kind:          TurnEventEnd,
@@ -682,7 +775,7 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 		}
 		emitEnd(res)
 		releaseSlot()
-		if res.ExitRequested && s.onExit != nil {
+		if !req.Internal && res.ExitRequested && s.onExit != nil {
 			s.onExit(res.ExitCode)
 		}
 		return res, nil
@@ -705,6 +798,7 @@ func (s *Session) makePreCanceledResult(actor string, depth int, cause error) (R
 		SessionClosed: false,
 		Cause:         cause,
 	}
+	s.redactError(se)
 	return Result{
 		SessionID:     s.id,
 		Actor:         actor,
@@ -718,6 +812,7 @@ func (s *Session) makePreCanceledResult(actor string, depth int, cause error) (R
 
 func (s *Session) mapSubmitError(turnCtx context.Context, actor string, depth int, turnSeq int64, err error, bgSnap logSnapshot, finishTurn func() logSnapshot) (Result, error) {
 	makeErrorResult := func(turnSnap logSnapshot, se *Error, partial bool) (Result, error) {
+		s.redactError(se)
 		return Result{
 			SessionID:               s.id,
 			TurnSeq:                 turnSeq,

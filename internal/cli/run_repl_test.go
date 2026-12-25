@@ -758,6 +758,96 @@ console.log("SECOND_CHUNK");
 	}
 }
 
+func TestRun_BuiltinExitCodeNormalAndJSON(t *testing.T) {
+	wsDir := t.TempDir()
+	writeScript := func(name, body string) string {
+		t.Helper()
+		p := filepath.Join(wsDir, name)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		return p
+	}
+
+	builtinExit42 := writeScript("builtin_exit42.js", `
+console.log("before-builtin-exit");
+try {
+  exit(42);
+} catch (e) {
+  console.log("MUST_NOT_RUN");
+}
+console.log("ALSO_MUST_NOT_RUN");
+`)
+
+	// 1. Default `doro run` honors built-in `exit(42)` with exact exit code and no synthetic stderr error.
+	app, stdout, stderr := newTestApp("", emptyEnv)
+	app.WorkDir = wsDir
+	if code := app.Run([]string{"run", builtinExit42}); code != 42 {
+		t.Fatalf("exit(42) returned %d, want 42 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != "before-builtin-exit" {
+		t.Fatalf("exit(42) stdout = %q, want %q", stdout.String(), "before-builtin-exit")
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("exit(42) unexpected stderr = %q", stderr.String())
+	}
+
+	// 2. `doro run --json` honors built-in `exit(42)` and emits a self-consistent JSON receipt.
+	app, stdout, stderr = newTestApp("", emptyEnv)
+	app.WorkDir = wsDir
+	if code := app.Run([]string{"run", "--json", builtinExit42}); code != 42 {
+		t.Fatalf("exit(42) --json returned %d, want 42 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+	var receipt mode.Result
+	if err := json.Unmarshal(stdout.Bytes(), &receipt); err != nil {
+		t.Fatalf("unmarshal exit(42) JSON receipt: %v (raw=%q)", err, stdout.String())
+	}
+	if receipt.Status != mode.StatusCompleted || !receipt.ExitRequested || receipt.ExitCode != 42 || !receipt.SessionClosed || receipt.Error != nil {
+		t.Fatalf("unexpected exit(42) JSON receipt: %+v", receipt)
+	}
+	if len(receipt.Logs) != 1 || receipt.Logs[0].Message != "before-builtin-exit" {
+		t.Fatalf("unexpected exit(42) JSON logs: %+v", receipt.Logs)
+	}
+
+	// 3. Built-in `exit(19)` works even without coding preset (`--trust-mode=false`, LiveConsole=false)
+	//    and flushes buffered console logs.
+	app, stdout, stderr = newTestApp(`console.log("zero-mod-log"); exit(19); console.log("never");`, emptyEnv)
+	app.WorkDir = wsDir
+	if code := app.Run([]string{"run", "--trust-mode=false", "-"}); code != 19 {
+		t.Fatalf("zero-module exit(19) returned %d, want 19 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != "zero-mod-log" {
+		t.Fatalf("zero-module exit(19) stdout = %q, want %q", stdout.String(), "zero-mod-log")
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("zero-module exit(19) unexpected stderr = %q", stderr.String())
+	}
+
+	// 4. Built-in `exit(0)` returns ExitOK cleanly without spurious output.
+	app, stdout, stderr = newTestApp(`exit(0); console.log("never");`, emptyEnv)
+	app.WorkDir = wsDir
+	if code := app.Run([]string{"run", "-"}); code != ExitOK {
+		t.Fatalf("exit(0) returned %d, want 0 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+	if stdout.Len() != 0 || stderr.Len() != 0 {
+		t.Fatalf("exit(0) unexpected output: out=%q err=%q", stdout.String(), stderr.String())
+	}
+
+	// 5. `process.exit(17)` in `--json` mode also returns 17 with ExitRequested=true, ExitCode=17.
+	app, stdout, stderr = newTestApp(`process.exit(17);`, emptyEnv)
+	app.WorkDir = wsDir
+	if code := app.Run([]string{"run", "--json", "-"}); code != 17 {
+		t.Fatalf("process.exit(17) --json returned %d, want 17 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+	var procReceipt mode.Result
+	if err := json.Unmarshal(stdout.Bytes(), &procReceipt); err != nil {
+		t.Fatalf("unmarshal process.exit(17) JSON receipt: %v (raw=%q)", err, stdout.String())
+	}
+	if procReceipt.Status != mode.StatusCompleted || !procReceipt.ExitRequested || procReceipt.ExitCode != 17 || !procReceipt.SessionClosed || procReceipt.Error != nil {
+		t.Fatalf("unexpected process.exit(17) JSON receipt: %+v", procReceipt)
+	}
+}
+
 type callbackWriter struct {
 	mu      sync.Mutex
 	buf     bytes.Buffer

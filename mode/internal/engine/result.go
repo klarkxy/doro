@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -19,10 +20,12 @@ const (
 	// results or preview strings returned from a turn (64 KiB).
 	DefaultMaxResultBytes = 64 * 1024
 
-	maxResultJSONDepth    = 64
-	maxPreviewDepth       = 8
-	maxPreviewItems       = 100
-	truncatedResultSuffix = "... [truncated]"
+	maxResultJSONDepth      = 64
+	maxPreviewDepth         = 8
+	maxPreviewItems         = 100
+	previewSlackBytes       = 64
+	previewRedactSlackBytes = 4096
+	truncatedResultSuffix   = "... [truncated]"
 )
 
 func normalizeMaxResultBytes(n int) int {
@@ -40,7 +43,11 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			repanicInterrupt(rec)
-			msg, trunc := truncateUTF8(fmt.Sprintf("[Unserializable value: %v]", rec), maxBytes)
+			raw := fmt.Sprintf("[Unserializable value: %v]", rec)
+			if r.redact != nil {
+				raw = r.redact(raw)
+			}
+			msg, trunc := truncateUTF8(raw, maxBytes)
 			res = ExecResult{
 				HasResult: true,
 				Value:     msg,
@@ -60,7 +67,11 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 		return ExecResult{HasResult: true, IsNull: true, Value: nil}
 	}
 	if goja.IsUndefined(v) {
-		preview, trunc := truncateUTF8("undefined", maxBytes)
+		raw := "undefined"
+		if r.redact != nil {
+			raw = r.redact(raw)
+		}
+		preview, trunc := truncateUTF8(raw, maxBytes)
 		return ExecResult{
 			HasResult: true,
 			IsUndef:   true,
@@ -72,6 +83,9 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 
 	val, ok, oversized := r.tryConvertJSONResult(v, maxBytes)
 	if ok {
+		if r.redact != nil {
+			val = redactValue(val, r.redact)
+		}
 		encoded, err := json.Marshal(val)
 		if err == nil {
 			if len(encoded) <= maxBytes {
@@ -325,22 +339,79 @@ func (r *Runtime) formatPreview(vm *goja.Runtime, v goja.Value, maxBytes int) (s
 	}
 	f.writeValue(v, 0)
 	s := f.buf.String()
+	if r.redact != nil {
+		s = r.redact(s)
+	}
 	if f.truncated || len(s) > maxBytes {
 		return forceTruncateUTF8(s, maxBytes), true
 	}
 	return s, false
 }
 
+// redactValue recursively applies redact to string values and map keys/values
+// in converted Go egress values without touching any live JS objects in the VM.
+func redactValue(v any, redact func(string) string) any {
+	if redact == nil || v == nil {
+		return v
+	}
+	switch x := v.(type) {
+	case string:
+		return redact(x)
+	case []any:
+		out := make([]any, len(x))
+		for i, elem := range x {
+			out[i] = redactValue(elem, redact)
+		}
+		return out
+	case map[string]any:
+		if len(x) == 0 {
+			return map[string]any{}
+		}
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		if len(keys) > 1 {
+			slices.Sort(keys)
+		}
+		out := make(map[string]any, len(x))
+		for _, k := range keys {
+			rk := redact(k)
+			if _, exists := out[rk]; exists {
+				for idx := 2; ; idx++ {
+					cand := fmt.Sprintf("%s [%d]", rk, idx)
+					if _, taken := out[cand]; !taken {
+						rk = cand
+						break
+					}
+				}
+			}
+			out[rk] = redactValue(x[k], redact)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func (f *previewFormatter) slackBytes() int {
+	if f.rt != nil && f.rt.redact != nil {
+		return previewRedactSlackBytes
+	}
+	return previewSlackBytes
+}
+
 func (f *previewFormatter) writeStr(s string) bool {
 	if f.truncated {
 		return false
 	}
-	// Allow slight slack up to maxBytes+64 before stopping traversal, then trim cleanly.
+	// Allow slack past maxBytes before stopping traversal so secrets starting
+	// before maxBytes remain intact for redaction before final truncation.
 	if f.buf.Len() > f.maxBytes {
 		f.truncated = true
 		return false
 	}
-	remaining := (f.maxBytes + 64) - f.buf.Len()
+	remaining := (f.maxBytes + f.slackBytes()) - f.buf.Len()
 	if len(s) > remaining {
 		if remaining > 0 {
 			f.buf.WriteString(trimToUTF8Bytes(s, remaining))
@@ -391,13 +462,24 @@ func (f *previewFormatter) writeValue(v goja.Value, depth int) {
 			f.writeStr(str)
 			return
 		}
-		// Avoid quoting gigantic strings before checking bounds.
-		if len(str) > f.maxBytes {
-			f.writeStr(strconv.Quote(trimToUTF8Bytes(str, f.maxBytes)))
-			f.truncated = true
-			return
+		// Avoid quoting gigantic strings before checking bounds while keeping
+		// enough slack for redaction to match long secrets near the truncation boundary.
+		// Redact the raw JS string before strconv.Quote so secrets containing quotes,
+		// backslashes, or newlines are scrubbed before escaping alters their literal form.
+		maxUnquoted := f.maxBytes + f.slackBytes()
+		bounded := str
+		clipped := false
+		if len(bounded) > maxUnquoted {
+			bounded = trimToUTF8Bytes(bounded, maxUnquoted)
+			clipped = true
 		}
-		f.writeStr(strconv.Quote(str))
+		if f.rt != nil && f.rt.redact != nil {
+			bounded = f.rt.redact(bounded)
+		}
+		f.writeStr(strconv.Quote(bounded))
+		if clipped {
+			f.truncated = true
+		}
 		return
 	}
 	if goja.IsNumber(v) {

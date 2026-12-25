@@ -59,6 +59,21 @@ func TestPathGuardBuiltinRulesWindowsAndPOSIX(t *testing.T) {
 		{filepath.Join(userCfgDir, "doro", "config.json"), "builtin:doro-config"},
 		{`C:\Users\alice\AppData\Roaming\doro\config.json`, "builtin:doro-config"},
 		{"/home/alice/.config/doro/config.json", "builtin:doro-config"},
+		{".doro.json", "builtin:doro-config"},
+		{"sub/.doro.json", "builtin:doro-config"},
+		{"nested/deep/.doro.json", "builtin:doro-config"},
+		{filepath.Join(wsDir, ".doro.json"), "builtin:doro-config"},
+		{`C:\proj\.DORO.JSON`, "builtin:doro-config"},
+		{`C:\proj\.doro.json.`, "builtin:doro-config"},
+		{"~/.doro/sessions", "builtin:doro-sessions"},
+		{"~/.doro/sessions/", "builtin:doro-sessions"},
+		{"~/.doro/sessions/ws_abc/main.json", "builtin:doro-sessions"},
+		{filepath.Join(homeDir, ".doro", "sessions"), "builtin:doro-sessions"},
+		{filepath.Join(homeDir, ".doro", "sessions", "ws_abc", "main.json"), "builtin:doro-sessions"},
+		{"/home/bob/.doro/sessions/archive.json", "builtin:doro-sessions"},
+		{`C:\Users\alice\.doro\sessions\ws_1\main.json`, "builtin:doro-sessions"},
+		{`C:\Users\alice\.doro.\sessions.\main.json`, "builtin:doro-sessions"},
+		{`C:\Users\alice\.doro\SESSIONS\main.json`, "builtin:doro-sessions"},
 		{"certs/server.pem", "builtin:private-key"},
 		{`certs\tls.KEY`, "builtin:private-key"},
 		{"keys/id_ed25519", "builtin:private-key"},
@@ -66,7 +81,7 @@ func TestPathGuardBuiltinRulesWindowsAndPOSIX(t *testing.T) {
 		{`C:\Users\alice\_netrc`, "builtin:netrc"},
 	}
 	for _, tc := range sensitiveBlocked {
-		for _, op := range []PathOp{PathOpRead, PathOpWrite, PathOpEdit, PathOpRemove} {
+		for _, op := range []PathOp{PathOpRead, PathOpWrite, PathOpEdit, PathOpRemove, PathOpList, PathOpGrep} {
 			err := g.CheckOperation(op, tc.path, tc.path, tc.path)
 			if !errors.Is(err, ErrPathGuardDenied) {
 				t.Errorf("CheckOperation(%s, %q) = %v, want ErrPathGuardDenied", op, tc.path, err)
@@ -77,17 +92,32 @@ func TestPathGuardBuiltinRulesWindowsAndPOSIX(t *testing.T) {
 			}
 		}
 	}
+	if runtime.GOOS == "windows" {
+		for _, op := range []PathOp{PathOpRead, PathOpWrite, PathOpEdit, PathOpRemove, PathOpList, PathOpGrep} {
+			err := g.CheckOperation(op, `sub\.doro.json.`, `sub\.doro.json.`, `sub\.doro.json.`)
+			if !errors.Is(err, ErrPathGuardDenied) || !strings.Contains(err.Error(), "builtin:doro-config") {
+				t.Errorf("Windows relative trailing-dot CheckOperation(%s) = %v, want builtin:doro-config", op, err)
+			}
+		}
+	}
 
-	// Explicit .env templates and ordinary files MUST be allowed.
+	// Explicit .env / .doro.json templates and ordinary files MUST be allowed.
 	allowedPaths := []string{
 		".env.example",
 		"config/.env.sample",
 		"deploy/.env.template",
 		".env.production.example",
 		".env.dist",
+		".doro.example.json",
+		".doro.sample.json",
+		".doro.template.json",
+		".doro.json.example",
+		"sub/.doro.json.sample",
+		"sub/.doro.json.template",
+		"project/sessions/data.json",
+		filepath.Join(homeDir, ".doro", "notes.txt"),
 		".gitignore",
 		"README.md",
-		filepath.Join(wsDir, ".doro.json"),
 		"keys/id_ed25519.pub",
 	}
 	for _, p := range allowedPaths {
@@ -930,5 +960,152 @@ func TestPathGuard_MargoPR112Regressions(t *testing.T) {
 	foldTarget := gFold.PrimaryRoot() + "/C:C:foo/.env"
 	if err := gFold.CheckOperation(PathOpRead, foldTarget, foldTarget, foldTarget); err == nil {
 		t.Fatalf("mixed fold AllowedPaths must not allow %q past builtin:dotenv", foldTarget)
+	}
+}
+
+func TestPathGuardDotDoroJSONAndColdSessionArchives(t *testing.T) {
+	parent := t.TempDir()
+	wsDir := filepath.Join(parent, "ws")
+	fakeHome := filepath.Join(parent, "home")
+	sessionsDir := filepath.Join(fakeHome, ".doro", "sessions", "ws_abc")
+	for _, d := range []string{
+		filepath.Join(wsDir, "sub"),
+		filepath.Join(wsDir, "allowed-dir"),
+		sessionsDir,
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	mustWrite := func(p, content string) {
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+	mustWrite(filepath.Join(wsDir, ".doro.json"), `{"model":"DORO_CFG_SECRET"}`)
+	mustWrite(filepath.Join(wsDir, "sub", ".doro.json"), `{"model":"SUB_DORO_CFG_SECRET"}`)
+	mustWrite(filepath.Join(wsDir, ".doro.example.json"), `{"model":"example-ok"}`)
+	mustWrite(filepath.Join(wsDir, ".doro.sample.json"), `{"model":"sample-ok"}`)
+	mustWrite(filepath.Join(wsDir, ".doro.template.json"), `{"model":"template-ok"}`)
+	mustWrite(filepath.Join(wsDir, ".doro.json.example"), `{"model":"json-example-ok"}`)
+	mustWrite(filepath.Join(sessionsDir, "main.json"), `{"archive":"ARCHIVE_SECRET"}`)
+	mustWrite(filepath.Join(fakeHome, ".doro", "notes.txt"), "public-note\n")
+
+	linkDotDoro := os.Symlink(filepath.Join(wsDir, ".doro.json"), filepath.Join(wsDir, "allowed-dir", "link-doro")) == nil
+	linkArchive := os.Symlink(filepath.Join(sessionsDir, "main.json"), filepath.Join(wsDir, "allowed-dir", "link-archive")) == nil
+
+	// 1. Default unconfined mode: .doro.json and ~/.doro/sessions/ are protected across all ops,
+	// while explicit templates and ordinary files remain accessible.
+	sess, cleanup := buildCodingSessionWithOpts(t, ApplyOptions{
+		WorkDir:   wsDir,
+		TrustMode: true,
+		PathGuard: PathGuardConfig{
+			HomeDir:      fakeHome,
+			AllowedPaths: []string{"allowed-dir/**"},
+		},
+	})
+	defer cleanup()
+	ctx := context.Background()
+
+	blocked := []struct {
+		code     string
+		wantRule string
+	}{
+		{`await require("fs").read(".doro.json")`, "builtin:doro-config"},
+		{`await require("fs").write(".doro.json", "{}")`, "builtin:doro-config"},
+		{`await require("fs").edit(".doro.json", "DORO", "X")`, "builtin:doro-config"},
+		{`await require("fs").remove(".doro.json")`, "builtin:doro-config"},
+		{`await require("fs").read("sub/.doro.json")`, "builtin:doro-config"},
+		{`await require("fs").remove("sub")`, "builtin:doro-config"},
+		{`await require("fs").read("~/.doro/sessions/ws_abc/main.json")`, "builtin:doro-sessions"},
+		{`await require("fs").write("~/.doro/sessions/ws_abc/new.json", "{}")`, "builtin:doro-sessions"},
+		{`await require("fs").edit("~/.doro/sessions/ws_abc/main.json", "ARCHIVE", "X")`, "builtin:doro-sessions"},
+		{`await require("fs").remove("~/.doro/sessions/ws_abc/main.json")`, "builtin:doro-sessions"},
+		{`await require("fs").list("~/.doro/sessions")`, "builtin:doro-sessions"},
+		{`await require("fs").grep("ARCHIVE_SECRET", { path: "~/.doro/sessions" })`, "builtin:doro-sessions"},
+	}
+	for _, tc := range blocked {
+		res, err := sess.Submit(ctx, mode.Request{Code: tc.code})
+		if err == nil || res.Error == nil || !strings.Contains(res.Error.Message, tc.wantRule) {
+			t.Fatalf("expected %s for %s, got res=%+v err=%v", tc.wantRule, tc.code, res, err)
+		}
+	}
+
+	// Explicit templates and non-sensitive ~/.doro/notes.txt MUST succeed.
+	rTemplates, err := sess.Submit(ctx, mode.Request{
+		Code: `({
+			ex: (await require("fs").read(".doro.example.json")).content,
+			sample: (await require("fs").read(".doro.sample.json")).content,
+			tmpl: (await require("fs").read(".doro.template.json")).content,
+			jsonEx: (await require("fs").read(".doro.json.example")).content,
+			note: (await require("fs").read("~/.doro/notes.txt")).content.trim(),
+		})`,
+	})
+	if err != nil {
+		t.Fatalf("templates/notes read failed: %v (res=%+v)", err, rTemplates)
+	}
+	tm := rTemplates.Value.(map[string]any)
+	if !strings.Contains(tm["ex"].(string), "example-ok") ||
+		!strings.Contains(tm["sample"].(string), "sample-ok") ||
+		!strings.Contains(tm["tmpl"].(string), "template-ok") ||
+		!strings.Contains(tm["jsonEx"].(string), "json-example-ok") ||
+		tm["note"].(string) != "public-note" {
+		t.Fatalf("unexpected template/note reads: %#v", tm)
+	}
+
+	// Recursive fs.grep (including noIgnore:true) must skip .doro.json and ~/.doro/sessions/.
+	for _, tc := range []struct {
+		code string
+		desc string
+	}{
+		{`await require("fs").grep("DORO_CFG_SECRET", { noIgnore: true })`, "workspace .doro.json"},
+		{`await require("fs").grep("ARCHIVE_SECRET", { path: "~/.doro", noIgnore: true })`, "home ~/.doro/sessions"},
+	} {
+		rGrep, err := sess.Submit(ctx, mode.Request{Code: tc.code})
+		if err != nil {
+			t.Fatalf("fs.grep (%s) failed: %v", tc.desc, err)
+		}
+		if matches := rGrep.Value.(map[string]any)["matches"].([]any); len(matches) != 0 {
+			t.Fatalf("fs.grep (%s) leaked protected contents: %#v", tc.desc, matches)
+		}
+	}
+
+	// Symlinks inside an allowlisted directory pointing to .doro.json or ~/.doro/sessions/ MUST remain blocked.
+	if linkDotDoro {
+		res, err := sess.Submit(ctx, mode.Request{Code: `await require("fs").read("allowed-dir/link-doro")`})
+		if err == nil || res.Error == nil || !strings.Contains(res.Error.Message, "builtin:doro-config") {
+			t.Fatalf("symlink inside allowlisted dir bypassed builtin:doro-config: res=%+v err=%v", res, err)
+		}
+	}
+	if linkArchive {
+		res, err := sess.Submit(ctx, mode.Request{Code: `await require("fs").read("allowed-dir/link-archive")`})
+		if err == nil || res.Error == nil || !strings.Contains(res.Error.Message, "builtin:doro-sessions") {
+			t.Fatalf("symlink inside allowlisted dir bypassed builtin:doro-sessions: res=%+v err=%v", res, err)
+		}
+	}
+
+	// 2. Explicit AllowedPaths overrides both builtin:doro-config and builtin:doro-sessions.
+	sessAllowed, cleanupAllowed := buildCodingSessionWithOpts(t, ApplyOptions{
+		WorkDir:   wsDir,
+		TrustMode: true,
+		PathGuard: PathGuardConfig{
+			HomeDir:      fakeHome,
+			AllowedPaths: []string{".doro.json", "~/.doro/sessions/**"},
+		},
+	})
+	defer cleanupAllowed()
+
+	rAllow, err := sessAllowed.Submit(ctx, mode.Request{
+		Code: `({
+			cfg: (await require("fs").read(".doro.json")).content,
+			arch: (await require("fs").read("~/.doro/sessions/ws_abc/main.json")).content,
+		})`,
+	})
+	if err != nil {
+		t.Fatalf("AllowedPaths override failed: %v (res=%+v)", err, rAllow)
+	}
+	am := rAllow.Value.(map[string]any)
+	if !strings.Contains(am["cfg"].(string), "DORO_CFG_SECRET") || !strings.Contains(am["arch"].(string), "ARCHIVE_SECRET") {
+		t.Fatalf("unexpected AllowedPaths override results: %#v", am)
 	}
 }

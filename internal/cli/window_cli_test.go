@@ -173,6 +173,12 @@ func TestWindowCLI_ConfiguredModelJoinsDoroAndModelSwitching(t *testing.T) {
 			t.Fatalf("configured window stdout missing %q:\nstdout:\n%s\nstderr:\n%s", want, outStr, errStr)
 		}
 	}
+	if got := strings.Count(outStr, "总和是 60。"); got != 1 {
+		t.Fatalf("comment-only doro.ask answer printed %d times (want 1):\nstdout:\n%s", got, outStr)
+	}
+	if got := strings.Count(outStr, "已切换到 mock-beta"); got != 1 {
+		t.Fatalf("second comment-only doro.ask answer printed %d times (want 1):\nstdout:\n%s", got, outStr)
+	}
 	wantModels := []string{"mock-alpha", "mock-alpha", "mock-beta"}
 	if !reflect.DeepEqual(seenModels, wantModels) {
 		t.Fatalf("LLM requests used models %v, want %v", seenModels, wantModels)
@@ -889,27 +895,38 @@ func TestWindowCLI_MargoRegressionFixes(t *testing.T) {
 		}
 	})
 
-	// 6. `doro -p --preset coding` synchronously applies `session.reset()`,
-	// preserves coding globals (`$`), and records turns into `session.history()`.
-	t.Run("print_mode_session_reset_is_synchronous_and_keeps_coding_globals", func(t *testing.T) {
+	// 6. `doro -p --preset coding` exposes coding globals (`$`, `cd`, `pwd`, `glob`, `process`)
+	// on Turn 1 AND preserves them across synchronous `session.reset()` while recording turns into `session.history()`.
+	t.Run("print_mode_coding_globals_and_session_reset", func(t *testing.T) {
+		var sawTurn1Globals bool
 		var sawAfterReset bool
 		app, stdout, stderr := newTestApp("", emptyEnv)
 		app.WorkDir = t.TempDir()
 		app.LLMClient = llm.NewMockClient(
 			func(_ context.Context, _ llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 				tc := llm.ToolCall{
-					ID:        "reset-step-1",
-					Name:      "run_code",
-					Arguments: json.RawMessage(`{"code":"const transientVal = 777; session.reset(); transientVal"}`),
+					ID:   "reset-step-1",
+					Name: "run_code",
+					Arguments: json.RawMessage(`{"code":"const transientVal = 777; const before = { dollar: typeof $, cd: typeof cd, pwd: typeof pwd, glob: typeof glob, proc: typeof process, cwdNonEmpty: typeof pwd() === 'string' && pwd().length > 0 }; session.reset(); before"}`),
 				}
 				_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
 				return llm.Response{Model: "m1", ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
 			},
-			func(_ context.Context, _ llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			func(_ context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+				last := req.Messages[len(req.Messages)-1]
+				if tr := last.ToolResult(); tr != nil &&
+					strings.Contains(tr.Content, `"dollar":"function"`) &&
+					strings.Contains(tr.Content, `"cd":"function"`) &&
+					strings.Contains(tr.Content, `"pwd":"function"`) &&
+					strings.Contains(tr.Content, `"glob":"function"`) &&
+					strings.Contains(tr.Content, `"proc":"object"`) &&
+					strings.Contains(tr.Content, `"cwdNonEmpty":true`) {
+					sawTurn1Globals = true
+				}
 				tc := llm.ToolCall{
 					ID:        "reset-step-2",
 					Name:      "run_code",
-					Arguments: json.RawMessage(`{"code":"({ oldType: typeof transientVal, dollar: typeof $, histLen: session.history().length })"}`),
+					Arguments: json.RawMessage(`{"code":"({ oldType: typeof transientVal, dollar: typeof $, pwd: typeof pwd, histLen: session.history().length })"}`),
 				}
 				_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
 				return llm.Response{Model: "m1", ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
@@ -919,6 +936,7 @@ func TestWindowCLI_MargoRegressionFixes(t *testing.T) {
 				if tr := last.ToolResult(); tr != nil &&
 					strings.Contains(tr.Content, `"oldType":"undefined"`) &&
 					strings.Contains(tr.Content, `"dollar":"function"`) &&
+					strings.Contains(tr.Content, `"pwd":"function"`) &&
 					strings.Contains(tr.Content, `"histLen":1`) {
 					sawAfterReset = true
 				}
@@ -929,8 +947,11 @@ func TestWindowCLI_MargoRegressionFixes(t *testing.T) {
 		if code := app.Run([]string{"-p", "reset and check", "--preset", "coding"}); code != ExitOK {
 			t.Fatalf("-p reset test exit = %d, stderr = %q", code, stderr.String())
 		}
+		if !sawTurn1Globals {
+			t.Fatalf("expected turn 1 in `doro -p --preset coding` to expose $, cd, pwd, glob, process; stdout=%q stderr=%q", stdout.String(), stderr.String())
+		}
 		if !sawAfterReset {
-			t.Fatalf("expected post-reset tool step to see oldType=undefined, dollar=function, histLen=1; stdout=%q stderr=%q", stdout.String(), stderr.String())
+			t.Fatalf("expected post-reset tool step to see oldType=undefined, dollar=function, pwd=function, histLen=1; stdout=%q stderr=%q", stdout.String(), stderr.String())
 		}
 	})
 }

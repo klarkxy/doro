@@ -75,13 +75,10 @@ const CodingGlobalsBootstrapJS = `"use strict";
 })();
 `
 
-// BootstrapCodingSession installs the standard coding window globals
+// BootstrapCodingSession silently installs the standard coding window globals
 // (fs, exec, coding, cd, pwd, glob, $, process) in sess.
 func BootstrapCodingSession(ctx context.Context, sess *mode.Session) error {
-	_, err := sess.Submit(ctx, mode.Request{
-		Code: CodingGlobalsBootstrapJS,
-	})
-	return err
+	return sess.Bootstrap(ctx, CodingGlobalsBootstrapJS)
 }
 
 // dollarModuleSource implements `$` as pure JS syntax sugar over require("exec").run

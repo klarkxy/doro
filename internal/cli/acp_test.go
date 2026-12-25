@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -16,13 +18,15 @@ import (
 	acpsdk "github.com/coder/acp-go-sdk"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 )
 
 type cliTestACPClient struct {
-	mu      sync.Mutex
-	updates []acpsdk.SessionNotification
+	mu            sync.Mutex
+	updates       []acpsdk.SessionNotification
+	onElicitation func(ctx context.Context, req acpsdk.CreateElicitationRequest) (acpsdk.CreateElicitationResponse, error)
 }
 
 var _ acpsdk.Client = (*cliTestACPClient)(nil)
@@ -40,7 +44,13 @@ func (c *cliTestACPClient) RequestPermission(context.Context, acpsdk.RequestPerm
 		},
 	}, nil
 }
-func (c *cliTestACPClient) CreateElicitation(context.Context, acpsdk.CreateElicitationRequest) (acpsdk.CreateElicitationResponse, error) {
+func (c *cliTestACPClient) CreateElicitation(ctx context.Context, req acpsdk.CreateElicitationRequest) (acpsdk.CreateElicitationResponse, error) {
+	c.mu.Lock()
+	fn := c.onElicitation
+	c.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, req)
+	}
 	return acpsdk.CreateElicitationResponse{Decline: &acpsdk.CreateElicitationDecline{Action: "decline"}}, nil
 }
 func (c *cliTestACPClient) CompleteElicitation(context.Context, acpsdk.CompleteElicitationNotification) error {
@@ -283,5 +293,430 @@ func TestACPNestingGuardAndStdioHygiene(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "--allow-nested") {
 		t.Fatalf("expected --allow-nested hint on stderr, got %q", stderr.String())
+	}
+}
+
+func runSingleTurnCodeClient(code string) llm.Client {
+	return llm.NewMockClient(
+		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			rawArgs, _ := json.Marshal(map[string]any{"code": code})
+			tc := llm.ToolCall{
+				ID:        "c-1",
+				Name:      agent.DefaultToolName,
+				Arguments: rawArgs,
+			}
+			_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
+			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonToolUse})
+			return llm.Response{ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
+		},
+		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			var toolOut string
+			for i := len(req.Messages) - 1; i >= 0; i-- {
+				if tr := req.Messages[i].ToolResult(); tr != nil {
+					toolOut = tr.Content
+					break
+				}
+			}
+			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: toolOut})
+			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
+			return llm.Response{Content: toolOut, StopReason: llm.StopReasonEndTurn}, nil
+		},
+	)
+}
+
+func startCLITestACP(t *testing.T, args []string, env func(string) string, workDir string, clientLLM llm.Client) (*cliTestACPClient, *acpsdk.ClientSideConnection, func() (int, string)) {
+	t.Helper()
+	c2sR, c2sW := io.Pipe()
+	s2cR, s2cW := io.Pipe()
+	var stderr bytes.Buffer
+
+	app := NewApp("v0.1.0-test", c2sR, s2cW, &stderr)
+	app.Getenv = env
+	if workDir != "" {
+		app.WorkDir = workDir
+	}
+	app.LLMClient = clientLLM
+
+	exitCh := make(chan int, 1)
+	go func() {
+		code := app.Run(args)
+		_ = s2cW.Close()
+		exitCh <- code
+	}()
+
+	client := &cliTestACPClient{}
+	clientConn := acpsdk.NewClientSideConnection(client, c2sW, s2cR)
+	clientConn.SetLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	stop := func() (int, string) {
+		_ = c2sW.Close()
+		_ = s2cR.Close()
+		return <-exitCh, stderr.String()
+	}
+	return client, clientConn, stop
+}
+
+func TestACPConfineWorkDirDynamicSessionCWDBlocksOutsideReads(t *testing.T) {
+	parent := t.TempDir()
+	launchDir := filepath.Join(parent, "launch")
+	sessA := filepath.Join(parent, "sess-a")
+	sessB := filepath.Join(parent, "sess-b")
+	outside := filepath.Join(parent, "outside")
+	for _, d := range []string{launchDir, sessA, sessB, outside} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(sessA, "a.txt"), []byte("inside-A"), 0o600); err != nil {
+		t.Fatalf("write a.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(sessB, "b.txt"), []byte("inside-B"), 0o600); err != nil {
+		t.Fatalf("write b.txt: %v", err)
+	}
+	outsideFile := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("OUTSIDE-SECRET"), 0o600); err != nil {
+		t.Fatalf("write outside: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(sessA, ".doro.json"), []byte(`{"guardrails":{"protected_paths":["*.vault"]}}`), 0o600); err != nil {
+		t.Fatalf("write sessA/.doro.json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(sessA, "db.vault"), []byte("VAULT-SECRET"), 0o600); err != nil {
+		t.Fatalf("write db.vault: %v", err)
+	}
+
+	outsideJSON, _ := json.Marshal(outsideFile)
+	sessBFileJSON, _ := json.Marshal(filepath.Join(sessB, "b.txt"))
+
+	// Two-session script: session A tries inside read, outside relative/absolute read,
+	// sibling session B read, and workspace .doro.json custom protected *.vault read.
+	codeA := `
+		const ok = (await fs.read("a.txt")).content;
+		let relErr = "", absErr = "", sibErr = "", vaultErr = "";
+		try { await fs.read("../outside/secret.txt"); } catch (e) { relErr = e.message; }
+		try { await fs.read(` + string(outsideJSON) + `); } catch (e) { absErr = e.message; }
+		try { await fs.read(` + string(sessBFileJSON) + `); } catch (e) { sibErr = e.message; }
+		try { await fs.read("db.vault"); } catch (e) { vaultErr = e.message; }
+		({ ok, relErr, absErr, sibErr, vaultErr })
+	`
+	// Session B reads its own b.txt and tries escaping to outside.
+	codeB := `
+		const okB = (await fs.read("b.txt")).content;
+		let escB = "";
+		try { await fs.read("../outside/secret.txt"); } catch (e) { escB = e.message; }
+		({ okB, escB })
+	`
+
+	mock := llm.NewMockClient(
+		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			rawArgs, _ := json.Marshal(map[string]any{"code": codeA})
+			tc := llm.ToolCall{ID: "ca1", Name: agent.DefaultToolName, Arguments: rawArgs}
+			_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
+			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonToolUse})
+			return llm.Response{ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
+		},
+		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			var out string
+			for i := len(req.Messages) - 1; i >= 0; i-- {
+				if tr := req.Messages[i].ToolResult(); tr != nil {
+					out = tr.Content
+					break
+				}
+			}
+			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "A:" + out})
+			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
+			return llm.Response{Content: "A:" + out, StopReason: llm.StopReasonEndTurn}, nil
+		},
+		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			rawArgs, _ := json.Marshal(map[string]any{"code": codeB})
+			tc := llm.ToolCall{ID: "cb1", Name: agent.DefaultToolName, Arguments: rawArgs}
+			_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
+			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonToolUse})
+			return llm.Response{ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
+		},
+		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			var out string
+			for i := len(req.Messages) - 1; i >= 0; i-- {
+				if tr := req.Messages[i].ToolResult(); tr != nil {
+					out = tr.Content
+					break
+				}
+			}
+			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "B:" + out})
+			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
+			return llm.Response{Content: "B:" + out, StopReason: llm.StopReasonEndTurn}, nil
+		},
+	)
+
+	// Omit --workdir; --confine-workdir MUST still confine each session to its session/new cwd!
+	client, conn, stop := startCLITestACP(t, []string{"acp", "--preset", "coding", "--confine-workdir"}, emptyEnv, launchDir, mock)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if _, err := conn.Initialize(ctx, acpsdk.InitializeRequest{ProtocolVersion: acpsdk.ProtocolVersionNumber}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	sA, err := conn.NewSession(ctx, acpsdk.NewSessionRequest{Cwd: sessA, McpServers: []acpsdk.McpServer{}})
+	if err != nil {
+		t.Fatalf("NewSession A: %v", err)
+	}
+	if resp, err := conn.Prompt(ctx, acpsdk.PromptRequest{
+		SessionId: sA.SessionId,
+		Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("probe A")},
+	}); err != nil || resp.StopReason != acpsdk.StopReasonEndTurn {
+		t.Fatalf("Prompt A: resp=%+v err=%v", resp, err)
+	}
+
+	sB, err := conn.NewSession(ctx, acpsdk.NewSessionRequest{Cwd: sessB, McpServers: []acpsdk.McpServer{}})
+	if err != nil {
+		t.Fatalf("NewSession B: %v", err)
+	}
+	if resp, err := conn.Prompt(ctx, acpsdk.PromptRequest{
+		SessionId: sB.SessionId,
+		Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("probe B")},
+	}); err != nil || resp.StopReason != acpsdk.StopReasonEndTurn {
+		t.Fatalf("Prompt B: resp=%+v err=%v", resp, err)
+	}
+
+	if code, errOut := stop(); code != ExitOK {
+		t.Fatalf("doro acp exit = %d, stderr = %q", code, errOut)
+	}
+
+	got := client.text()
+	for _, want := range []string{
+		`"ok":"inside-A"`,
+		`"okB":"inside-B"`,
+		`builtin:confine-workdir`,
+		`custom:protected-path:*.vault`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("output missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "OUTSIDE-SECRET") || strings.Contains(got, "VAULT-SECRET") {
+		t.Fatalf("confined ACP session leaked outside or protected file content:\n%s", got)
+	}
+}
+
+func TestACPWorkspaceConfigGuardrailsConfigProtectionAndSecrets(t *testing.T) {
+	parent := t.TempDir()
+	homeDir := filepath.Join(parent, "home")
+	wsA := filepath.Join(parent, "ws-a")
+	wsB := filepath.Join(parent, "ws-b")
+	outside := filepath.Join(parent, "outside")
+	for _, d := range []string{filepath.Join(homeDir, ".doro"), wsA, wsB, outside} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	secretKey := "sk-acp-super-secret-token-98765"
+	// User-level config sets multi-workdirs, confine_workdir=true, and custom guardrails.
+	userCfgBody, _ := json.Marshal(map[string]any{
+		"workdirs":        []string{wsA, wsB},
+		"confine_workdir": true,
+		"guardrails": map[string]any{
+			"protected_paths": []string{"*.vault"},
+		},
+	})
+	if err := os.WriteFile(filepath.Join(homeDir, ".doro", "config.json"), userCfgBody, 0o600); err != nil {
+		t.Fatalf("write user config.json: %v", err)
+	}
+
+	// Explicit --config file placed inside wsA (testing explicit --config protection + API key redaction).
+	explicitCfgPath := filepath.Join(wsA, "custom-model.json")
+	explicitCfgBody, _ := json.Marshal(map[string]any{
+		"protocol": "openai",
+		"model":    "gpt-test",
+		"api_key":  secretKey,
+	})
+	if err := os.WriteFile(explicitCfgPath, explicitCfgBody, 0o600); err != nil {
+		t.Fatalf("write explicit config: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(wsA, "leak.txt"), []byte("token="+secretKey+"\n"), 0o600); err != nil {
+		t.Fatalf("write leak.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wsA, "secret.vault"), []byte("VAULT-DATA"), 0o600); err != nil {
+		t.Fatalf("write secret.vault: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wsB, "b.txt"), []byte("from-ws-b"), 0o600); err != nil {
+		t.Fatalf("write wsB/b.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "out.txt"), []byte("OUTSIDE-DATA"), 0o600); err != nil {
+		t.Fatalf("write outside/out.txt: %v", err)
+	}
+
+	env := mapEnv(map[string]string{
+		"HOME":        homeDir,
+		"USERPROFILE": homeDir,
+	})
+
+	wsBJSON, _ := json.Marshal(filepath.Join(wsB, "b.txt"))
+	outsideJSON, _ := json.Marshal(filepath.Join(outside, "out.txt"))
+	cfgJSON, _ := json.Marshal(explicitCfgPath)
+
+	code := `
+		const leaked = (await fs.read("leak.txt")).content.trim();
+		const fromB = (await fs.read(` + string(wsBJSON) + `)).content.trim();
+		let outErr = "", vaultErr = "", cfgErr = "";
+		try { await fs.read(` + string(outsideJSON) + `); } catch (e) { outErr = e.message; }
+		try { await fs.read("secret.vault"); } catch (e) { vaultErr = e.message; }
+		try { await fs.read(` + string(cfgJSON) + `); } catch (e) { cfgErr = e.message; }
+		({ leaked, fromB, outErr, vaultErr, cfgErr })
+	`
+
+	client, conn, stop := startCLITestACP(
+		t,
+		[]string{"acp", "--preset", "coding", "--config", explicitCfgPath},
+		env,
+		outside,
+		runSingleTurnCodeClient(code),
+	)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if _, err := conn.Initialize(ctx, acpsdk.InitializeRequest{ProtocolVersion: acpsdk.ProtocolVersionNumber}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	// Even if ACP client sends Cwd=outside, user-configured workdirs=[wsA, wsB] + confine_workdir=true MUST hold!
+	sess, err := conn.NewSession(ctx, acpsdk.NewSessionRequest{Cwd: outside, McpServers: []acpsdk.McpServer{}})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	if resp, err := conn.Prompt(ctx, acpsdk.PromptRequest{
+		SessionId: sess.SessionId,
+		Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("verify workspace config and secrets")},
+	}); err != nil || resp.StopReason != acpsdk.StopReasonEndTurn {
+		t.Fatalf("Prompt: resp=%+v err=%v", resp, err)
+	}
+	if code, errOut := stop(); code != ExitOK {
+		t.Fatalf("doro acp exit = %d, stderr = %q", code, errOut)
+	}
+
+	got := client.text()
+	if strings.Contains(got, secretKey) {
+		t.Fatalf("model API key leaked unredacted in ACP output:\n%s", got)
+	}
+	if strings.Contains(got, "OUTSIDE-DATA") || strings.Contains(got, "VAULT-DATA") {
+		t.Fatalf("outside or protected vault content leaked:\n%s", got)
+	}
+	for _, want := range []string{
+		`"leaked":"token=***"`,
+		`"fromB":"from-ws-b"`,
+		`builtin:confine-workdir`,
+		`custom:protected-path:*.vault`,
+		`custom:protected-path:`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %q in ACP output:\n%s", want, got)
+		}
+	}
+
+	// Verify explicit --confine-workdir=false overrides user-level confine_workdir:true (markVisitedCommonFlags).
+	appShow, outShow, errShow := newTestApp("", env)
+	appShow.WorkDir = outside
+	if code := appShow.Run([]string{"acp", "--show-config", "--confine-workdir=false"}); code != ExitOK {
+		t.Fatalf("acp --show-config --confine-workdir=false exit = %d, stderr = %q", code, errShow.String())
+	}
+	var eff EffectiveConfig
+	if err := json.Unmarshal(outShow.Bytes(), &eff); err != nil {
+		t.Fatalf("unmarshal show-config: %v\n%s", err, outShow.String())
+	}
+	if eff.ConfineWorkDir {
+		t.Fatalf("expected --confine-workdir=false to override user config confine_workdir:true, got %+v", eff)
+	}
+}
+
+func TestACPCodingPresetGlobalsAndDirectUserAsk(t *testing.T) {
+	sessDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(sessDir, "hello.txt"), []byte("hi-acp\n"), 0o600); err != nil {
+		t.Fatalf("write hello.txt: %v", err)
+	}
+
+	code := `
+		const types = {
+			dollar: typeof $,
+			cd: typeof cd,
+			pwd: typeof pwd,
+			glob: typeof glob,
+			process: typeof process,
+			fs: typeof fs,
+			exec: typeof exec,
+			coding: typeof coding,
+			user: typeof user,
+			userAsk: typeof user.ask,
+			userStatus: typeof user.status,
+		};
+		const files = await glob("*.txt");
+		const curDir = pwd();
+		const answer = await user.ask("Proceed with coding?");
+		({ types, files, curDir, answer, userName: user.name, status: user.status() })
+	`
+
+	client, conn, stop := startCLITestACP(
+		t,
+		[]string{"acp", "--preset", "coding"},
+		emptyEnv,
+		t.TempDir(),
+		runSingleTurnCodeClient(code),
+	)
+	client.onElicitation = func(_ context.Context, req acpsdk.CreateElicitationRequest) (acpsdk.CreateElicitationResponse, error) {
+		ans := acpsdk.ElicitationContentValueString("approved-by-user")
+		return acpsdk.CreateElicitationResponse{
+			Accept: &acpsdk.CreateElicitationAccept{
+				Action:  "accept",
+				Content: map[string]acpsdk.ElicitationContentValue{"answer": {String: &ans}},
+			},
+		}, nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if _, err := conn.Initialize(ctx, acpsdk.InitializeRequest{
+		ProtocolVersion: acpsdk.ProtocolVersionNumber,
+		ClientCapabilities: acpsdk.ClientCapabilities{
+			Elicitation: &acpsdk.ElicitationCapabilities{Form: &acpsdk.ElicitationFormCapabilities{}},
+		},
+	}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	sess, err := conn.NewSession(ctx, acpsdk.NewSessionRequest{Cwd: sessDir, McpServers: []acpsdk.McpServer{}})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	if resp, err := conn.Prompt(ctx, acpsdk.PromptRequest{
+		SessionId: sess.SessionId,
+		Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("verify coding globals and user.ask")},
+	}); err != nil || resp.StopReason != acpsdk.StopReasonEndTurn {
+		t.Fatalf("Prompt: resp=%+v err=%v", resp, err)
+	}
+	if code, errOut := stop(); code != ExitOK {
+		t.Fatalf("doro acp exit = %d, stderr = %q", code, errOut)
+	}
+
+	got := client.text()
+	for _, want := range []string{
+		`"dollar":"function"`,
+		`"cd":"function"`,
+		`"pwd":"function"`,
+		`"glob":"function"`,
+		`"process":"object"`,
+		`"fs":"object"`,
+		`"exec":"object"`,
+		`"coding":"object"`,
+		`"user":"object"`,
+		`"userAsk":"function"`,
+		`"userStatus":"function"`,
+		`"hello.txt"`,
+		`"answer":"approved-by-user"`,
+		`"userName":"user"`,
+		`"available":true`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("ACP --preset coding output missing %q:\n%s", want, got)
+		}
 	}
 }

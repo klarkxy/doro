@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -16,6 +18,7 @@ import (
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/mcpserver"
+	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -70,6 +73,7 @@ func (a *App) runACP(args []string) int {
 		return 2
 	}
 
+	markVisitedCommonFlags(fs, &common)
 	common.Presets = presetsFlag.Values()
 	if err := common.Validate(ModeAgent); err != nil {
 		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
@@ -139,7 +143,21 @@ func (a *App) runACP(args []string) int {
 		return 2
 	}
 
-	// 2b. Load and validate any referenced system prompt files after --show-config
+	// 2b. Resolve user-level workspace config (workdirs, confine_workdir, guardrails)
+	// and pinned <PrimaryWorkDir>/.doro.json when --workdir or user workdirs are set.
+	// Pass empty fallbackWD so dynamic-session ACP startups do NOT bake the unrelated
+	// process startup directory's .doro.json guardrails into baseGuardrails; each
+	// session/new validates and merges its own <cwd>/.doro.json in sessionBuilder.
+	explicitCLIWD := common.PrimaryWorkDir("")
+	if err := a.applyWorkspaceConfigWithFallback(ModeAgent, &common, ""); err != nil {
+		if a.LLMClient == nil || !errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintf(a.stderr(), "acp: %v\n", err)
+			return 2
+		}
+	}
+	effectiveWD := common.PrimaryWorkDir(a.workDir())
+
+	// 2c. Load and validate any referenced system prompt files after --show-config
 	// and recursion/trust guards, before model/server startup.
 	resolvedSystemPrompt, err := sysPromptFlags.resolve()
 	if err != nil {
@@ -148,13 +166,10 @@ func (a *App) runACP(args []string) int {
 	}
 
 	// 3. Resolve model configuration (or allow injected LLMClient in tests/embedders).
-	effectiveWD := strings.TrimSpace(common.WorkDir)
-	if effectiveWD == "" {
-		effectiveWD = a.workDir()
-	}
 	modelCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{
 		ConfigPath:           common.ConfigPath,
-		WorkDir:              effectiveWD,
+		WorkDir:              explicitCLIWD,
+		FallbackWorkDir:      effectiveWD,
 		Getenv:               a.getenv,
 		Protocol:             protocolFlag,
 		BaseURL:              baseURLFlag,
@@ -241,9 +256,37 @@ func (a *App) runACP(args []string) int {
 		}
 	}
 
-	// 4. Build unified module registry once for validation / shared MCP bridge, and
-	// materialize per-session CWD into preset registries when --workdir is not pinned.
-	buildRes, err := a.buildModules(ctx, common)
+	// 4. Protect explicit --config / DORO_CONFIG path and default cold archive
+	// directory (~/.doro/sessions), and wire resolved API key into SecretValues.
+	explicitCfgPath := strings.TrimSpace(common.ConfigPath)
+	if explicitCfgPath == "" {
+		explicitCfgPath = strings.TrimSpace(a.getenv(EnvConfigFile))
+	}
+	defaultArchiveDir, _ := host.DefaultArchiveDir()
+
+	baseGuardrails := clonePathGuardConfig(common.Guardrails)
+	dynamicSessionWD := len(common.WorkDirs) == 0 && strings.TrimSpace(common.WorkDir) == "" && len(common.Presets) > 0
+
+	workDirs := common.EffectiveWorkDirs(a.workDir())
+	var protectedInternal []string
+	if defaultArchiveDir != "" {
+		protectedInternal = append(protectedInternal, protectedPathVariants(defaultArchiveDir, workDirs...)...)
+	}
+	if explicitCfgPath != "" {
+		protectedInternal = append(protectedInternal, protectedPathVariants(explicitCfgPath, workDirs...)...)
+	}
+	if len(protectedInternal) > 0 {
+		common.Guardrails.ProtectedPaths = appendUniqueStrings(common.Guardrails.ProtectedPaths, protectedInternal...)
+	}
+
+	var secretValues []string
+	if strings.TrimSpace(modelCfg.APIKey) != "" {
+		secretValues = append(secretValues, modelCfg.APIKey)
+	}
+
+	// Build unified module registry once for validation / shared MCP bridge, and
+	// materialize per-session CWD into preset registries when --workdir/workdirs are not pinned.
+	buildRes, err := a.buildModules(ctx, common, secretValues...)
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
 		return 1
@@ -252,7 +295,6 @@ func (a *App) runACP(args []string) int {
 
 	eff := a.assembleEffectiveConfig(ModeAgent, common, resolvedPresets, buildRes.Modules)
 	eff.Mode = modeACP
-	dynamicSessionWD := strings.TrimSpace(common.WorkDir) == "" && len(common.Presets) > 0 && len(common.MCPServers) == 0
 	if dynamicSessionWD {
 		// Each ACP session/new chooses its own cwd; keep WorkDir unset in prompt
 		// so the system prompt describes per-session scoping instead of the process startup dir.
@@ -262,8 +304,9 @@ func (a *App) runACP(args []string) int {
 		eff.WorkDir = effectiveWD
 	}
 
-	modeOpts := buildModeOptions(common, buildRes.Registry)
+	modeOpts := a.buildModeOptions(common, buildRes.Registry, secretValues...)
 	systemPrompt := a.buildAgentSystemPromptWithConfig(eff, resolvedSystemPrompt, "")
+	bootstrapScripts := a.presetRegistry().BootstrapScripts(eff.Presets)
 
 	var loader mode.SourceLoader
 	if strings.TrimSpace(common.ModulesDir) != "" {
@@ -275,12 +318,16 @@ func (a *App) runACP(args []string) int {
 	}
 
 	// Build per-session mode.Options so NewSession.Cwd takes effect on presets
-	// when --workdir was not explicitly pinned, preserving ConfineWorkDir and guardrails.
+	// when --workdir / user workdirs were not explicitly pinned, preserving
+	// ConfineWorkDir, guardrails, explicit config/archive protections, SecretValues,
+	// and any shared downstream MCP native modules.
 	var sessionBuilder func(context.Context, host.VMSpec) (mode.Options, func() error, error)
 	if dynamicSessionWD {
 		pinnedPresets := append([]string(nil), common.Presets...)
 		baseOpts := modeOpts
 		baseCommon := common
+		baseSecrets := slices.Clone(secretValues)
+		sharedRegistry := buildRes.Registry
 		sessionBuilder = func(buildCtx context.Context, spec host.VMSpec) (mode.Options, func() error, error) {
 			wd := strings.TrimSpace(spec.CWD)
 			if wd == "" {
@@ -289,9 +336,56 @@ func (a *App) runACP(args []string) int {
 			sessCommon := baseCommon
 			sessCommon.WorkDir = wd
 			sessCommon.WorkDirs = []string{wd}
-			perSessRes, buildErr := a.presetRegistry().Build(buildCtx, pinnedPresets, a.applyOptionsForFlags(sessCommon, nil), loader)
+			sessCommon.Guardrails = clonePathGuardConfig(baseGuardrails)
+
+			// Enforce workspace <wd>/.doro.json boundaries and merge its custom
+			// protected paths when session/new targets a directory with .doro.json.
+			if wd != "" {
+				wsFile := filepath.Join(wd, ".doro.json")
+				if _, statErr := os.Stat(wsFile); statErr == nil {
+					customEnv := a.Getenv != nil
+					defaultPath := DefaultConfigPath()
+					if customEnv {
+						defaultPath = defaultConfigPathForEnv(a.getenv)
+					}
+					homeDir := homeDirForEnv(a.getenv, customEnv)
+					loaded, loadErr := loadConfigFile(wsFile, true, false, defaultPath, homeDir)
+					if loadErr != nil {
+						return mode.Options{}, nil, loadErr
+					}
+					sessCommon.Guardrails.ProtectedPaths = appendUniqueStrings(sessCommon.Guardrails.ProtectedPaths, loaded.workspace.Guardrails.ProtectedPaths...)
+					sessCommon.Guardrails.ProtectedWritePaths = appendUniqueStrings(sessCommon.Guardrails.ProtectedWritePaths, loaded.workspace.Guardrails.ProtectedWritePaths...)
+				}
+			}
+
+			var sessProtected []string
+			if defaultArchiveDir != "" {
+				sessProtected = append(sessProtected, protectedPathVariants(defaultArchiveDir, wd)...)
+			}
+			if explicitCfgPath != "" {
+				sessProtected = append(sessProtected, protectedPathVariants(explicitCfgPath, wd)...)
+			}
+			if len(sessProtected) > 0 {
+				sessCommon.Guardrails.ProtectedPaths = appendUniqueStrings(sessCommon.Guardrails.ProtectedPaths, sessProtected...)
+			}
+
+			perSessRes, buildErr := a.presetRegistry().Build(buildCtx, pinnedPresets, a.applyOptionsForFlags(sessCommon, baseSecrets), loader)
 			if buildErr != nil {
 				return mode.Options{}, nil, buildErr
+			}
+			if sharedRegistry != nil {
+				reg := perSessRes.EnsureRegistry(loader)
+				for _, name := range sharedRegistry.ListNative() {
+					if _, exists := reg.LookupNative(name); exists {
+						continue
+					}
+					if mod, ok := sharedRegistry.LookupNative(name); ok && mod != nil {
+						if rErr := reg.RegisterNativeWithDescription(name, mod.Description, mod.Exports); rErr != nil {
+							_ = perSessRes.Close()
+							return mode.Options{}, nil, rErr
+						}
+					}
+				}
 			}
 			opts := baseOpts
 			if perSessRes.Registry != nil {
@@ -330,6 +424,7 @@ func (a *App) runACP(args []string) int {
 		PermissionDecider:     a.PermissionDecider,
 		SessionOptionsBuilder: sessionBuilder,
 		ModeOptions:           modeOpts,
+		BootstrapScripts:      bootstrapScripts,
 		WorkDir:               effectiveWD,
 		Stderr:                a.stderr(),
 		DebugRecorder:         debugRec,
@@ -345,4 +440,14 @@ func (a *App) runACP(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+func clonePathGuardConfig(cfg preset.PathGuardConfig) preset.PathGuardConfig {
+	return preset.PathGuardConfig{
+		ProtectedPaths:      slices.Clone(cfg.ProtectedPaths),
+		ProtectedWritePaths: slices.Clone(cfg.ProtectedWritePaths),
+		AllowedPaths:        slices.Clone(cfg.AllowedPaths),
+		HomeDir:             cfg.HomeDir,
+		UserConfigDir:       cfg.UserConfigDir,
+	}
 }

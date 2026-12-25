@@ -1154,14 +1154,19 @@ func TestFloor_ActorNormalizationSyncHostRejectionAndClosingFrame(t *testing.T) 
 func TestFloor_NoTimeoutKeepsBackgroundHostFuncAndCrossScopeThenSoftInterrupt(t *testing.T) {
 	t.Run("NoTimeoutNormalCompletionPreservesBackgroundHostFunc", func(t *testing.T) {
 		warmDone := make(chan struct{})
+		thenDone := make(chan struct{})
 		bgWarm := session.NewFunc("bgWarm", func(ctx context.Context, _ []any) (any, error) {
 			defer close(warmDone)
 			select {
-			case <-time.After(50 * time.Millisecond):
+			case <-time.After(25 * time.Millisecond):
 				return "ready", nil
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
+		})
+		markThen := session.NewSyncFunc("markThen", func(context.Context, []any) (any, error) {
+			close(thenDone)
+			return nil, nil
 		})
 
 		sess, err := session.New(session.Options{})
@@ -1172,14 +1177,14 @@ func TestFloor_NoTimeoutKeepsBackgroundHostFuncAndCrossScopeThenSoftInterrupt(t 
 
 		res, err := sess.Submit(context.Background(), session.Request{
 			Actor:  "user",
-			Inputs: map[string]any{"bgWarm": bgWarm},
-			Code:   `var warmResult = "pending"; inputs.bgWarm().then(v => { warmResult = v; }); "started"`,
+			Inputs: map[string]any{"bgWarm": bgWarm, "markThen": markThen},
+			Code:   `var warmResult = "pending"; inputs.bgWarm().then(v => { warmResult = v; inputs.markThen(); }); "started"`,
 		})
 		if err != nil || res.Value != "started" {
 			t.Fatalf("turn 1 = (%+v, %v)", res, err)
 		}
 		waitCh(t, warmDone, "bgWarm")
-		time.Sleep(30 * time.Millisecond)
+		waitCh(t, thenDone, "thenDone")
 
 		res2, err := sess.Submit(context.Background(), session.Request{
 			Actor: "user",
@@ -1196,6 +1201,7 @@ func TestFloor_NoTimeoutKeepsBackgroundHostFuncAndCrossScopeThenSoftInterrupt(t 
 	t.Run("CrossScopeSharedPromiseThenSoftInterruptPreservesSession", func(t *testing.T) {
 		var sess *session.Session
 		slowGate := make(chan struct{})
+		innerReady := make(chan struct{})
 		cbEntered := make(chan struct{})
 		var innerErr error
 
@@ -1209,6 +1215,10 @@ func TestFloor_NoTimeoutKeepsBackgroundHostFuncAndCrossScopeThenSoftInterrupt(t 
 					return nil, ctx.Err()
 				}
 			}),
+			"innerReady": session.NewSyncFunc("m.innerReady", func(context.Context, []any) (any, error) {
+				close(innerReady)
+				return nil, nil
+			}),
 			"markCb": session.NewSyncFunc("m.markCb", func(context.Context, []any) (any, error) {
 				close(cbEntered)
 				return nil, nil
@@ -1217,7 +1227,7 @@ func TestFloor_NoTimeoutKeepsBackgroundHostFuncAndCrossScopeThenSoftInterrupt(t 
 				return sess.BorrowFloor(ctx, session.BorrowOptions{TargetActor: "doro"}, func(c context.Context) (any, error) {
 					_, innerErr = sess.Submit(c, session.Request{
 						Actor: "doro",
-						Code:  `await globalThis.hp.then(() => { require("m").markCb(); while (true) {} });`,
+						Code:  `const p = globalThis.hp.then(() => { require("m").markCb(); while (true) {} }); require("m").innerReady(); await p;`,
 					})
 					return nil, innerErr
 				})
@@ -1248,7 +1258,7 @@ func TestFloor_NoTimeoutKeepsBackgroundHostFuncAndCrossScopeThenSoftInterrupt(t 
 			errCh <- e
 		}()
 
-		time.Sleep(40 * time.Millisecond)
+		waitCh(t, innerReady, "innerReady")
 		close(slowGate)
 		waitCh(t, cbEntered, "cbEntered")
 		if !sess.InterruptTop() {
@@ -1352,7 +1362,7 @@ func TestFloor_TurnEventOrderingJSONDepthTurnSeqInterruptVsTimeoutAndUncaughtErr
 	go func() {
 		r, e := sess2.Submit(context.Background(), session.Request{
 			Actor:   "user",
-			Timeout: 120 * time.Millisecond,
+			Timeout: 5 * time.Second,
 			Code:    `require("p").ready(); await new Promise(() => {})`,
 		})
 		resCh <- r
@@ -1410,8 +1420,34 @@ func TestFloor_TurnEventOrderingJSONDepthTurnSeqInterruptVsTimeoutAndUncaughtErr
 	// 4. Nested Submit drains background logs instead of deferring them to a future root turn.
 	var sess4 *session.Session
 	var nestedRes session.Result
+	turn2Started := make(chan struct{})
+	bgLogged := make(chan struct{})
 	reg4 := modules.NewStaticRegistry(nil)
 	_ = reg4.RegisterNative("p", map[string]any{
+		"waitTurn2": session.NewFunc("p.waitTurn2", func(ctx context.Context, _ []any) (any, error) {
+			select {
+			case <-turn2Started:
+				return "go", nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}),
+		"markTurn2": session.NewSyncFunc("p.markTurn2", func(context.Context, []any) (any, error) {
+			close(turn2Started)
+			return nil, nil
+		}),
+		"markBgLogged": session.NewSyncFunc("p.markBgLogged", func(context.Context, []any) (any, error) {
+			close(bgLogged)
+			return nil, nil
+		}),
+		"waitBgLogged": session.NewFunc("p.waitBgLogged", func(ctx context.Context, _ []any) (any, error) {
+			select {
+			case <-bgLogged:
+				return "logged", nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}),
 		"ask": session.NewFunc("p.ask", func(ctx context.Context, _ []any) (any, error) {
 			return sess4.BorrowFloor(ctx, session.BorrowOptions{TargetActor: "doro"}, func(c context.Context) (any, error) {
 				var e error
@@ -1428,14 +1464,15 @@ func TestFloor_TurnEventOrderingJSONDepthTurnSeqInterruptVsTimeoutAndUncaughtErr
 
 	if _, err := sess4.Submit(context.Background(), session.Request{
 		Actor: "user",
-		Code:  `setTimeout(() => console.log("bg-from-turn-1"), 20); "ok"`,
+		Code:  `require("p").waitTurn2().then(() => { console.log("bg-from-turn-1"); require("p").markBgLogged(); }); "ok"`,
 	}); err != nil {
-		t.Fatalf("seed bg timer: %v", err)
+		t.Fatalf("seed bg continuation: %v", err)
 	}
-	// Start root turn 2 BEFORE the 20ms timer fires; timer fires while root turn 2 awaits ask().
+	// Root turn 2 signals turn 1's background continuation AFTER root turn 2 has already drained
+	// bgLogs, waits until the background log is emitted, then borrows floor for nested Submit.
 	if _, err := sess4.Submit(context.Background(), session.Request{
 		Actor: "user",
-		Code:  `await new Promise(r => setTimeout(r, 45)); await require("p").ask()`,
+		Code:  `require("p").markTurn2(); await require("p").waitBgLogged(); await require("p").ask()`,
 	}); err != nil {
 		t.Fatalf("turn 2: %v", err)
 	}

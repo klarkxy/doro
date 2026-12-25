@@ -186,6 +186,7 @@ func TestRuntime_CrossScopeSharedPromiseThenSoftInterrupt(t *testing.T) {
 	defer r.Close()
 
 	slowGate := make(chan struct{})
+	innerReady := make(chan struct{})
 	cbEntered := make(chan struct{})
 	var innerErr error
 
@@ -196,6 +197,10 @@ func TestRuntime_CrossScopeSharedPromiseThenSoftInterrupt(t *testing.T) {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
+	})
+	markInnerReady := NewSyncFunc("markInnerReady", func(context.Context, []any) (any, error) {
+		close(innerReady)
+		return nil, nil
 	})
 	markCb := NewSyncFunc("markCb", func(context.Context, []any) (any, error) {
 		close(cbEntered)
@@ -209,11 +214,13 @@ func TestRuntime_CrossScopeSharedPromiseThenSoftInterrupt(t *testing.T) {
 			innerCancel()
 		}()
 		_, innerErr = r.Eval(innerCtx, `
-			await globalThis.hp.then(() => {
+			const p = globalThis.hp.then(() => {
 				inputs.markCb();
 				while (true) {}
 			});
-		`, map[string]any{"markCb": markCb})
+			inputs.markInnerReady();
+			await p;
+		`, map[string]any{"markCb": markCb, "markInnerReady": markInnerReady})
 		return nil, innerErr
 	})
 
@@ -235,8 +242,11 @@ func TestRuntime_CrossScopeSharedPromiseThenSoftInterrupt(t *testing.T) {
 		`, map[string]any{"slowHost": slowHost, "ask": askFn})
 	}()
 
-	// Give inner turn a moment to attach .then on globalThis.hp, then settle slowHost under scope A.
-	time.Sleep(40 * time.Millisecond)
+	select {
+	case <-innerReady:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("inner turn never attached .then")
+	}
 	close(slowGate)
 
 	select {

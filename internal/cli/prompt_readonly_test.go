@@ -168,15 +168,12 @@ func TestDynamicSystemPromptCombinations(t *testing.T) {
 			}
 		}
 
-		// In ACP mode, globals are not bootstrapped so prompt guides explicit require(...) bindings.
+		// In ACP mode, preset globals are bootstrapped into each session VM so prompts advertise them directly.
 		effACP := effCoding
 		effACP.Mode = modeACP
 		spACP := buildAgentSystemPrompt(effACP, "")
-		if strings.Contains(spACP, "globals fs, exec, $") {
-			t.Errorf("ACP prompt should not advertise unbootstrapped globals:\n%s", spACP)
-		}
-		if !strings.Contains(spACP, `bind first via const fs = require("fs")`) {
-			t.Errorf("ACP prompt missing explicit require(...) binding guidance:\n%s", spACP)
+		if !strings.Contains(spACP, "globals fs, exec, $, cd, pwd, glob, process, coding") {
+			t.Errorf("ACP prompt should advertise bootstrapped coding globals:\n%s", spACP)
 		}
 
 		// Unpinned ACP readonly describes per-session working directory instead of a fixed startup dir.
@@ -189,7 +186,7 @@ func TestDynamicSystemPromptCombinations(t *testing.T) {
 		spACPRO := buildAgentSystemPrompt(effACPRO, "")
 		for _, want := range []string{
 			"confined to each session's working directory",
-			`bind first via const fs = require("fs"), { cd, pwd, glob } = require("readonly")`,
+			"globals fs, readonly, cd, pwd, glob",
 		} {
 			if !strings.Contains(spACPRO, want) {
 				t.Errorf("unpinned ACP readonly prompt missing %q:\n%s", want, spACPRO)

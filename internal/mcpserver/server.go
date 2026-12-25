@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -61,6 +63,13 @@ type Config struct {
 
 	// Presets lists mounted preset names (e.g. ["coding"]) for dynamic tools/list introspection.
 	Presets []string
+
+	// BootstrapScripts optionally specifies JS bootstrap snippets (such as preset
+	// convenience globals like `$`, `cd`, `pwd`, `glob`, `process`) to execute on
+	// every newly created VM (named, ephemeral, and after archive wake / reset).
+	// When empty and Presets includes "coding" with coding modules mounted,
+	// preset.CodingGlobalsBootstrapJS is automatically applied.
+	BootstrapScripts []string
 
 	// MCPServerNames lists mounted downstream MCP server names for dynamic tools/list introspection.
 	MCPServerNames []string
@@ -160,6 +169,11 @@ type Config struct {
 	// Zero uses mode defaults (32 MiB / depth 128).
 	InputLimits mode.InputLimits
 
+	// Redact optionally redacts secrets from all mode egress paths (values, previews,
+	// logs, background logs, and errors). When nil, defaults to redacting secrets
+	// discovered from os.Environ() via preset.NewSecretScrubberFromEnv.
+	Redact func(string) string
+
 	// DebugRecorder optionally records execution telemetry in `-tags debug` builds.
 	// In standard release builds this is always a no-op.
 	DebugRecorder *debuglog.Recorder
@@ -178,6 +192,7 @@ type RunCodeOutput struct {
 	Session                 string          `json:"session,omitempty"`
 	SessionID               string          `json:"session_id,omitempty"`
 	VMGeneration            int             `json:"vm_generation,omitempty"`
+	TurnSeq                 int64           `json:"turn_seq,omitempty"`
 	SessionRebuilt          bool            `json:"session_rebuilt,omitempty"`
 	Notice                  string          `json:"notice,omitempty"`
 	StatePartial            bool            `json:"state_partial,omitempty"`
@@ -355,6 +370,11 @@ func New(cfg Config) (*Server, error) {
 		store = fileStore
 	}
 
+	redact := cfg.Redact
+	if redact == nil {
+		redact = preset.NewSecretScrubberFromEnv(os.Environ()).Redact
+	}
+
 	baseModeOpts := mode.Options{
 		InterruptGrace:        cfg.InterruptGrace,
 		Modules:               reg,
@@ -363,6 +383,7 @@ func New(cfg Config) (*Server, error) {
 		MaxResultBytes:        maxResultBytes,
 		MaxLogBytes:           maxLogBytes,
 		MaxBackgroundLogBytes: maxLogBytes,
+		Redact:                redact,
 	}
 
 	var hostMgr *host.Manager
@@ -386,11 +407,13 @@ func New(cfg Config) (*Server, error) {
 			cleanup = perVMCleanup
 		}
 		return newMCPSessionVM(ctx, mcpVMBuildConfig{
-			ModeOpts:     baseModeOpts,
-			BaseRegistry: baseReg,
-			Cleanup:      cleanup,
-			HostMgr:      hostMgr,
-			Spec:         spec,
+			ModeOpts:         baseModeOpts,
+			BaseRegistry:     baseReg,
+			Presets:          cfg.Presets,
+			BootstrapScripts: cfg.BootstrapScripts,
+			Cleanup:          cleanup,
+			HostMgr:          hostMgr,
+			Spec:             spec,
 		})
 	}
 
@@ -661,7 +684,7 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 	if rawSession == "" {
 		subRes, err := s.hostMgr.RunEphemeral(ctx, req, host.EphemeralOptions{})
 		if err != nil && subRes.Result.Status == "" {
-			out := buildHostErrorOutput("", err)
+			out := s.buildHostErrorOutput("", err)
 			if debuglog.Enabled && s.debugRec != nil {
 				s.recordRunCode(start, in, out, true)
 			}
@@ -680,7 +703,7 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 	// explicit session names, and resuming existing logical sessions by session_id).
 	key, keyErr := s.resolveSessionInput(ctx, rawSession)
 	if keyErr != nil {
-		out := buildHostErrorOutput(rawSession, keyErr)
+		out := s.buildHostErrorOutput(rawSession, keyErr)
 		if debuglog.Enabled && s.debugRec != nil {
 			s.recordRunCode(start, in, out, true)
 		}
@@ -691,7 +714,7 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 	// session return status: "busy" immediately (or "closed" if Server is closed) and
 	// never race with hard-destroy cleanup or destroyedReason delivery.
 	if acqErr := s.tryAcquireKey(key); acqErr != nil {
-		out := buildHostErrorOutput(key.Name, acqErr)
+		out := s.buildHostErrorOutput(key.Name, acqErr)
 		if debuglog.Enabled && s.debugRec != nil {
 			s.recordRunCode(start, in, out, true)
 		}
@@ -709,7 +732,7 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 	// Host-level error before JS ran (e.g. ErrPoolBusy, ErrSessionBusy, ErrHostClosed).
 	// Preserve any pending destroyedReason so the caller still receives the rebuilt notice on retry.
 	if err != nil && !subRes.CodeExecuted {
-		out := buildHostErrorOutput(key.Name, err)
+		out := s.buildHostErrorOutput(key.Name, err)
 		if debuglog.Enabled && s.debugRec != nil {
 			s.recordRunCode(start, in, out, true)
 		}
@@ -778,13 +801,13 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 	}
 	if err != nil {
 		if out.Error == nil {
-			errOut := buildHostErrorOutput(key.Name, err)
+			errOut := s.buildHostErrorOutput(key.Name, err)
 			out.Status = errOut.Status
 			out.Error = errOut.Error
 		} else if !strings.Contains(err.Error(), out.Error.Message) || err.Error() != out.Error.Error() {
 			// Preserve post-turn host errors (e.g. failed scheduled reset/close) alongside JS errors.
 			if strings.Contains(err.Error(), "\n") {
-				suffix := fmt.Sprintf("Post-turn session cleanup error: %v", err)
+				suffix := s.redactString(fmt.Sprintf("Post-turn session cleanup error: %v", err))
 				if out.Notice == "" {
 					out.Notice = suffix
 				} else {
@@ -793,6 +816,7 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 			}
 		}
 	}
+	out.Notice = s.redactString(out.Notice)
 	if debuglog.Enabled && s.debugRec != nil {
 		s.recordRunCode(start, in, out, err != nil)
 	}
@@ -877,6 +901,21 @@ func appendTruncationHint(notice string, res mode.Result, named bool) string {
 		return hint
 	}
 	return notice + " " + hint
+}
+
+func (s *Server) redactString(v string) string {
+	if s == nil || s.modeOpts.Redact == nil || v == "" {
+		return v
+	}
+	return s.modeOpts.Redact(v)
+}
+
+func (s *Server) buildHostErrorOutput(sessionName string, err error) RunCodeOutput {
+	out := buildHostErrorOutput(sessionName, err)
+	if out.Error != nil {
+		out.Error.Message = s.redactString(out.Error.Message)
+	}
+	return out
 }
 
 func buildHostErrorOutput(sessionName string, err error) RunCodeOutput {
@@ -996,6 +1035,7 @@ func buildRunCodeOutput(sessionName, logicalSessionID string, vmGen int, res mod
 		Session:                 sessionName,
 		SessionID:               sessionID,
 		VMGeneration:            vmGen,
+		TurnSeq:                 res.TurnSeq,
 		SessionRebuilt:          rebuilt,
 		Notice:                  notice,
 		StatePartial:            res.StatePartial,

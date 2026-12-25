@@ -306,10 +306,7 @@ func (w *Window) bootstrapSession(sess *mode.Session) error {
 	w.internalSubmitDepth.Add(1)
 	defer w.internalSubmitDepth.Add(-1)
 
-	if _, err := sess.Submit(context.Background(), mode.Request{
-		Actor: w.user.Name(),
-		Code:  bootstrap,
-	}); err != nil {
+	if err := sess.Bootstrap(context.Background(), bootstrap); err != nil {
 		return fmt.Errorf("window: mount globals: %w", err)
 	}
 	if w.cfg.OnSessionReady != nil {
@@ -872,8 +869,18 @@ func (w *Window) Submit(ctx context.Context, req tui.SubmitRequest, emit func(tu
 	defer cancel()
 
 	subID := w.submitSeq.Add(1)
+	var streamedText atomic.Bool
+	wrappedEmit := emit
+	if emit != nil {
+		wrappedEmit = func(ev tui.WindowEvent) error {
+			if ev.Type == tui.EventTextDelta && ev.Text != "" {
+				streamedText.Store(true)
+			}
+			return emit(ev)
+		}
+	}
 	w.activeMu.Lock()
-	w.activeEmit = emit
+	w.activeEmit = wrappedEmit
 	w.activeCancel = cancel
 	w.activeToolCallID = ""
 	w.activeTurnUsedDoro = false
@@ -923,10 +930,10 @@ func (w *Window) Submit(ctx context.Context, req tui.SubmitRequest, emit func(tu
 			return tui.SubmitOutcome{}, err
 		}
 		execCode := fmt.Sprintf("await doro.ask(%s)", string(quoted))
-		return w.executeHumanTurn(runCtx, actor, req.FloorDepth, req.Code, execCode, classification.CommentText, true, req.AlreadyEchoed, emit)
+		return w.executeHumanTurn(runCtx, actor, req.FloorDepth, req.Code, execCode, classification.CommentText, true, req.AlreadyEchoed, wrappedEmit, &streamedText)
 	}
 
-	return w.executeHumanTurn(runCtx, actor, req.FloorDepth, req.Code, req.Code, "", false, req.AlreadyEchoed, emit)
+	return w.executeHumanTurn(runCtx, actor, req.FloorDepth, req.Code, req.Code, "", false, req.AlreadyEchoed, wrappedEmit, &streamedText)
 }
 
 func (w *Window) executeHumanTurn(
@@ -939,6 +946,7 @@ func (w *Window) executeHumanTurn(
 	isCommentOnly bool,
 	alreadyEchoed bool,
 	emit func(tui.WindowEvent) error,
+	streamedText *atomic.Bool,
 ) (tui.SubmitOutcome, error) {
 	sess, err := w.ensureLiveSession(ctx)
 	if err != nil {
@@ -1026,35 +1034,52 @@ func (w *Window) executeHumanTurn(
 	}
 
 	if emit != nil {
-		tr := &agent.ToolCallResultEvent{
-			Status:        string(res.Status),
-			IsError:       toolErr != nil,
-			HasResult:     res.HasResult,
-			Result:        res.Value,
-			Preview:       res.Preview,
-			Truncated:     res.Truncated,
-			IsNull:        res.IsNull,
-			IsUndefined:   res.IsUndefined,
-			Logs:          res.Logs,
-			LogsTruncated: res.LogsTruncated,
-			LogsDropped:   res.LogsDropped,
-			StatePartial:  res.StatePartial,
-			SessionClosed: res.SessionClosed || sess.Closed(),
-			Error:         toolErr,
+		// Comment-only input (`// ...`) is rewritten to `await doro.ask("...")`,
+		// where the Agent already streamed its final reply via EventTextDelta
+		// (followed by EventTurnEnd). Suppress duplicate result rendering of
+		// the returned answer string on success ONLY when non-empty text was
+		// actually streamed, preserving visibility for non-streaming clients,
+		// errors, logs, full history, and `_n`.
+		didStream := streamedText != nil && streamedText.Load()
+		suppressDuplicateResult := isCommentOnly && didStream && toolErr == nil && runErr == nil && res.Error == nil
+		if !suppressDuplicateResult || len(res.Logs) > 0 || res.LogsTruncated {
+			tr := &agent.ToolCallResultEvent{
+				Status:        string(res.Status),
+				IsError:       toolErr != nil,
+				HasResult:     res.HasResult && !suppressDuplicateResult,
+				Result:        res.Value,
+				Preview:       res.Preview,
+				Truncated:     res.Truncated,
+				IsNull:        res.IsNull,
+				IsUndefined:   res.IsUndefined,
+				Logs:          res.Logs,
+				LogsTruncated: res.LogsTruncated,
+				LogsDropped:   res.LogsDropped,
+				StatePartial:  res.StatePartial,
+				SessionClosed: res.SessionClosed || sess.Closed(),
+				Error:         toolErr,
+			}
+			if suppressDuplicateResult {
+				tr.Result = nil
+				tr.Preview = false
+				tr.Truncated = false
+				tr.IsNull = false
+				tr.IsUndefined = false
+			}
+			turnIdx := 0
+			if valueBound {
+				turnIdx = int(res.TurnSeq)
+			}
+			_ = emit(tui.WindowEvent{
+				Type:       tui.EventToolCallResult,
+				Actor:      actor,
+				FloorDepth: floorDepth,
+				TurnIndex:  turnIdx,
+				ShowIndex:  int(seq),
+				SourceCode: displayCode,
+				ToolResult: tr,
+			})
 		}
-		turnIdx := 0
-		if valueBound {
-			turnIdx = int(res.TurnSeq)
-		}
-		_ = emit(tui.WindowEvent{
-			Type:       tui.EventToolCallResult,
-			Actor:      actor,
-			FloorDepth: floorDepth,
-			TurnIndex:  turnIdx,
-			ShowIndex:  int(seq),
-			SourceCode: displayCode,
-			ToolResult: tr,
-		})
 	}
 
 	// Surface and record any background timer logs / unhandled promise rejections.

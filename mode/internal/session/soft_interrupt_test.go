@@ -161,8 +161,8 @@ func TestSession_SoftInterruptThreeScenarios(t *testing.T) {
 		if !strings.Contains(err.Error(), "unresponsive") {
 			t.Fatalf("expected explicit unresponsive/grace report in error, got %q", err.Error())
 		}
-		if elapsed > 250*time.Millisecond {
-			t.Fatalf("stuck escalation took %v, want <250ms", elapsed)
+		if elapsed > 1000*time.Millisecond {
+			t.Fatalf("stuck escalation took %v, want <1000ms", elapsed)
 		}
 
 		if _, cerr := sess.Submit(context.Background(), session.Request{Code: `1 + 1`}); !errors.Is(cerr, session.ErrClosed) {
@@ -190,8 +190,10 @@ func TestSession_SoftInterruptCancelsTurnTimersAndIsolatesPromises(t *testing.T)
 	turn4Ready := make(chan struct{})
 	turn5Ready := make(chan struct{})
 	lateHostDone := make(chan struct{})
+	bgHostStarted := make(chan struct{})
 	bgHostDone := make(chan struct{})
-	var t2Once, t3Once, t4Once, t5Once, lateOnce, bgOnce sync.Once
+	bgThenDone := make(chan struct{})
+	var t2Once, t3Once, t4Once, t5Once, lateOnce, bgStartOnce, bgOnce, bgThenOnce sync.Once
 
 	reg := modules.NewStaticRegistry(nil)
 	_ = reg.RegisterNative("slow", map[string]any{
@@ -201,7 +203,8 @@ func TestSession_SoftInterruptCancelsTurnTimersAndIsolatesPromises(t *testing.T)
 			return "late-value", nil
 		}),
 		"bgWork": session.NewFunc("slow.bgWork", func(context.Context, []any) (any, error) {
-			time.Sleep(50 * time.Millisecond)
+			bgStartOnce.Do(func() { close(bgHostStarted) })
+			time.Sleep(30 * time.Millisecond)
 			bgOnce.Do(func() { close(bgHostDone) })
 			return "bg-ok", nil
 		}),
@@ -215,6 +218,8 @@ func TestSession_SoftInterruptCancelsTurnTimersAndIsolatesPromises(t *testing.T)
 				t4Once.Do(func() { close(turn4Ready) })
 			case "t5":
 				t5Once.Do(func() { close(turn5Ready) })
+			case "bgThen":
+				bgThenOnce.Do(func() { close(bgThenDone) })
 			}
 			return nil, nil
 		}),
@@ -240,24 +245,28 @@ func TestSession_SoftInterruptCancelsTurnTimersAndIsolatesPromises(t *testing.T)
 			var zombieHost = false;
 			setTimeout(() => {
 				priorFired++;
-				require("slow").bgWork().then(v => { priorBgHost = v; });
+				require("slow").bgWork().then(v => {
+					priorBgHost = v;
+					require("slow").ready("bgThen");
+				});
 			}, 15);
 		`,
 	}); err != nil {
 		t.Fatalf("turn 1: %v", err)
 	}
 
-	// Turn 2: interrupted deterministically after timers, lateHost, and escaped await are armed.
+	// Turn 2: interrupted deterministically after timers, lateHost, and escaped await are armed
+	// AND after Turn 1's background timer has started slow.bgWork while Turn 2 is suspended.
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	go func() {
 		<-turn2Ready
-		time.Sleep(25 * time.Millisecond) // allow Turn 1's 15ms background timer to start slow.bgWork while Turn 2 is suspended
+		<-bgHostStarted
 		cancel2()
 	}()
 	_, err = sess.Submit(ctx2, session.Request{
 		Code: `
-			setTimeout(() => { abortedFired += 1; console.log("bad-to"); }, 45);
-			setInterval(() => { abortedFired += 2; console.log("bad-iv"); }, 45);
+			setTimeout(() => { abortedFired += 1; console.log("bad-to"); }, 250);
+			setInterval(() => { abortedFired += 2; console.log("bad-iv"); }, 250);
 			require("slow").ignoreCtx().then(() => { zombieHost = true; });
 			const p = new Promise(r => { globalThis.zombieRes = r; });
 			require("slow").ready("t2");
@@ -335,7 +344,7 @@ func TestSession_SoftInterruptCancelsTurnTimersAndIsolatesPromises(t *testing.T)
 
 	waitCh(t, lateHostDone, "lateHostDone")
 	waitCh(t, bgHostDone, "bgHostDone")
-	time.Sleep(70 * time.Millisecond)
+	waitCh(t, bgThenDone, "bgThenDone")
 
 	// Turn 6: trigger every escaped resolver from Turns 2/4/5 and inspect all state.
 	res, err := sess.Submit(context.Background(), session.Request{

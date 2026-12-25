@@ -459,15 +459,16 @@ func (r *Registry) BootstrapScripts(names []string) []string {
 	return scripts
 }
 
-// BootstrapSession executes each selected preset's GlobalsBootstrapJS snippet
-// in its own Submit call so snippets never collide on top-level lexical bindings,
-// ASI boundaries, or "use strict" prologues.
+// BootstrapSession silently executes each selected preset's GlobalsBootstrapJS
+// snippet in its own Bootstrap call so snippets never collide on top-level
+// lexical bindings, ASI boundaries, or "use strict" prologues, and never bump
+// turn_seq or bind _ / _<n> / _error.
 func (r *Registry) BootstrapSession(ctx context.Context, sess *mode.Session, names []string) error {
 	if sess == nil || sess.Closed() {
 		return nil
 	}
 	for _, script := range r.BootstrapScripts(names) {
-		if _, err := sess.Submit(ctx, mode.Request{Code: script}); err != nil {
+		if err := sess.Bootstrap(ctx, script); err != nil {
 			return err
 		}
 	}

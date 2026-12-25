@@ -552,14 +552,18 @@ func (r *Renderer) RenderError(errInfo ErrorInfo, floorDepth int) string {
 	// Stack frames.
 	for _, frame := range errInfo.Stack {
 		var sf string
-		file := frame.Filename
-		if file == "" {
-			file = "<eval>"
-		}
-		if frame.FuncName != "" {
-			sf = fmt.Sprintf("    at %s (%s:%d:%d)", frame.FuncName, file, frame.Line, frame.Column)
+		if frame.Line == 0 && frame.Filename == "" && strings.HasPrefix(frame.FuncName, "... (") {
+			sf = fmt.Sprintf("    at %s", frame.FuncName)
 		} else {
-			sf = fmt.Sprintf("    at %s:%d:%d", file, frame.Line, frame.Column)
+			file := frame.Filename
+			if file == "" {
+				file = "<eval>"
+			}
+			if frame.FuncName != "" {
+				sf = fmt.Sprintf("    at %s (%s:%d:%d)", frame.FuncName, file, frame.Line, frame.Column)
+			} else {
+				sf = fmt.Sprintf("    at %s:%d:%d", file, frame.Line, frame.Column)
+			}
 		}
 		lines = append(lines, indent+theme.wrap(theme.ErrorStack, sf))
 	}

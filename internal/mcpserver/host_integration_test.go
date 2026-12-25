@@ -1155,3 +1155,217 @@ func TestMCP_V01_CompletionCriterion3_And_LimitsE2E(t *testing.T) {
 		t.Fatalf("unexpected restored state on beat 2: %+v", mw2)
 	}
 }
+
+func TestMCP_CodingPresetGlobals_NamedEphemeralResetAndWake(t *testing.T) {
+	ws := t.TempDir()
+	archiveDir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	if err := writeFileForTest(ws, "hello.txt", "coding-globals-ok"); err != nil {
+		t.Fatal(err)
+	}
+
+	buildSrv := func(explicitBootstrap bool) (*Server, func()) {
+		t.Helper()
+		reg := preset.NewRegistry()
+		if err := reg.Register(preset.NewCodingPreset()); err != nil {
+			t.Fatal(err)
+		}
+		buildRes, err := reg.Build(ctx, []string{"coding"}, preset.ApplyOptions{
+			WorkDirs:       []string{ws},
+			ConfineWorkDir: true,
+			TrustMode:      true,
+		}, nil)
+		if err != nil {
+			t.Fatalf("coding build: %v", err)
+		}
+		var boot []string
+		if explicitBootstrap {
+			boot = reg.BootstrapScripts([]string{"coding"})
+		}
+		srv, err := New(Config{
+			TrustMode:        true,
+			Presets:          []string{"coding"},
+			BootstrapScripts: boot,
+			Modules:          buildRes.Registry,
+			WorkDirs:         []string{ws},
+			ArchiveDir:       archiveDir,
+			MaxHotVMs:        DefaultMaxHotVMs,
+		})
+		if err != nil {
+			_ = buildRes.Close()
+			t.Fatalf("mcpserver.New: %v", err)
+		}
+		return srv, func() { _ = buildRes.Close() }
+	}
+
+	checkGlobalsCode := `({
+		dollar: typeof $,
+		cd: typeof cd,
+		pwd: typeof pwd,
+		glob: typeof glob,
+		proc: typeof process,
+		fs: typeof fs,
+		exec: typeof exec,
+		cwd: pwd(),
+		files: await glob("*.txt")
+	})`
+
+	assertGlobals := func(t *testing.T, label string, res *mcp.CallToolResult, err error) {
+		t.Helper()
+		if err != nil || res.IsError {
+			t.Fatalf("%s failed: res=%+v err=%v", label, res, err)
+		}
+		m, ok := decodeRunCodeOutput(t, res).Result.(map[string]any)
+		if !ok {
+			t.Fatalf("%s unexpected result type: %#v", label, decodeRunCodeOutput(t, res).Result)
+		}
+		if m["dollar"] != "function" || m["cd"] != "function" || m["pwd"] != "function" || m["glob"] != "function" || m["proc"] != "object" || m["fs"] != "object" || m["exec"] != "object" {
+			t.Fatalf("%s missing coding globals: %+v", label, m)
+		}
+		if cwdStr, _ := m["cwd"].(string); strings.TrimSpace(cwdStr) == "" {
+			t.Fatalf("%s pwd() returned empty string: %+v", label, m)
+		}
+		if files, _ := m["files"].([]any); len(files) != 1 || files[0] != "hello.txt" {
+			t.Fatalf("%s glob('*.txt') = %#v, want [hello.txt]", label, m["files"])
+		}
+	}
+
+	// 1. Test explicit BootstrapScripts wiring (matches CLI `doro mcp --preset coding`):
+	//    ephemeral, named, after session.reset(), and after archive + wake-up.
+	srv1, close1 := buildSrv(true)
+	defer close1()
+	cs1, _, cleanup1 := connectTestClient(t, srv1)
+
+	rEph, err := cs1.CallTool(ctx, &mcp.CallToolParams{
+		Name:      RunCodeToolName,
+		Arguments: map[string]any{"code": checkGlobalsCode},
+	})
+	assertGlobals(t, "ephemeral", rEph, err)
+
+	rNamed, err := cs1.CallTool(ctx, &mcp.CallToolParams{
+		Name:      RunCodeToolName,
+		Arguments: map[string]any{"session": "coding-globals", "code": checkGlobalsCode},
+	})
+	assertGlobals(t, "named", rNamed, err)
+
+	if rReset, err := cs1.CallTool(ctx, &mcp.CallToolParams{
+		Name:      RunCodeToolName,
+		Arguments: map[string]any{"session": "coding-globals", "code": `await session.reset()`},
+	}); err != nil || rReset.IsError {
+		t.Fatalf("session.reset failed: res=%+v err=%v", rReset, err)
+	}
+
+	rAfterReset, err := cs1.CallTool(ctx, &mcp.CallToolParams{
+		Name:      RunCodeToolName,
+		Arguments: map[string]any{"session": "coding-globals", "code": checkGlobalsCode},
+	})
+	assertGlobals(t, "after-reset", rAfterReset, err)
+
+	// Shut down srv1 (archives session) and restart srv2 WITHOUT explicit BootstrapScripts
+	// to verify both fallback preset bootstrap and archive wake-up rebuild.
+	cleanup1()
+
+	srv2, close2 := buildSrv(false)
+	defer close2()
+	cs2, _, cleanup2 := connectTestClient(t, srv2)
+	defer cleanup2()
+
+	// Beat 1: archive wake notice.
+	rWake1, err := cs2.CallTool(ctx, &mcp.CallToolParams{
+		Name:      RunCodeToolName,
+		Arguments: map[string]any{"session": "coding-globals", "code": `typeof $`},
+	})
+	if err != nil || rWake1.IsError || decodeRunCodeOutput(t, rWake1).Status != "session_archived" {
+		t.Fatalf("expected beat-1 session_archived, got res=%+v err=%v", rWake1, err)
+	}
+
+	// Beat 2: woken VM has all coding globals mounted.
+	rWake2, err := cs2.CallTool(ctx, &mcp.CallToolParams{
+		Name:      RunCodeToolName,
+		Arguments: map[string]any{"session": "coding-globals", "code": checkGlobalsCode},
+	})
+	assertGlobals(t, "after-archive-wake", rWake2, err)
+}
+
+func TestMCP_TurnSeqReceiptAndSessionHistoryConsistency(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	srv, err := New(Config{
+		TrustMode: true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	cs, _, cleanup := connectTestClient(t, srv)
+	defer cleanup()
+
+	// 1. Ephemeral call includes positive turn_seq.
+	rEph, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      RunCodeToolName,
+		Arguments: map[string]any{"code": "1 + 2"},
+	})
+	if err != nil || rEph.IsError {
+		t.Fatalf("ephemeral call failed: res=%+v err=%v", rEph, err)
+	}
+	outEph := decodeRunCodeOutput(t, rEph)
+	if outEph.TurnSeq != 1 {
+		t.Fatalf("expected turn_seq=1 on ephemeral run_code receipt, got %+v", outEph)
+	}
+
+	// 2. Named session truncated turn exposes turn_seq=1 matching `_1` with zero bootstrap offset.
+	rBig, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      RunCodeToolName,
+		Arguments: map[string]any{"session": "seq-hist", "code": `"HEAD:" + "Q".repeat(90000) + ":END99"`},
+	})
+	if err != nil || rBig.IsError {
+		t.Fatalf("truncated call failed: res=%+v err=%v", rBig, err)
+	}
+	outBig := decodeRunCodeOutput(t, rBig)
+	if !outBig.Truncated || outBig.TurnSeq != 1 {
+		t.Fatalf("expected truncated=true and turn_seq=1, got %+v", outBig)
+	}
+
+	// Reference `_<turn_seq>` directly using outBig.TurnSeq and inspect `session.history()`.
+	rFollow, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: RunCodeToolName,
+		Arguments: map[string]any{
+			"session": "seq-hist",
+			"code": fmt.Sprintf(`({
+				tail: _%d.slice(-6),
+				len: _%d.length,
+				hist: await session.history()
+			})`, outBig.TurnSeq, outBig.TurnSeq),
+		},
+	})
+	if err != nil || rFollow.IsError {
+		t.Fatalf("follow-up call failed: res=%+v err=%v", rFollow, err)
+	}
+	outFollow := decodeRunCodeOutput(t, rFollow)
+	if outFollow.TurnSeq != outBig.TurnSeq+1 {
+		t.Fatalf("expected monotonic turn_seq %d -> %d, got %+v", outBig.TurnSeq, outBig.TurnSeq+1, outFollow)
+	}
+	m, ok := outFollow.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected follow-up result: %#v", outFollow.Result)
+	}
+	if m["tail"] != ":END99" || m["len"] != float64(90011) {
+		t.Fatalf("_%d lookup mismatch: %+v", outBig.TurnSeq, m)
+	}
+	hist, ok := m["hist"].([]any)
+	if !ok || len(hist) != 1 {
+		t.Fatalf("expected 1 history entry, got %#v", m["hist"])
+	}
+	entry, ok := hist[0].(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected history entry: %#v", hist[0])
+	}
+	if entry["turn_seq"] != float64(1) || entry["turn"] != float64(1) {
+		t.Fatalf("expected session.history() entry to expose both turn_seq=1 and turn=1, got %+v", entry)
+	}
+	if entry["actor"] != "mcp" || entry["participant"] != "mcp" {
+		t.Fatalf("expected session.history() entry to expose actor=mcp and participant=mcp, got %+v", entry)
+	}
+}

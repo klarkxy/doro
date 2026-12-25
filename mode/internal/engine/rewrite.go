@@ -47,7 +47,10 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 	if filename == "" {
 		filename = "<turn>"
 	}
-	cacheable := len(userCode) <= maxTurnCacheCodeBytes && (filename == "turn-1.js" || filename == "<turn>")
+	cacheable := len(userCode) <= maxTurnCacheCodeBytes &&
+		(filename == "turn-1.js" || filename == "<turn>" ||
+			filename == "<bootstrap-1>" || filename == "<bootstrap-2>" ||
+			filename == "<bootstrap-3>" || filename == "<bootstrap-4>")
 	var key turnCacheKey
 	if cacheable {
 		key = turnCacheKey{filename: filename, userCode: userCode}

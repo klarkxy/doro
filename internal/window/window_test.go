@@ -157,22 +157,33 @@ func TestNestedUserAskTUIAndUnattendedAndCycle(t *testing.T) {
 		}
 		defer win.Close()
 
-		var outerVal any
-		_, err = win.Submit(context.Background(), tui.SubmitRequest{
+		var streamedReply strings.Builder
+		var dupUserResult bool
+		out, err := win.Submit(context.Background(), tui.SubmitRequest{
 			Actor: "user",
 			Code:  "/* 多行块注释触发 doro.ask */",
 		}, func(ev tui.WindowEvent) error {
-			if ev.Type == tui.EventToolCallResult && ev.Actor == "user" && ev.ToolResult != nil {
-				outerVal = ev.ToolResult.Result
+			if ev.Type == tui.EventTextDelta {
+				streamedReply.WriteString(ev.Text)
+			}
+			if ev.Type == tui.EventToolCallResult && ev.Actor == "user" && ev.FloorDepth == 0 {
+				dupUserResult = true
 			}
 			return nil
 		})
 		if err != nil {
 			t.Fatalf("Submit: %v", err)
 		}
-		replyStr, _ := outerVal.(string)
-		if !strings.Contains(replyStr, `"a1":"不用，直接改"`) || !strings.Contains(replyStr, `"a2":50`) || !strings.Contains(replyStr, `"t2":"number"`) {
-			t.Fatalf("unexpected nested user.ask result: %q", replyStr)
+		if dupUserResult {
+			t.Fatalf("comment-only doro.ask should suppress duplicate outer EventToolCallResult")
+		}
+		rec, ok := win.Record().Get(int64(out.TurnIndex))
+		if !ok || !rec.HasResult {
+			t.Fatalf("outer comment turn missing recorded result: ok=%v rec=%+v", ok, rec)
+		}
+		replyStr, _ := rec.Result.(string)
+		if replyStr != streamedReply.String() || !strings.Contains(replyStr, `"a1":"不用，直接改"`) || !strings.Contains(replyStr, `"a2":50`) || !strings.Contains(replyStr, `"t2":"number"`) {
+			t.Fatalf("unexpected nested user.ask result: record=%q streamed=%q", replyStr, streamedReply.String())
 		}
 		// Nested user.ask inside `user (0) -> doro (1) -> user (2)` executes at FloorDepth 2.
 		if len(observedDepths) != 2 || observedDepths[0] != 2 || observedDepths[1] != 2 {
@@ -263,21 +274,26 @@ func TestNestedUserAskTUIAndUnattendedAndCycle(t *testing.T) {
 		}
 		defer win.Close()
 
-		var outerVal any
-		_, err = win.Submit(context.Background(), tui.SubmitRequest{
+		var streamedReply strings.Builder
+		out, err := win.Submit(context.Background(), tui.SubmitRequest{
 			Actor: "user",
 			Code:  "// try asking user in unattended mode",
 		}, func(ev tui.WindowEvent) error {
-			if ev.Type == tui.EventToolCallResult && ev.Actor == "user" && ev.ToolResult != nil {
-				outerVal = ev.ToolResult.Result
+			if ev.Type == tui.EventTextDelta {
+				streamedReply.WriteString(ev.Text)
 			}
 			return nil
 		})
 		if err != nil {
 			t.Fatalf("Submit: %v", err)
 		}
-		if !strings.Contains(outerVal.(string), "unattended mode (-p)") {
-			t.Fatalf("expected unattended error message, got %q", outerVal)
+		rec, ok := win.Record().Get(int64(out.TurnIndex))
+		if !ok || !rec.HasResult {
+			t.Fatalf("missing recorded outer turn: ok=%v rec=%+v", ok, rec)
+		}
+		outerStr, _ := rec.Result.(string)
+		if !strings.Contains(outerStr, "unattended mode (-p)") || !strings.Contains(streamedReply.String(), "unattended mode (-p)") {
+			t.Fatalf("expected unattended error message, record=%q streamed=%q", outerStr, streamedReply.String())
 		}
 	})
 }
@@ -372,8 +388,11 @@ func TestIncrementalFoldedContextAndSessionShowSaveReset(t *testing.T) {
 	p1, p2 := seenPrompts[0], seenPrompts[1]
 	mu.Unlock()
 
-	if !strings.Contains(p1, "L1\nL2\nL3\n…已折叠 3 行，_2 取全部（session.show(1)）") {
+	if !strings.Contains(p1, "L1\nL2\nL3\n…已折叠 3 行，_1 取全部") {
 		t.Fatalf("Ask 1 prompt missing folded Turn 1 matching screen:\n%s", p1)
+	}
+	if strings.Contains(p1, "session.show(1)）") {
+		t.Fatalf("Ask 1 prompt should not show turn offset suffix when _1 == Turn 1:\n%s", p1)
 	}
 	if strings.Contains(p1, "L6") {
 		t.Fatalf("Ask 1 prompt leaked unfolded L6 line:\n%s", p1)
@@ -1127,17 +1146,24 @@ func TestMargoRegressionFixes(t *testing.T) {
 		}
 
 		// Verify live object reference, Map, real JS undefined, and 70000-byte string across user.ask!
-		var liveOut any
-		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `// check live ask`}, func(ev tui.WindowEvent) error {
-			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil && ev.Actor == "user" {
-				liveOut = ev.ToolResult.Result
+		var liveStream strings.Builder
+		liveSubmit, err := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `// check live ask`}, func(ev tui.WindowEvent) error {
+			if ev.Type == tui.EventTextDelta {
+				liveStream.WriteString(ev.Text)
 			}
 			return nil
 		})
-		s := liveOut.(string)
-		if !strings.Contains(s, `"sameRef":true`) || !strings.Contains(s, `"mapVal":true`) ||
+		if err != nil {
+			t.Fatalf("live ask Submit failed: %v", err)
+		}
+		liveRec, ok := win.Record().Get(int64(liveSubmit.TurnIndex))
+		if !ok || !liveRec.HasResult {
+			t.Fatalf("missing recorded live ask turn: ok=%v rec=%+v", ok, liveRec)
+		}
+		s, _ := liveRec.Result.(string)
+		if s != liveStream.String() || !strings.Contains(s, `"sameRef":true`) || !strings.Contains(s, `"mapVal":true`) ||
 			!strings.Contains(s, `"isUndef":true`) || !strings.Contains(s, `"bigLen":70000`) {
-			t.Fatalf("live JS user.ask check failed: %s", s)
+			t.Fatalf("live JS user.ask check failed: record=%q streamed=%q", s, liveStream.String())
 		}
 	})
 
@@ -1335,18 +1361,23 @@ func TestMargoRegressionFixes(t *testing.T) {
 		}
 		defer win.Close()
 
-		var ans any
-		_, err = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: "// trigger bad reply"}, func(ev tui.WindowEvent) error {
-			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil && ev.Actor == "user" && ev.FloorDepth == 0 {
-				ans = ev.ToolResult.Result
+		var streamedReply strings.Builder
+		out, err := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: "// trigger bad reply"}, func(ev tui.WindowEvent) error {
+			if ev.Type == tui.EventTextDelta {
+				streamedReply.WriteString(ev.Text)
 			}
 			return nil
 		})
 		if err != nil {
 			t.Fatalf("Submit: %v", err)
 		}
-		if !strings.Contains(ans.(string), "ERR:") {
-			t.Fatalf("expected user.ask reply ReferenceError to reject promise instead of undefined, got: %v", ans)
+		rec, ok := win.Record().Get(int64(out.TurnIndex))
+		if !ok || !rec.HasResult {
+			t.Fatalf("missing outer turn result in PublicRecord: ok=%v rec=%+v", ok, rec)
+		}
+		ans, _ := rec.Result.(string)
+		if !strings.Contains(ans, "ERR:") || !strings.Contains(streamedReply.String(), "ERR:") {
+			t.Fatalf("expected user.ask reply ReferenceError to reject promise instead of undefined, got record=%q streamed=%q", ans, streamedReply.String())
 		}
 
 		// PublicRecord must be strictly sorted by ascending TurnSeq (outer turn 1 BEFORE nested turn 2 & 3).
@@ -1673,5 +1704,251 @@ func TestNestedDoroAsk_PendingResetSuppressesTurnRefHint(t *testing.T) {
 	}
 	if strings.Contains(seenFeedback, "Slice or filter") || strings.Contains(seenFeedback, "retained in _") {
 		t.Fatalf("feedback must not emit _n slicing hint when session.reset() is pending, got %s", seenFeedback)
+	}
+}
+
+func TestCommentOnlyDoroAsk_SuppressesDuplicateResultAndEmitsErrors(t *testing.T) {
+	mock := llm.NewMockClient(
+		// 1. Successful comment-only ask: streams answer via EventTextDelta.
+		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "UNIQUE_FINAL_ANSWER_42"})
+			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
+			return llm.Response{Content: "UNIQUE_FINAL_ANSWER_42", StopReason: llm.StopReasonEndTurn}, nil
+		},
+		// 2. Failing comment-only ask: returns a stream error.
+		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			return llm.Response{}, errors.New("upstream model failure")
+		},
+		// 3. Explicit JS `await doro.ask(...)` (not comment-only): still emits EventToolCallResult.
+		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "EXPLICIT_JS_REPLY"})
+			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
+			return llm.Response{Content: "EXPLICIT_JS_REPLY", StopReason: llm.StopReasonEndTurn}, nil
+		},
+	)
+
+	win, err := New(Config{
+		Agent: &DoroConfig{Client: mock, Model: "mock-model"},
+	})
+	if err != nil {
+		t.Fatalf("window.New: %v", err)
+	}
+	defer win.Close()
+
+	// 1. Successful comment-only ask must render the final answer ONCE in both TUI and Plain consumers,
+	//    while still recording the result in PublicRecord and binding `_` in the VM.
+	var tuiBuf, plainOut, plainErr bytes.Buffer
+	tuiCons := tui.NewTUIConsumer(tui.NewRenderer(&tuiBuf, tui.RenderConfig{Color: false}))
+	plainCons := tui.NewPlainConsumer(&plainOut, &plainErr, tui.RenderConfig{Color: false})
+
+	var outerResultEvents int
+	out1, err := win.Submit(context.Background(), tui.SubmitRequest{
+		Actor: "user",
+		Code:  "// tell me the answer",
+	}, func(ev tui.WindowEvent) error {
+		if ev.Type == tui.EventToolCallResult && ev.Actor == "user" && ev.FloorDepth == 0 {
+			outerResultEvents++
+		}
+		_ = tuiCons.Consume(ev)
+		_ = plainCons.Consume(ev)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("comment-only Submit failed: %v", err)
+	}
+	if outerResultEvents != 0 {
+		t.Fatalf("expected 0 outer EventToolCallResult events on successful comment-only ask, got %d", outerResultEvents)
+	}
+	if got := strings.Count(tuiBuf.String(), "UNIQUE_FINAL_ANSWER_42"); got != 1 {
+		t.Fatalf("TUIConsumer printed final answer %d times (want 1):\n%s", got, tuiBuf.String())
+	}
+	if got := strings.Count(plainOut.String(), "UNIQUE_FINAL_ANSWER_42"); got != 1 {
+		t.Fatalf("PlainConsumer printed final answer %d times (want 1):\n%s", got, plainOut.String())
+	}
+
+	rec1, ok := win.Record().Get(int64(out1.TurnIndex))
+	if !ok || !rec1.HasResult || rec1.Result != "UNIQUE_FINAL_ANSWER_42" || !rec1.IsCommentOnly {
+		t.Fatalf("PublicRecord missing comment-only turn result: ok=%v rec=%+v", ok, rec1)
+	}
+
+	var underscoreVal any
+	if _, err := win.Submit(context.Background(), tui.SubmitRequest{
+		Actor: "user",
+		Code:  "_",
+	}, func(ev tui.WindowEvent) error {
+		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+			underscoreVal = ev.ToolResult.Result
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("check _ failed: %v", err)
+	}
+	if underscoreVal != "UNIQUE_FINAL_ANSWER_42" {
+		t.Fatalf("expected _ to hold %q, got %#v", "UNIQUE_FINAL_ANSWER_42", underscoreVal)
+	}
+
+	// 2. Failing comment-only ask MUST still emit EventToolCallResult with error details.
+	var sawErrorEvent bool
+	var errMsg string
+	if _, err := win.Submit(context.Background(), tui.SubmitRequest{
+		Actor: "user",
+		Code:  "// trigger error",
+	}, func(ev tui.WindowEvent) error {
+		if ev.Type == tui.EventToolCallResult && ev.Actor == "user" && ev.FloorDepth == 0 && ev.ToolResult != nil {
+			sawErrorEvent = ev.ToolResult.IsError
+			if ev.ToolResult.Error != nil {
+				errMsg = ev.ToolResult.Error.Message
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("failing comment-only Submit returned unexpected transport error: %v", err)
+	}
+	if !sawErrorEvent || !strings.Contains(errMsg, "upstream model failure") {
+		t.Fatalf("expected failing comment-only ask to emit error EventToolCallResult, got saw=%v msg=%q", sawErrorEvent, errMsg)
+	}
+
+	// 3. Explicit JS `await doro.ask(...)` (non-comment-only) still emits EventToolCallResult.
+	var explicitVal any
+	if _, err := win.Submit(context.Background(), tui.SubmitRequest{
+		Actor: "user",
+		Code:  `await doro.ask("explicit call")`,
+	}, func(ev tui.WindowEvent) error {
+		if ev.Type == tui.EventToolCallResult && ev.Actor == "user" && ev.FloorDepth == 0 && ev.ToolResult != nil && ev.ToolResult.HasResult {
+			explicitVal = ev.ToolResult.Result
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("explicit doro.ask Submit failed: %v", err)
+	}
+	if explicitVal != "EXPLICIT_JS_REPLY" {
+		t.Fatalf("explicit JS doro.ask EventToolCallResult = %#v, want %q", explicitVal, "EXPLICIT_JS_REPLY")
+	}
+}
+
+func TestExportJS_NestedTurnsCommentedAuditAndReplayable(t *testing.T) {
+	rec := NewPublicRecord(nil)
+	rec.Append(PublicTurn{
+		TurnSeq:    1,
+		Actor:      "user",
+		FloorDepth: 0,
+		Code:       "const base = 10;",
+		IsHuman:    true,
+		Status:     mode.StatusCompleted,
+	})
+	rec.Append(PublicTurn{
+		TurnSeq:       2,
+		Actor:         "user",
+		FloorDepth:    0,
+		Code:          "// double base and confirm",
+		CommentText:   "double base and confirm",
+		IsHuman:       true,
+		IsCommentOnly: true,
+		Status:        mode.StatusCompleted,
+		HasResult:     true,
+		Result:        "done",
+	})
+	rec.Append(PublicTurn{
+		TurnSeq:    3,
+		Actor:      "doro",
+		FloorDepth: 1,
+		Code:       "const doubled = base * 2;\nawait user.ask('ok?');\rlineWithCR\u2028andLS\nreturn doubled;",
+		IsHuman:    false,
+		Status:     mode.StatusCompleted,
+		HasResult:  true,
+		Result:     20,
+	})
+	rec.Append(PublicTurn{
+		TurnSeq:       4,
+		Actor:         "user",
+		FloorDepth:    2,
+		Code:          "// yes proceed",
+		CommentText:   "yes proceed",
+		IsHuman:       true,
+		IsCommentOnly: true,
+		Status:        mode.StatusCompleted,
+		HasResult:     true,
+		Result:        "yes proceed",
+	})
+	rec.Append(PublicTurn{
+		TurnSeq:    5,
+		Actor:      "user",
+		FloorDepth: 0,
+		Code:       "const after = base + 5;\nafter",
+		IsHuman:    true,
+		Status:     mode.StatusCompleted,
+		HasResult:  true,
+		Result:     15,
+	})
+
+	exported := rec.ExportJS()
+
+	// Top-level human turns remain executable.
+	for _, want := range []string{
+		"\nconst base = 10;\n",
+		"\nawait doro.ask(\"double base and confirm\");\n",
+		"\nconst after = base + 5;\nafter\n",
+	} {
+		if !strings.Contains(exported, want) {
+			t.Fatalf("ExportJS missing top-level executable code %q:\n%s", want, exported)
+		}
+	}
+
+	// Nested Agent code is commented out (never emitted as bare executable top-level `return`).
+	for _, want := range []string{
+		"// const doubled = base * 2;\n",
+		"// return doubled;\n",
+		"// // yes proceed\n",
+	} {
+		if !strings.Contains(exported, want) {
+			t.Fatalf("ExportJS missing commented nested audit line %q:\n%s", want, exported)
+		}
+	}
+	if strings.Contains(exported, "\nreturn doubled;") {
+		t.Fatalf("ExportJS emitted nested Agent return as executable top-level JS:\n%s", exported)
+	}
+	if strings.Contains(exported, `await doro.ask("yes proceed");`) {
+		t.Fatalf("ExportJS erroneously rewrote nested user.ask comment reply into await doro.ask:\n%s", exported)
+	}
+	if strings.ContainsAny(exported, "\r\u2028\u2029") {
+		t.Fatalf("ExportJS failed to sanitize line terminators in nested block:\n%q", exported)
+	}
+
+	// Replay the exported script end-to-end in a fresh mode.Session with a stubbed doro.ask:
+	// it must NOT abort at the commented-out nested `return doubled;` and must evaluate `after === 15`.
+	sess, err := mode.New(mode.Options{})
+	if err != nil {
+		t.Fatalf("mode.New: %v", err)
+	}
+	defer sess.Close()
+
+	var asked []string
+	if _, err := sess.Submit(context.Background(), mode.Request{
+		Code: `globalThis.doro = { ask: async (q) => { globalThis.__asked = (globalThis.__asked || []).concat([q]); return "stubbed"; } };`,
+	}); err != nil {
+		t.Fatalf("setup stub doro: %v", err)
+	}
+	res, err := sess.Submit(context.Background(), mode.Request{
+		Code: exported,
+	})
+	if err != nil || res.Status != mode.StatusCompleted {
+		t.Fatalf("replay ExportJS failed: res=%+v err=%v\nexported:\n%s", res, err, exported)
+	}
+	if !res.HasResult || res.Value != int64(15) {
+		t.Fatalf("replay ExportJS final value = %#v (hasResult=%v), want 15\nexported:\n%s", res.Value, res.HasResult, exported)
+	}
+	askedRes, err := sess.Submit(context.Background(), mode.Request{Code: `globalThis.__asked`})
+	if err != nil {
+		t.Fatalf("check __asked: %v", err)
+	}
+	if rawList, ok := askedRes.Value.([]any); ok {
+		for _, item := range rawList {
+			if s, ok := item.(string); ok {
+				asked = append(asked, s)
+			}
+		}
+	}
+	if len(asked) != 1 || asked[0] != "double base and confirm" {
+		t.Fatalf("replay asked = %v, want [\"double base and confirm\"]", asked)
 	}
 }

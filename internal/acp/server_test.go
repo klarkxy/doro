@@ -886,3 +886,113 @@ func TestBuildPromptResponseBudgetMetaAndUsageCoverage(t *testing.T) {
 		t.Fatalf("unexpected doro_usage_coverage: %#v", meta["doro_usage_coverage"])
 	}
 }
+
+func TestACPGlobalUserAndBootstrapScriptsAcrossArchiveWake(t *testing.T) {
+	mock := llm.NewMockClient(
+		// Turn 1: use global `user` directly (without require("user")) and custom bootstrap global.
+		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			tc := llm.ToolCall{
+				ID:   "g1",
+				Name: agent.DefaultToolName,
+				Arguments: json.RawMessage(`{"code":"const reply = await user.ask('Global ask?'); ({ reply, name: user.name, status: user.status(), frozen: Object.isFrozen(user), keys: Object.keys(user).sort(), helper: globalThis.__bootHelper() })"}`),
+			}
+			_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
+			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonToolUse})
+			return llm.Response{ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
+		},
+		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			content := lastToolResultContent(req)
+			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "T1:" + content})
+			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
+			return llm.Response{Content: "T1:" + content, StopReason: llm.StopReasonEndTurn}, nil
+		},
+		// Turn 2 after archive: beat 1 wakes VM (WakeTwoBeat), beat 2 verifies globals re-bootstrapped!
+		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			tc := llm.ToolCall{ID: "g2-wake", Name: agent.DefaultToolName, Arguments: json.RawMessage(`{"code":"1"}`)}
+			_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
+			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonToolUse})
+			return llm.Response{ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
+		},
+		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			tc := llm.ToolCall{
+				ID:        "g2-check",
+				Name:      agent.DefaultToolName,
+				Arguments: json.RawMessage(`{"code":"({ userType: typeof user, askType: typeof user.ask, helper: globalThis.__bootHelper() })"}`),
+			}
+			_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
+			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonToolUse})
+			return llm.Response{ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
+		},
+		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			content := lastToolResultContent(req)
+			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "T2:" + content})
+			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
+			return llm.Response{Content: "T2:" + content, StopReason: llm.StopReasonEndTurn}, nil
+		},
+	)
+
+	h := startPipeHarness(t, Config{
+		LLMClient:        mock,
+		WorkDir:          t.TempDir(),
+		BootstrapScripts: []string{`globalThis.__bootHelper = () => "boot-ok";`},
+	})
+	h.client.onElicitation = func(_ context.Context, req acpsdk.CreateElicitationRequest) (acpsdk.CreateElicitationResponse, error) {
+		ans := acpsdk.ElicitationContentValueString("yes-direct")
+		return acpsdk.CreateElicitationResponse{
+			Accept: &acpsdk.CreateElicitationAccept{
+				Action:  "accept",
+				Content: map[string]acpsdk.ElicitationContentValue{"answer": {String: &ans}},
+			},
+		}, nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if _, err := h.clientConn.Initialize(ctx, acpsdk.InitializeRequest{
+		ProtocolVersion: acpsdk.ProtocolVersionNumber,
+		ClientCapabilities: acpsdk.ClientCapabilities{
+			Elicitation: &acpsdk.ElicitationCapabilities{Form: &acpsdk.ElicitationFormCapabilities{}},
+		},
+	}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	sess, err := h.clientConn.NewSession(ctx, acpsdk.NewSessionRequest{Cwd: t.TempDir(), McpServers: []acpsdk.McpServer{}})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+
+	if resp, err := h.clientConn.Prompt(ctx, acpsdk.PromptRequest{
+		SessionId: sess.SessionId,
+		Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("check global user")},
+	}); err != nil || resp.StopReason != acpsdk.StopReasonEndTurn {
+		t.Fatalf("turn 1: resp=%+v err=%v", resp, err)
+	}
+	got1 := h.client.collectedAgentText()
+	for _, want := range []string{`"reply":"yes-direct"`, `"name":"user"`, `"available":true`, `"frozen":true`, `"boot-ok"`} {
+		if !strings.Contains(got1, want) {
+			t.Fatalf("turn 1 output missing %s: %s", want, got1)
+		}
+	}
+
+	// Archive and wake VM -> verify both global `user` and BootstrapScripts are re-applied on gen 2.
+	h.srv.mu.RLock()
+	key := h.srv.sessions[string(sess.SessionId)].key
+	h.srv.mu.RUnlock()
+	if _, err := h.srv.HostManager().Archive(ctx, key, "test-rebootstrap"); err != nil {
+		t.Fatalf("Archive: %v", err)
+	}
+
+	if resp, err := h.clientConn.Prompt(ctx, acpsdk.PromptRequest{
+		SessionId: sess.SessionId,
+		Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("check re-bootstrap")},
+	}); err != nil || resp.StopReason != acpsdk.StopReasonEndTurn {
+		t.Fatalf("turn 2: resp=%+v err=%v", resp, err)
+	}
+	got2 := h.client.collectedAgentText()
+	for _, want := range []string{`"userType":"object"`, `"askType":"function"`, `"helper":"boot-ok"`} {
+		if !strings.Contains(got2, want) {
+			t.Fatalf("turn 2 after archive wake missing %s: %s", want, got2)
+		}
+	}
+}

@@ -57,11 +57,9 @@ func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, j
 		if err != nil {
 			return nil, err
 		}
-		for _, script := range bootstrapScripts {
-			if _, err := s.Submit(ctx, mode.Request{Code: script}); err != nil {
-				_ = s.Close()
-				return nil, fmt.Errorf("bootstrap preset globals: %w", err)
-			}
+		if _, err := bootstrapModeSession(ctx, s, bootstrapScripts); err != nil {
+			_ = s.Close()
+			return nil, fmt.Errorf("bootstrap preset globals: %w", err)
 		}
 		return s, nil
 	}

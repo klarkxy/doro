@@ -62,6 +62,13 @@ type Config struct {
 	// Presets lists mounted preset names (e.g. ["coding"]) for dynamic tools/list introspection.
 	Presets []string
 
+	// BootstrapScripts optionally specifies JS bootstrap snippets (such as preset
+	// convenience globals like `$`, `cd`, `pwd`, `glob`, `process`) to execute on
+	// every newly created VM (named, ephemeral, and after archive wake / reset).
+	// When empty and Presets includes "coding" with coding modules mounted,
+	// preset.CodingGlobalsBootstrapJS is automatically applied.
+	BootstrapScripts []string
+
 	// MCPServerNames lists mounted downstream MCP server names for dynamic tools/list introspection.
 	MCPServerNames []string
 
@@ -178,6 +185,7 @@ type RunCodeOutput struct {
 	Session                 string          `json:"session,omitempty"`
 	SessionID               string          `json:"session_id,omitempty"`
 	VMGeneration            int             `json:"vm_generation,omitempty"`
+	TurnSeq                 int64           `json:"turn_seq,omitempty"`
 	SessionRebuilt          bool            `json:"session_rebuilt,omitempty"`
 	Notice                  string          `json:"notice,omitempty"`
 	StatePartial            bool            `json:"state_partial,omitempty"`
@@ -386,11 +394,13 @@ func New(cfg Config) (*Server, error) {
 			cleanup = perVMCleanup
 		}
 		return newMCPSessionVM(ctx, mcpVMBuildConfig{
-			ModeOpts:     baseModeOpts,
-			BaseRegistry: baseReg,
-			Cleanup:      cleanup,
-			HostMgr:      hostMgr,
-			Spec:         spec,
+			ModeOpts:         baseModeOpts,
+			BaseRegistry:     baseReg,
+			Presets:          cfg.Presets,
+			BootstrapScripts: cfg.BootstrapScripts,
+			Cleanup:          cleanup,
+			HostMgr:          hostMgr,
+			Spec:             spec,
 		})
 	}
 
@@ -996,6 +1006,7 @@ func buildRunCodeOutput(sessionName, logicalSessionID string, vmGen int, res mod
 		Session:                 sessionName,
 		SessionID:               sessionID,
 		VMGeneration:            vmGen,
+		TurnSeq:                 res.TurnSeq,
 		SessionRebuilt:          rebuilt,
 		Notice:                  notice,
 		StatePartial:            res.StatePartial,

@@ -361,7 +361,15 @@ func (p *PublicRecord) ExportJS() string {
 		b.WriteByte('\n')
 
 		code := strings.TrimRight(strings.ReplaceAll(t.Code, "\r\n", "\n"), "\n")
-		if t.IsCommentOnly && strings.TrimSpace(t.CommentText) != "" {
+		if t.FloorDepth > 0 {
+			// Nested turns (e.g. Agent `doro` tool calls and nested `user.ask`
+			// replies inside an outer `doro.ask` turn) are emitted as commented-out
+			// audit blocks so replaying the exported script via `doro run` never
+			// aborts on nested top-level `return` statements or double-executes.
+			if code != "" {
+				writeCommentedCodeBlock(&b, code)
+			}
+		} else if t.IsCommentOnly && strings.TrimSpace(t.CommentText) != "" {
 			if code != "" {
 				b.WriteString(code)
 				b.WriteByte('\n')
@@ -385,6 +393,21 @@ func (p *PublicRecord) ExportJS() string {
 		}
 	}
 	return b.String()
+}
+
+func writeCommentedCodeBlock(b *strings.Builder, code string) {
+	normalized := strings.ReplaceAll(code, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	for _, line := range strings.Split(normalized, "\n") {
+		safe := sanitizeJSLineComment(line)
+		if safe == "" {
+			b.WriteString("//\n")
+		} else {
+			b.WriteString("// ")
+			b.WriteString(safe)
+			b.WriteByte('\n')
+		}
+	}
 }
 
 func summarizeResultForExport(t PublicTurn) string {

@@ -38,6 +38,25 @@ type ArchiveView struct {
 	HistoryCount    int                  `json:"history_count"`
 }
 
+// HistoryEntryView is the JS-facing entry returned by `session.history()`,
+// aligned with window.PublicTurn (`turn_seq`, `actor`) while preserving host
+// TurnRecord fields (`turn`, `participant`, `vm_generation`, etc.) for
+// backwards compatibility.
+type HistoryEntryView struct {
+	TurnSeq       int           `json:"turn_seq"`
+	Turn          int           `json:"turn"`
+	VMGeneration  int           `json:"vm_generation"`
+	Actor         string        `json:"actor,omitempty"`
+	Participant   string        `json:"participant,omitempty"`
+	Timestamp     time.Time     `json:"timestamp"`
+	Duration      time.Duration `json:"duration"`
+	Code          string        `json:"code"`
+	Status        mode.Status   `json:"status"`
+	HasResult     bool          `json:"has_result,omitempty"`
+	ResultSummary string        `json:"result_summary,omitempty"`
+	ErrorMessage  string        `json:"error_message,omitempty"`
+}
+
 // SessionStatusView is the read-only metadata returned by session.status().
 type SessionStatusView struct {
 	SessionID    string       `json:"session_id"`
@@ -291,7 +310,24 @@ func SessionModuleExports(mgr *Manager, key SessionKey) map[string]any {
 			if err != nil {
 				return nil, err
 			}
-			return structToPlainSlice(hist)
+			views := make([]HistoryEntryView, len(hist))
+			for i, rec := range hist {
+				views[i] = HistoryEntryView{
+					TurnSeq:       rec.Turn,
+					Turn:          rec.Turn,
+					VMGeneration:  rec.VMGeneration,
+					Actor:         rec.Participant,
+					Participant:   rec.Participant,
+					Timestamp:     rec.Timestamp,
+					Duration:      rec.Duration,
+					Code:          rec.Code,
+					Status:        rec.Status,
+					HasResult:     rec.HasResult,
+					ResultSummary: rec.ResultSummary,
+					ErrorMessage:  rec.ErrorMessage,
+				}
+			}
+			return structToPlainSlice(views)
 		}),
 		"status": mode.NewFunc("session.status", func(_ context.Context, _ []any) (any, error) {
 			st, err := ctrl.Status()

@@ -188,16 +188,19 @@ func (a *App) defaultRunScript(ctx context.Context, opts runScriptOptions) int {
 		return exitCodeForResult(res, runErr)
 	}
 
-	sess, err := mode.New(opts.ModeOptions)
+	modeOpts := opts.ModeOptions
+	if opts.Control != nil && modeOpts.OnExit == nil {
+		modeOpts.OnExit = opts.Control.onExit
+	}
+
+	sess, err := mode.New(modeOpts)
 	if err != nil {
 		return emitFailure(mode.Result{}, fmt.Errorf("start session: %w", err))
 	}
 	defer sess.Close()
 
-	for _, script := range opts.BootstrapScripts {
-		if bootRes, err := sess.Submit(ctx, mode.Request{Code: script}); err != nil {
-			return emitFailure(bootRes, fmt.Errorf("bootstrap preset globals: %w", err))
-		}
+	if bootRes, err := bootstrapModeSession(ctx, sess, opts.BootstrapScripts); err != nil {
+		return emitFailure(bootRes, fmt.Errorf("bootstrap preset globals: %w", err))
 	}
 
 	turnCtx, turnCancel := context.WithCancel(ctx)
@@ -251,7 +254,14 @@ waitLoop:
 		opts.DebugRecorder.Record(ev)
 	}
 
-	if exitCode, exited := opts.Control.hasExited(); exited {
+	exitCode, exited := opts.Control.hasExited()
+	if !exited && res.ExitRequested {
+		exited = true
+		exitCode = res.ExitCode
+	}
+	if exited {
+		res.ExitRequested = true
+		res.ExitCode = exitCode
 		if opts.JSON {
 			// Produce a self-consistent JSON receipt reflecting an explicit script exit.
 			res.Status = mode.StatusCompleted
@@ -263,6 +273,12 @@ waitLoop:
 				fmt.Fprintf(a.stderr(), "run: encode JSON result: %v\n", err)
 				return ExitRuntimeError
 			}
+		} else if !opts.LiveConsole {
+			// Flush buffered console logs emitted before exit(code) when live
+			// console streaming wasn't active (e.g. zero-module / --trust-mode=false).
+			res.HasResult = false
+			res.Error = nil
+			writeHumanTurnOutputWithOptions(a.stdout(), a.stderr(), "run", res, nil, false, false)
 		}
 		return exitCode
 	}

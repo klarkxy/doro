@@ -182,20 +182,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		return ExitRuntimeError
 	}
 
-	var onSessionReady func(context.Context, *mode.Session) error
-	if scripts := a.presetRegistry().BootstrapScripts(opts.Effective.Presets); len(scripts) > 0 {
-		onSessionReady = func(readyCtx context.Context, sess *mode.Session) error {
-			if sess == nil || sess.Closed() {
-				return nil
-			}
-			for _, script := range scripts {
-				if _, err := sess.Submit(readyCtx, mode.Request{Code: script}); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-	}
+	onSessionReady := makeBootstrapSessionHook(a.presetRegistry().BootstrapScripts(opts.Effective.Presets))
 
 	lookupEnv := func(key string) (string, bool) {
 		val := a.getenv(key)
@@ -500,20 +487,7 @@ func buildPrintModeWindowRunner(
 		}, nil)
 	}
 
-	var onSessionReady func(context.Context, *mode.Session) error
-	if len(bootstrapScripts) > 0 {
-		onSessionReady = func(readyCtx context.Context, sess *mode.Session) error {
-			if sess == nil || sess.Closed() {
-				return nil
-			}
-			for _, script := range bootstrapScripts {
-				if _, err := sess.Submit(readyCtx, mode.Request{Code: script}); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-	}
+	onSessionReady := makeBootstrapSessionHook(bootstrapScripts)
 
 	win, err := window.New(window.Config{
 		HumanActor:        "user",

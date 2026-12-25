@@ -880,6 +880,9 @@ func (a *App) runScript(args []string) int {
 
 	eff := a.assembleEffectiveConfig(ModeRun, common, resolvedPresets, buildRes.Modules)
 	modeOpts := buildModeOptions(common, buildRes.Registry)
+	if a.RunHandler == nil {
+		modeOpts.OnExit = ctrl.onExit
+	}
 
 	interruptCh, stopInterrupts := forwardInterrupts(a.RunInterrupt, 2)
 	defer stopInterrupts()
@@ -1260,6 +1263,7 @@ func (a *App) runMCP(args []string) int {
 		Version:             a.version(),
 		TrustMode:           common.TrustMode,
 		Presets:             common.Presets,
+		BootstrapScripts:    a.presetRegistry().BootstrapScripts(common.Presets),
 		MCPServerNames:      mcpNames,
 		ModulesDir:          common.ModulesDir,
 		Modules:             modulesReg,
@@ -1449,6 +1453,33 @@ func buildModeOptions(common CommonFlags, reg *mode.StaticRegistry) mode.Options
 		MaxResultBytes:        common.MaxResultBytes,
 		MaxLogBytes:           common.MaxLogBytes,
 		MaxBackgroundLogBytes: common.MaxLogBytes,
+	}
+}
+
+// bootstrapModeSession executes preset convenience-global bootstrap scripts on
+// a freshly created *mode.Session. Centralized here so all CLI frontends share
+// one bootstrap point.
+func bootstrapModeSession(ctx context.Context, sess *mode.Session, scripts []string) (mode.Result, error) {
+	if sess == nil || sess.Closed() || len(scripts) == 0 {
+		return mode.Result{}, nil
+	}
+	for _, script := range scripts {
+		if res, err := sess.Submit(ctx, mode.Request{Code: script}); err != nil {
+			return res, err
+		}
+	}
+	return mode.Result{}, nil
+}
+
+// makeBootstrapSessionHook wraps bootstrapModeSession as a window.Config.OnSessionReady hook.
+func makeBootstrapSessionHook(scripts []string) func(context.Context, *mode.Session) error {
+	if len(scripts) == 0 {
+		return nil
+	}
+	copied := append([]string(nil), scripts...)
+	return func(readyCtx context.Context, sess *mode.Session) error {
+		_, err := bootstrapModeSession(readyCtx, sess, copied)
+		return err
 	}
 }
 

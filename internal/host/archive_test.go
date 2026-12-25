@@ -516,7 +516,7 @@ func TestColdArchive_TwoBeatWakeCrossRestartAndInWindowSessionControl(t *testing
 			const full = await sess.restore();
 			const hist = await sess.history();
 			const st = await sess.status();
-			({ arch, partial, full, histLen: hist.length, st })
+			({ arch, partial, full, histLen: hist.length, histFirst: hist[0], st })
 		`,
 	}, host.SubmitOptions{
 		WakePolicy:  host.WakeTwoBeat,
@@ -548,6 +548,19 @@ func TestColdArchive_TwoBeatWakeCrossRestartAndInWindowSessionControl(t *testing
 	}
 	if outMap["histLen"] != int64(2) {
 		t.Fatalf("session.history() length during turn 3 = %#v, want 2 prior turns", outMap["histLen"])
+	}
+	histFirst, ok := outMap["histFirst"].(map[string]any)
+	if !ok {
+		t.Fatalf("session.history()[0] unexpected type: %#v", outMap["histFirst"])
+	}
+	if histFirst["turn_seq"] != int64(1) && histFirst["turn_seq"] != float64(1) {
+		t.Fatalf("session.history()[0].turn_seq = %#v, want 1", histFirst["turn_seq"])
+	}
+	if histFirst["turn"] != int64(1) && histFirst["turn"] != float64(1) {
+		t.Fatalf("session.history()[0].turn = %#v, want 1", histFirst["turn"])
+	}
+	if histFirst["actor"] != "mcp" || histFirst["participant"] != "mcp" {
+		t.Fatalf("session.history()[0] actor/participant mismatch: %+v", histFirst)
 	}
 
 	// Confirm SlotRestorer received restored JSON values on the live gen-2 VM.

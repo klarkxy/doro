@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const maxErrorBodyBytes = 64 << 10 // 64 KiB cap for HTTP error diagnostics
@@ -206,12 +208,15 @@ func isTimeoutError(err error) bool {
 }
 
 type providerErrorEnvelope struct {
-	Type  string `json:"type"`
-	Error struct {
-		Type    string `json:"type"`
-		Code    any    `json:"code"`
-		Message string `json:"message"`
-	} `json:"error"`
+	Type    string          `json:"type"`
+	Code    any             `json:"code"`
+	Error   json.RawMessage `json:"error"`
+	Message string          `json:"message"`
+}
+
+type providerNestedError struct {
+	Type    string `json:"type"`
+	Code    any    `json:"code"`
 	Message string `json:"message"`
 }
 
@@ -226,24 +231,55 @@ func classifyHTTPError(proto Protocol, resp *http.Response, secret string) error
 
 	kind := kindFromStatus(resp.StatusCode)
 	var code, msg string
+	var errType, errCode, topType, topCode string
+	var hasErrorEnvelope bool
 
-	var env providerErrorEnvelope
-	if len(bodyBytes) > 0 && json.Unmarshal(bodyBytes, &env) == nil {
-		code = firstNonEmpty(env.Error.Type, stringifyAny(env.Error.Code))
-		msg = firstNonEmpty(env.Error.Message, env.Message)
+	if len(bodyBytes) > 0 {
+		var env providerErrorEnvelope
+		if json.Unmarshal(bodyBytes, &env) == nil {
+			topCode = stringifyAny(env.Code)
+			if t := strings.TrimSpace(env.Type); t != "" && !strings.EqualFold(t, "error") {
+				topType = t
+			}
+			var nested providerNestedError
+			var errStr string
+			trimmedErr := strings.TrimSpace(string(env.Error))
+			if trimmedErr != "" && trimmedErr != "null" {
+				if json.Unmarshal(env.Error, &nested) == nil {
+					errType = nested.Type
+					errCode = stringifyAny(nested.Code)
+					hasErrorEnvelope = hasErrorEnvelope ||
+						strings.TrimSpace(nested.Type) != "" ||
+						nested.Code != nil ||
+						strings.TrimSpace(nested.Message) != ""
+				} else if json.Unmarshal(env.Error, &errStr) == nil && strings.TrimSpace(errStr) != "" {
+					hasErrorEnvelope = true
+				}
+			}
+			hasErrorEnvelope = hasErrorEnvelope ||
+				strings.EqualFold(strings.TrimSpace(env.Type), "error") ||
+				strings.Contains(strings.ToLower(topType), "error") ||
+				classifyProviderEventError(topType) != ErrKindStream ||
+				env.Code != nil ||
+				strings.TrimSpace(env.Message) != ""
+
+			code = firstNonEmpty(errType, errCode, topCode, topType)
+			msg = firstNonEmpty(nested.Message, errStr, env.Message)
+		} else {
+			// Non-JSON payload returned with an application/json error status or header.
+			hasErrorEnvelope = true
+		}
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		// 2xx application/json is never a transient network failure by itself;
 		// classify from the parsed error envelope and default to non-retryable stream error.
-		errType := env.Error.Type
-		errCode := stringifyAny(env.Error.Code)
 		switch proto {
 		case ProtocolAnthropic:
-			kind = classifyAnthropicEventError(errType, errCode)
+			kind = classifyAnthropicEventError(errCode, errType, topCode, topType)
 		case ProtocolOpenAI:
-			kind = classifyOpenAIEventError(errType, errCode)
+			kind = classifyOpenAIEventError(errCode, errType, topCode, topType)
 		case ProtocolOpenAIResponses:
-			kind = classifyOpenAIResponsesEventError(errCode, errType)
+			kind = classifyOpenAIResponsesEventError(errCode, errType, topCode, topType)
 		default:
 			kind = ErrKindStream
 		}
@@ -260,6 +296,11 @@ func classifyHTTPError(proto Protocol, resp *http.Response, secret string) error
 		}
 	}
 
+	transient := resp.StatusCode >= 200 && resp.StatusCode < 300 &&
+		kind == ErrKindStream &&
+		hasErrorEnvelope &&
+		isTransientTransportMessage(msg)
+
 	return &APIError{
 		Kind:       kind,
 		Protocol:   proto,
@@ -268,6 +309,7 @@ func classifyHTTPError(proto Protocol, resp *http.Response, secret string) error
 		Message:    RedactSecrets(msg, secret),
 		RequestID:  RedactSecrets(requestID, secret),
 		RetryAfter: retryAfter,
+		Transient:  transient,
 	}
 }
 
@@ -314,6 +356,118 @@ func classifyNumericStatusCode(raw string) (ErrorKind, bool) {
 		return "", false
 	}
 	return kindFromStatus(n), true
+}
+
+func parseProviderSSEError(proto Protocol, data, frameEvent, requestID, secret string, forceError bool) (*APIError, bool) {
+	var env struct {
+		Type    string          `json:"type"`
+		Code    any             `json:"code"`
+		Error   json.RawMessage `json:"error"`
+		Message json.RawMessage `json:"message"`
+		Reason  string          `json:"reason"`
+	}
+	if err := json.Unmarshal([]byte(data), &env); err != nil {
+		if forceError {
+			redacted := truncateDiagnosticText(RedactSecrets(data, secret), 512)
+			return &APIError{
+				Kind:      ErrKindStream,
+				Protocol:  proto,
+				RequestID: RedactSecrets(requestID, secret),
+				Message:   redacted,
+				Transient: isTransientTransportMessage(redacted),
+			}, true
+		}
+		return nil, false
+	}
+
+	var (
+		nested         providerNestedError
+		errType        string
+		errCode        string
+		errStr         string
+		hasNestedError = hasJSONValue(env.Error)
+	)
+	if hasNestedError {
+		if json.Unmarshal(env.Error, &nested) == nil {
+			errType = strings.TrimSpace(nested.Type)
+			errCode = stringifyAny(nested.Code)
+		} else {
+			errStr = decodeJSONString(env.Error)
+		}
+	}
+
+	rawTopType := strings.TrimSpace(env.Type)
+	isLiteralErrorType := strings.EqualFold(rawTopType, "error")
+	topType := rawTopType
+	if isLiteralErrorType {
+		topType = ""
+	}
+	topCode := stringifyAny(env.Code)
+	topMsg := firstNonEmpty(decodeJSONString(env.Message), strings.TrimSpace(env.Reason))
+
+	kind := classifyProviderEventError(errCode, errType, topCode, topType)
+	msg := firstNonEmpty(nested.Message, errStr, topMsg)
+
+	isErrorEvent := forceError ||
+		strings.EqualFold(strings.TrimSpace(frameEvent), "error") ||
+		isLiteralErrorType ||
+		hasNestedError ||
+		kind != ErrKindStream ||
+		topCode != "" ||
+		strings.Contains(strings.ToLower(topType), "error") ||
+		(msg != "" && isTransientTransportMessage(msg))
+	if !isErrorEvent {
+		return nil, false
+	}
+
+	var code string
+	if proto == ProtocolOpenAIResponses {
+		code = firstNonEmpty(errCode, errType, topCode, topType)
+	} else {
+		code = firstNonEmpty(errType, errCode, topType, topCode)
+	}
+
+	if msg == "" {
+		msg = "stream error event"
+	}
+	redactedMsg := truncateDiagnosticText(RedactSecrets(msg, secret), 512)
+	return &APIError{
+		Kind:      kind,
+		Protocol:  proto,
+		Code:      RedactSecrets(code, secret),
+		Message:   redactedMsg,
+		RequestID: RedactSecrets(requestID, secret),
+		Transient: kind == ErrKindStream && isTransientTransportMessage(redactedMsg),
+	}, true
+}
+
+func hasJSONValue(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
+func decodeJSONString(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '"' {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(s)
+}
+
+func truncateDiagnosticText(raw string, maxBytes int) string {
+	s := strings.TrimSpace(raw)
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "..."
 }
 
 func firstNonEmpty(vals ...string) string {

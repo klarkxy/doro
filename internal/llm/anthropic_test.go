@@ -398,6 +398,131 @@ func TestAnthropicHTTPErrorsAndSecretRedaction(t *testing.T) {
 			t.Fatalf("SSE error leaked API key: %v", err)
 		}
 	})
+
+	t.Run("in-stream SSE transient gateway error vs non-retryable error", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			data      string
+			wantKind  ErrorKind
+			retryable bool
+		}{
+			{
+				name:      "api_error mid-reply connection lost",
+				data:      `{"type":"error","error":{"type":"api_error","message":"Remote magpie: connection lost mid-reply (http2: client connection lost)"}}`,
+				wantKind:  ErrKindServer,
+				retryable: true,
+			},
+			{
+				name:      "flat event:error with top-level api_error type followed by message_stop",
+				data:      `{"type":"api_error","message":"Remote magpie: connection lost mid-reply"}`,
+				wantKind:  ErrKindServer,
+				retryable: true,
+			},
+			{
+				name:      "plain-text event:error with transient connection lost",
+				data:      `Remote magpie: connection lost mid-reply (http2: client connection lost)`,
+				wantKind:  ErrKindStream,
+				retryable: true,
+			},
+			{
+				name:      "model_overloaded server error code",
+				data:      `{"type":"error","error":{"type":"model_overloaded","message":"Model is currently overloaded"}}`,
+				wantKind:  ErrKindServer,
+				retryable: true,
+			},
+			{
+				name:      "engine_overloaded server error code",
+				data:      `{"type":"error","error":{"type":"engine_overloaded","message":"Engine overloaded"}}`,
+				wantKind:  ErrKindServer,
+				retryable: true,
+			},
+			{
+				name:      "unknown type with transient connection lost message",
+				data:      `{"type":"error","error":{"type":"gateway_error","message":"Remote magpie: connection lost mid-reply (http2: client connection force closed)"}}`,
+				wantKind:  ErrKindStream,
+				retryable: true,
+			},
+			{
+				name:      "upstream_timeout code",
+				data:      `{"type":"error","error":{"type":"upstream_timeout","message":"gateway timed out"}}`,
+				wantKind:  ErrKindNetwork,
+				retryable: true,
+			},
+			{
+				name:      "invalid_request_error stays non-retryable",
+				data:      `{"type":"error","error":{"type":"invalid_request_error","message":"connection lost in prompt validation"}}`,
+				wantKind:  ErrKindBadRequest,
+				retryable: false,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				handler := NewMockHandler(MockStep{
+					Chunks: []MockChunk{
+						{Event: "message_start", Data: `{"type":"message_start","message":{"model":"claude-sonnet-4-5"}}`},
+						{Event: "error", Data: tc.data},
+						{Event: "message_stop", Data: `{"type":"message_stop"}`},
+					},
+				})
+				client, _ := newAnthropicTestClient(t, handler, secret)
+
+				_, err := client.Stream(context.Background(), Request{
+					Messages: []Message{TextMessage(RoleUser, "hi")},
+				}, nil)
+				if err == nil {
+					t.Fatalf("expected error")
+				}
+				if ErrorKindOf(err) != tc.wantKind || IsRetryableError(err) != tc.retryable {
+					t.Fatalf("got kind=%q retryable=%v, want %q/%v (err=%v)", ErrorKindOf(err), IsRetryableError(err), tc.wantKind, tc.retryable, err)
+				}
+			})
+		}
+
+		// Data-only flat error frames without an SSE event: header must also be caught rather than ignored before message_stop.
+		for _, flatCase := range []struct {
+			name      string
+			data      string
+			wantKind  ErrorKind
+			retryable bool
+		}{
+			{
+				name:      "data-only flat api_error without event header followed by message_stop",
+				data:      `{"type":"api_error","message":"Remote magpie: connection lost mid-reply"}`,
+				wantKind:  ErrKindServer,
+				retryable: true,
+			},
+			{
+				name:      "data-only gateway_error with reason field followed by message_stop",
+				data:      `{"type":"gateway_error","reason":"Remote magpie: connection lost mid-reply"}`,
+				wantKind:  ErrKindStream,
+				retryable: true,
+			},
+			{
+				name:      "data-only string error field followed by message_stop",
+				data:      `{"error":"Remote magpie: connection lost mid-reply"}`,
+				wantKind:  ErrKindStream,
+				retryable: true,
+			},
+		} {
+			t.Run(flatCase.name, func(t *testing.T) {
+				handler := NewMockHandler(MockStep{
+					Chunks: []MockChunk{
+						{Data: `{"type":"message_start","message":{"model":"claude-sonnet-4-5"}}`},
+						{Data: flatCase.data},
+						{Data: `{"type":"message_stop"}`},
+					},
+				})
+				client, _ := newAnthropicTestClient(t, handler, secret)
+				_, err := client.Stream(context.Background(), Request{
+					Messages: []Message{TextMessage(RoleUser, "hi")},
+				}, nil)
+				if ErrorKindOf(err) != flatCase.wantKind || IsRetryableError(err) != flatCase.retryable {
+					t.Fatalf("got kind=%q retryable=%v, want %q/%v (err=%v)", ErrorKindOf(err), IsRetryableError(err), flatCase.wantKind, flatCase.retryable, err)
+				}
+			})
+		}
+	})
 }
 
 func TestAnthropicContextCancellationMidStream(t *testing.T) {

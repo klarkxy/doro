@@ -974,6 +974,16 @@ func (c *openAIResponsesClient) consumeStream(ctx context.Context, body io.Reade
 			Type string `json:"type"`
 		}
 		if err := json.Unmarshal([]byte(data), &envelope); err != nil {
+			if strings.EqualFold(strings.TrimSpace(frame.Event), "error") {
+				redacted := truncateDiagnosticText(RedactSecrets(data, secret), 512)
+				return Response{}, &APIError{
+					Kind:      ErrKindStream,
+					Protocol:  ProtocolOpenAIResponses,
+					RequestID: RedactSecrets(requestID, secret),
+					Message:   redacted,
+					Transient: isTransientTransportMessage(redacted),
+				}
+			}
 			return Response{}, &APIError{
 				Kind:      ErrKindStream,
 				Protocol:  ProtocolOpenAIResponses,
@@ -983,40 +993,16 @@ func (c *openAIResponsesClient) consumeStream(ctx context.Context, body io.Reade
 		}
 
 		evType := firstNonEmpty(envelope.Type, frame.Event)
+		if strings.EqualFold(strings.TrimSpace(frame.Event), "error") || strings.EqualFold(evType, "error") {
+			apiErr, _ := parseProviderSSEError(ProtocolOpenAIResponses, data, frame.Event, requestID, secret, true)
+			return Response{}, apiErr
+		}
+		if !strings.HasPrefix(evType, "response.") {
+			if apiErr, ok := parseProviderSSEError(ProtocolOpenAIResponses, data, frame.Event, requestID, secret, false); ok {
+				return Response{}, apiErr
+			}
+		}
 		switch evType {
-		case "error":
-			var errEv struct {
-				Type    string `json:"type"`
-				Code    any    `json:"code"`
-				Message string `json:"message"`
-				Error   *struct {
-					Type    string `json:"type"`
-					Code    any    `json:"code"`
-					Message string `json:"message"`
-				} `json:"error"`
-			}
-			_ = json.Unmarshal([]byte(data), &errEv)
-			var errType, errCode, errMsg string
-			if errEv.Error != nil {
-				errType = errEv.Error.Type
-				errCode = stringifyAny(errEv.Error.Code)
-				errMsg = errEv.Error.Message
-			}
-			if errCode == "" {
-				errCode = stringifyAny(errEv.Code)
-			}
-			if errMsg == "" {
-				errMsg = errEv.Message
-			}
-			code := firstNonEmpty(errCode, errType)
-			return Response{}, &APIError{
-				Kind:      classifyOpenAIResponsesEventError(errCode, errType),
-				Protocol:  ProtocolOpenAIResponses,
-				Code:      RedactSecrets(code, secret),
-				Message:   RedactSecrets(firstNonEmpty(errMsg, "stream error event"), secret),
-				RequestID: RedactSecrets(requestID, secret),
-			}
-
 		case "response.created", "response.in_progress", "response.queued":
 			var ev struct {
 				Response *openAIResponsesResponseObj `json:"response"`
@@ -1813,26 +1799,5 @@ func responsesFailedError(r *openAIResponsesResponseObj, requestID, secret strin
 }
 
 func classifyOpenAIResponsesEventError(codes ...string) ErrorKind {
-	for _, raw := range codes {
-		c := strings.ToLower(strings.TrimSpace(raw))
-		if c == "" {
-			continue
-		}
-		if k, ok := classifyNumericStatusCode(c); ok {
-			return k
-		}
-		switch c {
-		case "authentication_error", "invalid_api_key", "permission_error", "unauthorized", "forbidden":
-			return ErrKindAuth
-		case "rate_limit_exceeded", "rate_limit_error", "insufficient_quota", "too_many_requests":
-			return ErrKindRateLimit
-		case "invalid_request_error", "bad_request", "context_length_exceeded", "model_not_found", "invalid_model", "invalid_prompt", "unsupported_parameter", "invalid_value":
-			return ErrKindBadRequest
-		case "server_error", "overloaded", "overloaded_error", "service_unavailable", "internal_error", "engine_overloaded", "model_error", "model_overloaded", "temporarily_unavailable":
-			return ErrKindServer
-		case "timeout", "request_timeout", "gateway_timeout", "upstream_timeout":
-			return ErrKindNetwork
-		}
-	}
-	return ErrKindStream
+	return classifyProviderEventError(codes...)
 }

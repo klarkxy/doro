@@ -792,6 +792,91 @@ func TestOpenAIResponsesIncompleteFailedCanceledAndMalformedToolCalls(t *testing
 			t.Fatalf("step 4 unexpected err: %v", err)
 		}
 	})
+
+	t.Run("SSE error event api_error and transient gateway disconnect", func(t *testing.T) {
+		handler := NewMockHandler(
+			MockStep{
+				Chunks: []MockChunk{
+					{Event: "error", Data: `{"type":"error","code":"api_error","message":"Remote magpie: connection lost mid-reply (http2: client connection lost)"}`},
+				},
+			},
+			MockStep{
+				Chunks: []MockChunk{
+					{Event: "error", Data: `{"type":"error","code":"gateway_error","message":"Remote magpie: connection lost mid-reply (wsarecv: connection reset)"}`},
+				},
+			},
+			MockStep{
+				Chunks: []MockChunk{
+					{Event: "error", Data: `{"type":"error","code":"invalid_request_error","message":"connection lost field rejected"}`},
+				},
+			},
+			MockStep{
+				Chunks: []MockChunk{
+					{Event: "response.output_text.delta", Data: `{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"partial"}`},
+					{Event: "error", Data: `{"type":"api_error","message":"Remote magpie: connection lost mid-reply"}`},
+					{Event: "response.completed", Data: `{"type":"response.completed","response":{"id":"resp_1","model":"gpt-5","status":"completed"}}`},
+				},
+			},
+			MockStep{
+				Chunks: []MockChunk{
+					{Event: "error", Data: `Remote magpie: connection lost mid-reply (http2: client connection lost)`},
+				},
+			},
+			MockStep{
+				Chunks: []MockChunk{
+					{Data: `{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"partial"}`},
+					{Data: `{"type":"api_error","message":"Remote magpie: connection lost mid-reply"}`},
+					{Data: `{"type":"response.completed","response":{"id":"resp_1","model":"gpt-5","status":"completed"}}`},
+				},
+			},
+			MockStep{
+				Chunks: []MockChunk{
+					{Data: `{"type":"gateway_error","reason":"Remote magpie: connection lost mid-reply"}`},
+					{Data: `{"type":"response.completed","response":{"id":"resp_1","model":"gpt-5","status":"completed"}}`},
+				},
+			},
+			MockStep{
+				Chunks: []MockChunk{
+					{Data: `{"error":"Remote magpie: connection lost mid-reply"}`},
+					{Data: `{"type":"response.completed","response":{"id":"resp_1","model":"gpt-5","status":"completed"}}`},
+				},
+			},
+		)
+		client, _ := newOpenAIResponsesTestClient(t, handler, "gpt-5", secret)
+
+		_, err := client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "1")}}, nil)
+		if ErrorKindOf(err) != ErrKindServer || !IsRetryableError(err) {
+			t.Fatalf("api_error unexpected err: kind=%q retryable=%v err=%v", ErrorKindOf(err), IsRetryableError(err), err)
+		}
+		_, err = client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "2")}}, nil)
+		if ErrorKindOf(err) != ErrKindStream || !IsRetryableError(err) {
+			t.Fatalf("transient gateway_error unexpected err: kind=%q retryable=%v err=%v", ErrorKindOf(err), IsRetryableError(err), err)
+		}
+		_, err = client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "3")}}, nil)
+		if ErrorKindOf(err) != ErrKindBadRequest || IsRetryableError(err) {
+			t.Fatalf("invalid_request_error unexpected err: kind=%q retryable=%v err=%v", ErrorKindOf(err), IsRetryableError(err), err)
+		}
+		_, err = client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "4")}}, nil)
+		if ErrorKindOf(err) != ErrKindServer || !IsRetryableError(err) {
+			t.Fatalf("flat event:error with api_error type unexpected err: kind=%q retryable=%v err=%v", ErrorKindOf(err), IsRetryableError(err), err)
+		}
+		_, err = client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "5")}}, nil)
+		if ErrorKindOf(err) != ErrKindStream || !IsRetryableError(err) {
+			t.Fatalf("plain-text event:error unexpected err: kind=%q retryable=%v err=%v", ErrorKindOf(err), IsRetryableError(err), err)
+		}
+		_, err = client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "6")}}, nil)
+		if ErrorKindOf(err) != ErrKindServer || !IsRetryableError(err) {
+			t.Fatalf("data-only flat api_error unexpected err: kind=%q retryable=%v err=%v", ErrorKindOf(err), IsRetryableError(err), err)
+		}
+		_, err = client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "7")}}, nil)
+		if ErrorKindOf(err) != ErrKindStream || !IsRetryableError(err) {
+			t.Fatalf("data-only gateway_error with reason unexpected err: kind=%q retryable=%v err=%v", ErrorKindOf(err), IsRetryableError(err), err)
+		}
+		_, err = client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "8")}}, nil)
+		if ErrorKindOf(err) != ErrKindStream || !IsRetryableError(err) {
+			t.Fatalf("data-only string error unexpected err: kind=%q retryable=%v err=%v", ErrorKindOf(err), IsRetryableError(err), err)
+		}
+	})
 }
 
 func TestOpenAIResponsesMissingUsageStaysNilAndZeroPreserved(t *testing.T) {

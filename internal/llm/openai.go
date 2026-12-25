@@ -593,12 +593,8 @@ type openAIStreamChunk struct {
 		} `json:"delta"`
 		FinishReason *string `json:"finish_reason"`
 	} `json:"choices"`
-	Usage *openAIUsage `json:"usage"`
-	Error *struct {
-		Type    string `json:"type"`
-		Code    any    `json:"code"`
-		Message string `json:"message"`
-	} `json:"error"`
+	Usage *openAIUsage    `json:"usage"`
+	Error json.RawMessage `json:"error"`
 }
 
 type openAIUsage struct {
@@ -735,6 +731,15 @@ func (c *openAIClient) consumeStream(ctx context.Context, body io.Reader, compat
 
 		var chunk openAIStreamChunk
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			if strings.EqualFold(strings.TrimSpace(frame.Event), "error") {
+				redacted := truncateDiagnosticText(RedactSecrets(data, secret), 512)
+				return Response{}, &APIError{
+					Kind:      ErrKindStream,
+					Protocol:  ProtocolOpenAI,
+					Message:   redacted,
+					Transient: isTransientTransportMessage(redacted),
+				}
+			}
 			return Response{}, &APIError{
 				Kind:     ErrKindStream,
 				Protocol: ProtocolOpenAI,
@@ -742,14 +747,13 @@ func (c *openAIClient) consumeStream(ctx context.Context, body io.Reader, compat
 			}
 		}
 
-		if chunk.Error != nil {
-			errCode := stringifyAny(chunk.Error.Code)
-			code := firstNonEmpty(chunk.Error.Type, errCode)
-			return Response{}, &APIError{
-				Kind:     classifyOpenAIEventError(chunk.Error.Type, errCode),
-				Protocol: ProtocolOpenAI,
-				Code:     RedactSecrets(code, secret),
-				Message:  RedactSecrets(firstNonEmpty(chunk.Error.Message, "stream error chunk"), secret),
+		if hasJSONValue(chunk.Error) || strings.EqualFold(strings.TrimSpace(frame.Event), "error") {
+			apiErr, _ := parseProviderSSEError(ProtocolOpenAI, data, frame.Event, "", secret, true)
+			return Response{}, apiErr
+		}
+		if len(chunk.Choices) == 0 && chunk.Usage == nil {
+			if apiErr, ok := parseProviderSSEError(ProtocolOpenAI, data, frame.Event, "", secret, false); ok {
+				return Response{}, apiErr
 			}
 		}
 
@@ -945,24 +949,5 @@ func mapOpenAIFinishReason(r string) StopReason {
 }
 
 func classifyOpenAIEventError(codes ...string) ErrorKind {
-	for _, raw := range codes {
-		c := strings.ToLower(strings.TrimSpace(raw))
-		if c == "" {
-			continue
-		}
-		if k, ok := classifyNumericStatusCode(c); ok {
-			return k
-		}
-		switch c {
-		case "authentication_error", "invalid_api_key", "permission_error", "unauthorized", "forbidden":
-			return ErrKindAuth
-		case "rate_limit_exceeded", "rate_limit_error", "insufficient_quota":
-			return ErrKindRateLimit
-		case "invalid_request_error", "bad_request", "context_length_exceeded", "model_not_found", "invalid_model":
-			return ErrKindBadRequest
-		case "server_error", "overloaded", "overloaded_error", "service_unavailable", "internal_error":
-			return ErrKindServer
-		}
-	}
-	return ErrKindStream
+	return classifyProviderEventError(codes...)
 }

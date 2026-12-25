@@ -400,4 +400,73 @@ func TestLoopOutputSchema_RepairDisallowsToolCallsAndRespectsBudgets(t *testing.
 			t.Fatalf("expected context_budget_exhausted skip with OutcomeOutputInvalid, got res=%+v valEvs=%+v", res, valEvs)
 		}
 	})
+
+	t.Run("repair step on penultimate step does not emit contradictory tools-enabled reminder", func(t *testing.T) {
+		step := 0
+		var repairPromptSeen string
+		var repairToolsCount int
+		client := llm.ClientFunc(func(_ context.Context, req llm.Request, _ func(llm.Event) error) (llm.Response, error) {
+			step++
+			switch step {
+			case 1:
+				return llm.Response{
+					Model: "m1",
+					ToolCalls: []llm.ToolCall{{
+						ID:        "c1",
+						Name:      DefaultToolName,
+						Arguments: json.RawMessage(`{"code":"1"}`),
+					}},
+					StopReason: llm.StopReasonToolUse,
+				}, nil
+			case 2:
+				// Step 2 of 4 returns invalid JSON -> triggers repair on step 3 (remaining == 2).
+				return llm.Response{
+					Model:      "m1",
+					Content:    "not json",
+					StopReason: llm.StopReasonEndTurn,
+				}, nil
+			default:
+				repairToolsCount = len(req.Tools)
+				repairPromptSeen = req.Messages[len(req.Messages)-1].TextContent()
+				return llm.Response{
+					Model:      "m1",
+					Content:    `{"answer":42,"summary":"ok"}`,
+					StopReason: llm.StopReasonEndTurn,
+				}, nil
+			}
+		})
+
+		loop, err := NewLoop(Config{
+			Client:       client,
+			Runner:       RunnerFunc(func(_ context.Context, _ ExecRequest) (ExecResult, error) { return ExecResult{Status: StatusCompleted, HasResult: true, Value: 1}, nil }),
+			OutputSchema: schema,
+			Budget:       Budget{MaxSteps: 4},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var repairReminders []LimitReminderEvent
+		res, err := loop.RunTurn(context.Background(), TurnInput{UserMessage: "go"}, func(ev Event) error {
+			if ev.Type == EventLimitReminder && ev.Step == 3 && ev.LimitReminder != nil {
+				repairReminders = append(repairReminders, *ev.LimitReminder)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Outcome != OutcomeCompleted || res.Steps != 3 {
+			t.Fatalf("unexpected repair result: %+v", res)
+		}
+		if repairToolsCount != 0 {
+			t.Fatalf("repair step must disable tools, got %d", repairToolsCount)
+		}
+		if len(repairReminders) != 0 {
+			t.Fatalf("penultimate repair step must not emit soft tools-enabled reminder: %+v", repairReminders)
+		}
+		if strings.Contains(repairPromptSeen, "last step with tools enabled") || !strings.Contains(repairPromptSeen, "Tools are disabled for this single repair turn") {
+			t.Fatalf("unexpected repair step prompt: %q", repairPromptSeen)
+		}
+	})
 }

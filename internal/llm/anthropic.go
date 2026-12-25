@@ -980,6 +980,15 @@ func (c *anthropicClient) consumeStream(ctx context.Context, body io.Reader, emi
 			Type string `json:"type"`
 		}
 		if err := json.Unmarshal([]byte(data), &envelope); err != nil {
+			if strings.EqualFold(strings.TrimSpace(frame.Event), "error") {
+				redacted := truncateDiagnosticText(RedactSecrets(data, secret), 512)
+				return Response{}, &APIError{
+					Kind:      ErrKindStream,
+					Protocol:  ProtocolAnthropic,
+					Message:   redacted,
+					Transient: isTransientTransportMessage(redacted),
+				}
+			}
 			return Response{}, &APIError{
 				Kind:     ErrKindStream,
 				Protocol: ProtocolAnthropic,
@@ -988,24 +997,18 @@ func (c *anthropicClient) consumeStream(ctx context.Context, body io.Reader, emi
 		}
 
 		evType := firstNonEmpty(envelope.Type, frame.Event)
+		if strings.EqualFold(strings.TrimSpace(frame.Event), "error") || strings.EqualFold(evType, "error") {
+			apiErr, _ := parseProviderSSEError(ProtocolAnthropic, data, frame.Event, "", secret, true)
+			return Response{}, apiErr
+		}
+		if !isAnthropicLifecycleEvent(evType) {
+			if apiErr, ok := parseProviderSSEError(ProtocolAnthropic, data, frame.Event, "", secret, false); ok {
+				return Response{}, apiErr
+			}
+		}
 		switch evType {
 		case "ping":
 			continue
-
-		case "error":
-			var errEv struct {
-				Error struct {
-					Type    string `json:"type"`
-					Message string `json:"message"`
-				} `json:"error"`
-			}
-			_ = json.Unmarshal([]byte(data), &errEv)
-			return Response{}, &APIError{
-				Kind:     classifyAnthropicEventError(errEv.Error.Type),
-				Protocol: ProtocolAnthropic,
-				Code:     RedactSecrets(errEv.Error.Type, secret),
-				Message:  RedactSecrets(firstNonEmpty(errEv.Error.Message, "stream error event"), secret),
-			}
 
 		case "message_start":
 			var ms struct {
@@ -1405,25 +1408,15 @@ func mapAnthropicStopReason(r string) StopReason {
 	}
 }
 
-func classifyAnthropicEventError(codes ...string) ErrorKind {
-	for _, raw := range codes {
-		c := strings.ToLower(strings.TrimSpace(raw))
-		if c == "" {
-			continue
-		}
-		if k, ok := classifyNumericStatusCode(c); ok {
-			return k
-		}
-		switch c {
-		case "authentication_error", "permission_error", "invalid_api_key":
-			return ErrKindAuth
-		case "rate_limit_error", "rate_limit_exceeded":
-			return ErrKindRateLimit
-		case "invalid_request_error", "not_found_error", "request_too_large", "context_length_exceeded":
-			return ErrKindBadRequest
-		case "api_error", "overloaded_error", "server_error":
-			return ErrKindServer
-		}
+func isAnthropicLifecycleEvent(evType string) bool {
+	switch evType {
+	case "ping", "message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop":
+		return true
+	default:
+		return false
 	}
-	return ErrKindStream
+}
+
+func classifyAnthropicEventError(codes ...string) ErrorKind {
+	return classifyProviderEventError(codes...)
 }

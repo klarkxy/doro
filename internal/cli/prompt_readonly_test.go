@@ -59,6 +59,7 @@ func TestDynamicSystemPromptCombinations(t *testing.T) {
 			"truncatedReason?",
 			"cd(dir)/pwd()",
 			"Promise.all",
+			"Reporting discipline:",
 		} {
 			if !strings.Contains(sp, want) {
 				t.Errorf("pure readonly prompt missing %q:\n%s", want, sp)
@@ -158,6 +159,8 @@ func TestDynamicSystemPromptCombinations(t *testing.T) {
 			".nothrow()",
 			"cd(dir)/pwd()",
 			"Promise.all",
+			"Workspace hygiene:",
+			"Reporting discipline:",
 			`require("mcp")`,
 			`require("mcp/docs")`,
 			`require("custom/helper")`,

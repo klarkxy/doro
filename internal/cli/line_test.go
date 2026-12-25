@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -843,5 +845,75 @@ func TestMergePreservedHistoryPrefix_SurvivesThinkingPruning(t *testing.T) {
 	// Turn 2: subsequent unchanged prefix message MUST still recover its Anthropic signature & BlockProvider.
 	if len(merged[3].ProviderPayloadsFor(llm.ProtocolAnthropic)) != 1 || merged[3].Blocks[0].Thinking.Signature != "sig-2" {
 		t.Fatalf("subsequent turn's Anthropic payloads were lost after earlier thinking prune: %+v", merged[3].Blocks)
+	}
+}
+
+func TestAgent_OpenAIJSONStreamRetryMidReplyGatewayError(t *testing.T) {
+	reqCount := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqCount++
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		writeChunk := func(data string) {
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if reqCount == 1 {
+			writeChunk(`{"model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{"content":"partial before drop"}}]}`)
+			writeChunk(`{"error":{"type":"api_error","message":"Remote magpie: connection lost mid-reply (http2: client connection lost)"}}`)
+			return
+		}
+		writeChunk(`{"model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{"content":"Recovered review summary."}}]}`)
+		writeChunk(`{"model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`)
+		writeChunk(`[DONE]`)
+	}))
+	defer srv.Close()
+
+	app, stdout, stderr := newTestApp("", mapEnv(map[string]string{
+		"DORO_API_KEY": "sk-test-cli-retry",
+	}))
+	code := app.Run([]string{
+		"-p", "summarize",
+		"--protocol", "openai",
+		"--base-url", srv.URL,
+		"--model", "deepseek-v4.1-flash",
+		"--json",
+	})
+	if code != ExitOK {
+		t.Fatalf("exit code = %d, want %d (stderr=%q stdout=%q)", code, ExitOK, stderr.String(), stdout.String())
+	}
+	if reqCount != 2 {
+		t.Fatalf("HTTP request count = %d, want 2", reqCount)
+	}
+
+	var sawRetry bool
+	var turnEnd *agent.TurnEndEvent
+	for _, line := range strings.Split(strings.TrimSpace(stdout.String()), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var ev agent.Event
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("invalid JSON line %q: %v", line, err)
+		}
+		if ev.Type == agent.EventStreamRetry && ev.StreamRetry != nil {
+			sawRetry = true
+			if ev.StreamRetry.Attempt != 1 || ev.StreamRetry.ErrorKind != llm.ErrKindServer || !ev.StreamRetry.HadPartialOutput {
+				t.Fatalf("unexpected stream_retry event: %+v", ev.StreamRetry)
+			}
+		}
+		if ev.Type == agent.EventTurnEnd && ev.TurnEnd != nil {
+			cp := *ev.TurnEnd
+			turnEnd = &cp
+		}
+	}
+	if !sawRetry {
+		t.Fatalf("expected stream_retry event in --json output:\n%s", stdout.String())
+	}
+	if turnEnd == nil || turnEnd.StopReason != agent.StopCompleted || turnEnd.FinalText != "Recovered review summary." {
+		t.Fatalf("unexpected turn_end: %+v", turnEnd)
 	}
 }

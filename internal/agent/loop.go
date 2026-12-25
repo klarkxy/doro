@@ -505,26 +505,32 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 		var limitTriggers []LimitReminderEvent
 
 		if stepReminderEv, ok := buildLimitReminder(upcomingStep, maxSteps); ok {
-			limitTriggers = append(limitTriggers, stepReminderEv)
-			if stepReminderEv.ToolsDisabled {
-				reqTools = nil
-				toolsDisabled = true
+			if !inRepairStep || stepReminderEv.ToolsDisabled {
+				limitTriggers = append(limitTriggers, stepReminderEv)
+				if stepReminderEv.ToolsDisabled {
+					reqTools = nil
+					toolsDisabled = true
+				}
 			}
 		}
 		if timeReminderEv, ok := buildTimeLimitReminder(upcomingStep, budget.MaxDuration, remainingDuration); ok {
-			limitTriggers = append(limitTriggers, timeReminderEv)
-			if timeReminderEv.ToolsDisabled {
-				reqTools = nil
-				toolsDisabled = true
+			if !inRepairStep || timeReminderEv.ToolsDisabled {
+				limitTriggers = append(limitTriggers, timeReminderEv)
+				if timeReminderEv.ToolsDisabled {
+					reqTools = nil
+					toolsDisabled = true
+				}
 			}
 		}
 		var hasTokenReminder bool
 		if tokenReminderEv, ok := buildTokenLimitReminder(upcomingStep, budget.MaxTotalTokens, usageAcc.BudgetedTokens(), usageAcc.Coverage()); ok {
 			hasTokenReminder = true
-			limitTriggers = append(limitTriggers, tokenReminderEv)
-			if tokenReminderEv.ToolsDisabled {
-				reqTools = nil
-				toolsDisabled = true
+			if !inRepairStep || tokenReminderEv.ToolsDisabled {
+				limitTriggers = append(limitTriggers, tokenReminderEv)
+				if tokenReminderEv.ToolsDisabled {
+					reqTools = nil
+					toolsDisabled = true
+				}
 			}
 		}
 

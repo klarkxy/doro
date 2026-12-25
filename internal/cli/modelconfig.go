@@ -28,6 +28,9 @@ var (
 	// ErrWorkspaceAPIKeyNotAllowed indicates a workspace .doro.json file attempted to set api_key.
 	ErrWorkspaceAPIKeyNotAllowed = errors.New("workspace .doro.json must not contain api_key")
 
+	// ErrWorkspaceBaseURLNotAllowed indicates a workspace .doro.json file attempted to set base_url.
+	ErrWorkspaceBaseURLNotAllowed = errors.New("workspace .doro.json must not configure base_url")
+
 	// ErrWorkspaceAllowlistNotAllowed indicates a workspace .doro.json file attempted to set guardrails.allowed_paths.
 	ErrWorkspaceAllowlistNotAllowed = errors.New("workspace .doro.json must not configure guardrails.allowed_paths")
 
@@ -501,7 +504,7 @@ type fileModelConfig struct {
 	Protocol       string                  `json:"protocol"`
 	Model          string                  `json:"model"`
 	Models         []string                `json:"models"`
-	BaseURL        string                  `json:"base_url"`
+	BaseURL        *string                 `json:"base_url"`
 	APIKey         *string                 `json:"api_key"`
 	MaxTokens      int                     `json:"max_tokens"`
 	ContextWindow  int                     `json:"context_window"`
@@ -681,7 +684,7 @@ func ResolveWorkspaceConfig(opts WorkspaceConfigOptions) (WorkspaceConfig, error
 	}
 
 	// Pass 2: always inspect optional workspace <PrimaryWorkDir>/.doro.json so
-	// forbidden keys (api_key, allowed_paths, workdirs, confine_workdir) are never
+	// forbidden keys (api_key, base_url, allowed_paths, workdirs, confine_workdir) are never
 	// bypassed when --config / DORO_CONFIG is set.
 	if primaryWD != "" {
 		wsFile := filepath.Join(primaryWD, ".doro.json")
@@ -708,7 +711,7 @@ func ResolveModelConfig(configPath string, getenv func(string) string) (ModelCon
 // ResolveModelConfigWithOptions resolves model settings from:
 //  1. Explicit --config / DORO_CONFIG file, or default config files in two passes:
 //     <UserConfigDir>/doro/config.json -> ~/.doro/config.json -> <EffectiveWorkDir>/.doro.json.
-//     Note: workspace <EffectiveWorkDir>/.doro.json must NOT contain api_key, workdirs,
+//     Note: workspace <EffectiveWorkDir>/.doro.json must NOT contain api_key, base_url, workdirs,
 //     confine_workdir, or guardrails.allowed_paths.
 //  2. Provider fallback env vars (ANTHROPIC_* / OPENAI_*) and DORO_* env vars.
 //  3. Explicit CLI flag overrides (--protocol, --base-url, --model, --max-tokens).
@@ -749,7 +752,7 @@ func ResolveModelConfigWithOptions(opts ModelConfigOptions) (ModelConfig, error)
 		}
 		cfg = loaded.model
 		// Still validate <PrimaryWorkDir>/.doro.json if present so forbidden
-		// api_key in a workspace config is never bypassed by --config / DORO_CONFIG.
+		// api_key or base_url in a workspace config is never bypassed by --config / DORO_CONFIG.
 		primaryWD := explicitWD
 		if primaryWD == "" && len(loaded.workspace.WorkDirs) > 0 {
 			primaryWD = loaded.workspace.WorkDirs[0]
@@ -1032,6 +1035,12 @@ func loadConfigFile(path string, isWorkspace, validateModelFields bool, userDefa
 				ErrWorkspaceAPIKeyNotAllowed, path, userDefaultPath,
 			)
 		}
+		if raw.BaseURL != nil {
+			return loadedConfigFile{}, fmt.Errorf(
+				"%w (%q): configure base_url in user-level config (~/.doro/config.json or %s) or set DORO_BASE_URL / --base-url instead",
+				ErrWorkspaceBaseURLNotAllowed, path, userDefaultPath,
+			)
+		}
 		if raw.Guardrails != nil && len(raw.Guardrails.AllowedPaths) > 0 {
 			return loadedConfigFile{}, fmt.Errorf(
 				"%w (%q): configure guardrails.allowed_paths in user-level config (~/.doro/config.json or %s) instead",
@@ -1127,6 +1136,10 @@ func loadConfigFile(path string, isWorkspace, validateModelFields bool, userDefa
 	if prov == "" {
 		prov = proto
 	}
+	baseURL := ""
+	if raw.BaseURL != nil {
+		baseURL = strings.TrimSpace(*raw.BaseURL)
+	}
 	apiKey := ""
 	if raw.APIKey != nil {
 		apiKey = strings.TrimSpace(*raw.APIKey)
@@ -1172,7 +1185,7 @@ func loadConfigFile(path string, isWorkspace, validateModelFields bool, userDefa
 			Protocol:      proto,
 			Model:         strings.TrimSpace(raw.Model),
 			Models:        appendUniqueStrings(nil, raw.Models...),
-			BaseURL:       strings.TrimSpace(raw.BaseURL),
+			BaseURL:       baseURL,
 			APIKey:        apiKey,
 			MaxTokens:     raw.MaxTokens,
 			ContextWindow: caps.ContextWindow,

@@ -1028,6 +1028,8 @@ func TestVerify_H10(t *testing.T) {
 
 	deleteEntered := make(chan struct{})
 	deleteRelease := make(chan struct{})
+	var deleteReleaseOnce sync.Once
+	releaseDelete := func() { deleteReleaseOnce.Do(func() { close(deleteRelease) }) }
 	var interceptDelete atomic.Bool
 
 	wrappedStore := &hHookedArchiveStore{
@@ -1035,7 +1037,11 @@ func TestVerify_H10(t *testing.T) {
 		onDelete: func(ctx context.Context, key host.SessionKey) error {
 			if interceptDelete.CompareAndSwap(true, false) {
 				close(deleteEntered)
-				<-deleteRelease
+				select {
+				case <-deleteRelease:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			}
 			return baseStore.Delete(ctx, key)
 		},
@@ -1056,6 +1062,7 @@ func TestVerify_H10(t *testing.T) {
 		t.Fatalf("NewManager 1: %v", err)
 	}
 	defer mgr1.Close()
+	t.Cleanup(releaseDelete)
 
 	ctx := context.Background()
 
@@ -1086,7 +1093,7 @@ func TestVerify_H10(t *testing.T) {
 	}()
 	// Release delete after a brief scheduling turn; tombstone holds concurrent submit until deletion completes.
 	runtimeYield()
-	close(deleteRelease)
+	releaseDelete()
 	if err := <-closeDone; err != nil {
 		t.Fatalf("CloseSession hot: %v", err)
 	}

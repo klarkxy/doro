@@ -14,10 +14,13 @@ package attribution
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/klarkxy/doro/verify/evidence"
 )
+
+var reTUIKeywords = regexp.MustCompile(`(?i)\b(?:ime|tui|readline)\b|bracketed paste|alt screen|terminal render`)
 
 // ReplayInput carries observed failure facts, actual model-received context,
 // public feedback, tool receipts, and optional reference-replay results used
@@ -293,8 +296,6 @@ func inferProductArea(in ReplayInput) evidence.AttributionCategory {
 	corpus.WriteString(in.Actual)
 	corpus.WriteByte(' ')
 	corpus.WriteString(in.Expected)
-	corpus.WriteByte(' ')
-	corpus.WriteString(in.ModelContext)
 	for _, fb := range in.PublicFeedback {
 		corpus.WriteByte(' ')
 		corpus.WriteString(fb)
@@ -308,7 +309,7 @@ func inferProductArea(in ReplayInput) evidence.AttributionCategory {
 	text := strings.ToLower(corpus.String())
 
 	switch {
-	case containsAny(text, "ime", "readline", "bracketed paste", "alt screen", "tui", "terminal render"):
+	case reTUIKeywords.MatchString(text):
 		return evidence.AttrDoroTUI
 	case containsAny(text, "mcp", "acp", "json-rpc", "jsonrpc", "sse", "wire protocol", "output_schema", "tool_use", "tool_result"):
 		return evidence.AttrDoroProtocol

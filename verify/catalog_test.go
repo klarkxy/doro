@@ -1051,6 +1051,8 @@ func TestVerify_EvidenceSanitizerAndReport(t *testing.T) {
 		PublicFeedback: []string{
 			`error at Z:\workspace\demo\tmp\x.js using doro_api_key=doro-synth-secret-999`,
 			`home path /home/dev/.ssh/id_rsa bearer=my-secret-token-abc`,
+			`header Authorization: Bearer eyJsynthBearerToken987654 at \\filesrv\share\vault\cfg.json`,
+			`generic token=raw-synth-tok-4321 key=plain-nonprefix-key-7777 in /workspace/demo/app.go`,
 		},
 		ToolReceipts: []evidence.PublicToolReceipt{
 			{
@@ -1111,6 +1113,11 @@ func TestVerify_EvidenceSanitizerAndReport(t *testing.T) {
 		`fake-secret-0001`,
 		`sk-ant-synthetic999999`,
 		`sk-openai-synthetic888`,
+		`eyJsynthBearerToken987654`,
+		`raw-synth-tok-4321`,
+		`plain-nonprefix-key-7777`,
+		`\\filesrv\share`,
+		`/workspace/demo`,
 		`PRIVATE CHAIN OF THOUGHT`,
 		`PRIVATE REASONING BLOCK`,
 	}

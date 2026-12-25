@@ -501,6 +501,16 @@ func validateRequest(stepNum int, stepName string, req llm.Request, lastReceipt 
 						return fail("req.Messages[%d] (tool_result) leaked forbidden content %q", i, forbidden)
 					}
 				}
+				for _, tc := range m.ToolCalls() {
+					if strings.Contains(tc.Name, forbidden) || strings.Contains(string(tc.Arguments), forbidden) {
+						return fail("req.Messages[%d] (tool_call) leaked forbidden content %q", i, forbidden)
+					}
+				}
+				for _, blk := range m.Blocks {
+					if blk.Type == llm.BlockProvider && blk.Provider != nil && strings.Contains(string(blk.Provider.Data), forbidden) {
+						return fail("req.Messages[%d] (provider_block) leaked forbidden content %q", i, forbidden)
+					}
+				}
 			}
 		}
 	}

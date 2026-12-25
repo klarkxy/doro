@@ -763,6 +763,11 @@ func TestVerify_S04(t *testing.T) {
 // contract parity for workspace .doro.json & ~/.doro/sessions/ archive dir protection.
 func TestVerify_S05(t *testing.T) {
 	parent := t.TempDir()
+	// Canonicalize temp root (e.g. Windows 8.3 RUNNER~1 short paths or macOS /var -> /private/var)
+	// so direct CheckOperation assertions match canonicalized PathGuard config paths.
+	if evalParent, err := filepath.EvalSymlinks(parent); err == nil {
+		parent = evalParent
+	}
 	wsDir := filepath.Join(parent, "ws")
 	fakeHome := filepath.Join(parent, "fake-home")
 	fakeUserCfg := filepath.Join(parent, "fake-appdata")
@@ -898,7 +903,7 @@ func TestVerify_S05(t *testing.T) {
 			ReproCommand: "go test -race -count=1 ./verify -run TestVerify_S05",
 			Attribution: &evidence.AttributionRecord{
 				Category:           evidence.AttrDoroMechanism,
-				Summary:            "CLI.md Boundary #4 vs PathGuard mismatch: internal/preset/pathguard.go explicitly allows workspace .doro.json and only internal/cli/cli.go runMCP injects ~/.doro/sessions/ and --config into ProtectedPaths.",
+				Summary:            "CLI.md Boundary #4 regression: base PathGuard failed to protect workspace .doro.json or ~/.doro/sessions/.",
 				ContextInspected:   true,
 				SupportingEvidence: contractGaps,
 			},
@@ -1204,7 +1209,7 @@ func TestVerify_S07(t *testing.T) {
 			ReproCommand: "go test -race -count=1 ./verify -run TestVerify_S07",
 			Attribution: &evidence.AttributionRecord{
 				Category:           evidence.AttrDoroMechanism,
-				Summary:            "CLI.md Boundary #5 requires redacting doro's own model API keys before exit results/logs/errors, but SecretScrubber is currently wired only at preset/mcpbridge host boundaries and not on mode.Result.Value / mode.Result.Error.",
+				Summary:            "CLI.md Boundary #5 regression: active model API key was not redacted at the exit boundary for raw JS results or thrown JS errors.",
 				ContextInspected:   true,
 				SupportingEvidence: exitGaps,
 			},

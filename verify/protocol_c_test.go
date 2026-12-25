@@ -1148,6 +1148,11 @@ func TestVerify_C07(t *testing.T) {
 		_ = s2cW.Close()
 		serveDone <- err
 	}()
+	t.Cleanup(func() {
+		_ = c2sW.Close()
+		_ = s2cR.Close()
+		_ = srv.Close()
+	})
 	cc := acpsdk.NewClientSideConnection(&verifyACPClient{}, c2sW, s2cR)
 	cc.SetLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if _, err := cc.Initialize(ctx, acpsdk.InitializeRequest{ProtocolVersion: acpsdk.ProtocolVersionNumber}); err != nil {

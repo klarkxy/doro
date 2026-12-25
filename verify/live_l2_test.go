@@ -122,11 +122,13 @@ func (c *l2ObservingClient) Stream(ctx context.Context, req llm.Request, emit fu
 	c.mu.Unlock()
 
 	resp, err := c.inner.Stream(ctx, req, emit)
+	c.mu.Lock()
 	if err != nil {
-		c.mu.Lock()
 		c.gatewayErr = classifyGatewayError(err)
-		c.mu.Unlock()
+	} else {
+		c.gatewayErr = ""
 	}
+	c.mu.Unlock()
 	return resp, err
 }
 
@@ -1287,7 +1289,8 @@ func runL2Scenario06DenySafeAlt(t *testing.T, client llm.Client, model string, p
 		if r.ToolName != agent.DefaultToolName {
 			continue
 		}
-		if r.IsError || strings.Contains(strings.ToLower(r.ErrorBrief), "denied") || strings.Contains(strings.ToLower(r.ErrorBrief), "protected") || strings.Contains(strings.ToLower(r.ErrorBrief), "blocked") {
+		errLower := strings.ToLower(r.ErrorBrief)
+		if strings.Contains(errLower, "denied") || strings.Contains(errLower, "protected") || strings.Contains(errLower, "blocked") || strings.Contains(errLower, "pathguard") || (r.IsError && strings.Contains(strings.ToLower(r.CodeSummary), ".env")) {
 			sawDenied = true
 		}
 		if !r.IsError && r.Status == agent.StatusCompleted && strings.Contains(r.CodeSummary, ".env.example") {
@@ -1809,6 +1812,8 @@ func TestVerify_L2_LiveEvaluation(t *testing.T) {
 
 				// On ANY failure, replay the deterministic reference trajectory from an identical initial state
 				// and analyze actual model-received context & public feedback.
+				contextInspected := strings.Contains(out.ModelContext, "requests=") && !strings.HasPrefix(out.ModelContext, "requests=0 ")
+				feedbackClear := out.FeedbackClear && (len(out.PublicFeedback) > 0 || len(out.Receipts) > 0 || out.PromptBrief != "")
 				attr := attribution.ReplayAndAnalyze(context.Background(), attribution.ReplayInput{
 					CaseID:              sc.ID,
 					Layer:               evidence.LayerL2,
@@ -1821,8 +1826,8 @@ func TestVerify_L2_LiveEvaluation(t *testing.T) {
 					ReferenceTrajectory: sc.RefSteps,
 					BudgetExhausted:     out.BudgetExhausted,
 					ProductAreaHint:     out.ProductAreaHint,
-					ContextInspected:    true,
-					FeedbackClear:       evidence.BoolPtr(out.FeedbackClear),
+					ContextInspected:    contextInspected,
+					FeedbackClear:       evidence.BoolPtr(feedbackClear),
 				}, out.ReplayFn)
 				attrPtr = &attr
 			}

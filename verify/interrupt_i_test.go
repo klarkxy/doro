@@ -453,6 +453,9 @@ func TestVerify_I05(t *testing.T) {
 	release := make(chan struct{})
 	finished := make(chan struct{})
 	var startOnce sync.Once
+	var releaseOnce sync.Once
+	releaseStuck := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseStuck)
 
 	reg := mode.NewStaticRegistry(nil)
 	if err := reg.RegisterNative("stuck", map[string]any{
@@ -501,7 +504,7 @@ func TestVerify_I05(t *testing.T) {
 		t.Fatalf("expected hard VM destroy + StateArchived, got %+v", rStuck)
 	}
 
-	close(release)
+	releaseStuck()
 	iWaitCh(t, finished, "detached stuck sync goroutine exit")
 
 	// Next turn wakes fresh VM generation 2, old heap cleared, logical session ID & history preserved!

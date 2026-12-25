@@ -17,14 +17,15 @@ const SchemaVersion = "doro-verify-evidence/v1"
 const maxFieldRunes = 600
 
 var (
-	// Strip Windows drive paths like C:\Users\..., D:\workspace\..., etc.
-	reWinAbsPath = regexp.MustCompile(`(?i)[A-Z]:[\\/][^\s"'` + "`" + `,;)}\]]+`)
+	// Strip Windows drive paths like C:\Users\..., D:\workspace\..., and UNC paths like \\server\share\...
+	reWinAbsPath = regexp.MustCompile(`(?i)(?:[A-Z]:[\\/]|\\\\[^\\/\s"'` + "`" + `,;)}\]]+\\)[^\s"'` + "`" + `,;)}\]]+`)
 	// Strip POSIX home / tmp / workspace paths.
-	reUnixAbsPath = regexp.MustCompile(`(?:/(?:Users|home|tmp|var|etc|mnt|root)/[^\s"'` + "`" + `,;)}\]]+)`)
-	// Strip common API key / bearer token patterns (real or synthetic).
+	reUnixAbsPath = regexp.MustCompile(`(?:/(?:Users|home|tmp|var|etc|mnt|root|workspace)/[^\s"'` + "`" + `,;)}\]]+)`)
+	// Strip common API key / bearer token / secret assignment patterns (real or synthetic).
 	reSecretPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)\b(sk-[a-z0-9_-]{8,})`),
-		regexp.MustCompile(`(?i)(anthropic[_-]?api[_-]?key|openai[_-]?api[_-]?key|doro[_-]?api[_-]?key|gemini[_-]?api[_-]?key|bearer)\s*[:=]\s*[^\s"',;}\]]+`),
+		regexp.MustCompile(`(?i)\bbearer\s+[a-z0-9._~+/=-]{6,}`),
+		regexp.MustCompile(`(?i)\b([a-z0-9_-]*(?:api[_-]?key|secret|token|password|passwd|auth[_-]?key|private[_-]?key)|key|bearer)\s*[:=]\s*[^\s"',;}\]]+`),
 		regexp.MustCompile(`(?i)(doro-synth-secret-[a-z0-9_-]+|fake-secret-[a-z0-9_-]+)`),
 	}
 )

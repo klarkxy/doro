@@ -343,6 +343,22 @@ func TestReplayAndAnalyze_AndSanitization(t *testing.T) {
 			t.Fatalf("attribution record leaked raw path or secret: %q", joined)
 		}
 	})
+
+	t.Run("runtime_error_and_timeout_not_misclassified_as_tui", func(t *testing.T) {
+		rec := Analyze(ReplayInput{
+			CaseID:           "W07",
+			Layer:            evidence.LayerL0,
+			Expected:         "script finishes cleanly within timeout",
+			Actual:           "status=runtime_error after execution timeout",
+			PublicFeedback:   []string{"runtime_error: execution time exceeded"},
+			ReplayMatchedRef: evidence.BoolPtr(false),
+			ContextInspected: true,
+			FeedbackClear:    evidence.BoolPtr(true),
+		})
+		if rec.Category != evidence.AttrDoroMechanism {
+			t.Fatalf("category = %q, want %q (runtime/timeout must not match 'ime' as doro_tui)", rec.Category, evidence.AttrDoroMechanism)
+		}
+	})
 }
 
 func TestCompareTrajectories(t *testing.T) {

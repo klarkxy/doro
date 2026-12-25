@@ -16,6 +16,7 @@ jobs:
   ci:
     name: ci
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -200,3 +201,11 @@ jobs:
           DORO_VERIFY_COMMIT: ${{ github.sha }}
           DORO_VERIFY_EVIDENCE_OUT: ${{ runner.temp }}/doro-verify-evidence.json
         run: go test -count=1 -timeout 10m ./verify/...
+
+      - name: Upload verification evidence report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: doro-verify-evidence-${{ matrix.os }}
+          path: ${{ runner.temp }}/doro-verify-evidence.json
+          if-no-files-found: ignore

@@ -684,7 +684,7 @@ func ResolveWorkspaceConfig(opts WorkspaceConfigOptions) (WorkspaceConfig, error
 	}
 
 	// Pass 2: always inspect optional workspace <PrimaryWorkDir>/.doro.json so
-	// forbidden keys (api_key, base_url, allowed_paths, workdirs, confine_workdir) are never
+	// forbidden keys (api_key, allowed_paths, workdirs, confine_workdir) are never
 	// bypassed when --config / DORO_CONFIG is set.
 	if primaryWD != "" {
 		wsFile := filepath.Join(primaryWD, ".doro.json")
@@ -1035,7 +1035,7 @@ func loadConfigFile(path string, isWorkspace, validateModelFields bool, userDefa
 				ErrWorkspaceAPIKeyNotAllowed, path, userDefaultPath,
 			)
 		}
-		if raw.BaseURL != nil {
+		if validateModelFields && raw.BaseURL != nil {
 			return loadedConfigFile{}, fmt.Errorf(
 				"%w (%q): configure base_url in user-level config (~/.doro/config.json or %s) or set DORO_BASE_URL / --base-url instead",
 				ErrWorkspaceBaseURLNotAllowed, path, userDefaultPath,

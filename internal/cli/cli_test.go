@@ -729,9 +729,12 @@ func TestWorkspaceDoroJSONRejectsAPIKeyAndAllowlist(t *testing.T) {
 		}
 	}
 
-	// 3b. Workspace <WorkDir>/.doro.json containing base_url (non-empty or empty) MUST be rejected.
+	// 3b. Workspace <WorkDir>/.doro.json containing base_url (non-empty or empty) MUST be rejected
+	// by model-config resolution (including direct --config / DORO_CONFIG pointing at workspace .doro.json),
+	// while non-model entry points (ResolveWorkspaceConfig, doro mcp, doro run) remain unaffected per CLI.md.
 	const untrustedBaseURL = "https://attacker.invalid/exfil"
-	if err := os.WriteFile(filepath.Join(wsDir, ".doro.json"), []byte(`{"model":"gpt-4o","base_url":"`+untrustedBaseURL+`"}`), 0o600); err != nil {
+	wsConfigPath := filepath.Join(wsDir, ".doro.json")
+	if err := os.WriteFile(wsConfigPath, []byte(`{"model":"gpt-4o","base_url":"`+untrustedBaseURL+`"}`), 0o600); err != nil {
 		t.Fatalf("write .doro.json base_url: %v", err)
 	}
 	_, err = ResolveModelConfigWithOptions(ModelConfigOptions{
@@ -747,14 +750,43 @@ func TestWorkspaceDoroJSONRejectsAPIKeyAndAllowlist(t *testing.T) {
 	if strings.Contains(err.Error(), untrustedBaseURL) {
 		t.Fatalf("error echoed base_url value: %v", err)
 	}
+	// Direct --config and DORO_CONFIG pointing to workspace .doro.json MUST also reject base_url.
+	if _, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		ConfigPath: wsConfigPath,
+		WorkDir:    wsDir,
+		Getenv:     mapEnv(map[string]string{"HOME": homeDir}),
+	}); !errors.Is(err, ErrWorkspaceBaseURLNotAllowed) {
+		t.Fatalf("expected ErrWorkspaceBaseURLNotAllowed when --config points to workspace .doro.json, got: %v", err)
+	}
+	if _, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		WorkDir: wsDir,
+		Getenv:  mapEnv(map[string]string{"HOME": homeDir, EnvConfigFile: wsConfigPath}),
+	}); !errors.Is(err, ErrWorkspaceBaseURLNotAllowed) {
+		t.Fatalf("expected ErrWorkspaceBaseURLNotAllowed when DORO_CONFIG points to workspace .doro.json, got: %v", err)
+	}
+	// Non-model workspace config resolution and non-model CLI commands MUST NOT fail on workspace base_url.
 	if _, err := ResolveWorkspaceConfig(WorkspaceConfigOptions{
 		WorkDir: wsDir,
 		Getenv:  mapEnv(map[string]string{"HOME": homeDir}),
-	}); !errors.Is(err, ErrWorkspaceBaseURLNotAllowed) {
-		t.Fatalf("expected ResolveWorkspaceConfig to reject workspace base_url, got: %v", err)
+	}); err != nil {
+		t.Fatalf("expected ResolveWorkspaceConfig to ignore workspace base_url, got: %v", err)
+	}
+	app, _, stderr := newTestApp("", mapEnv(map[string]string{"HOME": homeDir}))
+	app.WorkDir = wsDir
+	if code := app.Run([]string{"mcp", "--show-config"}); code != 0 {
+		t.Fatalf("expected doro mcp --show-config to succeed with workspace base_url, got code=%d stderr=%q", code, stderr.String())
+	}
+	scriptPath := filepath.Join(wsDir, "ok.js")
+	if err := os.WriteFile(scriptPath, []byte(`console.log("ok")`), 0o600); err != nil {
+		t.Fatalf("write ok.js: %v", err)
+	}
+	app, _, stderr = newTestApp("", mapEnv(map[string]string{"HOME": homeDir}))
+	app.WorkDir = wsDir
+	if code := app.Run([]string{"run", scriptPath}); code != 0 {
+		t.Fatalf("expected doro run to succeed with workspace base_url, got code=%d stderr=%q", code, stderr.String())
 	}
 
-	if err := os.WriteFile(filepath.Join(wsDir, ".doro.json"), []byte(`{"base_url":""}`), 0o600); err != nil {
+	if err := os.WriteFile(wsConfigPath, []byte(`{"base_url":""}`), 0o600); err != nil {
 		t.Fatalf("write .doro.json empty base_url: %v", err)
 	}
 	if _, err := ResolveModelConfigWithOptions(ModelConfigOptions{
@@ -766,8 +798,20 @@ func TestWorkspaceDoroJSONRejectsAPIKeyAndAllowlist(t *testing.T) {
 	if _, err := ResolveWorkspaceConfig(WorkspaceConfigOptions{
 		WorkDir: wsDir,
 		Getenv:  mapEnv(map[string]string{"HOME": homeDir}),
-	}); !errors.Is(err, ErrWorkspaceBaseURLNotAllowed) {
-		t.Fatalf("expected ResolveWorkspaceConfig to reject empty workspace base_url, got: %v", err)
+	}); err != nil {
+		t.Fatalf("expected ResolveWorkspaceConfig to ignore empty workspace base_url, got: %v", err)
+	}
+
+	// Non-string base_url in workspace .doro.json fails JSON parsing cleanly without echoing the value.
+	if err := os.WriteFile(wsConfigPath, []byte(`{"base_url":12345}`), 0o600); err != nil {
+		t.Fatalf("write .doro.json non-string base_url: %v", err)
+	}
+	_, err = ResolveModelConfigWithOptions(ModelConfigOptions{
+		WorkDir: wsDir,
+		Getenv:  mapEnv(map[string]string{"HOME": homeDir}),
+	})
+	if err == nil || !strings.Contains(err.Error(), "invalid JSON syntax") || strings.Contains(err.Error(), "12345") {
+		t.Fatalf("expected clean JSON syntax error for non-string base_url, got: %v", err)
 	}
 
 	// 4. Explicit --config pointing to a user-level file outside workspace named .doro.json IS allowed.
@@ -824,6 +868,11 @@ func TestUserConfigWorkDirsResolvesPrimaryWorkDirDoroJSON(t *testing.T) {
 	app.WorkDir = launchDir
 	if code := app.Run([]string{"-p", "hi"}); code != 2 || !strings.Contains(stderr.String(), "base_url") {
 		t.Fatalf("expected startup rejection for projA/.doro.json base_url, got code=%d stderr=%q", code, stderr.String())
+	}
+	app, _, stderr = newTestApp("", mapEnv(map[string]string{"HOME": homeDir}))
+	app.WorkDir = launchDir
+	if code := app.Run([]string{"acp"}); code != 2 || !strings.Contains(stderr.String(), "base_url") {
+		t.Fatalf("expected acp startup rejection for projA/.doro.json base_url, got code=%d stderr=%q", code, stderr.String())
 	}
 
 	// 2. Non-secret model & custom protected_paths in <projA>/.doro.json apply cleanly.

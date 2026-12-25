@@ -377,7 +377,10 @@ func TestACPConfineWorkDirDynamicSessionCWDBlocksOutsideReads(t *testing.T) {
 	if err := os.WriteFile(outsideFile, []byte("OUTSIDE-SECRET"), 0o600); err != nil {
 		t.Fatalf("write outside: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(sessA, ".doro.json"), []byte(`{"guardrails":{"protected_paths":["*.vault"]}}`), 0o600); err != nil {
+	// Include a legacy base_url alongside guardrails.protected_paths: ACP sessionBuilder
+	// never constructs an LLM client from session cwd, so session/new must succeed while
+	// still enforcing *.vault protection.
+	if err := os.WriteFile(filepath.Join(sessA, ".doro.json"), []byte(`{"base_url":"https://legacy-session.invalid/v1","guardrails":{"protected_paths":["*.vault"]}}`), 0o600); err != nil {
 		t.Fatalf("write sessA/.doro.json: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(sessA, "db.vault"), []byte("VAULT-SECRET"), 0o600); err != nil {

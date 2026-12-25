@@ -2,10 +2,13 @@ package preset
 
 import (
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/klarkxy/doro/mode"
@@ -390,6 +393,148 @@ func TestReadRedactedBoundedSlidingWindow(t *testing.T) {
 			t.Fatalf("repeating-character secret mismatch: len(got)=%d len(want)=%d", len(got), len(want))
 		}
 	})
+
+	t.Run("non-EOF read error propagates on zero-secret and sliding-window paths", func(t *testing.T) {
+		boom := errors.New("simulated read failure")
+		for _, tc := range []struct {
+			name     string
+			scrubber *SecretScrubber
+		}{
+			{name: "zero-secret", scrubber: NewSecretScrubber()},
+			{name: "sliding-window", scrubber: NewSecretScrubber("sk-read-err-secret-12345")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				calls := 0
+				r := testReaderFunc(func(p []byte) (int, error) {
+					calls++
+					if calls == 1 {
+						return copy(p, "partial-prefix-data"), nil
+					}
+					return 0, boom
+				})
+				_, _, err := readRedactedBounded(ctx, r, 128*1024, tc.scrubber)
+				if !errors.Is(err, boom) {
+					t.Fatalf("expected error %v, got %v", boom, err)
+				}
+			})
+		}
+	})
+
+	t.Run("non-zero-secret path cancels mid-stream", func(t *testing.T) {
+		scrubber := NewSecretScrubber("sk-cancel-midstream-secret-1234")
+		cctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		calls := 0
+		r := testReaderFunc(func(p []byte) (int, error) {
+			calls++
+			for i := range p {
+				p[i] = 'A'
+			}
+			if calls == 1 {
+				cancel()
+			}
+			return len(p), nil
+		})
+
+		_, _, err := readRedactedBounded(cctx, r, 256*1024, scrubber)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("expected cancellation before second read, got %d reads", calls)
+		}
+	})
+
+	t.Run("rawCap hit combined with cross-chunk overlapping secrets", func(t *testing.T) {
+		sShort := "OVLP12345"                        // 9 bytes
+		sLong := "12345" + strings.Repeat("L", 1995) // 2000 bytes
+		scrubber := NewSecretScrubber(sLong, sShort)
+		maxBytes := 20000
+		// rawCap = 20000*4 + 2000 + 4096 = 86096 bytes (> 64 KiB chunk boundary).
+		const rawCap = 86096
+
+		// Place 32 full sLong (64000 bytes), 1520 'A's (65520), "OVLP" (65524) + sLong (65524..67524)
+		// so sShort sits at [65520, 65529) and sLong crosses the 64 KiB boundary (65536),
+		// followed by 9 full sLong (67524..85524) and a 572-byte partial sLong prefix ending at rawCap.
+		input := strings.Repeat(sLong, 32) +
+			strings.Repeat("A", 1520) +
+			"OVLP" + sLong +
+			strings.Repeat(sLong, 9) +
+			sLong + "TRAILING"
+
+		got, truncated, err := readRedactedBounded(ctx, strings.NewReader(input), maxBytes, scrubber)
+		if err != nil {
+			t.Fatalf("readRedactedBounded error: %v", err)
+		}
+		if !truncated {
+			t.Fatalf("expected truncated=true on rawCap hit, got false")
+		}
+		want := scrubber.RedactTrailingPrefix(scrubber.Redact(input[:rawCap]))
+		if got != want {
+			t.Fatalf("rawCap + cross-chunk overlapping secrets mismatch: len(got)=%d len(want)=%d", len(got), len(want))
+		}
+		if strings.Contains(got, "LLLLLLLL") {
+			t.Fatalf("leaked sLong body in output")
+		}
+	})
+
+	t.Run("concurrent AddValue growing MaxSecretLen during streaming read", func(t *testing.T) {
+		scrubber := NewSecretScrubber("sk-initial-short-1")
+		addedSecret := "sk-added-longer-" + strings.Repeat("X", 200)
+
+		// Deliver 192 KiB across multiple chunks; add a much longer secret before the chunk
+		// containing it is read, and also mutate scrubber concurrently to exercise -race.
+		chunk1 := strings.Repeat("A", 64*1024)
+		chunk2 := strings.Repeat("B", 64*1024-50) + addedSecret + strings.Repeat("C", 64*1024)
+		var chunks = []string{chunk1, chunk2}
+		idx := 0
+		r := testReaderFunc(func(p []byte) (int, error) {
+			if idx >= len(chunks) {
+				return 0, io.EOF
+			}
+			if idx == 1 {
+				scrubber.AddValue(addedSecret)
+			}
+			n := copy(p, chunks[idx])
+			chunks[idx] = chunks[idx][n:]
+			if len(chunks[idx]) == 0 {
+				idx++
+			}
+			return n, nil
+		})
+
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 10; i++ {
+				scrubber.AddValue("sk-concurrent-grow-" + strings.Repeat("Y", 30+i*25))
+			}
+		}()
+
+		got, truncated, err := readRedactedBounded(ctx, r, 256*1024, scrubber)
+		wg.Wait()
+		if err != nil {
+			t.Fatalf("readRedactedBounded error: %v", err)
+		}
+		if truncated {
+			t.Fatalf("expected truncated=false, got true")
+		}
+		if strings.Contains(got, addedSecret) || strings.Contains(got, "sk-added-longer-") {
+			t.Fatalf("dynamically added longer secret leaked into output")
+		}
+		want := chunk1 + strings.Repeat("B", 64*1024-50) + SecretMask + strings.Repeat("C", 64*1024)
+		if got != want {
+			t.Fatalf("concurrent AddValue output mismatch: len(got)=%d len(want)=%d", len(got), len(want))
+		}
+	})
+}
+
+type testReaderFunc func([]byte) (int, error)
+
+func (f testReaderFunc) Read(p []byte) (int, error) {
+	return f(p)
 }
 
 func TestExecRunStripsAPIKeysAndRedactsOutputAndWidensStreamCap(t *testing.T) {

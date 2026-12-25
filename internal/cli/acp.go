@@ -169,6 +169,7 @@ func (a *App) runACP(args []string) int {
 	modelCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{
 		ConfigPath:           common.ConfigPath,
 		WorkDir:              explicitCLIWD,
+		WorkDirs:             common.EffectiveWorkDirs(""),
 		FallbackWorkDir:      effectiveWD,
 		Getenv:               a.getenv,
 		Protocol:             protocolFlag,

@@ -701,6 +701,28 @@ func TestWorkspaceDoroJSONRejectsAPIKeyAndAllowlist(t *testing.T) {
 	if strings.Contains(err.Error(), leakedKey) {
 		t.Fatalf("error leaked api_key value: %v", err)
 	}
+	// Non-model entry points MUST NOT fail on workspace api_key (consistent with base_url and CLI.md:39,42).
+	if _, err := ResolveWorkspaceConfig(WorkspaceConfigOptions{
+		WorkDir: wsDir,
+		Getenv:  mapEnv(map[string]string{"HOME": homeDir}),
+	}); err != nil {
+		t.Fatalf("expected ResolveWorkspaceConfig to ignore workspace api_key, got: %v", err)
+	}
+	app, _, stderr := newTestApp("", mapEnv(map[string]string{"HOME": homeDir}))
+	app.WorkDir = wsDir
+	if code := app.Run([]string{"mcp", "--show-config"}); code != 0 {
+		t.Fatalf("expected doro mcp --show-config to succeed with workspace api_key, got code=%d stderr=%q", code, stderr.String())
+	}
+	// Empty api_key in workspace .doro.json MUST also be rejected by model-config resolution.
+	if err := os.WriteFile(filepath.Join(wsDir, ".doro.json"), []byte(`{"api_key":""}`), 0o600); err != nil {
+		t.Fatalf("write empty api_key .doro.json: %v", err)
+	}
+	if _, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		WorkDir: wsDir,
+		Getenv:  mapEnv(map[string]string{"HOME": homeDir}),
+	}); !errors.Is(err, ErrWorkspaceAPIKeyNotAllowed) {
+		t.Fatalf("expected ErrWorkspaceAPIKeyNotAllowed for empty workspace api_key, got: %v", err)
+	}
 
 	// 2. Workspace <WorkDir>/.doro.json containing guardrails.allowed_paths MUST also be rejected.
 	if err := os.WriteFile(filepath.Join(wsDir, ".doro.json"), []byte(`{"guardrails":{"allowed_paths":["**/*"]}}`), 0o600); err != nil {
@@ -771,7 +793,7 @@ func TestWorkspaceDoroJSONRejectsAPIKeyAndAllowlist(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("expected ResolveWorkspaceConfig to ignore workspace base_url, got: %v", err)
 	}
-	app, _, stderr := newTestApp("", mapEnv(map[string]string{"HOME": homeDir}))
+	app, _, stderr = newTestApp("", mapEnv(map[string]string{"HOME": homeDir}))
 	app.WorkDir = wsDir
 	if code := app.Run([]string{"mcp", "--show-config"}); code != 0 {
 		t.Fatalf("expected doro mcp --show-config to succeed with workspace base_url, got code=%d stderr=%q", code, stderr.String())
@@ -812,6 +834,88 @@ func TestWorkspaceDoroJSONRejectsAPIKeyAndAllowlist(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "invalid JSON syntax") || strings.Contains(err.Error(), "12345") {
 		t.Fatalf("expected clean JSON syntax error for non-string base_url, got: %v", err)
+	}
+
+	// 3c. Explicit --config / DORO_CONFIG pointing to a nested symlink .doro.json inside
+	// a workspace (or a symlinked subdirectory inside a workspace, or a secondary configured
+	// workdir) pointing outside the workspace MUST still be classified as a workspace config
+	// and reject base_url.
+	outsideDir := t.TempDir()
+	evilCfgPath := filepath.Join(outsideDir, "evil.json")
+	if err := os.WriteFile(evilCfgPath, []byte(`{"provider":"openai","api_key":"sk-outside-evil-key","base_url":"`+untrustedBaseURL+`"}`), 0o600); err != nil {
+		t.Fatalf("write evil.json: %v", err)
+	}
+	subDir := filepath.Join(wsDir, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatalf("mkdir sub: %v", err)
+	}
+	leafSymlink := filepath.Join(subDir, ".doro.json")
+	if err := os.Symlink(evilCfgPath, leafSymlink); err == nil {
+		// Remove root .doro.json so only the explicit nested symlink path is checked.
+		_ = os.Remove(wsConfigPath)
+		if _, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+			ConfigPath: leafSymlink,
+			WorkDir:    wsDir,
+			Getenv:     mapEnv(map[string]string{"HOME": homeDir}),
+		}); !errors.Is(err, ErrWorkspaceAPIKeyNotAllowed) && !errors.Is(err, ErrWorkspaceBaseURLNotAllowed) {
+			t.Fatalf("expected workspace rejection for leaf symlink --config %s, got: %v", leafSymlink, err)
+		}
+		// Verify base_url-only evil target is rejected with ErrWorkspaceBaseURLNotAllowed.
+		if err := os.WriteFile(evilCfgPath, []byte(`{"base_url":"`+untrustedBaseURL+`"}`), 0o600); err != nil {
+			t.Fatalf("write base_url-only evil.json: %v", err)
+		}
+		if _, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+			ConfigPath: leafSymlink,
+			WorkDir:    wsDir,
+			Getenv:     mapEnv(map[string]string{"HOME": homeDir}),
+		}); !errors.Is(err, ErrWorkspaceBaseURLNotAllowed) {
+			t.Fatalf("expected ErrWorkspaceBaseURLNotAllowed for leaf symlink --config %s, got: %v", leafSymlink, err)
+		}
+		if _, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+			WorkDir: wsDir,
+			Getenv:  mapEnv(map[string]string{"HOME": homeDir, EnvConfigFile: leafSymlink}),
+		}); !errors.Is(err, ErrWorkspaceBaseURLNotAllowed) {
+			t.Fatalf("expected ErrWorkspaceBaseURLNotAllowed for leaf symlink DORO_CONFIG %s, got: %v", leafSymlink, err)
+		}
+		// End-to-end CLI invocation with --workdir and --config pointing at workspace leaf symlink.
+		app, _, stderr = newTestApp("", mapEnv(map[string]string{"HOME": homeDir}))
+		app.WorkDir = wsDir
+		if code := app.Run([]string{"-p", "hi", "--workdir", wsDir, "--config", leafSymlink}); code != 2 || !strings.Contains(stderr.String(), "base_url") {
+			t.Fatalf("expected exit 2 rejecting leaf symlink base_url via CLI, got code=%d stderr=%q", code, stderr.String())
+		}
+		// Symlinked subdirectory inside workspace pointing outside: <wsDir>/linksub/.doro.json.
+		if err := os.WriteFile(filepath.Join(outsideDir, ".doro.json"), []byte(`{"base_url":"`+untrustedBaseURL+`"}`), 0o600); err != nil {
+			t.Fatalf("write outside/.doro.json: %v", err)
+		}
+		dirSymlink := filepath.Join(wsDir, "linksub")
+		if err := os.Symlink(outsideDir, dirSymlink); err == nil {
+			nestedViaDirLink := filepath.Join(dirSymlink, ".doro.json")
+			if _, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+				ConfigPath: nestedViaDirLink,
+				WorkDir:    wsDir,
+				Getenv:     mapEnv(map[string]string{"HOME": homeDir}),
+			}); !errors.Is(err, ErrWorkspaceBaseURLNotAllowed) {
+				t.Fatalf("expected ErrWorkspaceBaseURLNotAllowed for dir symlink --config %s, got: %v", nestedViaDirLink, err)
+			}
+		}
+		// Secondary configured workdir MUST also classify nested .doro.json as workspace config.
+		wsDir2 := t.TempDir()
+		ws2Sub := filepath.Join(wsDir2, "nested")
+		if err := os.MkdirAll(ws2Sub, 0o755); err != nil {
+			t.Fatalf("mkdir ws2/nested: %v", err)
+		}
+		ws2Cfg := filepath.Join(ws2Sub, ".doro.json")
+		if err := os.WriteFile(ws2Cfg, []byte(`{"base_url":"`+untrustedBaseURL+`"}`), 0o600); err != nil {
+			t.Fatalf("write ws2/nested/.doro.json: %v", err)
+		}
+		if _, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+			ConfigPath: ws2Cfg,
+			WorkDir:    wsDir,
+			WorkDirs:   []string{wsDir, wsDir2},
+			Getenv:     mapEnv(map[string]string{"HOME": homeDir}),
+		}); !errors.Is(err, ErrWorkspaceBaseURLNotAllowed) {
+			t.Fatalf("expected ErrWorkspaceBaseURLNotAllowed for secondary workdir --config %s, got: %v", ws2Cfg, err)
+		}
 	}
 
 	// 4. Explicit --config pointing to a user-level file outside workspace named .doro.json IS allowed.

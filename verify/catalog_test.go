@@ -1263,4 +1263,30 @@ func TestVerify_EvidenceSanitizerAndReport(t *testing.T) {
 	if catRep.Attribution[evidence.AttrUnknown] != 1 {
 		t.Errorf("unattributed Fail should default to AttrUnknown=1, got %+v", catRep.Attribution)
 	}
+
+	// 4. Verify HasFailedRecord distinguishes entry Pass vs Fail for shared (ID, Layer, RunIndex),
+	// concrete attribution overrides AttrUnknown on tied Fail precedence, and disallowed layer
+	// records do not mark CoveredCanonical.
+	edgeRec := evidence.NewRecorder("abc1234")
+	edgeRec.Record(evidence.Record{ID: "P02", Layer: evidence.LayerL1, RunIndex: 1, Status: evidence.StatusPass, Env: evidence.EnvSnapshot{Entry: "window"}})
+	if edgeRec.HasFailedRecord("P02", evidence.LayerL1, 1, "cli-window") {
+		t.Errorf("HasFailedRecord must be false when only another entry passed")
+	}
+	edgeRec.Record(evidence.Record{ID: "P02", Layer: evidence.LayerL1, RunIndex: 1, Status: evidence.StatusFail, Env: evidence.EnvSnapshot{Entry: "cli-window"}})
+	if !edgeRec.HasFailedRecord("P02", evidence.LayerL1, 1, "cli-window") {
+		t.Errorf("HasFailedRecord must be true after StatusFail for matching entry")
+	}
+	edgeRec.Record(evidence.Record{
+		ID: "P02", Layer: evidence.LayerL1, RunIndex: 1, Status: evidence.StatusFail,
+		Env:         evidence.EnvSnapshot{Entry: "cli-run"},
+		Attribution: &evidence.AttributionRecord{Category: evidence.AttrDoroMechanism, Summary: "concrete defect"},
+	})
+	edgeRec.Record(evidence.Record{ID: "W01", Layer: evidence.LayerL3, Status: evidence.StatusPass}) // W01 only allows L0
+	edgeRep := edgeRec.BuildReportWithCatalog(CanonicalCatalog68(), evidence.DeferredSpecs())
+	if edgeRep.CoveredCanonical != 1 || edgeRep.NonCanonicalCount != 1 {
+		t.Errorf("disallowed layer must not count as CoveredCanonical: covered=%d nonCanonical=%d", edgeRep.CoveredCanonical, edgeRep.NonCanonicalCount)
+	}
+	if edgeRep.Attribution[evidence.AttrDoroMechanism] != 1 || edgeRep.Attribution[evidence.AttrUnknown] != 0 {
+		t.Errorf("concrete attribution should override AttrUnknown on tied Fail: %+v", edgeRep.Attribution)
+	}
 }

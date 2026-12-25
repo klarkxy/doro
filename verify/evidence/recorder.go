@@ -190,6 +190,21 @@ func (r *Recorder) HasRecord(id string, layer Layer, runIndex int, entry string)
 	return false
 }
 
+// HasFailedRecord reports whether at least one StatusFail record matching
+// (id, layer, runIndex, entry) has already been recorded.
+func (r *Recorder) HasFailedRecord(id string, layer Layer, runIndex int, entry string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, rec := range r.records {
+		if rec.ID == id && rec.Layer == layer && rec.RunIndex == runIndex && rec.Status == StatusFail {
+			if entry == "" || rec.Env.Entry == entry {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Records returns a snapshot of recorded entries sorted by ID, Layer, RunIndex.
 func (r *Recorder) Records() []Record {
 	r.mu.Lock()
@@ -333,17 +348,25 @@ func (r *Recorder) BuildReportWithCatalog(catalog []CatalogEntry, deferred []Def
 				nonCanonicalCount++
 				continue
 			}
-			coveredIDs[rec.ID] = true
 			if len(allowedLayers) > 0 && !allowedLayers[rec.Layer] {
 				nonCanonicalCount++
 				continue
 			}
+			coveredIDs[rec.ID] = true
 		}
 
 		k := idLayerKey{id: rec.ID, layer: rec.Layer}
 		prev, exists := canonicalAgg[k]
-		if !exists || statusPrecedence(rec.Status) > statusPrecedence(prev.status) ||
-			(statusPrecedence(rec.Status) == statusPrecedence(prev.status) && prev.attr == AttrNone && recAttr != AttrNone) {
+		if !exists {
+			canonicalAgg[k] = canonicalAggEntry{status: rec.Status, attr: recAttr}
+		} else if statusPrecedence(rec.Status) > statusPrecedence(prev.status) {
+			chosenAttr := recAttr
+			if chosenAttr == AttrNone && prev.attr != AttrNone {
+				chosenAttr = prev.attr
+			}
+			canonicalAgg[k] = canonicalAggEntry{status: rec.Status, attr: chosenAttr}
+		} else if statusPrecedence(rec.Status) == statusPrecedence(prev.status) &&
+			(prev.attr == AttrNone || (prev.attr == AttrUnknown && recAttr != AttrNone && recAttr != AttrUnknown)) {
 			canonicalAgg[k] = canonicalAggEntry{status: rec.Status, attr: recAttr}
 		}
 	}

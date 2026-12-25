@@ -1958,6 +1958,14 @@ func TestVerify_L2_LiveEvaluation(t *testing.T) {
 			runIdx := runIdx
 			t.Run(fmt.Sprintf("%s_run_%d", sc.ID, runIdx), func(t *testing.T) {
 				guardCanonicalEvidence(t, sc.ID, evidence.LayerL2, runIdx, sc.Entry, sc.Title)
+				counted := false
+				defer func() {
+					if !counted && t.Failed() {
+						totalEval++
+						totalFailures++
+						scAttrs[evidence.AttrUnknown]++
+					}
+				}()
 				out := sc.Run(t, client, rc)
 
 				var (
@@ -2096,6 +2104,7 @@ func TestVerify_L2_LiveEvaluation(t *testing.T) {
 					rec.CorrectToolUse = evidence.BoolPtr(out.CorrectToolUse)
 				}
 				evidence.Default().Record(rec)
+				counted = true
 
 				if strict && status != evidence.StatusPass {
 					cat := evidence.AttrNone

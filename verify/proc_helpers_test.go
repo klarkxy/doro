@@ -742,8 +742,12 @@ func guardCanonicalEvidence(t *testing.T, id string, layer evidence.Layer, runIn
 		if !t.Failed() {
 			return
 		}
-		if evidence.Default().HasRecord(id, layer, runIndex, "") {
+		if evidence.Default().HasFailedRecord(id, layer, runIndex, entry) {
 			return
+		}
+		repro := fmt.Sprintf("go test -count=1 ./verify -run '^TestVerify_%s$'", id)
+		if layer == evidence.LayerL2 {
+			repro = fmt.Sprintf("DORO_VERIFY_LIVE=1 DORO_VERIFY_LIVE_SCENARIOS=%s go test -count=1 ./verify -run '^TestVerify_L2_LiveEvaluation$'", id)
 		}
 		evidence.Default().Record(evidence.Record{
 			ID:           id,
@@ -753,7 +757,7 @@ func guardCanonicalEvidence(t *testing.T, id string, layer evidence.Layer, runIn
 			Env:          evidence.EnvSnapshot{Entry: entry},
 			Expected:     expected,
 			Actual:       fmt.Sprintf("%s aborted early via test failure (%s)", id, t.Name()),
-			ReproCommand: fmt.Sprintf("go test -count=1 ./verify -run '^TestVerify_%s$'", id),
+			ReproCommand: repro,
 			Attribution: &evidence.AttributionRecord{
 				Category: evidence.AttrUnknown,
 				Summary:  fmt.Sprintf("%s failed before emitting explicit evidence record (%s)", id, t.Name()),

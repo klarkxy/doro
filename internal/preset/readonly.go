@@ -24,13 +24,10 @@ const ReadOnlyGlobalsBootstrapJS = `"use strict";
 })();
 `
 
-// BootstrapReadOnlySession installs the read-only window globals
+// BootstrapReadOnlySession silently installs the read-only window globals
 // (fs, readonly, cd, pwd, glob) in sess.
 func BootstrapReadOnlySession(ctx context.Context, sess *mode.Session) error {
-	_, err := sess.Submit(ctx, mode.Request{
-		Code: ReadOnlyGlobalsBootstrapJS,
-	})
-	return err
+	return sess.Bootstrap(ctx, ReadOnlyGlobalsBootstrapJS)
 }
 
 // ReadOnlyPreset registers strictly read-only filesystem ("fs") and workspace

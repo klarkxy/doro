@@ -977,7 +977,10 @@ func (c *anthropicClient) consumeStream(ctx context.Context, body io.Reader, emi
 		}
 
 		var envelope struct {
-			Type string `json:"type"`
+			Type    string          `json:"type"`
+			Code    any             `json:"code"`
+			Message json.RawMessage `json:"message"`
+			Error   json.RawMessage `json:"error"`
 		}
 		if err := json.Unmarshal([]byte(data), &envelope); err != nil {
 			if strings.EqualFold(strings.TrimSpace(frame.Event), "error") {
@@ -999,6 +1002,12 @@ func (c *anthropicClient) consumeStream(ctx context.Context, body io.Reader, emi
 		evType := firstNonEmpty(envelope.Type, frame.Event)
 		if strings.EqualFold(strings.TrimSpace(frame.Event), "error") {
 			evType = "error"
+		} else if !isAnthropicLifecycleEvent(evType) {
+			if hasJSONValue(envelope.Error) ||
+				classifyAnthropicEventError(stringifyAny(envelope.Code), envelope.Type) != ErrKindStream ||
+				isTransientTransportMessage(decodeJSONString(envelope.Message)) {
+				evType = "error"
+			}
 		}
 		switch evType {
 		case "ping":
@@ -1428,6 +1437,15 @@ func mapAnthropicStopReason(r string) StopReason {
 			return StopReasonUnknown
 		}
 		return StopReasonOther
+	}
+}
+
+func isAnthropicLifecycleEvent(evType string) bool {
+	switch evType {
+	case "ping", "message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop":
+		return true
+	default:
+		return false
 	}
 }
 

@@ -478,6 +478,24 @@ func TestAnthropicHTTPErrorsAndSecretRedaction(t *testing.T) {
 				}
 			})
 		}
+
+		// Data-only flat error frame without an SSE event: header must also be caught rather than ignored before message_stop.
+		t.Run("data-only flat api_error without event header followed by message_stop", func(t *testing.T) {
+			handler := NewMockHandler(MockStep{
+				Chunks: []MockChunk{
+					{Data: `{"type":"message_start","message":{"model":"claude-sonnet-4-5"}}`},
+					{Data: `{"type":"api_error","message":"Remote magpie: connection lost mid-reply"}`},
+					{Data: `{"type":"message_stop"}`},
+				},
+			})
+			client, _ := newAnthropicTestClient(t, handler, secret)
+			_, err := client.Stream(context.Background(), Request{
+				Messages: []Message{TextMessage(RoleUser, "hi")},
+			}, nil)
+			if ErrorKindOf(err) != ErrKindServer || !IsRetryableError(err) {
+				t.Fatalf("got kind=%q retryable=%v, want server/true (err=%v)", ErrorKindOf(err), IsRetryableError(err), err)
+			}
+		})
 	})
 }
 

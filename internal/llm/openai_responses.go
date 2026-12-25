@@ -971,7 +971,10 @@ func (c *openAIResponsesClient) consumeStream(ctx context.Context, body io.Reade
 		}
 
 		var envelope struct {
-			Type string `json:"type"`
+			Type    string          `json:"type"`
+			Code    any             `json:"code"`
+			Message json.RawMessage `json:"message"`
+			Error   json.RawMessage `json:"error"`
 		}
 		if err := json.Unmarshal([]byte(data), &envelope); err != nil {
 			if strings.EqualFold(strings.TrimSpace(frame.Event), "error") {
@@ -995,6 +998,12 @@ func (c *openAIResponsesClient) consumeStream(ctx context.Context, body io.Reade
 		evType := firstNonEmpty(envelope.Type, frame.Event)
 		if strings.EqualFold(strings.TrimSpace(frame.Event), "error") {
 			evType = "error"
+		} else if !strings.HasPrefix(evType, "response.") {
+			if hasJSONValue(envelope.Error) ||
+				classifyOpenAIResponsesEventError(stringifyAny(envelope.Code), envelope.Type) != ErrKindStream ||
+				isTransientTransportMessage(decodeJSONString(envelope.Message)) {
+				evType = "error"
+			}
 		}
 		switch evType {
 		case "error":

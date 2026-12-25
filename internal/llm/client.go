@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -257,6 +258,8 @@ func classifyHTTPError(proto Protocol, resp *http.Response, secret string) error
 			}
 			hasErrorEnvelope = hasErrorEnvelope ||
 				strings.EqualFold(strings.TrimSpace(env.Type), "error") ||
+				strings.Contains(strings.ToLower(topType), "error") ||
+				classifyProviderEventError(topType) != ErrKindStream ||
 				env.Code != nil ||
 				strings.TrimSpace(env.Message) != ""
 
@@ -353,6 +356,23 @@ func classifyNumericStatusCode(raw string) (ErrorKind, bool) {
 		return "", false
 	}
 	return kindFromStatus(n), true
+}
+
+func hasJSONValue(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
+func decodeJSONString(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '"' {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(s)
 }
 
 func truncateDiagnosticText(raw string, maxBytes int) string {

@@ -137,6 +137,7 @@ func TestHTTPStatusClassificationRetryability(t *testing.T) {
 		{name: "200 json flat type error with top-level rate_limit_exceeded code", status: http.StatusOK, body: `{"type":"error","code":"rate_limit_exceeded","message":"slow down"}`, wantKind: ErrKindRateLimit, retryable: true},
 		{name: "200 json flat top-level code with connection lost message", status: http.StatusOK, body: `{"code":"gateway_error","message":"Remote magpie: connection lost mid-reply"}`, wantKind: ErrKindStream, retryable: true},
 		{name: "200 json string error with connection lost message", status: http.StatusOK, body: `{"error":"Remote magpie: connection lost mid-reply"}`, wantKind: ErrKindStream, retryable: true},
+		{name: "200 json top-level gateway_error type with reason field", status: http.StatusOK, body: `{"type":"gateway_error","reason":"Remote magpie: connection lost mid-reply"}`, wantKind: ErrKindStream, retryable: true},
 		{name: "200 json api_error wrapper with context_length_exceeded code stays bad_request", status: http.StatusOK, body: `{"error":{"type":"api_error","code":"context_length_exceeded","message":"too long"}}`, wantKind: ErrKindBadRequest, retryable: false},
 		{name: "200 json bad request mentioning timeout stays non-retryable", status: http.StatusOK, body: `{"error":{"type":"invalid_request_error","message":"timeout parameter out of range"}}`, wantKind: ErrKindBadRequest, retryable: false},
 	}

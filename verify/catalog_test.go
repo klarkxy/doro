@@ -21,7 +21,7 @@ import (
 func TestMain(m *testing.M) {
 	code := m.Run()
 	if outPath := strings.TrimSpace(os.Getenv("DORO_VERIFY_EVIDENCE_OUT")); outPath != "" {
-		report := evidence.Default().BuildReport(evidence.DeferredSpecs())
+		report := evidence.Default().BuildReportWithCatalog(CanonicalCatalog68(), evidence.DeferredSpecs())
 		if err := evidence.WriteReportFile(outPath, report); err != nil {
 			fmt.Fprintf(os.Stderr, "verify: failed to write evidence report: %s\n", evidence.SanitizeString(err.Error()))
 			if code == 0 {
@@ -1234,7 +1234,33 @@ func TestVerify_EvidenceSanitizerAndReport(t *testing.T) {
 	if len(decoded.Records) != len(rep.Records) {
 		t.Errorf("decoded records len = %d, want %d", len(decoded.Records), len(rep.Records))
 	}
-	if _, err := os.Stat(outFile + ".tmp"); !os.IsNotExist(err) {
-		t.Errorf("expected temp file %s.tmp to be cleaned up", outFile)
+	if matches, _ := filepath.Glob(filepath.Join(filepath.Dir(outFile), ".doro-verify-*.tmp")); len(matches) != 0 {
+		t.Errorf("expected temp files to be cleaned up, found %v", matches)
+	}
+
+	// 3. Verify BuildReportWithCatalog deduplicates multi-run canonical (ID, Layer),
+	// separates non-canonical records, tracks CoveredCanonical/MissingCanonical,
+	// distinguishes L2 SkippedRuns from BlockedRuns, and defaults missing Fail attribution to AttrUnknown.
+	catRec := evidence.NewRecorder("abc1234")
+	catRec.Record(evidence.Record{ID: "P01", Layer: evidence.LayerL1, RunIndex: 1, Status: evidence.StatusPass})
+	catRec.Record(evidence.Record{ID: "P01", Layer: evidence.LayerL1, RunIndex: 2, Status: evidence.StatusFail})
+	catRec.Record(evidence.Record{ID: "P01", Layer: evidence.LayerL1, RunIndex: 3, Status: evidence.StatusPass})
+	catRec.Record(evidence.Record{ID: "EXTRA-01", Layer: evidence.LayerL3, Status: evidence.StatusPass})
+	catRec.Record(evidence.Record{ID: "L2-01", Layer: evidence.LayerL2, RunIndex: 1, Status: evidence.StatusSkip})
+	catRep := catRec.BuildReportWithCatalog(CanonicalCatalog68(), evidence.DeferredSpecs())
+	if catRep.CoveredCanonical != 1 || len(catRep.MissingCanonical) != 67 {
+		t.Errorf("CoveredCanonical=%d MissingCanonical=%d, want 1 and 67", catRep.CoveredCanonical, len(catRep.MissingCanonical))
+	}
+	if catRep.NonCanonicalCount != 1 {
+		t.Errorf("NonCanonicalCount = %d, want 1", catRep.NonCanonicalCount)
+	}
+	if got := catRep.LayerStats[evidence.LayerL1]; got.Total != 1 || got.Fail != 1 || got.Pass != 0 {
+		t.Errorf("deduplicated L1 LayerSummary = %+v, want total=1 fail=1 pass=0", got)
+	}
+	if catRep.LiveMetrics.BlockedRuns != 0 || catRep.LiveMetrics.SkippedRuns != 1 {
+		t.Errorf("L2 skip metrics = %+v, want blocked=0 skipped=1", catRep.LiveMetrics)
+	}
+	if catRep.Attribution[evidence.AttrUnknown] != 1 {
+		t.Errorf("unattributed Fail should default to AttrUnknown=1, got %+v", catRep.Attribution)
 	}
 }

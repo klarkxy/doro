@@ -64,6 +64,7 @@ type ModelBudget struct {
 	Model           string `json:"model,omitempty"`
 	Protocol        string `json:"protocol,omitempty"`
 	Effort          string `json:"effort,omitempty"`
+	MaxTokens       int    `json:"max_tokens,omitempty"`
 	MaxSteps        int    `json:"max_steps,omitempty"`
 	MaxToolCalls    int    `json:"max_tool_calls,omitempty"`
 	MaxDurationMs   int64  `json:"max_duration_ms,omitempty"`
@@ -170,6 +171,7 @@ type LiveMetrics struct {
 	TotalRuns          int     `json:"total_runs"`
 	EvaluatedRuns      int     `json:"evaluated_runs"`
 	BlockedRuns        int     `json:"blocked_runs"`
+	SkippedRuns        int     `json:"skipped_runs,omitempty"`
 	CompletedRuns      int     `json:"completed_runs"`
 	CorrectToolUseRuns int     `json:"correct_tool_use_runs"`
 	CompletionRate     float64 `json:"completion_rate"`
@@ -178,16 +180,20 @@ type LiveMetrics struct {
 
 // Report is the top-level sanitized machine-readable verification artifact.
 type Report struct {
-	SchemaVersion string                      `json:"schema_version"`
-	GeneratedAt   time.Time                   `json:"generated_at"`
-	Commit        string                      `json:"commit,omitempty"`
-	Canonical68   int                         `json:"canonical_68_count"`
-	DeferredCount int                         `json:"deferred_count"`
-	LayerStats    map[Layer]LayerSummary      `json:"layer_stats"`
-	LiveMetrics   LiveMetrics                 `json:"live_metrics"`
-	Attribution   map[AttributionCategory]int `json:"attribution_counts,omitempty"`
-	Deferred      []DeferredSpec              `json:"deferred_specs"`
-	Records       []Record                    `json:"records"`
+	SchemaVersion      string                      `json:"schema_version"`
+	GeneratedAt        time.Time                   `json:"generated_at"`
+	Commit             string                      `json:"commit,omitempty"`
+	Canonical68        int                         `json:"canonical_68_count"`
+	CoveredCanonical   int                         `json:"covered_canonical_count,omitempty"`
+	MissingCanonical   []string                    `json:"missing_canonical_ids,omitempty"`
+	NonCanonicalCount  int                         `json:"non_canonical_record_count,omitempty"`
+	DeferredCount      int                         `json:"deferred_count"`
+	CatalogLayerTotals map[Layer]int               `json:"catalog_layer_totals,omitempty"`
+	LayerStats         map[Layer]LayerSummary      `json:"layer_stats"`
+	LiveMetrics        LiveMetrics                 `json:"live_metrics"`
+	Attribution        map[AttributionCategory]int `json:"attribution_counts,omitempty"`
+	Deferred           []DeferredSpec              `json:"deferred_specs"`
+	Records            []Record                    `json:"records"`
 }
 
 // MarshalJSONCompact returns indented sanitized JSON for a Report.

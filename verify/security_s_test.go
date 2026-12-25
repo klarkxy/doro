@@ -196,6 +196,7 @@ func secRunShowConfig(t *testing.T, wsDir string, args []string) cli.EffectiveCo
 // TestVerify_S01 verifies entry default capabilities and --trust-mode=false
 // enforcement / pure-JS degradation across doro, repl, run, -p, acp, and mcp.
 func TestVerify_S01(t *testing.T) {
+	guardCanonicalEvidence(t, "S01", evidence.LayerL0, 0, "preset+cli", "Entrypoint capability defaults and trust-mode boundaries")
 	wsDir := t.TempDir()
 	const synthKey = "doro-synth-secret-s01-999"
 	envWithKey := secMapEnv(map[string]string{
@@ -304,6 +305,7 @@ func TestVerify_S01(t *testing.T) {
 // TestVerify_S02 verifies explicit --preset coding / readonly, conflict detection,
 // --modules-dir read-only virtual CJS, and --mcp-server mounting & redaction.
 func TestVerify_S02(t *testing.T) {
+	guardCanonicalEvidence(t, "S02", evidence.LayerL0, 0, "preset", "Readonly preset blocks write/exec operations and keeps read/grep/glob working")
 	wsDir := t.TempDir()
 	secMustWriteFile(t, filepath.Join(wsDir, "data.txt"), "readonly-ok\n")
 
@@ -428,6 +430,7 @@ func TestVerify_S02(t *testing.T) {
 // trust/capabilities/workdirs or set api_key/endpoint, and --confirm denial
 // blocks execution and feeds back to the model without granting persistent permission.
 func TestVerify_S03(t *testing.T) {
+	guardCanonicalEvidence(t, "S03", evidence.LayerL0, 0, "preset", "fs.read line numbers and fs.grep filtering, context, pagination, and .gitignore")
 	homeDir := t.TempDir()
 	wsDir := t.TempDir()
 	const synthKey = "doro-synth-secret-s03-777"
@@ -606,6 +609,7 @@ func TestVerify_S03(t *testing.T) {
 // unconfined per-window cwd following, and --confine-workdir confining fs.*/glob/cd
 // including real symlink / Windows NTFS Junction escape blocking.
 func TestVerify_S04(t *testing.T) {
+	guardCanonicalEvidence(t, "S04", evidence.LayerL0, 0, "preset", "Multi-workspace confinement including symlink and Windows NTFS junction escape blocking")
 	parent := t.TempDir()
 	wsA := filepath.Join(parent, "ws-a")
 	wsB := filepath.Join(parent, "ws-b")
@@ -748,7 +752,7 @@ func TestVerify_S04(t *testing.T) {
 	}
 	evidence.Default().Record(evidence.Record{
 		ID:           "S04",
-		Layer:        evidence.LayerL3,
+		Layer:        evidence.LayerL0,
 		Status:       evidence.StatusPass,
 		Env:          evidence.EnvSnapshot{Entry: "preset+fs"},
 		Expected:     "Multi-workspace via repeated --workdir and user workdirs config; unconfined follows per-window cwd; --confine-workdir confines fs.*/glob/cd to workspace union and blocks symlink/NTFS Junction escapes without host path leakage.",
@@ -762,6 +766,7 @@ func TestVerify_S04(t *testing.T) {
 // workspace .doro.json guardrail/workdir non-relaxation, AND checks CLI.md Boundary #4
 // contract parity for workspace .doro.json & ~/.doro/sessions/ archive dir protection.
 func TestVerify_S05(t *testing.T) {
+	guardCanonicalEvidence(t, "S05", evidence.LayerL0, 0, "preset+cli", "Sensitive path guardrails, template exceptions, .git/ write block, and workspace .doro.json rules")
 	parent := t.TempDir()
 	// Canonicalize temp root (e.g. Windows 8.3 RUNNER~1 short paths or macOS /var -> /private/var)
 	// so direct CheckOperation assertions match canonicalized PathGuard config paths.
@@ -927,6 +932,7 @@ func TestVerify_S05(t *testing.T) {
 // TestVerify_S06 verifies per-window isolated cwd/env/fs/glob/$ consistency (no os.Chdir),
 // direct no-shell execution of $ with metacharacter arguments, and Windows .cmd/.bat metacharacter rejection.
 func TestVerify_S06(t *testing.T) {
+	guardCanonicalEvidence(t, "S06", evidence.LayerL0, 0, "preset+exec", "Per-window isolated cwd/env/fs/glob/$, shell-free $, and Windows .cmd/.bat metachar rejection")
 	origHostWD, err := os.Getwd()
 	if err != nil {
 		t.Fatalf("os.Getwd: %v", err)
@@ -1045,7 +1051,7 @@ func TestVerify_S06(t *testing.T) {
 
 	evidence.Default().Record(evidence.Record{
 		ID:           "S06",
-		Layer:        evidence.LayerL3,
+		Layer:        evidence.LayerL0,
 		Status:       evidence.StatusPass,
 		Env:          evidence.EnvSnapshot{Entry: "preset+exec"},
 		Expected:     "Per-window isolated cwd/env/fs/glob/$ without os.Chdir; $ executes directly without shell; Windows .cmd/.bat metacharacters rejected before spawning cmd.exe.",
@@ -1060,6 +1066,7 @@ func TestVerify_S06(t *testing.T) {
 // workspace .doro.json api_key startup refusal (exit 2); AND audits CLI.md Boundary #5 exit-boundary
 // redaction for raw JS results/errors.
 func TestVerify_S07(t *testing.T) {
+	guardCanonicalEvidence(t, "S07", evidence.LayerL0, 0, "preset+host+cli", "Synthetic API key stripping and exit-boundary redaction")
 	wsDir := t.TempDir()
 	const (
 		synthDoroKey   = "doro-synth-secret-test-999"
@@ -1180,20 +1187,32 @@ func TestVerify_S07(t *testing.T) {
 	var exitGaps []string
 	resScript := filepath.Join(wsDir, "ret_secret.js")
 	secMustWriteFile(t, resScript, `const p1 = "doro-synth-secret-"; const p2 = "test-999"; p1 + p2`)
-	appRes, outRes, _ := secNewApp("", os.Getenv)
+	appRes, outRes, errResBuf := secNewApp("", os.Getenv)
 	appRes.WorkDir = wsDir
-	_ = appRes.Run([]string{"run", resScript})
+	resCode := appRes.Run([]string{"run", resScript})
+	if resCode != 0 {
+		exitGaps = append(exitGaps, fmt.Sprintf("doro run return-secret script exited %d (want 0, stderr=%q)", resCode, errResBuf.String()))
+	}
 	if strings.Contains(outRes.String(), synthDoroKey) {
 		exitGaps = append(exitGaps, "doro run raw JS return value did not redact active DORO_API_KEY at exit boundary")
+	}
+	if !strings.Contains(outRes.String(), "***") {
+		exitGaps = append(exitGaps, fmt.Sprintf("doro run raw JS return value missing redaction marker '***': %q", outRes.String()))
 	}
 
 	errScript := filepath.Join(wsDir, "err_secret.js")
 	secMustWriteFile(t, errScript, `const p1 = "doro-synth-secret-"; const p2 = "test-999"; throw new Error("boom:" + p1 + p2)`)
 	appErr, _, errErr := secNewApp("", os.Getenv)
 	appErr.WorkDir = wsDir
-	_ = appErr.Run([]string{"run", errScript})
+	errCode := appErr.Run([]string{"run", errScript})
+	if errCode != 1 {
+		exitGaps = append(exitGaps, fmt.Sprintf("doro run throw-secret script exited %d (want 1, stderr=%q)", errCode, errErr.String()))
+	}
 	if strings.Contains(errErr.String(), synthDoroKey) {
 		exitGaps = append(exitGaps, "doro run thrown JS Error message did not redact active DORO_API_KEY at exit boundary")
+	}
+	if !strings.Contains(errErr.String(), "boom:") || !strings.Contains(errErr.String(), "***") {
+		exitGaps = append(exitGaps, fmt.Sprintf("doro run thrown JS Error missing expected redacted error output: %q", errErr.String()))
 	}
 
 	if len(exitGaps) > 0 {
@@ -1233,6 +1252,7 @@ func TestVerify_S07(t *testing.T) {
 // TestVerify_S08 verifies ordinary non-secret env vars are accessible in process.env,
 // writable per-window, inherited by $ child processes, and support case-insensitive lookup.
 func TestVerify_S08(t *testing.T) {
+	guardCanonicalEvidence(t, "S08", evidence.LayerL0, 0, "preset", "Ordinary env vars accessible, per-window writable, inherited by $, case-insensitive lookup")
 	wsDir := t.TempDir()
 	helperExe := secBuildHelperExe(t, t.TempDir(), "s08helper")
 	trueVal := true
@@ -1290,6 +1310,7 @@ func TestVerify_S08(t *testing.T) {
 // TestVerify_S09 verifies DORO_NESTED recursion guard blocks nested Agent (doro with model,
 // -p, acp) at depth 1, --allow-nested allows startup, and pure no-model doro/repl/run are exempt.
 func TestVerify_S09(t *testing.T) {
+	guardCanonicalEvidence(t, "S09", evidence.LayerL0, 0, "cli+config", "User config precedence, workspace non-relaxation, and zero-module defaults")
 	wsDir := t.TempDir()
 	const synthKey = "doro-synth-secret-s09-111"
 
@@ -1388,6 +1409,7 @@ func TestVerify_S09(t *testing.T) {
 // TestVerify_S10 verifies cross-platform Chinese & space paths end-to-end across
 // doro run, fs.*, cd/pwd, glob, $, --modules-dir, and cold archive directory.
 func TestVerify_S10(t *testing.T) {
+	guardCanonicalEvidence(t, "S10", evidence.LayerL3, 0, "preset+cli", "Cross-platform Chinese and space paths across doro run, fs.*, cd/pwd, glob, $, modules-dir, archive")
 	base := t.TempDir()
 	wsDir := filepath.Join(base, "工作 空间")
 	subDir := filepath.Join(wsDir, "子 目录")

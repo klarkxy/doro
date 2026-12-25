@@ -175,6 +175,21 @@ func (r *Recorder) Record(rec Record) {
 	r.mu.Unlock()
 }
 
+// HasRecord reports whether at least one record matching (id, layer, runIndex, entry)
+// has already been recorded. When entry is empty, any entry matches.
+func (r *Recorder) HasRecord(id string, layer Layer, runIndex int, entry string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, rec := range r.records {
+		if rec.ID == id && rec.Layer == layer && rec.RunIndex == runIndex {
+			if entry == "" || rec.Env.Entry == entry {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Records returns a snapshot of recorded entries sorted by ID, Layer, RunIndex.
 func (r *Recorder) Records() []Record {
 	r.mu.Lock()
@@ -192,8 +207,32 @@ func (r *Recorder) Records() []Record {
 	return out
 }
 
+func statusPrecedence(s Status) int {
+	switch s {
+	case StatusFail:
+		return 5
+	case StatusBlocked:
+		return 4
+	case StatusUnverified:
+		return 3
+	case StatusSkip:
+		return 2
+	case StatusPass:
+		return 1
+	default:
+		return 0
+	}
+}
+
 // BuildReport compiles layer denominators, live metrics, attribution counts, and deferred specs.
 func (r *Recorder) BuildReport(deferred []DeferredSpec) Report {
+	return r.BuildReportWithCatalog(nil, deferred)
+}
+
+// BuildReportWithCatalog compiles layer denominators aligned with catalog (when
+// provided), deduplicating multi-run/multi-entry canonical (ID, Layer) records
+// by worst-status precedence while keeping L2 per-run metrics separated.
+func (r *Recorder) BuildReportWithCatalog(catalog []CatalogEntry, deferred []DeferredSpec) Report {
 	recs := r.Records()
 	layerStats := map[Layer]LayerSummary{
 		LayerL0: {Layer: LayerL0},
@@ -204,11 +243,106 @@ func (r *Recorder) BuildReport(deferred []DeferredSpec) Report {
 	attrCounts := map[AttributionCategory]int{}
 	var live LiveMetrics
 
+	// Optional canonical catalog index: ID -> allowed layers.
+	var (
+		catalogLayers      map[string]map[Layer]bool
+		catalogLayerTotals map[Layer]int
+		coveredIDs         map[string]bool
+		nonCanonicalCount  int
+	)
+	if len(catalog) > 0 {
+		catalogLayers = make(map[string]map[Layer]bool, len(catalog))
+		catalogLayerTotals = map[Layer]int{
+			LayerL0: 0,
+			LayerL1: 0,
+			LayerL3: 0,
+		}
+		coveredIDs = make(map[string]bool, len(catalog))
+		for _, entry := range catalog {
+			lm := make(map[Layer]bool, len(entry.Layers))
+			for _, l := range entry.Layers {
+				lm[l] = true
+				catalogLayerTotals[l]++
+			}
+			catalogLayers[entry.ID] = lm
+		}
+	}
+
+	type idLayerKey struct {
+		id    string
+		layer Layer
+	}
+	canonicalAgg := make(map[idLayerKey]Status)
+
 	for _, rec := range recs {
-		ls := layerStats[rec.Layer]
-		ls.Layer = rec.Layer
+		if rec.Attribution != nil && rec.Attribution.Category != AttrNone {
+			attrCounts[rec.Attribution.Category]++
+		} else if rec.Status == StatusFail {
+			attrCounts[AttrUnknown]++
+		}
+
+		if rec.Layer == LayerL2 {
+			ls := layerStats[LayerL2]
+			ls.Layer = LayerL2
+			ls.Total++
+			switch rec.Status {
+			case StatusPass:
+				ls.Pass++
+			case StatusFail:
+				ls.Fail++
+			case StatusSkip:
+				ls.Skip++
+			case StatusBlocked:
+				ls.Blocked++
+			case StatusUnverified:
+				ls.Unverified++
+			}
+			layerStats[LayerL2] = ls
+
+			live.TotalRuns++
+			switch rec.Status {
+			case StatusBlocked:
+				live.BlockedRuns++
+			case StatusSkip, StatusUnverified:
+				live.SkippedRuns++
+			default:
+				live.EvaluatedRuns++
+				if rec.TaskCompleted != nil && *rec.TaskCompleted {
+					live.CompletedRuns++
+				}
+				if rec.CorrectToolUse != nil && *rec.CorrectToolUse {
+					live.CorrectToolUseRuns++
+				}
+			}
+			continue
+		}
+
+		// Non-L2 records: enforce catalog membership when catalog is supplied,
+		// and deduplicate per unique (ID, Layer) using worst-status precedence.
+		if catalogLayers != nil {
+			allowedLayers, isCanonical := catalogLayers[rec.ID]
+			if !isCanonical {
+				nonCanonicalCount++
+				continue
+			}
+			coveredIDs[rec.ID] = true
+			if len(allowedLayers) > 0 && !allowedLayers[rec.Layer] {
+				nonCanonicalCount++
+				continue
+			}
+		}
+
+		k := idLayerKey{id: rec.ID, layer: rec.Layer}
+		if prev, exists := canonicalAgg[k]; !exists || statusPrecedence(rec.Status) > statusPrecedence(prev) {
+			canonicalAgg[k] = rec.Status
+		}
+	}
+
+	for k, st := range canonicalAgg {
+		ls := layerStats[k.layer]
+		ls.Layer = k.layer
 		ls.Total++
-		switch rec.Status {
+		switch st {
 		case StatusPass:
 			ls.Pass++
 		case StatusFail:
@@ -220,24 +354,18 @@ func (r *Recorder) BuildReport(deferred []DeferredSpec) Report {
 		case StatusUnverified:
 			ls.Unverified++
 		}
-		layerStats[rec.Layer] = ls
+		layerStats[k.layer] = ls
+	}
 
-		if rec.Attribution != nil && rec.Attribution.Category != AttrNone {
-			attrCounts[rec.Attribution.Category]++
-		}
-
-		if rec.Layer == LayerL2 {
-			live.TotalRuns++
-			if rec.Status == StatusBlocked || rec.Status == StatusSkip || rec.Status == StatusUnverified {
-				live.BlockedRuns++
-			} else {
-				live.EvaluatedRuns++
-				if rec.TaskCompleted != nil && *rec.TaskCompleted {
-					live.CompletedRuns++
-				}
-				if rec.CorrectToolUse != nil && *rec.CorrectToolUse {
-					live.CorrectToolUseRuns++
-				}
+	var (
+		coveredCount int
+		missingIDs   []string
+	)
+	if len(catalog) > 0 {
+		coveredCount = len(coveredIDs)
+		for _, entry := range catalog {
+			if !coveredIDs[entry.ID] {
+				missingIDs = append(missingIDs, entry.ID)
 			}
 		}
 	}
@@ -252,33 +380,60 @@ func (r *Recorder) BuildReport(deferred []DeferredSpec) Report {
 	}
 
 	return Report{
-		SchemaVersion: SchemaVersion,
-		GeneratedAt:   time.Now().UTC(),
-		Commit:        r.commit,
-		Canonical68:   68,
-		DeferredCount: len(deferred),
-		LayerStats:    layerStats,
-		LiveMetrics:   live,
-		Attribution:   attrCounts,
-		Deferred:      append([]DeferredSpec(nil), deferred...),
-		Records:       recs,
+		SchemaVersion:      SchemaVersion,
+		GeneratedAt:        time.Now().UTC(),
+		Commit:             r.commit,
+		Canonical68:        68,
+		CoveredCanonical:   coveredCount,
+		MissingCanonical:   missingIDs,
+		NonCanonicalCount:  nonCanonicalCount,
+		DeferredCount:      len(deferred),
+		CatalogLayerTotals: catalogLayerTotals,
+		LayerStats:         layerStats,
+		LiveMetrics:        live,
+		Attribution:        attrCounts,
+		Deferred:           append([]DeferredSpec(nil), deferred...),
+		Records:            recs,
 	}
 }
 
-// WriteReportFile writes the sanitized JSON report to path atomically.
+// WriteReportFile writes the sanitized JSON report to path atomically using a unique temp file.
 func WriteReportFile(path string, report Report) error {
 	data, err := json.MarshalIndent(report, "", "  ")
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	f, err := os.CreateTemp(dir, ".doro-verify-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // BoolPtr returns a pointer to b.

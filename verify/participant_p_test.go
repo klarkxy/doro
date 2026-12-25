@@ -91,6 +91,7 @@ func TestVerify_P01(t *testing.T) {
 
 	for run := 1; run <= pL1RepeatRuns; run++ {
 		t.Run(fmt.Sprintf("window_run_%d", run), func(t *testing.T) {
+			guardCanonicalEvidence(t, "P01", evidence.LayerL1, run, "window", "Public record principle, incremental updates, folded receipts, and private reasoning isolation")
 			var expectedFoldedResult string
 			drv := scripted.NewDriver(
 				scripted.Step{
@@ -246,6 +247,7 @@ func TestVerify_P01(t *testing.T) {
 func TestVerify_P02(t *testing.T) {
 	for run := 1; run <= pL1RepeatRuns; run++ {
 		t.Run(fmt.Sprintf("window_collab_run_%d", run), func(t *testing.T) {
+			guardCanonicalEvidence(t, "P02", evidence.LayerL1, run, "window", "Human and Agent share one live JS window and mutate/inspect live state across turns")
 			drv := scripted.NewDriver(
 				// Ask 1: Agent processes human's `ledger` and defines `summary`.
 				scripted.Step{
@@ -401,6 +403,7 @@ func TestVerify_P02(t *testing.T) {
 		})
 
 		t.Run(fmt.Sprintf("cli_window_collab_run_%d", run), func(t *testing.T) {
+			guardCanonicalEvidence(t, "P02", evidence.LayerL1, run, "cli-window", "CLI window collaboration preserves live state across human and agent turns")
 			drv := scripted.NewDriver(
 				scripted.Step{
 					Name: "p02-cli-agent-double",
@@ -478,6 +481,7 @@ func TestVerify_P02(t *testing.T) {
 func TestVerify_P03(t *testing.T) {
 	for run := 1; run <= pL1RepeatRuns; run++ {
 		t.Run(fmt.Sprintf("cycles_and_nested_run_%d", run), func(t *testing.T) {
+			guardCanonicalEvidence(t, "P03", evidence.LayerL1, run, "window", "Nested user.ask reentrancy, cycle detection, and MaxFloorDepth enforcement")
 			var askDepths []int
 			replyQueue := []string{
 				`// approved-comment`,
@@ -649,6 +653,7 @@ func TestVerify_P04(t *testing.T) {
 	for run := 1; run <= pL1RepeatRuns; run++ {
 		// 1. Direct agent.Loop (including negative tests for unknown subagent tool & extra `session` arg).
 		t.Run(fmt.Sprintf("agent_loop_run_%d", run), func(t *testing.T) {
+			guardCanonicalEvidence(t, "P04", evidence.LayerL1, run, "agent-loop", "Single run_code tool contract without subagent tool leakage")
 			sess, err := mode.New(mode.Options{})
 			if err != nil {
 				t.Fatalf("mode.New: %v", err)
@@ -738,6 +743,7 @@ func TestVerify_P04(t *testing.T) {
 
 		// 2. Window (`doro.ask`).
 		t.Run(fmt.Sprintf("window_run_%d", run), func(t *testing.T) {
+			guardCanonicalEvidence(t, "P04", evidence.LayerL1, run, "window", "Window doro.ask exposes strictly single run_code tool")
 			drv := scripted.NewDriver(
 				scripted.Step{
 					Name: "p04-window-check",
@@ -776,6 +782,7 @@ func TestVerify_P04(t *testing.T) {
 			{entry: "cli-p-json", args: []string{"-p", "verify single tool", "--json"}},
 		} {
 			t.Run(fmt.Sprintf("%s_run_%d", tc.entry, run), func(t *testing.T) {
+				guardCanonicalEvidence(t, "P04", evidence.LayerL1, run, tc.entry, "CLI entrypoint exposes strictly single run_code tool")
 				drv := scripted.NewDriver(
 					scripted.Step{
 						Name: "p04-cli-call",
@@ -861,6 +868,7 @@ func TestVerify_P05(t *testing.T) {
 	for run := 1; run <= pL1RepeatRuns; run++ {
 		// 1. Self-correction from real fs.readFileSync misuse hint via `-p --preset coding`.
 		t.Run(fmt.Sprintf("cli_p_self_correct_run_%d", run), func(t *testing.T) {
+			guardCanonicalEvidence(t, "P05", evidence.LayerL1, run, "cli-p", "Coding preset error hint guides recovery in -p")
 			wsDir := t.TempDir()
 			if err := os.WriteFile(filepath.Join(wsDir, "sample.txt"), []byte("hello-p05-data\n"), 0o600); err != nil {
 				t.Fatalf("write sample.txt: %v", err)
@@ -923,6 +931,7 @@ func TestVerify_P05(t *testing.T) {
 
 		// 2. doro.set({ model }), doro.compact(), and doro.forget() preserve live JS window & variables.
 		t.Run(fmt.Sprintf("window_lifecycle_preserves_vm_run_%d", run), func(t *testing.T) {
+			guardCanonicalEvidence(t, "P05", evidence.LayerL1, run, "window", "doro.set/compact/forget preserve live JS window and variables")
 			drv := scripted.NewDriver(
 				// Ask 1 on model-alpha: creates agentVar and produces 2 tool calls so history grows > 4 messages.
 				scripted.Step{
@@ -1143,6 +1152,7 @@ func TestVerify_P05(t *testing.T) {
 func TestVerify_P06(t *testing.T) {
 	for run := 1; run <= pL1RepeatRuns; run++ {
 		t.Run(fmt.Sprintf("loop_guard_streaks_and_polling_run_%d", run), func(t *testing.T) {
+			guardCanonicalEvidence(t, "P06", evidence.LayerL1, run, "agent-loop+cli-p-json", "loop_guard warns once per repeated streak without false positives on polling")
 			sess, err := mode.New(mode.Options{})
 			if err != nil {
 				t.Fatalf("mode.New: %v", err)
@@ -1331,6 +1341,7 @@ func TestVerify_P06(t *testing.T) {
 func TestVerify_P07(t *testing.T) {
 	for run := 1; run <= pL1RepeatRuns; run++ {
 		t.Run(fmt.Sprintf("compaction_and_pruner_pairs_run_%d", run), func(t *testing.T) {
+			guardCanonicalEvidence(t, "P07", evidence.LayerL1, run, "agent-loop", "Thinking pruner and compaction preserve valid tool_use/tool_result pairs")
 			bigThought := strings.Repeat("historical-reasoning-block ", 80)
 			tc1 := scripted.RunCodeToolCall("pair-c1", "const a = 10; a", nil)
 			tc2 := scripted.RunCodeToolCall("pair-c2", "const b = 20; b", nil)
@@ -1522,6 +1533,7 @@ func TestVerify_P08(t *testing.T) {
 	for run := 1; run <= pL1RepeatRuns; run++ {
 		// 1. `doro -p` unattended `user.ask()` throws catchable ErrUnattended.
 		t.Run(fmt.Sprintf("cli_p_unattended_run_%d", run), func(t *testing.T) {
+			guardCanonicalEvidence(t, "P08", evidence.LayerL1, run, "cli-p", "doro -p unattended user.ask() throws catchable ErrUnattended")
 			drv := scripted.NewDriver(
 				scripted.Step{
 					Name: "p08-p-call-user-ask",
@@ -1565,6 +1577,7 @@ func TestVerify_P08(t *testing.T) {
 
 		// 2. `doro -p --json` emits structured `ask_prompt` WindowEvent BEFORE erroring.
 		t.Run(fmt.Sprintf("cli_p_json_ask_prompt_run_%d", run), func(t *testing.T) {
+			guardCanonicalEvidence(t, "P08", evidence.LayerL1, run, "cli-p-json", "doro -p --json emits ask_prompt before ErrUnattended")
 			drv := scripted.NewDriver(
 				scripted.Step{
 					Name: "p08-json-call-user-ask",
@@ -1642,6 +1655,7 @@ func TestVerify_P08(t *testing.T) {
 		// 3. `doro run` unattended `user.ask()` contract check (CLI.md:55 & API.md:153).
 		// Product contract specifies `user.ask()` in `doro run` throws a catchable unattended error.
 		t.Run(fmt.Sprintf("cli_run_unattended_run_%d", run), func(t *testing.T) {
+			guardCanonicalEvidence(t, "P08", evidence.LayerL1, run, "cli-run", "doro run mounts user global and user.ask() throws catchable ErrUnattended")
 			wsDir := t.TempDir()
 			scriptPath := filepath.Join(wsDir, "ask_unattended.js")
 			scriptBody := `

@@ -20,7 +20,10 @@ import (
 	"github.com/klarkxy/doro/verify/evidence"
 )
 
-var reTUIKeywords = regexp.MustCompile(`(?i)\b(?:ime|tui|readline)\b|bracketed paste|alt screen|terminal render`)
+var (
+	reTUIKeywords      = regexp.MustCompile(`(?i)\b(?:ime|tui|readline)\b|bracketed paste|alt screen|terminal render`)
+	reProtocolKeywords = regexp.MustCompile(`(?i)\b(?:mcp|acp|sse|jsonrpc)\b|json-rpc|text/event-stream|wire protocol|output_schema|tool_use|tool_result`)
+)
 
 // ReplayInput carries observed failure facts, actual model-received context,
 // public feedback, tool receipts, and optional reference-replay results used
@@ -161,7 +164,15 @@ func Analyze(in ReplayInput) evidence.AttributionRecord {
 		return rec
 	}
 
-	hintedArea, hasHint := mapProductAreaHint(in.ProductAreaHint)
+	rawHint := strings.TrimSpace(in.ProductAreaHint)
+	hintedArea, hasHint := mapProductAreaHint(rawHint)
+	if rawHint != "" && !hasHint {
+		rec.Category = evidence.AttrUnknown
+		rec.Summary = evidence.SanitizeString(fmt.Sprintf("unrecognized product_area_hint %q; refusing to blame model_behavior", rawHint))
+		notes = append(notes, "invalid_product_area_hint="+rawHint)
+		rec.SupportingEvidence = evidence.SanitizeStrings(notes)
+		return rec
+	}
 
 	// 3. Reference trajectory replay from identical initial state failed:
 	//    doro itself could not satisfy the canonical trajectory, so this is a product defect.
@@ -311,7 +322,7 @@ func inferProductArea(in ReplayInput) evidence.AttributionCategory {
 	switch {
 	case reTUIKeywords.MatchString(text):
 		return evidence.AttrDoroTUI
-	case containsAny(text, "mcp", "acp", "json-rpc", "jsonrpc", "sse", "wire protocol", "output_schema", "tool_use", "tool_result"):
+	case reProtocolKeywords.MatchString(text):
 		return evidence.AttrDoroProtocol
 	case containsAny(text, "discoverability", "misleading error", "unclear hint", "require.available", "help()"):
 		return evidence.AttrDoroDiscoverability

@@ -71,6 +71,7 @@ func (b *tuiVerSyncBuffer) String() string {
 // --no-setup skips wizard, and first-run wizard writes 0600 user config in isolated temp home
 // without leaking synthetic key to JS/history/stdout/stderr.
 func TestVerify_T01(t *testing.T) {
+	guardCanonicalEvidence(t, "T01", evidence.LayerL0, 0, "cli+tui", "Interactive window mode startup and pure-JS no-model fallback")
 	// 1. Pure no-model doro opens pure JS REPL with exit 0.
 	wsDir := t.TempDir()
 	homeEmpty := t.TempDir()
@@ -171,6 +172,7 @@ func TestVerify_T01(t *testing.T) {
 // invoke doro.ask sugar when model is configured, and are no-ops with a one-time notice
 // when no model is configured.
 func TestVerify_T02(t *testing.T) {
+	guardCanonicalEvidence(t, "T02", evidence.LayerL0, 0, "tui", "Comment-only vs JS expression input classification")
 	homeDir := t.TempDir()
 	wsDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(homeDir, ".doro"), 0o700); err != nil {
@@ -250,6 +252,7 @@ func TestVerify_T02(t *testing.T) {
 
 // TestVerify_T03 verifies mixed JS + comment executes as ordinary JS and NEVER calls Agent.
 func TestVerify_T03(t *testing.T) {
+	guardCanonicalEvidence(t, "T03", evidence.LayerL0, 0, "tui", "Tab completion, slash-free JS control, and session.show/save rendering")
 	homeDir := t.TempDir()
 	wsDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(homeDir, ".doro"), 0o700); err != nil {
@@ -326,6 +329,7 @@ func TestVerify_T03(t *testing.T) {
 // CJK rune display width, and error caret alignment, AND honestly records a dedicated
 // T04-IME manual Windows Terminal + real Chinese IME sub-record as StatusUnverified.
 func TestVerify_T04(t *testing.T) {
+	guardCanonicalEvidence(t, "T04", evidence.LayerL0, 0, "tui", "Multiline continuation, history, CJK rune width & caret alignment; physical IME unverified")
 	// 1. Multiline continuation (`·`) alignment & ReadMultiline.
 	r := tui.NewRenderer(nil, tui.RenderConfig{Color: false})
 	userP := r.FormatPrompt("user", 0)
@@ -429,7 +433,7 @@ func TestVerify_T04(t *testing.T) {
 	// HONESTY RULE #6: Physical Windows Terminal + real Chinese IME candidate box positioning
 	// CANNOT be faked via PTY, auto.Pilot, or redirected stdin/stdout! Record explicitly as StatusUnverified.
 	evidence.Default().Record(evidence.Record{
-		ID:               "T04-IME",
+		ID:               "T04",
 		Layer:            evidence.LayerL3,
 		Status:           evidence.StatusUnverified,
 		Env:              evidence.EnvSnapshot{Entry: "windows-terminal-manual"},
@@ -444,6 +448,7 @@ func TestVerify_T04(t *testing.T) {
 // without killing session, running 1st Ctrl+C soft-interrupts preserving variables & restores prompt,
 // and 2nd Ctrl+C hard-destroys & rebuilds fresh VM generation.
 func TestVerify_T05(t *testing.T) {
+	guardCanonicalEvidence(t, "T05", evidence.LayerL0, 0, "tui", "Ctrl+C multiline clear and Ctrl+D clean exit")
 	// 1. Idle Ctrl+C and multiline buffer clear without killing session (deterministic barrier).
 	line1Read := make(chan struct{})
 	pr1, pw1 := io.Pipe()
@@ -661,6 +666,7 @@ func (s *tuiVerSignalingReader) Read(p []byte) (int, error) {
 // prompts & nested ask indentation, and folding long output/agent code with _n hint while
 // keeping full value live in _ and session.show(n).
 func TestVerify_T06(t *testing.T) {
+	guardCanonicalEvidence(t, "T06", evidence.LayerL0, 0, "tui-render+window", "Append-only scroll rendering, prompts, and result/code folding with _n hint")
 	var tuiBuf bytes.Buffer
 	r := tui.NewRenderer(&tuiBuf, tui.RenderConfig{
 		Color:              true,
@@ -743,6 +749,7 @@ func TestVerify_T06(t *testing.T) {
 // TestVerify_T07 verifies NO_COLOR=1 strips ANSI styling cleanly and piped stdin/stdout
 // falls back cleanly to plain line mode.
 func TestVerify_T07(t *testing.T) {
+	guardCanonicalEvidence(t, "T07", evidence.LayerL0, 0, "tui", "NO_COLOR=1 ANSI stripping and piped stdin plain line fallback")
 	// 1. NO_COLOR=1 disables color even when ForceColor=true.
 	var buf bytes.Buffer
 	forceTrue := true
@@ -789,6 +796,7 @@ func TestVerify_T07(t *testing.T) {
 // TestVerify_T08 verifies non-TTY / EOF / closed stdin terminates cleanly without
 // hanging or leaking goroutines.
 func TestVerify_T08(t *testing.T) {
+	guardCanonicalEvidence(t, "T08", evidence.LayerL0, 0, "tui", "Long-running TUI stability without goroutine leaks")
 	// Warm up runtime and record baseline goroutines.
 	runtime.GC()
 	time.Sleep(30 * time.Millisecond)

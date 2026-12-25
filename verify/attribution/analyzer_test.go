@@ -359,6 +359,37 @@ func TestReplayAndAnalyze_AndSanitization(t *testing.T) {
 			t.Fatalf("category = %q, want %q (runtime/timeout must not match 'ime' as doro_tui)", rec.Category, evidence.AttrDoroMechanism)
 		}
 	})
+
+	t.Run("unrecognized_product_area_hint_never_falls_back_to_model_behavior", func(t *testing.T) {
+		rec := Analyze(ReplayInput{
+			CaseID:              "P01",
+			Layer:               evidence.LayerL1,
+			ProductAreaHint:     "unknown_typo_area",
+			ReplayMatchedRef:    evidence.BoolPtr(true),
+			ActualTrajectory:    []string{"run_code:bad"},
+			ReferenceTrajectory: []string{"run_code:good"},
+			ContextInspected:    true,
+			FeedbackClear:       evidence.BoolPtr(true),
+		})
+		if rec.Category != evidence.AttrUnknown {
+			t.Fatalf("category = %q, want %q", rec.Category, evidence.AttrUnknown)
+		}
+	})
+
+	t.Run("english_word_containing_sse_not_misclassified_as_protocol", func(t *testing.T) {
+		rec := Analyze(ReplayInput{
+			CaseID:           "S02",
+			Layer:            evidence.LayerL0,
+			Expected:         "asset path assessed cleanly",
+			Actual:           "asset possession check failed",
+			ReplayMatchedRef: evidence.BoolPtr(false),
+			ContextInspected: true,
+			FeedbackClear:    evidence.BoolPtr(true),
+		})
+		if rec.Category != evidence.AttrDoroMechanism {
+			t.Fatalf("category = %q, want %q ('asset'/'possession' must not match 'sse')", rec.Category, evidence.AttrDoroMechanism)
+		}
+	})
 }
 
 func TestCompareTrajectories(t *testing.T) {

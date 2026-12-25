@@ -723,6 +723,41 @@ func recordProtocolEvidence(t *testing.T, rec evidence.Record) {
 	}
 	if t.Failed() {
 		rec.Status = evidence.StatusFail
+		if rec.Attribution == nil {
+			rec.Attribution = &evidence.AttributionRecord{
+				Category: evidence.AttrUnknown,
+				Summary:  fmt.Sprintf("%s failed during verification (%s)", rec.ID, t.Name()),
+			}
+		}
 	}
 	evidence.Default().Record(rec)
+}
+
+// guardCanonicalEvidence registers a t.Cleanup fallback so that if a test or
+// subtest terminates early via t.Fatalf before recording an explicit evidence
+// entry, a StatusFail record (with AttrUnknown) is still written to the report.
+func guardCanonicalEvidence(t *testing.T, id string, layer evidence.Layer, runIndex int, entry, expected string) {
+	t.Helper()
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+		if evidence.Default().HasRecord(id, layer, runIndex, entry) {
+			return
+		}
+		evidence.Default().Record(evidence.Record{
+			ID:           id,
+			Layer:        layer,
+			RunIndex:     runIndex,
+			Status:       evidence.StatusFail,
+			Env:          evidence.EnvSnapshot{Entry: entry},
+			Expected:     expected,
+			Actual:       fmt.Sprintf("%s aborted early via test failure (%s)", id, t.Name()),
+			ReproCommand: fmt.Sprintf("go test -count=1 ./verify -run '^TestVerify_%s$'", id),
+			Attribution: &evidence.AttributionRecord{
+				Category: evidence.AttrUnknown,
+				Summary:  fmt.Sprintf("%s failed before emitting explicit evidence record (%s)", id, t.Name()),
+			},
+		})
+	})
 }

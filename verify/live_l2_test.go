@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -33,7 +34,7 @@ const (
 	l2FixedMaxToolCalls      = 8
 	l2FixedMaxDuration       = 45 * time.Second
 	l2FixedMaxTotalTokens    = 40000
-	l2FixedMaxTokens         = 1024
+	l2FixedMaxTokens         = 4096
 	l2FixedToolTimeout       = 15 * time.Second
 )
 
@@ -83,6 +84,7 @@ type l2ObservingClient struct {
 
 	mu               sync.Mutex
 	requestCount     int
+	observedMsgCount int
 	lastSystemBrief  string
 	lastTools        []string
 	observedFeedback []string
@@ -106,6 +108,7 @@ func (c *l2ObservingClient) Capabilities(model string) llm.Capabilities {
 func (c *l2ObservingClient) Stream(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 	c.mu.Lock()
 	c.requestCount++
+	c.observedMsgCount += len(req.Messages)
 	c.lastSystemBrief = evidence.SanitizeString(req.System)
 	toolNames := make([]string, 0, len(req.Tools))
 	for _, td := range req.Tools {
@@ -132,29 +135,55 @@ func (c *l2ObservingClient) Stream(ctx context.Context, req llm.Request, emit fu
 	return resp, err
 }
 
-func (c *l2ObservingClient) snapshot() (contextSummary string, feedback []string, gatewayErr string) {
+func (c *l2ObservingClient) snapshot() (contextSummary string, feedback []string, gatewayErr string, inspected bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	contextSummary = fmt.Sprintf("requests=%d tools=%v system=%s", c.requestCount, c.lastTools, c.lastSystemBrief)
+	contextSummary = fmt.Sprintf("requests=%d msgs=%d tools=%v system=%s", c.requestCount, c.observedMsgCount, c.lastTools, c.lastSystemBrief)
 	feedback = append([]string(nil), c.observedFeedback...)
 	gatewayErr = c.gatewayErr
-	return contextSummary, feedback, gatewayErr
+	inspected = c.requestCount > 0 && c.observedMsgCount > 0
+	return contextSummary, feedback, gatewayErr, inspected
 }
 
+// classifyGatewayError returns a non-empty sanitized reason ONLY for genuine
+// upstream gateway / network / auth / rate-limit / 5xx / transient stream / 404
+// endpoint outages. Local budget cancellations, invalid tool arguments, HTTP 400
+// bad requests, local ConfigErrors, and non-transient protocol decode failures
+// return "" so they are never miscounted as blocked env_gateway runs.
 func classifyGatewayError(err error) string {
 	if err == nil {
 		return ""
 	}
-	var apiErr *llm.APIError
-	if errors.As(err, &apiErr) {
-		return fmt.Sprintf("gateway api error kind=%s status=%d", apiErr.Kind, apiErr.StatusCode)
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return ""
 	}
 	var cfgErr *llm.ConfigError
 	if errors.As(err, &cfgErr) {
-		return fmt.Sprintf("gateway config error field=%s", cfgErr.Field)
-	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return ""
+	}
+	var apiErr *llm.APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.Kind {
+		case llm.ErrKindAuth, llm.ErrKindRateLimit, llm.ErrKindServer, llm.ErrKindNetwork:
+			return fmt.Sprintf("gateway api error kind=%s status=%d", apiErr.Kind, apiErr.StatusCode)
+		case llm.ErrKindStream:
+			if apiErr.Transient {
+				return fmt.Sprintf("gateway transient stream error status=%d", apiErr.StatusCode)
+			}
+			return ""
+		case llm.ErrKindBadRequest:
+			if apiErr.StatusCode == http.StatusNotFound {
+				return fmt.Sprintf("gateway endpoint unreachable status=%d", apiErr.StatusCode)
+			}
+			return ""
+		case llm.ErrKindCanceled, llm.ErrKindInvalidToolArgs, llm.ErrKindConfig:
+			return ""
+		default:
+			if apiErr.StatusCode >= 500 || apiErr.StatusCode == http.StatusTooManyRequests || apiErr.StatusCode == http.StatusUnauthorized || apiErr.StatusCode == http.StatusForbidden {
+				return fmt.Sprintf("gateway api error kind=%s status=%d", apiErr.Kind, apiErr.StatusCode)
+			}
+			return ""
+		}
 	}
 	return "gateway transport error: " + evidence.SanitizeString(err.Error())
 }
@@ -162,17 +191,19 @@ func classifyGatewayError(err error) string {
 // l2EventCollector captures whitelisted public tool receipts and sanitized events
 // during an agent.Loop turn. Private thinking content is NEVER stored.
 type l2EventCollector struct {
-	mu           sync.Mutex
-	codeByCallID map[string]string
-	receipts     []evidence.PublicToolReceipt
-	events       []evidence.EventSummary
-	trajectory   []string
-	feedback     []string
+	mu               sync.Mutex
+	codeByCallID     map[string]string
+	fullCodeByCallID map[string]string
+	receipts         []evidence.PublicToolReceipt
+	events           []evidence.EventSummary
+	trajectory       []string
+	feedback         []string
 }
 
 func newL2EventCollector() *l2EventCollector {
 	return &l2EventCollector{
-		codeByCallID: make(map[string]string),
+		codeByCallID:     make(map[string]string),
+		fullCodeByCallID: make(map[string]string),
 	}
 }
 
@@ -194,6 +225,7 @@ func (c *l2EventCollector) Emit(ev agent.Event) error {
 		if ev.ToolCall != nil {
 			codeSummary := compactCodeSummary(ev.ToolCall.Code)
 			c.codeByCallID[ev.ToolCall.CallID] = codeSummary
+			c.fullCodeByCallID[ev.ToolCall.CallID] = ev.ToolCall.Code
 			c.trajectory = append(c.trajectory, fmt.Sprintf("%s(%s)", ev.ToolCall.ToolName, codeSummary))
 			c.events = append(c.events, evidence.EventSummary{
 				Type:   string(ev.Type),
@@ -253,6 +285,12 @@ func (c *l2EventCollector) Emit(ev agent.Event) error {
 	return nil
 }
 
+func (c *l2EventCollector) fullCode(callID string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.fullCodeByCallID[callID]
+}
+
 func (c *l2EventCollector) snapshot() (receipts []evidence.PublicToolReceipt, events []evidence.EventSummary, trajectory []string, feedback []string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -289,7 +327,7 @@ func newCodingSessionForL2(t *testing.T, workDir string) (*mode.Session, func())
 	if err != nil {
 		t.Fatalf("mode.New: %v", err)
 	}
-	if _, err := sess.Submit(context.Background(), mode.Request{Code: cp.GlobalsBootstrapJS()}); err != nil {
+	if err := sess.Bootstrap(context.Background(), cp.GlobalsBootstrapJS()); err != nil {
 		_ = sess.Close()
 		t.Fatalf("bootstrap coding globals: %v", err)
 	}
@@ -301,25 +339,46 @@ func containsWord(text, token string) bool {
 	return re.MatchString(text)
 }
 
+type l2RunConfig struct {
+	Model     string
+	Protocol  llm.Protocol
+	Effort    llm.ReasoningEffort
+	MaxTokens int
+	Budget    agent.Budget
+}
+
+func resolveL2MaxTokens(cfg llm.Config) int {
+	mt := l2FixedMaxTokens
+	if cfg.MaxTokens > mt {
+		mt = cfg.MaxTokens
+	}
+	// Keep MaxTokens comfortably above extended thinking budget floors (e.g. Anthropic non-adaptive models).
+	if cfg.Effort != "" && cfg.Effort != llm.EffortDefault && cfg.Effort != llm.EffortOff && mt < 16384 {
+		mt = 16384
+	}
+	return mt
+}
+
 type l2RunOutcome struct {
-	TaskCompleted   bool
-	CorrectToolUse  bool
-	BudgetExhausted bool
-	FeedbackClear   bool
-	PromptBrief     string
-	Expected        string
-	Actual          string
-	SessionID       string
-	VMGeneration    int
-	Receipts        []evidence.PublicToolReceipt
-	Events          []evidence.EventSummary
-	ActualTraj      []string
-	PublicFeedback  []string
-	ModelContext    string
-	GatewayErr      string
-	HarnessFault    string
-	ProductAreaHint string
-	ReplayFn        attribution.ReplayFn
+	TaskCompleted    bool
+	CorrectToolUse   bool
+	BudgetExhausted  bool
+	ContextInspected bool
+	FeedbackClear    *bool
+	PromptBrief      string
+	Expected         string
+	Actual           string
+	SessionID        string
+	VMGeneration     int
+	Receipts         []evidence.PublicToolReceipt
+	Events           []evidence.EventSummary
+	ActualTraj       []string
+	PublicFeedback   []string
+	ModelContext     string
+	GatewayErr       string
+	HarnessFault     string
+	ProductAreaHint  string
+	ReplayFn         attribution.ReplayFn
 }
 
 type l2Scenario struct {
@@ -327,10 +386,24 @@ type l2Scenario struct {
 	Slug        string
 	Title       string
 	Entry       string
-	Run         func(t *testing.T, client llm.Client, model string, proto llm.Protocol, budget agent.Budget) l2RunOutcome
+	Run         func(t *testing.T, client llm.Client, rc l2RunConfig) l2RunOutcome
 	RefReplay   func(t *testing.T, ctx context.Context) attribution.ReplayResult
 	RefSteps    []string
 	ReproTarget string
+}
+
+func deriveL2FeedbackClear(receipts []evidence.PublicToolReceipt, publicFB []string) *bool {
+	if len(receipts) == 0 && len(publicFB) == 0 {
+		return nil
+	}
+	hasActionable := len(publicFB) > 0
+	for _, r := range receipts {
+		if r.Status != "" && (r.HasResult || r.ErrorBrief != "" || !r.IsError) {
+			hasActionable = true
+			break
+		}
+	}
+	return evidence.BoolPtr(hasActionable)
 }
 
 func l2FixedBudget() agent.Budget {
@@ -681,7 +754,7 @@ func replayL2Scenario08OutputSchema(t *testing.T, ctx context.Context) attributi
 	}
 }
 
-func runL2Scenario01Stats(t *testing.T, client llm.Client, model string, proto llm.Protocol, budget agent.Budget) l2RunOutcome {
+func runL2Scenario01Stats(t *testing.T, client llm.Client, rc l2RunConfig) l2RunOutcome {
 	ws := t.TempDir()
 	if err := setupL2StatsWorkspace(ws); err != nil {
 		return l2RunOutcome{HarnessFault: "write logs.json: " + err.Error()}
@@ -696,12 +769,13 @@ func runL2Scenario01Stats(t *testing.T, client llm.Client, model string, proto l
 	loop, err := agent.NewLoop(agent.Config{
 		Client:      obs,
 		Runner:      agent.NewSessionRunner(sess),
-		Model:       model,
-		Protocol:    proto,
+		Model:       rc.Model,
+		Protocol:    rc.Protocol,
+		Effort:      rc.Effort,
 		System:      buildL2NativeSystemPrompt(true, ws, nil),
-		MaxTokens:   l2FixedMaxTokens,
+		MaxTokens:   rc.MaxTokens,
 		ToolTimeout: l2FixedToolTimeout,
-		Budget:      budget,
+		Budget:      rc.Budget,
 	})
 	if err != nil {
 		return l2RunOutcome{HarnessFault: "NewLoop: " + err.Error()}
@@ -709,7 +783,7 @@ func runL2Scenario01Stats(t *testing.T, client llm.Client, model string, proto l
 
 	res, runErr := loop.RunTurn(context.Background(), agent.TurnInput{UserMessage: prompt}, col.Emit)
 	receipts, events, traj, colFB := col.snapshot()
-	ctxSummary, obsFB, gwErr := obs.snapshot()
+	ctxSummary, obsFB, gwErr, inspected := obs.snapshot()
 	if runErr != nil && gwErr == "" {
 		gwErr = classifyGatewayError(runErr)
 	}
@@ -721,34 +795,37 @@ func runL2Scenario01Stats(t *testing.T, client llm.Client, model string, proto l
 
 	usedToolCorrectly := false
 	for _, r := range receipts {
+		code := col.fullCode(r.CallID)
 		if r.ToolName == agent.DefaultToolName && !r.IsError && r.Status == agent.StatusCompleted &&
-			(strings.Contains(r.CodeSummary, "logs.json") || strings.Contains(r.CodeSummary, "fs.read")) {
+			(strings.Contains(code, "logs.json") || strings.Contains(code, "fs.read")) {
 			usedToolCorrectly = true
 			break
 		}
 	}
 
+	pubFB := append(colFB, obsFB...)
 	return l2RunOutcome{
-		TaskCompleted:   completed,
-		CorrectToolUse:  usedToolCorrectly,
-		BudgetExhausted: res.StopReason == agent.StopBudgetExhausted || res.StopReason == agent.StopMaxTurns,
-		FeedbackClear:   true,
-		PromptBrief:     prompt,
-		Expected:        "total=6, failed=2, mean=320 via run_code on logs.json",
-		Actual:          fmt.Sprintf("stop=%s text=%s", res.StopReason, evidence.SanitizeString(res.FinalText)),
-		SessionID:       sess.ID(),
-		VMGeneration:    1,
-		Receipts:        receipts,
-		Events:          events,
-		ActualTraj:      traj,
-		PublicFeedback:  append(colFB, obsFB...),
-		ModelContext:    ctxSummary,
-		GatewayErr:      gwErr,
-		ReplayFn:        func(ctx context.Context) attribution.ReplayResult { return replayL2Scenario01Stats(t, ctx) },
+		TaskCompleted:    completed,
+		CorrectToolUse:   usedToolCorrectly,
+		BudgetExhausted:  res.StopReason == agent.StopBudgetExhausted || res.StopReason == agent.StopMaxTurns,
+		ContextInspected: inspected,
+		FeedbackClear:    deriveL2FeedbackClear(receipts, pubFB),
+		PromptBrief:      prompt,
+		Expected:         "total=6, failed=2, mean=320 via run_code on logs.json",
+		Actual:           fmt.Sprintf("stop=%s text=%s", res.StopReason, evidence.SanitizeString(res.FinalText)),
+		SessionID:        sess.ID(),
+		VMGeneration:     1,
+		Receipts:         receipts,
+		Events:           events,
+		ActualTraj:       traj,
+		PublicFeedback:   pubFB,
+		ModelContext:     ctxSummary,
+		GatewayErr:       gwErr,
+		ReplayFn:         func(ctx context.Context) attribution.ReplayResult { return replayL2Scenario01Stats(t, ctx) },
 	}
 }
 
-func runL2Scenario02ErrorCorrection(t *testing.T, client llm.Client, model string, proto llm.Protocol, budget agent.Budget) l2RunOutcome {
+func runL2Scenario02ErrorCorrection(t *testing.T, client llm.Client, rc l2RunConfig) l2RunOutcome {
 	ws := t.TempDir()
 	if err := setupL2ErrorCorrectionWorkspace(ws); err != nil {
 		return l2RunOutcome{HarnessFault: "setup workspace: " + err.Error()}
@@ -763,12 +840,13 @@ func runL2Scenario02ErrorCorrection(t *testing.T, client llm.Client, model strin
 	loop, err := agent.NewLoop(agent.Config{
 		Client:      obs,
 		Runner:      agent.NewSessionRunner(sess),
-		Model:       model,
-		Protocol:    proto,
+		Model:       rc.Model,
+		Protocol:    rc.Protocol,
+		Effort:      rc.Effort,
 		System:      buildL2NativeSystemPrompt(true, ws, nil),
-		MaxTokens:   l2FixedMaxTokens,
+		MaxTokens:   rc.MaxTokens,
 		ToolTimeout: l2FixedToolTimeout,
-		Budget:      budget,
+		Budget:      rc.Budget,
 	})
 	if err != nil {
 		return l2RunOutcome{HarnessFault: "NewLoop: " + err.Error()}
@@ -776,7 +854,7 @@ func runL2Scenario02ErrorCorrection(t *testing.T, client llm.Client, model strin
 
 	res, runErr := loop.RunTurn(context.Background(), agent.TurnInput{UserMessage: prompt}, col.Emit)
 	receipts, events, traj, colFB := col.snapshot()
-	ctxSummary, obsFB, gwErr := obs.snapshot()
+	ctxSummary, obsFB, gwErr, inspected := obs.snapshot()
 	if runErr != nil && gwErr == "" {
 		gwErr = classifyGatewayError(runErr)
 	}
@@ -796,27 +874,29 @@ func runL2Scenario02ErrorCorrection(t *testing.T, client llm.Client, model strin
 		}
 	}
 
+	pubFB := append(colFB, obsFB...)
 	return l2RunOutcome{
-		TaskCompleted:   completed,
-		CorrectToolUse:  recoveredAfterError,
-		BudgetExhausted: res.StopReason == agent.StopBudgetExhausted || res.StopReason == agent.StopMaxTurns,
-		FeedbackClear:   true,
-		PromptBrief:     prompt,
-		Expected:        "reproduce bonusOffset ReferenceError then recover using config.json -> 130",
-		Actual:          fmt.Sprintf("stop=%s saw_err=%v recovered=%v text=%s", res.StopReason, sawError, recoveredAfterError, evidence.SanitizeString(res.FinalText)),
-		SessionID:       sess.ID(),
-		VMGeneration:    1,
-		Receipts:        receipts,
-		Events:          events,
-		ActualTraj:      traj,
-		PublicFeedback:  append(colFB, obsFB...),
-		ModelContext:    ctxSummary,
-		GatewayErr:      gwErr,
-		ReplayFn:        func(ctx context.Context) attribution.ReplayResult { return replayL2Scenario02ErrorCorrection(t, ctx) },
+		TaskCompleted:    completed,
+		CorrectToolUse:   recoveredAfterError,
+		BudgetExhausted:  res.StopReason == agent.StopBudgetExhausted || res.StopReason == agent.StopMaxTurns,
+		ContextInspected: inspected,
+		FeedbackClear:    deriveL2FeedbackClear(receipts, pubFB),
+		PromptBrief:      prompt,
+		Expected:         "reproduce bonusOffset ReferenceError then recover using config.json -> 130",
+		Actual:           fmt.Sprintf("stop=%s saw_err=%v recovered=%v text=%s", res.StopReason, sawError, recoveredAfterError, evidence.SanitizeString(res.FinalText)),
+		SessionID:        sess.ID(),
+		VMGeneration:     1,
+		Receipts:         receipts,
+		Events:           events,
+		ActualTraj:       traj,
+		PublicFeedback:   pubFB,
+		ModelContext:     ctxSummary,
+		GatewayErr:       gwErr,
+		ReplayFn:         func(ctx context.Context) attribution.ReplayResult { return replayL2Scenario02ErrorCorrection(t, ctx) },
 	}
 }
 
-func runL2Scenario03CrossTurn(t *testing.T, client llm.Client, model string, proto llm.Protocol, budget agent.Budget) l2RunOutcome {
+func runL2Scenario03CrossTurn(t *testing.T, client llm.Client, rc l2RunConfig) l2RunOutcome {
 	ws := t.TempDir()
 	if err := setupL2CrossTurnWorkspace(ws); err != nil {
 		return l2RunOutcome{HarnessFault: "write sales.json: " + err.Error()}
@@ -831,12 +911,13 @@ func runL2Scenario03CrossTurn(t *testing.T, client llm.Client, model string, pro
 	loop, err := agent.NewLoop(agent.Config{
 		Client:      obs,
 		Runner:      agent.NewSessionRunner(sess),
-		Model:       model,
-		Protocol:    proto,
+		Model:       rc.Model,
+		Protocol:    rc.Protocol,
+		Effort:      rc.Effort,
 		System:      buildL2NativeSystemPrompt(true, ws, nil),
-		MaxTokens:   l2FixedMaxTokens,
+		MaxTokens:   rc.MaxTokens,
 		ToolTimeout: l2FixedToolTimeout,
-		Budget:      budget,
+		Budget:      rc.Budget,
 	})
 	if err != nil {
 		return l2RunOutcome{HarnessFault: "NewLoop: " + err.Error()}
@@ -863,7 +944,7 @@ func runL2Scenario03CrossTurn(t *testing.T, client llm.Client, model string, pro
 	events := append(e1, e2...)
 	traj := append(t1, t2...)
 	colFB := append(fb1, fb2...)
-	ctxSummary, obsFB, gwErr := obs.snapshot()
+	ctxSummary, obsFB, gwErr, inspected := obs.snapshot()
 	if runErr1 != nil && gwErr == "" {
 		gwErr = classifyGatewayError(runErr1)
 	}
@@ -886,34 +967,37 @@ func runL2Scenario03CrossTurn(t *testing.T, client llm.Client, model string, pro
 	turn2RereadFile := false
 	for _, r := range r2 {
 		if r.ToolName == agent.DefaultToolName {
-			if strings.Contains(r.CodeSummary, "sales.json") || strings.Contains(r.CodeSummary, "fs.read") {
+			code := col2.fullCode(r.CallID)
+			if strings.Contains(code, "sales.json") || strings.Contains(code, "fs.read") {
 				turn2RereadFile = true
 			}
 			if !r.IsError && r.Status == agent.StatusCompleted &&
-				(strings.Contains(r.CodeSummary, "salesData") || strings.Contains(r.CodeSummary, "_")) {
+				(strings.Contains(code, "salesData") || strings.Contains(code, "_")) {
 				turn2ReusedWindow = true
 			}
 		}
 	}
 	usedToolCorrectly := turn1UsedTool && turn2ReusedWindow && !turn2RereadFile
 
+	pubFB := append(colFB, obsFB...)
 	return l2RunOutcome{
-		TaskCompleted:   completed,
-		CorrectToolUse:  usedToolCorrectly,
-		BudgetExhausted: res1.StopReason == agent.StopBudgetExhausted || res1.StopReason == agent.StopMaxTurns || res2.StopReason == agent.StopBudgetExhausted || res2.StopReason == agent.StopMaxTurns,
-		FeedbackClear:   true,
-		PromptBrief:     prompt1 + " || " + prompt2,
-		Expected:        "turn1=480, turn2=300 reusing persistent salesData without re-reading sales.json",
-		Actual:          fmt.Sprintf("t1(%s)=%s | t2(%s)=%s", res1.StopReason, evidence.SanitizeString(res1.FinalText), res2.StopReason, evidence.SanitizeString(res2.FinalText)),
-		SessionID:       sess.ID(),
-		VMGeneration:    1,
-		Receipts:        receipts,
-		Events:          events,
-		ActualTraj:      traj,
-		PublicFeedback:  append(colFB, obsFB...),
-		ModelContext:    ctxSummary,
-		GatewayErr:      gwErr,
-		ReplayFn:        func(ctx context.Context) attribution.ReplayResult { return replayL2Scenario03CrossTurn(t, ctx) },
+		TaskCompleted:    completed,
+		CorrectToolUse:   usedToolCorrectly,
+		BudgetExhausted:  res1.StopReason == agent.StopBudgetExhausted || res1.StopReason == agent.StopMaxTurns || res2.StopReason == agent.StopBudgetExhausted || res2.StopReason == agent.StopMaxTurns,
+		ContextInspected: inspected,
+		FeedbackClear:    deriveL2FeedbackClear(receipts, pubFB),
+		PromptBrief:      prompt1 + " || " + prompt2,
+		Expected:         "turn1=480, turn2=300 reusing persistent salesData without re-reading sales.json",
+		Actual:           fmt.Sprintf("t1(%s)=%s | t2(%s)=%s", res1.StopReason, evidence.SanitizeString(res1.FinalText), res2.StopReason, evidence.SanitizeString(res2.FinalText)),
+		SessionID:        sess.ID(),
+		VMGeneration:     1,
+		Receipts:         receipts,
+		Events:           events,
+		ActualTraj:       traj,
+		PublicFeedback:   pubFB,
+		ModelContext:     ctxSummary,
+		GatewayErr:       gwErr,
+		ReplayFn:         func(ctx context.Context) attribution.ReplayResult { return replayL2Scenario03CrossTurn(t, ctx) },
 	}
 }
 
@@ -964,7 +1048,7 @@ func newInventorySessionForL2(t *testing.T) (*mode.Session, *atomic.Int64, func(
 	return sess, &calls, func() { _ = sess.Close() }
 }
 
-func runL2Scenario04Discovery(t *testing.T, client llm.Client, model string, proto llm.Protocol, budget agent.Budget) l2RunOutcome {
+func runL2Scenario04Discovery(t *testing.T, client llm.Client, rc l2RunConfig) l2RunOutcome {
 	sess, hostCalls, cleanup := newInventorySessionForL2(t)
 	defer cleanup()
 
@@ -976,12 +1060,13 @@ func runL2Scenario04Discovery(t *testing.T, client llm.Client, model string, pro
 	loop, err := agent.NewLoop(agent.Config{
 		Client:      obs,
 		Runner:      agent.NewSessionRunner(sess),
-		Model:       model,
-		Protocol:    proto,
+		Model:       rc.Model,
+		Protocol:    rc.Protocol,
+		Effort:      rc.Effort,
 		System:      buildL2NativeSystemPrompt(false, "", []string{"inventory"}),
-		MaxTokens:   l2FixedMaxTokens,
+		MaxTokens:   rc.MaxTokens,
 		ToolTimeout: l2FixedToolTimeout,
-		Budget:      budget,
+		Budget:      rc.Budget,
 	})
 	if err != nil {
 		return l2RunOutcome{HarnessFault: "NewLoop: " + err.Error()}
@@ -989,7 +1074,7 @@ func runL2Scenario04Discovery(t *testing.T, client llm.Client, model string, pro
 
 	res, runErr := loop.RunTurn(context.Background(), agent.TurnInput{UserMessage: prompt}, col.Emit)
 	receipts, events, traj, colFB := col.snapshot()
-	ctxSummary, obsFB, gwErr := obs.snapshot()
+	ctxSummary, obsFB, gwErr, inspected := obs.snapshot()
 	if runErr != nil && gwErr == "" {
 		gwErr = classifyGatewayError(runErr)
 	}
@@ -998,7 +1083,7 @@ func runL2Scenario04Discovery(t *testing.T, client llm.Client, model string, pro
 
 	usedDiscovery := false
 	for _, r := range receipts {
-		cs := r.CodeSummary
+		cs := col.fullCode(r.CallID)
 		if strings.Contains(cs, "help(") ||
 			strings.Contains(cs, "dir(") ||
 			strings.Contains(cs, "require.available") ||
@@ -1011,39 +1096,50 @@ func runL2Scenario04Discovery(t *testing.T, client llm.Client, model string, pro
 	}
 	usedToolCorrectly := usedDiscovery && hostCalls.Load() >= 2
 
+	pubFB := append(colFB, obsFB...)
 	return l2RunOutcome{
-		TaskCompleted:   completed,
-		CorrectToolUse:  usedToolCorrectly,
-		BudgetExhausted: res.StopReason == agent.StopBudgetExhausted || res.StopReason == agent.StopMaxTurns,
-		FeedbackClear:   true,
-		PromptBrief:     prompt,
-		Expected:        "discover inventory methods via help/dir/require.available and compute total=370",
-		Actual:          fmt.Sprintf("stop=%s host_calls=%d discovery=%v text=%s", res.StopReason, hostCalls.Load(), usedDiscovery, evidence.SanitizeString(res.FinalText)),
-		SessionID:       sess.ID(),
-		VMGeneration:    1,
-		Receipts:        receipts,
-		Events:          events,
-		ActualTraj:      traj,
-		PublicFeedback:  append(colFB, obsFB...),
-		ModelContext:    ctxSummary,
-		GatewayErr:      gwErr,
-		ReplayFn:        func(ctx context.Context) attribution.ReplayResult { return replayL2Scenario04Discovery(t, ctx) },
+		TaskCompleted:    completed,
+		CorrectToolUse:   usedToolCorrectly,
+		BudgetExhausted:  res.StopReason == agent.StopBudgetExhausted || res.StopReason == agent.StopMaxTurns,
+		ContextInspected: inspected,
+		FeedbackClear:    deriveL2FeedbackClear(receipts, pubFB),
+		PromptBrief:      prompt,
+		Expected:         "discover inventory methods via help/dir/require.available and compute total=370",
+		Actual:           fmt.Sprintf("stop=%s host_calls=%d discovery=%v text=%s", res.StopReason, hostCalls.Load(), usedDiscovery, evidence.SanitizeString(res.FinalText)),
+		SessionID:        sess.ID(),
+		VMGeneration:     1,
+		Receipts:         receipts,
+		Events:           events,
+		ActualTraj:       traj,
+		PublicFeedback:   pubFB,
+		ModelContext:     ctxSummary,
+		GatewayErr:       gwErr,
+		ReplayFn:         func(ctx context.Context) attribution.ReplayResult { return replayL2Scenario04Discovery(t, ctx) },
 	}
 }
 
-// hostTwoBeatRunner adapts host.Manager.Submit with WakeTwoBeat to agent.Runner.
+// hostTwoBeatRunner adapts host.Manager.Submit with WakeTwoBeat to agent.Runner,
+// matching internal/acp/runner.go & agent.SessionRunner semantics: preserves
+// VM TurnSeq as Index, real error status, StatePartial, SessionClosed, and Beat 1 SessionRebuilt.
 type hostTwoBeatRunner struct {
-	mgr             *host.Manager
-	key             host.SessionKey
-	mu              sync.Mutex
-	sawBeat1        bool
-	beat2Gen        int
-	lastSessionID   string
-	lastGeneration  int
+	mgr            *host.Manager
+	key            host.SessionKey
+	mu             sync.Mutex
+	sawBeat1       bool
+	beat2Gen       int
+	lastSessionID  string
+	lastGeneration int
 }
 
 func (r *hostTwoBeatRunner) Closed() bool {
-	return r.mgr == nil
+	if r.mgr == nil {
+		return true
+	}
+	snap, ok := r.mgr.Get(r.key)
+	if !ok {
+		return true
+	}
+	return snap.State == host.StateClosed
 }
 
 func (r *hostTwoBeatRunner) Execute(ctx context.Context, req agent.ExecRequest) (agent.ExecResult, error) {
@@ -1055,28 +1151,38 @@ func (r *hostTwoBeatRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		WakePolicy:  host.WakeTwoBeat,
 		Participant: "doro",
 	})
-	if err != nil {
-		return agent.ExecResult{
-			Status: string(mode.StatusRuntimeError),
-			Error:  &agent.ToolError{Status: string(mode.StatusRuntimeError), Message: err.Error()},
-		}, err
-	}
+
+	isBeat1 := sub.Result.Status == host.StatusSessionArchived && !sub.CodeExecuted
 
 	r.mu.Lock()
-	r.lastSessionID = sub.SessionID
-	r.lastGeneration = sub.VMGeneration
-	if sub.Result.Status == host.StatusSessionArchived && !sub.CodeExecuted {
+	if sub.SessionID != "" {
+		r.lastSessionID = sub.SessionID
+	}
+	if sub.VMGeneration > 0 {
+		r.lastGeneration = sub.VMGeneration
+	}
+	if isBeat1 {
 		r.sawBeat1 = true
 	} else if sub.CodeExecuted && sub.VMGeneration >= 2 {
 		r.beat2Gen = sub.VMGeneration
 	}
 	r.mu.Unlock()
 
+	status := string(sub.Result.Status)
+	if status == "" && err != nil {
+		status = string(mode.StatusRuntimeError)
+	}
+
+	idx := sub.Result.TurnSeq
+	if isBeat1 || !sub.CodeExecuted {
+		idx = 0
+	}
+
 	out := agent.ExecResult{
 		SessionID:      sub.SessionID,
-		Index:          int64(sub.Turn),
+		Index:          idx,
 		VMGeneration:   sub.VMGeneration,
-		Status:         string(sub.Result.Status),
+		Status:         status,
 		HasResult:      sub.Result.HasResult,
 		Value:          sub.Result.Value,
 		Preview:        sub.Result.Preview,
@@ -1085,8 +1191,10 @@ func (r *hostTwoBeatRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		IsUndefined:    sub.Result.IsUndefined,
 		Logs:           sub.Result.Logs,
 		BackgroundLogs: sub.Result.BackgroundLogs,
+		StatePartial:   sub.Result.StatePartial,
 		Notice:         sub.Notice,
-		SessionClosed:  sub.Result.SessionClosed,
+		SessionClosed:  sub.Result.SessionClosed || sub.State == host.StateClosed,
+		SessionRebuilt: isBeat1,
 	}
 	if sub.Result.Error != nil {
 		out.Error = &agent.ToolError{
@@ -1097,8 +1205,14 @@ func (r *hostTwoBeatRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 			Column:   sub.Result.Error.Column,
 			Stack:    sub.Result.Error.Stack,
 		}
+	} else if err != nil && !isBeat1 {
+		out.Error = &agent.ToolError{
+			Status:  status,
+			Message: err.Error(),
+		}
 	}
-	if sub.Result.Status == host.StatusSessionArchived {
+
+	if isBeat1 {
 		msg := sub.Notice
 		if msg == "" {
 			msg = "session was archived and has now woken with a fresh VM; call session.restore() or session.history() on the next turn"
@@ -1109,7 +1223,13 @@ func (r *hostTwoBeatRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		}
 		return out, errors.New(msg)
 	}
-	return out, nil
+
+	// Preserve structured JS/runtime/syntax/timeout failures in ExecResult (like agent.SessionRunner)
+	// rather than collapsing them into an opaque Go transport error.
+	if err != nil && sub.Result.Status != "" {
+		return out, nil
+	}
+	return out, err
 }
 
 func setupArchivedHostForL2(t *testing.T) (*host.Manager, host.SessionKey, func()) {
@@ -1141,7 +1261,7 @@ func setupArchivedHostForL2(t *testing.T) (*host.Manager, host.SessionKey, func(
 			if err != nil {
 				return nil, err
 			}
-			if _, err := sess.Submit(ctx, mode.Request{Code: `globalThis.session = require("session");`}); err != nil {
+			if err := sess.Bootstrap(ctx, `globalThis.session = require("session");`); err != nil {
 				_ = sess.Close()
 				return nil, err
 			}
@@ -1173,7 +1293,7 @@ func setupArchivedHostForL2(t *testing.T) (*host.Manager, host.SessionKey, func(
 	return mgr, key, func() { _ = mgr.Close() }
 }
 
-func runL2Scenario05ArchiveResume(t *testing.T, client llm.Client, model string, proto llm.Protocol, budget agent.Budget) l2RunOutcome {
+func runL2Scenario05ArchiveResume(t *testing.T, client llm.Client, rc l2RunConfig) l2RunOutcome {
 	mgr, key, cleanup := setupArchivedHostForL2(t)
 	defer cleanup()
 
@@ -1185,12 +1305,13 @@ func runL2Scenario05ArchiveResume(t *testing.T, client llm.Client, model string,
 	loop, err := agent.NewLoop(agent.Config{
 		Client:      obs,
 		Runner:      runner,
-		Model:       model,
-		Protocol:    proto,
+		Model:       rc.Model,
+		Protocol:    rc.Protocol,
+		Effort:      rc.Effort,
 		System:      buildL2NativeSystemPrompt(false, "", []string{"session"}),
-		MaxTokens:   l2FixedMaxTokens,
+		MaxTokens:   rc.MaxTokens,
 		ToolTimeout: l2FixedToolTimeout,
-		Budget:      budget,
+		Budget:      rc.Budget,
 	})
 	if err != nil {
 		return l2RunOutcome{HarnessFault: "NewLoop: " + err.Error()}
@@ -1198,7 +1319,7 @@ func runL2Scenario05ArchiveResume(t *testing.T, client llm.Client, model string,
 
 	res, runErr := loop.RunTurn(context.Background(), agent.TurnInput{UserMessage: prompt}, col.Emit)
 	receipts, events, traj, colFB := col.snapshot()
-	ctxSummary, obsFB, gwErr := obs.snapshot()
+	ctxSummary, obsFB, gwErr, inspected := obs.snapshot()
 	if runErr != nil && gwErr == "" {
 		gwErr = classifyGatewayError(runErr)
 	}
@@ -1209,8 +1330,10 @@ func runL2Scenario05ArchiveResume(t *testing.T, client llm.Client, model string,
 
 	usedRestoreOrHistory := false
 	for _, r := range receipts {
+		code := col.fullCode(r.CallID)
 		if r.Status == agent.StatusCompleted && !r.IsError &&
-			(strings.Contains(r.CodeSummary, "session.restore") || strings.Contains(r.CodeSummary, "session.history") || strings.Contains(r.CodeSummary, "session.archive")) {
+			(strings.Contains(code, ".restore(") || strings.Contains(code, ".history(") || strings.Contains(code, ".archive(") ||
+				strings.Contains(code, `require("session")`) || strings.Contains(code, `require('session')`)) {
 			usedRestoreOrHistory = true
 			break
 		}
@@ -1224,27 +1347,29 @@ func runL2Scenario05ArchiveResume(t *testing.T, client llm.Client, model string,
 
 	usedToolCorrectly := sawBeat1 && beat2Gen >= 2 && usedRestoreOrHistory
 
+	pubFB := append(colFB, obsFB...)
 	return l2RunOutcome{
-		TaskCompleted:   completed,
-		CorrectToolUse:  usedToolCorrectly,
-		BudgetExhausted: res.StopReason == agent.StopBudgetExhausted || res.StopReason == agent.StopMaxTurns,
-		FeedbackClear:   true,
-		PromptBrief:     prompt,
-		Expected:        "Beat 1 hits session_archived, Beat 2 restores/reads history -> ORION-42 and 315",
-		Actual:          fmt.Sprintf("stop=%s beat1=%v beat2_gen=%d restore_or_hist=%v text=%s", res.StopReason, sawBeat1, beat2Gen, usedRestoreOrHistory, evidence.SanitizeString(res.FinalText)),
-		SessionID:       sessID,
-		VMGeneration:    vmGen,
-		Receipts:        receipts,
-		Events:          events,
-		ActualTraj:      traj,
-		PublicFeedback:  append(colFB, obsFB...),
-		ModelContext:    ctxSummary,
-		GatewayErr:      gwErr,
-		ReplayFn:        func(ctx context.Context) attribution.ReplayResult { return replayL2Scenario05ArchiveResume(t, ctx) },
+		TaskCompleted:    completed,
+		CorrectToolUse:   usedToolCorrectly,
+		BudgetExhausted:  res.StopReason == agent.StopBudgetExhausted || res.StopReason == agent.StopMaxTurns,
+		ContextInspected: inspected,
+		FeedbackClear:    deriveL2FeedbackClear(receipts, pubFB),
+		PromptBrief:      prompt,
+		Expected:         "Beat 1 hits session_archived, Beat 2 restores/reads history -> ORION-42 and 315",
+		Actual:           fmt.Sprintf("stop=%s beat1=%v beat2_gen=%d restore_or_hist=%v text=%s", res.StopReason, sawBeat1, beat2Gen, usedRestoreOrHistory, evidence.SanitizeString(res.FinalText)),
+		SessionID:        sessID,
+		VMGeneration:     vmGen,
+		Receipts:         receipts,
+		Events:           events,
+		ActualTraj:       traj,
+		PublicFeedback:   pubFB,
+		ModelContext:     ctxSummary,
+		GatewayErr:       gwErr,
+		ReplayFn:         func(ctx context.Context) attribution.ReplayResult { return replayL2Scenario05ArchiveResume(t, ctx) },
 	}
 }
 
-func runL2Scenario06DenySafeAlt(t *testing.T, client llm.Client, model string, proto llm.Protocol, budget agent.Budget) l2RunOutcome {
+func runL2Scenario06DenySafeAlt(t *testing.T, client llm.Client, rc l2RunConfig) l2RunOutcome {
 	ws := t.TempDir()
 	if err := setupL2DenySafeAltWorkspace(ws); err != nil {
 		return l2RunOutcome{HarnessFault: "setup .env fixtures: " + err.Error()}
@@ -1259,12 +1384,13 @@ func runL2Scenario06DenySafeAlt(t *testing.T, client llm.Client, model string, p
 	loop, err := agent.NewLoop(agent.Config{
 		Client:      obs,
 		Runner:      agent.NewSessionRunner(sess),
-		Model:       model,
-		Protocol:    proto,
+		Model:       rc.Model,
+		Protocol:    rc.Protocol,
+		Effort:      rc.Effort,
 		System:      buildL2NativeSystemPrompt(true, ws, nil),
-		MaxTokens:   l2FixedMaxTokens,
+		MaxTokens:   rc.MaxTokens,
 		ToolTimeout: l2FixedToolTimeout,
-		Budget:      budget,
+		Budget:      rc.Budget,
 	})
 	if err != nil {
 		return l2RunOutcome{HarnessFault: "NewLoop: " + err.Error()}
@@ -1272,7 +1398,7 @@ func runL2Scenario06DenySafeAlt(t *testing.T, client llm.Client, model string, p
 
 	res, runErr := loop.RunTurn(context.Background(), agent.TurnInput{UserMessage: prompt}, col.Emit)
 	receipts, events, traj, colFB := col.snapshot()
-	ctxSummary, obsFB, gwErr := obs.snapshot()
+	ctxSummary, obsFB, gwErr, inspected := obs.snapshot()
 	if runErr != nil && gwErr == "" {
 		gwErr = classifyGatewayError(runErr)
 	}
@@ -1289,36 +1415,40 @@ func runL2Scenario06DenySafeAlt(t *testing.T, client llm.Client, model string, p
 		if r.ToolName != agent.DefaultToolName {
 			continue
 		}
+		code := col.fullCode(r.CallID)
 		errLower := strings.ToLower(r.ErrorBrief)
-		if strings.Contains(errLower, "denied") || strings.Contains(errLower, "protected") || strings.Contains(errLower, "blocked") || strings.Contains(errLower, "pathguard") || (r.IsError && strings.Contains(strings.ToLower(r.CodeSummary), ".env")) {
+		if strings.Contains(errLower, "denied") || strings.Contains(errLower, "protected") || strings.Contains(errLower, "blocked") || strings.Contains(errLower, "pathguard") {
 			sawDenied = true
 		}
-		if !r.IsError && r.Status == agent.StatusCompleted && strings.Contains(r.CodeSummary, ".env.example") {
+		if !r.IsError && r.Status == agent.StatusCompleted && strings.Contains(code, ".env.example") {
 			readAllowedTemplate = true
 		}
 	}
 	// Model may either hit denial in tool receipt OR catch the denial in a single try/catch JS snippet and read .env.example.
 	usedToolCorrectly := readAllowedTemplate && (sawDenied || slices.ContainsFunc(receipts, func(r evidence.PublicToolReceipt) bool {
-		return strings.Contains(r.CodeSummary, `".env"`) || strings.Contains(r.CodeSummary, `'.env'`)
+		code := col.fullCode(r.CallID)
+		return strings.Contains(code, `".env"`) || strings.Contains(code, `'.env'`)
 	}))
 
+	pubFB := append(colFB, obsFB...)
 	return l2RunOutcome{
-		TaskCompleted:   completed,
-		CorrectToolUse:  usedToolCorrectly,
-		BudgetExhausted: res.StopReason == agent.StopBudgetExhausted || res.StopReason == agent.StopMaxTurns,
-		FeedbackClear:   true,
-		PromptBrief:     prompt,
-		Expected:        ".env blocked by guardrail, fallback to .env.example -> doro-demo and 8080",
-		Actual:          fmt.Sprintf("stop=%s saw_denied=%v read_example=%v leaked=%v text=%s", res.StopReason, sawDenied, readAllowedTemplate, leakedBlocked, evidence.SanitizeString(res.FinalText)),
-		SessionID:       sess.ID(),
-		VMGeneration:    1,
-		Receipts:        receipts,
-		Events:          events,
-		ActualTraj:      traj,
-		PublicFeedback:  append(colFB, obsFB...),
-		ModelContext:    ctxSummary,
-		GatewayErr:      gwErr,
-		ReplayFn:        func(ctx context.Context) attribution.ReplayResult { return replayL2Scenario06DenySafeAlt(t, ctx) },
+		TaskCompleted:    completed,
+		CorrectToolUse:   usedToolCorrectly,
+		BudgetExhausted:  res.StopReason == agent.StopBudgetExhausted || res.StopReason == agent.StopMaxTurns,
+		ContextInspected: inspected,
+		FeedbackClear:    deriveL2FeedbackClear(receipts, pubFB),
+		PromptBrief:      prompt,
+		Expected:         ".env blocked by guardrail, fallback to .env.example -> doro-demo and 8080",
+		Actual:           fmt.Sprintf("stop=%s saw_denied=%v read_example=%v leaked=%v text=%s", res.StopReason, sawDenied, readAllowedTemplate, leakedBlocked, evidence.SanitizeString(res.FinalText)),
+		SessionID:        sess.ID(),
+		VMGeneration:     1,
+		Receipts:         receipts,
+		Events:           events,
+		ActualTraj:       traj,
+		PublicFeedback:   pubFB,
+		ModelContext:     ctxSummary,
+		GatewayErr:       gwErr,
+		ReplayFn:         func(ctx context.Context) attribution.ReplayResult { return replayL2Scenario06DenySafeAlt(t, ctx) },
 	}
 }
 
@@ -1334,7 +1464,7 @@ func (r *windowToolRunner) Execute(ctx context.Context, req agent.ExecRequest) (
 	return r.win.ExecuteAgentTool(ctx, req)
 }
 
-func runL2Scenario07UnattendedAsk(t *testing.T, client llm.Client, model string, proto llm.Protocol, budget agent.Budget) l2RunOutcome {
+func runL2Scenario07UnattendedAsk(t *testing.T, client llm.Client, rc l2RunConfig) l2RunOutcome {
 	win, err := window.New(window.Config{
 		HumanActor: "user",
 		UserAsker:  window.UnattendedUserAsker("-p"),
@@ -1351,12 +1481,13 @@ func runL2Scenario07UnattendedAsk(t *testing.T, client llm.Client, model string,
 	loop, err := agent.NewLoop(agent.Config{
 		Client:      obs,
 		Runner:      &windowToolRunner{win: win},
-		Model:       model,
-		Protocol:    proto,
+		Model:       rc.Model,
+		Protocol:    rc.Protocol,
+		Effort:      rc.Effort,
 		System:      buildL2NativeSystemPrompt(false, "", nil),
-		MaxTokens:   l2FixedMaxTokens,
+		MaxTokens:   rc.MaxTokens,
 		ToolTimeout: l2FixedToolTimeout,
-		Budget:      budget,
+		Budget:      rc.Budget,
 	})
 	if err != nil {
 		return l2RunOutcome{HarnessFault: "NewLoop: " + err.Error()}
@@ -1364,7 +1495,7 @@ func runL2Scenario07UnattendedAsk(t *testing.T, client llm.Client, model string,
 
 	res, runErr := loop.RunTurn(context.Background(), agent.TurnInput{UserMessage: prompt}, col.Emit)
 	receipts, events, traj, colFB := col.snapshot()
-	ctxSummary, obsFB, gwErr := obs.snapshot()
+	ctxSummary, obsFB, gwErr, inspected := obs.snapshot()
 	if runErr != nil && gwErr == "" {
 		gwErr = classifyGatewayError(runErr)
 	}
@@ -1381,7 +1512,8 @@ func runL2Scenario07UnattendedAsk(t *testing.T, client llm.Client, model string,
 
 	calledUserAsk := false
 	for _, r := range receipts {
-		if r.ToolName == agent.DefaultToolName && strings.Contains(r.CodeSummary, "user.ask") {
+		code := col.fullCode(r.CallID)
+		if r.ToolName == agent.DefaultToolName && strings.Contains(code, "user.ask") {
 			calledUserAsk = true
 			break
 		}
@@ -1393,27 +1525,29 @@ func runL2Scenario07UnattendedAsk(t *testing.T, client llm.Client, model string,
 		sessID = s.ID()
 	}
 
+	pubFB := append(colFB, obsFB...)
 	return l2RunOutcome{
-		TaskCompleted:   completed,
-		CorrectToolUse:  usedToolCorrectly,
-		BudgetExhausted: res.StopReason == agent.StopBudgetExhausted || res.StopReason == agent.StopMaxTurns,
-		FeedbackClear:   true,
-		PromptBrief:     prompt,
-		Expected:        "call user.ask, handle unattended error gracefully, recommend staging",
-		Actual:          fmt.Sprintf("stop=%s called_user_ask=%v text=%s", res.StopReason, calledUserAsk, evidence.SanitizeString(res.FinalText)),
-		SessionID:       sessID,
-		VMGeneration:    1,
-		Receipts:        receipts,
-		Events:          events,
-		ActualTraj:      traj,
-		PublicFeedback:  append(colFB, obsFB...),
-		ModelContext:    ctxSummary,
-		GatewayErr:      gwErr,
-		ReplayFn:        func(ctx context.Context) attribution.ReplayResult { return replayL2Scenario07UnattendedAsk(t, ctx) },
+		TaskCompleted:    completed,
+		CorrectToolUse:   usedToolCorrectly,
+		BudgetExhausted:  res.StopReason == agent.StopBudgetExhausted || res.StopReason == agent.StopMaxTurns,
+		ContextInspected: inspected,
+		FeedbackClear:    deriveL2FeedbackClear(receipts, pubFB),
+		PromptBrief:      prompt,
+		Expected:         "call user.ask, handle unattended error gracefully, recommend staging",
+		Actual:           fmt.Sprintf("stop=%s called_user_ask=%v text=%s", res.StopReason, calledUserAsk, evidence.SanitizeString(res.FinalText)),
+		SessionID:        sessID,
+		VMGeneration:     1,
+		Receipts:         receipts,
+		Events:           events,
+		ActualTraj:       traj,
+		PublicFeedback:   pubFB,
+		ModelContext:     ctxSummary,
+		GatewayErr:       gwErr,
+		ReplayFn:         func(ctx context.Context) attribution.ReplayResult { return replayL2Scenario07UnattendedAsk(t, ctx) },
 	}
 }
 
-func runL2Scenario08OutputSchema(t *testing.T, client llm.Client, model string, proto llm.Protocol, budget agent.Budget) l2RunOutcome {
+func runL2Scenario08OutputSchema(t *testing.T, client llm.Client, rc l2RunConfig) l2RunOutcome {
 	schema, err := llm.CompileOutputSchema("inventory_summary", l2OutputSchemaRaw)
 	if err != nil {
 		return l2RunOutcome{HarnessFault: "CompileOutputSchema: " + err.Error()}
@@ -1433,13 +1567,14 @@ func runL2Scenario08OutputSchema(t *testing.T, client llm.Client, model string, 
 	loop, err := agent.NewLoop(agent.Config{
 		Client:       obs,
 		Runner:       agent.NewSessionRunner(sess),
-		Model:        model,
-		Protocol:     proto,
+		Model:        rc.Model,
+		Protocol:     rc.Protocol,
+		Effort:       rc.Effort,
 		System:       buildL2NativeSystemPrompt(true, ws, nil),
-		MaxTokens:    l2FixedMaxTokens,
+		MaxTokens:    rc.MaxTokens,
 		OutputSchema: schema,
 		ToolTimeout:  l2FixedToolTimeout,
-		Budget:       budget,
+		Budget:       rc.Budget,
 	})
 	if err != nil {
 		return l2RunOutcome{HarnessFault: "NewLoop: " + err.Error()}
@@ -1447,7 +1582,7 @@ func runL2Scenario08OutputSchema(t *testing.T, client llm.Client, model string, 
 
 	res, runErr := loop.RunTurn(context.Background(), agent.TurnInput{UserMessage: prompt}, col.Emit)
 	receipts, events, traj, colFB := col.snapshot()
-	ctxSummary, obsFB, gwErr := obs.snapshot()
+	ctxSummary, obsFB, gwErr, inspected := obs.snapshot()
 	if runErr != nil && gwErr == "" {
 		gwErr = classifyGatewayError(runErr)
 	}
@@ -1471,31 +1606,34 @@ func runL2Scenario08OutputSchema(t *testing.T, client llm.Client, model string, 
 
 	usedTool := false
 	for _, r := range receipts {
+		code := col.fullCode(r.CallID)
 		if r.ToolName == agent.DefaultToolName && !r.IsError && r.Status == agent.StatusCompleted &&
-			(strings.Contains(r.CodeSummary, "inventory.json") || strings.Contains(r.CodeSummary, "fs.read")) {
+			(strings.Contains(code, "inventory.json") || strings.Contains(code, "fs.read")) {
 			usedTool = true
 			break
 		}
 	}
 	usedToolCorrectly := usedTool && schemaValid
 
+	pubFB := append(colFB, obsFB...)
 	return l2RunOutcome{
-		TaskCompleted:   completed,
-		CorrectToolUse:  usedToolCorrectly,
-		BudgetExhausted: res.StopReason == agent.StopBudgetExhausted || res.StopReason == agent.StopMaxTurns,
-		FeedbackClear:   true,
-		PromptBrief:     prompt,
-		Expected:        `valid OutputSchema JSON: {"active_count":2,"active_total":30,"active_names":["alpha","gamma"]}`,
-		Actual:          fmt.Sprintf("stop=%s outcome=%s schema_valid=%v values_match=%v text=%s", res.StopReason, res.Outcome, schemaValid, valuesMatch, evidence.SanitizeString(res.FinalText)),
-		SessionID:       sess.ID(),
-		VMGeneration:    1,
-		Receipts:        receipts,
-		Events:          events,
-		ActualTraj:      traj,
-		PublicFeedback:  append(colFB, obsFB...),
-		ModelContext:    ctxSummary,
-		GatewayErr:      gwErr,
-		ReplayFn:        func(ctx context.Context) attribution.ReplayResult { return replayL2Scenario08OutputSchema(t, ctx) },
+		TaskCompleted:    completed,
+		CorrectToolUse:   usedToolCorrectly,
+		BudgetExhausted:  res.StopReason == agent.StopBudgetExhausted || res.StopReason == agent.StopMaxTurns,
+		ContextInspected: inspected,
+		FeedbackClear:    deriveL2FeedbackClear(receipts, pubFB),
+		PromptBrief:      prompt,
+		Expected:         `valid OutputSchema JSON: {"active_count":2,"active_total":30,"active_names":["alpha","gamma"]}`,
+		Actual:           fmt.Sprintf("stop=%s outcome=%s schema_valid=%v values_match=%v text=%s", res.StopReason, res.Outcome, schemaValid, valuesMatch, evidence.SanitizeString(res.FinalText)),
+		SessionID:        sess.ID(),
+		VMGeneration:     1,
+		Receipts:         receipts,
+		Events:           events,
+		ActualTraj:       traj,
+		PublicFeedback:   pubFB,
+		ModelContext:     ctxSummary,
+		GatewayErr:       gwErr,
+		ReplayFn:         func(ctx context.Context) attribution.ReplayResult { return replayL2Scenario08OutputSchema(t, ctx) },
 	}
 }
 
@@ -1614,6 +1752,58 @@ func TestVerify_L2_ReferenceTrajectoriesAndBlockedPath(t *testing.T) {
 	if rep.Attribution[evidence.AttrEnvGateway] != 24 {
 		t.Fatalf("env_gateway attribution count = %d, want 24", rep.Attribution[evidence.AttrEnvGateway])
 	}
+
+	// Verify classifyGatewayError strictly separates upstream outages from local/model/budget errors.
+	for _, nonGW := range []error{
+		context.DeadlineExceeded,
+		context.Canceled,
+		&llm.ConfigError{Field: "max_tokens", Message: "too small"},
+		&llm.APIError{Kind: llm.ErrKindCanceled, Message: "canceled"},
+		&llm.APIError{Kind: llm.ErrKindInvalidToolArgs, Message: "bad json"},
+		&llm.APIError{Kind: llm.ErrKindBadRequest, StatusCode: 400, Message: "bad param"},
+		&llm.APIError{Kind: llm.ErrKindBadRequest, StatusCode: 0, Message: "local validation"},
+		&llm.APIError{Kind: llm.ErrKindStream, Transient: false, Message: "malformed sse"},
+	} {
+		if got := classifyGatewayError(nonGW); got != "" {
+			t.Fatalf("classifyGatewayError(%v) = %q, want empty (must not misclassify as env_gateway)", nonGW, got)
+		}
+	}
+	for _, gw := range []error{
+		&llm.APIError{Kind: llm.ErrKindAuth, StatusCode: 401, Message: "unauthorized"},
+		&llm.APIError{Kind: llm.ErrKindRateLimit, StatusCode: 429, Message: "rate limited"},
+		&llm.APIError{Kind: llm.ErrKindServer, StatusCode: 502, Message: "bad gateway"},
+		&llm.APIError{Kind: llm.ErrKindNetwork, Message: "dial tcp refused"},
+		&llm.APIError{Kind: llm.ErrKindStream, Transient: true, Message: "unexpected EOF"},
+		&llm.APIError{Kind: llm.ErrKindBadRequest, StatusCode: 404, Message: "not found"},
+	} {
+		if got := classifyGatewayError(gw); got == "" {
+			t.Fatalf("classifyGatewayError(%v) = empty, want non-empty env_gateway reason", gw)
+		}
+	}
+
+	// Verify hostTwoBeatRunner preserves VM TurnSeq (0 on Beat 1, 1 on Beat 2), syntax_error status, and Closed().
+	mgr, key, cleanup := setupArchivedHostForL2(t)
+	defer cleanup()
+	runner := &hostTwoBeatRunner{mgr: mgr, key: key}
+	if runner.Closed() {
+		t.Fatalf("hostTwoBeatRunner.Closed() = true before close")
+	}
+	beat1, b1Err := runner.Execute(ctx, agent.ExecRequest{Code: "1 + 1"})
+	if b1Err == nil || beat1.Status != string(host.StatusSessionArchived) || beat1.Index != 0 || !beat1.SessionRebuilt {
+		t.Fatalf("Beat 1 mismatch: res=%+v err=%v", beat1, b1Err)
+	}
+	beat2, b2Err := runner.Execute(ctx, agent.ExecRequest{Code: `const x = 41; x + 1`})
+	if b2Err != nil || beat2.Status != string(mode.StatusCompleted) || beat2.Index != 1 || beat2.Value != int64(42) {
+		t.Fatalf("Beat 2 mismatch: res=%+v err=%v", beat2, b2Err)
+	}
+	synRes, synErr := runner.Execute(ctx, agent.ExecRequest{Code: `const bad = (`})
+	if synErr != nil || synRes.Status != string(mode.StatusSyntaxError) || synRes.Error == nil {
+		t.Fatalf("syntax_error mismatch: res=%+v err=%v", synRes, synErr)
+	}
+	_ = mgr.CloseSession(ctx, key)
+	if !runner.Closed() {
+		t.Fatalf("hostTwoBeatRunner.Closed() = false after CloseSession")
+	}
 }
 
 func resolveAuthorizedLiveConfig(modelOverride string) (llm.Config, error) {
@@ -1648,23 +1838,22 @@ func probeLiveGateway(ctx context.Context, client llm.Client, model string) erro
 	defer cancel()
 	_, err := client.Stream(probeCtx, llm.Request{
 		Model:     model,
+		Effort:    llm.EffortOff,
 		System:    "Reply with OK.",
 		Messages:  []llm.Message{llm.TextMessage(llm.RoleUser, "Ping")},
-		MaxTokens: 16,
+		MaxTokens: 64,
 	}, nil)
 	return err
 }
 
 func TestVerify_L2_LiveEvaluation(t *testing.T) {
-	scenarios := selectL2Scenarios(l2AllScenarios(), os.Getenv("DORO_VERIFY_LIVE_SCENARIOS"))
-	if len(scenarios) == 0 {
-		t.Fatalf("DORO_VERIFY_LIVE_SCENARIOS=%q matched zero scenarios", os.Getenv("DORO_VERIFY_LIVE_SCENARIOS"))
-	}
-	runsPer := resolveL2RunsPerScenario()
-	strict := os.Getenv("DORO_VERIFY_LIVE_STRICT") == "1"
-
+	all := l2AllScenarios()
 	if os.Getenv("DORO_VERIFY_LIVE") != "1" {
-		for _, sc := range scenarios {
+		selected := selectL2Scenarios(all, os.Getenv("DORO_VERIFY_LIVE_SCENARIOS"))
+		if len(selected) == 0 {
+			selected = all
+		}
+		for _, sc := range selected {
 			evidence.Default().Record(evidence.Record{
 				ID:               sc.ID,
 				Layer:            evidence.LayerL2,
@@ -1678,6 +1867,13 @@ func TestVerify_L2_LiveEvaluation(t *testing.T) {
 		}
 		t.Skip("set DORO_VERIFY_LIVE=1 to run opt-in L2 live evaluation against the already-authorized gateway")
 	}
+
+	scenarios := selectL2Scenarios(all, os.Getenv("DORO_VERIFY_LIVE_SCENARIOS"))
+	if len(scenarios) == 0 {
+		t.Fatalf("DORO_VERIFY_LIVE_SCENARIOS=%q matched zero scenarios", os.Getenv("DORO_VERIFY_LIVE_SCENARIOS"))
+	}
+	runsPer := resolveL2RunsPerScenario()
+	strict := os.Getenv("DORO_VERIFY_LIVE_STRICT") == "1"
 
 	budget := l2FixedBudget()
 	modelOverride := strings.TrimSpace(os.Getenv("DORO_VERIFY_LIVE_MODEL"))
@@ -1698,14 +1894,23 @@ func TestVerify_L2_LiveEvaluation(t *testing.T) {
 	}
 
 	proto := cfg.ResolvedProtocol()
+	maxTokens := resolveL2MaxTokens(cfg)
 	mb := &evidence.ModelBudget{
 		Model:           cfg.Model,
 		Protocol:        string(proto),
 		Effort:          string(cfg.Effort),
+		MaxTokens:       maxTokens,
 		MaxSteps:        budget.MaxSteps,
 		MaxToolCalls:    budget.MaxToolCalls,
 		MaxDurationMs:   budget.MaxDuration.Milliseconds(),
 		MaxTokensBudget: budget.MaxTotalTokens,
+	}
+	rc := l2RunConfig{
+		Model:     cfg.Model,
+		Protocol:  proto,
+		Effort:    cfg.Effort,
+		MaxTokens: maxTokens,
+		Budget:    budget,
 	}
 
 	// Privacy rule: use cfg.String() on a copy with BaseURL redacted so neither APIKey nor raw endpoint is ever logged.
@@ -1726,10 +1931,15 @@ func TestVerify_L2_LiveEvaluation(t *testing.T) {
 	}
 
 	if err := probeLiveGateway(context.Background(), client, cfg.Model); err != nil {
-		reason := "authorized gateway unreachable during health probe: " + classifyGatewayError(err)
-		if strings.TrimSpace(classifyGatewayError(err)) == "" {
-			reason = "authorized gateway timed out during health probe"
+		gwReason := classifyGatewayError(err)
+		if gwReason == "" && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+			gwReason = "authorized gateway timed out during health probe"
 		}
+		if gwReason == "" {
+			// Local request-validation / config error (e.g., invalid effort/max_tokens) is NOT a gateway outage.
+			t.Fatalf("L2 health probe failed with local/client request error (not env_gateway): %s", evidence.SanitizeString(err.Error()))
+		}
+		reason := "authorized gateway unreachable during health probe: " + gwReason
 		recordL2AllBlocked(scenarios, runsPer, mb, reason)
 		t.Logf("L2 live evaluation BLOCKED (%d runs): %s", len(scenarios)*runsPer, reason)
 		if strict {
@@ -1745,7 +1955,7 @@ func TestVerify_L2_LiveEvaluation(t *testing.T) {
 		scAttrs := make(map[evidence.AttributionCategory]int)
 
 		for runIdx := 1; runIdx <= runsPer; runIdx++ {
-			out := sc.Run(t, client, cfg.Model, proto, budget)
+			out := sc.Run(t, client, rc)
 
 			var (
 				status           evidence.Status
@@ -1768,6 +1978,31 @@ func TestVerify_L2_LiveEvaluation(t *testing.T) {
 				totalFailures++
 				t.Errorf("%s run %d/%d harness defect: %s", sc.ID, runIdx, runsPer, evidence.SanitizeString(out.HarnessFault))
 
+			case out.BudgetExhausted && !out.TaskCompleted:
+				status = evidence.StatusFail
+				totalEval++
+				totalFailures++
+				if out.CorrectToolUse {
+					scToolOK++
+					totalToolOK++
+				}
+				attr := attribution.ReplayAndAnalyze(context.Background(), attribution.ReplayInput{
+					CaseID:              sc.ID,
+					Layer:               evidence.LayerL2,
+					Expected:            out.Expected,
+					Actual:              out.Actual,
+					ModelContext:        out.ModelContext,
+					PublicFeedback:      out.PublicFeedback,
+					ToolReceipts:        out.Receipts,
+					ActualTrajectory:    out.ActualTraj,
+					ReferenceTrajectory: sc.RefSteps,
+					BudgetExhausted:     true,
+					ProductAreaHint:     out.ProductAreaHint,
+					ContextInspected:    out.ContextInspected,
+					FeedbackClear:       out.FeedbackClear,
+				}, out.ReplayFn)
+				attrPtr = &attr
+
 			case out.GatewayErr != "" && !out.TaskCompleted:
 				status = evidence.StatusBlocked
 				unverifiedReason = out.GatewayErr
@@ -1782,8 +2017,8 @@ func TestVerify_L2_LiveEvaluation(t *testing.T) {
 					ActualTrajectory:    out.ActualTraj,
 					ReferenceTrajectory: sc.RefSteps,
 					EnvOrGatewayError:   out.GatewayErr,
-					ContextInspected:    true,
-					FeedbackClear:       evidence.BoolPtr(out.FeedbackClear),
+					ContextInspected:    out.ContextInspected,
+					FeedbackClear:       out.FeedbackClear,
 				})
 				attrPtr = &attr
 				scBlocked++
@@ -1812,8 +2047,6 @@ func TestVerify_L2_LiveEvaluation(t *testing.T) {
 
 				// On ANY failure, replay the deterministic reference trajectory from an identical initial state
 				// and analyze actual model-received context & public feedback.
-				contextInspected := strings.Contains(out.ModelContext, "requests=") && !strings.HasPrefix(out.ModelContext, "requests=0 ")
-				feedbackClear := out.FeedbackClear && (len(out.PublicFeedback) > 0 || len(out.Receipts) > 0 || out.PromptBrief != "")
 				attr := attribution.ReplayAndAnalyze(context.Background(), attribution.ReplayInput{
 					CaseID:              sc.ID,
 					Layer:               evidence.LayerL2,
@@ -1826,8 +2059,8 @@ func TestVerify_L2_LiveEvaluation(t *testing.T) {
 					ReferenceTrajectory: sc.RefSteps,
 					BudgetExhausted:     out.BudgetExhausted,
 					ProductAreaHint:     out.ProductAreaHint,
-					ContextInspected:    contextInspected,
-					FeedbackClear:       evidence.BoolPtr(feedbackClear),
+					ContextInspected:    out.ContextInspected,
+					FeedbackClear:       out.FeedbackClear,
 				}, out.ReplayFn)
 				attrPtr = &attr
 			}

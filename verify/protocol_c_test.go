@@ -37,6 +37,7 @@ import (
 // line mode (`doro`), one-shot `-p`, headless `-p --json`, `doro acp`, and
 // direct in-process `agent.Loop` across 3 independent runs.
 func TestVerify_C01(t *testing.T) {
+	guardCanonicalEvidence(t, "C01", evidence.LayerL1, 0, "multi-frontend", "Cross-frontend behavioral equivalence across TUI, -p, and ACP")
 	type parityOutcome struct {
 		finalText      string
 		sideEffectSum  int64
@@ -317,6 +318,7 @@ func TestVerify_C01(t *testing.T) {
 // tools/list exposing ONLY `run_code` (with session/timeout_ms and NO subagent
 // capability), pure JSON-RPC on stdout, and diagnostics strictly on stderr.
 func TestVerify_C02(t *testing.T) {
+	guardCanonicalEvidence(t, "C02", evidence.LayerL3, 0, "mcp-stdio", "MCP stdio exposes zero modules by default and no subagent capabilities")
 	bin := buildSharedDoroBinary(t)
 	env := isolatedEnv(t, "DORO_CONFIG="+filepath.Join(t.TempDir(), "nonexistent.json"))
 
@@ -431,6 +433,7 @@ func TestVerify_C02(t *testing.T) {
 // named sessions persist variables across turns, and omitted `session` is
 // ephemeral and immediately closed.
 func TestVerify_C03(t *testing.T) {
+	guardCanonicalEvidence(t, "C03", evidence.LayerL3, 0, "mcp-stdio", "MCP stdio persistent named session and ephemeral isolation with pure JSON-RPC stdout")
 	bin := buildSharedDoroBinary(t)
 	env := isolatedEnv(t)
 
@@ -571,6 +574,7 @@ func TestVerify_C03(t *testing.T) {
 // external side effects on Beat 1 using a VM-external disk ledger file, and
 // Beat 2 execution + read-only session.archive() + session.restore() on Beat 2.
 func TestVerify_C04(t *testing.T) {
+	guardCanonicalEvidence(t, "C04", evidence.LayerL3, 0, "mcp-stdio", "MCP stdio archive restart two-beat wake contract (Beat 1 = 0, Beat 2 = 1)")
 	bin := buildSharedDoroBinary(t)
 	env := isolatedEnv(t)
 	workDir := t.TempDir()
@@ -758,6 +762,7 @@ func TestVerify_C04(t *testing.T) {
 // capabilities, session/new, session/prompt, streaming updates, final response,
 // pure JSON-RPC stdout, and negative contract (NO subagent capability exposed).
 func TestVerify_C05(t *testing.T) {
+	guardCanonicalEvidence(t, "C05", evidence.LayerL3, 0, "acp-stdio", "ACP stdio handshake, prompt stream, and no subagent capability leakage")
 	bin := buildSharedDoroBinary(t)
 	workDir := t.TempDir()
 
@@ -902,6 +907,7 @@ func TestVerify_C05(t *testing.T) {
 // supported, AND clean catchable error fallback when the client does not
 // advertise elicitation (or when `{ secret: true }` is requested).
 func TestVerify_C06(t *testing.T) {
+	guardCanonicalEvidence(t, "C06", evidence.LayerL3, 0, "acp-stdio", "ACP stdio user.ask elicitation mapping and secret rejection")
 	bin := buildSharedDoroBinary(t)
 
 	// Subcase 1: Client supports form elicitation.
@@ -1041,6 +1047,7 @@ func TestVerify_C06(t *testing.T) {
 // preserving session variables, and client disconnect cleans up host sessions
 // and exits cleanly.
 func TestVerify_C07(t *testing.T) {
+	guardCanonicalEvidence(t, "C07", evidence.LayerL3, 0, "acp-stdio", "ACP stdio session/cancel and clean disconnect teardown")
 	bin := buildSharedDoroBinary(t)
 	workDir := t.TempDir()
 
@@ -1198,6 +1205,7 @@ func TestVerify_C07(t *testing.T) {
 // disconnect retry without duplicate tool calls, and unconfirmed external write
 // transitioning to pending_verification without replaying.
 func TestVerify_C08(t *testing.T) {
+	guardCanonicalEvidence(t, "C08", evidence.LayerL3, 0, "cli-p-json", "Headless CLI contract: system prompt override, budgets, -o atomic write, and NDJSON turn_end")
 	bin := buildSharedDoroBinary(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
@@ -1614,6 +1622,7 @@ func TestVerify_C08(t *testing.T) {
 // fallback, and at-most-one tool-disabled repair with zero duplicate tool side
 // effects & preserved `-o` on repair failure.
 func TestVerify_C09(t *testing.T) {
+	guardCanonicalEvidence(t, "C09", evidence.LayerL3, 0, "cli-p-schema", "Structured output --output-schema native constraint, fallback, and single tool-disabled repair")
 	bin := buildSharedDoroBinary(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
@@ -1936,6 +1945,7 @@ func TestVerify_C09(t *testing.T) {
 // downstream `--mcp-server` bridge (local HTTP and stdio test MCP servers),
 // and frontend policy differences across `doro` / `run` / `-p` / `mcp` / `acp`.
 func TestVerify_C10(t *testing.T) {
+	guardCanonicalEvidence(t, "C10", evidence.LayerL3, 0, "cli-binary", "Built CGO_ENABLED=0 binary version/smoke/run/repl/shebang/downstream-MCP contracts")
 	bin := buildSharedDoroBinary(t)
 	env := isolatedEnv(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)

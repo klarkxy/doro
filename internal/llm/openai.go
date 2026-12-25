@@ -574,9 +574,6 @@ func mapOpenAIWireEffort(model string, eff ReasoningEffort, caps Capabilities) s
 }
 
 type openAIStreamChunk struct {
-	Type    string `json:"type"`
-	Code    any    `json:"code"`
-	Message string `json:"message"`
 	Model   string `json:"model"`
 	Choices []struct {
 		Index int `json:"index"`
@@ -596,12 +593,8 @@ type openAIStreamChunk struct {
 		} `json:"delta"`
 		FinishReason *string `json:"finish_reason"`
 	} `json:"choices"`
-	Usage *openAIUsage `json:"usage"`
-	Error *struct {
-		Type    string `json:"type"`
-		Code    any    `json:"code"`
-		Message string `json:"message"`
-	} `json:"error"`
+	Usage *openAIUsage    `json:"usage"`
+	Error json.RawMessage `json:"error"`
 }
 
 type openAIUsage struct {
@@ -754,40 +747,13 @@ func (c *openAIClient) consumeStream(ctx context.Context, body io.Reader, compat
 			}
 		}
 
-		if chunk.Error != nil {
-			errCode := stringifyAny(chunk.Error.Code)
-			code := firstNonEmpty(chunk.Error.Type, errCode)
-			msg := firstNonEmpty(chunk.Error.Message, "stream error chunk")
-			kind := classifyOpenAIEventError(errCode, chunk.Error.Type)
-			return Response{}, &APIError{
-				Kind:      kind,
-				Protocol:  ProtocolOpenAI,
-				Code:      RedactSecrets(code, secret),
-				Message:   RedactSecrets(msg, secret),
-				Transient: kind == ErrKindStream && isTransientTransportMessage(msg),
-			}
+		if hasJSONValue(chunk.Error) || strings.EqualFold(strings.TrimSpace(frame.Event), "error") {
+			apiErr, _ := parseProviderSSEError(ProtocolOpenAI, data, frame.Event, "", secret, true)
+			return Response{}, apiErr
 		}
-
-		isSSEErrorEvent := strings.EqualFold(strings.TrimSpace(frame.Event), "error")
-		isFlatErrorType := strings.EqualFold(strings.TrimSpace(chunk.Type), "error")
-		if isSSEErrorEvent || isFlatErrorType || (len(chunk.Choices) == 0 && chunk.Usage == nil && (strings.TrimSpace(chunk.Type) != "" || chunk.Code != nil)) {
-			errCode := stringifyAny(chunk.Code)
-			flatType := strings.TrimSpace(chunk.Type)
-			if strings.EqualFold(flatType, "error") {
-				flatType = ""
-			}
-			kind := classifyOpenAIEventError(errCode, flatType)
-			msg := strings.TrimSpace(chunk.Message)
-			if isSSEErrorEvent || isFlatErrorType || kind != ErrKindStream || (msg != "" && isTransientTransportMessage(msg)) {
-				code := firstNonEmpty(flatType, errCode)
-				msg = firstNonEmpty(msg, "stream error event")
-				return Response{}, &APIError{
-					Kind:      kind,
-					Protocol:  ProtocolOpenAI,
-					Code:      RedactSecrets(code, secret),
-					Message:   RedactSecrets(msg, secret),
-					Transient: kind == ErrKindStream && isTransientTransportMessage(msg),
-				}
+		if len(chunk.Choices) == 0 && chunk.Usage == nil {
+			if apiErr, ok := parseProviderSSEError(ProtocolOpenAI, data, frame.Event, "", secret, false); ok {
+				return Response{}, apiErr
 			}
 		}
 

@@ -479,23 +479,49 @@ func TestAnthropicHTTPErrorsAndSecretRedaction(t *testing.T) {
 			})
 		}
 
-		// Data-only flat error frame without an SSE event: header must also be caught rather than ignored before message_stop.
-		t.Run("data-only flat api_error without event header followed by message_stop", func(t *testing.T) {
-			handler := NewMockHandler(MockStep{
-				Chunks: []MockChunk{
-					{Data: `{"type":"message_start","message":{"model":"claude-sonnet-4-5"}}`},
-					{Data: `{"type":"api_error","message":"Remote magpie: connection lost mid-reply"}`},
-					{Data: `{"type":"message_stop"}`},
-				},
+		// Data-only flat error frames without an SSE event: header must also be caught rather than ignored before message_stop.
+		for _, flatCase := range []struct {
+			name      string
+			data      string
+			wantKind  ErrorKind
+			retryable bool
+		}{
+			{
+				name:      "data-only flat api_error without event header followed by message_stop",
+				data:      `{"type":"api_error","message":"Remote magpie: connection lost mid-reply"}`,
+				wantKind:  ErrKindServer,
+				retryable: true,
+			},
+			{
+				name:      "data-only gateway_error with reason field followed by message_stop",
+				data:      `{"type":"gateway_error","reason":"Remote magpie: connection lost mid-reply"}`,
+				wantKind:  ErrKindStream,
+				retryable: true,
+			},
+			{
+				name:      "data-only string error field followed by message_stop",
+				data:      `{"error":"Remote magpie: connection lost mid-reply"}`,
+				wantKind:  ErrKindStream,
+				retryable: true,
+			},
+		} {
+			t.Run(flatCase.name, func(t *testing.T) {
+				handler := NewMockHandler(MockStep{
+					Chunks: []MockChunk{
+						{Data: `{"type":"message_start","message":{"model":"claude-sonnet-4-5"}}`},
+						{Data: flatCase.data},
+						{Data: `{"type":"message_stop"}`},
+					},
+				})
+				client, _ := newAnthropicTestClient(t, handler, secret)
+				_, err := client.Stream(context.Background(), Request{
+					Messages: []Message{TextMessage(RoleUser, "hi")},
+				}, nil)
+				if ErrorKindOf(err) != flatCase.wantKind || IsRetryableError(err) != flatCase.retryable {
+					t.Fatalf("got kind=%q retryable=%v, want %q/%v (err=%v)", ErrorKindOf(err), IsRetryableError(err), flatCase.wantKind, flatCase.retryable, err)
+				}
 			})
-			client, _ := newAnthropicTestClient(t, handler, secret)
-			_, err := client.Stream(context.Background(), Request{
-				Messages: []Message{TextMessage(RoleUser, "hi")},
-			}, nil)
-			if ErrorKindOf(err) != ErrKindServer || !IsRetryableError(err) {
-				t.Fatalf("got kind=%q retryable=%v, want server/true (err=%v)", ErrorKindOf(err), IsRetryableError(err), err)
-			}
-		})
+		}
 	})
 }
 

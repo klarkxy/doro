@@ -971,10 +971,7 @@ func (c *openAIResponsesClient) consumeStream(ctx context.Context, body io.Reade
 		}
 
 		var envelope struct {
-			Type    string          `json:"type"`
-			Code    any             `json:"code"`
-			Message json.RawMessage `json:"message"`
-			Error   json.RawMessage `json:"error"`
+			Type string `json:"type"`
 		}
 		if err := json.Unmarshal([]byte(data), &envelope); err != nil {
 			if strings.EqualFold(strings.TrimSpace(frame.Event), "error") {
@@ -996,58 +993,16 @@ func (c *openAIResponsesClient) consumeStream(ctx context.Context, body io.Reade
 		}
 
 		evType := firstNonEmpty(envelope.Type, frame.Event)
-		if strings.EqualFold(strings.TrimSpace(frame.Event), "error") {
-			evType = "error"
-		} else if !strings.HasPrefix(evType, "response.") {
-			if hasJSONValue(envelope.Error) ||
-				classifyOpenAIResponsesEventError(stringifyAny(envelope.Code), envelope.Type) != ErrKindStream ||
-				isTransientTransportMessage(decodeJSONString(envelope.Message)) {
-				evType = "error"
+		if strings.EqualFold(strings.TrimSpace(frame.Event), "error") || strings.EqualFold(evType, "error") {
+			apiErr, _ := parseProviderSSEError(ProtocolOpenAIResponses, data, frame.Event, requestID, secret, true)
+			return Response{}, apiErr
+		}
+		if !strings.HasPrefix(evType, "response.") {
+			if apiErr, ok := parseProviderSSEError(ProtocolOpenAIResponses, data, frame.Event, requestID, secret, false); ok {
+				return Response{}, apiErr
 			}
 		}
 		switch evType {
-		case "error":
-			var errEv struct {
-				Type    string `json:"type"`
-				Code    any    `json:"code"`
-				Message string `json:"message"`
-				Error   *struct {
-					Type    string `json:"type"`
-					Code    any    `json:"code"`
-					Message string `json:"message"`
-				} `json:"error"`
-			}
-			_ = json.Unmarshal([]byte(data), &errEv)
-			var errType, errCode, errMsg string
-			if errEv.Error != nil {
-				errType = errEv.Error.Type
-				errCode = stringifyAny(errEv.Error.Code)
-				errMsg = errEv.Error.Message
-			}
-			if errType == "" {
-				topType := strings.TrimSpace(errEv.Type)
-				if !strings.EqualFold(topType, "error") {
-					errType = topType
-				}
-			}
-			if errCode == "" {
-				errCode = stringifyAny(errEv.Code)
-			}
-			if errMsg == "" {
-				errMsg = errEv.Message
-			}
-			code := firstNonEmpty(errCode, errType)
-			msg := firstNonEmpty(errMsg, "stream error event")
-			kind := classifyOpenAIResponsesEventError(errCode, errType)
-			return Response{}, &APIError{
-				Kind:      kind,
-				Protocol:  ProtocolOpenAIResponses,
-				Code:      RedactSecrets(code, secret),
-				Message:   RedactSecrets(msg, secret),
-				RequestID: RedactSecrets(requestID, secret),
-				Transient: kind == ErrKindStream && isTransientTransportMessage(msg),
-			}
-
 		case "response.created", "response.in_progress", "response.queued":
 			var ev struct {
 				Response *openAIResponsesResponseObj `json:"response"`

@@ -829,6 +829,18 @@ func TestOpenAIResponsesIncompleteFailedCanceledAndMalformedToolCalls(t *testing
 					{Data: `{"type":"response.completed","response":{"id":"resp_1","model":"gpt-5","status":"completed"}}`},
 				},
 			},
+			MockStep{
+				Chunks: []MockChunk{
+					{Data: `{"type":"gateway_error","reason":"Remote magpie: connection lost mid-reply"}`},
+					{Data: `{"type":"response.completed","response":{"id":"resp_1","model":"gpt-5","status":"completed"}}`},
+				},
+			},
+			MockStep{
+				Chunks: []MockChunk{
+					{Data: `{"error":"Remote magpie: connection lost mid-reply"}`},
+					{Data: `{"type":"response.completed","response":{"id":"resp_1","model":"gpt-5","status":"completed"}}`},
+				},
+			},
 		)
 		client, _ := newOpenAIResponsesTestClient(t, handler, "gpt-5", secret)
 
@@ -855,6 +867,14 @@ func TestOpenAIResponsesIncompleteFailedCanceledAndMalformedToolCalls(t *testing
 		_, err = client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "6")}}, nil)
 		if ErrorKindOf(err) != ErrKindServer || !IsRetryableError(err) {
 			t.Fatalf("data-only flat api_error unexpected err: kind=%q retryable=%v err=%v", ErrorKindOf(err), IsRetryableError(err), err)
+		}
+		_, err = client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "7")}}, nil)
+		if ErrorKindOf(err) != ErrKindStream || !IsRetryableError(err) {
+			t.Fatalf("data-only gateway_error with reason unexpected err: kind=%q retryable=%v err=%v", ErrorKindOf(err), IsRetryableError(err), err)
+		}
+		_, err = client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "8")}}, nil)
+		if ErrorKindOf(err) != ErrKindStream || !IsRetryableError(err) {
+			t.Fatalf("data-only string error unexpected err: kind=%q retryable=%v err=%v", ErrorKindOf(err), IsRetryableError(err), err)
 		}
 	})
 }

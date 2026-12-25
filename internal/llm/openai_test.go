@@ -424,6 +424,34 @@ func TestOpenAIHTTPErrorsAndSecretRedaction(t *testing.T) {
 				retryable: true,
 			},
 			{
+				name: "flat data-only message-only transient disconnect followed by DONE",
+				chunks: []MockChunk{
+					{Data: `{"model":"m","choices":[{"index":0,"delta":{"content":"partial"}}]}`},
+					{Data: `{"message":"Remote magpie: connection lost mid-reply"}`},
+					{Data: `[DONE]`},
+				},
+				wantKind:  ErrKindStream,
+				retryable: true,
+			},
+			{
+				name: "flat data-only string error field with transient disconnect followed by DONE",
+				chunks: []MockChunk{
+					{Data: `{"error":"Remote magpie: connection lost mid-reply"}`},
+					{Data: `[DONE]`},
+				},
+				wantKind:  ErrKindStream,
+				retryable: true,
+			},
+			{
+				name: "flat data-only gateway_error with reason field followed by DONE",
+				chunks: []MockChunk{
+					{Data: `{"type":"gateway_error","reason":"Remote magpie: connection lost mid-reply"}`},
+					{Data: `[DONE]`},
+				},
+				wantKind:  ErrKindStream,
+				retryable: true,
+			},
+			{
 				name: "api_error wrapper with explicit context_length_exceeded code stays non-retryable bad_request",
 				chunks: []MockChunk{
 					{Data: `{"error":{"type":"api_error","code":"context_length_exceeded","message":"too many tokens"}}`},

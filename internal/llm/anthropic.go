@@ -977,10 +977,7 @@ func (c *anthropicClient) consumeStream(ctx context.Context, body io.Reader, emi
 		}
 
 		var envelope struct {
-			Type    string          `json:"type"`
-			Code    any             `json:"code"`
-			Message json.RawMessage `json:"message"`
-			Error   json.RawMessage `json:"error"`
+			Type string `json:"type"`
 		}
 		if err := json.Unmarshal([]byte(data), &envelope); err != nil {
 			if strings.EqualFold(strings.TrimSpace(frame.Event), "error") {
@@ -1000,47 +997,18 @@ func (c *anthropicClient) consumeStream(ctx context.Context, body io.Reader, emi
 		}
 
 		evType := firstNonEmpty(envelope.Type, frame.Event)
-		if strings.EqualFold(strings.TrimSpace(frame.Event), "error") {
-			evType = "error"
-		} else if !isAnthropicLifecycleEvent(evType) {
-			if hasJSONValue(envelope.Error) ||
-				classifyAnthropicEventError(stringifyAny(envelope.Code), envelope.Type) != ErrKindStream ||
-				isTransientTransportMessage(decodeJSONString(envelope.Message)) {
-				evType = "error"
+		if strings.EqualFold(strings.TrimSpace(frame.Event), "error") || strings.EqualFold(evType, "error") {
+			apiErr, _ := parseProviderSSEError(ProtocolAnthropic, data, frame.Event, "", secret, true)
+			return Response{}, apiErr
+		}
+		if !isAnthropicLifecycleEvent(evType) {
+			if apiErr, ok := parseProviderSSEError(ProtocolAnthropic, data, frame.Event, "", secret, false); ok {
+				return Response{}, apiErr
 			}
 		}
 		switch evType {
 		case "ping":
 			continue
-
-		case "error":
-			var errEv struct {
-				Type    string `json:"type"`
-				Code    any    `json:"code"`
-				Message string `json:"message"`
-				Error   struct {
-					Type    string `json:"type"`
-					Code    any    `json:"code"`
-					Message string `json:"message"`
-				} `json:"error"`
-			}
-			_ = json.Unmarshal([]byte(data), &errEv)
-			topType := strings.TrimSpace(errEv.Type)
-			if strings.EqualFold(topType, "error") {
-				topType = ""
-			}
-			errType := firstNonEmpty(errEv.Error.Type, topType)
-			errCode := firstNonEmpty(stringifyAny(errEv.Error.Code), stringifyAny(errEv.Code))
-			code := firstNonEmpty(errType, errCode)
-			msg := firstNonEmpty(errEv.Error.Message, errEv.Message, "stream error event")
-			kind := classifyAnthropicEventError(errCode, errType)
-			return Response{}, &APIError{
-				Kind:      kind,
-				Protocol:  ProtocolAnthropic,
-				Code:      RedactSecrets(code, secret),
-				Message:   RedactSecrets(msg, secret),
-				Transient: kind == ErrKindStream && isTransientTransportMessage(msg),
-			}
 
 		case "message_start":
 			var ms struct {

@@ -388,8 +388,11 @@ func TestIncrementalFoldedContextAndSessionShowSaveReset(t *testing.T) {
 	p1, p2 := seenPrompts[0], seenPrompts[1]
 	mu.Unlock()
 
-	if !strings.Contains(p1, "L1\nL2\nL3\n…已折叠 3 行，_2 取全部（session.show(1)）") {
+	if !strings.Contains(p1, "L1\nL2\nL3\n…已折叠 3 行，_1 取全部") {
 		t.Fatalf("Ask 1 prompt missing folded Turn 1 matching screen:\n%s", p1)
+	}
+	if strings.Contains(p1, "session.show(1)）") {
+		t.Fatalf("Ask 1 prompt should not show turn offset suffix when _1 == Turn 1:\n%s", p1)
 	}
 	if strings.Contains(p1, "L6") {
 		t.Fatalf("Ask 1 prompt leaked unfolded L6 line:\n%s", p1)

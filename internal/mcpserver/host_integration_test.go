@@ -1311,11 +1311,11 @@ func TestMCP_TurnSeqReceiptAndSessionHistoryConsistency(t *testing.T) {
 		t.Fatalf("ephemeral call failed: res=%+v err=%v", rEph, err)
 	}
 	outEph := decodeRunCodeOutput(t, rEph)
-	if outEph.TurnSeq <= 0 {
-		t.Fatalf("expected positive turn_seq on ephemeral run_code receipt, got %+v", outEph)
+	if outEph.TurnSeq != 1 {
+		t.Fatalf("expected turn_seq=1 on ephemeral run_code receipt, got %+v", outEph)
 	}
 
-	// 2. Named session truncated turn exposes turn_seq matching the exact `_<turn_seq>` VM variable.
+	// 2. Named session truncated turn exposes turn_seq=1 matching `_1` with zero bootstrap offset.
 	rBig, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      RunCodeToolName,
 		Arguments: map[string]any{"session": "seq-hist", "code": `"HEAD:" + "Q".repeat(90000) + ":END99"`},
@@ -1324,8 +1324,8 @@ func TestMCP_TurnSeqReceiptAndSessionHistoryConsistency(t *testing.T) {
 		t.Fatalf("truncated call failed: res=%+v err=%v", rBig, err)
 	}
 	outBig := decodeRunCodeOutput(t, rBig)
-	if !outBig.Truncated || outBig.TurnSeq <= 0 {
-		t.Fatalf("expected truncated=true and turn_seq>0, got %+v", outBig)
+	if !outBig.Truncated || outBig.TurnSeq != 1 {
+		t.Fatalf("expected truncated=true and turn_seq=1, got %+v", outBig)
 	}
 
 	// Reference `_<turn_seq>` directly using outBig.TurnSeq and inspect `session.history()`.

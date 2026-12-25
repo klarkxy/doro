@@ -245,14 +245,15 @@ func (v *mcpSessionVM) bootstrapSession(ctx context.Context, isNamed bool, prese
 	return nil
 }
 
-// runBootstrapScript centralizes VM bootstrap execution so silent Bootstrap API
-// wiring only needs to change one call site.
+// runBootstrapScript silently executes VM bootstrap scripts without incrementing
+// turn_seq or populating _ / _<n> / _error.
 func (v *mcpSessionVM) runBootstrapScript(ctx context.Context, code string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	_, err := v.inner.Submit(ctx, mode.Request{
-		Code: code,
+		Code:     code,
+		Internal: true,
 	})
 	return err
 }

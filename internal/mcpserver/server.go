@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -166,6 +168,11 @@ type Config struct {
 	// InputLimits optionally bounds host-boundary payload size and nesting depth per session.
 	// Zero uses mode defaults (32 MiB / depth 128).
 	InputLimits mode.InputLimits
+
+	// Redact optionally redacts secrets from all mode egress paths (values, previews,
+	// logs, background logs, and errors). When nil, defaults to redacting secrets
+	// discovered from os.Environ() via preset.NewSecretScrubberFromEnv.
+	Redact func(string) string
 
 	// DebugRecorder optionally records execution telemetry in `-tags debug` builds.
 	// In standard release builds this is always a no-op.
@@ -363,6 +370,11 @@ func New(cfg Config) (*Server, error) {
 		store = fileStore
 	}
 
+	redact := cfg.Redact
+	if redact == nil {
+		redact = preset.NewSecretScrubberFromEnv(os.Environ()).Redact
+	}
+
 	baseModeOpts := mode.Options{
 		InterruptGrace:        cfg.InterruptGrace,
 		Modules:               reg,
@@ -371,6 +383,7 @@ func New(cfg Config) (*Server, error) {
 		MaxResultBytes:        maxResultBytes,
 		MaxLogBytes:           maxLogBytes,
 		MaxBackgroundLogBytes: maxLogBytes,
+		Redact:                redact,
 	}
 
 	var hostMgr *host.Manager

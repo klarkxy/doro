@@ -711,9 +711,9 @@ func (s *Server) SetSessionMode(_ context.Context, _ acpsdk.SetSessionModeReques
 	return acpsdk.SetSessionModeResponse{}, acpsdk.NewMethodNotFound(acpsdk.AgentMethodSessionSetMode)
 }
 
-// bootstrapSessionVM executes host-provided bootstrap scripts (preset convenience
-// globals and global `user` binding) on a newly created mode.Session.
-// Centralized in one helper so silent mode.Session.Bootstrap can be swapped in directly.
+// bootstrapSessionVM silently executes host-provided bootstrap scripts (preset
+// convenience globals and global `user` binding) on a newly created mode.Session
+// without incrementing turn_seq or binding _ / _<n> / _error.
 func bootstrapSessionVM(ctx context.Context, sess *mode.Session, scripts []string) error {
 	if sess == nil || sess.Closed() {
 		return nil
@@ -722,7 +722,7 @@ func bootstrapSessionVM(ctx context.Context, sess *mode.Session, scripts []strin
 		if strings.TrimSpace(script) == "" {
 			continue
 		}
-		if _, err := sess.Submit(ctx, mode.Request{Code: script}); err != nil {
+		if err := sess.Bootstrap(ctx, script); err != nil {
 			return err
 		}
 	}

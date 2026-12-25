@@ -302,7 +302,7 @@ func (a *App) runACP(args []string) int {
 		eff.WorkDir = effectiveWD
 	}
 
-	modeOpts := buildModeOptions(common, buildRes.Registry)
+	modeOpts := a.buildModeOptions(common, buildRes.Registry, secretValues...)
 	systemPrompt := a.buildAgentSystemPromptWithConfig(eff, resolvedSystemPrompt, "")
 	bootstrapScripts := a.presetRegistry().BootstrapScripts(eff.Presets)
 

@@ -306,10 +306,7 @@ func (w *Window) bootstrapSession(sess *mode.Session) error {
 	w.internalSubmitDepth.Add(1)
 	defer w.internalSubmitDepth.Add(-1)
 
-	if _, err := sess.Submit(context.Background(), mode.Request{
-		Actor: w.user.Name(),
-		Code:  bootstrap,
-	}); err != nil {
+	if err := sess.Bootstrap(context.Background(), bootstrap); err != nil {
 		return fmt.Errorf("window: mount globals: %w", err)
 	}
 	if w.cfg.OnSessionReady != nil {

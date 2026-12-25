@@ -161,7 +161,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 					return mode.Options{}, nil, err
 				}
 			}
-			mOpts := buildModeOptions(genCommon, buildRes.Registry)
+			mOpts := a.buildModeOptions(genCommon, buildRes.Registry, secretValues...)
 			return mOpts, buildRes.Close, nil
 		},
 	})

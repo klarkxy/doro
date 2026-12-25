@@ -261,3 +261,43 @@ func (o *overlayRegistry) ListNative() []string {
 	slices.Sort(names)
 	return names
 }
+
+func (o *overlayRegistry) ListAvailable() []mode.ModuleInfo {
+	seen := make(map[string]mode.ModuleInfo)
+	if o.base != nil {
+		if al, ok := o.base.(mode.AvailableLister); ok {
+			for _, info := range al.ListAvailable() {
+				if info.Name == "" {
+					continue
+				}
+				seen[info.Name] = info
+			}
+		} else {
+			for _, name := range o.base.ListNative() {
+				if name == "" {
+					continue
+				}
+				desc := ""
+				if nm, ok := o.base.LookupNative(name); ok && nm != nil {
+					desc = nm.Description
+				}
+				seen[name] = mode.ModuleInfo{Name: name, Kind: "native", Description: desc}
+			}
+		}
+	}
+	if _, exists := seen[o.name]; !exists {
+		seen[o.name] = mode.ModuleInfo{
+			Name:        o.name,
+			Kind:        "native",
+			Description: "ACP user participant (user.name, user.status(), async user.ask(question, opts?))",
+		}
+	}
+	out := make([]mode.ModuleInfo, 0, len(seen))
+	for _, info := range seen {
+		out = append(out, info)
+	}
+	slices.SortFunc(out, func(a, b mode.ModuleInfo) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	return out
+}

@@ -698,7 +698,7 @@ func (a *App) runAgent(args []string) int {
 	if eff.WorkDir == "" {
 		eff.WorkDir = effectiveWD
 	}
-	modeOpts := buildModeOptions(common, buildRes.Registry)
+	modeOpts := a.buildModeOptions(common, buildRes.Registry, secretValues...)
 
 	if a.AgentHandler != nil {
 		return a.AgentHandler(ctx, AgentInvocation{
@@ -879,7 +879,7 @@ func (a *App) runScript(args []string) int {
 	defer buildRes.Close()
 
 	eff := a.assembleEffectiveConfig(ModeRun, common, resolvedPresets, buildRes.Modules)
-	modeOpts := buildModeOptions(common, buildRes.Registry)
+	modeOpts := a.buildModeOptions(common, buildRes.Registry)
 	if a.RunHandler == nil {
 		modeOpts.OnExit = ctrl.onExit
 	}
@@ -999,7 +999,7 @@ func (a *App) runREPL(args []string) int {
 	}
 
 	eff := a.assembleEffectiveConfig(ModeREPL, common, resolvedPresets, buildRes.Modules)
-	modeOpts := buildModeOptions(common, buildRes.Registry)
+	modeOpts := a.buildModeOptions(common, buildRes.Registry)
 
 	interruptCh, stopInterrupts := forwardInterrupts(a.REPLInterrupt, 1)
 	defer stopInterrupts()
@@ -1284,6 +1284,7 @@ func (a *App) runMCP(args []string) int {
 		MaxResultBytes:      common.MaxResultBytes,
 		MaxLogBytes:         common.MaxLogBytes,
 		InputLimits:         mode.InputLimits{MaxBytes: defaultCLIInputMaxBytes, MaxDepth: defaultCLIInputMaxDepth},
+		Redact:              a.buildSecretScrubber().Redact,
 		DebugRecorder:       debugRec,
 	})
 	if err != nil {
@@ -1442,29 +1443,47 @@ const (
 	defaultCLIInputMaxDepth = 128
 )
 
-func buildModeOptions(common CommonFlags, reg *mode.StaticRegistry) mode.Options {
+func (a *App) buildSecretScrubber(secretValues ...string) *preset.SecretScrubber {
+	scrubber := preset.NewSecretScrubberFromEnv(os.Environ(), secretValues...)
+	if a != nil && a.Getenv != nil {
+		for _, k := range preset.DefaultSecretEnvVars {
+			if v := a.Getenv(k); v != "" {
+				scrubber.AddValue(v)
+			}
+		}
+	}
+	return scrubber
+}
+
+func (a *App) buildModeOptions(common CommonFlags, reg *mode.StaticRegistry, secretValues ...string) mode.Options {
 	var modReg mode.ModuleRegistry
 	if reg != nil {
 		modReg = reg
 	}
+	scrubber := a.buildSecretScrubber(secretValues...)
 	return mode.Options{
 		Modules:               modReg,
 		InputLimits:           mode.InputLimits{MaxBytes: defaultCLIInputMaxBytes, MaxDepth: defaultCLIInputMaxDepth},
 		MaxResultBytes:        common.MaxResultBytes,
 		MaxLogBytes:           common.MaxLogBytes,
 		MaxBackgroundLogBytes: common.MaxLogBytes,
+		Redact:                scrubber.Redact,
 	}
 }
 
-// bootstrapModeSession executes preset convenience-global bootstrap scripts on
-// a freshly created *mode.Session. Centralized here so all CLI frontends share
-// one bootstrap point.
+// bootstrapModeSession silently executes preset convenience-global bootstrap
+// scripts on a freshly created *mode.Session without incrementing turn_seq or
+// binding _ / _<n> / _error. Centralized here so all CLI frontends share one
+// silent bootstrap point.
 func bootstrapModeSession(ctx context.Context, sess *mode.Session, scripts []string) (mode.Result, error) {
 	if sess == nil || sess.Closed() || len(scripts) == 0 {
 		return mode.Result{}, nil
 	}
 	for _, script := range scripts {
-		if res, err := sess.Submit(ctx, mode.Request{Code: script}); err != nil {
+		if strings.TrimSpace(script) == "" {
+			continue
+		}
+		if res, err := sess.Submit(ctx, mode.Request{Code: script, Internal: true}); err != nil {
 			return res, err
 		}
 	}

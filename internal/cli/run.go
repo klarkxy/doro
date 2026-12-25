@@ -407,7 +407,9 @@ func writeStructuredError(w io.Writer, prefix string, status mode.Status, err *m
 		fmt.Fprintf(w, "%s: %s: %s\n", prefix, st, err.Message)
 	}
 	for _, frame := range err.Stack {
-		if frame.FuncName != "" {
+		if frame.Line == 0 && frame.Filename == "" && strings.HasPrefix(frame.FuncName, "... (") {
+			fmt.Fprintf(w, "    at %s\n", frame.FuncName)
+		} else if frame.FuncName != "" {
 			fmt.Fprintf(w, "    at %s (%s:%d:%d)\n", frame.FuncName, frame.Filename, frame.Line, frame.Column)
 		} else {
 			fmt.Fprintf(w, "    at %s:%d:%d\n", frame.Filename, frame.Line, frame.Column)

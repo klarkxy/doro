@@ -143,11 +143,13 @@ func (a *App) runACP(args []string) int {
 		return 2
 	}
 
-	// 2b. Resolve workspace config (user-level workdirs, confine_workdir, guardrails,
-	// and <PrimaryWorkDir>/.doro.json) before model config so <workdirs[0]>/.doro.json
-	// is consistently checked for both non-secret overrides and forbidden keys.
+	// 2b. Resolve user-level workspace config (workdirs, confine_workdir, guardrails)
+	// and pinned <PrimaryWorkDir>/.doro.json when --workdir or user workdirs are set.
+	// Pass empty fallbackWD so dynamic-session ACP startups do NOT bake the unrelated
+	// process startup directory's .doro.json guardrails into baseGuardrails; each
+	// session/new validates and merges its own <cwd>/.doro.json in sessionBuilder.
 	explicitCLIWD := common.PrimaryWorkDir("")
-	if err := a.applyWorkspaceConfig(ModeAgent, &common); err != nil {
+	if err := a.applyWorkspaceConfigWithFallback(ModeAgent, &common, ""); err != nil {
 		if a.LLMClient == nil || !errors.Is(err, os.ErrNotExist) {
 			fmt.Fprintf(a.stderr(), "acp: %v\n", err)
 			return 2

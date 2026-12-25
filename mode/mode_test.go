@@ -616,6 +616,66 @@ func TestMode_RedactUniformEgressWithoutMutatingVM(t *testing.T) {
 			}
 		})
 	}
+
+	// 6. Secrets containing quotes, backslashes, or newlines must be redacted BEFORE
+	//    preview quoting or console.log JSON.stringify escapes them.
+	t.Run("escaped_chars_in_preview_and_console_object", func(t *testing.T) {
+		const trickySecret = "sk-line1\n\"quoted\\secret\""
+		sessTricky, err := mode.New(mode.Options{
+			Redact: func(s string) string {
+				return strings.ReplaceAll(s, trickySecret, "[REDACTED]")
+			},
+		})
+		if err != nil {
+			t.Fatalf("mode.New(tricky): %v", err)
+		}
+		defer sessTricky.Close()
+
+		rTricky, err := sessTricky.Submit(ctx, mode.Request{
+			Code: fmt.Sprintf(`
+				const s = %q;
+				console.log({ secret: s });
+				const c = { secret: s };
+				c.self = c;
+				c
+			`, trickySecret),
+		})
+		if err != nil {
+			t.Fatalf("Submit(tricky): %v", err)
+		}
+		if !rTricky.Preview {
+			t.Fatalf("expected Preview=true for circular object, got %+v", rTricky)
+		}
+		prevStr := fmt.Sprint(rTricky.Value)
+		if strings.Contains(prevStr, "sk-line1") || strings.Contains(prevStr, "quoted") || !strings.Contains(prevStr, "[REDACTED]") {
+			t.Fatalf("tricky secret leaked or not redacted in preview: %q", prevStr)
+		}
+		if len(rTricky.Logs) != 1 || strings.Contains(rTricky.Logs[0].Message, "sk-line1") || !strings.Contains(rTricky.Logs[0].Message, "[REDACTED]") {
+			t.Fatalf("tricky secret leaked or not redacted in console object log: %+v", rTricky.Logs)
+		}
+	})
+
+	// 7. Distinct map keys that collide after redaction must both be preserved without silent overwrite.
+	t.Run("colliding_redacted_map_keys_preserved", func(t *testing.T) {
+		sessWide, err := mode.New(mode.Options{
+			Redact: redact,
+		})
+		if err != nil {
+			t.Fatalf("mode.New(wide): %v", err)
+		}
+		defer sessWide.Close()
+
+		rMap, err := sessWide.Submit(ctx, mode.Request{
+			Code: fmt.Sprintf(`({ ["key-" + %q]: "v1", ["key-" + %q]: "v2" })`, secret, secretAlt),
+		})
+		if err != nil {
+			t.Fatalf("Submit(colliding keys): %v", err)
+		}
+		m, ok := rMap.Value.(map[string]any)
+		if !ok || len(m) != 2 {
+			t.Fatalf("expected 2 preserved entries after colliding redacted keys, got %#v", rMap.Value)
+		}
+	})
 }
 
 func TestMode_CollapseDeepStackTraces(t *testing.T) {

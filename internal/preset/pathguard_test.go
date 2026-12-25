@@ -64,7 +64,7 @@ func TestPathGuardBuiltinRulesWindowsAndPOSIX(t *testing.T) {
 		{"nested/deep/.doro.json", "builtin:doro-config"},
 		{filepath.Join(wsDir, ".doro.json"), "builtin:doro-config"},
 		{`C:\proj\.DORO.JSON`, "builtin:doro-config"},
-		{`sub\.doro.json.`, "builtin:doro-config"},
+		{`C:\proj\.doro.json.`, "builtin:doro-config"},
 		{"~/.doro/sessions", "builtin:doro-sessions"},
 		{"~/.doro/sessions/", "builtin:doro-sessions"},
 		{"~/.doro/sessions/ws_abc/main.json", "builtin:doro-sessions"},
@@ -89,6 +89,14 @@ func TestPathGuardBuiltinRulesWindowsAndPOSIX(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.wantRule) {
 				t.Errorf("CheckOperation(%s, %q) error = %q, want rule %q", op, tc.path, err.Error(), tc.wantRule)
+			}
+		}
+	}
+	if runtime.GOOS == "windows" {
+		for _, op := range []PathOp{PathOpRead, PathOpWrite, PathOpEdit, PathOpRemove, PathOpList, PathOpGrep} {
+			err := g.CheckOperation(op, `sub\.doro.json.`, `sub\.doro.json.`, `sub\.doro.json.`)
+			if !errors.Is(err, ErrPathGuardDenied) || !strings.Contains(err.Error(), "builtin:doro-config") {
+				t.Errorf("Windows relative trailing-dot CheckOperation(%s) = %v, want builtin:doro-config", op, err)
 			}
 		}
 	}

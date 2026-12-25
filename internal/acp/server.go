@@ -183,12 +183,13 @@ func NewServer(cfg Config) (*Server, error) {
 		}
 
 		mountUser := cfg.MountUserModule == nil || *cfg.MountUserModule
-		var bootstrapScripts []string
+		var explicitBootstrapScripts []string
 		for _, script := range cfg.BootstrapScripts {
 			if strings.TrimSpace(script) != "" {
-				bootstrapScripts = append(bootstrapScripts, script)
+				explicitBootstrapScripts = append(explicitBootstrapScripts, script)
 			}
 		}
+		bootstrapScripts := slices.Clone(explicitBootstrapScripts)
 		if mountUser {
 			bootstrapScripts = append(bootstrapScripts, acpUserGlobalBootstrapJS)
 		}
@@ -196,7 +197,7 @@ func NewServer(cfg Config) (*Server, error) {
 		var baseFactory host.VMFactory
 		switch {
 		case cfg.VMFactory != nil:
-			hostCfg.VMFactory = cfg.VMFactory
+			hostCfg.VMFactory = wrapVMFactoryWithBootstrap(cfg.VMFactory, explicitBootstrapScripts)
 		case cfg.SessionOptionsBuilder != nil:
 			builder := cfg.SessionOptionsBuilder
 			baseFactory = host.ModeVMFactoryWithBuilder(func(ctx context.Context, spec host.VMSpec) (mode.Options, func() error, error) {

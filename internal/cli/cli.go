@@ -642,6 +642,20 @@ func (a *App) runAgent(args []string) int {
 	debugRec := a.openDebugRecorder(m, common, effectiveWD)
 	defer debugRec.Close()
 
+	// Protect explicit --config / DORO_CONFIG file from being read or modified by
+	// mounted presets, matching ACP and MCP path-guard enforcement.
+	explicitCfgPath := strings.TrimSpace(common.ConfigPath)
+	if explicitCfgPath == "" {
+		explicitCfgPath = strings.TrimSpace(a.getenv(EnvConfigFile))
+	}
+	if explicitCfgPath != "" {
+		workDirs := common.EffectiveWorkDirs(a.workDir())
+		common.Guardrails.ProtectedPaths = appendUniqueStrings(
+			common.Guardrails.ProtectedPaths,
+			protectedPathVariants(explicitCfgPath, workDirs...)...,
+		)
+	}
+
 	// Interactive window (`doro`) uses the unified IPython-style TUI + window.Window
 	// (with HostBridge supporting session.reset / HardInterrupt VM rebuild).
 	if m == ModeAgent && a.AgentHandler == nil {

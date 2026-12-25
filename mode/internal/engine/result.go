@@ -376,7 +376,17 @@ func redactValue(v any, redact func(string) string) any {
 		}
 		out := make(map[string]any, len(x))
 		for _, k := range keys {
-			out[redact(k)] = redactValue(x[k], redact)
+			rk := redact(k)
+			if _, exists := out[rk]; exists {
+				for idx := 2; ; idx++ {
+					cand := fmt.Sprintf("%s [%d]", rk, idx)
+					if _, taken := out[cand]; !taken {
+						rk = cand
+						break
+					}
+				}
+			}
+			out[rk] = redactValue(x[k], redact)
 		}
 		return out
 	default:
@@ -454,13 +464,22 @@ func (f *previewFormatter) writeValue(v goja.Value, depth int) {
 		}
 		// Avoid quoting gigantic strings before checking bounds while keeping
 		// enough slack for redaction to match long secrets near the truncation boundary.
+		// Redact the raw JS string before strconv.Quote so secrets containing quotes,
+		// backslashes, or newlines are scrubbed before escaping alters their literal form.
 		maxUnquoted := f.maxBytes + f.slackBytes()
-		if len(str) > maxUnquoted {
-			f.writeStr(strconv.Quote(trimToUTF8Bytes(str, maxUnquoted)))
-			f.truncated = true
-			return
+		bounded := str
+		clipped := false
+		if len(bounded) > maxUnquoted {
+			bounded = trimToUTF8Bytes(bounded, maxUnquoted)
+			clipped = true
 		}
-		f.writeStr(strconv.Quote(str))
+		if f.rt != nil && f.rt.redact != nil {
+			bounded = f.rt.redact(bounded)
+		}
+		f.writeStr(strconv.Quote(bounded))
+		if clipped {
+			f.truncated = true
+		}
 		return
 	}
 	if goja.IsNumber(v) {

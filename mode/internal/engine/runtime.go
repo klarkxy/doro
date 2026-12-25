@@ -633,7 +633,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 
 	initErr := make(chan error, 1)
 	ok := r.loop.RunOnLoop(func(vm *goja.Runtime) {
-		installConsole(vm, r.loop.CurrentConsoleContext, func(entry ConsoleEntry) {
+		installConsole(vm, r.loop.CurrentConsoleContext, r.redact, func(entry ConsoleEntry) {
 			if r.loop.IsClosing() {
 				return
 			}

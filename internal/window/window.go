@@ -869,8 +869,18 @@ func (w *Window) Submit(ctx context.Context, req tui.SubmitRequest, emit func(tu
 	defer cancel()
 
 	subID := w.submitSeq.Add(1)
+	var streamedText atomic.Bool
+	wrappedEmit := emit
+	if emit != nil {
+		wrappedEmit = func(ev tui.WindowEvent) error {
+			if ev.Type == tui.EventTextDelta && ev.Text != "" {
+				streamedText.Store(true)
+			}
+			return emit(ev)
+		}
+	}
 	w.activeMu.Lock()
-	w.activeEmit = emit
+	w.activeEmit = wrappedEmit
 	w.activeCancel = cancel
 	w.activeToolCallID = ""
 	w.activeTurnUsedDoro = false
@@ -920,10 +930,10 @@ func (w *Window) Submit(ctx context.Context, req tui.SubmitRequest, emit func(tu
 			return tui.SubmitOutcome{}, err
 		}
 		execCode := fmt.Sprintf("await doro.ask(%s)", string(quoted))
-		return w.executeHumanTurn(runCtx, actor, req.FloorDepth, req.Code, execCode, classification.CommentText, true, req.AlreadyEchoed, emit)
+		return w.executeHumanTurn(runCtx, actor, req.FloorDepth, req.Code, execCode, classification.CommentText, true, req.AlreadyEchoed, wrappedEmit, &streamedText)
 	}
 
-	return w.executeHumanTurn(runCtx, actor, req.FloorDepth, req.Code, req.Code, "", false, req.AlreadyEchoed, emit)
+	return w.executeHumanTurn(runCtx, actor, req.FloorDepth, req.Code, req.Code, "", false, req.AlreadyEchoed, wrappedEmit, &streamedText)
 }
 
 func (w *Window) executeHumanTurn(
@@ -936,6 +946,7 @@ func (w *Window) executeHumanTurn(
 	isCommentOnly bool,
 	alreadyEchoed bool,
 	emit func(tui.WindowEvent) error,
+	streamedText *atomic.Bool,
 ) (tui.SubmitOutcome, error) {
 	sess, err := w.ensureLiveSession(ctx)
 	if err != nil {
@@ -1026,9 +1037,11 @@ func (w *Window) executeHumanTurn(
 		// Comment-only input (`// ...`) is rewritten to `await doro.ask("...")`,
 		// where the Agent already streamed its final reply via EventTextDelta
 		// (followed by EventTurnEnd). Suppress duplicate result rendering of
-		// the returned answer string on success while still emitting errors (or
-		// any logs) and preserving full history / `_n`.
-		suppressDuplicateResult := isCommentOnly && toolErr == nil && runErr == nil && res.Error == nil
+		// the returned answer string on success ONLY when non-empty text was
+		// actually streamed, preserving visibility for non-streaming clients,
+		// errors, logs, full history, and `_n`.
+		didStream := streamedText != nil && streamedText.Load()
+		suppressDuplicateResult := isCommentOnly && didStream && toolErr == nil && runErr == nil && res.Error == nil
 		if !suppressDuplicateResult || len(res.Logs) > 0 || res.LogsTruncated {
 			tr := &agent.ToolCallResultEvent{
 				Status:        string(res.Status),

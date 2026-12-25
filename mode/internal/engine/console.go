@@ -16,13 +16,13 @@ type ConsoleEntry struct {
 	Background bool
 }
 
-func installConsole(vm *goja.Runtime, currentScope func() (int64, bool), sink func(ConsoleEntry)) {
+func installConsole(vm *goja.Runtime, currentScope func() (int64, bool), redact func(string) string, sink func(ConsoleEntry)) {
 	consoleObj := vm.NewObject()
 	emit := func(level string) func(goja.FunctionCall) goja.Value {
 		return func(call goja.FunctionCall) goja.Value {
 			parts := make([]string, len(call.Arguments))
 			for i, arg := range call.Arguments {
-				parts[i] = formatConsoleArg(vm, arg)
+				parts[i] = formatConsoleArg(vm, arg, redact)
 			}
 			if sink != nil {
 				var scope int64
@@ -49,7 +49,7 @@ func installConsole(vm *goja.Runtime, currentScope func() (int64, bool), sink fu
 	_ = vm.Set("console", consoleObj)
 }
 
-func formatConsoleArg(vm *goja.Runtime, v goja.Value) string {
+func formatConsoleArg(vm *goja.Runtime, v goja.Value, redact func(string) string) string {
 	if v == nil || goja.IsUndefined(v) {
 		return "undefined"
 	}
@@ -61,7 +61,7 @@ func formatConsoleArg(vm *goja.Runtime, v goja.Value) string {
 		case "Error", "Function", "RegExp", "Date", "Symbol":
 			return safeValueString(obj)
 		}
-		if s, ok := tryJSONStringify(vm, obj); ok {
+		if s, ok := tryJSONStringify(vm, obj, redact); ok {
 			return s
 		}
 		return safeValueString(obj)
@@ -69,7 +69,7 @@ func formatConsoleArg(vm *goja.Runtime, v goja.Value) string {
 	return safeValueString(v)
 }
 
-func tryJSONStringify(vm *goja.Runtime, v goja.Value) (string, bool) {
+func tryJSONStringify(vm *goja.Runtime, v goja.Value, redact func(string) string) (string, bool) {
 	jsonVal := vm.Get("JSON")
 	if jsonVal == nil || goja.IsUndefined(jsonVal) || goja.IsNull(jsonVal) {
 		return "", false
@@ -79,7 +79,24 @@ func tryJSONStringify(vm *goja.Runtime, v goja.Value) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	res, err := stringify(jsonObj, v)
+	var (
+		res goja.Value
+		err error
+	)
+	if redact != nil {
+		// Redact string values before JSON escaping so secrets containing
+		// quotes, backslashes, or newlines are scrubbed before escaping.
+		replacer := vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			val := call.Argument(1)
+			if val != nil && goja.IsString(val) {
+				return vm.ToValue(redact(val.String()))
+			}
+			return val
+		})
+		res, err = stringify(jsonObj, v, replacer)
+	} else {
+		res, err = stringify(jsonObj, v)
+	}
 	if err != nil {
 		var intErr *goja.InterruptedError
 		if errors.As(err, &intErr) {

@@ -20,10 +20,12 @@ const (
 	// results or preview strings returned from a turn (64 KiB).
 	DefaultMaxResultBytes = 64 * 1024
 
-	maxResultJSONDepth    = 64
-	maxPreviewDepth       = 8
-	maxPreviewItems       = 100
-	truncatedResultSuffix = "... [truncated]"
+	maxResultJSONDepth      = 64
+	maxPreviewDepth         = 8
+	maxPreviewItems         = 100
+	previewSlackBytes       = 64
+	previewRedactSlackBytes = 4096
+	truncatedResultSuffix   = "... [truncated]"
 )
 
 func normalizeMaxResultBytes(n int) int {
@@ -382,16 +384,24 @@ func redactValue(v any, redact func(string) string) any {
 	}
 }
 
+func (f *previewFormatter) slackBytes() int {
+	if f.rt != nil && f.rt.redact != nil {
+		return previewRedactSlackBytes
+	}
+	return previewSlackBytes
+}
+
 func (f *previewFormatter) writeStr(s string) bool {
 	if f.truncated {
 		return false
 	}
-	// Allow slight slack up to maxBytes+64 before stopping traversal, then trim cleanly.
+	// Allow slack past maxBytes before stopping traversal so secrets starting
+	// before maxBytes remain intact for redaction before final truncation.
 	if f.buf.Len() > f.maxBytes {
 		f.truncated = true
 		return false
 	}
-	remaining := (f.maxBytes + 64) - f.buf.Len()
+	remaining := (f.maxBytes + f.slackBytes()) - f.buf.Len()
 	if len(s) > remaining {
 		if remaining > 0 {
 			f.buf.WriteString(trimToUTF8Bytes(s, remaining))
@@ -443,9 +453,10 @@ func (f *previewFormatter) writeValue(v goja.Value, depth int) {
 			return
 		}
 		// Avoid quoting gigantic strings before checking bounds while keeping
-		// enough slack for redaction to match secrets near the truncation boundary.
-		if len(str) > f.maxBytes+64 {
-			f.writeStr(strconv.Quote(trimToUTF8Bytes(str, f.maxBytes+64)))
+		// enough slack for redaction to match long secrets near the truncation boundary.
+		maxUnquoted := f.maxBytes + f.slackBytes()
+		if len(str) > maxUnquoted {
+			f.writeStr(strconv.Quote(trimToUTF8Bytes(str, maxUnquoted)))
 			f.truncated = true
 			return
 		}

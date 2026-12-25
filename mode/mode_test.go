@@ -548,6 +548,74 @@ func TestMode_RedactUniformEgressWithoutMutatingVM(t *testing.T) {
 	if strings.Contains(string(oneJSON), secret) || !strings.Contains(string(oneJSON), "[REDACTED]") {
 		t.Fatalf("mode.Run redaction mismatch: %s", oneJSON)
 	}
+
+	// 7. Long (>100B) secret straddling MaxResultBytes must be redacted BEFORE
+	//    preview truncation so no secret prefix leaks (both top-level string and nested object).
+	longSecret := "sk-proj-" + strings.Repeat("AbCdEf0123456789", 10) // 168 bytes (> 64B default slack)
+	longPrefix := longSecret[:16]
+	redactLong := func(s string) string {
+		return strings.ReplaceAll(s, longSecret, "[REDACTED]")
+	}
+	sessLong, err := mode.New(mode.Options{
+		MaxResultBytes: 100,
+		Redact:         redactLong,
+	})
+	if err != nil {
+		t.Fatalf("mode.New long secret: %v", err)
+	}
+	defer sessLong.Close()
+
+	for _, tc := range []struct {
+		name           string
+		code           string
+		expectRedacted bool
+	}{
+		{
+			name:           "top_level_string_straddling_limit",
+			code:           fmt.Sprintf(`"x".repeat(70) + %q + "y".repeat(50)`, longSecret),
+			expectRedacted: true,
+		},
+		{
+			name:           "nested_object_value_straddling_limit",
+			code:           fmt.Sprintf(`({ pad: "x".repeat(60), k: %q })`, longSecret),
+			expectRedacted: true,
+		},
+		{
+			name:           "nested_object_value_tight_boundary_no_prefix_leak",
+			code:           fmt.Sprintf(`({ pad: "x".repeat(70), k: %q })`, longSecret),
+			expectRedacted: false,
+		},
+		{
+			name:           "nested_object_huge_value_straddling_limit",
+			code:           fmt.Sprintf(`({ pad: "x".repeat(60), k: %q + "z".repeat(5000) })`, longSecret),
+			expectRedacted: true,
+		},
+		{
+			name:           "nested_object_key_straddling_limit",
+			code:           fmt.Sprintf(`({ pad: "x".repeat(60), [%q]: "v" })`, longSecret),
+			expectRedacted: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rStraddle, err := sessLong.Submit(ctx, mode.Request{Code: tc.code})
+			if err != nil {
+				t.Fatalf("Submit(%s): %v", tc.name, err)
+			}
+			if !rStraddle.Preview || !rStraddle.Truncated {
+				t.Fatalf("%s: expected Preview=true Truncated=true, got %+v", tc.name, rStraddle)
+			}
+			out := fmt.Sprint(rStraddle.Value)
+			if len(out) > 100 {
+				t.Fatalf("%s: preview exceeded MaxResultBytes=100: len=%d val=%q", tc.name, len(out), out)
+			}
+			if strings.Contains(out, longSecret) || strings.Contains(out, longPrefix) || strings.Contains(out, "sk-proj") {
+				t.Fatalf("%s: long secret prefix leaked in truncated preview: %q", tc.name, out)
+			}
+			if tc.expectRedacted && !strings.Contains(out, "[REDACTED]") {
+				t.Fatalf("%s: expected [REDACTED] in preview, got %q", tc.name, out)
+			}
+		})
+	}
 }
 
 func TestMode_CollapseDeepStackTraces(t *testing.T) {

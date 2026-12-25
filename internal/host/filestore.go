@@ -414,12 +414,15 @@ func (s *FileArchiveStore) Save(ctx context.Context, snap PersistedSession, vm V
 		s.mu.Lock()
 		now := s.clock()
 		runPrune := s.lastPrune.IsZero() || now.Sub(s.lastPrune) >= s.autoPruneInterval
-		if runPrune {
-			s.lastPrune = now
-		}
 		s.mu.Unlock()
 		if runPrune {
-			_, _ = s.pruneExpiredUnlocked(ctx, now)
+			if _, err := s.pruneExpiredUnlocked(ctx, now); err == nil {
+				s.mu.Lock()
+				if s.lastPrune.IsZero() || now.After(s.lastPrune) {
+					s.lastPrune = now
+				}
+				s.mu.Unlock()
+			}
 		}
 	}
 
@@ -544,12 +547,16 @@ func (s *FileArchiveStore) PruneExpired(ctx context.Context) (int, error) {
 		return 0, err
 	}
 
-	s.mu.Lock()
 	now := s.clock()
-	s.lastPrune = now
-	s.mu.Unlock()
-
-	return s.pruneExpiredUnlocked(ctx, now)
+	pruned, err := s.pruneExpiredUnlocked(ctx, now)
+	if err == nil {
+		s.mu.Lock()
+		if s.lastPrune.IsZero() || now.After(s.lastPrune) {
+			s.lastPrune = now
+		}
+		s.mu.Unlock()
+	}
+	return pruned, err
 }
 
 // List returns all non-expired persisted archives belonging to namespace, sorted by Name.
@@ -699,11 +706,7 @@ func (s *FileArchiveStore) pruneExpiredUnlocked(ctx context.Context, now time.Ti
 				continue
 			}
 			fullPath := filepath.Join(scopePath, f.Name())
-			origInfo, err := os.Stat(fullPath)
-			if err != nil {
-				continue
-			}
-			version, archivedAt, err := readArchiveHeader(fullPath)
+			origInfo, version, archivedAt, err := readArchiveHeader(fullPath)
 			if err != nil || version != ArchiveSchemaVersion {
 				continue
 			}
@@ -730,24 +733,30 @@ func (s *FileArchiveStore) pruneExpiredUnlocked(ctx context.Context, now time.Ti
 	return pruned, firstErr
 }
 
-// readArchiveHeader streams just the version and archived_at fields from an archive file
-// without decoding the full session payload or snapshots. It stops as soon as top-level
-// version and archived_at are read, and falls back to streaming session.archive.archived_at
-// for existing v1 files that predate the top-level archived_at field.
-func readArchiveHeader(path string) (int, time.Time, error) {
+// readArchiveHeader opens path, stats the open file descriptor, and streams just the
+// version and archived_at fields from an archive file without decoding the full session
+// payload or snapshots. It stops as soon as top-level version and archived_at are read,
+// and falls back to streaming session.archive.archived_at for existing v1 files that
+// predate the top-level archived_at field.
+func readArchiveHeader(path string) (os.FileInfo, int, time.Time, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return 0, time.Time{}, err
+		return nil, 0, time.Time{}, err
 	}
 	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, 0, time.Time{}, err
+	}
 
 	dec := json.NewDecoder(f)
 	tok, err := dec.Token()
 	if err != nil {
-		return 0, time.Time{}, err
+		return nil, 0, time.Time{}, err
 	}
 	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
-		return 0, time.Time{}, errors.New("host: archive root is not a JSON object")
+		return nil, 0, time.Time{}, errors.New("host: archive root is not a JSON object")
 	}
 
 	var (
@@ -760,61 +769,61 @@ func readArchiveHeader(path string) (int, time.Time, error) {
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
-			return 0, time.Time{}, err
+			return nil, 0, time.Time{}, err
 		}
 		key, ok := keyTok.(string)
 		if !ok {
-			return 0, time.Time{}, errors.New("host: expected string key in archive envelope")
+			return nil, 0, time.Time{}, errors.New("host: expected string key in archive envelope")
 		}
 
 		switch key {
 		case "version":
 			if err := dec.Decode(&version); err != nil {
-				return 0, time.Time{}, err
+				return nil, 0, time.Time{}, err
 			}
 			hasVersion = true
 			if version != ArchiveSchemaVersion {
-				return version, time.Time{}, nil
+				return info, version, time.Time{}, nil
 			}
 			if hasArchivedAt {
-				return version, archivedAt, nil
+				return info, version, archivedAt, nil
 			}
 		case "archived_at":
 			if err := dec.Decode(&archivedAt); err != nil {
-				return 0, time.Time{}, err
+				return nil, 0, time.Time{}, err
 			}
 			if !archivedAt.IsZero() {
 				hasArchivedAt = true
 				if hasVersion {
-					return version, archivedAt, nil
+					return info, version, archivedAt, nil
 				}
 			}
 		case "session":
 			if hasArchivedAt {
 				if err := skipJSONValue(dec); err != nil {
-					return 0, time.Time{}, err
+					return nil, 0, time.Time{}, err
 				}
 				continue
 			}
 			ts, found, stoppedEarly, err := readSessionArchivedAt(dec, hasVersion)
 			if err != nil {
-				return 0, time.Time{}, err
+				return nil, 0, time.Time{}, err
 			}
 			if found {
 				archivedAt = ts
 				hasArchivedAt = true
 			}
 			if stoppedEarly {
-				return version, archivedAt, nil
+				return info, version, archivedAt, nil
 			}
 		default:
 			if err := skipJSONValue(dec); err != nil {
-				return 0, time.Time{}, err
+				return nil, 0, time.Time{}, err
 			}
 		}
 	}
 
-	return version, archivedAt, nil
+	return info, version, archivedAt, nil
 }
 
 func readSessionArchivedAt(dec *json.Decoder, stopOnFound bool) (archivedAt time.Time, found bool, stoppedEarly bool, err error) {

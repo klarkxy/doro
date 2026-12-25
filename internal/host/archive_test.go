@@ -900,8 +900,8 @@ func TestFileArchiveStore_ConcurrentLoadDuringPruningSave(t *testing.T) {
 		}
 	}
 
-	// Advance 8 days so the first batch is expired, then save fresh archives without triggering auto-prune yet
-	// by resetting clock to day 6 for fresh saves, then advancing past day 7.
+	// Advance to day 6 (before the 7-day retention expires the first batch) to save fresh archives
+	// and hotKey, then advance another 2 days to day 8 so the first batch is expired while fresh saves remain valid.
 	clk.Advance(6 * 24 * time.Hour)
 	for i := range freshCount {
 		if _, err := store.Save(context.Background(), host.PersistedSession{
@@ -1223,7 +1223,7 @@ func TestFileArchiveStore_PruneHonorsContextCancellation(t *testing.T) {
 	cfg := host.DefaultFileArchiveStoreConfig()
 	cfg.Dir = dir
 	cfg.Retention = 24 * time.Hour
-	cfg.AutoPruneInterval = 0
+	cfg.AutoPruneInterval = time.Hour
 	cfg.Clock = clk.Now
 
 	store, err := host.NewFileArchiveStore(cfg)
@@ -1247,6 +1247,20 @@ func TestFileArchiveStore_PruneHonorsContextCancellation(t *testing.T) {
 	pruned, err := store.PruneExpired(ctx)
 	if !errors.Is(err, context.Canceled) || pruned != 0 {
 		t.Fatalf("PruneExpired(canceled) = (%d, %v), want (0, context.Canceled)", pruned, err)
+	}
+
+	// Because the canceled prune did not advance lastPrune, a subsequent Save within the
+	// auto-prune window should still trigger lazy pruning and remove the expired archive.
+	otherKey := host.SessionKey{Namespace: "ctx-ns", Name: "fresh"}
+	if _, err := store.Save(context.Background(), host.PersistedSession{
+		SessionID: "sess_fresh",
+		Key:       otherKey,
+		Archive:   host.ArchiveRecord{ArchivedAt: clk.Now(), Reason: host.ArchiveReasonManual, VMGeneration: 1},
+	}, nil); err != nil {
+		t.Fatalf("Save fresh: %v", err)
+	}
+	if got, err := store.Load(context.Background(), k); err != nil || got != nil {
+		t.Fatalf("expired archive was not pruned on subsequent Save after canceled PruneExpired: got=%+v err=%v", got, err)
 	}
 }
 

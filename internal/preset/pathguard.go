@@ -90,6 +90,7 @@ type PathGuard struct {
 	homeSSH           string
 	homeAWS           string
 	homeGNUPG         string
+	homeDoroSessions  string // precomputed structural path for ~/.doro/sessions
 	userConfigDir     string
 	doroConfigPaths   []string // precomputed structural paths for doro user config files
 	systemRoots       []string
@@ -165,12 +166,13 @@ func NewPathGuard(workDirs []string, confineWorkDir bool, cfg PathGuardConfig) (
 		structSysRoots[i] = normalizePathForStructuralMatch(sr)
 	}
 	var doroConfigPaths []string
-	var homeSSH, homeAWS, homeGNUPG string
+	var homeSSH, homeAWS, homeGNUPG, homeDoroSessions string
 	if homeDir != "" {
 		homeSSH = homeDir + "/.ssh"
 		homeAWS = homeDir + "/.aws"
 		homeGNUPG = homeDir + "/.gnupg"
 		structHome := normalizePathForStructuralMatch(homeDir)
+		homeDoroSessions = structHome + "/.doro/sessions"
 		doroConfigPaths = append(doroConfigPaths,
 			structHome+"/.doro/config.json",
 			structHome+"/.config/doro/config.json",
@@ -189,6 +191,7 @@ func NewPathGuard(workDirs []string, confineWorkDir bool, cfg PathGuardConfig) (
 		homeSSH:           homeSSH,
 		homeAWS:           homeAWS,
 		homeGNUPG:         homeGNUPG,
+		homeDoroSessions:  homeDoroSessions,
 		userConfigDir:     userCfgDir,
 		doroConfigPaths:   doroConfigPaths,
 		systemRoots:       sysRoots,
@@ -1153,9 +1156,17 @@ func (g *PathGuard) matchBuiltinSensitive(c *guardCandidate) string {
 		return "builtin:gnupg-credentials"
 	}
 
-	// 5. ~/.doro/config.json and <UserConfigDir>/doro/config.json.
-	if strings.EqualFold(c.base, "config.json") && g.isDoroUserConfigPath(c) {
+	// 5. ~/.doro/config.json, <UserConfigDir>/doro/config.json, and .doro.json
+	// at any directory depth (explicit templates like .doro.example.json or
+	// .doro.json.example are allowed).
+	if (strings.EqualFold(c.base, "config.json") && g.isDoroUserConfigPath(c)) ||
+		strings.EqualFold(c.base, ".doro.json") {
 		return "builtin:doro-config"
+	}
+
+	// 5b. Default cold session archive directory ~/.doro/sessions/ (and anything inside it).
+	if g.isDoroSessionsPath(c) {
+		return "builtin:doro-sessions"
 	}
 
 	// 6. Private keys and keystores (*.pem, *.key, *.p12, *.pfx, id_rsa, id_ed25519, ...).
@@ -1195,6 +1206,18 @@ func (g *PathGuard) isDoroUserConfigPath(c *guardCandidate) bool {
 			if n >= 5 && strings.EqualFold(grand, "application support") && strings.EqualFold(c.segments[n-4], "library") {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+func (g *PathGuard) isDoroSessionsPath(c *guardCandidate) bool {
+	if g.homeDoroSessions != "" && isPreNormWithin(g.homeDoroSessions, c.structFull, true) {
+		return true
+	}
+	for i := 0; i+1 < len(c.segments); i++ {
+		if strings.EqualFold(c.segments[i], ".doro") && strings.EqualFold(c.segments[i+1], "sessions") {
+			return true
 		}
 	}
 	return false

@@ -135,12 +135,44 @@ func extractElicitationAnswer(content map[string]acpsdk.ElicitationContentValue)
 	return string(*v.String), nil
 }
 
+// acpUserGlobalBootstrapJS binds globalThis.user to the frozen require("user")
+// participant object so `await user.ask(...)`, `user.name`, and `user.status()`
+// work directly without a manual require("user") call.
+const acpUserGlobalBootstrapJS = `"use strict";
+(function () {
+  const u = require("user");
+  globalThis.user = Object.freeze({
+    name: u.name,
+    ask: u.ask,
+    status: u.status,
+  });
+})();
+`
+
+func (s *Server) userAskAvailable() bool {
+	if s.cfg.AskHandler != nil {
+		return true
+	}
+	s.mu.RLock()
+	conn := s.conn
+	caps := s.clientCaps
+	s.mu.RUnlock()
+	return conn != nil && caps.Elicitation != nil && caps.Elicitation.Form != nil
+}
+
 // UserModuleExports returns native exports for `require("user")` bound to an
 // ACP session, mapping `await user.ask(question, opts?)` to Server.AskUser.
 // Custom HostManager/VMFactory embedders may mount these exports directly.
 func (s *Server) UserModuleExports(sessionID string) map[string]any {
 	return map[string]any{
 		"name": "user",
+		"status": mode.NewSyncFunc("user.status", func(_ context.Context, _ []any) (any, error) {
+			return map[string]any{
+				"name":      "user",
+				"kind":      "human",
+				"available": s.userAskAvailable(),
+			}, nil
+		}),
 		"ask": mode.NewFunc("user.ask", func(ctx context.Context, args []any) (any, error) {
 			if len(args) < 1 {
 				return nil, fmt.Errorf("%w: user.ask(question, opts?) requires a question string", mode.ErrInvalidArgument)
@@ -203,8 +235,9 @@ func (o *overlayRegistry) LookupNative(name string) (*mode.NativeModule, bool) {
 	}
 	if name == o.name {
 		return &mode.NativeModule{
-			Name:    o.name,
-			Exports: o.exports,
+			Name:        o.name,
+			Description: "ACP user participant (user.name, user.status(), async user.ask(question, opts?))",
+			Exports:     o.exports,
 		}, true
 	}
 	return nil, false

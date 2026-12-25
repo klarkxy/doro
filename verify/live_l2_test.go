@@ -1967,6 +1967,7 @@ func TestVerify_L2_LiveEvaluation(t *testing.T) {
 					}
 				}()
 				out := sc.Run(t, client, rc)
+				counted = true
 
 				var (
 					status           evidence.Status
@@ -2104,7 +2105,6 @@ func TestVerify_L2_LiveEvaluation(t *testing.T) {
 					rec.CorrectToolUse = evidence.BoolPtr(out.CorrectToolUse)
 				}
 				evidence.Default().Record(rec)
-				counted = true
 
 				if strict && status != evidence.StatusPass {
 					cat := evidence.AttrNone

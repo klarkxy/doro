@@ -272,16 +272,24 @@ func (r *Recorder) BuildReportWithCatalog(catalog []CatalogEntry, deferred []Def
 		id    string
 		layer Layer
 	}
-	canonicalAgg := make(map[idLayerKey]Status)
+	type canonicalAggEntry struct {
+		status Status
+		attr   AttributionCategory
+	}
+	canonicalAgg := make(map[idLayerKey]canonicalAggEntry)
 
 	for _, rec := range recs {
+		recAttr := AttrNone
 		if rec.Attribution != nil && rec.Attribution.Category != AttrNone {
-			attrCounts[rec.Attribution.Category]++
+			recAttr = rec.Attribution.Category
 		} else if rec.Status == StatusFail {
-			attrCounts[AttrUnknown]++
+			recAttr = AttrUnknown
 		}
 
 		if rec.Layer == LayerL2 {
+			if recAttr != AttrNone {
+				attrCounts[recAttr]++
+			}
 			ls := layerStats[LayerL2]
 			ls.Layer = LayerL2
 			ls.Total++
@@ -333,16 +341,18 @@ func (r *Recorder) BuildReportWithCatalog(catalog []CatalogEntry, deferred []Def
 		}
 
 		k := idLayerKey{id: rec.ID, layer: rec.Layer}
-		if prev, exists := canonicalAgg[k]; !exists || statusPrecedence(rec.Status) > statusPrecedence(prev) {
-			canonicalAgg[k] = rec.Status
+		prev, exists := canonicalAgg[k]
+		if !exists || statusPrecedence(rec.Status) > statusPrecedence(prev.status) ||
+			(statusPrecedence(rec.Status) == statusPrecedence(prev.status) && prev.attr == AttrNone && recAttr != AttrNone) {
+			canonicalAgg[k] = canonicalAggEntry{status: rec.Status, attr: recAttr}
 		}
 	}
 
-	for k, st := range canonicalAgg {
+	for k, agg := range canonicalAgg {
 		ls := layerStats[k.layer]
 		ls.Layer = k.layer
 		ls.Total++
-		switch st {
+		switch agg.status {
 		case StatusPass:
 			ls.Pass++
 		case StatusFail:
@@ -355,6 +365,9 @@ func (r *Recorder) BuildReportWithCatalog(catalog []CatalogEntry, deferred []Def
 			ls.Unverified++
 		}
 		layerStats[k.layer] = ls
+		if agg.attr != AttrNone {
+			attrCounts[agg.attr]++
+		}
 	}
 
 	var (

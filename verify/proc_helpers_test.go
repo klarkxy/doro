@@ -742,7 +742,7 @@ func guardCanonicalEvidence(t *testing.T, id string, layer evidence.Layer, runIn
 		if !t.Failed() {
 			return
 		}
-		if evidence.Default().HasRecord(id, layer, runIndex, entry) {
+		if evidence.Default().HasRecord(id, layer, runIndex, "") {
 			return
 		}
 		evidence.Default().Record(evidence.Record{

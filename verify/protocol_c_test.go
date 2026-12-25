@@ -37,7 +37,6 @@ import (
 // line mode (`doro`), one-shot `-p`, headless `-p --json`, `doro acp`, and
 // direct in-process `agent.Loop` across 3 independent runs.
 func TestVerify_C01(t *testing.T) {
-	guardCanonicalEvidence(t, "C01", evidence.LayerL1, 0, "multi-frontend", "Cross-frontend behavioral equivalence across TUI, -p, and ACP")
 	type parityOutcome struct {
 		finalText      string
 		sideEffectSum  int64
@@ -105,6 +104,7 @@ func TestVerify_C01(t *testing.T) {
 
 	for runIdx := 1; runIdx <= 3; runIdx++ {
 		t.Run(fmt.Sprintf("run_%d", runIdx), func(t *testing.T) {
+			guardCanonicalEvidence(t, "C01", evidence.LayerL1, runIdx, "parity-5way", "Cross-frontend behavioral equivalence across TUI, -p, -p --json, ACP, and agent.Loop")
 			wsDir := t.TempDir()
 
 			// 1. Line mode (`doro --preset parity`) via `// ...` comment sugar.

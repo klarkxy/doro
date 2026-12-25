@@ -166,13 +166,6 @@ func Analyze(in ReplayInput) evidence.AttributionRecord {
 
 	rawHint := strings.TrimSpace(in.ProductAreaHint)
 	hintedArea, hasHint := mapProductAreaHint(rawHint)
-	if rawHint != "" && !hasHint {
-		rec.Category = evidence.AttrUnknown
-		rec.Summary = evidence.SanitizeString(fmt.Sprintf("unrecognized product_area_hint %q; refusing to blame model_behavior", rawHint))
-		notes = append(notes, "invalid_product_area_hint="+rawHint)
-		rec.SupportingEvidence = evidence.SanitizeStrings(notes)
-		return rec
-	}
 
 	// 3. Reference trajectory replay from identical initial state failed:
 	//    doro itself could not satisfy the canonical trajectory, so this is a product defect.
@@ -231,6 +224,14 @@ func Analyze(in ReplayInput) evidence.AttributionRecord {
 
 	// 7. Strict evidence gate before ever attributing to model_behavior:
 	//    ScriptedPassed=true alone is explicitly insufficient!
+	if rawHint != "" && !hasHint {
+		rec.Category = evidence.AttrUnknown
+		rec.Summary = evidence.SanitizeString(fmt.Sprintf("unrecognized product_area_hint %q; refusing to blame model_behavior", rawHint))
+		notes = append(notes, "invalid_product_area_hint="+rawHint)
+		rec.SupportingEvidence = evidence.SanitizeStrings(notes)
+		return rec
+	}
+
 	if !in.ContextInspected {
 		rec.Category = evidence.AttrUnknown
 		rec.Summary = evidence.SanitizeString(

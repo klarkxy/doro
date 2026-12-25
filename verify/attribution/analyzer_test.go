@@ -374,6 +374,18 @@ func TestReplayAndAnalyze_AndSanitization(t *testing.T) {
 		if rec.Category != evidence.AttrUnknown {
 			t.Fatalf("category = %q, want %q", rec.Category, evidence.AttrUnknown)
 		}
+		// When ReplayMatchedRef=false, confirmed product defect takes precedence over an unrecognized hint.
+		recProd := Analyze(ReplayInput{
+			CaseID:           "L2-05",
+			Layer:            evidence.LayerL2,
+			ProductAreaHint:  "unknown_typo_area",
+			ReplayMatchedRef: evidence.BoolPtr(false),
+			ContextInspected: true,
+			FeedbackClear:    evidence.BoolPtr(true),
+		})
+		if recProd.Category != evidence.AttrDoroMechanism {
+			t.Fatalf("confirmed replay failure with invalid hint = %q, want %q", recProd.Category, evidence.AttrDoroMechanism)
+		}
 	})
 
 	t.Run("english_word_containing_sse_not_misclassified_as_protocol", func(t *testing.T) {

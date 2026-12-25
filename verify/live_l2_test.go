@@ -1955,153 +1955,157 @@ func TestVerify_L2_LiveEvaluation(t *testing.T) {
 		scAttrs := make(map[evidence.AttributionCategory]int)
 
 		for runIdx := 1; runIdx <= runsPer; runIdx++ {
-			out := sc.Run(t, client, rc)
+			runIdx := runIdx
+			t.Run(fmt.Sprintf("%s_run_%d", sc.ID, runIdx), func(t *testing.T) {
+				guardCanonicalEvidence(t, sc.ID, evidence.LayerL2, runIdx, sc.Entry, sc.Title)
+				out := sc.Run(t, client, rc)
 
-			var (
-				status           evidence.Status
-				unverifiedReason string
-				attrPtr          *evidence.AttributionRecord
-			)
+				var (
+					status           evidence.Status
+					unverifiedReason string
+					attrPtr          *evidence.AttributionRecord
+				)
 
-			switch {
-			case out.HarnessFault != "":
-				status = evidence.StatusFail
-				attr := attribution.Analyze(attribution.ReplayInput{
-					CaseID:              sc.ID,
-					Layer:               evidence.LayerL2,
-					Expected:            out.Expected,
-					Actual:              out.Actual,
-					HarnessFault:        out.HarnessFault,
-					ReferenceTrajectory: sc.RefSteps,
-				})
-				attrPtr = &attr
-				totalFailures++
-				t.Errorf("%s run %d/%d harness defect: %s", sc.ID, runIdx, runsPer, evidence.SanitizeString(out.HarnessFault))
+				switch {
+				case out.HarnessFault != "":
+					status = evidence.StatusFail
+					attr := attribution.Analyze(attribution.ReplayInput{
+						CaseID:              sc.ID,
+						Layer:               evidence.LayerL2,
+						Expected:            out.Expected,
+						Actual:              out.Actual,
+						HarnessFault:        out.HarnessFault,
+						ReferenceTrajectory: sc.RefSteps,
+					})
+					attrPtr = &attr
+					totalFailures++
+					t.Errorf("%s run %d/%d harness defect: %s", sc.ID, runIdx, runsPer, evidence.SanitizeString(out.HarnessFault))
 
-			case out.BudgetExhausted && !out.TaskCompleted:
-				status = evidence.StatusFail
-				totalEval++
-				totalFailures++
-				if out.CorrectToolUse {
-					scToolOK++
-					totalToolOK++
-				}
-				attr := attribution.ReplayAndAnalyze(context.Background(), attribution.ReplayInput{
-					CaseID:              sc.ID,
-					Layer:               evidence.LayerL2,
-					Expected:            out.Expected,
-					Actual:              out.Actual,
-					ModelContext:        out.ModelContext,
-					PublicFeedback:      out.PublicFeedback,
-					ToolReceipts:        out.Receipts,
-					ActualTrajectory:    out.ActualTraj,
-					ReferenceTrajectory: sc.RefSteps,
-					BudgetExhausted:     true,
-					ProductAreaHint:     out.ProductAreaHint,
-					ContextInspected:    out.ContextInspected,
-					FeedbackClear:       out.FeedbackClear,
-				}, out.ReplayFn)
-				attrPtr = &attr
+				case out.BudgetExhausted && !out.TaskCompleted:
+					status = evidence.StatusFail
+					totalEval++
+					totalFailures++
+					if out.CorrectToolUse {
+						scToolOK++
+						totalToolOK++
+					}
+					attr := attribution.ReplayAndAnalyze(context.Background(), attribution.ReplayInput{
+						CaseID:              sc.ID,
+						Layer:               evidence.LayerL2,
+						Expected:            out.Expected,
+						Actual:              out.Actual,
+						ModelContext:        out.ModelContext,
+						PublicFeedback:      out.PublicFeedback,
+						ToolReceipts:        out.Receipts,
+						ActualTrajectory:    out.ActualTraj,
+						ReferenceTrajectory: sc.RefSteps,
+						BudgetExhausted:     true,
+						ProductAreaHint:     out.ProductAreaHint,
+						ContextInspected:    out.ContextInspected,
+						FeedbackClear:       out.FeedbackClear,
+					}, out.ReplayFn)
+					attrPtr = &attr
 
-			case out.GatewayErr != "" && !out.TaskCompleted:
-				status = evidence.StatusBlocked
-				unverifiedReason = out.GatewayErr
-				attr := attribution.Analyze(attribution.ReplayInput{
-					CaseID:              sc.ID,
-					Layer:               evidence.LayerL2,
-					Expected:            out.Expected,
-					Actual:              out.Actual,
-					ModelContext:        out.ModelContext,
-					PublicFeedback:      out.PublicFeedback,
-					ToolReceipts:        out.Receipts,
-					ActualTrajectory:    out.ActualTraj,
-					ReferenceTrajectory: sc.RefSteps,
-					EnvOrGatewayError:   out.GatewayErr,
-					ContextInspected:    out.ContextInspected,
-					FeedbackClear:       out.FeedbackClear,
-				})
-				attrPtr = &attr
-				scBlocked++
-				totalBlocked++
+				case out.GatewayErr != "" && !out.TaskCompleted:
+					status = evidence.StatusBlocked
+					unverifiedReason = out.GatewayErr
+					attr := attribution.Analyze(attribution.ReplayInput{
+						CaseID:              sc.ID,
+						Layer:               evidence.LayerL2,
+						Expected:            out.Expected,
+						Actual:              out.Actual,
+						ModelContext:        out.ModelContext,
+						PublicFeedback:      out.PublicFeedback,
+						ToolReceipts:        out.Receipts,
+						ActualTrajectory:    out.ActualTraj,
+						ReferenceTrajectory: sc.RefSteps,
+						EnvOrGatewayError:   out.GatewayErr,
+						ContextInspected:    out.ContextInspected,
+						FeedbackClear:       out.FeedbackClear,
+					})
+					attrPtr = &attr
+					scBlocked++
+					totalBlocked++
 
-			case out.TaskCompleted && out.CorrectToolUse:
-				status = evidence.StatusPass
-				totalEval++
-				scCompleted++
-				scToolOK++
-				totalCompleted++
-				totalToolOK++
-
-			default:
-				status = evidence.StatusFail
-				totalEval++
-				totalFailures++
-				if out.TaskCompleted {
+				case out.TaskCompleted && out.CorrectToolUse:
+					status = evidence.StatusPass
+					totalEval++
 					scCompleted++
-					totalCompleted++
-				}
-				if out.CorrectToolUse {
 					scToolOK++
+					totalCompleted++
 					totalToolOK++
+
+				default:
+					status = evidence.StatusFail
+					totalEval++
+					totalFailures++
+					if out.TaskCompleted {
+						scCompleted++
+						totalCompleted++
+					}
+					if out.CorrectToolUse {
+						scToolOK++
+						totalToolOK++
+					}
+
+					// On ANY failure, replay the deterministic reference trajectory from an identical initial state
+					// and analyze actual model-received context & public feedback.
+					attr := attribution.ReplayAndAnalyze(context.Background(), attribution.ReplayInput{
+						CaseID:              sc.ID,
+						Layer:               evidence.LayerL2,
+						Expected:            out.Expected,
+						Actual:              out.Actual,
+						ModelContext:        out.ModelContext,
+						PublicFeedback:      out.PublicFeedback,
+						ToolReceipts:        out.Receipts,
+						ActualTrajectory:    out.ActualTraj,
+						ReferenceTrajectory: sc.RefSteps,
+						BudgetExhausted:     out.BudgetExhausted,
+						ProductAreaHint:     out.ProductAreaHint,
+						ContextInspected:    out.ContextInspected,
+						FeedbackClear:       out.FeedbackClear,
+					}, out.ReplayFn)
+					attrPtr = &attr
 				}
 
-				// On ANY failure, replay the deterministic reference trajectory from an identical initial state
-				// and analyze actual model-received context & public feedback.
-				attr := attribution.ReplayAndAnalyze(context.Background(), attribution.ReplayInput{
-					CaseID:              sc.ID,
-					Layer:               evidence.LayerL2,
-					Expected:            out.Expected,
-					Actual:              out.Actual,
-					ModelContext:        out.ModelContext,
-					PublicFeedback:      out.PublicFeedback,
-					ToolReceipts:        out.Receipts,
-					ActualTrajectory:    out.ActualTraj,
-					ReferenceTrajectory: sc.RefSteps,
-					BudgetExhausted:     out.BudgetExhausted,
-					ProductAreaHint:     out.ProductAreaHint,
-					ContextInspected:    out.ContextInspected,
-					FeedbackClear:       out.FeedbackClear,
-				}, out.ReplayFn)
-				attrPtr = &attr
-			}
-
-			if attrPtr != nil && attrPtr.Category != evidence.AttrNone {
-				scAttrs[attrPtr.Category]++
-			}
-
-			rec := evidence.Record{
-				ID:               sc.ID,
-				Layer:            evidence.LayerL2,
-				RunIndex:         runIdx,
-				Status:           status,
-				Env:              evidence.EnvSnapshot{Entry: sc.Entry},
-				ModelBudget:      mb,
-				ModelPromptBrief: out.PromptBrief,
-				PublicFeedback:   out.PublicFeedback,
-				ToolReceipts:     out.Receipts,
-				Events:           out.Events,
-				SessionID:        out.SessionID,
-				VMGeneration:     out.VMGeneration,
-				Expected:         out.Expected,
-				Actual:           out.Actual,
-				ReproCommand:     sc.ReproTarget,
-				UnverifiedReason: unverifiedReason,
-				Attribution:      attrPtr,
-			}
-			if status != evidence.StatusBlocked {
-				rec.TaskCompleted = evidence.BoolPtr(out.TaskCompleted)
-				rec.CorrectToolUse = evidence.BoolPtr(out.CorrectToolUse)
-			}
-			evidence.Default().Record(rec)
-
-			if strict && status != evidence.StatusPass {
-				cat := evidence.AttrNone
-				if attrPtr != nil {
-					cat = attrPtr.Category
+				if attrPtr != nil && attrPtr.Category != evidence.AttrNone {
+					scAttrs[attrPtr.Category]++
 				}
-				t.Errorf("DORO_VERIFY_LIVE_STRICT=1: %s (%s) run %d/%d status=%s completed=%v tool_ok=%v attr=%s",
-					sc.ID, sc.Slug, runIdx, runsPer, status, out.TaskCompleted, out.CorrectToolUse, cat)
-			}
+
+				rec := evidence.Record{
+					ID:               sc.ID,
+					Layer:            evidence.LayerL2,
+					RunIndex:         runIdx,
+					Status:           status,
+					Env:              evidence.EnvSnapshot{Entry: sc.Entry},
+					ModelBudget:      mb,
+					ModelPromptBrief: out.PromptBrief,
+					PublicFeedback:   out.PublicFeedback,
+					ToolReceipts:     out.Receipts,
+					Events:           out.Events,
+					SessionID:        out.SessionID,
+					VMGeneration:     out.VMGeneration,
+					Expected:         out.Expected,
+					Actual:           out.Actual,
+					ReproCommand:     sc.ReproTarget,
+					UnverifiedReason: unverifiedReason,
+					Attribution:      attrPtr,
+				}
+				if status != evidence.StatusBlocked {
+					rec.TaskCompleted = evidence.BoolPtr(out.TaskCompleted)
+					rec.CorrectToolUse = evidence.BoolPtr(out.CorrectToolUse)
+				}
+				evidence.Default().Record(rec)
+
+				if strict && status != evidence.StatusPass {
+					cat := evidence.AttrNone
+					if attrPtr != nil {
+						cat = attrPtr.Category
+					}
+					t.Errorf("DORO_VERIFY_LIVE_STRICT=1: %s (%s) run %d/%d status=%s completed=%v tool_ok=%v attr=%s",
+						sc.ID, sc.Slug, runIdx, runsPer, status, out.TaskCompleted, out.CorrectToolUse, cat)
+				}
+			})
 		}
 
 		evalDenom := runsPer - scBlocked

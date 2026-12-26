@@ -61,6 +61,8 @@ type catalogIndex struct {
 	bounded    bool
 	nativeDoc  bool
 	partial    bool
+	offline    bool
+	incomplete bool
 }
 
 // Static registrations and bare ListNative names have no separate public
@@ -357,8 +359,11 @@ func (c *catalogIndex) metadata(op modules.Operation) modules.Operation {
 	if op.Status == "" {
 		op.Status = "registered"
 	}
-	if op.Status == "offline" || op.Status == "incomplete" {
-		c.partial = true
+	switch op.Status {
+	case "offline":
+		c.offline, c.partial = true, true
+	case "incomplete", "unverified":
+		c.incomplete, c.partial = true, true
 	}
 	return op
 }
@@ -369,8 +374,8 @@ func (c *catalogIndex) collect(lookup func(string) (*modules.NativeModule, bool)
 	}
 	c.seen = make(map[string]struct{})
 	if c.start.phase == "" {
-		for _, name := range defaultWindowBuiltins {
-			c.add("", modules.Operation{Source: "builtin", Name: name, Status: "available"})
+		for name, summary := range defaultWindowBuiltins {
+			c.add("", modules.Operation{Source: "builtin", Name: name, Summary: summary, Status: "available"})
 		}
 	} else {
 		c.partial = true // earlier segments are not part of this total

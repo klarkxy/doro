@@ -189,18 +189,29 @@ func searchPage(vm *goja.Runtime, index catalogIndex, query string, offset int) 
 	put(out, "matches", list)
 	put(out, "total", len(matches))
 	put(out, "partial", index.partial)
+	put(out, "offline", index.offline)
+	put(out, "incomplete", index.incomplete)
 	put(out, "truncated", stop < len(matches))
-	if stop < len(matches) {
-		put(out, "nextOffset", stop)
-	}
-	hint := "Use help(match.id) for details. Page with help.search(query, nextOffset)."
 	if index.start.phase != "" {
 		put(out, "cursor", index.start.String())
-		hint = "Use help(match.id) for details. Page within this segment with help.search(query, nextOffset, cursor)."
+	}
+	hint := "Use help(match.id) for details."
+	if len(matches) == 0 {
+		hint = "No matches in this segment."
+	}
+	if stop < len(matches) {
+		put(out, "nextOffset", stop)
+		hint += " Page within this segment with help.search(query, nextOffset, cursor)."
 	}
 	if index.next != "" {
 		put(out, "nextCursor", index.next)
-		hint += " Continue with help.search(query, 0, nextCursor). Restart after catalog changes."
+		hint += " After the last page, continue with help.search(query, 0, nextCursor). Restart after catalog changes."
+	}
+	if index.offline {
+		hint += " A source is offline. Reconnect before retrying."
+	}
+	if index.incomplete {
+		hint += " A source directory is incomplete. Refresh its listing before retrying."
 	}
 	put(out, "hint", hint)
 	return out

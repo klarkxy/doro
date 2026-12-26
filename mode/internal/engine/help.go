@@ -19,7 +19,7 @@ func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 	truncated := func() string {
 		return trimToUTF8Bytes(b.String(), maxHelpBytes-len(notice)) + notice
 	}
-	b.WriteString("Window Help:\n  help.search(query, offset?) finds capabilities by task. Use help(match.id) for details.\n")
+	b.WriteString("Window Help:\n  help.search(query, offset?, cursor?) finds capabilities by task. Use help(match.id) for details.\n")
 
 	// 1. Available modules
 	b.WriteString("\nModules (load with require(\"<name>\")):\n")

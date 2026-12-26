@@ -50,10 +50,11 @@ func (m *moduleLoader) lookupCapability(scope *evalScope, id string) (modules.Ca
 		return modules.Capability{}, false
 	}
 	if source == "builtin" {
-		if name != "" || !slices.Contains(defaultWindowBuiltins, member) {
+		summary, exists := defaultWindowBuiltins[member]
+		if name != "" || !exists {
 			return modules.Capability{}, false
 		}
-		return modules.Capability{ID: id, Operation: modules.Operation{Source: source, Name: member, Status: "available"}}, true
+		return modules.Capability{ID: id, Operation: modules.Operation{Source: source, Name: member, Summary: summary, Status: "available"}}, true
 	}
 	info, mod, ok := m.catalogModule(name)
 	if !ok || scope.catalogCanceled() {

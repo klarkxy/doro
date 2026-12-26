@@ -55,19 +55,29 @@ type exitInterrupt struct {
 
 var gojaProxyType = reflect.TypeOf(goja.Proxy{})
 
-var defaultWindowBuiltins = []string{
-	"clearImmediate",
-	"clearInterval",
-	"clearTimeout",
-	"console",
-	"dir",
-	"exit",
-	"help",
-	"require",
-	"setImmediate",
-	"setInterval",
-	"setTimeout",
-	"sleep",
+// Describe the installed API without reading mutable JavaScript properties.
+// Dotted keys are members and do not create extra top-level dir() entries.
+var defaultWindowBuiltins = map[string]string{
+	"clearImmediate":    "clearImmediate(id) cancels a queued immediate callback.",
+	"clearInterval":     "clearInterval(id) cancels a repeating timer.",
+	"clearTimeout":      "clearTimeout(id) cancels a one-shot timer.",
+	"console":           "Write messages to the window log.",
+	"console.debug":     "console.debug(...values) records a debug message.",
+	"console.error":     "console.error(...values) records an error message.",
+	"console.info":      "console.info(...values) records an informational message.",
+	"console.log":       "console.log(...values) records a log message.",
+	"console.warn":      "console.warn(...values) records a warning.",
+	"dir":               "dir([x]) lists window symbols or own property names without invoking getters.",
+	"exit":              "exit([code]) ends the current turn with an optional integer status.",
+	"help":              "help([x]) inspects the window, a public ID, a module or a value.",
+	"help.search":       "help.search(query, offset?, cursor?) finds visible capabilities by task, alias or name.",
+	"require":           "require(name) loads a registered native or virtual CommonJS module.",
+	"require.available": "require.available() lists visible module names without loading them.",
+	"require.list":      "require.list() lists the IDs of modules already loaded in this window.",
+	"setImmediate":      "setImmediate(callback, ...args) queues a callback and returns its ID.",
+	"setInterval":       "setInterval(callback, ms, ...args) schedules a repeating timer and returns its ID.",
+	"setTimeout":        "setTimeout(callback, ms, ...args) schedules a one-shot timer and returns its ID.",
+	"sleep":             "await sleep(ms) waits for the specified milliseconds and honors cancellation.",
 }
 
 // Only suggest a replacement if the window exports that function.
@@ -514,8 +524,10 @@ func (r *Runtime) listHistoryVarsOnLoop() []string {
 
 func (r *Runtime) listWindowSymbols(vm *goja.Runtime) []string {
 	seen := make(map[string]struct{}, len(defaultWindowBuiltins)+16)
-	for _, b := range defaultWindowBuiltins {
-		seen[b] = struct{}{}
+	for b := range defaultWindowBuiltins {
+		if !strings.Contains(b, ".") {
+			seen[b] = struct{}{}
+		}
 	}
 	seen["_"] = struct{}{}
 	seen["_error"] = struct{}{}

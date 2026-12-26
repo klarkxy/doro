@@ -128,9 +128,20 @@ func (r *Runtime) makeAwaitGuard(vm *goja.Runtime) goja.Value {
 	return guard
 }
 
-func isFulfilledPromise(v goja.Value) bool {
-	return v.ExportType() == reflect.TypeFor[*goja.Promise]() &&
-		v.Export().(*goja.Promise).State() == goja.PromiseStateFulfilled
+func nativePromise(v goja.Value) *goja.Promise {
+	if v.ExportType() == reflect.TypeFor[*goja.Promise]() {
+		return v.Export().(*goja.Promise)
+	}
+	return nil
+}
+
+func (out *awaitCompletion) box(vm *goja.Runtime) goja.Value {
+	// Do not re-read then on a resolved value or assimilate a rejection.
+	box := vm.ToValue(out).ToObject(vm)
+	if err := box.SetPrototype(nil); err != nil {
+		panic(err)
+	}
+	return box
 }
 
 func (r *Runtime) gateAwait(vm *goja.Runtime, arg goja.Value, checksResume bool) goja.Value {
@@ -139,72 +150,72 @@ func (r *Runtime) gateAwait(vm *goja.Runtime, arg goja.Value, checksResume bool)
 	}
 	id := r.loop.CurrentExecScope()
 	scope := r.getScope(id)
-	if scope == nil || scope.outcomeSent.Load() || r.promiseResolve == nil || r.promiseThen == nil || r.promiseCtor == nil {
+	if scope == nil || scope.outcomeSent.Load() {
 		return arg
 	}
-	// Explicit awaits recheck cancellation on resume, so ready values
-	// need no extra reaction. Rejections and implicit iterator awaits
-	// must stay gated because they can bypass the resume check.
-	inline := checksResume && !r.loop.mayShareBatch()
-	if inline {
-		// Let goja read the original promise's constructor just once.
-		if _, ok := arg.(*goja.Object); !ok || isFulfilledPromise(arg) {
+	isolate := !checksResume || r.loop.mayShareBatch()
+	if !isolate {
+		if _, object := arg.(*goja.Object); !object {
 			return arg
 		}
-	}
-	src, err := r.promiseResolve(r.promiseCtor, arg)
-	if err != nil {
-		panic(err) // preserve the original JS exception or VM interrupt
-	}
-	if inline && isFulfilledPromise(src) {
-		// A plain object's then getter has already been read by resolve.
-		return src
-	}
-	gated, resolve, reject := vm.NewPromise()
-	onValue := func(rejected bool) func(goja.FunctionCall) goja.Value {
-		return func(c goja.FunctionCall) goja.Value {
-			if r.loop.currentScopeCanceled() {
-				return goja.Undefined()
+		// PromiseResolve can turn even a fulfilled Promise into a pending
+		// thenable if its constructor differs. Read the constructor once.
+		// For pending and rejected Promises leave that read to observeAwait.
+		if p := nativePromise(arg); p == nil || p.State() == goja.PromiseStateFulfilled {
+			src, err := r.promiseResolve(r.promiseCtor, arg)
+			if err != nil {
+				panic(err)
 			}
-			value := c.Argument(0)
-			settle := resolve
-			if checksResume {
-				// A null prototype also prevents a second thenable lookup on
-				// the result or a user-defined Object.prototype.then.
-				box := vm.ToValue(&awaitCompletion{value, rejected}).ToObject(vm)
-				if err := box.SetPrototype(nil); err != nil {
-					panic(err)
-				}
-				value = box
-			} else if rejected {
-				settle = reject
+			if p := nativePromise(src); p != nil && p.State() == goja.PromiseStateFulfilled {
+				return (&awaitCompletion{value: p.Result()}).box(vm)
 			}
-			// goja's implicit iterator await has no resume hook. Settle it
-			// only in a fresh drain, immediately after the cancellation
-			// check. No earlier queued subscriber can then interrupt between
-			// this check and reading the iterator result.
-			deliver := func() {
-				if !r.loop.currentScopeCanceled() {
-					_ = settle(value)
-				}
-			}
-			if !checksResume || r.loop.mayShareBatch() {
-				r.loop.awaitJobs = append(r.loop.awaitJobs, func(*goja.Runtime) {
-					r.loop.WithScopeOnLoop(id, deliver)
-				})
-			} else {
-				r.loop.WithScopeOnLoop(id, deliver)
-			}
-			return goja.Undefined()
+			arg = src
 		}
 	}
-	if checksResume && isFulfilledPromise(src) {
-		// Promise.resolve already checked the constructor. Subscribing via
-		// then would run the species getter even for a ready native await.
-		value := src.Export().(*goja.Promise).Result()
-		onValue(false)(goja.FunctionCall{Arguments: []goja.Value{value}})
-	} else if _, err := r.promiseThen(src, vm.ToValue(onValue(false)), vm.ToValue(onValue(true))); err != nil {
+
+	gated, resolve, reject := vm.NewPromise()
+	// An abrupt PromiseResolve (e.g. a throwing constructor getter) must
+	// reach the original await without an intervening microtask.
+	var immediateThrow goja.Value
+	observing := true
+	deliver := vm.ToValue(func(c goja.FunctionCall) goja.Value {
+		if r.loop.currentScopeCanceled() {
+			return goja.Undefined()
+		}
+		value, rejected := c.Argument(0), c.Argument(1).ToBoolean()
+		if observing && rejected {
+			immediateThrow = value
+			return goja.Undefined()
+		}
+		settle := resolve
+		if checksResume {
+			value = (&awaitCompletion{value: value, rejected: rejected}).box(vm)
+		} else if rejected {
+			settle = reject
+		}
+		finish := func() {
+			if !r.loop.currentScopeCanceled() {
+				_ = settle(value)
+			}
+		}
+		// The implicit iterator await has no resume hook. Settle it in a
+		// fresh drain with no queued subscriber ahead of the continuation.
+		if isolate || r.loop.mayShareBatch() {
+			r.loop.awaitJobs = append(r.loop.awaitJobs, func(*goja.Runtime) {
+				r.loop.WithScopeOnLoop(id, finish)
+			})
+		} else {
+			r.loop.WithScopeOnLoop(id, finish)
+		}
+		return goja.Undefined()
+	})
+	_, err := r.observeAwait(goja.Undefined(), arg, deliver)
+	observing = false
+	if err != nil {
 		panic(err)
+	}
+	if immediateThrow != nil {
+		panic(immediateThrow)
 	}
 	return vm.ToValue(gated)
 }

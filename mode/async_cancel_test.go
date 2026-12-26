@@ -80,6 +80,10 @@ func TestQueuedAwaitStopsWithSubscriber(t *testing.T) {
 // No pending subscriptions from other turns: exercise the inline path.
 func TestStoppedAwaitCannotReachUserCode(t *testing.T) {
 	for _, tc := range []struct{ name, code string }{
+		{"overridden constructor", `const p = Promise.resolve(1);
+			p.constructor = null;
+			p.then = (_, reject) => { Promise.resolve().then(stop); reject("error") };
+			try { await p } catch { seen.push("catch") } finally { seen.push("finally") }`},
 		{"array binding", `Promise.resolve().then(stop); const [x] = [1]`},
 		{"object binding", `Promise.resolve().then(stop); const {x} = {x:1}`},
 		{"reject", `Promise.resolve().then(() => { Promise.resolve().then(stop) });
@@ -102,6 +106,30 @@ func TestStoppedAwaitCannotReachUserCode(t *testing.T) {
 				t.Fatalf("late continuation: %+v err=%v", got, err)
 			}
 		})
+	}
+}
+
+func TestAwaitDoesNotConsultSpeciesOrRepeatConstructorLookup(t *testing.T) {
+	s, err := mode.New(mode.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	got, err := s.Submit(t.Context(), mode.Request{Code: `
+		// Let the host subscribe to the submission before instrumenting its inner awaits.
+		await sleep(1);
+		let reads = 0;
+		const results = [], error = {};
+		const species = Object.getOwnPropertyDescriptor(Promise, Symbol.species);
+		Object.defineProperty(Promise, Symbol.species, {get() { throw Error("species") }});
+		for (const p of [Promise.resolve(42), Promise.reject(error), sleep(1)]) {
+			Object.defineProperty(p, "constructor", {get() { reads++; return Promise }});
+			try { results.push(await p) } catch (e) { results.push(e === error) }
+		}
+		Object.defineProperty(Promise, Symbol.species, species);
+		[reads, ...results].join("|")`, Timeout: time.Second})
+	if err != nil || got.Value != "3|42|true|" || len(got.BackgroundLogs) != 0 {
+		t.Fatalf("await constructor or species: %+v, err=%v", got, err)
 	}
 }
 

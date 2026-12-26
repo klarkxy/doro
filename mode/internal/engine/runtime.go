@@ -237,7 +237,7 @@ type Runtime struct {
 	jsonParseFn      goja.Callable
 	promiseCtor      *goja.Object
 	promiseResolve   goja.Callable
-	promiseThen      goja.Callable
+	observeAwait     goja.Callable
 	modLoader        *moduleLoader
 
 	// Loop-goroutine-only metadata maps for help() and snapshot classification.
@@ -548,6 +548,14 @@ const slotBootstrapJS = `(function(takePendingErr, protectReaction, passValue, p
     ensureVar: ensureVar,
     noResult: Symbol("doro.no_result"),
     wrapAsyncIter: wrapAsyncIter,
+    // Native await observes a Promise without invoking its species
+    // constructor. Only the internal gate runs on this continuation.
+    async observeAwait(input, deliver) {
+      let result;
+      try { result = await input }
+      catch (reason) { deliver(reason, true); return }
+      deliver(result, false);
+    },
     listSlots: listSlots,
     restoreSlot: restoreSlot,
     recordResult: recordResult,
@@ -728,15 +736,6 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 					r.promiseResolve = fn
 				}
 			}
-			if pVal, ok := safeGetProp(pCtorObj, "prototype"); ok && pVal != nil {
-				if pObj, ok := pVal.(*goja.Object); ok {
-					if thenVal, ok := safeGetProp(pObj, "then"); ok {
-						if fn, ok := goja.AssertFunction(thenVal); ok {
-							r.promiseThen = fn
-						}
-					}
-				}
-			}
 		}
 
 		r.modLoader = newModuleLoader(r, opts.Modules, opts.ModuleLimits, precomputedAvailable)
@@ -778,6 +777,11 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		r.defFn = obj.Get("def")
 		r.varFn = obj.Get("ensureVar")
 		r.noResSym = obj.Get("noResult")
+		r.observeAwait, ok = goja.AssertFunction(obj.Get("observeAwait"))
+		if !ok || r.promiseResolve == nil || r.promiseCtor == nil {
+			initErr <- errors.New("await bootstrap is incomplete")
+			return
+		}
 		if wVal := obj.Get("wrapAsyncIter"); wVal != nil {
 			if wFn, ok := goja.AssertFunction(wVal); ok {
 				r.wrapAsyncIterFn = wFn

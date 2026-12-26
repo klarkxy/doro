@@ -1,0 +1,227 @@
+package verify
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const shopDeclaration = "shopctl=金额格式化 format currency"
+
+// Build the real cents command used by verify/eval, outside the workspace.
+func buildShopctl(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "shopctl")
+	if runtime.GOOS == "windows" {
+		exe += ".exe"
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "go", "test", "-c", "-o", exe, "./verify/eval")
+	cmd.Dir = verifyRepoRoot(t)
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOPROXY=off")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build shopctl: %v\n%s", err, out)
+	}
+	return dir
+}
+
+// Only the child sees this PATH. Record actual argv, including startup probes.
+func (ws *exampleWorkspace) useShopctl(t *testing.T, dir string) func(...string) {
+	t.Helper()
+	trace := filepath.Join(t.TempDir(), "calls.jsonl")
+	if err := os.WriteFile(trace, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ws.env = append(ws.env, "PATH="+dir, "PATHEXT=.EXE", "DORO_VERIFY_SHOPCTL_TRACE="+trace)
+	return func(want ...string) {
+		t.Helper()
+		raw, err := os.ReadFile(trace)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var expected strings.Builder
+		for _, cents := range want {
+			fmt.Fprintf(&expected, `["cents",%q]`+"\n", cents)
+		}
+		if string(raw) != expected.String() {
+			t.Fatalf("shopctl argv: %q, want %q", raw, expected.String())
+		}
+		t.Logf("cumulative shopctl calls=%d, cents=%v", len(want), want)
+	}
+}
+
+func TestExamplesMCPShop(t *testing.T) {
+	dir := buildShopctl(t)
+	t.Run("checkout", func(t *testing.T) { testCheckout(t, dir) })
+	t.Run("boundaries", func(t *testing.T) { testShopBoundaries(t, dir) })
+}
+
+func testCheckout(t *testing.T, dir string) {
+	ws := newExampleWorkspace(t, "mcp")
+	checkCLI := ws.useShopctl(t, dir)
+	m, checkCalls := startBasket(t, ws, "--preset", "coding", "--cli", shopDeclaration,
+		"--modules-dir", "examples/mcp/modules")
+	m.checkSummary("cli/shopctl", "金额格式化")
+	for _, summary := range []string{m.description, m.instructions} {
+		if !strings.Contains(summary, "receipt") || strings.Contains(summary, dir) || strings.Contains(summary, ws.dir) {
+			t.Fatalf("missing local package or leaked private directory: %s", summary)
+		}
+	}
+	checkCalls(0)
+	checkCLI()
+
+	discoverFormatter := func(query string) {
+		t.Helper()
+		t.Logf("formatting query: %q", query)
+		out := m.run("formatter.js", map[string]any{"query": query},
+			`{"formatter":"cli:exec:shopctl","receipt":"package:receipt:receipt"}`)
+		if len(out.Logs) != 2 || !strings.Contains(out.Logs[0].Message, `require("exec").run("shopctl", args)`) ||
+			!strings.Contains(out.Logs[0].Message, "on_path") || !strings.Contains(out.Logs[1].Message, `require("receipt")`) {
+			t.Fatalf("missing formatter or package details: %+v", out)
+		}
+		for _, entry := range out.Logs {
+			if strings.Contains(entry.Message, dir) || strings.Contains(entry.Message, ws.dir) {
+				t.Fatal("operation help leaked a private directory")
+			}
+		}
+	}
+
+	m.discoverBasket()
+	discoverFormatter("金额格式化")
+	checkCalls(0)
+	checkCLI()
+	m.run("quote.js", map[string]any{"sku": "tea"}, `{"sku":"tea","available":4,"cents":325}`)
+	checkCalls(1)
+	checkCLI()
+	m.run("budget.js", map[string]any{"budgetCents": 1000}, `{"sku":"tea","units":3,"totalCents":975}`)
+	m.run("checkout.js", nil, `{"sku":"tea","units":3,"amount":"9.75"}`)
+	checkCalls(1)
+	checkCLI("975")
+
+	discoverFormatter("shopctl")
+	checkCLI("975")
+	m.run("budget.js", map[string]any{"budgetCents": 2000}, `{"sku":"tea","units":4,"totalCents":1300}`)
+	m.run("checkout.js", nil, `{"sku":"tea","units":4,"amount":"13.00"}`)
+	// Same mounts, new VM. Neither the result nor the loaded module instance crosses over.
+	out := m.call("", `typeof quote === "undefined" && typeof receipt === "undefined" &&
+		typeof formatter === "undefined" && !require.list().includes("receipt")`, nil)
+	if out.Status != "completed" || out.Result != true || !out.SessionClosed {
+		t.Fatalf("one-shot window inherited checkout state: %+v", out)
+	}
+	m.closeWindow()
+	checkCalls(1)
+	checkCLI("975", "1300")
+}
+
+func testShopBoundaries(t *testing.T, dir string) {
+	// This project can see shopctl on PATH. Its own configuration must
+	// neither register that command nor promote a window to coding.
+	ws := newExampleWorkspace(t, "mcp")
+	checkCLI := ws.useShopctl(t, dir)
+	var hostCalls atomic.Int32
+	hostOnly := exampleLookup(t, "查询退款", exampleProduct{Cents: 100}, &hostCalls)
+	project := fmt.Sprintf(`{
+		"presets":["coding"], "modules_dir":"examples/mcp/modules",
+		"mcp_servers":["x9=%s"], "cli":[{"command":"shopctl","description":"金额格式化"}]
+	}`, hostOnly.URL)
+	if err := os.WriteFile(filepath.Join(ws.dir, ".doro.json"), []byte(project), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		exec bool
+	}{
+		{"unregistered", []string{"--preset", "coding"}, true},
+		{"readonly", []string{"--preset", "readonly", "--cli", shopDeclaration}, false},
+		{"no_preset", []string{"--cli", shopDeclaration}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := ws.startMCP(t, tc.args...)
+			for _, term := range []string{"shopctl", "金额格式化", "receipt", "mcp/x9", "退款"} {
+				if strings.Contains(m.description+m.instructions, term) {
+					t.Fatalf("advertised an unmounted capability: %s", term)
+				}
+			}
+			// Reusing the session name must not import the other workspace's
+			// services, CommonJS mount, results or command registration.
+			out := m.call(basketWindow, `
+				typeof quote === "undefined" && typeof receipt === "undefined" &&
+				!require.available().some(name => name === "receipt" || name.startsWith("mcp/")) &&
+				["shopctl","金额格式化","库存","单价","退款"].every(q => help.search(q).total === 0) &&
+				require.available().includes("exec") === inputs.exec
+			`, map[string]any{"exec": tc.exec})
+			if out.Status != "completed" || out.Result != true {
+				t.Fatalf("unexpected capability or window state: %+v", out)
+			}
+			out = m.call("", m.script("formatter.js"), map[string]any{"query": "金额格式化"})
+			if out.Status != "runtime_error" || out.Error == nil || !strings.Contains(out.Error.Message, "0 commands") {
+				t.Fatalf("unexpected CLI fallback: %+v", out)
+			}
+			if !tc.exec {
+				blocked := m.call("", `await require("exec").run("shopctl", ["cents", "1"])`, nil)
+				if blocked.Status != "runtime_error" || blocked.Error == nil || !strings.Contains(blocked.Error.Message, "module not found") {
+					t.Fatalf("declaration granted execution: %+v", blocked)
+				}
+			}
+			m.closeWindow()
+		})
+		checkCLI()
+	}
+
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		message string
+	}{
+		{"explicit_project_config", []string{"--config", ".doro.json"}, "CLI discovery requires explicit host configuration"},
+		{"duplicate_command", []string{"--cli", shopDeclaration, "--cli", "SHOPCTL=duplicate"}, "repeats a command or alias"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			args := append([]string{"mcp", "--no-archive"}, tc.args...)
+			out, stderr, code, err := runDoroCmd(ctx, ws.bin, ws.env, ws.dir, "", args...)
+			if err != nil || code != 2 || out != "" || !strings.Contains(stderr, tc.message) {
+				t.Fatalf("bad declaration: exit %d, err=%v, stdout=%q stderr=%q", code, err, out, stderr)
+			}
+		})
+	}
+
+	t.Run("missing_package", func(t *testing.T) {
+		// The CLI is available. The project still cannot mount its own code.
+		m := ws.startMCP(t, "--preset", "coding", "--cli", shopDeclaration)
+		out := m.call("", m.script("formatter.js"), map[string]any{"query": "format currency"})
+		if out.Status != "runtime_error" || out.Error == nil || !strings.Contains(out.Error.Message, "missing receipt package") ||
+			len(out.Logs) != 1 || !strings.Contains(out.Logs[0].Message, "shopctl (cli) [on_path]") {
+			t.Fatalf("expected the registered command but no receipt package: %+v", out)
+		}
+	})
+
+	t.Run("missing_executable", func(t *testing.T) {
+		// A different workspace has an empty PATH but a trusted declaration.
+		m := newExampleWorkspace(t, "mcp").startMCP(t, "--preset", "coding", "--cli", shopDeclaration)
+		if strings.Contains(m.description+m.instructions, "shopctl") {
+			t.Fatal("missing program advertised before first call")
+		}
+		out := m.call("", m.script("formatter.js"), map[string]any{"query": "shopctl"})
+		if out.Status != "runtime_error" || out.Error == nil || !strings.Contains(out.Error.Message, "formatter unavailable") ||
+			len(out.Logs) != 1 || !strings.Contains(out.Logs[0].Message, "not_found") || strings.Contains(out.Logs[0].Message, ".run(") {
+			t.Fatalf("expected a missing command with no invocation advice: %+v", out)
+		}
+	})
+	checkCLI()
+	if n := hostCalls.Load(); n != 0 {
+		t.Fatalf("unmounted service received %d calls", n)
+	}
+}

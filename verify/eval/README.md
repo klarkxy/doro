@@ -49,7 +49,7 @@ go test -count=1 -v ./verify/eval -run '^Test(ShopStdio|DiscoveryTasks|DirectRea
 从仓库根目录构建测试程序到新的临时目录，示例使用 PowerShell。将测试程序留在输入目录以外。基线的 stdio 配置按空白拆分命令，选用不含空格的路径。
 
 ```powershell
-$bin = New-Item -ItemType Directory -Path (Join-Path 'H:/Temp' ('shop-' + [guid]::NewGuid().ToString('N')))
+$bin = New-Item -ItemType Directory -Path (Join-Path ([System.IO.Path]::GetTempPath()) ('shop-' + [guid]::NewGuid().ToString('N')))
 $tool = Join-Path $bin.FullName 'shopctl.exe'
 go test -c -o $tool ./verify/eval
 & $tool cents 450
@@ -62,4 +62,4 @@ go test -c -o $tool ./verify/eval
 --mcp-server "svc_b=stdio:<shopctl> serve svc_b"
 ```
 
-测试命令为 `shopctl cents <非负整数>`，参数为 `0` 到 `4294967295` 之间的十进制整数，包含两端。用途为“金额格式化 / format currency”。只有宿主实际登记并允许该命令时才做 CLI 正例。挂载两个 MCP 不会自动提供 CLI。#161 官方示例可用时另列其版本和能力清单，避免把不同输入或不同执行权限的观测混在一组。
+测试命令为 `shopctl cents <非负整数>`，参数为 `0` 到 `4294967295` 之间的十进制整数，包含两端。用途为“金额格式化 / format currency”。只有宿主实际登记并允许该命令时才做 CLI 正例。挂载两个 MCP 不会自动提供 CLI。[离线开票示例](../../examples/mcp/README.md)复用这个命令，改用真实的 `doro mcp --cli`、回环服务和本地 CommonJS 包。两组输入与权限不同，结果请分开记录。

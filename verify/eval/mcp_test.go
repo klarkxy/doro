@@ -28,16 +28,23 @@ type quote struct {
 // give both providers the same operation and schema. Record every invocation
 // so swapping stock and price cannot pass just because multiplication commutes.
 type provider struct {
-	name   string
-	values map[string]int
-	mu     sync.Mutex
-	calls  []string
+	name    string
+	summary string
+	values  map[string]int
+	mu      sync.Mutex
+	calls   []string
 }
 
-func (p *provider) serve(t *testing.T) preset.MCPServerSpec {
-	t.Helper()
+func shop() []*provider {
+	return []*provider{
+		{name: "svc_a", summary: "按 SKU 查询库存 / stock units by SKU", values: map[string]int{"A": 2, "B": 3}},
+		{name: "svc_b", summary: "按 SKU 查询单价（分） / unit price in cents by SKU", values: map[string]int{"A": 120, "B": 70}},
+	}
+}
+
+func (p *provider) server() *mcp.Server {
 	srv := mcp.NewServer(&mcp.Implementation{Name: p.name, Version: "1"}, nil)
-	mcp.AddTool(srv, &mcp.Tool{Name: "lookup", Description: "Look up " + p.name + " by SKU"},
+	mcp.AddTool(srv, &mcp.Tool{Name: "lookup", Description: p.summary},
 		func(_ context.Context, _ *mcp.CallToolRequest, in lookup) (*mcp.CallToolResult, quote, error) {
 			p.mu.Lock()
 			defer p.mu.Unlock()
@@ -48,17 +55,23 @@ func (p *provider) serve(t *testing.T) preset.MCPServerSpec {
 			}
 			return nil, quote{Value: v}, nil
 		})
+	return srv
+}
+
+func (p *provider) serve(t *testing.T) preset.MCPServerSpec {
+	t.Helper()
+	srv := p.server()
 	server := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil))
 	t.Cleanup(server.Close)
 	return preset.MCPServerSpec{Name: p.name, URL: server.URL}
 }
 
-func (p *provider) checkCalls(t *testing.T) {
+func (p *provider) checkCalls(t *testing.T, want ...string) {
 	t.Helper()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	slices.Sort(p.calls)
-	equal(t, p.calls, []string{"A", "B"})
+	equal(t, p.calls, want)
 	p.calls = nil
 }
 
@@ -84,36 +97,42 @@ func directLookup(t *testing.T, ctx context.Context, spec preset.MCPServerSpec) 
 	return values
 }
 
+func shopRegistry(t *testing.T, ctx context.Context, specs []preset.MCPServerSpec) *mode.StaticRegistry {
+	t.Helper()
+	isolateModelEnv(t)
+	bridge, err := preset.ConnectMCPBridge(ctx, specs, func([]string) []string { return []string{} })
+	check(t, err)
+	t.Cleanup(func() { check(t, bridge.Close()) })
+	reg := mode.NewStaticRegistry(nil)
+	check(t, bridge.Register(reg))
+	return reg
+}
+
 func TestLocalMCPJoin(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	t.Cleanup(cancel)
-	stock := provider{name: "stock", values: map[string]int{"A": 2, "B": 3}}
-	price := provider{name: "price", values: map[string]int{"A": 120, "B": 70}}
+	providers := shop()
+	stock, price := providers[0], providers[1]
 	specs := []preset.MCPServerSpec{stock.serve(t), price.serve(t)}
 	units := directLookup(t, ctx, specs[0])
 	cents := directLookup(t, ctx, specs[1])
 	direct := []any{units, cents, units[0]*cents[0] + units[1]*cents[1]}
 	equal(t, direct, []any{[]int{2, 3}, []int{120, 70}, 450})
-	stock.checkCalls(t)
-	price.checkCalls(t)
+	stock.checkCalls(t, "A", "B")
+	price.checkCalls(t, "A", "B")
 
-	bridge, err := preset.ConnectMCPBridge(ctx, specs, nil)
-	check(t, err)
-	t.Cleanup(func() { check(t, bridge.Close()) })
-	reg := mode.NewStaticRegistry(nil)
-	check(t, bridge.Register(reg))
-	s := newWindow(t, reg)
+	s := newWindow(t, shopRegistry(t, ctx, specs))
 	window := turn(t, s, `
 		const fetch = async name => {
 			const svc = require("mcp/"+name);
 			if (!(await svc.tools()).some(t => t.name === "lookup")) throw Error("missing lookup");
 			return Promise.all(["A","B"].map(async sku => (await svc.call("lookup",{sku})).value));
 		};
-		const [units,cents] = await Promise.all([fetch("stock"),fetch("price")]);
+		const [units,cents] = await Promise.all([fetch("svc_a"),fetch("svc_b")]);
 		[units,cents,units.reduce((sum,n,i) => sum+n*cents[i],0)]
 	`, nil)
 	equal(t, window, direct)
-	stock.checkCalls(t)
-	price.checkCalls(t)
+	stock.checkCalls(t, "A", "B")
+	price.checkCalls(t, "A", "B")
 	t.Logf("direct=window=%v, each arm called both providers once per SKU", direct)
 }

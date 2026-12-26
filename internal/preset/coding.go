@@ -161,13 +161,25 @@ func (CodingPreset) Apply(_ context.Context, opts ApplyOptions, reg *mode.Static
 	); err != nil {
 		return fmt.Errorf("register coding module: %w", err)
 	}
-	if err := registerDollarModuleSource(reg); err != nil {
+	if err := registerCodingPackage(reg, "$", dollarModuleSource, dollarHelp()); err != nil {
 		return fmt.Errorf("register $ module: %w", err)
 	}
-	if err := registerProcessModuleSource(reg); err != nil {
+	if err := registerCodingPackage(reg, "process", processModuleSource, nil); err != nil {
 		return fmt.Errorf("register process module: %w", err)
 	}
 	return nil
+}
+
+// Bare require probes package.json and sibling files before index.js. Keep
+// bootstrap entirely in memory even when a local module mount is unavailable.
+// Export the existing index aliases without importing local subpaths.
+func registerCodingPackage(reg *mode.StaticRegistry, name, source string, help *mode.PackageHelp) error {
+	if err := reg.RegisterPackage(name, map[string]string{
+		"package.json": `{"exports":{".":"./index.js","./index":"./index.js","./index.js":"./index.js"}}`,
+	}); err != nil {
+		return err
+	}
+	return reg.RegisterSourceWithHelp("/node_modules/"+name+"/index.js", []byte(source), help)
 }
 
 type workspace struct {

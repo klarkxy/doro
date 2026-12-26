@@ -245,6 +245,8 @@ func (o *overlayRegistry) LookupNative(name string) (*mode.NativeModule, bool) {
 	return nil, false
 }
 
+func (o *overlayRegistry) UnwrapModuleSources() mode.ModuleRegistry { return o.base }
+
 func (o *overlayRegistry) LoadSourceWithOrigin(virtualPath string) ([]byte, string, error) {
 	return mode.LoadSourceWithOrigin(o.base, virtualPath)
 }

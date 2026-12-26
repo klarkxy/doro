@@ -244,6 +244,7 @@ func TestMCPWindowHelp(t *testing.T) {
 				c.want(t, "docs", `String(!help("fs").includes("fs.write") && !require.available().includes("exec"))`, "true")
 			} else {
 				c.want(t, "docs", `String(help(fs.edit).includes("replaceAll") && help("exec").includes("timeoutMs"))`, "true")
+				c.want(t, "docs", `String(help(require("$").parse).includes("without starting") && help("$").includes("package, loaded"))`, "true")
 			}
 		})
 	}

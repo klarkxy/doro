@@ -102,6 +102,7 @@ type (
 	OriginLoader     = modules.OriginLoader
 	SourceLoaderFunc = modules.SourceLoaderFunc
 	PackageLister    = modules.PackageLister
+	PackageHelp      = modules.PackageHelp
 	NativeModule     = modules.NativeModule
 	Operation        = modules.Operation
 	Capability       = modules.Capability

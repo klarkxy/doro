@@ -215,7 +215,7 @@ func (m *ModuleMount) Close() error {
 
 type dirSourceLoader struct {
 	*ModuleMount
-	guard *preset.PathGuard
+	guard *preset.ModuleReadGuard
 }
 
 func (l *dirSourceLoader) Load(virtualPath string) ([]byte, error) {
@@ -304,8 +304,7 @@ func (m *ModuleMount) Loader(workDirs []string, cfg preset.PathGuardConfig) (mod
 	if m.closed.Load() {
 		return nil, fs.ErrClosed
 	}
-	roots := append(slices.Clone(workDirs), m.realRoot)
-	guard, err := preset.NewPathGuard(roots, false, cfg)
+	guard, err := preset.NewModuleReadGuard(workDirs, m.realRoot, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -478,7 +477,7 @@ func (l *dirSourceLoader) resolve(root *os.Root, name string) (string, os.FileIn
 			hops = append(hops, filepath.Join(l.configuredRoot, target))
 		}
 	}
-	err = l.guard.CheckOperationWithHops(preset.PathOpRead, raw, resolved, name, hops)
+	err = l.guard.Check(raw, resolved, name, hops)
 	return target, info, err
 }
 

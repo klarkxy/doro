@@ -425,29 +425,21 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 		w := b.win
 		b.mu.RUnlock()
 
-		var modNames []string
-		if opts.Modules != nil {
-			modNames = opts.Modules.ListNative()
-		}
+		catalog := newWindowCatalog(opts)
 
 		var (
 			sess         *mode.Session
 			err          error
 			bootstrapped bool
 		)
-		if w != nil && !w.Closed() {
-			sess, err = b.createDeferredSession(opts)
-			if err == nil {
-				if err = w.bootstrapSession(sess); err != nil {
-					_ = sess.Close()
-				} else {
-					bootstrapped = true
-				}
+		// The dynamic proxy also supports Acquire before window.New attaches.
+		sess, err = b.createDeferredSession(opts, catalog)
+		if err == nil && w != nil && !w.Closed() {
+			if err = w.bootstrapSession(sess); err != nil {
+				_ = sess.Close()
+			} else {
+				bootstrapped = true
 			}
-		} else {
-			// Acquire happened before window.New: mount a dynamic proxy registry
-			// whose exports resolve once window.New attaches `w`.
-			sess, err = b.createDeferredSession(opts)
 		}
 		if err != nil {
 			if cleanup != nil {
@@ -479,17 +471,18 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 			b.mountedDoroName = ""
 			b.mountedHasSave = false
 		}
-		b.activeModules = modNames
+		b.activeModules = catalog.native
 		b.mu.Unlock()
 
 		return vm, nil
 	}
 }
 
-func (b *HostBridge) createDeferredSession(opts mode.Options) (*mode.Session, error) {
+func (b *HostBridge) createDeferredSession(opts mode.Options, catalog windowCatalog) (*mode.Session, error) {
 	opts.Modules = &deferredWindowOverlayRegistry{
-		base:   opts.Modules,
-		bridge: b,
+		windowCatalog: catalog,
+		base:          opts.Modules,
+		bridge:        b,
 	}
 	baseOnTurn := opts.OnTurnEvent
 	opts.OnTurnEvent = func(ev mode.TurnEvent) {
@@ -711,6 +704,7 @@ func isReservedWindowGlobal(name string) bool {
 }
 
 type deferredWindowOverlayRegistry struct {
+	windowCatalog
 	base   mode.ModuleRegistry
 	bridge *HostBridge
 }

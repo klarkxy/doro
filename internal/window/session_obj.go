@@ -159,7 +159,7 @@ func (w *Window) effectiveModules() []string {
 	var out []string
 	add := func(name string) {
 		name = strings.TrimSpace(name)
-		if name != "" && name != internalWindowModuleName && !seen[name] {
+		if name != "" && name != internalWindowModuleName && name != internalWindowDoroModuleName && !seen[name] {
 			seen[name] = true
 			out = append(out, name)
 		}
@@ -168,10 +168,12 @@ func (w *Window) effectiveModules() []string {
 		for _, m := range w.cfg.HostBridge.registeredModules() {
 			add(m)
 		}
-	} else if w.cfg.ModeOptions.Modules != nil {
-		for _, m := range w.cfg.ModeOptions.Modules.ListNative() {
+	} else {
+		w.mu.RLock()
+		for _, m := range w.activeModules {
 			add(m)
 		}
+		w.mu.RUnlock()
 	}
 	for _, m := range w.cfg.RegisteredModules {
 		add(m)

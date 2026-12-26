@@ -91,6 +91,7 @@ type Window struct {
 
 	mu             sync.RWMutex
 	sessionID      string
+	activeModules  []string
 	vmGeneration   int
 	sess           *mode.Session
 	noModelNoticed bool
@@ -231,7 +232,7 @@ func (w *Window) windowModuleExports() map[string]any {
 	return exports
 }
 
-func (w *Window) createBootstrappedSession(baseOpts mode.Options) (*mode.Session, error) {
+func (w *Window) createBootstrappedSession(baseOpts mode.Options, catalog windowCatalog) (*mode.Session, error) {
 	opts := baseOpts
 	if !slices.Contains(opts.ReentrantActors, w.user.Name()) {
 		opts.ReentrantActors = append(slices.Clone(opts.ReentrantActors), w.user.Name())
@@ -254,9 +255,10 @@ func (w *Window) createBootstrappedSession(baseOpts mode.Options) (*mode.Session
 		}
 	}
 	opts.Modules = &windowOverlayRegistry{
-		base:    opts.Modules,
-		name:    internalWindowModuleName,
-		exports: w.windowModuleExports(),
+		windowCatalog: catalog,
+		base:          opts.Modules,
+		name:          internalWindowModuleName,
+		exports:       w.windowModuleExports(),
 	}
 
 	sess, err := mode.New(opts)
@@ -322,7 +324,8 @@ func (w *Window) isInternalSubmitActive() bool {
 }
 
 func (w *Window) initStandaloneSession(incrementGen bool) error {
-	sess, err := w.createBootstrappedSession(w.cfg.ModeOptions)
+	catalog := newWindowCatalog(w.cfg.ModeOptions)
+	sess, err := w.createBootstrappedSession(w.cfg.ModeOptions, catalog)
 	if err != nil {
 		return err
 	}
@@ -335,6 +338,7 @@ func (w *Window) initStandaloneSession(incrementGen bool) error {
 	}
 	old := w.sess
 	w.sess = sess
+	w.activeModules = catalog.native
 	if w.sessionID == "" {
 		w.sessionID = sess.ID()
 	}
@@ -1410,6 +1414,7 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 }
 
 type windowOverlayRegistry struct {
+	windowCatalog
 	base    mode.ModuleRegistry
 	name    string
 	exports map[string]any

@@ -30,6 +30,7 @@ func (r *Runtime) installSearch(vm *goja.Runtime, help *goja.Object) {
 	}
 	badCursor := validationError("help.search cursor must be a nextCursor string")
 	badQuery := validationError("help.search(query, offset?, cursor?) expects a string; use an empty string to browse")
+	invalidQuery := validationError("help.search query contains an unpaired surrogate")
 	longQuery := validationError(fmt.Sprintf("help.search query exceeds %d UTF-8 bytes", maxQueryBytes))
 	badOffset := validationError("help.search offset must be a number")
 	invalidOffset := validationError("help.search offset must be a nonnegative integer up to 2147483647")
@@ -41,6 +42,9 @@ func (r *Runtime) installSearch(vm *goja.Runtime, help *goja.Object) {
 		query, ok := fitJSString(s, r.importedStringType(vm), maxQueryBytes)
 		if !ok {
 			panic(longQuery)
+		}
+		if hasLoneSurrogate(s, query) {
+			panic(invalidQuery)
 		}
 		var offset int
 		if arg := call.Argument(1); !goja.IsUndefined(arg) {
@@ -76,14 +80,17 @@ func (r *Runtime) installSearch(vm *goja.Runtime, help *goja.Object) {
 }
 
 // Every term must match. Prefer names and explicit aliases to incidental
-// mentions in prose. The catalog's ID order breaks ties across sources.
+// mentions in prose. Host priority only breaks ties within a rank.
 func matchRank(c modules.Capability, raw, q string, terms []string) int {
 	qualified := c.Module != "" && c.Source != "module" && c.Source != "package"
 	label := c.Name
 	if qualified {
 		label = c.Module + "." + c.Name
 	}
-	if raw != "" && (c.ID == raw || qualified && label == raw) {
+	if c.ID == raw {
+		return 8
+	}
+	if qualified && label == raw {
 		return 7
 	}
 	if raw != "" && c.Name == raw {
@@ -141,7 +148,11 @@ func searchPage(vm *goja.Runtime, index catalogIndex, query string, offset int) 
 		if a.rank != b.rank {
 			return cmp.Compare(b.rank, a.rank)
 		}
-		return strings.Compare(index.items[a.i].ID, index.items[b.i].ID)
+		x, y := index.items[a.i], index.items[b.i]
+		if x.Priority != y.Priority {
+			return cmp.Compare(y.Priority, x.Priority)
+		}
+		return strings.Compare(x.ID, y.ID)
 	})
 	if index.scope.catalogCanceled() {
 		return goja.Undefined()

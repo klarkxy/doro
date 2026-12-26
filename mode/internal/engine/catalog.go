@@ -43,6 +43,8 @@ type catalogIndex struct {
 	seen      map[string]struct{}
 	scope     *evalScope
 	start     catalogCursor
+	query     string
+	preferred int
 	next      string
 	filter    func(modules.Capability) bool
 	scanned   int
@@ -73,7 +75,7 @@ func Capabilities(reg modules.Registry) []modules.Capability {
 
 func (m *moduleLoader) capabilities(query string, start catalogCursor) catalogIndex {
 	scope := m.rt.getScope(m.rt.loop.CurrentExecScope())
-	c := catalogIndex{bounded: true, scope: scope, start: start}
+	c := catalogIndex{bounded: true, scope: scope, start: start, query: query}
 	if query != "" {
 		q := strings.ToLower(strings.TrimSpace(query))
 		terms := strings.Fields(q)
@@ -84,13 +86,52 @@ func (m *moduleLoader) capabilities(query string, start catalogCursor) catalogIn
 	}
 	c.nativeDoc = useNativeDescription(m.reg)
 	visible := m.catalogInfos(scope)
+	c.preferred = preferredModule(visible, query)
 	// Only one provider can resume beyond the first raw scan in a segment.
 	// Remember its range, never its metadata, for subsequent help(match.id).
 	if start.phase == "op" && start.module < len(visible) {
-		m.discoveryHint = discoveryRange{module: visible[start.module].Name, first: start.at}
+		m.discoveryHint = discoveryRange{module: visible[c.position(start.module)].Name, first: start.at}
 	}
 	c.collect(m.catalogNative, visible)
 	return c
+}
+
+// Start with the module explicitly named by an ID or qualified query.
+// Search the public list only. A user-supplied name cannot trigger an
+// unlisted provider, and an unrelated full segment cannot hide the target.
+func preferredModule(visible []modules.ModuleInfo, query string) int {
+	if _, tail, ok := strings.Cut(query, ":"); ok {
+		if name, _, found := strings.Cut(tail, ":"); found && name != "" {
+			query = name
+		}
+	}
+	// Both modules and members can contain dots. Prefer the longest
+	// registered prefix, including the exact module name.
+	for query != "" {
+		if i, ok := slices.BinarySearchFunc(visible, query, func(info modules.ModuleInfo, name string) int {
+			return strings.Compare(info.Name, name)
+		}); ok {
+			return i
+		}
+		dot := strings.LastIndexByte(query, '.')
+		if dot < 0 {
+			break
+		}
+		query = query[:dot]
+	}
+	return 0
+}
+
+// Cursor positions refer to this stable permutation for the same query.
+// No need to copy, mutate or sort the entire public list on each page.
+func (c *catalogIndex) position(i int) int {
+	if i == 0 {
+		return c.preferred
+	}
+	if i <= c.preferred {
+		return i - 1
+	}
+	return i
 }
 
 // The sorted startup names remain valid until a new static native name
@@ -332,12 +373,13 @@ func (c *catalogIndex) collect(lookup func(string) (*modules.NativeModule, bool)
 		if c.stop(i, "module", 0) {
 			return
 		}
-		name := visible[i].Name
+		pos := c.position(i)
+		name := visible[pos].Name
 		if (c.bounded && len(name) > 384) || !utf8.ValidString(name) || strings.Contains(name, ":") || !modules.ValidCatalogName(name) {
 			c.partial = true
 			continue
 		}
-		info, mod := resolveCatalogCandidate(visible, i, lookup)
+		info, mod := resolveCatalogCandidate(visible, pos, lookup)
 		if info.Kind == "" {
 			continue
 		}
@@ -358,19 +400,26 @@ func (c *catalogIndex) collect(lookup func(string) (*modules.NativeModule, bool)
 			c.add(name, modules.Operation{Source: "module", Name: name, Summary: info.Description})
 		}
 		if start.phase != "op" && len(mod.Exports) > 0 {
+			if c.stop(i, "member", start.at) {
+				return
+			}
+			var members []string
 			if c.bounded && len(mod.Exports) > maxCatalogItems {
+				// Never enumerate an unbounded host map on the VM. Exact keys
+				// are still cheap and have the same validation as help(id).
 				c.partial = true
+				members = c.exactMembers(name)
 			} else {
-				if c.stop(i, "member", start.at) {
+				members = slices.Sorted(maps.Keys(mod.Exports))
+				// A full map may straddle a segment. Keep the same order
+				// when resuming even if the next segment has more room.
+				c.preferMember(name, members)
+			}
+			for j := start.at; j < len(members); j++ {
+				if c.stop(i, "member", j) {
 					return
 				}
-				members := slices.Sorted(maps.Keys(mod.Exports))
-				for j := start.at; j < len(members); j++ {
-					if c.stop(i, "member", j) {
-						return
-					}
-					c.addMember(name, members[j], mod.Exports[members[j]])
-				}
+				c.addMember(name, members[j], mod.Exports[members[j]])
 			}
 		}
 		if mod.Discover == nil {
@@ -399,6 +448,28 @@ func (c *catalogIndex) collect(lookup func(string) (*modules.NativeModule, bool)
 				continue // reserved for actual exports
 			}
 			c.addFiltered(name, ops[j], filter)
+		}
+	}
+}
+
+func (c *catalogIndex) exactMembers(module string) []string {
+	if c.query == "" {
+		return nil
+	}
+	for _, prefix := range []string{"function:" + module + ":", module + "."} {
+		if member, ok := strings.CutPrefix(c.query, prefix); ok {
+			// The full query may itself be a literal export name.
+			return []string{member, c.query}
+		}
+	}
+	return []string{c.query}
+}
+
+func (c *catalogIndex) preferMember(name string, members []string) {
+	for _, key := range c.exactMembers(name) {
+		if j, found := slices.BinarySearch(members, key); found {
+			members[0], members[j] = members[j], members[0]
+			return
 		}
 	}
 }

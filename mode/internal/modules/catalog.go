@@ -10,6 +10,8 @@ type Operation struct {
 	Keywords []string
 	Detail   string
 	Status   string
+	// Priority orders equally relevant search hits, highest first.
+	// A higher value does not grant permission or override an exact match.
 	Priority int
 }
 

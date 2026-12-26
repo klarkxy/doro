@@ -75,6 +75,13 @@ func (l *EventLoop) inForeignBatch() bool {
 	return n > 0 && l.asyncStack[n-1].prevExec.id != l.execScope.id
 }
 
+// An explicit await must resume normally even on rejection. Otherwise goja
+// jumps straight to user catch/finally before we can check cancellation.
+type awaitCompletion struct {
+	value    goja.Value
+	rejected bool
+}
+
 // makeAwaitGuard supplies the operations used by guardAwait and for-await
 // iterators. A saved async function can run in later turns, so look up its
 // scope at each await instead of capturing the turn that defined it.
@@ -87,6 +94,13 @@ func (r *Runtime) makeAwaitGuard(vm *goja.Runtime) goja.Value {
 			return goja.Undefined()
 		}
 		value := c.Argument(0)
+		if value.ExportType() == reflect.TypeFor[*awaitCompletion]() {
+			out := value.Export().(*awaitCompletion)
+			if out.rejected {
+				panic(out.value)
+			}
+			value = out.value
+		}
 		return vm.ToValue(func(goja.FunctionCall) goja.Value { return value })
 	})
 	iter := vm.ToValue(func(c goja.FunctionCall) goja.Value {
@@ -138,12 +152,24 @@ func (r *Runtime) gateAwait(vm *goja.Runtime, arg goja.Value, checksResume bool)
 		return src
 	}
 	gated, resolve, reject := vm.NewPromise()
-	onValue := func(settle func(any) error) goja.Value {
+	onValue := func(rejected bool) goja.Value {
 		return vm.ToValue(func(c goja.FunctionCall) goja.Value {
 			if r.loop.currentScopeCanceled() {
 				return goja.Undefined()
 			}
 			value := c.Argument(0)
+			settle := resolve
+			if checksResume {
+				// A null prototype also prevents a second thenable lookup on
+				// the result or a user-defined Object.prototype.then.
+				box := vm.ToValue(&awaitCompletion{value, rejected}).ToObject(vm)
+				if err := box.SetPrototype(nil); err != nil {
+					panic(err)
+				}
+				value = box
+			} else if rejected {
+				settle = reject
+			}
 			// Settling the gate runs the native async continuation. Let
 			// another turn finish draining its batch before this can interrupt.
 			if r.loop.inForeignBatch() {
@@ -158,7 +184,7 @@ func (r *Runtime) gateAwait(vm *goja.Runtime, arg goja.Value, checksResume bool)
 			return goja.Undefined()
 		})
 	}
-	if _, err := r.promiseThen(src, onValue(resolve), onValue(reject)); err != nil {
+	if _, err := r.promiseThen(src, onValue(false), onValue(true)); err != nil {
 		panic(err)
 	}
 	return vm.ToValue(gated)

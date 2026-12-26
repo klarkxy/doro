@@ -1591,6 +1591,22 @@ func (r *Runtime) exceptionToEvalError(defaultFile string, ex *goja.Exception) *
 	return ev
 }
 
+// Exporting an ordinary JS object enumerates its properties and can run
+// arbitrary getters before the original rejection reaches the awaiting code.
+func exportedError(v goja.Value) error {
+	obj, ok := v.(*goja.Object)
+	if !ok {
+		return nil
+	}
+	if typ := obj.ExportType(); typ != nil && typ.Implements(reflect.TypeFor[error]()) {
+		if value, ok := safeExport(obj); ok {
+			err, _ := value.(error)
+			return err
+		}
+	}
+	return nil
+}
+
 func (r *Runtime) mapRejectedReason(defaultFile string, reason goja.Value) *EvalError {
 	ev := &EvalError{
 		Kind:     ErrKindRuntime,
@@ -1599,22 +1615,15 @@ func (r *Runtime) mapRejectedReason(defaultFile string, reason goja.Value) *Eval
 	}
 
 	if obj, ok := reason.(*goja.Object); ok {
-		if exported, ok := safeExport(obj); ok {
-			if ex, ok := exported.(*goja.Exception); ok {
+		if cause := exportedError(obj); cause != nil {
+			if ex, ok := cause.(*goja.Exception); ok {
 				exEv := r.exceptionToEvalError(defaultFile, ex)
 				r.enrichRuntimeError(exEv)
 				return exEv
 			}
-			if goErr, ok := exported.(error); ok {
-				ev.Cause = goErr
-			}
-		}
-		if ev.Cause == nil {
-			if valProp, ok := safeGetProp(obj, "value"); ok && valProp != nil && !goja.IsUndefined(valProp) && !goja.IsNull(valProp) {
-				if goErr, ok := valProp.Export().(error); ok {
-					ev.Cause = goErr
-				}
-			}
+			ev.Cause = cause
+		} else if value, ok := safeGetProp(obj, "value"); ok {
+			ev.Cause = exportedError(value)
 		}
 		if stackVal, ok := safeGetProp(obj, "stack"); ok && stackVal != nil && !goja.IsUndefined(stackVal) && !goja.IsNull(stackVal) {
 			frames := r.parseJSStackString(safeValueString(stackVal))

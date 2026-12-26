@@ -126,8 +126,18 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 		if js, ok := v.(goja.String); ok {
 			return r.textPreview(js, maxBytes)
 		}
+		if sample, ok := r.structuredPreview(vm, v, maxBytes); ok {
+			return sample
+		}
 	}
 	preview, trunc := r.formatPreview(vm, v, maxBytes)
+	if r.samplePreviews && trunc && !st.oversized {
+		// A non-JSON member may have stopped preflight before the
+		// formatter encountered a size or depth limit.
+		if sample, ok := r.structuredPreview(vm, v, maxBytes); ok {
+			return sample
+		}
+	}
 	if st.oversized && !trunc {
 		if !r.samplePreviews {
 			preview = forceTruncateUTF8(preview, maxBytes)
@@ -359,6 +369,7 @@ type previewFormatter struct {
 	vm        *goja.Runtime
 	maxBytes  int
 	truncated bool
+	omitted   bool
 	buf       strings.Builder
 	visiting  map[*goja.Object]struct{}
 }
@@ -385,7 +396,7 @@ func (r *Runtime) formatPreview(vm *goja.Runtime, v goja.Value, maxBytes int) (s
 		s += truncatedResultSuffix
 	}
 	s, clipped := fitPreview(s, maxBytes)
-	return s, f.truncated || clipped
+	return s, f.truncated || f.omitted || clipped
 }
 
 // redactValue owns the detached tree produced by convert. Reuse its slices
@@ -623,6 +634,7 @@ func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
 		return
 	}
 	if depth >= maxPreviewDepth {
+		f.omitted = true
 		f.writeStr("[" + describeJSObject(obj) + "]")
 		return
 	}
@@ -686,6 +698,7 @@ func (f *previewFormatter) writeArray(obj *goja.Object, depth int) {
 		return
 	}
 	if depth >= maxPreviewDepth {
+		f.omitted = true
 		f.writeStr("[Array]")
 		return
 	}
@@ -737,6 +750,7 @@ func (f *previewFormatter) writeMap(obj *goja.Object, depth int) {
 		size = szVal.ToInteger()
 	}
 	if depth >= maxPreviewDepth {
+		f.omitted = true
 		f.writeStr(fmt.Sprintf("Map(%d)", size))
 		return
 	}
@@ -782,6 +796,7 @@ func (f *previewFormatter) writeSet(obj *goja.Object, depth int) {
 		size = szVal.ToInteger()
 	}
 	if depth >= maxPreviewDepth {
+		f.omitted = true
 		f.writeStr(fmt.Sprintf("Set(%d)", size))
 		return
 	}

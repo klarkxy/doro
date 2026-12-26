@@ -46,7 +46,12 @@ func resultHint(sub host.SubmitResult) string {
 	res := sub.Result
 	prefix := "Result preview truncated. "
 	c := res.Coverage
-	if c.Kind == "string" {
+	switch c.Kind {
+	case "array":
+		prefix += fmt.Sprintf("JS array: %d items. Samples [0,%d) and [%d,%d), %d whole items omitted. Entries may be shortened. ", c.Total, c.Head, c.Total-c.Tail, c.Total, c.Total-c.Head-c.Tail)
+	case "object":
+		prefix += fmt.Sprintf("JS object: %d enumerable keys, %d sampled, %d omitted. Values may be shortened. ", c.Total, c.Head, c.Total-c.Head)
+	case "string":
 		prefix += fmt.Sprintf("JS string: %d UTF-16 code units. ", c.Total)
 		if c.Redacted {
 			prefix += "Redacted sample, offsets unavailable. "
@@ -67,8 +72,13 @@ func resultHint(sub host.SubmitResult) string {
 		return prefix + "No automatic history binding could be saved. Use a named variable or rerun with an explicit binding if safe."
 	}
 	hint := fmt.Sprintf("The JS value is available in %s in this VM.", res.ResultRef)
-	if c.Kind == "string" {
+	switch c.Kind {
+	case "string":
 		hint += fmt.Sprintf(" Use %s.slice(start, end) at character boundaries.", res.ResultRef)
+	case "array":
+		hint += fmt.Sprintf(" Use Array.prototype.slice.call(%s, start, end).", res.ResultRef)
+	case "object":
+		hint += fmt.Sprintf(" Inspect Object.keys(%s).slice(start, end), then select fields.", res.ResultRef)
 	}
 	if res.ResultRef == "_" {
 		hint += " The numbered binding was unavailable. Save _ to a variable before returning another value."

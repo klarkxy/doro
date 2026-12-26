@@ -129,16 +129,25 @@ func (r *redactionStream) writeWindow(dst redactionWriter, raw []byte, s *Secret
 	return 0
 }
 
-// finish locates the partial suffix on the original bytes, before a
-// shorter complete match can erase the evidence. Carry that boundary
-// through each pass, including complete matches that straddle it.
 func (r *redactionStream) finish(text string, s *SecretScrubber, preserveLines, truncated bool) string {
+	text, _ = r.finishWithTail(text, s, preserveLines, truncated)
+	return text
+}
+
+// finishWithTail also reports the number of trailing output bytes masked
+// only as a precaution at a hard cutoff. Locate the partial suffix before
+// a shorter match can erase it, then carry its boundary through each pass.
+func (r *redactionStream) finishWithTail(text string, s *SecretScrubber, preserveLines, truncated bool) (string, int) {
 	vals, _ := s.snapshot()
 	if r.suppress {
 		if text == "" {
-			return ""
+			return "", 0
 		}
-		return replacement(text, preserveLines)
+		mask := replacement(text, preserveLines)
+		if truncated {
+			return mask, len(mask)
+		}
+		return mask, 0
 	}
 	cut := -1
 	if truncated {
@@ -172,7 +181,8 @@ func (r *redactionStream) finish(text string, s *SecretScrubber, preserveLines, 
 	}
 	*r = redactionStream{}
 	if cut >= 0 {
-		return text[:cut] + replacement(text[cut:], preserveLines)
+		tail := replacement(text[cut:], preserveLines)
+		return text[:cut] + tail, len(tail)
 	}
-	return text
+	return text, 0
 }

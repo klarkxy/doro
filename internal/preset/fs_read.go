@@ -235,8 +235,10 @@ func readRangeCoverage(ctx context.Context, r io.Reader, startLine, endLine, max
 	var input io.Reader = &lineScanReader{io.LimitedReader{R: r, N: maxLineScanFileBytes + 1}}
 	// Detect registrations after each read and always mask before
 	// splitting. A newly registered value may span physical lines.
+	var masked *multilineReader
 	if secrets != nil {
-		input = &multilineReader{ctx: ctx, src: input, secrets: secrets}
+		masked = &multilineReader{ctx: ctx, src: input, secrets: secrets}
+		input = masked
 	}
 	br := bufio.NewReaderSize(input, int(min(64*1024, max(4096, sizeHint))))
 	var out strings.Builder
@@ -249,6 +251,9 @@ func readRangeCoverage(ctx context.Context, r io.Reader, startLine, endLine, max
 			return "", readComplete, err
 		}
 		_, err := br.ReadSlice('\n')
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", readComplete, ctxErr
+		}
 		switch err {
 		case nil:
 			lineNum++
@@ -272,6 +277,9 @@ func readRangeCoverage(ctx context.Context, r io.Reader, startLine, endLine, max
 			return "", readComplete, err
 		}
 		fragment, err := br.ReadSlice('\n')
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", readComplete, ctxErr
+		}
 		if err != nil && err != bufio.ErrBufferFull && err != errLineScanLimit && !errors.Is(err, io.EOF) {
 			return "", readComplete, err
 		}
@@ -286,9 +294,18 @@ func readRangeCoverage(ctx context.Context, r io.Reader, startLine, endLine, max
 		continuing = err == bufio.ErrBufferFull
 		// Keep one extra byte to distinguish an exact fit. Truncate the
 		// entire output so a UTF-8 rune may straddle the fragment boundary.
-		out.Write(fragment[:min(len(fragment), max(0, maxBytes+1-out.Len()))])
+		take := min(len(fragment), max(0, maxBytes+1-out.Len()))
+		out.Write(fragment[:take])
 		if out.Len() > maxBytes {
-			return truncateUTF8Bytes(out.String(), maxBytes), readClipped, nil
+			// Check the first byte over budget. When only the first
+			// line number overflowed, any mask consumed so far belongs
+			// to a skipped line and cannot affect this result.
+			coverage := readClipped
+			hasContent := take > 0 || lineNum > startLine
+			if hasContent && masked.inProvisionalTail(br.Buffered()+len(fragment)-take) {
+				coverage = scanUnverified
+			}
+			return truncateUTF8Bytes(out.String(), maxBytes), coverage, nil
 		}
 		if err == errLineScanLimit {
 			if atLineStart && len(fragment) == 0 {
@@ -300,11 +317,17 @@ func readRangeCoverage(ctx context.Context, r io.Reader, startLine, endLine, max
 			continue
 		}
 		if err != nil || lineNum == endLine {
+			if masked.inProvisionalTail(br.Buffered()) {
+				return out.String(), scanUnverified, nil
+			}
 			return out.String(), readComplete, nil
 		}
 		if out.Len() == maxBytes {
 			// Probe only the next byte after an exactly fitting line.
 			_, err = br.Peek(1)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return "", readComplete, ctxErr
+			}
 			if err == errLineScanLimit {
 				return out.String(), scanClipped, nil
 			}
@@ -312,6 +335,9 @@ func readRangeCoverage(ctx context.Context, r io.Reader, startLine, endLine, max
 				return "", readComplete, err
 			}
 			if err == nil {
+				if masked.inProvisionalTail(br.Buffered() - 1) {
+					return out.String(), scanUnverified, nil
+				}
 				return out.String(), readClipped, nil
 			}
 			return out.String(), readComplete, nil

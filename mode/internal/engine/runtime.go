@@ -778,6 +778,13 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 				r.wrapAsyncIterFn = wFn
 			}
 		}
+		// One immutable, non-enumerable VM property for sloppy with blocks.
+		// The guard selects its scope on use and captures no turn inputs.
+		if err := vm.GlobalObject().DefineDataProperty(awaitGuardName, r.makeAwaitGuard(vm),
+			goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE); err != nil {
+			initErr <- err
+			return
+		}
 		if fnVal := obj.Get("listSlots"); fnVal != nil {
 			if fn, ok := goja.AssertFunction(fnVal); ok {
 				r.listSlotsFn = fn

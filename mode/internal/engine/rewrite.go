@@ -285,13 +285,7 @@ func rewriteTopLevel(fnLit *ast.FunctionLiteral) {
 	anchor := fnLit.Body.LeftBrace
 	// Sloppy-mode arguments[4] aliases the wrapper parameter. Capture it
 	// after directives and before any user code can replace that argument.
-	finalList = append(finalList, &ast.LexicalDeclaration{
-		Idx: anchor, Token: token.CONST,
-		List: []*ast.Binding{{
-			Target:      &ast.Identifier{Name: awaitGuardName, Idx: anchor},
-			Initializer: &ast.Identifier{Name: guardParam, Idx: anchor},
-		}},
-	})
+	finalList = append(finalList, guardDeclaration(anchor, &ast.Identifier{Name: guardParam, Idx: anchor}))
 	for _, name := range varNames {
 		finalList = append(finalList, makeVarCallStmt(anchor, name))
 	}
@@ -603,6 +597,7 @@ func rewriteStmtAwaits(stmt ast.Statement) {
 	case *ast.WithStatement:
 		s.Object = rewriteExprAwaits(s.Object)
 		rewriteStmtAwaits(s.Body)
+		bindWithAwaitGuard(s)
 	case *ast.LabelledStatement:
 		rewriteStmtAwaits(s.Statement)
 	}

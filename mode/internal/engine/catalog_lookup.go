@@ -39,8 +39,7 @@ func (m *moduleLoader) catalogModule(name string) (modules.ModuleInfo, *modules.
 	if static {
 		return infos[i], nil, true
 	}
-	info, mod := resolveCatalogCandidate(infos, i, m.catalogNative)
-	ok := info.Kind != ""
+	info, mod, ok := resolveCatalogCandidate(infos, i, m.catalogNative)
 	if ok && mod != nil && useNativeDescription(m.reg) {
 		info.Description = mod.Description
 	}

@@ -171,8 +171,8 @@ func (s *evalScope) catalogCanceled() bool {
 	return s != nil && s.aborted.Load()
 }
 
-// Keep the lexically first public description per (name, kind). A listed
-// native may disappear while a package of the same name is still available.
+// Keep one public description per (name, kind). A native candidate may
+// disappear after startup, leaving a published package as the only choice.
 func sortedModuleInfos(infos []modules.ModuleInfo) []modules.ModuleInfo {
 	return sortedRegistryInfos(nil, infos)
 }
@@ -237,26 +237,17 @@ func sortedRegistryInfos(reg modules.Registry, infos []modules.ModuleInfo) []mod
 	return infos[:n]
 }
 
-// Resolve each sorted name once. A private native shadows a public package
-// without becoming visible itself. The native candidate sorts first.
-func resolveCatalogCandidate(infos []modules.ModuleInfo, i int, lookup func(string) (*modules.NativeModule, bool)) (modules.ModuleInfo, *modules.NativeModule) {
+// i is the first entry for a name. Resolve both public candidates with one
+// native lookup. A private native shadows the package but stays unlisted.
+func resolveCatalogCandidate(infos []modules.ModuleInfo, i int, lookup func(string) (*modules.NativeModule, bool)) (modules.ModuleInfo, *modules.NativeModule, bool) {
 	info := infos[i]
-	if i > 0 && infos[i-1].Name == info.Name {
-		return modules.ModuleInfo{}, nil
-	}
 	if mod, ok := lookup(info.Name); ok && mod != nil {
-		if info.Kind == "native" {
-			return info, mod
-		}
-	} else {
-		if i+1 < len(infos) && infos[i+1].Name == info.Name {
-			info = infos[i+1]
-		}
-		if info.Kind == "package" {
-			return info, nil
-		}
+		return info, mod, info.Kind == "native"
 	}
-	return modules.ModuleInfo{}, nil
+	if info.Kind == "native" && i+1 < len(infos) && infos[i+1].Name == info.Name {
+		info = infos[i+1]
+	}
+	return info, nil, info.Kind == "package"
 }
 
 // A top-level require(name) may already resolve to a package even after a
@@ -370,17 +361,20 @@ func (c *catalogIndex) collect(lookup func(string) (*modules.NativeModule, bool)
 		c.partial = true // earlier segments are not part of this total
 	}
 	for i := c.start.module; i < len(visible); i++ {
+		pos := c.position(i)
+		name := visible[pos].Name
+		if pos > 0 && visible[pos-1].Name == name {
+			continue
+		}
 		if c.stop(i, "module", 0) {
 			return
 		}
-		pos := c.position(i)
-		name := visible[pos].Name
 		if (c.bounded && len(name) > 384) || !utf8.ValidString(name) || strings.Contains(name, ":") || !modules.ValidCatalogName(name) {
 			c.partial = true
 			continue
 		}
-		info, mod := resolveCatalogCandidate(visible, pos, lookup)
-		if info.Kind == "" {
+		info, mod, ok := resolveCatalogCandidate(visible, pos, lookup)
+		if !ok {
 			continue
 		}
 		if mod == nil {

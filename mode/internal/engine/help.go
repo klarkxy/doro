@@ -145,7 +145,7 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 				case exp.readErr != nil || !exp.exists:
 					return fmt.Sprintf("module %q (package, loaded): [Unreadable]", name)
 				case exp.isAccessor:
-					return fmt.Sprintf("module %q (package, loaded): %s", name, exp.accessorLabel)
+					return fmt.Sprintf("module %q (package, loaded): exports not inspected %s", name, exp.accessorLabel)
 				}
 				if obj, ok := exp.value.(*goja.Object); ok && !isJSProxy(obj) {
 					info.Kind = "package, loaded"

@@ -28,7 +28,8 @@ func (r *Runtime) installSearch(vm *goja.Runtime, help *goja.Object) {
 		}
 		return e
 	}
-	badQuery := validationError("help.search(query, offset?) expects a string; use an empty string to browse")
+	badCursor := validationError("help.search cursor must be a nextCursor string")
+	badQuery := validationError("help.search(query, offset?, cursor?) expects a string; use an empty string to browse")
 	longQuery := validationError(fmt.Sprintf("help.search query exceeds %d UTF-8 bytes", maxQueryBytes))
 	badOffset := validationError("help.search offset must be a number")
 	invalidOffset := validationError("help.search offset must be a nonnegative integer up to 2147483647")
@@ -52,10 +53,25 @@ func (r *Runtime) installSearch(vm *goja.Runtime, help *goja.Object) {
 			}
 			offset = int(n)
 		}
-		return searchPage(vm, r.modLoader.capabilities(), query, offset)
+		var start catalogCursor
+		if arg := call.Argument(2); !goja.IsUndefined(arg) {
+			cursor, ok := arg.(goja.String)
+			if !ok {
+				panic(badCursor)
+			}
+			raw, ok := fitJSString(cursor, r.importedStringType(vm), 64)
+			if !ok {
+				panic(badCursor)
+			}
+			start, ok = parseCatalogCursor(raw)
+			if !ok {
+				panic(badCursor)
+			}
+		}
+		return searchPage(vm, r.modLoader.capabilities(query, start), query, offset)
 	})
 	_ = fn.ToObject(vm).DefineDataProperty("name", vm.ToValue("search"), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
-	r.recordHostDoc(fn.ToObject(vm), hostDoc{Name: "help.search(query, offset?)", Description: "Find visible operations by task, alias or name. Inspect help(match.id); continue with nextOffset.", Sync: true, Builtin: true})
+	r.recordHostDoc(fn.ToObject(vm), hostDoc{Name: "help.search(query, offset?, cursor?)", Description: "Find visible operations. Inspect help(match.id). Use nextOffset within a segment and nextCursor to continue.", Sync: true, Builtin: true})
 	_ = help.DefineDataProperty("search", fn, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
 }
 
@@ -160,7 +176,16 @@ func searchPage(vm *goja.Runtime, index catalogIndex, query string, offset int) 
 	if stop < len(matches) {
 		put(out, "nextOffset", stop)
 	}
-	put(out, "hint", "Use help(match.id) for details. Repeat help.search(query, nextOffset) for more.")
+	hint := "Use help(match.id) for details. Page with help.search(query, nextOffset)."
+	if index.start.phase != "" {
+		put(out, "cursor", index.start.String())
+		hint = "Use help(match.id) for details. Page within this segment with help.search(query, nextOffset, cursor)."
+	}
+	if index.next != "" {
+		put(out, "nextCursor", index.next)
+		hint += " Continue with help.search(query, 0, nextCursor). Restart after catalog changes."
+	}
+	put(out, "hint", hint)
 	return out
 }
 

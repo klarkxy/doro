@@ -17,6 +17,25 @@ const (
 	maxCatalogScan = 4 * maxCatalogItems
 )
 
+// A cursor resumes within the sorted public list, never by a caller-supplied
+// registry key. As with offsets, restart if the provider snapshot changes.
+type catalogCursor struct {
+	module int
+	phase  string
+	at     int
+}
+
+func (p catalogCursor) String() string {
+	return fmt.Sprintf("%d %s %d", p.module, p.phase, p.at)
+}
+
+func parseCatalogCursor(raw string) (catalogCursor, bool) {
+	var p catalogCursor
+	_, err := fmt.Sscanf(raw, "%d %s %d", &p.module, &p.phase, &p.at)
+	valid := (p.phase == "module" && p.at == 0) || p.phase == "member" || p.phase == "op"
+	return p, err == nil && valid && p.module >= 0 && p.at >= 0 && p.String() == raw
+}
+
 // A zero-value catalog is the complete off-loop host view. A VM may have
 // no foreground scope (e.g. a timer), but must still enforce its budget.
 type catalogIndex struct {
@@ -24,6 +43,9 @@ type catalogIndex struct {
 	items   []modules.Capability
 	seen    map[string]struct{}
 	scope   *evalScope
+	start   catalogCursor
+	next    string
+	filter  func(modules.Capability) bool
 	scanned int
 	bounded bool
 	partial bool
@@ -41,10 +63,21 @@ func Capabilities(reg modules.Registry) []modules.Capability {
 	return c.items
 }
 
-func (m *moduleLoader) capabilities() catalogIndex {
+func (m *moduleLoader) capabilities(query string, start catalogCursor) catalogIndex {
 	scope := m.rt.getScope(m.rt.loop.CurrentExecScope())
-	c := catalogIndex{reg: m.reg, bounded: true, scope: scope}
-	c.collect(m.catalogNative, m.availableInfos(scope))
+	c := catalogIndex{reg: m.reg, bounded: true, scope: scope, start: start}
+	if query != "" {
+		q := strings.ToLower(strings.TrimSpace(query))
+		terms := strings.Fields(q)
+		c.filter = func(item modules.Capability) bool { return matchRank(item, query, q, terms) > 0 }
+	}
+	visible := m.availableInfos(scope)
+	// Only one provider can resume beyond the first raw scan in a segment.
+	// Remember its range, never its metadata, for subsequent help(match.id).
+	if start.phase == "op" && start.module < len(visible) {
+		m.discoveryHint = discoveryRange{module: visible[start.module].Name, first: start.at}
+	}
+	c.collect(m.catalogNative, visible)
 	return c
 }
 
@@ -170,12 +203,13 @@ func jsStringLiteral(s string) string {
 
 // Call only when there is more work. Cancellation ends the request, while
 // running out of room produces a usable page with explicit partial coverage.
-func (c *catalogIndex) stop() bool {
+func (c *catalogIndex) stop(module int, phase string, at int) bool {
 	if c.scope.catalogCanceled() {
 		return true
 	}
 	if c.bounded && (len(c.items) >= maxCatalogItems || c.scanned >= maxCatalogScan) {
 		c.partial = true
+		c.next = catalogCursor{module, phase, at}.String()
 		return true
 	}
 	c.scanned++
@@ -183,6 +217,10 @@ func (c *catalogIndex) stop() bool {
 }
 
 func (c *catalogIndex) add(module string, op modules.Operation) {
+	c.addFiltered(module, op, nil)
+}
+
+func (c *catalogIndex) addFiltered(module string, op modules.Operation, filter func(modules.Capability) bool) {
 	if c.bounded && (len(op.Name)+len(module)+len(op.Source) > 384 || len(op.Status) > 64) {
 		c.partial = true
 		return
@@ -220,7 +258,14 @@ func (c *catalogIndex) add(module string, op modules.Operation) {
 	if op.Status == "" {
 		op.Status = "registered"
 	}
-	c.items = append(c.items, modules.Capability{ID: id, Module: module, Operation: op})
+	item := modules.Capability{ID: id, Module: module, Operation: op}
+	if filter != nil && !filter(item) {
+		if op.Status == "offline" || op.Status == "incomplete" {
+			c.partial = true
+		}
+		return
+	}
+	c.items = append(c.items, item)
 }
 
 func (c *catalogIndex) collect(lookup func(string) (*modules.NativeModule, bool), visible []modules.ModuleInfo) {
@@ -228,14 +273,18 @@ func (c *catalogIndex) collect(lookup func(string) (*modules.NativeModule, bool)
 		return
 	}
 	c.seen = make(map[string]struct{})
-	for _, name := range defaultWindowBuiltins {
-		c.add("", modules.Operation{Source: "builtin", Name: name, Status: "available"})
+	if c.start.phase == "" {
+		for _, name := range defaultWindowBuiltins {
+			c.add("", modules.Operation{Source: "builtin", Name: name, Status: "available"})
+		}
+	} else {
+		c.partial = true // earlier segments are not part of this total
 	}
-	for i, candidate := range visible {
-		if c.stop() {
+	for i := c.start.module; i < len(visible); i++ {
+		if c.stop(i, "module", 0) {
 			return
 		}
-		name := candidate.Name
+		name := visible[i].Name
 		if (c.bounded && len(name) > 384) || !utf8.ValidString(name) || strings.Contains(name, ":") || !modules.ValidCatalogName(name) {
 			c.partial = true
 			continue
@@ -249,34 +298,56 @@ func (c *catalogIndex) collect(lookup func(string) (*modules.NativeModule, bool)
 			c.add(name, modules.Operation{Source: "package", Name: name, Summary: info.Description, Status: "snapshot"})
 			continue
 		}
-		c.add(name, modules.Operation{Source: "module", Name: name, Summary: info.Description})
-		if c.bounded && len(mod.Exports) > maxCatalogItems {
-			c.partial = true
-		} else if len(mod.Exports) > 0 {
-			if c.stop() {
-				return
-			}
-			for _, member := range slices.Sorted(maps.Keys(mod.Exports)) {
-				if c.stop() {
+
+		var start catalogCursor
+		if i == c.start.module {
+			start = c.start
+		}
+		if start.phase == "" || start.phase == "module" {
+			c.add(name, modules.Operation{Source: "module", Name: name, Summary: info.Description})
+		}
+		if start.phase != "op" && len(mod.Exports) > 0 {
+			if c.bounded && len(mod.Exports) > maxCatalogItems {
+				c.partial = true
+			} else {
+				if c.stop(i, "member", start.at) {
 					return
 				}
-				c.addMember(name, member, mod.Exports[member])
+				members := slices.Sorted(maps.Keys(mod.Exports))
+				for j := start.at; j < len(members); j++ {
+					if c.stop(i, "member", j) {
+						return
+					}
+					c.addMember(name, members[j], mod.Exports[members[j]])
+				}
 			}
 		}
-		if mod.Discover != nil {
-			if c.stop() {
+		if mod.Discover == nil {
+			continue
+		}
+		first := 0
+		if start.phase == "op" {
+			first = start.at
+		}
+		if c.stop(i, "op", first) {
+			return
+		}
+		ops := mod.Discover()
+		// Narrow oversized snapshots before spending the item budget. Raw
+		// work is capped separately even if every candidate is filtered out.
+		var filter func(modules.Capability) bool
+		if len(ops)-first > maxCatalogItems-len(c.items) {
+			filter = c.filter
+		}
+		for j := first; j < len(ops); j++ {
+			if c.stop(i, "op", j) {
 				return
 			}
-			for _, op := range mod.Discover() {
-				if c.stop() {
-					return
-				}
-				switch op.Source {
-				case "builtin", "function", "module", "package":
-					continue // reserved for actual exports
-				}
-				c.add(name, op)
+			switch ops[j].Source {
+			case "builtin", "function", "module", "package":
+				continue // reserved for actual exports
 			}
+			c.addFiltered(name, ops[j], filter)
 		}
 	}
 }

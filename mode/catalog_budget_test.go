@@ -100,6 +100,9 @@ func TestCatalogFullAtLastFunctionReportsSkippedDiscovery(t *testing.T) {
 	if got := catalogEval(t, s, `const p=help.search("skipped"); p.partial && p.total===0 && !p.truncated`); got != true || calls != 0 {
 		t.Fatalf("expected explicit partial page without calling Discover: %v calls=%d", got, calls)
 	}
+	if got := catalogEval(t, s, `help.search("skipped",0,p.nextCursor).matches[0]?.id`); got != "host:full:skipped" || calls != 1 {
+		t.Fatalf("missing provider after exact boundary: %v calls=%d", got, calls)
+	}
 }
 
 func TestCatalogBudgetsOnlyDistinctPublicOperations(t *testing.T) {

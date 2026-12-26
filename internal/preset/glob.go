@@ -603,14 +603,17 @@ func compileGrepGlob(raw string) (*grepGlobMatcher, error) {
 	}, nil
 }
 
+func grepPathSegments(relSlash string) []string {
+	return splitSlashSegments(strings.TrimPrefix(strings.ReplaceAll(relSlash, `\`, "/"), "./"))
+}
+
 // Match reports whether relSlash (forward-slash relative path from grep root)
 // matches any compiled pattern.
 func (m *grepGlobMatcher) Match(relSlash string) bool {
 	if m == nil {
 		return true
 	}
-	relSlash = strings.TrimPrefix(strings.ReplaceAll(relSlash, `\`, `/`), "./")
-	relSegs := splitSlashSegments(relSlash)
+	relSegs := grepPathSegments(relSlash)
 	if len(relSegs) == 0 {
 		return false
 	}

@@ -279,17 +279,8 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 
 			allowed, guardErr := w.guard.checkEntry(full, d)
 			if guardErr != nil {
-				// A readable link may point at a protected name below an
-				// inaccessible parent. Exclusion never grants access.
-				if target, e := readLinkClean(full); e == nil {
-					if !filepath.IsAbs(target) {
-						target = filepath.Join(dir, target)
-					}
-					if w.guard.IsSensitiveForTraversal(filepath.Clean(target)) {
-						continue
-					}
-				}
 				p.ioError = true
+				continue
 			}
 			if !allowed {
 				continue
@@ -340,7 +331,7 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 // Prune only anchored prefixes that cannot contain a matching file.
 // A recursive ** or an unanchored basename still warrants a visit.
 func (m *grepGlobMatcher) mayDescend(dir string) bool {
-	parts := splitSlashSegments(strings.TrimPrefix(strings.ReplaceAll(dir, `\`, "/"), "./"))
+	parts := grepPathSegments(dir)
 patterns:
 	for _, p := range m.patterns {
 		if !p.anchored {
@@ -357,7 +348,10 @@ patterns:
 				continue patterns
 			}
 		}
-		if len(parts) < len(p.segs) {
+		// A Unix filename made entirely of backslashes adds no segments
+		// after Match normalizes it. A fully matched directory can still
+		// contain a matching file on those platforms.
+		if len(parts) < len(p.segs) || !os.IsPathSeparator('\\') {
 			return true
 		}
 	}
@@ -585,6 +579,9 @@ func (p *grepPage) scanReader(ctx context.Context, buffers *grepBuffers, r io.Re
 	if p.grepMode == "files" && p.seenItems != before.seenItems && readErr == nil && !oversized {
 		if f, ok := r.(interface{ Stat() (fs.FileInfo, error) }); ok {
 			fi, statErr := f.Stat()
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			if statErr != nil {
 				readErr = statErr
 			} else {

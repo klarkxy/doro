@@ -624,9 +624,16 @@ func (g *PathGuard) checkEntry(fullPath string, d fs.DirEntry) (bool, error) {
 		return false, nil
 	}
 	if d.IsDir() || d.Type()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
-		if _, err := g.resolveLinksWithinRoots(fullPath, d.Name()); err != nil {
+		if _, hops, err := g.resolveLinksWithinRootsWithHops(fullPath, d.Name()); err != nil {
 			if errors.Is(err, ErrPathGuardDenied) {
 				return false, nil
+			}
+			// Failed inspection never grants access. A known protected hop
+			// already rules this entry out, even if a later lookup failed.
+			for _, hop := range hops {
+				if g.IsSensitiveForTraversal(hop) {
+					return false, nil
+				}
 			}
 			return false, err
 		}
@@ -782,7 +789,7 @@ func (g *PathGuard) walkConfinedLinks(candidate, rawPath string, unlinkOnly bool
 		}
 		if err != nil {
 			if errors.Is(err, syscall.ENOTDIR) {
-				return "", nil, fmt.Errorf("access path %q: %w", rawPath, syscall.ENOTDIR)
+				return "", hopPaths, fmt.Errorf("access path %q: %w", rawPath, syscall.ENOTDIR)
 			}
 			if os.IsNotExist(err) {
 				if slices.Contains(remaining, "..") {
@@ -797,7 +804,7 @@ func (g *PathGuard) walkConfinedLinks(candidate, rawPath string, unlinkOnly bool
 				}
 				return finalPath, hopPaths, nil
 			}
-			return "", nil, fmt.Errorf("access path %q: %w", rawPath, errPathInspection)
+			return "", hopPaths, fmt.Errorf("access path %q: %w", rawPath, errPathInspection)
 		}
 
 		if linfo.Mode()&(os.ModeSymlink|fs.ModeIrregular) != 0 {

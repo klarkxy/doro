@@ -71,8 +71,8 @@ func (l *EventLoop) consumeReactionInterrupt() bool {
 // goja exposes registrations, not its job queue. A turn may just have
 // resolved another turn's Promise, even before the first reaction starts.
 // Only use the fast path when all outstanding subscriptions are ours.
-// A pending Promise or a reaction with no handler can conservatively keep
-// another turn on the isolated path. No Promise or callback is retained.
+// A pending subscription can conservatively keep another turn on the
+// isolated path. No Promise or callback is retained by the counter.
 func (l *EventLoop) mayShareBatch() bool {
 	for _, frame := range l.asyncStack {
 		if frame.prevExec.id != l.execScope.id {

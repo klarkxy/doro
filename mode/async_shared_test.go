@@ -10,6 +10,35 @@ import (
 	"github.com/klarkxy/doro/mode"
 )
 
+func TestCompletedPassthroughDoesNotDelayLaterAwaits(t *testing.T) {
+	s, err := mode.New(mode.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	got, err := s.Submit(t.Context(), mode.Request{
+		Code: `class Derived extends Promise {}
+			const reason = {}, value = {};
+			const chain = Derived.resolve(value).then().catch(() => false);
+			const rejected = Promise.reject(reason).then(null, 1).catch(e => e === reason);
+			[chain instanceof Derived, (await chain) === value, await rejected].join("|")`, Timeout: time.Second,
+	})
+	if err != nil || got.Value != "true|true|true" || len(got.BackgroundLogs) != 0 {
+		t.Fatalf("changed pass-through: %+v err=%v", got, err)
+	}
+	got, err = s.Submit(t.Context(), mode.Request{
+		Code: `const order = [];
+			Promise.resolve().then(() => order.push("first")).then(() => order.push("chain"));
+			await 0;
+			order.push("await");
+			await sleep(0);
+			order.join("|")`, Timeout: time.Second,
+	})
+	if err != nil || got.Value != "first|await|chain" {
+		t.Fatalf("stale subscription: %+v err=%v", got, err)
+	}
+}
+
 func TestIsolatedAwaitPrecedesTimers(t *testing.T) {
 	s, err := mode.New(mode.Options{})
 	if err != nil {

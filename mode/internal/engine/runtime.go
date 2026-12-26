@@ -295,7 +295,7 @@ func compiledSlotBootstrap() (*goja.Program, error) {
 	return slotBootstrapProg, slotBootstrapErr
 }
 
-const slotBootstrapJS = `(function(takePendingErr, protectReaction) {
+const slotBootstrapJS = `(function(takePendingErr, protectReaction, passValue, passError) {
   const slots = Object.create(null);
   const defineProp = Object.defineProperty;
   const getOwnDesc = Object.getOwnPropertyDescriptor;
@@ -309,13 +309,13 @@ const slotBootstrapJS = `(function(takePendingErr, protectReaction) {
   // to the Go boundary, including for callable proxies and native handlers.
   const PromiseCtor = Promise;
   const then = uncurryThis(PromiseCtor.prototype.then);
-  function guardReaction(handler) {
-    if (typeof handler !== "function") return handler;
+  function guardReaction(handler, fallback) {
+    if (typeof handler !== "function") return fallback;
     return protectReaction(value => handler(value));
   }
   PromiseCtor.prototype.then = {
     then(onFulfilled, onRejected) {
-      return then(this, guardReaction(onFulfilled), guardReaction(onRejected));
+      return then(this, guardReaction(onFulfilled, passValue), guardReaction(onRejected, passError));
     }
   }.then;
 
@@ -764,7 +764,12 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 			}
 			return vm.NewGoError(*ptr)
 		})
-		val, err := bootFactory(goja.Undefined(), takePendingErr, vm.ToValue(r.loop.guardReaction))
+		// goja calls Grab but skips Resumed for a missing then handler.
+		// Supply the standard identity/throw defaults so the tracker retires
+		// both paths. There is no user code to call or cancel in either one.
+		passValue := vm.ToValue(func(c goja.FunctionCall) goja.Value { return c.Argument(0) })
+		passError := vm.ToValue(func(c goja.FunctionCall) goja.Value { panic(c.Argument(0)) })
+		val, err := bootFactory(goja.Undefined(), takePendingErr, vm.ToValue(r.loop.guardReaction), passValue, passError)
 		if err != nil {
 			initErr <- err
 			return

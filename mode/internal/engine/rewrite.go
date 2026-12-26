@@ -542,19 +542,11 @@ func rewriteStmtAwaits(stmt ast.Statement) {
 		s.Update = rewriteExprAwaits(s.Update)
 		rewriteStmtAwaits(s.Body)
 	case *ast.ForInStatement:
-		if into, ok := s.Into.(*ast.ForIntoExpression); ok {
-			into.Expression = rewriteExprAwaits(into.Expression)
-		} else if into, ok := s.Into.(*ast.ForIntoVar); ok && into.Binding != nil {
-			rewriteBindingAwaits(into.Binding)
-		}
+		rewriteForIntoAwaits(s.Into)
 		s.Source = rewriteExprAwaits(s.Source)
 		rewriteStmtAwaits(s.Body)
 	case *ast.ForOfStatement:
-		if into, ok := s.Into.(*ast.ForIntoExpression); ok {
-			into.Expression = rewriteExprAwaits(into.Expression)
-		} else if into, ok := s.Into.(*ast.ForIntoVar); ok && into.Binding != nil {
-			rewriteBindingAwaits(into.Binding)
-		}
+		rewriteForIntoAwaits(s.Into)
 		s.Source = rewriteExprAwaits(s.Source)
 		if s.Await && s.Source != nil {
 			pos := s.Source.Idx0()
@@ -589,7 +581,7 @@ func rewriteStmtAwaits(stmt ast.Statement) {
 		}
 		if s.Catch != nil {
 			if s.Catch.Parameter != nil {
-				rewritePatternAwaits(s.Catch.Parameter)
+				rewriteExprAwaits(s.Catch.Parameter)
 			}
 			if s.Catch.Body != nil {
 				rewriteStmtAwaits(s.Catch.Body)
@@ -611,45 +603,33 @@ func rewriteBindingAwaits(b *ast.Binding) {
 		return
 	}
 	if b.Target != nil {
-		rewritePatternAwaits(b.Target)
+		rewriteExprAwaits(b.Target)
 	}
 	b.Initializer = rewriteExprAwaits(b.Initializer)
 }
 
-func rewritePatternAwaits(target ast.Expression) {
-	if target == nil {
-		return
+func rewriteForIntoAwaits(into ast.ForInto) {
+	switch v := into.(type) {
+	case *ast.ForIntoExpression:
+		v.Expression = rewriteExprAwaits(v.Expression)
+	case *ast.ForIntoVar:
+		rewriteBindingAwaits(v.Binding)
+	case *ast.ForDeclaration:
+		rewriteExprAwaits(v.Target)
 	}
-	switch t := target.(type) {
-	case *ast.Binding:
-		rewriteBindingAwaits(t)
-	case *ast.AssignExpression:
-		rewritePatternAwaits(t.Left)
-		t.Right = rewriteExprAwaits(t.Right)
-	case *ast.ArrayPattern:
-		for i, el := range t.Elements {
-			t.Elements[i] = rewriteExprAwaits(el)
+}
+
+func rewritePropertyAwaits(props []ast.Property) {
+	for _, prop := range props {
+		switch p := prop.(type) {
+		case *ast.PropertyKeyed:
+			p.Key = rewriteExprAwaits(p.Key)
+			p.Value = rewriteExprAwaits(p.Value)
+		case *ast.PropertyShort:
+			p.Initializer = rewriteExprAwaits(p.Initializer)
+		case *ast.SpreadElement:
+			p.Expression = rewriteExprAwaits(p.Expression)
 		}
-		if t.Rest != nil {
-			rewritePatternAwaits(t.Rest)
-		}
-	case *ast.ObjectPattern:
-		for _, prop := range t.Properties {
-			switch p := prop.(type) {
-			case *ast.PropertyKeyed:
-				p.Key = rewriteExprAwaits(p.Key)
-				p.Value = rewriteExprAwaits(p.Value)
-			case *ast.PropertyShort:
-				p.Initializer = rewriteExprAwaits(p.Initializer)
-			case *ast.SpreadElement:
-				p.Expression = rewriteExprAwaits(p.Expression)
-			}
-		}
-		if t.Rest != nil {
-			rewritePatternAwaits(t.Rest)
-		}
-	case *ast.SpreadElement:
-		t.Expression = rewriteExprAwaits(t.Expression)
 	}
 }
 
@@ -676,10 +656,15 @@ func rewriteClassAwaits(cls *ast.ClassLiteral) {
 	}
 }
 
-func rewriteFunctionAwaits(params *ast.ParameterList, body *ast.BlockStatement) {
+func rewriteParamAwaits(params *ast.ParameterList) {
 	for _, param := range params.List {
 		rewriteBindingAwaits(param)
 	}
+	params.Rest = rewriteExprAwaits(params.Rest)
+}
+
+func rewriteFunctionAwaits(params *ast.ParameterList, body *ast.BlockStatement) {
+	rewriteParamAwaits(params)
 	if body != nil {
 		rewriteStmtAwaits(body)
 	}
@@ -713,9 +698,7 @@ func rewriteExprAwaits(expr ast.Expression) ast.Expression {
 	case *ast.FunctionLiteral:
 		rewriteFunctionAwaits(e.ParameterList, e.Body)
 	case *ast.ArrowFunctionLiteral:
-		for _, param := range e.ParameterList.List {
-			rewriteBindingAwaits(param)
-		}
+		rewriteParamAwaits(e.ParameterList)
 		switch body := e.Body.(type) {
 		case *ast.BlockStatement:
 			rewriteStmtAwaits(body)
@@ -725,6 +708,8 @@ func rewriteExprAwaits(expr ast.Expression) ast.Expression {
 	case *ast.ClassLiteral:
 		rewriteClassAwaits(e)
 		return e
+	case *ast.YieldExpression:
+		e.Argument = rewriteExprAwaits(e.Argument)
 	case *ast.AwaitExpression:
 		e.Argument = rewriteExprAwaits(e.Argument)
 		return guardAwait(e)
@@ -759,22 +744,14 @@ func rewriteExprAwaits(expr ast.Expression) ast.Expression {
 			e.Value[i] = rewriteExprAwaits(item)
 		}
 	case *ast.ObjectLiteral:
-		for _, prop := range e.Value {
-			switch p := prop.(type) {
-			case *ast.PropertyKeyed:
-				p.Key = rewriteExprAwaits(p.Key)
-				p.Value = rewriteExprAwaits(p.Value)
-			case *ast.PropertyShort:
-				p.Initializer = rewriteExprAwaits(p.Initializer)
-			case *ast.SpreadElement:
-				p.Expression = rewriteExprAwaits(p.Expression)
-			}
-		}
+		rewritePropertyAwaits(e.Value)
 	case *ast.TemplateLiteral:
 		e.Tag = rewriteExprAwaits(e.Tag)
 		for i, item := range e.Expressions {
 			e.Expressions[i] = rewriteExprAwaits(item)
 		}
+	case *ast.PrivateDotExpression:
+		e.Left = rewriteExprAwaits(e.Left)
 	case *ast.DotExpression:
 		e.Left = rewriteExprAwaits(e.Left)
 	case *ast.BracketExpression:
@@ -790,11 +767,10 @@ func rewriteExprAwaits(expr ast.Expression) ast.Expression {
 		for i, el := range e.Elements {
 			e.Elements[i] = rewriteExprAwaits(el)
 		}
-		if e.Rest != nil {
-			rewritePatternAwaits(e.Rest)
-		}
+		e.Rest = rewriteExprAwaits(e.Rest)
 	case *ast.ObjectPattern:
-		rewritePatternAwaits(e)
+		rewritePropertyAwaits(e.Properties)
+		e.Rest = rewriteExprAwaits(e.Rest)
 	case *ast.Binding:
 		rewriteBindingAwaits(e)
 	}

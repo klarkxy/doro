@@ -835,6 +835,7 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 		}
 	}
 
+	out.ApplySourceWarnings(res)
 	return out, runErr
 }
 

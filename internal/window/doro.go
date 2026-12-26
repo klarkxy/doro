@@ -960,6 +960,8 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 			StatePartial:            res.StatePartial,
 			SessionClosed:           true,
 			Error:                   exitErr,
+			SourceTruncated:         len(res.SourceWarnings) > 0,
+			Notice:                  res.AppendSourceNotice(""),
 		}, mode.ErrClosed
 	}
 
@@ -1067,5 +1069,6 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		Notice:                  notice,
 		Error:                   toolErr,
 	}
+	out.ApplySourceWarnings(res)
 	return out, err
 }

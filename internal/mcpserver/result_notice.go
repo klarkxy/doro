@@ -15,6 +15,7 @@ var missingHistoryRef = regexp.MustCompile(`^ReferenceError: _[1-9][0-9]* is not
 // by the script, never the completeness of a file, search, or tool response.
 func appendTruncationHint(notice string, sub host.SubmitResult) string {
 	res := sub.Result
+	notice = res.AppendSourceNotice(notice)
 	var hints []string
 	if notice != "" {
 		hints = append(hints, notice)
@@ -60,6 +61,9 @@ func resultHint(sub host.SubmitResult) string {
 	hint := fmt.Sprintf("The JS value is available in %s in this VM.", res.ResultRef)
 	if res.ResultRef == "_" {
 		hint += " The numbered binding was unavailable. Save _ to a variable before returning another value."
+	}
+	if len(res.SourceWarnings) > 0 {
+		hint += " Slicing cannot recover omitted source data."
 	}
 	return prefix + hint
 }

@@ -82,6 +82,15 @@ type ExecResult struct {
 	CapabilityMissing       bool
 }
 
+// ApplySourceWarnings carries host evidence into model feedback. The
+// existing preview guard also treats uncertain coverage as incomplete.
+func (r *ExecResult) ApplySourceWarnings(res mode.Result) {
+	if len(res.SourceWarnings) != 0 {
+		r.SourceTruncated = true
+		r.Notice = res.AppendSourceNotice(r.Notice)
+	}
+}
+
 // Runner abstracts the single code-execution window so callers can plug in a
 // real *mode.Session (via SessionRunner) or a mock executor.
 type Runner interface {
@@ -242,5 +251,6 @@ func (r *SessionRunner) Execute(ctx context.Context, req ExecRequest) (ExecResul
 		}
 	}
 
+	out.ApplySourceWarnings(res)
 	return out, err
 }

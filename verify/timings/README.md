@@ -1,6 +1,6 @@
 # run_code 分段基准（#153）
 
-在仓库根目录构建并运行 `./verify/cmd/timings`。驱动启动本地 `doro mcp`，使用合成文件、隔离的 home 和归档，固定 `coding`、`--confine-workdir` 和 MCP `2025-11-25`。不连接模型、外部服务或已运行的窗口。常规报告只包含环境、计数、时长、字节数和合成调用标识。见[离线实测](RESULTS.md)。
+在仓库根目录构建并运行 `./verify/cmd/timings`。驱动启动本地 `doro mcp`，使用合成文件、隔离的 home 和归档，固定 `coding`、`--confine-workdir` 和 MCP `2025-11-25`。不连接模型、外部服务或已运行的窗口。常规报告只包含环境、计数、时长、字节数和合成调用标识。见[直连与宿主实测](RESULTS.md)。
 
 ## 复跑
 

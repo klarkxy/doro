@@ -48,7 +48,6 @@ type moduleLoader struct {
 	hasCachedAvailable bool
 	cache              map[string]*cjsModule
 	discoveryHints     map[string]int
-	loadedPackages     map[string]string
 	resolvedIDs        map[resolveKey]string
 	loading            []string
 	cycles             [][]string
@@ -72,7 +71,6 @@ func newModuleLoader(rt *Runtime, reg modules.Registry, limits modules.Limits, p
 		cachedPackages:     pkgs,
 		hasCachedAvailable: true,
 		cache:              make(map[string]*cjsModule),
-		loadedPackages:     make(map[string]string),
 		resolvedIDs:        make(map[resolveKey]string),
 	}
 }
@@ -180,24 +178,23 @@ func (m *moduleLoader) listLoaded() []string {
 }
 
 func (m *moduleLoader) lookupLoadedPackage(name string) (*cjsModule, bool) {
-	id, ok := m.loadedPackages[name]
-	if !ok {
-		return nil, false
-	}
-	entry, ok := m.cache[id]
-	if !ok || entry == nil || !entry.loaded {
-		return nil, false
-	}
-	return entry, true
+	// A subpath and a dependency inside another package can share this
+	// name. Only the exact top-level require identifies the public exports.
+	entry := m.cache[m.resolvedIDs[resolveKey{spec: name}]]
+	return entry, entry != nil && entry.loaded && entry.native == nil
 }
 
 func (m *moduleLoader) availableStatus(info modules.ModuleInfo) string {
-	id := info.Name
-	if info.Kind == "native" {
-		id = "native:" + info.Name
-	} else if info.Help != nil {
-		// A nested dependency or another file in this package may have
-		// populated loadedPackages first. Only trust the documented entry.
+	id := "native:" + info.Name
+	if info.Kind != "native" {
+		if info.Help == nil {
+			if m.resolvedPackage(info.Name) {
+				return "loaded"
+			}
+			return ""
+		}
+		// An alias may reach the verified entry before the top-level name.
+		// A different file or registration cannot inherit its documentation.
 		id = modules.HelpEntryID(info.Help)
 		actual := m.resolvedIDs[resolveKey{spec: info.Name}]
 		if id == "" || (actual != "" && actual != id) {
@@ -206,8 +203,6 @@ func (m *moduleLoader) availableStatus(info modules.ModuleInfo) string {
 		if entry := m.cache[id]; entry != nil && entry.loaded && !modules.SameHelpEntry(entry.packageHelp, info.Help) {
 			return "startup snapshot only"
 		}
-	} else if _, ok := m.lookupLoadedPackage(info.Name); ok {
-		return "loaded"
 	}
 	if entry := m.cache[id]; entry != nil && entry.loaded {
 		return "loaded"
@@ -269,64 +264,6 @@ func (m *moduleLoader) visibleFunction(module, member string) *HostFunc {
 		return nil
 	}
 	return hostFunction(mod.Exports[member])
-}
-
-func extractPackageNameFromPath(id, pkgRoot string) string {
-	const marker = "/node_modules/"
-	// When pkgRoot is known (directory package), preserve exact directory name
-	// without stripping .js/.json/.cjs (a package directory may legally be named "foo.js").
-	if pkgRoot != "" {
-		if idx := strings.LastIndex(pkgRoot, marker); idx >= 0 {
-			rest := strings.TrimSuffix(pkgRoot[idx+len(marker):], "/")
-			if rest != "" {
-				if strings.HasPrefix(rest, "@") {
-					parts := strings.SplitN(rest, "/", 3)
-					if len(parts) >= 2 {
-						return parts[0] + "/" + parts[1]
-					}
-				} else {
-					parts := strings.SplitN(rest, "/", 2)
-					if len(parts) >= 1 && parts[0] != "" {
-						return parts[0]
-					}
-				}
-			}
-		}
-	}
-	// Single-file package directly under /node_modules/<pkg>.(js|cjs|json).
-	if id != "" {
-		if idx := strings.LastIndex(id, marker); idx >= 0 {
-			rest := id[idx+len(marker):]
-			if rest != "" {
-				stripSingleFileExt := func(name string) string {
-					for _, ext := range []string{".js", ".cjs", ".json"} {
-						if strings.HasSuffix(name, ext) {
-							return strings.TrimSuffix(name, ext)
-						}
-					}
-					return name
-				}
-				if strings.HasPrefix(rest, "@") {
-					parts := strings.SplitN(rest, "/", 3)
-					if len(parts) == 2 {
-						return parts[0] + "/" + stripSingleFileExt(parts[1])
-					}
-					if len(parts) >= 3 {
-						return parts[0] + "/" + parts[1]
-					}
-				} else {
-					parts := strings.SplitN(rest, "/", 2)
-					if len(parts) == 1 {
-						return stripSingleFileExt(parts[0])
-					}
-					if len(parts) >= 2 && parts[0] != "" {
-						return parts[0]
-					}
-				}
-			}
-		}
-	}
-	return ""
 }
 
 func (m *moduleLoader) requireFrom(vm *goja.Runtime, parent *cjsModule, spec string) goja.Value {
@@ -405,11 +342,6 @@ func (m *moduleLoader) requireFrom(vm *goja.Runtime, parent *cjsModule, spec str
 	}
 	if resolved.Kind != modules.KindNative {
 		m.recordPackageHelp(vm, resolved, exports)
-		if pkgName := extractPackageNameFromPath(resolved.ID, resolved.PackageRoot); pkgName != "" {
-			if _, exists := m.loadedPackages[pkgName]; !exists {
-				m.loadedPackages[pkgName] = resolved.ID
-			}
-		}
 	}
 	m.resolvedIDs[key] = resolved.ID
 	return exports

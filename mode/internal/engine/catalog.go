@@ -265,8 +265,8 @@ func resolveCatalogCandidate(infos []modules.ModuleInfo, i int, lookup func(stri
 // A top-level require(name) may already resolve to a package even after a
 // native registration. Loading a subpath or a nested dependency is different.
 func (m *moduleLoader) resolvedPackage(name string) bool {
-	entry := m.cache[m.resolvedIDs[resolveKey{spec: name}]]
-	return entry != nil && entry.loaded && entry.native == nil
+	_, ok := m.lookupLoadedPackage(name)
+	return ok
 }
 
 func (m *moduleLoader) catalogNative(name string) (*modules.NativeModule, bool) {

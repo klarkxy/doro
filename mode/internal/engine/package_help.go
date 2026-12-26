@@ -5,17 +5,6 @@ import (
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
-// Package metadata comes from the same off-loop snapshot as require.available.
-// Never load a file to answer a help query.
-func (m *moduleLoader) documentedPackage(name string) (modules.ModuleInfo, bool) {
-	for _, info := range m.cachedPackages {
-		if info.Name == name && info.Help != nil {
-			return info, true
-		}
-	}
-	return modules.ModuleInfo{}, false
-}
-
 // Match once after successful initialization, even when a subpath reached
 // the entry first. Cache hits must not rebind help to reassigned properties.
 func (m *moduleLoader) recordPackageHelp(vm *goja.Runtime, entry *modules.ResolvedModule, exports goja.Value) {

@@ -168,39 +168,36 @@ func (r *Runtime) describeCapability(js goja.String, id string) (string, bool) {
 	if len(id) > 386 || !strings.Contains(id, ":") || hasLoneSurrogate(js, id) {
 		return "", false
 	}
-	index := r.modLoader.capabilities()
-	if index.scope.catalogCanceled() {
+	scope := r.getScope(r.loop.CurrentExecScope())
+	c, ok := r.modLoader.lookupCapability(scope, id)
+	if scope.catalogCanceled() {
 		return "", true
 	}
-	for _, c := range index.items {
-		if c.ID != id {
-			continue
-		}
-		detail := c.Detail
-		switch c.Source {
-		case "builtin":
-			detail = "Window global: " + c.Name
-		case "function":
-			// The ID passed the visible catalog check. Fetch the longer notes
-			// only for the selected export, without binding or loading it.
-			if mod, ok := r.modLoader.catalogNative(c.Module); ok && mod != nil {
-				if fn := hostFunction(mod.Exports[c.Name]); fn != nil && fn.detail != "" {
-					detail += "\n" + trimToUTF8Bytes(fn.detail, maxHelpBytes)
-				}
+	if !ok {
+		// A stale ID is not a module specifier. Avoid a second, unscoped
+		// lookup and a full module scan in ordinary string help.
+		if source, tail, _ := strings.Cut(id, ":"); source != "" {
+			if module, _, hasName := strings.Cut(tail, ":"); hasName && modules.ValidCatalogName(module) {
+				return "Capability not found in this window. Search again with help.search(query).", true
 			}
-		case "package":
-			detail = "VM startup snapshot. Confirm with require(" + jsStringLiteral(c.Module) + "); use a new VM to rescan packages."
-			if pkg, ok := r.modLoader.documentedPackage(c.Module); ok {
-				detail += "\n" + trimToUTF8Bytes(pkg.Help.Detail, maxHelpBytes)
-			}
-		case "module":
-			detail = "require(" + jsStringLiteral(c.Module) + ")"
 		}
-		line := fmt.Sprintf("%s (%s) [%s] · %s", c.Name, c.Source, c.Status, c.Module)
-		if c.Summary != "" {
-			line += "\n" + c.Summary
-		}
-		return joinHelp(line, detail), true
+		return "", false
 	}
-	return "", false
+	detail := c.Detail
+	switch c.Source {
+	case "builtin":
+		detail = "Window global: " + c.Name
+	case "package":
+		detail = "VM startup snapshot. Confirm with require(" + jsStringLiteral(c.Module) + "); use a new VM to rescan packages."
+		if c.Detail != "" {
+			detail += "\n" + c.Detail
+		}
+	case "module":
+		detail = "require(" + jsStringLiteral(c.Module) + ")"
+	}
+	line := fmt.Sprintf("%s (%s) [%s] · %s", c.Name, c.Source, c.Status, c.Module)
+	if c.Summary != "" {
+		line += "\n" + c.Summary
+	}
+	return joinHelp(line, detail), true
 }

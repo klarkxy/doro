@@ -197,10 +197,12 @@ func (c *catalogIndex) add(module string, op modules.Operation) {
 	// The final field may itself contain colons. Only distinct public IDs
 	// count against the item budget. The first declaration owns the detail.
 	id := op.Source + ":" + module + ":" + op.Name
-	if _, exists := c.seen[id]; exists {
-		return
+	if c.seen != nil {
+		if _, exists := c.seen[id]; exists {
+			return
+		}
+		c.seen[id] = struct{}{}
 	}
-	c.seen[id] = struct{}{}
 	if c.bounded && (len(op.Summary) > modules.MaxSummaryBytes || len(op.Keywords) > 32) {
 		c.partial = true
 		op.Summary = trimToUTF8Bytes(op.Summary, modules.MaxSummaryBytes)

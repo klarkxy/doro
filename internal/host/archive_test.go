@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -860,4 +862,540 @@ func TestNativeModeSessionArchiveAndRestorePreservesConst(t *testing.T) {
 	if len(rep.Restored) != 1 || rep.Restored[0] != "safeCustom" || len(rep.Skipped) != 4 {
 		t.Fatalf("expected only safeCustom restored and 4 reserved skipped, got %+v", rep)
 	}
+}
+
+func TestFileArchiveStore_ConcurrentLoadDuringPruningSave(t *testing.T) {
+	dir := t.TempDir()
+	clk := newFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+
+	cfg := host.DefaultFileArchiveStoreConfig()
+	cfg.Dir = dir
+	cfg.Retention = 7 * 24 * time.Hour
+	cfg.AutoPruneInterval = time.Hour
+	cfg.Clock = clk.Now
+
+	store, err := host.NewFileArchiveStore(cfg)
+	if err != nil {
+		t.Fatalf("NewFileArchiveStore: %v", err)
+	}
+
+	const (
+		expiredCount = 20
+		freshCount   = 20
+	)
+	blob := json.RawMessage(`"` + strings.Repeat("x", 512<<10) + `"`) // 512 KiB
+
+	for i := range expiredCount {
+		if _, err := store.Save(context.Background(), host.PersistedSession{
+			SessionID: fmt.Sprintf("exp_%d", i),
+			Key:       host.SessionKey{Namespace: "ns-exp", Name: fmt.Sprintf("e-%02d", i)},
+			Archive: host.ArchiveRecord{
+				ArchivedAt:   clk.Now(),
+				Reason:       host.ArchiveReasonIdleTTL,
+				VMGeneration: 1,
+				Snapshots:    map[string]json.RawMessage{"blob": blob},
+			},
+		}, nil); err != nil {
+			t.Fatalf("Save expired %d: %v", i, err)
+		}
+	}
+
+	// Advance to day 6 (before the 7-day retention expires the first batch) to save fresh archives
+	// and hotKey, then advance another 2 days to day 8 so the first batch is expired while fresh saves remain valid.
+	clk.Advance(6 * 24 * time.Hour)
+	for i := range freshCount {
+		if _, err := store.Save(context.Background(), host.PersistedSession{
+			SessionID: fmt.Sprintf("fresh_%d", i),
+			Key:       host.SessionKey{Namespace: "ns-fresh", Name: fmt.Sprintf("f-%02d", i)},
+			Archive: host.ArchiveRecord{
+				ArchivedAt:   clk.Now(),
+				Reason:       host.ArchiveReasonIdleTTL,
+				VMGeneration: 1,
+				Snapshots:    map[string]json.RawMessage{"blob": blob},
+			},
+		}, nil); err != nil {
+			t.Fatalf("Save fresh %d: %v", i, err)
+		}
+	}
+
+	hotKey := host.SessionKey{Namespace: "ns-hot", Name: "hot"}
+	if _, err := store.Save(context.Background(), host.PersistedSession{
+		SessionID: "sess_hot",
+		Key:       hotKey,
+		Archive: host.ArchiveRecord{
+			ArchivedAt:   clk.Now(),
+			Reason:       host.ArchiveReasonManual,
+			VMGeneration: 1,
+		},
+	}, nil); err != nil {
+		t.Fatalf("Save hotKey: %v", err)
+	}
+
+	// Advance to day 8 (expiredCount are >7d old, freshCount + hotKey are 2d old, auto-prune interval elapsed).
+	clk.Advance(2 * 24 * time.Hour)
+
+	var (
+		saveDone   atomic.Bool
+		maxLoadDur atomic.Int64
+		loadCount  atomic.Int64
+		wg         sync.WaitGroup
+	)
+
+	// Start concurrent readers exercising Load while the pruning Save runs.
+	const readers = 4
+	errCh := make(chan error, readers+1)
+	for range readers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !saveDone.Load() || loadCount.Load() < 8 {
+				start := time.Now()
+				got, err := store.Load(context.Background(), hotKey)
+				dur := time.Since(start)
+				if err != nil {
+					errCh <- fmt.Errorf("concurrent Load: %w", err)
+					return
+				}
+				if got == nil || got.SessionID != "sess_hot" {
+					errCh <- fmt.Errorf("concurrent Load mismatch: %+v", got)
+					return
+				}
+				loadCount.Add(1)
+				for {
+					prev := maxLoadDur.Load()
+					if int64(dur) <= prev || maxLoadDur.CompareAndSwap(prev, int64(dur)) {
+						break
+					}
+				}
+			}
+		}()
+	}
+
+	// Trigger pruning Save.
+	triggerKey := host.SessionKey{Namespace: "ns-hot", Name: "trigger"}
+	if _, err := store.Save(context.Background(), host.PersistedSession{
+		SessionID: "sess_trigger",
+		Key:       triggerKey,
+		Archive: host.ArchiveRecord{
+			ArchivedAt:   clk.Now(),
+			Reason:       host.ArchiveReasonManual,
+			VMGeneration: 1,
+		},
+	}, nil); err != nil {
+		t.Fatalf("pruning Save: %v", err)
+	}
+	saveDone.Store(true)
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	// Verify expired archives were pruned while fresh + hot + trigger remain.
+	all, err := store.ListAll(context.Background())
+	if err != nil {
+		t.Fatalf("ListAll: %v", err)
+	}
+	wantRemaining := freshCount + 2
+	if len(all) != wantRemaining {
+		t.Fatalf("ListAll len = %d, want %d (expired archives should be pruned)", len(all), wantRemaining)
+	}
+	t.Logf("concurrent loads=%d max_load_latency=%s", loadCount.Load(), time.Duration(maxLoadDur.Load()))
+}
+
+func TestFileArchiveStore_PruneDoesNotDeleteConcurrentOverwrite(t *testing.T) {
+	dir := t.TempDir()
+	clk := newFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+
+	cfg := host.DefaultFileArchiveStoreConfig()
+	cfg.Dir = dir
+	cfg.Retention = 7 * 24 * time.Hour
+	cfg.AutoPruneInterval = time.Hour
+	cfg.Clock = clk.Now
+
+	store, err := host.NewFileArchiveStore(cfg)
+	if err != nil {
+		t.Fatalf("NewFileArchiveStore: %v", err)
+	}
+
+	// Run multiple rounds to maximize the chance of overlapping PruneExpired with Save overwriting an expired key.
+	for round := range 10 {
+		baseTime := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).Add(time.Duration(round*20) * 24 * time.Hour)
+		// Advance clock to baseTime if needed.
+		if delta := baseTime.Sub(clk.Now()); delta > 0 {
+			clk.Advance(delta)
+		}
+
+		targetKey := host.SessionKey{Namespace: fmt.Sprintf("ns-race-%d", round), Name: "target"}
+		// Seed expired archives in the same namespace alongside targetKey.
+		for i := range 10 {
+			k := host.SessionKey{Namespace: targetKey.Namespace, Name: fmt.Sprintf("old-%02d", i)}
+			if _, err := store.Save(context.Background(), host.PersistedSession{
+				SessionID: fmt.Sprintf("old_%d_%d", round, i),
+				Key:       k,
+				Archive:   host.ArchiveRecord{ArchivedAt: clk.Now(), Reason: host.ArchiveReasonIdleTTL, VMGeneration: 1},
+			}, nil); err != nil {
+				t.Fatalf("Save old: %v", err)
+			}
+		}
+		if _, err := store.Save(context.Background(), host.PersistedSession{
+			SessionID: fmt.Sprintf("expired_target_%d", round),
+			Key:       targetKey,
+			Archive:   host.ArchiveRecord{ArchivedAt: clk.Now(), Reason: host.ArchiveReasonIdleTTL, VMGeneration: 1},
+		}, nil); err != nil {
+			t.Fatalf("Save target: %v", err)
+		}
+
+		// Advance past retention so all files in this namespace are expired.
+		clk.Advance(8 * 24 * time.Hour)
+		freshID := fmt.Sprintf("fresh_target_%d", round)
+
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			_, _ = store.PruneExpired(context.Background())
+		}()
+		go func() {
+			defer wg.Done()
+			// Overwrite the expired targetKey with a fresh archive.
+			_, err := store.Save(context.Background(), host.PersistedSession{
+				SessionID: freshID,
+				Key:       targetKey,
+				Archive:   host.ArchiveRecord{ArchivedAt: clk.Now(), Reason: host.ArchiveReasonManual, VMGeneration: 2},
+			}, nil)
+			if err != nil {
+				t.Errorf("concurrent overwrite Save failed: %v", err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			// Overlapping Save exercising pruneMu.TryLock().
+			otherKey := host.SessionKey{Namespace: targetKey.Namespace, Name: "other"}
+			_, _ = store.Save(context.Background(), host.PersistedSession{
+				SessionID: "other",
+				Key:       otherKey,
+				Archive:   host.ArchiveRecord{ArchivedAt: clk.Now(), Reason: host.ArchiveReasonManual, VMGeneration: 1},
+			}, nil)
+			_, _ = store.List(context.Background(), targetKey.Namespace)
+			_ = store.Delete(context.Background(), otherKey)
+		}()
+		wg.Wait()
+
+		// Regardless of goroutine scheduling, the freshly overwritten targetKey MUST survive.
+		got, err := store.Load(context.Background(), targetKey)
+		if err != nil || got == nil || got.SessionID != freshID {
+			t.Fatalf("round %d: overwritten targetKey lost or stale: got=%+v err=%v", round, got, err)
+		}
+	}
+}
+
+func TestFileArchiveStore_PruneLegacyV1WithoutTopLevelArchivedAt(t *testing.T) {
+	dir := t.TempDir()
+	clk := newFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+
+	cfg := host.DefaultFileArchiveStoreConfig()
+	cfg.Dir = dir
+	cfg.Retention = 7 * 24 * time.Hour
+	cfg.AutoPruneInterval = 0
+	cfg.Clock = clk.Now
+
+	store, err := host.NewFileArchiveStore(cfg)
+	if err != nil {
+		t.Fatalf("NewFileArchiveStore: %v", err)
+	}
+
+	kExpired := host.SessionKey{Namespace: "legacy-ns", Name: "expired"}
+	kFresh := host.SessionKey{Namespace: "legacy-ns", Name: "fresh"}
+	bigBlob := json.RawMessage(`"` + strings.Repeat("z", 256<<10) + `"`)
+
+	// Save expired archive at day 0.
+	if _, err := store.Save(context.Background(), host.PersistedSession{
+		SessionID: "legacy_expired",
+		Key:       kExpired,
+		Archive: host.ArchiveRecord{
+			ArchivedAt:   clk.Now(),
+			Reason:       host.ArchiveReasonIdleTTL,
+			VMGeneration: 1,
+			Snapshots:    map[string]json.RawMessage{"blob": bigBlob},
+		},
+	}, nil); err != nil {
+		t.Fatalf("Save kExpired: %v", err)
+	}
+
+	// Save fresh archive at day 5.
+	clk.Advance(5 * 24 * time.Hour)
+	if _, err := store.Save(context.Background(), host.PersistedSession{
+		SessionID: "legacy_fresh",
+		Key:       kFresh,
+		Archive: host.ArchiveRecord{
+			ArchivedAt:   clk.Now(),
+			Reason:       host.ArchiveReasonIdleTTL,
+			VMGeneration: 1,
+			Snapshots:    map[string]json.RawMessage{"blob": bigBlob},
+		},
+	}, nil); err != nil {
+		t.Fatalf("Save kFresh: %v", err)
+	}
+
+	// Strip top-level "archived_at" from both on-disk files to simulate legacy v1 files.
+	var scopeDir string
+	strippedCount := 0
+	if err := filepath.WalkDir(dir, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".json") {
+			return walkErr
+		}
+		scopeDir = filepath.Dir(path)
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		var doc map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			return err
+		}
+		if _, hasTopLevel := doc["archived_at"]; !hasTopLevel {
+			t.Fatalf("expected Save to write top-level archived_at in %s", path)
+		}
+		// Rewrite in exact v1 format: {"version":1,"session":{...}} with no top-level archived_at.
+		legacy := fmt.Sprintf("{\n  \"version\": %s,\n  \"session\": %s\n}\n", string(doc["version"]), string(doc["session"]))
+		if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+			return err
+		}
+		strippedCount++
+		return nil
+	}); err != nil {
+		t.Fatalf("WalkDir: %v", err)
+	}
+	if strippedCount != 2 || scopeDir == "" {
+		t.Fatalf("expected 2 stripped files, got %d (scopeDir=%q)", strippedCount, scopeDir)
+	}
+
+	// Also add a legacy v1 file where "version" appears AFTER "session" (reordered keys),
+	// a wrong-version file (version: 2), and a corrupt JSON file.
+	reorderedPath := filepath.Join(scopeDir, "reordered_expired.json")
+	if err := os.WriteFile(reorderedPath, []byte(`{"session":{"archive":{"archived_at":"2026-12-01T00:00:00Z","snapshots":{"big":"`+strings.Repeat("y", 4096)+`"}}},"version":1}`), 0o600); err != nil {
+		t.Fatalf("write reordered: %v", err)
+	}
+	wrongVerPath := filepath.Join(scopeDir, "wrong_version.json")
+	if err := os.WriteFile(wrongVerPath, []byte(`{"version":2,"archived_at":"2020-01-01T00:00:00Z","session":{}}`), 0o600); err != nil {
+		t.Fatalf("write wrong_version: %v", err)
+	}
+	corruptPath := filepath.Join(scopeDir, "corrupt.json")
+	if err := os.WriteFile(corruptPath, []byte(`{corrupt-json`), 0o600); err != nil {
+		t.Fatalf("write corrupt: %v", err)
+	}
+
+	// Advance to day 8: kExpired and reorderedPath are expired, kFresh is 3d old (valid).
+	clk.Advance(3 * 24 * time.Hour)
+
+	pruned, err := store.PruneExpired(context.Background())
+	if err != nil {
+		t.Fatalf("PruneExpired: %v", err)
+	}
+	if pruned != 2 {
+		t.Fatalf("PruneExpired = %d, want 2 (kExpired + reordered_expired)", pruned)
+	}
+
+	if got, err := store.Load(context.Background(), kExpired); err != nil || got != nil {
+		t.Fatalf("expired legacy v1 archive still present: got=%+v err=%v", got, err)
+	}
+	if _, err := os.Stat(reorderedPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("reordered expired legacy v1 archive was not pruned: err=%v", err)
+	}
+	gotFresh, err := store.Load(context.Background(), kFresh)
+	if err != nil || gotFresh == nil || gotFresh.SessionID != "legacy_fresh" {
+		t.Fatalf("fresh legacy v1 archive lost: got=%+v err=%v", gotFresh, err)
+	}
+	if _, err := os.Stat(wrongVerPath); err != nil {
+		t.Fatalf("wrong-version file should not be pruned: err=%v", err)
+	}
+	if _, err := os.Stat(corruptPath); err != nil {
+		t.Fatalf("corrupt file should not be pruned by PruneExpired: err=%v", err)
+	}
+}
+
+func TestFileArchiveStore_PruneHonorsContextCancellation(t *testing.T) {
+	dir := t.TempDir()
+	clk := newFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+
+	cfg := host.DefaultFileArchiveStoreConfig()
+	cfg.Dir = dir
+	cfg.Retention = 24 * time.Hour
+	cfg.AutoPruneInterval = time.Hour
+	cfg.Clock = clk.Now
+
+	store, err := host.NewFileArchiveStore(cfg)
+	if err != nil {
+		t.Fatalf("NewFileArchiveStore: %v", err)
+	}
+
+	k := host.SessionKey{Namespace: "ctx-ns", Name: "expired"}
+	if _, err := store.Save(context.Background(), host.PersistedSession{
+		SessionID: "sess_ctx",
+		Key:       k,
+		Archive:   host.ArchiveRecord{ArchivedAt: clk.Now(), Reason: host.ArchiveReasonManual, VMGeneration: 1},
+	}, nil); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	clk.Advance(48 * time.Hour)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	pruned, err := store.PruneExpired(ctx)
+	if !errors.Is(err, context.Canceled) || pruned != 0 {
+		t.Fatalf("PruneExpired(canceled) = (%d, %v), want (0, context.Canceled)", pruned, err)
+	}
+
+	// Because the canceled prune did not advance lastPrune, a subsequent Save within the
+	// auto-prune window should still trigger lazy pruning and remove the expired archive.
+	otherKey := host.SessionKey{Namespace: "ctx-ns", Name: "fresh"}
+	if _, err := store.Save(context.Background(), host.PersistedSession{
+		SessionID: "sess_fresh",
+		Key:       otherKey,
+		Archive:   host.ArchiveRecord{ArchivedAt: clk.Now(), Reason: host.ArchiveReasonManual, VMGeneration: 1},
+	}, nil); err != nil {
+		t.Fatalf("Save fresh: %v", err)
+	}
+	if got, err := store.Load(context.Background(), k); err != nil || got != nil {
+		t.Fatalf("expired archive was not pruned on subsequent Save after canceled PruneExpired: got=%+v err=%v", got, err)
+	}
+}
+
+func BenchmarkFileArchiveStore_PruneAndConcurrentLoad(b *testing.B) {
+	const (
+		numArchives = 150
+		payloadSize = 1 << 20 // 1 MiB
+	)
+
+	bigBlob := json.RawMessage(`"` + strings.Repeat("a", payloadSize) + `"`)
+
+	b.Run("PruneScan150x1MiB", func(b *testing.B) {
+		dir := b.TempDir()
+		clk := newFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+		cfg := host.DefaultFileArchiveStoreConfig()
+		cfg.Dir = dir
+		cfg.Retention = 7 * 24 * time.Hour
+		cfg.AutoPruneInterval = 0
+		cfg.Clock = clk.Now
+
+		store, err := host.NewFileArchiveStore(cfg)
+		if err != nil {
+			b.Fatalf("NewFileArchiveStore: %v", err)
+		}
+		for i := range numArchives {
+			_, err := store.Save(context.Background(), host.PersistedSession{
+				SessionID: fmt.Sprintf("sess_%d", i),
+				Key:       host.SessionKey{Namespace: "bench-ns", Name: fmt.Sprintf("s-%03d", i)},
+				Archive: host.ArchiveRecord{
+					ArchivedAt:   clk.Now(),
+					Reason:       host.ArchiveReasonIdleTTL,
+					VMGeneration: 1,
+					Snapshots:    map[string]json.RawMessage{"blob": bigBlob},
+				},
+			}, nil)
+			if err != nil {
+				b.Fatalf("Save %d: %v", i, err)
+			}
+		}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			n, err := store.PruneExpired(context.Background())
+			if err != nil || n != 0 {
+				b.Fatalf("PruneExpired = (%d, %v), want (0, nil)", n, err)
+			}
+		}
+	})
+
+	b.Run("PruningSaveAndConcurrentLoad150x1MiB", func(b *testing.B) {
+		dir := b.TempDir()
+		clk := newFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+		cfg := host.DefaultFileArchiveStoreConfig()
+		cfg.Dir = dir
+		cfg.Retention = 365 * 24 * time.Hour
+		cfg.AutoPruneInterval = time.Hour
+		cfg.Clock = clk.Now
+
+		store, err := host.NewFileArchiveStore(cfg)
+		if err != nil {
+			b.Fatalf("NewFileArchiveStore: %v", err)
+		}
+
+		// Seed 150 fresh 1 MiB archives (non-expired so each b.N iteration scans all 150).
+		for i := range numArchives {
+			_, err := store.Save(context.Background(), host.PersistedSession{
+				SessionID: fmt.Sprintf("sess_%d", i),
+				Key:       host.SessionKey{Namespace: "bench-ns", Name: fmt.Sprintf("s-%03d", i)},
+				Archive: host.ArchiveRecord{
+					ArchivedAt:   clk.Now(),
+					Reason:       host.ArchiveReasonIdleTTL,
+					VMGeneration: 1,
+					Snapshots:    map[string]json.RawMessage{"blob": bigBlob},
+				},
+			}, nil)
+			if err != nil {
+				b.Fatalf("Save %d: %v", i, err)
+			}
+		}
+
+		// Save a small hot key to Load concurrently during pruning Saves.
+		hotKey := host.SessionKey{Namespace: "bench-hot", Name: "small"}
+		if _, err := store.Save(context.Background(), host.PersistedSession{
+			SessionID: "sess_hot",
+			Key:       hotKey,
+			Archive: host.ArchiveRecord{
+				ArchivedAt:   clk.Now(),
+				Reason:       host.ArchiveReasonManual,
+				VMGeneration: 1,
+			},
+		}, nil); err != nil {
+			b.Fatalf("Save hotKey: %v", err)
+		}
+
+		triggerKey := host.SessionKey{Namespace: "bench-hot", Name: "trigger"}
+		var totalSaveDur, totalLoadDur time.Duration
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			clk.Advance(2 * time.Hour)
+			saveStart := time.Now()
+			saveDone := make(chan error, 1)
+			go func() {
+				_, err := store.Save(context.Background(), host.PersistedSession{
+					SessionID: "sess_trigger",
+					Key:       triggerKey,
+					Archive: host.ArchiveRecord{
+						ArchivedAt:   clk.Now(),
+						Reason:       host.ArchiveReasonManual,
+						VMGeneration: 1,
+					},
+				}, nil)
+				saveDone <- err
+			}()
+
+			// Give the pruning Save a brief moment to enter the prune scan, then run Load.
+			time.Sleep(500 * time.Microsecond)
+			loadStart := time.Now()
+			loaded, err := store.Load(context.Background(), hotKey)
+			loadDur := time.Since(loadStart)
+			if err != nil || loaded == nil {
+				b.Fatalf("concurrent Load failed: loaded=%v err=%v", loaded, err)
+			}
+			if err := <-saveDone; err != nil {
+				b.Fatalf("pruning Save failed: %v", err)
+			}
+			totalSaveDur += time.Since(saveStart)
+			totalLoadDur += loadDur
+		}
+		b.StopTimer()
+		if b.N > 0 {
+			b.ReportMetric(float64(totalSaveDur.Microseconds())/float64(b.N)/1000.0, "save_ms/op")
+			b.ReportMetric(float64(totalLoadDur.Microseconds())/float64(b.N), "load_us/op")
+		}
+	})
 }

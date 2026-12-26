@@ -70,7 +70,6 @@ type timerEntry struct {
 	ownerScope int64
 	hosts      *hostLifetime
 	interval   bool
-	immediate  bool
 	delay      time.Duration
 	fn         goja.Callable
 	goFn       func(*goja.Runtime)
@@ -811,13 +810,12 @@ func (l *EventLoop) jsSetImmediate(call goja.FunctionCall) goja.Value {
 		id:         id,
 		ownerScope: ownerScope,
 		hosts:      l.execScope.hosts,
-		immediate:  true,
 		fn:         cb,
 		args:       args,
 	}
 	l.timers[id] = entry
 	l.jobs = append(l.jobs, func(*goja.Runtime) {
-		l.execImmediate(id, entry)
+		l.execTimer(id, entry)
 	})
 	l.mu.Unlock()
 	l.signal()
@@ -899,37 +897,22 @@ func (l *EventLoop) execTimer(id int64, entry *timerEntry) {
 	}
 	l.mu.Unlock()
 
-	var err error
-	func() {
-		stackBase := len(l.asyncStack)
-		prevInTimer := l.inTimer
-		prevExecScope := l.execScope
-		l.mu.Lock()
-		prevRunningScope := l.runningScope
-		l.runningScope = entry.ownerScope
-		l.mu.Unlock()
+	// Mapping an exception can invoke getters, toString or more JS. Keep
+	// the timer's lifetime through that work, including for setImmediate.
+	l.withAsyncScope(asyncScope{id: entry.ownerScope, hosts: entry.hosts}, func() {
+		prev := l.inTimer
 		l.inTimer = true
-		l.execScope = asyncScope{id: entry.ownerScope, hosts: entry.hosts}
-		defer func() {
-			l.inTimer = prevInTimer
-			l.restoreScopeOnExit(stackBase, prevExecScope, prevRunningScope, entry.ownerScope)
-		}()
+		defer func() { l.inTimer = prev }()
 		if entry.goFn != nil {
 			entry.goFn(l.vm)
 			return
 		}
-		_, err = entry.fn(goja.Undefined(), entry.args...)
-	}()
-
-	if err != nil {
-		if l.IsClosing() {
-			return
-		}
-		var intErr *goja.InterruptedError
-		if !errors.As(err, &intErr) && l.onTimerError != nil {
+		_, err := entry.fn(goja.Undefined(), entry.args...)
+		var interrupted *goja.InterruptedError
+		if err != nil && !l.IsClosing() && !errors.As(err, &interrupted) && l.onTimerError != nil {
 			l.onTimerError(l.mapError(err))
 		}
-	}
+	})
 
 	if !entry.interval {
 		return
@@ -945,45 +928,6 @@ func (l *EventLoop) execTimer(id int64, entry *timerEntry) {
 		l.fireTimer(id, entry)
 	})
 	l.mu.Unlock()
-}
-
-func (l *EventLoop) execImmediate(id int64, entry *timerEntry) {
-	l.mu.Lock()
-	if l.closing || l.closed || entry.canceled || l.isScopeCanceledLocked(entry.ownerScope) {
-		delete(l.timers, id)
-		l.mu.Unlock()
-		return
-	}
-	delete(l.timers, id)
-	l.mu.Unlock()
-
-	var err error
-	func() {
-		stackBase := len(l.asyncStack)
-		prevInTimer := l.inTimer
-		prevExecScope := l.execScope
-		l.mu.Lock()
-		prevRunningScope := l.runningScope
-		l.runningScope = entry.ownerScope
-		l.mu.Unlock()
-		l.inTimer = true
-		l.execScope = asyncScope{id: entry.ownerScope, hosts: entry.hosts}
-		defer func() {
-			l.inTimer = prevInTimer
-			l.restoreScopeOnExit(stackBase, prevExecScope, prevRunningScope, entry.ownerScope)
-		}()
-		_, err = entry.fn(goja.Undefined(), entry.args...)
-	}()
-
-	if err != nil {
-		if l.IsClosing() {
-			return
-		}
-		var intErr *goja.InterruptedError
-		if !errors.As(err, &intErr) && l.onTimerError != nil {
-			l.onTimerError(l.mapError(err))
-		}
-	}
 }
 
 func parseDelay(v goja.Value) time.Duration {

@@ -1038,6 +1038,10 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		if out.err != nil {
 			scope.cancelHostCalls()
 		}
+		// The next loop job can run before Eval receives doneCh. Move any
+		// remaining work to the background now. The deferred LeaveScope
+		// is idempotent and also covers interrupts and early returns.
+		r.loop.LeaveScope(scopeID)
 		select {
 		case doneCh <- out:
 		default:

@@ -144,3 +144,41 @@ func TestBackgroundActivityInterruptAndClose(t *testing.T) {
 		}
 	})
 }
+
+// A new loop job may run before Submit has received the previous outcome.
+// It must already see the timer as background work and use the original inputs.
+func TestBackgroundActivityImmediateAfterOutcome(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, err := mode.New(mode.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		inspect := mode.NewSyncFunc("inspect", func(context.Context, []any) (any, error) {
+			a := s.BackgroundActivity()
+			return []any{a.State, a.Timers}, nil
+		})
+		first, err := s.Submit(t.Context(), mode.Request{
+			Inputs: map[string]any{"inspect": inspect, "name": "Alice"},
+			Code: `
+				let seen;
+				setImmediate(() => {
+					seen = inputs.inspect();
+					console.log(inputs.name);
+				});
+				"committed"
+			`,
+		})
+		if err != nil || first.Value != "committed" || len(first.Logs) != 0 {
+			t.Fatalf("foreground: %+v, err=%v", first, err)
+		}
+		checkActivity(t, s, mode.BackgroundActivity{State: "idle"})
+		next, err := s.Submit(t.Context(), mode.Request{
+			Inputs: map[string]any{"name": "Bob"},
+			Code:   `[...seen, inputs.name].join("|")`,
+		})
+		if err != nil || next.Value != "running|1|Bob" || len(next.BackgroundLogs) != 1 || next.BackgroundLogs[0].Message != "Alice" {
+			t.Fatalf("immediate: %+v, err=%v", next, err)
+		}
+	})
+}

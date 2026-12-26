@@ -118,6 +118,9 @@ type NativeModule struct {
 	// Discover returns current, public operation metadata for this module.
 	// The host supplies an in-memory snapshot. It must never perform I/O,
 	// initialize a module or invoke a business operation on the JS loop.
+	// Keep (Source, Name) unique and the order stable across calls for
+	// unchanged data, especially when a provider spans multiple raw scans.
+	// Do not mutate a returned snapshot while callers are reading it.
 	Discover func() []Operation
 }
 
@@ -236,6 +239,8 @@ type Registry interface {
 
 // AvailableLister is an optional Registry extension that reports all loadable
 // native modules and virtual packages (without leaking host filesystem paths).
+// It may publish both kinds for the same name. The engine resolves the
+// candidates against LookupNative without reading package sources on the VM.
 type AvailableLister interface {
 	ListAvailable() []ModuleInfo
 }

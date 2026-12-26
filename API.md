@@ -109,12 +109,52 @@ bad.map(row => row.name)
 | `_n`（如 `_1`、`_2`） | 第 n 轮产生的结果，按引用保存在当前活 VM。`doro mcp` 的 `turn_seq` 和交互窗口的公共轮次在重置、归档唤醒后继续递增。ACP 的执行回执沿用每代 VM 各自编号。出口预览或截断不改变原值，VM 重建会释放旧 `_n`。可用 `session.history()` 查看保留的历史摘要，用 `session.restore()` 取回可恢复的已归档绑定 |
 | `_error` | 最近一次执行抛出的错误对象 |
 | `help(x)`、`dir(x)` | 无参时列出当前窗口全部全局量与可用模块（未登记能力标明不可用及原因）；有参时输出宿主登记说明或普通对象自有成员。挂载 `fs` 后可用 `help("fs")` 查看方法，用 `help(require("fs").grep)` 检查参数和返回结构。只读、有界，不触发 getter；遇到 `Proxy` 默认输出有限占位说明而不展开成员。常见误用（如 `fs.readFileSync`）在报错中直接给出正确写法 |
-| `help.search(query, offset?)` | 按当前窗口的名称、来源、用途和别名检索。空字符串可浏览目录，查询最多 512 个 UTF-8 字节，空格分词须全部命中。每页最多 12 项，先看 `matches`，用 `help(match.id)` 查看详情。若 `truncated`，传回同一查询和 `nextOffset`。若 `partial`，有来源离线或索引不完整，`total` 仅统计当前索引中的命中。目录更新后从头查询。登记状态不保证实际调用获准。 |
+| `help.search(query, offset?, cursor?)` | 在当前窗口按名称、来源和业务词查找能力。每页最多 12 项。用 `help(match.id)` 查看详细帮助，先用 `nextOffset` 翻页，再用 `nextCursor` 进入下一段。详见下方说明。 |
 | `sleep(ms)` | 异步等待指定毫秒数，响应软中断 |
 | `exit(code?)` | 请求结束当前会话或脚本，具体退出行为由前端决定 |
 | `console.log(...)`、`console.error(...)` | 产生带序号和来源的日志或错误记录 |
 
 > 后续异步观察扩展（post-v0.1）还规划了 `emit(value)`、`await input(prompt)`、`In[n]`/`Out[n]` 与 `inspect(value, options)`。
+
+### 发现、翻页与复核能力（#164、#168）
+
+`help.search` 在当前窗口做本地文本匹配。查询须为有效 Unicode 字符串，最多 512 个 UTF-8 字节。空字符串浏览目录，多个空白分隔的词须全部命中。可查来源、模块、操作、公开用途、别名和中英文关键词。完整 ID、区分大小写的限定名和操作名优先，再比较忽略大小写的名称、关键词和部分匹配。同等相关时按宿主 `Priority` 从高到低，再按 ID 排序。排序针对当前扫描段。已明确指名的公开模块先参与扫描。
+
+`matches` 的每项包含 `id`、`source`、`module`、`name`、`status` 和 `summary`。保留原始 `id`，用 `help(match.id)` 复核该来源的调用方式、已知参数和限制。完整 Schema 不放进候选行。仅当来源、权限、参数和副作用均符合任务时，才按该帮助调用。别名只参与查找。同名来源不会互相替代，过期 ID 需要重新搜索。
+
+| 返回字段 | 读取方式 |
+| --- | --- |
+| `total`、`truncated`、`nextOffset` | `total` 是本段命中数，与当前页偏移无关。`truncated` 为真表示本段还有下一页。使用相同查询、`nextOffset` 和当前 `cursor`。偏移从 0 开始，须为不超过 2147483647 的整数 |
+| `cursor`、`nextCursor` | 第一段可省略 `cursor`。读完当前段后，若存在 `nextCursor`，用它从偏移 0 开始下一段。即使本段没有命中也要检查。游标只在同一窗口、查询和不变的目录上复用 |
+| `partial`、`offline`、`incomplete` | `partial` 表示本段不能代表整个目录，原因包括分段、字段裁剪或来源问题。`offline` 表示扫描到离线来源，`incomplete` 表示来源的清单不完整或尚未核实。三个标记独立于本段是否还有下一页。`total === 0 && !partial` 才能直接判定当前目录没有匹配 |
+
+```js discovery
+function nextSearchPage(query, page) {
+  if (page.nextOffset !== undefined) {
+    return help.search(query, page.nextOffset, page.cursor)
+  }
+  if (page.nextCursor !== undefined) {
+    return help.search(query, 0, page.nextCursor)
+  }
+  return null
+}
+const query = "fs.read"
+const page = help.search(query)
+const match = page.matches.find(row => row.id === "function:fs:read")
+return match ? help(match.id) : page
+```
+
+**可见性与更新**
+
+- `builtin` 标记内置接口，`module` 和 `function` 覆盖预设及宿主原生注册，`package` 表示 CommonJS 包。`available`、`registered` 和 `snapshot` 分别描述内置接口、已登记的元数据和启动时的包清单。查询不初始化模块、不读 JS getter、不执行命令或安装依赖。
+- 直接使用 `StaticRegistry` 时，新登记的原生名称对下次查询可见。包装注册表和包清单以本代 VM 启动时的公开候选为上限。未加载的包若被未公开的原生模块遮蔽，两者都不展示。已绑定的顶层包或原生实例继续使用当次绑定，原生 `Discover` 回调仍按次读取。重建 VM 可以重新获取包清单和绑定。配置、工作区或权限改变后应更新宿主、重建受影响的窗口并从头查询。
+- MCP 的 `listed` 来自现有清单。`unverified`、`incomplete` 或 `offline` 时，按授权刷新对应模块的 `tools()` 或重新连接。显式声明的 CLI 仅在挂载可执行的 `exec.run` 时展示，`on_path` 和 `not_found` 只反映启动时的 PATH。调用仍由原宿主和对应来源核验。参见 [MCP 标注](integrations/MCP_HINTS.md) 和 [CLI 声明](integrations/CLI_DISCOVERY.md)。
+
+**宿主接口和预算**
+
+- `mode.ModuleCandidates(reg)` 为包装层提供独立、按名称和类型规范化的候选副本。同名 `native` 和 `package` 都可保留，确认当前原生解析结果后再选来源。`mode.Capabilities(reg)` 按 ID 返回已解析的宿主目录，不套用 VM 搜索预算。两者均在 VM 循环外调用，列举包可能涉及 I/O。`AvailableLister` 可在 `ModuleInfo.Description` 里声明本地包的公开业务用途。仅登记包名时按名称查找。
+- `NativeModule.Discover` 必须返回当前可见的内存快照，不能做 I/O 或调用业务。每个来源应提供稳定顺序和唯一名称，尤其是跨原始扫描段的大清单。宿主只发布可公开的字段，授权在执行时复核。`Operation.Detail` 用于按需帮助，`Keywords` 可包含别名。`builtin`、`module`、`package`、`function` 由窗口保留。
+- 每段最多保留 8192 项，原始扫描最多 32768 步，模块、成员和提供者均计入。单个原生导出表超过 8192 个键时只查精确键，并标记 `partial`。每行用途最多 240 个 UTF-8 字节，检索摘要最多 1024 字节，关键词最多 32 个、每个 128 字节。ID 最多 386 字节，状态最多 64 字节，超限标识不会被截断成其他名称。帮助上限为 16 KiB。深分页仅在当前 VM 保留有界的 ID 位置提示，查询详情时重新核对来源。目录改变或提示失效后重新搜索。
 
 ## 4. 参与者、发言权栈与窗口对象
 

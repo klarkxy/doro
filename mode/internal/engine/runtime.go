@@ -21,10 +21,12 @@ const DefaultInterruptGrace = 150 * time.Millisecond
 // hostLifetime stays reachable through pending callbacks after unregisterScope.
 // A failed turn still delivers rejections, but cannot start more host work.
 type hostLifetime struct {
-	deadline time.Time
-	timed    bool
-	frameCtx context.Context
-	stopped  atomic.Bool
+	// Count of outstanding goja subscriptions, protected by EventLoop.mu.
+	reactions uint64
+	deadline  time.Time
+	timed     bool
+	frameCtx  context.Context
+	stopped   atomic.Bool
 }
 
 type evalScope struct {

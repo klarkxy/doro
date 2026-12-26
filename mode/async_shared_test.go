@@ -1,0 +1,89 @@
+package mode_test
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/klarkxy/doro/mode"
+)
+
+func TestIsolatedAwaitPrecedesTimers(t *testing.T) {
+	s, err := mode.New(mode.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	_, err = s.Submit(t.Context(), mode.Request{Code: `
+		let release;
+		const shared = new Promise(r => { release = r });
+		const peer = shared.then(v => v + 1).then(v => v + 2);`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Submit(t.Context(), mode.Request{Code: `
+		const order = [];
+		setImmediate(() => order.push("timer"));
+		const ready = Promise.resolve("ready");
+		let reads = 0;
+		Object.defineProperty(ready, "constructor", { get() { reads++; return Promise } });
+		release(1);
+		order.push(await ready, reads);
+		await sleep(5);
+		[await peer, ...order].join("|")`, Timeout: time.Second})
+	if err != nil || got.Value != "4|ready|1|timer" {
+		t.Fatalf("isolated await: %+v err=%v", got, err)
+	}
+}
+
+func TestReadyAwaitPreservesOtherTurns(t *testing.T) {
+	for _, tc := range []struct{ name, code string }{
+		{"plain", `release("ok"); await 0; stop()`},
+		{"fulfilled", `release("ok"); await Promise.resolve(1); stop()`},
+		{"inside subscriber", `await Promise.resolve().then(async () => {
+			release("ok"); await 1; stop()
+		})`},
+		{"queued first", `const work = (async () => { await 1; stop() })(); release("ok"); await work`},
+		{"pending", `const work = (async () => { await shared; stop() })(); release("ok"); await work`},
+		{"rejected", `release("ok"); try { await Promise.reject(1) } catch { stop() }`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, err := mode.New(mode.Options{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Close()
+				_, err = s.Submit(t.Context(), mode.Request{Code: `
+					let release;
+					const shared = new Promise(r => { release = r }), seen = [];
+					const chain = shared.then(v => { seen.push(1); return v + "1" })
+						.then(v => { seen.push(2); return v + "2" })
+						.then(v => { seen.push(3); return v + "3" });`})
+				if err != nil {
+					t.Fatal(err)
+				}
+				stop := mode.NewSyncFunc("stop", func(ctx context.Context, _ []any) (any, error) {
+					s.InterruptTop()
+					<-ctx.Done()
+					return nil, ctx.Err()
+				})
+				got, err := s.Submit(t.Context(), mode.Request{
+					Code:   `function stop() { inputs.stop(); seen.push("late") }; ` + tc.code,
+					Inputs: map[string]any{"stop": stop}, Timeout: time.Second,
+				})
+				if !errors.Is(err, mode.ErrInterrupted) || got.SessionClosed {
+					t.Fatalf("soft interrupt: %+v err=%v", got, err)
+				}
+				got, err = s.Submit(t.Context(), mode.Request{
+					Code: `[await chain, await shared, ...seen].join("|")`, Timeout: time.Second,
+				})
+				if err != nil || got.Value != "ok123|ok|1|2|3" || len(got.BackgroundLogs) != 0 {
+					t.Fatalf("lost peer or replayed work: %+v err=%v", got, err)
+				}
+			})
+		})
+	}
+}

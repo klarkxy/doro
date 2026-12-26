@@ -51,7 +51,7 @@ const result = await Promise.race([tail, sleep(50).then(() => "pending")]);
 ## 另外两种时序
 
 - **等待期间超时**。第 2 轮仅提交 `await eval("(async () => { await shared; seen.push('late') })()")`，把 `start()` 移到第 3 轮开头。旧链得到 `ok123`，但已超时的动态函数仍写入了 `late`。改用 `await eval("shared.then(() => seen.push('late'))")` 时没有这次写入。
-- **等待方同步结算**。第 1 轮把声明 `trigger` 和 `shared` 的两行换成 `const shared = new Promise(r => { start = () => r("ok") })`。第 2 轮提交 `const task = (async () => { await shared; spin() })(); start(); await task`。此时普通提交也会留下 `1,2,entered` 和 `pending`。把 `task` 的初值换成 `eval("shared.then(spin)")`，实测得到 `ok123`。
+- **等待方同步结算**。第 1 轮把声明 `trigger` 和 `shared` 的两行换成 `const shared = new Promise(r => { start = () => r("ok") })`。第 2 轮提交 `const task = (async () => { await shared; spin() })(); start(); await task`。当前普通提交得到 `1,2,3,entered` 和 `ok123`。把 `task` 的初值换成 `eval("(async () => { await shared; spin() })()")`，仍会得到 `1,entered` 和 `pending`。
 
 ## 原因与测试边界
 

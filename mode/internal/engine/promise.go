@@ -68,11 +68,20 @@ func (l *EventLoop) consumeReactionInterrupt() bool {
 	return true
 }
 
-// The async tracker temporarily switches from the settling job's scope to
-// the subscriber. Called on the event loop while that reaction is running.
-func (l *EventLoop) inForeignBatch() bool {
-	n := len(l.asyncStack)
-	return n > 0 && l.asyncStack[n-1].prevExec.id != l.execScope.id
+// goja exposes registrations, not its job queue. A turn may just have
+// resolved another turn's Promise, even before the first reaction starts.
+// Only use the fast path when all outstanding subscriptions are ours.
+// A pending Promise or a reaction with no handler can conservatively keep
+// another turn on the isolated path. No Promise or callback is retained.
+func (l *EventLoop) mayShareBatch() bool {
+	for _, frame := range l.asyncStack {
+		if frame.prevExec.id != l.execScope.id {
+			return true
+		}
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.execScope.hosts == nil || l.pendingReactions != l.execScope.hosts.reactions
 }
 
 // An explicit await must resume normally even on rejection. Otherwise goja
@@ -136,7 +145,7 @@ func (r *Runtime) gateAwait(vm *goja.Runtime, arg goja.Value, checksResume bool)
 	// Explicit awaits recheck cancellation on resume, so ready values
 	// need no extra reaction. Rejections and implicit iterator awaits
 	// must stay gated because they can bypass the resume check.
-	inline := checksResume && !r.loop.inForeignBatch()
+	inline := checksResume && !r.loop.mayShareBatch()
 	if inline {
 		// Let goja read the original promise's constructor just once.
 		if _, ok := arg.(*goja.Object); !ok || isFulfilledPromise(arg) {
@@ -152,8 +161,8 @@ func (r *Runtime) gateAwait(vm *goja.Runtime, arg goja.Value, checksResume bool)
 		return src
 	}
 	gated, resolve, reject := vm.NewPromise()
-	onValue := func(rejected bool) goja.Value {
-		return vm.ToValue(func(c goja.FunctionCall) goja.Value {
+	onValue := func(rejected bool) func(goja.FunctionCall) goja.Value {
+		return func(c goja.FunctionCall) goja.Value {
 			if r.loop.currentScopeCanceled() {
 				return goja.Undefined()
 			}
@@ -172,19 +181,27 @@ func (r *Runtime) gateAwait(vm *goja.Runtime, arg goja.Value, checksResume bool)
 			}
 			// Settling the gate runs the native async continuation. Let
 			// another turn finish draining its batch before this can interrupt.
-			if r.loop.inForeignBatch() {
-				r.loop.RunWithScope(id, func(*goja.Runtime) {
-					if !r.loop.currentScopeCanceled() {
-						_ = settle(value)
-					}
+			deliver := func() {
+				if !r.loop.currentScopeCanceled() {
+					_ = settle(value)
+				}
+			}
+			if r.loop.mayShareBatch() {
+				r.loop.awaitJobs = append(r.loop.awaitJobs, func(*goja.Runtime) {
+					r.loop.WithScopeOnLoop(id, deliver)
 				})
 			} else {
-				r.loop.WithScopeOnLoop(id, func() { _ = settle(value) })
+				r.loop.WithScopeOnLoop(id, deliver)
 			}
 			return goja.Undefined()
-		})
+		}
 	}
-	if _, err := r.promiseThen(src, onValue(false), onValue(true)); err != nil {
+	if checksResume && isFulfilledPromise(src) {
+		// Promise.resolve already checked the constructor. Subscribing via
+		// then would run the species getter even for a ready native await.
+		value := src.Export().(*goja.Promise).Result()
+		onValue(false)(goja.FunctionCall{Arguments: []goja.Value{value}})
+	} else if _, err := r.promiseThen(src, vm.ToValue(onValue(false)), vm.ToValue(onValue(true))); err != nil {
 		panic(err)
 	}
 	return vm.ToValue(gated)

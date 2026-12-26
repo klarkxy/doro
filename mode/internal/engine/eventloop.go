@@ -97,7 +97,15 @@ type loopAsyncTracker struct {
 }
 
 func (t *loopAsyncTracker) Grab() any {
-	return asyncScope{id: t.l.CurrentExecScope(), hosts: t.l.execScope.hosts}
+	l := t.l
+	scope := asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts}
+	l.mu.Lock()
+	if scope.hosts != nil && !l.isScopeCanceledLocked(scope.id) {
+		scope.hosts.reactions++
+		l.pendingReactions++
+	}
+	l.mu.Unlock()
+	return scope
 }
 
 func (t *loopAsyncTracker) Resumed(v any) {
@@ -122,6 +130,7 @@ type EventLoop struct {
 	nextTimerID      int64
 	liveScopes       map[int64]*hostLifetime
 	canceledScopes   map[int64]struct{}
+	pendingReactions uint64
 	runningScope     int64
 	interruptSeq     uint64
 	activeInterrupts map[uint64]int64 // tok -> target scope (0 = global/unscoped)
@@ -136,6 +145,7 @@ type EventLoop struct {
 	inTimer              bool
 	execScope            asyncScope
 	asyncStack           []asyncScopeFrame
+	awaitJobs            []func(*goja.Runtime)
 	selfInterruptedScope int64
 
 	wakeupCh  chan struct{}
@@ -271,6 +281,10 @@ func (l *EventLoop) pushAsyncScope(scope asyncScope) {
 	prevExec := l.execScope
 	l.execScope = scope
 	l.mu.Lock()
+	if scope.hosts != nil && scope.hosts.reactions > 0 {
+		scope.hosts.reactions--
+		l.pendingReactions--
+	}
 	prevRunning := l.runningScope
 	l.runningScope = scope.id
 	l.mu.Unlock()
@@ -415,6 +429,10 @@ func (l *EventLoop) CancelScopeTimers(scope int64) int {
 	canceled := 0
 	l.mu.Lock()
 	l.canceledScopes[scope] = struct{}{}
+	if hosts := l.liveScopes[scope]; hosts != nil {
+		l.pendingReactions -= hosts.reactions
+		hosts.reactions = 0
+	}
 	for id, entry := range l.timers {
 		if entry.ownerScope == scope {
 			entry.canceled = true
@@ -677,9 +695,20 @@ func (l *EventLoop) run() {
 		l.mu.Lock()
 		if l.closing {
 			l.jobs = nil
+			l.awaitJobs = nil
 			l.closed = true
 			l.mu.Unlock()
 			return
+		}
+		// Finish isolated continuations before timers and other submissions.
+		// Each gets its own goja drain, so an interrupt cannot drop a peer.
+		if len(l.awaitJobs) != 0 {
+			job := l.awaitJobs[0]
+			l.awaitJobs[0] = nil
+			l.awaitJobs = l.awaitJobs[1:]
+			l.mu.Unlock()
+			l.runJobSafe(job)
+			continue
 		}
 		if len(l.jobs) == 0 {
 			l.mu.Unlock()

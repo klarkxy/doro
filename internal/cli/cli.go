@@ -531,6 +531,7 @@ func (a *App) runAgent(args []string) int {
 	modelCfg, modelErr := ResolveModelConfigWithOptions(ModelConfigOptions{
 		ConfigPath:           common.ConfigPath,
 		WorkDir:              explicitCLIWD,
+		WorkDirs:             common.EffectiveWorkDirs(""),
 		FallbackWorkDir:      effectiveWD,
 		Getenv:               a.getenv,
 		Protocol:             protocolFlag,
@@ -592,7 +593,7 @@ func (a *App) runAgent(args []string) int {
 		}
 	default:
 		// Explicit --config / DORO_CONFIG missing file or missing api_key, invalid JSON,
-		// workspace .doro.json forbidden api_key, invalid protocol, or `doro -p` without
+		// workspace .doro.json forbidden api_key / base_url, invalid protocol, or `doro -p` without
 		// model config all fail clearly with exit code 2.
 		return failConfig("%v", modelErr)
 	}

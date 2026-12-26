@@ -302,6 +302,7 @@ func (a *App) applyWorkspaceConfigWithFallback(m Mode, flags *CommonFlags, fallb
 	wsCfg, err := ResolveWorkspaceConfig(WorkspaceConfigOptions{
 		ConfigPath:      cfgPath,
 		WorkDir:         flags.PrimaryWorkDir(""),
+		WorkDirs:        flags.EffectiveWorkDirs(""),
 		FallbackWorkDir: fallbackWD,
 		Getenv:          a.getenv,
 	})

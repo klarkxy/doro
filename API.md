@@ -219,7 +219,7 @@ return report.slice(0, 5)
 
 ### Secrets 原则
 
-- **API key 不经过窗口（v0.1 见 [#81](https://github.com/klarkxy/doro/issues/81)）**：模型 API key 只能由用户级配置文件或环境变量提供；在读取模型配置的入口中，工作区 `.doro.json` 含非空 `api_key` 时启动报错并指路，`doro.set()` 拒绝 key 与 endpoint。v0.1 将 doro 自身模型 key（`DORO_API_KEY`、`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`OPENAI_API_KEY`、`GEMINI_API_KEY` 及当前生效配置的模型 key）从 `process.env` 与 `$`/`exec` 子进程环境中剔除（下游 stdio MCP 服务如需独立凭据由其显式配置传入，不隐式继承 doro 自身模型 key），并在宿主返回给窗口及出口结果、日志、错误、归档前将原值打码为 `***`（其他无关环境变量在 v0.1 保持原样）。在进程隔离（[#5](https://github.com/klarkxy/doro/issues/5)/[#7](https://github.com/klarkxy/doro/issues/7)）落地前，`exec`/`$` 不受 OS 沙箱约束，建议通过个人网关接入、让 doro 仅持有低价值本地令牌。
+- **API key 不经过窗口（v0.1 见 [#81](https://github.com/klarkxy/doro/issues/81)）**：模型网关与 API key 只能由用户级配置文件或环境变量提供；在读取模型配置的入口中，工作区 `.doro.json` 含 `api_key` 或 `base_url`（含空字符串）时启动报错并指路（`doro mcp` 等不读取模型配置的入口不受影响），`doro.set()` 拒绝 key 与 endpoint。v0.1 将 doro 自身模型 key（`DORO_API_KEY`、`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`OPENAI_API_KEY`、`GEMINI_API_KEY` 及当前生效配置的模型 key）从 `process.env` 与 `$`/`exec` 子进程环境中剔除（下游 stdio MCP 服务如需独立凭据由其显式配置传入，不隐式继承 doro 自身模型 key），并在宿主返回给窗口及出口结果、日志、错误、归档前将原值打码为 `***`（其他无关环境变量在 v0.1 保持原样）。在进程隔离（[#5](https://github.com/klarkxy/doro/issues/5)/[#7](https://github.com/klarkxy/doro/issues/7)）落地前，`exec`/`$` 不受 OS 沙箱约束，建议通过个人网关接入、让 doro 仅持有低价值本地令牌。
 - **完整 secrets（后续版本）**：规划只进不出的 `secrets` 对象与不透明句柄，以及通用敏感环境变量脱敏（[#82](https://github.com/klarkxy/doro/issues/82)）。
 - **内容过滤归个人网关**：会话文本与工具结果中的业务敏感内容过滤交给个人网关处理，doro 不做内容审查。
 

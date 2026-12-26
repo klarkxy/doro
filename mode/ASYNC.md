@@ -12,6 +12,20 @@
 
 延迟回调使用注册时所在轮次的 `inputs`。已结束轮次的日志、定时器异常和未处理拒绝进入有界的 `background_logs`，在下一次公开提交开始时取走。若它们在某轮等待期间产生，下一轮才收到。后台错误不会改写前台结果、`_` 或 `_error`。
 
+## 跨轮数据完整性
+
+异步宿主调用在发起轮次结束后才交付部分数据时，`run_code` 在公开提交结束前收取 `background_source_warnings`。每条都带原始 `turn_seq`，包括旧轮次的定时器和 Promise 回调后来发起的调用。当前轮等待旧 Promise 并只返回统计值时，也能收到等待期间产生的警告。若其他提交已经收取，重复等待不会重发。
+
+例如第 40 轮保存了分页请求，第 42 轮可能收到以下字段。
+
+```json
+{"background_source_warnings":[{"turn_seq":40,"source":"probe.page","reason":"limit","truncated":true,"next_offset":2,"hint":"Continue at offset 2."}]}
+```
+
+这条记录只说明第 40 轮的某次调用有后续数据。它不会触发收取轮次的 `source_warnings` 或输出 `truncated`。条目中 `truncated: false` 表示无法确认覆盖范围。后台每批独立保留前 8 个不同的「原轮次、警告」组合，未覆盖的调用计入 `background_source_warnings_dropped`。去重在脱敏前进行。内部初始化不收取，旧 VM 的待取记录不迁移。
+
+宿主仅为直接兑现原值的异步返回登记警告。若读取 `then` 抛错，或返回值被当作 thenable 接管，就没有原值交付凭据。数组元数据需要避开索引、原型属性、`length`、`then` 和 `toJSON`。冲突会使调用失败，正常的 `map`、`sort` 等方法仍可使用。
+
 ## 读取状态
 
 命名 MCP 窗口使用 `(await session.status()).background_activity`。独立窗口和 Host 桥接窗口可同步读取相同字段。Go 侧通过 `Session.BackgroundActivity()` 读取物理 VM 快照。查询本身不执行用户回调，也不消耗日志。
@@ -43,4 +57,5 @@
 - 已有覆盖包括 `TestSession_PerTurnInputsAliceBobAndConsoleSeparation`、`TestSession_PriorTurnTimerDoesNotPolluteNextTurnLogs`、`TestRuntime_UnhandledRejectionFiltering`、`TestSession_SoftInterruptCancelsTurnTimersAndIsolatesPromises` 和 `TestEventLoop_TerminateIdleAndRunningZeroLeaks`。
 - 新增 `TestMCPWindowCrossTurnPromise`、`TestMCPWindowReturnedPromiseKeepsForeground`、`TestMCPWindowDelayedErrorsStayInBackground` 通过 MCP 验证单次调用、跨轮归属、顺序和错误隔离。
 - 新增 `TestBackgroundCallKeepsOriginalDeadline`、`TestForegroundCallCannotCatchItsOwnTimeout` 和 `TestBackgroundActivity*` 用可控时钟覆盖截止时间、定时器、取消与迟到结果。
+- `TestBackgroundSourceWarningsBoundedByOrigin`、`TestMCPWindowBackgroundSourceWarnings` 和 `TestAsyncHostResultRequiresOriginalFulfillment` 覆盖原轮次、收取时机、脱敏限额和异步交付。
 - 新增 `TestMCPWindowBackgroundActivity`、`TestMCPWindowReclaimsBackgroundActivity`、`TestWindowBackgroundActivity` 和 `TestStatusWithoutObservableActivity` 覆盖窗口查询、回收和不可观测状态。

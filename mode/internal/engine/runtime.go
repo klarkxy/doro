@@ -241,6 +241,11 @@ type Runtime struct {
 	observeAwait     goja.Callable
 	modLoader        *moduleLoader
 
+	withDeliveryFrame  goja.Callable
+	arrayProto         *goja.Object
+	arrayReserved      map[string]bool
+	backgroundWarnings backgroundWarningBuffer
+
 	// Loop-goroutine-only metadata maps for help() and snapshot classification.
 	// nativeHostDocs holds permanent builtins and native module exports;
 	// inputHostDocs is a ring-evicted map for per-turn Request.Inputs HostFuncs
@@ -255,7 +260,6 @@ type Runtime struct {
 	misuseHints         []MisuseHint
 
 	turnSeq             atomic.Int64
-	scopeSeq            atomic.Int64
 	bootstrapSeq        atomic.Int64
 	turnLines           sync.Map // filename -> userLineCount (int)
 	pendingSyntheticErr atomic.Pointer[error]
@@ -563,7 +567,8 @@ const slotBootstrapJS = `(function(takePendingErr, protectReaction, passValue, p
     recordError: recordError,
     listHistory: listHistory,
     safeGetOwnDesc: safeGetOwnDesc,
-    safeOwnNames: safeOwnNames
+    safeOwnNames: safeOwnNames,
+    withDeliveryFrame: function(deliver) { deliver(); }
   };
 })`
 
@@ -783,6 +788,19 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 			initErr <- errors.New("await bootstrap is incomplete")
 			return
 		}
+		if r.withDeliveryFrame, ok = goja.AssertFunction(obj.Get("withDeliveryFrame")); !ok {
+			initErr <- errors.New("missing host delivery frame")
+			return
+		}
+		// Preserve the VM's original array and object API even if a script
+		// later deletes a method or changes the global constructors.
+		r.arrayProto = vm.NewArray().Prototype()
+		r.arrayReserved = map[string]bool{"then": true, "toJSON": true}
+		for p := r.arrayProto; p != nil; p = p.Prototype() {
+			for _, key := range p.GetOwnPropertyNames() {
+				r.arrayReserved[key] = true
+			}
+		}
 		if wVal := obj.Get("wrapAsyncIter"); wVal != nil {
 			if wFn, ok := goja.AssertFunction(wVal); ok {
 				r.wrapAsyncIterFn = wFn
@@ -940,10 +958,15 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 
 	var (
 		seq      int64
+		scopeID  int64
 		filename string
 	)
+	// Callbacks already carry their scope ID across turns. Use the public
+	// turn number directly so attribution needs no table of past scopes.
+	// Internal evaluations occupy a disjoint, non-public range.
 	if opts.Internal {
 		bootSeq := r.bootstrapSeq.Add(1)
+		scopeID = MaxSafeInteger + bootSeq
 		filename = fmt.Sprintf("<bootstrap-%d>", bootSeq)
 	} else {
 		seq, err = r.reserveTurn(opts.MinTurnSeq)
@@ -951,8 +974,8 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			return ExecResult{}, err
 		}
 		filename = fmt.Sprintf("turn-%d.js", seq)
+		scopeID = seq
 	}
-	scopeID := r.scopeSeq.Add(1)
 	attachSeq := func(e error) error {
 		if seq > 0 {
 			var ev *EvalError

@@ -1,9 +1,12 @@
 package engine
 
 import (
+	"fmt"
 	"math"
 	"slices"
 	"strconv"
+	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/dop251/goja"
@@ -12,7 +15,8 @@ import (
 // HostResult and *HostResult are optional HostFunc return envelopes.
 // A nil *HostResult becomes JS null with no receipt. Only Value is
 // delivered to JS. ArrayProperties adds non-enumerable, read-only properties
-// to a returned array. SourceWarning describes an incomplete upstream call,
+// to a returned array. Names that shadow its API or then/toJSON are
+// rejected. SourceWarning describes an incomplete upstream call,
 // independently of the JS return value and the output and console budgets.
 type HostResult struct {
 	Value           any
@@ -92,39 +96,92 @@ func prepareHostResult(value any, limits InputLimits, name string) (preparedValu
 	if len(warning.Source) > MaxSourceNameBytes || len(warning.Reason) > MaxSourceReasonBytes || len(warning.Hint) > MaxSourceHintBytes {
 		return preparedValue{}, nil, st.fail(ErrInputSizeExceeded, path, "source warning is too long")
 	}
+	// A short substring could otherwise retain an entire source buffer
+	// for as long as a background receipt waits for collection.
+	warning.Source = strings.Clone(warning.Source)
+	warning.Reason = strings.Clone(warning.Reason)
+	warning.Hint = strings.Clone(warning.Hint)
 	return pv, &warning, nil
 }
 
-// Both paths run on the event loop. Record only validated results delivered
-// to the owning scope, never detached work from another turn.
+// Check extensions as well as the immutable set of original names. Inspect
+// descriptors without invoking getters or Proxy traps. Fail closed if the
+// prototype chain cannot be inspected within the normal depth bound.
+func (r *Runtime) reservedArrayProperty(vm *goja.Runtime, name string) bool {
+	if r.arrayReserved[name] {
+		return true
+	}
+	for p, depth := r.arrayProto, 0; p != nil; p, depth = p.Prototype(), depth+1 {
+		if depth >= DefaultMaxInputDepth {
+			return true
+		}
+		if info := r.safeOwnPropDesc(vm, p, name); info.readErr != nil || info.exists {
+			return true
+		}
+	}
+	return false
+}
+
+// Synchronous calls deliver on return. Async calls pass a nil warning here
+// and confirm delivery separately, inside the Promise resolution frame.
 func (r *Runtime) deliverHostResult(vm *goja.Runtime, scope *evalScope, pv preparedValue, warning *SourceWarning) (goja.Value, error) {
 	value := r.materializeValue(vm, pv, nil, false)
 	if pv.kind == kindArray && len(pv.objVal) > 0 {
 		arr := value.ToObject(vm)
 		for _, prop := range pv.objVal {
+			if r.reservedArrayProperty(vm, prop.key) {
+				return nil, fmt.Errorf("%w: reserved or unverifiable array property %.80q", ErrUnsupportedType, prop.key)
+			}
 			v := r.materializeValue(vm, prop.val, nil, false)
 			if err := arr.DefineDataProperty(prop.key, v, goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE); err != nil {
 				return nil, err
 			}
 		}
 	}
-	if scope != nil && warning != nil {
-		scope.recordSourceWarning(*warning)
+	if warning != nil {
+		r.routeSourceWarning(scope, *warning)
 	}
 	return value, nil
 }
 
-func (s *evalScope) recordSourceWarning(w SourceWarning) {
+// resolve can run all awaiting JS, including sendOutcome, before returning
+// to Go. Keep a JS frame active to inspect *this* Promise before reactions
+// run. A throwing then getter rejects it, a callable then starts assimilation
+// and may deliver something entirely different. Neither confirms this value.
+func (r *Runtime) resolveHostResult(vm *goja.Runtime, scope *evalScope, promise *goja.Promise, resolve func(any) error, value goja.Value, warning *SourceWarning) {
+	if warning == nil {
+		_ = resolve(value)
+		return
+	}
+	deliver := vm.ToValue(func(goja.FunctionCall) goja.Value {
+		if err := resolve(value); err == nil && promise.State() == goja.PromiseStateFulfilled && promise.Result().SameAs(value) {
+			r.routeSourceWarning(scope, *warning)
+		}
+		return goja.Undefined()
+	})
+	_, _ = r.withDeliveryFrame(goja.Undefined(), deliver)
+}
+
+// Return false only for work that outlived its foreground response.
+// An interrupted scope must never produce a late receipt.
+func (s *evalScope) recordSourceWarning(w SourceWarning) bool {
 	s.hostMu.Lock()
 	defer s.hostMu.Unlock()
-	if s.aborted.Load() || s.outcomeSent.Load() || slices.Contains(s.sourceWarnings, w) {
-		return
+	if s.aborted.Load() {
+		return true
+	}
+	if s.outcomeSent.Load() {
+		return false
+	}
+	if slices.Contains(s.sourceWarnings, w) {
+		return true
 	}
 	if len(s.sourceWarnings) < maxSourceWarnings {
 		s.sourceWarnings = append(s.sourceWarnings, w)
 	} else {
 		s.sourceWarningsDropped++
 	}
+	return true
 }
 
 // An interrupt or Close can return while a synchronous handler is still on
@@ -135,4 +192,52 @@ func (s *evalScope) takeSourceWarnings(result *ExecResult) {
 	s.outcomeSent.Store(true)
 	result.SourceWarnings, s.sourceWarnings = s.sourceWarnings, nil
 	result.SourceWarningsDropped = s.sourceWarningsDropped
+}
+
+// BackgroundSourceWarning identifies the original public turn of a late
+// delivery. The submission collecting this receipt may be unrelated.
+type BackgroundSourceWarning struct {
+	TurnSeq int64 `json:"turn_seq"`
+	SourceWarning
+}
+
+type backgroundWarningBuffer struct {
+	mu      sync.Mutex
+	entries []BackgroundSourceWarning
+	dropped int
+}
+
+func (r *Runtime) routeSourceWarning(scope *evalScope, warning SourceWarning) {
+	if (scope != nil && scope.recordSourceWarning(warning)) || r.closed.Load() {
+		return
+	}
+	// Timers and Promise reactions can initiate calls after unregisterScope.
+	// Both sync delivery and async withAsyncScope retain the initiating ID.
+	seq := r.loop.CurrentExecScope()
+	if seq <= 0 || seq > MaxSafeInteger {
+		return
+	}
+	entry := BackgroundSourceWarning{TurnSeq: seq, SourceWarning: warning}
+	b := &r.backgroundWarnings
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if slices.Contains(b.entries, entry) {
+		return
+	}
+	if len(b.entries) < maxSourceWarnings {
+		b.entries = append(b.entries, entry)
+	} else {
+		b.dropped++
+	}
+}
+
+// DrainBackgroundSourceWarnings hands off a bounded snapshot, including
+// deliveries that occurred while the caller was awaiting a saved Promise.
+func (r *Runtime) DrainBackgroundSourceWarnings() ([]BackgroundSourceWarning, int) {
+	b := &r.backgroundWarnings
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	entries, dropped := b.entries, b.dropped
+	b.entries, b.dropped = nil, 0
+	return entries, dropped
 }

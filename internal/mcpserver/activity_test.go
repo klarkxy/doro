@@ -79,7 +79,7 @@ func testReclaimActivity(t *testing.T, action string) {
 		"late": mode.NewFunc("probe.late", func(ctx context.Context, _ []any) (any, error) {
 			started <- ctx
 			<-release
-			return "late", nil
+			return mode.HostResult{Value: "late", SourceWarning: &mode.SourceWarning{Source: "old"}}, nil
 		}),
 		"mark": mode.NewSyncFunc("probe.mark", func(context.Context, []any) (any, error) {
 			marks.Add(1)
@@ -137,7 +137,9 @@ func testReclaimActivity(t *testing.T, action string) {
 	finish()
 	time.Sleep(2 * time.Second)
 	synctest.Wait()
-	c.want(t, "recycle", readActivity, "idle|0|0|0|4")
+	if after := c.run(t, "recycle", readActivity); after.Result != "idle|0|0|0|4" || len(after.BackgroundSourceWarnings) != 0 {
+		t.Fatalf("previous VM leaked work or warnings: %+v", after)
+	}
 	if got := marks.Load(); got != 0 {
 		t.Fatalf("old callbacks ran after VM release: %d", got)
 	}

@@ -501,12 +501,12 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 			}
 
 			scheduleSettle(func(vm *goja.Runtime) {
-				value, err := r.deliverHostResult(vm, ownerScope, retNode, warning)
+				value, err := r.deliverHostResult(vm, ownerScope, retNode, nil)
 				if err != nil {
 					_ = reject(newJSHostError(vm, name, err))
 					return
 				}
-				_ = resolve(value)
+				r.resolveHostResult(vm, ownerScope, promise, resolve, value, warning)
 			})
 		}()
 

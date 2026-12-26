@@ -174,7 +174,8 @@ func needsPreRewriteValidation(stmts []ast.Statement) bool {
 }
 
 func rewriteTopLevel(fnLit *ast.FunctionLiteral) {
-	fnLit.ParameterList.List[4].Target.(*ast.Identifier).Name = awaitGuardName
+	const guardParam = "<doro:await-argument>"
+	fnLit.ParameterList.List[4].Target.(*ast.Identifier).Name = guardParam
 	body := fnLit.Body.List
 
 	// Determine the last meaningful (non-empty) statement index in the original body.
@@ -282,6 +283,15 @@ func rewriteTopLevel(fnLit *ast.FunctionLiteral) {
 	var finalList []ast.Statement
 	finalList = append(finalList, directives...)
 	anchor := fnLit.Body.LeftBrace
+	// Sloppy-mode arguments[4] aliases the wrapper parameter. Capture it
+	// after directives and before any user code can replace that argument.
+	finalList = append(finalList, &ast.LexicalDeclaration{
+		Idx: anchor, Token: token.CONST,
+		List: []*ast.Binding{{
+			Target:      &ast.Identifier{Name: awaitGuardName, Idx: anchor},
+			Initializer: &ast.Identifier{Name: guardParam, Idx: anchor},
+		}},
+	})
 	for _, name := range varNames {
 		finalList = append(finalList, makeVarCallStmt(anchor, name))
 	}

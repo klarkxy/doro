@@ -128,6 +128,8 @@ type EventLoop struct {
 	timers           map[int64]*timerEntry
 	nextTimerID      int64
 	liveScopes       map[int64]*hostLifetime
+	background       scopeActivity
+	unconfirmedCalls int
 	canceledScopes   map[int64]struct{}
 	pendingReactions uint64
 	runningScope     int64
@@ -228,7 +230,11 @@ func (l *EventLoop) LeaveScope(scope int64) {
 		return
 	}
 	l.mu.Lock()
-	delete(l.liveScopes, scope)
+	if live := l.liveScopes[scope]; live != nil {
+		l.background.timers += live.activity.timers
+		l.background.calls += live.activity.calls
+		delete(l.liveScopes, scope)
+	}
 	l.mu.Unlock()
 }
 
@@ -427,19 +433,18 @@ func (l *EventLoop) RunOnLoop(fn func(*goja.Runtime)) bool {
 	return true
 }
 
-// CancelScopeTimers cancels and removes all pending timers/immediates owned by scope,
-// including one-shot timers or immediates already queued behind a running turn.
-// Returns the number of registered timers canceled.
-func (l *EventLoop) CancelScopeTimers(scope int64) int {
+// CancelScope discards pending timers, queued callbacks and host settlements
+// for the interrupted turn. The runtime separately cancels the Go handlers.
+func (l *EventLoop) CancelScope(scope int64) {
 	if scope <= 0 {
-		return 0
+		return
 	}
-	canceled := 0
 	l.mu.Lock()
 	l.canceledScopes[scope] = struct{}{}
 	if hosts := l.liveScopes[scope]; hosts != nil {
 		l.pendingReactions -= hosts.reactions
 		hosts.reactions = 0
+		l.abandonCallsLocked(&hosts.activity)
 	}
 	for id, entry := range l.timers {
 		if entry.ownerScope == scope {
@@ -447,12 +452,10 @@ func (l *EventLoop) CancelScopeTimers(scope int64) int {
 			if entry.timer != nil {
 				entry.timer.Stop()
 			}
-			delete(l.timers, id)
-			canceled++
+			l.removeTimerLocked(id)
 		}
 	}
 	l.mu.Unlock()
-	return canceled
 }
 
 // Called on the loop while the async tracker holds the reaction's scope.
@@ -596,12 +599,16 @@ func (l *EventLoop) TerminateTimeout(wait time.Duration) bool {
 	if !l.closing {
 		l.closing = true
 		close(l.closingCh)
+		l.abandonCallsLocked(&l.background)
+		for _, live := range l.liveScopes {
+			l.abandonCallsLocked(&live.activity)
+		}
 		for id, entry := range l.timers {
 			entry.canceled = true
 			if entry.timer != nil {
 				entry.timer.Stop()
 			}
-			delete(l.timers, id)
+			l.removeTimerLocked(id)
 		}
 		l.jobs = nil
 		// Interrupt while holding l.mu so ClearInterruptIfActive cannot race and clear it.
@@ -777,7 +784,7 @@ func (l *EventLoop) scheduleTimer(call goja.FunctionCall, interval bool) goja.Va
 		fn:         cb,
 		args:       args,
 	}
-	l.timers[id] = entry
+	l.registerTimerLocked(entry)
 	entry.timer = time.AfterFunc(delay, func() {
 		l.fireTimer(id, entry)
 	})
@@ -813,7 +820,7 @@ func (l *EventLoop) jsSetImmediate(call goja.FunctionCall) goja.Value {
 		fn:         cb,
 		args:       args,
 	}
-	l.timers[id] = entry
+	l.registerTimerLocked(entry)
 	l.jobs = append(l.jobs, func(*goja.Runtime) {
 		l.execTimer(id, entry)
 	})
@@ -834,7 +841,7 @@ func (l *EventLoop) jsClearTimer(call goja.FunctionCall) goja.Value {
 		if entry.timer != nil {
 			entry.timer.Stop()
 		}
-		delete(l.timers, id)
+		l.removeTimerLocked(id)
 	}
 	l.mu.Unlock()
 	return goja.Undefined()
@@ -843,7 +850,7 @@ func (l *EventLoop) jsClearTimer(call goja.FunctionCall) goja.Value {
 func (l *EventLoop) fireTimer(id int64, entry *timerEntry) {
 	l.mu.Lock()
 	if l.closing || l.closed || entry.canceled || l.isScopeCanceledLocked(entry.ownerScope) {
-		delete(l.timers, id)
+		l.removeTimerLocked(id)
 		l.mu.Unlock()
 		return
 	}
@@ -855,7 +862,7 @@ func (l *EventLoop) fireTimer(id int64, entry *timerEntry) {
 }
 
 // ScheduleCallback schedules a one-shot Go callback on the event loop after delay,
-// owned by ownerScope so CancelScopeTimers(ownerScope) and Terminate() cancel it cleanly
+// owned by ownerScope so CancelScope(ownerScope) and Terminate() cancel it cleanly
 // without leaking timers. Returns false if the loop is closing or ownerScope is canceled.
 func (l *EventLoop) ScheduleCallback(ownerScope int64, delay time.Duration, fn func(*goja.Runtime)) bool {
 	if fn == nil {
@@ -877,7 +884,7 @@ func (l *EventLoop) ScheduleCallback(ownerScope int64, delay time.Duration, fn f
 		delay:      delay,
 		goFn:       fn,
 	}
-	l.timers[id] = entry
+	l.registerTimerLocked(entry)
 	entry.timer = time.AfterFunc(delay, func() {
 		l.fireTimer(id, entry)
 	})
@@ -888,14 +895,19 @@ func (l *EventLoop) ScheduleCallback(ownerScope int64, delay time.Duration, fn f
 func (l *EventLoop) execTimer(id int64, entry *timerEntry) {
 	l.mu.Lock()
 	if l.closing || l.closed || entry.canceled || l.isScopeCanceledLocked(entry.ownerScope) {
-		delete(l.timers, id)
+		l.removeTimerLocked(id)
 		l.mu.Unlock()
 		return
 	}
-	if !entry.interval {
-		delete(l.timers, id)
-	}
 	l.mu.Unlock()
+	if !entry.interval {
+		// Count a one-shot (including an immediate) until its callback exits.
+		defer func() {
+			l.mu.Lock()
+			l.removeTimerLocked(id)
+			l.mu.Unlock()
+		}()
+	}
 
 	// Mapping an exception can invoke getters, toString or more JS. Keep
 	// the timer's lifetime through that work, including for setImmediate.
@@ -920,7 +932,7 @@ func (l *EventLoop) execTimer(id int64, entry *timerEntry) {
 
 	l.mu.Lock()
 	if l.closing || l.closed || entry.canceled || l.isScopeCanceledLocked(entry.ownerScope) {
-		delete(l.timers, id)
+		l.removeTimerLocked(id)
 		l.mu.Unlock()
 		return
 	}

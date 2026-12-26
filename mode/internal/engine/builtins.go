@@ -207,9 +207,8 @@ func (r *Runtime) installBuiltins(vm *goja.Runtime) {
 		}
 
 		var ownerScope *evalScope
-		var ownerSeq int64
+		ownerSeq := r.loop.CurrentExecScope()
 		if !r.loop.IsBackgroundExecution() {
-			ownerSeq = r.loop.CurrentExecScope()
 			ownerScope = r.getScope(ownerSeq)
 		}
 		if ownerScope != nil && ownerScope.aborted.Load() {
@@ -254,8 +253,9 @@ func (r *Runtime) installBuiltins(vm *goja.Runtime) {
 		if !r.loop.IsBackgroundExecution() {
 			seq := r.loop.CurrentExecScope()
 			if scope := r.getScope(seq); scope != nil {
+				// Cancel before publishing the exit result can release this scope.
+				r.loop.CancelScope(seq)
 				scope.triggerExit(code)
-				r.loop.CancelScopeTimers(seq)
 				scope.cancelHostCalls()
 				r.loop.SelfInterrupt(seq, exitInterrupt{code: code})
 			}

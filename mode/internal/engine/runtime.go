@@ -21,6 +21,7 @@ const DefaultInterruptGrace = 150 * time.Millisecond
 // hostLifetime stays reachable through pending callbacks after unregisterScope.
 // A failed turn still delivers rejections, but cannot start more host work.
 type hostLifetime struct {
+	activity scopeActivity // protected by EventLoop.mu until LeaveScope
 	// Count of outstanding goja subscriptions, protected by EventLoop.mu.
 	reactions uint64
 	deadline  time.Time
@@ -1076,7 +1077,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		if intTok == 0 {
 			interrupted.Store(true)
 			scope.aborted.Store(true)
-			r.loop.CancelScopeTimers(scopeID)
+			r.loop.CancelScope(scopeID)
 			intTok = r.loop.BeginInterruptForScope(scopeID, cause)
 			cancelHosts = true
 		}
@@ -1180,7 +1181,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			interrupted.Store(true)
 			completed = true
 			intMu.Unlock()
-			r.loop.CancelScopeTimers(scopeID)
+			r.loop.CancelScope(scopeID)
 			scope.cancelHostCalls()
 			sendOutcome(outcome{
 				res: ExecResult{TurnSeq: seq},

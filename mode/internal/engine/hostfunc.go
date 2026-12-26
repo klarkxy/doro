@@ -463,12 +463,16 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 			}
 		}
 		promise, resolve, reject := vm.NewPromise()
+		if !r.loop.beginHostCall(origin.id) {
+			cleanup()
+			return vm.ToValue(promise)
+		}
 		scheduleSettle := func(fn func(*goja.Runtime)) {
 			if ownerScope != nil && ownerScope.aborted.Load() {
 				return
 			}
 			r.loop.RunOnLoop(func(vm *goja.Runtime) {
-				if ownerScope.canSettleHostCall() {
+				if !r.closed.Load() && ownerScope.canSettleHostCall() && r.loop.settleHostCall(origin.id) {
 					r.loop.withAsyncScope(origin, func() { fn(vm) })
 				}
 			})

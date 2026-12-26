@@ -400,13 +400,49 @@ func (w *workspace) fsRead(ctx context.Context, args []any) (any, error) {
 
 func readRedactedBounded(ctx context.Context, r io.Reader, maxBytes int, secrets *SecretScrubber) (string, bool, error) {
 	lookahead := secrets.MaxSecretLen()
+	if lookahead == 0 {
+		target := maxBytes + 1
+		if target < 1 {
+			target = 1
+		}
+		var out []byte
+		chunk := make([]byte, min(64*1024, max(4096, target)))
+		hitEOF := false
+		for len(out) < target {
+			if err := ctx.Err(); err != nil {
+				return "", false, err
+			}
+			want := min(len(chunk), target-len(out))
+			n, err := r.Read(chunk[:want])
+			if n > 0 {
+				out = append(out, chunk[:n]...)
+			}
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					hitEOF = true
+					break
+				}
+				return "", false, err
+			}
+		}
+		truncated := !hitEOF
+		if len(out) > maxBytes {
+			out = truncateUTF8Bytes(out, maxBytes)
+			truncated = true
+		}
+		return string(out), truncated, nil
+	}
+
 	rawCap := min(int64(hardReadMaxBytes)+int64(lookahead)+1, int64(maxBytes)*4+int64(lookahead)+4096)
 	if rawCap < int64(maxBytes)+int64(lookahead)+1 {
 		rawCap = int64(maxBytes) + int64(lookahead) + 1
 	}
 
-	var buf bytes.Buffer
-	chunk := make([]byte, min(64*1024, max(4096, maxBytes+lookahead+1)))
+	chunkSize := min(int64(max(64*1024, lookahead*2)), rawCap)
+	chunk := make([]byte, chunkSize)
+	var out []byte
+	var pending []byte
+	var totalRawRead int64
 	hitEOF := false
 	hitCap := false
 
@@ -414,18 +450,24 @@ func readRedactedBounded(ctx context.Context, r io.Reader, maxBytes int, secrets
 		if err := ctx.Err(); err != nil {
 			return "", false, err
 		}
-		redacted := secrets.Redact(buf.String())
-		if len(redacted) > maxBytes {
+		if len(out) > maxBytes {
 			break
 		}
-		if int64(buf.Len()) >= rawCap {
+		if totalRawRead >= rawCap {
 			hitCap = true
 			break
 		}
-		want := int(min(int64(len(chunk)), rawCap-int64(buf.Len())))
+		want := int(min(int64(len(chunk)), rawCap-totalRawRead))
 		n, err := r.Read(chunk[:want])
 		if n > 0 {
-			buf.Write(chunk[:n])
+			totalRawRead += int64(n)
+			pending = append(pending, chunk[:n]...)
+			var consumed int
+			out, consumed = secrets.appendRedactedWindowPrefix(out, pending, lookahead)
+			if consumed > 0 {
+				remaining := copy(pending, pending[consumed:])
+				pending = pending[:remaining]
+			}
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
@@ -436,17 +478,19 @@ func readRedactedBounded(ctx context.Context, r io.Reader, maxBytes int, secrets
 		}
 	}
 
-	redactedStr := secrets.Redact(buf.String())
-	if hitCap && !hitEOF {
-		redactedStr = secrets.RedactTrailingPrefix(redactedStr)
+	if len(out) <= maxBytes && len(pending) > 0 {
+		tail := secrets.Redact(string(pending))
+		if hitCap && !hitEOF {
+			tail = secrets.RedactTrailingPrefix(tail)
+		}
+		out = append(out, tail...)
 	}
-	redacted := []byte(redactedStr)
 	truncated := !hitEOF
-	if len(redacted) > maxBytes {
-		redacted = truncateUTF8Bytes(redacted, maxBytes)
+	if len(out) > maxBytes {
+		out = truncateUTF8Bytes(out, maxBytes)
 		truncated = true
 	}
-	return string(redacted), truncated, nil
+	return string(out), truncated, nil
 }
 
 func readLineRange(ctx context.Context, r io.Reader, startLine, endLine, maxBytes int, numbered bool, secrets *SecretScrubber) (string, bool, error) {

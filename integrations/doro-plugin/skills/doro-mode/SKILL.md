@@ -102,16 +102,25 @@ const changed = await $`git status --short`.lines();
 ({ count: changed.length, sample: changed.slice(0, 10) });
 ```
 
-```js
-// 3. Cross-turn drill-down in a named session (turn 1 stores data; turn 2 slices it)
-// Turn 1 (session: "log-audit"):
-const fs = require("fs");
-const chunk = await fs.read("app.jsonl");
-if (chunk.truncated) throw new Error("Partial file. Read smaller line ranges before parsing.");
-const rows = chunk.content.split(/\r?\n/).filter(s => s.trim()).map(s => JSON.parse(s));
-({ total: rows.length, errors: rows.filter(r => r.level === "error").length });
-// Turn 2 (session: "log-audit"):
-rows.filter(r => r.level === "error").slice(0, 5).map(r => ({ time: r.time, type: r.type }));
+In a named window such as `log-audit`, keep the rows and return counts and a small sample. Check the source flag before parsing. A truncated MCP preview only describes the JS value that left the window.
+
+```js log-summary
+const rows = await (async () => {
+  const chunk = await require("fs").read("app.jsonl")
+  if (chunk.truncated) throw Error("Partial file. Read smaller line ranges before parsing.")
+  return chunk.content.split(/\r?\n/).filter(s => s.trim()).map(s => JSON.parse(s))
+})()
+return {
+  total: rows.length,
+  errors: rows.filter(r => r.level === "error").length,
+  sample: rows.slice(0, 2).map(r => r.time)
+}
+```
+
+After a successful first turn, reuse its `session_id` to inspect errors without reading the file again. Here `rows` holds the data and the numbered result holds the summary.
+
+```js log-slice
+rows.filter(r => r.level === "error").slice(0, 5).map(r => ({ time: r.time, type: r.type }))
 ```
 
 ## 4. Sessions, Parallel Swarms & Archive Wake-Up
@@ -195,4 +204,4 @@ Expect `rows` restored, `total` skipped and the recomputed sum `32`. Neither
 
 - Default per-call timeout is `120s` with **soft interrupt** (partial state may have changed while variables normally survive; if a stuck synchronous call exceeds interrupt grace, the VM is hard-destroyed with `session_closed: true` and the next call rebuilds a fresh session). Override per call with `timeout_ms` (e.g. `timeout_ms: 300000`, or `timeout_ms: 0` for unlimited).
 - For `timeout` or `interrupted`, inspect `state_partial`, `notice` and `session_closed`. Verify surviving variables before continuing. A soft interrupt does not roll back changes.
-- MCP responses default to 64 KiB for results and 32 KiB for logs. For a truncated response in a live named VM, use the suggested `_n` or a named variable in the next turn to slice or summarize the full value. This cannot recover bytes omitted by `fs.read` itself. After a reset or wake, inspect `session.history()` for prior turns and `session.archive()` for restorable bindings.
+- MCP responses default to 64 KiB for results and 32 KiB for logs. For a truncated response in a live named VM, use the suggested `_n` or a named variable in the next turn to slice or summarize the saved JS value. Check `page.truncated` on the original `fs.read` result before aggregating. A window can only retain the bytes the host delivered. After a reset or wake, inspect `session.history()` for prior turns and `session.archive()` for restorable bindings.

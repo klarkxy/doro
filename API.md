@@ -168,11 +168,15 @@ bad.map(row => row.name)
 | --- | --- | --- |
 | 执行期限 | **窗口不内置默认超时**，由前端传入 `ctx` / `timeout_ms` | TUI / `run` 无超时；内置 Agent 30s；`doro mcp` 默认 **120s**（支持单次覆盖与 `--timeout 0`） |
 | JS 调用栈 | `MaxCallStackSize = 1024`（真死递归返回可恢复 `RangeError`） | — |
-| 跨边界数据（`InputLimits`） | `32 MiB` / 深度 `128`（CLI/JSON 配置支持 `0` 不限；Go 结构体零值走默认） | `doro mcp` 结果默认 `64 KiB`、日志 `32 KiB`，截断提示在当前活 VM 的 `_n` 取完整值 |
+| 跨边界数据（`InputLimits`） | `32 MiB` / 深度 `128`（CLI/JSON 配置支持 `0` 不限；Go 结构体零值走默认） | `doro mcp` 结果默认 `64 KiB`、前后台日志各 `32 KiB`，截断时按回执回读当前 VM 的 JS 值 |
 | CommonJS `ModuleLimits` | 深度 `64` / 模块数 `512` / 总源码 `32 MiB` | — |
 | 文件与检索（`fs.*`） | `fs.read` 默认 `4 MiB` / 硬顶 `32 MiB`；`fs.list` 默认 `2000` / 硬顶 `50000` 项；`fs.grep` 默认 `500` 条 / 单文件扫描 `16 MiB` | TUI 按终端高度折叠，提示 `session.show(n)` / `_n` |
-| 命令执行（`exec` / `$`） | 不设固定时间硬顶（跟随外层 `ctx` 或显式 `timeoutMs`）；单流 stdout/stderr 默认 `4–8 MiB` / 硬顶 `32 MiB` | 同上 |
+| 命令执行（`exec` / `$`） | 不设固定时间硬顶（跟随外层 `ctx` 或显式 `timeoutMs`）；stdout/stderr 每个流默认 `4 MiB` / 硬顶 `32 MiB` | 同上 |
 | 下游 MCP 桥接 | `maxMCPResultBytes` 默认 `16 MiB`（可配置） | 同上 |
+
+### MCP 大结果回读
+
+`run_code` 返回的顶层 `truncated` 只描述 JS 结果预览。宿主读取是否取全、前后台日志是否超限、外层客户端是否转存需要分别核对。命名窗口的 `notice` 会在预览截断时指出可用引用或失效原因，并在能够确定时给出 JS 值的总量和取样范围。字符串范围按 UTF-16 码元计算，数组范围按元素计算。优先保留命名变量，在窗口内计算后只返回需要的部分。详见[回读、分批与输出预算实测](integrations/large-results.md)。
 
 ## 6. 异步观察操作（后续扩展）
 

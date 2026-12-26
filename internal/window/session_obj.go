@@ -233,6 +233,7 @@ func (w *Window) sessionStatus() (map[string]any, error) {
 		},
 		"color": w.renderer.ColorEnabled(),
 	}
+	activity := mode.BackgroundActivity{State: "stopped"}
 	if ctrl != nil {
 		view, err := ctrl.Status()
 		if err != nil {
@@ -242,9 +243,18 @@ func (w *Window) sessionStatus() (map[string]any, error) {
 		out["state"] = string(view.State)
 		out["vm_generation"] = view.VMGeneration
 		out["has_archive"] = view.HasArchive
+		activity = view.BackgroundActivity
 		if view.CWD != "" {
 			out["cwd"] = view.CWD
 		}
+	} else if sess != nil {
+		activity = sess.BackgroundActivity()
+	}
+	out["background_activity"] = map[string]any{
+		"state":             activity.State,
+		"timers":            activity.Timers,
+		"pending_calls":     activity.PendingCalls,
+		"unconfirmed_calls": activity.UnconfirmedCalls,
 	}
 	return out, nil
 }

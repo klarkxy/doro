@@ -7,11 +7,6 @@ import (
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
-type discoveryRange struct {
-	module string
-	first  int
-}
-
 // Resolve against the same public scope as search. Static natives are live,
 // whereas a wrapper's startup list is authoritative even for a known ID.
 // Neither path needs a package rescan or an export enumeration.
@@ -105,13 +100,15 @@ func (m *moduleLoader) lookupCapability(scope *evalScope, id string) (modules.Ca
 				}
 				if op.Source == source && op.Name == member {
 					c.add(name, op)
-					return
+					if len(c.items) != 0 {
+						return
+					}
 				}
 			}
 		}
 		find(0)
-		if hint := m.discoveryHint; len(c.items) == 0 && hint.module == name && hint.first < len(ops) && len(ops) > maxCatalogScan {
-			find(max(hint.first, maxCatalogScan))
+		if first, ok := m.discoveryHints[id]; ok && len(c.items) == 0 && first < len(ops) && len(ops) > maxCatalogScan {
+			find(max(first, maxCatalogScan))
 		}
 	}
 	if len(c.items) == 1 && c.items[0].ID == id {

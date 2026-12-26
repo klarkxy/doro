@@ -47,7 +47,7 @@ type moduleLoader struct {
 	cachedPackages     []modules.ModuleInfo
 	hasCachedAvailable bool
 	cache              map[string]*cjsModule
-	discoveryHint      discoveryRange
+	discoveryHints     map[string]int
 	loadedPackages     map[string]string
 	resolvedIDs        map[resolveKey]string
 	loading            []string

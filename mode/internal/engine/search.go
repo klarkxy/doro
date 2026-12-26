@@ -123,37 +123,40 @@ func matchRank(c modules.Capability, raw, q string, terms []string) int {
 	return 1
 }
 
+// A hit contains only the fields needed for ordering and a snapshot index.
+// Oversized providers use the same order before applying the item limit.
+type catalogHit struct {
+	i, rank, priority int
+	id                string
+}
+
+func compareHits(a, b catalogHit) int {
+	if a.rank != b.rank {
+		return cmp.Compare(b.rank, a.rank)
+	}
+	if a.priority != b.priority {
+		return cmp.Compare(b.priority, a.priority)
+	}
+	return strings.Compare(a.id, b.id)
+}
+
 func searchPage(vm *goja.Runtime, index catalogIndex, query string, offset int) goja.Value {
 	q := strings.ToLower(strings.TrimSpace(query))
 	terms := strings.Fields(q)
-	type match struct{ i, rank int }
-	var matches []match
-	partial := index.partial
+	var matches []catalogHit
 	for i, c := range index.items {
 		if index.scope.catalogCanceled() {
 			return goja.Undefined()
 		}
-		if c.Status == "incomplete" || c.Status == "offline" {
-			partial = true
-		}
 		if rank := matchRank(c, query, q, terms); rank > 0 {
-			matches = append(matches, match{i, rank})
+			matches = append(matches, catalogHit{i, rank, c.Priority, c.ID})
 		}
 	}
 	if index.scope.catalogCanceled() {
 		return goja.Undefined()
 	}
 	// Sort only hits. There is no need to sort the full VM catalog first.
-	slices.SortFunc(matches, func(a, b match) int {
-		if a.rank != b.rank {
-			return cmp.Compare(b.rank, a.rank)
-		}
-		x, y := index.items[a.i], index.items[b.i]
-		if x.Priority != y.Priority {
-			return cmp.Compare(y.Priority, x.Priority)
-		}
-		return strings.Compare(x.ID, y.ID)
-	})
+	slices.SortFunc(matches, compareHits)
 	if index.scope.catalogCanceled() {
 		return goja.Undefined()
 	}
@@ -167,6 +170,9 @@ func searchPage(vm *goja.Runtime, index catalogIndex, query string, offset int) 
 	}
 	for _, hit := range matches[start:stop] {
 		c := index.items[hit.i]
+		if index.hints != nil && c.Module == index.deepModule {
+			index.hints[c.ID] = index.start.at
+		}
 		row := vm.CreateObject(nil)
 		put(row, "id", c.ID)
 		put(row, "name", c.Name)
@@ -182,7 +188,7 @@ func searchPage(vm *goja.Runtime, index catalogIndex, query string, offset int) 
 	_ = list.DefineDataProperty("then", goja.Undefined(), goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_FALSE)
 	put(out, "matches", list)
 	put(out, "total", len(matches))
-	put(out, "partial", partial)
+	put(out, "partial", index.partial)
 	put(out, "truncated", stop < len(matches))
 	if stop < len(matches) {
 		put(out, "nextOffset", stop)

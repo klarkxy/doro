@@ -21,12 +21,20 @@ type Capability struct {
 	Operation
 }
 
+// NativeCatalogCount detects additions because StaticRegistry only supports
+// registering and replacing native modules. Replacements keep the same name.
+func NativeCatalogCount(r *StaticRegistry) int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return len(r.native)
+}
+
 // NativeCatalogInfo takes a lightweight snapshot without copying exports
 // or consulting a SourceLoader. canceled must only check the execution flag.
 func NativeCatalogInfo(r *StaticRegistry, canceled func() bool) map[string]ModuleInfo {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	out := make(map[string]ModuleInfo)
+	out := make(map[string]ModuleInfo, len(r.native))
 	for name, mod := range r.native {
 		if canceled() {
 			return nil

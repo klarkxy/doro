@@ -132,6 +132,19 @@ func TestCatalogPackageShadowingUsesTopLevelResolution(t *testing.T) {
 	}
 }
 
+func TestCatalogRefreshesLateStaticNamesAndReplacements(t *testing.T) {
+	r := mode.NewStaticRegistry(nil)
+	s := catalogSession(t, r)
+	for _, desc := range []string{"first", "second"} {
+		if err := r.RegisterNativeWithDescription("late", desc, nil); err != nil {
+			t.Fatal(err)
+		}
+		if got := catalogEval(t, s, `help.search("module:late:late").matches[0].summary`); got != desc {
+			t.Fatalf("got %v after registering %q", got, desc)
+		}
+	}
+}
+
 func TestCatalogTracksLoadedRegistrationAndLiveDiscovery(t *testing.T) {
 	r := mode.NewStaticRegistry(nil)
 	register := func(version string, operation *string) {

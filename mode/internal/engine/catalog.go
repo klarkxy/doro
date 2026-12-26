@@ -48,6 +48,7 @@ type catalogIndex struct {
 	filter  func(modules.Capability) bool
 	scanned int
 	bounded bool
+	static  bool
 	partial bool
 }
 
@@ -71,7 +72,23 @@ func (m *moduleLoader) capabilities(query string, start catalogCursor) catalogIn
 		terms := strings.Fields(q)
 		c.filter = func(item modules.Capability) bool { return matchRank(item, query, q, terms) > 0 }
 	}
-	visible := m.availableInfos(scope)
+	if scope.catalogCanceled() {
+		return c
+	}
+	// The sorted startup names remain valid until a new native name is
+	// registered. Always read the description from the selected registration
+	// for a direct static registry, and from the public list for wrappers.
+	visible := m.cachedAvailable
+	if sr, ok := m.reg.(*modules.StaticRegistry); ok && sr != nil {
+		c.static = true
+		if n := modules.NativeCatalogCount(sr); n != m.cachedNativeCount {
+			visible = m.availableInfos(scope)
+			if scope.catalogCanceled() {
+				return c
+			}
+			m.cachedAvailable, m.cachedNativeCount = visible, n
+		}
+	}
 	// Only one provider can resume beyond the first raw scan in a segment.
 	// Remember its range, never its metadata, for subsequent help(match.id).
 	if start.phase == "op" && start.module < len(visible) {
@@ -304,6 +321,9 @@ func (c *catalogIndex) collect(lookup func(string) (*modules.NativeModule, bool)
 			start = c.start
 		}
 		if start.phase == "" || start.phase == "module" {
+			if c.static {
+				info.Description = mod.Description
+			}
 			c.add(name, modules.Operation{Source: "module", Name: name, Summary: info.Description})
 		}
 		if start.phase != "op" && len(mod.Exports) > 0 {

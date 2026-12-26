@@ -1,11 +1,37 @@
 package engine
 
 import (
+	"fmt"
+	"strconv"
 	"testing"
 
 	"github.com/dop251/goja"
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
+
+func BenchmarkStaticCatalog(b *testing.B) {
+	for _, tc := range []struct{ modules, exports int }{{1, 8193}, {1, 131072}, {50000, 0}} {
+		b.Run(fmt.Sprintf("%dModules_%dExports", tc.modules, tc.exports), func(b *testing.B) {
+			reg := modules.NewStaticRegistry(nil)
+			exports := make(map[string]any, tc.exports)
+			for i := range tc.exports {
+				exports[strconv.Itoa(i)] = i
+			}
+			for i := range tc.modules {
+				if err := reg.RegisterNative("item"+strconv.Itoa(i), exports); err != nil {
+					b.Fatal(err)
+				}
+			}
+			m := newModuleLoader(&Runtime{loop: &EventLoop{}}, reg, modules.Limits{}, snapshotAvailableModules(reg))
+			b.ReportAllocs()
+			for b.Loop() {
+				if c := m.capabilities("", catalogCursor{}); !c.partial {
+					b.Fatal("expected partial coverage")
+				}
+			}
+		})
+	}
+}
 
 func TestCatalogAbortedScopeStopsDiscoveryAndMatching(t *testing.T) {
 	scope := &evalScope{}

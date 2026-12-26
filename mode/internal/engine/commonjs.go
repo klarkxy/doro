@@ -43,6 +43,7 @@ type moduleLoader struct {
 	reg                modules.Registry
 	limits             modules.Limits
 	cachedAvailable    []modules.ModuleInfo
+	cachedNativeCount  int
 	cachedPackages     []modules.ModuleInfo
 	hasCachedAvailable bool
 	cache              map[string]*cjsModule
@@ -67,6 +68,7 @@ func newModuleLoader(rt *Runtime, reg modules.Registry, limits modules.Limits, p
 		reg:                reg,
 		limits:             limits.Normalize(),
 		cachedAvailable:    precomputedAvailable,
+		cachedNativeCount:  len(precomputedAvailable) - len(pkgs),
 		cachedPackages:     pkgs,
 		hasCachedAvailable: true,
 		cache:              make(map[string]*cjsModule),

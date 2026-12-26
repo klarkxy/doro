@@ -11,7 +11,7 @@ import (
 // whereas a wrapper's startup list is authoritative even for a known ID.
 // Neither path needs a package rescan or an export enumeration.
 func (m *moduleLoader) catalogModule(name string) (modules.ModuleInfo, *modules.NativeModule, bool) {
-	if !modules.ValidCatalogName(name) {
+	if !m.rt.publicName(name) || strings.Contains(name, ":") || !modules.ValidCatalogName(name) {
 		return modules.ModuleInfo{}, nil, false
 	}
 	if m.rt.getScope(m.rt.loop.CurrentExecScope()).catalogCanceled() {
@@ -49,12 +49,13 @@ func (m *moduleLoader) lookupCapability(scope *evalScope, id string) (modules.Ca
 	if !ok || source == "" || scope.catalogCanceled() {
 		return modules.Capability{}, false
 	}
+	c := catalogIndex{bounded: true, scope: scope, redact: m.rt.redact}
 	if source == "builtin" {
 		summary, exists := defaultWindowBuiltins[member]
 		if name != "" || !exists {
 			return modules.Capability{}, false
 		}
-		return modules.Capability{ID: id, Operation: modules.Operation{Source: source, Name: member, Summary: summary, Status: "available"}}, true
+		return c.candidate("", modules.Operation{Source: source, Name: member, Summary: summary, Status: "available"})
 	}
 	info, mod, ok := m.catalogModule(name)
 	if !ok || scope.catalogCanceled() {
@@ -62,7 +63,6 @@ func (m *moduleLoader) lookupCapability(scope *evalScope, id string) (modules.Ca
 	}
 
 	// Reuse the VM's validation, clipping, and callable descriptions.
-	c := catalogIndex{bounded: true, scope: scope}
 	switch source {
 	case "module":
 		if mod != nil {
@@ -70,9 +70,9 @@ func (m *moduleLoader) lookupCapability(scope *evalScope, id string) (modules.Ca
 		}
 	case "package":
 		if mod == nil {
-			op := modules.Operation{Source: "package", Name: name, Summary: info.Description, Status: "snapshot"}
+			op := c.packageOperation(info)
 			if info.Help != nil {
-				op.Detail = trimToUTF8Bytes(info.Help.Detail, maxHelpBytes)
+				op.Detail = m.rt.helpText(info.Help.Detail)
 			}
 			c.add(name, op)
 		}
@@ -83,7 +83,7 @@ func (m *moduleLoader) lookupCapability(scope *evalScope, id string) (modules.Ca
 			// catalogModule selected the same registration as require().
 			// Keep its usage notes with that export even after replacement.
 			if fn := hostFunction(value); len(c.items) == 1 && fn != nil && fn.detail != "" {
-				c.items[0].Detail += "\n" + trimToUTF8Bytes(fn.detail, maxHelpBytes)
+				c.items[0].Detail += "\n" + m.rt.helpText(fn.detail)
 			}
 		}
 	default:
@@ -91,8 +91,8 @@ func (m *moduleLoader) lookupCapability(scope *evalScope, id string) (modules.Ca
 			return modules.Capability{}, false
 		}
 		ops := mod.Discover()
-		// Check the first range and, for a deep continuation, the range
-		// search just visited. Revalidate source and name on the live snapshot.
+		// Check the first range and the range that returned this deep ID.
+		// Revalidate both source and name on the current snapshot.
 		find := func(first int) {
 			window := ops[first:]
 			for _, op := range window[:min(len(window), maxCatalogScan)] {
@@ -102,6 +102,7 @@ func (m *moduleLoader) lookupCapability(scope *evalScope, id string) (modules.Ca
 				if op.Source == source && op.Name == member {
 					c.add(name, op)
 					if len(c.items) != 0 {
+						c.items[0].Detail = m.rt.helpText(op.Detail)
 						return
 					}
 				}

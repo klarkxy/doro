@@ -150,6 +150,7 @@ type PackageHelp struct {
 
 	// Preserve the catalog's partial signal unless an overlay replaces the description.
 	clippedDescription string
+	fullDescription    string
 
 	// A snapshot should never label a different, nested or replaced export.
 	entryID      string
@@ -203,6 +204,7 @@ func (info *ModuleInfo) setPackageDescription() {
 		for n > 0 && !utf8.RuneStart(info.Description[n]) {
 			n--
 		}
+		info.Help.fullDescription = info.Description
 		info.Description = info.Description[:n] + "…"
 		info.Help.clippedDescription = info.Description
 	}
@@ -211,6 +213,15 @@ func (info *ModuleInfo) setPackageDescription() {
 // DescriptionClipped reports whether search sees only a summary prefix.
 func DescriptionClipped(info ModuleInfo) bool {
 	return info.Help != nil && info.Description != "" && info.Description == info.Help.clippedDescription
+}
+
+// FullDescription recovers the public text before listing truncation so that
+// redaction sees a complete value. An overlay's replacement takes precedence.
+func FullDescription(info ModuleInfo) string {
+	if DescriptionClipped(info) {
+		return info.Help.fullDescription
+	}
+	return info.Description
 }
 
 // Registry defines the controlled CommonJS module boundary consumed by the engine.

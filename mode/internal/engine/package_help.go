@@ -36,7 +36,7 @@ func (m *moduleLoader) bindPackageHelp(vm *goja.Runtime, info modules.ModuleInfo
 			m.rt.recordHostDoc(fn, hostDoc{Name: label, Description: summary, Detail: detail, Builtin: true})
 		}
 	}
-	record(obj, info.Name, info.Description, info.Help.Detail)
+	record(obj, info.Name, m.rt.moduleSummary(info), info.Help.Detail)
 	scope := m.rt.getScope(m.rt.loop.CurrentExecScope())
 	for member, detail := range info.Help.Members {
 		if scope != nil && (scope.aborted.Load() || scope.ctx.Err() != nil) {

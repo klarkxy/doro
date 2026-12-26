@@ -63,6 +63,7 @@ type catalogIndex struct {
 	partial    bool
 	offline    bool
 	incomplete bool
+	redact     func(string) string
 }
 
 // Static registrations and bare ListNative names have no separate public
@@ -87,7 +88,7 @@ func Capabilities(reg modules.Registry) []modules.Capability {
 
 func (m *moduleLoader) capabilities(query string, start catalogCursor) catalogIndex {
 	scope := m.rt.getScope(m.rt.loop.CurrentExecScope())
-	c := catalogIndex{bounded: true, scope: scope, start: start, query: query}
+	c := catalogIndex{bounded: true, scope: scope, start: start, query: query, redact: m.rt.redact}
 	if scope.catalogCanceled() {
 		return c
 	}
@@ -325,13 +326,18 @@ func (c *catalogIndex) candidate(module string, op modules.Operation) (modules.C
 	if (op.Name == "" && op.Source != "function") || op.Source == "" || strings.Contains(op.Source, ":") {
 		return modules.Capability{}, false
 	}
-	if !utf8.ValidString(op.Name) || !utf8.ValidString(op.Source) {
+	if !utf8.ValidString(op.Name) || !utf8.ValidString(op.Source) || !utf8.ValidString(op.Status) {
 		c.partial = true
 		return modules.Capability{}, false
 	}
 	// The final field may itself contain colons. Only distinct public IDs
 	// count against the item budget. The first declaration owns the detail.
 	id := op.Source + ":" + module + ":" + op.Name
+	// Do not rename or count private operations. A masked ID could collide
+	// with a different public operation and would never be safe to copy.
+	if c.redact != nil && (c.redact(id) != id || c.redact(op.Status) != op.Status) {
+		return modules.Capability{}, false
+	}
 	if c.seen != nil {
 		if _, exists := c.seen[id]; exists {
 			return modules.Capability{}, false
@@ -342,18 +348,17 @@ func (c *catalogIndex) candidate(module string, op modules.Operation) (modules.C
 }
 
 func (c *catalogIndex) metadata(op modules.Operation) modules.Operation {
-	if c.bounded && (len(op.Summary) > modules.MaxSummaryBytes || len(op.Keywords) > 32) {
-		c.partial = true
-		op.Summary = trimToUTF8Bytes(op.Summary, modules.MaxSummaryBytes)
-		op.Keywords = op.Keywords[:min(len(op.Keywords), 32)]
+	if c.bounded {
+		op.Summary = c.searchText(op.Summary, modules.MaxSummaryBytes)
+		if len(op.Keywords) > 32 {
+			c.partial = true
+			op.Keywords = op.Keywords[:32]
+		}
 	}
 	op.Keywords = slices.Clone(op.Keywords)
 	if c.bounded {
 		for i, k := range op.Keywords {
-			if len(k) > 128 {
-				c.partial = true
-				op.Keywords[i] = trimToUTF8Bytes(k, 128)
-			}
+			op.Keywords[i] = c.searchText(k, 128)
 		}
 	}
 	if op.Status == "" {
@@ -366,6 +371,15 @@ func (c *catalogIndex) metadata(op modules.Operation) modules.Operation {
 		c.incomplete, c.partial = true, true
 	}
 	return op
+}
+
+func (c *catalogIndex) packageOperation(info modules.ModuleInfo) modules.Operation {
+	summary := info.Description
+	if !c.bounded || c.redact != nil {
+		summary = modules.FullDescription(info)
+	}
+	c.partial = c.partial || modules.DescriptionClipped(info)
+	return modules.Operation{Source: "package", Name: info.Name, Summary: summary, Status: "snapshot"}
 }
 
 func (c *catalogIndex) collect(lookup func(string) (*modules.NativeModule, bool), visible []modules.ModuleInfo) {
@@ -393,13 +407,15 @@ func (c *catalogIndex) collect(lookup func(string) (*modules.NativeModule, bool)
 			c.partial = true
 			continue
 		}
+		if c.redact != nil && c.redact(name) != name {
+			continue
+		}
 		info, mod, ok := resolveCatalogCandidate(visible, pos, lookup)
 		if !ok {
 			continue
 		}
 		if mod == nil {
-			c.partial = c.partial || modules.DescriptionClipped(info)
-			c.add(name, modules.Operation{Source: "package", Name: name, Summary: info.Description, Status: "snapshot"})
+			c.add(name, c.packageOperation(info))
 			continue
 		}
 

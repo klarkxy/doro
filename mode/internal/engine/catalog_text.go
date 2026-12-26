@@ -1,0 +1,64 @@
+package engine
+
+import (
+	"slices"
+	"unicode/utf8"
+
+	"github.com/klarkxy/doro/mode/internal/modules"
+)
+
+// The host publishes public metadata. Apply its optional egress scrubber
+// before matching and clipping too: otherwise either a query or the prefix
+// left at a page boundary could reveal a value removed during serialization.
+func catalogText(raw string, limit int, redact func(string) string) (string, bool) {
+	if redact != nil && raw != "" {
+		// Do not feed unbounded provider text to a synchronous callback.
+		// A partial input might cut through a secret, so omit it entirely.
+		if len(raw) > limit+previewRedactSlackBytes {
+			return "", true
+		}
+		raw = redact(raw)
+	}
+	text := trimToUTF8Bytes(raw, limit)
+	if !utf8.ValidString(text) {
+		return "", true
+	}
+	return text, len(text) != len(raw)
+}
+
+func (c *catalogIndex) searchText(raw string, limit int) string {
+	text, cut := catalogText(raw, limit, c.redact)
+	c.partial = c.partial || cut
+	return text
+}
+
+func (r *Runtime) moduleSummary(info modules.ModuleInfo) string {
+	if r.redact != nil && modules.DescriptionClipped(info) {
+		text, _ := catalogText(modules.FullDescription(info), modules.MaxSummaryBytes, r.redact)
+		return text
+	}
+	return r.helpText(info.Description)
+}
+
+func (r *Runtime) helpText(raw string) string {
+	text, cut := catalogText(raw, maxHelpBytes, r.redact)
+	if cut && text == "" {
+		return "[help truncated]"
+	}
+	return text
+}
+
+func (r *Runtime) publicName(name string) bool {
+	return len(name) <= 384 && utf8.ValidString(name) && (r.redact == nil || r.redact(name) == name)
+}
+
+func (r *Runtime) publicExportNames(nm *modules.NativeModule) []string {
+	keys := make([]string, 0, len(nm.Exports))
+	for key := range nm.Exports {
+		if r.publicName(key) {
+			keys = append(keys, key)
+		}
+	}
+	slices.Sort(keys)
+	return keys
+}

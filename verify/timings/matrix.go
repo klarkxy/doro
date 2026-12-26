@@ -43,17 +43,24 @@ func workloads(rows int) []workload {
 }
 
 func fixture(dir string, rows int) error {
-	work := filepath.Join(dir, "work")
-	if err := os.Mkdir(work, 0700); err != nil {
+	// Anchor children to the directory actually opened by the OS. Joining a
+	// synthetic child to a path containing a link and ".." can change its target.
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	const work = "work"
+	if err := root.Mkdir(work, 0700); err != nil {
 		return err
 	}
 	for i := 1; i <= 4; i++ {
 		data := strings.Repeat(fmt.Sprintf("{\"n\":%d}\n", i), rows)
-		if err := os.WriteFile(filepath.Join(work, fmt.Sprintf("%d.jsonl", i)), []byte(data), 0600); err != nil {
+		if err := root.WriteFile(filepath.Join(work, fmt.Sprintf("%d.jsonl", i)), []byte(data), 0600); err != nil {
 			return err
 		}
 	}
-	return os.WriteFile(filepath.Join(work, "small.json"), []byte(`{"n":42}`), 0600)
+	return root.WriteFile(filepath.Join(work, "small.json"), []byte(`{"n":42}`), 0600)
 }
 
 type Sample struct {

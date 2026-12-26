@@ -78,6 +78,47 @@ type planWriter func([]byte) (int, error)
 
 func (w planWriter) Write(p []byte) (int, error) { return w(p) }
 
+func TestHostReportBounds(t *testing.T) {
+	n := int64(len(validHostJSON))
+	if !decodeBoundedHost(strings.NewReader(validHostJSON), &hostRun{}, n) ||
+		decodeBoundedHost(strings.NewReader(validHostJSON+" "), &hostRun{}, n) {
+		t.Fatal("size boundary must include trailing whitespace")
+	}
+	elapsed, active := int64(300), int64(50)
+	h := hostCall{Status: "session_archived", Elapsed: &elapsed, Active: &active}
+	if h.validDurations() {
+		t.Fatal("archive notice cannot report module execution")
+	}
+	active = 0
+	if !h.validDurations() {
+		t.Fatal("empty notice rejected")
+	}
+}
+
+func TestPrepareHostUsesPhysicalParent(t *testing.T) {
+	base := t.TempDir()
+	target := filepath.Join(base, "real", "nested")
+	if err := os.MkdirAll(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	dir := link + string(filepath.Separator) + ".." + string(filepath.Separator) + "fixture"
+	if err := PrepareHost(dir, 1, 1, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if _, err := root.Stat("work/small.json"); err != nil {
+		t.Fatalf("created directory did not receive the fixture: %v", err)
+	}
+}
+
 func TestPrepareHostConcurrentDirectory(t *testing.T) {
 	for _, tc := range []struct {
 		name              string

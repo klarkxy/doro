@@ -108,6 +108,9 @@ func (h hostCall) matches(m *Call, session string) bool {
 }
 
 func (h hostCall) validDurations() bool {
+	if h.Status == "session_archived" && h.Active != nil && *h.Active != 0 {
+		return false
+	}
 	if h.Elapsed == nil || *h.Elapsed < 0 || (h.Wait != nil && (*h.Wait < 0 || *h.Wait > *h.Elapsed)) {
 		return false
 	}
@@ -176,14 +179,21 @@ func uniqueHostFields(d *json.Decoder, depth int) bool {
 	return err == nil
 }
 
+const maxHostReportBytes = 16 << 20
+
 func decodeHost(src io.Reader, run *hostRun) bool {
+	return decodeBoundedHost(src, run, maxHostReportBytes)
+}
+
+func decodeBoundedHost(src io.Reader, run *hostRun, limit int64) bool {
 	var raw bytes.Buffer
-	tokens := json.NewDecoder(io.TeeReader(src, &raw))
+	bounded := &io.LimitedReader{R: src, N: limit + 1}
+	tokens := json.NewDecoder(io.TeeReader(bounded, &raw))
 	tokens.UseNumber()
 	if !uniqueHostFields(tokens, 0) {
 		return false
 	}
-	if _, err := tokens.Token(); err != io.EOF {
+	if _, err := tokens.Token(); err != io.EOF || bounded.N == 0 {
 		return false
 	}
 	d := json.NewDecoder(&raw)
@@ -199,7 +209,7 @@ func decodeHost(src io.Reader, run *hostRun) bool {
 func (r *Report) CompareHost(src io.Reader) error {
 	var run hostRun
 	if !decodeHost(src, &run) {
-		return errors.New("invalid host report; check fields against the timing README")
+		return errors.New("invalid host report: check JSON fields, duplicate keys and the 16 MiB size limit")
 	}
 	label := regexp.MustCompile(`^[A-Za-z0-9._+-]{1,80}$`)
 	for _, v := range []string{run.Host, run.Version, run.OS, run.Arch, run.DoroVersion} {

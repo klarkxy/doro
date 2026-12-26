@@ -53,24 +53,46 @@ func CapabilitySummary(reg mode.ModuleRegistry, redact func(string) string) stri
 // CapabilitySummaryWithBudget limits only the startup index, including the
 // search hint. The registry and the window's search results are unchanged.
 func CapabilitySummaryWithBudget(reg mode.ModuleRegistry, redact func(string) string, budget int) string {
+	summary, _, _ := StartupCatalogWithBudget(reg, redact, budget)
+	return summary
+}
+
+// StartupCatalog uses the default budget for callers without a configured limit.
+func StartupCatalog(reg mode.ModuleRegistry, redact func(string) string) (summary string, native, packages []string) {
+	return StartupCatalogWithBudget(reg, redact, SummaryBytes)
+}
+
+// StartupCatalogWithBudget derives the short task index and advertised module names
+// from one public snapshot. In particular, ListNative may include private
+// overlay entries and must not supplement a narrower AvailableLister.
+func StartupCatalogWithBudget(reg mode.ModuleRegistry, redact func(string) string, budget int) (summary string, native, packages []string) {
 	items := mode.Capabilities(reg)
-	if redact != nil {
-		for i := range items {
-			c := &items[i]
+	visible := items[:0]
+	for _, c := range items {
+		if redact != nil {
+			if redact(c.ID) != c.ID || redact(c.Status) != c.Status ||
+				redact(c.Name) != c.Name || redact(c.Module) != c.Module {
+				continue
+			}
 			c.Summary = redact(c.Summary)
-			// A rewritten identifier could refer to a different operation.
-			if redact(c.Name) != c.Name {
-				c.Name = ""
-			}
-			if redact(c.Module) != c.Module {
-				c.Module = ""
-			}
 			for j, k := range c.Keywords {
 				c.Keywords[j] = redact(k)
 			}
 		}
+		visible = append(visible, c)
+		if !identifier.MatchString(c.Module) {
+			continue
+		}
+		switch c.Source {
+		case "module":
+			native = append(native, c.Module)
+		case "package":
+			packages = append(packages, c.Module)
+		}
 	}
-	return summarize(items, budget)
+	slices.Sort(native)
+	slices.Sort(packages)
+	return summarize(visible, budget), native, packages
 }
 
 func summarize(items []mode.Capability, budget int) string {

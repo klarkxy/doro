@@ -22,7 +22,7 @@ func BenchmarkStaticCatalog(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
-			m := newModuleLoader(&Runtime{loop: &EventLoop{}}, reg, modules.Limits{}, snapshotAvailableModules(reg))
+			m := newModuleLoader(&Runtime{loop: &EventLoop{}}, reg, modules.Limits{}, ModuleCandidates(reg))
 			b.ReportAllocs()
 			for b.Loop() {
 				if c := m.capabilities("", catalogCursor{}); !c.partial {

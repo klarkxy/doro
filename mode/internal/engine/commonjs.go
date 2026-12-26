@@ -77,6 +77,21 @@ func newModuleLoader(rt *Runtime, reg modules.Registry, limits modules.Limits, p
 	}
 }
 
+// ModuleCandidates returns an owned public listing for overlays. Unlike
+// the VM's name snapshot, the listing needs standalone descriptions even
+// when the base registry only implements ListNative.
+func ModuleCandidates(reg modules.Registry) []modules.ModuleInfo {
+	infos := snapshotAvailableModules(reg)
+	if _, listed := reg.(modules.AvailableLister); !listed {
+		for i := range infos {
+			if mod, ok := reg.LookupNative(infos[i].Name); ok && mod != nil {
+				infos[i].Description = mod.Description
+			}
+		}
+	}
+	return infos
+}
+
 func snapshotAvailableModules(reg modules.Registry) []modules.ModuleInfo {
 	if reg == nil {
 		return nil

@@ -123,6 +123,14 @@ func Run(ctx context.Context, opts Options, req Request) (Result, error) {
 	return session.Run(ctx, opts, req)
 }
 
+// ModuleCandidates returns an owned snapshot for host registry overlays.
+// It preserves separate public native and package candidates for a name.
+// Run off the VM loop: listing packages may do I/O. Use Capabilities for
+// the resolved view. Neither function initializes CommonJS modules.
+func ModuleCandidates(reg ModuleRegistry) []ModuleInfo {
+	return engine.ModuleCandidates(reg)
+}
+
 // Capabilities lists public, host-supplied metadata without importing packages
 // or invoking tools. Call off the VM loop, as enumerating packages may do I/O.
 func Capabilities(reg ModuleRegistry) []Capability {

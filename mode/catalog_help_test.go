@@ -108,6 +108,16 @@ func TestCatalogHelpAndMisuseDoNotMixReplacements(t *testing.T) {
 	if got := catalogEval(t, cold, `help("function:fs:lookup").includes("new notes")`); got != true {
 		t.Error("unloaded window missed updated help")
 	}
+	if err := reg.RegisterNative("fs", map[string]any{"lookup": 42}); err != nil {
+		t.Fatal(err)
+	}
+	if got := catalogEval(t, loaded, `help("function:fs:lookup").includes("original notes")`); got != true {
+		t.Fatal("replacement value hid the loaded function's notes")
+	}
+	if got := catalogEval(t, cold, `help("function:fs:lookup").includes("notes")`); got != false {
+		t.Fatal("unloaded window retained stale notes")
+	}
+	register("new notes", true)
 	res, err := loaded.Submit(t.Context(), mode.Request{Code: `require("fs").readFileSync("file")`})
 	if err == nil || res.Error == nil || strings.Contains(res.Error.Message, "fs.read(") {
 		t.Fatalf("hint suggests a replacement-only export: %+v", res.Error)

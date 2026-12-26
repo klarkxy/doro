@@ -85,8 +85,8 @@ func (m *moduleLoader) lookupCapability(scope *evalScope, id string) (modules.Ca
 		if mod != nil {
 			value := mod.Exports[member]
 			c.addMember(name, member, value)
-			// Keep long usage notes out of search. Read the selected export
-			// from this same visible registration, including loaded instances.
+			// catalogModule selected the same registration as require().
+			// Keep its usage notes with that export even after replacement.
 			if fn := hostFunction(value); len(c.items) == 1 && fn != nil && fn.detail != "" {
 				c.items[0].Detail += "\n" + trimToUTF8Bytes(fn.detail, maxHelpBytes)
 			}

@@ -64,6 +64,8 @@ type Sample struct {
 	StartupUS int64   `json:"startup_us,omitempty"`
 	ElapsedUS int64   `json:"elapsed_us"`
 	Calls     []*Call `json:"calls"`
+
+	session string // Planned name, verified against the stdio receipt.
 }
 
 type window struct {
@@ -91,8 +93,20 @@ func (w *window) check(out mcpserver.RunCodeOutput, gen int, notice bool, want i
 	return nil
 }
 
+func callID(session, phase string, i int) string {
+	return fmt.Sprintf("%s-%s-%d", session, phase, i+1)
+}
+
+func sessionName(rep, index int, profile bool) string {
+	suffix := "a"
+	if profile {
+		suffix = "b"
+	}
+	return fmt.Sprintf("b%04d-%d-%s", rep, index, suffix)
+}
+
 func (w *window) measure(c *client, task workload, phase, session string, trial int) (Sample, error) {
-	s := Sample{Task: task.name, Phase: phase, Trial: trial}
+	s := Sample{Task: task.name, Phase: phase, Trial: trial, session: session}
 	if phase != "reuse" {
 		s.StartupUS = c.startupUS
 	}
@@ -104,7 +118,7 @@ func (w *window) measure(c *client, task workload, phase, session string, trial 
 	start := now()
 	for i := first; i < len(task.scripts); i++ {
 		j := max(i, 0)
-		id := fmt.Sprintf("%s-%s-%d", session, phase, i+1)
+		id := callID(session, phase, i)
 		m, out, err := c.call(id, mcpserver.RunCodeInput{Session: session, Code: task.scripts[j]}, nil)
 		if err != nil {
 			return s, err
@@ -112,13 +126,16 @@ func (w *window) measure(c *client, task workload, phase, session string, trial 
 		if err = w.check(out, gen, i < 0, task.want[j]); err != nil {
 			return s, fmt.Errorf("%s: %w", id, err)
 		}
+		if i >= 0 {
+			m.expected = &task.want[j]
+		}
 		s.Calls = append(s.Calls, m)
 	}
 	s.ElapsedUS = now().Sub(start).Microseconds()
 	return s, nil
 }
 
-func trial(ctx context.Context, bin string, rows, rep, index int, task workload, profile bool) (samples []Sample, err error) {
+func trial(ctx context.Context, bin *measuredBinary, rows, rep, index int, task workload, profile bool) (samples []Sample, err error) {
 	dir, err := os.MkdirTemp("", "doro-timings-*")
 	if err != nil {
 		return nil, err
@@ -129,11 +146,7 @@ func trial(ctx context.Context, bin string, rows, rep, index int, task workload,
 	}
 
 	var w window
-	suffix := "a"
-	if profile {
-		suffix = "b"
-	}
-	session := fmt.Sprintf("b%04d-%d-%s", rep, index, suffix)
+	session := sessionName(rep, index, profile)
 	for _, phases := range [][]string{{"cold", "reuse"}, {"wake"}} {
 		err = withServer(ctx, bin, dir, profile, func(c *client) error {
 			for _, phase := range phases {

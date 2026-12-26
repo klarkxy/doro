@@ -112,6 +112,39 @@ func TestStructuredPreviewDoesNotInvokeTailGetter(t *testing.T) {
 	}
 }
 
+func TestStructuredPreviewMixedMembers(t *testing.T) {
+	// A non-JSON member stops conversion before the formatter detects overflow.
+	// Sampling must use the first masks and must not run the getter again.
+	keyCalls, valueCalls := 0, 0
+	r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, MaxResultBytes: 256, Redact: func(s string) string {
+		switch s {
+		case "privateKey":
+			keyCalls++
+			if keyCalls == 1 {
+				return "keyMask"
+			}
+		case "privateValue":
+			valueCalls++
+			if valueCalls == 1 {
+				return "valueMask"
+			}
+		}
+		return s
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got := mustEval(t, r, `let reads=0;
+		({get id(){return ++reads}, privateKey:"privateValue", missing:undefined, tail:"x".repeat(1000)})`, nil)
+	s, ok := got.Value.(string)
+	reads := mustEval(t, r, "reads", nil).Value
+	if !ok || !got.Truncated || !json.Valid([]byte(s)) || !strings.Contains(s, `"keyMask":"valueMask"`) ||
+		strings.Contains(s, "private") || keyCalls != 1 || valueCalls != 1 || reads != int64(1) {
+		t.Fatalf("key masks=%d value masks=%d getter reads=%v result=%+v", keyCalls, valueCalls, reads, got)
+	}
+}
+
 func TestStructuredPreviewRedactionAndBoundaries(t *testing.T) {
 	r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, MaxResultBytes: 256, Redact: func(s string) string {
 		return strings.NewReplacer("private-1", "***", "private-2", "***").Replace(s)

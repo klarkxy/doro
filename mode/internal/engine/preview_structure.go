@@ -10,12 +10,11 @@ import (
 // A truncated structured result is still a preview string on the wire.
 // Reserve space for its outer JSON quotes and charge the escaped form of
 // *all* samples, separators and omission markers.
-func (r *Runtime) structuredPreview(vm *goja.Runtime, v goja.Value, maxBytes int) (ExecResult, bool) {
+func (p *resultSampler) structuredPreview(v goja.Value, maxBytes int) (ExecResult, bool) {
 	obj, ok := v.(*goja.Object)
 	if !ok || isJSProxy(obj) {
 		return ExecResult{}, false
 	}
-	p := resultSampler{rt: r, vm: vm, visiting: make(map[*goja.Object]bool)}
 	sample := p.container(obj, maxBytes-2, 0)
 	if p.coverage.Kind == "" {
 		return ExecResult{}, false
@@ -35,8 +34,39 @@ const minSampleBytes = 7 // escaped JSON string containing one ellipsis
 type resultSampler struct {
 	rt       *Runtime
 	vm       *goja.Runtime
-	visiting map[*goja.Object]bool
+	visiting map[*goja.Object]struct{}
 	coverage PreviewCoverage
+
+	// Only this result can share masked fields between the non-JSON
+	// formatter and the sampler. Never retain a JS object across turns.
+	names map[previewField]string
+	texts map[previewField]maskedText
+}
+
+type previewField struct {
+	obj *goja.Object
+	key string
+}
+
+type maskedText struct {
+	first, last string
+	whole       bool
+}
+
+func (p *resultSampler) name(obj *goja.Object, key string) string {
+	if p.rt.redact == nil {
+		return key
+	}
+	field := previewField{obj, key}
+	if name, ok := p.names[field]; ok {
+		return name
+	}
+	if p.names == nil {
+		p.names = make(map[previewField]string)
+	}
+	name := p.rt.redact(key)
+	p.names[field] = name
+	return name
 }
 
 func encodeSample(value any, room int) (string, bool) {
@@ -59,7 +89,7 @@ func (p *resultSampler) field(obj *goja.Object, key string, room, depth int) any
 	var sample any
 	switch x := d.value.(type) {
 	case goja.String:
-		sample = p.text(x, room)
+		sample = p.text(previewField{obj, key}, x, room)
 	case *goja.Object:
 		sample = p.container(x, room, depth)
 	default:
@@ -77,43 +107,60 @@ func (p *resultSampler) field(obj *goja.Object, key string, room, depth int) any
 	return sample
 }
 
-func (p *resultSampler) text(js goja.String, room int) string {
-	// A single field is only a sample. Do not let it consume the result.
-	room = min(room, 512)
+func (p *resultSampler) fieldText(field previewField, js goja.String, room int) maskedText {
+	if m, ok := p.texts[field]; ok {
+		return m
+	}
 	plain, fits := fitJSString(js, p.rt.hostStringType, room)
-	if fits {
-		if p.rt.redact != nil {
-			plain = p.rt.redact(plain)
-		}
-		if _, ok := encodeSample(plain, room); ok {
-			return plain
-		}
+	if fits && p.rt.redact != nil {
+		plain = p.rt.redact(plain)
 	}
 	// Reuse the first mask even when escaping makes it too large.
 	// stringEdges already redacts fields that failed the raw size check.
 	first, last := plain, plain
+	whole := fits
 	if !fits {
-		first, last, _ = p.rt.stringEdges(js, room+previewRedactSlackBytes)
+		var w stringWindow
+		first, last, w = p.rt.stringEdges(js, room+previewRedactSlackBytes)
+		whole = w.whole
+	}
+	m := maskedText{first, last, whole}
+	if p.rt.redact != nil {
+		if p.texts == nil {
+			p.texts = make(map[previewField]maskedText)
+		}
+		p.texts[field] = m
+	}
+	return m
+}
+
+func (p *resultSampler) text(field previewField, js goja.String, room int) string {
+	// A single field is only a sample. Do not let it consume the result.
+	room = min(room, 512)
+	m := p.fieldText(field, js, room)
+	if m.whole && len(m.first) <= room {
+		if _, ok := encodeSample(m.first, room); ok {
+			return m.first
+		}
 	}
 	// Each escape can double again inside the outer preview string.
 	budget := (room - 4) / 2
 	if budget < 5 {
 		return "…"
 	}
-	return takeJSONText(first, (budget-3)/2, false) + "…" + takeJSONText(last, (budget-3)/2, true)
+	return takeJSONText(m.first, (budget-3)/2, false) + "…" + takeJSONText(m.last, (budget-3)/2, true)
 }
 
 func (p *resultSampler) container(obj *goja.Object, room, depth int) any {
-	if depth >= maxPreviewDepth || p.visiting[obj] || isJSProxy(obj) {
+	if _, seen := p.visiting[obj]; seen || depth >= maxPreviewDepth || isJSProxy(obj) {
 		return "…"
 	}
-	p.visiting[obj] = true
+	p.visiting[obj] = struct{}{}
 	defer delete(p.visiting, obj)
 	switch obj.ClassName() {
 	case "Array":
-		n, err := safeGetPropErr(obj, "length")
-		if err == nil && n != nil && goja.IsNumber(n) && n.ToInteger() >= 0 {
-			return p.array(obj, n.ToInteger(), room, depth)
+		if n, ok := p.rt.safeArrayLength(p.vm, obj); ok {
+			return p.array(obj, n, room, depth)
 		}
 	case "Object":
 		if isPlainResultObject(obj, p.rt.objectProto) {
@@ -217,10 +264,7 @@ func (p *resultSampler) object(obj *goja.Object, keys []string, room, depth int)
 		if len(k) > max(0, share)+previewRedactSlackBytes {
 			continue
 		}
-		name := k
-		if p.rt.redact != nil {
-			name = p.rt.redact(name)
-		}
+		name := p.name(obj, k)
 		if _, collision := out[name]; collision {
 			continue
 		}

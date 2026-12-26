@@ -122,19 +122,20 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 		}
 	}
 
+	p := resultSampler{rt: r, vm: vm, visiting: st.visiting}
 	if r.samplePreviews && st.oversized {
 		if js, ok := v.(goja.String); ok {
 			return r.textPreview(js, maxBytes)
 		}
-		if sample, ok := r.structuredPreview(vm, v, maxBytes); ok {
+		if sample, ok := p.structuredPreview(v, maxBytes); ok {
 			return sample
 		}
 	}
-	preview, trunc := r.formatPreview(vm, v, maxBytes)
+	preview, trunc := p.formatPreview(v, maxBytes)
 	if r.samplePreviews && trunc && !st.oversized {
 		// A non-JSON member may have stopped preflight before the
 		// formatter encountered a size or depth limit.
-		if sample, ok := r.structuredPreview(vm, v, maxBytes); ok {
+		if sample, ok := p.structuredPreview(v, maxBytes); ok {
 			return sample
 		}
 	}
@@ -365,22 +366,16 @@ func (s *jsonResultState) convertObject(obj *goja.Object, depth int) (any, bool)
 // --- Bounded deterministic preview formatter ---
 
 type previewFormatter struct {
-	rt        *Runtime
-	vm        *goja.Runtime
+	*resultSampler
 	maxBytes  int
 	truncated bool
 	omitted   bool
 	buf       strings.Builder
-	visiting  map[*goja.Object]struct{}
 }
 
-func (r *Runtime) formatPreview(vm *goja.Runtime, v goja.Value, maxBytes int) (string, bool) {
-	f := &previewFormatter{
-		rt:       r,
-		vm:       vm,
-		maxBytes: maxBytes,
-		visiting: make(map[*goja.Object]struct{}),
-	}
+func (p *resultSampler) formatPreview(v goja.Value, maxBytes int) (string, bool) {
+	r := p.rt
+	f := &previewFormatter{resultSampler: p, maxBytes: maxBytes}
 	f.writeValue(v, 0)
 	s := f.buf.String()
 	if r.redact != nil {
@@ -528,10 +523,7 @@ func (f *previewFormatter) writeValue(v goja.Value, depth int) {
 		if depth > 0 && f.rt.samplePreviews && f.rt.redact != nil {
 			// Protect the raw cut before quoting or clipping a nested field.
 			first, _, w := f.rt.stringEdges(js, maxUnquoted)
-			f.writeStr(strconv.Quote(trimToUTF8Bytes(first, maxUnquoted)))
-			if !w.whole || len(first) > maxUnquoted {
-				f.truncated = true
-			}
+			f.writeMaskedString(first, w.whole)
 			return
 		}
 		str := previewString(js, maxUnquoted)
@@ -581,7 +573,48 @@ func (f *previewFormatter) writeValue(v goja.Value, depth int) {
 	f.writeStr(safeValueString(v))
 }
 
+func (f *previewFormatter) writeMaskedString(first string, whole bool) {
+	limit := f.previewLimit()
+	f.writeStr(strconv.Quote(trimToUTF8Bytes(first, limit)))
+	if !whole || len(first) > limit {
+		f.truncated = true
+	}
+}
+
+// JSON conversion may already have read a getter before encountering
+// a non-JSON member. Sample only own data properties on this second pass.
+func (f *previewFormatter) writeField(obj *goja.Object, key string, depth int) {
+	if !f.rt.samplePreviews {
+		v, err := safeGetPropErr(obj, key)
+		if err != nil {
+			f.writeStr(fmt.Sprintf("[Getter threw: %v]", err))
+			return
+		}
+		f.writeValue(v, depth)
+		return
+	}
+	d := f.rt.safeOwnPropDesc(f.vm, obj, key)
+	if d.readErr != nil {
+		f.writeStr("[Unreadable]")
+		return
+	}
+	if d.isAccessor {
+		f.writeStr(d.accessorLabel)
+		return
+	}
+	if js, ok := d.value.(goja.String); ok && f.rt.redact != nil {
+		m := f.fieldText(previewField{obj, key}, js, f.previewLimit()-previewRedactSlackBytes)
+		f.writeMaskedString(m.first, m.whole)
+		return
+	}
+	f.writeValue(d.value, depth)
+}
+
 func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
+	if f.rt.samplePreviews && isJSProxy(obj) {
+		f.writeStr("[Proxy]")
+		return
+	}
 	if _, isFn := goja.AssertFunction(obj); isFn {
 		name := ""
 		if nameVal, ok := safeGetProp(obj, "name"); ok && nameVal != nil && goja.IsString(nameVal) {
@@ -635,7 +668,10 @@ func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
 	}
 	if depth >= maxPreviewDepth {
 		f.omitted = true
-		f.writeStr("[" + describeJSObject(obj) + "]")
+		if !f.rt.samplePreviews {
+			cls = describeJSObject(obj)
+		}
+		f.writeStr("[" + cls + "]")
 		return
 	}
 
@@ -671,19 +707,14 @@ func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
 		}
 		k := keys[i]
 		name := k
-		if f.rt.samplePreviews && f.rt.redact != nil {
+		if f.rt.samplePreviews {
 			// An exact-field redactor cannot recognize a key after formatting.
-			name = f.rt.redact(k)
+			name = f.name(obj, k)
 		}
 		if !f.writeStr(name + ": ") {
 			return
 		}
-		propVal, pErr := safeGetPropErr(obj, k)
-		if pErr != nil {
-			f.writeStr(fmt.Sprintf("[Getter threw: %v]", pErr))
-			continue
-		}
-		f.writeValue(propVal, depth+1)
+		f.writeField(obj, k, depth+1)
 	}
 	if len(keys) > limit {
 		f.writeStr(fmt.Sprintf(", ... %d more keys", len(keys)-limit))
@@ -726,12 +757,7 @@ func (f *previewFormatter) writeArray(obj *goja.Object, depth int) {
 		if i > 0 {
 			f.writeStr(", ")
 		}
-		elemVal, pErr := safeGetPropErr(obj, strconv.Itoa(i))
-		if pErr != nil {
-			f.writeStr(fmt.Sprintf("[Getter threw: %v]", pErr))
-			continue
-		}
-		f.writeValue(elemVal, depth+1)
+		f.writeField(obj, strconv.Itoa(i), depth+1)
 	}
 	if rawLen > int64(limit) {
 		f.writeStr(fmt.Sprintf(", ... %d more items", rawLen-int64(limit)))

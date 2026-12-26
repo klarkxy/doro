@@ -3,6 +3,7 @@ package mode_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -36,6 +37,35 @@ func TestCompletedPassthroughDoesNotDelayLaterAwaits(t *testing.T) {
 	})
 	if err != nil || got.Value != "first|await|chain" {
 		t.Fatalf("stale subscription: %+v err=%v", got, err)
+	}
+}
+
+func TestIsolatedAwaitCanHandleRejectionBeforeReporting(t *testing.T) {
+	s, err := mode.New(mode.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	_, err = s.Submit(t.Context(), mode.Request{Code: `
+		let release;
+		const peer = new Promise(r => { release = r }).then(() => 1);`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Submit(t.Context(), mode.Request{Code: `
+		const caught = Promise.reject("caught later");
+		await 0;
+		const value = await caught.catch(() => 41);
+		release();
+		Promise.reject("unobserved");
+		value + await peer`, Timeout: time.Second})
+	if err != nil || got.Value != int64(42) {
+		t.Fatalf("foreground: %+v err=%v", got, err)
+	}
+	next, err := s.Submit(t.Context(), mode.Request{Code: "123", Timeout: time.Second})
+	logs := append(got.BackgroundLogs, next.BackgroundLogs...)
+	if err != nil || next.Value != int64(123) || len(logs) != 1 || !strings.Contains(logs[0].Message, "unobserved") {
+		t.Fatalf("unexpected rejection report: %+v logs=%v err=%v", next, logs, err)
 	}
 }
 

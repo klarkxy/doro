@@ -844,7 +844,9 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 }
 
 func (r *Runtime) flushUnhandledRejections() {
-	if len(r.rejectionTracker) == 0 {
+	// An isolated await still belongs to this microtask checkpoint. Its
+	// continuation can attach a handler before the next timer or submission.
+	if len(r.rejectionTracker) == 0 || len(r.loop.awaitJobs) != 0 {
 		return
 	}
 	if r.loop.IsClosing() {

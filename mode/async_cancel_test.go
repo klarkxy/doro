@@ -77,6 +77,34 @@ func TestQueuedAwaitStopsWithSubscriber(t *testing.T) {
 	}
 }
 
+// No pending subscriptions from other turns: exercise the inline path.
+func TestStoppedAwaitCannotReachUserCode(t *testing.T) {
+	for _, tc := range []struct{ name, code string }{
+		{"array binding", `Promise.resolve().then(stop); const [x] = [1]`},
+		{"object binding", `Promise.resolve().then(stop); const {x} = {x:1}`},
+		{"reject", `Promise.resolve().then(() => { Promise.resolve().then(stop) });
+			try { await Promise.reject(1) } catch { seen.push("catch") } finally { seen.push("finally") }`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := mode.New(mode.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			got, err := s.Submit(t.Context(), mode.Request{
+				Code: `const seen = []; function stop() { seen.push("stop"); exit(7) }
+				` + tc.code + `; seen.push("late")`, Timeout: time.Second})
+			if err != nil || !got.ExitRequested || got.ExitCode != 7 || got.SessionClosed {
+				t.Fatalf("expected exit: %+v err=%v", got, err)
+			}
+			got, err = s.Submit(t.Context(), mode.Request{Code: `seen.join("|")`, Timeout: time.Second})
+			if err != nil || got.Value != "stop" || len(got.BackgroundLogs) != 0 {
+				t.Fatalf("late continuation: %+v err=%v", got, err)
+			}
+		})
+	}
+}
+
 func TestAwaitCompletionPreservesValuesAndOrder(t *testing.T) {
 	s, err := mode.New(mode.Options{})
 	if err != nil {

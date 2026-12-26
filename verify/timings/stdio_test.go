@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -23,18 +25,37 @@ func TestFraming(t *testing.T) {
 			continue
 		}
 		if err != nil || out.Result != float64(42) || m.Received != int64(len(raw)) || m.Sent != int64(in.Len()) ||
-			!strings.HasSuffix(in.String(), "\n") || !strings.Contains(in.String(), `"timing_id":"one"`) {
+			!strings.HasSuffix(in.String(), "\n") || !strings.Contains(in.String(), `"id":"one"`) || strings.Contains(in.String(), `"inputs"`) {
 			t.Fatalf("framing: %v, %+v, %s", err, m, &in)
 		}
 	}
 }
 
+func TestProfileRequiresLogGrowth(t *testing.T) {
+	const raw = `{"jsonrpc":"2.0","id":"one","result":{"structuredContent":{"session":"s","session_id":"private","status":"completed"}}}` + "\n"
+	path := filepath.Join(t.TempDir(), "debug.jsonl")
+	for _, data := range []string{"", "old\n"} {
+		if data != "" {
+			if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c := &client{in: &bytes.Buffer{}, out: bufio.NewReader(strings.NewReader(raw)),
+			calls: map[string]*Call{}, logPath: path, logEnd: int64(len(data))}
+		_, _, err := c.call("one", mcpserver.RunCodeInput{Code: "0", Session: "s"}, nil)
+		if err == nil || len(c.calls) != 0 {
+			t.Fatal("accepted a receipt without a new debug record")
+		}
+	}
+}
+
 func TestDebugProfileValidation(t *testing.T) {
-	const prefix = `{"pid":7,"mode":"mcp","inputs_preview":"{\"timing_id\":\"a\"}","session_id":"s","status":"completed","duration_ms":0,"profile":`
+	const prefix = `{"pid":7,"mode":"mcp","session_id":"s","status":"completed","duration_ms":0,"profile":`
 	check := func(profile string, valid bool) {
 		t.Helper()
-		m := &Call{ID: "a", sessionID: "s", Status: "completed"}
-		err := join(strings.NewReader(prefix+profile+"}"), 7, map[string]*Call{"a": m})
+		line := prefix + profile + "}\n"
+		m := &Call{ID: "a", sessionID: "s", Status: "completed", logEnd: int64(len(line))}
+		err := join(strings.NewReader(line), 7, map[string]*Call{"a": m})
 		if (err == nil) != valid || (m.Debug != nil) != valid {
 			t.Fatalf("profile %s: want valid=%t, got %v, %+v", profile, valid, err, m.Debug)
 		}
@@ -68,16 +89,18 @@ func TestDebugProfileValidation(t *testing.T) {
 }
 
 func TestDebugJoin(t *testing.T) {
-	const a = `{"pid":7,"mode":"mcp","inputs_preview":"{\"timing_id\":\"a\"}","session_id":"private","status":"completed","duration_ms":0,"profile":{"active_us":55},"code":"private","workdir":"private","result_preview":"private"}`
-	b := strings.Replace(strings.Replace(a, `\"a\"`, `\"b\"`, 1), ":55", ":20", 1)
-	fresh := func() map[string]*Call {
+	// Same session, status and process. The second row's legacy preview is
+	// deliberately misleading. Only the observed record boundaries matter.
+	const a = `{"pid":7,"mode":"mcp","session_id":"private","status":"completed","duration_ms":0,"profile":{"active_us":55},"code":"private","workdir":"private","result_preview":"private"}` + "\n"
+	const b = `{"pid":7,"mode":"mcp","session_id":"private","status":"completed","duration_ms":0,"profile":{"active_us":20},"inputs_preview":"{\"timing_id\":\"a\"}"}` + "\n"
+	fresh := func(first, end int) map[string]*Call {
 		return map[string]*Call{
-			"a": {ID: "a", sessionID: "private", Status: "completed"},
-			"b": {ID: "b", sessionID: "private", Status: "completed"},
+			"a": {ID: "a", sessionID: "private", Status: "completed", logEnd: int64(first)},
+			"b": {ID: "b", sessionID: "private", Status: "completed", logEnd: int64(end)},
 		}
 	}
-	calls := fresh()
-	if err := join(strings.NewReader(b+"\n"+a), 7, calls); err != nil {
+	calls := fresh(len(a), len(a+b))
+	if err := join(strings.NewReader(a+b), 7, calls); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := json.Marshal(calls)
@@ -86,12 +109,21 @@ func TestDebugJoin(t *testing.T) {
 		t.Fatalf("unsafe or mismatched projection: %s, %v", raw, err)
 	}
 	for _, bad := range []string{
-		a, a + a, a + "{", a + strings.Replace(b, ":7", ":8", 1),
-		a + strings.Replace(b, "completed", "timeout", 1), a + strings.Replace(b, "private", "other", 1),
-		a + strings.Replace(b, "profile", "other", 1), a + strings.Replace(b, `"active_us":20`, `"operations":{"private":{}}`, 1),
+		"{\n", b + b, strings.TrimSuffix(b, "\n"), strings.Replace(b, ":7", ":8", 1),
+		strings.Replace(b, "mcp", "cli", 1), strings.Replace(b, "completed", "timeout", 1),
+		strings.Replace(b, "private", "other", 1), strings.Replace(b, "profile", "other", 1),
+		strings.Replace(b, `"duration_ms":0`, `"duration_ms":-1`, 1), strings.Replace(b, `"duration_ms":0,`, ``, 1),
 	} {
-		if err := join(strings.NewReader(bad), 7, fresh()); err == nil {
+		if err := join(strings.NewReader(a+bad), 7, fresh(len(a), len(a+bad))); err == nil {
 			t.Fatalf("accepted %s", bad)
 		}
+	}
+	for _, pair := range [][2]int{{0, len(a + b)}, {len(a), len(a)}, {len(a) - 1, len(a + b)}, {len(a), len(a+b) + 1}} {
+		if err := join(strings.NewReader(a+b), 7, fresh(pair[0], pair[1])); err == nil {
+			t.Fatalf("accepted invalid boundaries %v", pair)
+		}
+	}
+	if err := join(strings.NewReader(a), 7, fresh(len(a), len(a+b))); err == nil {
+		t.Fatal("accepted missing last record")
 	}
 }

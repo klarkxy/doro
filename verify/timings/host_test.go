@@ -35,7 +35,7 @@ func checkPlan(t *testing.T, r *Report) {
 			if err := d.Decode(&plan); err != nil {
 				t.Fatal(err)
 			}
-			if plan.Task != s.Task || plan.Phase != s.Phase || plan.ID != m.ID || plan.Arguments.Inputs["timing_id"] != m.ID {
+			if plan.Task != s.Task || plan.Phase != s.Phase || plan.ID != m.ID || plan.Arguments.Inputs != nil {
 				t.Fatalf("unexpected host plan entry for %s", m.ID)
 			}
 			host.Calls = append(host.Calls, hostCall{ID: m.ID, SessionID: "private-" + m.sessionID, Session: &plan.Arguments.Session, Status: m.Status,

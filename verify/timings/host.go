@@ -49,7 +49,7 @@ func PrepareHost(dir string, n, rows int, dst io.Writer) error {
 				}
 				for i := first; i < len(task.scripts); i++ {
 					id := callID(session, phase, i)
-					args := mcpserver.RunCodeInput{Session: session, Code: task.scripts[max(i, 0)], Inputs: trace(id)}
+					args := mcpserver.RunCodeInput{Session: session, Code: task.scripts[max(i, 0)]}
 					if err := e.Encode(plannedCall{task.name, phase, rep, id, args}); err != nil {
 						return err
 					}

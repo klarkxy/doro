@@ -166,8 +166,13 @@ func TestRealStdio(t *testing.T) {
 		wake["sent_bytes"].P50 <= r.Summary["stdio/true/batch/wake"]["sent_bytes"].P50 {
 		t.Fatalf("wrong wake metrics: %v", wake)
 	}
-	if _, ok := r.Summary["stdio/false/noop/reuse"]["handler_ms"]; ok {
-		t.Error("invented missing measurement")
+	for _, key := range []string{"handler_ms", "profile_stat_us"} {
+		if _, ok := r.Summary["stdio/false/noop/reuse"][key]; ok {
+			t.Errorf("invented %s with recording off", key)
+		}
+		if r.Summary["stdio/true/noop/reuse"][key].N != 1 {
+			t.Errorf("missing %s with recording on", key)
+		}
 	}
 	checkPlan(t, r)
 }

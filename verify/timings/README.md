@@ -22,7 +22,7 @@ go test -count=1 ./verify/timings ./verify/cmd/timings
 (Get-Content -Raw "$dir/paired.json" | ConvertFrom-Json).summary.'stdio/true/batch/reuse'
 ```
 
-`-n` 默认 10，每个任务和阶段各取 n 个样本。默认关闭记录，不继承 `DORO_DEBUG_LOG`。`-paired` 对同一个 debug 二进制分别关闭和开启记录，逐轮交换先后，缺少日志则失败。开启时 #148 原始 JSONL 可能含合成源码、参数预览、路径和结果，限本次私有临时目录，关联后删除。异常强杀可能留下临时目录，勿分享原始日志或归档。无需修改宿主全局配置。
+`-n` 默认 10，每个任务和阶段各取 n 个样本。默认关闭记录，不继承 `DORO_DEBUG_LOG`。`-paired` 对同一个 debug 二进制分别关闭和开启记录，逐轮交换先后，缺少日志则失败。开启时 #148 原始 JSONL 可能含合成源码、路径和结果，仅写入本次私有临时目录。每次启动前清掉旧记录，回调、进程退出或关联失败时也会清理。驱动被强杀仍可能留下临时目录，勿分享原始日志或归档。无需修改宿主全局配置。
 
 ## 任务和计时范围
 
@@ -45,11 +45,14 @@ go test -count=1 ./verify/timings ./verify/cmd/timings
 | `elapsed_us`、`rpc_elapsed_us` | 任务墙钟含调用间控制与校验。后者为单次 RPC 耗时的和，每拍从请求编码前到响应解码后 |
 | `encode_us`、`write_us`、`wait_read_us`、`decode_us` | 客户端 JSON 编码、写入管道、等待并读完一帧、解码。等待与服务端处理重叠 |
 | `sent_bytes`、`received_bytes` | 实际 JSON-RPC 帧，含换行，排除握手。取消探针另含取消通知的发送字节，`marker_wait_us` 单列通知前等待 |
+| `profile_stat_us` | 仅记录开启时，驱动在每次解码回执后查询私有日志长度的耗时。计入任务 `elapsed_us`，在 `rpc_elapsed_us` 之外 |
 | `handler_ms` | #148 的 `duration_ms`，MCP 处理函数入口到快照，按拍向下取整。包含窗口提交、查找及部分转换，止于写 debug 日志和最终响应编码之前 |
 | `lookup_us`、`active_us` | 命名会话查找、已计时模块的活跃区间并集，均在处理函数内。`debug.operations` 列出调用、错误、未结束数与完成耗时。并发累计可能超过墙钟 |
 | `rpc_calls`、`executions`、`window_reuses`、`module_calls` | 请求、实际执行、同代窗口在首次执行后的复用、已计时模块调用。模块数只在记录开启时给出 |
 
-MCP debug 的 `call_id` 当前为空。驱动令 JSON-RPC ID 等于唯一合成输入 `inputs.timing_id`，按进程、该 ID、会话和状态关联 #148 记录，拒绝缺失、重复或错配。`unavailable` 单列服务端排队、纯 VM 或 JS 执行、服务端编码、纯管道传输及缺失的宿主等待。不可用外层减处理函数推算宿主开销，也不可用处理时长减活跃时间推算 JS 耗时。
+夹具只使用固定的命名窗口，要求回执带同名会话和 `session_id`。每个进程专用一份日志，同时只发一个工具请求。#148 在回执前同步追加一行 JSONL。驱动核对 JSON-RPC ID 后、下次发送前记录文件长度，退出后按该 ID 对应的行尾字节位置逐一核对进程、模式、会话 ID、状态和 profile。每次必须恰好增加一条完整记录，缺失、重复、多余或错配均失败。无需向脚本传入关联参数，也不读取 `inputs_preview`。此方法依赖串行请求和同步写入，不适用于并发或异步记录。
+
+`unavailable` 单列服务端排队、纯 VM 或 JS 执行、服务端编码、纯管道传输及缺失的宿主等待。不可用外层减处理函数推算宿主开销，也不可用处理时长减活跃时间推算 JS 耗时。
 
 ## 功能探针
 
@@ -68,7 +71,7 @@ MCP debug 的 `call_id` 当前为空。驱动令 JSON-RPC ID 等于唯一合成�
 ```
 
 1. 每个 trial 和 task 组合使用全新进程，工作区指向 `fixture/work`，独立空归档放在工作区外。使用同一二进制、预设、权限和超时。按 JSONL 顺序把每行 `arguments` 原样传给宿主的 `run_code`。复用阶段保持窗口，唤醒前正常退出并保留该组归档重启。若宿主不能控制冷启动或重启，只提交实际可核实的完整阶段。
-2. 用 `inputs.timing_id` 关联宿主外层记录、回执和可选的本次 debug 数据。外层从提交工具到收到结果，单独记每拍。宿主不能给出单独等待时省略 `host_wait_us`。切勿用同 ID 的另一次 stdio 样本补测量。
+2. 在宿主侧保存计划行 `id` 到实际工具调用与回执的映射，无需改写 `arguments`。外层从提交工具到收到结果，单独记每拍。只有能独立确认对应记录时才提供本次 debug 数据。宿主不能给出单独等待时省略 `host_wait_us`。切勿用同 ID 的另一次 stdio 样本补测量。
 3. 保存一个 UTF-8 JSON 对象，字段见下表。只使用脱敏标签，环境不同的试验分别导入。可省略整组任务。每个提交阶段必须包含其全部调用。只提供复用阶段时，仍需按计划先执行 cold，使回执的 turn_seq 对齐。
 
 | 位置 | 字段 |

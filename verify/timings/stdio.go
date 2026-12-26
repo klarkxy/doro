@@ -23,22 +23,24 @@ const protocol = "2025-11-25"
 // A Call covers one request, including JSON encoding and receipt decoding.
 // WaitReadUS overlaps server work. Neither it nor its residual is wire latency.
 type Call struct {
-	ID           string       `json:"id"`
-	Status       string       `json:"status"`
-	ElapsedUS    int64        `json:"elapsed_us"`
-	EncodeUS     int64        `json:"encode_us"`
-	WriteUS      int64        `json:"write_us"`
-	MarkerWaitUS int64        `json:"marker_wait_us,omitempty"`
-	WaitReadUS   int64        `json:"wait_read_us"`
-	DecodeUS     int64        `json:"decode_us"`
-	Sent         int64        `json:"sent_bytes"`
-	Received     int64        `json:"received_bytes"`
-	Truncated    bool         `json:"truncated"`
-	TurnSeq      int64        `json:"turn_seq"`
-	Generation   int          `json:"vm_generation"`
-	Debug        *observation `json:"debug,omitempty"`
+	ID            string       `json:"id"`
+	Status        string       `json:"status"`
+	ElapsedUS     int64        `json:"elapsed_us"`
+	EncodeUS      int64        `json:"encode_us"`
+	WriteUS       int64        `json:"write_us"`
+	MarkerWaitUS  int64        `json:"marker_wait_us,omitempty"`
+	WaitReadUS    int64        `json:"wait_read_us"`
+	DecodeUS      int64        `json:"decode_us"`
+	Sent          int64        `json:"sent_bytes"`
+	Received      int64        `json:"received_bytes"`
+	Truncated     bool         `json:"truncated"`
+	TurnSeq       int64        `json:"turn_seq"`
+	Generation    int          `json:"vm_generation"`
+	ProfileStatUS int64        `json:"profile_stat_us,omitempty"`
+	Debug         *observation `json:"debug,omitempty"`
 
-	// Private reference data for pairing external host receipts.
+	// Private reference data for pairing logs and external host receipts.
+	logEnd    int64
 	expected  *int
 	sessionID string
 }
@@ -48,6 +50,8 @@ type client struct {
 	out       *bufio.Reader
 	startupUS int64
 	calls     map[string]*Call
+	logPath   string
+	logEnd    int64
 }
 
 func removeLog(path string) error {
@@ -72,8 +76,9 @@ func withServer(ctx context.Context, bin *measuredBinary, dir string, profile bo
 	cmd.Dir = work
 	cmd.Env = []string{"HOME=" + dir, "USERPROFILE=" + dir, "APPDATA=" + dir, "XDG_CONFIG_HOME=" + dir,
 		"TEMP=" + dir, "TMP=" + dir, "TMPDIR=" + dir}
-	logPath := filepath.Join(dir, "debug.jsonl")
+	var logPath string
 	if profile {
+		logPath = filepath.Join(dir, "debug.jsonl")
 		// The recorder appends. Discard any stale private log before launch
 		// and clean up after Wait, including failed exchanges and joins.
 		if err := removeLog(logPath); err != nil {
@@ -94,7 +99,7 @@ func withServer(ctx context.Context, bin *measuredBinary, dir string, profile bo
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	c := &client{in: in, out: bufio.NewReader(out), calls: make(map[string]*Call)}
+	c := &client{in: in, out: bufio.NewReader(out), calls: make(map[string]*Call), logPath: logPath}
 	err = c.initialize()
 	c.startupUS = now().Sub(start).Microseconds()
 	if err == nil {
@@ -210,12 +215,13 @@ func (c *client) exchange(m *Call, method string, params any, afterWrite func(*C
 	return r, nil
 }
 
+// call accepts the fixture's explicit named sessions only. A wake notice
+// need not have a result, so each scenario checks its own output contract.
 func (c *client) call(id string, args mcpserver.RunCodeInput, afterWrite func(*Call) error) (*Call, mcpserver.RunCodeOutput, error) {
 	m := &Call{ID: id}
 	if c.calls[id] != nil {
 		return nil, mcpserver.RunCodeOutput{}, errors.New("duplicate call ID")
 	}
-	args.Inputs = trace(id)
 	r, err := c.exchange(m, "tools/call", mcp.CallToolParams{Name: mcpserver.RunCodeToolName, Arguments: args}, afterWrite)
 	out := r.Result.Output
 	if err != nil {
@@ -227,6 +233,22 @@ func (c *client) call(id string, args mcpserver.RunCodeInput, afterWrite func(*C
 	if out.Session != args.Session || out.SessionID == "" || out.Status == "" ||
 		r.Result.IsError != (out.Status != "completed" && out.Status != "session_archived") {
 		return nil, out, fmt.Errorf("%s: inconsistent run_code receipt", id)
+	}
+	// #148 appends the record synchronously before returning the RPC.
+	// No next request can start until we capture this ID's exact log end.
+	// Keep this instrumentation outside the RPC clock and off by default.
+	if c.logPath != "" {
+		start := now()
+		info, err := os.Stat(c.logPath)
+		m.ProfileStatUS = now().Sub(start).Microseconds()
+		if err != nil {
+			return nil, out, errors.New("missing MCP profile: build doro with -tags debug")
+		}
+		if info.Size() <= c.logEnd {
+			return nil, out, fmt.Errorf("%s: debug log did not advance", id)
+		}
+		c.logEnd = info.Size()
+		m.logEnd = c.logEnd
 	}
 	m.Status, m.Truncated, m.sessionID = out.Status, out.Truncated, out.SessionID
 	m.TurnSeq, m.Generation = out.TurnSeq, out.VMGeneration

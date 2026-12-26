@@ -2,7 +2,6 @@ package engine
 
 import (
 	"fmt"
-	"maps"
 	"math"
 	"slices"
 	"strconv"
@@ -36,11 +35,19 @@ func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 			line += ": " + trimToUTF8Bytes(info.Description, maxHelpBytes)
 		}
 		if nm != nil && len(nm.Exports) > 0 {
-			keys := slices.Sorted(maps.Keys(nm.Exports))
-			if len(keys) > 12 {
-				keys = append(keys[:12], fmt.Sprintf("...+%d", len(keys)-12))
+			if len(nm.Exports) > maxCatalogItems {
+				line += fmt.Sprintf(" [%d exports, use help on a specific member]", len(nm.Exports))
+			} else {
+				keys := make([]string, 0, len(nm.Exports))
+				for k := range nm.Exports {
+					keys = append(keys, k)
+				}
+				slices.Sort(keys)
+				if len(keys) > 12 {
+					keys = append(keys[:12], fmt.Sprintf("...+%d", len(keys)-12))
+				}
+				line += " [" + strings.Join(keys, ", ") + "]"
 			}
-			line += " [" + strings.Join(keys, ", ") + "]"
 		}
 		b.WriteString(line + "\n")
 		if b.Len() >= maxHelpBytes {
@@ -121,7 +128,7 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 		if reason, ok := r.unavailableCaps[name]; ok {
 			return fmt.Sprintf("%s: unavailable — %s", name, reason)
 		}
-		if info, nm := r.modLoader.visibleModule(name); info.Kind != "" {
+		if info, nm, ok := r.modLoader.catalogModule(name); ok {
 			if nm != nil {
 				return r.formatNativeModuleSpecHelp(info, nm)
 			}
@@ -141,7 +148,8 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 					return fmt.Sprintf("module %q (package, loaded): %s", name, exp.accessorLabel)
 				}
 				if obj, ok := exp.value.(*goja.Object); ok && !isJSProxy(obj) {
-					return r.formatLoadedModuleHelp(vm, obj, moduleDoc{Name: name}, "package, loaded")
+					info.Kind = "package, loaded"
+					return r.formatLoadedModuleHelp(vm, obj, info)
 				}
 				return fmt.Sprintf("module %q (package, loaded): %s", name, r.safeTypeSummary(vm, exp.value))
 			}
@@ -161,14 +169,10 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 		return joinHelp(formatHostDoc(doc), doc.Detail)
 	}
 	if mdoc, ok := r.modDocs[obj]; ok {
-		if _, direct := r.modLoader.reg.(*modules.StaticRegistry); !direct {
-			info, mod := r.modLoader.visibleModule(mdoc.Name)
-			if mod == nil {
-				return "Module not listed in this window."
-			}
-			mdoc.Description = info.Description
+		if info, mod, visible := r.modLoader.catalogModule(mdoc.Name); visible && mod != nil {
+			return r.formatLoadedModuleHelp(vm, obj, info)
 		}
-		return r.formatLoadedModuleHelp(vm, obj, mdoc, "native")
+		return "Module not listed in this window."
 	}
 
 	// Generic bounded trap-free & getter-free inspection.
@@ -224,7 +228,14 @@ func (r *Runtime) formatNativeModuleSpecHelp(info modules.ModuleInfo, nm *module
 		b.WriteString(": " + info.Description)
 	}
 	b.WriteString("\n")
-	keys := slices.Sorted(maps.Keys(nm.Exports))
+	if len(nm.Exports) > maxCatalogItems {
+		return joinHelp(b.String(), fmt.Sprintf("%d exports, use help on a specific member.", len(nm.Exports)))
+	}
+	keys := make([]string, 0, len(nm.Exports))
+	for k := range nm.Exports {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
 	limit := min(len(keys), maxHelpItems)
 	for i := range limit {
 		k := keys[i]
@@ -250,9 +261,9 @@ func (r *Runtime) formatNativeModuleSpecHelp(info modules.ModuleInfo, nm *module
 	return out
 }
 
-func (r *Runtime) formatLoadedModuleHelp(vm *goja.Runtime, obj *goja.Object, mdoc moduleDoc, kind string) string {
+func (r *Runtime) formatLoadedModuleHelp(vm *goja.Runtime, obj *goja.Object, mdoc modules.ModuleInfo) string {
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("module %q (%s)", mdoc.Name, kind))
+	b.WriteString(fmt.Sprintf("module %q (%s)", mdoc.Name, mdoc.Kind))
 	if mdoc.Description != "" {
 		b.WriteString(": " + mdoc.Description)
 	}

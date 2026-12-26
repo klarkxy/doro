@@ -200,23 +200,6 @@ func (m *moduleLoader) availableStatus(info modules.ModuleInfo) string {
 	return ""
 }
 
-// Consume each borrowed registration before the next registry lookup.
-func (m *moduleLoader) visibleModules(yield func(modules.ModuleInfo, *modules.NativeModule) bool) {
-	scope := m.rt.getScope(m.rt.loop.CurrentExecScope())
-	infos := m.availableInfos(scope)
-	for i, candidate := range infos {
-		if scope.catalogCanceled() {
-			return
-		}
-		if !modules.ValidCatalogName(candidate.Name) {
-			continue
-		}
-		if info, mod := resolveCatalogCandidate(infos, i, m.reg, m.catalogNative); info.Kind != "" && !yield(info, mod) {
-			return
-		}
-	}
-}
-
 func (m *moduleLoader) availableInfos(scope *evalScope) []modules.ModuleInfo {
 	if scope.catalogCanceled() {
 		return nil
@@ -256,44 +239,18 @@ func (m *moduleLoader) availableInfos(scope *evalScope) []modules.ModuleInfo {
 
 // Hints follow the same visible list as help.search. A loaded module or
 // private overlay may be resolvable without being advertised by the host.
-func (m *moduleLoader) visibleModule(name string) (modules.ModuleInfo, *modules.NativeModule) {
-	if m == nil || !modules.ValidCatalogName(name) {
-		return modules.ModuleInfo{}, nil
-	}
-	scope := m.rt.getScope(m.rt.loop.CurrentExecScope())
-	if scope.catalogCanceled() {
-		return modules.ModuleInfo{}, nil
-	}
-	// A direct static registry publishes every native. Look up just this
-	// registration, then fall back to the sorted startup package snapshot.
-	infos := m.cachedAvailable
-	_, static := m.reg.(*modules.StaticRegistry)
-	if static {
-		if mod, ok := m.catalogNative(name); ok && mod != nil {
-			return modules.ModuleInfo{Name: name, Kind: "native", Description: mod.Description}, mod
-		}
-		infos = m.cachedPackages
-	}
-	i, found := slices.BinarySearchFunc(infos, name, func(info modules.ModuleInfo, key string) int {
-		return strings.Compare(info.Name, key)
-	})
-	if !found {
-		return modules.ModuleInfo{}, nil
-	}
-	if static {
-		return infos[i], nil
-	}
-	return resolveCatalogCandidate(infos, i, m.reg, m.catalogNative)
-}
-
 func (m *moduleLoader) visibleKind(name string) string {
-	info, _ := m.visibleModule(name)
-	return info.Kind
+	if m != nil {
+		if info, _, ok := m.catalogModule(name); ok {
+			return info.Kind
+		}
+	}
+	return ""
 }
 
 func (m *moduleLoader) visibleFunction(module, member string) *HostFunc {
-	_, mod := m.visibleModule(module)
-	if mod == nil {
+	_, mod, ok := m.catalogModule(module)
+	if !ok || mod == nil {
 		return nil
 	}
 	return hostFunction(mod.Exports[member])
@@ -475,10 +432,7 @@ func (m *moduleLoader) loadNative(vm *goja.Runtime, resolved *modules.ResolvedMo
 	if err != nil {
 		panic(vm.NewGoError(fmt.Errorf("failed to bind registered module %q: %w", resolved.Native.Name, err)))
 	}
-	m.rt.recordModuleDoc(expObj, moduleDoc{
-		Name:        resolved.Native.Name,
-		Description: resolved.Native.Description,
-	})
+	m.rt.recordModuleDoc(expObj, moduleDoc{Name: resolved.Native.Name})
 
 	modObj := vm.NewObject()
 	_ = modObj.Set("id", resolved.ID)

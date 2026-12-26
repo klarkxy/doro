@@ -39,22 +39,29 @@ func parseCatalogCursor(raw string) (catalogCursor, bool) {
 // A zero-value catalog is the complete off-loop host view. A VM may have
 // no foreground scope (e.g. a timer), but must still enforce its budget.
 type catalogIndex struct {
-	reg     modules.Registry
-	items   []modules.Capability
-	seen    map[string]struct{}
-	scope   *evalScope
-	start   catalogCursor
-	next    string
-	filter  func(modules.Capability) bool
-	scanned int
-	bounded bool
-	static  bool
-	partial bool
+	items     []modules.Capability
+	seen      map[string]struct{}
+	scope     *evalScope
+	start     catalogCursor
+	next      string
+	filter    func(modules.Capability) bool
+	scanned   int
+	bounded   bool
+	nativeDoc bool
+	partial   bool
+}
+
+// Static registrations and bare ListNative names have no separate public
+// description. A wrapper's explicit listing can replace or omit it.
+func useNativeDescription(reg modules.Registry) bool {
+	_, static := reg.(*modules.StaticRegistry)
+	_, listed := reg.(modules.AvailableLister)
+	return static || !listed
 }
 
 // Capabilities enumerates host metadata off-loop without VM clipping.
 func Capabilities(reg modules.Registry) []modules.Capability {
-	c := catalogIndex{reg: reg}
+	c := catalogIndex{nativeDoc: useNativeDescription(reg)}
 	c.collect(func(name string) (*modules.NativeModule, bool) {
 		return modules.LookupCatalogNative(reg, name)
 	}, snapshotAvailableModules(reg))
@@ -66,7 +73,7 @@ func Capabilities(reg modules.Registry) []modules.Capability {
 
 func (m *moduleLoader) capabilities(query string, start catalogCursor) catalogIndex {
 	scope := m.rt.getScope(m.rt.loop.CurrentExecScope())
-	c := catalogIndex{reg: m.reg, bounded: true, scope: scope, start: start}
+	c := catalogIndex{bounded: true, scope: scope, start: start}
 	if query != "" {
 		q := strings.ToLower(strings.TrimSpace(query))
 		terms := strings.Fields(q)
@@ -75,20 +82,8 @@ func (m *moduleLoader) capabilities(query string, start catalogCursor) catalogIn
 	if scope.catalogCanceled() {
 		return c
 	}
-	// The sorted startup names remain valid until a new native name is
-	// registered. Always read the description from the selected registration
-	// for a direct static registry, and from the public list for wrappers.
-	visible := m.cachedAvailable
-	if sr, ok := m.reg.(*modules.StaticRegistry); ok && sr != nil {
-		c.static = true
-		if n := modules.NativeCatalogCount(sr); n != m.cachedNativeCount {
-			visible = m.availableInfos(scope)
-			if scope.catalogCanceled() {
-				return c
-			}
-			m.cachedAvailable, m.cachedNativeCount = visible, n
-		}
-	}
+	c.nativeDoc = useNativeDescription(m.reg)
+	visible := m.catalogInfos(scope)
 	// Only one provider can resume beyond the first raw scan in a segment.
 	// Remember its range, never its metadata, for subsequent help(match.id).
 	if start.phase == "op" && start.module < len(visible) {
@@ -96,6 +91,39 @@ func (m *moduleLoader) capabilities(query string, start catalogCursor) catalogIn
 	}
 	c.collect(m.catalogNative, visible)
 	return c
+}
+
+// The sorted startup names remain valid until a new static native name
+// is registered. Descriptions and provider metadata are resolved at use.
+func (m *moduleLoader) catalogInfos(scope *evalScope) []modules.ModuleInfo {
+	if sr, ok := m.reg.(*modules.StaticRegistry); ok && sr != nil {
+		if n := modules.NativeCatalogCount(sr); n != m.cachedNativeCount {
+			visible := m.availableInfos(scope)
+			if scope.catalogCanceled() {
+				return nil
+			}
+			m.cachedAvailable, m.cachedNativeCount = visible, n
+		}
+	}
+	return m.cachedAvailable
+}
+
+// Iterate lazily so the overview can stop at its byte limit. Do not consult
+// Discover or re-enumerate virtual packages for either module listing.
+func (m *moduleLoader) visibleModules(yield func(modules.ModuleInfo, *modules.NativeModule) bool) {
+	scope := m.rt.getScope(m.rt.loop.CurrentExecScope())
+	infos := m.catalogInfos(scope)
+	for i, item := range infos {
+		if scope.catalogCanceled() {
+			return
+		}
+		if i > 0 && infos[i-1].Name == item.Name {
+			continue // both public candidates were resolved together
+		}
+		if info, mod, ok := m.catalogModule(item.Name); ok && !yield(info, mod) {
+			return
+		}
+	}
 }
 
 func (s *evalScope) catalogCanceled() bool {
@@ -170,17 +198,13 @@ func sortedRegistryInfos(reg modules.Registry, infos []modules.ModuleInfo) []mod
 
 // Resolve each sorted name once. A private native shadows a public package
 // without becoming visible itself. The native candidate sorts first.
-func resolveCatalogCandidate(infos []modules.ModuleInfo, i int, reg modules.Registry, lookup func(string) (*modules.NativeModule, bool)) (modules.ModuleInfo, *modules.NativeModule) {
+func resolveCatalogCandidate(infos []modules.ModuleInfo, i int, lookup func(string) (*modules.NativeModule, bool)) (modules.ModuleInfo, *modules.NativeModule) {
 	info := infos[i]
 	if i > 0 && infos[i-1].Name == info.Name {
 		return modules.ModuleInfo{}, nil
 	}
 	if mod, ok := lookup(info.Name); ok && mod != nil {
 		if info.Kind == "native" {
-			// Explicit public listings can hide or replace the native description.
-			if _, listed := reg.(modules.AvailableLister); !listed {
-				info.Description = mod.Description
-			}
 			return info, mod
 		}
 	} else {
@@ -206,6 +230,13 @@ func (m *moduleLoader) catalogNative(name string) (*modules.NativeModule, bool) 
 		return nil, false
 	}
 	if entry := m.cache["native:"+name]; entry != nil && entry.native != nil {
+		// A wrapper may withdraw an entire module after it was loaded.
+		// Its startup list is an upper bound, not a permanent grant.
+		if _, static := m.reg.(*modules.StaticRegistry); !static {
+			if live, ok := modules.LookupCatalogNative(m.reg, name); !ok || live == nil {
+				return nil, false
+			}
+		}
 		// Reuse the registration that created this instance, including its
 		// live Discover callback. Do not inspect mutable JavaScript exports.
 		return entry.native, true
@@ -306,7 +337,7 @@ func (c *catalogIndex) collect(lookup func(string) (*modules.NativeModule, bool)
 			c.partial = true
 			continue
 		}
-		info, mod := resolveCatalogCandidate(visible, i, c.reg, lookup)
+		info, mod := resolveCatalogCandidate(visible, i, lookup)
 		if info.Kind == "" {
 			continue
 		}
@@ -321,7 +352,7 @@ func (c *catalogIndex) collect(lookup func(string) (*modules.NativeModule, bool)
 			start = c.start
 		}
 		if start.phase == "" || start.phase == "module" {
-			if c.static {
+			if c.nativeDoc {
 				info.Description = mod.Description
 			}
 			c.add(name, modules.Operation{Source: "module", Name: name, Summary: info.Description})

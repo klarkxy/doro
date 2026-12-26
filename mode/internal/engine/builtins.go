@@ -46,8 +46,7 @@ type hostDoc struct {
 }
 
 type moduleDoc struct {
-	Name        string
-	Description string
+	Name string
 }
 
 type exitInterrupt struct {

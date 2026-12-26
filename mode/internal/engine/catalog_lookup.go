@@ -16,8 +16,35 @@ type discoveryRange struct {
 // whereas a wrapper's startup list is authoritative even for a known ID.
 // Neither path needs a package rescan or an export enumeration.
 func (m *moduleLoader) catalogModule(name string) (modules.ModuleInfo, *modules.NativeModule, bool) {
-	info, mod := m.visibleModule(name)
-	return info, mod, info.Kind != ""
+	if !modules.ValidCatalogName(name) {
+		return modules.ModuleInfo{}, nil, false
+	}
+	if m.rt.getScope(m.rt.loop.CurrentExecScope()).catalogCanceled() {
+		return modules.ModuleInfo{}, nil, false
+	}
+	infos := m.cachedAvailable
+	_, static := m.reg.(*modules.StaticRegistry)
+	if static {
+		if mod, ok := m.catalogNative(name); ok && mod != nil {
+			return modules.ModuleInfo{Name: name, Kind: "native", Description: mod.Description}, mod, true
+		}
+		infos = m.cachedPackages
+	}
+	i, found := slices.BinarySearchFunc(infos, name, func(info modules.ModuleInfo, key string) int {
+		return strings.Compare(info.Name, key)
+	})
+	if !found {
+		return modules.ModuleInfo{}, nil, false
+	}
+	if static {
+		return infos[i], nil, true
+	}
+	info, mod := resolveCatalogCandidate(infos, i, m.catalogNative)
+	ok := info.Kind != ""
+	if ok && mod != nil && useNativeDescription(m.reg) {
+		info.Description = mod.Description
+	}
+	return info, mod, ok
 }
 
 // Look up a capability without building a potentially incomplete global

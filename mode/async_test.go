@@ -238,6 +238,7 @@ func TestInterruptedSubscriberLeavesSharedHostPromiseIntact(t *testing.T) {
 		_, err = s.Submit(t.Context(), mode.Request{
 			Code: `late.catch(() => touched++);
 				p.finally(() => touched++);
+				eval("p.then(() => touched++)");
 				await p.then(() => { touched++; inputs.mark() });`,
 			Inputs: map[string]any{"mark": mark}, Timeout: time.Second,
 		})

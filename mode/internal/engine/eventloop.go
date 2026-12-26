@@ -382,14 +382,23 @@ func (l *EventLoop) restoreScopeOnExit(stackBase int, prevExec asyncScope, prevR
 // both execScope and runningScope to scope (restoring previous values on return).
 // Must be called on the loop goroutine.
 func (l *EventLoop) WithScopeOnLoop(scope int64, fn func()) {
+	l.mu.Lock()
+	hosts := l.liveScopes[scope]
+	l.mu.Unlock()
+	l.withAsyncScope(asyncScope{id: scope, hosts: hosts}, fn)
+}
+
+// A callback can outlive liveScopes. Restore the original limits from its
+// snapshot. Foreground access still requires an active registration.
+func (l *EventLoop) withAsyncScope(scope asyncScope, fn func()) {
 	stackBase := len(l.asyncStack)
 	prevExec := l.execScope
 	l.mu.Lock()
 	prevRunning := l.runningScope
-	l.runningScope = scope
-	l.execScope = asyncScope{id: scope, hosts: l.liveScopes[scope]}
+	l.runningScope = scope.id
+	l.execScope = scope
 	l.mu.Unlock()
-	defer l.restoreScopeOnExit(stackBase, prevExec, prevRunning, scope)
+	defer l.restoreScopeOnExit(stackBase, prevExec, prevRunning, scope.id)
 	fn()
 }
 

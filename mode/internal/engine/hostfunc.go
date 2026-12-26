@@ -420,7 +420,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 		}
 
 		// Default async path: create Promise on the event loop, run business handler
-		// in a goroutine, validate return value off-loop, and settle back via RunWithScope
+		// in a goroutine, validate return value off-loop, and settle in the captured scope
 		// (skipping settlement if the owning turn was soft-interrupted).
 		promise, resolve, reject := vm.NewPromise()
 		if hf.captureContext != nil {
@@ -436,24 +436,16 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 			}
 			callCtx = captured
 		}
-		var ownerSeq int64
-		if ownerScope != nil {
-			ownerSeq = ownerScope.scopeID
-		}
+		origin := r.loop.execScope
 		scheduleSettle := func(fn func(*goja.Runtime)) {
 			if ownerScope != nil && ownerScope.aborted.Load() {
 				return
 			}
-			wrapped := func(vm *goja.Runtime) {
+			r.loop.RunOnLoop(func(vm *goja.Runtime) {
 				if ownerScope.canSettleHostCall() {
-					fn(vm)
+					r.loop.withAsyncScope(origin, func() { fn(vm) })
 				}
-			}
-			if ownerSeq > 0 {
-				r.loop.RunWithScope(ownerSeq, wrapped)
-			} else {
-				r.loop.RunOnLoop(wrapped)
-			}
+			})
 		}
 		go func() {
 			defer cleanup()

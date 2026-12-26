@@ -119,7 +119,7 @@ func (r *Runtime) makeAwaitGuard(vm *goja.Runtime) goja.Value {
 		}
 		wrapped, err := r.wrapAsyncIterFn(goja.Undefined(), src, guard)
 		if err != nil {
-			return src
+			panic(err)
 		}
 		return wrapped
 	})
@@ -179,14 +179,16 @@ func (r *Runtime) gateAwait(vm *goja.Runtime, arg goja.Value, checksResume bool)
 			} else if rejected {
 				settle = reject
 			}
-			// Settling the gate runs the native async continuation. Let
-			// another turn finish draining its batch before this can interrupt.
+			// goja's implicit iterator await has no resume hook. Settle it
+			// only in a fresh drain, immediately after the cancellation
+			// check. No earlier queued subscriber can then interrupt between
+			// this check and reading the iterator result.
 			deliver := func() {
 				if !r.loop.currentScopeCanceled() {
 					_ = settle(value)
 				}
 			}
-			if r.loop.mayShareBatch() {
+			if !checksResume || r.loop.mayShareBatch() {
 				r.loop.awaitJobs = append(r.loop.awaitJobs, func(*goja.Runtime) {
 					r.loop.WithScopeOnLoop(id, deliver)
 				})

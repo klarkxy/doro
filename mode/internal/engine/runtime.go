@@ -542,28 +542,7 @@ const slotBootstrapJS = `(function(takePendingErr, protectReaction) {
     }
     return out;
   }
-  function wrapAsyncIter(src, guard) {
-    if (src == null) return src;
-    return {
-      [Symbol.asyncIterator]: function() {
-        const getAsync = src[Symbol.asyncIterator];
-        const iter = typeof getAsync === "function"
-          ? getAsync.call(src)
-          : src[Symbol.iterator]();
-        return {
-          next: function(v) { return guard(iter.next(v)); },
-          return: function(v) {
-            if (typeof iter.return === "function") return guard(iter.return(v));
-            return Promise.resolve({ done: true, value: v });
-          },
-          throw: function(e) {
-            if (typeof iter.throw === "function") return guard(iter.throw(e));
-            return Promise.reject(e);
-          }
-        };
-      }
-    };
-  }
+` + asyncIteratorJS + `
   return {
     def: def,
     ensureVar: ensureVar,

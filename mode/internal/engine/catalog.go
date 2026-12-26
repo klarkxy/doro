@@ -11,17 +11,41 @@ import (
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
-// Capabilities builds a host-side catalog. Inside a VM, use the same logic
-// with the startup package list to avoid probing files on the event loop.
-func Capabilities(reg modules.Registry) []modules.Capability {
-	return catalog(reg, func(name string) (*modules.NativeModule, bool) {
-		return modules.LookupCatalogNative(reg, name)
-	}, snapshotAvailableModules(reg), nil)
+const (
+	maxCatalogItems = 8192
+	// Bound even providers dominated by duplicates or reserved records.
+	maxCatalogScan = 4 * maxCatalogItems
+)
+
+// A zero-value catalog is the complete off-loop host view. A VM may have
+// no foreground scope (e.g. a timer), but must still enforce its budget.
+type catalogIndex struct {
+	reg     modules.Registry
+	items   []modules.Capability
+	seen    map[string]struct{}
+	scope   *evalScope
+	scanned int
+	bounded bool
+	partial bool
 }
 
-func (m *moduleLoader) capabilities() []modules.Capability {
+// Capabilities enumerates host metadata off-loop without VM clipping.
+func Capabilities(reg modules.Registry) []modules.Capability {
+	c := catalogIndex{reg: reg}
+	c.collect(func(name string) (*modules.NativeModule, bool) {
+		return modules.LookupCatalogNative(reg, name)
+	}, snapshotAvailableModules(reg))
+	slices.SortFunc(c.items, func(a, b modules.Capability) int {
+		return strings.Compare(a.ID, b.ID)
+	})
+	return c.items
+}
+
+func (m *moduleLoader) capabilities() catalogIndex {
 	scope := m.rt.getScope(m.rt.loop.CurrentExecScope())
-	return catalog(m.reg, m.catalogNative, m.availableInfos(scope), scope)
+	c := catalogIndex{reg: m.reg, bounded: true, scope: scope}
+	c.collect(m.catalogNative, m.availableInfos(scope))
+	return c
 }
 
 func (s *evalScope) catalogCanceled() bool {
@@ -144,119 +168,132 @@ func jsStringLiteral(s string) string {
 	return string(raw)
 }
 
-func catalog(reg modules.Registry, lookup func(string) (*modules.NativeModule, bool), visible []modules.ModuleInfo, scope *evalScope) []modules.Capability {
-	var out []modules.Capability
-	// A host may expose many adapters. Bound synchronous VM work and signal
-	// incomplete coverage explicitly rather than silently cutting the catalog.
-	const maxItems = 8192
-	partial := false
-	stop := func() bool { return len(out) >= maxItems || scope.catalogCanceled() }
-	add := func(module string, op modules.Operation) {
-		if (op.Name == "" && op.Source != "function") || op.Source == "" || strings.Contains(op.Source, ":") {
-			return
-		}
-		// Registered module names cannot contain ':'. Operation names may
-		// contain dots, colons and slashes, so keep them in the last field.
-		if len(op.Name)+len(module)+len(op.Source) > 384 || len(op.Status) > 64 || !utf8.ValidString(op.Name) || !utf8.ValidString(op.Source) {
-			partial = true
-			return
-		}
-		id := op.Source + ":" + module + ":" + op.Name
-		if len(op.Summary) > modules.MaxSummaryBytes {
-			partial = true
-			op.Summary = trimToUTF8Bytes(op.Summary, modules.MaxSummaryBytes)
-		}
-		if len(op.Keywords) > 32 {
-			partial = true
-		}
-		op.Keywords = slices.Clone(op.Keywords[:min(len(op.Keywords), 32)])
+// Call only when there is more work. Cancellation ends the request, while
+// running out of room produces a usable page with explicit partial coverage.
+func (c *catalogIndex) stop() bool {
+	if c.scope.catalogCanceled() {
+		return true
+	}
+	if c.bounded && (len(c.items) >= maxCatalogItems || c.scanned >= maxCatalogScan) {
+		c.partial = true
+		return true
+	}
+	c.scanned++
+	return false
+}
+
+func (c *catalogIndex) add(module string, op modules.Operation) {
+	if c.bounded && (len(op.Name)+len(module)+len(op.Source) > 384 || len(op.Status) > 64) {
+		c.partial = true
+		return
+	}
+	if (op.Name == "" && op.Source != "function") || op.Source == "" || strings.Contains(op.Source, ":") {
+		return
+	}
+	if !utf8.ValidString(op.Name) || !utf8.ValidString(op.Source) {
+		c.partial = true
+		return
+	}
+	// The final field may itself contain colons. Only distinct public IDs
+	// count against the item budget. The first declaration owns the detail.
+	id := op.Source + ":" + module + ":" + op.Name
+	if _, exists := c.seen[id]; exists {
+		return
+	}
+	c.seen[id] = struct{}{}
+	if c.bounded && (len(op.Summary) > modules.MaxSummaryBytes || len(op.Keywords) > 32) {
+		c.partial = true
+		op.Summary = trimToUTF8Bytes(op.Summary, modules.MaxSummaryBytes)
+		op.Keywords = op.Keywords[:min(len(op.Keywords), 32)]
+	}
+	op.Keywords = slices.Clone(op.Keywords)
+	if c.bounded {
 		for i, k := range op.Keywords {
 			if len(k) > 128 {
-				partial = true
+				c.partial = true
 				op.Keywords[i] = trimToUTF8Bytes(k, 128)
 			}
 		}
-		if op.Status == "" {
-			op.Status = "registered"
-		}
-		out = append(out, modules.Capability{ID: id, Module: module, Operation: op})
 	}
+	if op.Status == "" {
+		op.Status = "registered"
+	}
+	c.items = append(c.items, modules.Capability{ID: id, Module: module, Operation: op})
+}
+
+func (c *catalogIndex) collect(lookup func(string) (*modules.NativeModule, bool), visible []modules.ModuleInfo) {
+	if c.scope.catalogCanceled() {
+		return
+	}
+	c.seen = make(map[string]struct{})
 	for _, name := range defaultWindowBuiltins {
-		add("", modules.Operation{Source: "builtin", Name: name, Status: "available"})
+		c.add("", modules.Operation{Source: "builtin", Name: name, Status: "available"})
 	}
 	for i, candidate := range visible {
-		if stop() {
-			partial = true
-			break
+		if c.stop() {
+			return
 		}
 		name := candidate.Name
-		if len(name) > 384 || !utf8.ValidString(name) || strings.Contains(name, ":") || !modules.ValidCatalogName(name) {
-			partial = true
+		if (c.bounded && len(name) > 384) || !utf8.ValidString(name) || strings.Contains(name, ":") || !modules.ValidCatalogName(name) {
+			c.partial = true
 			continue
 		}
-		info, mod := resolveCatalogCandidate(visible, i, reg, lookup)
+		info, mod := resolveCatalogCandidate(visible, i, c.reg, lookup)
 		if info.Kind == "" {
 			continue
 		}
 		if mod == nil {
-			partial = partial || modules.DescriptionClipped(info)
-			add(name, modules.Operation{Source: "package", Name: name, Summary: info.Description, Status: "snapshot"})
+			c.partial = c.partial || modules.DescriptionClipped(info)
+			c.add(name, modules.Operation{Source: "package", Name: name, Summary: info.Description, Status: "snapshot"})
 			continue
 		}
-		add(name, modules.Operation{Source: "module", Name: name, Summary: info.Description})
-		if len(mod.Exports) > maxItems || stop() {
-			partial = true
-			continue
+		c.add(name, modules.Operation{Source: "module", Name: name, Summary: info.Description})
+		if c.bounded && len(mod.Exports) > maxCatalogItems {
+			c.partial = true
+		} else if len(mod.Exports) > 0 {
+			if c.stop() {
+				return
+			}
+			for _, member := range slices.Sorted(maps.Keys(mod.Exports)) {
+				if c.stop() {
+					return
+				}
+				c.addMember(name, member, mod.Exports[member])
+			}
 		}
-		members := slices.Sorted(maps.Keys(mod.Exports))
-		for _, member := range members {
-			if stop() {
-				partial = true
-				break
+		if mod.Discover != nil {
+			if c.stop() {
+				return
 			}
-			if len(member) > 384 {
-				partial = true
-				continue
-			}
-			fn := hostFunction(mod.Exports[member])
-			if fn == nil {
-				continue
-			}
-			await := "await "
-			if fn.IsSync() {
-				await = ""
-			}
-			add(name, modules.Operation{
-				Source: "function", Name: member, Summary: fn.Description(),
-				Detail: fmt.Sprintf("%srequire(%s)[%s](...args)", await, jsStringLiteral(name), jsStringLiteral(member)),
-			})
-		}
-		if mod.Discover != nil && !stop() {
-			ops := mod.Discover()
-			// Reject an oversize provider atomically: an unstable enumeration
-			// order must not change which operations survive a page boundary.
-			if len(ops) > maxItems-len(out) {
-				partial = true
-				continue
-			}
-			for _, op := range ops {
-				if stop() {
-					partial = true
-					break
+			for _, op := range mod.Discover() {
+				if c.stop() {
+					return
 				}
 				switch op.Source {
 				case "builtin", "function", "module", "package":
-					continue // reserved for the actual exports above
+					continue // reserved for actual exports
 				}
-				add(name, op)
+				c.add(name, op)
 			}
 		}
 	}
-	if partial {
-		add("", modules.Operation{Source: "index", Name: "catalog", Status: "incomplete", Summary: "Host catalog limits reached. Inspect a specific module with help(name)."})
+}
+
+func (c *catalogIndex) addMember(name, member string, v any) {
+	if c.bounded && len(member) > 384 {
+		c.partial = true
+		return
 	}
-	slices.SortFunc(out, func(a, b modules.Capability) int {
-		return strings.Compare(a.ID, b.ID)
+	fn := hostFunction(v)
+	if fn == nil {
+		return
+	}
+	await := "await "
+	if fn.IsSync() {
+		await = ""
+	}
+	c.add(name, modules.Operation{
+		Source: "function", Name: member, Summary: fn.Description(),
+		Detail: fmt.Sprintf("%srequire(%s)[%s](...args)", await, jsStringLiteral(name), jsStringLiteral(member)),
 	})
-	return slices.CompactFunc(out, func(a, b modules.Capability) bool { return a.ID == b.ID })
 }

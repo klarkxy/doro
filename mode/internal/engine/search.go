@@ -100,13 +100,16 @@ func matchRank(c modules.Capability, raw, q string, terms []string) int {
 	return 1
 }
 
-func searchPage(vm *goja.Runtime, catalog []modules.Capability, query string, offset int) goja.Value {
+func searchPage(vm *goja.Runtime, index catalogIndex, query string, offset int) goja.Value {
 	q := strings.ToLower(strings.TrimSpace(query))
 	terms := strings.Fields(q)
 	type match struct{ i, rank int }
 	var matches []match
-	partial := false
-	for i, c := range catalog {
+	partial := index.partial
+	for i, c := range index.items {
+		if index.scope.catalogCanceled() {
+			return goja.Undefined()
+		}
 		if c.Status == "incomplete" || c.Status == "offline" {
 			partial = true
 		}
@@ -114,7 +117,19 @@ func searchPage(vm *goja.Runtime, catalog []modules.Capability, query string, of
 			matches = append(matches, match{i, rank})
 		}
 	}
-	slices.SortStableFunc(matches, func(a, b match) int { return cmp.Compare(b.rank, a.rank) })
+	if index.scope.catalogCanceled() {
+		return goja.Undefined()
+	}
+	// Sort only hits. There is no need to sort the full VM catalog first.
+	slices.SortFunc(matches, func(a, b match) int {
+		if a.rank != b.rank {
+			return cmp.Compare(b.rank, a.rank)
+		}
+		return strings.Compare(index.items[a.i].ID, index.items[b.i].ID)
+	})
+	if index.scope.catalogCanceled() {
+		return goja.Undefined()
+	}
 	start := min(offset, len(matches))
 	stop := min(start+searchPageSize, len(matches))
 	rows := make([]any, 0, stop-start)
@@ -124,7 +139,7 @@ func searchPage(vm *goja.Runtime, catalog []modules.Capability, query string, of
 		_ = obj.DefineDataProperty(key, vm.ToValue(val), goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
 	}
 	for _, hit := range matches[start:stop] {
-		c := catalog[hit.i]
+		c := index.items[hit.i]
 		row := vm.CreateObject(nil)
 		put(row, "id", c.ID)
 		put(row, "name", c.Name)
@@ -153,7 +168,11 @@ func (r *Runtime) describeCapability(js goja.String, id string) (string, bool) {
 	if len(id) > 386 || !strings.Contains(id, ":") || hasLoneSurrogate(js, id) {
 		return "", false
 	}
-	for _, c := range r.modLoader.capabilities() {
+	index := r.modLoader.capabilities()
+	if index.scope.catalogCanceled() {
+		return "", true
+	}
+	for _, c := range index.items {
 		if c.ID != id {
 			continue
 		}

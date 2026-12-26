@@ -257,6 +257,24 @@ func (s *evalScope) canSettleHostCall() bool {
 	return !s.aborted.Load()
 }
 
+// A validator or context decorator can outlive the registering turn's
+// limits. Check the saved limits directly as well as the call context:
+// the frame's AfterFunc and deadline timer may still be waiting to run.
+func (h *hostLifetime) dispatchError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if h != nil {
+		if h.stopped.Load() || (h.frameCtx != nil && h.frameCtx.Err() != nil) {
+			return context.Canceled
+		}
+		if h.timed && !time.Now().Before(h.deadline) {
+			return context.DeadlineExceeded
+		}
+	}
+	return nil
+}
+
 func (r *Runtime) deriveCallContext() (context.Context, *evalScope, func()) {
 	// The registering turn supplies the limits even after it unregisters.
 	// Only a still-active foreground turn can supply a floor token.
@@ -383,15 +401,25 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 			_ = reject(jsErr)
 			return vm.ToValue(promise)
 		}
-		if err := callCtx.Err(); err != nil {
+		origin := r.loop.execScope
+		stopDispatch := func() goja.Value {
 			if !ownerScope.canSettleHostCall() {
 				cleanup()
 				return goja.Undefined()
 			}
-			return rejectCall(newJSHostError(vm, name, err))
+			if err := origin.hosts.dispatchError(callCtx); err != nil {
+				return rejectCall(newJSHostError(vm, name, err))
+			}
+			return nil
+		}
+		if result := stopDispatch(); result != nil {
+			return result
 		}
 		if valErr == nil {
 			valErr = hf.validateArityAndCustom(args)
+			if result := stopDispatch(); result != nil {
+				return result
+			}
 		}
 		if valErr != nil {
 			return rejectCall(newJSArgError(vm, name, valErr))
@@ -422,21 +450,19 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 		// Default async path: create Promise on the event loop, run business handler
 		// in a goroutine, validate return value off-loop, and settle in the captured scope
 		// (skipping settlement if the owning turn was soft-interrupted).
-		promise, resolve, reject := vm.NewPromise()
 		if hf.captureContext != nil {
 			captured, err := decorateHostContext(callCtx, hf.captureContext)
-			if !ownerScope.canSettleHostCall() {
-				cleanup()
-				return goja.Undefined()
+			if err == nil {
+				callCtx = captured
+			}
+			if result := stopDispatch(); result != nil {
+				return result
 			}
 			if err != nil {
-				cleanup()
-				_ = reject(newJSHostError(vm, name, err))
-				return vm.ToValue(promise)
+				return rejectCall(newJSHostError(vm, name, err))
 			}
-			callCtx = captured
 		}
-		origin := r.loop.execScope
+		promise, resolve, reject := vm.NewPromise()
 		scheduleSettle := func(fn func(*goja.Runtime)) {
 			if ownerScope != nil && ownerScope.aborted.Load() {
 				return
@@ -450,7 +476,11 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 		go func() {
 			defer cleanup()
 
-			res, err := invokeHostHandler(callCtx, hf, args)
+			var res any
+			err := origin.hosts.dispatchError(callCtx)
+			if err == nil {
+				res, err = invokeHostHandler(callCtx, hf, args)
+			}
 			if err != nil {
 				scheduleSettle(func(vm *goja.Runtime) {
 					_ = reject(newJSHostError(vm, name, err))

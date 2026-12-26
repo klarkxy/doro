@@ -143,15 +143,23 @@ func TestFailedTurnCancelsOutstandingCalls(t *testing.T) {
 	defer s.Close()
 	for _, fail := range []string{"throw Error('failed')", "return Promise.reject('failed')"} {
 		wait, started := pendingHostCall()
+		var call context.Context
 		_, err := s.Submit(t.Context(), mode.Request{
-			Code:   "const saved = inputs.wait().catch(() => 'canceled'); " + fail,
-			Inputs: map[string]any{"wait": wait},
+			Code: "const saved = inputs.wait().catch(() => 'canceled'); inputs.started(); " + fail,
+			Inputs: map[string]any{"wait": wait, "started": mode.NewSyncFunc("started", func(ctx context.Context, _ []any) (any, error) {
+				select {
+				case call = <-started:
+					return nil, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			})}, Timeout: time.Second,
 		})
 		if !errors.Is(err, mode.ErrRuntime) {
 			t.Fatalf("%s: %v", fail, err)
 		}
-		if call := <-started; call.Err() != context.Canceled {
-			t.Fatalf("%s left host call running: %v", fail, call.Err())
+		if call == nil || call.Err() != context.Canceled {
+			t.Fatalf("%s did not cancel the running host call: %v", fail, call)
 		}
 		got, err := s.Submit(t.Context(), mode.Request{Code: "await saved", Timeout: time.Second})
 		if err != nil || got.Value != "canceled" {

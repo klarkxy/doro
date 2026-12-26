@@ -162,8 +162,9 @@ func TestFailedContinuationCannotRestartHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	release := make(chan struct{})
+	release, started := make(chan struct{}), make(chan struct{})
 	first := mode.NewFunc("first", func(ctx context.Context, _ []any) (any, error) {
+		close(started)
 		<-ctx.Done()
 		<-release // do not deliver the rejection until the failed scope has left
 		return nil, ctx.Err()
@@ -194,8 +195,17 @@ func TestFailedContinuationCannotRestartHost(t *testing.T) {
 				}, 0));
 				return seen.join("|");
 			});
+			inputs.started();
 			throw Error("failed")`,
-		Inputs: map[string]any{"first": first, "sync": mode.NewSyncFunc("sync", work), "retry": retry},
+		Inputs: map[string]any{"first": first, "sync": mode.NewSyncFunc("sync", work), "retry": retry,
+			"started": mode.NewSyncFunc("started", func(ctx context.Context, _ []any) (any, error) {
+				select {
+				case <-started:
+					return nil, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			})}, Timeout: time.Second,
 	})
 	close(release)
 	if !errors.Is(err, mode.ErrRuntime) {

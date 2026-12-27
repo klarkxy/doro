@@ -514,16 +514,6 @@ const slotBootstrapJS = `(function(takePendingErr) {
       return obj[key]; // A setter-only accessor also yields undefined.
     }
   }
-  function safeGetOwnDesc(obj, key) {
-    // Goja builds descriptors by assignment, which can call prototype
-    // setters. Check ownership first so neither lookup walks a proxy prototype.
-    if (!hasOwn(obj, key)) return null;
-    const out = createObj(null);
-    out.enumerable = propIsEnum(obj, key);
-    out.hasGet = lookupGetter(obj, key) !== undefined;
-    out.hasSet = lookupSetter(obj, key) !== undefined;
-    out.isAccessor = out.hasGet || out.hasSet;
-    if (!out.isAccessor) out.value = obj[key];
   // RegExp.prototype.toString and .flags both consult configurable
   // properties. Capture the individual intrinsic readers once instead.
   const reSource = uncurryThis(lookupGetter(RegExp.prototype, "source"));

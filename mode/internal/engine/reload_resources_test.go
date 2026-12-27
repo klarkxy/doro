@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -299,5 +300,35 @@ func TestReloadStackLocationsAcrossVersions(t *testing.T) {
 	}
 	if _, ok := r.turnLines.Load("/node_modules/other.js"); ok {
 		t.Fatal("discarded dependency retained in the line table")
+	}
+}
+
+func TestCommonJSPublicStackPositions(t *testing.T) {
+	files := reloadFiles{
+		"first.js":  `throw Error("first")`,
+		"second.js": "\nthrow Error('second')",
+	}
+	r := reloadRuntime(t, modules.NewStaticRegistry(files), modules.Limits{})
+	for _, tc := range []struct {
+		name string
+		line int
+	}{{"first", 1}, {"second", 2}} {
+		code := fmt.Sprintf("require(%q)", tc.name)
+		for _, expr := range []string{code, "await Promise.resolve().then(() => " + code + ")"} {
+			_, err := r.Eval(t.Context(), expr, nil)
+			var ev *EvalError
+			if !errors.As(err, &ev) || ev.Filename != "/node_modules/"+tc.name+".js" || ev.Line != tc.line || ev.Column != 12 {
+				t.Errorf("wrong source position for %q: %v", expr, err)
+			}
+		}
+		stack := mustEval(t, r, "(() => {try {"+code+"} catch (e) {return e.stack}})()", nil).Value.(string)
+		if strings.Contains(stack, "doro-cjs:") || !strings.Contains(stack, fmt.Sprintf("/node_modules/%s.js:%d:", tc.name, tc.line)) {
+			t.Errorf("raw stack exposed the wrapper: %s", stack)
+		}
+	}
+	_, err := r.Eval(t.Context(), `await Promise.reject({stack:"Error: remote\n    at run (doro-cjs:/other.js:12:73)"})`, nil)
+	var ev *EvalError
+	if !errors.As(err, &ev) || ev.Filename != "doro-cjs:/other.js" || ev.Line != 12 || ev.Column != 73 {
+		t.Fatalf("external source changed: %v", err)
 	}
 }

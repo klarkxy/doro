@@ -1704,26 +1704,26 @@ func (r *Runtime) mapRejectedReason(defaultFile string, reason goja.Value) *Eval
 	return ev
 }
 
-func (r *Runtime) sourceLocation(filename string, line int) (string, int) {
-	// External stacks may contain the same virtual paths. Only unwrap
-	// marked programs, without clamping old closures to a newer source.
-	if id, ok := strings.CutPrefix(filename, cjsSourcePrefix); ok {
-		return id, mapWrapperLine(line, 0)
-	}
+func (r *Runtime) sourceLocation(filename string, line, column int, compiled bool) (int, int) {
 	if count, ok := r.turnLines.Load(filename); ok {
-		return filename, mapWrapperLine(line, count.(int))
+		return mapWrapperLine(line, count.(int)), column
 	}
-	return filename, line
+	// Virtual CommonJS names are absolute. Leave external textual frames
+	// alone, even if their filename happens to match an installed module.
+	if compiled && line == 1 && strings.HasPrefix(filename, "/") {
+		column = max(1, column-len(cjsWrapperHeader))
+	}
+	return line, column
 }
 
 func (r *Runtime) mapOneStackFrame(f goja.StackFrame) StackFrame {
 	pos := f.Position()
-	filename, line := r.sourceLocation(pos.Filename, pos.Line)
+	line, column := r.sourceLocation(pos.Filename, pos.Line, pos.Column, true)
 	return StackFrame{
 		FuncName: f.FuncName(),
-		Filename: filename,
+		Filename: pos.Filename,
 		Line:     line,
-		Column:   pos.Column,
+		Column:   column,
 	}
 }
 
@@ -1778,7 +1778,8 @@ func (r *Runtime) parseJSStackString(stackStr string) []StackFrame {
 				loc = rest[pIdx+2 : len(rest)-1]
 			}
 		}
-		if pcIdx := strings.Index(loc, "("); pcIdx != -1 {
+		pcIdx := strings.Index(loc, "(")
+		if pcIdx != -1 {
 			loc = loc[:pcIdx]
 		}
 		parts := strings.Split(loc, ":")
@@ -1792,7 +1793,8 @@ func (r *Runtime) parseJSStackString(stackStr string) []StackFrame {
 		if _, err := fmt.Sscanf(parts[len(parts)-1], "%d", &col); err != nil {
 			continue
 		}
-		fname, ln := r.sourceLocation(strings.Join(parts[:len(parts)-2], ":"), ln)
+		fname := strings.Join(parts[:len(parts)-2], ":")
+		ln, col = r.sourceLocation(fname, ln, col, pcIdx != -1)
 		if fname == bootstrapFilename {
 			continue
 		}

@@ -15,11 +15,9 @@ import (
 )
 
 const (
-	cjsWrapperHeader = "(function(exports, require, module, __filename, __dirname) {\n"
-	cjsWrapperFooter = "\n})"
-	// The compiled program carries the marker through closures and rejected
-	// promises, even after a failed reload has discarded its module cache.
-	cjsSourcePrefix   = "doro-cjs:"
+	// Keep real filenames and lines even in Error.stack read directly by JS.
+	cjsWrapperHeader  = "(function(exports, require, module, __filename, __dirname) { "
+	cjsWrapperFooter  = "\n})"
 	maxRecordedCycles = 32
 )
 
@@ -646,9 +644,9 @@ func compileCJSModule(filename, source string) (*goja.Program, error) {
 	lineCount := countUserLines(source)
 	wrapped := cjsWrapperHeader + source + cjsWrapperFooter
 
-	prg, err := parser.ParseFile(nil, cjsSourcePrefix+filename, wrapped, 0, parser.WithDisableSourceMaps)
+	prg, err := parser.ParseFile(nil, filename, wrapped, 0, parser.WithDisableSourceMaps)
 	if err != nil {
-		ev := mapParseError(filename, lineCount, err)
+		ev := mapParseError(filename, lineCount, len(cjsWrapperHeader), err)
 		if looksLikeESM(source) {
 			ev.Cause = fmt.Errorf("%w: %w", modules.ErrUnsupportedFormat, err)
 			ev.Message += ` (hint: ESM import/export syntax is not supported. Use CommonJS require("...") and module.exports. To find modules, ` + discoverHint + ")"
@@ -692,7 +690,7 @@ func compileCJSModule(filename, source string) (*goja.Program, error) {
 
 	compiled, err := goja.CompileAST(prg, false)
 	if err != nil {
-		return nil, mapCompileError(filename, lineCount, err)
+		return nil, mapCompileError(filename, lineCount, len(cjsWrapperHeader), err)
 	}
 	if cacheable {
 		cjsCacheMu.Lock()

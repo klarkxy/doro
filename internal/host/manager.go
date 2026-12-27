@@ -342,6 +342,39 @@ type submitCloseCause struct {
 func (*submitCloseCause) Error() string { return context.Canceled.Error() }
 func (*submitCloseCause) Unwrap() error { return context.Canceled }
 
+// A custom VM may report cancellation only in Result. Preserve its typed
+// error when present, and never infer failure solely from a canceled context.
+func interruptedSubmitError(by error, res mode.Result, err error) error {
+	if err == nil {
+		status := res.Status
+		if status == "" && res.Error != nil {
+			status = res.Error.Status
+		}
+		switch status {
+		case mode.StatusCanceled:
+			err = mode.ErrCanceled
+		case mode.StatusInterrupted:
+			err = mode.ErrInterrupted
+		case mode.StatusClosed:
+			err = mode.ErrClosed
+		default:
+			return nil
+		}
+		if res.Error != nil {
+			// A custom VM need not repeat Result.Status in Error.Status.
+			if errors.Is(res.Error, err) {
+				err = res.Error
+			} else {
+				err = errors.Join(err, res.Error)
+			}
+		}
+	}
+	if errors.Is(err, mode.ErrClosed) {
+		return errors.Join(by, err)
+	}
+	return errors.Join(by, mode.ErrClosed, err)
+}
+
 // Submit executes one foreground turn on the logical session identified by key.
 //
 // If the logical session is currently StateArchived:
@@ -354,9 +387,11 @@ func (*submitCloseCause) Unwrap() error { return context.Canceled }
 // If the session is already busy with another foreground turn, Submit returns ErrSessionBusy.
 // If all MaxHotVMs slots are simultaneously busy executing foreground turns and a new VM
 // is required, Submit returns a retryable *PoolBusyError wrapping ErrPoolBusy.
-// If CloseSession or Close cancels a running turn first, the returned error
-// matches ErrSessionClosed or ErrHostClosed respectively, mode.ErrClosed, and
-// the VM error. A later close does not reclassify a caller cancellation.
+// If CloseSession or Close cancels a running turn first, a VM error or
+// structured cancellation matches ErrSessionClosed or ErrHostClosed,
+// mode.ErrClosed, and the original VM error. A close during finalization
+// adds only the host marker to an existing error. It does not reclassify
+// a caller cancellation or turn a successful evaluation into a failure.
 func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, opts SubmitOptions) (SubmitResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -506,11 +541,15 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 	}
 
 	res, submitErr := vm.raw.Submit(execCtx, req)
-	// Snapshot the first cancellation before any post-turn work can race a close.
-	var closedBy error
-	if submitErr != nil {
+	// Snapshot the first cancellation before Closed or result marshaling
+	// can race a later close. A parent may forward another turn's cause.
+	var canceledBy, closingBy error
+	callerCanceled := false
+	if execCtx.Err() != nil {
 		if cause, ok := context.Cause(execCtx).(*submitCloseCause); ok && cause.turn == execCtx.Done() {
-			closedBy = cause.by
+			canceledBy = cause.by
+		} else {
+			callerCanceled = true
 		}
 	}
 	endTime := m.now()
@@ -573,9 +612,15 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 
 		if m.closed || s.closing || s.state == StateClosed {
 			scheduledAct = postTurnNone
+			// The closer can be waiting for busyDone. Report the disposition
+			// of this window without waiting for physical teardown.
+			finalState, closingBy = StateClosed, ErrSessionClosed
+			if m.closed && s.opKind != opClosing && s.state != StateClosed {
+				finalState, closingBy = StateArchived, ErrHostClosed
+			}
+			res.SessionClosed = true
 			s.endBusyLocked()
 			busyReleased = true
-			finalState = s.state
 			return
 		}
 
@@ -631,14 +676,11 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 		finalState = s.state
 	})
 
-	if closedBy != nil {
-		// A custom VM may return its own error for ctx.Done(). Keep that
-		// chain intact and inspect it only after releasing the busy slot.
-		if errors.Is(submitErr, mode.ErrClosed) {
-			submitErr = errors.Join(closedBy, submitErr)
-		} else {
-			submitErr = errors.Join(closedBy, mode.ErrClosed, submitErr)
-		}
+	// Inspect custom error chains only after releasing the busy slot.
+	if canceledBy != nil {
+		submitErr = interruptedSubmitError(canceledBy, res, submitErr)
+	} else if closingBy != nil && !callerCanceled && submitErr != nil {
+		submitErr = errors.Join(closingBy, submitErr)
 	}
 
 	switch scheduledAct {

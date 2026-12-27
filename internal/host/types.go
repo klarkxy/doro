@@ -322,6 +322,10 @@ func (o SubmitOptions) previousArchive(rec *ArchiveRecord) *ArchiveRecord {
 // SessionID is always the stable logical Session identity across VM generations;
 // VMID identifies the VM after any scheduled reset. Result.SessionID is
 // the physical VM that ran the turn.
+// State reflects availability at turn cleanup. A concurrent CloseSession
+// retires the session (StateClosed), while Close retains the logical session
+// (StateArchived). Both set Result.SessionClosed without changing the VM's
+// status, value, or original error.
 type SubmitResult struct {
 	SessionID       string         `json:"session_id,omitempty"`
 	Key             SessionKey     `json:"key,omitempty"`

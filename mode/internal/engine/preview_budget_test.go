@@ -55,3 +55,30 @@ func TestSampledEscapedKeyCanShrink(t *testing.T) {
 		t.Fatalf("renamed result=%+v err=%v", got, err)
 	}
 }
+
+func TestSampledArrayEndpointBudgets(t *testing.T) {
+	for _, tc := range []struct {
+		name, code, want string
+		limit            int
+	}{
+		// The inner array gets a slot but cannot fit three ellipses.
+		{"nested snapshot", `[["<<","<<","<<"],0,0,9]`, `["…",{"omitted":2},9]`, 40},
+		{"long head", `[123456,"x".repeat(64),0,9]`, `[123456,{"omitted":2},9]`, 28},
+		{"long tail", `[9,"x".repeat(64),0,123456]`, `[9,{"omitted":2},123456]`, 28},
+		{"borrow", `[123456789012,"x".repeat(64),0,9]`, `[123456789012,{"omitted":2},9]`, 34},
+		{"escaped snapshot", `[9,"<<<<",0,123456]`, `[9,{"omitted":2},123456]`, 28},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, MaxResultBytes: tc.limit})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			got := mustEval(t, r, tc.code, nil)
+			wire, _ := json.Marshal(got.Value)
+			if len(wire) > tc.limit || got.Value != tc.want || got.Coverage.Head != 1 || got.Coverage.Tail != 1 || got.Coverage.Total != 4 || !got.Truncated {
+				t.Fatalf("limit=%d want=%s got=%+v", tc.limit, tc.want, got)
+			}
+		})
+	}
+}

@@ -138,9 +138,6 @@ func (p *resultSampler) field(parent any, key string, room, depth int) any {
 			sample = p.number(previewField{obj, key}, sample)
 		}
 	}
-	if _, ok := encodeSample(sample, room); !ok {
-		return omitted
-	}
 	return sample
 }
 
@@ -268,6 +265,7 @@ func (p *resultSampler) array(obj any, total int64, room, depth int) any {
 		return out
 	}
 	head := (count + 1) / 2
+	var borrowed []int
 	for i := range count {
 		index := int64(i)
 		if i == head && gap > 0 {
@@ -276,7 +274,30 @@ func (p *resultSampler) array(obj any, total int64, room, depth int) any {
 		if i >= head {
 			index += gap
 		}
-		out = append(out, p.field(obj, strconv.FormatInt(index, 10), share, depth+1))
+		value := p.field(obj, strconv.FormatInt(index, 10), share, depth+1)
+		// Check the entire child, including nested omission markers, on
+		// both the live and detached paths. Numbers are indivisible: let
+		// them share unused bytes before replacing any with an ellipsis.
+		switch value.(type) {
+		case int64, float64:
+			if raw, ok := encodeSample(value, remaining); !ok {
+				value = "…"
+			} else if len(raw) > max(share, minSampleBytes) {
+				borrowed = append(borrowed, len(out))
+			}
+		default:
+			if _, ok := encodeSample(value, share); !ok {
+				value = "…"
+			}
+		}
+		out = append(out, value)
+	}
+	if len(borrowed) > 0 {
+		if _, ok := encodeSample(out, room); !ok {
+			for _, i := range borrowed {
+				out[i] = "…"
+			}
+		}
 	}
 	if depth == 0 {
 		p.coverage.Head = int64(head)
@@ -350,10 +371,14 @@ func (p *resultSampler) object(obj any, keys []string, room, depth int) any {
 		// The two outer quotes cancel the colon and comma allowance.
 		if budget := share - len(key); budget >= 1 {
 			value := p.field(obj, k, budget, depth+1)
-			if _, ok := encodeSample(value, budget); ok {
-				out[name] = value
-				order = append(order, name)
+			if _, ok := encodeSample(value, budget); !ok {
+				if budget < minSampleBytes {
+					continue
+				}
+				value = "…"
 			}
+			out[name] = value
+			order = append(order, name)
 		}
 	}
 	if depth == 0 {
@@ -420,9 +445,7 @@ func (p *resultSampler) detached(value any, room, depth int) any {
 			return p.object(v, slices.Sorted(maps.Keys(v)), room, depth)
 		}
 	default:
-		if _, ok := encodeSample(value, room); ok {
-			return value
-		}
+		return value
 	}
 	return "…"
 }

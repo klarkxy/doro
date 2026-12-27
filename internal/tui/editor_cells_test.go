@@ -8,6 +8,7 @@ import (
 
 	"github.com/nyaosorg/go-readline-ny"
 	"github.com/nyaosorg/go-readline-ny/keys"
+	"github.com/nyaosorg/go-readline-ny/moji"
 	"github.com/nyaosorg/go-ttyadapter/auto"
 )
 
@@ -77,5 +78,116 @@ func TestReadlineClippedHighlightOffsets(t *testing.T) {
 				t.Fatalf("got %q, err=%v", got, err)
 			}
 		})
+	}
+}
+
+func TestReadlineLongTabResize(t *testing.T) {
+	surrogates := readline.IsSurrogatePairEnabled()
+	readline.EnableSurrogatePair(false)
+	t.Cleanup(func() { readline.EnableSurrogatePair(surrogates) })
+
+	// Clipping <10FFFF> to '?' moves the tab from column 32776 to 32769.
+	input := strings.Repeat("x", 1<<15) + "\U0010ffff\t"
+	var out bytes.Buffer
+	p := &resizePilot{}
+	p.Width, p.Text = 80, []string{input, keys.Enter}
+	p.OnGetKey = func(pilot *auto.Pilot) error {
+		if pilot.Text[0] == keys.Enter {
+			for _, tc := range []struct {
+				width int
+				want  string
+			}{{8, "?   "}, {80, "<10FFFF>    "}} {
+				out.Reset()
+				p.resize(tc.width, 24)
+				if !strings.Contains(StripANSI(out.String()), tc.want) {
+					t.Errorf("width %d: want %q in %q", tc.width, tc.want, out.String())
+				}
+			}
+		}
+		return nil
+	}
+	ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p, Color: true})
+	defer ed.Close()
+	if got, err := ed.ReadLine(t.Context(), "user > "); err != nil || got != input {
+		t.Fatalf("changed long input (len=%d), err=%v", len(got), err)
+	}
+}
+
+func TestReadlineLongTabFirstPaint(t *testing.T) {
+	prefix := strings.Repeat("x", (1<<15)+1)
+	input := prefix + "\t"
+	for _, tc := range []struct {
+		name string
+		keys []string
+	}{
+		{"paste", []string{input}},
+		{"quote", []string{prefix, keys.CtrlV, "\t"}},
+		{"history", []string{keys.Up, keys.Up}},
+		{"undo", []string{prefix, "\t", keys.Backspace, keys.CtrlZ}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			p := &resizePilot{}
+			p.Width, p.Text = 80, append(tc.keys, keys.Enter)
+			ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
+			defer ed.Close()
+			ed.AddHistory(input)
+			ed.AddHistory(input)
+			if got, err := ed.ReadLine(t.Context(), "user > "); err != nil || got != input || !strings.Contains(out.String(), "x   ") {
+				t.Fatalf("long tab: len=%d, err=%v, missing or incorrect tab expansion", len(got), err)
+			}
+		})
+	}
+}
+
+func TestReadlineLongTabReplay(t *testing.T) {
+	// The CJK prefix alone occupies 32768 display columns in 16384 cells.
+	prefix := strings.Repeat("中", 1<<14) + "x"
+	input := prefix + "\tlet"
+	for _, tc := range []struct {
+		name string
+		keys []string
+		want string
+		tail string
+	}{
+		{"yank", []string{input, keys.CtrlU, keys.CtrlY}, input, "x   let"},
+		{"search", []string{keys.CtrlR, "x", keys.Enter}, input, "x   let"},
+		{"shift", []string{input, keys.Home, "y", keys.End}, "y" + input, "x  let"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			p := &auto.Pilot{Width: 80, Text: append(tc.keys, keys.CtrlL, keys.Enter)}
+			p.OnGetKey = func(pilot *auto.Pilot) error {
+				if pilot.Text[0] == keys.CtrlL {
+					out.Reset()
+				}
+				return nil
+			}
+			ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p, Color: true})
+			defer ed.Close()
+			ed.AddHistory(input)
+			got, err := ed.ReadLine(t.Context(), "user > ")
+			if err != nil || got != tc.want {
+				t.Fatalf("long tab replay: len=%d, err=%v", len(got), err)
+			}
+			if !strings.Contains(StripANSI(out.String()), tc.tail) || !strings.Contains(out.String(), DefaultTheme(true).Keyword+"let") {
+				t.Errorf("incorrect tab or highlight on repaint: %q", out.String())
+			}
+		})
+	}
+}
+
+func TestReadlineLongJoinedTab(t *testing.T) {
+	joins := moji.ZeroWidthJoinSequenceOk
+	moji.ZeroWidthJoinSequenceOk = true
+	t.Cleanup(func() { moji.ZeroWidthJoinSequenceOk = joins })
+
+	input := strings.Repeat("x", (1<<15)+1) + "\t\u200dA"
+	var out bytes.Buffer
+	p := &auto.Pilot{Text: []string{input, keys.CtrlL, keys.Enter}}
+	ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
+	defer ed.Close()
+	if got, err := ed.ReadLine(t.Context(), "user > "); err != nil || got != input || !strings.Contains(out.String(), "x   \u200dA") {
+		t.Fatalf("joined tab: len=%d, err=%v, missing or incorrect expansion", len(got), err)
 	}
 }

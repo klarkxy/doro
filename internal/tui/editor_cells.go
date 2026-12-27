@@ -11,6 +11,53 @@ import (
 	"github.com/nyaosorg/go-readline-ny/moji"
 )
 
+// readline v1.16.2 narrows the display column to int16 in refreshColor,
+// even on a throwaway paint. Hide fitted tabs from its *moji.Tab assertion
+// so it cannot replace a valid tab stop with a negative slice offset.
+type fittedTab struct{ readline.Moji }
+
+// StringToMoji can fold a tab into the base of a joined or modified
+// character. Its other components are raw code points.
+func baseTab(m readline.Moji) *moji.Tab {
+	for {
+		switch v := m.(type) {
+		case fittedTab:
+			m = v.Moji
+		case moji.ZeroWidthJoinSequence:
+			m = v[0]
+		case moji.ModifierSequence:
+			m = v[0]
+		case moji.VariationSequence:
+			m = v[0]
+		case *moji.Tab:
+			return v
+		default:
+			return nil
+		}
+	}
+}
+
+func (m fittedTab) PrintTo(w io.Writer) {
+	if _, ok := w.(*strings.Builder); ok {
+		// Count original bytes for highlighting, including any joined runes.
+		m.WriteTo(w)
+		return
+	}
+	m.Moji.PrintTo(w)
+}
+
+// Coloring.Init runs before refreshColor walks newly created cells, even
+// on a highlight cache hit (e.g. two identical history entries). Use it
+// only for the discarded edit pass. The visible pass uses normal highlights.
+type stagedPaint struct{ tty *promptTTY }
+
+func (p stagedPaint) Init() readline.ColorSequence {
+	p.tty.fitCells()
+	return 0
+}
+
+func (stagedPaint) Next(rune) readline.ColorSequence { return 0 }
+
 // Keep WriteTo and Len intact for submission, history, undo and composition.
 type clippedMoji struct{ readline.Moji }
 

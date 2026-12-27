@@ -12,6 +12,7 @@ import (
 
 	"github.com/clipperhouse/uax29/v2/graphemes"
 	"github.com/nyaosorg/go-readline-ny"
+	"github.com/nyaosorg/go-readline-ny/keys"
 	"github.com/nyaosorg/go-readline-ny/moji"
 	"github.com/nyaosorg/go-ttyadapter"
 )
@@ -32,7 +33,7 @@ type promptTTY struct {
 	wrapped   bool
 	clipped   bool
 	buffer    *readline.Buffer
-	inCommand bool
+	inCommand readline.Command
 	quoted    *quotedKey
 	oldPrefix []reflowCell // Non-nil during an off-screen edit, even for an empty prefix.
 
@@ -51,7 +52,8 @@ type quotedKey struct {
 func readWithPrompt(ctx context.Context, ed *readline.Editor, prompt string) (string, error) {
 	ed.Init() // Resolve the default TTY and install readline's own render hooks.
 	term := &promptTTY{Tty: ed.Tty, prompt: prompt, columns: int(readline.GetStringWidth(StripANSI(prompt)))}
-	out, writer, render, after := ed.Out, ed.PromptWriter, ed.OnAfterRender, ed.AfterCommand
+	out, coloring := ed.Out, ed.Coloring
+	writer, render, after := ed.PromptWriter, ed.OnAfterRender, ed.AfterCommand
 	ed.Tty, ed.PromptWriter = term, term.writePrompt
 	ed.OnAfterRender = func(b *readline.Buffer, available int) {
 		// The initial empty line is drawn before the first GetKey.
@@ -63,16 +65,17 @@ func readWithPrompt(ctx context.Context, ed *readline.Editor, prompt string) (st
 	}
 	ed.AfterCommand = func(b *readline.Buffer) {
 		term.buffer = b
-		term.inCommand = false
+		term.inCommand = nil
 		if term.oldPrefix != nil {
-			b.Out = out
+			b.Out, b.Coloring = out, coloring
 		}
 		if after != nil {
 			after(b)
 		}
 	}
 	defer func() {
-		ed.Out, ed.Tty, ed.PromptWriter = out, term.Tty, writer
+		ed.Out, ed.Coloring = out, coloring
+		ed.Tty, ed.PromptWriter = term.Tty, writer
 		ed.OnAfterRender, ed.AfterCommand = render, after
 	}()
 	return ed.ReadLine(ctx)
@@ -178,14 +181,24 @@ func (t *promptTTY) readKey() (string, error) {
 	return key, err
 }
 
+func (t *promptTTY) stageEdit() {
+	t.oldPrefix = cursorPrefix(t.buffer)
+	t.buffer.Out = bufio.NewWriter(io.Discard)
+	t.buffer.Coloring = stagedPaint{t}
+}
+
 func (t *promptTTY) GetKey() (string, error) {
-	if t.inCommand {
+	if t.inCommand != nil {
 		if q := t.quoted; q != nil {
 			t.quoted = nil
 			return q.key, q.err
 		}
-		// Incremental search still owns readline's command lock.
-		return t.Tty.GetKey()
+		// Keep search feedback visible until Enter replaces the line.
+		key, err := t.Tty.GetKey()
+		if t.inCommand == readline.CmdISearchBackward && err == nil && key == keys.Enter {
+			t.stageEdit()
+		}
+		return key, err
 	}
 	t.mu.Lock()
 	t.waiting = true
@@ -217,12 +230,11 @@ func (t *promptTTY) GetKey() (string, error) {
 				b.RepaintAfterPrompt()
 			}
 		case readline.CmdSwapChar, readline.CmdPreviousHistory, readline.CmdNextHistory,
-			readline.CmdQuotedInsert, readline.CmdUndo:
+			readline.CmdQuotedInsert, readline.CmdUndo, readline.CmdYank, readline.CmdYankWithQuote:
 			// History can force a wide cell on screen. A tab inserted,
 			// restored or moved may scroll the view before its position
 			// is known. Fit the result before the first visible paint.
-			t.oldPrefix = cursorPrefix(b)
-			b.Out = bufio.NewWriter(io.Discard)
+			t.stageEdit()
 
 			// In readline v1.16.2 the end-of-line swap records the undo
 			// range starting past the pair. Swapping from the last cell
@@ -231,9 +243,13 @@ func (t *promptTTY) GetKey() (string, error) {
 				b.Cursor--
 				b.ViewStart = min(b.ViewStart, b.Cursor)
 			}
+		default:
+			if s, ok := cmd.(readline.SelfInserter); ok && strings.ContainsRune(string(s), '\t') {
+				t.stageEdit()
+			}
 		}
 	}
-	t.inCommand = true
+	t.inCommand = cmd
 	return key, err
 }
 
@@ -248,10 +264,15 @@ func (t *promptTTY) fitCells() (int, bool) {
 		cell := &t.buffer.Buffer[i]
 		_, wasClipped := cell.Moji.(clippedMoji)
 		m := originalMoji(cell.Moji)
-		// readline repositions tabs at repaint time. Use the same display
-		// prefix (including placeholders) before it resets ViewStart.
-		if tab, ok := m.(*moji.Tab); ok {
-			tab.SetPosition(int16(column))
+		if tab := baseTab(m); tab != nil {
+			if _, fitted := m.(fittedTab); !fitted {
+				m = fittedTab{m}
+				cell.Moji = m
+			}
+			// Tabs advance to the next multiple of four display columns.
+			before := tab.Width()
+			tab.SetPosition(int16(column % 4))
+			changed = changed || tab.Width() != before
 		}
 		width := int(m.Width())
 		clip := t.width > 0 && width > max(1, t.width-1)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"weak"
 
 	"github.com/dop251/goja"
 )
@@ -291,24 +292,31 @@ func (r *Runtime) BindNativeExports(vm *goja.Runtime, moduleName string, exports
 	if err != nil {
 		return nil, err
 	}
-	return r.materializeObject(vm, prepared.entries, rootValuePath(fmt.Sprintf("module %q", moduleName)), true), nil
+	path := rootValuePath(fmt.Sprintf("module %q", moduleName))
+	return r.materializeObject(vm, prepared.entries, path, objectBinding{native: true, moduleRoot: true}), nil
 }
 
 func (r *Runtime) materializeInputs(vm *goja.Runtime, prepared *preparedObject) *goja.Object {
 	if prepared == nil {
 		return vm.NewObject()
 	}
-	return r.materializeObject(vm, prepared.entries, rootValuePath("inputs"), false)
+	return r.materializeObject(vm, prepared.entries, rootValuePath("inputs"), objectBinding{})
 }
 
-func (r *Runtime) materializeObject(vm *goja.Runtime, entries []preparedEntry, path valuePath, isNative bool) *goja.Object {
+// A nested native function has help of its own, but only the exports
+// object itself owns catalog members.
+type objectBinding struct {
+	native, moduleRoot bool
+}
+
+func (r *Runtime) materializeObject(vm *goja.Runtime, entries []preparedEntry, path valuePath, binding objectBinding) *goja.Object {
 	obj := vm.NewObject()
 	for _, entry := range entries {
 		childPath := path.field(entry.key)
-		jsVal := r.materializeValue(vm, entry.val, childPath, isNative)
-		if isNative && entry.val.kind == kindHostFunc {
+		jsVal := r.materializeValue(vm, entry.val, childPath, binding.native)
+		if binding.moduleRoot && entry.val.kind == kindHostFunc {
 			// Retain the original binding without re-reading JS or the registry.
-			fn := jsVal.(*goja.Object)
+			fn := weak.Make(jsVal.(*goja.Object))
 			doc := r.nativeHostDocs[fn]
 			doc.exports, doc.member = obj, entry.key
 			r.nativeHostDocs[fn] = doc
@@ -339,7 +347,7 @@ func (r *Runtime) materializeValue(vm *goja.Runtime, pv preparedValue, path valu
 		}
 		return vm.NewArray(elems...)
 	case kindObject:
-		return r.materializeObject(vm, pv.objVal, path, isNative)
+		return r.materializeObject(vm, pv.objVal, path, objectBinding{native: isNative})
 	case kindHostFunc:
 		return r.wrapHostFunc(vm, pv.fnVal, string(path), isNative)
 	default:

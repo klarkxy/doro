@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/dop251/goja"
 	"github.com/klarkxy/doro/mode/internal/modules"
@@ -229,10 +230,11 @@ type Runtime struct {
 	modLoader        *moduleLoader
 
 	// Loop-goroutine-only metadata maps for help() and snapshot classification.
-	// nativeHostDocs holds permanent builtins and native module exports;
+	// Keep native help for the lifetime of each callable without rooting
+	// removed functions or script data attached to them.
 	// inputHostDocs is a ring-evicted map for per-turn Request.Inputs HostFuncs
 	// so temporary input churn can never evict module docs or leak closures.
-	nativeHostDocs map[*goja.Object]hostDoc
+	nativeHostDocs map[weak.Pointer[goja.Object]]hostDoc
 	inputHostDocs  map[*goja.Object]hostDoc
 	inputHostOrder []*goja.Object
 	modDocs        map[*goja.Object]moduleDoc
@@ -603,7 +605,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		baseCancel:           baseCancel,
 		withHostContext:      opts.WithHostContext,
 		scopes:               make(map[int64]*evalScope),
-		nativeHostDocs:       make(map[*goja.Object]hostDoc),
+		nativeHostDocs:       make(map[weak.Pointer[goja.Object]]hostDoc),
 		inputHostDocs:        make(map[*goja.Object]hostDoc),
 		modDocs:              make(map[*goja.Object]moduleDoc),
 		unavailableCaps:      unavailMap,

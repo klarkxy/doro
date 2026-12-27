@@ -81,6 +81,70 @@ func TestConsole_LevelsFormattingOrderingAndRedaction(t *testing.T) {
 	}
 }
 
+func TestConsole_ProxyAndNonPlainObjectRedaction(t *testing.T) {
+	var mu sync.Mutex
+	var entries []ConsoleEntry
+	r, err := NewRuntime(RuntimeOptions{
+		Redact: func(s string) string {
+			s = strings.ReplaceAll(s, "TOP_SECRET", "***")
+			s = strings.ReplaceAll(s, "secret\"tok", "***")
+			s = strings.ReplaceAll(s, "SPLIT SECRET", "***")
+			return s
+		},
+		OnConsole: func(entry ConsoleEntry) {
+			mu.Lock()
+			entries = append(entries, entry)
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	res := mustEval(t, r, `
+		let proxyGets = 0;
+		const proxiedKey = new Proxy({ TOP_SECRET: 123 }, {
+			get(target, prop, receiver) {
+				if (prop === "TOP_SECRET") proxyGets++;
+				return Reflect.get(target, prop, receiver);
+			}
+		});
+		console.log(proxiedKey);
+		console.log(new Proxy({ msg: 'secret"tok' }, {}));
+		console.log(Object.assign(new Set(), { TOP_SECRET: 123 }));
+		console.log({ toJSON() { return new Proxy({ TOP_SECRET: 456 }, {}); } });
+		console.log("SPLIT", "SECRET");
+		proxyGets;
+	`, nil)
+	if res.Value != int64(1) {
+		t.Fatalf("expected Proxy get trap invoked once, got %v", res.Value)
+	}
+
+	mu.Lock()
+	got := append([]ConsoleEntry(nil), entries...)
+	mu.Unlock()
+
+	want := []string{
+		`{"***":123}`,
+		`{"msg":"***"}`,
+		`{"***":123}`,
+		`{"***":456}`,
+		`***`,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("expected %d console entries, got %d: %+v", len(want), len(got), got)
+	}
+	for i, w := range want {
+		if got[i].Message != w {
+			t.Errorf("entry %d = %q, want %q", i, got[i].Message, w)
+		}
+		if strings.Contains(got[i].Message, "TOP_SECRET") || strings.Contains(got[i].Message, "secret") || strings.Contains(got[i].Message, "SECRET") {
+			t.Errorf("entry %d leaked unredacted secret: %q", i, got[i].Message)
+		}
+	}
+}
+
 func TestConsole_BackgroundAttributionAndNoCrossTurnLeakage(t *testing.T) {
 	var mu sync.Mutex
 	var entries []ConsoleEntry

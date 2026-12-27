@@ -36,9 +36,13 @@ func installConsole(vm *moejs.Runtime, currentScope func() (int64, bool), redact
 				if currentScope != nil {
 					scope, bg = currentScope()
 				}
+				msg := strings.Join(parts, " ")
+				if redact != nil {
+					msg = redact(msg)
+				}
 				sink(ConsoleEntry{
 					Level:      level,
-					Message:    strings.Join(parts, " "),
+					Message:    msg,
 					Scope:      scope,
 					Background: bg,
 				})
@@ -233,5 +237,9 @@ func tryJSONStringify(vm *moejs.Runtime, v moejs.Value, redact func(string) stri
 	if !res.IsString() {
 		return "", false, nil
 	}
-	return res.AsString().GoString(), true, nil
+	out := res.AsString().GoString()
+	if redact != nil {
+		out = redact(out)
+	}
+	return out, true, nil
 }

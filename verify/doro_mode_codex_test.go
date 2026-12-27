@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"flag"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -168,33 +169,74 @@ func (p *codexProbe) call(method string, params, result any) {
 	p.h.t.Helper()
 	p.id++
 	p.h.must(p.in.Encode(map[string]any{"id": p.id, "method": method, "params": params}))
+	p.h.must(p.readResponse(method, result))
+}
+
+func (p *codexProbe) readResponse(method string, result any) error {
 	for {
 		var frame struct {
-			ID     *int
+			ID     json.RawMessage
 			Method string
 			Params json.RawMessage
 			Result json.RawMessage
 			Error  *struct{ Code int }
 		}
-		p.h.must(p.out.Decode(&frame))
-		if frame.ID == nil {
+		if err := p.out.Decode(&frame); err != nil {
+			return fmt.Errorf("read Codex %s response: %w", method, err)
+		}
+		// An RPC error can have a null or missing ID. Do not wait for another frame.
+		if frame.Error != nil {
+			return fmt.Errorf("Codex %s returned RPC error %d", method, frame.Error.Code)
+		}
+		if frame.ID == nil && frame.Method != "" {
 			if frame.Method == "mcpServer/startupStatus/updated" {
 				var event struct{ Name, Status string }
-				p.h.must(json.Unmarshal(frame.Params, &event))
+				if err := json.Unmarshal(frame.Params, &event); err != nil {
+					return err
+				}
 				if event.Name == "doro" {
 					p.startup = append(p.startup, event.Status)
 				}
 			}
 			continue
 		}
-		if frame.Method != "" || *frame.ID != p.id {
-			p.h.t.Fatalf("unexpected server request or response during %s, stopping", method)
+		if frame.Method != "" || string(frame.ID) != strconv.Itoa(p.id) {
+			return fmt.Errorf("unexpected server request or response during %s, stopping", method)
 		}
-		if frame.Error != nil {
-			p.h.t.Fatalf("Codex %s returned RPC error %d", method, frame.Error.Code)
-		}
-		p.h.must(json.Unmarshal(frame.Result, result))
-		return
+		return json.Unmarshal(frame.Result, result)
+	}
+}
+
+func TestCodexProbeReadResponse(t *testing.T) {
+	const success = `{"id":1,"result":"ok"}`
+	const rpcError = "Codex initialize returned RPC error -32600"
+	const unexpected = "unexpected server request or response during initialize, stopping"
+	for _, tc := range []struct{ name, frame, want string }{
+		{"null id", `{"id":null,"error":{"code":-32600,"message":"private"}}`, rpcError},
+		{"missing id", `{"error":{"code":-32600}}`, rpcError},
+		{"matching id", `{"id":1,"error":{"code":-32600}}`, rpcError},
+		{"wrong id", `{"id":2,"result":"wrong"}`, unexpected},
+		{"server request", `{"id":1,"method":"requestApproval"}`, unexpected},
+		{"missing response id", `{"result":"wrong"}`, unexpected},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A following success must never mask an error or a server request.
+			p := codexProbe{id: 1, out: json.NewDecoder(strings.NewReader(tc.frame + "\n" + success))}
+			var result string
+			if err := p.readResponse("initialize", &result); err == nil || err.Error() != tc.want {
+				t.Fatalf("got %v, want %s", err, tc.want)
+			}
+		})
+	}
+
+	const notifications = `{"method":"other"}
+{"method":"mcpServer/startupStatus/updated","params":{"name":"doro_copy","status":"starting"}}
+{"method":"mcpServer/startupStatus/updated","params":{"name":"doro","status":"ready"}}
+`
+	p := codexProbe{id: 1, out: json.NewDecoder(strings.NewReader(notifications + success))}
+	var result string
+	if err := p.readResponse("initialize", &result); err != nil || result != "ok" || !slices.Equal(p.startup, []string{"ready"}) {
+		t.Fatalf("response=%q startup=%v err=%v", result, p.startup, err)
 	}
 }
 

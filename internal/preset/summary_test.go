@@ -84,6 +84,23 @@ func TestSummaryBudgetEdges(t *testing.T) {
 	}
 }
 
+func TestSummaryFitsWithoutOmissionReserve(t *testing.T) {
+	items := []mode.Capability{{
+		Module:    "mcp/source_long",
+		Operation: mode.Operation{Source: "mcp", Name: "lookup", Priority: 1, Keywords: []string{"库存"}},
+	}}
+	const want = "Task index: mcp/source_long [lookup, 库存]. help.search(query)"
+	if got := summarize(items, MinSummaryBytes); got != want {
+		t.Fatalf("exactly %d bytes: got %q, want %q", len(want), got, want)
+	}
+	items[0].Keywords = nil
+	items = append(items, mode.Capability{Operation: mode.Operation{Source: "index"}})
+	const upstream = "Task index: mcp/source_long [lookup] (partial). help.search(query)"
+	if got := summarize(items, len(upstream)); got != upstream {
+		t.Fatalf("upstream partial: got %q, want %q", got, upstream)
+	}
+}
+
 func TestSummaryExactEmptyBudget(t *testing.T) {
 	for _, tc := range []struct {
 		groups []*taskGroup
@@ -123,6 +140,18 @@ func TestSummaryTopicsAfterAllPriorities(t *testing.T) {
 	got := renderSummary(groups, SummaryBytes, false)
 	if len(got) > SummaryBytes || strings.Count(got, "topics [inventory]") != 1 || strings.Count(got, "lookup") != 17 {
 		t.Fatalf("overview after priority entries: %s", got)
+	}
+	// The optional overview must not turn complete entries into a partial
+	// index when its wrapper fits but its first topic does not.
+	entries := strings.Replace(got, "; topics [inventory]", "", 1)
+	for n := len(entries); n <= len(got)+len(" (partial, 17 omitted)"); n++ {
+		want := entries
+		if n >= len(got) {
+			want = got
+		}
+		if s := renderSummary(groups, n, false); s != want {
+			t.Fatalf("budget %d: unexpected overview: %s", n, s)
+		}
 	}
 }
 

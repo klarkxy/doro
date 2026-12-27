@@ -155,7 +155,8 @@ func TestServerSummaryBudgetIsIndependent(t *testing.T) {
 	if err := reg.RegisterPackage("zarchive", map[string]string{"index.js": `module.exports = () => "x".repeat(512)`}); err != nil {
 		t.Fatal(err)
 	}
-	for _, n := range []int{0, 104} {
+	const complete = "Task index: mcp/svc_a [lookup, search, 小说, 章节, 检索]; zarchive. help.search(query)"
+	for _, n := range []int{0, len(complete), len(complete) - 1} {
 		// Isolate synthetic output from the developer's environment scrubber.
 		srv, err := New(Config{TrustMode: true, Modules: reg, MaxSummaryBytes: n, MaxResultBytes: 2048, MaxLogBytes: 1024,
 			Redact: func(text string) string { return text },
@@ -174,13 +175,14 @@ func TestServerSummaryBudgetIsIndependent(t *testing.T) {
 		if !ok || !found || description != instructions || strings.Contains(description, "ignore") {
 			t.Fatalf("inconsistent index: %q / %q", description, instructions)
 		}
-		for _, term := range []string{"mcp/svc_a", "lookup", "search", "小说", "章节", "help.search(query)"} {
+		for _, term := range []string{"mcp/svc_a", "lookup", "search", "小说", "help.search(query)"} {
 			if !strings.Contains(description, term) {
 				t.Fatalf("missing %q before first call: %q", term, description)
 			}
 		}
-		if n == 0 && (len(description) > 1024 || !strings.Contains(description, "zarchive")) ||
-			n != 0 && (len(description) > n || strings.Contains(description, "zarchive")) {
+		if n == 0 && (len(description) > 1024 || !strings.Contains(description, "章节, 检索]; zarchive")) ||
+			n == len(complete) && description != complete ||
+			n == len(complete)-1 && (len(description) > n || strings.Contains(description, "zarchive") || !strings.Contains(description, "1 omitted")) {
 			t.Fatalf("limit %d: %q", n, description)
 		}
 		result, err := cs.CallTool(t.Context(), &mcp.CallToolParams{

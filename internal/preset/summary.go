@@ -249,6 +249,34 @@ func summaryTopics(ordered []*taskGroup, room int) (string, bool) {
 	return strings.Join(topics, ", "), partial
 }
 
+// Try the complete entries before reserving space for an omission count.
+// An optional overview must not displace an entry that would otherwise fit.
+func completeSummaryLines(ordered []*taskGroup, room int) []string {
+	var lines []string
+	priorities := 0
+	for _, g := range ordered {
+		if len(g.label) > room {
+			return nil
+		}
+		line, cut := g.line(room - len(g.label) - len(" []"))
+		if cut {
+			return nil
+		}
+		lines = append(lines, line)
+		room -= len(line) + len("; ")
+		if g.priority > 0 {
+			priorities++
+		}
+	}
+	if len(ordered) > 16 && room > len("topics []") {
+		topics, cut := summaryTopics(ordered, min(256, room-len("topics []")))
+		if topics != "" && !cut {
+			lines = slices.Insert(lines, priorities, "topics ["+topics+"]")
+		}
+	}
+	return lines
+}
+
 func renderSummary(ordered []*taskGroup, budget int, partial bool) string {
 	if budget < len(searchCall) {
 		return ""
@@ -260,13 +288,22 @@ func renderSummary(ordered []*taskGroup, budget int, partial bool) string {
 		}
 		return " (partial)"
 	}
-	// Reserve the longest possible omission count before emitting anything.
 	// Prefer a real source over a longer explanation of the search call.
 	reserve := len(prefix) + len(". ") + len(note(len(ordered)))
 	guide := searchGuide
 	if budget < 256 || len(ordered) > 0 && budget < reserve+len(guide)+ordered[0].minLineBytes() {
 		guide = searchCall
 	}
+	marker := ""
+	if partial {
+		marker = note(0)
+	}
+	room := budget - len(prefix) - len(". ") - len(guide) - len(marker)
+	if lines := completeSummaryLines(ordered, room); len(lines) > 0 {
+		return prefix + strings.Join(lines, "; ") + marker + ". " + guide
+	}
+
+	// Only the clipped form needs space for the largest omission count.
 	left := budget - reserve - len(guide)
 	if left < 0 {
 		empty := strings.TrimSpace(prefix) + note(len(ordered)) + ". " + searchCall
@@ -300,8 +337,8 @@ func renderSummary(ordered []*taskGroup, budget int, partial bool) string {
 			topics, cut := summaryTopics(ordered, min(256, left-len("topics []")))
 			if topics != "" {
 				add("topics [" + topics + "]")
+				partial = partial || cut
 			}
-			partial = partial || cut
 		}
 	}
 	for i, g := range ordered {

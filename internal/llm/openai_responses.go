@@ -45,13 +45,12 @@ func (c *openAIResponsesClient) resolveCapabilities(model string) (Capabilities,
 	if m == "" {
 		m = strings.TrimSpace(c.cfg.Model)
 	}
-	var baseCaps Capabilities
-	if short := openAIBaseModelName(m); short != "" && short != strings.ToLower(m) {
-		baseCaps = DefaultCapabilities(ProtocolOpenAIResponses, short)
-	}
-	if baseCaps.IsEmpty() {
-		baseCaps = DefaultCapabilities(ProtocolOpenAIResponses, m)
-	}
+	baseCaps := DefaultCapabilitiesFor(ModelLookup{
+		Protocol: ProtocolOpenAIResponses,
+		Provider: c.cfg.CatalogProvider,
+		BaseURL:  strings.TrimSpace(c.cfg.BaseURL),
+		Model:    m,
+	})
 	base := MergeCapabilities(baseCaps, c.cfg.Capabilities)
 	if c.capsResolver != nil {
 		ov := c.capsResolver(m)
@@ -247,28 +246,18 @@ func (c *openAIResponsesClient) Stream(ctx context.Context, req Request, emit fu
 		sb.WriteString(delta)
 	}
 
-	var (
-		streamErr error
-		stopped   bool
-	)
-	// Invoke stream directly instead of `for part := range stream` because
-	// Fantasy v0.48.6's responsesLanguageModel.Stream ignores yield(Warnings)==false
-	// and calls yield(Finish) afterward, which would panic Go's range-func runtime
-	// on early termination.
-	// Removal condition: remove once Fantasy checks every yield() return value.
-	stream(func(part fantasy.StreamPart) bool {
-		if stopped {
-			return false
-		}
+	streamErr := consumeFantasyStream(stream, func(part fantasy.StreamPart) error {
 		if err := ctx.Err(); err != nil {
-			streamErr = classifyStreamReadError(ctx, ProtocolOpenAIResponses, err, secret)
-			stopped = true
-			return false
+			return classifyStreamReadError(ctx, ProtocolOpenAIResponses, err, secret)
+		}
+		if part.Type == fantasy.StreamPartTypeWarnings || part.Type == fantasy.StreamPartTypeKeepalive {
+			return nil
 		}
 		if err := emitPendingCallUsage(callState, emit, &resp); err != nil {
-			streamErr = err
-			stopped = true
-			return false
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return classifyStreamReadError(ctx, ProtocolOpenAIResponses, err, secret)
 		}
 
 		switch part.Type {
@@ -277,9 +266,7 @@ func (c *openAIResponsesClient) Stream(ctx context.Context, req Request, emit fu
 				textBuf.WriteString(part.Delta)
 				appendKeyed(textByKey, part.ID, part.Delta)
 				if err := emitEvent(emit, Event{Type: EventTextDelta, Text: part.Delta}); err != nil {
-					streamErr = err
-					stopped = true
-					return false
+					return err
 				}
 			}
 
@@ -288,31 +275,30 @@ func (c *openAIResponsesClient) Stream(ctx context.Context, req Request, emit fu
 				thinkingBuf.WriteString(part.Delta)
 				appendKeyed(thinkingByKey, part.ID, part.Delta)
 				if err := emitEvent(emit, Event{Type: EventThinkingDelta, Thinking: part.Delta}); err != nil {
-					streamErr = err
-					stopped = true
-					return false
+					return err
 				}
 			}
 
 		case fantasy.StreamPartTypeToolInputStart:
 			if part.ProviderExecuted {
-				return true
+				return nil
 			}
-			slot := toolBuf.start(part.ID, part.ToolCallName, inspector.toolOutputIndex(part.ID))
+			slot, err := toolBuf.startChecked(ProtocolOpenAIResponses, part.ID, part.ToolCallName, inspector.toolOutputIndex(part.ID))
+			if err != nil {
+				return err
+			}
 			if err := emitEvent(emit, Event{
 				Type:          EventToolCallDelta,
 				ToolCallIndex: slot.index,
 				ToolCallID:    slot.id,
 				ToolCallName:  slot.name,
 			}); err != nil {
-				streamErr = err
-				stopped = true
-				return false
+				return err
 			}
 
 		case fantasy.StreamPartTypeToolInputDelta:
 			if part.ProviderExecuted {
-				return true
+				return nil
 			}
 			delta := part.Delta
 			if delta == "" {
@@ -320,8 +306,15 @@ func (c *openAIResponsesClient) Stream(ctx context.Context, req Request, emit fu
 			}
 			slot, ok := toolBuf.delta(part.ID, delta)
 			if !ok {
-				slot = toolBuf.start(part.ID, part.ToolCallName, inspector.toolOutputIndex(part.ID))
-				slot, _ = toolBuf.delta(part.ID, delta)
+				var err error
+				slot, err = toolBuf.startChecked(ProtocolOpenAIResponses, part.ID, part.ToolCallName, inspector.toolOutputIndex(part.ID))
+				if err != nil {
+					return err
+				}
+				slot, ok = toolBuf.delta(part.ID, delta)
+				if !ok || slot == nil {
+					return &APIError{Kind: ErrKindInvalidToolArgs, Protocol: ProtocolOpenAIResponses, Message: fmt.Sprintf("unable to track tool call delta for id %q", part.ID)}
+				}
 			}
 			if err := emitEvent(emit, Event{
 				Type:           EventToolCallDelta,
@@ -330,9 +323,7 @@ func (c *openAIResponsesClient) Stream(ctx context.Context, req Request, emit fu
 				ToolCallName:   slot.name,
 				ArgumentsDelta: delta,
 			}); err != nil {
-				streamErr = err
-				stopped = true
-				return false
+				return err
 			}
 
 		case fantasy.StreamPartTypeToolInputEnd:
@@ -342,13 +333,11 @@ func (c *openAIResponsesClient) Stream(ctx context.Context, req Request, emit fu
 
 		case fantasy.StreamPartTypeToolCall:
 			if part.ProviderExecuted {
-				return true
+				return nil
 			}
 			slot, err := toolBuf.complete(ProtocolOpenAIResponses, part.ID, part.ToolCallName, part.ToolCallInput)
 			if err != nil {
-				streamErr = err
-				stopped = true
-				return false
+				return err
 			}
 			if idx := inspector.toolOutputIndex(part.ID); idx >= 0 {
 				slot.index = idx
@@ -356,13 +345,9 @@ func (c *openAIResponsesClient) Stream(ctx context.Context, req Request, emit fu
 
 		case fantasy.StreamPartTypeError:
 			if err := emitPendingCallUsage(callState, emit, &resp); err != nil {
-				streamErr = err
-				stopped = true
-				return false
+				return err
 			}
-			streamErr = classifyFantasyError(ctx, ProtocolOpenAIResponses, part.Error, callState, secret)
-			stopped = true
-			return false
+			return classifyFantasyError(ctx, ProtocolOpenAIResponses, part.Error, callState, secret)
 
 		case fantasy.StreamPartTypeFinish:
 			sawFinish = true
@@ -373,7 +358,7 @@ func (c *openAIResponsesClient) Stream(ctx context.Context, req Request, emit fu
 				}
 			}
 		}
-		return true
+		return nil
 	})
 	if streamErr != nil {
 		return Response{}, streamErr
@@ -419,6 +404,9 @@ func (c *openAIResponsesClient) Stream(ctx context.Context, req Request, emit fu
 		resp.StopReason = StopReasonEndTurn
 	}
 
+	if err := ctx.Err(); err != nil {
+		return Response{}, classifyStreamReadError(ctx, ProtocolOpenAIResponses, err, secret)
+	}
 	if err := emitFantasyStreamDone(emit, &resp); err != nil {
 		return Response{}, err
 	}

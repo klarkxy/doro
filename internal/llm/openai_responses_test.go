@@ -1620,6 +1620,158 @@ func TestOpenAIResponsesMissingUsageStaysNilAndZeroPreserved(t *testing.T) {
 			t.Fatalf("gpt-4-custom-reasoner with Reasoning override missing store=false/reasoning/include: %+v", sent)
 		}
 	})
+
+	t.Run("all three clients scope capabilities by CatalogProvider and BaseURL without arbitrary relay prefix stripping", func(t *testing.T) {
+		schema, err := CompileOutputSchema("scoped", []byte(`{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}`))
+		if err != nil {
+			t.Fatalf("CompileOutputSchema: %v", err)
+		}
+
+		// 1. OpenAI Responses: custom-vendor + gpt-4o + EffortHigh succeeds at Stream time;
+		//    my-relay/gpt-4o + OutputSchema uses prompt fallback rather than native text.format.
+		respHandler := NewMockHandler(
+			MockStep{Chunks: []MockChunk{{Event: "response.completed", Data: `{"type":"response.completed","response":{"id":"r_cv","model":"gpt-4o","status":"completed","output":[{"id":"m1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok"}]}]}}`}}},
+			MockStep{Chunks: []MockChunk{{Event: "response.completed", Data: `{"type":"response.completed","response":{"id":"r_rel","model":"my-relay/gpt-4o","status":"completed","output":[{"id":"m2","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"{\"ok\":true}"}]}]}}`}}},
+		)
+		respSrv := httptest.NewServer(respHandler)
+		defer respSrv.Close()
+		cRespCustom, err := NewClient(Config{
+			Protocol:        ProtocolOpenAIResponses,
+			CatalogProvider: "custom-vendor",
+			BaseURL:         respSrv.URL,
+			Model:           "gpt-4o",
+			APIKey:          NewSecret("sk-scoped-resp"),
+			Effort:          EffortHigh,
+		}, WithHTTPClient(respSrv.Client()))
+		if err != nil {
+			t.Fatalf("NewClient(responses custom-vendor gpt-4o): %v", err)
+		}
+		if _, err := cRespCustom.Stream(context.Background(), Request{
+			Messages: []Message{TextMessage(RoleUser, "hi")},
+		}, nil); err != nil {
+			t.Fatalf("Responses Stream(custom-vendor gpt-4o EffortHigh) failed: %v", err)
+		}
+		cRespRelay, err := NewClient(Config{
+			Protocol: ProtocolOpenAIResponses,
+			BaseURL:  respSrv.URL,
+			Model:    "my-relay/gpt-4o",
+			APIKey:   NewSecret("sk-scoped-resp"),
+		}, WithHTTPClient(respSrv.Client()))
+		if err != nil {
+			t.Fatalf("NewClient(responses relay): %v", err)
+		}
+		if _, err := cRespRelay.Stream(context.Background(), Request{
+			Messages:     []Message{TextMessage(RoleUser, "hi")},
+			OutputSchema: schema,
+		}, nil); err != nil {
+			t.Fatalf("Responses Stream(my-relay/gpt-4o) failed: %v", err)
+		}
+		var sentRelayResp openAIResponsesRequest
+		_ = json.Unmarshal(respHandler.Recorded()[1].Body, &sentRelayResp)
+		if sentRelayResp.Text != nil || !strings.Contains(sentRelayResp.Instructions, "[Output Schema Requirement]") {
+			t.Fatalf("my-relay/gpt-4o unexpectedly enabled native text.format: %s", respHandler.Recorded()[1].Body)
+		}
+
+		// 2. OpenAI Chat: custom-vendor + gpt-4o + EffortHigh succeeds at Stream time;
+		//    my-relay/gpt-4o + OutputSchema uses prompt fallback rather than native response_format.
+		chatHandler := NewMockHandler(
+			MockStep{Chunks: []MockChunk{
+				{Data: `{"id":"c1","model":"gpt-4o","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}`},
+				{Data: `[DONE]`},
+			}},
+			MockStep{Chunks: []MockChunk{
+				{Data: `{"id":"c2","model":"my-relay/gpt-4o","choices":[{"index":0,"delta":{"content":"{\"ok\":true}"},"finish_reason":"stop"}]}`},
+				{Data: `[DONE]`},
+			}},
+		)
+		chatSrv := httptest.NewServer(chatHandler)
+		defer chatSrv.Close()
+		cChatCustom, err := NewClient(Config{
+			Protocol:        ProtocolOpenAI,
+			CatalogProvider: "custom-vendor",
+			BaseURL:         chatSrv.URL,
+			Model:           "gpt-4o",
+			APIKey:          NewSecret("sk-scoped-chat"),
+			Effort:          EffortHigh,
+		}, WithHTTPClient(chatSrv.Client()))
+		if err != nil {
+			t.Fatalf("NewClient(openai custom-vendor gpt-4o): %v", err)
+		}
+		if _, err := cChatCustom.Stream(context.Background(), Request{
+			Messages: []Message{TextMessage(RoleUser, "hi")},
+		}, nil); err != nil {
+			t.Fatalf("OpenAI Chat Stream(custom-vendor gpt-4o EffortHigh) failed: %v", err)
+		}
+		cChatRelay, err := NewClient(Config{
+			Protocol: ProtocolOpenAI,
+			BaseURL:  chatSrv.URL,
+			Model:    "my-relay/gpt-4o",
+			APIKey:   NewSecret("sk-scoped-chat"),
+		}, WithHTTPClient(chatSrv.Client()))
+		if err != nil {
+			t.Fatalf("NewClient(openai relay): %v", err)
+		}
+		if _, err := cChatRelay.Stream(context.Background(), Request{
+			Messages:     []Message{TextMessage(RoleUser, "hi")},
+			OutputSchema: schema,
+		}, nil); err != nil {
+			t.Fatalf("OpenAI Chat Stream(my-relay/gpt-4o) failed: %v", err)
+		}
+		if strings.Contains(string(chatHandler.Recorded()[1].Body), `"response_format"`) {
+			t.Fatalf("my-relay/gpt-4o unexpectedly enabled native response_format: %s", chatHandler.Recorded()[1].Body)
+		}
+
+		// 3. Anthropic: custom-vendor + claude-3-5-sonnet-20241022 + EffortHigh succeeds at Stream time;
+		//    my-relay/claude-sonnet-4-6 + OutputSchema uses prompt fallback rather than output_config.format.
+		anthHandler := NewMockHandler(
+			MockStep{Chunks: []MockChunk{
+				{Event: "message_start", Data: `{"type":"message_start","message":{"id":"m1","model":"claude-3-5-sonnet-20241022","usage":{"input_tokens":5,"output_tokens":1}}}`},
+				{Event: "message_delta", Data: `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}`},
+				{Event: "message_stop", Data: `{"type":"message_stop"}`},
+			}},
+			MockStep{Chunks: []MockChunk{
+				{Event: "message_start", Data: `{"type":"message_start","message":{"id":"m2","model":"my-relay/claude-sonnet-4-6","usage":{"input_tokens":5,"output_tokens":1}}}`},
+				{Event: "message_delta", Data: `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}`},
+				{Event: "message_stop", Data: `{"type":"message_stop"}`},
+			}},
+		)
+		anthSrv := httptest.NewServer(anthHandler)
+		defer anthSrv.Close()
+		cAnthCustom, err := NewClient(Config{
+			Protocol:        ProtocolAnthropic,
+			CatalogProvider: "custom-vendor",
+			BaseURL:         anthSrv.URL,
+			Model:           "claude-3-5-sonnet-20241022",
+			APIKey:          NewSecret("sk-scoped-anth"),
+			Effort:          EffortHigh,
+		}, WithHTTPClient(anthSrv.Client()))
+		if err != nil {
+			t.Fatalf("NewClient(anthropic custom-vendor claude-3-5): %v", err)
+		}
+		if _, err := cAnthCustom.Stream(context.Background(), Request{
+			Messages: []Message{TextMessage(RoleUser, "hi")},
+		}, nil); err != nil {
+			t.Fatalf("Anthropic Stream(custom-vendor claude-3-5 EffortHigh) failed: %v", err)
+		}
+		cAnthRelay, err := NewClient(Config{
+			Protocol: ProtocolAnthropic,
+			BaseURL:  anthSrv.URL,
+			Model:    "my-relay/claude-sonnet-4-6",
+			APIKey:   NewSecret("sk-scoped-anth"),
+		}, WithHTTPClient(anthSrv.Client()))
+		if err != nil {
+			t.Fatalf("NewClient(anthropic relay): %v", err)
+		}
+		if _, err := cAnthRelay.Stream(context.Background(), Request{
+			Messages:     []Message{TextMessage(RoleUser, "hi")},
+			OutputSchema: schema,
+		}, nil); err != nil {
+			t.Fatalf("Anthropic Stream(my-relay/claude-sonnet-4-6) failed: %v", err)
+		}
+		if strings.Contains(string(anthHandler.Recorded()[1].Body), `"output_config"`) {
+			t.Fatalf("my-relay/claude-sonnet-4-6 unexpectedly enabled native output_config: %s", anthHandler.Recorded()[1].Body)
+		}
+	})
 }
 
 func TestOpenAIResponsesStreamRetryDiscardAndRebuild(t *testing.T) {

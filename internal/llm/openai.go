@@ -53,13 +53,12 @@ func (c *openAIClient) resolveCapabilities(model string) (Capabilities, error) {
 	if m == "" {
 		m = strings.TrimSpace(c.cfg.Model)
 	}
-	var baseCaps Capabilities
-	if short := openAIBaseModelName(m); short != "" && short != strings.ToLower(m) {
-		baseCaps = DefaultCapabilities(ProtocolOpenAI, short)
-	}
-	if baseCaps.IsEmpty() {
-		baseCaps = DefaultCapabilities(ProtocolOpenAI, m)
-	}
+	baseCaps := DefaultCapabilitiesFor(ModelLookup{
+		Protocol: ProtocolOpenAI,
+		Provider: c.cfg.CatalogProvider,
+		BaseURL:  strings.TrimSpace(c.cfg.BaseURL),
+		Model:    m,
+	})
 	base := MergeCapabilities(baseCaps, c.cfg.Capabilities)
 	if c.capsResolver != nil {
 		ov := c.capsResolver(m)

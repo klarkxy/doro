@@ -19,7 +19,7 @@ type doctorCapabilities struct {
 	visible, restricted, filtered  int
 	customPresets, unverifiedNames int
 	cli, onPath, missing           int
-	summaryBytes                   int
+	summaryBytes, maxSummaryBytes  int
 	trustRestricted, hasModuleDir  bool
 }
 
@@ -192,7 +192,8 @@ func (c *doctorCapabilities) inspectCatalog(flags CommonFlags, builtins []string
 		return "Check CLI commands, descriptions and duplicate aliases."
 	}
 	c.visible = c.countCatalog(snapshot.Registry)
-	c.summaryBytes = len(preset.CapabilitySummary(snapshot.Registry, scrubber.Redact))
+	c.maxSummaryBytes = flags.MaxSummaryBytes
+	c.summaryBytes = len(preset.CapabilitySummaryWithBudget(snapshot.Registry, scrubber.Redact, c.maxSummaryBytes))
 	return ""
 }
 
@@ -256,10 +257,10 @@ func (r *doctorReport) capabilities(c doctorCapabilities, problem string) {
 	switch {
 	case c.summaryBytes == 0:
 		r.skip("summary", "No eligible entries in the offline task index.")
-	case c.summaryBytes > preset.SummaryBytes:
-		r.fail("summary", "Offline task index exceeds the shared byte budget. Check this build.")
+	case c.summaryBytes > c.maxSummaryBytes:
+		r.fail("summary", fmt.Sprintf("Offline task index uses %d bytes, exceeding the %d-byte budget. Check this build.", c.summaryBytes, c.maxSummaryBytes))
 	default:
-		r.pass("summary", fmt.Sprintf("Offline task index uses %d of %d bytes. Live contents unverified.", c.summaryBytes, preset.SummaryBytes))
+		r.pass("summary", fmt.Sprintf("Offline task index uses %d of %d bytes. Live contents unverified.", c.summaryBytes, c.maxSummaryBytes))
 	}
 	r.skip("live capabilities", "Untested. No user module, downstream service or business command was run.")
 }

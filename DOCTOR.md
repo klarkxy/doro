@@ -7,6 +7,7 @@ doro doctor
 doro doctor --workdir . --preset readonly
 doro doctor --preset coding --cli "git=查询提交记录"
 doro doctor --mcp-config ./mcp.json
+doro doctor --mcp-config ./mcp.json --max-summary-bytes 256
 doro doctor --config ./user.json --mcp-config ./mcp.json
 doro doctor --help
 ```
@@ -35,7 +36,8 @@ doro doctor --help
 
 - `visibility` 统计离线目录中可见的模块名。禁用 MCP 信任时，只有通过共享目录名称检查的内置与本地模块才计入受限数量。`module names` 单独列出被目录过滤的名称数，以及未经核实的自定义预设和下游模块名称数（含 `mcp` 入口）。模块目录沿用运行时的有界扫描和名称过滤，最多列出 64 个包名。为判断入口是否可用，扫描可能检查更多候选项及其 `package.json`，不会读取或执行模块源码。能列出名称不保证模块能加载。`module scan` 标明子目录访问及完整性未核实，空扫描结果也可能来自过滤或读取限制。多个工作目录按同一组配置检查。
 - `CLI discovery` 只在信任开启且有内置 `exec.run` 时，按显式声明逐项查找启动时的 `PATH`。`on_path` 表示找到程序，执行效果未实测。`not_found` 表示未找到，核对命令名和宿主的 `PATH`。受限或被过滤的声明显示在 `CLI visibility`。检查不会运行命令或请求 `--help`。
-- `summary` 给出共享任务摘要使用的字节数和 1024 字节预算。摘要会压缩或省略部分条目。可在实际窗口里用 `help.search(query)` 搜索，再用 `help(match.id)` 查看详情。
+- `summary` 按生效预算生成离线任务摘要，报告实际使用的 UTF-8 字节数和上限。默认 1024 字节，可在 MCP 文件中设置 `max_summary_bytes`，也可用 `--max-summary-bytes` 覆盖。两者都只接受 64 到 16384 的整数，独立于结果和日志预算。无效参数退出码为 2。文件配置无效时，`mcp config` 失败并跳过摘要，即使传入了覆盖值也一样。
+- 没有可展示的条目、信任受限或前置检查失败时，`summary` 显示 `SKIP`。摘要可以压缩或省略条目，生成后仍超出上限才会显示 `FAIL`。可在实际窗口里用 `help.search(query)` 搜索，再用 `help(match.id)` 查看详情。
 - `downstream` 和自定义预设只核对已声明的名称冲突。自检不启动下游、不查询工具、不应用自定义预设。这些来源不计入离线摘要，实际连接后的可见名称和摘要可能不同。
 - 预设声明的模块名按运行时注册规则去除首尾空白并校验。选择内置 `coding` 时，`process` 和 `$` 的包名及各自的 `/index`、`/index.js` 公开入口都参与重名检查。别名不额外计入可见或受限模块数。
 

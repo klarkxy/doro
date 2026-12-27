@@ -174,3 +174,325 @@ func TestExitCannotDiscardPendingAdoption(t *testing.T) {
 		})
 	}
 }
+
+func TestCrossTurnResolutionOrderAndIdentity(t *testing.T) {
+	for _, tc := range []struct{ name, setup, check, want string }{
+		{"race", `
+			const plain = {};
+			const a = source.then(() => plain), b = source.then(() => 2);
+			const winner = Promise.race([a,b]);`, `String((await winner) === plain)`, "true"},
+		{"thenable after sibling", `
+			const seen = [];
+			const a = source.then(() => {
+				seen.push("first");
+				return {then(resolve) {seen.push("adopt");resolve(1)}}
+			});
+			const b = source.then(() => {seen.push("second");return 2});
+			const winner = Promise.race([a,b]);`, `[await winner,...seen].join("|")`, "2|first|second|adopt"},
+		{"read before sibling", `
+			const seen = [], plain = {get then(){seen.push("get")}};
+			const a = source.then(() => plain);
+			const edit = source.then(() => {seen.push("edit");Object.defineProperty(plain,"then",{value:r=>r(9)})});`,
+			`[(await a) === plain,...seen].join("|")`, "true|get|edit"},
+		{"subclass resolver", `
+			const plain = {};
+			class Custom extends Promise {
+				constructor(f) { super((resolve,reject) => f(v => resolve(v === plain ? "original" : "other"), reject)) }
+			}
+			source.constructor = { [Symbol.species]: Custom };
+			const a = source.then(() => plain);`, `[a instanceof Custom,await a].join("|")`, "true|original"},
+		{"custom species", `
+			const plain = {};
+			let received;
+			function Custom(f) { f(v => { received = v }, () => {}) }
+			source.constructor = { [Symbol.species]: Custom };
+			const a = source.then(() => plain);`, `await 0; [a instanceof Custom, received === plain].join("|")`, "true|true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := mode.New(mode.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			_, err = s.Submit(t.Context(), mode.Request{Code: `
+				let release;
+				const source = new Promise(r=>{release=r});
+			` + tc.setup, Timeout: time.Second})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := s.Submit(t.Context(), mode.Request{Code: "release();" + tc.check, Timeout: time.Second})
+			if err != nil || got.Value != tc.want || len(got.BackgroundLogs) != 0 {
+				t.Fatalf("value=%v, want %s, logs=%v, err=%v", got.Value, tc.want, got.BackgroundLogs, err)
+			}
+		})
+	}
+}
+
+func TestFailedPassthroughCannotBorrowResolverTurn(t *testing.T) {
+	for _, chain := range []string{"upstream.then()", "upstream.catch(() => 0)"} {
+		t.Run(chain, func(t *testing.T) {
+			s, err := mode.New(mode.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			check := mode.NewSyncFunc("work", func(context.Context, []any) (any, error) {
+				t.Error("failed passthrough borrowed a live turn")
+				return "ran", nil
+			})
+			_, err = s.Submit(t.Context(), mode.Request{Code: `
+				let release;
+				const upstream = new Promise(r => { release = r }).then(v => v);`})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = s.Submit(t.Context(), mode.Request{Code: `
+				const saved = ` + chain + `;
+				const work = inputs.work;
+				throw Error("failed")`, Inputs: map[string]any{"work": check}})
+			if !errors.Is(err, mode.ErrRuntime) {
+				t.Fatalf("setup: %v", err)
+			}
+			got, err := s.Submit(t.Context(), mode.Request{Code: `
+				let reads = 0;
+				release({get then() {
+					if (++reads === 3) {
+						try { work() } catch { return r => r("blocked") }
+						return r => r("allowed")
+					}
+				}});
+				await saved`, Timeout: time.Second})
+			if err != nil || got.Value != "blocked" || len(got.BackgroundLogs) != 0 {
+				t.Fatalf("value=%v, logs=%v err=%v", got.Value, got.BackgroundLogs, err)
+			}
+		})
+	}
+}
+
+func TestSleepReactionAdoptionKeepsDeadline(t *testing.T) {
+	s, err := mode.New(mode.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	deadline := time.Now().Add(time.Minute)
+	ctx, cancel := context.WithDeadline(t.Context(), deadline)
+	defer cancel()
+	work := mode.NewSyncFunc("work", func(ctx context.Context, _ []any) (any, error) {
+		d, ok := ctx.Deadline()
+		return ok && d.Equal(deadline) && engine.IsBackgroundHostCall(ctx), nil
+	})
+	_, err = s.Submit(ctx, mode.Request{Code: `
+		const saved = sleep(5).then(() => ({then(resolve){resolve(inputs.work())}}));`,
+		Inputs: map[string]any{"work": work}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Submit(t.Context(), mode.Request{Code: "await saved", Timeout: time.Second})
+	if err != nil || got.Value != true || len(got.BackgroundLogs) != 0 {
+		t.Fatalf("lost timer deadline: %+v err=%v", got, err)
+	}
+}
+
+func TestFailedCustomReactionCannotBorrowResolverTurn(t *testing.T) {
+	for _, tc := range []struct{ source, want string }{
+		{`class Source extends Promise {}`, "blocked|blocked"},
+		{`class Source extends Promise { static get [Symbol.species]() { return Promise } }`, "blocked|blocked"},
+		{`class Source extends Promise { static get [Symbol.species]() {
+			return class extends Promise { constructor(f) { super((r,j) => f(v => { check("resolve"); r(v) },j)) } }
+		} }`, "blocked|blocked|blocked"},
+	} {
+		s, err := mode.New(mode.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		work := mode.NewSyncFunc("work", func(context.Context, []any) (any, error) { return "ran", nil })
+		_, err = s.Submit(t.Context(), mode.Request{Code: `
+			const seen = [];
+			function check(name) { try { seen.push(name+":"+inputs.work()) } catch { seen.push("blocked") } }
+			` + tc.source + `
+			let release;
+			const source = new Source(r=>{release=r});
+			const saved = source.then(() => ({get then(){
+				check("get");
+				return resolve => {check("call");resolve(42)}
+			}}));
+			throw Error("failed")`, Inputs: map[string]any{"work": work}})
+		if !errors.Is(err, mode.ErrRuntime) {
+			t.Fatal(err)
+		}
+		got, err := s.Submit(t.Context(), mode.Request{Code: `
+			release();
+			await 0;
+			seen.join("|")`, Timeout: time.Second})
+		s.Close()
+		if err != nil || got.Value != tc.want || len(got.BackgroundLogs) != 0 {
+			t.Errorf("custom resolver %s: value=%v want=%s err=%v", tc.source, got.Value, tc.want, err)
+		}
+	}
+}
+
+func TestConcurrentReactionLifetimes(t *testing.T) {
+	for _, kind := range []string{"Promise", "class extends Promise {}"} {
+		t.Run(kind, func(t *testing.T) {
+			s, err := mode.New(mode.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			deadline := time.Now().Add(time.Minute)
+			ctx, cancel := context.WithDeadline(t.Context(), deadline)
+			defer cancel()
+			work := mode.NewSyncFunc("work", func(ctx context.Context, _ []any) (any, error) {
+				if d, ok := ctx.Deadline(); ok && d.Equal(deadline) && engine.IsBackgroundHostCall(ctx) {
+					return "original", nil
+				}
+				return "wrong", nil
+			})
+			_, err = s.Submit(t.Context(), mode.Request{Code: `
+				let release;
+				const source = new (` + kind + `)(r=>{release=r});
+				function make(work) {
+					return {then(r) {
+						let outer;
+						try {outer = work()} catch { outer = "blocked" }
+						r({then(next) {
+							let inner;
+							try {inner = work()} catch { inner = "blocked" }
+							next(outer + "," + inner)
+						}})
+					}}
+				}
+				const first = source.then(() => make(inputs.work));
+				throw Error("failed")`, Inputs: map[string]any{"work": work}})
+			if !errors.Is(err, mode.ErrRuntime) {
+				t.Fatal(err)
+			}
+			_, err = s.Submit(ctx, mode.Request{Code: `const second = source.then(() => make(inputs.work));`, Inputs: map[string]any{"work": work}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := s.Submit(t.Context(), mode.Request{Code: `
+				release();
+				[await first, await second].join("|")`, Timeout: time.Second})
+			if err != nil || got.Value != "blocked,blocked|original,original" || len(got.BackgroundLogs) != 0 {
+				t.Fatalf("mixed reaction lifetimes: value=%v err=%v logs=%v", got.Value, err, got.BackgroundLogs)
+			}
+		})
+	}
+}
+
+func TestBackgroundAwaitCannotBorrowSettlingTurn(t *testing.T) {
+	s, err := mode.New(mode.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	work := mode.NewSyncFunc("work", func(context.Context, []any) (any, error) {
+		t.Error("failed turn started work after a background await")
+		return "ran", nil
+	})
+	_, err = s.Submit(t.Context(), mode.Request{Code: `
+		let start, finish, ready;
+		const wait = new Promise(r=>{finish=r});
+		const started = new Promise(r=>{ready=r});
+		const saved = new Promise(r=>{start=r}).then(async () => {
+			ready();
+			await wait;
+			return {then(r) { try {r(inputs.work())} catch {r("blocked")} }}
+		});
+		throw Error("failed")`, Inputs: map[string]any{"work": work}})
+	if !errors.Is(err, mode.ErrRuntime) {
+		t.Fatal(err)
+	}
+	got, err := s.Submit(t.Context(), mode.Request{Code: `start(); await started; finish(); await saved`, Timeout: time.Second})
+	if err != nil || got.Value != "blocked" || len(got.BackgroundLogs) != 0 {
+		t.Fatalf("background await: value=%v err=%v logs=%v", got.Value, err, got.BackgroundLogs)
+	}
+}
+
+func TestSettledSubscriberLeavesUnrelatedThenablesAlone(t *testing.T) {
+	for _, out := range []string{"1", "{}", "{then(r) {r(1)}}"} {
+		t.Run(out, func(t *testing.T) {
+			s, err := mode.New(mode.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			_, err = s.Submit(t.Context(), mode.Request{Code: `
+				let release;
+				const saved = new Promise(r=>{release=r}).then(() => (` + out + `));
+				throw Error("failed")`})
+			if !errors.Is(err, mode.ErrRuntime) {
+				t.Fatal(err)
+			}
+			work := mode.NewSyncFunc("work", func(ctx context.Context, _ []any) (any, error) { return !engine.IsBackgroundHostCall(ctx), nil })
+			got, err := s.Submit(t.Context(), mode.Request{Code: `
+				release();
+				const current = Promise.resolve({then(resolve){resolve(inputs.work())}});
+				await current`, Inputs: map[string]any{"work": work}, Timeout: time.Second})
+			if err != nil || got.Value != true {
+				t.Fatalf("unrelated thenable: value=%v err=%v", got.Value, err)
+			}
+		})
+	}
+}
+
+func TestSilentThenablesDoNotKeepQueueAlive(t *testing.T) {
+	s, err := mode.New(mode.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	_, err = s.Submit(t.Context(), mode.Request{Code: `
+		let release;
+		const source = new Promise(r=>{release=r});
+		const pending = source.then(() => ({then(){}}));`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Submit(t.Context(), mode.Request{Code: `
+		const other = source.then(() => ({then(){}}));
+		release(); await sleep(1); 42`, Timeout: time.Second})
+	if err != nil || got.Value != int64(42) {
+		t.Fatalf("pending thenables starved a timer: %+v err=%v", got, err)
+	}
+}
+
+func TestCrossTurnSubscriberQueueOrder(t *testing.T) {
+	for _, tc := range []struct{ name, first, second, settle, want string }{
+		{"adoption follows sibling",
+			`return {get then() { seen.push("get"); return r => { seen.push("adopt"); r(1) } }}`,
+			`const b = source.then(() => { seen.push("second"); return 2 });`,
+			`release();`, "2|first|get|second|adopt"},
+		{"later native job",
+			`return 1`,
+			`let finish; const b = new Promise(r => { finish = r });`,
+			`release(); finish({then(r) { seen.push("native"); r(2) }});`, "1|first|native"},
+		{"later custom constructor",
+			`return 1`,
+			`source.constructor = { [Symbol.species]: Promise };
+			const b = source.then(() => { seen.push("custom"); return 2 });`,
+			`release();`, "1|first|custom"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := catalogSession(t, nil)
+			for _, code := range []string{
+				`let release; const seen = [], source = new Promise(r => { release = r });
+				const a = source.then(() => { seen.push("first"); ` + tc.first + ` });`,
+				tc.second + `const winner = Promise.race([a,b]);`,
+			} {
+				if _, err := s.Submit(t.Context(), mode.Request{Code: code, Timeout: time.Second}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := s.Submit(t.Context(), mode.Request{
+				Code: tc.settle + `[await winner, ...seen].join("|")`, Timeout: time.Second,
+			})
+			if err != nil || got.Value != tc.want || len(got.BackgroundLogs) != 0 {
+				t.Fatalf("got %v, want %s, logs=%v, err=%v", got.Value, tc.want, got.BackgroundLogs, err)
+			}
+		})
+	}
+}

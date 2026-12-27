@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -199,10 +200,10 @@ func (w *Window) effectiveModules(owner *statusVM) []string {
 }
 
 func (w *Window) sessionStatus() (map[string]any, error) {
-	return w.sessionStatusFor(nil)
+	return w.sessionStatusFor(context.Background(), nil)
 }
 
-func (w *Window) sessionStatusFor(owner *statusVM) (map[string]any, error) {
+func (w *Window) sessionStatusFor(ctx context.Context, owner *statusVM) (map[string]any, error) {
 	w.mu.RLock()
 	sess := w.sess
 	sessionID := w.sessionID
@@ -266,19 +267,23 @@ func (w *Window) sessionStatusFor(owner *statusVM) (map[string]any, error) {
 		if owner != nil && view.SessionID != sessionID {
 			return nil, mode.ErrClosed
 		}
+		if view.CWD != "" {
+			out["cwd"] = view.CWD
+		}
 		if owner == nil || (view.VMGeneration == vmGen && view.VMID == sess.ID()) {
 			out["session_id"] = view.SessionID
 			out["state"] = string(view.State)
 			out["vm_generation"] = view.VMGeneration
 			activity = view.BackgroundActivity
 		} else {
-			// A bridge reset runs OnSessionReady before Manager publishes the VM.
+			// Reset and wake publish the candidate's cd changes only after
+			// OnSessionReady succeeds. Read the same live directory as pwd().
 			activity = sess.BackgroundActivity()
+			if dir := preset.CWDFromContext(preset.CaptureCWD(ctx)); dir != "" {
+				out["cwd"] = filepath.ToSlash(dir)
+			}
 		}
 		out["has_archive"] = view.HasArchive
-		if view.CWD != "" {
-			out["cwd"] = view.CWD
-		}
 	} else if sess != nil {
 		activity = sess.BackgroundActivity()
 	}
@@ -289,6 +294,19 @@ func (w *Window) sessionStatusFor(owner *statusVM) (map[string]any, error) {
 		"unconfirmed_calls": activity.UnconfirmedCalls,
 	}
 	return out, nil
+}
+
+// Use the same JSON field names as tool feedback and expose only plain JS data.
+func (t PublicTurn) addBackgroundWarnings(out map[string]any) error {
+	if !t.HasBackgroundWarnings() {
+		return nil
+	}
+	fields, err := structToPlainMap(t.BackgroundWarnings)
+	if err != nil {
+		return err
+	}
+	maps.Copy(out, fields)
+	return nil
 }
 
 func (w *Window) sessionShow(turnNum int64) (map[string]any, error) {
@@ -320,6 +338,9 @@ func (w *Window) sessionShow(turnNum int64) (map[string]any, error) {
 		if logs != "" {
 			renderedParts = append(renderedParts, logs)
 		}
+	}
+	if notice := t.BackgroundNotice(); notice != "" {
+		renderedParts = append(renderedParts, tui.StripANSI(w.renderer.RenderSystemNotice(0, notice)))
 	}
 	if t.Error != nil || t.ErrorMessage != "" {
 		errInfo := tui.ErrorInfo{
@@ -370,6 +391,9 @@ func (w *Window) sessionShow(turnNum int64) (map[string]any, error) {
 		"error_message":   t.ErrorMessage,
 		"rendered":        strings.Join(renderedParts, "\n"),
 	}
+	if err := t.addBackgroundWarnings(out); err != nil {
+		return nil, err
+	}
 	if t.Error != nil {
 		if errMap, err := structToPlainMap(t.Error); err == nil {
 			out["error"] = errMap
@@ -417,7 +441,7 @@ func (w *Window) sessionHistoryJS(args []any) (any, error) {
 	turns := w.record.History(limit)
 	out := make([]any, len(turns))
 	for i, t := range turns {
-		out[i] = map[string]any{
+		entry := map[string]any{
 			"turn_seq":        t.TurnSeq,
 			"actor":           t.Actor,
 			"floor_depth":     t.FloorDepth,
@@ -431,6 +455,10 @@ func (w *Window) sessionHistoryJS(args []any) (any, error) {
 			"folded_lines":    t.FoldedLines,
 			"error_message":   t.ErrorMessage,
 		}
+		if err := t.addBackgroundWarnings(entry); err != nil {
+			return nil, err
+		}
+		out[i] = entry
 	}
 	return out, nil
 }
@@ -621,8 +649,8 @@ func (w *Window) doroSetJS(args []any) (any, error) {
 
 func (w *Window) buildSessionExports(owner *statusVM) map[string]any {
 	exports := map[string]any{
-		"status": mode.NewSyncFunc("session.status", func(_ context.Context, _ []any) (any, error) {
-			return w.sessionStatusFor(owner)
+		"status": mode.NewSyncFunc("session.status", func(ctx context.Context, _ []any) (any, error) {
+			return w.sessionStatusFor(ctx, owner)
 		}),
 		"history": mode.NewSyncFunc("session.history", func(_ context.Context, args []any) (any, error) {
 			return w.sessionHistoryJS(args)

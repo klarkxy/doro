@@ -6,68 +6,222 @@ import (
 	"github.com/dop251/goja"
 )
 
-// guardReaction wraps a bootstrap JS closure, never a user-supplied object.
-// goja drains a whole batch of Promise jobs together. An interrupt escaping
-// the reaction would discard both its siblings and the next batch, including
-// jobs belonging to other turns.
-func (l *EventLoop) guardReaction(call goja.FunctionCall) goja.Value {
-	// Object.Export provides the in-VM calling convention. AssertFunction
-	// would re-enter the top-level microtask drain when the JS stack is empty.
-	invoke := call.Argument(0).Export().(func(goja.FunctionCall) goja.Value)
-	return l.vm.ToValue(func(args goja.FunctionCall) (result goja.Value) {
-		if l.currentScopeCanceled() {
-			return l.pendingPromise()
-		}
-		defer func() {
-			if p := recover(); p != nil {
-				if _, interrupted := p.(*goja.InterruptedError); !interrupted || !l.consumeReactionInterrupt() {
-					panic(p)
-				}
-				// The interrupted handler has unwound past all JS catch/finally
-				// blocks. Leave only its derived Promise pending.
-				result = l.pendingPromise()
-			}
-		}()
-		// Restore the VM stacks at this reaction boundary even on interrupt.
-		// Ordinary throws must reach goja's own rejection path unchanged.
-		if ex := l.vm.Try(func() { result = invoke(args) }); ex != nil {
-			panic(ex)
-		}
-		return l.scopedReactionResult(result)
+const promiseReactionJS = `
+  const PromiseCtor = Promise, promiseProto = Promise.prototype;
+  const then = uncurryThis(promiseProto.then);
+  const getProto = Object.getPrototypeOf, species = Symbol.species;
+  const reactionGetter = uncurryThis(Object.prototype.__lookupGetter__);
+  const speciesGetter = reactionGetter(PromiseCtor, species);
+  function ordinaryPromise(p) {
+    if (!isPromise(p) || getProto(p) !== promiseProto || hasOwn(p, "constructor")) return false;
+    // Goja materializes descriptors via ordinary writes. A user-installed
+    // Object.prototype setter must not run while selecting a reaction path.
+    return hasOwn(promiseProto, "constructor") &&
+      reactionGetter(promiseProto, "constructor") === undefined &&
+      promiseProto.constructor === PromiseCtor &&
+      hasOwn(PromiseCtor, species) && reactionGetter(PromiseCtor, species) === speciesGetter;
+  }
+  // Supply the standard defaults too: goja otherwise grabs a subscription
+  // but never resumes its missing branch.
+  const passValue = value => value, passError = reason => { throw reason };
+  // Native species resolution happens after the registration context
+  // exits. Place a scope marker before any jobs the callback can start.
+  async function enterResolver() { await 0 }
+  function nativeSubscriber(handler) {
+    return protectReaction(value => {
+      enterResolver();
+      retainResolver();
+      return handler(value);
+    });
+  }
+  PromiseCtor.prototype.then = {
+    then(onFulfilled, onRejected) {
+      const ok = typeof onFulfilled === "function" ? onFulfilled : passValue;
+      const fail = typeof onRejected === "function" ? onRejected : passError;
+      if (!ordinaryPromise(this)) {
+        // Leave observable constructor/species lookup and exotic resolvers
+        // to native then. The resolver must receive the original value.
+        return then(this, nativeSubscriber(ok), nativeSubscriber(fail));
+      }
+      let resolve, reject;
+      const result = new PromiseCtor((r, j) => { resolve = r; reject = j });
+      function subscriber(handler) {
+        return protectReaction(value => {
+          try { resolve(handler(value)) } catch (error) { reject(error) }
+        }, true);
+      }
+      then(this, subscriber(ok), subscriber(fail));
+      return result;
+    }
+  }.then;
+`
+
+type asyncScopeFrame struct {
+	prevExec       asyncScope
+	prevRunning    int64
+	scope          int64
+	nativeResolver bool
+}
+
+type promiseSubscription struct {
+	asyncScope
+	observer bool
+	resolver bool
+}
+
+type loopAsyncTracker struct {
+	l *EventLoop
+}
+
+func (t *loopAsyncTracker) Grab() any {
+	l := t.l
+	scope := asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts}
+	l.mu.Lock()
+	if scope.hosts != nil && !l.isScopeCanceledLocked(scope.id) {
+		scope.hosts.reactions++
+		l.pendingReactions++
+	}
+	l.mu.Unlock()
+	sub := &promiseSubscription{asyncScope: scope}
+	l.lastSubscription = sub
+	return sub
+}
+
+func (t *loopAsyncTracker) Resumed(v any) {
+	t.l.pushAsyncScope(v.(*promiseSubscription))
+}
+
+func (t *loopAsyncTracker) Exited() {
+	t.l.popAsyncScope()
+}
+
+func (l *EventLoop) pushAsyncScope(sub *promiseSubscription) {
+	scope := sub.asyncScope
+	prevExec := l.execScope
+	// Thenable jobs queued by this reaction have no tracker callbacks.
+	// A peer can still be settling after its last subscription retires.
+	if prevExec.id != scope.id {
+		l.sharedBatch = true
+	}
+	l.execScope = scope
+	l.mu.Lock()
+	if scope.hosts != nil && scope.hosts.reactions > 0 {
+		scope.hosts.reactions--
+		l.pendingReactions--
+	}
+	prevRunning := l.runningScope
+	l.runningScope = scope.id
+	// These bootstrap continuations only record a scope or deliver a
+	// completion. Interrupting them would discard unrelated reactions.
+	// User handlers and actual await continuations stay interruptible.
+	if sub.observer || sub.resolver {
+		l.runningScope = 0
+	}
+	if prevRunning != l.runningScope {
+		l.releaseScopeInterruptsLocked(prevRunning)
+	}
+	l.mu.Unlock()
+	l.asyncStack = append(l.asyncStack, asyncScopeFrame{
+		prevExec:       prevExec,
+		prevRunning:    prevRunning,
+		scope:          scope.id,
+		nativeResolver: sub.resolver,
 	})
 }
 
-// goja exits the reaction scope before it reads and calls result.then.
-// For a foreign object result, let the derived Promise's own resolver do
-// both in an isolated drain under the saved scope. Never pre-read then:
-// even a non-callable getter must run once and keep the object's identity.
-func (l *EventLoop) scopedReactionResult(result goja.Value) goja.Value {
+func (l *EventLoop) popAsyncScope() {
 	n := len(l.asyncStack)
-	origin := l.execScope
-	if _, object := result.(*goja.Object); !object || n == 0 || l.asyncStack[n-1].prevExec.id == origin.id {
-		return result
+	if n == 0 {
+		return
 	}
-	bridge := l.vm.NewObject()
-	then := l.vm.ToValue(func(c goja.FunctionCall) goja.Value {
-		resolve, ok := goja.AssertFunction(c.Argument(0))
-		if !ok {
-			panic(l.vm.NewTypeError("expected a Promise resolver"))
+	top := l.asyncStack[n-1]
+	l.asyncStack[n-1] = asyncScopeFrame{}
+	l.asyncStack = l.asyncStack[:n-1]
+	l.mu.Lock()
+	// A custom capability's resolver runs after Exited. Keep its scope
+	// until the next tracked job or the end of this goja drain.
+	if top.nativeResolver {
+		l.runningScope = top.scope
+		l.mu.Unlock()
+		return
+	}
+	l.execScope = top.prevExec
+	l.runningScope = top.prevRunning
+	if l.runningScope != top.scope {
+		l.releaseScopeInterruptsLocked(top.scope)
+		if l.selfInterruptedScope == top.scope {
+			l.selfInterruptedScope = 0
+			if len(l.activeInterrupts) == 0 && !l.closing && !l.closed {
+				l.vm.ClearInterrupt()
+			}
 		}
-		l.awaitJobs = append(l.awaitJobs, func(*goja.Runtime) {
-			l.withAsyncScope(origin, func() {
-				if !l.currentScopeCanceled() {
-					if _, err := resolve(goja.Undefined(), result); err != nil {
-						panic(err)
-					}
-				}
-			})
-		})
-		return goja.Undefined()
-	})
-	if err := bridge.DefineDataProperty("then", then, goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE); err != nil {
-		panic(err)
 	}
-	return bridge
+	l.mu.Unlock()
+}
+
+// Only bootstrap closures cross this boundary. Calling the exported JS
+// closure avoids recursively draining unrelated reactions in the same batch.
+func (l *EventLoop) guardReaction(call goja.FunctionCall) goja.Value {
+	invoke := call.Argument(0).Export().(func(goja.FunctionCall) goja.Value)
+	owned := call.Argument(1).ToBoolean()
+	return l.vm.ToValue(func(args goja.FunctionCall) goja.Value {
+		if l.currentScopeCanceled() {
+			if owned {
+				return goja.Undefined()
+			}
+			return l.pendingPromise()
+		}
+		n := len(l.asyncStack)
+		if !owned && n != 0 {
+			l.asyncStack[n-1].nativeResolver = true
+		}
+		return l.invokeReaction(invoke, args, owned && l.sharedBatch)
+	})
+}
+
+func (l *EventLoop) invokeReaction(invoke func(goja.FunctionCall) goja.Value, args goja.FunctionCall, markScope bool) (result goja.Value) {
+	defer func() {
+		if p := recover(); p != nil {
+			if _, interrupted := p.(*goja.InterruptedError); !interrupted || !l.consumeReactionInterrupt() {
+				panic(p)
+			}
+			// The interrupted handler has unwound past all JS catch/finally
+			// blocks. Leave only its derived Promise pending.
+			result = l.pendingPromise()
+		}
+	}()
+	// Restore the VM stacks at this reaction boundary even on interrupt.
+	// Ordinary throws must reach goja's own rejection path unchanged.
+	if ex := l.vm.Try(func() {
+		// Keep the handler and synchronous resolution in their native queue
+		// position. Goja skips the tracker for thenable jobs, so mark the
+		// registering scope before either can enqueue one in a shared drain.
+		// The marker itself must be inside the same interrupt boundary.
+		if markScope {
+			l.markResolverScope()
+		}
+		result = invoke(args)
+	}); ex != nil {
+		panic(ex)
+	}
+	return result
+}
+
+func (l *EventLoop) hasContinuations() bool {
+	return len(l.awaitJobs) != 0
+}
+
+// A native thenable can call a host and enqueue another thenable before
+// returning. Carry its scope across this observable callback boundary.
+func (l *EventLoop) markHostContinuation() {
+	if l.sharedBatch && len(l.asyncStack) == 0 && l.execScope.hosts != nil && l.enterResolver != nil {
+		l.markResolverScope()
+	}
+}
+
+func (l *EventLoop) markResolverScope() {
+	l.enterResolver(goja.FunctionCall{This: goja.Undefined()})
+	l.lastSubscription.resolver = true
 }
 
 func (l *EventLoop) pendingPromise() goja.Value {
@@ -190,8 +344,9 @@ func (r *Runtime) gateAwait(vm *goja.Runtime, arg goja.Value, checksResume bool)
 		return r.privateAwaitPromise(r.loop.pendingPromise())
 	}
 	origin := r.loop.execScope
-	scope := r.getScope(origin.id)
-	if scope == nil || scope.outcomeSent.Load() {
+	// Detached callbacks still have a host lifetime. A later turn may
+	// settle their input and drain a returned thenable after tracker exit.
+	if origin.hosts == nil {
 		return arg
 	}
 	isolate := !checksResume || r.loop.mayShareBatch()
@@ -260,5 +415,9 @@ func (r *Runtime) gateAwait(vm *goja.Runtime, arg goja.Value, checksResume bool)
 	if immediateThrow != nil {
 		panic(immediateThrow)
 	}
+	// Native await registers last, after PromiseResolve and any user
+	// constructor getter. Mark only that subscription, never ones created
+	// by the getter, and never the eventual user continuation.
+	r.loop.lastSubscription.observer = true
 	return r.privateAwaitPromise(vm.ToValue(gated))
 }

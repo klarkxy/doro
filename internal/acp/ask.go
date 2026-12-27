@@ -245,6 +245,13 @@ func (o *overlayRegistry) LookupNative(name string) (*mode.NativeModule, bool) {
 	return nil, false
 }
 
+func (o *overlayRegistry) CatalogNativeSource(owner mode.ModuleRegistry, name string) mode.ModuleRegistry {
+	if owner != o || name == o.name {
+		return nil
+	}
+	return o.base
+}
+
 func (o *overlayRegistry) UnwrapModuleSources() mode.ModuleRegistry { return o.base }
 
 func (o *overlayRegistry) LoadSourceWithOrigin(virtualPath string) ([]byte, string, error) {
@@ -271,47 +278,16 @@ func (o *overlayRegistry) ListNative() []string {
 }
 
 func (o *overlayRegistry) ListAvailable() []mode.ModuleInfo {
-	seen := make(map[string]mode.ModuleInfo)
+	out := mode.ModuleCandidates(o.base)
+	// LookupNative gives a base native precedence, including when the
+	// host omitted it from its public list. Leave other names untouched.
 	if o.base != nil {
-		if al, ok := o.base.(mode.AvailableLister); ok {
-			for _, info := range al.ListAvailable() {
-				if info.Name == "" {
-					continue
-				}
-				seen[info.Name] = info
-			}
-		} else {
-			for _, name := range o.base.ListNative() {
-				if name == "" {
-					continue
-				}
-				desc := ""
-				if nm, ok := o.base.LookupNative(name); ok && nm != nil {
-					desc = nm.Description
-				}
-				seen[name] = mode.ModuleInfo{Name: name, Kind: "native", Description: desc}
-			}
+		if _, ok := o.base.LookupNative(o.name); ok {
+			return out
 		}
 	}
-	// LookupNative gives the base module precedence. Keep its public
-	// description (or its omission from ListAvailable) in that case.
-	if seen[o.name].Kind != "native" {
-		var native bool
-		if o.base != nil {
-			_, native = o.base.LookupNative(o.name)
-		}
-		if native {
-			delete(seen, o.name)
-		} else {
-			seen[o.name] = mode.ModuleInfo{Name: o.name, Kind: "native", Description: userModuleDescription}
-		}
-	}
-	out := make([]mode.ModuleInfo, 0, len(seen))
-	for _, info := range seen {
-		out = append(out, info)
-	}
-	slices.SortFunc(out, func(a, b mode.ModuleInfo) int {
-		return strings.Compare(a.Name, b.Name)
-	})
+	out = slices.DeleteFunc(out, func(info mode.ModuleInfo) bool { return info.Name == o.name })
+	out = append(out, mode.ModuleInfo{Name: o.name, Kind: "native", Description: userModuleDescription})
+	slices.SortFunc(out, func(a, b mode.ModuleInfo) int { return strings.Compare(a.Name, b.Name) })
 	return out
 }

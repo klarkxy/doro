@@ -78,6 +78,7 @@ go test -count=1 ./verify/timings ./verify/cmd/timings
 | --- | --- |
 | 根对象 | `host`、`version`、`os`、`arch`、`doro_version` 为 1–80 位 ASCII 字母、数字或 `._+-` 标签，另含整数 `rows_per_shard` 和数组 `calls` |
 | `calls[]` 必填 | 计划 `id`，实测非负整数 `elapsed_us`，回执 `status`、`session_id`、`vm_generation`、`turn_seq`、数值 `result`。归档首拍省略 result，turn_seq 为 0。可用同一逻辑会话的固定匿名代号替代 session_id |
+| `calls[]` 会话校验 | 回执提供时保留 `session` 和 `session_closed`。`session` 必须与计划中的合成窗口名相同，已关闭的窗口会被拒绝。旧记录缺失 `session` 时，报告将 `external_host_session_name` 标为不可核实。 |
 | `calls[]` 可选 | `host_wait_us`、`sent_bytes`、`received_bytes` 以及本次宿主对应的 `handler_ms`、`lookup_us`、`active_us`。缺失即省略或 null，不能填零代替未知 |
 
 ```powershell

@@ -1083,6 +1083,10 @@ func readLinkClean(linkPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if runtime.GOOS != "windows" {
+		// On Unix these prefixes are literal bytes in the target name.
+		return target, nil
+	}
 	// Strip Windows NT object manager / extended-length prefixes (\??\ or \\?\)
 	// returned by NTFS junctions so subsequent filepath operations stay clean.
 	for _, prefix := range []string{`\??\`, `\\?\`} {

@@ -53,6 +53,39 @@ func TestGlobFirstLinkLookupTooLong(t *testing.T) {
 	}
 }
 
+func TestUnconfinedNativeLinkAndProtectedGlobPage(t *testing.T) {
+	root := t.TempDir()
+	// Windows prefixes are literal filename bytes here. Stripping the
+	// prefix would resolve the visible link to the protected decoy.
+	const native = `\\?\leaf`
+	for _, name := range []string{native, "leaf", "z.txt"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("hit"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, target := range map[string]string{
+		"C:alias.txt": native, "b.txt": "hop.private", "hop.private": strings.Repeat("d", 300),
+		"c.txt": `\\?\hidden`, `\\?\hidden`: ".env",
+	} {
+		if err := os.Symlink(target, filepath.Join(root, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s, closeSession := buildCodingSessionWithOpts(t, ApplyOptions{
+		WorkDir: root, TrustMode: true, PathGuard: PathGuardConfig{ProtectedPaths: []string{filepath.Join(root, "leaf"), "*.private"}},
+	})
+	defer closeSession()
+	out := submitFS(t, s, `
+		const fs = require("fs");
+		const first = await fs.glob("*.txt", {maxEntries:1});
+		const last = await fs.glob("*.txt", {maxEntries:1, offset:1});
+		return [first.join(), first.nextOffset, last.join(), last.complete].join("|");
+	`)
+	if out.Value != "C:alias.txt|1|z.txt|true" || len(out.SourceWarnings) != 1 {
+		t.Fatalf("unconfined page: %+v", out)
+	}
+}
+
 func TestTraversalAllowlistedTargetInspectionFailure(t *testing.T) {
 	root := t.TempDir()
 	if err := os.Mkdir(filepath.Join(root, "src"), 0700); err != nil {

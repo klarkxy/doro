@@ -493,6 +493,14 @@ func (m *moduleLoader) loadJS(vm *goja.Runtime, resolved *modules.ResolvedModule
 		}
 		panic(vm.NewGoError(err))
 	}
+	factory, ok := goja.AssertFunction(fnVal)
+	if !ok {
+		panic(vm.NewGoError(fmt.Errorf("invalid module factory for %q", resolved.ID)))
+	}
+	fnVal, err = factory(goja.Undefined(), m.rt.makeAwaitGuard(vm))
+	if err != nil {
+		panic(err)
+	}
 	fn, ok := goja.AssertFunction(fnVal)
 	if !ok {
 		panic(vm.NewGoError(fmt.Errorf("compiled module %q did not evaluate to function", resolved.ID)))
@@ -645,6 +653,23 @@ func compileCJSModule(filename, source string) (*goja.Program, int, error) {
 		}
 	}
 
+	// Module callbacks can subscribe to the same promises as turn code.
+	// Bind the gate outside the validated wrapper so the module still sees
+	// exactly five CommonJS arguments, including in strict mode.
+	rewriteStmtAwaits(fnLit.Body)
+	pos := fnLit.Idx0()
+	exprStmt.Expression = &ast.ArrowFunctionLiteral{
+		Start: pos,
+		ParameterList: &ast.ParameterList{
+			Opening: pos,
+			List: []*ast.Binding{
+				{Target: &ast.Identifier{Name: awaitGuardName, Idx: pos}},
+			},
+			Closing: pos,
+		},
+		Body: &ast.ExpressionBody{Expression: fnLit},
+		End:  fnLit.Idx1(),
+	}
 	compiled, err := goja.CompileAST(prg, false)
 	if err != nil {
 		return nil, 0, mapCompileError(filename, lineCount, err)

@@ -143,15 +143,23 @@ func TestFailedTurnCancelsOutstandingCalls(t *testing.T) {
 	defer s.Close()
 	for _, fail := range []string{"throw Error('failed')", "return Promise.reject('failed')"} {
 		wait, started := pendingHostCall()
+		var call context.Context
 		_, err := s.Submit(t.Context(), mode.Request{
-			Code:   "const saved = inputs.wait().catch(() => 'canceled'); " + fail,
-			Inputs: map[string]any{"wait": wait},
+			Code: "const saved = inputs.wait().catch(() => 'canceled'); inputs.started(); " + fail,
+			Inputs: map[string]any{"wait": wait, "started": mode.NewSyncFunc("started", func(ctx context.Context, _ []any) (any, error) {
+				select {
+				case call = <-started:
+					return nil, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			})}, Timeout: time.Second,
 		})
 		if !errors.Is(err, mode.ErrRuntime) {
 			t.Fatalf("%s: %v", fail, err)
 		}
-		if call := <-started; call.Err() != context.Canceled {
-			t.Fatalf("%s left host call running: %v", fail, call.Err())
+		if call == nil || call.Err() != context.Canceled {
+			t.Fatalf("%s did not cancel the running host call: %v", fail, call)
 		}
 		got, err := s.Submit(t.Context(), mode.Request{Code: "await saved", Timeout: time.Second})
 		if err != nil || got.Value != "canceled" {
@@ -238,6 +246,7 @@ func TestInterruptedSubscriberLeavesSharedHostPromiseIntact(t *testing.T) {
 		_, err = s.Submit(t.Context(), mode.Request{
 			Code: `late.catch(() => touched++);
 				p.finally(() => touched++);
+				eval("p.then(() => touched++)");
 				await p.then(() => { touched++; inputs.mark() });`,
 			Inputs: map[string]any{"mark": mark}, Timeout: time.Second,
 		})
@@ -254,4 +263,27 @@ func TestInterruptedSubscriberLeavesSharedHostPromiseIntact(t *testing.T) {
 			t.Fatalf("remaining subscribers: %+v, err=%v", got, err)
 		}
 	})
+}
+
+func TestCapturedHostDeadlineBeforeCancellation(t *testing.T) {
+	s, err := mode.New(mode.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	work := mode.NewHostFunc(mode.HostFuncOptions{
+		Name: "work", CaptureContext: func(ctx context.Context) context.Context {
+			return delayedDeadline{ctx, time.Now().Add(-time.Second)}
+		},
+	}, func(context.Context, []any) (any, error) {
+		t.Error("entered handler past the captured deadline")
+		return nil, nil
+	})
+	got, err := s.Submit(t.Context(), mode.Request{
+		Code:   `try { await inputs.work() } catch (e) { return String(e).includes("deadline exceeded") }`,
+		Inputs: map[string]any{"work": work}, Timeout: time.Second,
+	})
+	if err != nil || got.Value != true || got.SessionClosed {
+		t.Fatalf("expected a local rejection, got %+v, err=%v", got, err)
+	}
 }

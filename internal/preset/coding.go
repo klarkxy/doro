@@ -2,6 +2,7 @@ package preset
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -578,12 +579,15 @@ func (w *workspace) fsStat(ctx context.Context, args []any) (any, error) {
 	}
 
 	absPath, _, _, err := w.guard.resolvePathFrom(w.readCWD(ctx), rawPath, true)
-	if err != nil {
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
-	info, err := os.Stat(absPath)
+	var info fs.FileInfo
+	if err == nil {
+		info, err = os.Stat(absPath)
+	}
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return map[string]any{
 				"exists": false,
 				"isDir":  false,
@@ -613,16 +617,19 @@ func (w *workspace) fsRemove(ctx context.Context, args []any) (any, error) {
 	}
 
 	targetPath, displayPath, hops, err := w.guard.ResolveLeafPathWithHopsCtx(ctx, rawPath)
-	if err != nil {
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
 	if err := w.guard.CheckOperationWithHops(PathOpRemove, rawPath, targetPath, displayPath, hops); err != nil {
 		return nil, err
 	}
 
-	linfo, err := os.Lstat(targetPath)
+	var linfo fs.FileInfo
+	if err == nil {
+		linfo, err = os.Lstat(targetPath)
+	}
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return map[string]any{
 				"path":    displayPath,
 				"removed": false,
@@ -634,7 +641,7 @@ func (w *workspace) fsRemove(ctx context.Context, args []any) (any, error) {
 	// For symlinks and irregular reparse points (such as Windows junctions),
 	// verify confinement and unlink only the link itself rather than deleting its target.
 	if linfo.Mode()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
-		if err := w.guard.CheckLinkTargetConfined(targetPath, rawPath); err != nil {
+		if err := w.guard.checkUnlinkTarget(targetPath, rawPath); err != nil {
 			return nil, err
 		}
 		if err := os.Remove(targetPath); err != nil {
@@ -674,17 +681,30 @@ func shouldSkipDefaultDir(name string, isDir, includeHidden bool) bool {
 }
 
 func toPositiveInt(v any, field string) (int, error) {
+	n, err := toPositiveInt64(v, field)
+	if err != nil {
+		return 0, err
+	}
+	if int64(int(n)) != n {
+		return 0, fmt.Errorf("%w: %s exceeds the platform integer range", mode.ErrInvalidArgument, field)
+	}
+	return int(n), nil
+}
+
+// Keep capped options wide until their hard limits have been applied,
+// including when the host's int is only 32 bits.
+func toPositiveInt64(v any, field string) (int64, error) {
 	switch n := v.(type) {
 	case int64:
 		if n <= 0 {
 			return 0, fmt.Errorf("%w: %s must be > 0 (got %d)", mode.ErrInvalidArgument, field, n)
 		}
-		return int(n), nil
+		return n, nil
 	case float64:
 		if n <= 0 || n != float64(int64(n)) {
 			return 0, fmt.Errorf("%w: %s must be a positive integer", mode.ErrInvalidArgument, field)
 		}
-		return int(n), nil
+		return int64(n), nil
 	default:
 		return 0, fmt.Errorf("%w: %s must be a positive integer", mode.ErrInvalidArgument, field)
 	}
@@ -696,10 +716,16 @@ func toNonNegativeInt(v any, field string) (int, error) {
 		if n < 0 {
 			return 0, fmt.Errorf("%w: %s must be >= 0 (got %d)", mode.ErrInvalidArgument, field, n)
 		}
+		if int64(int(n)) != int64(n) {
+			return 0, fmt.Errorf("%w: %s exceeds the platform integer range", mode.ErrInvalidArgument, field)
+		}
 		return int(n), nil
 	case float64:
 		if n < 0 || n != float64(int64(n)) {
 			return 0, fmt.Errorf("%w: %s must be a non-negative integer", mode.ErrInvalidArgument, field)
+		}
+		if int64(int(n)) != int64(n) {
+			return 0, fmt.Errorf("%w: %s exceeds the platform integer range", mode.ErrInvalidArgument, field)
 		}
 		return int(n), nil
 	default:

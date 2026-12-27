@@ -101,11 +101,11 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 			}
 		}
 		if v, exists := opts["maxOutputBytes"]; exists && v != nil {
-			n, err := toPositiveInt(v, "maxOutputBytes")
+			n, err := toPositiveInt64(v, "maxOutputBytes")
 			if err != nil {
 				return nil, err
 			}
-			maxOutput = min(n, hardExecMaxOutput)
+			maxOutput = int(min(n, hardExecMaxOutput))
 		}
 		if v, exists := opts["stdin"]; exists && v != nil {
 			s, ok := v.(string)

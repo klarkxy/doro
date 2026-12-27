@@ -1,6 +1,8 @@
 package llm
 
 import (
+	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"sort"
@@ -155,6 +157,83 @@ func TestEmbeddedModelCatalogRealModelLookupsAndCollisionSafety(t *testing.T) {
 	if anthOAI.ContextWindow != 0 || anthOAI.MaxOutputTokens != 0 || anthOAI.Reasoning.IsKnown() || anthOAI.ToolCall.IsKnown() || anthOAI.StructuredOutput.IsKnown() {
 		t.Fatalf("Anthropic lookup leaked OpenAI gpt-4o metadata: %+v", anthOAI)
 	}
+
+	// 8. Unscoped Alibaba full model IDs "ZHIPU/GLM-5.2" / "ZHIPU/GLM-5.3" must not
+	//    be misattributed to zhipuai; explicit provider/BaseURL or canonical prefix resolves cleanly.
+	if e, p, ok := DefaultModelCatalog().Lookup(ModelLookup{Protocol: ProtocolOpenAI, Model: "ZHIPU/GLM-5.2"}); ok {
+		t.Fatalf("unscoped ZHIPU/GLM-5.2 should be ambiguous/unknown, got provider=%q entry=%+v", p, e)
+	}
+	if e, p, ok := DefaultModelCatalog().Lookup(ModelLookup{Protocol: ProtocolOpenAI, Provider: "alibaba", Model: "ZHIPU/GLM-5.2"}); !ok || p != "alibaba" || e.ID != "ZHIPU/GLM-5.2" {
+		t.Fatalf("alibaba ZHIPU/GLM-5.2 lookup failed: ok=%v prov=%q entry=%+v", ok, p, e)
+	}
+	if e, p, ok := DefaultModelCatalog().Lookup(ModelLookup{Protocol: ProtocolOpenAI, Model: "zhipuai/glm-5.2"}); !ok || p != "zhipuai" || e.ID != "glm-5.2" {
+		t.Fatalf("canonical zhipuai/glm-5.2 lookup failed: ok=%v prov=%q entry=%+v", ok, p, e)
+	}
+
+	// 9. Bedrock Claude 4.x preserves conservative 200k fallback while official claude-opus-4-6 gets 1M.
+	bedrock46 := DefaultCapabilities(ProtocolAnthropic, "us.anthropic.claude-opus-4-6-v1:0")
+	if bedrock46.ContextWindow != 200000 || !bedrock46.Reasoning.IsSupported() || !bedrock46.StructuredOutput.IsSupported() || !bedrock46.PromptCaching.IsSupported() {
+		t.Fatalf("Bedrock claude-opus-4-6 fallback mismatch: %+v", bedrock46)
+	}
+
+	// 10. Uncataloged dated OpenAI GPT-4.1 / GPT-4o variants reuse official base snapshot,
+	//     while arbitrary non-dated custom names stay unknown.
+	gpt41Dated := DefaultCapabilities(ProtocolOpenAI, "gpt-4.1-2025-04-14")
+	if gpt41Dated.ContextWindow != 1047576 || gpt41Dated.MaxOutputTokens != 32768 || !gpt41Dated.Reasoning.IsUnsupported() || !gpt41Dated.StructuredOutput.IsSupported() {
+		t.Fatalf("gpt-4.1-2025-04-14 fallback mismatch: %+v", gpt41Dated)
+	}
+	gpt4oMiniDated := DefaultCapabilities(ProtocolOpenAIResponses, "gpt-4o-mini-2024-07-18")
+	if gpt4oMiniDated.ContextWindow != 128000 || gpt4oMiniDated.MaxOutputTokens != 16384 || !gpt4oMiniDated.Reasoning.IsUnsupported() || !gpt4oMiniDated.StructuredOutput.IsSupported() {
+		t.Fatalf("gpt-4o-mini-2024-07-18 fallback mismatch: %+v", gpt4oMiniDated)
+	}
+	if custom4o := DefaultCapabilities(ProtocolOpenAI, "gpt-4o-custom"); !custom4o.IsEmpty() {
+		t.Fatalf("gpt-4o-custom should stay unknown, got %+v", custom4o)
+	}
+
+	// 11. Custom provider with same-named non-OpenAI model (qwen-max) does not inherit
+	//     alibaba's reasoning=false during Config.Validate / NewClient / Stream.
+	customCfg := Config{
+		Protocol:        ProtocolOpenAI,
+		CatalogProvider: "custom-vendor",
+		BaseURL:         "https://custom-gateway.example/v1",
+		Model:           "qwen-max",
+		APIKey:          NewSecret("sk-custom"),
+		Effort:          EffortHigh,
+	}
+	if err := customCfg.Validate(); err != nil {
+		t.Fatalf("custom-vendor qwen-max Config.Validate failed: %v", err)
+	}
+	if _, err := NewClient(customCfg); err != nil {
+		t.Fatalf("custom-vendor qwen-max NewClient failed: %v", err)
+	}
+
+	// 12. Relay-prefixed non-OpenAI model (my-relay/gemini-2.5-flash) must NOT enable
+	//     native response_format structured output on real openAIClient.Stream.
+	schema, err := CompileOutputSchema("out", []byte(`{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	relayHandler := NewMockHandler(MockStep{
+		Chunks: []MockChunk{
+			{Data: `{"model":"my-relay/gemini-2.5-flash","choices":[{"index":0,"delta":{"content":"{\"ok\":true}"},"finish_reason":"stop"}]}`},
+			{Data: `[DONE]`},
+		},
+	})
+	relayClient, _ := newOpenAITestClient(t, relayHandler, "sk-relay")
+	if _, err := relayClient.Stream(context.Background(), Request{
+		Model:        "my-relay/gemini-2.5-flash",
+		Messages:     []Message{TextMessage(RoleUser, "hi")},
+		OutputSchema: schema,
+	}, nil); err != nil {
+		t.Fatalf("relay Stream failed: %v", err)
+	}
+	var sent map[string]any
+	if err := json.Unmarshal(relayHandler.Recorded()[0].Body, &sent); err != nil {
+		t.Fatalf("unmarshal relay request: %v", err)
+	}
+	if _, hasRF := sent["response_format"]; hasRF {
+		t.Fatalf("my-relay/gemini-2.5-flash unexpectedly enabled native response_format: %s", relayHandler.Recorded()[0].Body)
+	}
 }
 
 func TestParseModelCatalogRejectsInvalidData(t *testing.T) {
@@ -253,7 +332,8 @@ func TestResolveCapabilitiesWithSyntheticCatalogPrecedenceAndMissingFields(t *te
 	oai := ResolveCapabilitiesWithCatalog(cat, ModelLookup{Protocol: ProtocolOpenAI, Provider: "openai", Model: "shared-x"}, Capabilities{})
 	ds := ResolveCapabilitiesWithCatalog(cat, ModelLookup{Protocol: ProtocolOpenAI, Provider: "deepseek", Model: "shared-x"}, Capabilities{})
 	anth := ResolveCapabilitiesWithCatalog(cat, ModelLookup{Protocol: ProtocolAnthropic, Model: "shared-x"}, Capabilities{})
-	bareColliding := ResolveCapabilitiesWithCatalog(cat, ModelLookup{Protocol: ProtocolOpenAI, BaseURL: "https://proxy.example/v1", Model: "shared-x"}, Capabilities{})
+	bareOAI := ResolveCapabilitiesWithCatalog(cat, ModelLookup{Protocol: ProtocolOpenAI, BaseURL: "https://proxy.example/v1", Model: "shared-x"}, Capabilities{})
+	bareNoProto := ResolveCapabilitiesWithCatalog(cat, ModelLookup{BaseURL: "https://proxy.example/v1", Model: "shared-x"}, Capabilities{})
 
 	if oai.ContextWindow != 128000 || oai.MaxOutputTokens != 16384 || !oai.Reasoning.IsUnsupported() || !oai.StructuredOutput.IsSupported() {
 		t.Fatalf("openai/shared-x mismatch: %+v", oai)
@@ -264,8 +344,11 @@ func TestResolveCapabilitiesWithSyntheticCatalogPrecedenceAndMissingFields(t *te
 	if anth.ContextWindow != 200000 || anth.MaxOutputTokens != 32000 || !anth.PromptCaching.IsSupported() || anth.StructuredOutput.IsKnown() {
 		t.Fatalf("anthropic/shared-x mismatch: %+v", anth)
 	}
-	if !bareColliding.IsEmpty() {
-		t.Fatalf("bare colliding lookup under custom proxy must stay unknown, got %+v", bareColliding)
+	if bareOAI.ContextWindow != 128000 || !bareOAI.Reasoning.IsUnsupported() {
+		t.Fatalf("ProtocolOpenAI bare lookup should lock to openai, got %+v", bareOAI)
+	}
+	if !bareNoProto.IsEmpty() {
+		t.Fatalf("unscoped bare lookup without protocol must stay unknown, got %+v", bareNoProto)
 	}
 
 	// 3. Explicit unknown vendor must not fall back to openai.

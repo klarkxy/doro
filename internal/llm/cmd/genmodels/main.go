@@ -51,8 +51,8 @@ var defaultOfficialProviders = []string{
 }
 
 type rawProvider struct {
-	ID     string                     `json:"id"`
-	Models map[string]json.RawMessage `json:"models"`
+	ID        string          `json:"id"`
+	ModelsRaw json.RawMessage `json:"models"`
 }
 
 type rawModel struct {
@@ -180,6 +180,10 @@ func run(opts generateOptions) (generateStats, error) {
 }
 
 func parseProviderAllowlist(csv string) ([]string, error) {
+	officialSet := make(map[string]bool, len(defaultOfficialProviders))
+	for _, p := range defaultOfficialProviders {
+		officialSet[p] = true
+	}
 	trimmed := strings.TrimSpace(csv)
 	if trimmed == "" {
 		out := slices.Clone(defaultOfficialProviders)
@@ -192,6 +196,9 @@ func parseProviderAllowlist(csv string) ([]string, error) {
 		p := strings.ToLower(strings.TrimSpace(part))
 		if p == "" {
 			continue
+		}
+		if !officialSet[p] {
+			return nil, fmt.Errorf("provider %q is not in the curated official provider allowlist", p)
 		}
 		if !seen[p] {
 			seen[p] = true
@@ -266,31 +273,12 @@ func buildSnapshot(raw []byte, source string, allowProviders []string) (snapshot
 		return snapshotFile{}, errors.New("input JSON root must be an object keyed by provider ID")
 	}
 
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	var root map[string]json.RawMessage
-	if err := dec.Decode(&root); err != nil {
+	root, err := decodeUniqueObjectMembers(trimmed, true)
+	if err != nil {
 		return snapshotFile{}, fmt.Errorf("decode input JSON: %w", err)
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		return snapshotFile{}, errors.New("input JSON contains trailing data after root object")
 	}
 	if len(root) == 0 {
 		return snapshotFile{}, errors.New("input JSON contains no providers")
-	}
-
-	// Build a normalized lookup from lowercase provider key to raw JSON object
-	// while rejecting ambiguous duplicate keys differing only by case.
-	normalizedRoot := make(map[string]json.RawMessage, len(root))
-	for k, v := range root {
-		nk := strings.ToLower(strings.TrimSpace(k))
-		if nk == "" {
-			continue
-		}
-		if _, dup := normalizedRoot[nk]; dup {
-			return snapshotFile{}, fmt.Errorf("duplicate provider key %q in input JSON", nk)
-		}
-		normalizedRoot[nk] = v
 	}
 
 	sortedAllow := slices.Clone(allowProviders)
@@ -300,21 +288,39 @@ func buildSnapshot(raw []byte, source string, allowProviders []string) (snapshot
 	totalModels := 0
 
 	for _, provID := range sortedAllow {
-		rawProvBytes, ok := normalizedRoot[provID]
+		rawProvBytes, ok := root[provID]
 		if !ok {
 			continue
 		}
+		trimmedProv := bytes.TrimSpace(rawProvBytes)
+		if len(trimmedProv) == 0 || bytes.Equal(trimmedProv, []byte("null")) || trimmedProv[0] != '{' {
+			return snapshotFile{}, fmt.Errorf("provider %q: record must be a non-null JSON object", provID)
+		}
+		if err := validateNoDuplicateJSONKeys(trimmedProv); err != nil {
+			return snapshotFile{}, fmt.Errorf("provider %q: %w", provID, err)
+		}
 		var rp rawProvider
-		if err := json.Unmarshal(rawProvBytes, &rp); err != nil {
+		if err := json.Unmarshal(trimmedProv, &rp); err != nil {
 			return snapshotFile{}, fmt.Errorf("decode provider %q: %w", provID, err)
 		}
-		if rp.Models == nil {
-			continue
+		if id := strings.ToLower(strings.TrimSpace(rp.ID)); id != "" && id != provID {
+			return snapshotFile{}, fmt.Errorf("provider %q: mismatched id field %q", provID, rp.ID)
+		}
+		trimmedModels := bytes.TrimSpace(rp.ModelsRaw)
+		if len(trimmedModels) == 0 || bytes.Equal(trimmedModels, []byte("null")) || trimmedModels[0] != '{' {
+			return snapshotFile{}, fmt.Errorf("provider %q: missing or invalid models object", provID)
+		}
+		rawModelsMap, err := decodeUniqueObjectMembers(trimmedModels, false)
+		if err != nil {
+			return snapshotFile{}, fmt.Errorf("provider %q models: %w", provID, err)
+		}
+		if len(rawModelsMap) == 0 {
+			return snapshotFile{}, fmt.Errorf("provider %q: models object is empty", provID)
 		}
 
 		// Sort raw map keys first for deterministic duplicate detection and error reporting.
-		rawModelKeys := make([]string, 0, len(rp.Models))
-		for mk := range rp.Models {
+		rawModelKeys := make([]string, 0, len(rawModelsMap))
+		for mk := range rawModelsMap {
 			rawModelKeys = append(rawModelKeys, mk)
 		}
 		sort.Strings(rawModelKeys)
@@ -323,21 +329,26 @@ func buildSnapshot(raw []byte, source string, allowProviders []string) (snapshot
 		seenModels := make(map[string]bool, len(rawModelKeys))
 
 		for _, mk := range rawModelKeys {
-			rawModelBytes := bytes.TrimSpace(rp.Models[mk])
-			if len(rawModelBytes) == 0 || bytes.Equal(rawModelBytes, []byte("null")) {
-				return snapshotFile{}, fmt.Errorf("provider %q model %q: null or empty model record", provID, mk)
+			rawModelBytes := bytes.TrimSpace(rawModelsMap[mk])
+			if len(rawModelBytes) == 0 || bytes.Equal(rawModelBytes, []byte("null")) || rawModelBytes[0] != '{' {
+				return snapshotFile{}, fmt.Errorf("provider %q model %q: null or non-object model record", provID, mk)
 			}
 			var rm rawModel
 			if err := json.Unmarshal(rawModelBytes, &rm); err != nil {
 				return snapshotFile{}, fmt.Errorf("provider %q model %q: %w", provID, mk, err)
 			}
+			trimmedKey := strings.TrimSpace(mk)
+			trimmedID := strings.TrimSpace(rm.ID)
+			if trimmedID != "" && trimmedKey != "" && trimmedID != trimmedKey {
+				return snapshotFile{}, fmt.Errorf("provider %q model %q: mismatched id field %q", provID, mk, rm.ID)
+			}
 			if !isLanguageModel(rm) {
 				continue
 			}
 
-			modelID := strings.TrimSpace(rm.ID)
+			modelID := trimmedID
 			if modelID == "" {
-				modelID = strings.TrimSpace(mk)
+				modelID = trimmedKey
 			}
 			if modelID == "" {
 				return snapshotFile{}, fmt.Errorf("provider %q contains model with empty ID", provID)
@@ -409,6 +420,130 @@ func buildSnapshot(raw []byte, source string, allowProviders []string) (snapshot
 		InputSHA256:   hex.EncodeToString(sum[:]),
 		Providers:     outProviders,
 	}, nil
+}
+
+// decodeUniqueObjectMembers streams a JSON object and rejects duplicate member
+// keys (exact, or case-folded when normalizeLower is true) plus any trailing data.
+func decodeUniqueObjectMembers(data []byte, normalizeLower bool) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil, errors.New("expected JSON object")
+	}
+
+	out := make(map[string]json.RawMessage)
+	seenExact := make(map[string]bool)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		rawKey, ok := keyTok.(string)
+		if !ok {
+			return nil, errors.New("expected JSON object key string")
+		}
+		if seenExact[rawKey] {
+			return nil, fmt.Errorf("duplicate JSON key %q", rawKey)
+		}
+		seenExact[rawKey] = true
+
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return nil, fmt.Errorf("decode value for key %q: %w", rawKey, err)
+		}
+
+		mapKey := rawKey
+		if normalizeLower {
+			mapKey = strings.ToLower(strings.TrimSpace(rawKey))
+			if mapKey == "" {
+				continue
+			}
+		}
+		if _, dup := out[mapKey]; dup {
+			return nil, fmt.Errorf("duplicate JSON key %q", mapKey)
+		}
+		out[mapKey] = val
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		return nil, errors.New("expected closing '}'")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("trailing data after JSON object")
+	}
+	return out, nil
+}
+
+// validateNoDuplicateJSONKeys recursively checks every JSON object in data for
+// duplicate member keys before structured unmarshaling can silently overwrite them.
+func validateNoDuplicateJSONKeys(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if err := checkDuplicateKeysValue(dec); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("trailing data after JSON value")
+	}
+	return nil
+}
+
+func checkDuplicateKeysValue(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := make(map[string]bool)
+		for dec.More() {
+			kTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			k, ok := kTok.(string)
+			if !ok {
+				return errors.New("expected object key string")
+			}
+			if seen[k] {
+				return fmt.Errorf("duplicate JSON key %q", k)
+			}
+			seen[k] = true
+			if err := checkDuplicateKeysValue(dec); err != nil {
+				return err
+			}
+		}
+		endTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if d, ok := endTok.(json.Delim); !ok || d != '}' {
+			return errors.New("expected closing '}'")
+		}
+	case '[':
+		for dec.More() {
+			if err := checkDuplicateKeysValue(dec); err != nil {
+				return err
+			}
+		}
+		endTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if d, ok := endTok.(json.Delim); !ok || d != ']' {
+			return errors.New("expected closing ']'")
+		}
+	}
+	return nil
 }
 
 func isLanguageModel(m rawModel) bool {

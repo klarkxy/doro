@@ -62,7 +62,7 @@ func NewClient(cfg Config, opts ...ClientOption) (Client, error) {
 	}
 
 	proto := cfg.ResolvedProtocol()
-	effectiveCaps := MergeCapabilities(DefaultCapabilities(proto, cfg.Model), cfg.Capabilities)
+	effectiveCaps := MergeCapabilities(cfg.defaultCapabilities(cfg.Model), cfg.Capabilities)
 	if co.capsResolver != nil {
 		resCaps := co.capsResolver(strings.TrimSpace(cfg.Model))
 		if err := resCaps.Validate(); err != nil {

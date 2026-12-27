@@ -326,11 +326,22 @@ func foldContextWindow(caps llm.Capabilities, topLevelWindow int) llm.Capabiliti
 }
 
 // perModelOverlayCapabilities returns the capability override layer for model
+// using model's inferred wire protocol.
+func (c ModelConfig) perModelOverlayCapabilities(model string) llm.Capabilities {
+	return c.perModelOverlayCapabilitiesForProtocol(c.resolvedWireProtocol(strings.TrimSpace(model)), model)
+}
+
+// perModelOverlayCapabilitiesForProtocol returns the capability override layer
+// for model aligned with the active client's fixed wire protocol
 // (provider-scoped snapshot fallback -> global -> model_options[model] -> env -> CLI)
 // suitable for llm.WithCapabilitiesResolver on top of a client constructed with
 // ToBaseLLMConfig.
-func (c ModelConfig) perModelOverlayCapabilities(model string) llm.Capabilities {
+func (c ModelConfig) perModelOverlayCapabilitiesForProtocol(fixedProto llm.Protocol, model string) llm.Capabilities {
 	target := strings.TrimSpace(model)
+	proto := llm.NormalizeProtocol(fixedProto)
+	if !llm.IsConcreteProtocol(proto) {
+		proto = c.resolvedWireProtocol(target)
+	}
 	var perModelCaps llm.Capabilities
 	if opt, ok := c.lookupModelOption(target); ok {
 		if opt.Capabilities != nil {
@@ -350,7 +361,7 @@ func (c ModelConfig) perModelOverlayCapabilities(model string) llm.Capabilities 
 	// DefaultCapabilities(proto, model) cannot see, place it strictly below all
 	// user layers so explicit user config always wins.
 	if c.catalogProviderHint() != "" || strings.TrimSpace(c.BaseURL) != "" {
-		if entry, _, ok := llm.DefaultModelCatalog().Lookup(c.modelLookup(c.resolvedWireProtocol(target), target)); ok {
+		if entry, _, ok := llm.DefaultModelCatalog().Lookup(c.modelLookup(proto, target)); ok {
 			out := llm.MergeCapabilities(entry.Capabilities(), foldContextWindow(c.Capabilities, c.ContextWindow), perModelCaps, envCaps, cliCaps)
 			if c.EnvContextWindowSet && c.EnvContextWindow == 0 && c.CLIContextWindow == 0 {
 				out.ContextWindow = 0
@@ -388,6 +399,26 @@ func isWireProtocolLabel(raw string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+// clearStaleExplicitProviderOnBaseURLChange clears a lower layer's
+// ExplicitProvider (and non-protocol Provider copy) when a higher layer
+// overrides BaseURL to a different official provider host.
+func clearStaleExplicitProviderOnBaseURLChange(cfg *ModelConfig, nextBaseURL string) {
+	urlProv := llm.CatalogProviderFromBaseURL(nextBaseURL)
+	if urlProv == "" {
+		return
+	}
+	cur := cfg.catalogProviderHint()
+	if cur == "" {
+		return
+	}
+	if llm.CanonicalCatalogProvider(cur) != urlProv {
+		cfg.ExplicitProvider = ""
+		if cfg.Provider != "" && !isWireProtocolLabel(cfg.Provider) {
+			cfg.Provider = cfg.Protocol
+		}
 	}
 }
 
@@ -472,15 +503,16 @@ func (c ModelConfig) ToBaseLLMConfig() llm.Config {
 		caps.ContextWindow = 0
 	}
 	return llm.Config{
-		Protocol:     proto,
-		BaseURL:      baseURL,
-		Model:        model,
-		APIKey:       llm.NewSecret(c.APIKey),
-		Timeout:      c.Timeout,
-		MaxTokens:    maxTokens,
-		Effort:       effort,
-		Capabilities: caps,
-		Compat:       (llm.CompatConfig{}).Merge(c.Compat),
+		Protocol:        proto,
+		BaseURL:         baseURL,
+		Model:           model,
+		APIKey:          llm.NewSecret(c.APIKey),
+		Timeout:         c.Timeout,
+		MaxTokens:       maxTokens,
+		Effort:          effort,
+		Capabilities:    caps,
+		Compat:          (llm.CompatConfig{}).Merge(c.Compat),
+		CatalogProvider: c.catalogProviderHint(),
 	}
 }
 
@@ -874,14 +906,20 @@ func ResolveModelConfigWithOptions(opts ModelConfigOptions) (ModelConfig, error)
 
 	// Apply explicit CLI flag overrides (highest precedence).
 	if v := strings.TrimSpace(opts.Protocol); v != "" {
-		cfg.Protocol = strings.ToLower(v)
-		if cfg.Provider == "" || isWireProtocolLabel(cfg.Provider) {
-			cfg.Provider = cfg.Protocol
+		prevProto := strings.ToLower(strings.TrimSpace(cfg.Protocol))
+		nextProto := strings.ToLower(v)
+		cfg.Protocol = nextProto
+		if prevProto != "" && nextProto != prevProto {
+			// Higher layer switched to a different wire protocol: drop stale provider hint.
+			cfg.Provider = nextProto
 			cfg.ExplicitProvider = ""
+		} else if cfg.Provider == "" || isWireProtocolLabel(cfg.Provider) {
+			cfg.Provider = nextProto
 		}
 	}
 	if v := strings.TrimSpace(opts.BaseURL); v != "" {
 		cfg.BaseURL = v
+		clearStaleExplicitProviderOnBaseURLChange(&cfg, v)
 	}
 	if v := strings.TrimSpace(opts.Model); v != "" {
 		cfg.Model = v
@@ -1033,20 +1071,30 @@ func canonicalizePathForCompare(p string) string {
 }
 
 func mergeModelConfig(dst *ModelConfig, src ModelConfig) {
+	prevProto := strings.ToLower(strings.TrimSpace(dst.Protocol))
+	if src.Protocol != "" {
+		dst.Protocol = src.Protocol
+		if src.ExplicitProvider == "" && prevProto != "" && strings.ToLower(strings.TrimSpace(src.Protocol)) != prevProto {
+			dst.ExplicitProvider = ""
+			dst.Provider = src.Protocol
+		}
+	}
 	if src.Provider != "" {
-		dst.Provider = src.Provider
+		if src.ExplicitProvider != "" || dst.ExplicitProvider == "" {
+			dst.Provider = src.Provider
+		}
 	}
 	if src.ExplicitProvider != "" {
 		dst.ExplicitProvider = src.ExplicitProvider
-	}
-	if src.Protocol != "" {
-		dst.Protocol = src.Protocol
 	}
 	if src.Model != "" {
 		dst.Model = src.Model
 	}
 	if src.BaseURL != "" {
 		dst.BaseURL = src.BaseURL
+		if src.ExplicitProvider == "" {
+			clearStaleExplicitProviderOnBaseURLChange(dst, src.BaseURL)
+		}
 	}
 	if src.APIKey != "" {
 		dst.APIKey = src.APIKey
@@ -1332,17 +1380,25 @@ func applyEnvModelConfig(cfg *ModelConfig, getenv func(string) string, cliProtoH
 	envProto := strings.ToLower(strings.TrimSpace(getenv("DORO_PROTOCOL")))
 	envProv := strings.ToLower(strings.TrimSpace(getenv("DORO_PROVIDER")))
 	if envProto != "" {
+		prevProto := strings.ToLower(strings.TrimSpace(cfg.Protocol))
 		cfg.Protocol = envProto
-		if cfg.Provider == "" || isWireProtocolLabel(cfg.Provider) {
-			cfg.Provider = cfg.Protocol
+		if prevProto != "" && envProto != prevProto {
+			cfg.Provider = envProto
 			cfg.ExplicitProvider = ""
+		} else if cfg.Provider == "" || isWireProtocolLabel(cfg.Provider) {
+			cfg.Provider = envProto
 		}
-	}
-	if envProv != "" {
-		cfg.Provider = envProv
+		// Explicit DORO_PROTOCOL always owns credential/model/base_url discovery.
+		// Any concurrent DORO_PROVIDER is recorded solely as a catalog lookup hint
+		// so mismatched provider env vars can never hijack endpoint/credential pairing.
+		if envProv != "" {
+			cfg.ExplicitProvider = envProv
+		}
+	} else if envProv != "" {
 		cfg.ExplicitProvider = envProv
-		if envProto == "" && (cfg.Protocol == "" || isWireProtocolLabel(envProv)) {
+		if isWireProtocolLabel(envProv) || cfg.Protocol == "" {
 			cfg.Protocol = envProv
+			cfg.Provider = envProv
 		}
 	}
 	if v := strings.TrimSpace(getenv("DORO_MODEL")); v != "" {
@@ -1350,6 +1406,9 @@ func applyEnvModelConfig(cfg *ModelConfig, getenv func(string) string, cliProtoH
 	}
 	if v := strings.TrimSpace(getenv("DORO_BASE_URL")); v != "" {
 		cfg.BaseURL = v
+		if envProv == "" {
+			clearStaleExplicitProviderOnBaseURLChange(cfg, v)
+		}
 	}
 	if v := strings.TrimSpace(getenv("DORO_MAX_TOKENS")); v != "" {
 		n, err := strconv.Atoi(v)
@@ -1432,7 +1491,14 @@ func applyEnvModelConfig(cfg *ModelConfig, getenv func(string) string, cliProtoH
 		}
 	}
 
-	if cfg.Provider == "anthropic" || cfg.Protocol == "anthropic" {
+	connProto := cliProtoHint
+	if connProto == "" {
+		connProto = strings.ToLower(strings.TrimSpace(cfg.Protocol))
+	}
+	if connProto == "" {
+		connProto = strings.ToLower(strings.TrimSpace(cfg.Provider))
+	}
+	if connProto == string(llm.ProtocolAnthropic) {
 		if cfg.Model == "" {
 			if v := strings.TrimSpace(getenv("ANTHROPIC_MODEL")); v != "" {
 				cfg.Model = v
@@ -1444,8 +1510,8 @@ func applyEnvModelConfig(cfg *ModelConfig, getenv func(string) string, cliProtoH
 			}
 		}
 	}
-	if cfg.Provider == string(llm.ProtocolOpenAI) || cfg.Protocol == string(llm.ProtocolOpenAI) ||
-		cfg.Provider == string(llm.ProtocolOpenAIResponses) || cfg.Protocol == string(llm.ProtocolOpenAIResponses) ||
+	if connProto == string(llm.ProtocolOpenAI) ||
+		connProto == string(llm.ProtocolOpenAIResponses) ||
 		hint == string(llm.ProtocolOpenAIResponses) {
 		if cfg.Model == "" {
 			if v := strings.TrimSpace(getenv("OPENAI_MODEL")); v != "" {

@@ -914,3 +914,232 @@ func TestModelConfig_ModelsDevSnapshotFallbackPrecedenceAndBoundaries(t *testing
 		t.Fatalf("perModelOverlayCapabilities failed user-over-snapshot precedence: %+v", ov)
 	}
 }
+
+func TestModelConfig_ReviewFixesIsolationAndDynamicProtocol(t *testing.T) {
+	// 1. [P0] DORO_PROTOCOL=openai + DORO_PROVIDER=anthropic must NEVER route
+	//    OPENAI_API_KEY to ANTHROPIC_BASE_URL or pull ANTHROPIC_MODEL.
+	cfgMixedEnv, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		Getenv: mapEnv(map[string]string{
+			"DORO_PROTOCOL":      "openai",
+			"DORO_PROVIDER":      "anthropic",
+			"OPENAI_API_KEY":     "sk-openai-secret-only",
+			"OPENAI_MODEL":       "gpt-4o",
+			"OPENAI_BASE_URL":    "https://openai-expected.example/v1",
+			"ANTHROPIC_BASE_URL": "https://anthropic-must-not-receive-openai-key.example",
+			"ANTHROPIC_MODEL":    "claude-3-5-haiku",
+		}),
+	})
+	if err != nil {
+		t.Fatalf("ResolveModelConfigWithOptions(mixed env): %v", err)
+	}
+	if cfgMixedEnv.Protocol != "openai" || cfgMixedEnv.APIKey != "sk-openai-secret-only" ||
+		cfgMixedEnv.Model != "gpt-4o" || cfgMixedEnv.BaseURL != "https://openai-expected.example/v1" {
+		t.Fatalf("DORO_PROTOCOL=openai + DORO_PROVIDER=anthropic leaked Anthropic endpoint/model: %+v", cfgMixedEnv)
+	}
+	// Even when OPENAI_BASE_URL is omitted, BaseURL must default to OpenAI, never ANTHROPIC_BASE_URL.
+	cfgNoOAIURL, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		Getenv: mapEnv(map[string]string{
+			"DORO_PROTOCOL":      "openai",
+			"DORO_PROVIDER":      "anthropic",
+			"OPENAI_API_KEY":     "sk-openai-secret-only",
+			"OPENAI_MODEL":       "gpt-4o",
+			"ANTHROPIC_BASE_URL": "https://anthropic-must-not-receive-openai-key.example",
+		}),
+	})
+	if err != nil {
+		t.Fatalf("ResolveModelConfigWithOptions(mixed env no OPENAI_BASE_URL): %v", err)
+	}
+	if cfgNoOAIURL.BaseURL != "" {
+		t.Fatalf("expected empty BaseURL (not ANTHROPIC_BASE_URL), got %q", cfgNoOAIURL.BaseURL)
+	}
+	if gotURL := cfgNoOAIURL.ToLLMConfig().BaseURL; gotURL != "https://api.openai.com/v1" {
+		t.Fatalf("ToLLMConfig().BaseURL = %q, want https://api.openai.com/v1", gotURL)
+	}
+
+	// 2. Repeating same protocol (--protocol openai or DORO_PROTOCOL=openai) preserves
+	//    explicit provider:"openai" restriction on a custom endpoint (qwen-max stays unknown).
+	oaiScopedPath := filepath.Join(t.TempDir(), "oai_scoped.json")
+	if err := os.WriteFile(oaiScopedPath, []byte(`{
+  "provider": "openai",
+  "protocol": "openai",
+  "base_url": "https://custom-gateway.example/v1",
+  "model": "qwen-max",
+  "effort": "high",
+  "api_key": "sk-oai-scoped"
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		opts ModelConfigOptions
+	}{
+		{name: "no flag", opts: ModelConfigOptions{ConfigPath: oaiScopedPath, Getenv: emptyEnv}},
+		{name: "duplicate --protocol openai", opts: ModelConfigOptions{ConfigPath: oaiScopedPath, Getenv: emptyEnv, Protocol: "openai"}},
+		{name: "duplicate DORO_PROTOCOL=openai", opts: ModelConfigOptions{ConfigPath: oaiScopedPath, Getenv: mapEnv(map[string]string{"DORO_PROTOCOL": "openai"})}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mc, err := ResolveModelConfigWithOptions(tc.opts)
+			if err != nil {
+				t.Fatalf("ResolveModelConfigWithOptions(%s): %v", tc.name, err)
+			}
+			res, err := mc.ResolveForModel("qwen-max")
+			if err != nil {
+				t.Fatalf("ResolveForModel(qwen-max): %v", err)
+			}
+			if !res.Capabilities.IsEmpty() {
+				t.Fatalf("%s leaked non-openai capabilities: %+v", tc.name, res.Capabilities)
+			}
+			if _, err := llm.NewClient(mc.ToLLMConfig()); err != nil {
+				t.Fatalf("%s llm.NewClient failed: %v", tc.name, err)
+			}
+		})
+	}
+
+	// 3. Higher layer overriding to a DIFFERENT protocol or DIFFERENT official host clears
+	//    stale ExplicitProvider from config.json.
+	dsFilePath := filepath.Join(t.TempDir(), "ds_base.json")
+	if err := os.WriteFile(dsFilePath, []byte(`{
+  "provider": "deepseek",
+  "protocol": "openai",
+  "base_url": "https://api.deepseek.com",
+  "model": "deepseek-flash",
+  "api_key": "sk-ds"
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	overrideProtoCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		ConfigPath: dsFilePath,
+		Getenv:     emptyEnv,
+		Protocol:   "anthropic",
+		BaseURL:    "https://api.anthropic.com",
+		Model:      "claude-opus-4-6",
+	})
+	if err != nil {
+		t.Fatalf("override protocol to anthropic: %v", err)
+	}
+	if res, err := overrideProtoCfg.ResolveForModel("claude-opus-4-6"); err != nil || res.Capabilities.ContextWindow != 1000000 {
+		t.Fatalf("stale deepseek ExplicitProvider blocked anthropic override: res=%+v err=%v", res, err)
+	}
+	overrideHostCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		ConfigPath: dsFilePath,
+		Getenv:     emptyEnv,
+		BaseURL:    "https://api.openai.com/v1",
+		Model:      "gpt-5.4",
+	})
+	if err != nil {
+		t.Fatalf("override base_url to openai: %v", err)
+	}
+	if res, err := overrideHostCfg.ResolveForModel("gpt-5.4"); err != nil || res.Capabilities.ContextWindow != 1050000 {
+		t.Fatalf("stale deepseek ExplicitProvider blocked openai host override: res=%+v err=%v", res, err)
+	}
+
+	// 4. Custom provider with same-named model (custom-vendor + qwen-max + effort=high)
+	//    must succeed in BOTH ResolveModelConfigWithOptions AND llm.NewClient(ToLLMConfig()).
+	customVendorPath := filepath.Join(t.TempDir(), "custom_vendor.json")
+	if err := os.WriteFile(customVendorPath, []byte(`{
+  "provider": "custom-vendor",
+  "protocol": "openai",
+  "base_url": "https://custom-gateway.example/v1",
+  "model": "qwen-max",
+  "effort": "high",
+  "api_key": "sk-custom-vendor"
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cvCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{ConfigPath: customVendorPath, Getenv: emptyEnv})
+	if err != nil {
+		t.Fatalf("ResolveModelConfigWithOptions(custom-vendor): %v", err)
+	}
+	if _, err := llm.NewClient(cvCfg.ToLLMConfig()); err != nil {
+		t.Fatalf("llm.NewClient(custom-vendor qwen-max effort=high) failed: %v", err)
+	}
+
+	// 5. Auto protocol on custom gateway with shared client fixed to Anthropic:
+	//    doro.set({ model: "gpt-4o" }) with model_options effort=high must stay aligned
+	//    with the shared client's fixed protocol on the actual HTTP request too!
+	anthStep := func(model, text string) llm.MockStep {
+		return llm.MockStep{
+			Chunks: []llm.MockChunk{
+				{Event: "message_start", Data: `{"type":"message_start","message":{"id":"m1","model":"` + model + `","usage":{"input_tokens":10,"output_tokens":1}}}`},
+				{Event: "content_block_start", Data: `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`},
+				{Event: "content_block_delta", Data: `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"` + text + `"}}`},
+				{Event: "content_block_stop", Data: `{"type":"content_block_stop","index":0}`},
+				{Event: "message_delta", Data: `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}`},
+				{Event: "message_stop", Data: `{"type":"message_stop"}`},
+			},
+		}
+	}
+	autoHandler := llm.NewMockHandler(anthStep("claude-sonnet-4-6", "c-ok"), anthStep("gpt-4o", "g-ok"))
+	autoSrv := httptest.NewServer(autoHandler)
+	defer autoSrv.Close()
+
+	autoHome := t.TempDir()
+	autoWS := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(autoHome, ".doro"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	autoCfgJSON := `{
+  "protocol": "auto",
+  "base_url": "` + autoSrv.URL + `",
+  "model": "claude-sonnet-4-6",
+  "models": ["claude-sonnet-4-6", "gpt-4o"],
+  "api_key": "sk-auto-switch",
+  "model_options": {
+    "gpt-4o": { "effort": "high" }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(autoHome, ".doro", "config.json"), []byte(autoCfgJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	autoScript := strings.Join([]string{
+		`// ask claude`,
+		`doro.set({ model: "gpt-4o" })`,
+		`// ask gpt4o on fixed anthropic client`,
+		`exit(0)`,
+	}, "\n") + "\n"
+	autoApp, _, autoStderr := newTestApp(autoScript, mapEnv(map[string]string{"HOME": autoHome, "USERPROFILE": autoHome}))
+	autoApp.WorkDir = autoWS
+	if code := autoApp.Run(nil); code != ExitOK {
+		t.Fatalf("auto-protocol switch real HTTP exit = %d, stderr = %q", code, autoStderr.String())
+	}
+	if len(autoHandler.Recorded()) != 2 {
+		t.Fatalf("expected 2 real HTTP requests on shared Anthropic client, got %d", len(autoHandler.Recorded()))
+	}
+
+	// 6. doro.status() and doro.set() must expose capabilities.tool_call when known
+	//    ("supported" for alibaba/qwen-max, "unsupported" for alibaba/qwen-mt-flash).
+	tcHome := t.TempDir()
+	tcWS := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(tcHome, ".doro"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tcCfgJSON := `{
+  "provider": "alibaba",
+  "protocol": "openai",
+  "base_url": "https://custom-gateway.example/v1",
+  "model": "qwen-max",
+  "models": ["qwen-max", "qwen-mt-flash"],
+  "api_key": "sk-toolcall-status"
+}`
+	if err := os.WriteFile(filepath.Join(tcHome, ".doro", "config.json"), []byte(tcCfgJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tcScript := strings.Join([]string{
+		`const s1 = doro.status()`,
+		`const sw = doro.set({ model: "qwen-mt-flash" })`,
+		`const s2 = doro.status()`,
+		`JSON.stringify({ tc1: s1.capabilities.tool_call, tcSw: sw.capabilities.tool_call, tc2: s2.capabilities.tool_call })`,
+		`exit(0)`,
+	}, "\n") + "\n"
+	tcApp, tcOut, tcStderr := newTestApp(tcScript, mapEnv(map[string]string{"HOME": tcHome, "USERPROFILE": tcHome}))
+	tcApp.WorkDir = tcWS
+	tcApp.LLMClient = llm.NewMockClient()
+	if code := tcApp.Run(nil); code != ExitOK {
+		t.Fatalf("tool_call status window exit = %d, stderr = %q", code, tcStderr.String())
+	}
+	for _, want := range []string{`"tc1":"supported"`, `"tcSw":"unsupported"`, `"tc2":"unsupported"`} {
+		if !strings.Contains(tcOut.String(), want) {
+			t.Fatalf("doro.status()/set() output missing %s:\n%s", want, tcOut.String())
+		}
+	}
+}

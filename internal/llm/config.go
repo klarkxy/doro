@@ -99,6 +99,11 @@ type Config struct {
 	Effort       ReasoningEffort `json:"effort,omitempty"`
 	Capabilities Capabilities    `json:"capabilities,omitempty"`
 	Compat       CompatConfig    `json:"compat,omitempty"`
+
+	// CatalogProvider optionally carries an explicit provider scope hint for
+	// offline models.dev capability lookup during validation and client setup.
+	// It never alters wire protocol, routing, credentials, or JSON output.
+	CatalogProvider string `json:"-"`
 }
 
 // String returns a redacted human-readable summary of Config.
@@ -130,8 +135,21 @@ func (c Config) Validate() error {
 	if err := c.validateBase(); err != nil {
 		return err
 	}
-	effectiveCaps := MergeCapabilities(DefaultCapabilities(c.ResolvedProtocol(), c.Model), c.Capabilities)
+	effectiveCaps := MergeCapabilities(c.defaultCapabilities(c.Model), c.Capabilities)
 	return ValidateEffort(c.Effort, effectiveCaps)
+}
+
+func (c Config) defaultCapabilities(model string) Capabilities {
+	m := strings.TrimSpace(model)
+	if m == "" {
+		m = strings.TrimSpace(c.Model)
+	}
+	return DefaultCapabilitiesFor(ModelLookup{
+		Protocol: c.ResolvedProtocol(),
+		Provider: c.CatalogProvider,
+		BaseURL:  strings.TrimSpace(c.BaseURL),
+		Model:    m,
+	})
 }
 
 func (c Config) validateBase() error {

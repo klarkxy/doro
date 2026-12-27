@@ -227,12 +227,16 @@ func (c *ModelCatalog) Snapshot() ModelCatalogSnapshot {
 //  1. Explicit Provider hint locks lookup strictly to that provider.
 //  2. Official BaseURL host locks lookup strictly to that provider.
 //  3. Model prefix "<official-provider>/<model>" locks lookup strictly to that provider
-//     (arbitrary non-official relay prefixes are never stripped or guessed).
-//  4. ProtocolAnthropic locks bare lookup to "anthropic"; ProtocolOpenAIResponses
-//     locks bare lookup to "openai".
-//  5. Bare lookup under ProtocolOpenAI / empty protocol matches only when exactly
-//     one eligible provider defines that model ID; any cross-provider collision
-//     returns ok=false so unknown/ambiguous models never pull wrong-provider values.
+//     (arbitrary non-official relay prefixes are never stripped or guessed). If the
+//     unsplit model ID also matches a full model ID under a different provider
+//     (e.g. alibaba's "ZHIPU/GLM-5.2" vs alias "zhipu" -> zhipuai), the ambiguity
+//     returns ok=false unless Provider or BaseURL disambiguates.
+//  4. Bare lookup without Provider/BaseURL/prefix locks strictly to the protocol's
+//     official provider: ProtocolAnthropic -> "anthropic", ProtocolOpenAI and
+//     ProtocolOpenAIResponses -> "openai". Non-OpenAI official providers require
+//     an explicit Provider, official BaseURL host, or "<provider>/<model>" prefix
+//     so custom gateways and unknown/custom models never borrow unrelated vendor
+//     capabilities.
 func (c *ModelCatalog) Lookup(lookup ModelLookup) (ModelCatalogEntry, string, bool) {
 	if c == nil {
 		return ModelCatalogEntry{}, "", false
@@ -249,7 +253,7 @@ func (c *ModelCatalog) Lookup(lookup ModelLookup) (ModelCatalogEntry, string, bo
 		return ModelCatalogEntry{}, "", false
 	}
 
-	if urlProv := catalogProviderFromBaseURL(lookup.BaseURL); urlProv != "" {
+	if urlProv := CatalogProviderFromBaseURL(lookup.BaseURL); urlProv != "" {
 		if e, ok := c.lookupInScopedProvider(urlProv, model); ok {
 			return e, urlProv, true
 		}
@@ -257,13 +261,26 @@ func (c *ModelCatalog) Lookup(lookup ModelLookup) (ModelCatalogEntry, string, bo
 	}
 
 	if prefix, rest, hasSlash := strings.Cut(model, "/"); hasSlash {
-		if prefixProv := c.resolveKnownPrefixProvider(prefix); prefixProv != "" {
+		exactEntry, exactProv, exactCount := c.lookupExactFullModelAcrossProviders(model)
+		prefixProv := c.resolveKnownPrefixProvider(prefix)
+		if prefixProv != "" {
 			if e, ok := c.lookupInProvider(prefixProv, rest); ok {
+				// If the unsplit model ID also exists verbatim under a different
+				// catalog provider (e.g. alibaba "ZHIPU/GLM-5.2" vs alias "zhipu"),
+				// refuse to guess across providers without explicit scoping.
+				if exactCount > 0 && (exactCount > 1 || exactProv != prefixProv) {
+					return ModelCatalogEntry{}, "", false
+				}
 				return e, prefixProv, true
+			}
+			if exactCount == 1 {
+				return exactEntry, exactProv, true
 			}
 			// Prefix named a known provider: never fall through to other providers.
 			return ModelCatalogEntry{}, "", false
 		}
+		// Non-official prefix: do NOT strip relay prefixes.
+		return ModelCatalogEntry{}, "", false
 	}
 
 	proto := NormalizeProtocol(lookup.Protocol)
@@ -273,36 +290,30 @@ func (c *ModelCatalog) Lookup(lookup ModelLookup) (ModelCatalogEntry, string, bo
 			return e, "anthropic", true
 		}
 		return ModelCatalogEntry{}, "", false
-	case ProtocolOpenAIResponses:
+	case ProtocolOpenAI, ProtocolOpenAIResponses:
 		if e, ok := c.lookupInProvider("openai", model); ok {
 			return e, "openai", true
 		}
 		return ModelCatalogEntry{}, "", false
 	default:
-		excludeAnthropic := proto == ProtocolOpenAI
-		var (
-			matchedEntry ModelCatalogEntry
-			matchedProv  string
-			matchCount   int
-		)
-		for _, provID := range c.providerOrder {
-			if excludeAnthropic && provID == "anthropic" {
-				continue
-			}
-			if e, ok := c.lookupInProvider(provID, model); ok {
-				matchedEntry = e
-				matchedProv = provID
-				matchCount++
-				if matchCount > 1 {
-					return ModelCatalogEntry{}, "", false
-				}
-			}
-		}
-		if matchCount == 1 {
-			return matchedEntry, matchedProv, true
-		}
 		return ModelCatalogEntry{}, "", false
 	}
+}
+
+func (c *ModelCatalog) lookupExactFullModelAcrossProviders(model string) (ModelCatalogEntry, string, int) {
+	var (
+		matchedEntry ModelCatalogEntry
+		matchedProv  string
+		matchCount   int
+	)
+	for _, provID := range c.providerOrder {
+		if e, ok := c.lookupInProvider(provID, model); ok {
+			matchedEntry = e
+			matchedProv = provID
+			matchCount++
+		}
+	}
+	return matchedEntry, matchedProv, matchCount
 }
 
 func (c *ModelCatalog) lookupInScopedProvider(provID, model string) (ModelCatalogEntry, bool) {
@@ -387,10 +398,17 @@ func canonicalCatalogProvider(raw string) string {
 	}
 }
 
-// catalogProviderFromBaseURL recognizes official first-party provider hosts
+// CanonicalCatalogProvider normalizes official provider names and common aliases
+// (e.g. "gemini" -> "google", "openai-responses" -> "openai", "zhipu" -> "zhipuai")
+// for catalog scoping without affecting wire protocol or routing.
+func CanonicalCatalogProvider(raw string) string {
+	return canonicalCatalogProvider(raw)
+}
+
+// CatalogProviderFromBaseURL recognizes official first-party provider hosts
 // strictly by exact hostname match (never substring heuristics that could
 // misclassify custom relays or proxies).
-func catalogProviderFromBaseURL(raw string) string {
+func CatalogProviderFromBaseURL(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return ""

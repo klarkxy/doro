@@ -368,14 +368,15 @@ func defaultCapabilitiesWithCatalog(cat *ModelCatalog, lookup ModelLookup) Capab
 		}
 		return caps
 	}
-	return unknownModelFallbackCapabilities(lookup)
+	return unknownModelFallbackCapabilities(cat, lookup)
 }
 
 // unknownModelFallbackCapabilities supplies conservative defaults ONLY for
-// retired/legacy model families absent from the embedded models.dev snapshot.
-// Truly unknown or custom models stay CapabilityUnknown / 0, and arbitrary
-// third-party relay prefixes are never stripped or guessed.
-func unknownModelFallbackCapabilities(lookup ModelLookup) Capabilities {
+// retired/legacy or uncataloged dated/Bedrock official variants absent from
+// the embedded models.dev snapshot. Truly unknown or custom models stay
+// CapabilityUnknown / 0, and arbitrary third-party relay prefixes are never
+// stripped or guessed.
+func unknownModelFallbackCapabilities(cat *ModelCatalog, lookup ModelLookup) Capabilities {
 	p := NormalizeProtocol(lookup.Protocol)
 	raw := strings.ToLower(strings.TrimSpace(lookup.Model))
 
@@ -389,7 +390,7 @@ func unknownModelFallbackCapabilities(lookup ModelLookup) Capabilities {
 
 	scopedProv := normalizeExplicitProviderHint(lookup.Provider)
 	if scopedProv == "" {
-		scopedProv = catalogProviderFromBaseURL(lookup.BaseURL)
+		scopedProv = CatalogProviderFromBaseURL(lookup.BaseURL)
 	}
 
 	m := raw
@@ -427,13 +428,33 @@ func unknownModelFallbackCapabilities(lookup ModelLookup) Capabilities {
 			case major >= 4:
 				caps.Reasoning = CapabilitySupported
 				caps.StructuredOutput = CapabilitySupported
-				if major == 4 && minor <= 5 {
+				// Preserve conservative 200k fallback for uncataloged Claude 4.x
+				// (such as legacy 4.5 or Bedrock namespaced 4.6+ variants).
+				if major == 4 {
 					caps.ContextWindow = 200000
 				}
 			}
 		}
 	case ProtocolOpenAI, ProtocolOpenAIResponses:
 		if scopedProv == "" || scopedProv == "openai" {
+			// Reuse official OpenAI snapshot entry for dated official variants
+			// absent from the current snapshot (e.g. gpt-4.1-2025-04-14,
+			// gpt-4o-mini-2024-07-18, gpt-4.1-nano-2025-04-14).
+			if base, ok := stripISODateSuffix(m); ok {
+				if entry, ok := cat.lookupInProvider("openai", base); ok {
+					return entry.Capabilities()
+				}
+				if base == "gpt-4.1-nano" {
+					if entry, ok := cat.lookupInProvider("openai", "gpt-4.1"); ok {
+						return entry.Capabilities()
+					}
+				}
+			}
+			if m == "gpt-4.1-nano" {
+				if entry, ok := cat.lookupInProvider("openai", "gpt-4.1"); ok {
+					return entry.Capabilities()
+				}
+			}
 			switch {
 			case strings.HasPrefix(m, "o1"),
 				strings.HasPrefix(m, "o3"),
@@ -459,6 +480,25 @@ func unknownModelFallbackCapabilities(lookup ModelLookup) Capabilities {
 		}
 	}
 	return caps
+}
+
+// stripISODateSuffix removes a trailing "-YYYY-MM-DD" official release date
+// suffix from model (e.g. "gpt-4.1-2025-04-14" -> "gpt-4.1").
+func stripISODateSuffix(model string) (string, bool) {
+	// "-YYYY-MM-DD" is 11 ASCII bytes.
+	if len(model) <= 11 {
+		return "", false
+	}
+	sfx := model[len(model)-11:]
+	if sfx[0] != '-' || sfx[5] != '-' || sfx[8] != '-' {
+		return "", false
+	}
+	for _, idx := range []int{1, 2, 3, 4, 6, 7, 9, 10} {
+		if sfx[idx] < '0' || sfx[idx] > '9' {
+			return "", false
+		}
+	}
+	return model[:len(model)-11], true
 }
 
 // ValidateEffort checks whether effort is valid and compatible with caps.

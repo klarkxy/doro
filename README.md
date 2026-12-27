@@ -136,10 +136,17 @@ CGO_ENABLED=0 go build -o doro .
   ~~~sh
   go test -count=1 ./internal/llm/... ./internal/cli/...
   ~~~
-- **回退方法**：若刷新快照引发异常，直接用 Git 还原快照文件并重新验证即可；无需重编时也可通过配置文件（`context_window` / `capabilities` / `model_options`）、环境变量（如 `DORO_CONTEXT_WINDOW`）或 CLI 参数显式覆盖单个模型参数：
+- **回退方法**：若刷新快照引发异常，按是否已提交选择对应命令还原快照文件，重新运行离线测试并重新构建二进制使内嵌快照生效；无需重编时也可通过配置文件（`context_window` / `capabilities` / `model_options`）、环境变量（如 `DORO_CONTEXT_WINDOW`）或 CLI 参数显式覆盖单个模型参数：
   ~~~sh
-  git checkout HEAD~1 -- internal/llm/models_snapshot.json
+  # 尚未提交的本地刷新：恢复到当前 HEAD
+  git checkout HEAD -- internal/llm/models_snapshot.json
+
+  # 已经提交的异常刷新：恢复到指定的正常提交（如异常刷新提交的父提交 <good-commit>）
+  git checkout <good-commit> -- internal/llm/models_snapshot.json
+
+  # 验证并重新构建内嵌快照
   go test -count=1 ./internal/llm/... ./internal/cli/...
+  CGO_ENABLED=0 go build -o doro .
   ~~~
 - **Fantasy 依赖跟进**：[`.github/dependabot.yml`](.github/dependabot.yml) 每日仅检查根模块（`directory: "/"`）的 `charm.land/fantasy` 发布版并走现有 CI 验证，不触碰独立运行时模块 `mode/`，构建时亦不自动拉取最新版本。
 

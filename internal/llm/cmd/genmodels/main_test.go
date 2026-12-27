@@ -232,7 +232,16 @@ func TestGenModels_InvalidOrEmptyInputNeverOverwritesExistingSnapshot(t *testing
 		{name: "negative output", raw: []byte(`{"openai":{"models":{"bad":{"id":"bad","limit":{"context":100,"output":-1}}}}}`)},
 		{name: "null model record", raw: []byte(`{"openai":{"models":{"bad":null}}}`)},
 		{name: "duplicate case-folded model id", raw: []byte(`{"openai":{"models":{"Foo":{"id":"Foo","limit":{"context":100}},"foo":{"id":"foo","limit":{"context":200}}}}}`)},
+		{name: "duplicate exact provider key", raw: []byte(`{"openai":{"models":{"a":{"id":"a","limit":{"context":100}}}},"openai":{"models":{"b":{"id":"b","limit":{"context":200}}}}}`)},
+		{name: "duplicate exact model key", raw: []byte(`{"openai":{"models":{"m":{"limit":{"context":-1}},"m":{"limit":{"context":100}}}}}`)},
+		{name: "duplicate field inside model", raw: []byte(`{"openai":{"models":{"m":{"id":"m","limit":{"context":100,"context":200}}}}}`)},
 		{name: "malformed provider object", raw: []byte(`{"openai":"not-an-object"}`)},
+		{name: "null whitelisted provider alongside valid provider", raw: []byte(`{"openai":null,"anthropic":{"models":{"m":{"id":"m","limit":{"context":100}}}}}`)},
+		{name: "empty whitelisted provider object alongside valid provider", raw: []byte(`{"openai":{},"anthropic":{"models":{"m":{"id":"m","limit":{"context":100}}}}}`)},
+		{name: "null models map on whitelisted provider", raw: []byte(`{"openai":{"models":null},"anthropic":{"models":{"m":{"id":"m","limit":{"context":100}}}}}`)},
+		{name: "empty models map on whitelisted provider", raw: []byte(`{"openai":{"models":{}},"anthropic":{"models":{"m":{"id":"m","limit":{"context":100}}}}}`)},
+		{name: "mismatched provider id field", raw: []byte(`{"openai":{"id":"openrouter","models":{"m":{"id":"m","limit":{"context":100}}}}}`)},
+		{name: "mismatched model id field", raw: []byte(`{"openai":{"models":{"m1":{"id":"m2","limit":{"context":100}}}}}`)},
 	}
 
 	for _, tc := range cases {
@@ -253,6 +262,28 @@ func TestGenModels_InvalidOrEmptyInputNeverOverwritesExistingSnapshot(t *testing
 			}
 		})
 	}
+
+	// Non-official third-party providers must be rejected even via -providers.
+	t.Run("non-official provider rejected via -providers", func(t *testing.T) {
+		inPath := filepath.Join(dir, "sample_for_providers.json")
+		if err := os.WriteFile(inPath, []byte(sampleModelsDevJSON), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := run(generateOptions{
+			InPath:       inPath,
+			OutPath:      outPath,
+			ProvidersCSV: "openrouter",
+		}); err == nil {
+			t.Fatalf("expected error when -providers includes non-official provider openrouter")
+		}
+		after, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(after, sentinel) {
+			t.Fatalf("existing snapshot overwritten when -providers rejected openrouter")
+		}
+	})
 
 	// HTTP non-200 error must also never overwrite existing snapshot.
 	t.Run("http 500 error", func(t *testing.T) {

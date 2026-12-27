@@ -989,7 +989,7 @@ func (s *Session) mapSubmitError(turnCtx context.Context, actor string, depth in
 		default:
 			turnSnap := finishTurn()
 			var innerSE *Error
-			if errors.As(ev.Cause, &innerSE) {
+			if errors.As(ev.Cause, &innerSE) && innerSE != nil {
 				filename := innerSE.Filename
 				line := innerSE.Line
 				col := innerSE.Column
@@ -1010,8 +1010,10 @@ func (s *Session) mapSubmitError(turnCtx context.Context, actor string, depth in
 					Column:        col,
 					Stack:         stack,
 					SessionClosed: innerSE.SessionClosed || s.Closed(),
-					Cause:         innerSE,
-					HintAdded:     ev.HintAdded,
+					// Use the inner status and location, but retain the safe
+					// captured chain, including any other joined host errors.
+					Cause:     ev,
+					HintAdded: ev.HintAdded,
 				}
 				return makeErrorResult(turnSnap, se, false)
 			}

@@ -216,6 +216,7 @@ type Runtime struct {
 	safeOwnNamesFn   goja.Callable
 	objectCtor       *goja.Object
 	objectProto      *goja.Object
+	goErrorProto     *goja.Object
 	hostStringType   reflect.Type
 	mapProto         *goja.Object
 	setProto         *goja.Object
@@ -287,11 +288,14 @@ const slotBootstrapJS = `(function(takePendingErr) {
   const slots = Object.create(null);
   const windowGlobal = globalThis;
   const defineProp = Object.defineProperty;
+  const tryDefineProp = Reflect.defineProperty;
   const getOwnDesc = Object.getOwnPropertyDescriptor;
   const getOwnNames = Object.getOwnPropertyNames;
   const uncurryThis = Function.prototype.bind.bind(Function.prototype.call);
   const hasOwn = uncurryThis(Object.prototype.hasOwnProperty);
   const propIsEnum = uncurryThis(Object.prototype.propertyIsEnumerable);
+  const lookupGetter = uncurryThis(Object.prototype.__lookupGetter__);
+  const lookupSetter = uncurryThis(Object.prototype.__lookupSetter__);
   const createObj = Object.create;
 
   let underscoreVal = undefined;
@@ -478,14 +482,12 @@ const slotBootstrapJS = `(function(takePendingErr) {
       if (typeof takePendingErr === "function") {
         takePendingErr();
       }
-      const desc = getOwnDesc(globalThis, "_error");
-      if (desc && hasOwn(desc, "get") && desc.get === errorGet) {
+      if ((hasOwn(windowGlobal, "_error") && lookupGetter(windowGlobal, "_error") === errorGet) ||
+          tryDefineProp(windowGlobal, "_error", makeAccessorDesc(errorGet, errorSet))) {
         errorVal = errVal;
-      } else if (!desc || (hasOwn(desc, "configurable") && desc.configurable)) {
-        errorVal = errVal;
-        defineProp(globalThis, "_error", makeAccessorDesc(errorGet, errorSet));
-      } else if (hasOwn(desc, "writable") && desc.writable) {
-        defineProp(globalThis, "_error", makeDataDesc(errVal, undefined, undefined, undefined));
+      } else {
+        // A non-configurable data property may still be writable.
+        tryDefineProp(windowGlobal, "_error", makeDataDesc(errVal));
       }
     } catch (_) {}
   }
@@ -503,23 +505,15 @@ const slotBootstrapJS = `(function(takePendingErr) {
     return out;
   }
   function safeGetOwnDesc(obj, key) {
-    const d = getOwnDesc(obj, key);
-    if (!d) return null;
+    // Goja builds descriptors by assignment, which can call prototype
+    // setters. Check ownership first so neither lookup walks a proxy prototype.
+    if (!hasOwn(obj, key)) return null;
     const out = createObj(null);
-    out.enumerable = !!propIsEnum(obj, key);
-    const hasVal = hasOwn(d, "value");
-    const hasGetProp = hasOwn(d, "get");
-    const hasSetProp = hasOwn(d, "set");
-    if (!hasVal && !hasGetProp && !hasSetProp) {
-      out.unreadable = true;
-      return out;
-    }
-    const hasGet = hasGetProp && d.get !== undefined;
-    const hasSet = hasSetProp && d.set !== undefined;
-    out.isAccessor = hasGet || hasSet || (!hasVal && (hasGetProp || hasSetProp));
-    out.hasGet = hasGet;
-    out.hasSet = hasSet;
-    out.value = (!out.isAccessor && hasVal) ? d.value : undefined;
+    out.enumerable = propIsEnum(obj, key);
+    out.hasGet = lookupGetter(obj, key) !== undefined;
+    out.hasSet = lookupSetter(obj, key) !== undefined;
+    out.isAccessor = out.hasGet || out.hasSet;
+    if (!out.isAccessor) out.value = obj[key];
     return out;
   }
   function safeOwnNames(obj, limit) {
@@ -683,6 +677,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 			}
 		})
 
+		r.goErrorProto, _ = vm.Get("GoError").ToObject(vm).Get("prototype").(*goja.Object)
 		if objCtor := vm.Get("Object"); objCtor != nil && !goja.IsUndefined(objCtor) && !goja.IsNull(objCtor) {
 			ctorObj := objCtor.ToObject(vm)
 			r.objectCtor = ctorObj
@@ -1657,7 +1652,7 @@ func (r *Runtime) exceptionToEvalError(defaultFile string, ex *goja.Exception) *
 		Stack:    frames,
 	}
 	cause := &exceptionCause{exception: ex, message: ev.Message}
-	if obj, ok := ex.Value().(*goja.Object); ok && obj.ClassName() == "Error" {
+	if obj, ok := ex.Value().(*goja.Object); ok {
 		cause.cause = r.hostErrorCause(obj)
 	}
 	ev.Cause = cause

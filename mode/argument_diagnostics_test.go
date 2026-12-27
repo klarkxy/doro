@@ -330,3 +330,55 @@ func TestForwardedArgumentRespectsSessionRedaction(t *testing.T) {
 		})
 	}
 }
+
+func TestCopiedHostValueDoesNotSupplyErrorCause(t *testing.T) {
+	s := catalogSession(t, nil)
+	cause := errors.New("host only")
+	fn := mode.NewSyncFunc("fail", func(context.Context, []any) (any, error) { return nil, cause })
+	const rethrow = `
+		try { inputs.fail() } catch (e) {
+			const ordinary = Error("script failure")
+			ordinary.value = e.value
+			throw ordinary
+		}
+	`
+	for name, code := range map[string]string{
+		"rejection": rethrow,
+		"exception": `
+			const original = Promise.prototype.then
+			Promise.prototype.then = function() {
+				Promise.prototype.then = original
+				` + rethrow + `
+			}
+			1`,
+	} {
+		res, err := s.Submit(t.Context(), mode.Request{Code: code, Inputs: map[string]any{"fail": fn}})
+		if !errors.Is(err, mode.ErrRuntime) || res.Error == nil || res.Error.Message != "Error: script failure" || errors.Is(err, cause) {
+			t.Errorf("%s: an ordinary Error acquired a copied Go cause: %v", name, err)
+		}
+	}
+}
+
+func TestRejectionCauseIgnoresDescriptorSetters(t *testing.T) {
+	for _, reason := range []string{"({value: 1})", "host"} {
+		t.Run(reason, func(t *testing.T) {
+			s := catalogSession(t, nil)
+			cause := errors.New("original")
+			fn := mode.NewSyncFunc("fail", func(context.Context, []any) (any, error) { return nil, cause })
+			res, err := s.Submit(t.Context(), mode.Request{Inputs: map[string]any{"fail": fn}, Code: `
+				let writes = 0
+				let host
+				try { inputs.fail() } catch (e) { host = e }
+				Object.defineProperty(Object.prototype, "value", {
+					configurable: true, set(v) { writes++ }
+				})
+				throw ` + reason})
+			if !errors.Is(err, mode.ErrRuntime) || res.Error == nil || errors.Is(err, cause) != (reason == "host") {
+				t.Fatalf("lost or misattributed error: %v", err)
+			}
+			if got := catalogEval(t, s, "delete Object.prototype.value; writes"); got != int64(0) {
+				t.Fatalf("extracting a cause triggered %v setter calls", got)
+			}
+		})
+	}
+}

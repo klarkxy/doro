@@ -165,10 +165,15 @@ func exportedError(obj *goja.Object) error {
 }
 
 func (r *Runtime) hostErrorCause(obj *goja.Object) error {
+	// An ordinary Error can copy a GoError's value. Only inspect Goja's
+	// direct error prototype, without traversing a script-owned chain.
+	if isJSProxy(obj) || obj.ClassName() != "Error" || r.goErrorProto == nil || obj.Prototype() != r.goErrorProto {
+		return nil
+	}
 	desc := r.safeOwnPropDesc(r.loop.vm, obj, "value")
 	value, ok := desc.value.(*goja.Object)
 	if !ok {
 		return nil
 	}
-	return exportedError(value)
+	return safeHostError(exportedError(value))
 }

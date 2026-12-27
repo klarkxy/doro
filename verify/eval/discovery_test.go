@@ -20,7 +20,8 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const shopUsage = "usage: shopctl serve svc_a|svc_b OR shopctl cents <0..4294967295>"
+const shopCentsUsage = "shopctl cents <0..4294967295> (one decimal integer, bounds inclusive)"
+const shopUsage = "usage: shopctl serve svc_a|svc_b OR " + shopCentsUsage
 
 // Only the documented standalone name takes over no-argument and help runs.
 func shopHelp(path string, args []string) bool {
@@ -76,6 +77,35 @@ func TestShopHelp(t *testing.T) {
 		if shopHelp("shopctl", []string{flag}) {
 			t.Errorf("unexpected help for %s", flag)
 		}
+	}
+}
+
+func TestShopCents(t *testing.T) {
+	// The host gives both arms this part of the standalone usage before
+	// the first choice. Neither arm needs permission to run --help.
+	trials, err := os.ReadFile("TRIALS.md")
+	check(t, err)
+	if !strings.Contains(strings.ReplaceAll(string(trials), "\r\n", "\n"), "\n"+shopCentsUsage+"\n") {
+		t.Fatal("missing shared shopctl argument reference")
+	}
+	exe, err := os.Executable()
+	check(t, err)
+	for _, tc := range []struct{ n, want string }{
+		{"0", "0.00"}, {"210", "2.10"}, {"450", "4.50"}, {"4294967295", "42949672.95"},
+		{"-1", ""}, {"1.5", ""}, {"4294967296", ""},
+	} {
+		cmd := exec.CommandContext(t.Context(), exe, "cents", tc.n)
+		cmd.Env = []string{}
+		out, err := cmd.Output()
+		if tc.want == "" {
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != 2 || len(out) != 0 {
+				t.Errorf("expected usage error for cents %q, got %q, %v", tc.n, out, err)
+			}
+			continue
+		}
+		check(t, err)
+		equal(t, string(out), tc.want)
 	}
 }
 

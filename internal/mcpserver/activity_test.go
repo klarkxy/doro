@@ -20,6 +20,44 @@ const readActivity = `
 	 Object.keys(activity).length].join("|")
 `
 
+func TestMCPWindowStatusInputDepth(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		depth    int
+		activity string
+	}{
+		{"flat", 1, "absent"},
+		{"nested", 2, "running"},
+		{"unlimited", mode.UnlimitedInputLimit, "running"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			srv, err := New(Config{
+				TrustMode: true, WorkDirs: []string{root}, DisableArchive: true, DisableReaper: true,
+				InputLimits: mode.InputLimits{MaxDepth: tc.depth},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cs, _, cleanup := connectTestClient(t, srv)
+			defer cleanup()
+			c := windowClient{srv, cs, cleanup}
+			first := c.run(t, "depth", `const timer = setInterval(() => {}, 60000)`)
+			for _, api := range []string{"session", `require("session")`} {
+				c.want(t, "depth", `
+					const s = await `+api+`.status();
+					[s.session_id, s.state, s.cwd, s.vm_generation,
+					 "background_activity" in s ? s.background_activity.state : "absent"].join("|")
+				`, first.SessionID+"|hot|"+host.ResolveWorkspaceDir(root)+"|1|"+tc.activity)
+			}
+			st, err := srv.HostManager().SessionControl(c.key("depth")).Status()
+			if err != nil || st.BackgroundActivity != (mode.BackgroundActivity{State: "running", Timers: 1}) {
+				t.Fatalf("Go status lost activity: %+v, err=%v", st, err)
+			}
+		})
+	}
+}
+
 func TestMCPWindowBackgroundActivity(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		release := make(chan struct{})

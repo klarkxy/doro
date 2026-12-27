@@ -121,15 +121,15 @@ func TestCancelImportedPreviewKeepsSession(t *testing.T) {
 	defer cancel()
 	var r *Runtime
 	var err error
-	entered := false
+	edges := 0
 	r, err = NewRuntime(RuntimeOptions{
 		SamplePreviews: true, MaxResultBytes: 64,
 		Redact: func(s string) string { return s },
 		RedactPreviewEdge: func(s string, tail bool) (string, bool) {
-			if !entered {
-				entered = true
-				// Synchronize with the real interrupt watcher just before
-				// counting, without a timing race against a large allocation.
+			edges++
+			if edges == 1 {
+				// Synchronize with the real interrupt watcher while still
+				// in the first callback, without relying on a slow redactor.
 				scope := r.getScope(r.loop.CurrentExecScope())
 				stopped := make(chan struct{})
 				unregister := scope.registerHostCancel(func() { close(stopped) })
@@ -152,8 +152,8 @@ func TestCancelImportedPreviewKeepsSession(t *testing.T) {
 	mustEval(t, r, "const saved=inputs.text; 7", map[string]any{"text": strings.Repeat("界😀", count)})
 	got, err := r.Eval(ctx, "await Promise.resolve(saved)", nil)
 	var ev *EvalError
-	if !errors.As(err, &ev) || ev.Kind != ErrKindInterrupted || ev.Stuck || !ev.Started || got.HasResult || !entered {
-		t.Fatalf("expected a soft interrupt during preview: %+v %+v", got, err)
+	if !errors.As(err, &ev) || ev.Kind != ErrKindInterrupted || ev.Stuck || !ev.Started || got.HasResult || edges != 1 {
+		t.Fatalf("expected a soft interrupt after one edge: %+v %+v edges=%d", got, err, edges)
 	}
 	if v := mustEval(t, r, `[_, typeof _2].join("|")`, nil); v.Value != "7|undefined" {
 		t.Fatalf("canceled preview changed history: %+v", v)
@@ -215,4 +215,44 @@ func TestPreviewLengthReleasedAfterBackgroundDelete(t *testing.T) {
 		}
 	}
 	t.Fatal("idle runtime retained the deleted string")
+}
+
+func TestPreviewCancelDuringFirstMask(t *testing.T) {
+	for _, code := range []string{`"a".repeat(20000)`, `await Promise.resolve("界".repeat(20000))`, `[inputs.text]`} {
+		t.Run(code, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var heads, tails, whole int
+			r, err := NewRuntime(RuntimeOptions{
+				SamplePreviews: true, MaxResultBytes: 64,
+				Redact: func(s string) string {
+					whole++
+					return s
+				},
+				RedactPreviewEdge: func(s string, tail bool) (string, bool) {
+					if tail {
+						tails++
+					} else {
+						heads++
+						cancel() // do not wait for the interrupt watcher
+					}
+					return s, false
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			mustEval(t, r, "7", nil)
+			got, err := r.Eval(ctx, code, map[string]any{"text": strings.Repeat("界", 20000)})
+			var ev *EvalError
+			if !errors.As(err, &ev) || ev.Kind != ErrKindInterrupted || ev.Stuck || got.HasResult ||
+				heads != 1 || tails != 0 || whole != 0 {
+				t.Fatalf("unexpected result %+v err=%v head=%d tail=%d whole=%d", got, err, heads, tails, whole)
+			}
+			if v := mustEval(t, r, `_ === 7 && typeof _2 === "undefined"`, nil); v.Value != true {
+				t.Fatalf("canceled preview changed history: %+v", v)
+			}
+		})
+	}
 }

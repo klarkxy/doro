@@ -373,6 +373,9 @@ func (r *Runtime) formatPreview(vm *goja.Runtime, v goja.Value, maxBytes int) (s
 	f.writeValue(v, 0)
 	s := f.buf.String()
 	if r.redact != nil {
+		if r.samplePreviews && r.previewCanceled() {
+			return "", true
+		}
 		s = r.redact(s)
 	}
 	if !r.samplePreviews {

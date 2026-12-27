@@ -117,13 +117,28 @@ func (r *Runtime) importedPreviewUnits(js goja.String) (int64, bool) {
 	if _, lazy := js.Reader().(*strings.Reader); !lazy {
 		return int64(js.Length()), true
 	}
-	var scope *evalScope
-	if r.loop != nil {
-		scope = r.getScope(r.loop.CurrentExecScope())
-	}
+	// Hold the scope for the scan even if a timed-out turn detaches.
+	scope := r.previewScope()
 	return countImportedUnits(js.String(), func() bool {
-		return r.closed.Load() || scope != nil && scope.aborted.Load()
+		return r.closed.Load() || scope.previewCanceled()
 	})
+}
+
+func (r *Runtime) previewScope() *evalScope {
+	if r.loop == nil {
+		return nil
+	}
+	return r.getScope(r.loop.CurrentExecScope())
+}
+
+// A host callback can cancel synchronously, before the interrupt watcher
+// has marked the scope aborted. Check both before starting more Go work.
+func (s *evalScope) previewCanceled() bool {
+	return s != nil && (s.aborted.Load() || s.ctx != nil && s.ctx.Err() != nil)
+}
+
+func (r *Runtime) previewCanceled() bool {
+	return r.closed.Load() || r.previewScope().previewCanceled()
 }
 
 // Goja interrupts cannot stop Go code. Check at rune boundaries so a
@@ -198,6 +213,9 @@ func (r *Runtime) stringEdges(js goja.String, limit int) (first, last string, w 
 	if r.redact != nil {
 		var a, b bool
 		first, a = r.redactPreviewEdge(first, false)
+		if r.previewCanceled() {
+			return "", "", stringWindow{}
+		}
 		last, b = r.redactPreviewEdge(last, true)
 		w.redacted = a || b
 	}
@@ -231,6 +249,9 @@ func reproducibleEdge(js goja.String, text string, tail bool) string {
 func (r *Runtime) textPreview(js goja.String, maxBytes int) ExecResult {
 	lookahead := min(maxBytes, math.MaxInt-previewRedactSlackBytes) + previewRedactSlackBytes
 	first, last, w := r.stringEdges(js, lookahead)
+	if r.previewCanceled() {
+		return ExecResult{}
+	}
 	if w.total < 0 {
 		var ok bool
 		w.total, ok = r.importedPreviewUnits(js)

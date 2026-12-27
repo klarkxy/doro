@@ -76,6 +76,12 @@ func TestDoctorConfigAndStorageFailures(t *testing.T) {
 				t.Fatal("leaked configuration, error text or user path")
 			}
 			requireDoctorOutput(t, report, tc.check, "PASS  commonjs")
+			if tc.name == "bad JSON" {
+				requireDoctorOutput(t, report, "SKIP  capabilities", "SKIP  summary")
+				if strings.Contains(report, "PASS  capabilities") {
+					t.Fatal("reported a fallback catalog for invalid workspace settings")
+				}
+			}
 			if got, err := os.ReadFile(file); err != nil || string(got) != tc.content {
 				t.Fatal("diagnosis modified fixture")
 			}

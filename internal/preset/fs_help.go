@@ -19,7 +19,7 @@ func fsHelpDetail(name string) string {
 ` + entryLimitHelp() + "\n" + resultBudgetHelp + `
 Example: const page = await require("fs").list(".", {recursive: true, maxEntries: 100}); ({count: page.length, complete: page.complete ?? null, nextOffset: page.nextOffset ?? null})`
 	case "glob", "fs.glob":
-		return `Find unique paths matching a nonempty pattern (*, ?, **, {a,b}). cwd defaults to the window directory and sets the base for returned paths. includeHidden defaults to false (explicit dot patterns can match). At most 64 brace expansions are considered. Split larger sets into separate searches and deduplicate. Each page is sorted independently.
+		return `Find unique paths matching a nonempty pattern (*, ?, **, {a,b}). cwd defaults to the window directory and sets the base for returned paths. includeHidden defaults to false (explicit dot patterns can match). At most 64 brace expansions are considered. Offsets count unique matches in discovery order across brace alternatives. Each page is sorted independently. For maxPatterns or dedupLimit, page the alternatives separately and deduplicate.
 ` + entryLimitHelp() + "\n" + resultBudgetHelp + `
 Example: const page = await require("fs").glob("**/*.go"); ({files: page.slice(0, 5), complete: page.complete ?? null, nextOffset: page.nextOffset ?? null})`
 	case "fs.read":

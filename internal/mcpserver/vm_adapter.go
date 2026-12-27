@@ -23,6 +23,15 @@ type vmOverlayRegistry struct {
 	sessionExports map[string]any
 }
 
+// HelpGlobals opts the lazy session facade into identity-based member help.
+// The facade is installed only in named sessions, before any user code runs.
+func (r *vmOverlayRegistry) HelpGlobals() []string {
+	if r.sessionExports == nil {
+		return nil
+	}
+	return []string{"session"}
+}
+
 func (r *vmOverlayRegistry) LookupNative(name string) (*mode.NativeModule, bool) {
 	if r.sessionExports != nil && name == "session" {
 		return &mode.NativeModule{

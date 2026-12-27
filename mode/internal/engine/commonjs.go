@@ -384,6 +384,7 @@ func (m *moduleLoader) loadNative(vm *goja.Runtime, resolved *modules.ResolvedMo
 	if err != nil {
 		panic(vm.NewGoError(fmt.Errorf("failed to bind registered module %q: %w", resolved.Native.Name, err)))
 	}
+	m.rt.bindLazyHelp(vm, resolved.Native.Name, expObj)
 	m.rt.recordModuleDoc(expObj, moduleDoc{Name: resolved.Native.Name})
 
 	modObj := vm.NewObject()

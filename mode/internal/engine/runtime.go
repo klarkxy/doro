@@ -232,6 +232,7 @@ type Runtime struct {
 	// inputHostDocs is a ring-evicted map for per-turn Request.Inputs HostFuncs
 	// so temporary input churn can never evict module docs or leak closures.
 	nativeHostDocs map[*goja.Object]hostDoc
+	lazyHelp       map[string][]*lazyHelpMember
 	inputHostDocs  map[*goja.Object]hostDoc
 	inputHostOrder []*goja.Object
 	modDocs        map[*goja.Object]moduleDoc
@@ -1234,6 +1235,11 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		sendResult := func(v goja.Value) {
 			if scope.aborted.Load() {
 				return
+			}
+			// Once a public turn has run, a global may be user-provided.
+			// Later internal evaluations must not grant it host documentation.
+			if opts.Internal && r.LastTurnSeq() == 0 {
+				r.captureGlobalHelp(vm)
 			}
 			res := r.buildResult(vm, v)
 			res.TurnSeq = seq

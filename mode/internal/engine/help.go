@@ -76,6 +76,9 @@ func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 	b.WriteString("  - _, _error, _n: last result, last error, and turn n result history\n")
 
 	// 4. User top-level globals & history
+	if names := r.helpGlobals(vm); len(names) != 0 {
+		b.WriteString("\nHost globals (inspect with help(value)): " + strings.Join(names, ", ") + "\n")
+	}
 	if slots, err := r.listSlotsOnLoop(vm); err == nil && len(slots) > 0 {
 		b.WriteString("\nGlobals:\n")
 		limit := min(len(slots), maxHelpItems)
@@ -152,6 +155,9 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 			}
 			return fmt.Sprintf("module %q (%s, not yet loaded): load with require(%q)", name, info.Kind, name)
 		}
+		if obj := r.helpGlobal(vm, name); obj != nil {
+			return r.formatLoadedModuleHelp(vm, obj, modules.ModuleInfo{Name: name, Kind: "global"})
+		}
 		return fmt.Sprintf("string(%d): %s", len(text), strconv.Quote(trimToUTF8Bytes(r.helpText(text), 256)))
 	}
 
@@ -166,6 +172,12 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 		return joinHelp(r.formatHostDoc(doc), r.helpText(doc.Detail))
 	}
 	if mdoc, ok := r.modDocs[obj]; ok {
+		if mdoc.Global && !r.globalAttached(mdoc.Name) {
+			return "Host global is not attached."
+		}
+		if mdoc.Global {
+			return r.formatLoadedModuleHelp(vm, obj, modules.ModuleInfo{Name: mdoc.Name, Kind: "global"})
+		}
 		if info, mod, visible := r.modLoader.catalogModule(mdoc.Name); visible && mod != nil {
 			return r.formatLoadedModuleHelp(vm, obj, info)
 		}
@@ -265,7 +277,11 @@ func (r *Runtime) formatNativeModuleSpecHelp(info modules.ModuleInfo, nm *module
 
 func (r *Runtime) formatLoadedModuleHelp(vm *goja.Runtime, obj *goja.Object, mdoc modules.ModuleInfo) string {
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("module %q (%s)", mdoc.Name, mdoc.Kind))
+	if mdoc.Kind == "global" {
+		b.WriteString("global " + mdoc.Name)
+	} else {
+		b.WriteString(fmt.Sprintf("module %q (%s)", mdoc.Name, mdoc.Kind))
+	}
 	if mdoc.Description != "" {
 		// A custom listing can supply a description without PackageHelp.
 		// Leave room for the loaded exports even for unbounded host text.

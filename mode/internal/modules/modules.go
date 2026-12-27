@@ -245,7 +245,8 @@ type StaticRegistry struct {
 	native          map[string]NativeModule
 	sources         map[string]*registeredSource
 	loader          SourceLoader
-	probeOnly       bool // Bounded discovery needs entry identity and manifests, never script bytes.
+	// Non-nil only on the private, synchronous discovery view.
+	probeManifests map[*registeredSource]scannedManifest
 }
 
 // NewStaticRegistry creates an empty StaticRegistry with an optional virtual SourceLoader.
@@ -391,8 +392,8 @@ func (r *StaticRegistry) loadSourceWithOrigin(virtualPath string, resolved *Reso
 			resolved.registration = src
 		}
 		var copied []byte
-		// Resolve uses LoadSource (resolved == nil) for package.json.
-		if !r.probeOnly || resolved == nil {
+		// Discovery reads registered manifests directly, never script bodies.
+		if r.probeManifests == nil {
 			copied = slices.Clone(src.data)
 		}
 		r.mu.RUnlock()
@@ -455,7 +456,7 @@ func (r *StaticRegistry) listSourcePackages(available map[string]ModuleInfo) []s
 	var view *StaticRegistry
 	if bounded {
 		view = NewStaticRegistry(nil)
-		view.probeOnly = true
+		view.probeManifests = make(map[*registeredSource]scannedManifest)
 	}
 	r.mu.RLock()
 	owned := make(map[string]bool, len(r.native))

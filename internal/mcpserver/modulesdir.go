@@ -55,24 +55,18 @@ func (l *dirSourceLoader) ListPackagesMatching(include func(string) bool) []stri
 // ListPackagesWithProbe binds memory and directory candidates to one root
 // and budget. The probe is only valid for the duration of the scan.
 func (l *dirSourceLoader) ListPackagesWithProbe(prepare func(mode.SourceLoader) func(string) bool) []string {
-	// A memory manifest may still depend on a file in the mount. If the
-	// scan loses its root, replace those resolutions using a closed loader.
-	offline := func() {
-		prepare(mode.SourceLoaderFunc(func(p string) ([]byte, error) {
-			return nil, deniedModuleRead(p)
-		}))
-	}
+	budget := &moduleScanBudget{entries: maxModuleEntries, probes: maxModuleProbes, manifestBytes: maxManifestBytes}
 	root, err := l.openRoot()
 	if err != nil {
-		offline()
+		prepare(l.probeLoader(nil, budget))
 		return nil
 	}
 	defer root.Close()
-	budget := &moduleScanBudget{entries: maxModuleEntries, probes: maxModuleProbes, manifestBytes: maxManifestBytes}
 	accept := prepare(l.probeLoader(root, budget))
 	names, valid := l.listPackages(root, budget, accept)
 	if !valid {
-		offline()
+		// Recheck mixed sources offline without resetting the manifest budget.
+		prepare(l.probeLoader(nil, budget))
 	}
 	return names
 }
@@ -85,16 +79,36 @@ func (m *ModuleMount) currentRoot() os.FileInfo {
 	return st
 }
 
-// A single candidate can make many probes through nested package mains.
+type moduleProbe struct {
+	loader *dirSourceLoader
+	root   *os.Root
+	budget *moduleScanBudget
+}
+
 func (l *dirSourceLoader) probeLoader(root *os.Root, budget *moduleScanBudget) mode.SourceLoader {
-	return mode.SourceLoaderFunc(func(p string) ([]byte, error) {
-		if budget.probes == 0 {
-			return nil, mode.ErrModuleLimitExceeded
-		}
-		budget.probes--
-		src, _, err := l.load(root, p, budget)
-		return src, err
-	})
+	return moduleProbe{l, root, budget}
+}
+
+// ChargeManifest shares the disk scan's byte limit with in-memory manifests.
+func (p moduleProbe) ChargeManifest(size int) bool {
+	if size < 0 || int64(size) > p.budget.manifestBytes {
+		return false
+	}
+	p.budget.manifestBytes -= int64(size)
+	return true
+}
+
+// A single candidate can make many probes through nested package mains.
+func (p moduleProbe) Load(path string) ([]byte, error) {
+	if p.root == nil {
+		return nil, deniedModuleRead(path)
+	}
+	if p.budget.probes == 0 {
+		return nil, mode.ErrModuleLimitExceeded
+	}
+	p.budget.probes--
+	src, _, err := p.loader.load(p.root, path, p.budget)
+	return src, err
 }
 
 func (l *dirSourceLoader) readModuleDir(root *os.Root, name string, budget *moduleScanBudget) []fs.DirEntry {

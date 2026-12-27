@@ -18,9 +18,9 @@ Prefer `run_code` over chaining many individual tool calls or writing brittle on
 ## 1. Discover Capabilities Inside the Window
 
 `doro mcp` mounts **zero modules by default** unless launched with `--preset`, `--modules-dir`, `--mcp-server`, or `--config`. Never assume or guess method signatures — inspect live capabilities inside the window:
-- `help()` — window overview: mounted modules, unavailable capabilities, built-ins, current top-level globals, and history vars.
+- `help()` shows the window overview, mounted modules, unavailable capabilities, built-ins, globals, and the names of up to 16 recent numbered results.
 - `help("fs")` shows the mounted methods. Use `help(require("fs").grep)` to see the search options and result shape.
-- `dir()` / `dir(obj)` — list visible window symbols or an object's own property names.
+- `dir()` lists window symbols, including the 64 most recently registered result names when available. Older bindings can remain live after leaving the index. `dir(obj)` lists an object's own property names.
 - `require.available()` / `require.list()` — list available vs already-loaded CommonJS modules.
 
 > The built-in `coding` and `readonly` presets install convenience globals such as `fs`, `cd`, and `pwd`. Explicit `require(...)` also works with custom bootstraps. In named MCP sessions, use the global `session` or `require("session")` to reach session controls.
@@ -75,7 +75,7 @@ A bare `return;` also has no result. `return undefined` has a result, flagged
 With `--preset readonly`, use `const { fs, cd, pwd, glob } = require("readonly")`. The preset supplies `fs.read`, `list`, `grep`, `glob`, and `stat`. It exposes no file mutation, subprocess, or `process` module.
 
 With `--preset coding`, the following modules are available.
-- `require("fs")` includes the read-only methods plus `write`, `edit`, and `remove`. `await fs.read(path, { startLine, endLine, maxBytes })` uses optional, one-based inclusive line bounds and returns `{ path, content, bytes, truncated }`. The default read limit is 4 MiB. Check `truncated` before parsing the content as a complete file.
+- `require("fs")` includes the read-only methods plus `write`, `edit`, and `remove`. `await fs.read(path, { startLine, endLine, maxBytes })` uses optional, one-based inclusive line bounds and returns `{ path, content, bytes, truncated }`. The default read limit is 4 MiB. Check `truncated` before parsing the content as a complete file. Each line-range read scans from the start of the file, up to 64 MiB. If a truncated page has empty content, keep verified pages, mark the remaining range as unverified, and stop.
 - `require("exec")` provides `await exec.run(command, args, options)` for structured subprocess execution. Check `help(require("exec").run)` for limits and output fields.
 - `require("$")`: zero-shell tagged template over `exec.run` with identical behavior on Windows, macOS, and Linux:
   - Backslashes are literal (`C:\path` stays `C:\path`), no shell glob/variable expansion.
@@ -204,4 +204,5 @@ Expect `rows` restored, `total` skipped and the recomputed sum `32`. Neither
 
 - Default per-call timeout is `120s` with **soft interrupt** (partial state may have changed while variables normally survive; if a stuck synchronous call exceeds interrupt grace, the VM is hard-destroyed with `session_closed: true` and the next call rebuilds a fresh session). Override per call with `timeout_ms` (e.g. `timeout_ms: 300000`, or `timeout_ms: 0` for unlimited).
 - For `timeout` or `interrupted`, inspect `state_partial`, `notice` and `session_closed`. Verify surviving variables before continuing. A soft interrupt does not roll back changes.
-- MCP responses default to 64 KiB for results and 32 KiB for logs. For a truncated response in a live named VM, use the suggested `_n` or a named variable in the next turn to slice or summarize the saved JS value. Check `page.truncated` on the original `fs.read` result before aggregating. A window can only retain the bytes the host delivered. After a reset or wake, inspect `session.history()` for prior turns and `session.archive()` for restorable bindings.
+- MCP responses default to 64 KiB for results and 32 KiB for logs. For a truncated response in a live named VM, use the suggested `_n` or a named variable in the next turn to slice or summarize the saved JS value. After a reset or wake, inspect `session.history()` for prior turns and `session.archive()` for restorable bindings.
+- Check `page.truncated` on the original `fs.read` result before aggregating. Save the requested, verified, and missing ranges alongside the data. Return those ranges if the caller needs them across turns. A scalar receipt alone cannot establish source completeness.

@@ -89,7 +89,8 @@ func TestDoroModeLargeResults(t *testing.T) {
 	// record has no newline and the requested final line is missing.
 	lines[1024] = strings.Repeat("文", 10000)
 	write("events.jsonl", lines[:n-1])
-	batch := run("new", integrationExample(t, "large-results.md", "js results-batch"))
+	example := integrationExample(t, "large-results.md", "js results-batch")
+	batch := run("new", example)
 	result, ok := batch.Result.(map[string]any)
 	missing := []any{
 		map[string]any{"first": float64(1025), "last": float64(1025)},
@@ -99,13 +100,76 @@ func TestDoroModeLargeResults(t *testing.T) {
 		t.Fatalf("expected just the page count and two missing ranges, got %v", batch.Result)
 	}
 	probe := run(batch.SessionID, `
-		const accepted = batch.parts.map(p => p.text).join("").split(/\r?\n/).map(s => JSON.parse(s))
+		const accepted = batch.parts.flatMap(p => {
+			if (p.text.endsWith("\r\n") !== (p.last < 2047))
+				throw Error("wrong line ending at line "+p.last)
+			const rows = p.text.replace(/\r?\n$/, "").split(/\r?\n/).map(s => JSON.parse(s))
+			if (rows.length !== p.last-p.first+1 || rows.some((r,i) => r.id !== p.first+i-1))
+				throw Error("wrong source range at line "+p.first)
+			return rows
+		})
 		return batch.parts.length === _1.accepted && _1.accepted > 1 && accepted.length === 2046 &&
 			accepted.every((row, i) => row.id === i + Number(i >= 1024))`)
 	if probe.Result != true {
 		t.Fatal("expected each complete record exactly once, in source order")
 	}
+
+	// The 2048-line request takes 11 splits down to line 1, then three
+	// reads for [1,1], [2,2] and [3,4]. Only the last scans all 64 MiB.
+	writePastScanLimit(t, filepath.Join(work, "events.jsonl"))
+	scan := run("new", example)
+	wantScan := map[string]any{
+		"accepted": float64(1),
+		"missing": []any{
+			map[string]any{"first": float64(2), "last": float64(2)},
+			map[string]any{"first": float64(3), "last": float64(n)},
+		},
+	}
+	if !reflect.DeepEqual(scan.Result, wantScan) {
+		t.Fatalf("scan limit: got %v, want %v", scan.Result, wantScan)
+	}
+	probe = run(scan.SessionID, `
+		const tail = await readBatch("events.jsonl", 3, 2048)
+		return { first: batch.parts[0], reads: batch.reads, tail }`)
+	wantProbe := map[string]any{
+		"first": map[string]any{"first": float64(1), "last": float64(1), "text": "{\"id\":0}\n"},
+		"reads": float64(14),
+		"tail": map[string]any{
+			"reads": float64(1), "parts": []any{},
+			"missing": []any{map[string]any{"first": float64(3), "last": float64(n)}},
+		},
+	}
+	if !reflect.DeepEqual(probe.Result, wantProbe) {
+		t.Fatalf("scan readback: got %v, want %v", probe.Result, wantProbe)
+	}
 	if err := p.CloseGracefully(5 * time.Second); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// Put the third JSONL record beyond the line scan cap without allocating
+// a 64 MiB string. Trailing whitespace keeps the second record valid JSON.
+func writePastScanLimit(t *testing.T, path string) {
+	t.Helper()
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	write := func(s string) {
+		t.Helper()
+		if _, err := f.WriteString(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("{\"id\":0}\n{\"id\":1}")
+	padding := strings.Repeat(" ", 1<<20)
+	for range 64 {
+		write(padding)
+	}
+	write("\n{\"id\":2}\n")
 }

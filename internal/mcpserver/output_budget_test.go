@@ -94,9 +94,9 @@ func TestMCPOutputBudgetMatrix(t *testing.T) {
 func TestMCPArrayReadOnce(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "rows.json")
-	rows := make([]map[string]any, 3000)
+	rows := make([]any, 3000)
 	for i := range rows {
-		rows[i] = map[string]any{"id": i, "path": fmt.Sprintf("文件/%d", i)}
+		rows[i] = map[string]any{"id": float64(i), "path": fmt.Sprintf("文件/%d", i)}
 	}
 	raw, err := json.Marshal(rows)
 	if err != nil {
@@ -114,15 +114,31 @@ func TestMCPArrayReadOnce(t *testing.T) {
 	}
 	var n, h, start, end, omitted int
 	_, err = fmt.Sscanf(out.Notice, "Result preview truncated. JS array: %d items. Samples [0,%d) and [%d,%d), %d whole items omitted.", &n, &h, &start, &end, &omitted)
-	if err != nil || n != len(rows) || n != end || h < 1 || start >= end || start-h != omitted || omitted < 1 ||
-		!out.Truncated || !strings.Contains(out.Notice, "Array.prototype.slice.call(_1, start, end)") {
+	if err != nil || n != len(rows) || n != end || h < 1 || h >= start || start >= end || start-h != omitted ||
+		!out.HasResult || !out.Preview || !out.Truncated || !strings.Contains(out.Notice, "Array.prototype.slice.call(_1, start, end)") {
 		t.Fatal(out.Notice, err)
 	}
+	sample, ok := out.Result.(string)
+	if !ok {
+		t.Fatalf("expected JSON sample string, got %T", out.Result)
+	}
 	var preview []any
-	if err := json.Unmarshal([]byte(out.Result.(string)), &preview); err != nil || len(preview) != n-omitted+1 ||
-		!reflect.DeepEqual(preview[h], map[string]any{"omitted": float64(omitted)}) ||
-		!reflect.DeepEqual(preview[len(preview)-1], map[string]any{"id": float64(n - 1), "path": "文件/2999"}) {
+	if err := json.Unmarshal([]byte(sample), &preview); err != nil || len(preview) != n-omitted+1 ||
+		!reflect.DeepEqual(preview[h], map[string]any{"omitted": float64(omitted)}) {
 		t.Fatalf("wrong array sample: n=%d err=%v", len(preview), err)
+	}
+	if !reflect.DeepEqual(preview[:h], rows[:h]) || !reflect.DeepEqual(preview[h+1:], rows[start:end]) {
+		t.Fatalf("sample differs from source ranges [0,%d) and [%d,%d)", h, start, end)
+	}
+
+	// Compare every saved row with the Go fixture, including the omitted
+	// interval. A permutation can preserve identity, the sum and both ends.
+	for lo := 0; lo < n; lo += 512 {
+		hi := min(lo+512, n)
+		page := c.run(t, out.SessionID, fmt.Sprintf(`Array.prototype.slice.call(_1,%d,%d)`, lo, hi))
+		if !page.HasResult || page.Preview || page.Truncated || !reflect.DeepEqual(page.Result, rows[lo:hi]) {
+			t.Fatalf("readback differs from source [%d,%d): %s", lo, hi, page.Notice)
+		}
 	}
 	c.want(t, out.SessionID, fmt.Sprintf(`Array.prototype.slice.call(_1,%d,%d).map(x=>x.id).join("|")`, h, h+2), fmt.Sprintf("%d|%d", h, h+1))
 	c.want(t, out.SessionID, `[rows===_1,_1.reduce((n,r)=>n+r.id,0),_1.at(-1).path].join("|")`, "true|4498500|文件/2999")
@@ -130,32 +146,39 @@ func TestMCPArrayReadOnce(t *testing.T) {
 
 func TestMCPSourcePreviewAndLogBoundaries(t *testing.T) {
 	root := t.TempDir()
-	const line = "entry\n"
-	if err := os.WriteFile(filepath.Join(root, "batch.txt"), []byte(strings.Repeat(line, 16384)), 0600); err != nil {
+	// Distinct six-byte lines keep the exact byte boundaries while making
+	// repeated or reordered pages observable.
+	var source strings.Builder
+	for line := 1; line <= 16384; line++ {
+		fmt.Fprintf(&source, "%05d\n", line)
+	}
+	if err := os.WriteFile(filepath.Join(root, "batch.txt"), []byte(source.String()), 0600); err != nil {
 		t.Fatal(err)
 	}
 	c := openWindowClient(t, root, "", "readonly")
 	defer c.close()
 
-	// Check the actual upstream flag before doing any analysis. A source
-	// warning, when supplied by the host, is independent of the preview.
+	// Inspect the read's own flag before returning the delivered byte count.
+	// The scalar fits the output budget even though the file did not fit.
 	small := c.run(t, "batch", `const partial=await fs.read("batch.txt",{maxBytes:73728});
-		if(!partial.truncated) throw Error("missing source flag"); partial.truncated ? 0 : partial.bytes`)
-	if small.Result != float64(0) || small.Truncated || small.LogsTruncated {
+		if(partial.truncated!==true) throw Error("missing source flag"); partial.bytes`)
+	if !small.HasResult || small.Result != float64(73728) || small.Preview || small.Truncated || small.LogsTruncated {
 		t.Fatal(small)
 	}
-	// Trigger both limits in one turn so a host source warning and the
-	// result-reference advice can coexist on the same receipt.
+	// The second read and its result preview are both cut. The reference
+	// must recover exactly the prefix delivered by fs.read.
 	partial := c.run(t, "batch", `const second=await fs.read("batch.txt",{maxBytes:73728});
-		if(!second.truncated) throw Error("missing source flag"); second.content`)
-	if !partial.Truncated || strings.Contains(partial.Notice, "full untruncated value") || !strings.Contains(partial.Notice, "73728 UTF-16") {
+		if(second.truncated!==true) throw Error("missing source flag"); second.content`)
+	if !partial.HasResult || !partial.Preview || !partial.Truncated || partial.LogsTruncated ||
+		strings.Contains(partial.Notice, "full untruncated value") || !strings.Contains(partial.Notice, "73728 UTF-16") ||
+		!strings.Contains(partial.Notice, "available in _2 ") {
 		t.Fatal(partial.Notice)
 	}
-	c.want(t, "batch", `[partial.truncated,_2.length].join("|")`, "true|73728")
+	c.want(t, "batch", `[partial.truncated,second.truncated,_2.length,_2===second.content,_2===partial.content].join("|")`, "true|true|73728|true|true")
 
 	exact := c.run(t, "batch", `const all=await fs.read("batch.txt",{maxBytes:98304});
-		if(all.truncated) throw Error("unexpected source flag"); all.content`)
-	if !exact.Truncated || exact.LogsTruncated || !strings.Contains(exact.Notice, "98304 UTF-16") {
+		if(all.truncated!==false) throw Error("unexpected source flag"); all.content`)
+	if !exact.HasResult || !exact.Preview || !exact.Truncated || exact.LogsTruncated || !strings.Contains(exact.Notice, "98304 UTF-16") {
 		t.Fatal(exact.Notice)
 	}
 	logged := c.run(t, "batch", `console.log(all.content); all.bytes`)
@@ -168,10 +191,10 @@ func TestMCPSourcePreviewAndLogBoundaries(t *testing.T) {
 	c.want(t, "batch", `const pages=[];
 		for(let start=1;start<=16384;start+=4096){
 			const part=await fs.read("batch.txt",{startLine:start,endLine:start+4095,maxBytes:24576});
-			if(part.truncated)throw Error("reduce page size");
+			if(part.truncated!==false || part.bytes!==24576)throw Error("incomplete page at "+start);
 			pages.push(part.content)
 		}
-		String(pages.join("")===all.content)`, "true")
+		String(pages.join("")===all.content && all.content.slice(0,_1)===_2)`, "true")
 
 	// Simulate an outer client with its own inline policy. Use the same
 	// checked data, with no new source read and no doro truncation.
@@ -182,7 +205,7 @@ func TestMCPSourcePreviewAndLogBoundaries(t *testing.T) {
 		want      any
 		wantReads int
 	}{
-		{`all.content.slice(0,24576)`, strings.Repeat(line, 4096), 1},
+		{`all.content.slice(0,24576)`, source.String()[:24576], 1},
 		{`all.content.slice(0,24576).split("\n").length-1`, float64(4096), 0},
 	} {
 		out := c.run(t, "batch", tc.code)
@@ -233,10 +256,11 @@ func TestMCPOutputKinds(t *testing.T) {
 
 func TestMCPOutputTinyBudget(t *testing.T) {
 	c, _ := budgetClient(t, Config{MaxResultBytes: 1})
-	for _, code := range []string{`"中😀"`, `[42]`, `({key:"value"})`} {
+	for _, code := range []string{`"中😀"`, `[42]`, `({key:"value"})`, `undefined`} {
 		got := c.run(t, "tiny", code)
-		if !got.HasResult || !got.Preview || !got.Truncated || got.Result != nil || got.IsNull || !strings.Contains(got.Notice, "available in _") {
-			t.Fatal(got)
+		if !got.HasResult || !got.Preview || !got.Truncated || got.Result != nil || got.IsNull ||
+			got.IsUndefined != (code == "undefined") || !strings.Contains(got.Notice, "available in _") {
+			t.Fatalf("%s: %+v", code, got)
 		}
 	}
 	check := c.run(t, "tiny", `_1.length+_2.length+Object.keys(_3).length`)

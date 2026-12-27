@@ -129,34 +129,7 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 		}
 	}
 
-	if r.samplePreviews && st.oversized {
-		if js, ok := v.(goja.String); ok {
-			return r.textPreview(js, maxBytes)
-		}
-		if sample, ok := p.structuredPreview(v, maxBytes); ok {
-			return sample
-		}
-	}
-	preview, trunc := p.formatPreview(v, maxBytes)
-	if r.samplePreviews && trunc && !st.oversized {
-		// A non-JSON member may have stopped preflight before the
-		// formatter encountered a size or depth limit.
-		if sample, ok := p.structuredPreview(v, maxBytes); ok {
-			return sample
-		}
-	}
-	if st.oversized && !trunc {
-		if !r.samplePreviews {
-			preview = forceTruncateUTF8(preview, maxBytes)
-		}
-		trunc = true
-	}
-	return ExecResult{
-		HasResult: true,
-		Value:     preview,
-		Preview:   true,
-		Truncated: trunc,
-	}
+	return st.preview(v)
 }
 
 type jsonResultState struct {
@@ -167,6 +140,7 @@ type jsonResultState struct {
 	maxBytes         int
 	usedBytes        int
 	oversized        bool
+	tryMixed         bool
 	needsMarshal     bool
 	visiting         map[*goja.Object]struct{}
 }
@@ -292,6 +266,16 @@ func (s *jsonResultState) convert(v goja.Value, depth int) (any, bool) {
 	return nil, false
 }
 
+// Keep field identity until redaction, without calling the redactor on an
+// incomplete conversion or reading the live property again.
+func (s *jsonResultState) convertField(obj *goja.Object, key string, v goja.Value, depth int) (any, bool) {
+	value, ok := s.convert(v, depth)
+	if ok && s.samplePreviews && s.sampler.rt.redact != nil && goja.IsNumber(v) {
+		return previewNumber{previewField{obj, key}, value}, true
+	}
+	return value, ok
+}
+
 func (s *jsonResultState) convertObject(obj *goja.Object, depth int) (any, bool) {
 	if _, isFn := goja.AssertFunction(obj); isFn {
 		return nil, false
@@ -337,12 +321,15 @@ func (s *jsonResultState) convertObject(obj *goja.Object, depth int) (any, bool)
 			} else if i > 0 && !s.addBytes(1) {
 				return nil, false
 			}
-			elemVal, err := safeGetPropErr(obj, strconv.Itoa(i))
+			key := strconv.Itoa(i)
+			elemVal, err := safeGetPropErr(obj, key)
 			if err != nil {
 				return nil, false
 			}
-			elem, ok := s.convert(elemVal, depth+1)
+			elem, ok := s.convertField(obj, key, elemVal, depth+1)
 			if !ok {
+				s.checkMixedArray(elemVal, i, n)
+				s.rememberPrefix(obj, previewPrefix{items: arr, total: rawLen, stoppedAt: key, value: elemVal})
 				return nil, false
 			}
 			arr = append(arr, elem)
@@ -371,7 +358,7 @@ func (s *jsonResultState) convertObject(obj *goja.Object, depth int) (any, bool)
 			// Reserve every key and a one-digit value before reading any
 			// properties. The same reservation survives recursive conversion.
 			for i, k := range keys {
-				if s.sampler != nil && s.sampler.ambiguousKey(obj, k) {
+				if s.sampler != nil && s.sampler.ambiguousKey(obj, k, keys) {
 					s.oversized = true
 					return nil, false
 				}
@@ -393,11 +380,15 @@ func (s *jsonResultState) convertObject(obj *goja.Object, depth int) (any, bool)
 			if err != nil {
 				return nil, false
 			}
-			val, ok := s.convert(propVal, depth+1)
+			val, ok := s.convertField(obj, k, propVal, depth+1)
 			if !ok {
+				s.rememberPrefix(obj, previewPrefix{fields: out, keys: keys, stoppedAt: k, value: propVal})
 				return nil, false
 			}
 			out[k] = val
+		}
+		if s.samplePreviews && len(keys) != 0 {
+			s.sampler.rememberKeys(out, keys)
 		}
 		return out, true
 
@@ -413,12 +404,13 @@ type previewFormatter struct {
 	maxBytes  int
 	truncated bool
 	omitted   bool
+	mixed     bool
+	regexps   map[*goja.Object]string
 	buf       strings.Builder
 }
 
-func (p *resultSampler) formatPreview(v goja.Value, maxBytes int) (string, bool) {
-	r := p.rt
-	f := &previewFormatter{resultSampler: p, maxBytes: maxBytes}
+func (f *previewFormatter) formatPreview(v goja.Value) (string, bool) {
+	r, maxBytes := f.rt, f.maxBytes
 	f.writeValue(v, 0)
 	s := f.buf.String()
 	if r.redact != nil {
@@ -442,6 +434,12 @@ func (p *resultSampler) formatPreview(v goja.Value, maxBytes int) (string, bool)
 // map, since it might otherwise overwrite another entry before we visit it.
 func (s *jsonResultState) redactValue(v any, redact func(string) string) any {
 	switch x := v.(type) {
+	case previewNumber:
+		masked := s.sampler.number(x.field, x.value)
+		if masked != x.value {
+			s.needsMarshal = true
+		}
+		return masked
 	case int64, float64:
 		if s.samplePreviews {
 			if masked := redactNumber(x, redact); masked != x {
@@ -469,6 +467,7 @@ func (s *jsonResultState) redactValue(v any, redact func(string) string) any {
 		}
 		slices.Sort(keys)
 		var renamed map[string]any
+		var order *snapshotKeys
 		var suffix map[string]int
 		for i, k := range keys {
 			rk := redact(k)
@@ -479,6 +478,9 @@ func (s *jsonResultState) redactValue(v any, redact func(string) string) any {
 			if renamed == nil {
 				s.needsMarshal = true
 				renamed = make(map[string]any, len(x))
+				if s.samplePreviews {
+					order = s.sampler.moveKeys(x, renamed)
+				}
 				for _, prev := range keys[:i] {
 					renamed[prev] = x[prev]
 				}
@@ -495,6 +497,9 @@ func (s *jsonResultState) redactValue(v any, redact func(string) string) any {
 						break
 					}
 				}
+			}
+			if order != nil && rk != k {
+				order.renamed[k] = rk
 			}
 			renamed[rk] = s.redactValue(x[k], redact)
 		}
@@ -544,6 +549,7 @@ func (f *previewFormatter) writeValue(v goja.Value, depth int) {
 		return
 	}
 	if v == nil || goja.IsUndefined(v) {
+		f.mixed = true
 		f.writeStr("undefined")
 		return
 	}
@@ -552,10 +558,12 @@ func (f *previewFormatter) writeValue(v goja.Value, depth int) {
 		return
 	}
 	if goja.IsBigInt(v) {
+		f.mixed = true
 		f.writeStr(safeValueString(v) + "n")
 		return
 	}
 	if sym, isSym := v.(*goja.Symbol); isSym {
+		f.mixed = true
 		desc := sym.String()
 		if desc == "" {
 			f.writeStr("Symbol()")
@@ -602,10 +610,12 @@ func (f *previewFormatter) writeValue(v goja.Value, depth int) {
 	}
 	if goja.IsNumber(v) {
 		if goja.IsNaN(v) {
+			f.mixed = true
 			f.writeStr("NaN")
 			return
 		}
 		if goja.IsInfinity(v) {
+			f.mixed = true
 			f.writeStr(safeValueString(v))
 			return
 		}
@@ -657,21 +667,29 @@ func (f *previewFormatter) writeField(obj *goja.Object, key string, depth int) {
 		f.writeMaskedString(m.first, m.whole)
 		return
 	}
-	if f.rt.redact != nil && d.value != nil && goja.IsNumber(d.value) {
-		if masked, ok := f.number(previewField{obj, key}, d.value.Export()).(string); ok {
+	f.writeFieldValue(obj, key, d.value, depth)
+}
+
+// Collection entries need the same per-literal check as ordinary fields.
+// Separate the key and value slots so aliases reuse the first mask.
+func (f *previewFormatter) writeFieldValue(obj *goja.Object, key string, v goja.Value, depth int) {
+	if !f.truncated && f.rt.samplePreviews && f.rt.redact != nil && v != nil && goja.IsNumber(v) {
+		if masked, ok := f.number(previewField{obj, key}, v.Export()).(string); ok {
 			f.writeMaskedString(masked, true)
 			return
 		}
 	}
-	f.writeValue(d.value, depth)
+	f.writeValue(v, depth)
 }
 
 func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
 	if f.rt.samplePreviews && isJSProxy(obj) {
+		f.mixed = true
 		f.writeStr("[Proxy]")
 		return
 	}
 	if _, isFn := goja.AssertFunction(obj); isFn {
+		f.mixed = true
 		name := ""
 		if f.rt.samplePreviews {
 			name = f.rt.safeFuncName(f.vm, obj)
@@ -687,11 +705,16 @@ func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
 	}
 
 	if et := obj.ExportType(); et != nil && et.String() == "*goja.Promise" {
+		f.mixed = true
 		f.writeStr("[Promise]")
 		return
 	}
 
 	proto := obj.Prototype()
+	cls := obj.ClassName()
+	if cls != "Array" && (cls != "Object" || proto != nil && proto != f.rt.objectProto) {
+		f.mixed = true
+	}
 	if proto != nil && f.rt.mapProto != nil && proto.SameAs(f.rt.mapProto) {
 		f.writeCollection(obj, depth, true)
 		return
@@ -701,7 +724,6 @@ func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
 		return
 	}
 
-	cls := obj.ClassName()
 	switch cls {
 	case "Date":
 		if f.rt.dateToISO != nil {
@@ -716,13 +738,18 @@ func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
 		}
 		f.writeStr("Date(" + safeValueString(obj) + ")")
 		return
-	case "RegExp", "Error":
-		if !f.rt.samplePreviews {
-			f.writeStr(safeValueString(obj))
-		} else if cls == "RegExp" {
+	case "RegExp":
+		if f.rt.samplePreviews || f.rt.redact != nil {
 			f.writeRegExp(obj)
 		} else {
+			f.writeStr(safeValueString(obj))
+		}
+		return
+	case "Error":
+		if f.rt.samplePreviews {
 			f.writeError(obj)
+		} else {
+			f.writeStr(safeValueString(obj))
 		}
 		return
 	case "Array":
@@ -784,7 +811,7 @@ func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
 		k := keys[i]
 		name := k
 		if f.rt.samplePreviews {
-			if f.ambiguousKey(obj, k) {
+			if f.ambiguousKey(obj, k, keys) {
 				f.omitted = true
 				return
 			}
@@ -859,7 +886,11 @@ func (f *previewFormatter) writeCollection(obj *goja.Object, depth int, isMap bo
 	}
 	var size int64
 	if f.rt.samplePreviews {
-		v, err := safeCallCallable(getSize, goja.Undefined(), obj)
+		if !isPreviewCollection(obj, isMap) {
+			f.writeStr("[Object]")
+			return
+		}
+		v, err := safeCallCallable(getSize, obj)
 		if err != nil || !goja.IsNumber(v) {
 			f.writeStr("[Object]")
 			return
@@ -894,10 +925,10 @@ func (f *previewFormatter) writeCollection(obj *goja.Object, depth int, isMap bo
 			f.writeStr(", ")
 		}
 		if isMap {
-			f.writeValue(call.Argument(1), depth+1)
+			f.writeFieldValue(obj, strconv.Itoa(2*count), call.Argument(1), depth+1)
 			f.writeStr(" => ")
 		}
-		f.writeValue(call.Argument(0), depth+1)
+		f.writeFieldValue(obj, strconv.Itoa(2*count+1), call.Argument(0), depth+1)
 		count++
 		return goja.Undefined()
 	})

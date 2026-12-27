@@ -98,3 +98,68 @@ func TestSourceWarningsOnSharedWindow(t *testing.T) {
 		t.Fatalf("history replay: %+v err=%v", replay, err)
 	}
 }
+
+func TestWindowCancellationKeepsSourceAndVariableNotices(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		stuck bool
+		want  string
+	}{
+		{"soft", false, "variables were preserved"},
+		{"hard", true, "previous variables were lost"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			win, err := New(Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer win.Close()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			release := make(chan struct{})
+			defer close(release)
+			runner := agent.RunnerFunc(func(ctx context.Context, req agent.ExecRequest) (agent.ExecResult, error) {
+				req.Inputs = map[string]any{
+					"page": mode.NewSyncFunc("page", func(context.Context, []any) (any, error) {
+						return mode.HostResult{Value: 1, SourceWarning: &mode.SourceWarning{
+							Source: "lookup", Reason: "limit", Truncated: true, Hint: "More rows available.",
+						}}, nil
+					}),
+					"stop": mode.NewSyncFunc("stop", func(context.Context, []any) (any, error) {
+						cancel()
+						if tc.stuck {
+							<-release // Force the runtime past its interrupt grace period.
+						}
+						return nil, nil
+					}),
+				}
+				return win.ExecuteAgentTool(ctx, req)
+			})
+			client := llm.NewMockClient(func(context.Context, llm.Request, func(llm.Event) error) (llm.Response, error) {
+				call := llm.ToolCall{ID: "page", Name: agent.DefaultToolName, Arguments: json.RawMessage(
+					`{"code":"inputs.page(); inputs.stop(); while (true) {}"}`)}
+				return llm.Response{ToolCalls: []llm.ToolCall{call}, StopReason: llm.StopReasonToolUse}, nil
+			})
+			loop, err := agent.NewLoop(agent.Config{Client: client, Runner: runner})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var receipt *agent.ToolCallResultEvent
+			res, err := loop.RunTurn(ctx, agent.TurnInput{UserMessage: "read page"}, func(ev agent.Event) error {
+				if ev.Type == agent.EventToolCallResult {
+					receipt = ev.ToolResult
+				}
+				return nil
+			})
+			if err != nil || res.StopReason != agent.StopCanceled || receipt == nil || receipt.SessionClosed != tc.stuck {
+				t.Fatalf("cancellation: receipt=%+v stop=%s err=%v", receipt, res.StopReason, err)
+			}
+			feedback := lastToolResultText(llm.Request{Messages: res.History})
+			for _, notice := range []string{receipt.Notice, feedback} {
+				if strings.Count(notice, tc.want) != 1 || strings.Count(notice, "Upstream lookup") != 1 {
+					t.Errorf("missing or repeated cancellation/source notice: %q", notice)
+				}
+			}
+		})
+	}
+}

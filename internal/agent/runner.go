@@ -80,6 +80,9 @@ type ExecResult struct {
 	Error                   *ToolError
 	Unconfirmed             bool
 	CapabilityMissing       bool
+
+	// A source warning alone must not suppress the loop's cancellation notice.
+	sourceNoticeOnly bool
 }
 
 // ApplySourceWarnings carries host evidence into model feedback. The
@@ -87,6 +90,7 @@ type ExecResult struct {
 func (r *ExecResult) ApplySourceWarnings(res mode.Result) {
 	if len(res.SourceWarnings) != 0 {
 		r.SourceTruncated = true
+		r.sourceNoticeOnly = r.Notice == ""
 		r.Notice = res.AppendSourceNotice(r.Notice)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"regexp/syntax"
 	"slices"
 	"strings"
 
@@ -104,7 +105,7 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 			case "content", "files", "count":
 				grepMode = s
 			default:
-				return nil, fmt.Errorf("%w: grep mode must be one of \"content\", \"files\", \"count\" (got %q)", mode.ErrInvalidArgument, s)
+				return nil, fmt.Errorf("%w: grep mode must be one of \"content\", \"files\", \"count\"", mode.ErrInvalidArgument)
 			}
 		}
 		if v, exists := opts["offset"]; exists && v != nil {
@@ -131,7 +132,12 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 		}
 		re, err := regexp.Compile(expr)
 		if err != nil {
-			return nil, fmt.Errorf("%w: invalid grep regex: %v", mode.ErrInvalidArgument, err)
+			// syntax.Error.Error includes the caller's pattern.
+			var parseErr *syntax.Error
+			if errors.As(err, &parseErr) {
+				return nil, fmt.Errorf("%w: invalid grep regex: %s", mode.ErrInvalidArgument, parseErr.Code)
+			}
+			return nil, fmt.Errorf("%w: invalid grep regex", mode.ErrInvalidArgument)
 		}
 		matcher = re.Match
 	} else if caseInsensitive {

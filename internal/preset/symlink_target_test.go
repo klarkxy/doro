@@ -88,10 +88,14 @@ func TestSymlinkTargetParent(t *testing.T) {
 				t.Errorf("created a directory at the wrong location: %v", err)
 			}
 			for link, want := range map[string]error{"invalid": syscall.ENOTDIR, "missing": os.ErrNotExist} {
+				if _, err := w.fsRead(ctx, []any{link}); !errors.Is(err, want) {
+					t.Errorf("read through %s: got %v, want %v", link, err, want)
+				}
 				if _, err := w.fsWrite(ctx, []any{link, "wrong"}); !errors.Is(err, want) {
 					t.Errorf("write through %s: got %v, want %v", link, err, want)
 				}
 			}
+			checkSymlinkUnlink(t, w, ctx, root, "invalid")
 			check(unrelated, "unrelated")
 
 			opts.PathGuard.ProtectedPaths = []string{"via"}
@@ -342,6 +346,7 @@ func TestSymlinkTargetMissingParent(t *testing.T) {
 				"outside":        "../../outside",
 				"escape":         "missing/../../../outside",
 				"indirect":       "missing/../outside",
+				"file-indirect":  "real/child/../../outside",
 				"outside-suffix": "outside/.",
 			} {
 				if err := os.Symlink(target, filepath.Join(root, "sub", name)); err != nil {
@@ -379,7 +384,7 @@ func TestSymlinkTargetMissingParent(t *testing.T) {
 				t.Errorf("created missing component: %v", err)
 			}
 			if confined {
-				for _, name := range []string{"outside", "escape", "indirect", "outside-suffix"} {
+				for _, name := range []string{"outside", "escape", "indirect", "file-indirect", "outside-suffix"} {
 					if _, err := w.fsRemove(ctx, []any{name}); !errors.Is(err, ErrPathGuardDenied) {
 						t.Errorf("expected confinement error removing %s, got %v", name, err)
 					}

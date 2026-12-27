@@ -745,7 +745,8 @@ func (g *PathGuard) resolveLinksWithinRootsWithHops(candidate, rawPath string) (
 }
 
 // checkUnlinkTarget checks the link's confinement without using its destination
-// for I/O. Only this check may continue past a missing directory before "..".
+// for I/O. Only this check may continue past a missing or non-directory
+// component before "..".
 func (g *PathGuard) checkUnlinkTarget(targetPath, rawPath string) error {
 	if !g.confineWorkDir {
 		return nil
@@ -792,8 +793,9 @@ func (g *PathGuard) walkConfinedLinks(candidate, rawPath string, unlinkOnly bool
 		if errors.Is(err, fs.ErrPermission) {
 			return "", hopPaths, pathPermissionError(rawPath, err)
 		}
-		if unlinkOnly && errors.Is(err, fs.ErrNotExist) {
-			// Skip just the nonexistent subtree. If ".." returns to cur,
+		if unlinkOnly && (errors.Is(err, fs.ErrNotExist) ||
+			(err == nil && linfo.Mode().IsRegular() && slices.Contains(remaining, ".."))) {
+			// Skip just the unreachable subtree. If ".." returns to cur,
 			// resume the normal link and root checks on the remaining path.
 			// In particular, missing/../outside-link must still be denied.
 			for depth := 1; depth > 0 && len(remaining) > 0; remaining = remaining[1:] {

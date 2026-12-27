@@ -3,7 +3,6 @@ package engine
 import (
 	"encoding/json"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -98,6 +97,7 @@ func (m *moduleLoader) capabilities(query string, start catalogCursor) catalogIn
 	}
 	c.nativeDoc = useNativeDescription(m.reg)
 	visible := m.catalogInfos(scope)
+	c.partial = m.catalogClipped
 	c.preferred = m.preferredModule(visible, query)
 	// Only a continuation can refer to provider records beyond the
 	// first scan. Remember bounded hints for returned IDs, never details.
@@ -455,23 +455,16 @@ func (c *catalogIndex) collect(lookup func(string) (*modules.NativeModule, bool)
 			if c.stop(i, "member", start.at) {
 				return
 			}
-			var members []string
-			if c.bounded && len(mod.Exports) > maxCatalogItems {
-				// Never enumerate an unbounded host map on the VM. Exact keys
-				// are still cheap and have the same validation as help(id).
-				c.partial = true
-				members = c.exactMembers(name)
-			} else {
-				members = slices.Sorted(maps.Keys(mod.Exports))
-				// A full map may straddle a segment. Keep the same order
-				// when resuming even if the next segment has more room.
-				c.preferMember(name, members, mod.Exports)
-			}
-			for j := start.at; j < len(members); j++ {
+			members, rawCount := c.members(name, mod.Exports)
+			for j := start.at; j < rawCount; j++ {
 				if c.stop(i, "member", j) {
 					return
 				}
-				c.addMember(name, members[j], mod.Exports[members[j]])
+				// Skipped keys still consume raw scan steps after the sorted
+				// prefix, without further comparisons or map lookups.
+				if j < len(members) {
+					c.addMember(name, members[j], mod.Exports[members[j]])
+				}
 			}
 		}
 		if mod.Discover == nil {
@@ -487,6 +480,28 @@ func (c *catalogIndex) collect(lookup func(string) (*modules.NativeModule, bool)
 			return
 		}
 	}
+}
+
+func (c *catalogIndex) members(name string, exports map[string]any) ([]string, int) {
+	if c.bounded && len(exports) > maxCatalogItems {
+		// Do not enumerate an unbounded map. Exact keys come from a
+		// length-limited query.
+		c.partial = true
+		keys := c.exactMembers(name)
+		return keys, len(keys)
+	}
+	keys := make([]string, 0, len(exports))
+	for key := range exports {
+		if c.bounded && len(key) > 384 {
+			c.partial = true
+			continue
+		}
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	// Retain the same ordering when a segment resumes with more room.
+	c.preferMember(name, keys, exports)
+	return keys, len(exports)
 }
 
 func (c *catalogIndex) exactMembers(module string) []string {

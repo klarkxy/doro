@@ -44,6 +44,7 @@ type moduleLoader struct {
 	limits             modules.Limits
 	cachedAvailable    []modules.ModuleInfo
 	cachedNativeCount  int
+	catalogClipped     bool
 	cachedPackages     []modules.ModuleInfo
 	hasCachedAvailable bool
 	cache              map[string]*cjsModule
@@ -62,17 +63,26 @@ func newModuleLoader(rt *Runtime, reg modules.Registry, limits modules.Limits, p
 			pkgs = append(pkgs, info)
 		}
 	}
-	return &moduleLoader{
+	m := &moduleLoader{
 		rt:                 rt,
 		reg:                reg,
 		limits:             limits.Normalize(),
-		cachedAvailable:    precomputedAvailable,
 		cachedNativeCount:  len(precomputedAvailable) - len(pkgs),
 		cachedPackages:     pkgs,
 		hasCachedAvailable: true,
 		cache:              make(map[string]*cjsModule),
 		resolvedIDs:        make(map[resolveKey]string),
 	}
+	m.cachedAvailable = m.windowInfos(precomputedAvailable)
+	return m
+}
+
+// Filter owned snapshots before sorting or comparing adjacent names on the
+// loop. Keep the full native count so filtered names do not force refreshes.
+func (m *moduleLoader) windowInfos(infos []modules.ModuleInfo) []modules.ModuleInfo {
+	visible := slices.DeleteFunc(infos, func(info modules.ModuleInfo) bool { return len(info.Name) > 384 })
+	m.catalogClipped = len(visible) != len(infos)
+	return visible
 }
 
 // ModuleCandidates returns an owned public listing for overlays. Unlike
@@ -226,25 +236,15 @@ func (m *moduleLoader) availableInfos(scope *evalScope) []modules.ModuleInfo {
 	// Only a direct StaticRegistry advertises live native registrations.
 	// Package visibility remains the off-loop startup snapshot.
 	if sr, ok := m.reg.(*modules.StaticRegistry); ok && sr != nil {
-		seen := modules.NativeCatalogInfo(sr, scope.catalogCanceled)
+		out := modules.NativeCatalogInfo(sr, scope.catalogCanceled)
 		// Keep both candidates. A top-level package may still be initializing
 		// when a new native name triggers this refresh. Resolve the winner
 		// at use time, just as for public listings from wrappers.
-		out := make([]modules.ModuleInfo, 0, len(seen)+len(m.cachedPackages))
-		out = append(out, m.cachedPackages...)
-		for _, info := range seen {
-			if scope.catalogCanceled() {
-				return nil
-			}
-			if entry := m.cache["native:"+info.Name]; info.Kind == "native" && entry != nil && entry.native != nil {
-				info.Description = entry.native.Description
-			}
-			out = append(out, info)
-		}
 		if scope.catalogCanceled() {
 			return nil
 		}
-		return sortedModuleInfos(out)
+		out = append(out, m.cachedPackages...)
+		return sortedModuleInfos(m.windowInfos(out))
 	}
 	if m.hasCachedAvailable {
 		return m.cachedAvailable

@@ -126,25 +126,8 @@ func (p *entryPage) allowed(w *workspace, path string, d fs.DirEntry) bool {
 	}
 	isLink := d.Type()&(os.ModeSymlink|fs.ModeIrregular) != 0
 	ok, err := w.guard.checkEntry(path, d)
-	if err != nil && !(isLink && missingEntryTarget(err)) {
+	if err != nil && !(isLink && (missingEntryTarget(err) || errors.Is(err, ErrPathGuardDenied))) {
 		p.unknown = "ioError"
 	}
-	if !ok {
-		return false
-	}
-	if isLink {
-		// Resolve even missing leaves so excluded destinations and intermediate
-		// links never consume an entry or make a full page look truncated.
-		target, display, hops, err := w.guard.resolvePathFrom(w.guard.PrimaryRoot(), path, true)
-		if err != nil {
-			if !errors.Is(err, ErrPathGuardDenied) && !missingEntryTarget(err) {
-				p.unknown = "ioError"
-			}
-			return false
-		}
-		if w.guard.CheckOperationWithHops(PathOpRead, path, target, display, hops) != nil {
-			return false
-		}
-	}
-	return true
+	return ok
 }

@@ -617,26 +617,41 @@ func (g *PathGuard) EntryAllowed(fullPath string, d fs.DirEntry) bool {
 // Explicit exclusions do not affect completeness. A failed filesystem probe
 // means the caller cannot know whether all eligible entries were enumerated.
 func (g *PathGuard) checkEntry(fullPath string, d fs.DirEntry) (bool, error) {
-	if !g.confineWorkDir {
+	isLink := d.Type()&(os.ModeSymlink|fs.ModeIrregular) != 0
+	if g.confineWorkDir {
+		if _, ok := g.matchRoot(fullPath); !ok {
+			return false, nil
+		}
+	}
+	if !isLink && (!g.confineWorkDir || !d.IsDir()) {
 		return true, nil
 	}
-	if _, ok := g.matchRoot(fullPath); !ok {
+	if isLink && validatePathSyntax(fullPath) != nil {
 		return false, nil
 	}
-	if d.IsDir() || d.Type()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
-		if _, hops, err := g.resolveLinksWithinRootsWithHops(fullPath, d.Name()); err != nil {
-			if errors.Is(err, ErrPathGuardDenied) {
+
+	// WalkDir/ReadDir already supplied a native path. Re-parsing it as
+	// user input can change which link is checked (e.g. '\' on Unix).
+	resolve := g.resolveLinksWithinRootsWithHops
+	if !g.confineWorkDir {
+		resolve = g.resolveLinksUnconfinedWithHops
+	}
+	target, hops, err := resolve(fullPath, d.Name())
+	if err != nil {
+		if g.confineWorkDir && errors.Is(err, ErrPathGuardDenied) {
+			return false, nil
+		}
+		// Failed inspection never grants access. A known protected hop
+		// already rules this entry out, even if a later lookup failed.
+		for _, hop := range hops {
+			if g.IsSensitiveForTraversal(hop) {
 				return false, nil
 			}
-			// Failed inspection never grants access. A known protected hop
-			// already rules this entry out, even if a later lookup failed.
-			for _, hop := range hops {
-				if g.IsSensitiveForTraversal(hop) {
-					return false, nil
-				}
-			}
-			return false, err
 		}
+		return false, err
+	}
+	if isLink && g.CheckOperationWithHops(PathOpRead, fullPath, target, fullPath, hops) != nil {
+		return false, nil
 	}
 	return true, nil
 }
@@ -793,7 +808,7 @@ func (g *PathGuard) walkConfinedLinks(candidate, rawPath string, unlinkOnly bool
 			}
 			if os.IsNotExist(err) {
 				if slices.Contains(remaining, "..") {
-					return "", nil, fmt.Errorf("access path %q: %w", rawPath, fs.ErrNotExist)
+					return "", hopPaths, fmt.Errorf("access path %q: %w", rawPath, fs.ErrNotExist)
 				}
 				finalPath, err := joinLinkComponents(rawPath, next, remaining...)
 				if err != nil {
@@ -840,7 +855,7 @@ func (g *PathGuard) walkConfinedLinks(candidate, rawPath string, unlinkOnly bool
 		}
 
 		if !linfo.IsDir() && slices.Contains(remaining, "..") {
-			return "", nil, fmt.Errorf("access path %q: %w", rawPath, syscall.ENOTDIR)
+			return "", hopPaths, fmt.Errorf("access path %q: %w", rawPath, syscall.ENOTDIR)
 		}
 		cur = next
 	}
@@ -888,14 +903,16 @@ func (g *PathGuard) resolveLinksUnconfinedWithHops(candidate, rawPath string) (s
 			return "", hopPaths, pathPermissionError(rawPath, err)
 		}
 		if err != nil {
+			// A missing suffix can be created. A failed link inspection or
+			// a non-directory parent cannot be treated as a missing suffix.
 			if errors.Is(err, syscall.ENOTDIR) {
-				return "", nil, fmt.Errorf("access path %q: %w", rawPath, syscall.ENOTDIR)
+				return "", hopPaths, fmt.Errorf("access path %q: %w", rawPath, syscall.ENOTDIR)
+			}
+			if hops > 0 && !os.IsNotExist(err) {
+				return "", hopPaths, fmt.Errorf("access path %q: %w", rawPath, errPathInspection)
 			}
 			if slices.Contains(remaining, "..") {
-				if os.IsNotExist(err) {
-					return "", nil, fmt.Errorf("access path %q: %w", rawPath, fs.ErrNotExist)
-				}
-				return "", nil, fmt.Errorf("access path %q: %w", rawPath, errPathInspection)
+				return "", hopPaths, fmt.Errorf("access path %q: %w", rawPath, fs.ErrNotExist)
 			}
 			finalPath, err := joinLinkComponents(rawPath, next, remaining...)
 			if err != nil {
@@ -927,7 +944,7 @@ func (g *PathGuard) resolveLinksUnconfinedWithHops(candidate, rawPath string) (s
 		}
 
 		if !linfo.IsDir() && slices.Contains(remaining, "..") {
-			return "", nil, fmt.Errorf("access path %q: %w", rawPath, syscall.ENOTDIR)
+			return "", hopPaths, fmt.Errorf("access path %q: %w", rawPath, syscall.ENOTDIR)
 		}
 		cur = next
 	}

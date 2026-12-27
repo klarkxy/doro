@@ -289,12 +289,8 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 			if isLink {
 				resolved, evalErr := filepath.EvalSymlinks(full)
 				if evalErr != nil {
-					// A broken link may still have a known, explicitly excluded
-					// target. An unknown eligible target remains an I/O failure.
-					target, display, hops, e := w.guard.resolvePathFrom(activeCWD, full, true)
-					if e == nil && w.guard.CheckOperationWithHops(PathOpGrep, full, target, display, hops) != nil {
-						continue
-					}
+					// checkEntry already excluded protected destinations and
+					// intermediate hops. Remaining failures invalidate offsets.
 					p.ioError = true
 					continue
 				}

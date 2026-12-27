@@ -227,7 +227,8 @@ type Server struct {
 	mu              sync.Mutex
 	inFlightKeys    map[host.SessionKey]struct{}
 	destroyedReason map[host.SessionKey]string
-	closed          bool
+	closeDone       chan struct{} // non-nil as soon as shutdown starts
+	closeErr        error         // published by closing closeDone
 }
 
 // New validates cfg, mounts any configured --modules-dir, initializes host.Manager,
@@ -638,22 +639,25 @@ func (s *Server) ServeTransport(ctx context.Context, transport mcp.Transport) er
 }
 
 // Close gracefully archives idle sessions, closes all live VMs, and stops the Host Manager.
-// It is safe to call repeatedly.
+// Concurrent and repeated calls wait for server-owned mounts to be released
+// and return the same shutdown result.
 func (s *Server) Close() error {
 	s.mu.Lock()
-	if s.closed {
+	if done := s.closeDone; done != nil {
 		s.mu.Unlock()
-		return nil
+		<-done
+		return s.closeErr
 	}
-	s.closed = true
+	s.closeDone = make(chan struct{})
 	s.destroyedReason = nil
 	s.mu.Unlock()
 
-	err := s.hostMgr.Close()
+	defer close(s.closeDone)
+	s.closeErr = s.hostMgr.Close()
 	if s.closeModules != nil {
-		err = errors.Join(err, s.closeModules())
+		s.closeErr = errors.Join(s.closeErr, s.closeModules())
 	}
-	return err
+	return s.closeErr
 }
 
 func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in RunCodeInput) (*mcp.CallToolResult, RunCodeOutput, error) {
@@ -889,7 +893,7 @@ func (s *Server) resolveSessionInput(ctx context.Context, rawSession string) (ho
 func (s *Server) tryAcquireKey(key host.SessionKey) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closeDone != nil {
 		return host.ErrHostClosed
 	}
 	if s.inFlightKeys == nil {
@@ -955,7 +959,7 @@ func (s *Server) recordDestroyedReason(key host.SessionKey, reason string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closeDone != nil {
 		return
 	}
 	if len(s.destroyedReason) >= maxDestroyedHistory {

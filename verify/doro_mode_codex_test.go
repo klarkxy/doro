@@ -427,21 +427,76 @@ func TestCodexInventory(t *testing.T) {
 	}
 }
 
+// thread/start can finish while MCP servers are still starting. Repeat only
+// the read-only list call, never a tool call or a failed RPC.
+func (p *codexProbe) listServers(thread string, servers []string, state codexState) codexInventory {
+	t := p.h.t
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var status codexInventory
+		p.call("mcpServerStatus/list", map[string]string{"threadId": thread}, &status)
+		p.h.must(status.validate())
+		if state == codexDisabled && len(status.Data) == 0 {
+			return status
+		}
+		var actual []string
+		starting := false
+		for _, server := range status.Data {
+			actual = append(actual, server.Name)
+			if state == codexDisabled {
+				continue
+			}
+			if server.ToolsError != "" {
+				t.Fatal("Codex reported a tool inventory error")
+			}
+			switch server.RuntimeStatus {
+			case "starting":
+				starting = true
+			case "connected":
+			default:
+				t.Fatalf("unexpected Codex server status %q", server.RuntimeStatus)
+			}
+		}
+		slices.Sort(actual)
+		if !slices.Equal(actual, servers) {
+			t.Fatalf("expected runtime registrations %v", servers)
+		}
+		if !starting {
+			return status
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Codex MCP server still starting after 10s")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func TestCodexProbeStartup(t *testing.T) {
+	const replies = `{"id":1,"result":{"data":[{"name":"doro","runtimeStatus":"starting"}]}}
+{"method":"mcpServer/startupStatus/updated","params":{"name":"doro","status":"ready"}}
+{"id":2,"result":{"data":[{"name":"doro","runtimeStatus":"connected","serverInfo":{"name":"doro"},"tools":{}}]}}`
+	var requests strings.Builder
+	p := codexProbe{h: &modeHost{t: t}, in: json.NewEncoder(&requests), out: json.NewDecoder(strings.NewReader(replies))}
+	if p.checkTools("fixture", []string{"doro"}, codexToolDisabled) {
+		t.Fatal("disabled tool marked callable")
+	}
+	if p.id != 2 || strings.Count(requests.String(), `"method":"mcpServerStatus/list"`) != 2 || !slices.Equal(p.startup, []string{"ready"}) {
+		t.Fatal("expected only two inventory reads and a ready notification")
+	}
+}
+
 // Return true only for a single enabled tool. Never probe a disabled tool
 // by trying to execute it or auto-approving a request.
 func (p *codexProbe) checkTools(thread string, servers []string, state codexState) bool {
 	t := p.h.t
 	t.Helper()
-	var status codexInventory
-	p.call("mcpServerStatus/list", map[string]string{"threadId": thread}, &status)
-	p.h.must(status.validate())
+	status := p.listServers(thread, servers, state)
 	if state == codexDisabled && len(status.Data) == 0 {
 		t.Log("disabled doro absent from runtime inventory")
 		return false
 	}
-	var actual []string
 	for _, server := range status.Data {
-		actual = append(actual, server.Name)
 		instructions, err := codexInstructionsState(server.Instructions)
 		p.h.must(err)
 		switch state {
@@ -452,23 +507,18 @@ func (p *codexProbe) checkTools(thread string, servers []string, state codexStat
 			t.Log("disabled doro has no tools")
 			continue
 		case codexToolDisabled:
-			if server.RuntimeStatus != "connected" || server.ServerInfo.Name != "doro" || server.ToolsError != "" || len(server.Tools) != 0 {
+			if server.ServerInfo.Name != "doro" || len(server.Tools) != 0 {
 				t.Fatal("expected connected doro with run_code filtered out")
 			}
 			t.Log("doro connected, disabled_tools removed run_code")
 			continue
 		}
 		tool := server.Tools["run_code"]
-		if server.RuntimeStatus != "connected" || server.ServerInfo.Name != "doro" ||
-			server.ToolsError != "" || len(server.Tools) != 1 || tool.Name != "run_code" {
-			t.Fatalf("expected connected doro with only run_code, status=%q", server.RuntimeStatus)
+		if server.ServerInfo.Name != "doro" || len(server.Tools) != 1 || tool.Name != "run_code" {
+			t.Fatal("expected connected doro with only run_code")
 		}
 		checkModeDescription(t, "Codex run_code.description", tool.Description, state == codexDeclaredCLI)
 		t.Logf("pre-call: %s connected, run_code listed, instructions in status=%s", server.Name, instructions)
-	}
-	slices.Sort(actual)
-	if !slices.Equal(actual, servers) {
-		t.Fatalf("expected runtime registrations %v", servers)
 	}
 	t.Logf("%s: doro startup=%v", state, p.startup)
 	return state == codexReady || state == codexDeclaredCLI

@@ -47,6 +47,9 @@ func (r *Runtime) captureGlobalHelp(vm *goja.Runtime) {
 	}
 	names := provider.HelpGlobals()
 	for _, name := range names[:min(len(names), maxHelpItems)] {
+		if !r.publicName(name) {
+			continue
+		}
 		prop := r.safeOwnPropDesc(vm, vm.GlobalObject(), name)
 		obj, ok := prop.value.(*goja.Object)
 		if !ok || isJSProxy(obj) {
@@ -58,14 +61,7 @@ func (r *Runtime) captureGlobalHelp(vm *goja.Runtime) {
 		r.recordModuleDoc(obj, moduleDoc{Name: name, Global: true})
 		// A lazy JS facade delegates to the same-named visible module.
 		// Direct host bindings already have docs and take precedence.
-		for _, info := range r.modLoader.cachedAvailable {
-			if info.Kind != "native" || info.Name != name {
-				continue
-			}
-			mod, ok := r.modLoader.reg.LookupNative(name)
-			if !ok || mod == nil {
-				continue
-			}
+		if _, mod, visible := r.modLoader.catalogModule(name); visible && mod != nil {
 			members, _, _ := r.safeOwnPropNames(vm, obj, maxHelpItems)
 			for _, member := range members {
 				fn := hostFunction(mod.Exports[member])

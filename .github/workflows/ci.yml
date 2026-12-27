@@ -31,16 +31,22 @@ jobs:
           set -euo pipefail
 
           # 1. Runtime module (mode/) go.mod guardrails:
-          #    - sole direct dependency must be github.com/dop251/goja
-          #    - all requires (direct + indirect) must stay within the audited goja runtime allowlist
+          #    - direct dependencies must stay limited to the audited JS engine(s)
+          #      (temporarily both goja and moejs during migration #343; #352 removes goja)
+          #    - all requires (direct + indirect) must stay within the audited runtime allowlist
+          expected_mode_direct_deps="$(printf '%s\n' \
+            'github.com/MoeForge/moejs' \
+            'github.com/dop251/goja' | sort)"
           mode_direct_deps="$(cd mode && go mod edit -json | jq -r '.Require[]? | select((.Indirect // false) | not) | .Path' | sort)"
-          if [ "$mode_direct_deps" != "github.com/dop251/goja" ]; then
-            echo "ERROR: mode/go.mod must only directly require github.com/dop251/goja, got:"
+          if [ "$mode_direct_deps" != "$expected_mode_direct_deps" ]; then
+            echo "ERROR: mode/go.mod direct dependencies must only be github.com/MoeForge/moejs and github.com/dop251/goja (during migration), got:"
             echo "$mode_direct_deps"
             exit 1
           fi
 
           allowed_mode_reqs="$(printf '%s\n' \
+            'github.com/MoeForge/moego' \
+            'github.com/MoeForge/moejs' \
             'github.com/dlclark/regexp2/v2' \
             'github.com/dop251/goja' \
             'github.com/go-sourcemap/sourcemap' \
@@ -85,6 +91,11 @@ jobs:
                 grep -E '^github\.com/dop251/goja(/|$)' <<< "$mode_boundary_imports"
                 exit 1
               fi
+              if grep -Eq '^github\.com/MoeForge/moejs(/|$)' <<< "$mode_boundary_imports"; then
+                echo "ERROR: moejs must not be imported directly by mode, mode/internal/session, or mode/internal/modules (GOOS=${goos}, tags=${tags:-none}):"
+                grep -E '^github\.com/MoeForge/moejs(/|$)' <<< "$mode_boundary_imports"
+                exit 1
+              fi
 
               root_deps="$(CGO_ENABLED=0 GOOS="$goos" GOARCH=amd64 go list "${tag_args[@]}" -test -deps ./...)"
               if grep -Eq '^github\.com/dop251/goja_nodejs(/|$)' <<< "$root_deps"; then
@@ -97,6 +108,11 @@ jobs:
               if grep -Eq '^github\.com/dop251/goja(/|$)' <<< "$root_direct_imports"; then
                 echo "ERROR: root CLI packages must not import goja directly (GOOS=${goos}, tags=${tags:-none}):"
                 grep -E '^github\.com/dop251/goja(/|$)' <<< "$root_direct_imports"
+                exit 1
+              fi
+              if grep -Eq '^github\.com/MoeForge/moejs(/|$)' <<< "$root_direct_imports"; then
+                echo "ERROR: root CLI packages must not import moejs directly (GOOS=${goos}, tags=${tags:-none}):"
+                grep -E '^github\.com/MoeForge/moejs(/|$)' <<< "$root_direct_imports"
                 exit 1
               fi
             done

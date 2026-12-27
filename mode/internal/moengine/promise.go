@@ -15,12 +15,13 @@ const promiseReactionJS = `
   const nativeResolve = uncurryThis(NativePromise.resolve);
   const callFn = uncurryThis(Function.prototype.call);
   const reflectConstruct = Reflect.construct;
-  const getProto = Object.getPrototypeOf, species = Symbol.species;
+  const getProto = Object.getPrototypeOf, freezeObj = Object.freeze, species = Symbol.species;
   const reactionGetter = uncurryThis(Object.prototype.__lookupGetter__);
   const noop = () => {};
   const resolvedZero = NativePromise.resolve();
   const internalZeroCtor = createObj(null);
-  internalZeroCtor[species] = function(exec) { exec(noop, noop); };
+  defineProp(internalZeroCtor, species, makeDataDesc(function(exec) { exec(noop, noop); }, false, false, false));
+  freezeObj(internalZeroCtor);
   defineProp(resolvedZero, "constructor", makeDataDesc(internalZeroCtor, false, false, false));
 
   // nativeThenWrap holds a scope-binding wrapper only during the synchronous
@@ -150,7 +151,7 @@ const promiseReactionJS = `
   defineProp(windowGlobal, "Promise", makeDataDesc(PublicPromise, true, false, true));
 
   const publicSpeciesGetter = reactionGetter(PublicPromise, species);
-  subscribeTracked("__init__", PublicPromise, publicSpeciesGetter, resolvedZero, assimilateThenable);
+  subscribeTracked("__init__", PublicPromise, publicSpeciesGetter, resolvedZero, assimilateThenable, internalZeroCtor);
 
   function ordinaryPromise(p) {
     if (!isPromise(p) || getProto(p) !== promiseProto || hasOwn(p, "constructor")) return false;
@@ -233,16 +234,17 @@ type asyncScopeFrame struct {
 // dropJobs clears the microtask queue after another turn interrupts, surviving
 // turns' already-settled sources are replayed in ascending registration order.
 type pendingReaction struct {
-	id          uint64
-	source      weak.Pointer[moejs.Object]
-	origin      asyncScope
-	onFulfilled *moejs.Object
-	onRejected  *moejs.Object
-	deliver     func(moejs.Value, bool)
-	queued      bool // retired from pendingSubs / already queued for replay
-	started     bool // execution has started (strict at-most-once guard)
-	tracked     bool
-	microtask   bool
+	id           uint64
+	source       weak.Pointer[moejs.Object]
+	strongSource *moejs.Object // non-nil only for direct observers with no native reaction pinning source
+	origin       asyncScope
+	onFulfilled  *moejs.Object
+	onRejected   *moejs.Object
+	deliver      func(moejs.Value, bool)
+	queued       bool // retired from pendingSubs / already queued for replay
+	started      bool // execution has started (strict at-most-once guard)
+	tracked      bool
+	microtask    bool
 }
 
 func (l *EventLoop) hasContinuations() bool {
@@ -275,6 +277,7 @@ func (l *EventLoop) retireReaction(sub *pendingReaction) {
 		return
 	}
 	sub.queued = true
+	sub.strongSource = nil
 	delete(l.pendingSubs, sub.id)
 	if sub.tracked && sub.origin.hosts != nil {
 		l.mu.Lock()
@@ -352,6 +355,9 @@ func (r *Runtime) subscribeTracked(rlm *moejs.Realm, _ moejs.Value, args []moejs
 			if v := moejs.Arg(args, 4); v.IsObject() {
 				l.assimilateThenable = v.AsObject()
 			}
+			if v := moejs.Arg(args, 5); v.IsObject() {
+				l.internalZeroCtor = v.AsObject()
+			}
 			return moejs.Undefined(), nil
 		case "__internal__":
 			return moejs.Bool(l.internalThenDepth > 0), nil
@@ -383,7 +389,7 @@ func (r *Runtime) subscribeTracked(rlm *moejs.Realm, _ moejs.Value, args []moejs
 	origin := asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts, reload: l.execScope.reload}
 	tracked := false
 	l.mu.Lock()
-	if origin.hosts != nil && !l.isScopeCanceledLocked(origin.id) && !origin.isReloadAborted() {
+	if origin.hosts != nil && !l.isScopeCanceledLocked(origin.id) {
 		origin.hosts.reactions++
 		l.pendingReactions++
 		tracked = true
@@ -406,14 +412,14 @@ func (r *Runtime) subscribeTracked(rlm *moejs.Realm, _ moejs.Value, args []moejs
 			if !l.claimReactionExecution(sub) {
 				return moejs.Undefined(), nil
 			}
-			if l.IsScopeCanceled(sub.origin.id) || sub.origin.isReloadAborted() {
+			if l.IsScopeCanceled(sub.origin.id) {
 				return moejs.Undefined(), nil
 			}
 			l.noteBatchScope(sub.origin.id)
 			var out moejs.Value
 			var callErr error
 			l.withAsyncScope(sub.origin, func() {
-				if l.currentScopeCanceled() || sub.origin.isReloadAborted() {
+				if l.currentScopeCanceled() {
 					return
 				}
 				out, callErr = l.callWithDepthLimit(func() (moejs.Value, error) {
@@ -456,7 +462,7 @@ func (r *Runtime) wrapNativeReactionPair(rlm *moejs.Realm, okVal, failVal, sourc
 
 	tracked := false
 	l.mu.Lock()
-	if origin.hosts != nil && !l.isScopeCanceledLocked(origin.id) && !origin.isReloadAborted() {
+	if origin.hosts != nil && !l.isScopeCanceledLocked(origin.id) {
 		origin.hosts.reactions++
 		l.pendingReactions++
 		tracked = true
@@ -480,14 +486,14 @@ func (r *Runtime) wrapNativeReactionPair(rlm *moejs.Realm, okVal, failVal, sourc
 			if !l.claimReactionExecution(sub) {
 				return l.pendingPromise(), nil
 			}
-			if l.IsScopeCanceled(origin.id) || origin.isReloadAborted() {
+			if l.IsScopeCanceled(origin.id) {
 				return l.pendingPromise(), nil
 			}
 			l.noteBatchScope(origin.id)
 			var out moejs.Value
 			var callErr error
 			l.withAsyncScope(origin, func() {
-				if l.currentScopeCanceled() || origin.isReloadAborted() {
+				if l.currentScopeCanceled() {
 					out = l.pendingPromise()
 					return
 				}
@@ -564,6 +570,121 @@ func (r *Runtime) wrapNativeReactionPair(rlm *moejs.Realm, okVal, failVal, sourc
 	return objVal(rlm.NewArrayFromSlice([]moejs.Value{outOk, outFail, objVal(bindResolvers)}))
 }
 
+// subscribeTrackedWithBridge wraps (okVal, badVal) with full pendingSubs,
+// pendingReactions, at-most-once claiming, and consumeReactionInterrupt
+// tracking, invokes attachNative(wrappedOk, wrappedBad) to attach the native
+// reaction (e.g. with reload_settlement.go's temporary Symbol.species bridge),
+// and registers derived (resFn, rejFn) resolvers for dropJobs recovery.
+func (r *Runtime) subscribeTrackedWithBridge(
+	rlm *moejs.Realm,
+	pVal, okVal, badVal moejs.Value,
+	attachNative func(wrappedOk, wrappedBad moejs.Value) (derived moejs.Value, resFn, rejFn *moejs.Object, err error),
+) (moejs.Value, error) {
+	l := r.loop
+	source := nativePromise(pVal)
+	origin := asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts, reload: l.execScope.reload}
+
+	tracked := false
+	l.mu.Lock()
+	if origin.hosts != nil && !l.isScopeCanceledLocked(origin.id) {
+		origin.hosts.reactions++
+		l.pendingReactions++
+		tracked = true
+	}
+	l.mu.Unlock()
+
+	l.nextSubID++
+	sub := &pendingReaction{
+		id:      l.nextSubID,
+		source:  weak.Make(source),
+		origin:  origin,
+		tracked: tracked,
+	}
+
+	wrapHandler := func(v moejs.Value, rethrowDefault bool) *moejs.Object {
+		var target *moejs.Object
+		if isCallable(v) {
+			target = v.AsObject()
+		}
+		return makeHostFunc(rlm, "bridgedReaction", 1, func(rm *moejs.Realm, _ moejs.Value, rArgs []moejs.Value) (moejs.Value, error) {
+			if !l.claimReactionExecution(sub) {
+				return l.pendingPromise(), nil
+			}
+			if l.IsScopeCanceled(origin.id) {
+				return l.pendingPromise(), nil
+			}
+			l.noteBatchScope(origin.id)
+			val := moejs.Arg(rArgs, 0)
+			if target == nil {
+				if rethrowDefault {
+					return moejs.Undefined(), &moejs.Exception{Value: val}
+				}
+				return val, nil
+			}
+			var out moejs.Value
+			var callErr error
+			l.withAsyncScope(origin, func() {
+				if l.currentScopeCanceled() {
+					out = l.pendingPromise()
+					return
+				}
+				out, callErr = l.callWithDepthLimit(func() (moejs.Value, error) {
+					return rm.CallObject(target, moejs.Undefined(), rArgs)
+				})
+				if isSoftInterrupt(callErr) && l.consumeReactionInterrupt(origin.id) {
+					out = l.pendingPromise()
+					callErr = nil
+				}
+			})
+			return out, callErr
+		})
+	}
+
+	okObj := wrapHandler(okVal, false)
+	badObj := wrapHandler(badVal, true)
+	sub.onFulfilled = okObj
+	sub.onRejected = badObj
+
+	derived, resFn, rejFn, err := attachNative(objVal(okObj), objVal(badObj))
+	if err != nil {
+		l.retireReaction(sub)
+		return moejs.Undefined(), err
+	}
+	if source != nil && l.pendingSubs != nil && !sub.queued && !sub.started {
+		sub.deliver = func(val moejs.Value, rejected bool) {
+			fn := okObj
+			if rejected {
+				fn = badObj
+			}
+			if fn == nil {
+				return
+			}
+			rm := l.realm
+			rm.HoldJobs()
+			out, callErr := rm.CallObject(fn, moejs.Undefined(), []moejs.Value{val})
+			var settleErr error
+			if callErr == nil {
+				if resFn != nil {
+					_, settleErr = rm.CallObject(resFn, moejs.Undefined(), []moejs.Value{out})
+				}
+			} else if ex, ok := callErr.(*moejs.Exception); ok {
+				if rejFn != nil {
+					_, settleErr = rm.CallObject(rejFn, moejs.Undefined(), []moejs.Value{ex.Value})
+				}
+			} else {
+				settleErr = callErr
+			}
+			l.clearExecScopeForDrain()
+			settleErr = rm.ReleaseJobs(settleErr)
+			if settleErr != nil && !isSoftInterrupt(settleErr) && l.onAsyncError != nil {
+				l.onAsyncError(origin.id, settleErr)
+			}
+		}
+		l.pendingSubs[sub.id] = sub
+	}
+	return derived, nil
+}
+
 // wrapScopedResolver wraps a derived capability's resolve/reject function created
 // inside non-ordinary nativeThen so thenable inspection and adoption execute in
 // the registering turn's asyncScope without leaving scope dangling afterward.
@@ -576,13 +697,13 @@ func (r *Runtime) wrapScopedResolver(rlm *moejs.Realm, fnVal moejs.Value) moejs.
 	origin := asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts, reload: l.execScope.reload}
 
 	wrapped := makeHostFunc(rlm, "scopedResolver", 1, func(rm *moejs.Realm, _ moejs.Value, rArgs []moejs.Value) (moejs.Value, error) {
-		if l.IsScopeCanceled(origin.id) || origin.isReloadAborted() {
+		if l.IsScopeCanceled(origin.id) {
 			return moejs.Undefined(), nil
 		}
 		var out moejs.Value
 		var callErr error
 		l.withAsyncScope(origin, func() {
-			if l.currentScopeCanceled() || origin.isReloadAborted() {
+			if l.currentScopeCanceled() {
 				return
 			}
 			out, callErr = rm.CallObject(target, moejs.Undefined(), rArgs)
@@ -598,7 +719,7 @@ func (l *EventLoop) registerDirectObserver(source *moejs.Object, origin asyncSco
 	}
 	tracked := false
 	l.mu.Lock()
-	if origin.hosts != nil && !l.isScopeCanceledLocked(origin.id) && !origin.isReloadAborted() {
+	if origin.hosts != nil && !l.isScopeCanceledLocked(origin.id) {
 		origin.hosts.reactions++
 		l.pendingReactions++
 		tracked = true
@@ -607,11 +728,12 @@ func (l *EventLoop) registerDirectObserver(source *moejs.Object, origin asyncSco
 
 	l.nextSubID++
 	sub := &pendingReaction{
-		id:      l.nextSubID,
-		source:  weak.Make(source),
-		origin:  origin,
-		deliver: deliver,
-		tracked: tracked,
+		id:           l.nextSubID,
+		source:       weak.Make(source),
+		strongSource: source, // pin source until settled/delivered or canceled since no native reaction holds it
+		origin:       origin,
+		deliver:      deliver,
+		tracked:      tracked,
 	}
 	l.pendingSubs[sub.id] = sub
 	return sub
@@ -645,11 +767,13 @@ func (l *EventLoop) recoverDroppedReactions() {
 	}
 	for id, sub := range l.pendingSubs {
 		if sub.queued || sub.started {
+			sub.strongSource = nil
 			delete(l.pendingSubs, id)
 			continue
 		}
-		if l.isScopeCanceledLocked(sub.origin.id) || sub.origin.isReloadAborted() {
+		if l.isScopeCanceledLocked(sub.origin.id) {
 			sub.queued = true
+			sub.strongSource = nil
 			delete(l.pendingSubs, id)
 			decrementLocked(sub)
 			continue
@@ -663,7 +787,10 @@ func (l *EventLoop) recoverDroppedReactions() {
 			ready = append(ready, dropped{sub: sub, state: moejs.PromiseFulfilled, result: moejs.Undefined()})
 			continue
 		}
-		p := sub.source.Value()
+		p := sub.strongSource
+		if p == nil {
+			p = sub.source.Value()
+		}
 		if p == nil {
 			sub.queued = true
 			delete(l.pendingSubs, id)
@@ -678,6 +805,7 @@ func (l *EventLoop) recoverDroppedReactions() {
 		// whose reaction never started was either dropped by dropJobs or registered
 		// via a direct observer to avoid re-reading a custom constructor getter.
 		sub.queued = true
+		sub.strongSource = nil
 		delete(l.pendingSubs, id)
 		decrementLocked(sub)
 		ready = append(ready, dropped{sub: sub, state: state, result: result})
@@ -692,7 +820,7 @@ func (l *EventLoop) recoverDroppedReactions() {
 	for _, item := range ready {
 		sub, state, result := item.sub, item.state, item.result
 		l.enqueueAwaitJob(func(vm *moejs.Runtime) {
-			if sub.started || l.IsScopeCanceled(sub.origin.id) || sub.origin.isReloadAborted() {
+			if sub.started || l.IsScopeCanceled(sub.origin.id) {
 				return
 			}
 			rlm := vm.Realm()
@@ -700,7 +828,7 @@ func (l *EventLoop) recoverDroppedReactions() {
 				// Note: wrapNativeReactionPair's deliver calls okObj/failObj which
 				// claims sub.started itself; direct observers claim sub.started here.
 				l.withAsyncScope(sub.origin, func() {
-					if l.currentScopeCanceled() || sub.origin.isReloadAborted() {
+					if l.currentScopeCanceled() {
 						return
 					}
 					sub.deliver(result, state == moejs.PromiseRejected)
@@ -840,21 +968,18 @@ func (r *Runtime) fulfillWithoutSecondThen(vm *moejs.Runtime, resolveFn *moejs.O
 	return err
 }
 
-func (r *Runtime) settleResolvedAwaitValue(vm *moejs.Runtime, resolve func(moejs.Value) error, val moejs.Value) error {
-	if !val.IsObject() {
-		return resolve(val)
+// settleResolvedAwaitValueFn settles an internal await resolver with val while
+// HoldJobs is active, temporarily suppressing any "then" property on val so
+// plain objects and mutated then properties are never re-read or re-assimilated
+// before the awaiting async function resumes and observes the restored object.
+func (r *Runtime) settleResolvedAwaitValueFn(vm *moejs.Runtime, resFn *moejs.Object, val moejs.Value) error {
+	if val.IsObject() {
+		if restore := r.suppressThenProp(vm, val.AsObject(), true); restore != nil {
+			defer restore()
+		}
 	}
-	restore := r.suppressThenProp(vm, val.AsObject(), true)
-	if restore == nil {
-		return resolve(val)
-	}
-	// Hold microtasks while resolving so obj's original "then" property is
-	// restored before the awaiting async function resumes and observes obj.
-	rlm := vm.Realm()
-	rlm.HoldJobs()
-	err := resolve(val)
-	restore()
-	return rlm.ReleaseJobs(err)
+	_, err := vm.Realm().CallObject(resFn, moejs.Undefined(), []moejs.Value{val})
+	return err
 }
 
 func (r *Runtime) resolvePromiseValue(rlm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
@@ -925,11 +1050,41 @@ func (out *awaitCompletion) box(rlm *moejs.Realm) moejs.Value {
 	return objVal(box)
 }
 
-func (r *Runtime) privateAwaitPromise(vm *moejs.Runtime, v moejs.Value) moejs.Value {
-	if v.IsObject() {
-		_ = defineDataProp(vm.Realm(), v.AsObject(), "constructor", objVal(r.promiseCtor), false, false, false)
+// shieldInternalPromise sets a private, unexposed Promise's constructor to the
+// frozen null-proto internalZeroCtor (never r.promiseCtor) so subscribing via
+// native promiseThen never invokes user-mutated Promise[Symbol.species] and
+// never exposes NativePromise to user JavaScript.
+func (r *Runtime) shieldInternalPromise(vm *moejs.Runtime, obj *moejs.Object) {
+	if obj == nil || r.loop.internalZeroCtor == nil {
+		return
 	}
-	return v
+	_ = defineDataProp(vm.Realm(), obj, "constructor", objVal(r.loop.internalZeroCtor), false, false, false)
+}
+
+// newPrivateAwaitGate returns a sealed null-prototype thenable for `await`.
+// It has no prototype and no `constructor` property (so calling
+// `globalThis["<doro:await>"](x).constructor` returns undefined and can never
+// leak NativePromise or be poisoned via Promise.prototype / Symbol.species).
+func (r *Runtime) newPrivateAwaitGate(rlm *moejs.Realm, onAttach func(resolveFn, rejectFn *moejs.Object)) moejs.Value {
+	gate := rlm.NewObjectWithProto(nil)
+	attached := false
+	thenFn := makeHostFunc(rlm, "then", 2, func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		if attached {
+			return moejs.Undefined(), nil
+		}
+		resVal := moejs.Arg(args, 0)
+		rejVal := moejs.Arg(args, 1)
+		if !isCallable(resVal) || !isCallable(rejVal) {
+			return moejs.Undefined(), nil
+		}
+		attached = true
+		if onAttach != nil {
+			onAttach(resVal.AsObject(), rejVal.AsObject())
+		}
+		return moejs.Undefined(), nil
+	})
+	_ = defineDataProp(rlm, gate, "then", objVal(thenFn), false, false, false)
+	return objVal(gate)
 }
 
 func (r *Runtime) makeAwaitGuard(vm *moejs.Runtime) moejs.Value {
@@ -938,7 +1093,7 @@ func (r *Runtime) makeAwaitGuard(vm *moejs.Runtime) moejs.Value {
 		return r.gateAwait(vm, moejs.Arg(args, 0), toBoolean(moejs.Arg(args, 1)))
 	})
 	resume := makeHostFunc(rlm, "resume", 1, func(rm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
-		if r.loop.currentScopeCanceled() || r.loop.reloadAborted() {
+		if r.loop.currentScopeCanceled() {
 			return moejs.Undefined(), nil
 		}
 		val := moejs.Arg(args, 0)
@@ -967,14 +1122,14 @@ func (r *Runtime) makeAwaitGuard(vm *moejs.Runtime) moejs.Value {
 }
 
 func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume bool) (moejs.Value, error) {
-	if r.loop.currentScopeCanceled() || r.loop.reloadAborted() {
-		return r.privateAwaitPromise(vm, r.loop.pendingPromise()), nil
+	rlm := vm.Realm()
+	if r.loop.currentScopeCanceled() {
+		return r.newPrivateAwaitGate(rlm, nil), nil
 	}
 	origin := r.loop.execScope
 	if origin.id == 0 && origin.hosts == nil {
 		return arg, nil
 	}
-	rlm := vm.Realm()
 
 	var (
 		srcVal              moejs.Value
@@ -995,9 +1150,7 @@ func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume boo
 		}
 		srcVal = res
 		srcObj = nativePromise(res)
-		if srcObj != nil {
-			_ = defineDataProp(rlm, srcObj, "constructor", objVal(r.promiseCtor), false, false, false)
-		}
+		r.shieldInternalPromise(vm, srcObj)
 	} else {
 		ctorKind, _, ctorDesc := r.lookupProp(vm, p, "constructor")
 		switch ctorKind {
@@ -1016,7 +1169,7 @@ func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume boo
 				srcVal = res
 				srcObj = nativePromise(res)
 				if srcObj != nil && srcObj != p {
-					_ = defineDataProp(rlm, srcObj, "constructor", objVal(r.promiseCtor), false, false, false)
+					r.shieldInternalPromise(vm, srcObj)
 				}
 			}
 		case thenPropMissing:
@@ -1027,7 +1180,7 @@ func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume boo
 			srcVal = res
 			srcObj = nativePromise(res)
 			if srcObj != nil && srcObj != p {
-				_ = defineDataProp(rlm, srcObj, "constructor", objVal(r.promiseCtor), false, false, false)
+				r.shieldInternalPromise(vm, srcObj)
 			}
 		case thenPropAccessor, thenPropProxy:
 			// Read constructor ONCE to match ECMAScript PromiseResolve.
@@ -1047,7 +1200,7 @@ func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume boo
 				srcVal = res
 				srcObj = nativePromise(res)
 				if srcObj != nil && srcObj != p {
-					_ = defineDataProp(rlm, srcObj, "constructor", objVal(r.promiseCtor), false, false, false)
+					r.shieldInternalPromise(vm, srcObj)
 				}
 			} else {
 				res, err := rlm.CallObject(r.promiseResolve, objVal(r.promiseCtor), []moejs.Value{arg})
@@ -1071,43 +1224,76 @@ func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume boo
 		}
 	}
 
-	gatedVal, resolve, reject := vm.NewPromise()
-	r.privateAwaitPromise(vm, gatedVal)
+	type gateState struct {
+		attached  bool
+		ready     bool
+		scheduled bool
+		val       moejs.Value
+		rejected  bool
+		resFn     *moejs.Object
+		rejFn     *moejs.Object
+	}
+	gs := &gateState{}
 
-	enqueueGatedSettlement := func(val moejs.Value, rejected bool) {
-		if r.loop.onAwaitObserver != nil {
-			r.loop.onAwaitObserver(origin.id)
-		}
-		if r.loop.IsScopeCanceled(origin.id) || origin.isReloadAborted() {
+	scheduleResumption := func() {
+		if gs.scheduled || !gs.attached || !gs.ready {
 			return
 		}
+		if r.loop.IsScopeCanceled(origin.id) {
+			return
+		}
+		gs.scheduled = true
+		val, rejected := gs.val, gs.rejected
+		resFn, rejFn := gs.resFn, gs.rejFn
 		r.loop.enqueueAwaitJob(func(vm *moejs.Runtime) {
-			if r.loop.IsScopeCanceled(origin.id) || origin.isReloadAborted() {
+			if r.loop.IsScopeCanceled(origin.id) {
 				return
 			}
 			rm := vm.Realm()
 			r.loop.withAsyncScope(origin, func() {
-				if r.loop.currentScopeCanceled() || origin.isReloadAborted() {
+				if r.loop.currentScopeCanceled() {
 					return
 				}
-				// Attach a post-resumption sentinel reaction AFTER the awaiting
-				// asyncFrame on gatedVal so l.execScope is immediately cleared
-				// before any subsequent microtasks (such as untracked dynamic eval
-				// continuations woken by the resumed async function) can run.
-				clearFn := makeHostFunc(rm, "awaitExit", 1, func(_ *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
+				// Queue a post-resumption sentinel microtask via MoeJS's native
+				// queueMicrotask right after settling the private await promise
+				// while HoldJobs is active. Because the job queue is empty at
+				// awaitJob entry, this guarantees FIFO order [af, clearFn] without
+				// touching user-mutable Promise.prototype / Symbol.species:
+				//   1. af resumes with l.execScope == origin.
+				//   2. clearFn runs next and clears l.execScope to unattributed ({}).
+				//   3. Any untracked dynamic eval/Function microtask woken by af
+				//      runs after clearFn with unattributed scope.
+				clearFn := makeHostFunc(rm, "awaitExit", 0, func(_ *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
 					r.loop.clearExecScopeForDrain()
 					return moejs.Undefined(), nil
 				})
-				_, _ = rm.CallObject(r.promiseThen, gatedVal, []moejs.Value{objVal(clearFn), objVal(clearFn)})
 
+				rm.HoldJobs()
 				var err error
 				if checksResume {
-					err = resolve((&awaitCompletion{value: val, rejected: rejected}).box(rm))
+					_, err = rm.CallObject(resFn, moejs.Undefined(), []moejs.Value{(&awaitCompletion{value: val, rejected: rejected}).box(rm)})
 				} else if rejected {
-					err = reject(val)
+					_, err = rm.CallObject(rejFn, moejs.Undefined(), []moejs.Value{val})
 				} else {
-					err = r.settleResolvedAwaitValue(vm, resolve, val)
+					err = r.settleResolvedAwaitValueFn(vm, resFn, val)
 				}
+				var qErr error
+				if err == nil {
+					if r.loop.nativeQueueMicrotask != nil {
+						_, qErr = rm.CallObject(r.loop.nativeQueueMicrotask, moejs.Undefined(), []moejs.Value{objVal(clearFn)})
+					} else if r.loop.resolvedZero != nil {
+						_, qErr = rm.CallObject(r.promiseThen, objVal(r.loop.resolvedZero), []moejs.Value{objVal(clearFn), objVal(clearFn)})
+					}
+				}
+				if err != nil || qErr != nil {
+					// Never drain microtasks with origin still active if settling
+					// or attaching awaitExit failed.
+					r.loop.clearExecScopeForDrain()
+				}
+				if err == nil {
+					err = qErr
+				}
+				err = rm.ReleaseJobs(err)
 				if err != nil && !isSoftInterrupt(err) {
 					r.reportAsyncError(origin.id, err)
 				}
@@ -1115,12 +1301,35 @@ func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume boo
 		})
 	}
 
+	gatedVal := r.newPrivateAwaitGate(rlm, func(resFn, rejFn *moejs.Object) {
+		gs.attached = true
+		gs.resFn = resFn
+		gs.rejFn = rejFn
+		scheduleResumption()
+	})
+
+	enqueueGatedSettlement := func(val moejs.Value, rejected bool) {
+		if r.loop.onAwaitObserver != nil {
+			r.loop.onAwaitObserver(origin.id)
+		}
+		if r.loop.IsScopeCanceled(origin.id) {
+			return
+		}
+		if gs.ready {
+			return
+		}
+		gs.ready = true
+		gs.val = val
+		gs.rejected = rejected
+		scheduleResumption()
+	}
+
 	if alreadySettled {
 		tickSrc := objVal(r.loop.resolvedZero)
 		if r.loop.resolvedZero == nil {
 			p, res, _ := vm.NewPromise()
 			_ = res(moejs.Undefined())
-			r.privateAwaitPromise(vm, p)
+			r.shieldInternalPromise(vm, nativePromise(p))
 			tickSrc = p
 		}
 		val, rej := settledVal, settledRejected
@@ -1140,8 +1349,9 @@ func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume boo
 
 	if skipNativeThenOnSrc {
 		// Pending ClassPromise with custom constructor accessor or mutated
-		// Promise[Symbol.species]: observe via pendingSubs without invoking
-		// native promiseThen (which would trigger an extra constructor/species read).
+		// Promise[Symbol.species]: observe via pendingSubs (strongly pinned until
+		// settled/canceled) without invoking native promiseThen (which would
+		// trigger an extra constructor/species read).
 		var directSub *pendingReaction
 		directSub = r.loop.registerDirectObserver(srcObj, origin, func(val moejs.Value, rejected bool) {
 			if !r.loop.claimReactionExecution(directSub) {

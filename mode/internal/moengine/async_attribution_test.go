@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -525,6 +526,32 @@ func TestCrossTurnAttribution_AwaitValuesAndExceptions(t *testing.T) {
 	}
 }
 
+// installRawScopeRecorder installs a bare VM native helper `globalThis.__recordScope`
+// (bypassing HostFunc admission checks) so unattributed dynamic eval/Function tests
+// can inspect raw EventLoop execScope even when HostFunc rejects unattributed calls.
+func installRawScopeRecorder(t *testing.T, rt *Runtime, trace *[]scopeTraceEntry, mu *sync.Mutex) {
+	t.Helper()
+	if err := rt.loop.RunSync(func(vm *moejs.Runtime) {
+		rlm := vm.Realm()
+		fn := makeHostFunc(rlm, "__recordScope", 1, func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+			tag := ""
+			if len(args) > 0 && !args[0].IsUndefined() {
+				tag = safeValueString(args[0])
+			}
+			sc := rt.loop.CurrentExecScope()
+			hasHL := rt.loop.execScope.hosts != nil
+			bg := rt.loop.IsBackgroundExecution()
+			mu.Lock()
+			*trace = append(*trace, scopeTraceEntry{tag: tag, scope: sc, hasHL: hasHL, bg: bg})
+			mu.Unlock()
+			return moejs.Int(sc), nil
+		})
+		_ = defineGlobalProp(rlm, "__recordScope", objVal(fn))
+	}); err != nil {
+		t.Fatalf("installRawScopeRecorder: %v", err)
+	}
+}
+
 // TestCrossTurnAttribution_DynamicEvalUnattributedIsolation verifies the CRITICAL
 // security invariant: untracked native `await` continuations inside dynamic `eval`
 // (including adversarial custom thenables) MUST run unattributed (id==0, hosts==nil)
@@ -533,9 +560,12 @@ func TestCrossTurnAttribution_AwaitValuesAndExceptions(t *testing.T) {
 func TestCrossTurnAttribution_DynamicEvalUnattributedIsolation(t *testing.T) {
 	r, trace, mu, guardedCalls := installScopeProbe(t, RuntimeOptions{})
 	defer r.Close()
+	installRawScopeRecorder(t, r, trace, mu)
 
 	// Turn 1: create dynamic eval native awaits (on shared Promise, custom thenable, and sleep)
-	// plus an explicit `.then` inside eval.
+	// plus an explicit `.then` inside eval. Uses raw `__recordScope` to observe raw execScope
+	// without tripping HostFunc admission checks, and `probe.guarded` (real HostFunc) to assert
+	// unattributed host dispatch is rejected with 0 Go invocations.
 	mustEval(t, r, `
 		const probe = require("probe");
 		let releaseShared, triggerCustom;
@@ -545,20 +575,20 @@ func TestCrossTurnAttribution_DynamicEvalUnattributedIsolation(t *testing.T) {
 		const evalResults = {};
 
 		// Untracked native await on shared Promise inside dynamic eval.
-		const evalShared = eval("(async () => { await shared; evalResults.sharedScope = probe.record('eval-shared'); try { probe.guarded('eval-shared'); evalResults.sharedGuarded = 'allowed'; } catch (e) { evalResults.sharedGuarded = 'rejected'; } })()");
+		const evalShared = eval("(async () => { await shared; evalResults.sharedScope = __recordScope('eval-shared'); try { probe.guarded('eval-shared'); evalResults.sharedGuarded = 'allowed'; } catch (e) { evalResults.sharedGuarded = 'rejected'; } })()");
 
 		// Adversarial untracked native await on custom thenable inside dynamic eval.
-		const evalCustom = eval("(async () => { await customThenable; evalResults.customScope = probe.record('eval-custom'); try { probe.guarded('eval-custom'); evalResults.customGuarded = 'allowed'; } catch (e) { evalResults.customGuarded = 'rejected'; } })()");
+		const evalCustom = eval("(async () => { await customThenable; evalResults.customScope = __recordScope('eval-custom'); try { probe.guarded('eval-custom'); evalResults.customGuarded = 'allowed'; } catch (e) { evalResults.customGuarded = 'rejected'; } })()");
 
 		// Dynamic Function constructor untracked native await on shared Promise.
-		const dynFn = new Function("p", "probe", "evalResults", "return (async () => { await p; evalResults.fnScope = probe.record('fn-shared'); try { probe.guarded('fn-shared'); evalResults.fnGuarded = 'allowed'; } catch (e) { evalResults.fnGuarded = 'rejected'; } })()");
+		const dynFn = new Function("p", "probe", "evalResults", "return (async () => { await p; evalResults.fnScope = __recordScope('fn-shared'); try { probe.guarded('fn-shared'); evalResults.fnGuarded = 'allowed'; } catch (e) { evalResults.fnGuarded = 'rejected'; } })()");
 		const evalDynFn = dynFn(shared, probe, evalResults);
 
 		// Untracked native await on sleep inside dynamic eval.
-		const evalSleep = eval("(async () => { await sleepP; evalResults.sleepScope = probe.record('eval-sleep'); try { probe.guarded('eval-sleep'); evalResults.sleepGuarded = 'allowed'; } catch (e) { evalResults.sleepGuarded = 'rejected'; } })()");
+		const evalSleep = eval("(async () => { await sleepP; evalResults.sleepScope = __recordScope('eval-sleep'); try { probe.guarded('eval-sleep'); evalResults.sleepGuarded = 'allowed'; } catch (e) { evalResults.sleepGuarded = 'rejected'; } })()");
 
 		// Explicit .then inside dynamic eval goes through wrapped Promise.prototype.then -> Turn 1!
-		const evalExplicitThen = eval("shared.then(() => { evalResults.thenScope = probe.record('eval-then'); evalResults.thenGuarded = probe.guarded('eval-then'); })");
+		const evalExplicitThen = eval("shared.then(() => { evalResults.thenScope = __recordScope('eval-then'); evalResults.thenGuarded = probe.guarded('eval-then'); })");
 	`, nil)
 
 	// Turn 2: settle shared & customThenable (also running a local `await 0` to verify
@@ -1019,5 +1049,274 @@ func TestCrossTurnAttribution_StringTimerArgsAndTinyStackLimit(t *testing.T) {
 	`, nil)
 	if res.Value != int64(1) {
 		t.Fatalf("string timer delay/id result = %#v, want 1", res.Value)
+	}
+}
+
+// TestCrossTurnAttribution_AwaitGuardDoesNotLeakNativePromise reproduces the
+// security audit probe: inspecting `globalThis["<doro:await>"](1).constructor`
+// must never leak NativePromise (r.promiseCtor), and poisoning Promise /
+// Symbol.species / Promise.prototype.then / Object.prototype.then cannot
+// bypass awaitExit or let an untracked dynamic eval continuation borrow the
+// resumed turn's authorization.
+func TestCrossTurnAttribution_AwaitGuardDoesNotLeakNativePromise(t *testing.T) {
+	r, trace, mu, guardedCalls := installScopeProbe(t, RuntimeOptions{})
+	defer r.Close()
+	installRawScopeRecorder(t, r, trace, mu)
+
+	// Turn 1: probe `<doro:await>(1)` and register an untracked dynamic eval waiting on customThenable.
+	mustEval(t, r, `
+		const probe = require("probe");
+		const g = globalThis["<doro:await>"](1);
+		const leakedCtor = g.constructor;
+		const proto = Object.getPrototypeOf(g);
+		let triggerCustom;
+		const customThenable = { then(res) { triggerCustom = res; } };
+		const exploit = {};
+		const evalTask = eval("(async () => { await customThenable; exploit.scope = __recordScope('poison-eval'); try { probe.guarded('poison-eval'); exploit.guarded = 'allowed'; } catch (e) { exploit.guarded = 'rejected'; } })()");
+	`, nil)
+
+	// Turn 2: poison Promise[Symbol.species], Promise.prototype.then,
+	// Object.prototype.then, and globalThis.queueMicrotask right before
+	// `await sleep(5)`, wake evalTask inside the resumed await, and verify
+	// awaitExit still clears execScope before evalTask runs.
+	res := mustEval(t, r, `
+		await sleep(1);
+		const origSpecies = Object.getOwnPropertyDescriptor(Promise, Symbol.species);
+		const origThen = Promise.prototype.then;
+		const origQM = globalThis.queueMicrotask;
+		const p = sleep(5);
+		Object.defineProperty(Promise, Symbol.species, { get() { throw new Error("poison-species"); } });
+		Promise.prototype.then = function() { throw new Error("poison-then"); };
+		Object.prototype.then = function() { throw new Error("poison-obj-then"); };
+		globalThis.queueMicrotask = function() { throw new Error("poison-qm"); };
+		try {
+			await p;
+			triggerCustom("wake");
+		} finally {
+			Object.defineProperty(Promise, Symbol.species, origSpecies);
+			Promise.prototype.then = origThen;
+			delete Object.prototype.then;
+			globalThis.queueMicrotask = origQM;
+		}
+		await evalTask;
+		const turn2Scope = probe.guarded("turn2");
+		({
+			ctorIsUndefined: leakedCtor === undefined,
+			protoIsNull: proto === null,
+			evalScope: exploit.scope,
+			evalGuarded: exploit.guarded,
+			turn2Scope,
+		})
+	`, nil)
+
+	m := res.Value.(map[string]any)
+	if m["ctorIsUndefined"] != true || m["protoIsNull"] != true {
+		t.Fatalf("await gate leaked constructor/prototype: %+v", m)
+	}
+	if m["evalScope"] != int64(0) || m["evalGuarded"] != "rejected" {
+		t.Fatalf("untracked eval borrowed scope after species poison: %+v", m)
+	}
+	if m["turn2Scope"] != int64(2) || guardedCalls.Load() != 1 {
+		t.Fatalf("unexpected turn2Scope/guardedCalls: %+v calls=%d", m, guardedCalls.Load())
+	}
+}
+
+// TestCrossTurnAttribution_DirectObserverPinnedAcrossGC verifies that awaiting
+// a pending Promise via registerDirectObserver (custom constructor accessor)
+// keeps the source Promise strongly pinned until settled so GC cannot collect
+// it and hang the awaiting turn.
+func TestCrossTurnAttribution_DirectObserverPinnedAcrossGC(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	// Create a pending Promise with an own constructor getter, drop all JS refs
+	// to the Promise after passing it into `await`, settle from a timer, and force GC.
+	var evalRes ExecResult
+	var evalErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		evalRes, evalErr = r.Eval(ctx, `
+			let release;
+			let reads = 0;
+			function makeProm() {
+				const p = new Promise(res => { release = res; });
+				Object.defineProperty(p, "constructor", {
+					get() { reads++; return Promise; }
+				});
+				return p;
+			}
+			setTimeout(() => {
+				const r = release;
+				release = null;
+				r("pinned-ok");
+			}, 15);
+			let out;
+			out = await makeProm();
+			out + "|" + reads
+		`, nil)
+	}()
+
+	// Aggressively trigger GC while the direct observer is pending and settling.
+	for range 5 {
+		runtime.GC()
+		time.Sleep(5 * time.Millisecond)
+	}
+	<-done
+	if evalErr != nil {
+		t.Fatalf("direct observer await failed: %v", evalErr)
+	}
+	if evalRes.Value != "pinned-ok|1" {
+		t.Fatalf("direct observer result = %#v, want pinned-ok|1", evalRes.Value)
+	}
+}
+
+// TestCrossTurnAttribution_SubscribeTrackedWithBridgeRecovery verifies the
+// subscribeTrackedWithBridge helper provided for reload_settlement.go preserves
+// registration attribution and recovers settled callbacks after dropJobs.
+func TestCrossTurnAttribution_SubscribeTrackedWithBridgeRecovery(t *testing.T) {
+	r, _, _, _ := installScopeProbe(t, RuntimeOptions{})
+	defer r.Close()
+
+	// Register a bridged subscription on a shared Promise in Turn 1 (scope 1),
+	// then settle & soft-interrupt Turn 2 to trigger dropJobs, and verify Turn 1's
+	// bridged reaction still runs with scope 1 and resolves its derived Promise.
+	mustEval(t, r, `
+		const probe = require("probe");
+		let release;
+		const shared = new Promise(res => { release = res; });
+	`, nil)
+
+	if err := r.loop.RunSync(func(vm *moejs.Runtime) {
+		rlm := vm.Realm()
+		sharedVal := getGlobal(rlm, "shared")
+		okFn, err := runLoopScript(vm, `(v => v + ":" + require("probe").record("bridge"))`)
+		if err != nil {
+			t.Fatalf("compile okFn: %v", err)
+		}
+		var derivedVal moejs.Value
+		r.loop.WithScopeOnLoop(1, func() {
+			var subErr error
+			derivedVal, subErr = r.subscribeTrackedWithBridge(rlm, sharedVal, okFn, moejs.Undefined(),
+				func(wrappedOk, wrappedBad moejs.Value) (moejs.Value, *moejs.Object, *moejs.Object, error) {
+					d, resFn, rejFn := rlm.NewPromiseWithResolvers()
+					bridgeOk := makeHostFunc(rlm, "bOk", 1, func(rm *moejs.Realm, _ moejs.Value, a []moejs.Value) (moejs.Value, error) {
+						out, cErr := rm.CallObject(wrappedOk.AsObject(), moejs.Undefined(), a)
+						if cErr != nil {
+							if ex, ok := cErr.(*moejs.Exception); ok {
+								return rm.CallObject(rejFn, moejs.Undefined(), []moejs.Value{ex.Value})
+							}
+							return moejs.Undefined(), cErr
+						}
+						return rm.CallObject(resFn, moejs.Undefined(), []moejs.Value{out})
+					})
+					if _, pErr := rlm.CallObject(r.promiseThen, sharedVal, []moejs.Value{objVal(bridgeOk), moejs.Undefined()}); pErr != nil {
+						return moejs.Undefined(), nil, nil, pErr
+					}
+					return objVal(d), resFn, rejFn, nil
+				})
+			if subErr != nil {
+				t.Fatalf("subscribeTrackedWithBridge: %v", subErr)
+			}
+		})
+		_ = defineGlobalProp(rlm, "bridgedDerived", derivedVal)
+	}); err != nil {
+		t.Fatalf("RunSync: %v", err)
+	}
+
+	spinCtx, spinCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer spinCancel()
+	if _, err := r.Eval(spinCtx, `release("ok"); while (true) {}`, nil); err == nil {
+		t.Fatalf("expected soft interrupt on Turn 2")
+	}
+
+	got := mustEval(t, r, `await Promise.race([bridgedDerived, sleep(100).then(() => "lost")])`, nil)
+	if got.Value != "ok:1" {
+		t.Fatalf("bridgedDerived = %#v, want ok:1", got.Value)
+	}
+}
+
+// TestCrossTurnAttribution_AbortedReloadReactionsStillRunWhileTimersGated verifies
+// P1 #3 and P1 #4: rolled-back reload reactions (.then, queueMicrotask, await)
+// still run JS carrying origin.reload on execScope (so reload_settlement / hostfunc
+// gates observe the rolled-back reload cleanly), while timers/setImmediate are
+// suppressed via EventLoop.reloadAborted().
+func TestCrossTurnAttribution_AbortedReloadReactionsStillRunWhileTimersGated(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	abortedScope := &evalScope{}
+	abortedScope.aborted.Store(true)
+
+	var (
+		mu       sync.Mutex
+		observed []string
+	)
+	if err := r.loop.RunSync(func(vm *moejs.Runtime) {
+		rlm := vm.Realm()
+		rec := makeHostFunc(rlm, "__recReload", 1, func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+			tag := safeValueString(moejs.Arg(args, 0))
+			hasAborted := r.loop.execScope.reload == abortedScope
+			mu.Lock()
+			observed = append(observed, fmt.Sprintf("%s:%v", tag, hasAborted))
+			mu.Unlock()
+			return moejs.Undefined(), nil
+		})
+		_ = defineGlobalProp(rlm, "__recReload", objVal(rec))
+	}); err != nil {
+		t.Fatalf("install __recReload: %v", err)
+	}
+
+	mustEval(t, r, `
+		let releaseReloadP;
+		const reloadP = new Promise(res => { releaseReloadP = res; });
+	`, nil)
+
+	if err := r.loop.RunSync(func(vm *moejs.Runtime) {
+		r.loop.withAsyncScope(asyncScope{id: 1, reload: abortedScope}, func() {
+			if _, runErr := runLoopScript(vm, `
+				reloadP.then(() => { __recReload("then"); });
+				queueMicrotask(() => { __recReload("qm"); });
+				setTimeout(() => { __recReload("timeout"); }, 1);
+				setImmediate(() => { __recReload("immediate"); });
+				(async () => {
+					await globalThis["<doro:await>"](reloadP, false);
+					__recReload("await");
+				})();
+			`); runErr != nil {
+				t.Fatalf("register aborted-reload callbacks: %v", runErr)
+			}
+		})
+	}); err != nil {
+		t.Fatalf("RunSync register: %v", err)
+	}
+
+	// Settle reloadP and give any mistakenly scheduled timers time to fire.
+	mustEval(t, r, `releaseReloadP("ok"); await sleep(30);`, nil)
+
+	mu.Lock()
+	got := append([]string(nil), observed...)
+	mu.Unlock()
+
+	want := map[string]bool{"then:true": true, "qm:true": true, "await:true": true}
+	seen := make(map[string]bool)
+	for _, entry := range got {
+		seen[entry] = true
+		if strings.HasPrefix(entry, "timeout:") || strings.HasPrefix(entry, "immediate:") {
+			t.Fatalf("aborted reload timer should have been suppressed, got %v", got)
+		}
+	}
+	for k := range want {
+		if !seen[k] {
+			t.Fatalf("missing expected rolled-back reload reaction %q in %v", k, got)
+		}
 	}
 }

@@ -80,7 +80,6 @@ type timerEntry struct {
 	id         int64
 	ownerScope int64
 	hosts      *hostLifetime
-	reload     *evalScope
 	interval   bool
 	delay      time.Duration
 	fn         *moejs.Object
@@ -97,10 +96,6 @@ type asyncScope struct {
 	id     int64
 	hosts  *hostLifetime
 	reload *evalScope // cancellation for a discarded module initialization
-}
-
-func (s asyncScope) isReloadAborted() bool {
-	return s.reload != nil && s.reload.aborted.Load()
 }
 
 // EventLoop owns a single moejs.Runtime and runs all JS execution and timer
@@ -152,6 +147,7 @@ type EventLoop struct {
 	publicSpeciesGetter  *moejs.Object
 	resolvedZero         *moejs.Object
 	assimilateThenable   *moejs.Object
+	internalZeroCtor     *moejs.Object
 	internalThenDepth    int
 
 	// Optional loop-goroutine-only test hook invoked when an await observer delivers.
@@ -280,7 +276,7 @@ func (l *EventLoop) SetPromiseRejectionTracker(fn func(p moejs.Value, op moejs.P
 func (l *EventLoop) collectLiveRoots(add func(moejs.Value)) {
 	for _, o := range []*moejs.Object{
 		l.nativeQueueMicrotask, l.publicPromiseCtor, l.publicSpeciesGetter,
-		l.resolvedZero, l.assimilateThenable,
+		l.resolvedZero, l.assimilateThenable, l.internalZeroCtor,
 	} {
 		if o != nil {
 			add(objVal(o))
@@ -297,7 +293,9 @@ func (l *EventLoop) collectLiveRoots(add func(moejs.Value)) {
 	}
 	l.mu.Unlock()
 	for _, sub := range l.pendingSubs {
-		if !sub.microtask && sub.source.Value() == nil {
+		if sub.strongSource != nil {
+			add(objVal(sub.strongSource))
+		} else if !sub.microtask && sub.source.Value() == nil {
 			continue
 		}
 		if sub.onFulfilled != nil {
@@ -603,7 +601,7 @@ func (l *EventLoop) wrapMicrotask(r *moejs.Realm, _ moejs.Value, args []moejs.Va
 	origin := asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts, reload: l.execScope.reload}
 
 	l.mu.Lock()
-	canceled := l.closing || l.closed || l.isScopeCanceledLocked(origin.id) || origin.isReloadAborted()
+	canceled := l.closing || l.closed || l.isScopeCanceledLocked(origin.id)
 	tracked := false
 	if !canceled && origin.hosts != nil {
 		origin.hosts.reactions++
@@ -632,13 +630,13 @@ func (l *EventLoop) wrapMicrotask(r *moejs.Realm, _ moejs.Value, args []moejs.Va
 		if !l.claimReactionExecution(sub) {
 			return moejs.Undefined(), nil
 		}
-		if l.IsScopeCanceled(origin.id) || origin.isReloadAborted() {
+		if l.IsScopeCanceled(origin.id) {
 			return moejs.Undefined(), nil
 		}
 		l.noteBatchScope(origin.id)
 		var err error
 		l.withAsyncScope(origin, func() {
-			if l.currentScopeCanceled() || origin.isReloadAborted() {
+			if l.currentScopeCanceled() {
 				return
 			}
 			_, err = l.callWithDepthLimit(func() (moejs.Value, error) {
@@ -1116,12 +1114,11 @@ func (l *EventLoop) scheduleTimer(r *moejs.Realm, args []moejs.Value, interval b
 	}
 	ownerScope := l.currentOwnerScope()
 	hosts := l.execScope.hosts
-	reload := l.execScope.reload
 
 	l.mu.Lock()
 	l.nextTimerID++
 	id := l.nextTimerID
-	if l.closing || l.closed || l.isScopeCanceledLocked(ownerScope) || (reload != nil && reload.aborted.Load()) {
+	if l.closing || l.closed || l.isScopeCanceledLocked(ownerScope) || l.reloadAborted() {
 		l.mu.Unlock()
 		return moejs.Int(id), nil
 	}
@@ -1129,7 +1126,6 @@ func (l *EventLoop) scheduleTimer(r *moejs.Realm, args []moejs.Value, interval b
 		id:         id,
 		ownerScope: ownerScope,
 		hosts:      hosts,
-		reload:     reload,
 		interval:   interval,
 		delay:      delay,
 		fn:         cb,
@@ -1158,12 +1154,11 @@ func (l *EventLoop) jsSetImmediate(r *moejs.Realm, _ moejs.Value, args []moejs.V
 	}
 	ownerScope := l.currentOwnerScope()
 	hosts := l.execScope.hosts
-	reload := l.execScope.reload
 
 	l.mu.Lock()
 	l.nextTimerID++
 	id := l.nextTimerID
-	if l.closing || l.closed || l.isScopeCanceledLocked(ownerScope) || (reload != nil && reload.aborted.Load()) {
+	if l.closing || l.closed || l.isScopeCanceledLocked(ownerScope) || l.reloadAborted() {
 		l.mu.Unlock()
 		return moejs.Int(id), nil
 	}
@@ -1171,7 +1166,6 @@ func (l *EventLoop) jsSetImmediate(r *moejs.Realm, _ moejs.Value, args []moejs.V
 		id:         id,
 		ownerScope: ownerScope,
 		hosts:      hosts,
-		reload:     reload,
 		fn:         cb,
 		args:       cbArgs,
 	}
@@ -1197,7 +1191,7 @@ func (l *EventLoop) scheduleCallback(origin asyncScope, delay time.Duration, fn 
 	l.mu.Lock()
 	l.nextTimerID++
 	id := l.nextTimerID
-	if l.closing || l.closed || l.isScopeCanceledLocked(origin.id) || origin.isReloadAborted() {
+	if l.closing || l.closed || l.isScopeCanceledLocked(origin.id) || l.reloadAborted() || (origin.reload != nil && origin.reload.aborted.Load()) {
 		l.mu.Unlock()
 		return false
 	}
@@ -1205,7 +1199,6 @@ func (l *EventLoop) scheduleCallback(origin asyncScope, delay time.Duration, fn 
 		id:         id,
 		ownerScope: origin.id,
 		hosts:      origin.hosts,
-		reload:     origin.reload,
 		delay:      delay,
 		goFn:       fn,
 	}
@@ -1235,7 +1228,7 @@ func (l *EventLoop) jsClearTimer(r *moejs.Realm, _ moejs.Value, args []moejs.Val
 
 func (l *EventLoop) fireTimer(id int64, entry *timerEntry) {
 	l.mu.Lock()
-	if l.closing || l.closed || entry.canceled || l.isScopeCanceledLocked(entry.ownerScope) || (entry.reload != nil && entry.reload.aborted.Load()) {
+	if l.closing || l.closed || entry.canceled || l.isScopeCanceledLocked(entry.ownerScope) {
 		l.removeTimerLocked(id)
 		l.mu.Unlock()
 		return
@@ -1249,7 +1242,7 @@ func (l *EventLoop) fireTimer(id int64, entry *timerEntry) {
 
 func (l *EventLoop) executeTimerEntry(id int64, entry *timerEntry) {
 	l.mu.Lock()
-	if l.closing || l.closed || entry.canceled || l.isScopeCanceledLocked(entry.ownerScope) || (entry.reload != nil && entry.reload.aborted.Load()) {
+	if l.closing || l.closed || entry.canceled || l.isScopeCanceledLocked(entry.ownerScope) {
 		l.removeTimerLocked(id)
 		l.mu.Unlock()
 		return
@@ -1270,7 +1263,7 @@ func (l *EventLoop) executeTimerEntry(id int64, entry *timerEntry) {
 		defer l.rescheduleInterval(id, entry)
 	}
 
-	origin := asyncScope{id: entry.ownerScope, hosts: entry.hosts, reload: entry.reload}
+	origin := asyncScope{id: entry.ownerScope, hosts: entry.hosts}
 	prevInTimer := l.inTimer
 	l.inTimer = true
 	defer func() { l.inTimer = prevInTimer }()
@@ -1298,7 +1291,7 @@ func (l *EventLoop) executeTimerEntry(id int64, entry *timerEntry) {
 		l.withAsyncScope(origin, func() {
 			// Re-check cancellation AFTER publishing runningScope so a racing
 			// CancelScope + BeginInterruptForScope cannot miss this callback.
-			if l.currentScopeCanceled() || origin.isReloadAborted() {
+			if l.currentScopeCanceled() {
 				return
 			}
 			entry.goFn(l.vm)
@@ -1315,7 +1308,7 @@ func (l *EventLoop) executeTimerEntry(id int64, entry *timerEntry) {
 		l.withAsyncScope(origin, func() {
 			// Re-check cancellation AFTER publishing runningScope so a racing
 			// CancelScope + BeginInterruptForScope cannot miss this callback.
-			if l.currentScopeCanceled() || origin.isReloadAborted() {
+			if l.currentScopeCanceled() {
 				return
 			}
 			_, callErr = l.callWithDepthLimit(func() (moejs.Value, error) {
@@ -1330,7 +1323,7 @@ func (l *EventLoop) executeTimerEntry(id int64, entry *timerEntry) {
 
 func (l *EventLoop) rescheduleInterval(id int64, entry *timerEntry) {
 	l.mu.Lock()
-	if l.closing || l.closed || entry.canceled || l.isScopeCanceledLocked(entry.ownerScope) || (entry.reload != nil && entry.reload.aborted.Load()) {
+	if l.closing || l.closed || entry.canceled || l.isScopeCanceledLocked(entry.ownerScope) {
 		l.removeTimerLocked(id)
 		l.mu.Unlock()
 		return

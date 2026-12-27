@@ -19,12 +19,13 @@ const (
 
 // ResolvedModule holds the canonical virtual module identity and loaded payload.
 type ResolvedModule struct {
-	Kind        ResolvedKind
-	ID          string
-	PackageRoot string
-	Source      []byte
-	Origin      string
-	Native      *NativeModule
+	Kind         ResolvedKind
+	ID           string
+	PackageRoot  string
+	Source       []byte
+	Origin       string
+	Native       *NativeModule
+	registration *registeredSource
 }
 
 type packageJSON struct {
@@ -322,8 +323,18 @@ func resolvePackageDir(reg Registry, pkgDir, pkgName, subpath string) (*Resolved
 	return resolveDirIndex(reg, pkgDir, pkgDir, isESMDefault)
 }
 
+type scannedManifest struct {
+	pkg *packageJSON
+	err error
+}
+
 func loadPackageJSON(reg Registry, pkgDir string) (*packageJSON, bool, error) {
 	pkgPath := path.Join(pkgDir, "package.json")
+	if view, _ := reg.(*StaticRegistry); view != nil && view.probeManifests != nil {
+		if src := view.sources[pkgPath]; src != nil {
+			return view.scanManifest(pkgPath, src)
+		}
+	}
 	raw, err := reg.LoadSource(pkgPath)
 	if err != nil {
 		if errors.Is(err, ErrModuleNotFound) {
@@ -331,11 +342,31 @@ func loadPackageJSON(reg Registry, pkgDir string) (*packageJSON, bool, error) {
 		}
 		return nil, false, err
 	}
+	pkg, err := parsePackageJSON(pkgPath, raw)
+	return pkg, err == nil, err
+}
+
+// The discovery view snapshots immutable registrations. Charge and parse
+// each memory manifest once, including malformed parents and offline rechecks.
+func (view *StaticRegistry) scanManifest(pkgPath string, src *registeredSource) (*packageJSON, bool, error) {
+	if hit, ok := view.probeManifests[src]; ok {
+		return hit.pkg, hit.err == nil, hit.err
+	}
+	budget, limited := view.loader.(manifestBudget)
+	if limited && !budget.ChargeManifest(len(src.data)) {
+		return nil, false, ErrModuleLimitExceeded
+	}
+	pkg, err := parsePackageJSON(pkgPath, src.data)
+	view.probeManifests[src] = scannedManifest{pkg, err}
+	return pkg, err == nil, err
+}
+
+func parsePackageJSON(pkgPath string, raw []byte) (*packageJSON, error) {
 	var pkg packageJSON
 	if err := json.Unmarshal(raw, &pkg); err != nil {
-		return nil, false, fmt.Errorf("invalid %s: %w", pkgPath, err)
+		return nil, fmt.Errorf("invalid %s: %w", pkgPath, err)
 	}
-	return &pkg, true, nil
+	return &pkg, nil
 }
 
 func resolveDirectFile(reg Registry, targetPath, pkgRoot string) (*ResolvedModule, error) {
@@ -455,12 +486,26 @@ func loadExactFile(reg Registry, virtualPath, pkgRoot string, isESMDefault bool)
 		return nil, extErr
 	}
 
-	src, origin, err := LoadSourceWithOrigin(reg, virtualPath)
+	// Only overlays that explicitly delegate all virtual files can preserve
+	// a registration. Embedding StaticRegistry can override LoadSource.
+	for {
+		overlay, ok := reg.(interface{ UnwrapModuleSources() Registry })
+		if !ok {
+			break
+		}
+		reg = overlay.UnwrapModuleSources()
+	}
+	mod := &ResolvedModule{ID: virtualPath, PackageRoot: pkgRoot}
+	var err error
+	if sr, ok := reg.(*StaticRegistry); ok {
+		mod.Source, mod.Origin, err = sr.loadSourceWithOrigin(virtualPath, mod)
+	} else {
+		mod.Source, mod.Origin, err = LoadSourceWithOrigin(reg, virtualPath)
+	}
 	if err != nil {
 		return nil, err
 	}
 
-	mod := &ResolvedModule{ID: virtualPath, PackageRoot: pkgRoot, Source: src, Origin: origin}
 	ext := strings.ToLower(path.Ext(virtualPath))
 	switch ext {
 	case ".json":

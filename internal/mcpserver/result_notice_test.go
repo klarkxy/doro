@@ -1,6 +1,7 @@
 package mcpserver
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -96,11 +97,44 @@ func TestMCPResultHistoryEvictionAndDeletion(t *testing.T) {
 	}
 }
 
+func TestMCPOneShotHistoryHints(t *testing.T) {
+	c := openWindowClient(t, t.TempDir(), "", "readonly")
+	defer c.close()
+	for _, ref := range []string{"_0", "_01", "_9007199254740992", "_9007199254740991", "_1"} {
+		res, err := c.cs.CallTool(t.Context(), &mcp.CallToolParams{Name: RunCodeToolName, Arguments: map[string]any{"code": ref}})
+		if err != nil || !res.IsError {
+			t.Fatalf("%s: %v, %v", ref, res, err)
+		}
+		out := decodeRunCodeOutput(t, res)
+		valid := ref == "_1" || ref == "_9007199254740991"
+		if out.Error == nil || strings.Contains(out.Error.Message, "(hint:") != valid ||
+			strings.Contains(out.Notice, "One-shot windows") != valid || strings.Contains(out.Error.Message, "may still be in _") {
+			t.Errorf("%s: error=%v, notice=%q", ref, out.Error, out.Notice)
+		}
+	}
+}
+
+func TestMissingHistoryRefWithRuntimeHint(t *testing.T) {
+	for message, want := range map[string]bool{
+		"ReferenceError: _3 is not defined":                            true,
+		"ReferenceError: _3 is not defined (hint: call help())":        true,
+		"ReferenceError: _0 is not defined":                            false,
+		"ReferenceError: otherName is not defined (hint: call help())": false,
+		"ReferenceError: _3 is not defined in some other object":       false,
+	} {
+		if isMissingHistoryRef(message) != want {
+			t.Errorf("incorrect history recovery classification for %q", message)
+		}
+	}
+}
+
 func TestMCPResultIndependentNotices(t *testing.T) {
 	sub := host.SubmitResult{State: host.StateHot, Result: mode.Result{
 		HasResult: true, ResultRef: "_42", Truncated: true, LogsTruncated: true, BackgroundLogsTruncated: true,
 	}}
-	got := appendTruncationHint("Earlier notice.", sub)
+	out := RunCodeOutput{Notice: "Earlier notice."}
+	applyResultHints(&out, sub)
+	got := out.Notice
 	for _, part := range []string{"Earlier notice.", "_42", "Foreground logs", "Background logs"} {
 		if !strings.Contains(got, part) {
 			t.Errorf("%q missing %q", got, part)
@@ -108,7 +142,88 @@ func TestMCPResultIndependentNotices(t *testing.T) {
 	}
 	sub.Result.Truncated = false
 	sub.Result.LogsTruncated = false
-	if got = appendTruncationHint("", sub); !strings.HasPrefix(got, "Background logs") || strings.Contains(got, "_42") {
+	out = RunCodeOutput{}
+	applyResultHints(&out, sub)
+	if got = out.Notice; !strings.HasPrefix(got, "Background logs") || strings.Contains(got, "_42") {
 		t.Fatal(got)
+	}
+}
+
+func TestMCPHistoryHintAfterSessionChange(t *testing.T) {
+	c := openWindowClient(t, t.TempDir(), t.TempDir(), "readonly")
+	defer c.close()
+	for _, action := range []string{"reset", "close"} {
+		c.run(t, action, "42")
+		res, err := c.cs.CallTool(t.Context(), &mcp.CallToolParams{Name: RunCodeToolName, Arguments: map[string]any{
+			"session": action, "code": "await session." + action + "(); delete globalThis._1; _1",
+		}})
+		if err != nil || !res.IsError {
+			t.Fatalf("%s: %v, %v", action, res, err)
+		}
+		out := decodeRunCodeOutput(t, res)
+		if out.Error == nil || !strings.Contains(out.Error.Message, "ReferenceError: _1 is not defined") ||
+			out.SessionClosed != (action == "close") || out.SessionRebuilt != (action == "reset") {
+			t.Fatalf("%s: %+v", action, out)
+		}
+		combined := out.Error.Message + " " + out.Notice
+		if !strings.Contains(out.Notice, action) || strings.Contains(combined, "may still be in _") ||
+			strings.Contains(combined, "session.history()") || strings.Contains(combined, "session.restore(") {
+			t.Errorf("%s: stale or missing recovery advice: %s", action, combined)
+		}
+		c.want(t, action, "[typeof _, typeof _1].join('|')", "undefined|undefined")
+	}
+}
+
+func TestMCPExpiredHintOnlyChangesReceipt(t *testing.T) {
+	const ref = "ReferenceError: _9 is not defined"
+	const original = ref + " (hint: save _)"
+	jsErr := &mode.Error{Status: mode.StatusRuntimeError, Message: original, Filename: "turn-10.js", Line: 3, HintAdded: true}
+	sub := host.SubmitResult{State: host.StateHot, Result: mode.Result{
+		Status: mode.StatusRuntimeError, Error: jsErr, SessionClosed: true, LogsTruncated: true,
+	}}
+	out := RunCodeOutput{Notice: "Earlier notice.", Error: jsErr}
+	applyResultHints(&out, sub)
+	if !jsErr.HintAdded || out.Error.HintAdded {
+		t.Fatalf("incorrect provenance: original=%+v receipt=%+v", jsErr, out.Error)
+	}
+	if jsErr.Message != original || out.Error.Message != ref || out.Error.Filename != jsErr.Filename || out.Error.Line != jsErr.Line {
+		t.Fatalf("original=%+v receipt=%+v", jsErr, out.Error)
+	}
+	for _, part := range []string{"Earlier notice.", "window closed", "Foreground logs"} {
+		if !strings.Contains(out.Notice, part) {
+			t.Errorf("%q missing %q", out.Notice, part)
+		}
+	}
+}
+
+func TestMCPPreservesScriptHistoryHintAfterSessionChange(t *testing.T) {
+	c := openWindowClient(t, t.TempDir(), t.TempDir(), "readonly")
+	defer c.close()
+	// Even a byte-for-byte copy of a VM hint belongs to the script on rethrow.
+	generated := runtimeFailure(t, c, "source", "_9")
+	if !strings.Contains(generated, " (hint: ") {
+		t.Fatalf("missing source hint: %q", generated)
+	}
+	for _, action := range []string{"reset", "close"} {
+		for _, msg := range []string{"ReferenceError: _9 is not defined (hint: keep my explanation)", generated} {
+			res, err := c.cs.CallTool(t.Context(), &mcp.CallToolParams{Name: RunCodeToolName, Arguments: map[string]any{
+				"session": action, "code": "await session." + action + "(); throw inputs.message",
+				"inputs": map[string]any{"message": msg},
+			}})
+			if err != nil || !res.IsError || len(res.Content) != 1 {
+				t.Fatalf("%s: %v, %v", action, res, err)
+			}
+			out := decodeRunCodeOutput(t, res)
+			var serialized RunCodeOutput
+			body, ok := res.Content[0].(*mcp.TextContent)
+			if !ok || json.Unmarshal([]byte(body.Text), &serialized) != nil {
+				t.Fatalf("%s: expected JSON text: %v", action, res.Content)
+			}
+			for _, got := range []RunCodeOutput{out, serialized} {
+				if got.Error == nil || got.Error.Message != msg || !strings.Contains(got.Notice, action) {
+					t.Errorf("%s: expected unchanged %q, got %v with notice %q", action, msg, got.Error, got.Notice)
+				}
+			}
+		}
 	}
 }

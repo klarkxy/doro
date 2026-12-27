@@ -8,6 +8,8 @@ For standalone MCP setups (without a plugin loader), install the universal doro 
 
 Upgrading an existing installation? Follow the [doro mode migration checklist](./MIGRATION.md) to preserve custom rules and verify that only one copy loads.
 
+For [offline Codex and Antigravity checks](./HOSTS.md), compare registration, enabled tools and a two-turn call before investigating model choice.
+
 ## 0. Universal Agent Plugin (Agent Plugins 1.1.0 — Recommended)
 
 [`integrations/doro-plugin/`](./doro-plugin/README.md) is a portable [Agent Plugins 1.1.0](https://agent-plugins.org/) package containing:
@@ -56,6 +58,9 @@ Add to `.cursor/mcp.json` (project) or `~/.cursor/mcp.json` (global):
 ```
 
 ## 3. Codex CLI
+
+Install the [Skill](./doro-mode/SKILL.md) once, for example at `$CODEX_HOME/skills/doro-mode/SKILL.md`.
+Check `codex mcp list --json` for duplicate registrations. A connected server can still have `run_code` filtered by `disabled_tools`.
 
 Add to `~/.codex/config.toml`:
 
@@ -116,6 +121,7 @@ Configure `doro` as a stdio MCP server in your DSH MCP settings:
 - `--preset readonly` mounts `fs` and `readonly` for file inspection, directory changes, and search. Use `help(require("fs").grep)` to check the search options.
 - `--preset coding` includes file mutation, `exec`, `$`, `process`, and the `coding` facade. No preset is mounted by default.
 - `--workdir <dir>` (repeatable) & `--confine-workdir`: configure one or more workspace directories.
+- `--max-summary-bytes <n>` limits the startup task index in each of the tool description and server instructions (64–16384 UTF-8 bytes, default 1024). The flag overrides `max_summary_bytes` in the MCP config. Use `help.search(query)` for the live catalog. Restart the server and refresh the client's tool list to update the index.
 - `--max-hot-vms <n>`: max live Hot VMs (default `64`, `0` = unlimited).
 - `--idle-ttl <dur>`: idle demotion TTL (default `30m`, `0` = disabled).
 - `--archive-dir <dir>` / `--no-archive` / `--archive-retention <dur>`: cold session archive persistence (default `~/.doro/sessions`, 7-day retention).

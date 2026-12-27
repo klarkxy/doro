@@ -85,6 +85,24 @@ func TestResolveHonorsEmbeddedRegistryOverride(t *testing.T) {
 	}
 }
 
+func TestListAvailableRejectsPaddedPackageNames(t *testing.T) {
+	reg := NewStaticRegistry(nil)
+	if err := reg.RegisterNative("demo", nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{" demo", "demo "} {
+		if err := reg.RegisterSource("/node_modules/"+name+"/index.js", []byte("exports.x = 1")); err != nil {
+			t.Fatal(err)
+		}
+		if reg.CanResolvePackage(name) {
+			t.Fatalf("unexpected resolution of %q", name)
+		}
+	}
+	if got := reg.ListAvailable(); len(got) != 1 || got[0].Name != "demo" || got[0].Kind != "native" {
+		t.Fatalf("unexpected available modules: %+v", got)
+	}
+}
+
 func TestStaticRegistry(t *testing.T) {
 	loader := SourceLoaderFunc(func(p string) ([]byte, error) {
 		if p == "/node_modules/demo/index.js" {
@@ -185,6 +203,30 @@ func TestStaticRegistry_LoadSourceDoesNotHoldLockAcrossLoader(t *testing.T) {
 	}
 	if elapsed > 200*time.Millisecond {
 		t.Fatalf("fast LoadSource was blocked by slow LoadSource: elapsed=%v", elapsed)
+	}
+}
+
+func TestCheckBareSpecifierTypedNilStaticRegistry(t *testing.T) {
+	var reg *StaticRegistry
+	for _, name := range []string{"fs", "pkg/subpath", "@scope/pkg"} {
+		if err := reg.CheckBareSpecifier(name); !errors.Is(err, ErrModuleNotFound) {
+			t.Errorf("CheckBareSpecifier(%q) = %v, want ErrModuleNotFound", name, err)
+		}
+	}
+	for _, name := range []string{"", "./missing", "pkg/../other", " pkg "} {
+		if err := reg.CheckBareSpecifier(name); !errors.Is(err, ErrInvalidSpecifier) {
+			t.Errorf("CheckBareSpecifier(%q) = %v, want ErrInvalidSpecifier", name, err)
+		}
+	}
+}
+
+func TestResolveTypedNilStaticRegistry(t *testing.T) {
+	// A host with no presets can pass a nil *StaticRegistry through Registry.
+	var reg *StaticRegistry
+	for _, spec := range []string{"fs", "pkg/subpath", "./missing"} {
+		if got, err := Resolve(reg, "", "", spec); got != nil || !errors.Is(err, ErrModuleNotFound) {
+			t.Errorf("Resolve(%q) = (%v, %v), want (nil, ErrModuleNotFound)", spec, got, err)
+		}
 	}
 }
 

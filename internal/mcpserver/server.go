@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/host"
@@ -78,7 +79,7 @@ type Config struct {
 	ModulesDir string
 
 	// Modules optionally supplies a pre-built controlled module registry (e.g. in tests).
-	// When non-nil, it takes precedence over ModulesDir.
+	// When non-nil, it takes precedence over ModulesDir and remains caller-owned.
 	Modules mode.ModuleRegistry
 
 	// ModuleFactory optionally constructs a per-VM ModuleRegistry (and optional per-VM
@@ -161,6 +162,9 @@ type Config struct {
 	// MaxLogBytes bounds foreground logs and background_logs buffers. Zero uses DefaultMaxLogBytes (32 KiB).
 	MaxLogBytes int
 
+	// MaxSummaryBytes bounds each startup task index. Zero uses preset.SummaryBytes.
+	MaxSummaryBytes int
+
 	// ModuleLimits optionally bounds CommonJS loading depth, count, and total bytes per session.
 	ModuleLimits mode.ModuleLimits
 
@@ -221,6 +225,7 @@ type Server struct {
 	defaultTimeout time.Duration
 	namespace      string
 	hostMgr        *host.Manager
+	closeModules   func() error
 	archiveStore   host.ArchiveStore
 	debugRec       *debuglog.Recorder
 	mcpServer      *mcp.Server
@@ -228,12 +233,13 @@ type Server struct {
 	mu              sync.Mutex
 	inFlightKeys    map[host.SessionKey]struct{}
 	destroyedReason map[host.SessionKey]string
-	closed          bool
+	closeDone       chan struct{} // non-nil as soon as shutdown starts
+	closeErr        error         // published by closing closeDone
 }
 
 // New validates cfg, mounts any configured --modules-dir, initializes host.Manager,
 // and creates a ready MCP Server.
-func New(cfg Config) (*Server, error) {
+func New(cfg Config) (server *Server, err error) {
 	if !cfg.TrustMode {
 		return nil, ErrTrustModeRequired
 	}
@@ -279,6 +285,12 @@ func New(cfg Config) (*Server, error) {
 	if cfg.MaxLogBytes < 0 {
 		return nil, fmt.Errorf("invalid --max-log-bytes %d: must be > 0", cfg.MaxLogBytes)
 	}
+	if cfg.MaxSummaryBytes == 0 {
+		cfg.MaxSummaryBytes = preset.SummaryBytes
+	}
+	if err := preset.ValidateSummaryBytes(cfg.MaxSummaryBytes); err != nil {
+		return nil, fmt.Errorf("--max-summary-bytes %w", err)
+	}
 
 	maxHotVMs := cfg.MaxHotVMs
 	if cfg.UnlimitedHotVMs {
@@ -315,18 +327,23 @@ func New(cfg Config) (*Server, error) {
 
 	reg := cfg.Modules
 	hasLocalModules := cfg.HasLocalModules
+	var closeModules func() error
 	if reg == nil && strings.TrimSpace(cfg.ModulesDir) != "" {
-		dirReg, err := NewDirModuleRegistry(cfg.ModulesDir)
+		reg, closeModules, err = NewDirModuleRegistry(cfg.ModulesDir)
 		if err != nil {
 			return nil, err
 		}
-		reg = dirReg
+		defer func() {
+			if server == nil {
+				_ = closeModules()
+			}
+		}()
 		hasLocalModules = true
 	}
 
 	var virtualModules []string
-	if hasLocalModules && strings.TrimSpace(cfg.ModulesDir) != "" {
-		virtualModules = ScanDirModuleNames(cfg.ModulesDir)
+	if local, ok := reg.(*mode.StaticRegistry); hasLocalModules && ok {
+		virtualModules = local.ListSourcePackages()
 	}
 
 	ns := strings.TrimSpace(cfg.Namespace)
@@ -417,7 +434,6 @@ func New(cfg Config) (*Server, error) {
 		})
 	}
 
-	var err error
 	hostMgr, err = host.NewManager(host.Config{
 		MaxHotVMs:     maxHotVMs,
 		IdleTTL:       idleTTL,
@@ -444,22 +460,23 @@ func New(cfg Config) (*Server, error) {
 		defaultTimeout:  timeout,
 		namespace:       ns,
 		hostMgr:         hostMgr,
+		closeModules:    closeModules,
 		archiveStore:    store,
 		debugRec:        cfg.DebugRecorder,
 		inFlightKeys:    make(map[host.SessionKey]struct{}),
 		destroyedReason: make(map[host.SessionKey]string),
 	}
 
+	var summary string
 	toolDesc, serverInstructions := describeMCPCapabilities(reg, hasLocalModules, virtualModules, cfg.Presets, cfg.MCPServerNames)
 	if cfg.ModuleFactory != nil {
 		// The factory replaces the startup registry. It may vary by session.
 		toolDesc, serverInstructions = describeMCPCapabilities(nil, false, nil, nil, nil)
-		toolDesc = "Capabilities vary by window. Use help.search(query). " + toolDesc
-	} else if summary := preset.CapabilitySummary(reg, redact); summary != "" {
-		toolDesc = summary + " " + toolDesc
-		serverInstructions = summary + " " + serverInstructions
+		summary = "Capabilities vary by window. Use help.search(query)."
+	} else {
+		summary = preset.CapabilitySummaryWithBudget(reg, redact, cfg.MaxSummaryBytes)
 	}
-	toolDesc, serverInstructions = redact(toolDesc), redact(serverInstructions)
+	toolDesc, serverInstructions = redactMCPDescriptions(toolDesc, serverInstructions, summary, cfg.MaxSummaryBytes, redact)
 
 	s.mcpServer = mcp.NewServer(&mcp.Implementation{
 		Name:    "doro",
@@ -480,6 +497,26 @@ func New(cfg Config) (*Server, error) {
 	}, s.handleRunCode)
 
 	return s, nil
+}
+
+// Redact whole messages so matches can span generated labels or the join
+// with the body. Publish only a common, bounded prefix, never a cut identifier.
+func redactMCPDescriptions(description, instructions, summary string, budget int, redact func(string) string) (string, string) {
+	desc, inst := redact(description), redact(instructions)
+	if summary == "" {
+		return desc, inst
+	}
+	for _, candidate := range []string{summary, "Task index: (partial). help.search(query)", "help.search(query)"} {
+		tool := redact(candidate + " " + description)
+		index, ok := strings.CutSuffix(tool, " "+desc)
+		if !ok || index == "" || len(index) > budget || !utf8.ValidString(index) {
+			continue
+		}
+		if server := redact(candidate + " " + instructions); server == index+" "+inst {
+			return tool, server
+		}
+	}
+	return desc, inst
 }
 
 func describeMCPCapabilities(reg mode.ModuleRegistry, hasModulesDir bool, virtualModules, presets, mcpServerNames []string) (toolDesc, serverInstructions string) {
@@ -641,18 +678,25 @@ func (s *Server) ServeTransport(ctx context.Context, transport mcp.Transport) er
 }
 
 // Close gracefully archives idle sessions, closes all live VMs, and stops the Host Manager.
-// It is safe to call repeatedly.
+// Concurrent and repeated calls wait for server-owned mounts to be released
+// and return the same shutdown result.
 func (s *Server) Close() error {
 	s.mu.Lock()
-	if s.closed {
+	if done := s.closeDone; done != nil {
 		s.mu.Unlock()
-		return nil
+		<-done
+		return s.closeErr
 	}
-	s.closed = true
+	s.closeDone = make(chan struct{})
 	s.destroyedReason = nil
 	s.mu.Unlock()
 
-	return s.hostMgr.Close()
+	defer close(s.closeDone)
+	s.closeErr = s.hostMgr.Close()
+	if s.closeModules != nil {
+		s.closeErr = errors.Join(s.closeErr, s.closeModules())
+	}
+	return s.closeErr
 }
 
 func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in RunCodeInput) (*mcp.CallToolResult, RunCodeOutput, error) {
@@ -702,8 +746,9 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 			}
 			return buildToolResult(out, true)
 		}
-		notice := s.redactString(appendTruncationHint("", subRes))
-		out := buildRunCodeOutput("", subRes.SessionID, subRes.VMGeneration, subRes.Result, false, notice)
+		out := buildRunCodeOutput("", subRes.SessionID, subRes.VMGeneration, subRes.Result, false, "")
+		applyResultHints(&out, subRes)
+		out.Notice = s.redactString(out.Notice)
 		out.SessionClosed = true
 		if debuglog.Enabled && s.debugRec != nil {
 			s.recordRunCode(start, in, out, err != nil)
@@ -814,8 +859,6 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 		notice = fmt.Sprintf("Execution stopped mid-turn (%s); partial state may have changed, and named session %q and its variables were preserved.", subRes.Result.Status, key.Name)
 	}
 
-	notice = appendTruncationHint(notice, subRes)
-
 	out := buildRunCodeOutput(key.Name, subRes.SessionID, subRes.VMGeneration, subRes.Result, rebuilt, notice)
 	if subRes.ResetAfterTurn && subRes.State == host.StateHot {
 		// The previous VM may have been destroyed by a hard interrupt.
@@ -832,7 +875,9 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 		} else if !strings.Contains(err.Error(), out.Error.Message) || err.Error() != out.Error.Error() {
 			// Preserve post-turn host errors (e.g. failed scheduled reset/close) alongside JS errors.
 			if strings.Contains(err.Error(), "\n") {
-				suffix := s.redactString(fmt.Sprintf("Post-turn session cleanup error: %v", err))
+				// A joined error repeats the original VM hint, which may have expired.
+				cleanup := strings.TrimPrefix(err.Error(), out.Error.Error()+"\n")
+				suffix := s.redactString("Post-turn session cleanup error: " + cleanup)
 				if out.Notice == "" {
 					out.Notice = suffix
 				} else {
@@ -841,6 +886,7 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 			}
 		}
 	}
+	applyResultHints(&out, subRes)
 	out.Notice = s.redactString(out.Notice)
 	if debuglog.Enabled && s.debugRec != nil {
 		s.recordRunCode(start, in, out, err != nil)
@@ -888,7 +934,7 @@ func (s *Server) resolveSessionInput(ctx context.Context, rawSession string) (ho
 func (s *Server) tryAcquireKey(key host.SessionKey) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closeDone != nil {
 		return host.ErrHostClosed
 	}
 	if s.inFlightKeys == nil {
@@ -954,7 +1000,7 @@ func (s *Server) recordDestroyedReason(key host.SessionKey, reason string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closeDone != nil {
 		return
 	}
 	if len(s.destroyedReason) >= maxDestroyedHistory {
@@ -982,13 +1028,15 @@ func (s *Server) clearDestroyedReason(key host.SessionKey) {
 
 func (s *Server) recordRunCode(start *debuglog.Timer, in RunCodeInput, out RunCodeOutput, isError bool) {
 	duration, profile := start.Snapshot()
+	// Deliberately omit in.Inputs. Even a short input preview can copy
+	// private source material into diagnostics when JS only returned ranks.
+	// Keep the operation profile and the already scrubbed egress instead.
 	ev := debuglog.Execution{
-		Session:                 out.Session,
+		Session:                 s.redactString(out.Session),
 		SessionID:               out.SessionID,
 		SessionRebuilt:          out.SessionRebuilt,
 		SessionClosed:           out.SessionClosed,
-		Code:                    in.Code,
-		Inputs:                  in.Inputs,
+		Code:                    s.redactString(in.Code),
 		Duration:                duration,
 		Profile:                 profile,
 		Status:                  out.Status,
@@ -1010,6 +1058,12 @@ func (s *Server) recordRunCode(start *debuglog.Timer, in RunCodeInput, out RunCo
 	if out.Error != nil {
 		ev.ErrorStatus = string(out.Error.Status)
 		ev.ErrorMessage = out.Error.Message
+		// Input validation can echo arbitrary property paths and numbers.
+		// Keep the detailed response for the caller only. A timeout rejected
+		// before dispatch has no VM error and never inspects the input map.
+		if out.Error.Status == mode.StatusInvalidInput && out.Error.Cause != nil {
+			ev.ErrorMessage = "invalid input"
+		}
 		ev.ErrorFilename = out.Error.Filename
 		ev.ErrorLine = out.Error.Line
 		ev.ErrorColumn = out.Error.Column

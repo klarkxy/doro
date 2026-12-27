@@ -56,6 +56,43 @@ func buildConfinedCodingSession(t *testing.T, workDirs ...string) (*mode.Session
 	})
 }
 
+func TestCodingBootstrapUsesOnlyPresetSources(t *testing.T) {
+	loader := mode.SourceLoaderFunc(func(p string) ([]byte, error) {
+		t.Errorf("unexpected local source probe: %s", p)
+		return nil, mode.ErrInvalidSpecifier
+	})
+	res, err := DefaultRegistry().Build(t.Context(), []string{CodingPresetName}, ApplyOptions{
+		WorkDir: t.TempDir(), TrustMode: true,
+	}, loader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Close()
+	sess, err := mode.New(mode.Options{Modules: res.Registry})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	if err := BootstrapCodingSession(t.Context(), sess); err != nil {
+		t.Fatal(err)
+	}
+	result, err := sess.Submit(t.Context(), mode.Request{Code: `
+		for (const name of ["$", "process"]) {
+			const source = require(name);
+			if (source !== require(name + "/index") || source !== require(name + "/index.js")) {
+				throw new Error("unexpected preset entry: " + name);
+			}
+			let denied = false;
+			try { require(name + "/local"); } catch { denied = true; }
+			if (!denied) throw new Error("unexpected local subpath: " + name);
+		}
+		typeof $ === "function" && typeof process.cwd === "function"
+	`})
+	if err != nil || result.Value != true {
+		t.Fatalf("preset module entry points: %+v, %v", result, err)
+	}
+}
+
 func TestCodingPresetRequiresTrustModeAndZeroModulesWithoutPreset(t *testing.T) {
 	reg := DefaultRegistry()
 
@@ -91,6 +128,9 @@ func TestCodingPresetRequiresTrustModeAndZeroModulesWithoutPreset(t *testing.T) 
 		}
 		if !strings.Contains(strings.ToLower(res.Error.Message), "capability not found") {
 			t.Fatalf("require(%q) error = %q, want capability not found", modName, res.Error.Message)
+		}
+		if !errors.Is(runErr, mode.ErrCapabilityNotFound) || !errors.Is(runErr, mode.ErrModuleNotFound) {
+			t.Fatalf("require(%q) error = %v, want ErrCapabilityNotFound and ErrModuleNotFound", modName, runErr)
 		}
 	}
 }
@@ -372,6 +412,20 @@ func main() {
 	if len(bigMap["stdout"].(string)) != 128 || len(bigMap["stderr"].(string)) != 128 {
 		t.Fatalf("expected 128-byte truncated streams, got stdout=%d stderr=%d",
 			len(bigMap["stdout"].(string)), len(bigMap["stderr"].(string)))
+	}
+
+	// Each 5000-byte stream fits on its own. The combined return value
+	// exceeds the host budget before JS can read either truncation flag.
+	limited, closeLimited := buildCodingSessionWithOpts(t, ApplyOptions{WorkDir: wsDir, TrustMode: true},
+		mode.Options{InputLimits: mode.InputLimits{MaxBytes: 8192}})
+	defer closeLimited()
+	combined, err := limited.Submit(ctx, mode.Request{
+		Code:   `await require("exec").run(inputs.bin, ["big"], {maxOutputBytes: 5000})`,
+		Inputs: map[string]any{"bin": binPath},
+	})
+	if err == nil || combined.Error == nil || !strings.Contains(combined.Error.Message, "exec.run return") ||
+		!strings.Contains(combined.Error.Message, "8192") {
+		t.Fatalf("expected the host to reject both streams together: %+v, %v", combined.Error, err)
 	}
 
 	// 3. Timeout kills child process cleanly and reports timedOut: true.

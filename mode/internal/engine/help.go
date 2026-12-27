@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/dop251/goja"
 	"github.com/klarkxy/doro/mode/internal/modules"
@@ -15,6 +16,10 @@ import (
 
 func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 	var b strings.Builder
+	const notice = "\n[help truncated]"
+	truncated := func() string {
+		return trimToUTF8Bytes(b.String(), maxHelpBytes-len(notice)) + notice
+	}
 	b.WriteString("Window Help:\n  help.search(query, offset?) finds capabilities by task. Use help(match.id) for details.\n")
 
 	// 1. Available modules
@@ -25,12 +30,12 @@ func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 	} else {
 		for _, info := range avail {
 			status := ""
-			if r.modLoader.isAvailableLoaded(info) {
-				status = " [loaded]"
+			if state := r.modLoader.availableStatus(info); state != "" {
+				status = " [" + state + "]"
 			}
 			line := fmt.Sprintf("  - %s (%s)%s", info.Name, info.Kind, status)
 			if info.Description != "" {
-				line += ": " + info.Description
+				line += ": " + trimToUTF8Bytes(info.Description, maxHelpBytes)
 			}
 			if info.Kind == "native" && r.modLoader.reg != nil {
 				if nm, ok := r.modLoader.reg.LookupNative(info.Name); ok && nm != nil && len(nm.Exports) > 0 {
@@ -46,6 +51,9 @@ func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 				}
 			}
 			b.WriteString(line + "\n")
+			if b.Len() >= maxHelpBytes {
+				return truncated()
+			}
 		}
 	}
 
@@ -54,6 +62,9 @@ func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 		b.WriteString("\nUnavailable capabilities:\n")
 		for _, uc := range r.unavailableCapsList {
 			b.WriteString(fmt.Sprintf("  - %s: unavailable (%s)\n", uc.Name, uc.Reason))
+			if b.Len() >= maxHelpBytes {
+				return truncated()
+			}
 		}
 	}
 
@@ -67,6 +78,9 @@ func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 	b.WriteString("  - _, _error, _n: last result, last error, and turn n result history\n")
 
 	// 4. User top-level globals & history
+	if names := r.helpGlobals(vm); len(names) != 0 {
+		b.WriteString("\nHost globals (inspect with help(value)): " + strings.Join(names, ", ") + "\n")
+	}
 	if slots, err := r.listSlotsOnLoop(vm); err == nil && len(slots) > 0 {
 		b.WriteString("\nGlobals:\n")
 		limit := min(len(slots), maxHelpItems)
@@ -77,6 +91,9 @@ func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 				kind = "const"
 			}
 			b.WriteString(fmt.Sprintf("  - %s (%s %s)\n", s.name, kind, r.safeTypeSummary(vm, s.value)))
+			if b.Len() >= maxHelpBytes {
+				return truncated()
+			}
 		}
 		if len(slots) > limit {
 			b.WriteString(fmt.Sprintf("  ... (%d more globals)\n", len(slots)-limit))
@@ -91,8 +108,10 @@ func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 		b.WriteString("\nHistory vars: " + strings.Join(hist, ", ") + "\n")
 	}
 
-	out, _ := truncateUTF8(strings.TrimRight(b.String(), "\n"), maxHelpBytes)
-	return out
+	if b.Len() > maxHelpBytes {
+		return truncated()
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
@@ -115,6 +134,13 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 			if nm, ok := r.modLoader.reg.LookupNative(name); ok && nm != nil {
 				return r.formatNativeModuleSpecHelp(nm)
 			}
+			if pkg, ok := r.modLoader.documentedPackage(name); ok {
+				status := r.modLoader.availableStatus(pkg)
+				if status == "" {
+					status = "not yet loaded"
+				}
+				return joinHelp(fmt.Sprintf("module %q (package, %s): %s", name, status, pkg.Description), pkg.Help.Detail)
+			}
 			if mod, ok := r.modLoader.lookupLoadedPackage(name); ok && mod.moduleObj != nil {
 				if expVal, ok := safeGetProp(mod.moduleObj, "exports"); ok && expVal != nil {
 					if expObj, ok := expVal.(*goja.Object); ok {
@@ -128,6 +154,9 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 					return fmt.Sprintf("module %q (%s, not yet loaded): load with require(%q)", info.Name, info.Kind, info.Name)
 				}
 			}
+		}
+		if obj := r.helpGlobal(vm, name); obj != nil {
+			return r.formatLoadedModuleHelp(vm, obj, r.modDocs[obj])
 		}
 		return fmt.Sprintf("string(%d): %s", len(text), strconv.Quote(trimToUTF8Bytes(text, 256)))
 	}
@@ -143,6 +172,9 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 		return joinHelp(formatHostDoc(doc), doc.Detail)
 	}
 	if mdoc, ok := r.modDocs[obj]; ok {
+		if mdoc.Global && !r.globalAttached(mdoc.Name) {
+			return "Host global is not attached."
+		}
 		return r.formatLoadedModuleHelp(vm, obj, mdoc)
 	}
 
@@ -231,7 +263,11 @@ func (r *Runtime) formatNativeModuleSpecHelp(nm *modules.NativeModule) string {
 
 func (r *Runtime) formatLoadedModuleHelp(vm *goja.Runtime, obj *goja.Object, mdoc moduleDoc) string {
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("module %q (native)", mdoc.Name))
+	if mdoc.Global {
+		b.WriteString("global " + mdoc.Name)
+	} else {
+		b.WriteString(fmt.Sprintf("module %q (native)", mdoc.Name))
+	}
 	if mdoc.Description != "" {
 		b.WriteString(": " + mdoc.Description)
 	}
@@ -544,7 +580,85 @@ func (r *Runtime) enrichRuntimeError(ev *EvalError) {
 	}
 	if hint := r.runtimeHint(ev.Message); hint != "" {
 		ev.Message += " (hint: " + r.boundedHint(hint, maxHintBytes) + ")"
+		ev.HintAdded = true
 	}
+}
+
+// A diagnostic name alone need not identify a public export. Only link to a
+// catalog entry when it is the same callable, including calls via a facade.
+func (r *Runtime) argumentHint(fn *HostFunc, name string, obj *goja.Object) string {
+	module, member, ok := strings.Cut(name, ".")
+	visible, listed := false, false
+	if ok && name == fn.Name() && len(name) <= 64 && utf8.ValidString(name) &&
+		modules.ValidCatalogName(module) && !strings.Contains(module, ":") {
+		visible, listed = r.modLoader.argumentTarget(module, member, fn)
+	}
+	// Input docs are evicted by JS function identity, even when a script
+	// retains the closure or a later input wraps the same Go HostFunc.
+	doc, documented := r.lookupHostDoc(obj)
+	direct, candidate := !doc.Native, false
+	if !listed && visible && doc.member == member && doc.exports != nil && r.modDocs[doc.exports].Name == module {
+		direct = r.safeOwnPropDesc(r.loop.vm, doc.exports, member).value == obj
+		_, static := r.modLoader.reg.(*modules.StaticRegistry)
+		candidate = !direct && !static
+	}
+	if listed || candidate {
+		quoted := jsStringLiteral("function:" + module + ":" + member)
+		if len(quoted) <= 192 && (r.redact == nil || r.redact(quoted) == quoted) {
+			if candidate {
+				// A custom registry's catalog budget may be unknown. The ID
+				// is the original export's, not a claim that it is indexed.
+				return " (hint: if listed in the catalog, check arguments with help(" + quoted + "))"
+			}
+			return " (hint: check arguments with help(" + quoted + "))"
+		}
+	}
+	if documented && direct && (doc.Description != "" || doc.Detail != "") {
+		return " (hint: pass the called function to help() to inspect its arguments)"
+	}
+	return " (hint: use help() to inspect available operations)"
+}
+
+// A window can expose session controls as globals without advertising a
+// CommonJS module. Ask its registry instead of probing user-owned JS values.
+type globalSessionProvider interface {
+	GlobalSessionControls() (history, archiveRestore bool)
+}
+
+// Snapshot reservations also cover noncanonical names such as _0 and _01.
+func isResultReference(name string) bool {
+	if len(name) < 2 || name[0] != '_' || name[1] < '1' || name[1] > '9' {
+		return false
+	}
+	n, err := strconv.ParseInt(name[1:], 10, 64)
+	return err == nil && n <= MaxSafeInteger
+}
+
+func (r *Runtime) historyHint(name string) string {
+	hint := "This _n name is unavailable. Check help() for recent names."
+	if name == r.lastResultRef && r.autoUnderscoreFn != nil {
+		auto, err := safeCallCallable(r.autoUnderscoreFn, goja.Undefined())
+		if err == nil && auto != nil && auto.ToBoolean() {
+			hint = "The latest result may still be in _. Save it before checking help() for recent names."
+		}
+	}
+	var history, restore bool
+	if window, ok := r.modLoader.reg.(globalSessionProvider); ok {
+		history, restore = window.GlobalSessionControls()
+	} else {
+		history = r.modLoader.visibleFunction("session", "history") != nil
+		restore = r.modLoader.visibleFunction("session", "archive") != nil && r.modLoader.visibleFunction("session", "restore") != nil
+		if history || restore {
+			hint += ` Use the session module from require("session").`
+		}
+	}
+	if history {
+		hint += " Inspect turn summaries with await session.history()."
+	}
+	if restore {
+		hint += " After an archive, check await session.archive() and use await session.restore(name) for a saved binding. This does not restore _n."
+	}
+	return hint
 }
 
 func (r *Runtime) runtimeHint(message string) string {
@@ -555,6 +669,11 @@ func (r *Runtime) runtimeHint(message string) string {
 		return r.requireHint("child_process")
 	case "ReferenceError: process is not defined":
 		return r.requireHint("node:process")
+	}
+	if ref, ok := strings.CutPrefix(message, "ReferenceError: "); ok {
+		if name, ok := strings.CutSuffix(ref, " is not defined"); ok && isResultReference(name) {
+			return r.historyHint(name)
+		}
 	}
 	member := extractMissingMember(message)
 	if member == "" {

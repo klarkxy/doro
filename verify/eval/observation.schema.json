@@ -47,11 +47,47 @@
       "task": {"enum":["stock_zh","price_en","format_zh","format_en","cli_named","join.first","join.only_b","absent","single"]}
     }}
   ],
+  "allOf": [
+    {
+      "if": {"properties":{"task":{"const":"recover.first"}}},
+      "then": {"properties":{"a":{"$ref":"#/$defs/recovery"}, "b":{"$ref":"#/$defs/recovery"}}}
+    },
+    {
+      "if": {"properties":{"task":{"const":"absent"}}},
+      "then": {"properties":{"a":{"$ref":"#/$defs/noBusiness"}, "b":{"$ref":"#/$defs/noBusiness"}}}
+    },
+    {
+      "if": {"properties":{"task":{"enum":["stock_zh","price_en","format_zh","format_en","cli_named"]}}},
+      "then": {"properties":{"a":{"$ref":"#/$defs/lookupOrFormat"}, "b":{"$ref":"#/$defs/lookupOrFormat"}}}
+    },
+    {
+      "if": {"properties":{"task":{"const":"join.first"}}},
+      "then": {"properties":{"a":{"$ref":"#/$defs/join"}, "b":{"$ref":"#/$defs/join"}}}
+    }
+  ],
   "$defs": {
+    "success": {"properties":{"result":{"const":"ok"}}},
+    "recovery": {
+      "if": {"$ref":"#/$defs/success"},
+      "then": {"properties":{"failed_calls":{"minimum":1}}}
+    },
+    "noBusiness": {
+      "if": {"$ref":"#/$defs/success"},
+      "then": {"properties":{"business_calls":{"maximum":0}}}
+    },
+    "lookupOrFormat": {
+      "if": {"$ref":"#/$defs/success"},
+      "then": {"properties":{"business_calls":{"minimum":1}}}
+    },
+    "join": {
+      "if": {"$ref":"#/$defs/success"},
+      "then": {"properties":{"business_calls":{"minimum":5}}}
+    },
     "label": {"type":"string","pattern":"^[a-zA-Z0-9][a-zA-Z0-9_.+-]{0,95}$"},
     "flag": {"type":["boolean","null"]},
     "count": {"type":["integer","null"],"minimum":0},
     "noModel": {"properties": {
+      "result":{"not":{"const":"not_selected"}},
       "first_selected":{"type":"null"}, "misselected":{"type":"null"}, "model_rounds":{"type":"null"},
       "context_bytes":{"type":"null"}, "output_bytes":{"type":"null"},
       "input_tokens":{"type":"null"}, "output_tokens":{"type":"null"},
@@ -103,7 +139,7 @@
         "elapsed_ms": {"$ref":"#/$defs/count"},
         "failed_calls": {"$ref":"#/$defs/count"}
       },
-      "if": {"properties": {"result":{"const":"ok"}}},
+      "if": {"$ref":"#/$defs/success"},
       "then": {"properties": {
         "answer_ok":{"const":true}, "complete":{"const":true}, "effects_ok":{"const":true},
         "model_rounds":{"maximum":8}, "tool_calls":{"maximum":8}, "elapsed_ms":{"maximum":45000}

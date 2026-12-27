@@ -80,6 +80,15 @@ func validPairFields(dec *json.Decoder, root bool) bool {
 	return !success || (input <= maxTotalTokens && output <= maxTotalTokens-input)
 }
 
+func expectPair(t *testing.T, schema *llm.OutputSchema, pair map[string]any, want bool) {
+	t.Helper()
+	data, err := json.Marshal(pair)
+	check(t, err)
+	if validPair(schema, data) != want {
+		t.Errorf("expected valid=%t", want)
+	}
+}
+
 func TestObservation(t *testing.T) {
 	schema, err := llm.LoadOutputSchemaFile("observation.schema.json")
 	check(t, err)
@@ -98,6 +107,11 @@ func TestObservation(t *testing.T) {
 		return
 	}
 
+	checkObservation(t, schema, observationFixture(t, schema))
+}
+
+func observationFixture(t *testing.T, schema *llm.OutputSchema) map[string]any {
+	t.Helper()
 	// Exercise the contract with in-memory unit inputs only. A blank form
 	// cannot be mistaken for an observation, and unknowns must stay null.
 	blank, err := os.ReadFile("observation.template.json")
@@ -121,13 +135,13 @@ func TestObservation(t *testing.T) {
 		}
 		arm["result"] = "unverified"
 	}
+	return pair
+}
+
+func checkObservation(t *testing.T, schema *llm.OutputSchema, pair map[string]any) {
 	expect := func(want bool) {
 		t.Helper()
-		data, err := json.Marshal(pair)
-		check(t, err)
-		if validPair(schema, data) != want {
-			t.Errorf("expected valid=%t", want)
-		}
+		expectPair(t, schema, pair, want)
 	}
 	expect(true)
 	a := pair["a"].(map[string]any)
@@ -192,4 +206,47 @@ func TestObservation(t *testing.T) {
 	delete(a, "transcript")
 	pair["model"] = "doro-synth-secret-redaction"
 	expect(false)
+}
+
+func TestObservationOutcomes(t *testing.T) {
+	schema, err := llm.LoadOutputSchemaFile("observation.schema.json")
+	check(t, err)
+	for _, side := range []string{"a", "b"} {
+		t.Run(side+"/selection", func(t *testing.T) {
+			pair := observationFixture(t, schema)
+			pair[side].(map[string]any)["result"] = "not_selected"
+			expectPair(t, schema, pair, false)
+			pair["layer"], pair["model"], pair["effort"] = "model", "unit-test", "off"
+			expectPair(t, schema, pair, true)
+		})
+		for _, tc := range []struct {
+			comparison, task, metric string
+			valid, invalid           int
+		}{
+			{"execution", "recover.first", "failed_calls", 1, 0},
+			{"discovery", "absent", "business_calls", 0, 1},
+			{"discovery", "stock_zh", "business_calls", 1, 0},
+			{"discovery", "price_en", "business_calls", 1, 0},
+			{"discovery", "format_zh", "business_calls", 1, 0},
+			{"discovery", "format_en", "business_calls", 1, 0},
+			{"discovery", "cli_named", "business_calls", 1, 0},
+			{"execution", "join.first", "business_calls", 5, 4},
+			{"discovery", "join.first", "business_calls", 5, 4},
+		} {
+			t.Run(side+"/"+tc.comparison+"/"+tc.task, func(t *testing.T) {
+				pair := observationFixture(t, schema)
+				pair["comparison"], pair["task"] = tc.comparison, tc.task
+				arm := pair[side].(map[string]any)
+				arm["answer_ok"], arm["complete"], arm["effects_ok"] = true, true, true
+				arm["result"] = "ok"
+				expectPair(t, schema, pair, true) // unavailable counter
+				arm[tc.metric] = tc.valid
+				expectPair(t, schema, pair, true)
+				arm[tc.metric] = tc.invalid
+				expectPair(t, schema, pair, false)
+				arm["result"] = "execution"
+				expectPair(t, schema, pair, true) // retain failure evidence
+			})
+		}
+	}
 }

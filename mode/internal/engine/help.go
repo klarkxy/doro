@@ -77,6 +77,9 @@ func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 	b.WriteString("  - _, _error, _n: last result, last error, and turn n result history\n")
 
 	// 4. User top-level globals & history
+	if names := r.helpGlobals(vm); len(names) != 0 {
+		b.WriteString("\nHost globals (inspect with help(value)): " + strings.Join(names, ", ") + "\n")
+	}
 	if slots, err := r.listSlotsOnLoop(vm); err == nil && len(slots) > 0 {
 		b.WriteString("\nGlobals:\n")
 		limit := min(len(slots), maxHelpItems)
@@ -151,6 +154,9 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 				}
 			}
 		}
+		if obj := r.helpGlobal(vm, name); obj != nil {
+			return r.formatLoadedModuleHelp(vm, obj, r.modDocs[obj])
+		}
 		return fmt.Sprintf("string(%d): %s", len(text), strconv.Quote(trimToUTF8Bytes(text, 256)))
 	}
 
@@ -165,6 +171,9 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 		return joinHelp(formatHostDoc(doc), doc.Detail)
 	}
 	if mdoc, ok := r.modDocs[obj]; ok {
+		if mdoc.Global && !r.globalAttached(mdoc.Name) {
+			return "Host global is not attached."
+		}
 		return r.formatLoadedModuleHelp(vm, obj, mdoc)
 	}
 
@@ -253,7 +262,11 @@ func (r *Runtime) formatNativeModuleSpecHelp(nm *modules.NativeModule) string {
 
 func (r *Runtime) formatLoadedModuleHelp(vm *goja.Runtime, obj *goja.Object, mdoc moduleDoc) string {
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("module %q (native)", mdoc.Name))
+	if mdoc.Global {
+		b.WriteString("global " + mdoc.Name)
+	} else {
+		b.WriteString(fmt.Sprintf("module %q (native)", mdoc.Name))
+	}
 	if mdoc.Description != "" {
 		b.WriteString(": " + mdoc.Description)
 	}

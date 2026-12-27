@@ -282,6 +282,12 @@ func (r *Runtime) deriveCallContext() (context.Context, *evalScope, func()) {
 	return callCtx, ownerScope, cleanup
 }
 
+// A native host can expose an object from a private module as a global
+// even when attaching to an existing VM. Only trust the original export.
+type globalExportProvider interface {
+	HelpGlobalExport() (module, name string)
+}
+
 // BindNativeExports validates and materializes a host-registered native module's
 // exports onto vm using the exact same validation, snapshot, and HostFunc binding
 // pipeline as turn inputs. Exposed for the CommonJS module loader (#19).
@@ -290,7 +296,18 @@ func (r *Runtime) BindNativeExports(vm *goja.Runtime, moduleName string, exports
 	if err != nil {
 		return nil, err
 	}
-	return r.materializeObject(vm, prepared.entries, rootValuePath(fmt.Sprintf("module %q", moduleName)), true), nil
+	bound := r.materializeObject(vm, prepared.entries, rootValuePath(fmt.Sprintf("module %q", moduleName)), true)
+	if provider, ok := r.modLoader.reg.(globalExportProvider); ok {
+		module, name := provider.HelpGlobalExport()
+		// The freshly materialized exports are own data properties. Capture
+		// identity before any JS can replace the object in the module cache.
+		if module == moduleName && exports[name] != nil && (r.redact == nil || r.redact(name) == name) {
+			if obj, ok := bound.Get(name).(*goja.Object); ok {
+				r.recordModuleDoc(obj, moduleDoc{Name: name, Global: true})
+			}
+		}
+	}
+	return bound, nil
 }
 
 func (r *Runtime) materializeInputs(vm *goja.Runtime, prepared *preparedObject) *goja.Object {

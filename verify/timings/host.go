@@ -17,6 +17,10 @@ import (
 	"github.com/klarkxy/doro/internal/mcpserver"
 )
 
+// Unversioned plans used the same IDs with and without inputs.timing_id.
+// Version only the host mapping so the measured stdio frames stay unchanged.
+const hostPlanPrefix = "v2-"
+
 type plannedCall struct {
 	Task      string                 `json:"task"`
 	Phase     string                 `json:"phase"`
@@ -48,8 +52,8 @@ func PrepareHost(dir string, n, rows int, dst io.Writer) error {
 					first = -1
 				}
 				for i := first; i < len(task.scripts); i++ {
-					id := callID(session, phase, i)
-					args := mcpserver.RunCodeInput{Session: session, Code: task.scripts[max(i, 0)], Inputs: trace(id)}
+					id := hostPlanPrefix + callID(session, phase, i)
+					args := mcpserver.RunCodeInput{Session: session, Code: task.scripts[max(i, 0)]}
 					if err := e.Encode(plannedCall{task.name, phase, rep, id, args}); err != nil {
 						return err
 					}
@@ -203,8 +207,8 @@ func decodeBoundedHost(src io.Reader, run *hostRun, limit int64) bool {
 
 // CompareHost accepts whole tasks only. The paired stdio subset always uses
 // the recorder-off variant. Host measurements never fill missing stdio data.
-// Include the receipt's session and session_closed when available. Legacy
-// session_id-only records cannot prove a named window on an isolated call.
+// Include the receipt's session and session_closed when available. A
+// session_id alone cannot prove a named window on an isolated call.
 // Keep manual observations without matching turn sequences separate.
 func (r *Report) CompareHost(src io.Reader) error {
 	var run hostRun
@@ -223,10 +227,14 @@ func (r *Report) CompareHost(src io.Reader) error {
 	byID := map[string]*hostCall{}
 	for i := range run.Calls {
 		h := &run.Calls[i]
-		if byID[h.ID] != nil || !h.validDurations() {
+		id, ok := strings.CutPrefix(h.ID, hostPlanPrefix)
+		if !ok {
+			return errors.New("unsupported host plan ID: regenerate with -prepare-host and remeasure")
+		}
+		if byID[id] != nil || !h.validDurations() {
 			return errors.New("duplicate host ID or invalid duration/bytes")
 		}
-		byID[h.ID] = h
+		byID[id] = h
 	}
 	all := series{}
 	hostByLocal := map[string]string{}

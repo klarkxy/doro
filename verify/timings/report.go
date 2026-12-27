@@ -44,6 +44,9 @@ func metrics(s Sample) map[string]int64 {
 		if m.Status != "session_archived" {
 			v["executions"]++
 		}
+		if m.ProfileStatUS != nil {
+			v["profile_stat_us"] += *m.ProfileStatUS
+		}
 		if d := m.Debug; d != nil {
 			v["handler_ms"] += d.HandlerMS
 			v["lookup_us"] += d.LookupUS

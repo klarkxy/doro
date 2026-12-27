@@ -35,10 +35,10 @@ func checkPlan(t *testing.T, r *Report) {
 			if err := d.Decode(&plan); err != nil {
 				t.Fatal(err)
 			}
-			if plan.Task != s.Task || plan.Phase != s.Phase || plan.ID != m.ID || plan.Arguments.Inputs["timing_id"] != m.ID {
+			if plan.Task != s.Task || plan.Phase != s.Phase || plan.ID != hostPlanPrefix+m.ID || plan.Arguments.Inputs != nil {
 				t.Fatalf("unexpected host plan entry for %s", m.ID)
 			}
-			host.Calls = append(host.Calls, hostCall{ID: m.ID, SessionID: "private-" + m.sessionID, Session: &plan.Arguments.Session, Status: m.Status,
+			host.Calls = append(host.Calls, hostCall{ID: plan.ID, SessionID: "private-" + m.sessionID, Session: &plan.Arguments.Session, Status: m.Status,
 				Generation: m.Generation, TurnSeq: m.TurnSeq, Elapsed: &elapsed, Result: m.expected})
 		}
 	}
@@ -200,7 +200,7 @@ func TestPrepareHostRetry(t *testing.T) {
 }
 
 const validHostJSON = `{"host":"test","version":"1","os":"test","arch":"test","doro_version":"test","rows_per_shard":1,
-	"calls":[{"id":"test","elapsed_us":90,"host_wait_us":5,"session_id":"private","vm_generation":1,"turn_seq":1,"status":"completed","result":0}]}`
+	"calls":[{"id":"v2-test","elapsed_us":90,"host_wait_us":5,"session_id":"private","vm_generation":1,"turn_seq":1,"status":"completed","result":0}]}`
 
 func hostTestReport() *Report {
 	zero := 0
@@ -219,7 +219,7 @@ func TestHostDuplicateFields(t *testing.T) {
 		{"folded receipt", `"elapsed_us":90`, `"ELAPSED_US":-1,"elapsed_us":90`},
 		{"unicode fold", `"elapsed_us":90`, `"elap\u017fed_us":-1,"elapsed_us":90`},
 		{"null overwrite", `"result":0`, `"sent_bytes":-1,"sent_bytes":null,"result":0`},
-		{"duplicate identity", `"id":"test"`, `"id":"private","id":"test"`},
+		{"duplicate identity", `"id":"v2-test"`, `"id":"private","id":"v2-test"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := hostTestReport()
@@ -260,7 +260,7 @@ func TestHostColdReceipt(t *testing.T) {
 		valid, legacy bool
 	}{
 		{"named", `"session_id":"private","session":"b0001-0-a","session_closed":false`, true, false},
-		{"legacy alias", `"session_id":"匿名窗口"`, true, true},
+		{"session ID only", `"session_id":"匿名窗口"`, true, true},
 		{"one shot", `"session_id":"private","session_closed":true`, false, false},
 		{"closed named", `"session_id":"private","session":"b0001-0-a","session_closed":true`, false, false},
 		{"empty name", `"session_id":"private","session":""`, false, false},
@@ -345,7 +345,7 @@ func compareReceipts(t *testing.T, r *Report, calls []hostCall) error {
 	return r.CompareHost(bytes.NewReader(data))
 }
 
-func TestHostWindowMapping(t *testing.T) {
+func hostWindowSamples() ([]Sample, []hostCall) {
 	var samples []Sample
 	var calls []hostCall
 	add := func(task, phase string, trial, index, result int, turn int64) {
@@ -354,14 +354,43 @@ func TestHostWindowMapping(t *testing.T) {
 		m := &Call{ID: id, sessionID: local, Status: "completed", Generation: 1, TurnSeq: turn, expected: &result}
 		samples = append(samples, Sample{Task: task, Phase: phase, Trial: trial, session: local, Calls: []*Call{m}})
 		elapsed := int64(50)
-		calls = append(calls, hostCall{ID: id, SessionID: "private-" + local, Session: &local, Status: m.Status,
+		calls = append(calls, hostCall{ID: hostPlanPrefix + id, SessionID: "private-" + local, Session: &local, Status: m.Status,
 			Generation: 1, TurnSeq: turn, Elapsed: &elapsed, Wait: &elapsed, Result: &result})
 	}
 	add("noop", "cold", 1, 0, 0, 1)
 	add("noop", "reuse", 1, 0, 0, 2)
 	add("small_read", "cold", 1, 1, 42, 1)
 	add("noop", "cold", 2, 0, 0, 1)
+	return samples, calls
+}
 
+func TestHostPlanVersion(t *testing.T) {
+	samples, calls := hostWindowSamples()
+	r := &Report{Environment: map[string]any{"rows_per_shard": 1}, Samples: samples,
+		Summary: map[string]map[string]distribution{}, Unavailable: []string{"external_host_wait"}}
+
+	// The old plan also sent this ID in inputs.timing_id. Its receipt
+	// otherwise matches, even when mixed with a current reuse sample.
+	legacy := calls[0]
+	legacy.ID = "b0001-0-a-cold-1"
+	for _, bad := range [][]hostCall{{legacy}, {calls[1], legacy}} {
+		if err := compareReceipts(t, r, bad); err == nil || !strings.Contains(err.Error(), "-prepare-host") {
+			t.Fatalf("expected a request to regenerate the host plan, got %v", err)
+		}
+		if r.Host != nil || len(r.Summary) != 0 || !slices.Equal(r.Unavailable, []string{"external_host_wait"}) {
+			t.Fatal("failed import changed the report")
+		}
+	}
+	if err := compareReceipts(t, r, calls); err != nil {
+		t.Fatalf("retry with current plan: %v", err)
+	}
+	if r.Host.Calls[0].ID != "v2-b0001-0-a-cold-1" || r.Summary["matched_stdio/noop/cold"]["rpc_calls"].N != 2 {
+		t.Fatal("lost the plan ID or matched trials")
+	}
+}
+
+func TestHostWindowMapping(t *testing.T) {
+	samples, calls := hostWindowSamples()
 	for _, tc := range []struct {
 		name    string
 		index   int
@@ -409,7 +438,7 @@ func TestHostSparseMetrics(t *testing.T) {
 
 		elapsed, sent, received, wait, handler := int64(1200), int64(4), int64(5), int64(0), int64(1)
 		for _, m := range s.Calls {
-			h := hostCall{ID: m.ID, SessionID: "private-" + local, Session: &local, Status: m.Status, Generation: m.Generation,
+			h := hostCall{ID: hostPlanPrefix + m.ID, SessionID: "private-" + local, Session: &local, Status: m.Status, Generation: m.Generation,
 				TurnSeq: m.TurnSeq, Result: m.expected, Elapsed: &elapsed, Sent: &sent, Received: &received,
 				Wait: &wait, Handler: &handler}
 			// Opposite missing beats leave disjoint complete trials for each direction.
@@ -453,8 +482,8 @@ func TestHostValidation(t *testing.T) {
 		{`"turn_seq":1`, `"turn_seq":2`}, {`"elapsed_us":90`, `"elapsed_us":null`},
 		{`"host_wait_us":5`, `"host_wait_us":91`}, {`"host_wait_us":5`, `"handler_ms":1,"lookup_us":2000`},
 		{`"host_wait_us":5`, `"sent_bytes":-1`}, {`"host_wait_us":5`, `"code":"private"`},
-		{`"rows_per_shard":1`, `"rows_per_shard":2`}, {`"id":"test"`, `"id":"unknown"`},
-		{`"version":"1"`, `"version":"/private"`}, {`}]}`, `},{"id":"test","elapsed_us":1}]}`},
+		{`"rows_per_shard":1`, `"rows_per_shard":2`}, {`"id":"v2-test"`, `"id":"v2-unknown"`},
+		{`"version":"1"`, `"version":"/private"`}, {`}]}`, `},{"id":"v2-test","elapsed_us":1}]}`},
 	} {
 		if err := r.CompareHost(strings.NewReader(strings.Replace(validHostJSON, pair[0], pair[1], 1))); err == nil {
 			t.Fatalf("accepted %s", pair[1])

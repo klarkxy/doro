@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -121,7 +122,16 @@ func TestLocalMCPJoin(t *testing.T) {
 	stock.checkCalls(t, "A", "B")
 	price.checkCalls(t, "A", "B")
 
-	s := newWindow(t, shopRegistry(t, ctx, specs))
+	reg := shopRegistry(t, ctx, specs)
+	full := preset.CapabilitySummary(reg, nil)
+	small := preset.CapabilitySummaryWithBudget(reg, nil, 64)
+	t.Logf("stock + price: default=%d bytes, budget=64 emitted=%d bytes", len(full), len(small))
+	if !strings.Contains(full, "mcp/svc_a") || !strings.Contains(full, "mcp/svc_b") ||
+		!strings.Contains(full, "库存") || !strings.Contains(full, "单价") ||
+		len(small) > 64 || !strings.Contains(small, "help.search(query)") {
+		t.Fatalf("unexpected discovery summaries: %q / %q", full, small)
+	}
+	s := newWindow(t, reg)
 	window := turn(t, s, `
 		const fetch = async name => {
 			const svc = require("mcp/"+name);

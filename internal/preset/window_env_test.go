@@ -326,8 +326,8 @@ func TestGlobPatternsGuardrailsAndBraceExpansion(t *testing.T) {
 		t.Errorf("staticGit = %#v, want []", m2["staticGit"])
 	}
 
-	expanded := expandBraces("{a,b,c,d}{1,2,3,4}{x,y,z,w,v}")
-	if len(expanded) != 64 {
+	expanded, clipped := expandBraces("{a,b,c,d}{1,2,3,4}{x,y,z,w,v}")
+	if !clipped || len(expanded) != 64 {
 		t.Fatalf("expandBraces len = %d, want 64", len(expanded))
 	}
 	for _, p := range expanded {

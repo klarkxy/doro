@@ -491,7 +491,7 @@ func (b *HostBridge) createDeferredSession(opts mode.Options, owner *statusVM) (
 		w := b.win
 		b.mu.RUnlock()
 		if w != nil {
-			if w.isInternalSubmitActive() {
+			if w.isBootstrapping(owner.sess) {
 				return
 			}
 			w.onTurnEvent(ev)

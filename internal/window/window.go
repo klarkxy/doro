@@ -101,8 +101,9 @@ type Window struct {
 	pendingErr     error
 	closed         bool
 
-	internalSubmitDepth atomic.Int32
-	submitSeq           atomic.Uint64
+	// Concurrent candidates must suppress only their own ready-hook turns.
+	bootstrapping sync.Map // *mode.Session -> struct{}
+	submitSeq     atomic.Uint64
 
 	activeMu            sync.RWMutex
 	activeEmit          func(tui.WindowEvent) error
@@ -239,7 +240,7 @@ func (w *Window) createBootstrappedSession(baseOpts mode.Options, owner *statusV
 	}
 	baseOnTurn := opts.OnTurnEvent
 	opts.OnTurnEvent = func(ev mode.TurnEvent) {
-		if w.isInternalSubmitActive() {
+		if w.isBootstrapping(owner.sess) {
 			return
 		}
 		w.onTurnEvent(ev)
@@ -308,8 +309,8 @@ func (w *Window) bootstrapSession(sess *mode.Session) error {
   if (w.doro) defineRO("doro", w.doro);
 })();`
 
-	w.internalSubmitDepth.Add(1)
-	defer w.internalSubmitDepth.Add(-1)
+	w.bootstrapping.Store(sess, struct{}{})
+	defer w.bootstrapping.Delete(sess)
 
 	if err := sess.Bootstrap(context.Background(), bootstrap); err != nil {
 		return fmt.Errorf("window: mount globals: %w", err)
@@ -322,8 +323,9 @@ func (w *Window) bootstrapSession(sess *mode.Session) error {
 	return nil
 }
 
-func (w *Window) isInternalSubmitActive() bool {
-	return w.internalSubmitDepth.Load() > 0
+func (w *Window) isBootstrapping(sess *mode.Session) bool {
+	_, ok := w.bootstrapping.Load(sess)
+	return ok
 }
 
 func (w *Window) initStandaloneSession(incrementGen bool) error {

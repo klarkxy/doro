@@ -331,6 +331,14 @@ func (m *Manager) Acquire(ctx context.Context, key SessionKey, opts AcquireOptio
 	}, nil
 }
 
+// Private causes distinguish a Manager cancellation from a caller that supplied
+// the same public sentinel to WithCancelCause. VMs returning context.Cause
+// still report cancellation through errors.Is.
+var (
+	errSubmitHostClose    = fmt.Errorf("%w: %w", ErrHostClosed, context.Canceled)
+	errSubmitSessionClose = fmt.Errorf("%w: %w", ErrSessionClosed, context.Canceled)
+)
+
 // Submit executes one foreground turn on the logical session identified by key.
 //
 // If the logical session is currently StateArchived:
@@ -397,8 +405,10 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 		preExecErr       error
 	)
 
-	execCtx, cancelExec := m.deriveRunContext(ctx)
-	defer cancelExec()
+	execCtx, cancelExec := context.WithCancelCause(ctx)
+	defer cancelExec(nil)
+	stop := context.AfterFunc(m.closeCtx, func() { cancelExec(errSubmitHostClose) })
+	defer stop()
 
 	m.withLock(func() {
 		if m.closed {
@@ -489,6 +499,16 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 	}
 
 	res, submitErr := vm.raw.Submit(execCtx, req)
+	// Snapshot the first cancellation before any post-turn work can race a close.
+	var closedBy error
+	if submitErr != nil {
+		switch context.Cause(execCtx) {
+		case errSubmitSessionClose:
+			closedBy = ErrSessionClosed
+		case errSubmitHostClose:
+			closedBy = ErrHostClosed
+		}
+	}
 	endTime := m.now()
 	duration := endTime.Sub(startTime)
 	if duration < 0 {
@@ -503,7 +523,6 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 
 	var (
 		postArchive  *archiveWork
-		closedBy     error
 		turnNum      int
 		finalState   SessionState
 		finalVMID    = vm.id
@@ -553,12 +572,6 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 			s.endBusyLocked()
 			busyReleased = true
 			finalState = s.state
-			if submitErr != nil && ctx.Err() == nil {
-				closedBy = ErrSessionClosed
-				if m.closed {
-					closedBy = ErrHostClosed
-				}
-			}
 			return
 		}
 
@@ -1071,7 +1084,7 @@ func (m *Manager) CloseSession(ctx context.Context, key SessionKey) error {
 			tombstone *logicalSession
 			vm        *managedVM
 			busyWait  chan struct{}
-			cancelSub func()
+			cancelSub context.CancelCauseFunc
 			diskOnly  bool
 			retErr    error
 		)
@@ -1174,7 +1187,7 @@ func (m *Manager) CloseSession(ctx context.Context, key SessionKey) error {
 		}
 
 		if cancelSub != nil {
-			cancelSub()
+			cancelSub(errSubmitSessionClose)
 		}
 		var closeErr error
 		if vm != nil {
@@ -1484,7 +1497,7 @@ func (m *Manager) Close() error {
 	var (
 		idleArchives []archiveWork
 		busyVMs      []*managedVM
-		busyCancels  []func()
+		busyCancels  []context.CancelCauseFunc
 		pendingVMs   []*managedVM
 	)
 	m.withLock(func() {
@@ -1522,7 +1535,7 @@ func (m *Manager) Close() error {
 
 	var errs []error
 	for _, cancel := range busyCancels {
-		cancel()
+		cancel(errSubmitHostClose)
 	}
 	for _, vm := range ephemeralVMs {
 		if err := vm.closeOnce(); err != nil {

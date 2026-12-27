@@ -95,3 +95,98 @@ func TestManager_BusyTurnCanceledBeforeVMClose(t *testing.T) {
 		})
 	}
 }
+
+// Hold the VM's response until both cancellation sources have fired.
+type gatedCancelVM struct {
+	ctxOnlyVM
+	observed chan struct{}
+	release  chan struct{}
+}
+
+func (v *gatedCancelVM) Submit(ctx context.Context, req mode.Request) (mode.Result, error) {
+	res, err := v.ctxOnlyVM.Submit(ctx, req)
+	close(v.observed)
+	<-v.release
+	return res, err
+}
+
+func TestManager_BusyTurnFirstCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		closeErr    error
+		callerFirst bool
+	}{
+		{"CloseSessionThenCaller", host.ErrSessionClosed, false},
+		{"CloseThenCaller", host.ErrHostClosed, false},
+		{"CallerThenCloseSession", host.ErrSessionClosed, true},
+		{"CallerThenClose", host.ErrHostClosed, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			vm := &gatedCancelVM{
+				ctxOnlyVM: ctxOnlyVM{id: "gated", entered: make(chan struct{})},
+				observed:  make(chan struct{}),
+				release:   make(chan struct{}),
+			}
+			vm.closeFn = func() error {
+				defer close(vm.release)
+				select {
+				case <-vm.observed:
+					// Even if the caller cancels before Submit returns, the
+					// first cancellation must still identify the closer.
+					cancel(context.Canceled)
+					return nil
+				case <-time.After(5 * time.Second):
+					cancel(nil)
+					return errors.New("VM did not observe cancellation before Close")
+				}
+			}
+			mgr, err := host.NewManager(host.Config{VMFactory: func(context.Context, host.VMSpec) (host.VM, error) {
+				return vm, nil
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer mgr.Close()
+			key := host.SessionKey{Name: "busy"}
+			done := make(chan error, 1)
+			go func() {
+				_, err := mgr.Submit(ctx, key, mode.Request{Code: "1"}, host.SubmitOptions{})
+				done <- err
+			}()
+			select {
+			case <-vm.entered:
+			case err := <-done:
+				t.Fatalf("Submit returned before entering VM: %v", err)
+			}
+			if tc.callerFirst {
+				// A caller-supplied cause can itself be a public close sentinel.
+				cancel(tc.closeErr)
+				select {
+				case <-vm.observed:
+				case <-time.After(5 * time.Second):
+					t.Fatal("VM did not observe caller cancellation")
+				}
+			}
+			if tc.closeErr == host.ErrSessionClosed {
+				err = mgr.CloseSession(t.Context(), key)
+			} else {
+				err = mgr.Close()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			submitErr := <-done
+			if !errors.Is(submitErr, context.Canceled) {
+				t.Errorf("Submit lost VM cancellation: %v", submitErr)
+			}
+			for _, closed := range []error{host.ErrSessionClosed, host.ErrHostClosed, mode.ErrClosed} {
+				want := !tc.callerFirst && (closed == tc.closeErr || closed == mode.ErrClosed)
+				if errors.Is(submitErr, closed) != want {
+					t.Errorf("errors.Is(%v, %v) = %t, want %t", submitErr, closed, !want, want)
+				}
+			}
+		})
+	}
+}

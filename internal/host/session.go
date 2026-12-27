@@ -1,6 +1,7 @@
 package host
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -81,7 +82,7 @@ type logicalSession struct {
 
 	busy           bool
 	busyDone       chan struct{}
-	submitCancel   func()
+	submitCancel   context.CancelCauseFunc
 	postTurn       postTurnAction
 	closing        bool
 	pendingDelete  bool              // true if ArchiveStore.Delete failed during CloseSession; blocks resurrection until retried

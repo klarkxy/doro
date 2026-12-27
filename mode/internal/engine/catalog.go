@@ -94,7 +94,7 @@ func (m *moduleLoader) capabilities(query string, start catalogCursor) catalogIn
 	}
 	c.nativeDoc = useNativeDescription(m.reg)
 	visible := m.catalogInfos(scope)
-	c.preferred = preferredModule(visible, query)
+	c.preferred = m.preferredModule(visible, query)
 	// Only a continuation can refer to provider records beyond the
 	// first scan. Remember bounded hints for returned IDs, never details.
 	if start.phase == "op" && start.at > 0 && start.module < len(visible) {
@@ -111,25 +111,44 @@ func (m *moduleLoader) capabilities(query string, start catalogCursor) catalogIn
 // Start with the module explicitly named by an ID or qualified query.
 // Search the public list only. A user-supplied name cannot trigger an
 // unlisted provider, and an unrelated full segment cannot hide the target.
-func preferredModule(visible []modules.ModuleInfo, query string) int {
-	if _, tail, ok := strings.Cut(query, ":"); ok {
-		if name, _, found := strings.Cut(tail, ":"); found && name != "" {
-			query = name
+func (m *moduleLoader) preferredModule(visible []modules.ModuleInfo, query string) int {
+	find := func(name string) (int, bool) {
+		return slices.BinarySearchFunc(visible, name, func(info modules.ModuleInfo, key string) int {
+			return strings.Compare(info.Name, key)
+		})
+	}
+	// An opaque member can contain any number of colons. Do not interpret
+	// the middle field as a module if a qualified function explains it.
+	head, tail, _ := strings.Cut(query, ":")
+	fallback, found := find(query)
+	if name, _, ok := strings.Cut(tail, ":"); ok && name != "" {
+		if i, listed := find(name); listed {
+			if reservedSource(head) {
+				return i
+			}
+			fallback, found = i, true
 		}
 	}
-	// Both modules and members can contain dots. Prefer the longest
-	// registered prefix, including the exact module name.
-	for query != "" {
-		if i, ok := slices.BinarySearchFunc(visible, query, func(info modules.ModuleInfo, name string) int {
-			return strings.Compare(info.Name, name)
-		}); ok {
-			return i
-		}
-		dot := strings.LastIndexByte(query, '.')
-		if dot < 0 {
+	// A qualified function outranks a module with the same full name.
+	// Only probe a listed prefix when the spelling is ambiguous. Never
+	// enumerate exports or invoke Discover to choose a traversal order.
+	for {
+		dot := strings.LastIndexByte(head, '.')
+		if dot <= 0 {
 			break
 		}
-		query = query[:dot]
+		head = head[:dot]
+		if i, listed := find(head); listed {
+			if !found {
+				return i
+			}
+			if _, mod, ok := m.catalogModule(head); ok && mod != nil && hostFunction(mod.Exports[query[dot+1:]]) != nil {
+				return i
+			}
+		}
+	}
+	if found {
+		return fallback
 	}
 	return 0
 }
@@ -427,7 +446,7 @@ func (c *catalogIndex) collect(lookup func(string) (*modules.NativeModule, bool)
 				members = slices.Sorted(maps.Keys(mod.Exports))
 				// A full map may straddle a segment. Keep the same order
 				// when resuming even if the next segment has more room.
-				c.preferMember(name, members)
+				c.preferMember(name, members, mod.Exports)
 			}
 			for j := start.at; j < len(members); j++ {
 				if c.stop(i, "member", j) {
@@ -464,9 +483,9 @@ func (c *catalogIndex) exactMembers(module string) []string {
 	return []string{c.query}
 }
 
-func (c *catalogIndex) preferMember(name string, members []string) {
+func (c *catalogIndex) preferMember(name string, members []string, exports map[string]any) {
 	for _, key := range c.exactMembers(name) {
-		if j, found := slices.BinarySearch(members, key); found {
+		if j, found := slices.BinarySearch(members, key); found && hostFunction(exports[key]) != nil {
 			members[0], members[j] = members[j], members[0]
 			return
 		}

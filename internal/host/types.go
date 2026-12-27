@@ -43,8 +43,8 @@ const (
 
 // Sentinel errors returned by Manager operations.
 var (
-	// ErrPoolBusy indicates every Hot VM slot (up to MaxHotVMs) is simultaneously
-	// busy executing a foreground turn, so no idle VM can be demoted via LRU.
+	// ErrPoolBusy indicates every Hot VM slot is in use or reserved by a
+	// foreground turn, so no further idle VM can be demoted via LRU.
 	// Callers may retry once an active turn finishes.
 	ErrPoolBusy = errors.New("host: hot VM pool is busy")
 
@@ -246,6 +246,9 @@ type SessionSnapshot struct {
 }
 
 // Stats reports point-in-time host pool counters and configuration.
+// HotVMs includes idle VMs being archived until physical close completes.
+// IdleVMs counts VMs without a foreground turn, including those reserved
+// for archival. Closed means admission has stopped; Close waits for drain.
 type Stats struct {
 	LogicalSessions     int           `json:"logical_sessions"`
 	HotVMs              int           `json:"hot_vms"`
@@ -322,6 +325,10 @@ func (o SubmitOptions) previousArchive(rec *ArchiveRecord) *ArchiveRecord {
 // SessionID is always the stable logical Session identity across VM generations;
 // VMID identifies the VM after any scheduled reset. Result.SessionID is
 // the physical VM that ran the turn.
+// State reflects availability at turn cleanup. A concurrent CloseSession
+// retires the session (StateClosed), while Close retains the logical session
+// (StateArchived). Both set Result.SessionClosed without changing the VM's
+// status, value, or original error.
 type SubmitResult struct {
 	SessionID       string         `json:"session_id,omitempty"`
 	Key             SessionKey     `json:"key,omitempty"`

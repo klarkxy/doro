@@ -24,7 +24,7 @@ func (m *moduleLoader) bindPackageHelp(vm *goja.Runtime, info modules.ModuleInfo
 	if !ok || isJSProxy(obj) || obj == vm.GlobalObject() {
 		return
 	}
-	record := func(v goja.Value, label, summary, detail string) {
+	record := func(v goja.Value, label, detail string, pkg *modules.ModuleInfo) {
 		fn, ok := v.(*goja.Object)
 		if !ok || isJSProxy(fn) {
 			return
@@ -33,10 +33,10 @@ func (m *moduleLoader) bindPackageHelp(vm *goja.Runtime, info modules.ModuleInfo
 			return
 		}
 		if _, exists := m.rt.lookupHostDoc(fn); !exists {
-			m.rt.recordHostDoc(fn, hostDoc{Name: label, Description: summary, Detail: detail, Builtin: true})
+			m.rt.recordHostDoc(fn, hostDoc{Name: label, packageInfo: pkg, Detail: detail, Builtin: true})
 		}
 	}
-	record(obj, info.Name, m.rt.moduleSummary(info), info.Help.Detail)
+	record(obj, info.Name, info.Help.Detail, &info)
 	scope := m.rt.getScope(m.rt.loop.CurrentExecScope())
 	for member, detail := range info.Help.Members {
 		if scope != nil && (scope.aborted.Load() || scope.ctx.Err() != nil) {
@@ -49,7 +49,7 @@ func (m *moduleLoader) bindPackageHelp(vm *goja.Runtime, info modules.ModuleInfo
 		}
 		value, err := safeCallCallable(m.rt.safeOwnMemberFn, goja.Undefined(), obj, vm.ToValue(member))
 		if err == nil {
-			record(value, info.Name+"."+member, "", detail)
+			record(value, info.Name+"."+member, detail, nil)
 		}
 	}
 }

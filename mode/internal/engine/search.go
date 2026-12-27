@@ -123,11 +123,14 @@ func matchRank(c modules.Capability, raw, q string, terms []string) int {
 	return 1
 }
 
-// A hit contains only the fields needed for ordering and a snapshot index.
-// Oversized providers use the same order before applying the item limit.
+const searchPreviewBytes = 240
+
+// Oversized providers also retain the public preview and normalized status.
+// The raw keyword list is no longer needed once the hit has a rank.
 type catalogHit struct {
 	i, rank, priority int
 	id                string
+	preview, status   string
 }
 
 func compareHits(a, b catalogHit) int {
@@ -148,8 +151,12 @@ func searchPage(vm *goja.Runtime, index catalogIndex, query string, offset int) 
 		if index.canceled() {
 			break
 		}
-		if rank := matchRank(c, query, q, terms); rank > 0 {
-			matches = append(matches, catalogHit{i, rank, c.Priority, c.ID})
+		rank := index.seen[c.ID]
+		if rank == 0 {
+			rank = matchRank(c, query, q, terms)
+		}
+		if rank > 0 {
+			matches = append(matches, catalogHit{i: i, rank: rank, priority: c.Priority, id: c.ID})
 		}
 	}
 	if !index.canceled() {
@@ -186,7 +193,7 @@ func searchPage(vm *goja.Runtime, index catalogIndex, query string, offset int) 
 		put(row, "source", c.Source)
 		put(row, "module", c.Module)
 		put(row, "status", c.Status)
-		put(row, "summary", trimToUTF8Bytes(c.Summary, 240))
+		put(row, "summary", trimToUTF8Bytes(c.Summary, searchPreviewBytes))
 		rows = append(rows, row)
 	}
 	out := vm.CreateObject(nil)
@@ -220,7 +227,7 @@ func searchPage(vm *goja.Runtime, index catalogIndex, query string, offset int) 
 		hint += " A source is offline. Reconnect before retrying."
 	}
 	if index.incomplete {
-		hint += " A source directory is incomplete. Refresh its listing before retrying."
+		hint += " A source directory is incomplete. Index limits may omit operations. For MCP, check the module's tools() result directly."
 	}
 	put(out, "hint", hint)
 	return out
@@ -252,7 +259,11 @@ func (r *Runtime) describeCapability(js goja.String, id string) (string, bool) {
 	detail := c.Detail
 	switch c.Source {
 	case "builtin":
-		detail = "Window global: " + c.Name
+		if strings.Contains(c.Name, ".") {
+			detail = "Object member: " + c.Name
+		} else {
+			detail = "Window global: " + c.Name
+		}
 	case "package":
 		detail = "VM startup snapshot. Confirm with require(" + jsStringLiteral(c.Module) + "); use a new VM to rescan packages."
 		if c.Detail != "" {

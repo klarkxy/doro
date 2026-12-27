@@ -2,7 +2,7 @@ package engine
 
 import (
 	"encoding/json"
-	"maps"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -55,13 +55,77 @@ type resultSampler struct {
 	// formatter and the sampler. Never retain a JS object across turns.
 	names     map[previewField]string
 	texts     map[previewField]maskedText
-	numbers   map[previewField]any
+	numbers   map[previewNumber]any
 	ambiguous map[*goja.Object]map[string]bool
+	orders    map[reflect.Value]*snapshotKeys
+	prefixes  map[*goja.Object]previewPrefix
+
+	// One whole-field conversion per sampler, never a mask shared across fields.
+	lastNative goja.String
+	lastUTF8   string
+}
+
+// On an early budget exit, keep the converted siblings of the failed
+// field at each level. Only the unread suffix still needs live descriptors.
+type previewPrefix struct {
+	items     []any
+	total     int64
+	fields    map[string]any
+	keys      []string
+	stoppedAt string
+	value     goja.Value
+}
+
+func (s *jsonResultState) rememberPrefix(obj *goja.Object, prefix previewPrefix) {
+	// A detached prefix is safe for direct display only without redaction.
+	if !s.samplePreviews || !s.oversized || s.sampler == nil || s.sampler.rt.redact != nil {
+		return
+	}
+	if s.sampler.prefixes == nil {
+		s.sampler.prefixes = make(map[*goja.Object]previewPrefix)
+	}
+	s.sampler.prefixes[obj] = prefix
+}
+
+// Keep JS enumeration order per detached map, even for different snapshots
+// of the same object. Use original names for selection and only final names
+// for lookup and display, including collision suffixes.
+type snapshotKeys struct {
+	original []string
+	renamed  map[string]string
+}
+
+func (p *resultSampler) rememberKeys(obj map[string]any, keys []string) {
+	if p.orders == nil {
+		p.orders = make(map[reflect.Value]*snapshotKeys)
+	}
+	p.orders[reflect.ValueOf(obj)] = &snapshotKeys{original: keys}
+}
+
+func (p *resultSampler) moveKeys(from, to map[string]any) *snapshotKeys {
+	order := p.orders[reflect.ValueOf(from)]
+	delete(p.orders, reflect.ValueOf(from))
+	order.renamed = make(map[string]string)
+	p.orders[reflect.ValueOf(to)] = order
+	return order
+}
+
+func (s snapshotKeys) name(key string) string {
+	if masked, ok := s.renamed[key]; ok {
+		return masked
+	}
+	return key
 }
 
 type previewField struct {
 	obj *goja.Object
 	key string
+}
+
+// A getter can return different numbers on successive visits to the same field.
+type previewNumber struct {
+	field previewField
+	value any
 }
 
 type maskedText struct {
@@ -96,24 +160,43 @@ func encodeSample(value any, room int) (string, bool) {
 
 // Keep descriptor reads bounded even for sparse arrays and aliased trees.
 // Additional sampling (especially the tail) must never run user getters.
-func (p *resultSampler) field(parent any, key string, room, depth int) any {
+func (p *resultSampler) field(parent any, key string, room, textRoom, depth int) any {
 	switch data := parent.(type) {
 	case []any:
 		index, _ := strconv.Atoi(key)
 		return p.detached(data[index], room, depth)
 	case map[string]any:
+		if _, text := data[key].(string); text {
+			room = textRoom
+		}
 		return p.detached(data[key], room, depth)
 	}
 	obj := parent.(*goja.Object)
 	const omitted = "…"
-	d := p.rt.safeOwnPropDesc(p.vm, obj, key)
-	if d.readErr != nil || !d.exists || d.isAccessor || d.value == nil {
-		return omitted
+	var value goja.Value
+	if prefix, ok := p.prefixes[obj]; ok {
+		if prefix.items != nil {
+			if i, err := strconv.Atoi(key); err == nil && i >= 0 && i < len(prefix.items) {
+				return p.detached(prefix.items[i], room, depth)
+			}
+		} else if _, known := prefix.fields[key]; known {
+			return p.field(prefix.fields, key, room, textRoom, depth)
+		}
+		if key == prefix.stoppedAt {
+			value = prefix.value
+		}
+	}
+	if value == nil {
+		d := p.rt.safeOwnPropDesc(p.vm, obj, key)
+		if d.readErr != nil || !d.exists || d.isAccessor || d.value == nil {
+			return omitted
+		}
+		value = d.value
 	}
 	var sample any
-	switch x := d.value.(type) {
+	switch x := value.(type) {
 	case goja.String:
-		sample = p.text(previewField{obj, key}, x, room)
+		sample = p.text(previewField{obj, key}, x, textRoom)
 	case *goja.Object:
 		sample = p.container(x, room, depth)
 	default:
@@ -128,9 +211,6 @@ func (p *resultSampler) field(parent any, key string, room, depth int) any {
 			sample = p.number(previewField{obj, key}, sample)
 		}
 	}
-	if _, ok := encodeSample(sample, room); !ok {
-		return omitted
-	}
 	return sample
 }
 
@@ -141,8 +221,7 @@ func (p *resultSampler) fieldText(field previewField, js goja.String, room int) 
 	// An alias can get a larger slot later. Mask once with enough context
 	// for any sample, or for the mixed formatter's larger first pass.
 	limit := max(room, maxSampleTextBytes)
-	first, last, w := p.rt.stringEdges(js, limit+previewRedactSlackBytes)
-	m := maskedText{first, last, w.whole}
+	m := p.maskText(js, limit+previewRedactSlackBytes)
 	if p.rt.redact != nil {
 		if p.texts == nil {
 			p.texts = make(map[previewField]maskedText)
@@ -154,6 +233,23 @@ func (p *resultSampler) fieldText(field previewField, js goja.String, room int) 
 		}
 	}
 	return m
+}
+
+func (p *resultSampler) maskText(js goja.String, limit int) maskedText {
+	// Opaque redactors need the entire field up to stringEdges' native
+	// limit. A repeated UTF-16 value would otherwise allocate a fresh
+	// conversion for every key. Keep at most 3 bytes per code unit.
+	if p.rt.redact != nil && p.rt.redactPreviewEdge == nil && !hasDirectString(js, p.rt.hostStringType) {
+		if n := js.Length(); n > maxSampleTextBytes && n <= DefaultMaxResultBytes {
+			if p.lastNative == nil || !js.SameAs(p.lastNative) {
+				p.lastNative, p.lastUTF8 = js, js.String()
+			}
+			s := p.rt.redact(p.lastUTF8)
+			return maskedText{s, s, true}
+		}
+	}
+	first, last, w := p.rt.stringEdges(js, limit)
+	return maskedText{first, last, w.whole}
 }
 
 // Clone even short masks: the redactor may return a slice of a large UTF-8
@@ -198,6 +294,12 @@ func (p *resultSampler) container(obj *goja.Object, room, depth int) any {
 	}
 	p.visiting[obj] = struct{}{}
 	defer delete(p.visiting, obj)
+	if prefix, ok := p.prefixes[obj]; ok {
+		if prefix.items != nil {
+			return p.array(obj, prefix.total, room, depth)
+		}
+		return p.object(obj, snapshotKeys{original: prefix.keys}, room, depth)
+	}
 	switch obj.ClassName() {
 	case "Array":
 		if n, ok := p.rt.safeArrayLength(p.vm, obj); ok {
@@ -206,7 +308,7 @@ func (p *resultSampler) container(obj *goja.Object, room, depth int) any {
 	case "Object":
 		if isPlainResultObject(obj, p.rt.objectProto) {
 			if keys, err := safeObjectKeys(obj); err == nil {
-				return p.object(obj, keys, room, depth)
+				return p.object(obj, snapshotKeys{original: keys}, room, depth)
 			}
 		}
 	}
@@ -242,6 +344,7 @@ func (p *resultSampler) array(obj any, total int64, room, depth int) any {
 		return out
 	}
 	head := (count + 1) / 2
+	var borrowed []int
 	for i := range count {
 		index := int64(i)
 		if i == head && gap > 0 {
@@ -250,7 +353,30 @@ func (p *resultSampler) array(obj any, total int64, room, depth int) any {
 		if i >= head {
 			index += gap
 		}
-		out = append(out, p.field(obj, strconv.FormatInt(index, 10), share, depth+1))
+		value := p.field(obj, strconv.FormatInt(index, 10), share, share, depth+1)
+		// Check the entire child, including nested omission markers, on
+		// both the live and detached paths. Numbers are indivisible: let
+		// them share unused bytes before replacing any with an ellipsis.
+		switch value.(type) {
+		case int64, float64:
+			if raw, ok := encodeSample(value, remaining); !ok {
+				value = "…"
+			} else if len(raw) > max(share, minSampleBytes) {
+				borrowed = append(borrowed, len(out))
+			}
+		default:
+			if _, ok := encodeSample(value, share); !ok {
+				value = "…"
+			}
+		}
+		out = append(out, value)
+	}
+	if len(borrowed) > 0 {
+		if _, ok := encodeSample(out, room); !ok {
+			for _, i := range borrowed {
+				out[i] = "…"
+			}
+		}
 	}
 	if depth == 0 {
 		p.coverage.Head = int64(head)
@@ -284,31 +410,37 @@ func sampleKeys(keys []string, count int) []string {
 	return out
 }
 
-func (p *resultSampler) object(obj any, keys []string, room, depth int) any {
+func (p *resultSampler) object(obj any, fields snapshotKeys, room, depth int) any {
+	keys := fields.original
 	total := len(keys)
 	if depth == 0 {
 		p.coverage = PreviewCoverage{Kind: "object", Total: int64(total)}
 	}
 	selected := sampleKeys(keys, min(maxPreviewItems, max(4, room/128)))
 	out := make(map[string]any, len(selected))
-	var order []string
+	type member struct {
+		name       string
+		identifier bool
+		share      int
+	}
+	var order []member
 	if total == 0 {
 		return out
 	}
-	// The wrapper is only needed for omitted keys. Reserve enough for
-	// the largest possible omission count when deliberately sampling.
-	remaining := room - 2
+	// Charge each key for a comma, then return the first comma's byte.
+	remaining := room - 2 + 1
 	if len(selected) < total {
-		remaining -= len(`{\"omitted\":,\"sample\":}`) + len(strconv.Itoa(total))
+		remaining -= len(`{\"omitted\":,\"sample\":}`) + len(strconv.Itoa(total-len(selected)))
 	}
 	share := remaining / len(selected)
 	for _, k := range selected {
-		if len(k) > max(0, share)+previewRedactSlackBytes {
+		keyName := fields.name(k)
+		if len(keyName) > max(0, share)+previewRedactSlackBytes {
 			continue
 		}
-		name := k
+		name := keyName
 		if live, ok := obj.(*goja.Object); ok {
-			if p.ambiguousKey(live, k) {
+			if p.ambiguousKey(live, k, keys) {
 				continue
 			}
 			name = p.name(live, k)
@@ -322,38 +454,66 @@ func (p *resultSampler) object(obj any, keys []string, room, depth int) any {
 		}
 		key, _ := json.Marshal(string(encoded))
 		// The two outer quotes cancel the colon and comma allowance.
-		if budget := share - len(key); budget >= 1 {
-			value := p.field(obj, k, budget, depth+1)
-			if _, ok := encodeSample(value, budget); ok {
-				out[name] = value
-				order = append(order, name)
-			}
+		identifier := k == "id" || k == "path"
+		fair := share - len(key)
+		budget := fair
+		if identifier {
+			// Let short identifiers borrow unused space. Nested containers
+			// still get only their share to keep recursive work bounded.
+			budget = remaining - len(key)
 		}
+		if budget < 1 {
+			continue
+		}
+		value := p.field(obj, keyName, max(1, fair), budget, depth+1)
+		if _, ok := encodeSample(value, budget); !ok {
+			if budget < minSampleBytes {
+				continue
+			}
+			value = "…"
+		}
+		out[name] = value
+		order = append(order, member{name, identifier, fair})
 	}
-	if depth == 0 {
-		p.coverage.Head = int64(len(out))
-	}
-	if len(out) == total {
-		return out
-	}
-	// An unexpected omission (e.g. a long key) also needs a wrapper.
-	// Discard the least useful entries first, without reading them again.
+	// Try the entire selection first. If a large identifier crowds out
+	// other fields, shorten its already masked sample before dropping keys.
 	for len(order) > 0 {
-		wrapped := map[string]any{"omitted": total - len(out), "sample": out}
-		if _, ok := encodeSample(wrapped, room); ok {
+		result := out
+		if len(out) != total {
+			result = map[string]any{"omitted": total - len(out), "sample": out}
+		}
+		if _, ok := encodeSample(result, room); ok {
 			if depth == 0 {
 				p.coverage.Head = int64(len(out))
 			}
-			return wrapped
+			return result
+		}
+		shortened := false
+		for _, m := range order {
+			if !m.identifier || m.share < minSampleBytes {
+				continue
+			}
+			value := out[m.name]
+			if _, fits := encodeSample(value, m.share); fits {
+				continue
+			}
+			out[m.name] = "…"
+			if s, ok := value.(string); ok {
+				out[m.name] = sampleText(maskedText{first: s, last: s, whole: true}, m.share)
+			}
+			shortened = true
+		}
+		if shortened {
+			continue
 		}
 		drop := len(order) - 1
 		for i := drop; i >= 0; i-- {
-			if order[i] != "id" && order[i] != "path" {
+			if !order[i].identifier {
 				drop = i
 				break
 			}
 		}
-		delete(out, order[drop])
+		delete(out, order[drop].name)
 		order = slices.Delete(order, drop, drop+1)
 	}
 	if depth == 0 {
@@ -361,7 +521,7 @@ func (p *resultSampler) object(obj any, keys []string, room, depth int) any {
 		// A fully masked snapshot may contain only an oversized renamed
 		// key. Show it as preview text, never as a partial field name.
 		if _, detached := obj.(map[string]any); detached && total == 1 {
-			name := keys[0]
+			name := fields.name(keys[0])
 			hint := map[string]any{"omitted": 1, "keyPreview": sampleText(maskedText{first: name, last: name, whole: true}, room-32)}
 			if _, ok := encodeSample(hint, room); ok {
 				return hint
@@ -391,12 +551,13 @@ func (p *resultSampler) detached(value any, room, depth int) any {
 		}
 	case map[string]any:
 		if depth < maxPreviewDepth {
-			return p.object(v, slices.Sorted(maps.Keys(v)), room, depth)
+			if len(v) == 0 {
+				return v
+			}
+			return p.object(v, *p.orders[reflect.ValueOf(v)], room, depth)
 		}
 	default:
-		if _, ok := encodeSample(value, room); ok {
-			return value
-		}
+		return value
 	}
 	return "…"
 }
@@ -415,37 +576,79 @@ func redactNumber(value any, redact func(string) string) any {
 }
 
 func (p *resultSampler) number(field previewField, value any) any {
-	if masked, ok := p.numbers[field]; ok {
+	key := previewNumber{field, value}
+	if masked, ok := p.numbers[key]; ok {
 		return masked
 	}
 	if p.numbers == nil {
-		p.numbers = make(map[previewField]any)
+		p.numbers = make(map[previewNumber]any)
 	}
 	masked := redactNumber(value, p.rt.redact)
-	p.numbers[field] = masked
+	p.numbers[key] = masked
 	return masked
 }
 
-// Converting a lone UTF-16 surrogate to Go text replaces it with U+FFFD.
-// Never look up the replacement key on the user's object. Skip only names
-// that collide or cannot be disambiguated within the inspection budget.
-func (p *resultSampler) ambiguousKey(obj *goja.Object, key string) bool {
+// A lone surrogate and a literal U+FFFD decode to the same Go key. A
+// unique decoded name is safe only if the exact replacement-character
+// spelling is itself enumerable. Hidden properties must never supply values.
+func (p *resultSampler) ambiguousKey(obj *goja.Object, key string, keys []string) bool {
 	if !strings.ContainsRune(key, '\ufffd') {
 		return false
 	}
-	bad, cached := p.ambiguous[obj]
+	if p.ambiguous == nil {
+		p.ambiguous = make(map[*goja.Object]map[string]bool)
+	}
+	duplicates, cached := p.ambiguous[obj]
 	if !cached {
-		if p.ambiguous == nil {
-			p.ambiguous = make(map[*goja.Object]map[string]bool)
-		}
-		names, lone, total, ok := p.rt.safeOwnPropNamesWithSurrogates(p.vm, obj, maxDirItems)
-		if ok && total == len(names) {
-			bad = make(map[string]bool)
-			for i := range lone {
-				bad[names[i]] = true
+		duplicates = make(map[string]bool)
+		for _, k := range keys {
+			if strings.ContainsRune(k, '\ufffd') {
+				_, seen := duplicates[k]
+				duplicates[k] = seen
 			}
 		}
-		p.ambiguous[obj] = bad
+		p.ambiguous[obj] = duplicates
 	}
-	return bad == nil || bad[key]
+	return duplicates[key] || !p.rt.safeOwnPropDesc(p.vm, obj, key).enumerable
+}
+
+// Retry the mixed formatter only when reserving later array slots stopped
+// a string that previously fit. It reads data descriptors, never more getters.
+func (s *jsonResultState) checkMixedArray(value goja.Value, i, n int) {
+	js, ok := value.(goja.String)
+	if !ok || !s.samplePreviews || !s.oversized || s.sampler.rt.redact == nil || i+1 >= n || n > maxPreviewItems {
+		return
+	}
+	// Each following slot holds one digit and its comma. The current
+	// string still needs its two quotes.
+	room := s.maxBytes - s.usedBytes + 2*(n-i-1) - 2
+	_, s.tryMixed = fitJSString(js, s.directStringType, room)
+}
+
+// Keep structured coverage for oversized JSON. Only a complete mixed
+// rendering (including nested non-JSON members) can supersede the sample.
+func (s *jsonResultState) preview(v goja.Value) ExecResult {
+	p, limit := s.sampler, s.maxBytes
+	if s.samplePreviews && s.oversized && !s.tryMixed {
+		if js, ok := v.(goja.String); ok {
+			return p.rt.textPreview(js, limit)
+		}
+		if sample, ok := p.structuredPreview(v, limit); ok {
+			return sample
+		}
+	}
+	f := previewFormatter{resultSampler: p, maxBytes: limit}
+	text, trunc := f.formatPreview(v)
+	if s.samplePreviews && (trunc || s.tryMixed && !f.mixed) {
+		if sample, ok := p.structuredPreview(v, limit); ok {
+			return sample
+		}
+	}
+	if s.oversized && !trunc && !(s.tryMixed && f.mixed) {
+		if !s.samplePreviews {
+			text = forceTruncateUTF8(text, limit)
+		}
+		trunc = true
+	}
+	return ExecResult{HasResult: true, Value: text, Preview: true, Truncated: trunc}
 }

@@ -105,3 +105,113 @@ func TestSampledProjectionKeepsCompleteMaskOnce(t *testing.T) {
 		t.Fatalf("mask appeared more than once: %q", s)
 	}
 }
+
+func TestSampledNumberAliases(t *testing.T) {
+	for _, tc := range []struct {
+		name, code string
+		preview    bool
+	}{
+		{"object", `const row={id:765432109876}; [row,"<".repeat(80),row,row]`, true},
+		{"array", `const row=[765432109876]; [row,"<".repeat(80),row,row]`, true},
+		{"complete", `const row={id:765432109876}; [row,row]`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, MaxResultBytes: 192, Redact: func(s string) string {
+				if s == "765432109876" {
+					calls++
+					if calls == 1 {
+						return "mask"
+					}
+				}
+				return s
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			got := mustEval(t, r, tc.code, nil)
+			wire, err := json.Marshal(got.Value)
+			if err != nil || got.Preview != tc.preview || len(wire) > 192 || calls != 1 || strings.Contains(string(wire), "765432109876") || strings.Count(string(wire), "mask") != 2 {
+				t.Fatalf("calls=%d result=%+v err=%v", calls, got, err)
+			}
+		})
+	}
+}
+
+func TestSampledNumberIdentity(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, Redact: func(s string) string {
+		if s == "12" {
+			return "mask"
+		}
+		return s
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got := mustEval(t, r, `let reads=11; const row={get n(){return ++reads}}; [row,row]`, nil)
+	wire, _ := json.Marshal(got.Value)
+	if string(wire) != `[{"n":"mask"},{"n":13}]` {
+		t.Fatalf("changed getter value: %s", wire)
+	}
+}
+
+func TestSampledMixedCollectionNumbers(t *testing.T) {
+	calls := map[string]int{}
+	r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, MaxResultBytes: 192, Redact: func(s string) string {
+		switch s {
+		case "765432109876", "123456789012", "234567890123", "345678901234":
+			calls[s]++
+			if calls[s] == 1 {
+				return "*"
+			}
+		}
+		return s
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got := mustEval(t, r, `const m=new Map([[123456789012,234567890123]]);
+		const s=new Set([345678901234,7]); [765432109876,m,s,m,s]`, nil)
+	raw, _ := got.Value.(string)
+	if !got.Preview || got.Truncated || strings.Count(raw, `Map(1) { "*" => "*" }`) != 2 || strings.Count(raw, `Set(2) { "*", 7 }`) != 2 || len(calls) != 4 {
+		t.Fatalf("calls=%v result=%+v", calls, got)
+	}
+	for literal, n := range calls {
+		if n != 1 || strings.Contains(raw, literal) {
+			t.Fatalf("calls=%v text=%q", calls, raw)
+		}
+	}
+}
+
+func TestSampledWideReplacementKey(t *testing.T) {
+	for _, enumerable := range []string{"true", "false"} {
+		r, err := NewRuntime(RuntimeOptions{SamplePreviews: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		got := mustEval(t, r, `const o={}; for(let i=0;i<220;i++)Object.defineProperty(o,"k"+i,{value:i,enumerable:`+enumerable+`});
+			o["\ufffd"]=7; o`, nil)
+		m, _ := got.Value.(map[string]any)
+		if got.Preview || m["�"] != int64(7) || (enumerable == "true" && len(m) != 221) {
+			t.Fatalf("enumerable=%s preview=%v coverage=%+v fields=%d", enumerable, got.Preview, got.Coverage, len(m))
+		}
+	}
+}
+
+func TestSampledReplacementKeyCollision(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{SamplePreviews: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got := mustEval(t, r, `let reads=0;
+		({["\ud800"]:1, get ["\ufffd"](){reads++;return "hidden"},id:7})`, nil)
+	raw, _ := got.Value.(string)
+	if !got.Truncated || strings.Contains(raw, "hidden") || !strings.Contains(raw, `"id":7`) || mustEval(t, r, "reads", nil).Value != int64(0) {
+		t.Fatal(got)
+	}
+}

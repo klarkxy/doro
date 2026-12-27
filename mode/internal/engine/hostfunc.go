@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/dop251/goja"
@@ -343,6 +344,12 @@ func (r *Runtime) materializeValue(vm *goja.Runtime, pv preparedValue, path valu
 func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNative bool) goja.Value {
 	name := hf.displayName(path)
 	fnVal := vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		if !hf.sync && r.loop.reloadAborted() {
+			// As with a canceled in-flight call, leave the Promise pending.
+			// No handler, dispatch accounting or settlement is needed.
+			promise, _, _ := vm.NewPromise()
+			return vm.ToValue(promise)
+		}
 		args, valErr := extractJSArgs(r.objectProto, call.Arguments, r.inputLimits)
 		if !r.loop.IsBackgroundExecution() {
 			if scope := r.getScope(r.loop.CurrentExecScope()); scope != nil && scope.exitRequested.Load() {
@@ -503,5 +510,12 @@ func newJSArgError(vm *goja.Runtime, fnName string, err error) *goja.Object {
 }
 
 func newJSHostError(vm *goja.Runtime, fnName string, err error) *goja.Object {
-	return vm.NewGoError(fmt.Errorf("host function %q failed: %w", fnName, err))
+	wrapped := fmt.Errorf("host function %q failed: %w", fnName, err)
+	// A handler such as BorrowFloor can return an entire nested submission
+	// error. Keep its Unwrap chain on the Go side just as for direct require.
+	var resolution *moduleResolutionCause
+	if errors.As(err, &resolution) {
+		return vm.NewGoError(&moduleResolutionError{message: wrapped.Error(), cause: wrapped})
+	}
+	return vm.NewGoError(wrapped)
 }

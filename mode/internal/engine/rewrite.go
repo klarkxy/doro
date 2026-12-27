@@ -115,7 +115,7 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 	// identically by the single post-rewrite CompileAST call below.
 	if needsPreRewriteValidation(fnLit.Body.List) {
 		if _, err := goja.CompileAST(prg, false); err != nil {
-			ev := mapCompileError(filename, userLineCount, 0, err)
+			ev := mapCompileError(filename, userLineCount, err)
 			if looksLikeESM(userCode) {
 				ev.Message += esmHint
 			}
@@ -128,7 +128,7 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 
 	compiled, err := goja.CompileAST(prg, false)
 	if err != nil {
-		ev := mapCompileError(filename, userLineCount, 0, err)
+		ev := mapCompileError(filename, userLineCount, err)
 		if looksLikeESM(userCode) {
 			ev.Message += esmHint
 		}
@@ -941,14 +941,17 @@ func mapParseError(filename string, userLineCount, inlinePrefix int, err error) 
 	}
 }
 
-func mapCompileError(filename string, userLineCount, inlinePrefix int, err error) *EvalError {
+// Only turn programs still have a wrapper line at compile time.
+func mapCompileError(filename string, turnLines int, err error) *EvalError {
 	var cse *goja.CompilerSyntaxError
 	if errors.As(err, &cse) {
 		pos := file.Position{Filename: filename}
 		if cse.File != nil {
 			pos = cse.File.Position(cse.Offset)
 		}
-		pos = syntaxPosition(pos, userLineCount, inlinePrefix)
+		if turnLines > 0 {
+			pos.Line = mapWrapperLine(pos.Line, turnLines)
+		}
 		return &EvalError{
 			Kind:     ErrKindSyntax,
 			Message:  cse.Message,

@@ -3,6 +3,7 @@ package verify
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,12 +26,62 @@ type modeHost struct {
 	env                             []string
 }
 
+// Require a regular file and reject script launchers even when they have
+// no extension. The opt-in caller remains responsible for choosing a trusted CLI.
+func directHostExecutable(path string) bool {
+	if !filepath.IsAbs(path) || (runtime.GOOS == "windows" && !strings.EqualFold(filepath.Ext(path), ".exe")) {
+		return false
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var magic [4]byte
+	if _, err := io.ReadFull(f, magic[:]); err != nil {
+		return false
+	}
+	switch runtime.GOOS {
+	case "windows":
+		return string(magic[:2]) == "MZ"
+	case "darwin":
+		// Native 64-bit Mach-O or a universal binary (32/64-bit offsets).
+		switch string(magic[:]) {
+		case "\xcf\xfa\xed\xfe", "\xca\xfe\xba\xbe", "\xca\xfe\xba\xbf":
+			return true
+		}
+		return false
+	default:
+		return string(magic[:]) == "\x7fELF"
+	}
+}
+
+func TestDirectHostExecutable(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil || !directHostExecutable(exe) {
+		t.Fatalf("current test executable: %v", err)
+	}
+	wrapper := filepath.Join(t.TempDir(), "wrapper.exe")
+	if err := os.WriteFile(wrapper, []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{wrapper, filepath.Dir(wrapper), filepath.Base(exe), wrapper + ".missing"} {
+		if directHostExecutable(path) {
+			t.Errorf("accepted %q as a direct CLI executable", path)
+		}
+	}
+}
+
 func newModeHost(t *testing.T, cli, flag string) *modeHost {
 	t.Helper()
 	if cli == "" {
 		t.Skipf("opt in with -args -%s <absolute native executable>", flag)
 	}
-	if !filepath.IsAbs(cli) || (runtime.GOOS == "windows" && !strings.EqualFold(filepath.Ext(cli), ".exe")) {
+	if !directHostExecutable(cli) {
 		t.Fatal("supply an absolute path to a native CLI executable")
 	}
 	h := &modeHost{t: t, cli: cli, bin: buildSharedDoroBinary(t), home: t.TempDir(), work: t.TempDir(),

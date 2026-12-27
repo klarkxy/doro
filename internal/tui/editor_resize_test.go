@@ -64,6 +64,73 @@ func TestReadlineResizeInitialMeasurement(t *testing.T) {
 	}
 }
 
+// A caller-owned TTY keeps its own resize callback. Size is the only way
+// for the editor to observe a change while it was waiting for a key.
+type openPilot struct {
+	auto.Pilot
+	width int
+}
+
+func (p *openPilot) Size() (int, int, error) {
+	if p.width < 0 {
+		return 0, 0, fmt.Errorf("size unavailable")
+	}
+	return p.width, 24, nil
+}
+
+func (p *openPilot) Open(func(int, int)) error { panic("reopened caller's TTY") }
+func (p *openPilot) Close() error              { panic("closed caller's TTY") }
+
+func TestReadlineAlreadyOpenResize(t *testing.T) {
+	const prompt = "user > "
+	var out bytes.Buffer
+	p := &openPilot{width: 80}
+	p.Text = []string{"abc", keys.Home, keys.CtrlQ, keys.CtrlW, keys.Right, keys.End, keys.Enter}
+	p.OnGetKey = func(pilot *auto.Pilot) error {
+		switch pilot.Text[0] {
+		case keys.Home:
+			p.width = 5
+		case keys.CtrlQ:
+			if !strings.Contains(out.String(), "\x1b[1Gabc") {
+				t.Errorf("missed shrink before Home: %q", out.String())
+			}
+			p.width = 80
+		case keys.CtrlW:
+			if !strings.Contains(StripANSI(out.String()), prompt+"abc") {
+				t.Errorf("missed growth before quoted read: %q", out.String())
+			}
+			p.width = 4
+		case keys.Right:
+			if got := StripANSI(out.String()); !strings.Contains(got, "^Wa") || strings.Contains(got, "^Wab") {
+				t.Errorf("quoted key drawn at wrong width: %q", out.String())
+			}
+			p.width = 0
+		case keys.End:
+			p.width = -1
+		case keys.Enter:
+			p.width = 80
+		}
+		out.Reset()
+		return nil
+	}
+	ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
+	ed.editor.AfterCommand = func(b *readline.Buffer) {
+		want := 80 - len(prompt) - int(readline.ScrollMargin)
+		switch len(p.Text) {
+		case 5:
+			want = 4
+		case 3, 2, 1:
+			want = 3 // Keep the last valid width through zero and errors.
+		}
+		if got := int(b.ViewWidth()); got != want {
+			t.Errorf("%d keys left: view width %d, want %d", len(p.Text), got, want)
+		}
+	}
+	if got, err := ed.ReadLine(t.Context(), prompt); err != nil || got != keys.CtrlW+"abc" {
+		t.Fatalf("got %q, err=%v", got, err)
+	}
+}
+
 func TestReadlineResizeDuringEdit(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

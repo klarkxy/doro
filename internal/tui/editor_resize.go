@@ -151,17 +151,31 @@ func (t *promptTTY) Open(resize func(int, int)) error {
 		return nil
 	}
 	t.ownsTTY = true
-	return t.Tty.Open(func(w, h int) {
-		if w <= 0 {
-			return
+	return t.Tty.Open(t.onResize)
+}
+
+func (t *promptTTY) onResize(w, h int) {
+	if w <= 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.pendingWidth, t.pendingHeight = w, h
+	if t.waiting {
+		t.redraw()
+	}
+}
+
+// An already-open TTY owns its resize callback. Sample it after each
+// blocking read, while it is still safe to repaint before dispatch.
+func (t *promptTTY) readKey() (string, error) {
+	key, err := t.Tty.GetKey()
+	if !t.ownsTTY && err == nil {
+		if w, h, sizeErr := t.Tty.Size(); sizeErr == nil && w != t.width {
+			t.onResize(w, h)
 		}
-		t.mu.Lock()
-		defer t.mu.Unlock()
-		t.pendingWidth, t.pendingHeight = w, h
-		if t.waiting {
-			t.redraw()
-		}
-	})
+	}
+	return key, err
 }
 
 func (t *promptTTY) GetKey() (string, error) {
@@ -179,7 +193,7 @@ func (t *promptTTY) GetKey() (string, error) {
 	t.oldPrefix = nil
 	t.mu.Unlock()
 
-	key, err := t.Tty.GetKey()
+	key, err := t.readKey()
 	// Only the effective quoted-insert binding consumes another key. Wait
 	// here so resize can still repaint before readline locks the command.
 	var cmd readline.Command
@@ -188,7 +202,7 @@ func (t *promptTTY) GetKey() (string, error) {
 	}
 	if cmd == readline.CmdQuotedInsert {
 		t.quoted = &quotedKey{}
-		t.quoted.key, t.quoted.err = t.Tty.GetKey()
+		t.quoted.key, t.quoted.err = t.readKey()
 	}
 	t.mu.Lock()
 	t.waiting = false

@@ -3,7 +3,6 @@ package engine
 import (
 	"encoding/json"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -51,12 +50,13 @@ type catalogIndex struct {
 	items      []modules.Capability
 	seen       map[string]struct{}
 	scope      *evalScope
+	background *Runtime
 	start      catalogCursor
 	query      string
 	preferred  int
 	next       string
 	deepModule string
-	hints      map[string]int
+	hints      *catalogHints
 	scanned    int
 	bounded    bool
 	nativeDoc  bool
@@ -89,19 +89,20 @@ func Capabilities(reg modules.Registry) []modules.Capability {
 func (m *moduleLoader) capabilities(query string, start catalogCursor) catalogIndex {
 	scope := m.rt.getScope(m.rt.loop.CurrentExecScope())
 	c := catalogIndex{bounded: true, scope: scope, start: start, query: query, redact: m.rt.redact}
-	if scope.catalogCanceled() {
+	if scope == nil {
+		c.background = m.rt
+	}
+	if c.canceled() {
 		return c
 	}
 	c.nativeDoc = useNativeDescription(m.reg)
 	visible := m.catalogInfos(scope)
-	c.preferred = preferredModule(visible, query)
+	c.partial = m.catalogClipped
+	c.preferred = m.preferredModule(visible, query)
 	// Only a continuation can refer to provider records beyond the
 	// first scan. Remember bounded hints for returned IDs, never details.
 	if start.phase == "op" && start.at > 0 && start.module < len(visible) {
-		if m.discoveryHints == nil || len(m.discoveryHints) > maxCatalogItems-searchPageSize {
-			m.discoveryHints = make(map[string]int)
-		}
-		c.hints = m.discoveryHints
+		c.hints = &m.discoveryHints
 		c.deepModule = visible[c.position(start.module)].Name
 	}
 	c.collect(m.catalogNative, visible)
@@ -111,25 +112,44 @@ func (m *moduleLoader) capabilities(query string, start catalogCursor) catalogIn
 // Start with the module explicitly named by an ID or qualified query.
 // Search the public list only. A user-supplied name cannot trigger an
 // unlisted provider, and an unrelated full segment cannot hide the target.
-func preferredModule(visible []modules.ModuleInfo, query string) int {
-	if _, tail, ok := strings.Cut(query, ":"); ok {
-		if name, _, found := strings.Cut(tail, ":"); found && name != "" {
-			query = name
+func (m *moduleLoader) preferredModule(visible []modules.ModuleInfo, query string) int {
+	find := func(name string) (int, bool) {
+		return slices.BinarySearchFunc(visible, name, func(info modules.ModuleInfo, key string) int {
+			return strings.Compare(info.Name, key)
+		})
+	}
+	// An opaque member can contain any number of colons. Do not interpret
+	// the middle field as a module if a qualified function explains it.
+	head, tail, _ := strings.Cut(query, ":")
+	fallback, found := find(query)
+	if name, _, ok := strings.Cut(tail, ":"); ok && name != "" {
+		if i, listed := find(name); listed {
+			if reservedSource(head) {
+				return i
+			}
+			fallback, found = i, true
 		}
 	}
-	// Both modules and members can contain dots. Prefer the longest
-	// registered prefix, including the exact module name.
-	for query != "" {
-		if i, ok := slices.BinarySearchFunc(visible, query, func(info modules.ModuleInfo, name string) int {
-			return strings.Compare(info.Name, name)
-		}); ok {
-			return i
-		}
-		dot := strings.LastIndexByte(query, '.')
-		if dot < 0 {
+	// A qualified function outranks a module with the same full name.
+	// Only probe a listed prefix when the spelling is ambiguous. Never
+	// enumerate exports or invoke Discover to choose a traversal order.
+	for {
+		dot := strings.LastIndexByte(head, '.')
+		if dot <= 0 {
 			break
 		}
-		query = query[:dot]
+		head = head[:dot]
+		if i, listed := find(head); listed {
+			if !found {
+				return i
+			}
+			if _, mod, ok := m.catalogModule(head); ok && mod != nil && hostFunction(mod.Exports[query[dot+1:]]) != nil {
+				return i
+			}
+		}
+	}
+	if found {
+		return fallback
 	}
 	return 0
 }
@@ -183,6 +203,24 @@ func (s *evalScope) catalogCanceled() bool {
 	return s != nil && s.aborted.Load()
 }
 
+// An earlier turn's timer has no live scope of its own. A foreground
+// interrupt cannot stop that timer's JS, but its barrier still needs the
+// same loop. Yield the search, leaving the timer and its owner intact.
+func (c *catalogIndex) canceled() bool {
+	if c.background == nil {
+		return c.scope.catalogCanceled()
+	}
+	r := c.background
+	r.scopeMu.RLock()
+	defer r.scopeMu.RUnlock()
+	for _, s := range r.scopes {
+		if s.catalogCanceled() {
+			return true
+		}
+	}
+	return false
+}
+
 // Keep one public description per (name, kind). A native candidate may
 // disappear after startup, leaving a published package as the only choice.
 func sortedModuleInfos(infos []modules.ModuleInfo) []modules.ModuleInfo {
@@ -190,7 +228,7 @@ func sortedModuleInfos(infos []modules.ModuleInfo) []modules.ModuleInfo {
 }
 
 // Only the off-loop snapshot of a custom listing may consult the source
-// registry to distinguish verified manuals for the same virtual path.
+// registry to distinguish manuals for the same public package.
 func sortedRegistryInfos(reg modules.Registry, infos []modules.ModuleInfo) []modules.ModuleInfo {
 	infos = slices.DeleteFunc(infos, func(info modules.ModuleInfo) bool {
 		return info.Kind != "native" && info.Kind != "package"
@@ -202,35 +240,14 @@ func sortedRegistryInfos(reg modules.Registry, infos []modules.ModuleInfo) []mod
 		if a.Kind != b.Kind {
 			return strings.Compare(a.Kind, b.Kind)
 		}
-		if a.Description != b.Description || a.Kind != "package" {
-			return strings.Compare(a.Description, b.Description)
-		}
-		// Keep the whole documented entry, including its source identity.
-		// Never graft one registration's manual onto another registration.
-		switch {
-		case a.Help == b.Help:
-			return 0
-		case a.Help == nil:
-			return 1
-		case b.Help == nil:
-			return -1
-		case a.Help.Detail == "" && b.Help.Detail != "":
-			return 1
-		case b.Help.Detail == "" && a.Help.Detail != "":
-			return -1
-		}
-		if a.Help.Detail != b.Help.Detail {
-			return strings.Compare(a.Help.Detail, b.Help.Detail)
-		}
-		// With identical manuals prefer a verified entry over static-only help.
-		return strings.Compare(modules.HelpEntryID(b.Help), modules.HelpEntryID(a.Help))
+		return strings.Compare(a.Description, b.Description)
 	}
 	slices.SortFunc(infos, compare)
 	n := 0
 	for i := 0; i < len(infos); {
 		best := infos[i]
 		j := i + 1
-		if best.Kind == "package" && best.Help != nil {
+		if best.Kind == "package" {
 			for j < len(infos) && compare(best, infos[j]) == 0 {
 				j++
 			}
@@ -296,7 +313,7 @@ func jsStringLiteral(s string) string {
 // Call only when there is more work. Cancellation ends the request, while
 // running out of room produces a usable page with explicit partial coverage.
 func (c *catalogIndex) stop(module int, phase string, at int) bool {
-	if c.scope.catalogCanceled() {
+	if c.canceled() {
 		return true
 	}
 	if c.bounded && (len(c.items) >= maxCatalogItems || c.scanned >= maxCatalogScan) {
@@ -388,7 +405,7 @@ func (c *catalogIndex) moduleOperation(info modules.ModuleInfo) modules.Operatio
 }
 
 func (c *catalogIndex) collect(lookup func(string) (*modules.NativeModule, bool), visible []modules.ModuleInfo) {
-	if c.scope.catalogCanceled() {
+	if c.canceled() {
 		return
 	}
 	c.seen = make(map[string]struct{})
@@ -438,23 +455,16 @@ func (c *catalogIndex) collect(lookup func(string) (*modules.NativeModule, bool)
 			if c.stop(i, "member", start.at) {
 				return
 			}
-			var members []string
-			if c.bounded && len(mod.Exports) > maxCatalogItems {
-				// Never enumerate an unbounded host map on the VM. Exact keys
-				// are still cheap and have the same validation as help(id).
-				c.partial = true
-				members = c.exactMembers(name)
-			} else {
-				members = slices.Sorted(maps.Keys(mod.Exports))
-				// A full map may straddle a segment. Keep the same order
-				// when resuming even if the next segment has more room.
-				c.preferMember(name, members)
-			}
-			for j := start.at; j < len(members); j++ {
+			members, rawCount := c.members(name, mod.Exports)
+			for j := start.at; j < rawCount; j++ {
 				if c.stop(i, "member", j) {
 					return
 				}
-				c.addMember(name, members[j], mod.Exports[members[j]])
+				// Skipped keys still consume raw scan steps after the sorted
+				// prefix, without further comparisons or map lookups.
+				if j < len(members) {
+					c.addMember(name, members[j], mod.Exports[members[j]])
+				}
 			}
 		}
 		if mod.Discover == nil {
@@ -472,6 +482,28 @@ func (c *catalogIndex) collect(lookup func(string) (*modules.NativeModule, bool)
 	}
 }
 
+func (c *catalogIndex) members(name string, exports map[string]any) ([]string, int) {
+	if c.bounded && len(exports) > maxCatalogItems {
+		// Do not enumerate an unbounded map. Exact keys come from a
+		// length-limited query.
+		c.partial = true
+		keys := c.exactMembers(name)
+		return keys, len(keys)
+	}
+	keys := make([]string, 0, len(exports))
+	for key := range exports {
+		if c.bounded && len(key) > 384 {
+			c.partial = true
+			continue
+		}
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	// Retain the same ordering when a segment resumes with more room.
+	c.preferMember(name, keys, exports)
+	return keys, len(exports)
+}
+
 func (c *catalogIndex) exactMembers(module string) []string {
 	if c.query == "" {
 		return nil
@@ -485,9 +517,9 @@ func (c *catalogIndex) exactMembers(module string) []string {
 	return []string{c.query}
 }
 
-func (c *catalogIndex) preferMember(name string, members []string) {
+func (c *catalogIndex) preferMember(name string, members []string, exports map[string]any) {
 	for _, key := range c.exactMembers(name) {
-		if j, found := slices.BinarySearch(members, key); found {
+		if j, found := slices.BinarySearch(members, key); found && hostFunction(exports[key]) != nil {
 			members[0], members[j] = members[j], members[0]
 			return
 		}

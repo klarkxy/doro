@@ -285,59 +285,35 @@ func (r *Runtime) installBuiltins(vm *goja.Runtime) {
 
 // --- Trap-free, getter-free, prototype-pollution-proof property inspection helpers ---
 
-func (r *Runtime) safeOwnPropNamesWithSurrogates(vm *goja.Runtime, obj *goja.Object, limit int) ([]string, map[int]bool, int, bool) {
-	if obj == nil || isJSProxy(obj) || r.safeOwnNamesFn == nil {
-		return nil, nil, 0, false
-	}
-	res, err := safeCallCallable(r.safeOwnNamesFn, goja.Undefined(), obj, vm.ToValue(limit))
-	if err != nil || res == nil || goja.IsUndefined(res) || goja.IsNull(res) {
-		return nil, nil, 0, false
-	}
-	outObj, ok := res.(*goja.Object)
-	if !ok {
-		return nil, nil, 0, false
-	}
-	// outObj has a null prototype (Object.create(null)), so Get() never touches Object.prototype.
-	totalVal := outObj.Get("total")
-	lenVal := outObj.Get("len")
-	if totalVal == nil || lenVal == nil {
-		return nil, nil, 0, false
-	}
-	total := int(totalVal.ToInteger())
-	n := int(lenVal.ToInteger())
-	if n < 0 {
-		n = 0
-	}
-	out := make([]string, 0, min(n, maxDirItems+1))
-	var loneIdx map[int]bool
-	for i := range n {
-		raw, ok := outObj.Get(strconv.Itoa(i)).(goja.String)
-		if !ok {
-			continue
-		}
-		key := raw.String()
-		if hasLoneSurrogate(raw, key) {
-			// Keep the original JS key for the enumerability check. A Go
-			// string would conflate it with a real replacement character.
-			info := r.safeOwnPropDescKey(obj, raw)
-			if info.readErr != nil && !info.exists {
-				return nil, nil, 0, false
-			}
-			if info.enumerable {
-				if loneIdx == nil {
-					loneIdx = make(map[int]bool)
-				}
-				loneIdx[len(out)] = true
-			}
-		}
-		out = append(out, key)
-	}
-	return out, loneIdx, total, true
+// Preserve the original JS key for lookups. Its display string may replace
+// unpaired UTF-16 surrogates with U+FFFD, which can be a different own key.
+type ownPropKey struct {
+	name string
+	raw  goja.String
 }
 
-func (r *Runtime) safeOwnPropNames(vm *goja.Runtime, obj *goja.Object, limit int) ([]string, int, bool) {
-	names, _, total, ok := r.safeOwnPropNamesWithSurrogates(vm, obj, limit)
-	return names, total, ok
+func (r *Runtime) safeOwnPropKeys(vm *goja.Runtime, obj *goja.Object, limit int) ([]ownPropKey, int, bool) {
+	if obj == nil || isJSProxy(obj) || r.safeOwnNamesFn == nil {
+		return nil, 0, false
+	}
+	res, err := safeCallCallable(r.safeOwnNamesFn, goja.Undefined(), obj, vm.ToValue(limit))
+	outObj, ok := res.(*goja.Object)
+	if err != nil || !ok {
+		return nil, 0, false
+	}
+	// The captured helper returns an object with a null prototype.
+	totalVal, lenVal := outObj.Get("total"), outObj.Get("len")
+	if totalVal == nil || lenVal == nil {
+		return nil, 0, false
+	}
+	n := max(0, int(lenVal.ToInteger()))
+	out := make([]ownPropKey, 0, min(n, maxDirItems+1))
+	for i := range n {
+		if raw, ok := outObj.Get(strconv.Itoa(i)).(goja.String); ok {
+			out = append(out, ownPropKey{raw.String(), raw})
+		}
+	}
+	return out, int(totalVal.ToInteger()), true
 }
 
 type ownPropInfo struct {
@@ -350,17 +326,16 @@ type ownPropInfo struct {
 }
 
 func (r *Runtime) safeOwnPropDesc(vm *goja.Runtime, obj *goja.Object, key string) ownPropInfo {
-	// Goja materializes a lazy Error.stack even for a descriptor lookup,
-	// which can call user-defined name and message getters.
-	if key == "stack" && obj != nil && !isJSProxy(obj) && obj.ClassName() == "Error" {
-		return ownPropInfo{readErr: errors.New("cannot safely inspect Error.stack")}
-	}
 	return r.safeOwnPropDescKey(obj, vm.ToValue(key))
 }
 
 func (r *Runtime) safeOwnPropDescKey(obj *goja.Object, key goja.Value) ownPropInfo {
 	if obj == nil || isJSProxy(obj) || r.safeGetOwnDescFn == nil {
 		return ownPropInfo{readErr: errors.New("descriptor inspection unavailable")}
+	}
+	// Goja can read user-defined name and message getters for a lazy stack.
+	if obj.ClassName() == "Error" && key.String() == "stack" {
+		return ownPropInfo{readErr: errors.New("cannot safely inspect Error.stack")}
 	}
 	res, err := safeCallCallable(r.safeGetOwnDescFn, goja.Undefined(), obj, key)
 	if err != nil {
@@ -564,9 +539,13 @@ func (r *Runtime) dirValue(vm *goja.Runtime, v goja.Value) []string {
 	if isJSProxy(obj) {
 		return []string{"[Proxy]"}
 	}
-	names, total, ok := r.safeOwnPropNames(vm, obj, maxDirItems)
+	keys, total, ok := r.safeOwnPropKeys(vm, obj, maxDirItems)
 	if !ok {
 		return nil
+	}
+	names := make([]string, len(keys))
+	for i, k := range keys {
+		names[i] = k.name
 	}
 	slices.Sort(names)
 	if total > len(names) {

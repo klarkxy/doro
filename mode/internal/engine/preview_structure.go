@@ -2,7 +2,10 @@ package engine
 
 import (
 	"encoding/json"
+	"maps"
+	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/dop251/goja"
 )
@@ -10,12 +13,13 @@ import (
 // A truncated structured result is still a preview string on the wire.
 // Reserve space for its outer JSON quotes and charge the escaped form of
 // *all* samples, separators and omission markers.
-func (p *resultSampler) structuredPreview(v goja.Value, maxBytes int) (ExecResult, bool) {
-	obj, ok := v.(*goja.Object)
-	if !ok || isJSProxy(obj) {
-		return ExecResult{}, false
+func (p *resultSampler) structuredPreview(v any, maxBytes int) (ExecResult, bool) {
+	var sample any
+	if obj, ok := v.(*goja.Object); ok {
+		sample = p.container(obj, maxBytes-2, 0)
+	} else {
+		sample = p.detached(v, maxBytes-2, 0)
 	}
-	sample := p.container(obj, maxBytes-2, 0)
 	if p.coverage.Kind == "" {
 		return ExecResult{}, false
 	}
@@ -24,6 +28,13 @@ func (p *resultSampler) structuredPreview(v goja.Value, maxBytes int) (ExecResul
 		// The smallest array or object cannot fit. Keep the reference and
 		// total in the receipt, without sending a broken JSON fragment.
 		raw = ""
+		if maxBytes >= 4 {
+			if p.coverage.Kind == "array" {
+				raw = "[]"
+			} else {
+				raw = "{}"
+			}
+		}
 		p.coverage.Head, p.coverage.Tail = 0, 0
 	}
 	return ExecResult{HasResult: true, Preview: true, Truncated: true, Value: raw, Coverage: p.coverage}, true
@@ -39,8 +50,10 @@ type resultSampler struct {
 
 	// Only this result can share masked fields between the non-JSON
 	// formatter and the sampler. Never retain a JS object across turns.
-	names map[previewField]string
-	texts map[previewField]maskedText
+	names     map[previewField]string
+	texts     map[previewField]maskedText
+	numbers   map[previewField]any
+	ambiguous map[*goja.Object]map[string]bool
 }
 
 type previewField struct {
@@ -80,7 +93,15 @@ func encodeSample(value any, room int) (string, bool) {
 
 // Keep descriptor reads bounded even for sparse arrays and aliased trees.
 // Additional sampling (especially the tail) must never run user getters.
-func (p *resultSampler) field(obj *goja.Object, key string, room, depth int) any {
+func (p *resultSampler) field(parent any, key string, room, depth int) any {
+	switch data := parent.(type) {
+	case []any:
+		index, _ := strconv.Atoi(key)
+		return p.detached(data[index], room, depth)
+	case map[string]any:
+		return p.detached(data[key], room, depth)
+	}
+	obj := parent.(*goja.Object)
 	const omitted = "…"
 	d := p.rt.safeOwnPropDesc(p.vm, obj, key)
 	if d.readErr != nil || !d.exists || d.isAccessor || d.value == nil {
@@ -100,6 +121,9 @@ func (p *resultSampler) field(obj *goja.Object, key string, room, depth int) any
 			return omitted
 		}
 		sample = x.Export()
+		if goja.IsNumber(x) && p.rt.redact != nil {
+			sample = p.number(previewField{obj, key}, sample)
+		}
 	}
 	if _, ok := encodeSample(sample, room); !ok {
 		return omitted
@@ -137,7 +161,10 @@ func (p *resultSampler) fieldText(field previewField, js goja.String, room int) 
 func (p *resultSampler) text(field previewField, js goja.String, room int) string {
 	// A single field is only a sample. Do not let it consume the result.
 	room = min(room, 512)
-	m := p.fieldText(field, js, room)
+	return sampleText(p.fieldText(field, js, room), room)
+}
+
+func sampleText(m maskedText, room int) string {
 	if m.whole && len(m.first) <= room {
 		if _, ok := encodeSample(m.first, room); ok {
 			return m.first
@@ -172,7 +199,7 @@ func (p *resultSampler) container(obj *goja.Object, room, depth int) any {
 	return "…"
 }
 
-func (p *resultSampler) array(obj *goja.Object, total int64, room, depth int) any {
+func (p *resultSampler) array(obj any, total int64, room, depth int) any {
 	if depth == 0 {
 		p.coverage = PreviewCoverage{Kind: "array", Total: total}
 	}
@@ -194,7 +221,7 @@ func (p *resultSampler) array(obj *goja.Object, total int64, room, depth int) an
 		remaining -= len(`{\"omitted\":},`) + len(strconv.FormatInt(gap, 10))
 	}
 	share := remaining / count
-	if share < minSampleBytes {
+	if share < 1 {
 		if depth != 0 {
 			return "…"
 		}
@@ -243,13 +270,14 @@ func sampleKeys(keys []string, count int) []string {
 	return out
 }
 
-func (p *resultSampler) object(obj *goja.Object, keys []string, room, depth int) any {
+func (p *resultSampler) object(obj any, keys []string, room, depth int) any {
 	total := len(keys)
 	if depth == 0 {
 		p.coverage = PreviewCoverage{Kind: "object", Total: int64(total)}
 	}
 	selected := sampleKeys(keys, min(maxPreviewItems, max(4, room/128)))
 	out := make(map[string]any, len(selected))
+	var order []string
 	if total == 0 {
 		return out
 	}
@@ -264,7 +292,13 @@ func (p *resultSampler) object(obj *goja.Object, keys []string, room, depth int)
 		if len(k) > max(0, share)+previewRedactSlackBytes {
 			continue
 		}
-		name := p.name(obj, k)
+		name := k
+		if live, ok := obj.(*goja.Object); ok {
+			if p.ambiguousKey(live, k) {
+				continue
+			}
+			name = p.name(live, k)
+		}
 		if _, collision := out[name]; collision {
 			continue
 		}
@@ -274,8 +308,12 @@ func (p *resultSampler) object(obj *goja.Object, keys []string, room, depth int)
 		}
 		key, _ := json.Marshal(string(encoded))
 		// The two outer quotes cancel the colon and comma allowance.
-		if budget := share - len(key); budget >= minSampleBytes {
-			out[name] = p.field(obj, k, budget, depth+1)
+		if budget := share - len(key); budget >= 1 {
+			value := p.field(obj, k, budget, depth+1)
+			if _, ok := encodeSample(value, budget); ok {
+				out[name] = value
+				order = append(order, name)
+			}
 		}
 	}
 	if depth == 0 {
@@ -284,7 +322,39 @@ func (p *resultSampler) object(obj *goja.Object, keys []string, room, depth int)
 	if len(out) == total {
 		return out
 	}
-	wrapped := map[string]any{"omitted": total - len(out), "sample": out}
+	// An unexpected omission (e.g. a long key) also needs a wrapper.
+	// Discard the least useful entries first, without reading them again.
+	for len(order) > 0 {
+		wrapped := map[string]any{"omitted": total - len(out), "sample": out}
+		if _, ok := encodeSample(wrapped, room); ok {
+			if depth == 0 {
+				p.coverage.Head = int64(len(out))
+			}
+			return wrapped
+		}
+		drop := len(order) - 1
+		for i := drop; i >= 0; i-- {
+			if order[i] != "id" && order[i] != "path" {
+				drop = i
+				break
+			}
+		}
+		delete(out, order[drop])
+		order = slices.Delete(order, drop, drop+1)
+	}
+	if depth == 0 {
+		p.coverage.Head = 0
+		// A fully masked snapshot may contain only an oversized renamed
+		// key. Show it as preview text, never as a partial field name.
+		if _, detached := obj.(map[string]any); detached && total == 1 {
+			name := keys[0]
+			hint := map[string]any{"omitted": 1, "keyPreview": sampleText(maskedText{first: name, last: name, whole: true}, room-32)}
+			if _, ok := encodeSample(hint, room); ok {
+				return hint
+			}
+		}
+	}
+	wrapped := map[string]any{"omitted": total, "sample": out}
 	if _, ok := encodeSample(wrapped, room); ok {
 		return wrapped
 	}
@@ -293,4 +363,75 @@ func (p *resultSampler) object(obj *goja.Object, keys []string, room, depth int)
 	}
 	p.coverage.Head = 0
 	return map[string]any{}
+}
+
+// Encode an already detached and redacted tree. Never re-enter the VM or
+// invoke the redactor again after the first complete snapshot failed to fit.
+func (p *resultSampler) detached(value any, room, depth int) any {
+	switch v := value.(type) {
+	case string:
+		return sampleText(maskedText{first: v, last: v, whole: true}, min(room, 512))
+	case []any:
+		if depth < maxPreviewDepth {
+			return p.array(v, int64(len(v)), room, depth)
+		}
+	case map[string]any:
+		if depth < maxPreviewDepth {
+			return p.object(v, slices.Sorted(maps.Keys(v)), room, depth)
+		}
+	default:
+		if _, ok := encodeSample(value, room); ok {
+			return value
+		}
+	}
+	return "…"
+}
+
+// A registered literal may also be the JSON spelling of a number. Keep
+// its numeric type unless the configured redactor actually replaced it.
+func redactNumber(value any, redact func(string) string) any {
+	encoded, err := json.Marshal(value)
+	if err == nil {
+		raw := string(encoded)
+		if masked := redact(raw); masked != raw {
+			return masked
+		}
+	}
+	return value
+}
+
+func (p *resultSampler) number(field previewField, value any) any {
+	if masked, ok := p.numbers[field]; ok {
+		return masked
+	}
+	if p.numbers == nil {
+		p.numbers = make(map[previewField]any)
+	}
+	masked := redactNumber(value, p.rt.redact)
+	p.numbers[field] = masked
+	return masked
+}
+
+// Converting a lone UTF-16 surrogate to Go text replaces it with U+FFFD.
+// Never look up the replacement key on the user's object. Skip only names
+// that collide or cannot be disambiguated within the inspection budget.
+func (p *resultSampler) ambiguousKey(obj *goja.Object, key string) bool {
+	if !strings.ContainsRune(key, '\ufffd') {
+		return false
+	}
+	bad, cached := p.ambiguous[obj]
+	if !cached {
+		if p.ambiguous == nil {
+			p.ambiguous = make(map[*goja.Object]map[string]bool)
+		}
+		names, lone, total, ok := p.rt.safeOwnPropNamesWithSurrogates(p.vm, obj, maxDirItems)
+		if ok && total == len(names) {
+			bad = make(map[string]bool)
+			for i := range lone {
+				bad[names[i]] = true
+			}
+		}
+		p.ambiguous[obj] = bad
+	}
+	return bad == nil || bad[key]
 }

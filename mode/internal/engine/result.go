@@ -86,10 +86,12 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 		}
 	}
 
+	p := resultSampler{rt: r, vm: vm, visiting: make(map[*goja.Object]struct{})}
 	st := jsonResultState{
+		sampler:     &p,
 		objectProto: r.objectProto, directStringType: r.importedStringType(vm), maxBytes: maxBytes,
 		samplePreviews: r.samplePreviews,
-		visiting:       make(map[*goja.Object]struct{}),
+		visiting:       p.visiting,
 	}
 	val, ok := st.convert(v, 0)
 	if ok {
@@ -117,12 +119,16 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 				w := stringWindow{whole: true, redacted: masked != rawText, total: utf16Units(rawText)}
 				return r.fitTextPreview(js, maxBytes, masked, masked, w)
 			}
+			if r.samplePreviews {
+				if sample, ok := p.structuredPreview(val, maxBytes); ok {
+					return sample
+				}
+			}
 			preview, _ := clip(string(encoded), maxBytes)
 			return ExecResult{HasResult: true, Value: preview, Preview: true, Truncated: true}
 		}
 	}
 
-	p := resultSampler{rt: r, vm: vm, visiting: st.visiting}
 	if r.samplePreviews && st.oversized {
 		if js, ok := v.(goja.String); ok {
 			return r.textPreview(js, maxBytes)
@@ -154,6 +160,7 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 }
 
 type jsonResultState struct {
+	sampler          *resultSampler
 	objectProto      *goja.Object
 	directStringType reflect.Type
 	samplePreviews   bool
@@ -341,6 +348,10 @@ func (s *jsonResultState) convertObject(obj *goja.Object, depth int) (any, bool)
 			// invoking any getter. The first key does not need a comma.
 			room := s.maxBytes - s.usedBytes + 1
 			for _, k := range keys {
+				if s.sampler != nil && s.sampler.ambiguousKey(obj, k) {
+					s.oversized = true
+					return nil, false
+				}
 				if len(k) > room-5 { // ,"":0 plus the key itself
 					s.oversized = true
 					return nil, false
@@ -412,6 +423,13 @@ func (p *resultSampler) formatPreview(v goja.Value, maxBytes int) (string, bool)
 // map, since it might otherwise overwrite another entry before we visit it.
 func (s *jsonResultState) redactValue(v any, redact func(string) string) any {
 	switch x := v.(type) {
+	case int64, float64:
+		if s.samplePreviews {
+			if masked := redactNumber(x, redact); masked != x {
+				s.needsMarshal = true
+				return masked
+			}
+		}
 	case string:
 		if masked := redact(x); masked != x {
 			s.needsMarshal = true
@@ -620,6 +638,12 @@ func (f *previewFormatter) writeField(obj *goja.Object, key string, depth int) {
 		f.writeMaskedString(m.first, m.whole)
 		return
 	}
+	if f.rt.redact != nil && d.value != nil && goja.IsNumber(d.value) {
+		if masked, ok := f.number(previewField{obj, key}, d.value.Export()).(string); ok {
+			f.writeMaskedString(masked, true)
+			return
+		}
+	}
 	f.writeValue(d.value, depth)
 }
 
@@ -739,6 +763,10 @@ func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
 		k := keys[i]
 		name := k
 		if f.rt.samplePreviews {
+			if f.ambiguousKey(obj, k) {
+				f.omitted = true
+				return
+			}
 			// An exact-field redactor cannot recognize a key after formatting.
 			name = f.name(obj, k)
 		}

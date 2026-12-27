@@ -1,0 +1,107 @@
+package engine
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+func TestSampledProjection(t *testing.T) {
+	const secret = "765432109876"
+	for _, tc := range []struct {
+		name, code, kind string
+		limit            int
+		present          []string
+	}{
+		{"numeric", `[765432109876, "x".repeat(700), {id:765432109876}]`, "array", 256, []string{"***"}},
+		{"escaped", `[{id:"front", text:"<".repeat(120)}, {id:"last"}]`, "array", 256, []string{"front", "last"}},
+		{"expanded", `({id:"id", text:"expand", path:"/sample"})`, "object", 180, []string{"id", "/sample"}},
+		{"compact", `[1,"a".repeat(200), "b", "c",9]`, "array", 28, []string{"[1,", "omitted", ",9]"}},
+		{"key budget", `({id:"42", path:"/path", ["k".repeat(1200)]:1, body:"long".repeat(200)})`, "object", 110, []string{"42", "/path", "omitted"}},
+		{"key identity", `(() => {
+			const obj={id:"keep", ["\ud800"]:"A", body:"x".repeat(3000)};
+			Object.defineProperty(obj,"\ufffd",{value:"hidden-contents"});
+			return obj
+		})()`, "object", 512, []string{"keep"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, MaxResultBytes: tc.limit, Redact: func(s string) string {
+				if s == "expand" {
+					return strings.Repeat("y", 800)
+				}
+				return strings.ReplaceAll(s, secret, "***")
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			got := mustEval(t, r, tc.code, nil)
+			payload, ok := got.Value.(string)
+			wire, err := json.Marshal(got.Value)
+			if !ok || err != nil || len(wire) > tc.limit || !json.Valid([]byte(payload)) || got.Coverage.Kind != tc.kind || !got.Truncated || !got.Preview {
+				t.Fatalf("preview = %q, coverage=%+v, bytes=%d", payload, got.Coverage, len(wire))
+			}
+			if strings.Contains(payload, secret) || strings.Contains(payload, "hidden-contents") {
+				t.Error("unsafe field in sample")
+			}
+			for _, v := range tc.present {
+				if !strings.Contains(payload, v) {
+					t.Errorf("missing %q in %q", v, payload)
+				}
+			}
+		})
+	}
+}
+
+func TestSampledSnapshotStaysDetached(t *testing.T) {
+	redactions := 0
+	r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, MaxResultBytes: 200, Redact: func(s string) string {
+		if s == "sensitive-field" {
+			redactions++
+			if redactions == 1 {
+				return "masked"
+			}
+		}
+		return s
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	res := mustEval(t, r, `let reads=0; const record={get id(){reads++;return "sensitive-field"}, body:"<".repeat(110)}; record`, nil)
+	text, _ := res.Value.(string)
+	if !json.Valid([]byte(text)) || redactions != 1 || !strings.Contains(text, "masked") || strings.Contains(text, "sensitive-field") || mustEval(t, r, "reads", nil).Value != int64(1) {
+		t.Fatalf("snapshot was not reused: redactions=%d coverage=%+v sample=%q", redactions, res.Coverage, text)
+	}
+}
+
+func TestSampledProjectionAvoidsDescriptorHooks(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, MaxResultBytes: 128})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got := mustEval(t, r, `let writes=0; const rows=Array(200).fill(3);
+		Object.defineProperty(Object.prototype,"value",{configurable:true,set(){writes++;rows.length=0}});
+		rows`, nil)
+	if v := mustEval(t, r, `delete Object.prototype.value; [writes,rows.length].join(",")`, nil).Value; v != "0,200" || got.Coverage.Total != 200 {
+		t.Fatalf("descriptor side effect: %v coverage=%+v", v, got.Coverage)
+	}
+}
+
+func TestSampledProjectionKeepsCompleteMaskOnce(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, MaxResultBytes: 128, Redact: func(s string) string {
+		if strings.HasPrefix(s, "private") {
+			return "public"
+		}
+		return s
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got := mustEval(t, r, `["private"+"x".repeat(2000),"tail"]`, nil)
+	if s, _ := got.Value.(string); strings.Count(s, "public") != 1 {
+		t.Fatalf("mask appeared more than once: %q", s)
+	}
+}

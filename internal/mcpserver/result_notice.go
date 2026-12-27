@@ -76,7 +76,7 @@ func resultHint(sub host.SubmitResult) string {
 	case "string":
 		hint += fmt.Sprintf(" Use %s.slice(start, end) at character boundaries.", res.ResultRef)
 	case "array":
-		hint += fmt.Sprintf(" Use Array.prototype.slice.call(%s, start, end).", res.ResultRef)
+		hint += fmt.Sprintf(" Use Array.prototype.slice.call(%s, start, end). For custom array constructors, read individual indices instead.", res.ResultRef)
 	case "object":
 		hint += fmt.Sprintf(" Inspect Object.keys(%s).slice(start, end), then select fields.", res.ResultRef)
 	}

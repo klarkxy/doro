@@ -463,12 +463,12 @@ const (
 	thenPropProxy
 )
 
-func (r *Runtime) lookupThenProp(vm *goja.Runtime, obj *goja.Object) (thenPropKind, *goja.Object, ownPropInfo) {
+func (r *Runtime) lookupProp(vm *goja.Runtime, obj *goja.Object, name string) (thenPropKind, *goja.Object, ownPropInfo) {
 	for cur := obj; cur != nil; cur = cur.Prototype() {
 		if isJSProxy(cur) {
 			return thenPropProxy, nil, ownPropInfo{}
 		}
-		desc := r.safeOwnPropDesc(vm, cur, "then")
+		desc := r.safeOwnPropDesc(vm, cur, name)
 		if desc.readErr != nil {
 			return thenPropProxy, nil, ownPropInfo{}
 		}
@@ -480,6 +480,10 @@ func (r *Runtime) lookupThenProp(vm *goja.Runtime, obj *goja.Object) (thenPropKi
 		}
 	}
 	return thenPropMissing, nil, ownPropInfo{}
+}
+
+func (r *Runtime) lookupThenProp(vm *goja.Runtime, obj *goja.Object) (thenPropKind, *goja.Object, ownPropInfo) {
+	return r.lookupProp(vm, obj, "then")
 }
 
 func (r *Runtime) fulfillWithoutSecondThen(vm *goja.Runtime, resolveFn goja.Callable, obj *goja.Object) {
@@ -682,44 +686,81 @@ func (r *Runtime) gateAwait(vm *goja.Runtime, arg goja.Value, checksResume bool)
 		return arg
 	}
 	isolate := !checksResume || r.loop.mayShareBatch()
-	if !isolate {
-		if _, object := arg.(*goja.Object); !object {
+	directNative := false
+	if obj, isObj := arg.(*goja.Object); !isObj {
+		if !isolate {
 			return arg
 		}
-		// PromiseResolve can turn even a fulfilled Promise into a pending
-		// thenable if its constructor differs. Read the constructor once.
-		// For pending and rejected Promises leave that read to observeAwait.
-		if p := nativePromise(arg); p == nil || p.State() == goja.PromiseStateFulfilled {
+	} else if p := nativePromise(arg); p == nil {
+		// Plain objects and non-Promise thenables always go through our guarded
+		// Promise.resolve so observeAwait never queues an unguarded native job.
+		src, err := r.promiseResolve(r.promiseCtor, arg)
+		if err != nil {
+			panic(err)
+		}
+		if !isolate {
+			if ps := nativePromise(src); ps != nil && ps.State() == goja.PromiseStateFulfilled {
+				return (&awaitCompletion{value: ps.Result()}).box(vm)
+			}
+		}
+		arg = r.privateAwaitPromise(src)
+		directNative = true
+	} else {
+		ctorKind, _, ctorDesc := r.lookupProp(vm, obj, "constructor")
+		switch ctorKind {
+		case thenPropData:
+			if ctorDesc.value != nil && ctorDesc.value.SameAs(r.promiseCtor) {
+				if !isolate && p.State() == goja.PromiseStateFulfilled {
+					return (&awaitCompletion{value: p.Result()}).box(vm)
+				}
+				directNative = true
+			} else {
+				// Promise subclass (e.g. Sub.prototype.constructor), own data
+				// constructor override, or mutated Promise.prototype.constructor:
+				// reading constructor is side-effect-free, so assimilate through
+				// our guarded Promise.resolve and watch the resulting Promise.
+				src, err := r.promiseResolve(r.promiseCtor, arg)
+				if err != nil {
+					panic(err)
+				}
+				if !isolate {
+					if ps := nativePromise(src); ps != nil && ps.State() == goja.PromiseStateFulfilled {
+						return (&awaitCompletion{value: ps.Result()}).box(vm)
+					}
+				}
+				arg = r.privateAwaitPromise(src)
+				directNative = true
+			}
+		case thenPropMissing:
+			// Null-prototype Promise has constructor === undefined !== Promise.
 			src, err := r.promiseResolve(r.promiseCtor, arg)
 			if err != nil {
 				panic(err)
 			}
-			if p := nativePromise(src); p != nil && p.State() == goja.PromiseStateFulfilled {
-				return (&awaitCompletion{value: p.Result()}).box(vm)
-			}
-			// The input was not a Promise or was already fulfilled. Only
-			// a newly created assimilation Promise can reach this point.
-			arg = r.privateAwaitPromise(src)
-		}
-	} else if obj, isObj := arg.(*goja.Object); isObj {
-		// Even on the isolated path, assimilate non-Promise thenables (and
-		// Promises with a non-Promise own data constructor) through our
-		// guarded Promise.resolve so observeAwait never enqueues an unguarded
-		// native thenable job.
-		p := nativePromise(arg)
-		needsResolve := p == nil
-		if !needsResolve {
-			desc := r.safeOwnPropDesc(vm, obj, "constructor")
-			if desc.exists && !desc.isAccessor && desc.readErr == nil && !desc.value.SameAs(r.promiseCtor) {
-				needsResolve = true
-			}
-		}
-		if needsResolve {
-			src, err := r.promiseResolve(r.promiseCtor, arg)
-			if err != nil {
-				panic(err)
+			if !isolate {
+				if ps := nativePromise(src); ps != nil && ps.State() == goja.PromiseStateFulfilled {
+					return (&awaitCompletion{value: ps.Result()}).box(vm)
+				}
 			}
 			arg = r.privateAwaitPromise(src)
+			directNative = true
+		case thenPropAccessor, thenPropProxy:
+			// Preserve single constructor getter evaluation. For fulfilled
+			// non-isolated Promises, resolve once here; otherwise leave the
+			// lookup to observeAwait and do NOT register a direct observer on
+			// arg (observeAwait may assimilate into a separate Promise if the
+			// getter returns a non-Promise constructor).
+			if !isolate && p.State() == goja.PromiseStateFulfilled {
+				src, err := r.promiseResolve(r.promiseCtor, arg)
+				if err != nil {
+					panic(err)
+				}
+				if ps := nativePromise(src); ps != nil && ps.State() == goja.PromiseStateFulfilled {
+					return (&awaitCompletion{value: ps.Result()}).box(vm)
+				}
+				arg = r.privateAwaitPromise(src)
+				directNative = true
+			}
 		}
 	}
 
@@ -790,7 +831,7 @@ func (r *Runtime) gateAwait(vm *goja.Runtime, arg goja.Value, checksResume bool)
 	// constructor getter. Mark only that subscription, never ones created
 	// by the getter, and never the eventual user continuation.
 	r.loop.lastSubscription.observer = true
-	if !delivered {
+	if !delivered && directNative {
 		if p := nativePromise(arg); p != nil {
 			sub = r.loop.registerAwaitObserver(p, origin, r.loop.lastSubscription.tracked, func(val goja.Value, rejected bool) {
 				if !checksResume && !rejected && r.forwardRecordFn != nil {

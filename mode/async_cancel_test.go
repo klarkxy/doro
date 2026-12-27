@@ -267,3 +267,115 @@ func TestInterruptedSubscriberStopsQueuedThenable(t *testing.T) {
 		}
 	}
 }
+
+func TestAwaitRespectsPromiseSubclassThenAndInterrupt(t *testing.T) {
+	t.Run("pending subclass single turn", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s, err := mode.New(mode.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			got, err := s.Submit(t.Context(), mode.Request{
+				Code: `class DelayedSub extends Promise { then(ok) { setTimeout(() => ok(99), 20) } }
+					let rel;
+					const p = new DelayedSub(r => { rel = r });
+					setTimeout(() => rel(21), 5);
+					await p`,
+				Timeout: time.Second,
+			})
+			if err != nil || got.Value != int64(99) || len(got.BackgroundLogs) != 0 {
+				t.Fatalf("subclass then bypassed: got=%v logs=%v err=%v", got.Value, got.BackgroundLogs, err)
+			}
+		})
+	})
+
+	t.Run("fulfilled subclass shared batch and for-await", func(t *testing.T) {
+		for _, tc := range []struct{ name, code string }{
+			{"await", `try { await RejectSub.resolve("leaked-internal"); return "bypassed" } catch (e) { return e.message }`},
+			{"for-await", `try { for await (const x of [RejectSub.resolve("leaked-internal")]) return x; return "empty" } catch (e) { return e.message }`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					s, err := mode.New(mode.Options{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer s.Close()
+					if _, err := s.Submit(t.Context(), mode.Request{Code: `
+						const peer = new Promise(() => {}).then(() => 1);
+						class RejectSub extends Promise {
+							then(ok, bad) { setTimeout(() => bad(new Error("denied")), 20) }
+						}`}); err != nil {
+						t.Fatal(err)
+					}
+					got, err := s.Submit(t.Context(), mode.Request{Code: tc.code, Timeout: time.Second})
+					if err != nil || got.Value != "denied" || len(got.BackgroundLogs) != 0 {
+						t.Fatalf("subclass rejection bypassed: got=%v logs=%v err=%v", got.Value, got.BackgroundLogs, err)
+					}
+				})
+			})
+		}
+	})
+
+	t.Run("shared batch subclass interrupt", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s, err := mode.New(mode.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			if _, err := s.Submit(t.Context(), mode.Request{Code: `
+				const seen = [];
+				let release;
+				const peer = new Promise(r => { release = r }).then(v => v + "1");
+				class LateSub extends Promise { then(ok) { seen.push("late"); ok(1) } }`}); err != nil {
+				t.Fatal(err)
+			}
+			stop := mode.NewSyncFunc("stop", func(ctx context.Context, _ []any) (any, error) {
+				s.InterruptTop()
+				<-ctx.Done()
+				return nil, ctx.Err()
+			})
+			got, err := s.Submit(t.Context(), mode.Request{
+				Code: `Promise.resolve().then(() => { seen.push("stop"); release("p"); inputs.stop() });
+					await LateSub.resolve(0)`,
+				Inputs:  map[string]any{"stop": stop},
+				Timeout: time.Second,
+			})
+			if !errors.Is(err, mode.ErrInterrupted) || got.SessionClosed {
+				t.Fatalf("expected soft interrupt: %+v err=%v", got, err)
+			}
+			got, err = s.Submit(t.Context(), mode.Request{
+				Code:    `[await Promise.race([peer, sleep(50).then(() => "lost")]), ...seen].join("|")`,
+				Timeout: time.Second,
+			})
+			if err != nil || got.Value != "p1|stop" || len(got.BackgroundLogs) != 0 {
+				t.Fatalf("late subclass then or lost peer: got=%v logs=%v err=%v", got.Value, got.BackgroundLogs, err)
+			}
+		})
+	})
+
+	t.Run("constructor getter returning subclass", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s, err := mode.New(mode.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			got, err := s.Submit(t.Context(), mode.Request{
+				Code: `class Sub extends Promise {}
+					let rel;
+					const p = new Promise(r => { rel = r });
+					Object.defineProperty(p, "constructor", { get() { return Sub } });
+					p.then = ok => { setTimeout(() => ok(77), 20) };
+					setTimeout(() => rel(11), 5);
+					await p`,
+				Timeout: time.Second,
+			})
+			if err != nil || got.Value != int64(77) || len(got.BackgroundLogs) != 0 {
+				t.Fatalf("constructor getter subclass then bypassed: got=%v logs=%v err=%v", got.Value, got.BackgroundLogs, err)
+			}
+		})
+	})
+}

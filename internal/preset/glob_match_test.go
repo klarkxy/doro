@@ -15,6 +15,9 @@ func TestGlobMatchAndDescend(t *testing.T) {
 	}{
 		{"*.go", "other", false, false, false, false},
 		{"*/target/*.go", "src/other", false, false, false, false},
+		{"*/target", "src", false, false, false, true},
+		{"*/**/target", "src", false, false, false, true},
+		{"*/**", "src", false, false, true, true},
 		{"*/target/*.go", "src/target", false, false, false, true},
 		{"*/target/*.go", "src/target/main.go", false, false, true, false},
 		{"**/file", "file", false, false, true, true},
@@ -29,6 +32,19 @@ func TestGlobMatchAndDescend(t *testing.T) {
 		match, down, err := globMatch(t.Context(), strings.Split(tc.pat, "/"), strings.Split(tc.path, "/"), tc.hidden, tc.fold)
 		if err != nil || match != tc.match || down != tc.descend {
 			t.Errorf("%s in %s: got %t/%t, %v", tc.pat, tc.path, match, down, err)
+		}
+	}
+}
+
+func BenchmarkGlobUnreachableSuffix(b *testing.B) {
+	pat := []string{"*", strings.Repeat("A", 64<<10) + "*"}
+	path := []string{"file"}
+	ctx := b.Context()
+	b.ReportAllocs()
+	for b.Loop() {
+		match, down, err := globMatch(ctx, pat, path, false, true)
+		if match || !down || err != nil {
+			b.Fatalf("match=%t descend=%t err=%v", match, down, err)
 		}
 	}
 }

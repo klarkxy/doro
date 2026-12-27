@@ -413,6 +413,11 @@ func globMatch(ctx context.Context, pat, path []string, includeHidden, fold bool
 				}
 			}
 		} else {
+			// Only ** can match without consuming a name. Avoid decoding
+			// the next pattern when every reachable prefix ends at EOF.
+			if !slices.Contains(reachable[:len(path)], true) {
+				return false, descend, nil
+			}
 			if fold {
 				pattern = strings.ToLower(pattern)
 			}
@@ -428,9 +433,6 @@ func globMatch(ctx context.Context, pat, path []string, includeHidden, fold bool
 					wildcardMatchRunes(runes, name, fold)
 			}
 			reachable[0] = false
-			if !slices.Contains(reachable, true) {
-				return false, descend, nil
-			}
 		}
 		if reachable[len(path)] && (i+1 < len(pat) || pattern == "**") {
 			descend = true

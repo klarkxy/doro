@@ -3,6 +3,7 @@ package verify
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -118,6 +119,8 @@ func TestDoroModeCodex(t *testing.T) {
 			register("doro_copy", false)
 			checkCodexHost(h, modeSkill, codexDuplicate)
 			h.run("--no-daemon", "mcp", "remove", "doro_copy")
+			// Verify removal before restoring the single-server snapshot.
+			checkCodexRegistrations(h, true, "doro")
 			const table = "[mcp_servers.doro]"
 			h.write(config, strings.Replace(saved, table, table+"\nenabled = false", 1))
 			checkCodexHost(h, modeSkill, codexDisabled)
@@ -149,7 +152,7 @@ func checkCodexRegistrations(h *modeHost, enabled bool, names ...string) {
 		found = append(found, s.Name)
 	}
 	slices.Sort(found)
-	if !slices.Equal(found, names) {
+	if servers == nil || !slices.Equal(found, names) {
 		h.t.Fatalf("expected Codex registrations %v", names)
 	}
 	h.t.Logf("codex mcp list: %v enabled=%t", names, enabled)
@@ -355,23 +358,83 @@ func (p *codexProbe) checkSkill(root, id string) {
 	}
 }
 
+type codexInventory struct {
+	Data []struct {
+		Name, RuntimeStatus, ToolsError string
+		Instructions                    json.RawMessage
+		ServerInfo                      struct{ Name string }
+		Tools                           map[string]struct{ Name, Description string }
+	}
+	NextCursor string
+}
+
+func (s codexInventory) validate() error {
+	// Only an explicit [] proves an empty inventory. A null result, missing
+	// data or null data all leave the slice nil.
+	if s.Data == nil {
+		return errors.New("mcpServerStatus/list: expected a data array")
+	}
+	if s.NextCursor != "" {
+		return errors.New("unexpected paginated server inventory")
+	}
+	return nil
+}
+
+func codexInstructionsState(raw json.RawMessage) (string, error) {
+	if raw == nil {
+		return "absent", nil
+	}
+	var value *string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "", err
+	}
+	if value == nil {
+		return "null", nil
+	}
+	if *value == "" {
+		return "empty", nil
+	}
+	return "nonempty", nil
+}
+
+func TestCodexInventory(t *testing.T) {
+	for _, result := range []string{`null`, `{}`, `{"data":null}`, `{"data":[],"nextCursor":"more"}`} {
+		var status codexInventory
+		if err := json.Unmarshal([]byte(result), &status); err != nil {
+			t.Fatal(err)
+		}
+		if status.validate() == nil {
+			t.Errorf("accepted incomplete inventory %s", result)
+		}
+	}
+	var empty codexInventory
+	if err := json.Unmarshal([]byte(`{"data":[]}`), &empty); err != nil || empty.validate() != nil {
+		t.Fatal("expected an explicit empty inventory to be valid")
+	}
+
+	var status codexInventory
+	const result = `{"data":[{},{"instructions":null},{"instructions":""},{"instructions":"private"},{"instructions":false}]}`
+	if err := json.Unmarshal([]byte(result), &status); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"absent", "null", "empty", "nonempty"} {
+		if got, err := codexInstructionsState(status.Data[i].Instructions); err != nil || got != want {
+			t.Errorf("instructions[%d]: got %q, %v, want %q", i, got, err, want)
+		}
+	}
+	if _, err := codexInstructionsState(status.Data[4].Instructions); err == nil {
+		t.Error("accepted non-string instructions")
+	}
+}
+
 // Return true only for a single enabled tool. Never probe a disabled tool
 // by trying to execute it or auto-approving a request.
 func (p *codexProbe) checkTools(thread string, servers []string, state codexState) bool {
 	t := p.h.t
 	t.Helper()
-	var status struct {
-		Data []struct {
-			Name, RuntimeStatus, ToolsError, Instructions string
-			ServerInfo                                    struct{ Name string }
-			Tools                                         map[string]struct{ Name, Description string }
-		}
-		NextCursor string
-	}
+	var status codexInventory
 	p.call("mcpServerStatus/list", map[string]string{"threadId": thread}, &status)
-	if status.NextCursor != "" {
-		t.Fatal("unexpected paginated server inventory")
-	}
+	p.h.must(status.validate())
 	if state == codexDisabled && len(status.Data) == 0 {
 		t.Log("disabled doro absent from runtime inventory")
 		return false
@@ -379,6 +442,8 @@ func (p *codexProbe) checkTools(thread string, servers []string, state codexStat
 	var actual []string
 	for _, server := range status.Data {
 		actual = append(actual, server.Name)
+		instructions, err := codexInstructionsState(server.Instructions)
+		p.h.must(err)
 		switch state {
 		case codexDisabled:
 			if server.RuntimeStatus != "disabled" || len(server.Tools) != 0 {
@@ -399,7 +464,7 @@ func (p *codexProbe) checkTools(thread string, servers []string, state codexStat
 			t.Fatalf("expected connected doro with only run_code, status=%q", server.RuntimeStatus)
 		}
 		checkModeDescription(t, "Codex run_code.description", tool.Description, state == codexDeclaredCLI)
-		t.Logf("pre-call: %s connected, run_code listed, instructions in status=%t", server.Name, server.Instructions != "")
+		t.Logf("pre-call: %s connected, run_code listed, instructions in status=%s", server.Name, instructions)
 	}
 	slices.Sort(actual)
 	if !slices.Equal(actual, servers) {

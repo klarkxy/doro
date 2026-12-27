@@ -246,27 +246,39 @@ func (s *evalScope) canSettleHostCall() bool {
 		return true
 	}
 	if !s.outcomeSent.Load() {
-		cause := s.ctx.Err()
-		if deadline, timed := s.ctx.Deadline(); cause == nil && timed && !time.Now().Before(deadline) {
-			cause = context.DeadlineExceeded
-		}
-		if cause != nil {
+		if cause := contextLimitError(s.ctx); cause != nil {
 			s.beginInterrupt(cause)
 		}
 	}
 	return !s.aborted.Load()
 }
 
+// A context's deadline can pass before its cancellation is delivered.
+func contextLimitError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, timed := ctx.Deadline(); timed && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
 // A validator or context decorator can outlive the registering turn's
 // limits. Check the saved limits directly as well as the call context:
 // the frame's AfterFunc and deadline timer may still be waiting to run.
 func (h *hostLifetime) dispatchError(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
+	if err := contextLimitError(ctx); err != nil {
 		return err
 	}
 	if h != nil {
-		if h.stopped.Load() || (h.frameCtx != nil && h.frameCtx.Err() != nil) {
+		if h.stopped.Load() {
 			return context.Canceled
+		}
+		if h.frameCtx != nil {
+			if err := contextLimitError(h.frameCtx); err != nil {
+				return err
+			}
 		}
 		if h.timed && !time.Now().Before(h.deadline) {
 			return context.DeadlineExceeded
@@ -472,6 +484,9 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 
 			var res any
 			err := origin.hosts.dispatchError(callCtx)
+			if ownerScope != nil && ownerScope.aborted.Load() {
+				return
+			}
 			if err == nil {
 				res, err = invokeHostHandler(callCtx, hf, args)
 			}
@@ -484,6 +499,8 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 				return
 			}
 			r.loop.RunOnLoop(func(vm *goja.Runtime) {
+				// Publish runningScope before the cancellation check so interrupts
+				// also reach JS getters run during Promise resolution.
 				r.loop.withAsyncScope(origin, func() {
 					if r.closed.Load() || !ownerScope.canSettleHostCall() || r.loop.currentScopeCanceled() {
 						return

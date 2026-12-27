@@ -53,7 +53,7 @@ type evalScope struct {
 	sourceWarningsDropped int
 }
 
-func (s *evalScope) triggerExit(code int) {
+func (s *evalScope) triggerExit(loop *EventLoop, code int) {
 	if s == nil {
 		return
 	}
@@ -62,6 +62,9 @@ func (s *evalScope) triggerExit(code int) {
 	}
 	s.exitCode.Store(int64(code))
 	s.aborted.Store(true)
+	// The waiting caller may unregister this scope immediately on publication.
+	loop.CancelScope(s.scopeID)
+	s.cancelHostCalls()
 	if s.onExitFunc != nil {
 		s.onExitFunc(code)
 	}
@@ -1498,12 +1501,10 @@ func (r *Runtime) recordGojaErrorOnLoop(vm *goja.Runtime, err error) {
 	if err == nil {
 		return
 	}
-	var intErr *goja.InterruptedError
-	if errors.As(err, &intErr) {
+	if _, interrupted := err.(*goja.InterruptedError); interrupted {
 		return
 	}
-	var ex *goja.Exception
-	if errors.As(err, &ex) {
+	if ex, ok := err.(*goja.Exception); ok {
 		r.recordTurnErrorOnLoop(vm, ex.Value())
 		return
 	}
@@ -1538,8 +1539,9 @@ func (r *Runtime) recordSyntheticError(err error) {
 }
 
 func (r *Runtime) mapRuntimeError(defaultFile string, err error) *EvalError {
-	var intErr *goja.InterruptedError
-	if errors.As(err, &intErr) {
+	// goja returns these errors directly. Walking Exception.Unwrap can run
+	// a thrown Proxy's getPrototypeOf trap just to classify the error.
+	if intErr, ok := err.(*goja.InterruptedError); ok {
 		cause := err
 		if c, ok := intErr.Value().(error); ok {
 			cause = c
@@ -1552,8 +1554,7 @@ func (r *Runtime) mapRuntimeError(defaultFile string, err error) *EvalError {
 		}
 	}
 
-	var stackErr *goja.StackOverflowError
-	if errors.As(err, &stackErr) {
+	if stackErr, ok := err.(*goja.StackOverflowError); ok {
 		frames := r.mapStackFrames(stackErr.Stack())
 		msg := safeValueString(stackErr.Value())
 		if msg == "" || msg == "undefined" || msg == "[object Object]" {
@@ -1579,8 +1580,7 @@ func (r *Runtime) mapRuntimeError(defaultFile string, err error) *EvalError {
 		return ev
 	}
 
-	var ex *goja.Exception
-	if errors.As(err, &ex) {
+	if ex, ok := err.(*goja.Exception); ok {
 		ev := r.exceptionToEvalError(defaultFile, ex)
 		r.enrichRuntimeError(ev)
 		return ev

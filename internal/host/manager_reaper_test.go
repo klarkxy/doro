@@ -143,6 +143,43 @@ func (v *turnActionVM) Submit(ctx context.Context, _ mode.Request) (mode.Result,
 	return mode.Result{Status: mode.StatusCompleted}, err
 }
 
+func TestManager_ScheduledResetFailureRestartsIdleTimer(t *testing.T) {
+	clk := newFakeClock(time.Unix(1, 0))
+	key := host.SessionKey{Name: "long-turn"}
+	failure := errors.New("VM still live")
+	first := true
+	vm := &turnActionVM{ctxOnlyVM: &ctxOnlyVM{id: "old", closeFn: func() error {
+		if first {
+			first = false
+			return failure
+		}
+		return nil
+	}}}
+	mgr, err := host.NewManager(host.Config{
+		Clock: clk.Now, IdleTTL: time.Minute, DisableReaper: true,
+		VMFactory: func(context.Context, host.VMSpec) (host.VM, error) { return vm, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	vm.action = func(ctx context.Context) (host.SessionActionResult, error) {
+		clk.Advance(2 * time.Minute)
+		return mgr.SessionControl(key).Reset(ctx)
+	}
+	res, err := mgr.Submit(t.Context(), key, mode.Request{}, host.SubmitOptions{})
+	if !errors.Is(err, failure) || res.ResetAfterTurn || res.State != host.StateHot || res.VMGeneration != 1 {
+		t.Fatalf("turn: %+v %v", res, err)
+	}
+	if s, _ := mgr.Get(key); !s.LastActiveAt.Equal(clk.Now()) || mgr.SweepIdle(t.Context()) != 0 {
+		t.Fatalf("idle since %v, turn ended at %v", s.LastActiveAt, clk.Now())
+	}
+	clk.Advance(time.Minute)
+	if n := mgr.SweepIdle(t.Context()); n != 1 {
+		t.Fatalf("swept %d after TTL", n)
+	}
+}
+
 func TestManager_ArchivePublicationAcrossPaths(t *testing.T) {
 	for _, path := range []string{"manual", "lru", "shutdown", "reset", "turn-reset", "turn-close"} {
 		t.Run(path, func(t *testing.T) {

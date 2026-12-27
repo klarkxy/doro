@@ -617,6 +617,11 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 			return
 		}
 
+		// A scheduled reset or close may fail and leave this VM live. Its
+		// idle interval starts when the foreground work finished as usual.
+		s.lastActiveAt = endTime
+		s.lastActiveSeq = m.nextSeqLocked()
+
 		// Atomically transition busy -> opClosing/opResetting for any in-turn session.close()/reset().
 		if scheduledAct == postTurnClose {
 			s.closing = true
@@ -640,8 +645,6 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 		busyReleased = true
 
 		if s.state == StateHot {
-			s.lastActiveAt = endTime
-			s.lastActiveSeq = m.nextSeqLocked()
 			if vmDead && s.vm == vm {
 				s.vm = nil
 				s.state = StateArchived

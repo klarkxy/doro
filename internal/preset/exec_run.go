@@ -27,7 +27,7 @@ const (
 func (w *workspace) execModule() map[string]any {
 	return map[string]any{
 		"run": mode.NewHostFunc(mode.HostFuncOptions{
-			Name: "exec.run", Description: execRunUsage, CaptureContext: w.captureChildContext,
+			Name: "exec.run", Description: execRunUsage, Detail: execRunHelp(), CaptureContext: w.captureChildContext,
 		}, debuglog.Measure("exec.run", w.execRun)),
 	}
 }

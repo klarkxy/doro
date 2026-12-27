@@ -9,9 +9,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 const (
+	// MaxSummaryBytes bounds the searchable portion of a catalog entry.
+	MaxSummaryBytes = 1024
+
 	// DefaultMaxModuleDepth is the default maximum nested require() call depth per session.
 	DefaultMaxModuleDepth = 64
 
@@ -88,7 +92,7 @@ func LoadSourceWithOrigin(reg Registry, virtualPath string) ([]byte, string, err
 	// Keep the origin method private on StaticRegistry. Otherwise embedding
 	// it would silently opt legacy LoadSource overrides into origin dispatch.
 	if r, ok := reg.(*StaticRegistry); ok {
-		return r.loadSourceWithOrigin(virtualPath)
+		return r.loadSourceWithOrigin(virtualPath, nil)
 	}
 	if loader, ok := reg.(OriginLoader); ok {
 		return loader.LoadSourceWithOrigin(virtualPath)
@@ -123,9 +127,96 @@ type ModuleInfo struct {
 	Name        string `json:"name"`
 	Kind        string `json:"kind"` // "native" or "package"
 	Description string `json:"description,omitempty"`
+	// Help is opt-in documentation for a virtual package's entry point.
+	// Only help from RegisterSourceWithHelp carries a verified entry identity.
+	// Other listings provide static help by name and ID only.
+	// It is never included in a serialized module listing.
+	Help *PackageHelp `json:"-"`
+}
+
+// Published records are immutable. Replacing a file always allocates a new
+// record, even if it has identical bytes and documentation.
+type registeredSource struct {
+	data []byte
+	help *PackageHelp
+}
+
+// PackageHelp describes a callable JavaScript export and its own members.
+// The summary is searchable. Longer notes are only shown on explicit lookup.
+type PackageHelp struct {
+	Summary string
+	Detail  string
+	Members map[string]string
+
+	// Preserve the catalog's partial signal unless an overlay replaces the description.
+	clippedDescription string
+
+	// A snapshot should never label a different, nested or replaced export.
+	entryID      string
+	registration *registeredSource
+}
+
+// HelpEntryID returns the canonical virtual entry, or "" for static-only
+// documentation supplied by an AvailableLister without a verified source.
+func HelpEntryID(h *PackageHelp) string { return h.entryID }
+
+// MatchesEntry checks the exact in-memory entry selected for this snapshot.
+func (h *PackageHelp) MatchesEntry(entry *ResolvedModule) bool {
+	return h.registration != nil && h.registration == entry.registration && h.entryID == entry.ID && entry.Origin == ""
+}
+
+// SameHelpEntry compares registrations, not the per-name copies of their docs.
+func SameHelpEntry(a, b *PackageHelp) bool {
+	return a != nil && b != nil && a.registration != nil && a.registration == b.registration && a.entryID == b.entryID
+}
+
+func (h *PackageHelp) clone() *PackageHelp {
+	if h == nil {
+		return nil
+	}
+	return &PackageHelp{Summary: h.Summary, Detail: h.Detail, Members: maps.Clone(h.Members)}
+}
+
+// SnapshotListing detaches a host-owned listing, retaining any verified
+// entry identity. Registration, in contrast, copies only public help fields.
+func SnapshotListing(in []ModuleInfo) []ModuleInfo {
+	out := slices.Clone(in)
+	for i := range out {
+		if h := out[i].Help; h != nil {
+			copied := *h
+			copied.Members = maps.Clone(h.Members)
+			out[i].Help = &copied
+			if out[i].Kind == "package" {
+				out[i].setPackageDescription()
+			}
+		}
+	}
+	return out
+}
+
+func (info *ModuleInfo) setPackageDescription() {
+	if info.Description == "" {
+		info.Description = info.Help.Summary
+	}
+	if len(info.Description) > MaxSummaryBytes {
+		n := MaxSummaryBytes - len("…")
+		for n > 0 && !utf8.RuneStart(info.Description[n]) {
+			n--
+		}
+		info.Description = info.Description[:n] + "…"
+		info.Help.clippedDescription = info.Description
+	}
+}
+
+// DescriptionClipped reports whether search sees only a summary prefix.
+func DescriptionClipped(info ModuleInfo) bool {
+	return info.Help != nil && info.Description != "" && info.Description == info.Help.clippedDescription
 }
 
 // Registry defines the controlled CommonJS module boundary consumed by the engine.
+// An overlay that only adds native modules may implement UnwrapModuleSources()
+// Registry to delegate virtual file resolution, including registration identity,
+// to its base. Overlays that change source bytes or origins must not unwrap.
 type Registry interface {
 	LookupNative(name string) (*NativeModule, bool)
 	LoadSource(virtualPath string) ([]byte, error)
@@ -152,7 +243,7 @@ type StaticRegistry struct {
 	mu              sync.RWMutex
 	initHostContext func(context.Context)
 	native          map[string]NativeModule
-	sources         map[string][]byte
+	sources         map[string]*registeredSource
 	loader          SourceLoader
 }
 
@@ -160,7 +251,7 @@ type StaticRegistry struct {
 func NewStaticRegistry(loader SourceLoader) *StaticRegistry {
 	return &StaticRegistry{
 		native:  make(map[string]NativeModule),
-		sources: make(map[string][]byte),
+		sources: make(map[string]*registeredSource),
 		loader:  loader,
 	}
 }
@@ -211,6 +302,12 @@ func (r *StaticRegistry) RegisterModule(m NativeModule) error {
 
 // RegisterSource registers an in-memory virtual source file at virtualPath (e.g. "/node_modules/mod-a/index.js").
 func (r *StaticRegistry) RegisterSource(virtualPath string, source []byte) error {
+	return r.RegisterSourceWithHelp(virtualPath, source, nil)
+}
+
+// RegisterSourceWithHelp replaces source and documentation atomically. Only
+// help on the file selected as a package entry point is advertised.
+func (r *StaticRegistry) RegisterSourceWithHelp(virtualPath string, source []byte, help *PackageHelp) error {
 	cleaned, err := cleanRegisteredVirtualPath(virtualPath)
 	if err != nil {
 		return err
@@ -219,7 +316,7 @@ func (r *StaticRegistry) RegisterSource(virtualPath string, source []byte) error
 	copy(copied, source)
 
 	r.mu.Lock()
-	r.sources[cleaned] = copied
+	r.sources[cleaned] = &registeredSource{data: copied, help: help.clone()}
 	r.mu.Unlock()
 	return nil
 }
@@ -247,7 +344,7 @@ func (r *StaticRegistry) RegisterPackage(pkgName string, files map[string]string
 
 	r.mu.Lock()
 	for p, b := range prepared {
-		r.sources[p] = b
+		r.sources[p] = &registeredSource{data: b}
 	}
 	r.mu.Unlock()
 	return nil
@@ -271,13 +368,14 @@ func (r *StaticRegistry) LookupNative(name string) (*NativeModule, bool) {
 // LoadSource loads virtual CommonJS source bytes from registered in-memory sources
 // or, on miss, via the configured SourceLoader WITHOUT holding StaticRegistry's lock.
 func (r *StaticRegistry) LoadSource(virtualPath string) ([]byte, error) {
-	src, _, err := r.loadSourceWithOrigin(virtualPath)
+	src, _, err := r.loadSourceWithOrigin(virtualPath, nil)
 	return src, err
 }
 
 // loadSourceWithOrigin only forwards reload support for an actual loader hit.
 // An in-memory source shadowing a local file is still an in-memory source.
-func (r *StaticRegistry) loadSourceWithOrigin(virtualPath string) ([]byte, string, error) {
+// Capture the immutable registration with the bytes under the same lock.
+func (r *StaticRegistry) loadSourceWithOrigin(virtualPath string, resolved *ResolvedModule) ([]byte, string, error) {
 	if r == nil {
 		return nil, "", ErrModuleNotFound
 	}
@@ -288,8 +386,10 @@ func (r *StaticRegistry) loadSourceWithOrigin(virtualPath string) ([]byte, strin
 
 	r.mu.RLock()
 	if src, ok := r.sources[cleaned]; ok {
-		copied := make([]byte, len(src))
-		copy(copied, src)
+		if resolved != nil {
+			resolved.registration = src
+		}
+		copied := slices.Clone(src.data)
 		r.mu.RUnlock()
 		return copied, "", nil
 	}
@@ -344,11 +444,18 @@ func (r *StaticRegistry) ListSourcePackages() []string {
 // CanResolvePackage checks a top-level require without initializing the module.
 // Resolution can call the source loader, including for package.json metadata.
 func (r *StaticRegistry) CanResolvePackage(name string) bool {
+	return r.resolvePackage(name) != nil
+}
+
+func (r *StaticRegistry) resolvePackage(name string) *ResolvedModule {
 	if r == nil || !isValidPackageName(name) || name != strings.TrimSpace(name) {
-		return false
+		return nil
 	}
-	_, err := Resolve(r, "", "", name)
-	return err == nil
+	entry, err := Resolve(r, "", "", name)
+	if err != nil {
+		return nil
+	}
+	return entry
 }
 
 // ListAvailable returns the sorted list of all loadable native modules and virtual
@@ -385,11 +492,14 @@ func (r *StaticRegistry) ListAvailable() []ModuleInfo {
 	// Verify each in-memory candidate package actually resolves via CommonJS rules
 	// (avoiding advertising .txt-only, ESM-only, or broken-exports packages).
 	for _, pkg := range candidatePkgs {
-		if r.CanResolvePackage(pkg) {
-			seen[pkg] = ModuleInfo{
-				Name: pkg,
-				Kind: "package",
+		if entry := r.resolvePackage(pkg); entry != nil {
+			info := ModuleInfo{Name: pkg, Kind: "package"}
+			if source := entry.registration; source != nil && source.help != nil {
+				info.Help = source.help.clone()
+				info.Help.entryID, info.Help.registration = entry.ID, source
+				info.setPackageDescription()
 			}
+			seen[pkg] = info
 		}
 	}
 
@@ -419,7 +529,7 @@ func virtualPackageNameFromPath(vp string) (string, bool) {
 	if len(parts) == 1 {
 		// Support single-file virtual modules like /node_modules/foo.js or /node_modules/foo.json.
 		file := parts[0]
-		for _, ext := range []string{".js", ".json"} {
+		for _, ext := range []string{".js", ".cjs", ".json"} {
 			if strings.HasSuffix(file, ext) {
 				pkg := strings.TrimSuffix(file, ext)
 				return pkg, isValidPackageName(pkg)
@@ -430,7 +540,7 @@ func virtualPackageNameFromPath(vp string) (string, bool) {
 	if strings.HasPrefix(parts[0], "@") {
 		if len(parts) == 2 {
 			file := parts[1]
-			for _, ext := range []string{".js", ".json"} {
+			for _, ext := range []string{".js", ".cjs", ".json"} {
 				if strings.HasSuffix(file, ext) {
 					pkg := parts[0] + "/" + strings.TrimSuffix(file, ext)
 					return pkg, isValidPackageName(pkg)

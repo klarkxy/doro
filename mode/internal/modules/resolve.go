@@ -19,12 +19,13 @@ const (
 
 // ResolvedModule holds the canonical virtual module identity and loaded payload.
 type ResolvedModule struct {
-	Kind        ResolvedKind
-	ID          string
-	PackageRoot string
-	Source      []byte
-	Origin      string
-	Native      *NativeModule
+	Kind         ResolvedKind
+	ID           string
+	PackageRoot  string
+	Source       []byte
+	Origin       string
+	Native       *NativeModule
+	registration *registeredSource
 }
 
 type packageJSON struct {
@@ -455,12 +456,26 @@ func loadExactFile(reg Registry, virtualPath, pkgRoot string, isESMDefault bool)
 		return nil, extErr
 	}
 
-	src, origin, err := LoadSourceWithOrigin(reg, virtualPath)
+	// Only overlays that explicitly delegate all virtual files can preserve
+	// a registration. Embedding StaticRegistry can override LoadSource.
+	for {
+		overlay, ok := reg.(interface{ UnwrapModuleSources() Registry })
+		if !ok {
+			break
+		}
+		reg = overlay.UnwrapModuleSources()
+	}
+	mod := &ResolvedModule{ID: virtualPath, PackageRoot: pkgRoot}
+	var err error
+	if sr, ok := reg.(*StaticRegistry); ok {
+		mod.Source, mod.Origin, err = sr.loadSourceWithOrigin(virtualPath, mod)
+	} else {
+		mod.Source, mod.Origin, err = LoadSourceWithOrigin(reg, virtualPath)
+	}
 	if err != nil {
 		return nil, err
 	}
 
-	mod := &ResolvedModule{ID: virtualPath, PackageRoot: pkgRoot, Source: src, Origin: origin}
 	ext := strings.ToLower(path.Ext(virtualPath))
 	switch ext {
 	case ".json":

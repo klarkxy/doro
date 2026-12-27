@@ -411,6 +411,20 @@ func main() {
 			len(bigMap["stdout"].(string)), len(bigMap["stderr"].(string)))
 	}
 
+	// Each 5000-byte stream fits on its own. The combined return value
+	// exceeds the host budget before JS can read either truncation flag.
+	limited, closeLimited := buildCodingSessionWithOpts(t, ApplyOptions{WorkDir: wsDir, TrustMode: true},
+		mode.Options{InputLimits: mode.InputLimits{MaxBytes: 8192}})
+	defer closeLimited()
+	combined, err := limited.Submit(ctx, mode.Request{
+		Code:   `await require("exec").run(inputs.bin, ["big"], {maxOutputBytes: 5000})`,
+		Inputs: map[string]any{"bin": binPath},
+	})
+	if err == nil || combined.Error == nil || !strings.Contains(combined.Error.Message, "exec.run return") ||
+		!strings.Contains(combined.Error.Message, "8192") {
+		t.Fatalf("expected the host to reject both streams together: %+v, %v", combined.Error, err)
+	}
+
 	// 3. Timeout kills child process cleanly and reports timedOut: true.
 	rTO, err := sess.Submit(ctx, mode.Request{
 		Code: `await require("exec").run(inputs.bin, ["sleep"], { timeoutMs: 120 })`,

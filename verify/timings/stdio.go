@@ -23,19 +23,24 @@ const protocol = "2025-11-25"
 // A Call covers one request, including JSON encoding and receipt decoding.
 // WaitReadUS overlaps server work. Neither it nor its residual is wire latency.
 type Call struct {
-	ID           string `json:"id"`
-	Status       string `json:"status"`
-	ElapsedUS    int64  `json:"elapsed_us"`
-	EncodeUS     int64  `json:"encode_us"`
-	WriteUS      int64  `json:"write_us"`
-	MarkerWaitUS int64  `json:"marker_wait_us,omitempty"`
-	WaitReadUS   int64  `json:"wait_read_us"`
-	DecodeUS     int64  `json:"decode_us"`
-	Sent         int64  `json:"sent_bytes"`
-	Received     int64  `json:"received_bytes"`
-	Truncated    bool   `json:"truncated"`
-	sessionID    string
+	ID           string       `json:"id"`
+	Status       string       `json:"status"`
+	ElapsedUS    int64        `json:"elapsed_us"`
+	EncodeUS     int64        `json:"encode_us"`
+	WriteUS      int64        `json:"write_us"`
+	MarkerWaitUS int64        `json:"marker_wait_us,omitempty"`
+	WaitReadUS   int64        `json:"wait_read_us"`
+	DecodeUS     int64        `json:"decode_us"`
+	Sent         int64        `json:"sent_bytes"`
+	Received     int64        `json:"received_bytes"`
+	Truncated    bool         `json:"truncated"`
+	TurnSeq      int64        `json:"turn_seq"`
+	Generation   int          `json:"vm_generation"`
 	Debug        *observation `json:"debug,omitempty"`
+
+	// Private reference data for pairing external host receipts.
+	expected  *int
+	sessionID string
 }
 
 type client struct {
@@ -55,11 +60,14 @@ func removeLog(path string) error {
 
 // One isolated process per cold start or archive restart. Only the fixture
 // directory is mounted. Never inherit a user's DORO_DEBUG_LOG, keys or config.
-func withServer(ctx context.Context, bin, dir string, profile bool, run func(*client) error) (err error) {
+func withServer(ctx context.Context, bin *measuredBinary, dir string, profile bool, run func(*client) error) (err error) {
+	if err := bin.check(); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	work := filepath.Join(dir, "work")
-	cmd := exec.CommandContext(ctx, bin, "mcp", "--preset", "coding", "--confine-workdir",
+	cmd := exec.CommandContext(ctx, bin.path, "mcp", "--preset", "coding", "--confine-workdir",
 		"--workdir", ".", "--archive-dir", filepath.Join(dir, "archive"))
 	cmd.Dir = work
 	cmd.Env = []string{"HOME=" + dir, "USERPROFILE=" + dir, "APPDATA=" + dir, "XDG_CONFIG_HOME=" + dir,
@@ -89,6 +97,9 @@ func withServer(ctx context.Context, bin, dir string, profile bool, run func(*cl
 	c := &client{in: in, out: bufio.NewReader(out), calls: make(map[string]*Call)}
 	err = c.initialize()
 	c.startupUS = now().Sub(start).Microseconds()
+	if err == nil {
+		err = bin.check()
+	}
 	if err == nil {
 		err = run(c)
 	}
@@ -218,6 +229,7 @@ func (c *client) call(id string, args mcpserver.RunCodeInput, afterWrite func(*C
 		return nil, out, fmt.Errorf("%s: inconsistent run_code receipt", id)
 	}
 	m.Status, m.Truncated, m.sessionID = out.Status, out.Truncated, out.SessionID
+	m.TurnSeq, m.Generation = out.TurnSeq, out.VMGeneration
 	c.calls[id] = m
 	return m, out, nil
 }

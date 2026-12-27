@@ -171,6 +171,9 @@ func (r *Runtime) describeCapability(js goja.String, id string) (string, bool) {
 			}
 		case "package":
 			detail = "VM startup snapshot. Confirm with require(" + jsStringLiteral(c.Module) + "); use a new VM to rescan packages."
+			if pkg, ok := r.modLoader.documentedPackage(c.Module); ok {
+				detail += "\n" + trimToUTF8Bytes(pkg.Help.Detail, maxHelpBytes)
+			}
 		case "module":
 			detail = "require(" + jsStringLiteral(c.Module) + ")"
 		}

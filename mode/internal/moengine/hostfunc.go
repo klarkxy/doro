@@ -1,33 +1,73 @@
-// Baseline MoeJS HostFunc implementation for Wave 1 (#348).
-// TODO(#349): complete full HostFunc lifecycle, frame bounds, diagnostics, and tests in #349.
 package moengine
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"time"
+	"weak"
 
 	"github.com/MoeForge/moejs"
 )
 
 // HostFuncHandler is the Go business handler invoked by a HostFunc after all
 // argument validation succeeds.
+//
+// For async host functions (the default), ctx is bound to the active turn and
+// runtime lifecycle so timeouts and session closure cancel the handler context.
+// For sync host functions (Sync: true), ctx is passed for convenience, but a
+// blocking Go handler runs on the single-threaded JS event loop and CANNOT be
+// preempted by execution timeouts; the host must bound duration itself.
 type HostFuncHandler func(ctx context.Context, args []any) (any, error)
 
 // HostFuncOptions configures a host-injected callable capability.
 type HostFuncOptions struct {
-	Name           string
-	Description    string
-	Detail         string
-	Sync           bool
-	MinArgs        int
-	MaxArgs        int
-	NoArgs         bool
-	ValidateArgs   func(args []any) error
+	// Name identifies this capability in diagnostic and error messages.
+	Name string
+
+	// Description optionally provides a concise one-line usage summary read directly
+	// by help(fn) and help(module).
+	Description string
+
+	// Detail is public, on-demand help for this function. It is excluded from
+	// module summaries, search results and nested value inspection.
+	Detail string
+
+	// Sync opts into synchronous execution directly on the JS event loop goroutine.
+	// By default (Sync == false), host functions are async: they return a JS Promise,
+	// execute the Go handler in a goroutine, and settle the Promise back on the VM
+	// event loop via RunOnLoop.
+	//
+	// WARNING: Synchronous host functions CANNOT be preempted by turn timeouts or
+	// context cancellation because they block the single-threaded JS event loop.
+	// The host is responsible for bounding the duration of any Sync function itself.
+	Sync bool
+
+	// MinArgs requires at least this many arguments before invoking the handler.
+	MinArgs int
+
+	// MaxArgs, when > 0, rejects calls with more than MaxArgs arguments before
+	// invoking the handler. Use NoArgs to require zero arguments.
+	MaxArgs int
+
+	// NoArgs requires the function to be called with zero arguments.
+	NoArgs bool
+
+	// ValidateArgs runs after built-in argument validation (JSON types, safe integers,
+	// nesting depth, payload size) and arity checks, and BEFORE the Go business handler
+	// is invoked. Returning a non-nil error rejects the call without entering the handler.
+	ValidateArgs func(args []any) error
+
+	// CaptureContext optionally snapshots per-call state for an async handler
+	// after validation, before starting its goroutine. It runs on the JS
+	// event loop, so it must not block. Return a derived context preserving
+	// the parent's cancellation. Synchronous handlers already run inline.
 	CaptureContext func(context.Context) context.Context
 }
 
 // HostFunc is an explicit host-constructed callable function that may be placed
-// in turn inputs or host-registered native module exports.
+// in turn inputs or host-registered native module exports. Plain JSON values
+// (maps, slices, primitives) can never construct or forge a HostFunc.
 type HostFunc struct {
 	name           string
 	description    string
@@ -42,6 +82,7 @@ type HostFunc struct {
 }
 
 // NewHostFunc constructs a controlled HostFunc using the given options and handler.
+// Unless opts.Sync is explicitly true, the function executes asynchronously and returns a Promise.
 func NewHostFunc(opts HostFuncOptions, handler HostFuncHandler) *HostFunc {
 	return &HostFunc{
 		name:           opts.Name,
@@ -57,16 +98,21 @@ func NewHostFunc(opts HostFuncOptions, handler HostFuncHandler) *HostFunc {
 	}
 }
 
-// NewFunc constructs a default asynchronous HostFunc.
+// NewFunc constructs a default asynchronous HostFunc (returns a JS Promise and
+// executes handler in a goroutine, settling back onto the VM event loop).
 func NewFunc(name string, handler HostFuncHandler) *HostFunc {
 	return NewHostFunc(HostFuncOptions{Name: name}, handler)
 }
 
 // NewSyncFunc constructs an explicitly synchronous HostFunc.
+//
+// WARNING: Synchronous host functions execute directly on the JS event loop and
+// cannot be preempted by turn timeouts or cancellation; the host must bound duration itself.
 func NewSyncFunc(name string, handler HostFuncHandler) *HostFunc {
 	return NewHostFunc(HostFuncOptions{Name: name, Sync: true}, handler)
 }
 
+// Name returns the configured diagnostic name of the host function.
 func (h *HostFunc) Name() string {
 	if h == nil {
 		return ""
@@ -74,6 +120,7 @@ func (h *HostFunc) Name() string {
 	return h.name
 }
 
+// Description returns the optional one-line usage description surfaced by help().
 func (h *HostFunc) Description() string {
 	if h == nil {
 		return ""
@@ -81,6 +128,7 @@ func (h *HostFunc) Description() string {
 	return h.description
 }
 
+// IsSync reports whether this host function explicitly opted into synchronous execution.
 func (h *HostFunc) IsSync() bool {
 	if h == nil {
 		return false
@@ -162,7 +210,8 @@ func (r *Runtime) getScope(seq int64) *evalScope {
 type syncHostCallKey struct{}
 type bgHostCallKey struct{}
 
-// IsSyncHostCall reports whether ctx was passed to a synchronous HostFunc handler.
+// IsSyncHostCall reports whether ctx was passed to a synchronous HostFunc handler
+// executing directly on the JS event loop goroutine.
 func IsSyncHostCall(ctx context.Context) bool {
 	if ctx == nil {
 		return false
@@ -172,7 +221,7 @@ func IsSyncHostCall(ctx context.Context) bool {
 }
 
 // IsBackgroundHostCall reports whether ctx originated from a HostFunc invoked inside
-// a background execution context.
+// a background execution context (e.g. a finished turn's timer or background continuation).
 func IsBackgroundHostCall(ctx context.Context) bool {
 	if ctx == nil {
 		return false
@@ -181,22 +230,8 @@ func IsBackgroundHostCall(ctx context.Context) bool {
 	return v
 }
 
-func decorateHostContext(parent context.Context, decorate func(context.Context) context.Context) (ctx context.Context, err error) {
-	if decorate == nil {
-		return parent, nil
-	}
-	defer func() {
-		if rec := recover(); rec != nil {
-			err = fmt.Errorf("panicked: %v", rec)
-		}
-	}()
-	next := decorate(parent)
-	if next == nil {
-		return nil, fmt.Errorf("returned nil context")
-	}
-	return next, nil
-}
-
+// A saved Promise can outlive the request that started it. Keep the decorated
+// parent and the original absolute deadline, releasing the timer in cleanup.
 func (h *hostLifetime) newCallContext(parent context.Context) (context.Context, context.CancelFunc) {
 	if h != nil && h.timed {
 		return context.WithDeadline(parent, h.deadline)
@@ -204,144 +239,532 @@ func (h *hostLifetime) newCallContext(parent context.Context) (context.Context, 
 	return context.WithCancel(parent)
 }
 
-func (r *Runtime) materializeHostFunc(vm *moejs.Runtime, fn *HostFunc, fallback string, native bool, boundScope *evalScope) moejs.Value {
-	rlm := vm.Realm()
-	name := fn.displayName(fallback)
-	jsFn := makeHostFunc(rlm, name, fn.minArgs, func(rm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
-		if r.closed.Load() || r.loop.IsClosing() {
-			return moejs.Undefined(), &moejs.Exception{Value: objVal(r.newGoError(vm, ErrRuntimeClosed))}
-		}
-		if fn.handler == nil {
-			return moejs.Undefined(), &moejs.Exception{Value: objVal(r.newGoError(vm, fmt.Errorf("%w: host function %q has nil handler", ErrInvalidInput, name)))}
-		}
-		// Per-turn inputs.* HostFuncs bind the creating turn's scope so canceled turns
-		// are always rejected before entering the Go handler.
-		if boundScope != nil && (boundScope.aborted.Load() || boundScope.hosts.stopped.Load()) {
-			return moejs.Undefined(), &moejs.Exception{Value: objVal(r.newGoError(vm, context.Canceled))}
-		}
-
-		goArgs, err := extractHostArgs(rm, args, r.inputLimits)
-		if err != nil {
-			if fn.sync {
-				return moejs.Undefined(), throwTypeError(rm, "host function %q invalid argument: %s", name, argumentMessage(err))
-			}
-			pVal, _, reject := vm.NewPromise()
-			_ = reject(objVal(newTypeError(rm, "host function %q invalid argument: %s", name, argumentMessage(err))))
-			return pVal, nil
-		}
-		if err := fn.validateArityAndCustom(goArgs); err != nil {
-			if fn.sync {
-				return moejs.Undefined(), throwTypeError(rm, "host function %q invalid argument: %s", name, argumentMessage(err))
-			}
-			pVal, _, reject := vm.NewPromise()
-			_ = reject(objVal(newTypeError(rm, "host function %q invalid argument: %s", name, argumentMessage(err))))
-			return pVal, nil
-		}
-
-		execScopeID := r.loop.CurrentExecScope()
-		scope := boundScope
-		if scope == nil {
-			scope = r.getScope(execScopeID)
-		}
-		isBg := r.loop.IsBackgroundExecution()
-		parent := r.baseCtx
-		if scope != nil && scope.hostCtx != nil {
-			parent = scope.hostCtx
-		}
-		var callCtx context.Context
-		var cancel context.CancelFunc
-		if scope != nil && scope.hosts != nil {
-			callCtx, cancel = scope.hosts.newCallContext(parent)
-		} else {
-			callCtx, cancel = context.WithCancel(parent)
-		}
-		if isBg {
-			callCtx = context.WithValue(callCtx, bgHostCallKey{}, true)
-		}
-
-		if fn.sync {
-			defer cancel()
-			syncCtx := context.WithValue(callCtx, syncHostCallKey{}, true)
-			res, hErr := fn.handler(syncCtx, goArgs)
-			if hErr != nil {
-				return moejs.Undefined(), &moejs.Exception{Value: objVal(r.newGoError(vm, safeHostError(hErr)))}
-			}
-			pv, warning, pErr := prepareHostResult(res, r.inputLimits, name)
-			if pErr != nil {
-				return moejs.Undefined(), &moejs.Exception{Value: objVal(r.newGoError(vm, pErr))}
-			}
-			val, dErr := r.deliverHostResult(vm, scope, pv, warning)
-			if dErr != nil {
-				return moejs.Undefined(), &moejs.Exception{Value: objVal(r.newGoError(vm, dErr))}
-			}
-			return val, nil
-		}
-
-		// Async HostFunc
-		if fn.captureContext != nil {
-			callCtx = fn.captureContext(callCtx)
-		}
-		unreg := func() {}
-		if scope != nil {
-			if u := scope.registerHostCancel(cancel); u != nil {
-				unreg = u
+// Check on the loop, immediately before settlement. The host deadline timer
+// may fire before the eval watcher gets scheduled. In that case an active
+// turn must be interrupted, not resumed via a catchable rejection. After a
+// normal response, a saved Promise still receives the call's result or error.
+func (s *evalScope) canSettleHostCall() bool {
+	if s == nil {
+		return true
+	}
+	if !s.outcomeSent.Load() {
+		if cause := contextLimitError(s.ctx); cause != nil {
+			if s.beginInterrupt != nil {
+				s.beginInterrupt(cause)
 			} else {
-				cancel()
-				pVal, _, reject := vm.NewPromise()
-				_ = reject(objVal(r.newGoError(vm, context.Canceled)))
-				return pVal, nil
+				s.aborted.Store(true)
 			}
 		}
+	}
+	return !s.aborted.Load()
+}
 
-		origin := asyncScope{id: execScopeID, hosts: r.loop.execScope.hosts}
-		if !r.loop.beginHostCall(origin.id) {
-			unreg()
+// A context's deadline can pass before its cancellation is delivered.
+func contextLimitError(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, timed := ctx.Deadline(); timed && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+// A validator or context decorator can outlive the registering turn's
+// limits. Check the saved limits directly as well as the call context:
+// the frame's AfterFunc and deadline timer may still be waiting to run.
+func (h *hostLifetime) dispatchError(ctx context.Context) error {
+	if err := contextLimitError(ctx); err != nil {
+		return err
+	}
+	if h != nil {
+		if h.stopped.Load() {
+			return context.Canceled
+		}
+		if h.frameCtx != nil {
+			if err := contextLimitError(h.frameCtx); err != nil {
+				return err
+			}
+		}
+		if h.timed && !time.Now().Before(h.deadline) {
+			return context.DeadlineExceeded
+		}
+	}
+	return nil
+}
+
+// checkHostAuthorization enforces both current execution-scope attribution and
+// per-turn boundScope lifetime bounds before entering any Go handler:
+//   - Unattributed execution (origin.id == 0 && origin.hosts == nil, e.g.
+//     untracked native await inside dynamic eval) is always rejected.
+//   - Canceled, stopped, expired, or frame-ended execution scopes are rejected.
+//   - Captured per-turn inputs.* functions (boundScope != nil) enforce the
+//     creating turn's abort/cancel/stopped/deadline/frame bounds so they can
+//     never borrow a later turn's authorization.
+func (r *Runtime) checkHostAuthorization(origin asyncScope, boundScope *evalScope, callCtx context.Context) error {
+	if origin.id == 0 && origin.hosts == nil {
+		return context.Canceled
+	}
+	if r.loop.IsScopeCanceled(origin.id) {
+		return context.Canceled
+	}
+	if err := origin.hosts.dispatchError(callCtx); err != nil {
+		return err
+	}
+	if boundScope != nil {
+		if boundScope.aborted.Load() || r.loop.IsScopeCanceled(boundScope.scopeID) {
+			return context.Canceled
+		}
+		if boundScope.hosts != nil {
+			if err := boundScope.hosts.dispatchError(r.baseCtx); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// resolveHostOrigin returns the effective asyncScope for a HostFunc call.
+// Unattributed continuations (origin.id == 0 && origin.hosts == nil) stay
+// unattributed for module/native HostFuncs and for completed/canceled turn
+// inputs. Only a still-live, non-aborted creating turn's own inputs.* function
+// may fall back to its boundScope when an unrewritten await resumes inside
+// that same live turn.
+func (r *Runtime) resolveHostOrigin(origin asyncScope, boundScope *evalScope) asyncScope {
+	if origin.id != 0 || origin.hosts != nil {
+		return origin
+	}
+	if boundScope != nil && !boundScope.outcomeSent.Load() &&
+		!boundScope.aborted.Load() &&
+		(boundScope.hosts == nil || !boundScope.hosts.stopped.Load()) &&
+		!r.loop.IsScopeCanceled(boundScope.scopeID) &&
+		r.getScope(boundScope.scopeID) == boundScope {
+		return asyncScope{id: boundScope.scopeID, hosts: boundScope.hosts}
+	}
+	return origin
+}
+
+func (r *Runtime) deriveCallContext(candidate *evalScope, boundScope *evalScope, origin asyncScope) (context.Context, *evalScope, func()) {
+	// The registering turn supplies the limits even after it unregisters.
+	// Only a still-active foreground turn can supply a floor token.
+	hosts := origin.hosts
+	parent := r.baseCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	var ownerScope *evalScope
+	if scope := r.getScope(origin.id); scope != nil && !scope.outcomeSent.Load() {
+		if !r.loop.IsBackgroundExecution() || (r.loop.execScope.id == 0 && scope == boundScope) {
+			ownerScope = scope
+			if scope.hostCtx != nil {
+				parent = scope.hostCtx
+			}
+		}
+	}
+	// Enforce the strictest deadline across the active execution scope and the
+	// creating turn's boundScope (for per-turn inputs.* HostFuncs).
+	var deadline time.Time
+	timed := false
+	if hosts != nil && hosts.timed {
+		deadline, timed = hosts.deadline, true
+	}
+	if boundScope != nil && boundScope.hosts != nil && boundScope.hosts.timed {
+		if !timed || boundScope.hosts.deadline.Before(deadline) {
+			deadline, timed = boundScope.hosts.deadline, true
+		}
+	}
+	var (
+		callCtx context.Context
+		cancel  context.CancelFunc
+	)
+	if timed {
+		callCtx, cancel = context.WithDeadline(parent, deadline)
+	} else {
+		callCtx, cancel = context.WithCancel(parent)
+	}
+	if ownerScope == nil {
+		callCtx = context.WithValue(callCtx, bgHostCallKey{}, true)
+	}
+	var stopAfter, stopFrame, stopBoundFrame func() bool
+	if r.baseCtx != nil && parent != r.baseCtx {
+		stopAfter = context.AfterFunc(r.baseCtx, cancel)
+	}
+	unregHost := ownerScope.registerHostCancel(cancel)
+	var unregBound func()
+	if boundScope != nil && boundScope != ownerScope && !boundScope.outcomeSent.Load() {
+		unregBound = boundScope.registerHostCancel(cancel)
+	}
+	unregCandidate := candidate.registerHostCancel(cancel)
+	if hosts != nil {
+		if hosts.frameCtx != nil {
+			stopFrame = context.AfterFunc(hosts.frameCtx, cancel)
+		}
+		// AfterFunc runs asynchronously even if the frame already ended.
+		// Reject before dispatching any work in that case.
+		if hosts.stopped.Load() || (hosts.frameCtx != nil && hosts.frameCtx.Err() != nil) {
 			cancel()
+		}
+	}
+	if boundScope != nil && boundScope.hosts != nil && boundScope.hosts != hosts {
+		if boundScope.hosts.frameCtx != nil {
+			stopBoundFrame = context.AfterFunc(boundScope.hosts.frameCtx, cancel)
+		}
+		if boundScope.aborted.Load() || boundScope.hosts.stopped.Load() ||
+			(boundScope.hosts.frameCtx != nil && boundScope.hosts.frameCtx.Err() != nil) {
+			cancel()
+		}
+	}
+	cleanup := func() {
+		if unregHost != nil {
+			unregHost()
+		}
+		if unregBound != nil {
+			unregBound()
+		}
+		if unregCandidate != nil {
+			unregCandidate()
+		}
+		if stopAfter != nil {
+			stopAfter()
+		}
+		if stopFrame != nil {
+			stopFrame()
+		}
+		if stopBoundFrame != nil {
+			stopBoundFrame()
+		}
+		cancel()
+	}
+	return callCtx, ownerScope, cleanup
+}
+
+// A native host can expose an object from a private module as a global
+// even when attaching to an existing VM. Only trust the original export.
+type globalExportProvider interface {
+	HelpGlobalExport() (module, name string)
+}
+
+// BindNativeExports validates and materializes a host-registered native module's
+// exports onto vm using the exact same validation, snapshot, and HostFunc binding
+// pipeline as turn inputs. The CommonJS loader owns the exports map.
+func (r *Runtime) BindNativeExports(vm *moejs.Runtime, moduleName string, exports map[string]any) (*moejs.Object, error) {
+	prepared, err := prepareNativeExports(moduleName, exports, r.inputLimits)
+	if err != nil {
+		return nil, err
+	}
+	// The catalog and the JS closure must use the same function snapshot.
+	for _, entry := range prepared.entries {
+		if entry.val.kind == kindHostFunc {
+			exports[entry.key] = entry.val.fnVal
+		}
+	}
+	bound := r.materializeObject(vm, prepared.entries, rootValuePath(fmt.Sprintf("module %q", moduleName)), objectBinding{native: true, moduleRoot: true}, nil)
+	if r.modLoader != nil && r.modLoader.reg != nil {
+		if provider, ok := r.modLoader.reg.(globalExportProvider); ok {
+			module, name := provider.HelpGlobalExport()
+			// The freshly materialized exports are own data properties. Capture
+			// identity before any JS can replace the object in the module cache.
+			if module == moduleName && exports[name] != nil && (r.redact == nil || r.redact(name) == name) {
+				if val, ok := bound.GetOwnDataValue(vm.Realm().KeyFromGoString(name)); ok && val.IsObject() {
+					r.recordModuleDoc(val.AsObject(), moduleDoc{Name: name, Global: true})
+				}
+			}
+		}
+	}
+	return bound, nil
+}
+
+func (r *Runtime) materializeInputs(vm *moejs.Runtime, prepared *preparedObject, scope *evalScope) *moejs.Object {
+	if prepared == nil {
+		return vm.Realm().NewObject()
+	}
+	return r.materializeObject(vm, prepared.entries, rootValuePath("inputs"), objectBinding{}, scope)
+}
+
+// A nested native function has help of its own, but only the exports
+// object itself owns catalog members.
+type objectBinding struct {
+	native, moduleRoot bool
+}
+
+func (r *Runtime) materializeObject(vm *moejs.Runtime, entries []preparedEntry, path valuePath, binding objectBinding, boundScope *evalScope) *moejs.Object {
+	realm := vm.Realm()
+	obj := realm.NewObject()
+	for _, entry := range entries {
+		childPath := path.field(entry.key)
+		jsVal := r.materializeValue(vm, entry.val, childPath, binding.native, boundScope)
+		if binding.moduleRoot && entry.val.kind == kindHostFunc && jsVal.IsObject() {
+			// Retain the original binding without re-reading JS or the registry.
+			fn := weak.Make(jsVal.AsObject())
+			doc := r.nativeHostDocs[fn]
+			doc.exports, doc.member = obj, entry.key
+			r.nativeHostDocs[fn] = doc
+		}
+		// DefineDataProperty installs an own data property even for keys like "__proto__",
+		// preventing prototype-chain mutation.
+		_ = defineDataProp(realm, obj, entry.key, jsVal, true, true, true)
+	}
+	return obj
+}
+
+func (r *Runtime) materializeValue(vm *moejs.Runtime, pv preparedValue, path valuePath, isNative bool, boundScope *evalScope) moejs.Value {
+	realm := vm.Realm()
+	switch pv.kind {
+	case kindNull:
+		return moejs.Null()
+	case kindBool:
+		return moejs.Bool(pv.bVal)
+	case kindInt:
+		return moejs.Int(pv.iVal)
+	case kindFloat:
+		return moejs.Number(pv.fVal)
+	case kindString:
+		return strVal(pv.sVal)
+	case kindArray:
+		elems := make([]moejs.Value, len(pv.arrVal))
+		for i, item := range pv.arrVal {
+			elems[i] = r.materializeValue(vm, item, path.index(i), isNative, boundScope)
+		}
+		return objVal(realm.NewArrayFromSlice(elems))
+	case kindObject:
+		return objVal(r.materializeObject(vm, pv.objVal, path, objectBinding{native: isNative}, boundScope))
+	case kindHostFunc:
+		return r.wrapHostFunc(vm, pv.fnVal, string(path), isNative, boundScope)
+	default:
+		return moejs.Undefined()
+	}
+}
+
+func (r *Runtime) wrapHostFunc(vm *moejs.Runtime, hf *HostFunc, path string, isNative bool, boundScope *evalScope) moejs.Value {
+	rlm := vm.Realm()
+	name := hf.displayName(path)
+	var fnObj *moejs.Object
+
+	hostError := func(err error) *moejs.Object {
+		err = safeHostError(err)
+		if errors.Is(err, ErrInvalidArgument) {
+			msg := r.argumentDiagnostic(hf, name, "failed", err, fnObj)
+			return r.newHostFailure(vm, msg, err)
+		}
+		wrapped := fmt.Errorf("host function %q failed: %w", name, err)
+		return r.newGoError(vm, wrapped)
+	}
+
+	fnObj = makeHostFunc(rlm, name, hf.minArgs, func(rm *moejs.Realm, _ moejs.Value, rawArgs []moejs.Value) (moejs.Value, error) {
+		rejectImmediate := func(jsErr *moejs.Object) (moejs.Value, error) {
+			if hf.sync {
+				return moejs.Undefined(), rm.Throw(objVal(jsErr))
+			}
 			pVal, _, reject := vm.NewPromise()
-			_ = reject(objVal(r.newGoError(vm, context.Canceled)))
+			_ = reject(objVal(jsErr))
 			return pVal, nil
 		}
 
-		hp := r.newHostPromise(vm)
+		if r.closed.Load() || r.loop.IsClosing() {
+			return rejectImmediate(r.newGoError(vm, ErrRuntimeClosed))
+		}
+		if hf.handler == nil {
+			return rejectImmediate(r.newGoError(vm, fmt.Errorf("%w: host function %q has nil handler", ErrInvalidInput, name)))
+		}
+		if !hf.sync && r.loop.reloadAborted() {
+			// As with a canceled in-flight call, leave the Promise pending.
+			// No handler, dispatch accounting or settlement is needed.
+			return r.loop.pendingPromise(), nil
+		}
+
+		// Reject clearly unauthorized or canceled calls before reading JS argument
+		// getters so dead/unattributed continuations cannot enter argument probes
+		// or the Go handler.
+		origin := r.resolveHostOrigin(r.loop.execScope, boundScope)
+		if origin.id == 0 && origin.hosts == nil {
+			return rejectImmediate(hostError(context.Canceled))
+		}
+		if boundScope != nil && (boundScope.aborted.Load() || r.loop.IsScopeCanceled(boundScope.scopeID) ||
+			(boundScope.hosts != nil && boundScope.hosts.stopped.Load())) {
+			return rejectImmediate(hostError(context.Canceled))
+		}
+
+		r.loop.markHostContinuation()
+		args, valErr := extractJSArgs(vm, r.objectProto, rawArgs, r.inputLimits)
+		if _, isInt := valErr.(*moejs.InterruptedError); isInt {
+			return moejs.Undefined(), valErr
+		}
+		if !r.loop.IsBackgroundExecution() {
+			if scope := r.getScope(r.loop.CurrentExecScope()); scope != nil && scope.exitRequested.Load() {
+				intr := exitInterrupt{code: int(scope.exitCode.Load())}
+				r.loop.SelfInterrupt(scope.scopeID, intr)
+				return moejs.Undefined(), &moejs.InterruptedError{Value: intr}
+			}
+		}
+
+		var candidate *evalScope
+		if !hf.sync && r.modLoader != nil && r.modLoader.reload != nil {
+			candidate = r.modLoader.reload.owner
+		}
+		origin = r.resolveHostOrigin(r.loop.execScope, boundScope)
+		callCtx, ownerScope, cleanup := r.deriveCallContext(candidate, boundScope, origin)
+		rejectCall := func(jsErr *moejs.Object) (moejs.Value, error) {
+			cleanup()
+			return rejectImmediate(jsErr)
+		}
+
+		stopDispatch := func() (moejs.Value, error, bool) {
+			if !ownerScope.canSettleHostCall() {
+				cleanup()
+				if hf.sync {
+					return moejs.Undefined(), nil, true
+				}
+				return r.loop.pendingPromise(), nil, true
+			}
+			if err := r.checkHostAuthorization(origin, boundScope, callCtx); err != nil {
+				v, throwErr := rejectCall(hostError(err))
+				return v, throwErr, true
+			}
+			return moejs.Undefined(), nil, false
+		}
+		if v, err, stopped := stopDispatch(); stopped {
+			return v, err
+		}
+		if valErr == nil {
+			valErr = hf.validateArityAndCustom(args)
+			if v, err, stopped := stopDispatch(); stopped {
+				return v, err
+			}
+		}
+		if valErr != nil {
+			return rejectCall(newTypeError(rm, "%s", r.argumentDiagnostic(hf, name, "invalid argument", valErr, fnObj)))
+		}
+
+		if hf.sync {
+			defer cleanup()
+			callCtx = context.WithValue(callCtx, syncHostCallKey{}, true)
+
+			res, err := invokeHostHandler(callCtx, hf, args)
+			if !ownerScope.canSettleHostCall() {
+				return moejs.Undefined(), nil
+			}
+			if err != nil {
+				return moejs.Undefined(), rm.Throw(objVal(hostError(err)))
+			}
+			retNode, warning, retErr := prepareHostResult(res, r.inputLimits, name)
+			if retErr != nil {
+				return moejs.Undefined(), rm.Throw(objVal(hostError(retErr)))
+			}
+			v, err := r.deliverHostResult(vm, ownerScope, retNode, warning)
+			if err != nil {
+				return moejs.Undefined(), rm.Throw(objVal(hostError(err)))
+			}
+			return v, nil
+		}
+
+		// Default async path: create Promise on the event loop, run business handler
+		// in a goroutine, validate return value off-loop, and settle in the captured scope
+		// (skipping settlement if the owning turn was soft-interrupted or closed).
+		if hf.captureContext != nil {
+			captured, err := decorateHostContext(callCtx, hf.captureContext)
+			if err == nil {
+				callCtx = captured
+			}
+			if v, stopErr, stopped := stopDispatch(); stopped {
+				return v, stopErr
+			}
+			if err != nil {
+				return rejectCall(hostError(err))
+			}
+		}
+		p := r.newHostPromise(vm)
+		if !r.loop.beginHostCall(origin.id) {
+			cleanup()
+			return objVal(p.promise), nil
+		}
+
 		go func() {
-			defer unreg()
-			defer cancel()
-			res, hErr := fn.handler(callCtx, goArgs)
-			var pv preparedValue
+			defer cleanup()
+			if candidate != nil && candidate.aborted.Load() {
+				return
+			}
+
+			var res any
+			err := r.checkHostAuthorization(origin, boundScope, callCtx)
+			if ownerScope != nil && ownerScope.aborted.Load() {
+				return
+			}
+			if err == nil {
+				res, err = invokeHostHandler(callCtx, hf, args)
+			}
+			var retNode preparedValue
 			var warning *SourceWarning
-			if hErr == nil {
-				pv, warning, hErr = prepareHostResult(res, r.inputLimits, name)
+			if err == nil {
+				retNode, warning, err = prepareHostResult(res, r.inputLimits, name)
+			}
+			if (ownerScope != nil && ownerScope.aborted.Load()) || (candidate != nil && candidate.aborted.Load()) {
+				return
 			}
 			scheduled := r.loop.RunOnLoop(func(vm *moejs.Runtime) {
+				// Publish runningScope before the cancellation check so interrupts
+				// also reach JS getters run during Promise resolution.
 				r.loop.withAsyncScope(origin, func() {
-					if r.closed.Load() || r.loop.IsClosing() || r.loop.IsScopeCanceled(origin.id) {
-						r.loop.finishHostCall(origin.id, false)
+					if r.closed.Load() || r.loop.IsClosing() ||
+						(candidate != nil && candidate.aborted.Load()) ||
+						!ownerScope.canSettleHostCall() ||
+						r.loop.currentScopeCanceled() {
+						if candidate == nil || !candidate.aborted.Load() {
+							r.loop.finishHostCall(origin.id, false)
+						}
 						return
 					}
-					if hErr != nil {
-						r.settleHostPromise(vm, scope, hp, objVal(r.newGoError(vm, safeHostError(hErr))), true, nil)
-						return
+					var value moejs.Value
+					if err == nil {
+						value, err = r.deliverHostResult(vm, ownerScope, retNode, nil)
 					}
-					val, dErr := r.deliverHostResult(vm, scope, pv, nil)
-					if dErr != nil {
-						r.settleHostPromise(vm, scope, hp, objVal(r.newGoError(vm, dErr)), true, nil)
-						return
+					if err != nil {
+						value = objVal(hostError(err))
 					}
-					r.settleHostPromise(vm, scope, hp, val, false, warning)
+					r.settleHostPromise(vm, ownerScope, p, value, err != nil, warning)
 				})
 			})
 			if !scheduled {
 				r.loop.finishHostCall(origin.id, false)
 			}
 		}()
-		return objVal(hp.promise), nil
+
+		return objVal(p.promise), nil
 	})
-	r.recordHostDoc(jsFn, hostDoc{
+	r.recordHostDoc(fnObj, hostDoc{
 		Name:        name,
-		Description: fn.description,
-		Detail:      fn.detail,
-		Sync:        fn.sync,
-		Native:      native,
+		Description: hf.description,
+		Detail:      hf.detail,
+		Sync:        hf.sync,
+		Native:      isNative,
 	})
-	return objVal(jsFn)
+	return objVal(fnObj)
+}
+
+func decorateHostContext(ctx context.Context, decorate func(context.Context) context.Context) (captured context.Context, err error) {
+	if decorate == nil {
+		return ctx, nil
+	}
+	defer func() {
+		if rec := recover(); rec != nil {
+			err = fmt.Errorf("host context capture panicked: %v", rec)
+		}
+	}()
+	captured = decorate(ctx)
+	if captured == nil {
+		return nil, fmt.Errorf("host context capture returned nil")
+	}
+	return captured, nil
+}
+
+func invokeHostHandler(ctx context.Context, hf *HostFunc, args []any) (res any, err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			res = nil
+			err = fmt.Errorf("host function panicked: %v", rec)
+		}
+	}()
+	return hf.handler(ctx, args)
 }

@@ -1,29 +1,62 @@
-// Baseline MoeJS host function argument extraction for Wave 1 (#348).
-// TODO(#349): complete full JS->Go argument extraction, path redaction, and diagnostic bounding in #349.
 package moengine
 
 import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 
 	"github.com/MoeForge/moejs"
 	moejsengine "github.com/MoeForge/moejs/engine"
 )
 
+// --- JS -> Go argument extraction & validation ---
+
 const (
-	maxArgumentBytes = 512
-	maxHintBytes     = 192
+	maxArgumentBytes     = 512
+	maxArgumentHintBytes = 384
 )
 
+type jsExtractState struct {
+	realm       *moejs.Realm
+	objectProto *moejs.Object
+	limits      InputLimits
+	usedBytes   int
+	visiting    map[*moejs.Object]struct{}
+}
+
+func (s *jsExtractState) fail(cause error, path valuePath, msg string) error {
+	return &InputError{
+		Category: ErrInvalidArgument,
+		Cause:    cause,
+		Path:     string(path),
+		Message:  msg,
+	}
+}
+
+func (s *jsExtractState) getterFail(err error, path valuePath) error {
+	if ex, ok := err.(*moejs.Exception); ok && ex.Name() == "RangeError" &&
+		strings.Contains(ex.Message(), "call stack") {
+		return s.fail(ErrUnsupportedType, path, "stack overflow reading argument property; pass plain JSON data")
+	}
+	return s.fail(ErrUnsupportedType, path, "failed reading argument property; pass plain JSON data")
+}
+
+// Keep the full path on InputError for the host. Object keys in JS arguments
+// may themselves be private paths or credentials, so only show indices in JS.
 func argumentMessage(err error) string {
 	if err == nil {
 		return ""
 	}
+	// An outer error may already have redacted the message (for example,
+	// when forwarding another session's failure). Only shorten paths in
+	// its public text. Never rebuild the message from the private cause.
 	return hideArgumentPaths(err.Error(), err, make(map[string]int))
 }
 
+// errors.As stops at the first match, but joined errors may display several
+// private paths. Strip each one without formatting the underlying errors.
 func hideArgumentPaths(msg string, err error, covered map[string]int) string {
 	for err != nil {
 		switch e := err.(type) {
@@ -34,12 +67,16 @@ func hideArgumentPaths(msg string, err error, covered map[string]int) string {
 			indices, _, private := strings.Cut(e.Path, ".")
 			prefix := e.Path + ": "
 			if private {
+				// ReplaceAll handles repeated paths in one pass. Account
+				// for each match just once across the joined errors.
 				if covered[prefix] > 0 {
 					covered[prefix]--
 					return msg
 				}
 				n := strings.Count(msg, prefix)
 				if n == 0 {
+					// A redactor may have changed part of the path. Keys
+					// can contain ": " and newlines, so don't guess its end.
 					return "invalid argument (input path omitted)"
 				}
 				if n > 1 {
@@ -62,6 +99,7 @@ func hideArgumentPaths(msg string, err error, covered map[string]int) string {
 }
 
 // BoundArgumentDiagnostic applies the budget after whole-message redaction.
+// Never splice unredacted text back in, even when the hint itself expanded.
 func BoundArgumentDiagnostic(original, redacted string) string {
 	if !(strings.HasPrefix(original, "TypeError: host function ") || strings.HasPrefix(original, "GoError: host function ")) ||
 		!strings.Contains(original, " (hint: ") {
@@ -76,13 +114,14 @@ func BoundArgumentDiagnostic(original, redacted string) string {
 	if i := strings.LastIndex(redacted, label); i >= 0 {
 		body, hint = redacted[:i], redacted[i:]
 	}
-	if hint == "" || len(hint) > maxHintBytes {
+	if hint == "" || len(hint) > maxArgumentHintBytes {
+		// A replacement can consume the whole hint budget before the call.
 		hint = ""
 		if i := strings.LastIndex(redacted, " help("); i >= 0 {
 			call := redacted[i+1:]
 			if strings.HasPrefix(call, "help()") {
 				hint = " (help())"
-			} else if len(call) <= maxHintBytes {
+			} else if len(call) <= maxArgumentHintBytes {
 				hint = " (" + call
 			}
 		}
@@ -90,22 +129,84 @@ func BoundArgumentDiagnostic(original, redacted string) string {
 	return trimToUTF8Bytes(body, maxArgumentBytes-len(hint)-len("…")) + "…" + hint
 }
 
-type jsExtractState struct {
-	realm     *moejs.Realm
-	limits    InputLimits
-	usedBytes int
-	visiting  map[*moejs.Object]struct{}
+func (r *Runtime) hostArgumentHint(_ *HostFunc, _ string, obj *moejs.Object) string {
+	if doc, documented := r.lookupHostDoc(obj); documented && !doc.Native && (doc.Description != "" || doc.Detail != "") {
+		return " (hint: pass the called function to help() to inspect its arguments)"
+	}
+	return " (hint: use help() to inspect available operations)"
 }
 
-func extractHostArgs(r *moejs.Realm, args []moejs.Value, limits InputLimits) ([]any, error) {
-	st := &jsExtractState{
-		realm:    r,
-		limits:   limits.normalize(),
-		visiting: make(map[*moejs.Object]struct{}),
+// Reserve space for the longer error prefix and the complete help call.
+// Redact unquoted fields first so escaping or clipping cannot split a secret.
+func (r *Runtime) argumentDiagnostic(fn *HostFunc, name, action string, err error, obj *moejs.Object) string {
+	const budget = maxArgumentBytes - len("TypeError: ")
+	body := argumentMessage(err)
+	if r.redact != nil {
+		name = r.redact(name)
+		body = r.redact(body)
 	}
-	out := make([]any, len(args))
-	for i, arg := range args {
-		val, err := st.extract(arg, 0, rootValuePath(fmt.Sprintf("arg[%d]", i)))
+	hint := r.hostArgumentHint(fn, name, obj)
+	name, _ = truncateUTF8(strings.ToValidUTF8(name, "\uFFFD"), 96)
+	quoted := strconv.Quote(name)
+	// Escape sequences can expand even a short name beyond its share.
+	if len(quoted) > 128 {
+		quoted = strconv.Quote(trimToUTF8Bytes(name, 24) + "…")
+	}
+	prefix := "host function " + quoted + " " + action + ": "
+	body, _ = truncateUTF8(strings.ToValidUTF8(body, "\uFFFD"), budget-len(prefix)-len(hint))
+	return prefix + body + hint
+}
+
+func (s *jsExtractState) addBytes(n int, path valuePath) error {
+	if s.limits.MaxBytes < 0 {
+		return nil
+	}
+	if n < 0 || s.usedBytes > s.limits.MaxBytes-n {
+		return s.fail(
+			ErrInputSizeExceeded,
+			path,
+			fmt.Sprintf("arguments exceed maximum size of %d bytes", s.limits.MaxBytes),
+		)
+	}
+	s.usedBytes += n
+	return nil
+}
+
+func (s *jsExtractState) checkDepth(depth int, path valuePath) error {
+	if s.limits.MaxDepth < 0 {
+		return nil
+	}
+	if depth > s.limits.MaxDepth {
+		return s.fail(
+			ErrInputDepthExceeded,
+			path,
+			fmt.Sprintf("argument nesting depth %d exceeds maximum depth of %d", depth, s.limits.MaxDepth),
+		)
+	}
+	return nil
+}
+
+// extractJSArgs validates and converts JS call arguments into plain JSON-safe Go values.
+// A *moejs.InterruptedError raised inside a getter propagates unmodified so turn
+// interruption or exit() is never masked as an argument error.
+func extractJSArgs(vm *moejs.Runtime, objectProto *moejs.Object, rawArgs []moejs.Value, limits InputLimits) ([]any, error) {
+	if len(rawArgs) == 0 {
+		return []any{}, nil
+	}
+	realm := vm.Realm()
+	if objectProto == nil {
+		objectProto = realm.ObjectPrototype
+	}
+	st := &jsExtractState{
+		realm:       realm,
+		objectProto: objectProto,
+		limits:      limits.normalize(),
+		visiting:    make(map[*moejs.Object]struct{}),
+	}
+	root := rootValuePath("arg")
+	out := make([]any, len(rawArgs))
+	for i, arg := range rawArgs {
+		val, err := st.extract(arg, 0, root.index(i))
 		if err != nil {
 			return nil, err
 		}
@@ -114,118 +215,228 @@ func extractHostArgs(r *moejs.Realm, args []moejs.Value, limits InputLimits) ([]
 	return out, nil
 }
 
-func (s *jsExtractState) fail(cause error, path valuePath, msg string) error {
-	return &InputError{
-		Category: ErrInvalidArgument,
-		Cause:    cause,
-		Path:     string(path),
-		Message:  msg,
-	}
-}
-
-func (s *jsExtractState) addBytes(n int, path valuePath) error {
-	if s.limits.MaxBytes < 0 {
-		return nil
-	}
-	if n < 0 || s.usedBytes > s.limits.MaxBytes-n {
-		return s.fail(ErrInputSizeExceeded, path, fmt.Sprintf("argument exceeds maximum size of %d bytes", s.limits.MaxBytes))
-	}
-	s.usedBytes += n
-	return nil
-}
-
 func (s *jsExtractState) extract(v moejs.Value, depth int, path valuePath) (any, error) {
 	switch v.Type() {
-	case moejsengine.TypeUndefined, moejsengine.TypeNull, moejsengine.TypeHole:
+	case moejsengine.TypeUndefined, moejsengine.TypeHole:
+		return nil, s.fail(
+			ErrUnsupportedType,
+			path,
+			"undefined is not a valid JSON argument; pass null or omit optional fields",
+		)
+
+	case moejsengine.TypeNull:
 		if err := s.addBytes(4, path); err != nil {
 			return nil, err
 		}
 		return nil, nil
+
+	case moejsengine.TypeBigInt:
+		return nil, s.fail(
+			ErrUnsafeInteger,
+			path,
+			"BigInt arguments are not supported; pass large integers as strings",
+		)
+
+	case moejsengine.TypeSymbol:
+		return nil, s.fail(ErrUnsupportedType, path, "Symbol is not a valid JSON argument")
+
 	case moejsengine.TypeBoolean:
-		if err := s.addBytes(5, path); err != nil {
+		b := v.AsBool()
+		cost := 5
+		if b {
+			cost = 4
+		}
+		if err := s.addBytes(cost, path); err != nil {
 			return nil, err
 		}
-		return v.AsBool(), nil
-	case moejsengine.TypeNumber:
-		f := v.AsNumber()
-		if math.IsNaN(f) || math.IsInf(f, 0) {
-			return nil, s.fail(ErrUnsupportedType, path, "non-finite number is not supported")
-		}
-		if math.Trunc(f) == f && f >= float64(MinSafeInteger) && f <= float64(MaxSafeInteger) && !(f == 0 && math.Signbit(f)) {
-			i := int64(f)
-			if err := s.addBytes(integerBytes(i), path); err != nil {
-				return nil, err
-			}
-			return i, nil
-		}
-		if err := s.addBytes(floatBytes(f), path); err != nil {
-			return nil, err
-		}
-		return f, nil
+		return b, nil
+
 	case moejsengine.TypeString:
-		str := v.AsString().GoString()
+		jsStr := v.AsString()
+		// Every UTF-16 code unit encodes to at least 1 UTF-8 byte, so check the
+		// lower bound before materializing a huge JS string into Go memory.
+		if s.limits.MaxBytes >= 0 {
+			minBytes := jsStr.Len() + 2
+			if minBytes < 0 || s.usedBytes > s.limits.MaxBytes-minBytes {
+				return nil, s.fail(
+					ErrInputSizeExceeded,
+					path,
+					fmt.Sprintf("arguments exceed maximum size of %d bytes", s.limits.MaxBytes),
+				)
+			}
+		}
+		str := jsStr.GoString()
 		if err := s.addBytes(len(str)+2, path); err != nil {
 			return nil, err
 		}
 		return str, nil
-	case moejsengine.TypeObject:
-		obj := v.AsObject()
-		if s.limits.MaxDepth >= 0 && depth+1 > s.limits.MaxDepth {
-			return nil, s.fail(ErrInputDepthExceeded, path, fmt.Sprintf("nesting depth exceeds maximum %d", s.limits.MaxDepth))
-		}
-		if _, seen := s.visiting[obj]; seen {
-			return nil, s.fail(ErrUnsupportedType, path, "circular reference is not supported")
-		}
-		s.visiting[obj] = struct{}{}
-		defer delete(s.visiting, obj)
 
-		if obj.Class() == moejsengine.ClassArray {
-			n := int(obj.ArrayLength())
-			if err := s.addBytes(2, path); err != nil {
+	case moejsengine.TypeNumber:
+		num := v.AsNumber()
+		if math.IsNaN(num) || math.IsInf(num, 0) {
+			return nil, s.fail(
+				ErrUnsupportedType,
+				path,
+				fmt.Sprintf("non-finite number %s is not a valid JSON argument", safeValueString(v)),
+			)
+		}
+		if math.Trunc(num) == num {
+			if num > float64(MaxSafeInteger) || num < float64(MinSafeInteger) {
+				return nil, s.fail(
+					ErrUnsafeInteger,
+					path,
+					fmt.Sprintf("number %g exceeds JavaScript safe integer range [%d, %d]; pass large integers as strings", num, MinSafeInteger, MaxSafeInteger),
+				)
+			}
+			iv := int64(num)
+			if err := s.addBytes(integerBytes(iv), path); err != nil {
 				return nil, err
 			}
-			arr := make([]any, n)
-			for i := range n {
-				elem, err := obj.GetIndex(s.realm, uint32(i))
-				if err != nil {
-					return nil, err
-				}
-				val, err := s.extract(elem, depth+1, path.index(i))
-				if err != nil {
-					return nil, err
-				}
-				arr[i] = val
-			}
-			return arr, nil
+			return iv, nil
 		}
-		if !isPlainObject(s.realm, obj) {
-			return nil, s.fail(ErrUnsupportedType, path, fmt.Sprintf("unsupported JS object type %s", obj.ClassName()))
+		if err := s.addBytes(floatBytes(num), path); err != nil {
+			return nil, err
+		}
+		return num, nil
+
+	case moejsengine.TypeObject:
+		return s.extractObject(v.AsObject(), depth, path)
+
+	default:
+		return nil, s.fail(ErrUnsupportedType, path, fmt.Sprintf("unsupported JS argument value %q", safeValueString(v)))
+	}
+}
+
+func (s *jsExtractState) extractObject(obj *moejs.Object, depth int, path valuePath) (any, error) {
+	if obj.IsCallable() {
+		return nil, s.fail(ErrUnsupportedType, path, "functions cannot be passed as arguments to host functions")
+	}
+
+	// A real Promise cannot cross the JSON boundary. Avoid consulting user
+	// properties (including constructor and then) or guessing from its name.
+	if obj.Class() == moejsengine.ClassPromise {
+		return nil, s.fail(ErrUnsupportedType, path, "Promise is not a JSON argument. Use await on the existing Promise first, or await Promise.all(...) for a list")
+	}
+
+	switch obj.Class() {
+	case moejsengine.ClassArray:
+		if err := s.checkDepth(depth+1, path); err != nil {
+			return nil, err
 		}
 		if err := s.addBytes(2, path); err != nil {
 			return nil, err
 		}
+		if _, seen := s.visiting[obj]; seen {
+			return nil, s.fail(ErrUnsupportedType, path, "circular reference detected in array argument")
+		}
+		s.visiting[obj] = struct{}{}
+		defer delete(s.visiting, obj)
+
+		rawLen := int64(obj.ArrayLength())
+		if rawLen < 0 || (s.limits.MaxBytes > 0 && rawLen > int64(s.limits.MaxBytes)) {
+			return nil, s.fail(
+				ErrInputSizeExceeded,
+				path,
+				fmt.Sprintf("array length %d exceeds maximum size budget of %d bytes", rawLen, s.limits.MaxBytes),
+			)
+		}
+		n := int(rawLen)
+		arr := make([]any, 0, min(n, 256))
+		for i := range n {
+			childPath := path.index(i)
+			if i > 0 {
+				if err := s.addBytes(1, childPath); err != nil {
+					return nil, err
+				}
+			}
+			elemVal, err := obj.GetIndex(s.realm, uint32(i))
+			if err != nil {
+				if _, isInt := err.(*moejs.InterruptedError); isInt {
+					return nil, err
+				}
+				return nil, s.getterFail(err, childPath)
+			}
+			elem, err := s.extract(elemVal, depth+1, childPath)
+			if err != nil {
+				return nil, err
+			}
+			arr = append(arr, elem)
+		}
+		return arr, nil
+
+	case moejsengine.ClassObject:
+		if !isPlainResultObject(obj, s.objectProto) {
+			return nil, s.fail(
+				ErrUnsupportedType,
+				path,
+				"unsupported non-plain JS object; pass plain JSON objects, arrays, or primitives",
+			)
+		}
+		if err := s.checkDepth(depth+1, path); err != nil {
+			return nil, err
+		}
+		if err := s.addBytes(2, path); err != nil {
+			return nil, err
+		}
+		if _, seen := s.visiting[obj]; seen {
+			return nil, s.fail(ErrUnsupportedType, path, "circular reference detected in object argument")
+		}
+		s.visiting[obj] = struct{}{}
+		defer delete(s.visiting, obj)
+
 		keys := obj.OwnEnumerableStringKeys()
-		m := make(map[string]any, len(keys))
+		res := make(map[string]any, len(keys))
+		idx := 0
 		for _, k := range keys {
 			ks, ok := propKeyToString(k)
 			if !ok {
 				continue
 			}
-			if err := s.addBytes(len(ks)+4, path); err != nil {
+			sep := 1
+			if idx > 0 {
+				sep++
+			}
+			idx++
+			childPath := path.field(ks)
+			if err := s.addBytes(len(ks)+2+sep, childPath); err != nil {
 				return nil, err
 			}
 			propVal, err := obj.GetProp(s.realm, k)
 			if err != nil {
-				return nil, err
+				if _, isInt := err.(*moejs.InterruptedError); isInt {
+					return nil, err
+				}
+				return nil, s.getterFail(err, childPath)
 			}
-			val, err := s.extract(propVal, depth+1, path.field(ks))
+			extracted, err := s.extract(propVal, depth+1, childPath)
 			if err != nil {
 				return nil, err
 			}
-			m[ks] = val
+			res[ks] = extracted
 		}
-		return m, nil
+		return res, nil
+
 	default:
-		return nil, s.fail(ErrUnsupportedType, path, "unsupported JS argument type")
+		cls := obj.ClassName()
+		if obj.Class() == moejsengine.ClassProxy {
+			cls = "Proxy"
+		}
+		return nil, s.fail(
+			ErrUnsupportedType,
+			path,
+			fmt.Sprintf("unsupported JS object type %q; pass plain JSON objects, arrays, or primitives", cls),
+		)
 	}
+}
+
+func isPlainResultObject(obj, objectProto *moejs.Object) bool {
+	if obj == nil || obj.Class() != moejsengine.ClassObject {
+		return false
+	}
+	proto := obj.Proto()
+	if proto == nil {
+		// Object.create(null) is a plain null-prototype dictionary.
+		return true
+	}
+	return objectProto != nil && proto == objectProto
 }

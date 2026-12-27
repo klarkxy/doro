@@ -1,18 +1,17 @@
-// Baseline MoeJS input validation & materialization for Wave 1 (#348).
-// TODO(#349): complete full input validation, reflection paths, cycle/limit checks, and benchmarks in #349.
 package moengine
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
-
-	"github.com/MoeForge/moejs"
+	"time"
 )
 
 const (
@@ -59,7 +58,10 @@ var (
 )
 
 // InputLimits bounds the nesting depth and estimated encoded byte size of structured
-// values crossing the Go <-> JS boundary.
+// values crossing the Go <-> JS boundary (turn inputs, native module exports,
+// host function arguments, and host function return values).
+// Zero values select package defaults (DefaultMaxInputDepth / DefaultMaxInputBytes);
+// negative values (such as UnlimitedInputLimit) disable the corresponding cap.
 type InputLimits struct {
 	MaxDepth int
 	MaxBytes int
@@ -76,6 +78,8 @@ func (l InputLimits) normalize() InputLimits {
 }
 
 // InputError describes a deterministic validation failure at the Go <-> JS boundary.
+// Its Unwrap method exposes both the high-level category (ErrInvalidInput or ErrInvalidArgument)
+// and the specific cause sentinel (e.g. ErrUnsafeInteger, ErrInputDepthExceeded).
 type InputError struct {
 	Category error
 	Cause    error
@@ -101,6 +105,10 @@ func (e *InputError) Unwrap() []error {
 	return out
 }
 
+// A valuePath is scratch space for one depth-first traversal. Child paths
+// borrow the unused capacity of their parent until the next sibling. Only
+// errors and anonymous host functions need an owned string. A nil path skips
+// naming during materialization of validated data-only host results.
 type valuePath []byte
 
 func rootValuePath(name string) valuePath {
@@ -167,7 +175,7 @@ type preparedObject struct {
 type visitKey struct {
 	typ    reflect.Type
 	ptr    uintptr
-	length int
+	length int // distinct prefixes of one backing array are not cycles
 }
 
 type goPrepState struct {
@@ -201,7 +209,11 @@ func (s *goPrepState) addBytes(n int, path valuePath) error {
 		return nil
 	}
 	if n < 0 || s.usedBytes > s.limits.MaxBytes-n {
-		return s.fail(ErrInputSizeExceeded, path, fmt.Sprintf("payload exceeds maximum size of %d bytes", s.limits.MaxBytes))
+		return s.fail(
+			ErrInputSizeExceeded,
+			path,
+			fmt.Sprintf("payload exceeds maximum size of %d bytes", s.limits.MaxBytes),
+		)
 	}
 	s.usedBytes += n
 	return nil
@@ -212,7 +224,11 @@ func (s *goPrepState) checkDepth(depth int, path valuePath) error {
 		return nil
 	}
 	if depth > s.limits.MaxDepth {
-		return s.fail(ErrInputDepthExceeded, path, fmt.Sprintf("nesting depth %d exceeds maximum depth of %d", depth, s.limits.MaxDepth))
+		return s.fail(
+			ErrInputDepthExceeded,
+			path,
+			fmt.Sprintf("nesting depth %d exceeds maximum depth of %d", depth, s.limits.MaxDepth),
+		)
 	}
 	return nil
 }
@@ -244,8 +260,7 @@ func prepareGoValue(val any, limits InputLimits, allowFuncs bool, rootPath strin
 }
 
 func prepareGoValueWithCategory(val any, limits InputLimits, category error, allowFuncs bool, rootPath string) (preparedValue, error) {
-	st := newGoPrepState(limits, category, allowFuncs)
-	return st.prepare(val, 0, rootValuePath(rootPath))
+	return newGoPrepState(limits, category, allowFuncs).prepare(val, 0, rootValuePath(rootPath))
 }
 
 func (s *goPrepState) prepare(val any, depth int, path valuePath) (preparedValue, error) {
@@ -255,6 +270,7 @@ func (s *goPrepState) prepare(val any, depth int, path valuePath) (preparedValue
 		}
 		return preparedValue{kind: kindNull}, nil
 	}
+
 	switch v := val.(type) {
 	case *HostFunc:
 		if v == nil {
@@ -263,143 +279,124 @@ func (s *goPrepState) prepare(val any, depth int, path valuePath) (preparedValue
 			}
 			return preparedValue{kind: kindNull}, nil
 		}
-		if !s.allowFuncs {
-			return preparedValue{}, s.fail(ErrUnsupportedType, path, "HostFunc is not allowed here")
-		}
-		return preparedValue{kind: kindHostFunc, fnVal: v}, nil
+		return s.prepareHostFunc(*v, path)
+
+	case HostFunc:
+		return s.prepareHostFunc(v, path)
+
 	case bool:
-		n := 5
+		cost := 5
 		if v {
-			n = 4
+			cost = 4
 		}
-		if err := s.addBytes(n, path); err != nil {
+		if err := s.addBytes(cost, path); err != nil {
 			return preparedValue{}, err
 		}
 		return preparedValue{kind: kindBool, bVal: v}, nil
+
 	case string:
 		if err := s.addBytes(len(v)+2, path); err != nil {
 			return preparedValue{}, err
 		}
 		return preparedValue{kind: kindString, sVal: v}, nil
+
 	case int:
-		return s.prepareInt(int64(v), path)
+		return s.prepareInt64(int64(v), path)
 	case int8:
-		return s.prepareInt(int64(v), path)
+		return s.prepareInt64(int64(v), path)
 	case int16:
-		return s.prepareInt(int64(v), path)
+		return s.prepareInt64(int64(v), path)
 	case int32:
-		return s.prepareInt(int64(v), path)
+		return s.prepareInt64(int64(v), path)
 	case int64:
-		return s.prepareInt(v, path)
+		return s.prepareInt64(v, path)
+
 	case uint:
-		if uint64(v) > uint64(MaxSafeInteger) {
-			return preparedValue{}, s.fail(ErrUnsafeInteger, path, "integer exceeds JS safe integer range")
-		}
-		return s.prepareInt(int64(v), path)
+		return s.prepareUint64(uint64(v), path)
 	case uint8:
-		return s.prepareInt(int64(v), path)
+		return s.prepareUint64(uint64(v), path)
 	case uint16:
-		return s.prepareInt(int64(v), path)
+		return s.prepareUint64(uint64(v), path)
 	case uint32:
-		return s.prepareInt(int64(v), path)
+		return s.prepareUint64(uint64(v), path)
 	case uint64:
-		if v > uint64(MaxSafeInteger) {
-			return preparedValue{}, s.fail(ErrUnsafeInteger, path, "integer exceeds JS safe integer range")
-		}
-		return s.prepareInt(int64(v), path)
+		return s.prepareUint64(v, path)
+	case uintptr:
+		return s.prepareUint64(uint64(v), path)
+
 	case float32:
-		return s.prepareFloat(float64(v), path)
+		return s.prepareFloat64(float64(v), path)
 	case float64:
-		return s.prepareFloat(v, path)
+		return s.prepareFloat64(v, path)
+
 	case json.Number:
-		if i, err := v.Int64(); err == nil {
-			return s.prepareInt(i, path)
-		}
-		f, err := v.Float64()
-		if err != nil {
-			return preparedValue{}, s.fail(ErrUnsupportedType, path, "invalid json.Number")
-		}
-		return s.prepareFloat(f, path)
-	case map[string]any:
+		return s.prepareJSONNumber(v, path)
+
+	case json.RawMessage:
+		return s.prepareRawJSON(v, depth, path)
+
+	case *big.Int:
 		if v == nil {
 			if err := s.addBytes(4, path); err != nil {
 				return preparedValue{}, err
 			}
 			return preparedValue{kind: kindNull}, nil
 		}
-		if err := s.checkDepth(depth+1, path); err != nil {
+		return preparedValue{}, s.fail(
+			ErrUnsafeInteger,
+			path,
+			fmt.Sprintf("big.Int %s is not supported as a JS number; pass large integers as strings", v.String()),
+		)
+
+	case big.Int:
+		return preparedValue{}, s.fail(
+			ErrUnsafeInteger,
+			path,
+			fmt.Sprintf("big.Int %s is not supported as a JS number; pass large integers as strings", v.String()),
+		)
+
+	case time.Time:
+		ts := v.Format(time.RFC3339Nano)
+		if err := s.addBytes(len(ts)+2, path); err != nil {
 			return preparedValue{}, err
 		}
-		if err := s.addBytes(2, path); err != nil {
-			return preparedValue{}, err
-		}
-		keys := make([]string, 0, len(v))
-		for k := range v {
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
-		entries := make([]preparedEntry, 0, len(keys))
-		for _, k := range keys {
-			if err := s.addBytes(len(k)+4, path); err != nil {
-				return preparedValue{}, err
-			}
-			pv, err := s.prepare(v[k], depth+1, path.field(k))
-			if err != nil {
-				return preparedValue{}, err
-			}
-			entries = append(entries, preparedEntry{key: k, val: pv})
-		}
-		return preparedValue{kind: kindObject, objVal: entries}, nil
-	case []any:
-		if v == nil {
-			if err := s.addBytes(4, path); err != nil {
-				return preparedValue{}, err
-			}
-			return preparedValue{kind: kindNull}, nil
-		}
-		if err := s.checkDepth(depth+1, path); err != nil {
-			return preparedValue{}, err
-		}
-		if err := s.addBytes(2, path); err != nil {
-			return preparedValue{}, err
-		}
-		arr := make([]preparedValue, len(v))
-		for i, elem := range v {
-			pv, err := s.prepare(elem, depth+1, path.index(i))
-			if err != nil {
-				return preparedValue{}, err
-			}
-			arr[i] = pv
-		}
-		return preparedValue{kind: kindArray, arrVal: arr}, nil
-	case []string:
-		if v == nil {
-			if err := s.addBytes(4, path); err != nil {
-				return preparedValue{}, err
-			}
-			return preparedValue{kind: kindNull}, nil
-		}
-		if err := s.checkDepth(depth+1, path); err != nil {
-			return preparedValue{}, err
-		}
-		if err := s.addBytes(2, path); err != nil {
-			return preparedValue{}, err
-		}
-		arr := make([]preparedValue, len(v))
-		for i, sElem := range v {
-			if err := s.addBytes(len(sElem)+3, path.index(i)); err != nil {
-				return preparedValue{}, err
-			}
-			arr[i] = preparedValue{kind: kindString, sVal: sElem}
-		}
-		return preparedValue{kind: kindArray, arrVal: arr}, nil
+		return preparedValue{kind: kindString, sVal: ts}, nil
 	}
-	return preparedValue{}, s.fail(ErrUnsupportedType, path, fmt.Sprintf("unsupported Go type %T", val))
+
+	rv := reflect.ValueOf(val)
+	return s.prepareReflect(rv, depth, path)
 }
 
-func (s *goPrepState) prepareInt(v int64, path valuePath) (preparedValue, error) {
+// Snapshot the function by value, including functions nested in arrays or
+// objects. A registry may reuse the original pointer on its next lookup.
+func (s *goPrepState) prepareHostFunc(hf HostFunc, path valuePath) (preparedValue, error) {
+	if !s.allowFuncs {
+		return preparedValue{}, s.fail(
+			ErrUnsupportedType,
+			path,
+			"host functions are only permitted in turn inputs or registered native module exports",
+		)
+	}
+	if hf.handler == nil {
+		return preparedValue{}, s.fail(
+			ErrUnsupportedType,
+			path,
+			fmt.Sprintf("host function %q has nil handler", hf.name),
+		)
+	}
+	if err := s.addBytes(16+len(hf.name), path); err != nil {
+		return preparedValue{}, err
+	}
+	return preparedValue{kind: kindHostFunc, fnVal: &hf}, nil
+}
+
+func (s *goPrepState) prepareInt64(v int64, path valuePath) (preparedValue, error) {
 	if v < MinSafeInteger || v > MaxSafeInteger {
-		return preparedValue{}, s.fail(ErrUnsafeInteger, path, "integer exceeds JS safe integer range")
+		return preparedValue{}, s.fail(
+			ErrUnsafeInteger,
+			path,
+			fmt.Sprintf("integer %d exceeds JavaScript safe integer range [%d, %d]; pass large integers as strings", v, MinSafeInteger, MaxSafeInteger),
+		)
 	}
 	if err := s.addBytes(integerBytes(v), path); err != nil {
 		return preparedValue{}, err
@@ -407,9 +404,41 @@ func (s *goPrepState) prepareInt(v int64, path valuePath) (preparedValue, error)
 	return preparedValue{kind: kindInt, iVal: v}, nil
 }
 
-func (s *goPrepState) prepareFloat(v float64, path valuePath) (preparedValue, error) {
+func (s *goPrepState) prepareUint64(v uint64, path valuePath) (preparedValue, error) {
+	if v > uint64(MaxSafeInteger) {
+		return preparedValue{}, s.fail(
+			ErrUnsafeInteger,
+			path,
+			fmt.Sprintf("integer %d exceeds JavaScript safe integer range [%d, %d]; pass large integers as strings", v, MinSafeInteger, MaxSafeInteger),
+		)
+	}
+	if err := s.addBytes(integerBytes(int64(v)), path); err != nil {
+		return preparedValue{}, err
+	}
+	return preparedValue{kind: kindInt, iVal: int64(v)}, nil
+}
+
+func (s *goPrepState) prepareFloat64(v float64, path valuePath) (preparedValue, error) {
 	if math.IsNaN(v) || math.IsInf(v, 0) {
-		return preparedValue{}, s.fail(ErrUnsupportedType, path, "non-finite float is not supported")
+		return preparedValue{}, s.fail(
+			ErrUnsupportedType,
+			path,
+			fmt.Sprintf("non-finite floating-point value %v is not valid JSON", v),
+		)
+	}
+	if math.Trunc(v) == v {
+		if v > float64(MaxSafeInteger) || v < float64(MinSafeInteger) {
+			return preparedValue{}, s.fail(
+				ErrUnsafeInteger,
+				path,
+				fmt.Sprintf("number %g exceeds JavaScript safe integer range [%d, %d]; pass large integers as strings", v, MinSafeInteger, MaxSafeInteger),
+			)
+		}
+		iv := int64(v)
+		if err := s.addBytes(integerBytes(iv), path); err != nil {
+			return preparedValue{}, err
+		}
+		return preparedValue{kind: kindInt, iVal: iv}, nil
 	}
 	if err := s.addBytes(floatBytes(v), path); err != nil {
 		return preparedValue{}, err
@@ -417,70 +446,332 @@ func (s *goPrepState) prepareFloat(v float64, path valuePath) (preparedValue, er
 	return preparedValue{kind: kindFloat, fVal: v}, nil
 }
 
-func (r *Runtime) materializeInputs(vm *moejs.Runtime, prepared *preparedObject, scope *evalScope) *moejs.Object {
-	realm := vm.Realm()
-	obj := realm.NewObject()
-	if prepared == nil {
-		return obj
+func (s *goPrepState) prepareJSONNumber(n json.Number, path valuePath) (preparedValue, error) {
+	raw := string(n)
+	if raw == "" {
+		return preparedValue{}, s.fail(ErrUnsupportedType, path, "empty json.Number")
 	}
-	path := rootValuePath("inputs")
-	for _, entry := range prepared.entries {
-		v := r.materializeValue(vm, entry.val, path.field(entry.key), false, scope)
-		_ = defineDataProp(realm, obj, entry.key, v, true, true, true)
+	if !strings.ContainsAny(raw, ".eE") {
+		iv, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			if errors.Is(err, strconv.ErrRange) {
+				if _, ok := new(big.Int).SetString(raw, 10); ok {
+					return preparedValue{}, s.fail(
+						ErrUnsafeInteger,
+						path,
+						fmt.Sprintf("integer %s exceeds JavaScript safe integer range [%d, %d]; pass large integers as strings", raw, MinSafeInteger, MaxSafeInteger),
+					)
+				}
+			}
+			return preparedValue{}, s.fail(ErrUnsupportedType, path, fmt.Sprintf("invalid json.Number %q", raw))
+		}
+		return s.prepareInt64(iv, path)
 	}
-	return obj
-}
-
-func (r *Runtime) materializeValue(vm *moejs.Runtime, pv preparedValue, path valuePath, native bool, scope *evalScope) moejs.Value {
-	realm := vm.Realm()
-	switch pv.kind {
-	case kindNull:
-		return moejs.Null()
-	case kindBool:
-		return moejs.Bool(pv.bVal)
-	case kindInt:
-		return moejs.Int(pv.iVal)
-	case kindFloat:
-		return moejs.Number(pv.fVal)
-	case kindString:
-		return strVal(pv.sVal)
-	case kindArray:
-		elems := make([]moejs.Value, len(pv.arrVal))
-		for i, elem := range pv.arrVal {
-			elems[i] = r.materializeValue(vm, elem, path.index(i), native, scope)
-		}
-		return objVal(realm.NewArrayFromSlice(elems))
-	case kindObject:
-		obj := realm.NewObject()
-		for _, entry := range pv.objVal {
-			v := r.materializeValue(vm, entry.val, path.field(entry.key), native, scope)
-			_ = defineDataProp(realm, obj, entry.key, v, true, true, true)
-		}
-		return objVal(obj)
-	case kindHostFunc:
-		fallback := ""
-		if len(path) > 0 {
-			fallback = strings.TrimPrefix(string(path), "inputs.")
-		}
-		return r.materializeHostFunc(vm, pv.fnVal, fallback, native, scope)
-	default:
-		return moejs.Null()
-	}
-}
-
-// BindNativeExports validates and materializes a host-registered native module's
-// exports onto vm using the exact same validation and HostFunc binding pipeline.
-func (r *Runtime) BindNativeExports(vm *moejs.Runtime, moduleName string, exports map[string]any) (*moejs.Object, error) {
-	prepared, err := prepareNativeExports(moduleName, exports, r.inputLimits)
+	fv, err := strconv.ParseFloat(raw, 64)
 	if err != nil {
-		return nil, err
+		if errors.Is(err, strconv.ErrRange) {
+			return preparedValue{}, s.fail(
+				ErrUnsafeInteger,
+				path,
+				fmt.Sprintf("number %s exceeds JavaScript safe range; pass large numbers as strings", raw),
+			)
+		}
+		return preparedValue{}, s.fail(ErrUnsupportedType, path, fmt.Sprintf("invalid json.Number %q", raw))
 	}
-	realm := vm.Realm()
-	obj := realm.NewObject()
-	path := rootValuePath(moduleName)
-	for _, entry := range prepared.entries {
-		v := r.materializeValue(vm, entry.val, path.field(entry.key), true, nil)
-		_ = defineDataProp(realm, obj, entry.key, v, true, true, true)
+	return s.prepareFloat64(fv, path)
+}
+
+func (s *goPrepState) prepareRawJSON(raw json.RawMessage, depth int, path valuePath) (preparedValue, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return preparedValue{}, s.fail(ErrUnsupportedType, path, "empty json.RawMessage")
 	}
-	return obj, nil
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var decoded any
+	if err := dec.Decode(&decoded); err != nil {
+		return preparedValue{}, s.fail(ErrUnsupportedType, path, fmt.Sprintf("invalid JSON payload: %v", err))
+	}
+	// The first Decode may succeed even if malformed data follows.
+	if len(bytes.Trim(raw[dec.InputOffset():], " \t\r\n")) != 0 {
+		return preparedValue{}, s.fail(ErrUnsupportedType, path, "unexpected trailing data in json.RawMessage")
+	}
+	prevAllow := s.allowFuncs
+	s.allowFuncs = false
+	defer func() { s.allowFuncs = prevAllow }()
+	return s.prepare(decoded, depth, path)
+}
+
+func (s *goPrepState) prepareReflect(rv reflect.Value, depth int, path valuePath) (preparedValue, error) {
+	if !rv.IsValid() {
+		if err := s.addBytes(4, path); err != nil {
+			return preparedValue{}, err
+		}
+		return preparedValue{kind: kindNull}, nil
+	}
+
+	switch rv.Kind() {
+	case reflect.Interface:
+		if rv.IsNil() {
+			if err := s.addBytes(4, path); err != nil {
+				return preparedValue{}, err
+			}
+			return preparedValue{kind: kindNull}, nil
+		}
+		return s.prepare(rv.Elem().Interface(), depth, path)
+
+	case reflect.Pointer:
+		if rv.IsNil() {
+			if err := s.addBytes(4, path); err != nil {
+				return preparedValue{}, err
+			}
+			return preparedValue{kind: kindNull}, nil
+		}
+		key := visitKey{typ: rv.Type(), ptr: rv.Pointer()}
+		if _, seen := s.visiting[key]; seen {
+			return preparedValue{}, s.fail(ErrUnsupportedType, path, "circular reference detected")
+		}
+		s.visiting[key] = struct{}{}
+		defer delete(s.visiting, key)
+		return s.prepare(rv.Elem().Interface(), depth, path)
+
+	case reflect.Bool:
+		return s.prepare(rv.Bool(), depth, path)
+	case reflect.String:
+		return s.prepare(rv.String(), depth, path)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return s.prepareInt64(rv.Int(), path)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return s.prepareUint64(rv.Uint(), path)
+	case reflect.Float32, reflect.Float64:
+		return s.prepareFloat64(rv.Float(), path)
+
+	case reflect.Map:
+		return s.prepareMap(rv, depth, path)
+
+	case reflect.Slice:
+		return s.prepareSlice(rv, depth, path)
+
+	case reflect.Array:
+		return s.prepareArray(rv, depth, path)
+
+	case reflect.Struct:
+		return s.prepareStruct(rv, depth, path)
+
+	case reflect.Func:
+		return preparedValue{}, s.fail(
+			ErrUnsupportedType,
+			path,
+			"raw Go functions are not permitted; wrap host functions with NewFunc (async) or NewSyncFunc (explicit sync)",
+		)
+
+	default:
+		return preparedValue{}, s.fail(
+			ErrUnsupportedType,
+			path,
+			fmt.Sprintf("unsupported Go type %s", rv.Type()),
+		)
+	}
+}
+
+func (s *goPrepState) prepareMap(rv reflect.Value, depth int, path valuePath) (preparedValue, error) {
+	if rv.IsNil() {
+		if err := s.addBytes(4, path); err != nil {
+			return preparedValue{}, err
+		}
+		return preparedValue{kind: kindNull}, nil
+	}
+	if rv.Type().Key().Kind() != reflect.String {
+		return preparedValue{}, s.fail(
+			ErrUnsupportedType,
+			path,
+			fmt.Sprintf("map key type %s is not supported; only string-keyed maps are allowed", rv.Type().Key()),
+		)
+	}
+	if err := s.checkDepth(depth+1, path); err != nil {
+		return preparedValue{}, err
+	}
+	if err := s.addBytes(2, path); err != nil {
+		return preparedValue{}, err
+	}
+
+	ptr := rv.Pointer()
+	if ptr != 0 {
+		key := visitKey{typ: rv.Type(), ptr: ptr}
+		if _, seen := s.visiting[key]; seen {
+			return preparedValue{}, s.fail(ErrUnsupportedType, path, "circular reference detected")
+		}
+		s.visiting[key] = struct{}{}
+		defer delete(s.visiting, key)
+	}
+
+	// Native modules commonly return map[string]any. Avoid boxing every
+	// key/value in reflect.Value while preserving deterministic key order.
+	plain, direct := rv.Interface().(map[string]any)
+	keys := make([]string, 0, rv.Len())
+	if direct {
+		for k := range plain {
+			keys = append(keys, k)
+		}
+	} else {
+		iter := rv.MapRange()
+		for iter.Next() {
+			keys = append(keys, iter.Key().String())
+		}
+	}
+	slices.Sort(keys)
+
+	entries := make([]preparedEntry, 0, len(keys))
+	keyType := rv.Type().Key()
+	for i, k := range keys {
+		sep := 1 // ':'
+		if i > 0 {
+			sep++ // ','
+		}
+		childPath := path.field(k)
+		if err := s.addBytes(len(k)+2+sep, childPath); err != nil {
+			return preparedValue{}, err
+		}
+		var value any
+		if direct {
+			value = plain[k]
+		} else {
+			kv := reflect.ValueOf(k)
+			if kv.Type() != keyType {
+				kv = kv.Convert(keyType)
+			}
+			value = rv.MapIndex(kv).Interface()
+		}
+		elem, err := s.prepare(value, depth+1, childPath)
+		if err != nil {
+			return preparedValue{}, err
+		}
+		entries = append(entries, preparedEntry{key: k, val: elem})
+	}
+	return preparedValue{kind: kindObject, objVal: entries}, nil
+}
+
+func (s *goPrepState) prepareSlice(rv reflect.Value, depth int, path valuePath) (preparedValue, error) {
+	if rv.IsNil() {
+		if err := s.addBytes(4, path); err != nil {
+			return preparedValue{}, err
+		}
+		return preparedValue{kind: kindNull}, nil
+	}
+	if err := s.checkDepth(depth+1, path); err != nil {
+		return preparedValue{}, err
+	}
+	if err := s.addBytes(2, path); err != nil {
+		return preparedValue{}, err
+	}
+
+	n := rv.Len()
+	if n > 0 {
+		ptr := rv.Pointer()
+		if ptr != 0 {
+			key := visitKey{typ: rv.Type(), ptr: ptr, length: n}
+			if _, seen := s.visiting[key]; seen {
+				return preparedValue{}, s.fail(ErrUnsupportedType, path, "circular reference detected")
+			}
+			s.visiting[key] = struct{}{}
+			defer delete(s.visiting, key)
+		}
+	}
+
+	return s.prepareElements(rv, depth, path)
+}
+
+func (s *goPrepState) prepareArray(rv reflect.Value, depth int, path valuePath) (preparedValue, error) {
+	if err := s.checkDepth(depth+1, path); err != nil {
+		return preparedValue{}, err
+	}
+	if err := s.addBytes(2, path); err != nil {
+		return preparedValue{}, err
+	}
+	return s.prepareElements(rv, depth, path)
+}
+
+func (s *goPrepState) prepareElements(rv reflect.Value, depth int, path valuePath) (preparedValue, error) {
+	plain, direct := rv.Interface().([]any)
+	n := rv.Len()
+	items := make([]preparedValue, 0, n)
+	for i := range n {
+		childPath := path.index(i)
+		if i > 0 {
+			if err := s.addBytes(1, childPath); err != nil {
+				return preparedValue{}, err
+			}
+		}
+		var value any
+		if direct {
+			value = plain[i]
+		} else {
+			value = rv.Index(i).Interface()
+		}
+		elem, err := s.prepare(value, depth+1, childPath)
+		if err != nil {
+			return preparedValue{}, err
+		}
+		items = append(items, elem)
+	}
+	return preparedValue{kind: kindArray, arrVal: items}, nil
+}
+
+func (s *goPrepState) prepareStruct(rv reflect.Value, depth int, path valuePath) (preparedValue, error) {
+	if err := s.checkDepth(depth+1, path); err != nil {
+		return preparedValue{}, err
+	}
+	if err := s.addBytes(2, path); err != nil {
+		return preparedValue{}, err
+	}
+	rt := rv.Type()
+	entries := make([]preparedEntry, 0, rt.NumField())
+	for i := range rt.NumField() {
+		sf := rt.Field(i)
+		if !sf.IsExported() {
+			continue
+		}
+		name, omitEmpty, skip := parseJSONTag(sf)
+		if skip {
+			continue
+		}
+		fv := rv.Field(i)
+		if omitEmpty && fv.IsZero() {
+			continue
+		}
+		sep := 1
+		if len(entries) > 0 {
+			sep++
+		}
+		childPath := path.field(name)
+		if err := s.addBytes(len(name)+2+sep, childPath); err != nil {
+			return preparedValue{}, err
+		}
+		elem, err := s.prepare(fv.Interface(), depth+1, childPath)
+		if err != nil {
+			return preparedValue{}, err
+		}
+		entries = append(entries, preparedEntry{key: name, val: elem})
+	}
+	return preparedValue{kind: kindObject, objVal: entries}, nil
+}
+
+func parseJSONTag(sf reflect.StructField) (name string, omitEmpty bool, skip bool) {
+	tag := sf.Tag.Get("json")
+	if tag == "-" {
+		return "", false, true
+	}
+	if tag == "" {
+		return sf.Name, false, false
+	}
+	parts := strings.Split(tag, ",")
+	name = parts[0]
+	if name == "" {
+		name = sf.Name
+	}
+	for _, opt := range parts[1:] {
+		if opt == "omitempty" {
+			omitEmpty = true
+		}
+	}
+	return name, omitEmpty, false
 }

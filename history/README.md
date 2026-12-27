@@ -104,3 +104,19 @@
 **限制重划与敏感目标护栏。** 机制层只保留防宿主崩溃（OOM / 栈溢出 / 挂死）的安全阀：跨边界 `InputLimits` 放宽至 32 MiB / 深度 128、调用栈 1024、取消 `exec` 5 分钟硬顶、大幅放宽 `fs.*` / `exec` / 下游 MCP 进窗数据上限，与客户端出口展示预算（如 MCP 结果 64 KiB / 日志 32 KiB、默认超时 120s 且支持单次 `timeout_ms` 覆盖与 `--timeout 0`）彻底解耦。支持一次性配置多个工作区，`fs.*` 默认随每窗口 `cwd` 自由移动，原目录锁死改为可选 `--confine-workdir`；同时保留 `.git/` 禁写并默认扩展保护 `.env` / `.env.*`（模板除外）及凭据密钥路径。
 
 **Subagent 客户端边界。** `DORO_NESTED` 维持默认深度 1 拒绝嵌套启动子 `doro` Agent；多 Agent / subagent（`doro.new` / `doro.fork` / `@`，[#83](https://github.com/klarkxy/doro/issues/83)）明确限定为 TUI / GUI 专属特化能力，MCP 与 ACP 不开放 subagent 能力。
+
+## 后续讨论原文 · 2026-12-27（移除 preset，统一为宿主能力模型）
+
+- [2026-12-27　移除 preset，统一为宿主能力模型](2026-12-27-remove-preset-host-caps.md)　艾薇娜 × Gemini 4 Neon × GPT-6.3 Astra。重新审视 `preset` 的历史由来与现状耦合，与 Codex（GPT-6.3 Astra）进行两轮只读架构对抗与收敛，决定在 v0.1.0 发布前彻底移除 `preset` 概念与 `coding`/`readonly` 聚合模块（讨论中提及的临时整理文档 `doro_remove_preset_design.md` 未入库，核心结论见下文补录与 [#321](https://github.com/klarkxy/doro/issues/321)）。
+
+## 会后补录 · 2026-12-27（移除 preset，统一为宿主能力模型）
+
+以下决定来自上面这场讨论，任务拆解见 [#321](https://github.com/klarkxy/doro/issues/321)（子单 [#322](https://github.com/klarkxy/doro/issues/322)–[#327](https://github.com/klarkxy/doro/issues/327)，归入 `doro v0.1.0` 里程碑并同步标注 [#72](https://github.com/klarkxy/doro/issues/72)、[#57](https://github.com/klarkxy/doro/issues/57)）。
+
+**彻底移除 `preset`，回归三层模型。** v0.1.0 发布前删除 `Preset` / `Registry` / `ConflictProvider` / `GlobalsProvider` / `PromptProvider`、`--preset` / `"presets"` 及 `require("coding")` / `require("readonly")`。空 JS 窗口只保留三个概念：窗口自身机制（`Builtins`）、宿主挂载模块（内置宿主能力 `host_caps` 与外部挂载）和宿主执行策略（`TrustMode`、`PathGuard`、`secrets` 及后续 `#8`/`#17`/`#5`/`#7`）。旧 `--preset` 与 `"presets"` 给出明确迁移报错，严禁静默忽略。
+
+**命名与宿主能力契约（`--cap` / `host_caps`）。** CLI 使用 `--cap`，JSON 配置、`--show-config` 与 `session.status()` 统一使用 `host_caps`（保留 `Builtins` 指代窗口原语、`capabilities` 指代模型能力）。v0.1 提供 `fs:read`、`fs`、`exec`、`env` 四项可选声明及 `none` 清空语义：`fs` 包含读写删，`exec` 单向包含窗口 `env`，暂不引入 `all`，共 9 种规范化有效组合。本机 `doro` / `repl` / `run` 默认 `fs,exec,env`；`doro -p`、`doro mcp`、`doro acp` 默认 `[]`；用户级 `config.json` 支持按入口配置 `host_caps`（不扩散到 `mcp`），工作区 `.doro.json` 禁止声明 `host_caps`。
+
+**中性 JS 模块与运行时解耦。** 模块固定为 `fs`（含 `fs.glob`）、`workspace`（仅 `{ cd, pwd }`，移除 `workdir`）、`exec`、`$` 与 `process`（仅在 `run` 或启用 `env`/`exec` 时挂载，未启用成员遵循标准 `undefined` 语义并由 `help()` 说明启用方式），全局快捷方式从实际导出直接生成。流式 `console` 下沉至 `mode.Options` 使 `doro run --cap none` 同样具备实时输出；`exec.run` 与 `$` 新增单次命令临时环境覆盖（`{ env }` / `.env(...)`）；`session.save()` 改按 `FSReadWrite` 判定，原 `internal/preset/` 按职责拆分为 `hostcap`、`pathguard`、`secrets`、`mcpbridge`、`catalog`。
+
+**归档作用域绑定能力与资源边界。** 无论默认工作区 namespace 还是显式 `--namespace`，物理归档作用域一律由逻辑 namespace 与 `ArchiveBoundary`（工作区集合、`PrimaryWorkDir`、规范化 `host_caps`、`confine_workdir`、`guardrails`、`modules_dir`、下游 MCP 完整目标不透明摘要、作用域版本）共同派生，并由 `mcpserver`、`doctor`、`--show-config` 与 `session_id` 查找路径共用同一函数；恢复时按当前宿主配置重建能力并重新校验 `CWD` 与环境。

@@ -61,7 +61,10 @@ func (m fittedTab) PrintTo(w io.Writer) {
 type stagedPaint struct{ tty *promptTTY }
 
 func (p stagedPaint) Init() readline.ColorSequence {
-	p.tty.fitCells()
+	// Composition can repaint between deleting the base and reinserting
+	// it. Until the command releases readline's lock we cannot resize
+	// the view, so its next ResetViewStart must still fit every cell.
+	p.tty.fitCells(int(p.tty.buffer.ViewWidth()))
 	return 0
 }
 

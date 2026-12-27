@@ -95,14 +95,19 @@ func (t *promptTTY) Size() (int, int, error) {
 
 func (t *promptTTY) layout() int {
 	t.wrapped = t.width < t.columns+t.minWidth
-	// Keep the cursor off the right edge. A cell wider than the whole
-	// screen gets a temporary display fallback until it fits again.
 	logical := max(t.width, t.minWidth)
-	if t.width > 0 {
-		limit := int(readline.ScrollMargin) + max(1, t.width-1)
-		logical = min(logical, limit)
+	if limit := t.cellLimit(); limit > 0 {
+		logical = min(logical, int(readline.ScrollMargin)+limit)
 	}
 	return logical
+}
+
+// Leave the rightmost column free when possible. Zero means unknown.
+func (t *promptTTY) cellLimit() int {
+	if t.width <= 1 {
+		return t.width
+	}
+	return t.width - 1
 }
 
 func (t *promptTTY) writePrompt(w io.Writer) (int, error) {
@@ -253,10 +258,9 @@ func (t *promptTTY) GetKey() (string, error) {
 	return key, err
 }
 
-// ResetViewStart includes the cell under the cursor. Check between commands
-// so an edit in front of a newly inserted or recalled cell cannot scroll
-// past it. Only clip cells that cannot fit even with the label on its own row.
-func (t *promptTTY) fitCells() (int, bool) {
+// ResetViewStart includes the cell under the cursor. Keep each cell
+// within the available width so it cannot scroll past the cursor.
+func (t *promptTTY) fitCells(limit int) (int, bool) {
 	need, changed := minEditWidth, false
 	column := 0
 	t.clipped = false
@@ -275,7 +279,7 @@ func (t *promptTTY) fitCells() (int, bool) {
 			changed = changed || tab.Width() != before
 		}
 		width := int(m.Width())
-		clip := t.width > 0 && width > max(1, t.width-1)
+		clip := limit > 0 && width > limit
 		if clip != wasClipped {
 			changed = true
 			cell.Moji = m
@@ -305,7 +309,8 @@ func (t *promptTTY) redraw() {
 		t.clearPrompt(t.pendingWidth)
 		t.width, t.pendingWidth = t.pendingWidth, 0
 	}
-	need, changed := t.fitCells()
+	// Between commands we can grow the view and move the prompt to its own row.
+	need, changed := t.fitCells(t.cellLimit())
 	if !resized {
 		if !changed && need == t.minWidth {
 			// Deleting the only visible cell can strand ViewStart at

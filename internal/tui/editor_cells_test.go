@@ -228,3 +228,39 @@ func TestReadlineModifiedTabOutput(t *testing.T) {
 		}
 	}
 }
+
+func TestReadlineModifierBeforeWideTab(t *testing.T) {
+	enableTabSequences(t)
+	// At column nine the tab and its modifiers fill the nine-column
+	// view. Removing the last x during composition grows it to ten.
+	const prefix = "12345678x"
+	const tab = "\t🏻🏻🏻"
+	for _, quote := range []string{keys.CtrlV, keys.CtrlQ, ""} {
+		var out bytes.Buffer
+		p := &resizePilot{}
+		p.Width, p.Text = 12, []string{prefix + tab, keys.Home}
+		for range prefix {
+			p.Text = append(p.Text, keys.Right)
+		}
+		if quote != "" {
+			p.Text = append(p.Text, quote)
+		}
+		p.Text = append(p.Text, "🏻", "!", keys.Enter)
+		p.OnGetKey = func(pilot *auto.Pilot) error {
+			if pilot.Text[0] == keys.Enter {
+				out.Reset()
+				p.resize(80, 24)
+				if !strings.Contains(out.String(), "x🏻!    🏻🏻🏻") {
+					t.Errorf("quote %q: wrong restored display: %q", quote, out.String())
+				}
+			}
+			return nil
+		}
+		ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
+		got, err := ed.ReadLine(t.Context(), "user > ")
+		ed.Close()
+		if want := prefix + "🏻!" + tab; err != nil || got != want {
+			t.Fatalf("quote %q: got %q, err=%v, want %q", quote, got, err, want)
+		}
+	}
+}

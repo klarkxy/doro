@@ -325,6 +325,41 @@ func TestGlobSkippedDirectoryNamesCanBeFiles(t *testing.T) {
 	}
 }
 
+func TestGlobDistinctCaseSensitiveRoots(t *testing.T) {
+	parent := t.TempDir()
+	for _, dir := range []string{"Work", "work"} {
+		path := filepath.Join(parent, dir)
+		if err := os.Mkdir(path, 0700); err != nil {
+			if os.IsExist(err) {
+				t.Skip("requires a case-sensitive volume")
+			}
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(path, "a.txt"), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w, err := newWorkspace(ApplyOptions{WorkDir: filepath.Join(parent, "Work")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.ToSlash(filepath.Join(w.guard.PrimaryRoot(), "a.txt"))
+	for _, pattern := range []string{"../*/*.txt", "{../Work/a.txt,a.txt,../*/*.txt}"} {
+		for offset, want := range []string{outside, "a.txt"} {
+			opts := map[string]any{"cwd": "../work", "offset": int64(offset), "maxEntries": int64(1)}
+			raw, err := w.fsGlob(t.Context(), []any{pattern, opts})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res := raw.(mode.HostResult)
+			if !reflect.DeepEqual(res.Value, []any{want}) || res.ArrayProperties["complete"] != (offset == 1) ||
+				(offset == 0 && res.ArrayProperties["nextOffset"] != 1) || (offset == 1 && res.SourceWarning != nil) {
+				t.Fatalf("%s offset %d: %+v", pattern, offset, res)
+			}
+		}
+	}
+}
+
 func TestGlobOffsetSafety(t *testing.T) {
 	w, err := newWorkspace(ApplyOptions{WorkDir: t.TempDir(), ConfineWorkDir: true})
 	if err != nil {

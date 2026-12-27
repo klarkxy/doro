@@ -134,6 +134,15 @@ func (p *globPage) add(path string) {
 	}
 }
 
+func (w *workspace) globDisplayPath(path, cwd string) string {
+	// A case-folded primary root and cwd can be distinct directories on
+	// macOS. Only cwd may supply relative names for an unconfined glob.
+	if !w.guard.Confined() && cwd != w.guard.PrimaryRoot() && !isWithinDir(cwd, path) {
+		return filepath.ToSlash(path)
+	}
+	return w.guard.displayPath(path, cwd)
+}
+
 func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat string, includeHidden bool, page *globPage) error {
 	if strings.ContainsRune(rawPat, '\x00') {
 		return fmt.Errorf("%w: glob pattern contains NUL byte", ErrPathGuardDenied)
@@ -204,7 +213,7 @@ func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat str
 	// boundary as wildcard results from all the other expansions.
 	if len(patSegs) == 0 {
 		if !w.guard.IsSensitiveForTraversal(walkRoot) {
-			page.add(w.guard.displayPath(walkRoot, activeCWD))
+			page.add(w.globDisplayPath(walkRoot, activeCWD))
 		}
 		return nil
 	}
@@ -265,7 +274,7 @@ func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat str
 			return nil
 		}
 		if match {
-			page.add(w.guard.displayPath(path, activeCWD))
+			page.add(w.globDisplayPath(path, activeCWD))
 			if page.stopped() {
 				return filepath.SkipAll
 			}

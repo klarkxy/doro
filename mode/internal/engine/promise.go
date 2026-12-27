@@ -107,10 +107,8 @@ func (l *EventLoop) consumeReactionInterrupt() bool {
 // A pending subscription can conservatively keep another turn on the
 // isolated path. No Promise or callback is retained by the counter.
 func (l *EventLoop) mayShareBatch() bool {
-	for _, frame := range l.asyncStack {
-		if frame.prevExec.id != l.execScope.id {
-			return true
-		}
+	if l.sharedBatch {
+		return true
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -177,12 +175,22 @@ func (out *awaitCompletion) box(vm *goja.Runtime) goja.Value {
 	return box
 }
 
+// A native await reads its input's constructor. Shield only promises
+// created for the gate, never the user's original input.
+func (r *Runtime) privateAwaitPromise(v goja.Value) goja.Value {
+	if err := v.(*goja.Object).DefineDataProperty("constructor", r.promiseCtor,
+		goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE); err != nil {
+		panic(err)
+	}
+	return v
+}
+
 func (r *Runtime) gateAwait(vm *goja.Runtime, arg goja.Value, checksResume bool) goja.Value {
 	if r.loop.currentScopeCanceled() {
-		return r.loop.pendingPromise()
+		return r.privateAwaitPromise(r.loop.pendingPromise())
 	}
-	id := r.loop.CurrentExecScope()
-	scope := r.getScope(id)
+	origin := r.loop.execScope
+	scope := r.getScope(origin.id)
 	if scope == nil || scope.outcomeSent.Load() {
 		return arg
 	}
@@ -202,7 +210,9 @@ func (r *Runtime) gateAwait(vm *goja.Runtime, arg goja.Value, checksResume bool)
 			if p := nativePromise(src); p != nil && p.State() == goja.PromiseStateFulfilled {
 				return (&awaitCompletion{value: p.Result()}).box(vm)
 			}
-			arg = src
+			// The input was not a Promise or was already fulfilled. Only
+			// a newly created assimilation Promise can reach this point.
+			arg = r.privateAwaitPromise(src)
 		}
 	}
 
@@ -235,14 +245,14 @@ func (r *Runtime) gateAwait(vm *goja.Runtime, arg goja.Value, checksResume bool)
 		// fresh drain with no queued subscriber ahead of the continuation.
 		if isolate || r.loop.mayShareBatch() {
 			r.loop.awaitJobs = append(r.loop.awaitJobs, func(*goja.Runtime) {
-				r.loop.WithScopeOnLoop(id, finish)
+				r.loop.withAsyncScope(origin, finish)
 			})
 		} else {
-			r.loop.WithScopeOnLoop(id, finish)
+			finish()
 		}
 		return goja.Undefined()
 	})
-	_, err := r.observeAwait(goja.Undefined(), arg, deliver)
+	_, err := r.observeAwait(goja.Undefined(), arg, deliver, vm.ToValue(!checksResume))
 	observing = false
 	if err != nil {
 		panic(err)
@@ -250,5 +260,5 @@ func (r *Runtime) gateAwait(vm *goja.Runtime, arg goja.Value, checksResume bool)
 	if immediateThrow != nil {
 		panic(immediateThrow)
 	}
-	return vm.ToValue(gated)
+	return r.privateAwaitPromise(vm.ToValue(gated))
 }

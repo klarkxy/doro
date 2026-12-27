@@ -148,6 +148,7 @@ type EventLoop struct {
 	inTimer              bool
 	execScope            asyncScope
 	asyncStack           []asyncScopeFrame
+	sharedBatch          bool // loop-only, sticky until this goja drain ends
 	awaitJobs            []func(*goja.Runtime)
 	selfInterruptedScope int64
 
@@ -286,6 +287,11 @@ func (l *EventLoop) currentOwnerScope() int64 {
 
 func (l *EventLoop) pushAsyncScope(scope asyncScope) {
 	prevExec := l.execScope
+	// Thenable jobs queued by this reaction have no tracker callbacks.
+	// A peer can still be settling after its last subscription retires.
+	if prevExec.id != scope.id {
+		l.sharedBatch = true
+	}
 	l.execScope = scope
 	l.mu.Lock()
 	if scope.hosts != nil && scope.hosts.reactions > 0 {
@@ -677,6 +683,7 @@ func (l *EventLoop) OnLoopGoroutine() bool {
 }
 
 func (l *EventLoop) runJobSafe(job func(*goja.Runtime)) {
+	l.sharedBatch = false
 	l.jobActive.Store(true)
 	defer func() {
 		if rec := recover(); rec != nil {

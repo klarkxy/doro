@@ -12,6 +12,50 @@ import (
 
 func TestForAwaitProtocol(t *testing.T) {
 	for _, tc := range []struct{ name, body, want string }{
+		{"async next constructor throws immediately", `
+			const seen = [], reason = {}, bad = Promise.resolve({});
+			Object.defineProperty(bad,"constructor",{get(){throw reason}});
+			async function consume() {
+				try { for await (const x of { [Symbol.asyncIterator]() {return this}, next(){return bad} }) break }
+				catch(e) { seen.push(e === reason) } finally { seen.push("finally") }
+			}
+			const work = consume(); seen.push("caller"); await work;
+			return seen.join("|")`, "true|finally|caller"},
+		{"async return constructor throws immediately", `
+			const seen = [], reason = {}, bad = Promise.resolve({});
+			Object.defineProperty(bad,"constructor",{get(){throw reason}});
+			try {
+				for await (const x of { [Symbol.asyncIterator]() {return this}, next(){return {}}, return(){return bad} }) {
+					Promise.resolve().then(() => seen.push("job")); break
+				}
+			} catch(e) { seen.push(e === reason) } finally { seen.push("finally") }
+			await 0; return seen.join("|")`, "true|finally|job"},
+		{"async records hide internal promises", `
+			await sleep(1);
+			const proto = Object.getOwnPropertyDescriptor(Promise.prototype, "constructor");
+			const seen = [];
+			try {
+				Object.defineProperty(Promise.prototype,"constructor",{get(){throw Error("unexpected constructor")}});
+				const src = { [Symbol.asyncIterator]() { return this },
+					next() { return { value:1 } }, return() { seen.push("close"); return {} } };
+				for await (const x of src) {seen.push(x); break}
+			} finally { Object.defineProperty(Promise.prototype, "constructor", proto) }
+			return seen.join("|")`, "1|close"},
+		{"sync pending and rejected values", `
+			const reason = {}, seen = [];
+			function once(p) {
+				let reads = 0;
+				return Object.defineProperty(p, "constructor", {get() {
+					if (++reads > 1) throw Error("duplicate");
+					return Promise;
+				}})
+			}
+			const src = { [Symbol.iterator]() { return this },
+				next() { return {value:once(sleep(1))} },
+				return() { return {done:true, value:once(Promise.reject(reason))} } };
+			try { for await (const x of src) {seen.push(x === undefined); break} }
+			catch (e) { seen.push(e === reason) }
+			return seen.join("|")`, "true|true"},
 		{"sync values", `
 			const out = [];
 			for await (const x of [Promise.resolve(1), {then(r) { r(2) }}, 3]) out.push(x);

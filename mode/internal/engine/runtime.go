@@ -269,6 +269,7 @@ type Runtime struct {
 	pendingSyntheticErr atomic.Pointer[error]
 
 	// Loop-goroutine-only state for tracking unhandled rejections within a job.
+	afterJob          []func()
 	pendingRejections []PromiseRejectionEvent
 	rejectionTracker  map[*goja.Promise]PromiseRejectionEvent
 
@@ -559,10 +560,12 @@ const slotBootstrapJS = `(function(takePendingErr, protectReaction, passValue, p
     wrapAsyncIter: wrapAsyncIter,
     // Native await observes a Promise without invoking its species
     // constructor. Only the internal gate runs on this continuation.
-    async observeAwait(input, deliver) {
+    async observeAwait(input, deliver, iterator) {
       let result;
-      try { result = await input }
-      catch (reason) { deliver(reason, true); return }
+      try {
+        result = await input;
+        if (iterator) result = forwardRecord(result);
+      } catch (reason) { deliver(reason, true); return }
       deliver(result, false);
     },
     listSlots: listSlots,
@@ -644,7 +647,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 				r.onTimerError(err)
 			}
 		},
-		OnJobComplete: r.flushUnhandledRejections,
+		OnJobComplete: r.finishJob,
 		MapError: func(err error) *EvalError {
 			return r.mapRuntimeError("<timer>", err)
 		},
@@ -860,6 +863,15 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		return nil, err
 	}
 	return r, nil
+}
+
+func (r *Runtime) finishJob() {
+	r.flushUnhandledRejections()
+	ready := r.afterJob
+	r.afterJob = nil
+	for _, commit := range ready {
+		commit()
+	}
 }
 
 func (r *Runtime) flushUnhandledRejections() {
@@ -1264,25 +1276,41 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			return
 		}
 
-		sendResult := func(v goja.Value) {
-			if scope.aborted.Load() {
-				return
-			}
-			res := r.buildResult(vm, v)
-			res.TurnSeq = seq
-			r.flushUnhandledRejections()
-			intMu.Lock()
-			if intTok != 0 || scope.aborted.Load() {
+		finish := func(v goja.Value, out outcome) {
+			commit := func() {
+				intMu.Lock()
+				if completed || intTok != 0 || scope.aborted.Load() {
+					intMu.Unlock()
+					return
+				}
+				completed = true
 				intMu.Unlock()
+				if !opts.Internal {
+					if out.err != nil {
+						r.recordTurnErrorOnLoop(vm, v)
+					} else if v != nil && (r.noResSym == nil || !v.SameAs(r.noResSym)) {
+						r.recordTurnResultOnLoop(vm, seq, v)
+					}
+				}
+				sendOutcome(out)
+			}
+			// A foreground subscriber can precede a catch in the same goja
+			// drain. Report only after that drain, before waking the caller.
+			if len(r.rejectionTracker) != 0 && len(r.loop.awaitJobs) == 0 {
+				if out.err != nil {
+					scope.cancelHostCalls()
+				}
+				r.afterJob = append(r.afterJob, commit)
 				return
 			}
-			completed = true
-			intMu.Unlock()
-			// Record live untruncated JS value in _ and _<seq> only after committing completion.
-			if !opts.Internal && v != nil && (r.noResSym == nil || !v.SameAs(r.noResSym)) {
-				r.recordTurnResultOnLoop(vm, seq, v)
+			commit()
+		}
+		sendResult := func(v goja.Value) {
+			if !scope.aborted.Load() {
+				res := r.buildResult(vm, v)
+				res.TurnSeq = seq
+				finish(v, outcome{res: res})
 			}
-			sendOutcome(outcome{res: res})
 		}
 
 		if retVal == nil || goja.IsUndefined(retVal) || goja.IsNull(retVal) {
@@ -1322,18 +1350,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			if scope.exitRequested.Load() || scope.aborted.Load() {
 				return goja.Undefined()
 			}
-			r.flushUnhandledRejections()
-			intMu.Lock()
-			if completed || intTok != 0 || scope.aborted.Load() || scope.exitRequested.Load() {
-				intMu.Unlock()
-				return goja.Undefined()
-			}
-			completed = true
-			intMu.Unlock()
-			if !opts.Internal {
-				r.recordTurnErrorOnLoop(vm, reason)
-			}
-			sendOutcome(outcome{res: ExecResult{TurnSeq: seq}, err: mapped})
+			finish(reason, outcome{res: ExecResult{TurnSeq: seq}, err: mapped})
 			return goja.Undefined()
 		})
 

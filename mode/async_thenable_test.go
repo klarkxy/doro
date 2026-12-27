@@ -101,3 +101,76 @@ func TestCrossTurnReactionResolution(t *testing.T) {
 		t.Fatalf("resolution: %+v err=%v", got, err)
 	}
 }
+
+func TestDetachedAwaitThenableKeepsDeadline(t *testing.T) {
+	s, err := mode.New(mode.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.Submit(t.Context(), mode.Request{Code: `const peer = new Promise(() => {}).then(() => 1)`}); err != nil {
+		t.Fatal(err)
+	}
+	resume := make(chan struct{})
+	block := mode.NewSyncFunc("block", func(ctx context.Context, _ []any) (any, error) {
+		select {
+		case <-resume:
+			return nil, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+	deadline := time.Now().Add(time.Minute)
+	ctx, cancel := context.WithDeadline(t.Context(), deadline)
+	defer cancel()
+	check := mode.NewSyncFunc("check", func(ctx context.Context, _ []any) (any, error) {
+		d, ok := ctx.Deadline()
+		return ok && d.Equal(deadline) && engine.IsBackgroundHostCall(ctx), nil
+	})
+	_, err = s.Submit(ctx, mode.Request{Code: `
+		(async () => {await 0; inputs.block()})();
+		const saved = (async () => {await 0; return {then(resolve){resolve(inputs.check())}}})();`,
+		Inputs: map[string]any{"block": block, "check": check}})
+	close(resume) // The second isolated await cannot start until LeaveScope.
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Submit(t.Context(), mode.Request{Code: "await saved", Timeout: time.Second})
+	if err != nil || got.Value != true || len(got.BackgroundLogs) != 0 {
+		t.Fatalf("lost detached deadline: %+v err=%v", got, err)
+	}
+}
+
+func TestExitCannotDiscardPendingAdoption(t *testing.T) {
+	for _, chain := range []string{`source.then()`, `source.catch(() => 0)`, `source.then(() => Promise.resolve(42))`} {
+		t.Run(chain, func(t *testing.T) {
+			s, err := mode.New(mode.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			_, err = s.Submit(t.Context(), mode.Request{Code: `
+				let release;
+				const source = new Promise(resolve => {release = resolve});
+				const saved = ` + chain + `;`})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := s.Submit(t.Context(), mode.Request{Code: `
+				let reads = 0;
+				release({get then(){
+					if (++reads > 1) return resolve => resolve({then(next){next(42)}})
+				}});
+				Promise.resolve().then(async () => { await 0; exit(7) });
+				await new Promise(() => {})`, Timeout: time.Second})
+			if err != nil || got.SessionClosed || !got.ExitRequested || got.ExitCode != 7 {
+				t.Fatalf("exit: %+v err=%v", got, err)
+			}
+			got, err = s.Submit(t.Context(), mode.Request{
+				Code: `await Promise.race([saved, sleep(25).then(() => "lost")])`, Timeout: time.Second})
+			if err != nil || got.Value != int64(42) || len(got.BackgroundLogs) != 0 {
+				t.Fatalf("lost adoption: %+v err=%v", got, err)
+			}
+		})
+	}
+}

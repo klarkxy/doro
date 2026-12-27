@@ -538,7 +538,9 @@ const slotBootstrapJS = `(function(takePendingErr) {
     out.isAccessor = out.hasGet || out.hasSet;
     if (!out.isAccessor) {
       const value = obj[key];
-      if (value === undefined) {
+      // Comparing a Goja concatenation by value can flatten the entire
+      // string before the preview has had a chance to inspect its length.
+      if (typeof value === "undefined") {
         // Legacy lookups cannot distinguish an empty accessor from data
         // holding undefined. Goja assigns these six fields on a fresh
         // ordinary object. Never let a prototype hook intercept a write.

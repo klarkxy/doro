@@ -15,7 +15,24 @@ func (f *previewFormatter) metadataText(obj *goja.Object, key string, value goja
 	if !ok {
 		return ""
 	}
-	m := f.fieldText(previewField{obj, key}, js, min(f.maxBytes, math.MaxInt-previewRedactSlackBytes))
+	// For a lazy Goja string even CharAt and Substring flatten the
+	// entire concatenation. Length is safe. Imported strings already
+	// have a direct UTF-8 representation and do not need this guard.
+	if reflect.TypeOf(js).Kind() == reflect.Pointer && !hasDirectString(js, f.rt.hostStringType) &&
+		js.Length() > f.previewLimit() {
+		f.omitted = true
+		return ""
+	}
+	field := previewField{obj, key}
+	m := f.fieldText(field, js, min(f.maxBytes, math.MaxInt-previewRedactSlackBytes))
+	if !m.whole && f.rt.redact != nil && len(m.first) <= f.maxBytes {
+		// Unlike a quoted field, a partial message need not stop the
+		// formatter. Preserve the displayed prefix for subsequent aliases.
+		if cached := f.texts[field]; len(cached.first) < len(m.first) {
+			cached.first = strings.Clone(m.first)
+			f.texts[field] = cached
+		}
+	}
 	if !m.whole || len(m.first) > f.previewLimit() {
 		f.omitted = true
 		return trimToUTF8Bytes(m.first, f.previewLimit())
@@ -37,11 +54,13 @@ func (f *previewFormatter) className(proto *goja.Object) string {
 
 func (f *previewFormatter) writeError(obj *goja.Object) {
 	// Standard errors inherit their name from the immediate prototype.
-	d := f.rt.safeOwnPropDesc(f.vm, obj, "name")
+	owner := obj
+	d := f.rt.safeOwnPropDesc(f.vm, owner, "name")
 	if !d.exists && d.readErr == nil {
-		d = f.rt.safeOwnPropDesc(f.vm, obj.Prototype(), "name")
+		owner = obj.Prototype()
+		d = f.rt.safeOwnPropDesc(f.vm, owner, "name")
 	}
-	name := f.metadataText(obj, "name", d.value)
+	name := f.metadataText(owner, "name", d.value)
 	// Empty names are intentional (or fully redacted). Only supply a
 	// default for unreadable or non-string names, without coercing them.
 	if _, ok := d.value.(goja.String); !ok {

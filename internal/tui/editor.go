@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	"github.com/nyaosorg/go-readline-ny/keys"
 	"github.com/nyaosorg/go-readline-ny/simplehistory"
 	"github.com/nyaosorg/go-ttyadapter"
+	"golang.org/x/term"
 )
 
 // ErrInterrupted is returned by a LineEditor when the user presses Ctrl+C while editing.
@@ -82,6 +84,7 @@ func NewReadlineEditor(cfg ReadlineConfig) *ReadlineEditor {
 		HistoryCycling: true,
 	}
 	bindWordCommands(ed)
+	ed.BindKey(keys.CtrlR, searchBackward)
 	if cfg.Color {
 		theme := DefaultTheme(true)
 		hl := cfg.Highlight
@@ -147,6 +150,35 @@ func (e *ReadlineEditor) readLine(ctx context.Context, prompt string, mode input
 		return "", ErrInterrupted
 	}
 	return line, err
+}
+
+// The Linux adapter makes /dev/tty raw for each read, then restores it
+// while readline paints. In that gap the kernel can consume Backspace or
+// turn Enter into a newline. Keep the same terminal raw for the whole line.
+func readRawLine(ctx context.Context, ed *readline.Editor) (line string, err error) {
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		return "", err
+	}
+	defer tty.Close()
+	fd := int(tty.Fd())
+	state, err := term.MakeRaw(fd)
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		if restoreErr := term.Restore(fd, state); restoreErr != nil {
+			err = errors.Join(err, restoreErr)
+		}
+	}()
+	if ed.LineFeedWriter == nil {
+		// Raw output disables the terminal's automatic LF to CRLF mapping.
+		ed.LineFeedWriter = func(_ readline.Result, w io.Writer) (int, error) {
+			return io.WriteString(w, "\r\n")
+		}
+		defer func() { ed.LineFeedWriter = nil }()
+	}
+	return ed.ReadLine(ctx)
 }
 
 // AddHistory appends entry to the interactive history list.

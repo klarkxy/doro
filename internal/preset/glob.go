@@ -135,10 +135,25 @@ func (p *globPage) add(path string) {
 }
 
 func (w *workspace) globDisplayPath(path, cwd string) string {
-	// A case-folded primary root and cwd can be distinct directories on
-	// macOS. Only cwd may supply relative names for an unconfined glob.
-	if !w.guard.Confined() && cwd != w.guard.PrimaryRoot() && !isWithinDir(cwd, path) {
+	// WalkDir preserves the spelling of each entry. Folded comparisons
+	// (including filepath.Rel on Windows) can merge distinct siblings.
+	if path == cwd {
+		return "."
+	}
+	sep := string(filepath.Separator)
+	if rel, ok := strings.CutPrefix(path, strings.TrimSuffix(cwd, sep)+sep); ok {
+		return filepath.ToSlash(rel)
+	}
+	if !w.guard.Confined() {
 		return filepath.ToSlash(path)
+	}
+	if runtime.GOOS == "windows" && filepath.VolumeName(cwd) == filepath.VolumeName(path) {
+		// Keep the exact sibling name without exposing an absolute path.
+		from, to := splitPathComponents(cwd), splitPathComponents(path)
+		for len(from) > 0 && len(to) > 0 && from[0] == to[0] {
+			from, to = from[1:], to[1:]
+		}
+		return strings.TrimSuffix(strings.Repeat("../", len(from))+strings.Join(to, "/"), "/")
 	}
 	return w.guard.displayPath(path, cwd)
 }

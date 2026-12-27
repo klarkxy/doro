@@ -172,19 +172,39 @@ func (r *Runtime) newHostPromise(vm *goja.Runtime) hostPromise {
 // of which confirms that the original host value reached the caller.
 func (r *Runtime) settleHostPromise(vm *goja.Runtime, scope *evalScope, p hostPromise, value goja.Value, rejected bool, warning *SourceWarning) {
 	id := r.loop.CurrentExecScope()
+	delivered := false
 	deliver, _ := goja.AssertFunction(vm.ToValue(func(c goja.FunctionCall) goja.Value {
 		if rejected {
 			p.reject(c)
 		} else {
 			p.resolve(c)
 		}
-		if r.loop.settleHostCall(id) && warning != nil && p.promise.State() == goja.PromiseStateFulfilled && p.promise.Result().SameAs(value) {
+		delivered = true
+		if r.loop.finishHostCall(id, true) && warning != nil &&
+			p.promise.State() == goja.PromiseStateFulfilled && p.promise.Result().SameAs(value) {
 			r.routeSourceWarning(scope, *warning)
 		}
 		return goja.Undefined()
 	}))
 	if _, err := deliver(goja.Undefined(), value); err != nil {
-		panic(err)
+		if delivered {
+			// The resolver returned. A later reaction failed in the drain.
+			panic(err)
+		}
+		// An uncatchable error (e.g. stack overflow in a then getter) can
+		// consume goja's one-shot resolver without settling the Promise.
+		// Retrying reject cannot wake it. Fail only the still-live owner.
+		if !r.loop.finishHostCall(id, false) {
+			return // interrupt or shutdown already accounted for this call
+		}
+		if scope != nil && !scope.outcomeSent.Load() {
+			scope.commitRuntimeError(err)
+		} else if r.onConsole != nil && !r.loop.IsClosing() {
+			r.onConsole(ConsoleEntry{
+				Level: "error", Scope: id, Background: true,
+				Message: "host delivery failed: " + r.mapRuntimeError("<host>", err).Error(),
+			})
+		}
 	}
 }
 

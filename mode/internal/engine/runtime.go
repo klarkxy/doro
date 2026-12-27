@@ -37,10 +37,11 @@ type evalScope struct {
 	hosts   *hostLifetime
 	aborted atomic.Bool
 
-	exitRequested  atomic.Bool
-	exitCode       atomic.Int64
-	onExitFunc     func(code int)
-	beginInterrupt func(error) uint64
+	exitRequested      atomic.Bool
+	exitCode           atomic.Int64
+	onExitFunc         func(code int)
+	beginInterrupt     func(error) uint64
+	commitRuntimeError func(error) // loop only, including async host delivery
 
 	hostMu      sync.Mutex
 	nextHostID  uint64
@@ -1193,6 +1194,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			}
 			sendOutcome(outcome{res: ExecResult{TurnSeq: seq}, err: mapped})
 		}
+		scope.commitRuntimeError = commitRuntimeError
 
 		abortBeforeStart := func() bool {
 			ctxErr := ctx.Err()

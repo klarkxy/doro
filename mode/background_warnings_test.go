@@ -77,6 +77,67 @@ func TestAsyncSourceWarningPreservesGetterStack(t *testing.T) {
 	}
 }
 
+func TestAsyncHostGetterStackOverflowEndsTurn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, err := mode.New(mode.Options{MaxCallStackSize: 16})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		page := mode.NewFunc("page", func(context.Context, []any) (any, error) {
+			return mode.HostResult{Value: []any{1}, SourceWarning: &mode.SourceWarning{Source: "page"}}, nil
+		})
+		got, err := s.Submit(t.Context(), mode.Request{
+			Inputs: map[string]any{"page": page}, Timeout: time.Second,
+			Code: `let reads = 0;
+			function overflow() { return overflow() }
+			Object.defineProperty(Array.prototype, "then", { configurable: true,
+				get() { reads++; return overflow() }
+			});
+			await inputs.page();`,
+		})
+		if !errors.Is(err, mode.ErrRuntime) || !strings.Contains(err.Error(), "RangeError") ||
+			got.SessionClosed || len(got.SourceWarnings) != 0 || len(got.BackgroundSourceWarnings) != 0 {
+			t.Fatalf("overflow: %+v, err=%v", got, err)
+		}
+		checkActivity(t, s, mode.BackgroundActivity{State: "idle", UnconfirmedCalls: 1})
+		next, err := s.Submit(t.Context(), mode.Request{Code: `delete Array.prototype.then; reads`, Timeout: time.Second})
+		if err != nil || next.Value != int64(1) || len(next.BackgroundLogs) != 0 || len(next.BackgroundSourceWarnings) != 0 {
+			t.Fatalf("after overflow: %+v, err=%v", next, err)
+		}
+	})
+}
+
+func TestBackgroundHostGetterStackOverflowDoesNotEndAnotherTurn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, err := mode.New(mode.Options{MaxCallStackSize: 16})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		page := mode.NewFunc("page", func(context.Context, []any) (any, error) {
+			time.Sleep(time.Millisecond)
+			return []any{1}, nil
+		})
+		_, err = s.Submit(t.Context(), mode.Request{Inputs: map[string]any{"page": page}, Code: `
+			function overflow() { return overflow() }
+			Object.defineProperty(Array.prototype, "then", { get() { return overflow() } });
+			const saved = inputs.page();`})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.Submit(t.Context(), mode.Request{Code: "await sleep(10); 42", Timeout: time.Second})
+		if err != nil || got.Value != int64(42) || len(got.Logs) != 0 {
+			t.Fatalf("unrelated turn: %+v, err=%v", got, err)
+		}
+		checkActivity(t, s, mode.BackgroundActivity{State: "idle", UnconfirmedCalls: 1})
+		next, err := s.Submit(t.Context(), mode.Request{Code: "42"})
+		if err != nil || len(next.BackgroundLogs) != 1 || !strings.Contains(next.BackgroundLogs[0].Message, "RangeError") {
+			t.Fatalf("background delivery error: %+v, err=%v", next, err)
+		}
+	})
+}
+
 func TestAsyncSourceWarningSoftInterrupt(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, err := mode.New(mode.Options{})

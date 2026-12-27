@@ -8,7 +8,7 @@ type BackgroundActivity struct {
 	Timers       int    `json:"timers"`
 	PendingCalls int    `json:"pending_calls"`
 	// UnconfirmedCalls counts async calls whose settlement was abandoned
-	// on interrupt or teardown. Cancellation cannot prove external rollback.
+	// on interrupt, VM error or teardown. External effects may have happened.
 	UnconfirmedCalls int `json:"unconfirmed_calls"`
 }
 
@@ -52,13 +52,16 @@ func (l *EventLoop) beginHostCall(scope int64) bool {
 	return true
 }
 
-func (l *EventLoop) settleHostCall(scope int64) bool {
+func (l *EventLoop) finishHostCall(scope int64, delivered bool) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.closing || l.closed || l.isScopeCanceledLocked(scope) {
 		return false // cancellation already removed the pending calls
 	}
 	l.activityLocked(scope).calls--
+	if !delivered {
+		l.unconfirmedCalls++
+	}
 	return true
 }
 

@@ -199,10 +199,10 @@ func (w *Window) effectiveModules(owner *statusVM) []string {
 }
 
 func (w *Window) sessionStatus() (map[string]any, error) {
-	return w.sessionStatusFor(nil)
+	return w.sessionStatusFor(context.Background(), nil)
 }
 
-func (w *Window) sessionStatusFor(owner *statusVM) (map[string]any, error) {
+func (w *Window) sessionStatusFor(ctx context.Context, owner *statusVM) (map[string]any, error) {
 	w.mu.RLock()
 	sess := w.sess
 	sessionID := w.sessionID
@@ -266,19 +266,23 @@ func (w *Window) sessionStatusFor(owner *statusVM) (map[string]any, error) {
 		if owner != nil && view.SessionID != sessionID {
 			return nil, mode.ErrClosed
 		}
+		if view.CWD != "" {
+			out["cwd"] = view.CWD
+		}
 		if owner == nil || (view.VMGeneration == vmGen && view.VMID == sess.ID()) {
 			out["session_id"] = view.SessionID
 			out["state"] = string(view.State)
 			out["vm_generation"] = view.VMGeneration
 			activity = view.BackgroundActivity
 		} else {
-			// A bridge reset runs OnSessionReady before Manager publishes the VM.
+			// Reset and wake publish the candidate's cd changes only after
+			// OnSessionReady succeeds. Read the same live directory as pwd().
 			activity = sess.BackgroundActivity()
+			if dir := preset.CWDFromContext(preset.CaptureCWD(ctx)); dir != "" {
+				out["cwd"] = filepath.ToSlash(dir)
+			}
 		}
 		out["has_archive"] = view.HasArchive
-		if view.CWD != "" {
-			out["cwd"] = view.CWD
-		}
 	} else if sess != nil {
 		activity = sess.BackgroundActivity()
 	}
@@ -621,8 +625,8 @@ func (w *Window) doroSetJS(args []any) (any, error) {
 
 func (w *Window) buildSessionExports(owner *statusVM) map[string]any {
 	exports := map[string]any{
-		"status": mode.NewSyncFunc("session.status", func(_ context.Context, _ []any) (any, error) {
-			return w.sessionStatusFor(owner)
+		"status": mode.NewSyncFunc("session.status", func(ctx context.Context, _ []any) (any, error) {
+			return w.sessionStatusFor(ctx, owner)
 		}),
 		"history": mode.NewSyncFunc("session.history", func(_ context.Context, args []any) (any, error) {
 			return w.sessionHistoryJS(args)

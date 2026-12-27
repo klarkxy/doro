@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"testing/synctest"
 
@@ -138,6 +139,45 @@ func TestStatusDuringMetadataChanges(t *testing.T) {
 	st, err := m.SessionControl(key).Status()
 	if err != nil || st.CWD != "xx" || st.BackgroundActivity != (mode.BackgroundActivity{State: "unknown"}) {
 		t.Fatalf("unstable snapshot: %+v, err=%v", st, err)
+	}
+}
+
+// A real mode VM has stopped by the time its cleanup runs, but the manager
+// still owns the key and may not have detached the VM yet.
+func TestStatusDuringSessionClose(t *testing.T) {
+	for _, action := range []string{"CloseSession", "postTurnClose"} {
+		t.Run(action, func(t *testing.T) {
+			var ctrl *SessionControl
+			key := SessionKey{Name: "closing"}
+			var during SessionStatusView
+			var statusErr error
+			factory := ModeVMFactoryWithBuilder(func(context.Context, VMSpec) (mode.Options, func() error, error) {
+				reg := mode.NewStaticRegistry(nil)
+				err := reg.RegisterNative("control", ctrl.ModuleExports(mode.InputLimits{}))
+				cleanup := func() error {
+					during, statusErr = ctrl.Status()
+					return nil
+				}
+				return mode.Options{Modules: reg}, cleanup, err
+			})
+			m := newWindowTestManager(t, Config{DisableReaper: true, VMFactory: factory})
+			ctrl = m.SessionControl(key)
+			if _, err := m.Acquire(t.Context(), key, AcquireOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			if action == "CloseSession" {
+				err = m.CloseSession(t.Context(), key)
+			} else {
+				_, err = m.Submit(t.Context(), key, mode.Request{Code: `await require("control").close()`}, SubmitOptions{})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !errors.Is(statusErr, ErrSessionNotFound) {
+				t.Fatalf("status during cleanup: %+v, err=%v", during, statusErr)
+			}
+		})
 	}
 }
 

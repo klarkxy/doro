@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"weak"
 
 	"github.com/dop251/goja"
 )
@@ -103,9 +104,9 @@ func (r *Runtime) recordHostDoc(obj *goja.Object, doc hostDoc) {
 	}
 	if doc.Builtin || doc.Native {
 		if r.nativeHostDocs == nil {
-			r.nativeHostDocs = make(map[*goja.Object]hostDoc)
+			r.nativeHostDocs = make(map[weak.Pointer[goja.Object]]hostDoc)
 		}
-		r.nativeHostDocs[obj] = doc
+		r.nativeHostDocs[weak.Make(obj)] = doc
 		return
 	}
 	if r.inputHostDocs == nil {
@@ -127,7 +128,11 @@ func (r *Runtime) lookupHostDoc(obj *goja.Object) (hostDoc, bool) {
 	if obj == nil {
 		return hostDoc{}, false
 	}
-	if doc, ok := r.nativeHostDocs[obj]; ok {
+	// Avoid registering weak pointers for arbitrary data visited by help().
+	if _, callable := goja.AssertFunction(obj); !callable {
+		return hostDoc{}, false
+	}
+	if doc, ok := r.nativeHostDocs[weak.Make(obj)]; ok {
 		return doc, true
 	}
 	if doc, ok := r.inputHostDocs[obj]; ok {

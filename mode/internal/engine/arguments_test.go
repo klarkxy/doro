@@ -188,3 +188,23 @@ func TestHostArgumentWithJSException(t *testing.T) {
 		})
 	}
 }
+
+func TestJoinedDiagnosticsWithRepeatedPath(t *testing.T) {
+	first := &InputError{Category: ErrInvalidArgument, Path: "arg[0].private", Message: "expected text"}
+	second := &InputError{Category: ErrInvalidArgument, Path: first.Path, Message: "expected lowercase"}
+	if got := argumentMessage(errors.Join(first, second)); got != "arg[0]: expected text\narg[0]: expected lowercase" {
+		t.Errorf("dropped safe details for a repeated path: %q", got)
+	}
+	// An exact copy elsewhere must not legitimize a partially hidden path.
+	partial := &partlyRedactedInput{second}
+	if got := argumentMessage(errors.Join(first, partial)); strings.Contains(got, "priv") {
+		t.Errorf("leaked a partly redacted duplicate: %q", got)
+	}
+}
+
+type partlyRedactedInput struct{ error }
+
+func (e *partlyRedactedInput) Unwrap() error { return e.error }
+func (e *partlyRedactedInput) Error() string {
+	return strings.ReplaceAll(e.error.Error(), "private", "priv***")
+}

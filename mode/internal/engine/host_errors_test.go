@@ -107,3 +107,19 @@ func TestHostExceptionPreservesWrapperMatching(t *testing.T) {
 		t.Error("lost the nested exception or re-entered the foreign VM")
 	}
 }
+
+func TestDetachedErrorMappingPreservesScriptStack(t *testing.T) {
+	vm := goja.New()
+	_, thrown := vm.RunScript("test.js", "throw new Error('script')")
+	ex, ok := thrown.(*goja.Exception)
+	if !ok {
+		t.Fatal("expected a script error")
+	}
+	// Source mapping also runs independently of a bound event loop.
+	r := new(Runtime)
+	for _, ev := range []*EvalError{r.mapRuntimeError("test.js", ex), r.mapRejectedReason("test.js", ex.Value())} {
+		if ev.Message != "Error: script" || len(ev.Stack) == 0 || ev.Stack[0].Filename != "test.js" {
+			t.Fatalf("lost script error or stack: %+v", ev)
+		}
+	}
+}

@@ -215,7 +215,7 @@ func exportedError(obj *goja.Object) error {
 func (r *Runtime) hostErrorCause(obj *goja.Object) error {
 	// Prototypes are mutable and even a script-created GoError can copy
 	// another error's value. Only the original pair carries a Go cause.
-	if isJSProxy(obj) || obj.ClassName() != "Error" {
+	if r.loop == nil || isJSProxy(obj) || obj.ClassName() != "Error" {
 		return nil
 	}
 	desc := r.safeOwnPropDesc(r.loop.vm, obj, "value")

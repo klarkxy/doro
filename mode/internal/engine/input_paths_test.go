@@ -11,6 +11,7 @@ import (
 	"weak"
 
 	"github.com/dop251/goja"
+	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
 func expectInputPath(t *testing.T, err, category, cause error, path string) {
@@ -87,15 +88,21 @@ func TestExtractedPaths(t *testing.T) {
 }
 
 func TestNativeDocsReleaseDeletedNestedExports(t *testing.T) {
-	r := &Runtime{}
-	vm := goja.New()
+	reg := modules.NewStaticRegistry(nil)
 	fn := NewSyncFunc("tools.run", func(context.Context, []any) (any, error) { return nil, nil })
-	exports, err := r.BindNativeExports(vm, "tools", map[string]any{
+	if err := reg.RegisterNative("tools", map[string]any{
 		"run": fn, "nested": []any{map[string]any{"run": fn}},
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := modules.Resolve(reg, "", "", "tools")
 	if err != nil {
 		t.Fatal(err)
 	}
+	vm := goja.New()
+	r := &Runtime{}
+	r.modLoader = newModuleLoader(r, reg, modules.Limits{}, nil)
+	exports := r.modLoader.loadNative(vm, resolved).ToObject(vm)
 	if err := vm.Set("tools", exports); err != nil {
 		t.Fatal(err)
 	}

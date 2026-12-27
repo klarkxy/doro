@@ -9,6 +9,9 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+	"unicode/utf8"
+
+	"github.com/klarkxy/doro/mode"
 )
 
 func testGrepPage(mode string, contextLines int) *grepPage {
@@ -206,5 +209,48 @@ func BenchmarkGrepPaging(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestGrepLateRedactionPreservesContextClipping(t *testing.T) {
+	const secret = "late-registration"
+	for _, tc := range []struct {
+		name, line string
+		clipped    bool
+	}{
+		{"trimmed", secret + strings.Repeat("x", maxGrepLineChars), true},
+		{"whole", secret + strings.Repeat("x", maxGrepLineChars+1-len(secret)), false},
+		{"split rune", secret + strings.Repeat("文", maxGrepLineChars), true},
+		{"split secret", strings.Repeat("x", maxGrepLineChars-6) + secret + "rest", true},
+	} {
+		for _, prefix := range []string{"", "hit first\ntrailing\n"} {
+			p := testGrepPage("content", 1)
+			p.secrets = NewSecretScrubber()
+			// Register between caching the line and formatting it as either
+			// leading context or the gap bridging two adjacent hunks.
+			p.matcher = func(line []byte) bool {
+				if string(line) == "hit next" {
+					p.secrets.AddValue(secret)
+				}
+				return bytes.HasPrefix(line, []byte("hit"))
+			}
+			data := prefix + tc.line + "\nhit next\n"
+			if err := p.scanReader(t.Context(), &grepBuffers{}, strings.NewReader(data), int64(len(data)), "doc"); err != nil || len(p.matches) != 1 {
+				t.Fatalf("%s prefix=%q: %v, hunks=%d", tc.name, prefix, err, len(p.matches))
+			}
+			lines := p.matches[0].(map[string]any)["lines"].([]any)
+			got := lines[len(lines)-2].(map[string]any)["text"].(string)
+			if !utf8.ValidString(got) || !strings.Contains(got, SecretMask) || strings.Contains(got, "late-") ||
+				strings.HasSuffix(got, "...") != tc.clipped || p.textClipped != tc.clipped {
+				t.Errorf("%s prefix=%q: clipped=%v, bytes=%d, suffix=%q", tc.name, prefix, p.textClipped, len(got), got[max(0, len(got)-16):])
+			}
+			if tc.clipped {
+				result, ok := p.buildResult().(mode.HostResult)
+				if !ok || result.SourceWarning == nil || result.SourceWarning.Reason != "maxLineBytes" ||
+					!result.SourceWarning.Truncated || result.Value.(map[string]any)["textTruncated"] != true {
+					t.Errorf("%s prefix=%q: missing context receipt", tc.name, prefix)
+				}
+			}
+		}
 	}
 }

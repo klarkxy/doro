@@ -88,10 +88,14 @@ func TestSymlinkTargetParent(t *testing.T) {
 				t.Errorf("created a directory at the wrong location: %v", err)
 			}
 			for link, want := range map[string]error{"invalid": syscall.ENOTDIR, "missing": os.ErrNotExist} {
+				if _, err := w.fsRead(ctx, []any{link}); !errors.Is(err, want) {
+					t.Errorf("read through %s: got %v, want %v", link, err, want)
+				}
 				if _, err := w.fsWrite(ctx, []any{link, "wrong"}); !errors.Is(err, want) {
 					t.Errorf("write through %s: got %v, want %v", link, err, want)
 				}
 			}
+			checkSymlinkUnlink(t, w, ctx, root, "invalid")
 			check(unrelated, "unrelated")
 
 			opts.PathGuard.ProtectedPaths = []string{"via"}
@@ -105,6 +109,71 @@ func TestSymlinkTargetParent(t *testing.T) {
 			check(original, "edited")
 			check(unrelated, "unrelated")
 		})
+	}
+}
+
+func TestSymlinkTargetSiblingWorkspace(t *testing.T) {
+	parent := t.TempDir()
+	a, b := filepath.Join(parent, "ws-a"), filepath.Join(parent, "ws-b")
+	for _, dir := range []string{filepath.Join(a, "sub"), b, filepath.Join(parent, "outside")} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(b, "b.txt"), []byte("from B"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{
+		"direct":   "../ws-b/b.txt",
+		"steps":    "sub/../../ws-b/b.txt",
+		"via":      "sub/../sub",
+		"nested":   "via/../../ws-b/b.txt",
+		"new":      "sub/../../ws-b/new.txt",
+		"parent":   "sub/../..",
+		"detour":   "sub/../../outside/../ws-b/b.txt",
+		"out":      "../outside",
+		"indirect": "out/../ws-b/b.txt",
+		"after":    "sub/../../ws-b/out",
+	} {
+		if err := os.Symlink(target, filepath.Join(a, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("../outside", filepath.Join(b, "out")); err != nil {
+		t.Fatal(err)
+	}
+	opts := ApplyOptions{WorkDirs: []string{a, b}, ConfineWorkDir: true}
+	w, err := newWorkspace(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"direct", "steps", "nested"} {
+		checkSymlinkFile(t, a, name, "from B")
+		if got, err := w.fsRead(t.Context(), []any{name}); err != nil || got.(map[string]any)["content"] != "from B" {
+			t.Errorf("read %s: %v, %v", name, got, err)
+		}
+	}
+	for _, name := range []string{"parent", "parent/ws-b/b.txt", "detour", "indirect", "after"} {
+		if _, err := w.fsRead(t.Context(), []any{name}); !errors.Is(err, ErrPathGuardDenied) {
+			t.Errorf("read %s: expected confinement denial, got %v", name, err)
+		}
+	}
+	opts.PathGuard.ProtectedPaths = []string{"via"}
+	guarded, err := newWorkspace(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := guarded.fsRead(t.Context(), []any{"nested"}); !errors.Is(err, ErrPathGuardDenied) {
+		t.Errorf("protected link before sibling transition: %v", err)
+	}
+	if err := os.Rename(b, filepath.Join(parent, "original-b")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("outside", b); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := w.guard.ResolvePath("new", false); !errors.Is(err, ErrPathGuardDenied) {
+		t.Errorf("sibling root replaced by an outside link: %v", err)
 	}
 }
 
@@ -207,6 +276,25 @@ func TestSymlinkTargetSearchPermission(t *testing.T) {
 			// Identical glob warnings are coalesced within the turn.
 			if res.Value != true || len(res.SourceWarnings) != 2 {
 				t.Errorf("unverified link changed page boundaries: %+v", res)
+			}
+
+			// Both plain names traverse real/locked, directly or through via.
+			// Once that directory is protected, neither lookup can add a result.
+			opts.PathGuard.ProtectedPaths = []string{"real/locked/"}
+			protected, closeProtected := buildCodingSessionWithOpts(t, opts)
+			defer closeProtected()
+			complete := submitFS(t, protected, `
+				const fs = require("fs");
+				const opts = {maxEntries: 1};
+				const list = await fs.list("src", opts);
+				const wildcard = await fs.glob("src/*.txt", opts);
+				const exact = await fs.glob("{src/a.txt,src/b.txt,src/c.txt,real/locked/leaf}", opts);
+				return [list, wildcard, exact].every(p => p.length === 1 && p.complete &&
+					p.truncated === false && p.nextOffset === null) &&
+					list[0].name === "a.txt" && wildcard[0] === "src/a.txt" && exact[0] === "src/a.txt";
+			`)
+			if complete.Value != true || len(complete.SourceWarnings) != 0 {
+				t.Errorf("protected target changed completeness: %+v", complete)
 			}
 
 			// Search permission suffices; the directory need not be readable.
@@ -323,6 +411,7 @@ func TestSymlinkTargetMissingParent(t *testing.T) {
 				"outside":        "../../outside",
 				"escape":         "missing/../../../outside",
 				"indirect":       "missing/../outside",
+				"file-indirect":  "real/child/../../outside",
 				"outside-suffix": "outside/.",
 			} {
 				if err := os.Symlink(target, filepath.Join(root, "sub", name)); err != nil {
@@ -360,7 +449,7 @@ func TestSymlinkTargetMissingParent(t *testing.T) {
 				t.Errorf("created missing component: %v", err)
 			}
 			if confined {
-				for _, name := range []string{"outside", "escape", "indirect", "outside-suffix"} {
+				for _, name := range []string{"outside", "escape", "indirect", "file-indirect", "outside-suffix"} {
 					if _, err := w.fsRemove(ctx, []any{name}); !errors.Is(err, ErrPathGuardDenied) {
 						t.Errorf("expected confinement error removing %s, got %v", name, err)
 					}

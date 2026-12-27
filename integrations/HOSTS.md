@@ -69,7 +69,10 @@ reapplied a customization and restored the old bundle on rollback.
    entry coexisted with plugin `mode`.
 3. Check task terms before calling. Direct stdio exposed `filesystem`,
    `subprocess` and `help.search` in both `run_code.description` and
-   `initialize.instructions`. With an unexecuted PATH stub, only adding
+   the server instructions exposed by the Go SDK's `InitializeResult()`.
+   This checks the session metadata. The SDK can populate it from
+   `server/discover` or an `initialize` response.
+   With an unexecuted PATH stub, only adding
    `--cli "shopctl=金额格式化 format currency"` exposed those extra terms.
    Searches for `金额格式化` and `shopctl` each went from zero to one match.
    Codex showed the same description change and search results. Its status

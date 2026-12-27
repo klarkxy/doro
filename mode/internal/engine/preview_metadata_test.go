@@ -146,3 +146,57 @@ func TestSampledDetailsRedactBeforeFormatting(t *testing.T) {
 		t.Fatalf("masks=%d preview=%q", calls, raw)
 	}
 }
+
+func TestEmptyAccessorWithDescriptorNames(t *testing.T) {
+	for _, key := range []string{"get", "set", "value", "writable", "enumerable", "configurable"} {
+		t.Run(key, func(t *testing.T) {
+			r, err := NewRuntime(RuntimeOptions{SamplePreviews: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			got := mustEval(t, r, `const record=Object.defineProperty({},"empty",{enumerable:true,get:undefined,set:undefined});
+				record.data=undefined; Object.prototype["`+key+`"]=17; help(record)`, nil)
+			raw, _ := got.Value.(string)
+			if !strings.Contains(raw, "empty: [Getter]") || !strings.Contains(raw, "data: undefined") {
+				t.Errorf("help=%q", raw)
+			}
+			bindings, err := r.InspectBindings(SnapshotOptions{})
+			if err != nil || len(bindings) != 1 || bindings[0].UnarchivedReason != "accessor_property" {
+				t.Fatalf("bindings=%+v err=%v", bindings, err)
+			}
+		})
+	}
+}
+
+func TestSampledImitationCollectionsSkipStackHooks(t *testing.T) {
+	for _, expr := range []string{"Object.create(Map.prototype)", "Object.create(Set.prototype)", "Object.setPrototypeOf([undefined], Set.prototype)"} {
+		r, err := NewRuntime(RuntimeOptions{SamplePreviews: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		got := mustEval(t, r, `let reads=0;
+			const fake = `+expr+`, orig=Promise.prototype.then;
+			Promise.prototype.then = function(done) {
+				Promise.prototype.then = orig;
+				Object.defineProperty(done, "name", {get(){reads++; fake.changed=true; return "hook"}});
+				done(fake);
+			}; 1`, nil)
+		state := mustEval(t, r, `[reads, !!fake.changed].join(",")`, nil)
+		if state.Value != "0,false" || got.Value != "[Object]" {
+			t.Errorf("%s live=%v preview=%v", expr, state.Value, got.Value)
+		}
+	}
+}
+
+func TestPreviewBootstrapSmallStack(t *testing.T) {
+	for _, sample := range []bool{false, true} {
+		r, err := NewRuntime(RuntimeOptions{SamplePreviews: sample, MaxCallStackSize: 2})
+		if err != nil {
+			t.Errorf("sample=%v: %v", sample, err)
+			continue
+		}
+		r.Close()
+	}
+}

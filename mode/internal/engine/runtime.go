@@ -509,22 +509,14 @@ const slotBootstrapJS = `(function(takePendingErr) {
     out.len = n;
     return out;
   }
-  // Goja's size and forEach format an invalid receiver via toStringTag.
-  // Its entries intrinsic checks the internal slot without reading the
-  // receiver's properties. Only call the captured size accessor after that.
-  function collectionSize(proto) {
-    const entries = uncurryThis(proto.entries);
-    const size = uncurryThis(lookupGetter(proto, "size"));
-    return function(obj) {
-      entries(obj);
-      return size(obj);
-    };
-  }
   // RegExp.prototype.toString and .flags both consult configurable
   // properties. Capture the individual intrinsic readers once instead.
   const reSource = uncurryThis(lookupGetter(RegExp.prototype, "source"));
-  const reFlags = ["global", "ignoreCase", "multiline", "dotAll", "unicode", "sticky"]
-    .map(key => uncurryThis(lookupGetter(RegExp.prototype, key)));
+  const reFlags = ["global", "ignoreCase", "multiline", "dotAll", "unicode", "sticky"];
+  // Avoid an extra callback frame during low-stack initialization.
+  for (let i = 0; i < reFlags.length; i++) {
+    reFlags[i] = uncurryThis(lookupGetter(RegExp.prototype, reFlags[i]));
+  }
   function regexpParts(obj) {
     const parts = createObj(null);
     parts.source = reSource(obj);
@@ -546,17 +538,26 @@ const slotBootstrapJS = `(function(takePendingErr) {
     out.isAccessor = out.hasGet || out.hasSet;
     if (!out.isAccessor) {
       const value = obj[key];
-      if (value === undefined) {
+      // Comparing a Goja concatenation by value can flatten the entire
+      // string before the preview has had a chance to inspect its length.
+      if (typeof value === "undefined") {
         // Legacy lookups cannot distinguish an empty accessor from data
         // holding undefined. Goja assigns these six fields on a fresh
         // ordinary object. Never let a prototype hook intercept a write.
         if (getPrototypeOf(objectProto) !== null ||
-            hasOwn(objectProto, "get") || hasOwn(objectProto, "set") ||
-            hasOwn(objectProto, "value") || hasOwn(objectProto, "writable") ||
-            hasOwn(objectProto, "enumerable") || hasOwn(objectProto, "configurable")) {
-          return out; // Own and enumerable flags are known, value is unsafe.
+            lookupSetter(objectProto, "get") || lookupSetter(objectProto, "set") ||
+            lookupSetter(objectProto, "value") || lookupSetter(objectProto, "writable") ||
+            lookupSetter(objectProto, "enumerable") || lookupSetter(objectProto, "configurable")) {
+          out.unreadable = true;
+          return out;
         }
-        out.isAccessor = hasOwn(getOwnDesc(obj, key), "get");
+        const desc = getOwnDesc(obj, key);
+        out.isAccessor = hasOwn(desc, "get") || hasOwn(desc, "set");
+        // Read-only inherited fields may suppress descriptor assignments.
+        if (!out.isAccessor && !hasOwn(desc, "value") && !hasOwn(desc, "writable")) {
+          out.unreadable = true;
+          return out;
+        }
       }
       if (!out.isAccessor) out.value = value;
     }
@@ -607,8 +608,8 @@ const slotBootstrapJS = `(function(takePendingErr) {
     recordError: recordError,
     listHistory: listHistory,
     regexpParts: regexpParts,
-    mapSize: collectionSize(Map.prototype),
-    setSize: collectionSize(Set.prototype),
+    mapSize: lookupGetter(Map.prototype, "size"),
+    setSize: lookupGetter(Set.prototype, "size"),
     safeGetOwnDesc: safeGetOwnDesc,
     safeOwnNames: safeOwnNames
   };

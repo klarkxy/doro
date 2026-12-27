@@ -1507,7 +1507,9 @@ func (m *Manager) Close() error {
 			} else {
 				m.releaseHotSlotLocked(s)
 			}
-			if m.store != nil && s.pendingPersist != nil && (s.state == StateArchived || (s.state == StateHot && s.closing)) {
+			// A detached save is still valid if both Save and physical Close
+			// failed. Only a newer save, reset or terminal delete supersedes it.
+			if m.store != nil && s.state != StateClosed && s.pendingPersist != nil {
 				retryPersist = append(retryPersist, *s.pendingPersist)
 				s.pendingPersist = nil
 			}

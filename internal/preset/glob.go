@@ -135,10 +135,25 @@ func (p *globPage) add(path string) {
 }
 
 func (w *workspace) globDisplayPath(path, cwd string) string {
-	// A case-folded primary root and cwd can be distinct directories on
-	// macOS. Only cwd may supply relative names for an unconfined glob.
-	if !w.guard.Confined() && cwd != w.guard.PrimaryRoot() && !isWithinDir(cwd, path) {
+	// WalkDir preserves the spelling of each entry. Folded comparisons
+	// (including filepath.Rel on Windows) can merge distinct siblings.
+	if path == cwd {
+		return "."
+	}
+	sep := string(filepath.Separator)
+	if rel, ok := strings.CutPrefix(path, strings.TrimSuffix(cwd, sep)+sep); ok {
+		return filepath.ToSlash(rel)
+	}
+	if !w.guard.Confined() {
 		return filepath.ToSlash(path)
+	}
+	if runtime.GOOS == "windows" && filepath.VolumeName(cwd) == filepath.VolumeName(path) {
+		// Keep the exact sibling name without exposing an absolute path.
+		from, to := splitPathComponents(cwd), splitPathComponents(path)
+		for len(from) > 0 && len(to) > 0 && from[0] == to[0] {
+			from, to = from[1:], to[1:]
+		}
+		return strings.TrimSuffix(strings.Repeat("../", len(from))+strings.Join(to, "/"), "/")
 	}
 	return w.guard.displayPath(path, cwd)
 }
@@ -170,10 +185,10 @@ func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat str
 		var err error
 		walkRoot, disp, hops, err = w.guard.resolvePathFrom(activeCWD, basePrefix, true)
 		if errors.Is(err, errPathInspection) {
-			// The raw prefix is checked even when the resolved target differs.
-			// Only an allowlist on that unknown target could override a denial.
+			// A known hop or the raw prefix can already exclude the branch.
+			// Only an allowlist on the unknown target could override a denial.
 			if excluded || (len(w.guard.allowed) == 0 &&
-				errors.Is(w.guard.CheckOperation(PathOpList, basePrefix, "", ""), ErrPathGuardDenied)) {
+				errors.Is(w.guard.CheckOperationWithHops(PathOpList, basePrefix, "", "", hops), ErrPathGuardDenied)) {
 				return nil
 			}
 			page.unknown = "ioError"

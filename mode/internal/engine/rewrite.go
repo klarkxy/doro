@@ -396,10 +396,9 @@ func rewriteBindingToDef(pos file.Idx, binding *ast.Binding, isConst bool) ast.S
 	}
 
 	return &ast.ExpressionStatement{
-		Expression: &ast.AwaitExpression{
-			Await:    pos,
-			Argument: call,
-		},
+		// This await is introduced after the source traversal. It can
+		// resume behind a subscriber that already stopped the turn.
+		Expression: guardAwait(&ast.AwaitExpression{Await: pos, Argument: call}),
 	}
 }
 

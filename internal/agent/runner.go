@@ -56,6 +56,7 @@ type ExecRequest struct {
 
 // ExecResult describes the structured outcome returned by a Runner.
 type ExecResult struct {
+	BackgroundWarnings
 	SessionID               string
 	Index                   int64
 	VMGeneration            int
@@ -184,6 +185,7 @@ func (r *SessionRunner) Execute(ctx context.Context, req ExecRequest) (ExecResul
 		BackgroundLogs:          res.BackgroundLogs,
 		BackgroundLogsTruncated: res.BackgroundLogsTruncated,
 		BackgroundLogsDropped:   res.BackgroundLogsDropped,
+		BackgroundWarnings:      BackgroundWarningsFrom(res),
 		StatePartial:            res.StatePartial,
 		SessionClosed:           sessClosed,
 	}

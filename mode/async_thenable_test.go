@@ -459,3 +459,40 @@ func TestSilentThenablesDoNotKeepQueueAlive(t *testing.T) {
 		t.Fatalf("pending thenables starved a timer: %+v err=%v", got, err)
 	}
 }
+
+func TestCrossTurnSubscriberQueueOrder(t *testing.T) {
+	for _, tc := range []struct{ name, first, second, settle, want string }{
+		{"adoption follows sibling",
+			`return {get then() { seen.push("get"); return r => { seen.push("adopt"); r(1) } }}`,
+			`const b = source.then(() => { seen.push("second"); return 2 });`,
+			`release();`, "2|first|get|second|adopt"},
+		{"later native job",
+			`return 1`,
+			`let finish; const b = new Promise(r => { finish = r });`,
+			`release(); finish({then(r) { seen.push("native"); r(2) }});`, "1|first|native"},
+		{"later custom constructor",
+			`return 1`,
+			`source.constructor = { [Symbol.species]: Promise };
+			const b = source.then(() => { seen.push("custom"); return 2 });`,
+			`release();`, "1|first|custom"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := catalogSession(t, nil)
+			for _, code := range []string{
+				`let release; const seen = [], source = new Promise(r => { release = r });
+				const a = source.then(() => { seen.push("first"); ` + tc.first + ` });`,
+				tc.second + `const winner = Promise.race([a,b]);`,
+			} {
+				if _, err := s.Submit(t.Context(), mode.Request{Code: code, Timeout: time.Second}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := s.Submit(t.Context(), mode.Request{
+				Code: tc.settle + `[await winner, ...seen].join("|")`, Timeout: time.Second,
+			})
+			if err != nil || got.Value != tc.want || len(got.BackgroundLogs) != 0 {
+				t.Fatalf("got %v, want %s, logs=%v, err=%v", got.Value, tc.want, got.BackgroundLogs, err)
+			}
+		})
+	}
+}

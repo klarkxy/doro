@@ -50,7 +50,19 @@ func exampleLookup(t *testing.T, description string, product exampleProduct, cal
 	server := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
 		return srv
 	}, nil))
-	t.Cleanup(server.Close)
+	t.Cleanup(func() {
+		server.Close()
+		// In the offline case the listener is already gone, so the client
+		// cannot DELETE its session. Close any remaining SDK readers here.
+		for session := range srv.Sessions() {
+			if err := session.Close(); err != nil {
+				t.Errorf("close example session: %v", err)
+			}
+		}
+		for range srv.Sessions() {
+			t.Error("example MCP session still registered after cleanup")
+		}
+	})
 	return server
 }
 
@@ -93,11 +105,16 @@ func (ws exampleWorkspace) startMCP(t *testing.T, args ...string) *exampleMCP {
 	}
 }
 
-func (m *exampleMCP) checkSummary(module, term string) {
+func (m *exampleMCP) checkSummary(module, term string, exclude ...string) {
 	m.t.Helper()
 	for _, summary := range []string{m.description, m.instructions} {
 		_, tail, found := strings.Cut(summary, module+" [")
 		words, _, complete := strings.Cut(tail, "]")
+		for _, other := range exclude {
+			if strings.Contains(words, other) {
+				m.t.Fatalf("%s wrongly advertises %q: %s", module, other, summary)
+			}
+		}
 		if !found || !complete || !strings.Contains(words, term) || !strings.Contains(summary, "help.search") {
 			m.t.Fatalf("missing %s task term %q before first call: %s", module, term, summary)
 		}
@@ -174,8 +191,8 @@ func startBasket(t *testing.T, ws exampleWorkspace, args ...string) (*exampleMCP
 		}
 	}
 	m := ws.startMCP(t, append(args, "--mcp-server", "q7="+stock.URL, "--mcp-server", "b2="+price.URL)...)
-	m.checkSummary("mcp/q7", "库存")
-	m.checkSummary("mcp/b2", "单价")
+	m.checkSummary("mcp/q7", "库存", "单价")
+	m.checkSummary("mcp/b2", "单价", "库存")
 	return m, checkCalls
 }
 
@@ -237,8 +254,10 @@ func TestExamplesMCPOffline(t *testing.T) {
 	ws := newExampleWorkspace(t, "mcp")
 	var calls atomic.Int32
 	stock := exampleLookup(t, "按商品查询库存", exampleProduct{Available: 4}, &calls)
-	m := ws.startMCP(t, "--preset", "readonly", "--mcp-server", "q7="+stock.URL)
-	m.checkSummary("mcp/q7", "库存")
+	price := exampleLookup(t, "按商品查询单价（分）", exampleProduct{Cents: 325}, &calls)
+	m := ws.startMCP(t, "--preset", "readonly", "--mcp-server", "q7="+stock.URL, "--mcp-server", "b2="+price.URL)
+	m.checkSummary("mcp/q7", "库存", "单价")
+	m.checkSummary("mcp/b2", "单价", "库存")
 
 	// The startup snapshot still names q7. Rechecking its schema must
 	// stop discovery when the actual source has gone away.
@@ -248,7 +267,9 @@ func TestExamplesMCPOffline(t *testing.T) {
 		t.Fatalf("expected a failed directory refresh: %+v", out)
 	}
 	out = m.call("", `const page = help.search("库存");
-		page.partial && !page.matches.some(item => item.status === "listed")`, nil)
+		const price = help.search("单价");
+		page.partial && !page.matches.some(item => item.status === "listed") &&
+			price.matches.some(item => item.module === "mcp/b2" && item.status === "listed")`, nil)
 	if out.Status != "completed" || out.Result != true || calls.Load() != 0 {
 		t.Fatalf("offline source still usable: calls=%d, %+v", calls.Load(), out)
 	}

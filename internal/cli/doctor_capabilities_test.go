@@ -572,3 +572,14 @@ func TestDoctorCLIInjectedCredentials(t *testing.T) {
 		t.Fatalf("doctor disagrees with MCP registration: %+v, problem %q, summary bytes %d", c, problem, len(summary))
 	}
 }
+
+func TestDoctorChecksServerNamesBeforeHints(t *testing.T) {
+	app, _, _ := doctorFixture(t)
+	f := DefaultCommonFlagsForMode(ModeMCP)
+	f.MCPServers = []string{"private=stdio:first", "private=stdio:second"}
+	f.MCPHints = []MCPHint{{Server: "private", Tool: "lookup", Description: "stock"}}
+	problem := app.doctorMCPSettings(f, MCPPoolFlags{})
+	if !strings.Contains(problem, "unique") || strings.Contains(problem, "mcp_hints") || strings.Contains(problem, "private") {
+		t.Fatalf("duplicate server reported as an unrelated failure: %q", problem)
+	}
+}

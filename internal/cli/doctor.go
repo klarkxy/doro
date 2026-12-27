@@ -13,6 +13,7 @@ import (
 
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/mcpserver"
+	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -180,6 +181,9 @@ func (a *App) doctorMCPSettings(common CommonFlags, pool MCPPoolFlags) string {
 	common.MaxSessions = pool.MaxHotVMs
 	if common.MaxSessions == 0 { // unlimited, but Validate requires a positive legacy limit
 		common.MaxSessions = mcpserver.DefaultMaxHotVMs
+	}
+	if _, err := preset.ParseMCPServerSpecs(common.MCPServers); err != nil {
+		return "Check downstream declarations and use a unique name for each MCP server."
 	}
 	if err := validateMCPHints(common.MCPHints, common.MCPServers); err != nil {
 		return "Check mcp_hints. Use a configured MCP server, unique tool names and public keywords."

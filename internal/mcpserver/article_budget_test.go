@@ -232,3 +232,47 @@ func TestMCPDebugRequestOutcomes(t *testing.T) {
 		}
 	}
 }
+
+// Input validation errors are returned to the caller with their original
+// context, but their path and value are just as private as the input map.
+func TestMCPDebugInputValidation(t *testing.T) {
+	if !debuglog.Enabled {
+		t.Skip("requires -tags debug")
+	}
+	const key = "private-key-926"
+	const unsafe = int64(9007199254741028)
+	path := filepath.Join(t.TempDir(), "invalid-input.jsonl")
+	rec := debuglog.Open(path, debuglog.Meta{Mode: "mcp"}, nil)
+	defer rec.Close()
+	c := recordingClient(t, rec, func(s string) string { return s })
+	for _, session := range []string{"", "named"} {
+		_, out, err := c.srv.handleRunCode(t.Context(), nil, RunCodeInput{
+			Session: session, Code: "42", Inputs: map[string]any{key: unsafe},
+		})
+		if err != nil || out.Status != "invalid_input" || out.Error == nil ||
+			!strings.Contains(out.Error.Message, key) {
+			t.Fatalf("expected a detailed invalid_input for %q, got %+v, %v", session, out.Error, err)
+		}
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(data, []byte(key)) || bytes.Contains(data, []byte("9007199254741028")) {
+		t.Fatal("input validation copied the private path or value to the debug log")
+	}
+	lines := bytes.Split(bytes.TrimSpace(data), []byte("\n"))
+	if len(lines) != 2 {
+		t.Fatalf("want two diagnostic records, got %d", len(lines))
+	}
+	for _, line := range lines {
+		var row debuglog.Record
+		if err := json.Unmarshal(line, &row); err != nil || row.Status != "invalid_input" ||
+			!row.IsError || row.Profile == nil || row.ErrorMessage != "invalid input" {
+			t.Fatalf("missing safe validation diagnostic: %v", err)
+		}
+	}
+}

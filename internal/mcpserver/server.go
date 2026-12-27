@@ -1003,6 +1003,12 @@ func (s *Server) recordRunCode(start *debuglog.Timer, in RunCodeInput, out RunCo
 	if out.Error != nil {
 		ev.ErrorStatus = string(out.Error.Status)
 		ev.ErrorMessage = out.Error.Message
+		// Input validation can echo arbitrary property paths and numbers.
+		// Keep the detailed response for the caller only. A timeout rejected
+		// before dispatch has no VM error and never inspects the input map.
+		if out.Error.Status == mode.StatusInvalidInput && out.Error.Cause != nil {
+			ev.ErrorMessage = "invalid input"
+		}
 		ev.ErrorFilename = out.Error.Filename
 		ev.ErrorLine = out.Error.Line
 		ev.ErrorColumn = out.Error.Column

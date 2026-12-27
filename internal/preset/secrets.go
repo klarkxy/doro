@@ -303,6 +303,25 @@ func (s *SecretScrubber) RedactPreviewEdge(text string, tail bool) (string, bool
 }
 
 func redactPreviewRange(text string, lo, hi int, vals []string) (string, bool) {
+	out, changed := maskPreviewRange(text, lo, hi, vals)
+	if !changed {
+		return out, false
+	}
+	// Only a literal containing a mask byte can be created by a replacement.
+	// Each subsequent pass merges overlaps in the new coordinates and
+	// strictly shrinks the field (MinRedactSecretLen > len(SecretMask)).
+	for _, key := range vals {
+		if strings.Contains(key, "*") {
+			for changed {
+				out, changed = maskPreviewRange(out, 0, len(out), vals)
+			}
+			break
+		}
+	}
+	return out, true
+}
+
+func maskPreviewRange(text string, lo, hi int, vals []string) (string, bool) {
 	// Distinguish adjacent matches (one mask each) from overlaps (a
 	// single mask), independent of the order in which keys are visited.
 	const (
@@ -345,9 +364,7 @@ func redactPreviewRange(text string, lo, hi int, vals []string) (string, bool) {
 			out.WriteString(SecretMask)
 		}
 	}
-	// The mask itself can complete another registered literal. Apply the
-	// ordinary replacement order using the same snapshot as the raw guard.
-	return redactLiterals(out.String(), vals), true
+	return out.String(), true
 }
 
 // RedactPreservingLines replaces every registered secret in text with "***"

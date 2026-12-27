@@ -693,8 +693,9 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 			}
 			return buildToolResult(out, true)
 		}
-		notice := s.redactString(appendTruncationHint("", subRes))
-		out := buildRunCodeOutput("", subRes.SessionID, subRes.VMGeneration, subRes.Result, false, notice)
+		out := buildRunCodeOutput("", subRes.SessionID, subRes.VMGeneration, subRes.Result, false, "")
+		applyResultHints(&out, subRes)
+		out.Notice = s.redactString(out.Notice)
 		out.SessionClosed = true
 		if debuglog.Enabled && s.debugRec != nil {
 			s.recordRunCode(start, in, out, err != nil)
@@ -805,8 +806,6 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 		notice = fmt.Sprintf("Execution stopped mid-turn (%s); partial state may have changed, and named session %q and its variables were preserved.", subRes.Result.Status, key.Name)
 	}
 
-	notice = appendTruncationHint(notice, subRes)
-
 	out := buildRunCodeOutput(key.Name, subRes.SessionID, subRes.VMGeneration, subRes.Result, rebuilt, notice)
 	if subRes.ResetAfterTurn && subRes.State == host.StateHot {
 		// The previous VM may have been destroyed by a hard interrupt.
@@ -823,7 +822,9 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 		} else if !strings.Contains(err.Error(), out.Error.Message) || err.Error() != out.Error.Error() {
 			// Preserve post-turn host errors (e.g. failed scheduled reset/close) alongside JS errors.
 			if strings.Contains(err.Error(), "\n") {
-				suffix := s.redactString(fmt.Sprintf("Post-turn session cleanup error: %v", err))
+				// A joined error repeats the original VM hint, which may have expired.
+				cleanup := strings.TrimPrefix(err.Error(), out.Error.Error()+"\n")
+				suffix := s.redactString("Post-turn session cleanup error: " + cleanup)
 				if out.Notice == "" {
 					out.Notice = suffix
 				} else {
@@ -832,6 +833,7 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 			}
 		}
 	}
+	applyResultHints(&out, subRes)
 	out.Notice = s.redactString(out.Notice)
 	if debuglog.Enabled && s.debugRec != nil {
 		s.recordRunCode(start, in, out, err != nil)

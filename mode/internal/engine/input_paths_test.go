@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
+	"weak"
 
 	"github.com/dop251/goja"
+	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
 func expectInputPath(t *testing.T, err, category, cause error, path string) {
@@ -82,4 +85,55 @@ func TestExtractedPaths(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(args, want) {
 		t.Fatalf("arguments: %#v %v", args, err)
 	}
+}
+
+func TestNativeDocsReleaseDeletedNestedExports(t *testing.T) {
+	reg := modules.NewStaticRegistry(nil)
+	fn := NewSyncFunc("tools.run", func(context.Context, []any) (any, error) { return nil, nil })
+	if err := reg.RegisterNative("tools", map[string]any{
+		"run": fn, "nested": []any{map[string]any{"run": fn}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := modules.Resolve(reg, "", "", "tools")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm := goja.New()
+	r := &Runtime{}
+	r.modLoader = newModuleLoader(r, reg, modules.Limits{}, nil)
+	exports := r.modLoader.loadNative(vm, resolved).ToObject(vm)
+	if err := vm.Set("tools", exports); err != nil {
+		t.Fatal(err)
+	}
+	top, ok := r.lookupHostDoc(exports.Get("run").(*goja.Object))
+	if !ok || top.exports != exports || top.member != "run" {
+		t.Fatal("lost top-level binding")
+	}
+	nested := exports.Get("nested").ToObject(vm).Get("0").ToObject(vm)
+	doc, ok := r.lookupHostDoc(nested.Get("run").(*goja.Object))
+	if !ok || !doc.Native || doc.exports != nil || doc.member != "" {
+		t.Error("nested functions need their own help but no module owner")
+	}
+	if _, err := vm.RunString(`
+		tools.nested[0].data = {payload: "script data"}
+		tools.nested[0].run.parent = tools.nested[0]
+		delete tools.nested
+	`); err != nil {
+		t.Fatal(err)
+	}
+	ref := weak.Make(nested.Get("data").ToObject(vm))
+	for range 3 {
+		runtime.GC()
+		if ref.Value() == nil {
+			break
+		}
+	}
+	if ref.Value() != nil {
+		t.Error("the deleted export still retains script data")
+	}
+	if doc, ok := r.lookupHostDoc(exports.Get("run").(*goja.Object)); !ok || doc != top {
+		t.Error("live export lost its help after collection")
+	}
+	runtime.KeepAlive(vm)
 }

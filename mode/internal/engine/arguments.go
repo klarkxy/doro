@@ -32,32 +32,53 @@ func (s *jsExtractState) fail(cause error, path valuePath, msg string) error {
 // Keep the full path on InputError for the host. Object keys in JS arguments
 // may themselves be private paths or credentials, so only show indices in JS.
 func argumentMessage(err error) string {
-	if detail, ok := err.(*InputError); ok && detail.Path != "" {
-		indices, _, _ := strings.Cut(detail.Path, ".")
-		return trimToUTF8Bytes(indices, 64) + ": " + detail.Message
-	}
-	return err.Error()
+	// An outer error may already have redacted the message (for example,
+	// when forwarding another session's failure). Only shorten paths in
+	// its public text. Never rebuild the message from the private cause.
+	return hideArgumentPaths(err.Error(), err, make(map[string]int))
 }
 
-// Goja makes the GoError's value and its exported methods callable from JS.
-// Only restore the cause on the Go side, never via a JS-visible Unwrap.
-type argumentFailure struct {
-	message string
-	cause   error
-}
-
-func (e *argumentFailure) Error() string { return e.message }
-
-func hostArgumentCause(err error) error {
-	switch e := err.(type) {
-	case *argumentFailure:
-		return e.cause
-	case *goja.Exception:
-		if failure, ok := e.Unwrap().(*argumentFailure); ok {
-			return errors.Join(e, failure.cause)
+// errors.As stops at the first match, but joined errors may display several
+// private paths. Strip each one without formatting the underlying errors.
+func hideArgumentPaths(msg string, err error, covered map[string]int) string {
+	for err != nil {
+		switch e := err.(type) {
+		case *InputError:
+			if e == nil || e.Path == "" {
+				return msg
+			}
+			indices, _, private := strings.Cut(e.Path, ".")
+			prefix := e.Path + ": "
+			if private {
+				// ReplaceAll handles repeated paths in one pass. Account
+				// for each match just once across the joined errors.
+				if covered[prefix] > 0 {
+					covered[prefix]--
+					return msg
+				}
+				n := strings.Count(msg, prefix)
+				if n == 0 {
+					// A redactor may have changed part of the path. Keys
+					// can contain ": " and newlines, so don't guess its end.
+					return "invalid argument (input path omitted)"
+				}
+				if n > 1 {
+					covered[prefix] = n - 1
+				}
+			}
+			return strings.ReplaceAll(msg, prefix, trimToUTF8Bytes(indices, 64)+": ")
+		case *goja.Exception, *exceptionCause, *hostErrorBranch:
+			return msg
+		case interface{ Unwrap() []error }:
+			for _, child := range e.Unwrap() {
+				msg = hideArgumentPaths(msg, child, covered)
+			}
+			return msg
+		default:
+			err = errors.Unwrap(err)
 		}
 	}
-	return err
+	return msg
 }
 
 const maxArgumentBytes = 512
@@ -95,14 +116,14 @@ func BoundArgumentDiagnostic(original, redacted string) string {
 
 // Reserve space for Goja's longer error prefix and the complete help call.
 // Redact unquoted fields first so escaping or clipping cannot split a secret.
-func (r *Runtime) argumentDiagnostic(fn *HostFunc, name, action string, err error, native bool) string {
+func (r *Runtime) argumentDiagnostic(fn *HostFunc, name, action string, err error, obj *goja.Object) string {
 	const budget = maxArgumentBytes - len("TypeError: ")
 	body := argumentMessage(err)
 	if r.redact != nil {
 		name = r.redact(name)
 		body = r.redact(body)
 	}
-	hint := r.argumentHint(fn, name, native)
+	hint := r.argumentHint(fn, name, obj)
 	name, _ = truncateUTF8(strings.ToValidUTF8(name, "\uFFFD"), 96)
 	quoted := strconv.Quote(name)
 	// Escape sequences can expand even a short name beyond its share.

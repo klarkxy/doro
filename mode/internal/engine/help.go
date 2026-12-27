@@ -545,25 +545,40 @@ func (r *Runtime) enrichRuntimeError(ev *EvalError) {
 	}
 	if hint := r.runtimeHint(ev.Message); hint != "" {
 		ev.Message += " (hint: " + r.boundedHint(hint, maxHintBytes) + ")"
+		ev.HintAdded = true
 	}
 }
 
 // A diagnostic name alone need not identify a public export. Only link to a
 // catalog entry when it is the same callable, including calls via a facade.
-func (r *Runtime) argumentHint(fn *HostFunc, name string, native bool) string {
+func (r *Runtime) argumentHint(fn *HostFunc, name string, obj *goja.Object) string {
 	module, member, ok := strings.Cut(name, ".")
 	visible, listed := false, false
 	if ok && name == fn.Name() && len(name) <= 64 && utf8.ValidString(name) &&
 		modules.ValidCatalogName(module) && !strings.Contains(module, ":") {
 		visible, listed = r.modLoader.argumentTarget(module, member, fn)
 	}
-	if listed {
+	// Input docs are evicted by JS function identity, even when a script
+	// retains the closure or a later input wraps the same Go HostFunc.
+	doc, documented := r.lookupHostDoc(obj)
+	direct, candidate := !doc.Native, false
+	if !listed && visible && doc.member == member && doc.exports != nil && r.modDocs[doc.exports].Name == module {
+		direct = r.safeOwnPropDesc(r.loop.vm, doc.exports, member).value == obj
+		_, static := r.modLoader.reg.(*modules.StaticRegistry)
+		candidate = !direct && !static
+	}
+	if listed || candidate {
 		quoted := jsStringLiteral("function:" + module + ":" + member)
 		if len(quoted) <= 192 && (r.redact == nil || r.redact(quoted) == quoted) {
+			if candidate {
+				// A custom registry's catalog budget may be unknown. The ID
+				// is the original export's, not a claim that it is indexed.
+				return " (hint: if listed in the catalog, check arguments with help(" + quoted + "))"
+			}
 			return " (hint: check arguments with help(" + quoted + "))"
 		}
 	}
-	if (!native || visible) && (fn.description != "" || fn.detail != "") {
+	if documented && direct && (doc.Description != "" || doc.Detail != "") {
 		return " (hint: pass the called function to help() to inspect its arguments)"
 	}
 	return " (hint: use help() to inspect available operations)"
@@ -586,8 +601,11 @@ func isResultReference(name string) bool {
 
 func (r *Runtime) historyHint(name string) string {
 	hint := "This _n name is unavailable. Check help() for recent names."
-	if name == r.lastResultRef {
-		hint = "The latest result may still be in _. Save it before checking help() for recent names."
+	if name == r.lastResultRef && r.autoUnderscoreFn != nil {
+		auto, err := safeCallCallable(r.autoUnderscoreFn, goja.Undefined())
+		if err == nil && auto != nil && auto.ToBoolean() {
+			hint = "The latest result may still be in _. Save it before checking help() for recent names."
+		}
 	}
 	var history, restore bool
 	if window, ok := r.modLoader.reg.(globalSessionProvider); ok {

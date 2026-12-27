@@ -32,13 +32,19 @@ const maxCatalogItems = 8192
 // Count every preceding export as a possible entry. Never call Discover on
 // an error path. An unknown or excessive cost rules out a link, not help(fn).
 func (m *moduleLoader) argumentTarget(module, member string, fn *HostFunc) (visible, listed bool) {
+	// A custom registry may block even on LookupNative. Its snapshot
+	// proves module visibility alone. Check the bound export separately.
+	reg, static := m.reg.(*modules.StaticRegistry)
+	if !static {
+		return m.visibleKind(module) == "native", false
+	}
 	remaining := maxCatalogItems - len(defaultWindowBuiltins)
 	for _, info := range m.listAvailableInfos() {
 		remaining-- // module or package
 		if info.Kind != "native" || (remaining <= 0 && info.Name != module) {
 			continue
 		}
-		mod, ok := modules.ReadOnlyNative(m.reg, info.Name)
+		mod, ok := modules.ReadOnlyNative(reg, info.Name)
 		if !ok || mod == nil {
 			continue
 		}

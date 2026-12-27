@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"weak"
 
 	"github.com/dop251/goja"
 )
@@ -172,11 +173,11 @@ func (h *HostFunc) validateArityAndCustom(args []any) (err error) {
 				}
 			}
 		}()
-		if vErr := h.validateArgs(args); vErr != nil {
+		if vErr := safeHostError(h.validateArgs(args)); vErr != nil {
 			return &InputError{
 				Category: ErrInvalidArgument,
 				Cause:    vErr,
-				Message:  vErr.Error(),
+				Message:  argumentMessage(vErr),
 			}
 		}
 	}
@@ -291,21 +292,35 @@ func (r *Runtime) BindNativeExports(vm *goja.Runtime, moduleName string, exports
 	if err != nil {
 		return nil, err
 	}
-	return r.materializeObject(vm, prepared.entries, rootValuePath(fmt.Sprintf("module %q", moduleName)), true), nil
+	path := rootValuePath(fmt.Sprintf("module %q", moduleName))
+	return r.materializeObject(vm, prepared.entries, path, objectBinding{native: true, moduleRoot: true}), nil
 }
 
 func (r *Runtime) materializeInputs(vm *goja.Runtime, prepared *preparedObject) *goja.Object {
 	if prepared == nil {
 		return vm.NewObject()
 	}
-	return r.materializeObject(vm, prepared.entries, rootValuePath("inputs"), false)
+	return r.materializeObject(vm, prepared.entries, rootValuePath("inputs"), objectBinding{})
 }
 
-func (r *Runtime) materializeObject(vm *goja.Runtime, entries []preparedEntry, path valuePath, isNative bool) *goja.Object {
+// A nested native function has help of its own, but only the exports
+// object itself owns catalog members.
+type objectBinding struct {
+	native, moduleRoot bool
+}
+
+func (r *Runtime) materializeObject(vm *goja.Runtime, entries []preparedEntry, path valuePath, binding objectBinding) *goja.Object {
 	obj := vm.NewObject()
 	for _, entry := range entries {
 		childPath := path.field(entry.key)
-		jsVal := r.materializeValue(vm, entry.val, childPath, isNative)
+		jsVal := r.materializeValue(vm, entry.val, childPath, binding.native)
+		if binding.moduleRoot && entry.val.kind == kindHostFunc {
+			// Retain the original binding without re-reading JS or the registry.
+			fn := weak.Make(jsVal.(*goja.Object))
+			doc := r.nativeHostDocs[fn]
+			doc.exports, doc.member = obj, entry.key
+			r.nativeHostDocs[fn] = doc
+		}
 		// DefineDataProperty installs an own data property even for keys like "__proto__",
 		// preventing prototype-chain mutation.
 		_ = obj.DefineDataProperty(entry.key, jsVal, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
@@ -332,7 +347,7 @@ func (r *Runtime) materializeValue(vm *goja.Runtime, pv preparedValue, path valu
 		}
 		return vm.NewArray(elems...)
 	case kindObject:
-		return r.materializeObject(vm, pv.objVal, path, isNative)
+		return r.materializeObject(vm, pv.objVal, path, objectBinding{native: isNative})
 	case kindHostFunc:
 		return r.wrapHostFunc(vm, pv.fnVal, string(path), isNative)
 	default:
@@ -342,12 +357,14 @@ func (r *Runtime) materializeValue(vm *goja.Runtime, pv preparedValue, path valu
 
 func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNative bool) goja.Value {
 	name := hf.displayName(path)
+	var fnObj *goja.Object
 	hostError := func(err error) *goja.Object {
+		err = safeHostError(err)
 		if errors.Is(err, ErrInvalidArgument) {
-			msg := r.argumentDiagnostic(hf, name, "failed", err, isNative)
-			return vm.NewGoError(&argumentFailure{message: msg, cause: err})
+			msg := r.argumentDiagnostic(hf, name, "failed", err, fnObj)
+			return newHostFailure(vm, msg, err)
 		}
-		return vm.NewGoError(fmt.Errorf("host function %q failed: %w", name, err))
+		return newGoError(vm, fmt.Errorf("host function %q failed: %w", name, err))
 	}
 	fnVal := vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		args, valErr := extractJSArgs(vm, r.objectProto, call.Arguments, r.inputLimits)
@@ -362,7 +379,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 		}
 
 		if valErr != nil {
-			jsErr := vm.NewTypeError("%s", r.argumentDiagnostic(hf, name, "invalid argument", valErr, isNative))
+			jsErr := vm.NewTypeError("%s", r.argumentDiagnostic(hf, name, "invalid argument", valErr, fnObj))
 			if hf.sync {
 				panic(jsErr)
 			}
@@ -456,15 +473,14 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 
 		return vm.ToValue(promise)
 	})
-	if fnObj, ok := fnVal.(*goja.Object); ok {
-		r.recordHostDoc(fnObj, hostDoc{
-			Name:        name,
-			Description: hf.description,
-			Detail:      hf.detail,
-			Sync:        hf.sync,
-			Native:      isNative,
-		})
-	}
+	fnObj, _ = fnVal.(*goja.Object)
+	r.recordHostDoc(fnObj, hostDoc{
+		Name:        name,
+		Description: hf.description,
+		Detail:      hf.detail,
+		Sync:        hf.sync,
+		Native:      isNative,
+	})
 	return fnVal
 }
 

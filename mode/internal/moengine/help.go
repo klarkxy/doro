@@ -2,6 +2,7 @@ package moengine
 
 import (
 	"fmt"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -336,6 +337,10 @@ func (r *Runtime) formatLoadedModuleHelp(vm *moejs.Runtime, obj *moejs.Object, m
 	if obj == rlm.Global {
 		return b.String() + "[globalThis]"
 	}
+	if obj.Class() == moejsengine.ClassTypedArray {
+		r.writeSafeTypedArray(vm, &b, obj)
+		return boundedHelp(strings.TrimRight(b.String(), "\n"), "Try dir(value) or help(fn).")
+	}
 	scope := r.getScope(r.loop.CurrentExecScope())
 	raw, count, _ := r.safeOwnPropKeys(vm, obj, maxCatalogItems)
 	names := raw[:0]
@@ -457,6 +462,10 @@ func (r *Runtime) writeSafeInspect(vm *moejs.Runtime, b *strings.Builder, v moej
 		defer delete(visiting, obj)
 
 		cls := obj.ClassName()
+		if obj.Class() == moejsengine.ClassTypedArray {
+			r.writeSafeTypedArray(vm, b, obj)
+			return
+		}
 		if obj.Class() == moejsengine.ClassArray {
 			rawLen, ok := r.safeArrayLength(vm, obj)
 			if !ok {
@@ -572,6 +581,49 @@ func (r *Runtime) writeSafeInspect(vm *moejs.Runtime, b *strings.Builder, v moej
 		return
 	}
 	b.WriteString(safeValueString(v))
+}
+
+func (r *Runtime) writeSafeTypedArray(vm *moejs.Runtime, b *strings.Builder, obj *moejs.Object) {
+	name := "TypedArray"
+	if proto := obj.Proto(); proto != nil && !isJSProxy(proto) {
+		ctor := r.safeOwnPropDesc(vm, proto, "constructor")
+		if ctor.exists && !ctor.isAccessor && ctor.value.IsObject() && !isJSProxy(ctor.value.AsObject()) {
+			if fnName := r.safeFuncName(vm, ctor.value.AsObject()); fnName != "" {
+				name = fnName
+			}
+		}
+	}
+	elems, ok := obj.TypedArrayElements()
+	if !ok {
+		b.WriteString(name + " []")
+		return
+	}
+	rv := reflect.ValueOf(elems)
+	total := rv.Len()
+	if total == 0 {
+		b.WriteString(name + " []")
+		return
+	}
+	b.WriteString(name + " [ ")
+	limit := min(total, maxHelpItems)
+	shown := 0
+	for i := range limit {
+		if b.Len() >= maxHelpBytes {
+			break
+		}
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		fmt.Fprintf(b, "%v", rv.Index(i).Interface())
+		shown++
+	}
+	if total > shown {
+		if shown > 0 {
+			b.WriteString(", ")
+		}
+		fmt.Fprintf(b, "... %d more items (inspect a slice)", total-shown)
+	}
+	b.WriteString(" ]")
 }
 
 func (r *Runtime) safeTypeSummary(vm *moejs.Runtime, v moejs.Value) string {

@@ -9,28 +9,60 @@ import (
 	"weak"
 
 	"github.com/MoeForge/moejs"
+	moejsengine "github.com/MoeForge/moejs/engine"
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
-// discardedReloadLoops maps EventLoops that have rolled back a module reload
-// to a weak pointer to their owning Runtime (cleaned up on GC), so
-// reloadAborted never acquires l.mu (which scheduleTimer / jsSetImmediate /
-// scheduleCallback already hold) and never retains closed Runtimes/EventLoops.
-var discardedReloadLoops sync.Map // map[weak.Pointer[EventLoop]]weak.Pointer[Runtime]
+// discardedReloadState tracks virtual module IDs whose reload attempt rolled
+// back on a given EventLoop (weak-keyed with GC cleanup so closed loops are
+// never retained and reloadAborted never acquires l.mu).
+type discardedReloadState struct {
+	mu      sync.RWMutex
+	modules map[string]struct{}
+}
 
-func markReloadDiscarded(l *EventLoop, rt *Runtime) {
-	if l == nil || rt == nil {
+func (s *discardedReloadState) add(id string) {
+	if id == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.modules == nil {
+		s.modules = make(map[string]struct{})
+	}
+	s.modules[id] = struct{}{}
+	s.mu.Unlock()
+}
+
+func (s *discardedReloadState) has(id string) bool {
+	if s == nil || id == "" {
+		return false
+	}
+	s.mu.RLock()
+	_, ok := s.modules[id]
+	s.mu.RUnlock()
+	return ok
+}
+
+var discardedReloadLoops sync.Map // map[weak.Pointer[EventLoop]]*discardedReloadState
+
+func markReloadDiscarded(l *EventLoop, moduleIDs ...string) {
+	if l == nil {
 		return
 	}
 	wp := weak.Make(l)
-	if _, loaded := discardedReloadLoops.LoadOrStore(wp, weak.Make(rt)); !loaded {
+	val, loaded := discardedReloadLoops.LoadOrStore(wp, &discardedReloadState{})
+	if !loaded {
 		runtime.AddCleanup(l, func(key weak.Pointer[EventLoop]) {
 			discardedReloadLoops.Delete(key)
 		}, wp)
 	}
+	st := val.(*discardedReloadState)
+	for _, id := range moduleIDs {
+		st.add(id)
+	}
 }
 
-func discardedReloadRuntime(l *EventLoop) *Runtime {
+func getDiscardedReloadState(l *EventLoop) *discardedReloadState {
 	if l == nil {
 		return nil
 	}
@@ -38,7 +70,7 @@ func discardedReloadRuntime(l *EventLoop) *Runtime {
 	if !ok {
 		return nil
 	}
-	return v.(weak.Pointer[Runtime]).Value()
+	return v.(*discardedReloadState)
 }
 
 type reloadAttempt struct {
@@ -51,6 +83,19 @@ type reloadAttempt struct {
 	// settle before the synchronous initializer commits or rolls back.
 	pending      map[int64]int
 	privateReads []resolveKey
+	candidateIDs []string
+}
+
+// trackPendingCall records an async HostFunc call started during an active
+// reload so rollback can transfer its pending count via abandonReloadCalls.
+func (a *reloadAttempt) trackPendingCall(scopeID int64) {
+	if a == nil {
+		return
+	}
+	if a.pending == nil {
+		a.pending = make(map[int64]int)
+	}
+	a.pending[scopeID]++
 }
 
 // Called on the loop only (possibly with l.mu already held). Reactions can still
@@ -61,18 +106,22 @@ func (l *EventLoop) reloadAborted() bool {
 	if owner != nil && owner.aborted.Load() {
 		return true
 	}
-	// Untracked native continuations (such as dynamic eval/Function native
-	// await) run during ReleaseJobs after clearExecScopeForDrain() with an
-	// unattributed execScope while a foreground turn is live in rt.scopes.
-	// Using rt.scopeMu (leaf lock, never held across l.mu) distinguishes
-	// ReleaseJobs during an active turn from unscoped RunOnLoop background jobs.
-	if l.execScope == (asyncScope{}) {
-		if rt := discardedReloadRuntime(l); rt != nil {
-			rt.scopeMu.RLock()
-			hasLive := len(rt.scopes) > 0
-			rt.scopeMu.RUnlock()
-			if hasLive {
-				return true
+	// Untracked native continuations created via dynamic eval/Function inside a
+	// rolled-back reload candidate resume during ReleaseJobs with an unattributed
+	// execScope. Inspect the live interpreter stack (pure Go, getter-free via
+	// NewError/ErrorData) to gate only unattributed async frames whose source
+	// matches a rolled-back candidate module, without ever blocking unrelated
+	// unscoped RunOnLoop background jobs (even while a foreground turn awaits).
+	if l.execScope == (asyncScope{}) && l.realm != nil {
+		if st := getDiscardedReloadState(l); st != nil {
+			errObj := l.realm.NewError(moejsengine.KindError, "")
+			if ed := errObj.ErrorData(); ed != nil {
+				for _, f := range ed.Frames() {
+					code := f.Code()
+					if code != nil && code.Async && code.Source != nil && st.has(code.Source.Name) {
+						return true
+					}
+				}
 			}
 		}
 	}
@@ -164,7 +213,7 @@ func (m *moduleLoader) replaceModule(vm *moejs.Runtime, key resolveKey, resolved
 		m.reload = nil
 		loop.execScope.reload = previous
 		if !committed {
-			markReloadDiscarded(loop, m.rt)
+			markReloadDiscarded(loop, append(attempt.candidateIDs, resolved.ID)...)
 			attempt.owner.aborted.Store(true)
 			attempt.owner.cancelHostCalls()
 			loop.abandonReloadCalls(attempt.pending)

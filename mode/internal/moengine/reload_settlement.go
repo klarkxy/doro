@@ -8,12 +8,13 @@ import (
 // Wrap Promise.prototype.then after promiseReactionJS so subscriptions created
 // during an active or rolled-back module reload scope both their reaction
 // handlers and the derived promise's settlement (including species constructors
-// and synchronous thenable getters) to the reload owner without leaking across
-// unrelated microtasks.
+// and synchronous thenable getters) to the reload owner while still delegating
+// through promiseReactionJS's tracked then (preserving pendingSubs / dropJobs
+// recovery and tracked thenable assimilation).
 const reloadThenJS = `
   const BasePromise = Promise;
   const species = Symbol.species;
-  const nativeThen = uncurryThis(BasePromise.prototype.then);
+  const prevThen = uncurryThis(BasePromise.prototype.then);
   function makeChild(source, executor, settle) {
     const ctor = source.constructor;
     const C = (ctor === undefined ? undefined : ctor[species]) ?? BasePromise;
@@ -23,8 +24,8 @@ const reloadThenJS = `
   const then = {
     then(ok, bad) {
       "use strict";
-      if (!trackSettlement(this)) return nativeThen(this, ok, bad);
-      return subscribe(this, ok, bad, makeChild);
+      if (!trackSettlement(this)) return prevThen(this, ok, bad);
+      return subscribe(this, ok, bad, makeChild, prevThen);
     }
   }.then;
   defineProp(BasePromise.prototype, "then", makeDataDesc(then, true, false, true));
@@ -62,6 +63,7 @@ func (r *Runtime) subscribe(rlm *moejs.Realm, _ moejs.Value, args []moejs.Value)
 	okVal := moejs.Arg(args, 1)
 	badVal := moejs.Arg(args, 2)
 	childVal := moejs.Arg(args, 3)
+	prevThenVal := moejs.Arg(args, 4)
 
 	l := r.loop
 	origin := asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts, reload: l.execScope.reload}
@@ -120,6 +122,9 @@ func (r *Runtime) subscribe(rlm *moejs.Realm, _ moejs.Value, args []moejs.Value)
 			restore()
 		}
 	}()
+	if isCallable(prevThenVal) {
+		return rlm.CallObject(prevThenVal.AsObject(), moejs.Undefined(), []moejs.Value{pVal, wrapHandler(okVal), wrapHandler(badVal)})
+	}
 	return rlm.CallObject(r.promiseThen, pVal, []moejs.Value{wrapHandler(okVal), wrapHandler(badVal)})
 }
 

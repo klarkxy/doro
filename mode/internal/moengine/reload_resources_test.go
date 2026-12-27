@@ -163,7 +163,8 @@ func TestReloadRollbackAbortsOwnerAndAbandonsPendingCalls(t *testing.T) {
 			if !r.loop.beginHostCall(scopeID) {
 				return nil, errors.New("beginHostCall failed")
 			}
-			r.modLoader.reload.pending[scopeID]++
+			var tracker any = r.modLoader.reload
+			tracker.(interface{ trackPendingCall(int64) }).trackPendingCall(scopeID)
 			capturedOwner.registerHostCancel(func() {
 				cancelCount.Add(1)
 			})

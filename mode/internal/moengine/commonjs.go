@@ -568,6 +568,9 @@ func (m *moduleLoader) loadJS(vm *moejs.Runtime, resolved *modules.ResolvedModul
 	localRequire := m.makeRequireFunc(vm, entry)
 
 	// Publish partial exports for cycles and clean up only this instance.
+	if m.reload != nil {
+		m.reload.candidateIDs = append(m.reload.candidateIDs, resolved.ID)
+	}
 	m.cache[resolved.ID] = entry
 	m.loading = append(m.loading, resolved.ID)
 	defer func() {

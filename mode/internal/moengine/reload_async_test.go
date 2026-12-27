@@ -259,3 +259,74 @@ func TestReloadBackgroundOverflowRestoresUnscopedJob(t *testing.T) {
 	}
 	run(`clearInterval(handle)`)
 }
+
+func TestReloadUnscopedBackgroundJobWorksWhileForegroundTurnSuspended(t *testing.T) {
+	files := reloadFiles{"demo.js": `exports.version = 1`}
+	r := reloadRuntime(t, modules.NewStaticRegistry(files), modules.Limits{})
+	mustEval(t, r, `
+		globalThis.gate = new Promise(resolve => { globalThis.openGate = resolve })
+		require("demo")
+	`, nil)
+	files["demo.js"] = `throw Error("rollback")`
+	expectReloadError(t, r, `require.reload("demo")`, "rollback")
+
+	// Start a foreground turn suspended on await so rt.scopes is non-empty.
+	turnDone := make(chan error, 1)
+	go func() {
+		_, err := r.Eval(context.Background(), `await gate; "done"`, nil)
+		turnDone <- err
+	}()
+	// Wait until the foreground turn registers its scope.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		r.scopeMu.RLock()
+		n := len(r.scopes)
+		r.scopeMu.RUnlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// While the foreground turn is suspended, an unrelated unscoped RunOnLoop
+	// background script must NOT be blocked by the earlier reload rollback.
+	bgScript, err := moejs.CompileScript("<bg>", `globalThis.bgHandle = setInterval(() => {}, 60000)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bgDone := make(chan error, 1)
+	r.loop.RunOnLoop(func(vm *moejs.Runtime) {
+		_, err := vm.RunScript(bgScript)
+		bgDone <- err
+	})
+	if err := <-bgDone; err != nil {
+		t.Fatalf("background script failed: %v", err)
+	}
+	if n := r.loop.ActiveTimers(); n != 1 {
+		t.Fatalf("unrelated unscoped RunOnLoop timer blocked while foreground turn awaited: timers=%d, want 1", n)
+	}
+
+	// Clean up timer and finish suspended foreground turn.
+	cleanupScript, err := moejs.CompileScript("<bg>", `clearInterval(bgHandle); openGate()`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.loop.RunOnLoop(func(vm *moejs.Runtime) {
+		_, err := vm.RunScript(cleanupScript)
+		bgDone <- err
+	})
+	if err := <-bgDone; err != nil {
+		t.Fatalf("cleanup script failed: %v", err)
+	}
+	select {
+	case err := <-turnDone:
+		if err != nil {
+			t.Fatalf("foreground turn failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("foreground turn did not finish")
+	}
+	if n := r.loop.ActiveTimers(); n != 0 {
+		t.Fatalf("left %d timers after cleanup", n)
+	}
+}

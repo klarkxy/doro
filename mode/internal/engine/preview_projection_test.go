@@ -156,3 +156,32 @@ func TestSampledNumberIdentity(t *testing.T) {
 		t.Fatalf("changed getter value: %s", wire)
 	}
 }
+
+func TestSampledMixedCollectionNumbers(t *testing.T) {
+	calls := map[string]int{}
+	r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, MaxResultBytes: 192, Redact: func(s string) string {
+		switch s {
+		case "765432109876", "123456789012", "234567890123", "345678901234":
+			calls[s]++
+			if calls[s] == 1 {
+				return "*"
+			}
+		}
+		return s
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got := mustEval(t, r, `const m=new Map([[123456789012,234567890123]]);
+		const s=new Set([345678901234,7]); [765432109876,m,s,m,s]`, nil)
+	raw, _ := got.Value.(string)
+	if !got.Preview || got.Truncated || strings.Count(raw, `Map(1) { "*" => "*" }`) != 2 || strings.Count(raw, `Set(2) { "*", 7 }`) != 2 || len(calls) != 4 {
+		t.Fatalf("calls=%v result=%+v", calls, got)
+	}
+	for literal, n := range calls {
+		if n != 1 || strings.Contains(raw, literal) {
+			t.Fatalf("calls=%v text=%q", calls, raw)
+		}
+	}
+}

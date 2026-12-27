@@ -674,13 +674,19 @@ func (f *previewFormatter) writeField(obj *goja.Object, key string, depth int) {
 		f.writeMaskedString(m.first, m.whole)
 		return
 	}
-	if f.rt.redact != nil && d.value != nil && goja.IsNumber(d.value) {
-		if masked, ok := f.number(previewField{obj, key}, d.value.Export()).(string); ok {
+	f.writeFieldValue(obj, key, d.value, depth)
+}
+
+// Collection entries need the same per-literal check as ordinary fields.
+// Separate the key and value slots so aliases reuse the first mask.
+func (f *previewFormatter) writeFieldValue(obj *goja.Object, key string, v goja.Value, depth int) {
+	if !f.truncated && f.rt.samplePreviews && f.rt.redact != nil && v != nil && goja.IsNumber(v) {
+		if masked, ok := f.number(previewField{obj, key}, v.Export()).(string); ok {
 			f.writeMaskedString(masked, true)
 			return
 		}
 	}
-	f.writeValue(d.value, depth)
+	f.writeValue(v, depth)
 }
 
 func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
@@ -911,10 +917,10 @@ func (f *previewFormatter) writeCollection(obj *goja.Object, depth int, isMap bo
 			f.writeStr(", ")
 		}
 		if isMap {
-			f.writeValue(call.Argument(1), depth+1)
+			f.writeFieldValue(obj, strconv.Itoa(2*count), call.Argument(1), depth+1)
 			f.writeStr(" => ")
 		}
-		f.writeValue(call.Argument(0), depth+1)
+		f.writeFieldValue(obj, strconv.Itoa(2*count+1), call.Argument(0), depth+1)
 		count++
 		return goja.Undefined()
 	})

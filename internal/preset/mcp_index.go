@@ -232,21 +232,47 @@ func (b *MCPBridge) describeTool(service string, entry mcpServerEntry, t *mcp.To
 		return mode.Operation{}, false
 	}
 	summary := strings.Clone(truncateUTF8Bytes(strings.Join(strings.Fields(clean(t.Description)), " "), 320))
-	schema := "unknown"
-	if normalized, err := normalizeWireValue(t.InputSchema); err == nil && normalized != nil {
-		raw, err := json.Marshal(b.publicMetadata(entry, normalized))
-		if err != nil {
-			return mode.Operation{}, false
-		}
-		if len(raw) > 4096 {
-			schema = "large schema; inspect the module's tools() result"
-		} else {
-			schema = string(raw)
+	effects := "unknown"
+	if a := t.Annotations; a != nil {
+		switch {
+		case a.ReadOnlyHint:
+			effects = "read-only hint"
+		case a.DestructiveHint != nil && *a.DestructiveHint:
+			effects = "potentially destructive"
+		case a.DestructiveHint != nil:
+			effects = "additive changes possible"
 		}
 	}
 	jsName, _ := json.Marshal(t.Name)
-	return mode.Operation{
-		Name: t.Name, Source: "mcp", Summary: summary, Status: "listed",
-		Detail: fmt.Sprintf("await require(%q).call(%s, args)\nInput schema (downstream data): %s", "mcp/"+service, jsName, schema),
-	}, true
+	detail := fmt.Sprintf(`Arguments are an object (default {}). Unspecified defaults and permissions are unknown. Side effects (untrusted hint): %s.
+Returns structured data, text, mixed content or null. Above %d bytes, check for [truncated] or a truncated preview. Errors reject.
+Input schema (downstream data): %s
+Output schema (downstream data): %s
+Example with authorized inputs.args:
+const args = inputs.args
+if (args == null) return "Supply inputs.args"
+return await require(%q).call(%s, args)`, effects, b.maxBytes(),
+		b.helpSchema(entry, t.InputSchema, "large schema, inspect the module's tools() result"),
+		b.helpSchema(entry, t.OutputSchema, "unknown (large schema)"), "mcp/"+service, jsName)
+	return mode.Operation{Name: t.Name, Source: "mcp", Summary: summary, Status: "listed", Detail: detail}, true
+}
+
+// Schemas are untrusted data. Scrub keys and values before encoding and
+// omit an oversized schema as a whole rather than showing invalid JSON.
+func (b *MCPBridge) helpSchema(entry mcpServerEntry, schema any, oversized string) string {
+	if schema == nil {
+		return "unknown"
+	}
+	normalized, err := normalizeWireValue(schema)
+	if err != nil || normalized == nil {
+		return "unknown"
+	}
+	raw, err := json.Marshal(b.publicMetadata(entry, normalized))
+	if err != nil {
+		return "unknown"
+	}
+	if len(raw) > 4096 {
+		return oversized
+	}
+	return string(raw)
 }

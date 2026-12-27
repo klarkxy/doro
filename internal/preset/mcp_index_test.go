@@ -68,11 +68,20 @@ func TestMCPIndexRefreshVisibilityAndRedaction(t *testing.T) {
 	if got := mcpIDs(r); !strings.Contains(got, "mcp/one:c") || strings.Contains(got, "mcp/one:a") {
 		t.Fatal(got)
 	}
-	if calls.Load() != 0 {
-		t.Fatal("discovery invoked a tool")
+	s, err := mode.New(mode.Options{Modules: r})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if value, err := b.callTool(ctx, "one", "c", nil); err != nil || value != "ok" || calls.Load() != 1 {
-		t.Fatal(value, err)
+	defer s.Close()
+	doc := helpTurn(t, s, `help(help.search("mcp:mcp/one:c").matches[0].id)`).(string)
+	_, example, ok := strings.Cut(doc, "\nExample with authorized inputs.args:\n")
+	if !ok || !strings.Contains(doc, "structured data") || !strings.Contains(doc, "unknown") ||
+		helpTurn(t, s, example) != "Supply inputs.args" || helpTurn(t, s, "require.list().length") != int64(0) || calls.Load() != 0 {
+		t.Fatalf("discovery or missing inputs invoked a tool or lacked help: %s", doc)
+	}
+	out, err := s.Submit(ctx, mode.Request{Code: example, Inputs: map[string]any{"args": map[string]any{}}})
+	if err != nil || out.Value != "ok" || calls.Load() != 1 {
+		t.Fatal(out, err)
 	}
 	if err := b.Close(); err != nil {
 		t.Fatal(err)
@@ -91,9 +100,21 @@ func TestMCPIndexEscapedMetadata(t *testing.T) {
 	const endpoint = "https://localhost/service?params=a&token=secret"
 	b := &MCPBridge{secrets: NewSecretScrubber(secret)}
 	meta := map[string]any{secret: []any{endpoint, map[string]any{"description": secret}}}
-	op, ok := b.describeTool("one", mcpServerEntry{rawURL: endpoint}, &mcp.Tool{Name: "quoted\a", Description: secret, InputSchema: meta})
+	op, ok := b.describeTool("one", mcpServerEntry{rawURL: endpoint}, &mcp.Tool{
+		Name: "quoted\a", Description: secret, InputSchema: meta,
+		OutputSchema: map[string]any{"properties": meta, "type": "object"},
+		Annotations:  &mcp.ToolAnnotations{ReadOnlyHint: true},
+	})
 	if !ok || strings.Contains(op.Detail, "private") || strings.Contains(op.Detail, "token=") || strings.Contains(op.Summary, "private") || !strings.Contains(op.Detail, `call("quoted\u0007", args)`) {
 		t.Fatalf("unsafe metadata %v", op)
+	}
+	if !strings.Contains(op.Detail, "read-only hint") || !strings.Contains(op.Detail, `"properties"`) {
+		t.Fatal("missing output schema or effects hint")
+	}
+	b.maxResultBytes = 1234
+	op, ok = b.describeTool("one", mcpServerEntry{}, &mcp.Tool{Name: "huge", OutputSchema: map[string]any{"title": strings.Repeat("界", 2000)}})
+	if !ok || strings.Contains(op.Detail, "界") || !strings.Contains(op.Detail, "unknown (large schema)") || !strings.Contains(op.Detail, "1234 bytes") {
+		t.Fatalf("unbounded schema or wrong bridge limit: %s", op.Detail)
 	}
 }
 

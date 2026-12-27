@@ -114,6 +114,7 @@ type Manager struct {
 	sessions            map[SessionKey]*logicalSession
 	ephemeralVMs        map[*managedVM]struct{}
 	pendingCloses       []func() error
+	unreleasedVMs       []*managedVM
 	hotSlots            int
 	activeSeq           uint64
 	totalIdleDemotions  uint64
@@ -223,16 +224,6 @@ func (m *Manager) releaseHotSlotLocked(s *logicalSession) {
 	}
 }
 
-func (m *Manager) recordFailedCloseLocked(vm *managedVM) {
-	// The built-in runtime closes once. Its cleanup can be retried
-	// independently. A custom VM owns its entire Close protocol.
-	retry := vm.closeOnce
-	if c, ok := vm.raw.(*cleanupVM); ok {
-		retry = c.cleanup
-	}
-	m.pendingCloses = append(m.pendingCloses, retry)
-}
-
 func (m *Manager) beginInFlight() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -270,20 +261,6 @@ func (m *Manager) deriveRunContext(ctx context.Context) (context.Context, contex
 		stop()
 		cancel()
 	}
-}
-
-func (m *Manager) createManagedVM(ctx context.Context, spec VMSpec) (*managedVM, error) {
-	factoryCtx, cancelFactory := m.deriveRunContext(ctx)
-	defer cancelFactory()
-
-	raw, err := m.vmFactory(factoryCtx, spec)
-	if err != nil {
-		return nil, err
-	}
-	if raw == nil {
-		return nil, errors.New("VMFactory returned nil VM without error")
-	}
-	return newManagedVM(raw), nil
 }
 
 // Acquire ensures the logical session for key exists and is StateHot with a live VM attached.
@@ -1331,20 +1308,6 @@ func (m *Manager) SweepIdle(ctx context.Context) int {
 	return demoted
 }
 
-// A failed cleanup can outlive the physical VM. Retry cleanup at shutdown,
-// but only keep the hot slot if the VM itself is still live. Run outside m.mu.
-func (m *Manager) closeForRelease(vm *managedVM) (bool, error) {
-	err := vm.closeOnce()
-	if err == nil {
-		return true, nil
-	}
-	if !vm.raw.Closed() {
-		return false, err
-	}
-	m.withLock(func() { m.recordFailedCloseLocked(vm) })
-	return true, err
-}
-
 // finishSessionClose owns opClosing for both CloseSession and session.close().
 // Keep the key reserved through physical close, busy drain and archive deletion.
 func (m *Manager) finishSessionClose(ctx context.Context, s *logicalSession, vm *managedVM, busyWait <-chan struct{}) (SessionState, error) {
@@ -1523,6 +1486,7 @@ func (m *Manager) Close() error {
 	// plus best-effort persistence for any Archived session whose in-flight Save was canceled by Close.
 	var (
 		stragglers   []shutdownVM
+		unreleased   []*managedVM
 		retryPersist []PersistedSession
 	)
 	m.withLock(func() {
@@ -1537,6 +1501,8 @@ func (m *Manager) Close() error {
 				s.pendingPersist = nil
 			}
 		}
+		unreleased = m.unreleasedVMs
+		m.unreleasedVMs = nil
 		for vm := range m.ephemeralVMs {
 			pendingCloses = append(pendingCloses, vm.closeOnce)
 			delete(m.ephemeralVMs, vm)
@@ -1555,6 +1521,11 @@ func (m *Manager) Close() error {
 
 	for _, vm := range stragglers {
 		if err := m.closeForShutdown(vm); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	for _, vm := range unreleased {
+		if _, err := m.closeForRelease(vm); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -1949,12 +1920,7 @@ func (m *Manager) attachFreshVM(
 		if completed {
 			return
 		}
-		if createdVM != nil && !createdVM.isClosedOK() {
-			if cErr := createdVM.closeOnce(); cErr != nil {
-				m.withLock(func() { m.recordFailedCloseLocked(createdVM) })
-			}
-		}
-		m.withLock(func() {
+		defer m.withLock(func() {
 			m.releaseHotSlotLocked(s)
 			s.postTurn = postTurnNone
 			s.endBusyLocked()
@@ -1963,6 +1929,9 @@ func (m *Manager) attachFreshVM(
 			}
 			s.finishOpLocked()
 		})
+		if createdVM != nil {
+			_, _ = m.discardUnpublished(createdVM)
+		}
 	}()
 
 	// Complete LRU victim archival (and close its physical VM) BEFORE creating the replacement VM
@@ -1973,23 +1942,18 @@ func (m *Manager) attachFreshVM(
 
 	var createErr error
 	createdVM, createErr = m.createManagedVM(ctx, spec)
+	if createErr != nil {
+		return nil, SessionSnapshot{}, false, false, nil, fmt.Errorf("host: create VM for session %q: %w", s.key, createErr)
+	}
+	now := m.now()
 
 	var (
 		snap   SessionSnapshot
 		retErr error
 	)
 	m.withLock(func() {
-		if createErr != nil || m.closed || s.closing || s.state == StateClosed {
-			m.releaseHotSlotLocked(s)
-			s.postTurn = postTurnNone
-			s.endBusyLocked()
-			if isCreated && s.state == "" && m.sessions[s.key] == s {
-				delete(m.sessions, s.key)
-			}
-			s.finishOpLocked()
-			if createErr != nil {
-				retErr = fmt.Errorf("host: create VM for session %q: %w", s.key, createErr)
-			} else if m.closed {
+		if m.closed || s.closing || s.state == StateClosed {
+			if m.closed {
 				retErr = ErrHostClosed
 			} else {
 				retErr = ErrSessionClosed
@@ -1997,7 +1961,6 @@ func (m *Manager) attachFreshVM(
 			return
 		}
 
-		now := m.now()
 		s.publishVMLocked(createdVM)
 		s.lastActiveAt = now
 		s.lastActiveSeq = m.nextSeqLocked()
@@ -2011,12 +1974,6 @@ func (m *Manager) attachFreshVM(
 	})
 
 	if retErr != nil {
-		completed = true
-		if createdVM != nil {
-			if cErr := createdVM.closeOnce(); cErr != nil {
-				m.withLock(func() { m.recordFailedCloseLocked(createdVM) })
-			}
-		}
 		return nil, SessionSnapshot{}, false, false, nil, retErr
 	}
 
@@ -2152,13 +2109,9 @@ func (m *Manager) completeReset(ctx context.Context, s *logicalSession, oldVM *m
 		if published {
 			return
 		}
-		if newVM != nil {
-			if closeErr := newVM.closeOnce(); closeErr != nil {
-				m.withLock(func() { m.recordFailedCloseLocked(newVM) })
-				err = errors.Join(err, closeErr)
-			}
-		}
-		m.withLock(func() {
+		// A custom replacement Close may panic during rollback. Always
+		// finish the operation, even while that panic is unwinding.
+		defer m.withLock(func() {
 			if s.vm == nil {
 				m.releaseHotSlotLocked(s)
 			}
@@ -2167,6 +2120,11 @@ func (m *Manager) completeReset(ctx context.Context, s *logicalSession, oldVM *m
 				snap = s.snapshotLocked()
 			}
 		})
+		if newVM != nil {
+			if _, closeErr := m.discardUnpublished(newVM); closeErr != nil {
+				err = errors.Join(err, closeErr)
+			}
+		}
 	}()
 
 	if err := m.evictForReplacement(ctx, victim); err != nil {
@@ -2201,7 +2159,9 @@ func (m *Manager) completeReset(ctx context.Context, s *logicalSession, oldVM *m
 		return SessionSnapshot{}, errors.Join(oldCloseErr, fmt.Errorf("host: %s VM for session %q: %w", action, s.key, err))
 	}
 
-	// Only delete a recoverable archive after replacement creation succeeded.
+	// Sample the injected clock before deleting a recoverable archive or
+	// publishing the replacement. No external code runs during publication.
+	now := m.now()
 	if m.store != nil {
 		delCtx, cancelDel := m.deriveRunContext(ctx)
 		defer cancelDel()
@@ -2224,7 +2184,7 @@ func (m *Manager) completeReset(ctx context.Context, s *logicalSession, oldVM *m
 		s.pendingPersist = nil
 		s.twoBeatPending = false
 		s.twoBeatPrevArchive = nil
-		s.lastActiveAt = m.now()
+		s.lastActiveAt = now
 		s.lastActiveSeq = m.nextSeqLocked()
 		s.finishOpLocked()
 		published = true

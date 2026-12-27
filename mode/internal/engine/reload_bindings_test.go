@@ -232,3 +232,49 @@ func TestReloadDiscardedCallerPinsStayPrivateAcrossRollback(t *testing.T) {
 		t.Fatal("unchanged private target could not be reloaded independently")
 	}
 }
+
+func TestReloadCycleUsesNextReadWhenFirstTargetFails(t *testing.T) {
+	for _, outer := range []string{"fresh", "cached", "initializing"} {
+		t.Run(outer, func(t *testing.T) {
+			files := reloadFiles{
+				"caller.js": `exports.read = () => require("pkg"); exports.refresh = () => require.reload("pkg")`,
+				"pkg/index.js": `
+					Object.defineProperty(module, "exports", {get() {
+						if (armed) {
+							armed = false
+							changeEntry()
+							exports.inner = caller.read()
+						}
+						return exports
+					}})
+					if (reenter) caller.read()
+				`,
+				"pkg/next.js": `
+					if (++attempts > 1) throw Error("retried failed target")
+					globalThis.outer = reenter ? require("./index") : caller.read()
+					if (outer.inner !== exports || caller.read() !== exports) throw Error("lost first read")
+					throw Error("first target failed")
+				`,
+			}
+			r := reloadRuntime(t, modules.NewStaticRegistry(files), modules.Limits{})
+			mustEval(t, r, `
+				globalThis.armed = false
+				globalThis.attempts = 0
+				globalThis.changeEntry = inputs.change
+				globalThis.reenter = inputs.reenter
+				const caller = require("caller")
+				if (inputs.preload) require("pkg/index")
+				armed = true
+			`, map[string]any{"change": changePackageEntry(files), "preload": outer == "cached", "reenter": outer == "initializing"})
+			expectReloadError(t, r, `require("pkg/next")`, "first target failed")
+			// The package still points to the failed inner target. The outer
+			// read completed second and its target finished successfully.
+			if mustEval(t, r, `caller.read() === outer && attempts === 1`, nil).Value != true || len(r.modLoader.pendingIDs) != 0 {
+				t.Fatal("lost the surviving read or retained a provisional binding")
+			}
+			files["pkg/next.js"] = `exports.version = 2`
+			mustEval(t, r, `require("pkg/next")`, nil)
+			expectReloadError(t, r, `caller.refresh()`, "source changed")
+		})
+	}
+}

@@ -49,7 +49,7 @@ type moduleCache struct {
 	cache          map[string]*cjsModule
 	loadedPackages map[string]string
 	resolvedIDs    map[resolveKey]string
-	pendingIDs     map[resolveKey]string // cyclic reads awaiting successful target initialization
+	pendingIDs     map[resolveKey][]string // reentrant reads in completion order
 	cycles         [][]string
 	loadedCount    int
 	totalBytes     int
@@ -73,7 +73,7 @@ func newModuleLoader(rt *Runtime, reg modules.Registry, limits modules.Limits, p
 			cache:          make(map[string]*cjsModule),
 			loadedPackages: make(map[string]string),
 			resolvedIDs:    make(map[resolveKey]string),
-			pendingIDs:     make(map[resolveKey]string),
+			pendingIDs:     make(map[resolveKey][]string),
 		},
 	}
 }

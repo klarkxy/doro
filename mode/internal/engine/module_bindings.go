@@ -1,5 +1,7 @@
 package engine
 
+import "slices"
+
 type resolveKey struct {
 	fromID      string
 	fromPkgRoot string
@@ -34,22 +36,24 @@ func (m *moduleLoader) commitRead(key resolveKey, id string) {
 // A successful cyclic read pins the caller even before the target finishes.
 // A later change to the package entry must not redirect a read or reload.
 func (c *moduleCache) boundModule(key resolveKey) *cjsModule {
-	if entry := c.cache[c.resolvedID(key)]; entry != nil {
-		return entry
+	if ids := c.pendingIDs[key]; len(ids) != 0 {
+		return c.cache[ids[0]]
 	}
-	return c.cache[c.pendingIDs[key]]
+	return c.cache[c.resolvedID(key)]
 }
 
-// An exports getter can reenter the same caller and complete a different
-// read first. Keep that binding, even if its target is still initializing.
+// A reentrant getter can complete several reads before the first target
+// finishes. Keep later successes as fallbacks until the earlier ones settle.
 func (m *moduleLoader) bindRead(key resolveKey, entry *cjsModule) {
-	if m.resolvedID(key) != "" || m.pendingIDs[key] != "" {
+	if m.resolvedID(key) != "" {
 		return
 	}
-	if entry.loaded {
+	ids := m.pendingIDs[key]
+	if len(ids) == 0 && entry.loaded {
 		m.commitRead(key, entry.id)
-	} else {
-		m.pendingIDs[key] = entry.id
+	} else if !slices.Contains(ids, entry.id) {
+		// A reload shallow-clones the map. Never mutate a shared slice.
+		m.pendingIDs[key] = append(slices.Clip(ids), entry.id)
 	}
 }
 
@@ -69,16 +73,24 @@ func (m *moduleLoader) finishJS(entry *cjsModule) {
 			}
 		}
 	}
-	for key, target := range m.pendingIDs {
+	for key, ids := range m.pendingIDs {
 		if !entry.loaded && key.discarded == nil && key.fromID == entry.id {
 			delete(m.pendingIDs, key)
 			continue
 		}
-		if target != entry.id {
+		i := slices.Index(ids, entry.id)
+		if i < 0 {
 			continue
 		}
-		if entry.loaded {
-			m.commitRead(key, entry.id)
+		if !entry.loaded {
+			ids = slices.Concat(ids[:i], ids[i+1:])
+		}
+		if len(ids) > 0 {
+			if !m.cache[ids[0]].loaded {
+				m.pendingIDs[key] = ids
+				continue
+			}
+			m.commitRead(key, ids[0])
 		}
 		delete(m.pendingIDs, key)
 	}

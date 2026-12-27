@@ -2,6 +2,7 @@ package mode_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/klarkxy/doro/mode"
@@ -104,5 +105,45 @@ func TestCatalogPinsHostFuncAcrossRegistryLookups(t *testing.T) {
 		if got := catalogEval(t, s, code); got != true {
 			t.Errorf("reused HostFunc changed binding for %s", code)
 		}
+	}
+}
+
+func TestCatalogDescriptionFollowsNativeWithoutAvailableLister(t *testing.T) {
+	base := mode.NewStaticRegistry(nil)
+	register := func(version string) {
+		t.Helper()
+		fn := mode.NewSyncFunc("run", func(context.Context, []any) (any, error) { return version, nil })
+		if err := base.RegisterModule(mode.NativeModule{
+			Name: "tools", Description: version + " docs", Exports: map[string]any{"run": fn},
+			Discover: func() []mode.Operation { return []mode.Operation{{Source: "host", Name: version}} },
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	register("startup")
+	// Expose just the required interface. There is no public description override.
+	reg := struct{ mode.ModuleRegistry }{base}
+	s := catalogSession(t, reg)
+	register("bound")
+	check := func() {
+		t.Helper()
+		for _, code := range []string{
+			`help("tools")`, `help()`, `help("module:tools:tools")`,
+			`help.search("module:tools:tools").matches[0].summary`,
+		} {
+			if got := catalogEval(t, s, code).(string); !strings.Contains(got, "bound docs") {
+				t.Errorf("%s returned %q", code, got)
+			}
+		}
+	}
+	check()
+	if got := catalogEval(t, s, `!require.list().length && require("tools").run() === "bound"`); got != true {
+		t.Fatal("help loaded the module or require missed the replacement")
+	}
+	register("later")
+	check()
+	if got := catalogEval(t, s, `help(require("tools")).includes("bound docs") &&
+		help.search("host:tools:").matches[0].name === "bound" && require("tools").run() === "bound"`); got != true {
+		t.Fatal("loaded module help, discovery and function disagree")
 	}
 }

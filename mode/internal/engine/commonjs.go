@@ -84,18 +84,12 @@ func snapshotAvailableModules(reg modules.Registry) []modules.ModuleInfo {
 	if al, ok := reg.(modules.AvailableLister); ok {
 		return sortedModuleInfos(modules.SnapshotListing(al.ListAvailable()))
 	}
+	// ListNative publishes names only. Select the description together
+	// with the effective registration, which can change before first use.
 	native := reg.ListNative()
 	out := make([]modules.ModuleInfo, 0, len(native))
 	for _, name := range native {
-		desc := ""
-		if nm, ok := reg.LookupNative(name); ok && nm != nil {
-			desc = nm.Description
-		}
-		out = append(out, modules.ModuleInfo{
-			Name:        name,
-			Kind:        "native",
-			Description: desc,
-		})
+		out = append(out, modules.ModuleInfo{Name: name, Kind: "native"})
 	}
 	return sortedModuleInfos(out)
 }
@@ -214,7 +208,7 @@ func (m *moduleLoader) visibleModules(yield func(modules.ModuleInfo, *modules.Na
 		if !modules.ValidCatalogName(candidate.Name) {
 			continue
 		}
-		if info, mod := resolveCatalogCandidate(infos, i, m.catalogNative); info.Kind != "" && !yield(info, mod) {
+		if info, mod := resolveCatalogCandidate(infos, i, m.reg, m.catalogNative); info.Kind != "" && !yield(info, mod) {
 			return
 		}
 	}
@@ -264,7 +258,7 @@ func (m *moduleLoader) visibleModule(name string) (modules.ModuleInfo, *modules.
 		infos := m.availableInfos(nil)
 		for i, info := range infos {
 			if info.Name == name {
-				return resolveCatalogCandidate(infos, i, m.catalogNative)
+				return resolveCatalogCandidate(infos, i, m.reg, m.catalogNative)
 			}
 		}
 	}

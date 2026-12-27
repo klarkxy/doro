@@ -14,14 +14,14 @@ import (
 // Capabilities builds a host-side catalog. Inside a VM, use the same logic
 // with the startup package list to avoid probing files on the event loop.
 func Capabilities(reg modules.Registry) []modules.Capability {
-	return catalog(func(name string) (*modules.NativeModule, bool) {
+	return catalog(reg, func(name string) (*modules.NativeModule, bool) {
 		return modules.LookupCatalogNative(reg, name)
 	}, snapshotAvailableModules(reg), nil)
 }
 
 func (m *moduleLoader) capabilities() []modules.Capability {
 	scope := m.rt.getScope(m.rt.loop.CurrentExecScope())
-	return catalog(m.catalogNative, m.availableInfos(scope), scope)
+	return catalog(m.reg, m.catalogNative, m.availableInfos(scope), scope)
 }
 
 func (s *evalScope) catalogCanceled() bool {
@@ -71,13 +71,17 @@ func sortedModuleInfos(infos []modules.ModuleInfo) []modules.ModuleInfo {
 
 // Resolve each sorted name once. A private native shadows a public package
 // without becoming visible itself. The native candidate sorts first.
-func resolveCatalogCandidate(infos []modules.ModuleInfo, i int, lookup func(string) (*modules.NativeModule, bool)) (modules.ModuleInfo, *modules.NativeModule) {
+func resolveCatalogCandidate(infos []modules.ModuleInfo, i int, reg modules.Registry, lookup func(string) (*modules.NativeModule, bool)) (modules.ModuleInfo, *modules.NativeModule) {
 	info := infos[i]
 	if i > 0 && infos[i-1].Name == info.Name {
 		return modules.ModuleInfo{}, nil
 	}
 	if mod, ok := lookup(info.Name); ok && mod != nil {
 		if info.Kind == "native" {
+			// Explicit public listings can hide or replace the native description.
+			if _, listed := reg.(modules.AvailableLister); !listed {
+				info.Description = mod.Description
+			}
 			return info, mod
 		}
 	} else {
@@ -115,7 +119,7 @@ func jsStringLiteral(s string) string {
 	return string(raw)
 }
 
-func catalog(lookup func(string) (*modules.NativeModule, bool), visible []modules.ModuleInfo, scope *evalScope) []modules.Capability {
+func catalog(reg modules.Registry, lookup func(string) (*modules.NativeModule, bool), visible []modules.ModuleInfo, scope *evalScope) []modules.Capability {
 	var out []modules.Capability
 	// A host may expose many adapters. Bound synchronous VM work and signal
 	// incomplete coverage explicitly rather than silently cutting the catalog.
@@ -165,7 +169,7 @@ func catalog(lookup func(string) (*modules.NativeModule, bool), visible []module
 			partial = true
 			continue
 		}
-		info, mod := resolveCatalogCandidate(visible, i, lookup)
+		info, mod := resolveCatalogCandidate(visible, i, reg, lookup)
 		if info.Kind == "" {
 			continue
 		}

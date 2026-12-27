@@ -358,7 +358,12 @@ func (g *PathGuard) ResolvePathCtx(ctx context.Context, rawPath string, allowRoo
 // returns any intermediate symlink/junction hop paths encountered so callers can
 // pass them into CheckOperationWithHops (preventing chained-symlink bypasses).
 func (g *PathGuard) ResolvePathWithHopsCtx(ctx context.Context, rawPath string, allowRoot bool) (absPath string, displayPath string, hops []string, err error) {
-	return g.resolvePathFrom(g.EffectiveCWD(ctx), rawPath, allowRoot)
+	absPath, displayPath, hops, err = g.resolvePathFrom(g.EffectiveCWD(ctx), rawPath, allowRoot)
+	if err != nil {
+		// Partial hops are only used internally to classify glob exclusions.
+		return "", "", nil, err
+	}
+	return absPath, displayPath, hops, nil
 }
 
 // resolvePathFrom takes a cwd already resolved by this guard. All target
@@ -388,7 +393,7 @@ func (g *PathGuard) resolvePathFrom(cwd, rawPath string, allowRoot bool) (absPat
 		}
 		resolved, linkHops, err := g.resolveConfinedWithHops(candidate, rawPath)
 		if err != nil {
-			return "", "", nil, err
+			return "", "", linkHops, err
 		}
 		if !allowRoot && g.isWorkspaceRoot(resolved) {
 			return "", "", nil, fmt.Errorf("%w: path %q refers to workspace root (rule: builtin:workspace-root)", ErrPathGuardDenied, rawPath)
@@ -398,7 +403,7 @@ func (g *PathGuard) resolvePathFrom(cwd, rawPath string, allowRoot bool) (absPat
 
 	resolved, linkHops, err := g.resolveLinksUnconfinedWithHops(candidate, rawPath)
 	if err != nil {
-		return "", "", nil, err
+		return "", "", linkHops, err
 	}
 	if !allowRoot && (g.isWorkspaceRoot(resolved) || isFilesystemRoot(resolved)) {
 		return "", "", nil, fmt.Errorf("%w: path %q refers to workspace or filesystem root (rule: builtin:workspace-root)", ErrPathGuardDenied, rawPath)

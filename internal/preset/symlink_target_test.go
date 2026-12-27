@@ -209,6 +209,25 @@ func TestSymlinkTargetSearchPermission(t *testing.T) {
 				t.Errorf("unverified link changed page boundaries: %+v", res)
 			}
 
+			// Both plain names traverse real/locked, directly or through via.
+			// Once that directory is protected, neither lookup can add a result.
+			opts.PathGuard.ProtectedPaths = []string{"real/locked/"}
+			protected, closeProtected := buildCodingSessionWithOpts(t, opts)
+			defer closeProtected()
+			complete := submitFS(t, protected, `
+				const fs = require("fs");
+				const opts = {maxEntries: 1};
+				const list = await fs.list("src", opts);
+				const wildcard = await fs.glob("src/*.txt", opts);
+				const exact = await fs.glob("{src/a.txt,src/b.txt,src/c.txt,real/locked/leaf}", opts);
+				return [list, wildcard, exact].every(p => p.length === 1 && p.complete &&
+					p.truncated === false && p.nextOffset === null) &&
+					list[0].name === "a.txt" && wildcard[0] === "src/a.txt" && exact[0] === "src/a.txt";
+			`)
+			if complete.Value != true || len(complete.SourceWarnings) != 0 {
+				t.Errorf("protected target changed completeness: %+v", complete)
+			}
+
 			// Search permission suffices; the directory need not be readable.
 			if err := os.Chmod(locked, 0100); err != nil {
 				t.Fatal(err)

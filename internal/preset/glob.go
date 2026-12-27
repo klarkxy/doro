@@ -185,10 +185,10 @@ func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat str
 		var err error
 		walkRoot, disp, hops, err = w.guard.resolvePathFrom(activeCWD, basePrefix, true)
 		if errors.Is(err, errPathInspection) {
-			// The raw prefix is checked even when the resolved target differs.
-			// Only an allowlist on that unknown target could override a denial.
+			// A known hop or the raw prefix can already exclude the branch.
+			// Only an allowlist on the unknown target could override a denial.
 			if excluded || (len(w.guard.allowed) == 0 &&
-				errors.Is(w.guard.CheckOperation(PathOpList, basePrefix, "", ""), ErrPathGuardDenied)) {
+				errors.Is(w.guard.CheckOperationWithHops(PathOpList, basePrefix, "", "", hops), ErrPathGuardDenied)) {
 				return nil
 			}
 			page.unknown = "ioError"

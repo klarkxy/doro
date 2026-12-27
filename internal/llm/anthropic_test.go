@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,95 @@ import (
 	"testing"
 	"time"
 )
+
+// anthropicRequest and its companion wire types are test-only JSON decoders
+// used by protocol tests to verify exact wire payloads emitted by Fantasy's
+// Anthropic Messages provider.
+type anthropicCacheControl struct {
+	Type string `json:"type"`
+}
+
+type anthropicSystemBlock struct {
+	Type         string                 `json:"type"`
+	Text         string                 `json:"text"`
+	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
+}
+
+type anthropicSystem struct {
+	Text   string
+	Blocks []anthropicSystemBlock
+}
+
+func (s *anthropicSystem) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*s = anthropicSystem{}
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var str string
+		if err := json.Unmarshal(trimmed, &str); err != nil {
+			return err
+		}
+		*s = anthropicSystem{Text: str}
+		return nil
+	}
+	var blocks []anthropicSystemBlock
+	if err := json.Unmarshal(trimmed, &blocks); err != nil {
+		return err
+	}
+	var sb strings.Builder
+	for i, b := range blocks {
+		if i > 0 {
+			sb.WriteString("\n\n")
+		}
+		sb.WriteString(b.Text)
+	}
+	*s = anthropicSystem{Text: sb.String(), Blocks: blocks}
+	return nil
+}
+
+type anthropicRequest struct {
+	Model     string           `json:"model"`
+	MaxTokens int              `json:"max_tokens"`
+	Stream    bool             `json:"stream"`
+	System    *anthropicSystem `json:"system,omitempty"`
+	Messages  []struct {
+		Role    string `json:"role"`
+		Content []struct {
+			Type         string                 `json:"type"`
+			Text         string                 `json:"text,omitempty"`
+			Thinking     string                 `json:"thinking,omitempty"`
+			Signature    string                 `json:"signature,omitempty"`
+			ID           string                 `json:"id,omitempty"`
+			Name         string                 `json:"name,omitempty"`
+			Input        json.RawMessage        `json:"input,omitempty"`
+			ToolUseID    string                 `json:"tool_use_id,omitempty"`
+			Content      any                    `json:"content,omitempty"`
+			IsError      bool                   `json:"is_error,omitempty"`
+			CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
+		} `json:"content"`
+	} `json:"messages"`
+	Tools []struct {
+		Name         string                 `json:"name"`
+		Description  string                 `json:"description,omitempty"`
+		InputSchema  json.RawMessage        `json:"input_schema"`
+		CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
+	} `json:"tools,omitempty"`
+	Thinking *struct {
+		Type         string `json:"type"`
+		BudgetTokens int    `json:"budget_tokens,omitempty"`
+	} `json:"thinking,omitempty"`
+	OutputConfig *struct {
+		Effort string `json:"effort,omitempty"`
+		Format *struct {
+			Type   string          `json:"type"`
+			Schema json.RawMessage `json:"schema"`
+		} `json:"format,omitempty"`
+	} `json:"output_config,omitempty"`
+	Temperature   *float64 `json:"temperature,omitempty"`
+	StopSequences []string `json:"stop_sequences,omitempty"`
+}
 
 func newAnthropicTestClient(t *testing.T, handler http.Handler, apiKey string) (Client, *httptest.Server) {
 	t.Helper()
@@ -818,15 +908,15 @@ func TestAnthropicThinkingEffortMappingExtendedAndAdaptive(t *testing.T) {
 	tempVal := 0.3
 
 	cases := []struct {
-		name           string
-		model          string
-		effort         ReasoningEffort
-		wantErr        bool
-		wantThinkType  string
-		wantBudget     int
-		wantOutEffort  string
-		wantMaxTokens  int
-		wantTempKept   bool
+		name          string
+		model         string
+		effort        ReasoningEffort
+		wantErr       bool
+		wantThinkType string
+		wantBudget    int
+		wantOutEffort string
+		wantMaxTokens int
+		wantTempKept  bool
 	}{
 		// Extended thinking (Claude 4.5 / 3.7 / 4.0)
 		{name: "sonnet-4.5 default", model: "claude-sonnet-4-5-20250929", effort: EffortDefault, wantMaxTokens: 16384, wantTempKept: true},
@@ -1526,6 +1616,91 @@ func TestAnthropicEdgeCasesEmptyToolResultThinkingSwitchHistoryAndStreamGuards(t
 				if strings.Contains(ev.Text, bad) || strings.Contains(ev.Thinking, bad) {
 					t.Fatalf("unexpected stray delta %q emitted in event %+v", bad, ev)
 				}
+			}
+		}
+	})
+}
+
+func TestAnthropicFantasySinglePrefixEndpointsNoRetriesAndExplicitZeroUsage(t *testing.T) {
+	t.Run("custom API prefixes append path once, send stop_sequences, and preserve explicit zero usage", func(t *testing.T) {
+		okStep := MockStep{
+			Chunks: []MockChunk{
+				{Event: "message_start", Data: `{"type":"message_start","message":{"model":"claude-sonnet-4-5","usage":{"input_tokens":12,"cache_read_input_tokens":0}}}`},
+				{Event: "content_block_start", Data: `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"done"}}`},
+				{Event: "content_block_stop", Data: `{"type":"content_block_stop","index":0}`},
+				{Event: "message_delta", Data: `{"type":"message_delta","delta":{"stop_reason":"stop_sequence"},"usage":{"output_tokens":0}}`},
+				{Event: "message_stop", Data: `{"type":"message_stop"}`},
+			},
+		}
+		cases := []struct {
+			suffix   string
+			wantPath string
+		}{
+			{"", "/v1/messages"},
+			{"/v1", "/v1/messages"},
+			{"/v1/messages", "/v1/messages"},
+			{"/custom/gw", "/custom/gw/v1/messages"},
+			{"/custom/gw/v1", "/custom/gw/v1/messages"},
+			{"/custom/gw/messages", "/custom/gw/messages"},
+		}
+		for _, tc := range cases {
+			handler := NewMockHandler(okStep)
+			srv := httptest.NewServer(handler)
+			client, err := NewClient(Config{
+				Protocol: ProtocolAnthropic,
+				BaseURL:  srv.URL + tc.suffix,
+				Model:    "claude-sonnet-4-5",
+				APIKey:   NewSecret("sk-ant-prefix"),
+			}, WithHTTPClient(srv.Client()))
+			if err != nil {
+				srv.Close()
+				t.Fatalf("NewClient(%q): %v", tc.suffix, err)
+			}
+			resp, err := client.Stream(context.Background(), Request{
+				Messages:      []Message{TextMessage(RoleUser, "hi")},
+				StopSequences: []string{"STOP_HERE"},
+			}, nil)
+			srv.Close()
+			if err != nil {
+				t.Fatalf("Stream(%q): %v", tc.suffix, err)
+			}
+			recs := handler.Recorded()
+			if len(recs) != 1 || recs[0].Path != tc.wantPath {
+				t.Fatalf("suffix %q: got path=%q count=%d, want %q/1", tc.suffix, recs[0].Path, len(recs), tc.wantPath)
+			}
+			if resp.StopReason != StopReasonStopSequence {
+				t.Fatalf("StopReason = %q, want %q", resp.StopReason, StopReasonStopSequence)
+			}
+			var sent anthropicRequest
+			if err := json.Unmarshal(recs[0].Body, &sent); err != nil {
+				t.Fatalf("unmarshal sent: %v", err)
+			}
+			if len(sent.StopSequences) != 1 || sent.StopSequences[0] != "STOP_HERE" {
+				t.Fatalf("stop_sequences = %v, want [STOP_HERE]", sent.StopSequences)
+			}
+			if resp.Usage.InputTokens == nil || *resp.Usage.InputTokens != 12 ||
+				resp.Usage.OutputTokens == nil || *resp.Usage.OutputTokens != 0 ||
+				resp.Usage.CacheReadTokens == nil || *resp.Usage.CacheReadTokens != 0 ||
+				resp.Usage.CacheWriteTokens != nil || resp.Usage.TotalTokens != nil {
+				t.Fatalf("explicit zero vs nil usage mismatch: %+v", resp.Usage)
+			}
+		}
+	})
+
+	t.Run("zero hidden SDK retries on retryable HTTP status", func(t *testing.T) {
+		for _, status := range []int{http.StatusTooManyRequests, http.StatusInternalServerError, 529} {
+			handler := NewMockHandler(MockStep{
+				StatusCode: status,
+				Body:       `{"type":"error","error":{"type":"overloaded_error","message":"busy"}}`,
+			})
+			client, _ := newAnthropicTestClient(t, handler, "sk-ant-no-retry")
+			if _, err := client.Stream(context.Background(), Request{
+				Messages: []Message{TextMessage(RoleUser, "hi")},
+			}, nil); err == nil {
+				t.Fatalf("expected error for HTTP %d", status)
+			}
+			if got := len(handler.Recorded()); got != 1 {
+				t.Fatalf("HTTP %d triggered %d requests, want exactly 1 (zero hidden SDK retries)", status, got)
 			}
 		}
 	})

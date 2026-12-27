@@ -267,28 +267,38 @@ func (r *Runtime) formatLoadedModuleHelp(vm *goja.Runtime, obj *goja.Object, mdo
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("module %q (%s)", mdoc.Name, mdoc.Kind))
 	if mdoc.Description != "" {
-		b.WriteString(": " + r.helpText(mdoc.Description))
+		// A custom listing can supply a description without PackageHelp.
+		// Leave room for the loaded exports even for unbounded host text.
+		summary, cut := catalogText(mdoc.Description, modules.MaxSummaryBytes, r.redact)
+		b.WriteString(": " + summary)
+		if cut {
+			b.WriteString("…")
+		}
 	}
 	b.WriteString("\n")
+	if obj == vm.GlobalObject() {
+		return b.String() + "[globalThis]"
+	}
 	scope := r.getScope(r.loop.CurrentExecScope())
-	raw, lone, count, _ := r.safeOwnPropNamesWithSurrogates(vm, obj, maxCatalogItems)
+	raw, count, _ := r.safeOwnPropKeys(vm, obj, maxCatalogItems)
 	names := raw[:0]
-	for i, k := range raw {
+	for _, key := range raw {
 		if scope.catalogCanceled() {
 			return ""
 		}
-		if !lone[i] && r.publicName(k) {
-			names = append(names, k)
+		if !hasLoneSurrogate(key.raw, key.name) && r.publicName(key.name) {
+			names = append(names, key)
 		}
 	}
 	total := len(names)
 	names = names[:min(total, maxHelpItems)]
-	slices.Sort(names)
-	for _, k := range names {
+	slices.SortStableFunc(names, func(a, b ownPropKey) int { return strings.Compare(a.name, b.name) })
+	for _, key := range names {
+		k := key.name
 		if scope.catalogCanceled() {
 			return ""
 		}
-		info := r.safeOwnPropDesc(vm, obj, k)
+		info := r.safeOwnPropDescKey(obj, key.raw)
 		if info.readErr != nil {
 			b.WriteString(fmt.Sprintf("  - %s: [Unreadable]\n", k))
 			continue
@@ -349,6 +359,12 @@ func (r *Runtime) writeSafeInspect(vm *goja.Runtime, b *strings.Builder, v goja.
 	if obj, ok := v.(*goja.Object); ok {
 		if isJSProxy(obj) {
 			b.WriteString("[Proxy]")
+			return
+		}
+		// Inspecting lazy globals such as RegExp may assign through setters
+		// installed on Object.prototype after the VM was initialized.
+		if obj == vm.GlobalObject() {
+			b.WriteString("[globalThis]")
 			return
 		}
 		if doc, hasDoc := r.lookupHostDoc(obj); hasDoc {
@@ -422,7 +438,7 @@ func (r *Runtime) writeSafeInspect(vm *goja.Runtime, b *strings.Builder, v goja.
 			return
 		}
 
-		names, total, ok := r.safeOwnPropNames(vm, obj, maxHelpItems)
+		names, total, ok := r.safeOwnPropKeys(vm, obj, maxHelpItems)
 		if !ok {
 			b.WriteString("[" + cls + "]")
 			return
@@ -446,8 +462,8 @@ func (r *Runtime) writeSafeInspect(vm *goja.Runtime, b *strings.Builder, v goja.
 			if i > 0 {
 				b.WriteString(", ")
 			}
-			b.WriteString(k + ": ")
-			info := r.safeOwnPropDesc(vm, obj, k)
+			b.WriteString(k.name + ": ")
+			info := r.safeOwnPropDescKey(obj, k.raw)
 			if info.readErr != nil {
 				b.WriteString("[Unreadable]")
 				continue
@@ -526,7 +542,7 @@ func (r *Runtime) safeTypeSummary(vm *goja.Runtime, v goja.Value) string {
 			return "array"
 		case "Object":
 			// Pass limit=1 so we read total count without copying keys into Go.
-			if _, total, ok := r.safeOwnPropNames(vm, obj, 1); ok {
+			if _, total, ok := r.safeOwnPropKeys(vm, obj, 1); ok {
 				return fmt.Sprintf("object(%d keys)", total)
 			}
 			return "object"

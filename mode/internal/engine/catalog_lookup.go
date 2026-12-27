@@ -1,12 +1,42 @@
 package engine
 
 import (
+	"container/list"
 	"slices"
 	"strings"
 
 	"github.com/dop251/goja"
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
+
+// Remember only raw scan positions for the most recently returned deep IDs.
+// A short last page or a repeated query must not invalidate a full segment.
+type catalogHints struct {
+	byID  map[string]*list.Element
+	order list.List
+}
+
+type catalogHint struct {
+	id    string
+	first int
+}
+
+func (h *catalogHints) remember(id string, first int) {
+	if h.byID == nil {
+		h.byID = make(map[string]*list.Element)
+	}
+	hint := catalogHint{id, first}
+	if old := h.byID[id]; old != nil {
+		old.Value = hint
+		h.order.MoveToBack(old)
+		return
+	}
+	if len(h.byID) == maxCatalogItems {
+		oldest := h.order.Remove(h.order.Front()).(catalogHint)
+		delete(h.byID, oldest.id)
+	}
+	h.byID[id] = h.order.PushBack(hint)
+}
 
 // Resolve against the same public scope as search. Static natives are live,
 // whereas a wrapper's startup list is authoritative even for a known ID.
@@ -151,8 +181,10 @@ func (m *moduleLoader) lookupCapability(scope *evalScope, id string) (modules.Ca
 			}
 		}
 		find(0)
-		if first, ok := m.discoveryHints[id]; ok && len(c.items) == 0 && first < len(ops) && len(ops) > maxCatalogScan {
-			find(max(first, maxCatalogScan))
+		if hint := m.discoveryHints.byID[id]; hint != nil && len(c.items) == 0 && len(ops) > maxCatalogScan {
+			if first := hint.Value.(catalogHint).first; first < len(ops) {
+				find(max(first, maxCatalogScan))
+			}
 		}
 	}
 	if len(c.items) == 1 && c.items[0].ID == id {

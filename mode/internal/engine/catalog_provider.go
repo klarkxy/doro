@@ -46,7 +46,7 @@ func (c *catalogIndex) collectOperations(module int, name string, ops []modules.
 	terms := strings.Fields(q)
 	var hits []catalogHit
 	for i := start.at; i < end; i++ {
-		if c.scope.catalogCanceled() {
+		if c.canceled() {
 			return false
 		}
 		op := ops[i]
@@ -64,11 +64,16 @@ func (c *catalogIndex) collectOperations(module int, name string, ops []modules.
 			})
 		}
 	}
+	// Sort references only. Never reorder provider-owned metadata or keep
+	// more than maxCatalogItems materialized operations in the VM index.
+	if c.canceled() {
+		return false
+	}
 	// Keep provider-owned metadata untouched. A stateful redactor may
 	// produce a different prefix on a second pass through the same match.
 	slices.SortFunc(hits, compareHits)
 	for j := start.skip; j < len(hits); j++ {
-		if c.scope.catalogCanceled() {
+		if c.canceled() {
 			return false
 		}
 		if len(c.items) >= maxCatalogItems {

@@ -21,7 +21,7 @@ func (m *moduleLoader) recordPackageHelp(vm *goja.Runtime, entry *modules.Resolv
 
 func (m *moduleLoader) bindPackageHelp(vm *goja.Runtime, info modules.ModuleInfo, exports goja.Value) {
 	obj, ok := exports.(*goja.Object)
-	if !ok || isJSProxy(obj) {
+	if !ok || isJSProxy(obj) || obj == vm.GlobalObject() {
 		return
 	}
 	record := func(v goja.Value, label, detail string, pkg *modules.ModuleInfo) {

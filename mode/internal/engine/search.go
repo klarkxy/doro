@@ -148,8 +148,8 @@ func searchPage(vm *goja.Runtime, index catalogIndex, query string, offset int) 
 	terms := strings.Fields(q)
 	var matches []catalogHit
 	for i, c := range index.items {
-		if index.scope.catalogCanceled() {
-			return goja.Undefined()
+		if index.canceled() {
+			break
 		}
 		rank := index.seen[c.ID]
 		if rank == 0 {
@@ -159,13 +159,20 @@ func searchPage(vm *goja.Runtime, index catalogIndex, query string, offset int) 
 			matches = append(matches, catalogHit{i: i, rank: rank, priority: c.Priority, id: c.ID})
 		}
 	}
+	if !index.canceled() {
+		// Sort only hits. No need to sort the full VM catalog first.
+		slices.SortFunc(matches, compareHits)
+	}
 	if index.scope.catalogCanceled() {
 		return goja.Undefined()
 	}
-	// Sort only hits. There is no need to sort the full VM catalog first.
-	slices.SortFunc(matches, compareHits)
-	if index.scope.catalogCanceled() {
-		return goja.Undefined()
+	yielded := index.canceled()
+	if yielded {
+		// A background callback still expects a page. Do not publish
+		// incomplete rankings or advance its cursor past unscanned rows.
+		matches = nil
+		index.partial = true
+		index.next = ""
 	}
 	start := min(offset, len(matches))
 	stop := min(start+searchPageSize, len(matches))
@@ -178,7 +185,7 @@ func searchPage(vm *goja.Runtime, index catalogIndex, query string, offset int) 
 	for _, hit := range matches[start:stop] {
 		c := index.items[hit.i]
 		if index.hints != nil && c.Module == index.deepModule {
-			index.hints[c.ID] = index.start.at
+			index.hints.remember(c.ID, index.start.at)
 		}
 		row := vm.CreateObject(nil)
 		put(row, "id", c.ID)
@@ -203,7 +210,9 @@ func searchPage(vm *goja.Runtime, index catalogIndex, query string, offset int) 
 		put(out, "cursor", index.start.String())
 	}
 	hint := "Use help(match.id) for details."
-	if len(matches) == 0 {
+	if yielded {
+		hint = "Search paused for a foreground interrupt. Retry this segment."
+	} else if len(matches) == 0 {
 		hint = "No matches in this segment."
 	}
 	if stop < len(matches) {
@@ -234,6 +243,10 @@ func (r *Runtime) describeCapability(js goja.String, id string) (string, bool) {
 		return "", true
 	}
 	if !ok {
+		// An unmounted capability may itself have an ID-shaped name.
+		if _, unavailable := r.unavailableCaps[strings.TrimSpace(id)]; unavailable {
+			return "", false
+		}
 		// A stale ID is not a module specifier. Avoid a second, unscoped
 		// lookup and a full module scan in ordinary string help.
 		if source, tail, _ := strings.Cut(id, ":"); source != "" {

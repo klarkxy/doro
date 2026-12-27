@@ -40,15 +40,16 @@ func NativeCatalogCount(r *StaticRegistry) int {
 
 // NativeCatalogInfo takes a lightweight snapshot without copying exports
 // or consulting a SourceLoader. canceled must only check the execution flag.
-func NativeCatalogInfo(r *StaticRegistry, canceled func() bool) map[string]ModuleInfo {
+func NativeCatalogInfo(r *StaticRegistry, canceled func() bool) []ModuleInfo {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	out := make(map[string]ModuleInfo, len(r.native))
+	out := make([]ModuleInfo, 0, len(r.native))
 	for name, mod := range r.native {
 		if canceled() {
 			return nil
 		}
-		out[name] = ModuleInfo{Name: name, Kind: "native", Description: mod.Description}
+		// Do not hash a potentially oversized name again on the VM loop.
+		out = append(out, ModuleInfo{Name: name, Kind: "native", Description: mod.Description})
 	}
 	return out
 }

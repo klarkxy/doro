@@ -113,7 +113,7 @@ type Manager struct {
 	closed              bool
 	sessions            map[SessionKey]*logicalSession
 	ephemeralVMs        map[*managedVM]struct{}
-	pendingCloseVMs     []*managedVM
+	pendingCloses       []func() error
 	hotSlots            int
 	activeSeq           uint64
 	totalIdleDemotions  uint64
@@ -224,10 +224,13 @@ func (m *Manager) releaseHotSlotLocked(s *logicalSession) {
 }
 
 func (m *Manager) recordFailedCloseLocked(vm *managedVM) {
-	if vm == nil || vm.isClosedOK() {
-		return
+	// The built-in runtime closes once. Its cleanup can be retried
+	// independently. A custom VM owns its entire Close protocol.
+	retry := vm.closeOnce
+	if c, ok := vm.raw.(*cleanupVM); ok {
+		retry = c.cleanup
 	}
-	m.pendingCloseVMs = append(m.pendingCloseVMs, vm)
+	m.pendingCloses = append(m.pendingCloses, retry)
 }
 
 func (m *Manager) beginInFlight() bool {
@@ -1448,10 +1451,10 @@ func (m *Manager) Close() error {
 
 	// 3. Claim live VMs. The owning operation detaches each after physical close.
 	var (
-		idleArchives []archiveWork
-		busyVMs      []shutdownVM
-		busyCancels  []context.CancelCauseFunc
-		pendingVMs   []*managedVM
+		idleArchives  []archiveWork
+		busyVMs       []shutdownVM
+		busyCancels   []context.CancelCauseFunc
+		pendingCloses []func() error
 	)
 	m.withLock(func() {
 		now := m.now()
@@ -1519,7 +1522,7 @@ func (m *Manager) Close() error {
 			}
 		}
 		for vm := range m.ephemeralVMs {
-			pendingVMs = append(pendingVMs, vm)
+			pendingCloses = append(pendingCloses, vm.closeOnce)
 			delete(m.ephemeralVMs, vm)
 		}
 	})
@@ -1541,11 +1544,11 @@ func (m *Manager) Close() error {
 	}
 	// Include cleanup failures from the last physical close attempts.
 	m.withLock(func() {
-		pendingVMs = append(pendingVMs, m.pendingCloseVMs...)
-		m.pendingCloseVMs = nil
+		pendingCloses = append(pendingCloses, m.pendingCloses...)
+		m.pendingCloses = nil
 	})
-	for _, vm := range pendingVMs {
-		if err := vm.closeOnce(); err != nil {
+	for _, retry := range pendingCloses {
+		if err := retry(); err != nil {
 			errs = append(errs, err)
 		}
 	}

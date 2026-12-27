@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -456,6 +457,63 @@ func TestManager_ReaperShutdownRetryKeepsVMVisible(t *testing.T) {
 	}
 	if st := mgr.Stats(); st.ArchivedSessions != 1 || st.HotVMs != 0 || !vm.Closed() || attempts != 2 {
 		t.Fatalf("failed to account for shutdown retry: attempts=%d stats=%+v", attempts, st)
+	}
+}
+
+func TestManager_RetryBuilderCleanup(t *testing.T) {
+	for _, path := range []string{"builder", "preset"} {
+		t.Run(path, func(t *testing.T) {
+			failure := errors.New("cleanup unavailable")
+			var attempts, released int
+			cleanup := func() error {
+				attempts++
+				if attempts == 1 {
+					return failure
+				}
+				return nil
+			}
+			factory := host.ModeVMFactoryWithBuilder(func(context.Context, host.VMSpec) (mode.Options, func() error, error) {
+				return mode.Options{}, cleanup, nil
+			})
+			if path == "preset" {
+				reg := preset.NewRegistry()
+				if err := reg.Register(preset.FuncPreset{
+					PresetName: "probe",
+					ApplyFunc: func(_ context.Context, opts preset.ApplyOptions, _ *mode.StaticRegistry) error {
+						opts.RegisterCleanup(cleanup)
+						opts.RegisterCleanup(func() error { released++; return nil })
+						return nil
+					},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				factory = host.PresetVMFactory(host.PresetVMConfig{Registry: reg, Presets: []string{"probe"}})
+			}
+			var raw host.VM
+			mgr, err := host.NewManager(host.Config{MaxHotVMs: 1, VMFactory: func(ctx context.Context, spec host.VMSpec) (host.VM, error) {
+				vm, err := factory(ctx, spec)
+				raw = vm
+				return vm, err
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer mgr.Close()
+			key := host.SessionKey{Name: path}
+			if _, err := mgr.Submit(t.Context(), key, mode.Request{Code: "1"}, host.SubmitOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			snap, err := mgr.Archive(t.Context(), key, host.ArchiveReasonManual)
+			if !errors.Is(err, failure) || !raw.Closed() || snap.State != host.StateArchived || mgr.Stats().HotVMs != 0 || attempts != 1 {
+				t.Fatalf("first close: snap=%+v err=%v attempts=%d", snap, err, attempts)
+			}
+			if err := mgr.Close(); err != nil || attempts != 2 {
+				t.Fatalf("shutdown did not retry cleanup: err=%v attempts=%d", err, attempts)
+			}
+			if err := raw.Close(); err != nil || attempts != 2 || (path == "preset" && released != 1) {
+				t.Fatalf("successful cleanup repeated: err=%v attempts=%d released=%d", err, attempts, released)
+			}
+		})
 	}
 }
 

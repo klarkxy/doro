@@ -187,3 +187,39 @@ func TestArgumentDiagnosticLiteralHelpID(t *testing.T) {
 		}
 	}
 }
+
+func TestWrappedArgumentPathIsPrivate(t *testing.T) {
+	detail := &engine.InputError{
+		Category: mode.ErrInvalidArgument, Path: "arg[1][2].private.key", Message: "expected a string",
+	}
+	wrapped := fmt.Errorf("host validation: %w", detail)
+	for _, tc := range []struct {
+		name     string
+		validate error
+	}{
+		{"handler", nil},
+		{"validator", detail},
+		{"wrapped validator", wrapped},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := mode.HostFuncOptions{Name: "check"}
+			if tc.validate != nil {
+				opts.ValidateArgs = func([]any) error { return tc.validate }
+			}
+			fn := mode.NewHostFunc(opts, func(context.Context, []any) (any, error) { return nil, wrapped })
+			s := catalogSession(t, nil)
+			res, err := s.Submit(t.Context(), mode.Request{Code: "await inputs.fn()", Inputs: map[string]any{"fn": fn}})
+			if !errors.Is(err, mode.ErrRuntime) || res.Error == nil {
+				t.Fatal(err)
+			}
+			if tc.validate == nil && !errors.Is(err, detail) {
+				t.Fatalf("lost original host error: %v", err)
+			}
+			for _, msg := range []string{res.Error.Message, catalogEval(t, s, "String(_error)").(string)} {
+				if strings.Contains(msg, "private") || !strings.Contains(msg, "arg[1][2]: expected a string") {
+					t.Errorf("unsafe or incomplete argument diagnostic: %q", msg)
+				}
+			}
+		})
+	}
+}

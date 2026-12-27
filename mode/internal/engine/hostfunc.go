@@ -176,7 +176,7 @@ func (h *HostFunc) validateArityAndCustom(args []any) (err error) {
 			return &InputError{
 				Category: ErrInvalidArgument,
 				Cause:    vErr,
-				Message:  vErr.Error(),
+				Message:  argumentMessage(vErr),
 			}
 		}
 	}

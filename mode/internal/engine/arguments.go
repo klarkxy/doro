@@ -32,7 +32,8 @@ func (s *jsExtractState) fail(cause error, path valuePath, msg string) error {
 // Keep the full path on InputError for the host. Object keys in JS arguments
 // may themselves be private paths or credentials, so only show indices in JS.
 func argumentMessage(err error) string {
-	if detail, ok := err.(*InputError); ok && detail.Path != "" {
+	var detail *InputError
+	if errors.As(err, &detail) && detail.Path != "" {
 		indices, _, _ := strings.Cut(detail.Path, ".")
 		return trimToUTF8Bytes(indices, 64) + ": " + detail.Message
 	}

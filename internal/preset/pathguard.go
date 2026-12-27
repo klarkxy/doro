@@ -753,6 +753,9 @@ func (g *PathGuard) walkConfinedLinks(candidate, rawPath string, unlinkOnly bool
 		}
 
 		linfo, err := os.Lstat(next)
+		if errors.Is(err, fs.ErrPermission) {
+			return "", hopPaths, pathPermissionError(rawPath, err)
+		}
 		if unlinkOnly && errors.Is(err, fs.ErrNotExist) {
 			// Skip just the nonexistent subtree. If ".." returns to cur,
 			// resume the normal link and root checks on the remaining path.
@@ -862,7 +865,12 @@ func (g *PathGuard) resolveLinksUnconfinedWithHops(candidate, rawPath string) (s
 			return "", hopPaths, err
 		}
 
+		// ReadDir can supply a link name even when search permission is
+		// missing for the very first Lstat, before we have recorded a hop.
 		linfo, err := os.Lstat(next)
+		if errors.Is(err, fs.ErrPermission) {
+			return "", hopPaths, pathPermissionError(rawPath, err)
+		}
 		if err != nil {
 			if errors.Is(err, syscall.ENOTDIR) {
 				return "", nil, fmt.Errorf("access path %q: %w", rawPath, syscall.ENOTDIR)
@@ -914,6 +922,17 @@ func (g *PathGuard) resolveLinksUnconfinedWithHops(candidate, rawPath string) (s
 	return cur, hopPaths, nil
 }
 
+// Keep both the inspection failure used by traversal and the permission
+// errno for direct operations. Wrapping os.PathError would reveal the host path.
+func pathPermissionError(rawPath string, err error) error {
+	cause := fs.ErrPermission
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		cause = errno
+	}
+	return fmt.Errorf("access path %q: %w: %w", rawPath, errPathInspection, cause)
+}
+
 // Join discards "..", "." and a trailing slash. Replay their directory
 // requirements even in a missing suffix, where we normally permit creation.
 // Looking up "." checks search permission (including ACLs) without requiring
@@ -932,8 +951,8 @@ func joinLinkComponents(rawPath, dir string, parts ...string) (string, error) {
 					cause = syscall.ENOTDIR
 				case errors.Is(err, fs.ErrNotExist):
 					cause = fs.ErrNotExist
-				case errors.Is(err, syscall.EACCES):
-					cause = fmt.Errorf("%w: %w", errPathInspection, syscall.EACCES)
+				case errors.Is(err, fs.ErrPermission):
+					return "", pathPermissionError(rawPath, err)
 				}
 				return "", fmt.Errorf("access path %q: %w", rawPath, cause)
 			}

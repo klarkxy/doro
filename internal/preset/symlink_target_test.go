@@ -139,9 +139,11 @@ func TestSymlinkTargetSearchPermission(t *testing.T) {
 				}
 			}
 			for name, target := range map[string]string{
-				"via":       "real/locked",
-				"src/b.txt": "../via/../note",
-				"parent":    root + "/real/locked/../sub",
+				"via":               "real/locked",
+				"src/b.txt":         "../via/../note",
+				"src/c.txt":         "../real/locked/leaf",
+				"real/locked/d.txt": "../note",
+				"parent":            root + "/real/locked/../sub",
 			} {
 				if err := os.Symlink(target, filepath.Join(root, name)); err != nil {
 					t.Fatal(err)
@@ -173,6 +175,8 @@ func TestSymlinkTargetSearchPermission(t *testing.T) {
 				args []any
 			}{
 				{"stat", w.fsStat, []any{"src/b.txt"}},
+				{"stat target", w.fsStat, []any{"src/c.txt"}},
+				{"stat link", w.fsStat, []any{"real/locked/d.txt"}},
 				{"edit", w.fsEdit, []any{"src/b.txt", "original", "edited"}},
 				{"write", w.fsWrite, []any{"src/b.txt", "written"}},
 				{"remove", w.fsRemove, []any{"parent/child"}},
@@ -193,10 +197,14 @@ func TestSymlinkTargetSearchPermission(t *testing.T) {
 				const opts = {maxEntries: 1};
 				const list = await fs.list("src", opts);
 				const glob = await fs.glob("*.txt", {...opts, cwd:"src"});
-				return list[0].name === "a.txt" && glob[0] === "a.txt" &&
-					[list, glob].every(page => page.length === 1 && !page.complete &&
+				// ReadDir has a link name even when Lstat cannot inspect the link itself.
+				const locked = await fs.glob("*.txt", {cwd:"real/locked"});
+				return list.length === 1 && list[0].name === "a.txt" &&
+					glob.length === 1 && glob[0] === "a.txt" && locked.length === 0 &&
+					[list, glob, locked].every(page => !page.complete &&
 						page.truncated === null && page.nextOffset === null && page.truncatedReason === "ioError");
 			`)
+			// Identical glob warnings are coalesced within the turn.
 			if res.Value != true || len(res.SourceWarnings) != 2 {
 				t.Errorf("unverified link changed page boundaries: %+v", res)
 			}

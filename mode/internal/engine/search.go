@@ -227,6 +227,10 @@ func (r *Runtime) describeCapability(js goja.String, id string) (string, bool) {
 		return "", true
 	}
 	if !ok {
+		// An unmounted capability may itself have an ID-shaped name.
+		if _, unavailable := r.unavailableCaps[strings.TrimSpace(id)]; unavailable {
+			return "", false
+		}
 		// A stale ID is not a module specifier. Avoid a second, unscoped
 		// lookup and a full module scan in ordinary string help.
 		if source, tail, _ := strings.Cut(id, ":"); source != "" {

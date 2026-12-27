@@ -260,7 +260,13 @@ func (r *Runtime) formatLoadedModuleHelp(vm *goja.Runtime, obj *goja.Object, mdo
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("module %q (%s)", mdoc.Name, mdoc.Kind))
 	if mdoc.Description != "" {
-		b.WriteString(": " + r.helpText(mdoc.Description))
+		// A custom listing can supply a description without PackageHelp.
+		// Leave room for the loaded exports even for unbounded host text.
+		summary, cut := catalogText(mdoc.Description, modules.MaxSummaryBytes, r.redact)
+		b.WriteString(": " + summary)
+		if cut {
+			b.WriteString("…")
+		}
 	}
 	b.WriteString("\n")
 	if obj == vm.GlobalObject() {

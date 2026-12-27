@@ -227,15 +227,11 @@ func (m *moduleLoader) availableInfos(scope *evalScope) []modules.ModuleInfo {
 	// Package visibility remains the off-loop startup snapshot.
 	if sr, ok := m.reg.(*modules.StaticRegistry); ok && sr != nil {
 		seen := modules.NativeCatalogInfo(sr, scope.catalogCanceled)
-		for _, pkg := range m.cachedPackages {
-			if scope.catalogCanceled() {
-				return nil
-			}
-			if _, native := seen[pkg.Name]; !native || m.resolvedPackage(pkg.Name) {
-				seen[pkg.Name] = pkg
-			}
-		}
-		out := make([]modules.ModuleInfo, 0, len(seen))
+		// Keep both candidates. A top-level package may still be initializing
+		// when a new native name triggers this refresh. Resolve the winner
+		// at use time, just as for public listings from wrappers.
+		out := make([]modules.ModuleInfo, 0, len(seen)+len(m.cachedPackages))
+		out = append(out, m.cachedPackages...)
 		for _, info := range seen {
 			if scope.catalogCanceled() {
 				return nil

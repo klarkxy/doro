@@ -352,7 +352,7 @@ func (view *StaticRegistry) scanManifest(pkgPath string, src *registeredSource) 
 	if hit, ok := view.probeManifests[src]; ok {
 		return hit.pkg, hit.err == nil, hit.err
 	}
-	budget, limited := view.loader.(interface{ ChargeManifest(int) bool })
+	budget, limited := view.loader.(manifestBudget)
 	if limited && !budget.ChargeManifest(len(src.data)) {
 		return nil, false, ErrModuleLimitExceeded
 	}

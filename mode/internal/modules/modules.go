@@ -376,8 +376,22 @@ func (r *StaticRegistry) LoadSource(virtualPath string) ([]byte, error) {
 
 // loadSourceWithOrigin only forwards reload support for an actual loader hit.
 // An in-memory source shadowing a local file is still an in-memory source.
-// Capture the immutable registration with the bytes under the same lock.
 func (r *StaticRegistry) loadSourceWithOrigin(virtualPath string, resolved *ResolvedModule) ([]byte, string, error) {
+	return r.readSource(virtualPath, func(src *registeredSource) ([]byte, error) {
+		if resolved != nil {
+			resolved.registration = src
+		}
+		// Listing reads registered manifests directly through scanManifest.
+		if r.probeManifests != nil {
+			return nil, nil
+		}
+		return slices.Clone(src.data), nil
+	})
+}
+
+// Snapshot the immutable registration before calling out. A nil read function
+// only checks the existence of a registered entry.
+func (r *StaticRegistry) readSource(virtualPath string, read func(*registeredSource) ([]byte, error)) ([]byte, string, error) {
 	if r == nil {
 		return nil, "", ErrModuleNotFound
 	}
@@ -387,20 +401,15 @@ func (r *StaticRegistry) loadSourceWithOrigin(virtualPath string, resolved *Reso
 	}
 
 	r.mu.RLock()
-	if src, ok := r.sources[cleaned]; ok {
-		if resolved != nil {
-			resolved.registration = src
-		}
-		var copied []byte
-		// Discovery reads registered manifests directly, never script bodies.
-		if r.probeManifests == nil {
-			copied = slices.Clone(src.data)
-		}
-		r.mu.RUnlock()
-		return copied, "", nil
-	}
-	loader := r.loader
+	registered, loader := r.sources[cleaned], r.loader
 	r.mu.RUnlock()
+	if registered != nil {
+		if read == nil {
+			return nil, "", nil
+		}
+		data, err := read(registered)
+		return data, "", err
+	}
 
 	if loader == nil {
 		return nil, "", ErrModuleNotFound
@@ -533,13 +542,44 @@ func (r *StaticRegistry) listSourcePackages(available map[string]ModuleInfo) []s
 	return slices.Compact(names)
 }
 
+type manifestBudget interface {
+	ChargeManifest(int) bool
+}
+
+// An exact check can use a budgeted loader without the listing snapshot.
+// Keep its budget local to the check so explicit loads still see full sources.
+type specifierProbe struct {
+	*StaticRegistry
+	budget manifestBudget
+}
+
+// Resolve uses LoadSource for package metadata and LoadSourceWithOrigin
+// for entries. An entry can itself be package.json.
+func (p specifierProbe) LoadSource(virtualPath string) ([]byte, error) {
+	src, _, err := p.readSource(virtualPath, func(src *registeredSource) ([]byte, error) {
+		if !p.budget.ChargeManifest(len(src.data)) {
+			return nil, ErrModuleLimitExceeded
+		}
+		return src.data, nil
+	})
+	return src, err
+}
+
+func (p specifierProbe) LoadSourceWithOrigin(virtualPath string) ([]byte, string, error) {
+	return p.readSource(virtualPath, nil)
+}
+
 // CheckBareSpecifier resolves an exact bare name or package subpath without
 // initializing the module. Supply a discovery loader to avoid reading scripts.
 func (r *StaticRegistry) CheckBareSpecifier(name string) error {
 	if r == nil || !ValidCatalogName(name) {
 		return ErrInvalidSpecifier
 	}
-	_, err := Resolve(r, "", "", name)
+	var reg Registry = r
+	if budget, ok := r.loader.(manifestBudget); ok {
+		reg = specifierProbe{r, budget}
+	}
+	_, err := Resolve(reg, "", "", name)
 	return err
 }
 

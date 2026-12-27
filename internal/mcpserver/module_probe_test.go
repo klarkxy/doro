@@ -1,6 +1,7 @@
 package mcpserver
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -87,6 +88,49 @@ func TestProbeLocalModulesLeavesUnverifiedNamesOut(t *testing.T) {
 	}
 	if got := ProbeLocalModules(loader, names); len(got) != maxModuleCandidates {
 		t.Fatalf("checked %d names before candidate exhaustion", len(got))
+	}
+}
+
+func TestCheckBareSpecifierSharesProbeBudgetWithMemory(t *testing.T) {
+	root := t.TempDir()
+	loader := discoveryLoader(t, root)
+	handle, err := loader.openRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handle.Close()
+
+	const manifest = `{"exports":"./entry.cjs"}`
+	writeLocalModule(t, root, "disk/package.json", manifest)
+	writeLocalModule(t, root, "disk/entry.cjs", "")
+	budget := newModuleScanBudget()
+	const self = `{"exports":"./package.json"}`
+	budget.manifestBytes = int64(2*len(manifest) + len(self))
+	reg := mode.NewStaticRegistry(loader.probeLoader(handle, budget))
+	if err := reg.RegisterPackage("self", map[string]string{"package.json": self}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"first", "last"} {
+		if err := reg.RegisterPackage(name, map[string]string{"package.json": manifest, "entry.cjs": ""}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The manifest for self is also its entry. Checking that the entry
+	// exists must not charge a second time for the same metadata.
+	for _, name := range []string{"first", "disk", "self"} {
+		if err := reg.CheckBareSpecifier(name); err != nil {
+			t.Fatalf("CheckBareSpecifier(%q): %v", name, err)
+		}
+	}
+	if budget.manifestBytes != 0 {
+		t.Fatalf("remaining manifest bytes = %d, want 0", budget.manifestBytes)
+	}
+	if err := reg.CheckBareSpecifier("last"); !errors.Is(err, mode.ErrModuleLimitExceeded) {
+		t.Fatalf("over-budget memory manifest: %v, want ErrModuleLimitExceeded", err)
+	}
+	if !reg.CanResolvePackage("last") {
+		t.Fatal("probe budget affected explicit memory resolution")
 	}
 }
 

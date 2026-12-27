@@ -97,12 +97,12 @@ type Window struct {
 	pendingAction  string // "", "reset", or "close"
 	pendingSess    *mode.Session
 	pendingSubID   uint64
-	pendingDone    chan struct{}
-	pendingErr     error
+	pendingAsync   *asyncAction
 	closed         bool
 
-	internalSubmitDepth atomic.Int32
-	submitSeq           atomic.Uint64
+	// Concurrent candidates must suppress only their own ready-hook turns.
+	bootstrapping sync.Map // *mode.Session -> struct{}
+	submitSeq     atomic.Uint64
 
 	activeMu            sync.RWMutex
 	activeEmit          func(tui.WindowEvent) error
@@ -209,7 +209,7 @@ func New(cfg Config) (*Window, error) {
 			// doro.ask() does not dump all old archived turns into its prompt; they
 			// remain queryable via session.history() and session.show(n).
 			if w.doro != nil {
-				w.doro.markSeen(w.record.LatestAppendedSeq())
+				w.doro.markSeen(w.record.LatestAppendedSeq(), false)
 			}
 		}
 		return w, nil
@@ -239,7 +239,7 @@ func (w *Window) createBootstrappedSession(baseOpts mode.Options, owner *statusV
 	}
 	baseOnTurn := opts.OnTurnEvent
 	opts.OnTurnEvent = func(ev mode.TurnEvent) {
-		if w.isInternalSubmitActive() {
+		if w.isBootstrapping(owner.sess) {
 			return
 		}
 		w.onTurnEvent(ev)
@@ -308,8 +308,8 @@ func (w *Window) bootstrapSession(sess *mode.Session) error {
   if (w.doro) defineRO("doro", w.doro);
 })();`
 
-	w.internalSubmitDepth.Add(1)
-	defer w.internalSubmitDepth.Add(-1)
+	w.bootstrapping.Store(sess, struct{}{})
+	defer w.bootstrapping.Delete(sess)
 
 	if err := sess.Bootstrap(context.Background(), bootstrap); err != nil {
 		return fmt.Errorf("window: mount globals: %w", err)
@@ -322,15 +322,24 @@ func (w *Window) bootstrapSession(sess *mode.Session) error {
 	return nil
 }
 
-func (w *Window) isInternalSubmitActive() bool {
-	return w.internalSubmitDepth.Load() > 0
+func (w *Window) isBootstrapping(sess *mode.Session) bool {
+	_, ok := w.bootstrapping.Load(sess)
+	return ok
 }
 
 func (w *Window) initStandaloneSession(incrementGen bool) error {
+	return w.initStandaloneSessionFrom(nil, incrementGen)
+}
+
+func (w *Window) initStandaloneSessionFrom(expected *mode.Session, incrementGen bool) error {
 	w.mu.RLock()
 	old := w.sess
 	owner := &statusVM{sessionID: w.sessionID, generation: w.vmGeneration}
 	w.mu.RUnlock()
+	// A direct turn's goroutine may not start until after another reset won.
+	if expected != nil && old != expected {
+		return mode.ErrBusy
+	}
 	if incrementGen {
 		owner.generation++
 	}
@@ -355,6 +364,9 @@ func (w *Window) initStandaloneSession(incrementGen bool) error {
 	w.sess = sess
 	w.sessionID = owner.sessionID
 	w.vmGeneration = owner.generation
+	if a := w.pendingAsync; a != nil && old != nil && a.resetFrom == old {
+		w.finishAsyncLocked(a, nil)
+	}
 	w.mu.Unlock()
 
 	if old != nil {
@@ -480,6 +492,31 @@ func (w *Window) schedulePostTurnAction(sess *mode.Session, action string) {
 	w.mu.Unlock()
 }
 
+// Standalone resets of the same physical VM share a completion. The first
+// publication releases all waiters, even if other ready hooks are still running.
+type asyncAction struct {
+	done      chan struct{}
+	err       error // immutable after done closes
+	resetFrom *mode.Session
+	attempts  int
+}
+
+func (w *Window) finishAsyncLocked(a *asyncAction, err error) {
+	if a.attempts == 0 {
+		return
+	}
+	a.attempts--
+	if err != nil && a.attempts > 0 {
+		return // Another candidate can still succeed.
+	}
+	a.attempts = 0
+	a.err = err
+	if w.pendingAsync == a {
+		w.pendingAsync = nil
+	}
+	close(a.done)
+}
+
 // onTurnEvent executes any post-turn reset/close scheduled by a direct
 // `win.Session().Submit(...)` call outside `Window.Submit` immediately after
 // that root turn ends so pending actions never leak into a later unrelated turn.
@@ -492,12 +529,23 @@ func (w *Window) onTurnEvent(ev mode.TurnEvent) {
 		w.mu.Unlock()
 		return
 	}
-	act := w.pendingAction
+	act, origin := w.pendingAction, w.pendingSess
 	w.pendingAction = ""
 	w.pendingSess = nil
-	done := make(chan struct{})
-	w.pendingDone = done
-	w.pendingErr = nil
+	var resetFrom *mode.Session
+	if act == "reset" && w.cfg.HostSessionControl == nil {
+		if origin != w.sess {
+			w.mu.Unlock()
+			return
+		}
+		resetFrom = origin
+	}
+	a := w.pendingAsync
+	if resetFrom == nil || a == nil || a.resetFrom != resetFrom {
+		a = &asyncAction{done: make(chan struct{}), resetFrom: resetFrom}
+		w.pendingAsync = a
+	}
+	a.attempts++
 	w.mu.Unlock()
 
 	go func() {
@@ -514,36 +562,28 @@ func (w *Window) onTurnEvent(ev mode.TurnEvent) {
 			if w.cfg.HostSessionControl != nil {
 				_, opErr = w.cfg.HostSessionControl.Reset(context.Background())
 			} else {
-				opErr = w.initStandaloneSession(true)
+				opErr = w.initStandaloneSessionFrom(resetFrom, true)
 			}
 		}
 		w.mu.Lock()
-		w.pendingErr = opErr
-		if w.pendingDone == done {
-			w.pendingDone = nil
-		}
+		w.finishAsyncLocked(a, opErr)
 		w.mu.Unlock()
-		close(done)
 	}()
 }
 
 func (w *Window) waitPendingAsyncAction(ctx context.Context) error {
 	w.mu.RLock()
-	done := w.pendingDone
+	a := w.pendingAsync
 	w.mu.RUnlock()
-	if done == nil {
+	if a == nil {
 		return nil
 	}
 	select {
-	case <-done:
+	case <-a.done:
+		return a.err
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	w.mu.Lock()
-	err := w.pendingErr
-	w.pendingErr = nil
-	w.mu.Unlock()
-	return err
 }
 
 func (w *Window) pendingActionForSession(sess *mode.Session) string {
@@ -791,7 +831,7 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 	}
 
 	valueAvail := res.HasResult && !res.IsUndefined && res.TurnSeq > 0 && !out.SessionClosed
-	w.record.Append(PublicTurn{
+	turnSeq = w.record.Append(PublicTurn{
 		BackgroundWarnings: out.BackgroundWarnings,
 
 		TurnSeq:        turnSeq,
@@ -814,6 +854,7 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 		Error:          out.Error,
 		ErrorMessage:   errMsg,
 	})
+	out.BackgroundWarnings = w.record.toolWarnings(turnSeq)
 
 	// If script called exit(code), close the window cleanly so subsequent tool steps
 	// observe SessionClosed rather than continuing on an exited session.
@@ -1051,7 +1092,7 @@ func (w *Window) executeHumanTurn(
 	usedDoro := w.activeTurnUsedDoro
 	w.activeMu.RUnlock()
 	if (isCommentOnly || usedDoro) && w.doro != nil && toolErr == nil {
-		w.doro.markSeen(seq)
+		w.doro.markSeen(seq, turn.HasBackgroundWarnings())
 	}
 
 	if emit != nil {

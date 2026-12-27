@@ -215,12 +215,12 @@ func (b *HostBridge) activeWindow() (*Window, error) {
 // seamlessly despite per-Runtime CommonJS module caching.
 func (b *HostBridge) dynamicWindowModuleExports(owner *statusVM) map[string]any {
 	sessionExports := map[string]any{
-		"status": mode.NewSyncFunc("session.status", func(_ context.Context, _ []any) (any, error) {
+		"status": mode.NewSyncFunc("session.status", func(ctx context.Context, _ []any) (any, error) {
 			w, err := b.activeWindow()
 			if err != nil {
 				return nil, err
 			}
-			return w.sessionStatusFor(owner)
+			return w.sessionStatusFor(ctx, owner)
 		}),
 		"history": mode.NewSyncFunc("session.history", func(_ context.Context, args []any) (any, error) {
 			w, err := b.activeWindow()
@@ -491,7 +491,7 @@ func (b *HostBridge) createDeferredSession(opts mode.Options, owner *statusVM) (
 		w := b.win
 		b.mu.RUnlock()
 		if w != nil {
-			if w.isInternalSubmitActive() {
+			if w.isBootstrapping(owner.sess) {
 				return
 			}
 			w.onTurnEvent(ev)

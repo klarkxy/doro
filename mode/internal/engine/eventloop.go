@@ -119,7 +119,6 @@ type EventLoop struct {
 	asyncStack           []asyncScopeFrame
 	lastSubscription     *promiseSubscription
 	sharedBatch          bool // loop-only, sticky until this goja drain ends
-	reactionJobs         []reactionJob
 	enterResolver        func(goja.FunctionCall) goja.Value
 	awaitJobs            []func(*goja.Runtime)
 	selfInterruptedScope int64
@@ -649,7 +648,6 @@ func (l *EventLoop) run() {
 		l.mu.Lock()
 		if l.closing {
 			l.jobs = nil
-			l.reactionJobs = nil
 			l.awaitJobs = nil
 			l.interruptBarriers = nil
 			l.closed = true
@@ -662,12 +660,6 @@ func (l *EventLoop) run() {
 			acknowledge()
 		}
 		l.interruptBarriers = nil
-		// Finish sibling reactions in registration order before isolated awaits.
-		if len(l.reactionJobs) != 0 {
-			l.mu.Unlock()
-			l.runJobSafe(l.runReactions)
-			continue
-		}
 		// Finish isolated continuations before timers and other submissions.
 		// Each gets its own goja drain, so an interrupt cannot drop a peer.
 		if len(l.awaitJobs) != 0 {

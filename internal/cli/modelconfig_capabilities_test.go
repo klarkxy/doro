@@ -608,3 +608,309 @@ func TestModelConfig_EnvPrecedenceCrossFileContextWindowAndValidation(t *testing
 		t.Fatalf("failed Doro.Set mutated active model to %q", winBad.Doro().Status().Model)
 	}
 }
+
+type stubCapabilitiesClient struct {
+	proto llm.Protocol
+	caps  func(model string) llm.Capabilities
+}
+
+func (s *stubCapabilitiesClient) Stream(context.Context, llm.Request, func(llm.Event) error) (llm.Response, error) {
+	return llm.Response{}, nil
+}
+
+func (s *stubCapabilitiesClient) Protocol() llm.Protocol {
+	return s.proto
+}
+
+func (s *stubCapabilitiesClient) Capabilities(model string) llm.Capabilities {
+	if s.caps != nil {
+		return s.caps(model)
+	}
+	return llm.Capabilities{}
+}
+
+func TestModelConfig_ModelsDevSnapshotFallbackPrecedenceAndBoundaries(t *testing.T) {
+	homeDir := t.TempDir()
+	wsDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(homeDir, ".doro"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Snapshot fills missing capabilities/limits, NEVER derives Effort from reasoning,
+	//    NEVER uses limit.output as default request MaxTokens, and NEVER alters routing/allowlist.
+	baseCfgJSON := `{
+  "protocol": "openai",
+  "base_url": "https://api.openai.com/v1",
+  "model": "gpt-5.4",
+  "models": ["gpt-5.4", "gpt-4o", "my-custom-model"],
+  "api_key": "sk-snapshot-boundary"
+}`
+	if err := os.WriteFile(filepath.Join(homeDir, ".doro", "config.json"), []byte(baseCfgJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		WorkDir: wsDir,
+		Getenv:  mapEnv(map[string]string{"HOME": homeDir, "USERPROFILE": homeDir}),
+	})
+	if err != nil {
+		t.Fatalf("ResolveModelConfigWithOptions: %v", err)
+	}
+
+	res54, err := cfg.ResolveForModel("gpt-5.4")
+	if err != nil {
+		t.Fatalf("ResolveForModel(gpt-5.4): %v", err)
+	}
+	if res54.Capabilities.ContextWindow != 1050000 ||
+		res54.Capabilities.MaxOutputTokens != 128000 ||
+		!res54.Capabilities.Reasoning.IsSupported() ||
+		!res54.Capabilities.ToolCall.IsSupported() ||
+		!res54.Capabilities.StructuredOutput.IsSupported() {
+		t.Fatalf("gpt-5.4 snapshot capabilities mismatch: %+v", res54.Capabilities)
+	}
+	if res54.Effort != "" {
+		t.Fatalf("snapshot reasoning=true must NOT derive Effort, got %q", res54.Effort)
+	}
+	if res54.MaxTokens != 0 {
+		t.Fatalf("snapshot limit.output must NOT become default request MaxTokens, got %d", res54.MaxTokens)
+	}
+	if llmCfg := cfg.ToLLMConfig(); llmCfg.MaxTokens != 0 || llmCfg.Effort != "" || llmCfg.BaseURL != "https://api.openai.com/v1" || llmCfg.ResolvedProtocol() != llm.ProtocolOpenAI {
+		t.Fatalf("ToLLMConfig altered non-capability fields: %+v", llmCfg)
+	}
+	if got := cfg.AllowedModels(); len(got) != 3 || got[0] != "gpt-5.4" || got[1] != "gpt-4o" || got[2] != "my-custom-model" {
+		t.Fatalf("AllowedModels altered: %v", got)
+	}
+
+	// Unknown model keeps all capabilities unknown and stays allowed.
+	resUnknown, err := cfg.ResolveForModel("my-custom-model")
+	if err != nil {
+		t.Fatalf("ResolveForModel(my-custom-model): %v", err)
+	}
+	if !resUnknown.Capabilities.IsEmpty() || resUnknown.MaxTokens != 0 || resUnknown.Effort != "" {
+		t.Fatalf("unknown model must stay unknown, got %+v", resUnknown)
+	}
+
+	// 2. Valid provider info beats snapshot, invalid/missing provider fields fall back to snapshot,
+	//    and explicit user config (global < model_options < env < CLI) beats valid provider info.
+	injected := &stubCapabilitiesClient{
+		proto: llm.ProtocolOpenAI,
+		caps: func(string) llm.Capabilities {
+			return llm.Capabilities{
+				ContextWindow:   250000,                    // valid provider info -> beats snapshot (1050000)
+				MaxOutputTokens: -1,                        // invalid -> falls back to snapshot (128000)
+				Reasoning:       llm.CapabilityUnknown,     // missing -> falls back to snapshot (supported)
+				ToolCall:        llm.CapabilityUnsupported, // valid provider info -> beats snapshot (supported)
+			}
+		},
+	}
+	withProv, err := cfg.ResolveForModelWithClient("gpt-5.4", injected, true)
+	if err != nil {
+		t.Fatalf("ResolveForModelWithClient(provider): %v", err)
+	}
+	if withProv.Capabilities.ContextWindow != 250000 ||
+		withProv.Capabilities.MaxOutputTokens != 128000 ||
+		!withProv.Capabilities.Reasoning.IsSupported() ||
+		!withProv.Capabilities.ToolCall.IsUnsupported() ||
+		!withProv.Capabilities.StructuredOutput.IsSupported() {
+		t.Fatalf("valid provider info vs snapshot precedence failed: %+v", withProv.Capabilities)
+	}
+
+	// Explicit global config beats valid provider info and snapshot.
+	cfgGlobal := cfg
+	cfgGlobal.ContextWindow = 220000
+	cfgGlobal.Capabilities = llm.Capabilities{ToolCall: llm.CapabilitySupported}
+	withGlobal, err := cfgGlobal.ResolveForModelWithClient("gpt-5.4", injected, true)
+	if err != nil {
+		t.Fatalf("ResolveForModelWithClient(global): %v", err)
+	}
+	if withGlobal.Capabilities.ContextWindow != 220000 || !withGlobal.Capabilities.ToolCall.IsSupported() {
+		t.Fatalf("global user config failed to beat valid provider info: %+v", withGlobal.Capabilities)
+	}
+
+	// Explicit model_options beats global config; env beats model_options; CLI beats env.
+	cfgGlobal.ModelOptions = map[string]ModelOption{
+		"gpt-5.4": {ContextWindow: 180000},
+	}
+	withModelOpt, err := cfgGlobal.ResolveForModelWithClient("gpt-5.4", injected, true)
+	if err != nil {
+		t.Fatalf("ResolveForModelWithClient(model_options): %v", err)
+	}
+	if withModelOpt.Capabilities.ContextWindow != 180000 {
+		t.Fatalf("model_options failed to beat global config: got %d, want 180000", withModelOpt.Capabilities.ContextWindow)
+	}
+	cfgGlobal.EnvContextWindow = 140000
+	cfgGlobal.EnvContextWindowSet = true
+	withEnv, err := cfgGlobal.ResolveForModelWithClient("gpt-5.4", injected, true)
+	if err != nil {
+		t.Fatalf("ResolveForModelWithClient(env): %v", err)
+	}
+	if withEnv.Capabilities.ContextWindow != 140000 {
+		t.Fatalf("env failed to beat model_options: got %d, want 140000", withEnv.Capabilities.ContextWindow)
+	}
+	cfgGlobal.CLIContextWindow = 96000
+	withCLI, err := cfgGlobal.ResolveForModelWithClient("gpt-5.4", injected, true)
+	if err != nil {
+		t.Fatalf("ResolveForModelWithClient(cli): %v", err)
+	}
+	if withCLI.Capabilities.ContextWindow != 96000 {
+		t.Fatalf("CLI failed to beat env: got %d, want 96000", withCLI.Capabilities.ContextWindow)
+	}
+
+	// Explicit DORO_CONTEXT_WINDOW=0 clears snapshot context_window back to unknown (0).
+	cfgEnvZero, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		WorkDir: wsDir,
+		Getenv: mapEnv(map[string]string{
+			"HOME":                homeDir,
+			"USERPROFILE":         homeDir,
+			"DORO_CONTEXT_WINDOW": "0",
+		}),
+	})
+	if err != nil {
+		t.Fatalf("ResolveModelConfigWithOptions(env zero): %v", err)
+	}
+	resZero, err := cfgEnvZero.ResolveForModel("gpt-5.4")
+	if err != nil {
+		t.Fatalf("ResolveForModel(gpt-5.4 env zero): %v", err)
+	}
+	if resZero.Capabilities.ContextWindow != 0 {
+		t.Fatalf("DORO_CONTEXT_WINDOW=0 did not clear snapshot context window: got %d", resZero.Capabilities.ContextWindow)
+	}
+
+	// 3. Same model name across different providers (zhipuai vs alibaba for glm-5.4)
+	//    on a custom gateway URL: explicit provider disambiguates cleanly, while
+	//    missing provider stays unknown instead of colliding.
+	zhipuCfgPath := filepath.Join(t.TempDir(), "zhipu.json")
+	if err := os.WriteFile(zhipuCfgPath, []byte(`{
+  "provider": "zhipuai",
+  "protocol": "openai",
+  "base_url": "https://custom-gateway.example/v1",
+  "model": "glm-5.4",
+  "api_key": "sk-zhipu"
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	aliCfgPath := filepath.Join(t.TempDir(), "alibaba.json")
+	if err := os.WriteFile(aliCfgPath, []byte(`{
+  "provider": "alibaba",
+  "protocol": "openai",
+  "base_url": "https://custom-gateway.example/v1",
+  "model": "glm-5.4",
+  "api_key": "sk-ali"
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ambigCfgPath := filepath.Join(t.TempDir(), "ambig.json")
+	if err := os.WriteFile(ambigCfgPath, []byte(`{
+  "protocol": "openai",
+  "base_url": "https://custom-gateway.example/v1",
+  "model": "glm-5.4",
+  "api_key": "sk-ambig"
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	zCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{ConfigPath: zhipuCfgPath, Getenv: emptyEnv, Protocol: "openai"})
+	if err != nil {
+		t.Fatalf("load zhipu config: %v", err)
+	}
+	aCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{ConfigPath: aliCfgPath, Getenv: emptyEnv})
+	if err != nil {
+		t.Fatalf("load alibaba config: %v", err)
+	}
+	ambigCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{ConfigPath: ambigCfgPath, Getenv: emptyEnv})
+	if err != nil {
+		t.Fatalf("load ambig config: %v", err)
+	}
+
+	zRes, err := zCfg.ResolveForModel("glm-5.4")
+	if err != nil {
+		t.Fatalf("ResolveForModel(zhipuai/glm-5.4): %v", err)
+	}
+	aRes, err := aCfg.ResolveForModel("glm-5.4")
+	if err != nil {
+		t.Fatalf("ResolveForModel(alibaba/glm-5.4): %v", err)
+	}
+	ambigRes, err := ambigCfg.ResolveForModel("glm-5.4")
+	if err != nil {
+		t.Fatalf("ResolveForModel(ambig/glm-5.4): %v", err)
+	}
+	if zRes.Capabilities.ContextWindow != 1000000 || aRes.Capabilities.ContextWindow != 1048576 {
+		t.Fatalf("cross-provider collision for glm-5.4: zhipuai=%d alibaba=%d", zRes.Capabilities.ContextWindow, aRes.Capabilities.ContextWindow)
+	}
+	if !ambigRes.Capabilities.IsEmpty() {
+		t.Fatalf("ambiguous custom gateway glm-5.4 should stay unknown, got %+v", ambigRes.Capabilities)
+	}
+	if zCfg.ToLLMConfig().Capabilities.ContextWindow != 1000000 || aCfg.ToLLMConfig().Capabilities.ContextWindow != 1048576 {
+		t.Fatalf("ToLLMConfig did not preserve provider-scoped snapshot: zhipuai=%+v alibaba=%+v", zCfg.ToLLMConfig().Capabilities, aCfg.ToLLMConfig().Capabilities)
+	}
+
+	// 4. Official BaseURL disambiguates DeepSeek vs MiniMax without needing provider field,
+	//    and missing structured_output on MiniMax-M2.5 stays CapabilityUnknown.
+	dsCfgPath := filepath.Join(t.TempDir(), "deepseek.json")
+	if err := os.WriteFile(dsCfgPath, []byte(`{
+  "protocol": "openai",
+  "base_url": "https://api.deepseek.com",
+  "model": "deepseek-flash",
+  "api_key": "sk-ds"
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mmCfgPath := filepath.Join(t.TempDir(), "minimax.json")
+	if err := os.WriteFile(mmCfgPath, []byte(`{
+  "protocol": "anthropic",
+  "base_url": "https://api.minimax.io/anthropic/v1",
+  "model": "MiniMax-M2.5",
+  "api_key": "sk-mm"
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dsCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{ConfigPath: dsCfgPath, Getenv: emptyEnv})
+	if err != nil {
+		t.Fatalf("load deepseek config: %v", err)
+	}
+	dsRes, err := dsCfg.ResolveForModel("deepseek-flash")
+	if err != nil {
+		t.Fatalf("ResolveForModel(deepseek-flash): %v", err)
+	}
+	if dsRes.Capabilities.ContextWindow != 1048576 || dsRes.Capabilities.MaxOutputTokens != 393216 || !dsRes.Capabilities.StructuredOutput.IsSupported() || dsRes.MaxTokens != 0 || dsRes.Effort != "" {
+		t.Fatalf("unexpected deepseek-flash resolved settings: %+v", dsRes)
+	}
+
+	mmCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{ConfigPath: mmCfgPath, Getenv: emptyEnv})
+	if err != nil {
+		t.Fatalf("load minimax config: %v", err)
+	}
+	mmRes, err := mmCfg.ResolveForModel("MiniMax-M2.5")
+	if err != nil {
+		t.Fatalf("ResolveForModel(MiniMax-M2.5): %v", err)
+	}
+	if mmRes.Capabilities.ContextWindow != 204800 || mmRes.Capabilities.MaxOutputTokens != 131072 || !mmRes.Capabilities.Reasoning.IsSupported() || !mmRes.Capabilities.ToolCall.IsSupported() || mmRes.Capabilities.StructuredOutput.IsKnown() {
+		t.Fatalf("unexpected MiniMax-M2.5 resolved settings: %+v", mmRes.Capabilities)
+	}
+
+	// 5. DORO_PROVIDER alongside DORO_PROTOCOL disambiguates colliding bare model IDs
+	//    without altering the wire protocol, and perModelOverlayCapabilities keeps global
+	//    user overrides ahead of provider-scoped snapshot fallback.
+	envProvCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		ConfigPath: ambigCfgPath,
+		Getenv: mapEnv(map[string]string{
+			"DORO_PROTOCOL": "openai",
+			"DORO_PROVIDER": "alibaba",
+		}),
+	})
+	if err != nil {
+		t.Fatalf("load env provider config: %v", err)
+	}
+	envProvRes, err := envProvCfg.ResolveForModel("glm-5.4")
+	if err != nil {
+		t.Fatalf("ResolveForModel(env alibaba/glm-5.4): %v", err)
+	}
+	if envProvRes.Protocol != llm.ProtocolOpenAI || envProvRes.Capabilities.ContextWindow != 1048576 {
+		t.Fatalf("DORO_PROVIDER failed to disambiguate without altering protocol: %+v", envProvRes)
+	}
+	envProvCfg.ContextWindow = 500000
+	if ov := envProvCfg.perModelOverlayCapabilities("glm-5.4"); ov.ContextWindow != 500000 || ov.MaxOutputTokens != 131072 {
+		t.Fatalf("perModelOverlayCapabilities failed user-over-snapshot precedence: %+v", ov)
+	}
+}

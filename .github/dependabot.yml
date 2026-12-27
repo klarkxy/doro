@@ -1,0 +1,15 @@
+# Keep root module Fantasy updates current via daily Dependabot checks.
+# Intentionally scoped strictly to directory "/" (root go.mod / go.sum);
+# the independent runtime module under mode/ MUST NOT be updated here.
+version: 2
+updates:
+  - package-ecosystem: "gomod"
+    directory: "/"
+    target-branch: "main"
+    schedule:
+      interval: "daily"
+    allow:
+      - dependency-name: "charm.land/fantasy"
+    commit-message:
+      prefix: "deps"
+    open-pull-requests-limit: 5

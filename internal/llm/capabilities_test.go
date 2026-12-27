@@ -145,17 +145,17 @@ func TestOpenAIStreamingReasoningTokensParsedWithoutDoubleCount(t *testing.T) {
 func TestCapabilitiesTriStateAndMergePrecedence(t *testing.T) {
 	// JSON unmarshaling supports booleans, strings, and null.
 	var decoded Capabilities
-	raw := `{"reasoning":true,"prompt_caching":"unsupported","structured_output":null,"context_window":131072,"max_output_tokens":16384}`
+	raw := `{"reasoning":true,"prompt_caching":"unsupported","tool_call":true,"structured_output":null,"context_window":131072,"max_output_tokens":16384}`
 	if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
 		t.Fatalf("unmarshal Capabilities: %v", err)
 	}
-	if !decoded.Reasoning.IsSupported() || !decoded.PromptCaching.IsUnsupported() || decoded.StructuredOutput.IsKnown() || decoded.ContextWindow != 131072 || decoded.MaxOutputTokens != 16384 {
+	if !decoded.Reasoning.IsSupported() || !decoded.PromptCaching.IsUnsupported() || !decoded.ToolCall.IsSupported() || decoded.StructuredOutput.IsKnown() || decoded.ContextWindow != 131072 || decoded.MaxOutputTokens != 16384 {
 		t.Fatalf("unexpected decoded Capabilities: %+v", decoded)
 	}
 
 	// Unknown model keeps unknown tri-state and 0 context window.
 	unknown := DefaultCapabilities(ProtocolOpenAI, "my-local-model")
-	if unknown.Reasoning.IsKnown() || unknown.PromptCaching.IsKnown() || unknown.StructuredOutput.IsKnown() || unknown.ContextWindow != 0 {
+	if unknown.Reasoning.IsKnown() || unknown.PromptCaching.IsKnown() || unknown.ToolCall.IsKnown() || unknown.StructuredOutput.IsKnown() || unknown.ContextWindow != 0 || unknown.MaxOutputTokens != 0 {
 		t.Fatalf("expected unknown defaults for custom model, got %+v", unknown)
 	}
 

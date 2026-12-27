@@ -185,6 +185,7 @@ func (s *CapabilityState) UnmarshalJSON(data []byte) error {
 type Capabilities struct {
 	Reasoning        CapabilityState `json:"reasoning,omitempty"`
 	PromptCaching    CapabilityState `json:"prompt_caching,omitempty"`
+	ToolCall         CapabilityState `json:"tool_call,omitempty"`
 	StructuredOutput CapabilityState `json:"structured_output,omitempty"`
 	// ContextWindow is the model's declared context window in tokens (0 = unknown).
 	ContextWindow int `json:"context_window,omitempty"`
@@ -202,6 +203,7 @@ type CapabilitiesProvider interface {
 func (c Capabilities) IsEmpty() bool {
 	return c.Reasoning == CapabilityUnknown &&
 		c.PromptCaching == CapabilityUnknown &&
+		c.ToolCall == CapabilityUnknown &&
 		c.StructuredOutput == CapabilityUnknown &&
 		c.ContextWindow == 0 &&
 		c.MaxOutputTokens == 0
@@ -213,6 +215,9 @@ func (c Capabilities) Validate() error {
 		return err
 	}
 	if err := c.PromptCaching.Validate("capabilities.prompt_caching"); err != nil {
+		return err
+	}
+	if err := c.ToolCall.Validate("capabilities.tool_call"); err != nil {
 		return err
 	}
 	if err := c.StructuredOutput.Validate("capabilities.structured_output"); err != nil {
@@ -246,6 +251,11 @@ func (c Capabilities) Normalize() Capabilities {
 	} else if strings.EqualFold(strings.TrimSpace(string(out.PromptCaching)), "unknown") {
 		out.PromptCaching = CapabilityUnknown
 	}
+	if out.ToolCall.IsKnown() {
+		out.ToolCall = NormalizeCapabilityState(string(out.ToolCall))
+	} else if strings.EqualFold(strings.TrimSpace(string(out.ToolCall)), "unknown") {
+		out.ToolCall = CapabilityUnknown
+	}
 	if out.StructuredOutput.IsKnown() {
 		out.StructuredOutput = NormalizeCapabilityState(string(out.StructuredOutput))
 	} else if strings.EqualFold(strings.TrimSpace(string(out.StructuredOutput)), "unknown") {
@@ -264,6 +274,9 @@ func (c Capabilities) Merge(override Capabilities) Capabilities {
 	if ov.PromptCaching.IsKnown() {
 		out.PromptCaching = ov.PromptCaching
 	}
+	if ov.ToolCall.IsKnown() {
+		out.ToolCall = ov.ToolCall
+	}
 	if ov.StructuredOutput.IsKnown() {
 		out.StructuredOutput = ov.StructuredOutput
 	}
@@ -277,7 +290,8 @@ func (c Capabilities) Merge(override Capabilities) Capabilities {
 }
 
 // MergeCapabilities merges capability layers in ascending precedence order
-// (e.g., adapter default -> user global config -> per-model config -> CLI override).
+// (e.g., snapshot/fallback -> valid provider info -> user global config ->
+// per-model config -> env -> CLI override).
 func MergeCapabilities(layers ...Capabilities) Capabilities {
 	var out Capabilities
 	for _, layer := range layers {
@@ -286,94 +300,162 @@ func MergeCapabilities(layers ...Capabilities) Capabilities {
 	return out
 }
 
-// DefaultCapabilities returns conservative adapter/model baseline capabilities
-// without relying on a giant static model registry. Uncertain properties stay
-// CapabilityUnknown / 0 so user config or CLI flags can declare them explicitly.
+// DefaultCapabilities returns baseline capabilities for (proto, model),
+// consulting the offline embedded models.dev snapshot first and falling back
+// to conservative unknown/legacy defaults only when absent from the snapshot.
 func DefaultCapabilities(proto Protocol, model string) Capabilities {
-	p := NormalizeProtocol(proto)
-	raw := strings.ToLower(strings.TrimSpace(model))
-	m := raw
-	if idx := strings.LastIndex(m, "/"); idx >= 0 {
-		m = m[idx+1:]
+	return DefaultCapabilitiesFor(ModelLookup{
+		Protocol: proto,
+		Model:    model,
+	})
+}
+
+// DefaultCapabilitiesFor returns baseline capabilities using full non-routing
+// lookup hints (Protocol, explicit Provider, official BaseURL, Model).
+// When matched in the offline models.dev snapshot, only snapshot fields (plus
+// protocol-level non-catalog traits such as Anthropic prompt caching) are used
+// so missing fields strictly stay CapabilityUnknown / 0.
+func DefaultCapabilitiesFor(lookup ModelLookup) Capabilities {
+	return defaultCapabilitiesWithCatalog(DefaultModelCatalog(), lookup)
+}
+
+// ResolveCapabilities resolves effective capabilities with exact precedence:
+// unknown-model defaults < models.dev snapshot < valid provider info < userLayers...
+func ResolveCapabilities(lookup ModelLookup, providerCaps Capabilities, userLayers ...Capabilities) Capabilities {
+	return ResolveCapabilitiesWithCatalog(DefaultModelCatalog(), lookup, providerCaps, userLayers...)
+}
+
+// ResolveCapabilitiesWithCatalog resolves capabilities against an explicit
+// catalog (nil falls back to unknown-model defaults), overlaying valid
+// providerCaps and then userLayers in ascending precedence order.
+func ResolveCapabilitiesWithCatalog(cat *ModelCatalog, lookup ModelLookup, providerCaps Capabilities, userLayers ...Capabilities) Capabilities {
+	base := defaultCapabilitiesWithCatalog(cat, lookup)
+	layers := make([]Capabilities, 0, 2+len(userLayers))
+	layers = append(layers, base, sanitizeValidCapabilities(providerCaps))
+	layers = append(layers, userLayers...)
+	return MergeCapabilities(layers...)
+}
+
+func sanitizeValidCapabilities(c Capabilities) Capabilities {
+	var out Capabilities
+	if c.Reasoning.Validate("capabilities.reasoning") == nil && c.Reasoning.IsKnown() {
+		out.Reasoning = NormalizeCapabilityState(string(c.Reasoning))
 	}
+	if c.PromptCaching.Validate("capabilities.prompt_caching") == nil && c.PromptCaching.IsKnown() {
+		out.PromptCaching = NormalizeCapabilityState(string(c.PromptCaching))
+	}
+	if c.ToolCall.Validate("capabilities.tool_call") == nil && c.ToolCall.IsKnown() {
+		out.ToolCall = NormalizeCapabilityState(string(c.ToolCall))
+	}
+	if c.StructuredOutput.Validate("capabilities.structured_output") == nil && c.StructuredOutput.IsKnown() {
+		out.StructuredOutput = NormalizeCapabilityState(string(c.StructuredOutput))
+	}
+	if c.ContextWindow > 0 {
+		out.ContextWindow = c.ContextWindow
+	}
+	if c.MaxOutputTokens > 0 {
+		out.MaxOutputTokens = c.MaxOutputTokens
+	}
+	return out
+}
+
+func defaultCapabilitiesWithCatalog(cat *ModelCatalog, lookup ModelLookup) Capabilities {
+	p := NormalizeProtocol(lookup.Protocol)
+	if entry, _, ok := cat.Lookup(lookup); ok {
+		caps := entry.Capabilities()
+		if p == ProtocolAnthropic {
+			caps.PromptCaching = CapabilitySupported
+		}
+		return caps
+	}
+	return unknownModelFallbackCapabilities(lookup)
+}
+
+// unknownModelFallbackCapabilities supplies conservative defaults ONLY for
+// retired/legacy model families absent from the embedded models.dev snapshot.
+// Truly unknown or custom models stay CapabilityUnknown / 0, and arbitrary
+// third-party relay prefixes are never stripped or guessed.
+func unknownModelFallbackCapabilities(lookup ModelLookup) Capabilities {
+	p := NormalizeProtocol(lookup.Protocol)
+	raw := strings.ToLower(strings.TrimSpace(lookup.Model))
 
 	var caps Capabilities
+	if p == ProtocolAnthropic {
+		caps.PromptCaching = CapabilitySupported
+	}
+	if raw == "" {
+		return caps
+	}
+
+	scopedProv := normalizeExplicitProviderHint(lookup.Provider)
+	if scopedProv == "" {
+		scopedProv = catalogProviderFromBaseURL(lookup.BaseURL)
+	}
+
+	m := raw
+	if prefix, rest, hasSlash := strings.Cut(raw, "/"); hasSlash {
+		canon := canonicalCatalogProvider(prefix)
+		switch canon {
+		case "openai", "anthropic", "deepseek":
+			if scopedProv != "" && scopedProv != canon {
+				return caps
+			}
+			scopedProv = canon
+			m = strings.TrimSpace(rest)
+		default:
+			// Do not strip unknown relay/gateway prefixes.
+			return caps
+		}
+	}
+
 	switch p {
 	case ProtocolAnthropic:
-		caps.PromptCaching = CapabilitySupported
-		// Handle Bedrock/namespaced prefixes such as "us.anthropic.claude-sonnet-4-...".
-		if idx := strings.Index(m, "claude-"); idx > 0 {
-			m = m[idx:]
+		if scopedProv != "" && scopedProv != "anthropic" {
+			return caps
 		}
-		switch {
-		case strings.HasPrefix(m, "claude-sonnet-4"),
-			strings.HasPrefix(m, "claude-opus-4"),
-			strings.HasPrefix(m, "claude-haiku-4"):
-			caps.Reasoning = CapabilitySupported
-			caps.StructuredOutput = CapabilitySupported
-			caps.ContextWindow = 200000
-		case strings.HasPrefix(m, "claude-3-7-"):
-			caps.Reasoning = CapabilitySupported
-			caps.ContextWindow = 200000
-		case strings.HasPrefix(m, "claude-3-5-"),
-			strings.HasPrefix(m, "claude-3-opus"),
-			strings.HasPrefix(m, "claude-3-sonnet"),
-			strings.HasPrefix(m, "claude-3-haiku"):
-			caps.Reasoning = CapabilityUnsupported
-			caps.StructuredOutput = CapabilityUnsupported
-			caps.ContextWindow = 200000
-		default:
-			if major, minor, ok := parseClaudeModelVersion(raw); ok {
-				if major < 3 || (major == 3 && minor <= 5) {
-					caps.Reasoning = CapabilityUnsupported
-					caps.StructuredOutput = CapabilityUnsupported
-				} else if major >= 4 {
-					caps.Reasoning = CapabilitySupported
-					caps.StructuredOutput = CapabilitySupported
-				} else if major == 3 && minor >= 7 {
-					caps.Reasoning = CapabilitySupported
+		if major, minor, ok := parseClaudeModelVersion(m); ok {
+			switch {
+			case major < 3 || (major == 3 && minor <= 5):
+				caps.Reasoning = CapabilityUnsupported
+				caps.StructuredOutput = CapabilityUnsupported
+				if major == 3 {
+					caps.ContextWindow = 200000
+				}
+			case major == 3 && minor >= 7:
+				caps.Reasoning = CapabilitySupported
+				caps.ContextWindow = 200000
+			case major >= 4:
+				caps.Reasoning = CapabilitySupported
+				caps.StructuredOutput = CapabilitySupported
+				if major == 4 && minor <= 5 {
+					caps.ContextWindow = 200000
 				}
 			}
 		}
-	case ProtocolOpenAI:
-		switch {
-		case strings.HasPrefix(m, "o1"),
-			strings.HasPrefix(m, "o3"),
-			strings.HasPrefix(m, "o4"),
-			strings.HasPrefix(m, "gpt-5"):
-			caps.Reasoning = CapabilitySupported
-			caps.StructuredOutput = CapabilitySupported
-		case strings.HasPrefix(m, "gpt-4.1"):
-			caps.Reasoning = CapabilityUnsupported
-			caps.StructuredOutput = CapabilitySupported
-			caps.ContextWindow = 1047576
-		case strings.HasPrefix(m, "gpt-4o"):
-			caps.Reasoning = CapabilityUnsupported
-			caps.StructuredOutput = CapabilitySupported
-			caps.ContextWindow = 128000
-		case strings.HasPrefix(m, "deepseek-reasoner"),
-			strings.HasPrefix(m, "deepseek-r1"):
-			caps.Reasoning = CapabilitySupported
-		case strings.HasPrefix(m, "deepseek-chat"):
-			caps.Reasoning = CapabilityUnsupported
+	case ProtocolOpenAI, ProtocolOpenAIResponses:
+		if scopedProv == "" || scopedProv == "openai" {
+			switch {
+			case strings.HasPrefix(m, "o1"),
+				strings.HasPrefix(m, "o3"),
+				strings.HasPrefix(m, "o4"),
+				strings.HasPrefix(m, "gpt-5"):
+				caps.Reasoning = CapabilitySupported
+				caps.StructuredOutput = CapabilitySupported
+				return caps
+			case p == ProtocolOpenAIResponses && strings.HasPrefix(m, "codex-"):
+				caps.Reasoning = CapabilitySupported
+				caps.StructuredOutput = CapabilitySupported
+				return caps
+			}
 		}
-	case ProtocolOpenAIResponses:
-		switch {
-		case strings.HasPrefix(m, "o1"),
-			strings.HasPrefix(m, "o3"),
-			strings.HasPrefix(m, "o4"),
-			strings.HasPrefix(m, "gpt-5"),
-			strings.HasPrefix(m, "codex-"):
-			caps.Reasoning = CapabilitySupported
-			caps.StructuredOutput = CapabilitySupported
-		case strings.HasPrefix(m, "gpt-4.1"):
-			caps.Reasoning = CapabilityUnsupported
-			caps.StructuredOutput = CapabilitySupported
-			caps.ContextWindow = 1047576
-		case strings.HasPrefix(m, "gpt-4o"):
-			caps.Reasoning = CapabilityUnsupported
-			caps.StructuredOutput = CapabilitySupported
-			caps.ContextWindow = 128000
+		if p == ProtocolOpenAI && (scopedProv == "" || scopedProv == "deepseek") {
+			switch {
+			case strings.HasPrefix(m, "deepseek-reasoner"),
+				strings.HasPrefix(m, "deepseek-r1"):
+				caps.Reasoning = CapabilitySupported
+			case strings.HasPrefix(m, "deepseek-chat"):
+				caps.Reasoning = CapabilityUnsupported
+			}
 		}
 	}
 	return caps

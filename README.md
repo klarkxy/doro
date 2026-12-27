@@ -118,6 +118,31 @@ CGO_ENABLED=0 go build -o doro .
 ./doro --preset coding --confirm
 ~~~
 
+### 模型能力快照（models.dev）与依赖跟进
+
+`doro` 在构建时通过 `//go:embed` 内嵌精简的离线模型能力快照 [`internal/llm/models_snapshot.json`](internal/llm/models_snapshot.json)，仅从官方供应商提取 `limit.context`、`limit.output`、`reasoning`、`tool_call`、`structured_output` 五个实际消费字段，并按官方供应商 ID + 模型 ID 稳定排序。普通构建、测试、启动与推理零联网依赖；目录仅用于补齐缺失能力信息，不会改写协议、地址、密钥、模型可用性或计费。生效优先级始终为：`CLI > 环境变量 > model_options > 全局配置 > 有效供应商信息 > models.dev 快照 > 未知模型旧默认`（缺失字段保持未知，`reasoning` 布尔值不推导 effort 档位，`limit.output` 不作为默认请求 `max_tokens`）。
+
+- **生成 / 刷新命令**（纯 Go 标准库实现，同一输入字节级一致；遇到无效或空输入拒绝写入，不会覆盖已有有效快照）：
+  ~~~sh
+  # 联机拉取最新 https://models.dev/api.json 并刷新内嵌快照
+  go generate ./internal/llm
+  # 或在仓库根目录显式执行：
+  go run ./internal/llm/cmd/genmodels -out internal/llm/models_snapshot.json
+
+  # 从本地样例离线可重复生成
+  go run ./internal/llm/cmd/genmodels -in ./models_dev_api.json -out internal/llm/models_snapshot.json
+  ~~~
+- **刷新时机**：官方模型新增、上下文窗口或输出上限变更、或配合根模块依赖升级时按需手工刷新，审阅快照 diff 并运行离线测试验证：
+  ~~~sh
+  go test -count=1 ./internal/llm/... ./internal/cli/...
+  ~~~
+- **回退方法**：若刷新快照引发异常，直接用 Git 还原快照文件并重新验证即可；无需重编时也可通过配置文件（`context_window` / `capabilities` / `model_options`）、环境变量（如 `DORO_CONTEXT_WINDOW`）或 CLI 参数显式覆盖单个模型参数：
+  ~~~sh
+  git checkout HEAD~1 -- internal/llm/models_snapshot.json
+  go test -count=1 ./internal/llm/... ./internal/cli/...
+  ~~~
+- **Fantasy 依赖跟进**：[`.github/dependabot.yml`](.github/dependabot.yml) 每日仅检查根模块（`directory: "/"`）的 `charm.land/fantasy` 发布版并走现有 CI 验证，不触碰独立运行时模块 `mode/`，构建时亦不自动拉取最新版本。
+
 ## 查阅
 
 - [双色鲸鱼标志与应用图标](assets/brand/README.md) 提供横排和竖排标志、桌面图标和 favicon。支持 MCP 图标的客户端可以直接从 `doro mcp` 读取内嵌图标。

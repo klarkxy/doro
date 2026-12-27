@@ -84,6 +84,7 @@ func NewReadlineEditor(cfg ReadlineConfig) *ReadlineEditor {
 		HistoryCycling: true,
 	}
 	bindWordCommands(ed)
+	ed.BindKey(keys.CtrlR, searchBackward)
 	if cfg.Color {
 		theme := DefaultTheme(true)
 		hl := cfg.Highlight

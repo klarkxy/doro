@@ -51,6 +51,7 @@ type catalogIndex struct {
 	items      []modules.Capability
 	seen       map[string]struct{}
 	scope      *evalScope
+	background *Runtime
 	start      catalogCursor
 	query      string
 	preferred  int
@@ -89,7 +90,10 @@ func Capabilities(reg modules.Registry) []modules.Capability {
 func (m *moduleLoader) capabilities(query string, start catalogCursor) catalogIndex {
 	scope := m.rt.getScope(m.rt.loop.CurrentExecScope())
 	c := catalogIndex{bounded: true, scope: scope, start: start, query: query, redact: m.rt.redact}
-	if scope.catalogCanceled() {
+	if scope == nil {
+		c.background = m.rt
+	}
+	if c.canceled() {
 		return c
 	}
 	c.nativeDoc = useNativeDescription(m.reg)
@@ -199,6 +203,24 @@ func (s *evalScope) catalogCanceled() bool {
 	return s != nil && s.aborted.Load()
 }
 
+// An earlier turn's timer has no live scope of its own. A foreground
+// interrupt cannot stop that timer's JS, but its barrier still needs the
+// same loop. Yield the search, leaving the timer and its owner intact.
+func (c *catalogIndex) canceled() bool {
+	if c.background == nil {
+		return c.scope.catalogCanceled()
+	}
+	r := c.background
+	r.scopeMu.RLock()
+	defer r.scopeMu.RUnlock()
+	for _, s := range r.scopes {
+		if s.catalogCanceled() {
+			return true
+		}
+	}
+	return false
+}
+
 // Keep one public description per (name, kind). A native candidate may
 // disappear after startup, leaving a published package as the only choice.
 func sortedModuleInfos(infos []modules.ModuleInfo) []modules.ModuleInfo {
@@ -291,7 +313,7 @@ func jsStringLiteral(s string) string {
 // Call only when there is more work. Cancellation ends the request, while
 // running out of room produces a usable page with explicit partial coverage.
 func (c *catalogIndex) stop(module int, phase string, at int) bool {
-	if c.scope.catalogCanceled() {
+	if c.canceled() {
 		return true
 	}
 	if c.bounded && (len(c.items) >= maxCatalogItems || c.scanned >= maxCatalogScan) {
@@ -383,7 +405,7 @@ func (c *catalogIndex) moduleOperation(info modules.ModuleInfo) modules.Operatio
 }
 
 func (c *catalogIndex) collect(lookup func(string) (*modules.NativeModule, bool), visible []modules.ModuleInfo) {
-	if c.scope.catalogCanceled() {
+	if c.canceled() {
 		return
 	}
 	c.seen = make(map[string]struct{})

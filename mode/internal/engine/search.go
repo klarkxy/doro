@@ -145,20 +145,27 @@ func searchPage(vm *goja.Runtime, index catalogIndex, query string, offset int) 
 	terms := strings.Fields(q)
 	var matches []catalogHit
 	for i, c := range index.items {
-		if index.scope.catalogCanceled() {
-			return goja.Undefined()
+		if index.canceled() {
+			break
 		}
 		if rank := matchRank(c, query, q, terms); rank > 0 {
 			matches = append(matches, catalogHit{i, rank, c.Priority, c.ID})
 		}
 	}
+	if !index.canceled() {
+		// Sort only hits. No need to sort the full VM catalog first.
+		slices.SortFunc(matches, compareHits)
+	}
 	if index.scope.catalogCanceled() {
 		return goja.Undefined()
 	}
-	// Sort only hits. There is no need to sort the full VM catalog first.
-	slices.SortFunc(matches, compareHits)
-	if index.scope.catalogCanceled() {
-		return goja.Undefined()
+	yielded := index.canceled()
+	if yielded {
+		// A background callback still expects a page. Do not publish
+		// incomplete rankings or advance its cursor past unscanned rows.
+		matches = nil
+		index.partial = true
+		index.next = ""
 	}
 	start := min(offset, len(matches))
 	stop := min(start+searchPageSize, len(matches))
@@ -196,7 +203,9 @@ func searchPage(vm *goja.Runtime, index catalogIndex, query string, offset int) 
 		put(out, "cursor", index.start.String())
 	}
 	hint := "Use help(match.id) for details."
-	if len(matches) == 0 {
+	if yielded {
+		hint = "Search paused for a foreground interrupt. Retry this segment."
+	} else if len(matches) == 0 {
 		hint = "No matches in this segment."
 	}
 	if stop < len(matches) {

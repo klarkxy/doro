@@ -224,3 +224,17 @@ func TestStructuredPreviewEscapedBudgets(t *testing.T) {
 		}
 	}
 }
+
+func TestSampledObjectIdentifierBudget(t *testing.T) {
+	const want = `{"omitted":2,"sample":{"a":1,"id":"important","path":"/a","z":2}}`
+	wire, _ := json.Marshal(want)
+	r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, MaxResultBytes: len(wire)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got := mustEval(t, r, `({a:1, body:"x".repeat(500),id:"important", path:"/a", x:0,z:2})`, nil)
+	if got.Value != want || got.Coverage.Head != 4 || got.Coverage.Total != 6 {
+		t.Fatalf("limit=%d want=%s got=%+v", len(wire), want, got)
+	}
+}

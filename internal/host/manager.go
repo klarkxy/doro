@@ -351,8 +351,9 @@ var (
 // If the session is already busy with another foreground turn, Submit returns ErrSessionBusy.
 // If all MaxHotVMs slots are simultaneously busy executing foreground turns and a new VM
 // is required, Submit returns a retryable *PoolBusyError wrapping ErrPoolBusy.
-// If CloseSession or Close cancels a running turn, the returned error matches
-// ErrSessionClosed or ErrHostClosed respectively, mode.ErrClosed, and the VM error.
+// If CloseSession or Close cancels a running turn first, the returned error
+// matches ErrSessionClosed or ErrHostClosed respectively, mode.ErrClosed, and
+// the VM error. A later close does not reclassify a caller cancellation.
 func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, opts SubmitOptions) (SubmitResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -628,13 +629,12 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 	})
 
 	if closedBy != nil {
-		// Cancellation can reach Submit before VM.Close. Keep the VM's original
-		// interruption and classify the close in either order, outside m.mu.
-		canceled := errors.Is(submitErr, context.Canceled) || errors.Is(submitErr, mode.ErrCanceled)
-		if canceled && !errors.Is(submitErr, mode.ErrClosed) {
-			submitErr = errors.Join(closedBy, mode.ErrClosed, submitErr)
-		} else {
+		// A custom VM may return its own error for ctx.Done(). Keep that
+		// chain intact and inspect it only after releasing the busy slot.
+		if errors.Is(submitErr, mode.ErrClosed) {
 			submitErr = errors.Join(closedBy, submitErr)
+		} else {
+			submitErr = errors.Join(closedBy, mode.ErrClosed, submitErr)
 		}
 	}
 

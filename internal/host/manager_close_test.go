@@ -3,6 +3,7 @@ package host_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -96,30 +97,41 @@ func TestManager_BusyTurnCanceledBeforeVMClose(t *testing.T) {
 	}
 }
 
-// Hold the VM's response until both cancellation sources have fired.
+// Hold the VM response until Close has started and any late caller cancellation has fired.
 type gatedCancelVM struct {
 	ctxOnlyVM
-	observed chan struct{}
-	release  chan struct{}
+	observed  chan struct{}
+	release   chan struct{}
+	cancelErr error
 }
 
 func (v *gatedCancelVM) Submit(ctx context.Context, req mode.Request) (mode.Result, error) {
 	res, err := v.ctxOnlyVM.Submit(ctx, req)
 	close(v.observed)
 	<-v.release
+	if v.cancelErr != nil {
+		return res, v.cancelErr
+	}
 	return res, err
 }
 
 func TestManager_BusyTurnFirstCancellation(t *testing.T) {
+	stopped := errors.New("evaluation aborted")
+	custom := fmt.Errorf("custom VM: %w", stopped)
 	for _, tc := range []struct {
 		name        string
 		closeErr    error
 		callerFirst bool
+		vmErr       error
 	}{
-		{"CloseSessionThenCaller", host.ErrSessionClosed, false},
-		{"CloseThenCaller", host.ErrHostClosed, false},
-		{"CallerThenCloseSession", host.ErrSessionClosed, true},
-		{"CallerThenClose", host.ErrHostClosed, true},
+		{"CloseSessionThenCaller", host.ErrSessionClosed, false, nil},
+		{"CloseThenCaller", host.ErrHostClosed, false, nil},
+		{"CallerThenCloseSession", host.ErrSessionClosed, true, nil},
+		{"CallerThenClose", host.ErrHostClosed, true, nil},
+		{"CustomCloseSession", host.ErrSessionClosed, false, custom},
+		{"CustomClose", host.ErrHostClosed, false, custom},
+		{"CustomCallerThenCloseSession", host.ErrSessionClosed, true, custom},
+		{"CustomCallerThenClose", host.ErrHostClosed, true, custom},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancelCause(t.Context())
@@ -128,14 +140,16 @@ func TestManager_BusyTurnFirstCancellation(t *testing.T) {
 				ctxOnlyVM: ctxOnlyVM{id: "gated", entered: make(chan struct{})},
 				observed:  make(chan struct{}),
 				release:   make(chan struct{}),
+				cancelErr: tc.vmErr,
 			}
 			vm.closeFn = func() error {
 				defer close(vm.release)
 				select {
 				case <-vm.observed:
-					// Even if the caller cancels before Submit returns, the
-					// first cancellation must still identify the closer.
-					cancel(context.Canceled)
+					if tc.vmErr == nil {
+						// Cancel late, while Submit is still at the gate.
+						cancel(context.Canceled)
+					}
 					return nil
 				case <-time.After(5 * time.Second):
 					cancel(nil)
@@ -178,8 +192,12 @@ func TestManager_BusyTurnFirstCancellation(t *testing.T) {
 				t.Fatal(err)
 			}
 			submitErr := <-done
-			if !errors.Is(submitErr, context.Canceled) {
-				t.Errorf("Submit lost VM cancellation: %v", submitErr)
+			if tc.vmErr == nil {
+				if !errors.Is(submitErr, context.Canceled) {
+					t.Errorf("Submit lost VM cancellation: %v", submitErr)
+				}
+			} else if !errors.Is(submitErr, custom) || !errors.Is(submitErr, stopped) {
+				t.Errorf("Submit lost custom VM error chain: %v", submitErr)
 			}
 			for _, closed := range []error{host.ErrSessionClosed, host.ErrHostClosed, mode.ErrClosed} {
 				want := !tc.callerFirst && (closed == tc.closeErr || closed == mode.ErrClosed)

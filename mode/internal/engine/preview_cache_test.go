@@ -77,6 +77,31 @@ func TestSampledTextCacheBound(t *testing.T) {
 	}
 }
 
+func TestSampledNativeTextMasksStayPerField(t *testing.T) {
+	vm := goja.New()
+	obj := vm.NewObject()
+	calls := 0
+	p := resultSampler{rt: &Runtime{redact: func(s string) string {
+		calls++
+		return s[len(s)-3:] + strconv.Itoa(calls)
+	}}}
+	native := func(tail string) goja.String {
+		return goja.StringFromUTF16(utf16.Encode([]rune(strings.Repeat("界", 1000) + tail)))
+	}
+	a, b := native("one"), native("two")
+	for i, tc := range []struct {
+		key  string
+		js   goja.String
+		want string
+	}{
+		{"a", a, "one1"}, {"b", a, "one2"}, {"c", b, "two3"}, {"a", a, "one1"},
+	} {
+		if got := p.text(previewField{obj, tc.key}, tc.js, 64); got != tc.want {
+			t.Fatalf("visit %d = %q, want %q", i, got, tc.want)
+		}
+	}
+}
+
 func TestSampledMixedWholeAliasedText(t *testing.T) {
 	calls := 0
 	r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, MaxResultBytes: 2048, Redact: func(s string) string {

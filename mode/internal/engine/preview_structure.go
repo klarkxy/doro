@@ -57,6 +57,10 @@ type resultSampler struct {
 	texts     map[previewField]maskedText
 	numbers   map[previewField]any
 	ambiguous map[*goja.Object]map[string]bool
+
+	// One whole-field conversion per sampler, never a mask shared across fields.
+	lastNative goja.String
+	lastUTF8   string
 }
 
 type previewField struct {
@@ -141,8 +145,7 @@ func (p *resultSampler) fieldText(field previewField, js goja.String, room int) 
 	// An alias can get a larger slot later. Mask once with enough context
 	// for any sample, or for the mixed formatter's larger first pass.
 	limit := max(room, maxSampleTextBytes)
-	first, last, w := p.rt.stringEdges(js, limit+previewRedactSlackBytes)
-	m := maskedText{first, last, w.whole}
+	m := p.maskText(js, limit+previewRedactSlackBytes)
 	if p.rt.redact != nil {
 		if p.texts == nil {
 			p.texts = make(map[previewField]maskedText)
@@ -154,6 +157,23 @@ func (p *resultSampler) fieldText(field previewField, js goja.String, room int) 
 		}
 	}
 	return m
+}
+
+func (p *resultSampler) maskText(js goja.String, limit int) maskedText {
+	// Opaque redactors need the entire field up to stringEdges' native
+	// limit. A repeated UTF-16 value would otherwise allocate a fresh
+	// conversion for every key. Keep at most 3 bytes per code unit.
+	if p.rt.redact != nil && p.rt.redactPreviewEdge == nil && !hasDirectString(js, p.rt.hostStringType) {
+		if n := js.Length(); n > maxSampleTextBytes && n <= DefaultMaxResultBytes {
+			if p.lastNative == nil || !js.SameAs(p.lastNative) {
+				p.lastNative, p.lastUTF8 = js, js.String()
+			}
+			s := p.rt.redact(p.lastUTF8)
+			return maskedText{s, s, true}
+		}
+	}
+	first, last, w := p.rt.stringEdges(js, limit)
+	return maskedText{first, last, w.whole}
 }
 
 // Clone even short masks: the redactor may return a slice of a large UTF-8

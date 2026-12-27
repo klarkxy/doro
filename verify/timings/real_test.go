@@ -12,7 +12,7 @@ import (
 	"github.com/klarkxy/doro/internal/mcpserver"
 )
 
-func testLogCleanup(t *testing.T, bin string) {
+func testLogCleanup(t *testing.T, bin *measuredBinary) {
 	t.Helper()
 	dir := t.TempDir()
 	if err := os.Mkdir(filepath.Join(dir, "work"), 0700); err != nil {
@@ -81,14 +81,18 @@ func TestRealStdio(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds the offline doro executable")
 	}
-	bin := filepath.Join(t.TempDir(), "doro.exe")
-	build := exec.CommandContext(t.Context(), "go", "build", "-tags", "debug", "-o", bin, ".")
+	path := filepath.Join(t.TempDir(), "doro.exe")
+	build := exec.CommandContext(t.Context(), "go", "build", "-tags", "debug", "-o", path, ".")
 	build.Dir = "../.."
 	build.Env = append(os.Environ(), "GOPROXY=off")
 	if b, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("go build: %v\n%s", err, b)
 	}
 
+	bin, err := inspectBinary(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ambient := filepath.Join(t.TempDir(), "ambient.jsonl")
 	t.Setenv("DORO_DEBUG_LOG", ambient)
 	t.Run("log cleanup", func(t *testing.T) { testLogCleanup(t, bin) })
@@ -117,7 +121,7 @@ func TestRealStdio(t *testing.T) {
 		}
 	}
 
-	r, err := Run(t.Context(), bin, 1, 3, true)
+	r, err := Run(t.Context(), path, 1, 3, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,6 +168,44 @@ func TestRealStdio(t *testing.T) {
 	}
 	if _, ok := r.Summary["stdio/false/noop/reuse"]["handler_ms"]; ok {
 		t.Error("invented missing measurement")
+	}
+	checkPlan(t, r)
+}
+
+func TestServerRejectsChangedBinary(t *testing.T) {
+	dir := t.TempDir()
+	f, err := os.CreateTemp(dir, "doro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := f.Stat()
+	_ = f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := &measuredBinary{path: f.Name(), info: info}
+	if err := bin.check(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bin.path, []byte("rebuilt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := bin.check(); !errors.Is(err, errBinaryChanged) {
+		t.Fatalf("missed in-place change: %v", err)
+	}
+
+	// Replace the original with a different file of the original size and timestamp.
+	if err := os.Rename(bin.path, bin.path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bin.path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(bin.path, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := withServer(t.Context(), bin, dir, false, nil); !errors.Is(err, errBinaryChanged) {
+		t.Fatalf("expected rejection before launch, got %v", err)
 	}
 }
 

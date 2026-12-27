@@ -208,6 +208,112 @@ func TestModuleMountRejectsChangedLinkDuringInit(t *testing.T) {
 	}
 }
 
+func TestModuleMountLoaderWhileUnavailable(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "modules")
+	writeLocalModule(t, dir, "ok.js", "original")
+	writeLocalModule(t, dir, "vendor/hidden/index.js", "protected")
+	mount, err := NewModuleMount(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mount.Close()
+	moved := dir + "-old"
+	if err := os.Rename(dir, moved); err != nil {
+		t.Fatal(err)
+	}
+	cfg := preset.PathGuardConfig{ProtectedPaths: []string{"vendor/hidden"}}
+	if _, err := mount.Loader([]string{parent, dir}, cfg); err == nil {
+		t.Fatal("missing explicit workspace must still fail validation")
+	}
+	loader, err := mount.Loader([]string{t.TempDir()}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := loader.(mode.PackageLister).ListPackages
+	checkUnavailable := func() {
+		t.Helper()
+		if src, err := loader.Load("/node_modules/ok.js"); !errors.Is(err, mode.ErrInvalidSpecifier) || src != nil {
+			t.Fatalf("unexpected module read: %q, %v", src, err)
+		}
+		if names := list(); len(names) != 0 {
+			t.Fatalf("unexpected module names: %v", names)
+		}
+	}
+	checkUnavailable()
+	writeLocalModule(t, dir, "ok.js", "replacement")
+	checkUnavailable()
+	if err := os.Rename(dir, dir+"-replacement"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(moved, dir); err != nil {
+		t.Fatal(err)
+	}
+	if src, err := loader.Load("/node_modules/ok.js"); err != nil || string(src) != "original" {
+		t.Fatalf("restored module read: %q, %v", src, err)
+	}
+	if _, err := loader.Load("/node_modules/vendor/hidden/index.js"); !errors.Is(err, mode.ErrInvalidSpecifier) {
+		t.Fatalf("lost mount-relative guard on recovery: %v", err)
+	}
+	if names := list(); !slices.Equal(names, []string{"ok"}) {
+		t.Fatalf("restored module names: %v", names)
+	}
+}
+
+func TestModuleMountNestedWorkspaceRules(t *testing.T) {
+	outer := t.TempDir()
+	inner := filepath.Join(outer, "nested")
+	dir := filepath.Join(inner, "plugins")
+	for _, name := range []string{"public", "inner", "outer", "shared", "conflict", "excepted"} {
+		writeLocalModule(t, dir, name+"/index.js", "module.exports = '"+name+"'")
+	}
+	mount, err := NewModuleMount(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mount.Close()
+
+	cfg := preset.PathGuardConfig{
+		ProtectedPaths: []string{"plugins/inner", "nested/plugins/outer", "shared", "conflict", "plugins/excepted"},
+		AllowedPaths: []string{
+			"plugins/shared", "nested/plugins/shared", // both workspaces allow the package
+			"plugins/conflict", // outer workspace still denies descendants
+			"plugins/excepted", // same workspace exception to its own protection
+		},
+	}
+	for _, tc := range []struct {
+		name  string
+		roots []string
+	}{
+		{"outer first", []string{outer, inner}},
+		{"inner first", []string{inner, outer}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			loader, err := mount.Loader(tc.roots, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reg := mode.NewStaticRegistry(loader)
+			result, err := mode.Run(t.Context(), mode.Options{Modules: reg}, mode.Request{Code: `
+				const listed = require.available();
+				for (const name of ["public", "shared", "excepted"]) {
+					if (!listed.includes(name) || require(name) !== name) throw new Error("missing " + name);
+				}
+				for (const name of ["inner", "outer", "conflict"]) {
+					if (listed.includes(name)) throw new Error("listed " + name);
+					let denied = false;
+					try { require(name); } catch (e) { denied = e.message.includes("invalid module specifier"); }
+					if (!denied) throw new Error("expected read denial for " + name);
+				}
+				true
+			`})
+			if err != nil || result.Value != true {
+				t.Fatalf("nested module policy: %+v, %v", result, err)
+			}
+		})
+	}
+}
+
 func TestModuleMountClose(t *testing.T) {
 	dir := t.TempDir()
 	writeLocalModule(t, dir, "ok.js", "ok")

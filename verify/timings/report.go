@@ -2,9 +2,12 @@ package timings
 
 import (
 	"context"
+	"crypto/sha256"
 	"debug/buildinfo"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -31,6 +34,7 @@ func metrics(s Sample) map[string]int64 {
 		v["with_startup_us"] = s.ElapsedUS + s.StartupUS
 	}
 	for _, m := range s.Calls {
+		v["rpc_elapsed_us"] += m.ElapsedUS
 		v["sent_bytes"] += m.Sent
 		v["received_bytes"] += m.Received
 		v["encode_us"] += m.EncodeUS
@@ -77,6 +81,7 @@ func (all series) summary() map[string]map[string]distribution {
 }
 
 type Report struct {
+	Host        *hostRun                           `json:"host,omitempty"`
 	Environment map[string]any                     `json:"environment"`
 	Unavailable []string                           `json:"unavailable"`
 	Checks      []Check                            `json:"checks"`
@@ -84,26 +89,79 @@ type Report struct {
 	Summary     map[string]map[string]distribution `json:"summary"`
 }
 
-// Run performs n repetitions. Paired runs alternate recorder order to avoid
-// consistently charging the first process launch to the same configuration.
-func Run(ctx context.Context, binary string, n, rows int, paired bool) (*Report, error) {
+func validate(n, rows int) error {
 	if n < 1 || rows < 1 || rows > 25000 {
-		return nil, errors.New("require n >= 1 and 1..25000 rows per shard")
+		return errors.New("require n >= 1 and 1..25000 rows per shard")
 	}
-	bin, err := filepath.Abs(binary)
+	return nil
+}
+
+type measuredBinary struct {
+	path   string
+	info   os.FileInfo
+	build  *buildinfo.BuildInfo
+	digest string
+}
+
+// Read identity, build settings and digest through the same open file.
+func inspectBinary(binary string) (*measuredBinary, error) {
+	path, err := filepath.Abs(binary)
 	if err != nil {
 		return nil, err
 	}
-	build, err := buildinfo.ReadFile(bin)
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	build, err := buildinfo.Read(f)
 	if err != nil {
 		return nil, fmt.Errorf("read doro build info: %w", err)
 	}
+	digest := sha256.New()
+	if _, err := io.Copy(digest, f); err != nil {
+		return nil, err
+	}
+	return &measuredBinary{path, info, build, fmt.Sprintf("%x", digest.Sum(nil))}, nil
+}
+
+var errBinaryChanged = errors.New("doro executable changed during measurement")
+
+// Detect ordinary rebuilds and symlink changes without rehashing on the
+// timed path. This is not an atomic guarantee against concurrent mutation.
+func (bin *measuredBinary) check() error {
+	current, err := os.Stat(bin.path)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(bin.info, current) || bin.info.Size() != current.Size() ||
+		!bin.info.ModTime().Equal(current.ModTime()) {
+		return errBinaryChanged
+	}
+	return nil
+}
+
+// Run performs n repetitions. Paired runs alternate recorder order to avoid
+// consistently charging the first process launch to the same configuration.
+func Run(ctx context.Context, binary string, n, rows int, paired bool) (*Report, error) {
+	if err := validate(n, rows); err != nil {
+		return nil, err
+	}
+	bin, err := inspectBinary(binary)
+	if err != nil {
+		return nil, err
+	}
 	env := map[string]any{
-		"clock": clockName, "debug_tag": false, "os": runtime.GOOS, "arch": runtime.GOARCH, "logical_cpus": runtime.NumCPU(),
-		"driver_go": runtime.Version(), "doro_go": build.GoVersion, "protocol": protocol,
+		"doro_sha256": bin.digest,
+		"clock":       clockName, "debug_tag": false, "os": runtime.GOOS, "arch": runtime.GOARCH, "logical_cpus": runtime.NumCPU(),
+		"driver_go": runtime.Version(), "doro_go": bin.build.GoVersion, "protocol": protocol,
 		"preset": "coding", "rows_per_shard": rows, "paired": paired,
 	}
-	for _, setting := range build.Settings {
+	for _, setting := range bin.build.Settings {
 		switch setting.Key {
 		case "vcs.revision", "vcs.modified":
 			env[setting.Key] = setting.Value
@@ -111,7 +169,7 @@ func Run(ctx context.Context, binary string, n, rows int, paired bool) (*Report,
 			env["debug_tag"] = slices.Contains(strings.Split(setting.Value, ","), "debug")
 		}
 	}
-	r := &Report{Environment: env, Unavailable: []string{"server_queue", "js_only", "server_encode", "pipe_transit", "external_host_wait"}}
+	r := &Report{Environment: env, Unavailable: []string{"server_queue", "vm_only", "js_only", "server_encode", "pipe_transit", "external_host_wait"}}
 	all := series{}
 	for rep := 1; rep <= n; rep++ {
 		for index, task := range workloads(rows) {

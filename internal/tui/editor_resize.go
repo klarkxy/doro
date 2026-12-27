@@ -40,7 +40,7 @@ type promptTTY struct {
 	quoted       string
 	unread       string
 	out          *bufio.Writer
-	search       strings.Builder
+	searchErr    error
 	oldPrefix    []reflowCell // Non-nil during an off-screen edit, even for an empty prefix.
 
 	mu            sync.Mutex
@@ -237,74 +237,10 @@ func (t *promptTTY) stageEdit() {
 	t.buffer.Coloring = stagedPaint{t}
 }
 
-// Search writes directly to Out, bypassing fittedTab. Fold readline's
-// space / save cursor / backspace / overprint / restore sequences into
-// plain text before truncating or measuring the feedback.
-func searchText(frame string) string {
-	text := StripANSI(frame)
-	if strings.Contains(text, "\x1b7") {
-		text = strings.ReplaceAll(strings.ReplaceAll(text, "\x1b7", ""), "\x1b8", "")
-		var line []rune
-		for _, r := range text {
-			if r == '\b' && len(line) > 0 {
-				line = line[:len(line)-1]
-			} else {
-				line = append(line, r)
-			}
-		}
-		text = string(line)
-	}
-	return ExpandTabs(text, DefaultTabWidth)
-}
-
-// readline holds its command lock throughout incremental search. Forward
-// each flushed frame, keeping the final edit off-screen. On resize replace
-// the old prompt with a single bounded feedback row until the lock is free.
-func (t *promptTTY) showSearch() {
-	cells := t.feedback
-	column := 0
-	if t.pendingWidth > 0 {
-		t.clearPrompt(t.pendingWidth)
-		t.searchWidth = t.pendingWidth
-		// Keep the result visible without splitting a display cell.
-		start, left := len(cells), t.searchWidth-1
-		for start > 0 {
-			left -= renderedCell(cells[start-1]).width
-			if left < 0 {
-				break
-			}
-			start--
-		}
-		cells = cells[start:]
-	} else if !t.wrapped {
-		column = t.columns
-	}
-	fmt.Fprintf(t.out, "\x1b[%dG", column+1)
-	t.oldPrefix = make([]reflowCell, len(cells))
-	for i, cell := range cells {
-		cell.PrintTo(t.out)
-		t.oldPrefix[i] = renderedCell(cell)
-	}
-	t.out.WriteString("\x1b[0K")
-	t.out.Flush()
-}
-
 func (t *promptTTY) GetKey() (string, error) {
 	if t.inCommand != nil {
 		if t.inCommand == readline.CmdQuotedInsert {
 			return t.quoted, nil
-		}
-		if t.inCommand == readline.CmdISearchBackward {
-			t.mu.Lock()
-			t.feedback = readline.StringToMoji(searchText(t.search.String()))
-			t.search.Reset()
-			t.showSearch()
-			t.mu.Unlock()
-			key, err := t.readKey()
-			t.mu.Lock()
-			t.feedback = nil
-			t.mu.Unlock()
-			return key, err
 		}
 		return t.Tty.GetKey()
 	}
@@ -313,6 +249,9 @@ func (t *promptTTY) GetKey() (string, error) {
 	t.redraw()
 	t.oldPrefix, t.searchWidth = nil, 0
 	t.mu.Unlock()
+	if t.searchErr != nil {
+		return "", t.searchErr
+	}
 
 	key, err := t.readKey()
 	// Only the effective quoted-insert binding consumes another key. Wait
@@ -341,10 +280,8 @@ func (t *promptTTY) GetKey() (string, error) {
 			if b.Cursor < len(b.Buffer) && b.GetWidthBetween(b.ViewStart, b.Cursor+1) > b.ViewWidth() {
 				b.RepaintAfterPrompt()
 			}
-		case readline.CmdISearchBackward:
-			t.search.Reset()
-			b.Out = bufio.NewWriter(&t.search)
-			b.Coloring = stagedPaint{t}
+		case searchBackward:
+			t.stageEdit()
 		case readline.CmdSwapChar, readline.CmdPreviousHistory, readline.CmdNextHistory,
 			readline.CmdQuotedInsert, readline.CmdUndo, readline.CmdYank, readline.CmdYankWithQuote:
 			// History can force a wide cell on screen. A tab inserted,
@@ -388,18 +325,12 @@ func (t *promptTTY) fitCells(limit int) (int, bool) {
 	for i := range t.buffer.Buffer {
 		cell := &t.buffer.Buffer[i]
 		_, wasClipped := cell.Moji.(clippedMoji)
-		m := originalMoji(cell.Moji)
-		if tab, hasTab := cellTabs(m); hasTab {
+		m, moved := fitTab(originalMoji(cell.Moji), column)
+		if _, fitted := m.(fittedTab); fitted {
 			t.hasTabs = true
-			if _, fitted := m.(fittedTab); !fitted {
-				m = fittedTab{m, tab}
+			changed = changed || moved
+			if !wasClipped {
 				cell.Moji = m
-			}
-			// Tabs advance to the next multiple of four display columns.
-			if tab != nil {
-				before := tab.Width()
-				tab.SetPosition(int16(column % 4))
-				changed = changed || tab.Width() != before
 			}
 		}
 		width := int(m.Width())
@@ -501,10 +432,15 @@ func (c reflowCell) advance(column, columns int) int {
 
 func renderedCell(m readline.Moji) reflowCell {
 	// A CJK locale can make readline count an ambiguous rune twice.
-	// Only raw runes use terminal widths. Escapes, padding and fitted
-	// tabs still occupy the number of columns printed by readline.
-	if r, ok := m.(moji.RawCodePoint); ok {
-		return reflowCell{widthCondition.RuneWidth(rune(r)), true}
+	// ModifierSequence also prints raw text, with no cursor correction
+	// for the difference between the component and grapheme widths.
+	switch v := m.(type) {
+	case moji.RawCodePoint:
+		return reflowCell{widthCondition.RuneWidth(rune(v)), true}
+	case moji.ModifierSequence:
+		var text strings.Builder
+		v.WriteTo(&text)
+		return reflowCell{DisplayWidth(text.String()), true}
 	}
 	return reflowCell{width: int(m.Width())}
 }

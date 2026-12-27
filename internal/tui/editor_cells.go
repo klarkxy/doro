@@ -41,6 +41,24 @@ func cellTabs(m readline.Moji) (base *moji.Tab, hasTab bool) {
 	}
 }
 
+// Both the editor and search can pass column 32767. Narrow only the
+// remainder at the four-column tab stop, never the absolute column.
+func fitTab(m readline.Moji, column int) (readline.Moji, bool) {
+	tab, hasTab := cellTabs(m)
+	if !hasTab {
+		return m, false
+	}
+	if _, fitted := m.(fittedTab); !fitted {
+		m = fittedTab{m, tab}
+	}
+	if tab == nil {
+		return m, false
+	}
+	before := tab.Width()
+	tab.SetPosition(int16(column % 4))
+	return m, tab.Width() != before
+}
+
 func (m fittedTab) PrintTo(w io.Writer) {
 	if _, ok := w.(*strings.Builder); ok {
 		// Count original bytes for highlighting, including any joined runes.

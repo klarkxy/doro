@@ -55,3 +55,14 @@ Example: session.close()`
 	}
 	return "", ""
 }
+
+func (r *deferredWindowOverlayRegistry) HelpGlobalAttached(name string) bool {
+	if name != "session" {
+		return true
+	}
+	if r.bridge == nil {
+		return false
+	}
+	_, err := r.bridge.activeWindow()
+	return err == nil
+}

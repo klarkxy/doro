@@ -54,3 +54,24 @@ func TestSessionDiscoverySkipsPrototypeDescriptorHooks(t *testing.T) {
 		})()
 	`, "0,true,true,true,true,true,false")
 }
+
+func TestLazyHelpTracksActualDelegation(t *testing.T) {
+	c := openWindowClient(t, t.TempDir(), "", "readonly")
+	defer c.close()
+	c.want(t, "lazy", `
+		const original = session.status;
+		const hasDoc = () => help(original).includes("turn_count") && help(session).includes("session.status()");
+		const wasLazy = hasDoc() && !require.list().includes("session");
+		const controls = require("session"), status = controls.status;
+		const initial = hasDoc();
+		controls.status = () => "local";
+		const replaced = session.status() === "local" && !help(original).includes("turn_count") &&
+			!help(session).includes("session.status()") && help(status).includes("turn_count");
+		let reads = 0;
+		Object.defineProperty(controls, "status", {configurable: true, get() { reads++; return status; }});
+		const guarded = !help(original).includes("turn_count") && !help(session).includes("session.status()") && reads === 0;
+		Object.defineProperty(controls, "status", {value: status});
+		String(wasLazy && initial && replaced && guarded && hasDoc() &&
+			help(session.history).includes("RFC 3339") && help(session.restore).includes("let/const"))
+	`, "true")
+}

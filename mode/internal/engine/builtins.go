@@ -43,6 +43,7 @@ type hostDoc struct {
 	Sync        bool
 	Builtin     bool
 	Native      bool
+	delegate    *lazyHelpMember
 }
 
 type moduleDoc struct {
@@ -126,6 +127,14 @@ func (r *Runtime) lookupHostDoc(obj *goja.Object) (hostDoc, bool) {
 		return hostDoc{}, false
 	}
 	if doc, ok := r.nativeHostDocs[obj]; ok {
+		if doc.delegate != nil && !doc.delegate.current(r) {
+			return hostDoc{}, false
+		}
+		if doc.Native {
+			if name, _, found := strings.Cut(doc.Name, "."); found && !r.globalAttached(name) {
+				return hostDoc{}, false
+			}
+		}
 		return doc, true
 	}
 	if doc, ok := r.inputHostDocs[obj]; ok {

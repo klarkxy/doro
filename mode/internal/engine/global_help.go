@@ -53,7 +53,12 @@ func (r *Runtime) captureGlobalHelp(vm *goja.Runtime) {
 					continue
 				}
 				if _, callable := goja.AssertFunction(child); callable {
-					r.recordHostDoc(child, hostDoc{Name: fn.name, Description: fn.description, Detail: fn.detail, Sync: fn.sync, Native: true})
+					if r.lazyHelp == nil {
+						r.lazyHelp = make(map[string][]*lazyHelpMember)
+					}
+					link := &lazyHelpMember{member: member}
+					r.lazyHelp[name] = append(r.lazyHelp[name], link)
+					r.recordHostDoc(child, hostDoc{Name: fn.name, Description: fn.description, Detail: fn.detail, Sync: fn.sync, Native: true, delegate: link})
 				}
 			}
 		}
@@ -63,7 +68,7 @@ func (r *Runtime) captureGlobalHelp(vm *goja.Runtime) {
 func (r *Runtime) helpGlobal(vm *goja.Runtime, name string) *goja.Object {
 	prop := r.safeOwnPropDesc(vm, vm.GlobalObject(), name)
 	obj, _ := prop.value.(*goja.Object)
-	if doc := r.modDocs[obj]; doc.Global && doc.Name == name {
+	if doc := r.modDocs[obj]; doc.Global && doc.Name == name && r.globalAttached(name) {
 		return obj
 	}
 	return nil
@@ -78,4 +83,31 @@ func (r *Runtime) helpGlobals(vm *goja.Runtime) []string {
 	}
 	slices.Sort(names)
 	return names
+}
+
+// Until the first require(), a lazy facade delegates to the registered
+// operation. After loading, only the original own function carries its help.
+type lazyHelpMember struct {
+	member          string
+	exports, target *goja.Object
+}
+
+func (r *Runtime) bindLazyHelp(vm *goja.Runtime, name string, exports *goja.Object) {
+	for _, link := range r.lazyHelp[name] {
+		link.exports = exports
+		link.target, _ = r.safeOwnPropDesc(vm, exports, link.member).value.(*goja.Object)
+	}
+}
+
+func (link *lazyHelpMember) current(r *Runtime) bool {
+	return link.exports == nil || (link.target != nil &&
+		r.safeOwnPropDesc(r.loop.vm, link.exports, link.member).value == link.target)
+}
+
+// An interactive host may detach while its physical VM remains live.
+type globalAttachment interface{ HelpGlobalAttached(name string) bool }
+
+func (r *Runtime) globalAttached(name string) bool {
+	provider, ok := r.modLoader.reg.(globalAttachment)
+	return !ok || provider.HelpGlobalAttached(name)
 }

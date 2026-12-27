@@ -12,7 +12,7 @@ func SessionHelp(member string) (summary, detail string) {
 Example: (await session.status()).turn_count`
 	case "history":
 		return "await session.history(limit?) -> [{turn_seq, vm_generation, code, status, ...}]",
-			`Read public turns across VM generations, oldest first. limit is a nonnegative integer selecting the newest turns (default 0 means all retained turns). Rows include turn, timestamp and duration in nanoseconds. actor, participant, has_result, result_summary and error_message may be absent. Summaries do not preserve live values.
+			`Read public turns across VM generations, oldest first. limit is a nonnegative integer selecting the newest turns (default 0 means all retained turns). Rows include turn, timestamp (an RFC 3339 string) and duration (nanoseconds). actor, participant, has_result, result_summary and error_message may be absent. Summaries do not preserve live values.
 Example: await session.history(3)`
 	case "archive":
 		return "await session.archive() -> {session_id, name, has_archive, history_count, bindings?, ...}",
@@ -20,7 +20,7 @@ Example: await session.history(3)`
 Example: (await session.archive()).has_archive`
 	case "restore":
 		return "await session.restore(names?) -> {restored, skipped?, values?}",
-			`Restore archived JSON bindings into the live window, best effort. Pass one nonempty name or an array of names. Omit names or pass [] for all restorable bindings. Check skipped for failures. Requires a host-managed session.
+			`Restore archived JSON bindings into the live window, best effort. Pass one nonempty name or an array of names. Omit names or pass [] for all restorable bindings. Restoring a binding replaces the current value and its let/const mutability. Check skipped for failures. Requires a host-managed session.
 Example: await session.restore(["rows"])`
 	case "reset":
 		return "await session.reset() -> {action, scheduled, session_id, state, vm_generation}",

@@ -232,6 +232,7 @@ type Runtime struct {
 	// inputHostDocs is a ring-evicted map for per-turn Request.Inputs HostFuncs
 	// so temporary input churn can never evict module docs or leak closures.
 	nativeHostDocs map[*goja.Object]hostDoc
+	lazyHelp       map[string][]*lazyHelpMember
 	inputHostDocs  map[*goja.Object]hostDoc
 	inputHostOrder []*goja.Object
 	modDocs        map[*goja.Object]moduleDoc

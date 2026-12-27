@@ -38,10 +38,17 @@ func (m *Manager) newWindowLocked(key SessionKey) *vmWindow {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		s := m.sessions[key]
-		if m.closed || s == nil || s.window != w || s.closing || s.opKind == opArchiving {
+		if m.closed || s == nil || s.window != w {
 			return
 		}
 		if s.state == StateHot && s.vm != nil {
+			switch s.opKind {
+			case opArchiving, opResetting, opClosing:
+				// Timers can still run while the VM is retiring. Keep their
+				// changes private unless this very window survives Close.
+				w.pending = append(w.pending, change)
+				return
+			}
 			// OnWoken may still be running for the published VM.
 			s.applyWindowChangeLocked(change)
 		} else if s.opKind == opCreatingVM || s.opKind == opResetting {
@@ -57,6 +64,10 @@ func (s *logicalSession) publishVMLocked(vm *managedVM) {
 	s.vm = vm
 	s.vmGen++
 	s.state = StateHot
+	s.applyPendingWindowChangesLocked()
+}
+
+func (s *logicalSession) applyPendingWindowChangesLocked() {
 	for _, change := range s.window.pending {
 		s.applyWindowChangeLocked(change)
 	}

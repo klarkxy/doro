@@ -12,7 +12,6 @@ type archiveWork struct {
 	vmAlreadyClosed bool
 	returnSnapshot  bool // explicit Archive caller needs the final session view
 	idleSweep       bool
-	slotTarget      *logicalSession // LRU replacement, admitted only after physical close
 	persisted       PersistedSession
 }
 
@@ -47,7 +46,7 @@ func (m *Manager) finishArchive(ctx context.Context, w archiveWork) (SessionSnap
 	defer func() {
 		// A panicking observer or store must not strand a VM or a waiter.
 		if published == nil {
-			m.closeAndPublishArchive(w, cloneArchiveRecord(&w.persisted.Archive), nil)
+			m.closeAndPublishArchive(w, nil, nil)
 		}
 	}()
 
@@ -95,29 +94,37 @@ func (m *Manager) saveArchive(ctx context.Context, w archiveWork) (*ArchiveRecor
 }
 
 func (m *Manager) closeAndPublishArchive(w archiveWork, published *ArchiveRecord, saveErr error) (SessionSnapshot, bool, error) {
+	released := true
 	var closeErr error
 	if w.vm != nil && !w.vmAlreadyClosed {
-		closeErr = w.vm.closeOnce()
-		if closeErr != nil && !w.vm.raw.Closed() {
-			// Keep this VM and its slot for a later sweep or shutdown. A
-			// replacement now would exceed MaxHotVMs.
-			return SessionSnapshot{}, false, closeErr
-		}
+		released, closeErr = m.closeForRelease(w.vm)
 	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s := w.session
+	if published == nil {
+		// A hook panicked before reporting a save. Publish only the
+		// demotion metadata and leave any previous retry intact.
+		published = cloneArchiveRecord(&w.persisted.Archive)
+	} else if saveErr == nil {
+		// A completed save supersedes the old retry even if Close fails.
+		s.pendingPersist = nil
+	}
+	if !released {
+		// Keep this VM and its slot for a later sweep or shutdown. A
+		// replacement now would exceed MaxHotVMs.
+		return SessionSnapshot{}, false, closeErr
+	}
 	s.vm = nil
 	s.state = StateArchived
 	s.lastArchive = published
-	s.pendingPersist = nil
 	if saveErr != nil {
 		s.queuePersistLocked()
 	}
 	m.releaseHotSlotLocked(s)
-	if w.slotTarget != nil {
-		m.claimHotSlotLocked(w.slotTarget)
+	if s.slotTarget != nil {
+		m.claimHotSlotLocked(s.slotTarget)
 		m.totalLRUDemotions++
 	}
 	if w.idleSweep {

@@ -2,12 +2,132 @@ package acp
 
 import (
 	"context"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/mode"
 )
+
+// Delay the host receipt until after Close, without changing the VM result.
+type closingRunnerVM struct {
+	host.VM
+	finished chan mode.Result
+	resume   func()
+	wait     chan struct{}
+}
+
+func (v *closingRunnerVM) Submit(ctx context.Context, req mode.Request) (mode.Result, error) {
+	res, err := v.VM.Submit(ctx, req)
+	v.finished <- res
+	<-v.wait
+	return res, err
+}
+
+func (v *closingRunnerVM) Close() error {
+	defer v.resume()
+	return v.VM.Close()
+}
+
+func TestHostSessionRunner_CloseAfterSoftInterrupt(t *testing.T) {
+	for _, closer := range []string{"manager", "session"} {
+		for _, status := range []mode.Status{mode.StatusInterrupted, mode.StatusTimeout} {
+			t.Run(closer+"/"+string(status), func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				reg := mode.NewStaticRegistry(nil)
+				if err := reg.RegisterNative("probe", map[string]any{
+					"cancel": mode.NewSyncFunc("probe.cancel", func(context.Context, []any) (any, error) { cancel(); return nil, nil }),
+				}); err != nil {
+					t.Fatal(err)
+				}
+				wait := make(chan struct{})
+				resume := sync.OnceFunc(func() { close(wait) })
+				finished := make(chan mode.Result, 1)
+				factory := host.ModeVMFactory(mode.Options{Modules: reg})
+				mgr, err := host.NewManager(host.Config{VMFactory: func(ctx context.Context, spec host.VMSpec) (host.VM, error) {
+					vm, err := factory(ctx, spec)
+					if err != nil {
+						return nil, err
+					}
+					return &closingRunnerVM{vm, finished, resume, wait}, nil
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer mgr.Close()
+				defer resume()
+				key := host.SessionKey{Name: "soft"}
+				runner := newHostSessionRunner(mgr, key, t.TempDir(), nil)
+				req := agent.ExecRequest{Code: "require('probe').cancel(); while(true){}"}
+				if status == mode.StatusTimeout {
+					req = agent.ExecRequest{Code: "while(true){}", Timeout: 100 * time.Millisecond}
+				}
+				done := make(chan agent.ExecResult, 1)
+				go func() { out, _ := runner.Execute(ctx, req); done <- out }()
+				select {
+				case res := <-finished:
+					if res.Status != status || res.SessionClosed || res.Error == nil || res.Error.SessionClosed {
+						t.Fatalf("expected soft interruption: %+v", res)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("VM did not stop")
+				}
+				if closer == "manager" {
+					err = mgr.Close()
+				} else {
+					err = mgr.CloseSession(t.Context(), key)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				out := <-done
+				if !out.SessionClosed || out.Index != 0 || out.Status != string(status) || !strings.Contains(out.Notice, "closed") ||
+					strings.Contains(out.Notice, "grace") || strings.Contains(out.Notice, "preserved") {
+					t.Fatalf("unexpected late close receipt: %+v", out)
+				}
+			})
+		}
+	}
+}
+
+func TestHostSessionRunner_ReportsRealGraceExpiry(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	release, finished := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	reg := mode.NewStaticRegistry(nil)
+	if err := reg.RegisterNative("probe", map[string]any{
+		"stall": mode.NewSyncFunc("probe.stall", func(context.Context, []any) (any, error) {
+			defer close(finished)
+			cancel()
+			<-release
+			return nil, nil
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := host.NewManager(host.Config{ModeOptions: mode.Options{Modules: reg, InterruptGrace: 60 * time.Millisecond}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	runner := newHostSessionRunner(mgr, host.SessionKey{Name: "stuck"}, t.TempDir(), nil)
+	out, err := runner.Execute(ctx, agent.ExecRequest{Code: "require('probe').stall()"})
+	unblock()
+	select {
+	case <-finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stalled function did not exit")
+	}
+	if err == nil || !out.SessionClosed || out.Status != string(mode.StatusCanceled) || !strings.Contains(out.Notice, "grace") {
+		t.Fatalf("lost real grace expiry: %+v %v", out, err)
+	}
+}
 
 func TestHostSessionRunner_PostTurnResetClearsIndexAndMarksRebuilt(t *testing.T) {
 	ctx := context.Background()

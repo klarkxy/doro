@@ -56,7 +56,7 @@ func hideArgumentPaths(msg string, err error) string {
 				msg = strings.ReplaceAll(msg, prefix, trimToUTF8Bytes(indices, 64)+": ")
 			}
 			return msg
-		case *goja.Exception, *exceptionCause, *hostExceptionBranch:
+		case *goja.Exception, *exceptionCause, *hostErrorBranch:
 			return msg
 		case interface{ Unwrap() []error }:
 			for _, child := range e.Unwrap() {

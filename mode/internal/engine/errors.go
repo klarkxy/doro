@@ -101,31 +101,36 @@ func (e *exceptionCause) As(target any) bool {
 	return ok
 }
 
-// A host can forward an exception from a different VM. Both Error and
-// Unwrap on that exception can run JS, even through errors.Join. Replace
-// only the affected branches before formatting or matching host failures.
+// A host can forward a live exception from another VM or a typed nil
+// pointer. Calling Error or Unwrap on either can execute JS or panic.
+// Replace affected branches before formatting or matching host failures.
 func safeHostError(err error) error {
-	if snapshot := snapshotExceptionBranch(err); snapshot != nil {
+	if snapshot := snapshotHostBranch(err); snapshot != nil {
 		return snapshot
 	}
 	return err
 }
 
-func snapshotExceptionBranch(err error) error {
+func snapshotHostBranch(err error) error {
+	// Do not leave a nil receiver in the tree for a later errors.Is/As
+	// traversal, even when an earlier sibling supplied the classification.
+	if v := reflect.ValueOf(err); v.Kind() == reflect.Pointer && v.IsNil() {
+		return &hostErrorBranch{original: err}
+	}
 	switch e := err.(type) {
 	case *goja.Exception:
 		return &exceptionCause{exception: e, message: "JavaScript exception"}
-	case *exceptionCause, *hostExceptionBranch:
+	case *exceptionCause, *hostErrorBranch:
 		return nil // already captured on the originating loop
 	case interface{ Unwrap() error }:
-		if child := snapshotExceptionBranch(e.Unwrap()); child != nil {
-			return &hostExceptionBranch{original: err, children: []error{child}}
+		if child := snapshotHostBranch(e.Unwrap()); child != nil {
+			return &hostErrorBranch{original: err, children: []error{child}}
 		}
 	case interface{ Unwrap() []error }:
 		children := e.Unwrap()
 		var saved []error
 		for i, child := range children {
-			if snapshot := snapshotExceptionBranch(child); snapshot != nil {
+			if snapshot := snapshotHostBranch(child); snapshot != nil {
 				if saved == nil {
 					saved = slices.Clone(children)
 				}
@@ -133,7 +138,7 @@ func snapshotExceptionBranch(err error) error {
 			}
 		}
 		if saved != nil {
-			return &hostExceptionBranch{original: err, children: saved}
+			return &hostErrorBranch{original: err, children: saved}
 		}
 	}
 	return nil
@@ -141,14 +146,14 @@ func snapshotExceptionBranch(err error) error {
 
 // Don't format the original wrapper or reconstruct its text from private
 // children. Preserve identity and the safe branches for Go error inspection.
-type hostExceptionBranch struct {
+type hostErrorBranch struct {
 	original error
 	children []error
 }
 
-func (e *hostExceptionBranch) Error() string   { return "host error containing a JavaScript exception" }
-func (e *hostExceptionBranch) Unwrap() []error { return e.children }
-func (e *hostExceptionBranch) Is(target error) bool {
+func (e *hostErrorBranch) Error() string   { return "host error (details unavailable)" }
+func (e *hostErrorBranch) Unwrap() []error { return e.children }
+func (e *hostErrorBranch) Is(target error) bool {
 	return reflect.ValueOf(e.original).Comparable() && e.original == target
 }
 

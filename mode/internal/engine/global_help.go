@@ -11,6 +11,28 @@ import (
 type globalHelpProvider interface{ HelpGlobals() []string }
 
 func (r *Runtime) captureGlobalHelp(vm *goja.Runtime) {
+	// Presets also bind enumerable shortcuts (e.g. fs or pwd). Remember
+	// their identities for dir() without granting them module/member docs.
+	clear(r.bootstrapGlobals)
+	keys := vm.GlobalObject().Keys()
+	for _, name := range keys[:min(len(keys), maxDirItems)] {
+		if len(r.bootstrapGlobals) == maxHelpItems {
+			break
+		}
+		if _, builtin := defaultWindowBuiltins[name]; builtin || name == "inputs" || !r.publicName(name) {
+			continue
+		}
+		prop := r.safeOwnPropDesc(vm, vm.GlobalObject(), name)
+		obj, ok := prop.value.(*goja.Object)
+		if !ok || isJSProxy(obj) || !r.visibleShortcut(name, obj) {
+			continue
+		}
+		if r.bootstrapGlobals == nil {
+			r.bootstrapGlobals = make(map[string]*goja.Object)
+		}
+		r.bootstrapGlobals[name] = obj
+	}
+
 	provider, ok := r.modLoader.reg.(globalHelpProvider)
 	// Only the host's first script installs the lazy facade. Subsequent
 	// preset scripts may replace it even before the first public turn.
@@ -74,6 +96,11 @@ func (r *Runtime) helpGlobal(vm *goja.Runtime, name string) *goja.Object {
 	return nil
 }
 
+func (r *Runtime) visibleShortcut(name string, obj *goja.Object) bool {
+	doc, ok := r.lookupHostDoc(obj)
+	return (ok && doc.Native && doc.Name == name) || r.modLoader.visibleKind(name) != ""
+}
+
 func (r *Runtime) helpGlobals(vm *goja.Runtime) []string {
 	var names []string
 	for obj, doc := range r.modDocs {
@@ -81,8 +108,13 @@ func (r *Runtime) helpGlobals(vm *goja.Runtime) []string {
 			names = append(names, doc.Name)
 		}
 	}
+	for name, original := range r.bootstrapGlobals {
+		if prop := r.safeOwnPropDesc(vm, vm.GlobalObject(), name); prop.value == original && r.visibleShortcut(name, original) {
+			names = append(names, name)
+		}
+	}
 	slices.Sort(names)
-	return names
+	return slices.Compact(names)
 }
 
 // Until the first require(), a lazy facade delegates to the registered

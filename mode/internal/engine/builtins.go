@@ -410,10 +410,15 @@ func (r *Runtime) safeOwnPropDescKey(obj *goja.Object, key goja.Value) ownPropIn
 
 func (r *Runtime) safeFuncName(vm *goja.Runtime, obj *goja.Object) string {
 	info := r.safeOwnPropDesc(vm, obj, "name")
-	if info.readErr == nil && info.exists && !info.isAccessor && info.value != nil && goja.IsString(info.value) {
-		return info.value.String()
+	js, ok := info.value.(goja.String)
+	if !ok {
+		return ""
 	}
-	return ""
+	name, fits := fitJSString(js, r.importedStringType(vm), maxHelpBytes)
+	if !fits {
+		return "…"
+	}
+	return name
 }
 
 func (r *Runtime) safeArrayLength(vm *goja.Runtime, obj *goja.Object) (int64, bool) {
@@ -544,11 +549,7 @@ func (r *Runtime) listWindowSymbols(vm *goja.Runtime) []string {
 		out = append(out, name)
 	}
 	slices.Sort(out)
-	if len(out) > maxDirItems {
-		extra := len(out) - maxDirItems
-		out = append(out[:maxDirItems], fmt.Sprintf("... (%d more)", extra))
-	}
-	return out
+	return boundedDir(out, len(out))
 }
 
 func (r *Runtime) dirValue(vm *goja.Runtime, v goja.Value) []string {
@@ -571,8 +572,30 @@ func (r *Runtime) dirValue(vm *goja.Runtime, v goja.Value) []string {
 		names[i] = k.name
 	}
 	slices.Sort(names)
-	if total > len(names) {
-		names = append(names, fmt.Sprintf("... (%d more)", total-len(names)))
+	return boundedDir(names, total)
+}
+
+// Leave room for a continuation hint. A clipped name could refer to a
+// completely different property, so omit whole names instead.
+func boundedDir(names []string, total int) []string {
+	remaining := maxHelpBytes - 128
+	n := 0
+	for _, name := range names {
+		if n == maxDirItems {
+			break
+		}
+		if len(name)+3 > remaining {
+			continue
+		}
+		// Include quotes and escapes in the serialized array's budget.
+		if size := len(jsStringLiteral(name)) + 1; size <= remaining {
+			remaining -= size
+			names[n] = name
+			n++
+		}
 	}
-	return names
+	if n < total {
+		return append(names[:n], fmt.Sprintf("... (%d more). Use help(value) on a known member.", total-n))
+	}
+	return names[:n]
 }

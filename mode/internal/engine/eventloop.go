@@ -654,6 +654,12 @@ func (l *EventLoop) OnLoopGoroutine() bool {
 func (l *EventLoop) runJobSafe(job func(*goja.Runtime)) {
 	l.jobActive.Store(true)
 	defer func() {
+		// Uncatchable failures can skip AsyncContextTracker.Exited even
+		// when goja returns an error instead of panicking. Bare jobs (e.g.
+		// background host settlement) have no WithScopeOnLoop to unwind it.
+		for len(l.asyncStack) > 0 {
+			l.popAsyncScope()
+		}
 		if rec := recover(); rec != nil {
 			// Never let an uncaught panic (such as *goja.InterruptedError triggered by
 			// exit() inside a bare loop job) escape EventLoop.run and crash the host process.

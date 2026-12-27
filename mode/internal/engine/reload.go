@@ -13,7 +13,8 @@ type reloadAttempt struct {
 	published moduleCache
 	// Register async calls for cancellation in addition to their owning turn.
 	// A separate pointer keeps successful callbacks from retaining the old cache.
-	calls *evalScope
+	calls        *evalScope
+	privateReads []resolveKey
 }
 
 // Called on the loop only. Reactions can still run JS and read the
@@ -101,6 +102,9 @@ func (m *moduleLoader) replaceModule(vm *goja.Runtime, key resolveKey, resolved 
 			attempt.calls.aborted.Store(true)
 			attempt.calls.cancelHostCalls()
 			loop.cancelTimersAfter(timers)
+			for _, key := range attempt.privateReads {
+				delete(key.discarded.pins, key.spec)
+			}
 			m.moduleCache = before
 			m.rt.nativeHostDocs, m.rt.modDocs = hostDocs, modDocs
 		}

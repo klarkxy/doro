@@ -287,7 +287,7 @@ func compiledSlotBootstrap() (*goja.Program, error) {
 	return slotBootstrapProg, slotBootstrapErr
 }
 
-const slotBootstrapJS = `(function(takePendingErr) {
+const slotBootstrapJS = `(function(takePendingErr, trackSettlement, subscribe) {
   const slots = Object.create(null);
   const windowGlobal = globalThis;
   const defineProp = Object.defineProperty;
@@ -326,6 +326,7 @@ const slotBootstrapJS = `(function(takePendingErr) {
     return d;
   }
 
+` + reloadThenJS + `
   function underscoreGet() {
     return underscoreVal;
   }
@@ -508,9 +509,9 @@ const slotBootstrapJS = `(function(takePendingErr) {
     if (!hasOwn(obj, key)) return null;
     const out = createObj(null);
     out.enumerable = propIsEnum(obj, key);
-    out.hasGet = lookupGetter(obj, key) !== undefined;
-    out.hasSet = lookupSetter(obj, key) !== undefined;
-    out.isAccessor = out.hasGet || out.hasSet;
+    out.getter = lookupGetter(obj, key);
+    out.setter = lookupSetter(obj, key);
+    out.isAccessor = out.getter !== undefined || out.setter !== undefined;
     if (!out.isAccessor) out.value = obj[key];
     return out;
   }
@@ -775,7 +776,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 			}
 			return vm.NewGoError(*ptr)
 		})
-		val, err := bootFactory(goja.Undefined(), takePendingErr)
+		val, err := bootFactory(goja.Undefined(), takePendingErr, vm.ToValue(r.trackSettlement), vm.ToValue(r.subscribe))
 		if err != nil {
 			initErr <- err
 			return
@@ -1707,26 +1708,20 @@ func (r *Runtime) mapRejectedReason(defaultFile string, reason goja.Value) *Eval
 	return ev
 }
 
-func (r *Runtime) sourceLocation(filename string, line, column int, compiled bool) (int, int) {
+func (r *Runtime) sourceLine(filename string, line int) int {
 	if count, ok := r.turnLines.Load(filename); ok {
-		return mapWrapperLine(line, count.(int)), column
+		return mapWrapperLine(line, count.(int))
 	}
-	// Virtual CommonJS names are absolute. Leave external textual frames
-	// alone, even if their filename happens to match an installed module.
-	if compiled && line == 1 && strings.HasPrefix(filename, "/") {
-		column = max(1, column-len(cjsWrapperHeader))
-	}
-	return line, column
+	return line
 }
 
 func (r *Runtime) mapOneStackFrame(f goja.StackFrame) StackFrame {
 	pos := f.Position()
-	line, column := r.sourceLocation(pos.Filename, pos.Line, pos.Column, true)
 	return StackFrame{
 		FuncName: f.FuncName(),
 		Filename: pos.Filename,
-		Line:     line,
-		Column:   column,
+		Line:     r.sourceLine(pos.Filename, pos.Line),
+		Column:   pos.Column,
 	}
 }
 
@@ -1797,7 +1792,7 @@ func (r *Runtime) parseJSStackString(stackStr string) []StackFrame {
 			continue
 		}
 		fname := strings.Join(parts[:len(parts)-2], ":")
-		ln, col = r.sourceLocation(fname, ln, col, pcIdx != -1)
+		ln = r.sourceLine(fname, ln)
 		if fname == bootstrapFilename {
 			continue
 		}

@@ -109,3 +109,43 @@ func TestRequireReadOnlyLoadedDoesNotCommit(t *testing.T) {
 		t.Fatal("a repaired first load did not reach loaded state")
 	}
 }
+
+func TestRequireReadOnlyLoadedPreservesIndependentTimers(t *testing.T) {
+	files := reloadFiles{
+		"peer.js": `exports.handle = setInterval(() => {}, 60000)`,
+		"dep.js":  `exports.handle = setInterval(() => {}, 60000); exports.n = ++depLoads`,
+		"bad.js": `
+			handles.push(setInterval(() => {}, 60000))
+			require("./dep")
+			Object.freeze(module)
+		`,
+	}
+	r := reloadRuntime(t, modules.NewStaticRegistry(files), modules.Limits{MaxModules: 3})
+	got := mustEval(t, r, `
+		globalThis.handles = []
+		globalThis.depLoads = 0
+		const peer = require("peer")
+		for (let i = 0; i < 2; i++) {
+			try { require("bad") } catch (e) {
+				if (!(e instanceof TypeError)) throw e
+			}
+		}
+		const dep = require("dep")
+		handles.length === 2 && depLoads === 1 && dep.n === 1 && require.list().length === 2
+	`, nil)
+	m := r.modLoader
+	if got.Value != true || m.loadedCount != 2 || m.totalBytes != len(files["peer.js"])+len(files["dep.js"]) {
+		t.Fatalf("unexpected retry result=%v count=%d bytes=%d", got.Value, m.loadedCount, m.totalBytes)
+	}
+	// Ordinary require makes no promise to undo side effects. Observe the
+	// cost of retrying without making survival of failed timers mandatory.
+	t.Logf("active timers before caller cleanup: %d (two belong to retained modules)", r.loop.ActiveTimers())
+	mustEval(t, r, `handles.forEach(clearInterval)`, nil)
+	if n := r.loop.ActiveTimers(); n != 2 {
+		t.Fatalf("want both peer and retained dependency timers, got %d", n)
+	}
+	mustEval(t, r, `clearInterval(peer.handle); clearInterval(dep.handle)`, nil)
+	if n := r.loop.ActiveTimers(); n != 0 {
+		t.Fatalf("explicit cleanup left %d timers", n)
+	}
+}

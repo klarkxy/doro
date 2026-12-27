@@ -2,6 +2,7 @@ package eval
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -37,11 +38,26 @@ func shopHelp(path string, args []string) bool {
 // without an installed business CLI, an account, or a listening port.
 func TestMain(m *testing.M) {
 	args := os.Args[1:]
+	// The offline example supplies a private, already-created trace. Count
+	// every launch, including accidental probes such as --help or no args.
+	trace := os.Getenv("DORO_VERIFY_SHOPCTL_TRACE")
+	if trace != "" {
+		f, err := os.OpenFile(trace, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		err = json.NewEncoder(f).Encode(args)
+		if closeErr := f.Close(); err != nil || closeErr != nil {
+			fmt.Fprintln(os.Stderr, errors.Join(err, closeErr))
+			os.Exit(1)
+		}
+	}
 	if shopHelp(os.Args[0], args) {
 		fmt.Println(shopUsage)
 		return
 	}
-	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+	if trace == "" && (len(args) == 0 || strings.HasPrefix(args[0], "-")) {
 		os.Exit(m.Run())
 	}
 	if len(args) == 2 {

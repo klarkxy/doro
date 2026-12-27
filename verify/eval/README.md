@@ -1,5 +1,7 @@
 # 常驻窗口与直接调用对照（#162）
 
+[真实任务记录](LIVE.md) 分开列出工具执行、内置模型对照与外部宿主受限情况。下表提供可离线复核的答案。
+
 在仓库根目录运行以下命令。依赖已缓存时可设置 `GOPROXY=off`。常规检查只使用临时合成文件、脚本、本地测试子进程和回环 MCP 服务，不启动模型，也不要求本地用户配置。
 
 ```sh
@@ -70,13 +72,20 @@ go test -count=1 -v ./verify/eval -run '^Test(ShopCents|ShopStdio|DiscoveryTasks
 
 ### 独立复用同一批服务和命令
 
-从仓库根目录构建测试程序到新的临时目录，示例使用 PowerShell。将测试程序留在输入目录以外。基线的 stdio 配置按空白拆分命令，选用不含空格的路径。
+从仓库根目录用 PowerShell 构建测试程序，放在输入目录以外。当前 `--mcp-server` 的 stdio 配置按空白拆分命令，给整个参数加引号也无法保留程序路径里的空格。如果系统临时目录含空白，请把首行改成例如 `$tempRoot = 'H:\Temp'`，选用本机已有、可写且不含空白的绝对路径。
 
 ```powershell
-$bin = New-Item -ItemType Directory -Path (Join-Path 'H:/Temp' ('shop-' + [guid]::NewGuid().ToString('N')))
-$tool = Join-Path $bin.FullName 'shopctl.exe'
-go test -c -o $tool ./verify/eval
-& $tool cents 450
+$tempRoot = [System.IO.Path]::GetTempPath()
+if ($tempRoot -match '\s') {
+    throw '请将首行的 $tempRoot 改为不含空白的临时目录绝对路径，再重新执行。'
+} else {
+    $dir = Join-Path $tempRoot ('shop-' + [guid]::NewGuid().ToString('N'))
+    $bin = New-Item -ItemType Directory -Path $dir -ErrorAction Stop
+    $tool = Join-Path $bin.FullName 'shopctl.exe'
+    go test -c -o $tool ./verify/eval
+    if ($LASTEXITCODE -ne 0) { throw 'shopctl 构建失败' }
+    & $tool cents 450
+}
 ```
 
 输出应为 `4.50`。以 `shopctl` 或 `shopctl.exe` 命名的程序在无参数或传入 `--help`、`-h` 时只显示业务用法。将下面两项作为本次隔离试验的 doro MCP 启动参数，替换为实际绝对路径。直连组使用相同程序和参数分别启动两个 stdio 服务。无需安装、修改 PATH 或写入全局配置。试验后关闭服务，移除这次创建的临时目录。
@@ -90,4 +99,6 @@ go test -c -o $tool ./verify/eval
 
 声明只提供发现信息。生产索引给出通用的 `await require("exec").run("shopctl", args)`，不会自动提供子命令用法。独立试验必须按[公共参数说明](TRIALS.md#首次选用对照-discovery)向两组提供相同语法。尖括号内的范围代表一个十进制整数，实际传入两个字符串，例如上例的 `["cents", "450"]`。测试中的 `require("cli").format(N)` 仅供离线适配器使用。无参数、帮助和 `serve` 仅供操作者预检或启动服务，均不在模型执行权限内。
 
-挂载两个 MCP 或使用 `readonly` 都不会提供 CLI。生产登记要求已有 `exec.run`，启动时通过 PATH 查找裸命令。按 [隔离启动](TRIALS.md#隔离启动) 设置环境，仅为需要 CLI 的子进程提供指向本次程序目录的 PATH。只有宿主能将执行权限限制到该程序的 `cents` 子命令和上述参数时才做 CLI 正例，否则记为未验证。`--cli` 和 `--confine-workdir` 都不限制外部程序的参数。#161 官方示例可用时另列其版本和能力清单，避免把不同输入或不同执行权限的观测混在一组。
+挂载两个 MCP 或使用 `readonly` 都不会提供 CLI。生产登记要求已有 `exec.run`，启动时通过 PATH 查找裸命令。按 [隔离启动](TRIALS.md#隔离启动) 设置环境，仅为需要 CLI 的子进程提供指向本次程序目录的 PATH。只有宿主能将执行权限限制到该程序的 `cents` 子命令和上述参数时才做 CLI 正例，否则记为未验证。`--cli` 和 `--confine-workdir` 都不限制外部程序的参数。
+
+[离线开票示例](../../examples/mcp/README.md)复用这个命令，改用真实的 `doro mcp --cli`、回环服务和本地 CommonJS 包。两组输入与权限不同，结果请分开记录。

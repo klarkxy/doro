@@ -1,6 +1,10 @@
 package preset
 
-import "github.com/klarkxy/doro/mode"
+import (
+	"slices"
+
+	"github.com/klarkxy/doro/mode"
+)
 
 // DefaultRegistry returns a new Registry pre-populated with doro's built-in presets.
 //
@@ -30,6 +34,15 @@ func (r *BuildResult) AddCleanup(fn func() error) {
 		return
 	}
 	r.cleanups = append(r.cleanups, fn)
+}
+
+// PrependCleanup registers a resource acquired before the presets were built.
+// Close runs callbacks in reverse order, so presets can use it during cleanup.
+func (r *BuildResult) PrependCleanup(fn func() error) {
+	if r == nil || fn == nil {
+		return
+	}
+	r.cleanups = slices.Insert(r.cleanups, 0, fn)
 }
 
 // RefreshModules recomputes BuildResult.Modules from Registry.ListNative().

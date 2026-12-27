@@ -340,6 +340,11 @@ type ownPropInfo struct {
 }
 
 func (r *Runtime) safeOwnPropDesc(vm *goja.Runtime, obj *goja.Object, key string) ownPropInfo {
+	// Goja materializes a lazy Error.stack even for a descriptor lookup,
+	// which can call user-defined name and message getters.
+	if key == "stack" && obj != nil && !isJSProxy(obj) && obj.ClassName() == "Error" {
+		return ownPropInfo{readErr: errors.New("cannot safely inspect Error.stack")}
+	}
 	return r.safeOwnPropDescKey(obj, vm.ToValue(key))
 }
 

@@ -97,3 +97,54 @@ func TestSearchRejectsLoneSurrogatesWithoutMatchingReplacement(t *testing.T) {
 		t.Error("invalid query matched a different identifier")
 	}
 }
+
+func TestSearchQualifiedMemberWinsBeforeSegmentCut(t *testing.T) {
+	r := mode.NewStaticRegistry(nil)
+	for i := range 8200 {
+		if err := r.RegisterNative(fmt.Sprintf("early%05d", i), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fn := mode.NewSyncFunc("read", func(context.Context, []any) (any, error) { return nil, nil })
+	if err := r.RegisterNative("z", map[string]any{"read:early00000:part": fn, "read": fn}); err != nil {
+		t.Fatal(err)
+	}
+	// The exact module ranks below the qualified function but can fill a segment.
+	exports := make(map[string]any)
+	for i := range 8192 {
+		exports[fmt.Sprint(i)] = fn
+	}
+	if err := r.RegisterNative("z.read", exports); err != nil {
+		t.Fatal(err)
+	}
+	s := catalogSession(t, r)
+	if got := catalogEval(t, s, `
+		const q="z.read", first=help.search(q), next=help.search(q,0,first.nextCursor);
+		first.matches[0]?.id==="function:z:read" &&
+			!next.matches.some(hit=>hit.id==="function:z:read") &&
+			help.search("module:z.read:z.read").matches[0]?.id==="module:z.read:z.read"
+	`); got != true {
+		t.Error("ambiguous module selection or repeated function on continuation")
+	}
+	for _, member := range []string{"read:early00000:part", "read"} {
+		if got := catalogEval(t, s, fmt.Sprintf(`help.search(%q).matches[0]?.id`, "z."+member)); got != "function:z:"+member {
+			t.Errorf("first hit for %s: %v", member, got)
+		}
+	}
+}
+
+func TestSearchPrefersCallableLiteralOverNonFunctionSuffix(t *testing.T) {
+	r := mode.NewStaticRegistry(nil)
+	fn := mode.NewSyncFunc("read", func(context.Context, []any) (any, error) { return nil, nil })
+	exports := map[string]any{"read": 0, "z.read": fn}
+	for i := range 8190 {
+		exports[fmt.Sprint(i)] = fn
+	}
+	if err := r.RegisterNative("z", exports); err != nil {
+		t.Fatal(err)
+	}
+	s := catalogSession(t, r)
+	if got := catalogEval(t, s, `help.search("z.read").matches[0]?.id`); got != "function:z:z.read" {
+		t.Errorf("first hit: %v", got)
+	}
+}

@@ -251,3 +251,54 @@ func TestCatalogSourceDelegationDoesNotGrantNativeVisibility(t *testing.T) {
 		}
 	}
 }
+
+func TestCatalogPackageCompletesAfterNativeAppearsDuringInit(t *testing.T) {
+	r := mode.NewStaticRegistry(nil)
+	if err := r.RegisterNative("install", map[string]any{
+		"shadow": mode.NewSyncFunc("shadow", func(context.Context, []any) (any, error) {
+			return nil, r.RegisterNative("book", nil)
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RegisterPackage("book", map[string]string{"index.js": `
+		require("install").shadow();
+		exports.during = help.search("module:book:book").total;
+	`}); err != nil {
+		t.Fatal(err)
+	}
+	s := catalogSession(t, r)
+	got := catalogEval(t, s, `
+		const book=require("book");
+		[book.during,require.resolve("book"),help.search("package:book:book").total,
+			help.search("module:book:book").total,help("book").includes("loaded")].join("|")
+	`)
+	if got != "1|package:book:book|1|0|true" {
+		t.Errorf("resolution and search disagree: %v", got)
+	}
+}
+
+func TestCatalogLoadedPackageLeavesRoomForMembers(t *testing.T) {
+	base := mode.NewStaticRegistry(nil)
+	if err := base.RegisterPackage("book", map[string]string{"index.js": "exports.read = () => 1"}); err != nil {
+		t.Fatal(err)
+	}
+	reg := unorderedCatalog{&catalogWrapper{StaticRegistry: base}, []mode.ModuleInfo{
+		{Name: "book", Kind: "package", Description: strings.Repeat("x", 20000)},
+	}}
+	s := catalogSession(t, reg)
+	if got := catalogEval(t, s, `require("book");help("book").includes("read: function")`); got != true {
+		t.Error("long description hid package members")
+	}
+}
+
+func TestCatalogMissingIDKeepsUnavailableReason(t *testing.T) {
+	s, err := mode.New(mode.Options{UnavailableCapabilities: []mode.UnavailableCapability{{Name: "mcp:tools:lookup", Reason: "workspace not connected"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if got := catalogEval(t, s, `help("mcp:tools:lookup").includes("workspace not connected")`); got != true {
+		t.Error("lost explicit unavailable reason")
+	}
+}

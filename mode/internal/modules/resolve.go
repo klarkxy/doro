@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"path"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // ResolvedKind classifies a resolved CommonJS target.
@@ -203,7 +205,9 @@ func resolveBare(reg Registry, fromPkgRoot, spec string) (*ResolvedModule, error
 
 // ValidCatalogName checks only syntax. It must not read package sources.
 func ValidCatalogName(name string) bool {
-	if name == "" || strings.TrimSpace(name) != name || validateSpecifierSyntax(name) != nil || isRelativeSpecifier(name) {
+	if name == "" || !utf8.ValidString(name) || strings.Contains(name, ":") ||
+		strings.TrimSpace(name) != name || strings.IndexFunc(name, unicode.IsControl) >= 0 ||
+		validateSpecifierSyntax(name) != nil || isRelativeSpecifier(name) {
 		return false
 	}
 	_, _, err := parseBareSpecifier(name)

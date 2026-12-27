@@ -380,7 +380,7 @@ func (s *snapshotConvertState) convertObject(obj *goja.Object, depth int) (any, 
 		// Bound own-key materialization by a hard inspection cap so objects with many
 		// non-enumerable keys still inspect accurately while huge adversarial objects
 		// cannot stall the EventLoop or cause unbounded allocations.
-		names, loneIdx, total, ok := s.rt.safeOwnPropNamesWithSurrogates(s.vm, obj, maxInspectOwnKeys)
+		names, total, ok := s.rt.safeOwnPropKeys(s.vm, obj, maxInspectOwnKeys)
 		if !ok {
 			return nil, "inspect_error"
 		}
@@ -390,11 +390,12 @@ func (s *snapshotConvertState) convertObject(obj *goja.Object, depth int) (any, 
 
 		out := make(map[string]any, min(len(names), 64))
 		written := 0
-		for i, k := range names {
-			if loneIdx[i] {
+		for _, key := range names {
+			k := key.name
+			info := s.rt.safeOwnPropDescKey(obj, key.raw)
+			if info.enumerable && hasLoneSurrogate(key.raw, k) {
 				return nil, "lone_surrogate"
 			}
-			info := s.rt.safeOwnPropDesc(s.vm, obj, k)
 			// A known non-enumerable property is outside the snapshot even
 			// when inspecting its value would be unsafe.
 			if info.exists && !info.enumerable {

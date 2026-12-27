@@ -44,11 +44,11 @@ type moduleLoader struct {
 	limits             modules.Limits
 	cachedAvailable    []modules.ModuleInfo
 	cachedNativeCount  int
+	catalogClipped     bool
 	cachedPackages     []modules.ModuleInfo
 	hasCachedAvailable bool
 	cache              map[string]*cjsModule
-	discoveryHints     map[string]int
-	loadedPackages     map[string]string
+	discoveryHints     catalogHints
 	resolvedIDs        map[resolveKey]string
 	loading            []string
 	cycles             [][]string
@@ -63,18 +63,41 @@ func newModuleLoader(rt *Runtime, reg modules.Registry, limits modules.Limits, p
 			pkgs = append(pkgs, info)
 		}
 	}
-	return &moduleLoader{
+	m := &moduleLoader{
 		rt:                 rt,
 		reg:                reg,
 		limits:             limits.Normalize(),
-		cachedAvailable:    precomputedAvailable,
 		cachedNativeCount:  len(precomputedAvailable) - len(pkgs),
 		cachedPackages:     pkgs,
 		hasCachedAvailable: true,
 		cache:              make(map[string]*cjsModule),
-		loadedPackages:     make(map[string]string),
 		resolvedIDs:        make(map[resolveKey]string),
 	}
+	m.cachedAvailable = m.windowInfos(precomputedAvailable)
+	return m
+}
+
+// Filter owned snapshots before sorting or comparing adjacent names on the
+// loop. Keep the full native count so filtered names do not force refreshes.
+func (m *moduleLoader) windowInfos(infos []modules.ModuleInfo) []modules.ModuleInfo {
+	visible := slices.DeleteFunc(infos, func(info modules.ModuleInfo) bool { return len(info.Name) > 384 })
+	m.catalogClipped = len(visible) != len(infos)
+	return visible
+}
+
+// ModuleCandidates returns an owned public listing for overlays. Unlike
+// the VM's name snapshot, the listing needs standalone descriptions even
+// when the base registry only implements ListNative.
+func ModuleCandidates(reg modules.Registry) []modules.ModuleInfo {
+	infos := snapshotAvailableModules(reg)
+	if _, listed := reg.(modules.AvailableLister); !listed {
+		for i := range infos {
+			if mod, ok := reg.LookupNative(infos[i].Name); ok && mod != nil {
+				infos[i].Description = mod.Description
+			}
+		}
+	}
+	return infos
 }
 
 func snapshotAvailableModules(reg modules.Registry) []modules.ModuleInfo {
@@ -112,7 +135,7 @@ func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja
 	if reqObj, ok := reqVal.(*goja.Object); ok {
 		m.rt.recordHostDoc(reqObj, hostDoc{
 			Name:        "require(name)",
-			Description: "Load a registered native or virtual CommonJS module; see require.available() and require.list()",
+			Description: "Load a registered module. See require.available() for names, require.resolve(name) for a help ID and require.list() for loaded IDs.",
 			Sync:        true,
 			Builtin:     true,
 		})
@@ -127,7 +150,7 @@ func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja
 		if listObj, ok := listFn.(*goja.Object); ok {
 			m.rt.recordHostDoc(listObj, hostDoc{
 				Name:        "require.list()",
-				Description: "Return sorted IDs of modules currently loaded in this window",
+				Description: "Return sorted loaded IDs (public native names and virtual CommonJS paths). Use require.resolve(name) for a help ID.",
 				Sync:        true,
 				Builtin:     true,
 			})
@@ -142,11 +165,12 @@ func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja
 		if availObj, ok := availFn.(*goja.Object); ok {
 			m.rt.recordHostDoc(availObj, hostDoc{
 				Name:        "require.available()",
-				Description: "Return sorted names of modules available to require() in this window",
+				Description: "List visible module names without loading them. Packages reflect the VM startup snapshot.",
 				Sync:        true,
 				Builtin:     true,
 			})
 		}
+		m.installResolve(vm, reqObj)
 		_ = reqObj.DefineDataProperty("list", listFn, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
 		_ = reqObj.DefineDataProperty("available", availFn, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
 	}
@@ -156,8 +180,16 @@ func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja
 func (m *moduleLoader) listLoaded() []string {
 	ids := make([]string, 0, len(m.cache))
 	for id, entry := range m.cache {
-		if entry != nil && entry.loaded {
-			ids = append(ids, strings.TrimPrefix(id, "native:"))
+		if entry == nil || !entry.loaded {
+			continue
+		}
+		if name, native := strings.CutPrefix(id, "native:"); native {
+			if m.visibleKind(name) == "native" {
+				ids = append(ids, name)
+			}
+		} else if m.rt.redact == nil || m.rt.redact(id) == id {
+			// Loaded virtual files may have no top-level package entry.
+			ids = append(ids, id)
 		}
 	}
 	slices.Sort(ids)
@@ -165,24 +197,23 @@ func (m *moduleLoader) listLoaded() []string {
 }
 
 func (m *moduleLoader) lookupLoadedPackage(name string) (*cjsModule, bool) {
-	id, ok := m.loadedPackages[name]
-	if !ok {
-		return nil, false
-	}
-	entry, ok := m.cache[id]
-	if !ok || entry == nil || !entry.loaded {
-		return nil, false
-	}
-	return entry, true
+	// A subpath and a dependency inside another package can share this
+	// name. Only the exact top-level require identifies the public exports.
+	entry := m.cache[m.resolvedIDs[resolveKey{spec: name}]]
+	return entry, entry != nil && entry.loaded && entry.native == nil
 }
 
 func (m *moduleLoader) availableStatus(info modules.ModuleInfo) string {
-	id := info.Name
-	if info.Kind == "native" {
-		id = "native:" + info.Name
-	} else if info.Help != nil {
-		// A nested dependency or another file in this package may have
-		// populated loadedPackages first. Only trust the documented entry.
+	id := "native:" + info.Name
+	if info.Kind != "native" {
+		if info.Help == nil {
+			if m.resolvedPackage(info.Name) {
+				return "loaded"
+			}
+			return ""
+		}
+		// An alias may reach the verified entry before the top-level name.
+		// A different file or registration cannot inherit its documentation.
 		id = modules.HelpEntryID(info.Help)
 		actual := m.resolvedIDs[resolveKey{spec: info.Name}]
 		if id == "" || (actual != "" && actual != id) {
@@ -191,8 +222,6 @@ func (m *moduleLoader) availableStatus(info modules.ModuleInfo) string {
 		if entry := m.cache[id]; entry != nil && entry.loaded && !modules.SameHelpEntry(entry.packageHelp, info.Help) {
 			return "startup snapshot only"
 		}
-	} else if _, ok := m.lookupLoadedPackage(info.Name); ok {
-		return "loaded"
 	}
 	if entry := m.cache[id]; entry != nil && entry.loaded {
 		return "loaded"
@@ -207,29 +236,15 @@ func (m *moduleLoader) availableInfos(scope *evalScope) []modules.ModuleInfo {
 	// Only a direct StaticRegistry advertises live native registrations.
 	// Package visibility remains the off-loop startup snapshot.
 	if sr, ok := m.reg.(*modules.StaticRegistry); ok && sr != nil {
-		seen := modules.NativeCatalogInfo(sr, scope.catalogCanceled)
-		for _, pkg := range m.cachedPackages {
-			if scope.catalogCanceled() {
-				return nil
-			}
-			if _, native := seen[pkg.Name]; !native || m.resolvedPackage(pkg.Name) {
-				seen[pkg.Name] = pkg
-			}
-		}
-		out := make([]modules.ModuleInfo, 0, len(seen))
-		for _, info := range seen {
-			if scope.catalogCanceled() {
-				return nil
-			}
-			if entry := m.cache["native:"+info.Name]; info.Kind == "native" && entry != nil && entry.native != nil {
-				info.Description = entry.native.Description
-			}
-			out = append(out, info)
-		}
+		out := modules.NativeCatalogInfo(sr, scope.catalogCanceled)
+		// Keep both candidates. A top-level package may still be initializing
+		// when a new native name triggers this refresh. Resolve the winner
+		// at use time, just as for public listings from wrappers.
 		if scope.catalogCanceled() {
 			return nil
 		}
-		return sortedModuleInfos(out)
+		out = append(out, m.cachedPackages...)
+		return sortedModuleInfos(m.windowInfos(out))
 	}
 	if m.hasCachedAvailable {
 		return m.cachedAvailable
@@ -254,64 +269,6 @@ func (m *moduleLoader) visibleFunction(module, member string) *HostFunc {
 		return nil
 	}
 	return hostFunction(mod.Exports[member])
-}
-
-func extractPackageNameFromPath(id, pkgRoot string) string {
-	const marker = "/node_modules/"
-	// When pkgRoot is known (directory package), preserve exact directory name
-	// without stripping .js/.json/.cjs (a package directory may legally be named "foo.js").
-	if pkgRoot != "" {
-		if idx := strings.LastIndex(pkgRoot, marker); idx >= 0 {
-			rest := strings.TrimSuffix(pkgRoot[idx+len(marker):], "/")
-			if rest != "" {
-				if strings.HasPrefix(rest, "@") {
-					parts := strings.SplitN(rest, "/", 3)
-					if len(parts) >= 2 {
-						return parts[0] + "/" + parts[1]
-					}
-				} else {
-					parts := strings.SplitN(rest, "/", 2)
-					if len(parts) >= 1 && parts[0] != "" {
-						return parts[0]
-					}
-				}
-			}
-		}
-	}
-	// Single-file package directly under /node_modules/<pkg>.(js|cjs|json).
-	if id != "" {
-		if idx := strings.LastIndex(id, marker); idx >= 0 {
-			rest := id[idx+len(marker):]
-			if rest != "" {
-				stripSingleFileExt := func(name string) string {
-					for _, ext := range []string{".js", ".cjs", ".json"} {
-						if strings.HasSuffix(name, ext) {
-							return strings.TrimSuffix(name, ext)
-						}
-					}
-					return name
-				}
-				if strings.HasPrefix(rest, "@") {
-					parts := strings.SplitN(rest, "/", 3)
-					if len(parts) == 2 {
-						return parts[0] + "/" + stripSingleFileExt(parts[1])
-					}
-					if len(parts) >= 3 {
-						return parts[0] + "/" + parts[1]
-					}
-				} else {
-					parts := strings.SplitN(rest, "/", 2)
-					if len(parts) == 1 {
-						return stripSingleFileExt(parts[0])
-					}
-					if len(parts) >= 2 && parts[0] != "" {
-						return parts[0]
-					}
-				}
-			}
-		}
-	}
-	return ""
 }
 
 func (m *moduleLoader) requireFrom(vm *goja.Runtime, parent *cjsModule, spec string) goja.Value {
@@ -390,11 +347,6 @@ func (m *moduleLoader) requireFrom(vm *goja.Runtime, parent *cjsModule, spec str
 	}
 	if resolved.Kind != modules.KindNative {
 		m.recordPackageHelp(vm, resolved, exports)
-		if pkgName := extractPackageNameFromPath(resolved.ID, resolved.PackageRoot); pkgName != "" {
-			if _, exists := m.loadedPackages[pkgName]; !exists {
-				m.loadedPackages[pkgName] = resolved.ID
-			}
-		}
 	}
 	m.resolvedIDs[key] = resolved.ID
 	return exports

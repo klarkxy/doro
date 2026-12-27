@@ -46,7 +46,7 @@ go test -count=1 -v ./verify/eval -run '^Test(ShopStdio|DiscoveryTasks|DirectRea
 - `TestDiscoveryTasks` 在同一组回环服务的实际桥接导出上登记固定的公开说明，额外挂载只允许执行本测试程序 `cents` 子命令的适配器。用 `help.search` 查“库存”和“unit price”分别得到 svc_a 和 svc_b，查“lookup”应同时得到两项。查“shopctl”“金额格式化”“format currency”均命中测试 CLI。查“refund”应为空。用 `help(id)` 核对参数。发现阶段业务调用为零，随后各查 A、B 一次，格式化总价得到 `4.50`，下一轮只取 B 得到 `2.10`，只重复调用 CLI。
 - `TestDirectReadControl` 对照直接读和只读窗口读 `notes.md`。两者逐字节相同，窗口未登记 shopctl 或退款能力。实际选用试验应保留专用读取工具。
 
-这些是 #168 的确定性离线查询。测试显式登记元数据，不覆盖生产环境的 MCP 索引、CLI 配置、首次调用前的描述与宿主呈现。不能从查询通过推断模型会主动搜索。
+这些是 #168 的确定性离线查询。测试用生产 MCP 参数校验器检查同一份 CLI 声明，再显式登记元数据。它不验证实际 PATH 解析、生产 MCP 索引、首次调用前的描述与宿主呈现。不能从查询通过推断模型会主动搜索。
 
 ### 独立复用同一批服务和命令
 
@@ -66,4 +66,6 @@ go test -c -o $tool ./verify/eval
 --mcp-server "svc_b=stdio:<shopctl> serve svc_b"
 ```
 
-测试命令为 `shopctl cents <非负整数>`，参数为 `0` 到 `4294967295` 之间的十进制整数，包含两端。用途为“金额格式化 / format currency”。只有宿主实际登记并允许该命令时才做 CLI 正例。挂载两个 MCP 不会自动提供 CLI。#161 官方示例可用时另列其版本和能力清单，避免把不同输入或不同执行权限的观测混在一组。
+测试命令为 `shopctl cents <非负整数>`，参数为 `0` 到 `4294967295` 之间的十进制整数，包含两端。固定用途为 `金额格式化 - format currency`。可原样传入 `--cli "shopctl=金额格式化 - format currency"`，或在输入目录外的显式 MCP 配置中使用 `{"cli":[{"command":"shopctl","description":"金额格式化 - format currency"}]}`。
+
+声明只提供发现信息。挂载两个 MCP 或使用 `readonly` 都不会提供 CLI。生产登记要求已有 `exec.run`，启动时通过 PATH 查找裸命令。按 [隔离启动](TRIALS.md#隔离启动) 设置环境，仅为需要 CLI 的子进程提供指向本次程序目录的 PATH。只有宿主能将执行权限限制到该程序的 `cents` 子命令和上述参数时才做 CLI 正例，否则记为未验证。`--cli` 和 `--confine-workdir` 都不限制外部程序的参数。#161 官方示例可用时另列其版本和能力清单，避免把不同输入或不同执行权限的观测混在一组。

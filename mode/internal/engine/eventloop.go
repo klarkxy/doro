@@ -116,19 +116,26 @@ type EventLoop struct {
 	// goroutineID and jobActive detect reentrant blocking calls made from the loop goroutine itself.
 	// inTimer, execScope, asyncStack, and selfInterruptedScope are accessed exclusively
 	// on the single loop goroutine.
-	activeScope          atomic.Int64
-	goroutineID          atomic.Uint64
-	jobActive            atomic.Bool
-	inTimer              bool
-	execScope            asyncScope
-	asyncStack           []asyncScopeFrame
-	lastSubscription     *promiseSubscription
-	sharedBatch          bool // loop-only, sticky until this goja drain ends
-	enterResolver        func(goja.FunctionCall) goja.Value
-	awaitJobs            []func(*goja.Runtime)
-	nextSubID            uint64
-	pendingSubs          map[uint64]*pendingReaction
-	selfInterruptedScope int64
+	activeScope           atomic.Int64
+	goroutineID           atomic.Uint64
+	jobActive             atomic.Bool
+	inTimer               bool
+	execScope             asyncScope
+	asyncStack            []asyncScopeFrame
+	lastSubscription      *promiseSubscription
+	sharedBatch           bool // loop-only, sticky until this goja drain ends
+	markingResolver       bool
+	needDeferredEndMarker bool
+	markedInBracket       bool
+	hasDrainRoot          bool
+	drainRootScope        asyncScope
+	hasUntrackedScope     bool
+	untrackedScope        asyncScope
+	enterResolver         func(goja.FunctionCall) goja.Value
+	awaitJobs             []func(*goja.Runtime)
+	nextSubID             uint64
+	pendingSubs           map[uint64]*pendingReaction
+	selfInterruptedScope  int64
 
 	wakeupCh  chan struct{}
 	closingCh chan struct{}
@@ -296,6 +303,17 @@ func (l *EventLoop) releaseScopeInterruptsLocked(scope int64) {
 	}
 }
 
+func (l *EventLoop) resetDrainState() {
+	l.sharedBatch = false
+	l.markingResolver = false
+	l.needDeferredEndMarker = false
+	l.markedInBracket = false
+	l.hasDrainRoot = false
+	l.drainRootScope = asyncScope{}
+	l.hasUntrackedScope = false
+	l.untrackedScope = asyncScope{}
+}
+
 func (l *EventLoop) restoreScopeOnExit(stackBase int, prevExec asyncScope, prevRunning, scope int64) {
 	var unwound []int64
 	if len(l.asyncStack) > stackBase {
@@ -305,6 +323,9 @@ func (l *EventLoop) restoreScopeOnExit(stackBase int, prevExec asyncScope, prevR
 		}
 		clear(l.asyncStack[stackBase:])
 		l.asyncStack = l.asyncStack[:stackBase]
+	}
+	if stackBase == 0 {
+		l.resetDrainState()
 	}
 	l.execScope = prevExec
 	l.mu.Lock()
@@ -431,6 +452,34 @@ func (l *EventLoop) currentScopeCanceled() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.isScopeCanceledLocked(l.CurrentExecScope())
+}
+
+func (l *EventLoop) isScopeCanceled(scope int64) bool {
+	if scope <= 0 {
+		return false
+	}
+	l.mu.Lock()
+	canceled := l.isScopeCanceledLocked(scope)
+	l.mu.Unlock()
+	return canceled
+}
+
+func (l *EventLoop) isScopeStoppedLocked(scope asyncScope) bool {
+	if l.isScopeCanceledLocked(scope.id) {
+		return true
+	}
+	if scope.hosts != nil {
+		if scope.hosts.stopped.Load() {
+			return true
+		}
+		if scope.hosts.frameCtx != nil && contextLimitError(scope.hosts.frameCtx) != nil {
+			return true
+		}
+		if scope.hosts.timed && !time.Now().Before(scope.hosts.deadline) {
+			return true
+		}
+	}
+	return false
 }
 
 func (l *EventLoop) isScopeCanceledLocked(scope int64) bool {
@@ -639,7 +688,7 @@ func (l *EventLoop) OnLoopGoroutine() bool {
 }
 
 func (l *EventLoop) runJobSafe(job func(*goja.Runtime)) {
-	l.sharedBatch = false
+	l.resetDrainState()
 	l.jobActive.Store(true)
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -665,6 +714,8 @@ func (l *EventLoop) runJobSafe(job func(*goja.Runtime)) {
 		// Bare jobs have no WithScopeOnLoop to reset scope state.
 		if len(l.asyncStack) > 0 || l.execScope != (asyncScope{}) {
 			l.restoreScopeOnExit(0, asyncScope{}, 0, 0)
+		} else {
+			l.resetDrainState()
 		}
 		// If goja aborted the job queue (leaveAbrupt), re-schedule any
 		// surviving turns' reactions whose source Promises already settled.

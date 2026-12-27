@@ -630,7 +630,9 @@ func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
 	}
 	if _, isFn := goja.AssertFunction(obj); isFn {
 		name := ""
-		if nameVal, ok := safeGetProp(obj, "name"); ok && nameVal != nil && goja.IsString(nameVal) {
+		if f.rt.samplePreviews {
+			name = f.rt.safeFuncName(f.vm, obj)
+		} else if nameVal, ok := safeGetProp(obj, "name"); ok && nameVal != nil && goja.IsString(nameVal) {
 			name = nameVal.String()
 		}
 		if name != "" {
@@ -665,9 +667,19 @@ func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
 				return
 			}
 		}
+		if f.rt.samplePreviews && depth > 0 {
+			f.writeStr("Date(Invalid Date)")
+			return
+		}
 		f.writeStr("Date(" + safeValueString(obj) + ")")
 		return
 	case "RegExp", "Error":
+		// String coercion can run user-defined hooks and property getters
+		// before the formatter discovers a later oversized sibling.
+		if f.rt.samplePreviews && depth > 0 {
+			f.writeStr("[" + cls + "]")
+			return
+		}
 		f.writeStr(safeValueString(obj))
 		return
 	case "Array":
@@ -693,7 +705,10 @@ func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
 
 	prefix := ""
 	if cls != "Object" || !isPlainResultObject(obj, f.rt.objectProto) {
-		desc := describeJSObject(obj)
+		desc := cls
+		if !f.rt.samplePreviews {
+			desc = describeJSObject(obj)
+		}
 		if desc != "" && desc != "Object" {
 			prefix = desc + " "
 		}
@@ -701,7 +716,10 @@ func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
 
 	keys, err := safeObjectKeys(obj)
 	if err != nil {
-		f.writeStr(fmt.Sprintf("[%s: %v]", describeJSObject(obj), err))
+		if !f.rt.samplePreviews {
+			cls = describeJSObject(obj)
+		}
+		f.writeStr(fmt.Sprintf("[%s: %v]", cls, err))
 		return
 	}
 	if len(keys) == 0 {
@@ -779,15 +797,36 @@ func (f *previewFormatter) writeArray(obj *goja.Object, depth int) {
 	f.writeStr(" ]")
 }
 
+// In a mixed result even the size accessor can be user code. Count only
+// enough entries to detect truncation, using the captured intrinsic.
+func (f *previewFormatter) collectionSize(obj *goja.Object, depth int, each goja.Callable) int64 {
+	if !f.rt.samplePreviews || depth == 0 {
+		if val, ok := safeGetProp(obj, "size"); ok && val != nil {
+			return val.ToInteger()
+		}
+		return 0
+	}
+	var count int64
+	if each != nil && f.vm != nil {
+		_, _ = safeCallCallable(each, obj, f.vm.ToValue(func(goja.FunctionCall) goja.Value {
+			count++
+			if count > maxPreviewItems {
+				// The count is only a lower bound. Do not print it as exact.
+				f.truncated = true
+				panic(errPreviewStop)
+			}
+			return goja.Undefined()
+		}))
+	}
+	return count
+}
+
 func (f *previewFormatter) writeMap(obj *goja.Object, depth int) {
 	if _, seen := f.visiting[obj]; seen {
 		f.writeStr("[Circular]")
 		return
 	}
-	size := int64(0)
-	if szVal, ok := safeGetProp(obj, "size"); ok && szVal != nil {
-		size = szVal.ToInteger()
-	}
+	size := f.collectionSize(obj, depth, f.rt.mapForEach)
 	if depth >= maxPreviewDepth {
 		f.omitted = true
 		f.writeStr(fmt.Sprintf("Map(%d)", size))
@@ -830,10 +869,7 @@ func (f *previewFormatter) writeSet(obj *goja.Object, depth int) {
 		f.writeStr("[Circular]")
 		return
 	}
-	size := int64(0)
-	if szVal, ok := safeGetProp(obj, "size"); ok && szVal != nil {
-		size = szVal.ToInteger()
-	}
+	size := f.collectionSize(obj, depth, f.rt.setForEach)
 	if depth >= maxPreviewDepth {
 		f.omitted = true
 		f.writeStr(fmt.Sprintf("Set(%d)", size))

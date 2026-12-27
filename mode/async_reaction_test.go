@@ -109,6 +109,9 @@ func TestInterruptAfterAwaitKeepsSharedChain(t *testing.T) {
 		{"method", `class Reader { async read() { await shared; inputs.stop() } }; await new Reader().read()`},
 		{"shadow", `await (async (__doro_await) => { await shared; inputs.stop() })(0)`},
 		{"async chain", `await shared.then(() => 1).then(() => inputs.stop())`},
+		{"await outside eval", `await eval("shared"); inputs.stop()`},
+		{"eval then", `await eval("shared.then(() => inputs.stop())")`},
+		{"indirect eval then", `await (0, eval)("(p, stop) => p.then(stop)")(shared, inputs.stop)`},
 		{"CommonJS", `await require("waiter")(shared, inputs.stop)`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

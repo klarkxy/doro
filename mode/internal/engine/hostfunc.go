@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/dop251/goja"
@@ -509,5 +510,12 @@ func newJSArgError(vm *goja.Runtime, fnName string, err error) *goja.Object {
 }
 
 func newJSHostError(vm *goja.Runtime, fnName string, err error) *goja.Object {
-	return vm.NewGoError(fmt.Errorf("host function %q failed: %w", fnName, err))
+	wrapped := fmt.Errorf("host function %q failed: %w", fnName, err)
+	// A handler such as BorrowFloor can return an entire nested submission
+	// error. Keep its Unwrap chain on the Go side just as for direct require.
+	var resolution *moduleResolutionCause
+	if errors.As(err, &resolution) {
+		return vm.NewGoError(&moduleResolutionError{message: wrapped.Error(), cause: wrapped})
+	}
+	return vm.NewGoError(wrapped)
 }

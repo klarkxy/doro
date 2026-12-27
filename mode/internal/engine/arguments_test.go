@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -124,6 +125,65 @@ func TestRethrownGoErrorDoesNotReadValue(t *testing.T) {
 			}
 			if got := mustEval(t, r, `[_error === caught, reads].join("|")`, nil); got.Value != "true|0" {
 				t.Fatalf("recorded original error | getter reads = %v", got.Value)
+			}
+		})
+	}
+}
+
+func TestHostArgumentWithJSException(t *testing.T) {
+	foreign := goja.New()
+	if err := foreign.Set("bad", foreign.NewGoError(errors.New("foreign"))); err != nil {
+		t.Fatal(err)
+	}
+	_, thrown := foreign.RunString(`
+		var reads = 0
+		Object.defineProperty(bad, "value", {get() { reads++; throw Error("unexpected read") }})
+		throw bad
+	`)
+	ex, ok := thrown.(*goja.Exception)
+	if !ok {
+		t.Fatal("missing foreign exception")
+	}
+	wrapped := fmt.Errorf("%w: %w", ErrInvalidArgument, ex)
+	if _, err := foreign.RunString(`bad.toString = () => { reads++; return "foreign" }`); err != nil {
+		t.Fatal(err)
+	}
+	for name, failure := range map[string]error{
+		"wrapped": wrapped,
+		"joined":  errors.Join(ex, ErrInvalidArgument),
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, err := NewRuntime(RuntimeOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			fn := NewFunc("op", func(context.Context, []any) (any, error) { return nil, failure })
+			inputs := map[string]any{"fn": fn}
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			_, err = r.Eval(ctx, "await inputs.fn()", inputs)
+			var ev *EvalError
+			if !errors.As(err, &ev) || ev.Kind != ErrKindRuntime || !strings.Contains(ev.Message, "GoError: host function") ||
+				!strings.Contains(ev.Message, "help()") {
+				t.Fatalf("expected settled argument rejection, got %v", err)
+			}
+			var nested *goja.Exception
+			if !errors.Is(err, failure) || !errors.Is(err, ErrInvalidArgument) || !errors.As(err, &nested) || nested != ex || errors.Is(err, context.Canceled) {
+				t.Fatal("lost host category or nested exception")
+			}
+			if got := mustEval(t, r, `try { await inputs.fn() } catch (e) { return String(e) === String(_error) }`, inputs); got.Value != true {
+				t.Fatalf("unable to catch the next rejection: %v", got.Value)
+			}
+			validator := NewHostFunc(HostFuncOptions{
+				Name: "validate", Sync: true, ValidateArgs: func([]any) error { return failure },
+			}, func(context.Context, []any) (any, error) { return nil, nil })
+			if got := mustEval(t, r, `try { inputs.fn() } catch (e) { return e instanceof TypeError && String(e).includes("help()") }`,
+				map[string]any{"fn": validator}); got.Value != true {
+				t.Fatalf("validator did not issue a TypeError: %v", got.Value)
+			}
+			if n := foreign.Get("reads").ToInteger(); n != 0 {
+				t.Fatalf("host error inspection executed JS %d times", n)
 			}
 		})
 	}

@@ -3,6 +3,7 @@ package engine
 import (
 	"fmt"
 	"reflect"
+	"slices"
 
 	"github.com/dop251/goja"
 )
@@ -97,6 +98,57 @@ func (e *exceptionCause) As(target any) bool {
 		*p = e.exception
 	}
 	return ok
+}
+
+// A host can forward an exception from a different VM. Both Error and
+// Unwrap on that exception can run JS, even through errors.Join. Replace
+// only the affected branches before formatting or matching host failures.
+func safeHostError(err error) error {
+	if snapshot := snapshotExceptionBranch(err); snapshot != nil {
+		return snapshot
+	}
+	return err
+}
+
+func snapshotExceptionBranch(err error) error {
+	switch e := err.(type) {
+	case *goja.Exception:
+		return &exceptionCause{exception: e, message: "JavaScript exception"}
+	case *exceptionCause:
+		return nil // already captured on the originating loop
+	case interface{ Unwrap() error }:
+		if child := snapshotExceptionBranch(e.Unwrap()); child != nil {
+			return &hostExceptionBranch{original: err, children: []error{child}}
+		}
+	case interface{ Unwrap() []error }:
+		children := e.Unwrap()
+		var saved []error
+		for i, child := range children {
+			if snapshot := snapshotExceptionBranch(child); snapshot != nil {
+				if saved == nil {
+					saved = slices.Clone(children)
+				}
+				saved[i] = snapshot
+			}
+		}
+		if saved != nil {
+			return &hostExceptionBranch{original: err, children: saved}
+		}
+	}
+	return nil
+}
+
+// Don't format the original wrapper or reconstruct its text from private
+// children. Preserve identity and the safe branches for Go error inspection.
+type hostExceptionBranch struct {
+	original error
+	children []error
+}
+
+func (e *hostExceptionBranch) Error() string   { return "host error containing a JavaScript exception" }
+func (e *hostExceptionBranch) Unwrap() []error { return e.children }
+func (e *hostExceptionBranch) Is(target error) bool {
+	return reflect.ValueOf(e.original).Comparable() && e.original == target
 }
 
 // Exporting an ordinary JS object recursively evaluates its enumerable getters.

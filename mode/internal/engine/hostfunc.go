@@ -172,7 +172,7 @@ func (h *HostFunc) validateArityAndCustom(args []any) (err error) {
 				}
 			}
 		}()
-		if vErr := h.validateArgs(args); vErr != nil {
+		if vErr := safeHostError(h.validateArgs(args)); vErr != nil {
 			return &InputError{
 				Category: ErrInvalidArgument,
 				Cause:    vErr,
@@ -344,6 +344,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 	name := hf.displayName(path)
 	var fnObj *goja.Object
 	hostError := func(err error) *goja.Object {
+		err = safeHostError(err)
 		if errors.Is(err, ErrInvalidArgument) {
 			msg := r.argumentDiagnostic(hf, name, "failed", err, fnObj)
 			return vm.NewGoError(&argumentFailure{message: msg, cause: err})

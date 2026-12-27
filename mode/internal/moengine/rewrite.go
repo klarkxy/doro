@@ -252,32 +252,39 @@ func applyEdits(src string, baseStart, baseEnd int, edits []textEdit) string {
 }
 
 type turnRewriter struct {
-	src         string
-	guardIdent  string
-	unwrapIdent string
-	defIdent    string
-	varIdent    string
-	noResIdent  string
-	rhsIdent    string
-	hoistPrefix string
-	hoistCount  int
-	editSeq     int
-	varNames    []string
-	varSeen     map[string]struct{}
-	hoistDefs   []string
+	src            string
+	guardIdent     string
+	unwrapIdent    string
+	defIdent       string
+	varIdent       string
+	noResIdent     string
+	rhsIdent       string
+	hoistPrefix    string
+	withRetPrefix  string
+	hoistCount     int
+	withRetCount   int
+	editSeq        int
+	bareReturnStmt string
+	inWithReturn   bool
+	varNames       []string
+	varSeen        map[string]struct{}
+	hoistDefs      []string
 }
 
 func newTurnRewriter(src string) *turnRewriter {
+	noResIdent := freshIdent(src, "__doro_nr")
 	return &turnRewriter{
-		src:         src,
-		guardIdent:  freshIdent(src, "__doro_ag"),
-		unwrapIdent: freshIdent(src, "__doro_au"),
-		defIdent:    freshIdent(src, "__doro_df"),
-		varIdent:    freshIdent(src, "__doro_vr"),
-		noResIdent:  freshIdent(src, "__doro_nr"),
-		rhsIdent:    freshIdent(src, "__doro_rhs"),
-		hoistPrefix: freshIdent(src, "__doro_hf"),
-		varSeen:     make(map[string]struct{}),
+		src:            src,
+		guardIdent:     freshIdent(src, "__doro_ag"),
+		unwrapIdent:    freshIdent(src, "__doro_au"),
+		defIdent:       freshIdent(src, "__doro_df"),
+		varIdent:       freshIdent(src, "__doro_vr"),
+		noResIdent:     noResIdent,
+		rhsIdent:       freshIdent(src, "__doro_rhs"),
+		hoistPrefix:    freshIdent(src, "__doro_hf"),
+		withRetPrefix:  freshIdent(src, "__doro_wr"),
+		bareReturnStmt: fmt.Sprintf("return %s;", noResIdent),
+		varSeen:        make(map[string]struct{}),
 	}
 }
 
@@ -302,6 +309,12 @@ func (rw *turnRewriter) nextHoistName() string {
 	name := fmt.Sprintf("%s_%d", rw.hoistPrefix, rw.hoistCount)
 	rw.hoistCount++
 	return name
+}
+
+func (rw *turnRewriter) nextWithReturnNames() (flag, label string) {
+	id := rw.withRetCount
+	rw.withRetCount++
+	return fmt.Sprintf("%s_f_%d", rw.withRetPrefix, id), fmt.Sprintf("%s_l_%d", rw.withRetPrefix, id)
 }
 
 func (rw *turnRewriter) addVar(name string) {
@@ -583,16 +596,15 @@ func (rw *turnRewriter) rewriteDeclaratorToDef(d *syntax.Declarator, isConst, is
 		return fmt.Sprintf("%s(%s,(%s),%t)", rw.defIdent, strconv.Quote(id.Name), initSrc, isConst)
 	}
 
-	// Destructuring binding: const { a, b: [c] } = rhs  -->
-	// guardAwait((async (__doro_rhs) => {
-	//   const { a, b: [c] } = __doro_rhs;
-	//   __doro_def("a", a, isConst);
-	//   __doro_def("c", c, isConst);
-	// })(rhs))
-	// Preserves exact evaluation order, supports await in defaults, allows rhs to
-	// read prior-turn global bindings, and commits atomically only if destructuring
-	// succeeds. For sloppy `var` destructuring, use `var` inside the IIFE so
-	// duplicate names like `var { a, a } = obj` remain valid.
+	// Destructuring binding:
+	//   - Without direct `await` in the pattern, emit a synchronous IIFE
+	//     `void ((__doro_rhs) => { const { a, b: [c] } = __doro_rhs; __doro_def(...); })((rhs))`
+	//     so synchronous microtask ordering is preserved with zero suspension.
+	//   - With direct `await` in defaults/computed keys, emit a guarded async IIFE
+	//     `guardAwait((async (__doro_rhs) => { ... })((rhs)))`.
+	// Both preserve exact evaluation order, allow rhs to read prior-turn global
+	// bindings, commit atomically only after destructuring succeeds, and use `var`
+	// inside the IIFE for sloppy `var` destructuring so duplicate names remain valid.
 	targetSrc := rw.renderPattern(d.Target)
 	initSrc := "undefined"
 	if d.Init != nil {
@@ -613,8 +625,11 @@ func (rw *turnRewriter) rewriteDeclaratorToDef(d *syntax.Declarator, isConst, is
 		seen[id.Name] = struct{}{}
 		fmt.Fprintf(&body, "%s(%s,%s,%t);", rw.defIdent, strconv.Quote(id.Name), id.Name, isConst)
 	}
-	call := fmt.Sprintf("(async(%s)=>{%s})((%s))", rw.rhsIdent, body.String(), initSrc)
-	return rw.guardAwaitText(call)
+	if containsDirectAwait(d.Target) {
+		call := fmt.Sprintf("(async(%s)=>{%s})((%s))", rw.rhsIdent, body.String(), initSrc)
+		return rw.guardAwaitText(call)
+	}
+	return fmt.Sprintf("void ((%s)=>{%s})((%s))", rw.rhsIdent, body.String(), initSrc)
 }
 
 func (rw *turnRewriter) renderDeclaratorInit(d *syntax.Declarator) string {
@@ -883,7 +898,7 @@ func (rw *turnRewriter) collectStmtEdits(stmt syntax.Stmt, inNestedFunc bool, ed
 			*edits = append(*edits, textEdit{
 				pos:  s.Pos,
 				end:  s.End,
-				text: preserveNewlines(rw.src[s.Pos:s.End], fmt.Sprintf("return %s;", rw.noResIdent)),
+				text: preserveNewlines(rw.src[s.Pos:s.End], rw.bareReturnStmt),
 				seq:  rw.nextSeq(),
 			})
 			return
@@ -1022,6 +1037,42 @@ func (rw *turnRewriter) collectStmtEdits(stmt syntax.Stmt, inNestedFunc bool, ed
 			rw.collectStmtEdits(s.Finalizer, inNestedFunc, edits)
 		}
 	case *syntax.WithStmt:
+		if !inNestedFunc && !rw.inWithReturn && canWrapWithBody(s.Body) && containsTopLevelBareReturn(s.Body) {
+			// A bare `return;` inside sloppy `with (proxy)` must never resolve
+			// the sentinel identifier through `proxy`. Jump out via a labeled
+			// break (labels bypass object environments) and return noResIdent
+			// outside the `with` scope, preserving try/finally & loop control flow.
+			flag, lbl := rw.nextWithReturnNames()
+			prevStmt, prevInWith := rw.bareReturnStmt, rw.inWithReturn
+			rw.bareReturnStmt = fmt.Sprintf("break %s;", lbl)
+			rw.inWithReturn = true
+
+			var innerEdits []textEdit
+			rw.collectExprEdits(s.Object, &innerEdits)
+			bodyPos, bodyEnd := s.Body.Range()
+			bodySrc := rw.renderStmt(s.Body, false)
+			if containsAwaitOrForAwait(s.Body) {
+				bodySrc = wrapWithAwaitGuard(bodySrc, rw.guardIdent, rw.unwrapIdent)
+			}
+			innerEdits = append(innerEdits, textEdit{
+				pos:  bodyPos,
+				end:  bodyEnd,
+				text: bodySrc,
+				seq:  rw.nextSeq(),
+			})
+			withSrc := applyEdits(rw.src, s.Pos, s.End, innerEdits)
+
+			rw.bareReturnStmt = prevStmt
+			rw.inWithReturn = prevInWith
+
+			*edits = append(*edits, textEdit{
+				pos:  s.Pos,
+				end:  s.End,
+				text: fmt.Sprintf("{let %s=true;%s:{%s;%s=false;}if(%s)return %s;}", flag, lbl, withSrc, flag, flag, rw.noResIdent),
+				seq:  rw.nextSeq(),
+			})
+			return
+		}
 		rw.collectExprEdits(s.Object, edits)
 		if canWrapWithBody(s.Body) && containsAwaitOrForAwait(s.Body) {
 			bodyPos, bodyEnd := s.Body.Range()

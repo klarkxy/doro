@@ -565,4 +565,21 @@ func TestREPL_MargoAuditEdgeCases(t *testing.T) {
 	if !errors.As(err, &ev) || ev.Kind != ErrKindSyntax || ev.Line != 2 || ev.Column != 11 {
 		t.Fatalf("standalone CR syntax error pos: got %+v, want line 2 col 11", ev)
 	}
+
+	// 9. Synchronous top-level destructuring (no direct await in pattern) must NOT
+	// suspend or invert sync microtask ordering, even after a semicolon-less line
+	// or with an async nested arrow default.
+	resSyncOrder := mustEval(t, rFresh, `
+		const order = [];
+		Promise.resolve().then(() => order.push("microtask"));
+		const noop = () => {}
+		noop()
+		const { sa, sfn = async () => await Promise.resolve(9) } = { sa: 1 }
+		order.push("sync:" + sa);
+		await sleep(0);
+		[order.join(","), await sfn()]
+	`, nil)
+	if !reflect.DeepEqual(resSyncOrder.Value, []any{"sync:1,microtask", int64(9)}) {
+		t.Fatalf("sync destructuring microtask order: got %+v, want [sync:1,microtask 9]", resSyncOrder)
+	}
 }

@@ -65,6 +65,55 @@ func containsAwaitOrForAwait(node syntax.Node) bool {
 	return found
 }
 
+// containsDirectAwait reports whether node contains an await expression in the
+// current function scope (excluding awaits inside nested functions or classes).
+func containsDirectAwait(node syntax.Node) bool {
+	if node == nil {
+		return false
+	}
+	found := false
+	syntax.Inspect(node, func(n syntax.Node) bool {
+		if found || n == nil {
+			return false
+		}
+		switch n.(type) {
+		case *syntax.AwaitExpr:
+			found = true
+			return false
+		case *syntax.Function, *syntax.Class:
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+// containsTopLevelBareReturn reports whether node contains a bare `return;`
+// statement belonging to the enclosing turn wrapper (excluding nested functions
+// and classes).
+func containsTopLevelBareReturn(node syntax.Node) bool {
+	if node == nil {
+		return false
+	}
+	found := false
+	syntax.Inspect(node, func(n syntax.Node) bool {
+		if found || n == nil {
+			return false
+		}
+		switch s := n.(type) {
+		case *syntax.ReturnStmt:
+			if s.Result == nil {
+				found = true
+				return false
+			}
+		case *syntax.Function, *syntax.Class:
+			return false
+		}
+		return true
+	})
+	return found
+}
+
 // wrapWithAwaitGuard wraps a sloppy-mode with statement body in a block that
 // lexically binds guardIdent and unwrapIdent from globalThis[awaitGuardName],
 // shadowing any Proxy traps on the with object without adding leading newlines.

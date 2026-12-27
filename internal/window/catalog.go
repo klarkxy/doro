@@ -21,7 +21,10 @@ func newWindowCatalog(opts mode.Options) windowCatalog {
 	})
 	catalog := windowCatalog{entries: entries}
 	for _, info := range entries {
-		if info.Kind == "native" && mode.HasNative(opts.Modules, info.Name) {
+		if info.Kind != "native" {
+			continue
+		}
+		if _, visible := mode.VisibleModuleID(info, opts.Redact); visible && mode.HasNative(opts.Modules, info.Name) {
 			catalog.native = append(catalog.native, info.Name)
 		}
 	}

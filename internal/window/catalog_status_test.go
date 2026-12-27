@@ -14,7 +14,7 @@ type statusRegistry struct{ *mode.StaticRegistry }
 
 func (r statusRegistry) ListAvailable() []mode.ModuleInfo {
 	var out []mode.ModuleInfo
-	for _, name := range []string{"public", "redacted", " padded ", "x:y", "./relative", "\xff", "bad//path", "a\nline"} {
+	for _, name := range []string{"public", "redacted", "maskedID", " padded ", "x:y", "./relative", "\xff", "bad//path", "a\nline"} {
 		out = append(out, mode.ModuleInfo{Name: name, Kind: "native"})
 	}
 	return out
@@ -26,7 +26,7 @@ func (r statusRegistry) LookupNative(name string) (*mode.NativeModule, bool) {
 
 func TestWindowStatusRespectsCatalog(t *testing.T) {
 	opts := mode.Options{Modules: statusRegistry{mode.NewStaticRegistry(nil)}, Redact: func(v string) string {
-		if v == "redacted" {
+		if v == "redacted" || v == "module:maskedID:maskedID" {
 			return "***"
 		}
 		return v

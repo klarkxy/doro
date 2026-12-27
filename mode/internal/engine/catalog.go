@@ -174,8 +174,10 @@ func (m *moduleLoader) visibleModules(yield func(modules.ModuleInfo, *modules.Na
 		if i > 0 && infos[i-1].Name == item.Name {
 			continue // both public candidates were resolved together
 		}
-		if info, mod, ok := m.catalogModule(item.Name); ok && !yield(info, mod) {
-			return
+		if info, mod, ok := m.catalogModule(item.Name); ok {
+			if _, visible := VisibleModuleID(info, m.rt.redact); visible && !yield(info, mod) {
+				return
+			}
 		}
 	}
 }
@@ -322,7 +324,7 @@ func (c *catalogIndex) add(module string, op modules.Operation) {
 	}
 }
 
-func (c *catalogIndex) candidate(module string, op modules.Operation) (modules.Capability, bool) {
+func (c *catalogIndex) identify(module string, op modules.Operation) (modules.Capability, bool) {
 	item := modules.Capability{Module: module, Operation: op}
 	if c.bounded && !item.FitsWindowLimits() {
 		c.partial = true
@@ -344,13 +346,22 @@ func (c *catalogIndex) candidate(module string, op modules.Operation) (modules.C
 		c.redact(id) != id || c.redact(op.Status) != op.Status) {
 		return modules.Capability{}, false
 	}
+	item.ID = id
+	return item, true
+}
+
+func (c *catalogIndex) candidate(module string, op modules.Operation) (modules.Capability, bool) {
+	item, ok := c.identify(module, op)
+	if !ok {
+		return modules.Capability{}, false
+	}
 	if c.seen != nil {
-		if _, exists := c.seen[id]; exists {
+		if _, exists := c.seen[item.ID]; exists {
 			return modules.Capability{}, false
 		}
-		c.seen[id] = 0
+		c.seen[item.ID] = 0
 	}
-	item.ID, item.Operation = id, c.metadata(op)
+	item.Operation = c.metadata(op)
 	return item, true
 }
 

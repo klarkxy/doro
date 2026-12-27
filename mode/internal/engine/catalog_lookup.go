@@ -42,6 +42,17 @@ func (m *moduleLoader) catalogModule(name string) (modules.ModuleInfo, *modules.
 	return info, mod, ok
 }
 
+// VisibleModuleID checks only the public identity. Listing and resolving
+// must not invoke a redactor on summaries, enumerate exports or load sources.
+func VisibleModuleID(info modules.ModuleInfo, redact func(string) string) (string, bool) {
+	if (info.Kind != "native" && info.Kind != "package") || !modules.ValidCatalogName(info.Name) {
+		return "", false
+	}
+	c := catalogIndex{bounded: true, redact: redact}
+	item, ok := c.identify(info.Name, c.moduleOperation(info))
+	return item.ID, ok
+}
+
 const resolveHelp = "Return a visible top-level module ID for help(id) or null without loading the module."
 
 // Local require functions share the window's top-level catalog. Neither
@@ -62,12 +73,11 @@ func (m *moduleLoader) installResolve(vm *goja.Runtime, require *goja.Object) {
 			return goja.Null()
 		}
 		// Apply the same combined ID length and redaction checks as search.
-		c := catalogIndex{bounded: true, redact: m.rt.redact}
-		item, ok := c.candidate(name, c.moduleOperation(info))
+		id, ok := VisibleModuleID(info, m.rt.redact)
 		if !ok {
 			return goja.Null()
 		}
-		return vm.ToValue(item.ID)
+		return vm.ToValue(id)
 	}).ToObject(vm)
 	_ = fn.DefineDataProperty("name", vm.ToValue("resolve"), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
 	m.rt.recordHostDoc(fn, hostDoc{

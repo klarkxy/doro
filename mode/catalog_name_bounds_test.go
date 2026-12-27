@@ -15,8 +15,8 @@ func TestCatalogLongNameStillHasOrdinaryHelp(t *testing.T) {
 	}
 	s := catalogSession(t, reg)
 	if catalogEval(t, s, `const longName="界".repeat(140); const obj=require(longName);
- require.available().includes(longName) && require.list().includes(longName) &&
- [help(),help(longName),help(obj)].every(s=>s.includes("long name help")) &&
+ !require.available().includes(longName) && !help().includes("long name help") && require.list().includes(longName) &&
+ [help(longName),help(obj)].every(s=>s.includes("long name help")) &&
  require.resolve(longName)===null && help.search(longName).total===0`) != true {
 		t.Fatal("ordinary help must not depend on the ID budget")
 	}
@@ -43,5 +43,33 @@ func TestCatalogWithdrawalCannotExposeShadowedPackage(t *testing.T) {
 	r.native = true
 	if catalogEval(t, s, `require.resolve("book")==="module:book:book"`) != true {
 		t.Fatal("native visibility did not recover")
+	}
+}
+
+func TestCatalogAdvertisesOnlyResolvableModuleIDs(t *testing.T) {
+	reg := mode.NewStaticRegistry(nil)
+	for _, name := range []string{"redacted", "visible", strings.Repeat("界", 63), strings.Repeat("界", 64)} {
+		if err := reg.RegisterNativeWithDescription(name, "native notes", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reg.RegisterPackage("books", map[string]string{"index.js": "throw Error('unexpected load')"}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := mode.New(mode.Options{Modules: reg, Redact: func(v string) string {
+		if v == "module:redacted:redacted" || v == "package:books:books" {
+			return "***"
+		}
+		return v
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if got := catalogEval(t, s, `const names=require.available(), overview=help();
+ names.join()==="visible,"+"界".repeat(63) && names.every(name=>require.resolve(name) && help(require.resolve(name)).includes(name)) &&
+ ["redacted","books","界".repeat(64)].every(name=>require.resolve(name)===null && !overview.includes(name+" (")) &&
+ !require.list().length`); got != true {
+		t.Fatal("listing included a module without a usable ID")
 	}
 }

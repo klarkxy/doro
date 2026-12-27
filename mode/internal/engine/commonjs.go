@@ -34,6 +34,7 @@ type resolveKey struct {
 	fromID      string
 	fromPkgRoot string
 	spec        string
+	discarded   bool // an escaped require from a failed caller cannot pin its successor
 }
 
 // moduleLoader implements a per-Runtime (per-Session) controlled CommonJS loader
@@ -117,6 +118,10 @@ func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja
 		}
 		return obj
 	}
+	var candidate *evalScope
+	if m.reload != nil {
+		candidate = m.reload.calls
+	}
 	key := func(call goja.FunctionCall, name string) resolveKey {
 		arg := call.Argument(0)
 		var k resolveKey
@@ -128,6 +133,9 @@ func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja
 		}
 		if parent != nil {
 			k.fromID, k.fromPkgRoot = parent.id, parent.packageRoot
+			// A dependency can finish before the enclosing reload rolls back.
+			k.discarded = (!parent.loaded && m.cache[parent.id] != parent) ||
+				(candidate != nil && candidate.aborted.Load())
 		}
 		return k
 	}
@@ -355,7 +363,7 @@ func (c *moduleCache) boundModule(key resolveKey) *cjsModule {
 // An exports getter can reenter the same caller and complete a different
 // read first. Keep that binding, even if its target is still initializing.
 func (c *moduleCache) bindRead(key resolveKey, entry *cjsModule) {
-	if c.resolvedIDs[key] != "" || c.pendingIDs[key] != "" {
+	if key.discarded || c.resolvedIDs[key] != "" || c.pendingIDs[key] != "" {
 		return
 	}
 	if entry.loaded {

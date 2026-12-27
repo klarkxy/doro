@@ -132,3 +132,36 @@ func TestReloadCycleGetterKeepsFirstBindingDuringFreshLoad(t *testing.T) {
 		t.Fatal("finishing a fresh load overwrote the binding established inside its getter")
 	}
 }
+
+func TestReloadDiscardedCallerCannotRebindFromPromise(t *testing.T) {
+	for _, fail := range []string{"caller", "candidate"} {
+		t.Run(fail, func(t *testing.T) {
+			files := reloadFiles{
+				"pkg/index.js": `exports.version = 1`,
+				"pkg/next.js":  `exports.version = 2`,
+				"caller.js": `
+					require("pkg")
+					Promise.resolve().then(() => { globalThis.seen = require("pkg").version })
+				`,
+			}
+			r := reloadRuntime(t, modules.NewStaticRegistry(files), modules.Limits{})
+			if fail == "caller" {
+				files["pkg/index.js"] = `exports.version = 1; try { require("caller") } catch {}`
+				files["caller.js"] += `throw Error("discard caller")`
+				mustEval(t, r, `require("pkg")`, nil)
+			} else {
+				mustEval(t, r, `require("pkg")`, nil)
+				files["pkg/index.js"] = `require("caller"); throw Error("discard candidate")`
+				expectReloadError(t, r, `require.reload("pkg")`, "discard candidate")
+			}
+			if mustEval(t, r, `seen`, nil).Value != int64(1) {
+				t.Fatal("a queued callback could not read the published package")
+			}
+			files["pkg/package.json"] = `{"main":"next.js"}`
+			files["caller.js"] = `module.exports = require("pkg")`
+			if mustEval(t, r, `require("caller").version`, nil).Value != int64(2) {
+				t.Fatal("a discarded caller recreated its binding after cleanup")
+			}
+		})
+	}
+}

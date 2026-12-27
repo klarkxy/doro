@@ -41,7 +41,28 @@ func sortedModuleInfos(infos []modules.ModuleInfo) []modules.ModuleInfo {
 		if a.Kind != b.Kind {
 			return strings.Compare(a.Kind, b.Kind)
 		}
-		return strings.Compare(a.Description, b.Description)
+		if a.Description != b.Description || a.Kind != "package" {
+			return strings.Compare(a.Description, b.Description)
+		}
+		// Keep the whole documented entry, including its source identity.
+		// Never graft one registration's manual onto another registration.
+		switch {
+		case a.Help == b.Help:
+			return 0
+		case a.Help == nil:
+			return 1
+		case b.Help == nil:
+			return -1
+		case a.Help.Detail == "" && b.Help.Detail != "":
+			return 1
+		case b.Help.Detail == "" && a.Help.Detail != "":
+			return -1
+		}
+		if a.Help.Detail != b.Help.Detail {
+			return strings.Compare(a.Help.Detail, b.Help.Detail)
+		}
+		// With identical manuals prefer a verified entry over static-only help.
+		return strings.Compare(modules.HelpEntryID(b.Help), modules.HelpEntryID(a.Help))
 	})
 	return slices.CompactFunc(infos, func(a, b modules.ModuleInfo) bool {
 		return a.Name == b.Name && a.Kind == b.Kind

@@ -440,3 +440,39 @@ func TestLoadedPackageHelpAvoidsDescriptorSetters(t *testing.T) {
 		}
 	}
 }
+
+func TestPackageHelpSurvivesDuplicateListings(t *testing.T) {
+	base := modules.NewStaticRegistry(nil)
+	if err := base.RegisterSourceWithHelp("/node_modules/book.js", []byte("exports.read = () => 1"),
+		&modules.PackageHelp{Summary: "book summary", Detail: "book manual", Members: map[string]string{"read": "read notes"}}); err != nil {
+		t.Fatal(err)
+	}
+	documented := base.ListAvailable()[0]
+	plain := documented
+	plain.Help = nil
+	empty := plain
+	empty.Help = &modules.PackageHelp{}
+	other := plain
+	other.Help = &modules.PackageHelp{Detail: "second manual"}
+	static := plain
+	static.Help = &modules.PackageHelp{Detail: documented.Help.Detail}
+	for _, infos := range [][]modules.ModuleInfo{
+		{plain, empty, other, static, documented},
+		{documented, static, other, empty, plain},
+	} {
+		reg := &listedHelpRegistry{Registry: base, infos: infos}
+		r, err := NewRuntime(RuntimeOptions{Modules: reg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		if got := mustEval(t, r, `
+			const hits = help.search("package:book:book").matches;
+			require.available().join() === "book" && hits.length === 1 &&
+			help("book").includes("book manual") && help(hits[0].id).includes("book manual") &&
+			!require.list().length && help(require("book").read).includes("read notes")
+		`, nil); got.Value != true {
+			t.Errorf("lost help with documented entry first = %t", infos[0].Help == documented.Help)
+		}
+	}
+}

@@ -72,6 +72,9 @@ func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 	b.WriteString("  - _, _error, _n: last result, last error, and turn n result history\n")
 
 	// 4. User top-level globals & history
+	if names := r.helpGlobals(vm); len(names) != 0 {
+		b.WriteString("\nHost globals (inspect with help(value)): " + strings.Join(names, ", ") + "\n")
+	}
 	if slots, err := r.listSlotsOnLoop(vm); err == nil && len(slots) > 0 {
 		b.WriteString("\nGlobals:\n")
 		limit := min(len(slots), maxHelpItems)
@@ -147,6 +150,9 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 			}
 			return fmt.Sprintf("module %q (%s, not yet loaded): load with require(%q)", name, info.Kind, name)
 		}
+		if obj := r.helpGlobal(vm, name); obj != nil {
+			return r.formatLoadedModuleHelp(vm, obj, r.modDocs[obj], "global")
+		}
 		return fmt.Sprintf("string(%d): %s", len(text), strconv.Quote(trimToUTF8Bytes(text, 256)))
 	}
 
@@ -161,7 +167,10 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 		return joinHelp(formatHostDoc(doc), doc.Detail)
 	}
 	if mdoc, ok := r.modDocs[obj]; ok {
-		if _, direct := r.modLoader.reg.(*modules.StaticRegistry); !direct {
+		if mdoc.Global && !r.globalAttached(mdoc.Name) {
+			return "Host global is not attached."
+		}
+		if _, direct := r.modLoader.reg.(*modules.StaticRegistry); !direct && !mdoc.Global {
 			info, mod := r.modLoader.visibleModule(mdoc.Name)
 			if mod == nil {
 				return "Module not listed in this window."
@@ -252,7 +261,11 @@ func (r *Runtime) formatNativeModuleSpecHelp(info modules.ModuleInfo, nm *module
 
 func (r *Runtime) formatLoadedModuleHelp(vm *goja.Runtime, obj *goja.Object, mdoc moduleDoc, kind string) string {
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("module %q (%s)", mdoc.Name, kind))
+	if mdoc.Global {
+		b.WriteString("global " + mdoc.Name)
+	} else {
+		b.WriteString(fmt.Sprintf("module %q (%s)", mdoc.Name, kind))
+	}
 	if mdoc.Description != "" {
 		b.WriteString(": " + mdoc.Description)
 	}

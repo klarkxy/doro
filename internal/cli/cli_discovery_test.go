@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -51,6 +52,15 @@ func TestCLIDiscoveryMatchesMountedExecution(t *testing.T) {
 					t.Fatal(cap)
 				}
 				ops[cap.Name] = cap.Operation
+			}
+		}
+		// Check exclusions again with room for every entry. The compact
+		// index alone could hide a mistakenly included command by clipping.
+		for _, budget := range []int{96, preset.SummaryBytes} {
+			index := preset.CapabilitySummaryWithBudget(res.Registry, nil, budget)
+			if strings.Contains(index, "cli/demotool [封面转换") != (ops["demotool"].Status == "on_path") ||
+				strings.Contains(index, "not-present") || strings.Contains(index, "hidden-literal") {
+				t.Fatalf("budget %d: index does not match visible commands: %s", budget, index)
 			}
 		}
 		return ops

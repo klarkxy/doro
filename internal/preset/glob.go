@@ -208,6 +208,10 @@ func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat str
 
 	fold := runtime.GOOS == "windows" || runtime.GOOS == "darwin" || isWindowsStylePath(slashed)
 	patSegs = collapseDoubleStars(patSegs)
+	// Skip hidden subtrees before matching their ancestors against **.
+	matchHidden := includeHidden || slices.ContainsFunc(patSegs, func(seg string) bool {
+		return strings.HasPrefix(seg, ".")
+	})
 
 	return filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, walkErr error) error {
 		if err := ctx.Err(); err != nil {
@@ -225,8 +229,11 @@ func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat str
 			return filepath.SkipAll
 		}
 		name := d.Name()
-		if d.IsDir() && (strings.EqualFold(name, ".git") || strings.EqualFold(name, "node_modules")) {
-			return filepath.SkipDir
+		if shouldSkipDefaultDir(name, d.IsDir(), matchHidden) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 		rel, relErr := filepath.Rel(walkRoot, path)
 		if relErr != nil {
@@ -413,8 +420,15 @@ func globMatch(ctx context.Context, pat, path []string, includeHidden, fold bool
 				}
 			}
 		} else {
-			// Only ** can match without consuming a name. Avoid decoding
-			// the next pattern when every reachable prefix ends at EOF.
+			// Drop prefixes that cannot consume their next name before
+			// folding or decoding a potentially long pattern.
+			if !includeHidden && !strings.HasPrefix(pattern, ".") {
+				for j, name := range path {
+					if reachable[j] && strings.HasPrefix(name, ".") {
+						reachable[j] = false
+					}
+				}
+			}
 			if !slices.Contains(reachable[:len(path)], true) {
 				return false, descend, nil
 			}
@@ -427,10 +441,7 @@ func globMatch(ctx context.Context, pat, path []string, includeHidden, fold bool
 				if j%64 == 0 && ctx.Err() != nil {
 					return false, false, ctx.Err()
 				}
-				name := path[j]
-				reachable[j+1] = reachable[j] &&
-					(includeHidden || !strings.HasPrefix(name, ".") || strings.HasPrefix(pattern, ".")) &&
-					wildcardMatchRunes(runes, name, fold)
+				reachable[j+1] = reachable[j] && wildcardMatchRunes(runes, path[j], fold)
 			}
 			reachable[0] = false
 		}

@@ -1,12 +1,56 @@
-# 跨轮 Promise 与动态 `eval` 的软中断（#193）
+# 跨轮 Promise 与动态 `eval` 的软中断（#193 / #344）
 
-在 `mode` 使用的 goja `9812e7653544` 上，动态 `eval` 中的原生 `await` 恢复后若发生软中断，其他轮次的 Promise 链可能一直挂起。窗口仍能执行代码，已完成的源 Promise 也能再次读取。继续等待链尾无法找回丢失的回调。涉及外部写入时，先核对操作是否已完成，避免重复提交。
+在 `mode` 当前使用的 goja `9812e7653544` 上，动态 `eval` / `new Function` 编译的原生 `await` 会绕过提交正文和 CommonJS 的 AST 改写，但 **#193 与 #344 已分别收口丢链恢复与迟到宿主调用准入**：
+
+- **已取消轮次的迟到宿主操作已被拦截（#344）**：无论第 2 轮是因超时还是 `InterruptTop()` 软中断取消，其原生动态续体即便在后续轮次结算共享 Promise 时恢复执行，发起的同步/异步宿主调用（含直接调用、`await`/`return`/`new Promise` 与多层嵌套 thenable 内的调用，以及迟到定时器/`sleep`/`exit`）都会在进入 Go handler 及参数提取前被拒绝，真实宿主调用数为 `0`，不会借用结算轮次或其他轮次的授权。已启动并在途的异步调用与从未发起的迟到调用分开记录（`unconfirmed_calls` 仅计已启动但未确认交付的调用，且宿主拦截不能撤销取消前已发生的外部副作用）。
+- **普通旧链在中断后可恢复（#193）**：普通 `Promise.prototype.then` 链、`Promise.resolve` thenable 采纳以及改写后的 `await` 观察者均通过 `subscribeTracked` / `registerAwaitObserver` 跟踪。即使动态 `eval` 续体恢复后发生软中断触发 goja `leaveAbrupt` 清空当前微任务队列，`recoverDroppedReactions()` 仍会在本轮微任务退出后按注册顺序恢复存活轮次的已结算旧链（`ok123`），新订阅（`ok!`）正常完成、窗口可继续使用且回调不重放。此前文档中“中断导致三段普通 `.then` 链永久挂起为 `pending`”的描述在 #193 合入后已不再复现。
+- **剩余纯 JS 写入限制（不等同于完整续体取消）**：在 Goja 上，`AsyncContextTracker` 只负责传递执行作用域，无法阻止原生 `asyncRunner` 续体进入函数体。因此，**等待期间取消**的动态 `eval` / `new Function` 原生 `await` 在共享 Promise 结算后仍可能执行纯 JS 状态写入（如 `seen.push('late')`）。若需要同时阻止纯 JS 迟到写入，可使用普通提交、CommonJS 模块或显式 `shared.then(...)`。彻底消除原生动态续体的纯 JS 恢复属于运行时迁移范围（#343 / #349，并配合 #346 复验两种中断）。
 
 ## 在 `run_code` 中复核
 
-每组使用一个新的命名窗口，组内沿用同一 `session`。确认超时后 `session_id` 和 `vm_generation` 保持不变。以下代码仅操作窗口内的变量和定时器。
+每组使用一个新的命名窗口，组内沿用同一 `session`。确认取消后 `session_id` 和 `vm_generation` 保持不变。
 
-**第 1 轮**保存三段链。用 `trigger` 让第 1 轮的定时器在第 2 轮订阅后才结算 `shared`，避免依赖两次提交之间的时间间隔。
+### 1. 等待期间取消（超时 / `InterruptTop`）：纯 JS `late` 与宿主拦截对照
+
+**第 1 轮**创建可控共享 Promise 与三段普通 `.then` 链：
+
+```js
+let resolve
+const seen = []
+const shared = new Promise(r => { resolve = r })
+const first = shared.then(v => { seen.push(1); return v + "1" })
+const tail = first.then(v => { seen.push(2); return v + "2" })
+                  .then(v => { seen.push(3); return v + "3" })
+```
+
+**第 2 轮**等待 `shared`，并通过 `timeout_ms` 超时或 `InterruptTop()` 软中断取消（其中 `inputs.mark` 为计数宿主桩）：
+
+```js
+await eval("(async () => { await shared; seen.push('late'); inputs.mark() })()")
+```
+
+**第 3 轮**结算 `shared`、等待原链并追加新订阅：
+
+```js
+resolve("ok");
+[await shared, await first, await tail, await shared.then(v => v + "!"), seen.join(",")].join("|")
+```
+
+超时与 `InterruptTop()` 两种路径下的对照结果：
+
+| 第 2 轮的等待方式 | `tail` | 新订阅 | `seen`（纯 JS `late` 写入） | `inputs.mark()` 真实调用数 |
+| --- | --- | --- | --- | --- |
+| `await eval("(async () => { await shared; seen.push('late'); inputs.mark() })()")` | `ok123` | `ok!` | `1,late,2,3`（仍有纯 JS 写入） | `0`（进入 handler 前拒绝） |
+| `await (0, eval)("(async (p, seen, mark) => { await p; seen.push('late'); mark() })")(shared, seen, inputs.mark)` | `ok123` | `ok!` | `1,late,2,3`（仍有纯 JS 写入） | `0`（进入 handler 前拒绝） |
+| 上述动态 `eval` 内再经 `await`/`return`/`new Promise` 或两层嵌套 thenable 调用 `inputs.mark()` | `ok123` | `ok!` | 含 `late`（仍有纯 JS 写入） | `0`（不借用第 3 轮或第 1 轮授权） |
+| `await eval("shared.then(() => { seen.push('late'); inputs.mark() })")` | `ok123` | `ok!` | `1,2,3`（无 `late`） | `0` |
+| `await (0, eval)("(p, seen, mark) => p.then(() => { seen.push('late'); mark() })")(shared, seen, inputs.mark)` | `ok123` | `ok!` | `1,2,3`（无 `late`） | `0` |
+
+正常完成轮次留下的后台任务（定时器与 Promise 链）仍沿用其原始生命周期；后续轮次主动调用之前保存的函数（含已取消轮次之前保存的闭包）按当前合法调用轮次执行，不受误伤。
+
+### 2. 恢复执行后中断（与早期丢链现象对照）
+
+**第 1 轮**保存三段链，并用 `trigger` 控制结算时机：
 
 ```js
 const seen = []
@@ -23,40 +67,40 @@ function spin() {
 }
 ```
 
-**第 2 轮**设置 `timeout_ms=150`。`spin()` 最多运行约 1 秒，用来触发执行中的软中断。预期收到 `timeout`。若下一轮看不到 `entered`，说明中断发生得太早，需重新试验。
+**第 2 轮**设置 `timeout_ms=150`（或在 `spin` 内触发 `InterruptTop()`），预期收到软中断/超时：
 
 ```js
 start()
 await eval("(async () => { await shared; spin() })()")
 ```
 
-**第 3 轮**用有界等待检查原链，并给同一个源 Promise 添加新订阅。
+**第 3 轮**检查原链与新订阅：
 
 ```js
 const result = await Promise.race([tail, sleep(50).then(() => "pending")]);
 [await shared, await first, result, seen.join(","), await shared.then(v => v + "!")].join("|")
 ```
 
-实测得到 `ok|ok1|pending|1,entered|ok!`。再次提交 `await Promise.race([tail, sleep(50).then(() => "pending")])` 仍得到 `pending`。
+#193 引入 `recoverDroppedReactions()` 后，第 3 轮实测结果（含同步结算 `const shared = new Promise(r => { start = () => r("ok") })` 与 `const task = eval(...); start(); await task`）均为原链完成、不再丢链：
 
-保留第 2 轮的 `start()`，仅替换下一行，可对照中断位置和旧链结果。
-
-| 第 2 轮的等待方式 | `seen` | `result` |
-| --- | --- | --- |
-| `await (0,eval)("(async (p,f)=>{await p;f()})")(shared,spin)` | `1,entered` | `pending` |
-| `await (async () => { await shared; spin() })()` | `1,2,3,entered` | `ok123` |
-| `await eval("shared"); spin()` | `1,2,3,entered` | `ok123` |
-| `await eval("shared.then(spin)")` | `1,entered,2,3` | `ok123` |
-
-## 另外两种时序
-
-- **等待期间超时**。第 2 轮仅提交 `await eval("(async () => { await shared; seen.push('late') })()")`，把 `start()` 移到第 3 轮开头。旧链得到 `ok123`，但已超时的动态函数仍写入了 `late`。改用 `await eval("shared.then(() => seen.push('late'))")` 时没有这次写入。
-- **等待方同步结算**。第 1 轮把声明 `trigger` 和 `shared` 的两行换成 `const shared = new Promise(r => { start = () => r("ok") })`。第 2 轮提交 `const task = (async () => { await shared; spin() })(); start(); await task`。当前普通提交得到 `1,2,3,entered` 和 `ok123`。把 `task` 的初值换成 `eval("(async () => { await shared; spin() })()")`，仍会得到 `1,entered` 和 `pending`。
+| 第 2 轮的等待方式 | `seen` | `result` | 新订阅 |
+| --- | --- | --- | --- |
+| `start(); await eval("(async () => { await shared; spin() })()")` | `1,entered,2,3` | `ok123` | `ok!` |
+| `start(); await (0,eval)("(async (p,f)=>{await p;f()})")(shared,spin)` | `1,entered,2,3` | `ok123` | `ok!` |
+| 同步结算 `const task = eval("(async () => { await shared; spin() })()"); start(); await task` | `1,entered,2,3` | `ok123` | `ok!` |
+| `start(); await (async () => { await shared; spin() })()` | `1,2,3,entered` | `ok123` | `ok!` |
+| `start(); await eval("shared"); spin()` | `1,2,3,entered` | `ok123` | `ok!` |
+| `start(); await eval("shared.then(spin)")` | `1,entered,2,3` | `ok123` | `ok!` |
 
 ## 原因与测试边界
 
-goja 的 `Runtime.eval` 自行编译字符串，绕过 doro 对提交正文和 CommonJS 的 [await 处理](internal/engine/rewrite.go)。`asyncRunner.step` 直接调用 `Promise.addReactions`，也绕过 [显式 then 回调的中断保护](internal/engine/promise.go)。`AsyncContextTracker` 只传递执行上下文，无法单独拦截原生回调的中断。中断传到宿主时，`Runtime.leave` 停止执行当前批次，`leaveAbrupt` 清空后续队列。已经结算的源 Promise 不会再次调度这些回调。
+- goja 的 `Runtime.eval` 自行编译字符串，绕过 doro 对提交正文和 CommonJS 的 [await 处理](internal/engine/rewrite.go)；其原生 `asyncRunner.step` 直接调用 `Promise.addReactions`，也绕过 [显式 then 回调的中断保护](internal/engine/promise.go)。因此纯 JS 续体在“等待期间取消”后仍可能恢复并写入 `late`。
+- 在宿主准入与作用域边界上，[promise.go](internal/engine/promise.go) 与 [eventloop.go](internal/engine/eventloop.go) 通过 `loopAsyncTracker` 为原生续体恢复作用域，并在共享微任务排空中用起止作用域标记与 wave guard 包裹未跟踪的原生 `newPromiseResolveThenableJob`（含多层嵌套 thenable），避免迟到续体借用结算轮次或前置轮次的作用域；[hostfunc.go](internal/engine/hostfunc.go) 在参数提取与 handler 派发前检查 `currentScopeCanceled()` 与 `hostLifetime` 终止状态，确保已取消轮次的新宿主动作在进入 handler 前即被拒绝。
+- 当运行中的原生动态续体发生软中断触发 goja `leaveAbrupt` 清空剩余微任务队列时，[eventloop.go](internal/engine/eventloop.go) 与 [promise.go](internal/engine/promise.go) 的 `recoverDroppedReactions()` 会在 `runJobSafe` 退出时重排存活轮次尚未启动的已结算 `pendingSubs`（普通 `.then` 链、thenable 采纳与 `gateAwait` 观察者）。但若存活轮次自身也依赖未受 `subscribeTracked` 保护的原生 `eval` `await` 或非普通 Promise 子类回调，仍不在队列恢复覆盖范围内。
 
-`mode` 的独立宿主调用探针也复现了这一点。第 1 轮的宿主调用返回 `ok`，第 2 轮从动态 `await` 恢复后调用 `InterruptTop()`。第 1 轮的第一段得到 `ok1`，同批中排在中断后的订阅未执行，两次等待链尾均超时。另一个定时器和新订阅正常完成。普通提交和 CommonJS 对照均得到 `ok123`。
+常规与回归测试位于 `mode` 目录，可执行：
 
-常规测试覆盖可用的写法。在 `mode` 目录运行 `go test -count=1 -run '^(TestInterruptAfterAwaitKeepsSharedChain|TestInterruptedSubscriberLeavesSharedHostPromiseIntact)$' .`。上面的手动复核用于观察限制，修复后应检查旧链能否完成、已取消的函数是否停止写入。
+```sh
+go test -race -count=1 ./...
+go test -count=20 -run '^(TestCrossTurnCancelBlocksLateHostCalls|TestCrossTurnCancelSeparatesStartedAndLateHostOps|TestCrossTurnCancelPreservesSavedFunctionsAndCompletedBackground|TestCrossTurnEvalInterruptKeepsSharedChain|TestCrossTurnCancelHostPromiseBetweenTurnsAndSubclassNestedThenable|TestInterruptAfterAwaitKeepsSharedChain|TestInterruptedSubscriberLeavesSharedHostPromiseIntact)$' .
+```

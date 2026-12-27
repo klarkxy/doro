@@ -3,6 +3,8 @@ package mode_test
 import (
 	"context"
 	"errors"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -273,4 +275,609 @@ func TestAwaitValuesAndExceptions(t *testing.T) {
 	if err != nil || got.Value != "42|true|2|0|false|true|true|true|true|true" || len(got.BackgroundLogs) != 0 {
 		t.Fatalf("await result or exception changed: %+v, err=%v", got, err)
 	}
+}
+
+func cancelTurnB(t *testing.T, s *mode.Session, cancelMode string, req mode.Request) {
+	t.Helper()
+	switch cancelMode {
+	case "timeout":
+		req.Timeout = 10 * time.Millisecond
+		got, err := s.Submit(t.Context(), req)
+		if !errors.Is(err, mode.ErrTimeout) || got.SessionClosed {
+			t.Fatalf("turn B expected soft timeout: got=%+v err=%v", got, err)
+		}
+	case "interruptTop":
+		// Keep Timeout unset so rejection cannot depend on a deadline fallback.
+		req.Timeout = 0
+		done := make(chan struct{})
+		var (
+			got mode.Result
+			err error
+		)
+		go func() {
+			defer close(done)
+			got, err = s.Submit(t.Context(), req)
+		}()
+		synctest.Wait()
+		if !s.InterruptTop() {
+			t.Fatal("InterruptTop returned false while turn B was waiting")
+		}
+		<-done
+		if !errors.Is(err, mode.ErrInterrupted) || got.SessionClosed {
+			t.Fatalf("turn B expected soft interrupt: got=%+v err=%v", got, err)
+		}
+	default:
+		t.Fatalf("unknown cancel mode %q", cancelMode)
+	}
+}
+
+func countAndFilterSeen(raw string) (filtered string, lateCount int, hasArgGetter bool) {
+	if raw == "" {
+		return "", 0, false
+	}
+	parts := strings.Split(raw, ",")
+	kept := make([]string, 0, len(parts))
+	for _, p := range parts {
+		switch p {
+		case "late":
+			lateCount++
+		case "arg-getter":
+			hasArgGetter = true
+		default:
+			kept = append(kept, p)
+		}
+	}
+	return strings.Join(kept, ","), lateCount, hasArgGetter
+}
+
+func TestCrossTurnCancelBlocksLateHostCalls(t *testing.T) {
+	cases := []struct {
+		name       string
+		code       string
+		asyncMark  bool
+		forbidLate bool
+		checkLogs  bool
+	}{
+		{
+			name: "direct eval sync mark",
+			code: `await eval("(async () => { await shared; seen.push('late'); inputs.mark() })()")`,
+		},
+		{
+			name: "indirect eval sync mark",
+			code: `await (0, eval)("(async (p, seen, mark) => { await p; seen.push('late'); mark() })")(shared, seen, inputs.mark)`,
+		},
+		{
+			name:       "eval explicit then",
+			code:       `await eval("shared.then(() => { seen.push('late'); inputs.mark() })")`,
+			forbidLate: true,
+		},
+		{
+			name:       "indirect eval explicit then",
+			code:       `await (0, eval)("(p, seen, mark) => p.then(() => { seen.push('late'); mark() })")(shared, seen, inputs.mark)`,
+			forbidLate: true,
+		},
+		{
+			name:      "direct eval async mark",
+			code:      `await eval("(async () => { await shared; seen.push('late'); await inputs.mark() })()")`,
+			asyncMark: true,
+		},
+		{
+			name: "direct eval await thenable sync mark",
+			code: `await eval("(async () => { await shared; seen.push('late'); await { then(r) { inputs.mark(); r() } } })()")`,
+		},
+		{
+			name:      "direct eval await thenable async mark",
+			code:      `await eval("(async () => { await shared; seen.push('late'); await { then(r) { inputs.mark(); r() } } })()")`,
+			asyncMark: true,
+		},
+		{
+			name: "direct eval return thenable sync mark",
+			code: `await eval("(async () => { await shared; seen.push('late'); return { then(r) { inputs.mark(); r() } } })()")`,
+		},
+		{
+			name: "direct eval raw promise thenable sync mark",
+			code: `await eval("(async () => { await shared; seen.push('late'); new Promise(r => r({ then(res) { inputs.mark(); res() } })) })()")`,
+		},
+		{
+			name: "direct eval nested 2-level thenable sync mark",
+			code: `await eval("(async () => { await shared; seen.push('late'); await { then(r1) { r1({ then(r2) { inputs.mark(); r2() } }) } } })()")`,
+		},
+		{
+			name: "direct eval mark arg getter blocked",
+			code: `await eval("(async () => { await shared; seen.push('late'); inputs.mark({ get x() { seen.push('arg-getter'); return 1 } }) })()")`,
+		},
+		{
+			name:      "direct eval thenable exit timer and log isolation",
+			code:      `await eval("(async () => { await shared; seen.push('late'); await { then(r) { setTimeout(() => inputs.mark(), 0); setImmediate(() => inputs.mark()); sleep(0).then(() => inputs.mark()); exit(99); console.log('leaked-log'); r() } } })()")`,
+			checkLogs: true,
+		},
+		{
+			name: "new Function async await sync mark",
+			code: `await new Function("shared", "seen", "mark", "return (async () => { await shared; seen.push('late'); mark() })()")(shared, seen, inputs.mark)`,
+		},
+	}
+
+	for _, cancelMode := range []string{"timeout", "interruptTop"} {
+		for _, tc := range cases {
+			t.Run(cancelMode+"/"+tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					s, err := mode.New(mode.Options{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer s.Close()
+
+					// Turn A: create controllable shared Promise and 3-stage chain.
+					_, err = s.Submit(t.Context(), mode.Request{
+						Code: `let resolve;
+							const seen = [];
+							const shared = new Promise(r => { resolve = r });
+							const first = shared.then(v => { seen.push(1); return v + "1" });
+							const tail = first.then(v => { seen.push(2); return v + "2" })
+								.then(v => { seen.push(3); return v + "3" });`,
+						Timeout: time.Second,
+					})
+					if err != nil {
+						t.Fatalf("turn A: %v", err)
+					}
+
+					var markCalls, validateCalls, captureCalls atomic.Int32
+					opts := mode.HostFuncOptions{
+						Name: "mark",
+						Sync: !tc.asyncMark,
+						ValidateArgs: func([]any) error {
+							validateCalls.Add(1)
+							return nil
+						},
+					}
+					if tc.asyncMark {
+						opts.CaptureContext = func(ctx context.Context) context.Context {
+							captureCalls.Add(1)
+							return ctx
+						}
+					}
+					mark := mode.NewHostFunc(opts, func(context.Context, []any) (any, error) {
+						markCalls.Add(1)
+						return "marked", nil
+					})
+
+					// Turn B: subscribe via dynamic eval / then, then cancel before settlement.
+					cancelTurnB(t, s, cancelMode, mode.Request{
+						Code:   tc.code,
+						Inputs: map[string]any{"mark": mark},
+					})
+
+					// Turn C: settle shared, await original chain, add a new subscription,
+					// and verify no callback replay on repeated await.
+					gotC, err := s.Submit(t.Context(), mode.Request{
+						Code: `resolve("ok");
+							Promise.resolve().then(() => {});
+							const res = await tail;
+							const replay = await tail;
+							const extra = await shared.then(v => v + "!");
+							await sleep(5);
+							[await shared, await first, res, replay, extra, seen.join(",")].join("|")`,
+						Timeout: time.Second,
+					})
+					if err != nil || gotC.SessionClosed || gotC.ExitRequested {
+						t.Fatalf("turn C failed or exited unexpectedly: got=%+v err=%v", gotC, err)
+					}
+					// Wait for the event loop goroutine to finish execTimer cleanup for
+					// turn C's sleep(5) before snapshotting BackgroundActivity.
+					synctest.Wait()
+					if tc.checkLogs {
+						for _, entry := range gotC.Logs {
+							if strings.Contains(entry.Message, "leaked-log") {
+								t.Fatalf("canceled turn leaked foreground log into turn C: %+v", gotC.Logs)
+							}
+						}
+					}
+
+					parts := strings.Split(gotC.Value.(string), "|")
+					if len(parts) != 6 {
+						t.Fatalf("unexpected turn C output: %q", gotC.Value)
+					}
+					if parts[0] != "ok" || parts[1] != "ok1" || parts[2] != "ok123" || parts[3] != "ok123" || parts[4] != "ok!" {
+						t.Fatalf("shared chain or new subscription broken: %q", gotC.Value)
+					}
+					filteredSeen, lateCount, hasArgGetter := countAndFilterSeen(parts[5])
+					if filteredSeen != "1,2,3" {
+						t.Fatalf("stage callbacks missing or replayed: seen=%q (filtered=%q)", parts[5], filteredSeen)
+					}
+					if hasArgGetter {
+						t.Fatalf("canceled host call evaluated argument getter before rejection: seen=%q", parts[5])
+					}
+					if markCalls.Load() != 0 || validateCalls.Load() != 0 || captureCalls.Load() != 0 {
+						t.Fatalf("canceled turn invoked late host op: mark=%d validate=%d capture=%d",
+							markCalls.Load(), validateCalls.Load(), captureCalls.Load())
+					}
+					if act := s.BackgroundActivity(); act.UnconfirmedCalls != 0 || act.PendingCalls != 0 || act.Timers != 0 {
+						t.Fatalf("never-started late host call polluted background activity: %+v", act)
+					}
+					if tc.forbidLate && lateCount != 0 {
+						t.Fatalf("explicit then ran late JS write: seen=%q", parts[5])
+					}
+					if lateCount > 1 {
+						t.Fatalf("unexpected repeated late JS writes: seen=%q", parts[5])
+					}
+					// Separately record pure-JS late write vs blocked host calls
+					// (remains valid if a future engine eliminates pure-JS late writes too).
+					t.Logf("cancel=%s case=%s: lateWrites=%d markCalls=%d seen=%s",
+						cancelMode, tc.name, lateCount, markCalls.Load(), parts[5])
+				})
+			})
+		}
+	}
+}
+
+func TestCrossTurnCancelSeparatesStartedAndLateHostOps(t *testing.T) {
+	for _, cancelMode := range []string{"timeout", "interruptTop"} {
+		t.Run(cancelMode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, err := mode.New(mode.Options{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Close()
+
+				_, err = s.Submit(t.Context(), mode.Request{
+					Code: `let resolve;
+						const seen = [];
+						const shared = new Promise(r => { resolve = r });
+						const tail = shared.then(v => { seen.push(1); return v + "1" })
+							.then(v => { seen.push(2); return v + "2" })
+							.then(v => { seen.push(3); return v + "3" });`,
+					Timeout: time.Second,
+				})
+				if err != nil {
+					t.Fatalf("turn A: %v", err)
+				}
+
+				started := make(chan struct{})
+				var startedCalls, lateMarkCalls atomic.Int32
+				inflight := mode.NewFunc("inflight", func(ctx context.Context, _ []any) (any, error) {
+					startedCalls.Add(1)
+					close(started)
+					<-ctx.Done()
+					return nil, ctx.Err()
+				})
+				waitStarted := mode.NewSyncFunc("waitStarted", func(ctx context.Context, _ []any) (any, error) {
+					select {
+					case <-started:
+						return nil, nil
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				})
+				mark := mode.NewSyncFunc("mark", func(context.Context, []any) (any, error) {
+					lateMarkCalls.Add(1)
+					return "marked", nil
+				})
+
+				// Turn B starts one real in-flight host call before awaiting shared in eval.
+				cancelTurnB(t, s, cancelMode, mode.Request{
+					Code: `const pending = inputs.inflight();
+						inputs.waitStarted();
+						await eval("(async () => { await shared; seen.push('late'); inputs.mark() })()")`,
+					Inputs: map[string]any{
+						"inflight":    inflight,
+						"waitStarted": waitStarted,
+						"mark":        mark,
+					},
+				})
+				synctest.Wait()
+
+				if startedCalls.Load() != 1 {
+					t.Fatalf("expected 1 started in-flight host call, got %d", startedCalls.Load())
+				}
+				if act := s.BackgroundActivity(); act.UnconfirmedCalls != 1 {
+					t.Fatalf("expected 1 unconfirmed call for started op, got %+v", act)
+				}
+
+				// Turn C settles shared: never-started late mark() must stay 0 and not add to unconfirmed_calls.
+				gotC, err := s.Submit(t.Context(), mode.Request{
+					Code:    `resolve("ok"); [await tail, await shared.then(v => v + "!"), seen.join(",")].join("|")`,
+					Timeout: time.Second,
+				})
+				if err != nil || gotC.SessionClosed {
+					t.Fatalf("turn C: got=%+v err=%v", gotC, err)
+				}
+				synctest.Wait()
+				parts := strings.Split(gotC.Value.(string), "|")
+				filteredSeen, lateCount, _ := countAndFilterSeen(parts[2])
+				if parts[0] != "ok123" || parts[1] != "ok!" || filteredSeen != "1,2,3" {
+					t.Fatalf("turn C output mismatch: %q", gotC.Value)
+				}
+				if lateMarkCalls.Load() != 0 {
+					t.Fatalf("late never-started host call ran %d times, want 0", lateMarkCalls.Load())
+				}
+				if act := s.BackgroundActivity(); act.UnconfirmedCalls != 1 {
+					t.Fatalf("never-started late call altered unconfirmed_calls: %+v", act)
+				}
+				t.Logf("cancel=%s: startedCalls=%d lateMarkCalls=%d lateWrites=%d unconfirmed=%d",
+					cancelMode, startedCalls.Load(), lateMarkCalls.Load(), lateCount, s.BackgroundActivity().UnconfirmedCalls)
+			})
+		})
+	}
+}
+
+func TestCrossTurnCancelPreservesSavedFunctionsAndCompletedBackground(t *testing.T) {
+	for _, cancelMode := range []string{"timeout", "interruptTop"} {
+		t.Run(cancelMode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, err := mode.New(mode.Options{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Close()
+
+				var savedCalls, bgCalls, lateCalls, turnCCalls atomic.Int32
+				savedMark := mode.NewSyncFunc("savedMark", func(_ context.Context, args []any) (any, error) {
+					savedCalls.Add(1)
+					return "saved:" + args[0].(string), nil
+				})
+				bgMark := mode.NewSyncFunc("bgMark", func(_ context.Context, args []any) (any, error) {
+					bgCalls.Add(1)
+					return "bg:" + args[0].(string), nil
+				})
+				lateMark := mode.NewSyncFunc("lateMark", func(context.Context, []any) (any, error) {
+					lateCalls.Add(1)
+					return "late", nil
+				})
+				turnCMark := mode.NewSyncFunc("turnCMark", func(_ context.Context, args []any) (any, error) {
+					turnCCalls.Add(1)
+					return "c:" + args[0].(string), nil
+				})
+
+				// Turn A completes normally with background continuations, timer, and saved helpers.
+				_, err = s.Submit(t.Context(), mode.Request{
+					Code: `let resolve;
+						const seen = [], bgResults = [];
+						const shared = new Promise(r => { resolve = r });
+						const tail = shared.then(v => { seen.push(1); return v + "1" })
+							.then(v => { seen.push(2); return v + "2" })
+							.then(v => { seen.push(3); return v + "3" });
+						const bgChain = shared.then(() => { bgResults.push(inputs.bgMark("chain")) });
+						setTimeout(() => { bgResults.push(inputs.bgMark("timer")) }, 5);
+						const savedSync = v => inputs.savedMark(v);
+						const savedAsync = async v => { await Promise.resolve(); return inputs.savedMark(v) };
+						const savedEval = eval("(async v => { await Promise.resolve(); return inputs.savedMark(v) })");`,
+					Inputs:  map[string]any{"savedMark": savedMark, "bgMark": bgMark},
+					Timeout: time.Minute,
+				})
+				if err != nil {
+					t.Fatalf("turn A: %v", err)
+				}
+
+				// Turn B saves a helper before canceling while waiting on shared inside eval.
+				cancelTurnB(t, s, cancelMode, mode.Request{
+					Code: `globalThis.savedFromCanceled = v => inputs.savedMark(v);
+						await eval("(async () => { await shared; seen.push('late'); inputs.lateMark() })()")`,
+					Inputs: map[string]any{"savedMark": savedMark, "lateMark": lateMark},
+				})
+
+				// Turn C settles shared, invokes saved functions actively, runs its own thenables,
+				// and observes Turn A's completed background tasks.
+				gotC, err := s.Submit(t.Context(), mode.Request{
+					Code: `resolve("ok");
+						const pr = Promise.resolve({ then(r) { r(inputs.turnCMark("pr")) } });
+						const np = new Promise(r => r({ then(res) { res(inputs.turnCMark("np")) } }));
+						const aw = await { then(r) { r(inputs.turnCMark("aw")) } };
+						const calls = [
+							savedSync("sync"),
+							await savedAsync("async"),
+							await savedEval("eval"),
+							savedFromCanceled("from-canceled"),
+						];
+						await bgChain;
+						await sleep(10);
+						[await tail, await shared.then(v => v + "!"), await pr, await np, aw, ...calls, bgResults.slice().sort().join(",")].join("|")`,
+					Inputs:  map[string]any{"turnCMark": turnCMark},
+					Timeout: time.Second,
+				})
+				if err != nil || gotC.SessionClosed {
+					t.Fatalf("turn C: got=%+v err=%v", gotC, err)
+				}
+				synctest.Wait()
+				want := "ok123|ok!|c:pr|c:np|c:aw|saved:sync|saved:async|saved:eval|saved:from-canceled|bg:chain,bg:timer"
+				if gotC.Value != want {
+					t.Fatalf("turn C value=%v, want %s", gotC.Value, want)
+				}
+				if lateCalls.Load() != 0 {
+					t.Fatalf("canceled turn lateMark invoked %d times, want 0", lateCalls.Load())
+				}
+				if bgCalls.Load() != 2 || savedCalls.Load() != 4 || turnCCalls.Load() != 3 {
+					t.Fatalf("unexpected call counts: bg=%d saved=%d turnC=%d", bgCalls.Load(), savedCalls.Load(), turnCCalls.Load())
+				}
+			})
+		})
+	}
+}
+
+func TestCrossTurnEvalInterruptKeepsSharedChain(t *testing.T) {
+	// Verifies that interrupting a running dynamic eval continuation after shared
+	// settles still recovers Turn A's surviving .then chain via recoverDroppedReactions.
+	cases := []struct {
+		name  string
+		setup string
+		code  string
+	}{
+		{
+			name: "timer settle direct eval",
+			setup: `const seen = [];
+				let start;
+				const trigger = new Promise(r => { start = r });
+				const shared = new Promise(r => trigger.then(() => setTimeout(() => r("ok"), 0)));
+				const first = shared.then(v => { seen.push(1); return v + "1" });
+				const tail = first.then(v => { seen.push(2); return v + "2" })
+					.then(v => { seen.push(3); return v + "3" });`,
+			code: `start(); await eval("(async () => { await shared; spin() })()")`,
+		},
+		{
+			name: "timer settle indirect eval",
+			setup: `const seen = [];
+				let start;
+				const trigger = new Promise(r => { start = r });
+				const shared = new Promise(r => trigger.then(() => setTimeout(() => r("ok"), 0)));
+				const first = shared.then(v => { seen.push(1); return v + "1" });
+				const tail = first.then(v => { seen.push(2); return v + "2" })
+					.then(v => { seen.push(3); return v + "3" });`,
+			code: `start(); await (0, eval)("(async (p, f) => { await p; f() })")(shared, spin)`,
+		},
+		{
+			name: "sync settle direct eval",
+			setup: `const seen = [];
+				let start;
+				const shared = new Promise(r => { start = () => r("ok") });
+				const first = shared.then(v => { seen.push(1); return v + "1" });
+				const tail = first.then(v => { seen.push(2); return v + "2" })
+					.then(v => { seen.push(3); return v + "3" });`,
+			code: `const task = eval("(async () => { await shared; spin() })()"); start(); await task`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, err := mode.New(mode.Options{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Close()
+
+				if _, err := s.Submit(t.Context(), mode.Request{Code: tc.setup, Timeout: time.Second}); err != nil {
+					t.Fatalf("turn A: %v", err)
+				}
+				spin := mode.NewSyncFunc("spin", func(ctx context.Context, _ []any) (any, error) {
+					s.InterruptTop()
+					<-ctx.Done()
+					return nil, ctx.Err()
+				})
+				gotB, errB := s.Submit(t.Context(), mode.Request{
+					Code:    `function spin() { seen.push("entered"); inputs.spin() }; ` + tc.code,
+					Inputs:  map[string]any{"spin": spin},
+					Timeout: time.Second,
+				})
+				if !errors.Is(errB, mode.ErrInterrupted) || gotB.SessionClosed {
+					t.Fatalf("turn B expected soft interrupt: got=%+v err=%v", gotB, errB)
+				}
+				gotC, errC := s.Submit(t.Context(), mode.Request{
+					Code: `const result = await Promise.race([tail, sleep(50).then(() => "pending")]);
+						const replay = await tail;
+						[await shared, await first, result, replay, seen.join(","), await shared.then(v => v + "!")].join("|")`,
+					Timeout: time.Second,
+				})
+				if errC != nil || gotC.Value != "ok|ok1|ok123|ok123|1,entered,2,3|ok!" || len(gotC.BackgroundLogs) != 0 {
+					t.Fatalf("turn C dropped or replayed chain: got=%+v err=%v", gotC, errC)
+				}
+			})
+		})
+	}
+}
+
+func TestCrossTurnCancelHostPromiseBetweenTurnsAndSubclassNestedThenable(t *testing.T) {
+	t.Run("host promise settles between turns", func(t *testing.T) {
+		for _, cancelMode := range []string{"timeout", "interruptTop"} {
+			t.Run(cancelMode, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					s, err := mode.New(mode.Options{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer s.Close()
+
+					release := make(chan struct{})
+					load := mode.NewFunc("load", func(ctx context.Context, _ []any) (any, error) {
+						select {
+						case <-release:
+							return "ok", nil
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						}
+					})
+					_, err = s.Submit(t.Context(), mode.Request{
+						Code: `const seen = [];
+							const shared = inputs.load();
+							const tail = shared.then(v => { seen.push(1); return v + "1" })
+								.then(v => { seen.push(2); return v + "2" })
+								.then(v => { seen.push(3); return v + "3" });`,
+						Inputs:  map[string]any{"load": load},
+						Timeout: time.Minute,
+					})
+					if err != nil {
+						t.Fatalf("turn A: %v", err)
+					}
+
+					var markCalls atomic.Int32
+					mark := mode.NewSyncFunc("mark", func(context.Context, []any) (any, error) {
+						markCalls.Add(1)
+						return "marked", nil
+					})
+					cancelTurnB(t, s, cancelMode, mode.Request{
+						Code:   `await eval("(async () => { await shared; seen.push('late'); await { then(r) { inputs.mark(); r() } } })()")`,
+						Inputs: map[string]any{"mark": mark},
+					})
+
+					// Settle the host Promise while no foreground turn is active.
+					close(release)
+					synctest.Wait()
+
+					gotC, err := s.Submit(t.Context(), mode.Request{
+						Code:    `[await tail, await shared.then(v => v + "!"), seen.join(",")].join("|")`,
+						Timeout: time.Second,
+					})
+					if err != nil || gotC.SessionClosed {
+						t.Fatalf("turn C: got=%+v err=%v", gotC, err)
+					}
+					parts := strings.Split(gotC.Value.(string), "|")
+					filteredSeen, lateCount, _ := countAndFilterSeen(parts[2])
+					if parts[0] != "ok123" || parts[1] != "ok!" || filteredSeen != "1,2,3" {
+						t.Fatalf("unexpected turn C result: %q", gotC.Value)
+					}
+					if markCalls.Load() != 0 {
+						t.Fatalf("between-turns settlement allowed late host call: %d", markCalls.Load())
+					}
+					t.Logf("between-turns cancel=%s: lateWrites=%d markCalls=%d seen=%s",
+						cancelMode, lateCount, markCalls.Load(), parts[2])
+				})
+			})
+		}
+	})
+
+	t.Run("failed subclass nested thenable without eval", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s, err := mode.New(mode.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+
+			var markCalls atomic.Int32
+			mark := mode.NewSyncFunc("mark", func(context.Context, []any) (any, error) {
+				markCalls.Add(1)
+				return "stolen", nil
+			})
+			_, err = s.Submit(t.Context(), mode.Request{
+				Code: `let release;
+					class Sub extends Promise {}
+					const src = new Sub(r => { release = r });
+					const p1 = src.then(() => ({ then(r1) { r1({ then(r2) { inputs.mark(); r2("bad") } }) } }));
+					throw Error("failed")`,
+				Inputs: map[string]any{"mark": mark},
+			})
+			if !errors.Is(err, mode.ErrRuntime) {
+				t.Fatalf("turn 1: %v", err)
+			}
+			if _, err := s.Submit(t.Context(), mode.Request{Code: `const p2 = src.then(() => "good");`}); err != nil {
+				t.Fatalf("turn 2: %v", err)
+			}
+			gotC, err := s.Submit(t.Context(), mode.Request{
+				Code:    `release(); [await p1.catch(e => String(e).includes("canceled")), await p2].join("|")`,
+				Timeout: time.Second,
+			})
+			if err != nil || gotC.Value != "true|good" || markCalls.Load() != 0 || len(gotC.BackgroundLogs) != 0 {
+				t.Fatalf("failed subclass nested thenable borrowed scope: got=%+v err=%v calls=%d", gotC, err, markCalls.Load())
+			}
+		})
+	})
 }

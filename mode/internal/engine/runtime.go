@@ -331,12 +331,11 @@ const slotBootstrapJS = `(function(takePendingErr) {
   }
   defineProp(globalThis, "_", makeAccessorDesc(underscoreGet, underscoreSet));
 
-  // The script may replace or delete _ after recordResult, even on the
-  // failing turn. Check the captured descriptor without reading its value.
+  // Check the original own getter without constructing a descriptor or
+  // following a replacement prototype when the script has deleted _.
   function autoUnderscore() {
-    if (underscoreUserOwned) return false;
-    const desc = getOwnDesc(windowGlobal, "_");
-    return !!desc && hasOwn(desc, "get") && desc.get === underscoreGet;
+    return !underscoreUserOwned && hasOwn(windowGlobal, "_") &&
+      lookupGetter(windowGlobal, "_") === underscoreGet;
   }
 
   function syncPendingError() {
@@ -454,26 +453,11 @@ const slotBootstrapJS = `(function(takePendingErr) {
         }
       } catch (_) {}
     }
-    if (!underscoreUserOwned) {
-      try {
-        const desc = getOwnDesc(windowGlobal, "_");
-        if (!desc) {
-          underscoreUserOwned = true;
-        } else if (hasOwn(desc, "get")) {
-          if (desc.get === underscoreGet) {
-            underscoreVal = val;
-            if (!ref) ref = "_";
-          } else {
-            underscoreUserOwned = true;
-          }
-        } else if (hasOwn(desc, "value")) {
-          underscoreUserOwned = true;
-        } else {
-          // Descriptor own properties obscured by Object.prototype pollution;
-          // avoid invoking prototype getters while keeping auto-update intact.
-          underscoreVal = val;
-        }
-      } catch (_) {}
+    if (autoUnderscore()) {
+      underscoreVal = val;
+      if (!ref) ref = "_";
+    } else {
+      underscoreUserOwned = true;
     }
     return ref;
   }

@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -43,7 +44,7 @@ func TestMCPHintsOnlyDescribeListedOperations(t *testing.T) {
 	ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil))
 	defer ts.Close()
 	file := filepath.Join(t.TempDir(), "inventory.json")
-	data := fmt.Sprintf(`{"mcp_servers":["a=%s","b=%s"],"mcp_hints":[{"server":"a","tool":"lookup","description":"库存","keywords":["stock"],"aliases":["inventory"],"priority":9},{"server":"b","tool":"absent","description":"private"}]}`, ts.URL, ts.URL)
+	data := fmt.Sprintf(`{"max_summary_bytes":100,"mcp_servers":["a=%s","b=%s"],"mcp_hints":[{"server":"a","tool":"lookup","description":"库存","keywords":["stock"],"aliases":["inventory"],"priority":9},{"server":"b","tool":"absent","description":"private"}]}`, ts.URL, ts.URL)
 	if err := os.WriteFile(file, []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -61,6 +62,16 @@ func TestMCPHintsOnlyDescribeListedOperations(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reg.Close()
+	snapshot := preset.CapabilitySummaryWithBudget(reg.Registry, nil, f.MaxSummaryBytes)
+	if len(snapshot) > 100 || !strings.HasPrefix(snapshot, "Task index: mcp/a [lookup, stock, inventory, 库存") || strings.Contains(snapshot, "private") {
+		t.Fatalf("unexpected startup hints: %s", snapshot)
+	}
+	// Both services fit here. The absence of a hint must not be an
+	// accidental consequence of dropping the second service.
+	full := preset.CapabilitySummary(reg.Registry, nil)
+	if !strings.Contains(full, "mcp/b") || strings.Contains(full, "absent") || strings.Contains(full, "private") {
+		t.Fatalf("unlisted operation changed the complete index: %q", full)
+	}
 	s, err := mode.New(mode.Options{Modules: reg.Registry})
 	if err != nil {
 		t.Fatal(err)
@@ -87,6 +98,9 @@ func TestMCPHintsOnlyDescribeListedOperations(t *testing.T) {
 	}
 	srv.RemoveTools("lookup")
 	check(`await require("mcp/a").tools(); help.search("stock").total`, int64(0))
+	if fresh := preset.CapabilitySummaryWithBudget(reg.Registry, nil, f.MaxSummaryBytes); strings.Contains(fresh, "stock") || strings.Contains(fresh, "库存") {
+		t.Fatalf("new snapshot kept removed operation: %s", fresh)
+	}
 }
 
 func TestMCPHintsValidationAndEndpointReplacement(t *testing.T) {

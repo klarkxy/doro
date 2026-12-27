@@ -345,6 +345,8 @@ func (w *Window) sessionShow(turnNum int64) (map[string]any, error) {
 func newSessionSaveFunc(handler mode.HostFuncHandler) *mode.HostFunc {
 	return mode.NewHostFunc(mode.HostFuncOptions{
 		Name: "session.save", CaptureContext: preset.CaptureCWD,
+		Description: "await session.save(file) -> {path, turns, bytes}",
+		Detail:      "Write the public transcript as JavaScript to a host-authorized path. This may overwrite a file. Only present when saving is permitted.\nExample: await session.save(\"transcript.js\")",
 	}, handler)
 }
 
@@ -367,6 +369,20 @@ func (w *Window) sessionSave(ctx context.Context, rawPath string) (map[string]an
 		"turns": w.record.Len(),
 		"bytes": len(content),
 	}, nil
+}
+
+// Both overlays mount session.history. Standalone archive and restore
+// methods are stubs, and a detached bridge has no active controls.
+func (*windowOverlayRegistry) GlobalSessionControls() (history, archiveRestore bool) {
+	return true, false
+}
+
+func (d *deferredWindowOverlayRegistry) GlobalSessionControls() (history, archiveRestore bool) {
+	w, err := d.bridge.activeWindow()
+	if err != nil {
+		return false, false
+	}
+	return true, w.cfg.HostSessionControl != nil
 }
 
 func (w *Window) sessionHistoryJS(args []any) (any, error) {
@@ -589,28 +605,28 @@ func (w *Window) doroSetJS(args []any) (any, error) {
 
 func (w *Window) buildSessionExports() map[string]any {
 	exports := map[string]any{
-		"status": mode.NewSyncFunc("session.status", func(_ context.Context, _ []any) (any, error) {
+		"status": windowSessionFunc("status", true, func(_ context.Context, _ []any) (any, error) {
 			return w.sessionStatus()
 		}),
-		"history": mode.NewSyncFunc("session.history", func(_ context.Context, args []any) (any, error) {
+		"history": windowSessionFunc("history", true, func(_ context.Context, args []any) (any, error) {
 			return w.sessionHistoryJS(args)
 		}),
-		"show": mode.NewSyncFunc("session.show", func(_ context.Context, args []any) (any, error) {
+		"show": windowSessionFunc("show", true, func(_ context.Context, args []any) (any, error) {
 			return w.sessionShowJS(args)
 		}),
-		"set": mode.NewSyncFunc("session.set", func(_ context.Context, args []any) (any, error) {
+		"set": windowSessionFunc("set", true, func(_ context.Context, args []any) (any, error) {
 			return w.sessionSetJS(args)
 		}),
-		"reset": mode.NewSyncFunc("session.reset", func(_ context.Context, _ []any) (any, error) {
+		"reset": windowSessionFunc("reset", true, func(_ context.Context, _ []any) (any, error) {
 			return w.sessionResetJS()
 		}),
-		"archive": mode.NewFunc("session.archive", func(_ context.Context, _ []any) (any, error) {
+		"archive": windowSessionFunc("archive", false, func(_ context.Context, _ []any) (any, error) {
 			return w.sessionArchiveJS()
 		}),
-		"restore": mode.NewFunc("session.restore", func(ctx context.Context, args []any) (any, error) {
+		"restore": windowSessionFunc("restore", false, func(ctx context.Context, args []any) (any, error) {
 			return w.sessionRestoreJS(ctx, args)
 		}),
-		"close": mode.NewSyncFunc("session.close", func(_ context.Context, _ []any) (any, error) {
+		"close": windowSessionFunc("close", true, func(_ context.Context, _ []any) (any, error) {
 			return w.sessionCloseJS()
 		}),
 	}

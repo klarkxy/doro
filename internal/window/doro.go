@@ -516,12 +516,11 @@ func (d *DoroParticipant) markSeen(seq int64) {
 //
 // When called directly from Go on an idle window (FloorDepth == 0), Ask starts
 // a root turn via Window.Submit so the floor stack is initialized properly.
-func (d *DoroParticipant) Ask(ctx context.Context, prompt string) (any, error) {
+func (d *DoroParticipant) Ask(ctx context.Context, question string) (any, error) {
 	if d.client == nil {
 		return nil, ErrModelNotConfigured
 	}
-	question := strings.TrimSpace(prompt)
-	if question == "" {
+	if strings.TrimSpace(question) == "" {
 		return nil, fmt.Errorf("%w: doro.ask(msg) requires a non-empty prompt string", mode.ErrInvalidArgument)
 	}
 

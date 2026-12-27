@@ -60,8 +60,8 @@ func (r *hostSessionRunner) Closed() bool {
 }
 
 // Execute submits JS code to the logical session in host.Manager under WakeTwoBeat
-// with actor attribution ("doro"). Interruptions preserve the VM & variables
-// unless execution exceeds InterruptGrace (SessionClosed: true).
+// with actor attribution ("doro"). The host can also close a window
+// independently of a soft interruption.
 func (r *hostSessionRunner) Execute(ctx context.Context, req agent.ExecRequest) (agent.ExecResult, error) {
 	var start time.Time
 	if debuglog.Enabled && r.debugRec != nil {
@@ -189,18 +189,25 @@ func (r *hostSessionRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		}
 	}
 
+	// SessionClosed also describes a later host close. Only the original
+	// runtime error can attribute the closure to interrupt escalation.
+	graceExpired := sessClosed && res.Error != nil && res.Error.SessionClosed
 	switch res.Status {
 	case mode.StatusInterrupted, mode.StatusCanceled:
-		if sessClosed {
-			out.Notice = "Execution interrupted and did not stop within grace period; the JS window was destroyed and previous variables were lost."
+		if graceExpired {
+			out.Notice = "Execution did not stop within the grace period. The JS window was destroyed and previous variables were lost."
+		} else if sessClosed {
+			out.Notice = "Execution was interrupted. The JS window is closed."
 		} else if res.StatePartial {
 			out.Notice = "Execution interrupted mid-turn; the JS window and variables were preserved, though partial state may have changed."
 		} else {
 			out.Notice = "Execution interrupted before starting; the JS window and variables were preserved."
 		}
 	case mode.StatusTimeout:
-		if sessClosed {
-			out.Notice = "Execution timed out and did not stop within grace period; the JS window was destroyed and previous variables were lost."
+		if graceExpired {
+			out.Notice = "Execution timed out and did not stop within the grace period. The JS window was destroyed and previous variables were lost."
+		} else if sessClosed {
+			out.Notice = "Execution timed out. The JS window is closed."
 		} else if res.StatePartial {
 			out.Notice = "Execution timed out mid-turn; the JS window and variables were preserved, though partial state may have changed."
 		} else {

@@ -11,7 +11,7 @@
   "properties": {
     "schema": {"const":"doro-eval/v1"},
     "layer": {"enum":["host","model"]},
-    "comparison": {"enum":["execution","discovery"]},
+    "comparison": {"enum":["execution","discovery","naming","routing"]},
     "task": {"type":"string"},
     "trial": {"type":"integer","minimum":1},
     "order": {"enum":["AB","BA"]},
@@ -19,9 +19,9 @@
     "host": {"$ref":"#/$defs/label"},
     "doro": {"$ref":"#/$defs/label"},
     "server": {"$ref":"#/$defs/label"},
-    "skill": {"$ref":"#/$defs/label"},
-    "rules": {"$ref":"#/$defs/label"},
-    "prompt": {"$ref":"#/$defs/label"},
+    "skill": {},
+    "rules": {},
+    "prompt": {},
     "tools": {"$ref":"#/$defs/label"},
     "permissions": {"$ref":"#/$defs/label"},
     "model": {},
@@ -40,14 +40,31 @@
   "oneOf": [
     {"properties": {
       "comparison": {"const":"execution"},
-      "task": {"enum":["logs.first","logs.billing","logs.search","logs.empty","recover.first","recover.reuse","join.first","join.only_b","single"]}
+      "task": {"$ref":"#/$defs/executionTask"}
     }},
     {"properties": {
       "comparison": {"const":"discovery"},
-      "task": {"enum":["stock_zh","price_en","format_zh","format_en","cli_named","join.first","join.only_b","absent","single"]}
+      "task": {"$ref":"#/$defs/discoveryTask"}
+    }},
+    {"properties": {
+      "comparison": {"enum":["naming","routing"]},
+      "task": {"anyOf":[{"$ref":"#/$defs/executionTask"},{"$ref":"#/$defs/discoveryTask"}]}
     }}
   ],
   "allOf": [
+    {
+      "if": {"properties":{"comparison":{"const":"naming"}}},
+      "then": {"properties":{"skill":{"$ref":"#/$defs/versions"}}},
+      "else": {"properties":{"skill":{"$ref":"#/$defs/label"}}}
+    },
+    {
+      "if": {"properties":{"comparison":{"const":"routing"}}},
+      "then": {"oneOf":[
+        {"properties":{"rules":{"$ref":"#/$defs/versions"}, "prompt":{"$ref":"#/$defs/label"}}},
+        {"properties":{"rules":{"$ref":"#/$defs/label"}, "prompt":{"$ref":"#/$defs/versions"}}}
+      ]},
+      "else": {"properties":{"rules":{"$ref":"#/$defs/label"}, "prompt":{"$ref":"#/$defs/label"}}}
+    },
     {
       "if": {"properties":{"task":{"const":"recover.first"}}},
       "then": {"properties":{"a":{"$ref":"#/$defs/recovery"}, "b":{"$ref":"#/$defs/recovery"}}}
@@ -66,6 +83,14 @@
     }
   ],
   "$defs": {
+    "executionTask": {"enum":["logs.first","logs.billing","logs.search","logs.empty","recover.first","recover.reuse","join.first","join.only_b","single"]},
+    "discoveryTask": {"enum":["stock_zh","price_en","format_zh","format_en","cli_named","join.first","join.only_b","absent","single"]},
+    "versions": {
+      "type": "object",
+      "required": ["a","b"],
+      "additionalProperties": false,
+      "properties": {"a":{"$ref":"#/$defs/label"}, "b":{"$ref":"#/$defs/label"}}
+    },
     "success": {"properties":{"result":{"const":"ok"}}},
     "recovery": {
       "if": {"$ref":"#/$defs/success"},

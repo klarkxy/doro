@@ -34,11 +34,12 @@ func validPair(schema *llm.OutputSchema, data []byte) bool {
 	return err == io.EOF && schema.ValidateJSON(string(data)) == nil
 }
 
-// Check the pair and its two flat arms before schema decoding can overwrite
-// duplicate keys or round fractional numbers. The opening brace is consumed.
+// Check the pair, its arms and any per-arm versions before schema decoding
+// can overwrite duplicate keys or round numbers. The opening brace is consumed.
 func validPairFields(dec *json.Decoder, root bool) bool {
 	seen := make(map[string]bool)
 	var success bool
+	var firstVersion string
 	var input, output uint64
 	for dec.More() {
 		tok, err := dec.Token()
@@ -60,8 +61,16 @@ func validPairFields(dec *json.Decoder, root bool) bool {
 			if sessionID.MatchString(v) || v != evidence.SanitizeString(v) {
 				return false
 			}
-			if key == "result" {
+			switch key {
+			case "result":
 				success = v == "ok"
+			case "a", "b":
+				// Only version pairs have string-valued a/b. JSON Schema
+				// cannot compare the values of sibling properties.
+				if v == firstVersion {
+					return false
+				}
+				firstVersion = v
 			}
 		case json.Number:
 			// Accept exact integers such as 1.0 and 10e-1 in the same
@@ -212,6 +221,59 @@ func checkObservation(t *testing.T, schema *llm.OutputSchema, pair map[string]an
 	delete(a, "transcript")
 	pair["model"] = "doro-synth-secret-redaction"
 	expect(false)
+}
+
+func TestObservationComparisons(t *testing.T) {
+	schema, err := llm.LoadOutputSchemaFile("observation.schema.json")
+	check(t, err)
+	versions := map[string]string{"a": "old", "b": "new"}
+	for _, tc := range []struct {
+		comparison, task, field string
+	}{
+		{"naming", "logs.first", "skill"},
+		{"routing", "stock_zh", "rules"},
+		{"routing", "single", "prompt"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			pair := observationFixture(t, schema)
+			pair["comparison"], pair["task"] = tc.comparison, tc.task
+			expectPair(t, schema, pair, false) // no factor changed
+			pair[tc.field] = versions
+			expectPair(t, schema, pair, true)
+			pair["layer"], pair["model"], pair["effort"] = "model", "unit-test", "off"
+			expectPair(t, schema, pair, true)
+			for _, other := range []string{"skill", "rules", "prompt"} {
+				if other != tc.field {
+					pair[other] = versions
+					expectPair(t, schema, pair, false)
+					pair[other] = "unit-test"
+				}
+			}
+			for _, invalid := range []map[string]string{
+				{"a": "old"}, {"b": "new"}, {"a": "same", "b": "same"},
+				{"a": "old", "b": "new", "extra": "unknown"},
+				{"a": "old", "b": "sess_0123456789abcdef_7"},
+				{"a": "doro-synth-secret-redaction", "b": "new"},
+			} {
+				pair[tc.field] = invalid
+				expectPair(t, schema, pair, false)
+			}
+			pair[tc.field] = versions
+			data, err := json.Marshal(pair)
+			check(t, err)
+			duplicate := bytes.Replace(data, []byte(`"a":"old"`), []byte(`"\u0061":"hidden","a":"old"`), 1)
+			if validPair(schema, duplicate) {
+				t.Error("accepted duplicate version key")
+			}
+			pair["task"] = "unknown"
+			expectPair(t, schema, pair, false)
+			pair["task"] = "single"
+			for _, fixed := range []string{"execution", "discovery"} {
+				pair["comparison"] = fixed
+				expectPair(t, schema, pair, false)
+			}
+		})
+	}
 }
 
 func TestObservationPublicLabels(t *testing.T) {

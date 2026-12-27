@@ -33,8 +33,41 @@ func (l *EventLoop) guardReaction(call goja.FunctionCall) goja.Value {
 		if ex := l.vm.Try(func() { result = invoke(args) }); ex != nil {
 			panic(ex)
 		}
-		return result
+		return l.scopedReactionResult(result)
 	})
+}
+
+// goja exits the reaction scope before it reads and calls result.then.
+// For a foreign object result, let the derived Promise's own resolver do
+// both in an isolated drain under the saved scope. Never pre-read then:
+// even a non-callable getter must run once and keep the object's identity.
+func (l *EventLoop) scopedReactionResult(result goja.Value) goja.Value {
+	n := len(l.asyncStack)
+	origin := l.execScope
+	if _, object := result.(*goja.Object); !object || n == 0 || l.asyncStack[n-1].prevExec.id == origin.id {
+		return result
+	}
+	bridge := l.vm.NewObject()
+	then := l.vm.ToValue(func(c goja.FunctionCall) goja.Value {
+		resolve, ok := goja.AssertFunction(c.Argument(0))
+		if !ok {
+			panic(l.vm.NewTypeError("expected a Promise resolver"))
+		}
+		l.awaitJobs = append(l.awaitJobs, func(*goja.Runtime) {
+			l.withAsyncScope(origin, func() {
+				if !l.currentScopeCanceled() {
+					if _, err := resolve(goja.Undefined(), result); err != nil {
+						panic(err)
+					}
+				}
+			})
+		})
+		return goja.Undefined()
+	})
+	if err := bridge.DefineDataProperty("then", then, goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE); err != nil {
+		panic(err)
+	}
+	return bridge
 }
 
 func (l *EventLoop) pendingPromise() goja.Value {

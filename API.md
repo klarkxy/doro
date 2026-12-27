@@ -108,7 +108,7 @@ bad.map(row => row.name)
 | `_` | 最近一次成功产生的结果（执行失败不覆盖；用户主动给 `_` 赋值后不再自动覆盖） |
 | `_n`（如 `_1`、`_2`） | 第 n 轮产生的结果，按引用保存在当前活 VM。`doro mcp` 的 `turn_seq` 和交互窗口的公共轮次在重置、归档唤醒后继续递增。ACP 的执行回执沿用每代 VM 各自编号。出口预览或截断不改变原值，VM 重建会释放旧 `_n`。可用 `session.history()` 查看保留的历史摘要，用 `session.restore()` 取回可恢复的已归档绑定 |
 | `_error` | 最近一次执行抛出的错误对象 |
-| `help(x)`、`dir(x)` | `help()` 概览当前窗口的模块、不可用原因、内置接口和绑定。`dir()` 列出窗口符号及仍指向启动时对象的宿主快捷变量。`dir(obj)` 查看自有属性名。查询不执行 getter 或代理陷阱。挂载 `fs` 后用 `help("fs")` 看简表，用 `help(match.id)` 或 `help(fs.grep)` 查看已发现的成员说明。常见误用会给出纠正提示 |
+| `help(x)`、`dir(x)` | `dir()` 列出窗口符号和仍指向启动对象的宿主快捷变量，包括最近登记的最多 64 个结果编号。`help()` 概述全局量、可用模块和能力不可用的原因，最多显示最近 16 个结果编号。有参时输出宿主登记说明或普通对象自有成员。挂载 `fs` 后可用 `help("fs")` 查看方法，用 `help(match.id)` 或 `help(require("fs").grep)` 检查参数和返回结构。只读、有界，不触发 getter；遇到 `Proxy` 默认输出有限占位说明而不展开成员。常见误用（如 `fs.readFileSync`）在报错中直接给出正确写法 |
 | `help.search(query, offset?, cursor?)` | 在当前窗口按名称、来源和业务词查找能力。每页最多 12 项。用 `help(match.id)` 查看详细帮助，先用 `nextOffset` 翻页，再用 `nextCursor` 进入下一段。详见下方说明。 |
 | `sleep(ms)` | 异步等待指定毫秒数，响应软中断 |
 | `exit(code?)` | 请求结束当前会话或脚本，具体退出行为由前端决定 |
@@ -215,11 +215,15 @@ return match ? help(match.id) : page
 | --- | --- | --- |
 | 执行期限 | **窗口不内置默认超时**，由前端传入 `ctx` / `timeout_ms` | TUI / `run` 无超时；内置 Agent 30s；`doro mcp` 默认 **120s**（支持单次覆盖与 `--timeout 0`） |
 | JS 调用栈 | `MaxCallStackSize = 1024`（真死递归返回可恢复 `RangeError`） | — |
-| 跨边界数据（`InputLimits`） | `32 MiB` / 深度 `128`（CLI/JSON 配置支持 `0` 不限；Go 结构体零值走默认） | `doro mcp` 结果默认 `64 KiB`、日志 `32 KiB`，截断提示在当前活 VM 的 `_n` 取完整值 |
+| 跨边界数据（`InputLimits`） | `doro mcp` 设置 `68 MiB`，独立 Go 嵌入端使用零值时默认 `32 MiB`。两者默认深度均为 `128` | `doro mcp` 结果默认 `64 KiB`、前后台日志各 `32 KiB`，截断时按回执回读当前 VM 的 JS 值 |
 | CommonJS `ModuleLimits` | 深度 `64` / 模块数 `512` / 总源码 `32 MiB` | — |
 | 文件与检索（`fs.*`） | `fs.read` 默认 `4 MiB` / 硬顶 `32 MiB`；`fs.list` 默认 `2000` / 硬顶 `50000` 项；`fs.grep` 默认 `500` 条 / 单文件扫描 `16 MiB` | TUI 按终端高度折叠，提示 `session.show(n)` / `_n` |
-| 命令执行（`exec` / `$`） | 不设固定时间硬顶（跟随外层 `ctx` 或显式 `timeoutMs`）；单流 stdout/stderr 默认 `4–8 MiB` / 硬顶 `32 MiB` | 同上 |
+| 命令执行（`exec` / `$`） | 不设固定时间硬顶（跟随外层 `ctx` 或显式 `timeoutMs`）；stdout/stderr 每个流默认 `4 MiB` / 硬顶 `32 MiB` | 同上 |
 | 下游 MCP 桥接 | `maxMCPResultBytes` 默认 `16 MiB`（可配置） | 同上 |
+
+### MCP 大结果回读
+
+`run_code` 返回的顶层 `truncated` 只描述 JS 结果预览。请在读取当轮核对源数据标志，保存实际取得的范围和缺口。仅凭标量回执无法判断源数据是否齐全。前后台日志是否超限、外层客户端是否转存也需分别核对。命名窗口的 `notice` 会在预览截断时指出可用引用或失效原因，并在能够确定时给出 JS 值的总量和取样范围。字符串范围按 UTF-16 码元计算，数组范围按元素计算。优先保留命名变量，在窗口内计算后只返回需要的部分。详见[回读、分批与输出预算实测](integrations/large-results.md)。
 
 ## 6. 异步观察操作（后续扩展）
 

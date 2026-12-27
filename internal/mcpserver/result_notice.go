@@ -27,6 +27,7 @@ func isMissingHistoryRef(message string) bool {
 // by the script, never the completeness of a file, search, or tool response.
 func applyResultHints(out *RunCodeOutput, sub host.SubmitResult) {
 	res := sub.Result
+	out.Notice = res.AppendSourceNotice(out.Notice)
 	var hints []string
 	if out.Notice != "" {
 		hints = append(hints, out.Notice)
@@ -79,7 +80,21 @@ func expiredResultHint(sub host.SubmitResult) string {
 
 func resultHint(sub host.SubmitResult) string {
 	res := sub.Result
-	const prefix = "Result preview truncated. "
+	prefix := "Result preview truncated. "
+	c := res.Coverage
+	switch c.Kind {
+	case "array":
+		prefix += fmt.Sprintf("JS array: %d items. Samples [0,%d) and [%d,%d), %d whole items omitted. Entries may be shortened. ", c.Total, c.Head, c.Total-c.Tail, c.Total, c.Total-c.Head-c.Tail)
+	case "object":
+		prefix += fmt.Sprintf("JS object: %d enumerable keys, %d sampled, %d omitted. Values may be shortened. ", c.Total, c.Head, c.Total-c.Head)
+	case "string":
+		prefix += fmt.Sprintf("JS string: %d UTF-16 code units. ", c.Total)
+		if c.Redacted {
+			prefix += "Redacted sample, offsets unavailable. "
+		} else {
+			prefix += fmt.Sprintf("Samples [0,%d) and [%d,%d). ", c.Head, c.Total-c.Tail, c.Total)
+		}
+	}
 	if sub.Ephemeral {
 		return prefix + "The one-shot window has closed. Use a named session and return a summary when rerunning."
 	}
@@ -90,8 +105,19 @@ func resultHint(sub host.SubmitResult) string {
 		return prefix + "No automatic history binding could be saved. Use a named variable or rerun with an explicit binding if safe."
 	}
 	hint := fmt.Sprintf("The JS value is available in %s in this VM.", res.ResultRef)
+	switch c.Kind {
+	case "string":
+		hint += fmt.Sprintf(" Use %s.slice(start, end) at character boundaries.", res.ResultRef)
+	case "array":
+		hint += fmt.Sprintf(" Use Array.prototype.slice.call(%s, start, end). For custom array constructors, read individual indices instead.", res.ResultRef)
+	case "object":
+		hint += fmt.Sprintf(" Inspect Object.keys(%s).slice(start, end), then select fields.", res.ResultRef)
+	}
 	if res.ResultRef == "_" {
 		hint += " The numbered binding was unavailable. Save _ to a variable before returning another value."
+	}
+	if len(res.SourceWarnings) > 0 {
+		hint += " Slicing cannot recover omitted source data."
 	}
 	return prefix + hint
 }

@@ -786,6 +786,7 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 		Preview:        res.Preview,
 		Truncated:      res.Truncated,
 		ValueAvailable: valueAvail,
+		Notice:         res.AppendSourceNotice(""),
 		Logs:           res.Logs,
 		LogsTruncated:  res.LogsTruncated,
 		LogsDropped:    res.LogsDropped,
@@ -830,6 +831,7 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 		}
 	}
 
+	out.ApplySourceWarnings(res)
 	return out, runErr
 }
 
@@ -1017,6 +1019,7 @@ func (w *Window) executeHumanTurn(
 		LogsTruncated:  res.LogsTruncated,
 		LogsDropped:    res.LogsDropped,
 		Error:          toolErr,
+		Notice:         res.AppendSourceNotice(""),
 	}
 	if toolErr != nil {
 		turn.ErrorMessage = toolErr.Message
@@ -1039,7 +1042,7 @@ func (w *Window) executeHumanTurn(
 		// errors, logs, full history, and `_n`.
 		didStream := streamedText != nil && streamedText.Load()
 		suppressDuplicateResult := isCommentOnly && didStream && toolErr == nil && runErr == nil && res.Error == nil
-		if !suppressDuplicateResult || len(res.Logs) > 0 || res.LogsTruncated {
+		if !suppressDuplicateResult || len(res.Logs) > 0 || res.LogsTruncated || turn.Notice != "" {
 			tr := &agent.ToolCallResultEvent{
 				Status:        string(res.Status),
 				IsError:       toolErr != nil,
@@ -1055,6 +1058,7 @@ func (w *Window) executeHumanTurn(
 				StatePartial:  res.StatePartial,
 				SessionClosed: res.SessionClosed || sess.Closed(),
 				Error:         toolErr,
+				Notice:        turn.Notice,
 			}
 			if suppressDuplicateResult {
 				tr.Result = nil
@@ -1331,10 +1335,12 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 			}
 		}
 
+		notice := res.AppendSourceNotice("")
 		w.record.Append(PublicTurn{
 			TurnSeq:        seq,
 			VMSeq:          res.TurnSeq,
 			Actor:          u.Name(),
+			Notice:         notice,
 			FloorDepth:     depth,
 			Code:           reply.RawInput,
 			IsHuman:        true,
@@ -1379,6 +1385,7 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 					StatePartial:  res.StatePartial,
 					SessionClosed: res.SessionClosed || sess.Closed(),
 					Error:         toolErr,
+					Notice:        notice,
 				},
 			})
 		}

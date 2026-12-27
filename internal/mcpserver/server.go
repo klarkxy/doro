@@ -172,9 +172,11 @@ type Config struct {
 	// Zero uses mode defaults (32 MiB / depth 128).
 	InputLimits mode.InputLimits
 
-	// Redact optionally redacts secrets from all mode egress paths (values, previews,
-	// logs, background logs, and errors). When nil, defaults to redacting secrets
-	// discovered from os.Environ() via preset.NewSecretScrubberFromEnv.
+	// Secrets protects mode egress and partial preview windows. It defaults
+	// to the secrets discovered by preset.NewSecretScrubberFromEnv.
+	Secrets *preset.SecretScrubber
+
+	// Redact overrides Secrets with a custom whole-field redactor.
 	Redact func(string) string
 
 	// DebugRecorder optionally records execution telemetry in `-tags debug` builds.
@@ -192,6 +194,10 @@ type RunCodeInput struct {
 
 // RunCodeOutput defines the structured JSON response for the run_code tool.
 type RunCodeOutput struct {
+	// Independent of output/log truncation, even for scalar JS results.
+	SourceWarnings        []mode.SourceWarning `json:"source_warnings,omitempty"`
+	SourceWarningsDropped int                  `json:"source_warnings_dropped,omitempty"`
+
 	Session                 string          `json:"session,omitempty"`
 	SessionID               string          `json:"session_id,omitempty"`
 	VMGeneration            int             `json:"vm_generation,omitempty"`
@@ -374,8 +380,13 @@ func New(cfg Config) (server *Server, err error) {
 	}
 
 	redact := cfg.Redact
+	var redactEdge func(string, bool) (string, bool)
 	if redact == nil {
-		redact = preset.NewSecretScrubberFromEnv(os.Environ()).Redact
+		secrets := cfg.Secrets
+		if secrets == nil {
+			secrets = preset.NewSecretScrubberFromEnv(os.Environ())
+		}
+		redact, redactEdge = secrets.RedactOverlapping, secrets.RedactPreviewEdge
 	}
 
 	baseModeOpts := mode.Options{
@@ -384,6 +395,8 @@ func New(cfg Config) (server *Server, err error) {
 		ModuleLimits:          cfg.ModuleLimits,
 		InputLimits:           cfg.InputLimits,
 		MaxResultBytes:        maxResultBytes,
+		SamplePreviews:        true,
+		RedactPreviewEdge:     redactEdge,
 		MaxLogBytes:           maxLogBytes,
 		MaxBackgroundLogBytes: maxLogBytes,
 		Redact:                redact,
@@ -1070,11 +1083,18 @@ func buildRunCodeOutput(sessionName, logicalSessionID string, vmGen int, res mod
 	if sessionID == "" {
 		sessionID = res.SessionID
 	}
+	// A one-byte cap cannot carry even the two quotes of a JSON string.
+	// Omit an empty, cut sample, preserving the receipt and the live value.
+	if res.Preview && res.Truncated && res.Value == "" {
+		res.Value = nil
+	}
 	return RunCodeOutput{
 		Session:                 sessionName,
 		SessionID:               sessionID,
 		VMGeneration:            vmGen,
 		TurnSeq:                 res.TurnSeq,
+		SourceWarnings:          res.SourceWarnings,
+		SourceWarningsDropped:   res.SourceWarningsDropped,
 		SessionRebuilt:          rebuilt,
 		Notice:                  notice,
 		StatePartial:            res.StatePartial,

@@ -1,6 +1,9 @@
 package session
 
 import (
+	"fmt"
+	"strings"
+
 	"github.com/klarkxy/doro/mode/internal/engine"
 )
 
@@ -46,6 +49,46 @@ type (
 	HostResult      = engine.HostResult
 	SourceWarning   = engine.SourceWarning
 )
+
+// AppendSourceNotice combines per-call receipts with a frontend's existing
+// lifecycle notice. A partial page does not prove the final aggregate is
+// incomplete: the script might have read subsequent pages in the same turn.
+func (r Result) AppendSourceNotice(notice string) string {
+	if len(r.SourceWarnings) == 0 {
+		return notice
+	}
+	var out strings.Builder
+	if notice != "" {
+		out.WriteString(notice)
+		out.WriteByte(' ')
+	}
+	for i, w := range r.SourceWarnings {
+		if i > 0 {
+			out.WriteByte(' ')
+		}
+		if w.Truncated {
+			fmt.Fprintf(&out, "Upstream %s returned partial data (%s).", w.Source, w.Reason)
+		} else {
+			fmt.Fprintf(&out, "Upstream %s coverage is uncertain (%s).", w.Source, w.Reason)
+		}
+		if w.Hint != "" {
+			out.WriteByte(' ')
+			out.WriteString(w.Hint)
+		}
+		if w.NextOffset > 0 {
+			// Built-in hints already spell out the offset. Custom hosts may only set NextOffset.
+			offset := fmt.Sprintf("offset: %d", w.NextOffset)
+			_, tail, found := strings.Cut(w.Hint, offset)
+			if !found || (len(tail) > 0 && tail[0] >= '0' && tail[0] <= '9') {
+				fmt.Fprintf(&out, " Next %s.", offset)
+			}
+		}
+	}
+	if r.SourceWarningsDropped > 0 {
+		fmt.Fprintf(&out, " Source warnings for %d additional calls omitted.", r.SourceWarningsDropped)
+	}
+	return out.String()
+}
 
 // NewHostFunc constructs a controlled HostFunc using the given options and handler.
 // Unless opts.Sync is explicitly true, the function runs asynchronously and returns a Promise.

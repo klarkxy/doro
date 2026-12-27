@@ -77,7 +77,8 @@ func TestInspectLongKeysAndOpaqueValuesWithoutSideEffects(t *testing.T) {
 		const keys = dir(wide);
 		const preview = help(wide);
 		keys.filter(k=>k==="\ufffd").length===1 && keys.includes("getter") && keys.at(-1).includes("2 more") &&
-		preview.includes("[Getter]") && preview.includes("[Proxy]") && preview.includes("2 more keys") &&
+		preview.includes("[Getter]") && preview.includes("[Proxy]") && preview.includes("1 more keys") &&
+		preview.includes("�: 2") && preview.includes("�: 3") &&
 		!preview.includes("字") && !reads
 	`, nil)
 	if got.Value != true {

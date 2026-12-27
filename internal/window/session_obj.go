@@ -286,6 +286,9 @@ func (w *Window) sessionShow(turnNum int64) (map[string]any, error) {
 		}
 	}
 
+	if t.Notice != "" {
+		renderedParts = append(renderedParts, tui.StripANSI(w.renderer.RenderSystemNotice(0, t.Notice)))
+	}
 	logsOut := make([]any, len(t.Logs))
 	for i, entry := range t.Logs {
 		logsOut[i] = map[string]any{
@@ -310,6 +313,9 @@ func (w *Window) sessionShow(turnNum int64) (map[string]any, error) {
 		"logs_dropped":    t.LogsDropped,
 		"error_message":   t.ErrorMessage,
 		"rendered":        strings.Join(renderedParts, "\n"),
+	}
+	if t.Notice != "" {
+		out["notice"] = t.Notice
 	}
 	if t.Error != nil {
 		if errMap, err := structToPlainMap(t.Error); err == nil {
@@ -374,7 +380,7 @@ func (w *Window) sessionHistoryJS(args []any) (any, error) {
 	turns := w.record.History(limit)
 	out := make([]any, len(turns))
 	for i, t := range turns {
-		out[i] = map[string]any{
+		row := map[string]any{
 			"turn_seq":        t.TurnSeq,
 			"actor":           t.Actor,
 			"floor_depth":     t.FloorDepth,
@@ -388,6 +394,10 @@ func (w *Window) sessionHistoryJS(args []any) (any, error) {
 			"folded_lines":    t.FoldedLines,
 			"error_message":   t.ErrorMessage,
 		}
+		if t.Notice != "" {
+			row["notice"] = t.Notice
+		}
+		out[i] = row
 	}
 	return out, nil
 }

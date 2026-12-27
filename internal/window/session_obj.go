@@ -154,7 +154,16 @@ func (w *Window) setSessionDisplaySettings(opts map[string]any) (map[string]any,
 	}, nil
 }
 
-func (w *Window) effectiveModules() []string {
+// Each VM gets its own status binding before bootstrap. Until publication,
+// the Window or HostBridge may still point at the previous generation.
+type statusVM struct {
+	sess          *mode.Session
+	sessionID     string
+	generation    int
+	bridgeModules []string
+}
+
+func (w *Window) effectiveModules(owner *statusVM) []string {
 	seen := make(map[string]bool)
 	var out []string
 	add := func(name string) {
@@ -165,7 +174,13 @@ func (w *Window) effectiveModules() []string {
 		}
 	}
 	if w.cfg.HostBridge != nil {
-		for _, m := range w.cfg.HostBridge.registeredModules() {
+		var modules []string
+		if owner != nil {
+			modules = owner.bridgeModules
+		} else {
+			modules = w.cfg.HostBridge.registeredModules()
+		}
+		for _, m := range modules {
 			add(m)
 		}
 	} else if w.cfg.ModeOptions.Modules != nil {
@@ -184,7 +199,12 @@ func (w *Window) effectiveModules() []string {
 }
 
 func (w *Window) sessionStatus() (map[string]any, error) {
+	return w.sessionStatusFor(nil)
+}
+
+func (w *Window) sessionStatusFor(owner *statusVM) (map[string]any, error) {
 	w.mu.RLock()
+	sess := w.sess
 	sessionID := w.sessionID
 	vmGen := w.vmGeneration
 	closed := w.closed
@@ -195,8 +215,12 @@ func (w *Window) sessionStatus() (map[string]any, error) {
 	ctrl := w.cfg.HostSessionControl
 	w.mu.RUnlock()
 
-	sess := w.currentSession()
-	modules := w.effectiveModules()
+	if owner != nil {
+		sess, sessionID, vmGen = owner.sess, owner.sessionID, owner.generation
+	} else if w.cfg.HostBridge != nil {
+		sess = w.cfg.HostBridge.CurrentSession()
+	}
+	modules := w.effectiveModules(owner)
 	if presets == nil {
 		presets = []string{}
 	}
@@ -239,11 +263,19 @@ func (w *Window) sessionStatus() (map[string]any, error) {
 		if err != nil {
 			return nil, fmt.Errorf("session.status: %w", err)
 		}
-		out["session_id"] = view.SessionID
-		out["state"] = string(view.State)
-		out["vm_generation"] = view.VMGeneration
+		if owner != nil && view.SessionID != sessionID {
+			return nil, mode.ErrClosed
+		}
+		if owner == nil || (view.VMGeneration == vmGen && view.VMID == sess.ID()) {
+			out["session_id"] = view.SessionID
+			out["state"] = string(view.State)
+			out["vm_generation"] = view.VMGeneration
+			activity = view.BackgroundActivity
+		} else {
+			// A bridge reset runs OnSessionReady before Manager publishes the VM.
+			activity = sess.BackgroundActivity()
+		}
 		out["has_archive"] = view.HasArchive
-		activity = view.BackgroundActivity
 		if view.CWD != "" {
 			out["cwd"] = view.CWD
 		}
@@ -587,10 +619,10 @@ func (w *Window) doroSetJS(args []any) (any, error) {
 	return w.doro.Set(opts)
 }
 
-func (w *Window) buildSessionExports() map[string]any {
+func (w *Window) buildSessionExports(owner *statusVM) map[string]any {
 	exports := map[string]any{
 		"status": mode.NewSyncFunc("session.status", func(_ context.Context, _ []any) (any, error) {
-			return w.sessionStatus()
+			return w.sessionStatusFor(owner)
 		}),
 		"history": mode.NewSyncFunc("session.history", func(_ context.Context, args []any) (any, error) {
 			return w.sessionHistoryJS(args)

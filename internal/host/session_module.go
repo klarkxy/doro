@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -121,8 +122,11 @@ func (m *Manager) ResolveSessionKey(namespace, rawName string) (key SessionKey, 
 	return SessionKey{Namespace: ns, Name: strings.Clone(name)}, false, nil
 }
 
+// Keep the fields comparable so Status can validate the entire logical
+// snapshot, including the VM instance (custom VM IDs may be reused).
 type sessionMetadata struct {
-	SessionSnapshot
+	SessionStatusView
+	LastArchive  *ArchiveRecord
 	historyCount int
 	vm           *managedVM
 }
@@ -136,9 +140,21 @@ func (c *SessionControl) metadata() (sessionMetadata, error) {
 	if s == nil {
 		return sessionMetadata{}, ErrSessionNotFound
 	}
-	snap := s.identityLocked()
-	snap.LastArchive = s.lastArchive
-	return sessionMetadata{SessionSnapshot: snap, historyCount: len(s.history), vm: s.vm}, nil
+	return sessionMetadata{
+		SessionStatusView: SessionStatusView{
+			SessionID:    s.id,
+			Namespace:    s.key.Namespace,
+			Name:         s.key.Name,
+			State:        s.state,
+			VMID:         s.vmIDLocked(),
+			VMGeneration: s.vmGen,
+			TurnCount:    s.turnCount,
+			CWD:          s.cwd,
+		},
+		LastArchive:  s.lastArchive,
+		historyCount: len(s.history),
+		vm:           s.vm,
+	}, nil
 }
 
 // ArchiveInfo returns a read-only view of the session's last archive manifest and history count.
@@ -149,8 +165,8 @@ func (c *SessionControl) ArchiveInfo() (ArchiveView, error) {
 	}
 	view := ArchiveView{
 		SessionID:    snap.SessionID,
-		Namespace:    snap.Key.Namespace,
-		Name:         snap.Key.Name,
+		Namespace:    snap.Namespace,
+		Name:         snap.Name,
 		HistoryCount: snap.historyCount,
 	}
 	if snap.LastArchive != nil {
@@ -213,18 +229,22 @@ func (c *SessionControl) History(limit int) ([]TurnRecord, error) {
 // VM decorators may expose the underlying session through UnwrapVM.
 // Bound traversal even for a malformed cycle in a custom adapter.
 func (v *managedVM) backgroundActivity() mode.BackgroundActivity {
-	if v == nil {
-		return mode.BackgroundActivity{State: "stopped"}
-	}
 	vm := v.raw
 	for range 16 {
+		// An interface holding a nil pointer still satisfies method assertions.
+		if value := reflect.ValueOf(vm); value.Kind() == reflect.Pointer && value.IsNil() {
+			break
+		}
 		switch current := vm.(type) {
 		case interface {
 			BackgroundActivity() mode.BackgroundActivity
 		}:
 			return current.BackgroundActivity()
 		case *ModeVM:
-			return current.Session().BackgroundActivity()
+			if sess := current.Session(); sess != nil {
+				return sess.BackgroundActivity()
+			}
+			return mode.BackgroundActivity{State: "unknown"}
 		case vmUnwrapper:
 			vm = current.UnwrapVM()
 		default:
@@ -240,17 +260,29 @@ func (c *SessionControl) Status() (SessionStatusView, error) {
 	if err != nil {
 		return SessionStatusView{}, err
 	}
-	view := SessionStatusView{
-		SessionID:    snap.SessionID,
-		Namespace:    snap.Key.Namespace,
-		Name:         snap.Key.Name,
-		State:        snap.State,
-		VMID:         snap.VMID,
-		VMGeneration: snap.VMGeneration,
-		TurnCount:    snap.TurnCount,
-		CWD:          snap.CWD,
-
-		BackgroundActivity: snap.vm.backgroundActivity(),
+	// Never invoke a custom VM under the manager lock. If the probe races
+	// a transition, retry once on the new snapshot. Under sustained churn
+	// keep the latest metadata but don't attribute an unverified sample.
+	for range 2 {
+		if snap.vm == nil {
+			break
+		}
+		activity := snap.vm.backgroundActivity()
+		next, err := c.metadata()
+		if err != nil {
+			return SessionStatusView{}, err
+		}
+		if next == snap {
+			snap.BackgroundActivity = activity
+			break
+		}
+		snap = next
+	}
+	view := snap.SessionStatusView
+	if snap.vm == nil && snap.State == StateArchived {
+		view.BackgroundActivity.State = "stopped"
+	} else if view.BackgroundActivity.State == "" {
+		view.BackgroundActivity = mode.BackgroundActivity{State: "unknown"}
 	}
 	if snap.LastArchive != nil {
 		view.HasArchive = true
@@ -329,7 +361,12 @@ func (c *SessionControl) Close(ctx context.Context) (SessionActionResult, error)
 //   - reset()            -> SessionActionResult
 //   - close()            -> SessionActionResult
 func SessionModuleExports(mgr *Manager, key SessionKey) map[string]any {
-	ctrl := mgr.SessionControl(key)
+	return mgr.SessionControl(key).ModuleExports(mode.InputLimits{})
+}
+
+// ModuleExports builds the session module for a VM with the given host
+// boundary limits. The Go status view always includes activity.
+func (ctrl *SessionControl) ModuleExports(limits mode.InputLimits) map[string]any {
 	return map[string]any{
 		"archive": mode.NewFunc("session.archive", func(_ context.Context, _ []any) (any, error) {
 			view, err := ctrl.ArchiveInfo()
@@ -386,7 +423,12 @@ func SessionModuleExports(mgr *Manager, key SessionKey) map[string]any {
 			if err != nil {
 				return nil, err
 			}
-			return structToPlainMap(st)
+			out, err := structToPlainMap(st)
+			if limits.MaxDepth == 1 {
+				// Preserve the original flat status on single-level hosts.
+				delete(out, "background_activity")
+			}
+			return out, err
 		}),
 		"reset": mode.NewFunc("session.reset", func(ctx context.Context, _ []any) (any, error) {
 			res, err := ctrl.Reset(ctx)

@@ -179,11 +179,12 @@ func New(cfg Config) (*Window, error) {
 			return nil, fmt.Errorf("%w: HostBridge key %q does not match HostSessionControl key %q",
 				mode.ErrInvalidArgument, cfg.HostBridge.Key().String(), ctrlKey.String())
 		}
+		// The ready hook may start background callbacks as soon as we attach.
+		w.sessionID = view.SessionID
+		w.vmGeneration = view.VMGeneration
 		if err := cfg.HostBridge.attachWindow(w); err != nil {
 			return nil, err
 		}
-		w.sessionID = view.SessionID
-		w.vmGeneration = view.VMGeneration
 		// Seed PublicRecord with any prior persisted host history so `session.history()`,
 		// `session.show(n)`, and `session.status().turn_count` stay continuous with host.
 		if priorHist, histErr := cfg.HostSessionControl.History(0); histErr == nil && len(priorHist) > 0 {
@@ -220,9 +221,9 @@ func New(cfg Config) (*Window, error) {
 	return w, nil
 }
 
-func (w *Window) windowModuleExports() map[string]any {
+func (w *Window) windowModuleExports(owner *statusVM) map[string]any {
 	exports := map[string]any{
-		"session": w.buildSessionExports(),
+		"session": w.buildSessionExports(owner),
 		"user":    w.buildUserExports(),
 	}
 	if w.doro != nil {
@@ -231,7 +232,7 @@ func (w *Window) windowModuleExports() map[string]any {
 	return exports
 }
 
-func (w *Window) createBootstrappedSession(baseOpts mode.Options) (*mode.Session, error) {
+func (w *Window) createBootstrappedSession(baseOpts mode.Options, owner *statusVM) (*mode.Session, error) {
 	opts := baseOpts
 	if !slices.Contains(opts.ReentrantActors, w.user.Name()) {
 		opts.ReentrantActors = append(slices.Clone(opts.ReentrantActors), w.user.Name())
@@ -256,12 +257,16 @@ func (w *Window) createBootstrappedSession(baseOpts mode.Options) (*mode.Session
 	opts.Modules = &windowOverlayRegistry{
 		base:    opts.Modules,
 		name:    internalWindowModuleName,
-		exports: w.windowModuleExports(),
+		exports: w.windowModuleExports(owner),
 	}
 
 	sess, err := mode.New(opts)
 	if err != nil {
 		return nil, fmt.Errorf("window: create session: %w", err)
+	}
+	owner.sess = sess
+	if owner.sessionID == "" {
+		owner.sessionID = sess.ID()
 	}
 	if err := w.bootstrapSession(sess); err != nil {
 		_ = sess.Close()
@@ -322,7 +327,14 @@ func (w *Window) isInternalSubmitActive() bool {
 }
 
 func (w *Window) initStandaloneSession(incrementGen bool) error {
-	sess, err := w.createBootstrappedSession(w.cfg.ModeOptions)
+	w.mu.RLock()
+	old := w.sess
+	owner := &statusVM{sessionID: w.sessionID, generation: w.vmGeneration}
+	w.mu.RUnlock()
+	if incrementGen {
+		owner.generation++
+	}
+	sess, err := w.createBootstrappedSession(w.cfg.ModeOptions, owner)
 	if err != nil {
 		return err
 	}
@@ -333,14 +345,16 @@ func (w *Window) initStandaloneSession(incrementGen bool) error {
 		_ = sess.Close()
 		return mode.ErrClosed
 	}
-	old := w.sess
+	// A concurrent reset may have published a VM while this hook ran.
+	// Never reuse its generation or close the newly published session.
+	if w.sess != old {
+		w.mu.Unlock()
+		_ = sess.Close()
+		return mode.ErrBusy
+	}
 	w.sess = sess
-	if w.sessionID == "" {
-		w.sessionID = sess.ID()
-	}
-	if incrementGen {
-		w.vmGeneration++
-	}
+	w.sessionID = owner.sessionID
+	w.vmGeneration = owner.generation
 	w.mu.Unlock()
 
 	if old != nil {

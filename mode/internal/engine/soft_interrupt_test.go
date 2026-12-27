@@ -495,13 +495,17 @@ func TestSoftInterrupt_DynamicEvalSharedChainPreservation(t *testing.T) {
 			if m["tailVal"] != "ok123" || m["freshSub"] != "ok!" {
 				t.Fatalf("%s: tail=%v fresh=%v seen=%v", tc.name, m["tailVal"], m["freshSub"], m["seen"])
 			}
-			// Because PublicPromise overrides Promise.prototype.constructor, MoeJS's native
-			// awaitTarget assimilates shared via shared.then (1 extra tick), so eval runs
-			// right after A1 & A2 and interrupts BEFORE A3 (tail) -> dropJobs drops tail,
-			// and recoverDroppedReactions completes tail cleanly!
+			// Direct eval is AST-rewritten to the isolated await guard (so Turn A's
+			// shared chain runs 1,2,3 before spin enters), whereas indirect (0, eval)
+			// runs unrewritten mid-drain (1,2,entered,3) and relies on
+			// recoverDroppedReactions to replay stage 3 cleanly.
 			gotSeen := formatSeen(m["seen"].([]any))
-			if gotSeen != "1,2,entered,3" && gotSeen != "1,entered,2,3" {
-				t.Fatalf("%s: seen = %q, want 1,2,entered,3 or 1,entered,2,3", tc.name, gotSeen)
+			if tc.name == "indirect_eval_async_fn" {
+				if gotSeen != "1,2,entered,3" && gotSeen != "1,entered,2,3" {
+					t.Fatalf("%s: seen = %q, want 1,2,entered,3 or 1,entered,2,3", tc.name, gotSeen)
+				}
+			} else if gotSeen != "1,2,3,entered" && gotSeen != "1,2,entered,3" && gotSeen != "1,entered,2,3" {
+				t.Fatalf("%s: seen = %q, want 1,2,3,entered (or mid-drain recovery)", tc.name, gotSeen)
 			}
 			assertChainExecutionOrderAndCounts(t, m["seen"].([]any), true)
 		})
@@ -690,7 +694,7 @@ func TestSoftInterrupt_ExplicitA1QueuedA2TailSequencing(t *testing.T) {
 		}()
 
 		_, err = r.Eval(ctx, `
-			const task = eval("(async () => { await shared; seen.push('entered'); inputs.arm(); while (true) {} })()");
+			const task = (0, eval)("(async (p, seen, arm) => { await p; seen.push('entered'); arm(); while (true) {} })")(shared, seen, inputs.arm);
 			start();
 			await task;
 		`, map[string]any{"arm": arm})
@@ -817,7 +821,7 @@ func TestSoftInterrupt_WaitingStateCancelBeforeSettlement(t *testing.T) {
 		{
 			name:             "direct_eval_native_await",
 			code:             `await eval("(async () => { await shared; lateWrites.push('late'); try { inputs.syncOp(); } catch {} try { await inputs.asyncOp(); } catch {} })()");`,
-			expectPureJSLate: true,
+			expectPureJSLate: false,
 		},
 		{
 			name:             "indirect_eval_native_await",
@@ -1257,7 +1261,7 @@ func TestSoftInterrupt_EdgeCases(t *testing.T) {
 		cancelMu.Unlock()
 
 		_, err = r.Eval(ctx2, `
-			const task = eval("(async () => { await shared; seen.push('entered'); while (true) {} })()");
+			const task = (0, eval)("(async (p, seen) => { await p; seen.push('entered'); while (true) {} })")(shared, seen);
 			start();
 			await task;
 		`, nil)

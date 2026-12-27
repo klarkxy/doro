@@ -2,7 +2,6 @@ package engine
 
 import (
 	"cmp"
-	"context"
 	"runtime"
 	"slices"
 	"weak"
@@ -78,7 +77,6 @@ const promiseReactionJS = `
       resolvePromiseVal(p, resolve, reject, x, adoptThenable);
     } else {
       resolve(x);
-      subscribeTracked("__ready_promise__", p);
     }
     return p;
   }
@@ -392,23 +390,6 @@ func (r *Runtime) subscribeTracked(rlm *moejs.Realm, _ moejs.Value, args []moejs
 				l.pinSettled(p)
 			}
 			return moejs.Undefined(), nil
-		case "__ready_promise__":
-			if p := nativePromise(moejs.Arg(args, 1)); p != nil && l.execScope.id > 0 && !l.IsScopeCanceled(l.execScope.id) {
-				if scope := r.getScope(l.execScope.id); scope != nil && !scope.outcomeSent.Load() && !scope.aborted.Load() {
-					if len(l.readyPromiseOrigins) >= 256 {
-						for k := range l.readyPromiseOrigins {
-							if k.Value() == nil {
-								delete(l.readyPromiseOrigins, k)
-							}
-						}
-						if len(l.readyPromiseOrigins) >= 256 {
-							clear(l.readyPromiseOrigins)
-						}
-					}
-					l.readyPromiseOrigins[weak.Make(p)] = l.execScope
-				}
-			}
-			return moejs.Undefined(), nil
 		}
 	}
 
@@ -435,17 +416,6 @@ func (r *Runtime) subscribeTracked(rlm *moejs.Realm, _ moejs.Value, args []moejs
 	}
 
 	origin := asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts, reload: l.execScope.reload}
-	isolatedReadyOrigin := false
-	if origin.id == 0 && origin.hosts == nil && source != nil {
-		key := weak.Make(source)
-		if readyOrigin, ok := l.readyPromiseOrigins[key]; ok {
-			delete(l.readyPromiseOrigins, key)
-			if scope := r.getScope(readyOrigin.id); scope != nil && !scope.outcomeSent.Load() && !scope.aborted.Load() && !l.IsScopeCanceled(readyOrigin.id) {
-				origin = readyOrigin
-				isolatedReadyOrigin = true
-			}
-		}
-	}
 	tracked := false
 	l.mu.Lock()
 	if origin.hosts != nil && !l.isScopeCanceledLocked(origin.id) {
@@ -466,62 +436,6 @@ func (r *Runtime) subscribeTracked(rlm *moejs.Realm, _ moejs.Value, args []moejs
 	makeGuarded := func(target *moejs.Object) *moejs.Object {
 		if target == nil {
 			return nil
-		}
-		if isolatedReadyOrigin {
-			// A fresh Promise.resolve(primitive) created by a live foreground turn
-			// (e.g. a saved dynamic eval async function invoked by that turn) was
-			// subscribed during an unattributed native awaitTarget drain. Run its
-			// settlement in an isolated awaitJob with an immediate awaitExit sentinel
-			// so the resuming eval async body gets the calling turn's scope while
-			// anything queued by it afterward runs fail-closed.
-			return makeHostFunc(rlm, "readyReaction", 1, func(_ *moejs.Realm, _ moejs.Value, rArgs []moejs.Value) (moejs.Value, error) {
-				if l.IsScopeCanceled(sub.origin.id) {
-					l.retireReaction(sub)
-					return moejs.Undefined(), nil
-				}
-				if !l.claimReactionExecution(sub) {
-					return moejs.Undefined(), nil
-				}
-				val := moejs.Arg(rArgs, 0)
-				l.enqueueAwaitJob(func(vm *moejs.Runtime) {
-					if l.IsScopeCanceled(sub.origin.id) {
-						return
-					}
-					rm := vm.Realm()
-					l.withAsyncScope(sub.origin, func() {
-						if l.currentScopeCanceled() {
-							return
-						}
-						clearFn := makeHostFunc(rm, "readyAwaitExit", 0, func(_ *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
-							l.clearExecScopeForDrain()
-							return moejs.Undefined(), nil
-						})
-						rm.HoldJobs()
-						_, err := l.callWithDepthLimit(func() (moejs.Value, error) {
-							return rm.CallObject(target, moejs.Undefined(), []moejs.Value{val})
-						})
-						var qErr error
-						if err == nil {
-							if l.nativeQueueMicrotask != nil {
-								_, qErr = rm.CallObject(l.nativeQueueMicrotask, moejs.Undefined(), []moejs.Value{objVal(clearFn)})
-							} else if l.resolvedZero != nil {
-								_, qErr = rm.CallObject(r.promiseThen, objVal(l.resolvedZero), []moejs.Value{objVal(clearFn), objVal(clearFn)})
-							}
-						}
-						if err != nil || qErr != nil {
-							l.clearExecScopeForDrain()
-						}
-						if err == nil {
-							err = qErr
-						}
-						err = rm.ReleaseJobs(err)
-						if err != nil && !isSoftInterrupt(err) {
-							r.reportAsyncError(sub.origin.id, err)
-						}
-					})
-				})
-				return moejs.Undefined(), nil
-			})
 		}
 		return makeHostFunc(rlm, "reaction", 1, func(rm *moejs.Realm, _ moejs.Value, rArgs []moejs.Value) (moejs.Value, error) {
 			if l.IsScopeCanceled(sub.origin.id) {
@@ -688,8 +602,7 @@ func (r *Runtime) wrapNativeReactionPair(rlm *moejs.Realm, okVal, failVal, sourc
 			} else {
 				settleErr = callErr
 			}
-			l.clearExecScopeForDrainOwner(origin.id)
-			settleErr = rm.ReleaseJobs(settleErr)
+			settleErr = l.releaseJobsIsolated(origin.id, settleErr)
 			if settleErr != nil && !isSoftInterrupt(settleErr) {
 				if l.onAsyncError != nil {
 					l.onAsyncError(origin.id, settleErr)
@@ -846,8 +759,7 @@ func (r *Runtime) subscribeTrackedWithBridge(
 			} else {
 				settleErr = callErr
 			}
-			l.clearExecScopeForDrainOwner(origin.id)
-			settleErr = rm.ReleaseJobs(settleErr)
+			settleErr = l.releaseJobsIsolated(origin.id, settleErr)
 			if settleErr != nil && !isSoftInterrupt(settleErr) && l.onAsyncError != nil {
 				l.onAsyncError(origin.id, settleErr)
 			}
@@ -1023,8 +935,7 @@ func (l *EventLoop) recoverDroppedReactions() {
 			}
 			rlm.HoldJobs()
 			_, err := rlm.CallObject(fn, moejs.Undefined(), callArgs)
-			l.clearExecScopeForDrainOwner(sub.origin.id)
-			err = rlm.ReleaseJobs(err)
+			err = l.releaseJobsIsolated(sub.origin.id, err)
 			if err != nil && !isSoftInterrupt(err) && l.onAsyncError != nil {
 				l.onAsyncError(sub.origin.id, err)
 			}
@@ -1213,17 +1124,33 @@ func (r *Runtime) resolvePromiseValue(rlm *moejs.Realm, _ moejs.Value, args []mo
 // An explicit await must resume normally even on rejection when guardAwait
 // emits checksResume=true; otherwise native await jumps straight to user
 // catch/finally before cancellation is checked.
+//
+// When inlineOrigin is true (created ONLY by the private AST await guard with
+// a non-nil ownerFrame, NEVER by globalThis["<doro:await>"]), the completion
+// is strictly single-use and bound to ownerFrame so resume() enters ownerFrame
+// once and every exit path (next await, for-await, return, throw) clears
+// execScope synchronously before control returns to MoeJS's microtask drain.
 type awaitCompletion struct {
-	value         moejs.Value
-	rejected      bool
-	restoreOrigin bool
-	origin        asyncScope
+	value        moejs.Value
+	rejected     bool
+	inlineOrigin bool
+	consumed     bool
+	ownerFrame   *asyncSliceFrame
+	origin       asyncScope
 }
 
 func (out *awaitCompletion) box(rlm *moejs.Realm) moejs.Value {
 	box := rlm.NewObjectWithProto(nil)
 	box.SetInternal(out)
 	return objVal(box)
+}
+
+func extractSliceFrame(v moejs.Value) *asyncSliceFrame {
+	if !v.IsObject() {
+		return nil
+	}
+	f, _ := v.AsObject().Internal().(*asyncSliceFrame)
+	return f
 }
 
 // shieldInternalPromise sets a private, unexposed Promise's constructor to the
@@ -1249,61 +1176,9 @@ func (r *Runtime) newPrivateAwaitPromise(vm *moejs.Runtime) (*moejs.Object, moej
 	return p, objVal(p)
 }
 
-func (r *Runtime) makeAwaitGuard(vm *moejs.Runtime) moejs.Value {
+func (r *Runtime) makeAwaitRetFunc(vm *moejs.Runtime) *moejs.Object {
 	rlm := vm.Realm()
-	guard := makeHostFunc(rlm, "awaitGuard", 2, func(rm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
-		return r.gateAwait(vm, moejs.Arg(args, 0), toBoolean(moejs.Arg(args, 1)))
-	})
-	resume := makeHostFunc(rlm, "resume", 1, func(rm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
-		val := moejs.Arg(args, 0)
-		var out *awaitCompletion
-		if val.IsObject() {
-			if c, ok := val.AsObject().Internal().(*awaitCompletion); ok {
-				out = c
-			}
-		}
-		if out != nil && out.restoreOrigin {
-			if r.loop.IsScopeCanceled(out.origin.id) {
-				if err := rm.CheckInterrupt(); err != nil {
-					return moejs.Undefined(), err
-				}
-				return moejs.Undefined(), &moejs.InterruptedError{Value: context.Canceled}
-			}
-			// Restore the awaiting turn's asyncScope for the resumed synchronous
-			// slice and queue an immediate post-resumption clearFn sentinel so
-			// execScope is cleared back to unattributed before any microtask
-			// enqueued by the resumed body runs.
-			r.loop.execScope = out.origin
-			r.loop.mu.Lock()
-			r.loop.runningScope = out.origin.id
-			r.loop.mu.Unlock()
-			clearFn := makeHostFunc(rm, "awaitResumeExit", 0, func(_ *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
-				r.loop.clearExecScopeForDrain()
-				return moejs.Undefined(), nil
-			})
-			if r.loop.nativeQueueMicrotask != nil {
-				_, _ = rm.CallObject(r.loop.nativeQueueMicrotask, moejs.Undefined(), []moejs.Value{objVal(clearFn)})
-			} else if r.loop.resolvedZero != nil {
-				_, _ = rm.CallObject(r.promiseThen, objVal(r.loop.resolvedZero), []moejs.Value{objVal(clearFn), objVal(clearFn)})
-			}
-		}
-		if r.loop.currentScopeCanceled() {
-			if err := rm.CheckInterrupt(); err != nil {
-				return moejs.Undefined(), err
-			}
-			return moejs.Undefined(), nil
-		}
-		if out != nil {
-			if out.rejected {
-				return moejs.Undefined(), &moejs.Exception{Value: out.value}
-			}
-			val = out.value
-		}
-		return objVal(makeHostFunc(rm, "unwrap", 0, func(_ *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
-			return val, nil
-		})), nil
-	})
-	ret := makeHostFunc(rlm, "ret", 1, func(rm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+	return makeHostFunc(rlm, "ret", 1, func(rm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
 		val := moejs.Arg(args, 0)
 		if !val.IsObject() || nativePromise(val) != nil {
 			return val, nil
@@ -1323,6 +1198,75 @@ func (r *Runtime) makeAwaitGuard(vm *moejs.Runtime) moejs.Value {
 		}
 		return rm.CallObject(r.loop.assimilateThenable, moejs.Undefined(), []moejs.Value{val})
 	})
+}
+
+func (r *Runtime) makeRewriteEvalFunc(vm *moejs.Runtime) *moejs.Object {
+	rlm := vm.Realm()
+	return makeHostFunc(rlm, "rewriteEval", 2, func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		callee := moejs.Arg(args, 0)
+		arg := moejs.Arg(args, 1)
+		if r.origEvalFn == nil || !callee.IsObject() || callee.AsObject() != r.origEvalFn || !arg.IsString() {
+			return arg, nil
+		}
+		src := arg.AsString().GoString()
+		rewritten := rewriteEvalSource(src)
+		if rewritten == src {
+			return arg, nil
+		}
+		return strVal(rewritten), nil
+	})
+}
+
+func (r *Runtime) makeAwaitUnwrapFunc(vm *moejs.Runtime) *moejs.Object {
+	rlm := vm.Realm()
+	return makeHostFunc(rlm, "u", 1, func(rm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		fn := moejs.Arg(args, 0)
+		if !isCallable(fn) {
+			return moejs.Undefined(), nil
+		}
+		return rm.CallObject(fn.AsObject(), moejs.Undefined(), nil)
+	})
+}
+
+// makePublicAwaitGuard builds the immutable guard installed on
+// globalThis["<doro:await>"]. Because user JS can read globalThis["<doro:await>"],
+// it NEVER enables inline slice framing, NEVER exposes enter/exit, NEVER produces
+// an inlineOrigin completion box, and NEVER modifies execScope in resume(); every
+// await through it runs strictly isolated via enqueueAwaitJob.
+func (r *Runtime) makePublicAwaitGuard(vm *moejs.Runtime) moejs.Value {
+	rlm := vm.Realm()
+	guard := makeHostFunc(rlm, "awaitGuard", 2, func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		if len(args) == 0 {
+			_, pendingVal := r.newPrivateAwaitPromise(vm)
+			return pendingVal, nil
+		}
+		return r.gateAwait(vm, moejs.Arg(args, 0), toBoolean(moejs.Arg(args, 1)), nil)
+	})
+	resume := makeHostFunc(rlm, "resume", 1, func(rm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		val := moejs.Arg(args, 0)
+		var out *awaitCompletion
+		if val.IsObject() {
+			if c, ok := val.AsObject().Internal().(*awaitCompletion); ok {
+				out = c
+			}
+		}
+		if r.loop.currentScopeCanceled() {
+			if err := rm.CheckInterrupt(); err != nil {
+				return moejs.Undefined(), err
+			}
+			return moejs.Undefined(), nil
+		}
+		if out != nil {
+			if out.rejected {
+				return moejs.Undefined(), &moejs.Exception{Value: out.value}
+			}
+			val = out.value
+		}
+		return objVal(makeHostFunc(rm, "unwrap", 0, func(_ *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
+			return val, nil
+		})), nil
+	})
+	ret := r.makeAwaitRetFunc(vm)
 	iter := makeHostFunc(rlm, "iter", 1, func(rm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
 		src := moejs.Arg(args, 0)
 		if r.wrapAsyncIterFn == nil {
@@ -1333,20 +1277,114 @@ func (r *Runtime) makeAwaitGuard(vm *moejs.Runtime) moejs.Value {
 	_ = defineDataProp(rlm, guard, "resume", objVal(resume), false, false, false)
 	_ = defineDataProp(rlm, guard, "ret", objVal(ret), false, false, false)
 	_ = defineDataProp(rlm, guard, "iter", objVal(iter), false, false, false)
+	_ = defineDataProp(rlm, guard, "u", objVal(r.makeAwaitUnwrapFunc(vm)), false, false, false)
+	_ = defineDataProp(rlm, guard, "rewriteEval", objVal(r.makeRewriteEvalFunc(vm)), false, false, false)
 	return objVal(guard)
 }
 
-func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume bool) (moejs.Value, error) {
+// makeAwaitGuard builds the private await guard passed exclusively into the
+// synthetic outer arrow of AST-rewritten turns and CommonJS modules. It is
+// never placed on globalThis, never passed in arguments, and unreachable from
+// user JS, eval, or with(proxy).
+func (r *Runtime) makeAwaitGuard(vm *moejs.Runtime) moejs.Value {
+	rlm := vm.Realm()
+	guard := makeHostFunc(rlm, "awaitGuard", 3, func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		frame := extractSliceFrame(moejs.Arg(args, 2))
+		if len(args) == 0 {
+			r.loop.exitSliceFrame(frame)
+			_, pendingVal := r.newPrivateAwaitPromise(vm)
+			return pendingVal, nil
+		}
+		return r.gateAwait(vm, moejs.Arg(args, 0), toBoolean(moejs.Arg(args, 1)), frame)
+	})
+	enter := makeHostFunc(rlm, "enter", 0, func(rm *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
+		box := rm.NewObjectWithProto(nil)
+		box.SetInternal(&asyncSliceFrame{})
+		return objVal(box), nil
+	})
+	exit := makeHostFunc(rlm, "exit", 1, func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		r.loop.exitSliceFrame(extractSliceFrame(moejs.Arg(args, 0)))
+		return moejs.Undefined(), nil
+	})
+	resume := makeHostFunc(rlm, "resume", 2, func(rm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		val := moejs.Arg(args, 0)
+		frame := extractSliceFrame(moejs.Arg(args, 1))
+		var out *awaitCompletion
+		if val.IsObject() {
+			if c, ok := val.AsObject().Internal().(*awaitCompletion); ok {
+				out = c
+			}
+		}
+		if out != nil && out.inlineOrigin {
+			if out.consumed || frame == nil || out.ownerFrame != frame {
+				return moejs.Undefined(), nil
+			}
+			out.consumed = true
+			if r.loop.IsScopeCanceled(out.origin.id) {
+				if err := rm.CheckInterrupt(); err != nil {
+					return moejs.Undefined(), err
+				}
+				return moejs.Undefined(), nil
+			}
+			r.loop.enterSliceFrame(frame, out.origin)
+		}
+		if r.loop.currentScopeCanceled() {
+			r.loop.exitSliceFrame(frame)
+			if err := rm.CheckInterrupt(); err != nil {
+				return moejs.Undefined(), err
+			}
+			return moejs.Undefined(), nil
+		}
+		if out != nil {
+			if out.rejected {
+				return moejs.Undefined(), &moejs.Exception{Value: out.value}
+			}
+			val = out.value
+		}
+		return objVal(makeHostFunc(rm, "unwrap", 0, func(_ *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
+			return val, nil
+		})), nil
+	})
+	ret := r.makeAwaitRetFunc(vm)
+	iter := makeHostFunc(rlm, "iter", 2, func(rm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		src := moejs.Arg(args, 0)
+		if r.wrapAsyncIterFn == nil {
+			return src, nil
+		}
+		return rm.CallObject(r.wrapAsyncIterFn, moejs.Undefined(), []moejs.Value{src, objVal(guard), moejs.Arg(args, 1)})
+	})
+	_ = defineDataProp(rlm, guard, "enter", objVal(enter), false, false, false)
+	_ = defineDataProp(rlm, guard, "exit", objVal(exit), false, false, false)
+	_ = defineDataProp(rlm, guard, "resume", objVal(resume), false, false, false)
+	_ = defineDataProp(rlm, guard, "ret", objVal(ret), false, false, false)
+	_ = defineDataProp(rlm, guard, "iter", objVal(iter), false, false, false)
+	_ = defineDataProp(rlm, guard, "rewriteEval", objVal(r.makeRewriteEvalFunc(vm)), false, false, false)
+	return objVal(guard)
+}
+
+func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume bool, frame *asyncSliceFrame) (moejs.Value, error) {
 	rlm := vm.Realm()
 	if r.loop.currentScopeCanceled() {
+		r.loop.exitSliceFrame(frame)
 		_, pendingVal := r.newPrivateAwaitPromise(vm)
 		return pendingVal, nil
 	}
 	origin := r.loop.execScope
 	if origin.id == 0 && origin.hosts == nil {
+		r.loop.exitSliceFrame(frame)
 		return arg, nil
 	}
-	isolate := !checksResume || r.loop.mayShareBatch()
+	// On any non-error return from gateAwait, the awaiting async function is
+	// about to execute native OpAwait and suspend back to MoeJS's drainJobs.
+	// Synchronously pop any active inline slice frame before returning so
+	// execScope is always cleared before the next microtask runs.
+	// On a synchronous throw inside gateAwait (e.g. constructor getter), keep
+	// frame active so user catch runs with origin and outer finally pops it.
+	popFrameOnSuspend := func(v moejs.Value) (moejs.Value, error) {
+		r.loop.exitSliceFrame(frame)
+		return v, nil
+	}
+	isolate := !checksResume || frame == nil || r.loop.mayShareBatch()
 
 	var (
 		srcVal              moejs.Value
@@ -1359,7 +1397,7 @@ func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume boo
 
 	if !arg.IsObject() {
 		if !isolate {
-			return (&awaitCompletion{value: arg, restoreOrigin: true, origin: origin}).box(rlm), nil
+			return popFrameOnSuspend((&awaitCompletion{value: arg, inlineOrigin: true, ownerFrame: frame, origin: origin}).box(rlm))
 		}
 		alreadySettled = true
 		settledVal = arg
@@ -1372,7 +1410,7 @@ func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume boo
 		srcObj = nativePromise(res)
 		if !isolate && srcObj != nil {
 			if st, fv, ok := srcObj.PromiseResult(); ok && st == moejs.PromiseFulfilled {
-				return (&awaitCompletion{value: fv, restoreOrigin: true, origin: origin}).box(rlm), nil
+				return popFrameOnSuspend((&awaitCompletion{value: fv, inlineOrigin: true, ownerFrame: frame, origin: origin}).box(rlm))
 			}
 		}
 		r.shieldInternalPromise(vm, srcObj)
@@ -1383,7 +1421,7 @@ func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume boo
 			if r.isBuiltinPromiseCtor(ctorDesc.value) {
 				if !isolate {
 					if st, fv, ok := p.PromiseResult(); ok && st == moejs.PromiseFulfilled {
-						return (&awaitCompletion{value: fv, restoreOrigin: true, origin: origin}).box(rlm), nil
+						return popFrameOnSuspend((&awaitCompletion{value: fv, inlineOrigin: true, ownerFrame: frame, origin: origin}).box(rlm))
 					}
 				}
 				srcVal = arg
@@ -1400,7 +1438,7 @@ func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume boo
 				srcObj = nativePromise(res)
 				if !isolate && srcObj != nil {
 					if st, fv, ok := srcObj.PromiseResult(); ok && st == moejs.PromiseFulfilled {
-						return (&awaitCompletion{value: fv, restoreOrigin: true, origin: origin}).box(rlm), nil
+						return popFrameOnSuspend((&awaitCompletion{value: fv, inlineOrigin: true, ownerFrame: frame, origin: origin}).box(rlm))
 					}
 				}
 				if srcObj != nil && srcObj != p {
@@ -1416,7 +1454,7 @@ func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume boo
 			srcObj = nativePromise(res)
 			if !isolate && srcObj != nil {
 				if st, fv, ok := srcObj.PromiseResult(); ok && st == moejs.PromiseFulfilled {
-					return (&awaitCompletion{value: fv, restoreOrigin: true, origin: origin}).box(rlm), nil
+					return popFrameOnSuspend((&awaitCompletion{value: fv, inlineOrigin: true, ownerFrame: frame, origin: origin}).box(rlm))
 				}
 			}
 			if srcObj != nil && srcObj != p {
@@ -1431,7 +1469,7 @@ func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume boo
 			if r.isBuiltinPromiseCtor(ctorVal) {
 				if !isolate {
 					if st, fv, ok := p.PromiseResult(); ok && st == moejs.PromiseFulfilled {
-						return (&awaitCompletion{value: fv, restoreOrigin: true, origin: origin}).box(rlm), nil
+						return popFrameOnSuspend((&awaitCompletion{value: fv, inlineOrigin: true, ownerFrame: frame, origin: origin}).box(rlm))
 					}
 				}
 				srcVal = arg
@@ -1446,7 +1484,7 @@ func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume boo
 				srcObj = nativePromise(res)
 				if !isolate && srcObj != nil {
 					if st, fv, ok := srcObj.PromiseResult(); ok && st == moejs.PromiseFulfilled {
-						return (&awaitCompletion{value: fv, restoreOrigin: true, origin: origin}).box(rlm), nil
+						return popFrameOnSuspend((&awaitCompletion{value: fv, inlineOrigin: true, ownerFrame: frame, origin: origin}).box(rlm))
 					}
 				}
 				if srcObj != nil && srcObj != p {
@@ -1493,11 +1531,8 @@ func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume boo
 			// Single-turn fast path for synchronously-settled inputs (e.g. an already-
 			// rejected Promise): settle gatedObj inline in the current microtask drain
 			// to preserve exact native FIFO ordering relative to sibling .then() chains,
-			// while awaitCompletion restores origin and checks cancellation in guard.resume.
-			// Pending promises always settle in an isolated awaitJob so untracked peer
-			// continuations (e.g. dynamic eval waiting on the same host Promise) can
-			// never interleave before awaitExit clears execScope.
-			boxed := (&awaitCompletion{value: val, rejected: rejected, restoreOrigin: true, origin: origin}).box(rlm)
+			// using a single-use frame-bound awaitCompletion cleared synchronously on exit.
+			boxed := (&awaitCompletion{value: val, rejected: rejected, inlineOrigin: true, ownerFrame: frame, origin: origin}).box(rlm)
 			_ = rlm.SettlePromise(gatedObj, boxed, false)
 			return
 		}
@@ -1552,7 +1587,11 @@ func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume boo
 				if err == nil {
 					err = qErr
 				}
+				drainStackBase := len(r.loop.asyncStack)
 				err = rm.ReleaseJobs(err)
+				if len(r.loop.asyncStack) > drainStackBase {
+					r.loop.restoreScopeOnExit(drainStackBase, asyncScope{}, 0, 0)
+				}
 				if err != nil && !isSoftInterrupt(err) {
 					r.reportAsyncError(origin.id, err)
 				}
@@ -1576,11 +1615,11 @@ func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume boo
 		if _, err := r.subscribeTracked(rlm, moejs.Undefined(), []moejs.Value{tickSrc, objVal(okCb), moejs.Undefined()}); err != nil {
 			return moejs.Undefined(), err
 		}
-		return gatedVal, nil
+		return popFrameOnSuspend(gatedVal)
 	}
 
 	if srcObj == nil {
-		return arg, nil
+		return popFrameOnSuspend(arg)
 	}
 
 	if skipNativeThenOnSrc {
@@ -1598,7 +1637,7 @@ func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume boo
 			}
 			enqueueGatedSettlement(val, rejected)
 		})
-		return gatedVal, nil
+		return popFrameOnSuspend(gatedVal)
 	}
 
 	okCb := makeHostFunc(rlm, "awaitOk", 1, func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
@@ -1612,5 +1651,5 @@ func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume boo
 	if _, err := r.subscribeTracked(rlm, moejs.Undefined(), []moejs.Value{srcVal, objVal(okCb), objVal(failCb)}); err != nil {
 		return moejs.Undefined(), err
 	}
-	return gatedVal, nil
+	return popFrameOnSuspend(gatedVal)
 }

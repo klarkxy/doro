@@ -10,7 +10,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"weak"
 
 	"github.com/MoeForge/moejs"
 	moejsengine "github.com/MoeForge/moejs/engine"
@@ -153,7 +152,6 @@ type EventLoop struct {
 
 	nativeQueueMicrotask *moejs.Object
 	wrappedMicrotasks    map[*moejs.Object]struct{}
-	readyPromiseOrigins  map[weak.Pointer[moejs.Object]]asyncScope
 	publicPromiseCtor    *moejs.Object
 	publicSpeciesGetter  *moejs.Object
 	resolvedZero         *moejs.Object
@@ -200,27 +198,26 @@ func NewEventLoop(cfg EventLoopConfig) *EventLoop {
 	}
 
 	l := &EventLoop{
-		vm:                  vm,
-		realm:               realm,
-		maxCallStackSize:    maxStack,
-		memoryLimit:         cfg.MemoryLimit,
-		timers:              make(map[int64]*timerEntry),
-		liveScopes:          make(map[int64]*hostLifetime),
-		canceledScopes:      make(map[int64]struct{}),
-		activeInterrupts:    make(map[uint64]int64),
-		pendingInterrupts:   make(map[uint64]pendingInterrupt),
-		pendingSubs:         make(map[uint64]*pendingReaction),
-		wrappedMicrotasks:   make(map[*moejs.Object]struct{}),
-		readyPromiseOrigins: make(map[weak.Pointer[moejs.Object]]asyncScope),
-		wakeupCh:            make(chan struct{}, 1),
-		closingCh:           make(chan struct{}),
-		doneCh:              make(chan struct{}),
-		onTimerError:        cfg.OnTimerError,
-		onPromiseRejection:  cfg.OnPromiseRejection,
-		onJobComplete:       cfg.OnJobComplete,
-		onAsyncError:        cfg.OnAsyncError,
-		mapError:            cfg.MapError,
-		mapRejection:        cfg.MapRejection,
+		vm:                 vm,
+		realm:              realm,
+		maxCallStackSize:   maxStack,
+		memoryLimit:        cfg.MemoryLimit,
+		timers:             make(map[int64]*timerEntry),
+		liveScopes:         make(map[int64]*hostLifetime),
+		canceledScopes:     make(map[int64]struct{}),
+		activeInterrupts:   make(map[uint64]int64),
+		pendingInterrupts:  make(map[uint64]pendingInterrupt),
+		pendingSubs:        make(map[uint64]*pendingReaction),
+		wrappedMicrotasks:  make(map[*moejs.Object]struct{}),
+		wakeupCh:           make(chan struct{}, 1),
+		closingCh:          make(chan struct{}),
+		doneCh:             make(chan struct{}),
+		onTimerError:       cfg.OnTimerError,
+		onPromiseRejection: cfg.OnPromiseRejection,
+		onJobComplete:      cfg.OnJobComplete,
+		onAsyncError:       cfg.OnAsyncError,
+		mapError:           cfg.MapError,
+		mapRejection:       cfg.MapRejection,
 	}
 	if l.mapError == nil {
 		l.mapError = defaultMapLoopError
@@ -440,6 +437,91 @@ func (l *EventLoop) clearExecScopeForDrainOwner(ownerHint int64) {
 	l.inDrain = true
 	l.drainOwnerScope = owner
 	l.mu.Unlock()
+}
+
+// asyncSliceFrame tracks the active inline resumed slice of one private
+// AST-rewritten async function activation. Only the private engine await guard
+// (never globalThis["<doro:await>"]) can create, enter, or exit a frame, and
+// every exit path (next await, for-await, return, throw) clears execScope
+// synchronously before control returns to MoeJS's microtask drain.
+type asyncSliceFrame struct {
+	active      bool
+	prevExec    asyncScope
+	prevRunning int64
+	scopeID     int64
+	stackBase   int
+}
+
+func (l *EventLoop) enterSliceFrame(f *asyncSliceFrame, origin asyncScope) {
+	if f == nil || f.active {
+		return
+	}
+	f.stackBase = len(l.asyncStack)
+	f.prevExec = l.execScope
+	l.mu.Lock()
+	f.prevRunning = l.runningScope
+	l.runningScope = origin.id
+	l.execScope = origin
+	if f.prevRunning == 0 && origin.id > 0 {
+		l.releaseForeignScopedInterruptsLocked(origin.id)
+	}
+	l.mu.Unlock()
+	f.scopeID = origin.id
+	f.active = true
+	l.asyncStack = append(l.asyncStack, asyncScopeFrame{
+		prevExec:    f.prevExec,
+		prevRunning: f.prevRunning,
+		scope:       origin.id,
+	})
+}
+
+func (l *EventLoop) exitSliceFrame(f *asyncSliceFrame) {
+	if f == nil || !f.active {
+		return
+	}
+	f.active = false
+	l.restoreScopeOnExit(f.stackBase, f.prevExec, f.prevRunning, f.scopeID)
+}
+
+// releaseJobsIsolated clears execScope before draining MoeJS's microtask queue
+// and unwinds any asyncStack frames left behind if an uncatchable interrupt
+// aborted an inline async slice mid-drain.
+func (l *EventLoop) releaseJobsIsolated(ownerHint int64, callErr error) error {
+	stackBase := len(l.asyncStack)
+	l.clearExecScopeForDrainOwner(ownerHint)
+	err := l.realm.ReleaseJobs(callErr)
+	if len(l.asyncStack) > stackBase || l.execScope != (asyncScope{}) {
+		l.restoreScopeOnExit(stackBase, asyncScope{}, 0, 0)
+	}
+	return err
+}
+
+// runBracketed executes fn under HoldJobs() and, when outermost (CallDepth()==1),
+// drains any microtasks queued by fn with execScope cleared to unattributed
+// before restoring the caller's execution scope.
+func (l *EventLoop) runBracketed(fn func() error) (callErr, drainErr error) {
+	l.realm.HoldJobs()
+	callErr = fn()
+	if l.realm.CallDepth() == 1 {
+		prevExec := l.execScope
+		l.mu.Lock()
+		prevRunning := l.runningScope
+		prevInDrain := l.inDrain
+		prevDrainOwner := l.drainOwnerScope
+		l.mu.Unlock()
+
+		drainErr = l.releaseJobsIsolated(0, callErr)
+
+		l.execScope = prevExec
+		l.mu.Lock()
+		l.runningScope = prevRunning
+		l.inDrain = prevInDrain
+		l.drainOwnerScope = prevDrainOwner
+		l.mu.Unlock()
+		return callErr, drainErr
+	}
+	drainErr = l.realm.ReleaseJobs(callErr)
+	return callErr, drainErr
 }
 
 // EnterScope marks a foreground turn scope as live (in-flight, including while suspended on await).

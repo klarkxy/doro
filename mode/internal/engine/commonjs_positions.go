@@ -91,14 +91,23 @@ func mapCJSSyntaxError(filename string, lineCount int, err error) *EvalError {
 	}
 }
 
+const awaitFrameName = "<doro:frame>"
+
 // wrapCommonJSWithAwaitGuard wraps the validated CommonJS wrapper function in
 // an outer arrow factory `(<doro:await>) => (function(exports, require, module, __filename, __dirname) { ... })`
-// and routes every `await` and `for await` inside the module body through the
-// await guard parameter. Because the CommonJS function itself keeps its exact
-// 5 formal parameters, `arguments.length === 5 && this === exports` holds even
-// in strict mode, and because `arrowScope` is not in `fnLit.Scope.Parent`, even
-// a sloppy `with (proxy)` block inside the module cannot intercept `<doro:await>`.
+// and routes every `await`, `for await`, and async `return` inside the module
+// body through the private await guard parameter. Because the CommonJS function
+// itself keeps its exact 5 formal parameters, `arguments.length === 5 && this === exports`
+// holds even in strict mode, and because `arrowScope` is not in `fnLit.Scope.Parent`,
+// even a sloppy `with (proxy)` block or direct `eval` cannot intercept or read
+// `<doro:await>` or `<doro:frame>`.
 func wrapCommonJSWithAwaitGuard(parsed *syntax.Script, exprStmt *syntax.ExprStmt, fnLit *syntax.Function) {
+	wrapASTWithAwaitGuard(parsed, exprStmt, fnLit)
+}
+
+// wrapASTWithAwaitGuard is the shared AST await-guard and synchronous async
+// slice-framing pass used by both CompileTurn and compileCJSModule.
+func wrapASTWithAwaitGuard(parsed *syntax.Script, exprStmt *syntax.ExprStmt, fnLit *syntax.Function) {
 	guardBinding := &syntax.Binding{
 		Name:     awaitGuardName,
 		Kind:     syntax.BindParam,
@@ -131,23 +140,106 @@ func wrapCommonJSWithAwaitGuard(parsed *syntax.Script, exprStmt *syntax.ExprStmt
 	arrowScope.Func = arrow
 	arrowScope.Node = arrow
 
-	rewriteCJSStmtAwaits(fnLit.Body, guardBinding)
+	rewriteASTFuncAwaits(fnLit, guardBinding, false)
 	exprStmt.X = arrow
 }
 
-func guardCJSAwait(e *syntax.AwaitExpr, guardBinding *syntax.Binding) syntax.Expr {
+func wrapASTAwaitRet(expr syntax.Expr, guardBinding *syntax.Binding) syntax.Expr {
+	if expr == nil {
+		return nil
+	}
+	pos, end := expr.Range()
+	span := syntax.Span{Pos: pos, End: end}
+	return &syntax.CallExpr{
+		Span: span,
+		Callee: &syntax.MemberExpr{
+			Span:   span,
+			Object: &syntax.Ident{Span: span, Name: awaitGuardName, Binding: guardBinding},
+			Prop:   &syntax.Ident{Span: span, Name: "ret"},
+		},
+		Args: []syntax.Expr{expr},
+	}
+}
+
+func wrapStmtsWithAsyncSliceFrame(span syntax.Span, body []syntax.Stmt, guardBinding, frameBinding *syntax.Binding) *syntax.BlockStmt {
+	anchor := syntax.Span{Pos: span.Pos, End: span.Pos}
+	frameScope := &syntax.Scope{
+		Kind:     syntax.ScopeBlock,
+		Bindings: []*syntax.Binding{frameBinding},
+	}
+	frameBinding.Scope = frameScope
+
+	enterDecl := &syntax.VarDecl{
+		Span: anchor,
+		Kind: syntax.DeclConst,
+		Decls: []*syntax.Declarator{
+			{
+				Span:   anchor,
+				Target: &syntax.Ident{Span: anchor, Name: awaitFrameName, Binding: frameBinding},
+				Init: &syntax.CallExpr{
+					Span: anchor,
+					Callee: &syntax.MemberExpr{
+						Span:   anchor,
+						Object: &syntax.Ident{Span: anchor, Name: awaitGuardName, Binding: guardBinding},
+						Prop:   &syntax.Ident{Span: anchor, Name: "enter"},
+					},
+				},
+			},
+		},
+	}
+	exitStmt := &syntax.ExprStmt{
+		Span: anchor,
+		X: &syntax.CallExpr{
+			Span: anchor,
+			Callee: &syntax.MemberExpr{
+				Span:   anchor,
+				Object: &syntax.Ident{Span: anchor, Name: awaitGuardName, Binding: guardBinding},
+				Prop:   &syntax.Ident{Span: anchor, Name: "exit"},
+			},
+			Args: []syntax.Expr{
+				&syntax.Ident{Span: anchor, Name: awaitFrameName, Binding: frameBinding},
+			},
+		},
+	}
+	tryStmt := &syntax.TryStmt{
+		Span: span,
+		Block: &syntax.BlockStmt{
+			Span:  span,
+			Scope: nil, // keep user bindings in fn.Scope / fn.Body.Scope untouched
+			Body:  body,
+		},
+		Finalizer: &syntax.BlockStmt{
+			Span:  anchor,
+			Scope: nil,
+			Body:  []syntax.Stmt{exitStmt},
+		},
+	}
+	return &syntax.BlockStmt{
+		Span:  span,
+		Scope: frameScope,
+		Body:  []syntax.Stmt{enterDecl, tryStmt},
+	}
+}
+
+func guardASTAwait(e *syntax.AwaitExpr, guardBinding, frameBinding *syntax.Binding) syntax.Expr {
 	pos, end := e.X.Range()
 	span := syntax.Span{Pos: pos, End: end}
 	guardRef := func() *syntax.Ident {
 		return &syntax.Ident{Span: span, Name: awaitGuardName, Binding: guardBinding}
 	}
+	gateArgs := []syntax.Expr{
+		e.X,
+		&syntax.BoolLit{Span: span, Value: true},
+	}
+	resumeArgs := []syntax.Expr{e}
+	if frameBinding != nil {
+		gateArgs = append(gateArgs, &syntax.Ident{Span: span, Name: awaitFrameName, Binding: frameBinding})
+		resumeArgs = append(resumeArgs, &syntax.Ident{Span: span, Name: awaitFrameName, Binding: frameBinding})
+	}
 	e.X = &syntax.CallExpr{
 		Span:   span,
 		Callee: guardRef(),
-		Args: []syntax.Expr{
-			e.X,
-			&syntax.BoolLit{Span: span, Value: true},
-		},
+		Args:   gateArgs,
 	}
 	resumeCall := &syntax.CallExpr{
 		Span: span,
@@ -156,7 +248,7 @@ func guardCJSAwait(e *syntax.AwaitExpr, guardBinding *syntax.Binding) syntax.Exp
 			Object: guardRef(),
 			Prop:   &syntax.Ident{Span: span, Name: "resume"},
 		},
-		Args: []syntax.Expr{e},
+		Args: resumeArgs,
 	}
 	suspendAwait := &syntax.AwaitExpr{
 		Span: e.Span,
@@ -176,7 +268,7 @@ func guardCJSAwait(e *syntax.AwaitExpr, guardBinding *syntax.Binding) syntax.Exp
 	}
 }
 
-func rewriteCJSStmtAwaits(stmt syntax.Stmt, guardBinding *syntax.Binding) {
+func rewriteASTStmtAwaits(stmt syntax.Stmt, guardBinding, frameBinding *syntax.Binding, inAsync, inWith bool) {
 	if stmt == nil {
 		return
 	}
@@ -186,75 +278,82 @@ func rewriteCJSStmtAwaits(stmt syntax.Stmt, guardBinding *syntax.Binding) {
 			return
 		}
 		for _, child := range s.Body {
-			rewriteCJSStmtAwaits(child, guardBinding)
+			rewriteASTStmtAwaits(child, guardBinding, frameBinding, inAsync, inWith)
 		}
 	case *syntax.ExprStmt:
 		if s == nil {
 			return
 		}
-		s.X = rewriteCJSExprAwaits(s.X, guardBinding)
+		s.X = rewriteASTExprAwaits(s.X, guardBinding, frameBinding, inWith)
 	case *syntax.ReturnStmt:
 		if s == nil {
 			return
 		}
-		s.Result = rewriteCJSExprAwaits(s.Result, guardBinding)
+		s.Result = rewriteASTExprAwaits(s.Result, guardBinding, frameBinding, inWith)
+		if inAsync && s.Result != nil {
+			s.Result = wrapASTAwaitRet(s.Result, guardBinding)
+		}
 	case *syntax.ThrowStmt:
 		if s == nil {
 			return
 		}
-		s.X = rewriteCJSExprAwaits(s.X, guardBinding)
+		s.X = rewriteASTExprAwaits(s.X, guardBinding, frameBinding, inWith)
 	case *syntax.VarDecl:
 		if s == nil {
 			return
 		}
 		for _, d := range s.Decls {
-			rewriteCJSPatternAwaits(d.Target, guardBinding)
-			d.Init = rewriteCJSExprAwaits(d.Init, guardBinding)
+			rewriteASTPatternAwaits(d.Target, guardBinding, frameBinding, inWith)
+			d.Init = rewriteASTExprAwaits(d.Init, guardBinding, frameBinding, inWith)
 		}
 	case *syntax.FuncDecl:
 		if s == nil {
 			return
 		}
-		rewriteCJSFuncAwaits(s.Func, guardBinding)
+		rewriteASTFuncAwaits(s.Func, guardBinding, inWith)
 	case *syntax.ClassDecl:
 		if s == nil {
 			return
 		}
-		rewriteCJSClassAwaits(s.Class, guardBinding)
+		rewriteASTClassAwaits(s.Class, guardBinding, frameBinding, inWith)
 	case *syntax.IfStmt:
 		if s == nil {
 			return
 		}
-		s.Cond = rewriteCJSExprAwaits(s.Cond, guardBinding)
-		rewriteCJSStmtAwaits(s.Then, guardBinding)
-		rewriteCJSStmtAwaits(s.Else, guardBinding)
+		s.Cond = rewriteASTExprAwaits(s.Cond, guardBinding, frameBinding, inWith)
+		rewriteASTStmtAwaits(s.Then, guardBinding, frameBinding, inAsync, inWith)
+		rewriteASTStmtAwaits(s.Else, guardBinding, frameBinding, inAsync, inWith)
 	case *syntax.ForStmt:
 		if s == nil {
 			return
 		}
 		switch init := s.Init.(type) {
 		case syntax.Stmt:
-			rewriteCJSStmtAwaits(init, guardBinding)
+			rewriteASTStmtAwaits(init, guardBinding, frameBinding, inAsync, inWith)
 		case syntax.Expr:
-			s.Init = rewriteCJSExprAwaits(init, guardBinding)
+			s.Init = rewriteASTExprAwaits(init, guardBinding, frameBinding, inWith)
 		}
-		s.Cond = rewriteCJSExprAwaits(s.Cond, guardBinding)
-		s.Update = rewriteCJSExprAwaits(s.Update, guardBinding)
-		rewriteCJSStmtAwaits(s.Body, guardBinding)
+		s.Cond = rewriteASTExprAwaits(s.Cond, guardBinding, frameBinding, inWith)
+		s.Update = rewriteASTExprAwaits(s.Update, guardBinding, frameBinding, inWith)
+		rewriteASTStmtAwaits(s.Body, guardBinding, frameBinding, inAsync, inWith)
 	case *syntax.ForInOfStmt:
 		if s == nil {
 			return
 		}
 		switch left := s.Left.(type) {
 		case syntax.Stmt:
-			rewriteCJSStmtAwaits(left, guardBinding)
+			rewriteASTStmtAwaits(left, guardBinding, frameBinding, inAsync, inWith)
 		case syntax.Pattern:
-			rewriteCJSPatternAwaits(left, guardBinding)
+			rewriteASTPatternAwaits(left, guardBinding, frameBinding, inWith)
 		}
-		s.Right = rewriteCJSExprAwaits(s.Right, guardBinding)
+		s.Right = rewriteASTExprAwaits(s.Right, guardBinding, frameBinding, inWith)
 		if s.Await && s.Right != nil {
 			pos, end := s.Right.Range()
 			span := syntax.Span{Pos: pos, End: end}
+			iterArgs := []syntax.Expr{s.Right}
+			if frameBinding != nil {
+				iterArgs = append(iterArgs, &syntax.Ident{Span: span, Name: awaitFrameName, Binding: frameBinding})
+			}
 			s.Right = &syntax.CallExpr{
 				Span: span,
 				Callee: &syntax.MemberExpr{
@@ -262,31 +361,31 @@ func rewriteCJSStmtAwaits(stmt syntax.Stmt, guardBinding *syntax.Binding) {
 					Object: &syntax.Ident{Span: span, Name: awaitGuardName, Binding: guardBinding},
 					Prop:   &syntax.Ident{Span: span, Name: "iter"},
 				},
-				Args: []syntax.Expr{s.Right},
+				Args: iterArgs,
 			}
 		}
-		rewriteCJSStmtAwaits(s.Body, guardBinding)
+		rewriteASTStmtAwaits(s.Body, guardBinding, frameBinding, inAsync, inWith)
 	case *syntax.WhileStmt:
 		if s == nil {
 			return
 		}
-		s.Cond = rewriteCJSExprAwaits(s.Cond, guardBinding)
-		rewriteCJSStmtAwaits(s.Body, guardBinding)
+		s.Cond = rewriteASTExprAwaits(s.Cond, guardBinding, frameBinding, inWith)
+		rewriteASTStmtAwaits(s.Body, guardBinding, frameBinding, inAsync, inWith)
 	case *syntax.DoWhileStmt:
 		if s == nil {
 			return
 		}
-		rewriteCJSStmtAwaits(s.Body, guardBinding)
-		s.Cond = rewriteCJSExprAwaits(s.Cond, guardBinding)
+		rewriteASTStmtAwaits(s.Body, guardBinding, frameBinding, inAsync, inWith)
+		s.Cond = rewriteASTExprAwaits(s.Cond, guardBinding, frameBinding, inWith)
 	case *syntax.SwitchStmt:
 		if s == nil {
 			return
 		}
-		s.Disc = rewriteCJSExprAwaits(s.Disc, guardBinding)
+		s.Disc = rewriteASTExprAwaits(s.Disc, guardBinding, frameBinding, inWith)
 		for _, c := range s.Cases {
-			c.Test = rewriteCJSExprAwaits(c.Test, guardBinding)
+			c.Test = rewriteASTExprAwaits(c.Test, guardBinding, frameBinding, inWith)
 			for _, child := range c.Body {
-				rewriteCJSStmtAwaits(child, guardBinding)
+				rewriteASTStmtAwaits(child, guardBinding, frameBinding, inAsync, inWith)
 			}
 		}
 	case *syntax.TryStmt:
@@ -294,60 +393,105 @@ func rewriteCJSStmtAwaits(stmt syntax.Stmt, guardBinding *syntax.Binding) {
 			return
 		}
 		if s.Block != nil {
-			rewriteCJSStmtAwaits(s.Block, guardBinding)
+			rewriteASTStmtAwaits(s.Block, guardBinding, frameBinding, inAsync, inWith)
 		}
-		rewriteCJSPatternAwaits(s.Param, guardBinding)
+		rewriteASTPatternAwaits(s.Param, guardBinding, frameBinding, inWith)
 		if s.Handler != nil {
-			rewriteCJSStmtAwaits(s.Handler, guardBinding)
+			rewriteASTStmtAwaits(s.Handler, guardBinding, frameBinding, inAsync, inWith)
 		}
 		if s.Finalizer != nil {
-			rewriteCJSStmtAwaits(s.Finalizer, guardBinding)
+			rewriteASTStmtAwaits(s.Finalizer, guardBinding, frameBinding, inAsync, inWith)
 		}
 	case *syntax.WithStmt:
 		if s == nil {
 			return
 		}
-		s.Object = rewriteCJSExprAwaits(s.Object, guardBinding)
-		rewriteCJSStmtAwaits(s.Body, guardBinding)
+		s.Object = rewriteASTExprAwaits(s.Object, guardBinding, frameBinding, inWith)
+		rewriteASTStmtAwaits(s.Body, guardBinding, frameBinding, inAsync, true)
 	case *syntax.LabeledStmt:
 		if s == nil {
 			return
 		}
-		rewriteCJSStmtAwaits(s.Body, guardBinding)
+		rewriteASTStmtAwaits(s.Body, guardBinding, frameBinding, inAsync, inWith)
 	}
 }
 
-func rewriteCJSFuncAwaits(fn *syntax.Function, guardBinding *syntax.Binding) {
+func rewriteASTFuncAwaits(fn *syntax.Function, guardBinding *syntax.Binding, inWith bool) {
 	if fn == nil {
 		return
 	}
 	for _, p := range fn.Params {
-		rewriteCJSPatternAwaits(p, guardBinding)
+		rewriteASTPatternAwaits(p, guardBinding, nil, inWith)
 	}
-	rewriteCJSPatternAwaits(fn.Rest, guardBinding)
+	rewriteASTPatternAwaits(fn.Rest, guardBinding, nil, inWith)
+
+	isAsyncNonGen := fn.IsAsync && !fn.IsGenerator
+	var frameBinding *syntax.Binding
+	if isAsyncNonGen {
+		hasDirect := (fn.Body != nil && containsDirectAwaitOrForAwait(fn.Body)) ||
+			(fn.ExprBody != nil && containsDirectAwaitOrForAwait(fn.ExprBody))
+		if hasDirect {
+			frameBinding = &syntax.Binding{
+				Name: awaitFrameName,
+				Kind: syntax.BindConst,
+			}
+		}
+	}
+
 	if fn.Body != nil {
-		rewriteCJSStmtAwaits(fn.Body, guardBinding)
+		rewriteASTStmtAwaits(fn.Body, guardBinding, frameBinding, isAsyncNonGen, inWith)
+		if frameBinding != nil {
+			fn.Body.Body = []syntax.Stmt{
+				wrapStmtsWithAsyncSliceFrame(fn.Body.Span, fn.Body.Body, guardBinding, frameBinding),
+			}
+		}
+		return
 	}
-	fn.ExprBody = rewriteCJSExprAwaits(fn.ExprBody, guardBinding)
+	if fn.ExprBody != nil {
+		rewritten := rewriteASTExprAwaits(fn.ExprBody, guardBinding, frameBinding, inWith)
+		if isAsyncNonGen {
+			rewritten = wrapASTAwaitRet(rewritten, guardBinding)
+		}
+		if frameBinding != nil {
+			pos, end := fn.ExprBody.Range()
+			exprSpan := syntax.Span{Pos: pos, End: end}
+			retStmt := &syntax.ReturnStmt{
+				Span:   exprSpan,
+				Result: rewritten,
+			}
+			fn.Body = &syntax.BlockStmt{
+				Span:  exprSpan,
+				Scope: nil,
+				Body: []syntax.Stmt{
+					wrapStmtsWithAsyncSliceFrame(exprSpan, []syntax.Stmt{retStmt}, guardBinding, frameBinding),
+				},
+			}
+			fn.ExprBody = nil
+		} else {
+			fn.ExprBody = rewritten
+		}
+	}
 }
 
-func rewriteCJSClassAwaits(cls *syntax.Class, guardBinding *syntax.Binding) {
+func rewriteASTClassAwaits(cls *syntax.Class, guardBinding, outerFrameBinding *syntax.Binding, inWith bool) {
 	if cls == nil {
 		return
 	}
-	cls.Super = rewriteCJSExprAwaits(cls.Super, guardBinding)
+	cls.Super = rewriteASTExprAwaits(cls.Super, guardBinding, outerFrameBinding, inWith)
 	for _, m := range cls.Members {
 		if m.Computed {
-			m.Key = rewriteCJSExprAwaits(m.Key, guardBinding)
+			m.Key = rewriteASTExprAwaits(m.Key, guardBinding, outerFrameBinding, inWith)
 		}
-		m.Value = rewriteCJSExprAwaits(m.Value, guardBinding)
+		// Class field initializers and static blocks cannot directly await;
+		// method values (*syntax.Function) recurse with their own frame.
+		m.Value = rewriteASTExprAwaits(m.Value, guardBinding, nil, inWith)
 		if m.Body != nil {
-			rewriteCJSStmtAwaits(m.Body, guardBinding)
+			rewriteASTStmtAwaits(m.Body, guardBinding, nil, false, inWith)
 		}
 	}
 }
 
-func rewriteCJSPatternAwaits(pat syntax.Pattern, guardBinding *syntax.Binding) {
+func rewriteASTPatternAwaits(pat syntax.Pattern, guardBinding, frameBinding *syntax.Binding, inWith bool) {
 	if pat == nil {
 		return
 	}
@@ -355,110 +499,129 @@ func rewriteCJSPatternAwaits(pat syntax.Pattern, guardBinding *syntax.Binding) {
 	case *syntax.ObjectPattern:
 		for _, prop := range p.Props {
 			if prop.Computed {
-				prop.Key = rewriteCJSExprAwaits(prop.Key, guardBinding)
+				prop.Key = rewriteASTExprAwaits(prop.Key, guardBinding, frameBinding, inWith)
 			}
-			rewriteCJSPatternAwaits(prop.Value, guardBinding)
+			rewriteASTPatternAwaits(prop.Value, guardBinding, frameBinding, inWith)
 		}
-		rewriteCJSPatternAwaits(p.Rest, guardBinding)
+		rewriteASTPatternAwaits(p.Rest, guardBinding, frameBinding, inWith)
 	case *syntax.ArrayPattern:
 		for _, el := range p.Elems {
-			rewriteCJSPatternAwaits(el, guardBinding)
+			rewriteASTPatternAwaits(el, guardBinding, frameBinding, inWith)
 		}
-		rewriteCJSPatternAwaits(p.Rest, guardBinding)
+		rewriteASTPatternAwaits(p.Rest, guardBinding, frameBinding, inWith)
 	case *syntax.AssignPattern:
-		rewriteCJSPatternAwaits(p.Target, guardBinding)
-		p.Default = rewriteCJSExprAwaits(p.Default, guardBinding)
+		rewriteASTPatternAwaits(p.Target, guardBinding, frameBinding, inWith)
+		p.Default = rewriteASTExprAwaits(p.Default, guardBinding, frameBinding, inWith)
 	case *syntax.MemberExpr:
-		p.Object = rewriteCJSExprAwaits(p.Object, guardBinding)
+		p.Object = rewriteASTExprAwaits(p.Object, guardBinding, frameBinding, inWith)
 		if p.Computed {
-			p.Prop = rewriteCJSExprAwaits(p.Prop, guardBinding)
+			p.Prop = rewriteASTExprAwaits(p.Prop, guardBinding, frameBinding, inWith)
 		}
 	case *syntax.CallExpr:
-		p.Callee = rewriteCJSExprAwaits(p.Callee, guardBinding)
+		p.Callee = rewriteASTExprAwaits(p.Callee, guardBinding, frameBinding, inWith)
 		for i, arg := range p.Args {
-			p.Args[i] = rewriteCJSExprAwaits(arg, guardBinding)
+			p.Args[i] = rewriteASTExprAwaits(arg, guardBinding, frameBinding, inWith)
 		}
 	}
 }
 
-func rewriteCJSExprAwaits(expr syntax.Expr, guardBinding *syntax.Binding) syntax.Expr {
+func rewriteASTExprAwaits(expr syntax.Expr, guardBinding, frameBinding *syntax.Binding, inWith bool) syntax.Expr {
 	if expr == nil {
 		return nil
 	}
 	switch e := expr.(type) {
 	case *syntax.Function:
-		rewriteCJSFuncAwaits(e, guardBinding)
+		rewriteASTFuncAwaits(e, guardBinding, inWith)
 	case *syntax.Class:
-		rewriteCJSClassAwaits(e, guardBinding)
+		rewriteASTClassAwaits(e, guardBinding, frameBinding, inWith)
 	case *syntax.AwaitExpr:
-		e.X = rewriteCJSExprAwaits(e.X, guardBinding)
-		return guardCJSAwait(e, guardBinding)
+		e.X = rewriteASTExprAwaits(e.X, guardBinding, frameBinding, inWith)
+		return guardASTAwait(e, guardBinding, frameBinding)
 	case *syntax.YieldExpr:
-		e.X = rewriteCJSExprAwaits(e.X, guardBinding)
+		e.X = rewriteASTExprAwaits(e.X, guardBinding, frameBinding, inWith)
 	case *syntax.UnaryExpr:
-		e.X = rewriteCJSExprAwaits(e.X, guardBinding)
+		e.X = rewriteASTExprAwaits(e.X, guardBinding, frameBinding, inWith)
 	case *syntax.UpdateExpr:
-		e.X = rewriteCJSExprAwaits(e.X, guardBinding)
+		e.X = rewriteASTExprAwaits(e.X, guardBinding, frameBinding, inWith)
 	case *syntax.BinaryExpr:
-		e.X = rewriteCJSExprAwaits(e.X, guardBinding)
-		e.Y = rewriteCJSExprAwaits(e.Y, guardBinding)
+		e.X = rewriteASTExprAwaits(e.X, guardBinding, frameBinding, inWith)
+		e.Y = rewriteASTExprAwaits(e.Y, guardBinding, frameBinding, inWith)
 	case *syntax.LogicalExpr:
-		e.X = rewriteCJSExprAwaits(e.X, guardBinding)
-		e.Y = rewriteCJSExprAwaits(e.Y, guardBinding)
+		e.X = rewriteASTExprAwaits(e.X, guardBinding, frameBinding, inWith)
+		e.Y = rewriteASTExprAwaits(e.Y, guardBinding, frameBinding, inWith)
 	case *syntax.AssignExpr:
-		rewriteCJSPatternAwaits(e.Target, guardBinding)
-		e.Value = rewriteCJSExprAwaits(e.Value, guardBinding)
+		rewriteASTPatternAwaits(e.Target, guardBinding, frameBinding, inWith)
+		e.Value = rewriteASTExprAwaits(e.Value, guardBinding, frameBinding, inWith)
 	case *syntax.CondExpr:
-		e.Test = rewriteCJSExprAwaits(e.Test, guardBinding)
-		e.Cons = rewriteCJSExprAwaits(e.Cons, guardBinding)
-		e.Alt = rewriteCJSExprAwaits(e.Alt, guardBinding)
+		e.Test = rewriteASTExprAwaits(e.Test, guardBinding, frameBinding, inWith)
+		e.Cons = rewriteASTExprAwaits(e.Cons, guardBinding, frameBinding, inWith)
+		e.Alt = rewriteASTExprAwaits(e.Alt, guardBinding, frameBinding, inWith)
 	case *syntax.SeqExpr:
 		for i, item := range e.Exprs {
-			e.Exprs[i] = rewriteCJSExprAwaits(item, guardBinding)
+			e.Exprs[i] = rewriteASTExprAwaits(item, guardBinding, frameBinding, inWith)
 		}
 	case *syntax.CallExpr:
-		e.Callee = rewriteCJSExprAwaits(e.Callee, guardBinding)
+		e.Callee = rewriteASTExprAwaits(e.Callee, guardBinding, frameBinding, inWith)
 		for i, arg := range e.Args {
-			e.Args[i] = rewriteCJSExprAwaits(arg, guardBinding)
+			e.Args[i] = rewriteASTExprAwaits(arg, guardBinding, frameBinding, inWith)
+		}
+		if !inWith && isDirectEvalCall(e) {
+			calleeIdent := e.Callee.(*syntax.Ident)
+			arg0Pos, arg0End := e.Args[0].Range()
+			arg0Span := syntax.Span{Pos: arg0Pos, End: arg0End}
+			evalRef := &syntax.Ident{
+				Span:    calleeIdent.Span,
+				Name:    calleeIdent.Name,
+				Binding: calleeIdent.Binding,
+			}
+			e.Args[0] = &syntax.CallExpr{
+				Span: arg0Span,
+				Callee: &syntax.MemberExpr{
+					Span:   arg0Span,
+					Object: &syntax.Ident{Span: arg0Span, Name: awaitGuardName, Binding: guardBinding},
+					Prop:   &syntax.Ident{Span: arg0Span, Name: "rewriteEval"},
+				},
+				Args: []syntax.Expr{evalRef, e.Args[0]},
+			}
 		}
 	case *syntax.NewExpr:
-		e.Callee = rewriteCJSExprAwaits(e.Callee, guardBinding)
+		e.Callee = rewriteASTExprAwaits(e.Callee, guardBinding, frameBinding, inWith)
 		for i, arg := range e.Args {
-			e.Args[i] = rewriteCJSExprAwaits(arg, guardBinding)
+			e.Args[i] = rewriteASTExprAwaits(arg, guardBinding, frameBinding, inWith)
 		}
 	case *syntax.MemberExpr:
-		e.Object = rewriteCJSExprAwaits(e.Object, guardBinding)
+		e.Object = rewriteASTExprAwaits(e.Object, guardBinding, frameBinding, inWith)
 		if e.Computed {
-			e.Prop = rewriteCJSExprAwaits(e.Prop, guardBinding)
+			e.Prop = rewriteASTExprAwaits(e.Prop, guardBinding, frameBinding, inWith)
 		}
 	case *syntax.OptChain:
-		e.X = rewriteCJSExprAwaits(e.X, guardBinding)
+		e.X = rewriteASTExprAwaits(e.X, guardBinding, frameBinding, inWith)
 	case *syntax.SpreadElem:
-		e.X = rewriteCJSExprAwaits(e.X, guardBinding)
+		e.X = rewriteASTExprAwaits(e.X, guardBinding, frameBinding, inWith)
 	case *syntax.ArrayLit:
 		for i, item := range e.Elems {
-			e.Elems[i] = rewriteCJSExprAwaits(item, guardBinding)
+			e.Elems[i] = rewriteASTExprAwaits(item, guardBinding, frameBinding, inWith)
 		}
 	case *syntax.ObjectLit:
 		for _, prop := range e.Props {
 			if prop.Computed {
-				prop.Key = rewriteCJSExprAwaits(prop.Key, guardBinding)
+				prop.Key = rewriteASTExprAwaits(prop.Key, guardBinding, frameBinding, inWith)
 			}
-			prop.Value = rewriteCJSExprAwaits(prop.Value, guardBinding)
+			prop.Value = rewriteASTExprAwaits(prop.Value, guardBinding, frameBinding, inWith)
 		}
 	case *syntax.TemplateLit:
 		for i, item := range e.Exprs {
-			e.Exprs[i] = rewriteCJSExprAwaits(item, guardBinding)
+			e.Exprs[i] = rewriteASTExprAwaits(item, guardBinding, frameBinding, inWith)
 		}
 	case *syntax.TaggedTemplate:
-		e.Tag = rewriteCJSExprAwaits(e.Tag, guardBinding)
+		e.Tag = rewriteASTExprAwaits(e.Tag, guardBinding, frameBinding, inWith)
 		if e.Quasi != nil {
 			for i, item := range e.Quasi.Exprs {
-				e.Quasi.Exprs[i] = rewriteCJSExprAwaits(item, guardBinding)
+				e.Quasi.Exprs[i] = rewriteASTExprAwaits(item, guardBinding, frameBinding, inWith)
 			}
 		}
 	case *syntax.ImportCall:
-		e.Source = rewriteCJSExprAwaits(e.Source, guardBinding)
+		e.Source = rewriteASTExprAwaits(e.Source, guardBinding, frameBinding, inWith)
 	}
 	return expr
 }

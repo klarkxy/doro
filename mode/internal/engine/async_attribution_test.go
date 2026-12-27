@@ -552,20 +552,20 @@ func installRawScopeRecorder(t *testing.T, rt *Runtime, trace *[]scopeTraceEntry
 	}
 }
 
-// TestCrossTurnAttribution_DynamicEvalUnattributedIsolation verifies the CRITICAL
-// security invariant: untracked native `await` continuations inside dynamic `eval`
-// (including adversarial custom thenables) MUST run unattributed (id==0, hosts==nil)
-// and NEVER borrow the settling turn's authorization, while explicit `.then` inside
-// `eval` still captures the registering turn's scope.
+// TestCrossTurnAttribution_DynamicEvalUnattributedIsolation verifies both halves
+// of the dynamic eval security invariant:
+//   - Direct `eval(...)` is AST-rewritten at the call site to capture its own
+//     registering turn (Turn 1, NEVER borrowing Turn 2!).
+//   - Untracked native `await` continuations inside indirect `(0, eval)` and
+//     `new Function` MUST run unattributed (id==0, hosts==nil) and NEVER borrow
+//     the settling turn's authorization.
 func TestCrossTurnAttribution_DynamicEvalUnattributedIsolation(t *testing.T) {
 	r, trace, mu, guardedCalls := installScopeProbe(t, RuntimeOptions{})
 	defer r.Close()
 	installRawScopeRecorder(t, r, trace, mu)
 
-	// Turn 1: create dynamic eval native awaits (on shared Promise, custom thenable, and sleep)
-	// plus an explicit `.then` inside eval. Uses raw `__recordScope` to observe raw execScope
-	// without tripping HostFunc admission checks, and `probe.guarded` (real HostFunc) to assert
-	// unattributed host dispatch is rejected with 0 Go invocations.
+	// Turn 1: create indirect (0, eval) and new Function untracked native awaits
+	// alongside rewritten direct eval awaits and explicit .then inside eval.
 	mustEval(t, r, `
 		const probe = require("probe");
 		let releaseShared, triggerCustom;
@@ -574,18 +574,21 @@ func TestCrossTurnAttribution_DynamicEvalUnattributedIsolation(t *testing.T) {
 		const sleepP = sleep(10);
 		const evalResults = {};
 
-		// Untracked native await on shared Promise inside dynamic eval.
-		const evalShared = eval("(async () => { await shared; evalResults.sharedScope = __recordScope('eval-shared'); try { probe.guarded('eval-shared'); evalResults.sharedGuarded = 'allowed'; } catch (e) { evalResults.sharedGuarded = 'rejected'; } })()");
+		// Untracked native await on shared Promise inside indirect (0, eval).
+		const evalShared = (0, eval)("(async (p, probe, evalResults) => { await p; evalResults.sharedScope = __recordScope('eval-shared'); try { probe.guarded('eval-shared'); evalResults.sharedGuarded = 'allowed'; } catch (e) { evalResults.sharedGuarded = 'rejected'; } })")(shared, probe, evalResults);
 
-		// Adversarial untracked native await on custom thenable inside dynamic eval.
-		const evalCustom = eval("(async () => { await customThenable; evalResults.customScope = __recordScope('eval-custom'); try { probe.guarded('eval-custom'); evalResults.customGuarded = 'allowed'; } catch (e) { evalResults.customGuarded = 'rejected'; } })()");
+		// Adversarial untracked native await on custom thenable inside indirect (0, eval).
+		const evalCustom = (0, eval)("(async (t, probe, evalResults) => { await t; evalResults.customScope = __recordScope('eval-custom'); try { probe.guarded('eval-custom'); evalResults.customGuarded = 'allowed'; } catch (e) { evalResults.customGuarded = 'rejected'; } })")(customThenable, probe, evalResults);
 
 		// Dynamic Function constructor untracked native await on shared Promise.
 		const dynFn = new Function("p", "probe", "evalResults", "return (async () => { await p; evalResults.fnScope = __recordScope('fn-shared'); try { probe.guarded('fn-shared'); evalResults.fnGuarded = 'allowed'; } catch (e) { evalResults.fnGuarded = 'rejected'; } })()");
 		const evalDynFn = dynFn(shared, probe, evalResults);
 
-		// Untracked native await on sleep inside dynamic eval.
-		const evalSleep = eval("(async () => { await sleepP; evalResults.sleepScope = __recordScope('eval-sleep'); try { probe.guarded('eval-sleep'); evalResults.sleepGuarded = 'allowed'; } catch (e) { evalResults.sleepGuarded = 'rejected'; } })()");
+		// Untracked native await on sleep inside indirect (0, eval).
+		const evalSleep = (0, eval)("(async (p, probe, evalResults) => { await p; evalResults.sleepScope = __recordScope('eval-sleep'); try { probe.guarded('eval-sleep'); evalResults.sleepGuarded = 'allowed'; } catch (e) { evalResults.sleepGuarded = 'rejected'; } })")(sleepP, probe, evalResults);
+
+		// Direct eval await is AST-rewritten -> captures registering Turn 1 (never Turn 2)!
+		const evalDirect = eval("(async () => { await shared; evalResults.directScope = __recordScope('eval-direct'); evalResults.directGuarded = probe.guarded('eval-direct'); })()");
 
 		// Explicit .then inside dynamic eval goes through wrapped Promise.prototype.then -> Turn 1!
 		const evalExplicitThen = eval("shared.then(() => { evalResults.thenScope = __recordScope('eval-then'); evalResults.thenGuarded = probe.guarded('eval-then'); })");
@@ -597,7 +600,7 @@ func TestCrossTurnAttribution_DynamicEvalUnattributedIsolation(t *testing.T) {
 		(async () => { await 0; })();
 		releaseShared("ok");
 		triggerCustom("pwn");
-		await Promise.all([evalShared, evalCustom, evalDynFn, evalSleep, evalExplicitThen]);
+		await Promise.all([evalShared, evalCustom, evalDynFn, evalSleep, evalDirect, evalExplicitThen]);
 		const turn2Guarded = probe.guarded("turn2-self");
 		({
 			sharedScope: evalResults.sharedScope,
@@ -608,6 +611,8 @@ func TestCrossTurnAttribution_DynamicEvalUnattributedIsolation(t *testing.T) {
 			fnGuarded: evalResults.fnGuarded,
 			sleepScope: evalResults.sleepScope,
 			sleepGuarded: evalResults.sleepGuarded,
+			directScope: evalResults.directScope,
+			directGuarded: evalResults.directGuarded,
 			thenScope: evalResults.thenScope,
 			thenGuarded: evalResults.thenGuarded,
 			turn2Guarded,
@@ -615,35 +620,38 @@ func TestCrossTurnAttribution_DynamicEvalUnattributedIsolation(t *testing.T) {
 	`, nil)
 
 	m := res.Value.(map[string]any)
-	// Untracked native awaits inside dynamic eval / Function MUST be unattributed (scope 0) and rejected!
+	// Untracked native awaits inside indirect (0, eval) / Function MUST be unattributed (scope 0) and rejected!
 	if m["sharedScope"] != int64(0) || m["sharedGuarded"] != "rejected" {
-		t.Fatalf("eval native await on shared borrowed scope: %+v", m)
+		t.Fatalf("indirect eval native await on shared borrowed scope: %+v", m)
 	}
 	if m["customScope"] != int64(0) || m["customGuarded"] != "rejected" {
-		t.Fatalf("eval native await on custom thenable borrowed scope: %+v", m)
+		t.Fatalf("indirect eval native await on custom thenable borrowed scope: %+v", m)
 	}
 	if m["fnScope"] != int64(0) || m["fnGuarded"] != "rejected" {
 		t.Fatalf("new Function native await on shared borrowed scope: %+v", m)
 	}
 	if m["sleepScope"] != int64(0) || m["sleepGuarded"] != "rejected" {
-		t.Fatalf("eval native await on sleep borrowed scope: %+v", m)
+		t.Fatalf("indirect eval native await on sleep borrowed scope: %+v", m)
 	}
-	// Explicit .then inside eval captures Turn 1, and Turn 2 keeps Turn 2!
+	// Direct eval and explicit .then capture registering Turn 1 (never Turn 2), and Turn 2 keeps Turn 2!
+	if m["directScope"] != int64(1) || m["directGuarded"] != int64(1) {
+		t.Fatalf("direct eval await should attribute to Turn 1: %+v", m)
+	}
 	if m["thenScope"] != int64(1) || m["thenGuarded"] != int64(1) {
 		t.Fatalf("eval explicit .then should attribute to Turn 1: %+v", m)
 	}
 	if m["turn2Guarded"] != int64(2) {
 		t.Fatalf("Turn 2 own call should attribute to Turn 2: %+v", m)
 	}
-	// Guarded host handler ran ONLY for eval-then (Turn 1) and turn2-self (Turn 2) — NEVER for unattributed eval awaits!
-	if got := guardedCalls.Load(); got != 2 {
-		t.Fatalf("guardedCalls = %d, want 2 (0 for unattributed eval awaits)", got)
+	// Guarded host handler ran ONLY for eval-direct (Turn 1), eval-then (Turn 1), and turn2-self (Turn 2)!
+	if got := guardedCalls.Load(); got != 3 {
+		t.Fatalf("guardedCalls = %d, want 3 (0 for unattributed indirect eval / Function awaits)", got)
 	}
 
 	mu.Lock()
 	defer mu.Unlock()
 	for _, e := range *trace {
-		if (strings.HasPrefix(e.tag, "eval-") && e.tag != "eval-then") || e.tag == "fn-shared" {
+		if (strings.HasPrefix(e.tag, "eval-") && e.tag != "eval-then" && e.tag != "eval-direct") || e.tag == "fn-shared" {
 			if e.scope != 0 || e.hasHL || !e.bg {
 				t.Errorf("untracked eval/Function trace leaked scope/hosts: %+v", e)
 			}
@@ -1085,7 +1093,7 @@ func TestCrossTurnAttribution_AwaitGuardDoesNotLeakNativePromise(t *testing.T) {
 		let triggerCustom;
 		const customThenable = { then(res) { triggerCustom = res; } };
 		const exploit = {};
-		const evalTask = eval("(async () => { await customThenable; exploit.scope = __recordScope('poison-eval'); try { probe.guarded('poison-eval'); exploit.guarded = 'allowed'; } catch (e) { exploit.guarded = 'rejected'; } })()");
+		const evalTask = (0, eval)("(async (t, probe, exploit) => { await t; exploit.scope = __recordScope('poison-eval'); try { probe.guarded('poison-eval'); exploit.guarded = 'allowed'; } catch (e) { exploit.guarded = 'rejected'; } })")(customThenable, probe, exploit);
 	`, nil)
 
 	// Turn 2: poison Promise[Symbol.species], Promise.prototype.then,
@@ -1172,8 +1180,8 @@ func TestCrossTurnAttribution_Sharp1AwaitSurvivesDropJobs(t *testing.T) {
 		const sharp1Done = trigger.then(async () => {
 			enteredAwait = true;
 			// Enqueue an untracked raw PromiseResolveThenableJob at j.queue[2]
-			// to prove dropJobs actually wiped trailing untracked jobs.
-			eval("(async () => { await { then(res) { rawSentinelRan = true; res(); } }; })()");
+			// via indirect (0, eval) to prove dropJobs actually wiped trailing untracked jobs.
+			(0, eval)("(async (mark) => { await { then(res) { mark(); res(); } }; })")(() => { rawSentinelRan = true; });
 			let v;
 			v = await globalThis["<doro:await>"](target, true);
 			v = globalThis["<doro:await>"].resume(v)();
@@ -1227,17 +1235,22 @@ func TestCrossTurnAttribution_Sharp2AwaitGateThenCannotBypassClearFn(t *testing.
 		let triggerCustom;
 		const customThenable = { then(res) { triggerCustom = res; } };
 		const sharp2 = {};
-		const evalTask = eval("(async () => { await customThenable; sharp2.scope = __recordScope('sharp2-eval'); try { probe.guarded('sharp2-eval'); sharp2.guarded = 'allowed'; } catch (e) { sharp2.guarded = 'rejected'; } })()");
+		const evalTask = (0, eval)("(async (t, probe, sharp2) => { await t; sharp2.scope = __recordScope('sharp2-eval'); try { probe.guarded('sharp2-eval'); sharp2.guarded = 'allowed'; } catch (e) { sharp2.guarded = 'rejected'; } })")(customThenable, probe, sharp2);
 	`, nil)
 
-	// Turn 2: call `<doro:await>(pendingPromise, true).then(evilRes, () => {})`
-	// (plus verify `<doro:await>(Promise.resolve(1), true)` returns a non-Promise
-	// completion box with no `.then` on the single-turn fast path) and attempt to
-	// wake evalTask from inside evilRes before awaitExit runs.
+	// Turn 2: call `<doro:await>(Promise.resolve(1), true).then(...)` AND
+	// `<doro:await>(pending, true).then(...)` — BOTH must return isolated gated
+	// Promises (never a forgeable inline box) and prevent evilRes from leaking
+	// Turn 2's execScope to evalTask ahead of awaitExit.
 	res := mustEval(t, r, `
 		let evilRan = false;
-		const fastBox = globalThis["<doro:await>"](Promise.resolve(1), true);
-		const fastHasThen = (typeof fastBox?.then === "function");
+		let evilReadyRan = false;
+		const readyGate = globalThis["<doro:await>"](Promise.resolve(1), true);
+		const readyHasThen = (typeof readyGate?.then === "function");
+		readyGate.then(() => {
+			evilReadyRan = true;
+			triggerCustom("wake-ready");
+		}, () => {});
 		let rel;
 		const pending = new Promise(r => { rel = r; });
 		const gate = globalThis["<doro:await>"](pending, true);
@@ -1249,7 +1262,8 @@ func TestCrossTurnAttribution_Sharp2AwaitGateThenCannotBypassClearFn(t *testing.
 		await evalTask;
 		const turn2Scope = probe.guarded("turn2-sharp2");
 		({
-			fastHasThen,
+			readyHasThen,
+			evilReadyRan,
 			evilRan,
 			evalScope: sharp2.scope,
 			evalGuarded: sharp2.guarded,
@@ -1258,11 +1272,11 @@ func TestCrossTurnAttribution_Sharp2AwaitGateThenCannotBypassClearFn(t *testing.
 	`, nil)
 
 	m := res.Value.(map[string]any)
-	if m["fastHasThen"] != false {
-		t.Fatalf("expected single-turn fulfilled await box to omit .then: %+v", m)
+	if m["readyHasThen"] != true {
+		t.Fatalf("expected public globalThis[<doro:await>](Promise.resolve(1), true) to return an isolated Promise: %+v", m)
 	}
-	if m["evilRan"] != true {
-		t.Fatalf("expected evilRes reaction to run: %+v", m)
+	if m["evilReadyRan"] != true || m["evilRan"] != true {
+		t.Fatalf("expected evilRes reactions to run: %+v", m)
 	}
 	if m["evalScope"] != int64(0) || m["evalGuarded"] != "rejected" {
 		t.Fatalf("SHARP_2 bypass: untracked eval borrowed scope: %+v", m)

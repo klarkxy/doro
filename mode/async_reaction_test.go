@@ -768,12 +768,18 @@ func TestCrossTurnEvalInterruptKeepsSharedChain(t *testing.T) {
 						[await shared, await first, result, replay, seen.join(","), await shared.then(v => v + "!")].join("|")`,
 					Timeout: time.Second,
 				})
-				// On MoeJS, PublicPromise wraps native Promise so dynamic eval's unrewritten
-				// `await shared` routes through PromiseResolveThenableJob (one tick after
-				// first's stage-2 reaction), so InterruptTop fires after stage 2 and drops
-				// stage 3, which recoverDroppedReactions replays cleanly without duplication.
-				if errC != nil || gotC.Value != "ok|ok1|ok123|ok123|1,2,entered,3|ok!" || len(gotC.BackgroundLogs) != 0 {
-					t.Fatalf("turn C dropped or replayed chain: got=%+v err=%v", gotC, errC)
+				// Direct eval is AST-rewritten at the call site to route through the
+				// isolated await guard (so Turn A's chain finishes 1,2,3 before spin
+				// enters), while indirect (0, eval) stays unrewritten and runs mid-drain
+				// after stage 2, triggering dropJobs and testing recoverDroppedReactions
+				// replaying stage 3 cleanly without duplication.
+				wantSeen := "1,2,3,entered"
+				if tc.name == "timer settle indirect eval" {
+					wantSeen = "1,2,entered,3"
+				}
+				want := "ok|ok1|ok123|ok123|" + wantSeen + "|ok!"
+				if errC != nil || gotC.Value != want || len(gotC.BackgroundLogs) != 0 {
+					t.Fatalf("turn C dropped or replayed chain: got=%+v want=%s err=%v", gotC, want, errC)
 				}
 			})
 		})

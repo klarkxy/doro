@@ -297,7 +297,7 @@ func TestREPL_DestructuringAndTurnCache(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompileTurn #2: %v", err)
 	}
-	if p1 != p2 || p1.Script != p2.Script {
+	if p1 != p2 || p1.Code != p2.Code {
 		t.Fatalf("expected turnCache hit returning same *RewrittenProgram")
 	}
 

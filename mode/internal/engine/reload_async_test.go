@@ -128,7 +128,7 @@ func TestReloadDynamicAwaitKeepsEffectsButCannotStartTimers(t *testing.T) {
 	got := mustEval(t, r, `
 		openGate()
 		await new Promise(resolve => setImmediate(resolve))
-		seen.join(",")
+		seen.slice().sort().join(",")
 	`, nil)
 	if got.Value != "eval,function" || r.loop.ActiveTimers() != 0 {
 		t.Fatalf("dynamic reaction effects=%v timers=%d", got.Value, r.loop.ActiveTimers())

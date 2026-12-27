@@ -61,13 +61,16 @@ func TestMode_LifecycleDefaultsRunAndZeroGojaBoundary(t *testing.T) {
 		t.Fatalf("unexpected wire JSON: %s", string(raw))
 	}
 
-	// Verify zero goja types leak through mode.Run or (*mode.Session).ID.
+	// Verify zero engine-specific types leak through mode.Run or (*mode.Session).ID.
 	for _, fn := range []any{
 		mode.Run,
 		(*mode.Session).ID,
 	} {
-		if ft := reflect.TypeOf(fn); strings.Contains(ft.String(), "goja") {
-			t.Fatalf("exported mode API exposes goja type: %s", ft)
+		ft := reflect.TypeOf(fn).String()
+		for _, forbidden := range []string{"goja", "moejs", "moego"} {
+			if strings.Contains(ft, forbidden) {
+				t.Fatalf("exported mode API exposes %s type: %s", forbidden, ft)
+			}
 		}
 	}
 }

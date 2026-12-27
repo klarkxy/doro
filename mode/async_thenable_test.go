@@ -94,7 +94,7 @@ func TestCrossTurnReactionResolution(t *testing.T) {
 	got, err := s.Submit(t.Context(), mode.Request{Code: `
 		release();
 		// Awaiting a subclass adopts its value into a native Promise,
-		// which reads plain.then once more, just as in unmodified goja.
+		// which reads plain.then once more, matching ECMAScript PromiseResolve.
 		[value instanceof Derived, await initial, (await value) === plain, reads, await bad, await rejected,
 			await checked, await nested].join("|")`, Timeout: time.Second})
 	if err != nil || got.Value != "true|true|true|2|true|true|true|42" || len(got.BackgroundLogs) != 0 {

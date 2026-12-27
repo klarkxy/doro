@@ -556,19 +556,25 @@ func TestSession_ControlledModulesAndNoGojaExposure(t *testing.T) {
 		t.Fatalf("expected ErrRuntime for unregistered require, got %v", err)
 	}
 
-	// Verify exported Session methods never expose goja types.
+	// Verify exported Session methods never expose engine-specific types.
 	st := reflect.TypeOf(sess)
 	for i := range st.NumMethod() {
 		m := st.Method(i)
 		mt := m.Type
 		for j := range mt.NumIn() {
-			if strings.Contains(mt.In(j).String(), "goja") {
-				t.Fatalf("method %s input %d exposes goja type: %s", m.Name, j, mt.In(j))
+			inType := mt.In(j).String()
+			for _, forbidden := range []string{"goja", "moejs", "moego"} {
+				if strings.Contains(inType, forbidden) {
+					t.Fatalf("method %s input %d exposes %s type: %s", m.Name, j, forbidden, inType)
+				}
 			}
 		}
 		for j := range mt.NumOut() {
-			if strings.Contains(mt.Out(j).String(), "goja") {
-				t.Fatalf("method %s output %d exposes goja type: %s", m.Name, j, mt.Out(j))
+			outType := mt.Out(j).String()
+			for _, forbidden := range []string{"goja", "moejs", "moego"} {
+				if strings.Contains(outType, forbidden) {
+					t.Fatalf("method %s output %d exposes %s type: %s", m.Name, j, forbidden, outType)
+				}
 			}
 		}
 	}

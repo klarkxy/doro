@@ -1003,7 +1003,7 @@ func TestHostFunc_SecurityCapturedInputCannotBorrowLaterTurnAuthorization(t *tes
 				relShared("go");
 				await sleep(10);
 				const active = savedSync();
-				({ lateSync: lateOut.sync, lateAsync: lateOut.async, active })
+				({ lateSync: lateOut.sync ?? "skipped", lateAsync: lateOut.async ?? "skipped", active })
 			`, nil)
 			m := got.Value.(map[string]any)
 			if m["lateSync"] == "ran" || m["lateAsync"] == "ran" {
@@ -1104,11 +1104,11 @@ func TestHostFunc_SecurityUnattributedDynamicEvalRejected(t *testing.T) {
 		globalThis.evalResults = [];
 	`, map[string]any{"inWrite": inputFn})
 
-	// Turn 2 launches the dynamic eval waiter and gets canceled before shared settles.
+	// Turn 2 launches an unrewritten indirect (0, eval) waiter and gets canceled before shared settles.
 	t2Ctx, t2Cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
 	defer t2Cancel()
 	_, err = r.Eval(t2Ctx, `
-		globalThis.evalTask = eval("(async () => { await shared; try { await svc.write(); evalResults.push('mod-ok'); } catch (e) { evalResults.push('mod-blocked'); } try { savedInput(); evalResults.push('in-ok'); } catch (e) { evalResults.push('in-blocked'); } })()");
+		globalThis.evalTask = (0, eval)("(async (shared, svc, savedInput, evalResults) => { await shared; try { await svc.write(); evalResults.push('mod-ok'); } catch (e) { evalResults.push('mod-blocked'); } try { savedInput(); evalResults.push('in-ok'); } catch (e) { evalResults.push('in-blocked'); } })")(shared, svc, savedInput, evalResults);
 		await new Promise(() => {});
 	`, nil)
 	var ev *EvalError
@@ -1575,15 +1575,15 @@ func TestHostFunc_SecurityLiveTurnSettlementCannotLeakToDynamicEval(t *testing.T
 	}
 	defer r.Close()
 
-	// Live turn creates hp = sec.slow() and awaits it while an untracked dynamic
-	// eval also awaits hp. When hp settles during the still-live turn,
+	// Live turn creates hp = sec.slow() and awaits it while an untracked indirect
+	// (0, eval) also awaits hp. When hp settles during the still-live turn,
 	// settleHostPromise must clear execScope before ReleaseJobs so the untracked
 	// eval continuation cannot borrow the live turn's authorization.
 	res := mustEval(t, r, `
 		const sec = require("sec");
 		globalThis.hp = sec.slow();
 		globalThis.evalOutcome = "";
-		globalThis.evalJob = eval("(async () => { await hp; try { await sec.secret(); globalThis.evalOutcome = 'stolen'; } catch (e) { globalThis.evalOutcome = 'blocked:' + e.message; } })()");
+		globalThis.evalJob = (0, eval)("(async (hp, sec) => { await hp; try { await sec.secret(); globalThis.evalOutcome = 'stolen'; } catch (e) { globalThis.evalOutcome = 'blocked:' + e.message; } })")(hp, sec);
 		let slowRes;
 		slowRes = await hp;
 		await evalJob;

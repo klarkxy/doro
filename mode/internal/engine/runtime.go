@@ -266,6 +266,7 @@ type Runtime struct {
 	promiseCtor      *moejs.Object
 	promiseResolve   *moejs.Object
 	promiseThen      *moejs.Object
+	origEvalFn       *moejs.Object
 	observeAwait     *moejs.Object
 	forwardRecordFn  *moejs.Object
 	modLoader        *moduleLoader
@@ -295,9 +296,8 @@ type Runtime struct {
 	pendingSyntheticErr atomic.Pointer[error]
 
 	// Loop-goroutine-only state for tracking unhandled rejections within a job.
-	afterJob          []func()
-	pendingRejections []PromiseRejectionEvent
-	rejectionTracker  map[*moejs.Object]PromiseRejectionEvent
+	afterJob         []func()
+	rejectionTracker map[*moejs.Object]moejs.Value
 
 	onConsole            func(ConsoleEntry)
 	onTimerError         func(*EvalError)
@@ -649,7 +649,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		onTimerError:         opts.OnTimerError,
 		onUnhandledRejection: opts.OnUnhandledRejection,
 		redact:               opts.Redact,
-		rejectionTracker:     make(map[*moejs.Object]PromiseRejectionEvent),
+		rejectionTracker:     make(map[*moejs.Object]moejs.Value),
 		inputLimits:          opts.InputLimits.normalize(),
 		maxResultBytes:       normalizeMaxResultBytes(opts.MaxResultBytes),
 		samplePreviews:       opts.SamplePreviews,
@@ -706,8 +706,9 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		r.goErrorCtor, r.goErrorProto = installGoError(realm)
 		r.rangeErrorCtor = realm.ErrorConstructorFor(moejsengine.KindRangeError)
 
-		// Track per-promise unhandled rejections on the loop goroutine and flush
-		// any rejections still unhandled after the current job finishes.
+		// Track per-promise unhandled rejections on the loop goroutine without
+		// invoking user toString() eagerly; format only unhandled rejections in
+		// flushUnhandledRejections() if a listener is attached.
 		vm.SetPromiseRejectionTracker(func(p moejs.Value, op moejs.PromiseRejectionOperation) {
 			if r.loop.IsClosing() || !p.IsObject() {
 				return
@@ -718,11 +719,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 				return
 			}
 			_, reason, _ := moejs.PromiseResult(p)
-			r.rejectionTracker[pObj] = PromiseRejectionEvent{
-				Handled: false,
-				Reason:  safeValueString(reason),
-				Err:     r.mapRejectedReason("<promise>", reason),
-			}
+			r.rejectionTracker[pObj] = reason
 		})
 
 		r.objectCtor = realm.ObjectCtor
@@ -758,8 +755,11 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 				r.jsonParseFn = parseVal.AsObject()
 			}
 		}
-		// Touch late globals Promise and queueMicrotask before running bootstrap.
+		// Touch late globals Promise, eval, and queueMicrotask before running bootstrap.
 		_ = getGlobal(realm, "queueMicrotask")
+		if evalVal := getGlobal(realm, "eval"); isCallable(evalVal) {
+			r.origEvalFn = evalVal.AsObject()
+		}
 		if promCtor := getGlobal(realm, "Promise"); promCtor.IsObject() {
 			r.promiseCtor = promCtor.AsObject()
 			if protoVal, ok := safeGetProp(realm, r.promiseCtor, "prototype"); ok && protoVal.IsObject() {
@@ -858,8 +858,8 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		}
 
 		r.wrapAsyncIterFn = getCallable("wrapAsyncIter")
-		// One immutable, non-enumerable VM property for sloppy with blocks.
-		if err := defineDataProp(realm, realm.Global, awaitGuardName, r.makeAwaitGuard(vm), false, false, false); err != nil {
+		// One immutable, non-enumerable VM property exposing ONLY the isolated public await guard.
+		if err := defineDataProp(realm, realm.Global, awaitGuardName, r.makePublicAwaitGuard(vm), false, false, false); err != nil {
 			initErr <- err
 			return
 		}
@@ -911,7 +911,7 @@ func (r *Runtime) collectLiveRoots(add func(moejs.Value)) {
 		r.wrapAsyncIterFn, r.listSlotsFn, r.restoreSlotFn, r.recordResultFn,
 		r.autoUnderscoreFn, r.recordErrorFn, r.listHistoryFn, r.safeOwnMemberFn,
 		r.wrapRequire, r.goErrorCtor, r.goErrorProto, r.promiseCtor,
-		r.promiseResolve, r.promiseThen, r.observeAwait, r.forwardRecordFn,
+		r.promiseResolve, r.promiseThen, r.origEvalFn, r.observeAwait, r.forwardRecordFn,
 	} {
 		if o != nil {
 			add(objVal(o))
@@ -923,6 +923,12 @@ func (r *Runtime) collectLiveRoots(add func(moejs.Value)) {
 				add(objVal(mod.moduleObj))
 			}
 		}
+	}
+	for p, reason := range r.rejectionTracker {
+		if p != nil {
+			add(objVal(p))
+		}
+		add(reason)
 	}
 }
 
@@ -953,17 +959,29 @@ func (r *Runtime) flushUnhandledRejections() {
 		clear(r.rejectionTracker)
 		return
 	}
-	r.pendingRejections = r.pendingRejections[:0]
-	for p, evt := range r.rejectionTracker {
-		r.pendingRejections = append(r.pendingRejections, evt)
+	if r.onUnhandledRejection == nil {
+		clear(r.rejectionTracker)
+		return
+	}
+	rawReasons := make([]moejs.Value, 0, len(r.rejectionTracker))
+	for p, reason := range r.rejectionTracker {
+		rawReasons = append(rawReasons, reason)
 		delete(r.rejectionTracker, p)
 	}
-	if r.onUnhandledRejection != nil {
-		for _, evt := range r.pendingRejections {
-			r.onUnhandledRejection(evt)
+	// Format unhandled rejection reasons with execScope cleared so custom
+	// toString() runs unattributed and cannot affect any live turn.
+	r.loop.clearExecScopeForDrain()
+	for _, reason := range rawReasons {
+		if r.loop.IsClosing() {
+			break
 		}
+		evt := PromiseRejectionEvent{
+			Handled: false,
+			Reason:  safeValueString(reason),
+			Err:     r.mapRejectedReason("<promise>", reason),
+		}
+		r.onUnhandledRejection(evt)
 	}
-	r.pendingRejections = r.pendingRejections[:0]
 }
 
 // Loop returns the underlying EventLoop.
@@ -1378,16 +1396,33 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 
 		realm.HoldJobs()
 
-		fnVal, err := vm.RunScript(compiled.Script)
+		factoryVal, err := realm.RunScript(compiled.Code)
 		if err != nil {
-			r.loop.clearExecScopeForDrain()
-			_ = realm.ReleaseJobs(err)
+			_ = r.loop.releaseJobsIsolated(0, err)
+			commitRuntimeError(err)
+			return
+		}
+		if !isCallable(factoryVal) {
+			_ = r.loop.releaseJobsIsolated(0, nil)
+			sendOutcome(outcome{
+				res: ExecResult{TurnSeq: seq},
+				err: &EvalError{
+					Kind:     ErrKindRuntime,
+					TurnSeq:  seq,
+					Message:  "rewritten program did not evaluate to factory",
+					Filename: filename,
+				},
+			})
+			return
+		}
+		fnVal, err := callObj(realm, factoryVal.AsObject(), moejs.Undefined(), r.makeAwaitGuard(vm))
+		if err != nil {
+			_ = r.loop.releaseJobsIsolated(0, err)
 			commitRuntimeError(err)
 			return
 		}
 		if !isCallable(fnVal) {
-			r.loop.clearExecScopeForDrain()
-			_ = realm.ReleaseJobs(nil)
+			_ = r.loop.releaseJobsIsolated(0, nil)
 			sendOutcome(outcome{
 				res: ExecResult{TurnSeq: seq},
 				err: &EvalError{
@@ -1401,24 +1436,21 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		}
 
 		jsInputs := r.materializeInputs(vm, preparedInputs, scope)
-		awaitGuard := r.makeAwaitGuard(vm)
 
 		if abortBeforeStart() {
-			r.loop.clearExecScopeForDrain()
-			_ = realm.ReleaseJobs(nil)
+			_ = r.loop.releaseJobsIsolated(0, nil)
 			return
 		}
 		started.Store(true)
 		retVal, callErr = r.loop.callWithDepthLimit(func() (moejs.Value, error) {
 			return realm.CallObject(fnVal.AsObject(), moejs.Undefined(), []moejs.Value{
-				objVal(jsInputs), r.defFn, r.varFn, r.noResSym, awaitGuard,
+				objVal(jsInputs), r.defFn, r.varFn, r.noResSym, r.makePublicAwaitGuard(vm),
 			})
 		})
 		// Drain microtasks queued by synchronous turn execution BEFORE attaching
 		// retVal.then(onFulfilled, onRejected) so foreground nested thenables
 		// created by this turn finish before scope.outcomeSent flips to true.
-		r.loop.clearExecScopeForDrain()
-		fnDrainErr := realm.ReleaseJobs(callErr)
+		fnDrainErr := r.loop.releaseJobsIsolated(0, callErr)
 		if fnDrainErr != nil {
 			if intErr, ok := fnDrainErr.(*moejs.InterruptedError); ok {
 				if ei, isExit := intErr.Value.(exitInterrupt); isExit && ei.scopeID != scope.scopeID {
@@ -1508,7 +1540,11 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 				if opts.Internal && r.LastTurnSeq() == 0 {
 					r.captureGlobalHelp(vm)
 				}
-				res := r.buildResult(vm, v)
+				var res ExecResult
+				_, _ = r.loop.runBracketed(func() error {
+					res = r.buildResult(vm, v)
+					return nil
+				})
 				if r.closed.Load() || ctx.Err() != nil {
 					if cause := ctx.Err(); cause != nil {
 						scope.beginInterrupt(cause)
@@ -1531,11 +1567,30 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		pObj := retVal.AsObject()
 		var thenVal moejs.Value
 		var hasThen bool
-		r.loop.withAsyncScope(turnScope, func() {
-			thenVal, hasThen = safeGetProp(realm, pObj, "then")
+		_, thenPropDrainErr := r.loop.runBracketed(func() error {
+			r.loop.withAsyncScope(turnScope, func() {
+				_, _ = r.loop.callWithDepthLimit(func() (moejs.Value, error) {
+					thenVal, hasThen = safeGetProp(realm, pObj, "then")
+					return moejs.Undefined(), nil
+				})
+			})
+			return nil
 		})
 		if scope.exitRequested.Load() || scope.aborted.Load() {
 			return
+		}
+		if thenPropDrainErr != nil {
+			if intErr, ok := thenPropDrainErr.(*moejs.InterruptedError); ok {
+				if ei, isExit := intErr.Value.(exitInterrupt); isExit && ei.scopeID != scope.scopeID {
+					r.loop.ClearInterruptIfActive()
+				} else {
+					r.loop.withAsyncScope(turnScope, func() { commitRuntimeError(thenPropDrainErr) })
+					return
+				}
+			} else {
+				r.loop.withAsyncScope(turnScope, func() { commitRuntimeError(thenPropDrainErr) })
+				return
+			}
 		}
 		if !hasThen || !isCallable(thenVal) {
 			r.loop.withAsyncScope(turnScope, func() {
@@ -1577,8 +1632,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		})
 		// Clear execScope before draining native microtasks so untracked native
 		// continuations (e.g. dynamic eval) never borrow turnScope's authorization.
-		r.loop.clearExecScopeForDrain()
-		drainErr := realm.ReleaseJobs(thenErr)
+		drainErr := r.loop.releaseJobsIsolated(0, thenErr)
 		if drainErr != nil {
 			// If another turn's reaction invoked exit() during this microtask drain,
 			// do not fail the settling turn with that foreign exitInterrupt: clear
@@ -1849,9 +1903,10 @@ func (r *Runtime) mapRuntimeError(defaultFile string, err error) *EvalError {
 // formatErrorValue formats a thrown JS exception or rejected Promise reason.
 // For Error objects it uses the safe internal Error formatter (never invoking
 // custom value/name/message getters). For non-Error objects (e.g. plain objects
-// with a custom toString()), it invokes ECMAScript ToString on the loop so
-// custom error descriptions and exit() inside toString() behave faithfully,
-// falling back to safeValueString if ToString throws.
+// with a custom toString()), it invokes ECMAScript ToString on the loop under
+// callWithDepthLimit and HoldJobs->clearExecScopeForDrain->ReleaseJobs so
+// microtasks woken inside toString() cannot borrow the caller's execScope and
+// recursion honors MaxCallStackSize, falling back to safeValueString on error.
 func (r *Runtime) formatErrorValue(v moejs.Value) string {
 	if !v.IsObject() {
 		return safeValueString(v)
@@ -1860,11 +1915,29 @@ func (r *Runtime) formatErrorValue(v moejs.Value) string {
 	if obj.Class() == moejsengine.ClassError || r.loop == nil || r.loop.realm == nil || !r.loop.OnLoopGoroutine() {
 		return safeValueString(v)
 	}
-	s, err := r.loop.realm.ToString(v)
-	if err == nil {
+	rlm := r.loop.realm
+	var s *moejsengine.String
+	callErr, drainErr := r.loop.runBracketed(func() error {
+		_, err := r.loop.callWithDepthLimit(func() (moejs.Value, error) {
+			var toStrErr error
+			s, toStrErr = rlm.ToString(v)
+			return moejs.Undefined(), toStrErr
+		})
+		return err
+	})
+	if callErr == nil {
+		if isMemoryLimitError(drainErr) {
+			r.loop.ClearInterruptIfActive()
+			r.loop.vm.ResetAllocation()
+		} else if _, isInt := drainErr.(*moejs.InterruptedError); isInt {
+			r.loop.ClearInterruptIfActive()
+		}
 		return s.GoString()
 	}
-	if _, isInt := err.(*moejs.InterruptedError); isInt {
+	if isMemoryLimitError(callErr) || isMemoryLimitError(drainErr) {
+		r.loop.ClearInterruptIfActive()
+		r.loop.vm.ResetAllocation()
+	} else if _, isInt := callErr.(*moejs.InterruptedError); isInt {
 		r.loop.ClearInterruptIfActive()
 	}
 	return safeValueString(v)

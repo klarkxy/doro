@@ -10,6 +10,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/MoeForge/moejs"
+	"github.com/MoeForge/moejs/bytecode"
+	"github.com/MoeForge/moejs/compiler"
 	"github.com/MoeForge/moejs/syntax"
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
@@ -27,17 +29,17 @@ import (
 const (
 	wrapperHeader = "(async function(inputs,__doro_def,__doro_var,__doro_no_result,__doro_await){\n"
 	wrapperFooter = "\n})"
-	// Non-identifier global property installed on globalThis by NewRuntime for
-	// sloppy `with` blocks that cannot resolve ordinary identifiers safely.
+	// Non-identifier global property installed on globalThis by NewRuntime and
+	// used as the synthetic private AST binding name for await guarding.
 	awaitGuardName = "<doro:await>"
 
 	turnDiscoverHint = `use help.search("") to browse this window or require.available() for module names`
 	turnESMHint      = ` (hint: ESM import/export syntax is not supported. For imports use CommonJS require("..."). For turn results use return or a final expression. To find modules, ` + turnDiscoverHint + `)`
 )
 
-// RewrittenProgram holds the compiled MoeJS Script and metadata for line mapping.
+// RewrittenProgram holds the compiled MoeJS bytecode and metadata for line mapping.
 type RewrittenProgram struct {
-	Script    *moejs.Script
+	Code      *bytecode.Function
 	Filename  string
 	UserCode  string
 	LineCount int
@@ -139,7 +141,46 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 
 	rewritten := rewriteTopLevel(wrapped, fnLit)
 
-	compiled, err := moejs.CompileScript(filename, rewritten)
+	rewrittenParsed, err := syntax.ParseScript(filename, rewritten, syntax.Options{})
+	if err != nil {
+		ev := mapSyntaxErrorWithPrefix(filename, userLineCount, 0, err)
+		if turnLooksLikeESM(userCode) {
+			ev.Message += turnESMHint
+		}
+		return nil, ev
+	}
+	if len(rewrittenParsed.Body) != 1 {
+		return nil, &EvalError{
+			Kind:     ErrKindSyntax,
+			Message:  "unexpected rewritten top-level structure",
+			Filename: filename,
+			Line:     1,
+			Column:   1,
+		}
+	}
+	rewrittenExprStmt, ok := rewrittenParsed.Body[0].(*syntax.ExprStmt)
+	if !ok {
+		return nil, &EvalError{
+			Kind:     ErrKindSyntax,
+			Message:  "unexpected rewritten top-level expression",
+			Filename: filename,
+			Line:     1,
+			Column:   1,
+		}
+	}
+	rewrittenFnLit, ok := rewrittenExprStmt.X.(*syntax.Function)
+	if !ok || !rewrittenFnLit.IsAsync || rewrittenFnLit.IsGenerator || rewrittenFnLit.IsArrow || rewrittenFnLit.Body == nil {
+		return nil, &EvalError{
+			Kind:     ErrKindSyntax,
+			Message:  "unexpected rewritten turn wrapper",
+			Filename: filename,
+			Line:     1,
+			Column:   1,
+		}
+	}
+	wrapASTWithAwaitGuard(rewrittenParsed, rewrittenExprStmt, rewrittenFnLit)
+
+	compiled, err := compiler.CompileScript(rewrittenParsed)
 	if err != nil {
 		ev := mapSyntaxErrorWithPrefix(filename, userLineCount, 0, err)
 		if turnLooksLikeESM(userCode) {
@@ -149,7 +190,7 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 	}
 
 	res := &RewrittenProgram{
-		Script:    compiled,
+		Code:      compiled,
 		Filename:  filename,
 		UserCode:  userCode,
 		LineCount: userLineCount,
@@ -201,8 +242,6 @@ func applyEdits(src string, baseStart, baseEnd int, edits []textEdit) string {
 
 type turnRewriter struct {
 	src            string
-	guardIdent     string
-	unwrapIdent    string
 	defIdent       string
 	varIdent       string
 	noResIdent     string
@@ -214,7 +253,6 @@ type turnRewriter struct {
 	editSeq        int
 	bareReturnStmt string
 	inWithReturn   bool
-	inAsync        bool
 	varNames       []string
 	varSeen        map[string]struct{}
 	hoistDefs      []string
@@ -224,8 +262,6 @@ func newTurnRewriter(src string) *turnRewriter {
 	noResIdent := freshIdent(src, "__doro_nr")
 	return &turnRewriter{
 		src:            src,
-		guardIdent:     freshIdent(src, "__doro_ag"),
-		unwrapIdent:    freshIdent(src, "__doro_au"),
 		defIdent:       freshIdent(src, "__doro_df"),
 		varIdent:       freshIdent(src, "__doro_vr"),
 		noResIdent:     noResIdent,
@@ -233,7 +269,6 @@ func newTurnRewriter(src string) *turnRewriter {
 		hoistPrefix:    freshIdent(src, "__doro_hf"),
 		withRetPrefix:  freshIdent(src, "__doro_wr"),
 		bareReturnStmt: fmt.Sprintf("return %s;", noResIdent),
-		inAsync:        true,
 		varSeen:        make(map[string]struct{}),
 	}
 }
@@ -272,17 +307,6 @@ func (rw *turnRewriter) addVar(name string) {
 		rw.varSeen[name] = struct{}{}
 		rw.varNames = append(rw.varNames, name)
 	}
-}
-
-// guardAwaitText emits unwrapIdent(guardIdent.resume(await guardIdent(arg, true)) || await guardIdent()).
-// Starting with an identifier (unwrapIdent) guarantees ASI never accidentally merges
-// a line-leading rewritten await with the previous statement, while preserving exact
-// native microtask ordering for ready values, falsy values, and `(await f)()` receivers.
-func (rw *turnRewriter) guardAwaitText(argSrc string) string {
-	return fmt.Sprintf(
-		"%s(%s.resume(await %s(%s,true))||await %s())",
-		rw.unwrapIdent, rw.guardIdent, rw.guardIdent, argSrc, rw.guardIdent,
-	)
 }
 
 func rewriteTopLevel(wrapped string, fnLit *syntax.Function) string {
@@ -466,14 +490,14 @@ func rewriteTopLevel(wrapped string, fnLit *syntax.Function) string {
 						edits = append(edits, textEdit{
 							pos:  prevAnchor,
 							end:  prevAnchor,
-							text: fmt.Sprintf(";return %s.ret((", rw.guardIdent),
+							text: ";return (",
 							seq:  rw.nextSeq(),
 						})
 						rw.collectExprEdits(s.X, &edits)
 						edits = append(edits, textEdit{
 							pos:  exprEnd,
 							end:  stmtEnd,
-							text: "));" + preserveNewlines(wrapped[exprEnd:stmtEnd], ""),
+							text: ");" + preserveNewlines(wrapped[exprEnd:stmtEnd], ""),
 							seq:  rw.nextSeq(),
 						})
 					} else {
@@ -481,7 +505,7 @@ func rewriteTopLevel(wrapped string, fnLit *syntax.Function) string {
 						edits = append(edits, textEdit{
 							pos:  stmtPos,
 							end:  stmtEnd,
-							text: preserveNewlines(wrapped[stmtPos:stmtEnd], fmt.Sprintf("return %s.ret((%s));", rw.guardIdent, exprSrc)),
+							text: preserveNewlines(wrapped[stmtPos:stmtEnd], fmt.Sprintf("return (%s);", exprSrc)),
 							seq:  rw.nextSeq(),
 						})
 					}
@@ -497,15 +521,15 @@ func rewriteTopLevel(wrapped string, fnLit *syntax.Function) string {
 
 	// Build turn prologue (inserted BEFORE any lifted prefixes via seq=0):
 	// 1. Capture wrapper helpers into lexical consts before user code can mutate
-	//    arguments[1..4] in sloppy mode.
+	//    arguments[1..3] in sloppy mode.
 	// 2. __doro_var("name") for every hoisted top-level and block-nested var.
 	// 3. __doro_def("fn", __hN(), false) for every hoisted top-level function.
 	var prologue strings.Builder
 	if startIdx > 0 {
 		prologue.WriteByte(';')
 	}
-	fmt.Fprintf(&prologue, "const %s=__doro_await,%s=f=>f(),%s=__doro_def,%s=__doro_var,%s=__doro_no_result;",
-		rw.guardIdent, rw.unwrapIdent, rw.defIdent, rw.varIdent, rw.noResIdent)
+	fmt.Fprintf(&prologue, "const %s=__doro_def,%s=__doro_var,%s=__doro_no_result;",
+		rw.defIdent, rw.varIdent, rw.noResIdent)
 	for _, name := range rw.varNames {
 		prologue.WriteString(rw.varIdent)
 		prologue.WriteByte('(')
@@ -577,7 +601,7 @@ func (rw *turnRewriter) rewriteDeclaratorToDef(d *syntax.Declarator, isConst, is
 	}
 	if containsDirectAwait(d.Target) {
 		call := fmt.Sprintf("(async(%s)=>{%s})((%s))", rw.rhsIdent, body.String(), initSrc)
-		return rw.guardAwaitText(call)
+		return "await " + call
 	}
 	return fmt.Sprintf("void ((%s)=>{%s})((%s))", rw.rhsIdent, body.String(), initSrc)
 }
@@ -607,24 +631,10 @@ func (rw *turnRewriter) renderExpr(expr syntax.Expr) string {
 	if expr == nil {
 		return ""
 	}
-	if aw, ok := expr.(*syntax.AwaitExpr); ok {
-		return rw.renderAwaitExpr(aw)
-	}
 	pos, end := expr.Range()
 	var edits []textEdit
 	rw.collectExprEdits(expr, &edits)
 	return applyEdits(rw.src, pos, end, edits)
-}
-
-func (rw *turnRewriter) renderAwaitExpr(aw *syntax.AwaitExpr) string {
-	// The keyword `await` is always the 5 ASCII bytes at [aw.Pos, aw.Pos+5).
-	// Slicing [aw.Pos+5, aw.End) preserves any outer parentheses (such as
-	// `await (a, b)` or `await (x)`) and newlines around the operand.
-	argStart := aw.Pos + len("await")
-	var edits []textEdit
-	rw.collectExprEdits(aw.X, &edits)
-	argSrc := applyEdits(rw.src, argStart, aw.End, edits)
-	return rw.guardAwaitText(argSrc)
 }
 
 func (rw *turnRewriter) renderPattern(pat syntax.Pattern) string {
@@ -663,9 +673,6 @@ func (rw *turnRewriter) collectFuncBodyEdits(fn *syntax.Function, edits *[]textE
 	if fn == nil {
 		return
 	}
-	prevAsync := rw.inAsync
-	rw.inAsync = fn.IsAsync && !fn.IsGenerator
-	defer func() { rw.inAsync = prevAsync }()
 	for _, p := range fn.Params {
 		rw.collectPatternEdits(p, edits)
 	}
@@ -676,18 +683,7 @@ func (rw *turnRewriter) collectFuncBodyEdits(fn *syntax.Function, edits *[]textE
 		rw.collectStmtEdits(fn.Body, true, edits)
 	}
 	if fn.ExprBody != nil {
-		if rw.inAsync {
-			pos, end := fn.ExprBody.Range()
-			exprSrc := rw.renderRangeWithExpr(pos, end, fn.ExprBody)
-			*edits = append(*edits, textEdit{
-				pos:  pos,
-				end:  end,
-				text: fmt.Sprintf("%s.ret((%s))", rw.guardIdent, exprSrc),
-				seq:  rw.nextSeq(),
-			})
-		} else {
-			rw.collectExprEdits(fn.ExprBody, edits)
-		}
+		rw.collectExprEdits(fn.ExprBody, edits)
 	}
 }
 
@@ -706,10 +702,7 @@ func (rw *turnRewriter) collectClassEdits(cls *syntax.Class, edits *[]textEdit) 
 			rw.collectExprEdits(m.Value, edits)
 		}
 		if m.Body != nil {
-			prevAsync := rw.inAsync
-			rw.inAsync = false
 			rw.collectStmtEdits(m.Body, true, edits)
-			rw.inAsync = prevAsync
 		}
 	}
 }
@@ -747,12 +740,7 @@ func (rw *turnRewriter) collectExprEdits(expr syntax.Expr, edits *[]textEdit) {
 	}
 	switch e := expr.(type) {
 	case *syntax.AwaitExpr:
-		*edits = append(*edits, textEdit{
-			pos:  e.Pos,
-			end:  e.End,
-			text: rw.renderAwaitExpr(e),
-			seq:  rw.nextSeq(),
-		})
+		rw.collectExprEdits(e.X, edits)
 	case *syntax.Function:
 		rw.collectFuncBodyEdits(e, edits)
 	case *syntax.Class:
@@ -870,17 +858,6 @@ func (rw *turnRewriter) collectStmtEdits(stmt syntax.Stmt, inNestedFunc bool, ed
 			})
 			return
 		}
-		if rw.inAsync && s.Result != nil {
-			resPos, resEnd := s.Result.Range()
-			resSrc := rw.renderRangeWithExpr(resPos, resEnd, s.Result)
-			*edits = append(*edits, textEdit{
-				pos:  resPos,
-				end:  resEnd,
-				text: fmt.Sprintf("%s.ret((%s))", rw.guardIdent, resSrc),
-				seq:  rw.nextSeq(),
-			})
-			return
-		}
 		rw.collectExprEdits(s.Result, edits)
 	case *syntax.ThrowStmt:
 		rw.collectExprEdits(s.X, edits)
@@ -961,18 +938,7 @@ func (rw *turnRewriter) collectStmtEdits(stmt syntax.Stmt, inNestedFunc bool, ed
 
 		if s.Right != nil {
 			rightPos, rightEnd := s.Right.Range()
-			if s.Of && s.Await {
-				rightSrc := rw.renderExpr(s.Right)
-				if _, isSeq := s.Right.(*syntax.SeqExpr); isSeq {
-					rightSrc = "(" + rightSrc + ")"
-				}
-				*edits = append(*edits, textEdit{
-					pos:  rightPos,
-					end:  rightEnd,
-					text: fmt.Sprintf("%s.iter(%s)", rw.guardIdent, rightSrc),
-					seq:  rw.nextSeq(),
-				})
-			} else if annexBInit != nil {
+			if annexBInit != nil {
 				targetSrc := rw.renderPattern(annexBInit.Target)
 				initSrc := rw.renderDeclaratorInit(annexBInit)
 				rightSrc := rw.renderExpr(s.Right)
@@ -1029,9 +995,6 @@ func (rw *turnRewriter) collectStmtEdits(stmt syntax.Stmt, inNestedFunc bool, ed
 			rw.collectExprEdits(s.Object, &innerEdits)
 			bodyPos, bodyEnd := s.Body.Range()
 			bodySrc := rw.renderStmt(s.Body, false)
-			if containsAwaitOrForAwait(s.Body) {
-				bodySrc = wrapWithAwaitGuard(bodySrc, rw.guardIdent, rw.unwrapIdent)
-			}
 			innerEdits = append(innerEdits, textEdit{
 				pos:  bodyPos,
 				end:  bodyEnd,
@@ -1052,17 +1015,6 @@ func (rw *turnRewriter) collectStmtEdits(stmt syntax.Stmt, inNestedFunc bool, ed
 			return
 		}
 		rw.collectExprEdits(s.Object, edits)
-		if canWrapWithBody(s.Body) && containsAwaitOrForAwait(s.Body) {
-			bodyPos, bodyEnd := s.Body.Range()
-			bodySrc := rw.renderStmt(s.Body, inNestedFunc)
-			*edits = append(*edits, textEdit{
-				pos:  bodyPos,
-				end:  bodyEnd,
-				text: wrapWithAwaitGuard(bodySrc, rw.guardIdent, rw.unwrapIdent),
-				seq:  rw.nextSeq(),
-			})
-			return
-		}
 		rw.collectStmtEdits(s.Body, inNestedFunc, edits)
 	case *syntax.LabeledStmt:
 		rw.collectStmtEdits(s.Body, inNestedFunc, edits)
@@ -1263,6 +1215,18 @@ func mapSyntaxErrorWithPrefix(filename string, userLineCount, inlinePrefix int, 
 			Line:     line,
 			Column:   col,
 			Cause:    sse,
+		}
+	}
+	var ce *compiler.Error
+	if errors.As(err, &ce) {
+		line, col := mapSyntaxPosition(ce.Line, ce.Col, userLineCount, inlinePrefix)
+		return &EvalError{
+			Kind:     ErrKindSyntax,
+			Message:  ce.Message(),
+			Filename: filename,
+			Line:     line,
+			Column:   col,
+			Cause:    ce,
 		}
 	}
 	return &EvalError{

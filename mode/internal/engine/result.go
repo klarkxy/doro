@@ -88,8 +88,8 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 
 	st := jsonResultState{
 		objectProto: r.objectProto, directStringType: r.importedStringType(vm), maxBytes: maxBytes,
-		exactFloatBytes: r.samplePreviews,
-		visiting:        make(map[*goja.Object]struct{}),
+		samplePreviews: r.samplePreviews,
+		visiting:       make(map[*goja.Object]struct{}),
 	}
 	val, ok := st.convert(v, 0)
 	if ok {
@@ -156,7 +156,7 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 type jsonResultState struct {
 	objectProto      *goja.Object
 	directStringType reflect.Type
-	exactFloatBytes  bool
+	samplePreviews   bool
 	maxBytes         int
 	usedBytes        int
 	oversized        bool
@@ -241,7 +241,7 @@ func (s *jsonResultState) convert(v goja.Value, depth int) (any, bool) {
 			// Preflight must not reject an exact-fit JSON result before
 			// marshal. In the ranges where 'g' uses exponents, its width
 			// can differ in either direction from encoding/json's.
-			if a := math.Abs(num); s.exactFloatBytes && (a < 1e-4 || a >= 1e6) {
+			if a := math.Abs(num); s.samplePreviews && (a < 1e-4 || a >= 1e6) {
 				encoded, _ := json.Marshal(num) // finite by the check above
 				return num, s.addBytes(len(encoded))
 			}
@@ -290,8 +290,9 @@ func (s *jsonResultState) convertObject(obj *goja.Object, depth int) (any, bool)
 		if rawLen < 0 {
 			return nil, false
 		}
-		// Each array element takes at least 1 byte (+ separator), so length > maxBytes guarantees overflow.
-		if rawLen > int64(s.maxBytes) {
+		// With both brackets charged, each element needs a digit and
+		// a comma except the first. Avoid getters on a guaranteed miss.
+		if rawLen > int64(s.maxBytes) || s.samplePreviews && rawLen > int64((s.maxBytes-s.usedBytes+1)/2) {
 			s.oversized = true
 			return nil, false
 		}
@@ -334,6 +335,18 @@ func (s *jsonResultState) convertObject(obj *goja.Object, depth int) (any, bool)
 		keys, err := safeObjectKeys(obj)
 		if err != nil {
 			return nil, false
+		}
+		if s.samplePreviews {
+			// Charge the smallest possible value for every key before
+			// invoking any getter. The first key does not need a comma.
+			room := s.maxBytes - s.usedBytes + 1
+			for _, k := range keys {
+				if len(k) > room-5 { // ,"":0 plus the key itself
+					s.oversized = true
+					return nil, false
+				}
+				room -= len(k) + 5
+			}
 		}
 		// A result with many keys can exceed the byte budget after just
 		// a few properties. Avoid reserving a full map before we know.

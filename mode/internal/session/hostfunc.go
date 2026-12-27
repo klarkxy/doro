@@ -43,6 +43,8 @@ type (
 	HostFuncHandler = engine.HostFuncHandler
 	HostFuncOptions = engine.HostFuncOptions
 	HostFunc        = engine.HostFunc
+	HostResult      = engine.HostResult
+	SourceWarning   = engine.SourceWarning
 )
 
 // NewHostFunc constructs a controlled HostFunc using the given options and handler.

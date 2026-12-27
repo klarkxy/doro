@@ -12,6 +12,7 @@ package mode
 import (
 	"context"
 
+	"github.com/klarkxy/doro/mode/internal/engine"
 	"github.com/klarkxy/doro/mode/internal/modules"
 	"github.com/klarkxy/doro/mode/internal/session"
 )
@@ -98,9 +99,13 @@ const (
 // Controlled module registry boundary types.
 type (
 	SourceLoader     = modules.SourceLoader
+	OriginLoader     = modules.OriginLoader
 	SourceLoaderFunc = modules.SourceLoaderFunc
 	PackageLister    = modules.PackageLister
+	PackageHelp      = modules.PackageHelp
 	NativeModule     = modules.NativeModule
+	Operation        = modules.Operation
+	Capability       = modules.Capability
 	ModuleInfo       = modules.ModuleInfo
 	ModuleRegistry   = modules.Registry
 	AvailableLister  = modules.AvailableLister
@@ -118,9 +123,21 @@ func Run(ctx context.Context, opts Options, req Request) (Result, error) {
 	return session.Run(ctx, opts, req)
 }
 
+// Capabilities lists public, host-supplied metadata without importing packages
+// or invoking tools. Call off the VM loop, as enumerating packages may do I/O.
+func Capabilities(reg ModuleRegistry) []Capability {
+	return engine.Capabilities(reg)
+}
+
 // NewStaticRegistry creates an empty in-memory controlled module registry.
 func NewStaticRegistry(loader SourceLoader) *StaticRegistry {
 	return modules.NewStaticRegistry(loader)
+}
+
+// LoadSourceWithOrigin lets registry overlays forward optional reload support
+// without changing the source identity or granting it to ordinary loaders.
+func LoadSourceWithOrigin(reg ModuleRegistry, virtualPath string) ([]byte, string, error) {
+	return modules.LoadSourceWithOrigin(reg, virtualPath)
 }
 
 // ResolveVirtualPath resolves a CommonJS path inside pure POSIX virtual space rooted at "/".

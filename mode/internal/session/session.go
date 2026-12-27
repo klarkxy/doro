@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -255,6 +256,13 @@ type Request struct {
 
 // Result describes the host-facing outcome of one Session.Submit call.
 type Result struct {
+	// SourceWarnings retains the first eight distinct warnings in delivery
+	// order, before redaction. A repeat of a retained warning is covered.
+	SourceWarnings []SourceWarning `json:"source_warnings,omitempty"`
+	// SourceWarningsDropped counts calls not covered by those eight, including
+	// every repeat of an unretained warning. Delivery order can affect the count.
+	SourceWarningsDropped int `json:"source_warnings_dropped,omitempty"`
+
 	SessionID string `json:"session_id,omitempty"`
 	// TurnSeq is the globally monotonic turn sequence number (1-based) matching turn-N.js.
 	// It is 0 only when Submit failed before sequence allocation (e.g. closed, busy,
@@ -262,8 +270,11 @@ type Result struct {
 	TurnSeq int64 `json:"turn_seq,omitempty"`
 	// LastTurnSeq is the highest number reserved by this submission,
 	// including nested public turns. It is host bookkeeping only.
-	LastTurnSeq int64  `json:"-"`
-	Actor       string `json:"actor,omitempty"`
+	LastTurnSeq int64 `json:"-"`
+	// ResultRef is the live binding at commit time. Hosts must check the
+	// VM lifecycle before advertising it to a client.
+	ResultRef string `json:"-"`
+	Actor     string `json:"actor,omitempty"`
 	// FloorDepth is the 0-based floor stack index at which this turn executed (0 for root
 	// turns, 1+ for nested BorrowFloor turns). Distinct from Session.FloorDepth(), which
 	// returns the current count of active frames on the stack.
@@ -414,6 +425,16 @@ func Run(ctx context.Context, opts Options, req Request) (Result, error) {
 // ID returns the unique, non-reusable instance identifier of this Session.
 func (s *Session) ID() string {
 	return s.id
+}
+
+// Redact the whole field first. A redactor may expand a short input, so
+// enforce the wire budget again without retaining an oversized backing string.
+func (s *Session) redactWarningField(field string, limit int) string {
+	safe := strings.ToValidUTF8(s.redactString(field), "\uFFFD")
+	if len(safe) > limit {
+		return strings.Clone(trimUTF8(safe, limit))
+	}
+	return safe
 }
 
 func (s *Session) redactString(v string) string {
@@ -735,6 +756,12 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 		},
 	})
 
+	for i := range execRes.SourceWarnings {
+		w := &execRes.SourceWarnings[i]
+		w.Source = s.redactWarningField(w.Source, engine.MaxSourceNameBytes)
+		w.Reason = s.redactWarningField(w.Reason, engine.MaxSourceReasonBytes)
+		w.Hint = s.redactWarningField(w.Hint, engine.MaxSourceHintBytes)
+	}
 	effectiveSeq := turnSeq
 	if !req.Internal && effectiveSeq == 0 {
 		if execRes.TurnSeq > 0 {
@@ -778,10 +805,13 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 			SessionID:               s.id,
 			TurnSeq:                 effectiveSeq,
 			LastTurnSeq:             lastSeq(),
+			ResultRef:               execRes.ResultRef,
 			Actor:                   actor,
 			FloorDepth:              depth,
 			Status:                  StatusCompleted,
 			HasResult:               execRes.HasResult,
+			SourceWarnings:          execRes.SourceWarnings,
+			SourceWarningsDropped:   execRes.SourceWarningsDropped,
 			Value:                   execRes.Value,
 			Preview:                 execRes.Preview,
 			Truncated:               execRes.Truncated,
@@ -807,6 +837,8 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 
 	res, submitErr := s.mapSubmitError(turnCtx, actor, depth, effectiveSeq, err, bgSnap, prepareFinish)
 	res.LastTurnSeq = lastSeq()
+	res.SourceWarnings = execRes.SourceWarnings
+	res.SourceWarningsDropped = execRes.SourceWarningsDropped
 	emitEnd(res)
 	releaseSlot()
 	return res, submitErr

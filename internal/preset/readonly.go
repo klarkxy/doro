@@ -182,7 +182,7 @@ const (
 
 func (w *workspace) asyncFS(name, usage string, handler mode.HostFuncHandler) *mode.HostFunc {
 	return mode.NewHostFunc(mode.HostFuncOptions{
-		Name: name, Description: usage, CaptureContext: w.withActiveCWD,
+		Name: name, Description: usage, Detail: fsHelpDetail(name), CaptureContext: w.withActiveCWD,
 	}, debuglog.Measure(name, handler))
 }
 

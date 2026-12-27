@@ -842,11 +842,11 @@ func TestHostFunc_UnregisteredCapabilityDiagnosticsNoFallback(t *testing.T) {
 	`, inputs)
 
 	m := res.Value.(map[string]any)
-	if !strings.Contains(fmt.Sprint(m["missingMod"]), "capability not found") || !strings.Contains(fmt.Sprint(m["missingMod"]), "nonexistent") {
-		t.Fatalf("missingMod diagnostic unclear: %v", m["missingMod"])
-	}
-	if !strings.Contains(fmt.Sprint(m["noFallbackToInputs"]), "capability not found") || !strings.Contains(fmt.Sprint(m["noFallbackToInputs"]), "onlyinput") {
-		t.Fatalf("require() fell back or gave unclear error for inputs-only key: %v", m["noFallbackToInputs"])
+	for key, input := range map[string]string{"missingMod": "nonexistent", "noFallbackToInputs": "onlyinput"} {
+		msg := fmt.Sprint(m[key])
+		if !strings.Contains(msg, "capability not found") || !strings.Contains(msg, "help.search") || strings.Contains(msg, input) {
+			t.Fatalf("%s: expected safe discovery guidance, got %q", key, msg)
+		}
 	}
 	if fmt.Sprint(m["noFallbackToModules"]) == "NO_ERROR" {
 		t.Fatalf("inputs.onlymod() unexpectedly succeeded by falling back to module")

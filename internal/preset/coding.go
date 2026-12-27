@@ -2,7 +2,6 @@ package preset
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -162,13 +161,25 @@ func (CodingPreset) Apply(_ context.Context, opts ApplyOptions, reg *mode.Static
 	); err != nil {
 		return fmt.Errorf("register coding module: %w", err)
 	}
-	if err := registerDollarModuleSource(reg); err != nil {
+	if err := registerCodingPackage(reg, "$", dollarModuleSource, dollarHelp()); err != nil {
 		return fmt.Errorf("register $ module: %w", err)
 	}
-	if err := registerProcessModuleSource(reg); err != nil {
+	if err := registerCodingPackage(reg, "process", processModuleSource, nil); err != nil {
 		return fmt.Errorf("register process module: %w", err)
 	}
 	return nil
+}
+
+// Bare require probes package.json and sibling files before index.js. Keep
+// bootstrap entirely in memory even when a local module mount is unavailable.
+// Export the existing index aliases without importing local subpaths.
+func registerCodingPackage(reg *mode.StaticRegistry, name, source string, help *mode.PackageHelp) error {
+	if err := reg.RegisterPackage(name, map[string]string{
+		"package.json": `{"exports":{".":"./index.js","./index":"./index.js","./index.js":"./index.js"}}`,
+	}); err != nil {
+		return err
+	}
+	return reg.RegisterSourceWithHelp("/node_modules/"+name+"/index.js", []byte(source), help)
 }
 
 type workspace struct {
@@ -454,10 +465,11 @@ func (w *workspace) fsList(ctx context.Context, args []any) (any, error) {
 
 	recursive := false
 	includeHidden := false
-	maxEntries := defaultListMaxEntries
+	var opts map[string]any
 
 	if len(args) >= 2 && args[1] != nil {
-		opts, ok := args[1].(map[string]any)
+		var ok bool
+		opts, ok = args[1].(map[string]any)
 		if !ok {
 			return nil, fmt.Errorf("%w: fs.list opts must be an object", mode.ErrInvalidArgument)
 		}
@@ -475,13 +487,10 @@ func (w *workspace) fsList(ctx context.Context, args []any) (any, error) {
 			}
 			includeHidden = b
 		}
-		if v, exists := opts["maxEntries"]; exists && v != nil {
-			n, err := toPositiveInt(v, "maxEntries")
-			if err != nil {
-				return nil, err
-			}
-			maxEntries = min(n, hardListMaxEntries)
-		}
+	}
+	page, err := newEntryPage(opts)
+	if err != nil {
+		return nil, err
 	}
 
 	activeCWD := w.readCWD(ctx)
@@ -504,105 +513,55 @@ func (w *workspace) fsList(ctx context.Context, args []any) (any, error) {
 		return nil, fmt.Errorf("path %q is not a directory", displayDir)
 	}
 
-	// Display every entry relative to the same cwd. Re-evaluating its
-	// symlinks for every name adds a filesystem walk per result.
-	entries := make([]any, 0)
-	if !recursive {
-		dirEntries, err := os.ReadDir(absDir)
-		if err != nil {
-			return nil, fmt.Errorf("read directory %q failed", displayDir)
-		}
-		for _, de := range dirEntries {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			name := de.Name()
-			if shouldSkipDefaultDir(name, de.IsDir(), includeHidden) {
-				continue
-			}
-			full := filepath.Join(absDir, name)
-			if !w.guard.EntryAllowed(full, de) {
-				continue
-			}
-			if w.guard.IsSensitiveForTraversal(full) {
-				continue
-			}
-			if de.Type()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
-				if resolved, evalErr := filepath.EvalSymlinks(full); evalErr == nil && w.guard.IsSensitiveForTraversal(resolved) {
-					continue
-				}
-			}
-			fi, err := de.Info()
-			if err != nil {
-				continue
-			}
-			entries = append(entries, map[string]any{
-				"name":  name,
-				"path":  w.guard.displayPath(full, activeCWD),
-				"isDir": de.IsDir(),
-				"size":  fi.Size(),
-			})
-			if len(entries) >= maxEntries {
-				break
-			}
-		}
-		return entries, nil
-	}
-
-	stopWalk := errors.New("max entries reached")
-	walkErr := filepath.WalkDir(absDir, func(path string, d fs.DirEntry, walkErr error) error {
+	// WalkDir visits siblings in filename order. Prune after emitting a
+	// directory in shallow mode, including when it precedes the requested page.
+	err = filepath.WalkDir(absDir, func(path string, d fs.DirEntry, walkErr error) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if walkErr != nil {
+			if path == absDir {
+				return fmt.Errorf("read directory %q failed", displayDir)
+			}
+			page.unknown = "ioError"
 			return nil
 		}
 		if path == absDir {
 			return nil
 		}
-		name := d.Name()
-		if shouldSkipDefaultDir(name, d.IsDir(), includeHidden) {
+		if !page.canProbe() {
+			return filepath.SkipAll
+		}
+		if shouldSkipDefaultDir(d.Name(), d.IsDir(), includeHidden) || !page.allowed(w, path, d) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
 			return nil
-		}
-		if !w.guard.EntryAllowed(path, d) {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if w.guard.IsSensitiveForTraversal(path) {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !d.IsDir() && d.Type()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
-			if resolved, evalErr := filepath.EvalSymlinks(path); evalErr == nil && w.guard.IsSensitiveForTraversal(resolved) {
-				return nil
-			}
 		}
 		fi, err := d.Info()
 		if err != nil {
-			return nil
+			page.unknown = "ioError"
+		} else if page.take() {
+			page.items = append(page.items, map[string]any{
+				"name": d.Name(), "path": w.guard.displayPath(path, activeCWD),
+				"isDir": d.IsDir(), "size": fi.Size(),
+			})
 		}
-		entries = append(entries, map[string]any{
-			"name":  name,
-			"path":  w.guard.displayPath(path, activeCWD),
-			"isDir": d.IsDir(),
-			"size":  fi.Size(),
-		})
-		if len(entries) >= maxEntries {
-			return stopWalk
+		if page.more {
+			return filepath.SkipAll
+		}
+		if d.IsDir() && !recursive {
+			return filepath.SkipDir
 		}
 		return nil
 	})
-	if walkErr != nil && !errors.Is(walkErr, stopWalk) {
-		return nil, walkErr
+	if err != nil {
+		return nil, err
 	}
-	return entries, nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return page.result("fs.list"), nil
 }
 
 func (w *workspace) fsStat(ctx context.Context, args []any) (any, error) {

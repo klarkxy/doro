@@ -58,6 +58,18 @@ func TestDirtyArchiveSurvivesBusyWakeShutdown(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("wake did not start")
 	}
+	// Force the fast cancellation interleaving: the submitter clears busy
+	// after Close starts, but before Close classifies VMs for archiving.
+	cancel := m.closeCancel
+	m.closeCancel = func() {
+		cancel()
+		select {
+		case err := <-done:
+			done <- err
+		case <-time.After(5 * time.Second):
+			t.Error("canceled submit did not drain before VM classification")
+		}
+	}
 	if err := m.Close(); err != nil {
 		t.Fatal(err)
 	}

@@ -251,13 +251,16 @@ func prepareGoValue(val any, limits InputLimits, allowFuncs bool, rootPath strin
 }
 
 func prepareGoValueWithCategory(val any, limits InputLimits, category error, allowFuncs bool, rootPath string) (preparedValue, error) {
-	st := &goPrepState{
+	return newGoPrepState(limits, category, allowFuncs).prepare(val, 0, rootValuePath(rootPath))
+}
+
+func newGoPrepState(limits InputLimits, category error, allowFuncs bool) *goPrepState {
+	return &goPrepState{
 		limits:     limits.normalize(),
 		category:   category,
 		allowFuncs: allowFuncs,
 		visiting:   make(map[visitKey]struct{}),
 	}
-	return st.prepare(val, 0, rootValuePath(rootPath))
 }
 
 func (s *goPrepState) prepare(val any, depth int, path valuePath) (preparedValue, error) {

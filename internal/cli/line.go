@@ -646,6 +646,9 @@ func buildAgentSystemPromptWithRegistry(reg *preset.Registry, eff EffectiveConfi
 		"- Errors or interrupts may leave partial state from statements that ran before the failure—check existing bindings before retrying mutating steps.",
 	}, "\n"))
 
+	if eff.taskIndex != "" {
+		sections = append(sections, eff.taskIndex)
+	}
 	// Resolve active presets that provide co-located prompt sections.
 	var activeProviders []preset.PromptProvider
 	seenPreset := make(map[string]bool)
@@ -750,7 +753,11 @@ func buildAgentSystemPromptWithRegistry(reg *preset.Registry, eff EffectiveConfi
 		if hasMCPHub {
 			sb.WriteString("\n- require(\"mcp\") -> { servers(), async tools(serverName), async call(serverName, toolName, args?) }")
 		}
-		for _, m := range mcpSubModules {
+		for i, m := range mcpSubModules {
+			if i >= 8 {
+				sb.WriteString("\n- More MCP sources via help.search(query).")
+				break
+			}
 			sb.WriteString(fmt.Sprintf("\n- require(%q) -> { name, async tools(), async call(toolName, args?) }", m))
 		}
 		capParts = append(capParts, sb.String())
@@ -759,7 +766,11 @@ func buildAgentSystemPromptWithRegistry(reg *preset.Registry, eff EffectiveConfi
 	if len(customModules) > 0 || hasModulesDir {
 		var sb strings.Builder
 		sb.WriteString("Additional mounted modules:")
-		for _, m := range customModules {
+		for i, m := range customModules {
+			if i >= 8 {
+				sb.WriteString("\n- More modules via help.search(query).")
+				break
+			}
 			sb.WriteString(fmt.Sprintf("\n- require(%q)", m))
 		}
 		if hasModulesDir {

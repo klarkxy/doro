@@ -6,13 +6,15 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 )
 
 func TestIntegrationsPluginBundleConsistency(t *testing.T) {
 	// 1. Standalone universal skill and plugin-bundled skill must remain byte-identical.
-	srcSkillPath := filepath.Join("integrations", "doro-code-mode", "SKILL.md")
-	bundledSkillPath := filepath.Join("integrations", "doro-plugin", "skills", "doro-code-mode", "SKILL.md")
+	srcSkillPath := filepath.Join("integrations", "doro-mode", "SKILL.md")
+	bundledSkillPath := filepath.Join("integrations", "doro-plugin", "skills", "doro-mode", "SKILL.md")
 	srcSkill, err := os.ReadFile(srcSkillPath)
 	if err != nil {
 		t.Fatalf("read %s: %v", srcSkillPath, err)
@@ -23,6 +25,41 @@ func TestIntegrationsPluginBundleConsistency(t *testing.T) {
 	}
 	if !bytes.Equal(srcSkill, bundledSkill) {
 		t.Fatalf("%s and %s diverged; keep them byte-identical", srcSkillPath, bundledSkillPath)
+	}
+
+	// Read the two plain scalar fields the Skill publishes. No YAML dependency.
+	front, _, closed := strings.Cut(strings.ReplaceAll(string(srcSkill), "\r\n", "\n"), "\n---\n")
+	if !closed || !strings.HasPrefix(front, "---\n") {
+		t.Fatal("missing Skill front matter")
+	}
+	var name, description string
+	for _, line := range strings.Split(front, "\n") {
+		key, value, _ := strings.Cut(line, ":")
+		switch key {
+		case "name":
+			name = strings.TrimSpace(value)
+		case "description":
+			description = strings.TrimSpace(value)
+		}
+	}
+	if name != "doro-mode" || name != filepath.Base(filepath.Dir(srcSkillPath)) || name != filepath.Base(filepath.Dir(bundledSkillPath)) {
+		t.Fatalf("Skill name %q must match both doro-mode directories", name)
+	}
+	for _, base := range []string{"integrations", "integrations/doro-plugin/skills"} {
+		old := filepath.Join(base, "doro-code-mode")
+		if _, err := os.Lstat(old); !os.IsNotExist(err) {
+			t.Errorf("legacy Skill must be absent at %s (stat error: %v)", old, err)
+		}
+	}
+	for _, path := range []string{"README.md", "integrations/README.md", "integrations/doro-plugin/README.md", "integrations/doro-plugin/rules/AGENTS.md"} {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		doc := strings.ToLower(string(raw))
+		if !strings.Contains(doc, name) || strings.Contains(doc, "doro-code-mode") || strings.Contains(doc, "doro code mode") {
+			t.Errorf("check doro mode references in %s; keep legacy spellings in MIGRATION.md", path)
+		}
 	}
 
 	// 2. Validate Agent Plugins 1.1.0 plugin.json closed top-level schema.
@@ -40,6 +77,16 @@ func TestIntegrationsPluginBundleConsistency(t *testing.T) {
 	}
 	if got, _ := pluginMap["name"].(string); got != "doro" {
 		t.Fatalf("plugin.json name = %q, want %q", got, "doro")
+	}
+	pluginDescription, _ := pluginMap["description"].(string)
+	for _, term := range []string{"doro mode", "run_code", "persistent JavaScript window", "batch", "cross-turn"} {
+		if !strings.Contains(description, term) || !strings.Contains(pluginDescription, term) {
+			t.Errorf("Skill and plugin descriptions should both mention %q", term)
+		}
+	}
+	keywords, _ := pluginMap["keywords"].([]any)
+	if !slices.Contains(keywords, any("code-mode")) {
+		t.Error("plugin should retain the generic code-mode keyword")
 	}
 	allowedPluginKeys := map[string]bool{
 		"$schema":           true,

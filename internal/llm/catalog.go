@@ -238,30 +238,35 @@ func (c *ModelCatalog) Snapshot() ModelCatalogSnapshot {
 //     so custom gateways and unknown/custom models never borrow unrelated vendor
 //     capabilities.
 func (c *ModelCatalog) Lookup(lookup ModelLookup) (ModelCatalogEntry, string, bool) {
+	entry, prov, ok, _ := c.lookupDetailed(lookup)
+	return entry, prov, ok
+}
+
+func (c *ModelCatalog) lookupDetailed(lookup ModelLookup) (entry ModelCatalogEntry, providerID string, ok bool, ambiguous bool) {
 	if c == nil {
-		return ModelCatalogEntry{}, "", false
+		return ModelCatalogEntry{}, "", false, false
 	}
 	model := strings.TrimSpace(lookup.Model)
 	if model == "" {
-		return ModelCatalogEntry{}, "", false
+		return ModelCatalogEntry{}, "", false, false
 	}
 
 	if explicitProv := normalizeExplicitProviderHint(lookup.Provider); explicitProv != "" {
 		if e, ok := c.lookupInScopedProvider(explicitProv, model); ok {
-			return e, explicitProv, true
+			return e, explicitProv, true, false
 		}
-		return ModelCatalogEntry{}, "", false
+		return ModelCatalogEntry{}, "", false, false
 	}
 
 	if urlProv := CatalogProviderFromBaseURL(lookup.BaseURL); urlProv != "" {
 		if e, ok := c.lookupInScopedProvider(urlProv, model); ok {
-			return e, urlProv, true
+			return e, urlProv, true, false
 		}
-		return ModelCatalogEntry{}, "", false
+		return ModelCatalogEntry{}, "", false, false
 	}
 
 	if prefix, rest, hasSlash := strings.Cut(model, "/"); hasSlash {
-		_, exactProv, exactCount := c.lookupExactFullModelAcrossProviders(model)
+		exactEntry, exactProv, exactCount := c.lookupExactFullModelAcrossProviders(model)
 		prefixProv := c.resolveKnownPrefixProvider(prefix)
 		if prefixProv != "" {
 			if e, ok := c.lookupInProvider(prefixProv, rest); ok {
@@ -269,45 +274,48 @@ func (c *ModelCatalog) Lookup(lookup ModelLookup) (ModelCatalogEntry, string, bo
 				// catalog provider (e.g. alibaba "ZHIPU/GLM-5.2" vs alias "zhipu"),
 				// refuse to guess across providers without explicit scoping.
 				if exactCount > 0 && (exactCount > 1 || exactProv != prefixProv) {
-					return ModelCatalogEntry{}, "", false
+					return ModelCatalogEntry{}, "", false, true
 				}
-				return e, prefixProv, true
+				return e, prefixProv, true, false
 			}
-			// Allow exact full-ID match ONLY within the prefix's own provider;
-			// never fall through to a different provider when an official prefix was named.
-			if e, ok := c.lookupInProvider(prefixProv, model); ok {
-				return e, prefixProv, true
+			// Allow exact full-ID match ONLY when uniquely owned by prefixProv itself;
+			// never fall through to a different provider or guess across multiple matches.
+			if exactCount == 1 && exactProv == prefixProv {
+				return exactEntry, prefixProv, true, false
 			}
-			return ModelCatalogEntry{}, "", false
+			return ModelCatalogEntry{}, "", false, exactCount > 1
 		}
 		// Non-official prefix: do NOT strip relay prefixes.
-		return ModelCatalogEntry{}, "", false
+		return ModelCatalogEntry{}, "", false, false
 	}
 
 	proto := NormalizeProtocol(lookup.Protocol)
 	switch proto {
 	case ProtocolAnthropic:
 		if e, ok := c.lookupInProvider("anthropic", model); ok {
-			return e, "anthropic", true
+			return e, "anthropic", true, false
 		}
-		return ModelCatalogEntry{}, "", false
+		return ModelCatalogEntry{}, "", false, false
 	case ProtocolOpenAIResponses:
 		if e, ok := c.lookupInProvider("openai", model); ok {
-			return e, "openai", true
+			return e, "openai", true, false
 		}
-		return ModelCatalogEntry{}, "", false
+		return ModelCatalogEntry{}, "", false, false
 	case ProtocolOpenAI:
 		if e, ok := c.lookupInProvider("openai", model); ok {
 			// On an unscoped OpenAI-compatible custom endpoint, refuse to guess if
 			// another catalog provider also defines the exact same bare model ID.
 			if _, _, count := c.lookupExactFullModelAcrossProviders(model); count > 1 {
-				return ModelCatalogEntry{}, "", false
+				return ModelCatalogEntry{}, "", false, true
 			}
-			return e, "openai", true
+			return e, "openai", true, false
 		}
-		return ModelCatalogEntry{}, "", false
+		if _, _, count := c.lookupExactFullModelAcrossProviders(model); count > 1 {
+			return ModelCatalogEntry{}, "", false, true
+		}
+		return ModelCatalogEntry{}, "", false, false
 	default:
-		return ModelCatalogEntry{}, "", false
+		return ModelCatalogEntry{}, "", false, false
 	}
 }
 

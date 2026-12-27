@@ -265,17 +265,18 @@ func TestGenModels_InvalidOrEmptyInputNeverOverwritesExistingSnapshot(t *testing
 		})
 	}
 
-	// Large JSON numbers in unconsumed metadata (e.g. cost: 1e400) must not fail refresh.
-	t.Run("large number in unconsumed metadata tolerated", func(t *testing.T) {
+	// Large JSON numbers and distinct case-sensitive keys in unconsumed metadata
+	// must not fail refresh (only consumed struct fields reject case-folded duplicates).
+	t.Run("unconsumed metadata large numbers and distinct-case keys tolerated", func(t *testing.T) {
 		inPath := filepath.Join(dir, "large_unconsumed_num.json")
 		outLarge := filepath.Join(dir, "snap_large_num.json")
-		payload := `{"openai":{"models":{"m":{"id":"m","limit":{"context":128000,"output":4096},"cost":{"input":1e400}}}}}`
+		payload := `{"openai":{"models":{"m":{"id":"m","limit":{"context":128000,"output":4096},"cost":{"input":1e400},"experimental":{"foo":1,"Foo":2}}}}}`
 		if err := os.WriteFile(inPath, []byte(payload), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		stats, err := run(generateOptions{InPath: inPath, OutPath: outLarge})
 		if err != nil {
-			t.Fatalf("large unconsumed number should succeed: %v", err)
+			t.Fatalf("unconsumed metadata should succeed: %v", err)
 		}
 		if stats.Providers != 1 || stats.Models != 1 {
 			t.Fatalf("unexpected stats: %+v", stats)

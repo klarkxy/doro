@@ -478,14 +478,16 @@ func decodeUniqueObjectMembers(data []byte, normalizeLower bool) (map[string]jso
 	return out, nil
 }
 
-// validateNoDuplicateJSONKeys recursively checks every JSON object in data for
-// exact or case-folded duplicate member keys before structured unmarshaling can
-// silently overwrite them. UseNumber() avoids float64 overflow on large numbers
-// in unconsumed metadata fields.
+// validateNoDuplicateJSONKeys checks every JSON object in a provider entry for
+// exact duplicate keys, and additionally rejects case-folded duplicates on the
+// declared struct fields consumed by rawProvider/rawModel/rawModalities/rawLimit
+// (matching encoding/json's case-insensitive struct field matching without false
+// positives on unrelated metadata objects). UseNumber() avoids float64 overflow
+// on large numbers in unconsumed metadata fields.
 func validateNoDuplicateJSONKeys(data []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
-	if err := checkDuplicateKeysValue(dec); err != nil {
+	if err := checkDuplicateKeysValue(dec, structScopeProvider); err != nil {
 		return err
 	}
 	if _, err := dec.Token(); err != io.EOF {
@@ -494,7 +496,18 @@ func validateNoDuplicateJSONKeys(data []byte) error {
 	return nil
 }
 
-func checkDuplicateKeysValue(dec *json.Decoder) error {
+type jsonStructScope uint8
+
+const (
+	structScopeAny jsonStructScope = iota
+	structScopeProvider
+	structScopeModelsMap
+	structScopeModel
+	structScopeModalities
+	structScopeLimit
+)
+
+func checkDuplicateKeysValue(dec *json.Decoder, scope jsonStructScope) error {
 	tok, err := dec.Token()
 	if err != nil {
 		return err
@@ -505,7 +518,8 @@ func checkDuplicateKeysValue(dec *json.Decoder) error {
 	}
 	switch delim {
 	case '{':
-		seenLower := make(map[string]bool)
+		seenExact := make(map[string]bool)
+		seenFolded := make(map[string]bool)
 		for dec.More() {
 			kTok, err := dec.Token()
 			if err != nil {
@@ -515,12 +529,23 @@ func checkDuplicateKeysValue(dec *json.Decoder) error {
 			if !ok {
 				return errors.New("expected object key string")
 			}
-			lk := strings.ToLower(k)
-			if seenLower[lk] {
+			if seenExact[k] {
 				return fmt.Errorf("duplicate JSON key %q", k)
 			}
-			seenLower[lk] = true
-			if err := checkDuplicateKeysValue(dec); err != nil {
+			seenExact[k] = true
+
+			childScope := structScopeAny
+			lk := strings.ToLower(k)
+			if isConsumedStructField(scope, lk) {
+				if seenFolded[lk] {
+					return fmt.Errorf("duplicate JSON key %q", k)
+				}
+				seenFolded[lk] = true
+				childScope = childStructScope(scope, lk)
+			} else if scope == structScopeModelsMap {
+				childScope = structScopeModel
+			}
+			if err := checkDuplicateKeysValue(dec, childScope); err != nil {
 				return err
 			}
 		}
@@ -533,7 +558,7 @@ func checkDuplicateKeysValue(dec *json.Decoder) error {
 		}
 	case '[':
 		for dec.More() {
-			if err := checkDuplicateKeysValue(dec); err != nil {
+			if err := checkDuplicateKeysValue(dec, structScopeAny); err != nil {
 				return err
 			}
 		}
@@ -546,6 +571,40 @@ func checkDuplicateKeysValue(dec *json.Decoder) error {
 		}
 	}
 	return nil
+}
+
+func isConsumedStructField(scope jsonStructScope, lowerKey string) bool {
+	switch scope {
+	case structScopeProvider:
+		return lowerKey == "id" || lowerKey == "models"
+	case structScopeModel:
+		switch lowerKey {
+		case "id", "type", "modalities", "limit", "reasoning", "tool_call", "structured_output":
+			return true
+		}
+	case structScopeModalities:
+		return lowerKey == "output"
+	case structScopeLimit:
+		return lowerKey == "context" || lowerKey == "output"
+	}
+	return false
+}
+
+func childStructScope(scope jsonStructScope, lowerKey string) jsonStructScope {
+	switch scope {
+	case structScopeProvider:
+		if lowerKey == "models" {
+			return structScopeModelsMap
+		}
+	case structScopeModel:
+		switch lowerKey {
+		case "modalities":
+			return structScopeModalities
+		case "limit":
+			return structScopeLimit
+		}
+	}
+	return structScopeAny
 }
 
 func isLanguageModel(m rawModel) bool {

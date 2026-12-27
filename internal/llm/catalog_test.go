@@ -399,6 +399,27 @@ func TestResolveCapabilitiesWithSyntheticCatalogPrecedenceAndMissingFields(t *te
 		t.Fatalf("explicit provider alibaba should resolve ZHIPU/GLM-5.2: ok=%v prov=%q entry=%+v", ok, p, e)
 	}
 
+	// Ambiguous multi-provider collision on a legacy-named model (e.g. "gpt-5" in two providers)
+	// must stay unknown rather than falling back to legacy prefix heuristics.
+	collidingLegacyCat, err := ParseModelCatalog([]byte(`{
+  "schema_version": 1,
+  "source": "test://colliding-legacy",
+  "providers": [
+    {"id": "deepseek", "models": [{"id": "gpt-5", "context": 64000, "reasoning": false}]},
+    {"id": "openai", "models": [{"id": "gpt-5", "context": 400000, "reasoning": true}]}
+  ]
+}`))
+	if err != nil {
+		t.Fatalf("ParseModelCatalog(collidingLegacyCat): %v", err)
+	}
+	if ambig := ResolveCapabilitiesWithCatalog(collidingLegacyCat, ModelLookup{
+		Protocol: ProtocolOpenAI,
+		BaseURL:  "https://custom-proxy.example/v1",
+		Model:    "gpt-5",
+	}, Capabilities{}); !ambig.IsEmpty() {
+		t.Fatalf("ambiguous multi-provider gpt-5 must skip legacy fallback and stay unknown, got %+v", ambig)
+	}
+
 	// 3. Explicit unknown vendor must not fall back to openai.
 	customVendor := ResolveCapabilitiesWithCatalog(cat, ModelLookup{
 		Protocol: ProtocolOpenAI,

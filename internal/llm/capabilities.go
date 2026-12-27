@@ -362,8 +362,16 @@ func sanitizeValidCapabilities(c Capabilities) Capabilities {
 
 func defaultCapabilitiesWithCatalog(cat *ModelCatalog, lookup ModelLookup) Capabilities {
 	p := NormalizeProtocol(lookup.Protocol)
-	if entry, _, ok := cat.Lookup(lookup); ok {
+	entry, _, ok, ambiguous := cat.lookupDetailed(lookup)
+	if ok {
 		caps := entry.Capabilities()
+		if p == ProtocolAnthropic {
+			caps.PromptCaching = CapabilitySupported
+		}
+		return caps
+	}
+	if ambiguous {
+		var caps Capabilities
 		if p == ProtocolAnthropic {
 			caps.PromptCaching = CapabilitySupported
 		}
@@ -490,31 +498,35 @@ func unknownModelFallbackCapabilities(cat *ModelCatalog, lookup ModelLookup) Cap
 // stripISODateSuffix removes a single trailing valid "-YYYY-MM-DD" calendar
 // release date suffix from model (e.g. "gpt-4.1-2025-04-14" -> "gpt-4.1").
 // Invalid calendar dates (e.g. 2025-99-99) and stacked/repeated date suffixes
-// (e.g. gpt-4o-2024-08-06-2025-01-01) are rejected.
+// (e.g. gpt-4o-2024-08-06-2025-01-01) are rejected in O(1) without recursion.
 func stripISODateSuffix(model string) (string, bool) {
-	// "-YYYY-MM-DD" is 11 ASCII bytes.
-	if len(model) <= 11 {
-		return "", false
-	}
-	sfx := model[len(model)-11:]
-	if sfx[0] != '-' || sfx[5] != '-' || sfx[8] != '-' {
-		return "", false
-	}
-	for _, idx := range []int{1, 2, 3, 4, 6, 7, 9, 10} {
-		if sfx[idx] < '0' || sfx[idx] > '9' {
-			return "", false
-		}
-	}
-	t, err := time.Parse("2006-01-02", sfx[1:])
-	if err != nil || t.Year() < 2020 || t.Year() > 2099 {
+	if !hasValidISODateSuffix(model) {
 		return "", false
 	}
 	base := model[:len(model)-11]
 	// Reject repeated date suffixes (e.g. "gpt-4o-2024-08-06-2025-01-01").
-	if _, nestedDate := stripISODateSuffix(base); nestedDate {
+	if hasValidISODateSuffix(base) {
 		return "", false
 	}
 	return base, true
+}
+
+func hasValidISODateSuffix(s string) bool {
+	// "-YYYY-MM-DD" is 11 ASCII bytes preceded by a non-empty base.
+	if len(s) <= 11 {
+		return false
+	}
+	sfx := s[len(s)-11:]
+	if sfx[0] != '-' || sfx[5] != '-' || sfx[8] != '-' {
+		return false
+	}
+	for _, idx := range []int{1, 2, 3, 4, 6, 7, 9, 10} {
+		if sfx[idx] < '0' || sfx[idx] > '9' {
+			return false
+		}
+	}
+	t, err := time.Parse("2006-01-02", sfx[1:])
+	return err == nil && t.Year() >= 2020 && t.Year() <= 2099
 }
 
 // ValidateEffort checks whether effort is valid and compatible with caps.

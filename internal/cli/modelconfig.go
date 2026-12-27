@@ -403,8 +403,8 @@ func isWireProtocolLabel(raw string) bool {
 }
 
 // clearStaleExplicitProviderOnBaseURLChange clears a lower layer's
-// ExplicitProvider (and syncs Provider to Protocol) when a higher layer
-// overrides BaseURL to a different official provider host.
+// ExplicitProvider (and stale Provider / non-protocol Protocol placeholder)
+// when a higher layer overrides BaseURL to a different official provider host.
 func clearStaleExplicitProviderOnBaseURLChange(cfg *ModelConfig, nextBaseURL string) {
 	urlProv := llm.CatalogProviderFromBaseURL(nextBaseURL)
 	if urlProv == "" {
@@ -416,7 +416,12 @@ func clearStaleExplicitProviderOnBaseURLChange(cfg *ModelConfig, nextBaseURL str
 	}
 	if llm.CanonicalCatalogProvider(cur) != urlProv {
 		cfg.ExplicitProvider = ""
-		cfg.Provider = cfg.Protocol
+		if isWireProtocolLabel(cfg.Protocol) {
+			cfg.Provider = cfg.Protocol
+		} else {
+			cfg.Provider = ""
+			cfg.Protocol = ""
+		}
 	}
 }
 
@@ -907,14 +912,12 @@ func ResolveModelConfigWithOptions(opts ModelConfigOptions) (ModelConfig, error)
 		prevProto := strings.ToLower(strings.TrimSpace(cfg.Protocol))
 		nextProto := strings.ToLower(v)
 		cfg.Protocol = nextProto
+		cfg.Provider = nextProto
 		if isWireProtocolLabel(prevProto) && nextProto != prevProto {
 			// Higher layer switched from a real prior wire protocol to a different one:
 			// drop stale provider hint. Supplying a wire protocol for a provider-only
 			// config (e.g. provider:"alibaba" without protocol) preserves ExplicitProvider.
-			cfg.Provider = nextProto
 			cfg.ExplicitProvider = ""
-		} else if cfg.Provider == "" || isWireProtocolLabel(cfg.Provider) {
-			cfg.Provider = nextProto
 		}
 	}
 	if v := strings.TrimSpace(opts.BaseURL); v != "" {
@@ -1444,16 +1447,19 @@ func applyEnvModelConfig(cfg *ModelConfig, getenv func(string) string, cliProtoH
 		cfg.EnvContextWindowSet = true
 	}
 
-	// Determine concrete wire protocol (if explicitly chosen via CLI, env, or config).
-	// "auto" and empty values leave protocol discovery open so vendor env groups
-	// (e.g. OPENAI_API_KEY + OPENAI_MODEL + OPENAI_BASE_URL) still work together.
-	concreteProto := ""
+	// Determine the highest-precedence explicit protocol hint (CLI > env > file).
+	// Stop at the FIRST non-empty value so explicit --protocol auto / DORO_PROTOCOL=auto
+	// overrides a lower-priority concrete protocol and keeps vendor env discovery open.
+	effectiveProtoHint := ""
 	for _, cand := range []string{cliProtoHint, envProto, cfg.Protocol} {
-		p := llm.NormalizeProtocol(llm.Protocol(cand))
-		if llm.IsConcreteProtocol(p) {
-			concreteProto = string(p)
+		if trimmed := strings.ToLower(strings.TrimSpace(cand)); trimmed != "" {
+			effectiveProtoHint = trimmed
 			break
 		}
+	}
+	concreteProto := ""
+	if p := llm.NormalizeProtocol(llm.Protocol(effectiveProtoHint)); llm.IsConcreteProtocol(p) {
+		concreteProto = string(p)
 	}
 
 	type envKey struct {

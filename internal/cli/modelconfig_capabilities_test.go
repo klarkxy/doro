@@ -1118,6 +1118,40 @@ func TestModelConfig_ReviewFixesIsolationAndDynamicProtocol(t *testing.T) {
 	if res, err := provOnlyCfg.ResolveForModel("glm-5.4"); err != nil || res.Capabilities.ContextWindow != 1048576 {
 		t.Fatalf("supplying --protocol openai dropped ExplicitProvider=alibaba: res=%+v err=%v", res, err)
 	}
+	// Overriding --base-url on provider-only config to an official OpenAI host clears stale alibaba placeholder.
+	provOnlyHostCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		ConfigPath: provOnlyPath,
+		Getenv:     emptyEnv,
+		BaseURL:    "https://api.openai.com/v1",
+		Model:      "gpt-5.4",
+	})
+	if err != nil {
+		t.Fatalf("provider-only config + official openai --base-url: %v", err)
+	}
+	if res, err := provOnlyHostCfg.ResolveForModel("gpt-5.4"); err != nil || res.Capabilities.ContextWindow != 1050000 {
+		t.Fatalf("official --base-url did not clear stale non-protocol Provider placeholder: res=%+v err=%v", res, err)
+	}
+
+	// 3d. Explicit --protocol auto overrides lower-priority concrete protocol in config.json during env discovery.
+	anthFileOnlyPath := filepath.Join(t.TempDir(), "anth_proto_only.json")
+	if err := os.WriteFile(anthFileOnlyPath, []byte(`{"protocol":"anthropic"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	autoOverrideCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		ConfigPath: anthFileOnlyPath,
+		Protocol:   "auto",
+		Getenv: mapEnv(map[string]string{
+			"OPENAI_API_KEY":  "sk-auto-override-openai",
+			"OPENAI_MODEL":    "gpt-4o",
+			"OPENAI_BASE_URL": "https://gateway.example/v1",
+		}),
+	})
+	if err != nil {
+		t.Fatalf("--protocol auto over file protocol=anthropic failed: %v", err)
+	}
+	if autoOverrideCfg.Protocol != "auto" || autoOverrideCfg.APIKey != "sk-auto-override-openai" || autoOverrideCfg.Model != "gpt-4o" || autoOverrideCfg.BaseURL != "https://gateway.example/v1" {
+		t.Fatalf("--protocol auto did not override lower-priority concrete protocol: %+v", autoOverrideCfg)
+	}
 
 	// 4. Custom provider with same-named model (custom-vendor + qwen-max + effort=high)
 	//    must succeed in BOTH ResolveModelConfigWithOptions AND llm.NewClient(ToLLMConfig()).

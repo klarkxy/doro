@@ -129,6 +129,7 @@ type sessionMetadata struct {
 	LastArchive  *ArchiveRecord
 	historyCount int
 	vm           *managedVM
+	closing      bool
 }
 
 // Capture the VM and generation together. Published archive records are
@@ -154,6 +155,7 @@ func (c *SessionControl) metadata() (sessionMetadata, error) {
 		LastArchive:  s.lastArchive,
 		historyCount: len(s.history),
 		vm:           s.vm,
+		closing:      s.opKind == opClosing,
 	}, nil
 }
 
@@ -277,6 +279,11 @@ func (c *SessionControl) Status() (SessionStatusView, error) {
 			break
 		}
 		snap = next
+	}
+	// A blocked Close may still have a live VM. Hide the tombstone only
+	// once detached or once the closing VM reports that it has stopped.
+	if snap.State == StateHot && (snap.vm == nil || (snap.closing && snap.BackgroundActivity.State == "stopped")) {
+		return SessionStatusView{}, ErrSessionNotFound
 	}
 	view := snap.SessionStatusView
 	if snap.vm == nil && snap.State == StateArchived {

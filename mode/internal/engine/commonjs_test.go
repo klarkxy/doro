@@ -70,7 +70,6 @@ func TestCommonJS_TwoLevelDepsCacheReuseAndExports(t *testing.T) {
 			fromB: a.fromB(),
 			meta: a.meta(),
 			noExtraProps: {
-				resolve: typeof require.resolve,
 				cache: typeof require.cache,
 				reload: typeof require.reload,
 				list: typeof require.list,
@@ -91,9 +90,9 @@ func TestCommonJS_TwoLevelDepsCacheReuseAndExports(t *testing.T) {
 	}
 	extra := m1["noExtraProps"].(map[string]any)
 	for k, v := range extra {
-		if k == "list" || k == "available" {
+		if k == "list" || k == "available" || k == "reload" {
 			if v != "function" {
-				t.Errorf("require.%s should be function (#76/#87), got %v", k, v)
+				t.Errorf("require.%s should be function, got %v", k, v)
 			}
 			continue
 		}
@@ -640,5 +639,43 @@ func TestCommonJS_FlatSingleFileCircularSiblingsAndUUIDExports(t *testing.T) {
 	resUUID := mustEval(t, r, `require("uuid").v4()`, nil)
 	if resUUID.Value != "00000000-0000-4000-8000-000000000000" {
 		t.Fatalf("require('uuid').v4() = %#v, want CJS uuid", resUUID.Value)
+	}
+}
+
+func BenchmarkCatalogNameLookup(b *testing.B) {
+	for _, count := range []int{1, 10000} {
+		b.Run(fmt.Sprintf("modules=%d", count), func(b *testing.B) {
+			reg := modules.NewStaticRegistry(nil)
+			for i := range count {
+				if err := reg.RegisterNative(fmt.Sprintf("m%d", i), nil); err != nil {
+					b.Fatal(err)
+				}
+			}
+			r := &Runtime{loop: &EventLoop{}}
+			m := newModuleLoader(r, reg, modules.Limits{}, reg.ListAvailable())
+			b.ReportAllocs()
+			for b.Loop() {
+				if m.visibleKind("m0") != "native" {
+					b.Fatal("missing target")
+				}
+			}
+		})
+	}
+}
+
+func TestCommonJS_CanceledScopeStopsNamedHelp(t *testing.T) {
+	reg := modules.NewStaticRegistry(nil)
+	if err := reg.RegisterNative("target", nil); err != nil {
+		t.Fatal(err)
+	}
+	scope := &evalScope{scopeID: 1, ctx: t.Context()}
+	r := &Runtime{loop: &EventLoop{execScope: asyncScope{id: 1}}, scopes: map[int64]*evalScope{1: scope}}
+	m := newModuleLoader(r, reg, modules.Limits{}, reg.ListAvailable())
+	if m.visibleKind("target") != "native" {
+		t.Fatal("missing active module")
+	}
+	scope.aborted.Store(true)
+	if m.visibleKind("target") != "" {
+		t.Fatal("continued named lookup after cancellation")
 	}
 }

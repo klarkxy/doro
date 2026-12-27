@@ -82,8 +82,9 @@ type timerEntry struct {
 // Reactions and timers outlive foreground registration. Carry only the
 // limits on future host calls, never the eval's foreground authority.
 type asyncScope struct {
-	id    int64
-	hosts *hostLifetime
+	id     int64
+	hosts  *hostLifetime
+	reload *evalScope // cancellation for a discarded module initialization
 }
 
 // EventLoop owns a single goja.Runtime and runs all JS execution and timer
@@ -369,6 +370,32 @@ func (l *EventLoop) RunOnLoop(fn func(*goja.Runtime)) bool {
 	return true
 }
 
+func (l *EventLoop) cancelTimerLocked(entry *timerEntry) {
+	entry.canceled = true // also guards callbacks already queued for the loop
+	if entry.timer != nil {
+		entry.timer.Stop()
+	}
+	l.removeTimerLocked(entry.id)
+}
+
+// JS timers, immediates and sleep callbacks are registered synchronously on
+// this loop. No other JS job can allocate IDs during module initialization.
+func (l *EventLoop) timerCheckpoint() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.nextTimerID
+}
+
+func (l *EventLoop) cancelTimersAfter(checkpoint int64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for id, entry := range l.timers {
+		if id > checkpoint {
+			l.cancelTimerLocked(entry)
+		}
+	}
+}
+
 // CancelScope discards pending timers, queued callbacks and host settlements
 // for the interrupted turn. The runtime separately cancels the Go handlers.
 func (l *EventLoop) CancelScope(scope int64) {
@@ -382,13 +409,9 @@ func (l *EventLoop) CancelScope(scope int64) {
 		hosts.reactions = 0
 		l.abandonCallsLocked(&hosts.activity)
 	}
-	for id, entry := range l.timers {
+	for _, entry := range l.timers {
 		if entry.ownerScope == scope {
-			entry.canceled = true
-			if entry.timer != nil {
-				entry.timer.Stop()
-			}
-			l.removeTimerLocked(id)
+			l.cancelTimerLocked(entry)
 		}
 	}
 	l.mu.Unlock()
@@ -539,12 +562,8 @@ func (l *EventLoop) TerminateTimeout(wait time.Duration) bool {
 		for _, live := range l.liveScopes {
 			l.abandonCallsLocked(&live.activity)
 		}
-		for id, entry := range l.timers {
-			entry.canceled = true
-			if entry.timer != nil {
-				entry.timer.Stop()
-			}
-			l.removeTimerLocked(id)
+		for _, entry := range l.timers {
+			l.cancelTimerLocked(entry)
 		}
 		l.jobs = nil
 		// Interrupt while holding l.mu so ClearInterruptIfActive cannot race and clear it.
@@ -614,6 +633,13 @@ func (l *EventLoop) runJobSafe(job func(*goja.Runtime)) {
 	l.sharedBatch = false
 	l.jobActive.Store(true)
 	defer func() {
+		// Uncatchable failures can skip AsyncContextTracker.Exited even
+		// when goja returns an error instead of panicking, and custom
+		// Promise resolvers keep their scope until the end of the drain.
+		// Bare jobs have no WithScopeOnLoop to reset scope state.
+		if len(l.asyncStack) > 0 || l.execScope != (asyncScope{}) {
+			l.restoreScopeOnExit(0, asyncScope{}, 0, 0)
+		}
 		if rec := recover(); rec != nil {
 			// Never let an uncaught panic (such as *goja.InterruptedError triggered by
 			// exit() inside a bare loop job) escape EventLoop.run and crash the host process.
@@ -716,7 +742,7 @@ func (l *EventLoop) scheduleTimer(call goja.FunctionCall, interval bool) goja.Va
 	l.mu.Lock()
 	l.nextTimerID++
 	id := l.nextTimerID
-	if l.closing || l.closed || l.isScopeCanceledLocked(ownerScope) {
+	if l.closing || l.closed || l.isScopeCanceledLocked(ownerScope) || l.reloadAborted() {
 		l.mu.Unlock()
 		return l.vm.ToValue(id)
 	}
@@ -754,7 +780,7 @@ func (l *EventLoop) jsSetImmediate(call goja.FunctionCall) goja.Value {
 	l.mu.Lock()
 	l.nextTimerID++
 	id := l.nextTimerID
-	if l.closing || l.closed || l.isScopeCanceledLocked(ownerScope) {
+	if l.closing || l.closed || l.isScopeCanceledLocked(ownerScope) || l.reloadAborted() {
 		l.mu.Unlock()
 		return l.vm.ToValue(id)
 	}
@@ -782,11 +808,7 @@ func (l *EventLoop) jsClearTimer(call goja.FunctionCall) goja.Value {
 	}
 	l.mu.Lock()
 	if entry := l.timers[id]; entry != nil && !entry.fired {
-		entry.canceled = true
-		if entry.timer != nil {
-			entry.timer.Stop()
-		}
-		l.removeTimerLocked(id)
+		l.cancelTimerLocked(entry)
 	}
 	l.mu.Unlock()
 	return goja.Undefined()

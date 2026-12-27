@@ -58,9 +58,31 @@
 
 `doro mcp` 与其他入口共用 Host 热 VM 池（默认 `MaxHotVMs = 64`、`IdleTTL = 30m`，均可配置及设 `0` 关闭），不限制逻辑 Session 总数，并支持 Host 分配全局唯一会话 ID，避免多 subagent 并发撞名。
 
+### 调用前的能力摘要
+
+`doro mcp --preset coding --max-summary-bytes 256` 把每份启动摘要限制在 256 个 UTF-8 字节内。MCP 配置文件可写 `"max_summary_bytes": 256`，显式命令行参数优先。省略时沿用 **1024 字节**，只接受 **64–16384** 的整数，显式传 0 会报错。用 `--show-config` 查看生效的 `max_summary_bytes`。内嵌 MCP 服务的 `Config.MaxSummaryBytes` 零值沿用默认值。
+
+- MCP 把同一份摘要放在唯一工具 `run_code` 的描述和 Server Instructions 开头。只读取工具描述的宿主也能按“小说”“章节”等词检索。两处都进入上下文时，摘要开销按两份计。预算包含搜索提示和省略标记，其他固定说明、挂载列表和系统提示单独计算。
+- 内置 Agent、`-p` 和固定工作区的 ACP 使用默认系统提示时会附带摘要。替换系统提示会移除默认摘要，追加提示会保留它。按会话选择工作区的 ACP 和使用模块工厂的 MCP 只提示在当前窗口搜索。空目录不添加任务条目。
+- 小目录列出名称和用途，同一来源的操作合并展示。超过 16 个来源时，先展示宿主在 [CLI 声明](integrations/CLI_DISCOVERY.md) 或 [MCP 提示](integrations/MCP_HINTS.md) 中标为正 `priority` 的重点项，再用 `topics` 概括其余可见领域。优先级越高越靠前，同级按来源名排序。放不下的标识符整项省略。下游说明只提取固定词表中的任务词。
+- `partial` 表示目录不全或展示有省略。`N omitted` 只统计因空间不足而整组未列出的可见来源，组内省略的词或操作、上游未提供的条目不计入 N。用 `help.search(query)` 和 `help(match.id)` 查看当前窗口。调整摘要不改变可搜索范围、权限、执行期限、输入、结果或日志预算。
+- 摘要在启动时生成。下游工具变化后可用 `await require("mcp/svc_a").tools()` 刷新窗口内目录。更新启动摘要需重启服务或 Agent，外层客户端还需重连或刷新工具描述缓存。
+
+默认的 1 KiB 能完整展示以下两个常见小目录，也能限制大目录首次占用的上下文。数据只计一份摘要的 UTF-8 字节数，未换算模型 token。
+
+| 离线样例 | 完整摘要 | 限额与实测输出 |
+| --- | ---: | --- |
+| #153 同款 `coding` 挂载，真实 stdio | 189 | 64 → 62 |
+| #162 库存和价格两个回环服务 | 167 | 64 → 62 |
+| 40 个来源、80 个操作，中英文混合 | 2338 | 128 → 123（省略 39 个来源），256 → 252（38 个），1024 → 1013（20 个），16384 → 2338（0 个） |
+
+可用 `go test -count=1 -v ./internal/preset ./verify ./verify/eval -run 'TestSummarySizesAndPriority|TestMCPStartupSummaryBudget|TestLocalMCPJoin'` 复测。
+
 ### MCP 窗口与诊断
 
 `doro mcp --preset readonly --workdir . --confine-workdir` 适合只读检查。用 `const { fs, cd, pwd } = require("readonly")` 获取文件和目录操作，用 `help(fs.grep)` 查看搜索参数。需要写文件或运行命令时可选 `--preset coding`。工作区路径约束只覆盖受控的文件操作，不为外部命令提供操作系统沙箱。
+
+在 JS 与宿主间传递参数或返回值时，`doro mcp` 按结构估算每次传递的数据量，上限为 68 MiB，嵌套深度上限为 128 层。`fs.read` 每次最多返回 32 MiB，按行请求最多扫描 64 MiB。聚合前先核对读取标志并保存缺口。回执顶层的 `truncated` 只描述 JS 结果预览。参见[大结果回读与分批示例](integrations/large-results.md)。
 
 同名窗口的 `cd()` 和显式环境变更会跨轮保留。重置或归档唤醒后，逻辑轮次延续，旧的 `_n` 随 VM 释放。返回 `session_archived` 时该轮代码尚未执行，可先查看 `await session.archive()` 再决定恢复哪些绑定。归档包含历史、目录和过滤后的变量变更，请将其放在私有目录。
 
@@ -73,7 +95,7 @@
 | `profile.active_us` | 已计时的宿主操作占用的时间，重叠区间只计一次，单位微秒 |
 | `profile.operations` | 按操作名汇总调用数 `calls`、错误数 `errors`、记录时仍在执行的数量 `pending`，以及已完成调用的累计和最长耗时 `total_us`、`max_us` |
 
-并发时各操作累计耗时之和可能超过总耗时。未计入 `active_us` 的时间还可能包括排队、VM 初始化和数据转换，不能直接视为 JS 运行时间。计时字段不记录路径和参数，但调试日志的其他字段可能包含代码、输入、结果预览和错误信息。分享前务必脱敏。
+并发时各操作累计耗时之和可能超过总耗时。未计入 `active_us` 的时间还可能包括排队、VM 初始化和数据转换，不能直接视为 JS 运行时间。计时字段不记录路径和参数。`doro mcp` 不把 `run_code.inputs` 交给调试记录器，因此这条入口的记录省略 `input_keys`、`inputs_bytes` 和 `inputs_preview`。虚拟机拒绝输入时，调试记录还会省略校验错误中的属性路径和数值，调用方仍收到详细错误。会话名与代码先按登记的密钥脱敏，日志仍可包含代码、结果预览、错误信息和工作目录。其他入口和旧日志可能包含输入摘要。只在私有路径记录，分享前务必检查并脱敏。
 
 ## 事件流与 Headless CLI 契约
 

@@ -12,11 +12,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 // ErrPathGuardDenied indicates an operation was refused by a workspace confinement
 // rule or a sensitive path/file guardrail.
 var ErrPathGuardDenied = errors.New("path access denied by guardrail")
+
+var errPathInspection = errors.New("permission or filesystem error")
 
 // PathOp classifies the filesystem operation being validated by PathGuard.
 type PathOp string
@@ -150,11 +153,15 @@ const (
 // NewPathGuard constructs a PathGuard for the given workspace roots, confinement mode,
 // and extensible guardrail configuration.
 func NewPathGuard(workDirs []string, confineWorkDir bool, cfg PathGuardConfig) (*PathGuard, error) {
-	roots, err := resolveWorkspaceRoots(workDirs)
+	roots, err := resolveWorkspaceRoots(workDirs, true)
 	if err != nil {
 		return nil, err
 	}
+	return newPathGuard(roots, confineWorkDir, cfg), nil
+}
 
+// newPathGuard compiles rules for already canonicalized roots.
+func newPathGuard(roots []string, confineWorkDir bool, cfg PathGuardConfig) *PathGuard {
 	homeDir := strings.TrimSpace(cfg.HomeDir)
 	if homeDir == "" {
 		if h, err := os.UserHomeDir(); err == nil {
@@ -238,17 +245,17 @@ func NewPathGuard(workDirs []string, confineWorkDir bool, cfg PathGuardConfig) (
 		}
 	}
 
-	return g, nil
+	return g
 }
 
-func resolveWorkspaceRoots(workDirs []string) ([]string, error) {
+func resolveWorkspaceRoots(workDirs []string, defaultToCWD bool) ([]string, error) {
 	var inputs []string
 	for _, raw := range workDirs {
 		if s := strings.TrimSpace(raw); s != "" {
 			inputs = append(inputs, s)
 		}
 	}
-	if len(inputs) == 0 {
+	if len(inputs) == 0 && defaultToCWD {
 		wd, err := os.Getwd()
 		if err != nil {
 			return nil, fmt.Errorf("resolve workspace directory: %w", err)
@@ -351,7 +358,12 @@ func (g *PathGuard) ResolvePathCtx(ctx context.Context, rawPath string, allowRoo
 // returns any intermediate symlink/junction hop paths encountered so callers can
 // pass them into CheckOperationWithHops (preventing chained-symlink bypasses).
 func (g *PathGuard) ResolvePathWithHopsCtx(ctx context.Context, rawPath string, allowRoot bool) (absPath string, displayPath string, hops []string, err error) {
-	return g.resolvePathFrom(g.EffectiveCWD(ctx), rawPath, allowRoot)
+	absPath, displayPath, hops, err = g.resolvePathFrom(g.EffectiveCWD(ctx), rawPath, allowRoot)
+	if err != nil {
+		// Partial hops are only used internally to classify glob exclusions.
+		return "", "", nil, err
+	}
+	return absPath, displayPath, hops, nil
 }
 
 // resolvePathFrom takes a cwd already resolved by this guard. All target
@@ -381,7 +393,7 @@ func (g *PathGuard) resolvePathFrom(cwd, rawPath string, allowRoot bool) (absPat
 		}
 		resolved, linkHops, err := g.resolveConfinedWithHops(candidate, rawPath)
 		if err != nil {
-			return "", "", nil, err
+			return "", "", linkHops, err
 		}
 		if !allowRoot && g.isWorkspaceRoot(resolved) {
 			return "", "", nil, fmt.Errorf("%w: path %q refers to workspace root (rule: builtin:workspace-root)", ErrPathGuardDenied, rawPath)
@@ -391,7 +403,7 @@ func (g *PathGuard) resolvePathFrom(cwd, rawPath string, allowRoot bool) (absPat
 
 	resolved, linkHops, err := g.resolveLinksUnconfinedWithHops(candidate, rawPath)
 	if err != nil {
-		return "", "", nil, err
+		return "", "", linkHops, err
 	}
 	if !allowRoot && (g.isWorkspaceRoot(resolved) || isFilesystemRoot(resolved)) {
 		return "", "", nil, fmt.Errorf("%w: path %q refers to workspace or filesystem root (rule: builtin:workspace-root)", ErrPathGuardDenied, rawPath)
@@ -436,30 +448,21 @@ func (g *PathGuard) ResolveLeafPathWithHopsCtx(ctx context.Context, rawPath stri
 		return "", "", nil, err
 	}
 
+	resolveParent := g.resolveLinksUnconfinedWithHops
 	if g.confineWorkDir {
 		if !filepath.IsAbs(candidate) {
 			return "", "", nil, fmt.Errorf("%w: path %q is outside workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
 		}
-		resolvedParent, parentHops, err := g.resolveConfinedWithHops(filepath.Dir(candidate), rawPath)
-		if err != nil {
-			return "", "", nil, err
-		}
-		leaf := filepath.Base(candidate)
-		if leaf == "" || leaf == "." || leaf == ".." {
-			return "", "", nil, fmt.Errorf("%w: path %q escapes workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
-		}
-		target := filepath.Join(resolvedParent, leaf)
-		if _, ok := g.matchRoot(target); !ok {
-			return "", "", nil, fmt.Errorf("%w: path %q escapes workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
-		}
-		if err := g.checkNotProtectedAncestor(target, rawPath); err != nil {
-			return "", "", nil, err
-		}
-		return target, g.displayPath(target, cwd), parentHops, nil
+		resolveParent = g.resolveConfinedWithHops
 	}
 
-	resolvedParent, parentHops, err := g.resolveLinksUnconfinedWithHops(filepath.Dir(candidate), rawPath)
+	resolvedParent, parentHops, err := resolveParent(filepath.Dir(candidate), rawPath)
 	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			// There is no resolved parent. Only the caller's display name is
+			// meaningful for the missing result, never a path for removal.
+			return "", g.displayPath(candidate, cwd), parentHops, err
+		}
 		return "", "", nil, err
 	}
 	leaf := filepath.Base(candidate)
@@ -467,6 +470,11 @@ func (g *PathGuard) ResolveLeafPathWithHopsCtx(ctx context.Context, rawPath stri
 		return "", "", nil, fmt.Errorf("%w: path %q is invalid", ErrPathGuardDenied, rawPath)
 	}
 	target := filepath.Join(resolvedParent, leaf)
+	if g.confineWorkDir {
+		if _, ok := g.matchRoot(target); !ok {
+			return "", "", nil, fmt.Errorf("%w: path %q escapes workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
+		}
+	}
 	if err := g.checkNotProtectedAncestor(target, rawPath); err != nil {
 		return "", "", nil, err
 	}
@@ -607,18 +615,52 @@ func (g *PathGuard) IsSensitiveForTraversal(absPath string) bool {
 // EntryAllowed reports whether a directory entry discovered while walking
 // is permitted under current confinement rules.
 func (g *PathGuard) EntryAllowed(fullPath string, d fs.DirEntry) bool {
-	if !g.confineWorkDir {
-		return true
-	}
-	if _, ok := g.matchRoot(fullPath); !ok {
-		return false
-	}
-	if d.IsDir() || d.Type()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
-		if _, err := g.resolveLinksWithinRoots(fullPath, d.Name()); err != nil {
-			return false
+	ok, _ := g.checkEntry(fullPath, d)
+	return ok
+}
+
+// Explicit exclusions do not affect completeness. A failed filesystem probe
+// means the caller cannot know whether all eligible entries were enumerated.
+func (g *PathGuard) checkEntry(fullPath string, d fs.DirEntry) (bool, error) {
+	isLink := d.Type()&(os.ModeSymlink|fs.ModeIrregular) != 0
+	if g.confineWorkDir {
+		if _, ok := g.matchRoot(fullPath); !ok {
+			return false, nil
 		}
 	}
-	return true
+	if !isLink && (!g.confineWorkDir || !d.IsDir()) {
+		return true, nil
+	}
+	if isLink && validatePathSyntax(fullPath) != nil {
+		return false, nil
+	}
+
+	// WalkDir/ReadDir already supplied a native path. Re-parsing it as
+	// user input can change which link is checked (e.g. '\' on Unix).
+	resolve := g.resolveLinksWithinRootsWithHops
+	if !g.confineWorkDir {
+		resolve = g.resolveLinksUnconfinedWithHops
+	}
+	target, hops, err := resolve(fullPath, d.Name())
+	if err != nil {
+		if g.confineWorkDir && errors.Is(err, ErrPathGuardDenied) {
+			return false, nil
+		}
+		// A protected hop excludes the entry only if the unknown final
+		// target cannot override that denial. Never allow a failed lookup.
+		if len(g.allowed) == 0 {
+			for _, hop := range hops {
+				if g.IsSensitiveForTraversal(hop) {
+					return false, nil
+				}
+			}
+		}
+		return false, err
+	}
+	if isLink && g.CheckOperationWithHops(PathOpRead, fullPath, target, fullPath, hops) != nil {
+		return false, nil
+	}
+	return true, nil
 }
 
 // CheckLinkTargetConfined verifies that an existing symlink/junction at targetPath
@@ -635,7 +677,7 @@ func (g *PathGuard) resolveConfinedWithHops(candidate, rawPath string) (string, 
 	mapped := g.canonicalizePrefixToRoot(candidate)
 	resolved, hops, err := g.resolveLinksWithinRootsWithHops(mapped, rawPath)
 	if err != nil {
-		return "", nil, err
+		return "", hops, err
 	}
 	if _, ok := g.matchRoot(resolved); !ok {
 		return "", nil, fmt.Errorf("%w: path %q escapes workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
@@ -701,6 +743,21 @@ func (g *PathGuard) resolveLinksWithinRoots(candidate, rawPath string) (string, 
 }
 
 func (g *PathGuard) resolveLinksWithinRootsWithHops(candidate, rawPath string) (string, []string, error) {
+	return g.walkConfinedLinks(candidate, rawPath, false)
+}
+
+// checkUnlinkTarget checks the link's confinement without using its destination
+// for I/O. Only this check may continue past a missing or non-directory
+// component before "..".
+func (g *PathGuard) checkUnlinkTarget(targetPath, rawPath string) error {
+	if !g.confineWorkDir {
+		return nil
+	}
+	_, _, err := g.walkConfinedLinks(targetPath, rawPath, true)
+	return err
+}
+
+func (g *PathGuard) walkConfinedLinks(candidate, rawPath string, unlinkOnly bool) (string, []string, error) {
 	root, ok := g.matchRoot(candidate)
 	if !ok {
 		return "", nil, fmt.Errorf("%w: path %q escapes workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
@@ -715,31 +772,92 @@ func (g *PathGuard) resolveLinksWithinRootsWithHops(candidate, rawPath string) (
 	}
 	remaining := splitPathComponents(rel)
 	cur := root
-	curRoot := root
 	hops := 0
 	var hopPaths []string
+	// Count suffixes from the end so nested link expansion cannot move
+	// the boundary between a link target and its caller's path.
+	var linkEnds []int
 
+walk:
 	for len(remaining) > 0 {
+		for len(linkEnds) > 0 && len(remaining) <= linkEnds[len(linkEnds)-1] {
+			linkEnds = linkEnds[:len(linkEnds)-1]
+		}
 		part := remaining[0]
 		remaining = remaining[1:]
-		next := filepath.Join(cur, part)
+		// A directory suffix adds no name to confine. Unlinking the link
+		// does not require its checked destination to be a directory.
+		if unlinkOnly && (part == "" || part == ".") {
+			continue
+		}
+		next, err := joinLinkComponents(rawPath, cur, part)
+		if err != nil {
+			return "", hopPaths, err
+		}
 		if _, ok := g.matchRoot(next); !ok {
+			// As with a leading "../sibling", switch directly between
+			// configured roots. Never probe the common parent or allow a
+			// caller's suffix to rescue a link ending outside the roots.
+			if part == ".." && len(linkEnds) > 0 && len(remaining) > linkEnds[len(linkEnds)-1] {
+				for _, sibling := range g.roots {
+					if sibling == cur || filepath.Dir(sibling) != next || filepath.Base(sibling) != remaining[0] {
+						continue
+					}
+					// A configured root replaced by a link is no longer a
+					// safe starting point, especially for a missing leaf.
+					info, err := os.Lstat(sibling)
+					if err != nil {
+						return "", hopPaths, fmt.Errorf("access path %q: %w", rawPath, errPathInspection)
+					}
+					if !info.IsDir() || info.Mode()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
+						break
+					}
+					hopPaths = append(hopPaths, sibling)
+					cur, remaining = sibling, remaining[1:]
+					continue walk
+				}
+			}
 			return "", nil, fmt.Errorf("%w: path %q escapes workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
 		}
 
 		linfo, err := os.Lstat(next)
+		if errors.Is(err, fs.ErrPermission) {
+			return "", hopPaths, pathPermissionError(rawPath, err)
+		}
+		if unlinkOnly && (errors.Is(err, fs.ErrNotExist) ||
+			(err == nil && linfo.Mode().IsRegular() && slices.Contains(remaining, ".."))) {
+			// Skip just the unreachable subtree. If ".." returns to cur,
+			// resume the normal link and root checks on the remaining path.
+			// In particular, missing/../outside-link must still be denied.
+			for depth := 1; depth > 0 && len(remaining) > 0; remaining = remaining[1:] {
+				switch remaining[0] {
+				case "..":
+					depth--
+				case "", ".":
+				default:
+					depth++
+				}
+			}
+			continue
+		}
 		if err != nil {
+			if errors.Is(err, syscall.ENOTDIR) {
+				return "", hopPaths, fmt.Errorf("access path %q: %w", rawPath, syscall.ENOTDIR)
+			}
 			if os.IsNotExist(err) {
-				finalPath := next
-				for _, tail := range remaining {
-					finalPath = filepath.Join(finalPath, tail)
+				if slices.Contains(remaining, "..") {
+					return "", hopPaths, fmt.Errorf("access path %q: %w", rawPath, fs.ErrNotExist)
+				}
+				finalPath, err := joinLinkComponents(rawPath, next, remaining...)
+				if err != nil {
+					return "", hopPaths, err
 				}
 				if _, ok := g.matchRoot(finalPath); !ok {
 					return "", nil, fmt.Errorf("%w: path %q escapes workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
 				}
 				return finalPath, hopPaths, nil
 			}
-			return "", nil, fmt.Errorf("access path %q: permission or filesystem error", rawPath)
+			return "", hopPaths, fmt.Errorf("access path %q: %w", rawPath, errPathInspection)
 		}
 
 		if linfo.Mode()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
@@ -752,13 +870,12 @@ func (g *PathGuard) resolveLinksWithinRootsWithHops(candidate, rawPath string) (
 			if rlErr != nil {
 				return "", nil, fmt.Errorf("%w: path %q is an unresolvable symlink (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
 			}
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(filepath.Dir(next), target)
-			}
-			target = filepath.Clean(target)
-			hopPaths = append(hopPaths, target)
-			if evalTarget, evalErr := filepath.EvalSymlinks(target); evalErr == nil {
-				target = evalTarget
+			target, guardPath, tail := splitLinkTarget(cur, target)
+			hopPaths = append(hopPaths, guardPath)
+			// An in-workspace target can itself be a link. Walk its remaining
+			// components so every intermediate name reaches the guard.
+			if _, inside := g.matchRoot(target); !inside {
+				target = g.canonicalizePrefixToRoot(target)
 			}
 			targetRoot, inAny := g.matchRoot(target)
 			if !inAny {
@@ -768,13 +885,19 @@ func (g *PathGuard) resolveLinksWithinRootsWithHops(candidate, rawPath string) (
 			if relErr != nil {
 				return "", nil, fmt.Errorf("%w: path %q escapes workspace via symlink (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
 			}
-			curRoot = targetRoot
-			cur = curRoot
+			cur = targetRoot
 			targetParts := splitPathComponents(targetRel)
+			if len(tail) > 0 && len(g.roots) > 1 {
+				linkEnds = append(linkEnds, len(remaining))
+			}
+			targetParts = append(targetParts, tail...)
 			remaining = append(targetParts, remaining...)
 			continue
 		}
 
+		if !linfo.IsDir() && slices.Contains(remaining, "..") {
+			return "", hopPaths, fmt.Errorf("access path %q: %w", rawPath, syscall.ENOTDIR)
+		}
 		cur = next
 	}
 
@@ -809,13 +932,32 @@ func (g *PathGuard) resolveLinksUnconfinedWithHops(candidate, rawPath string) (s
 	for len(remaining) > 0 {
 		part := remaining[0]
 		remaining = remaining[1:]
-		next := filepath.Join(cur, part)
-
-		linfo, err := os.Lstat(next)
+		next, err := joinLinkComponents(rawPath, cur, part)
 		if err != nil {
-			finalPath := next
-			for _, tail := range remaining {
-				finalPath = filepath.Join(finalPath, tail)
+			return "", hopPaths, err
+		}
+
+		// ReadDir can supply a link name even when search permission is
+		// missing for the very first Lstat, before we have recorded a hop.
+		linfo, err := os.Lstat(next)
+		if errors.Is(err, fs.ErrPermission) {
+			return "", hopPaths, pathPermissionError(rawPath, err)
+		}
+		if err != nil {
+			// Only a missing suffix can be created. Even the first lookup
+			// of a link named by ReadDir can fail before a hop is recorded.
+			if errors.Is(err, syscall.ENOTDIR) {
+				return "", hopPaths, fmt.Errorf("access path %q: %w", rawPath, syscall.ENOTDIR)
+			}
+			if !os.IsNotExist(err) {
+				return "", hopPaths, fmt.Errorf("access path %q: %w", rawPath, errPathInspection)
+			}
+			if slices.Contains(remaining, "..") {
+				return "", hopPaths, fmt.Errorf("access path %q: %w", rawPath, fs.ErrNotExist)
+			}
+			finalPath, err := joinLinkComponents(rawPath, next, remaining...)
+			if err != nil {
+				return "", hopPaths, err
 			}
 			return finalPath, hopPaths, nil
 		}
@@ -830,20 +972,21 @@ func (g *PathGuard) resolveLinksUnconfinedWithHops(candidate, rawPath string) (s
 			if rlErr != nil {
 				return "", nil, fmt.Errorf("%w: path %q is an unresolvable symlink", ErrPathGuardDenied, rawPath)
 			}
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(filepath.Dir(next), target)
-			}
-			target = filepath.Clean(target)
-			hopPaths = append(hopPaths, target)
+			target, guardPath, tail := splitLinkTarget(cur, target)
+			hopPaths = append(hopPaths, guardPath)
 			targetRoot, targetParts := splitRootAndComponents(target)
 			if targetRoot == "" {
 				return target, hopPaths, nil
 			}
 			cur = targetRoot
+			targetParts = append(targetParts, tail...)
 			remaining = append(targetParts, remaining...)
 			continue
 		}
 
+		if !linfo.IsDir() && slices.Contains(remaining, "..") {
+			return "", hopPaths, fmt.Errorf("access path %q: %w", rawPath, syscall.ENOTDIR)
+		}
 		cur = next
 	}
 
@@ -853,10 +996,96 @@ func (g *PathGuard) resolveLinksUnconfinedWithHops(candidate, rawPath string) (s
 	return cur, hopPaths, nil
 }
 
+// Keep both the inspection failure used by traversal and the permission
+// errno for direct operations. Wrapping os.PathError would reveal the host path.
+func pathPermissionError(rawPath string, err error) error {
+	cause := fs.ErrPermission
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		cause = errno
+	}
+	return fmt.Errorf("access path %q: %w: %w", rawPath, errPathInspection, cause)
+}
+
+// Join discards "..", "." and a trailing slash. Replay their directory
+// requirements even in a missing suffix, where we normally permit creation.
+// Looking up "." checks search permission (including ACLs) without requiring
+// read permission or probing a parent outside the workspace.
+func joinLinkComponents(rawPath, dir string, parts ...string) (string, error) {
+	for _, part := range parts {
+		if runtime.GOOS != "windows" && (part == ".." || part == "." || part == "") {
+			probe := dir + "/"
+			if part != "" {
+				probe += "."
+			}
+			if _, err := os.Stat(probe); err != nil {
+				cause := errPathInspection
+				switch {
+				case errors.Is(err, syscall.ENOTDIR):
+					cause = syscall.ENOTDIR
+				case errors.Is(err, fs.ErrNotExist):
+					cause = fs.ErrNotExist
+				case errors.Is(err, fs.ErrPermission):
+					return "", pathPermissionError(rawPath, err)
+				}
+				return "", fmt.Errorf("access path %q: %w", rawPath, cause)
+			}
+		}
+		dir = filepath.Join(dir, part)
+	}
+	return dir, nil
+}
+
+// splitLinkTarget separates the part safe to clean from parent steps that must
+// wait for the directory before them to resolve. A leading ".." is relative
+// to an already resolved directory. Keep the full lexical name for guard
+// checks only, even when it differs from the filesystem destination.
+func splitLinkTarget(dir, target string) (prefix, guardPath string, tail []string) {
+	absolute := filepath.IsAbs(target)
+	if absolute {
+		guardPath = filepath.Clean(target)
+	} else {
+		guardPath = filepath.Join(dir, target)
+	}
+	// Keep the last directory step across nested link expansions. A bare
+	// trailing slash requires a directory; an explicit dot also searches it.
+	var suffix []string
+	if runtime.GOOS != "windows" {
+		switch {
+		case strings.HasSuffix(strings.TrimRight(target, "/"), "/."):
+			suffix = []string{"."}
+		case strings.HasSuffix(target, "/"):
+			suffix = []string{""}
+		}
+	}
+	if !strings.Contains(target, "..") {
+		return guardPath, guardPath, suffix
+	}
+
+	var parts []string
+	if absolute {
+		dir, parts = splitRootAndComponents(target)
+	} else {
+		parts = splitPathComponents(target)
+	}
+	for len(parts) > 0 && parts[0] == ".." {
+		dir = filepath.Dir(dir)
+		parts = parts[1:]
+	}
+	if i := slices.Index(parts, ".."); i >= 0 {
+		return filepath.Join(dir, filepath.Join(parts[:i]...)), guardPath, append(parts[i:], suffix...)
+	}
+	return guardPath, guardPath, suffix
+}
+
 func readLinkClean(linkPath string) (string, error) {
 	target, err := os.Readlink(linkPath)
 	if err != nil {
 		return "", err
+	}
+	if runtime.GOOS != "windows" {
+		// On Unix these prefixes are literal bytes in the target name.
+		return target, nil
 	}
 	// Strip Windows NT object manager / extended-length prefixes (\??\ or \\?\)
 	// returned by NTFS junctions so subsequent filepath operations stay clean.

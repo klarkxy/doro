@@ -3,11 +3,13 @@ package cli
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -53,6 +55,15 @@ func TestCLIDiscoveryMatchesMountedExecution(t *testing.T) {
 				ops[cap.Name] = cap.Operation
 			}
 		}
+		// Check exclusions again with room for every entry. The compact
+		// index alone could hide a mistakenly included command by clipping.
+		for _, budget := range []int{96, preset.SummaryBytes} {
+			index := preset.CapabilitySummaryWithBudget(res.Registry, nil, budget)
+			if strings.Contains(index, "cli/demotool [封面转换") != (ops["demotool"].Status == "on_path") ||
+				strings.Contains(index, "not-present") || strings.Contains(index, "hidden-literal") {
+				t.Fatalf("budget %d: index does not match visible commands: %s", budget, index)
+			}
+		}
 		return ops
 	}
 	ops := list(flags)
@@ -78,6 +89,52 @@ func TestCLIDiscoveryMatchesMountedExecution(t *testing.T) {
 	flags.CLI = nil
 	if len(list(flags)) != 0 {
 		t.Fatal("declaration survived removal")
+	}
+}
+
+func TestCLIHelpExample(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("example requires git on PATH")
+	}
+	flags := DefaultCommonFlagsForMode(ModeMCP)
+	flags.WorkDir = t.TempDir()
+	flags.Presets = []string{"coding"}
+	flags.CLI = []CLIDeclaration{{Command: "git", Description: "Version control"}}
+	build, err := (&App{}).buildModules(t.Context(), flags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer build.Close()
+	s, err := mode.New(mode.Options{Modules: build.Registry})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	run := func(code string, args ...string) any {
+		t.Helper()
+		req := mode.Request{Code: code}
+		if args != nil {
+			req.Inputs = map[string]any{"args": args}
+		}
+		res, err := s.Submit(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Value
+	}
+	doc := run(`help(help.search("git").matches.find(x => x.source === "cli").id)`).(string)
+	_, example, ok := strings.Cut(doc, "\nExample with authorized inputs.args:\n")
+	if !ok || !strings.Contains(doc, "unknown") || !strings.Contains(doc, "exitCode") ||
+		run(example) != "Supply inputs.args" || run("require.list().length") != int64(0) {
+		t.Fatal(doc)
+	}
+	run(`Object.prototype.args = ["--version"]`)
+	if run(example) != "Supply inputs.args" || run("require.list().length") != int64(0) {
+		t.Fatal("inherited args loaded exec or ran the command")
+	}
+	result := run(example, "--version").(map[string]any)
+	if result["exitCode"] != int64(0) || !strings.HasPrefix(result["stdout"].(string), "git version ") {
+		t.Fatal(result)
 	}
 }
 

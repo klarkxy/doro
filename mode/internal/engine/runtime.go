@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/dop251/goja"
 	"github.com/klarkxy/doro/mode/internal/modules"
@@ -123,6 +125,8 @@ type ExecResult struct {
 	SourceWarnings        []SourceWarning
 	SourceWarningsDropped int
 	TurnSeq               int64
+	ResultRef             string // successfully recorded live history binding, if any
+	Coverage              PreviewCoverage
 	HasResult             bool
 	Value                 any
 	Preview               bool
@@ -185,6 +189,12 @@ type RuntimeOptions struct {
 	// from Eval. Zero uses DefaultMaxResultBytes (64 KiB).
 	MaxResultBytes int
 
+	// SamplePreviews opts into head/tail samples and JS coverage metadata.
+	SamplePreviews bool
+
+	// RedactPreviewEdge also protects partial matches at a raw window cut.
+	RedactPreviewEdge func(text string, tail bool) (safe string, redacted bool)
+
 	// MaxCallStackSize bounds maximum JS function call depth per runtime.
 	// Zero or negative values use DefaultMaxCallStackSize (1024).
 	MaxCallStackSize int
@@ -227,24 +237,34 @@ type Runtime struct {
 	listSlotsFn      goja.Callable
 	restoreSlotFn    goja.Callable
 	recordResultFn   goja.Callable
+	lastResultRef    string // loop-only, survives deletion of the latest _n
+	autoUnderscoreFn goja.Callable
 	recordErrorFn    goja.Callable
 	listHistoryFn    goja.Callable
 	hasOwnProperty   goja.Callable
 	safeGetOwnDescFn goja.Callable
+	safeOwnMemberFn  goja.Callable
 	safeOwnNamesFn   goja.Callable
+	wrapRequire      goja.Callable
+	getRequireDoc    goja.Callable
+	setRequireDoc    goja.Callable
 	objectCtor       *goja.Object
 	objectProto      *goja.Object
 	hostStringType   reflect.Type
 	mapProto         *goja.Object
 	setProto         *goja.Object
+	mapSize          goja.Callable
+	setSize          goja.Callable
 	mapForEach       goja.Callable
 	setForEach       goja.Callable
+	regexpParts      goja.Callable
 	dateToISO        goja.Callable
 	jsonParseFn      goja.Callable
 	goErrorCtor      goja.Value
 	rangeErrorCtor   goja.Value
 	promiseCtor      *goja.Object
 	promiseResolve   goja.Callable
+	promiseThen      goja.Callable
 	observeAwait     goja.Callable
 	modLoader        *moduleLoader
 
@@ -253,13 +273,18 @@ type Runtime struct {
 	backgroundWarnings backgroundWarningBuffer
 
 	// Loop-goroutine-only metadata maps for help() and snapshot classification.
-	// nativeHostDocs holds permanent builtins and native module exports;
+	// Keep native help for the lifetime of each callable without rooting
+	// removed functions or script data attached to them.
 	// inputHostDocs is a ring-evicted map for per-turn Request.Inputs HostFuncs
 	// so temporary input churn can never evict module docs or leak closures.
-	nativeHostDocs map[*goja.Object]hostDoc
+	nativeHostDocs map[weak.Pointer[goja.Object]]hostDoc
+	lazyHelp       map[string][]*lazyHelpMember
 	inputHostDocs  map[*goja.Object]hostDoc
 	inputHostOrder []*goja.Object
 	modDocs        map[*goja.Object]moduleDoc
+
+	// Only initial, trusted bootstraps can publish shortcut identities.
+	bootstrapGlobals map[string]*goja.Object
 
 	unavailableCaps     map[string]string
 	unavailableCapsList []UnavailableCapability
@@ -279,9 +304,12 @@ type Runtime struct {
 	onTimerError         func(*EvalError)
 	onUnhandledRejection func(PromiseRejectionEvent)
 	redact               func(string) string
+	redactPreviewEdge    func(string, bool) (string, bool)
+	lastPreviewLength    importedPreviewLength
 
 	inputLimits     InputLimits
 	maxResultBytes  int
+	samplePreviews  bool
 	interruptGrace  time.Duration
 	baseCtx         context.Context
 	baseCancel      context.CancelFunc
@@ -300,22 +328,32 @@ var (
 	slotBootstrapErr  error
 )
 
+const bootstrapFilename = "<doro-bootstrap>"
+
 func compiledSlotBootstrap() (*goja.Program, error) {
 	slotBootstrapOnce.Do(func() {
-		slotBootstrapProg, slotBootstrapErr = goja.Compile("<doro-bootstrap>", slotBootstrapJS, false)
+		slotBootstrapProg, slotBootstrapErr = goja.Compile(bootstrapFilename, slotBootstrapJS, false)
 	})
 	return slotBootstrapProg, slotBootstrapErr
 }
 
-const slotBootstrapJS = `(function(takePendingErr, protectReaction, isPromise, retainResolver) {
+const slotBootstrapJS = `(function(takePendingErr, protectReaction, isPromise, retainResolver, trackSettlement, subscribe) {
   const slots = Object.create(null);
+  const windowGlobal = globalThis;
   const defineProp = Object.defineProperty;
+  const tryDefineProp = Reflect.defineProperty;
   const getOwnDesc = Object.getOwnPropertyDescriptor;
+  const objectProto = Object.prototype;
+  const getPrototypeOf = Object.getPrototypeOf;
   const getOwnNames = Object.getOwnPropertyNames;
   const uncurryThis = Function.prototype.bind.bind(Function.prototype.call);
   const hasOwn = uncurryThis(Object.prototype.hasOwnProperty);
   const propIsEnum = uncurryThis(Object.prototype.propertyIsEnumerable);
+  const lookupGetter = uncurryThis(Object.prototype.__lookupGetter__);
+  const lookupSetter = uncurryThis(Object.prototype.__lookupSetter__);
   const createObj = Object.create;
+  // Keep local require help as long as its function is reachable, even across reloads.
+  const requireDocs = new WeakMap();
 
 ` + promiseReactionJS + `
   let underscoreVal = undefined;
@@ -342,6 +380,9 @@ const slotBootstrapJS = `(function(takePendingErr, protectReaction, isPromise, r
     return d;
   }
 
+  {
+` + reloadThenJS + `
+  }
   function underscoreGet() {
     return underscoreVal;
   }
@@ -350,6 +391,13 @@ const slotBootstrapJS = `(function(takePendingErr, protectReaction, isPromise, r
     underscoreVal = v;
   }
   defineProp(globalThis, "_", makeAccessorDesc(underscoreGet, underscoreSet));
+
+  // Check the original own getter without constructing a descriptor or
+  // following a replacement prototype when the script has deleted _.
+  function autoUnderscore() {
+    return !underscoreUserOwned && hasOwn(windowGlobal, "_") &&
+      lookupGetter(windowGlobal, "_") === underscoreGet;
+  }
 
   function syncPendingError() {
     if (typeof takePendingErr === "function") {
@@ -450,10 +498,14 @@ const slotBootstrapJS = `(function(takePendingErr, protectReaction, isPromise, r
     def(name, value, !!isConst);
   }
   function recordResult(seq, val) {
+    // Return only a binding we actually installed. The script may own _
+    // or have protected a future _n from redefinition.
+    let ref = "";
     if (seq > 0) {
       const key = "_" + seq;
       try {
-        defineProp(globalThis, key, makeDataDesc(val, true, true, true));
+        defineProp(windowGlobal, key, makeDataDesc(val, true, true, true));
+        ref = key;
         historyRing[historyEnd] = key;
         historyEnd++;
         if (historyEnd - historyStart > 64) {
@@ -462,40 +514,25 @@ const slotBootstrapJS = `(function(takePendingErr, protectReaction, isPromise, r
         }
       } catch (_) {}
     }
-    if (!underscoreUserOwned) {
-      try {
-        const desc = getOwnDesc(globalThis, "_");
-        if (!desc) {
-          underscoreUserOwned = true;
-        } else if (hasOwn(desc, "get")) {
-          if (desc.get === underscoreGet) {
-            underscoreVal = val;
-          } else {
-            underscoreUserOwned = true;
-          }
-        } else if (hasOwn(desc, "value")) {
-          underscoreUserOwned = true;
-        } else {
-          // Descriptor own properties obscured by Object.prototype pollution;
-          // avoid invoking prototype getters while keeping auto-update intact.
-          underscoreVal = val;
-        }
-      } catch (_) {}
+    if (autoUnderscore()) {
+      underscoreVal = val;
+      if (!ref) ref = "_";
+    } else {
+      underscoreUserOwned = true;
     }
+    return ref;
   }
   function recordError(errVal) {
     try {
       if (typeof takePendingErr === "function") {
         takePendingErr();
       }
-      const desc = getOwnDesc(globalThis, "_error");
-      if (desc && hasOwn(desc, "get") && desc.get === errorGet) {
+      if ((hasOwn(windowGlobal, "_error") && lookupGetter(windowGlobal, "_error") === errorGet) ||
+          tryDefineProp(windowGlobal, "_error", makeAccessorDesc(errorGet, errorSet))) {
         errorVal = errVal;
-      } else if (!desc || (hasOwn(desc, "configurable") && desc.configurable)) {
-        errorVal = errVal;
-        defineProp(globalThis, "_error", makeAccessorDesc(errorGet, errorSet));
-      } else if (hasOwn(desc, "writable") && desc.writable) {
-        defineProp(globalThis, "_error", makeDataDesc(errVal, undefined, undefined, undefined));
+      } else {
+        // A non-configurable data property may still be writable.
+        tryDefineProp(windowGlobal, "_error", makeDataDesc(errVal));
       }
     } catch (_) {}
   }
@@ -503,30 +540,75 @@ const slotBootstrapJS = `(function(takePendingErr, protectReaction, isPromise, r
     const out = createObj(null);
     let n = 0;
     for (let i = historyStart; i < historyEnd; i++) {
-      out[n] = historyRing[i];
-      n++;
+      const key = historyRing[i];
+      if (hasOwn(windowGlobal, key)) {
+        out[n] = key;
+        n++;
+      }
     }
     out.len = n;
     return out;
   }
-  function safeGetOwnDesc(obj, key) {
-    const d = getOwnDesc(obj, key);
-    if (!d) return null;
-    const out = createObj(null);
-    out.enumerable = !!propIsEnum(obj, key);
-    const hasVal = hasOwn(d, "value");
-    const hasGetProp = hasOwn(d, "get");
-    const hasSetProp = hasOwn(d, "set");
-    if (!hasVal && !hasGetProp && !hasSetProp) {
-      out.unreadable = true;
-      return out;
+  // Goja builds descriptor objects by assignment, which may invoke setters
+  // on Object.prototype. For package help we only need callable values.
+  // Check ownership first so lookupGetter never walks a proxy prototype.
+  function safeOwnMember(obj, key) {
+    if (hasOwn(obj, key) && lookupGetter(obj, key) === undefined) {
+      return obj[key]; // A setter-only accessor also yields undefined.
     }
-    const hasGet = hasGetProp && d.get !== undefined;
-    const hasSet = hasSetProp && d.set !== undefined;
-    out.isAccessor = hasGet || hasSet || (!hasVal && (hasGetProp || hasSetProp));
-    out.hasGet = hasGet;
-    out.hasSet = hasSet;
-    out.value = (!out.isAccessor && hasVal) ? d.value : undefined;
+  }
+  // RegExp.prototype.toString and .flags both consult configurable
+  // properties. Capture the individual intrinsic readers once instead.
+  const reSource = uncurryThis(lookupGetter(RegExp.prototype, "source"));
+  const reFlags = ["global", "ignoreCase", "multiline", "dotAll", "unicode", "sticky"];
+  // Avoid an extra callback frame during low-stack initialization.
+  for (let i = 0; i < reFlags.length; i++) {
+    reFlags[i] = uncurryThis(lookupGetter(RegExp.prototype, reFlags[i]));
+  }
+  function regexpParts(obj) {
+    const parts = createObj(null);
+    parts.source = reSource(obj);
+    let flags = "";
+    for (let i = 0; i < reFlags.length; i++) {
+      if (reFlags[i](obj)) flags += "gimsuy"[i];
+    }
+    parts.flags = flags;
+    return parts;
+  }
+  function safeGetOwnDesc(obj, key) {
+    // Goja builds descriptors by assignment, which can call prototype
+    // setters. Check ownership first so neither lookup walks a proxy prototype.
+    if (!hasOwn(obj, key)) return null;
+    const out = createObj(null);
+    out.enumerable = propIsEnum(obj, key);
+    out.getter = lookupGetter(obj, key);
+    out.setter = lookupSetter(obj, key);
+    out.isAccessor = out.getter !== undefined || out.setter !== undefined;
+    if (!out.isAccessor) {
+      const value = obj[key];
+      // Comparing a Goja concatenation by value can flatten the entire
+      // string before the preview has had a chance to inspect its length.
+      if (typeof value === "undefined") {
+        // Legacy lookups cannot distinguish an empty accessor from data
+        // holding undefined. Goja assigns these six fields on a fresh
+        // ordinary object. Never let a prototype hook intercept a write.
+        if (getPrototypeOf(objectProto) !== null ||
+            lookupSetter(objectProto, "get") || lookupSetter(objectProto, "set") ||
+            lookupSetter(objectProto, "value") || lookupSetter(objectProto, "writable") ||
+            lookupSetter(objectProto, "enumerable") || lookupSetter(objectProto, "configurable")) {
+          out.unreadable = true;
+          return out;
+        }
+        const desc = getOwnDesc(obj, key);
+        out.isAccessor = hasOwn(desc, "get") || hasOwn(desc, "set");
+        // Read-only inherited fields may suppress descriptor assignments.
+        if (!out.isAccessor && !hasOwn(desc, "value") && !hasOwn(desc, "writable")) {
+          out.unreadable = true;
+          return out;
+        }
+      }
+      if (!out.isAccessor) out.value = value;
+    }
     return out;
   }
   function safeOwnNames(obj, limit) {
@@ -561,10 +643,24 @@ const slotBootstrapJS = `(function(takePendingErr, protectReaction, isPromise, r
     listSlots: listSlots,
     restoreSlot: restoreSlot,
     recordResult: recordResult,
+    autoUnderscore: autoUnderscore,
     recordError: recordError,
     listHistory: listHistory,
+    regexpParts: regexpParts,
+    mapSize: lookupGetter(Map.prototype, "size"),
+    setSize: lookupGetter(Set.prototype, "size"),
     safeGetOwnDesc: safeGetOwnDesc,
-    safeOwnNames: safeOwnNames
+    safeOwnMember: safeOwnMember,
+    safeOwnNames: safeOwnNames,
+    getRequireDoc: requireDocs.get.bind(requireDocs),
+    setRequireDoc: requireDocs.set.bind(requireDocs),
+    // A native callback passed directly to Promise.then has no JS caller.
+    // Keep a JS frame until the loader commits or rolls back, so Goja cannot
+    // drain microtasks when an inner CommonJS wrapper returns or throws.
+    wrapRequire: (load, refresh) => ({
+      require(name) { return load(name); },
+      reload(name) { return refresh(name); }
+    }),
   };
 })`
 
@@ -617,12 +713,14 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		rejectionTracker:     make(map[*goja.Promise]PromiseRejectionEvent),
 		inputLimits:          opts.InputLimits.normalize(),
 		maxResultBytes:       normalizeMaxResultBytes(opts.MaxResultBytes),
+		samplePreviews:       opts.SamplePreviews,
+		redactPreviewEdge:    opts.RedactPreviewEdge,
 		interruptGrace:       grace,
 		baseCtx:              baseCtx,
 		baseCancel:           baseCancel,
 		withHostContext:      opts.WithHostContext,
 		scopes:               make(map[int64]*evalScope),
-		nativeHostDocs:       make(map[*goja.Object]hostDoc),
+		nativeHostDocs:       make(map[weak.Pointer[goja.Object]]hostDoc),
 		inputHostDocs:        make(map[*goja.Object]hostDoc),
 		modDocs:              make(map[*goja.Object]moduleDoc),
 		unavailableCaps:      unavailMap,
@@ -737,15 +835,13 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		if promCtor := vm.Get("Promise"); promCtor != nil && !goja.IsUndefined(promCtor) && !goja.IsNull(promCtor) {
 			pCtorObj := promCtor.ToObject(vm)
 			r.promiseCtor = pCtorObj
+			r.promiseThen, _ = goja.AssertFunction(pCtorObj.Get("prototype").ToObject(vm).Get("then"))
 			if resVal, ok := safeGetProp(pCtorObj, "resolve"); ok {
 				if fn, ok := goja.AssertFunction(resVal); ok {
 					r.promiseResolve = fn
 				}
 			}
 		}
-
-		r.modLoader = newModuleLoader(r, opts.Modules, opts.ModuleLimits, precomputedAvailable)
-		_ = vm.Set("require", r.modLoader.makeRequireFunc(vm, nil))
 
 		bootProg, err := compiledSlotBootstrap()
 		if err != nil {
@@ -776,7 +872,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 			r.loop.lastSubscription.resolver = true
 			return goja.Undefined()
 		})
-		val, err := bootFactory(goja.Undefined(), takePendingErr, vm.ToValue(r.loop.guardReaction), isPromise, retainResolver)
+		val, err := bootFactory(goja.Undefined(), takePendingErr, vm.ToValue(r.loop.guardReaction), isPromise, retainResolver, vm.ToValue(r.trackSettlement), vm.ToValue(r.subscribe))
 		if err != nil {
 			initErr <- err
 			return
@@ -787,7 +883,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		r.varFn = obj.Get("ensureVar")
 		r.noResSym = obj.Get("noResult")
 		r.observeAwait, ok = goja.AssertFunction(obj.Get("observeAwait"))
-		if !ok || r.promiseResolve == nil || r.promiseCtor == nil {
+		if !ok || r.promiseResolve == nil || r.promiseCtor == nil || r.promiseThen == nil {
 			initErr <- errors.New("await bootstrap is incomplete")
 			return
 		}
@@ -827,6 +923,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 				r.recordResultFn = fn
 			}
 		}
+		r.autoUnderscoreFn, _ = goja.AssertFunction(obj.Get("autoUnderscore"))
 		if fnVal := obj.Get("recordError"); fnVal != nil {
 			if fn, ok := goja.AssertFunction(fnVal); ok {
 				r.recordErrorFn = fn
@@ -842,11 +939,24 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 				r.safeGetOwnDescFn = fn
 			}
 		}
+		r.safeOwnMemberFn, _ = goja.AssertFunction(obj.Get("safeOwnMember"))
 		if fnVal := obj.Get("safeOwnNames"); fnVal != nil {
 			if fn, ok := goja.AssertFunction(fnVal); ok {
 				r.safeOwnNamesFn = fn
 			}
 		}
+		r.regexpParts, _ = goja.AssertFunction(obj.Get("regexpParts"))
+		r.mapSize, _ = goja.AssertFunction(obj.Get("mapSize"))
+		r.setSize, _ = goja.AssertFunction(obj.Get("setSize"))
+		r.wrapRequire, _ = goja.AssertFunction(obj.Get("wrapRequire"))
+		r.getRequireDoc, _ = goja.AssertFunction(obj.Get("getRequireDoc"))
+		r.setRequireDoc, _ = goja.AssertFunction(obj.Get("setRequireDoc"))
+		if r.wrapRequire == nil || r.getRequireDoc == nil || r.setRequireDoc == nil {
+			initErr <- errors.New("missing require bootstrap helpers")
+			return
+		}
+		r.modLoader = newModuleLoader(r, opts.Modules, opts.ModuleLimits, precomputedAvailable)
+		_ = vm.Set("require", r.modLoader.makeRequireFunc(vm, nil))
 		r.installBuiltins(vm)
 		initErr <- nil
 	})
@@ -1030,6 +1140,11 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 	r.registerScope(scope)
 	r.loop.EnterScope(scopeID, scope.hosts)
 	defer func() {
+		// Failed, interrupted and exiting turns bypass sendResult but may
+		// already have dropped the last import from all JS bindings.
+		if r.samplePreviews && (err != nil || result.ExitRequested) {
+			r.loop.RunOnLoop(func(*goja.Runtime) { r.lastPreviewLength = importedPreviewLength{} })
+		}
 		scope.takeSourceWarnings(&result)
 		r.loop.LeaveScope(scopeID)
 		r.unregisterScope(scopeID)
@@ -1288,8 +1403,12 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 					if out.err != nil {
 						r.recordTurnErrorOnLoop(vm, v)
 					} else if v != nil && (r.noResSym == nil || !v.SameAs(r.noResSym)) {
-						r.recordTurnResultOnLoop(vm, seq, v)
+						out.res.ResultRef = r.recordTurnResultOnLoop(vm, seq, v)
+						r.lastResultRef = out.res.ResultRef
 					}
+				}
+				if out.err == nil && r.samplePreviews {
+					r.rememberPreviewLength(v, out.res)
 				}
 				sendOutcome(out)
 			}
@@ -1306,7 +1425,14 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		}
 		sendResult := func(v goja.Value) {
 			if !scope.aborted.Load() {
+				if opts.Internal && r.LastTurnSeq() == 0 {
+					r.captureGlobalHelp(vm)
+				}
 				res := r.buildResult(vm, v)
+				if r.samplePreviews && (r.closed.Load() || ctx.Err() != nil) {
+					scope.aborted.Store(true)
+					return
+				}
 				res.TurnSeq = seq
 				finish(v, outcome{res: res})
 			}
@@ -1499,11 +1625,14 @@ func (r *Runtime) clearInterruptSync(maxWait time.Duration) bool {
 	return false
 }
 
-func (r *Runtime) recordTurnResultOnLoop(vm *goja.Runtime, seq int64, v goja.Value) {
-	if r.recordResultFn == nil {
-		return
+func (r *Runtime) recordTurnResultOnLoop(vm *goja.Runtime, seq int64, v goja.Value) string {
+	if r.recordResultFn != nil {
+		ref, err := safeCallCallable(r.recordResultFn, goja.Undefined(), vm.ToValue(seq), v)
+		if err == nil && ref != nil && goja.IsString(ref) {
+			return ref.String()
+		}
 	}
-	_, _ = safeCallCallable(r.recordResultFn, goja.Undefined(), vm.ToValue(seq), v)
+	return ""
 }
 
 func (r *Runtime) recordTurnErrorOnLoop(vm *goja.Runtime, errVal goja.Value) {
@@ -1517,14 +1646,16 @@ func (r *Runtime) recordGojaErrorOnLoop(vm *goja.Runtime, err error) {
 	if err == nil {
 		return
 	}
-	if _, interrupted := err.(*goja.InterruptedError); interrupted {
+	// These are direct results of Goja calls. Traversing a JS exception's
+	// error chain here could execute a getter after the turn has committed.
+	switch e := err.(type) {
+	case *goja.InterruptedError:
 		return
+	case *goja.Exception:
+		r.recordTurnErrorOnLoop(vm, e.Value())
+	default:
+		r.recordTurnErrorOnLoop(vm, r.newGoError(vm, err))
 	}
-	if ex, ok := err.(*goja.Exception); ok {
-		r.recordTurnErrorOnLoop(vm, ex.Value())
-		return
-	}
-	r.recordTurnErrorOnLoop(vm, r.newGoError(vm, err))
 }
 
 // OnLoopGoroutine reports whether the caller is currently executing on this
@@ -1554,7 +1685,23 @@ func (r *Runtime) recordSyntheticError(err error) {
 	})
 }
 
+func (e *EvalError) setStack(frames []StackFrame) {
+	e.Stack = frames
+	for _, f := range e.Stack {
+		if f.Line > 0 {
+			e.Filename, e.Line, e.Column = f.Filename, f.Line, f.Column
+			break
+		}
+	}
+}
+
 func (r *Runtime) mapRuntimeError(defaultFile string, err error) *EvalError {
+	if ex, ok := err.(*goja.Exception); ok {
+		ev := r.exceptionToEvalError(defaultFile, ex)
+		r.enrichRuntimeError(ev)
+		return ev
+	}
+
 	// goja returns these errors directly. Walking Exception.Unwrap can run
 	// a thrown Proxy's getPrototypeOf trap just to classify the error.
 	if intErr, ok := err.(*goja.InterruptedError); ok {
@@ -1571,7 +1718,6 @@ func (r *Runtime) mapRuntimeError(defaultFile string, err error) *EvalError {
 	}
 
 	if stackErr, ok := err.(*goja.StackOverflowError); ok {
-		frames := r.mapStackFrames(stackErr.Stack())
 		msg := safeValueString(stackErr.Value())
 		if msg == "" || msg == "undefined" || msg == "[object Object]" {
 			msg = "RangeError: Maximum call stack size exceeded"
@@ -1582,23 +1728,9 @@ func (r *Runtime) mapRuntimeError(defaultFile string, err error) *EvalError {
 			Kind:     ErrKindRuntime,
 			Message:  msg,
 			Filename: defaultFile,
-			Stack:    frames,
 			Cause:    stackErr,
 		}
-		for _, f := range frames {
-			if f.Line > 0 {
-				ev.Filename = f.Filename
-				ev.Line = f.Line
-				ev.Column = f.Column
-				break
-			}
-		}
-		return ev
-	}
-
-	if ex, ok := err.(*goja.Exception); ok {
-		ev := r.exceptionToEvalError(defaultFile, ex)
-		r.enrichRuntimeError(ev)
+		ev.setStack(r.mapStackFrames(stackErr.Stack()))
 		return ev
 	}
 
@@ -1613,39 +1745,21 @@ func (r *Runtime) mapRuntimeError(defaultFile string, err error) *EvalError {
 }
 
 func (r *Runtime) exceptionToEvalError(defaultFile string, ex *goja.Exception) *EvalError {
-	frames := r.mapStackFrames(ex.Stack())
 	ev := &EvalError{
 		Kind:     ErrKindRuntime,
 		Message:  safeValueString(ex.Value()),
 		Filename: defaultFile,
-		Stack:    frames,
-		Cause:    ex,
 	}
-	for _, f := range frames {
-		if f.Line > 0 {
-			ev.Filename = f.Filename
-			ev.Line = f.Line
-			ev.Column = f.Column
-			break
+	cause := &exceptionCause{exception: ex, message: ev.Message}
+	if obj, ok := ex.Value().(*goja.Object); ok {
+		cause.cause = r.hostErrorCause(obj)
+		if resolution, ok := cause.cause.(*moduleResolutionError); ok {
+			cause.cause = &moduleResolutionCause{resolution}
 		}
 	}
+	ev.Cause = cause
+	ev.setStack(r.mapStackFrames(ex.Stack()))
 	return ev
-}
-
-// Exporting an ordinary JS object enumerates its properties and can run
-// arbitrary getters before the original rejection reaches the awaiting code.
-func exportedError(v goja.Value) error {
-	obj, ok := v.(*goja.Object)
-	if !ok {
-		return nil
-	}
-	if typ := obj.ExportType(); typ != nil && typ.Implements(reflect.TypeFor[error]()) {
-		if value, ok := safeExport(obj); ok {
-			err, _ := value.(error)
-			return err
-		}
-	}
-	return nil
 }
 
 func (r *Runtime) mapRejectedReason(defaultFile string, reason goja.Value) *EvalError {
@@ -1656,49 +1770,57 @@ func (r *Runtime) mapRejectedReason(defaultFile string, reason goja.Value) *Eval
 	}
 
 	if obj, ok := reason.(*goja.Object); ok {
-		if cause := exportedError(obj); cause != nil {
-			if ex, ok := cause.(*goja.Exception); ok {
-				exEv := r.exceptionToEvalError(defaultFile, ex)
-				r.enrichRuntimeError(exEv)
-				return exEv
-			}
-			ev.Cause = cause
-		} else if value, ok := safeGetProp(obj, "value"); ok {
-			ev.Cause = exportedError(value)
+		ev.Cause = exportedError(obj)
+		if failure, ok := ev.Cause.(*hostFailure); ok {
+			ev.Cause = failure.cause // the bare GoError.value was itself rejected
+		}
+		if ex, ok := ev.Cause.(*goja.Exception); ok {
+			exEv := r.exceptionToEvalError(defaultFile, ex)
+			r.enrichRuntimeError(exEv)
+			return exEv
+		}
+		if ev.Cause == nil {
+			ev.Cause = r.hostErrorCause(obj)
+		} else {
+			// A script can reject with GoError.value directly. Its Go
+			// wrapper can still contain a live nested JS exception.
+			ev.Cause = safeHostError(ev.Cause)
+		}
+		if resolution, ok := ev.Cause.(*moduleResolutionError); ok {
+			ev.Cause = &moduleResolutionCause{resolution}
 		}
 		if stackVal, ok := safeGetProp(obj, "stack"); ok && stackVal != nil && !goja.IsUndefined(stackVal) && !goja.IsNull(stackVal) {
-			frames := r.parseJSStackString(safeValueString(stackVal))
-			ev.Stack = frames
-			for _, f := range frames {
-				if f.Line > 0 {
-					ev.Filename = f.Filename
-					ev.Line = f.Line
-					ev.Column = f.Column
-					break
-				}
-			}
+			ev.setStack(r.parseJSStackString(safeValueString(stackVal)))
 		}
 	}
 	r.enrichRuntimeError(ev)
 	return ev
 }
 
+func (r *Runtime) sourceLine(filename string, line int) int {
+	if count, ok := r.turnLines.Load(filename); ok {
+		return mapWrapperLine(line, count.(int))
+	}
+	return line
+}
+
 func (r *Runtime) mapOneStackFrame(f goja.StackFrame) StackFrame {
 	pos := f.Position()
-	line := pos.Line
-	col := pos.Column
-	if lineCountAny, ok := r.turnLines.Load(pos.Filename); ok {
-		line = mapWrapperLine(line, lineCountAny.(int))
-	}
 	return StackFrame{
 		FuncName: f.FuncName(),
 		Filename: pos.Filename,
-		Line:     line,
-		Column:   col,
+		Line:     r.sourceLine(pos.Filename, pos.Line),
+		Column:   pos.Column,
 	}
 }
 
 func (r *Runtime) mapStackFrames(raw []goja.StackFrame) []StackFrame {
+	// Filter before counting visible frames. Goja owns the original stack,
+	// which may also be formatted later as a promise rejection.
+	internal := func(f goja.StackFrame) bool { return f.SrcName() == bootstrapFilename }
+	if slices.ContainsFunc(raw, internal) {
+		raw = slices.DeleteFunc(slices.Clone(raw), internal)
+	}
 	if len(raw) > maxStackFrames {
 		omitted := len(raw) - stackHeadFrameCount - stackTailFrameCount
 		out := make([]StackFrame, 0, stackHeadFrameCount+1+stackTailFrameCount)
@@ -1743,7 +1865,8 @@ func (r *Runtime) parseJSStackString(stackStr string) []StackFrame {
 				loc = rest[pIdx+2 : len(rest)-1]
 			}
 		}
-		if pcIdx := strings.Index(loc, "("); pcIdx != -1 {
+		pcIdx := strings.Index(loc, "(")
+		if pcIdx != -1 {
 			loc = loc[:pcIdx]
 		}
 		parts := strings.Split(loc, ":")
@@ -1758,8 +1881,9 @@ func (r *Runtime) parseJSStackString(stackStr string) []StackFrame {
 			continue
 		}
 		fname := strings.Join(parts[:len(parts)-2], ":")
-		if lineCountAny, ok := r.turnLines.Load(fname); ok {
-			ln = mapWrapperLine(ln, lineCountAny.(int))
+		ln = r.sourceLine(fname, ln)
+		if fname == bootstrapFilename {
+			continue
 		}
 		frames = append(frames, StackFrame{
 			FuncName: funcName,

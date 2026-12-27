@@ -207,16 +207,16 @@ func (s *WindowState) EnvSet(key, val string) error {
 
 func (s *WindowState) envSet(ctx context.Context, key, val string) error {
 	if key == "" || strings.ContainsRune(key, '=') || strings.ContainsRune(key, '\x00') {
-		return fmt.Errorf("%w: invalid environment variable name %q", mode.ErrInvalidArgument, key)
+		return fmt.Errorf("%w: invalid environment variable name (use a nonempty name without '=' or NUL)", mode.ErrInvalidArgument)
 	}
 	if strings.ContainsRune(val, '\x00') {
-		return fmt.Errorf("%w: environment variable value for %q contains NUL byte", mode.ErrInvalidArgument, key)
+		return fmt.Errorf("%w: environment variable value contains NUL byte", mode.ErrInvalidArgument)
 	}
 	if IsSecretEnvVar(key) {
-		return fmt.Errorf("%w: refusing to set reserved secret environment variable %q", mode.ErrInvalidArgument, key)
+		return fmt.Errorf("%w: refusing to set reserved secret environment variable", mode.ErrInvalidArgument)
 	}
 	if s.secrets != nil && !isProtectedInternalEnvVar(key) && s.secrets.MatchesValue(val) {
-		return fmt.Errorf("%w: refusing to store registered secret value in environment variable %q", mode.ErrInvalidArgument, key)
+		return fmt.Errorf("%w: refusing to store registered secret value in environment variable", mode.ErrInvalidArgument)
 	}
 	ck := canonicalEnvKey(key, s.caseFold)
 	s.mu.Lock()
@@ -355,7 +355,7 @@ func (w *workspace) processHostExports() map[string]any {
 			}
 			return v, nil
 		}),
-		"envSet": mode.NewSyncFunc("process.envSet", func(ctx context.Context, args []any) (any, error) {
+		"envSet": mode.NewSyncFunc("process.env[key] = value", func(ctx context.Context, args []any) (any, error) {
 			if len(args) < 2 {
 				return nil, fmt.Errorf("%w: envSet requires key and value", mode.ErrInvalidArgument)
 			}
@@ -428,12 +428,6 @@ func toInt(v any, field string) (int, error) {
 	default:
 		return 0, fmt.Errorf("%w: %s must be an integer", mode.ErrInvalidArgument, field)
 	}
-}
-
-// RegisterProcessSource mounts the virtual CommonJS module `require("process")`
-// backed by coding's internal process host hooks.
-func registerProcessModuleSource(reg *mode.StaticRegistry) error {
-	return reg.RegisterSource("/node_modules/process/index.js", []byte(processModuleSource))
 }
 
 const processModuleSource = `"use strict";

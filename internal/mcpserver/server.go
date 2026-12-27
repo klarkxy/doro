@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/host"
@@ -78,7 +79,7 @@ type Config struct {
 	ModulesDir string
 
 	// Modules optionally supplies a pre-built controlled module registry (e.g. in tests).
-	// When non-nil, it takes precedence over ModulesDir.
+	// When non-nil, it takes precedence over ModulesDir and remains caller-owned.
 	Modules mode.ModuleRegistry
 
 	// ModuleFactory optionally constructs a per-VM ModuleRegistry (and optional per-VM
@@ -161,6 +162,9 @@ type Config struct {
 	// MaxLogBytes bounds foreground logs and background_logs buffers. Zero uses DefaultMaxLogBytes (32 KiB).
 	MaxLogBytes int
 
+	// MaxSummaryBytes bounds each startup task index. Zero uses preset.SummaryBytes.
+	MaxSummaryBytes int
+
 	// ModuleLimits optionally bounds CommonJS loading depth, count, and total bytes per session.
 	ModuleLimits mode.ModuleLimits
 
@@ -168,9 +172,11 @@ type Config struct {
 	// Zero uses mode defaults (32 MiB / depth 128).
 	InputLimits mode.InputLimits
 
-	// Redact optionally redacts secrets from all mode egress paths (values, previews,
-	// logs, background logs, and errors). When nil, defaults to redacting secrets
-	// discovered from os.Environ() via preset.NewSecretScrubberFromEnv.
+	// Secrets protects mode egress and partial preview windows. It defaults
+	// to the secrets discovered by preset.NewSecretScrubberFromEnv.
+	Secrets *preset.SecretScrubber
+
+	// Redact overrides Secrets with a custom whole-field redactor.
 	Redact func(string) string
 
 	// DebugRecorder optionally records execution telemetry in `-tags debug` builds.
@@ -188,6 +194,10 @@ type RunCodeInput struct {
 
 // RunCodeOutput defines the structured JSON response for the run_code tool.
 type RunCodeOutput struct {
+	// Independent of output/log truncation, even for scalar JS results.
+	SourceWarnings        []mode.SourceWarning `json:"source_warnings,omitempty"`
+	SourceWarningsDropped int                  `json:"source_warnings_dropped,omitempty"`
+
 	Session                 string          `json:"session,omitempty"`
 	SessionID               string          `json:"session_id,omitempty"`
 	VMGeneration            int             `json:"vm_generation,omitempty"`
@@ -224,6 +234,7 @@ type Server struct {
 	defaultTimeout time.Duration
 	namespace      string
 	hostMgr        *host.Manager
+	closeModules   func() error
 	archiveStore   host.ArchiveStore
 	debugRec       *debuglog.Recorder
 	mcpServer      *mcp.Server
@@ -231,12 +242,13 @@ type Server struct {
 	mu              sync.Mutex
 	inFlightKeys    map[host.SessionKey]struct{}
 	destroyedReason map[host.SessionKey]string
-	closed          bool
+	closeDone       chan struct{} // non-nil as soon as shutdown starts
+	closeErr        error         // published by closing closeDone
 }
 
 // New validates cfg, mounts any configured --modules-dir, initializes host.Manager,
 // and creates a ready MCP Server.
-func New(cfg Config) (*Server, error) {
+func New(cfg Config) (server *Server, err error) {
 	if !cfg.TrustMode {
 		return nil, ErrTrustModeRequired
 	}
@@ -282,6 +294,12 @@ func New(cfg Config) (*Server, error) {
 	if cfg.MaxLogBytes < 0 {
 		return nil, fmt.Errorf("invalid --max-log-bytes %d: must be > 0", cfg.MaxLogBytes)
 	}
+	if cfg.MaxSummaryBytes == 0 {
+		cfg.MaxSummaryBytes = preset.SummaryBytes
+	}
+	if err := preset.ValidateSummaryBytes(cfg.MaxSummaryBytes); err != nil {
+		return nil, fmt.Errorf("--max-summary-bytes %w", err)
+	}
 
 	maxHotVMs := cfg.MaxHotVMs
 	if cfg.UnlimitedHotVMs {
@@ -318,18 +336,18 @@ func New(cfg Config) (*Server, error) {
 
 	reg := cfg.Modules
 	hasLocalModules := cfg.HasLocalModules
+	var closeModules func() error
 	if reg == nil && strings.TrimSpace(cfg.ModulesDir) != "" {
-		dirReg, err := NewDirModuleRegistry(cfg.ModulesDir)
+		reg, closeModules, err = NewDirModuleRegistry(cfg.ModulesDir)
 		if err != nil {
 			return nil, err
 		}
-		reg = dirReg
+		defer func() {
+			if server == nil {
+				_ = closeModules()
+			}
+		}()
 		hasLocalModules = true
-	}
-
-	var virtualModules []string
-	if hasLocalModules && strings.TrimSpace(cfg.ModulesDir) != "" {
-		virtualModules = ScanDirModuleNames(cfg.ModulesDir)
 	}
 
 	ns := strings.TrimSpace(cfg.Namespace)
@@ -367,8 +385,13 @@ func New(cfg Config) (*Server, error) {
 	}
 
 	redact := cfg.Redact
+	var redactEdge func(string, bool) (string, bool)
 	if redact == nil {
-		redact = preset.NewSecretScrubberFromEnv(os.Environ()).Redact
+		secrets := cfg.Secrets
+		if secrets == nil {
+			secrets = preset.NewSecretScrubberFromEnv(os.Environ())
+		}
+		redact, redactEdge = secrets.RedactOverlapping, secrets.RedactPreviewEdge
 	}
 
 	baseModeOpts := mode.Options{
@@ -377,6 +400,8 @@ func New(cfg Config) (*Server, error) {
 		ModuleLimits:          cfg.ModuleLimits,
 		InputLimits:           cfg.InputLimits,
 		MaxResultBytes:        maxResultBytes,
+		SamplePreviews:        true,
+		RedactPreviewEdge:     redactEdge,
 		MaxLogBytes:           maxLogBytes,
 		MaxBackgroundLogBytes: maxLogBytes,
 		Redact:                redact,
@@ -413,7 +438,6 @@ func New(cfg Config) (*Server, error) {
 		})
 	}
 
-	var err error
 	hostMgr, err = host.NewManager(host.Config{
 		MaxHotVMs:     maxHotVMs,
 		IdleTTL:       idleTTL,
@@ -440,22 +464,32 @@ func New(cfg Config) (*Server, error) {
 		defaultTimeout:  timeout,
 		namespace:       ns,
 		hostMgr:         hostMgr,
+		closeModules:    closeModules,
 		archiveStore:    store,
 		debugRec:        cfg.DebugRecorder,
 		inFlightKeys:    make(map[host.SessionKey]struct{}),
 		destroyedReason: make(map[host.SessionKey]string),
 	}
 
-	toolDesc, serverInstructions := describeMCPCapabilities(reg, hasLocalModules, virtualModules, cfg.Presets, cfg.MCPServerNames)
+	var toolDesc, serverInstructions, summary string
 	if cfg.ModuleFactory != nil {
 		// The factory replaces the startup registry. It may vary by session.
-		toolDesc, serverInstructions = describeMCPCapabilities(nil, false, nil, nil, nil)
-		toolDesc = "Capabilities vary by window. Use help.search(query). " + toolDesc
-	} else if summary := preset.CapabilitySummary(reg, redact); summary != "" {
-		toolDesc = summary + " " + toolDesc
-		serverInstructions = summary + " " + serverInstructions
+		toolDesc, serverInstructions = describeMCPCapabilities(nil, false, nil, nil)
+		summary = "Capabilities vary by window. Use help.search(query)."
+	} else {
+		var native, packages []string
+		summary, native, packages = preset.StartupCatalogWithBudget(reg, redact, cfg.MaxSummaryBytes)
+		var local []string
+		if sr, ok := reg.(*mode.StaticRegistry); hasLocalModules && ok {
+			for _, name := range sr.ListSourcePackages() {
+				if _, visible := slices.BinarySearch(packages, name); visible {
+					local = append(local, name)
+				}
+			}
+		}
+		toolDesc, serverInstructions = describeMCPCapabilities(native, hasLocalModules, local, cfg.Presets)
 	}
-	toolDesc, serverInstructions = redact(toolDesc), redact(serverInstructions)
+	toolDesc, serverInstructions = redactMCPDescriptions(toolDesc, serverInstructions, summary, cfg.MaxSummaryBytes, redact)
 
 	s.mcpServer = mcp.NewServer(&mcp.Implementation{
 		Name:    "doro",
@@ -478,21 +512,36 @@ func New(cfg Config) (*Server, error) {
 	return s, nil
 }
 
-func describeMCPCapabilities(reg mode.ModuleRegistry, hasModulesDir bool, virtualModules, presets, mcpServerNames []string) (toolDesc, serverInstructions string) {
-	var native []string
-	if reg != nil {
-		native = reg.ListNative()
+// Redact whole messages so matches can span generated labels or the join
+// with the body. Publish only a common, bounded prefix, never a cut identifier.
+func redactMCPDescriptions(description, instructions, summary string, budget int, redact func(string) string) (string, string) {
+	desc, inst := redact(description), redact(instructions)
+	if summary == "" {
+		return desc, inst
 	}
+	for _, candidate := range []string{summary, "Task index: (partial). help.search(query)", "help.search(query)"} {
+		tool := redact(candidate + " " + description)
+		index, ok := strings.CutSuffix(tool, " "+desc)
+		if !ok || index == "" || len(index) > budget || !utf8.ValidString(index) {
+			continue
+		}
+		if server := redact(candidate + " " + instructions); server == index+" "+inst {
+			return tool, server
+		}
+	}
+	return desc, inst
+}
 
+func describeMCPCapabilities(native []string, hasModulesDir bool, virtualModules, presets []string) (toolDesc, serverInstructions string) {
 	var mountParts []string
-	if len(presets) > 0 && reg != nil {
+	if len(presets) > 0 {
 		var verifiedPresets []string
 		for _, p := range presets {
 			name := strings.TrimSpace(p)
 			if name == "" || slices.Contains(verifiedPresets, name) {
 				continue
 			}
-			if _, ok := reg.LookupNative(name); ok {
+			if _, ok := slices.BinarySearch(native, name); ok {
 				verifiedPresets = append(verifiedPresets, name)
 			}
 		}
@@ -504,26 +553,15 @@ func describeMCPCapabilities(reg mode.ModuleRegistry, hasModulesDir bool, virtua
 	if len(native) > 0 {
 		mountParts = append(mountParts, fmt.Sprintf("mounted modules (%s)", strings.Join(native, ", ")))
 	}
-	if reg != nil {
-		var verifiedMCP []string
-		for _, name := range mcpServerNames {
-			n := strings.TrimSpace(name)
-			if n == "" {
-				continue
-			}
-			if _, ok := reg.LookupNative("mcp/" + n); ok && !slices.Contains(verifiedMCP, n) {
-				verifiedMCP = append(verifiedMCP, n)
-			}
+	// Only mounted mcp/<name> modules represent configured services.
+	var verifiedMCP []string
+	for _, modName := range native {
+		if name, ok := strings.CutPrefix(modName, "mcp/"); ok && name != "" {
+			verifiedMCP = append(verifiedMCP, name)
 		}
-		for _, modName := range native {
-			if srvName, ok := strings.CutPrefix(modName, "mcp/"); ok && srvName != "" && !slices.Contains(verifiedMCP, srvName) {
-				verifiedMCP = append(verifiedMCP, srvName)
-			}
-		}
-		if len(verifiedMCP) > 0 {
-			slices.Sort(verifiedMCP)
-			mountParts = append(mountParts, fmt.Sprintf("downstream MCP servers (%s)", strings.Join(verifiedMCP, ", ")))
-		}
+	}
+	if len(verifiedMCP) > 0 {
+		mountParts = append(mountParts, fmt.Sprintf("downstream MCP servers (%s)", strings.Join(verifiedMCP, ", ")))
 	}
 	if hasModulesDir {
 		if len(virtualModules) > 0 {
@@ -637,18 +675,25 @@ func (s *Server) ServeTransport(ctx context.Context, transport mcp.Transport) er
 }
 
 // Close gracefully archives idle sessions, closes all live VMs, and stops the Host Manager.
-// It is safe to call repeatedly.
+// Concurrent and repeated calls wait for server-owned mounts to be released
+// and return the same shutdown result.
 func (s *Server) Close() error {
 	s.mu.Lock()
-	if s.closed {
+	if done := s.closeDone; done != nil {
 		s.mu.Unlock()
-		return nil
+		<-done
+		return s.closeErr
 	}
-	s.closed = true
+	s.closeDone = make(chan struct{})
 	s.destroyedReason = nil
 	s.mu.Unlock()
 
-	return s.hostMgr.Close()
+	defer close(s.closeDone)
+	s.closeErr = s.hostMgr.Close()
+	if s.closeModules != nil {
+		s.closeErr = errors.Join(s.closeErr, s.closeModules())
+	}
+	return s.closeErr
 }
 
 func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in RunCodeInput) (*mcp.CallToolResult, RunCodeOutput, error) {
@@ -698,8 +743,9 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 			}
 			return buildToolResult(out, true)
 		}
-		notice := appendTruncationHint("", subRes)
-		out := buildRunCodeOutput("", subRes.SessionID, subRes.VMGeneration, subRes.Result, false, notice)
+		out := buildRunCodeOutput("", subRes.SessionID, subRes.VMGeneration, subRes.Result, false, "")
+		applyResultHints(&out, subRes)
+		out.Notice = s.redactString(out.Notice)
 		out.SessionClosed = true
 		if debuglog.Enabled && s.debugRec != nil {
 			s.recordRunCode(start, in, out, err != nil)
@@ -760,7 +806,7 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 			SessionID:      subRes.SessionID,
 			VMGeneration:   subRes.VMGeneration,
 			SessionRebuilt: true,
-			Notice:         subRes.Notice,
+			Notice:         s.redactString(subRes.Notice + " Previous _n references expired with the archived VM. Only saved named bindings can be restored."),
 			Status:         string(host.StatusSessionArchived),
 			HasResult:      false,
 		}
@@ -810,8 +856,6 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 		notice = fmt.Sprintf("Execution stopped mid-turn (%s); partial state may have changed, and named session %q and its variables were preserved.", subRes.Result.Status, key.Name)
 	}
 
-	notice = appendTruncationHint(notice, subRes)
-
 	out := buildRunCodeOutput(key.Name, subRes.SessionID, subRes.VMGeneration, subRes.Result, rebuilt, notice)
 	if subRes.ResetAfterTurn && subRes.State == host.StateHot {
 		// The previous VM may have been destroyed by a hard interrupt.
@@ -828,7 +872,9 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 		} else if !strings.Contains(err.Error(), out.Error.Message) || err.Error() != out.Error.Error() {
 			// Preserve post-turn host errors (e.g. failed scheduled reset/close) alongside JS errors.
 			if strings.Contains(err.Error(), "\n") {
-				suffix := s.redactString(fmt.Sprintf("Post-turn session cleanup error: %v", err))
+				// A joined error repeats the original VM hint, which may have expired.
+				cleanup := strings.TrimPrefix(err.Error(), out.Error.Error()+"\n")
+				suffix := s.redactString("Post-turn session cleanup error: " + cleanup)
 				if out.Notice == "" {
 					out.Notice = suffix
 				} else {
@@ -837,6 +883,7 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 			}
 		}
 	}
+	applyResultHints(&out, subRes)
 	out.Notice = s.redactString(out.Notice)
 	if debuglog.Enabled && s.debugRec != nil {
 		s.recordRunCode(start, in, out, err != nil)
@@ -884,7 +931,7 @@ func (s *Server) resolveSessionInput(ctx context.Context, rawSession string) (ho
 func (s *Server) tryAcquireKey(key host.SessionKey) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closeDone != nil {
 		return host.ErrHostClosed
 	}
 	if s.inFlightKeys == nil {
@@ -901,34 +948,6 @@ func (s *Server) releaseKey(key host.SessionKey) {
 	s.mu.Lock()
 	delete(s.inFlightKeys, key)
 	s.mu.Unlock()
-}
-
-func appendTruncationHint(notice string, sub host.SubmitResult) string {
-	res := sub.Result
-	if !res.Truncated && !res.LogsTruncated {
-		return notice
-	}
-	var hint string
-	switch {
-	case res.Truncated && sub.ResetAfterTurn:
-		hint = "Output was truncated and the session was reset after this turn. The old value is no longer available."
-	case res.Truncated && !sub.Ephemeral && (sub.State != host.StateHot || res.SessionClosed):
-		hint = "Output was truncated and the old VM is no longer available. Return a smaller result when rerunning."
-	case res.Truncated && !sub.Ephemeral && res.HasResult:
-		if res.TurnSeq > 0 {
-			hint = fmt.Sprintf("Output was truncated to fit the MCP response budget; the full untruncated value remains available in _ (and _%d) or in named-session variables for slicing.", res.TurnSeq)
-		} else {
-			hint = "Output was truncated to fit the MCP response budget; the full untruncated value remains available in _ or in named-session variables for slicing."
-		}
-	case res.Truncated:
-		hint = "Output was truncated to fit the MCP response budget; use a named session to retain and slice large values across turns."
-	default:
-		hint = "Logs were truncated to fit the MCP response budget; filter or aggregate data in code before logging."
-	}
-	if notice == "" {
-		return hint
-	}
-	return notice + " " + hint
 }
 
 func (s *Server) redactString(v string) string {
@@ -978,7 +997,7 @@ func (s *Server) recordDestroyedReason(key host.SessionKey, reason string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closeDone != nil {
 		return
 	}
 	if len(s.destroyedReason) >= maxDestroyedHistory {
@@ -1006,13 +1025,15 @@ func (s *Server) clearDestroyedReason(key host.SessionKey) {
 
 func (s *Server) recordRunCode(start *debuglog.Timer, in RunCodeInput, out RunCodeOutput, isError bool) {
 	duration, profile := start.Snapshot()
+	// Deliberately omit in.Inputs. Even a short input preview can copy
+	// private source material into diagnostics when JS only returned ranks.
+	// Keep the operation profile and the already scrubbed egress instead.
 	ev := debuglog.Execution{
-		Session:                 out.Session,
+		Session:                 s.redactString(out.Session),
 		SessionID:               out.SessionID,
 		SessionRebuilt:          out.SessionRebuilt,
 		SessionClosed:           out.SessionClosed,
-		Code:                    in.Code,
-		Inputs:                  in.Inputs,
+		Code:                    s.redactString(in.Code),
 		Duration:                duration,
 		Profile:                 profile,
 		Status:                  out.Status,
@@ -1034,6 +1055,12 @@ func (s *Server) recordRunCode(start *debuglog.Timer, in RunCodeInput, out RunCo
 	if out.Error != nil {
 		ev.ErrorStatus = string(out.Error.Status)
 		ev.ErrorMessage = out.Error.Message
+		// Input validation can echo arbitrary property paths and numbers.
+		// Keep the detailed response for the caller only. A timeout rejected
+		// before dispatch has no VM error and never inspects the input map.
+		if out.Error.Status == mode.StatusInvalidInput && out.Error.Cause != nil {
+			ev.ErrorMessage = "invalid input"
+		}
 		ev.ErrorFilename = out.Error.Filename
 		ev.ErrorLine = out.Error.Line
 		ev.ErrorColumn = out.Error.Column
@@ -1061,11 +1088,18 @@ func buildRunCodeOutput(sessionName, logicalSessionID string, vmGen int, res mod
 	if sessionID == "" {
 		sessionID = res.SessionID
 	}
+	// A one-byte cap cannot carry even the two quotes of a JSON string.
+	// Omit an empty, cut sample, preserving the receipt and the live value.
+	if res.Preview && res.Truncated && res.Value == "" {
+		res.Value = nil
+	}
 	return RunCodeOutput{
 		Session:                 sessionName,
 		SessionID:               sessionID,
 		VMGeneration:            vmGen,
 		TurnSeq:                 res.TurnSeq,
+		SourceWarnings:          res.SourceWarnings,
+		SourceWarningsDropped:   res.SourceWarningsDropped,
 		SessionRebuilt:          rebuilt,
 		Notice:                  notice,
 		StatePartial:            res.StatePartial,

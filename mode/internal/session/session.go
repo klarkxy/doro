@@ -91,6 +91,9 @@ type Error struct {
 	Stack         []StackFrame `json:"stack,omitempty"`
 	SessionClosed bool         `json:"session_closed,omitempty"`
 	Cause         error        `json:"-"`
+	// HintAdded distinguishes a runtime suggestion appended to Message
+	// from identical text supplied by the script. Host bookkeeping only.
+	HintAdded bool `json:"-"`
 }
 
 func (e *Error) Error() string {
@@ -182,6 +185,18 @@ type Options struct {
 	// MaxResultBytes bounds serialized JSON results and preview strings returned
 	// from Submit. Zero uses DefaultMaxResultBytes (64 KiB).
 	MaxResultBytes int
+
+	// SamplePreviews opts into bounded head/tail samples with coverage.
+	// The default preserves the existing prefix format used by clients
+	// that inspect source envelopes. It never affects the live JS result.
+	SamplePreviews bool
+
+	// RedactPreviewEdge optionally applies Redact to an incomplete prefix
+	// or suffix (tail=true). It must withhold any partial matches at the
+	// cut and report whether masking invalidated the original offsets.
+	// Without it, sampled previews with Redact only use bounded, complete
+	// strings and omit text when safe boundaries cannot be established.
+	RedactPreviewEdge func(text string, tail bool) (safe string, redacted bool)
 
 	// MaxCallStackSize bounds maximum JS function call depth per session.
 	// Zero or negative values use DefaultMaxCallStackSize (1024).
@@ -277,8 +292,12 @@ type Result struct {
 	TurnSeq int64 `json:"turn_seq,omitempty"`
 	// LastTurnSeq is the highest number reserved by this submission,
 	// including nested public turns. It is host bookkeeping only.
-	LastTurnSeq int64  `json:"-"`
-	Actor       string `json:"actor,omitempty"`
+	LastTurnSeq int64 `json:"-"`
+	// ResultRef is the live binding at commit time. Hosts must check the
+	// VM lifecycle before advertising it to a client.
+	ResultRef string                 `json:"-"`
+	Coverage  engine.PreviewCoverage `json:"-"`
+	Actor     string                 `json:"actor,omitempty"`
 	// FloorDepth is the 0-based floor stack index at which this turn executed (0 for root
 	// turns, 1+ for nested BorrowFloor turns). Distinct from Session.FloorDepth(), which
 	// returns the current count of active frames on the stack.
@@ -318,6 +337,7 @@ type Session struct {
 	onTurnEvent     func(TurnEvent)
 	onExit          func(code int)
 	redact          func(string) string
+	redactEdge      func(string, bool) (string, bool)
 
 	// eventMu serializes OnTurnEvent callbacks. Lock ordering: s.mu must NEVER be held
 	// while acquiring eventMu or invoking onTurnEvent so callbacks can safely call
@@ -369,6 +389,7 @@ func New(opts Options) (*Session, error) {
 		onTurnEvent:     opts.OnTurnEvent,
 		onExit:          opts.OnExit,
 		redact:          opts.Redact,
+		redactEdge:      opts.RedactPreviewEdge,
 		closedCh:        make(chan struct{}),
 		turnLogMap:      make(map[int64]*boundedLogBuffer),
 		bgLogs:          newBoundedLogBuffer(maxBgLogBytes),
@@ -380,6 +401,8 @@ func New(opts Options) (*Session, error) {
 		InputLimits:             opts.InputLimits,
 		ModuleLimits:            opts.ModuleLimits,
 		MaxResultBytes:          opts.MaxResultBytes,
+		SamplePreviews:          opts.SamplePreviews,
+		RedactPreviewEdge:       opts.RedactPreviewEdge,
 		MaxCallStackSize:        opts.MaxCallStackSize,
 		InterruptGrace:          opts.InterruptGrace,
 		UnavailableCapabilities: opts.UnavailableCapabilities,
@@ -465,7 +488,7 @@ func (s *Session) redactError(se *Error) {
 	if s.redact == nil || se == nil {
 		return
 	}
-	se.Message = s.redactString(se.Message)
+	se.Message = engine.BoundArgumentDiagnostic(se.Message, s.redactString(se.Message))
 	se.Filename = s.redactString(se.Filename)
 	if len(se.Stack) > 0 {
 		cloned := make([]StackFrame, len(se.Stack))
@@ -488,28 +511,30 @@ func (s *Session) redactError(se *Error) {
 }
 
 func (s *Session) appendConsole(entry LogEntry, scope int64, background bool) {
-	if s.redact != nil {
-		entry.Message = s.redactString(entry.Message)
+	if background {
+		scope = 0
 	}
-	s.mu.Lock()
-	if !background && scope > 0 {
-		if buf, ok := s.turnLogMap[scope]; ok {
+	if s.redact != nil && entry.Message != "" {
+		// The message may shrink to nothing, but the entry overhead is
+		// fixed. Count guaranteed drops without calling a redactor.
+		s.mu.Lock()
+		buf := s.logBuffer(scope)
+		if buf.maxBytes-buf.usedBytes < len(entry.Level)+2 {
 			buf.append(entry)
 			s.mu.Unlock()
 			return
 		}
+		s.mu.Unlock()
+		entry.Message = s.redactLogMessage(entry.Message)
 	}
-	s.bgLogs.append(entry)
+	// Redactors run outside the lock. A turn may have detached meanwhile.
+	s.mu.Lock()
+	s.logBuffer(scope).append(entry)
 	s.mu.Unlock()
 }
 
 func (s *Session) appendBackground(entry LogEntry) {
-	if s.redact != nil {
-		entry.Message = s.redactString(entry.Message)
-	}
-	s.mu.Lock()
-	s.bgLogs.append(entry)
-	s.mu.Unlock()
+	s.appendConsole(entry, 0, true)
 }
 
 // Closed reports whether the session has been closed.
@@ -807,6 +832,8 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 			SessionID:               s.id,
 			TurnSeq:                 effectiveSeq,
 			LastTurnSeq:             lastSeq(),
+			ResultRef:               execRes.ResultRef,
+			Coverage:                execRes.Coverage,
 			Actor:                   actor,
 			FloorDepth:              depth,
 			Status:                  StatusCompleted,
@@ -900,6 +927,12 @@ func (s *Session) mapSubmitError(turnCtx context.Context, actor string, depth in
 
 	if errors.Is(err, engine.ErrInvalidInput) {
 		turnSnap := finishTurn()
+		// A handler can join an argument failure with another session's
+		// input error. Keep the input status and the whole chain, but don't
+		// spend the diagnostic budget twice on the kind and location.
+		if ev, ok := err.(*engine.EvalError); ok && ev.Kind == engine.ErrKindRuntime && errors.Is(ev.Cause, engine.ErrInvalidArgument) {
+			return makeErrorResult(turnSnap, runtimeSubmitError(StatusInvalidInput, ev), false)
+		}
 		se := &Error{
 			Status:  StatusInvalidInput,
 			Message: err.Error(),
@@ -979,7 +1012,7 @@ func (s *Session) mapSubmitError(turnCtx context.Context, actor string, depth in
 		default:
 			turnSnap := finishTurn()
 			var innerSE *Error
-			if errors.As(ev.Cause, &innerSE) {
+			if errors.As(ev.Cause, &innerSE) && innerSE != nil {
 				filename := innerSE.Filename
 				line := innerSE.Line
 				col := innerSE.Column
@@ -1000,20 +1033,14 @@ func (s *Session) mapSubmitError(turnCtx context.Context, actor string, depth in
 					Column:        col,
 					Stack:         stack,
 					SessionClosed: innerSE.SessionClosed || s.Closed(),
-					Cause:         innerSE,
+					// Use the inner status and location, but retain the safe
+					// captured chain, including any other joined host errors.
+					Cause:     ev,
+					HintAdded: ev.HintAdded,
 				}
 				return makeErrorResult(turnSnap, se, false)
 			}
-			se := &Error{
-				Status:   StatusRuntimeError,
-				Message:  ev.Message,
-				Filename: ev.Filename,
-				Line:     ev.Line,
-				Column:   ev.Column,
-				Stack:    convertStack(ev.Stack),
-				Cause:    ev,
-			}
-			return makeErrorResult(turnSnap, se, false)
+			return makeErrorResult(turnSnap, runtimeSubmitError(StatusRuntimeError, ev), false)
 		}
 	}
 
@@ -1024,6 +1051,19 @@ func (s *Session) mapSubmitError(turnCtx context.Context, actor string, depth in
 		Cause:   err,
 	}
 	return makeErrorResult(turnSnap, se, false)
+}
+
+func runtimeSubmitError(status Status, ev *engine.EvalError) *Error {
+	return &Error{
+		Status:    status,
+		Message:   ev.Message,
+		Filename:  ev.Filename,
+		Line:      ev.Line,
+		Column:    ev.Column,
+		Stack:     convertStack(ev.Stack),
+		Cause:     ev,
+		HintAdded: ev.HintAdded,
+	}
 }
 
 func convertStack(frames []engine.StackFrame) []StackFrame {

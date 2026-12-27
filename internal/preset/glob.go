@@ -27,11 +27,11 @@ func (w *workspace) fsGlob(ctx context.Context, args []any) (any, error) {
 	}
 
 	includeHidden := false
-	maxEntries := defaultListMaxEntries
+	var opts map[string]any
 	var baseDirRaw string
 
 	if len(args) >= 2 && args[1] != nil {
-		opts, ok := args[1].(map[string]any)
+		opts, ok = args[1].(map[string]any)
 		if !ok {
 			return nil, fmt.Errorf("%w: glob opts must be an object", mode.ErrInvalidArgument)
 		}
@@ -49,13 +49,10 @@ func (w *workspace) fsGlob(ctx context.Context, args []any) (any, error) {
 			}
 			includeHidden = b
 		}
-		if v, exists := opts["maxEntries"]; exists && v != nil {
-			n, err := toPositiveInt(v, "maxEntries")
-			if err != nil {
-				return nil, err
-			}
-			maxEntries = min(n, hardListMaxEntries)
-		}
+	}
+	entries, err := newEntryPage(opts)
+	if err != nil {
+		return nil, err
 	}
 
 	activeCWD := w.readCWD(w.withActiveCWD(ctx))
@@ -74,46 +71,96 @@ func (w *workspace) fsGlob(ctx context.Context, args []any) (any, error) {
 		activeCWD = resolvedBase
 	}
 
-	expandedPatterns := expandBraces(strings.TrimSpace(rawPattern))
-	seen := make(map[string]bool)
-	var results []string
-
-	for _, pat := range expandedPatterns {
+	patterns, clipped := expandBraces(strings.TrimSpace(rawPattern))
+	page := globPage{entryPage: entries}
+	if len(patterns) > 1 {
+		page.seen = make(map[string]bool)
+	}
+	for _, pat := range patterns {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		matched, err := w.globSinglePattern(ctx, activeCWD, pat, includeHidden, maxEntries)
-		if err != nil {
+		if err := w.globSinglePattern(ctx, activeCWD, pat, includeHidden, &page); err != nil {
 			return nil, err
 		}
-		for _, m := range matched {
-			if !seen[m] {
-				seen[m] = true
-				results = append(results, m)
-				if len(results) >= maxEntries {
-					break
-				}
-			}
-		}
-		if len(results) >= maxEntries {
+		if page.stopped() {
 			break
 		}
 	}
-
-	slices.Sort(results)
-	out := make([]any, len(results))
-	for i, p := range results {
-		out[i] = p
+	if clipped && page.exhausted == "" {
+		page.exhausted = "maxPatterns"
 	}
-	return out, nil
+	// Preserve glob's existing sorted page. Offsets follow discovery order
+	// (brace expansion, then WalkDir), so even overlapping patterns can be
+	// resumed without sorting or retaining the entire tree.
+	slices.SortFunc(page.items, func(a, b any) int { return strings.Compare(a.(string), b.(string)) })
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	result := page.result("fs.glob")
+	if clipped && page.exhausted != "maxPatterns" && result.SourceWarning != nil {
+		result.SourceWarning.Hint += " Also split the clipped brace alternatives and deduplicate the results."
+	}
+	return result, nil
 }
 
-func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat string, includeHidden bool, limit int) ([]string, error) {
-	if limit <= 0 {
-		return nil, nil
+type globPage struct {
+	*entryPage
+	seen map[string]bool
+}
+
+func (p *globPage) stopped() bool {
+	return p.more || p.exhausted != ""
+}
+
+func (p *globPage) add(path string) {
+	if p.seen != nil {
+		if p.seen[path] {
+			return
+		}
+		// Offsets must not make the set of retained names unbounded.
+		// A single pattern needs no such set and can page past this cap.
+		if len(p.seen) >= hardListMaxEntries {
+			p.exhausted = "dedupLimit"
+			// A unique name beyond the cap may itself precede a deep
+			// offset. Only claim an omitted result after reaching it.
+			p.more = p.skipped == p.offset
+			return
+		}
+		p.seen[path] = true
 	}
+	if p.take() {
+		p.items = append(p.items, path)
+	}
+}
+
+func (w *workspace) globDisplayPath(path, cwd string) string {
+	// WalkDir preserves the spelling of each entry. Folded comparisons
+	// (including filepath.Rel on Windows) can merge distinct siblings.
+	if path == cwd {
+		return "."
+	}
+	sep := string(filepath.Separator)
+	if rel, ok := strings.CutPrefix(path, strings.TrimSuffix(cwd, sep)+sep); ok {
+		return filepath.ToSlash(rel)
+	}
+	if !w.guard.Confined() {
+		return filepath.ToSlash(path)
+	}
+	if runtime.GOOS == "windows" && filepath.VolumeName(cwd) == filepath.VolumeName(path) {
+		// Keep the exact sibling name without exposing an absolute path.
+		from, to := splitPathComponents(cwd), splitPathComponents(path)
+		for len(from) > 0 && len(to) > 0 && from[0] == to[0] {
+			from, to = from[1:], to[1:]
+		}
+		return strings.TrimSuffix(strings.Repeat("../", len(from))+strings.Join(to, "/"), "/")
+	}
+	return w.guard.displayPath(path, cwd)
+}
+
+func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat string, includeHidden bool, page *globPage) error {
 	if strings.ContainsRune(rawPat, '\x00') {
-		return nil, fmt.Errorf("%w: glob pattern contains NUL byte", ErrPathGuardDenied)
+		return fmt.Errorf("%w: glob pattern contains NUL byte", ErrPathGuardDenied)
 	}
 
 	slashed := strings.ReplaceAll(rawPat, `\`, `/`)
@@ -126,129 +173,132 @@ func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat str
 	// walking at the deepest static ancestor instead of scanning the entire filesystem.
 	basePrefix, patRemainder := splitGlobStaticPrefix(slashed)
 
-	var walkRoot string
-	var patSegs []string
-	var err error
-
+	patSegs := splitSlashSegments(patRemainder)
+	excluded := globRequiresSkippedDir(patSegs)
+	walkRoot := activeCWD
 	if basePrefix != "" {
 		if pathHasSkippedDir(basePrefix) {
-			return nil, nil
+			return nil
 		}
 		var disp string
 		var hops []string
+		var err error
 		walkRoot, disp, hops, err = w.guard.resolvePathFrom(activeCWD, basePrefix, true)
+		if errors.Is(err, errPathInspection) {
+			// A known hop or the raw prefix can already exclude the branch.
+			// Only an allowlist on the unknown target could override a denial.
+			if excluded || (len(w.guard.allowed) == 0 &&
+				errors.Is(w.guard.CheckOperationWithHops(PathOpList, basePrefix, "", "", hops), ErrPathGuardDenied)) {
+				return nil
+			}
+			page.unknown = "ioError"
+			return nil
+		}
+		if missingEntryTarget(err) {
+			return nil
+		}
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if err := w.guard.CheckOperationWithHops(PathOpList, basePrefix, walkRoot, disp, hops); err != nil {
 			// Skip sensitive-path guardrail matches silently (consistent with traversal filtering);
 			// Confinement failures already returned an error from resolvePathFrom.
 			if errors.Is(err, ErrPathGuardDenied) {
-				return nil, nil
+				return nil
 			}
-			return nil, err
+			return err
 		}
 		if rel, relErr := filepath.Rel(activeCWD, walkRoot); relErr == nil && !strings.HasPrefix(rel, "..") && pathHasSkippedDir(rel) {
-			return nil, nil
+			return nil
 		}
-		patSegs = splitSlashSegments(patRemainder)
-	} else {
-		walkRoot = activeCWD
-		patSegs = splitSlashSegments(slashed)
 	}
-
-	// If there are no wildcard segments at all, check the single target directly.
-	if len(patSegs) == 0 {
-		info, statErr := os.Stat(walkRoot)
-		if statErr != nil {
-			return nil, nil
-		}
-		if rel, relErr := filepath.Rel(activeCWD, walkRoot); relErr == nil && !strings.HasPrefix(rel, "..") && pathHasSkippedDir(rel) {
-			return nil, nil
-		}
-		if w.guard.IsSensitiveForTraversal(walkRoot) {
-			return nil, nil
-		}
-		_ = info
-		return []string{w.guard.displayPath(walkRoot, activeCWD)}, nil
+	// Preserve syntax and confinement errors from the static prefix.
+	if excluded {
+		return nil
 	}
 
 	info, statErr := os.Stat(walkRoot)
-	if statErr != nil || !info.IsDir() {
-		return nil, nil
+	if statErr != nil {
+		if !missingEntryTarget(statErr) {
+			page.unknown = "ioError"
+		}
+		return nil
+	}
+	// A static target participates in the same deduplication and page
+	// boundary as wildcard results from all the other expansions.
+	if len(patSegs) == 0 {
+		if !w.guard.IsSensitiveForTraversal(walkRoot) {
+			page.add(w.globDisplayPath(walkRoot, activeCWD))
+		}
+		return nil
+	}
+	if !info.IsDir() {
+		return nil
 	}
 
 	fold := runtime.GOOS == "windows" || runtime.GOOS == "darwin" || isWindowsStylePath(slashed)
-	hasDoubleStar := slices.Contains(patSegs, "**")
-	maxDepth := len(patSegs)
+	patSegs = collapseDoubleStars(patSegs)
+	// Skip hidden subtrees before matching their ancestors against **.
+	matchHidden := includeHidden || slices.ContainsFunc(patSegs, func(seg string) bool {
+		return strings.HasPrefix(seg, ".")
+	})
 
-	var matches []string
-	stopWalk := errors.New("glob limit reached")
-
-	walkErr := filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, walkErr error) error {
+	return filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, walkErr error) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if walkErr != nil {
+			page.unknown = "ioError"
 			return nil
 		}
 		if path == walkRoot {
 			return nil
 		}
 
+		if !page.canProbe() {
+			return filepath.SkipAll
+		}
 		name := d.Name()
-		if d.IsDir() && (strings.EqualFold(name, ".git") || strings.EqualFold(name, "node_modules")) {
-			return filepath.SkipDir
-		}
-		if !w.guard.EntryAllowed(path, d) {
+		if shouldSkipDefaultDir(name, d.IsDir(), matchHidden) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if w.guard.IsSensitiveForTraversal(path) {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !d.IsDir() && d.Type()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
-			if resolved, evalErr := filepath.EvalSymlinks(path); evalErr == nil && w.guard.IsSensitiveForTraversal(resolved) {
-				return nil
-			}
-		}
-
 		rel, relErr := filepath.Rel(walkRoot, path)
 		if relErr != nil {
+			page.unknown = "ioError"
 			return nil
 		}
 		relSegs := splitSlashSegments(filepath.ToSlash(rel))
 
-		// Prune hidden directories unless includeHidden is true or the pattern can
-		// explicitly match a dot-prefixed segment at this depth.
-		if d.IsDir() && !includeHidden && strings.HasPrefix(name, ".") {
-			if !globPatternCanMatchHiddenDir(patSegs, relSegs, fold) {
+		match, descend, err := globMatch(ctx, patSegs, relSegs, includeHidden, fold)
+		if err != nil {
+			return err
+		}
+		if !match && (!d.IsDir() || !descend) {
+			if d.IsDir() {
 				return filepath.SkipDir
 			}
+			return nil
 		}
-
-		if matchGlobSegmentsWithHidden(patSegs, relSegs, includeHidden, fold) {
-			matches = append(matches, w.guard.displayPath(path, activeCWD))
-			if len(matches) >= limit {
-				return stopWalk
+		if !page.allowed(w, path, d) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if match {
+			page.add(w.globDisplayPath(path, activeCWD))
+			if page.stopped() {
+				return filepath.SkipAll
 			}
 		}
-
-		// Prune recursion beyond maxDepth when pattern has no "**".
-		if d.IsDir() && !hasDoubleStar && len(relSegs) >= maxDepth {
+		if d.IsDir() && !descend {
 			return filepath.SkipDir
 		}
 		return nil
 	})
-	if walkErr != nil && !errors.Is(walkErr, stopWalk) {
-		return nil, walkErr
-	}
-	return matches, nil
 }
 
 // splitGlobStaticPrefix extracts the longest leading directory prefix containing
@@ -308,34 +358,36 @@ func splitGlobStaticPrefix(slashed string) (prefix, remainder string) {
 	return strings.Join(staticParts, "/"), remainder
 }
 
-// expandBraces performs single-level and nested `{a,b}` brace expansion,
-// capping the final count at 64 fully-expanded patterns so partially-expanded
-// patterns are never returned when hitting the quota.
-func expandBraces(pattern string) []string {
-	const maxExpansions = 64
+const maxGlobExpansions = 64
+
+// Retain only the first fully expanded patterns, in left-to-right order.
+// An unexpanded branch may match no files, so clipping cannot prove there
+// are additional results.
+func expandBraces(pattern string) ([]string, bool) {
 	queue := []string{pattern}
 	var done []string
-
-	for len(queue) > 0 && len(done) < maxExpansions {
+	clipped := false
+	for len(queue) > 0 {
 		p := queue[0]
 		queue = queue[1:]
-
-		openIdx, closeIdx, alts, ok := findFirstExpandableBrace(p)
+		open, close, alts, ok := findFirstExpandableBrace(p)
 		if !ok {
 			done = append(done, p)
 			continue
 		}
-		prefix := p[:openIdx]
-		suffix := p[closeIdx+1:]
-		expanded := make([]string, 0, len(alts))
-		for _, alt := range alts {
-			expanded = append(expanded, prefix+alt+suffix)
+		remaining := maxGlobExpansions - len(done)
+		if len(alts)+len(queue) > remaining {
+			clipped = true
+			alts = alts[:min(len(alts), remaining)]
+			queue = queue[:remaining-len(alts)]
 		}
-		// Depth-first prepend so fully-expanded outputs emerge deterministically
-		// in left-to-right order without filling the quota with unexpanded strings.
+		expanded := make([]string, 0, len(alts)+len(queue))
+		for _, alt := range alts {
+			expanded = append(expanded, p[:open]+alt+p[close+1:])
+		}
 		queue = append(expanded, queue...)
 	}
-	return done
+	return done, clipped
 }
 
 func findFirstExpandableBrace(p string) (openIdx, closeIdx int, alts []string, ok bool) {
@@ -367,6 +419,20 @@ func findFirstExpandableBrace(p string) (openIdx, closeIdx int, alts []string, o
 	return 0, 0, nil, false
 }
 
+func globRequiresSkippedDir(segs []string) bool {
+	// Trailing ** can match zero names. The last required segment may
+	// itself be a regular file named node_modules or .git.
+	for len(segs) > 0 && segs[len(segs)-1] == "**" {
+		segs = segs[:len(segs)-1]
+	}
+	for i := 0; i+1 < len(segs); i++ {
+		if shouldSkipDefaultDir(segs[i], true, true) {
+			return true
+		}
+	}
+	return false
+}
+
 func pathHasSkippedDir(p string) bool {
 	slashed := strings.ReplaceAll(p, `\`, `/`)
 	for _, seg := range strings.Split(slashed, "/") {
@@ -377,74 +443,65 @@ func pathHasSkippedDir(p string) bool {
 	return false
 }
 
-// globPatternCanMatchHiddenDir checks whether a hidden directory at relSegs
-// could match a prefix of patSegs (only when an explicit dot-prefixed pattern
-// segment corresponds to the dot-prefixed directory).
-func globPatternCanMatchHiddenDir(patSegs, relSegs []string, fold bool) bool {
-	return matchGlobPrefixHidden(patSegs, relSegs, fold)
-}
-
-func matchGlobPrefixHidden(pat, rel []string, fold bool) bool {
-	if len(rel) == 0 {
-		return true
-	}
-	if len(pat) == 0 {
-		return false
-	}
-	if pat[0] == "**" {
-		// "**" skips 0 segments or consumes a non-hidden segment only.
-		if matchGlobPrefixHidden(pat[1:], rel, fold) {
-			return true
+// globMatch reports both an exact match and whether a descendant can
+// match. Keep one row of reachable path prefixes, so repeated ** segments
+// never branch recursively. Unlike gitignore a trailing ** can match zero
+// segments, and implicit wildcards need explicit permission for dotfiles.
+func globMatch(ctx context.Context, pat, path []string, includeHidden, fold bool) (match, descend bool, err error) {
+	reachable := make([]bool, len(path)+1)
+	reachable[0] = true
+	for i, pattern := range pat {
+		if err := ctx.Err(); err != nil {
+			return false, false, err
 		}
-		if !strings.HasPrefix(rel[0], ".") {
-			return matchGlobPrefixHidden(pat, rel[1:], fold)
+		if pattern == "**" {
+			for j, name := range path {
+				if j%64 == 0 && ctx.Err() != nil {
+					return false, false, ctx.Err()
+				}
+				if reachable[j] && (includeHidden || !strings.HasPrefix(name, ".")) {
+					reachable[j+1] = true
+				}
+			}
+		} else {
+			// Drop prefixes that cannot consume their next name before
+			// folding or decoding a potentially long pattern.
+			if !includeHidden && !strings.HasPrefix(pattern, ".") {
+				for j, name := range path {
+					if reachable[j] && strings.HasPrefix(name, ".") {
+						reachable[j] = false
+					}
+				}
+			}
+			if !slices.Contains(reachable[:len(path)], true) {
+				return false, descend, nil
+			}
+			if fold {
+				pattern = strings.ToLower(pattern)
+			}
+			runes := []rune(pattern)
+			// Traverse backwards to read the previous row before overwriting it.
+			for j := len(path) - 1; j >= 0; j-- {
+				if j%64 == 0 && ctx.Err() != nil {
+					return false, false, ctx.Err()
+				}
+				reachable[j+1] = reachable[j] && wildcardMatchRunes(runes, path[j], fold)
+			}
+			reachable[0] = false
 		}
-		return false
-	}
-	if strings.HasPrefix(rel[0], ".") && !strings.HasPrefix(pat[0], ".") {
-		return false
-	}
-	if !wildcardMatchRunes(pat[0], rel[0], fold) {
-		return false
-	}
-	return matchGlobPrefixHidden(pat[1:], rel[1:], fold)
-}
-
-// matchGlobSegmentsWithHidden matches full path segments against patSegs,
-// enforcing per-segment hidden dot-file rules and rune-aware `*`/`?` matching.
-func matchGlobSegmentsWithHidden(pat, path []string, includeHidden, fold bool) bool {
-	if len(pat) == 0 {
-		return len(path) == 0
-	}
-	if pat[0] == "**" {
-		if matchGlobSegmentsWithHidden(pat[1:], path, includeHidden, fold) {
-			return true
+		if reachable[len(path)] && (i+1 < len(pat) || pattern == "**") {
+			descend = true
 		}
-		if len(path) > 0 && (includeHidden || !strings.HasPrefix(path[0], ".")) {
-			return matchGlobSegmentsWithHidden(pat, path[1:], includeHidden, fold)
-		}
-		return false
 	}
-	if len(path) == 0 {
-		return false
-	}
-	if !includeHidden && strings.HasPrefix(path[0], ".") && !strings.HasPrefix(pat[0], ".") {
-		return false
-	}
-	if !wildcardMatchRunes(pat[0], path[0], fold) {
-		return false
-	}
-	return matchGlobSegmentsWithHidden(pat[1:], path[1:], includeHidden, fold)
+	return reachable[len(path)], descend, nil
 }
 
 // wildcardMatchRunes matches single-segment glob patterns with '*' (0+ runes)
 // and '?' (1 Unicode rune), supporting multi-byte UTF-8 names (e.g. CJK/emoji).
-func wildcardMatchRunes(pattern, text string, fold bool) bool {
+func wildcardMatchRunes(pr []rune, text string, fold bool) bool {
 	if fold {
-		pattern = strings.ToLower(pattern)
 		text = strings.ToLower(text)
 	}
-	pr := []rune(pattern)
 	tr := []rune(text)
 	pi, ti := 0, 0
 	starIdx := -1
@@ -601,14 +658,17 @@ func compileGrepGlob(raw string) (*grepGlobMatcher, error) {
 	}, nil
 }
 
+func grepPathSegments(relSlash string) []string {
+	return splitSlashSegments(strings.TrimPrefix(strings.ReplaceAll(relSlash, `\`, "/"), "./"))
+}
+
 // Match reports whether relSlash (forward-slash relative path from grep root)
 // matches any compiled pattern.
 func (m *grepGlobMatcher) Match(relSlash string) bool {
 	if m == nil {
 		return true
 	}
-	relSlash = strings.TrimPrefix(strings.ReplaceAll(relSlash, `\`, `/`), "./")
-	relSegs := splitSlashSegments(relSlash)
+	relSegs := grepPathSegments(relSlash)
 	if len(relSegs) == 0 {
 		return false
 	}

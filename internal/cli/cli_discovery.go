@@ -2,7 +2,6 @@ package cli
 
 import (
 	"fmt"
-	"os/exec"
 	"regexp"
 	"slices"
 	"strings"
@@ -86,14 +85,15 @@ func addCLIMetadata(reg *mode.StaticRegistry, flags CommonFlags, scrubber *prese
 	}
 	var ops []mode.Operation
 	for _, d := range flags.CLI {
-		// A single startup lookup per explicit name. Never enumerate PATH or run
-		// the program. Window state can change, so availability is not guaranteed.
-		status := "on_path"
-		if _, err := exec.LookPath(d.Command); err != nil {
-			status = "not_found"
-		}
+		// Keep secret-bearing names out of both PATH probes and the catalog.
 		if scrubber.Redact(d.Command) != d.Command {
 			continue
+		}
+		// A single startup lookup per public name. Never enumerate PATH or run
+		// the program. Window state can change, so availability is not guaranteed.
+		status := "on_path"
+		if !preset.CommandOnStartupPath(d.Command) {
+			status = "not_found"
 		}
 		op := mode.Operation{Source: "cli", Name: d.Command, Summary: scrubber.Redact(d.Description), Priority: d.Priority, Status: status}
 		for _, key := range append(slices.Clone(d.Aliases), d.Keywords...) {
@@ -101,7 +101,12 @@ func addCLIMetadata(reg *mode.StaticRegistry, flags CommonFlags, scrubber *prese
 		}
 		op.Detail = "Registered, but not found on startup PATH. Check the executable and window PATH before use."
 		if status == "on_path" {
-			op.Detail = fmt.Sprintf("await require(\"exec\").run(%q, args)\nPass an array of argument strings. Found on startup PATH only. Verify permissions and side effects before running.", d.Command)
+			op.Detail = fmt.Sprintf(`Found on startup PATH only. Local execution requires trusted access and may change host state. Command options, defaults, permissions and side effects are unknown.
+Pass an array of argument strings (default []). Check exitCode, timedOut, stdout, stderr and both truncation flags. See help("function:exec:run") for limits.
+Example with authorized inputs.args:
+const args = Object.prototype.hasOwnProperty.call(inputs, "args") ? inputs.args : undefined
+if (!Array.isArray(args)) return "Supply inputs.args"
+return await require("exec").run(%q, args)`, d.Command)
 		}
 		ops = append(ops, op)
 	}

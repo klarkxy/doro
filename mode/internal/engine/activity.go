@@ -86,3 +86,19 @@ func (l *EventLoop) BackgroundActivity() BackgroundActivity {
 	}
 	return a
 }
+
+// Only discard work from the failed initializer, not other host calls from
+// the same turn. A canceled scope or closed loop already retired its calls.
+func (l *EventLoop) abandonReloadCalls(pending map[int64]int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closing || l.closed {
+		return
+	}
+	for scope, n := range pending {
+		if !l.isScopeCanceledLocked(scope) {
+			l.activityLocked(scope).calls -= n
+			l.unconfirmedCalls += n
+		}
+	}
+}

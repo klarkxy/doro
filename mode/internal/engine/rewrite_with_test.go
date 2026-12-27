@@ -11,7 +11,7 @@ func TestWithBodyDeclarationRemainsInvalid(t *testing.T) {
 		"(async () => { with ({}) async function bad() { await 1 } })()",
 	} {
 		_, turnErr := CompileTurn("with.js", source)
-		_, _, moduleErr := compileCJSModule("with.js", source)
+		_, moduleErr := compileCJSModule("with.js", source)
 		for entry, err := range map[string]error{"turn": turnErr, "CommonJS": moduleErr} {
 			var ev *EvalError
 			if !errors.As(err, &ev) || ev.Kind != ErrKindSyntax || ev.Line != 1 {

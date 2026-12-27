@@ -22,24 +22,25 @@ import (
 // MCPConfigFile is the minimal JSON configuration schema accepted by `doro mcp --config <path>`.
 // Unknown fields are strictly rejected during decoding.
 type MCPConfigFile struct {
-	Presets        []string           `json:"presets,omitempty"`
-	WorkDir        string             `json:"workdir,omitempty"`
-	WorkDirs       []string           `json:"workdirs,omitempty"`
-	ConfineWorkDir *bool              `json:"confine_workdir,omitempty"`
-	Guardrails     *MCPGuardrailsJSON `json:"guardrails,omitempty"`
-	ModulesDir     string             `json:"modules_dir,omitempty"`
-	MCPServers     []string           `json:"mcp_servers,omitempty"`
-	CLI            []CLIDeclaration   `json:"cli,omitempty"`
-	MCPHints       []MCPHint          `json:"mcp_hints,omitempty"`
-	TrustMode      *bool              `json:"trust_mode,omitempty"`
-	Timeout        *string            `json:"timeout,omitempty"`
-	MaxResultBytes *int               `json:"max_result_bytes,omitempty"`
-	MaxLogBytes    *int               `json:"max_log_bytes,omitempty"`
-	MaxHotVMs      *int               `json:"max_hot_vms,omitempty"`
-	MaxSessions    *int               `json:"max_sessions,omitempty"`
-	IdleTTL        *string            `json:"idle_ttl,omitempty"`
-	Archive        *MCPArchiveJSON    `json:"archive,omitempty"`
-	Namespace      string             `json:"namespace,omitempty"`
+	Presets         []string           `json:"presets,omitempty"`
+	WorkDir         string             `json:"workdir,omitempty"`
+	WorkDirs        []string           `json:"workdirs,omitempty"`
+	ConfineWorkDir  *bool              `json:"confine_workdir,omitempty"`
+	Guardrails      *MCPGuardrailsJSON `json:"guardrails,omitempty"`
+	ModulesDir      string             `json:"modules_dir,omitempty"`
+	MCPServers      []string           `json:"mcp_servers,omitempty"`
+	CLI             []CLIDeclaration   `json:"cli,omitempty"`
+	MCPHints        []MCPHint          `json:"mcp_hints,omitempty"`
+	TrustMode       *bool              `json:"trust_mode,omitempty"`
+	Timeout         *string            `json:"timeout,omitempty"`
+	MaxResultBytes  *int               `json:"max_result_bytes,omitempty"`
+	MaxLogBytes     *int               `json:"max_log_bytes,omitempty"`
+	MaxSummaryBytes json.RawMessage    `json:"max_summary_bytes,omitempty"`
+	MaxHotVMs       *int               `json:"max_hot_vms,omitempty"`
+	MaxSessions     *int               `json:"max_sessions,omitempty"`
+	IdleTTL         *string            `json:"idle_ttl,omitempty"`
+	Archive         *MCPArchiveJSON    `json:"archive,omitempty"`
+	Namespace       string             `json:"namespace,omitempty"`
 }
 
 // MCPGuardrailsJSON configures path guardrail rules inside an MCP config file.
@@ -98,6 +99,7 @@ type ResolvedMCPConfig struct {
 	Timeout          *time.Duration
 	MaxResultBytes   *int
 	MaxLogBytes      *int
+	MaxSummaryBytes  *int
 	MaxHotVMs        *int
 	IdleTTL          *time.Duration
 	ArchiveDir       string
@@ -274,7 +276,7 @@ func LoadMCPConfigFileForWorkDirs(path string, workDirs []string) (ResolvedMCPCo
 		res.Timeout = &d
 	}
 
-	// max_result_bytes / max_log_bytes
+	// max_result_bytes / max_log_bytes / max_summary_bytes
 	if file.MaxResultBytes != nil {
 		if *file.MaxResultBytes <= 0 {
 			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: field \"max_result_bytes\" must be > 0 (got %d)", cleanPath, *file.MaxResultBytes)
@@ -288,6 +290,15 @@ func LoadMCPConfigFileForWorkDirs(path string, workDirs []string) (ResolvedMCPCo
 		}
 		v := *file.MaxLogBytes
 		res.MaxLogBytes = &v
+	}
+	// A missing field selects the default. An explicit JSON null is not an integer.
+	if file.MaxSummaryBytes != nil {
+		if err := json.Unmarshal(file.MaxSummaryBytes, &res.MaxSummaryBytes); err != nil || res.MaxSummaryBytes == nil {
+			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: field \"max_summary_bytes\" must be an integer", cleanPath)
+		}
+		if err := preset.ValidateSummaryBytes(*res.MaxSummaryBytes); err != nil {
+			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: field \"max_summary_bytes\" %w", cleanPath, err)
+		}
 	}
 
 	// max_hot_vms vs deprecated max_sessions
@@ -565,6 +576,9 @@ func applyMCPConfigFile(cfg ResolvedMCPConfig, common *CommonFlags, pool *MCPPoo
 	}
 	if !visited["max-log-bytes"] && cfg.MaxLogBytes != nil {
 		common.MaxLogBytes = *cfg.MaxLogBytes
+	}
+	if !visited["max-summary-bytes"] && cfg.MaxSummaryBytes != nil {
+		common.MaxSummaryBytes = *cfg.MaxSummaryBytes
 	}
 	if !pool.MaxHotVMsSet && !pool.MaxSessionsSet && cfg.MaxHotVMs != nil {
 		pool.MaxHotVMs = *cfg.MaxHotVMs

@@ -75,7 +75,7 @@ type loopAsyncTracker struct {
 
 func (t *loopAsyncTracker) Grab() any {
 	l := t.l
-	scope := asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts}
+	scope := asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts, reload: l.execScope.reload}
 	l.mu.Lock()
 	if scope.hosts != nil && !l.isScopeCanceledLocked(scope.id) {
 		scope.hosts.reactions++

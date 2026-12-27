@@ -127,7 +127,7 @@ func BenchmarkListWindow(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				items, err := w.fsList(ctx, args)
-				if err != nil || len(items.([]any)) != 128 {
+				if err != nil || len(items.(mode.HostResult).Value.([]any)) != 128 {
 					b.Fatalf("list returned %v, %v", items, err)
 				}
 			}

@@ -94,6 +94,7 @@ func applyMCPHints(reg *mode.StaticRegistry, hints []MCPHint, scrub *preset.Secr
 				}
 				if strings.TrimSpace(h.Description) != "" {
 					ops[i].Summary = h.Description
+					ops[i].FormatSummary = nil
 				}
 				ops[i].Keywords = append(slices.Clone(h.Keywords), op.Keywords...)
 				if strings.TrimSpace(h.Description) != "" && len(ops[i].Keywords) < 32 {

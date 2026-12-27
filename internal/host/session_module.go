@@ -375,14 +375,14 @@ func SessionModuleExports(mgr *Manager, key SessionKey) map[string]any {
 // boundary limits. The Go status view always includes activity.
 func (ctrl *SessionControl) ModuleExports(limits mode.InputLimits) map[string]any {
 	return map[string]any{
-		"archive": mode.NewFunc("session.archive", func(_ context.Context, _ []any) (any, error) {
+		"archive": sessionModuleFunc("archive", func(_ context.Context, _ []any) (any, error) {
 			view, err := ctrl.ArchiveInfo()
 			if err != nil {
 				return nil, err
 			}
 			return structToPlainMap(view)
 		}),
-		"restore": mode.NewFunc("session.restore", func(ctx context.Context, args []any) (any, error) {
+		"restore": sessionModuleFunc("restore", func(ctx context.Context, args []any) (any, error) {
 			names, err := parseRestoreNamesArg(args)
 			if err != nil {
 				return nil, err
@@ -393,7 +393,7 @@ func (ctrl *SessionControl) ModuleExports(limits mode.InputLimits) map[string]an
 			}
 			return structToPlainMap(rep)
 		}),
-		"history": mode.NewFunc("session.history", func(_ context.Context, args []any) (any, error) {
+		"history": sessionModuleFunc("history", func(_ context.Context, args []any) (any, error) {
 			limit, err := parseOptionalIntArg(args, "limit")
 			if err != nil {
 				return nil, err
@@ -425,7 +425,7 @@ func (ctrl *SessionControl) ModuleExports(limits mode.InputLimits) map[string]an
 			}
 			return views, nil
 		}),
-		"status": mode.NewFunc("session.status", func(_ context.Context, _ []any) (any, error) {
+		"status": sessionModuleFunc("status", func(_ context.Context, _ []any) (any, error) {
 			st, err := ctrl.Status()
 			if err != nil {
 				return nil, err
@@ -437,14 +437,14 @@ func (ctrl *SessionControl) ModuleExports(limits mode.InputLimits) map[string]an
 			}
 			return out, err
 		}),
-		"reset": mode.NewFunc("session.reset", func(ctx context.Context, _ []any) (any, error) {
+		"reset": sessionModuleFunc("reset", func(ctx context.Context, _ []any) (any, error) {
 			res, err := ctrl.Reset(ctx)
 			if err != nil {
 				return nil, err
 			}
 			return structToPlainMap(res)
 		}),
-		"close": mode.NewFunc("session.close", func(ctx context.Context, _ []any) (any, error) {
+		"close": sessionModuleFunc("close", func(ctx context.Context, _ []any) (any, error) {
 			res, err := ctrl.Close(ctx)
 			if err != nil {
 				return nil, err

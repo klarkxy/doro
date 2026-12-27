@@ -8,6 +8,8 @@ For standalone MCP setups (without a plugin loader), install the universal doro 
 
 Upgrading an existing installation? Follow the [doro mode migration checklist](./MIGRATION.md) to preserve custom rules and verify that only one copy loads.
 
+For [offline Codex and Antigravity checks](./HOSTS.md), compare registration, enabled tools and a two-turn call before investigating model choice.
+
 ## 0. Universal Agent Plugin (Agent Plugins 1.1.0 — Recommended)
 
 [`integrations/doro-plugin/`](./doro-plugin/README.md) is a portable [Agent Plugins 1.1.0](https://agent-plugins.org/) package containing:
@@ -56,6 +58,9 @@ Add to `.cursor/mcp.json` (project) or `~/.cursor/mcp.json` (global):
 ```
 
 ## 3. Codex CLI
+
+Install the [Skill](./doro-mode/SKILL.md) once, for example at `$CODEX_HOME/skills/doro-mode/SKILL.md`.
+Check `codex mcp list --json` for duplicate registrations. A connected server can still have `run_code` filtered by `disabled_tools`.
 
 Add to `~/.codex/config.toml`:
 
@@ -116,10 +121,38 @@ Configure `doro` as a stdio MCP server in your DSH MCP settings:
 - `--preset readonly` mounts `fs` and `readonly` for file inspection, directory changes, and search. Use `help(require("fs").grep)` to check the search options.
 - `--preset coding` includes file mutation, `exec`, `$`, `process`, and the `coding` facade. No preset is mounted by default.
 - `--workdir <dir>` (repeatable) & `--confine-workdir`: configure one or more workspace directories.
+- `--max-summary-bytes <n>` limits the startup task index in each of the tool description and server instructions (64–16384 UTF-8 bytes, default 1024). The flag overrides `max_summary_bytes` in the MCP config. Use `help.search(query)` for the live catalog. Restart the server and refresh the client's tool list to update the index.
 - `--max-hot-vms <n>`: max live Hot VMs (default `64`, `0` = unlimited).
 - `--idle-ttl <dur>`: idle demotion TTL (default `30m`, `0` = disabled).
 - `--archive-dir <dir>` / `--no-archive` / `--archive-retention <dur>`: cold session archive persistence (default `~/.doro/sessions`, 7-day retention).
 - `--timeout <dur>`: default per-call soft-interrupt timeout (default `120s`, `0` = unlimited; overridable per call via `timeout_ms`).
+
+## Read once and inspect later
+
+Start `doro mcp --preset readonly --workdir . --confine-workdir` in a workspace with an `events.jsonl` file containing one record such as `{"id":1,"score":4}` per line. Send the following code to `run_code` with `session: "new"`. Only the count, score sum and two IDs leave the window.
+
+```js results-summary
+const rows = await (async () => {
+  const page = await require("fs").read("events.jsonl")
+  if (page.truncated) throw Error("Partial input. Retry smaller line ranges.")
+  return page.content.split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line))
+})()
+return {
+  count: rows.length,
+  sum: rows.reduce((total, row) => total + row.score, 0),
+  sample: rows.slice(0, 2).map(row => row.id)
+}
+```
+
+If the first turn succeeded, reuse the returned `session_id` for a second `run_code` call. This reads the saved array even if the file is no longer available.
+
+```js results-slice
+rows.slice(500, 503).map(({ id, score }) => ({ id, score }))
+```
+
+Here `_1` holds the summary if this was turn 1. The name `rows` holds the data. If you returned the array itself and received `truncated: true`, use the reference in `notice` in the same live VM. Never parse a sample as complete input. A client may also store an intact MCP reply in a file.
+
+For clients with smaller inline displays, try `--max-result-bytes 8192 --max-log-bytes 4096` or set `max_result_bytes` and `max_log_bytes` in that server's JSON config. The defaults are 65536 bytes for the result and 32768 bytes each for foreground and background logs. Allow space for the rest of the MCP message. See [window lifetime, safe batching and measured sizes](large-results.md).
 
 ## Working with named sessions
 

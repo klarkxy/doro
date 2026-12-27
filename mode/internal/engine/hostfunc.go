@@ -2,8 +2,10 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
+	"weak"
 
 	"github.com/dop251/goja"
 )
@@ -172,11 +174,11 @@ func (h *HostFunc) validateArityAndCustom(args []any) (err error) {
 				}
 			}
 		}()
-		if vErr := h.validateArgs(args); vErr != nil {
+		if vErr := safeHostError(h.validateArgs(args)); vErr != nil {
 			return &InputError{
 				Category: ErrInvalidArgument,
 				Cause:    vErr,
-				Message:  vErr.Error(),
+				Message:  argumentMessage(vErr),
 			}
 		}
 	}
@@ -287,7 +289,7 @@ func (h *hostLifetime) dispatchError(ctx context.Context) error {
 	return nil
 }
 
-func (r *Runtime) deriveCallContext() (context.Context, *evalScope, func()) {
+func (r *Runtime) deriveCallContext(candidate *evalScope) (context.Context, *evalScope, func()) {
 	// The registering turn supplies the limits even after it unregisters.
 	// Only a still-active foreground turn can supply a floor token.
 	hosts := r.loop.execScope.hosts
@@ -307,10 +309,8 @@ func (r *Runtime) deriveCallContext() (context.Context, *evalScope, func()) {
 	if r.baseCtx != nil && parent != r.baseCtx {
 		stopAfter = context.AfterFunc(r.baseCtx, cancel)
 	}
-	var unregHost func()
-	if ownerScope != nil {
-		unregHost = ownerScope.registerHostCancel(cancel)
-	}
+	unregHost := ownerScope.registerHostCancel(cancel)
+	unregCandidate := candidate.registerHostCancel(cancel)
 	if hosts != nil {
 		if hosts.frameCtx != nil {
 			stopFrame = context.AfterFunc(hosts.frameCtx, cancel)
@@ -325,6 +325,9 @@ func (r *Runtime) deriveCallContext() (context.Context, *evalScope, func()) {
 		if unregHost != nil {
 			unregHost()
 		}
+		if unregCandidate != nil {
+			unregCandidate()
+		}
 		if stopAfter != nil {
 			stopAfter()
 		}
@@ -336,29 +339,65 @@ func (r *Runtime) deriveCallContext() (context.Context, *evalScope, func()) {
 	return callCtx, ownerScope, cleanup
 }
 
+// A native host can expose an object from a private module as a global
+// even when attaching to an existing VM. Only trust the original export.
+type globalExportProvider interface {
+	HelpGlobalExport() (module, name string)
+}
+
 // BindNativeExports validates and materializes a host-registered native module's
 // exports onto vm using the exact same validation, snapshot, and HostFunc binding
-// pipeline as turn inputs. Exposed for the CommonJS module loader (#19).
+// pipeline as turn inputs. The CommonJS loader owns the exports map.
 func (r *Runtime) BindNativeExports(vm *goja.Runtime, moduleName string, exports map[string]any) (*goja.Object, error) {
 	prepared, err := prepareNativeExports(moduleName, exports, r.inputLimits)
 	if err != nil {
 		return nil, err
 	}
-	return r.materializeObject(vm, prepared.entries, rootValuePath(fmt.Sprintf("module %q", moduleName)), true), nil
+	// The catalog and the JS closure must use the same function snapshot.
+	for _, entry := range prepared.entries {
+		if entry.val.kind == kindHostFunc {
+			exports[entry.key] = entry.val.fnVal
+		}
+	}
+	bound := r.materializeObject(vm, prepared.entries, rootValuePath(fmt.Sprintf("module %q", moduleName)), objectBinding{native: true, moduleRoot: true})
+	if provider, ok := r.modLoader.reg.(globalExportProvider); ok {
+		module, name := provider.HelpGlobalExport()
+		// The freshly materialized exports are own data properties. Capture
+		// identity before any JS can replace the object in the module cache.
+		if module == moduleName && exports[name] != nil && (r.redact == nil || r.redact(name) == name) {
+			if obj, ok := bound.Get(name).(*goja.Object); ok {
+				r.recordModuleDoc(obj, moduleDoc{Name: name, Global: true})
+			}
+		}
+	}
+	return bound, nil
 }
 
 func (r *Runtime) materializeInputs(vm *goja.Runtime, prepared *preparedObject) *goja.Object {
 	if prepared == nil {
 		return vm.NewObject()
 	}
-	return r.materializeObject(vm, prepared.entries, rootValuePath("inputs"), false)
+	return r.materializeObject(vm, prepared.entries, rootValuePath("inputs"), objectBinding{})
 }
 
-func (r *Runtime) materializeObject(vm *goja.Runtime, entries []preparedEntry, path valuePath, isNative bool) *goja.Object {
+// A nested native function has help of its own, but only the exports
+// object itself owns catalog members.
+type objectBinding struct {
+	native, moduleRoot bool
+}
+
+func (r *Runtime) materializeObject(vm *goja.Runtime, entries []preparedEntry, path valuePath, binding objectBinding) *goja.Object {
 	obj := vm.NewObject()
 	for _, entry := range entries {
 		childPath := path.field(entry.key)
-		jsVal := r.materializeValue(vm, entry.val, childPath, isNative)
+		jsVal := r.materializeValue(vm, entry.val, childPath, binding.native)
+		if binding.moduleRoot && entry.val.kind == kindHostFunc {
+			// Retain the original binding without re-reading JS or the registry.
+			fn := weak.Make(jsVal.(*goja.Object))
+			doc := r.nativeHostDocs[fn]
+			doc.exports, doc.member = obj, entry.key
+			r.nativeHostDocs[fn] = doc
+		}
 		// DefineDataProperty installs an own data property even for keys like "__proto__",
 		// preventing prototype-chain mutation.
 		_ = obj.DefineDataProperty(entry.key, jsVal, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
@@ -385,7 +424,7 @@ func (r *Runtime) materializeValue(vm *goja.Runtime, pv preparedValue, path valu
 		}
 		return vm.NewArray(elems...)
 	case kindObject:
-		return r.materializeObject(vm, pv.objVal, path, isNative)
+		return r.materializeObject(vm, pv.objVal, path, objectBinding{native: isNative})
 	case kindHostFunc:
 		return r.wrapHostFunc(vm, pv.fnVal, string(path), isNative)
 	default:
@@ -395,16 +434,40 @@ func (r *Runtime) materializeValue(vm *goja.Runtime, pv preparedValue, path valu
 
 func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNative bool) goja.Value {
 	name := hf.displayName(path)
+	var fnObj *goja.Object
+	hostError := func(err error) *goja.Object {
+		err = safeHostError(err)
+		if errors.Is(err, ErrInvalidArgument) {
+			msg := r.argumentDiagnostic(hf, name, "failed", err, fnObj)
+			return r.newHostFailure(vm, msg, err)
+		}
+		wrapped := fmt.Errorf("host function %q failed: %w", name, err)
+		var resolution *moduleResolutionCause
+		if errors.As(err, &resolution) {
+			return r.newGoError(vm, &moduleResolutionError{message: wrapped.Error(), cause: wrapped})
+		}
+		return r.newGoError(vm, wrapped)
+	}
 	fnVal := vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		if !hf.sync && r.loop.reloadAborted() {
+			// As with a canceled in-flight call, leave the Promise pending.
+			// No handler, dispatch accounting or settlement is needed.
+			promise, _, _ := vm.NewPromise()
+			return vm.ToValue(promise)
+		}
 		r.loop.markHostContinuation()
-		args, valErr := extractJSArgs(r.objectProto, call.Arguments, r.inputLimits)
+		args, valErr := extractJSArgs(vm, r.objectProto, call.Arguments, r.inputLimits)
 		if !r.loop.IsBackgroundExecution() {
 			if scope := r.getScope(r.loop.CurrentExecScope()); scope != nil && scope.exitRequested.Load() {
 				r.loop.SelfInterrupt(scope.scopeID, exitInterrupt{code: int(scope.exitCode.Load())})
 				return goja.Undefined()
 			}
 		}
-		callCtx, ownerScope, cleanup := r.deriveCallContext()
+		var candidate *evalScope
+		if !hf.sync && r.modLoader != nil && r.modLoader.reload != nil {
+			candidate = r.modLoader.reload.calls
+		}
+		callCtx, ownerScope, cleanup := r.deriveCallContext(candidate)
 		rejectCall := func(jsErr *goja.Object) goja.Value {
 			cleanup()
 			if hf.sync {
@@ -421,7 +484,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 				return goja.Undefined()
 			}
 			if err := origin.hosts.dispatchError(callCtx); err != nil {
-				return rejectCall(r.newJSHostError(vm, name, err))
+				return rejectCall(hostError(err))
 			}
 			return nil
 		}
@@ -435,7 +498,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 			}
 		}
 		if valErr != nil {
-			return rejectCall(newJSArgError(vm, name, valErr))
+			return rejectCall(vm.NewTypeError("%s", r.argumentDiagnostic(hf, name, "invalid argument", valErr, fnObj)))
 		}
 
 		if hf.sync {
@@ -447,15 +510,15 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 				return goja.Undefined()
 			}
 			if err != nil {
-				panic(r.newJSHostError(vm, name, err))
+				panic(hostError(err))
 			}
 			retNode, warning, retErr := prepareHostResult(res, r.inputLimits, name)
 			if retErr != nil {
-				panic(r.newJSHostError(vm, name, retErr))
+				panic(hostError(retErr))
 			}
 			v, err := r.deliverHostResult(vm, ownerScope, retNode, warning)
 			if err != nil {
-				panic(r.newJSHostError(vm, name, err))
+				panic(hostError(err))
 			}
 			return v
 		}
@@ -472,7 +535,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 				return result
 			}
 			if err != nil {
-				return rejectCall(r.newJSHostError(vm, name, err))
+				return rejectCall(hostError(err))
 			}
 		}
 		p := r.newHostPromise(vm)
@@ -480,8 +543,14 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 			cleanup()
 			return vm.ToValue(p.promise)
 		}
+		if candidate != nil {
+			r.modLoader.reload.pending[origin.id]++
+		}
 		go func() {
 			defer cleanup()
+			if candidate != nil && candidate.aborted.Load() {
+				return
+			}
 
 			var res any
 			err := origin.hosts.dispatchError(callCtx)
@@ -496,14 +565,14 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 			if err == nil {
 				retNode, warning, err = prepareHostResult(res, r.inputLimits, name)
 			}
-			if ownerScope != nil && ownerScope.aborted.Load() {
+			if (ownerScope != nil && ownerScope.aborted.Load()) || (candidate != nil && candidate.aborted.Load()) {
 				return
 			}
 			r.loop.RunOnLoop(func(vm *goja.Runtime) {
 				// Publish runningScope before the cancellation check so interrupts
 				// also reach JS getters run during Promise resolution.
 				r.loop.withAsyncScope(origin, func() {
-					if r.closed.Load() || !ownerScope.canSettleHostCall() || r.loop.currentScopeCanceled() {
+					if r.closed.Load() || (candidate != nil && candidate.aborted.Load()) || !ownerScope.canSettleHostCall() || r.loop.currentScopeCanceled() {
 						return
 					}
 					var value goja.Value
@@ -511,7 +580,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 						value, err = r.deliverHostResult(vm, ownerScope, retNode, nil)
 					}
 					if err != nil {
-						value = r.newJSHostError(vm, name, err)
+						value = hostError(err)
 					}
 					r.settleHostPromise(vm, ownerScope, p, value, err != nil, warning)
 				})
@@ -520,15 +589,14 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 
 		return vm.ToValue(p.promise)
 	})
-	if fnObj, ok := fnVal.(*goja.Object); ok {
-		r.recordHostDoc(fnObj, hostDoc{
-			Name:        name,
-			Description: hf.description,
-			Detail:      hf.detail,
-			Sync:        hf.sync,
-			Native:      isNative,
-		})
-	}
+	fnObj, _ = fnVal.(*goja.Object)
+	r.recordHostDoc(fnObj, hostDoc{
+		Name:        name,
+		Description: hf.description,
+		Detail:      hf.detail,
+		Sync:        hf.sync,
+		Native:      isNative,
+	})
 	return fnVal
 }
 
@@ -556,26 +624,4 @@ func invokeHostHandler(ctx context.Context, hf *HostFunc, args []any) (res any, 
 		}
 	}()
 	return hf.handler(ctx, args)
-}
-
-func newJSArgError(vm *goja.Runtime, fnName string, err error) *goja.Object {
-	return vm.NewTypeError(fmt.Sprintf("host function %q invalid argument: %s", fnName, err.Error()))
-}
-
-func (r *Runtime) newJSHostError(vm *goja.Runtime, fnName string, err error) *goja.Object {
-	return r.newGoError(vm, fmt.Errorf("host function %q failed: %w", fnName, err))
-}
-
-// NewGoError uses Set, which can run an inherited value setter before an
-// async rejection reaches its Promise. Keep GoError identity and unwrapping
-// while defining the cause directly on the fresh error.
-func (r *Runtime) newGoError(vm *goja.Runtime, cause error) *goja.Object {
-	obj, err := vm.New(r.goErrorCtor, vm.ToValue(cause.Error()))
-	if err != nil {
-		panic(err)
-	}
-	if err := obj.DefineDataProperty("value", vm.ToValue(cause), goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE); err != nil {
-		panic(err)
-	}
-	return obj
 }

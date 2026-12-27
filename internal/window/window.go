@@ -91,6 +91,7 @@ type Window struct {
 
 	mu             sync.RWMutex
 	sessionID      string
+	activeModules  []string
 	vmGeneration   int
 	sess           *mode.Session
 	noModelNoticed bool
@@ -232,7 +233,7 @@ func (w *Window) windowModuleExports(owner *statusVM) map[string]any {
 	return exports
 }
 
-func (w *Window) createBootstrappedSession(baseOpts mode.Options, owner *statusVM) (*mode.Session, error) {
+func (w *Window) createBootstrappedSession(baseOpts mode.Options, catalog windowCatalog, owner *statusVM) (*mode.Session, error) {
 	opts := baseOpts
 	if !slices.Contains(opts.ReentrantActors, w.user.Name()) {
 		opts.ReentrantActors = append(slices.Clone(opts.ReentrantActors), w.user.Name())
@@ -255,9 +256,10 @@ func (w *Window) createBootstrappedSession(baseOpts mode.Options, owner *statusV
 		}
 	}
 	opts.Modules = &windowOverlayRegistry{
-		base:    opts.Modules,
-		name:    internalWindowModuleName,
-		exports: w.windowModuleExports(owner),
+		windowCatalog: catalog,
+		base:          opts.Modules,
+		name:          internalWindowModuleName,
+		exports:       w.windowModuleExports(owner),
 	}
 
 	sess, err := mode.New(opts)
@@ -332,9 +334,22 @@ func (w *Window) initStandaloneSession(incrementGen bool) error {
 }
 
 func (w *Window) initStandaloneSessionFrom(expected *mode.Session, incrementGen bool) error {
+	catalog := newWindowCatalog(w.cfg.ModeOptions)
+	// Keep display-only configuration for standalone hosts without a registry.
+	// When a registry exists, its public listing is authoritative, even if empty.
+	if w.cfg.ModeOptions.Modules == nil {
+		for _, name := range w.cfg.RegisteredModules {
+			info := mode.ModuleInfo{Name: name, Kind: "native"}
+			if _, visible := mode.VisibleModuleID(info, w.cfg.ModeOptions.Redact); visible && name != internalWindowModuleName && name != internalWindowDoroModuleName {
+				catalog.native = append(catalog.native, name)
+			}
+		}
+		slices.Sort(catalog.native)
+		catalog.native = slices.Compact(catalog.native)
+	}
 	w.mu.RLock()
 	old := w.sess
-	owner := &statusVM{sessionID: w.sessionID, generation: w.vmGeneration}
+	owner := &statusVM{sessionID: w.sessionID, generation: w.vmGeneration, bridgeModules: catalog.native}
 	w.mu.RUnlock()
 	// A direct turn's goroutine may not start until after another reset won.
 	if expected != nil && old != expected {
@@ -343,7 +358,7 @@ func (w *Window) initStandaloneSessionFrom(expected *mode.Session, incrementGen 
 	if incrementGen {
 		owner.generation++
 	}
-	sess, err := w.createBootstrappedSession(w.cfg.ModeOptions, owner)
+	sess, err := w.createBootstrappedSession(w.cfg.ModeOptions, catalog, owner)
 	if err != nil {
 		return err
 	}
@@ -362,6 +377,7 @@ func (w *Window) initStandaloneSessionFrom(expected *mode.Session, incrementGen 
 		return mode.ErrBusy
 	}
 	w.sess = sess
+	w.activeModules = catalog.native
 	w.sessionID = owner.sessionID
 	w.vmGeneration = owner.generation
 	if a := w.pendingAsync; a != nil && old != nil && a.resetFrom == old {
@@ -627,15 +643,6 @@ func (w *Window) getActiveEmit() func(tui.WindowEvent) error {
 	return w.activeEmit
 }
 
-func (w *Window) cancelActiveSubmit() {
-	w.activeMu.RLock()
-	cancel := w.activeCancel
-	w.activeMu.RUnlock()
-	if cancel != nil {
-		cancel()
-	}
-}
-
 func (w *Window) setActiveToolCallID(id string) string {
 	w.activeMu.Lock()
 	prev := w.activeToolCallID
@@ -644,24 +651,12 @@ func (w *Window) setActiveToolCallID(id string) string {
 	return prev
 }
 
-func (w *Window) getActiveToolCallID() string {
-	w.activeMu.RLock()
-	defer w.activeMu.RUnlock()
-	return w.activeToolCallID
-}
-
 func (w *Window) setActiveExecDone(ch <-chan struct{}) <-chan struct{} {
 	w.activeMu.Lock()
 	prev := w.activeExecDone
 	w.activeExecDone = ch
 	w.activeMu.Unlock()
 	return prev
-}
-
-func (w *Window) getActiveExecDone() <-chan struct{} {
-	w.activeMu.RLock()
-	defer w.activeMu.RUnlock()
-	return w.activeExecDone
 }
 
 func (w *Window) markActiveTurnUsedDoroAsk() {
@@ -848,6 +843,7 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 		Preview:        res.Preview,
 		Truncated:      res.Truncated,
 		ValueAvailable: valueAvail,
+		Notice:         res.AppendSourceNotice(""),
 		Logs:           res.Logs,
 		LogsTruncated:  res.LogsTruncated,
 		LogsDropped:    res.LogsDropped,
@@ -893,6 +889,7 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 		}
 	}
 
+	out.ApplySourceWarnings(res)
 	return out, runErr
 }
 
@@ -1082,6 +1079,7 @@ func (w *Window) executeHumanTurn(
 		LogsTruncated:  res.LogsTruncated,
 		LogsDropped:    res.LogsDropped,
 		Error:          toolErr,
+		Notice:         res.AppendSourceNotice(""),
 	}
 	if toolErr != nil {
 		turn.ErrorMessage = toolErr.Message
@@ -1104,7 +1102,7 @@ func (w *Window) executeHumanTurn(
 		// errors, logs, full history, and `_n`.
 		didStream := streamedText != nil && streamedText.Load()
 		suppressDuplicateResult := isCommentOnly && didStream && toolErr == nil && runErr == nil && res.Error == nil
-		if !suppressDuplicateResult || len(res.Logs) > 0 || res.LogsTruncated || turn.HasBackgroundWarnings() {
+		if !suppressDuplicateResult || len(res.Logs) > 0 || res.LogsTruncated || turn.Notice != "" || turn.HasBackgroundWarnings() {
 			tr := &agent.ToolCallResultEvent{
 				BackgroundWarnings: turn.BackgroundWarnings,
 
@@ -1122,6 +1120,7 @@ func (w *Window) executeHumanTurn(
 				StatePartial:  res.StatePartial,
 				SessionClosed: res.SessionClosed || sess.Closed(),
 				Error:         toolErr,
+				Notice:        turn.Notice,
 			}
 			if suppressDuplicateResult {
 				tr.Result = nil
@@ -1230,6 +1229,11 @@ func (w *Window) executeHumanTurn(
 	return outcome, nil
 }
 
+// A nested user.ask can outlive its tool. Carry the owning Agent's cancel
+// function through that tool's context so a late interrupt cannot target
+// another invocation, even on the same session.
+type agentInterruptKey struct{}
+
 func (w *Window) borrowForAgent(ctx context.Context, d *DoroParticipant, question string) (any, error) {
 	sess := w.currentSession()
 	if sess == nil || sess.Closed() {
@@ -1240,7 +1244,10 @@ func (w *Window) borrowForAgent(ctx context.Context, d *DoroParticipant, questio
 		if depth < 1 {
 			depth = 1
 		}
-		return d.runOnBorrowedFloor(floorCtx, sess, depth, question, w.getActiveEmit())
+		agentCtx, cancelAgent := context.WithCancel(floorCtx)
+		defer cancelAgent()
+		agentCtx = context.WithValue(agentCtx, agentInterruptKey{}, cancelAgent)
+		return d.runOnBorrowedFloor(agentCtx, sess, depth, question, w.getActiveEmit())
 	})
 }
 
@@ -1257,35 +1264,50 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 	sid := w.sessionID
 	w.mu.RUnlock()
 
-	return sess.BorrowFloor(ctx, mode.BorrowOptions{TargetActor: u.Name()}, func(floorCtx context.Context) (any, error) {
+	var interruptedExec <-chan struct{}
+	value, err := sess.BorrowFloor(ctx, mode.BorrowOptions{TargetActor: u.Name()}, func(floorCtx context.Context) (any, error) {
 		depth := sess.FloorDepth() - 1
 		if depth < 1 {
 			depth = 1
 		}
+		// BorrowFloor can detach this callback during the read. Capture the
+		// owning submit and tool together while this borrow is still live.
+		w.activeMu.RLock()
+		cancel, execDone, callID := w.activeCancel, w.activeExecDone, w.activeToolCallID
+		w.activeMu.RUnlock()
+		if err := floorCtx.Err(); err != nil {
+			return nil, err
+		}
 		reply, err := u.asker(floorCtx, UserAskRequest{
 			SessionID:  sid,
-			ToolCallID: w.getActiveToolCallID(),
+			ToolCallID: callID,
 			FromActor:  fromActor,
 			FloorDepth: depth,
 			Question:   question,
 			Secret:     secret,
 		})
 		if err != nil {
-			// Ctrl+C during nested prompting must interrupt the entire floor stack
-			// and wait for the asking turn's evalScope to finish aborting before
-			// returning, so the asking Agent's try/catch can NEVER race ahead and
-			// swallow the Ctrl+C rejection.
 			if errors.Is(err, tui.ErrInterrupted) {
-				execDone := w.getActiveExecDone()
-				sess.InterruptAll()
-				w.cancelActiveSubmit()
-				if execDone != nil {
-					timer := time.NewTimer(2 * time.Second)
-					select {
-					case <-execDone:
-					case <-timer.C:
+				interruptedExec = execDone
+				if cancel != nil {
+					// Stop the outer evaluation first so JS cannot catch the
+					// Agent's rejection. The session slot may then be reused.
+					cancel()
+				} else {
+					// A direct Session.Submit has no window cancel function.
+					// Its root TurnEventEnd takes w.mu before releasing the
+					// slot, so it cannot be replaced between check and signal.
+					w.mu.RLock()
+					if w.sess == sess && floorCtx.Err() == nil {
+						sess.InterruptAll()
 					}
-					timer.Stop()
+					w.mu.RUnlock()
+				}
+				// Cancellation of the outer evaluation can reach async host
+				// calls later. Cancel this Agent before releasing the user
+				// floor and letting a timed-out tool return to its loop.
+				if cancelAgent, ok := floorCtx.Value(agentInterruptKey{}).(context.CancelFunc); ok {
+					cancelAgent()
 				}
 				return nil, context.Canceled
 			}
@@ -1300,6 +1322,9 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		// TUI semantics: comment-only reply -> string; JS expression/script -> live evaluated value!
 		cls := tui.ClassifyInput(reply.RawInput)
 		if cls.Kind == tui.InputCommentOnly {
+			if reply.CommentText != nil {
+				cls.CommentText = *reply.CommentText
+			}
 			seq := w.record.NextSeq()
 			w.record.Append(PublicTurn{
 				TurnSeq:        seq,
@@ -1372,6 +1397,7 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 			}
 		}
 
+		notice := res.AppendSourceNotice("")
 		warnings := agent.BackgroundWarningsFrom(res)
 		w.record.Append(PublicTurn{
 			BackgroundWarnings: warnings,
@@ -1379,6 +1405,7 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 			TurnSeq:        seq,
 			VMSeq:          res.TurnSeq,
 			Actor:          u.Name(),
+			Notice:         notice,
 			FloorDepth:     depth,
 			Code:           reply.RawInput,
 			IsHuman:        true,
@@ -1425,6 +1452,7 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 					StatePartial:  res.StatePartial,
 					SessionClosed: res.SessionClosed || sess.Closed(),
 					Error:         toolErr,
+					Notice:        notice,
 				},
 			})
 		}
@@ -1474,9 +1502,23 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		}
 		return res.Value, nil
 	})
+	// The asking JS must finish aborting before its try/catch can see a
+	// rejection. Release the user floor first: the tool cannot finish while
+	// that frame is borrowed, and waiting inside it can exhaust interrupt
+	// grace and destroy a responsive window.
+	if interruptedExec != nil {
+		timer := time.NewTimer(2 * time.Second)
+		select {
+		case <-interruptedExec:
+		case <-timer.C:
+		}
+		timer.Stop()
+	}
+	return value, err
 }
 
 type windowOverlayRegistry struct {
+	windowCatalog
 	base    mode.ModuleRegistry
 	name    string
 	exports map[string]any

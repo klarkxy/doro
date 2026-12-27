@@ -215,56 +215,56 @@ func (b *HostBridge) activeWindow() (*Window, error) {
 // seamlessly despite per-Runtime CommonJS module caching.
 func (b *HostBridge) dynamicWindowModuleExports(owner *statusVM) map[string]any {
 	sessionExports := map[string]any{
-		"status": mode.NewSyncFunc("session.status", func(ctx context.Context, _ []any) (any, error) {
+		"status": windowSessionFunc("status", true, func(ctx context.Context, _ []any) (any, error) {
 			w, err := b.activeWindow()
 			if err != nil {
 				return nil, err
 			}
 			return w.sessionStatusFor(ctx, owner)
 		}),
-		"history": mode.NewSyncFunc("session.history", func(_ context.Context, args []any) (any, error) {
+		"history": windowSessionFunc("history", true, func(_ context.Context, args []any) (any, error) {
 			w, err := b.activeWindow()
 			if err != nil {
 				return nil, err
 			}
 			return w.sessionHistoryJS(args)
 		}),
-		"show": mode.NewSyncFunc("session.show", func(_ context.Context, args []any) (any, error) {
+		"show": windowSessionFunc("show", true, func(_ context.Context, args []any) (any, error) {
 			w, err := b.activeWindow()
 			if err != nil {
 				return nil, err
 			}
 			return w.sessionShowJS(args)
 		}),
-		"set": mode.NewSyncFunc("session.set", func(_ context.Context, args []any) (any, error) {
+		"set": windowSessionFunc("set", true, func(_ context.Context, args []any) (any, error) {
 			w, err := b.activeWindow()
 			if err != nil {
 				return nil, err
 			}
 			return w.sessionSetJS(args)
 		}),
-		"reset": mode.NewSyncFunc("session.reset", func(_ context.Context, _ []any) (any, error) {
+		"reset": windowSessionFunc("reset", true, func(_ context.Context, _ []any) (any, error) {
 			w, err := b.activeWindow()
 			if err != nil {
 				return nil, err
 			}
 			return w.sessionResetJS()
 		}),
-		"close": mode.NewSyncFunc("session.close", func(_ context.Context, _ []any) (any, error) {
+		"close": windowSessionFunc("close", true, func(_ context.Context, _ []any) (any, error) {
 			w, err := b.activeWindow()
 			if err != nil {
 				return nil, err
 			}
 			return w.sessionCloseJS()
 		}),
-		"archive": mode.NewFunc("session.archive", func(_ context.Context, _ []any) (any, error) {
+		"archive": windowSessionFunc("archive", false, func(_ context.Context, _ []any) (any, error) {
 			w, err := b.activeWindow()
 			if err != nil {
 				return nil, err
 			}
 			return w.sessionArchiveJS()
 		}),
-		"restore": mode.NewFunc("session.restore", func(ctx context.Context, args []any) (any, error) {
+		"restore": windowSessionFunc("restore", false, func(ctx context.Context, args []any) (any, error) {
 			w, err := b.activeWindow()
 			if err != nil {
 				return nil, err
@@ -425,15 +425,12 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 		w := b.win
 		b.mu.RUnlock()
 
-		var modNames []string
-		if opts.Modules != nil {
-			modNames = opts.Modules.ListNative()
-		}
+		catalog := newWindowCatalog(opts)
 
 		// The active Window can change on reattach. The VM owning these
 		// exports stays the same, including during the initial ready hook.
-		owner := &statusVM{sessionID: spec.SessionID, generation: spec.VMGeneration, bridgeModules: modNames}
-		sess, err := b.createDeferredSession(opts, owner)
+		owner := &statusVM{sessionID: spec.SessionID, generation: spec.VMGeneration, bridgeModules: catalog.native}
+		sess, err := b.createDeferredSession(opts, catalog, owner)
 		bootstrapped := false
 		if err == nil && w != nil && !w.Closed() {
 			if err = w.bootstrapSession(sess); err != nil {
@@ -472,18 +469,19 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 			b.mountedDoroName = ""
 			b.mountedHasSave = false
 		}
-		b.activeModules = modNames
+		b.activeModules = catalog.native
 		b.mu.Unlock()
 
 		return vm, nil
 	}
 }
 
-func (b *HostBridge) createDeferredSession(opts mode.Options, owner *statusVM) (*mode.Session, error) {
+func (b *HostBridge) createDeferredSession(opts mode.Options, catalog windowCatalog, owner *statusVM) (*mode.Session, error) {
 	opts.Modules = &deferredWindowOverlayRegistry{
-		base:   opts.Modules,
-		bridge: b,
-		owner:  owner,
+		windowCatalog: catalog,
+		base:          opts.Modules,
+		bridge:        b,
+		owner:         owner,
 	}
 	baseOnTurn := opts.OnTurnEvent
 	opts.OnTurnEvent = func(ev mode.TurnEvent) {
@@ -707,6 +705,7 @@ func isReservedWindowGlobal(name string) bool {
 }
 
 type deferredWindowOverlayRegistry struct {
+	windowCatalog
 	base   mode.ModuleRegistry
 	bridge *HostBridge
 	owner  *statusVM

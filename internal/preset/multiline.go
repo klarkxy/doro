@@ -25,14 +25,15 @@ func (r *lineScanReader) Read(p []byte) (int, error) {
 // multilineReader masks before splitting into physical lines. It checks
 // for newly registered values after each source read.
 type multilineReader struct {
-	ctx      context.Context
-	src      io.Reader
-	secrets  *SecretScrubber
-	stream   redactionStream
-	grep     bool // allow ordinary single-line matches against original text
-	pending  []byte
-	ready    bytes.Buffer
-	terminal error
+	ctx         context.Context
+	src         io.Reader
+	secrets     *SecretScrubber
+	stream      redactionStream
+	grep        bool // allow ordinary single-line matches against original text
+	pending     []byte
+	ready       bytes.Buffer
+	terminal    error
+	provisional int // final mask length, in output bytes, at a scan cutoff
 }
 
 // Reuse only storage, never unread bytes or terminal errors from a previous
@@ -44,6 +45,14 @@ func (r *multilineReader) resetForGrep(ctx context.Context, src io.Reader, secre
 	r.pending = r.pending[:0]
 	r.ready.Reset()
 	r.terminal = nil
+	r.provisional = 0
+}
+
+// inProvisionalTail reports whether the byte just consumed is part of
+// the precautionary mask. Count backwards from the end, including both
+// buffers, so skipped lines and partial reads need no running offsets.
+func (r *multilineReader) inProvisionalTail(buffered int) bool {
+	return r != nil && r.provisional > r.ready.Len()+buffered
 }
 
 func (r *multilineReader) Read(p []byte) (int, error) {
@@ -78,7 +87,9 @@ func (r *multilineReader) Read(p []byte) (int, error) {
 				if err == errLineScanLimit {
 					tail = truncateUTF8Bytes(tail, len(tail))
 				}
-				r.ready.WriteString(r.stream.finish(tail, r.secrets, true, err == errLineScanLimit))
+				masked, provisional := r.stream.finishWithTail(tail, r.secrets, true, err == errLineScanLimit)
+				r.provisional = provisional
+				r.ready.WriteString(masked)
 			}
 			r.pending = r.pending[:0]
 			continue

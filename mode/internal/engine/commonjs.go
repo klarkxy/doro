@@ -3,6 +3,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"path"
 	"slices"
 	"strings"
@@ -15,7 +16,8 @@ import (
 )
 
 const (
-	cjsWrapperHeader  = "(function(exports, require, module, __filename, __dirname) {\n"
+	// Keep real filenames and lines even in Error.stack read directly by JS.
+	cjsWrapperHeader  = "(function(exports, require, module, __filename, __dirname) { "
 	cjsWrapperFooter  = "\n})"
 	maxRecordedCycles = 32
 )
@@ -24,13 +26,12 @@ type cjsModule struct {
 	id          string
 	packageRoot string
 	moduleObj   *goja.Object
+	native      *modules.NativeModule // registration bound to this instance
 	loaded      bool
-}
-
-type resolveKey struct {
-	fromID      string
-	fromPkgRoot string
-	spec        string
+	origin      string
+	sourceBytes int
+	packageHelp *modules.PackageHelp
+	pins        map[string]string // used only after this instance is discarded
 }
 
 // moduleLoader implements a per-Runtime (per-Session) controlled CommonJS loader
@@ -40,15 +41,23 @@ type moduleLoader struct {
 	reg                modules.Registry
 	limits             modules.Limits
 	cachedAvailable    []modules.ModuleInfo
+	cachedNativeCount  int
+	catalogClipped     bool
 	cachedPackages     []modules.ModuleInfo
 	hasCachedAvailable bool
-	cache              map[string]*cjsModule
-	loadedPackages     map[string]string
-	resolvedIDs        map[resolveKey]string
+	discoveryHints     catalogHints
 	loading            []string
-	cycles             [][]string
-	loadedCount        int
-	totalBytes         int
+	moduleCache
+	reload *reloadAttempt
+}
+
+type moduleCache struct {
+	cache       map[string]*cjsModule
+	resolvedIDs map[resolveKey]string
+	pendingIDs  map[resolveKey][]string // reentrant reads in completion order
+	cycles      [][]string
+	loadedCount int
+	totalBytes  int
 }
 
 func newModuleLoader(rt *Runtime, reg modules.Registry, limits modules.Limits, precomputedAvailable []modules.ModuleInfo) *moduleLoader {
@@ -58,62 +67,113 @@ func newModuleLoader(rt *Runtime, reg modules.Registry, limits modules.Limits, p
 			pkgs = append(pkgs, info)
 		}
 	}
-	return &moduleLoader{
+	m := &moduleLoader{
 		rt:                 rt,
 		reg:                reg,
 		limits:             limits.Normalize(),
-		cachedAvailable:    precomputedAvailable,
+		cachedNativeCount:  len(precomputedAvailable) - len(pkgs),
 		cachedPackages:     pkgs,
 		hasCachedAvailable: true,
-		cache:              make(map[string]*cjsModule),
-		loadedPackages:     make(map[string]string),
-		resolvedIDs:        make(map[resolveKey]string),
+		moduleCache: moduleCache{
+			cache:       make(map[string]*cjsModule),
+			resolvedIDs: make(map[resolveKey]string),
+			pendingIDs:  make(map[resolveKey][]string),
+		},
 	}
+	m.cachedAvailable = m.windowInfos(precomputedAvailable)
+	return m
+}
+
+// Filter owned snapshots before sorting or comparing adjacent names on the
+// loop. Keep the full native count so filtered names do not force refreshes.
+func (m *moduleLoader) windowInfos(infos []modules.ModuleInfo) []modules.ModuleInfo {
+	visible := slices.DeleteFunc(infos, func(info modules.ModuleInfo) bool { return len(info.Name) > 384 })
+	m.catalogClipped = len(visible) != len(infos)
+	return visible
+}
+
+// ModuleCandidates returns an owned public listing for overlays. Unlike
+// the VM's name snapshot, the listing needs standalone descriptions even
+// when the base registry only implements ListNative.
+func ModuleCandidates(reg modules.Registry) []modules.ModuleInfo {
+	infos := snapshotAvailableModules(reg)
+	if _, listed := reg.(modules.AvailableLister); !listed {
+		for i := range infos {
+			if mod, ok := reg.LookupNative(infos[i].Name); ok && mod != nil {
+				infos[i].Description = mod.Description
+			}
+		}
+	}
+	return infos
 }
 
 func snapshotAvailableModules(reg modules.Registry) []modules.ModuleInfo {
 	if reg == nil {
 		return nil
 	}
-	if al, ok := reg.(modules.AvailableLister); ok {
-		return al.ListAvailable()
+	if sr, ok := reg.(*modules.StaticRegistry); ok {
+		return sr.ListAvailable() // Already detached, including help and member maps.
 	}
+	if al, ok := reg.(modules.AvailableLister); ok {
+		return sortedRegistryInfos(reg, modules.SnapshotListing(al.ListAvailable()))
+	}
+	// ListNative publishes names only. Select the description together
+	// with the effective registration, which can change before first use.
 	native := reg.ListNative()
 	out := make([]modules.ModuleInfo, 0, len(native))
 	for _, name := range native {
-		desc := ""
-		if nm, ok := reg.LookupNative(name); ok && nm != nil {
-			desc = nm.Description
-		}
-		out = append(out, modules.ModuleInfo{
-			Name:        name,
-			Kind:        "native",
-			Description: desc,
-		})
+		out = append(out, modules.ModuleInfo{Name: name, Kind: "native"})
 	}
-	return out
+	return sortedModuleInfos(out)
 }
 
 func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja.Value {
-	reqVal := vm.ToValue(func(call goja.FunctionCall) goja.Value {
-		var spec string
-		if goja.IsString(call.Argument(0)) {
-			spec = strings.TrimSpace(call.Argument(0).String())
+	builtin := func(name, description string, fn any) *goja.Object {
+		obj := vm.ToValue(fn).ToObject(vm)
+		doc := hostDoc{Name: name, Description: description, Sync: true, Builtin: true}
+		if parent == nil {
+			m.rt.recordHostDoc(obj, doc)
+		} else if _, err := m.rt.setRequireDoc(goja.Undefined(), obj, vm.ToValue(doc)); err != nil {
+			panic(err)
 		}
-		if spec == "" {
-			panic(vm.NewTypeError("require() expects a non-empty module name string (hint: " + discoverHint + ")"))
+		return obj
+	}
+	var candidate *evalScope
+	if m.reload != nil {
+		candidate = m.reload.calls
+	}
+	key := func(call goja.FunctionCall, name string) resolveKey {
+		arg := call.Argument(0)
+		var k resolveKey
+		if goja.IsString(arg) {
+			k.spec = strings.TrimSpace(arg.String())
 		}
-		return m.requireFrom(vm, parent, spec)
+		if k.spec == "" {
+			panic(vm.NewTypeError(name + "() expects a non-empty module name string (hint: " + discoverHint + ")"))
+		}
+		if parent != nil {
+			k.fromID, k.fromPkgRoot = parent.id, parent.packageRoot
+			// A dependency can finish before the enclosing reload rolls back.
+			if (!parent.loaded && m.cache[parent.id] != parent) || (candidate != nil && candidate.aborted.Load()) {
+				k.discarded = parent
+			}
+		}
+		return k
+	}
+	nativeRequire := vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		return m.requireFrom(vm, key(call, "require"))
 	})
-
-	if reqObj, ok := reqVal.(*goja.Object); ok {
-		m.rt.recordHostDoc(reqObj, hostDoc{
-			Name:        "require(name)",
-			Description: "Load a registered native or virtual CommonJS module; see require.available() and require.list()",
-			Sync:        true,
-			Builtin:     true,
-		})
-		listFn := vm.ToValue(func(goja.FunctionCall) goja.Value {
+	nativeReload := vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		return m.reloadFrom(vm, key(call, "require.reload"))
+	})
+	wrapped, err := m.rt.wrapRequire(goja.Undefined(), nativeRequire, nativeReload)
+	if err != nil {
+		panic(err)
+	}
+	methods := wrapped.ToObject(vm)
+	req := builtin("require(name)", "Load a registered module in this window. See require.available(), require.resolve(name) for a help ID, require.list() and require.reload(name)", methods.Get("require"))
+	list := builtin("require.list()", "Return sorted loaded IDs (public native names and virtual CommonJS paths). Use require.resolve(name) for a help ID.",
+		func(goja.FunctionCall) goja.Value {
 			loaded := m.listLoaded()
 			elems := make([]any, len(loaded))
 			for i, id := range loaded {
@@ -121,41 +181,43 @@ func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja
 			}
 			return vm.NewArray(elems...)
 		})
-		if listObj, ok := listFn.(*goja.Object); ok {
-			m.rt.recordHostDoc(listObj, hostDoc{
-				Name:        "require.list()",
-				Description: "Return sorted IDs of modules currently loaded in this window",
-				Sync:        true,
-				Builtin:     true,
-			})
-		}
-		availFn := vm.ToValue(func(goja.FunctionCall) goja.Value {
-			avail := m.listAvailableInfos()
-			elems := make([]any, len(avail))
-			for i, info := range avail {
-				elems[i] = info.Name
+	available := builtin("require.available()", "List visible module names without loading them. Packages reflect the VM startup snapshot.",
+		func(goja.FunctionCall) goja.Value {
+			var elems []any
+			for info := range m.visibleModules {
+				elems = append(elems, info.Name)
 			}
 			return vm.NewArray(elems...)
 		})
-		if availObj, ok := availFn.(*goja.Object); ok {
-			m.rt.recordHostDoc(availObj, hostDoc{
-				Name:        "require.available()",
-				Description: "Return sorted names of modules available to require() in this window",
-				Sync:        true,
-				Builtin:     true,
-			})
-		}
-		_ = reqObj.DefineDataProperty("list", listFn, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
-		_ = reqObj.DefineDataProperty("available", availFn, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
+	reload := builtin("require.reload(name)", "Reinitialize one loaded local module in this window. Old references and cached dependencies stay unchanged. Failure keeps the cache without retrying. External effects cannot be undone.", methods.Get("reload"))
+	_ = req.DefineDataProperty("list", list, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
+	_ = req.DefineDataProperty("available", available, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
+	_ = req.DefineDataProperty("reload", reload, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
+	m.installResolve(vm, req, parent != nil)
+	return req
+}
+
+func (m *moduleLoader) visibleCache() *moduleCache {
+	if m.reload != nil {
+		return &m.reload.published
 	}
-	return reqVal
+	return &m.moduleCache
 }
 
 func (m *moduleLoader) listLoaded() []string {
-	ids := make([]string, 0, len(m.cache))
-	for id, entry := range m.cache {
-		if entry != nil && entry.loaded {
-			ids = append(ids, strings.TrimPrefix(id, "native:"))
+	cache := m.visibleCache().cache
+	ids := make([]string, 0, len(cache))
+	for id, entry := range cache {
+		if entry == nil || !entry.loaded {
+			continue
+		}
+		if name, native := strings.CutPrefix(id, "native:"); native {
+			if m.visibleKind(name) == "native" {
+				ids = append(ids, name)
+			}
+		} else if m.rt.redact == nil || m.rt.redact(id) == id {
+			// Loaded virtual files may have no top-level package entry.
+			ids = append(ids, id)
 		}
 	}
 	slices.Sort(ids)
@@ -163,66 +225,59 @@ func (m *moduleLoader) listLoaded() []string {
 }
 
 func (m *moduleLoader) lookupLoadedPackage(name string) (*cjsModule, bool) {
-	id, ok := m.loadedPackages[name]
-	if !ok {
-		return nil, false
-	}
-	entry, ok := m.cache[id]
-	if !ok || entry == nil || !entry.loaded {
-		return nil, false
-	}
-	return entry, true
+	visible := m.visibleCache()
+	// A subpath and a dependency inside another package can share this
+	// name. Only the exact top-level require identifies the public exports.
+	entry := visible.cache[visible.resolvedIDs[resolveKey{spec: name}]]
+	return entry, entry != nil && entry.loaded && entry.native == nil
 }
 
-func (m *moduleLoader) isAvailableLoaded(info modules.ModuleInfo) bool {
-	if info.Kind == "native" {
-		if entry, ok := m.cache["native:"+info.Name]; ok && entry != nil && entry.loaded {
-			return true
+func (m *moduleLoader) availableStatus(info modules.ModuleInfo) string {
+	visible := m.visibleCache()
+	id := "native:" + info.Name
+	if info.Kind != "native" {
+		if info.Help == nil {
+			if m.resolvedPackage(info.Name) {
+				return "loaded"
+			}
+			return ""
 		}
-		return false
+		// An alias may reach the verified entry before the top-level name.
+		// A different file or registration cannot inherit its documentation.
+		id = modules.HelpEntryID(info.Help)
+		actual := visible.resolvedIDs[resolveKey{spec: info.Name}]
+		if id == "" || (actual != "" && actual != id) {
+			return "startup snapshot only"
+		}
+		if entry := visible.cache[id]; entry != nil && entry.loaded && !modules.SameHelpEntry(entry.packageHelp, info.Help) {
+			return "startup snapshot only"
+		}
 	}
-	if _, ok := m.lookupLoadedPackage(info.Name); ok {
-		return true
+	if entry := visible.cache[id]; entry != nil && entry.loaded {
+		return "loaded"
 	}
-	if entry, ok := m.cache[info.Name]; ok && entry != nil && entry.loaded {
-		return true
-	}
-	return false
+	return ""
 }
 
-func (m *moduleLoader) listAvailableInfos() []modules.ModuleInfo {
-	// For in-memory *modules.StaticRegistry, combine live in-memory native registrations
-	// (no external I/O) with the off-loop precomputed virtual package list so post-New
-	// RegisterNative* calls stay consistent across require(), help(), and require.available().
+func (m *moduleLoader) availableInfos(scope *evalScope) []modules.ModuleInfo {
+	if scope.catalogCanceled() {
+		return nil
+	}
+	// Only a direct StaticRegistry advertises live native registrations.
+	// Package visibility remains the off-loop startup snapshot.
 	if sr, ok := m.reg.(*modules.StaticRegistry); ok && sr != nil {
-		seen := make(map[string]modules.ModuleInfo, len(m.cachedPackages)+8)
-		for _, pkg := range m.cachedPackages {
-			seen[pkg.Name] = pkg
+		out := modules.NativeCatalogInfo(sr, scope.catalogCanceled)
+		// Keep both candidates. A top-level package may still be initializing
+		// when a new native name triggers this refresh. Resolve the winner
+		// at use time, just as for public listings from wrappers.
+		if scope.catalogCanceled() {
+			return nil
 		}
-		for _, name := range sr.ListNative() {
-			desc := ""
-			if nm, ok := sr.LookupNative(name); ok && nm != nil {
-				desc = nm.Description
-			}
-			seen[name] = modules.ModuleInfo{
-				Name:        name,
-				Kind:        "native",
-				Description: desc,
-			}
-		}
-		out := make([]modules.ModuleInfo, 0, len(seen))
-		for _, info := range seen {
-			out = append(out, info)
-		}
-		slices.SortFunc(out, func(a, b modules.ModuleInfo) int {
-			return strings.Compare(a.Name, b.Name)
-		})
-		return out
+		out = append(out, m.cachedPackages...)
+		return sortedModuleInfos(m.windowInfos(out))
 	}
 	if m.hasCachedAvailable {
-		out := make([]modules.ModuleInfo, len(m.cachedAvailable))
-		copy(out, m.cachedAvailable)
-		return out
+		return m.cachedAvailable
 	}
 	return snapshotAvailableModules(m.reg)
 }
@@ -230,153 +285,83 @@ func (m *moduleLoader) listAvailableInfos() []modules.ModuleInfo {
 // Hints follow the same visible list as help.search. A loaded module or
 // private overlay may be resolvable without being advertised by the host.
 func (m *moduleLoader) visibleKind(name string) string {
-	if m != nil && modules.ValidCatalogName(name) {
-		for _, info := range m.listAvailableInfos() {
-			if info.Name == name {
-				return info.Kind
-			}
+	if m != nil {
+		if info, _, ok := m.catalogModule(name); ok {
+			return info.Kind
 		}
 	}
 	return ""
 }
 
 func (m *moduleLoader) visibleFunction(module, member string) *HostFunc {
-	if m.visibleKind(module) != "native" {
-		return nil
-	}
-	mod, ok := m.reg.LookupNative(module)
+	_, mod, ok := m.catalogModule(module)
 	if !ok || mod == nil {
 		return nil
 	}
-	switch fn := mod.Exports[member].(type) {
-	case *HostFunc:
-		return fn
-	case HostFunc:
-		return &fn
-	}
-	return nil
+	return hostFunction(mod.Exports[member])
 }
 
-func extractPackageNameFromPath(id, pkgRoot string) string {
-	const marker = "/node_modules/"
-	// When pkgRoot is known (directory package), preserve exact directory name
-	// without stripping .js/.json/.cjs (a package directory may legally be named "foo.js").
-	if pkgRoot != "" {
-		if idx := strings.LastIndex(pkgRoot, marker); idx >= 0 {
-			rest := strings.TrimSuffix(pkgRoot[idx+len(marker):], "/")
-			if rest != "" {
-				if strings.HasPrefix(rest, "@") {
-					parts := strings.SplitN(rest, "/", 3)
-					if len(parts) >= 2 {
-						return parts[0] + "/" + parts[1]
-					}
-				} else {
-					parts := strings.SplitN(rest, "/", 2)
-					if len(parts) >= 1 && parts[0] != "" {
-						return parts[0]
-					}
-				}
-			}
-		}
+func (m *moduleLoader) requireFrom(vm *goja.Runtime, key resolveKey) goja.Value {
+	if cached := m.boundModule(key); cached != nil {
+		return m.cachedExports(cached)
 	}
-	// Single-file package directly under /node_modules/<pkg>.(js|cjs|json).
-	if id != "" {
-		if idx := strings.LastIndex(id, marker); idx >= 0 {
-			rest := id[idx+len(marker):]
-			if rest != "" {
-				stripSingleFileExt := func(name string) string {
-					for _, ext := range []string{".js", ".cjs", ".json"} {
-						if strings.HasSuffix(name, ext) {
-							return strings.TrimSuffix(name, ext)
-						}
-					}
-					return name
-				}
-				if strings.HasPrefix(rest, "@") {
-					parts := strings.SplitN(rest, "/", 3)
-					if len(parts) == 2 {
-						return parts[0] + "/" + stripSingleFileExt(parts[1])
-					}
-					if len(parts) >= 3 {
-						return parts[0] + "/" + parts[1]
-					}
-				} else {
-					parts := strings.SplitN(rest, "/", 2)
-					if len(parts) == 1 {
-						return stripSingleFileExt(parts[0])
-					}
-					if len(parts) >= 2 && parts[0] != "" {
-						return parts[0]
-					}
-				}
-			}
-		}
-	}
-	return ""
-}
-
-func (m *moduleLoader) requireFrom(vm *goja.Runtime, parent *cjsModule, spec string) goja.Value {
-	fromID := ""
-	fromPkgRoot := ""
-	if parent != nil {
-		fromID = parent.id
-		fromPkgRoot = parent.packageRoot
-	}
-
-	key := resolveKey{fromID: fromID, fromPkgRoot: fromPkgRoot, spec: spec}
-	if cachedID, ok := m.resolvedIDs[key]; ok {
-		if cached, exists := m.cache[cachedID]; exists {
-			if !cached.loaded && len(m.cycles) < maxRecordedCycles {
-				chain := make([]string, 0, len(m.loading)+1)
-				chain = append(chain, m.loading...)
-				chain = append(chain, cachedID)
-				m.cycles = append(m.cycles, chain)
-			}
-			return cached.moduleObj.Get("exports")
-		}
-		delete(m.resolvedIDs, key)
-	}
-
-	resolved, err := modules.Resolve(m.reg, fromID, fromPkgRoot, spec)
+	resolved, err := modules.Resolve(m.reg, key.fromID, key.fromPkgRoot, key.spec)
 	if err != nil {
-		panic(m.wrapResolveError(vm, spec, err))
+		panic(m.wrapResolveError(vm, key.spec, err))
 	}
-
-	// Return cached module (or partial module.exports on circular dependency).
-	if cached, ok := m.cache[resolved.ID]; ok {
-		if !cached.loaded && len(m.cycles) < maxRecordedCycles {
-			chain := make([]string, 0, len(m.loading)+1)
-			chain = append(chain, m.loading...)
-			chain = append(chain, resolved.ID)
-			m.cycles = append(m.cycles, chain)
-		}
-		if cached.loaded {
-			m.resolvedIDs[key] = resolved.ID
-		}
-		return cached.moduleObj.Get("exports")
+	if cached := m.cache[resolved.ID]; cached != nil {
+		exports := m.cachedExports(cached)
+		m.bindRead(key, cached)
+		return exports
 	}
+	return m.loadResolved(vm, key, resolved)
+}
 
+func (m *moduleLoader) cachedExports(entry *cjsModule) goja.Value {
+	if !entry.loaded && len(m.cycles) < maxRecordedCycles {
+		chain := append(append([]string(nil), m.loading...), entry.id)
+		m.cycles = append(m.cycles, chain)
+	}
+	return entry.moduleObj.Get("exports")
+}
+
+func (m *moduleLoader) loadResolved(vm *goja.Runtime, key resolveKey, resolved *modules.ResolvedModule) goja.Value {
+	spec := key.spec
 	// Enforce dependency depth, module count, and total loaded bytes limits before loading.
 	if len(m.loading) >= m.limits.MaxDepth {
 		chain := append(append([]string(nil), m.loading...), resolved.ID)
-		panic(vm.NewGoError(fmt.Errorf(
+		panic(m.rt.newGoError(vm, fmt.Errorf(
 			"%w: max dependency depth %d exceeded while requiring %q (%s)",
 			modules.ErrModuleLimitExceeded, m.limits.MaxDepth, spec, strings.Join(chain, " -> "),
 		)))
 	}
-	if m.loadedCount+1 > m.limits.MaxModules {
-		panic(vm.NewGoError(fmt.Errorf(
+	if m.loadedCount >= m.limits.MaxModules {
+		panic(m.rt.newGoError(vm, fmt.Errorf(
 			"%w: max loaded modules %d exceeded while requiring %q (%s)",
 			modules.ErrModuleLimitExceeded, m.limits.MaxModules, spec, resolved.ID,
 		)))
 	}
 	sourceBytes := len(resolved.Source)
-	if m.totalBytes+sourceBytes > m.limits.MaxTotalBytes {
-		panic(vm.NewGoError(fmt.Errorf(
+	if sourceBytes > m.limits.MaxTotalBytes-m.totalBytes {
+		panic(m.rt.newGoError(vm, fmt.Errorf(
 			"%w: max total module bytes %d exceeded while requiring %q (%s, %d bytes)",
 			modules.ErrModuleLimitExceeded, m.limits.MaxTotalBytes, spec, resolved.ID, sourceBytes,
 		)))
 	}
+
+	// Reserve before any loader can reenter JS. A caught dependency failure
+	// releases just its own reservation, including during a replacement.
+	m.loadedCount++
+	m.totalBytes += sourceBytes
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			// Constructing a GoError can reenter require before we publish
+			// anything. Only the reservation is unconditionally ours.
+			m.loadedCount--
+			m.totalBytes -= sourceBytes
+		}
+	}()
 
 	var exports goja.Value
 	switch resolved.Kind {
@@ -387,95 +372,110 @@ func (m *moduleLoader) requireFrom(vm *goja.Runtime, parent *cjsModule, spec str
 	case modules.KindJS:
 		exports = m.loadJS(vm, resolved)
 	default:
-		panic(vm.NewGoError(fmt.Errorf("%w: unknown module kind for %q", modules.ErrUnsupportedFormat, spec)))
+		panic(m.rt.newGoError(vm, fmt.Errorf("%w: unknown module kind for %q", modules.ErrUnsupportedFormat, spec)))
 	}
 	if resolved.Kind != modules.KindNative {
-		if pkgName := extractPackageNameFromPath(resolved.ID, resolved.PackageRoot); pkgName != "" {
-			if _, exists := m.loadedPackages[pkgName]; !exists {
-				m.loadedPackages[pkgName] = resolved.ID
-			}
-		}
+		m.recordPackageHelp(vm, resolved, exports)
 	}
-	m.resolvedIDs[key] = resolved.ID
+	m.bindRead(key, m.cache[resolved.ID])
+	succeeded = true
 	return exports
 }
 
 func (m *moduleLoader) wrapResolveError(vm *goja.Runtime, spec string, err error) *goja.Object {
-	// Specifiers and resolver diagnostics can include private paths or input
-	// values. Preserve the public error categories without repeating either.
+	// Never expose a loader's error value or exported Unwrap method to JS.
+	// Keep only the fixed diagnostic on the JS-facing error.
+	message := "cannot load module (hint: " + discoverHint + ")"
 	switch {
 	case errors.Is(err, modules.ErrModuleNotFound):
-		return vm.NewGoError(fmt.Errorf("%w: %w (hint: %s)", ErrCapabilityNotFound, modules.ErrModuleNotFound, m.rt.requireHint(spec)))
+		message = fmt.Sprintf("%s: %s (hint: %s)", ErrCapabilityNotFound, modules.ErrModuleNotFound, m.rt.requireHint(spec))
+		err = errors.Join(ErrCapabilityNotFound, err)
+	case errors.Is(err, modules.ErrModuleAccessDenied):
+		message = fmt.Sprintf("%s (hint: check the mounted module read permissions, %s)", modules.ErrModuleAccessDenied, discoverHint)
 	case errors.Is(err, modules.ErrInvalidSpecifier):
-		return vm.NewGoError(fmt.Errorf("%w: use a virtual CommonJS name (hint: %s)", modules.ErrInvalidSpecifier, discoverHint))
+		message = fmt.Sprintf("%s: use a virtual CommonJS name (hint: %s)", modules.ErrInvalidSpecifier, discoverHint)
 	case errors.Is(err, modules.ErrUnsupportedFormat):
-		return vm.NewGoError(fmt.Errorf("%w: CommonJS only (hint: %s)", modules.ErrUnsupportedFormat, discoverHint))
+		message = fmt.Sprintf("%s: CommonJS only (hint: %s)", modules.ErrUnsupportedFormat, discoverHint)
+	case errors.Is(err, modules.ErrSubpathNotExported):
+		message = fmt.Sprintf("%s (hint: %s)", modules.ErrSubpathNotExported, discoverHint)
 	}
-	chainSuffix := ""
-	if len(m.loading) > 0 {
-		chainSuffix = fmt.Sprintf(" (required from %s)", strings.Join(m.loading, " -> "))
+	return m.rt.newGoError(vm, &moduleResolutionError{message: message, cause: err})
+}
+
+type moduleResolutionError struct {
+	message string
+	cause   error
+}
+
+func (e *moduleResolutionError) Error() string { return e.message }
+
+// Only a Go-side diagnostic can traverse the original error chain.
+type moduleResolutionCause struct{ *moduleResolutionError }
+
+func (e *moduleResolutionCause) Unwrap() error { return e.cause }
+
+func newCJSModule(vm *goja.Runtime, resolved *modules.ResolvedModule, exports goja.Value, loaded bool) *cjsModule {
+	// Define own, mutable CommonJS metadata without invoking inherited setters.
+	obj := vm.NewObject()
+	define := func(name string, value goja.Value) {
+		_ = obj.DefineDataProperty(name, value, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
 	}
-	return vm.NewGoError(fmt.Errorf("cannot load module %q%s: %w", spec, chainSuffix, err))
+	id := vm.ToValue(resolved.ID)
+	define("id", id)
+	define("filename", id)
+	define("exports", exports)
+	define("loaded", vm.ToValue(loaded))
+	return &cjsModule{
+		id:          resolved.ID,
+		packageRoot: resolved.PackageRoot,
+		origin:      resolved.Origin,
+		native:      resolved.Native,
+		sourceBytes: len(resolved.Source),
+		moduleObj:   obj,
+		loaded:      loaded,
+	}
 }
 
 func (m *moduleLoader) loadNative(vm *goja.Runtime, resolved *modules.ResolvedModule) goja.Value {
+	// A custom registry may reuse both the returned struct and its export
+	// map on the very next lookup. Bind and retain the same snapshot. Keep
+	// Discover itself live, without snapshotting its operation list.
+	// StaticRegistry.LookupNative already returns an owned copy.
+	if _, static := m.reg.(*modules.StaticRegistry); !static {
+		owned := *resolved.Native
+		owned.Exports = maps.Clone(owned.Exports)
+		resolved.Native = &owned
+	}
 	expObj, err := m.rt.BindNativeExports(vm, resolved.Native.Name, resolved.Native.Exports)
 	if err != nil {
-		panic(vm.NewGoError(fmt.Errorf("failed to bind registered module %q: %w", resolved.Native.Name, err)))
+		panic(m.rt.newGoError(vm, fmt.Errorf("failed to bind registered module %q: %w", resolved.Native.Name, err)))
 	}
-	m.rt.recordModuleDoc(expObj, moduleDoc{
-		Name:        resolved.Native.Name,
-		Description: resolved.Native.Description,
-	})
+	m.rt.bindLazyHelp(vm, resolved.Native.Name, expObj)
+	m.rt.recordModuleDoc(expObj, moduleDoc{Name: resolved.Native.Name})
 
-	modObj := vm.NewObject()
-	_ = modObj.Set("id", resolved.ID)
-	_ = modObj.Set("filename", resolved.ID)
-	_ = modObj.Set("exports", expObj)
-	_ = modObj.Set("loaded", true)
-
-	m.cache[resolved.ID] = &cjsModule{
-		id:        resolved.ID,
-		moduleObj: modObj,
-		loaded:    true,
-	}
-	m.loadedCount++
+	m.cache[resolved.ID] = newCJSModule(vm, resolved, expObj, true)
 	return expObj
 }
 
 func (m *moduleLoader) loadJSON(vm *goja.Runtime, resolved *modules.ResolvedModule) goja.Value {
 	if m.rt.jsonParseFn == nil {
-		panic(vm.NewGoError(fmt.Errorf("failed to parse JSON module %q: JSON.parse unavailable", resolved.ID)))
+		panic(m.rt.newGoError(vm, fmt.Errorf("failed to parse JSON module %q: JSON.parse unavailable", resolved.ID)))
 	}
 	val, err := m.rt.jsonParseFn(goja.Undefined(), vm.ToValue(string(resolved.Source)))
 	if err != nil {
-		panic(vm.NewGoError(fmt.Errorf("failed to parse JSON module %q: %w", resolved.ID, err)))
+		panic(m.rt.newGoError(vm, fmt.Errorf("failed to parse JSON module %q: %w", resolved.ID, err)))
 	}
 
-	modObj := vm.NewObject()
-	_ = modObj.Set("id", resolved.ID)
-	_ = modObj.Set("filename", resolved.ID)
-	_ = modObj.Set("exports", val)
-	_ = modObj.Set("loaded", true)
-
-	m.cache[resolved.ID] = &cjsModule{
-		id:          resolved.ID,
-		packageRoot: resolved.PackageRoot,
-		moduleObj:   modObj,
-		loaded:      true,
-	}
-	m.loadedCount++
-	m.totalBytes += len(resolved.Source)
+	m.cache[resolved.ID] = newCJSModule(vm, resolved, val, true)
 	return val
 }
 
 func (m *moduleLoader) loadJS(vm *goja.Runtime, resolved *modules.ResolvedModule) goja.Value {
 	source := string(resolved.Source)
-	compiled, lineCount, err := compileCJSModule(resolved.ID, source)
+	compiled, err := compileCJSModule(resolved.ID, source)
 	if err != nil {
-		panic(vm.NewGoError(err))
+		panic(m.rt.newGoError(vm, err))
 	}
-	m.rt.turnLines.Store(resolved.ID, lineCount)
 
 	fnVal, err := vm.RunProgram(compiled)
 	if err != nil {
@@ -491,11 +491,11 @@ func (m *moduleLoader) loadJS(vm *goja.Runtime, resolved *modules.ResolvedModule
 		if errors.As(err, &ex) {
 			panic(ex)
 		}
-		panic(vm.NewGoError(err))
+		panic(m.rt.newGoError(vm, err))
 	}
 	factory, ok := goja.AssertFunction(fnVal)
 	if !ok {
-		panic(vm.NewGoError(fmt.Errorf("invalid module factory for %q", resolved.ID)))
+		panic(m.rt.newGoError(vm, fmt.Errorf("invalid module factory for %q", resolved.ID)))
 	}
 	fnVal, err = factory(goja.Undefined(), m.rt.makeAwaitGuard(vm))
 	if err != nil {
@@ -503,41 +503,20 @@ func (m *moduleLoader) loadJS(vm *goja.Runtime, resolved *modules.ResolvedModule
 	}
 	fn, ok := goja.AssertFunction(fnVal)
 	if !ok {
-		panic(vm.NewGoError(fmt.Errorf("compiled module %q did not evaluate to function", resolved.ID)))
+		panic(m.rt.newGoError(vm, fmt.Errorf("compiled module %q did not evaluate to function", resolved.ID)))
 	}
 
 	exportsObj := vm.NewObject()
-	modObj := vm.NewObject()
-	_ = modObj.Set("id", resolved.ID)
-	_ = modObj.Set("filename", resolved.ID)
-	_ = modObj.Set("exports", exportsObj)
-	_ = modObj.Set("loaded", false)
-
-	entry := &cjsModule{
-		id:          resolved.ID,
-		packageRoot: resolved.PackageRoot,
-		moduleObj:   modObj,
-		loaded:      false,
-	}
+	entry := newCJSModule(vm, resolved, exportsObj, false)
+	modObj := entry.moduleObj
 	localRequire := m.makeRequireFunc(vm, entry)
 
-	// Register in cache BEFORE running body to support CommonJS circular dependencies,
-	// and evict on any initialization failure so failed modules never pollute the cache.
+	// Publish partial exports for cycles and clean up only this instance.
 	m.cache[resolved.ID] = entry
 	m.loading = append(m.loading, resolved.ID)
-	m.loadedCount++
-	m.totalBytes += len(resolved.Source)
-
-	succeeded := false
 	defer func() {
-		if len(m.loading) > 0 {
-			m.loading = m.loading[:len(m.loading)-1]
-		}
-		if !succeeded {
-			delete(m.cache, resolved.ID)
-			m.loadedCount--
-			m.totalBytes -= len(resolved.Source)
-		}
+		m.loading = m.loading[:len(m.loading)-1]
+		m.finishJS(entry)
 	}()
 
 	dir := path.Dir(resolved.ID)
@@ -562,14 +541,16 @@ func (m *moduleLoader) loadJS(vm *goja.Runtime, resolved *modules.ResolvedModule
 		if errors.As(err, &ex) {
 			panic(ex)
 		}
-		panic(vm.NewGoError(err))
+		panic(m.rt.newGoError(vm, err))
 	}
 
-	// Read module.exports before marking succeeded so a throwing getter still evicts cache.
+	// Both the exports read and the loaded write can run user code.
+	// Keep the entry provisional until both succeed.
 	exports := modObj.Get("exports")
-	succeeded = true
+	if err := modObj.Set("loaded", true); err != nil {
+		panic(err)
+	}
 	entry.loaded = true
-	_ = modObj.Set("loaded", true)
 	return exports
 }
 
@@ -583,17 +564,12 @@ type cjsCacheKey struct {
 	source   string
 }
 
-type cjsCacheEntry struct {
-	prog      *goja.Program
-	lineCount int
-}
-
 var (
 	cjsCacheMu sync.RWMutex
-	cjsCache   = make(map[cjsCacheKey]cjsCacheEntry)
+	cjsCache   = make(map[cjsCacheKey]*goja.Program)
 )
 
-func compileCJSModule(filename, source string) (*goja.Program, int, error) {
+func compileCJSModule(filename, source string) (*goja.Program, error) {
 	cacheable := len(source) <= maxCJSCacheSourceBytes
 	var key cjsCacheKey
 	if cacheable {
@@ -601,7 +577,7 @@ func compileCJSModule(filename, source string) (*goja.Program, int, error) {
 		cjsCacheMu.RLock()
 		if cached, ok := cjsCache[key]; ok {
 			cjsCacheMu.RUnlock()
-			return cached.prog, cached.lineCount, nil
+			return cached, nil
 		}
 		cjsCacheMu.RUnlock()
 	}
@@ -611,17 +587,17 @@ func compileCJSModule(filename, source string) (*goja.Program, int, error) {
 
 	prg, err := parser.ParseFile(nil, filename, wrapped, 0, parser.WithDisableSourceMaps)
 	if err != nil {
-		ev := mapParseError(filename, lineCount, err)
+		ev := mapParseError(filename, lineCount, len(cjsWrapperHeader), err)
 		if looksLikeESM(source) {
 			ev.Cause = fmt.Errorf("%w: %w", modules.ErrUnsupportedFormat, err)
 			ev.Message += ` (hint: ESM import/export syntax is not supported. Use CommonJS require("...") and module.exports. To find modules, ` + discoverHint + ")"
 		}
-		return nil, 0, ev
+		return nil, ev
 	}
 
 	// Guard against unbalanced braces escaping the CommonJS module wrapper.
 	if len(prg.Body) != 1 {
-		return nil, 0, &EvalError{
+		return nil, &EvalError{
 			Kind:     ErrKindSyntax,
 			Message:  "unexpected token (module wrapper boundary violation)",
 			Filename: filename,
@@ -631,7 +607,7 @@ func compileCJSModule(filename, source string) (*goja.Program, int, error) {
 	}
 	exprStmt, ok := prg.Body[0].(*ast.ExpressionStatement)
 	if !ok {
-		return nil, 0, &EvalError{
+		return nil, &EvalError{
 			Kind:     ErrKindSyntax,
 			Message:  "unexpected module structure",
 			Filename: filename,
@@ -644,7 +620,7 @@ func compileCJSModule(filename, source string) (*goja.Program, int, error) {
 		fnLit.ParameterList == nil || len(fnLit.ParameterList.List) != 5 ||
 		int(fnLit.Body.LeftBrace) != len(cjsWrapperHeader)-1 ||
 		int(fnLit.Body.RightBrace) != len(wrapped)-1 {
-		return nil, 0, &EvalError{
+		return nil, &EvalError{
 			Kind:     ErrKindSyntax,
 			Message:  "unexpected token (module wrapper boundary mismatch)",
 			Filename: filename,
@@ -653,6 +629,7 @@ func compileCJSModule(filename, source string) (*goja.Program, int, error) {
 		}
 	}
 
+	rebaseCommonJS(prg, fnLit, source)
 	// Module callbacks can subscribe to the same promises as turn code.
 	// Bind the gate outside the validated wrapper so the module still sees
 	// exactly five CommonJS arguments, including in strict mode.
@@ -672,17 +649,17 @@ func compileCJSModule(filename, source string) (*goja.Program, int, error) {
 	}
 	compiled, err := goja.CompileAST(prg, false)
 	if err != nil {
-		return nil, 0, mapCompileError(filename, lineCount, err)
+		return nil, mapCompileError(filename, 0, err)
 	}
 	if cacheable {
 		cjsCacheMu.Lock()
 		if len(cjsCache) >= maxCJSCacheEntries {
 			clear(cjsCache)
 		}
-		cjsCache[key] = cjsCacheEntry{prog: compiled, lineCount: lineCount}
+		cjsCache[key] = compiled
 		cjsCacheMu.Unlock()
 	}
-	return compiled, lineCount, nil
+	return compiled, nil
 }
 
 // looksLikeESM performs a lightweight lexical scan skipping comments, strings,

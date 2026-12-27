@@ -523,12 +523,11 @@ func (d *DoroParticipant) markSeen(seq int64, hasWarnings bool) {
 //
 // When called directly from Go on an idle window (FloorDepth == 0), Ask starts
 // a root turn via Window.Submit so the floor stack is initialized properly.
-func (d *DoroParticipant) Ask(ctx context.Context, prompt string) (any, error) {
+func (d *DoroParticipant) Ask(ctx context.Context, question string) (any, error) {
 	if d.client == nil {
 		return nil, ErrModelNotConfigured
 	}
-	question := strings.TrimSpace(prompt)
-	if question == "" {
+	if strings.TrimSpace(question) == "" {
 		return nil, fmt.Errorf("%w: doro.ask(msg) requires a non-empty prompt string", mode.ErrInvalidArgument)
 	}
 
@@ -969,6 +968,7 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 			LogsDropped:   res.LogsDropped,
 			Error:         exitErr,
 			ErrorMessage:  exitErr.Message,
+			Notice:        res.AppendSourceNotice(""),
 		})
 		r.mu.Lock()
 		if r.callTurnSeq == nil {
@@ -990,6 +990,8 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 			StatePartial:            res.StatePartial,
 			SessionClosed:           true,
 			Error:                   exitErr,
+			SourceTruncated:         len(res.SourceWarnings) > 0,
+			Notice:                  res.AppendSourceNotice(""),
 		}, mode.ErrClosed
 	}
 
@@ -1038,6 +1040,7 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		LogsTruncated:  res.LogsTruncated,
 		LogsDropped:    res.LogsDropped,
 		Error:          toolErr,
+		Notice:         res.AppendSourceNotice(""),
 	}
 	if toolErr != nil {
 		turn.ErrorMessage = toolErr.Message
@@ -1100,5 +1103,6 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		Notice:                  notice,
 		Error:                   toolErr,
 	}
+	out.ApplySourceWarnings(res)
 	return out, err
 }

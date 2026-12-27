@@ -68,7 +68,7 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 
 	prg, err := parser.ParseFile(nil, filename, wrapped, 0, parser.WithDisableSourceMaps)
 	if err != nil {
-		ev := mapParseError(filename, userLineCount, err)
+		ev := mapParseError(filename, userLineCount, 0, err)
 		if looksLikeESM(userCode) {
 			ev.Message += esmHint
 		}
@@ -918,7 +918,21 @@ func mapWrapperLine(line, userLineCount int) int {
 	return mapped
 }
 
-func mapParseError(filename string, userLineCount int, err error) *EvalError {
+// Turns add a wrapper line. CommonJS keeps the original line numbers,
+// with only the first line shifted by the inline function header.
+func syntaxPosition(pos file.Position, lines, inlinePrefix int) file.Position {
+	if inlinePrefix == 0 {
+		pos.Line = mapWrapperLine(pos.Line, lines)
+	} else {
+		if pos.Line == 1 {
+			pos.Column = max(1, pos.Column-inlinePrefix)
+		}
+		pos.Line = max(1, min(lines, pos.Line))
+	}
+	return pos
+}
+
+func mapParseError(filename string, userLineCount, inlinePrefix int, err error) *EvalError {
 	var errList parser.ErrorList
 	if errors.As(err, &errList) && len(errList) > 0 {
 		first := errList[0]
@@ -926,11 +940,12 @@ func mapParseError(filename string, userLineCount int, err error) *EvalError {
 		if first.File != nil {
 			pos = first.File.Position(first.Offset)
 		}
+		pos = syntaxPosition(pos, userLineCount, inlinePrefix)
 		return &EvalError{
 			Kind:     ErrKindSyntax,
 			Message:  first.Message,
 			Filename: filename,
-			Line:     mapWrapperLine(pos.Line, userLineCount),
+			Line:     pos.Line,
 			Column:   pos.Column,
 			Cause:    err,
 		}
@@ -943,18 +958,22 @@ func mapParseError(filename string, userLineCount int, err error) *EvalError {
 	}
 }
 
-func mapCompileError(filename string, userLineCount int, err error) *EvalError {
+// Only turn programs still have a wrapper line at compile time.
+func mapCompileError(filename string, turnLines int, err error) *EvalError {
 	var cse *goja.CompilerSyntaxError
 	if errors.As(err, &cse) {
 		pos := file.Position{Filename: filename}
 		if cse.File != nil {
 			pos = cse.File.Position(cse.Offset)
 		}
+		if turnLines > 0 {
+			pos.Line = mapWrapperLine(pos.Line, turnLines)
+		}
 		return &EvalError{
 			Kind:     ErrKindSyntax,
 			Message:  cse.Message,
 			Filename: filename,
-			Line:     mapWrapperLine(pos.Line, userLineCount),
+			Line:     pos.Line,
 			Column:   pos.Column,
 			Cause:    err,
 		}

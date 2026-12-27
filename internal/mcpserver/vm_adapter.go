@@ -23,6 +23,15 @@ type vmOverlayRegistry struct {
 	sessionExports map[string]any
 }
 
+// HelpGlobals opts the lazy session facade into identity-based member help.
+// The facade is installed only in named sessions, before any user code runs.
+func (r *vmOverlayRegistry) HelpGlobals() []string {
+	if r.sessionExports == nil {
+		return nil
+	}
+	return []string{"session"}
+}
+
 func (r *vmOverlayRegistry) LookupNative(name string) (*mode.NativeModule, bool) {
 	if r.sessionExports != nil && name == "session" {
 		return &mode.NativeModule{
@@ -36,6 +45,15 @@ func (r *vmOverlayRegistry) LookupNative(name string) (*mode.NativeModule, bool)
 	}
 	return nil, false
 }
+
+func (r *vmOverlayRegistry) CatalogNativeSource(owner mode.ModuleRegistry, name string) mode.ModuleRegistry {
+	if owner != r || (r.sessionExports != nil && name == "session") {
+		return nil
+	}
+	return r.base
+}
+
+func (r *vmOverlayRegistry) UnwrapModuleSources() mode.ModuleRegistry { return r.base }
 
 func (r *vmOverlayRegistry) LoadSourceWithOrigin(virtualPath string) ([]byte, string, error) {
 	return mode.LoadSourceWithOrigin(r.base, virtualPath)
@@ -61,43 +79,17 @@ func (r *vmOverlayRegistry) ListNative() []string {
 }
 
 func (r *vmOverlayRegistry) ListAvailable() []mode.ModuleInfo {
-	seen := make(map[string]mode.ModuleInfo)
-	if r.base != nil {
-		if al, ok := r.base.(mode.AvailableLister); ok {
-			for _, info := range al.ListAvailable() {
-				if info.Name == "" {
-					continue
-				}
-				seen[info.Name] = info
-			}
-		} else {
-			for _, name := range r.base.ListNative() {
-				if name == "" {
-					continue
-				}
-				desc := ""
-				if nm, ok := r.base.LookupNative(name); ok && nm != nil {
-					desc = nm.Description
-				}
-				seen[name] = mode.ModuleInfo{Name: name, Kind: "native", Description: desc}
-			}
-		}
-	}
+	// Do not collapse a host's same-name package and native candidates.
+	// Only the named-session control module actually overrides the base.
+	out := mode.ModuleCandidates(r.base)
 	if r.sessionExports != nil {
-		// The native control module shadows any virtual package named session.
-		seen["session"] = mode.ModuleInfo{
-			Name:        "session",
-			Kind:        "native",
+		out = slices.DeleteFunc(out, func(info mode.ModuleInfo) bool { return info.Name == "session" })
+		out = append(out, mode.ModuleInfo{
+			Name: "session", Kind: "native",
 			Description: "Logical session controls (status, history, archive, restore, reset, close)",
-		}
+		})
+		slices.SortFunc(out, func(a, b mode.ModuleInfo) int { return strings.Compare(a.Name, b.Name) })
 	}
-	out := make([]mode.ModuleInfo, 0, len(seen))
-	for _, info := range seen {
-		out = append(out, info)
-	}
-	slices.SortFunc(out, func(a, b mode.ModuleInfo) int {
-		return strings.Compare(a.Name, b.Name)
-	})
 	return out
 }
 

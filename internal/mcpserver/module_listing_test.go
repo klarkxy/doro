@@ -1,9 +1,12 @@
 package mcpserver
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
+	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -69,5 +72,60 @@ func TestListingRechecksMixedSourcesWhenMountCloses(t *testing.T) {
 	}
 	if len(got) != 1 || got[0].Name != "memory" {
 		t.Fatalf("listing retained a stale disk resolution: %+v", got)
+	}
+}
+
+func TestListingFollowsGuardedScopedDirectoryLinks(t *testing.T) {
+	root := t.TempDir()
+	scope := filepath.Join(root, "@scope")
+	if err := os.Mkdir(scope, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"allowed", "blocked"} {
+		writeLocalModule(t, root, ".private/"+name+"/index.js", "module.exports = 1")
+		if err := os.Symlink(filepath.Join("..", ".private", name), filepath.Join(scope, name)); err != nil {
+			t.Skipf("cannot create directory symlinks: %v", err)
+		}
+	}
+	loader, err := NewGuardedDirSourceLoader(root, preset.PathGuardConfig{
+		ProtectedPaths: []string{".private"},
+		AllowedPaths:   []string{".private/allowed/index.js"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer loader.Close()
+	reg := mode.NewStaticRegistry(loader)
+	if !reg.CanResolvePackage("@scope/allowed") || reg.CanResolvePackage("@scope/blocked") {
+		t.Fatal("only the explicitly allowed index should resolve")
+	}
+	if got := reg.ListSourcePackages(); !slices.Equal(got, []string{"@scope/allowed"}) {
+		t.Fatalf("scoped directory links: %q", got)
+	}
+}
+
+func TestListingExcludesMemoryAliasesFromLocalDirectories(t *testing.T) {
+	root := t.TempDir()
+	reg := mode.NewStaticRegistry(discoveryLoader(t, root))
+	for _, name := range []string{"single.js", "@scope/file.cjs", "data.json"} {
+		if err := reg.RegisterSource("/node_modules/"+name, []byte("{}")); err != nil {
+			t.Fatal(err)
+		}
+		writeLocalModule(t, root, name+"/notes.txt", "")
+		if !reg.CanResolvePackage(name) {
+			t.Fatalf("%q must resolve to its in-memory file", name)
+		}
+	}
+	// A directory with a suffix can still have its own loadable entry.
+	writeLocalModule(t, root, "local.js/index.js", "")
+	if got := reg.ListSourcePackages(); !slices.Equal(got, []string{"local.js"}) {
+		t.Fatalf("local packages include memory aliases: %q", got)
+	}
+	var names []string
+	for _, info := range reg.ListAvailable() {
+		names = append(names, info.Name)
+	}
+	if want := []string{"@scope/file", "data", "local.js", "single"}; !slices.Equal(names, want) {
+		t.Fatalf("available = %q, want %q", names, want)
 	}
 }

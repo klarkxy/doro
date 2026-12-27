@@ -502,7 +502,15 @@ func (r *StaticRegistry) listSourcePackages(available map[string]ModuleInfo) []s
 		raw = scanner.ListPackagesWithProbe(func(probe SourceLoader) func(string) bool {
 			view.loader = probe
 			verifyMemory(view)
-			return func(name string) bool { return include(name) && view.CanResolvePackage(name) }
+			return func(name string) bool {
+				if !include(name) {
+					return false
+				}
+				// A directory named foo.js can resolve to the registered
+				// file for foo. Only advertise actual loader entries here.
+				entry := view.resolvePackage(name)
+				return entry != nil && entry.registration == nil
+			}
 		})
 	} else {
 		verifyMemory(r)

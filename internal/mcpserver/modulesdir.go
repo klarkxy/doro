@@ -137,7 +137,10 @@ func (l *dirSourceLoader) listPackages(root *os.Root, budget *moduleScanBudget, 
 		kind := entry.Type()
 		if kind&(os.ModeSymlink|fs.ModeIrregular) != 0 {
 			_, info, err := l.resolve(root, filepath.Join(dir, name))
-			if err != nil {
+			// A confined directory link can have an explicitly allowed
+			// entry even when the directory itself cannot be listed.
+			// Only classify it here. accept probes the guarded file.
+			if err != nil && (info == nil || !info.IsDir() || !errors.Is(err, preset.ErrPathGuardDenied)) {
 				return
 			}
 			kind = info.Mode()

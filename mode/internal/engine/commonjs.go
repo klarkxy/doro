@@ -254,15 +254,33 @@ func (m *moduleLoader) availableInfos(scope *evalScope) []modules.ModuleInfo {
 // Hints follow the same visible list as help.search. A loaded module or
 // private overlay may be resolvable without being advertised by the host.
 func (m *moduleLoader) visibleModule(name string) (modules.ModuleInfo, *modules.NativeModule) {
-	if m != nil && modules.ValidCatalogName(name) {
-		infos := m.availableInfos(nil)
-		for i, info := range infos {
-			if info.Name == name {
-				return resolveCatalogCandidate(infos, i, m.reg, m.catalogNative)
-			}
-		}
+	if m == nil || !modules.ValidCatalogName(name) {
+		return modules.ModuleInfo{}, nil
 	}
-	return modules.ModuleInfo{}, nil
+	scope := m.rt.getScope(m.rt.loop.CurrentExecScope())
+	if scope.catalogCanceled() {
+		return modules.ModuleInfo{}, nil
+	}
+	// A direct static registry publishes every native. Look up just this
+	// registration, then fall back to the sorted startup package snapshot.
+	infos := m.cachedAvailable
+	_, static := m.reg.(*modules.StaticRegistry)
+	if static {
+		if mod, ok := m.catalogNative(name); ok && mod != nil {
+			return modules.ModuleInfo{Name: name, Kind: "native", Description: mod.Description}, mod
+		}
+		infos = m.cachedPackages
+	}
+	i, found := slices.BinarySearchFunc(infos, name, func(info modules.ModuleInfo, key string) int {
+		return strings.Compare(info.Name, key)
+	})
+	if !found {
+		return modules.ModuleInfo{}, nil
+	}
+	if static {
+		return infos[i], nil
+	}
+	return resolveCatalogCandidate(infos, i, m.reg, m.catalogNative)
 }
 
 func (m *moduleLoader) visibleKind(name string) string {

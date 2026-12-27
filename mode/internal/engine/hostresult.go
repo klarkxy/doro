@@ -3,6 +3,7 @@ package engine
 import (
 	"fmt"
 	"math"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -112,7 +113,7 @@ func (r *Runtime) reservedArrayProperty(vm *goja.Runtime, name string) bool {
 	}
 	key := vm.ToValue(name)
 	for p, depth := r.arrayProto, 0; p != nil; p, depth = p.Prototype(), depth+1 {
-		if depth >= DefaultMaxInputDepth || isJSProxy(p) {
+		if depth >= DefaultMaxInputDepth || isJSProxy(p) || hasGoMapMethod(p, name) {
 			return true
 		}
 		if own, err := safeCallCallable(r.hasOwnProperty, p, key); err != nil || own.ToBoolean() {
@@ -120,6 +121,24 @@ func (r *Runtime) reservedArrayProperty(vm *goja.Runtime, name string) bool {
 		}
 	}
 	return false
+}
+
+// Goja's reflected maps check only keys in hasOwnProperty, but expose
+// methods from the pointer type even for a map passed by value. Inspect
+// the type without exporting the object or materializing JS descriptors.
+func hasGoMapMethod(obj *goja.Object, name string) bool {
+	t := obj.ExportType()
+	if t == nil {
+		return false
+	}
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t.Kind() != reflect.Map || t.Name() == "" {
+		return false
+	}
+	_, ok := reflect.PointerTo(t).MethodByName(name)
+	return ok
 }
 
 // Synchronous calls deliver on return. Async calls pass a nil warning here

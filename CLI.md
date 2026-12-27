@@ -73,7 +73,7 @@
 | 离线样例 | 完整摘要 | 限额与实测输出 |
 | --- | ---: | --- |
 | #153 同款 `coding` 挂载，真实 stdio | 189 | 64 → 62 |
-| #162 库存和价格两个回环服务 | 135 | 64 → 62 |
+| #162 库存和价格两个回环服务 | 167 | 64 → 62 |
 | 40 个来源、80 个操作，中英文混合 | 2338 | 128 → 123（省略 39 个来源），256 → 252（38 个），1024 → 1013（20 个），16384 → 2338（0 个） |
 
 可用 `go test -count=1 -v ./internal/preset ./verify ./verify/eval -run 'TestSummarySizesAndPriority|TestMCPStartupSummaryBudget|TestLocalMCPJoin'` 复测。

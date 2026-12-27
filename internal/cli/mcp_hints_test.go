@@ -66,6 +66,12 @@ func TestMCPHintsOnlyDescribeListedOperations(t *testing.T) {
 	if len(snapshot) > 100 || !strings.HasPrefix(snapshot, "Task index: mcp/a [lookup, stock, inventory, 库存") || strings.Contains(snapshot, "private") {
 		t.Fatalf("unexpected startup hints: %s", snapshot)
 	}
+	// Both services fit here. The absence of a hint must not be an
+	// accidental consequence of dropping the second service.
+	full := preset.CapabilitySummary(reg.Registry, nil)
+	if !strings.Contains(full, "mcp/b") || strings.Contains(full, "absent") || strings.Contains(full, "private") {
+		t.Fatalf("unlisted operation changed the complete index: %q", full)
+	}
 	s, err := mode.New(mode.Options{Modules: reg.Registry})
 	if err != nil {
 		t.Fatal(err)

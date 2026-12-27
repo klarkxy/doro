@@ -156,7 +156,10 @@ func TestServerSummaryBudgetIsIndependent(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, n := range []int{0, 104} {
-		srv, err := New(Config{TrustMode: true, Modules: reg, MaxSummaryBytes: n, MaxResultBytes: 2048, MaxLogBytes: 1024})
+		// Isolate synthetic output from the developer's environment scrubber.
+		srv, err := New(Config{TrustMode: true, Modules: reg, MaxSummaryBytes: n, MaxResultBytes: 2048, MaxLogBytes: 1024,
+			Redact: func(text string) string { return text },
+		})
 		if err != nil {
 			t.Fatal(err)
 		}

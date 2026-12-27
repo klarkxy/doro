@@ -54,10 +54,14 @@ func TestCLIDiscoveryMatchesMountedExecution(t *testing.T) {
 				ops[cap.Name] = cap.Operation
 			}
 		}
-		index := preset.CapabilitySummaryWithBudget(res.Registry, nil, 96)
-		if strings.Contains(index, "cli/demotool [封面转换") != (ops["demotool"].Status == "on_path") ||
-			strings.Contains(index, "not-present") || strings.Contains(index, "hidden-literal") {
-			t.Fatalf("index does not match visible commands: %s", index)
+		// Check exclusions again with room for every entry. The compact
+		// index alone could hide a mistakenly included command by clipping.
+		for _, budget := range []int{96, preset.SummaryBytes} {
+			index := preset.CapabilitySummaryWithBudget(res.Registry, nil, budget)
+			if strings.Contains(index, "cli/demotool [封面转换") != (ops["demotool"].Status == "on_path") ||
+				strings.Contains(index, "not-present") || strings.Contains(index, "hidden-literal") {
+				t.Fatalf("budget %d: index does not match visible commands: %s", budget, index)
+			}
 		}
 		return ops
 	}

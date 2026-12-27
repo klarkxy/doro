@@ -204,7 +204,7 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 		return joinHelp(r.formatHostDoc(doc), r.helpText(doc.Detail))
 	}
 	if mdoc, ok := r.modDocs[obj]; ok {
-		if mdoc.Global && !r.globalAttached(mdoc.Name) {
+		if mdoc.Global && (!r.publicName(mdoc.Name) || !r.globalAttached(mdoc.Name)) {
 			return "Host global is not attached."
 		}
 		if mdoc.Global {

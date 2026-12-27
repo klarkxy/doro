@@ -90,6 +90,9 @@ func (r *Runtime) captureGlobalHelp(vm *goja.Runtime) {
 }
 
 func (r *Runtime) helpGlobal(vm *goja.Runtime, name string) *goja.Object {
+	if !r.publicName(name) {
+		return nil
+	}
 	prop := r.safeOwnPropDesc(vm, vm.GlobalObject(), name)
 	obj, _ := prop.value.(*goja.Object)
 	if doc := r.modDocs[obj]; doc.Global && doc.Name == name && r.globalAttached(name) {
@@ -99,6 +102,9 @@ func (r *Runtime) helpGlobal(vm *goja.Runtime, name string) *goja.Object {
 }
 
 func (r *Runtime) visibleShortcut(name string, obj *goja.Object) bool {
+	if !r.publicName(name) {
+		return false
+	}
 	doc, ok := r.lookupHostDoc(obj)
 	return (ok && doc.Native && doc.Name == name) || r.modLoader.visibleKind(name) != ""
 }

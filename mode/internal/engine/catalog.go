@@ -300,7 +300,7 @@ func (m *moduleLoader) catalogNative(name string) (*modules.NativeModule, bool) 
 		// Its startup list is an upper bound, not a permanent grant.
 		if _, static := m.reg.(*modules.StaticRegistry); !static {
 			if live, ok := modules.LookupCatalogNative(m.reg, name); !ok || live == nil {
-				return nil, m.resolvedIDs[resolveKey{spec: name}] == entry.id
+				return nil, m.visibleCache().resolvedIDs[resolveKey{spec: name}] == entry.id
 			}
 		}
 		// Reuse the registration that created this instance, including its
@@ -383,6 +383,11 @@ func (c *catalogIndex) candidate(module string, op modules.Operation) (modules.C
 }
 
 func (c *catalogIndex) metadata(op modules.Operation) modules.Operation {
+	if c.redact != nil && op.FormatSummary != nil {
+		summary, cut := op.FormatSummary(c.redact)
+		op.Summary = summary
+		c.partial = c.partial || cut
+	}
 	if c.bounded {
 		op.Summary = c.searchText(op.Summary, modules.MaxSummaryBytes)
 		if len(op.Keywords) > 32 {

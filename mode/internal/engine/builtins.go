@@ -39,13 +39,15 @@ type MisuseHint struct {
 }
 
 type hostDoc struct {
-	packageInfo *modules.ModuleInfo // Reapply current redaction before clipping callable summaries.
-	Name        string
-	Description string
-	Detail      string
-	Sync        bool
-	Builtin     bool
-	Native      bool
+	packageInfo   *modules.ModuleInfo // Reapply current redaction before clipping callable summaries.
+	packageName   string
+	packageMember string
+	Name          string
+	Description   string
+	Detail        string
+	Sync          bool
+	Builtin       bool
+	Native        bool
 	// Only top-level native exports have an owner in Runtime.modDocs.
 	exports  *goja.Object
 	member   string
@@ -148,6 +150,11 @@ func (r *Runtime) lookupHostDoc(obj *goja.Object) (hostDoc, bool) {
 	}
 	if doc, ok := r.nativeHostDocs[weak.Make(obj)]; ok {
 		if doc.delegate != nil && !doc.delegate.current(r) {
+			return hostDoc{}, false
+		}
+		if (doc.packageName != "" && !VisibleModuleName(doc.packageName, r.redact)) ||
+			(doc.packageMember != "" && r.redact != nil &&
+				(len(doc.packageMember) > maxHelpBytes+previewRedactSlackBytes || r.redact(doc.packageMember) != doc.packageMember)) {
 			return hostDoc{}, false
 		}
 		if doc.Native {

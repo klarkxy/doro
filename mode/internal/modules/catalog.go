@@ -13,6 +13,13 @@ type Operation struct {
 	// Priority orders equally relevant search hits, highest first.
 	// A higher value does not grant permission or override an exact match.
 	Priority int
+	// FormatSummary, if non-nil, renders Summary after applying the caller's
+	// redactor to raw provider text before whitespace folding or clipping.
+	// The boolean reports whether oversized raw text had to be omitted.
+	FormatSummary func(redact func(string) string) (string, bool) `json:"-"`
+	// FormatDetail, if non-nil, renders Detail after applying the caller's
+	// redactor to raw structured metadata before escaping or JSON encoding.
+	FormatDetail func(redact func(string) string) string `json:"-"`
 }
 
 // Capability identifies a single operation in a specific visible module.

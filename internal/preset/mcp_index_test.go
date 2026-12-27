@@ -263,3 +263,69 @@ func TestMCPIndexNoticeExplainsLimits(t *testing.T) {
 		t.Fatal(msg)
 	}
 }
+
+func TestMCPIndexWindowRedactorRunsBeforeClippingAndEscaping(t *testing.T) {
+	const quoteSecret = `tok"en\val&secret`
+	const spanSecret = "window-only-boundary-secret-token"
+	b := &MCPBridge{secrets: NewSecretScrubber()}
+	op, _, ok := b.describeTool("one", mcpServerEntry{}, &mcp.Tool{
+		Name:        "inspect",
+		Description: strings.Repeat("a", 310) + spanSecret + " tail",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"publicField": map[string]any{"type": "string", "default": quoteSecret},
+				quoteSecret:   map[string]any{"type": "number"},
+			},
+		},
+		OutputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"result": map[string]any{"type": "string", "default": quoteSecret},
+			},
+		},
+	})
+	if !ok {
+		t.Fatal("expected tool to be described")
+	}
+	redact := func(s string) string {
+		s = strings.ReplaceAll(s, quoteSecret, "[MASKED]")
+		s = strings.ReplaceAll(s, spanSecret, "[MASKED]")
+		return s
+	}
+	if op.FormatSummary == nil || op.FormatDetail == nil {
+		t.Fatal("expected dynamic FormatSummary and FormatDetail hooks")
+	}
+	summary, cut := op.FormatSummary(redact)
+	if cut || strings.Contains(summary, "window-only") || strings.Contains(summary, "boundary") || !strings.Contains(summary, "[MASKED]") {
+		t.Fatalf("summary leaked or missed window redactor: cut=%v summary=%q", cut, summary)
+	}
+	detail := op.FormatDetail(redact)
+	if strings.Contains(detail, "tok") || strings.Contains(detail, "val") || strings.Contains(detail, "secret") ||
+		!strings.Contains(detail, `"publicField"`) || !strings.Contains(detail, `"[MASKED]"`) {
+		t.Fatalf("detail leaked JSON-escaped window secret: %s", detail)
+	}
+
+	// Oversized raw description (> maxMCPDescriptionRawBytes) must be omitted under
+	// a window redactor rather than exposing a cut prefix that could split a secret.
+	hugeOp, _, ok := b.describeTool("one", mcpServerEntry{}, &mcp.Tool{
+		Name:        "verbose",
+		Description: strings.Repeat("b", maxMCPDescriptionRawBytes) + spanSecret,
+	})
+	if !ok {
+		t.Fatal("expected huge-description tool to be described")
+	}
+	hugeSummary, hugeCut := hugeOp.FormatSummary(redact)
+	if !hugeCut || hugeSummary != "" {
+		t.Fatalf("expected oversized raw description omitted when redacted, got cut=%v summary=%q", hugeCut, hugeSummary)
+	}
+
+	// Redacted key collision must preserve untouched public keys deterministically.
+	collide := mapMetadataStrings(map[string]any{
+		"[MASKED]":  map[string]any{"type": "string"},
+		quoteSecret: map[string]any{"type": "number"},
+	}, redact).(map[string]any)
+	if collide["[MASKED]"].(map[string]any)["type"] != "string" {
+		t.Fatalf("redacted key overwrote public field definition: %+v", collide)
+	}
+}

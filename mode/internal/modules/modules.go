@@ -156,9 +156,10 @@ type PackageHelp struct {
 	Members map[string]string
 
 	// Preserve the catalog's partial signal unless an overlay replaces the description.
-	clippedDescription string
-	fullDescription    string
-	summaryAtClip      string
+	clippedDescription  string
+	fullDescription     string
+	derivedDescription  string
+	summaryAtDerivation string
 
 	// A snapshot should never label a different, nested or replaced export.
 	entryID      string
@@ -208,23 +209,36 @@ func SnapshotListing(in []ModuleInfo) []ModuleInfo {
 }
 
 func (info *ModuleInfo) setPackageDescription() {
-	// An overlay can narrow Summary to the visible prefix without changing
-	// Description. Never recover text from an earlier version of either field.
+	// An overlay can replace Summary without touching an auto-derived
+	// Description, or replace Description directly. Rebuild derived
+	// descriptions from the new Summary so a stale clipped prefix is never
+	// published, while keeping full text intact for explicit Descriptions.
 	h := info.Help
-	if h.clippedDescription != info.Description || h.summaryAtClip != h.Summary {
-		h.clippedDescription, h.fullDescription, h.summaryAtClip = "", "", ""
+	if h.derivedDescription != "" && info.Description == h.derivedDescription && h.Summary != h.summaryAtDerivation {
+		info.Description = h.Summary
+		h.clippedDescription, h.fullDescription, h.derivedDescription, h.summaryAtDerivation = "", "", "", ""
+	} else if (h.clippedDescription != "" && h.clippedDescription != info.Description) ||
+		(h.derivedDescription != "" && h.derivedDescription != info.Description) {
+		h.clippedDescription, h.fullDescription, h.derivedDescription, h.summaryAtDerivation = "", "", "", ""
 	}
+	fromSummary := false
 	if info.Description == "" {
-		info.Description = info.Help.Summary
+		info.Description = h.Summary
+		fromSummary = true
+	} else if info.Description == h.Summary && h.clippedDescription == "" {
+		fromSummary = true
 	}
 	if len(info.Description) > MaxSummaryBytes {
 		n := MaxSummaryBytes - len("…")
 		for n > 0 && !utf8.RuneStart(info.Description[n]) {
 			n--
 		}
-		h.fullDescription, h.summaryAtClip = info.Description, h.Summary
+		h.fullDescription = info.Description
 		info.Description = info.Description[:n] + "…"
 		h.clippedDescription = info.Description
+	}
+	if fromSummary {
+		h.derivedDescription, h.summaryAtDerivation = info.Description, h.Summary
 	}
 }
 

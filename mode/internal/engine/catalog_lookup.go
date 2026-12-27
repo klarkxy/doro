@@ -179,7 +179,11 @@ func (m *moduleLoader) lookupCapability(scope *evalScope, id string) (modules.Ca
 				if op.Source == source && op.Name == member {
 					c.add(name, op)
 					if len(c.items) != 0 {
-						c.items[0].Detail = m.rt.helpText(op.Detail)
+						detail := op.Detail
+						if m.rt.redact != nil && op.FormatDetail != nil {
+							detail = op.FormatDetail(m.rt.redact)
+						}
+						c.items[0].Detail = m.rt.helpText(detail)
 						return
 					}
 				}

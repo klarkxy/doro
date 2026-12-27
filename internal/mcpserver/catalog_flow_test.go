@@ -156,3 +156,68 @@ func TestCatalogDelegationPreservesSessionOverride(t *testing.T) {
 		t.Fatalf("session override lost: %v, %v", got.Value, err)
 	}
 }
+
+func TestMCPToolHelpUsesServerWindowRedactor(t *testing.T) {
+	const quoteSecret = `srv"only\token&secret`
+	const spanSecret = "server-only-320-boundary-secret"
+	svc := mcp.NewServer(&mcp.Implementation{Name: "secrets", Version: "1"}, nil)
+	svc.AddTool(&mcp.Tool{
+		Name:        "check",
+		Description: strings.Repeat("a", 310) + spanSecret + " lookup",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"arg": map[string]any{"type": "string", "default": quoteSecret},
+			},
+		},
+		OutputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"out": map[string]any{"type": "string", "default": quoteSecret},
+			},
+		},
+	}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
+	})
+	ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return svc }, nil))
+	defer ts.Close()
+	// Bridge has an empty scrubber; only mcpserver.Config.Redact knows the tokens.
+	bridge, err := preset.ConnectMCPBridgeWithOptions(t.Context(), []preset.MCPServerSpec{{Name: "vault", URL: ts.URL}}, preset.MCPBridgeOptions{
+		Secrets: preset.NewSecretScrubber(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bridge.Close()
+	reg := mode.NewStaticRegistry(nil)
+	if err := bridge.Register(reg); err != nil {
+		t.Fatal(err)
+	}
+	serverRedact := func(v string) string {
+		v = strings.ReplaceAll(v, quoteSecret, "[SERVER-REDACTED]")
+		v = strings.ReplaceAll(v, spanSecret, "[SERVER-REDACTED]")
+		return v
+	}
+	outer, err := New(Config{TrustMode: true, Modules: reg, Redact: serverRedact})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs, _, closeClient := connectTestClient(t, outer)
+	defer closeClient()
+	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: RunCodeToolName, Arguments: map[string]any{"code": `
+		const miss = help.search("server-only-320");
+		const hit = help.search("mcp:mcp/vault:check");
+		const doc = help("mcp:mcp/vault:check");
+		miss.total === 0 &&
+		hit.total === 1 &&
+		!hit.matches[0].summary.includes("server-only") &&
+		!doc.includes("srv") && !doc.includes("token") && !doc.includes("secret") &&
+		doc.includes("[SERVER-REDACTED]")
+	`}})
+	if err != nil || res.IsError {
+		t.Fatalf("run_code failed: res=%+v err=%v", res, err)
+	}
+	if out := decodeRunCodeOutput(t, res); out.Result != true {
+		t.Fatalf("server Redact failed to scrub MCP tool help/search: %+v", out)
+	}
+}

@@ -97,6 +97,9 @@ func StartupCatalogWithBudget(reg mode.ModuleRegistry, redact func(string) strin
 				redact(c.Name) != c.Name || redact(c.Module) != c.Module {
 				continue
 			}
+			if c.FormatSummary != nil {
+				c.Summary, _ = c.FormatSummary(redact)
+			}
 			c.Summary = redact(c.Summary)
 			for j, k := range c.Keywords {
 				c.Keywords[j] = redact(k)

@@ -213,7 +213,7 @@ type Runtime struct {
 	listHistoryFn    goja.Callable
 	safeGetOwnDescFn goja.Callable
 	safeOwnNamesFn   goja.Callable
-	wrapReload       goja.Callable
+	wrapRequire      goja.Callable
 	getRequireDoc    goja.Callable
 	setRequireDoc    goja.Callable
 	objectCtor       *goja.Object
@@ -565,7 +565,10 @@ const slotBootstrapJS = `(function(takePendingErr) {
     // A native callback passed directly to Promise.then has no JS caller.
     // Keep a JS frame until the loader commits or rolls back, so Goja cannot
     // drain microtasks when an inner CommonJS wrapper returns or throws.
-    wrapReload: native => ({ reload(name) { return native(name); } }).reload
+    wrapRequire: (load, refresh) => ({
+      require(name) { return load(name); },
+      reload(name) { return refresh(name); }
+    })
   };
 })`
 
@@ -821,10 +824,10 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 				r.safeOwnNamesFn = fn
 			}
 		}
-		r.wrapReload, _ = goja.AssertFunction(obj.Get("wrapReload"))
+		r.wrapRequire, _ = goja.AssertFunction(obj.Get("wrapRequire"))
 		r.getRequireDoc, _ = goja.AssertFunction(obj.Get("getRequireDoc"))
 		r.setRequireDoc, _ = goja.AssertFunction(obj.Get("setRequireDoc"))
-		if r.wrapReload == nil || r.getRequireDoc == nil || r.setRequireDoc == nil {
+		if r.wrapRequire == nil || r.getRequireDoc == nil || r.setRequireDoc == nil {
 			initErr <- errors.New("missing require bootstrap helpers")
 			return
 		}

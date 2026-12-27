@@ -131,10 +131,18 @@ func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja
 		}
 		return k
 	}
-	req := builtin("require(name)", "Load a registered module in this window. See require.available(), require.list() and require.reload(name)",
-		func(call goja.FunctionCall) goja.Value {
-			return m.requireFrom(vm, key(call, "require"))
-		})
+	nativeRequire := vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		return m.requireFrom(vm, key(call, "require"))
+	})
+	nativeReload := vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		return m.reloadFrom(vm, key(call, "require.reload"))
+	})
+	wrapped, err := m.rt.wrapRequire(goja.Undefined(), nativeRequire, nativeReload)
+	if err != nil {
+		panic(err)
+	}
+	methods := wrapped.ToObject(vm)
+	req := builtin("require(name)", "Load a registered module in this window. See require.available(), require.list() and require.reload(name)", methods.Get("require"))
 	list := builtin("require.list()", "Return sorted IDs of modules currently loaded in this window",
 		func(goja.FunctionCall) goja.Value {
 			loaded := m.listLoaded()
@@ -153,14 +161,7 @@ func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja
 			}
 			return vm.NewArray(elems...)
 		})
-	nativeReload := vm.ToValue(func(call goja.FunctionCall) goja.Value {
-		return m.reloadFrom(vm, key(call, "require.reload"))
-	})
-	wrapped, err := m.rt.wrapReload(goja.Undefined(), nativeReload)
-	if err != nil {
-		panic(err)
-	}
-	reload := builtin("require.reload(name)", "Reinitialize one loaded local module in this window. Old references and cached dependencies stay unchanged. Failure keeps the cache without retrying. External effects cannot be undone.", wrapped)
+	reload := builtin("require.reload(name)", "Reinitialize one loaded local module in this window. Old references and cached dependencies stay unchanged. Failure keeps the cache without retrying. External effects cannot be undone.", methods.Get("reload"))
 	_ = req.DefineDataProperty("list", list, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
 	_ = req.DefineDataProperty("available", available, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
 	_ = req.DefineDataProperty("reload", reload, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)

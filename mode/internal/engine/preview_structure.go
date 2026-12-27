@@ -137,12 +137,15 @@ func encodeSample(value any, room int) (string, bool) {
 
 // Keep descriptor reads bounded even for sparse arrays and aliased trees.
 // Additional sampling (especially the tail) must never run user getters.
-func (p *resultSampler) field(parent any, key string, room, depth int) any {
+func (p *resultSampler) field(parent any, key string, room, textRoom, depth int) any {
 	switch data := parent.(type) {
 	case []any:
 		index, _ := strconv.Atoi(key)
 		return p.detached(data[index], room, depth)
 	case map[string]any:
+		if _, text := data[key].(string); text {
+			room = textRoom
+		}
 		return p.detached(data[key], room, depth)
 	}
 	obj := parent.(*goja.Object)
@@ -154,7 +157,7 @@ func (p *resultSampler) field(parent any, key string, room, depth int) any {
 	var sample any
 	switch x := d.value.(type) {
 	case goja.String:
-		sample = p.text(previewField{obj, key}, x, room)
+		sample = p.text(previewField{obj, key}, x, textRoom)
 	case *goja.Object:
 		sample = p.container(x, room, depth)
 	default:
@@ -305,7 +308,7 @@ func (p *resultSampler) array(obj any, total int64, room, depth int) any {
 		if i >= head {
 			index += gap
 		}
-		value := p.field(obj, strconv.FormatInt(index, 10), share, depth+1)
+		value := p.field(obj, strconv.FormatInt(index, 10), share, share, depth+1)
 		// Check the entire child, including nested omission markers, on
 		// both the live and detached paths. Numbers are indivisible: let
 		// them share unused bytes before replacing any with an ellipsis.
@@ -373,16 +376,16 @@ func (p *resultSampler) object(obj any, fields snapshotKeys, room, depth int) an
 	type member struct {
 		name       string
 		identifier bool
+		share      int
 	}
 	var order []member
 	if total == 0 {
 		return out
 	}
-	// The wrapper is only needed for omitted keys. Reserve enough for
-	// the largest possible omission count when deliberately sampling.
-	remaining := room - 2
+	// Charge each key for a comma, then return the first comma's byte.
+	remaining := room - 2 + 1
 	if len(selected) < total {
-		remaining -= len(`{\"omitted\":,\"sample\":}`) + len(strconv.Itoa(total))
+		remaining -= len(`{\"omitted\":,\"sample\":}`) + len(strconv.Itoa(total-len(selected)))
 	}
 	share := remaining / len(selected)
 	for _, k := range selected {
@@ -406,33 +409,57 @@ func (p *resultSampler) object(obj any, fields snapshotKeys, room, depth int) an
 		}
 		key, _ := json.Marshal(string(encoded))
 		// The two outer quotes cancel the colon and comma allowance.
-		if budget := share - len(key); budget >= 1 {
-			value := p.field(obj, keyName, budget, depth+1)
-			if _, ok := encodeSample(value, budget); !ok {
-				if budget < minSampleBytes {
-					continue
-				}
-				value = "…"
-			}
-			out[name] = value
-			order = append(order, member{name, k == "id" || k == "path"})
+		identifier := k == "id" || k == "path"
+		fair := share - len(key)
+		budget := fair
+		if identifier {
+			// Let short identifiers borrow unused space. Nested containers
+			// still get only their share to keep recursive work bounded.
+			budget = remaining - len(key)
 		}
+		if budget < 1 {
+			continue
+		}
+		value := p.field(obj, keyName, max(1, fair), budget, depth+1)
+		if _, ok := encodeSample(value, budget); !ok {
+			if budget < minSampleBytes {
+				continue
+			}
+			value = "…"
+		}
+		out[name] = value
+		order = append(order, member{name, identifier, fair})
 	}
-	if depth == 0 {
-		p.coverage.Head = int64(len(out))
-	}
-	if len(out) == total {
-		return out
-	}
-	// An unexpected omission (e.g. a long key) also needs a wrapper.
-	// Discard the least useful entries first, without reading them again.
+	// Try the entire selection first. If a large identifier crowds out
+	// other fields, shorten its already masked sample before dropping keys.
 	for len(order) > 0 {
-		wrapped := map[string]any{"omitted": total - len(out), "sample": out}
-		if _, ok := encodeSample(wrapped, room); ok {
+		result := out
+		if len(out) != total {
+			result = map[string]any{"omitted": total - len(out), "sample": out}
+		}
+		if _, ok := encodeSample(result, room); ok {
 			if depth == 0 {
 				p.coverage.Head = int64(len(out))
 			}
-			return wrapped
+			return result
+		}
+		shortened := false
+		for _, m := range order {
+			if !m.identifier || m.share < minSampleBytes {
+				continue
+			}
+			value := out[m.name]
+			if _, fits := encodeSample(value, m.share); fits {
+				continue
+			}
+			out[m.name] = "…"
+			if s, ok := value.(string); ok {
+				out[m.name] = sampleText(maskedText{first: s, last: s, whole: true}, m.share)
+			}
+			shortened = true
+		}
+		if shortened {
+			continue
 		}
 		drop := len(order) - 1
 		for i := drop; i >= 0; i-- {

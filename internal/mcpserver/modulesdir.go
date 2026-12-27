@@ -150,8 +150,28 @@ func (p moduleProbe) ChargeManifest(size int) bool {
 	return true
 }
 
-// A single candidate can make many probes through nested package mains.
+// The zero value reads a runtime source. Discovery either reads bounded
+// metadata or only checks that the entry can be opened.
+type moduleRead struct {
+	manifest  *moduleScanBudget
+	entryOnly bool
+}
+
 func (p moduleProbe) Load(path string) ([]byte, error) {
+	if strings.HasSuffix(path, "/package.json") {
+		return p.probe(path, moduleRead{manifest: p.budget})
+	}
+	return nil, p.CheckModuleEntry(path)
+}
+
+// CheckModuleEntry also handles entries named package.json.
+func (p moduleProbe) CheckModuleEntry(path string) error {
+	_, err := p.probe(path, moduleRead{entryOnly: true})
+	return err
+}
+
+// A single candidate can make many probes through nested package mains.
+func (p moduleProbe) probe(path string, read moduleRead) ([]byte, error) {
 	if p.root == nil {
 		return nil, deniedModuleRead(path)
 	}
@@ -159,7 +179,7 @@ func (p moduleProbe) Load(path string) ([]byte, error) {
 		return nil, mode.ErrModuleLimitExceeded
 	}
 	p.budget.probes--
-	src, _, err := p.loader.load(p.root, path, p.budget)
+	src, _, err := p.loader.load(p.root, path, read)
 	return src, err
 }
 
@@ -422,7 +442,7 @@ func (l *dirSourceLoader) LoadSourceWithOrigin(virtualPath string) ([]byte, stri
 		return nil, "", deniedModuleRead(virtualPath)
 	}
 	defer root.Close()
-	return l.load(root, virtualPath, nil)
+	return l.load(root, virtualPath, moduleRead{})
 }
 
 // OpenRoot may block opening a non-directory such as a POSIX FIFO. Check
@@ -450,7 +470,7 @@ func (m *ModuleMount) openRoot() (*os.Root, error) {
 	return root, nil
 }
 
-func (l *dirSourceLoader) load(root *os.Root, virtualPath string, scan *moduleScanBudget) ([]byte, string, error) {
+func (l *dirSourceLoader) load(root *os.Root, virtualPath string, read moduleRead) ([]byte, string, error) {
 	rel := strings.TrimPrefix(virtualPath, "/")
 	if !fs.ValidPath(rel) || !filepath.IsLocal(rel) || strings.ContainsAny(rel, "\\:\x00") {
 		return nil, "", fmt.Errorf("%w: %q", mode.ErrInvalidSpecifier, virtualPath)
@@ -459,9 +479,8 @@ func (l *dirSourceLoader) load(root *os.Root, virtualPath string, scan *moduleSc
 	if trimmed, ok := strings.CutPrefix(rel, "node_modules/"); ok && trimmed != "" {
 		candidates = append(candidates, trimmed)
 	}
-	manifest := scan != nil && strings.HasSuffix(virtualPath, "/package.json")
 	for _, name := range candidates {
-		target, info, err := l.resolve(root, name, manifest)
+		target, info, err := l.resolve(root, name, read.manifest != nil)
 		if errors.Is(err, errScriptManifest) {
 			return nil, "", err
 		}
@@ -474,7 +493,7 @@ func (l *dirSourceLoader) load(root *os.Root, virtualPath string, scan *moduleSc
 		if !info.Mode().IsRegular() {
 			continue
 		}
-		src, err := readModuleFile(root, target, info, virtualPath, scan)
+		src, err := readModuleFile(root, target, info, virtualPath, read)
 		if err != nil {
 			return nil, "", err
 		}
@@ -609,7 +628,7 @@ func deniedModuleRead(virtualPath string) error {
 	return fmt.Errorf("%w: access denied reading module %q", mode.ErrInvalidSpecifier, virtualPath)
 }
 
-func readModuleFile(root *os.Root, target string, info os.FileInfo, virtualPath string, scan *moduleScanBudget) ([]byte, error) {
+func readModuleFile(root *os.Root, target string, info os.FileInfo, virtualPath string, read moduleRead) ([]byte, error) {
 	if info.Size() > int64(maxModuleFileBytes) {
 		return nil, fmt.Errorf("%w: module file %q exceeds maximum allowed file size", mode.ErrModuleLimitExceeded, virtualPath)
 	}
@@ -622,11 +641,12 @@ func readModuleFile(root *os.Root, target string, info os.FileInfo, virtualPath 
 	if err != nil || !os.SameFile(info, st) {
 		return nil, deniedModuleRead(virtualPath)
 	}
+	if read.entryOnly {
+		return nil, nil
+	}
 	limit := int64(maxModuleFileBytes) + 1
+	scan := read.manifest
 	if scan != nil {
-		if !strings.HasSuffix(virtualPath, "/package.json") {
-			return nil, nil
-		}
 		if st.Size() > scan.manifestBytes {
 			return nil, mode.ErrModuleLimitExceeded
 		}

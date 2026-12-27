@@ -414,6 +414,13 @@ func (r *StaticRegistry) readSource(virtualPath string, read func(*registeredSou
 	if loader == nil {
 		return nil, "", ErrModuleNotFound
 	}
+	// A package.json entry still needs the loader's path and file checks,
+	// but it is not a request to read and charge manifest bytes.
+	if read == nil {
+		if probe, ok := loader.(interface{ CheckModuleEntry(string) error }); ok {
+			return nil, "", probe.CheckModuleEntry(cleaned)
+		}
+	}
 	if withOrigin, ok := loader.(OriginLoader); ok {
 		return withOrigin.LoadSourceWithOrigin(cleaned)
 	}

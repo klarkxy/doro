@@ -144,6 +144,18 @@ func TestProbeLocalModulesRejectsArbitrarySourceLoaders(t *testing.T) {
 	}
 }
 
+func TestProbeLocalModulesManifestAsEntry(t *testing.T) {
+	root := t.TempDir()
+	manifest := `{"exports":"./package.json"}` + strings.Repeat(" ", maxManifestBytes/2)
+	writeLocalModule(t, root, "self/package.json", manifest)
+	writeLocalModule(t, root, "missing/package.json", `{"exports":"./absent/package.json"}`)
+	loader := discoveryLoader(t, root)
+	got := ProbeLocalModules(loader, []string{"self", "missing"})
+	if !maps.Equal(got, map[string]bool{"self": true, "missing": false}) {
+		t.Fatalf("expected a single manifest read and a checked entry: %v", got)
+	}
+}
+
 func TestProbeLocalModulesSkipsScriptManifest(t *testing.T) {
 	for _, chain := range [][]string{
 		{"script.js"},

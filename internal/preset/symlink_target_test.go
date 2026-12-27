@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"syscall"
 	"testing"
@@ -281,6 +282,86 @@ func TestSymlinkTargetDirectorySuffix(t *testing.T) {
 				t.Fatal(err)
 			}
 			checkSymlinkFile(t, root, "real/child/new", "created")
+		})
+	}
+}
+
+func TestSymlinkTargetMissingParent(t *testing.T) {
+	for _, confined := range []bool{false, true} {
+		t.Run(fmt.Sprintf("confined=%t", confined), func(t *testing.T) {
+			parent := t.TempDir()
+			root := filepath.Join(parent, "ws")
+			if err := os.MkdirAll(filepath.Join(root, "sub/real"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"ws/sub/real/child", "outside"} {
+				if err := os.WriteFile(filepath.Join(parent, name), []byte("original"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for name, target := range map[string]string{
+				"broken":   "missing/../real",
+				"nested":   "missing/sub/../../real",
+				"chained":  "broken",
+				"trailing": "missing/",
+				"outside":  "../../outside",
+				"escape":   "missing/../../../outside",
+				"indirect": "missing/../outside",
+			} {
+				if err := os.Symlink(target, filepath.Join(root, "sub", name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			w, err := newWorkspace(ApplyOptions{WorkDir: root, ConfineWorkDir: confined})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := WithCWD(t.Context(), filepath.Join(root, "sub"))
+			missing := map[string]any{"exists": false, "isDir": false, "size": int64(0)}
+			for _, name := range []string{"chained", "broken", "nested", "trailing"} {
+				child := name + "/child"
+				for _, path := range []string{name, child} {
+					if _, err := os.Stat(filepath.Join(root, "sub", path)); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("native stat %s: %v", path, err)
+					}
+					if got, err := w.fsStat(ctx, []any{path}); err != nil || !reflect.DeepEqual(got, missing) {
+						t.Errorf("stat %s: got %v, %v", path, got, err)
+					}
+				}
+				// The display path stays relative to the caller even for an absolute input.
+				got, err := w.fsRemove(ctx, []any{filepath.Join(root, "sub", child)})
+				if err != nil || !reflect.DeepEqual(got, map[string]any{"path": child, "removed": false}) {
+					t.Errorf("remove %s: got %v, %v", child, got, err)
+				}
+				if _, err := w.fsWrite(ctx, []any{child, "wrong"}); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("write %s: %v", child, err)
+				}
+				got, err = w.fsRemove(ctx, []any{name})
+				if err != nil || !reflect.DeepEqual(got, map[string]any{"path": name, "removed": true}) {
+					t.Errorf("unlink %s: got %v, %v", name, got, err)
+				}
+				if _, err := os.Lstat(filepath.Join(root, "sub", name)); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("link %s still present: %v", name, err)
+				}
+				checkSymlinkFile(t, root, "sub/real/child", "original")
+			}
+			if _, err := os.Lstat(filepath.Join(root, "sub/missing")); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("created missing component: %v", err)
+			}
+			if confined {
+				for _, name := range []string{"outside", "escape", "indirect"} {
+					if _, err := w.fsRemove(ctx, []any{name}); !errors.Is(err, ErrPathGuardDenied) {
+						t.Errorf("expected confinement error removing %s, got %v", name, err)
+					}
+					if _, err := os.Readlink(filepath.Join(root, "sub", name)); err != nil {
+						t.Error(err)
+					}
+				}
+				if _, err := w.fsStat(ctx, []any{"outside"}); !errors.Is(err, ErrPathGuardDenied) {
+					t.Errorf("stat outside: %v", err)
+				}
+			}
+			checkSymlinkFile(t, parent, "outside", "original")
 		})
 	}
 }

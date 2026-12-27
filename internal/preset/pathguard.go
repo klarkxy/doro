@@ -439,30 +439,21 @@ func (g *PathGuard) ResolveLeafPathWithHopsCtx(ctx context.Context, rawPath stri
 		return "", "", nil, err
 	}
 
+	resolveParent := g.resolveLinksUnconfinedWithHops
 	if g.confineWorkDir {
 		if !filepath.IsAbs(candidate) {
 			return "", "", nil, fmt.Errorf("%w: path %q is outside workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
 		}
-		resolvedParent, parentHops, err := g.resolveConfinedWithHops(filepath.Dir(candidate), rawPath)
-		if err != nil {
-			return "", "", nil, err
-		}
-		leaf := filepath.Base(candidate)
-		if leaf == "" || leaf == "." || leaf == ".." {
-			return "", "", nil, fmt.Errorf("%w: path %q escapes workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
-		}
-		target := filepath.Join(resolvedParent, leaf)
-		if _, ok := g.matchRoot(target); !ok {
-			return "", "", nil, fmt.Errorf("%w: path %q escapes workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
-		}
-		if err := g.checkNotProtectedAncestor(target, rawPath); err != nil {
-			return "", "", nil, err
-		}
-		return target, g.displayPath(target, cwd), parentHops, nil
+		resolveParent = g.resolveConfinedWithHops
 	}
 
-	resolvedParent, parentHops, err := g.resolveLinksUnconfinedWithHops(filepath.Dir(candidate), rawPath)
+	resolvedParent, parentHops, err := resolveParent(filepath.Dir(candidate), rawPath)
 	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			// There is no resolved parent. Only the caller's display name is
+			// meaningful for the missing result, never a path for removal.
+			return "", g.displayPath(candidate, cwd), parentHops, err
+		}
 		return "", "", nil, err
 	}
 	leaf := filepath.Base(candidate)
@@ -470,6 +461,11 @@ func (g *PathGuard) ResolveLeafPathWithHopsCtx(ctx context.Context, rawPath stri
 		return "", "", nil, fmt.Errorf("%w: path %q is invalid", ErrPathGuardDenied, rawPath)
 	}
 	target := filepath.Join(resolvedParent, leaf)
+	if g.confineWorkDir {
+		if _, ok := g.matchRoot(target); !ok {
+			return "", "", nil, fmt.Errorf("%w: path %q escapes workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
+		}
+	}
 	if err := g.checkNotProtectedAncestor(target, rawPath); err != nil {
 		return "", "", nil, err
 	}
@@ -648,7 +644,7 @@ func (g *PathGuard) resolveConfinedWithHops(candidate, rawPath string) (string, 
 	mapped := g.canonicalizePrefixToRoot(candidate)
 	resolved, hops, err := g.resolveLinksWithinRootsWithHops(mapped, rawPath)
 	if err != nil {
-		return "", nil, err
+		return "", hops, err
 	}
 	if _, ok := g.matchRoot(resolved); !ok {
 		return "", nil, fmt.Errorf("%w: path %q escapes workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
@@ -714,6 +710,20 @@ func (g *PathGuard) resolveLinksWithinRoots(candidate, rawPath string) (string, 
 }
 
 func (g *PathGuard) resolveLinksWithinRootsWithHops(candidate, rawPath string) (string, []string, error) {
+	return g.walkConfinedLinks(candidate, rawPath, false)
+}
+
+// checkUnlinkTarget checks the link's confinement without using its destination
+// for I/O. Only this check may continue past a missing directory before "..".
+func (g *PathGuard) checkUnlinkTarget(targetPath, rawPath string) error {
+	if !g.confineWorkDir {
+		return nil
+	}
+	_, _, err := g.walkConfinedLinks(targetPath, rawPath, true)
+	return err
+}
+
+func (g *PathGuard) walkConfinedLinks(candidate, rawPath string, unlinkOnly bool) (string, []string, error) {
 	root, ok := g.matchRoot(candidate)
 	if !ok {
 		return "", nil, fmt.Errorf("%w: path %q escapes workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
@@ -743,6 +753,21 @@ func (g *PathGuard) resolveLinksWithinRootsWithHops(candidate, rawPath string) (
 		}
 
 		linfo, err := os.Lstat(next)
+		if unlinkOnly && errors.Is(err, fs.ErrNotExist) {
+			// Skip just the nonexistent subtree. If ".." returns to cur,
+			// resume the normal link and root checks on the remaining path.
+			// In particular, missing/../outside-link must still be denied.
+			for depth := 1; depth > 0 && len(remaining) > 0; remaining = remaining[1:] {
+				switch remaining[0] {
+				case "..":
+					depth--
+				case "", ".":
+				default:
+					depth++
+				}
+			}
+			continue
+		}
 		if err != nil {
 			if errors.Is(err, syscall.ENOTDIR) {
 				return "", nil, fmt.Errorf("access path %q: %w", rawPath, syscall.ENOTDIR)

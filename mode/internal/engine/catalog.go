@@ -49,7 +49,7 @@ func parseCatalogCursor(raw string) (catalogCursor, bool) {
 // no foreground scope (e.g. a timer), but must still enforce its budget.
 type catalogIndex struct {
 	items      []modules.Capability
-	seen       map[string]struct{}
+	seen       map[string]int // zero until an oversized provider has already ranked the hit
 	scope      *evalScope
 	start      catalogCursor
 	query      string
@@ -348,7 +348,7 @@ func (c *catalogIndex) candidate(module string, op modules.Operation) (modules.C
 		if _, exists := c.seen[id]; exists {
 			return modules.Capability{}, false
 		}
-		c.seen[id] = struct{}{}
+		c.seen[id] = 0
 	}
 	item.ID, item.Operation = id, c.metadata(op)
 	return item, true
@@ -396,7 +396,7 @@ func (c *catalogIndex) collect(lookup func(string) (*modules.NativeModule, bool)
 	if c.scope.catalogCanceled() {
 		return
 	}
-	c.seen = make(map[string]struct{})
+	c.seen = make(map[string]int)
 	if c.start.phase == "" {
 		for name, summary := range defaultWindowBuiltins {
 			c.add("", modules.Operation{Source: "builtin", Name: name, Summary: summary, Status: "available"})

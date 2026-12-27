@@ -910,12 +910,12 @@ func (g *PathGuard) resolveLinksUnconfinedWithHops(candidate, rawPath string) (s
 			return "", hopPaths, pathPermissionError(rawPath, err)
 		}
 		if err != nil {
-			// A missing suffix can be created. A failed link inspection or
-			// a non-directory parent cannot be treated as a missing suffix.
+			// Only a missing suffix can be created. Even the first lookup
+			// of a link named by ReadDir can fail before a hop is recorded.
 			if errors.Is(err, syscall.ENOTDIR) {
 				return "", hopPaths, fmt.Errorf("access path %q: %w", rawPath, syscall.ENOTDIR)
 			}
-			if hops > 0 && !os.IsNotExist(err) {
+			if !os.IsNotExist(err) {
 				return "", hopPaths, fmt.Errorf("access path %q: %w", rawPath, errPathInspection)
 			}
 			if slices.Contains(remaining, "..") {

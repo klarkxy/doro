@@ -3,12 +3,55 @@
 package preset
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 )
+
+func TestGlobFirstLinkLookupTooLong(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux path length limits")
+	}
+	// ReadDir can name this link, but only the shorter file is addressable
+	// by an absolute pathname. Create both relative to a directory handle.
+	dir := t.TempDir()
+	for len(dir) < 3900 {
+		dir = filepath.Join(dir, strings.Repeat("p", 90))
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := root.WriteFile("a.txt", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	name := strings.Repeat("z", 220) + ".txt"
+	if err := root.Symlink("a.txt", name); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, syscall.ENAMETOOLONG) {
+		t.Fatalf("expected a failed link lookup, got %v", err)
+	}
+	s, closeSession := buildCodingSessionWithOpts(t, ApplyOptions{WorkDir: dir, TrustMode: true})
+	defer closeSession()
+	res := submitFS(t, s, `
+		const page = await require("fs").glob("*.txt", {maxEntries: 1});
+		return page.join() === "a.txt" && !page.complete && page.truncated === null &&
+			page.nextOffset === null && page.truncatedReason === "ioError";
+	`)
+	if res.Value != true || len(res.SourceWarnings) != 1 {
+		t.Fatalf("unverified next page: %+v", res)
+	}
+}
 
 func TestTraversalLinkCoverageWithParentSteps(t *testing.T) {
 	root := t.TempDir()

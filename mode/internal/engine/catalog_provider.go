@@ -46,7 +46,7 @@ func (c *catalogIndex) collectOperations(module int, name string, ops []modules.
 	terms := strings.Fields(q)
 	var hits []catalogHit
 	for i := start.at; i < end; i++ {
-		if c.scope.catalogCanceled() {
+		if c.canceled() {
 			return false
 		}
 		op := ops[i]
@@ -58,14 +58,22 @@ func (c *catalogIndex) collectOperations(module int, name string, ops []modules.
 			continue
 		}
 		if rank := matchRank(item, c.query, q, terms); rank > 0 {
-			hits = append(hits, catalogHit{i, rank, item.Priority, item.ID})
+			hits = append(hits, catalogHit{
+				i: i, rank: rank, priority: item.Priority, id: item.ID, status: item.Status,
+				preview: strings.Clone(trimToUTF8Bytes(item.Summary, searchPreviewBytes)),
+			})
 		}
 	}
 	// Sort references only. Never reorder provider-owned metadata or keep
 	// more than maxCatalogItems materialized operations in the VM index.
+	if c.canceled() {
+		return false
+	}
+	// Keep provider-owned metadata untouched. A stateful redactor may
+	// produce a different prefix on a second pass through the same match.
 	slices.SortFunc(hits, compareHits)
 	for j := start.skip; j < len(hits); j++ {
-		if c.scope.catalogCanceled() {
+		if c.canceled() {
 			return false
 		}
 		if len(c.items) >= maxCatalogItems {
@@ -74,7 +82,11 @@ func (c *catalogIndex) collectOperations(module int, name string, ops []modules.
 			return false
 		}
 		hit := hits[j]
-		c.items = append(c.items, modules.Capability{ID: hit.id, Module: name, Operation: c.metadata(ops[hit.i])})
+		c.seen[hit.id] = hit.rank
+		c.items = append(c.items, modules.Capability{ID: hit.id, Module: name, Operation: modules.Operation{
+			Source: ops[hit.i].Source, Name: ops[hit.i].Name, Priority: hit.priority,
+			Summary: hit.preview, Status: hit.status,
+		}})
 	}
 	if end < len(ops) {
 		c.resume(module, "op", end)

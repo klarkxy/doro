@@ -123,11 +123,14 @@ func matchRank(c modules.Capability, raw, q string, terms []string) int {
 	return 1
 }
 
-// A hit contains only the fields needed for ordering and a snapshot index.
-// Oversized providers use the same order before applying the item limit.
+const searchPreviewBytes = 240
+
+// Oversized providers also retain the public preview and normalized status.
+// The raw keyword list is no longer needed once the hit has a rank.
 type catalogHit struct {
 	i, rank, priority int
 	id                string
+	preview, status   string
 }
 
 func compareHits(a, b catalogHit) int {
@@ -145,20 +148,31 @@ func searchPage(vm *goja.Runtime, index catalogIndex, query string, offset int) 
 	terms := strings.Fields(q)
 	var matches []catalogHit
 	for i, c := range index.items {
-		if index.scope.catalogCanceled() {
-			return goja.Undefined()
+		if index.canceled() {
+			break
 		}
-		if rank := matchRank(c, query, q, terms); rank > 0 {
-			matches = append(matches, catalogHit{i, rank, c.Priority, c.ID})
+		rank := index.seen[c.ID]
+		if rank == 0 {
+			rank = matchRank(c, query, q, terms)
 		}
+		if rank > 0 {
+			matches = append(matches, catalogHit{i: i, rank: rank, priority: c.Priority, id: c.ID})
+		}
+	}
+	if !index.canceled() {
+		// Sort only hits. No need to sort the full VM catalog first.
+		slices.SortFunc(matches, compareHits)
 	}
 	if index.scope.catalogCanceled() {
 		return goja.Undefined()
 	}
-	// Sort only hits. There is no need to sort the full VM catalog first.
-	slices.SortFunc(matches, compareHits)
-	if index.scope.catalogCanceled() {
-		return goja.Undefined()
+	yielded := index.canceled()
+	if yielded {
+		// A background callback still expects a page. Do not publish
+		// incomplete rankings or advance its cursor past unscanned rows.
+		matches = nil
+		index.partial = true
+		index.next = ""
 	}
 	start := min(offset, len(matches))
 	stop := min(start+searchPageSize, len(matches))
@@ -171,7 +185,7 @@ func searchPage(vm *goja.Runtime, index catalogIndex, query string, offset int) 
 	for _, hit := range matches[start:stop] {
 		c := index.items[hit.i]
 		if index.hints != nil && c.Module == index.deepModule {
-			index.hints[c.ID] = index.start.at
+			index.hints.remember(c.ID, index.start.at)
 		}
 		row := vm.CreateObject(nil)
 		put(row, "id", c.ID)
@@ -179,7 +193,7 @@ func searchPage(vm *goja.Runtime, index catalogIndex, query string, offset int) 
 		put(row, "source", c.Source)
 		put(row, "module", c.Module)
 		put(row, "status", c.Status)
-		put(row, "summary", trimToUTF8Bytes(c.Summary, 240))
+		put(row, "summary", trimToUTF8Bytes(c.Summary, searchPreviewBytes))
 		rows = append(rows, row)
 	}
 	out := vm.CreateObject(nil)
@@ -196,7 +210,9 @@ func searchPage(vm *goja.Runtime, index catalogIndex, query string, offset int) 
 		put(out, "cursor", index.start.String())
 	}
 	hint := "Use help(match.id) for details."
-	if len(matches) == 0 {
+	if yielded {
+		hint = "Search paused for a foreground interrupt. Retry this segment."
+	} else if len(matches) == 0 {
 		hint = "No matches in this segment."
 	}
 	if stop < len(matches) {
@@ -211,7 +227,7 @@ func searchPage(vm *goja.Runtime, index catalogIndex, query string, offset int) 
 		hint += " A source is offline. Reconnect before retrying."
 	}
 	if index.incomplete {
-		hint += " A source directory is incomplete. Refresh its listing before retrying."
+		hint += " A source directory is incomplete. Index limits may omit operations. For MCP, check the module's tools() result directly."
 	}
 	put(out, "hint", hint)
 	return out
@@ -227,6 +243,10 @@ func (r *Runtime) describeCapability(js goja.String, id string) (string, bool) {
 		return "", true
 	}
 	if !ok {
+		// An unmounted capability may itself have an ID-shaped name.
+		if _, unavailable := r.unavailableCaps[strings.TrimSpace(id)]; unavailable {
+			return "", false
+		}
 		// A stale ID is not a module specifier. Avoid a second, unscoped
 		// lookup and a full module scan in ordinary string help.
 		if source, tail, _ := strings.Cut(id, ":"); source != "" {
@@ -239,7 +259,11 @@ func (r *Runtime) describeCapability(js goja.String, id string) (string, bool) {
 	detail := c.Detail
 	switch c.Source {
 	case "builtin":
-		detail = "Window global: " + c.Name
+		if strings.Contains(c.Name, ".") {
+			detail = "Object member: " + c.Name
+		} else {
+			detail = "Window global: " + c.Name
+		}
 	case "package":
 		detail = "VM startup snapshot. Confirm with require(" + jsStringLiteral(c.Module) + "); use a new VM to rescan packages."
 		if c.Detail != "" {

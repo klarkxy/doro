@@ -100,7 +100,7 @@ func (x *toolIndex) invalidate(offline bool) {
 }
 
 func indexNotice(state string) []mode.Operation {
-	msg := fmt.Sprintf("Tool directory incomplete. tools() returns a list for up to %d pages, or {tools, partial: true} if more pages remain.", maxMCPToolsPages)
+	msg := fmt.Sprintf("Tool directory incomplete. Check the module's tools() result directly. Index limits may omit tools even after refresh. tools() returns a list for up to %d pages, or {tools, partial: true} if more pages remain.", maxMCPToolsPages)
 	if state == "offline" {
 		msg = "Connection closed. Reconnect to refresh the tool directory."
 	}

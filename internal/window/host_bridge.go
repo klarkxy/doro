@@ -213,14 +213,14 @@ func (b *HostBridge) activeWindow() (*Window, error) {
 // dispatch to whichever *Window is currently attached to this HostBridge, so
 // detaching on `exit()` and re-attaching a new *Window to the same live VM works
 // seamlessly despite per-Runtime CommonJS module caching.
-func (b *HostBridge) dynamicWindowModuleExports() map[string]any {
+func (b *HostBridge) dynamicWindowModuleExports(native []string) map[string]any {
 	sessionExports := map[string]any{
 		"status": mode.NewSyncFunc("session.status", func(_ context.Context, _ []any) (any, error) {
 			w, err := b.activeWindow()
 			if err != nil {
 				return nil, err
 			}
-			return w.sessionStatus()
+			return w.sessionStatusFor(native)
 		}),
 		"history": mode.NewSyncFunc("session.history", func(_ context.Context, args []any) (any, error) {
 			w, err := b.activeWindow()
@@ -713,7 +713,7 @@ func (d *deferredWindowOverlayRegistry) LookupNative(name string) (*mode.NativeM
 	if name == internalWindowModuleName {
 		return &mode.NativeModule{
 			Name:    internalWindowModuleName,
-			Exports: d.bridge.dynamicWindowModuleExports(),
+			Exports: d.bridge.dynamicWindowModuleExports(d.native),
 		}, true
 	}
 	if name == internalWindowDoroModuleName {

@@ -329,7 +329,8 @@ func (w *Window) initStandaloneSession(incrementGen bool) error {
 	// When a registry exists, its public listing is authoritative, even if empty.
 	if w.cfg.ModeOptions.Modules == nil {
 		for _, name := range w.cfg.RegisteredModules {
-			if name != internalWindowModuleName && name != internalWindowDoroModuleName && mode.VisibleModuleName(name, w.cfg.ModeOptions.Redact) {
+			info := mode.ModuleInfo{Name: name, Kind: "native"}
+			if _, visible := mode.VisibleModuleID(info, w.cfg.ModeOptions.Redact); visible && name != internalWindowModuleName && name != internalWindowDoroModuleName {
 				catalog.native = append(catalog.native, name)
 			}
 		}

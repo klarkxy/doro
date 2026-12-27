@@ -150,3 +150,10 @@ func TestMCPIndexInvalidationWinsAgainstLateRefresh(t *testing.T) {
 		t.Fatal(data)
 	}
 }
+
+func TestMCPIndexNoticeExplainsLimits(t *testing.T) {
+	msg := indexNotice("incomplete")[0].Summary
+	if !strings.Contains(msg, "limit") || !strings.Contains(msg, "tools()") {
+		t.Fatal(msg)
+	}
+}

@@ -214,7 +214,7 @@ type Runtime struct {
 	safeGetOwnDescFn goja.Callable
 	safeOwnMemberFn  goja.Callable
 	safeOwnNamesFn   goja.Callable
-	wrapReload       goja.Callable
+	wrapRequire      goja.Callable
 	getRequireDoc    goja.Callable
 	setRequireDoc    goja.Callable
 	objectCtor       *goja.Object
@@ -289,7 +289,7 @@ func compiledSlotBootstrap() (*goja.Program, error) {
 	return slotBootstrapProg, slotBootstrapErr
 }
 
-const slotBootstrapJS = `(function(takePendingErr) {
+const slotBootstrapJS = `(function(takePendingErr, trackSettlement, subscribe) {
   const slots = Object.create(null);
   const windowGlobal = globalThis;
   const defineProp = Object.defineProperty;
@@ -328,6 +328,7 @@ const slotBootstrapJS = `(function(takePendingErr) {
     return d;
   }
 
+` + reloadThenJS + `
   function underscoreGet() {
     return underscoreVal;
   }
@@ -518,9 +519,9 @@ const slotBootstrapJS = `(function(takePendingErr) {
     if (!hasOwn(obj, key)) return null;
     const out = createObj(null);
     out.enumerable = propIsEnum(obj, key);
-    out.hasGet = lookupGetter(obj, key) !== undefined;
-    out.hasSet = lookupSetter(obj, key) !== undefined;
-    out.isAccessor = out.hasGet || out.hasSet;
+    out.getter = lookupGetter(obj, key);
+    out.setter = lookupSetter(obj, key);
+    out.isAccessor = out.getter !== undefined || out.setter !== undefined;
     if (!out.isAccessor) out.value = obj[key];
     return out;
   }
@@ -576,7 +577,10 @@ const slotBootstrapJS = `(function(takePendingErr) {
     // A native callback passed directly to Promise.then has no JS caller.
     // Keep a JS frame until the loader commits or rolls back, so Goja cannot
     // drain microtasks when an inner CommonJS wrapper returns or throws.
-    wrapReload: native => ({ reload(name) { return native(name); } }).reload
+    wrapRequire: (load, refresh) => ({
+      require(name) { return load(name); },
+      reload(name) { return refresh(name); }
+    })
   };
 })`
 
@@ -783,7 +787,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 			}
 			return vm.NewGoError(*ptr)
 		})
-		val, err := bootFactory(goja.Undefined(), takePendingErr)
+		val, err := bootFactory(goja.Undefined(), takePendingErr, vm.ToValue(r.trackSettlement), vm.ToValue(r.subscribe))
 		if err != nil {
 			initErr <- err
 			return
@@ -833,10 +837,10 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 				r.safeOwnNamesFn = fn
 			}
 		}
-		r.wrapReload, _ = goja.AssertFunction(obj.Get("wrapReload"))
+		r.wrapRequire, _ = goja.AssertFunction(obj.Get("wrapRequire"))
 		r.getRequireDoc, _ = goja.AssertFunction(obj.Get("getRequireDoc"))
 		r.setRequireDoc, _ = goja.AssertFunction(obj.Get("setRequireDoc"))
-		if r.wrapReload == nil || r.getRequireDoc == nil || r.setRequireDoc == nil {
+		if r.wrapRequire == nil || r.getRequireDoc == nil || r.setRequireDoc == nil {
 			initErr <- errors.New("missing require bootstrap helpers")
 			return
 		}
@@ -1606,10 +1610,8 @@ func (r *Runtime) recordSyntheticError(err error) {
 	})
 }
 
-// Keep internal JS helpers such as the reload wrapper out of user locations
-// for both synchronous exceptions and rejected promises.
 func (e *EvalError) setStack(frames []StackFrame) {
-	e.Stack = slices.DeleteFunc(frames, func(f StackFrame) bool { return f.Filename == bootstrapFilename })
+	e.Stack = frames
 	for _, f := range e.Stack {
 		if f.Line > 0 {
 			e.Filename, e.Line, e.Column = f.Filename, f.Line, f.Column
@@ -1675,6 +1677,14 @@ func (r *Runtime) exceptionToEvalError(defaultFile string, ex *goja.Exception) *
 		Filename: defaultFile,
 		Cause:    ex,
 	}
+	if obj, ok := ex.Value().(*goja.Object); ok && r.loop != nil && obj.ClassName() == "Error" {
+		prop := r.safeOwnPropDesc(r.loop.vm, obj, "value")
+		if value, ok := prop.value.(*goja.Object); ok && value.ExportType() == reflect.TypeFor[*moduleResolutionError]() {
+			if resolution, ok := value.Export().(*moduleResolutionError); ok {
+				ev.Cause = &moduleResolutionCause{resolution}
+			}
+		}
+	}
 	ev.setStack(r.mapStackFrames(ex.Stack()))
 	return ev
 }
@@ -1704,6 +1714,9 @@ func (r *Runtime) mapRejectedReason(defaultFile string, reason goja.Value) *Eval
 				}
 			}
 		}
+		if resolution, ok := ev.Cause.(*moduleResolutionError); ok {
+			ev.Cause = &moduleResolutionCause{resolution}
+		}
 		if stackVal, ok := safeGetProp(obj, "stack"); ok && stackVal != nil && !goja.IsUndefined(stackVal) && !goja.IsNull(stackVal) {
 			ev.setStack(r.parseJSStackString(safeValueString(stackVal)))
 		}
@@ -1712,22 +1725,30 @@ func (r *Runtime) mapRejectedReason(defaultFile string, reason goja.Value) *Eval
 	return ev
 }
 
+func (r *Runtime) sourceLine(filename string, line int) int {
+	if count, ok := r.turnLines.Load(filename); ok {
+		return mapWrapperLine(line, count.(int))
+	}
+	return line
+}
+
 func (r *Runtime) mapOneStackFrame(f goja.StackFrame) StackFrame {
 	pos := f.Position()
-	line := pos.Line
-	col := pos.Column
-	if lineCountAny, ok := r.turnLines.Load(pos.Filename); ok {
-		line = mapWrapperLine(line, lineCountAny.(int))
-	}
 	return StackFrame{
 		FuncName: f.FuncName(),
 		Filename: pos.Filename,
-		Line:     line,
-		Column:   col,
+		Line:     r.sourceLine(pos.Filename, pos.Line),
+		Column:   pos.Column,
 	}
 }
 
 func (r *Runtime) mapStackFrames(raw []goja.StackFrame) []StackFrame {
+	// Filter before counting visible frames. Goja owns the original stack,
+	// which may also be formatted later as a promise rejection.
+	internal := func(f goja.StackFrame) bool { return f.SrcName() == bootstrapFilename }
+	if slices.ContainsFunc(raw, internal) {
+		raw = slices.DeleteFunc(slices.Clone(raw), internal)
+	}
 	if len(raw) > maxStackFrames {
 		omitted := len(raw) - stackHeadFrameCount - stackTailFrameCount
 		out := make([]StackFrame, 0, stackHeadFrameCount+1+stackTailFrameCount)
@@ -1772,7 +1793,8 @@ func (r *Runtime) parseJSStackString(stackStr string) []StackFrame {
 				loc = rest[pIdx+2 : len(rest)-1]
 			}
 		}
-		if pcIdx := strings.Index(loc, "("); pcIdx != -1 {
+		pcIdx := strings.Index(loc, "(")
+		if pcIdx != -1 {
 			loc = loc[:pcIdx]
 		}
 		parts := strings.Split(loc, ":")
@@ -1787,8 +1809,9 @@ func (r *Runtime) parseJSStackString(stackStr string) []StackFrame {
 			continue
 		}
 		fname := strings.Join(parts[:len(parts)-2], ":")
-		if lineCountAny, ok := r.turnLines.Load(fname); ok {
-			ln = mapWrapperLine(ln, lineCountAny.(int))
+		ln = r.sourceLine(fname, ln)
+		if fname == bootstrapFilename {
+			continue
 		}
 		frames = append(frames, StackFrame{
 			FuncName: funcName,

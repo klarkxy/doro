@@ -161,6 +161,53 @@ func TestReloadHelpDoesNotReadModuleAccessors(t *testing.T) {
 	}
 }
 
+func TestReloadHelpAvoidsDescriptorSetters(t *testing.T) {
+	files := reloadFiles{"pkg/sub.js": `module.exports = 42`}
+	r := reloadRuntime(t, modules.NewStaticRegistry(files), modules.Limits{})
+	got := mustEval(t, r, `
+		require("pkg/sub")
+		;(() => {
+			let writes = 0
+			const fields = ["value", "writable", "get", "set", "enumerable", "configurable"]
+			const desc = Object.create(null)
+			desc.configurable = true
+			desc.set = () => { writes++ }
+			for (const key of fields) Object.defineProperty(Object.prototype, key, desc)
+			try {
+				return help("pkg/sub").includes("number") && writes === 0
+			} finally {
+				for (const key of fields) delete Object.prototype[key]
+			}
+		})()
+	`, nil)
+	if got.Value != true {
+		t.Fatal("module help invoked a descriptor setter or lost the numeric export")
+	}
+}
+
+func TestReloadHelpAvoidsLazyErrorStack(t *testing.T) {
+	files := reloadFiles{
+		"pkg/index.js": `exports.main = true`,
+		"pkg/sub.js": `
+			const err = new Error()
+			for (const key of ["name", "message"]) {
+				Object.defineProperty(err, key, {get() { reads++; return "private" }})
+			}
+			module.exports = err
+		`,
+	}
+	r := reloadRuntime(t, modules.NewStaticRegistry(files), modules.Limits{})
+	got := mustEval(t, r, `
+		globalThis.reads = 0
+		require("pkg")
+		require("pkg/sub")
+		help("pkg/sub").includes("stack: [Unreadable]") && reads === 0
+	`, nil)
+	if got.Value != true {
+		t.Fatal("subpath help materialized an Error stack or inspected the wrong export")
+	}
+}
+
 func TestReloadRetainedLocalRequireHelp(t *testing.T) {
 	files := reloadFiles{"pkg/index.js": `module.exports = require`, "pkg/data.json": `42`}
 	r := reloadRuntime(t, modules.NewStaticRegistry(files), modules.Limits{})

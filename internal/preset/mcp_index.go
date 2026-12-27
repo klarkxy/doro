@@ -100,7 +100,7 @@ func (x *toolIndex) invalidate(offline bool) {
 }
 
 func indexNotice(state string) []mode.Operation {
-	msg := "Tool directory incomplete. Refresh with the module's tools() method or reconnect."
+	msg := "Tool directory incomplete. Check the module's tools() result directly. Index limits may omit tools even after refresh."
 	if state == "offline" {
 		msg = "Connection closed. Reconnect to refresh the tool directory."
 	}

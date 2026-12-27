@@ -218,7 +218,7 @@ func searchPage(vm *goja.Runtime, index catalogIndex, query string, offset int) 
 		hint += " A source is offline. Reconnect before retrying."
 	}
 	if index.incomplete {
-		hint += " A source directory is incomplete. Refresh its listing before retrying."
+		hint += " A source directory is incomplete. Index limits may omit operations. For MCP, check the module's tools() result directly."
 	}
 	put(out, "hint", hint)
 	return out
@@ -246,7 +246,11 @@ func (r *Runtime) describeCapability(js goja.String, id string) (string, bool) {
 	detail := c.Detail
 	switch c.Source {
 	case "builtin":
-		detail = "Window global: " + c.Name
+		if strings.Contains(c.Name, ".") {
+			detail = "Object member: " + c.Name
+		} else {
+			detail = "Window global: " + c.Name
+		}
 	case "package":
 		detail = "VM startup snapshot. Confirm with require(" + jsStringLiteral(c.Module) + "); use a new VM to rescan packages."
 		if c.Detail != "" {

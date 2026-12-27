@@ -617,4 +617,19 @@ func TestRuntimeLifecycle_ReviewEdgeCases(t *testing.T) {
 	if dirRes.Value != int64(maxDirItems+1) {
 		t.Fatalf("dir(large Uint8Array).length = %#v, want %d", dirRes.Value, maxDirItems+1)
 	}
+	// Verify readOwnPropKeys also uses the bounded ClassTypedArray fast path.
+	mustEval(t, rMod, `globalThis.__bigTA = new Uint8Array(1024 * 1024); 1`, nil)
+	var gotKeys, gotTotal int
+	var gotOK bool
+	if err := rMod.Loop().RunSync(func(vm *moejs.Runtime) {
+		v := getGlobal(vm.Realm(), "__bigTA")
+		keys, total, ok := rMod.safeOwnPropKeys(vm, v.AsObject(), maxHelpItems)
+		gotKeys, gotTotal, gotOK = len(keys), total, ok
+	}); err != nil {
+		t.Fatalf("RunSync safeOwnPropKeys: %v", err)
+	}
+	if !gotOK || gotKeys != maxHelpItems || gotTotal != 1024*1024 {
+		t.Fatalf("safeOwnPropKeys(bigTA) = (len=%d, total=%d, ok=%v), want (%d, %d, true)",
+			gotKeys, gotTotal, gotOK, maxHelpItems, 1024*1024)
+	}
 }

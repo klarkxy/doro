@@ -422,22 +422,44 @@ func (r *Runtime) readOwnPropKeys(vm *moejs.Runtime, obj *moejs.Object, limit in
 	if obj == nil || isJSProxy(obj) {
 		return nil, 0, false
 	}
-	keys := obj.OwnPropertyKeys()
-	strKeys := make([]moejsengine.PropertyKey, 0, len(keys))
-	for _, k := range keys {
-		if !k.IsSymbol() && !k.IsPrivate() {
-			strKeys = append(strKeys, k)
+	// Match readOwnPropNames: avoid allocating millions of index keys for large
+	// TypedArrays when a bounded limit is requested.
+	if obj.Class() == moejsengine.ClassTypedArray && limit > 0 {
+		if elems, ok := obj.TypedArrayElements(); ok {
+			elemLen := reflect.ValueOf(elems).Len()
+			if elemLen > limit {
+				out := make([]ownPropKey, 0, min(limit, maxDirItems+1))
+				remaining := maxHelpBytes
+				for i := range limit {
+					name := strconv.Itoa(i)
+					if forHelp {
+						if len(name) > remaining {
+							break
+						}
+						remaining -= len(name)
+					}
+					out = append(out, ownPropKey{name: name, raw: moejsengine.FromGoString(name)})
+				}
+				return out, elemLen, true
+			}
 		}
 	}
-	total := len(strKeys)
-	n := total
-	if limit > 0 && n > limit {
-		n = limit
+	keys := obj.OwnPropertyKeys()
+	outCap := len(keys)
+	if limit > 0 && outCap > limit {
+		outCap = limit
 	}
-	out := make([]ownPropKey, 0, min(n, maxDirItems+1))
+	out := make([]ownPropKey, 0, min(outCap, maxDirItems+1))
 	remaining := maxHelpBytes
-	for i := range n {
-		k := strKeys[i]
+	total := 0
+	for _, k := range keys {
+		if k.IsSymbol() || k.IsPrivate() {
+			continue
+		}
+		total++
+		if limit > 0 && len(out) >= limit {
+			continue
+		}
 		var raw *moejsengine.String
 		if k.IsString() {
 			raw = k.String()

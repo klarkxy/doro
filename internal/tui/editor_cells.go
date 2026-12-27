@@ -14,27 +14,49 @@ import (
 // readline v1.16.2 narrows the display column to int16 in refreshColor,
 // even on a throwaway paint. Hide fitted tabs from its *moji.Tab assertion
 // so it cannot replace a valid tab stop with a negative slice offset.
-type fittedTab struct{ readline.Moji }
+type fittedTab struct {
+	readline.Moji
+	base *moji.Tab
+}
 
-// StringToMoji can fold a tab into the base of a joined or modified
-// character. Its other components are raw code points.
-func baseTab(m readline.Moji) *moji.Tab {
+// Only the base tab has a tab stop. After a joiner, a tab is a raw
+// zero-column code point, even when the base is an ordinary character.
+func cellTabs(m readline.Moji) (base *moji.Tab, hasTab bool) {
 	for {
 		switch v := m.(type) {
 		case fittedTab:
-			m = v.Moji
+			return v.base, true
 		case moji.ZeroWidthJoinSequence:
+			hasTab = hasTab || v[1] == moji.RawCodePoint('\t')
 			m = v[0]
 		case moji.ModifierSequence:
 			m = v[0]
 		case moji.VariationSequence:
 			m = v[0]
 		case *moji.Tab:
-			return v
+			return v, true
 		default:
-			return nil
+			return nil, hasTab
 		}
 	}
+}
+
+// Both the editor and search can pass column 32767. Narrow only the
+// remainder at the four-column tab stop, never the absolute column.
+func fitTab(m readline.Moji, column int) (readline.Moji, bool) {
+	tab, hasTab := cellTabs(m)
+	if !hasTab {
+		return m, false
+	}
+	if _, fitted := m.(fittedTab); !fitted {
+		m = fittedTab{m, tab}
+	}
+	if tab == nil {
+		return m, false
+	}
+	before := tab.Width()
+	tab.SetPosition(int16(column % 4))
+	return m, tab.Width() != before
 }
 
 func (m fittedTab) PrintTo(w io.Writer) {
@@ -51,8 +73,11 @@ func (m fittedTab) PrintTo(w io.Writer) {
 	// Expand the tab in the rendered copy, keeping their cursor escapes.
 	var rendered strings.Builder
 	m.Moji.PrintTo(&rendered)
-	spaces := strings.Repeat(" ", int(baseTab(m).Width()))
-	io.WriteString(w, strings.ReplaceAll(rendered.String(), "\t", spaces))
+	text := strings.ReplaceAll(rendered.String(), "\u200d\t", "\u200d")
+	if m.base != nil && strings.ContainsRune(text, '\t') {
+		text = strings.Replace(text, "\t", strings.Repeat(" ", int(m.base.Width())), 1)
+	}
+	io.WriteString(w, text)
 }
 
 // Coloring.Init runs before refreshColor walks newly created cells, even

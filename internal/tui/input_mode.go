@@ -63,6 +63,7 @@ func (m inputMode) prepare(text string) (string, InputClassification) {
 type lineInputKey struct{}
 
 type lineInput struct {
+	prompt   *inputPrompt
 	mode     inputMode
 	first    bool
 	readline *ReadlineEditor
@@ -81,7 +82,7 @@ func (m inputMode) readInput(ctx context.Context, ed LineEditor, primary, cont s
 
 func (input *lineInput) collect(ctx context.Context, ed LineEditor, primary, cont string) (text string, switchTo inputMode, err error) {
 	m := input.mode
-	if m != "" {
+	if m != "" || input.prompt != nil {
 		ctx = context.WithValue(ctx, lineInputKey{}, input)
 	}
 	var buf strings.Builder
@@ -138,27 +139,33 @@ func (input *lineInput) remember(ed LineEditor, text string) {
 // Supersession cancels one read, not the window's root context.
 var errPromptSuperseded = fmt.Errorf("tui: prompt superseded: %w", context.Canceled)
 
+// Each new prompt has a distinct identity. Readline checks it atomically
+// while holding the editor lock, since history takes inputMu before that lock.
 type inputPrompt struct {
-	generation uint64
-	mode       inputMode
-	turn       <-chan struct{}
+	owner *TUI
+	mode  inputMode
+	turn  <-chan struct{}
+
+	// Only accessed under the window's ReadlineEditor.mu.
+	firstKey string
 }
 
-func (t *TUI) beginPrompt(ctx context.Context) (inputPrompt, error) {
+func (t *TUI) beginPrompt(ctx context.Context) (*inputPrompt, error) {
 	t.inputMu.Lock()
 	defer t.inputMu.Unlock()
 	// BorrowFloor can detach a callback before it reaches the editor.
 	if err := ctx.Err(); err != nil {
-		return inputPrompt{}, err
+		return nil, err
 	}
-	t.promptGeneration++
-	return inputPrompt{generation: t.promptGeneration, mode: t.inputMode, turn: t.interrupts.currentTurn()}, nil
+	p := &inputPrompt{owner: t, mode: t.inputMode, turn: t.interrupts.currentTurn()}
+	t.promptGeneration.Store(p)
+	return p, nil
 }
 
 // Called under inputMu before applying a read to history, mode or the turn.
 // An expired tool can still own the terminal while its Agent turn is live.
-func (t *TUI) promptErrorLocked(ctx context.Context, p inputPrompt, err error) error {
-	if p.generation != t.promptGeneration {
+func (t *TUI) promptErrorLocked(ctx context.Context, p *inputPrompt, err error) error {
+	if t.promptGeneration.Load() != p {
 		return errPromptSuperseded
 	}
 	if errors.Is(err, ErrInterrupted) && p.turn != nil {
@@ -174,12 +181,16 @@ func (t *TUI) promptErrorLocked(ctx context.Context, p inputPrompt, err error) e
 	return err
 }
 
-// readSubmission is shared by the top-level prompt and user.ask replies.
 func (t *TUI) readSubmission(ctx context.Context, depth int) (string, InputClassification, error) {
 	p, err := t.beginPrompt(ctx)
 	if err != nil {
 		return "", InputClassification{}, err
 	}
+	return t.readPrompt(ctx, p, depth)
+}
+
+// readPrompt is shared by the top-level prompt and user.ask replies.
+func (t *TUI) readPrompt(ctx context.Context, p *inputPrompt, depth int) (string, InputClassification, error) {
 	for {
 		label := t.actor
 		if p.mode != "" {
@@ -188,7 +199,7 @@ func (t *TUI) readSubmission(ctx context.Context, depth int) (string, InputClass
 		theme, _, _, _, _, _, _ := t.renderer.snapshot()
 		primary := FormatPromptForRole(label, depth, true, theme)
 		cont := FormatContPrompt(label, depth, theme)
-		input := lineInput{mode: p.mode}
+		input := lineInput{mode: p.mode, prompt: p}
 		text, next, err := input.collect(ctx, t.editor, primary, cont)
 		code, cls := p.mode.prepare(text)
 

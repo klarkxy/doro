@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"slices"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -109,6 +110,94 @@ func TestPromptInterruptAfterToolTimeout(t *testing.T) {
 			t.Fatalf("interrupt = %+v, history = %q", out, ed.History())
 		}
 	})
+}
+
+// Hold the first physical key read across a tool deadline. The second
+// user.ask has already announced its question but cannot lock readline yet.
+func TestPromptRetryAfterToolTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		draft, keys []string
+		newTurn     bool
+	}{
+		{"interrupt", []string{"old draft"}, []string{keys.CtrlC}, false},
+		{"toggle", nil, []string{keys.CtrlUnderbar, "exit(7)", keys.Enter}, false},
+		{"toggle after continuation", []string{"1 +", keys.Enter, "2"}, []string{keys.CtrlUnderbar, "exit(7)", keys.Enter}, false},
+		{"command", []string{"old draft"}, []string{".", "m", "o", "d", "e", " ", "a", "i", keys.Enter, "exit(7)", keys.Enter}, false},
+		{"stale interrupt", nil, []string{keys.CtrlC, "42", keys.Enter}, true},
+		{"stale toggle", nil, []string{keys.CtrlUnderbar, "42", keys.Enter}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				waiting, retry := make(chan struct{}), make(chan struct{})
+				pilot := &auto.Pilot{Text: slices.Concat(tc.draft, tc.keys)}
+				pilot.OnGetKey = func(p *auto.Pilot) error {
+					if len(p.Text) == len(tc.keys) {
+						close(waiting)
+						<-retry
+					}
+					return nil
+				}
+				ed := NewReadlineEditor(ReadlineConfig{Writer: io.Discard, Tty: pilot})
+				defer ed.Close()
+				resume := sync.OnceFunc(func() { close(retry) })
+				// Signal at the LineEditor boundary, before taking the editor lock.
+				wrapped := &promptEditor{read: func(ctx context.Context, prompt string) (string, error) {
+					select {
+					case <-waiting:
+						resume()
+					default:
+					}
+					return ed.ReadLine(ctx, prompt)
+				}}
+				ui := New(Config{Editor: wrapped, HasModel: true, Stdout: io.Discard, Stderr: io.Discard})
+				defer ui.Close()
+				turn, finish := ui.InterruptController().BeginExecution(t.Context(), nil)
+				defer finish()
+				tool, cancel := context.WithTimeout(turn, time.Second)
+				defer cancel()
+				done := make(chan error, 1)
+				go func() {
+					_, _, err := ui.PromptAnswer(tool, "doro", 2, "first?", false)
+					done <- err
+				}()
+				<-waiting
+				<-tool.Done()
+				if tc.newTurn {
+					finish()
+					turn, finish = ui.InterruptController().BeginExecution(t.Context(), nil)
+					defer finish()
+				}
+				raw, cls, err := ui.PromptAnswer(turn, "doro", 2, "again?", false)
+				if old := <-done; !errors.Is(old, context.Canceled) {
+					t.Fatalf("expired prompt returned %v", old)
+				}
+				if tc.newTurn {
+					if err != nil || turn.Err() != nil || raw != "42" || cls.Kind != InputCode || !slices.Equal(wrapped.history, []string{"42"}) {
+						t.Fatalf("new turn = %q, %+v, %v, turn = %v, history = %q", raw, cls, err, turn.Err(), wrapped.history)
+					}
+					return
+				}
+				if len(wrapped.history) != 0 || len(ed.History()) != 0 || len(pilot.Text) != 0 {
+					t.Fatalf("JS history %q / %q, keys left %q", wrapped.history, ed.History(), pilot.Text)
+				}
+				if tc.keys[0] == keys.CtrlC {
+					if !errors.Is(err, ErrInterrupted) || !errors.Is(turn.Err(), context.Canceled) || ed.aiHistory.Len() != 0 {
+						t.Fatalf("retry interrupt = %v, turn = %v, AI entries = %d", err, turn.Err(), ed.aiHistory.Len())
+					}
+					time.Sleep(time.Second)
+					if out := finish(); !out.SoftInterrupted || out.HardDestroyed {
+						t.Fatalf("interrupt = %+v", out)
+					}
+					return
+				}
+				if err != nil || raw != "// exit(7)" || cls.CommentText != "exit(7)" || ui.inputMode != aiInput ||
+					ed.aiHistory.Len() != 1 || ed.aiHistory.At(0) != "exit(7)" || turn.Err() != nil {
+					t.Fatalf("retry = %q, %+v, %v, mode = %v, AI entries = %d, turn = %v", raw, cls, err, ui.inputMode, ed.aiHistory.Len(), turn.Err())
+				}
+			})
+		})
+	}
 }
 
 func TestPromptStaleInterruptCannotCancelAnotherReadOrTurn(t *testing.T) {

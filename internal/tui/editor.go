@@ -101,10 +101,6 @@ func NewReadlineEditor(cfg ReadlineConfig) *ReadlineEditor {
 
 // ReadLine displays prompt and reads a line using go-readline-ny.
 func (e *ReadlineEditor) ReadLine(ctx context.Context, prompt string) (string, error) {
-	if input, ok := ctx.Value(lineInputKey{}).(*lineInput); ok {
-		input.readline = e
-		return e.readLine(ctx, prompt, input.mode, input.first)
-	}
 	return e.readLine(ctx, prompt, "", false)
 }
 
@@ -123,6 +119,19 @@ func (e *ReadlineEditor) readLine(ctx context.Context, prompt string, mode input
 	// A detached prompt may have been waiting for the previous editor read.
 	if err := ctx.Err(); err != nil {
 		return "", err
+	}
+	if input, ok := ctx.Value(lineInputKey{}).(*lineInput); ok {
+		input.readline = e
+		mode, first = input.mode, input.first
+		if p := input.prompt; p != nil {
+			if p.owner.promptGeneration.Load() != p {
+				return "", errPromptSuperseded
+			}
+			e.editor.Init()
+			tty := e.editor.Tty
+			e.editor.Tty = promptKeys{Tty: tty, prompt: p, ctx: ctx}
+			defer func() { e.editor.Tty = tty }()
+		}
 	}
 	if mode == aiInput {
 		// Keep raw questions out of executable JS history.
@@ -162,6 +171,34 @@ func (e *ReadlineEditor) readLine(ctx context.Context, prompt string, mode input
 		return "", ErrInterrupted
 	}
 	return line, err
+}
+
+// GetKey has no cancellation API. When a timed-out tool is still waiting
+// for a key, hand just that key to its replacement before readline can edit
+// the old draft. The editor lock serializes both reads, including firstKey.
+type promptKeys struct {
+	ttyadapter.Tty
+	prompt *inputPrompt
+	ctx    context.Context
+}
+
+func (k promptKeys) GetKey() (string, error) {
+	p := k.prompt
+	if p.owner.promptGeneration.Load() != p {
+		return "", errPromptSuperseded
+	}
+	if key := p.firstKey; key != "" {
+		p.firstKey = ""
+		return key, nil
+	}
+	key, err := k.Tty.GetKey()
+	if next := p.owner.promptGeneration.Load(); next != p {
+		if err == nil && k.ctx.Err() != nil && p.turn == next.turn {
+			next.firstKey = key
+		}
+		return "", errPromptSuperseded
+	}
+	return key, err
 }
 
 // AddHistory appends entry to the interactive history list.

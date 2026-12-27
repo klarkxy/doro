@@ -199,6 +199,25 @@ func (s *jsonResultState) addString(str string) bool {
 	return true
 }
 
+func (s *jsonResultState) addKey(key string, index int) bool {
+	// Colon and (except for the first member) comma.
+	sep := 1
+	if index > 0 {
+		sep++
+	}
+	if !s.addBytes(sep) || !s.addString(key) {
+		return false
+	}
+	// A redactor can rename the key. Otherwise its escapes are unavoidable,
+	// even when they belong to a sibling we have not yet visited.
+	if s.samplePreviews && s.needsMarshal && (s.sampler == nil || s.sampler.rt.redact == nil) &&
+		len(takeJSONText(key, len(key), false)) != len(key) {
+		quoted, _ := json.Marshal(key)
+		return s.addBytes(len(quoted) - len(key) - 2)
+	}
+	return true
+}
+
 func (s *jsonResultState) convert(v goja.Value, depth int) (any, bool) {
 	if v == nil || goja.IsUndefined(v) {
 		return nil, false
@@ -297,20 +316,25 @@ func (s *jsonResultState) convertObject(obj *goja.Object, depth int) (any, bool)
 		if rawLen < 0 {
 			return nil, false
 		}
-		// With both brackets charged, each element needs a digit and
-		// a comma except the first. Avoid getters on a guaranteed miss.
-		if rawLen > int64(s.maxBytes) || s.samplePreviews && rawLen > int64((s.maxBytes-s.usedBytes+1)/2) {
+		if rawLen > int64(s.maxBytes) {
 			s.oversized = true
+			return nil, false
+		}
+		n := int(rawLen)
+		// Charge commas and one digit per entry up front. Release only the
+		// current digit so nested containers cannot spend their siblings' room.
+		if s.samplePreviews && n > 0 && (!s.addBytes(n) || !s.addBytes(n-1)) {
 			return nil, false
 		}
 
 		s.visiting[obj] = struct{}{}
 		defer delete(s.visiting, obj)
 
-		n := int(rawLen)
 		arr := make([]any, 0, min(n, 256))
 		for i := range n {
-			if i > 0 && !s.addBytes(1) {
+			if s.samplePreviews {
+				s.usedBytes--
+			} else if i > 0 && !s.addBytes(1) {
 				return nil, false
 			}
 			elemVal, err := safeGetPropErr(obj, strconv.Itoa(i))
@@ -344,30 +368,25 @@ func (s *jsonResultState) convertObject(obj *goja.Object, depth int) (any, bool)
 			return nil, false
 		}
 		if s.samplePreviews {
-			// Charge the smallest possible value for every key before
-			// invoking any getter. The first key does not need a comma.
-			room := s.maxBytes - s.usedBytes + 1
-			for _, k := range keys {
+			// Reserve every key and a one-digit value before reading any
+			// properties. The same reservation survives recursive conversion.
+			for i, k := range keys {
 				if s.sampler != nil && s.sampler.ambiguousKey(obj, k) {
 					s.oversized = true
 					return nil, false
 				}
-				if len(k) > room-5 { // ,"":0 plus the key itself
-					s.oversized = true
+				if !s.addBytes(1) || !s.addKey(k, i) {
 					return nil, false
 				}
-				room -= len(k) + 5
 			}
 		}
 		// A result with many keys can exceed the byte budget after just
 		// a few properties. Avoid reserving a full map before we know.
 		out := make(map[string]any, min(len(keys), (s.maxBytes-s.usedBytes)/4))
 		for i, k := range keys {
-			sep := 1
-			if i > 0 {
-				sep++
-			}
-			if !s.addBytes(sep) || !s.addString(k) {
+			if s.samplePreviews {
+				s.usedBytes--
+			} else if !s.addKey(k, i) {
 				return nil, false
 			}
 			propVal, err := safeGetPropErr(obj, k)

@@ -159,40 +159,6 @@ func (l *EventLoop) popAsyncScope() {
 	l.mu.Unlock()
 }
 
-// A native Promise subscriber owns its resolver. Run consecutive callbacks
-// of one turn in a single drain: synchronous then lookups precede siblings,
-// while thenable calls wait until all those siblings have returned.
-type reactionJob struct {
-	scope  asyncScope
-	invoke func(goja.FunctionCall) goja.Value
-	value  goja.Value
-}
-
-func (l *EventLoop) runReactions(vm *goja.Runtime) {
-	origin := l.reactionJobs[0].scope
-	n := 1
-	for n < len(l.reactionJobs) && l.reactionJobs[n].scope == origin {
-		n++
-	}
-	batch := l.reactionJobs[:n]
-	l.reactionJobs = l.reactionJobs[n:]
-	defer clear(batch)
-	l.withAsyncScope(origin, func() {
-		drain, _ := goja.AssertFunction(vm.ToValue(func(goja.FunctionCall) goja.Value {
-			for _, job := range batch {
-				if l.currentScopeCanceled() {
-					break
-				}
-				l.invokeReaction(job.invoke, goja.FunctionCall{This: goja.Undefined(), Arguments: []goja.Value{job.value}})
-			}
-			return goja.Undefined()
-		}))
-		if _, err := drain(goja.Undefined()); err != nil {
-			panic(err)
-		}
-	})
-}
-
 // Only bootstrap closures cross this boundary. Calling the exported JS
 // closure avoids recursively draining unrelated reactions in the same batch.
 func (l *EventLoop) guardReaction(call goja.FunctionCall) goja.Value {
@@ -206,20 +172,14 @@ func (l *EventLoop) guardReaction(call goja.FunctionCall) goja.Value {
 			return l.pendingPromise()
 		}
 		n := len(l.asyncStack)
-		origin := l.execScope
-		if owned && n != 0 && (l.asyncStack[n-1].prevExec != origin || len(l.reactionJobs) != 0) {
-			value := args.Argument(0)
-			l.reactionJobs = append(l.reactionJobs, reactionJob{scope: origin, invoke: invoke, value: value})
-			return goja.Undefined()
-		}
 		if !owned && n != 0 {
 			l.asyncStack[n-1].nativeResolver = true
 		}
-		return l.invokeReaction(invoke, args)
+		return l.invokeReaction(invoke, args, owned && l.sharedBatch)
 	})
 }
 
-func (l *EventLoop) invokeReaction(invoke func(goja.FunctionCall) goja.Value, args goja.FunctionCall) (result goja.Value) {
+func (l *EventLoop) invokeReaction(invoke func(goja.FunctionCall) goja.Value, args goja.FunctionCall, markScope bool) (result goja.Value) {
 	defer func() {
 		if p := recover(); p != nil {
 			if _, interrupted := p.(*goja.InterruptedError); !interrupted || !l.consumeReactionInterrupt() {
@@ -232,23 +192,36 @@ func (l *EventLoop) invokeReaction(invoke func(goja.FunctionCall) goja.Value, ar
 	}()
 	// Restore the VM stacks at this reaction boundary even on interrupt.
 	// Ordinary throws must reach goja's own rejection path unchanged.
-	if ex := l.vm.Try(func() { result = invoke(args) }); ex != nil {
+	if ex := l.vm.Try(func() {
+		// Keep the handler and synchronous resolution in their native queue
+		// position. Goja skips the tracker for thenable jobs, so mark the
+		// registering scope before either can enqueue one in a shared drain.
+		// The marker itself must be inside the same interrupt boundary.
+		if markScope {
+			l.markResolverScope()
+		}
+		result = invoke(args)
+	}); ex != nil {
 		panic(ex)
 	}
 	return result
 }
 
 func (l *EventLoop) hasContinuations() bool {
-	return len(l.reactionJobs) != 0 || len(l.awaitJobs) != 0
+	return len(l.awaitJobs) != 0
 }
 
 // A native thenable can call a host and enqueue another thenable before
 // returning. Carry its scope across this observable callback boundary.
 func (l *EventLoop) markHostContinuation() {
 	if l.sharedBatch && len(l.asyncStack) == 0 && l.execScope.hosts != nil && l.enterResolver != nil {
-		l.enterResolver(goja.FunctionCall{This: goja.Undefined()})
-		l.lastSubscription.resolver = true
+		l.markResolverScope()
 	}
+}
+
+func (l *EventLoop) markResolverScope() {
+	l.enterResolver(goja.FunctionCall{This: goja.Undefined()})
+	l.lastSubscription.resolver = true
 }
 
 func (l *EventLoop) pendingPromise() goja.Value {

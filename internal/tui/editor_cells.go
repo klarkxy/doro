@@ -43,7 +43,16 @@ func (m fittedTab) PrintTo(w io.Writer) {
 		m.WriteTo(w)
 		return
 	}
-	m.Moji.PrintTo(w)
+	if tab, ok := m.Moji.(*moji.Tab); ok {
+		tab.PrintTo(w)
+		return
+	}
+	// Modifier and variation sequences call WriteTo on their base.
+	// Expand the tab in the rendered copy, keeping their cursor escapes.
+	var rendered strings.Builder
+	m.Moji.PrintTo(&rendered)
+	spaces := strings.Repeat(" ", int(baseTab(m).Width()))
+	io.WriteString(w, strings.ReplaceAll(rendered.String(), "\t", spaces))
 }
 
 // Coloring.Init runs before refreshColor walks newly created cells, even

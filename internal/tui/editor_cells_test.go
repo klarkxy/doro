@@ -191,3 +191,40 @@ func TestReadlineLongJoinedTab(t *testing.T) {
 		t.Fatalf("joined tab: len=%d, err=%v, missing or incorrect expansion", len(got), err)
 	}
 }
+
+func enableTabSequences(t *testing.T) {
+	t.Helper()
+	modifiers, variations := moji.ModifierSequenceOk, moji.VariationSequenceOk
+	moji.ModifierSequenceOk, moji.VariationSequenceOk = true, true
+	t.Cleanup(func() {
+		moji.ModifierSequenceOk, moji.VariationSequenceOk = modifiers, variations
+	})
+}
+
+func TestReadlineModifiedTabOutput(t *testing.T) {
+	enableTabSequences(t)
+	for _, suffix := range []string{"🏻", "\ufe0f", "🏻\ufe0f"} {
+		input := "x\t" + suffix + "let"
+		var out bytes.Buffer
+		p := &resizePilot{}
+		p.Width, p.Text = 3, []string{input, keys.Enter}
+		p.OnGetKey = func(pilot *auto.Pilot) error {
+			if pilot.Text[0] == keys.Enter {
+				out.Reset()
+				p.resize(80, 24)
+				if strings.ContainsRune(out.String(), '\t') ||
+					!strings.Contains(out.String(), "   "+suffix) ||
+					!strings.Contains(out.String(), DefaultTheme(true).Keyword+"let") {
+					t.Errorf("incorrect tab expansion or highlighting for %q: %q", suffix, out.String())
+				}
+			}
+			return nil
+		}
+		ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p, Color: true})
+		got, err := ed.ReadLine(t.Context(), "user > ")
+		ed.Close()
+		if err != nil || got != input {
+			t.Fatalf("got %q, err=%v, want %q", got, err, input)
+		}
+	}
+}

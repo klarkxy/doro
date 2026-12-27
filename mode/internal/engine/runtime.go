@@ -509,22 +509,14 @@ const slotBootstrapJS = `(function(takePendingErr) {
     out.len = n;
     return out;
   }
-  // Goja's size and forEach format an invalid receiver via toStringTag.
-  // Its entries intrinsic checks the internal slot without reading the
-  // receiver's properties. Only call the captured size accessor after that.
-  function collectionSize(proto) {
-    const entries = uncurryThis(proto.entries);
-    const size = uncurryThis(lookupGetter(proto, "size"));
-    return function(obj) {
-      entries(obj);
-      return size(obj);
-    };
-  }
   // RegExp.prototype.toString and .flags both consult configurable
   // properties. Capture the individual intrinsic readers once instead.
   const reSource = uncurryThis(lookupGetter(RegExp.prototype, "source"));
-  const reFlags = ["global", "ignoreCase", "multiline", "dotAll", "unicode", "sticky"]
-    .map(key => uncurryThis(lookupGetter(RegExp.prototype, key)));
+  const reFlags = ["global", "ignoreCase", "multiline", "dotAll", "unicode", "sticky"];
+  // Avoid an extra callback frame during low-stack initialization.
+  for (let i = 0; i < reFlags.length; i++) {
+    reFlags[i] = uncurryThis(lookupGetter(RegExp.prototype, reFlags[i]));
+  }
   function regexpParts(obj) {
     const parts = createObj(null);
     parts.source = reSource(obj);
@@ -614,8 +606,8 @@ const slotBootstrapJS = `(function(takePendingErr) {
     recordError: recordError,
     listHistory: listHistory,
     regexpParts: regexpParts,
-    mapSize: collectionSize(Map.prototype),
-    setSize: collectionSize(Set.prototype),
+    mapSize: lookupGetter(Map.prototype, "size"),
+    setSize: lookupGetter(Set.prototype, "size"),
     safeGetOwnDesc: safeGetOwnDesc,
     safeOwnNames: safeOwnNames
   };

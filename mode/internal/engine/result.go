@@ -898,7 +898,11 @@ func (f *previewFormatter) writeCollection(obj *goja.Object, depth int, isMap bo
 	}
 	var size int64
 	if f.rt.samplePreviews {
-		v, err := safeCallCallable(getSize, goja.Undefined(), obj)
+		if !isPreviewCollection(obj, isMap) {
+			f.writeStr("[Object]")
+			return
+		}
+		v, err := safeCallCallable(getSize, obj)
 		if err != nil || !goja.IsNumber(v) {
 			f.writeStr("[Object]")
 			return

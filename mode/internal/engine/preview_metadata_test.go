@@ -168,3 +168,35 @@ func TestEmptyAccessorWithDescriptorNames(t *testing.T) {
 		})
 	}
 }
+
+func TestSampledImitationCollectionsSkipStackHooks(t *testing.T) {
+	for _, expr := range []string{"Object.create(Map.prototype)", "Object.create(Set.prototype)", "Object.setPrototypeOf([undefined], Set.prototype)"} {
+		r, err := NewRuntime(RuntimeOptions{SamplePreviews: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		got := mustEval(t, r, `let reads=0;
+			const fake = `+expr+`, orig=Promise.prototype.then;
+			Promise.prototype.then = function(done) {
+				Promise.prototype.then = orig;
+				Object.defineProperty(done, "name", {get(){reads++; fake.changed=true; return "hook"}});
+				done(fake);
+			}; 1`, nil)
+		state := mustEval(t, r, `[reads, !!fake.changed].join(",")`, nil)
+		if state.Value != "0,false" || got.Value != "[Object]" {
+			t.Errorf("%s live=%v preview=%v", expr, state.Value, got.Value)
+		}
+	}
+}
+
+func TestPreviewBootstrapSmallStack(t *testing.T) {
+	for _, sample := range []bool{false, true} {
+		r, err := NewRuntime(RuntimeOptions{SamplePreviews: sample, MaxCallStackSize: 2})
+		if err != nil {
+			t.Errorf("sample=%v: %v", sample, err)
+			continue
+		}
+		r.Close()
+	}
+}

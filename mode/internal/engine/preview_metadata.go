@@ -2,6 +2,7 @@ package engine
 
 import (
 	"math"
+	"reflect"
 	"strings"
 
 	"github.com/dop251/goja"
@@ -101,4 +102,15 @@ func (f *previewFormatter) regexpText(obj *goja.Object) string {
 		text = trimToUTF8Bytes(f.rt.redact(text), f.previewLimit())
 	}
 	return "/" + text + "/" + parts.Get("flags").String()
+}
+
+// Goja's Map and Set have class Object and distinct export types. Arrays
+// share Set's export type, so check both without exporting any entries.
+// Even a caught receiver TypeError can read user-defined stack frame names.
+func isPreviewCollection(obj *goja.Object, isMap bool) bool {
+	want := reflect.TypeFor[[]any]()
+	if isMap {
+		want = reflect.TypeFor[[][2]any]()
+	}
+	return obj.ClassName() == "Object" && obj.ExportType() == want
 }

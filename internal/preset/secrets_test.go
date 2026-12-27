@@ -680,3 +680,55 @@ func TestPreviewEdgesWithoutTextOrScrubber(t *testing.T) {
 		}
 	}
 }
+
+func TestPreviewEdgesRedactLiteralsFormedByMasks(t *testing.T) {
+	const inner = "synthetic-inner-value"
+	const outer = "abcd***efgh"
+	s := NewSecretScrubber(inner, outer)
+	field := "visible-abcd" + inner + "efgh-end"
+	want := s.Redact(field)
+	if want != "visible-***-end" {
+		t.Fatal(want)
+	}
+	guard := strings.Repeat(".", s.MaxSecretLen()-1)
+	for _, tail := range []bool{false, true} {
+		text := field + guard
+		if tail {
+			text = guard + field
+		}
+		if got, masked := s.RedactPreviewEdge(text, tail); !masked || got != want {
+			t.Fatalf("tail=%t got %q masked=%t, want %q", tail, got, masked, want)
+		}
+	}
+}
+
+func TestOverlappingPreviewKeepsAdjacentMasks(t *testing.T) {
+	const a, b = "synthetic-A", "synthetic-B"
+	s := NewSecretScrubber(a, b)
+	const text = "start-" + a + b + "-end"
+	want := s.Redact(text)
+	if got := s.RedactOverlapping(text); got != want {
+		t.Fatalf("adjacent masks: got %q, want %q", got, want)
+	}
+	guard := strings.Repeat(".", s.MaxSecretLen()-1)
+	if got, changed := s.RedactPreviewEdge(guard+text, true); !changed || got != want {
+		t.Fatalf("adjacent masks in suffix: got %q changed=%v, want %q", got, changed, want)
+	}
+}
+
+func TestPreviewBoundsDeepMaskCascades(t *testing.T) {
+	s := NewSecretScrubber("synthetic-key", "***aaaaa")
+	if got := s.RedactOverlapping("synthetic-key" + strings.Repeat("a", 50000)); got != SecretMask {
+		t.Fatalf("deep cascade left %d bytes", len(got))
+	}
+}
+
+func BenchmarkRedactSparseField(b *testing.B) {
+	const key = "synthetic-key"
+	s := NewSecretScrubber(key, "unmatched-key")
+	text := key + strings.Repeat("x", 1<<20)
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = s.RedactOverlapping(text)
+	}
+}

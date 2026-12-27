@@ -168,3 +168,104 @@ func TestMCPPreviewSecretWindowBoundaries(t *testing.T) {
 		})
 	}
 }
+
+func TestMCPPreviewOverlappingLiterals(t *testing.T) {
+	const budget = 128
+	const left, shared, right = "LEFT", "SYNTHETIC", "RIGHT"
+	const overlap = left + shared + right
+	const inner = "synthetic-inner-value"
+	const edge = overlap + "/ABCD" + inner + "EFGH"
+	srv, err := New(Config{TrustMode: true, DisableArchive: true, MaxResultBytes: budget,
+		Secrets: preset.NewSecretScrubber(left+shared, shared+right, inner, "ABCD***EFGH"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs, _, closeClient := connectTestClient(t, srv)
+	defer closeClient()
+	for _, tc := range []struct {
+		name, middle string
+	}{
+		{"whole", strings.Repeat("x", 500)},
+		{"windows", strings.Repeat("x", 10000)},
+		// Fits the raw budget and only overflows after escaping.
+		{"encoded", strings.Repeat("&", 20)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := "start-" + edge + tc.middle + edge + "-end"
+			if tc.name == "encoded" && len(source)+2 > budget {
+				t.Fatal("fixture no longer reaches encoded overflow")
+			}
+			res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: RunCodeToolName, Arguments: map[string]any{
+				"session": tc.name, "code": "inputs.source", "inputs": map[string]any{"source": source},
+			}})
+			if err != nil || res.IsError {
+				t.Fatalf("run_code failed: %v (%v)", res, err)
+			}
+			out := decodeRunCodeOutput(t, res)
+			wire, err := json.Marshal([]any{res.Content, res.StructuredContent})
+			result, _ := json.Marshal(out.Result)
+			p, ok := out.Result.(string)
+			if err != nil || !ok || !out.Truncated || !out.Preview || len(result) > budget ||
+				!strings.HasPrefix(p, "start-***/***") || !strings.HasSuffix(p, "***/***-end") ||
+				!strings.Contains(out.Notice, "offsets unavailable") {
+				t.Fatalf("unexpected sample: %s (%v)", wire, err)
+			}
+			for _, residue := range []string{left, shared, right, "ABCD", "EFGH"} {
+				if strings.Contains(string(wire), residue) {
+					t.Fatalf("leaked %q: %s", residue, wire)
+				}
+			}
+			next, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: RunCodeToolName, Arguments: map[string]any{
+				"session": tc.name, "code": "_1 === inputs.source", "inputs": map[string]any{"source": source},
+			}})
+			if err != nil || next.IsError || decodeRunCodeOutput(t, next).Result != true {
+				t.Fatalf("live source changed: %v (%v)", next, err)
+			}
+		})
+	}
+}
+
+func TestMCPPreviewCascadingMasks(t *testing.T) {
+	const raw = "synthetic-key"
+	// The middle mask creates a longer literal that sorts before it.
+	// The second field forms two matches sharing the bytes between masks.
+	const edge = "LEFTabc" + raw + "deRIGHT/START" + raw + "uv" + raw + "FINAL"
+	srv, err := New(Config{TrustMode: true, DisableArchive: true, MaxResultBytes: 128,
+		Secrets: preset.NewSecretScrubber(raw, "abc***de", "LEFT***RIGHT", "START***uv", "uv***FINAL"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	for _, middle := range []string{"/", strings.Repeat("x", 10000)} {
+		_, out, err := srv.handleRunCode(t.Context(), nil, RunCodeInput{
+			Code:   "console.log(inputs.source); inputs.source",
+			Inputs: map[string]any{"source": edge + middle + edge},
+		})
+		p, ok := out.Result.(string)
+		if err != nil || !ok || !strings.HasPrefix(p, "***/***") || !strings.HasSuffix(p, "***/***") ||
+			len(out.Logs) != 1 || out.Logs[0].Message != "***/***"+middle+"***/***" {
+			t.Fatalf("middle=%d result=%q logs=%d err=%v", len(middle), p, len(out.Logs), err)
+		}
+	}
+}
+
+func TestMCPRedactsLargeLogsBeforeTruncation(t *testing.T) {
+	const key = "synthetic-long-key"
+	srv, err := New(Config{TrustMode: true, DisableArchive: true, MaxLogBytes: 64,
+		Secrets: preset.NewSecretScrubber(key),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	_, out, err := srv.handleRunCode(t.Context(), nil, RunCodeInput{
+		Code:   `console.log(inputs.line); console.log(inputs.line); 1`,
+		Inputs: map[string]any{"line": strings.Repeat("x", 40) + key + strings.Repeat("z", 1<<20)},
+	})
+	want := strings.Repeat("x", 40) + "***z... [truncated]"
+	if err != nil || len(out.Logs) != 1 || out.Logs[0].Message != want || !out.LogsTruncated || out.LogsDropped != 1 {
+		t.Fatalf("unexpected large log: %+v (%v)", out, err)
+	}
+}

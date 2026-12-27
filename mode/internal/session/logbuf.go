@@ -113,3 +113,26 @@ func trimUTF8(s string, maxBytes int) string {
 	}
 	return s[:n]
 }
+
+// logBuffer requires s.mu. Detached scopes log to the background buffer.
+func (s *Session) logBuffer(scope int64) *boundedLogBuffer {
+	if buf := s.turnLogMap[scope]; scope > 0 && buf != nil {
+		return buf
+	}
+	return &s.bgLogs
+}
+
+func (s *Session) redactLogMessage(text string) string {
+	if s.redactEdge != nil {
+		// A protected prefix longer than either buffer suffices for both
+		// truncation and drop accounting. Grow only if masks or the guard
+		// leave too little to tell. Opaque callbacks see the entire field.
+		limit := max(s.maxLogBytes, s.bgLogs.maxBytes)
+		for n := limit; n > 0 && n < len(text)-n; n *= 2 {
+			if head, _ := s.redactEdge(text[:2*n], false); len(head) > limit {
+				return head
+			}
+		}
+	}
+	return s.redact(text)
+}

@@ -264,6 +264,15 @@ func redactLiterals(text string, vals []string) string {
 	return out
 }
 
+// RedactOverlapping protects complete fields that can become head/tail
+// samples, including after JSON escaping. Match in the original field so
+// replacing one literal cannot expose the remainder of another.
+func (s *SecretScrubber) RedactOverlapping(text string) string {
+	vals, _ := s.snapshot()
+	masked, _ := redactPreviewRange(text, 0, len(text), vals)
+	return masked
+}
+
 // RedactPreviewEdge protects a prefix or suffix cut from a longer value.
 // A match crossing the inner cut can leave up to longest-1 raw bytes there.
 // Compute the guard and all matches in raw coordinates. A tail can start
@@ -290,38 +299,94 @@ func (s *SecretScrubber) RedactPreviewEdge(text string, tail bool) (string, bool
 		hi = len(truncateUTF8Bytes(text, hi-guard))
 	}
 
-	var hidden []bool
+	return redactPreviewRange(text, lo, hi, vals)
+}
+
+func redactPreviewRange(text string, lo, hi int, vals []string) (string, bool) {
+	out, changed := maskPreviewRange(text, lo, hi, vals)
+	if !changed {
+		return out, false
+	}
+	// Only a literal containing a mask byte can be created by a replacement.
+	// Each subsequent pass merges overlaps in the new coordinates and
+	// strictly shrinks the field (MinRedactSecretLen > len(SecretMask)).
 	for _, key := range vals {
-		for off := 0; off < len(text); {
-			at := strings.Index(text[off:], key)
-			if at < 0 {
-				break
+		if strings.Contains(key, "*") {
+			// A repeated suffix such as "***aaaaa" can otherwise remove
+			// only five bytes per pass. Fail closed on pathological chains.
+			for pass := 0; changed; pass++ {
+				if pass == 32 {
+					return SecretMask, true
+				}
+				out, changed = maskPreviewRange(out, 0, len(out), vals)
 			}
-			if hidden == nil {
-				hidden = make([]bool, len(text))
-			}
-			start := off + at
-			off = start + len(key)
-			// Every match starting before off overlaps this one. Find
-			// the furthest in one bounded search, then advance a full key.
-			window := text[start : off+min(len(key)-1, len(text)-off)]
-			end := off + strings.LastIndex(window, key)
-			for i := start; i < end; i++ {
-				hidden[i] = true
-			}
+			break
 		}
 	}
-	if hidden == nil {
-		return text[lo:hi], false
+	return out, true
+}
+
+func maskPreviewRange(text string, lo, hi int, vals []string) (string, bool) {
+	// Merge matches in source order. Keep just one cursor per literal, so
+	// a single hit in a large field needs no per-byte bitmap or match list.
+	var small [8]int
+	next := small[:]
+	if len(vals) > len(small) {
+		next = make([]int, len(vals))
+	}
+	next = next[:len(vals)]
+	find := func(i, off int) {
+		at := strings.Index(text[off:], vals[i])
+		if at < 0 {
+			next[i] = len(text)
+		} else {
+			next[i] = off + at
+		}
+	}
+	for i := range vals {
+		find(i, 0)
 	}
 	var out strings.Builder
-	for i := lo; i < hi; i++ {
-		if !hidden[i] {
-			out.WriteByte(text[i])
-		} else if i == lo || !hidden[i-1] {
+	pos := lo
+	matched := false
+	for pos < hi {
+		start, index := len(text), -1
+		for i, at := range next {
+			if at < start {
+				start, index = at, i
+			}
+		}
+		if index < 0 {
+			break
+		}
+		matched = true
+		if start >= hi {
+			break
+		}
+		key := vals[index]
+		off := start + len(key)
+		// Fold all self-overlaps starting before off into this interval.
+		window := text[start : off+min(len(key)-1, len(text)-off)]
+		end := off + strings.LastIndex(window, key)
+		find(index, off)
+		if end <= pos {
+			continue
+		}
+		// A match straddling lo starts the first mask. Later overlaps
+		// only extend it, while adjacent matches keep distinct masks.
+		if out.Len() == 0 {
+			out.Grow(hi - lo)
+		}
+		if pos == lo || start >= pos {
+			out.WriteString(text[pos:max(pos, start)])
 			out.WriteString(SecretMask)
 		}
+		pos = end
 	}
+	if out.Len() == 0 {
+		return text[lo:hi], matched
+	}
+	out.WriteString(text[min(pos, hi):hi])
 	return out.String(), true
 }
 

@@ -17,6 +17,8 @@ func (p *resultSampler) structuredPreview(v any, maxBytes int) (ExecResult, bool
 	var sample any
 	if obj, ok := v.(*goja.Object); ok {
 		sample = p.container(obj, maxBytes-2, 0)
+	} else if compact, ok := p.compactSnapshot(v, maxBytes-2); ok {
+		sample = compact
 	} else {
 		sample = p.detached(v, maxBytes-2, 0)
 	}
@@ -46,6 +48,7 @@ const (
 )
 
 type resultSampler struct {
+	scope    *evalScope
 	rt       *Runtime
 	vm       *goja.Runtime
 	visiting map[*goja.Object]struct{}
@@ -134,6 +137,9 @@ type maskedText struct {
 }
 
 func (p *resultSampler) name(obj *goja.Object, key string) string {
+	if p.scope.previewCanceled() {
+		return ""
+	}
 	if p.rt.redact == nil {
 		return key
 	}
@@ -161,6 +167,9 @@ func encodeSample(value any, room int) (string, bool) {
 // Keep descriptor reads bounded even for sparse arrays and aliased trees.
 // Additional sampling (especially the tail) must never run user getters.
 func (p *resultSampler) field(parent any, key string, room, textRoom, depth int) any {
+	if p.scope.previewCanceled() {
+		return nil
+	}
 	switch data := parent.(type) {
 	case []any:
 		index, _ := strconv.Atoi(key)
@@ -215,6 +224,9 @@ func (p *resultSampler) field(parent any, key string, room, textRoom, depth int)
 }
 
 func (p *resultSampler) fieldText(field previewField, js goja.String, room int) maskedText {
+	if p.scope.previewCanceled() {
+		return maskedText{}
+	}
 	if m, ok := p.texts[field]; ok {
 		return m
 	}
@@ -248,7 +260,7 @@ func (p *resultSampler) maskText(js goja.String, limit int) maskedText {
 			return maskedText{s, s, true}
 		}
 	}
-	first, last, w := p.rt.stringEdges(js, limit)
+	first, last, w := p.rt.stringEdges(js, limit, p.scope)
 	return maskedText{first, last, w.whole}
 }
 
@@ -576,6 +588,9 @@ func redactNumber(value any, redact func(string) string) any {
 }
 
 func (p *resultSampler) number(field previewField, value any) any {
+	if p.scope.previewCanceled() {
+		return nil
+	}
 	key := previewNumber{field, value}
 	if masked, ok := p.numbers[key]; ok {
 		return masked
@@ -631,7 +646,7 @@ func (s *jsonResultState) preview(v goja.Value) ExecResult {
 	p, limit := s.sampler, s.maxBytes
 	if s.samplePreviews && s.oversized && !s.tryMixed {
 		if js, ok := v.(goja.String); ok {
-			return p.rt.textPreview(js, limit)
+			return p.rt.textPreview(js, limit, p.scope)
 		}
 		if sample, ok := p.structuredPreview(v, limit); ok {
 			return sample

@@ -42,7 +42,11 @@ func normalizeMaxResultBytes(n int) int {
 func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 	maxBytes := normalizeMaxResultBytes(r.maxResultBytes)
 	clip := truncateUTF8
+	var scope *evalScope
 	if r.samplePreviews {
+		// A callback can outlive EvalWithOptions and scope registration.
+		// Keep the same cancellation source throughout result construction.
+		scope = r.previewScope()
 		clip = fitPreview
 	}
 	defer func() {
@@ -86,9 +90,10 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 		}
 	}
 
-	p := resultSampler{rt: r, vm: vm, visiting: make(map[*goja.Object]struct{})}
+	p := resultSampler{rt: r, vm: vm, scope: scope, visiting: make(map[*goja.Object]struct{})}
 	st := jsonResultState{
 		sampler:     &p,
+		scope:       scope,
 		objectProto: r.objectProto, directStringType: r.importedStringType(vm), maxBytes: maxBytes,
 		samplePreviews: r.samplePreviews,
 		visiting:       p.visiting,
@@ -98,6 +103,9 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 		rawText, _ := val.(string)
 		if r.redact != nil {
 			val = st.redactValue(val, r.redact)
+			if r.samplePreviews && r.previewCanceled(scope) {
+				return ExecResult{}
+			}
 		}
 		if !st.needsMarshal {
 			// No escapes, floating-point formatting or redaction changes.
@@ -134,6 +142,7 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 
 type jsonResultState struct {
 	sampler          *resultSampler
+	scope            *evalScope
 	objectProto      *goja.Object
 	directStringType reflect.Type
 	samplePreviews   bool
@@ -243,7 +252,11 @@ func (s *jsonResultState) convert(v goja.Value, depth int) (any, bool) {
 			// can differ in either direction from encoding/json's.
 			if a := math.Abs(num); s.samplePreviews && (a < 1e-4 || a >= 1e6) {
 				encoded, _ := json.Marshal(num) // finite by the check above
-				return num, s.addBytes(len(encoded))
+				// Correct overestimates without abandoning a snapshot
+				// that the original preflight could finish. A longer JSON
+				// spelling is charged by the mandatory marshal above, so
+				// overflow can reuse the first reads of getters and proxies.
+				return num, s.addBytes(min(floatBytes(num), len(encoded)))
 			}
 			if !s.addBytes(floatBytes(num)) {
 				return nil, false
@@ -411,9 +424,13 @@ type previewFormatter struct {
 
 func (f *previewFormatter) formatPreview(v goja.Value) (string, bool) {
 	r, maxBytes := f.rt, f.maxBytes
+	scope := f.scope
 	f.writeValue(v, 0)
 	s := f.buf.String()
 	if r.redact != nil {
+		if r.samplePreviews && r.previewCanceled(scope) {
+			return "", true
+		}
 		s = r.redact(s)
 	}
 	if !r.samplePreviews {
@@ -454,6 +471,9 @@ func (s *jsonResultState) redactValue(v any, redact func(string) string) any {
 		}
 	case []any:
 		for i, elem := range x {
+			if s.scope.previewCanceled() {
+				return nil
+			}
 			x[i] = s.redactValue(elem, redact)
 		}
 	case map[string]any:
@@ -470,7 +490,13 @@ func (s *jsonResultState) redactValue(v any, redact func(string) string) any {
 		var order *snapshotKeys
 		var suffix map[string]int
 		for i, k := range keys {
+			if s.scope.previewCanceled() {
+				return nil
+			}
 			rk := redact(k)
+			if s.scope.previewCanceled() {
+				return nil
+			}
 			if renamed == nil && rk == k {
 				x[k] = s.redactValue(x[k], redact)
 				continue
@@ -580,7 +606,11 @@ func (f *previewFormatter) writeValue(v goja.Value, depth int) {
 		maxUnquoted := f.previewLimit()
 		if depth > 0 && f.rt.samplePreviews && f.rt.redact != nil {
 			// Protect the raw cut before quoting or clipping a nested field.
-			first, _, w := f.rt.stringEdges(js, maxUnquoted)
+			first, _, w := f.rt.stringEdges(js, maxUnquoted, f.scope)
+			if f.rt.previewCanceled(f.scope) {
+				f.truncated = true
+				return
+			}
 			f.writeMaskedString(first, w.whole)
 			return
 		}
@@ -817,6 +847,10 @@ func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
 			}
 			// An exact-field redactor cannot recognize a key after formatting.
 			name = f.name(obj, k)
+			if f.rt.previewCanceled(f.scope) {
+				f.truncated = true
+				return
+			}
 		}
 		if !f.writeStr(name + ": ") {
 			return

@@ -42,6 +42,9 @@ func (m *Manager) newWindowLocked(key SessionKey) *vmWindow {
 			return
 		}
 		if s.state == StateHot && s.vm != nil {
+			if s.opKind == opResetting {
+				return // the retiring generation must not change the replacement
+			}
 			// OnWoken may still be running for the published VM.
 			s.applyWindowChangeLocked(change)
 		} else if s.opKind == opCreatingVM || s.opKind == opResetting {

@@ -564,7 +564,6 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 		participant  = strings.Clone(strings.TrimSpace(opts.Participant))
 		scheduledAct postTurnAction
 		actOldVM     *managedVM
-		actResetSpec VMSpec
 	)
 
 	m.withLock(func() {
@@ -627,10 +626,7 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 		}
 		if scheduledAct == postTurnReset {
 			actOldVM = s.vm
-			s.vm = nil
-			s.state = StateArchived
 			s.startOpLocked(opResetting)
-			actResetSpec = m.vmSpecLocked(s)
 			s.endBusyLocked()
 			busyReleased = true
 			finalState = StateArchived
@@ -681,8 +677,8 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 			submitErr = errors.Join(submitErr, actErr)
 		}
 	case postTurnReset:
-		resetSnap, resetOK, actErr := m.completeScheduledReset(ctx, key, s, actOldVM, actResetSpec)
-		if resetOK {
+		resetSnap, actErr := m.completeReset(ctx, s, actOldVM, nil, true)
+		if resetSnap.State == StateHot {
 			finalState = resetSnap.State
 			finalVMGen = resetSnap.VMGeneration
 			finalVMID = resetSnap.VMID
@@ -928,7 +924,6 @@ func (m *Manager) Reset(ctx context.Context, key SessionKey) (SessionSnapshot, e
 			s      *logicalSession
 			oldVM  *managedVM
 			victim *archiveWork
-			spec   VMSpec
 			retErr error
 		)
 		m.withLock(func() {
@@ -953,9 +948,6 @@ func (m *Manager) Reset(ctx context.Context, key SessionKey) (SessionSnapshot, e
 			s = cand
 			if s.state == StateHot {
 				oldVM = s.vm
-				s.vm = nil
-				// Transition out of StateHot while no physical VM is attached (keeps hasHotSlot).
-				s.state = StateArchived
 			} else {
 				var poolWait chan struct{}
 				var poolErr error
@@ -971,7 +963,6 @@ func (m *Manager) Reset(ctx context.Context, key SessionKey) (SessionSnapshot, e
 			}
 
 			s.startOpLocked(opResetting)
-			spec = m.vmSpecLocked(s)
 		})
 
 		if retErr != nil {
@@ -988,102 +979,7 @@ func (m *Manager) Reset(ctx context.Context, key SessionKey) (SessionSnapshot, e
 			}
 		}
 
-		// Panic-safe rollback for opResetting & hot slot reservation.
-		resetCompleted := false
-		var newVM *managedVM
-		var oldCloseErr error
-
-		defer func() {
-			if resetCompleted {
-				return
-			}
-			if oldVM != nil && !oldVM.isClosedOK() {
-				if cErr := oldVM.closeOnce(); cErr != nil {
-					m.withLock(func() { m.recordFailedCloseLocked(oldVM) })
-				}
-			}
-			if newVM != nil && !newVM.isClosedOK() {
-				if cErr := newVM.closeOnce(); cErr != nil {
-					m.withLock(func() { m.recordFailedCloseLocked(newVM) })
-				}
-			}
-			m.withLock(func() {
-				m.releaseHotSlotLocked(s)
-				if s.state != StateClosed {
-					s.state = StateArchived
-				}
-				s.finishOpLocked()
-			})
-		}()
-
-		if err := m.evictForReplacement(ctx, victim); err != nil {
-			return SessionSnapshot{}, err
-		}
-		if oldVM != nil {
-			oldCloseErr = oldVM.closeOnce()
-			if oldCloseErr != nil {
-				m.withLock(func() { m.recordFailedCloseLocked(oldVM) })
-			}
-		}
-
-		var createErr error
-		newVM, createErr = m.createManagedVM(ctx, spec)
-
-		// Only delete stale persisted archive AFTER replacement VM creation succeeded,
-		// so a factory failure never destroys a recoverable archive on disk.
-		var delErr error
-		if createErr == nil && m.store != nil {
-			delCtx, cancelDel := m.deriveRunContext(ctx)
-			delErr = m.store.Delete(delCtx, key)
-			cancelDel()
-		}
-
-		var (
-			snap     SessionSnapshot
-			finalErr error
-		)
-		m.withLock(func() {
-			if createErr != nil || delErr != nil || m.closed || s.closing || s.state == StateClosed {
-				m.releaseHotSlotLocked(s)
-				if s.state != StateClosed {
-					s.state = StateArchived
-				}
-				s.finishOpLocked()
-				if createErr != nil {
-					finalErr = errors.Join(oldCloseErr, fmt.Errorf("host: reset VM for session %q: %w", key, createErr))
-				} else if delErr != nil {
-					finalErr = errors.Join(oldCloseErr, fmt.Errorf("host: delete stale archive on reset %q: %w", key, delErr))
-				} else if m.closed {
-					finalErr = ErrHostClosed
-				} else {
-					finalErr = ErrSessionClosed
-				}
-				return
-			}
-
-			now := m.now()
-			s.publishVMLocked(newVM)
-			s.lastArchive = nil
-			s.pendingPersist = nil
-			s.twoBeatPending = false
-			s.twoBeatPrevArchive = nil
-			s.lastActiveAt = now
-			s.lastActiveSeq = m.nextSeqLocked()
-			s.finishOpLocked()
-			snap = s.snapshotLocked()
-		})
-		resetCompleted = true
-
-		if finalErr != nil {
-			if newVM != nil {
-				if cErr := newVM.closeOnce(); cErr != nil {
-					m.withLock(func() { m.recordFailedCloseLocked(newVM) })
-					finalErr = errors.Join(finalErr, cErr)
-				}
-			}
-			return SessionSnapshot{}, finalErr
-		}
-		return snap, oldCloseErr
+		return m.completeReset(ctx, s, oldVM, victim, false)
 	}
 }
 
@@ -1559,7 +1455,7 @@ func (m *Manager) Close() error {
 		now := m.now()
 		for _, s := range m.sessions {
 			// Existing owners will release their VM before inFlightWG drains.
-			if s.vm == nil || s.opKind == opArchiving || s.opKind == opClosing {
+			if s.vm == nil || s.opKind == opArchiving || s.opKind == opClosing || s.opKind == opResetting {
 				continue
 			}
 			if s.isEvictableIdleLocked() {
@@ -2221,97 +2117,95 @@ func (m *Manager) schedulePostTurnAction(key SessionKey, action postTurnAction) 
 	return scheduled, res, err
 }
 
-func (m *Manager) completeScheduledReset(ctx context.Context, key SessionKey, s *logicalSession, oldVM *managedVM, spec VMSpec) (SessionSnapshot, bool, error) {
-	completed := false
+// completeReset is shared by Reset and an in-turn session.reset(). The old
+// generation owns its slot and stays visible until it has stopped. Only then
+// may the replacement factory bind a new window.
+func (m *Manager) completeReset(ctx context.Context, s *logicalSession, oldVM *managedVM, victim *archiveWork, scheduled bool) (snap SessionSnapshot, err error) {
 	var newVM *managedVM
-	var oldCloseErr error
-
+	published := false
 	defer func() {
-		if completed {
+		if published {
 			return
 		}
-		if oldVM != nil && !oldVM.isClosedOK() {
-			if cErr := oldVM.closeOnce(); cErr != nil {
-				m.withLock(func() { m.recordFailedCloseLocked(oldVM) })
-			}
-		}
-		if newVM != nil && !newVM.isClosedOK() {
-			if cErr := newVM.closeOnce(); cErr != nil {
+		if newVM != nil {
+			if closeErr := newVM.closeOnce(); closeErr != nil {
 				m.withLock(func() { m.recordFailedCloseLocked(newVM) })
+				err = errors.Join(err, closeErr)
 			}
 		}
 		m.withLock(func() {
-			m.releaseHotSlotLocked(s)
-			if s.state != StateClosed {
-				s.state = StateArchived
+			if s.vm == nil {
+				m.releaseHotSlotLocked(s)
 			}
 			s.finishOpLocked()
 		})
 	}()
 
-	if oldVM != nil {
-		oldCloseErr = oldVM.closeOnce()
-		if oldCloseErr != nil {
-			m.withLock(func() { m.recordFailedCloseLocked(oldVM) })
-		}
+	if err := m.evictForReplacement(ctx, victim); err != nil {
+		return SessionSnapshot{}, err
+	}
+	released, oldCloseErr := m.closeForRelease(oldVM)
+	if !released {
+		m.withLock(func() { snap = s.snapshotLocked() })
+		return snap, oldCloseErr
 	}
 
-	var createErr error
-	newVM, createErr = m.createManagedVM(ctx, spec)
-
-	var delErr error
-	if createErr == nil && m.store != nil {
-		delCtx, cancelDel := m.deriveRunContext(ctx)
-		delErr = m.store.Delete(delCtx, key)
-		cancelDel()
-	}
-
-	var (
-		snap     SessionSnapshot
-		finalErr error
-	)
+	var spec VMSpec
 	m.withLock(func() {
-		if createErr != nil || delErr != nil || m.closed || s.closing || s.state == StateClosed {
-			m.releaseHotSlotLocked(s)
-			if s.state != StateClosed {
-				s.state = StateArchived
-			}
-			s.finishOpLocked()
-			if createErr != nil {
-				finalErr = errors.Join(oldCloseErr, fmt.Errorf("host: scheduled reset VM for session %q: %w", key, createErr))
-			} else if delErr != nil {
-				finalErr = errors.Join(oldCloseErr, fmt.Errorf("host: delete stale archive on scheduled reset %q: %w", key, delErr))
-			} else if m.closed {
-				finalErr = ErrHostClosed
-			} else {
-				finalErr = ErrSessionClosed
-			}
+		s.vm = nil
+		s.state = StateArchived
+		if m.closed {
+			err = ErrHostClosed
 			return
 		}
+		spec = m.vmSpecLocked(s)
+	})
+	if err != nil {
+		return SessionSnapshot{}, errors.Join(oldCloseErr, err)
+	}
 
-		now := m.now()
+	action := "reset"
+	if scheduled {
+		action = "scheduled reset"
+	}
+	newVM, err = m.createManagedVM(ctx, spec)
+	if err != nil {
+		return SessionSnapshot{}, errors.Join(oldCloseErr, fmt.Errorf("host: %s VM for session %q: %w", action, s.key, err))
+	}
+
+	// Only delete a recoverable archive after replacement creation succeeded.
+	if m.store != nil {
+		delCtx, cancelDel := m.deriveRunContext(ctx)
+		defer cancelDel()
+		if err := m.store.Delete(delCtx, s.key); err != nil {
+			return SessionSnapshot{}, errors.Join(oldCloseErr, fmt.Errorf("host: delete stale archive on %s %q: %w", action, s.key, err))
+		}
+	}
+
+	m.withLock(func() {
+		if m.closed {
+			err = ErrHostClosed
+			return
+		}
+		if s.closing || s.state == StateClosed {
+			err = ErrSessionClosed
+			return
+		}
 		s.publishVMLocked(newVM)
 		s.lastArchive = nil
 		s.pendingPersist = nil
 		s.twoBeatPending = false
 		s.twoBeatPrevArchive = nil
-		s.lastActiveAt = now
+		s.lastActiveAt = m.now()
 		s.lastActiveSeq = m.nextSeqLocked()
 		s.finishOpLocked()
+		published = true
 		snap = s.snapshotLocked()
 	})
-	completed = true
-
-	if finalErr != nil {
-		if newVM != nil {
-			if cErr := newVM.closeOnce(); cErr != nil {
-				m.withLock(func() { m.recordFailedCloseLocked(newVM) })
-				finalErr = errors.Join(finalErr, cErr)
-			}
-		}
-		return SessionSnapshot{}, false, finalErr
+	if err != nil {
+		return SessionSnapshot{}, errors.Join(oldCloseErr, err)
 	}
-	return snap, true, oldCloseErr
+	return snap, oldCloseErr
 }
 
 func (m *Manager) restoreSessionArchive(ctx context.Context, key SessionKey, names []string) (RestoreReport, error) {
@@ -2339,7 +2233,7 @@ func (m *Manager) restoreSessionArchive(ctx context.Context, key SessionKey, nam
 			retErr = ErrSessionNotFound
 			return
 		}
-		if s.opKind == opArchiving {
+		if s.opKind == opArchiving || s.opKind == opResetting {
 			retErr = ErrSessionBusy
 			return
 		}

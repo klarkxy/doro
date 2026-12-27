@@ -129,18 +129,38 @@ func TestManager_ReaperPublishesAfterVMClose(t *testing.T) {
 	}
 }
 
+type turnActionVM struct {
+	*ctxOnlyVM
+	action func(context.Context) (host.SessionActionResult, error)
+}
+
+func (v *turnActionVM) Submit(ctx context.Context, _ mode.Request) (mode.Result, error) {
+	r, err := v.action(ctx)
+	if err == nil && !r.Scheduled {
+		err = errors.New("session action not scheduled")
+	}
+	return mode.Result{Status: mode.StatusCompleted}, err
+}
+
 func TestManager_ArchivePublicationAcrossPaths(t *testing.T) {
-	for _, path := range []string{"manual", "lru", "shutdown"} {
+	for _, path := range []string{"manual", "lru", "shutdown", "reset", "turn-reset", "turn-close"} {
 		t.Run(path, func(t *testing.T) {
 			key := host.SessionKey{Name: "victim"}
 			gate := newArchiveGate()
 			created := make(chan struct{}, 1)
+			var ctrl *host.SessionControl
 			mgr, err := host.NewManager(host.Config{
 				MaxHotVMs: 1,
 				VMFactory: func(_ context.Context, spec host.VMSpec) (host.VM, error) {
 					vm := &ctxOnlyVM{id: spec.Key.Name}
-					if spec.Key == key {
+					if spec.Key == key && spec.VMGeneration == 1 {
 						vm.closeFn = func() error { gate.block(); return nil }
+						switch path {
+						case "turn-reset":
+							return &turnActionVM{vm, ctrl.Reset}, nil
+						case "turn-close":
+							return &turnActionVM{vm, ctrl.Close}, nil
+						}
 					} else {
 						created <- struct{}{}
 					}
@@ -152,6 +172,7 @@ func TestManager_ArchivePublicationAcrossPaths(t *testing.T) {
 			}
 			defer mgr.Close()
 			defer gate.release()
+			ctrl = mgr.SessionControl(key)
 			if _, err := mgr.Acquire(t.Context(), key, host.AcquireOptions{}); err != nil {
 				t.Fatal(err)
 			}
@@ -159,6 +180,10 @@ func TestManager_ArchivePublicationAcrossPaths(t *testing.T) {
 			go func() {
 				var err error
 				switch path {
+				case "reset":
+					_, err = mgr.Reset(t.Context(), key)
+				case "turn-reset", "turn-close":
+					_, err = mgr.Submit(t.Context(), key, mode.Request{Code: path}, host.SubmitOptions{})
 				case "manual":
 					_, err = mgr.Archive(t.Context(), key, host.ArchiveReasonManual)
 				case "lru":
@@ -182,6 +207,19 @@ func TestManager_ArchivePublicationAcrossPaths(t *testing.T) {
 				t.Fatal(err)
 			}
 			st := mgr.Stats()
+			if path == "reset" || path == "turn-reset" {
+				snap, ok := mgr.Get(key)
+				if !ok || snap.VMGeneration != 2 || snap.State != host.StateHot || st.HotVMs != 1 || st.ArchivedSessions != 0 || len(created) != 1 {
+					t.Fatalf("replacement not live after reset: %+v %+v", snap, st)
+				}
+				return
+			}
+			if path == "turn-close" {
+				if st.LogicalSessions != 0 || st.HotVMs != 0 || len(created) != 0 {
+					t.Fatalf("session not removed after close: %+v", st)
+				}
+				return
+			}
 			if st.ArchivedSessions != 1 || st.Closed != (path == "shutdown") {
 				t.Fatalf("archive completion: %+v", st)
 			}
@@ -259,6 +297,10 @@ func TestManager_ReaperFailedEvictionDoesNotAdmitReplacement(t *testing.T) {
 	}
 	if _, err := mgr.Acquire(t.Context(), next, host.AcquireOptions{}); !errors.Is(err, failure) || created != 1 {
 		t.Fatalf("eviction ignored close failure: err=%v factories=%d", err, created)
+	}
+	checkLiveSession(t, mgr, key, key.Name)
+	if _, err := mgr.Reset(t.Context(), key); !errors.Is(err, failure) || created != 1 {
+		t.Fatalf("reset ignored close failure: err=%v factories=%d", err, created)
 	}
 	checkLiveSession(t, mgr, key, key.Name)
 	fail = false

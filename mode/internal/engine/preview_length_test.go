@@ -3,9 +3,12 @@ package engine
 import (
 	"context"
 	"errors"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
+	"weak"
 
 	"github.com/dop251/goja"
 )
@@ -53,6 +56,7 @@ func TestPreviewLengthFastPaths(t *testing.T) {
 	}
 	got.ResultRef = "_1"
 	r.rememberPreviewLength(js, got)
+	runtime.GC() // the live binding must still hit after collection
 	// Disable scanning to distinguish cache hits from equal byte lengths.
 	r.closed.Store(true)
 	if n, ok := r.importedPreviewUnits(js); !ok || n != 100000 {
@@ -81,7 +85,7 @@ func TestPreviewLengthReleasedAfterFailedTurn(t *testing.T) {
 			defer r.Close()
 			cached := func() bool {
 				ch := make(chan bool, 1)
-				if !r.loop.RunOnLoop(func(*goja.Runtime) { ch <- r.lastPreviewLength.value != nil }) {
+				if !r.loop.RunOnLoop(func(*goja.Runtime) { ch <- r.lastPreviewLength.identity.Value() != nil }) {
 					t.Fatal("loop closed")
 				}
 				return <-ch
@@ -159,4 +163,56 @@ func TestCancelImportedPreviewKeepsSession(t *testing.T) {
 			t.Fatalf("cannot recover saved string: %+v", v)
 		}
 	}
+}
+
+func TestPreviewLengthReleasedAfterBackgroundDelete(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, MaxResultBytes: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	// Allocate inside the host call so the timer's inputs cannot retain
+	// the text. Observe the backing allocation without keeping it alive.
+	var data weak.Pointer[byte]
+	generate := NewSyncFunc("generate", func(context.Context, []any) (any, error) {
+		text := strings.Repeat("界😀", 100000)
+		data = weak.Make(unsafe.StringData(text))
+		return text, nil
+	})
+	dropped := make(chan bool, 1)
+	done := NewSyncFunc("done", func(_ context.Context, args []any) (any, error) {
+		dropped <- args[0] == true
+		return nil, nil
+	})
+	got := mustEval(t, r, `setTimeout(() => {
+		const published = typeof _1 === "string" && _ === _1;
+		globalThis._ = undefined;
+		delete globalThis._1;
+		inputs.done(published && _ === undefined && typeof _1 === "undefined");
+	}, 0); inputs.generate()`, map[string]any{"generate": generate, "done": done})
+	if got.ResultRef != "_1" || got.Coverage.Total != 300000 {
+		t.Fatalf("expected a sampled import: %+v", got)
+	}
+	select {
+	case ok := <-dropped:
+		if !ok {
+			t.Fatal("timer did not remove both bindings")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timer did not finish")
+	}
+	// Allow the callback to unwind without submitting another turn.
+	idle := make(chan struct{})
+	if !r.loop.RunOnLoop(func(*goja.Runtime) { close(idle) }) {
+		t.Fatal("loop closed")
+	}
+	<-idle
+	for range 5 {
+		runtime.GC()
+		if data.Value() == nil {
+			return
+		}
+	}
+	t.Fatal("idle runtime retained the deleted string")
 }

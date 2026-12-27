@@ -6,6 +6,7 @@ import (
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
+	"weak"
 
 	"github.com/dop251/goja"
 )
@@ -83,25 +84,33 @@ func utf16Units(s string) int64 {
 	return units
 }
 
-// Keep one count for consecutive returns of the same live imported string.
-// Only cache pointer-backed Goja imports: comparing their identity never
-// scans the bytes or compares an uncomparable native UTF-16 slice.
+// Keep one count for consecutive returns without owning the import. A
+// background callback can delete both history bindings between turns.
 type importedPreviewLength struct {
-	value goja.Value
-	units int64
+	identity weak.Pointer[byte]
+	units    int64
+}
+
+// Goja's pointer-backed import type is private. Use its address only for
+// identity, never dereference it or keep a numeric address across GC.
+func importedStringIdentity(v goja.Value) *byte {
+	return (*byte)(reflect.ValueOf(v).UnsafePointer())
 }
 
 func (r *Runtime) rememberPreviewLength(v goja.Value, res ExecResult) {
 	r.lastPreviewLength = importedPreviewLength{}
 	if res.ResultRef != "" && res.Coverage.Kind == "string" && reflect.TypeOf(v) == r.hostStringType &&
 		r.hostStringType.Kind() == reflect.Pointer {
-		r.lastPreviewLength = importedPreviewLength{value: v, units: res.Coverage.Total}
+		r.lastPreviewLength = importedPreviewLength{
+			identity: weak.Make(importedStringIdentity(v)),
+			units:    res.Coverage.Total,
+		}
 	}
 }
 
 func (r *Runtime) importedPreviewUnits(js goja.String) (int64, bool) {
-	if prev := r.lastPreviewLength; prev.value == js {
-		return prev.units, true
+	if key := r.lastPreviewLength.identity.Value(); key != nil && key == importedStringIdentity(js) {
+		return r.lastPreviewLength.units, true
 	}
 	// Once JS has inspected a Go import, Goja has cached its length and
 	// no longer serves its original lazy UTF-8 reader.

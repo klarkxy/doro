@@ -46,11 +46,34 @@ func NativeCatalogInfo(r *StaticRegistry, canceled func() bool) map[string]Modul
 	return out
 }
 
+// Only an explicit, per-name delegation can skip an overlay's LookupNative.
+// UnwrapModuleSources says nothing about native visibility. Pass the current
+// registry so a promoted method can decline on behalf of an outer wrapper.
+func catalogNativeSource(reg Registry, name string) Registry {
+	current := reg
+	// A cycle or an unusually deep chain falls back to normal host lookup.
+	for range 16 {
+		overlay, ok := current.(interface {
+			CatalogNativeSource(Registry, string) Registry
+		})
+		if !ok {
+			return current
+		}
+		base := overlay.CatalogNativeSource(current, name)
+		if base == nil {
+			return current
+		}
+		current = base
+	}
+	return reg
+}
+
 // LookupCatalogNative borrows a registration for read-only inspection.
 // RegisterModule clones the exports once and never mutates that map. This
 // lets the VM check len(Exports) before doing any work proportional to it.
 // Wrappers must retain their own lookup and visibility rules.
 func LookupCatalogNative(reg Registry, name string) (*NativeModule, bool) {
+	reg = catalogNativeSource(reg, name)
 	if r, ok := reg.(*StaticRegistry); ok && r != nil {
 		r.mu.RLock()
 		m, exists := r.native[name]

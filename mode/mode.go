@@ -137,6 +137,14 @@ func Capabilities(reg ModuleRegistry) []Capability {
 	return engine.Capabilities(reg)
 }
 
+// HasNative checks current registration without copying static exports.
+// Like LookupNative it does not enforce a public listing. For discovery,
+// check only names already published by ModuleCandidates.
+func HasNative(reg ModuleRegistry, name string) bool {
+	mod, ok := modules.LookupCatalogNative(reg, name)
+	return ok && mod != nil
+}
+
 // NewStaticRegistry creates an empty in-memory controlled module registry.
 func NewStaticRegistry(loader SourceLoader) *StaticRegistry {
 	return modules.NewStaticRegistry(loader)

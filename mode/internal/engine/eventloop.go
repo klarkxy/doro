@@ -76,6 +76,7 @@ type timerEntry struct {
 	args       []goja.Value
 	timer      *time.Timer
 	canceled   bool
+	fired      bool // one-shot callback in progress, no longer clearable
 }
 
 // Reactions and timers outlive foreground registration. Carry only the
@@ -836,7 +837,7 @@ func (l *EventLoop) jsClearTimer(call goja.FunctionCall) goja.Value {
 		return goja.Undefined()
 	}
 	l.mu.Lock()
-	if entry, exists := l.timers[id]; exists {
+	if entry := l.timers[id]; entry != nil && !entry.fired {
 		entry.canceled = true
 		if entry.timer != nil {
 			entry.timer.Stop()
@@ -899,6 +900,7 @@ func (l *EventLoop) execTimer(id int64, entry *timerEntry) {
 		l.mu.Unlock()
 		return
 	}
+	entry.fired = !entry.interval
 	l.mu.Unlock()
 	if !entry.interval {
 		// Count a one-shot (including an immediate) until its callback exits.

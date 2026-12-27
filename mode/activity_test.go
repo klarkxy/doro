@@ -20,6 +20,40 @@ func checkActivity(t *testing.T, s *mode.Session, want mode.BackgroundActivity) 
 	}
 }
 
+func TestBackgroundActivityClearingRunningOneShot(t *testing.T) {
+	for _, schedule := range []string{"setImmediate", "setTimeout"} {
+		t.Run(schedule, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, err := mode.New(mode.Options{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Close()
+				var seen mode.BackgroundActivity
+				inspect := mode.NewSyncFunc("inspect", func(context.Context, []any) (any, error) {
+					seen = s.BackgroundActivity()
+					return nil, nil
+				})
+				_, err = s.Submit(t.Context(), mode.Request{
+					Inputs: map[string]any{"inspect": inspect},
+					Code: `const id = ` + schedule + `(() => {
+						clearImmediate(id);
+						clearTimeout(id);
+						inputs.inspect();
+					});`,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkActivity(t, s, mode.BackgroundActivity{State: "idle"})
+				if seen != (mode.BackgroundActivity{State: "running", Timers: 1}) {
+					t.Fatalf("inside cleared callback: %+v", seen)
+				}
+			})
+		})
+	}
+}
+
 func TestBackgroundActivityTimerToHostCall(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, err := mode.New(mode.Options{})

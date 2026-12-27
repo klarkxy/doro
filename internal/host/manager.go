@@ -1333,9 +1333,9 @@ func (m *Manager) finishSessionClose(ctx context.Context, s *logicalSession, vm 
 	defer m.withLock(func() {
 		switch {
 		case s.vm != nil:
-			// Close failed with the original VM still live. Retain the slot
-			// and allow the caller to retry without loading a replacement.
-			s.closing = false
+			// Only reopen admission if shutdown has not taken ownership.
+			// A canceled turn may already have dropped its busy flag.
+			s.closing = m.closed
 		case !deleted:
 			// Keep the tombstone until the persisted archive is gone.
 			s.pendingDelete = true
@@ -1350,6 +1350,8 @@ func (m *Manager) finishSessionClose(ctx context.Context, s *logicalSession, vm 
 		m.withLock(func() {
 			s.vm = nil
 			s.state = StateClosed
+			// A failed Delete can only be retried as a delete, never a save.
+			s.pendingPersist = nil
 			m.releaseHotSlotLocked(s)
 		})
 	}
@@ -1413,11 +1415,11 @@ func (m *Manager) Close() error {
 			return
 		}
 		m.closed = true
-		// Decide which busy VMs must close without saving before cancellation
-		// can let Submit clear its busy flag. Otherwise shutdown may archive a
-		// partially woken VM over the last recoverable snapshot.
+		// A turn or reset can finish during cancellation. Reserve those
+		// generations for close without inspection before their owners can
+		// make them look idle and overwrite a recoverable archive.
 		for _, s := range m.sessions {
-			if s.vm != nil && s.busy {
+			if s.vm != nil && (s.busy || s.opKind == opResetting) {
 				s.closing = true
 			}
 		}
@@ -1511,7 +1513,7 @@ func (m *Manager) Close() error {
 			} else {
 				m.releaseHotSlotLocked(s)
 			}
-			if m.store != nil && (s.state == StateArchived || s.closing) && s.pendingPersist != nil {
+			if m.store != nil && s.pendingPersist != nil && (s.state == StateArchived || (s.state == StateHot && s.closing)) {
 				retryPersist = append(retryPersist, *s.pendingPersist)
 				s.pendingPersist = nil
 			}

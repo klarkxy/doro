@@ -145,17 +145,53 @@ func TestProbeLocalModulesRejectsArbitrarySourceLoaders(t *testing.T) {
 }
 
 func TestProbeLocalModulesSkipsScriptManifest(t *testing.T) {
+	for _, chain := range [][]string{
+		{"script.js"},
+		{"entry"},
+		{"entry.js", "payload.txt"},
+		{"entry.cjs", "payload.json"},
+	} {
+		t.Run(strings.Join(chain, "-"), func(t *testing.T) {
+			root := t.TempDir()
+			writeLocalModule(t, root, "alias/index.cjs", "")
+			// A valid JS block can also parse as an empty manifest.
+			writeLocalModule(t, root, "alias/"+chain[len(chain)-1], "{}")
+			link := "package.json"
+			for _, target := range chain {
+				if err := os.Symlink(target, filepath.Join(root, "alias", link)); err != nil {
+					t.Skipf("cannot create a manifest symlink: %v", err)
+				}
+				link = target
+			}
+			loader := discoveryLoader(t, root)
+			if got := ProbeLocalModules(loader, []string{"alias"}); len(got) != 0 {
+				t.Errorf("script-backed manifest should stay unverified: %v", got)
+			}
+			handle, err := loader.openRoot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer handle.Close()
+			budget := newModuleScanBudget()
+			_, err = loader.probeLoader(handle, budget).Load("/node_modules/alias/package.json")
+			if !errors.Is(err, errScriptManifest) || budget.manifestBytes != maxManifestBytes {
+				t.Errorf("manifest probe returned %v and read %d bytes", err, maxManifestBytes-budget.manifestBytes)
+			}
+			if !mode.NewStaticRegistry(loader).CanResolvePackage("alias") {
+				t.Fatal("discovery restriction affected explicit resolution")
+			}
+		})
+	}
+}
+
+func TestProbeLocalModulesFollowsJSONManifestLink(t *testing.T) {
 	root := t.TempDir()
-	writeLocalModule(t, root, "alias/index.cjs", "")
-	writeLocalModule(t, root, "alias/script.js", "{}")
-	if err := os.Symlink("script.js", filepath.Join(root, "alias/package.json")); err != nil {
+	writeLocalModule(t, root, "pkg/metadata.json", `{"exports":"./entry"}`)
+	writeLocalModule(t, root, "pkg/entry", "throw new Error('never run')")
+	if err := os.Symlink("metadata.json", filepath.Join(root, "pkg/package.json")); err != nil {
 		t.Skipf("cannot create a manifest symlink: %v", err)
 	}
-	loader := discoveryLoader(t, root)
-	if got := ProbeLocalModules(loader, []string{"alias"}); len(got) != 0 {
-		t.Fatalf("script-backed manifest should stay unverified: %v", got)
-	}
-	if !mode.NewStaticRegistry(loader).CanResolvePackage("alias") {
-		t.Fatal("discovery restriction affected explicit resolution")
+	if got := ProbeLocalModules(discoveryLoader(t, root), []string{"pkg"}); !got["pkg"] {
+		t.Fatalf("JSON manifest with extensionless entry should resolve: %v", got)
 	}
 }

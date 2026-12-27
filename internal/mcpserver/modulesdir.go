@@ -167,7 +167,7 @@ func (l *dirSourceLoader) readModuleDir(root *os.Root, name string, budget *modu
 	if budget.entries == 0 {
 		return nil
 	}
-	target, info, err := l.resolve(root, name)
+	target, info, err := l.resolve(root, name, false)
 	if err != nil || !info.IsDir() {
 		return nil
 	}
@@ -201,7 +201,7 @@ func (l *dirSourceLoader) listPackages(root *os.Root, budget *moduleScanBudget, 
 		}
 		kind := entry.Type()
 		if kind&(os.ModeSymlink|fs.ModeIrregular) != 0 {
-			_, info, err := l.resolve(root, filepath.Join(dir, name))
+			_, info, err := l.resolve(root, filepath.Join(dir, name), false)
 			// A confined directory link can have an explicitly allowed
 			// entry even when the directory itself cannot be listed.
 			// Only classify it here. accept probes the guarded file.
@@ -459,8 +459,12 @@ func (l *dirSourceLoader) load(root *os.Root, virtualPath string, scan *moduleSc
 	if trimmed, ok := strings.CutPrefix(rel, "node_modules/"); ok && trimmed != "" {
 		candidates = append(candidates, trimmed)
 	}
+	manifest := scan != nil && strings.HasSuffix(virtualPath, "/package.json")
 	for _, name := range candidates {
-		target, info, err := l.resolve(root, name)
+		target, info, err := l.resolve(root, name, manifest)
+		if errors.Is(err, errScriptManifest) {
+			return nil, "", err
+		}
 		if errors.Is(err, mode.ErrModuleNotFound) {
 			continue
 		}
@@ -493,8 +497,9 @@ func missingModuleCandidate(name string, err error) bool {
 // resolve walks link targets through the same handle used to read the file.
 // Cleaning a target such as "link/../file" up front would skip the link and
 // could change both the protected path and the source identity.
-func (l *dirSourceLoader) resolve(root *os.Root, name string) (string, os.FileInfo, error) {
+func (l *dirSourceLoader) resolve(root *os.Root, name string, manifest bool) (string, os.FileInfo, error) {
 	var hops []string
+	var nonJSONFile bool
 	addHop := func(rel string) {
 		hops = append(hops, filepath.Join(l.realRoot, rel))
 		if l.configuredRoot != l.realRoot {
@@ -553,6 +558,12 @@ func (l *dirSourceLoader) resolve(root *os.Root, name string) (string, os.FileIn
 			}
 			addHop(dir)
 		}
+		// Only file aliases matter. A directory link may have any name, but
+		// every file name in a manifest chain must identify JSON. Even an
+		// extensionless file can be a CommonJS entry via exports.
+		if manifest && info.Mode().IsRegular() && !strings.EqualFold(filepath.Ext(path), ".json") {
+			nonJSONFile = true
+		}
 		return dir, info, nil
 	}
 	target, info, err := walk(".", name)
@@ -568,6 +579,9 @@ func (l *dirSourceLoader) resolve(root *os.Root, name string) (string, os.FileIn
 		}
 	}
 	err = l.guard.Check(raw, resolved, name, hops)
+	if err == nil && nonJSONFile {
+		err = errScriptManifest
+	}
 	return target, info, err
 }
 
@@ -612,12 +626,6 @@ func readModuleFile(root *os.Root, target string, info os.FileInfo, virtualPath 
 	if scan != nil {
 		if !strings.HasSuffix(virtualPath, "/package.json") {
 			return nil, nil
-		}
-		// A package.json symlink can point at a script. Never read its
-		// contents as discovery metadata, even if the link itself was allowed.
-		switch strings.ToLower(filepath.Ext(target)) {
-		case ".js", ".cjs", ".mjs":
-			return nil, errScriptManifest
 		}
 		if st.Size() > scan.manifestBytes {
 			return nil, mode.ErrModuleLimitExceeded

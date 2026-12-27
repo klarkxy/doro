@@ -58,10 +58,33 @@ type resultSampler struct {
 	numbers   map[previewNumber]any
 	ambiguous map[*goja.Object]map[string]bool
 	orders    map[reflect.Value]*snapshotKeys
+	prefixes  map[*goja.Object]previewPrefix
 
 	// One whole-field conversion per sampler, never a mask shared across fields.
 	lastNative goja.String
 	lastUTF8   string
+}
+
+// On an early budget exit, keep the converted siblings of the failed
+// field at each level. Only the unread suffix still needs live descriptors.
+type previewPrefix struct {
+	items     []any
+	total     int64
+	fields    map[string]any
+	keys      []string
+	stoppedAt string
+	value     goja.Value
+}
+
+func (s *jsonResultState) rememberPrefix(obj *goja.Object, prefix previewPrefix) {
+	// A detached prefix is safe for direct display only without redaction.
+	if !s.samplePreviews || !s.oversized || s.sampler == nil || s.sampler.rt.redact != nil {
+		return
+	}
+	if s.sampler.prefixes == nil {
+		s.sampler.prefixes = make(map[*goja.Object]previewPrefix)
+	}
+	s.sampler.prefixes[obj] = prefix
 }
 
 // Keep JS enumeration order per detached map, even for different snapshots
@@ -150,12 +173,28 @@ func (p *resultSampler) field(parent any, key string, room, textRoom, depth int)
 	}
 	obj := parent.(*goja.Object)
 	const omitted = "…"
-	d := p.rt.safeOwnPropDesc(p.vm, obj, key)
-	if d.readErr != nil || !d.exists || d.isAccessor || d.value == nil {
-		return omitted
+	var value goja.Value
+	if prefix, ok := p.prefixes[obj]; ok {
+		if prefix.items != nil {
+			if i, err := strconv.Atoi(key); err == nil && i >= 0 && i < len(prefix.items) {
+				return p.detached(prefix.items[i], room, depth)
+			}
+		} else if _, known := prefix.fields[key]; known {
+			return p.field(prefix.fields, key, room, textRoom, depth)
+		}
+		if key == prefix.stoppedAt {
+			value = prefix.value
+		}
+	}
+	if value == nil {
+		d := p.rt.safeOwnPropDesc(p.vm, obj, key)
+		if d.readErr != nil || !d.exists || d.isAccessor || d.value == nil {
+			return omitted
+		}
+		value = d.value
 	}
 	var sample any
-	switch x := d.value.(type) {
+	switch x := value.(type) {
 	case goja.String:
 		sample = p.text(previewField{obj, key}, x, textRoom)
 	case *goja.Object:
@@ -255,6 +294,12 @@ func (p *resultSampler) container(obj *goja.Object, room, depth int) any {
 	}
 	p.visiting[obj] = struct{}{}
 	defer delete(p.visiting, obj)
+	if prefix, ok := p.prefixes[obj]; ok {
+		if prefix.items != nil {
+			return p.array(obj, prefix.total, room, depth)
+		}
+		return p.object(obj, snapshotKeys{original: prefix.keys}, room, depth)
+	}
 	switch obj.ClassName() {
 	case "Array":
 		if n, ok := p.rt.safeArrayLength(p.vm, obj); ok {

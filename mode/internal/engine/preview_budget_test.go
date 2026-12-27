@@ -2,6 +2,7 @@ package engine
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -78,6 +79,35 @@ func TestSampledArrayEndpointBudgets(t *testing.T) {
 			wire, _ := json.Marshal(got.Value)
 			if len(wire) > tc.limit || got.Value != tc.want || got.Coverage.Head != 1 || got.Coverage.Tail != 1 || got.Coverage.Total != 4 || !got.Truncated {
 				t.Fatalf("limit=%d want=%s got=%+v", tc.limit, tc.want, got)
+			}
+		})
+	}
+}
+
+func TestSampledNestedKeyKeepsSnapshot(t *testing.T) {
+	for _, tc := range []struct{ name, expr, want, live string }{
+		{"object", `({id:"before", get next(){this.id="after"; return large()}})`, `"id":"before"`, "row.id"},
+		{"array", `Object.defineProperty(["before",0],"1",{get(){this[0]="after"; return large()}})`, `"before"`, "row[0]"},
+		{"nested", `({data:[{id:"before"}], get next(){this.data[0].id="after"; return large()}})`, `"id":"before"`, "row.data[0].id"},
+		{"deleted key", `({get id(){return "before"}, get next(){delete this.id; this.live="after"; return large()}})`, `"id":"before"`, "row.live"},
+		{"deep stop", `({id:"before", groups:[{get next(){row.id="after"; return large()}}]})`, `"id":"before"`, "row.id"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const limit = 192
+			r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, MaxResultBytes: limit})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			got := mustEval(t, r, `let reads=0, skipped=0;
+				function large(){reads++; return {get ["&".repeat(40)](){skipped++;return 0}}}
+				const row=`+tc.expr+`; row`, nil)
+			state := mustEval(t, r, `[reads,skipped,`+tc.live+`].join(",")`, nil)
+			raw, _ := got.Value.(string)
+			wire, _ := json.Marshal(raw)
+			if !got.Truncated || !json.Valid([]byte(raw)) || len(wire) > limit || !strings.Contains(raw, tc.want) ||
+				strings.Contains(raw, "after") || state.Value != "1,0,after" {
+				t.Fatalf("preview=%q live=%v", raw, state.Value)
 			}
 		})
 	}

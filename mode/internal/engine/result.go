@@ -354,6 +354,7 @@ func (s *jsonResultState) convertObject(obj *goja.Object, depth int) (any, bool)
 			}
 			elem, ok := s.convertField(obj, key, elemVal, depth+1)
 			if !ok {
+				s.rememberPrefix(obj, previewPrefix{items: arr, total: rawLen, stoppedAt: key, value: elemVal})
 				return nil, false
 			}
 			arr = append(arr, elem)
@@ -406,6 +407,7 @@ func (s *jsonResultState) convertObject(obj *goja.Object, depth int) (any, bool)
 			}
 			val, ok := s.convertField(obj, k, propVal, depth+1)
 			if !ok {
+				s.rememberPrefix(obj, previewPrefix{fields: out, keys: keys, stoppedAt: k, value: propVal})
 				return nil, false
 			}
 			out[k] = val

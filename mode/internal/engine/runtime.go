@@ -1707,26 +1707,20 @@ func (r *Runtime) mapRejectedReason(defaultFile string, reason goja.Value) *Eval
 	return ev
 }
 
-func (r *Runtime) sourceLocation(filename string, line, column int, compiled bool) (int, int) {
+func (r *Runtime) sourceLine(filename string, line int) int {
 	if count, ok := r.turnLines.Load(filename); ok {
-		return mapWrapperLine(line, count.(int)), column
+		return mapWrapperLine(line, count.(int))
 	}
-	// Virtual CommonJS names are absolute. Leave external textual frames
-	// alone, even if their filename happens to match an installed module.
-	if compiled && line == 1 && strings.HasPrefix(filename, "/") {
-		column = max(1, column-len(cjsWrapperHeader))
-	}
-	return line, column
+	return line
 }
 
 func (r *Runtime) mapOneStackFrame(f goja.StackFrame) StackFrame {
 	pos := f.Position()
-	line, column := r.sourceLocation(pos.Filename, pos.Line, pos.Column, true)
 	return StackFrame{
 		FuncName: f.FuncName(),
 		Filename: pos.Filename,
-		Line:     line,
-		Column:   column,
+		Line:     r.sourceLine(pos.Filename, pos.Line),
+		Column:   pos.Column,
 	}
 }
 
@@ -1797,7 +1791,7 @@ func (r *Runtime) parseJSStackString(stackStr string) []StackFrame {
 			continue
 		}
 		fname := strings.Join(parts[:len(parts)-2], ":")
-		ln, col = r.sourceLocation(fname, ln, col, pcIdx != -1)
+		ln = r.sourceLine(fname, ln)
 		if fname == bootstrapFilename {
 			continue
 		}

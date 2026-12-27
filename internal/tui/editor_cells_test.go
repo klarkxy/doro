@@ -301,3 +301,17 @@ func TestReadlineTabFirstPaintAfterEdit(t *testing.T) {
 		})
 	}
 }
+
+func TestReadlineSplitUTF8(t *testing.T) {
+	// tty10pe returns a byte at a time if a read ends mid-rune.
+	// A following edit key must still be dispatched as a command.
+	p := &auto.Pilot{Text: []string{
+		"a", "\xe4", "\xb8", "\xad", keys.CtrlV, "\xf0", "\x9f", "\x98", "\x80",
+		"\xe4", keys.Backspace, "b", keys.Enter,
+	}}
+	ed := NewReadlineEditor(ReadlineConfig{Writer: &bytes.Buffer{}, Tty: p})
+	defer ed.Close()
+	if got, err := ed.ReadLine(t.Context(), "p> "); err != nil || got != "a中😀b" {
+		t.Fatalf("got %q, err=%v", got, err)
+	}
+}

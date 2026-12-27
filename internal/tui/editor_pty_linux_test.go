@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -78,6 +79,9 @@ func checkKeysDuringPaint(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// The adapter reads 1024 bytes at a time. A three-byte rune spans
+	// the first boundary when the terminal delivers a full chunk.
+	paste := strings.Repeat("中", 600) + "\t!"
 	for _, tc := range []struct {
 		first, during, want string
 		err                 error
@@ -85,6 +89,7 @@ func checkKeysDuringPaint(t *testing.T) {
 		{"a", keys.Backspace + "b" + keys.Enter, "b", nil},
 		{"a", keys.CtrlC, "", ErrInterrupted},
 		{keys.CtrlD, "", "", io.EOF},
+		{paste + keys.Enter, "", paste, nil},
 	} {
 		ed.editor.OnAfterRender = func(*readline.Buffer, int) {
 			ed.editor.OnAfterRender = nil

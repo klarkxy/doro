@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/clipperhouse/uax29/v2/graphemes"
 	"github.com/nyaosorg/go-readline-ny"
@@ -36,6 +37,7 @@ type promptTTY struct {
 	buffer    *readline.Buffer
 	inCommand readline.Command
 	quoted    *quotedKey
+	unread    string
 	out       *bufio.Writer
 	search    strings.Builder
 	oldPrefix []reflowCell // Non-nil during an off-screen edit, even for an empty prefix.
@@ -194,8 +196,24 @@ func (t *promptTTY) visibleWidth() int {
 
 // An already-open TTY owns its resize callback. Sample it after each
 // blocking read, while it is still safe to repaint before dispatch.
-func (t *promptTTY) readKey() (string, error) {
-	key, err := t.Tty.GetKey()
+func (t *promptTTY) readKey() (key string, err error) {
+	key, t.unread = t.unread, ""
+	if key == "" {
+		key, err = t.Tty.GetKey()
+	}
+	// tty10pe decodes each 1024-byte read separately. Complete only
+	// a split UTF-8 rune and leave the next independent key for dispatch.
+	for err == nil && key != "" && !utf8.FullRuneInString(key) {
+		next, nextErr := t.Tty.GetKey()
+		if nextErr != nil {
+			return "", nextErr
+		}
+		if len(next) != 1 || utf8.RuneStart(next[0]) {
+			t.unread = next
+			break
+		}
+		key += next
+	}
 	if !t.ownsTTY && err == nil {
 		if w, h, sizeErr := t.Tty.Size(); sizeErr == nil && w != t.visibleWidth() {
 			t.onResize(w, h)

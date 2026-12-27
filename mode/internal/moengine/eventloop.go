@@ -1068,6 +1068,9 @@ func (l *EventLoop) run() {
 		}
 		if len(l.jobs) == 0 {
 			l.mu.Unlock()
+			// Release dead interpreter register/frame slots when the loop goes
+			// idle so deleted JS strings/objects can be collected promptly.
+			l.realm.ReleaseScratch()
 			<-l.wakeupCh
 			continue
 		}

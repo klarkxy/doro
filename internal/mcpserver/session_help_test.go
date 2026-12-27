@@ -10,7 +10,8 @@ func TestSessionHelpDoesNotResolveLazyFacade(t *testing.T) {
 	c := openWindowClient(t, t.TempDir(), "", "readonly")
 	defer c.close()
 	c.want(t, "", `String(!dir().includes("session") &&
-		!require.available().includes("session") && help.search("session.history").total === 0 &&
+		!require.available().includes("session") && require.resolve("session") === null &&
+		help.search("session.history").total === 0 &&
 		!help("session").includes("vm_generation"))`, "true")
 
 	c.want(t, "docs", `
@@ -25,7 +26,9 @@ func TestSessionHelpDoesNotResolveLazyFacade(t *testing.T) {
 				help(fn).includes(marker) && help(fn).includes("(async)") &&
 				help(fn).includes("Example:") && !hit.summary.includes("Example:");
 		});
-		String(matches && dir().includes("session") && dir(session).length === 6 &&
+		const id = require.resolve("session");
+		String(matches && id === "module:session:session" && help(id).includes('require("session")') &&
+			dir().includes("session") && dir(session).length === 6 &&
 			help(session).includes("session.status()") && !help("session").includes("Example:") &&
 			!help("session").includes("session.save") && !require.list().includes("session"))
 	`, "true")

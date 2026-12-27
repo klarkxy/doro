@@ -264,6 +264,15 @@ func redactLiterals(text string, vals []string) string {
 	return out
 }
 
+// RedactOverlapping protects complete fields that can become head/tail
+// samples, including after JSON escaping. Match in the original field so
+// replacing one literal cannot expose the remainder of another.
+func (s *SecretScrubber) RedactOverlapping(text string) string {
+	vals, _ := s.snapshot()
+	masked, _ := redactPreviewRange(text, 0, len(text), vals)
+	return masked
+}
+
 // RedactPreviewEdge protects a prefix or suffix cut from a longer value.
 // A match crossing the inner cut can leave up to longest-1 raw bytes there.
 // Compute the guard and all matches in raw coordinates. A tail can start
@@ -290,7 +299,18 @@ func (s *SecretScrubber) RedactPreviewEdge(text string, tail bool) (string, bool
 		hi = len(truncateUTF8Bytes(text, hi-guard))
 	}
 
-	var hidden []bool
+	return redactPreviewRange(text, lo, hi, vals)
+}
+
+func redactPreviewRange(text string, lo, hi int, vals []string) (string, bool) {
+	// Distinguish adjacent matches (one mask each) from overlaps (a
+	// single mask), independent of the order in which keys are visited.
+	const (
+		visible byte = iota
+		matchStart
+		matchBody
+	)
+	var hidden []byte
 	for _, key := range vals {
 		for off := 0; off < len(text); {
 			at := strings.Index(text[off:], key)
@@ -298,7 +318,7 @@ func (s *SecretScrubber) RedactPreviewEdge(text string, tail bool) (string, bool
 				break
 			}
 			if hidden == nil {
-				hidden = make([]bool, len(text))
+				hidden = make([]byte, len(text))
 			}
 			start := off + at
 			off = start + len(key)
@@ -306,8 +326,11 @@ func (s *SecretScrubber) RedactPreviewEdge(text string, tail bool) (string, bool
 			// the furthest in one bounded search, then advance a full key.
 			window := text[start : off+min(len(key)-1, len(text)-off)]
 			end := off + strings.LastIndex(window, key)
-			for i := start; i < end; i++ {
-				hidden[i] = true
+			if hidden[start] == visible {
+				hidden[start] = matchStart
+			}
+			for i := start + 1; i < end; i++ {
+				hidden[i] = matchBody
 			}
 		}
 	}
@@ -316,9 +339,9 @@ func (s *SecretScrubber) RedactPreviewEdge(text string, tail bool) (string, bool
 	}
 	var out strings.Builder
 	for i := lo; i < hi; i++ {
-		if !hidden[i] {
+		if hidden[i] == visible {
 			out.WriteByte(text[i])
-		} else if i == lo || !hidden[i-1] {
+		} else if i == lo || hidden[i] == matchStart {
 			out.WriteString(SecretMask)
 		}
 	}

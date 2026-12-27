@@ -701,3 +701,17 @@ func TestPreviewEdgesRedactLiteralsFormedByMasks(t *testing.T) {
 		}
 	}
 }
+
+func TestOverlappingPreviewKeepsAdjacentMasks(t *testing.T) {
+	const a, b = "synthetic-A", "synthetic-B"
+	s := NewSecretScrubber(a, b)
+	const text = "start-" + a + b + "-end"
+	want := s.Redact(text)
+	if got := s.RedactOverlapping(text); got != want {
+		t.Fatalf("adjacent masks: got %q, want %q", got, want)
+	}
+	guard := strings.Repeat(".", s.MaxSecretLen()-1)
+	if got, changed := s.RedactPreviewEdge(guard+text, true); !changed || got != want {
+		t.Fatalf("adjacent masks in suffix: got %q changed=%v, want %q", got, changed, want)
+	}
+}

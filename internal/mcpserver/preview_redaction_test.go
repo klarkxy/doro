@@ -168,3 +168,60 @@ func TestMCPPreviewSecretWindowBoundaries(t *testing.T) {
 		})
 	}
 }
+
+func TestMCPPreviewOverlappingLiterals(t *testing.T) {
+	const budget = 128
+	const left, shared, right = "LEFT", "SYNTHETIC", "RIGHT"
+	const overlap = left + shared + right
+	const inner = "synthetic-inner-value"
+	const edge = overlap + "/ABCD" + inner + "EFGH"
+	srv, err := New(Config{TrustMode: true, DisableArchive: true, MaxResultBytes: budget,
+		Secrets: preset.NewSecretScrubber(left+shared, shared+right, inner, "ABCD***EFGH"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs, _, closeClient := connectTestClient(t, srv)
+	defer closeClient()
+	for _, tc := range []struct {
+		name, middle string
+	}{
+		{"whole", strings.Repeat("x", 500)},
+		{"windows", strings.Repeat("x", 10000)},
+		// Fits the raw budget and only overflows after escaping.
+		{"encoded", strings.Repeat("&", 20)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := "start-" + edge + tc.middle + edge + "-end"
+			if tc.name == "encoded" && len(source)+2 > budget {
+				t.Fatal("fixture no longer reaches encoded overflow")
+			}
+			res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: RunCodeToolName, Arguments: map[string]any{
+				"session": tc.name, "code": "inputs.source", "inputs": map[string]any{"source": source},
+			}})
+			if err != nil || res.IsError {
+				t.Fatalf("run_code failed: %v (%v)", res, err)
+			}
+			out := decodeRunCodeOutput(t, res)
+			wire, err := json.Marshal([]any{res.Content, res.StructuredContent})
+			result, _ := json.Marshal(out.Result)
+			p, ok := out.Result.(string)
+			if err != nil || !ok || !out.Truncated || !out.Preview || len(result) > budget ||
+				!strings.HasPrefix(p, "start-***/***") || !strings.HasSuffix(p, "***/***-end") ||
+				!strings.Contains(out.Notice, "offsets unavailable") {
+				t.Fatalf("unexpected sample: %s (%v)", wire, err)
+			}
+			for _, residue := range []string{left, shared, right, "ABCD", "EFGH"} {
+				if strings.Contains(string(wire), residue) {
+					t.Fatalf("leaked %q: %s", residue, wire)
+				}
+			}
+			next, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: RunCodeToolName, Arguments: map[string]any{
+				"session": tc.name, "code": "_1 === inputs.source", "inputs": map[string]any{"source": source},
+			}})
+			if err != nil || next.IsError || decodeRunCodeOutput(t, next).Result != true {
+				t.Fatalf("live source changed: %v (%v)", next, err)
+			}
+		})
+	}
+}

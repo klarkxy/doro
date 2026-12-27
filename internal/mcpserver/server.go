@@ -370,7 +370,7 @@ func New(cfg Config) (*Server, error) {
 		if secrets == nil {
 			secrets = preset.NewSecretScrubberFromEnv(os.Environ())
 		}
-		redact, redactEdge = secrets.Redact, secrets.RedactPreviewEdge
+		redact, redactEdge = secrets.RedactOverlapping, secrets.RedactPreviewEdge
 	}
 
 	baseModeOpts := mode.Options{

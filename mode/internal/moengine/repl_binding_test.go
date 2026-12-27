@@ -460,3 +460,109 @@ module.exports = async (v) => { return (await Promise.resolve(v)) + 1; };`
 		t.Fatalf("CJS exported async fn: got %+v, want 42", res)
 	}
 }
+
+// TestREPL_MargoAuditEdgeCases verifies every REPL compiler edge case flagged
+// in the #348 foundation audit: expression-body arrows, calling functions before
+// declaration (including cross-turn override), mixed destructuring declarations,
+// inline "use strict" with var, already-fulfilled objects not double-reading
+// `then` across await, cross-turn canceled await scope retention, trailing `//`
+// comment not polluting history slots, and standalone CR syntax line mapping.
+func TestREPL_MargoAuditEdgeCases(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	defer r.Close()
+
+	// 1. Expression-body arrows (sync and async) in non-trailing statements & control flow.
+	resArrow := mustEval(t, r, `
+		const values = [];
+		[1, 2].forEach(x => values.push(x));
+		const asyncDouble = async x => await Promise.resolve(x * 2);
+		if (true) { [3].map(n => values.push(n)); }
+		[values.length, await asyncDouble(21)]
+	`, nil)
+	if !reflect.DeepEqual(resArrow.Value, []any{int64(3), int64(42)}) {
+		t.Fatalf("expression-body arrows: got %+v, want [3 42]", resArrow)
+	}
+
+	// 2. Calling hoisted function before declaration (new binding and overriding prior turn).
+	resHoist1 := mustEval(t, r, `const answer = twice(21); function twice(x) { return x * 2 } answer`, nil)
+	if !resHoist1.HasResult || resHoist1.Value != int64(42) {
+		t.Fatalf("hoist new binding: got %+v, want 42", resHoist1)
+	}
+	resHoist2 := mustEval(t, r, `const answer2 = twice(21); function twice(x) { return x * 3 } answer2`, nil)
+	if !resHoist2.HasResult || resHoist2.Value != int64(63) {
+		t.Fatalf("hoist override prior turn: got %+v, want 63", resHoist2)
+	}
+
+	// 3. Mixed destructuring + simple declarator preserves side-effect order and cross-turn bindings.
+	resMixed := mustEval(t, r, `let hits = 0; const [mx] = (++hits, [7]), my = 2; hits`, nil)
+	if !resMixed.HasResult || resMixed.Value != int64(1) {
+		t.Fatalf("mixed destructuring hits: got %+v, want 1", resMixed)
+	}
+	if got := mustEval(t, r, `[mx, my]`, nil).Value; !reflect.DeepEqual(got, []any{int64(7), int64(2)}) {
+		t.Fatalf("mixed destructuring cross-turn bindings: got %#v, want [7 2]", got)
+	}
+
+	// 4. Inline "use strict" with var preserves strict mode.
+	resStrict := mustEval(t, r, `"use strict"; var strictX = 1; function strictF() { return this } strictF() === undefined`, nil)
+	if !resStrict.HasResult || resStrict.Value != true {
+		t.Fatalf("inline use strict with var: got %+v, want true", resStrict)
+	}
+
+	// 5. Already-fulfilled object must NOT double-read `then` across await.
+	resThen := mustEval(t, r, `
+		const obj = {};
+		const p = Promise.resolve(obj);
+		Object.defineProperty(obj, "then", { get() { throw new Error("read again") } });
+		let result;
+		try { result = await p } catch { result = null }
+		result === obj
+	`, nil)
+	if !resThen.HasResult || resThen.Value != true {
+		t.Fatalf("already-fulfilled object double-read then: got %+v, want true", resThen)
+	}
+
+	// 6. Cross-turn canceled await on shared Promise does not resume after timeout.
+	mustEval(t, r, `
+		const events = [];
+		const sharedSource = sleep(40);
+		async function later(p) {
+			try { await p; events.push("resumed"); }
+			catch { events.push("caught"); }
+			finally { events.push("finally"); }
+		}
+	`, nil)
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+	defer shortCancel()
+	_, err = r.Eval(shortCtx, `await later(sharedSource)`, nil)
+	var ev *EvalError
+	if !errors.As(err, &ev) || ev.Kind != ErrKindInterrupted {
+		t.Fatalf("expected interrupted error for short await, got %v", err)
+	}
+	resEvents := mustEval(t, r, `await sharedSource; await sleep(10); events.join("|")`, nil)
+	if !resEvents.HasResult || resEvents.Value != "" {
+		t.Fatalf("canceled cross-turn await resumed: got %+v, want empty string", resEvents)
+	}
+
+	// 7. Trailing single-line comment on declaration-only turn must NOT record a history slot.
+	rFresh, err := NewRuntime(RuntimeOptions{})
+	if err != nil {
+		t.Fatalf("NewRuntime fresh: %v", err)
+	}
+	defer rFresh.Close()
+	resComment := mustEval(t, rFresh, `const onlyDecl = 1; // trailing comment without newline`, nil)
+	if resComment.HasResult || resComment.ResultRef != "" {
+		t.Fatalf("trailing comment declaration recorded result: %+v", resComment)
+	}
+	if got := mustEval(t, rFresh, `typeof _1`, nil).Value; got != "undefined" {
+		t.Fatalf("trailing comment declaration created _1: typeof=%v", got)
+	}
+
+	// 8. Standalone CR line separator maps subsequent syntax error to line 2.
+	_, err = rFresh.Eval(context.Background(), "const a = 1;\rconst b = ;", nil)
+	if !errors.As(err, &ev) || ev.Kind != ErrKindSyntax || ev.Line != 2 || ev.Column != 11 {
+		t.Fatalf("standalone CR syntax error pos: got %+v, want line 2 col 11", ev)
+	}
+}

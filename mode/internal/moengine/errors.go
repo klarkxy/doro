@@ -1,5 +1,3 @@
-// Baseline MoeJS error types, GoError constructor, and hostFailure wrapping for Wave 1 (#348).
-// TODO(#351): complete full error mapping, stack collapsing edge cases, and host error tests in #351.
 package moengine
 
 import (
@@ -86,7 +84,8 @@ func (e *EvalError) Unwrap() error {
 }
 
 // exceptionCause isolates a captured JS *moejs.Exception so errors.Is/As
-// never re-enter the VM off-loop.
+// never re-enter a VM off-loop while preserving *moejs.Exception matching
+// and the captured host cause.
 type exceptionCause struct {
 	exception *moejs.Exception
 	message   string
@@ -104,6 +103,9 @@ func (e *exceptionCause) As(target any) bool {
 	return ok
 }
 
+// A host can forward a live exception from another VM or a typed nil
+// pointer. Calling Error or Unwrap on either can execute JS or panic.
+// Replace affected branches before formatting or matching host failures.
 func safeHostError(err error) error {
 	if snapshot := snapshotHostBranch(err); snapshot != nil {
 		return snapshot
@@ -117,6 +119,8 @@ func nilErrorPointer(err error) bool {
 }
 
 func snapshotHostBranch(err error) error {
+	// Do not leave a nil receiver in the tree for a later errors.Is/As
+	// traversal, even when an earlier sibling supplied the classification.
 	if nilErrorPointer(err) {
 		return &hostErrorBranch{original: err}
 	}
@@ -124,7 +128,7 @@ func snapshotHostBranch(err error) error {
 	case *moejs.Exception:
 		return &exceptionCause{exception: e, message: "JavaScript exception"}
 	case *exceptionCause, *hostErrorBranch:
-		return nil
+		return nil // already captured on the originating loop
 	case interface{ Unwrap() error }:
 		if child := snapshotHostBranch(e.Unwrap()); child != nil {
 			return &hostErrorBranch{original: err, children: []error{child}}
@@ -147,6 +151,8 @@ func snapshotHostBranch(err error) error {
 	return nil
 }
 
+// Don't format the original wrapper or reconstruct its text from private
+// children. Preserve identity and the safe branches for Go error inspection.
 type hostErrorBranch struct {
 	original error
 	children []error
@@ -155,6 +161,8 @@ type hostErrorBranch struct {
 func (e *hostErrorBranch) Error() string   { return "host error (details unavailable)" }
 func (e *hostErrorBranch) Unwrap() []error { return e.children }
 
+// Match the original node only. Calling errors.Is or errors.As on it
+// would traverse the live JS branch instead of the captured children.
 func (e *hostErrorBranch) Is(target error) bool {
 	if reflect.ValueOf(e.original).Comparable() && e.original == target {
 		return true
@@ -173,8 +181,9 @@ func (e *hostErrorBranch) As(target any) bool {
 	return ok && !nilErrorPointer(e.original) && matcher.As(target)
 }
 
-// hostFailure binds a Go error cause to its originating GoError instance so
-// script-created GoError copies cannot forge a host cause.
+// GoError.value is visible to scripts. Bind it to its original exception
+// without giving scripts an Unwrap method or keeping discarded exceptions
+// and their user properties alive through a retained value.
 type hostFailure struct {
 	message string
 	cause   error
@@ -236,6 +245,8 @@ func (r *Runtime) newGoError(vm *moejs.Runtime, err error) *moejs.Object {
 func (r *Runtime) newHostFailure(vm *moejs.Runtime, message string, cause error) *moejs.Object {
 	rlm := vm.Realm()
 	failure := &hostFailure{message: message, cause: cause}
+	// Define the cause on the fresh object directly. An inherited setter on
+	// Object.prototype must not intercept the rejection or acquire the private cause.
 	obj := rlm.NewError(moejsengine.KindError, "%s", message)
 	if r.goErrorProto != nil {
 		_ = obj.SetPrototypeOf(rlm, r.goErrorProto)
@@ -248,7 +259,9 @@ func (r *Runtime) newHostFailure(vm *moejs.Runtime, message string, cause error)
 }
 
 func (r *Runtime) hostErrorCause(obj *moejs.Object) error {
-	if r.loop == nil || obj == nil || isJSProxy(obj) || obj.Class() != moejsengine.ClassError {
+	// Prototypes are mutable and even a script-created GoError can copy
+	// another error's value. Only the original pair carries a Go cause.
+	if r.loop == nil || r.loop.vm == nil || obj == nil || isJSProxy(obj) || obj.Class() != moejsengine.ClassError {
 		return nil
 	}
 	desc := r.safeOwnPropDesc(r.loop.vm, obj, "value")

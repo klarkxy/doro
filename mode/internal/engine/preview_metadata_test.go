@@ -146,3 +146,25 @@ func TestSampledDetailsRedactBeforeFormatting(t *testing.T) {
 		t.Fatalf("masks=%d preview=%q", calls, raw)
 	}
 }
+
+func TestEmptyAccessorWithDescriptorNames(t *testing.T) {
+	for _, key := range []string{"get", "set", "value", "writable", "enumerable", "configurable"} {
+		t.Run(key, func(t *testing.T) {
+			r, err := NewRuntime(RuntimeOptions{SamplePreviews: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			got := mustEval(t, r, `const record=Object.defineProperty({},"empty",{enumerable:true,get:undefined,set:undefined});
+				record.data=undefined; Object.prototype["`+key+`"]=17; help(record)`, nil)
+			raw, _ := got.Value.(string)
+			if !strings.Contains(raw, "empty: [Getter]") || !strings.Contains(raw, "data: undefined") {
+				t.Errorf("help=%q", raw)
+			}
+			bindings, err := r.InspectBindings(SnapshotOptions{})
+			if err != nil || len(bindings) != 1 || bindings[0].UnarchivedReason != "accessor_property" {
+				t.Fatalf("bindings=%+v err=%v", bindings, err)
+			}
+		})
+	}
+}

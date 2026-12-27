@@ -551,12 +551,19 @@ const slotBootstrapJS = `(function(takePendingErr) {
         // holding undefined. Goja assigns these six fields on a fresh
         // ordinary object. Never let a prototype hook intercept a write.
         if (getPrototypeOf(objectProto) !== null ||
-            hasOwn(objectProto, "get") || hasOwn(objectProto, "set") ||
-            hasOwn(objectProto, "value") || hasOwn(objectProto, "writable") ||
-            hasOwn(objectProto, "enumerable") || hasOwn(objectProto, "configurable")) {
-          return out; // Own and enumerable flags are known, value is unsafe.
+            lookupSetter(objectProto, "get") || lookupSetter(objectProto, "set") ||
+            lookupSetter(objectProto, "value") || lookupSetter(objectProto, "writable") ||
+            lookupSetter(objectProto, "enumerable") || lookupSetter(objectProto, "configurable")) {
+          out.unreadable = true;
+          return out;
         }
-        out.isAccessor = hasOwn(getOwnDesc(obj, key), "get");
+        const desc = getOwnDesc(obj, key);
+        out.isAccessor = hasOwn(desc, "get") || hasOwn(desc, "set");
+        // Read-only inherited fields may suppress descriptor assignments.
+        if (!out.isAccessor && !hasOwn(desc, "value") && !hasOwn(desc, "writable")) {
+          out.unreadable = true;
+          return out;
+        }
       }
       if (!out.isAccessor) out.value = value;
     }

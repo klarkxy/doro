@@ -277,7 +277,7 @@ func classifyHTTPError(proto Protocol, resp *http.Response, secret string) error
 		case ProtocolAnthropic:
 			kind = classifyAnthropicEventError(errCode, errType, topCode, topType)
 		case ProtocolOpenAI:
-			kind = classifyOpenAIEventError(errCode, errType, topCode, topType)
+			kind = classifyProviderEventError(errCode, errType, topCode, topType)
 		case ProtocolOpenAIResponses:
 			kind = classifyOpenAIResponsesEventError(errCode, errType, topCode, topType)
 		default:

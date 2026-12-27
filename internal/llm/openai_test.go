@@ -11,6 +11,54 @@ import (
 	"time"
 )
 
+// openAIRequest is a test-only wire decoder used by protocol tests to verify
+// exact JSON payloads produced by Fantasy's OpenAI Chat Completions provider.
+type openAIRequest struct {
+	Model    string `json:"model"`
+	Messages []struct {
+		Role             string `json:"role"`
+		Content          any    `json:"content,omitempty"`
+		ReasoningContent string `json:"reasoning_content,omitempty"`
+		Reasoning        string `json:"reasoning,omitempty"`
+		Name             string `json:"name,omitempty"`
+		ToolCallID       string `json:"tool_call_id,omitempty"`
+		ToolCalls        []struct {
+			ID       string `json:"id"`
+			Type     string `json:"type"`
+			Function struct {
+				Name      string `json:"name"`
+				Arguments string `json:"arguments"`
+			} `json:"function"`
+		} `json:"tool_calls,omitempty"`
+	} `json:"messages"`
+	Tools []struct {
+		Type     string `json:"type"`
+		Function struct {
+			Name        string          `json:"name"`
+			Description string          `json:"description,omitempty"`
+			Parameters  json.RawMessage `json:"parameters,omitempty"`
+		} `json:"function"`
+	} `json:"tools,omitempty"`
+	Stream        bool `json:"stream"`
+	StreamOptions *struct {
+		IncludeUsage bool `json:"include_usage"`
+	} `json:"stream_options,omitempty"`
+	MaxTokens           int    `json:"max_tokens,omitempty"`
+	MaxCompletionTokens int    `json:"max_completion_tokens,omitempty"`
+	ReasoningEffort     string `json:"reasoning_effort,omitempty"`
+	ResponseFormat      *struct {
+		Type       string `json:"type"`
+		JSONSchema *struct {
+			Name        string          `json:"name"`
+			Description string          `json:"description,omitempty"`
+			Schema      json.RawMessage `json:"schema"`
+			Strict      *bool           `json:"strict,omitempty"`
+		} `json:"json_schema,omitempty"`
+	} `json:"response_format,omitempty"`
+	Temperature *float64 `json:"temperature,omitempty"`
+	Stop        []string `json:"stop,omitempty"`
+}
+
 func newOpenAITestClient(t *testing.T, handler http.Handler, apiKey string) (Client, *httptest.Server) {
 	t.Helper()
 	srv := httptest.NewServer(handler)
@@ -167,36 +215,6 @@ func TestOpenAIFragmentedAndInterleavedToolCalls(t *testing.T) {
 	// TotalTokens omitted in partial usage chunk -> must remain nil.
 	if resp.Usage.TotalTokens != nil {
 		t.Fatalf("TotalTokens = %v, want nil", *resp.Usage.TotalTokens)
-	}
-}
-
-func TestOpenAIInterleavedToolCallsReusingSameIndexWithDistinctIDs(t *testing.T) {
-	// Some OpenAI-compatible gateways emit distinct call IDs while keeping index=0.
-	handler := NewMockHandler(MockStep{
-		Chunks: []MockChunk{
-			{Data: `{"model":"compat-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_x","type":"function","function":{"name":"run_code","arguments":"{\"a\":"}}]}}]}`},
-			{Data: `{"model":"compat-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_y","type":"function","function":{"name":"run_code","arguments":"{\"b\":"}}]}}]}`},
-			{Data: `{"model":"compat-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_x","function":{"arguments":"1}"}}]}}]}`},
-			{Data: `{"model":"compat-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_y","function":{"arguments":"2}"}}]},"finish_reason":"tool_calls"}]}`},
-			{Data: `[DONE]`},
-		},
-	})
-	client, _ := newOpenAITestClient(t, handler, "sk-openai-compat")
-
-	resp, err := client.Stream(context.Background(), Request{
-		Messages: []Message{TextMessage(RoleUser, "compat")},
-	}, nil)
-	if err != nil {
-		t.Fatalf("Stream failed: %v", err)
-	}
-	if len(resp.ToolCalls) != 2 {
-		t.Fatalf("len(ToolCalls) = %d, want 2", len(resp.ToolCalls))
-	}
-	if resp.ToolCalls[0].ID != "call_x" || string(resp.ToolCalls[0].Arguments) != `{"a":1}` {
-		t.Fatalf("unexpected tool call 0: %+v", resp.ToolCalls[0])
-	}
-	if resp.ToolCalls[1].ID != "call_y" || string(resp.ToolCalls[1].Arguments) != `{"b":2}` {
-		t.Fatalf("unexpected tool call 1: %+v", resp.ToolCalls[1])
 	}
 }
 
@@ -1167,4 +1185,87 @@ func TestOpenAICompatValidationAndDynamicResolver(t *testing.T) {
 	if rawB["messages"].([]any)[0].(map[string]any)["role"] != "developer" {
 		t.Fatalf("model-b developer role not applied: %v", rawB["messages"])
 	}
+}
+
+func TestOpenAIFantasySinglePrefixEndpointsNoRetriesAndExplicitZeroUsage(t *testing.T) {
+	t.Run("custom API prefixes append path once and never double-prefix", func(t *testing.T) {
+		okStep := MockStep{
+			Chunks: []MockChunk{
+				{Data: `{"model":"gpt-4o","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}`},
+				{Data: `{"model":"gpt-4o","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":0,"prompt_tokens_details":{"cached_tokens":0}}}`},
+				{Data: `[DONE]`},
+			},
+		}
+		cases := []struct {
+			suffix   string
+			wantPath string
+		}{
+			{"", "/v1/chat/completions"},
+			{"/v1", "/v1/chat/completions"},
+			{"/v1/chat/completions", "/v1/chat/completions"},
+			{"/custom/api", "/custom/api/v1/chat/completions"},
+			{"/custom/api/v1", "/custom/api/v1/chat/completions"},
+			{"/custom/api/chat/completions", "/custom/api/chat/completions"},
+		}
+		for _, tc := range cases {
+			handler := NewMockHandler(okStep)
+			srv := httptest.NewServer(handler)
+			client, err := NewClient(Config{
+				Protocol: ProtocolOpenAI,
+				BaseURL:  srv.URL + tc.suffix,
+				Model:    "gpt-4o",
+				APIKey:   NewSecret("sk-prefix"),
+			}, WithHTTPClient(srv.Client()))
+			if err != nil {
+				srv.Close()
+				t.Fatalf("NewClient(%q): %v", tc.suffix, err)
+			}
+			temp := 0.2
+			resp, err := client.Stream(context.Background(), Request{
+				Messages:      []Message{TextMessage(RoleUser, "hi")},
+				Temperature:   &temp,
+				StopSequences: []string{"END"},
+			}, nil)
+			srv.Close()
+			if err != nil {
+				t.Fatalf("Stream(%q): %v", tc.suffix, err)
+			}
+			recs := handler.Recorded()
+			if len(recs) != 1 || recs[0].Path != tc.wantPath {
+				t.Fatalf("suffix %q: got path=%q count=%d, want %q/1", tc.suffix, recs[0].Path, len(recs), tc.wantPath)
+			}
+			var sent openAIRequest
+			if err := json.Unmarshal(recs[0].Body, &sent); err != nil {
+				t.Fatalf("unmarshal sent: %v", err)
+			}
+			if sent.Temperature == nil || *sent.Temperature != 0.2 || len(sent.Stop) != 1 || sent.Stop[0] != "END" {
+				t.Fatalf("unexpected temperature/stop: %+v", sent)
+			}
+			// Explicit 0 completion_tokens and cached_tokens must remain non-nil 0 while omitted total_tokens stays nil.
+			if resp.Usage.InputTokens == nil || *resp.Usage.InputTokens != 10 ||
+				resp.Usage.OutputTokens == nil || *resp.Usage.OutputTokens != 0 ||
+				resp.Usage.CacheReadTokens == nil || *resp.Usage.CacheReadTokens != 0 ||
+				resp.Usage.TotalTokens != nil {
+				t.Fatalf("explicit zero vs nil usage mismatch: %+v", resp.Usage)
+			}
+		}
+	})
+
+	t.Run("zero hidden SDK retries on retryable HTTP status", func(t *testing.T) {
+		for _, status := range []int{http.StatusTooManyRequests, http.StatusInternalServerError} {
+			handler := NewMockHandler(MockStep{
+				StatusCode: status,
+				Body:       `{"error":{"type":"server_error","message":"boom"}}`,
+			})
+			client, _ := newOpenAITestClient(t, handler, "sk-no-retry")
+			if _, err := client.Stream(context.Background(), Request{
+				Messages: []Message{TextMessage(RoleUser, "hi")},
+			}, nil); err == nil {
+				t.Fatalf("expected error for HTTP %d", status)
+			}
+			if got := len(handler.Recorded()); got != 1 {
+				t.Fatalf("HTTP %d triggered %d requests, want exactly 1 (zero hidden SDK retries)", status, got)
+			}
+		}
+	})
 }

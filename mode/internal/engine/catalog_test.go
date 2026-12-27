@@ -67,3 +67,52 @@ func TestCatalogLimitsRawWorkIndependentlyOfItemCount(t *testing.T) {
 		t.Fatal("invalid metadata bypassed the raw scan budget")
 	}
 }
+
+func TestCatalogFinalDeepPageKeepsEarlierHints(t *testing.T) {
+	ops := make([]modules.Operation, maxCatalogScan+maxCatalogItems+1)
+	for i := range maxCatalogItems + 1 {
+		ops[maxCatalogScan+i] = modules.Operation{Source: "tool", Name: fmt.Sprintf("task%05d", i)}
+	}
+	reg := modules.NewStaticRegistry(nil)
+	if err := reg.RegisterModule(modules.NativeModule{Name: "deep", Discover: func() []modules.Operation { return ops }}); err != nil {
+		t.Fatal(err)
+	}
+	m := newModuleLoader(&Runtime{loop: &EventLoop{}}, reg, modules.Limits{}, reg.ListAvailable())
+	vm := goja.New()
+	start := catalogCursor{phase: "op", at: maxCatalogScan}
+	index := m.capabilities("", start)
+	if len(index.items) != maxCatalogItems {
+		t.Fatal("unexpected segment size")
+	}
+	// Exercise normal hint insertion without sorting the entire identical
+	// snapshot hundreds of times. Recollect for the final, short page.
+	full := maxCatalogItems / searchPageSize * searchPageSize
+	for i := 0; i < full; i += searchPageSize {
+		page := index
+		page.items = index.items[i : i+searchPageSize]
+		searchPage(vm, page, "", 0)
+	}
+	searchPage(vm, m.capabilities("", start), "", full)
+	check := func(i int) {
+		t.Helper()
+		id := fmt.Sprintf("tool:deep:task%05d", i)
+		if _, ok := m.lookupCapability(nil, id); !ok {
+			t.Errorf("lost details for %s", id)
+		}
+	}
+	check(0)
+	check(maxCatalogItems - 1)
+	next, ok := parseCatalogCursor(index.next)
+	if !ok {
+		t.Fatal("expected another segment")
+	}
+	searchPage(vm, m.capabilities("", next), "", 0)
+	check(1)
+	check(maxCatalogItems)
+	if len(m.discoveryHints.byID) != maxCatalogItems {
+		t.Fatal("unbounded position hints")
+	}
+	if _, ok := m.lookupCapability(nil, "tool:deep:task00000"); ok {
+		t.Error("oldest hint was not evicted")
+	}
+}

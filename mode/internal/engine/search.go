@@ -171,7 +171,7 @@ func searchPage(vm *goja.Runtime, index catalogIndex, query string, offset int) 
 	for _, hit := range matches[start:stop] {
 		c := index.items[hit.i]
 		if index.hints != nil && c.Module == index.deepModule {
-			index.hints[c.ID] = index.start.at
+			index.hints.remember(c.ID, index.start.at)
 		}
 		row := vm.CreateObject(nil)
 		put(row, "id", c.ID)

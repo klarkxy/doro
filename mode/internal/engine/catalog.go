@@ -56,7 +56,7 @@ type catalogIndex struct {
 	preferred  int
 	next       string
 	deepModule string
-	hints      map[string]int
+	hints      *catalogHints
 	scanned    int
 	bounded    bool
 	nativeDoc  bool
@@ -98,10 +98,7 @@ func (m *moduleLoader) capabilities(query string, start catalogCursor) catalogIn
 	// Only a continuation can refer to provider records beyond the
 	// first scan. Remember bounded hints for returned IDs, never details.
 	if start.phase == "op" && start.at > 0 && start.module < len(visible) {
-		if m.discoveryHints == nil || len(m.discoveryHints) > maxCatalogItems-searchPageSize {
-			m.discoveryHints = make(map[string]int)
-		}
-		c.hints = m.discoveryHints
+		c.hints = &m.discoveryHints
 		c.deepModule = visible[c.position(start.module)].Name
 	}
 	c.collect(m.catalogNative, visible)

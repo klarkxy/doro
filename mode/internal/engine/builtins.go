@@ -365,9 +365,6 @@ func (r *Runtime) safeOwnPropDescKey(obj *goja.Object, key goja.Value) ownPropIn
 	if !ok {
 		return ownPropInfo{readErr: errors.New("unexpected descriptor object")}
 	}
-	if unred := descObj.Get("unreadable"); unred != nil && unred.ToBoolean() {
-		return ownPropInfo{readErr: errors.New("property descriptor obscured")}
-	}
 	enumerable := false
 	if enumVal := descObj.Get("enumerable"); enumVal != nil {
 		enumerable = enumVal.ToBoolean()

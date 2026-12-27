@@ -12,7 +12,9 @@ type globalHelpProvider interface{ HelpGlobals() []string }
 
 func (r *Runtime) captureGlobalHelp(vm *goja.Runtime) {
 	provider, ok := r.modLoader.reg.(globalHelpProvider)
-	if !ok {
+	// Only the host's first script installs the lazy facade. Subsequent
+	// preset scripts may replace it even before the first public turn.
+	if !ok || r.bootstrapSeq.Load() != 1 {
 		return
 	}
 	names := provider.HelpGlobals()

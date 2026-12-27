@@ -5,9 +5,15 @@ import (
 	"github.com/klarkxy/doro/mode"
 )
 
-// The interactive session is a global, not a public CommonJS registration.
-func (*windowOverlayRegistry) HelpGlobals() []string         { return []string{"session"} }
-func (*deferredWindowOverlayRegistry) HelpGlobals() []string { return []string{"session"} }
+// The bootstrap mounts the original native object from this private
+// export. A deferred window may attach after public turns have run.
+func (*windowOverlayRegistry) HelpGlobalExport() (string, string) {
+	return internalWindowModuleName, "session"
+}
+
+func (*deferredWindowOverlayRegistry) HelpGlobalExport() (string, string) {
+	return internalWindowModuleName, "session"
+}
 
 // Both standalone windows and reattachable bridges expose the same global.
 // Preserve the sync/async choice at each actual binding site.

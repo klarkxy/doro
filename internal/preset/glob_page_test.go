@@ -242,6 +242,133 @@ func TestGlobContinuationAtOffsetLimit(t *testing.T) {
 	}
 }
 
+func TestGlobExcludedBranchesKeepContinuation(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"a.txt", "z.txt"} {
+		if err := os.WriteFile(filepath.Join(root, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	locked := filepath.Join(root, "locked")
+	if err := os.Mkdir(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(locked, ".env")); !errors.Is(err, os.ErrPermission) {
+		t.Skip("requires a directory without search permission")
+	}
+
+	for _, tc := range []struct {
+		branch string
+		allow  bool
+		wantIO bool
+	}{
+		{"locked/.env", false, false},
+		{"locked/data.private", false, false},
+		{"locked/.env", true, true},
+		{"locked/.env.example", false, true},
+		{"*/node_modules/*.js", false, false},
+		{"locked/child/*/NODE_MODULES/*.js", false, false},
+		{"**/.git/**/config", false, false},
+		{"*/visible/*.js", false, true},
+	} {
+		t.Run(fmt.Sprintf("%s/allow=%t", tc.branch, tc.allow), func(t *testing.T) {
+			cfg := PathGuardConfig{ProtectedPaths: []string{"*.private"}}
+			if tc.allow {
+				cfg.AllowedPaths = []string{"locked/.env"}
+			}
+			w, err := newWorkspace(ApplyOptions{WorkDir: root, ConfineWorkDir: true, PathGuard: cfg})
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := w.fsGlob(t.Context(), []any{"{a.txt," + tc.branch + ",z.txt}", map[string]any{"maxEntries": int64(1)}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res := raw.(mode.HostResult)
+			warn, props := res.SourceWarning, res.ArrayProperties
+			if !reflect.DeepEqual(res.Value, []any{"a.txt"}) || warn == nil || !warn.Truncated || props["truncated"] != true {
+				t.Fatalf("missing evidence of z.txt: %+v", res)
+			}
+			if tc.wantIO {
+				if warn.Reason != "ioError" || warn.NextOffset != 0 || props["nextOffset"] != nil {
+					t.Fatalf("lost inspection failure: %+v, %+v", props, warn)
+				}
+			} else if warn.Reason != "maxEntries" || warn.NextOffset != 1 || props["nextOffset"] != 1 {
+				t.Fatalf("excluded branch broke continuation: %+v, %+v", props, warn)
+			}
+		})
+	}
+}
+
+func TestGlobSkippedDirectoryNamesCanBeFiles(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "src")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "node_modules"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	w, err := newWorkspace(ApplyOptions{WorkDir: root, ConfineWorkDir: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pattern := range []string{"*/node_modules", "*/node_modules/**/**"} {
+		raw, err := w.fsGlob(t.Context(), []any{pattern})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := raw.(mode.HostResult)
+		if !reflect.DeepEqual(res.Value, []any{"src/node_modules"}) || res.ArrayProperties["complete"] != true {
+			t.Fatalf("%s: %+v", pattern, res)
+		}
+	}
+}
+
+func TestGlobDistinctCaseSensitiveRoots(t *testing.T) {
+	parent := t.TempDir()
+	for _, dir := range []string{"Work", "work"} {
+		path := filepath.Join(parent, dir)
+		if err := os.Mkdir(path, 0700); err != nil {
+			if os.IsExist(err) {
+				t.Skip("requires a case-sensitive volume")
+			}
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(path, "a.txt"), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, confined := range []bool{false, true} {
+		opts := ApplyOptions{WorkDir: filepath.Join(parent, "Work")}
+		if confined {
+			opts = ApplyOptions{WorkDir: parent, ConfineWorkDir: true}
+		}
+		w, err := newWorkspace(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cwd, outside := "../work", filepath.ToSlash(filepath.Join(w.guard.PrimaryRoot(), "a.txt"))
+		if confined {
+			cwd, outside = "work", "../Work/a.txt"
+		}
+		for _, pattern := range []string{"../*/*.txt", "{../Work/a.txt,a.txt,../*/*.txt}"} {
+			for offset, want := range []string{outside, "a.txt"} {
+				opts := map[string]any{"cwd": cwd, "offset": int64(offset), "maxEntries": int64(1)}
+				raw, err := w.fsGlob(t.Context(), []any{pattern, opts})
+				if err != nil {
+					t.Fatal(err)
+				}
+				res := raw.(mode.HostResult)
+				if !reflect.DeepEqual(res.Value, []any{want}) || res.ArrayProperties["complete"] != (offset == 1) ||
+					(offset == 0 && res.ArrayProperties["nextOffset"] != 1) || (offset == 1 && res.SourceWarning != nil) {
+					t.Fatalf("confined=%t %s offset %d: %+v", confined, pattern, offset, res)
+				}
+			}
+		}
+	}
+}
+
 func TestGlobOffsetSafety(t *testing.T) {
 	w, err := newWorkspace(ApplyOptions{WorkDir: t.TempDir(), ConfineWorkDir: true})
 	if err != nil {
@@ -257,7 +384,9 @@ func TestGlobOffsetSafety(t *testing.T) {
 	if _, err := w.fsGlob(ctx, []any{"*"}); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	if _, err := w.fsGlob(t.Context(), []any{"../*", map[string]any{"offset": int64(1)}}); !errors.Is(err, ErrPathGuardDenied) {
-		t.Fatal(err)
+	for _, pattern := range []string{"../*", "../*/.git/config"} {
+		if _, err := w.fsGlob(t.Context(), []any{pattern, map[string]any{"offset": int64(1)}}); !errors.Is(err, ErrPathGuardDenied) {
+			t.Fatalf("%q: %v", pattern, err)
+		}
 	}
 }

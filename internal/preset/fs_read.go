@@ -335,7 +335,13 @@ func readRangeCoverage(ctx context.Context, r io.Reader, startLine, endLine, max
 				return "", readComplete, err
 			}
 			if err == nil {
-				if masked.inProvisionalTail(br.Buffered() - 1) {
+				// With line numbers the next digit is already over budget.
+				// Only an unstable preceding line can change that verdict.
+				buffered := br.Buffered()
+				if !numbered {
+					buffered--
+				}
+				if masked.inProvisionalTail(buffered) {
 					return out.String(), scanUnverified, nil
 				}
 				return out.String(), readClipped, nil

@@ -149,13 +149,15 @@ func (r *redactionStream) finishWithTail(text string, s *SecretScrubber, preserv
 		}
 		return mask, 0
 	}
+	raw := text
+	var confirmed string
 	cut := -1
 	if truncated {
 		if start := trailingPrefixStart(text, vals); start < len(text) {
 			cut = start
 		}
 	}
-	for _, secret := range vals {
+	for i, secret := range vals {
 		if !strings.Contains(text, secret) {
 			continue
 		}
@@ -169,6 +171,13 @@ func (r *redactionStream) finishWithTail(text string, s *SecretScrubber, preserv
 				}
 				offset += at
 				if offset+len(secret) > cut {
+					// Keep masking the entire overlap. Complete lines in this
+					// match are stable unless an earlier replacement could
+					// still consume part of it when more input arrives.
+					confirmed = ""
+					if len(mask) > len(SecretMask) && trailingPrefixStart(raw, vals[:i]) == len(raw) {
+						confirmed = mask[:len(mask)-len(SecretMask)]
+					}
 					cut = offset
 					break
 				}
@@ -182,7 +191,7 @@ func (r *redactionStream) finishWithTail(text string, s *SecretScrubber, preserv
 	*r = redactionStream{}
 	if cut >= 0 {
 		tail := replacement(text[cut:], preserveLines)
-		return text[:cut] + tail, len(tail)
+		return text[:cut] + tail, len(strings.TrimPrefix(tail, confirmed))
 	}
 	return text, 0
 }

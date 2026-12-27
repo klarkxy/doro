@@ -75,7 +75,8 @@ func TestReadScanLimitProvisionalMask(t *testing.T) {
 	// precautionary "***\n" does not. A mask can span multiple buffers.
 	const partial = "a\nb\n"
 	long := strings.Repeat("z\n", 2100)
-	scrub := NewSecretScrubber(partial+"ending", "fixed-tag", long+"ending", "doc-a\r\nb\r\nending", "cross-scan", "scan-extra")
+	scrub := NewSecretScrubber(partial+"ending", "fixed-tag", long+"ending", "doc-a\r\nb\r\nending",
+		"cross-scan", "scan-extra", "same\nsame", "stable\nfixed", "first\nlater", "later-comes-first")
 	for _, tc := range []struct {
 		name, raw         string
 		start, end, limit int
@@ -98,6 +99,13 @@ func TestReadScanLimitProvisionalMask(t *testing.T) {
 		{"long confirmed lines", strings.Repeat("ok\n", 2000) + partial, 2001, 2001, 2, false, "**", scanUnverified},
 		{"exact before tail", "ok\n" + partial, 1, 1, 3, false, "ok\n", readComplete},
 		{"peek provisional", "ok\n" + partial, 1, 2, 3, false, "ok\n", scanUnverified},
+		{"peek next number", "ok\n" + partial, 1, 2, 6, true, "1: ok\n", readClipped},
+		{"peek after provisional line", partial, 1, 2, 7, true, "1: ***\n", scanUnverified},
+		{"complete multiline mask", "same\nsame", 1, 1, 4, false, "***\n", readComplete},
+		{"complete mask before partial suffix", "stable\nfixed", 1, 1, 4, false, "***\n", readComplete},
+		{"complete mask after skip", "ok\nsame\nsame", 2, 2, 7, true, "2: ***\n", readComplete},
+		{"complete mask clipped", "same\nsame", 1, 1, 2, false, "**", readClipped},
+		{"preemptible mask", "first\nlater", 1, 1, 4, false, "***\n", scanUnverified},
 		{"peek confirmed", "ok\nx" + partial, 1, 2, 3, false, "ok\n", readClipped},
 		{"end inside tail", partial, 1, 1, 4, false, "***\n", scanUnverified},
 		{"buffered stable byte", "abcd" + long, 1, 1, 3, false, "abc", readClipped},

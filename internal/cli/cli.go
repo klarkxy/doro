@@ -17,7 +17,6 @@ import (
 
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/debuglog"
-	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/mcpserver"
 	"github.com/klarkxy/doro/internal/preset"
@@ -681,7 +680,7 @@ func (a *App) runAgent(args []string) int {
 			return 1
 		}
 		eff := a.assembleEffectiveConfig(m, common, resolvedPresets, initialBuild.Modules)
-		eff.taskIndex = preset.CapabilitySummary(initialBuild.Registry, a.buildSecretScrubber(secretValues...).Redact)
+		eff.taskIndex = preset.CapabilitySummaryWithBudget(initialBuild.Registry, a.buildSecretScrubber(secretValues...).Redact, eff.MaxSummaryBytes)
 		if eff.WorkDir == "" {
 			eff.WorkDir = effectiveWD
 		}
@@ -720,7 +719,7 @@ func (a *App) runAgent(args []string) int {
 	defer buildRes.Close()
 
 	eff := a.assembleEffectiveConfig(m, common, resolvedPresets, buildRes.Modules)
-	eff.taskIndex = preset.CapabilitySummary(buildRes.Registry, a.buildSecretScrubber(secretValues...).Redact)
+	eff.taskIndex = preset.CapabilitySummaryWithBudget(buildRes.Registry, a.buildSecretScrubber(secretValues...).Redact, eff.MaxSummaryBytes)
 	if eff.WorkDir == "" {
 		eff.WorkDir = effectiveWD
 	}
@@ -896,7 +895,7 @@ func (a *App) runScript(args []string) int {
 	}
 
 	liveStream := !common.JSONOutput && a.RunHandler == nil
-	buildRes, err := a.buildModulesWithApplyHook(ctx, common, func(opts *preset.ApplyOptions) {
+	buildRes, _, err := a.buildModulesAndMount(ctx, common, func(opts *preset.ApplyOptions) {
 		opts.Argv = argv
 		opts.Stdin = scriptStdin
 		if a.RunHandler == nil {
@@ -1220,28 +1219,8 @@ func (a *App) runMCP(args []string) int {
 		return 2
 	}
 
-	archiveDir := strings.TrimSpace(pool.ArchiveDir)
-	defaultArchiveDir, _ := host.DefaultArchiveDir()
-	if !pool.NoArchive && archiveDir == "" {
-		archiveDir = defaultArchiveDir
-	}
-
+	archiveDir := a.protectMCPPaths(&common, pool)
 	workDirs := common.EffectiveWorkDirs(a.workDir())
-	// Protect cold session archive directories (both configured and default ~/.doro/sessions)
-	// and any explicit --config file from being read or modified by mounted presets.
-	var protectedInternal []string
-	if archiveDir != "" {
-		protectedInternal = append(protectedInternal, protectedPathVariants(archiveDir, workDirs...)...)
-	}
-	if defaultArchiveDir != "" {
-		protectedInternal = append(protectedInternal, protectedPathVariants(defaultArchiveDir, workDirs...)...)
-	}
-	if strings.TrimSpace(pool.ConfigPath) != "" {
-		protectedInternal = append(protectedInternal, protectedPathVariants(pool.ConfigPath, workDirs...)...)
-	}
-	if len(protectedInternal) > 0 {
-		common.Guardrails.ProtectedPaths = appendUniqueStrings(common.Guardrails.ProtectedPaths, protectedInternal...)
-	}
 
 	buildRes, err := a.buildModules(ctx, common)
 	if err != nil {
@@ -1287,6 +1266,7 @@ func (a *App) runMCP(args []string) int {
 		NoTimeout:           common.Timeout == 0,
 		MaxResultBytes:      common.MaxResultBytes,
 		MaxLogBytes:         common.MaxLogBytes,
+		MaxSummaryBytes:     common.MaxSummaryBytes,
 		InputLimits:         mode.InputLimits{MaxBytes: defaultCLIInputMaxBytes, MaxDepth: defaultCLIInputMaxDepth},
 		Redact:              a.buildSecretScrubber().Redact,
 		DebugRecorder:       debugRec,
@@ -1304,39 +1284,53 @@ func (a *App) runMCP(args []string) int {
 }
 
 func (a *App) buildModules(ctx context.Context, common CommonFlags, secretValues ...string) (*preset.BuildResult, error) {
-	return a.buildModulesWithApplyHook(ctx, common, nil, secretValues...)
+	res, _, err := a.buildModulesAndMount(ctx, common, nil, secretValues...)
+	return res, err
 }
 
-func (a *App) buildModulesWithApplyHook(ctx context.Context, common CommonFlags, hook func(*preset.ApplyOptions), secretValues ...string) (*preset.BuildResult, error) {
+// The build owns the startup mount. ACP borrows it to rebuild workspace rules
+// for each VM without resolving --modules-dir again.
+func (a *App) buildModulesAndMount(ctx context.Context, common CommonFlags, hook func(*preset.ApplyOptions), secretValues ...string) (build *preset.BuildResult, shared *mcpserver.ModuleMount, err error) {
 	mcpSpecs, err := preset.ParseMCPServerSpecs(common.MCPServers)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(mcpSpecs) > 0 && !common.TrustMode {
-		return nil, fmt.Errorf("%w: --mcp-server requires --trust-mode because downstream MCP tools run without isolation or approval (#17)", ErrTrustModeRequired)
+		return nil, nil, fmt.Errorf("%w: --mcp-server requires --trust-mode because downstream MCP tools run without isolation or approval (#17)", ErrTrustModeRequired)
 	}
 
-	var loader mode.SourceLoader
+	var mount *mcpserver.ModuleMount
 	if strings.TrimSpace(common.ModulesDir) != "" {
-		loader, err = mcpserver.NewDirSourceLoader(common.ModulesDir)
+		mount, err = mcpserver.NewModuleMount(common.ModulesDir)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
+		defer func() {
+			if build == nil {
+				_ = mount.Close()
+			} else {
+				build.PrependCleanup(mount.Close)
+			}
+		}()
 	}
 
 	applyOpts := a.applyOptionsForFlags(common, secretValues)
 	if hook != nil {
 		hook(&applyOpts)
 	}
+	loader, err := mount.Loader(applyOpts.WorkDirs, applyOpts.PathGuard)
+	if err != nil {
+		return nil, nil, err
+	}
 	res, err := a.presetRegistry().Build(ctx, common.Presets, applyOpts, loader)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	if len(common.CLI) > 0 {
-		if err := addCLIMetadata(res.Registry, common, preset.NewSecretScrubberFromEnv(os.Environ(), secretValues...)); err != nil {
+		if err := addCLIMetadata(res.Registry, common, a.buildSecretScrubber(secretValues...)); err != nil {
 			_ = res.Close()
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	if len(mcpSpecs) > 0 {
@@ -1347,23 +1341,23 @@ func (a *App) buildModulesWithApplyHook(ctx context.Context, common CommonFlags,
 		})
 		if err != nil {
 			_ = res.Close()
-			return nil, err
+			return nil, nil, err
 		}
 		reg := res.EnsureRegistry(loader)
 		if err := bridge.Register(reg); err != nil {
 			_ = bridge.Close()
 			_ = res.Close()
-			return nil, err
+			return nil, nil, err
 		}
 		res.AddCleanup(bridge.Close)
 		if err := applyMCPHints(reg, common.MCPHints, scrubber); err != nil {
 			_ = res.Close()
-			return nil, err
+			return nil, nil, err
 		}
 		res.RefreshModules()
 	}
 
-	return res, nil
+	return res, mount, nil
 }
 
 func forwardInterrupts(override <-chan struct{}, bufSize int) (<-chan struct{}, func()) {

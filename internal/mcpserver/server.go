@@ -1003,13 +1003,15 @@ func (s *Server) clearDestroyedReason(key host.SessionKey) {
 
 func (s *Server) recordRunCode(start *debuglog.Timer, in RunCodeInput, out RunCodeOutput, isError bool) {
 	duration, profile := start.Snapshot()
+	// Deliberately omit in.Inputs. Even a short input preview can copy
+	// private source material into diagnostics when JS only returned ranks.
+	// Keep the operation profile and the already scrubbed egress instead.
 	ev := debuglog.Execution{
-		Session:                 out.Session,
+		Session:                 s.redactString(out.Session),
 		SessionID:               out.SessionID,
 		SessionRebuilt:          out.SessionRebuilt,
 		SessionClosed:           out.SessionClosed,
-		Code:                    in.Code,
-		Inputs:                  in.Inputs,
+		Code:                    s.redactString(in.Code),
 		Duration:                duration,
 		Profile:                 profile,
 		Status:                  out.Status,
@@ -1031,6 +1033,12 @@ func (s *Server) recordRunCode(start *debuglog.Timer, in RunCodeInput, out RunCo
 	if out.Error != nil {
 		ev.ErrorStatus = string(out.Error.Status)
 		ev.ErrorMessage = out.Error.Message
+		// Input validation can echo arbitrary property paths and numbers.
+		// Keep the detailed response for the caller only. A timeout rejected
+		// before dispatch has no VM error and never inspects the input map.
+		if out.Error.Status == mode.StatusInvalidInput && out.Error.Cause != nil {
+			ev.ErrorMessage = "invalid input"
+		}
 		ev.ErrorFilename = out.Error.Filename
 		ev.ErrorLine = out.Error.Line
 		ev.ErrorColumn = out.Error.Column

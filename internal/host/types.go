@@ -246,6 +246,9 @@ type SessionSnapshot struct {
 }
 
 // Stats reports point-in-time host pool counters and configuration.
+// HotVMs includes idle VMs being archived until physical close completes.
+// IdleVMs counts VMs without a foreground turn, including those reserved
+// for archival. Closed means admission has stopped; Close waits for drain.
 type Stats struct {
 	LogicalSessions     int           `json:"logical_sessions"`
 	HotVMs              int           `json:"hot_vms"`

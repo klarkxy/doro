@@ -1,0 +1,323 @@
+package host_test
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/mode"
+)
+
+type archiveGate struct {
+	entered chan struct{}
+	release func()
+	block   func()
+}
+
+func newArchiveGate() archiveGate {
+	entered, resume := make(chan struct{}), make(chan struct{})
+	return archiveGate{
+		entered: entered,
+		release: sync.OnceFunc(func() { close(resume) }),
+		block: func() {
+			close(entered)
+			<-resume
+		},
+	}
+}
+
+func awaitArchive[T any](t *testing.T, ch <-chan T, stage string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", stage)
+		panic("unreachable")
+	}
+}
+
+func checkLiveSession(t *testing.T, mgr *host.Manager, key host.SessionKey, id string) {
+	t.Helper()
+	st := mgr.Stats()
+	if st.HotVMs != 1 || st.IdleVMs != 1 || st.BusyVMs != 0 || st.ArchivedSessions != 0 || st.TotalIdleDemotions != 0 || st.TotalLRUDemotions != 0 {
+		t.Errorf("reported a demotion before VM.Close returned: %+v", st)
+	}
+	snap, ok := mgr.Get(key)
+	list := mgr.List()
+	status, err := mgr.SessionControl(key).Status()
+	if !ok || snap.State != host.StateHot || snap.VMID != id || snap.LastArchive != nil ||
+		len(list) != 1 || list[0].State != host.StateHot || list[0].VMID != id || list[0].LastArchive != nil ||
+		err != nil || status.State != host.StateHot || status.VMID != id || status.HasArchive {
+		t.Errorf("inconsistent live session: get=%+v list=%+v status=%+v err=%v", snap, list, status, err)
+	}
+}
+
+func TestManager_ReaperPublishesAfterVMClose(t *testing.T) {
+	clk := newFakeClock(time.Unix(1, 0))
+	tick := make(chan struct{})
+	reg := mode.NewStaticRegistry(nil)
+	if err := reg.RegisterNative("probe", map[string]any{
+		"tick": mode.NewSyncFunc("probe.tick", func(context.Context, []any) (any, error) {
+			select {
+			case tick <- struct{}{}:
+			default:
+			}
+			return nil, nil
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	saving, closing := newArchiveGate(), newArchiveGate()
+	archived := make(chan host.SessionSnapshot, 1)
+	factory := host.ModeVMFactory(mode.Options{Modules: reg})
+	var raw host.VM
+	mgr, err := host.NewManager(host.Config{
+		Clock: clk.Now, IdleTTL: time.Minute, ReapInterval: 10 * time.Millisecond, MaxHotVMs: 1,
+		VMFactory: func(ctx context.Context, spec host.VMSpec) (host.VM, error) {
+			vm, err := factory(ctx, spec)
+			if err != nil {
+				return nil, err
+			}
+			raw = vm
+			return &trackingVM{inner: vm, onClose: closing.block}, nil
+		},
+		ArchiveObserver: host.ArchiveObserverFuncs{
+			BeforeArchive: func(context.Context, host.PersistedSession, host.VM) *host.ArchiveRecord {
+				saving.block()
+				return &host.ArchiveRecord{Note: "saved"}
+			},
+			Archived: func(s host.SessionSnapshot) { archived <- s },
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	defer closing.release()
+	defer saving.release()
+	key := host.SessionKey{Name: "reap-timer"}
+	res, err := mgr.Submit(t.Context(), key, mode.Request{
+		Code: `const p = require("probe"); setInterval(() => p.tick(), 5); "armed"`,
+	}, host.SubmitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Minute)
+	awaitArchive(t, saving.entered, "BeforeArchive")
+	checkLiveSession(t, mgr, key, res.VMID)
+	awaitArchive(t, tick, "timer while saving")
+	saving.release()
+	awaitArchive(t, closing.entered, "VM.Close")
+	checkLiveSession(t, mgr, key, res.VMID)
+	awaitArchive(t, tick, "timer while closing")
+	if n := mgr.SweepIdle(t.Context()); n != 0 {
+		t.Fatalf("another sweep claimed %d in-flight VMs", n)
+	}
+	closing.release()
+	snap := awaitArchive(t, archived, "OnArchived")
+	if !raw.Closed() || snap.State != host.StateArchived || snap.VMID != "" || snap.LastArchive == nil ||
+		snap.LastArchive.Reason != host.ArchiveReasonIdleTTL || snap.LastArchive.Note != "saved" {
+		t.Fatalf("published archive before physical close or lost metadata: %+v", snap)
+	}
+	if st := mgr.Stats(); st.LogicalSessions != 1 || st.HotVMs != 0 || st.ArchivedSessions != 1 || st.TotalIdleDemotions != 1 {
+		t.Fatalf("completed reaper stats: %+v", st)
+	}
+}
+
+func TestManager_ArchivePublicationAcrossPaths(t *testing.T) {
+	for _, path := range []string{"manual", "lru", "shutdown"} {
+		t.Run(path, func(t *testing.T) {
+			key := host.SessionKey{Name: "victim"}
+			gate := newArchiveGate()
+			created := make(chan struct{}, 1)
+			mgr, err := host.NewManager(host.Config{
+				MaxHotVMs: 1,
+				VMFactory: func(_ context.Context, spec host.VMSpec) (host.VM, error) {
+					vm := &ctxOnlyVM{id: spec.Key.Name}
+					if spec.Key == key {
+						vm.closeFn = func() error { gate.block(); return nil }
+					} else {
+						created <- struct{}{}
+					}
+					return vm, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer mgr.Close()
+			defer gate.release()
+			if _, err := mgr.Acquire(t.Context(), key, host.AcquireOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				var err error
+				switch path {
+				case "manual":
+					_, err = mgr.Archive(t.Context(), key, host.ArchiveReasonManual)
+				case "lru":
+					_, err = mgr.Acquire(t.Context(), host.SessionKey{Name: "replacement"}, host.AcquireOptions{})
+				case "shutdown":
+					err = mgr.Close()
+				}
+				done <- err
+			}()
+			awaitArchive(t, gate.entered, "blocked close")
+			checkLiveSession(t, mgr, key, key.Name)
+			select {
+			case <-created:
+				t.Fatal("replacement created before the old VM was closed")
+			case err := <-done:
+				t.Fatalf("operation returned before VM.Close: %v", err)
+			default:
+			}
+			gate.release()
+			if err := awaitArchive(t, done, "archive completion"); err != nil {
+				t.Fatal(err)
+			}
+			st := mgr.Stats()
+			if st.ArchivedSessions != 1 || st.Closed != (path == "shutdown") {
+				t.Fatalf("archive completion: %+v", st)
+			}
+			if path == "lru" {
+				if st.HotVMs != 1 || st.TotalLRUDemotions != 1 || len(created) != 1 {
+					t.Fatalf("replacement not published after close: %+v", st)
+				}
+			} else if st.HotVMs != 0 || st.TotalLRUDemotions != 0 {
+				t.Fatalf("unexpected live VM or eviction: %+v", st)
+			}
+		})
+	}
+}
+
+func TestManager_ReaperKeepsSlotOnFailedClose(t *testing.T) {
+	clk := newFakeClock(time.Unix(1, 0))
+	first := true
+	failure := errors.New("VM is still live")
+	key := host.SessionKey{Name: "live"}
+	vm := &ctxOnlyVM{id: key.Name, closeFn: func() error {
+		if first {
+			first = false
+			return failure
+		}
+		return nil
+	}}
+	mgr, err := host.NewManager(host.Config{
+		Clock: clk.Now, IdleTTL: time.Minute, DisableReaper: true, MaxHotVMs: 1,
+		VMFactory: func(context.Context, host.VMSpec) (host.VM, error) { return vm, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	if _, err := mgr.Acquire(t.Context(), key, host.AcquireOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Minute)
+	if n := mgr.SweepIdle(t.Context()); n != 0 || vm.Closed() {
+		t.Fatalf("failed close reported a demotion: sweep=%d closed=%v", n, vm.Closed())
+	}
+	checkLiveSession(t, mgr, key, vm.id)
+	if n := mgr.SweepIdle(t.Context()); n != 1 || !vm.Closed() {
+		t.Fatalf("retry did not close the VM: sweep=%d closed=%v", n, vm.Closed())
+	}
+	if st := mgr.Stats(); st.TotalIdleDemotions != 1 || st.HotVMs != 0 || st.ArchivedSessions != 1 {
+		t.Fatalf("retry counted demotion incorrectly: %+v", st)
+	}
+}
+
+func TestManager_ReaperFailedEvictionDoesNotAdmitReplacement(t *testing.T) {
+	key := host.SessionKey{Name: "original"}
+	next := host.SessionKey{Name: "next"}
+	fail := true
+	failure := errors.New("physical close failed")
+	created := 0
+	mgr, err := host.NewManager(host.Config{
+		MaxHotVMs: 1,
+		VMFactory: func(_ context.Context, spec host.VMSpec) (host.VM, error) {
+			created++
+			return &ctxOnlyVM{id: spec.Key.Name, closeFn: func() error {
+				if fail {
+					return failure
+				}
+				return nil
+			}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	if _, err := mgr.Acquire(t.Context(), key, host.AcquireOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Acquire(t.Context(), next, host.AcquireOptions{}); !errors.Is(err, failure) || created != 1 {
+		t.Fatalf("eviction ignored close failure: err=%v factories=%d", err, created)
+	}
+	checkLiveSession(t, mgr, key, key.Name)
+	fail = false
+	if _, err := mgr.Acquire(t.Context(), next, host.AcquireOptions{}); err != nil || created != 2 {
+		t.Fatalf("eviction retry: err=%v factories=%d", err, created)
+	}
+	if st := mgr.Stats(); st.HotVMs != 1 || st.ArchivedSessions != 1 || st.TotalLRUDemotions != 1 {
+		t.Fatalf("eviction retry accounting: %+v", st)
+	}
+}
+
+func TestManager_ArchivePublicationDuringShutdown(t *testing.T) {
+	key := host.SessionKey{Name: "saving"}
+	saving := make(chan struct{})
+	canceled := newArchiveGate()
+	vm := &ctxOnlyVM{id: key.Name}
+	store := newMemoryArchiveStore()
+	store.onSave = func(ctx context.Context, snap host.PersistedSession, live host.VM) (*host.ArchiveRecord, error) {
+		if live == nil {
+			return nil, nil // shutdown retry
+		}
+		close(saving)
+		<-ctx.Done()
+		canceled.block()
+		return nil, ctx.Err()
+	}
+	mgr, err := host.NewManager(host.Config{
+		ArchiveStore: store,
+		VMFactory:    func(context.Context, host.VMSpec) (host.VM, error) { return vm, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	defer canceled.release()
+	if _, err := mgr.Acquire(t.Context(), key, host.AcquireOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	archived := make(chan error, 1)
+	go func() {
+		_, err := mgr.Archive(t.Context(), key, host.ArchiveReasonManual)
+		archived <- err
+	}()
+	awaitArchive(t, saving, "save")
+	closed := make(chan error, 1)
+	go func() { closed <- mgr.Close() }()
+	awaitArchive(t, canceled.entered, "shutdown cancellation")
+	checkLiveSession(t, mgr, key, vm.id)
+	if vm.Closed() {
+		t.Fatal("shutdown stole the VM from the in-flight save")
+	}
+	canceled.release()
+	if err := awaitArchive(t, archived, "archive"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted archive: %v", err)
+	}
+	if err := awaitArchive(t, closed, "shutdown"); err != nil {
+		t.Fatal(err)
+	}
+	if saves, _, _ := store.counts(); saves != 2 || !vm.Closed() || mgr.Stats().HotVMs != 0 {
+		t.Fatalf("shutdown did not drain and retry: saves=%d closed=%v stats=%+v", saves, vm.Closed(), mgr.Stats())
+	}
+}

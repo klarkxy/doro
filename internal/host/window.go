@@ -38,7 +38,7 @@ func (m *Manager) newWindowLocked(key SessionKey) *vmWindow {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		s := m.sessions[key]
-		if m.closed || s == nil || s.window != w || s.closing {
+		if m.closed || s == nil || s.window != w || s.closing || s.opKind == opArchiving {
 			return
 		}
 		if s.state == StateHot && s.vm != nil {

@@ -83,15 +83,6 @@ func DefaultConfig() Config {
 	}
 }
 
-type archiveWork struct {
-	session         *logicalSession
-	vm              *managedVM
-	vmAlreadyClosed bool
-	releaseHotSlot  bool // true if finishArchive owns releasing session's hot slot after vm.Close()
-	returnSnapshot  bool // explicit Archive caller needs the final session view
-	persisted       PersistedSession
-}
-
 // Manager is the Host (L3) coordinator managing logical Sessions and the Hot VM pool.
 // All exported methods are safe for concurrent use by multiple goroutines.
 type Manager struct {
@@ -668,7 +659,6 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 					session:         s,
 					vm:              vm,
 					vmAlreadyClosed: true,
-					releaseHotSlot:  true,
 					persisted:       s.persistedLocked(rec),
 				}
 			}
@@ -706,7 +696,7 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 	default:
 		if postArchive != nil {
 			archCtx, cancelArch := m.deriveRunContext(ctx)
-			_, _ = m.finishArchive(archCtx, *postArchive)
+			_, _, _ = m.finishArchive(archCtx, *postArchive)
 			cancelArch()
 		}
 	}
@@ -886,7 +876,7 @@ func (m *Manager) Archive(ctx context.Context, key SessionKey, reason ArchiveRea
 				return
 			}
 			// Keep hot slot reserved until vm.Close() finishes inside finishArchive.
-			work = m.detachForArchiveLocked(s, reason, m.now(), true)
+			work = m.beginArchiveLocked(s, reason, m.now())
 			work.returnSnapshot = true
 		})
 
@@ -908,7 +898,7 @@ func (m *Manager) Archive(ctx context.Context, key SessionKey, reason ArchiveRea
 		}
 
 		archCtx, cancelArch := m.deriveRunContext(ctx)
-		finalSnap, archErr := m.finishArchive(archCtx, work)
+		finalSnap, _, archErr := m.finishArchive(archCtx, work)
 		cancelArch()
 		return finalSnap, archErr
 	}
@@ -1027,10 +1017,8 @@ func (m *Manager) Reset(ctx context.Context, key SessionKey) (SessionSnapshot, e
 			})
 		}()
 
-		if victim != nil {
-			archCtx, cancelArch := m.deriveRunContext(ctx)
-			_, _ = m.finishArchive(archCtx, *victim)
-			cancelArch()
+		if err := m.evictForReplacement(ctx, victim); err != nil {
+			return SessionSnapshot{}, err
 		}
 		if oldVM != nil {
 			oldCloseErr = oldVM.closeOnce()
@@ -1467,9 +1455,8 @@ func (m *Manager) SweepIdle(ctx context.Context) int {
 				continue
 			}
 			if now.Sub(s.lastActiveAt) >= m.idleTTL {
-				// Keep each victim's hot slot reserved until its physical VM finishes Close().
-				work := m.detachForArchiveLocked(s, ArchiveReasonIdleTTL, now, true)
-				m.totalIdleDemotions++
+				work := m.beginArchiveLocked(s, ArchiveReasonIdleTTL, now)
+				work.idleSweep = true
 				victims = append(victims, work)
 			}
 		}
@@ -1482,10 +1469,13 @@ func (m *Manager) SweepIdle(ctx context.Context) int {
 	archCtx, cancelArch := m.deriveRunContext(ctx)
 	defer cancelArch()
 
+	demoted := 0
 	for _, w := range victims {
-		_, _ = m.finishArchive(archCtx, w)
+		if _, retired, _ := m.finishArchive(archCtx, w); retired {
+			demoted++
+		}
 	}
-	return len(victims)
+	return demoted
 }
 
 // Close cancels in-flight operations, stops the background idle reaper, gracefully
@@ -1548,11 +1538,12 @@ func (m *Manager) Close() error {
 	m.withLock(func() {
 		now := m.now()
 		for _, s := range m.sessions {
-			if s.vm == nil {
+			// An in-flight archive owns its VM until physical close.
+			if s.vm == nil || s.opKind == opArchiving {
 				continue
 			}
 			if s.isEvictableIdleLocked() {
-				idleArchives = append(idleArchives, m.detachForArchiveLocked(s, ArchiveReasonHostShutdown, now, true))
+				idleArchives = append(idleArchives, m.beginArchiveLocked(s, ArchiveReasonHostShutdown, now))
 			} else {
 				vm := s.vm
 				s.vm = nil
@@ -1596,7 +1587,7 @@ func (m *Manager) Close() error {
 	if len(idleArchives) > 0 {
 		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), m.shutdownArchiveTimeout)
 		for _, w := range idleArchives {
-			if _, err := m.finishArchive(shutdownCtx, w); err != nil {
+			if _, _, err := m.finishArchive(shutdownCtx, w); err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -1843,7 +1834,6 @@ func (m *Manager) ensureHotSession(
 					session:         checkSession,
 					vm:              checkVMClosed,
 					vmAlreadyClosed: true,
-					releaseHotSlot:  true,
 					persisted:       checkSession.persistedLocked(rec),
 				}
 			})
@@ -1855,7 +1845,7 @@ func (m *Manager) ensureHotSession(
 			}
 			if deadArchive != nil {
 				archCtx, cancelArch := m.deriveRunContext(ctx)
-				_, _ = m.finishArchive(archCtx, *deadArchive)
+				_, _, _ = m.finishArchive(archCtx, *deadArchive)
 				cancelArch()
 			}
 			continue
@@ -2054,10 +2044,8 @@ func (m *Manager) attachFreshVM(
 
 	// Complete LRU victim archival (and close its physical VM) BEFORE creating the replacement VM
 	// so live physical VMs never exceed MaxHotVMs.
-	if victim != nil {
-		archCtx, cancelArch := m.deriveRunContext(ctx)
-		_, _ = m.finishArchive(archCtx, *victim)
-		cancelArch()
+	if err := m.evictForReplacement(ctx, victim); err != nil {
+		return nil, SessionSnapshot{}, false, false, nil, err
 	}
 
 	var createErr error
@@ -2126,7 +2114,7 @@ func (m *Manager) attachFreshVM(
 
 // ensureHotSlotForLocked guarantees a hot slot for target under m.mu.
 //   - If a free slot exists, claims it immediately.
-//   - If full, detaches the LRU idle (!busy) Hot session and transfers its slot to target.
+//   - If full, reserves an idle LRU victim. Its slot transfers to target after close.
 //   - If full with no idle victim, but some slot is held by a non-busy transition
 //     (e.g. opArchiving/opClosing/opCreatingVM/opResetting), returns waitCh so the caller
 //     waits for that transition to settle instead of spuriously returning ErrPoolBusy.
@@ -2165,12 +2153,8 @@ func (m *Manager) ensureHotSlotForLocked(target *logicalSession, now time.Time) 
 	}
 
 	if lruVictim != nil {
-		// Transfer the slot directly from lruVictim to target; target will finish closing
-		// lruVictim's VM before calling vmFactory so physical VM count never exceeds MaxHotVMs.
-		work := m.detachForArchiveLocked(lruVictim, ArchiveReasonLRUEviction, now, false)
-		m.releaseHotSlotLocked(lruVictim)
-		m.totalLRUDemotions++
-		m.claimHotSlotLocked(target)
+		work := m.beginArchiveLocked(lruVictim, ArchiveReasonLRUEviction, now)
+		work.slotTarget = target
 		return &work, nil, nil
 	}
 
@@ -2191,127 +2175,6 @@ func isOlderLRU(a, b *logicalSession) bool {
 		return a.lastActiveAt.Before(b.lastActiveAt)
 	}
 	return a.lastActiveSeq < b.lastActiveSeq
-}
-
-func (m *Manager) detachForArchiveLocked(s *logicalSession, reason ArchiveReason, now time.Time, holdSlotUntilClosed bool) archiveWork {
-	vm := s.vm
-	s.vm = nil
-	s.state = StateArchived
-
-	rec := ArchiveRecord{
-		ArchivedAt:   now,
-		Reason:       reason,
-		VMGeneration: s.vmGen,
-	}
-	s.lastArchive = &rec
-	s.startOpLocked(opArchiving)
-
-	return archiveWork{
-		session:        s,
-		vm:             vm,
-		releaseHotSlot: holdSlotUntilClosed,
-		persisted:      s.persistedLocked(rec),
-	}
-}
-
-func (m *Manager) finishArchive(ctx context.Context, w archiveWork) (SessionSnapshot, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	persisted := w.persisted
-	var (
-		saveErr  error
-		closeErr error
-		snap     SessionSnapshot
-		opDone   bool
-	)
-
-	// Panic-safe finalizer: guarantees the physical VM is closed, hot slot is released,
-	// and opDone is closed even if ArchiveObserver or ArchiveStore panics.
-	defer func() {
-		if w.vm != nil && !w.vmAlreadyClosed && !w.vm.isClosedOK() {
-			if cErr := w.vm.closeOnce(); cErr != nil {
-				m.withLock(func() { m.recordFailedCloseLocked(w.vm) })
-			}
-		}
-		if !opDone {
-			m.withLock(func() {
-				if w.releaseHotSlot {
-					m.releaseHotSlotLocked(w.session)
-				}
-				w.session.finishOpLocked()
-			})
-		}
-	}()
-
-	// Pass live VM to hooks ONLY when the VM is still open; when vmAlreadyClosed is true,
-	// pass nil so hooks know no live VM state is available for inspection.
-	var hookVM VM
-	if w.vm != nil && !w.vmAlreadyClosed {
-		hookVM = w.vm.raw
-	}
-
-	if m.observer != nil {
-		if enriched := m.observer.OnBeforeArchive(ctx, persisted, hookVM); enriched != nil {
-			persisted.Archive = mergeArchiveRecord(persisted.Archive, enriched)
-		}
-	}
-
-	var published *ArchiveRecord
-	if m.store != nil {
-		savedRec, err := m.store.Save(ctx, persisted, hookVM)
-		if err != nil {
-			saveErr = err
-		}
-		if savedRec != nil {
-			merged := mergeArchiveRecord(persisted.Archive, savedRec)
-			published = &merged
-		}
-	}
-	if published == nil {
-		// A hook may keep references to its input, even if it returned nil.
-		published = cloneArchiveRecord(&persisted.Archive)
-	}
-
-	// Always close the physical VM even if ArchiveStore.Save failed, so VMs never leak.
-	if w.vm != nil && !w.vmAlreadyClosed {
-		closeErr = w.vm.closeOnce()
-		if closeErr != nil {
-			m.withLock(func() { m.recordFailedCloseLocked(w.vm) })
-		}
-	}
-
-	m.withLock(func() {
-		if w.session.state == StateArchived {
-			w.session.lastArchive = published
-			w.session.pendingPersist = nil
-			if saveErr != nil {
-				w.session.queuePersistLocked()
-			}
-		}
-		if w.releaseHotSlot {
-			m.releaseHotSlotLocked(w.session)
-		}
-		if w.returnSnapshot || m.observer != nil {
-			snap = w.session.snapshotLocked()
-		}
-		// Keep opArchiving active until OnArchived completes so per-session observer events stay strictly ordered.
-		if m.observer == nil {
-			w.session.finishOpLocked()
-			opDone = true
-		}
-	})
-
-	if m.observer != nil {
-		m.observer.OnArchived(snap)
-		m.withLock(func() {
-			w.session.finishOpLocked()
-			opDone = true
-		})
-	}
-
-	return snap, errors.Join(saveErr, closeErr)
 }
 
 func (m *Manager) schedulePostTurnAction(key SessionKey, action postTurnAction) (scheduled bool, res SessionActionResult, err error) {
@@ -2518,6 +2381,10 @@ func (m *Manager) restoreSessionArchive(ctx context.Context, key SessionKey, nam
 		s, ok := m.sessions[key]
 		if !ok || !s.isInitializedLocked() || s.state == StateClosed || s.closing {
 			retErr = ErrSessionNotFound
+			return
+		}
+		if s.opKind == opArchiving {
+			retErr = ErrSessionBusy
 			return
 		}
 		// Published records are immutable. buildRestorePlan makes private

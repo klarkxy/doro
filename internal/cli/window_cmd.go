@@ -86,8 +86,9 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 			llmCfg := opts.ModelConfig.ToBaseLLMConfig()
 			llmCfg.Effort = ""
 			mcForCaps := opts.ModelConfig
+			fixedProto := llmCfg.ResolvedProtocol()
 			c, err := llm.NewClient(llmCfg, llm.WithCapabilitiesResolver(func(m string) llm.Capabilities {
-				return mcForCaps.perModelOverlayCapabilities(m)
+				return mcForCaps.perModelOverlayCapabilitiesForProtocol(fixedProto, m)
 			}))
 			if err != nil {
 				fmt.Fprintf(a.stderr(), "doro: %v\n", err)

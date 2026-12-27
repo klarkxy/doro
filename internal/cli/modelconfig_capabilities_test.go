@@ -608,3 +608,681 @@ func TestModelConfig_EnvPrecedenceCrossFileContextWindowAndValidation(t *testing
 		t.Fatalf("failed Doro.Set mutated active model to %q", winBad.Doro().Status().Model)
 	}
 }
+
+type stubCapabilitiesClient struct {
+	proto llm.Protocol
+	caps  func(model string) llm.Capabilities
+}
+
+func (s *stubCapabilitiesClient) Stream(context.Context, llm.Request, func(llm.Event) error) (llm.Response, error) {
+	return llm.Response{}, nil
+}
+
+func (s *stubCapabilitiesClient) Protocol() llm.Protocol {
+	return s.proto
+}
+
+func (s *stubCapabilitiesClient) Capabilities(model string) llm.Capabilities {
+	if s.caps != nil {
+		return s.caps(model)
+	}
+	return llm.Capabilities{}
+}
+
+func TestModelConfig_ModelsDevSnapshotFallbackPrecedenceAndBoundaries(t *testing.T) {
+	homeDir := t.TempDir()
+	wsDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(homeDir, ".doro"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Snapshot fills missing capabilities/limits, NEVER derives Effort from reasoning,
+	//    NEVER uses limit.output as default request MaxTokens, and NEVER alters routing/allowlist.
+	baseCfgJSON := `{
+  "protocol": "openai",
+  "base_url": "https://api.openai.com/v1",
+  "model": "gpt-5.4",
+  "models": ["gpt-5.4", "gpt-4o", "my-custom-model"],
+  "api_key": "sk-snapshot-boundary"
+}`
+	if err := os.WriteFile(filepath.Join(homeDir, ".doro", "config.json"), []byte(baseCfgJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		WorkDir: wsDir,
+		Getenv:  mapEnv(map[string]string{"HOME": homeDir, "USERPROFILE": homeDir}),
+	})
+	if err != nil {
+		t.Fatalf("ResolveModelConfigWithOptions: %v", err)
+	}
+
+	res54, err := cfg.ResolveForModel("gpt-5.4")
+	if err != nil {
+		t.Fatalf("ResolveForModel(gpt-5.4): %v", err)
+	}
+	if res54.Capabilities.ContextWindow != 1050000 ||
+		res54.Capabilities.MaxOutputTokens != 128000 ||
+		!res54.Capabilities.Reasoning.IsSupported() ||
+		!res54.Capabilities.ToolCall.IsSupported() ||
+		!res54.Capabilities.StructuredOutput.IsSupported() {
+		t.Fatalf("gpt-5.4 snapshot capabilities mismatch: %+v", res54.Capabilities)
+	}
+	if res54.Effort != "" {
+		t.Fatalf("snapshot reasoning=true must NOT derive Effort, got %q", res54.Effort)
+	}
+	if res54.MaxTokens != 0 {
+		t.Fatalf("snapshot limit.output must NOT become default request MaxTokens, got %d", res54.MaxTokens)
+	}
+	if llmCfg := cfg.ToLLMConfig(); llmCfg.MaxTokens != 0 || llmCfg.Effort != "" || llmCfg.BaseURL != "https://api.openai.com/v1" || llmCfg.ResolvedProtocol() != llm.ProtocolOpenAI {
+		t.Fatalf("ToLLMConfig altered non-capability fields: %+v", llmCfg)
+	}
+	if got := cfg.AllowedModels(); len(got) != 3 || got[0] != "gpt-5.4" || got[1] != "gpt-4o" || got[2] != "my-custom-model" {
+		t.Fatalf("AllowedModels altered: %v", got)
+	}
+
+	// Unknown model keeps all capabilities unknown and stays allowed.
+	resUnknown, err := cfg.ResolveForModel("my-custom-model")
+	if err != nil {
+		t.Fatalf("ResolveForModel(my-custom-model): %v", err)
+	}
+	if !resUnknown.Capabilities.IsEmpty() || resUnknown.MaxTokens != 0 || resUnknown.Effort != "" {
+		t.Fatalf("unknown model must stay unknown, got %+v", resUnknown)
+	}
+
+	// 2. Valid provider info beats snapshot, invalid/missing provider fields fall back to snapshot,
+	//    and explicit user config (global < model_options < env < CLI) beats valid provider info.
+	injected := &stubCapabilitiesClient{
+		proto: llm.ProtocolOpenAI,
+		caps: func(string) llm.Capabilities {
+			return llm.Capabilities{
+				ContextWindow:   250000,                    // valid provider info -> beats snapshot (1050000)
+				MaxOutputTokens: -1,                        // invalid -> falls back to snapshot (128000)
+				Reasoning:       llm.CapabilityUnknown,     // missing -> falls back to snapshot (supported)
+				ToolCall:        llm.CapabilityUnsupported, // valid provider info -> beats snapshot (supported)
+			}
+		},
+	}
+	withProv, err := cfg.ResolveForModelWithClient("gpt-5.4", injected, true)
+	if err != nil {
+		t.Fatalf("ResolveForModelWithClient(provider): %v", err)
+	}
+	if withProv.Capabilities.ContextWindow != 250000 ||
+		withProv.Capabilities.MaxOutputTokens != 128000 ||
+		!withProv.Capabilities.Reasoning.IsSupported() ||
+		!withProv.Capabilities.ToolCall.IsUnsupported() ||
+		!withProv.Capabilities.StructuredOutput.IsSupported() {
+		t.Fatalf("valid provider info vs snapshot precedence failed: %+v", withProv.Capabilities)
+	}
+
+	// Explicit global config beats valid provider info and snapshot.
+	cfgGlobal := cfg
+	cfgGlobal.ContextWindow = 220000
+	cfgGlobal.Capabilities = llm.Capabilities{ToolCall: llm.CapabilitySupported}
+	withGlobal, err := cfgGlobal.ResolveForModelWithClient("gpt-5.4", injected, true)
+	if err != nil {
+		t.Fatalf("ResolveForModelWithClient(global): %v", err)
+	}
+	if withGlobal.Capabilities.ContextWindow != 220000 || !withGlobal.Capabilities.ToolCall.IsSupported() {
+		t.Fatalf("global user config failed to beat valid provider info: %+v", withGlobal.Capabilities)
+	}
+
+	// Explicit model_options beats global config; env beats model_options; CLI beats env.
+	cfgGlobal.ModelOptions = map[string]ModelOption{
+		"gpt-5.4": {ContextWindow: 180000},
+	}
+	withModelOpt, err := cfgGlobal.ResolveForModelWithClient("gpt-5.4", injected, true)
+	if err != nil {
+		t.Fatalf("ResolveForModelWithClient(model_options): %v", err)
+	}
+	if withModelOpt.Capabilities.ContextWindow != 180000 {
+		t.Fatalf("model_options failed to beat global config: got %d, want 180000", withModelOpt.Capabilities.ContextWindow)
+	}
+	cfgGlobal.EnvContextWindow = 140000
+	cfgGlobal.EnvContextWindowSet = true
+	withEnv, err := cfgGlobal.ResolveForModelWithClient("gpt-5.4", injected, true)
+	if err != nil {
+		t.Fatalf("ResolveForModelWithClient(env): %v", err)
+	}
+	if withEnv.Capabilities.ContextWindow != 140000 {
+		t.Fatalf("env failed to beat model_options: got %d, want 140000", withEnv.Capabilities.ContextWindow)
+	}
+	cfgGlobal.CLIContextWindow = 96000
+	withCLI, err := cfgGlobal.ResolveForModelWithClient("gpt-5.4", injected, true)
+	if err != nil {
+		t.Fatalf("ResolveForModelWithClient(cli): %v", err)
+	}
+	if withCLI.Capabilities.ContextWindow != 96000 {
+		t.Fatalf("CLI failed to beat env: got %d, want 96000", withCLI.Capabilities.ContextWindow)
+	}
+
+	// Explicit DORO_CONTEXT_WINDOW=0 clears snapshot context_window back to unknown (0).
+	cfgEnvZero, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		WorkDir: wsDir,
+		Getenv: mapEnv(map[string]string{
+			"HOME":                homeDir,
+			"USERPROFILE":         homeDir,
+			"DORO_CONTEXT_WINDOW": "0",
+		}),
+	})
+	if err != nil {
+		t.Fatalf("ResolveModelConfigWithOptions(env zero): %v", err)
+	}
+	resZero, err := cfgEnvZero.ResolveForModel("gpt-5.4")
+	if err != nil {
+		t.Fatalf("ResolveForModel(gpt-5.4 env zero): %v", err)
+	}
+	if resZero.Capabilities.ContextWindow != 0 {
+		t.Fatalf("DORO_CONTEXT_WINDOW=0 did not clear snapshot context window: got %d", resZero.Capabilities.ContextWindow)
+	}
+
+	// 3. Same model name across different providers (zhipuai vs alibaba for glm-5.4)
+	//    on a custom gateway URL: explicit provider disambiguates cleanly, while
+	//    missing provider stays unknown instead of colliding.
+	zhipuCfgPath := filepath.Join(t.TempDir(), "zhipu.json")
+	if err := os.WriteFile(zhipuCfgPath, []byte(`{
+  "provider": "zhipuai",
+  "protocol": "openai",
+  "base_url": "https://custom-gateway.example/v1",
+  "model": "glm-5.4",
+  "api_key": "sk-zhipu"
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	aliCfgPath := filepath.Join(t.TempDir(), "alibaba.json")
+	if err := os.WriteFile(aliCfgPath, []byte(`{
+  "provider": "alibaba",
+  "protocol": "openai",
+  "base_url": "https://custom-gateway.example/v1",
+  "model": "glm-5.4",
+  "api_key": "sk-ali"
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ambigCfgPath := filepath.Join(t.TempDir(), "ambig.json")
+	if err := os.WriteFile(ambigCfgPath, []byte(`{
+  "protocol": "openai",
+  "base_url": "https://custom-gateway.example/v1",
+  "model": "glm-5.4",
+  "api_key": "sk-ambig"
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	zCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{ConfigPath: zhipuCfgPath, Getenv: emptyEnv, Protocol: "openai"})
+	if err != nil {
+		t.Fatalf("load zhipu config: %v", err)
+	}
+	aCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{ConfigPath: aliCfgPath, Getenv: emptyEnv})
+	if err != nil {
+		t.Fatalf("load alibaba config: %v", err)
+	}
+	ambigCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{ConfigPath: ambigCfgPath, Getenv: emptyEnv})
+	if err != nil {
+		t.Fatalf("load ambig config: %v", err)
+	}
+
+	zRes, err := zCfg.ResolveForModel("glm-5.4")
+	if err != nil {
+		t.Fatalf("ResolveForModel(zhipuai/glm-5.4): %v", err)
+	}
+	aRes, err := aCfg.ResolveForModel("glm-5.4")
+	if err != nil {
+		t.Fatalf("ResolveForModel(alibaba/glm-5.4): %v", err)
+	}
+	ambigRes, err := ambigCfg.ResolveForModel("glm-5.4")
+	if err != nil {
+		t.Fatalf("ResolveForModel(ambig/glm-5.4): %v", err)
+	}
+	if zRes.Capabilities.ContextWindow != 1000000 || aRes.Capabilities.ContextWindow != 1048576 {
+		t.Fatalf("cross-provider collision for glm-5.4: zhipuai=%d alibaba=%d", zRes.Capabilities.ContextWindow, aRes.Capabilities.ContextWindow)
+	}
+	if !ambigRes.Capabilities.IsEmpty() {
+		t.Fatalf("ambiguous custom gateway glm-5.4 should stay unknown, got %+v", ambigRes.Capabilities)
+	}
+	if zCfg.ToLLMConfig().Capabilities.ContextWindow != 1000000 || aCfg.ToLLMConfig().Capabilities.ContextWindow != 1048576 {
+		t.Fatalf("ToLLMConfig did not preserve provider-scoped snapshot: zhipuai=%+v alibaba=%+v", zCfg.ToLLMConfig().Capabilities, aCfg.ToLLMConfig().Capabilities)
+	}
+
+	// 4. Official BaseURL disambiguates DeepSeek vs MiniMax without needing provider field,
+	//    and missing structured_output on MiniMax-M2.5 stays CapabilityUnknown.
+	dsCfgPath := filepath.Join(t.TempDir(), "deepseek.json")
+	if err := os.WriteFile(dsCfgPath, []byte(`{
+  "protocol": "openai",
+  "base_url": "https://api.deepseek.com",
+  "model": "deepseek-flash",
+  "api_key": "sk-ds"
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mmCfgPath := filepath.Join(t.TempDir(), "minimax.json")
+	if err := os.WriteFile(mmCfgPath, []byte(`{
+  "protocol": "anthropic",
+  "base_url": "https://api.minimax.io/anthropic/v1",
+  "model": "MiniMax-M2.5",
+  "api_key": "sk-mm"
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dsCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{ConfigPath: dsCfgPath, Getenv: emptyEnv})
+	if err != nil {
+		t.Fatalf("load deepseek config: %v", err)
+	}
+	dsRes, err := dsCfg.ResolveForModel("deepseek-flash")
+	if err != nil {
+		t.Fatalf("ResolveForModel(deepseek-flash): %v", err)
+	}
+	if dsRes.Capabilities.ContextWindow != 1048576 || dsRes.Capabilities.MaxOutputTokens != 393216 || !dsRes.Capabilities.StructuredOutput.IsSupported() || dsRes.MaxTokens != 0 || dsRes.Effort != "" {
+		t.Fatalf("unexpected deepseek-flash resolved settings: %+v", dsRes)
+	}
+
+	mmCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{ConfigPath: mmCfgPath, Getenv: emptyEnv})
+	if err != nil {
+		t.Fatalf("load minimax config: %v", err)
+	}
+	mmRes, err := mmCfg.ResolveForModel("MiniMax-M2.5")
+	if err != nil {
+		t.Fatalf("ResolveForModel(MiniMax-M2.5): %v", err)
+	}
+	if mmRes.Capabilities.ContextWindow != 204800 || mmRes.Capabilities.MaxOutputTokens != 131072 || !mmRes.Capabilities.Reasoning.IsSupported() || !mmRes.Capabilities.ToolCall.IsSupported() || mmRes.Capabilities.StructuredOutput.IsKnown() {
+		t.Fatalf("unexpected MiniMax-M2.5 resolved settings: %+v", mmRes.Capabilities)
+	}
+
+	// 5. DORO_PROVIDER alongside DORO_PROTOCOL disambiguates colliding bare model IDs
+	//    without altering the wire protocol, and perModelOverlayCapabilities keeps global
+	//    user overrides ahead of provider-scoped snapshot fallback.
+	envProvCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		ConfigPath: ambigCfgPath,
+		Getenv: mapEnv(map[string]string{
+			"DORO_PROTOCOL": "openai",
+			"DORO_PROVIDER": "alibaba",
+		}),
+	})
+	if err != nil {
+		t.Fatalf("load env provider config: %v", err)
+	}
+	envProvRes, err := envProvCfg.ResolveForModel("glm-5.4")
+	if err != nil {
+		t.Fatalf("ResolveForModel(env alibaba/glm-5.4): %v", err)
+	}
+	if envProvRes.Protocol != llm.ProtocolOpenAI || envProvRes.Capabilities.ContextWindow != 1048576 {
+		t.Fatalf("DORO_PROVIDER failed to disambiguate without altering protocol: %+v", envProvRes)
+	}
+	envProvCfg.ContextWindow = 500000
+	if ov := envProvCfg.perModelOverlayCapabilities("glm-5.4"); ov.ContextWindow != 500000 || ov.MaxOutputTokens != 131072 {
+		t.Fatalf("perModelOverlayCapabilities failed user-over-snapshot precedence: %+v", ov)
+	}
+}
+
+func TestModelConfig_ReviewFixesIsolationAndDynamicProtocol(t *testing.T) {
+	// 1. [P0] DORO_PROTOCOL=openai + DORO_PROVIDER=anthropic must NEVER route
+	//    OPENAI_API_KEY to ANTHROPIC_BASE_URL or pull ANTHROPIC_MODEL.
+	cfgMixedEnv, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		Getenv: mapEnv(map[string]string{
+			"DORO_PROTOCOL":      "openai",
+			"DORO_PROVIDER":      "anthropic",
+			"OPENAI_API_KEY":     "sk-openai-secret-only",
+			"OPENAI_MODEL":       "gpt-4o",
+			"OPENAI_BASE_URL":    "https://openai-expected.example/v1",
+			"ANTHROPIC_BASE_URL": "https://anthropic-must-not-receive-openai-key.example",
+			"ANTHROPIC_MODEL":    "claude-3-5-haiku",
+		}),
+	})
+	if err != nil {
+		t.Fatalf("ResolveModelConfigWithOptions(mixed env): %v", err)
+	}
+	if cfgMixedEnv.Protocol != "openai" || cfgMixedEnv.APIKey != "sk-openai-secret-only" ||
+		cfgMixedEnv.Model != "gpt-4o" || cfgMixedEnv.BaseURL != "https://openai-expected.example/v1" {
+		t.Fatalf("DORO_PROTOCOL=openai + DORO_PROVIDER=anthropic leaked Anthropic endpoint/model: %+v", cfgMixedEnv)
+	}
+	// Even when OPENAI_BASE_URL is omitted, BaseURL must default to OpenAI, never ANTHROPIC_BASE_URL.
+	cfgNoOAIURL, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		Getenv: mapEnv(map[string]string{
+			"DORO_PROTOCOL":      "openai",
+			"DORO_PROVIDER":      "anthropic",
+			"OPENAI_API_KEY":     "sk-openai-secret-only",
+			"OPENAI_MODEL":       "gpt-4o",
+			"ANTHROPIC_BASE_URL": "https://anthropic-must-not-receive-openai-key.example",
+		}),
+	})
+	if err != nil {
+		t.Fatalf("ResolveModelConfigWithOptions(mixed env no OPENAI_BASE_URL): %v", err)
+	}
+	if cfgNoOAIURL.BaseURL != "" {
+		t.Fatalf("expected empty BaseURL (not ANTHROPIC_BASE_URL), got %q", cfgNoOAIURL.BaseURL)
+	}
+	if gotURL := cfgNoOAIURL.ToLLMConfig().BaseURL; gotURL != "https://api.openai.com/v1" {
+		t.Fatalf("ToLLMConfig().BaseURL = %q, want https://api.openai.com/v1", gotURL)
+	}
+
+	// 1b. [P0] Explicit concrete --protocol openai must NOT adopt ANTHROPIC_API_KEY
+	//     and send it to OPENAI_BASE_URL when OPENAI_API_KEY / DORO_API_KEY are absent.
+	if _, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		Protocol: "openai",
+		Getenv: mapEnv(map[string]string{
+			"ANTHROPIC_API_KEY": "sk-anthropic-must-not-leak-to-openai",
+			"OPENAI_MODEL":      "gpt-4o",
+			"OPENAI_BASE_URL":   "https://openai-gateway.example/v1",
+		}),
+	}); err == nil {
+		t.Fatalf("expected missing credentials error when --protocol openai has only ANTHROPIC_API_KEY")
+	}
+	// Conversely, --protocol anthropic must NOT adopt OPENAI_API_KEY.
+	if _, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		Protocol: "anthropic",
+		Getenv: mapEnv(map[string]string{
+			"OPENAI_API_KEY":     "sk-openai-must-not-leak-to-anthropic",
+			"ANTHROPIC_MODEL":    "claude-sonnet-4-6",
+			"ANTHROPIC_BASE_URL": "https://anthropic-gateway.example",
+		}),
+	}); err == nil {
+		t.Fatalf("expected missing credentials error when --protocol anthropic has only OPENAI_API_KEY")
+	}
+	// Explicit --protocol auto still discovers vendor key + model + base URL together.
+	cfgAutoEnv, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		Protocol: "auto",
+		Getenv: mapEnv(map[string]string{
+			"OPENAI_API_KEY":  "sk-auto-openai",
+			"OPENAI_MODEL":    "gpt-4o",
+			"OPENAI_BASE_URL": "https://gateway.example/v1",
+		}),
+	})
+	if err != nil {
+		t.Fatalf("ResolveModelConfigWithOptions(--protocol auto): %v", err)
+	}
+	if cfgAutoEnv.Protocol != "auto" || cfgAutoEnv.APIKey != "sk-auto-openai" || cfgAutoEnv.Model != "gpt-4o" || cfgAutoEnv.BaseURL != "https://gateway.example/v1" {
+		t.Fatalf("--protocol auto failed vendor env discovery: %+v", cfgAutoEnv)
+	}
+
+	// 2. Repeating same protocol (--protocol openai or DORO_PROTOCOL=openai) preserves
+	//    explicit provider:"openai" restriction on a custom endpoint (qwen-max stays unknown).
+	oaiScopedPath := filepath.Join(t.TempDir(), "oai_scoped.json")
+	if err := os.WriteFile(oaiScopedPath, []byte(`{
+  "provider": "openai",
+  "protocol": "openai",
+  "base_url": "https://custom-gateway.example/v1",
+  "model": "qwen-max",
+  "effort": "high",
+  "api_key": "sk-oai-scoped"
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		opts ModelConfigOptions
+	}{
+		{name: "no flag", opts: ModelConfigOptions{ConfigPath: oaiScopedPath, Getenv: emptyEnv}},
+		{name: "duplicate --protocol openai", opts: ModelConfigOptions{ConfigPath: oaiScopedPath, Getenv: emptyEnv, Protocol: "openai"}},
+		{name: "duplicate DORO_PROTOCOL=openai", opts: ModelConfigOptions{ConfigPath: oaiScopedPath, Getenv: mapEnv(map[string]string{"DORO_PROTOCOL": "openai"})}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mc, err := ResolveModelConfigWithOptions(tc.opts)
+			if err != nil {
+				t.Fatalf("ResolveModelConfigWithOptions(%s): %v", tc.name, err)
+			}
+			res, err := mc.ResolveForModel("qwen-max")
+			if err != nil {
+				t.Fatalf("ResolveForModel(qwen-max): %v", err)
+			}
+			if !res.Capabilities.IsEmpty() {
+				t.Fatalf("%s leaked non-openai capabilities: %+v", tc.name, res.Capabilities)
+			}
+			if _, err := llm.NewClient(mc.ToLLMConfig()); err != nil {
+				t.Fatalf("%s llm.NewClient failed: %v", tc.name, err)
+			}
+		})
+	}
+
+	// 3. Higher layer overriding to a DIFFERENT protocol or DIFFERENT official host clears
+	//    stale ExplicitProvider from config.json.
+	dsFilePath := filepath.Join(t.TempDir(), "ds_base.json")
+	if err := os.WriteFile(dsFilePath, []byte(`{
+  "provider": "deepseek",
+  "protocol": "openai",
+  "base_url": "https://api.deepseek.com",
+  "model": "deepseek-flash",
+  "api_key": "sk-ds"
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	overrideProtoCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		ConfigPath: dsFilePath,
+		Getenv:     emptyEnv,
+		Protocol:   "anthropic",
+		BaseURL:    "https://api.anthropic.com",
+		Model:      "claude-opus-4-6",
+	})
+	if err != nil {
+		t.Fatalf("override protocol to anthropic: %v", err)
+	}
+	if res, err := overrideProtoCfg.ResolveForModel("claude-opus-4-6"); err != nil || res.Capabilities.ContextWindow != 1000000 {
+		t.Fatalf("stale deepseek ExplicitProvider blocked anthropic override: res=%+v err=%v", res, err)
+	}
+	overrideHostCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		ConfigPath: dsFilePath,
+		Getenv:     emptyEnv,
+		BaseURL:    "https://api.openai.com/v1",
+		Model:      "gpt-5.4",
+	})
+	if err != nil {
+		t.Fatalf("override base_url to openai: %v", err)
+	}
+	if res, err := overrideHostCfg.ResolveForModel("gpt-5.4"); err != nil || res.Capabilities.ContextWindow != 1050000 {
+		t.Fatalf("stale deepseek ExplicitProvider blocked openai host override: res=%+v err=%v", res, err)
+	}
+
+	// 3b. Official --base-url override also clears a protocol-named stale provider (provider:"anthropic" + protocol:"openai").
+	anthProvFilePath := filepath.Join(t.TempDir(), "anth_prov_oai_proto.json")
+	if err := os.WriteFile(anthProvFilePath, []byte(`{
+  "provider": "anthropic",
+  "protocol": "openai",
+  "base_url": "https://custom-gateway.example/v1",
+  "model": "gpt-5.4",
+  "api_key": "sk-oai-2"
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	overrideAnthProvCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		ConfigPath: anthProvFilePath,
+		Getenv:     emptyEnv,
+		BaseURL:    "https://api.openai.com/v1",
+		Model:      "gpt-5.4",
+	})
+	if err != nil {
+		t.Fatalf("override base_url over provider=anthropic: %v", err)
+	}
+	if res, err := overrideAnthProvCfg.ResolveForModel("gpt-5.4"); err != nil || res.Capabilities.ContextWindow != 1050000 {
+		t.Fatalf("stale protocol-named Provider=anthropic resurrected after --base-url override: res=%+v err=%v", res, err)
+	}
+
+	// 3c. Supplying --protocol openai to a provider-only config (provider:"alibaba", no protocol)
+	//     MUST preserve ExplicitProvider:"alibaba" on custom gateway!
+	provOnlyPath := filepath.Join(t.TempDir(), "prov_only.json")
+	if err := os.WriteFile(provOnlyPath, []byte(`{
+  "provider": "alibaba",
+  "base_url": "https://custom-gateway.example/v1",
+  "model": "glm-5.4",
+  "api_key": "sk-ali-only"
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	provOnlyCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		ConfigPath: provOnlyPath,
+		Getenv:     emptyEnv,
+		Protocol:   "openai",
+	})
+	if err != nil {
+		t.Fatalf("provider-only config + --protocol openai: %v", err)
+	}
+	if res, err := provOnlyCfg.ResolveForModel("glm-5.4"); err != nil || res.Capabilities.ContextWindow != 1048576 {
+		t.Fatalf("supplying --protocol openai dropped ExplicitProvider=alibaba: res=%+v err=%v", res, err)
+	}
+	// Overriding --base-url on provider-only config to an official OpenAI host clears stale alibaba placeholder.
+	provOnlyHostCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		ConfigPath: provOnlyPath,
+		Getenv:     emptyEnv,
+		BaseURL:    "https://api.openai.com/v1",
+		Model:      "gpt-5.4",
+	})
+	if err != nil {
+		t.Fatalf("provider-only config + official openai --base-url: %v", err)
+	}
+	if res, err := provOnlyHostCfg.ResolveForModel("gpt-5.4"); err != nil || res.Capabilities.ContextWindow != 1050000 {
+		t.Fatalf("official --base-url did not clear stale non-protocol Provider placeholder: res=%+v err=%v", res, err)
+	}
+
+	// 3d. Explicit --protocol auto overrides lower-priority concrete protocol in config.json during env discovery.
+	anthFileOnlyPath := filepath.Join(t.TempDir(), "anth_proto_only.json")
+	if err := os.WriteFile(anthFileOnlyPath, []byte(`{"protocol":"anthropic"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	autoOverrideCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		ConfigPath: anthFileOnlyPath,
+		Protocol:   "auto",
+		Getenv: mapEnv(map[string]string{
+			"OPENAI_API_KEY":  "sk-auto-override-openai",
+			"OPENAI_MODEL":    "gpt-4o",
+			"OPENAI_BASE_URL": "https://gateway.example/v1",
+		}),
+	})
+	if err != nil {
+		t.Fatalf("--protocol auto over file protocol=anthropic failed: %v", err)
+	}
+	if autoOverrideCfg.Protocol != "auto" || autoOverrideCfg.APIKey != "sk-auto-override-openai" || autoOverrideCfg.Model != "gpt-4o" || autoOverrideCfg.BaseURL != "https://gateway.example/v1" {
+		t.Fatalf("--protocol auto did not override lower-priority concrete protocol: %+v", autoOverrideCfg)
+	}
+
+	// 4. Custom provider with same-named model (custom-vendor + qwen-max + effort=high)
+	//    must succeed in BOTH ResolveModelConfigWithOptions AND llm.NewClient(ToLLMConfig()).
+	customVendorPath := filepath.Join(t.TempDir(), "custom_vendor.json")
+	if err := os.WriteFile(customVendorPath, []byte(`{
+  "provider": "custom-vendor",
+  "protocol": "openai",
+  "base_url": "https://custom-gateway.example/v1",
+  "model": "qwen-max",
+  "effort": "high",
+  "api_key": "sk-custom-vendor"
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cvCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{ConfigPath: customVendorPath, Getenv: emptyEnv})
+	if err != nil {
+		t.Fatalf("ResolveModelConfigWithOptions(custom-vendor): %v", err)
+	}
+	if _, err := llm.NewClient(cvCfg.ToLLMConfig()); err != nil {
+		t.Fatalf("llm.NewClient(custom-vendor qwen-max effort=high) failed: %v", err)
+	}
+
+	// 5. Auto protocol on custom gateway with shared client fixed to Anthropic:
+	//    doro.set({ model: "gpt-4o" }) with model_options effort=high must stay aligned
+	//    with the shared client's fixed protocol on the actual HTTP request too!
+	anthStep := func(model, text string) llm.MockStep {
+		return llm.MockStep{
+			Chunks: []llm.MockChunk{
+				{Event: "message_start", Data: `{"type":"message_start","message":{"id":"m1","model":"` + model + `","usage":{"input_tokens":10,"output_tokens":1}}}`},
+				{Event: "content_block_start", Data: `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`},
+				{Event: "content_block_delta", Data: `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"` + text + `"}}`},
+				{Event: "content_block_stop", Data: `{"type":"content_block_stop","index":0}`},
+				{Event: "message_delta", Data: `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}`},
+				{Event: "message_stop", Data: `{"type":"message_stop"}`},
+			},
+		}
+	}
+	autoHandler := llm.NewMockHandler(anthStep("claude-sonnet-4-6", "c-ok"), anthStep("gpt-4o", "g-ok"))
+	autoSrv := httptest.NewServer(autoHandler)
+	defer autoSrv.Close()
+
+	autoHome := t.TempDir()
+	autoWS := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(autoHome, ".doro"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	autoCfgJSON := `{
+  "protocol": "auto",
+  "base_url": "` + autoSrv.URL + `",
+  "model": "claude-sonnet-4-6",
+  "models": ["claude-sonnet-4-6", "gpt-4o"],
+  "api_key": "sk-auto-switch",
+  "model_options": {
+    "gpt-4o": { "effort": "high" }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(autoHome, ".doro", "config.json"), []byte(autoCfgJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	autoScript := strings.Join([]string{
+		`// ask claude`,
+		`doro.set({ model: "gpt-4o" })`,
+		`// ask gpt4o on fixed anthropic client`,
+		`exit(0)`,
+	}, "\n") + "\n"
+	autoApp, _, autoStderr := newTestApp(autoScript, mapEnv(map[string]string{"HOME": autoHome, "USERPROFILE": autoHome}))
+	autoApp.WorkDir = autoWS
+	if code := autoApp.Run(nil); code != ExitOK {
+		t.Fatalf("auto-protocol switch real HTTP exit = %d, stderr = %q", code, autoStderr.String())
+	}
+	autoRecs := autoHandler.Recorded()
+	if len(autoRecs) != 2 {
+		t.Fatalf("expected 2 real HTTP requests on shared Anthropic client, got %d", len(autoRecs))
+	}
+	for i, rec := range autoRecs {
+		if !strings.HasSuffix(rec.Path, "/messages") {
+			t.Fatalf("autoRecs[%d] path = %q, want Anthropic /messages", i, rec.Path)
+		}
+	}
+	var autoReq0, autoReq1 map[string]any
+	if err := json.Unmarshal(autoRecs[0].Body, &autoReq0); err != nil {
+		t.Fatalf("unmarshal autoRecs[0]: %v", err)
+	}
+	if err := json.Unmarshal(autoRecs[1].Body, &autoReq1); err != nil {
+		t.Fatalf("unmarshal autoRecs[1]: %v", err)
+	}
+	if autoReq0["model"] != "claude-sonnet-4-6" {
+		t.Fatalf("autoRecs[0] model = %v, want claude-sonnet-4-6", autoReq0["model"])
+	}
+	if autoReq1["model"] != "gpt-4o" {
+		t.Fatalf("autoRecs[1] model = %v, want gpt-4o", autoReq1["model"])
+	}
+	thinkingMap, ok := autoReq1["thinking"].(map[string]any)
+	if !ok || thinkingMap["type"] != "enabled" || thinkingMap["budget_tokens"] != float64(8192) {
+		t.Fatalf("autoRecs[1] thinking = %v, want enabled budget_tokens=8192", autoReq1["thinking"])
+	}
+
+	// 6. doro.status() and doro.set() must expose capabilities.tool_call when known
+	//    ("supported" for alibaba/qwen-max, "unsupported" for alibaba/qwen-mt-flash).
+	tcHome := t.TempDir()
+	tcWS := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(tcHome, ".doro"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tcCfgJSON := `{
+  "provider": "alibaba",
+  "protocol": "openai",
+  "base_url": "https://custom-gateway.example/v1",
+  "model": "qwen-max",
+  "models": ["qwen-max", "qwen-mt-flash"],
+  "api_key": "sk-toolcall-status"
+}`
+	if err := os.WriteFile(filepath.Join(tcHome, ".doro", "config.json"), []byte(tcCfgJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tcScript := strings.Join([]string{
+		`const s1 = doro.status()`,
+		`const sw = doro.set({ model: "qwen-mt-flash" })`,
+		`const s2 = doro.status()`,
+		`JSON.stringify({ tc1: s1.capabilities.tool_call, tcSw: sw.capabilities.tool_call, tc2: s2.capabilities.tool_call })`,
+		`exit(0)`,
+	}, "\n") + "\n"
+	tcApp, tcOut, tcStderr := newTestApp(tcScript, mapEnv(map[string]string{"HOME": tcHome, "USERPROFILE": tcHome}))
+	tcApp.WorkDir = tcWS
+	tcApp.LLMClient = llm.NewMockClient()
+	if code := tcApp.Run(nil); code != ExitOK {
+		t.Fatalf("tool_call status window exit = %d, stderr = %q", code, tcStderr.String())
+	}
+	for _, want := range []string{`"tc1":"supported"`, `"tcSw":"unsupported"`, `"tc2":"unsupported"`} {
+		if !strings.Contains(tcOut.String(), want) {
+			t.Fatalf("doro.status()/set() output missing %s:\n%s", want, tcOut.String())
+		}
+	}
+}

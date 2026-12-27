@@ -326,6 +326,9 @@ func capabilitiesToMap(c llm.Capabilities) map[string]any {
 	if c.PromptCaching.IsKnown() {
 		m["prompt_caching"] = string(c.PromptCaching)
 	}
+	if c.ToolCall.IsKnown() {
+		m["tool_call"] = string(c.ToolCall)
+	}
 	if c.StructuredOutput.IsKnown() {
 		m["structured_output"] = string(c.StructuredOutput)
 	}

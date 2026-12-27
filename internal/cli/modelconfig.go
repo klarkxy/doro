@@ -120,6 +120,12 @@ type ModelConfig struct {
 	Timeout       time.Duration          `json:"timeout,omitempty"`
 	Source        string                 `json:"source,omitempty"`
 
+	// ExplicitProvider records a provider value explicitly configured by the
+	// user (config "provider" or DORO_PROVIDER), distinguished from Provider
+	// populated merely as a copy of Protocol. Used only for offline models.dev
+	// snapshot scoping and never alters wire protocol or routing.
+	ExplicitProvider string `json:"-"`
+
 	// Explicit environment overrides (beat config files & model_options; lose to CLI flags).
 	EnvEffort           llm.ReasoningEffort `json:"-"`
 	EnvContextWindow    int                 `json:"-"`
@@ -181,10 +187,10 @@ func (c ModelConfig) ResolveForModelWithClient(model string, client llm.Client, 
 		}
 	}
 
-	adapterCaps := llm.DefaultCapabilities(proto, target)
+	var providerCaps llm.Capabilities
 	if clientInjected && client != nil {
 		if cp, ok := client.(llm.CapabilitiesProvider); ok {
-			adapterCaps = cp.Capabilities(target)
+			providerCaps = cp.Capabilities(target)
 		}
 	}
 
@@ -236,7 +242,19 @@ func (c ModelConfig) ResolveForModelWithClient(model string, client llm.Client, 
 		maxTokens = c.CLIMaxTokens
 	}
 
-	effectiveCaps := llm.MergeCapabilities(adapterCaps, globalCaps, perModelCaps, envCaps, cliCaps)
+	// Strict precedence:
+	// unknown-model defaults < models.dev snapshot < valid provider info <
+	// global user config < model_options[model] < env < CLI override.
+	// Note: snapshot reasoning never derives Effort, and snapshot limit.output
+	// populates Capabilities.MaxOutputTokens only (never request MaxTokens).
+	effectiveCaps := llm.ResolveCapabilities(
+		c.modelLookup(proto, target),
+		providerCaps,
+		globalCaps,
+		perModelCaps,
+		envCaps,
+		cliCaps,
+	)
 	if c.EnvContextWindowSet && c.EnvContextWindow == 0 && c.CLIContextWindow == 0 {
 		effectiveCaps.ContextWindow = 0
 	}
@@ -308,11 +326,24 @@ func foldContextWindow(caps llm.Capabilities, topLevelWindow int) llm.Capabiliti
 }
 
 // perModelOverlayCapabilities returns the capability override layer for model
-// (model_options[model] -> env -> CLI) suitable for llm.WithCapabilitiesResolver
-// on top of a client constructed with ToBaseLLMConfig.
+// using model's inferred wire protocol.
 func (c ModelConfig) perModelOverlayCapabilities(model string) llm.Capabilities {
+	return c.perModelOverlayCapabilitiesForProtocol(c.resolvedWireProtocol(strings.TrimSpace(model)), model)
+}
+
+// perModelOverlayCapabilitiesForProtocol returns the capability override layer
+// for model aligned with the active client's fixed wire protocol
+// (provider-scoped snapshot fallback -> global -> model_options[model] -> env -> CLI)
+// suitable for llm.WithCapabilitiesResolver on top of a client constructed with
+// ToBaseLLMConfig.
+func (c ModelConfig) perModelOverlayCapabilitiesForProtocol(fixedProto llm.Protocol, model string) llm.Capabilities {
+	target := strings.TrimSpace(model)
+	proto := llm.NormalizeProtocol(fixedProto)
+	if !llm.IsConcreteProtocol(proto) {
+		proto = c.resolvedWireProtocol(target)
+	}
 	var perModelCaps llm.Capabilities
-	if opt, ok := c.lookupModelOption(strings.TrimSpace(model)); ok {
+	if opt, ok := c.lookupModelOption(target); ok {
 		if opt.Capabilities != nil {
 			perModelCaps = foldContextWindow(*opt.Capabilities, opt.ContextWindow)
 		} else if opt.ContextWindow > 0 {
@@ -326,7 +357,72 @@ func (c ModelConfig) perModelOverlayCapabilities(model string) llm.Capabilities 
 	if c.CLIContextWindow > 0 {
 		cliCaps.ContextWindow = c.CLIContextWindow
 	}
+	// When provider/BaseURL disambiguates a snapshot entry that bare
+	// DefaultCapabilities(proto, model) cannot see, place it strictly below all
+	// user layers so explicit user config always wins.
+	if c.catalogProviderHint() != "" || strings.TrimSpace(c.BaseURL) != "" {
+		if entry, _, ok := llm.DefaultModelCatalog().Lookup(c.modelLookup(proto, target)); ok {
+			out := llm.MergeCapabilities(entry.Capabilities(), foldContextWindow(c.Capabilities, c.ContextWindow), perModelCaps, envCaps, cliCaps)
+			if c.EnvContextWindowSet && c.EnvContextWindow == 0 && c.CLIContextWindow == 0 {
+				out.ContextWindow = 0
+			}
+			return out
+		}
+	}
 	return llm.MergeCapabilities(perModelCaps, envCaps, cliCaps)
+}
+
+func (c ModelConfig) catalogProviderHint() string {
+	if p := strings.ToLower(strings.TrimSpace(c.ExplicitProvider)); p != "" {
+		return p
+	}
+	prov := strings.ToLower(strings.TrimSpace(c.Provider))
+	proto := strings.ToLower(strings.TrimSpace(c.Protocol))
+	if prov != "" && prov != proto {
+		return prov
+	}
+	return ""
+}
+
+func (c ModelConfig) modelLookup(proto llm.Protocol, model string) llm.ModelLookup {
+	return llm.ModelLookup{
+		Protocol: proto,
+		Provider: c.catalogProviderHint(),
+		BaseURL:  strings.TrimSpace(c.BaseURL),
+		Model:    strings.TrimSpace(model),
+	}
+}
+
+func isWireProtocolLabel(raw string) bool {
+	switch llm.Protocol(strings.ToLower(strings.TrimSpace(raw))) {
+	case llm.ProtocolAuto, llm.ProtocolAnthropic, llm.ProtocolOpenAI, llm.ProtocolOpenAIResponses:
+		return true
+	default:
+		return false
+	}
+}
+
+// clearStaleExplicitProviderOnBaseURLChange clears a lower layer's
+// ExplicitProvider (and stale Provider / non-protocol Protocol placeholder)
+// when a higher layer overrides BaseURL to a different official provider host.
+func clearStaleExplicitProviderOnBaseURLChange(cfg *ModelConfig, nextBaseURL string) {
+	urlProv := llm.CatalogProviderFromBaseURL(nextBaseURL)
+	if urlProv == "" {
+		return
+	}
+	cur := cfg.catalogProviderHint()
+	if cur == "" {
+		return
+	}
+	if llm.CanonicalCatalogProvider(cur) != urlProv {
+		cfg.ExplicitProvider = ""
+		if isWireProtocolLabel(cfg.Protocol) {
+			cfg.Provider = cfg.Protocol
+		} else {
+			cfg.Provider = ""
+			cfg.Protocol = ""
+		}
+	}
 }
 
 func (c ModelConfig) lookupModelOption(model string) (ModelOption, bool) {
@@ -410,15 +506,16 @@ func (c ModelConfig) ToBaseLLMConfig() llm.Config {
 		caps.ContextWindow = 0
 	}
 	return llm.Config{
-		Protocol:     proto,
-		BaseURL:      baseURL,
-		Model:        model,
-		APIKey:       llm.NewSecret(c.APIKey),
-		Timeout:      c.Timeout,
-		MaxTokens:    maxTokens,
-		Effort:       effort,
-		Capabilities: caps,
-		Compat:       (llm.CompatConfig{}).Merge(c.Compat),
+		Protocol:        proto,
+		BaseURL:         baseURL,
+		Model:           model,
+		APIKey:          llm.NewSecret(c.APIKey),
+		Timeout:         c.Timeout,
+		MaxTokens:       maxTokens,
+		Effort:          effort,
+		Capabilities:    caps,
+		Compat:          (llm.CompatConfig{}).Merge(c.Compat),
+		CatalogProvider: c.catalogProviderHint(),
 	}
 }
 
@@ -426,23 +523,12 @@ func (c ModelConfig) ToBaseLLMConfig() llm.Config {
 // with Secret redaction and provider-appropriate default BaseURL when omitted.
 func (c ModelConfig) ToLLMConfig() llm.Config {
 	cfg := c.ToBaseLLMConfig()
+	var perModelCaps llm.Capabilities
 	if opt, ok := c.lookupModelOption(cfg.Model); ok {
-		var perModelCaps llm.Capabilities
 		if opt.Capabilities != nil {
 			perModelCaps = foldContextWindow(*opt.Capabilities, opt.ContextWindow)
 		} else if opt.ContextWindow > 0 {
 			perModelCaps.ContextWindow = opt.ContextWindow
-		}
-		var envCaps, cliCaps llm.Capabilities
-		if c.EnvContextWindow > 0 {
-			envCaps.ContextWindow = c.EnvContextWindow
-		}
-		if c.CLIContextWindow > 0 {
-			cliCaps.ContextWindow = c.CLIContextWindow
-		}
-		cfg.Capabilities = llm.MergeCapabilities(foldContextWindow(c.Capabilities, c.ContextWindow), perModelCaps, envCaps, cliCaps)
-		if c.EnvContextWindowSet && c.EnvContextWindow == 0 && c.CLIContextWindow == 0 {
-			cfg.Capabilities.ContextWindow = 0
 		}
 		if opt.Compat != nil {
 			cfg.Compat = cfg.Compat.Merge(*opt.Compat)
@@ -455,6 +541,23 @@ func (c ModelConfig) ToLLMConfig() llm.Config {
 		if c.CLIMaxTokens == 0 && !c.EnvMaxTokensSet && c.EnvMaxTokens == 0 && opt.MaxTokens > 0 {
 			cfg.MaxTokens = opt.MaxTokens
 		}
+	}
+	var envCaps, cliCaps llm.Capabilities
+	if c.EnvContextWindow > 0 {
+		envCaps.ContextWindow = c.EnvContextWindow
+	}
+	if c.CLIContextWindow > 0 {
+		cliCaps.ContextWindow = c.CLIContextWindow
+	}
+	var snapshotCaps llm.Capabilities
+	if c.catalogProviderHint() != "" || strings.TrimSpace(c.BaseURL) != "" {
+		if entry, _, ok := llm.DefaultModelCatalog().Lookup(c.modelLookup(cfg.ResolvedProtocol(), cfg.Model)); ok {
+			snapshotCaps = entry.Capabilities()
+		}
+	}
+	cfg.Capabilities = llm.MergeCapabilities(snapshotCaps, foldContextWindow(c.Capabilities, c.ContextWindow), perModelCaps, envCaps, cliCaps)
+	if c.EnvContextWindowSet && c.EnvContextWindow == 0 && c.CLIContextWindow == 0 {
+		cfg.Capabilities.ContextWindow = 0
 	}
 	return cfg
 }
@@ -806,11 +909,20 @@ func ResolveModelConfigWithOptions(opts ModelConfigOptions) (ModelConfig, error)
 
 	// Apply explicit CLI flag overrides (highest precedence).
 	if v := strings.TrimSpace(opts.Protocol); v != "" {
-		cfg.Protocol = strings.ToLower(v)
-		cfg.Provider = cfg.Protocol
+		prevProto := strings.ToLower(strings.TrimSpace(cfg.Protocol))
+		nextProto := strings.ToLower(v)
+		cfg.Protocol = nextProto
+		cfg.Provider = nextProto
+		if isWireProtocolLabel(prevProto) && nextProto != prevProto {
+			// Higher layer switched from a real prior wire protocol to a different one:
+			// drop stale provider hint. Supplying a wire protocol for a provider-only
+			// config (e.g. provider:"alibaba" without protocol) preserves ExplicitProvider.
+			cfg.ExplicitProvider = ""
+		}
 	}
 	if v := strings.TrimSpace(opts.BaseURL); v != "" {
 		cfg.BaseURL = v
+		clearStaleExplicitProviderOnBaseURLChange(&cfg, v)
 	}
 	if v := strings.TrimSpace(opts.Model); v != "" {
 		cfg.Model = v
@@ -962,17 +1074,30 @@ func canonicalizePathForCompare(p string) string {
 }
 
 func mergeModelConfig(dst *ModelConfig, src ModelConfig) {
-	if src.Provider != "" {
-		dst.Provider = src.Provider
-	}
+	prevProto := strings.ToLower(strings.TrimSpace(dst.Protocol))
 	if src.Protocol != "" {
 		dst.Protocol = src.Protocol
+		if src.ExplicitProvider == "" && isWireProtocolLabel(prevProto) && strings.ToLower(strings.TrimSpace(src.Protocol)) != prevProto {
+			dst.ExplicitProvider = ""
+			dst.Provider = src.Protocol
+		}
+	}
+	if src.Provider != "" {
+		if src.ExplicitProvider != "" || dst.ExplicitProvider == "" {
+			dst.Provider = src.Provider
+		}
+	}
+	if src.ExplicitProvider != "" {
+		dst.ExplicitProvider = src.ExplicitProvider
 	}
 	if src.Model != "" {
 		dst.Model = src.Model
 	}
 	if src.BaseURL != "" {
 		dst.BaseURL = src.BaseURL
+		if src.ExplicitProvider == "" {
+			clearStaleExplicitProviderOnBaseURLChange(dst, src.BaseURL)
+		}
 	}
 	if src.APIKey != "" {
 		dst.APIKey = src.APIKey
@@ -1181,7 +1306,8 @@ func loadConfigFile(path string, isWorkspace, validateModelFields bool, userDefa
 		}
 	}
 	proto := strings.ToLower(strings.TrimSpace(raw.Protocol))
-	prov := strings.ToLower(strings.TrimSpace(raw.Provider))
+	explicitProv := strings.ToLower(strings.TrimSpace(raw.Provider))
+	prov := explicitProv
 	if proto == "" {
 		proto = prov
 	}
@@ -1233,38 +1359,59 @@ func loadConfigFile(path string, isWorkspace, validateModelFields bool, userDefa
 
 	return loadedConfigFile{
 		model: ModelConfig{
-			Provider:      prov,
-			Protocol:      proto,
-			Model:         strings.TrimSpace(raw.Model),
-			Models:        appendUniqueStrings(nil, raw.Models...),
-			BaseURL:       baseURL,
-			APIKey:        apiKey,
-			MaxTokens:     raw.MaxTokens,
-			ContextWindow: caps.ContextWindow,
-			Effort:        effort,
-			Capabilities:  caps,
-			Compat:        compat,
-			ModelOptions:  modelOpts,
-			Timeout:       timeout,
-			Source:        "file:" + path,
+			Provider:         prov,
+			ExplicitProvider: explicitProv,
+			Protocol:         proto,
+			Model:            strings.TrimSpace(raw.Model),
+			Models:           appendUniqueStrings(nil, raw.Models...),
+			BaseURL:          baseURL,
+			APIKey:           apiKey,
+			MaxTokens:        raw.MaxTokens,
+			ContextWindow:    caps.ContextWindow,
+			Effort:           effort,
+			Capabilities:     caps,
+			Compat:           compat,
+			ModelOptions:     modelOpts,
+			Timeout:          timeout,
+			Source:           "file:" + path,
 		},
 		workspace: wsCfg,
 	}, nil
 }
 
 func applyEnvModelConfig(cfg *ModelConfig, getenv func(string) string, cliProtoHint string) error {
-	if v := strings.TrimSpace(getenv("DORO_PROTOCOL")); v != "" {
-		cfg.Protocol = strings.ToLower(v)
-		cfg.Provider = cfg.Protocol
-	} else if v := strings.TrimSpace(getenv("DORO_PROVIDER")); v != "" {
-		cfg.Provider = strings.ToLower(v)
-		cfg.Protocol = cfg.Provider
+	envProto := strings.ToLower(strings.TrimSpace(getenv("DORO_PROTOCOL")))
+	envProv := strings.ToLower(strings.TrimSpace(getenv("DORO_PROVIDER")))
+	if envProto != "" {
+		prevProto := strings.ToLower(strings.TrimSpace(cfg.Protocol))
+		cfg.Protocol = envProto
+		if isWireProtocolLabel(prevProto) && envProto != prevProto {
+			cfg.Provider = envProto
+			cfg.ExplicitProvider = ""
+		} else if cfg.Provider == "" || isWireProtocolLabel(cfg.Provider) {
+			cfg.Provider = envProto
+		}
+		// Explicit DORO_PROTOCOL always owns credential/model/base_url discovery.
+		// Any concurrent DORO_PROVIDER is recorded solely as a catalog lookup hint
+		// so mismatched provider env vars can never hijack endpoint/credential pairing.
+		if envProv != "" {
+			cfg.ExplicitProvider = envProv
+		}
+	} else if envProv != "" {
+		cfg.ExplicitProvider = envProv
+		if isWireProtocolLabel(envProv) || cfg.Protocol == "" {
+			cfg.Protocol = envProv
+			cfg.Provider = envProv
+		}
 	}
 	if v := strings.TrimSpace(getenv("DORO_MODEL")); v != "" {
 		cfg.Model = v
 	}
 	if v := strings.TrimSpace(getenv("DORO_BASE_URL")); v != "" {
 		cfg.BaseURL = v
+		if envProv == "" {
+			clearStaleExplicitProviderOnBaseURLChange(cfg, v)
+		}
 	}
 	if v := strings.TrimSpace(getenv("DORO_MAX_TOKENS")); v != "" {
 		n, err := strconv.Atoi(v)
@@ -1300,34 +1447,51 @@ func applyEnvModelConfig(cfg *ModelConfig, getenv func(string) string, cliProtoH
 		cfg.EnvContextWindowSet = true
 	}
 
-	hint := cliProtoHint
-	if hint == "" {
-		hint = cfg.Protocol
+	// Determine the highest-precedence explicit protocol hint (CLI > env > file).
+	// Stop at the FIRST non-empty value so explicit --protocol auto / DORO_PROTOCOL=auto
+	// overrides a lower-priority concrete protocol and keeps vendor env discovery open.
+	effectiveProtoHint := ""
+	for _, cand := range []string{cliProtoHint, envProto, cfg.Protocol} {
+		if trimmed := strings.ToLower(strings.TrimSpace(cand)); trimmed != "" {
+			effectiveProtoHint = trimmed
+			break
+		}
 	}
-	if hint == "" {
-		hint = cfg.Provider
+	concreteProto := ""
+	if p := llm.NormalizeProtocol(llm.Protocol(effectiveProtoHint)); llm.IsConcreteProtocol(p) {
+		concreteProto = string(p)
 	}
 
 	type envKey struct {
 		envName  string
 		provider string
 	}
-	providerCandidates := []envKey{
-		{envName: "ANTHROPIC_API_KEY", provider: "anthropic"},
-		{envName: "ANTHROPIC_AUTH_TOKEN", provider: "anthropic"},
-		{envName: "OPENAI_API_KEY", provider: "openai"},
-		{envName: "GEMINI_API_KEY", provider: "gemini"},
-	}
-	if hint == string(llm.ProtocolOpenAI) || hint == string(llm.ProtocolOpenAIResponses) {
+	// When a concrete wire protocol is explicitly selected, only auto-select
+	// that protocol's matching vendor-specific API key so an Anthropic key can
+	// never be routed to an OpenAI endpoint (or vice versa). Generic DORO_API_KEY
+	// and file api_key always work for any protocol or custom endpoint.
+	var providerCandidates []envKey
+	switch concreteProto {
+	case string(llm.ProtocolOpenAI), string(llm.ProtocolOpenAIResponses):
 		providerCandidates = []envKey{
 			{envName: "OPENAI_API_KEY", provider: "openai"},
+		}
+	case string(llm.ProtocolAnthropic):
+		providerCandidates = []envKey{
 			{envName: "ANTHROPIC_API_KEY", provider: "anthropic"},
 			{envName: "ANTHROPIC_AUTH_TOKEN", provider: "anthropic"},
+		}
+	default:
+		providerCandidates = []envKey{
+			{envName: "ANTHROPIC_API_KEY", provider: "anthropic"},
+			{envName: "ANTHROPIC_AUTH_TOKEN", provider: "anthropic"},
+			{envName: "OPENAI_API_KEY", provider: "openai"},
 			{envName: "GEMINI_API_KEY", provider: "gemini"},
 		}
 	}
 
 	// DORO_API_KEY takes precedence over file api_key; provider keys fill when unset.
+	discoveredKeyVendor := ""
 	if v := strings.TrimSpace(getenv("DORO_API_KEY")); v != "" {
 		cfg.APIKey = v
 		cfg.Source = "env:DORO_API_KEY"
@@ -1336,6 +1500,7 @@ func applyEnvModelConfig(cfg *ModelConfig, getenv func(string) string, cliProtoH
 			if v := strings.TrimSpace(getenv(c.envName)); v != "" {
 				cfg.APIKey = v
 				cfg.Source = "env:" + c.envName
+				discoveredKeyVendor = c.provider
 				if cfg.Provider == "" && c.provider != "" {
 					cfg.Provider = c.provider
 				}
@@ -1347,7 +1512,18 @@ func applyEnvModelConfig(cfg *ModelConfig, getenv func(string) string, cliProtoH
 		}
 	}
 
-	if cfg.Provider == "anthropic" || cfg.Protocol == "anthropic" {
+	// Discover vendor-specific *_MODEL and *_BASE_URL strictly from the concrete
+	// connection protocol or the vendor whose API key was actually selected.
+	connProto := concreteProto
+	if connProto == "" {
+		connProto = discoveredKeyVendor
+	}
+	if connProto == "" {
+		if p := llm.NormalizeProtocol(llm.Protocol(cfg.Provider)); llm.IsConcreteProtocol(p) {
+			connProto = string(p)
+		}
+	}
+	if connProto == string(llm.ProtocolAnthropic) {
 		if cfg.Model == "" {
 			if v := strings.TrimSpace(getenv("ANTHROPIC_MODEL")); v != "" {
 				cfg.Model = v
@@ -1359,9 +1535,8 @@ func applyEnvModelConfig(cfg *ModelConfig, getenv func(string) string, cliProtoH
 			}
 		}
 	}
-	if cfg.Provider == string(llm.ProtocolOpenAI) || cfg.Protocol == string(llm.ProtocolOpenAI) ||
-		cfg.Provider == string(llm.ProtocolOpenAIResponses) || cfg.Protocol == string(llm.ProtocolOpenAIResponses) ||
-		hint == string(llm.ProtocolOpenAIResponses) {
+	if connProto == string(llm.ProtocolOpenAI) ||
+		connProto == string(llm.ProtocolOpenAIResponses) {
 		if cfg.Model == "" {
 			if v := strings.TrimSpace(getenv("OPENAI_MODEL")); v != "" {
 				cfg.Model = v

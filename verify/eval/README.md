@@ -46,13 +46,20 @@ go test -count=1 -v ./verify/eval -run '^Test(ShopStdio|DiscoveryTasks|DirectRea
 
 ### 独立复用同一批服务和命令
 
-从仓库根目录构建测试程序到新的临时目录，示例使用 PowerShell。将测试程序留在输入目录以外。基线的 stdio 配置按空白拆分命令，选用不含空格的路径。
+从仓库根目录用 PowerShell 构建测试程序，放在输入目录以外。当前 `--mcp-server` 的 stdio 配置按空白拆分命令，给整个参数加引号也无法保留程序路径里的空格。如果系统临时目录含空白，请把首行改成例如 `$tempRoot = 'H:\Temp'`，选用本机已有、可写且不含空白的绝对路径。
 
 ```powershell
-$bin = New-Item -ItemType Directory -Path (Join-Path ([System.IO.Path]::GetTempPath()) ('shop-' + [guid]::NewGuid().ToString('N')))
-$tool = Join-Path $bin.FullName 'shopctl.exe'
-go test -c -o $tool ./verify/eval
-& $tool cents 450
+$tempRoot = [System.IO.Path]::GetTempPath()
+if ($tempRoot -match '\s') {
+    throw '请将首行的 $tempRoot 改为不含空白的临时目录绝对路径，再重新执行。'
+} else {
+    $dir = Join-Path $tempRoot ('shop-' + [guid]::NewGuid().ToString('N'))
+    $bin = New-Item -ItemType Directory -Path $dir -ErrorAction Stop
+    $tool = Join-Path $bin.FullName 'shopctl.exe'
+    go test -c -o $tool ./verify/eval
+    if ($LASTEXITCODE -ne 0) { throw 'shopctl 构建失败' }
+    & $tool cents 450
+}
 ```
 
 输出应为 `4.50`。将下面两项作为本次隔离试验的 doro MCP 启动参数，替换为实际绝对路径。直连组使用相同程序和参数分别启动两个 stdio 服务。无需安装、修改 PATH 或写入全局配置。试验后关闭服务，移除这次创建的临时目录。

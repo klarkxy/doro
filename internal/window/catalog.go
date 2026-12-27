@@ -17,7 +17,7 @@ type windowCatalog struct {
 func newWindowCatalog(opts mode.Options) windowCatalog {
 	entries := slices.DeleteFunc(mode.ModuleCandidates(opts.Modules), func(info mode.ModuleInfo) bool {
 		return info.Name == internalWindowModuleName || info.Name == internalWindowDoroModuleName ||
-			opts.Redact != nil && opts.Redact(info.Name) != info.Name
+			!mode.VisibleModuleName(info.Name, opts.Redact)
 	})
 	catalog := windowCatalog{entries: entries}
 	for _, info := range entries {

@@ -148,3 +148,59 @@ func TestTextPreviewRedactsOverlappingWindowsOnce(t *testing.T) {
 		}
 	}
 }
+
+func TestTextPreviewMalformedImportReadback(t *testing.T) {
+	const budget = 96
+	const left, right = "😀\xff\xfe\ufffd", "\ufffd\x80\xc0😀"
+	for _, tc := range []struct {
+		name, text string
+	}{
+		{"whole", left + strings.Repeat("x", 120) + right},
+		{"separate", left + strings.Repeat("x", 20000) + right},
+		{"encoded", left + strings.Repeat("&", 20) + right},
+		{"continuations", strings.Repeat("\x80", 20000)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, MaxResultBytes: budget})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			for _, code := range []string{"inputs.text", "inputs.text.length; inputs.text"} {
+				got := mustEval(t, r, code, map[string]any{"text": tc.text})
+				p, ok := got.Value.(string)
+				c := got.Coverage
+				raw, err := json.Marshal(p)
+				if !ok || !utf8.ValidString(p) || !got.Truncated || !got.Preview || got.ResultRef == "" ||
+					c.Kind != "string" || c.Redacted || c.Total != utf16Units(tc.text) || c.Head == 0 || c.Tail == 0 ||
+					!strings.Contains(p, "\ufffd\ufffd") || err != nil || len(raw) > budget {
+					t.Fatalf("%s: invalid sample %q coverage=%+v size=%d", code, p, c, len(raw))
+				}
+				// Compare before JSON serialization can repair invalid bytes.
+				read := mustEval(t, r, `_.slice(0, inputs.n) + "... [truncated]" + _.slice(inputs.start)`,
+					map[string]any{"n": c.Head, "start": c.Total - c.Tail})
+				if read.Preview || read.Value != p {
+					t.Fatalf("sample %q differs from JS readback %+v", p, read)
+				}
+			}
+		})
+	}
+}
+
+func TestTextPreviewMalformedImportAfterShrinkingMask(t *testing.T) {
+	const budget = 64
+	source := "\xff\x80" + strings.Repeat("x", 1024) + "\xfe"
+	vm := goja.New()
+	calls := 0
+	r := Runtime{samplePreviews: true, maxResultBytes: budget, redact: func(s string) string {
+		calls++
+		if s != source {
+			t.Fatal("redactor lost the raw field")
+		}
+		return strings.ReplaceAll(s, strings.Repeat("x", 1024), "***")
+	}}
+	got := r.buildResult(vm, vm.ToValue(source))
+	if calls != 1 || got.Value != "\ufffd\ufffd***\ufffd" || !got.Coverage.Redacted || got.Coverage.Total != 1027 {
+		t.Fatalf("calls=%d result=%+v", calls, got)
+	}
+}

@@ -195,11 +195,8 @@ func (r *Runtime) stringEdges(js goja.String, limit int) (first, last string, w 
 	}
 	if hasDirectString(js, r.hostStringType) {
 		s := js.String()
-		start := n - limit
-		for start < n && !utf8.RuneStart(s[start]) {
-			start++
-		}
-		first, last = trimToUTF8Bytes(s, limit), s[start:]
+		first = s[:previewByteCut(s, limit, false)]
+		last = s[previewByteCut(s, n-limit, true):]
 	} else {
 		end, start := limit, n-limit
 		if utf16.IsSurrogate(rune(js.CharAt(end - 1))) {
@@ -220,6 +217,30 @@ func (r *Runtime) stringEdges(js goja.String, limit int) (first, last string, w 
 		w.redacted = a || b
 	}
 	return first, last, w
+}
+
+// Move an inner cut only if it splits a valid multi-byte rune. Standalone
+// continuation bytes each represent one JS replacement character.
+func previewByteCut(s string, cut int, tail bool) int {
+	for i := cut - 1; i >= 0 && cut-i < utf8.UTFMax; i-- {
+		_, width := utf8.DecodeRuneInString(s[i:])
+		if i+width > cut {
+			if tail {
+				return i + width
+			}
+			return i
+		}
+	}
+	return cut
+}
+
+// Match Goja's decoding of host strings, one U+FFFD per invalid byte.
+// Repair only the bounded display text, after raw redaction and budgeting.
+func previewUTF8(s string) string {
+	if utf8.ValidString(s) {
+		return s
+	}
+	return string([]rune(s))
 }
 
 // Go replaces unpaired UTF-16 surrogates with U+FFFD. Keep only the part
@@ -270,7 +291,7 @@ func (r *Runtime) fitTextPreview(js goja.String, maxBytes int, first, last strin
 	room := maxBytes - 2
 	if w.whole && w.redacted && len(takeJSONText(first, room, false)) == len(first) {
 		// A shrinking mask can make the entire field fit.
-		return ExecResult{HasResult: true, Preview: true, Truncated: true, Value: first, Coverage: c}
+		return ExecResult{HasResult: true, Preview: true, Truncated: true, Value: previewUTF8(first), Coverage: c}
 	}
 	marker := truncatedResultSuffix
 	if room < len(marker)+2*utf8.UTFMax {
@@ -289,6 +310,6 @@ func (r *Runtime) fitTextPreview(js goja.String, maxBytes int, first, last strin
 	c.Head, c.Tail = utf16Units(first), utf16Units(last)
 	return ExecResult{
 		HasResult: true, Preview: true, Truncated: true,
-		Value: first + marker + last, Coverage: c,
+		Value: previewUTF8(first + marker + last), Coverage: c,
 	}
 }

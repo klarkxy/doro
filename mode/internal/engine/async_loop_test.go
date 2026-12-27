@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -58,4 +59,106 @@ func TestInterruptBarrierPrecedesQueuedAwaits(t *testing.T) {
 		}
 		<-drained
 	})
+}
+
+// Run the watcher exactly after goja selects the await observer, before
+// its first instruction. The rest of the current job queue includes a peer.
+type interruptOnResume struct {
+	*loopAsyncTracker
+	fire func()
+}
+
+func (t *interruptOnResume) Resumed(v any) {
+	t.loopAsyncTracker.Resumed(v)
+	if t.fire != nil && t.l.CurrentExecScope() == 2 {
+		fire := t.fire
+		t.fire = nil
+		fire()
+	}
+}
+
+func TestTimeoutDuringAwaitObserverPreservesPeer(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	mustEval(t, r, `
+		let release;
+		const shared = new Promise(r => { release = r }), seen = [];
+		const peer = shared.then(v => v + "1").then(v => v + "2");`, nil)
+	r.loop.RunOnLoop(func(vm *goja.Runtime) {
+		vm.SetAsyncContextTracker(&interruptOnResume{&loopAsyncTracker{r.loop}, func() {
+			r.getScope(2).beginInterrupt(context.DeadlineExceeded)
+		}})
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	_, err = r.Eval(ctx, `
+		const waiting = (async () => {
+			try { await shared; seen.push("late") } finally { seen.push("finally") }
+		})();
+		release("ok");
+		await waiting`, nil)
+	var ev *EvalError
+	if !errors.As(err, &ev) || ev.Kind != ErrKindInterrupted || ev.Stuck || ctx.Err() != nil {
+		t.Fatalf("expected a scoped timeout during the observer, got %v", err)
+	}
+	got := mustEval(t, r, `
+		const result = await Promise.race([peer, sleep(25).then(() => "lost")]);
+		[result,...seen].join("|")`, nil)
+	if got.Value != "ok12" {
+		t.Fatalf("lost peer or late continuation: %v", got.Value)
+	}
+}
+
+// Turn one wakes the loop. Turn two registers a subscriber and owns any
+// host work it starts. Turn three only consumes the resulting value.
+func TestSubscriberThenableUsesRegisteringScope(t *testing.T) {
+	for _, body := range []string{
+		`Promise.resolve({then(resolve){resolve(inputs.work())}})`,
+		`({then(resolve){resolve(inputs.work())}})`,
+		`new Promise(resolve => resolve({then(next){next(inputs.work())}}))`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, err := NewRuntime(RuntimeOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer r.Close()
+				first, cancelFirst := context.WithTimeout(t.Context(), time.Minute)
+				defer cancelFirst()
+				_, err = r.Eval(first, `const source = sleep(10);`, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				second, cancelSecond := context.WithTimeout(t.Context(), 2*time.Minute)
+				defer cancelSecond()
+				want, _ := second.Deadline()
+				calls := 0
+				work := NewHostFunc(HostFuncOptions{Name: "work", CaptureContext: func(ctx context.Context) context.Context {
+					calls++
+					if d, ok := ctx.Deadline(); !ok || !d.Equal(want) || !IsBackgroundHostCall(ctx) || r.loop.CurrentExecScope() != 2 {
+						t.Errorf("dispatch scope=%d background=%t deadline=%v, want scope 2 background and %v", r.loop.CurrentExecScope(), IsBackgroundHostCall(ctx), d, want)
+					}
+					return ctx
+				}}, func(context.Context, []any) (any, error) {
+					return HostResult{Value: 42, SourceWarning: &SourceWarning{Source: "work", Reason: "limit"}}, nil
+				})
+				_, err = r.Eval(second, `const saved = source.then(() => `+body+`);`, map[string]any{"work": work})
+				if err != nil {
+					t.Fatal(err)
+				}
+				cancelFirst()
+				cancelSecond()
+				third, cancelThird := context.WithTimeout(t.Context(), time.Second)
+				defer cancelThird()
+				got, err := r.Eval(third, "await saved", nil)
+				if err != nil || got.Value != int64(42) || calls != 1 {
+					t.Fatalf("value=%v calls=%d err=%v", got.Value, calls, err)
+				}
+			})
+		})
+	}
 }

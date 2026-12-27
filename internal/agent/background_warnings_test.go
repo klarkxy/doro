@@ -101,3 +101,32 @@ func TestAgentDeliversBackgroundWarningsOnce(t *testing.T) {
 		t.Fatalf("events=%d steps=%d stop=%s err=%v", events, step, res.StopReason, err)
 	}
 }
+
+func TestLoopGuardBackgroundWarnings(t *testing.T) {
+	guard := newLoopGuard()
+	observe := func(seq int64, offset, dropped int, want bool) {
+		t.Helper()
+		ev := ToolCallResultEvent{Status: StatusCompleted, HasResult: true, Result: 42}
+		ev.BackgroundSourceWarnings = []mode.BackgroundSourceWarning{{
+			TurnSeq: seq, SourceWarning: mode.SourceWarning{Source: "page", NextOffset: offset},
+		}}
+		ev.BackgroundSourceWarningsDropped = dropped
+		got, warned := guard.Observe(DefaultToolName, "id", true, "poll()", nil, ev, nil)
+		if warned != want || (warned && got.Reason != LoopGuardRepeatedCall) || ev.BackgroundSourceWarnings[0].TurnSeq != seq {
+			t.Fatalf("turn %d offset %d dropped %d: %+v, want warning=%v", seq, offset, dropped, got, want)
+		}
+	}
+	observe(1, 10, 0, false)
+	observe(2, 10, 0, false)
+	observe(3, 11, 0, false) // An advancing offset breaks the streak.
+	observe(4, 11, 0, false)
+	observe(5, 11, 0, true)
+	observe(6, 12, 0, false)
+	observe(7, 12, 0, false)
+	for range 3 {
+		observe(7, 12, 1, false) // Omitted warnings may still differ.
+	}
+	observe(8, 12, 0, false)
+	observe(9, 12, 0, false)
+	observe(10, 12, 0, true)
+}

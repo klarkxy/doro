@@ -396,6 +396,7 @@ func (r *Runtime) materializeValue(vm *goja.Runtime, pv preparedValue, path valu
 func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNative bool) goja.Value {
 	name := hf.displayName(path)
 	fnVal := vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		r.loop.markHostContinuation()
 		args, valErr := extractJSArgs(r.objectProto, call.Arguments, r.inputLimits)
 		if !r.loop.IsBackgroundExecution() {
 			if scope := r.getScope(r.loop.CurrentExecScope()); scope != nil && scope.exitRequested.Load() {
@@ -420,7 +421,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 				return goja.Undefined()
 			}
 			if err := origin.hosts.dispatchError(callCtx); err != nil {
-				return rejectCall(newJSHostError(vm, name, err))
+				return rejectCall(r.newJSHostError(vm, name, err))
 			}
 			return nil
 		}
@@ -446,15 +447,15 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 				return goja.Undefined()
 			}
 			if err != nil {
-				panic(newJSHostError(vm, name, err))
+				panic(r.newJSHostError(vm, name, err))
 			}
 			retNode, warning, retErr := prepareHostResult(res, r.inputLimits, name)
 			if retErr != nil {
-				panic(newJSHostError(vm, name, retErr))
+				panic(r.newJSHostError(vm, name, retErr))
 			}
 			v, err := r.deliverHostResult(vm, ownerScope, retNode, warning)
 			if err != nil {
-				panic(newJSHostError(vm, name, err))
+				panic(r.newJSHostError(vm, name, err))
 			}
 			return v
 		}
@@ -471,7 +472,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 				return result
 			}
 			if err != nil {
-				return rejectCall(newJSHostError(vm, name, err))
+				return rejectCall(r.newJSHostError(vm, name, err))
 			}
 		}
 		p := r.newHostPromise(vm)
@@ -510,7 +511,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 						value, err = r.deliverHostResult(vm, ownerScope, retNode, nil)
 					}
 					if err != nil {
-						value = newJSHostError(vm, name, err)
+						value = r.newJSHostError(vm, name, err)
 					}
 					r.settleHostPromise(vm, ownerScope, p, value, err != nil, warning)
 				})
@@ -561,6 +562,20 @@ func newJSArgError(vm *goja.Runtime, fnName string, err error) *goja.Object {
 	return vm.NewTypeError(fmt.Sprintf("host function %q invalid argument: %s", fnName, err.Error()))
 }
 
-func newJSHostError(vm *goja.Runtime, fnName string, err error) *goja.Object {
-	return vm.NewGoError(fmt.Errorf("host function %q failed: %w", fnName, err))
+func (r *Runtime) newJSHostError(vm *goja.Runtime, fnName string, err error) *goja.Object {
+	return r.newGoError(vm, fmt.Errorf("host function %q failed: %w", fnName, err))
+}
+
+// NewGoError uses Set, which can run an inherited value setter before an
+// async rejection reaches its Promise. Keep GoError identity and unwrapping
+// while defining the cause directly on the fresh error.
+func (r *Runtime) newGoError(vm *goja.Runtime, cause error) *goja.Object {
+	obj, err := vm.New(r.goErrorCtor, vm.ToValue(cause.Error()))
+	if err != nil {
+		panic(err)
+	}
+	if err := obj.DefineDataProperty("value", vm.ToValue(cause), goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE); err != nil {
+		panic(err)
+	}
+	return obj
 }

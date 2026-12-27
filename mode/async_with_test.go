@@ -35,7 +35,7 @@ func TestWithAwaitPreservesLookup(t *testing.T) {
 				const result = await fn(obj);
 				return [result[0], result[1] === obj, src.n, keys.splice(0).join(",")].join("|");
 			}
-			// Direct eval lets the same goja version compile this control without rewriting.
+			// Direct eval lets the same JS engine compile this control without rewriting.
 			const control = await run(eval("(" + read.toString() + ")"));
 			const actual = await run(read);
 			return [actual === control, actual.startsWith("42|true|42|")].join("|")`, "true|true"},

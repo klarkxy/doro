@@ -1,97 +1,106 @@
 package engine
 
 import (
-	"io"
+	"encoding/json"
 	"math"
-	"reflect"
 	"strings"
 	"unicode/utf8"
 
-	"github.com/dop251/goja"
+	moejsengine "github.com/MoeForge/moejs/engine"
 )
 
-// Sample a non-ASCII Go string once on the event loop. Calling Reader on
-// every value allocates, and imported strings can change their reader after JS
-// inspects .length. This is only a fast path: both callers check the exact
-// UTF-8 byte count regardless of the representation.
-func (r *Runtime) importedStringType(vm *goja.Runtime) reflect.Type {
-	if r.hostStringType == nil {
-		r.hostStringType = reflect.TypeOf(vm.ToValue("UTF-8 host string ✓"))
+func isHighSurrogate(u uint16) bool {
+	return u >= 0xD800 && u <= 0xDBFF
+}
+
+func isLowSurrogate(u uint16) bool {
+	return u >= 0xDC00 && u <= 0xDFFF
+}
+
+// hasLoneSurrogate reports whether s contains unpaired UTF-16 surrogates.
+// GoString() maps unpaired UTF-16 code units to U+FFFD, so only decoded strings
+// containing U+FFFD need a well-formedness check. Genuine U+FFFD round-trips.
+func hasLoneSurrogate(s *moejsengine.String, decoded string) bool {
+	if s == nil {
+		return false
 	}
-	return r.hostStringType
-}
-
-func hasDirectString(v goja.String, imported reflect.Type) bool {
-	t := reflect.TypeOf(v)
-	return t.Kind() == reflect.String || t == imported
-}
-
-// String() maps unpaired UTF-16 code units to U+FFFD. Only values containing
-// that rune need a second look. A genuine U+FFFD is valid and must round-trip.
-func hasLoneSurrogate(v goja.String, decoded string) bool {
 	if !strings.ContainsRune(decoded, utf8.RuneError) {
 		return false
 	}
-	reader := v.Reader()
-	for {
-		if _, _, err := reader.ReadRune(); err != nil {
-			return err == goja.InvalidRuneError
-		}
-	}
+	return !s.IsWellFormed()
 }
 
-// A UTF-16 code unit needs at least one byte in UTF-8. Direct strings
-// already have a Go string, so avoid forcing a UTF-16 copy via Length.
-func fitJSString(js goja.String, imported reflect.Type, limit int) (string, bool) {
-	if hasDirectString(js, imported) {
-		s := js.String()
-		return s, len(s) <= limit
-	}
-	units := js.Length()
-	if units > limit {
+// fitJSString converts s to a Go string if its UTF-8 byte length fits within limit.
+// Every UTF-16 code unit takes at least 1 byte in UTF-8, so Len() > limit rejects
+// oversized strings in O(1) without decoding lazy host strings or flattening ropes.
+func fitJSString(s *moejsengine.String, limit int) (string, bool) {
+	if limit < 0 {
 		return "", false
 	}
-	var s string
-	if units <= 128 {
-		s = js.String()
-	} else {
-		s = readUTF8Prefix(js.Reader(), units, limit)
+	if s == nil {
+		return "", true
 	}
-	return s, len(s) <= limit
+	if s.Len() > limit {
+		return "", false
+	}
+	goStr := s.GoString()
+	return goStr, len(goStr) <= limit
 }
 
-// previewString includes one extra rune when clipping to tell the caller
-// that the original did not fit. Keep direct strings as-is for cheap slicing.
-func previewString(js goja.String, limit int) string {
-	if reflect.TypeOf(js).Kind() == reflect.String {
-		return js.String()
+// previewString extracts a bounded valid UTF-8 prefix of s suitable for previews.
+// When len(s.GoString()) > limit, it includes at least one extra rune past limit
+// so callers can distinguish a clipped string from an exact fit without decoding
+// an entire huge JS string.
+func previewString(s *moejsengine.String, limit int) string {
+	if s == nil || s.Len() == 0 {
+		return ""
 	}
-	reader := js.Reader()
-	if _, direct := reader.(*strings.Reader); direct {
-		return js.String()
+	if limit < 0 {
+		limit = 0
 	}
-	units := js.Length()
-	if units <= 128 {
-		return js.String()
+	n := s.Len()
+	if n <= 128 || limit >= math.MaxInt-2 || n <= limit+2 {
+		return s.GoString()
 	}
-	return readUTF8Prefix(reader, units, limit)
+	// Every UTF-16 code unit encodes to at least 1 UTF-8 byte (surrogate pairs
+	// encode 2 units to 4 bytes), so limit+2 code units always exceed limit bytes
+	// by at least one complete rune.
+	take := limit + 2
+	sub := s.Substring(0, take)
+	if sub.Len() > 0 && isHighSurrogate(sub.At(sub.Len()-1)) && take < n {
+		sub = s.Substring(0, take+1)
+	}
+	return sub.GoString()
 }
 
-func readUTF8Prefix(reader io.RuneReader, units, limit int) string {
-	var prefix strings.Builder
-	// One UTF-16 unit expands to at most three UTF-8 bytes. Cap the
-	// initial allocation too when a caller disables the usual byte limit.
-	hint := min(units, math.MaxInt/3) * 3
-	prefix.Grow(min(hint, min(limit, math.MaxInt-utf8.UTFMax)+utf8.UTFMax, 8<<20))
-	for prefix.Len() <= limit {
-		ch, _, err := reader.ReadRune()
-		if err == goja.InvalidRuneError {
-			// Match String() for an unpaired JavaScript surrogate.
-			ch = utf8.RuneError
-		} else if err != nil {
-			break
+func jsStringLiteral(s string) string {
+	raw, _ := json.Marshal(s)
+	return string(raw)
+}
+
+func utf16Units(s string) int64 {
+	var n int64
+	for _, r := range s {
+		if r >= 0x10000 {
+			n += 2
+		} else {
+			n++
 		}
-		prefix.WriteRune(ch)
 	}
-	return prefix.String()
+	return n
+}
+
+func trimToUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	// Step back until we land on a valid UTF-8 rune start boundary.
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }

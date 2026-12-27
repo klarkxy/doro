@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dop251/goja"
+	"github.com/MoeForge/moejs"
 )
 
 // Exercise the Go/JS boundary separately from filesystem I/O and JS parsing.
@@ -43,18 +43,18 @@ func BenchmarkHostData(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			vm := goja.New()
+			vm := moejs.NewRuntime(moejs.Options{MutableIntrinsics: true})
 			r := &Runtime{
-				objectProto: vm.NewObject().Prototype(),
+				objectProto: vm.Realm().ObjectPrototype,
 				redact:      func(s string) string { return strings.ReplaceAll(s, "private", "***") },
 			}
 			b.Run("Materialize", func(b *testing.B) {
 				b.ReportAllocs()
 				for b.Loop() {
-					r.materializeValue(vm, node, nil, false)
+					r.materializeValue(vm, node, nil, false, nil)
 				}
 			})
-			js := r.materializeValue(vm, node, nil, false)
+			js := r.materializeValue(vm, node, nil, false, nil)
 			b.Run("Result", func(b *testing.B) {
 				b.ReportAllocs()
 				for b.Loop() {

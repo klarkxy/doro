@@ -1,55 +1,119 @@
 package engine
 
 import (
-	"github.com/dop251/goja/ast"
-	"github.com/dop251/goja/file"
-	"github.com/dop251/goja/token"
+	"github.com/MoeForge/moejs/syntax"
 )
 
-// A with proxy may claim every identifier, including names that cannot
-// occur in JS source. Bind the guard inside the object environment:
-//
-//	with (source) {
-//	  const <doro:await> = (function () { return this })()["<doro:await>"]
-//	  { ...original body... }
-//	}
-//
-// with is only valid in sloppy mode. An unbound ordinary function gets
-// the VM global as its receiver without resolving any identifiers. Keep
-// the original with object intact, including method receivers and Proxy
-// traps for user names.
-func bindWithAwaitGuard(s *ast.WithStatement) {
-	// A declaration in statement position must still reach the compiler
-	// there. A synthetic block would make it a valid block declaration.
-	switch s.Body.(type) {
-	case *ast.FunctionDeclaration, *ast.ClassDeclaration, *ast.LexicalDeclaration:
-		return
+// canWrapWithBody reports whether s.Body may be wrapped in a synthetic block
+// without changing whether an invalid declaration in statement position is
+// rejected by the parser/compiler.
+func canWrapWithBody(body syntax.Stmt) bool {
+	if body == nil {
+		return false
 	}
-	pos, end := s.With, s.Body.Idx1()
-	global := &ast.CallExpression{
-		Callee: &ast.FunctionLiteral{
-			Function: pos, ParameterList: &ast.ParameterList{Opening: pos, Closing: pos},
-			Body: &ast.BlockStatement{
-				LeftBrace: pos, RightBrace: pos,
-				List: []ast.Statement{&ast.ReturnStatement{Return: pos, Argument: &ast.ThisExpression{Idx: pos}}},
-			},
-		},
-		LeftParenthesis: pos, RightParenthesis: pos,
-	}
-	guard := &ast.BracketExpression{Left: global, LeftBracket: pos, RightBracket: pos,
-		Member: &ast.StringLiteral{Idx: pos, Value: awaitGuardName, Literal: "\"" + awaitGuardName + "\""}}
-	s.Body = &ast.BlockStatement{
-		LeftBrace: pos, RightBrace: end,
-		List: []ast.Statement{guardDeclaration(pos, guard), s.Body},
+	switch s := body.(type) {
+	case *syntax.FuncDecl, *syntax.ClassDecl:
+		return false
+	case *syntax.VarDecl:
+		return s.Kind == syntax.DeclVar
+	default:
+		return true
 	}
 }
 
-func guardDeclaration(pos file.Idx, value ast.Expression) ast.Statement {
-	return &ast.LexicalDeclaration{
-		Idx: pos, Token: token.CONST,
-		List: []*ast.Binding{{
-			Target:      &ast.Identifier{Name: awaitGuardName, Idx: pos},
-			Initializer: value,
-		}},
+// findImportCall locates the first dynamic import(...) expression in node.
+func findImportCall(node syntax.Node) *syntax.ImportCall {
+	if node == nil {
+		return nil
 	}
+	var found *syntax.ImportCall
+	syntax.Inspect(node, func(n syntax.Node) bool {
+		if found != nil || n == nil {
+			return false
+		}
+		if ic, ok := n.(*syntax.ImportCall); ok {
+			found = ic
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+// containsDirectAwait reports whether node contains an await expression in the
+// current function scope (excluding awaits inside nested functions or classes).
+func containsDirectAwait(node syntax.Node) bool {
+	if node == nil {
+		return false
+	}
+	found := false
+	syntax.Inspect(node, func(n syntax.Node) bool {
+		if found || n == nil {
+			return false
+		}
+		switch n.(type) {
+		case *syntax.AwaitExpr:
+			found = true
+			return false
+		case *syntax.Function, *syntax.Class:
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+// containsDirectAwaitOrForAwait reports whether node contains an await or
+// for-await-of in the current function scope (excluding nested functions and
+// classes).
+func containsDirectAwaitOrForAwait(node syntax.Node) bool {
+	if node == nil {
+		return false
+	}
+	found := false
+	syntax.Inspect(node, func(n syntax.Node) bool {
+		if found || n == nil {
+			return false
+		}
+		switch s := n.(type) {
+		case *syntax.AwaitExpr:
+			found = true
+			return false
+		case *syntax.ForInOfStmt:
+			if s.Of && s.Await {
+				found = true
+				return false
+			}
+		case *syntax.Function, *syntax.Class:
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+// containsTopLevelBareReturn reports whether node contains a bare `return;`
+// statement belonging to the enclosing turn wrapper (excluding nested functions
+// and classes).
+func containsTopLevelBareReturn(node syntax.Node) bool {
+	if node == nil {
+		return false
+	}
+	found := false
+	syntax.Inspect(node, func(n syntax.Node) bool {
+		if found || n == nil {
+			return false
+		}
+		switch s := n.(type) {
+		case *syntax.ReturnStmt:
+			if s.Result == nil {
+				found = true
+				return false
+			}
+		case *syntax.Function, *syntax.Class:
+			return false
+		}
+		return true
+	})
+	return found
 }

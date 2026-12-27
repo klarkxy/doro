@@ -2,18 +2,20 @@ package engine
 
 import (
 	"fmt"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
-	"github.com/dop251/goja"
+	"github.com/MoeForge/moejs"
+	moejsengine "github.com/MoeForge/moejs/engine"
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
 // --- help() implementation ---
 
-func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
+func (r *Runtime) formatGlobalHelp(vm *moejs.Runtime) string {
 	var b strings.Builder
 	partial := false
 	b.WriteString("Window Help:\n  help.search(query, offset?, cursor?) finds capabilities by task. Use help(match.id) for details.\n")
@@ -125,15 +127,16 @@ func overviewText(text string) string {
 	return text
 }
 
-func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
-	if v == nil || goja.IsUndefined(v) {
+func (r *Runtime) formatValueHelp(vm *moejs.Runtime, v moejs.Value) string {
+	if v.IsUndefined() || v.IsHole() {
 		return "undefined"
 	}
-	if goja.IsNull(v) {
+	if v.IsNull() {
 		return "null"
 	}
-	if js, ok := v.(goja.String); ok {
-		text, fits := fitJSString(js, r.importedStringType(vm), maxHelpBytes)
+	if v.IsString() {
+		js := v.AsString()
+		text, fits := fitJSString(js, maxHelpBytes)
 		if !fits {
 			return "Long string (preview omitted). Inspect a slice or use help(name) with a shorter name."
 		}
@@ -175,9 +178,9 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 				case exp.isAccessor:
 					return fmt.Sprintf("module %q (package, loaded): exports not inspected %s", name, exp.accessorLabel)
 				}
-				if obj, ok := exp.value.(*goja.Object); ok && !isJSProxy(obj) {
+				if exp.value.IsObject() && !isJSProxy(exp.value.AsObject()) {
 					info.Kind = "package, loaded"
-					return r.formatLoadedModuleHelp(vm, obj, info)
+					return r.formatLoadedModuleHelp(vm, exp.value.AsObject(), info)
 				}
 				return fmt.Sprintf("module %q (package, loaded): %s", name, r.safeTypeSummary(vm, exp.value))
 			}
@@ -193,10 +196,10 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 		return fmt.Sprintf("string(%d): %s", len(text), strconv.Quote(preview))
 	}
 
-	obj, ok := v.(*goja.Object)
-	if !ok {
+	if !v.IsObject() {
 		return boundedHelp(fmt.Sprintf("%s: %s", r.safeTypeSummary(vm, v), safeValueString(v)), "Inspect a smaller value.")
 	}
+	obj := v.AsObject()
 	if isJSProxy(obj) {
 		return "[Proxy (opaque, traps not invoked)] Use help(name) for a known module."
 	}
@@ -218,7 +221,7 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 
 	// Generic bounded trap-free & getter-free inspection.
 	var b strings.Builder
-	visiting := make(map[*goja.Object]struct{})
+	visiting := make(map[*moejs.Object]struct{})
 	r.writeSafeInspect(vm, &b, v, 0, visiting)
 	return boundedHelp(b.String(), "Use dir(value) or inspect a smaller value.")
 }
@@ -313,7 +316,8 @@ func (r *Runtime) formatNativeModuleSpecHelp(info modules.ModuleInfo, nm *module
 	return boundedHelp(strings.TrimRight(b.String(), "\n"), "Use help.search(query) for member details.")
 }
 
-func (r *Runtime) formatLoadedModuleHelp(vm *goja.Runtime, obj *goja.Object, mdoc modules.ModuleInfo) string {
+func (r *Runtime) formatLoadedModuleHelp(vm *moejs.Runtime, obj *moejs.Object, mdoc modules.ModuleInfo) string {
+	rlm := vm.Realm()
 	var b strings.Builder
 	if mdoc.Kind == "global" {
 		b.WriteString("global " + mdoc.Name)
@@ -330,8 +334,12 @@ func (r *Runtime) formatLoadedModuleHelp(vm *goja.Runtime, obj *goja.Object, mdo
 		}
 	}
 	b.WriteString("\n")
-	if obj == vm.GlobalObject() {
+	if obj == rlm.Global {
 		return b.String() + "[globalThis]"
+	}
+	if obj.Class() == moejsengine.ClassTypedArray {
+		r.writeSafeTypedArray(vm, &b, obj)
+		return boundedHelp(strings.TrimRight(b.String(), "\n"), "Try dir(value) or help(fn).")
 	}
 	scope := r.getScope(r.loop.CurrentExecScope())
 	raw, count, _ := r.safeOwnPropKeys(vm, obj, maxCatalogItems)
@@ -352,7 +360,11 @@ func (r *Runtime) formatLoadedModuleHelp(vm *goja.Runtime, obj *goja.Object, mdo
 		if scope.catalogCanceled() || b.Len() >= maxHelpBytes {
 			break
 		}
-		info := r.safeOwnPropDescKey(obj, key.raw)
+		info := r.safeOwnPropDescKey(rlm.KeyFromString(key.raw), obj)
+		if obj.Class() == moejsengine.ClassError && k == "stack" && info.isAccessor {
+			b.WriteString("  - stack: [Unreadable]\n")
+			continue
+		}
 		if info.readErr != nil {
 			b.WriteString(fmt.Sprintf("  - %s: [Unreadable]\n", k))
 			continue
@@ -364,8 +376,8 @@ func (r *Runtime) formatLoadedModuleHelp(vm *goja.Runtime, obj *goja.Object, mdo
 			b.WriteString(fmt.Sprintf("  - %s: %s\n", k, info.accessorLabel))
 			continue
 		}
-		if childObj, ok := info.value.(*goja.Object); ok {
-			if doc, hasDoc := r.lookupHostDoc(childObj); hasDoc {
+		if info.value.IsObject() {
+			if doc, hasDoc := r.lookupHostDoc(info.value.AsObject()); hasDoc {
 				mode := "async"
 				if doc.Sync {
 					mode = "sync"
@@ -389,34 +401,34 @@ func (r *Runtime) formatLoadedModuleHelp(vm *goja.Runtime, obj *goja.Object, mdo
 	return boundedHelp(strings.TrimRight(b.String(), "\n"), "Try dir(value) or help(fn).")
 }
 
-func (r *Runtime) writeSafeInspect(vm *goja.Runtime, b *strings.Builder, v goja.Value, depth int, visiting map[*goja.Object]struct{}) {
+func (r *Runtime) writeSafeInspect(vm *moejs.Runtime, b *strings.Builder, v moejs.Value, depth int, visiting map[*moejs.Object]struct{}) {
 	if b.Len() >= maxHelpBytes {
 		return
 	}
-	if v == nil || goja.IsUndefined(v) {
+	if v.IsUndefined() || v.IsHole() {
 		b.WriteString("undefined")
 		return
 	}
-	if goja.IsNull(v) {
+	if v.IsNull() {
 		b.WriteString("null")
 		return
 	}
-	if goja.IsBigInt(v) {
+	if v.IsBigInt() {
 		b.WriteString(safeValueString(v) + "n")
 		return
 	}
-	if sym, ok := v.(*goja.Symbol); ok {
-		b.WriteString("Symbol(" + sym.String() + ")")
+	if v.IsSymbol() {
+		b.WriteString(v.String())
 		return
 	}
-	if obj, ok := v.(*goja.Object); ok {
+	if v.IsObject() {
+		rlm := vm.Realm()
+		obj := v.AsObject()
 		if isJSProxy(obj) {
 			b.WriteString("[Proxy]")
 			return
 		}
-		// Inspecting lazy globals such as RegExp may assign through setters
-		// installed on Object.prototype after the VM was initialized.
-		if obj == vm.GlobalObject() {
+		if obj == rlm.Global {
 			b.WriteString("[globalThis]")
 			return
 		}
@@ -424,7 +436,7 @@ func (r *Runtime) writeSafeInspect(vm *goja.Runtime, b *strings.Builder, v goja.
 			b.WriteString(r.formatHostDoc(doc))
 			return
 		}
-		if _, isFn := goja.AssertFunction(obj); isFn {
+		if isCallable(v) {
 			name := r.safeFuncName(vm, obj)
 			if name != "" {
 				b.WriteString("[Function: " + name + "]")
@@ -433,7 +445,7 @@ func (r *Runtime) writeSafeInspect(vm *goja.Runtime, b *strings.Builder, v goja.
 			}
 			return
 		}
-		if et := obj.ExportType(); et != nil && et.String() == "*goja.Promise" {
+		if nativePromise(v) != nil {
 			b.WriteString("[Promise]")
 			return
 		}
@@ -442,7 +454,7 @@ func (r *Runtime) writeSafeInspect(vm *goja.Runtime, b *strings.Builder, v goja.
 			return
 		}
 		if depth >= maxHelpDepth {
-			b.WriteString("[" + r.safeTypeSummary(vm, obj) + " — inspect with dir(value)]")
+			b.WriteString("[" + r.safeTypeSummary(vm, v) + " — inspect with dir(value)]")
 			return
 		}
 
@@ -450,7 +462,11 @@ func (r *Runtime) writeSafeInspect(vm *goja.Runtime, b *strings.Builder, v goja.
 		defer delete(visiting, obj)
 
 		cls := obj.ClassName()
-		if cls == "Array" {
+		if obj.Class() == moejsengine.ClassTypedArray {
+			r.writeSafeTypedArray(vm, b, obj)
+			return
+		}
+		if obj.Class() == moejsengine.ClassArray {
 			rawLen, ok := r.safeArrayLength(vm, obj)
 			if !ok {
 				b.WriteString("[Array]")
@@ -516,7 +532,11 @@ func (r *Runtime) writeSafeInspect(vm *goja.Runtime, b *strings.Builder, v goja.
 				b.WriteString(", ")
 			}
 			b.WriteString(k.name + ": ")
-			info := r.safeOwnPropDescKey(obj, k.raw)
+			info := r.safeOwnPropDescKey(rlm.KeyFromString(k.raw), obj)
+			if obj.Class() == moejsengine.ClassError && k.name == "stack" && info.isAccessor {
+				b.WriteString("[Unreadable]")
+				continue
+			}
 			if info.readErr != nil {
 				b.WriteString("[Unreadable]")
 				continue
@@ -540,20 +560,20 @@ func (r *Runtime) writeSafeInspect(vm *goja.Runtime, b *strings.Builder, v goja.
 		b.WriteString(" }")
 		return
 	}
-	if js, ok := v.(goja.String); ok {
-		s := previewString(js, 128)
+	if v.IsString() {
+		s := previewString(v.AsString(), 132)
 		if len(s) > 128 {
 			s = trimToUTF8Bytes(s, 128) + "..."
 		}
 		b.WriteString(strconv.Quote(s))
 		return
 	}
-	if goja.IsNumber(v) {
+	if v.IsNumber() {
 		b.WriteString(safeValueString(v))
 		return
 	}
-	if bv, ok := v.Export().(bool); ok {
-		if bv {
+	if v.IsBool() {
+		if v.AsBool() {
 			b.WriteString("true")
 		} else {
 			b.WriteString("false")
@@ -563,40 +583,84 @@ func (r *Runtime) writeSafeInspect(vm *goja.Runtime, b *strings.Builder, v goja.
 	b.WriteString(safeValueString(v))
 }
 
-func (r *Runtime) safeTypeSummary(vm *goja.Runtime, v goja.Value) string {
-	if v == nil || goja.IsUndefined(v) {
+func (r *Runtime) writeSafeTypedArray(vm *moejs.Runtime, b *strings.Builder, obj *moejs.Object) {
+	name := "TypedArray"
+	if proto := obj.Proto(); proto != nil && !isJSProxy(proto) {
+		ctor := r.safeOwnPropDesc(vm, proto, "constructor")
+		if ctor.exists && !ctor.isAccessor && ctor.value.IsObject() && !isJSProxy(ctor.value.AsObject()) {
+			if fnName := r.safeFuncName(vm, ctor.value.AsObject()); fnName != "" {
+				name = fnName
+			}
+		}
+	}
+	elems, ok := obj.TypedArrayElements()
+	if !ok {
+		b.WriteString(name + " []")
+		return
+	}
+	rv := reflect.ValueOf(elems)
+	total := rv.Len()
+	if total == 0 {
+		b.WriteString(name + " []")
+		return
+	}
+	b.WriteString(name + " [ ")
+	limit := min(total, maxHelpItems)
+	shown := 0
+	for i := range limit {
+		if b.Len() >= maxHelpBytes {
+			break
+		}
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		fmt.Fprintf(b, "%v", rv.Index(i).Interface())
+		shown++
+	}
+	if total > shown {
+		if shown > 0 {
+			b.WriteString(", ")
+		}
+		fmt.Fprintf(b, "... %d more items (inspect a slice)", total-shown)
+	}
+	b.WriteString(" ]")
+}
+
+func (r *Runtime) safeTypeSummary(vm *moejs.Runtime, v moejs.Value) string {
+	if v.IsUndefined() || v.IsHole() {
 		return "undefined"
 	}
-	if goja.IsNull(v) {
+	if v.IsNull() {
 		return "null"
 	}
-	if goja.IsBigInt(v) {
+	if v.IsBigInt() {
 		return "bigint"
 	}
-	if _, ok := v.(*goja.Symbol); ok {
+	if v.IsSymbol() {
 		return "symbol"
 	}
-	if obj, ok := v.(*goja.Object); ok {
+	if v.IsObject() {
+		obj := v.AsObject()
 		if isJSProxy(obj) {
 			return "proxy"
 		}
-		if _, isFn := goja.AssertFunction(obj); isFn {
+		if isCallable(v) {
 			if doc, hasDoc := r.lookupHostDoc(obj); hasDoc && !doc.Builtin {
 				return "host_function"
 			}
 			return "function"
 		}
-		if et := obj.ExportType(); et != nil && et.String() == "*goja.Promise" {
+		if nativePromise(v) != nil {
 			return "promise"
 		}
 		cls := obj.ClassName()
-		switch cls {
-		case "Array":
+		switch obj.Class() {
+		case moejsengine.ClassArray:
 			if n, ok := r.safeArrayLength(vm, obj); ok {
 				return fmt.Sprintf("array(%d)", n)
 			}
 			return "array"
-		case "Object":
+		case moejsengine.ClassObject:
 			// Pass limit=1 so we read total count without copying keys into Go.
 			if _, total, ok := r.safeOwnPropKeys(vm, obj, 1); ok {
 				return fmt.Sprintf("object(%d keys)", total)
@@ -606,13 +670,13 @@ func (r *Runtime) safeTypeSummary(vm *goja.Runtime, v goja.Value) string {
 			return strings.ToLower(cls)
 		}
 	}
-	if goja.IsString(v) {
+	if v.IsString() {
 		return "string"
 	}
-	if goja.IsNumber(v) {
+	if v.IsNumber() {
 		return "number"
 	}
-	if _, ok := v.Export().(bool); ok {
+	if v.IsBool() {
 		return "boolean"
 	}
 	return "unknown"
@@ -621,9 +685,9 @@ func (r *Runtime) safeTypeSummary(vm *goja.Runtime, v goja.Value) string {
 // --- Actionable Misuse Hints ---
 
 const (
-	maxHintBytes = 384
-	discoverHint = `use help.search("") to browse this window or require.available() for module names`
-	esmHint      = ` (hint: ESM import/export syntax is not supported. For imports use CommonJS require("..."). For turn results use return or a final expression. To find modules, ` + discoverHint + `)`
+	maxRuntimeHintBytes = 384
+	discoverHint        = `use help.search("") to browse this window or require.available() for module names`
+	esmHint             = ` (hint: ESM import/export syntax is not supported. For imports use CommonJS require("..."). For turn results use return or a final expression. To find modules, ` + discoverHint + `)`
 )
 
 func (r *Runtime) boundedHint(s string, limit int) string {
@@ -636,7 +700,7 @@ func (r *Runtime) boundedHint(s string, limit int) string {
 func (r *Runtime) requireHint(spec string) string {
 	for _, h := range r.misuseHints {
 		if h.Member == "" && h.Module == spec && h.Message != "" {
-			return r.boundedHint(h.Message, maxHintBytes)
+			return r.boundedHint(h.Message, maxRuntimeHintBytes)
 		}
 	}
 	if reason, ok := r.unavailableCaps[spec]; ok {
@@ -667,14 +731,14 @@ func (r *Runtime) enrichRuntimeError(ev *EvalError) {
 		return
 	}
 	if hint := r.runtimeHint(ev.Message); hint != "" {
-		ev.Message += " (hint: " + r.boundedHint(hint, maxHintBytes) + ")"
+		ev.Message += " (hint: " + r.boundedHint(hint, maxRuntimeHintBytes) + ")"
 		ev.HintAdded = true
 	}
 }
 
 // A diagnostic name alone need not identify a public export. Only link to a
 // catalog entry when it is the same callable, including calls via a facade.
-func (r *Runtime) argumentHint(fn *HostFunc, name string, obj *goja.Object) string {
+func (r *Runtime) argumentHint(fn *HostFunc, name string, obj *moejs.Object) string {
 	module, member, ok := strings.Cut(name, ".")
 	visible, listed := false, false
 	if ok && name == fn.Name() && len(name) <= 64 && utf8.ValidString(name) &&
@@ -686,7 +750,8 @@ func (r *Runtime) argumentHint(fn *HostFunc, name string, obj *goja.Object) stri
 	doc, documented := r.lookupHostDoc(obj)
 	direct, candidate := !doc.Native, false
 	if !listed && visible && doc.member == member && doc.exports != nil && r.modDocs[doc.exports].Name == module {
-		direct = r.safeOwnPropDesc(r.loop.vm, doc.exports, member).value == obj
+		expVal := r.safeOwnPropDesc(r.loop.vm, doc.exports, member).value
+		direct = expVal.IsObject() && expVal.AsObject() == obj
 		_, static := r.modLoader.reg.(*modules.StaticRegistry)
 		candidate = !direct && !static
 	}
@@ -725,8 +790,8 @@ func isResultReference(name string) bool {
 func (r *Runtime) historyHint(name string) string {
 	hint := "This _n name is unavailable. Check help() for recent names."
 	if name == r.lastResultRef && r.autoUnderscoreFn != nil {
-		auto, err := safeCallCallable(r.autoUnderscoreFn, goja.Undefined())
-		if err == nil && auto != nil && auto.ToBoolean() {
+		auto, err := callObj(r.loop.realm, r.autoUnderscoreFn, moejs.Undefined())
+		if err == nil && toBoolean(auto) {
 			hint = "The latest result may still be in _. Save it before checking help() for recent names."
 		}
 	}
@@ -801,10 +866,11 @@ func (r *Runtime) runtimeHint(message string) string {
 }
 
 func extractMissingMember(msg string) string {
-	// Goja emits exact TypeError formats:
+	// Support both V8/MoeJS and legacy TypeError formats:
+	//   "TypeError: fs.readFileSync is not a function"
+	//   "TypeError: require(...).readFileSync is not a function"
 	//   "TypeError: Object has no member 'readFileSync'"
 	//   "TypeError: Property 'readFileSync' of object ... is not a function"
-	//   "TypeError: fs.readFileSync is not a function"
 	const prefix1 = "TypeError: Object has no member '"
 	if strings.HasPrefix(msg, prefix1) && strings.HasSuffix(msg, "'") {
 		cand := msg[len(prefix1) : len(msg)-1]

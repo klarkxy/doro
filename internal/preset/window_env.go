@@ -402,7 +402,7 @@ func (w *workspace) processHostExports() map[string]any {
 			if st.onExit != nil {
 				st.onExit(code)
 				// Wait for the runtime's interrupt watcher to arm vm.Interrupt and cancel
-				// callCtx so goja unwinds immediately without executing JS catch/finally blocks.
+				// callCtx so the JS engine unwinds immediately without executing JS catch/finally blocks.
 				timer := time.NewTimer(200 * time.Millisecond)
 				defer timer.Stop()
 				select {
@@ -506,7 +506,7 @@ const proc = {
   },
   exit(code) {
     if (host.exit(code === undefined ? 0 : code)) {
-      // vm.Interrupt is already armed; spin so goja unwinds immediately
+      // vm.Interrupt is already armed; spin so the JS engine unwinds immediately
       // without entering any surrounding JS catch/finally blocks.
       while (true) {}
     }

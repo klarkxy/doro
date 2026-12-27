@@ -11,7 +11,8 @@ import (
 	"time"
 	"weak"
 
-	"github.com/dop251/goja"
+	"github.com/MoeForge/moejs"
+	moejsengine "github.com/MoeForge/moejs/engine"
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
@@ -49,7 +50,7 @@ type hostDoc struct {
 	Builtin       bool
 	Native        bool
 	// Only top-level native exports have an owner in Runtime.modDocs.
-	exports  *goja.Object
+	exports  *moejs.Object
 	member   string
 	delegate *lazyHelpMember
 }
@@ -60,10 +61,9 @@ type moduleDoc struct {
 }
 
 type exitInterrupt struct {
-	code int
+	scopeID int64
+	code    int
 }
-
-var gojaProxyType = reflect.TypeOf(goja.Proxy{})
 
 // Describe the installed API without reading mutable JavaScript properties.
 // Dotted keys are members and do not create extra top-level dir() entries.
@@ -107,26 +107,19 @@ var defaultMemberHints = map[string]struct{ module, method, args string }{
 	"spawnSync":     {"exec", "run", "cmd, args"},
 }
 
-func isJSProxy(obj *goja.Object) bool {
-	if obj == nil {
-		return false
-	}
-	return obj.ExportType() == gojaProxyType
-}
-
-func (r *Runtime) recordHostDoc(obj *goja.Object, doc hostDoc) {
+func (r *Runtime) recordHostDoc(obj *moejs.Object, doc hostDoc) {
 	if obj == nil {
 		return
 	}
 	if doc.Builtin || doc.Native {
 		if r.nativeHostDocs == nil {
-			r.nativeHostDocs = make(map[weak.Pointer[goja.Object]]hostDoc)
+			r.nativeHostDocs = make(map[weak.Pointer[moejs.Object]]hostDoc)
 		}
 		r.nativeHostDocs[weak.Make(obj)] = doc
 		return
 	}
 	if r.inputHostDocs == nil {
-		r.inputHostDocs = make(map[*goja.Object]hostDoc)
+		r.inputHostDocs = make(map[*moejs.Object]hostDoc)
 	}
 	if _, exists := r.inputHostDocs[obj]; !exists {
 		if len(r.inputHostOrder) >= maxInputHostDocsCap {
@@ -140,12 +133,8 @@ func (r *Runtime) recordHostDoc(obj *goja.Object, doc hostDoc) {
 	r.inputHostDocs[obj] = doc
 }
 
-func (r *Runtime) lookupHostDoc(obj *goja.Object) (hostDoc, bool) {
-	if obj == nil {
-		return hostDoc{}, false
-	}
-	// Avoid registering weak pointers for arbitrary data visited by help().
-	if _, callable := goja.AssertFunction(obj); !callable {
+func (r *Runtime) lookupHostDoc(obj *moejs.Object) (hostDoc, bool) {
+	if obj == nil || !obj.IsCallable() {
 		return hostDoc{}, false
 	}
 	if doc, ok := r.nativeHostDocs[weak.Make(obj)]; ok {
@@ -167,81 +156,88 @@ func (r *Runtime) lookupHostDoc(obj *goja.Object) (hostDoc, bool) {
 	if doc, ok := r.inputHostDocs[obj]; ok {
 		return doc, true
 	}
-	if _, callable := goja.AssertFunction(obj); callable && r.getRequireDoc != nil {
-		if v, err := r.getRequireDoc(goja.Undefined(), obj); err == nil && !goja.IsUndefined(v) {
-			doc, ok := v.Export().(hostDoc)
-			return doc, ok
+	if r.requireDocs != nil {
+		if doc, ok := r.requireDocs[weak.Make(obj)]; ok {
+			return doc, true
 		}
 	}
 	return hostDoc{}, false
 }
 
-func (r *Runtime) recordModuleDoc(obj *goja.Object, doc moduleDoc) {
+func (r *Runtime) recordRequireDoc(obj *moejs.Object, doc hostDoc) {
+	if obj == nil {
+		return
+	}
+	if r.requireDocs == nil {
+		r.requireDocs = make(map[weak.Pointer[moejs.Object]]hostDoc)
+	}
+	r.requireDocs[weak.Make(obj)] = doc
+}
+
+func (r *Runtime) recordModuleDoc(obj *moejs.Object, doc moduleDoc) {
 	if obj == nil {
 		return
 	}
 	if r.modDocs == nil {
-		r.modDocs = make(map[*goja.Object]moduleDoc)
+		r.modDocs = make(map[*moejs.Object]moduleDoc)
 	}
 	r.modDocs[obj] = doc
 }
 
 // installBuiltins registers help, dir, sleep, and exit globals on vm.
 // Must be called on the event loop goroutine during Runtime initialization.
-func (r *Runtime) installBuiltins(vm *goja.Runtime) {
-	helpVal := vm.ToValue(func(call goja.FunctionCall) goja.Value {
-		if len(call.Arguments) == 0 || goja.IsUndefined(call.Argument(0)) {
-			return vm.ToValue(r.formatGlobalHelp(vm))
-		}
-		return vm.ToValue(r.formatValueHelp(vm, call.Argument(0)))
-	})
-	if obj, ok := helpVal.(*goja.Object); ok {
-		r.installSearch(vm, obj)
-		r.recordHostDoc(obj, hostDoc{
-			Name:        "help([x])",
-			Description: "Inspect available modules, globals, builtins, or a specific function/module/value (read-only, bounded, no getters/Proxy traps)",
-			Sync:        true,
-			Builtin:     true,
-		})
-	}
-	_ = vm.Set("help", helpVal)
+func (r *Runtime) installBuiltins(vm *moejs.Runtime) {
+	realm := vm.Realm()
 
-	dirVal := vm.ToValue(func(call goja.FunctionCall) goja.Value {
+	helpFn := makeHostFunc(realm, "help", 1, func(rlm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		if len(args) == 0 || args[0].IsUndefined() {
+			return strVal(r.formatGlobalHelp(vm)), nil
+		}
+		return strVal(r.formatValueHelp(vm, args[0])), nil
+	})
+	r.installSearch(vm, helpFn)
+	r.recordHostDoc(helpFn, hostDoc{
+		Name:        "help([x])",
+		Description: "Inspect available modules, globals, builtins, or a specific function/module/value (read-only, bounded, no getters/Proxy traps)",
+		Sync:        true,
+		Builtin:     true,
+	})
+	_ = defineGlobalProp(realm, "help", objVal(helpFn))
+
+	dirFn := makeHostFunc(realm, "dir", 1, func(rlm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
 		var names []string
-		if len(call.Arguments) == 0 || goja.IsUndefined(call.Argument(0)) {
+		if len(args) == 0 || args[0].IsUndefined() {
 			names = r.listWindowSymbols(vm)
 		} else {
-			names = r.dirValue(vm, call.Argument(0))
+			names = r.dirValue(vm, args[0])
 		}
-		elems := make([]any, len(names))
+		elems := make([]moejs.Value, len(names))
 		for i, n := range names {
-			elems[i] = n
+			elems[i] = strVal(n)
 		}
-		return vm.NewArray(elems...)
+		return objVal(rlm.NewArrayFromSlice(elems)), nil
 	})
-	if obj, ok := dirVal.(*goja.Object); ok {
-		r.recordHostDoc(obj, hostDoc{
-			Name:        "dir([x])",
-			Description: "Return sorted visible window symbols (0 args) or own property names of x without invoking getters or Proxy traps",
-			Sync:        true,
-			Builtin:     true,
-		})
-	}
-	_ = vm.Set("dir", dirVal)
+	r.recordHostDoc(dirFn, hostDoc{
+		Name:        "dir([x])",
+		Description: "Return sorted visible window symbols (0 args) or own property names of x without invoking getters or Proxy traps",
+		Sync:        true,
+		Builtin:     true,
+	})
+	_ = defineGlobalProp(realm, "dir", objVal(dirFn))
 
-	sleepVal := vm.ToValue(func(call goja.FunctionCall) goja.Value {
-		promise, resolve, reject := vm.NewPromise()
+	sleepFn := makeHostFunc(realm, "sleep", 1, func(rlm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		pVal, resolve, reject := vm.NewPromise()
 		var delay time.Duration
-		if len(call.Arguments) > 0 && !goja.IsUndefined(call.Argument(0)) {
-			arg := call.Argument(0)
-			if !goja.IsNumber(arg) {
-				_ = reject(vm.NewTypeError("sleep(ms) expects a non-negative finite number"))
-				return vm.ToValue(promise)
+		if len(args) > 0 && !args[0].IsUndefined() {
+			arg := args[0]
+			if !arg.IsNumber() {
+				_ = reject(objVal(newTypeError(rlm, "sleep(ms) expects a non-negative finite number")))
+				return pVal, nil
 			}
-			f := arg.ToFloat()
+			f := arg.AsNumber()
 			if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
-				_ = reject(vm.NewTypeError("sleep(ms) expects a non-negative finite number"))
-				return vm.ToValue(promise)
+				_ = reject(objVal(newTypeError(rlm, "sleep(ms) expects a non-negative finite number")))
+				return pVal, nil
 			}
 			if f > maxTimerDelayMs {
 				f = maxTimerDelayMs
@@ -255,40 +251,35 @@ func (r *Runtime) installBuiltins(vm *goja.Runtime) {
 			ownerScope = r.getScope(origin.id)
 		}
 		if r.loop.reloadAborted() || (ownerScope != nil && ownerScope.aborted.Load()) {
-			return vm.ToValue(promise)
+			return pVal, nil
 		}
 
-		scheduled := r.loop.scheduleCallback(origin, delay, func(*goja.Runtime) {
+		r.loop.scheduleCallback(origin, delay, func(*moejs.Runtime) {
 			if ownerScope != nil && ownerScope.aborted.Load() {
 				return
 			}
-			_ = resolve(goja.Undefined())
+			_ = resolve(moejs.Undefined())
 		})
-		if !scheduled {
-			return vm.ToValue(promise)
-		}
-		return vm.ToValue(promise)
+		return pVal, nil
 	})
-	if obj, ok := sleepVal.(*goja.Object); ok {
-		r.recordHostDoc(obj, hostDoc{
-			Name:        "sleep(ms)",
-			Description: "Return a Promise that resolves after ms milliseconds; honors soft-interrupt cancellation",
-			Sync:        false,
-			Builtin:     true,
-		})
-	}
-	_ = vm.Set("sleep", sleepVal)
+	r.recordHostDoc(sleepFn, hostDoc{
+		Name:        "sleep(ms)",
+		Description: "Return a Promise that resolves after ms milliseconds; honors soft-interrupt cancellation",
+		Sync:        false,
+		Builtin:     true,
+	})
+	_ = defineGlobalProp(realm, "sleep", objVal(sleepFn))
 
-	exitVal := vm.ToValue(func(call goja.FunctionCall) goja.Value {
+	exitFn := makeHostFunc(realm, "exit", 1, func(rlm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
 		code := 0
-		if len(call.Arguments) > 0 && !goja.IsUndefined(call.Argument(0)) {
-			arg := call.Argument(0)
-			if !goja.IsNumber(arg) {
-				panic(vm.NewTypeError("exit(code) expects an integer exit code"))
+		if len(args) > 0 && !args[0].IsUndefined() {
+			arg := args[0]
+			if !arg.IsNumber() {
+				return moejs.Undefined(), throwTypeError(rlm, "exit(code) expects an integer exit code")
 			}
-			f := arg.ToFloat()
+			f := arg.AsNumber()
 			if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f < math.MinInt32 || f > math.MaxInt32 {
-				panic(vm.NewTypeError("exit(code) expects a 32-bit integer exit code"))
+				return moejs.Undefined(), throwTypeError(rlm, "exit(code) expects a 32-bit integer exit code")
 			}
 			code = int(f)
 		}
@@ -297,137 +288,30 @@ func (r *Runtime) installBuiltins(vm *goja.Runtime) {
 			seq := r.loop.CurrentExecScope()
 			if scope := r.getScope(seq); scope != nil {
 				scope.triggerExit(r.loop, code)
-				r.loop.SelfInterrupt(seq, exitInterrupt{code: code})
+				intr := exitInterrupt{scopeID: seq, code: code}
+				r.loop.SelfInterrupt(seq, intr)
+				return moejs.Undefined(), &moejs.InterruptedError{Value: intr}
 			}
 		}
-		return goja.Undefined()
+		return moejs.Undefined(), nil
 	})
-	if obj, ok := exitVal.(*goja.Object); ok {
-		r.recordHostDoc(obj, hostDoc{
-			Name:        "exit([code])",
-			Description: "Stop the current turn and signal exit with optional integer status code (handled by host frontend)",
-			Sync:        true,
-			Builtin:     true,
-		})
-	}
-	_ = vm.Set("exit", exitVal)
+	r.recordHostDoc(exitFn, hostDoc{
+		Name:        "exit([code])",
+		Description: "Stop the current turn and signal exit with optional integer status code (handled by host frontend)",
+		Sync:        true,
+		Builtin:     true,
+	})
+	_ = defineGlobalProp(realm, "exit", objVal(exitFn))
 }
 
 // --- Trap-free, getter-free, prototype-pollution-proof property inspection helpers ---
+// MoeJS provides direct trap-free Go APIs on *moejs.Object (OwnPropertyKeys, GetOwnProperty),
+// so non-Proxy objects can be inspected directly without touching Object.prototype or invoking getters.
 
-func (r *Runtime) safeOwnPropNamesWithSurrogates(vm *goja.Runtime, obj *goja.Object, limit int) ([]string, map[int]bool, int, bool) {
-	return r.readOwnPropNames(vm, obj, limit, false)
-}
-
-func (r *Runtime) readOwnPropNames(vm *goja.Runtime, obj *goja.Object, limit int, forHelp bool) ([]string, map[int]bool, int, bool) {
-	if obj == nil || isJSProxy(obj) || r.safeOwnNamesFn == nil {
-		return nil, nil, 0, false
-	}
-	res, err := safeCallCallable(r.safeOwnNamesFn, goja.Undefined(), obj, vm.ToValue(limit))
-	if err != nil || res == nil || goja.IsUndefined(res) || goja.IsNull(res) {
-		return nil, nil, 0, false
-	}
-	outObj, ok := res.(*goja.Object)
-	if !ok {
-		return nil, nil, 0, false
-	}
-	// outObj has a null prototype (Object.create(null)), so Get() never touches Object.prototype.
-	totalVal := outObj.Get("total")
-	lenVal := outObj.Get("len")
-	if totalVal == nil || lenVal == nil {
-		return nil, nil, 0, false
-	}
-	total := int(totalVal.ToInteger())
-	n := int(lenVal.ToInteger())
-	if n < 0 {
-		n = 0
-	}
-	out := make([]string, 0, min(n, maxDirItems+1))
-	var loneIdx map[int]bool
-	remaining := maxHelpBytes
-	for i := range n {
-		raw, ok := outObj.Get(strconv.Itoa(i)).(goja.String)
-		if !ok {
-			continue
-		}
-		if forHelp {
-			// Keep only complete, addressable names. Snapshot serialization
-			// handles lone surrogates separately and has its own budgets.
-			key, fits := fitJSString(raw, r.importedStringType(vm), remaining)
-			if fits && !hasLoneSurrogate(raw, key) {
-				out = append(out, key)
-				remaining -= len(key)
-			}
-			continue
-		}
-		key := raw.String()
-		if hasLoneSurrogate(raw, key) {
-			// Keep the original JS key for the enumerability check. A Go
-			// string would conflate it with a real replacement character.
-			info := r.safeOwnPropDescKey(obj, raw)
-			if info.readErr != nil && !info.exists {
-				return nil, nil, 0, false
-			}
-			if info.enumerable {
-				if loneIdx == nil {
-					loneIdx = make(map[int]bool)
-				}
-				loneIdx[len(out)] = true
-			}
-		}
-		out = append(out, key)
-	}
-	return out, loneIdx, total, true
-}
-
-func (r *Runtime) safeOwnPropNames(vm *goja.Runtime, obj *goja.Object, limit int) ([]string, int, bool) {
-	names, _, total, ok := r.readOwnPropNames(vm, obj, limit, true)
-	return names, total, ok
-}
-
-// Preserve the original JS key for lookups. Its display string may replace
-// unpaired UTF-16 surrogates with U+FFFD, which can be a different own key.
+// ownPropKey preserves the original JS string key alongside its Go display string.
 type ownPropKey struct {
 	name string
-	raw  goja.String
-}
-
-func (r *Runtime) safeOwnPropKeys(vm *goja.Runtime, obj *goja.Object, limit int) ([]ownPropKey, int, bool) {
-	return r.readOwnPropKeys(vm, obj, limit, true)
-}
-
-// Snapshot validation must inspect all original keys up to the inspection
-// cap. Presentation budgets only apply to the keys shown in help.
-func (r *Runtime) readOwnPropKeys(vm *goja.Runtime, obj *goja.Object, limit int, forHelp bool) ([]ownPropKey, int, bool) {
-	if obj == nil || isJSProxy(obj) || r.safeOwnNamesFn == nil {
-		return nil, 0, false
-	}
-	res, err := safeCallCallable(r.safeOwnNamesFn, goja.Undefined(), obj, vm.ToValue(limit))
-	outObj, ok := res.(*goja.Object)
-	if err != nil || !ok {
-		return nil, 0, false
-	}
-	// The captured helper returns an object with a null prototype.
-	totalVal, lenVal := outObj.Get("total"), outObj.Get("len")
-	if totalVal == nil || lenVal == nil {
-		return nil, 0, false
-	}
-	n := max(0, int(lenVal.ToInteger()))
-	out := make([]ownPropKey, 0, min(n, maxDirItems+1))
-	remaining := maxHelpBytes
-	for i := range n {
-		if raw, ok := outObj.Get(strconv.Itoa(i)).(goja.String); ok {
-			if !forHelp {
-				out = append(out, ownPropKey{raw.String(), raw})
-				continue
-			}
-			if key, fits := fitJSString(raw, r.importedStringType(vm), remaining); fits {
-				out = append(out, ownPropKey{key, raw})
-				remaining -= len(key)
-			}
-		}
-	}
-	return out, int(totalVal.ToInteger()), true
+	raw  *moejsengine.String
 }
 
 type ownPropInfo struct {
@@ -435,46 +319,178 @@ type ownPropInfo struct {
 	enumerable     bool
 	isAccessor     bool
 	accessorLabel  string
-	getter, setter goja.Value
-	value          goja.Value
+	getter, setter moejs.Value
+	value          moejs.Value
 	readErr        error
 }
 
-func (r *Runtime) safeOwnPropDesc(vm *goja.Runtime, obj *goja.Object, key string) ownPropInfo {
-	return r.safeOwnPropDescKey(obj, vm.ToValue(key))
+func (r *Runtime) safeOwnPropNamesWithSurrogates(vm *moejs.Runtime, obj *moejs.Object, limit int) ([]string, map[int]bool, int, bool) {
+	return r.readOwnPropNames(vm, obj, limit, false)
 }
 
-func (r *Runtime) safeOwnPropDescKey(obj *goja.Object, key goja.Value) ownPropInfo {
-	if obj == nil || isJSProxy(obj) || r.safeGetOwnDescFn == nil {
+func (r *Runtime) readOwnPropNames(vm *moejs.Runtime, obj *moejs.Object, limit int, forHelp bool) ([]string, map[int]bool, int, bool) {
+	if obj == nil || isJSProxy(obj) {
+		return nil, nil, 0, false
+	}
+	// Avoid allocating millions of index keys for large TypedArrays when a bounded
+	// limit is requested (e.g. dir(new Uint8Array(32*1024*1024))).
+	if obj.Class() == moejsengine.ClassTypedArray && limit > 0 {
+		if elems, ok := obj.TypedArrayElements(); ok {
+			elemLen := reflect.ValueOf(elems).Len()
+			if elemLen > limit {
+				out := make([]string, 0, min(limit, maxDirItems+1))
+				remaining := maxHelpBytes
+				for i := range limit {
+					name := strconv.Itoa(i)
+					if forHelp {
+						if len(name) > remaining {
+							break
+						}
+						remaining -= len(name)
+					}
+					out = append(out, name)
+				}
+				return out, nil, elemLen, true
+			}
+		}
+	}
+	keys := obj.OwnPropertyKeys()
+	outCap := len(keys)
+	if limit > 0 && outCap > limit {
+		outCap = limit
+	}
+	out := make([]string, 0, min(outCap, maxDirItems+1))
+	var loneIdx map[int]bool
+	remaining := maxHelpBytes
+	total := 0
+	for _, k := range keys {
+		if k.IsSymbol() || k.IsPrivate() {
+			continue
+		}
+		total++
+		if limit > 0 && len(out) >= limit {
+			continue
+		}
+		var name string
+		if k.IsString() {
+			rawStr := k.String()
+			if forHelp {
+				key, fits := fitJSString(rawStr, remaining)
+				if fits && !hasLoneSurrogate(rawStr, key) {
+					out = append(out, key)
+					remaining -= len(key)
+				}
+				continue
+			}
+			name = rawStr.GoString()
+			if hasLoneSurrogate(rawStr, name) {
+				desc, ok := obj.GetOwnProperty(k)
+				if ok && desc.Enumerable() {
+					if loneIdx == nil {
+						loneIdx = make(map[int]bool)
+					}
+					loneIdx[len(out)] = true
+				}
+			}
+		} else {
+			name = strconv.FormatUint(uint64(k.Index()), 10)
+			if forHelp {
+				if len(name) <= remaining {
+					out = append(out, name)
+					remaining -= len(name)
+				}
+				continue
+			}
+		}
+		out = append(out, name)
+	}
+	return out, loneIdx, total, true
+}
+
+func (r *Runtime) safeOwnPropNames(vm *moejs.Runtime, obj *moejs.Object, limit int) ([]string, int, bool) {
+	names, _, total, ok := r.readOwnPropNames(vm, obj, limit, true)
+	return names, total, ok
+}
+
+func (r *Runtime) safeOwnPropKeys(vm *moejs.Runtime, obj *moejs.Object, limit int) ([]ownPropKey, int, bool) {
+	return r.readOwnPropKeys(vm, obj, limit, true)
+}
+
+func (r *Runtime) readOwnPropKeys(vm *moejs.Runtime, obj *moejs.Object, limit int, forHelp bool) ([]ownPropKey, int, bool) {
+	if obj == nil || isJSProxy(obj) {
+		return nil, 0, false
+	}
+	// Match readOwnPropNames: avoid allocating millions of index keys for large
+	// TypedArrays when a bounded limit is requested.
+	if obj.Class() == moejsengine.ClassTypedArray && limit > 0 {
+		if elems, ok := obj.TypedArrayElements(); ok {
+			elemLen := reflect.ValueOf(elems).Len()
+			if elemLen > limit {
+				out := make([]ownPropKey, 0, min(limit, maxDirItems+1))
+				remaining := maxHelpBytes
+				for i := range limit {
+					name := strconv.Itoa(i)
+					if forHelp {
+						if len(name) > remaining {
+							break
+						}
+						remaining -= len(name)
+					}
+					out = append(out, ownPropKey{name: name, raw: moejsengine.FromGoString(name)})
+				}
+				return out, elemLen, true
+			}
+		}
+	}
+	keys := obj.OwnPropertyKeys()
+	outCap := len(keys)
+	if limit > 0 && outCap > limit {
+		outCap = limit
+	}
+	out := make([]ownPropKey, 0, min(outCap, maxDirItems+1))
+	remaining := maxHelpBytes
+	total := 0
+	for _, k := range keys {
+		if k.IsSymbol() || k.IsPrivate() {
+			continue
+		}
+		total++
+		if limit > 0 && len(out) >= limit {
+			continue
+		}
+		var raw *moejsengine.String
+		if k.IsString() {
+			raw = k.String()
+		} else {
+			raw = moejsengine.FromGoString(strconv.FormatUint(uint64(k.Index()), 10))
+		}
+		if !forHelp {
+			out = append(out, ownPropKey{name: raw.GoString(), raw: raw})
+			continue
+		}
+		if key, fits := fitJSString(raw, remaining); fits {
+			out = append(out, ownPropKey{name: key, raw: raw})
+			remaining -= len(key)
+		}
+	}
+	return out, total, true
+}
+
+func (r *Runtime) safeOwnPropDesc(vm *moejs.Runtime, obj *moejs.Object, key string) ownPropInfo {
+	return r.safeOwnPropDescKey(vm.Realm().KeyFromGoString(key), obj)
+}
+
+func (r *Runtime) safeOwnPropDescKey(key moejsengine.PropertyKey, obj *moejs.Object) ownPropInfo {
+	if obj == nil || isJSProxy(obj) {
 		return ownPropInfo{readErr: errors.New("descriptor inspection unavailable")}
 	}
-	// Goja can read user-defined name and message getters for a lazy stack.
-	if obj.ClassName() == "Error" && key.String() == "stack" {
-		return ownPropInfo{readErr: errors.New("cannot safely inspect Error.stack")}
-	}
-	res, err := safeCallCallable(r.safeGetOwnDescFn, goja.Undefined(), obj, key)
-	if err != nil {
-		return ownPropInfo{readErr: err}
-	}
-	if res == nil || goja.IsUndefined(res) || goja.IsNull(res) {
+	desc, ok := obj.GetOwnProperty(key)
+	if !ok {
 		return ownPropInfo{exists: false}
 	}
-	// res has a null prototype (Object.create(null)), so Get() NEVER walks Object.prototype.
-	descObj, ok := res.(*goja.Object)
-	if !ok {
-		return ownPropInfo{readErr: errors.New("unexpected descriptor object")}
-	}
-	enumerable := false
-	if enumVal := descObj.Get("enumerable"); enumVal != nil {
-		enumerable = enumVal.ToBoolean()
-	}
-	isAccessor := false
-	if accVal := descObj.Get("isAccessor"); accVal != nil {
-		isAccessor = accVal.ToBoolean()
-	}
-	if isAccessor {
-		getter, setter := descObj.Get("getter"), descObj.Get("setter")
-		hasGet, hasSet := !goja.IsUndefined(getter), !goja.IsUndefined(setter)
+	if desc.IsAccessorDescriptor() {
+		hasGet := !desc.Get.IsUndefined() && !desc.Get.IsHole()
+		hasSet := !desc.Set.IsUndefined() && !desc.Set.IsHole()
 		label := "[Getter]"
 		if hasGet && hasSet {
 			label = "[Getter/Setter]"
@@ -483,99 +499,102 @@ func (r *Runtime) safeOwnPropDescKey(obj *goja.Object, key goja.Value) ownPropIn
 		}
 		return ownPropInfo{
 			exists:        true,
-			enumerable:    enumerable,
+			enumerable:    desc.Enumerable(),
 			isAccessor:    true,
 			accessorLabel: label,
-			getter:        getter,
-			setter:        setter,
+			getter:        desc.Get,
+			setter:        desc.Set,
 		}
 	}
-	// An explicit JS undefined is a non-nil goja.Value. A missing value
-	// means the helper could verify ownership but not the descriptor kind.
-	info := ownPropInfo{exists: true, enumerable: enumerable, value: descObj.Get("value")}
-	if info.value == nil {
-		info.readErr = errors.New("cannot safely distinguish an empty accessor")
+	return ownPropInfo{
+		exists:     true,
+		enumerable: desc.Enumerable(),
+		value:      desc.Value,
 	}
-	return info
 }
 
-func (r *Runtime) safeFuncName(vm *goja.Runtime, obj *goja.Object) string {
+func (r *Runtime) safeFuncName(vm *moejs.Runtime, obj *moejs.Object) string {
 	info := r.safeOwnPropDesc(vm, obj, "name")
-	js, ok := info.value.(goja.String)
-	if !ok {
+	if info.readErr != nil || !info.exists || info.isAccessor || !info.value.IsString() {
 		return ""
 	}
-	name, fits := fitJSString(js, r.importedStringType(vm), maxHelpBytes)
+	name, fits := fitJSString(info.value.AsString(), maxHelpBytes)
 	if !fits {
 		return "…"
 	}
 	return name
 }
 
-func (r *Runtime) safeArrayLength(vm *goja.Runtime, obj *goja.Object) (int64, bool) {
-	info := r.safeOwnPropDesc(vm, obj, "length")
-	if info.readErr != nil || !info.exists || info.isAccessor || info.value == nil || !goja.IsNumber(info.value) {
+func (r *Runtime) safeArrayLength(vm *moejs.Runtime, obj *moejs.Object) (int64, bool) {
+	if obj == nil || isJSProxy(obj) {
 		return 0, false
 	}
-	n := info.value.ToInteger()
+	if obj.Class() == moejsengine.ClassArray {
+		return int64(obj.ArrayLength()), true
+	}
+	info := r.safeOwnPropDesc(vm, obj, "length")
+	if info.readErr != nil || !info.exists || info.isAccessor || !info.value.IsNumber() {
+		return 0, false
+	}
+	n := valueToInteger(info.value)
 	if n < 0 {
 		return 0, false
 	}
 	return n, true
 }
 
-// --- dir() implementation ---
+// --- dir() and slot enumeration ---
 
 type slotEntry struct {
 	name    string
 	isConst bool
-	value   goja.Value
+	value   moejs.Value
 }
 
-func (r *Runtime) listSlotsOnLoop(vm *goja.Runtime) ([]slotEntry, error) {
+func (r *Runtime) listSlotsOnLoop(vm *moejs.Runtime) ([]slotEntry, error) {
 	if r.listSlotsFn == nil {
 		return nil, errors.New("slot enumeration helper unavailable")
 	}
-	val, err := safeCallCallable(r.listSlotsFn, goja.Undefined())
+	realm := vm.Realm()
+	val, err := callObj(realm, r.listSlotsFn, moejs.Undefined())
 	if err != nil {
 		return nil, err
 	}
-	if val == nil || goja.IsUndefined(val) || goja.IsNull(val) {
-		return nil, errors.New("slot enumeration returned empty result")
-	}
-	arrObj, ok := val.(*goja.Object)
-	if !ok {
+	if !val.IsObject() {
 		return nil, errors.New("slot enumeration returned non-object")
 	}
-	// arrObj has null prototype (Object.create(null)) with own "len" and numeric keys.
-	lenVal := arrObj.Get("len")
-	if lenVal == nil || goja.IsUndefined(lenVal) {
+	arrObj := val.AsObject()
+	lenVal, ok := arrObj.GetOwnDataValue(realm.KeyFromGoString("len"))
+	if !ok || !lenVal.IsNumber() {
 		return nil, errors.New("slot enumeration missing length")
 	}
-	n := int(lenVal.ToInteger())
+	n := int(valueToInteger(lenVal))
 	if n < 0 {
 		n = 0
 	}
 	out := make([]slotEntry, 0, min(n, 256))
+	nameKey := realm.KeyFromGoString("name")
+	constKey := realm.KeyFromGoString("isConst")
+	valueKey := realm.KeyFromGoString("value")
 	for i := range n {
-		item := arrObj.Get(strconv.Itoa(i))
-		itemObj, ok := item.(*goja.Object)
-		if !ok {
+		item, ok := arrObj.GetOwnDataValue(moejsengine.IndexKey(uint32(i)))
+		if !ok || !item.IsObject() {
 			continue
 		}
-		// itemObj has null prototype (Object.create(null)).
-		nameVal := itemObj.Get("name")
-		if nameVal == nil || !goja.IsString(nameVal) {
+		itemObj := item.AsObject()
+		nameVal, ok := itemObj.GetOwnDataValue(nameKey)
+		if !ok || !nameVal.IsString() {
 			continue
 		}
 		isConst := false
-		if cVal := itemObj.Get("isConst"); cVal != nil {
-			isConst = cVal.ToBoolean()
+		if cVal, ok := itemObj.GetOwnDataValue(constKey); ok {
+			isConst = toBoolean(cVal)
 		}
+		slotVal, _ := itemObj.GetOwnDataValue(valueKey)
 		out = append(out, slotEntry{
-			name:    nameVal.String(),
+			name:    nameVal.AsString().GoString(),
 			isConst: isConst,
-			value:   itemObj.Get("value"),
+			value:   slotVal,
 		})
 	}
 	slices.SortFunc(out, func(a, b slotEntry) int {
@@ -588,33 +607,31 @@ func (r *Runtime) listHistoryVarsOnLoop() []string {
 	if r.listHistoryFn == nil {
 		return nil
 	}
-	val, err := safeCallCallable(r.listHistoryFn, goja.Undefined())
-	if err != nil || val == nil || goja.IsUndefined(val) || goja.IsNull(val) {
+	realm := r.loop.realm
+	val, err := callObj(realm, r.listHistoryFn, moejs.Undefined())
+	if err != nil || !val.IsObject() {
 		return nil
 	}
-	arrObj, ok := val.(*goja.Object)
-	if !ok {
+	arrObj := val.AsObject()
+	lenVal, ok := arrObj.GetOwnDataValue(realm.KeyFromGoString("len"))
+	if !ok || !lenVal.IsNumber() {
 		return nil
 	}
-	lenVal := arrObj.Get("len")
-	if lenVal == nil || goja.IsUndefined(lenVal) {
-		return nil
-	}
-	n := int(lenVal.ToInteger())
+	n := int(valueToInteger(lenVal))
 	if n < 0 {
 		n = 0
 	}
 	out := make([]string, 0, min(n, 64))
 	for i := range n {
-		v := arrObj.Get(strconv.Itoa(i))
-		if v != nil && goja.IsString(v) {
-			out = append(out, v.String())
+		v, ok := arrObj.GetOwnDataValue(moejsengine.IndexKey(uint32(i)))
+		if ok && v.IsString() {
+			out = append(out, v.AsString().GoString())
 		}
 	}
 	return out
 }
 
-func (r *Runtime) listWindowSymbols(vm *goja.Runtime) []string {
+func (r *Runtime) listWindowSymbols(vm *moejs.Runtime) []string {
 	seen := make(map[string]struct{}, len(defaultWindowBuiltins)+16)
 	for b := range defaultWindowBuiltins {
 		if !strings.Contains(b, ".") {
@@ -643,14 +660,11 @@ func (r *Runtime) listWindowSymbols(vm *goja.Runtime) []string {
 	return boundedDir(out, len(out))
 }
 
-func (r *Runtime) dirValue(vm *goja.Runtime, v goja.Value) []string {
-	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
+func (r *Runtime) dirValue(vm *moejs.Runtime, v moejs.Value) []string {
+	if !v.IsObject() {
 		return nil
 	}
-	obj, ok := v.(*goja.Object)
-	if !ok {
-		return nil
-	}
+	obj := v.AsObject()
 	if isJSProxy(obj) {
 		return []string{"[Proxy]"}
 	}
@@ -674,7 +688,6 @@ func boundedDir(names []string, total int) []string {
 		if len(name)+3 > remaining {
 			continue
 		}
-		// Include quotes and escapes in the serialized array's budget.
 		if size := len(jsStringLiteral(name)) + 1; size <= remaining {
 			remaining -= size
 			names[n] = name

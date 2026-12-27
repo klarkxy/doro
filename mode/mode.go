@@ -6,7 +6,7 @@
 // a stable public Go SDK compatibility guarantee; signatures and types may
 // evolve across 0.x releases.
 //
-// No goja types cross this package boundary.
+// No JS engine types (moejs/moego) cross this package boundary.
 package mode
 
 import (
@@ -72,7 +72,7 @@ const (
 	DefaultMaxTotalBytes  = modules.DefaultMaxTotalBytes
 )
 
-// Host-facing session, floor stack, introspection, snapshot, and diagnostic types (zero goja exposure).
+// Host-facing session, floor stack, introspection, snapshot, and diagnostic types (zero engine-type exposure).
 type (
 	StackFrame            = session.StackFrame
 	Error                 = session.Error

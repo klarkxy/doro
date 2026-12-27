@@ -7,7 +7,8 @@ import (
 	"testing"
 	"unicode/utf16"
 
-	"github.com/dop251/goja"
+	"github.com/MoeForge/moejs"
+	moejsengine "github.com/MoeForge/moejs/engine"
 )
 
 // A shared field is visited with little room inside the first group, then
@@ -46,9 +47,9 @@ func TestSampledAliasedTextEdges(t *testing.T) {
 }
 
 func TestSampledTextCacheBound(t *testing.T) {
-	vm := goja.New()
-	obj := vm.NewObject()
-	js := goja.StringFromUTF16(utf16.Encode([]rune("首" + strings.Repeat("界", 60000) + "尾")))
+	vm := moejs.NewRuntime(moejs.Options{MutableIntrinsics: true})
+	obj := vm.Realm().NewObject()
+	js := moejsengine.FromUTF16(utf16.Encode([]rune("首" + strings.Repeat("界", 60000) + "尾")))
 	calls := 0
 	p := resultSampler{rt: &Runtime{redact: func(s string) string {
 		calls++
@@ -78,20 +79,20 @@ func TestSampledTextCacheBound(t *testing.T) {
 }
 
 func TestSampledNativeTextMasksStayPerField(t *testing.T) {
-	vm := goja.New()
-	obj := vm.NewObject()
+	vm := moejs.NewRuntime(moejs.Options{MutableIntrinsics: true})
+	obj := vm.Realm().NewObject()
 	calls := 0
 	p := resultSampler{rt: &Runtime{redact: func(s string) string {
 		calls++
 		return s[len(s)-3:] + strconv.Itoa(calls)
 	}}}
-	native := func(tail string) goja.String {
-		return goja.StringFromUTF16(utf16.Encode([]rune(strings.Repeat("界", 1000) + tail)))
+	native := func(tail string) *moejsengine.String {
+		return moejsengine.FromUTF16(utf16.Encode([]rune(strings.Repeat("界", 1000) + tail)))
 	}
 	a, b := native("one"), native("two")
 	for i, tc := range []struct {
 		key  string
-		js   goja.String
+		js   *moejsengine.String
 		want string
 	}{
 		{"a", a, "one1"}, {"b", a, "one2"}, {"c", b, "two3"}, {"a", a, "one1"},

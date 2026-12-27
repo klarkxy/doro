@@ -5,7 +5,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/dop251/goja"
+	"github.com/MoeForge/moejs"
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
@@ -87,39 +87,40 @@ const resolveHelp = "Return a visible top-level module ID for help(id) or null w
 
 // Local require functions share the window's top-level catalog. Neither
 // relative resolution nor inspecting the source or its operations is needed.
-func (m *moduleLoader) installResolve(vm *goja.Runtime, require *goja.Object, local bool) {
-	fn := vm.ToValue(func(call goja.FunctionCall) goja.Value {
-		js, ok := call.Argument(0).(goja.String)
-		if !ok {
-			return goja.Null()
+func (m *moduleLoader) installResolve(vm *moejs.Runtime, require *moejs.Object, local bool) {
+	rlm := vm.Realm()
+	fn := makeHostFunc(rlm, "resolve", 1, func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		arg := moejs.Arg(args, 0)
+		if !arg.IsString() {
+			return moejs.Null(), nil
 		}
-		raw, fits := fitJSString(js, m.rt.importedStringType(vm), maxQueryBytes)
+		js := arg.AsString()
+		raw, fits := fitJSString(js, maxQueryBytes)
 		if !fits || hasLoneSurrogate(js, raw) {
-			return goja.Null()
+			return moejs.Null(), nil
 		}
 		name := strings.TrimSpace(raw)
 		info, _, visible := m.catalogModule(name)
 		if !visible {
-			return goja.Null()
+			return moejs.Null(), nil
 		}
 		// Apply the same combined ID length and redaction checks as search.
 		id, ok := VisibleModuleID(info, m.rt.redact)
 		if !ok {
-			return goja.Null()
+			return moejs.Null(), nil
 		}
-		return vm.ToValue(id)
-	}).ToObject(vm)
-	_ = fn.DefineDataProperty("name", vm.ToValue("resolve"), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
+		return strVal(id), nil
+	})
 	doc := hostDoc{
 		Name: "require.resolve(name)", Description: resolveHelp, Sync: true, Builtin: true,
 		Detail: "Uses the VM startup snapshot for packages. Does not probe files or return paths.",
 	}
 	if !local {
 		m.rt.recordHostDoc(fn, doc)
-	} else if _, err := m.rt.setRequireDoc(goja.Undefined(), fn, vm.ToValue(doc)); err != nil {
-		panic(err)
+	} else {
+		m.rt.recordRequireDoc(fn, doc)
 	}
-	_ = require.DefineDataProperty("resolve", fn, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
+	_ = defineDataProp(rlm, require, "resolve", objVal(fn), true, true, true)
 }
 
 // Look up a capability without building a potentially incomplete global

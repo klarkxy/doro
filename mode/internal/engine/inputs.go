@@ -186,6 +186,15 @@ type goPrepState struct {
 	visiting   map[visitKey]struct{}
 }
 
+func newGoPrepState(limits InputLimits, category error, allowFuncs bool) *goPrepState {
+	return &goPrepState{
+		limits:     limits.normalize(),
+		category:   category,
+		allowFuncs: allowFuncs,
+		visiting:   make(map[visitKey]struct{}),
+	}
+}
+
 func (s *goPrepState) fail(cause error, path valuePath, msg string) error {
 	return &InputError{
 		Category: s.category,
@@ -252,15 +261,6 @@ func prepareGoValue(val any, limits InputLimits, allowFuncs bool, rootPath strin
 
 func prepareGoValueWithCategory(val any, limits InputLimits, category error, allowFuncs bool, rootPath string) (preparedValue, error) {
 	return newGoPrepState(limits, category, allowFuncs).prepare(val, 0, rootValuePath(rootPath))
-}
-
-func newGoPrepState(limits InputLimits, category error, allowFuncs bool) *goPrepState {
-	return &goPrepState{
-		limits:     limits.normalize(),
-		category:   category,
-		allowFuncs: allowFuncs,
-		visiting:   make(map[visitKey]struct{}),
-	}
 }
 
 func (s *goPrepState) prepare(val any, depth int, path valuePath) (preparedValue, error) {

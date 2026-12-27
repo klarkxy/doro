@@ -2,12 +2,14 @@ package engine
 
 import (
 	"encoding/json"
+	"math"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 
-	"github.com/dop251/goja"
+	"github.com/MoeForge/moejs"
+	moejsengine "github.com/MoeForge/moejs/engine"
 )
 
 // A truncated structured result is still a preview string on the wire.
@@ -15,7 +17,7 @@ import (
 // *all* samples, separators and omission markers.
 func (p *resultSampler) structuredPreview(v any, maxBytes int) (ExecResult, bool) {
 	var sample any
-	if obj, ok := v.(*goja.Object); ok {
+	if obj, ok := v.(*moejs.Object); ok {
 		sample = p.container(obj, maxBytes-2, 0)
 	} else if compact, ok := p.compactSnapshot(v, maxBytes-2); ok {
 		sample = compact
@@ -50,8 +52,8 @@ const (
 type resultSampler struct {
 	scope    *evalScope
 	rt       *Runtime
-	vm       *goja.Runtime
-	visiting map[*goja.Object]struct{}
+	vm       *moejs.Runtime
+	visiting map[*moejs.Object]struct{}
 	coverage PreviewCoverage
 
 	// Only this result can share masked fields between the non-JSON
@@ -59,33 +61,34 @@ type resultSampler struct {
 	names     map[previewField]string
 	texts     map[previewField]maskedText
 	numbers   map[previewNumber]any
-	ambiguous map[*goja.Object]map[string]bool
+	ambiguous map[*moejs.Object]map[string]bool
 	orders    map[reflect.Value]*snapshotKeys
-	prefixes  map[*goja.Object]previewPrefix
+	prefixes  map[*moejs.Object]previewPrefix
 
 	// One whole-field conversion per sampler, never a mask shared across fields.
-	lastNative goja.String
+	lastNative *moejsengine.String
 	lastUTF8   string
 }
 
 // On an early budget exit, keep the converted siblings of the failed
 // field at each level. Only the unread suffix still needs live descriptors.
 type previewPrefix struct {
-	items     []any
-	total     int64
-	fields    map[string]any
-	keys      []string
-	stoppedAt string
-	value     goja.Value
+	items      []any
+	total      int64
+	fields     map[string]any
+	keys       []string
+	hasStopped bool
+	stoppedAt  string
+	value      moejs.Value
 }
 
-func (s *jsonResultState) rememberPrefix(obj *goja.Object, prefix previewPrefix) {
+func (s *jsonResultState) rememberPrefix(obj *moejs.Object, prefix previewPrefix) {
 	// A detached prefix is safe for direct display only without redaction.
 	if !s.samplePreviews || !s.oversized || s.sampler == nil || s.sampler.rt.redact != nil {
 		return
 	}
 	if s.sampler.prefixes == nil {
-		s.sampler.prefixes = make(map[*goja.Object]previewPrefix)
+		s.sampler.prefixes = make(map[*moejs.Object]previewPrefix)
 	}
 	s.sampler.prefixes[obj] = prefix
 }
@@ -121,7 +124,7 @@ func (s snapshotKeys) name(key string) string {
 }
 
 type previewField struct {
-	obj *goja.Object
+	obj *moejs.Object
 	key string
 }
 
@@ -136,7 +139,7 @@ type maskedText struct {
 	whole       bool
 }
 
-func (p *resultSampler) name(obj *goja.Object, key string) string {
+func (p *resultSampler) name(obj *moejs.Object, key string) string {
 	if p.scope.previewCanceled() {
 		return ""
 	}
@@ -180,9 +183,10 @@ func (p *resultSampler) field(parent any, key string, room, textRoom, depth int)
 		}
 		return p.detached(data[key], room, depth)
 	}
-	obj := parent.(*goja.Object)
+	obj := parent.(*moejs.Object)
 	const omitted = "…"
-	var value goja.Value
+	var value moejs.Value
+	hasValue := false
 	if prefix, ok := p.prefixes[obj]; ok {
 		if prefix.items != nil {
 			if i, err := strconv.Atoi(key); err == nil && i >= 0 && i < len(prefix.items) {
@@ -191,39 +195,44 @@ func (p *resultSampler) field(parent any, key string, room, textRoom, depth int)
 		} else if _, known := prefix.fields[key]; known {
 			return p.field(prefix.fields, key, room, textRoom, depth)
 		}
-		if key == prefix.stoppedAt {
+		if prefix.hasStopped && key == prefix.stoppedAt {
 			value = prefix.value
+			hasValue = true
 		}
 	}
-	if value == nil {
+	if !hasValue {
 		d := p.rt.safeOwnPropDesc(p.vm, obj, key)
-		if d.readErr != nil || !d.exists || d.isAccessor || d.value == nil {
+		if d.readErr != nil || !d.exists || d.isAccessor {
 			return omitted
 		}
 		value = d.value
 	}
-	var sample any
-	switch x := value.(type) {
-	case goja.String:
-		sample = p.text(previewField{obj, key}, x, textRoom)
-	case *goja.Object:
-		sample = p.container(x, room, depth)
-	default:
-		if goja.IsUndefined(x) || goja.IsBigInt(x) {
+	switch value.Type() {
+	case moejsengine.TypeString:
+		return p.text(previewField{obj, key}, value.AsString(), textRoom)
+	case moejsengine.TypeObject:
+		return p.container(value.AsObject(), room, depth)
+	case moejsengine.TypeNull:
+		return nil
+	case moejsengine.TypeBoolean:
+		return value.AsBool()
+	case moejsengine.TypeNumber:
+		f := value.AsNumber()
+		if math.IsNaN(f) || math.IsInf(f, 0) {
 			return omitted
 		}
-		if _, sym := x.(*goja.Symbol); sym {
-			return omitted
-		}
-		sample = x.Export()
-		if goja.IsNumber(x) && p.rt.redact != nil {
+		sample := exportJSNumber(f)
+		if p.rt.redact != nil {
 			sample = p.number(previewField{obj, key}, sample)
 		}
+		return sample
+	default:
+		// undefined, hole, symbol, bigint
+		return omitted
 	}
-	return sample
 }
 
-func (p *resultSampler) fieldText(field previewField, js goja.String, room int) maskedText {
+func (p *resultSampler) fieldText(field previewField, js *moejsengine.String, room int) maskedText {
 	if p.scope.previewCanceled() {
 		return maskedText{}
 	}
@@ -247,14 +256,14 @@ func (p *resultSampler) fieldText(field previewField, js goja.String, room int) 
 	return m
 }
 
-func (p *resultSampler) maskText(js goja.String, limit int) maskedText {
+func (p *resultSampler) maskText(js *moejsengine.String, limit int) maskedText {
 	// Opaque redactors need the entire field up to stringEdges' native
 	// limit. A repeated UTF-16 value would otherwise allocate a fresh
-	// conversion for every key. Keep at most 3 bytes per code unit.
-	if p.rt.redact != nil && p.rt.redactPreviewEdge == nil && !hasDirectString(js, p.rt.hostStringType) {
-		if n := js.Length(); n > maxSampleTextBytes && n <= DefaultMaxResultBytes {
-			if p.lastNative == nil || !js.SameAs(p.lastNative) {
-				p.lastNative, p.lastUTF8 = js, js.String()
+	// conversion for every key.
+	if p.rt.redact != nil && p.rt.redactPreviewEdge == nil {
+		if n := js.Len(); n > maxSampleTextBytes && n <= DefaultMaxResultBytes {
+			if p.lastNative == nil || (p.lastNative != js && !js.Equals(p.lastNative)) {
+				p.lastNative, p.lastUTF8 = js, js.GoString()
 			}
 			s := p.rt.redact(p.lastUTF8)
 			return maskedText{s, s, true}
@@ -280,7 +289,7 @@ func (m maskedText) forCache(limit int) maskedText {
 	}
 }
 
-func (p *resultSampler) text(field previewField, js goja.String, room int) string {
+func (p *resultSampler) text(field previewField, js *moejsengine.String, room int) string {
 	// A single field is only a sample. Do not let it consume the result.
 	room = min(room, maxSampleTextBytes)
 	return sampleText(p.fieldText(field, js, room), room)
@@ -300,7 +309,7 @@ func sampleText(m maskedText, room int) string {
 	return takeJSONText(m.first, (budget-3)/2, false) + "…" + takeJSONText(m.last, (budget-3)/2, true)
 }
 
-func (p *resultSampler) container(obj *goja.Object, room, depth int) any {
+func (p *resultSampler) container(obj *moejs.Object, room, depth int) any {
 	if _, seen := p.visiting[obj]; seen || depth >= maxPreviewDepth || isJSProxy(obj) {
 		return "…"
 	}
@@ -312,14 +321,14 @@ func (p *resultSampler) container(obj *goja.Object, room, depth int) any {
 		}
 		return p.object(obj, snapshotKeys{original: prefix.keys}, room, depth)
 	}
-	switch obj.ClassName() {
-	case "Array":
+	switch obj.Class() {
+	case moejsengine.ClassArray:
 		if n, ok := p.rt.safeArrayLength(p.vm, obj); ok {
 			return p.array(obj, n, room, depth)
 		}
-	case "Object":
-		if isPlainResultObject(obj, p.rt.objectProto) {
-			if keys, err := safeObjectKeys(obj); err == nil {
+	case moejsengine.ClassObject:
+		if isPlainSnapshotObject(obj, p.rt.objectProto) {
+			if keys, err := previewObjectKeys(p.vm.Realm(), obj); err == nil {
 				return p.object(obj, snapshotKeys{original: keys}, room, depth)
 			}
 		}
@@ -451,7 +460,7 @@ func (p *resultSampler) object(obj any, fields snapshotKeys, room, depth int) an
 			continue
 		}
 		name := keyName
-		if live, ok := obj.(*goja.Object); ok {
+		if live, ok := obj.(*moejs.Object); ok {
 			if p.ambiguousKey(live, k, keys) {
 				continue
 			}
@@ -606,12 +615,12 @@ func (p *resultSampler) number(field previewField, value any) any {
 // A lone surrogate and a literal U+FFFD decode to the same Go key. A
 // unique decoded name is safe only if the exact replacement-character
 // spelling is itself enumerable. Hidden properties must never supply values.
-func (p *resultSampler) ambiguousKey(obj *goja.Object, key string, keys []string) bool {
+func (p *resultSampler) ambiguousKey(obj *moejs.Object, key string, keys []string) bool {
 	if !strings.ContainsRune(key, '\ufffd') {
 		return false
 	}
 	if p.ambiguous == nil {
-		p.ambiguous = make(map[*goja.Object]map[string]bool)
+		p.ambiguous = make(map[*moejs.Object]map[string]bool)
 	}
 	duplicates, cached := p.ambiguous[obj]
 	if !cached {
@@ -629,34 +638,37 @@ func (p *resultSampler) ambiguousKey(obj *goja.Object, key string, keys []string
 
 // Retry the mixed formatter only when reserving later array slots stopped
 // a string that previously fit. It reads data descriptors, never more getters.
-func (s *jsonResultState) checkMixedArray(value goja.Value, i, n int) {
-	js, ok := value.(goja.String)
-	if !ok || !s.samplePreviews || !s.oversized || s.sampler.rt.redact == nil || i+1 >= n || n > maxPreviewItems {
+func (s *jsonResultState) checkMixedArray(value moejs.Value, i, n int) {
+	if !value.IsString() || !s.samplePreviews || !s.oversized || s.sampler.rt.redact == nil || i+1 >= n || n > maxPreviewItems {
 		return
 	}
 	// Each following slot holds one digit and its comma. The current
 	// string still needs its two quotes.
 	room := s.maxBytes - s.usedBytes + 2*(n-i-1) - 2
-	_, s.tryMixed = fitJSString(js, s.directStringType, room)
+	_, s.tryMixed = fitJSString(value.AsString(), room)
 }
 
 // Keep structured coverage for oversized JSON. Only a complete mixed
 // rendering (including nested non-JSON members) can supersede the sample.
-func (s *jsonResultState) preview(v goja.Value) ExecResult {
+func (s *jsonResultState) preview(v moejs.Value) ExecResult {
 	p, limit := s.sampler, s.maxBytes
 	if s.samplePreviews && s.oversized && !s.tryMixed {
-		if js, ok := v.(goja.String); ok {
-			return p.rt.textPreview(js, limit, p.scope)
+		if v.IsString() {
+			return p.rt.textPreview(v.AsString(), limit, p.scope)
 		}
-		if sample, ok := p.structuredPreview(v, limit); ok {
-			return sample
+		if v.IsObject() {
+			if sample, ok := p.structuredPreview(v.AsObject(), limit); ok {
+				return sample
+			}
 		}
 	}
 	f := previewFormatter{resultSampler: p, maxBytes: limit}
 	text, trunc := f.formatPreview(v)
 	if s.samplePreviews && (trunc || s.tryMixed && !f.mixed) {
-		if sample, ok := p.structuredPreview(v, limit); ok {
-			return sample
+		if v.IsObject() {
+			if sample, ok := p.structuredPreview(v.AsObject(), limit); ok {
+				return sample
+			}
 		}
 	}
 	if s.oversized && !trunc && !(s.tryMixed && f.mixed) {

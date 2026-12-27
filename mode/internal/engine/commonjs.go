@@ -8,10 +8,14 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
+	"weak"
 
-	"github.com/dop251/goja"
-	"github.com/dop251/goja/ast"
-	"github.com/dop251/goja/parser"
+	"github.com/MoeForge/moejs"
+	"github.com/MoeForge/moejs/bytecode"
+	"github.com/MoeForge/moejs/compiler"
+	"github.com/MoeForge/moejs/syntax"
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
@@ -25,7 +29,7 @@ const (
 type cjsModule struct {
 	id          string
 	packageRoot string
-	moduleObj   *goja.Object
+	moduleObj   *moejs.Object
 	native      *modules.NativeModule // registration bound to this instance
 	loaded      bool
 	origin      string
@@ -97,7 +101,7 @@ func (m *moduleLoader) windowInfos(infos []modules.ModuleInfo) []modules.ModuleI
 // when the base registry only implements ListNative.
 func ModuleCandidates(reg modules.Registry) []modules.ModuleInfo {
 	infos := snapshotAvailableModules(reg)
-	if _, listed := reg.(modules.AvailableLister); !listed {
+	if _, listed := reg.(modules.AvailableLister); !listed && reg != nil {
 		for i := range infos {
 			if mod, ok := reg.LookupNative(infos[i].Name); ok && mod != nil {
 				infos[i].Description = mod.Description
@@ -127,29 +131,29 @@ func snapshotAvailableModules(reg modules.Registry) []modules.ModuleInfo {
 	return sortedModuleInfos(out)
 }
 
-func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja.Value {
-	builtin := func(name, description string, fn any) *goja.Object {
-		obj := vm.ToValue(fn).ToObject(vm)
+func (m *moduleLoader) makeRequireFunc(vm *moejs.Runtime, parent *cjsModule) moejs.Value {
+	rlm := vm.Realm()
+	recordDoc := func(obj *moejs.Object, name, description string) *moejs.Object {
 		doc := hostDoc{Name: name, Description: description, Sync: true, Builtin: true}
 		if parent == nil {
 			m.rt.recordHostDoc(obj, doc)
-		} else if _, err := m.rt.setRequireDoc(goja.Undefined(), obj, vm.ToValue(doc)); err != nil {
-			panic(err)
+		} else {
+			m.rt.recordRequireDoc(obj, doc)
 		}
 		return obj
 	}
 	var candidate *evalScope
 	if m.reload != nil {
-		candidate = m.reload.calls
+		candidate = m.reload.owner
 	}
-	key := func(call goja.FunctionCall, name string) resolveKey {
-		arg := call.Argument(0)
+	parseKey := func(rm *moejs.Realm, args []moejs.Value, name string) (resolveKey, error) {
+		arg := moejs.Arg(args, 0)
 		var k resolveKey
-		if goja.IsString(arg) {
-			k.spec = strings.TrimSpace(arg.String())
+		if arg.IsString() {
+			k.spec = strings.TrimSpace(arg.AsString().GoString())
 		}
 		if k.spec == "" {
-			panic(vm.NewTypeError(name + "() expects a non-empty module name string (hint: " + discoverHint + ")"))
+			return resolveKey{}, throwTypeError(rm, "%s() expects a non-empty module name string (hint: %s)", name, discoverHint)
 		}
 		if parent != nil {
 			k.fromID, k.fromPkgRoot = parent.id, parent.packageRoot
@@ -158,43 +162,63 @@ func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja
 				k.discarded = parent
 			}
 		}
-		return k
+		return k, nil
 	}
-	nativeRequire := vm.ToValue(func(call goja.FunctionCall) goja.Value {
-		return m.requireFrom(vm, key(call, "require"))
+	nativeRequire := makeHostFunc(rlm, "require", 1, func(rm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		k, err := parseKey(rm, args, "require")
+		if err != nil {
+			return moejs.Undefined(), err
+		}
+		return m.requireFrom(vm, k)
 	})
-	nativeReload := vm.ToValue(func(call goja.FunctionCall) goja.Value {
-		return m.reloadFrom(vm, key(call, "require.reload"))
+	nativeReload := makeHostFunc(rlm, "reload", 1, func(rm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		k, err := parseKey(rm, args, "require.reload")
+		if err != nil {
+			return moejs.Undefined(), err
+		}
+		return m.reloadFrom(vm, k)
 	})
-	wrapped, err := m.rt.wrapRequire(goja.Undefined(), nativeRequire, nativeReload)
-	if err != nil {
-		panic(err)
+	var req, reload *moejs.Object
+	if m.rt.wrapRequire != nil {
+		wrapped, err := callObj(rlm, m.rt.wrapRequire, moejs.Undefined(), objVal(nativeRequire), objVal(nativeReload))
+		if err == nil && wrapped.IsObject() {
+			methods := wrapped.AsObject()
+			if v, ok := safeGetProp(rlm, methods, "require"); ok && isCallable(v) {
+				req = v.AsObject()
+			}
+			if v, ok := safeGetProp(rlm, methods, "reload"); ok && isCallable(v) {
+				reload = v.AsObject()
+			}
+		}
 	}
-	methods := wrapped.ToObject(vm)
-	req := builtin("require(name)", "Load a registered module in this window. See require.available(), require.resolve(name) for a help ID, require.list() and require.reload(name)", methods.Get("require"))
-	list := builtin("require.list()", "Return sorted loaded IDs (public native names and virtual CommonJS paths). Use require.resolve(name) for a help ID.",
-		func(goja.FunctionCall) goja.Value {
-			loaded := m.listLoaded()
-			elems := make([]any, len(loaded))
-			for i, id := range loaded {
-				elems[i] = id
-			}
-			return vm.NewArray(elems...)
-		})
-	available := builtin("require.available()", "List visible module names without loading them. Packages reflect the VM startup snapshot.",
-		func(goja.FunctionCall) goja.Value {
-			var elems []any
-			for info := range m.visibleModules {
-				elems = append(elems, info.Name)
-			}
-			return vm.NewArray(elems...)
-		})
-	reload := builtin("require.reload(name)", "Reinitialize one loaded local module in this window. Old references and cached dependencies stay unchanged. Failure keeps the cache without retrying. External effects cannot be undone.", methods.Get("reload"))
-	_ = req.DefineDataProperty("list", list, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
-	_ = req.DefineDataProperty("available", available, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
-	_ = req.DefineDataProperty("reload", reload, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
+	if req == nil {
+		req = nativeRequire
+	}
+	if reload == nil {
+		reload = nativeReload
+	}
+	recordDoc(req, "require(name)", "Load a registered module in this window. See require.available(), require.resolve(name) for a help ID, require.list() and require.reload(name)")
+	list := recordDoc(makeHostFunc(rlm, "list", 0, func(rm *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
+		loaded := m.listLoaded()
+		elems := make([]moejs.Value, len(loaded))
+		for i, id := range loaded {
+			elems[i] = strVal(id)
+		}
+		return objVal(rm.NewArrayFromSlice(elems)), nil
+	}), "require.list()", "Return sorted loaded IDs (public native names and virtual CommonJS paths). Use require.resolve(name) for a help ID.")
+	available := recordDoc(makeHostFunc(rlm, "available", 0, func(rm *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
+		var elems []moejs.Value
+		for info := range m.visibleModules {
+			elems = append(elems, strVal(info.Name))
+		}
+		return objVal(rm.NewArrayFromSlice(elems)), nil
+	}), "require.available()", "List visible module names without loading them. Packages reflect the VM startup snapshot.")
+	recordDoc(reload, "require.reload(name)", "Reinitialize one loaded local module in this window. Old references and cached dependencies stay unchanged. Failure keeps the cache without retrying. External effects cannot be undone.")
+	_ = defineDataProp(rlm, req, "list", objVal(list), true, true, true)
+	_ = defineDataProp(rlm, req, "available", objVal(available), true, true, true)
+	_ = defineDataProp(rlm, req, "reload", objVal(reload), true, true, true)
 	m.installResolve(vm, req, parent != nil)
-	return req
+	return objVal(req)
 }
 
 func (m *moduleLoader) visibleCache() *moduleCache {
@@ -301,52 +325,55 @@ func (m *moduleLoader) visibleFunction(module, member string) *HostFunc {
 	return hostFunction(mod.Exports[member])
 }
 
-func (m *moduleLoader) requireFrom(vm *goja.Runtime, key resolveKey) goja.Value {
+func (m *moduleLoader) requireFrom(vm *moejs.Runtime, key resolveKey) (moejs.Value, error) {
 	if cached := m.boundModule(key); cached != nil {
-		return m.cachedExports(cached)
+		return m.cachedExports(vm.Realm(), cached)
 	}
 	resolved, err := modules.Resolve(m.reg, key.fromID, key.fromPkgRoot, key.spec)
 	if err != nil {
-		panic(m.wrapResolveError(vm, key.spec, err))
+		return moejs.Undefined(), &moejs.Exception{Value: objVal(m.wrapResolveError(vm, key.spec, err))}
 	}
 	if cached := m.cache[resolved.ID]; cached != nil {
-		exports := m.cachedExports(cached)
+		exports, err := m.cachedExports(vm.Realm(), cached)
+		if err != nil {
+			return moejs.Undefined(), err
+		}
 		m.bindRead(key, cached)
-		return exports
+		return exports, nil
 	}
 	return m.loadResolved(vm, key, resolved)
 }
 
-func (m *moduleLoader) cachedExports(entry *cjsModule) goja.Value {
+func (m *moduleLoader) cachedExports(rlm *moejs.Realm, entry *cjsModule) (moejs.Value, error) {
 	if !entry.loaded && len(m.cycles) < maxRecordedCycles {
 		chain := append(append([]string(nil), m.loading...), entry.id)
 		m.cycles = append(m.cycles, chain)
 	}
-	return entry.moduleObj.Get("exports")
+	return getProp(rlm, entry.moduleObj, "exports")
 }
 
-func (m *moduleLoader) loadResolved(vm *goja.Runtime, key resolveKey, resolved *modules.ResolvedModule) goja.Value {
+func (m *moduleLoader) loadResolved(vm *moejs.Runtime, key resolveKey, resolved *modules.ResolvedModule) (moejs.Value, error) {
 	spec := key.spec
 	// Enforce dependency depth, module count, and total loaded bytes limits before loading.
 	if len(m.loading) >= m.limits.MaxDepth {
 		chain := append(append([]string(nil), m.loading...), resolved.ID)
-		panic(m.rt.newGoError(vm, fmt.Errorf(
+		return moejs.Undefined(), &moejs.Exception{Value: objVal(m.rt.newGoError(vm, fmt.Errorf(
 			"%w: max dependency depth %d exceeded while requiring %q (%s)",
 			modules.ErrModuleLimitExceeded, m.limits.MaxDepth, spec, strings.Join(chain, " -> "),
-		)))
+		)))}
 	}
 	if m.loadedCount >= m.limits.MaxModules {
-		panic(m.rt.newGoError(vm, fmt.Errorf(
+		return moejs.Undefined(), &moejs.Exception{Value: objVal(m.rt.newGoError(vm, fmt.Errorf(
 			"%w: max loaded modules %d exceeded while requiring %q (%s)",
 			modules.ErrModuleLimitExceeded, m.limits.MaxModules, spec, resolved.ID,
-		)))
+		)))}
 	}
 	sourceBytes := len(resolved.Source)
 	if sourceBytes > m.limits.MaxTotalBytes-m.totalBytes {
-		panic(m.rt.newGoError(vm, fmt.Errorf(
+		return moejs.Undefined(), &moejs.Exception{Value: objVal(m.rt.newGoError(vm, fmt.Errorf(
 			"%w: max total module bytes %d exceeded while requiring %q (%s, %d bytes)",
 			modules.ErrModuleLimitExceeded, m.limits.MaxTotalBytes, spec, resolved.ID, sourceBytes,
-		)))
+		)))}
 	}
 
 	// Reserve before any loader can reenter JS. A caught dependency failure
@@ -363,26 +390,32 @@ func (m *moduleLoader) loadResolved(vm *goja.Runtime, key resolveKey, resolved *
 		}
 	}()
 
-	var exports goja.Value
+	var (
+		exports moejs.Value
+		err     error
+	)
 	switch resolved.Kind {
 	case modules.KindNative:
-		exports = m.loadNative(vm, resolved)
+		exports, err = m.loadNative(vm, resolved)
 	case modules.KindJSON:
-		exports = m.loadJSON(vm, resolved)
+		exports, err = m.loadJSON(vm, resolved)
 	case modules.KindJS:
-		exports = m.loadJS(vm, resolved)
+		exports, err = m.loadJS(vm, resolved)
 	default:
-		panic(m.rt.newGoError(vm, fmt.Errorf("%w: unknown module kind for %q", modules.ErrUnsupportedFormat, spec)))
+		err = &moejs.Exception{Value: objVal(m.rt.newGoError(vm, fmt.Errorf("%w: unknown module kind for %q", modules.ErrUnsupportedFormat, spec)))}
+	}
+	if err != nil {
+		return moejs.Undefined(), err
 	}
 	if resolved.Kind != modules.KindNative {
 		m.recordPackageHelp(vm, resolved, exports)
 	}
 	m.bindRead(key, m.cache[resolved.ID])
 	succeeded = true
-	return exports
+	return exports, nil
 }
 
-func (m *moduleLoader) wrapResolveError(vm *goja.Runtime, spec string, err error) *goja.Object {
+func (m *moduleLoader) wrapResolveError(vm *moejs.Runtime, spec string, err error) *moejs.Object {
 	// Never expose a loader's error value or exported Unwrap method to JS.
 	// Keep only the fixed diagnostic on the JS-facing error.
 	message := "cannot load module (hint: " + discoverHint + ")"
@@ -408,23 +441,20 @@ type moduleResolutionError struct {
 }
 
 func (e *moduleResolutionError) Error() string { return e.message }
+func (e *moduleResolutionError) Unwrap() error { return e.cause }
 
-// Only a Go-side diagnostic can traverse the original error chain.
-type moduleResolutionCause struct{ *moduleResolutionError }
-
-func (e *moduleResolutionCause) Unwrap() error { return e.cause }
-
-func newCJSModule(vm *goja.Runtime, resolved *modules.ResolvedModule, exports goja.Value, loaded bool) *cjsModule {
+func newCJSModule(vm *moejs.Runtime, resolved *modules.ResolvedModule, exports moejs.Value, loaded bool) *cjsModule {
 	// Define own, mutable CommonJS metadata without invoking inherited setters.
-	obj := vm.NewObject()
-	define := func(name string, value goja.Value) {
-		_ = obj.DefineDataProperty(name, value, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
+	rlm := vm.Realm()
+	obj := rlm.NewObject()
+	define := func(name string, value moejs.Value) {
+		_ = defineDataProp(rlm, obj, name, value, true, true, true)
 	}
-	id := vm.ToValue(resolved.ID)
+	id := strVal(resolved.ID)
 	define("id", id)
 	define("filename", id)
 	define("exports", exports)
-	define("loaded", vm.ToValue(loaded))
+	define("loaded", moejs.Bool(loaded))
 	return &cjsModule{
 		id:          resolved.ID,
 		packageRoot: resolved.PackageRoot,
@@ -436,7 +466,7 @@ func newCJSModule(vm *goja.Runtime, resolved *modules.ResolvedModule, exports go
 	}
 }
 
-func (m *moduleLoader) loadNative(vm *goja.Runtime, resolved *modules.ResolvedModule) goja.Value {
+func (m *moduleLoader) loadNative(vm *moejs.Runtime, resolved *modules.ResolvedModule) (moejs.Value, error) {
 	// A custom registry may reuse both the returned struct and its export
 	// map on the very next lookup. Bind and retain the same snapshot. Keep
 	// Discover itself live, without snapshotting its operation list.
@@ -446,72 +476,103 @@ func (m *moduleLoader) loadNative(vm *goja.Runtime, resolved *modules.ResolvedMo
 		owned.Exports = maps.Clone(owned.Exports)
 		resolved.Native = &owned
 	}
+	// Normalize value HostFunc entries to *HostFunc so BindNativeExports and
+	// the catalog share one canonical pointer snapshot.
+	for k, v := range resolved.Native.Exports {
+		if hf, ok := v.(HostFunc); ok {
+			copied := hf
+			resolved.Native.Exports[k] = &copied
+		}
+	}
 	expObj, err := m.rt.BindNativeExports(vm, resolved.Native.Name, resolved.Native.Exports)
 	if err != nil {
-		panic(m.rt.newGoError(vm, fmt.Errorf("failed to bind registered module %q: %w", resolved.Native.Name, err)))
+		return moejs.Undefined(), &moejs.Exception{Value: objVal(m.rt.newGoError(vm, fmt.Errorf("failed to bind registered module %q: %w", resolved.Native.Name, err)))}
+	}
+	// Ensure top-level native HostFunc docs record their owning exports object
+	// and member name without mutating JS objects.
+	rlm := vm.Realm()
+	for k, v := range resolved.Native.Exports {
+		if hostFunction(v) != nil {
+			if prop, ok := expObj.GetOwnDataValue(rlm.KeyFromGoString(k)); ok && prop.IsObject() {
+				fnKey := weak.Make(prop.AsObject())
+				if doc, exists := m.rt.nativeHostDocs[fnKey]; exists && doc.exports == nil {
+					doc.exports, doc.member = expObj, k
+					m.rt.nativeHostDocs[fnKey] = doc
+				}
+			}
+		}
+	}
+	if provider, ok := m.reg.(interface{ HelpGlobalExport() (module, name string) }); ok {
+		module, name := provider.HelpGlobalExport()
+		if module == resolved.Native.Name && resolved.Native.Exports[name] != nil && (m.rt.redact == nil || m.rt.redact(name) == name) {
+			if prop, ok := expObj.GetOwnDataValue(rlm.KeyFromGoString(name)); ok && prop.IsObject() {
+				m.rt.recordModuleDoc(prop.AsObject(), moduleDoc{Name: name, Global: true})
+			}
+		}
 	}
 	m.rt.bindLazyHelp(vm, resolved.Native.Name, expObj)
 	m.rt.recordModuleDoc(expObj, moduleDoc{Name: resolved.Native.Name})
 
-	m.cache[resolved.ID] = newCJSModule(vm, resolved, expObj, true)
-	return expObj
+	m.cache[resolved.ID] = newCJSModule(vm, resolved, objVal(expObj), true)
+	return objVal(expObj), nil
 }
 
-func (m *moduleLoader) loadJSON(vm *goja.Runtime, resolved *modules.ResolvedModule) goja.Value {
+func (m *moduleLoader) loadJSON(vm *moejs.Runtime, resolved *modules.ResolvedModule) (moejs.Value, error) {
 	if m.rt.jsonParseFn == nil {
-		panic(m.rt.newGoError(vm, fmt.Errorf("failed to parse JSON module %q: JSON.parse unavailable", resolved.ID)))
+		return moejs.Undefined(), &moejs.Exception{Value: objVal(m.rt.newGoError(vm, fmt.Errorf("failed to parse JSON module %q: JSON.parse unavailable", resolved.ID)))}
 	}
-	val, err := m.rt.jsonParseFn(goja.Undefined(), vm.ToValue(string(resolved.Source)))
+	val, err := callObj(vm.Realm(), m.rt.jsonParseFn, moejs.Undefined(), strVal(string(resolved.Source)))
 	if err != nil {
-		panic(m.rt.newGoError(vm, fmt.Errorf("failed to parse JSON module %q: %w", resolved.ID, err)))
+		if _, isInt := err.(*moejs.InterruptedError); isInt {
+			return moejs.Undefined(), err
+		}
+		return moejs.Undefined(), &moejs.Exception{Value: objVal(m.rt.newGoError(vm, fmt.Errorf("failed to parse JSON module %q: %w", resolved.ID, err)))}
 	}
 
 	m.cache[resolved.ID] = newCJSModule(vm, resolved, val, true)
-	return val
+	return val, nil
 }
 
-func (m *moduleLoader) loadJS(vm *goja.Runtime, resolved *modules.ResolvedModule) goja.Value {
+func (m *moduleLoader) loadJS(vm *moejs.Runtime, resolved *modules.ResolvedModule) (moejs.Value, error) {
+	rlm := vm.Realm()
 	source := string(resolved.Source)
 	compiled, err := compileCJSModule(resolved.ID, source)
 	if err != nil {
-		panic(m.rt.newGoError(vm, err))
+		return moejs.Undefined(), &moejs.Exception{Value: objVal(m.rt.newGoError(vm, err))}
 	}
 
-	fnVal, err := vm.RunProgram(compiled)
+	// Execute via rlm.RunScript (not vm.RunScript) so loading a module inside a
+	// Promise callback never drains unrelated microtasks mid-initialization.
+	fnVal, err := rlm.RunScript(compiled)
 	if err != nil {
-		var intErr *goja.InterruptedError
-		if errors.As(err, &intErr) {
-			panic(intErr)
+		if _, isInt := err.(*moejs.InterruptedError); isInt {
+			return moejs.Undefined(), err
 		}
-		var stackErr *goja.StackOverflowError
-		if errors.As(err, &stackErr) {
-			panic(stackErr)
+		if _, isEx := err.(*moejs.Exception); isEx {
+			return moejs.Undefined(), err
 		}
-		var ex *goja.Exception
-		if errors.As(err, &ex) {
-			panic(ex)
-		}
-		panic(m.rt.newGoError(vm, err))
+		return moejs.Undefined(), &moejs.Exception{Value: objVal(m.rt.newGoError(vm, err))}
 	}
-	factory, ok := goja.AssertFunction(fnVal)
-	if !ok {
-		panic(m.rt.newGoError(vm, fmt.Errorf("invalid module factory for %q", resolved.ID)))
+	if !isCallable(fnVal) {
+		return moejs.Undefined(), &moejs.Exception{Value: objVal(m.rt.newGoError(vm, fmt.Errorf("invalid module factory for %q", resolved.ID)))}
 	}
-	fnVal, err = factory(goja.Undefined(), m.rt.makeAwaitGuard(vm))
+	fnVal, err = callObj(rlm, fnVal.AsObject(), moejs.Undefined(), m.rt.makeAwaitGuard(vm))
 	if err != nil {
-		panic(err)
+		return moejs.Undefined(), err
 	}
-	fn, ok := goja.AssertFunction(fnVal)
-	if !ok {
-		panic(m.rt.newGoError(vm, fmt.Errorf("compiled module %q did not evaluate to function", resolved.ID)))
+	if !isCallable(fnVal) {
+		return moejs.Undefined(), &moejs.Exception{Value: objVal(m.rt.newGoError(vm, fmt.Errorf("compiled module %q did not evaluate to function", resolved.ID)))}
 	}
 
-	exportsObj := vm.NewObject()
-	entry := newCJSModule(vm, resolved, exportsObj, false)
+	exportsObj := rlm.NewObject()
+	entry := newCJSModule(vm, resolved, objVal(exportsObj), false)
 	modObj := entry.moduleObj
 	localRequire := m.makeRequireFunc(vm, entry)
 
 	// Publish partial exports for cycles and clean up only this instance.
+	if m.reload != nil {
+		m.reload.candidateIDs = append(m.reload.candidateIDs, resolved.ID)
+	}
 	m.cache[resolved.ID] = entry
 	m.loading = append(m.loading, resolved.ID)
 	defer func() {
@@ -520,38 +581,36 @@ func (m *moduleLoader) loadJS(vm *goja.Runtime, resolved *modules.ResolvedModule
 	}()
 
 	dir := path.Dir(resolved.ID)
-	_, err = fn(
-		exportsObj,
-		exportsObj,
-		localRequire,
-		modObj,
-		vm.ToValue(resolved.ID),
-		vm.ToValue(dir),
-	)
+	_, err = m.rt.loop.callWithDepthLimit(func() (moejs.Value, error) {
+		return callObj(rlm, fnVal.AsObject(), objVal(exportsObj),
+			objVal(exportsObj),
+			localRequire,
+			objVal(modObj),
+			strVal(resolved.ID),
+			strVal(dir),
+		)
+	})
 	if err != nil {
-		var intErr *goja.InterruptedError
-		if errors.As(err, &intErr) {
-			panic(intErr)
+		if _, isInt := err.(*moejs.InterruptedError); isInt {
+			return moejs.Undefined(), err
 		}
-		var stackErr *goja.StackOverflowError
-		if errors.As(err, &stackErr) {
-			panic(stackErr)
+		if _, isEx := err.(*moejs.Exception); isEx {
+			return moejs.Undefined(), err
 		}
-		var ex *goja.Exception
-		if errors.As(err, &ex) {
-			panic(ex)
-		}
-		panic(m.rt.newGoError(vm, err))
+		return moejs.Undefined(), &moejs.Exception{Value: objVal(m.rt.newGoError(vm, err))}
 	}
 
 	// Both the exports read and the loaded write can run user code.
 	// Keep the entry provisional until both succeed.
-	exports := modObj.Get("exports")
-	if err := modObj.Set("loaded", true); err != nil {
-		panic(err)
+	exports, err := getProp(rlm, modObj, "exports")
+	if err != nil {
+		return moejs.Undefined(), err
+	}
+	if err := setProp(rlm, modObj, "loaded", moejs.Bool(true)); err != nil {
+		return moejs.Undefined(), err
 	}
 	entry.loaded = true
-	return exports
+	return exports, nil
 }
 
 const (
@@ -566,10 +625,10 @@ type cjsCacheKey struct {
 
 var (
 	cjsCacheMu sync.RWMutex
-	cjsCache   = make(map[cjsCacheKey]*goja.Program)
+	cjsCache   = make(map[cjsCacheKey]*bytecode.Function)
 )
 
-func compileCJSModule(filename, source string) (*goja.Program, error) {
+func compileCJSModule(filename, source string) (*bytecode.Function, error) {
 	cacheable := len(source) <= maxCJSCacheSourceBytes
 	var key cjsCacheKey
 	if cacheable {
@@ -585,9 +644,9 @@ func compileCJSModule(filename, source string) (*goja.Program, error) {
 	lineCount := countUserLines(source)
 	wrapped := cjsWrapperHeader + source + cjsWrapperFooter
 
-	prg, err := parser.ParseFile(nil, filename, wrapped, 0, parser.WithDisableSourceMaps)
+	parsed, err := syntax.ParseScript(filename, wrapped, syntax.Options{})
 	if err != nil {
-		ev := mapParseError(filename, lineCount, len(cjsWrapperHeader), err)
+		ev := mapCJSSyntaxError(filename, lineCount, err)
 		if looksLikeESM(source) {
 			ev.Cause = fmt.Errorf("%w: %w", modules.ErrUnsupportedFormat, err)
 			ev.Message += ` (hint: ESM import/export syntax is not supported. Use CommonJS require("...") and module.exports. To find modules, ` + discoverHint + ")"
@@ -596,7 +655,7 @@ func compileCJSModule(filename, source string) (*goja.Program, error) {
 	}
 
 	// Guard against unbalanced braces escaping the CommonJS module wrapper.
-	if len(prg.Body) != 1 {
+	if len(parsed.Body) != 1 {
 		return nil, &EvalError{
 			Kind:     ErrKindSyntax,
 			Message:  "unexpected token (module wrapper boundary violation)",
@@ -605,7 +664,7 @@ func compileCJSModule(filename, source string) (*goja.Program, error) {
 			Column:   1,
 		}
 	}
-	exprStmt, ok := prg.Body[0].(*ast.ExpressionStatement)
+	exprStmt, ok := parsed.Body[0].(*syntax.ExprStmt)
 	if !ok {
 		return nil, &EvalError{
 			Kind:     ErrKindSyntax,
@@ -615,11 +674,11 @@ func compileCJSModule(filename, source string) (*goja.Program, error) {
 			Column:   1,
 		}
 	}
-	fnLit, ok := exprStmt.Expression.(*ast.FunctionLiteral)
-	if !ok || fnLit.Async || fnLit.Body == nil ||
-		fnLit.ParameterList == nil || len(fnLit.ParameterList.List) != 5 ||
-		int(fnLit.Body.LeftBrace) != len(cjsWrapperHeader)-1 ||
-		int(fnLit.Body.RightBrace) != len(wrapped)-1 {
+	fnLit, ok := exprStmt.X.(*syntax.Function)
+	if !ok || fnLit.IsAsync || fnLit.IsGenerator || fnLit.IsArrow || fnLit.Body == nil ||
+		len(fnLit.Params) != 5 || fnLit.Rest != nil ||
+		fnLit.Body.Pos != len(cjsWrapperHeader)-2 ||
+		fnLit.Body.End != len(wrapped)-1 {
 		return nil, &EvalError{
 			Kind:     ErrKindSyntax,
 			Message:  "unexpected token (module wrapper boundary mismatch)",
@@ -629,28 +688,35 @@ func compileCJSModule(filename, source string) (*goja.Program, error) {
 		}
 	}
 
-	rebaseCommonJS(prg, fnLit, source)
+	if ic := findImportCall(fnLit.Body); ic != nil {
+		line, col := byteOffsetLineCol(wrapped, ic.Pos)
+		if line == 1 && col > 0 {
+			col -= len(cjsWrapperHeader)
+			if col < 1 {
+				col = 1
+			}
+		}
+		return nil, &EvalError{
+			Kind:     ErrKindSyntax,
+			Message:  `dynamic import() is not supported (hint: ESM import/export syntax is not supported. Use CommonJS require("...") and module.exports. To find modules, ` + discoverHint + ")",
+			Filename: filename,
+			Line:     line,
+			Column:   col,
+			Cause:    modules.ErrUnsupportedFormat,
+		}
+	}
+
 	// Module callbacks can subscribe to the same promises as turn code.
 	// Bind the gate outside the validated wrapper so the module still sees
 	// exactly five CommonJS arguments, including in strict mode.
-	rewriteStmtAwaits(fnLit.Body)
-	pos := fnLit.Idx0()
-	exprStmt.Expression = &ast.ArrowFunctionLiteral{
-		Start: pos,
-		ParameterList: &ast.ParameterList{
-			Opening: pos,
-			List: []*ast.Binding{
-				{Target: &ast.Identifier{Name: awaitGuardName, Idx: pos}},
-			},
-			Closing: pos,
-		},
-		Body: &ast.ExpressionBody{Expression: fnLit},
-		End:  fnLit.Idx1(),
-	}
-	compiled, err := goja.CompileAST(prg, false)
+	wrapCommonJSWithAwaitGuard(parsed, exprStmt, fnLit)
+
+	compiled, err := compiler.CompileScript(parsed)
 	if err != nil {
-		return nil, mapCompileError(filename, 0, err)
+		return nil, mapCJSSyntaxError(filename, lineCount, err)
 	}
+	rebaseCommonJSBytecode(compiled, filename, source)
+
 	if cacheable {
 		cjsCacheMu.Lock()
 		if len(cjsCache) >= maxCJSCacheEntries {
@@ -685,17 +751,34 @@ func looksLikeESM(source string) bool {
 		}
 		return 0, false
 	}
+	isWS := func(pos int) (int, bool) {
+		if pos >= n {
+			return 0, false
+		}
+		switch source[pos] {
+		case ' ', '\t', '\v', '\f':
+			return 1, true
+		}
+		if source[pos] < utf8.RuneSelf {
+			return 0, false
+		}
+		r, sz := utf8.DecodeRuneInString(source[pos:])
+		if r == '\u00A0' || r == '\uFEFF' || unicode.Is(unicode.Zs, r) {
+			return sz, true
+		}
+		return 0, false
+	}
 	skipWSAndComments := func(pos int) int {
 		for pos < n {
-			c := source[pos]
-			if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
-				pos++
+			if step, ok := isWS(pos); ok {
+				pos += step
 				continue
 			}
 			if step, ok := isLineSep(pos); ok {
 				pos += step
 				continue
 			}
+			c := source[pos]
 			if c == '/' && pos+1 < n {
 				if source[pos+1] == '/' {
 					pos += 2
@@ -740,8 +823,8 @@ func looksLikeESM(source string) bool {
 			i += step
 			continue
 		}
-		if c == ' ' || c == '\t' {
-			i++
+		if step, ok := isWS(i); ok {
+			i += step
 			continue
 		}
 		// Comments or regex literal

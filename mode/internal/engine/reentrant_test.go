@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dop251/goja"
+	"github.com/MoeForge/moejs"
 )
 
 func TestRuntime_ReentrantEvalSharedVMScopedLogsAndInputs(t *testing.T) {
@@ -398,22 +398,22 @@ func TestEventLoop_ScopeInterruptDoesNotBleedIntoQueuedJob(t *testing.T) {
 	res2Ch := make(chan int64, 1)
 	err2Ch := make(chan error, 1)
 
-	loop.RunWithScope(1, func(vm *goja.Runtime) {
+	loop.RunWithScope(1, func(vm *moejs.Runtime) {
 		close(entered1)
 		<-release1
-		// Exit scope 1 without running any further JS bytecode (so goja never consumes vm.interrupted).
+		// Exit scope 1 without running any further JS bytecode (so the VM never consumes the pending interrupt).
 	})
 
 	<-entered1
 	// Interrupt scope 1 while it is running on the loop, then queue scope 2 BEFORE EndInterrupt.
 	tok := loop.BeginInterruptForScope(1, errors.New("scope-1-canceled"))
-	loop.RunWithScope(2, func(vm *goja.Runtime) {
-		v, err := vm.RunString(`1 + 1`)
+	loop.RunWithScope(2, func(vm *moejs.Runtime) {
+		v, err := runLoopScript(vm, `1 + 1`)
 		if err != nil {
 			err2Ch <- err
 			return
 		}
-		res2Ch <- v.ToInteger()
+		res2Ch <- int64(v.AsNumber())
 	})
 	close(release1)
 

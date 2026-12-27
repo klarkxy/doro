@@ -7,7 +7,8 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
-	"github.com/dop251/goja"
+	"github.com/MoeForge/moejs"
+	moejsengine "github.com/MoeForge/moejs/engine"
 )
 
 func TestJSONTextBudget(t *testing.T) {
@@ -39,7 +40,7 @@ func TestJSONTextBudget(t *testing.T) {
 }
 
 func TestTextPreviewCoverage(t *testing.T) {
-	vm := goja.New()
+	vm := moejs.NewRuntime(moejs.Options{MutableIntrinsics: true})
 	for _, s := range []string{
 		"first" + strings.Repeat("🌲中\n\t\\<>\u2028", 3000) + "last",
 		strings.Repeat("a", 10000), strings.Repeat("😀", 5000),
@@ -47,7 +48,7 @@ func TestTextPreviewCoverage(t *testing.T) {
 		strings.Repeat("&", 50),
 	} {
 		codes := utf16.Encode([]rune(s))
-		for _, js := range []goja.String{vm.ToValue(s).(goja.String), goja.StringFromUTF16(codes)} {
+		for _, js := range []moejs.Value{moejs.String(s), moejsengine.StringValue(moejsengine.FromUTF16(codes))} {
 			for _, budget := range []int{1, 2, 3, 4, 5, 12, 24, 65, 127, 255} {
 				r := Runtime{samplePreviews: true, maxResultBytes: budget}
 				got := r.buildResult(vm, js)
@@ -70,10 +71,10 @@ func TestTextPreviewCoverage(t *testing.T) {
 }
 
 func TestTextPreviewMaskedEdges(t *testing.T) {
-	vm := goja.New()
+	vm := moejs.NewRuntime(moejs.Options{MutableIntrinsics: true})
 	const secret = "fixture-秘密-\n-\"-😀"
 	r := Runtime{samplePreviews: true, maxResultBytes: 80, redact: func(s string) string { return strings.ReplaceAll(s, secret, "***") }}
-	got := r.buildResult(vm, vm.ToValue(secret+strings.Repeat("0", 50000)+secret))
+	got := r.buildResult(vm, moejs.String(secret+strings.Repeat("0", 50000)+secret))
 	p := got.Value.(string)
 	if !got.Coverage.Redacted || !strings.HasPrefix(p, "***") || !strings.HasSuffix(p, "***") || strings.Contains(p, "秘密") {
 		t.Fatal(got)
@@ -81,7 +82,8 @@ func TestTextPreviewMaskedEdges(t *testing.T) {
 }
 
 func TestTextPreviewReproducibleUTF16Edges(t *testing.T) {
-	vm := goja.New()
+	vm := moejs.NewRuntime(moejs.Options{MutableIntrinsics: true})
+	realm := vm.Realm()
 	r := Runtime{samplePreviews: true, maxResultBytes: 64}
 	for _, tc := range []struct {
 		name, source, head, tail string
@@ -92,48 +94,41 @@ func TestTextPreviewReproducibleUTF16Edges(t *testing.T) {
 		{"outside", `"\ufffd😀" + "x".repeat(40) + "\ud800" + "y".repeat(40) + "😀\ufffd"`, "\ufffd😀" + strings.Repeat("x", 17), strings.Repeat("y", 16) + "😀\ufffd"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			v, err := vm.RunString(tc.source)
-			if err != nil {
-				t.Fatal(err)
-			}
+			v := mustRunScript(t, vm, tc.source)
 			got := r.buildResult(vm, v)
 			c := got.Coverage
 			if !got.Preview || !got.Truncated || c.Redacted || c.Kind != "string" ||
-				got.Value != tc.head+truncatedResultSuffix+tc.tail || c.Total != int64(v.(goja.String).Length()) ||
+				got.Value != tc.head+truncatedResultSuffix+tc.tail || c.Total != int64(v.AsString().Len()) ||
 				c.Head != utf16Units(tc.head) || c.Tail != utf16Units(tc.tail) {
 				t.Fatalf("unexpected sample: %+v", got)
 			}
 			// Compare inside JS. Converting the slices to Go would mask the same loss.
-			for name, value := range map[string]any{"source": v, "head": tc.head, "tail": tc.tail, "n": c.Head, "start": c.Total - c.Tail} {
-				if err := vm.Set(name, value); err != nil {
-					t.Fatal(err)
-				}
-			}
-			match, err := vm.RunString(`source.slice(0,n) === head && source.slice(start) === tail`)
-			if err != nil || !match.ToBoolean() {
-				t.Fatalf("samples differ from JS slices: %+v, %v", got, err)
+			_ = defineGlobalProp(realm, "source", v)
+			_ = defineGlobalProp(realm, "head", moejs.String(tc.head))
+			_ = defineGlobalProp(realm, "tail", moejs.String(tc.tail))
+			_ = defineGlobalProp(realm, "n", moejs.Int(c.Head))
+			_ = defineGlobalProp(realm, "start", moejs.Int(c.Total-c.Tail))
+			match := mustRunScript(t, vm, `source.slice(0,n) === head && source.slice(start) === tail`)
+			if !toBoolean(match) {
+				t.Fatalf("samples differ from JS slices: %+v", got)
 			}
 		})
 	}
 }
 
 func TestTextPreviewRedactsOverlappingWindowsOnce(t *testing.T) {
-	vm := goja.New()
+	vm := moejs.NewRuntime(moejs.Options{MutableIntrinsics: true})
 	const budget = 64
 	for _, pad := range []string{"x", "界", "😀"} {
 		for _, imported := range []bool{false, true} {
-			// Native windows count UTF-16 units, imported windows count bytes.
 			width := int(utf16Units(pad))
-			if imported {
-				width = len(pad)
-			}
 			edge := strings.Repeat(pad, 3000/width)
 			source := edge + "ONLY-ONCE" + edge
-			var js goja.String
+			var js moejs.Value
 			if imported {
-				js = vm.ToValue(source).(goja.String)
+				js = moejs.String(source)
 			} else {
-				js = goja.StringFromUTF16(utf16.Encode([]rune(source)))
+				js = moejsengine.StringValue(moejsengine.FromUTF16(utf16.Encode([]rune(source))))
 			}
 			var calls int
 			r := Runtime{samplePreviews: true, maxResultBytes: budget, redact: func(s string) string {
@@ -190,16 +185,17 @@ func TestTextPreviewMalformedImportReadback(t *testing.T) {
 func TestTextPreviewMalformedImportAfterShrinkingMask(t *testing.T) {
 	const budget = 64
 	source := "\xff\x80" + strings.Repeat("x", 1024) + "\xfe"
-	vm := goja.New()
+	wantInput := "\ufffd\ufffd" + strings.Repeat("x", 1024) + "\ufffd"
+	vm := moejs.NewRuntime(moejs.Options{MutableIntrinsics: true})
 	calls := 0
 	r := Runtime{samplePreviews: true, maxResultBytes: budget, redact: func(s string) string {
 		calls++
-		if s != source {
-			t.Fatal("redactor lost the raw field")
+		if s != wantInput {
+			t.Fatalf("redactor received %q, want %q", s, wantInput)
 		}
 		return strings.ReplaceAll(s, strings.Repeat("x", 1024), "***")
 	}}
-	got := r.buildResult(vm, vm.ToValue(source))
+	got := r.buildResult(vm, moejs.String(source))
 	if calls != 1 || got.Value != "\ufffd\ufffd***\ufffd" || !got.Coverage.Redacted || got.Coverage.Total != 1027 {
 		t.Fatalf("calls=%d result=%+v", calls, got)
 	}

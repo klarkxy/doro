@@ -2,91 +2,50 @@ package engine
 
 import (
 	"cmp"
-	"reflect"
+	"runtime"
 	"slices"
 	"weak"
 
-	"github.com/dop251/goja"
+	"github.com/MoeForge/moejs"
+	moejsengine "github.com/MoeForge/moejs/engine"
 )
 
 const promiseReactionJS = `
-  const PromiseCtor = Promise, promiseProto = Promise.prototype;
-  const then = uncurryThis(promiseProto.then);
-  const nativeResolve = uncurryThis(PromiseCtor.resolve);
+  const NativePromise = windowGlobal.Promise, promiseProto = NativePromise.prototype;
+  const nativeThen = uncurryThis(promiseProto.then);
+  const nativeResolve = uncurryThis(NativePromise.resolve);
   const callFn = uncurryThis(Function.prototype.call);
-  const getProto = Object.getPrototypeOf, species = Symbol.species;
+  const reflectConstruct = Reflect.construct;
+  const getProto = Object.getPrototypeOf, freezeObj = Object.freeze, species = Symbol.species;
   const reactionGetter = uncurryThis(Object.prototype.__lookupGetter__);
-  const speciesGetter = reactionGetter(PromiseCtor, species);
   const noop = () => {};
-  const resolvedZero = PromiseCtor.resolve();
+  const resolvedZero = NativePromise.resolve();
   const internalZeroCtor = createObj(null);
-  internalZeroCtor[species] = function(exec) { exec(noop, noop); };
+  defineProp(internalZeroCtor, species, makeDataDesc(function(exec) { exec(noop, noop); }, false, false, false));
+  freezeObj(internalZeroCtor);
   defineProp(resolvedZero, "constructor", makeDataDesc(internalZeroCtor, false, false, false));
-  const fnProto = Function.prototype;
-  const fnToString = uncurryThis(fnProto.toString);
-  const isExtensible = Object.isExtensible;
-  let nativeResolveStr;
-  function isNativeResolve(fn) {
-    if (typeof fn !== "function" || isProxy(fn) || getProto(fn) !== fnProto) return false;
-    if (!hasOwn(fn, "name") || lookupGetter(fn, "name") !== undefined || fn.name !== "") return false;
-    if (!hasOwn(fn, "length") || lookupGetter(fn, "length") !== undefined || fn.length !== 1) return false;
-    if (hasOwn(fn, "prototype")) return false;
-    if (nativeResolveStr === undefined) {
-      new PromiseCtor(r => { nativeResolveStr = fnToString(r); });
-    }
-    return fnToString(fn) === nativeResolveStr;
-  }
-  function lookupSpeciesCtor(p) {
-    if (!isPromise(p) || hasOwn(p, "constructor") || !isExtensible(p)) return null;
-    let ctor = undefined;
-    for (let cur = getProto(p); cur !== null; cur = getProto(cur)) {
-      if (isProxy(cur)) return null;
-      if (hasOwn(cur, "constructor")) {
-        if (lookupGetter(cur, "constructor") !== undefined || lookupSetter(cur, "constructor") !== undefined) return null;
-        ctor = cur.constructor;
-        break;
-      }
-    }
-    if (typeof ctor !== "function" || isProxy(ctor)) return null;
-    for (let cur = ctor; cur !== null; cur = getProto(cur)) {
-      if (isProxy(cur)) return null;
-      if (hasOwn(cur, species)) {
-        if (lookupGetter(cur, species) === speciesGetter) return ctor;
-        return null;
-      }
-    }
-    return null;
-  }
-  function ordinaryPromise(p) {
-    if (!isPromise(p) || getProto(p) !== promiseProto || hasOwn(p, "constructor")) return false;
-    // Goja materializes descriptors via ordinary writes. A user-installed
-    // Object.prototype setter must not run while selecting a reaction path.
-    return hasOwn(promiseProto, "constructor") &&
-      reactionGetter(promiseProto, "constructor") === undefined &&
-      promiseProto.constructor === PromiseCtor &&
-      hasOwn(PromiseCtor, species) && reactionGetter(PromiseCtor, species) === speciesGetter;
-  }
-  // Supply the standard defaults too: goja otherwise grabs a subscription
-  // but never resumes its missing branch.
-  const passValue = value => value, passError = reason => { throw reason };
-  // Native species resolution happens after the registration context
-  // exits. Place a scope marker before any jobs the callback can start.
-  async function enterResolver() { await 0 }
-  function nativeSubscriber(handler) {
-    return protectReaction(value => handler(value));
-  }
+
+  // nativeThenWrap holds a scope-binding wrapper only during the synchronous
+  // nativeThen(this, ...) call for non-ordinary Promises (subclasses / custom species)
+  // so derived capabilities' resolve/reject execute in the registering turn's scope.
+  // Gated by Go-side l.nativeThenDepth (reset unconditionally in runJobSafe defer)
+  // so an uncatchable interrupt skipping JS finally can never leak nativeThenWrap.
+  let nativeThenWrap = null;
+
   // Assimilate thenables through a tracked, guarded reaction on resolvedZero
-  // instead of goja's untracked newPromiseResolveThenableJob. That keeps exact
-  // FIFO microtask order while enforcing cancellation, scope ownership, and
-  // abrupt-exit recovery.
-  function adoptThenable(thenable, thenAction, target, resolve, reject) {
+  // instead of MoeJS's untracked promiseResolveThenableJob. That keeps exact
+  // FIFO microtask order while enforcing per-registration scope ownership,
+  // cancellation, and abrupt-exit recovery.
+  function adoptThenable(thenable, thenAction, target, resolve, reject, box) {
     const job = () => {
       let done = false;
       const res = next => {
         if (done) return;
         done = true;
+        const tgt = box ? box.p : target;
+        subscribeTracked("__pin__", tgt);
         if (next !== null && (typeof next === "object" || typeof next === "function")) {
-          resolvePromiseVal(target, resolve, reject, next, adoptThenable);
+          resolvePromiseVal(tgt, resolve, reject, next, adoptThenable, box);
         } else {
           resolve(next);
         }
@@ -94,6 +53,7 @@ const promiseReactionJS = `
       const rej = reason => {
         if (done) return;
         done = true;
+        subscribeTracked("__pin__", box ? box.p : target);
         reject(reason);
       };
       try {
@@ -101,84 +61,169 @@ const promiseReactionJS = `
       } catch (error) {
         if (!done) {
           done = true;
+          subscribeTracked("__pin__", box ? box.p : target);
           reject(error);
         }
       }
     };
     subscribeTracked(resolvedZero, job, null);
   }
+
+  function assimilateThenable(x) {
+    let resolve, reject;
+    const p = new NativePromise((r, j) => { resolve = r; reject = j });
+    subscribeTracked("__pin__", p);
+    if (x !== null && (typeof x === "object" || typeof x === "function")) {
+      resolvePromiseVal(p, resolve, reject, x, adoptThenable);
+    } else {
+      resolve(x);
+    }
+    return p;
+  }
+
+  // PublicPromise wraps NativePromise construction so executor resolve(thenable),
+  // Promise.withResolvers(), Promise.try(), Promise.prototype.finally(), and
+  // Promise subclasses all assimilate thenables through tracked adoptThenable.
+  const PublicPromise = function Promise(executor) {
+    if (!new.target) {
+      return NativePromise(executor);
+    }
+    if (new.target === PublicPromise && subscribeTracked("__internal__")) {
+      executor(noop, noop);
+      return resolvedZero;
+    }
+    if (typeof executor !== "function") {
+      return reflectConstruct(NativePromise, arguments, new.target);
+    }
+    const wrapResolver = nativeThenWrap !== null && subscribeTracked("__in_native_then__") ? nativeThenWrap : null;
+    const box = createObj(null);
+    const wrappedExec = (resolve, reject) => {
+      let settled = false;
+      let wrappedResolve = value => {
+        if (settled) return;
+        settled = true;
+        subscribeTracked("__pin__", box.p);
+        if (value !== null && (typeof value === "object" || typeof value === "function")) {
+          resolvePromiseVal(box.p, resolve, reject, value, adoptThenable, box);
+        } else {
+          resolve(value);
+        }
+      };
+      let wrappedReject = reason => {
+        if (settled) return;
+        settled = true;
+        subscribeTracked("__pin__", box.p);
+        reject(reason);
+      };
+      if (wrapResolver !== null) {
+        wrappedResolve = wrapResolver(wrappedResolve, false);
+        wrappedReject = wrapResolver(wrappedReject, true);
+      }
+      try {
+        callFn(executor, undefined, wrappedResolve, wrappedReject);
+      } catch (err) {
+        if (!settled) {
+          settled = true;
+          subscribeTracked("__pin__", box.p);
+          reject(err);
+        }
+      }
+    };
+    const instance = reflectConstruct(NativePromise, [wrappedExec], new.target);
+    box.p = instance;
+    return instance;
+  };
+
   const wrappedResolve = {
     resolve(x) {
-      if (this !== PromiseCtor) return nativeResolve(this, x);
-      if (isPromise(x) && x.constructor === PromiseCtor) return x;
-      let resolve, reject;
-      const p = new PromiseCtor((r, j) => { resolve = r; reject = j });
-      if (x !== null && (typeof x === "object" || typeof x === "function")) {
-        resolvePromiseVal(p, resolve, reject, x, adoptThenable);
-      } else {
-        resolve(x);
+      if (this !== PublicPromise && this !== NativePromise) return nativeResolve(this, x);
+      if (isPromise(x)) {
+        const c = x.constructor;
+        if (c === PublicPromise || c === NativePromise) return x;
       }
-      return p;
+      return assimilateThenable(x);
     }
   }.resolve;
-  defineProp(PromiseCtor, "resolve", makeDataDesc(wrappedResolve, true, false, true));
-  PromiseCtor.prototype.then = {
+
+  const staticNames = ["all", "allSettled", "any", "race", "reject", "try", "withResolvers"];
+  for (let i = 0; i < staticNames.length; i++) {
+    const k = staticNames[i];
+    const desc = getOwnDesc(NativePromise, k);
+    if (desc) defineProp(PublicPromise, k, desc);
+  }
+  const speciesDesc = getOwnDesc(NativePromise, species);
+  if (speciesDesc) defineProp(PublicPromise, species, speciesDesc);
+  defineProp(PublicPromise, "prototype", makeDataDesc(promiseProto, false, false, false));
+  defineProp(PublicPromise, "resolve", makeDataDesc(wrappedResolve, true, false, true));
+  defineProp(NativePromise, "resolve", makeDataDesc(wrappedResolve, true, false, true));
+  freezeObj(NativePromise);
+  defineProp(promiseProto, "constructor", makeDataDesc(PublicPromise, true, false, true));
+  defineProp(windowGlobal, "Promise", makeDataDesc(PublicPromise, true, false, true));
+
+  const publicSpeciesGetter = reactionGetter(PublicPromise, species);
+  subscribeTracked("__init__", PublicPromise, publicSpeciesGetter, resolvedZero, assimilateThenable, internalZeroCtor);
+
+  function ordinaryPromise(p) {
+    if (!isPromise(p) || getProto(p) !== promiseProto || hasOwn(p, "constructor")) return false;
+    return hasOwn(promiseProto, "constructor") &&
+      reactionGetter(promiseProto, "constructor") === undefined &&
+      promiseProto.constructor === PublicPromise &&
+      hasOwn(PublicPromise, species) && reactionGetter(PublicPromise, species) === publicSpeciesGetter;
+  }
+
+  const passValue = value => value, passError = reason => { throw reason };
+
+  promiseProto.then = {
     then(onFulfilled, onRejected) {
       const ok = typeof onFulfilled === "function" ? onFulfilled : passValue;
       const fail = typeof onRejected === "function" ? onRejected : passError;
       if (!ordinaryPromise(this)) {
-        const subCtor = lookupSpeciesCtor(this);
-        if (subCtor !== null) {
-          let resolve, reject;
-          const result = new subCtor((r, j) => {
-            if (resolve !== undefined || reject !== undefined) {
-              throw new TypeError("Promise capability executor already called");
-            }
-            resolve = r;
-            reject = j;
-          });
-          if (typeof resolve !== "function" || typeof reject !== "function") {
-            throw new TypeError("Promise resolve or reject function is not callable");
+        // Leave observable constructor/species lookup and exotic resolvers to native then,
+        // while binding per-registration asyncScope onto both callbacks and derived resolvers,
+        // and registering recoverable settlement in pendingSubs for dropJobs protection.
+        let capResolve = null, capReject = null;
+        const pair = subscribeTracked(null, ok, fail, this);
+        const prevWrap = subscribeTracked("__enter_native_then__") ? null : nativeThenWrap;
+        nativeThenWrap = (fn, isReject) => {
+          const wrapped = subscribeTracked(undefined, fn);
+          if (isReject) {
+            if (capReject === null) capReject = wrapped;
+          } else {
+            if (capResolve === null) capResolve = wrapped;
           }
-          const nativeRes = isNativeResolve(resolve);
-          function subSubscriber(handler) {
-            return value => {
-              try {
-                const out = handler(value);
-                if (nativeRes && out !== null && (typeof out === "object" || typeof out === "function")) {
-                  resolvePromiseVal(result, resolve, reject, out, adoptThenable);
-                } else {
-                  resolve(out);
-                }
-              } catch (error) { reject(error) }
-            };
-          }
-          defineProp(this, "constructor", makeDataDesc(internalZeroCtor, true, false, true));
-          try {
-            subscribeTracked(this, subSubscriber(ok), subSubscriber(fail), !nativeRes);
-          } finally {
-            delete this.constructor;
-          }
-          return result;
+          return wrapped;
+        };
+        let derived;
+        try {
+          derived = nativeThen(this, pair[0], pair[1]);
+        } catch (err) {
+          pair[2](null, null);
+          throw err;
+        } finally {
+          subscribeTracked("__exit_native_then__");
+          nativeThenWrap = prevWrap;
         }
-        // Leave observable constructor/species lookup and exotic resolvers
-        // to native then. The resolver must receive the original value.
-        const out = then(this, nativeSubscriber(ok), nativeSubscriber(fail));
-        protectReaction();
-        return out;
+        if (capResolve !== null && capReject !== null) {
+          pair[2](capResolve, capReject);
+        }
+        return derived;
       }
       let resolve, reject;
-      const result = new PromiseCtor((r, j) => { resolve = r; reject = j });
+      const result = new NativePromise((r, j) => { resolve = r; reject = j });
       function subscriber(handler) {
         return value => {
           try {
             const out = handler(value);
+            subscribeTracked("__pin__", result);
             if (out !== null && (typeof out === "object" || typeof out === "function")) {
               resolvePromiseVal(result, resolve, reject, out, adoptThenable);
             } else {
               resolve(out);
             }
-          } catch (error) { reject(error) }
+          } catch (error) {
+            subscribeTracked("__pin__", result);
+            reject(error);
+          }
         };
       }
       subscribeTracked(this, subscriber(ok), subscriber(fail));
@@ -192,698 +237,89 @@ type asyncScopeFrame struct {
 	prevRunning    int64
 	scope          int64
 	nativeResolver bool
-	bracketStart   *promiseSubscription
 }
 
-type promiseSubscription struct {
-	asyncScope
-	observer        bool
-	resolver        bool
-	endMarker       bool
-	waveGuard       bool
-	waveCarry       bool
-	waveEnd         bool
-	deferredEnd     bool
-	guarded         bool
-	tracked         bool
-	seenLiveSeq     uint64
-	queuedWaveGuard bool
-	queuedWaveCarry bool
-	pairedStart     *promiseSubscription
-}
-
-// pendingReaction tracks an ordinary Promise reaction, thenable adoption, or
-// gateAwait observer until it starts running. If goja's leaveAbrupt clears the
-// microtask queue after another turn interrupts or overflows, surviving turns'
-// already-settled sources are replayed in registration order.
+// pendingReaction tracks an ordinary Promise reaction, thenable adoption,
+// microtask, or gateAwait observer until it starts running. If MoeJS's
+// dropJobs clears the microtask queue after another turn interrupts, surviving
+// turns' already-settled sources are replayed in ascending registration order.
 type pendingReaction struct {
-	id          uint64
-	source      weak.Pointer[goja.Promise]
-	origin      asyncScope
-	onFulfilled goja.Callable
-	onRejected  goja.Callable
-	deliver     func(goja.Value, bool)
-	fired       bool
-	tracked     bool
-}
-
-type loopAsyncTracker struct {
-	l *EventLoop
-}
-
-func (t *loopAsyncTracker) Grab() any {
-	l := t.l
-	scope := asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts, reload: l.execScope.reload}
-	tracked := false
-	l.mu.Lock()
-	if !l.markingResolver && scope.hosts != nil && !l.isScopeCanceledLocked(scope.id) {
-		scope.hosts.reactions++
-		l.pendingReactions++
-		tracked = true
-	}
-	l.mu.Unlock()
-	sub := &promiseSubscription{asyncScope: scope, tracked: tracked}
-	l.lastSubscription = sub
-	return sub
-}
-
-func (t *loopAsyncTracker) Resumed(v any) {
-	t.l.pushAsyncScope(v.(*promiseSubscription))
-}
-
-func (t *loopAsyncTracker) Exited() {
-	t.l.popAsyncScope()
-}
-
-func (l *EventLoop) recordUntrackedScopeLocked(scope asyncScope) {
-	// Prefer a canceled scope over a merely failed/expired stopped scope so
-	// late host calls in the fail-closed tail reject before argument extraction.
-	if !l.hasUntrackedScope || (l.isScopeCanceledLocked(scope.id) && !l.isScopeCanceledLocked(l.untrackedScope.id)) {
-		l.hasUntrackedScope = true
-		l.untrackedScope = scope
-	}
-}
-
-func (l *EventLoop) pushAsyncScope(sub *promiseSubscription) {
-	if l.needDeferredEndMarker {
-		l.needDeferredEndMarker = false
-		start := l.deferredEndStart
-		l.deferredEndStart = nil
-		l.markResolverEnd(start, true)
-	}
-
-	scope := sub.asyncScope
-	prevExec := l.execScope
-	if sub.endMarker {
-		endScope := prevExec
-		switch {
-		case sub.deferredEnd:
-			// An exotic nativeResolver's EndMarker was deferred to the start of
-			// the next wave (before its inner thenables run). If a stopped
-			// untracked scope is active, fail closed to it; otherwise preserve
-			// prevExec so completed background nested thenables never revert to
-			// the settling foreground turn.
-			if l.hasUntrackedScope {
-				endScope = l.untrackedScope
-			}
-		case sub.waveEnd:
-			// Second-wave EndMarker paired with a one-shot waveCarry.
-			if l.hasUntrackedScope {
-				endScope = l.untrackedScope
-			}
-		case sub.pairedStart != nil && sub.pairedStart.queuedWaveCarry:
-			// First-wave EndMarker of a live bracket whose StartMarker queued a
-			// one-shot waveCarry for Wave+1. Place waveEnd right after any
-			// level-2 thenables enqueued inside this bracket, and restore
-			// drainRootScope for the rest of the current wave.
-			l.markWaveEnd()
-			endScope = l.drainRootScope
-		case sub.pairedStart != nil && sub.pairedStart.queuedWaveGuard:
-			// First-wave EndMarker of a stopped bracket whose StartMarker already
-			// placed waveGuard at the head of Wave+1. Restore drainRootScope for
-			// sibling jobs in the remainder of this wave while Wave+1+ stays
-			// fail-closed to the stopped scope.
-			endScope = l.drainRootScope
-		case l.hasUntrackedScope:
-			endScope = l.untrackedScope
-		default:
-			endScope = l.drainRootScope
-		}
-		l.execScope = endScope
-		l.mu.Lock()
-		prevRunning := l.runningScope
-		l.runningScope = 0
-		if prevRunning != endScope.id {
-			l.releaseScopeInterruptsLocked(prevRunning)
-		}
-		l.mu.Unlock()
-		l.asyncStack = append(l.asyncStack, asyncScopeFrame{
-			prevExec:       prevExec,
-			prevRunning:    prevRunning,
-			scope:          endScope.id,
-			nativeResolver: true,
-		})
-		return
-	}
-
-	if !l.hasDrainRoot {
-		l.hasDrainRoot = true
-		l.drainRootScope = prevExec
-	}
-
-	// Thenable jobs queued by this reaction have no tracker callbacks.
-	// A peer can still be settling after its last subscription retires.
-	if prevExec.id != scope.id {
-		l.sharedBatch = true
-	}
-	l.execScope = scope
-	l.mu.Lock()
-	if sub.tracked && scope.hosts != nil && scope.hosts.reactions > 0 {
-		scope.hosts.reactions--
-		l.pendingReactions--
-	}
-	stopped := l.isScopeStoppedLocked(scope)
-	prevRunning := l.runningScope
-	// These bootstrap continuations only record a scope or deliver a
-	// completion. Interrupting them would discard unrelated reactions.
-	// User handlers and actual await continuations stay interruptible.
-	nextRunning := scope.id
-	if sub.observer || sub.resolver {
-		nextRunning = 0
-	}
-	if prevRunning != nextRunning {
-		l.releaseScopeInterruptsLocked(prevRunning)
-	}
-	canMark := l.enterResolver != nil && !l.closing && !l.closed && len(l.activeInterrupts) == 0 && l.selfInterruptedScope == 0
-	// Stopped resolver: arm waveGuard on the first wave (!sub.waveGuard), and
-	// re-arm whenever a live StartMarker/waveCarry was queued after this
-	// waveGuard captured liveMarkerSeq. Because each re-arm advances
-	// seenLiveSeq to liveMarkerSeq, this covers arbitrary nesting depth while
-	// strictly terminating even under nested goja leave() drains.
-	markWave := sub.resolver && stopped && (!sub.waveGuard || l.liveMarkerSeq != sub.seenLiveSeq) && canMark
-	// Live StartMarker: place a strictly one-shot waveCarry for Wave+1 so a
-	// completed or foreground turn's level-2 raw `new Promise` thenable keeps
-	// its own scope without requiring a host call in level 1.
-	markCarry := sub.resolver && !stopped && !sub.waveGuard && !sub.waveCarry && canMark
-	markNative := !sub.observer && !sub.resolver && !sub.guarded && (l.sharedBatch || stopped) && canMark
-	if (sub.resolver || markNative) && stopped {
-		l.recordUntrackedScopeLocked(scope)
-	}
-	// Shield internal marker registration from scoped interrupts, while recording
-	// markingScope so any interrupt arriving during registration is buffered and
-	// delivered immediately upon restoring runningScope before user code executes.
-	if markWave || markCarry || markNative {
-		l.runningScope = 0
-		l.markingScope = nextRunning
-	} else {
-		l.runningScope = nextRunning
-	}
-	l.mu.Unlock()
-
-	if sub.resolver {
-		if markWave {
-			l.markWaveGuard(l.liveMarkerSeq)
-			sub.queuedWaveGuard = true
-		} else if markCarry {
-			l.markWaveCarry()
-			sub.queuedWaveCarry = true
-		}
-	}
-
-	var bracketStart *promiseSubscription
-	// Unguarded native reactions (such as dynamic eval / new Function async
-	// continuations) bypass subscribeTracked's invokeReaction mark. Bracket any
-	// untracked thenable jobs they enqueue in a shared batch (or when the scope
-	// is already stopped) so they never borrow another turn's authorization.
-	if markNative {
-		bracketStart = l.markResolverScope()
-	}
-
-	if markWave || markCarry || markNative {
-		l.mu.Lock()
-		l.markingScope = 0
-		l.runningScope = nextRunning
-		if nextRunning != 0 && len(l.deferredInterrupts) > 0 {
-			for _, d := range l.deferredInterrupts {
-				if d.scope == nextRunning && !l.closing && !l.closed {
-					l.activeInterrupts[d.tok] = d.scope
-					l.vm.Interrupt(d.val)
-				}
-			}
-			clear(l.deferredInterrupts)
-			l.deferredInterrupts = l.deferredInterrupts[:0]
-		}
-		l.mu.Unlock()
-	}
-	l.asyncStack = append(l.asyncStack, asyncScopeFrame{
-		prevExec:       prevExec,
-		prevRunning:    prevRunning,
-		scope:          scope.id,
-		nativeResolver: sub.resolver,
-		bracketStart:   bracketStart,
-	})
-}
-
-func (l *EventLoop) popAsyncScope() {
-	n := len(l.asyncStack)
-	if n == 0 {
-		return
-	}
-	top := l.asyncStack[n-1]
-	l.asyncStack[n-1] = asyncScopeFrame{}
-	l.asyncStack = l.asyncStack[:n-1]
-	l.mu.Lock()
-	// A custom capability's resolver runs after Exited. Keep its scope
-	// until the next tracked job or the end of this goja drain.
-	if top.nativeResolver {
-		l.runningScope = top.scope
-		l.mu.Unlock()
-		if top.bracketStart != nil {
-			// For exotic nativeSubscriber, reaction.capability.resolve(handlerResult)
-			// runs immediately after Exited and may enqueue a thenable job.
-			// Defer EndMarker until the next tracked job begins.
-			l.needDeferredEndMarker = true
-			l.deferredEndStart = top.bracketStart
-		}
-		return
-	}
-	l.execScope = top.prevExec
-	l.runningScope = top.prevRunning
-	if l.runningScope != top.scope {
-		l.releaseScopeInterruptsLocked(top.scope)
-		if l.selfInterruptedScope == top.scope {
-			l.selfInterruptedScope = 0
-			if len(l.activeInterrupts) == 0 && !l.closing && !l.closed {
-				l.vm.ClearInterrupt()
-			}
-		}
-	}
-	l.mu.Unlock()
-	if top.bracketStart != nil {
-		l.markResolverEnd(top.bracketStart, false)
-	}
-}
-
-// Only bootstrap closures cross this boundary. Calling the exported JS
-// closure avoids recursively draining unrelated reactions in the same batch.
-func (l *EventLoop) guardReaction(call goja.FunctionCall) goja.Value {
-	if len(call.Arguments) == 0 {
-		if l.lastSubscription != nil {
-			l.lastSubscription.guarded = true
-		}
-		return goja.Undefined()
-	}
-	invoke := call.Argument(0).Export().(func(goja.FunctionCall) goja.Value)
-	owned := call.Argument(1).ToBoolean()
-	return l.vm.ToValue(func(args goja.FunctionCall) goja.Value {
-		if l.currentScopeCanceled() {
-			if owned {
-				return goja.Undefined()
-			}
-			return l.pendingPromise()
-		}
-		n := len(l.asyncStack)
-		if !owned && n != 0 {
-			l.asyncStack[n-1].nativeResolver = true
-		}
-		// Always mark exotic/subclass resolvers (!owned), even before another
-		// turn's reaction sets sharedBatch, so a foreground subclass running
-		// ahead of a failed turn's subclass preserves its own scope.
-		return l.invokeReaction(invoke, args, !owned || l.sharedBatch)
-	})
-}
-
-func (l *EventLoop) invokeReaction(invoke func(goja.FunctionCall) goja.Value, args goja.FunctionCall, markScope bool) (result goja.Value) {
-	defer func() {
-		if p := recover(); p != nil {
-			if _, interrupted := p.(*goja.InterruptedError); !interrupted || !l.consumeReactionInterrupt() {
-				panic(p)
-			}
-			// The interrupted handler has unwound past all JS catch/finally
-			// blocks. Leave only its derived Promise pending.
-			result = l.pendingPromise()
-		}
-	}()
-	// Restore the VM stacks at this reaction boundary even on interrupt.
-	// Ordinary throws must reach goja's own rejection path unchanged.
-	if ex := l.vm.Try(func() {
-		// Keep the handler and synchronous resolution in their native queue
-		// position. Goja skips the tracker for thenable jobs, so mark the
-		// registering scope before either can enqueue one in a shared drain.
-		// The marker itself must be inside the same interrupt boundary.
-		if markScope {
-			l.mu.Lock()
-			if l.isScopeStoppedLocked(l.execScope) {
-				l.recordUntrackedScopeLocked(l.execScope)
-			}
-			l.mu.Unlock()
-			start := l.markResolverScope()
-			if n := len(l.asyncStack); n != 0 {
-				l.asyncStack[n-1].bracketStart = start
-			}
-		}
-		result = invoke(args)
-	}); ex != nil {
-		panic(ex)
-	}
-	return result
+	id           uint64
+	source       weak.Pointer[moejs.Object]
+	strongSource *moejs.Object // non-nil only for direct observers with no native reaction pinning source
+	origin       asyncScope
+	onFulfilled  *moejs.Object
+	onRejected   *moejs.Object
+	deliver      func(moejs.Value, bool)
+	queued       bool // retired from pendingSubs / already queued for replay
+	started      bool // execution has started (strict at-most-once guard)
+	tracked      bool
+	microtask    bool
 }
 
 func (l *EventLoop) hasContinuations() bool {
-	return len(l.awaitJobs) != 0
+	l.mu.Lock()
+	n := len(l.awaitJobs)
+	l.mu.Unlock()
+	return n != 0
 }
 
-func (l *EventLoop) canMarkResolver() bool {
-	if l.enterResolver == nil {
-		return false
+func (l *EventLoop) markHostContinuation() {}
+
+func (l *EventLoop) mayShareBatch() bool {
+	if l.sharedBatch {
+		return true
 	}
 	l.mu.Lock()
-	ok := !l.closing && !l.closed && len(l.activeInterrupts) == 0 && l.selfInterruptedScope == 0
-	l.mu.Unlock()
-	return ok
+	defer l.mu.Unlock()
+	if len(l.canceledScopes) > 0 {
+		return true
+	}
+	return l.execScope.hosts == nil || l.pendingReactions != l.execScope.hosts.reactions
 }
 
-// A native thenable can call a host or register a tracked Promise reaction
-// and enqueue another thenable before returning. Carry its scope across this
-// observable callback boundary.
-func (l *EventLoop) markHostContinuation() {
-	if l.sharedBatch && !l.markingResolver && len(l.asyncStack) == 0 && l.execScope.hosts != nil && l.canMarkResolver() {
-		l.markResolverScope()
-	}
-}
-
-func (l *EventLoop) markResolverScope() *promiseSubscription {
-	l.markingResolver = true
-	defer func() { l.markingResolver = false }()
-	l.mu.Lock()
-	stopped := l.isScopeStoppedLocked(l.execScope)
-	l.mu.Unlock()
-	l.enterResolver(goja.FunctionCall{This: goja.Undefined()})
-	sub := l.lastSubscription
-	if sub != nil {
-		sub.resolver = true
-		if !stopped {
-			l.liveMarkerSeq++
-		}
-	}
-	return sub
-}
-
-func (l *EventLoop) markResolverEnd(pairedStart *promiseSubscription, deferred bool) {
-	if !l.canMarkResolver() {
-		return
-	}
-	l.markingResolver = true
-	defer func() { l.markingResolver = false }()
-	l.enterResolver(goja.FunctionCall{This: goja.Undefined()})
-	if l.lastSubscription != nil {
-		l.lastSubscription.resolver = true
-		l.lastSubscription.endMarker = true
-		l.lastSubscription.deferredEnd = deferred
-		l.lastSubscription.pairedStart = pairedStart
-	}
-}
-
-func (l *EventLoop) markWaveGuard(seenLiveSeq uint64) {
-	l.markingResolver = true
-	defer func() { l.markingResolver = false }()
-	l.enterResolver(goja.FunctionCall{This: goja.Undefined()})
-	if l.lastSubscription != nil {
-		l.lastSubscription.resolver = true
-		l.lastSubscription.waveGuard = true
-		l.lastSubscription.seenLiveSeq = seenLiveSeq
-	}
-}
-
-func (l *EventLoop) markWaveCarry() {
-	l.markingResolver = true
-	defer func() { l.markingResolver = false }()
-	l.enterResolver(goja.FunctionCall{This: goja.Undefined()})
-	if l.lastSubscription != nil {
-		l.lastSubscription.resolver = true
-		l.lastSubscription.waveCarry = true
-		l.liveMarkerSeq++
-	}
-}
-
-func (l *EventLoop) markWaveEnd() {
-	if !l.canMarkResolver() {
-		return
-	}
-	l.markingResolver = true
-	defer func() { l.markingResolver = false }()
-	l.enterResolver(goja.FunctionCall{This: goja.Undefined()})
-	if l.lastSubscription != nil {
-		l.lastSubscription.resolver = true
-		l.lastSubscription.endMarker = true
-		l.lastSubscription.waveEnd = true
-	}
-}
-
-func (l *EventLoop) pendingPromise() goja.Value {
+func (l *EventLoop) pendingPromise() moejs.Value {
 	p, _, _ := l.vm.NewPromise()
-	return l.vm.ToValue(p)
+	return p
 }
 
-// subscribeTracked wraps ordinary Promise reactions and thenable adoption jobs
-// in guardReaction-equivalent boundaries and tracks them until they start so
-// surviving turns recover if another turn triggers goja's leaveAbrupt.
-func (r *Runtime) subscribeTracked(call goja.FunctionCall) goja.Value {
-	l := r.loop
-	l.markHostContinuation()
-	sourceVal := call.Argument(0)
-	source := nativePromise(sourceVal)
-	okInvoke := call.Argument(1).Export().(func(goja.FunctionCall) goja.Value)
-	var failInvoke func(goja.FunctionCall) goja.Value
-	if arg := call.Argument(2); arg != nil && !goja.IsUndefined(arg) && !goja.IsNull(arg) {
-		failInvoke = arg.Export().(func(goja.FunctionCall) goja.Value)
-	}
-	alwaysMark := len(call.Arguments) > 3 && call.Argument(3).ToBoolean()
-
-	l.nextSubID++
-	sub := &pendingReaction{
-		id:     l.nextSubID,
-		source: weak.Make(source),
-		origin: asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts, reload: l.execScope.reload},
-	}
-	makeGuarded := func(invoke func(goja.FunctionCall) goja.Value) (goja.Value, goja.Callable) {
-		if invoke == nil {
-			return goja.Undefined(), nil
-		}
-		v := l.vm.ToValue(func(args goja.FunctionCall) goja.Value {
-			if !sub.fired {
-				sub.fired = true
-				delete(l.pendingSubs, sub.id)
-			}
-			if l.currentScopeCanceled() {
-				return goja.Undefined()
-			}
-			return l.invokeReaction(invoke, args, alwaysMark || l.sharedBatch)
-		})
-		fn, _ := goja.AssertFunction(v)
-		return v, fn
-	}
-	gOk, gOkFn := makeGuarded(okInvoke)
-	gFail, gFailFn := makeGuarded(failInvoke)
-	sub.onFulfilled = gOkFn
-	sub.onRejected = gFailFn
-	if l.pendingSubs != nil {
-		l.pendingSubs[sub.id] = sub
-	}
-	if _, err := r.promiseThen(sourceVal, gOk, gFail); err != nil {
-		delete(l.pendingSubs, sub.id)
-		panic(err)
-	}
-	if l.lastSubscription != nil {
-		sub.tracked = l.lastSubscription.tracked
-		l.lastSubscription.guarded = true
-	}
-	return goja.Undefined()
-}
-
-func (l *EventLoop) registerAwaitObserver(source *goja.Promise, origin asyncScope, tracked bool, deliver func(goja.Value, bool)) *pendingReaction {
-	if l.pendingSubs == nil || source == nil {
-		return nil
-	}
-	l.nextSubID++
-	sub := &pendingReaction{
-		id:      l.nextSubID,
-		source:  weak.Make(source),
-		origin:  origin,
-		deliver: deliver,
-		tracked: tracked,
-	}
-	l.pendingSubs[sub.id] = sub
-	return sub
-}
-
-func (l *EventLoop) recoverDroppedReactions() {
-	if len(l.pendingSubs) == 0 {
+// retireReaction removes sub from pendingSubs and decrements pendingReactions
+// once. Loop-goroutine only.
+func (l *EventLoop) retireReaction(sub *pendingReaction) {
+	if sub == nil || sub.queued {
 		return
 	}
-	type dropped struct {
-		sub    *pendingReaction
-		state  goja.PromiseState
-		result goja.Value
-	}
-	var ready []dropped
-	l.mu.Lock()
-	if l.closing || l.closed {
-		l.mu.Unlock()
-		return
-	}
-	for id, sub := range l.pendingSubs {
-		p := sub.source.Value()
-		if p == nil || sub.fired {
-			delete(l.pendingSubs, id)
-			continue
-		}
-		if l.isScopeCanceledLocked(sub.origin.id) {
-			delete(l.pendingSubs, id)
-			continue
-		}
-		state := p.State()
-		if state == goja.PromiseStatePending {
-			continue
-		}
-		// goja's job queue is empty at the end of runJobSafe; a settled source
-		// whose reaction never started was dropped by leaveAbrupt.
-		sub.fired = true
-		delete(l.pendingSubs, id)
-		if sub.tracked && sub.origin.hosts != nil && sub.origin.hosts.reactions > 0 {
+	sub.queued = true
+	sub.strongSource = nil
+	delete(l.pendingSubs, sub.id)
+	if sub.tracked && sub.origin.hosts != nil {
+		l.mu.Lock()
+		if sub.origin.hosts.reactions > 0 {
 			sub.origin.hosts.reactions--
 			l.pendingReactions--
 		}
-		ready = append(ready, dropped{sub: sub, state: state, result: p.Result()})
-	}
-	l.mu.Unlock()
-	if len(ready) == 0 {
-		return
-	}
-	slices.SortFunc(ready, func(a, b dropped) int {
-		return cmp.Compare(a.sub.id, b.sub.id)
-	})
-	for _, item := range ready {
-		sub, state, result := item.sub, item.state, item.result
-		l.awaitJobs = append(l.awaitJobs, func(*goja.Runtime) {
-			l.withAsyncScope(sub.origin, func() {
-				if l.currentScopeCanceled() {
-					return
-				}
-				if sub.deliver != nil {
-					sub.deliver(result, state == goja.PromiseStateRejected)
-					return
-				}
-				fn := sub.onFulfilled
-				if state == goja.PromiseStateRejected {
-					fn = sub.onRejected
-				}
-				if fn == nil {
-					return
-				}
-				if _, err := fn(goja.Undefined(), result); err != nil {
-					if _, interrupted := err.(*goja.InterruptedError); !interrupted && l.onAsyncError != nil {
-						l.onAsyncError(sub.origin.id, err)
-					}
-				}
-			})
-		})
+		l.mu.Unlock()
 	}
 }
 
-type thenPropKind uint8
-
-const (
-	thenPropMissing thenPropKind = iota
-	thenPropData
-	thenPropAccessor
-	thenPropProxy
-)
-
-func (r *Runtime) lookupProp(vm *goja.Runtime, obj *goja.Object, name string) (thenPropKind, *goja.Object, ownPropInfo) {
-	for cur := obj; cur != nil; cur = cur.Prototype() {
-		if isJSProxy(cur) {
-			return thenPropProxy, nil, ownPropInfo{}
-		}
-		desc := r.safeOwnPropDesc(vm, cur, name)
-		if desc.readErr != nil {
-			return thenPropProxy, nil, ownPropInfo{}
-		}
-		if desc.exists {
-			if desc.isAccessor {
-				return thenPropAccessor, cur, desc
-			}
-			return thenPropData, cur, desc
-		}
+// claimReactionExecution atomically claims single-execution ownership of sub
+// across both native microtask dispatch and recoverDroppedReactions replay.
+func (l *EventLoop) claimReactionExecution(sub *pendingReaction) bool {
+	if sub == nil {
+		return true
 	}
-	return thenPropMissing, nil, ownPropInfo{}
+	l.retireReaction(sub)
+	if sub.started {
+		return false
+	}
+	sub.started = true
+	return true
 }
 
-func (r *Runtime) lookupThenProp(vm *goja.Runtime, obj *goja.Object) (thenPropKind, *goja.Object, ownPropInfo) {
-	return r.lookupProp(vm, obj, "then")
-}
-
-func (r *Runtime) fulfillWithoutSecondThen(vm *goja.Runtime, resolveFn goja.Callable, obj *goja.Object) {
-	// Re-check in case the getter mutated or deleted "then" before returning
-	// a non-callable value, and temporarily suppress goja's second lookup.
-	kind, owner, desc := r.lookupThenProp(vm, obj)
-	var restore func()
-	if kind == thenPropAccessor && owner != nil && !isJSProxy(obj) {
-		const keep = goja.FLAG_NOT_SET
-		if owner != obj && obj.DefineDataProperty("then", goja.Undefined(), goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_FALSE) == nil {
-			restore = func() { _ = obj.Delete("then") }
-		} else if owner.DefineDataProperty("then", goja.Undefined(), keep, keep, keep) == nil {
-			restore = func() { _ = owner.DefineAccessorProperty("then", desc.getter, desc.setter, keep, keep) }
-		}
-	}
-	if restore != nil {
-		defer restore()
-	}
-	if _, err := resolveFn(goja.Undefined(), obj); err != nil {
-		panic(err)
-	}
-}
-
-func (r *Runtime) resolvePromiseValue(call goja.FunctionCall) goja.Value {
-	vm := r.loop.vm
-	target := call.Argument(0)
-	resolveFn, _ := goja.AssertFunction(call.Argument(1))
-	rejectFn, _ := goja.AssertFunction(call.Argument(2))
-	value := call.Argument(3)
-	adoptFn, _ := goja.AssertFunction(call.Argument(4))
-
-	if value.SameAs(target) {
-		if _, err := rejectFn(goja.Undefined(), vm.NewTypeError("Promise self-resolution")); err != nil {
-			panic(err)
-		}
-		return goja.Undefined()
-	}
-	obj, isObj := value.(*goja.Object)
-	if !isObj {
-		if _, err := resolveFn(goja.Undefined(), value); err != nil {
-			panic(err)
-		}
-		return goja.Undefined()
-	}
-
-	kind, _, desc := r.lookupThenProp(vm, obj)
-	switch kind {
-	case thenPropMissing:
-		if _, err := resolveFn(goja.Undefined(), value); err != nil {
-			panic(err)
-		}
-	case thenPropData:
-		if _, callable := goja.AssertFunction(desc.value); callable {
-			if _, err := adoptFn(goja.Undefined(), value, desc.value, target, call.Argument(1), call.Argument(2)); err != nil {
-				panic(err)
-			}
-		} else if _, err := resolveFn(goja.Undefined(), value); err != nil {
-			panic(err)
-		}
-	case thenPropAccessor, thenPropProxy:
-		var thenAction goja.Value
-		if ex := vm.Try(func() { thenAction = obj.Get("then") }); ex != nil {
-			if _, err := rejectFn(goja.Undefined(), ex.Value()); err != nil {
-				panic(err)
-			}
-			return goja.Undefined()
-		}
-		if _, callable := goja.AssertFunction(thenAction); callable {
-			if _, err := adoptFn(goja.Undefined(), value, thenAction, target, call.Argument(1), call.Argument(2)); err != nil {
-				panic(err)
-			}
-			return goja.Undefined()
-		}
-		r.fulfillWithoutSecondThen(vm, resolveFn, obj)
-	}
-	return goja.Undefined()
-}
-
-// Only consume an interrupt committed for this subscriber. Shutdown, unscoped
-// interrupts, and single-turn batches unwind the whole job so no untracked
-// native jobs of the canceled turn can continue running.
-func (l *EventLoop) consumeReactionInterrupt() bool {
-	scope := l.CurrentExecScope()
+// consumeReactionInterrupt consumes an interrupt committed specifically for
+// scope when other turns may share the current microtask drain, allowing
+// surviving peer reactions to continue in exact FIFO order.
+func (l *EventLoop) consumeReactionInterrupt(scope int64) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.closing || l.closed || !l.isScopeCanceledLocked(scope) {
@@ -908,266 +344,1324 @@ func (l *EventLoop) consumeReactionInterrupt() bool {
 	return true
 }
 
-// goja exposes registrations, not its job queue. A turn may just have
-// resolved another turn's Promise, even before the first reaction starts.
-// Only use the fast path when all outstanding subscriptions are ours.
-// A pending subscription can conservatively keep another turn on the
-// isolated path. No Promise or callback is retained by the counter.
-func (l *EventLoop) mayShareBatch() bool {
-	if l.sharedBatch {
-		return true
+// subscribeTracked handles Promise bootstrap registration, non-ordinary reaction
+// wrapping, and tracked ordinary Promise reaction registration so every
+// registration captures the registering turn's asyncScope (never binding
+// attribution onto the reusable user JS function object itself).
+func (r *Runtime) subscribeTracked(rlm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+	l := r.loop
+	sourceVal := moejs.Arg(args, 0)
+
+	// Internal bootstrap / flag queries from promiseReactionJS.
+	if sourceVal.IsString() {
+		switch sourceVal.AsString().GoString() {
+		case "__init__":
+			if v := moejs.Arg(args, 1); v.IsObject() {
+				l.publicPromiseCtor = v.AsObject()
+			}
+			if v := moejs.Arg(args, 2); v.IsObject() {
+				l.publicSpeciesGetter = v.AsObject()
+			}
+			if v := moejs.Arg(args, 3); v.IsObject() {
+				l.resolvedZero = v.AsObject()
+			}
+			if v := moejs.Arg(args, 4); v.IsObject() {
+				l.assimilateThenable = v.AsObject()
+			}
+			if v := moejs.Arg(args, 5); v.IsObject() {
+				l.internalZeroCtor = v.AsObject()
+			}
+			return moejs.Undefined(), nil
+		case "__internal__":
+			return moejs.Bool(l.internalThenDepth > 0), nil
+		case "__enter_native_then__":
+			outermost := l.nativeThenDepth == 0
+			l.nativeThenDepth++
+			return moejs.Bool(outermost), nil
+		case "__exit_native_then__":
+			if l.nativeThenDepth > 0 {
+				l.nativeThenDepth--
+			}
+			return moejs.Undefined(), nil
+		case "__in_native_then__":
+			return moejs.Bool(l.nativeThenDepth > 0), nil
+		case "__pin__":
+			if p := nativePromise(moejs.Arg(args, 1)); p != nil {
+				l.pinSettled(p)
+			}
+			return moejs.Undefined(), nil
+		}
 	}
+
+	// Non-ordinary Promise reaction pair wrapping: subscribeTracked(null, ok, fail, source).
+	if sourceVal.IsNull() {
+		return r.wrapNativeReactionPair(rlm, moejs.Arg(args, 1), moejs.Arg(args, 2), moejs.Arg(args, 3)), nil
+	}
+
+	// Non-ordinary derived resolver wrapping: subscribeTracked(undefined, fn).
+	if sourceVal.IsUndefined() {
+		return r.wrapScopedResolver(rlm, moejs.Arg(args, 1)), nil
+	}
+
+	source := nativePromise(sourceVal)
+	okVal := moejs.Arg(args, 1)
+	failVal := moejs.Arg(args, 2)
+
+	var okFn, failFn *moejs.Object
+	if isCallable(okVal) {
+		okFn = okVal.AsObject()
+	}
+	if isCallable(failVal) {
+		failFn = failVal.AsObject()
+	}
+
+	origin := asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts, reload: l.execScope.reload}
+	tracked := false
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.execScope.hosts == nil || l.pendingReactions != l.execScope.hosts.reactions
-}
-
-// An explicit await must resume normally even on rejection. Otherwise goja
-// jumps straight to user catch/finally before we can check cancellation.
-type awaitCompletion struct {
-	value    goja.Value
-	rejected bool
-}
-
-// makeAwaitGuard supplies the operations used by guardAwait and for-await
-// iterators. A saved async function can run in later turns, so look up its
-// scope at each await instead of capturing the turn that defined it.
-func (r *Runtime) makeAwaitGuard(vm *goja.Runtime) goja.Value {
-	guard := vm.ToValue(func(c goja.FunctionCall) goja.Value {
-		return r.gateAwait(vm, c.Argument(0), c.Argument(1).ToBoolean())
-	}).ToObject(vm)
-	resume := vm.ToValue(func(c goja.FunctionCall) goja.Value {
-		if r.loop.currentScopeCanceled() {
-			return goja.Undefined()
-		}
-		value := c.Argument(0)
-		if value.ExportType() == reflect.TypeFor[*awaitCompletion]() {
-			out := value.Export().(*awaitCompletion)
-			if out.rejected {
-				panic(out.value)
-			}
-			value = out.value
-		}
-		return vm.ToValue(func(goja.FunctionCall) goja.Value { return value })
-	})
-	iter := vm.ToValue(func(c goja.FunctionCall) goja.Value {
-		src := c.Argument(0)
-		if r.wrapAsyncIterFn == nil {
-			return src
-		}
-		wrapped, err := r.wrapAsyncIterFn(goja.Undefined(), src, guard)
-		if err != nil {
-			panic(err)
-		}
-		return wrapped
-	})
-	_ = guard.DefineDataProperty("resume", resume, goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
-	_ = guard.DefineDataProperty("iter", iter, goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
-	return guard
-}
-
-func nativePromise(v goja.Value) *goja.Promise {
-	if v.ExportType() == reflect.TypeFor[*goja.Promise]() {
-		return v.Export().(*goja.Promise)
+	if origin.hosts != nil && !l.isScopeCanceledLocked(origin.id) {
+		origin.hosts.reactions++
+		l.pendingReactions++
+		tracked = true
 	}
-	return nil
-}
+	l.mu.Unlock()
 
-func (out *awaitCompletion) box(vm *goja.Runtime) goja.Value {
-	// Do not re-read then on a resolved value or assimilate a rejection.
-	box := vm.ToValue(out).ToObject(vm)
-	if err := box.SetPrototype(nil); err != nil {
-		panic(err)
-	}
-	return box
-}
-
-// A native await reads its input's constructor. Shield only promises
-// created for the gate, never the user's original input.
-func (r *Runtime) privateAwaitPromise(v goja.Value) goja.Value {
-	if err := v.(*goja.Object).DefineDataProperty("constructor", r.promiseCtor,
-		goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE); err != nil {
-		panic(err)
-	}
-	return v
-}
-
-func (r *Runtime) gateAwait(vm *goja.Runtime, arg goja.Value, checksResume bool) goja.Value {
-	if r.loop.currentScopeCanceled() {
-		return r.privateAwaitPromise(r.loop.pendingPromise())
-	}
-	origin := r.loop.execScope
-	// Detached callbacks still have a host lifetime. A later turn may
-	// settle their input and drain a returned thenable after tracker exit.
-	if origin.hosts == nil {
-		return arg
-	}
-	isolate := !checksResume || r.loop.mayShareBatch()
-	directNative := false
-	if obj, isObj := arg.(*goja.Object); !isObj {
-		if !isolate {
-			return arg
-		}
-	} else if p := nativePromise(arg); p == nil {
-		// Plain objects and non-Promise thenables always go through our guarded
-		// Promise.resolve so observeAwait never queues an unguarded native job.
-		src, err := r.promiseResolve(r.promiseCtor, arg)
-		if err != nil {
-			panic(err)
-		}
-		if !isolate {
-			if ps := nativePromise(src); ps != nil && ps.State() == goja.PromiseStateFulfilled {
-				return (&awaitCompletion{value: ps.Result()}).box(vm)
-			}
-		}
-		arg = r.privateAwaitPromise(src)
-		directNative = true
-	} else {
-		ctorKind, _, ctorDesc := r.lookupProp(vm, obj, "constructor")
-		switch ctorKind {
-		case thenPropData:
-			if ctorDesc.value != nil && ctorDesc.value.SameAs(r.promiseCtor) {
-				if !isolate && p.State() == goja.PromiseStateFulfilled {
-					return (&awaitCompletion{value: p.Result()}).box(vm)
-				}
-				directNative = true
-			} else {
-				// Promise subclass (e.g. Sub.prototype.constructor), own data
-				// constructor override, or mutated Promise.prototype.constructor:
-				// reading constructor is side-effect-free, so assimilate through
-				// our guarded Promise.resolve and watch the resulting Promise.
-				src, err := r.promiseResolve(r.promiseCtor, arg)
-				if err != nil {
-					panic(err)
-				}
-				if !isolate {
-					if ps := nativePromise(src); ps != nil && ps.State() == goja.PromiseStateFulfilled {
-						return (&awaitCompletion{value: ps.Result()}).box(vm)
-					}
-				}
-				arg = r.privateAwaitPromise(src)
-				directNative = true
-			}
-		case thenPropMissing:
-			// Null-prototype Promise has constructor === undefined !== Promise.
-			src, err := r.promiseResolve(r.promiseCtor, arg)
-			if err != nil {
-				panic(err)
-			}
-			if !isolate {
-				if ps := nativePromise(src); ps != nil && ps.State() == goja.PromiseStateFulfilled {
-					return (&awaitCompletion{value: ps.Result()}).box(vm)
-				}
-			}
-			arg = r.privateAwaitPromise(src)
-			directNative = true
-		case thenPropAccessor, thenPropProxy:
-			// Preserve single constructor getter evaluation. For fulfilled
-			// non-isolated Promises, resolve once here; otherwise leave the
-			// lookup to observeAwait and do NOT register a direct observer on
-			// arg (observeAwait may assimilate into a separate Promise if the
-			// getter returns a non-Promise constructor).
-			if !isolate && p.State() == goja.PromiseStateFulfilled {
-				src, err := r.promiseResolve(r.promiseCtor, arg)
-				if err != nil {
-					panic(err)
-				}
-				if ps := nativePromise(src); ps != nil && ps.State() == goja.PromiseStateFulfilled {
-					return (&awaitCompletion{value: ps.Result()}).box(vm)
-				}
-				arg = r.privateAwaitPromise(src)
-				directNative = true
-			}
-		}
+	l.nextSubID++
+	sub := &pendingReaction{
+		id:      l.nextSubID,
+		source:  weak.Make(source),
+		origin:  origin,
+		tracked: tracked,
 	}
 
-	gated, resolve, reject := vm.NewPromise()
-	// An abrupt PromiseResolve (e.g. a throwing constructor getter) must
-	// reach the original await without an intervening microtask.
-	var immediateThrow goja.Value
-	observing := true
-	delivered := false
-	var sub *pendingReaction
-	runDeliver := func(value goja.Value, rejected, detached bool) {
-		delivered = true
-		if sub != nil && !sub.fired {
-			sub.fired = true
-			delete(r.loop.pendingSubs, sub.id)
+	makeGuarded := func(target *moejs.Object) *moejs.Object {
+		if target == nil {
+			return nil
 		}
-		if r.loop.currentScopeCanceled() {
-			return
-		}
-		if observing && rejected {
-			immediateThrow = value
-			return
-		}
-		settle := resolve
-		if checksResume {
-			value = (&awaitCompletion{value: value, rejected: rejected}).box(vm)
-		} else if rejected {
-			settle = reject
-		}
-		finish := func() {
-			if !r.loop.currentScopeCanceled() {
-				if err := settle(value); err != nil {
-					if _, interrupted := err.(*goja.InterruptedError); !interrupted {
-						r.reportAsyncError(origin.id, err)
-					}
-				}
+		return makeHostFunc(rlm, "reaction", 1, func(rm *moejs.Realm, _ moejs.Value, rArgs []moejs.Value) (moejs.Value, error) {
+			if l.IsScopeCanceled(sub.origin.id) {
+				l.retireReaction(sub)
+				return moejs.Undefined(), nil
 			}
-		}
-		if detached {
-			finish()
-			return
-		}
-		// The implicit iterator await has no resume hook. Settle it in a
-		// fresh drain with no queued subscriber ahead of the continuation.
-		if isolate || r.loop.mayShareBatch() {
-			r.loop.awaitJobs = append(r.loop.awaitJobs, func(*goja.Runtime) {
-				r.loop.withAsyncScope(origin, finish)
+			var out moejs.Value
+			var callErr error
+			l.withAsyncScope(sub.origin, func() {
+				if l.currentScopeCanceled() {
+					l.retireReaction(sub)
+					return
+				}
+				if !l.claimReactionExecution(sub) {
+					return
+				}
+				l.noteBatchScope(sub.origin.id)
+				out, callErr = l.callWithDepthLimit(func() (moejs.Value, error) {
+					return rm.CallObject(target, moejs.Undefined(), rArgs)
+				})
+				if isSoftInterrupt(callErr) && l.consumeReactionInterrupt(sub.origin.id) {
+					out = moejs.Undefined()
+					callErr = nil
+				}
 			})
-		} else if !r.loop.currentScopeCanceled() {
-			if err := settle(value); err != nil {
-				panic(err)
-			}
+			return out, callErr
+		})
+	}
+
+	sub.onFulfilled = makeGuarded(okFn)
+	sub.onRejected = makeGuarded(failFn)
+	if l.pendingSubs != nil && source != nil {
+		l.pendingSubs[sub.id] = sub
+		if st, _, ok := source.PromiseResult(); ok && st != moejs.PromisePending {
+			l.pinSettled(source)
 		}
 	}
-	deliver := vm.ToValue(func(c goja.FunctionCall) goja.Value {
-		runDeliver(c.Argument(0), c.Argument(1).ToBoolean(), false)
-		return goja.Undefined()
-	})
-	_, err := r.observeAwait(goja.Undefined(), arg, deliver, vm.ToValue(!checksResume))
-	observing = false
+
+	// pinNative passes a thin wrapper to MoeJS's native reaction list (never stored
+	// on sub/pendingSubs) that retains source only while source's own reaction list
+	// or MoeJS's active microtask queue holds the job. Unreachable forever-pending
+	// promises stay 100% GC-able, while settled anonymous chain promises stay pinned
+	// across CPU spins until dropJobs/recoverDroppedReactions.
+	pinNative := func(guarded *moejs.Object) moejs.Value {
+		if guarded == nil {
+			return moejs.Undefined()
+		}
+		if source == nil {
+			return objVal(guarded)
+		}
+		pinned := source
+		return objVal(makeHostFunc(rlm, "pinReaction", 1, func(rm *moejs.Realm, _ moejs.Value, rArgs []moejs.Value) (moejs.Value, error) {
+			res, err := rm.CallObject(guarded, moejs.Undefined(), rArgs)
+			runtime.KeepAlive(pinned)
+			return res, err
+		}))
+	}
+
+	l.internalThenDepth++
+	_, err := rlm.CallObject(r.promiseThen, sourceVal, []moejs.Value{pinNative(sub.onFulfilled), pinNative(sub.onRejected)})
+	l.internalThenDepth--
 	if err != nil {
-		panic(err)
+		l.retireReaction(sub)
+		return moejs.Undefined(), err
 	}
-	if immediateThrow != nil {
-		panic(immediateThrow)
+	return moejs.Undefined(), nil
+}
+
+// wrapNativeReactionPair wraps (ok, fail) for a non-ordinary Promise.prototype.then
+// call, sharing a single reaction lifetime count, restoring caller scope on
+// both normal return and thrown exception/interrupt, and registering a recoverable
+// entry in pendingSubs so Promise subclasses / custom constructors do not lose
+// queued callbacks when another turn interrupts and triggers dropJobs.
+func (r *Runtime) wrapNativeReactionPair(rlm *moejs.Realm, okVal, failVal, sourceVal moejs.Value) moejs.Value {
+	l := r.loop
+	origin := asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts, reload: l.execScope.reload}
+	source := nativePromise(sourceVal)
+
+	tracked := false
+	l.mu.Lock()
+	if origin.hosts != nil && !l.isScopeCanceledLocked(origin.id) {
+		origin.hosts.reactions++
+		l.pendingReactions++
+		tracked = true
 	}
-	// Native await registers last, after PromiseResolve and any user
-	// constructor getter. Mark only that subscription, never ones created
-	// by the getter, and never the eventual user continuation.
-	r.loop.lastSubscription.observer = true
-	if !delivered && directNative {
-		if p := nativePromise(arg); p != nil {
-			sub = r.loop.registerAwaitObserver(p, origin, r.loop.lastSubscription.tracked, func(val goja.Value, rejected bool) {
-				if !checksResume && !rejected && r.forwardRecordFn != nil {
-					forwarded, err := r.forwardRecordFn(goja.Undefined(), val)
-					if err != nil {
-						if ex, ok := err.(*goja.Exception); ok {
-							runDeliver(ex.Value(), true, true)
-							return
-						}
-						if _, interrupted := err.(*goja.InterruptedError); !interrupted {
-							r.reportAsyncError(origin.id, err)
-						}
+	l.mu.Unlock()
+
+	l.nextSubID++
+	sub := &pendingReaction{
+		id:      l.nextSubID,
+		source:  weak.Make(source),
+		origin:  origin,
+		tracked: tracked,
+	}
+
+	wrapOne := func(v moejs.Value) *moejs.Object {
+		if !isCallable(v) {
+			return nil
+		}
+		target := v.AsObject()
+		return makeHostFunc(rlm, "nativeReaction", 1, func(rm *moejs.Realm, _ moejs.Value, rArgs []moejs.Value) (moejs.Value, error) {
+			if l.IsScopeCanceled(origin.id) {
+				l.retireReaction(sub)
+				return l.pendingPromise(), nil
+			}
+			var out moejs.Value
+			var callErr error
+			l.withAsyncScope(origin, func() {
+				if l.currentScopeCanceled() {
+					l.retireReaction(sub)
+					out = l.pendingPromise()
+					return
+				}
+				if !l.claimReactionExecution(sub) {
+					out = l.pendingPromise()
+					return
+				}
+				l.noteBatchScope(origin.id)
+				out, callErr = l.callWithDepthLimit(func() (moejs.Value, error) {
+					return rm.CallObject(target, moejs.Undefined(), rArgs)
+				})
+				if isSoftInterrupt(callErr) && l.consumeReactionInterrupt(origin.id) {
+					out = l.pendingPromise()
+					callErr = nil
+				}
+			})
+			return out, callErr
+		})
+	}
+
+	okObj := wrapOne(okVal)
+	failObj := wrapOne(failVal)
+	sub.onFulfilled = okObj
+	sub.onRejected = failObj
+
+	// bindResolvers is called by promiseReactionJS right after nativeThen succeeds
+	// (with derived capResolve/capReject), or with (null, null) if nativeThen threw.
+	bindResolvers := makeHostFunc(rlm, "bindNativeResolvers", 2, func(_ *moejs.Realm, _ moejs.Value, bArgs []moejs.Value) (moejs.Value, error) {
+		resVal := moejs.Arg(bArgs, 0)
+		rejVal := moejs.Arg(bArgs, 1)
+		if !isCallable(resVal) || !isCallable(rejVal) {
+			// nativeThen failed before subscribing — roll back tracking.
+			l.retireReaction(sub)
+			return moejs.Undefined(), nil
+		}
+		resFn := resVal.AsObject()
+		rejFn := rejVal.AsObject()
+		sub.deliver = func(val moejs.Value, rejected bool) {
+			fn := okObj
+			if rejected {
+				fn = failObj
+			}
+			if fn == nil {
+				return
+			}
+			rm := l.realm
+			rm.HoldJobs()
+			out, callErr := rm.CallObject(fn, moejs.Undefined(), []moejs.Value{val})
+			var settleErr error
+			if callErr == nil {
+				_, settleErr = rm.CallObject(resFn, moejs.Undefined(), []moejs.Value{out})
+			} else if ex, ok := callErr.(*moejs.Exception); ok {
+				_, settleErr = rm.CallObject(rejFn, moejs.Undefined(), []moejs.Value{ex.Value})
+			} else {
+				settleErr = callErr
+			}
+			settleErr = l.releaseJobsIsolated(origin.id, settleErr)
+			if settleErr != nil && !isSoftInterrupt(settleErr) {
+				if l.onAsyncError != nil {
+					l.onAsyncError(origin.id, settleErr)
+				}
+			}
+		}
+		if l.pendingSubs != nil && source != nil && !sub.queued && !sub.started {
+			l.pendingSubs[sub.id] = sub
+			if st, _, ok := source.PromiseResult(); ok && st != moejs.PromisePending {
+				l.pinSettled(source)
+			}
+		}
+		return moejs.Undefined(), nil
+	})
+
+	pinNative := func(orig moejs.Value, guarded *moejs.Object) moejs.Value {
+		if guarded == nil {
+			return orig
+		}
+		if source == nil {
+			return objVal(guarded)
+		}
+		pinned := source
+		return objVal(makeHostFunc(rlm, "pinNativeReaction", 1, func(rm *moejs.Realm, _ moejs.Value, rArgs []moejs.Value) (moejs.Value, error) {
+			res, err := rm.CallObject(guarded, moejs.Undefined(), rArgs)
+			runtime.KeepAlive(pinned)
+			return res, err
+		}))
+	}
+	return objVal(rlm.NewArrayFromSlice([]moejs.Value{pinNative(okVal, okObj), pinNative(failVal, failObj), objVal(bindResolvers)}))
+}
+
+// subscribeTrackedWithBridge wraps (okVal, badVal) with full pendingSubs,
+// pendingReactions, at-most-once claiming, and consumeReactionInterrupt
+// tracking, invokes attachNative(wrappedOk, wrappedBad) to attach the native
+// reaction (e.g. with reload_settlement.go's temporary Symbol.species bridge),
+// and registers derived (resFn, rejFn) resolvers for dropJobs recovery.
+func (r *Runtime) subscribeTrackedWithBridge(
+	rlm *moejs.Realm,
+	pVal, okVal, badVal moejs.Value,
+	attachNative func(wrappedOk, wrappedBad moejs.Value) (derived moejs.Value, resFn, rejFn *moejs.Object, err error),
+) (moejs.Value, error) {
+	l := r.loop
+	source := nativePromise(pVal)
+	origin := asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts, reload: l.execScope.reload}
+
+	tracked := false
+	l.mu.Lock()
+	if origin.hosts != nil && !l.isScopeCanceledLocked(origin.id) {
+		origin.hosts.reactions++
+		l.pendingReactions++
+		tracked = true
+	}
+	l.mu.Unlock()
+
+	l.nextSubID++
+	sub := &pendingReaction{
+		id:      l.nextSubID,
+		source:  weak.Make(source),
+		origin:  origin,
+		tracked: tracked,
+	}
+
+	wrapHandler := func(v moejs.Value, rethrowDefault bool) *moejs.Object {
+		var target *moejs.Object
+		if isCallable(v) {
+			target = v.AsObject()
+		}
+		return makeHostFunc(rlm, "bridgedReaction", 1, func(rm *moejs.Realm, _ moejs.Value, rArgs []moejs.Value) (moejs.Value, error) {
+			if l.IsScopeCanceled(origin.id) {
+				l.retireReaction(sub)
+				return l.pendingPromise(), nil
+			}
+			var out moejs.Value
+			var callErr error
+			l.withAsyncScope(origin, func() {
+				if l.currentScopeCanceled() {
+					l.retireReaction(sub)
+					out = l.pendingPromise()
+					return
+				}
+				if !l.claimReactionExecution(sub) {
+					out = l.pendingPromise()
+					return
+				}
+				l.noteBatchScope(origin.id)
+				val := moejs.Arg(rArgs, 0)
+				if target == nil {
+					if rethrowDefault {
+						callErr = &moejs.Exception{Value: val}
+					} else {
+						out = val
+					}
+					return
+				}
+				out, callErr = l.callWithDepthLimit(func() (moejs.Value, error) {
+					return rm.CallObject(target, moejs.Undefined(), rArgs)
+				})
+				if isSoftInterrupt(callErr) && l.consumeReactionInterrupt(origin.id) {
+					out = l.pendingPromise()
+					callErr = nil
+				}
+			})
+			return out, callErr
+		})
+	}
+
+	okObj := wrapHandler(okVal, false)
+	badObj := wrapHandler(badVal, true)
+	sub.onFulfilled = okObj
+	sub.onRejected = badObj
+
+	pinNative := func(guarded *moejs.Object) moejs.Value {
+		if guarded == nil {
+			return moejs.Undefined()
+		}
+		if source == nil {
+			return objVal(guarded)
+		}
+		pinned := source
+		return objVal(makeHostFunc(rlm, "pinBridgedReaction", 1, func(rm *moejs.Realm, _ moejs.Value, rArgs []moejs.Value) (moejs.Value, error) {
+			res, err := rm.CallObject(guarded, moejs.Undefined(), rArgs)
+			runtime.KeepAlive(pinned)
+			return res, err
+		}))
+	}
+
+	derived, resFn, rejFn, err := attachNative(pinNative(okObj), pinNative(badObj))
+	if err != nil {
+		l.retireReaction(sub)
+		return moejs.Undefined(), err
+	}
+	if source != nil && l.pendingSubs != nil && !sub.queued && !sub.started {
+		sub.deliver = func(val moejs.Value, rejected bool) {
+			fn := okObj
+			if rejected {
+				fn = badObj
+			}
+			if fn == nil {
+				return
+			}
+			rm := l.realm
+			rm.HoldJobs()
+			out, callErr := rm.CallObject(fn, moejs.Undefined(), []moejs.Value{val})
+			var settleErr error
+			if callErr == nil {
+				if resFn != nil {
+					_, settleErr = rm.CallObject(resFn, moejs.Undefined(), []moejs.Value{out})
+				}
+			} else if ex, ok := callErr.(*moejs.Exception); ok {
+				if rejFn != nil {
+					_, settleErr = rm.CallObject(rejFn, moejs.Undefined(), []moejs.Value{ex.Value})
+				}
+			} else {
+				settleErr = callErr
+			}
+			settleErr = l.releaseJobsIsolated(origin.id, settleErr)
+			if settleErr != nil && !isSoftInterrupt(settleErr) && l.onAsyncError != nil {
+				l.onAsyncError(origin.id, settleErr)
+			}
+		}
+		l.pendingSubs[sub.id] = sub
+		if st, _, ok := source.PromiseResult(); ok && st != moejs.PromisePending {
+			l.pinSettled(source)
+		}
+	}
+	return derived, nil
+}
+
+// wrapScopedResolver wraps a derived capability's resolve/reject function created
+// inside non-ordinary nativeThen so thenable inspection and adoption execute in
+// the registering turn's asyncScope without leaving scope dangling afterward.
+func (r *Runtime) wrapScopedResolver(rlm *moejs.Realm, fnVal moejs.Value) moejs.Value {
+	if !isCallable(fnVal) {
+		return fnVal
+	}
+	l := r.loop
+	target := fnVal.AsObject()
+	origin := asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts, reload: l.execScope.reload}
+
+	wrapped := makeHostFunc(rlm, "scopedResolver", 1, func(rm *moejs.Realm, _ moejs.Value, rArgs []moejs.Value) (moejs.Value, error) {
+		if l.IsScopeCanceled(origin.id) {
+			return moejs.Undefined(), nil
+		}
+		var out moejs.Value
+		var callErr error
+		l.withAsyncScope(origin, func() {
+			if l.currentScopeCanceled() {
+				return
+			}
+			out, callErr = rm.CallObject(target, moejs.Undefined(), rArgs)
+		})
+		return out, callErr
+	})
+	return objVal(wrapped)
+}
+
+func (l *EventLoop) registerDirectObserver(source *moejs.Object, origin asyncScope, deliver func(moejs.Value, bool)) *pendingReaction {
+	if l.pendingSubs == nil || source == nil {
+		return nil
+	}
+	tracked := false
+	l.mu.Lock()
+	if origin.hosts != nil && !l.isScopeCanceledLocked(origin.id) {
+		origin.hosts.reactions++
+		l.pendingReactions++
+		tracked = true
+	}
+	l.mu.Unlock()
+
+	l.nextSubID++
+	sub := &pendingReaction{
+		id:           l.nextSubID,
+		source:       weak.Make(source),
+		strongSource: source, // pin source until settled/delivered or canceled since no native reaction holds it
+		origin:       origin,
+		deliver:      deliver,
+		tracked:      tracked,
+	}
+	l.pendingSubs[sub.id] = sub
+	return sub
+}
+
+func (l *EventLoop) recoverDroppedReactions() {
+	if len(l.pendingSubs) == 0 {
+		return
+	}
+	// If MoeJS still has held or pending native microtasks (e.g. a caller kept
+	// HoldJobs across jobs), do not replay reactions prematurely.
+	if l.realm.CallDepth() != 0 || l.realm.JobsPending() {
+		return
+	}
+	type dropped struct {
+		sub    *pendingReaction
+		source *moejs.Object
+		state  moejs.PromiseState
+		result moejs.Value
+	}
+	var ready []dropped
+	l.mu.Lock()
+	if l.closing || l.closed {
+		l.mu.Unlock()
+		return
+	}
+	decrementLocked := func(sub *pendingReaction) {
+		if sub.tracked && sub.origin.hosts != nil && sub.origin.hosts.reactions > 0 {
+			sub.origin.hosts.reactions--
+			l.pendingReactions--
+		}
+	}
+	for id, sub := range l.pendingSubs {
+		if sub.queued || sub.started {
+			sub.strongSource = nil
+			delete(l.pendingSubs, id)
+			continue
+		}
+		if l.isScopeCanceledLocked(sub.origin.id) {
+			sub.queued = true
+			sub.strongSource = nil
+			delete(l.pendingSubs, id)
+			decrementLocked(sub)
+			continue
+		}
+		if sub.microtask {
+			// MoeJS's microtask queue is empty at the end of runJobSafe; any
+			// unfired microtask was dropped by an interrupt's dropJobs.
+			sub.queued = true
+			delete(l.pendingSubs, id)
+			decrementLocked(sub)
+			ready = append(ready, dropped{sub: sub, state: moejs.PromiseFulfilled, result: moejs.Undefined()})
+			continue
+		}
+		p := sub.strongSource
+		if p == nil {
+			p = sub.source.Value()
+		}
+		if p == nil {
+			sub.queued = true
+			delete(l.pendingSubs, id)
+			decrementLocked(sub)
+			continue
+		}
+		state, result, ok := p.PromiseResult()
+		if !ok || state == moejs.PromisePending {
+			continue
+		}
+		// MoeJS's job queue is empty at the end of runJobSafe; a settled source
+		// whose reaction never started was either dropped by dropJobs or registered
+		// via a direct observer to avoid re-reading a custom constructor getter.
+		sub.queued = true
+		sub.strongSource = nil
+		delete(l.pendingSubs, id)
+		decrementLocked(sub)
+		ready = append(ready, dropped{sub: sub, source: p, state: state, result: result})
+	}
+	l.mu.Unlock()
+	if len(ready) == 0 {
+		return
+	}
+	slices.SortFunc(ready, func(a, b dropped) int {
+		return cmp.Compare(a.sub.id, b.sub.id)
+	})
+	for _, item := range ready {
+		sub, source, state, result := item.sub, item.source, item.state, item.result
+		roots := make([]moejs.Value, 0, 4)
+		roots = append(roots, result)
+		if source != nil {
+			roots = append(roots, objVal(source))
+		}
+		if sub.onFulfilled != nil {
+			roots = append(roots, objVal(sub.onFulfilled))
+		}
+		if sub.onRejected != nil {
+			roots = append(roots, objVal(sub.onRejected))
+		}
+		l.enqueueAwaitJobWithRoots(func(vm *moejs.Runtime) {
+			if sub.started || l.IsScopeCanceled(sub.origin.id) {
+				return
+			}
+			rlm := vm.Realm()
+			if sub.deliver != nil {
+				// Note: wrapNativeReactionPair's deliver calls okObj/failObj which
+				// claims sub.started itself; direct observers claim sub.started here.
+				l.withAsyncScope(sub.origin, func() {
+					if l.currentScopeCanceled() {
 						return
 					}
-					val = forwarded
-				}
-				runDeliver(val, rejected, true)
-			})
+					sub.deliver(result, state == moejs.PromiseRejected)
+				})
+				return
+			}
+			fn := sub.onFulfilled
+			if state == moejs.PromiseRejected {
+				fn = sub.onRejected
+			}
+			if fn == nil {
+				return
+			}
+			var callArgs []moejs.Value
+			if !sub.microtask {
+				callArgs = []moejs.Value{result}
+			}
+			rlm.HoldJobs()
+			_, err := rlm.CallObject(fn, moejs.Undefined(), callArgs)
+			err = l.releaseJobsIsolated(sub.origin.id, err)
+			if err != nil && !isSoftInterrupt(err) && l.onAsyncError != nil {
+				l.onAsyncError(sub.origin.id, err)
+			}
+		}, roots...)
+	}
+}
+
+type thenPropKind uint8
+
+const (
+	thenPropMissing thenPropKind = iota
+	thenPropData
+	thenPropAccessor
+	thenPropProxy
+)
+
+func (r *Runtime) lookupProp(vm *moejs.Runtime, obj *moejs.Object, name string) (thenPropKind, *moejs.Object, ownPropInfo) {
+	for cur := obj; cur != nil; cur = cur.Proto() {
+		if isJSProxy(cur) {
+			return thenPropProxy, nil, ownPropInfo{}
+		}
+		desc := r.safeOwnPropDesc(vm, cur, name)
+		if desc.readErr != nil {
+			return thenPropProxy, nil, ownPropInfo{}
+		}
+		if desc.exists {
+			if desc.isAccessor {
+				return thenPropAccessor, cur, desc
+			}
+			return thenPropData, cur, desc
 		}
 	}
-	return r.privateAwaitPromise(vm.ToValue(gated))
+	return thenPropMissing, nil, ownPropInfo{}
+}
+
+func (r *Runtime) lookupThenProp(vm *moejs.Runtime, obj *moejs.Object) (thenPropKind, *moejs.Object, ownPropInfo) {
+	return r.lookupProp(vm, obj, "then")
+}
+
+func (r *Runtime) isBuiltinPromiseCtor(v moejs.Value) bool {
+	if !v.IsObject() {
+		return false
+	}
+	o := v.AsObject()
+	return o == r.promiseCtor || (r.loop.publicPromiseCtor != nil && o == r.loop.publicPromiseCtor)
+}
+
+func (r *Runtime) isStandardPromiseSpecies() bool {
+	ctor := r.loop.publicPromiseCtor
+	getter := r.loop.publicSpeciesGetter
+	if ctor == nil || getter == nil {
+		return true
+	}
+	desc, ok := ctor.GetOwnProperty(moejsengine.SymbolKey(moejsengine.SymSpecies))
+	if !ok || !desc.IsAccessorDescriptor() || !desc.Get.IsObject() {
+		return false
+	}
+	return desc.Get.AsObject() == getter
+}
+
+// suppressThenProp temporarily masks an accessor (or optionally callable data)
+// "then" property on obj so an internal Promise resolution fulfills with obj
+// directly without invoking a second getter or re-assimilating a mutated then.
+func (r *Runtime) suppressThenProp(vm *moejs.Runtime, obj *moejs.Object, includeCallableData bool) func() {
+	if obj == nil || isJSProxy(obj) {
+		return nil
+	}
+	rlm := vm.Realm()
+	kind, owner, desc := r.lookupThenProp(vm, obj)
+	if owner == nil {
+		return nil
+	}
+	suppress := kind == thenPropAccessor || (includeCallableData && kind == thenPropData && isCallable(desc.value))
+	if !suppress {
+		return nil
+	}
+	key := rlm.KeyFromGoString("then")
+	if owner != obj {
+		if defineDataPropKey(rlm, obj, key, moejs.Undefined(), true, false, true) == nil {
+			return func() { _ = obj.Delete(rlm, key) }
+		}
+		return nil
+	}
+	ownDesc, ok := owner.GetOwnProperty(key)
+	if !ok || !ownDesc.Configurable() {
+		return nil
+	}
+	enum := ownDesc.Enumerable()
+	if defineDataPropKey(rlm, owner, key, moejs.Undefined(), true, enum, true) != nil {
+		return nil
+	}
+	if kind == thenPropAccessor {
+		var getObj, setObj *moejs.Object
+		if desc.getter.IsObject() {
+			getObj = desc.getter.AsObject()
+		}
+		if desc.setter.IsObject() {
+			setObj = desc.setter.AsObject()
+		}
+		return func() {
+			_ = defineAccessorProp(rlm, owner, "then", getObj, setObj, enum, true)
+		}
+	}
+	origVal := ownDesc.Value
+	w := ownDesc.Writable()
+	return func() {
+		_ = defineDataPropKey(rlm, owner, key, origVal, w, enum, true)
+	}
+}
+
+func (r *Runtime) fulfillWithoutSecondThen(vm *moejs.Runtime, resolveFn *moejs.Object, obj *moejs.Object) error {
+	if restore := r.suppressThenProp(vm, obj, false); restore != nil {
+		defer restore()
+	}
+	_, err := vm.Realm().CallObject(resolveFn, moejs.Undefined(), []moejs.Value{objVal(obj)})
+	return err
+}
+
+// settleResolvedAwaitValue settles an internal host await promise with val while
+// HoldJobs is active, temporarily suppressing any "then" property on val so
+// plain objects and mutated then properties are never re-read or re-assimilated
+// before the awaiting async function resumes and observes the restored object.
+func (r *Runtime) settleResolvedAwaitValue(vm *moejs.Runtime, p *moejs.Object, val moejs.Value) error {
+	if val.IsObject() {
+		if restore := r.suppressThenProp(vm, val.AsObject(), true); restore != nil {
+			defer restore()
+		}
+	}
+	return vm.Realm().SettlePromise(p, val, false)
+}
+
+func (r *Runtime) resolvePromiseValue(rlm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+	target := moejs.Arg(args, 0)
+	resolveVal := moejs.Arg(args, 1)
+	rejectVal := moejs.Arg(args, 2)
+	value := moejs.Arg(args, 3)
+	adoptVal := moejs.Arg(args, 4)
+	boxVal := moejs.Arg(args, 5)
+
+	if !isCallable(resolveVal) || !isCallable(rejectVal) {
+		return moejs.Undefined(), nil
+	}
+	resolveFn := resolveVal.AsObject()
+	rejectFn := rejectVal.AsObject()
+
+	if !target.IsUndefined() && sameValue(value, target) {
+		_, err := rlm.CallObject(rejectFn, moejs.Undefined(), []moejs.Value{objVal(newTypeError(rlm, "Promise self-resolution"))})
+		return moejs.Undefined(), err
+	}
+	if !value.IsObject() {
+		_, err := rlm.CallObject(resolveFn, moejs.Undefined(), []moejs.Value{value})
+		return moejs.Undefined(), err
+	}
+	obj := value.AsObject()
+	kind, _, desc := r.lookupThenProp(r.loop.vm, obj)
+	switch kind {
+	case thenPropMissing:
+		_, err := rlm.CallObject(resolveFn, moejs.Undefined(), []moejs.Value{value})
+		return moejs.Undefined(), err
+	case thenPropData:
+		if isCallable(desc.value) && isCallable(adoptVal) {
+			_, err := rlm.CallObject(adoptVal.AsObject(), moejs.Undefined(), []moejs.Value{value, desc.value, target, resolveVal, rejectVal, boxVal})
+			return moejs.Undefined(), err
+		}
+		_, err := rlm.CallObject(resolveFn, moejs.Undefined(), []moejs.Value{value})
+		return moejs.Undefined(), err
+	case thenPropAccessor, thenPropProxy:
+		thenVal, err := getProp(rlm, obj, "then")
+		if err != nil {
+			if ex, ok := err.(*moejs.Exception); ok {
+				_, rErr := rlm.CallObject(rejectFn, moejs.Undefined(), []moejs.Value{ex.Value})
+				return moejs.Undefined(), rErr
+			}
+			// Propagate interrupts or internal errors without turning them into rejections.
+			return moejs.Undefined(), err
+		}
+		if isCallable(thenVal) && isCallable(adoptVal) {
+			_, aErr := rlm.CallObject(adoptVal.AsObject(), moejs.Undefined(), []moejs.Value{value, thenVal, target, resolveVal, rejectVal, boxVal})
+			return moejs.Undefined(), aErr
+		}
+		return moejs.Undefined(), r.fulfillWithoutSecondThen(r.loop.vm, resolveFn, obj)
+	}
+	return moejs.Undefined(), nil
+}
+
+// An explicit await must resume normally even on rejection when guardAwait
+// emits checksResume=true; otherwise native await jumps straight to user
+// catch/finally before cancellation is checked.
+//
+// When inlineOrigin is true (created ONLY by the private AST await guard with
+// a non-nil ownerFrame, NEVER by globalThis["<doro:await>"]), the completion
+// is strictly single-use and bound to ownerFrame so resume() enters ownerFrame
+// once and every exit path (next await, for-await, return, throw) clears
+// execScope synchronously before control returns to MoeJS's microtask drain.
+type awaitCompletion struct {
+	value        moejs.Value
+	rejected     bool
+	inlineOrigin bool
+	consumed     bool
+	ownerFrame   *asyncSliceFrame
+	origin       asyncScope
+}
+
+func (out *awaitCompletion) box(rlm *moejs.Realm) moejs.Value {
+	box := rlm.NewObjectWithProto(nil)
+	box.SetInternal(out)
+	return objVal(box)
+}
+
+func extractSliceFrame(v moejs.Value) *asyncSliceFrame {
+	if !v.IsObject() {
+		return nil
+	}
+	f, _ := v.AsObject().Internal().(*asyncSliceFrame)
+	return f
+}
+
+// shieldInternalPromise sets a private, unexposed Promise's constructor to the
+// frozen null-proto internalZeroCtor (never r.promiseCtor) so subscribing via
+// native promiseThen never invokes user-mutated Promise[Symbol.species] and
+// never exposes NativePromise to user JavaScript.
+func (r *Runtime) shieldInternalPromise(vm *moejs.Runtime, obj *moejs.Object) {
+	if obj == nil || r.loop.internalZeroCtor == nil {
+		return
+	}
+	_ = defineDataProp(vm.Realm(), obj, "constructor", objVal(r.loop.internalZeroCtor), false, false, false)
+}
+
+// newPrivateAwaitPromise creates a pending host Promise whose own `constructor`
+// is non-writable/non-enumerable/non-configurable frozen NativePromise so MoeJS
+// `awaitTarget` attaches the awaiting asyncFrame synchronously (zero droppable
+// PromiseResolveThenableJob) and user JS cannot poison NativePromise[Symbol.species]
+// or inject a custom resolver before awaitExit.
+func (r *Runtime) newPrivateAwaitPromise(vm *moejs.Runtime) (*moejs.Object, moejs.Value) {
+	rlm := vm.Realm()
+	p := rlm.NewHostPromise()
+	_ = defineDataProp(rlm, p, "constructor", objVal(r.promiseCtor), false, false, false)
+	return p, objVal(p)
+}
+
+func (r *Runtime) makeAwaitRetFunc(vm *moejs.Runtime) *moejs.Object {
+	rlm := vm.Realm()
+	return makeHostFunc(rlm, "ret", 1, func(rm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		val := moejs.Arg(args, 0)
+		if !val.IsObject() || nativePromise(val) != nil {
+			return val, nil
+		}
+		obj := val.AsObject()
+		kind, _, desc := r.lookupThenProp(vm, obj)
+		switch kind {
+		case thenPropMissing:
+			return val, nil
+		case thenPropData:
+			if !isCallable(desc.value) {
+				return val, nil
+			}
+		}
+		if r.loop.assimilateThenable == nil {
+			return val, nil
+		}
+		return rm.CallObject(r.loop.assimilateThenable, moejs.Undefined(), []moejs.Value{val})
+	})
+}
+
+func (r *Runtime) makeRewriteEvalFunc(vm *moejs.Runtime) *moejs.Object {
+	rlm := vm.Realm()
+	return makeHostFunc(rlm, "rewriteEval", 2, func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		callee := moejs.Arg(args, 0)
+		arg := moejs.Arg(args, 1)
+		if r.origEvalFn == nil || !callee.IsObject() || callee.AsObject() != r.origEvalFn || !arg.IsString() {
+			return arg, nil
+		}
+		src := arg.AsString().GoString()
+		rewritten := rewriteEvalSource(src)
+		if rewritten == src {
+			return arg, nil
+		}
+		return strVal(rewritten), nil
+	})
+}
+
+func (r *Runtime) makeAwaitUnwrapFunc(vm *moejs.Runtime) *moejs.Object {
+	rlm := vm.Realm()
+	return makeHostFunc(rlm, "u", 1, func(rm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		fn := moejs.Arg(args, 0)
+		if !isCallable(fn) {
+			return moejs.Undefined(), nil
+		}
+		return rm.CallObject(fn.AsObject(), moejs.Undefined(), nil)
+	})
+}
+
+// makePublicAwaitGuard builds the immutable guard installed on
+// globalThis["<doro:await>"]. Because user JS can read globalThis["<doro:await>"],
+// it NEVER enables inline slice framing, NEVER exposes enter/exit, NEVER produces
+// an inlineOrigin completion box, and NEVER modifies execScope in resume(); every
+// await through it runs strictly isolated via enqueueAwaitJob.
+func (r *Runtime) makePublicAwaitGuard(vm *moejs.Runtime) moejs.Value {
+	rlm := vm.Realm()
+	guard := makeHostFunc(rlm, "awaitGuard", 2, func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		if len(args) == 0 {
+			_, pendingVal := r.newPrivateAwaitPromise(vm)
+			return pendingVal, nil
+		}
+		return r.gateAwait(vm, moejs.Arg(args, 0), toBoolean(moejs.Arg(args, 1)), nil)
+	})
+	resume := makeHostFunc(rlm, "resume", 1, func(rm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		val := moejs.Arg(args, 0)
+		var out *awaitCompletion
+		if val.IsObject() {
+			if c, ok := val.AsObject().Internal().(*awaitCompletion); ok {
+				out = c
+			}
+		}
+		if r.loop.currentScopeCanceled() {
+			if err := rm.CheckInterrupt(); err != nil {
+				return moejs.Undefined(), err
+			}
+			return moejs.Undefined(), nil
+		}
+		if out != nil {
+			if out.rejected {
+				return moejs.Undefined(), &moejs.Exception{Value: out.value}
+			}
+			val = out.value
+		}
+		return objVal(makeHostFunc(rm, "unwrap", 0, func(_ *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
+			return val, nil
+		})), nil
+	})
+	ret := r.makeAwaitRetFunc(vm)
+	iter := makeHostFunc(rlm, "iter", 1, func(rm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		src := moejs.Arg(args, 0)
+		if r.wrapAsyncIterFn == nil {
+			return src, nil
+		}
+		return rm.CallObject(r.wrapAsyncIterFn, moejs.Undefined(), []moejs.Value{src, objVal(guard)})
+	})
+	_ = defineDataProp(rlm, guard, "resume", objVal(resume), false, false, false)
+	_ = defineDataProp(rlm, guard, "ret", objVal(ret), false, false, false)
+	_ = defineDataProp(rlm, guard, "iter", objVal(iter), false, false, false)
+	_ = defineDataProp(rlm, guard, "u", objVal(r.makeAwaitUnwrapFunc(vm)), false, false, false)
+	_ = defineDataProp(rlm, guard, "rewriteEval", objVal(r.makeRewriteEvalFunc(vm)), false, false, false)
+	return objVal(guard)
+}
+
+// makeAwaitGuard builds the private await guard passed exclusively into the
+// synthetic outer arrow of AST-rewritten turns and CommonJS modules. It is
+// never placed on globalThis, never passed in arguments, and unreachable from
+// user JS, eval, or with(proxy).
+func (r *Runtime) makeAwaitGuard(vm *moejs.Runtime) moejs.Value {
+	rlm := vm.Realm()
+	guard := makeHostFunc(rlm, "awaitGuard", 3, func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		frame := extractSliceFrame(moejs.Arg(args, 2))
+		if len(args) == 0 {
+			r.loop.exitSliceFrame(frame)
+			_, pendingVal := r.newPrivateAwaitPromise(vm)
+			return pendingVal, nil
+		}
+		return r.gateAwait(vm, moejs.Arg(args, 0), toBoolean(moejs.Arg(args, 1)), frame)
+	})
+	enter := makeHostFunc(rlm, "enter", 0, func(rm *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
+		box := rm.NewObjectWithProto(nil)
+		box.SetInternal(&asyncSliceFrame{})
+		return objVal(box), nil
+	})
+	exit := makeHostFunc(rlm, "exit", 1, func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		r.loop.exitSliceFrame(extractSliceFrame(moejs.Arg(args, 0)))
+		return moejs.Undefined(), nil
+	})
+	resume := makeHostFunc(rlm, "resume", 2, func(rm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		val := moejs.Arg(args, 0)
+		frame := extractSliceFrame(moejs.Arg(args, 1))
+		var out *awaitCompletion
+		if val.IsObject() {
+			if c, ok := val.AsObject().Internal().(*awaitCompletion); ok {
+				out = c
+			}
+		}
+		if out != nil && out.inlineOrigin {
+			if out.consumed || frame == nil || out.ownerFrame != frame {
+				return moejs.Undefined(), nil
+			}
+			out.consumed = true
+			if r.loop.IsScopeCanceled(out.origin.id) {
+				if err := rm.CheckInterrupt(); err != nil {
+					return moejs.Undefined(), err
+				}
+				return moejs.Undefined(), nil
+			}
+			r.loop.enterSliceFrame(frame, out.origin)
+		}
+		if r.loop.currentScopeCanceled() {
+			r.loop.exitSliceFrame(frame)
+			if err := rm.CheckInterrupt(); err != nil {
+				return moejs.Undefined(), err
+			}
+			return moejs.Undefined(), nil
+		}
+		if out != nil {
+			if out.rejected {
+				return moejs.Undefined(), &moejs.Exception{Value: out.value}
+			}
+			val = out.value
+		}
+		return objVal(makeHostFunc(rm, "unwrap", 0, func(_ *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
+			return val, nil
+		})), nil
+	})
+	ret := r.makeAwaitRetFunc(vm)
+	iter := makeHostFunc(rlm, "iter", 2, func(rm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		src := moejs.Arg(args, 0)
+		if r.wrapAsyncIterFn == nil {
+			return src, nil
+		}
+		return rm.CallObject(r.wrapAsyncIterFn, moejs.Undefined(), []moejs.Value{src, objVal(guard), moejs.Arg(args, 1)})
+	})
+	_ = defineDataProp(rlm, guard, "enter", objVal(enter), false, false, false)
+	_ = defineDataProp(rlm, guard, "exit", objVal(exit), false, false, false)
+	_ = defineDataProp(rlm, guard, "resume", objVal(resume), false, false, false)
+	_ = defineDataProp(rlm, guard, "ret", objVal(ret), false, false, false)
+	_ = defineDataProp(rlm, guard, "iter", objVal(iter), false, false, false)
+	_ = defineDataProp(rlm, guard, "rewriteEval", objVal(r.makeRewriteEvalFunc(vm)), false, false, false)
+	return objVal(guard)
+}
+
+func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume bool, frame *asyncSliceFrame) (moejs.Value, error) {
+	rlm := vm.Realm()
+	if r.loop.currentScopeCanceled() {
+		r.loop.exitSliceFrame(frame)
+		_, pendingVal := r.newPrivateAwaitPromise(vm)
+		return pendingVal, nil
+	}
+	origin := r.loop.execScope
+	if origin.id == 0 && origin.hosts == nil {
+		r.loop.exitSliceFrame(frame)
+		return arg, nil
+	}
+	// On any non-error return from gateAwait, the awaiting async function is
+	// about to execute native OpAwait and suspend back to MoeJS's drainJobs.
+	// Synchronously pop any active inline slice frame before returning so
+	// execScope is always cleared before the next microtask runs.
+	// On a synchronous throw inside gateAwait (e.g. constructor getter), keep
+	// frame active so user catch runs with origin and outer finally pops it.
+	popFrameOnSuspend := func(v moejs.Value) (moejs.Value, error) {
+		r.loop.exitSliceFrame(frame)
+		return v, nil
+	}
+	isolate := !checksResume || frame == nil || r.loop.mayShareBatch()
+
+	var (
+		srcVal              moejs.Value
+		srcObj              *moejs.Object
+		alreadySettled      bool
+		settledVal          moejs.Value
+		settledRejected     bool
+		skipNativeThenOnSrc bool
+	)
+
+	if !arg.IsObject() {
+		if !isolate {
+			return popFrameOnSuspend((&awaitCompletion{value: arg, inlineOrigin: true, ownerFrame: frame, origin: origin}).box(rlm))
+		}
+		alreadySettled = true
+		settledVal = arg
+	} else if p := nativePromise(arg); p == nil {
+		res, err := rlm.CallObject(r.promiseResolve, objVal(r.promiseCtor), []moejs.Value{arg})
+		if err != nil {
+			return moejs.Undefined(), err
+		}
+		srcVal = res
+		srcObj = nativePromise(res)
+		if !isolate && srcObj != nil {
+			if st, fv, ok := srcObj.PromiseResult(); ok && st == moejs.PromiseFulfilled {
+				return popFrameOnSuspend((&awaitCompletion{value: fv, inlineOrigin: true, ownerFrame: frame, origin: origin}).box(rlm))
+			}
+		}
+		r.shieldInternalPromise(vm, srcObj)
+	} else {
+		ctorKind, _, ctorDesc := r.lookupProp(vm, p, "constructor")
+		switch ctorKind {
+		case thenPropData:
+			if r.isBuiltinPromiseCtor(ctorDesc.value) {
+				if !isolate {
+					if st, fv, ok := p.PromiseResult(); ok && st == moejs.PromiseFulfilled {
+						return popFrameOnSuspend((&awaitCompletion{value: fv, inlineOrigin: true, ownerFrame: frame, origin: origin}).box(rlm))
+					}
+				}
+				srcVal = arg
+				srcObj = p
+				if !r.isStandardPromiseSpecies() {
+					skipNativeThenOnSrc = true
+				}
+			} else {
+				res, err := rlm.CallObject(r.promiseResolve, objVal(r.promiseCtor), []moejs.Value{arg})
+				if err != nil {
+					return moejs.Undefined(), err
+				}
+				srcVal = res
+				srcObj = nativePromise(res)
+				if !isolate && srcObj != nil {
+					if st, fv, ok := srcObj.PromiseResult(); ok && st == moejs.PromiseFulfilled {
+						return popFrameOnSuspend((&awaitCompletion{value: fv, inlineOrigin: true, ownerFrame: frame, origin: origin}).box(rlm))
+					}
+				}
+				if srcObj != nil && srcObj != p {
+					r.shieldInternalPromise(vm, srcObj)
+				}
+			}
+		case thenPropMissing:
+			res, err := rlm.CallObject(r.promiseResolve, objVal(r.promiseCtor), []moejs.Value{arg})
+			if err != nil {
+				return moejs.Undefined(), err
+			}
+			srcVal = res
+			srcObj = nativePromise(res)
+			if !isolate && srcObj != nil {
+				if st, fv, ok := srcObj.PromiseResult(); ok && st == moejs.PromiseFulfilled {
+					return popFrameOnSuspend((&awaitCompletion{value: fv, inlineOrigin: true, ownerFrame: frame, origin: origin}).box(rlm))
+				}
+			}
+			if srcObj != nil && srcObj != p {
+				r.shieldInternalPromise(vm, srcObj)
+			}
+		case thenPropAccessor, thenPropProxy:
+			// Read constructor ONCE to match ECMAScript PromiseResolve.
+			ctorVal, err := getProp(rlm, p, "constructor")
+			if err != nil {
+				return moejs.Undefined(), err
+			}
+			if r.isBuiltinPromiseCtor(ctorVal) {
+				if !isolate {
+					if st, fv, ok := p.PromiseResult(); ok && st == moejs.PromiseFulfilled {
+						return popFrameOnSuspend((&awaitCompletion{value: fv, inlineOrigin: true, ownerFrame: frame, origin: origin}).box(rlm))
+					}
+				}
+				srcVal = arg
+				srcObj = p
+				skipNativeThenOnSrc = true
+			} else if r.loop.assimilateThenable != nil {
+				res, err := rlm.CallObject(r.loop.assimilateThenable, moejs.Undefined(), []moejs.Value{arg})
+				if err != nil {
+					return moejs.Undefined(), err
+				}
+				srcVal = res
+				srcObj = nativePromise(res)
+				if !isolate && srcObj != nil {
+					if st, fv, ok := srcObj.PromiseResult(); ok && st == moejs.PromiseFulfilled {
+						return popFrameOnSuspend((&awaitCompletion{value: fv, inlineOrigin: true, ownerFrame: frame, origin: origin}).box(rlm))
+					}
+				}
+				if srcObj != nil && srcObj != p {
+					r.shieldInternalPromise(vm, srcObj)
+				}
+			} else {
+				res, err := rlm.CallObject(r.promiseResolve, objVal(r.promiseCtor), []moejs.Value{arg})
+				if err != nil {
+					return moejs.Undefined(), err
+				}
+				srcVal = res
+				srcObj = nativePromise(res)
+			}
+		}
+	}
+
+	wasInitiallySettled := alreadySettled
+	if !wasInitiallySettled && srcObj != nil {
+		if st, res, ok := srcObj.PromiseResult(); ok && st != moejs.PromisePending {
+			wasInitiallySettled = true
+			if skipNativeThenOnSrc {
+				alreadySettled = true
+				settledVal = res
+				settledRejected = (st == moejs.PromiseRejected)
+				if settledRejected {
+					delete(r.rejectionTracker, srcObj)
+				}
+			}
+		}
+	}
+
+	gatedObj, gatedVal := r.newPrivateAwaitPromise(vm)
+
+	var settledOnce bool
+	enqueueGatedSettlement := func(val moejs.Value, rejected bool) {
+		if r.loop.onAwaitObserver != nil {
+			r.loop.onAwaitObserver(origin.id)
+		}
+		if settledOnce || r.loop.IsScopeCanceled(origin.id) {
+			return
+		}
+		settledOnce = true
+		if wasInitiallySettled && !isolate && !r.loop.mayShareBatch() {
+			// Single-turn fast path for synchronously-settled inputs (e.g. an already-
+			// rejected Promise): settle gatedObj inline in the current microtask drain
+			// to preserve exact native FIFO ordering relative to sibling .then() chains,
+			// using a single-use frame-bound awaitCompletion cleared synchronously on exit.
+			boxed := (&awaitCompletion{value: val, rejected: rejected, inlineOrigin: true, ownerFrame: frame, origin: origin}).box(rlm)
+			_ = rlm.SettlePromise(gatedObj, boxed, false)
+			return
+		}
+		r.loop.enqueueAwaitJobWithRoots(func(vm *moejs.Runtime) {
+			if r.loop.IsScopeCanceled(origin.id) {
+				return
+			}
+			rm := vm.Realm()
+			r.loop.withAsyncScope(origin, func() {
+				if r.loop.currentScopeCanceled() {
+					return
+				}
+				// Queue a post-resumption sentinel microtask via MoeJS's native
+				// queueMicrotask right after settling gatedObj in pure Go while
+				// HoldJobs is active. Because gatedObj is a HostPromise (zero
+				// user JS runs during SettlePromise) and the job queue is empty
+				// at awaitJob entry, this guarantees strict FIFO order
+				// [af, ..., clearFn] without touching Promise.prototype /
+				// Symbol.species / globalThis.queueMicrotask:
+				//   1. af resumes with l.execScope == origin.
+				//   2. clearFn runs next and clears l.execScope to unattributed ({}).
+				//   3. Any untracked dynamic eval/Function microtask woken by af
+				//      (or by a user .then on gatedObj) runs after clearFn with
+				//      unattributed scope.
+				clearFn := makeHostFunc(rm, "awaitExit", 0, func(_ *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
+					r.loop.clearExecScopeForDrain()
+					return moejs.Undefined(), nil
+				})
+
+				rm.HoldJobs()
+				var err error
+				if checksResume {
+					err = rm.SettlePromise(gatedObj, (&awaitCompletion{value: val, rejected: rejected}).box(rm), false)
+				} else if rejected {
+					err = rm.SettlePromise(gatedObj, val, true)
+				} else {
+					err = r.settleResolvedAwaitValue(vm, gatedObj, val)
+				}
+				var qErr error
+				if err == nil {
+					if r.loop.nativeQueueMicrotask != nil {
+						_, qErr = rm.CallObject(r.loop.nativeQueueMicrotask, moejs.Undefined(), []moejs.Value{objVal(clearFn)})
+					} else if r.loop.resolvedZero != nil {
+						_, qErr = rm.CallObject(r.promiseThen, objVal(r.loop.resolvedZero), []moejs.Value{objVal(clearFn), objVal(clearFn)})
+					}
+				}
+				if err != nil || qErr != nil {
+					// Never drain microtasks with origin still active if settling
+					// or attaching awaitExit failed.
+					r.loop.clearExecScopeForDrain()
+				}
+				if err == nil {
+					err = qErr
+				}
+				drainStackBase := len(r.loop.asyncStack)
+				err = rm.ReleaseJobs(err)
+				if len(r.loop.asyncStack) > drainStackBase {
+					r.loop.restoreScopeOnExit(drainStackBase, asyncScope{}, 0, 0)
+				}
+				if err != nil && !isSoftInterrupt(err) {
+					r.reportAsyncError(origin.id, err)
+				}
+			})
+		}, val, objVal(gatedObj))
+	}
+
+	if alreadySettled {
+		tickSrc := objVal(r.loop.resolvedZero)
+		if r.loop.resolvedZero == nil {
+			p, res, _ := vm.NewPromise()
+			_ = res(moejs.Undefined())
+			r.shieldInternalPromise(vm, nativePromise(p))
+			tickSrc = p
+		}
+		val, rej := settledVal, settledRejected
+		okCb := makeHostFunc(rlm, "awaitReady", 1, func(_ *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
+			enqueueGatedSettlement(val, rej)
+			return moejs.Undefined(), nil
+		})
+		if _, err := r.subscribeTracked(rlm, moejs.Undefined(), []moejs.Value{tickSrc, objVal(okCb), moejs.Undefined()}); err != nil {
+			return moejs.Undefined(), err
+		}
+		return popFrameOnSuspend(gatedVal)
+	}
+
+	if srcObj == nil {
+		return popFrameOnSuspend(arg)
+	}
+
+	if skipNativeThenOnSrc {
+		// Pending ClassPromise with custom constructor accessor or mutated
+		// Promise[Symbol.species]: observe via pendingSubs (strongly pinned until
+		// settled/canceled) without invoking native promiseThen (which would
+		// trigger an extra constructor/species read).
+		var directSub *pendingReaction
+		directSub = r.loop.registerDirectObserver(srcObj, origin, func(val moejs.Value, rejected bool) {
+			if !r.loop.claimReactionExecution(directSub) {
+				return
+			}
+			if rejected {
+				delete(r.rejectionTracker, srcObj)
+			}
+			enqueueGatedSettlement(val, rejected)
+		})
+		return popFrameOnSuspend(gatedVal)
+	}
+
+	okCb := makeHostFunc(rlm, "awaitOk", 1, func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		enqueueGatedSettlement(moejs.Arg(args, 0), false)
+		return moejs.Undefined(), nil
+	})
+	failCb := makeHostFunc(rlm, "awaitFail", 1, func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		enqueueGatedSettlement(moejs.Arg(args, 0), true)
+		return moejs.Undefined(), nil
+	})
+	if _, err := r.subscribeTracked(rlm, moejs.Undefined(), []moejs.Value{srcVal, objVal(okCb), objVal(failCb)}); err != nil {
+		return moejs.Undefined(), err
+	}
+	return popFrameOnSuspend(gatedVal)
 }

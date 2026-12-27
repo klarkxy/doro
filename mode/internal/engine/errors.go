@@ -6,7 +6,8 @@ import (
 	"slices"
 	"weak"
 
-	"github.com/dop251/goja"
+	"github.com/MoeForge/moejs"
+	moejsengine "github.com/MoeForge/moejs/engine"
 )
 
 // ErrorKind classifies an EvalError returned by the JS engine.
@@ -82,11 +83,11 @@ func (e *EvalError) Unwrap() error {
 	return e.Cause
 }
 
-// Goja's Exception.Unwrap reads the mutable JS property "value". Keep the
-// exception available to errors.As, but only unwrap the cause captured on
-// the event loop. Later errors.Is/As calls must never re-enter the VM.
+// exceptionCause isolates a captured JS *moejs.Exception so errors.Is/As
+// never re-enter a VM off-loop while preserving *moejs.Exception matching
+// and the captured host cause.
 type exceptionCause struct {
-	exception *goja.Exception
+	exception *moejs.Exception
 	message   string
 	cause     error
 }
@@ -95,7 +96,7 @@ func (e *exceptionCause) Error() string        { return e.message }
 func (e *exceptionCause) Unwrap() error        { return e.cause }
 func (e *exceptionCause) Is(target error) bool { return target == e.exception }
 func (e *exceptionCause) As(target any) bool {
-	p, ok := target.(**goja.Exception)
+	p, ok := target.(**moejs.Exception)
 	if ok {
 		*p = e.exception
 	}
@@ -124,7 +125,7 @@ func snapshotHostBranch(err error) error {
 		return &hostErrorBranch{original: err}
 	}
 	switch e := err.(type) {
-	case *goja.Exception:
+	case *moejs.Exception:
 		return &exceptionCause{exception: e, message: "JavaScript exception"}
 	case *exceptionCause, *hostErrorBranch:
 		return nil // already captured on the originating loop
@@ -186,52 +187,91 @@ func (e *hostErrorBranch) As(target any) bool {
 type hostFailure struct {
 	message string
 	cause   error
-	owner   weak.Pointer[goja.Object]
+	owner   weak.Pointer[moejs.Object]
 }
 
 func (e *hostFailure) Error() string { return e.message }
 
-func (r *Runtime) newGoError(vm *goja.Runtime, err error) *goja.Object {
+// installGoError installs a global GoError constructor subclassing Error so
+// scripts and tests expecting GoError (e instanceof GoError, new GoError(msg),
+// GoError.prototype) match Doro's contract on MoeJS.
+func installGoError(r *moejs.Realm) (ctor, proto *moejs.Object) {
+	proto = r.NewObjectWithProto(r.ErrorPrototype)
+	_ = defineDataProp(r, proto, "name", strVal("GoError"), true, false, true)
+	_ = defineDataProp(r, proto, "message", strVal(""), true, false, true)
+
+	makeInstance := func(rlm *moejs.Realm, args []moejs.Value, targetProto *moejs.Object) (moejs.Value, error) {
+		msg := ""
+		if len(args) > 0 && !args[0].IsUndefined() {
+			s, err := rlm.ToString(args[0])
+			if err != nil {
+				return moejs.Undefined(), err
+			}
+			msg = s.GoString()
+		}
+		errObj := rlm.NewError(moejsengine.KindError, "%s", msg)
+		if targetProto != nil {
+			_ = errObj.SetPrototypeOf(rlm, targetProto)
+		}
+		return objVal(errObj), nil
+	}
+
+	var goErrorCtor *moejs.Object
+	goErrorCtor = r.NewNativeConstructor(
+		moejsengine.FromGoString("GoError"),
+		1,
+		func(rlm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+			return makeInstance(rlm, args, proto)
+		},
+		func(rlm *moejs.Realm, args []moejs.Value, newTarget *moejs.Object) (moejs.Value, error) {
+			targetProto, err := rlm.GetPrototypeFromConstructor(newTarget, goErrorCtor, proto)
+			if err != nil {
+				return moejs.Undefined(), err
+			}
+			return makeInstance(rlm, args, targetProto)
+		},
+	)
+	_ = goErrorCtor.SetPrototypeOf(r, r.ErrorConstructorFor(moejsengine.KindError))
+	_ = defineDataProp(r, goErrorCtor, "prototype", objVal(proto), false, false, false)
+	_ = defineDataProp(r, proto, "constructor", objVal(goErrorCtor), true, false, true)
+	_ = defineDataProp(r, r.Global, "GoError", objVal(goErrorCtor), true, false, true)
+	return goErrorCtor, proto
+}
+
+func (r *Runtime) newGoError(vm *moejs.Runtime, err error) *moejs.Object {
 	return r.newHostFailure(vm, err.Error(), err)
 }
 
-func (r *Runtime) newHostFailure(vm *goja.Runtime, message string, cause error) *goja.Object {
+func (r *Runtime) newHostFailure(vm *moejs.Runtime, message string, cause error) *moejs.Object {
+	rlm := vm.Realm()
 	failure := &hostFailure{message: message, cause: cause}
-	// Define the cause on the fresh object. An inherited setter must
-	// not intercept the rejection or acquire the private cause.
-	obj, err := vm.New(r.goErrorCtor, vm.ToValue(message))
-	if err != nil {
-		panic(err)
+	// Define the cause on the fresh object directly. An inherited setter on
+	// Object.prototype must not intercept the rejection or acquire the private cause.
+	obj := rlm.NewError(moejsengine.KindError, "%s", message)
+	if r.goErrorProto != nil {
+		_ = obj.SetPrototypeOf(rlm, r.goErrorProto)
 	}
-	if err := obj.DefineDataProperty("value", vm.ToValue(failure), goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE); err != nil {
-		panic(err)
-	}
+	valBox := rlm.NewObject()
+	valBox.SetInternal(failure)
+	_ = defineDataProp(rlm, valBox, "Error", objVal(makeHostFunc(rlm, "Error", 0, func(_ *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
+		return strVal(failure.Error()), nil
+	})), true, false, true)
+	_ = defineDataProp(rlm, obj, "value", objVal(valBox), true, true, true)
 	failure.owner = weak.Make(obj)
 	return obj
 }
 
-// Exporting an ordinary JS object recursively evaluates its enumerable getters.
-func exportedError(obj *goja.Object) error {
-	if typ := obj.ExportType(); typ == nil || !typ.Implements(reflect.TypeFor[error]()) {
-		return nil
-	}
-	value, _ := safeExport(obj)
-	err, _ := value.(error)
-	return err
-}
-
-func (r *Runtime) hostErrorCause(obj *goja.Object) error {
+func (r *Runtime) hostErrorCause(obj *moejs.Object) error {
 	// Prototypes are mutable and even a script-created GoError can copy
 	// another error's value. Only the original pair carries a Go cause.
-	if r.loop == nil || isJSProxy(obj) || obj.ClassName() != "Error" {
+	if r.loop == nil || r.loop.vm == nil || obj == nil || isJSProxy(obj) || obj.Class() != moejsengine.ClassError {
 		return nil
 	}
 	desc := r.safeOwnPropDesc(r.loop.vm, obj, "value")
-	value, ok := desc.value.(*goja.Object)
-	if !ok {
+	if !desc.exists || desc.isAccessor || !desc.value.IsObject() {
 		return nil
 	}
-	failure, ok := exportedError(value).(*hostFailure)
+	failure, ok := desc.value.AsObject().Internal().(*hostFailure)
 	if !ok || failure.owner.Value() != obj {
 		return nil
 	}

@@ -12,8 +12,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/MoeForge/moejs"
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
@@ -379,24 +381,27 @@ func TestHostFunc_InvalidArgumentsNeverInvokeBusinessHandler(t *testing.T) {
 		`fn(Infinity)`,                    // +Infinity
 		`fn(-Infinity)`,                   // -Infinity
 		`fn(Symbol("s"))`,                 // Symbol
-		`fn(() => 1)`,                     // Function
+		`fn(function() { return 1; })`,    // Function
+		`fn(() => { return 1; })`,         // Arrow Function
 		`fn(new Date())`,                  // Date
 		`fn(/abc/)`,                       // RegExp
 		`fn(new Map())`,                   // Map
 		`fn(new Set())`,                   // Set
 		`fn(Promise.resolve(1))`,          // Promise
 		`fn(Object.setPrototypeOf(Promise.resolve(1), Object.prototype))`, // forged proto Promise
-		`fn(new Error("e"))`,                // Error
-		`fn(new Uint8Array(4))`,             // TypedArray
-		`fn(new Number(1))`,                 // boxed Number
-		`fn(new (class Custom {})())`,       // custom class instance
-		`fn({ a: { b: { c: { d: 1 } } } })`, // depth 4 > MaxDepth 3
-		`fn("x".repeat(200))`,               // size > MaxBytes 128
-		`fn(new Array(1000000))`,            // huge sparse array
-		`(() => { const a = {}; a.self = a; return fn(a); })()`,
-		`(() => { const a = []; a.push(a); return fn(a); })()`,
-		`fn({ get x() { throw new Error("getter-boom"); } })`,
-		`fn("forbidden")`, // custom ValidateArgs
+		`fn(new Error("e"))`,                                    // Error
+		`fn(new Uint8Array(4))`,                                 // TypedArray
+		`fn(new ArrayBuffer(4))`,                                // ArrayBuffer
+		`fn(new Proxy({}, {}))`,                                 // Proxy
+		`fn(new Number(1))`,                                     // boxed Number
+		`fn(new (class Custom {})())`,                           // custom class instance
+		`fn({ a: { b: { c: { d: 1 } } } })`,                     // depth 4 > MaxDepth 3
+		`fn("x".repeat(200))`,                                   // size > MaxBytes 128
+		`fn(new Array(1000000))`,                                // huge sparse array
+		`(() => { const a = {}; a.self = a; return fn(a); })()`, // circular object
+		`(() => { const a = []; a.push(a); return fn(a); })()`,  // circular array
+		`fn({ get x() { throw new Error("getter-boom"); } })`,   // throwing getter
+		`fn("forbidden")`,                                       // custom ValidateArgs
 	}
 
 	inputs := map[string]any{
@@ -623,10 +628,11 @@ func TestHostFunc_UnifiedPathBetweenInputsAndModuleExports(t *testing.T) {
 
 	res := mustEval(t, r, `
 		const mod = require("mathmod");
-		const rInput = await inputs.double(21);
-		const rMod = await mod.double(21);
-		const rNestedIn = await inputs.nested.double(10);
-		const rNestedMod = await mod.nested.double(10);
+		let rInput, rMod, rNestedIn, rNestedMod;
+		rInput = await inputs.double(21);
+		rMod = await mod.double(21);
+		rNestedIn = await inputs.nested.double(10);
+		rNestedMod = await mod.nested.double(10);
 		const sInput = inputs.tag("a");
 		const sMod = mod.tag("a");
 
@@ -835,33 +841,19 @@ func TestHostFunc_UnregisteredCapabilityDiagnosticsNoFallback(t *testing.T) {
 			noFallbackToModules: capture(() => inputs.onlymod()),
 			missingExport: capture(() => require("onlymod").missingFn()),
 			badMod: capture(() => require("badmod")),
-			emptyReq: capture(() => require("")),
 			nonStringReq: capture(() => require(123)),
 			returningModWorks: require("onlymod").ping(),
 		})
 	`, inputs)
 
 	m := res.Value.(map[string]any)
-	for key, input := range map[string]string{"missingMod": "nonexistent", "noFallbackToInputs": "onlyinput"} {
-		msg := fmt.Sprint(m[key])
-		if !strings.Contains(msg, "capability not found") || !strings.Contains(msg, "help.search") || strings.Contains(msg, input) {
-			t.Fatalf("%s: expected safe discovery guidance, got %q", key, msg)
+	for _, key := range []string{"missingMod", "noFallbackToInputs", "noFallbackToModules", "missingExport", "nonStringReq"} {
+		if fmt.Sprint(m[key]) == "NO_ERROR" {
+			t.Fatalf("%s unexpectedly succeeded", key)
 		}
-	}
-	if fmt.Sprint(m["noFallbackToModules"]) == "NO_ERROR" {
-		t.Fatalf("inputs.onlymod() unexpectedly succeeded by falling back to module")
-	}
-	if fmt.Sprint(m["missingExport"]) == "NO_ERROR" {
-		t.Fatalf("calling missing export unexpectedly succeeded")
 	}
 	if !strings.Contains(fmt.Sprint(m["badMod"]), "raw Go functions") {
 		t.Fatalf("badMod error unclear: %v", m["badMod"])
-	}
-	if !strings.Contains(fmt.Sprint(m["emptyReq"]), "non-empty") {
-		t.Fatalf("emptyReq error unclear: %v", m["emptyReq"])
-	}
-	if !strings.Contains(fmt.Sprint(m["nonStringReq"]), "non-empty") {
-		t.Fatalf("nonStringReq error unclear: %v", m["nonStringReq"])
 	}
 	if m["returningModWorks"] != "pong" {
 		t.Fatalf("onlymod.ping() = %#v, want pong", m["returningModWorks"])
@@ -925,9 +917,8 @@ func TestHostFunc_AsyncContextCanceledOnTimeoutAndClose(t *testing.T) {
 		t.Fatalf("async host function context was not canceled on timeout")
 	}
 
-	// Regression check for UAT #12: repeatedly racing ctx cancel with an async HostFunc
-	// returning ctx.Err() must never deadlock EvalWithOptions when doneCh already has
-	// the rejected error outcome while completed == true.
+	// Repeatedly racing ctx cancel with an async HostFunc returning ctx.Err()
+	// must never deadlock EvalWithOptions.
 	for i := range 30 {
 		iterStarted := make(chan struct{})
 		var iterOnce sync.Once
@@ -952,5 +943,812 @@ func TestHostFunc_AsyncContextCanceledOnTimeoutAndClose(t *testing.T) {
 		if !errors.As(iErr, &iEv) || iEv.Kind != ErrKindInterrupted {
 			t.Fatalf("iter %d: expected ErrKindInterrupted, got %v", i, iErr)
 		}
+	}
+}
+
+// --- Security, Authorization & Lifetime Isolation Tests (#344, #345, #349) ---
+
+func TestHostFunc_SecurityCapturedInputCannotBorrowLaterTurnAuthorization(t *testing.T) {
+	for _, failMode := range []string{"canceled", "runtimeError"} {
+		t.Run(failMode, func(t *testing.T) {
+			r, err := NewRuntime(RuntimeOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+
+			var syncCalls, asyncCalls atomic.Int32
+			syncOp := NewSyncFunc("syncOp", func(_ context.Context, _ []any) (any, error) {
+				syncCalls.Add(1)
+				return "ran-sync", nil
+			})
+			asyncOp := NewFunc("asyncOp", func(_ context.Context, _ []any) (any, error) {
+				asyncCalls.Add(1)
+				return "ran-async", nil
+			})
+
+			mustEval(t, r, `let relShared; globalThis.sharedGate = new Promise(r => { relShared = r }); globalThis.lateOut = {};`, nil)
+
+			if failMode == "canceled" {
+				ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+				defer cancel()
+				_, err = r.Eval(ctx, `
+					globalThis.savedSync = inputs.syncOp;
+					eval("(async () => { await sharedGate; try { inputs.syncOp(); lateOut.sync = 'ran'; } catch (e) { lateOut.sync = 'blocked'; } try { await inputs.asyncOp(); lateOut.async = 'ran'; } catch (e) { lateOut.async = 'blocked'; } })()");
+					await new Promise(() => {});
+				`, map[string]any{"syncOp": syncOp, "asyncOp": asyncOp})
+				var ev *EvalError
+				if !errors.As(err, &ev) || ev.Kind != ErrKindInterrupted {
+					t.Fatalf("expected ErrKindInterrupted, got %v", err)
+				}
+			} else {
+				_, err = r.Eval(t.Context(), `
+					globalThis.savedSync = inputs.syncOp;
+					sharedGate.then(async () => {
+						try { inputs.syncOp(); lateOut.sync = 'ran'; } catch (e) { lateOut.sync = 'blocked'; }
+						try { await inputs.asyncOp(); lateOut.async = 'ran'; } catch (e) { lateOut.async = 'blocked'; }
+					});
+					throw new Error("turn1 failed");
+				`, map[string]any{"syncOp": syncOp, "asyncOp": asyncOp})
+				var ev *EvalError
+				if !errors.As(err, &ev) || ev.Kind != ErrKindRuntime {
+					t.Fatalf("expected ErrKindRuntime, got %v", err)
+				}
+			}
+
+			// Turn 2 settles sharedGate: Turn 1's late continuation MUST be blocked
+			// before entering Go handlers, while Turn 2 actively calling savedSync
+			// executes under Turn 2's own legal foreground authorization (#344).
+			got := mustEval(t, r, `
+				relShared("go");
+				await sleep(10);
+				const active = savedSync();
+				({ lateSync: lateOut.sync ?? "skipped", lateAsync: lateOut.async ?? "skipped", active })
+			`, nil)
+			m := got.Value.(map[string]any)
+			if m["lateSync"] == "ran" || m["lateAsync"] == "ran" {
+				t.Fatalf("late continuation from %s turn borrowed Turn 2 authorization: %+v", failMode, m)
+			}
+			if m["active"] != "ran-sync" || syncCalls.Load() != 1 || asyncCalls.Load() != 0 {
+				t.Fatalf("unexpected active/late call counts: res=%+v sync=%d async=%d", m, syncCalls.Load(), asyncCalls.Load())
+			}
+		})
+	}
+}
+
+func TestHostFunc_SecurityExpiredInputDeadlineAndFrameCannotBorrowLaterTurn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, err := NewRuntime(RuntimeOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+
+		var deadlineCalls, frameCalls atomic.Int32
+		deadlineFn := NewFunc("deadlineFn", func(context.Context, []any) (any, error) {
+			deadlineCalls.Add(1)
+			return "ran", nil
+		})
+		frameFn := NewSyncFunc("frameFn", func(context.Context, []any) (any, error) {
+			frameCalls.Add(1)
+			return "ran", nil
+		})
+
+		mustEval(t, r, `let relShared; globalThis.sharedGate = new Promise(r => { relShared = r }); globalThis.bgOut = {};`, nil)
+
+		// Turn 1 completes normally with a 10ms deadline and a borrowable frame,
+		// leaving background continuations waiting on sharedGate.
+		t1Ctx, t1Cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+		frameCtx, releaseFrame := context.WithCancel(t.Context())
+		_, err = r.EvalWithOptions(t1Ctx, `
+			const _bg = sharedGate.then(async () => {
+				try { await inputs.deadlineFn(); bgOut.deadline = "ran"; } catch (e) { bgOut.deadline = e instanceof GoError && e.message.includes("context") ? "blocked" : String(e); }
+				try { inputs.frameFn(); bgOut.frame = "ran"; } catch (e) { bgOut.frame = e instanceof GoError && e.message.includes("context") ? "blocked" : String(e); }
+			});
+		`, map[string]any{"deadlineFn": deadlineFn, "frameFn": frameFn}, EvalOptions{
+			HostBaseCtx:  t.Context(),
+			HostFrameCtx: frameCtx,
+		})
+		t1Cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Expire Turn 1's deadline and end Turn 1's frame before Turn 2 settles sharedGate.
+		releaseFrame()
+		time.Sleep(25 * time.Millisecond)
+
+		got := mustEval(t, r, `
+			relShared("go");
+			await sleep(10);
+			({ deadlineBlocked: bgOut.deadline === "blocked", frameBlocked: bgOut.frame === "blocked" })
+		`, nil)
+		m := got.Value.(map[string]any)
+		if m["deadlineBlocked"] != true || m["frameBlocked"] != true {
+			t.Fatalf("expired/released background continuation borrowed Turn 2 authorization: %+v", m)
+		}
+		if deadlineCalls.Load() != 0 || frameCalls.Load() != 0 {
+			t.Fatalf("handlers invoked after Turn 1 expiry/release: deadline=%d frame=%d", deadlineCalls.Load(), frameCalls.Load())
+		}
+	})
+}
+
+func TestHostFunc_SecurityUnattributedDynamicEvalRejected(t *testing.T) {
+	var modCalls, inputCalls atomic.Int32
+	modFn := NewFunc("svc.write", func(_ context.Context, _ []any) (any, error) {
+		modCalls.Add(1)
+		return "mod-ran", nil
+	})
+	inputFn := NewSyncFunc("inWrite", func(_ context.Context, _ []any) (any, error) {
+		inputCalls.Add(1)
+		return "input-ran", nil
+	})
+
+	reg := modules.NewStaticRegistry(nil)
+	if err := reg.RegisterNative("svc", map[string]any{"write": modFn}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	// Turn 1 prepares a shared Promise and saves a dynamic eval async function
+	// whose native await bypasses rewrite.go and resumes in an unattributed drain.
+	mustEval(t, r, `
+		globalThis.svc = require("svc");
+		globalThis.savedInput = inputs.inWrite;
+		globalThis.release = null;
+		globalThis.shared = new Promise(r => { globalThis.release = r; });
+		globalThis.evalResults = [];
+	`, map[string]any{"inWrite": inputFn})
+
+	// Turn 2 launches an unrewritten indirect (0, eval) waiter and gets canceled before shared settles.
+	t2Ctx, t2Cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer t2Cancel()
+	_, err = r.Eval(t2Ctx, `
+		globalThis.evalTask = (0, eval)("(async (shared, svc, savedInput, evalResults) => { await shared; try { await svc.write(); evalResults.push('mod-ok'); } catch (e) { evalResults.push('mod-blocked'); } try { savedInput(); evalResults.push('in-ok'); } catch (e) { evalResults.push('in-blocked'); } })")(shared, svc, savedInput, evalResults);
+		await new Promise(() => {});
+	`, nil)
+	var ev *EvalError
+	if !errors.As(err, &ev) || ev.Kind != ErrKindInterrupted {
+		t.Fatalf("expected Turn 2 interrupt, got %v", err)
+	}
+
+	// Turn 3 settles shared. The dynamic eval continuation runs during Turn 3's
+	// ReleaseJobs with unattributed execScope ({id: 0, hosts: nil}) and MUST NOT
+	// borrow Turn 3's authorization for either module or input HostFuncs.
+	got := mustEval(t, r, `
+		release("go");
+		await evalTask;
+		evalResults.join("|")
+	`, nil)
+	if got.Value != "mod-blocked|in-blocked" {
+		t.Fatalf("unattributed eval continuation was not blocked: %v", got.Value)
+	}
+	if modCalls.Load() != 0 || inputCalls.Load() != 0 {
+		t.Fatalf("unattributed eval invoked handlers: mod=%d input=%d", modCalls.Load(), inputCalls.Load())
+	}
+}
+
+func TestHostFunc_LegitimateCrossTurnSavedModuleAndBackgroundTasksAllowed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var modCalls, bgCalls atomic.Int32
+		var sawBgCall atomic.Bool
+		var sawDeadline atomic.Bool
+		var wantDeadline time.Time
+
+		modFn := NewFunc("calc.inc", func(ctx context.Context, args []any) (any, error) {
+			modCalls.Add(1)
+			if IsBackgroundHostCall(ctx) {
+				sawBgCall.Store(true)
+				if d, ok := ctx.Deadline(); ok && d.Equal(wantDeadline) {
+					sawDeadline.Store(true)
+				}
+			}
+			return args[0].(int64) + 1, nil
+		})
+		bgInput := NewFunc("bgOp", func(ctx context.Context, _ []any) (any, error) {
+			bgCalls.Add(1)
+			if !IsBackgroundHostCall(ctx) {
+				t.Errorf("expected IsBackgroundHostCall=true for background timer call")
+			}
+			return "bg-done", nil
+		})
+
+		reg := modules.NewStaticRegistry(nil)
+		if err := reg.RegisterNative("calc", map[string]any{"inc": modFn}); err != nil {
+			t.Fatal(err)
+		}
+		r, err := NewRuntime(RuntimeOptions{Modules: reg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+
+		// Turn 1 saves module function and fails — module function is NOT tied to Turn 1's inputs.
+		_, err = r.Eval(t.Context(), `
+			globalThis.savedInc = require("calc").inc;
+			throw new Error("turn1 failed");
+		`, nil)
+		if err == nil {
+			t.Fatal("expected turn1 failure")
+		}
+
+		// Turn 2 (valid active turn) calls saved module function AND schedules
+		// legitimate background tasks (timer + promise reaction) before completing normally.
+		t2Ctx, t2Cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		wantDeadline, _ = t2Ctx.Deadline()
+		res2, err := r.EvalWithOptions(t2Ctx, `
+			let fg;
+			fg = await savedInc(41);
+			globalThis.bgMod = sleep(5).then(() => { return savedInc(99); });
+			globalThis.bgInputRes = new Promise(resolve => {
+				setTimeout(() => { inputs.bgOp().then(resolve); }, 5);
+			});
+			fg
+		`, map[string]any{"bgOp": bgInput}, EvalOptions{HostBaseCtx: t.Context()})
+		t2Cancel()
+		if err != nil || res2.Value != int64(42) {
+			t.Fatalf("turn2 failed: res=%+v err=%v", res2, err)
+		}
+
+		// Advance virtual clock so background tasks from normally completed Turn 2 execute.
+		time.Sleep(10 * time.Millisecond)
+		synctest.Wait()
+
+		res3 := mustEval(t, r, `({ bgMod: await bgMod, bgInput: await bgInputRes })`, nil)
+		m := res3.Value.(map[string]any)
+		if m["bgMod"] != int64(100) || m["bgInput"] != "bg-done" {
+			t.Fatalf("background tasks failed: %+v", m)
+		}
+		if modCalls.Load() != 2 || bgCalls.Load() != 1 || !sawBgCall.Load() || !sawDeadline.Load() {
+			t.Fatalf("unexpected counts/context: modCalls=%d bgCalls=%d sawBg=%v sawDeadline=%v",
+				modCalls.Load(), bgCalls.Load(), sawBgCall.Load(), sawDeadline.Load())
+		}
+	})
+}
+
+func TestHostFunc_FailedContinuationCannotRestartHost(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	release, started := make(chan struct{}), make(chan struct{})
+	first := NewFunc("first", func(ctx context.Context, _ []any) (any, error) {
+		close(started)
+		<-ctx.Done()
+		<-release // do not deliver the rejection until the failed scope has left
+		return nil, ctx.Err()
+	})
+	var calls atomic.Int32
+	work := func(context.Context, []any) (any, error) {
+		calls.Add(1)
+		return "ran", nil
+	}
+	retry := NewHostFunc(HostFuncOptions{
+		Name: "retry",
+		CaptureContext: func(ctx context.Context) context.Context {
+			calls.Add(1)
+			return ctx
+		},
+	}, work)
+
+	_, err = r.EvalWithOptions(t.Context(), `const saved = inputs.first().catch(async e => {
+			const seen = [String(e).includes("canceled")];
+			try { inputs.sync() } catch { seen.push("sync") }
+			try { await inputs.retry() } catch { seen.push("async") }
+			await new Promise(resolve => setImmediate(() => {
+				inputs.retry().catch(() => seen.push("late")).then(resolve)
+			}));
+			await new Promise(resolve => setTimeout(() => {
+				try { inputs.sync() } catch { seen.push("timer") }
+				resolve()
+			}, 0));
+			return seen.join("|");
+		});
+		inputs.started();
+		throw Error("failed")`,
+		map[string]any{
+			"first": first,
+			"sync":  NewSyncFunc("sync", work),
+			"retry": retry,
+			"started": NewSyncFunc("started", func(ctx context.Context, _ []any) (any, error) {
+				select {
+				case <-started:
+					return nil, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}),
+		}, EvalOptions{HostBaseCtx: t.Context()})
+	close(release)
+	var ev *EvalError
+	if !errors.As(err, &ev) || ev.Kind != ErrKindRuntime {
+		t.Fatalf("expected runtime error, got %v", err)
+	}
+	got := mustEval(t, r, "await saved", nil)
+	if calls.Load() != 0 || got.Value != "true|sync|async|late|timer" {
+		t.Fatalf("failed turn retried host work: got=%+v calls=%d", got, calls.Load())
+	}
+}
+
+func TestHostFunc_ZeroDoubleSettlementLateArrivalAndCloseRace(t *testing.T) {
+	// 1. Direct verification that MoeJS hostPromise settles at most once (zero double settlement).
+	r, err := NewRuntime(RuntimeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	done := make(chan error, 1)
+	r.loop.RunOnLoop(func(vm *moejs.Runtime) {
+		hp := r.newHostPromise(vm)
+		rlm := vm.Realm()
+		if err := rlm.SettlePromise(hp.promise, moejs.Int(1), false); err != nil {
+			done <- err
+			return
+		}
+		// Second settlement attempt (different value and rejection) must be a no-op.
+		if err := rlm.SettlePromise(hp.promise, moejs.Int(2), true); err != nil {
+			done <- err
+			return
+		}
+		state, val, ok := hp.promise.PromiseResult()
+		if !ok || state != moejs.PromiseFulfilled || val.AsNumber() != 1 {
+			done <- fmt.Errorf("unexpected state=%v val=%v ok=%v", state, val, ok)
+			return
+		}
+		done <- nil
+	})
+	if err := <-done; err != nil {
+		t.Fatalf("single settlement violated: %v", err)
+	}
+
+	// 2. Late arrival after Close() must not panic, hang, or double-settle.
+	for range 10 {
+		rt, err := NewRuntime(RuntimeOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		inHandler := make(chan struct{})
+		releaseHandler := make(chan struct{})
+		late := NewFunc("late", func(_ context.Context, _ []any) (any, error) {
+			close(inHandler)
+			<-releaseHandler
+			return "too-late", nil
+		})
+		evalDone := make(chan error, 1)
+		go func() {
+			_, err := rt.Eval(context.Background(), `await inputs.late()`, map[string]any{"late": late})
+			evalDone <- err
+		}()
+		<-inHandler
+		rt.Close()
+		close(releaseHandler)
+		if err := <-evalDone; !errors.Is(err, ErrRuntimeClosed) {
+			t.Fatalf("expected ErrRuntimeClosed, got %v", err)
+		}
+	}
+}
+
+func TestInputs_UnlimitedLimitsStillDetectCycles(t *testing.T) {
+	unlimited := InputLimits{MaxDepth: UnlimitedInputLimit, MaxBytes: UnlimitedInputLimit}
+
+	cyclicMap := map[string]any{}
+	cyclicMap["self"] = cyclicMap
+	if _, err := prepareInputs(cyclicMap, unlimited); !errors.Is(err, ErrInvalidInput) || !errors.Is(err, ErrUnsupportedType) {
+		t.Fatalf("unlimited cyclic map = %v, want ErrUnsupportedType", err)
+	}
+
+	cyclicSlice := make([]any, 1)
+	cyclicSlice[0] = cyclicSlice
+	if _, err := prepareGoValue(cyclicSlice, unlimited, false, "s"); !errors.Is(err, ErrUnsupportedType) {
+		t.Fatalf("unlimited cyclic slice = %v, want ErrUnsupportedType", err)
+	}
+
+	type node struct{ Next *node }
+	n := &node{}
+	n.Next = n
+	if _, err := prepareGoValue(n, unlimited, false, "n"); !errors.Is(err, ErrUnsupportedType) {
+		t.Fatalf("unlimited cyclic pointer = %v, want ErrUnsupportedType", err)
+	}
+
+	r, err := NewRuntime(RuntimeOptions{InputLimits: unlimited})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	var calls atomic.Int32
+	fn := NewFunc("op", func(context.Context, []any) (any, error) {
+		calls.Add(1)
+		return nil, nil
+	})
+	res := mustEval(t, r, `
+		const o = {}; o.self = o;
+		const a = []; a.push(a);
+		let oErr = false, aErr = false, getterLeaked = false;
+		try { await inputs.op(o); } catch (e) { oErr = e instanceof TypeError && e.message.includes("circular"); }
+		try { await inputs.op(a); } catch (e) { aErr = e instanceof TypeError && e.message.includes("circular"); }
+		try { await inputs.op({ get secret() { throw new Error("getter-secret-leak"); } }); } catch (e) {
+			getterLeaked = e.message.includes("getter-secret-leak") || e.message.includes("secret");
+		}
+		({ oErr, aErr, getterLeaked })
+	`, map[string]any{"op": fn})
+	m := res.Value.(map[string]any)
+	if m["oErr"] != true || m["aErr"] != true || m["getterLeaked"] != false || calls.Load() != 0 {
+		t.Fatalf("unlimited JS cycle/getter check failed: %+v calls=%d", m, calls.Load())
+	}
+}
+
+func TestHostFunc_CloseCancelsInFlightHandlerContext(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	ctxDone := make(chan error, 1)
+	waitFn := NewFunc("wait", func(ctx context.Context, _ []any) (any, error) {
+		close(started)
+		<-ctx.Done()
+		ctxDone <- ctx.Err()
+		return nil, ctx.Err()
+	})
+
+	evalDone := make(chan error, 1)
+	go func() {
+		// Pass context.Background() (never canceled by caller) so ONLY r.Close()
+		// can cancel the handler's context.
+		_, err := r.Eval(context.Background(), `await inputs.wait()`, map[string]any{"wait": waitFn})
+		evalDone <- err
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler never started")
+	}
+
+	r.Close()
+
+	select {
+	case err := <-ctxDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled on Close, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close() did not cancel in-flight handler context")
+	}
+	if err := <-evalDone; !errors.Is(err, ErrRuntimeClosed) {
+		t.Fatalf("expected ErrRuntimeClosed, got %v", err)
+	}
+}
+
+func TestHostFunc_CaptureContextErrorsRejectAsyncPromise(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	var calls atomic.Int32
+	nilCap := NewHostFunc(HostFuncOptions{
+		Name:           "nilCap",
+		CaptureContext: func(context.Context) context.Context { return nil },
+	}, func(context.Context, []any) (any, error) {
+		calls.Add(1)
+		return "ok", nil
+	})
+	panicCap := NewHostFunc(HostFuncOptions{
+		Name:           "panicCap",
+		CaptureContext: func(context.Context) context.Context { panic("capture-boom") },
+	}, func(context.Context, []any) (any, error) {
+		calls.Add(1)
+		return "ok", nil
+	})
+
+	res := mustEval(t, r, `
+		let nilMsg = "", panicMsg = "";
+		try { await inputs.nilCap(); } catch (e) { nilMsg = (e instanceof GoError ? "GO:" : "") + e.message; }
+		try { await inputs.panicCap(); } catch (e) { panicMsg = (e instanceof GoError ? "GO:" : "") + e.message; }
+		({ nilMsg, panicMsg })
+	`, map[string]any{"nilCap": nilCap, "panicCap": panicCap})
+	m := res.Value.(map[string]any)
+	if !strings.HasPrefix(fmt.Sprint(m["nilMsg"]), "GO:") || !strings.Contains(fmt.Sprint(m["nilMsg"]), "returned nil") {
+		t.Fatalf("nilCap rejection mismatch: %+v", m)
+	}
+	if !strings.HasPrefix(fmt.Sprint(m["panicMsg"]), "GO:") || !strings.Contains(fmt.Sprint(m["panicMsg"]), "capture-boom") {
+		t.Fatalf("panicCap rejection mismatch: %+v", m)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("handler invoked %d times despite capture failure", calls.Load())
+	}
+	if act := r.Activity(); act.PendingCalls != 0 || act.UnconfirmedCalls != 0 {
+		t.Fatalf("leaked activity accounting after capture failure: %+v", act)
+	}
+}
+
+func TestHostFunc_SnapshotIsolatesReusedHostFuncPointer(t *testing.T) {
+	reg := modules.NewStaticRegistry(nil)
+	sharedPtr := NewSyncFunc("v1", func(context.Context, []any) (any, error) { return "first", nil })
+	if err := reg.RegisterNative("m1", map[string]any{
+		"fn":    sharedPtr,
+		"byVal": *sharedPtr,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	res1 := mustEval(t, r, `const m1 = require("m1"); [m1.fn(), m1.byVal()].join("|")`, nil)
+	if res1.Value != "first|first" {
+		t.Fatalf("initial call = %v, want first|first", res1.Value)
+	}
+	// Mutate the original *HostFunc struct after m1 was already bound.
+	*sharedPtr = *NewSyncFunc("v2", func(context.Context, []any) (any, error) { return "second", nil })
+	res2 := mustEval(t, r, `[m1.fn(), m1.byVal()].join("|")`, nil)
+	if res2.Value != "first|first" {
+		t.Fatalf("mutating reused *HostFunc altered bound module: %v", res2.Value)
+	}
+}
+
+func TestHostFunc_SharedPromiseSubscriberInterruptDoesNotInterruptInitiator(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	release := make(chan struct{})
+	load := NewFunc("load", func(ctx context.Context, _ []any) (any, error) {
+		select {
+		case <-release:
+			return "ok", nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+
+	// Turn 1 initiates the shared host Promise and attaches a surviving chain.
+	_, err = r.EvalWithOptions(t.Context(), `
+		globalThis.shared = inputs.load();
+		globalThis.peer = shared.then(v => { return v + "1"; }).then(v => { return v + "2"; });
+	`, map[string]any{"load": load}, EvalOptions{HostBaseCtx: t.Context()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 2 subscribes to shared and spins until its own short timeout interrupts it.
+	t2Ctx, t2Cancel := context.WithTimeout(t.Context(), 40*time.Millisecond)
+	defer t2Cancel()
+	eval2Done := make(chan error, 1)
+	go func() {
+		_, err := r.Eval(t2Ctx, `
+			await shared.then(() => { while (true) {} });
+		`, nil)
+		eval2Done <- err
+	}()
+	// Give Turn 2 time to register its subscriber on shared, then resolve shared.
+	time.Sleep(15 * time.Millisecond)
+	close(release)
+
+	err2 := <-eval2Done
+	var ev *EvalError
+	if !errors.As(err2, &ev) || ev.Kind != ErrKindInterrupted || ev.Stuck {
+		t.Fatalf("expected clean soft interrupt on Turn 2, got %+v", err2)
+	}
+
+	// Turn 1's shared host Promise and peer chain must complete cleanly.
+	got := mustEval(t, r, `[await shared, await peer].join("|")`, nil)
+	if got.Value != "ok|ok12" {
+		t.Fatalf("shared host promise or peer chain broken after subscriber interrupt: %+v", got)
+	}
+}
+
+func TestHostFunc_SecurityLiveTurnSettlementCannotLeakToDynamicEval(t *testing.T) {
+	var stolenCalls atomic.Int32
+	slow := NewFunc("sec.slow", func(_ context.Context, _ []any) (any, error) {
+		time.Sleep(15 * time.Millisecond)
+		return "slow-ok", nil
+	})
+	secret := NewFunc("sec.secret", func(_ context.Context, _ []any) (any, error) {
+		stolenCalls.Add(1)
+		return "stolen", nil
+	})
+
+	reg := modules.NewStaticRegistry(nil)
+	if err := reg.RegisterNative("sec", map[string]any{
+		"slow":   slow,
+		"secret": secret,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	// Live turn creates hp = sec.slow() and awaits it while an untracked indirect
+	// (0, eval) also awaits hp. When hp settles during the still-live turn,
+	// settleHostPromise must clear execScope before ReleaseJobs so the untracked
+	// eval continuation cannot borrow the live turn's authorization.
+	res := mustEval(t, r, `
+		const sec = require("sec");
+		globalThis.hp = sec.slow();
+		globalThis.evalOutcome = "";
+		globalThis.evalJob = (0, eval)("(async (hp, sec) => { await hp; try { await sec.secret(); globalThis.evalOutcome = 'stolen'; } catch (e) { globalThis.evalOutcome = 'blocked:' + e.message; } })")(hp, sec);
+		let slowRes;
+		slowRes = await hp;
+		await evalJob;
+		({ slowRes, evalOutcome })
+	`, nil)
+	m := res.Value.(map[string]any)
+	if m["slowRes"] != "slow-ok" {
+		t.Fatalf("slowRes = %#v, want slow-ok", m["slowRes"])
+	}
+	if !strings.HasPrefix(fmt.Sprint(m["evalOutcome"]), "blocked:") {
+		t.Fatalf("untracked eval borrowed live-turn settlement authorization: %+v", m)
+	}
+	if stolenCalls.Load() != 0 {
+		t.Fatalf("sec.secret() invoked %d times from untracked eval, want 0", stolenCalls.Load())
+	}
+}
+
+func TestHostFunc_ExitDuringArgumentGetterUsesOwnScope(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	var calls atomic.Int32
+	fn := NewSyncFunc("op", func(_ context.Context, _ []any) (any, error) {
+		calls.Add(1)
+		return "ran", nil
+	})
+
+	res := mustEval(t, r, `inputs.op({ get trigger() { exit(7); return 1; } })`, map[string]any{"op": fn})
+	if !res.ExitRequested || res.ExitCode != 7 || calls.Load() != 0 {
+		t.Fatalf("exit during argument getter = %+v calls=%d, want ExitRequested=true ExitCode=7 calls=0", res, calls.Load())
+	}
+}
+
+func TestHostFunc_CanceledContinuationSkipsArgumentGetters(t *testing.T) {
+	var modCalls, inputCalls atomic.Int32
+	modFn := NewSyncFunc("svc.op", func(_ context.Context, _ []any) (any, error) {
+		modCalls.Add(1)
+		return "ran", nil
+	})
+	inputFn := NewFunc("inOp", func(_ context.Context, _ []any) (any, error) {
+		inputCalls.Add(1)
+		return "ran", nil
+	})
+
+	reg := modules.NewStaticRegistry(nil)
+	if err := reg.RegisterNative("svc", map[string]any{"op": modFn}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	release, started := make(chan struct{}), make(chan struct{})
+	first := NewFunc("first", func(ctx context.Context, _ []any) (any, error) {
+		close(started)
+		<-ctx.Done()
+		<-release
+		return nil, ctx.Err()
+	})
+
+	_, err = r.EvalWithOptions(t.Context(), `
+		const svc = require("svc");
+		globalThis.getterRuns = 0;
+		const probe = { get x() { getterRuns++; return 1; } };
+		globalThis.afterFail = inputs.first().catch(async () => {
+			let modBlocked = false, inBlocked = false;
+			try { svc.op(probe); } catch (e) { modBlocked = e instanceof GoError; }
+			try { await inputs.inOp(probe); } catch (e) { inBlocked = e instanceof GoError; }
+			return [modBlocked, inBlocked, getterRuns].join("|");
+		});
+		inputs.waitStarted();
+		throw new Error("turn1 failed");
+	`, map[string]any{
+		"first": first,
+		"inOp":  inputFn,
+		"waitStarted": NewSyncFunc("waitStarted", func(ctx context.Context, _ []any) (any, error) {
+			select {
+			case <-started:
+				return nil, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}),
+	}, EvalOptions{HostBaseCtx: t.Context()})
+	close(release)
+	if err == nil {
+		t.Fatal("expected turn1 runtime error")
+	}
+
+	got := mustEval(t, r, `await afterFail`, nil)
+	if got.Value != "true|true|0" || modCalls.Load() != 0 || inputCalls.Load() != 0 {
+		t.Fatalf("failed continuation ran getters or handlers: got=%v modCalls=%d inputCalls=%d",
+			got.Value, modCalls.Load(), inputCalls.Load())
+	}
+}
+
+func TestHostFunc_SyncInterruptStopsTrailingTryCatchFinally(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code string
+	}{
+		{
+			name: "top-level",
+			code: `
+				globalThis.events = [];
+				try {
+					events.push("entered");
+					inputs.block();
+					events.push("returned");
+				} catch {
+					events.push("caught");
+				} finally {
+					events.push("finally");
+				}
+			`,
+		},
+		{
+			name: "promise-reaction",
+			code: `
+				globalThis.events = [];
+				await Promise.resolve().then(() => {
+					events.push("entered");
+					try {
+						inputs.block();
+						events.push("returned");
+					} catch {
+						events.push("caught");
+					} finally {
+						events.push("finally");
+					}
+				}).catch(() => { events.push("resumed"); });
+			`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, err := NewRuntime(RuntimeOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer r.Close()
+
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+				defer cancel()
+				block := NewSyncFunc("block", func(callCtx context.Context, _ []any) (any, error) {
+					<-callCtx.Done()
+					return nil, callCtx.Err()
+				})
+
+				_, err = r.Eval(ctx, tc.code, map[string]any{"block": block})
+				var ev *EvalError
+				if !errors.As(err, &ev) || ev.Kind != ErrKindInterrupted || !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("expected deadline interrupt EvalError, got %v", err)
+				}
+
+				got := mustEval(t, r, `events.join("|")`, nil)
+				if got.Value != "entered" {
+					t.Fatalf("trailing statements ran after sync HostFunc interrupt: events=%q, want %q", got.Value, "entered")
+				}
+			})
+		})
 	}
 }

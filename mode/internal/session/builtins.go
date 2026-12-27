@@ -14,7 +14,7 @@ const (
 	DefaultMaxTotalSnapshotBytes = engine.DefaultMaxTotalSnapshotBytes
 )
 
-// Host-facing introspection, misuse hint, and slot snapshot types (zero goja exposure).
+// Host-facing introspection, misuse hint, and slot snapshot types (zero engine-type exposure).
 type (
 	UnavailableCapability = engine.UnavailableCapability
 	MisuseHint            = engine.MisuseHint

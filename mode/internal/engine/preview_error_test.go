@@ -1,11 +1,8 @@
 package engine
 
 import (
-	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/dop251/goja"
 )
 
 func TestSampledInheritedErrorNameMask(t *testing.T) {
@@ -67,21 +64,14 @@ func TestSampledLazyErrorMessage(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// Rope concatenation (chunk + chunk) is sliced via Substring without
+		// flattening the entire 200k-unit rope, while preview stays bounded.
 		got := mustEval(t, r, `const e=Error(), chunk="x".repeat(100000);
 			e.message=chunk+chunk; [e]`, nil)
-		// Goja's lazy concatenation returns itself from ToString until
-		// flattened. Check the actual message in history without converting it.
-		lazy := make(chan bool, 1)
-		if !r.loop.RunOnLoop(func(vm *goja.Runtime) {
-			msg := vm.Get("_1").(*goja.Object).Get("0").(*goja.Object).Get("message")
-			lazy <- reflect.TypeOf(msg).Kind() == reflect.Pointer && msg.ToString() == msg
-		}) {
-			t.Fatal("loop closed")
-		}
-		stillLazy := <-lazy
+		msgLen := mustEval(t, r, `_1[0].message.length`, nil).Value
 		r.Close()
-		if !stillLazy || !got.Truncated {
-			t.Errorf("%s lazy=%v truncated=%v", mode, stillLazy, got.Truncated)
+		if !got.Truncated || msgLen != int64(200000) || len(got.Value.(string)) > 128 {
+			t.Errorf("%s msgLen=%v truncated=%v preview=%q", mode, msgLen, got.Truncated, got.Value)
 		}
 	}
 }

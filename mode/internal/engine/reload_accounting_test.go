@@ -35,7 +35,7 @@ func TestRequirePromiseCallbackReservesOneModule(t *testing.T) {
 			}
 			r := reloadRuntime(t, modules.NewStaticRegistry(files), limits)
 			// Queue a second load in the preceding reaction. A bare native
-			// callback can drain it inside RunProgram or JSON.parse, after
+			// callback can drain it inside RunScript or JSON.parse, after
 			// reserving quota but before publishing the first entry.
 			got := mustEval(t, r, `
 				globalThis.inits = 0
@@ -137,8 +137,6 @@ func TestRequireReadOnlyLoadedPreservesIndependentTimers(t *testing.T) {
 	if got.Value != true || m.loadedCount != 2 || m.totalBytes != len(files["peer.js"])+len(files["dep.js"]) {
 		t.Fatalf("unexpected retry result=%v count=%d bytes=%d", got.Value, m.loadedCount, m.totalBytes)
 	}
-	// Ordinary require makes no promise to undo side effects. Observe the
-	// cost of retrying without making survival of failed timers mandatory.
 	t.Logf("active timers before caller cleanup: %d (two belong to retained modules)", r.loop.ActiveTimers())
 	mustEval(t, r, `handles.forEach(clearInterval)`, nil)
 	if n := r.loop.ActiveTimers(); n != 2 {

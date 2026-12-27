@@ -106,7 +106,7 @@ func TestMode_HostFunctionsInputsAndZeroGojaBoundary(t *testing.T) {
 		t.Fatalf("expected ErrRuntime + ErrCapabilityNotFound, got %v", err)
 	}
 
-	// Ensure newly exported functions/types expose zero goja types.
+	// Ensure newly exported functions/types expose zero JS engine types.
 	for _, fn := range []any{
 		mode.New,
 		mode.NewFunc,
@@ -115,9 +115,9 @@ func TestMode_HostFunctionsInputsAndZeroGojaBoundary(t *testing.T) {
 		(*mode.HostFunc).Name,
 		(*mode.HostFunc).IsSync,
 	} {
-		ft := reflect.TypeOf(fn)
-		if strings.Contains(ft.String(), "goja") {
-			t.Fatalf("exported API exposes goja type: %s", ft)
+		ft := reflect.TypeOf(fn).String()
+		if strings.Contains(ft, "goja") || strings.Contains(ft, "moejs") || strings.Contains(ft, "moego") {
+			t.Fatalf("exported API exposes JS engine type: %s", ft)
 		}
 	}
 }

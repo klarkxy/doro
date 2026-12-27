@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,8 +35,10 @@ func TestCommonJS_TwoLevelDepsCacheReuseAndExports(t *testing.T) {
 			module.exports = {
 				inc() { count++; return count; },
 				fromB() { return modB.value(); },
-				meta() { return { file: __filename, dir: __dirname, h: helper.tag }; },
+				meta() { return { file: __filename, dir: __dirname, h: helper.tag, argc: arguments.length }; },
 			};
+			exports.thisIsExports = (this === exports);
+			exports.argc = arguments.length;
 		`,
 		"lib/helper.cjs": `exports.tag = "cjs-helper";`,
 	}); err != nil {
@@ -108,6 +111,38 @@ func TestCommonJS_TwoLevelDepsCacheReuseAndExports(t *testing.T) {
 	}
 	if !reflect.DeepEqual(res2.Value, []any{int64(2), "b-updated"}) {
 		t.Fatalf("turn 2 cache reuse mismatch: %#v", res2.Value)
+	}
+}
+
+func TestCommonJS_WrapperArgumentsAndThisSemantics(t *testing.T) {
+	reg := modules.NewStaticRegistry(nil)
+	if err := reg.RegisterPackage("sem", map[string]string{
+		"sloppy.js": `
+			exports.ok = (arguments.length === 5 && this === exports);
+			exports.argMatch = (arguments[0] === exports && arguments[1] === require && arguments[2] === module && arguments[3] === __filename && arguments[4] === __dirname);
+		`,
+		"strict.js": `
+			"use strict";
+			exports.ok = (arguments.length === 5 && this === exports);
+			exports.argMatch = (arguments[0] === exports && arguments[1] === require && arguments[2] === module && arguments[3] === __filename && arguments[4] === __dirname);
+			exports.asyncCheck = async function(p) { return (await p) + 1; };
+		`,
+	}); err != nil {
+		t.Fatalf("RegisterPackage sem: %v", err)
+	}
+	r, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	defer r.Close()
+	got := mustEval(t, r, `
+		const sl = require("sem/sloppy");
+		const st = require("sem/strict");
+		const v = await st.asyncCheck(Promise.resolve(41));
+		sl.ok && sl.argMatch && st.ok && st.argMatch && v === 42
+	`, nil)
+	if got.Value != true {
+		t.Fatalf("CommonJS wrapper semantics check failed: %#v", got.Value)
 	}
 }
 
@@ -642,6 +677,48 @@ func TestCommonJS_FlatSingleFileCircularSiblingsAndUUIDExports(t *testing.T) {
 	}
 }
 
+func TestCommonJS_CrossTurnAsyncAwaitAndForAwait(t *testing.T) {
+	reg := modules.NewStaticRegistry(nil)
+	if err := reg.RegisterPackage("asyncmod", map[string]string{
+		"index.js": `
+			exports.waitAndSum = async function(p) {
+				const base = await p;
+				let total = base;
+				const gen = async function*() {
+					yield 10;
+					yield 20;
+				};
+				for await (const n of gen()) {
+					total += n;
+				}
+				return total;
+			};
+		`,
+	}); err != nil {
+		t.Fatalf("RegisterPackage asyncmod: %v", err)
+	}
+
+	r, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	defer r.Close()
+
+	mustEval(t, r, `
+		const am = require("asyncmod");
+		let resolveGate;
+		const gate = new Promise(r => { resolveGate = r; });
+		const pending = am.waitAndSum(gate);
+	`, nil)
+	got := mustEval(t, r, `
+		resolveGate(12);
+		await pending
+	`, nil)
+	if got.Value != int64(42) {
+		t.Fatalf("cross-turn CommonJS async result = %#v, want 42", got.Value)
+	}
+}
+
 func BenchmarkCatalogNameLookup(b *testing.B) {
 	for _, count := range []int{1, 10000} {
 		b.Run(fmt.Sprintf("modules=%d", count), func(b *testing.B) {
@@ -677,5 +754,179 @@ func TestCommonJS_CanceledScopeStopsNamedHelp(t *testing.T) {
 	scope.aborted.Store(true)
 	if m.visibleKind("target") != "" {
 		t.Fatal("continued named lookup after cancellation")
+	}
+}
+
+type noReadSourceRegistry struct {
+	*modules.StaticRegistry
+	readCalls atomic.Int32
+}
+
+func (n *noReadSourceRegistry) ReadFile(string) ([]byte, error) {
+	n.readCalls.Add(1)
+	return nil, errors.New("unexpected disk read during require.resolve")
+}
+
+func TestCommonJS_RequireResolveCatalogIDsWithoutDiskProbing(t *testing.T) {
+	base := modules.NewStaticRegistry(nil)
+	if err := base.RegisterModule(modules.NativeModule{
+		Name:        "tools",
+		Description: "Host helper tools",
+		Exports: map[string]any{
+			"ping": NewSyncFunc("ping", func(context.Context, []any) (any, error) { return "pong", nil }),
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := base.RegisterPackage("acme", map[string]string{
+		"package.json": `{"name":"acme","version":"1.0.0","description":"Acme helpers","main":"index.js"}`,
+		"index.js":     `exports.hello = () => "hi";`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := base.RegisterNative("secret_mod", map[string]any{"x": 1}); err != nil {
+		t.Fatal(err)
+	}
+	reg := &noReadSourceRegistry{StaticRegistry: base}
+
+	r, err := NewRuntime(RuntimeOptions{
+		Modules: reg,
+		Redact: func(s string) string {
+			return strings.ReplaceAll(s, "secret_mod", "[REDACTED]")
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	defer r.Close()
+
+	res := mustEval(t, r, `({
+		nativeID: require.resolve("tools"),
+		pkgID: require.resolve("acme"),
+		missing: require.resolve("missing"),
+		relative: require.resolve("./index.js"),
+		nonString: require.resolve(42),
+		redacted: require.resolve("secret_mod"),
+		pkgHelp: help(require.resolve("acme")),
+		nativeHelp: help(require.resolve("tools")),
+		searchHits: help.search("tools").matches.map(m => m.id),
+		avail: require.available(),
+	})`, nil)
+	got := res.Value.(map[string]any)
+	if got["nativeID"] != "module:tools:tools" {
+		t.Fatalf("require.resolve('tools') = %#v, want module:tools:tools", got["nativeID"])
+	}
+	if got["pkgID"] != "package:acme:acme" {
+		t.Fatalf("require.resolve('acme') = %#v, want package:acme:acme", got["pkgID"])
+	}
+	for _, k := range []string{"missing", "relative", "nonString", "redacted"} {
+		if got[k] != nil {
+			t.Fatalf("require.resolve(%s) = %#v, want null", k, got[k])
+		}
+	}
+	if reg.readCalls.Load() != 0 {
+		t.Fatalf("require.resolve probed source %d times, want 0", reg.readCalls.Load())
+	}
+	if pkgHelp, _ := got["pkgHelp"].(string); !strings.Contains(pkgHelp, "acme") || strings.Contains(pkgHelp, "/node_modules/") {
+		t.Fatalf("help(require.resolve('acme')) = %q", pkgHelp)
+	}
+	if nativeHelp, _ := got["nativeHelp"].(string); !strings.Contains(nativeHelp, "Host helper tools") {
+		t.Fatalf("help(require.resolve('tools')) = %q", nativeHelp)
+	}
+	if avail, _ := got["avail"].([]any); slices.Contains(avail, any("secret_mod")) {
+		t.Fatalf("require.available() leaked redacted module: %#v", avail)
+	}
+}
+
+func TestCommonJS_InitialLoadRollbackOnExportsGetterAndLoadedWrite(t *testing.T) {
+	// 1. Throwing getter on module.exports during initial load must roll back
+	// cache entry and module/byte reservations so retry succeeds under exact limits.
+	src1 := `
+		if (globalThis.failExports) {
+			Object.defineProperty(module, "exports", {
+				configurable: true,
+				get() { throw new Error("exports getter failed"); }
+			});
+		} else {
+			module.exports = { ok: "exports-recovered" };
+		}
+	`
+	reg1 := modules.NewStaticRegistry(nil)
+	if err := reg1.RegisterPackage("expmod", map[string]string{"index.js": src1}); err != nil {
+		t.Fatal(err)
+	}
+	r1, err := NewRuntime(RuntimeOptions{
+		Modules: reg1,
+		ModuleLimits: modules.Limits{
+			MaxModules:    1,
+			MaxTotalBytes: len(src1),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r1.Close()
+
+	mustEval(t, r1, `globalThis.failExports = true`, nil)
+	if _, err := r1.Eval(context.Background(), `require("expmod")`, nil); err == nil || !strings.Contains(err.Error(), "exports getter failed") {
+		t.Fatalf("expected exports getter failure, got %v", err)
+	}
+	res1 := mustEval(t, r1, `
+		const before = require.list().length;
+		globalThis.failExports = false;
+		const mod = require("expmod");
+		({ before, ok: mod.ok, after: require.list().length })
+	`, nil)
+	want1 := map[string]any{"before": int64(0), "ok": "exports-recovered", "after": int64(1)}
+	if !reflect.DeepEqual(res1.Value, want1) {
+		t.Fatalf("exports rollback mismatch: got %#v, want %#v", res1.Value, want1)
+	}
+
+	// 2. Failing write to module.loaded (throwing setter and read-only property)
+	// during initial load must also roll back cache entry and reservations.
+	src2 := `
+		if (globalThis.failLoaded === "setter") {
+			Object.defineProperty(module, "loaded", {
+				configurable: true,
+				set() { throw new Error("loaded setter failed"); }
+			});
+		} else if (globalThis.failLoaded === "readonly") {
+			Object.defineProperty(module, "loaded", { value: false, writable: false });
+		}
+		module.exports = { ok: "loaded-recovered" };
+	`
+	reg2 := modules.NewStaticRegistry(nil)
+	if err := reg2.RegisterPackage("loadmod", map[string]string{"index.js": src2}); err != nil {
+		t.Fatal(err)
+	}
+	r2, err := NewRuntime(RuntimeOptions{
+		Modules: reg2,
+		ModuleLimits: modules.Limits{
+			MaxModules:    1,
+			MaxTotalBytes: len(src2),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r2.Close()
+
+	mustEval(t, r2, `globalThis.failLoaded = "setter"`, nil)
+	if _, err := r2.Eval(context.Background(), `require("loadmod")`, nil); err == nil || !strings.Contains(err.Error(), "loaded setter failed") {
+		t.Fatalf("expected loaded setter failure, got %v", err)
+	}
+	mustEval(t, r2, `globalThis.failLoaded = "readonly"`, nil)
+	if _, err := r2.Eval(context.Background(), `require("loadmod")`, nil); err == nil {
+		t.Fatal("expected read-only module.loaded write to fail")
+	}
+	res2 := mustEval(t, r2, `
+		const before = require.list().length;
+		globalThis.failLoaded = "";
+		const mod = require("loadmod");
+		({ before, ok: mod.ok, after: require.list().length })
+	`, nil)
+	want2 := map[string]any{"before": int64(0), "ok": "loaded-recovered", "after": int64(1)}
+	if !reflect.DeepEqual(res2.Value, want2) {
+		t.Fatalf("loaded rollback mismatch: got %#v, want %#v", res2.Value, want2)
 	}
 }

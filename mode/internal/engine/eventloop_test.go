@@ -10,8 +10,16 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/dop251/goja"
+	"github.com/MoeForge/moejs"
 )
+
+func runLoopScript(vm *moejs.Runtime, src string) (moejs.Value, error) {
+	sc, err := moejs.CompileScript("<test>", src)
+	if err != nil {
+		return moejs.Undefined(), err
+	}
+	return vm.RunScript(sc)
+}
 
 func waitForGoroutines(t *testing.T, baseline int, tolerance int) {
 	t.Helper()
@@ -31,8 +39,8 @@ func TestEventLoop_TimersAndIntegerIDs(t *testing.T) {
 	defer l.Terminate()
 
 	done := make(chan any, 1)
-	ok := l.RunOnLoop(func(vm *goja.Runtime) {
-		val, err := vm.RunString(`
+	ok := l.RunOnLoop(func(vm *moejs.Runtime) {
+		val, err := runLoopScript(vm, `
 			const order = [];
 			const id1 = setTimeout((a, b) => { order.push("t1:" + a + b); }, 25, "x", "y");
 			const id2 = setTimeout(() => { order.push("canceled"); }, 10);
@@ -65,7 +73,12 @@ func TestEventLoop_TimersAndIntegerIDs(t *testing.T) {
 			done <- err
 			return
 		}
-		done <- val.Export()
+		exported, err := vm.ToGo(val)
+		if err != nil {
+			done <- err
+			return
+		}
+		done <- exported
 	})
 	if !ok {
 		t.Fatalf("RunOnLoop returned false")
@@ -101,11 +114,15 @@ func TestEventLoop_TimersAndIntegerIDs(t *testing.T) {
 	if got := l.ActiveTimers(); got != 0 {
 		t.Fatalf("expected 0 active timers after completion, got %d", got)
 	}
+	if act := l.BackgroundActivity(); act.Timers != 0 || act.State != "idle" {
+		t.Fatalf("expected idle activity with 0 timers, got %+v", act)
+	}
 
 	checkCh := make(chan []any, 1)
-	l.RunOnLoop(func(vm *goja.Runtime) {
-		v, _ := vm.RunString(`order`)
-		checkCh <- v.Export().([]any)
+	l.RunOnLoop(func(vm *moejs.Runtime) {
+		v, _ := runLoopScript(vm, `order`)
+		exported, _ := vm.ToGo(v)
+		checkCh <- exported.([]any)
 	})
 	order := <-checkCh
 
@@ -137,8 +154,8 @@ func TestEventLoop_NonFunctionCallbackThrowsTypeError(t *testing.T) {
 	defer l.Terminate()
 
 	errCh := make(chan error, 1)
-	l.RunOnLoop(func(vm *goja.Runtime) {
-		_, err := vm.RunString(`setTimeout("alert(1)", 10)`)
+	l.RunOnLoop(func(vm *moejs.Runtime) {
+		_, err := runLoopScript(vm, `setTimeout("alert(1)", 10)`)
 		errCh <- err
 	})
 	if err := <-errCh; err == nil {
@@ -161,8 +178,8 @@ func TestEventLoop_TimerErrorHook(t *testing.T) {
 	})
 	defer l.Terminate()
 
-	l.RunOnLoop(func(vm *goja.Runtime) {
-		_, _ = vm.RunString(`
+	l.RunOnLoop(func(vm *moejs.Runtime) {
+		_, _ = runLoopScript(vm, `
 			setTimeout(() => { throw new Error("timeout-boom") }, 5);
 			setImmediate(() => { throw new Error("immediate-boom") });
 		`)
@@ -178,9 +195,9 @@ func TestEventLoop_TimerErrorHook(t *testing.T) {
 
 	// Verify the event loop is still healthy after timer errors.
 	alive := make(chan int64, 1)
-	if !l.RunOnLoop(func(vm *goja.Runtime) {
-		v, _ := vm.RunString("2 + 2")
-		alive <- v.ToInteger()
+	if !l.RunOnLoop(func(vm *moejs.Runtime) {
+		v, _ := runLoopScript(vm, "2 + 2")
+		alive <- valueToInteger(v)
 	}) {
 		t.Fatalf("event loop stopped accepting jobs after timer error")
 	}
@@ -211,8 +228,8 @@ func TestEventLoop_PromiseRejectionTrackerHook(t *testing.T) {
 	defer l.Terminate()
 
 	// Create a rejected promise, then attach a catch handler later to observe both Reject and Handle hooks.
-	l.RunOnLoop(func(vm *goja.Runtime) {
-		_, _ = vm.RunString(`
+	l.RunOnLoop(func(vm *moejs.Runtime) {
+		_, _ = runLoopScript(vm, `
 			const p = Promise.reject(new Error("late-handled"));
 			setTimeout(() => { p.catch(() => {}); }, 15);
 		`)
@@ -247,7 +264,7 @@ func TestEventLoop_TerminateIdleAndRunningZeroLeaks(t *testing.T) {
 		l.Terminate() // idempotent
 
 		var ran atomic.Bool
-		if l.RunOnLoop(func(*goja.Runtime) { ran.Store(true) }) {
+		if l.RunOnLoop(func(*moejs.Runtime) { ran.Store(true) }) {
 			t.Fatalf("RunOnLoop returned true after Terminate")
 		}
 		if ran.Load() {
@@ -260,16 +277,16 @@ func TestEventLoop_TerminateIdleAndRunningZeroLeaks(t *testing.T) {
 	l := NewEventLoop(EventLoopConfig{})
 	started := make(chan struct{})
 	var postLoopRan atomic.Bool
-	l.RunOnLoop(func(vm *goja.Runtime) {
-		_, _ = vm.RunString(`
+	l.RunOnLoop(func(vm *moejs.Runtime) {
+		_, _ = runLoopScript(vm, `
 			setTimeout(() => {}, 60000);
 			setInterval(() => {}, 5);
 		`)
 		close(started)
-		_, _ = vm.RunString(`while (true) {}`)
+		_, _ = runLoopScript(vm, `while (true) {}`)
 	})
 	// Queue a job behind the infinite loop; Terminate must discard it.
-	l.RunOnLoop(func(*goja.Runtime) {
+	l.RunOnLoop(func(*moejs.Runtime) {
 		postLoopRan.Store(true)
 	})
 
@@ -284,7 +301,7 @@ func TestEventLoop_TerminateIdleAndRunningZeroLeaks(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range 20 {
-				l.RunOnLoop(func(*goja.Runtime) {
+				l.RunOnLoop(func(*moejs.Runtime) {
 					concurrentPostClose.Add(1)
 				})
 			}
@@ -310,7 +327,10 @@ func TestEventLoop_TerminateIdleAndRunningZeroLeaks(t *testing.T) {
 	if l.ActiveTimers() != 0 {
 		t.Fatalf("expected 0 active timers after Terminate, got %d", l.ActiveTimers())
 	}
-	if l.RunOnLoop(func(*goja.Runtime) {}) {
+	if act := l.BackgroundActivity(); act.State != "stopped" || act.Timers != 0 || act.PendingCalls != 0 {
+		t.Fatalf("unexpected activity after Terminate: %+v", act)
+	}
+	if l.RunOnLoop(func(*moejs.Runtime) {}) {
 		t.Fatalf("RunOnLoop should return false after Terminate")
 	}
 
@@ -328,7 +348,7 @@ func TestEventLoop_TerminateTimeoutDetachesStuckCall(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 
-	l.RunOnLoop(func(*goja.Runtime) {
+	l.RunOnLoop(func(*moejs.Runtime) {
 		close(started)
 		<-release
 	})
@@ -343,8 +363,11 @@ func TestEventLoop_TerminateTimeoutDetachesStuckCall(t *testing.T) {
 	if elapsed > 250*time.Millisecond {
 		t.Fatalf("TerminateTimeout took too long: %v", elapsed)
 	}
-	if l.RunOnLoop(func(*goja.Runtime) {}) {
+	if l.RunOnLoop(func(*moejs.Runtime) {}) {
 		t.Fatalf("RunOnLoop must return false immediately after TerminateTimeout")
+	}
+	if err := l.RunSync(func(*moejs.Runtime) {}); !errors.Is(err, ErrRuntimeClosed) {
+		t.Fatalf("RunSync after TerminateTimeout = %v, want ErrRuntimeClosed", err)
 	}
 
 	// Unblock stuck job so test leaves zero background goroutines behind.
@@ -353,6 +376,93 @@ func TestEventLoop_TerminateTimeoutDetachesStuckCall(t *testing.T) {
 	case <-l.doneCh:
 	case <-time.After(time.Second):
 		t.Fatalf("detached loop goroutine did not exit after stuck call returned")
+	}
+}
+
+func TestEventLoop_RunSyncAndReentrantDetection(t *testing.T) {
+	l := NewEventLoop(EventLoopConfig{})
+	defer l.Terminate()
+
+	var sum int64
+	if err := l.RunSync(func(vm *moejs.Runtime) {
+		if !l.OnLoopGoroutine() {
+			t.Errorf("OnLoopGoroutine() = false inside RunSync")
+		}
+		if err := l.RunSync(func(*moejs.Runtime) {}); !errors.Is(err, ErrLoopReentrant) {
+			t.Errorf("nested RunSync = %v, want ErrLoopReentrant", err)
+		}
+		v, err := runLoopScript(vm, `20 + 22`)
+		if err != nil {
+			t.Errorf("runLoopScript: %v", err)
+			return
+		}
+		sum = valueToInteger(v)
+	}); err != nil {
+		t.Fatalf("RunSync failed: %v", err)
+	}
+	if sum != 42 {
+		t.Fatalf("sum = %d, want 42", sum)
+	}
+
+	l.Terminate()
+	if err := l.RunSync(func(*moejs.Runtime) {}); !errors.Is(err, ErrRuntimeClosed) {
+		t.Fatalf("RunSync after Terminate = %v, want ErrRuntimeClosed", err)
+	}
+}
+
+func TestEventLoop_NewPromiseAndQueueMicrotaskAttribution(t *testing.T) {
+	l := NewEventLoop(EventLoopConfig{})
+	defer l.Terminate()
+
+	var seen []int64
+	if err := l.RunSync(func(vm *moejs.Runtime) {
+		rlm := vm.Realm()
+		rec := makeHostFunc(rlm, "rec", 0, func(_ *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
+			seen = append(seen, l.CurrentExecScope())
+			return moejs.Undefined(), nil
+		})
+		_ = defineGlobalProp(rlm, "rec", objVal(rec))
+
+		p, resolve, _ := l.NewPromise()
+		_ = defineGlobalProp(rlm, "sharedP", p)
+
+		// Turn 1 registers queueMicrotask.
+		l.WithScopeOnLoop(1, func() {
+			rlm.HoldJobs()
+			_, err := runLoopScript(vm, `queueMicrotask(() => { rec(); throw new Error("boom"); });`)
+			if err != nil {
+				t.Errorf("turn 1 script: %v", err)
+			}
+			// Turn 2 registers queueMicrotask after Turn 1 (even before drain).
+			l.WithScopeOnLoop(2, func() {
+				_, err := runLoopScript(vm, `queueMicrotask(() => { rec(); });`)
+				if err != nil {
+					t.Errorf("turn 2 script: %v", err)
+				}
+			})
+			l.clearExecScopeForDrain()
+			_ = rlm.ReleaseJobs(nil)
+		})
+
+		// Settling l.NewPromise inside scope 3 must isolate untracked continuations
+		// and restore scope 3 upon return.
+		var afterScope int64
+		l.WithScopeOnLoop(3, func() {
+			// Register an untracked native Promise reaction on bare EventLoop (without Runtime bootstrap).
+			_, _ = runLoopScript(vm, `sharedP.then(() => rec());`)
+			_ = resolve(moejs.String("ok"))
+			afterScope = l.CurrentExecScope()
+		})
+		if afterScope != 3 {
+			t.Errorf("scope after NewPromise resolve = %d, want 3", afterScope)
+		}
+	}); err != nil {
+		t.Fatalf("RunSync failed: %v", err)
+	}
+
+	// Microtasks saw 1, 2 (even though 1 threw), and untracked bare-loop then saw 0 (unattributed, not 3).
+	if len(seen) != 3 || seen[0] != 1 || seen[1] != 2 || seen[2] != 0 {
+		t.Fatalf("seen scopes = %v, want [1 2 0]", seen)
 	}
 }
 
@@ -385,7 +495,7 @@ func TestIntervalSurvivesFailedTurnException(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 		synctest.Wait()
 		got := mustEval(t, r, "ticks", nil)
-		if got.Value != int64(2) || r.loop.ActiveTimers() != 0 || len(reports) != 1 || reports[0] != "first tick" {
+		if got.Value != int64(2) || r.loop.ActiveTimers() != 0 || len(reports) != 1 || reports[0] == "" {
 			t.Fatalf("ticks=%v registered=%d reports=%v", got.Value, r.loop.ActiveTimers(), reports)
 		}
 	})

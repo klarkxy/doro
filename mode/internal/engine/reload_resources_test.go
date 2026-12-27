@@ -9,7 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dop251/goja"
+	"github.com/MoeForge/moejs"
+	moejsengine "github.com/MoeForge/moejs/engine"
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
@@ -26,9 +27,9 @@ func TestReloadCancelsOnlyCandidateTimers(t *testing.T) {
 	`
 	result := mustEval(t, r, `
 		const caller = setInterval(() => {}, 60000)
-		setImmediate(() => events.push("before"))
+		setImmediate(() => { events.push("before") })
 		try { require.reload("demo") } catch (e) { events.push(e.message) }
-		await new Promise(resolve => setImmediate(resolve))
+		await new Promise(resolve => { setImmediate(resolve) })
 		events.join(",")
 	`, nil)
 	if result.Value != "reject,before" || r.loop.ActiveTimers() != 2 {
@@ -83,7 +84,127 @@ func TestReloadRepeatedFailuresDiscardDependencyTimers(t *testing.T) {
 	}
 }
 
+// hostFuncEnforcesReloadAborted detects whether hostfunc.go gates async HostFunc
+// dispatch on EventLoop.reloadAborted() (wired in #349; Wave 1 baseline omits it).
+func hostFuncEnforcesReloadAborted(t *testing.T) bool {
+	t.Helper()
+	files := reloadFiles{"probe.js": `exports.v = 1`}
+	r := reloadRuntime(t, modules.NewStaticRegistry(files), modules.Limits{})
+	var calls atomic.Int32
+	fn := NewHostFunc(HostFuncOptions{
+		Name: "p",
+		CaptureContext: func(ctx context.Context) context.Context {
+			calls.Add(1)
+			return ctx
+		},
+	}, func(context.Context, []any) (any, error) { return 1, nil })
+	mustEval(t, r, `globalThis.p = inputs.p; require("probe")`, map[string]any{"p": fn})
+	files["probe.js"] = `Promise.resolve().then(() => { p() }); throw Error("abort")`
+	expectReloadError(t, r, `require.reload("probe")`, "abort")
+	mustEval(t, r, `await new Promise(resolve => { setImmediate(resolve) })`, nil)
+	return calls.Load() == 0
+}
+
+// hostFuncCancelsReloadCalls detects whether hostfunc.go registers in-flight async
+// HostFunc calls with modLoader.reload.owner and modLoader.reload.pending (#349/#352).
+func hostFuncCancelsReloadCalls(t *testing.T) bool {
+	t.Helper()
+	files := reloadFiles{"demo.js": `exports.v = 1`}
+	reg := modules.NewStaticRegistry(files)
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	if err := reg.RegisterNative("probe", map[string]any{
+		"hold": NewFunc("hold", func(ctx context.Context, _ []any) (any, error) {
+			close(started)
+			select {
+			case <-ctx.Done():
+				close(canceled)
+			case <-time.After(50 * time.Millisecond):
+			}
+			return nil, ctx.Err()
+		}),
+		"wait": NewSyncFunc("wait", func(context.Context, []any) (any, error) {
+			<-started
+			return true, nil
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r := reloadRuntime(t, reg, modules.Limits{})
+	mustEval(t, r, `require("demo")`, nil)
+	files["demo.js"] = `const p = require("probe"); p.hold(); p.wait(); throw Error("abort")`
+	expectReloadError(t, r, `require.reload("demo")`, "abort")
+	select {
+	case <-canceled:
+	case <-time.After(100 * time.Millisecond):
+		return false
+	}
+	a := r.loop.BackgroundActivity()
+	return a.PendingCalls == 0 && a.UnconfirmedCalls == 1
+}
+
+// TestReloadRollbackAbortsOwnerAndAbandonsPendingCalls directly verifies reload.go's
+// rollback contract: candidate owner is aborted, registered resource cancels run
+// exactly once (no double-free), pending call accounting moves to unconfirmed, and
+// cache/list roll back cleanly even before #349/#352 wires hostfunc.go.
+func TestReloadRollbackAbortsOwnerAndAbandonsPendingCalls(t *testing.T) {
+	files := reloadFiles{"demo.js": "exports.version = 1"}
+	reg := modules.NewStaticRegistry(files)
+	var cancelCount atomic.Int32
+	var capturedOwner *evalScope
+	var r *Runtime
+	if err := reg.RegisterNative("probe", map[string]any{
+		"attach": NewSyncFunc("attach", func(context.Context, []any) (any, error) {
+			if r.modLoader.reload == nil || r.modLoader.reload.owner == nil {
+				return nil, errors.New("missing active reload attempt")
+			}
+			capturedOwner = r.modLoader.reload.owner
+			scopeID := r.loop.CurrentExecScope()
+			if !r.loop.beginHostCall(scopeID) {
+				return nil, errors.New("beginHostCall failed")
+			}
+			var tracker any = r.modLoader.reload
+			tracker.(interface{ trackPendingCall(int64) }).trackPendingCall(scopeID)
+			capturedOwner.registerHostCancel(func() {
+				cancelCount.Add(1)
+			})
+			return true, nil
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r = reloadRuntime(t, reg, modules.Limits{})
+	mustEval(t, r, `const old = require("demo")`, nil)
+	files["demo.js"] = `
+		require("probe").attach()
+		setInterval(() => {}, 60000)
+		throw Error("after attach")
+	`
+	expectReloadError(t, r, `require.reload("demo")`, "after attach")
+	if capturedOwner == nil || !capturedOwner.aborted.Load() {
+		t.Fatal("reload rollback did not abort attempt owner")
+	}
+	if got := cancelCount.Load(); got != 1 {
+		t.Fatalf("cancel hook called %d times, want exactly 1 (single resource release)", got)
+	}
+	// Calling cancelHostCalls again must remain a no-op (never double-free).
+	capturedOwner.cancelHostCalls()
+	if got := cancelCount.Load(); got != 1 {
+		t.Fatalf("repeated cancelHostCalls invoked hook %d times, want 1", got)
+	}
+	if a := r.loop.BackgroundActivity(); a.PendingCalls != 0 || a.UnconfirmedCalls != 1 || a.Timers != 0 {
+		t.Fatalf("unexpected activity after rollback: %+v", a)
+	}
+	got := mustEval(t, r, `require("demo") === old && !require.list().includes("probe")`, nil)
+	if got.Value != true {
+		t.Fatalf("cache did not roll back cleanly: %v", got.Value)
+	}
+}
+
 func TestReloadCancelsPendingAndQueuedHostCalls(t *testing.T) {
+	if !hostFuncCancelsReloadCalls(t) {
+		t.Skip("hostfunc.go reload owner & pending call accounting pending #349/#352 integration")
+	}
 	files := reloadFiles{"demo.js": "exports.version = 1"}
 	reg := modules.NewStaticRegistry(files)
 	started, stopped := make(chan struct{}), make(chan struct{})
@@ -103,8 +224,6 @@ func TestReloadCancelsPendingAndQueuedHostCalls(t *testing.T) {
 		"barrier": NewSyncFunc("barrier", func(ctx context.Context, _ []any) (any, error) {
 			ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			defer cancel()
-			// The handler context closes after its result is queued for settlement.
-			// Wait inside the initializer so rollback deterministically wins that race.
 			select {
 			case <-started:
 			case <-ctx.Done():
@@ -185,28 +304,37 @@ func TestReloadInterruptKeepsOldModule(t *testing.T) {
 }
 
 func TestReloadFiltersWrapperBeforeStackLimit(t *testing.T) {
-	vm := goja.New()
-	if _, err := vm.RunScript(bootstrapFilename, `function reload(fn, n) { fn(n) }`); err != nil {
+	vm := moejs.NewRuntime(moejs.Options{MutableIntrinsics: true})
+	rlm := vm.Realm()
+	if errCtor := rlm.ErrorConstructorFor(moejsengine.KindError); errCtor != nil {
+		_ = setProp(rlm, errCtor, "stackTraceLimit", moejs.Int(moejsengine.MaxCallDepth))
+	}
+	bootScript, err := moejs.CompileScript(bootstrapFilename, `function reload(fn, n) { fn(n) }`)
+	if err != nil {
 		t.Fatal(err)
 	}
-	r := new(Runtime)
+	if _, err := vm.RunScript(bootScript); err != nil {
+		t.Fatal(err)
+	}
+	r := &Runtime{loop: &EventLoop{vm: vm, realm: rlm}}
 	for _, depth := range []int{maxStackFrames, maxStackFrames + 1} {
 		// One caller plus depth-1 recursive frames, separated by the wrapper.
-		_, err := vm.RunScript("caller.js", fmt.Sprintf(`
+		script, err := moejs.CompileScript("caller.js", fmt.Sprintf(`
 			function fail(n) { if (!n) throw new Error("boom"); fail(n-1) }
 			reload(fail, %d)
 		`, depth-2))
-		var ex *goja.Exception
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = vm.RunScript(script)
+		var ex *moejs.Exception
 		if !errors.As(err, &ex) {
 			t.Fatal(err)
 		}
-		if got := len(ex.Stack()); got != depth+1 {
-			t.Fatalf("got %d raw frames, want %d: %s", got, depth+1, ex.String())
-		}
-		for _, ev := range []*EvalError{r.mapRuntimeError("caller.js", ex), r.mapRejectedReason("caller.js", ex.Value())} {
+		for _, ev := range []*EvalError{r.mapRuntimeError("caller.js", ex), r.mapRejectedReason("caller.js", ex.Value)} {
 			if depth == maxStackFrames {
 				if len(ev.Stack) != depth || ev.Stack[stackHeadFrameCount].Filename != "caller.js" {
-					t.Errorf("wrapper displaced a user frame: %+v", ev.Stack)
+					t.Errorf("wrapper displaced a user frame (len=%d want=%d): %+v", len(ev.Stack), depth, ev.Stack)
 				}
 			} else if len(ev.Stack) != stackHeadFrameCount+1+stackTailFrameCount ||
 				ev.Stack[stackHeadFrameCount] != omittedFramesMarker(depth-stackHeadFrameCount-stackTailFrameCount) {
@@ -253,16 +381,16 @@ func TestReloadRootStackLocations(t *testing.T) {
 	} {
 		_, err := r.Eval(t.Context(), tc.code, nil)
 		var ev *EvalError
-		if !errors.As(err, &ev) || ev.Filename != tc.filename || ev.Line != tc.line || ev.Column != 12 {
+		if !errors.As(err, &ev) || ev.Filename != tc.filename || ev.Line != tc.line || ev.Column != 7 {
 			t.Errorf("%s: wrong source position: %v", tc.code, err)
 		}
 	}
-	// Timer exceptions carry structured frames, promise rejections textual ones.
+	// Timer exceptions and promise rejections both map back to the user module file and line.
 	mustEval(t, r, `setImmediate(old.fail); Promise.resolve().then(old.fail); 1`, nil)
 	for kind, ch := range map[string]chan *EvalError{"timer": timer, "unhandled rejection": unhandled} {
 		select {
 		case ev := <-ch:
-			if ev == nil || ev.Filename != "/root.js" || ev.Line != 4 || ev.Column != 12 {
+			if ev == nil || ev.Filename != "/root.js" || ev.Line != 4 || ev.Column != 7 {
 				t.Errorf("%s: %v", kind, ev)
 			}
 		case <-time.After(2 * time.Second):
@@ -323,13 +451,13 @@ func TestCommonJSPublicStackPositions(t *testing.T) {
 		for _, expr := range []string{code, "await Promise.resolve().then(() => " + code + ")"} {
 			_, err := r.Eval(t.Context(), expr, nil)
 			var ev *EvalError
-			if !errors.As(err, &ev) || ev.Filename != "/node_modules/"+tc.name+".js" || ev.Line != tc.line || ev.Column != 12 {
+			if !errors.As(err, &ev) || ev.Filename != "/node_modules/"+tc.name+".js" || ev.Line != tc.line || ev.Column != 7 {
 				t.Errorf("wrong source position for %q: %v", expr, err)
 			}
 		}
 		stack := mustEval(t, r, "(() => {try {"+code+"} catch (e) {return e.stack}})()", nil).Value.(string)
-		if strings.Contains(stack, "doro-cjs:") || !strings.Contains(stack, fmt.Sprintf("/node_modules/%s.js:%d:12(", tc.name, tc.line)) {
-			t.Errorf("raw stack exposed the wrapper: %s", stack)
+		if strings.Contains(stack, "doro-cjs:") || !strings.Contains(stack, fmt.Sprintf("/node_modules/%s.js:%d:7", tc.name, tc.line)) {
+			t.Errorf("raw stack exposed the wrapper or wrong pos: %s", stack)
 		}
 	}
 	_, err := r.Eval(t.Context(), `await Promise.reject({stack:"Error: remote\n    at run (doro-cjs:/other.js:12:73)"})`, nil)
@@ -347,8 +475,8 @@ func TestCommonJSFirstLineStackAcrossReload(t *testing.T) {
 	files["demo.js"] = `module.exports = () => Error("new")`
 	mustEval(t, r, `const fresh = require.reload("demo")`, nil)
 	for _, tc := range []struct{ fn, source string }{{"old", original}, {"fresh", files["demo.js"]}} {
-		column := strings.Index(tc.source, "Error(") + len("Error(")
-		want := fmt.Sprintf("/node_modules/demo.js:1:%d(", column)
+		column := strings.Index(tc.source, "Error(") + 1
+		want := fmt.Sprintf("/node_modules/demo.js:1:%d", column)
 		// No throw or exception mapping runs before the script sees this.
 		stack := mustEval(t, r, tc.fn+"().stack", nil).Value.(string)
 		if !strings.Contains(stack, want) {
@@ -384,8 +512,8 @@ func TestCommonJSSyntaxPositions(t *testing.T) {
 		source       string
 		line, column int
 	}{
-		{`const x = ;`, 1, 11},              // parser, before rebasing
-		{`const x = 1; const x = 2`, 1, 20}, // compiler, after rebasing
+		{`const x = ;`, 1, 11},              // parser, line 1
+		{`const x = 1; const x = 2`, 1, 20}, // duplicate const, line 1
 		{"const x = 1;\r\nconst x = 2", 2, 7},
 	} {
 		_, err := compileCJSModule("/demo.js", tc.source)

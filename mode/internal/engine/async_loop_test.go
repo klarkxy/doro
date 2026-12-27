@@ -7,7 +7,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/dop251/goja"
+	"github.com/MoeForge/moejs"
 )
 
 func TestExitRetiresSubscriptionsBeforePublishing(t *testing.T) {
@@ -22,9 +22,9 @@ func TestExitRetiresSubscriptionsBeforePublishing(t *testing.T) {
 	r.registerScope(scope)
 	r.loop.EnterScope(scope.scopeID, scope.hosts)
 	done := make(chan struct{})
-	r.loop.RunWithScope(scope.scopeID, func(vm *goja.Runtime) {
+	r.loop.RunWithScope(scope.scopeID, func(vm *moejs.Runtime) {
 		defer close(done)
-		_, _ = vm.RunString(`new Promise(() => {}).then(() => 1); exit(7)`)
+		_, _ = runLoopScript(vm, `new Promise(() => {}).then(() => 1); exit(7)`)
 	})
 	<-done
 	r.loop.mu.Lock()
@@ -39,14 +39,14 @@ func TestInterruptBarrierPrecedesQueuedAwaits(t *testing.T) {
 		loop := NewEventLoop(EventLoopConfig{})
 		defer loop.Terminate()
 		holding, release, drained := make(chan struct{}), make(chan struct{}), make(chan struct{})
-		loop.RunWithScope(1, func(*goja.Runtime) {
+		loop.RunWithScope(1, func(*moejs.Runtime) {
 			close(holding)
 			<-release
 			// Each peer finishes within grace, their sum exceeds it.
 			for range 4 {
-				loop.awaitJobs = append(loop.awaitJobs, func(*goja.Runtime) { time.Sleep(40 * time.Millisecond) })
+				loop.enqueueAwaitJob(func(*moejs.Runtime) { time.Sleep(40 * time.Millisecond) })
 			}
-			loop.awaitJobs = append(loop.awaitJobs, func(*goja.Runtime) { close(drained) })
+			loop.enqueueAwaitJob(func(*moejs.Runtime) { close(drained) })
 		})
 		<-holding
 		tok := loop.BeginInterruptForScope(1, context.Canceled)
@@ -61,22 +61,6 @@ func TestInterruptBarrierPrecedesQueuedAwaits(t *testing.T) {
 	})
 }
 
-// Run the watcher exactly after goja selects the await observer, before
-// its first instruction. The rest of the current job queue includes a peer.
-type interruptOnResume struct {
-	*loopAsyncTracker
-	fire func()
-}
-
-func (t *interruptOnResume) Resumed(v any) {
-	t.loopAsyncTracker.Resumed(v)
-	if t.fire != nil && t.l.CurrentExecScope() == 2 {
-		fire := t.fire
-		t.fire = nil
-		fire()
-	}
-}
-
 func TestTimeoutDuringAwaitObserverPreservesPeer(t *testing.T) {
 	r, err := NewRuntime(RuntimeOptions{})
 	if err != nil {
@@ -87,15 +71,27 @@ func TestTimeoutDuringAwaitObserverPreservesPeer(t *testing.T) {
 		let release;
 		const shared = new Promise(r => { release = r }), seen = [];
 		const peer = shared.then(v => v + "1").then(v => v + "2");`, nil)
-	r.loop.RunOnLoop(func(vm *goja.Runtime) {
-		vm.SetAsyncContextTracker(&interruptOnResume{&loopAsyncTracker{r.loop}, func() {
-			r.getScope(2).beginInterrupt(context.DeadlineExceeded)
-		}})
-	})
+
+	// Fire a scoped timeout for turn 2 right as its await observer delivers,
+	// while turn 1's peer reaction chain is sharing the microtask drain.
+	fired := false
+	if err := r.loop.RunSync(func(*moejs.Runtime) {
+		r.loop.onAwaitObserver = func(scope int64) {
+			if !fired && scope == 2 {
+				fired = true
+				r.loop.onAwaitObserver = nil
+				r.getScope(2).beginInterrupt(context.DeadlineExceeded)
+			}
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	_, err = r.Eval(ctx, `
-		const waiting = (async () => {
+		var waiting;
+		waiting = (async () => {
 			try { await shared; seen.push("late") } finally { seen.push("finally") }
 		})();
 		release("ok");
@@ -139,6 +135,10 @@ func TestSubscriberThenableUsesRegisteringScope(t *testing.T) {
 				calls := 0
 				work := NewHostFunc(HostFuncOptions{Name: "work", CaptureContext: func(ctx context.Context) context.Context {
 					calls++
+					hosts := r.loop.execScope.hosts
+					if hosts == nil || !hosts.timed || !hosts.deadline.Equal(want) {
+						t.Errorf("execScope.hosts=%+v, want deadline %v", hosts, want)
+					}
 					if d, ok := ctx.Deadline(); !ok || !d.Equal(want) || !IsBackgroundHostCall(ctx) || r.loop.CurrentExecScope() != 2 {
 						t.Errorf("dispatch scope=%d background=%t deadline=%v, want scope 2 background and %v", r.loop.CurrentExecScope(), IsBackgroundHostCall(ctx), d, want)
 					}
@@ -160,71 +160,5 @@ func TestSubscriberThenableUsesRegisteringScope(t *testing.T) {
 				}
 			})
 		})
-	}
-}
-
-// Fire a scoped interrupt during the exact Grab() window inside
-// markResolverScope() when pushAsyncScope temporarily clears runningScope=0
-// and records markingScope=target. The interrupt must be buffered and delivered
-// immediately upon restoring runningScope before user JS enters a busy loop.
-type interruptOnNativeMarkerGrab struct {
-	*loopAsyncTracker
-	targetScope int64
-	fired       bool
-	fire        func()
-}
-
-func (t *interruptOnNativeMarkerGrab) Grab() any {
-	sub := t.loopAsyncTracker.Grab()
-	if !t.fired && t.l.markingResolver {
-		t.l.mu.Lock()
-		inWindow := t.l.runningScope == 0 && t.l.markingScope == t.targetScope
-		t.l.mu.Unlock()
-		if inWindow {
-			t.fired = true
-			t.fire()
-		}
-	}
-	return sub
-}
-
-func TestInterruptDuringNativeMarkerRegistrationIsDelivered(t *testing.T) {
-	r, err := NewRuntime(RuntimeOptions{InterruptGrace: 200 * time.Millisecond})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer r.Close()
-	mustEval(t, r, `
-		let start;
-		const shared = new Promise(r => { start = () => r("ok") });
-		const peer = shared.then(v => v + "1").then(v => v + "2").then(v => v + "3");`, nil)
-
-	tracker := &interruptOnNativeMarkerGrab{
-		loopAsyncTracker: &loopAsyncTracker{r.loop},
-		targetScope:      2,
-		fire: func() {
-			r.getScope(2).beginInterrupt(context.Canceled)
-		},
-	}
-	r.loop.RunOnLoop(func(vm *goja.Runtime) {
-		vm.SetAsyncContextTracker(tracker)
-	})
-
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
-	_, err = r.Eval(ctx, `
-		const task = eval("(async () => { await shared; while (true) {} })()");
-		start();
-		await task`, nil)
-	if !tracker.fired {
-		t.Fatal("expected hook to fire during markResolverScope() with runningScope=0 and markingScope=2")
-	}
-	var ev *EvalError
-	if !errors.As(err, &ev) || ev.Kind != ErrKindInterrupted || ev.Stuck || ctx.Err() != nil {
-		t.Fatalf("expected clean soft interrupt without stuck loop: err=%v ev=%+v", err, ev)
-	}
-	got := mustEval(t, r, `await peer`, nil)
-	if got.Value != "ok123" {
-		t.Fatalf("peer chain broken after deferred marker interrupt: %+v", got)
 	}
 }

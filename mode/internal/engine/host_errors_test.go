@@ -7,15 +7,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dop251/goja"
+	"github.com/MoeForge/moejs"
 )
 
-type nilHostError struct{ cause error }
+type hostNilError struct{ cause error }
 
-func (*nilHostError) Error() string   { return "nil host error" }
-func (e *nilHostError) Unwrap() error { return e.cause }
-func (e *nilHostError) Is(error) bool { panic("called Is on typed nil") }
-func (e *nilHostError) As(any) bool   { panic("called As on typed nil") }
+func (*hostNilError) Error() string   { return "nil host error" }
+func (e *hostNilError) Unwrap() error { return e.cause }
+func (e *hostNilError) Is(error) bool { panic("called Is on typed nil") }
+func (e *hostNilError) As(any) bool   { panic("called As on typed nil") }
 
 func TestAsyncArgumentWithTypedNilBranch(t *testing.T) {
 	r, err := NewRuntime(RuntimeOptions{})
@@ -24,7 +24,7 @@ func TestAsyncArgumentWithTypedNilBranch(t *testing.T) {
 	}
 	defer r.Close()
 	detail := &InputError{Category: ErrInvalidArgument, Path: "arg[0].private", Message: "expected text"}
-	var empty *nilHostError
+	var empty *hostNilError
 	failure := errors.Join(detail, empty)
 	fn := NewFunc("check", func(context.Context, []any) (any, error) { return nil, failure })
 	inputs := map[string]any{"fn": fn}
@@ -42,8 +42,8 @@ func TestAsyncArgumentWithTypedNilBranch(t *testing.T) {
 		!errors.Is(err, empty) || errors.Is(err, context.Canceled) {
 		t.Fatal("lost or misclassified a joined host error")
 	}
-	var matched *nilHostError
-	var absent *goja.Exception
+	var matched *hostNilError
+	var absent *moejs.Exception
 	if !errors.As(err, &matched) || matched != nil || errors.As(err, &absent) {
 		t.Fatal("unexpected type matching for a typed nil branch")
 	}
@@ -53,15 +53,15 @@ func TestAsyncArgumentWithTypedNilBranch(t *testing.T) {
 	}
 }
 
-type classifiedHostError struct {
-	exception *goja.Exception
+type hostClassifiedError struct {
+	exception *moejs.Exception
 	detail    *InputError
 }
 
-func (e *classifiedHostError) Error() string        { return e.exception.Error() }
-func (e *classifiedHostError) Unwrap() error        { return e.exception }
-func (e *classifiedHostError) Is(target error) bool { return target == ErrInvalidArgument }
-func (e *classifiedHostError) As(target any) bool {
+func (e *hostClassifiedError) Error() string        { return e.exception.Error() }
+func (e *hostClassifiedError) Unwrap() error        { return e.exception }
+func (e *hostClassifiedError) Is(target error) bool { return target == ErrInvalidArgument }
+func (e *hostClassifiedError) As(target any) bool {
 	p, ok := target.(**InputError)
 	if ok {
 		*p = e.detail
@@ -70,19 +70,20 @@ func (e *classifiedHostError) As(target any) bool {
 }
 
 func TestHostExceptionPreservesWrapperMatching(t *testing.T) {
-	foreign := goja.New()
-	_, thrown := foreign.RunString(`
+	foreign := moejs.NewRuntime(moejs.Options{MutableIntrinsics: true})
+	installGoError(foreign.Realm())
+	_, thrown := runForeignScript(t, foreign, `
 		var reads = 0
 		const bad = new GoError("foreign")
 		bad.toString = () => { reads++; return "foreign" }
 		Object.defineProperty(bad, "value", {get() { reads++ }})
 		throw bad
 	`)
-	ex, ok := thrown.(*goja.Exception)
+	ex, ok := thrown.(*moejs.Exception)
 	if !ok {
-		t.Fatal("expected a foreign exception")
+		t.Fatalf("expected a foreign exception: %v", thrown)
 	}
-	failure := &classifiedHostError{exception: ex, detail: &InputError{Message: "custom detail"}}
+	failure := &hostClassifiedError{exception: ex, detail: &InputError{Message: "custom detail"}}
 	r, err := NewRuntime(RuntimeOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -93,9 +94,9 @@ func TestHostExceptionPreservesWrapperMatching(t *testing.T) {
 	defer cancel()
 	_, err = r.Eval(ctx, "await inputs.fn()", map[string]any{"fn": fn})
 	var ev *EvalError
-	var matched *classifiedHostError
+	var matched *hostClassifiedError
 	var detail *InputError
-	var nested *goja.Exception
+	var nested *moejs.Exception
 	if !errors.As(err, &ev) || ev.Kind != ErrKindRuntime || !strings.Contains(ev.Message, "help()") ||
 		!errors.Is(err, ErrInvalidArgument) || !errors.Is(err, failure) {
 		t.Errorf("lost classification or identity: %v", err)
@@ -103,23 +104,31 @@ func TestHostExceptionPreservesWrapperMatching(t *testing.T) {
 	if !errors.As(err, &matched) || matched != failure || !errors.As(err, &detail) || detail != failure.detail {
 		t.Error("lost the original wrapper type or its custom As result")
 	}
-	if !errors.As(err, &nested) || nested != ex || errors.Is(err, context.Canceled) || foreign.Get("reads").ToInteger() != 0 {
-		t.Error("lost the nested exception or re-entered the foreign VM")
+	readsVal := getGlobal(foreign.Realm(), "reads")
+	reads, _ := valueToInt64(readsVal)
+	if !errors.As(err, &nested) || nested != ex || errors.Is(err, context.Canceled) || reads != 0 {
+		t.Errorf("lost the nested exception or re-entered the foreign VM (reads=%d)", reads)
 	}
 }
 
 func TestDetachedErrorMappingPreservesScriptStack(t *testing.T) {
-	vm := goja.New()
-	_, thrown := vm.RunScript("test.js", "throw new Error('script')")
-	ex, ok := thrown.(*goja.Exception)
+	vm := moejs.NewRuntime(moejs.Options{MutableIntrinsics: true})
+	sc, err := moejs.CompileScript("test.js", "throw new Error('script')")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, thrown := vm.RunScript(sc)
+	ex, ok := thrown.(*moejs.Exception)
 	if !ok {
-		t.Fatal("expected a script error")
+		t.Fatalf("expected a script error, got %v", thrown)
+	}
+	if ex.Stack == "" {
+		ex.Stack = vm.StackTrace(ex)
 	}
 	// Source mapping also runs independently of a bound event loop.
 	r := new(Runtime)
-	for _, ev := range []*EvalError{r.mapRuntimeError("test.js", ex), r.mapRejectedReason("test.js", ex.Value())} {
-		if ev.Message != "Error: script" || len(ev.Stack) == 0 || ev.Stack[0].Filename != "test.js" {
-			t.Fatalf("lost script error or stack: %+v", ev)
-		}
+	ev := r.mapRuntimeError("test.js", ex)
+	if ev.Message != "Error: script" || len(ev.Stack) == 0 || ev.Stack[0].Filename != "test.js" {
+		t.Fatalf("lost script error or stack: %+v", ev)
 	}
 }

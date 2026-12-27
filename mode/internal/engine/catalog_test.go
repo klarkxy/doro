@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dop251/goja"
+	"github.com/MoeForge/moejs"
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
@@ -49,7 +49,7 @@ func TestCatalogAbortedScopeStopsDiscoveryAndMatching(t *testing.T) {
 	if index.partial || len(index.items) != len(defaultWindowBuiltins)+1 {
 		t.Fatalf("cancellation counted as a partial result: %v", index.items)
 	}
-	if got := searchPage(goja.New(), index, "", 0); !goja.IsUndefined(got) {
+	if got := searchPage(moejs.NewRuntime(moejs.Options{MutableIntrinsics: true}), index, "", 0); !got.IsUndefined() {
 		t.Fatal("returned a page after cancellation")
 	}
 	if got := (&moduleLoader{reg: modules.NewStaticRegistry(nil)}).availableInfos(scope); got != nil {
@@ -79,7 +79,7 @@ func TestCatalogFinalDeepPageKeepsEarlierHints(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := newModuleLoader(&Runtime{loop: &EventLoop{}}, reg, modules.Limits{}, reg.ListAvailable())
-	vm := goja.New()
+	vm := moejs.NewRuntime(moejs.Options{MutableIntrinsics: true})
 	start := catalogCursor{phase: "op", at: maxCatalogScan}
 	index := m.capabilities("", start)
 	if len(index.items) != maxCatalogItems {

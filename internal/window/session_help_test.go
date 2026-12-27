@@ -32,6 +32,8 @@ func TestInteractiveSessionHelpUsesRealExports(t *testing.T) {
 					help(session[key]).includes(marker) && help(session[key]).includes("Example:"));
 				details && dir().includes("session") && help().includes("Host globals") &&
 					help("session").includes("session.show(n)") && !require.available().includes("session") &&
+					require.resolve("session") === null && require.resolve("doro/window") === null &&
+					!require.list().some(name => name.startsWith("doro/window")) &&
 					help(session.history).includes("(sync)") && help(session.archive).includes("(async)") &&
 					help(session).includes("session.save") === inputs.save &&
 					help(session.save).includes("overwrite") === inputs.save

@@ -36,7 +36,13 @@ const searchGuide = "Find operations by task with " + searchCall + ", then help(
 // words below are deliberately finite. Raw metadata stays in on-demand help.
 var taskVocabulary = strings.Fields("issue issues PR pull request review reviews repositories commits git branches browser screenshot navigate pages web search filesystem read write edit remove list grep glob subprocess command files directory database query SQL tables schema data documents tickets tasks calendar events email messages logs containers docker deployments charts images video audio media convert resize transcode books authors chapter chapters publish inventory stock price pricing currency payments invoices orders analytics feedback bugs tests code 库存 单价 金额 商品 订单 小说 章节 检索 更新 排行 作者 书籍 发布 问题 缺陷 反馈 仓库 提交 评审 数据库 查询 文件 搜索 转码 图片 视频")
 var taskWord = regexp.MustCompile(`[a-z0-9]+`)
-var identifier = regexp.MustCompile(`^[@\p{L}\p{N}_$.-][\p{L}\p{N}_.$/@+-]{0,95}$`)
+
+const identifierPattern = `^[@\p{L}\p{N}_$.-][\p{L}\p{N}_.$/@+-]`
+
+var identifier = regexp.MustCompile(identifierPattern + `{0,95}$`)
+
+// Mount listings have their own byte budget and must still use safe names.
+var mountIdentifier = regexp.MustCompile(identifierPattern + `*$`)
 
 func taskTerms(name, summary string) []string {
 	text := strings.ToLower(name + " " + summary)
@@ -67,24 +73,49 @@ func CapabilitySummary(reg mode.ModuleRegistry, redact func(string) string) stri
 // CapabilitySummaryWithBudget limits only the startup index, including the
 // search hint. The registry and the window's search results are unchanged.
 func CapabilitySummaryWithBudget(reg mode.ModuleRegistry, redact func(string) string, budget int) string {
+	summary, _, _ := StartupCatalogWithBudget(reg, redact, budget)
+	return summary
+}
+
+// StartupCatalog uses the default budget for callers without a configured limit.
+func StartupCatalog(reg mode.ModuleRegistry, redact func(string) string) (summary string, native, packages []string) {
+	return StartupCatalogWithBudget(reg, redact, SummaryBytes)
+}
+
+// StartupCatalogWithBudget derives the short task index and advertised module names
+// from one public snapshot. In particular, ListNative may include private
+// overlay entries and must not supplement a narrower AvailableLister.
+func StartupCatalogWithBudget(reg mode.ModuleRegistry, redact func(string) string, budget int) (summary string, native, packages []string) {
 	items := mode.Capabilities(reg)
-	if redact != nil {
-		for i := range items {
-			c := &items[i]
+	visible := items[:0]
+	for _, c := range items {
+		if redact != nil {
+			// Native module status is synthesized by Capabilities after the
+			// window checks the original fields. Provider statuses are explicit.
+			if redact(c.ID) != c.ID || redact(c.Source) != c.Source ||
+				(c.Source != "module" && redact(c.Status) != c.Status) ||
+				redact(c.Name) != c.Name || redact(c.Module) != c.Module {
+				continue
+			}
 			c.Summary = redact(c.Summary)
-			// A rewritten identifier could refer to a different operation.
-			if redact(c.Name) != c.Name {
-				c.Name = ""
-			}
-			if redact(c.Module) != c.Module {
-				c.Module = ""
-			}
 			for j, k := range c.Keywords {
 				c.Keywords[j] = redact(k)
 			}
 		}
+		visible = append(visible, c)
+		if !c.FitsWindowLimits() || !mountIdentifier.MatchString(c.Module) {
+			continue
+		}
+		switch c.Source {
+		case "module":
+			native = append(native, c.Module)
+		case "package":
+			packages = append(packages, c.Module)
+		}
 	}
-	return summarize(items, budget)
+	slices.Sort(native)
+	slices.Sort(packages)
+	return summarize(visible, budget), native, packages
 }
 
 func summarize(items []mode.Capability, budget int) string {
@@ -100,7 +131,7 @@ func summarize(items []mode.Capability, budget int) string {
 	groups := map[string]*taskGroup{}
 	partial := false
 	for _, c := range items {
-		if c.Source == "index" {
+		if c.Source == "index" || !c.FitsWindowLimits() {
 			partial = true
 			continue
 		}

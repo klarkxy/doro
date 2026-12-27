@@ -392,3 +392,221 @@ func TestPackageHelpRequiresOriginalRegistration(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadedPackageHelpAvoidsDescriptorSetters(t *testing.T) {
+	reg := modules.NewStaticRegistry(nil)
+	if err := reg.RegisterSource("/node_modules/number.js", []byte("module.exports = 42")); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RegisterSource("/node_modules/object.js", []byte(`
+		module.exports = {
+			n: 1,
+			get lazy() { hits++ },
+			set write(v) { hits++ },
+			get both() { hits++ },
+			set both(v) { hits++ }
+		};
+		Object.setPrototypeOf(module.exports, new Proxy({}, {
+			get() { hits++ }, getOwnPropertyDescriptor() { hits++ }
+		}));
+	`)); err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got := mustEval(t, r, `
+		(() => {
+			globalThis.hits = 0;
+			require("number");
+			require("object");
+			const fields = ["value", "writable", "get", "set", "enumerable", "configurable"];
+			const hook = Object.create(null);
+			hook.configurable = true;
+			hook.set = () => { hits++ };
+			for (const field of fields) Object.defineProperty(Object.prototype, field, hook);
+			try {
+				return [help("number"), help("object"), hits].join("|");
+			} finally {
+				for (const field of fields) delete Object.prototype[field];
+			}
+		})()
+	`, nil).Value.(string)
+	for _, want := range []string{"loaded): number|", "n: number", "lazy: [Getter]", "write: [Setter]", "both: [Getter/Setter]", "|0"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in package help and hook count: %s", want, got)
+		}
+	}
+}
+
+func TestPackageHelpSurvivesDuplicateListings(t *testing.T) {
+	base := modules.NewStaticRegistry(nil)
+	if err := base.RegisterSourceWithHelp("/node_modules/book.js", []byte("exports.read = () => 1"),
+		&modules.PackageHelp{Summary: "book summary", Detail: "book manual", Members: map[string]string{"read": "read notes"}}); err != nil {
+		t.Fatal(err)
+	}
+	documented := base.ListAvailable()[0]
+	plain := documented
+	plain.Help = nil
+	empty := plain
+	empty.Help = &modules.PackageHelp{}
+	other := plain
+	other.Help = &modules.PackageHelp{Detail: "second manual"}
+	static := plain
+	static.Help = &modules.PackageHelp{Detail: documented.Help.Detail}
+	for _, infos := range [][]modules.ModuleInfo{
+		{plain, empty, other, static, documented},
+		{documented, static, other, empty, plain},
+	} {
+		reg := &listedHelpRegistry{Registry: base, infos: infos}
+		r, err := NewRuntime(RuntimeOptions{Modules: reg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		if got := mustEval(t, r, `
+			const hits = help.search("package:book:book").matches;
+			require.available().join() === "book" && hits.length === 1 &&
+			help("book").includes("book manual") && help(hits[0].id).includes("book manual") &&
+			!require.list().length && help(require("book").read).includes("read notes")
+		`, nil); got.Value != true {
+			t.Errorf("lost help with documented entry first = %t", infos[0].Help == documented.Help)
+		}
+	}
+}
+
+func TestPackageHelpTiesUseTheRegisteredSourceAndStableMemberDocs(t *testing.T) {
+	const path = "/node_modules/manual.js"
+	base := modules.NewStaticRegistry(nil)
+	register := func(label string) modules.ModuleInfo {
+		t.Helper()
+		err := base.RegisterSourceWithHelp(path, []byte("exports.read = () => 42; exports.extra = () => 0"),
+			&modules.PackageHelp{Summary: "summary", Detail: "manual text", Members: map[string]string{"read": label}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return base.ListAvailable()[0]
+	}
+	stale := register("a-stale")
+	stale.Help.Members["extra"] = "foreign member"
+	current := register("current")
+	other := base.ListAvailable()[0]
+	other.Help.Members["read"] = "z-other"
+	for _, tc := range []struct {
+		name          string
+		first, second modules.ModuleInfo
+	}{
+		{"versions", stale, current},
+		{"members", other, current},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, infos := range [][]modules.ModuleInfo{{tc.first, tc.second}, {tc.second, tc.first}} {
+				reg := &listedHelpRegistry{Registry: base, infos: infos}
+				r, err := NewRuntime(RuntimeOptions{Modules: reg})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer r.Close()
+				got := mustEval(t, r, `
+					const before = help("manual");
+					const m = require("manual");
+					[before.includes("not yet loaded"), help("manual").includes("package, loaded"),
+						help().includes("manual (package) [loaded]"), help(m.read),
+						help(m.extra).includes("foreign member"), help.search("package:manual:manual").total].join("|")
+				`, nil).Value
+				if got != "true|true|true|manual.read\ncurrent|false|1" {
+					t.Errorf("first=%q: got %q", infos[0].Help.Members["read"], got)
+				}
+			}
+		})
+	}
+}
+
+func TestPackageHelpTieCannotAuthorizeLaterReplacement(t *testing.T) {
+	const path = "/node_modules/replaced.js"
+	base := modules.NewStaticRegistry(nil)
+	register := func() modules.ModuleInfo {
+		t.Helper()
+		err := base.RegisterSourceWithHelp(path, []byte("exports.read = () => 1"),
+			&modules.PackageHelp{Detail: "same manual", Members: map[string]string{"read": "member notes"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return base.ListAvailable()[0]
+	}
+	reg := &listedHelpRegistry{Registry: base, infos: []modules.ModuleInfo{register(), register()}}
+	r, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	register()
+	if got := mustEval(t, r, `
+		const replaced = require("replaced");
+		help("replaced").includes("startup snapshot only") &&
+			!help(replaced.read).includes("member notes")
+	`, nil); got.Value != true {
+		t.Fatal("a new registration inherited an earlier entry's manual")
+	}
+}
+
+func TestPackageHelpCurrentEntryPrecedesManualAndPathOrder(t *testing.T) {
+	for _, tc := range []struct{ name, oldFile, oldDetail string }{
+		{"manual", "a.js", "aaa obsolete"},
+		{"path", "z.js", "current notes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := modules.NewStaticRegistry(nil)
+			register := func(file, detail, member string) modules.ModuleInfo {
+				t.Helper()
+				const dir = "/node_modules/book/"
+				if err := base.RegisterSource(dir+"package.json", []byte(fmt.Sprintf(`{"main":%q}`, file))); err != nil {
+					t.Fatal(err)
+				}
+				if err := base.RegisterSourceWithHelp(dir+file, []byte("exports.read = () => 1"),
+					&modules.PackageHelp{Summary: "shared", Detail: detail, Members: map[string]string{"read": member}}); err != nil {
+					t.Fatal(err)
+				}
+				return base.ListAvailable()[0]
+			}
+			old := register(tc.oldFile, tc.oldDetail, "obsolete member")
+			current := register("a.js", "current notes", "current member")
+			for _, infos := range [][]modules.ModuleInfo{{old, current}, {current, old}} {
+				r, err := NewRuntime(RuntimeOptions{Modules: &listedHelpRegistry{Registry: base, infos: infos}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer r.Close()
+				got := mustEval(t, r, `
+					const book = require("book");
+					[help("book"), help("package:book:book"), help(book.read)].join("|")
+				`, nil).Value.(string)
+				if !strings.Contains(got, "package, loaded") || strings.Count(got, "current notes") != 2 || !strings.Contains(got, "current member") {
+					t.Errorf("wrong package documentation: %q", got)
+				}
+			}
+		})
+	}
+}
+
+func TestPackageHelpDuplicateClippedDescriptionIsStable(t *testing.T) {
+	base := modules.NewStaticRegistry(nil)
+	prefix := strings.Repeat("x", modules.MaxSummaryBytes-len("…"))
+	entry := func(summary string) modules.ModuleInfo {
+		return modules.ModuleInfo{Name: "book", Kind: "package", Help: &modules.PackageHelp{Summary: summary, Detail: "same"}}
+	}
+	short, long := entry(prefix+"…"), entry(prefix+" tail")
+	for _, infos := range [][]modules.ModuleInfo{{short, long}, {long, short}} {
+		reg := &listedHelpRegistry{Registry: base, infos: infos}
+		r, err := NewRuntime(RuntimeOptions{Modules: reg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		if got := mustEval(t, r, `help.search("book").partial`, nil).Value; got != true {
+			t.Errorf("lost partial signal with first description of %d bytes", len(infos[0].Help.Summary))
+		}
+	}
+}

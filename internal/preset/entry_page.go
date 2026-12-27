@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"syscall"
 
@@ -84,6 +85,14 @@ func (p *entryPage) result(source string) mode.HostResult {
 	w := &mode.SourceWarning{Source: source, Reason: reason, Truncated: p.more}
 	switch reason {
 	case "":
+		// A continuation must round-trip through both the native offset
+		// parser and JavaScript Number. Only test this after proving more.
+		const maxOffset = min(int64(math.MaxInt), mode.MaxSafeInteger)
+		if int64(p.offset) > maxOffset-int64(len(p.items)) {
+			w.Reason = "offsetLimit"
+			w.Hint = "Narrow the search by directory and restart at offset 0. The next offset exceeds the supported range."
+			break
+		}
 		w.Reason = "maxEntries"
 		w.NextOffset = p.offset + len(p.items)
 		props["nextOffset"] = w.NextOffset
@@ -126,25 +135,8 @@ func (p *entryPage) allowed(w *workspace, path string, d fs.DirEntry) bool {
 	}
 	isLink := d.Type()&(os.ModeSymlink|fs.ModeIrregular) != 0
 	ok, err := w.guard.checkEntry(path, d)
-	if err != nil && !(isLink && missingEntryTarget(err)) {
+	if err != nil && !(isLink && (missingEntryTarget(err) || errors.Is(err, ErrPathGuardDenied))) {
 		p.unknown = "ioError"
 	}
-	if !ok {
-		return false
-	}
-	if isLink {
-		// Resolve even missing leaves so excluded destinations and intermediate
-		// links never consume an entry or make a full page look truncated.
-		target, display, hops, err := w.guard.resolvePathFrom(w.guard.PrimaryRoot(), path, true)
-		if err != nil {
-			if !errors.Is(err, ErrPathGuardDenied) && !missingEntryTarget(err) {
-				p.unknown = "ioError"
-			}
-			return false
-		}
-		if w.guard.CheckOperationWithHops(PathOpRead, path, target, display, hops) != nil {
-			return false
-		}
-	}
-	return true
+	return ok
 }

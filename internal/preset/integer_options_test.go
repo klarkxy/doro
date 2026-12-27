@@ -20,7 +20,7 @@ func TestCappedIntegerOptions(t *testing.T) {
 		const glob = await fs.glob("*.txt", {maxEntries: n});
 		const read = await fs.read("note.txt", {maxBytes: n});
 		const grep = await fs.grep("needle", {maxMatches: n});
-		const proc = await exec.run("go", ["version"], {maxOutputBytes: n});
+		const proc = await exec.run("go", ["version"], {maxOutputBytes: n, timeoutMs: n});
 		return [list.maxEntries, glob.maxEntries, read.content, grep.matches.length, proc.exitCode];
 	`)
 	want := []any{int64(hardListMaxEntries), int64(hardListMaxEntries), "needle", int64(1), int64(0)}

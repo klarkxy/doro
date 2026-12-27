@@ -36,6 +36,7 @@ type interactiveWindowOptions struct {
 	MaxTotalTokens int64
 	ToolTimeout    time.Duration
 	ForcePrompt    bool
+	Editor         tui.LineEditor // Optional terminal adapter for scripted interactive sessions.
 	InterruptCh    <-chan struct{}
 	DebugRecorder  *debuglog.Recorder
 	InitialBuild   *preset.BuildResult
@@ -199,7 +200,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		val := a.getenv(key)
 		return val, val != ""
 	}
-	interactive := tui.IsInteractiveIO(a.stdin(), a.stdout())
+	interactive := opts.Editor != nil || tui.IsInteractiveIO(a.stdin(), a.stdout())
 	noColor := tui.NoColorEnabled(lookupEnv)
 	plain := !interactive
 	color := !plain && !noColor
@@ -213,12 +214,20 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	})
 
 	var ui *tui.TUI
-	userAsker := window.TUIUserAskerWithRequest(func(askCtx context.Context, req window.UserAskRequest) (string, error) {
+	userAsker := func(askCtx context.Context, req window.UserAskRequest) (window.UserAskReply, error) {
 		if ui == nil {
-			return "", window.ErrUnattended
+			return window.UserAskReply{}, window.ErrUnattended
 		}
-		return ui.PromptAskFrom(askCtx, req.FromActor, req.FloorDepth, req.Question, req.Secret)
-	})
+		raw, cls, err := ui.PromptAnswer(askCtx, req.FromActor, req.FloorDepth, req.Question, req.Secret)
+		if err != nil {
+			return window.UserAskReply{}, err
+		}
+		reply := window.UserAskReply{RawInput: raw, EvaluateAsJS: true}
+		if cls.Kind == tui.InputCommentOnly {
+			reply.CommentText = &cls.CommentText
+		}
+		return reply, nil
+	}
 
 	var doroCfg *window.DoroConfig
 	if opts.HasModel && client != nil {
@@ -232,7 +241,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 					}, nil
 				}
 				question := fmt.Sprintf("Allow run_code? [y/N]\n%s", strings.TrimSpace(req.Code))
-				ans, err := ui.PromptAskFrom(pCtx, "doro", 1, question, false)
+				ans, err := ui.PromptConfirmation(pCtx, question)
 				if err != nil {
 					if errors.Is(err, tui.ErrInterrupted) || errors.Is(err, context.Canceled) {
 						return agent.PermissionReply{Decision: agent.PermissionDeny, Reason: "interrupted"}, err
@@ -322,6 +331,8 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	showPrompt := interactive || opts.ForcePrompt
 	tuiCfg := tui.Config{
 		Backend:     backend,
+		HasModel:    doroCfg != nil,
+		Editor:      opts.Editor,
 		Actor:       "user",
 		Stdin:       a.stdin(),
 		Stdout:      a.stdout(),

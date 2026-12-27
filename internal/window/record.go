@@ -37,6 +37,7 @@ type PublicTurn struct {
 	LogsTruncated  bool             `json:"logs_truncated,omitempty"`
 	LogsDropped    int              `json:"logs_dropped,omitempty"`
 	BackgroundLogs bool             `json:"background_logs,omitempty"`
+	Notice         string           `json:"notice,omitempty"`
 	ErrorMessage   string           `json:"error_message,omitempty"`
 	Error          *agent.ToolError `json:"error,omitempty"`
 	// FoldedCode, FoldedResult, and FoldedLines freeze the screen-folded view at
@@ -336,6 +337,9 @@ func (p *PublicRecord) formatSingleTurnForAgent(t PublicTurn) string {
 			b.WriteString(errRendered)
 			b.WriteByte('\n')
 		}
+	}
+	if t.Notice != "" {
+		b.WriteString(tui.StripANSI(r.RenderSystemNotice(t.FloorDepth, t.Notice)))
 	}
 	return strings.TrimRight(b.String(), "\n")
 }

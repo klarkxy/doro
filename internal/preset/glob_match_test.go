@@ -27,11 +27,27 @@ func TestGlobMatchAndDescend(t *testing.T) {
 		{"**/*.go", ".cache", true, false, false, true},
 		{"**/.cache/*.go", "a/.cache", false, false, false, true},
 		{"**/.cache/*.go", "a/.cache/.other", false, false, false, false},
+		{"**/*.go", "src/.hidden.go", false, true, false, false},
+		{"**/.*.go", "src/.hidden.go", false, true, true, false},
+		{"**/*.go", "src/.hidden.go", true, true, true, true},
 		{"**/文?.Go", "子/文档.go", false, true, true, true},
 	} {
 		match, down, err := globMatch(t.Context(), strings.Split(tc.pat, "/"), strings.Split(tc.path, "/"), tc.hidden, tc.fold)
 		if err != nil || match != tc.match || down != tc.descend {
 			t.Errorf("%s in %s: got %t/%t, %v", tc.pat, tc.path, match, down, err)
+		}
+	}
+}
+
+func BenchmarkGlobHiddenName(b *testing.B) {
+	pat := []string{strings.Repeat("A", 64<<10) + "*"}
+	path := []string{".hidden"}
+	ctx := b.Context()
+	b.ReportAllocs()
+	for b.Loop() {
+		match, down, err := globMatch(ctx, pat, path, false, true)
+		if match || down || err != nil {
+			b.Fatalf("match=%t descend=%t err=%v", match, down, err)
 		}
 	}
 }

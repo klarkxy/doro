@@ -1,6 +1,9 @@
 package preset
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -93,6 +96,7 @@ func TestGrepOnlyProbesEligibleDirectories(t *testing.T) {
 	}{
 		{"src/sub/*.go", `src\sub`, true}, {"*.go", "other/deep", true}, {"/only.go", "other", false},
 		{"src/*.go", "src", true}, {"src/*.go", "src/sub", false},
+		{"src/*.go", "src/pkg.go", !os.IsPathSeparator('\\')}, {"src/*.go", "src/pkg.go/sub", false},
 		{"src/**/x", "src/sub", true}, {"src/**/x", "other", false},
 		{"{src,app}/*.go", "app", true}, {"docs/", "docs/sub", true},
 	} {
@@ -121,6 +125,139 @@ func TestGrepAccessChangeInvalidatesOffsets(t *testing.T) {
 		if !w.Truncated || w.NextOffset != 0 || !strings.Contains(w.Hint, "restart at offset 0") ||
 			strings.Contains(w.Hint, "same offset") || res.Value.(map[string]any)["ioError"] != true {
 			t.Fatalf("unsafe offset for %s: %+v", reason, w)
+		}
+	}
+}
+
+type grepStatReader struct {
+	io.Reader
+	stat func() (os.FileInfo, error)
+}
+
+func (r grepStatReader) Stat() (os.FileInfo, error) { return r.stat() }
+
+func TestGrepFilesCancelDuringFinalStat(t *testing.T) {
+	info, err := os.Stat(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, statErr := range []error{nil, os.ErrPermission} {
+		ctx, cancel := context.WithCancel(t.Context())
+		r := grepStatReader{strings.NewReader("hit\n"), func() (os.FileInfo, error) {
+			cancel()
+			return info, statErr
+		}}
+		p := testGrepPage("files", 0)
+		err := p.scanReader(ctx, &grepBuffers{}, r, 4, "found")
+		cancel()
+		if !errors.Is(err, context.Canceled) || p.ioError || p.oversized {
+			t.Errorf("stat error=%v: scan error=%v, page=%+v", statErr, err, p)
+		}
+	}
+}
+
+func TestGrepBackslashOnlyFilename(t *testing.T) {
+	if os.IsPathSeparator('\\') {
+		t.Skip("backslash is a path separator")
+	}
+	root := t.TempDir()
+	for _, dir := range []string{"src/pkg", "src/pkg/\\\\", "src\\pkg"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, dir, "\\"), []byte("hit\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s, cleanup := buildConfinedCodingSession(t, root)
+	defer cleanup()
+	for _, pattern := range []string{"src/pkg", "/src/p?g", "{other,src}/*"} {
+		m, err := compileGrepGlob(pattern)
+		if err != nil || !m.Match("src/pkg/\\") {
+			t.Fatalf("baseline matcher rejected %q: %v", pattern, err)
+		}
+		out := submitFS(t, s, fmt.Sprintf(`return (await require("fs").grep("hit",{mode:"files",glob:%q})).matches.sort().join("|")`, pattern))
+		if len(out.SourceWarnings) != 0 || out.Value != `src/pkg/\|src/pkg/\\/\|src\pkg/\` {
+			t.Errorf("pattern %q: %+v", pattern, out)
+		}
+	}
+}
+
+func TestGrepConfinedBrokenLinkCoverage(t *testing.T) {
+	root := t.TempDir()
+	for _, file := range []string{"blocker", "visible.go"} {
+		if err := os.WriteFile(filepath.Join(root, file), []byte("hit\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The last lookup fails with ENOTDIR on Unix. Only the second link
+	// reveals which destinations are already excluded by policy.
+	for _, link := range [][2]string{
+		{"blocker/.env", "hidden"}, {"hidden", "alias.go"},
+		{"blocker/fixture.private", "custom"}, {"custom", "custom.go"},
+		{"blocker/plain", ".env"}, {".env", "middle"}, {"middle", "middle.go"},
+		{"blocker/plain", "plain"}, {"plain", "unknown.txt"},
+	} {
+		if err := os.Symlink(filepath.FromSlash(link[0]), filepath.Join(root, link[1])); err != nil {
+			t.Skipf("symlink creation: %v", err)
+		}
+	}
+	s, cleanup := buildCodingSessionWithOpts(t, ApplyOptions{
+		WorkDir: root, TrustMode: true, ConfineWorkDir: true,
+		PathGuard: PathGuardConfig{ProtectedPaths: []string{"*.private"}},
+	})
+	defer cleanup()
+	complete := submitFS(t, s, `
+		const fs = require("fs");
+		const page = await fs.grep("hit", {mode:"files", glob:"*.go", noIgnore:true});
+		if (page.ioError || page.truncated) throw Error("unexpected coverage loss");
+		return page.matches.join();
+	`)
+	if len(complete.SourceWarnings) != 0 || complete.Value != "visible.go" {
+		t.Fatalf("protected links: %+v", complete)
+	}
+	unknown := submitFS(t, s, `return (await fs.grep("hit", {glob:"*.txt"})).ioError`)
+	if unknown.Value != true || len(unknown.SourceWarnings) != 1 || unknown.SourceWarnings[0].Reason != "ioError" || unknown.SourceWarnings[0].Truncated {
+		t.Fatalf("unknown link: %+v", unknown)
+	}
+}
+
+func TestConfinedLinkInspectionFailureWithAllowlist(t *testing.T) {
+	// An overlong component gives a deterministic inspection error on
+	// Unix, including when tests run as root. Do not rely on chmod.
+	root := t.TempDir()
+	target := filepath.Join(strings.Repeat("d", 300), "value.private")
+	if _, err := os.Lstat(filepath.Join(root, target)); err == nil || os.IsNotExist(err) {
+		t.Skip("filesystem permits the long component")
+	}
+	if err := os.Symlink(target, filepath.Join(root, "second")); err != nil {
+		t.Skipf("symlink creation: %v", err)
+	}
+	if err := os.Symlink("second", filepath.Join(root, "first")); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, allowed := range []bool{false, true} {
+		cfg := PathGuardConfig{ProtectedPaths: []string{"*.private"}}
+		if allowed {
+			cfg.AllowedPaths = []string{"value.private"}
+		}
+		g, err := NewPathGuard([]string{root}, true, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		name := filepath.Join(g.PrimaryRoot(), entries[0].Name())
+		// An allowlist can change the coverage verdict, never make a
+		// failed lookup readable. Direct access still reports the error.
+		ok, err := g.checkEntry(name, entries[0])
+		if ok || (err != nil) != allowed {
+			t.Fatalf("allowlisted=%t: readable=%t err=%v", allowed, ok, err)
+		}
+		if _, _, err := g.ResolvePath("first", false); !errors.Is(err, errPathInspection) {
+			t.Fatalf("direct access: %v", err)
 		}
 	}
 }

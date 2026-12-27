@@ -9,8 +9,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"weak"
 
 	"github.com/dop251/goja"
+	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
 const (
@@ -37,19 +39,22 @@ type MisuseHint struct {
 }
 
 type hostDoc struct {
+	packageInfo *modules.ModuleInfo // Reapply current redaction before clipping callable summaries.
 	Name        string
 	Description string
 	Detail      string
 	Sync        bool
 	Builtin     bool
 	Native      bool
-	delegate    *lazyHelpMember
+	// Only top-level native exports have an owner in Runtime.modDocs.
+	exports  *goja.Object
+	member   string
+	delegate *lazyHelpMember
 }
 
 type moduleDoc struct {
-	Name        string
-	Description string
-	Global      bool
+	Name   string
+	Global bool
 }
 
 type exitInterrupt struct {
@@ -58,19 +63,30 @@ type exitInterrupt struct {
 
 var gojaProxyType = reflect.TypeOf(goja.Proxy{})
 
-var defaultWindowBuiltins = []string{
-	"clearImmediate",
-	"clearInterval",
-	"clearTimeout",
-	"console",
-	"dir",
-	"exit",
-	"help",
-	"require",
-	"setImmediate",
-	"setInterval",
-	"setTimeout",
-	"sleep",
+// Describe the installed API without reading mutable JavaScript properties.
+// Dotted keys are members and do not create extra top-level dir() entries.
+var defaultWindowBuiltins = map[string]string{
+	"clearImmediate":    "clearImmediate(id) cancels a queued immediate callback.",
+	"clearInterval":     "clearInterval(id) cancels a repeating timer.",
+	"clearTimeout":      "clearTimeout(id) cancels a one-shot timer.",
+	"console":           "Write messages to the window log.",
+	"console.debug":     "console.debug(...values) records a debug message.",
+	"console.error":     "console.error(...values) records an error message.",
+	"console.info":      "console.info(...values) records an informational message.",
+	"console.log":       "console.log(...values) records a log message.",
+	"console.warn":      "console.warn(...values) records a warning.",
+	"dir":               "dir([x]) lists window symbols or own property names without invoking getters.",
+	"exit":              "exit([code]) ends the current turn with an optional integer status.",
+	"help":              "help([x]) inspects the window, a public ID, a module or a value.",
+	"help.search":       "help.search(query, offset?, cursor?) finds visible capabilities by task, alias or name.",
+	"require":           "require(name) loads a registered native or virtual CommonJS module.",
+	"require.available": "require.available() lists visible module names without loading them.",
+	"require.list":      "require.list() lists loaded native names and virtual CommonJS file IDs.",
+	"require.resolve":   "require.resolve(name): " + resolveHelp,
+	"setImmediate":      "setImmediate(callback, ...args) queues a callback and returns its ID.",
+	"setInterval":       "setInterval(callback, ms, ...args) schedules a repeating timer and returns its ID.",
+	"setTimeout":        "setTimeout(callback, ms, ...args) schedules a one-shot timer and returns its ID.",
+	"sleep":             "await sleep(ms) waits for the specified milliseconds and honors cancellation.",
 }
 
 // Only suggest a replacement if the window exports that function.
@@ -102,9 +118,9 @@ func (r *Runtime) recordHostDoc(obj *goja.Object, doc hostDoc) {
 	}
 	if doc.Builtin || doc.Native {
 		if r.nativeHostDocs == nil {
-			r.nativeHostDocs = make(map[*goja.Object]hostDoc)
+			r.nativeHostDocs = make(map[weak.Pointer[goja.Object]]hostDoc)
 		}
-		r.nativeHostDocs[obj] = doc
+		r.nativeHostDocs[weak.Make(obj)] = doc
 		return
 	}
 	if r.inputHostDocs == nil {
@@ -126,7 +142,11 @@ func (r *Runtime) lookupHostDoc(obj *goja.Object) (hostDoc, bool) {
 	if obj == nil {
 		return hostDoc{}, false
 	}
-	if doc, ok := r.nativeHostDocs[obj]; ok {
+	// Avoid registering weak pointers for arbitrary data visited by help().
+	if _, callable := goja.AssertFunction(obj); !callable {
+		return hostDoc{}, false
+	}
+	if doc, ok := r.nativeHostDocs[weak.Make(obj)]; ok {
 		if doc.delegate != nil && !doc.delegate.current(r) {
 			return hostDoc{}, false
 		}
@@ -286,6 +306,10 @@ func (r *Runtime) installBuiltins(vm *goja.Runtime) {
 // --- Trap-free, getter-free, prototype-pollution-proof property inspection helpers ---
 
 func (r *Runtime) safeOwnPropNamesWithSurrogates(vm *goja.Runtime, obj *goja.Object, limit int) ([]string, map[int]bool, int, bool) {
+	return r.readOwnPropNames(vm, obj, limit, false)
+}
+
+func (r *Runtime) readOwnPropNames(vm *goja.Runtime, obj *goja.Object, limit int, forHelp bool) ([]string, map[int]bool, int, bool) {
 	if obj == nil || isJSProxy(obj) || r.safeOwnNamesFn == nil {
 		return nil, nil, 0, false
 	}
@@ -310,9 +334,20 @@ func (r *Runtime) safeOwnPropNamesWithSurrogates(vm *goja.Runtime, obj *goja.Obj
 	}
 	out := make([]string, 0, min(n, maxDirItems+1))
 	var loneIdx map[int]bool
+	remaining := maxHelpBytes
 	for i := range n {
 		raw, ok := outObj.Get(strconv.Itoa(i)).(goja.String)
 		if !ok {
+			continue
+		}
+		if forHelp {
+			// Keep only complete, addressable names. Snapshot serialization
+			// handles lone surrogates separately and has its own budgets.
+			key, fits := fitJSString(raw, r.importedStringType(vm), remaining)
+			if fits && !hasLoneSurrogate(raw, key) {
+				out = append(out, key)
+				remaining -= len(key)
+			}
 			continue
 		}
 		key := raw.String()
@@ -320,7 +355,7 @@ func (r *Runtime) safeOwnPropNamesWithSurrogates(vm *goja.Runtime, obj *goja.Obj
 			// Keep the original JS key for the enumerability check. A Go
 			// string would conflate it with a real replacement character.
 			info := r.safeOwnPropDescKey(obj, raw)
-			if info.readErr != nil {
+			if info.readErr != nil && !info.exists {
 				return nil, nil, 0, false
 			}
 			if info.enumerable {
@@ -336,8 +371,53 @@ func (r *Runtime) safeOwnPropNamesWithSurrogates(vm *goja.Runtime, obj *goja.Obj
 }
 
 func (r *Runtime) safeOwnPropNames(vm *goja.Runtime, obj *goja.Object, limit int) ([]string, int, bool) {
-	names, _, total, ok := r.safeOwnPropNamesWithSurrogates(vm, obj, limit)
+	names, _, total, ok := r.readOwnPropNames(vm, obj, limit, true)
 	return names, total, ok
+}
+
+// Preserve the original JS key for lookups. Its display string may replace
+// unpaired UTF-16 surrogates with U+FFFD, which can be a different own key.
+type ownPropKey struct {
+	name string
+	raw  goja.String
+}
+
+func (r *Runtime) safeOwnPropKeys(vm *goja.Runtime, obj *goja.Object, limit int) ([]ownPropKey, int, bool) {
+	return r.readOwnPropKeys(vm, obj, limit, true)
+}
+
+// Snapshot validation must inspect all original keys up to the inspection
+// cap. Presentation budgets only apply to the keys shown in help.
+func (r *Runtime) readOwnPropKeys(vm *goja.Runtime, obj *goja.Object, limit int, forHelp bool) ([]ownPropKey, int, bool) {
+	if obj == nil || isJSProxy(obj) || r.safeOwnNamesFn == nil {
+		return nil, 0, false
+	}
+	res, err := safeCallCallable(r.safeOwnNamesFn, goja.Undefined(), obj, vm.ToValue(limit))
+	outObj, ok := res.(*goja.Object)
+	if err != nil || !ok {
+		return nil, 0, false
+	}
+	// The captured helper returns an object with a null prototype.
+	totalVal, lenVal := outObj.Get("total"), outObj.Get("len")
+	if totalVal == nil || lenVal == nil {
+		return nil, 0, false
+	}
+	n := max(0, int(lenVal.ToInteger()))
+	out := make([]ownPropKey, 0, min(n, maxDirItems+1))
+	remaining := maxHelpBytes
+	for i := range n {
+		if raw, ok := outObj.Get(strconv.Itoa(i)).(goja.String); ok {
+			if !forHelp {
+				out = append(out, ownPropKey{raw.String(), raw})
+				continue
+			}
+			if key, fits := fitJSString(raw, r.importedStringType(vm), remaining); fits {
+				out = append(out, ownPropKey{key, raw})
+				remaining -= len(key)
+			}
+		}
+	}
+	return out, int(totalVal.ToInteger()), true
 }
 
 type ownPropInfo struct {
@@ -350,17 +430,16 @@ type ownPropInfo struct {
 }
 
 func (r *Runtime) safeOwnPropDesc(vm *goja.Runtime, obj *goja.Object, key string) ownPropInfo {
-	// Goja materializes a lazy Error.stack even for a descriptor lookup,
-	// which can call user-defined name and message getters.
-	if key == "stack" && obj != nil && !isJSProxy(obj) && obj.ClassName() == "Error" {
-		return ownPropInfo{readErr: errors.New("cannot safely inspect Error.stack")}
-	}
 	return r.safeOwnPropDescKey(obj, vm.ToValue(key))
 }
 
 func (r *Runtime) safeOwnPropDescKey(obj *goja.Object, key goja.Value) ownPropInfo {
 	if obj == nil || isJSProxy(obj) || r.safeGetOwnDescFn == nil {
 		return ownPropInfo{readErr: errors.New("descriptor inspection unavailable")}
+	}
+	// Goja can read user-defined name and message getters for a lazy stack.
+	if obj.ClassName() == "Error" && key.String() == "stack" {
+		return ownPropInfo{readErr: errors.New("cannot safely inspect Error.stack")}
 	}
 	res, err := safeCallCallable(r.safeGetOwnDescFn, goja.Undefined(), obj, key)
 	if err != nil {
@@ -404,19 +483,26 @@ func (r *Runtime) safeOwnPropDescKey(obj *goja.Object, key goja.Value) ownPropIn
 			accessorLabel: label,
 		}
 	}
-	return ownPropInfo{
-		exists:     true,
-		enumerable: enumerable,
-		value:      descObj.Get("value"),
+	// An explicit JS undefined is a non-nil goja.Value. A missing value
+	// means the helper could verify ownership but not the descriptor kind.
+	info := ownPropInfo{exists: true, enumerable: enumerable, value: descObj.Get("value")}
+	if info.value == nil {
+		info.readErr = errors.New("cannot safely distinguish an empty accessor")
 	}
+	return info
 }
 
 func (r *Runtime) safeFuncName(vm *goja.Runtime, obj *goja.Object) string {
 	info := r.safeOwnPropDesc(vm, obj, "name")
-	if info.readErr == nil && info.exists && !info.isAccessor && info.value != nil && goja.IsString(info.value) {
-		return info.value.String()
+	js, ok := info.value.(goja.String)
+	if !ok {
+		return ""
 	}
-	return ""
+	name, fits := fitJSString(js, r.importedStringType(vm), maxHelpBytes)
+	if !fits {
+		return "…"
+	}
+	return name
 }
 
 func (r *Runtime) safeArrayLength(vm *goja.Runtime, obj *goja.Object) (int64, bool) {
@@ -523,8 +609,10 @@ func (r *Runtime) listHistoryVarsOnLoop() []string {
 
 func (r *Runtime) listWindowSymbols(vm *goja.Runtime) []string {
 	seen := make(map[string]struct{}, len(defaultWindowBuiltins)+16)
-	for _, b := range defaultWindowBuiltins {
-		seen[b] = struct{}{}
+	for b := range defaultWindowBuiltins {
+		if !strings.Contains(b, ".") {
+			seen[b] = struct{}{}
+		}
 	}
 	for _, name := range r.helpGlobals(vm) {
 		seen[name] = struct{}{}
@@ -545,11 +633,7 @@ func (r *Runtime) listWindowSymbols(vm *goja.Runtime) []string {
 		out = append(out, name)
 	}
 	slices.Sort(out)
-	if len(out) > maxDirItems {
-		extra := len(out) - maxDirItems
-		out = append(out[:maxDirItems], fmt.Sprintf("... (%d more)", extra))
-	}
-	return out
+	return boundedDir(out, len(out))
 }
 
 func (r *Runtime) dirValue(vm *goja.Runtime, v goja.Value) []string {
@@ -568,8 +652,30 @@ func (r *Runtime) dirValue(vm *goja.Runtime, v goja.Value) []string {
 		return nil
 	}
 	slices.Sort(names)
-	if total > len(names) {
-		names = append(names, fmt.Sprintf("... (%d more)", total-len(names)))
+	return boundedDir(names, total)
+}
+
+// Leave room for a continuation hint. A clipped name could refer to a
+// completely different property, so omit whole names instead.
+func boundedDir(names []string, total int) []string {
+	remaining := maxHelpBytes - 128
+	n := 0
+	for _, name := range names {
+		if n == maxDirItems {
+			break
+		}
+		if len(name)+3 > remaining {
+			continue
+		}
+		// Include quotes and escapes in the serialized array's budget.
+		if size := len(jsStringLiteral(name)) + 1; size <= remaining {
+			remaining -= size
+			names[n] = name
+			n++
+		}
 	}
-	return names
+	if n < total {
+		return append(names[:n], fmt.Sprintf("... (%d more). Use help(value) on a known member.", total-n))
+	}
+	return names[:n]
 }

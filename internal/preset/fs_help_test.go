@@ -60,7 +60,8 @@ func TestFSHelpFromPublicMembersAndSearch(t *testing.T) {
 			} {
 				code := fmt.Sprintf(`help(help.search("fs.%s").matches[0].id)`, test.member)
 				detail := helpTurn(t, s, code).(string)
-				for _, want := range append(test.want, "preview/truncated", "Example:", "await fs."+test.member+"(") {
+				for _, want := range append(test.want, "preview/truncated", fmt.Sprint(mode.DefaultMaxResultBytes),
+					"source_warnings_dropped", "next_offset", "Example:", "await fs."+test.member+"(") {
 					if !strings.Contains(detail, want) {
 						t.Fatalf("help for %s missing %q: %s", test.member, want, detail)
 					}
@@ -125,5 +126,47 @@ func TestDiscoverReadAndRefilterAcrossTurns(t *testing.T) {
 	}
 	if got := helpTurn(t, s, `select("ok")`); !reflect.DeepEqual(got, []any{"ok"}) {
 		t.Fatal(got)
+	}
+}
+
+// Run the actual help snippets. A sliced or serialized array by itself
+// cannot preserve non-enumerable coverage fields.
+func TestHelpExamplesPreserveSourceCoverage(t *testing.T) {
+	root := t.TempDir()
+	for i := range 101 {
+		if err := os.WriteFile(filepath.Join(root, fmt.Sprintf("%03d.go", i)), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := helpWindow(t, root, ReadOnlyPresetName)
+	for _, member := range []string{"list", "glob"} {
+		doc := helpTurn(t, s, `help("function:fs:`+member+`")`).(string)
+		_, example, ok := strings.Cut(doc, "\nExample: ")
+		if !ok || !strings.Contains(doc, "lookaheadLimit") || !strings.Contains(doc, "ioError") {
+			t.Fatal(doc)
+		}
+		res := submitFS(t, s, example)
+		out := res.Value.(map[string]any)
+		if res.Truncated || res.Preview {
+			t.Fatalf("example exceeded the display budget: %+v", res)
+		}
+		if member == "glob" {
+			// This also works when glob gains page receipts.
+			if len(out["files"].([]any)) != 5 || out["nextOffset"] != nil ||
+				out["complete"] != helpTurn(t, s, `page.complete ?? null`) {
+				t.Fatalf("invented or lost coverage: %+v", out)
+			}
+			continue
+		}
+		if out["count"] != int64(100) || out["complete"] != false || out["nextOffset"] != int64(100) ||
+			out["reason"] != "maxEntries" || len(res.SourceWarnings) != 1 || res.SourceWarnings[0].NextOffset != 100 {
+			t.Fatalf("lost partial page: %+v", res)
+		}
+		if got := helpTurn(t, s, `
+			const tail = await require("fs").list(".", {recursive:true, maxEntries:100, offset:page.nextOffset});
+			tail.length === 1 && tail.complete && tail.nextOffset === null
+		`); got != true {
+			t.Fatal("did not reach a verified end")
+		}
 	}
 }

@@ -2,6 +2,7 @@ package mode_test
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -131,6 +132,19 @@ func TestCatalogPackageShadowingUsesTopLevelResolution(t *testing.T) {
 	}
 }
 
+func TestCatalogRefreshesLateStaticNamesAndReplacements(t *testing.T) {
+	r := mode.NewStaticRegistry(nil)
+	s := catalogSession(t, r)
+	for _, desc := range []string{"first", "second"} {
+		if err := r.RegisterNativeWithDescription("late", desc, nil); err != nil {
+			t.Fatal(err)
+		}
+		if got := catalogEval(t, s, `help.search("module:late:late").matches[0].summary`); got != desc {
+			t.Fatalf("got %v after registering %q", got, desc)
+		}
+	}
+}
+
 func TestCatalogTracksLoadedRegistrationAndLiveDiscovery(t *testing.T) {
 	r := mode.NewStaticRegistry(nil)
 	register := func(version string, operation *string) {
@@ -178,5 +192,113 @@ func TestCatalogTracksLoadedRegistrationAndLiveDiscovery(t *testing.T) {
 			catalogEval(t, tc.s, `require("tools").`+tc.want+`()`) != tc.want {
 			t.Fatal("detail and require disagree")
 		}
+	}
+}
+
+func BenchmarkWrappedAvailable(b *testing.B) {
+	for _, count := range []int{1, 8192} {
+		b.Run(fmt.Sprintf("exports=%d", count), func(b *testing.B) {
+			base := mode.NewStaticRegistry(nil)
+			exports := make(map[string]any, count)
+			for i := range count {
+				exports[fmt.Sprint(i)] = i
+			}
+			if err := base.RegisterNative("tools", exports); err != nil {
+				b.Fatal(err)
+			}
+			s, err := mode.New(mode.Options{Modules: &listedOverlay{StaticRegistry: base}})
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer s.Close()
+			b.ReportAllocs()
+			for b.Loop() {
+				got, err := s.Submit(b.Context(), mode.Request{Code: "require.available().join()"})
+				if err != nil || got.Value != "tools" {
+					b.Fatal(got, err)
+				}
+			}
+		})
+	}
+}
+
+// Like the window overlay, this registry forwards package sources and the
+// public listing. Native visibility is still decided by LookupNative.
+type listedOverlay struct {
+	*mode.StaticRegistry
+	withdrawn bool
+}
+
+func (r *listedOverlay) UnwrapModuleSources() mode.ModuleRegistry { return r.StaticRegistry }
+
+func (r *listedOverlay) LookupNative(name string) (*mode.NativeModule, bool) {
+	if r.withdrawn {
+		return nil, false
+	}
+	return r.StaticRegistry.LookupNative(name)
+}
+
+func TestCatalogSourceDelegationDoesNotGrantNativeVisibility(t *testing.T) {
+	r := &listedOverlay{StaticRegistry: mode.NewStaticRegistry(nil)}
+	if err := r.RegisterNative("tools", nil); err != nil {
+		t.Fatal(err)
+	}
+	s := catalogSession(t, r)
+	for _, withdrawn := range []bool{false, true, false} {
+		r.withdrawn = withdrawn
+		if got := catalogEval(t, s, `require.available().includes("tools")`); got != !withdrawn {
+			t.Fatalf("withdrawn=%t, listed=%v", withdrawn, got)
+		}
+	}
+}
+
+func TestCatalogPackageCompletesAfterNativeAppearsDuringInit(t *testing.T) {
+	r := mode.NewStaticRegistry(nil)
+	if err := r.RegisterNative("install", map[string]any{
+		"shadow": mode.NewSyncFunc("shadow", func(context.Context, []any) (any, error) {
+			return nil, r.RegisterNative("book", nil)
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RegisterPackage("book", map[string]string{"index.js": `
+		require("install").shadow();
+		exports.during = help.search("module:book:book").total;
+	`}); err != nil {
+		t.Fatal(err)
+	}
+	s := catalogSession(t, r)
+	got := catalogEval(t, s, `
+		const book=require("book");
+		[book.during,require.resolve("book"),help.search("package:book:book").total,
+			help.search("module:book:book").total,help("book").includes("loaded")].join("|")
+	`)
+	if got != "1|package:book:book|1|0|true" {
+		t.Errorf("resolution and search disagree: %v", got)
+	}
+}
+
+func TestCatalogLoadedPackageLeavesRoomForMembers(t *testing.T) {
+	base := mode.NewStaticRegistry(nil)
+	if err := base.RegisterPackage("book", map[string]string{"index.js": "exports.read = () => 1"}); err != nil {
+		t.Fatal(err)
+	}
+	reg := unorderedCatalog{&catalogWrapper{StaticRegistry: base}, []mode.ModuleInfo{
+		{Name: "book", Kind: "package", Description: strings.Repeat("x", 20000)},
+	}}
+	s := catalogSession(t, reg)
+	if got := catalogEval(t, s, `require("book");help("book").includes("read: function")`); got != true {
+		t.Error("long description hid package members")
+	}
+}
+
+func TestCatalogMissingIDKeepsUnavailableReason(t *testing.T) {
+	s, err := mode.New(mode.Options{UnavailableCapabilities: []mode.UnavailableCapability{{Name: "mcp:tools:lookup", Reason: "workspace not connected"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if got := catalogEval(t, s, `help("mcp:tools:lookup").includes("workspace not connected")`); got != true {
+		t.Error("lost explicit unavailable reason")
 	}
 }

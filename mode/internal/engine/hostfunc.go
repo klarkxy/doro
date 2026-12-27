@@ -342,9 +342,10 @@ func (r *Runtime) materializeValue(vm *goja.Runtime, pv preparedValue, path valu
 
 func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNative bool) goja.Value {
 	name := hf.displayName(path)
+	var fnObj *goja.Object
 	hostError := func(err error) *goja.Object {
 		if errors.Is(err, ErrInvalidArgument) {
-			msg := r.argumentDiagnostic(hf, name, "failed", err, isNative)
+			msg := r.argumentDiagnostic(hf, name, "failed", err, fnObj)
 			return vm.NewGoError(&argumentFailure{message: msg, cause: err})
 		}
 		return vm.NewGoError(fmt.Errorf("host function %q failed: %w", name, err))
@@ -362,7 +363,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 		}
 
 		if valErr != nil {
-			jsErr := vm.NewTypeError("%s", r.argumentDiagnostic(hf, name, "invalid argument", valErr, isNative))
+			jsErr := vm.NewTypeError("%s", r.argumentDiagnostic(hf, name, "invalid argument", valErr, fnObj))
 			if hf.sync {
 				panic(jsErr)
 			}
@@ -456,15 +457,14 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 
 		return vm.ToValue(promise)
 	})
-	if fnObj, ok := fnVal.(*goja.Object); ok {
-		r.recordHostDoc(fnObj, hostDoc{
-			Name:        name,
-			Description: hf.description,
-			Detail:      hf.detail,
-			Sync:        hf.sync,
-			Native:      isNative,
-		})
-	}
+	fnObj, _ = fnVal.(*goja.Object)
+	r.recordHostDoc(fnObj, hostDoc{
+		Name:        name,
+		Description: hf.description,
+		Detail:      hf.detail,
+		Sync:        hf.sync,
+		Native:      isNative,
+	})
 	return fnVal
 }
 

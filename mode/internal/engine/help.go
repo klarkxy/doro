@@ -550,7 +550,7 @@ func (r *Runtime) enrichRuntimeError(ev *EvalError) {
 
 // A diagnostic name alone need not identify a public export. Only link to a
 // catalog entry when it is the same callable, including calls via a facade.
-func (r *Runtime) argumentHint(fn *HostFunc, name string, native bool) string {
+func (r *Runtime) argumentHint(fn *HostFunc, name string, obj *goja.Object) string {
 	module, member, ok := strings.Cut(name, ".")
 	visible, listed := false, false
 	if ok && name == fn.Name() && len(name) <= 64 && utf8.ValidString(name) &&
@@ -563,7 +563,10 @@ func (r *Runtime) argumentHint(fn *HostFunc, name string, native bool) string {
 			return " (hint: check arguments with help(" + quoted + "))"
 		}
 	}
-	if (!native || visible) && (fn.description != "" || fn.detail != "") {
+	// Input docs are evicted by JS function identity, even when a script
+	// retains the closure or a later input wraps the same Go HostFunc.
+	doc, ok := r.lookupHostDoc(obj)
+	if ok && (!doc.Native || visible) && (doc.Description != "" || doc.Detail != "") {
 		return " (hint: pass the called function to help() to inspect its arguments)"
 	}
 	return " (hint: use help() to inspect available operations)"

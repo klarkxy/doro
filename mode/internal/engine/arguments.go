@@ -84,14 +84,14 @@ func BoundArgumentDiagnostic(original, redacted string) string {
 
 // Reserve space for Goja's longer error prefix and the complete help call.
 // Redact unquoted fields first so escaping or clipping cannot split a secret.
-func (r *Runtime) argumentDiagnostic(fn *HostFunc, name, action string, err error, native bool) string {
+func (r *Runtime) argumentDiagnostic(fn *HostFunc, name, action string, err error, obj *goja.Object) string {
 	const budget = maxArgumentBytes - len("TypeError: ")
 	body := argumentMessage(err)
 	if r.redact != nil {
 		name = r.redact(name)
 		body = r.redact(body)
 	}
-	hint := r.argumentHint(fn, name, native)
+	hint := r.argumentHint(fn, name, obj)
 	name, _ = truncateUTF8(strings.ToValidUTF8(name, "\uFFFD"), 96)
 	quoted := strconv.Quote(name)
 	// Escape sequences can expand even a short name beyond its share.

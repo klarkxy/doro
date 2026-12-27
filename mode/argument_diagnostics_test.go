@@ -223,3 +223,72 @@ func TestWrappedArgumentPathIsPrivate(t *testing.T) {
 		})
 	}
 }
+
+type argumentRegistry struct {
+	*mode.StaticRegistry
+	lookups []string
+}
+
+func (r *argumentRegistry) LookupNative(name string) (*mode.NativeModule, bool) {
+	r.lookups = append(r.lookups, name)
+	return r.StaticRegistry.LookupNative(name)
+}
+
+func TestArgumentHintsAvoidRegistryProbes(t *testing.T) {
+	fn := mode.NewHostFunc(mode.HostFuncOptions{
+		Name: "tools.run", Detail: "takes a count", Sync: true, MinArgs: 1,
+	}, func(context.Context, []any) (any, error) { return nil, nil })
+	reg := &argumentRegistry{StaticRegistry: mode.NewStaticRegistry(nil)}
+	if err := reg.RegisterNative("earlier", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RegisterNative("tools", map[string]any{"run": fn}); err != nil {
+		t.Fatal(err)
+	}
+	s := catalogSession(t, reg)
+	for _, call := range []string{"inputs.fn()", "run()"} {
+		if call == "run()" {
+			catalogEval(t, s, `const run = require("tools").run`)
+		}
+		reg.lookups = nil
+		res, err := s.Submit(t.Context(), mode.Request{
+			Code:   "try { " + call + " } catch(e) { return String(e) }",
+			Inputs: map[string]any{"fn": fn},
+		})
+		msg, _ := res.Value.(string)
+		if err != nil || !strings.Contains(msg, "expected at least") || !strings.Contains(msg, "pass the called function to help()") {
+			t.Fatalf("%s: %v, %v", call, res.Value, err)
+		}
+		if len(reg.lookups) != 0 {
+			t.Errorf("%s: caught argument error caused module lookups: %v", call, reg.lookups)
+		}
+	}
+}
+
+func TestArgumentHelpAfterInputDocEviction(t *testing.T) {
+	fn := mode.NewHostFunc(mode.HostFuncOptions{
+		Name: "check", Detail: "takes a count", MinArgs: 1,
+	}, func(context.Context, []any) (any, error) { return nil, nil })
+	s := catalogSession(t, nil)
+	if _, err := s.Submit(t.Context(), mode.Request{Code: "const saved = inputs.fn", Inputs: map[string]any{"fn": fn}}); err != nil {
+		t.Fatal(err)
+	}
+	many := make([]any, 256)
+	for i := range many {
+		many[i] = fn
+	}
+	if _, err := s.Submit(t.Context(), mode.Request{Code: "const recent = inputs.more[255]", Inputs: map[string]any{"more": many}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"saved", "recent"} {
+		doc := catalogEval(t, s, "help("+name+")").(string)
+		res, err := s.Submit(t.Context(), mode.Request{Code: "await " + name + "()"})
+		if !errors.Is(err, mode.ErrRuntime) || res.Error == nil {
+			t.Fatal(err)
+		}
+		want := name == "recent"
+		if strings.Contains(doc, "takes a count") != want || strings.Contains(res.Error.Message, "pass the called function to help()") != want {
+			t.Errorf("%s: help=%q error=%q", name, doc, res.Error.Message)
+		}
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -137,4 +138,92 @@ func TestBackgroundSourceWarningsBoundedByOrigin(t *testing.T) {
 	if next.Value != int64(1) || len(next.SourceWarnings) != 0 || len(next.BackgroundSourceWarnings) != 0 || next.BackgroundSourceWarningsDropped != 0 {
 		t.Fatalf("warnings delivered twice: %+v", next)
 	}
+}
+
+// Queue results behind one synchronous loop job. The same warning belongs
+// to two completed turns and the current turn, never the canceled subscriber.
+func TestBackgroundSourceWarningsConcurrentSettlement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reg := mode.NewStaticRegistry(nil)
+		if err := reg.RegisterSource("/node_modules/watch/index.js", []byte(`
+			module.exports = async (p, seen, label) => {
+				try { return await p }
+				catch { return "rejected" }
+				finally { seen.push(label) }
+			};`)); err != nil {
+			t.Fatal(err)
+		}
+		s, err := mode.New(mode.Options{Modules: reg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		gate := make(chan struct{})
+		release := sync.OnceFunc(func() { close(gate) })
+		defer release()
+		warning := mode.SourceWarning{Source: "page", Truncated: true, NextOffset: 1}
+		page := mode.NewFunc("page", func(_ context.Context, args []any) (any, error) {
+			<-gate // even the canceled call attempts delivery
+			if args[0] == "bad" {
+				return nil, errors.New("failed")
+			}
+			return mode.HostResult{Value: args[0], SourceWarning: &warning}, nil
+		})
+		inputs := map[string]any{"page": page}
+		first, err := s.Submit(t.Context(), mode.Request{Inputs: inputs, Code: `
+			const watch = require("watch"), seen = [];
+			const a = inputs.page("A"), bad = inputs.page("bad");
+		`})
+		if err != nil {
+			t.Fatal(err)
+		}
+		second, err := s.Submit(t.Context(), mode.Request{Inputs: inputs, Code: `const b = inputs.page("B")`})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.Submit(t.Context(), mode.Request{Inputs: inputs, Timeout: time.Second, Code: `
+			const abandoned = inputs.page("discard");
+			setImmediate(async () => { seen.push("started"); await a; seen.push("late") });
+			await watch(bad, seen, "canceled");
+		`})
+		if !errors.Is(err, mode.ErrTimeout) {
+			t.Fatalf("subscriber: %v", err)
+		}
+		queued := mode.BackgroundActivity{State: "running", PendingCalls: 3, UnconfirmedCalls: 1}
+		checkActivity(t, s, queued)
+		deliver := mode.NewSyncFunc("deliver", func(context.Context, []any) (any, error) {
+			release()
+			synctest.Wait()
+			if got := s.BackgroundActivity(); got != queued {
+				t.Errorf("settlements queued behind current job: %+v, want %+v", got, queued)
+			}
+			return nil, nil
+		})
+		got, err := s.Submit(t.Context(), mode.Request{
+			Inputs: map[string]any{"page": page, "deliver": deliver}, Timeout: time.Second, Code: `
+				const fresh = watch(bad, seen, "fresh");
+				const current = inputs.page("C");
+				inputs.deliver();
+				const values = await Promise.all([a, b, current, fresh]);
+				[...values, ...seen].join("|")
+			`,
+		})
+		if err != nil || got.Value != "A|B|C|rejected|started|fresh" || len(got.SourceWarnings) != 1 ||
+			got.SourceWarnings[0] != warning || len(got.BackgroundSourceWarnings) != 2 || got.BackgroundSourceWarningsDropped != 0 {
+			t.Fatalf("settlement: %+v, err=%v", got, err)
+		}
+		want := map[int64]bool{first.TurnSeq: true, second.TurnSeq: true}
+		for _, w := range got.BackgroundSourceWarnings {
+			if !want[w.TurnSeq] || w.SourceWarning != warning {
+				t.Fatalf("wrong or duplicate origin: %+v", got.BackgroundSourceWarnings)
+			}
+			delete(want, w.TurnSeq)
+		}
+		checkActivity(t, s, mode.BackgroundActivity{State: "idle", UnconfirmedCalls: 1})
+		next, err := s.Submit(t.Context(), mode.Request{Code: `seen.join("|")`})
+		if err != nil || next.Value != "started|fresh" || len(next.BackgroundLogs) != 0 ||
+			len(next.BackgroundSourceWarnings) != 0 || next.BackgroundSourceWarningsDropped != 0 {
+			t.Fatalf("late continuation or receipt: %+v, err=%v", next, err)
+		}
+	})
 }

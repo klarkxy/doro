@@ -45,7 +45,7 @@
 | --- | --- |
 | 正常返回 | 已启动的异步宿主调用可继续。请求结束时的例行清理不会提前取消它。原调用方和该轮超时给出的最早截止时间仍有效，再次 `await` 不延长期限。 |
 | 软中断或超时 | 取消受影响帧的定时器，通知该帧的宿主调用取消，丢弃迟到结果。先前正常结束轮次的后台工作可继续，即便本轮正在等待它。 |
-| 重置、归档、硬销毁 | 释放旧 VM 的定时器和队列，取消宿主上下文。唤醒或重建时启动新 VM，旧回调和 Promise 不迁移。后台工作不阻止闲置回收。 |
+| 重置、归档、硬销毁 | 释放旧 VM 的定时器和队列，取消宿主上下文。唤醒或重建时启动新 VM，旧回调和 Promise 不迁移。后台工作不延长前台空闲期限。需要跨归档保留数据时，先将已完成的结果保存为可恢复的 JSON 变量。 |
 | 关闭 | 停止该窗口的 VM 并结束逻辑会话。同名重建使用新身份。未响应取消的外部工作可能继续，无法回到新 VM。 |
 
 将快照与 `session_id`、`vm_generation` 一起解读。新 VM 从零计数，无法据此推断上一代的外部操作是否成功。若需要确认外部副作用，先查原操作的结果再决定是否重试。
@@ -57,5 +57,7 @@
 - 已有覆盖包括 `TestSession_PerTurnInputsAliceBobAndConsoleSeparation`、`TestSession_PriorTurnTimerDoesNotPolluteNextTurnLogs`、`TestRuntime_UnhandledRejectionFiltering`、`TestSession_SoftInterruptCancelsTurnTimersAndIsolatesPromises` 和 `TestEventLoop_TerminateIdleAndRunningZeroLeaks`。
 - 新增 `TestMCPWindowCrossTurnPromise`、`TestMCPWindowReturnedPromiseKeepsForeground`、`TestMCPWindowDelayedErrorsStayInBackground` 通过 MCP 验证单次调用、跨轮归属、顺序和错误隔离。
 - 新增 `TestBackgroundCallKeepsOriginalDeadline`、`TestForegroundCallCannotCatchItsOwnTimeout` 和 `TestBackgroundActivity*` 用可控时钟覆盖截止时间、定时器、取消与迟到结果。
+- `TestBackgroundSourceWarningsConcurrentSettlement` 同时释放多轮宿主调用，核对排队计数、取消后的订阅和同一警告的轮次归属。动态 `eval` 的原生 `await` 另有[软中断限制](async_interrupt.md)。
 - `TestBackgroundSourceWarningsBoundedByOrigin`、`TestMCPWindowBackgroundSourceWarnings` 和 `TestAsyncHostResultRequiresOriginalFulfillment` 覆盖原轮次、收取时机、脱敏限额和异步交付。
+- `TestMCPWindowCrossTurnReadAndArchive` 通过 `readonly` 和 `coding` 预设核对跨轮读取、目录限长和冷归档。支持分页的预设还会核对原轮次警告。普通数组没有分页凭据，`TestMCPWindowBackgroundSourceWarnings` 用宿主探针验证分页属性和警告。`TestMCPWindowIdleSweepWithBackgroundActivity` 验证后台工作不阻止空闲回收。`TestMCPWindowBackgroundWarningOnTimeout` 检查超时响应中已交付的后台警告。
 - 新增 `TestMCPWindowBackgroundActivity`、`TestMCPWindowReclaimsBackgroundActivity`、`TestWindowBackgroundActivity` 和 `TestStatusWithoutObservableActivity` 覆盖窗口查询、回收和不可观测状态。

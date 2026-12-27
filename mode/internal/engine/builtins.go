@@ -207,15 +207,15 @@ func (r *Runtime) installBuiltins(vm *goja.Runtime) {
 		}
 
 		var ownerScope *evalScope
-		ownerSeq := r.loop.CurrentExecScope()
+		origin := asyncScope{id: r.loop.CurrentExecScope(), hosts: r.loop.execScope.hosts}
 		if !r.loop.IsBackgroundExecution() {
-			ownerScope = r.getScope(ownerSeq)
+			ownerScope = r.getScope(origin.id)
 		}
 		if ownerScope != nil && ownerScope.aborted.Load() {
 			return vm.ToValue(promise)
 		}
 
-		scheduled := r.loop.ScheduleCallback(ownerSeq, delay, func(*goja.Runtime) {
+		scheduled := r.loop.scheduleCallback(origin, delay, func(*goja.Runtime) {
 			if ownerScope != nil && ownerScope.aborted.Load() {
 				return
 			}

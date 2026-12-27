@@ -862,10 +862,9 @@ func (l *EventLoop) fireTimer(id int64, entry *timerEntry) {
 	l.signal()
 }
 
-// ScheduleCallback schedules a one-shot Go callback on the event loop after delay,
-// owned by ownerScope so CancelScope(ownerScope) and Terminate() cancel it cleanly
-// without leaking timers. Returns false if the loop is closing or ownerScope is canceled.
-func (l *EventLoop) ScheduleCallback(ownerScope int64, delay time.Duration, fn func(*goja.Runtime)) bool {
+// Keep the registering callback's host limits even after its foreground
+// scope leaves. Promise resolution can run JS outside the reaction itself.
+func (l *EventLoop) scheduleCallback(origin asyncScope, delay time.Duration, fn func(*goja.Runtime)) bool {
 	if fn == nil {
 		return false
 	}
@@ -875,13 +874,14 @@ func (l *EventLoop) ScheduleCallback(ownerScope int64, delay time.Duration, fn f
 	l.mu.Lock()
 	l.nextTimerID++
 	id := l.nextTimerID
-	if l.closing || l.closed || l.isScopeCanceledLocked(ownerScope) {
+	if l.closing || l.closed || l.isScopeCanceledLocked(origin.id) {
 		l.mu.Unlock()
 		return false
 	}
 	entry := &timerEntry{
 		id:         id,
-		ownerScope: ownerScope,
+		ownerScope: origin.id,
+		hosts:      origin.hosts,
 		delay:      delay,
 		goFn:       fn,
 	}

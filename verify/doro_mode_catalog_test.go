@@ -14,8 +14,9 @@ import (
 func TestDoroModeCatalogExamples(t *testing.T) {
 	bin := buildSharedDoroBinary(t)
 	example := integrationExample(t, "doro-mode/SKILL.md", "js discovery")
+	resolve := integrationExample(t, "doro-mode/SKILL.md", "js resolve")
 	for _, file := range []string{"doro-plugin/skills/doro-mode/SKILL.md", "../API.md"} {
-		if integrationExample(t, file, "js discovery") != example {
+		if integrationExample(t, file, "js discovery") != example || integrationExample(t, file, "js resolve") != resolve {
 			t.Fatalf("discovery example differs in %s", file)
 		}
 	}
@@ -50,6 +51,14 @@ func TestDoroModeCatalogExamples(t *testing.T) {
 					t.Fatalf("discovery reply: %+v", out)
 				}
 				return out.Result
+			}
+			resolved := run(resolve)
+			if scope == "empty" {
+				if resolved != nil {
+					t.Fatalf("unexpected module in empty window: %v", resolved)
+				}
+			} else if detail, ok := resolved.(string); !ok || !strings.Contains(detail, `help("fs")`) || !strings.Contains(detail, `require("fs")`) {
+				t.Fatalf("unexpected resolved help: %v", resolved)
 			}
 			got := run(example)
 			if scope == "empty" {

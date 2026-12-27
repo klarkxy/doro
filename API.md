@@ -108,7 +108,7 @@ bad.map(row => row.name)
 | `_` | 最近一次成功产生的结果（执行失败不覆盖；用户主动给 `_` 赋值后不再自动覆盖） |
 | `_n`（如 `_1`、`_2`） | 第 n 轮产生的结果，按引用保存在当前活 VM。`doro mcp` 的 `turn_seq` 和交互窗口的公共轮次在重置、归档唤醒后继续递增。ACP 的执行回执沿用每代 VM 各自编号。出口预览或截断不改变原值，VM 重建会释放旧 `_n`。可用 `session.history()` 查看保留的历史摘要，用 `session.restore()` 取回可恢复的已归档绑定 |
 | `_error` | 最近一次执行抛出的错误对象 |
-| `help(x)`、`dir(x)` | 无参时列出当前窗口全部全局量与可用模块（未登记能力标明不可用及原因）；有参时输出宿主登记说明或普通对象自有成员。挂载 `fs` 后可用 `help("fs")` 查看方法，用 `help(require("fs").grep)` 检查参数和返回结构。只读、有界，不触发 getter；遇到 `Proxy` 默认输出有限占位说明而不展开成员。常见误用（如 `fs.readFileSync`）在报错中直接给出正确写法 |
+| `help(x)`、`dir(x)` | `help()` 概览当前窗口的模块、不可用原因、内置接口和绑定。`dir()` 列出窗口符号及仍指向启动时对象的宿主快捷变量。`dir(obj)` 查看自有属性名。查询不执行 getter 或代理陷阱。挂载 `fs` 后用 `help("fs")` 看简表，用 `help(match.id)` 或 `help(fs.grep)` 查看已发现的成员说明。常见误用会给出纠正提示 |
 | `help.search(query, offset?, cursor?)` | 在当前窗口按名称、来源和业务词查找能力。每页最多 12 项。用 `help(match.id)` 查看详细帮助，先用 `nextOffset` 翻页，再用 `nextCursor` 进入下一段。详见下方说明。 |
 | `sleep(ms)` | 异步等待指定毫秒数，响应软中断 |
 | `exit(code?)` | 请求结束当前会话或脚本，具体退出行为由前端决定 |
@@ -149,6 +149,13 @@ return match ? help(match.id) : page
 - `builtin` 标记内置接口，`module` 和 `function` 覆盖预设及宿主原生注册，`package` 表示 CommonJS 包。`available`、`registered` 和 `snapshot` 分别描述内置接口、已登记的元数据和启动时的包清单。查询不初始化模块、不读 JS getter、不执行命令或安装依赖。
 - 直接使用 `StaticRegistry` 时，新登记的原生名称对下次查询可见。包装注册表和包清单以本代 VM 启动时的公开候选为上限。未加载的包若被未公开的原生模块遮蔽，两者都不展示。已绑定的顶层包或原生实例继续使用当次绑定，原生 `Discover` 回调仍按次读取。重建 VM 可以重新获取包清单和绑定。配置、工作区或权限改变后应更新宿主、重建受影响的窗口并从头查询。
 - MCP 的 `listed` 来自现有清单。`unverified`、`incomplete` 或 `offline` 时，按授权刷新对应模块的 `tools()` 或重新连接。显式声明的 CLI 仅在挂载可执行的 `exec.run` 时展示，`on_path` 和 `not_found` 只反映启动时的 PATH。调用仍由原宿主和对应来源核验。参见 [MCP 标注](integrations/MCP_HINTS.md) 和 [CLI 声明](integrations/CLI_DISCOVERY.md)。
+
+**如何读帮助和文件结果**
+
+- `help()` 的模块概览最多展示 64 项。普通值最多展开 3 层，每层最多 64 项。`dir` 最多展示 200 个完整名称，另附省略提示。视图受 16 KiB 预算约束。遇到省略提示，用 `help.search(query)` 查具体成员，或缩小待检查的值。模块简表和搜索结果不展开完整用法。
+- `fs.read` 的文本在 `.content`。先检查 `.truncated`，不要拿脱敏后的 `.bytes` 当成源文件偏移。`fs.list` 和 `fs.glob` 要在切片或序列化前检查原数组。有分页字段时，在稳定目录上用相同选项和数值型 `.nextOffset` 继续，直到 `.complete === true`。缺少字段时无法确认完整性，可按目录拆分。没有续读位置且未确认完成时，按 `.truncatedReason` 排查。使用 `fs.grep` 时还要检查 `.textTruncated` 和 `.ioError`。
+- 回执中的 `preview`、`truncated` 表示本轮输出状态。宿主提供 `source_warnings` 时，聚合后的短结果也可能附带上游缺失信息，检查 `reason`、`hint` 和可选的 `next_offset`。恢复窗口中的原值无法补回源端遗漏的数据。
+- MCP 和 CLI 示例通过 `inputs.args` 接收显式参数，分别传对象和字符串数组。按 ID 查看结果格式和限制。MCP 工具声明及副作用提示来自下游，缺失信息按未知处理，调用前独立核实权限。
 
 **宿主接口和预算**
 
@@ -249,11 +256,23 @@ return report.slice(0, 5)
 | 接口 | 阶段 | 语义 |
 | --- | --- | --- |
 | `require(name)` | v0.1 | 按宿主登记模块同步取得模块，加载成功后在本活 VM 内复用实例 |
-| `require.resolve(name)` | 后续扩展 | 查询可见的来源身份；不得泄露宿主私有路径 |
-| `require.list()`、`require.available()` | v0.1 | 分别列出已加载和当前可直接加载的包 |
+| `require.resolve(name)` | v0.1 | 同步定向查询当前窗口可见的顶层模块，返回可交给 `help(id)` 的目录 ID，或 `null`。不初始化模块，不探测文件，不返回宿主路径 |
+| `require.available()` | v0.1 | 列出当前可见的模块名。虚拟包以本代 VM 的启动清单为准 |
+| `require.list()` | v0.1 | 列出已加载的公开原生模块名和虚拟 CommonJS 文件 ID。已加载的子文件即使没有顶层入口，也可能出现在这里 |
 | `require.reload(name)` | 后续扩展 | 显式重新初始化当前目标。成功后更新本窗口缓存，失败保留旧实例。不递归更新，不自动升版 |
 | `require.dependencies()` | 后续扩展 | 读取已解析版本摘要。完整依赖锁的持久化由宿主负责 |
 | `require("npm")` | 后续扩展 | 提供异步的 `search`、`info`、`versions`、`readme`、`install`，来源为配置的 Registry |
+
+已知模块名时，可以直接查询其来源。下面的示例在未挂载 `fs` 时返回 `null`。
+
+```js resolve
+const id = require.resolve("fs")
+return id === null ? null : help(id)
+```
+
+`require.resolve` 接受最多 512 个 UTF-8 字节的字符串，去除首尾空白后精确匹配。可以查询带作用域的包和独立注册的完整原生名称，例如 `mcp/<name>`。非字符串、空名、路径、未公开的依赖、普通包子路径、超出预算或被脱敏的标识都返回 `null`。包内的 `require.resolve` 也只看窗口顶层目录。查询不会读取工具清单或调用业务。
+
+把 ID 原样传给同一窗口的 `help(id)`，加载仍用原名 `require(name)`。ID 标识来源与名称，不保证特定版本或加载成功。换窗口或目录改变后重新核对。交互窗口的全局 `session` 可以单独存在，命名 MCP 窗口另有可查询的 `session` 模块。
 
 使用 `module.exports` 或 `exports` 导出。无静态或动态 `import`、ESM 转译或原生扩展。双入口包只选 CommonJS。宿主私有名称解析失败不能自动查询公网。
 

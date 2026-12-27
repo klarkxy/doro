@@ -704,3 +704,107 @@ func TestReadlineFitTabAfterQuoteOrUndo(t *testing.T) {
 		}
 	}
 }
+
+func TestReadlineResizeDuringSearch(t *testing.T) {
+	setDirectWSL(t)
+	enableTabSequences(t)
+	const prompt = "p> "
+	for _, tc := range []struct {
+		name, draft, entry, exit string
+		up                       int
+	}{
+		// ConPTY reflows the visible "(i-search)[x]:x", not the draft.
+		{"long draft", strings.Repeat("d", 50), "x", keys.Enter, 2},
+		{"short draft", "d", "x123456789", keys.Enter, 3},
+		{"modified tab", "d", "x\t🏻\ufe0flet", keys.Enter, 3},
+		{"cancel", strings.Repeat("d", 50), "x", keys.CtrlG, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			p := &resizePilot{}
+			p.Width, p.Text = 80, []string{tc.draft, keys.CtrlR, "x", tc.exit, keys.Enter}
+			p.OnGetKey = func(pilot *auto.Pilot) error {
+				if len(pilot.Text) == 2 {
+					if !strings.Contains(out.String(), "(i-search)[x]:x") || strings.ContainsRune(out.String(), '\t') {
+						t.Fatalf("missing search feedback: %q", out.String())
+					}
+					out.Reset()
+					p.resize(8, 24)
+					clear := fmt.Sprintf("\x1b[%dA\r\x1b[0J", tc.up)
+					if !strings.HasPrefix(out.String(), clear) {
+						t.Errorf("want %d rows up before clearing: %q", tc.up, out.String())
+					}
+					out.Reset()
+				}
+				return nil
+			}
+			ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
+			defer ed.Close()
+			ed.AddHistory(tc.entry)
+			got, err := ed.ReadLine(t.Context(), prompt)
+			want := tc.entry
+			if tc.exit != keys.Enter {
+				want = tc.draft
+			}
+			if err != nil || got != want || strings.Contains(out.String(), "A\r\x1b[0J") {
+				t.Fatalf("got %q, err=%v, want %q without moving above search: %q", got, err, want, out.String())
+			}
+		})
+	}
+}
+
+func TestReadlineRefineSearchAfterResize(t *testing.T) {
+	setDirectWSL(t)
+	var out bytes.Buffer
+	p := &resizePilot{}
+	p.Width, p.Text = 80, []string{keys.CtrlR, "x", "y", keys.Enter, "!", keys.Enter}
+	p.OnGetKey = func(pilot *auto.Pilot) error {
+		switch len(pilot.Text) {
+		case 4:
+			p.resize(8, 24)
+			out.Reset()
+		case 3:
+			if got := StripANSI(out.String()); !strings.Contains(got, "xy123") || DisplayWidth(got) > 7 {
+				t.Errorf("search used the previous terminal width: %q", out.String())
+			}
+			out.Reset()
+			p.resize(4, 24)
+			if !strings.HasPrefix(out.String(), "\x1b[1A\r\x1b[0J") {
+				t.Errorf("second resize did not use the visible search row: %q", out.String())
+			}
+		}
+		return nil
+	}
+	ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
+	defer ed.Close()
+	ed.AddHistory("xy123")
+	ed.AddHistory("x")
+	if got, err := ed.ReadLine(t.Context(), "p> "); err != nil || got != "xy123!" {
+		t.Fatalf("got %q, err=%v", got, err)
+	}
+}
+
+func TestReadlineAlreadyOpenSearch(t *testing.T) {
+	var out bytes.Buffer
+	p := &openPilot{width: 80}
+	p.Text = []string{keys.CtrlR, "x", "y", keys.Enter, keys.Enter}
+	p.OnGetKey = func(pilot *auto.Pilot) error {
+		switch len(pilot.Text) {
+		case 4:
+			p.width = 8
+		case 3:
+			p.width = 80
+			out.Reset()
+		case 2:
+			if !strings.Contains(out.String(), "(i-search)[xy]:xyz") {
+				t.Errorf("search missed return to the original width: %q", out.String())
+			}
+		}
+		return nil
+	}
+	ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
+	ed.AddHistory("xyz")
+	if got, err := ed.ReadLine(t.Context(), "p> "); err != nil || got != "xyz" {
+		t.Fatalf("got %q, err=%v", got, err)
+	}
+}

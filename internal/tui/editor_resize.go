@@ -12,7 +12,6 @@ import (
 
 	"github.com/clipperhouse/uax29/v2/graphemes"
 	"github.com/nyaosorg/go-readline-ny"
-	"github.com/nyaosorg/go-readline-ny/keys"
 	"github.com/nyaosorg/go-readline-ny/moji"
 	"github.com/nyaosorg/go-ttyadapter"
 )
@@ -36,10 +35,14 @@ type promptTTY struct {
 	buffer    *readline.Buffer
 	inCommand readline.Command
 	quoted    *quotedKey
+	out       *bufio.Writer
+	search    strings.Builder
 	oldPrefix []reflowCell // Non-nil during an off-screen edit, even for an empty prefix.
 
 	mu            sync.Mutex
 	waiting       bool
+	feedback      []readline.Moji // Visible only while waiting for a search key.
+	searchWidth   int             // Nonzero when feedback alone occupies the prompt row.
 	pendingWidth  int
 	pendingHeight int
 	resize        func(int, int)
@@ -52,8 +55,8 @@ type quotedKey struct {
 
 func readWithPrompt(ctx context.Context, ed *readline.Editor, prompt string) (string, error) {
 	ed.Init() // Resolve the default TTY and install readline's own render hooks.
-	term := &promptTTY{Tty: ed.Tty, prompt: prompt, columns: int(readline.GetStringWidth(StripANSI(prompt)))}
-	out, coloring := ed.Out, ed.Coloring
+	term := &promptTTY{Tty: ed.Tty, out: ed.Out, prompt: prompt, columns: int(readline.GetStringWidth(StripANSI(prompt)))}
+	coloring := ed.Coloring
 	writer, render, after := ed.PromptWriter, ed.OnAfterRender, ed.AfterCommand
 	ed.Tty, ed.PromptWriter = term, term.writePrompt
 	ed.OnAfterRender = func(b *readline.Buffer, available int) {
@@ -68,14 +71,14 @@ func readWithPrompt(ctx context.Context, ed *readline.Editor, prompt string) (st
 		term.buffer = b
 		term.inCommand = nil
 		if term.oldPrefix != nil {
-			b.Out, b.Coloring = out, coloring
+			b.Out, b.Coloring = term.out, coloring
 		}
 		if after != nil {
 			after(b)
 		}
 	}
 	defer func() {
-		ed.Out, ed.Coloring = out, coloring
+		ed.Out, ed.Coloring = term.out, coloring
 		ed.Tty, ed.PromptWriter = term.Tty, writer
 		ed.OnAfterRender, ed.AfterCommand = render, after
 	}()
@@ -170,9 +173,19 @@ func (t *promptTTY) onResize(w, h int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.pendingWidth, t.pendingHeight = w, h
-	if t.waiting {
+	if t.feedback != nil {
+		t.showSearch()
+	} else if t.waiting {
 		t.redraw()
 	}
+}
+
+// Search can resize its own row while readline still holds the old layout.
+func (t *promptTTY) visibleWidth() int {
+	if t.searchWidth > 0 {
+		return t.searchWidth
+	}
+	return t.width
 }
 
 // An already-open TTY owns its resize callback. Sample it after each
@@ -180,7 +193,7 @@ func (t *promptTTY) onResize(w, h int) {
 func (t *promptTTY) readKey() (string, error) {
 	key, err := t.Tty.GetKey()
 	if !t.ownsTTY && err == nil {
-		if w, h, sizeErr := t.Tty.Size(); sizeErr == nil && w != t.width {
+		if w, h, sizeErr := t.Tty.Size(); sizeErr == nil && w != t.visibleWidth() {
 			t.onResize(w, h)
 		}
 	}
@@ -193,23 +206,79 @@ func (t *promptTTY) stageEdit() {
 	t.buffer.Coloring = stagedPaint{t}
 }
 
+// Search writes directly to Out, bypassing fittedTab. Fold readline's
+// space / save cursor / backspace / overprint / restore sequences into
+// plain text before truncating or measuring the feedback.
+func searchText(frame string) string {
+	text := StripANSI(frame)
+	if strings.Contains(text, "\x1b7") {
+		text = strings.ReplaceAll(strings.ReplaceAll(text, "\x1b7", ""), "\x1b8", "")
+		var line []rune
+		for _, r := range text {
+			if r == '\b' && len(line) > 0 {
+				line = line[:len(line)-1]
+			} else {
+				line = append(line, r)
+			}
+		}
+		text = string(line)
+	}
+	return ExpandTabs(text, DefaultTabWidth)
+}
+
+// readline holds its command lock throughout incremental search. Forward
+// each flushed frame, keeping the final edit off-screen. On resize replace
+// the old prompt with a single bounded feedback row until the lock is free.
+func (t *promptTTY) showSearch() {
+	cells := t.feedback
+	column := 0
+	if t.pendingWidth > 0 {
+		t.clearPrompt(t.pendingWidth)
+		t.searchWidth = t.pendingWidth
+		// Keep the result visible without splitting a display cell.
+		start, left := len(cells), t.searchWidth-1
+		for start > 0 && int(cells[start-1].Width()) <= left {
+			start--
+			left -= int(cells[start].Width())
+		}
+		cells = cells[start:]
+	} else if !t.wrapped {
+		column = t.columns
+	}
+	fmt.Fprintf(t.out, "\x1b[%dG", column+1)
+	t.oldPrefix = make([]reflowCell, len(cells))
+	for i, cell := range cells {
+		cell.PrintTo(t.out)
+		t.oldPrefix[i] = renderedCell(cell)
+	}
+	t.out.WriteString("\x1b[0K")
+	t.out.Flush()
+}
+
 func (t *promptTTY) GetKey() (string, error) {
 	if t.inCommand != nil {
 		if q := t.quoted; q != nil {
 			t.quoted = nil
 			return q.key, q.err
 		}
-		// Keep search feedback visible until Enter replaces the line.
-		key, err := t.Tty.GetKey()
-		if t.inCommand == readline.CmdISearchBackward && err == nil && key == keys.Enter {
-			t.stageEdit()
+		if t.inCommand == readline.CmdISearchBackward {
+			t.mu.Lock()
+			t.feedback = readline.StringToMoji(searchText(t.search.String()))
+			t.search.Reset()
+			t.showSearch()
+			t.mu.Unlock()
+			key, err := t.readKey()
+			t.mu.Lock()
+			t.feedback = nil
+			t.mu.Unlock()
+			return key, err
 		}
-		return key, err
+		return t.Tty.GetKey()
 	}
 	t.mu.Lock()
 	t.waiting = true
 	t.redraw()
-	t.oldPrefix = nil
+	t.oldPrefix, t.searchWidth = nil, 0
 	t.mu.Unlock()
 
 	key, err := t.readKey()
@@ -235,6 +304,10 @@ func (t *promptTTY) GetKey() (string, error) {
 			if b.Cursor < len(b.Buffer) && b.GetWidthBetween(b.ViewStart, b.Cursor+1) > b.ViewWidth() {
 				b.RepaintAfterPrompt()
 			}
+		case readline.CmdISearchBackward:
+			t.search.Reset()
+			b.Out = bufio.NewWriter(&t.search)
+			b.Coloring = stagedPaint{t}
 		case readline.CmdSwapChar, readline.CmdPreviousHistory, readline.CmdNextHistory,
 			readline.CmdQuotedInsert, readline.CmdUndo, readline.CmdYank, readline.CmdYankWithQuote:
 			// History can force a wide cell on screen. A tab inserted,
@@ -370,8 +443,7 @@ type reflowCell struct {
 func cursorPrefix(b *readline.Buffer) []reflowCell {
 	prefix := make([]reflowCell, b.Cursor-b.ViewStart)
 	for i, cell := range b.Buffer[b.ViewStart:b.Cursor] {
-		_, raw := cell.Moji.(moji.RawCodePoint)
-		prefix[i] = reflowCell{int(cell.Moji.Width()), raw}
+		prefix[i] = renderedCell(cell.Moji)
 	}
 	return prefix
 }
@@ -382,6 +454,11 @@ func (c reflowCell) advance(column, columns int) int {
 		column++
 	}
 	return column + c.width
+}
+
+func renderedCell(m readline.Moji) reflowCell {
+	_, raw := m.(moji.RawCodePoint)
+	return reflowCell{int(m.Width()), raw}
 }
 
 func reflowText(s string, columns int) int {
@@ -399,25 +476,24 @@ func reflowText(s string, columns int) int {
 // On terminals that truncate instead, only the explicit label row is safe
 // to move over. This scrolling editor owns the screen from the prompt down.
 func (t *promptTTY) clearPrompt(next int) {
-	b := t.buffer
 	up := 0
 	var label string
-	if t.wrapped {
+	if t.searchWidth == 0 && t.wrapped {
 		label = strings.TrimRight(StripANSI(t.labelLine()), " \r\n")
 		if label != "" {
 			up = 1
 		}
 	}
-	if next > 0 && next < t.width && reflowsCursorLine() {
+	if next > 0 && next < t.visibleWidth() && reflowsCursorLine() {
 		cursor := 0
-		if !t.wrapped {
+		if t.searchWidth == 0 && !t.wrapped {
 			cursor = reflowText(StripANSI(t.prompt), next)
 		} else if up > 0 {
 			up += (reflowText(label, next) - 1) / next
 		}
 		prefix := t.oldPrefix
 		if prefix == nil {
-			prefix = cursorPrefix(b)
+			prefix = cursorPrefix(t.buffer)
 		}
 		for _, cell := range prefix {
 			cursor = cell.advance(cursor, next)
@@ -425,7 +501,7 @@ func (t *promptTTY) clearPrompt(next int) {
 		up += cursor / next
 	}
 	if up > 0 {
-		fmt.Fprintf(b.Out, "\x1b[%dA", up)
+		fmt.Fprintf(t.out, "\x1b[%dA", up)
 	}
-	b.Out.WriteString("\r\x1b[0J")
+	t.out.WriteString("\r\x1b[0J")
 }

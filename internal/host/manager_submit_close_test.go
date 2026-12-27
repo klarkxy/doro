@@ -52,6 +52,122 @@ func (v *submitCloseVM) Close() error {
 	return nil
 }
 
+// A VM owns its error chain. Traversal can run arbitrary code, including a
+// synchronous Close that waits for this very Submit to leave the manager.
+type reentrantVMError struct {
+	onIs, onUnwrap func()
+}
+
+func (*reentrantVMError) Error() string   { return "VM canceled" }
+func (e *reentrantVMError) Is(error) bool { e.onIs(); return false }
+func (e *reentrantVMError) Unwrap() error { e.onUnwrap(); return context.Canceled }
+
+func TestManager_SubmitDoesNotTraverseVMError(t *testing.T) {
+	for _, source := range []string{"Is", "Unwrap", "result-cause"} {
+		t.Run(source, func(t *testing.T) {
+			failure := &reentrantVMError{onIs: func() {}, onUnwrap: func() {}}
+			vm := &submitCloseVM{
+				ready: make(chan struct{}), canceled: make(chan struct{}), closed: make(chan struct{}),
+				result: mode.Result{Status: mode.StatusCanceled}, err: failure,
+			}
+			if source == "result-cause" {
+				vm.err = nil
+				vm.result.Error = &mode.Error{Message: "stopped", Cause: failure}
+			}
+			mgr, err := host.NewManager(host.Config{VMFactory: func(context.Context, host.VMSpec) (host.VM, error) { return vm, nil }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var called bool
+			reenter := func() {
+				called = true
+				_ = mgr.Close()
+			}
+			if source == "Is" {
+				failure.onIs = reenter
+			} else {
+				failure.onUnwrap = reenter
+			}
+			submitted, closed := make(chan error, 1), make(chan error, 1)
+			go func() {
+				_, err := mgr.Submit(t.Context(), host.SessionKey{Name: "chain"}, mode.Request{}, host.SubmitOptions{})
+				submitted <- err
+			}()
+			awaitArchive(t, vm.ready, "Submit")
+			go func() { closed <- mgr.Close() }()
+			if err := awaitArchive(t, closed, "manager shutdown without error callbacks"); err != nil {
+				t.Fatal(err)
+			}
+			got := awaitArchive(t, submitted, "canceled Submit")
+			if called {
+				t.Fatal("manager ran a custom error callback")
+			}
+			if !errors.Is(got, host.ErrHostClosed) || !errors.Is(got, mode.ErrClosed) || !errors.Is(got, failure) || !errors.Is(got, context.Canceled) || !called {
+				t.Fatalf("caller could not traverse original VM error: %v", got)
+			}
+		})
+	}
+}
+
+func TestManager_CloseAtTurnEndPreservesFailure(t *testing.T) {
+	for _, closer := range []struct {
+		name string
+		want error
+	}{{"session", host.ErrSessionClosed}, {"manager", host.ErrHostClosed}} {
+		for _, tc := range []struct {
+			name string
+			req  mode.Request
+			want error
+		}{
+			{"runtime", mode.Request{Code: "throw new Error('decided')"}, mode.ErrRuntime},
+			{"timeout", mode.Request{Code: "while (true) {}", Timeout: 100 * time.Millisecond}, mode.ErrTimeout},
+		} {
+			t.Run(closer.name+"/"+tc.name, func(t *testing.T) {
+				gate := newArchiveGate()
+				factory := host.ModeVMFactory(mode.Options{OnTurnEvent: func(e mode.TurnEvent) {
+					if e.Kind == mode.TurnEventEnd {
+						gate.block()
+					}
+				}})
+				mgr, err := host.NewManager(host.Config{VMFactory: func(ctx context.Context, spec host.VMSpec) (host.VM, error) {
+					vm, err := factory(ctx, spec)
+					if err != nil {
+						return nil, err
+					}
+					return &trackingVM{inner: vm, onClose: gate.release}, nil
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer mgr.Close()
+				defer gate.release()
+				key := host.SessionKey{Name: "end"}
+				submitted := make(chan error, 1)
+				var res host.SubmitResult
+				go func() {
+					var err error
+					res, err = mgr.Submit(t.Context(), key, tc.req, host.SubmitOptions{})
+					submitted <- err
+				}()
+				awaitArchive(t, gate.entered, "TurnEventEnd")
+				if closer.want == host.ErrHostClosed {
+					err = mgr.Close()
+				} else {
+					err = mgr.CloseSession(t.Context(), key)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := awaitArchive(t, submitted, "turn end")
+				var typed *mode.Error
+				if !errors.Is(got, tc.want) || !errors.Is(got, closer.want) || errors.Is(got, mode.ErrClosed) || !errors.As(got, &typed) || typed != res.Result.Error || typed.SessionClosed || !res.Result.SessionClosed {
+					t.Fatalf("close changed the completed error: result=%+v err=%v", res.Result, got)
+				}
+			})
+		}
+	}
+}
+
 func TestManager_SubmitCloseResult(t *testing.T) {
 	canceled := &mode.Error{Status: mode.StatusCanceled, Cause: fmt.Errorf("VM stopped: %w", context.Canceled)}
 	interrupted := &mode.Error{Status: mode.StatusInterrupted, Cause: context.Canceled}

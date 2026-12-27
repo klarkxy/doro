@@ -64,6 +64,39 @@ func TestArchivePanicKeepsPreviousSave(t *testing.T) {
 	}
 }
 
+type failedShutdownSave struct{ *FileArchiveStore }
+
+func (s failedShutdownSave) Save(ctx context.Context, snap PersistedSession, vm VM) (*ArchiveRecord, error) {
+	if snap.VMGeneration == 2 && vm != nil {
+		return nil, context.DeadlineExceeded
+	}
+	return s.FileArchiveStore.Save(ctx, snap, vm)
+}
+
+func TestShutdownFailedSaveAndLiveVMKeepDirtyGeneration(t *testing.T) {
+	key := SessionKey{Name: "double-failure"}
+	disk, err := NewFileArchiveStore(FileArchiveStoreConfig{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm := &retryShutdownVM{entered: make(chan struct{}), release: make(chan struct{})}
+	close(vm.release)
+	m := newWindowTestManager(t, Config{ArchiveStore: failedShutdownSave{disk}, VMFactory: func(ctx context.Context, spec VMSpec) (VM, error) {
+		if spec.VMGeneration == 2 {
+			return vm, nil
+		}
+		return ModeVMFactory(mode.Options{})(ctx, spec)
+	}})
+	before := dirtyGeneration(t, m, disk, key)
+	if _, err := m.Acquire(t.Context(), key, AcquireOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Close(); !errors.Is(err, errStillLive) || !errors.Is(err, context.DeadlineExceeded) || vm.attempts != 2 {
+		t.Fatalf("missing failed save or close: attempts=%d err=%v", vm.attempts, err)
+	}
+	checkDirtyGeneration(t, disk, before)
+}
+
 func TestSavedGenerationSupersedesRetryBeforePhysicalClose(t *testing.T) {
 	key := SessionKey{Name: "saved"}
 	disk, err := NewFileArchiveStore(FileArchiveStoreConfig{Dir: t.TempDir()})

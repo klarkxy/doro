@@ -17,7 +17,6 @@ import (
 
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/debuglog"
-	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/mcpserver"
 	"github.com/klarkxy/doro/internal/preset"
@@ -1220,28 +1219,8 @@ func (a *App) runMCP(args []string) int {
 		return 2
 	}
 
-	archiveDir := strings.TrimSpace(pool.ArchiveDir)
-	defaultArchiveDir, _ := host.DefaultArchiveDir()
-	if !pool.NoArchive && archiveDir == "" {
-		archiveDir = defaultArchiveDir
-	}
-
+	archiveDir := a.protectMCPPaths(&common, pool)
 	workDirs := common.EffectiveWorkDirs(a.workDir())
-	// Protect cold session archive directories (both configured and default ~/.doro/sessions)
-	// and any explicit --config file from being read or modified by mounted presets.
-	var protectedInternal []string
-	if archiveDir != "" {
-		protectedInternal = append(protectedInternal, protectedPathVariants(archiveDir, workDirs...)...)
-	}
-	if defaultArchiveDir != "" {
-		protectedInternal = append(protectedInternal, protectedPathVariants(defaultArchiveDir, workDirs...)...)
-	}
-	if strings.TrimSpace(pool.ConfigPath) != "" {
-		protectedInternal = append(protectedInternal, protectedPathVariants(pool.ConfigPath, workDirs...)...)
-	}
-	if len(protectedInternal) > 0 {
-		common.Guardrails.ProtectedPaths = appendUniqueStrings(common.Guardrails.ProtectedPaths, protectedInternal...)
-	}
 
 	buildRes, err := a.buildModules(ctx, common)
 	if err != nil {
@@ -1349,7 +1328,7 @@ func (a *App) buildModulesAndMount(ctx context.Context, common CommonFlags, hook
 	}
 
 	if len(common.CLI) > 0 {
-		if err := addCLIMetadata(res.Registry, common, preset.NewSecretScrubberFromEnv(os.Environ(), secretValues...)); err != nil {
+		if err := addCLIMetadata(res.Registry, common, a.buildSecretScrubber(secretValues...)); err != nil {
 			_ = res.Close()
 			return nil, nil, err
 		}

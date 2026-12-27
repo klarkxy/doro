@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/mcpserver"
 	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
@@ -354,6 +355,46 @@ func (a *App) applyWorkspaceConfigWithFallback(m Mode, flags *CommonFlags, fallb
 	return nil
 }
 
+// protectMCPPaths applies the same implicit exclusions to startup and
+// offline discovery. A configuration file can itself be valid JSON source.
+func (a *App) protectMCPPaths(common *CommonFlags, pool MCPPoolFlags) string {
+	archiveDir := strings.TrimSpace(pool.ArchiveDir)
+	defaultArchiveDir, _ := host.DefaultArchiveDir()
+	if !pool.NoArchive && archiveDir == "" {
+		archiveDir = defaultArchiveDir
+	}
+
+	workDirs := common.EffectiveWorkDirs(a.workDir())
+	// Protect cold session archive directories (both configured and default ~/.doro/sessions)
+	// and any explicit --config file from being read or modified by mounted presets.
+	var protectedInternal []string
+	if archiveDir != "" {
+		protectedInternal = append(protectedInternal, protectedPathVariants(archiveDir, workDirs...)...)
+	}
+	if defaultArchiveDir != "" {
+		protectedInternal = append(protectedInternal, protectedPathVariants(defaultArchiveDir, workDirs...)...)
+	}
+	if strings.TrimSpace(pool.ConfigPath) != "" {
+		protectedInternal = append(protectedInternal, protectedPathVariants(pool.ConfigPath, workDirs...)...)
+	}
+	if len(protectedInternal) > 0 {
+		common.Guardrails.ProtectedPaths = appendUniqueStrings(common.Guardrails.ProtectedPaths, protectedInternal...)
+	}
+	return archiveDir
+}
+
+// Diagnostic commands borrow no loader and must release the pin themselves.
+func validateModulesDir(dir string) error {
+	if strings.TrimSpace(dir) == "" {
+		return nil
+	}
+	mount, err := mcpserver.NewModuleMount(dir)
+	if err != nil {
+		return err
+	}
+	return mount.Close()
+}
+
 // EffectiveConfig resolves the effective configuration for mode m and flags without starting execution.
 func (a *App) EffectiveConfig(ctx context.Context, m Mode, flags CommonFlags) (EffectiveConfig, error) {
 	if flags.MaxResultBytes == 0 {
@@ -378,10 +419,8 @@ func (a *App) EffectiveConfig(ctx context.Context, m Mode, flags CommonFlags) (E
 		return EffectiveConfig{}, err
 	}
 
-	if strings.TrimSpace(flags.ModulesDir) != "" {
-		if _, err := mcpserver.NewDirSourceLoader(flags.ModulesDir); err != nil {
-			return EffectiveConfig{}, err
-		}
+	if err := validateModulesDir(flags.ModulesDir); err != nil {
+		return EffectiveConfig{}, err
 	}
 
 	presetNames := make([]string, 0, len(resolved))

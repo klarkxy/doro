@@ -258,12 +258,25 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 }
 
 func resolveCommandPath(cmdName, cwdAbs string, state *WindowState) string {
-	if state == nil || strings.TrimSpace(cmdName) == "" {
+	if state == nil {
+		return ""
+	}
+	return lookupCommand(cmdName, cwdAbs, state.EnvGet)
+}
+
+// CommandOnStartupPath checks a declared bare name with the same absolute
+// PATH entries and extension rules as exec.run, without starting a process.
+func CommandOnStartupPath(name string) bool {
+	return !strings.ContainsAny(name, `/\`) && lookupCommand(name, "", os.LookupEnv) != ""
+}
+
+func lookupCommand(cmdName, cwdAbs string, getenv func(string) (string, bool)) string {
+	if strings.TrimSpace(cmdName) == "" {
 		return ""
 	}
 	hasSep := strings.ContainsAny(cmdName, `/\`)
 	if runtime.GOOS == "windows" {
-		pathExt, _ := state.EnvGet("PATHEXT")
+		pathExt, _ := getenv("PATHEXT")
 		if strings.TrimSpace(pathExt) == "" {
 			pathExt = ".COM;.EXE;.BAT;.CMD"
 		}
@@ -299,7 +312,7 @@ func resolveCommandPath(cmdName, cwdAbs string, state *WindowState) string {
 			}
 			return findWin(base)
 		}
-		pathVal, ok := state.EnvGet("PATH")
+		pathVal, ok := getenv("PATH")
 		if !ok || strings.TrimSpace(pathVal) == "" {
 			return ""
 		}
@@ -331,7 +344,7 @@ func resolveCommandPath(cmdName, cwdAbs string, state *WindowState) string {
 		}
 		return ""
 	}
-	pathVal, ok := state.EnvGet("PATH")
+	pathVal, ok := getenv("PATH")
 	if !ok || strings.TrimSpace(pathVal) == "" {
 		return ""
 	}

@@ -9,7 +9,7 @@ import (
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
-func TestReloadFailedLoadPreservesReentrantModule(t *testing.T) {
+func TestReloadFailedLoadRejectsSetterReentryAndPreservesRetry(t *testing.T) {
 	for _, tc := range []struct{ name, broken, fixed string }{
 		{"a.js", "const =", "exports.n = 1"},
 		{"a.json", "{", `{"n":1}`},
@@ -31,16 +31,24 @@ func TestReloadFailedLoadPreservesReentrantModule(t *testing.T) {
 			repair := NewSyncFunc("repair", func(context.Context, []any) (any, error) {
 				return nil, set(tc.fixed, 1)
 			})
-			// goja assigns GoError.value before the failing require unwinds.
+			// The error must not dispatch inherited setters before the failed
+			// load unwinds. An explicit retry from catch can use all freed capacity.
 			got := mustEval(t, r, `
-				let inner, failed = false
+				let inner, reentered = false, released = false
 				Object.defineProperty(Error.prototype, "value", {configurable: true, set() {
+					reentered = true
 					delete Error.prototype.value
 					inputs.repair()
 					inner = require(inputs.name)
 				}})
-				try { require(inputs.name) } catch { failed = true }
-				failed && inner?.n === 1 && require.list().length === 1 && require(inputs.name) === inner
+				try { require(inputs.name) } catch {
+					released = require.list().length === 0
+					inputs.repair()
+					inner = require(inputs.name)
+				} finally {
+					delete Error.prototype.value
+				}
+				!reentered && released && inner?.n === 1 && require.list().length === 1 && require(inputs.name) === inner
 			`, map[string]any{"name": tc.name, "repair": repair})
 			m := r.modLoader
 			if got.Value != true || len(m.cache) != 1 || m.loadedCount != 1 || m.totalBytes != len(tc.fixed) {

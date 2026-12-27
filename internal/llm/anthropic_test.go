@@ -1874,3 +1874,189 @@ func TestAnthropicFantasyNonRedactedProviderBlockReplay(t *testing.T) {
 		t.Fatalf("raw provider block must not receive cache_control: %v", firstBlk)
 	}
 }
+
+func TestAnthropicFantasyP2Hardenings(t *testing.T) {
+	t.Run("empty tool_use id with input_json_delta returns ErrKindInvalidToolArgs without panic", func(t *testing.T) {
+		handler := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Event: "message_start", Data: `{"type":"message_start","message":{"model":"claude-sonnet-4-5"}}`},
+				{Event: "content_block_start", Data: `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"","name":"run_code","input":{}}}`},
+				{Event: "content_block_delta", Data: `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"code\":\"1\"}"}}`},
+				{Event: "content_block_stop", Data: `{"type":"content_block_stop","index":0}`},
+				{Event: "message_delta", Data: `{"type":"message_delta","delta":{"stop_reason":"tool_use"}}`},
+				{Event: "message_stop", Data: `{"type":"message_stop"}`},
+			},
+		})
+		client := newAnthropicCustomTestClient(t, handler, Config{Model: "claude-sonnet-4-5"})
+		_, err := client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "hi")}}, nil)
+		if err == nil || ErrorKindOf(err) != ErrKindInvalidToolArgs {
+			t.Fatalf("expected ErrKindInvalidToolArgs, got %v", err)
+		}
+	})
+
+	t.Run("negative content_block_stop index returns ErrKindStream without panic", func(t *testing.T) {
+		handler := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Event: "message_start", Data: `{"type":"message_start","message":{"model":"claude-sonnet-4-5"}}`},
+				{Event: "content_block_stop", Data: `{"type":"content_block_stop","index":-1}`},
+				{Event: "message_delta", Data: `{"type":"message_delta","delta":{"stop_reason":"end_turn"}}`},
+				{Event: "message_stop", Data: `{"type":"message_stop"}`},
+			},
+		})
+		client := newAnthropicCustomTestClient(t, handler, Config{Model: "claude-sonnet-4-5"})
+		_, err := client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "hi")}}, nil)
+		if err == nil || ErrorKindOf(err) != ErrKindStream {
+			t.Fatalf("expected ErrKindStream, got %v", err)
+		}
+	})
+
+	t.Run("rejects duplicate tool_use IDs across distinct indices and overwritten unclosed tool_use blocks", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			chunks []MockChunk
+		}{
+			{
+				name: "duplicate tool_use ID across indices 0 and 1",
+				chunks: []MockChunk{
+					{Event: "message_start", Data: `{"type":"message_start","message":{"model":"claude-sonnet-4-5"}}`},
+					{Event: "content_block_start", Data: `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_same","name":"run_code","input":{}}}`},
+					{Event: "content_block_delta", Data: `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"code\":\"1\"}"}}`},
+					{Event: "content_block_stop", Data: `{"type":"content_block_stop","index":0}`},
+					{Event: "content_block_start", Data: `{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_same","name":"run_code","input":{}}}`},
+					{Event: "content_block_delta", Data: `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"code\":\"2\"}"}}`},
+					{Event: "content_block_stop", Data: `{"type":"content_block_stop","index":1}`},
+					{Event: "message_delta", Data: `{"type":"message_delta","delta":{"stop_reason":"tool_use"}}`},
+					{Event: "message_stop", Data: `{"type":"message_stop"}`},
+				},
+			},
+			{
+				name: "overwritten unclosed tool_use at index 0",
+				chunks: []MockChunk{
+					{Event: "message_start", Data: `{"type":"message_start","message":{"model":"claude-sonnet-4-5"}}`},
+					{Event: "content_block_start", Data: `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_a","name":"run_code","input":{}}}`},
+					{Event: "content_block_delta", Data: `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"code\":\"1\"}"}}`},
+					{Event: "content_block_start", Data: `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_b","name":"run_code","input":{}}}`},
+					{Event: "content_block_delta", Data: `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"code\":\"2\"}"}}`},
+					{Event: "content_block_stop", Data: `{"type":"content_block_stop","index":0}`},
+					{Event: "message_delta", Data: `{"type":"message_delta","delta":{"stop_reason":"tool_use"}}`},
+					{Event: "message_stop", Data: `{"type":"message_stop"}`},
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				handler := NewMockHandler(MockStep{Chunks: tc.chunks})
+				client := newAnthropicCustomTestClient(t, handler, Config{Model: "claude-sonnet-4-5"})
+				var readyCount int
+				_, err := client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "hi")}}, func(ev Event) error {
+					if ev.Type == EventToolCallReady {
+						readyCount++
+					}
+					return nil
+				})
+				if err == nil || ErrorKindOf(err) != ErrKindInvalidToolArgs {
+					t.Fatalf("expected ErrKindInvalidToolArgs, got %v", err)
+				}
+				if readyCount != 0 {
+					t.Fatalf("expected 0 EventToolCallReady, got %d", readyCount)
+				}
+			})
+		}
+	})
+
+	t.Run("skips Anthropic server_tool_use from local tool execution even with streamed input_json_delta", func(t *testing.T) {
+		handler := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Event: "message_start", Data: `{"type":"message_start","message":{"model":"claude-sonnet-4-5"}}`},
+				{Event: "content_block_start", Data: `{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{}}}`},
+				{Event: "content_block_delta", Data: `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"doro\"}"}}`},
+				{Event: "content_block_stop", Data: `{"type":"content_block_stop","index":0}`},
+				{Event: "content_block_start", Data: `{"type":"content_block_start","index":1,"content_block":{"type":"text","text":"search answer"}}`},
+				{Event: "content_block_stop", Data: `{"type":"content_block_stop","index":1}`},
+				{Event: "message_delta", Data: `{"type":"message_delta","delta":{"stop_reason":"end_turn"}}`},
+				{Event: "message_stop", Data: `{"type":"message_stop"}`},
+			},
+		})
+		client := newAnthropicCustomTestClient(t, handler, Config{Model: "claude-sonnet-4-5"})
+		var toolEvents int
+		resp, err := client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "search")}}, func(ev Event) error {
+			if ev.Type == EventToolCallDelta || ev.Type == EventToolCallReady {
+				toolEvents++
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("Stream failed on server_tool_use: %v", err)
+		}
+		if toolEvents != 0 || len(resp.ToolCalls) != 0 || resp.Content != "search answer" {
+			t.Fatalf("server_tool_use leaked locally: toolEvents=%d toolCalls=%+v content=%q", toolEvents, resp.ToolCalls, resp.Content)
+		}
+	})
+
+	t.Run("suppresses Fantasy auto-adaptive thinking on claude-mythos-preview when locally downgraded or off", func(t *testing.T) {
+		okStep := MockStep{
+			Chunks: []MockChunk{
+				{Event: "message_start", Data: `{"type":"message_start","message":{"model":"claude-mythos-preview"}}`},
+				{Event: "content_block_start", Data: `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"ok"}}`},
+				{Event: "content_block_stop", Data: `{"type":"content_block_stop","index":0}`},
+				{Event: "message_delta", Data: `{"type":"message_delta","delta":{"stop_reason":"end_turn"}}`},
+				{Event: "message_stop", Data: `{"type":"message_stop"}`},
+			},
+		}
+		handler := NewMockHandler(okStep, okStep, okStep)
+		client := newAnthropicCustomTestClient(t, handler, Config{Model: "claude-mythos-preview"})
+
+		// 1. Unsigned tool chain with EffortHigh + temperature 0.3 downgrades to no thinking & keeps temperature.
+		temp := 0.3
+		if _, err := client.Stream(context.Background(), Request{
+			Model:       "claude-mythos-preview",
+			Effort:      EffortHigh,
+			Temperature: &temp,
+			Messages: []Message{
+				TextMessage(RoleUser, "run"),
+				{Role: RoleAssistant, Blocks: []ContentBlock{ToolCallBlock(ToolCall{ID: "toolu_1", Name: "run_code", Arguments: json.RawMessage(`{"code":"1"}`)})}},
+				ToolResultMessage("toolu_1", "run_code", "1", false),
+			},
+		}, nil); err != nil {
+			t.Fatalf("downgraded mythos Stream: %v", err)
+		}
+
+		// 2. Normal turn with EffortHigh + max_tokens=1024 uses adaptive thinking without fixed-budget failure.
+		if _, err := client.Stream(context.Background(), Request{
+			Model:     "claude-mythos-preview",
+			Effort:    EffortHigh,
+			MaxTokens: 1024,
+			Messages:  []Message{TextMessage(RoleUser, "think")},
+		}, nil); err != nil {
+			t.Fatalf("adaptive mythos Stream: %v", err)
+		}
+
+		// 3. EffortOff sends thinking.type=disabled.
+		if _, err := client.Stream(context.Background(), Request{
+			Model:    "claude-mythos-preview",
+			Effort:   EffortOff,
+			Messages: []Message{TextMessage(RoleUser, "plain")},
+		}, nil); err != nil {
+			t.Fatalf("off mythos Stream: %v", err)
+		}
+
+		recs := handler.Recorded()
+		var body0, body1, body2 map[string]any
+		_ = json.Unmarshal(recs[0].Body, &body0)
+		_ = json.Unmarshal(recs[1].Body, &body1)
+		_ = json.Unmarshal(recs[2].Body, &body2)
+
+		if _, hasThinking := body0["thinking"]; hasThinking {
+			t.Fatalf("downgraded claude-mythos-preview must not send thinking, got %v", body0["thinking"])
+		}
+		if body0["temperature"] != 0.3 {
+			t.Fatalf("downgraded claude-mythos-preview lost temperature: %v", body0["temperature"])
+		}
+		if th, _ := body1["thinking"].(map[string]any); th["type"] != "adaptive" {
+			t.Fatalf("active claude-mythos-preview should send adaptive thinking, got %v", body1["thinking"])
+		}
+		if th, _ := body2["thinking"].(map[string]any); th["type"] != "disabled" {
+			t.Fatalf("EffortOff claude-mythos-preview should send disabled thinking, got %v", body2["thinking"])
+		}
+	})
+}

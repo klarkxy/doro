@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -209,7 +210,11 @@ func (c *openAIClient) Stream(ctx context.Context, req Request, emit func(Event)
 		maxTokens = c.cfg.MaxTokens
 	}
 
-	inspector := &openAISSEInspector{secret: secret}
+	inspector := &openAISSEInspector{
+		secret:       secret,
+		toolsByIndex: make(map[int]*openAIWireToolState),
+		idToIndex:    make(map[string]int),
+	}
 	callHTTPClient, callState := newFantasyCallHTTPClient(ctx, c.httpClient, fantasyCallOptions{
 		Protocol:     ProtocolOpenAI,
 		Endpoint:     endpoint,
@@ -219,9 +224,6 @@ func (c *openAIClient) Stream(ctx context.Context, req Request, emit func(Event)
 	inspector.state = callState
 	defer callState.closeBody()
 
-	toolIndexByID := make(map[string]int)
-	var toolIndexMu sync.Mutex
-
 	provOpts := []openaicompat.Option{
 		openaicompat.WithBaseURL(providerBaseURL),
 		openaicompat.WithAPIKey(secret),
@@ -230,7 +232,7 @@ func (c *openAIClient) Stream(ctx context.Context, req Request, emit func(Event)
 			fantasyopenai.WithLanguageModelToPromptFunc(makeOpenAIChatToPromptFunc(compat)),
 			fantasyopenai.WithLanguageModelPrepareCallFunc(makeOpenAIChatPrepareCallFunc(model, maxTokens, eff, caps, compat, req, useNativeSchema)),
 			fantasyopenai.WithLanguageModelStreamUsageFunc(makeOpenAIChatStreamUsageFunc(callState)),
-			fantasyopenai.WithLanguageModelStreamExtraFunc(makeOpenAIChatStreamExtraFunc(compat, &toolIndexMu, toolIndexByID)),
+			fantasyopenai.WithLanguageModelStreamExtraFunc(makeOpenAIChatStreamExtraFunc(compat)),
 		),
 	}
 	if compat.SupportsStreamUsage != nil && !*compat.SupportsStreamUsage {
@@ -268,61 +270,127 @@ func (c *openAIClient) Stream(ctx context.Context, req Request, emit func(Event)
 		sawFinish    bool
 		finishReason fantasy.FinishReason
 	)
+	toolBuf.requireWireArgs = true
 
-	for part := range stream {
+	streamErr := consumeFantasyStream(stream, func(part fantasy.StreamPart) error {
+		if err := ctx.Err(); err != nil {
+			return classifyStreamReadError(ctx, ProtocolOpenAI, err, secret)
+		}
+		if part.Type == fantasy.StreamPartTypeWarnings || part.Type == fantasy.StreamPartTypeKeepalive {
+			return nil
+		}
 		if err := emitPendingCallUsage(callState, emit, &resp); err != nil {
-			return Response{}, err
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return classifyStreamReadError(ctx, ProtocolOpenAI, err, secret)
 		}
 		switch part.Type {
 		case fantasy.StreamPartTypeReasoningDelta:
 			if part.Delta != "" {
 				thinkingBuf.WriteString(part.Delta)
 				if err := emitEvent(emit, Event{Type: EventThinkingDelta, Thinking: part.Delta}); err != nil {
-					return Response{}, err
+					return err
 				}
 			}
 		case fantasy.StreamPartTypeTextDelta:
 			if part.Delta != "" {
 				textBuf.WriteString(part.Delta)
 				if err := emitEvent(emit, Event{Type: EventTextDelta, Text: part.Delta}); err != nil {
-					return Response{}, err
+					return err
 				}
 			}
 		case fantasy.StreamPartTypeToolInputStart:
-			idx := -1
-			toolIndexMu.Lock()
-			if mapped, ok := toolIndexByID[part.ID]; ok {
-				idx = mapped
+			if part.ProviderExecuted {
+				return nil
 			}
-			toolIndexMu.Unlock()
-			toolBuf.start(part.ID, part.ToolCallName, idx)
+			idx := -1
+			name := part.ToolCallName
+			if meta, ok := inspector.resolveToolMeta(part.ID); ok {
+				idx = meta.index
+				if meta.name != "" {
+					name = meta.name
+				}
+			}
+			if _, err := toolBuf.startChecked(ProtocolOpenAI, part.ID, name, idx); err != nil {
+				return err
+			}
 		case fantasy.StreamPartTypeToolInputDelta:
+			if part.ProviderExecuted {
+				return nil
+			}
 			delta := part.Delta
 			if delta == "" {
 				delta = part.ToolCallInput
 			}
+			meta, hasMeta := inspector.resolveToolMeta(part.ID)
 			slot, ok := toolBuf.delta(part.ID, delta)
 			if !ok {
-				slot = toolBuf.start(part.ID, part.ToolCallName, -1)
-				slot, _ = toolBuf.delta(part.ID, delta)
+				idx := -1
+				name := part.ToolCallName
+				if hasMeta {
+					idx = meta.index
+					if meta.name != "" {
+						name = meta.name
+					}
+				}
+				var err error
+				slot, err = toolBuf.startChecked(ProtocolOpenAI, part.ID, name, idx)
+				if err != nil {
+					return err
+				}
+				slot, ok = toolBuf.delta(part.ID, delta)
+				if !ok || slot == nil {
+					return &APIError{Kind: ErrKindInvalidToolArgs, Protocol: ProtocolOpenAI, Message: fmt.Sprintf("unable to track tool call delta for id %q", part.ID)}
+				}
+			}
+			evID := slot.id
+			evName := slot.name
+			if hasMeta {
+				if meta.id != "" {
+					evID = meta.id
+				}
+				if meta.name != "" {
+					evName = meta.name
+				}
 			}
 			if err := emitEvent(emit, Event{
 				Type:           EventToolCallDelta,
 				ToolCallIndex:  slot.index,
-				ToolCallID:     slot.id,
-				ToolCallName:   slot.name,
+				ToolCallID:     evID,
+				ToolCallName:   evName,
 				ArgumentsDelta: delta,
 			}); err != nil {
-				return Response{}, err
+				return err
 			}
 		case fantasy.StreamPartTypeToolInputEnd:
+			if part.ProviderExecuted {
+				return nil
+			}
 			toolBuf.endInput(part.ID)
 		case fantasy.StreamPartTypeToolCall:
-			if _, err := toolBuf.complete(ProtocolOpenAI, part.ID, part.ToolCallName, part.ToolCallInput); err != nil {
-				return Response{}, err
+			if part.ProviderExecuted {
+				return nil
+			}
+			finalID := part.ID
+			finalName := part.ToolCallName
+			idx := -1
+			sawArgs := false
+			if meta, ok := inspector.resolveToolMeta(part.ID); ok {
+				idx = meta.index
+				if meta.id != "" {
+					finalID = meta.id
+				}
+				if meta.name != "" {
+					finalName = meta.name
+				}
+				sawArgs = meta.sawArgs
+			}
+			if _, err := toolBuf.completeWithMeta(ProtocolOpenAI, part.ID, finalID, finalName, idx, sawArgs, part.ToolCallInput); err != nil {
+				return err
 			}
 		case fantasy.StreamPartTypeError:
-			return Response{}, classifyFantasyError(ctx, ProtocolOpenAI, part.Error, callState, secret)
+			return classifyFantasyError(ctx, ProtocolOpenAI, part.Error, callState, secret)
 		case fantasy.StreamPartTypeFinish:
 			sawFinish = true
 			finishReason = part.FinishReason
@@ -330,6 +398,33 @@ func (c *openAIClient) Stream(ctx context.Context, req Request, emit func(Event)
 				if u := fantasyUsageToDoroUsage(ProtocolOpenAI, part.Usage); !u.IsEmpty() {
 					callState.mergeUsage(u)
 				}
+			}
+		}
+		return nil
+	})
+	if streamErr != nil {
+		return Response{}, streamErr
+	}
+
+	if apiErr := callState.apiError(); apiErr != nil {
+		return Response{}, apiErr
+	}
+	if err := ctx.Err(); err != nil {
+		return Response{}, classifyStreamReadError(ctx, ProtocolOpenAI, err, secret)
+	}
+	if len(toolBuf.order) > 0 || inspector.hasWireTools() {
+		if inspector.rawFinishReasonValue() == "" {
+			return Response{}, &APIError{
+				Kind:     ErrKindInvalidToolArgs,
+				Protocol: ProtocolOpenAI,
+				Message:  "tool call stream ended without explicit finish_reason",
+			}
+		}
+		if len(toolBuf.order) < inspector.wireToolCount() {
+			return Response{}, &APIError{
+				Kind:     ErrKindInvalidToolArgs,
+				Protocol: ProtocolOpenAI,
+				Message:  "incomplete tool call omitted before terminal finish",
 			}
 		}
 	}
@@ -349,6 +444,9 @@ func (c *openAIClient) Stream(ctx context.Context, req Request, emit func(Event)
 	}
 	for _, tc := range resp.ToolCalls {
 		resp.Blocks = append(resp.Blocks, ToolCallBlock(tc))
+	}
+	if err := ctx.Err(); err != nil {
+		return Response{}, classifyStreamReadError(ctx, ProtocolOpenAI, err, secret)
 	}
 	if err := emitFantasyStreamDone(emit, &resp); err != nil {
 		return Response{}, err
@@ -579,25 +677,12 @@ func extractOpenAINullableUsage(raw openaisdk.CompletionUsage) Usage {
 	return out
 }
 
-func makeOpenAIChatStreamExtraFunc(
-	compat CompatConfig,
-	toolIndexMu *sync.Mutex,
-	toolIndexByID map[string]int,
-) fantasyopenai.LanguageModelStreamExtraFunc {
+func makeOpenAIChatStreamExtraFunc(compat CompatConfig) fantasyopenai.LanguageModelStreamExtraFunc {
 	return func(chunk openaisdk.ChatCompletionChunk, yield func(fantasy.StreamPart) bool, extraCtx map[string]any) (map[string]any, bool) {
 		filtered := make([]openaisdk.ChatCompletionChunkChoice, 0, len(chunk.Choices))
 		for _, ch := range chunk.Choices {
 			if ch.Index != 0 {
 				continue
-			}
-			if len(ch.Delta.ToolCalls) > 0 {
-				toolIndexMu.Lock()
-				for _, tc := range ch.Delta.ToolCalls {
-					if tc.ID != "" {
-						toolIndexByID[tc.ID] = int(tc.Index)
-					}
-				}
-				toolIndexMu.Unlock()
 			}
 			// Guard against upstream openaicompat.StreamExtraFunc unmarshalling
 			// empty delta JSON on finish-only chunks (e.g. {"index":0,"finish_reason":"stop"}).
@@ -620,7 +705,10 @@ func makeOpenAIChatStreamExtraFunc(
 				ReasoningContent string `json:"reasoning_content"`
 			}
 			if json.Unmarshal([]byte(ch.Delta.RawJSON()), &rd) == nil {
-				thinking := firstNonEmpty(rd.Reasoning, rd.ReasoningContent)
+				thinking := rd.Reasoning
+				if thinking == "" {
+					thinking = rd.ReasoningContent
+				}
 				if thinking != "" && !yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeReasoningDelta, ID: "0", Delta: thinking}) {
 					return extraCtx, false
 				}
@@ -630,22 +718,94 @@ func makeOpenAIChatStreamExtraFunc(
 	}
 }
 
+type openAIWireToolState struct {
+	index   int
+	id      string
+	name    string
+	sawArgs bool
+}
+
 type openAISSEInspector struct {
-	state   *fantasyCallState
-	secret  string
-	sawDone bool
+	state           *fantasyCallState
+	secret          string
+	sawDone         bool
+	mu              sync.Mutex
+	rawFinishReason string
+	toolsByIndex    map[int]*openAIWireToolState
+	idToIndex       map[string]int
+}
+
+func (o *openAISSEInspector) rawFinishReasonValue() string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.rawFinishReason
+}
+
+func (o *openAISSEInspector) hasWireTools() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return len(o.toolsByIndex) > 0
+}
+
+func (o *openAISSEInspector) wireToolCount() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return len(o.toolsByIndex)
+}
+
+func (o *openAISSEInspector) resolveToolMeta(partID string) (openAIWireToolState, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if idx, ok := o.idToIndex[partID]; ok {
+		if st, ok := o.toolsByIndex[idx]; ok {
+			return *st, true
+		}
+	}
+	if rest, ok := strings.CutPrefix(partID, "tool-call-"); ok {
+		if idx, err := strconv.Atoi(rest); err == nil {
+			if st, ok := o.toolsByIndex[idx]; ok {
+				return *st, true
+			}
+		}
+	}
+	return openAIWireToolState{}, false
+}
+
+func mergeChunkedToken(cur, next string) string {
+	if next == "" {
+		return cur
+	}
+	if cur == "" {
+		return next
+	}
+	if next == cur {
+		return cur
+	}
+	if strings.HasPrefix(next, cur) {
+		return next
+	}
+	return cur + next
 }
 
 func (o *openAISSEInspector) InspectFrame(frame *fantasySSEFrame) ([]fantasySSEFrame, bool, error) {
 	data := strings.TrimSpace(frame.Data)
+	reqID := o.state.requestIDValue()
 	if data == "" {
-		return nil, false, nil
+		if strings.EqualFold(strings.TrimSpace(frame.Event), "error") {
+			return nil, true, &APIError{
+				Kind:      ErrKindStream,
+				Protocol:  ProtocolOpenAI,
+				RequestID: RedactSecrets(reqID, o.secret),
+				Message:   "empty OpenAI SSE error event",
+			}
+		}
+		return nil, true, nil
 	}
 	if data == "[DONE]" {
 		o.sawDone = true
+		frame.Data = "[DONE]"
 		return nil, false, io.EOF
 	}
-	reqID := o.state.requestIDValue()
 
 	var env struct {
 		Choices json.RawMessage `json:"choices"`
@@ -679,14 +839,107 @@ func (o *openAISSEInspector) InspectFrame(frame *fantasySSEFrame) ([]fantasySSEF
 			return nil, true, apiErr
 		}
 	}
-	// openai-go's ssestream.Stream.Next treats any present top-level "error"
-	// field (including `"error": null`) as a fatal stream error via gjson.Exists.
-	// Strip null "error" keys before forwarding valid chunks to the SDK.
-	if len(env.Error) > 0 {
+
+	needStripNullErr := len(env.Error) > 0
+	var (
+		filteredChoices  []json.RawMessage
+		choicesRewritten bool
+	)
+	if hasNonEmptyJSONArray(env.Choices) {
+		var rawChoices []json.RawMessage
+		if json.Unmarshal(env.Choices, &rawChoices) == nil {
+			filteredChoices = make([]json.RawMessage, 0, len(rawChoices))
+			for _, rc := range rawChoices {
+				var ch struct {
+					Index        int    `json:"index"`
+					FinishReason string `json:"finish_reason"`
+					Delta        struct {
+						ToolCalls []struct {
+							Index    int    `json:"index"`
+							ID       string `json:"id"`
+							Function struct {
+								Name      string `json:"name"`
+								Arguments string `json:"arguments"`
+							} `json:"function"`
+						} `json:"tool_calls"`
+					} `json:"delta"`
+				}
+				if json.Unmarshal(rc, &ch) != nil {
+					filteredChoices = append(filteredChoices, rc)
+					continue
+				}
+				if ch.Index != 0 {
+					choicesRewritten = true
+					continue
+				}
+				if ch.FinishReason != "" {
+					o.mu.Lock()
+					o.rawFinishReason = ch.FinishReason
+					o.mu.Unlock()
+				}
+				choiceBytes := rc
+				if len(ch.Delta.ToolCalls) > 0 {
+					needIDInject := false
+					o.mu.Lock()
+					for _, tc := range ch.Delta.ToolCalls {
+						if tc.Index < 0 {
+							continue
+						}
+						st, exists := o.toolsByIndex[tc.Index]
+						if !exists {
+							st = &openAIWireToolState{index: tc.Index}
+							o.toolsByIndex[tc.Index] = st
+						}
+						st.id = mergeChunkedToken(st.id, tc.ID)
+						st.name = mergeChunkedToken(st.name, tc.Function.Name)
+						if tc.Function.Arguments != "" {
+							st.sawArgs = true
+						}
+						if st.id != "" {
+							o.idToIndex[st.id] = tc.Index
+						}
+						if tc.ID != "" {
+							o.idToIndex[tc.ID] = tc.Index
+						}
+						o.idToIndex[fmt.Sprintf("tool-call-%d", tc.Index)] = tc.Index
+						if tc.ID == "" && st.id != "" {
+							needIDInject = true
+						}
+					}
+					o.mu.Unlock()
+
+					if needIDInject {
+						if patched, ok := o.injectAccumulatedToolIDs(rc); ok {
+							choiceBytes = patched
+							choicesRewritten = true
+						}
+					}
+				}
+				filteredChoices = append(filteredChoices, choiceBytes)
+			}
+		}
+	}
+
+	// Rewrite frame.Data when stripping `"error": null` (openai-go ssestream
+	// treats any top-level "error" key as fatal), filtering non-zero choices,
+	// or injecting accumulated chunked tool IDs.
+	if needStripNullErr || choicesRewritten {
 		var obj map[string]json.RawMessage
 		if json.Unmarshal([]byte(data), &obj) == nil {
-			if rawErr, exists := obj["error"]; exists && !hasJSONValue(rawErr) {
-				delete(obj, "error")
+			changed := false
+			if needStripNullErr {
+				if rawErr, exists := obj["error"]; exists && !hasJSONValue(rawErr) {
+					delete(obj, "error")
+					changed = true
+				}
+			}
+			if choicesRewritten {
+				if encodedChoices, err := json.Marshal(filteredChoices); err == nil {
+					obj["choices"] = encodedChoices
+					changed = true
+				}
+			}
+			if changed {
 				if cleaned, err := json.Marshal(obj); err == nil {
 					frame.Data = string(cleaned)
 				}
@@ -694,6 +947,66 @@ func (o *openAISSEInspector) InspectFrame(frame *fantasySSEFrame) ([]fantasySSEF
 		}
 	}
 	return nil, false, nil
+}
+
+func (o *openAISSEInspector) injectAccumulatedToolIDs(choiceRaw json.RawMessage) (json.RawMessage, bool) {
+	var chObj map[string]json.RawMessage
+	if json.Unmarshal(choiceRaw, &chObj) != nil {
+		return nil, false
+	}
+	var deltaObj map[string]json.RawMessage
+	if json.Unmarshal(chObj["delta"], &deltaObj) != nil {
+		return nil, false
+	}
+	var rawTCs []json.RawMessage
+	if json.Unmarshal(deltaObj["tool_calls"], &rawTCs) != nil {
+		return nil, false
+	}
+	changed := false
+	o.mu.Lock()
+	for i, rtc := range rawTCs {
+		var tcObj map[string]json.RawMessage
+		if json.Unmarshal(rtc, &tcObj) != nil {
+			continue
+		}
+		var idx int
+		if json.Unmarshal(tcObj["index"], &idx) != nil || idx < 0 {
+			continue
+		}
+		var curID string
+		_ = json.Unmarshal(tcObj["id"], &curID)
+		if curID != "" {
+			continue
+		}
+		if st, ok := o.toolsByIndex[idx]; ok && st.id != "" {
+			if encodedID, err := json.Marshal(st.id); err == nil {
+				tcObj["id"] = encodedID
+				if encodedTC, err := json.Marshal(tcObj); err == nil {
+					rawTCs[i] = encodedTC
+					changed = true
+				}
+			}
+		}
+	}
+	o.mu.Unlock()
+	if !changed {
+		return nil, false
+	}
+	encodedTCs, err := json.Marshal(rawTCs)
+	if err != nil {
+		return nil, false
+	}
+	deltaObj["tool_calls"] = encodedTCs
+	encodedDelta, err := json.Marshal(deltaObj)
+	if err != nil {
+		return nil, false
+	}
+	chObj["delta"] = encodedDelta
+	encodedChoice, err := json.Marshal(chObj)
+	if err != nil {
+		return nil, false
+	}
+	return encodedChoice, true
 }
 
 func (o *openAISSEInspector) OnEOF() error {

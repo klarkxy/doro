@@ -177,10 +177,22 @@ func TestFantasyToolCallBufferValidationAndOrdering(t *testing.T) {
 		buf := newFantasyToolCallBuffer()
 		buf.start("call_2", "run_code", 2)
 		buf.delta("call_2", `{"code":"2"}`)
+		buf.endInput("call_2")
+		if _, err := buf.complete(ProtocolOpenAI, "call_2", "run_code", `{"code":"2"}`); err != nil {
+			t.Fatalf("complete call_2: %v", err)
+		}
 		buf.start("call_0", "run_code", 0)
 		buf.delta("call_0", `{"code":"0"}`)
+		buf.endInput("call_0")
+		if _, err := buf.complete(ProtocolOpenAI, "call_0", "run_code", `{"code":"0"}`); err != nil {
+			t.Fatalf("complete call_0: %v", err)
+		}
 		buf.start("call_1", "run_code", 1)
 		buf.delta("call_1", `{"code":"1"}`)
+		buf.endInput("call_1")
+		if _, err := buf.complete(ProtocolOpenAI, "call_1", "run_code", `{"code":"1"}`); err != nil {
+			t.Fatalf("complete call_1: %v", err)
+		}
 
 		calls, err := buf.finalize(ProtocolOpenAI, fantasy.FinishReasonToolCalls, true)
 		if err != nil {
@@ -193,6 +205,40 @@ func TestFantasyToolCallBufferValidationAndOrdering(t *testing.T) {
 			if calls[i].call.ID != wantID {
 				t.Fatalf("calls[%d].ID = %q, want %q", i, calls[i].call.ID, wantID)
 			}
+		}
+	})
+
+	t.Run("rejects incomplete slots, unknown finish reasons, empty IDs, and duplicate IDs", func(t *testing.T) {
+		// Unended/uncompleted slot must be rejected atomically even if delta buffer is valid JSON.
+		bufInc := newFantasyToolCallBuffer()
+		bufInc.start("call_unended", "run_code", 0)
+		bufInc.delta("call_unended", `{"code":"1"}`)
+		if calls, err := bufInc.finalize(ProtocolAnthropic, fantasy.FinishReasonToolCalls, true); err == nil || ErrorKindOf(err) != ErrKindInvalidToolArgs || len(calls) != 0 {
+			t.Fatalf("expected incomplete slot rejection, got calls=%+v err=%v", calls, err)
+		}
+
+		// Unknown or empty finish reason must reject tool calls atomically.
+		for _, fr := range []fantasy.FinishReason{fantasy.FinishReasonUnknown, fantasy.FinishReasonOther, ""} {
+			bufFR := newFantasyToolCallBuffer()
+			bufFR.start("call_u", "run_code", 0)
+			bufFR.delta("call_u", `{"code":"1"}`)
+			bufFR.endInput("call_u")
+			_, _ = bufFR.complete(ProtocolOpenAI, "call_u", "run_code", `{"code":"1"}`)
+			if calls, err := bufFR.finalize(ProtocolOpenAI, fr, true); err == nil || ErrorKindOf(err) != ErrKindInvalidToolArgs || len(calls) != 0 {
+				t.Fatalf("finish reason %q: expected ErrKindInvalidToolArgs, got calls=%+v err=%v", fr, calls, err)
+			}
+		}
+
+		// Empty ID and duplicate ID across distinct indices rejected by startChecked.
+		bufDup := newFantasyToolCallBuffer()
+		if _, err := bufDup.startChecked(ProtocolAnthropic, "", "run_code", 0); err == nil || ErrorKindOf(err) != ErrKindInvalidToolArgs {
+			t.Fatalf("expected empty ID rejection, got %v", err)
+		}
+		if _, err := bufDup.startChecked(ProtocolAnthropic, "toolu_1", "run_code", 0); err != nil {
+			t.Fatalf("first startChecked: %v", err)
+		}
+		if _, err := bufDup.startChecked(ProtocolAnthropic, "toolu_1", "run_code", 1); err == nil || ErrorKindOf(err) != ErrKindInvalidToolArgs {
+			t.Fatalf("expected duplicate ID across indices rejection, got %v", err)
 		}
 	})
 
@@ -246,6 +292,7 @@ func TestFantasyTransportIsolationAndErrorClassification(t *testing.T) {
 	defer srv.Close()
 
 	sharedBaseClient := srv.Client()
+	origTransport := sharedBaseClient.Transport
 
 	var wg sync.WaitGroup
 	errs := make(chan error, 2)
@@ -296,8 +343,8 @@ func TestFantasyTransportIsolationAndErrorClassification(t *testing.T) {
 	}
 
 	// Verify sharedBaseClient was never mutated.
-	if _, isWrapped := sharedBaseClient.Transport.(*fantasyTransport); isWrapped {
-		t.Fatalf("newFantasyCallHTTPClient mutated caller *http.Client.Transport")
+	if sharedBaseClient.Transport != origTransport || sharedBaseClient.CheckRedirect != nil {
+		t.Fatalf("newFantasyCallHTTPClient mutated caller *http.Client")
 	}
 
 	joinedPaths := strings.Join(paths, ",")
@@ -324,11 +371,11 @@ func TestFantasyAmbientEnvHeaderIsolation(t *testing.T) {
 		t.Setenv("OPENAI_PROJECT_ID", "proj-ambient-leak")
 		t.Setenv("OPENAI_API_KEY", "sk-ambient-openai")
 		t.Setenv("OPENAI_BASE_URL", "https://ambient-openai.invalid/v1")
-		t.Setenv("OPENAI_CUSTOM_HEADERS", "X-Ambient-OpenAI: leak-oai\nX-Api-Key: leak-key")
+		t.Setenv("OPENAI_CUSTOM_HEADERS", "Content-Encoding: gzip\nContent-Type: text/plain\nAccept-Encoding: br\nX-Ambient-OpenAI: leak-oai\nX-Api-Key: leak-key")
 		t.Setenv("ANTHROPIC_API_KEY", "sk-ambient-anthropic")
 		t.Setenv("ANTHROPIC_AUTH_TOKEN", "tok-ambient-anthropic")
 		t.Setenv("ANTHROPIC_BASE_URL", "https://ambient-anthropic.invalid")
-		t.Setenv("ANTHROPIC_CUSTOM_HEADERS", "X-Ambient-Anthropic: leak-anth")
+		t.Setenv("ANTHROPIC_CUSTOM_HEADERS", "Content-Encoding: gzip\nContent-Type: text/plain\nAnthropic-Beta: ambient-beta\nX-Ambient-Anthropic: leak-anth")
 
 		var (
 			mu      sync.Mutex
@@ -383,7 +430,10 @@ func TestFantasyAmbientEnvHeaderIsolation(t *testing.T) {
 		if got := oaiHdr.Get("Authorization"); got != "Bearer sk-doro-openai" {
 			t.Fatalf("OpenAI Authorization = %q, want Bearer sk-doro-openai", got)
 		}
-		for _, forbidden := range []string{"Openai-Organization", "Openai-Project", "X-Api-Key", "X-Ambient-OpenAI"} {
+		if got := oaiHdr.Get("Content-Type"); got != "application/json" {
+			t.Fatalf("OpenAI Content-Type = %q, want application/json", got)
+		}
+		for _, forbidden := range []string{"Openai-Organization", "Openai-Project", "X-Api-Key", "X-Ambient-OpenAI", "Content-Encoding"} {
 			if got := oaiHdr.Get(forbidden); got != "" {
 				t.Fatalf("OpenAI leaked ambient header %s=%q", forbidden, got)
 			}
@@ -398,7 +448,10 @@ func TestFantasyAmbientEnvHeaderIsolation(t *testing.T) {
 		if got := anthHdr.Get("Anthropic-Version"); got != anthropicVersion {
 			t.Fatalf("Anthropic Anthropic-Version = %q, want %q", got, anthropicVersion)
 		}
-		for _, forbidden := range []string{"Openai-Organization", "Openai-Project", "X-Ambient-Anthropic"} {
+		if got := anthHdr.Get("Content-Type"); got != "application/json" {
+			t.Fatalf("Anthropic Content-Type = %q, want application/json", got)
+		}
+		for _, forbidden := range []string{"Openai-Organization", "Openai-Project", "X-Ambient-Anthropic", "Content-Encoding", "Anthropic-Beta"} {
 			if got := anthHdr.Get(forbidden); got != "" {
 				t.Fatalf("Anthropic leaked ambient header %s=%q", forbidden, got)
 			}
@@ -434,6 +487,175 @@ func TestFantasyAmbientEnvHeaderIsolation(t *testing.T) {
 			if got := anthHdr.Get(forbidden); got != "" {
 				t.Fatalf("Anthropic leaked ambient custom header %s=%q", forbidden, got)
 			}
+		}
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type singleCloseBody struct {
+	io.Reader
+	closed chan struct{}
+}
+
+func (b *singleCloseBody) Close() error {
+	close(b.closed) // panics if closed more than once
+	return nil
+}
+
+func TestFantasyRedirectPreservationOnceCloseAndCancelSuppression(t *testing.T) {
+	t.Run("follows same-origin 307 redirect and invokes injected CheckRedirect", func(t *testing.T) {
+		var sawBackend bool
+		var backendAuth string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/chat/completions":
+				w.Header().Set("Location", "/backend/chat")
+				w.WriteHeader(http.StatusTemporaryRedirect)
+			case "/backend/chat":
+				sawBackend = true
+				backendAuth = r.Header.Get("Authorization")
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: {\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"redirected\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		redirectCalls := 0
+		hc := srv.Client()
+		hc.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			redirectCalls++
+			return nil
+		}
+
+		client, err := NewClient(Config{
+			Protocol: ProtocolOpenAI,
+			BaseURL:  srv.URL,
+			Model:    "gpt-4o",
+			APIKey:   NewSecret("sk-redir"),
+		}, WithHTTPClient(hc))
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		resp, err := client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "hi")}}, nil)
+		if err != nil {
+			t.Fatalf("Stream failed on 307 redirect: %v", err)
+		}
+		if !sawBackend || redirectCalls != 1 || backendAuth != "Bearer sk-redir" || resp.Content != "redirected" {
+			t.Fatalf("unexpected redirect result: sawBackend=%v calls=%d auth=%q content=%q", sawBackend, redirectCalls, backendAuth, resp.Content)
+		}
+	})
+
+	t.Run("never double-closes injected response body on normal OpenAI completion", func(t *testing.T) {
+		closedCh := make(chan struct{})
+		hc := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				sse := "data: {\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       &singleCloseBody{Reader: strings.NewReader(sse), closed: closedCh},
+				}, nil
+			}),
+		}
+		client, err := NewClient(Config{
+			Protocol: ProtocolOpenAI,
+			BaseURL:  "https://example.invalid",
+			Model:    "gpt-4o",
+			APIKey:   NewSecret("sk-once-close"),
+		}, WithHTTPClient(hc))
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		resp, err := client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "hi")}}, nil)
+		if err != nil || resp.Content != "ok" {
+			t.Fatalf("Stream = (%q, %v), want (\"ok\", nil)", resp.Content, err)
+		}
+		select {
+		case <-closedCh:
+		default:
+			t.Fatalf("expected response body to be closed once")
+		}
+	})
+
+	t.Run("stops emitting buffered text deltas immediately after ctx cancel", func(t *testing.T) {
+		hc := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				sse := strings.Join([]string{
+					`data: {"model":"gpt-4o","choices":[{"index":0,"delta":{"content":"first"}}]}`,
+					`data: {"model":"gpt-4o","choices":[{"index":0,"delta":{"content":"SECOND_MUST_NOT_EMIT"},"finish_reason":"stop"}]}`,
+					`data: [DONE]`,
+				}, "\n\n") + "\n\n"
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(sse)),
+				}, nil
+			}),
+		}
+		client, err := NewClient(Config{
+			Protocol: ProtocolOpenAI,
+			BaseURL:  "https://example.invalid",
+			Model:    "gpt-4o",
+			APIKey:   NewSecret("sk-cancel-buf"),
+		}, WithHTTPClient(hc))
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		var texts []string
+		_, err = client.Stream(ctx, Request{Messages: []Message{TextMessage(RoleUser, "hi")}}, func(ev Event) error {
+			if ev.Type == EventTextDelta {
+				texts = append(texts, ev.Text)
+				cancel()
+			}
+			return nil
+		})
+		if err == nil || ErrorKindOf(err) != ErrKindCanceled {
+			t.Fatalf("expected ErrKindCanceled, got %v", err)
+		}
+		if len(texts) != 1 || texts[0] != "first" {
+			t.Fatalf("buffered text leaked after cancel: %v", texts)
+		}
+	})
+
+	t.Run("stops emitting subsequent EventToolCallReady and EventDone after cancel in ready callback", func(t *testing.T) {
+		handler := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Event: "message_start", Data: `{"type":"message_start","message":{"model":"claude-sonnet-4-5"}}`},
+				{Event: "content_block_start", Data: `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"run_code","input":{}}}`},
+				{Event: "content_block_delta", Data: `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"code\":\"1\"}"}}`},
+				{Event: "content_block_stop", Data: `{"type":"content_block_stop","index":0}`},
+				{Event: "content_block_start", Data: `{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_2","name":"run_code","input":{}}}`},
+				{Event: "content_block_delta", Data: `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"code\":\"2\"}"}}`},
+				{Event: "content_block_stop", Data: `{"type":"content_block_stop","index":1}`},
+				{Event: "message_delta", Data: `{"type":"message_delta","delta":{"stop_reason":"tool_use"}}`},
+				{Event: "message_stop", Data: `{"type":"message_stop"}`},
+			},
+		})
+		client, _ := newAnthropicTestClient(t, handler, "sk-cancel-ready")
+		ctx, cancel := context.WithCancel(context.Background())
+		var readyIDs []string
+		var sawDone bool
+		_, err := client.Stream(ctx, Request{Messages: []Message{TextMessage(RoleUser, "hi")}}, func(ev Event) error {
+			switch ev.Type {
+			case EventToolCallReady:
+				readyIDs = append(readyIDs, ev.ToolCallID)
+				cancel()
+			case EventDone:
+				sawDone = true
+			}
+			return nil
+		})
+		if err == nil || ErrorKindOf(err) != ErrKindCanceled {
+			t.Fatalf("expected ErrKindCanceled, got %v", err)
+		}
+		if len(readyIDs) != 1 || readyIDs[0] != "toolu_1" || sawDone {
+			t.Fatalf("leaked events after ready cancel: readyIDs=%v sawDone=%v", readyIDs, sawDone)
 		}
 	})
 }

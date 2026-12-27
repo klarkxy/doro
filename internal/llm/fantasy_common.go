@@ -209,36 +209,38 @@ func resolveFantasyEndpoint(baseURL string, exactSuffixes []string, v1Suffix, de
 	return endpoint, u.String(), nil
 }
 
-// newFantasyCallHTTPClient returns a shallow clone of base with a per-call
-// fantasyTransport installed. The caller's *http.Client is never mutated,
-// preserving Timeout, CheckRedirect, Jar, and underlying Transport across
+// newFantasyCallHTTPClient returns an isolated per-call HTTP client wrapper
+// implementing option.HTTPClient (Do) around base. The caller's *http.Client is
+// never mutated, preserving Timeout, Jar, CheckRedirect, and Transport across
 // concurrent requests.
-func newFantasyCallHTTPClient(ctx context.Context, base *http.Client, opts fantasyCallOptions) (*http.Client, *fantasyCallState) {
+//
+// URL rewriting, allowlisted header sanitization, and body mutation happen
+// before base.Do so Cookie Jars and CheckRedirect see the canonical resolved
+// endpoint and same-origin 307/308 redirects follow their Location header
+// without being rewritten back to the initial endpoint.
+//
+// Note: upstream charm.land/fantasy v0.48.6 does not expose SDK
+// WithoutEnvironmentDefaults hooks for providers/openai or providers/anthropic,
+// so ambient syntactically invalid OPENAI_BASE_URL/ANTHROPIC_BASE_URL env vars
+// cannot be suppressed without mutating process env (which is intentionally
+// avoided for concurrency safety).
+func newFantasyCallHTTPClient(ctx context.Context, base *http.Client, opts fantasyCallOptions) (*fantasyHTTPClient, *fantasyCallState) {
 	state := &fantasyCallState{proto: opts.Protocol, secret: opts.Secret}
-	var cloned http.Client
-	if base != nil {
-		cloned = *base
-	}
-	baseRT := cloned.Transport
-	if baseRT == nil {
-		baseRT = http.DefaultTransport
-	}
-	cloned.Transport = &fantasyTransport{
+	return &fantasyHTTPClient{
 		callCtx:      ctx,
-		base:         baseRT,
+		base:         base,
 		endpoint:     opts.Endpoint,
 		proto:        opts.Protocol,
 		secret:       opts.Secret,
 		bodyMutator:  opts.BodyMutator,
 		sseInspector: opts.SSEInspector,
 		state:        state,
-	}
-	return &cloned, state
+	}, state
 }
 
-type fantasyTransport struct {
+type fantasyHTTPClient struct {
 	callCtx      context.Context
-	base         http.RoundTripper
+	base         *http.Client
 	endpoint     string
 	proto        Protocol
 	secret       string
@@ -247,10 +249,11 @@ type fantasyTransport struct {
 	state        *fantasyCallState
 }
 
-func (t *fantasyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+func (c *fantasyHTTPClient) Do(req *http.Request) (*http.Response, error) {
 	reqCopy := req.Clone(req.Context())
-	if t.endpoint != "" {
-		targetURL, err := url.Parse(t.endpoint)
+	reqCopy.RequestURI = ""
+	if c.endpoint != "" {
+		targetURL, err := url.Parse(c.endpoint)
 		if err != nil {
 			return nil, &ConfigError{Field: "base_url", Message: "invalid resolved endpoint URL", Cause: err}
 		}
@@ -266,20 +269,20 @@ func (t *fantasyTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		reqCopy.URL = targetURL
 		reqCopy.Host = targetURL.Host
 	}
-	sanitizeFantasyRequestHeaders(reqCopy, t.proto, t.secret)
+	reqCopy.Header = buildCleanFantasyHeaders(req.Header, c.proto, c.secret)
 
-	if t.bodyMutator != nil && reqCopy.Body != nil {
+	if c.bodyMutator != nil && reqCopy.Body != nil {
 		origBody, err := io.ReadAll(reqCopy.Body)
 		_ = reqCopy.Body.Close()
 		if err != nil {
-			apiErr := classifyFantasyTransportErr(t.callCtx, t.proto, err, t.secret)
-			t.state.setAPIError(apiErr)
+			apiErr := classifyFantasyTransportErr(c.callCtx, c.proto, err, c.secret)
+			c.state.setAPIError(apiErr)
 			return nil, apiErr
 		}
-		mutated, err := t.bodyMutator(origBody)
+		mutated, err := c.bodyMutator(origBody)
 		if err != nil {
-			apiErr := &APIError{Kind: ErrKindBadRequest, Protocol: t.proto, Message: RedactSecrets(err.Error(), t.secret), Err: err}
-			t.state.setAPIError(apiErr)
+			apiErr := &APIError{Kind: ErrKindBadRequest, Protocol: c.proto, Message: RedactSecrets(err.Error(), c.secret), Err: err}
+			c.state.setAPIError(apiErr)
 			return nil, apiErr
 		}
 		reqCopy.Body = io.NopCloser(bytes.NewReader(mutated))
@@ -289,103 +292,150 @@ func (t *fantasyTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		}
 	}
 
-	resp, err := t.base.RoundTrip(reqCopy)
+	var client http.Client
+	if c.base != nil {
+		client = *c.base
+	}
+	origCheck := client.CheckRedirect
+	client.CheckRedirect = func(redirReq *http.Request, via []*http.Request) error {
+		if len(via) > 0 && !sameOriginURL(via[0].URL, redirReq.URL) {
+			redirReq.Header.Del("Authorization")
+			redirReq.Header.Del("X-Api-Key")
+		}
+		if origCheck != nil {
+			return origCheck(redirReq, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+
+	resp, err := client.Do(reqCopy)
 	if err != nil {
-		apiErr := classifyFantasyTransportErr(t.callCtx, t.proto, err, t.secret)
-		t.state.setAPIError(apiErr)
+		apiErr := classifyFantasyTransportErr(c.callCtx, c.proto, err, c.secret)
+		c.state.setAPIError(apiErr)
 		return nil, apiErr
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 ||
 		strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") {
-		apiErr, _ := classifyHTTPError(t.proto, resp, t.secret).(*APIError)
+		apiErr, _ := classifyHTTPError(c.proto, resp, c.secret).(*APIError)
 		_ = resp.Body.Close()
-		t.state.setAPIError(apiErr)
+		c.state.setAPIError(apiErr)
 		return nil, apiErr
 	}
 
-	t.state.setRequestID(firstNonEmpty(
+	c.state.setRequestID(firstNonEmpty(
 		resp.Header.Get("request-id"),
 		resp.Header.Get("x-request-id"),
 		resp.Header.Get("anthropic-request-id"),
 	))
 
-	if t.sseInspector != nil && resp.Body != nil {
+	if c.sseInspector != nil && resp.Body != nil {
 		resp.Body = &fantasySSEBodyGuard{
-			ctx:       t.callCtx,
+			ctx:       c.callCtx,
 			src:       resp.Body,
 			reader:    newSSEReader(resp.Body),
-			proto:     t.proto,
-			secret:    t.secret,
-			state:     t.state,
-			inspector: t.sseInspector,
+			proto:     c.proto,
+			secret:    c.secret,
+			state:     c.state,
+			inspector: c.sseInspector,
 		}
+	} else if resp.Body != nil {
+		resp.Body = &onceReadCloser{ReadCloser: resp.Body}
 	}
 	if resp.Body != nil {
-		t.state.trackBody(resp.Body)
+		c.state.trackBody(resp.Body)
 	}
 	return resp, nil
 }
 
-func sanitizeFantasyRequestHeaders(req *http.Request, proto Protocol, secret string) {
-	if req == nil {
-		return
+func sameOriginURL(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
 	}
-	if req.Header == nil {
-		req.Header = make(http.Header)
+	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
+}
+
+// buildCleanFantasyHeaders constructs outbound HTTP headers strictly from an
+// allowlist + explicit Doro config credentials so ambient SDK environment vars
+// (OPENAI_ORG_ID, OPENAI_PROJECT_ID, OPENAI_CUSTOM_HEADERS,
+// ANTHROPIC_CUSTOM_HEADERS, ambient API keys/auth tokens, Content-Encoding,
+// Accept-Encoding, Content-Type overrides) can never leak or corrupt requests.
+func buildCleanFantasyHeaders(orig http.Header, proto Protocol, secret string) http.Header {
+	clean := make(http.Header)
+	clean.Set("Content-Type", "application/json")
+	clean.Set("Accept", "text/event-stream")
+	if orig != nil {
+		if ua := strings.TrimSpace(orig.Get("User-Agent")); ua != "" {
+			clean.Set("User-Agent", ua)
+		}
 	}
-	// Strip ambient OpenAI org/project headers injected by SDK DefaultClientOptions.
-	req.Header.Del("Openai-Organization")
-	req.Header.Del("Openai-Project")
 
 	switch NormalizeProtocol(proto) {
 	case ProtocolAnthropic:
-		stripAmbientCustomHeaders(req.Header, "ANTHROPIC_CUSTOM_HEADERS")
 		if secret != "" {
-			req.Header.Set("X-Api-Key", secret)
-			req.Header.Set("Authorization", "Bearer "+secret)
-		} else {
-			req.Header.Del("X-Api-Key")
-			req.Header.Del("Authorization")
+			clean.Set("X-Api-Key", secret)
+			clean.Set("Authorization", "Bearer "+secret)
 		}
-		req.Header.Set("Anthropic-Version", anthropicVersion)
+		clean.Set("Anthropic-Version", anthropicVersion)
+		if orig != nil {
+			for _, v := range filterAmbientHeaderValues(orig.Values("Anthropic-Beta"), "ANTHROPIC_CUSTOM_HEADERS", "anthropic-beta") {
+				clean.Add("Anthropic-Beta", v)
+			}
+		}
 	default:
-		stripAmbientCustomHeaders(req.Header, "OPENAI_CUSTOM_HEADERS")
-		req.Header.Del("X-Api-Key")
 		if secret != "" {
-			req.Header.Set("Authorization", "Bearer "+secret)
-		} else {
-			req.Header.Del("Authorization")
+			clean.Set("Authorization", "Bearer "+secret)
 		}
 	}
+	return clean
 }
 
-func stripAmbientCustomHeaders(h http.Header, envVar string) {
+func filterAmbientHeaderValues(vals []string, envVar, headerKey string) []string {
+	if len(vals) == 0 {
+		return nil
+	}
 	raw, ok := os.LookupEnv(envVar)
 	if !ok || strings.TrimSpace(raw) == "" {
-		return
+		return vals
 	}
+	ambient := make(map[string]bool)
 	for _, line := range strings.Split(raw, "\n") {
 		colon := strings.Index(line, ":")
 		if colon < 0 {
 			continue
 		}
-		key := strings.TrimSpace(line[:colon])
-		if key == "" || isProtectedWireHeader(key) {
-			continue
+		if strings.EqualFold(strings.TrimSpace(line[:colon]), headerKey) {
+			ambient[strings.TrimSpace(line[colon+1:])] = true
 		}
-		h.Del(key)
 	}
+	if len(ambient) == 0 {
+		return vals
+	}
+	out := make([]string, 0, len(vals))
+	for _, v := range vals {
+		if !ambient[strings.TrimSpace(v)] {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
-func isProtectedWireHeader(key string) bool {
-	switch strings.ToLower(strings.TrimSpace(key)) {
-	case "content-type", "accept", "content-encoding", "accept-encoding",
-		"content-length", "host", "user-agent", "anthropic-version", "anthropic-beta":
-		return true
-	default:
-		return false
-	}
+type onceReadCloser struct {
+	io.ReadCloser
+	once sync.Once
+	err  error
+}
+
+func (o *onceReadCloser) Close() error {
+	o.once.Do(func() {
+		if o.ReadCloser != nil {
+			o.err = o.ReadCloser.Close()
+		}
+	})
+	return o.err
 }
 
 func classifyFantasyTransportErr(callCtx context.Context, proto Protocol, err error, secret string) *APIError {
@@ -414,12 +464,30 @@ type fantasySSEBodyGuard struct {
 	state     *fantasyCallState
 	inspector fantasySSEInspector
 
-	out    bytes.Buffer
-	done   bool
-	eofErr error
+	out       bytes.Buffer
+	done      bool
+	eofErr    error
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (g *fantasySSEBodyGuard) checkCanceled() error {
+	if g.ctx != nil {
+		if ctxErr := g.ctx.Err(); ctxErr != nil {
+			apiErr := &APIError{Kind: ErrKindCanceled, Protocol: g.proto, Message: "stream canceled", Err: ctxErr}
+			g.state.setAPIError(apiErr)
+			g.out.Reset()
+			g.done, g.eofErr = true, apiErr
+			return apiErr
+		}
+	}
+	return nil
 }
 
 func (g *fantasySSEBodyGuard) Read(p []byte) (int, error) {
+	if err := g.checkCanceled(); err != nil {
+		return 0, err
+	}
 	if g.out.Len() > 0 {
 		return g.out.Read(p)
 	}
@@ -431,6 +499,9 @@ func (g *fantasySSEBodyGuard) Read(p []byte) (int, error) {
 	}
 
 	for {
+		if err := g.checkCanceled(); err != nil {
+			return 0, err
+		}
 		ev, err := g.reader.Next()
 		if errors.Is(err, io.EOF) {
 			eofErr := g.inspector.OnEOF()
@@ -448,6 +519,9 @@ func (g *fantasySSEBodyGuard) Read(p []byte) (int, error) {
 			apiErr := g.recordReadErr(err)
 			g.done, g.eofErr = true, apiErr
 			return 0, apiErr
+		}
+		if strings.TrimSpace(ev.Data) == "" && !strings.EqualFold(strings.TrimSpace(ev.Event), "error") {
+			continue
 		}
 
 		frame := fantasySSEFrame{Event: ev.Event, Data: ev.Data}
@@ -520,7 +594,32 @@ func (g *fantasySSEBodyGuard) recordReadErr(err error) *APIError {
 }
 
 func (g *fantasySSEBodyGuard) Close() error {
-	return g.src.Close()
+	g.closeOnce.Do(func() {
+		if g.src != nil {
+			g.closeErr = g.src.Close()
+		}
+	})
+	return g.closeErr
+}
+
+// consumeFantasyStream iterates a Fantasy StreamResponse directly rather than
+// via `for range`, preventing Go rangefunc runtime panics if an upstream
+// provider calls yield again after returning false (e.g. Fantasy v0.48.6's
+// OpenAI provider yielding StreamPartTypeFinish after an unchecked
+// StreamPartTypeWarnings yield).
+func consumeFantasyStream(stream fantasy.StreamResponse, fn func(fantasy.StreamPart) error) error {
+	var stopErr error
+	stream(func(part fantasy.StreamPart) bool {
+		if stopErr != nil {
+			return false
+		}
+		if err := fn(part); err != nil {
+			stopErr = err
+			return false
+		}
+		return true
+	})
+	return stopErr
 }
 
 // classifyFantasyError converts any error produced by a Fantasy provider call
@@ -699,6 +798,10 @@ func isAbnormalFantasyFinishReason(r fantasy.FinishReason) bool {
 	return r == fantasy.FinishReasonLength || r == fantasy.FinishReasonContentFilter || r == fantasy.FinishReasonError
 }
 
+func isNormalToolCallFinishReason(r fantasy.FinishReason) bool {
+	return r == fantasy.FinishReasonToolCalls || r == fantasy.FinishReasonStop
+}
+
 type fantasyToolCallSlot struct {
 	index      int
 	seq        int
@@ -706,6 +809,7 @@ type fantasyToolCallSlot struct {
 	name       string
 	argsBuf    strings.Builder
 	finalInput string
+	sawArgs    bool
 	hasFinal   bool
 	inputEnded bool
 }
@@ -720,8 +824,9 @@ type validatedFantasyToolCall struct {
 // EventToolCallReady events are emitted on truncated, canceled, errored,
 // missing-terminal, or malformed-JSON streams.
 type fantasyToolCallBuffer struct {
-	byID  map[string]*fantasyToolCallSlot
-	order []*fantasyToolCallSlot
+	byID            map[string]*fantasyToolCallSlot
+	order           []*fantasyToolCallSlot
+	requireWireArgs bool
 }
 
 func newFantasyToolCallBuffer() *fantasyToolCallBuffer {
@@ -751,12 +856,39 @@ func (b *fantasyToolCallBuffer) start(id, name string, index int) *fantasyToolCa
 	return slot
 }
 
+func (b *fantasyToolCallBuffer) startChecked(proto Protocol, id, name string, index int) (*fantasyToolCallSlot, error) {
+	if strings.TrimSpace(id) == "" {
+		return nil, &APIError{
+			Kind:     ErrKindInvalidToolArgs,
+			Protocol: proto,
+			Message:  fmt.Sprintf("tool call at index %d missing call id", index),
+		}
+	}
+	if existing, ok := b.byID[id]; ok {
+		if existing.hasFinal || existing.inputEnded || (index >= 0 && existing.index >= 0 && existing.index != index) {
+			return nil, &APIError{
+				Kind:     ErrKindInvalidToolArgs,
+				Protocol: proto,
+				Message:  fmt.Sprintf("duplicate tool call id %q across indices %d and %d", id, existing.index, index),
+			}
+		}
+	}
+	return b.start(id, name, index), nil
+}
+
+func (b *fantasyToolCallBuffer) markHasWireArgs(id string) {
+	if slot, ok := b.byID[id]; ok {
+		slot.sawArgs = true
+	}
+}
+
 func (b *fantasyToolCallBuffer) delta(id, argsDelta string) (*fantasyToolCallSlot, bool) {
 	slot, ok := b.byID[id]
 	if !ok {
 		return nil, false
 	}
 	if argsDelta != "" {
+		slot.sawArgs = true
 		slot.argsBuf.WriteString(argsDelta)
 	}
 	return slot, true
@@ -772,9 +904,40 @@ func (b *fantasyToolCallBuffer) endInput(id string) {
 // validates its name and JSON object arguments so malformed tool calls fail
 // deterministically as ErrKindInvalidToolArgs without emitting EventToolCallReady.
 func (b *fantasyToolCallBuffer) complete(proto Protocol, id, name, input string) (*fantasyToolCallSlot, error) {
-	slot := b.start(id, name, -1)
-	if name != "" {
-		slot.name = name
+	return b.completeWithMeta(proto, id, id, name, -1, false, input)
+}
+
+func (b *fantasyToolCallBuffer) completeWithMeta(proto Protocol, lookupID, finalID, finalName string, index int, sawArgs bool, input string) (*fantasyToolCallSlot, error) {
+	key := lookupID
+	if strings.TrimSpace(key) == "" {
+		key = finalID
+	}
+	if strings.TrimSpace(key) == "" {
+		return nil, &APIError{
+			Kind:     ErrKindInvalidToolArgs,
+			Protocol: proto,
+			Message:  fmt.Sprintf("tool call at index %d missing call id", index),
+		}
+	}
+	if existing, ok := b.byID[key]; ok && existing.hasFinal {
+		return nil, &APIError{
+			Kind:     ErrKindInvalidToolArgs,
+			Protocol: proto,
+			Message:  fmt.Sprintf("duplicate completion for tool call id %q", key),
+		}
+	}
+	slot := b.start(key, finalName, index)
+	if strings.TrimSpace(finalID) != "" {
+		slot.id = finalID
+	}
+	if finalName != "" {
+		slot.name = finalName
+	}
+	if index >= 0 {
+		slot.index = index
+	}
+	if sawArgs {
+		slot.sawArgs = true
 	}
 	slot.finalInput = input
 	slot.hasFinal = true
@@ -785,6 +948,13 @@ func (b *fantasyToolCallBuffer) complete(proto Protocol, id, name, input string)
 			Kind:     ErrKindInvalidToolArgs,
 			Protocol: proto,
 			Message:  fmt.Sprintf("tool call at index %d (id=%q) missing function name", slot.index, slot.id),
+		}
+	}
+	if b.requireWireArgs && !slot.sawArgs {
+		return nil, &APIError{
+			Kind:     ErrKindInvalidToolArgs,
+			Protocol: proto,
+			Message:  fmt.Sprintf("tool call %q (index %d, id=%q) missing arguments", slot.name, slot.index, slot.id),
 		}
 	}
 	if _, err := validateToolArguments(slot.rawArguments()); err != nil {
@@ -816,6 +986,14 @@ func (b *fantasyToolCallBuffer) finalize(proto Protocol, finishReason fantasy.Fi
 	if len(b.order) == 0 {
 		return nil, nil
 	}
+	if !isNormalToolCallFinishReason(finishReason) {
+		first := b.order[0]
+		return nil, &APIError{
+			Kind:     ErrKindInvalidToolArgs,
+			Protocol: proto,
+			Message:  fmt.Sprintf("tool call %q (index %d, id=%q) interrupted by non-terminal or abnormal finish_reason %q", first.name, first.index, first.id, finishReason),
+		}
+	}
 	slots := make([]*fantasyToolCallSlot, len(b.order))
 	copy(slots, b.order)
 	if sortByIndex {
@@ -827,13 +1005,43 @@ func (b *fantasyToolCallBuffer) finalize(proto Protocol, finishReason fantasy.Fi
 		})
 	}
 
+	seenIDs := make(map[string]bool, len(slots))
 	out := make([]validatedFantasyToolCall, 0, len(slots))
 	for _, slot := range slots {
+		if strings.TrimSpace(slot.id) == "" {
+			return nil, &APIError{
+				Kind:     ErrKindInvalidToolArgs,
+				Protocol: proto,
+				Message:  fmt.Sprintf("tool call at index %d missing call id", slot.index),
+			}
+		}
+		if seenIDs[slot.id] {
+			return nil, &APIError{
+				Kind:     ErrKindInvalidToolArgs,
+				Protocol: proto,
+				Message:  fmt.Sprintf("duplicate tool call id %q", slot.id),
+			}
+		}
+		seenIDs[slot.id] = true
+		if !slot.inputEnded || !slot.hasFinal {
+			return nil, &APIError{
+				Kind:     ErrKindInvalidToolArgs,
+				Protocol: proto,
+				Message:  fmt.Sprintf("tool call %q (index %d, id=%q) did not complete before finish", slot.name, slot.index, slot.id),
+			}
+		}
 		if strings.TrimSpace(slot.name) == "" {
 			return nil, &APIError{
 				Kind:     ErrKindInvalidToolArgs,
 				Protocol: proto,
 				Message:  fmt.Sprintf("tool call at index %d (id=%q) missing function name", slot.index, slot.id),
+			}
+		}
+		if b.requireWireArgs && !slot.sawArgs {
+			return nil, &APIError{
+				Kind:     ErrKindInvalidToolArgs,
+				Protocol: proto,
+				Message:  fmt.Sprintf("tool call %q (index %d, id=%q) missing arguments", slot.name, slot.index, slot.id),
 			}
 		}
 		validArgs, err := validateToolArguments(slot.rawArguments())
@@ -842,13 +1050,6 @@ func (b *fantasyToolCallBuffer) finalize(proto Protocol, finishReason fantasy.Fi
 				Kind:     ErrKindInvalidToolArgs,
 				Protocol: proto,
 				Message:  fmt.Sprintf("tool call %q (index %d, id=%q): %v", slot.name, slot.index, slot.id, err),
-			}
-		}
-		if isAbnormalFantasyFinishReason(finishReason) {
-			return nil, &APIError{
-				Kind:     ErrKindInvalidToolArgs,
-				Protocol: proto,
-				Message:  fmt.Sprintf("tool call %q (index %d, id=%q) interrupted by abnormal finish_reason %q", slot.name, slot.index, slot.id, finishReason),
 			}
 		}
 		out = append(out, validatedFantasyToolCall{
@@ -891,10 +1092,19 @@ func finalizeFantasyStream(
 	if err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, classifyStreamReadError(ctx, proto, err, secret)
+	}
 	if err := emitPendingCallUsage(callState, emit, resp); err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, classifyStreamReadError(ctx, proto, err, secret)
+	}
 	for _, vc := range validatedCalls {
+		if err := ctx.Err(); err != nil {
+			return nil, classifyStreamReadError(ctx, proto, err, secret)
+		}
 		resp.ToolCalls = append(resp.ToolCalls, vc.call)
 		tcCopy := vc.call.Clone()
 		if err := emitEvent(emit, Event{
@@ -905,6 +1115,9 @@ func finalizeFantasyStream(
 			ToolCall:      &tcCopy,
 		}); err != nil {
 			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, classifyStreamReadError(ctx, proto, err, secret)
 		}
 	}
 	return validatedCalls, nil

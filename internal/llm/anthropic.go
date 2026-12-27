@@ -178,15 +178,18 @@ func (c *anthropicClient) Stream(ctx context.Context, req Request, emit func(Eve
 		anthOpts.ExtraBody = extraBody
 	}
 
+	stripAutoThinking := plan.thinkingType == "" && isAnthropicFantasyAutoAdaptiveModel(model)
 	var bodyMutator func([]byte) ([]byte, error)
-	if len(emptyToolResultIDs) > 0 || hasThinkingOnlyTurn || len(rawProviderBlocks) > 0 {
-		bodyMutator = makeAnthropicBodyMutator(emptyToolResultIDs, hasThinkingOnlyTurn, rawProviderBlocks)
+	if len(emptyToolResultIDs) > 0 || hasThinkingOnlyTurn || len(rawProviderBlocks) > 0 || stripAutoThinking {
+		bodyMutator = makeAnthropicBodyMutator(emptyToolResultIDs, hasThinkingOnlyTurn, rawProviderBlocks, stripAutoThinking)
 	}
 
 	inspector := &anthropicSSEInspector{
-		secret:      secret,
-		blocks:      make(map[int]*anthropicWireBlockInfo),
-		toolIdxByID: make(map[string]int),
+		secret:           secret,
+		blocks:           make(map[int]*anthropicWireBlockInfo),
+		toolIdxByID:      make(map[string]int),
+		seenToolIDs:      make(map[string]int),
+		toolInitialInput: make(map[string]bool),
 	}
 	callHTTPClient, callState := newFantasyCallHTTPClient(ctx, c.httpClient, fantasyCallOptions{
 		Protocol:     ProtocolAnthropic,
@@ -240,13 +243,15 @@ func (c *anthropicClient) Stream(ctx context.Context, req Request, emit func(Eve
 		toolID       string
 	}
 	var (
-		resp         Response
-		blocks       = make(map[int]*streamBlock)
-		toolBuf      = newFantasyToolCallBuffer()
-		sawFinish    bool
-		finishReason fantasy.FinishReason
-		nextFallback = 0
+		resp                    Response
+		blocks                  = make(map[int]*streamBlock)
+		toolBuf                 = newFantasyToolCallBuffer()
+		providerExecutedToolIDs = make(map[string]bool)
+		sawFinish               bool
+		finishReason            fantasy.FinishReason
+		nextFallback            = 0
 	)
+	toolBuf.requireWireArgs = true
 	getOrCreateBlock := func(idx int, kind string) *streamBlock {
 		if idx < 0 {
 			idx = nextFallback
@@ -265,9 +270,18 @@ func (c *anthropicClient) Stream(ctx context.Context, req Request, emit func(Eve
 		return blk
 	}
 
-	for part := range stream {
+	streamErr := consumeFantasyStream(stream, func(part fantasy.StreamPart) error {
+		if err := ctx.Err(); err != nil {
+			return classifyStreamReadError(ctx, ProtocolAnthropic, err, secret)
+		}
+		if part.Type == fantasy.StreamPartTypeWarnings || part.Type == fantasy.StreamPartTypeKeepalive {
+			return nil
+		}
 		if err := emitPendingCallUsage(callState, emit, &resp); err != nil {
-			return Response{}, err
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return classifyStreamReadError(ctx, ProtocolAnthropic, err, secret)
 		}
 		switch part.Type {
 		case fantasy.StreamPartTypeTextStart:
@@ -277,7 +291,7 @@ func (c *anthropicClient) Stream(ctx context.Context, req Request, emit func(Eve
 				blk := getOrCreateBlock(parseNonNegIndex(part.ID), "text")
 				blk.textBuf.WriteString(part.Delta)
 				if err := emitEvent(emit, Event{Type: EventTextDelta, Text: part.Delta}); err != nil {
-					return Response{}, err
+					return err
 				}
 			}
 		case fantasy.StreamPartTypeReasoningStart:
@@ -295,7 +309,7 @@ func (c *anthropicClient) Stream(ctx context.Context, req Request, emit func(Eve
 			if part.Delta != "" {
 				blk.thinkingBuf.WriteString(part.Delta)
 				if err := emitEvent(emit, Event{Type: EventThinkingDelta, Thinking: part.Delta}); err != nil {
-					return Response{}, err
+					return err
 				}
 			}
 			if meta := extractAnthropicReasoningMeta(part.ProviderMetadata); meta != nil && meta.Signature != "" {
@@ -313,28 +327,44 @@ func (c *anthropicClient) Stream(ctx context.Context, req Request, emit func(Eve
 				}
 			}
 		case fantasy.StreamPartTypeToolInputStart:
+			if part.ProviderExecuted {
+				if part.ID != "" {
+					providerExecutedToolIDs[part.ID] = true
+				}
+				return nil
+			}
 			blk := getOrCreateBlock(inspector.toolBlockIndex(part.ID), "tool_use")
 			blk.toolID = part.ID
-			slot := toolBuf.start(part.ID, part.ToolCallName, blk.index)
+			slot, err := toolBuf.startChecked(ProtocolAnthropic, part.ID, part.ToolCallName, blk.index)
+			if err != nil {
+				return err
+			}
+			if inspector.toolHasInitialInput(part.ID) {
+				toolBuf.markHasWireArgs(part.ID)
+			}
 			if err := emitEvent(emit, Event{
 				Type:          EventToolCallDelta,
 				ToolCallIndex: slot.index,
 				ToolCallID:    slot.id,
 				ToolCallName:  slot.name,
 			}); err != nil {
-				return Response{}, err
+				return err
 			}
 		case fantasy.StreamPartTypeToolInputDelta:
+			if part.ProviderExecuted || providerExecutedToolIDs[part.ID] {
+				return nil
+			}
 			delta := part.ToolCallInput
 			if delta == "" {
 				delta = part.Delta
 			}
 			slot, ok := toolBuf.delta(part.ID, delta)
-			if !ok {
-				blk := getOrCreateBlock(inspector.toolBlockIndex(part.ID), "tool_use")
-				blk.toolID = part.ID
-				slot = toolBuf.start(part.ID, part.ToolCallName, blk.index)
-				slot, _ = toolBuf.delta(part.ID, delta)
+			if !ok || slot == nil {
+				return &APIError{
+					Kind:     ErrKindInvalidToolArgs,
+					Protocol: ProtocolAnthropic,
+					Message:  fmt.Sprintf("received tool input delta for unknown or empty tool call id %q", part.ID),
+				}
 			}
 			if err := emitEvent(emit, Event{
 				Type:           EventToolCallDelta,
@@ -343,16 +373,22 @@ func (c *anthropicClient) Stream(ctx context.Context, req Request, emit func(Eve
 				ToolCallName:   slot.name,
 				ArgumentsDelta: delta,
 			}); err != nil {
-				return Response{}, err
+				return err
 			}
 		case fantasy.StreamPartTypeToolInputEnd:
+			if part.ProviderExecuted || providerExecutedToolIDs[part.ID] {
+				return nil
+			}
 			toolBuf.endInput(part.ID)
 		case fantasy.StreamPartTypeToolCall:
+			if part.ProviderExecuted || providerExecutedToolIDs[part.ID] {
+				return nil
+			}
 			if _, err := toolBuf.complete(ProtocolAnthropic, part.ID, part.ToolCallName, part.ToolCallInput); err != nil {
-				return Response{}, err
+				return err
 			}
 		case fantasy.StreamPartTypeError:
-			return Response{}, classifyFantasyError(ctx, ProtocolAnthropic, part.Error, callState, secret)
+			return classifyFantasyError(ctx, ProtocolAnthropic, part.Error, callState, secret)
 		case fantasy.StreamPartTypeFinish:
 			sawFinish = true
 			finishReason = part.FinishReason
@@ -362,6 +398,10 @@ func (c *anthropicClient) Stream(ctx context.Context, req Request, emit func(Eve
 				}
 			}
 		}
+		return nil
+	})
+	if streamErr != nil {
+		return Response{}, streamErr
 	}
 
 	validatedCalls, err := finalizeFantasyStream(ctx, ProtocolAnthropic, callState, toolBuf, finishReason, sawFinish, secret, emit, &resp)
@@ -369,9 +409,9 @@ func (c *anthropicClient) Stream(ctx context.Context, req Request, emit func(Eve
 		return Response{}, err
 	}
 
-	callByID := make(map[string]ToolCall, len(validatedCalls))
+	callByIndex := make(map[int]ToolCall, len(validatedCalls))
 	for _, vc := range validatedCalls {
-		callByID[vc.call.ID] = vc.call
+		callByIndex[vc.index] = vc.call
 	}
 
 	indices := make([]int, 0, len(blocks))
@@ -406,7 +446,7 @@ func (c *anthropicClient) Stream(ctx context.Context, req Request, emit func(Eve
 				}
 			}
 		case "tool_use":
-			if tc, ok := callByID[blk.toolID]; ok {
+			if tc, ok := callByIndex[blk.index]; ok && tc.ID == blk.toolID {
 				resp.Blocks = append(resp.Blocks, ToolCallBlock(tc))
 			}
 		}
@@ -418,6 +458,9 @@ func (c *anthropicClient) Stream(ctx context.Context, req Request, emit func(Eve
 		resp.StopReason = StopReasonStopSequence
 	} else {
 		resp.StopReason = mapFantasyFinishReason(finishReason)
+	}
+	if err := ctx.Err(); err != nil {
+		return Response{}, classifyStreamReadError(ctx, ProtocolAnthropic, err, secret)
 	}
 	if err := emitFantasyStreamDone(emit, &resp); err != nil {
 		return Response{}, err
@@ -740,17 +783,26 @@ func anthropicPromptSupportsThinking(prompt fantasy.Prompt) bool {
 	return true
 }
 
-func makeAnthropicBodyMutator(emptyToolResultIDs map[string]bool, hasThinkingOnlyTurn bool, rawProviderBlocks map[string]json.RawMessage) func([]byte) ([]byte, error) {
+func makeAnthropicBodyMutator(emptyToolResultIDs map[string]bool, hasThinkingOnlyTurn bool, rawProviderBlocks map[string]json.RawMessage, stripAutoThinking bool) func([]byte) ([]byte, error) {
 	return func(body []byte) ([]byte, error) {
 		var root map[string]any
 		if json.Unmarshal(body, &root) != nil {
 			return body, nil
 		}
+		changed := false
+		if stripAutoThinking {
+			if _, hasThinking := root["thinking"]; hasThinking {
+				delete(root, "thinking")
+				changed = true
+			}
+		}
 		rawMsgs, ok := root["messages"].([]any)
 		if !ok {
-			return body, nil
+			if !changed {
+				return body, nil
+			}
+			return json.Marshal(root)
 		}
-		changed := false
 		for _, rm := range rawMsgs {
 			msg, ok := rm.(map[string]any)
 			if !ok {
@@ -822,13 +874,15 @@ func (u *anthropicWireUsage) toUsage() Usage {
 }
 
 type anthropicSSEInspector struct {
-	state       *fantasyCallState
-	secret      string
-	blocks      map[int]*anthropicWireBlockInfo
-	mu          sync.Mutex
-	toolIdxByID map[string]int
-	sawStop     bool
-	rawStop     string
+	state            *fantasyCallState
+	secret           string
+	blocks           map[int]*anthropicWireBlockInfo
+	mu               sync.Mutex
+	toolIdxByID      map[string]int
+	seenToolIDs      map[string]int
+	toolInitialInput map[string]bool
+	sawStop          bool
+	rawStop          string
 }
 
 func (a *anthropicSSEInspector) toolBlockIndex(id string) int {
@@ -838,6 +892,12 @@ func (a *anthropicSSEInspector) toolBlockIndex(id string) int {
 		return idx
 	}
 	return -1
+}
+
+func (a *anthropicSSEInspector) toolHasInitialInput(id string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.toolInitialInput[id]
 }
 
 func (a *anthropicSSEInspector) rawStopReasonValue() string {
@@ -851,21 +911,30 @@ func (a *anthropicSSEInspector) InspectFrame(frame *fantasySSEFrame) ([]fantasyS
 		return nil, true, nil
 	}
 	data := strings.TrimSpace(frame.Data)
-	if data == "" {
-		return nil, false, nil
-	}
 	reqID := a.state.requestIDValue()
+	if data == "" {
+		if strings.EqualFold(strings.TrimSpace(frame.Event), "error") {
+			return nil, true, &APIError{
+				Kind:      ErrKindStream,
+				Protocol:  ProtocolAnthropic,
+				RequestID: RedactSecrets(reqID, a.secret),
+				Message:   "empty Anthropic SSE error event",
+			}
+		}
+		return nil, true, nil
+	}
 
 	var env struct {
 		Type         string          `json:"type"`
 		Index        int             `json:"index"`
 		Message      json.RawMessage `json:"message"`
 		ContentBlock struct {
-			Type     string `json:"type"`
-			Text     string `json:"text"`
-			Thinking string `json:"thinking"`
-			ID       string `json:"id"`
-			Name     string `json:"name"`
+			Type     string          `json:"type"`
+			Text     string          `json:"text"`
+			Thinking string          `json:"thinking"`
+			ID       string          `json:"id"`
+			Name     string          `json:"name"`
+			Input    json.RawMessage `json:"input"`
 		} `json:"content_block"`
 		Delta struct {
 			Type       string `json:"type"`
@@ -926,13 +995,45 @@ func (a *anthropicSSEInspector) InspectFrame(frame *fantasySSEFrame) ([]fantasyS
 		a.state.mergeUsage(msg.Usage.toUsage())
 
 	case "content_block_start":
+		if env.Index < 0 {
+			return nil, true, &APIError{
+				Kind:      ErrKindStream,
+				Protocol:  ProtocolAnthropic,
+				RequestID: RedactSecrets(reqID, a.secret),
+				Message:   fmt.Sprintf("invalid negative Anthropic content_block_start index %d", env.Index),
+			}
+		}
+		if prev, exists := a.blocks[env.Index]; exists && prev.blockType == "tool_use" && !prev.closed {
+			return nil, true, &APIError{
+				Kind:     ErrKindInvalidToolArgs,
+				Protocol: ProtocolAnthropic,
+				Message:  fmt.Sprintf("tool_use block %d (%q) overwritten before content_block_stop", env.Index, prev.name),
+			}
+		}
 		cb := env.ContentBlock
-		a.blocks[env.Index] = &anthropicWireBlockInfo{blockType: cb.Type, id: cb.ID, name: cb.Name}
-		if cb.Type == "tool_use" && cb.ID != "" {
+		if cb.Type == "tool_use" {
+			if strings.TrimSpace(cb.ID) == "" {
+				return nil, true, &APIError{
+					Kind:     ErrKindInvalidToolArgs,
+					Protocol: ProtocolAnthropic,
+					Message:  fmt.Sprintf("tool_use block %d missing call id", env.Index),
+				}
+			}
 			a.mu.Lock()
+			if prevIdx, dup := a.seenToolIDs[cb.ID]; dup {
+				a.mu.Unlock()
+				return nil, true, &APIError{
+					Kind:     ErrKindInvalidToolArgs,
+					Protocol: ProtocolAnthropic,
+					Message:  fmt.Sprintf("duplicate tool_use id %q at block indices %d and %d", cb.ID, prevIdx, env.Index),
+				}
+			}
+			a.seenToolIDs[cb.ID] = env.Index
 			a.toolIdxByID[cb.ID] = env.Index
+			a.toolInitialInput[cb.ID] = hasJSONValue(cb.Input)
 			a.mu.Unlock()
 		}
+		a.blocks[env.Index] = &anthropicWireBlockInfo{blockType: cb.Type, id: cb.ID, name: cb.Name}
 		// Fantasy's Anthropic Stream emits text/thinking deltas only on content_block_delta.
 		if cb.Type == "text" && cb.Text != "" {
 			if raw, err := json.Marshal(map[string]any{"type": "content_block_delta", "index": env.Index, "delta": map[string]any{"type": "text_delta", "text": cb.Text}}); err == nil {
@@ -946,6 +1047,14 @@ func (a *anthropicSSEInspector) InspectFrame(frame *fantasySSEFrame) ([]fantasyS
 		}
 
 	case "content_block_delta":
+		if env.Index < 0 {
+			return nil, true, &APIError{
+				Kind:      ErrKindStream,
+				Protocol:  ProtocolAnthropic,
+				RequestID: RedactSecrets(reqID, a.secret),
+				Message:   fmt.Sprintf("invalid negative Anthropic content_block_delta index %d", env.Index),
+			}
+		}
 		blk, ok := a.blocks[env.Index]
 		switch env.Delta.Type {
 		case "text_delta":
@@ -957,6 +1066,9 @@ func (a *anthropicSSEInspector) InspectFrame(frame *fantasySSEFrame) ([]fantasyS
 				return nil, true, nil
 			}
 		case "input_json_delta":
+			if ok && !blk.closed && blk.blockType == "server_tool_use" {
+				return nil, false, nil
+			}
 			if !ok || blk.closed || blk.blockType != "tool_use" {
 				return nil, true, &APIError{
 					Kind:      ErrKindStream,
@@ -968,9 +1080,19 @@ func (a *anthropicSSEInspector) InspectFrame(frame *fantasySSEFrame) ([]fantasyS
 		}
 
 	case "content_block_stop":
-		if blk, ok := a.blocks[env.Index]; ok {
-			blk.closed = true
+		if env.Index < 0 {
+			return nil, true, &APIError{
+				Kind:      ErrKindStream,
+				Protocol:  ProtocolAnthropic,
+				RequestID: RedactSecrets(reqID, a.secret),
+				Message:   fmt.Sprintf("invalid negative Anthropic content_block_stop index %d", env.Index),
+			}
 		}
+		blk, ok := a.blocks[env.Index]
+		if !ok || blk.closed {
+			return nil, true, nil
+		}
+		blk.closed = true
 
 	case "message_delta":
 		if env.Delta.StopReason != "" {
@@ -1135,7 +1257,14 @@ func parseClaudeModelVersion(model string) (major, minor int, ok bool) {
 	return 0, 0, false
 }
 
+func isAnthropicFantasyAutoAdaptiveModel(model string) bool {
+	return strings.Contains(strings.ToLower(strings.TrimSpace(model)), "claude-mythos-preview")
+}
+
 func isAnthropicAdaptiveThinkingModel(model string) bool {
+	if isAnthropicFantasyAutoAdaptiveModel(model) {
+		return true
+	}
 	major, minor, ok := parseClaudeModelVersion(model)
 	return ok && (major >= 5 || (major == 4 && minor >= 6))
 }

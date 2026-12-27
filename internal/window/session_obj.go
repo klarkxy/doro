@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -291,6 +292,19 @@ func (w *Window) sessionStatusFor(owner *statusVM) (map[string]any, error) {
 	return out, nil
 }
 
+// Use the same JSON field names as tool feedback and expose only plain JS data.
+func (t PublicTurn) addBackgroundWarnings(out map[string]any) error {
+	if !t.HasBackgroundWarnings() {
+		return nil
+	}
+	fields, err := structToPlainMap(t.BackgroundWarnings)
+	if err != nil {
+		return err
+	}
+	maps.Copy(out, fields)
+	return nil
+}
+
 func (w *Window) sessionShow(turnNum int64) (map[string]any, error) {
 	if turnNum <= 0 {
 		return nil, fmt.Errorf("%w: session.show(n) requires a positive turn number", mode.ErrInvalidArgument)
@@ -320,6 +334,9 @@ func (w *Window) sessionShow(turnNum int64) (map[string]any, error) {
 		if logs != "" {
 			renderedParts = append(renderedParts, logs)
 		}
+	}
+	if notice := t.BackgroundNotice(); notice != "" {
+		renderedParts = append(renderedParts, tui.StripANSI(w.renderer.RenderSystemNotice(0, notice)))
 	}
 	if t.Error != nil || t.ErrorMessage != "" {
 		errInfo := tui.ErrorInfo{
@@ -370,6 +387,9 @@ func (w *Window) sessionShow(turnNum int64) (map[string]any, error) {
 		"error_message":   t.ErrorMessage,
 		"rendered":        strings.Join(renderedParts, "\n"),
 	}
+	if err := t.addBackgroundWarnings(out); err != nil {
+		return nil, err
+	}
 	if t.Error != nil {
 		if errMap, err := structToPlainMap(t.Error); err == nil {
 			out["error"] = errMap
@@ -417,7 +437,7 @@ func (w *Window) sessionHistoryJS(args []any) (any, error) {
 	turns := w.record.History(limit)
 	out := make([]any, len(turns))
 	for i, t := range turns {
-		out[i] = map[string]any{
+		entry := map[string]any{
 			"turn_seq":        t.TurnSeq,
 			"actor":           t.Actor,
 			"floor_depth":     t.FloorDepth,
@@ -431,6 +451,10 @@ func (w *Window) sessionHistoryJS(args []any) (any, error) {
 			"folded_lines":    t.FoldedLines,
 			"error_message":   t.ErrorMessage,
 		}
+		if err := t.addBackgroundWarnings(entry); err != nil {
+			return nil, err
+		}
+		out[i] = entry
 	}
 	return out, nil
 }

@@ -397,6 +397,9 @@ func (p *PublicRecord) ExportJS() string {
 				fmt.Fprintf(&b, "// => %s\n", summary)
 			}
 		}
+		if notice := t.BackgroundNotice(); notice != "" {
+			fmt.Fprintf(&b, "// %s\n", sanitizeJSLineComment(notice))
+		}
 		if t.ErrorMessage != "" {
 			fmt.Fprintf(&b, "// error: %s\n", sanitizeJSLineComment(t.ErrorMessage))
 		}

@@ -83,3 +83,48 @@ func TestWindowAgentBackgroundWarnings(t *testing.T) {
 		})
 	}
 }
+
+func TestWindowBackgroundWarningsHistoryShowSave(t *testing.T) {
+	var saved string
+	win, err := New(Config{SaveFileFunc: func(_ context.Context, path string, data []byte) (string, error) {
+		saved = string(data)
+		return path, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer win.Close()
+	win.Record().Append(PublicTurn{TurnSeq: 7, Actor: "user", HasResult: true, Result: 42,
+		BackgroundWarnings: agent.BackgroundWarnings{
+			BackgroundSourceWarnings: []mode.BackgroundSourceWarning{{
+				TurnSeq: 3, SourceWarning: mode.SourceWarning{Source: "probe", Truncated: true, NextOffset: 11, Hint: "read more\n\u2028throw 42"},
+			}},
+			BackgroundSourceWarningsDropped: 2,
+		},
+	})
+	win.Record().Append(PublicTurn{TurnSeq: 8, Actor: "user", Code: "true"})
+	if folded := win.Record().FormatTurnsForAgentWithBudget(win.Record().History(0), 1); !strings.Contains(folded, "omitted turns #7") {
+		t.Fatalf("expected folded history: %s", folded)
+	}
+	result, err := win.ExecuteAgentTool(t.Context(), agent.ExecRequest{Code: `
+		const [old, recent] = session.history(2), shown = session.show(7);
+		await session.save("history.js");
+		[old, shown].every(t => {
+			const w = t.background_source_warnings[0];
+			return t.background_source_warnings_dropped === 2 && !t.truncated &&
+				w.turn_seq === 3 && w.source === "probe" && w.truncated &&
+				w.next_offset === 11 && w.hint.startsWith("read more");
+		}) && !("background_source_warnings" in recent) && shown.result === 42 && shown.rendered`})
+	if err != nil || result.Error != nil {
+		t.Fatalf("history: %+v, %v", result, err)
+	}
+	rendered, ok := result.Value.(string)
+	for _, fragment := range []string{"Background result from turn 3", "probe", "incomplete", "Next offset 11", "read more", "omitted (2)"} {
+		if !ok || strings.Count(rendered, fragment) != 1 || strings.Count(saved, fragment) != 1 {
+			t.Fatalf("missing or duplicate %q: rendered=%q saved=%q", fragment, rendered, saved)
+		}
+	}
+	if !strings.Contains(saved, "// => 42\n// Background result") || strings.ContainsAny(saved, "\u2028\u2029") || strings.Contains(saved, "\nthrow") {
+		t.Fatalf("unsafe export: %q", saved)
+	}
+}

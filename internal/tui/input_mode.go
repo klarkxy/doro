@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync/atomic"
 )
 
 // The zero value keeps stream input and confirmation prompts on the original JS
@@ -145,6 +146,10 @@ type inputPrompt struct {
 	owner *TUI
 	mode  inputMode
 	turn  <-chan struct{}
+
+	// Only an announced, non-secret question may inherit an in-flight
+	// key from a retry of the same kind in this execution.
+	replyReady atomic.Bool
 
 	// Only accessed under the window's ReadlineEditor.mu.
 	firstKey string

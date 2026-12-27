@@ -435,6 +435,7 @@ func (t *TUI) PromptAnswer(ctx context.Context, fromActor string, floorDepth int
 		}
 		return raw, InputClassification{}, nil
 	}
+	p.replyReady.Store(true)
 	return t.readPrompt(ctx, p, floorDepth)
 }
 

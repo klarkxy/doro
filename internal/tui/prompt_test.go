@@ -235,3 +235,70 @@ func TestPromptStaleInterruptCannotCancelAnotherReadOrTurn(t *testing.T) {
 		})
 	}
 }
+
+func TestExpiredAnswerCannotReachAnotherPrompt(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		keys    []string
+		want    string
+		confirm bool
+	}{
+		{"approval", []string{"y", keys.Enter, "n", keys.Enter}, "n", true},
+		{"approval with draft", []string{"y", "es", keys.CtrlJ, "continued", keys.Enter, "n", keys.Enter}, "n", true},
+		{"top-level", []string{"/", "/ old answer", keys.Enter, "42", keys.Enter}, "42", false},
+		{"top-level pasted", []string{"old", " draft", keys.Enter, "42", keys.Enter}, "42", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				waiting, resume := make(chan struct{}), make(chan struct{})
+				pilot := &auto.Pilot{Text: slices.Clone(tc.keys)}
+				pilot.OnGetKey = func(p *auto.Pilot) error {
+					if len(p.Text) == len(tc.keys) {
+						close(waiting)
+						<-resume
+					}
+					return nil
+				}
+				ed := NewReadlineEditor(ReadlineConfig{Writer: io.Discard, Tty: pilot})
+				defer ed.Close()
+				release := sync.OnceFunc(func() { close(resume) })
+				editor := &promptEditor{read: func(ctx context.Context, prompt string) (string, error) {
+					select {
+					case <-waiting:
+						release()
+					default:
+					}
+					return ed.ReadLine(ctx, prompt)
+				}}
+				ui := New(Config{Editor: editor, HasModel: true, Stdout: io.Discard, Stderr: io.Discard})
+				defer ui.Close()
+				turn, finish := ui.InterruptController().BeginExecution(t.Context(), nil)
+				tool, cancel := context.WithCancel(turn)
+				done := make(chan error, 1)
+				go func() {
+					_, _, err := ui.PromptAnswer(tool, "doro", 2, "first?", false)
+					done <- err
+				}()
+				<-waiting
+				cancel()
+				var got string
+				var err error
+				var wantHistory []string
+				if tc.confirm {
+					got, err = ui.PromptConfirmation(turn, "Allow the next call?")
+					finish()
+				} else {
+					finish()
+					got, _, err = ui.readSubmission(t.Context(), 0)
+					wantHistory = []string{tc.want}
+				}
+				if old := <-done; !errors.Is(old, context.Canceled) {
+					t.Fatalf("expired read: %v", old)
+				}
+				if err != nil || got != tc.want || !slices.Equal(editor.history, wantHistory) || len(pilot.Text) != 0 {
+					t.Fatalf("got %q err=%v; history=%q, remaining=%q", got, err, editor.history, pilot.Text)
+				}
+			})
+		})
+	}
+}

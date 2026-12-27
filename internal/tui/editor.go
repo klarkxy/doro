@@ -173,9 +173,8 @@ func (e *ReadlineEditor) readLine(ctx context.Context, prompt string, mode input
 	return line, err
 }
 
-// GetKey has no cancellation API. When a timed-out tool is still waiting
-// for a key, hand just that key to its replacement before readline can edit
-// the old draft. The editor lock serializes both reads, including firstKey.
+// GetKey has no cancellation API. A physical read can outlive a question.
+// The editor lock serializes both reads, including firstKey and line discard.
 type promptKeys struct {
 	ttyadapter.Tty
 	prompt *inputPrompt
@@ -193,12 +192,37 @@ func (k promptKeys) GetKey() (string, error) {
 	}
 	key, err := k.Tty.GetKey()
 	if next := p.owner.promptGeneration.Load(); next != p {
-		if err == nil && k.ctx.Err() != nil && p.turn == next.turn {
-			next.firstKey = key
+		if err == nil {
+			if k.ctx.Err() != nil && p.turn != nil && p.turn == next.turn &&
+				p.replyReady.Load() && next.replyReady.Load() {
+				next.firstKey = key
+			} else {
+				k.discardReply(key)
+			}
 		}
 		return "", errPromptSuperseded
 	}
+	if err == nil && k.ctx.Err() != nil && key != keys.CtrlC {
+		k.discardReply(key)
+		return "", k.ctx.Err()
+	}
 	return key, err
+}
+
+// A reply belongs to the prompt that began reading it. Do not let a
+// buffered suffix and Enter turn into a confirmation or executable JS.
+// Ctrl+/ and Ctrl+C are standalone actions at the start of a fresh input.
+func (k promptKeys) discardReply(key string) {
+	if key == keys.CtrlUnderbar {
+		return
+	}
+	for key != keys.Enter && key != keys.CtrlC && key != keys.CtrlD {
+		next, err := k.Tty.GetKey()
+		if err != nil {
+			return
+		}
+		key = next
+	}
 }
 
 // AddHistory appends entry to the interactive history list.

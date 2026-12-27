@@ -209,6 +209,7 @@ type Runtime struct {
 	restoreSlotFn    goja.Callable
 	recordResultFn   goja.Callable
 	lastResultRef    string // loop-only, survives deletion of the latest _n
+	autoUnderscoreFn goja.Callable
 	recordErrorFn    goja.Callable
 	listHistoryFn    goja.Callable
 	safeGetOwnDescFn goja.Callable
@@ -325,6 +326,14 @@ const slotBootstrapJS = `(function(takePendingErr) {
     underscoreVal = v;
   }
   defineProp(globalThis, "_", makeAccessorDesc(underscoreGet, underscoreSet));
+
+  // The script may replace or delete _ after recordResult, even on the
+  // failing turn. Check the captured descriptor without reading its value.
+  function autoUnderscore() {
+    if (underscoreUserOwned) return false;
+    const desc = getOwnDesc(windowGlobal, "_");
+    return !!desc && hasOwn(desc, "get") && desc.get === underscoreGet;
+  }
 
   function syncPendingError() {
     if (typeof takePendingErr === "function") {
@@ -555,6 +564,7 @@ const slotBootstrapJS = `(function(takePendingErr) {
     listSlots: listSlots,
     restoreSlot: restoreSlot,
     recordResult: recordResult,
+    autoUnderscore: autoUnderscore,
     recordError: recordError,
     listHistory: listHistory,
     safeGetOwnDesc: safeGetOwnDesc,
@@ -797,6 +807,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 				r.recordResultFn = fn
 			}
 		}
+		r.autoUnderscoreFn, _ = goja.AssertFunction(obj.Get("autoUnderscore"))
 		if fnVal := obj.Get("recordError"); fnVal != nil {
 			if fn, ok := goja.AssertFunction(fnVal); ok {
 				r.recordErrorFn = fn

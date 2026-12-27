@@ -589,8 +589,11 @@ func isResultReference(name string) bool {
 
 func (r *Runtime) historyHint(name string) string {
 	hint := "This _n name is unavailable. Check help() for recent names."
-	if name == r.lastResultRef {
-		hint = "The latest result may still be in _. Save it before checking help() for recent names."
+	if name == r.lastResultRef && r.autoUnderscoreFn != nil {
+		auto, err := safeCallCallable(r.autoUnderscoreFn, goja.Undefined())
+		if err == nil && auto != nil && auto.ToBoolean() {
+			hint = "The latest result may still be in _. Save it before checking help() for recent names."
+		}
 	}
 	var history, restore bool
 	if window, ok := r.modLoader.reg.(globalSessionProvider); ok {

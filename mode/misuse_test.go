@@ -147,3 +147,27 @@ func TestMisuseHintsOnlySuggestVisibleCapabilities(t *testing.T) {
 		}
 	}
 }
+
+func TestHistoryHintRequiresAutomaticUnderscore(t *testing.T) {
+	for _, take := range []string{
+		`_ = "mine"`, `const _ = "mine"`, `delete globalThis._`,
+		`Object.defineProperty(globalThis, "_", {get() { reads++; throw Error("getter") }})`,
+	} {
+		for _, before := range []bool{true, false} {
+			s := catalogSession(t, nil)
+			setup, overwrite := "", take+";"
+			if before {
+				setup, overwrite = overwrite, ""
+			}
+			catalogEval(t, s, `let reads = 0; `+setup+` 42`)
+			res, err := s.Submit(t.Context(), mode.Request{Code: overwrite + ` delete globalThis._1; _1`})
+			if !errors.Is(err, mode.ErrRuntime) || res.Error == nil || !strings.Contains(res.Error.Message, "help()") ||
+				strings.Contains(res.Error.Message, "may still be in _") {
+				t.Errorf("takeover %s before=%t: %v", take, before, err)
+			}
+			if got := catalogEval(t, s, "reads"); got != int64(0) {
+				t.Fatalf("read _ getter %v times", got)
+			}
+		}
+	}
+}

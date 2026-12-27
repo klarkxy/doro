@@ -394,9 +394,8 @@ type managedVM struct {
 	raw VM
 	id  string
 
-	closeMu     sync.Mutex
-	closeCalled bool
-	closedOK    bool
+	closeMu  sync.Mutex
+	closedOK bool
 }
 
 func newManagedVM(raw VM) *managedVM {
@@ -415,21 +414,11 @@ func (v *managedVM) closeOnce() error {
 	if v.closedOK {
 		return nil
 	}
-	v.closeCalled = true
 	err := v.raw.Close()
 	if err == nil {
 		v.closedOK = true
 	}
 	return err
-}
-
-func (v *managedVM) isClosedOK() bool {
-	if v == nil {
-		return true
-	}
-	v.closeMu.Lock()
-	defer v.closeMu.Unlock()
-	return v.closedOK
 }
 
 // ArchiveStore optionally persists archived logical sessions across process restarts.

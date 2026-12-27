@@ -215,56 +215,56 @@ func (b *HostBridge) activeWindow() (*Window, error) {
 // seamlessly despite per-Runtime CommonJS module caching.
 func (b *HostBridge) dynamicWindowModuleExports() map[string]any {
 	sessionExports := map[string]any{
-		"status": mode.NewSyncFunc("session.status", func(_ context.Context, _ []any) (any, error) {
+		"status": windowSessionFunc("status", true, func(_ context.Context, _ []any) (any, error) {
 			w, err := b.activeWindow()
 			if err != nil {
 				return nil, err
 			}
 			return w.sessionStatus()
 		}),
-		"history": mode.NewSyncFunc("session.history", func(_ context.Context, args []any) (any, error) {
+		"history": windowSessionFunc("history", true, func(_ context.Context, args []any) (any, error) {
 			w, err := b.activeWindow()
 			if err != nil {
 				return nil, err
 			}
 			return w.sessionHistoryJS(args)
 		}),
-		"show": mode.NewSyncFunc("session.show", func(_ context.Context, args []any) (any, error) {
+		"show": windowSessionFunc("show", true, func(_ context.Context, args []any) (any, error) {
 			w, err := b.activeWindow()
 			if err != nil {
 				return nil, err
 			}
 			return w.sessionShowJS(args)
 		}),
-		"set": mode.NewSyncFunc("session.set", func(_ context.Context, args []any) (any, error) {
+		"set": windowSessionFunc("set", true, func(_ context.Context, args []any) (any, error) {
 			w, err := b.activeWindow()
 			if err != nil {
 				return nil, err
 			}
 			return w.sessionSetJS(args)
 		}),
-		"reset": mode.NewSyncFunc("session.reset", func(_ context.Context, _ []any) (any, error) {
+		"reset": windowSessionFunc("reset", true, func(_ context.Context, _ []any) (any, error) {
 			w, err := b.activeWindow()
 			if err != nil {
 				return nil, err
 			}
 			return w.sessionResetJS()
 		}),
-		"close": mode.NewSyncFunc("session.close", func(_ context.Context, _ []any) (any, error) {
+		"close": windowSessionFunc("close", true, func(_ context.Context, _ []any) (any, error) {
 			w, err := b.activeWindow()
 			if err != nil {
 				return nil, err
 			}
 			return w.sessionCloseJS()
 		}),
-		"archive": mode.NewFunc("session.archive", func(_ context.Context, _ []any) (any, error) {
+		"archive": windowSessionFunc("archive", false, func(_ context.Context, _ []any) (any, error) {
 			w, err := b.activeWindow()
 			if err != nil {
 				return nil, err
 			}
 			return w.sessionArchiveJS()
 		}),
-		"restore": mode.NewFunc("session.restore", func(ctx context.Context, args []any) (any, error) {
+		"restore": windowSessionFunc("restore", false, func(ctx context.Context, args []any) (any, error) {
 			w, err := b.activeWindow()
 			if err != nil {
 				return nil, err

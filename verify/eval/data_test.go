@@ -3,11 +3,14 @@ package eval
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/klarkxy/doro/mode"
 )
 
 // Reference path: a direct, stateless scan per request. No JS, model, or
@@ -35,7 +38,7 @@ func directStats(t *testing.T, path, service string, minimum int) [4]int64 {
 			continue
 		}
 		total[0]++
-		if row.Status >= 500 {
+		if row.Status >= 500 && row.Status < 600 {
 			total[1]++
 		}
 		total[2] += row.Latency
@@ -46,40 +49,76 @@ func directStats(t *testing.T, path, service string, minimum int) [4]int64 {
 	return total
 }
 
+const loadRows = `
+	const rows = await (async () => {
+		const file = await require("fs").read(path, {maxBytes: 8*1024*1024});
+		if (file.truncated || !file.content.endsWith("\n")) throw Error("partial file");
+		return file.content.trimEnd().split("\n").map(JSON.parse);
+	})();
+	if (rows.length !== 100000 || rows.some((r,i) => r.id !== i+1)) throw Error("row gap");
+`
+
+const queryRows = `
+	rows.filter(r => (!inputs.service || inputs.service === r.service) && r.latency_ms >= inputs.min)
+		.reduce((a,r) => [a[0]+1, a[1]+(r.status >= 500 && r.status < 600), a[2]+r.latency_ms, a[3]+r.id], [0,0,0,0])
+`
+
+type logFilter struct {
+	service string
+	min     int
+	want    [4]int64
+}
+
+func checkLogFilters(t *testing.T, s *mode.Session, path, locate string, filters []logFilter) {
+	t.Helper()
+	for i, q := range filters {
+		direct := directStats(t, path, q.service, q.min)
+		equal(t, direct, q.want)
+		code := queryRows
+		if i == 0 {
+			code = locate + loadRows + queryRows
+		}
+		window := turn(t, s, code, map[string]any{"service": q.service, "min": q.min})
+		equal(t, window, direct)
+		encoded, err := json.Marshal(window)
+		check(t, err)
+		t.Logf("query %d service=%q min=%d direct=window=%v answer_json_bytes=%d", i+1, q.service, q.min, direct, len(encoded))
+	}
+}
+
 func TestJSONLAndRefilter(t *testing.T) {
 	root, s := logs().workspace(t)
-	const load = `
-		const rows = await (async () => {
-			const file = await require("fs").read("requests.jsonl", {maxBytes: 8*1024*1024});
-			if (file.truncated || !file.content.endsWith("\n")) throw Error("partial file");
-			return file.content.trimEnd().split("\n").map(JSON.parse);
-		})();
-		if (rows.length !== 100000 || rows.some((r,i) => r.id !== i+1)) throw Error("row gap");
-	`
-	const query = `
-		rows.filter(r => (!inputs.service || inputs.service === r.service) && r.latency_ms >= inputs.min)
-			.reduce((a,r) => [a[0]+1, a[1]+(r.status >= 500), a[2]+r.latency_ms, a[3]+r.id], [0,0,0,0])
-	`
-	for i, q := range []struct {
-		service string
-		min     int
-		want    [4]int64
-	}{
+	checkLogFilters(t, s, filepath.Join(root, "requests.jsonl"), `const path="requests.jsonl";`, []logFilter{
 		{"", 0, [4]int64{100000, 14286, 50496772, 5000050000}},
 		{"billing", 500, [4]int64{12637, 1809, 9477897, 631853090}},
 		{"search", 900, [4]int64{2548, 361, 2420543, 127451464}},
 		{"orders", 1001, [4]int64{}},
-	} {
-		direct := directStats(t, filepath.Join(root, "requests.jsonl"), q.service, q.min)
-		equal(t, direct, q.want)
-		code := query
-		if i == 0 {
-			code = load + query
-		}
-		window := turn(t, s, code, map[string]any{"service": q.service, "min": q.min})
-		equal(t, window, direct)
-		t.Logf("turn %d service=%q min=%d direct=window=%v", i+1, q.service, q.min, direct)
+	})
+}
+
+// A repeatable recovery task for hosts without a deterministic interrupt
+// API. Both arms receive the same stale filename, then locate the only log.
+func TestMissingFileRecovery(t *testing.T) {
+	root, s := logs().workspace(t)
+	if _, err := os.ReadFile(filepath.Join(root, "stale.jsonl")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("direct stale read: %v", err)
 	}
+	paths, err := fs.Glob(os.DirFS(root), "*.jsonl")
+	check(t, err)
+	equal(t, paths, []string{"requests.jsonl"})
+	r, err := s.Submit(t.Context(), mode.Request{Code: `await require("fs").read("stale.jsonl")`})
+	if err == nil || r.Status != mode.StatusRuntimeError || r.Error == nil || !strings.Contains(r.Error.Message, "not found") || s.Closed() {
+		t.Fatalf("expected recoverable missing file, status=%s, err=%v", r.Status, err)
+	}
+	const locate = `
+		const names = await require("fs").glob("*.jsonl");
+		if (names.length !== 1) throw Error("ambiguous input");
+		const path = names[0];
+	`
+	checkLogFilters(t, s, filepath.Join(root, paths[0]), locate, []logFilter{
+		{"orders", 800, [4]int64{5070, 721, 4562970, 253523152}},
+		{"auth", 950, [4]int64{1286, 186, 1253870, 64328282}},
+	})
 }
 
 func TestDirectory(t *testing.T) {

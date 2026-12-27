@@ -85,6 +85,24 @@ func TestResolveHonorsEmbeddedRegistryOverride(t *testing.T) {
 	}
 }
 
+func TestListAvailableRejectsPaddedPackageNames(t *testing.T) {
+	reg := NewStaticRegistry(nil)
+	if err := reg.RegisterNative("demo", nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{" demo", "demo "} {
+		if err := reg.RegisterSource("/node_modules/"+name+"/index.js", []byte("exports.x = 1")); err != nil {
+			t.Fatal(err)
+		}
+		if reg.CanResolvePackage(name) {
+			t.Fatalf("unexpected resolution of %q", name)
+		}
+	}
+	if got := reg.ListAvailable(); len(got) != 1 || got[0].Name != "demo" || got[0].Kind != "native" {
+		t.Fatalf("unexpected available modules: %+v", got)
+	}
+}
+
 func TestStaticRegistry(t *testing.T) {
 	loader := SourceLoaderFunc(func(p string) ([]byte, error) {
 		if p == "/node_modules/demo/index.js" {

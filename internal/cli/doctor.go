@@ -13,6 +13,7 @@ import (
 
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/mcpserver"
+	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -64,8 +65,13 @@ func (a *App) runDoctor(args []string) int {
 	fs.SetOutput(io.Discard) // flag errors echo the offending argument
 	common := DefaultCommonFlagsForMode(ModeMCP)
 	pool := DefaultMCPPoolFlags()
+	var presets presetListFlag
+	fs.Var(&presets, "preset", "check an MCP preset declaration (repeatable)")
+	fs.Func("cli", "inspect command metadata: name=purpose (repeatable, replaces file list; PATH lookup only with exec.run)", common.declareCLI)
+	fs.StringVar(&common.ModulesDir, "modules-dir", "", "inspect local module names without loading code")
+	fs.Var((*mcpServerListFlag)(&common.MCPServers), "mcp-server", "validate a downstream name=URL or name=stdio:command without connecting (repeatable)")
 	fs.StringVar(&common.ConfigPath, "config", "", "user/model JSON file (default: DORO_CONFIG or normal discovery)")
-	fs.StringVar(&pool.ConfigPath, "mcp-config", "", "inspect a doro mcp --config file offline")
+	fs.StringVar(&pool.ConfigPath, "mcp-config", "", "inspect a doro mcp --config file offline (the stdio probe uses isolated defaults, see DOCTOR.md)")
 	fs.Var(&workdirListFlag{dst: &common}, "workdir", "workspace to check (repeatable)")
 	fs.BoolVar(&common.TrustMode, "trust-mode", true, "inspect MCP trust policy")
 	fs.StringVar(&pool.ArchiveDir, "archive-dir", "", "check session directory permissions without writing")
@@ -86,6 +92,7 @@ func (a *App) runDoctor(args []string) int {
 
 	r.pass("version", a.versionString())
 	a.doctorModel(r, common)
+	common.Presets = presets.Values()
 	visited := make(map[string]bool)
 	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
 	pool.ArchiveDirSet = visited["archive-dir"]
@@ -138,8 +145,8 @@ func (a *App) doctorMCPConfig(r *doctorReport, common CommonFlags, pool MCPPoolF
 	if strings.TrimSpace(pool.ConfigPath) != "" {
 		cfg, err := LoadMCPConfigFileForWorkDirs(pool.ConfigPath, common.EffectiveWorkDirs(a.workDir()))
 		if err != nil {
-			r.fail("mcp config", "Check --mcp-config readability, JSON fields and conflicting settings.")
-			r.skip("mcp workdir / storage / trust", "Fix MCP configuration first.")
+			r.fail("mcp config", "Check --mcp-config readability, JSON fields, CLI names and aliases, and conflicting settings.")
+			r.skip("mcp workdir / storage / trust / capabilities", "Fix MCP configuration first.")
 			return
 		}
 		applyMCPConfigFile(cfg, &common, &pool, visited)
@@ -152,10 +159,14 @@ func (a *App) doctorMCPConfig(r *doctorReport, common CommonFlags, pool MCPPoolF
 	if err := a.applyWorkspaceConfig(ModeMCP, &common); err != nil {
 		r.fail("mcp workdir", "Check workspace JSON and user-level workdir settings.")
 		r.skip("storage", "Resolve workspace settings to select the session namespace.")
+		r.skip("capabilities", "Resolve workspace settings before inspecting module visibility.")
+		r.skip("summary", "Resolve workspace settings first.")
 	} else {
 		dirs := common.EffectiveWorkDirs(a.workDir())
 		r.workdirs("mcp workdir", dirs)
 		r.storage(pool, dirs)
+		a.protectMCPPaths(&common, pool)
+		r.capabilities(a.readDoctorCapabilities(common))
 	}
 	if CheckTrustMode(ModeMCP, common.TrustMode, nil) != nil {
 		r.pass("trust", "Disabled. doro mcp will refuse to start. Enable only for trusted callers.")
@@ -171,16 +182,20 @@ func (a *App) doctorMCPSettings(common CommonFlags, pool MCPPoolFlags) string {
 	if common.MaxSessions == 0 { // unlimited, but Validate requires a positive legacy limit
 		common.MaxSessions = mcpserver.DefaultMaxHotVMs
 	}
+	if _, err := preset.ParseMCPServerSpecs(common.MCPServers); err != nil {
+		return "Check downstream declarations and use a unique name for each MCP server."
+	}
+	if err := validateMCPHints(common.MCPHints, common.MCPServers); err != nil {
+		return "Check mcp_hints. Use a configured MCP server, unique tool names and public keywords."
+	}
 	if err := common.Validate(ModeMCP); err != nil {
-		return "Check limits and use unique downstream MCP names."
+		return "Check limits, CLI declarations and unique downstream MCP names."
 	}
 	if _, err := a.presetRegistry().Resolve(common.Presets); err != nil {
 		return "Check for unknown or conflicting presets."
 	}
-	if dir := strings.TrimSpace(common.ModulesDir); dir != "" {
-		if _, err := mcpserver.NewDirSourceLoader(dir); err != nil {
-			return "Check that the configured modules directory exists and is accessible."
-		}
+	if err := validateModulesDir(common.ModulesDir); err != nil {
+		return "Check that the configured modules directory exists and is accessible."
 	}
 	return ""
 }

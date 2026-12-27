@@ -28,7 +28,14 @@ type cjsModule struct {
 	loaded      bool
 	origin      string
 	sourceBytes int
+	packageHelp *modules.PackageHelp
 	pins        map[string]string // used only after this instance is discarded
+}
+
+type resolveKey struct {
+	fromID      string
+	fromPkgRoot string
+	spec        string
 }
 
 // moduleLoader implements a per-Runtime (per-Session) controlled CommonJS loader
@@ -82,8 +89,11 @@ func snapshotAvailableModules(reg modules.Registry) []modules.ModuleInfo {
 	if reg == nil {
 		return nil
 	}
+	if sr, ok := reg.(*modules.StaticRegistry); ok {
+		return sr.ListAvailable() // Already detached, including help and member maps.
+	}
 	if al, ok := reg.(modules.AvailableLister); ok {
-		return al.ListAvailable()
+		return modules.SnapshotListing(al.ListAvailable())
 	}
 	native := reg.ListNative()
 	out := make([]modules.ModuleInfo, 0, len(native))
@@ -205,20 +215,29 @@ func (m *moduleLoader) lookupLoadedPackage(name string) (*cjsModule, bool) {
 	return entry, true
 }
 
-func (m *moduleLoader) isAvailableLoaded(info modules.ModuleInfo) bool {
+func (m *moduleLoader) availableStatus(info modules.ModuleInfo) string {
+	visible := m.visibleCache()
+	id := info.Name
 	if info.Kind == "native" {
-		if entry, ok := m.visibleCache().cache["native:"+info.Name]; ok && entry != nil && entry.loaded {
-			return true
+		id = "native:" + info.Name
+	} else if info.Help != nil {
+		// A nested dependency or another file in this package may have
+		// populated loadedPackages first. Only trust the documented entry.
+		id = modules.HelpEntryID(info.Help)
+		actual := visible.resolvedIDs[resolveKey{spec: info.Name}]
+		if id == "" || (actual != "" && actual != id) {
+			return "startup snapshot only"
 		}
-		return false
+		if entry := visible.cache[id]; entry != nil && entry.loaded && !modules.SameHelpEntry(entry.packageHelp, info.Help) {
+			return "startup snapshot only"
+		}
+	} else if _, ok := m.lookupLoadedPackage(info.Name); ok {
+		return "loaded"
 	}
-	if _, ok := m.lookupLoadedPackage(info.Name); ok {
-		return true
+	if entry := visible.cache[id]; entry != nil && entry.loaded {
+		return "loaded"
 	}
-	if entry, ok := m.visibleCache().cache[info.Name]; ok && entry != nil && entry.loaded {
-		return true
-	}
-	return false
+	return ""
 }
 
 func (m *moduleLoader) listAvailableInfos() []modules.ModuleInfo {
@@ -420,6 +439,7 @@ func (m *moduleLoader) loadResolved(vm *goja.Runtime, key resolveKey, resolved *
 		panic(vm.NewGoError(fmt.Errorf("%w: unknown module kind for %q", modules.ErrUnsupportedFormat, spec)))
 	}
 	if resolved.Kind != modules.KindNative {
+		m.recordPackageHelp(vm, resolved, exports)
 		if pkgName := extractPackageNameFromPath(resolved.ID, resolved.PackageRoot); pkgName != "" {
 			if _, exists := m.loadedPackages[pkgName]; !exists {
 				m.loadedPackages[pkgName] = resolved.ID
@@ -487,6 +507,7 @@ func (m *moduleLoader) loadNative(vm *goja.Runtime, resolved *modules.ResolvedMo
 	if err != nil {
 		panic(vm.NewGoError(fmt.Errorf("failed to bind registered module %q: %w", resolved.Native.Name, err)))
 	}
+	m.rt.bindLazyHelp(vm, resolved.Native.Name, expObj)
 	m.rt.recordModuleDoc(expObj, moduleDoc{
 		Name:        resolved.Native.Name,
 		Description: resolved.Native.Description,

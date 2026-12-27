@@ -1,6 +1,7 @@
 package timings
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,10 +14,6 @@ type observation struct {
 	HandlerMS int64 `json:"handler_ms"`
 	*debuglog.Profile
 }
-
-// #148 leaves call_id empty for MCP. Put only the short synthetic RPC ID in
-// inputs so it always fits the preview. Never pair by timestamp or log order.
-func trace(id string) map[string]any { return map[string]any{"timing_id": id} }
 
 // Keep required zeroes distinct from missing or null measurements. Lookup,
 // errors and pending are omitted by #148 when zero.
@@ -69,33 +66,37 @@ func (p *rawProfile) checked(duration *int64) *observation {
 }
 
 func join(src io.Reader, pid int, calls map[string]*Call) error {
-	d := json.NewDecoder(src)
+	// Each completed RPC must account for exactly one complete JSONL row.
+	// Require every byte boundary, even for repeated calls in the same session.
+	byEnd := make(map[int64]*Call, len(calls))
+	for id, m := range calls {
+		if m.ID != id || m.logEnd <= 0 || byEnd[m.logEnd] != nil || m.Debug != nil {
+			return errors.New("invalid or duplicate debug boundary")
+		}
+		byEnd[m.logEnd] = m
+	}
+	r := bufio.NewReader(src)
+	var offset int64
 	for {
+		line, err := r.ReadBytes('\n')
+		if err == io.EOF && len(line) == 0 {
+			break
+		}
+		offset += int64(len(line))
+		m := byEnd[offset]
 		// Project only the fields needed to verify and measure this fixture.
 		var row struct {
 			PID       int         `json:"pid"`
 			Mode      string      `json:"mode"`
 			SessionID string      `json:"session_id"`
-			Inputs    string      `json:"inputs_preview"`
 			Status    string      `json:"status"`
 			Duration  *int64      `json:"duration_ms"`
 			Profile   *rawProfile `json:"profile"`
 		}
-		err := d.Decode(&row)
-		if err == io.EOF {
-			break
+		if err != nil || json.Unmarshal(line, &row) != nil {
+			return errors.New("invalid or incomplete debug record")
 		}
-		if err != nil {
-			return errors.New("invalid debug record")
-		}
-		var key struct {
-			ID string `json:"timing_id"`
-		}
-		if json.Unmarshal([]byte(row.Inputs), &key) != nil {
-			return errors.New("missing debug timing ID")
-		}
-		m := calls[key.ID]
-		if m == nil || m.Debug != nil || row.PID != pid || row.Mode != "mcp" ||
+		if m == nil || row.PID != pid || row.Mode != "mcp" ||
 			row.SessionID != m.sessionID || row.Status != m.Status {
 			return errors.New("unmatched or duplicate debug record")
 		}

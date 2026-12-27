@@ -21,6 +21,15 @@ import (
 // Re-enter the actual CLI for the normal case. Other modes simulate broken
 // stdio peers without invoking shells or requiring external commands.
 func TestMain(m *testing.M) {
+	// Both the fixture CLI and downstream point at this executable. Catch
+	// any invocation, including --help or no args. The isolated probe must
+	// never inherit the marker.
+	if marker := os.Getenv("DOCTOR_TEST_MARKER"); filepath.Base(marker) == "private-marker" {
+		if f, err := os.OpenFile(marker, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600); err == nil {
+			_ = f.Close()
+		}
+		os.Exit(1)
+	}
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "mcp":

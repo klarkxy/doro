@@ -45,8 +45,15 @@ func hideArgumentPaths(msg string, err error) string {
 		switch e := err.(type) {
 		case *InputError:
 			if e != nil && e.Path != "" {
-				indices, _, _ := strings.Cut(e.Path, ".")
-				msg = strings.ReplaceAll(msg, e.Path+": ", trimToUTF8Bytes(indices, 64)+": ")
+				indices, _, private := strings.Cut(e.Path, ".")
+				prefix := e.Path + ": "
+				if private && !strings.Contains(msg, prefix) {
+					// An upstream redactor may have changed part of the path.
+					// Keys can contain ": " and newlines, so guessing the end
+					// of the path could publish the rest of a private key.
+					return "invalid argument (input path omitted)"
+				}
+				msg = strings.ReplaceAll(msg, prefix, trimToUTF8Bytes(indices, 64)+": ")
 			}
 			return msg
 		case *goja.Exception, *exceptionCause, *hostExceptionBranch:

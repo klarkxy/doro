@@ -479,3 +479,44 @@ func TestCopiedHostValueWithNestedJSException(t *testing.T) {
 		})
 	}
 }
+
+func TestForwardedArgumentHidesPartlyRedactedPath(t *testing.T) {
+	const secret = "9876543210123456"
+	source, forwarded := mode.Run(t.Context(), mode.Options{
+		Redact: func(s string) string { return strings.ReplaceAll(s, secret, "[hidden]") },
+	}, mode.Request{Code: "1", Inputs: map[string]any{
+		"privatePrefix": map[string]any{secret + ": privateSuffix\nother": int64(9876543210123456)},
+	}})
+	var detail *engine.InputError
+	if !errors.As(forwarded, &detail) || !strings.Contains(detail.Path, secret) ||
+		!strings.Contains(forwarded.Error(), "privatePrefix.[hidden]") {
+		t.Fatalf("expected a partially redacted input path: %v", forwarded)
+	}
+	for name, failure := range map[string]error{
+		"session":       forwarded,
+		"wrapped cause": fmt.Errorf("validation: %w", source.Error.Cause),
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := catalogSession(t, nil)
+			fn := mode.NewFunc("check", func(context.Context, []any) (any, error) {
+				return nil, errors.Join(mode.ErrInvalidArgument, failure)
+			})
+			req := mode.Request{Code: "try { await inputs.fn() } catch (e) { return String(e) }", Inputs: map[string]any{"fn": fn}}
+			caught, err := s.Submit(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Code = "await inputs.fn()"
+			failed, err := s.Submit(t.Context(), req)
+			if failed.Error == nil || !errors.Is(err, mode.ErrInvalidArgument) || !errors.Is(err, detail) {
+				t.Fatalf("lost host error: %v", err)
+			}
+			for _, msg := range []string{caught.Value.(string), failed.Error.Message, catalogEval(t, s, "String(_error)").(string)} {
+				if strings.Contains(msg, secret) || strings.Contains(msg, "private") || strings.Contains(msg, "other") ||
+					!strings.Contains(msg, "help()") {
+					t.Errorf("unsafe or incomplete diagnostic: %q", msg)
+				}
+			}
+		})
+	}
+}

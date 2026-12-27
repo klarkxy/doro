@@ -154,36 +154,19 @@ func (w *Window) setSessionDisplaySettings(opts map[string]any) (map[string]any,
 	}, nil
 }
 
-func (w *Window) effectiveModules() []string {
-	seen := make(map[string]bool)
-	var out []string
-	add := func(name string) {
-		name = strings.TrimSpace(name)
-		if name != "" && name != internalWindowModuleName && !seen[name] {
-			seen[name] = true
-			out = append(out, name)
-		}
-	}
+func (w *Window) sessionStatus() (map[string]any, error) {
 	if w.cfg.HostBridge != nil {
-		for _, m := range w.cfg.HostBridge.registeredModules() {
-			add(m)
-		}
-	} else if w.cfg.ModeOptions.Modules != nil {
-		for _, m := range w.cfg.ModeOptions.Modules.ListNative() {
-			add(m)
-		}
+		return w.sessionStatusFor(w.cfg.HostBridge.registeredModules())
 	}
-	for _, m := range w.cfg.RegisteredModules {
-		add(m)
-	}
-	slices.Sort(out)
-	if out == nil {
-		return []string{}
-	}
-	return out
+	w.mu.RLock()
+	native := w.activeModules
+	w.mu.RUnlock()
+	return w.sessionStatusFor(native)
 }
 
-func (w *Window) sessionStatus() (map[string]any, error) {
+// A bootstrap hook runs before the new VM is published. Bind JS status to
+// the VM's own immutable listing, including during a failed or pending reset.
+func (w *Window) sessionStatusFor(native []string) (map[string]any, error) {
 	w.mu.RLock()
 	sessionID := w.sessionID
 	vmGen := w.vmGeneration
@@ -196,7 +179,7 @@ func (w *Window) sessionStatus() (map[string]any, error) {
 	w.mu.RUnlock()
 
 	sess := w.currentSession()
-	modules := w.effectiveModules()
+	modules := append([]string{}, native...)
 	if presets == nil {
 		presets = []string{}
 	}
@@ -577,10 +560,10 @@ func (w *Window) doroSetJS(args []any) (any, error) {
 	return w.doro.Set(opts)
 }
 
-func (w *Window) buildSessionExports() map[string]any {
+func (w *Window) buildSessionExports(native []string) map[string]any {
 	exports := map[string]any{
 		"status": mode.NewSyncFunc("session.status", func(_ context.Context, _ []any) (any, error) {
-			return w.sessionStatus()
+			return w.sessionStatusFor(native)
 		}),
 		"history": mode.NewSyncFunc("session.history", func(_ context.Context, args []any) (any, error) {
 			return w.sessionHistoryJS(args)

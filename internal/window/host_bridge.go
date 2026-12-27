@@ -213,14 +213,14 @@ func (b *HostBridge) activeWindow() (*Window, error) {
 // dispatch to whichever *Window is currently attached to this HostBridge, so
 // detaching on `exit()` and re-attaching a new *Window to the same live VM works
 // seamlessly despite per-Runtime CommonJS module caching.
-func (b *HostBridge) dynamicWindowModuleExports() map[string]any {
+func (b *HostBridge) dynamicWindowModuleExports(native []string) map[string]any {
 	sessionExports := map[string]any{
 		"status": mode.NewSyncFunc("session.status", func(_ context.Context, _ []any) (any, error) {
 			w, err := b.activeWindow()
 			if err != nil {
 				return nil, err
 			}
-			return w.sessionStatus()
+			return w.sessionStatusFor(native)
 		}),
 		"history": mode.NewSyncFunc("session.history", func(_ context.Context, args []any) (any, error) {
 			w, err := b.activeWindow()
@@ -425,29 +425,21 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 		w := b.win
 		b.mu.RUnlock()
 
-		var modNames []string
-		if opts.Modules != nil {
-			modNames = opts.Modules.ListNative()
-		}
+		catalog := newWindowCatalog(opts)
 
 		var (
 			sess         *mode.Session
 			err          error
 			bootstrapped bool
 		)
-		if w != nil && !w.Closed() {
-			sess, err = b.createDeferredSession(opts)
-			if err == nil {
-				if err = w.bootstrapSession(sess); err != nil {
-					_ = sess.Close()
-				} else {
-					bootstrapped = true
-				}
+		// The dynamic proxy also supports Acquire before window.New attaches.
+		sess, err = b.createDeferredSession(opts, catalog)
+		if err == nil && w != nil && !w.Closed() {
+			if err = w.bootstrapSession(sess); err != nil {
+				_ = sess.Close()
+			} else {
+				bootstrapped = true
 			}
-		} else {
-			// Acquire happened before window.New: mount a dynamic proxy registry
-			// whose exports resolve once window.New attaches `w`.
-			sess, err = b.createDeferredSession(opts)
 		}
 		if err != nil {
 			if cleanup != nil {
@@ -479,17 +471,18 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 			b.mountedDoroName = ""
 			b.mountedHasSave = false
 		}
-		b.activeModules = modNames
+		b.activeModules = catalog.native
 		b.mu.Unlock()
 
 		return vm, nil
 	}
 }
 
-func (b *HostBridge) createDeferredSession(opts mode.Options) (*mode.Session, error) {
+func (b *HostBridge) createDeferredSession(opts mode.Options, catalog windowCatalog) (*mode.Session, error) {
 	opts.Modules = &deferredWindowOverlayRegistry{
-		base:   opts.Modules,
-		bridge: b,
+		windowCatalog: catalog,
+		base:          opts.Modules,
+		bridge:        b,
 	}
 	baseOnTurn := opts.OnTurnEvent
 	opts.OnTurnEvent = func(ev mode.TurnEvent) {
@@ -711,6 +704,7 @@ func isReservedWindowGlobal(name string) bool {
 }
 
 type deferredWindowOverlayRegistry struct {
+	windowCatalog
 	base   mode.ModuleRegistry
 	bridge *HostBridge
 }
@@ -719,7 +713,7 @@ func (d *deferredWindowOverlayRegistry) LookupNative(name string) (*mode.NativeM
 	if name == internalWindowModuleName {
 		return &mode.NativeModule{
 			Name:    internalWindowModuleName,
-			Exports: d.bridge.dynamicWindowModuleExports(),
+			Exports: d.bridge.dynamicWindowModuleExports(d.native),
 		}, true
 	}
 	if name == internalWindowDoroModuleName {

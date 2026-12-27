@@ -61,7 +61,7 @@ func TestHostFunctionHelpIsLazyBoundedAndScoped(t *testing.T) {
 	if err := reg.RegisterNative("fs", nil); err != nil {
 		t.Fatal(err)
 	}
-	if got := mustEval(t, cold, `!help(hit.id).includes("new notes") && !help.search("fs.read").total`, nil); got.Value != true {
+	if got := mustEval(t, cold, `!help(hit.id).includes("new notes") && !help(hit.id).includes("on demand") && !help.search("fs.read").total`, nil); got.Value != true {
 		t.Fatal(got.Value)
 	}
 	if got := mustEval(t, r, `help(hit.id).includes("on demand") && help(copy).includes("on demand")`, nil); got.Value != true {

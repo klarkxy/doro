@@ -520,3 +520,41 @@ func TestForwardedArgumentHidesPartlyRedactedPath(t *testing.T) {
 		})
 	}
 }
+
+func TestHostErrorCauseFollowsOriginalObject(t *testing.T) {
+	cause := errors.New("host failure")
+	fn := mode.NewSyncFunc("fail", func(context.Context, []any) (any, error) { return nil, cause })
+	for _, tc := range []struct {
+		name    string
+		rethrow string
+		want    bool
+	}{
+		{"derived prototype", "Object.setPrototypeOf(e, Object.create(GoError.prototype)); throw e", true},
+		{"copied value", "const fake = new GoError('script'); fake.value = e.value; throw fake", false},
+		{"swapped value", "try { require('absent') } catch (other) { other.value = e.value; throw other }", false},
+		{"bare value", "throw e.value", true},
+	} {
+		for _, path := range []string{"rejection", "exception"} {
+			if tc.name == "bare value" && path == "exception" {
+				continue // Only rejected bare Go values are unboxed.
+			}
+			t.Run(tc.name+"/"+path, func(t *testing.T) {
+				s := catalogSession(t, nil)
+				code := "try { inputs.fail() } catch (e) { " + tc.rethrow + " }"
+				if path == "exception" {
+					code = `
+						const then = Promise.prototype.then
+						Promise.prototype.then = function() {
+							Promise.prototype.then = then
+							` + code + `
+						}
+						1`
+				}
+				res, err := s.Submit(t.Context(), mode.Request{Code: code, Inputs: map[string]any{"fail": fn}})
+				if !errors.Is(err, mode.ErrRuntime) || res.Error == nil || errors.Is(err, cause) != tc.want {
+					t.Fatalf("host cause match = %v, want %v: %v", errors.Is(err, cause), tc.want, err)
+				}
+			})
+		}
+	}
+}

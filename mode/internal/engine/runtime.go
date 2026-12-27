@@ -216,7 +216,6 @@ type Runtime struct {
 	safeOwnNamesFn   goja.Callable
 	objectCtor       *goja.Object
 	objectProto      *goja.Object
-	goErrorProto     *goja.Object
 	hostStringType   reflect.Type
 	mapProto         *goja.Object
 	setProto         *goja.Object
@@ -661,7 +660,6 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 			}
 		})
 
-		r.goErrorProto, _ = vm.Get("GoError").ToObject(vm).Get("prototype").(*goja.Object)
 		if objCtor := vm.Get("Object"); objCtor != nil && !goja.IsUndefined(objCtor) && !goja.IsNull(objCtor) {
 			ctorObj := objCtor.ToObject(vm)
 			r.objectCtor = ctorObj
@@ -755,7 +753,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 			if ptr == nil || *ptr == nil {
 				return goja.Null()
 			}
-			return vm.NewGoError(*ptr)
+			return newGoError(vm, *ptr)
 		})
 		val, err := bootFactory(goja.Undefined(), takePendingErr)
 		if err != nil {
@@ -1106,7 +1104,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 					Filename: filename,
 				}
 				if !opts.Internal {
-					r.recordTurnErrorOnLoop(vm, vm.NewGoError(ev))
+					r.recordTurnErrorOnLoop(vm, newGoError(vm, ev))
 				}
 				sendOutcome(outcome{res: ExecResult{TurnSeq: seq}, err: ev})
 			}
@@ -1536,7 +1534,7 @@ func (r *Runtime) recordGojaErrorOnLoop(vm *goja.Runtime, err error) {
 	case *goja.Exception:
 		r.recordTurnErrorOnLoop(vm, e.Value())
 	default:
-		r.recordTurnErrorOnLoop(vm, vm.NewGoError(err))
+		r.recordTurnErrorOnLoop(vm, newGoError(vm, err))
 	}
 }
 
@@ -1563,7 +1561,7 @@ func (r *Runtime) recordSyntheticError(err error) {
 		if ptr == nil || *ptr == nil {
 			return
 		}
-		r.recordTurnErrorOnLoop(vm, vm.NewGoError(*ptr))
+		r.recordTurnErrorOnLoop(vm, newGoError(vm, *ptr))
 	})
 }
 
@@ -1660,6 +1658,9 @@ func (r *Runtime) mapRejectedReason(defaultFile string, reason goja.Value) *Eval
 
 	if obj, ok := reason.(*goja.Object); ok {
 		ev.Cause = exportedError(obj)
+		if failure, ok := ev.Cause.(*hostFailure); ok {
+			ev.Cause = failure.cause // the bare GoError.value was itself rejected
+		}
 		if ex, ok := ev.Cause.(*goja.Exception); ok {
 			exEv := r.exceptionToEvalError(defaultFile, ex)
 			r.enrichRuntimeError(exEv)

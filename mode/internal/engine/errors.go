@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"weak"
 
 	"github.com/dop251/goja"
 )
@@ -179,6 +180,28 @@ func (e *hostErrorBranch) As(target any) bool {
 	return ok && !nilErrorPointer(e.original) && matcher.As(target)
 }
 
+// GoError.value is visible to scripts. Bind it to its original exception
+// without giving scripts an Unwrap method or keeping discarded exceptions
+// and their user properties alive through a retained value.
+type hostFailure struct {
+	message string
+	cause   error
+	owner   weak.Pointer[goja.Object]
+}
+
+func (e *hostFailure) Error() string { return e.message }
+
+func newGoError(vm *goja.Runtime, err error) *goja.Object {
+	return newHostFailure(vm, err.Error(), err)
+}
+
+func newHostFailure(vm *goja.Runtime, message string, cause error) *goja.Object {
+	failure := &hostFailure{message: message, cause: cause}
+	obj := vm.NewGoError(failure)
+	failure.owner = weak.Make(obj)
+	return obj
+}
+
 // Exporting an ordinary JS object recursively evaluates its enumerable getters.
 func exportedError(obj *goja.Object) error {
 	if typ := obj.ExportType(); typ == nil || !typ.Implements(reflect.TypeFor[error]()) {
@@ -186,16 +209,13 @@ func exportedError(obj *goja.Object) error {
 	}
 	value, _ := safeExport(obj)
 	err, _ := value.(error)
-	if failure, ok := err.(*argumentFailure); ok {
-		return failure.cause
-	}
 	return err
 }
 
 func (r *Runtime) hostErrorCause(obj *goja.Object) error {
-	// An ordinary Error can copy a GoError's value. Only inspect Goja's
-	// direct error prototype, without traversing a script-owned chain.
-	if isJSProxy(obj) || obj.ClassName() != "Error" || r.goErrorProto == nil || obj.Prototype() != r.goErrorProto {
+	// Prototypes are mutable and even a script-created GoError can copy
+	// another error's value. Only the original pair carries a Go cause.
+	if isJSProxy(obj) || obj.ClassName() != "Error" {
 		return nil
 	}
 	desc := r.safeOwnPropDesc(r.loop.vm, obj, "value")
@@ -203,5 +223,9 @@ func (r *Runtime) hostErrorCause(obj *goja.Object) error {
 	if !ok {
 		return nil
 	}
-	return safeHostError(exportedError(value))
+	failure, ok := exportedError(value).(*hostFailure)
+	if !ok || failure.owner.Value() != obj {
+		return nil
+	}
+	return safeHostError(failure.cause)
 }

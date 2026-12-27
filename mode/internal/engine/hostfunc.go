@@ -354,9 +354,9 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 		err = safeHostError(err)
 		if errors.Is(err, ErrInvalidArgument) {
 			msg := r.argumentDiagnostic(hf, name, "failed", err, fnObj)
-			return vm.NewGoError(&argumentFailure{message: msg, cause: err})
+			return newHostFailure(vm, msg, err)
 		}
-		return vm.NewGoError(fmt.Errorf("host function %q failed: %w", name, err))
+		return newGoError(vm, fmt.Errorf("host function %q failed: %w", name, err))
 	}
 	fnVal := vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		args, valErr := extractJSArgs(vm, r.objectProto, call.Arguments, r.inputLimits)

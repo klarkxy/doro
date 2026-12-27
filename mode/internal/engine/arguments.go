@@ -70,15 +70,6 @@ func hideArgumentPaths(msg string, err error) string {
 	return msg
 }
 
-// Goja makes the GoError's value and its exported methods callable from JS.
-// Only restore the cause on the Go side, never via a JS-visible Unwrap.
-type argumentFailure struct {
-	message string
-	cause   error
-}
-
-func (e *argumentFailure) Error() string { return e.message }
-
 const maxArgumentBytes = 512
 
 // BoundArgumentDiagnostic applies the budget after whole-message redaction.

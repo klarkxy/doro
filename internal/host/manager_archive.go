@@ -97,8 +97,9 @@ func (m *Manager) saveArchive(ctx context.Context, w archiveWork) (*ArchiveRecor
 func (m *Manager) closeAndPublishArchive(w archiveWork, published *ArchiveRecord, saveErr error) (SessionSnapshot, bool, error) {
 	var closeErr error
 	if w.vm != nil && !w.vmAlreadyClosed {
-		closeErr = w.vm.closeOnce()
-		if closeErr != nil && !w.vm.raw.Closed() {
+		var released bool
+		released, closeErr = m.closeForRelease(w.vm)
+		if !released {
 			// Keep this VM and its slot for a later sweep or shutdown. A
 			// replacement now would exceed MaxHotVMs.
 			return SessionSnapshot{}, false, closeErr

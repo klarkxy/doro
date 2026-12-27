@@ -620,7 +620,6 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 			s.closing = true
 			s.startOpLocked(opClosing)
 			actOldVM = s.vm
-			s.vm = nil
 			s.endBusyLocked()
 			busyReleased = true
 			finalState = StateClosed
@@ -675,9 +674,9 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 
 	switch scheduledAct {
 	case postTurnClose:
-		actErr := m.completeScheduledClose(ctx, key, s, actOldVM)
+		state, actErr := m.finishSessionClose(ctx, s, actOldVM, nil)
 		res.SessionClosed = (actErr == nil)
-		finalState = StateClosed
+		finalState = state
 		if actErr != nil {
 			submitErr = errors.Join(submitErr, actErr)
 		}
@@ -1155,7 +1154,6 @@ func (m *Manager) CloseSession(ctx context.Context, key SessionKey) error {
 			s.closing = true
 			s.startOpLocked(opClosing)
 			vm = s.vm
-			s.vm = nil
 			busyWait = s.busyDone
 			cancelSub = s.submitCancel
 		})
@@ -1174,91 +1172,31 @@ func (m *Manager) CloseSession(ctx context.Context, key SessionKey) error {
 			}
 		}
 
-		// Panic-safe tombstone removal.
-		cleanedTombstone := false
-		defer func() {
-			if cleanedTombstone {
-				return
+		if !diskOnly {
+			if cancelSub != nil {
+				cancelSub(ErrSessionClosed)
 			}
-			m.withLock(func() {
-				if vm != nil && !vm.isClosedOK() {
-					m.recordFailedCloseLocked(vm)
-				}
-				m.releaseHotSlotLocked(tombstone)
-				tombstone.state = StateClosed
-				if m.sessions[key] == tombstone {
-					delete(m.sessions, key)
-				}
-				tombstone.finishOpLocked()
-			})
-		}()
-
-		if diskOnly {
-			storeCtx, cancelStore := m.deriveRunContext(ctx)
-			persisted, loadErr := m.store.Load(storeCtx, key)
-			var delErr error
-			if loadErr == nil && persisted != nil {
-				delErr = m.store.Delete(storeCtx, key)
-			}
-			cancelStore()
-
-			m.withLock(func() {
-				if m.sessions[key] == tombstone {
-					delete(m.sessions, key)
-				}
-				tombstone.finishOpLocked()
-			})
-			cleanedTombstone = true
-
-			if loadErr != nil {
-				return fmt.Errorf("host: inspect archived session %q for close: %w", key, loadErr)
-			}
-			if persisted == nil {
-				return ErrSessionNotFound
-			}
-			return delErr
+			_, err := m.finishSessionClose(ctx, tombstone, vm, busyWait)
+			return err
 		}
 
-		if cancelSub != nil {
-			cancelSub(ErrSessionClosed)
-		}
-		var closeErr error
-		if vm != nil {
-			closeErr = vm.closeOnce()
-			if closeErr != nil {
-				m.withLock(func() { m.recordFailedCloseLocked(vm) })
-			}
-		}
-		// Wait for any interrupted foreground Submit to finish its state cleanup before
-		// deleting the persisted archive and removing the tombstone.
-		if busyWait != nil {
-			<-busyWait
-		}
-
-		var delErr error
-		if m.store != nil {
-			delCtx, cancelDel := m.deriveRunContext(ctx)
-			delErr = m.store.Delete(delCtx, key)
-			cancelDel()
-		}
-
-		m.withLock(func() {
-			m.releaseHotSlotLocked(tombstone)
-			tombstone.state = StateClosed
-			if delErr != nil {
-				// Keep tombstone in m.sessions until ArchiveStore.Delete succeeds so
-				// subsequent Submit/Acquire cannot resurrect the old session from disk.
-				tombstone.closing = true
-				tombstone.pendingDelete = true
-			} else if m.sessions[key] == tombstone {
-				tombstone.pendingDelete = false
+		// A disk-only key has no live VM to drain.
+		defer m.withLock(func() {
+			if m.sessions[key] == tombstone {
 				delete(m.sessions, key)
 			}
 			tombstone.finishOpLocked()
 		})
-		cleanedTombstone = true
-
-		return errors.Join(closeErr, delErr)
+		storeCtx, cancelStore := m.deriveRunContext(ctx)
+		defer cancelStore()
+		persisted, err := m.store.Load(storeCtx, key)
+		if err != nil {
+			return fmt.Errorf("host: inspect archived session %q for close: %w", key, err)
+		}
+		if persisted == nil {
+			return ErrSessionNotFound
+		}
+		return m.store.Delete(storeCtx, key)
 	}
 }
 
@@ -1478,6 +1416,88 @@ func (m *Manager) SweepIdle(ctx context.Context) int {
 	return demoted
 }
 
+// A failed cleanup can outlive the physical VM. Retry cleanup at shutdown,
+// but only keep the hot slot if the VM itself is still live. Run outside m.mu.
+func (m *Manager) closeForRelease(vm *managedVM) (bool, error) {
+	err := vm.closeOnce()
+	if err == nil {
+		return true, nil
+	}
+	if !vm.raw.Closed() {
+		return false, err
+	}
+	m.withLock(func() { m.recordFailedCloseLocked(vm) })
+	return true, err
+}
+
+// finishSessionClose owns opClosing for both CloseSession and session.close().
+// Keep the key reserved through physical close, busy drain and archive deletion.
+func (m *Manager) finishSessionClose(ctx context.Context, s *logicalSession, vm *managedVM, busyWait <-chan struct{}) (SessionState, error) {
+	deleted := false
+	defer m.withLock(func() {
+		switch {
+		case s.vm != nil:
+			// Close failed with the original VM still live. Retain the slot
+			// and allow the caller to retry without loading a replacement.
+			s.closing = false
+		case !deleted:
+			// Keep the tombstone until the persisted archive is gone.
+			s.pendingDelete = true
+		case m.sessions[s.key] == s:
+			delete(m.sessions, s.key)
+		}
+		s.finishOpLocked()
+	})
+
+	released, closeErr := m.closeForRelease(vm)
+	if released {
+		m.withLock(func() {
+			s.vm = nil
+			s.state = StateClosed
+			m.releaseHotSlotLocked(s)
+		})
+	}
+	if busyWait != nil {
+		<-busyWait
+	}
+	if !released {
+		return StateHot, closeErr
+	}
+
+	var delErr error
+	if m.store != nil {
+		delCtx, cancel := m.deriveRunContext(ctx)
+		defer cancel()
+		delErr = m.store.Delete(delCtx, s.key)
+	}
+	deleted = delErr == nil
+	return StateClosed, errors.Join(closeErr, delErr)
+}
+
+type shutdownVM struct {
+	session *logicalSession
+	vm      *managedVM
+}
+
+// Busy shutdown never snapshots a partially executed generation. A pending
+// save from an earlier generation must survive the interruption.
+func (m *Manager) closeForShutdown(w shutdownVM) error {
+	released, err := m.closeForRelease(w.vm)
+	if released {
+		m.withLock(func() {
+			s := w.session
+			s.vm = nil
+			s.window = nil
+			s.state = StateArchived
+			s.lastArchive = &ArchiveRecord{
+				ArchivedAt: m.now(), Reason: ArchiveReasonHostShutdown, VMGeneration: s.vmGen,
+			}
+			m.releaseHotSlotLocked(s)
+		})
+	}
+	return err
+}
+
 // Close cancels in-flight operations, stops the background idle reaper, gracefully
 // archives idle live sessions (bounded by ShutdownArchiveTimeout), closes all remaining
 // live VMs (named and ephemeral), retries any previously failed VM closes, and waits
@@ -1528,44 +1548,29 @@ func (m *Manager) Close() error {
 		<-reaperDone
 	}
 
-	// 3. Snapshot and detach live VMs: idle ones archive gracefully, busy ones close immediately.
+	// 3. Claim live VMs. The owning operation detaches each after physical close.
 	var (
 		idleArchives []archiveWork
-		busyVMs      []*managedVM
+		busyVMs      []shutdownVM
 		busyCancels  []context.CancelCauseFunc
 		pendingVMs   []*managedVM
 	)
 	m.withLock(func() {
 		now := m.now()
 		for _, s := range m.sessions {
-			// An in-flight archive owns its VM until physical close.
-			if s.vm == nil || s.opKind == opArchiving {
+			// Existing owners will release their VM before inFlightWG drains.
+			if s.vm == nil || s.opKind == opArchiving || s.opKind == opClosing {
 				continue
 			}
 			if s.isEvictableIdleLocked() {
 				idleArchives = append(idleArchives, m.beginArchiveLocked(s, ArchiveReasonHostShutdown, now))
 			} else {
-				vm := s.vm
-				s.vm = nil
 				s.closing = true
 				if s.submitCancel != nil {
 					busyCancels = append(busyCancels, s.submitCancel)
 				}
-				if s.state == StateHot {
-					s.state = StateArchived
-					rec := ArchiveRecord{
-						ArchivedAt:   now,
-						Reason:       ArchiveReasonHostShutdown,
-						VMGeneration: s.vmGen,
-					}
-					s.lastArchive = &rec
-				}
-				busyVMs = append(busyVMs, vm)
+				busyVMs = append(busyVMs, shutdownVM{s, s.vm})
 			}
-		}
-		if len(m.pendingCloseVMs) > 0 {
-			pendingVMs = append(pendingVMs, m.pendingCloseVMs...)
-			m.pendingCloseVMs = nil
 		}
 	})
 
@@ -1579,7 +1584,7 @@ func (m *Manager) Close() error {
 		}
 	}
 	for _, vm := range busyVMs {
-		if err := vm.closeOnce(); err != nil {
+		if err := m.closeForShutdown(vm); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -1600,28 +1605,24 @@ func (m *Manager) Close() error {
 	// 5. Final cleanup pass for any straggler or previously failed-close VMs,
 	// plus best-effort persistence for any Archived session whose in-flight Save was canceled by Close.
 	var (
-		stragglers   []*managedVM
+		stragglers   []shutdownVM
 		retryPersist []PersistedSession
 	)
 	m.withLock(func() {
 		for _, s := range m.sessions {
 			if s.vm != nil {
-				stragglers = append(stragglers, s.vm)
-				s.vm = nil
+				stragglers = append(stragglers, shutdownVM{s, s.vm})
+			} else {
+				m.releaseHotSlotLocked(s)
 			}
-			m.releaseHotSlotLocked(s)
-			if m.store != nil && s.state == StateArchived && s.pendingPersist != nil {
+			if m.store != nil && (s.state == StateArchived || s.closing) && s.pendingPersist != nil {
 				retryPersist = append(retryPersist, *s.pendingPersist)
 				s.pendingPersist = nil
 			}
 		}
 		for vm := range m.ephemeralVMs {
-			stragglers = append(stragglers, vm)
+			pendingVMs = append(pendingVMs, vm)
 			delete(m.ephemeralVMs, vm)
-		}
-		if len(m.pendingCloseVMs) > 0 {
-			pendingVMs = append(pendingVMs, m.pendingCloseVMs...)
-			m.pendingCloseVMs = nil
 		}
 	})
 
@@ -1636,10 +1637,15 @@ func (m *Manager) Close() error {
 	}
 
 	for _, vm := range stragglers {
-		if err := vm.closeOnce(); err != nil {
+		if err := m.closeForShutdown(vm); err != nil {
 			errs = append(errs, err)
 		}
 	}
+	// Include cleanup failures from the last physical close attempts.
+	m.withLock(func() {
+		pendingVMs = append(pendingVMs, m.pendingCloseVMs...)
+		m.pendingCloseVMs = nil
+	})
 	for _, vm := range pendingVMs {
 		if err := vm.closeOnce(); err != nil {
 			errs = append(errs, err)
@@ -2213,56 +2219,6 @@ func (m *Manager) schedulePostTurnAction(key SessionKey, action postTurnAction) 
 		}
 	})
 	return scheduled, res, err
-}
-
-func (m *Manager) completeScheduledClose(ctx context.Context, key SessionKey, s *logicalSession, vm *managedVM) error {
-	cleaned := false
-	defer func() {
-		if cleaned {
-			return
-		}
-		m.withLock(func() {
-			if vm != nil && !vm.isClosedOK() {
-				m.recordFailedCloseLocked(vm)
-			}
-			m.releaseHotSlotLocked(s)
-			s.state = StateClosed
-			if m.sessions[key] == s {
-				delete(m.sessions, key)
-			}
-			s.finishOpLocked()
-		})
-	}()
-
-	var closeErr error
-	if vm != nil {
-		closeErr = vm.closeOnce()
-		if closeErr != nil {
-			m.withLock(func() { m.recordFailedCloseLocked(vm) })
-		}
-	}
-
-	var delErr error
-	if m.store != nil {
-		delCtx, cancelDel := m.deriveRunContext(ctx)
-		delErr = m.store.Delete(delCtx, key)
-		cancelDel()
-	}
-
-	m.withLock(func() {
-		m.releaseHotSlotLocked(s)
-		s.state = StateClosed
-		if delErr != nil {
-			s.closing = true
-			s.pendingDelete = true
-		} else if m.sessions[key] == s {
-			s.pendingDelete = false
-			delete(m.sessions, key)
-		}
-		s.finishOpLocked()
-	})
-	cleaned = true
-	return errors.Join(closeErr, delErr)
 }
 
 func (m *Manager) completeScheduledReset(ctx context.Context, key SessionKey, s *logicalSession, oldVM *managedVM, spec VMSpec) (SessionSnapshot, bool, error) {

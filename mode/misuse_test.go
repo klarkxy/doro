@@ -127,3 +127,47 @@ func TestReloadResolveErrorsAreRedacted(t *testing.T) {
 		}
 	}
 }
+
+// The Go host needs its typed error back. JavaScript receives only the
+// public classification, even when an application catches the exception.
+func TestModuleErrorKeepsPrivateCauseOnHost(t *testing.T) {
+	for _, kind := range []error{mode.ErrSubpathNotExported, mode.ErrInvalidSpecifier, mode.ErrModuleNotFound, mode.ErrUnsupportedFormat, errors.New("private cause")} {
+		loaderErr := &moduleFixtureError{kind}
+		reg := mode.NewStaticRegistry(mode.SourceLoaderFunc(func(string) ([]byte, error) {
+			return nil, loaderErr
+		}))
+		for _, code := range []string{
+			`require("private-example")`,
+			`require.reload("private-example")`,
+			`await Promise.resolve().then(() => require.reload("private-example"))`,
+		} {
+			res, err := mode.Run(t.Context(), mode.Options{Modules: reg}, mode.Request{Code: code})
+			var actual *moduleFixtureError
+			// A not-found probe continues to other candidates; the resolver
+			// reports its own final miss, not an individual probe error.
+			if !errors.Is(err, kind) || (kind != mode.ErrModuleNotFound &&
+				(!errors.Is(err, loaderErr) || !errors.As(err, &actual) || actual != loaderErr)) {
+				t.Errorf("%s lost the loader error: %v", code, err)
+			}
+			if res.Error == nil || strings.Contains(res.Error.Message, "private") || strings.Contains(err.Error(), "private") {
+				t.Errorf("private diagnostic: %+v, %v", res.Error, err)
+			}
+		}
+		res, err := mode.Run(t.Context(), mode.Options{Modules: reg}, mode.Request{Code: `
+			(() => {
+				try { require("private-example") } catch (e) {
+					return typeof e.value.Unwrap === "undefined" &&
+						!String(e).includes("private") && !String(e.value).includes("private")
+				}
+			})()
+		`})
+		if err != nil || res.Value != true {
+			t.Errorf("resolution cause exposed to JS: %+v, %v", res, err)
+		}
+	}
+}
+
+type moduleFixtureError struct{ kind error }
+
+func (e *moduleFixtureError) Error() string { return "private loader diagnostic" }
+func (e *moduleFixtureError) Unwrap() error { return e.kind }

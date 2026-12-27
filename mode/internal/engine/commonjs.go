@@ -465,29 +465,34 @@ func (c *moduleCache) finishJS(entry *cjsModule) {
 }
 
 func (m *moduleLoader) wrapResolveError(vm *goja.Runtime, spec string, err error) *goja.Object {
-	// Specifiers and resolver diagnostics can include private paths or input
-	// values. Preserve the public error categories without repeating either.
+	// Never expose a loader's error value or exported Unwrap method to JS.
+	// Keep only the fixed diagnostic on the JS-facing error.
+	message := "cannot load module (hint: " + discoverHint + ")"
 	switch {
 	case errors.Is(err, modules.ErrModuleNotFound):
-		return vm.NewGoError(fmt.Errorf("%w: %w (hint: %s)", ErrCapabilityNotFound, modules.ErrModuleNotFound, m.rt.requireHint(spec)))
+		message = fmt.Sprintf("%s: %s (hint: %s)", ErrCapabilityNotFound, modules.ErrModuleNotFound, m.rt.requireHint(spec))
+		err = errors.Join(ErrCapabilityNotFound, err)
 	case errors.Is(err, modules.ErrInvalidSpecifier):
-		return vm.NewGoError(fmt.Errorf("%w: use a virtual CommonJS name (hint: %s)", modules.ErrInvalidSpecifier, discoverHint))
+		message = fmt.Sprintf("%s: use a virtual CommonJS name (hint: %s)", modules.ErrInvalidSpecifier, discoverHint)
 	case errors.Is(err, modules.ErrUnsupportedFormat):
-		return vm.NewGoError(fmt.Errorf("%w: CommonJS only (hint: %s)", modules.ErrUnsupportedFormat, discoverHint))
+		message = fmt.Sprintf("%s: CommonJS only (hint: %s)", modules.ErrUnsupportedFormat, discoverHint)
 	case errors.Is(err, modules.ErrSubpathNotExported):
-		return vm.NewGoError(fmt.Errorf("%w (hint: %s)", modules.ErrSubpathNotExported, discoverHint))
+		message = fmt.Sprintf("%s (hint: %s)", modules.ErrSubpathNotExported, discoverHint)
 	}
-	return vm.NewGoError(&moduleResolutionError{cause: err})
+	return vm.NewGoError(&moduleResolutionError{message: message, cause: err})
 }
 
-// A malformed manifest or a host loader error can include private paths.
-// Retain its cause for errors.Is/As without printing resolver input.
-type moduleResolutionError struct{ cause error }
-
-func (e *moduleResolutionError) Error() string {
-	return "cannot load module (hint: " + discoverHint + ")"
+type moduleResolutionError struct {
+	message string
+	cause   error
 }
-func (e *moduleResolutionError) Unwrap() error { return e.cause }
+
+func (e *moduleResolutionError) Error() string { return e.message }
+
+// Only a Go-side diagnostic can traverse the original error chain.
+type moduleResolutionCause struct{ *moduleResolutionError }
+
+func (e *moduleResolutionCause) Unwrap() error { return e.cause }
 
 func newCJSModule(vm *goja.Runtime, resolved *modules.ResolvedModule, exports goja.Value, loaded bool) *cjsModule {
 	// Define own, mutable CommonJS metadata without invoking inherited setters.

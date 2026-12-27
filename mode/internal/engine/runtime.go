@@ -1656,6 +1656,14 @@ func (r *Runtime) exceptionToEvalError(defaultFile string, ex *goja.Exception) *
 		Filename: defaultFile,
 		Cause:    ex,
 	}
+	if obj, ok := ex.Value().(*goja.Object); ok && r.loop != nil && obj.ClassName() == "Error" {
+		prop := r.safeOwnPropDesc(r.loop.vm, obj, "value")
+		if value, ok := prop.value.(*goja.Object); ok && value.ExportType() == reflect.TypeFor[*moduleResolutionError]() {
+			if resolution, ok := value.Export().(*moduleResolutionError); ok {
+				ev.Cause = &moduleResolutionCause{resolution}
+			}
+		}
+	}
 	ev.setStack(r.mapStackFrames(ex.Stack()))
 	return ev
 }
@@ -1684,6 +1692,9 @@ func (r *Runtime) mapRejectedReason(defaultFile string, reason goja.Value) *Eval
 					ev.Cause = goErr
 				}
 			}
+		}
+		if resolution, ok := ev.Cause.(*moduleResolutionError); ok {
+			ev.Cause = &moduleResolutionCause{resolution}
 		}
 		if stackVal, ok := safeGetProp(obj, "stack"); ok && stackVal != nil && !goja.IsUndefined(stackVal) && !goja.IsNull(stackVal) {
 			ev.setStack(r.parseJSStackString(safeValueString(stackVal)))

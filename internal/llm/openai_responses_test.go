@@ -11,6 +11,32 @@ import (
 	"time"
 )
 
+// openAIResponsesRequest is a test-only wire decoder used by protocol tests to
+// verify exact JSON payloads emitted by Fantasy's OpenAI Responses provider.
+type openAIResponsesRequest struct {
+	Model        string `json:"model"`
+	Instructions string `json:"instructions,omitempty"`
+	Input        []any  `json:"input"`
+	Tools        []struct {
+		Type        string          `json:"type"`
+		Name        string          `json:"name"`
+		Description string          `json:"description,omitempty"`
+		Parameters  json.RawMessage `json:"parameters,omitempty"`
+		Strict      *bool           `json:"strict,omitempty"`
+	} `json:"tools,omitempty"`
+	Stream          bool     `json:"stream"`
+	Store           *bool    `json:"store,omitempty"`
+	Include         []string `json:"include,omitempty"`
+	MaxOutputTokens int      `json:"max_output_tokens,omitempty"`
+	Reasoning       *struct {
+		Effort  string `json:"effort,omitempty"`
+		Summary string `json:"summary,omitempty"`
+	} `json:"reasoning,omitempty"`
+	Text        *openAIResponsesText `json:"text,omitempty"`
+	Temperature *float64             `json:"temperature,omitempty"`
+	Metadata    map[string]string    `json:"metadata,omitempty"`
+}
+
 func newOpenAIResponsesTestClient(t *testing.T, handler http.Handler, model, apiKey string, opts ...func(*Config)) (Client, *httptest.Server) {
 	t.Helper()
 	srv := httptest.NewServer(handler)
@@ -225,9 +251,9 @@ func TestOpenAIResponsesStreamingTextReasoningAndUsage(t *testing.T) {
 	client, _ := newOpenAIResponsesTestClient(t, handler, "gpt-5", "sk-resp-stream-1")
 
 	var (
-		events       []Event
-		streamText   strings.Builder
-		streamThink  strings.Builder
+		events      []Event
+		streamText  strings.Builder
+		streamThink strings.Builder
 	)
 	temp := 0.2
 	resp, err := client.Stream(context.Background(), Request{
@@ -423,10 +449,18 @@ func TestOpenAIResponsesMultiTurnFunctionCallAndEncryptedReasoningRoundTrip(t *t
 	}
 
 	var sent2 struct {
-		Input []map[string]any `json:"input"`
+		Store   *bool            `json:"store"`
+		Include []string         `json:"include"`
+		Input   []map[string]any `json:"input"`
 	}
 	if err := json.Unmarshal(recs[1].Body, &sent2); err != nil {
 		t.Fatalf("unmarshal Turn 2 body: %v", err)
+	}
+	if sent2.Store == nil || *sent2.Store {
+		t.Fatalf("Turn 2 expected explicit store=false, got %v", sent2.Store)
+	}
+	if len(sent2.Include) != 1 || sent2.Include[0] != "reasoning.encrypted_content" {
+		t.Fatalf("Turn 2 include = %v, want [reasoning.encrypted_content]", sent2.Include)
 	}
 	if len(sent2.Input) != 5 {
 		t.Fatalf("Turn 2 input item count = %d, want 5; body=%s", len(sent2.Input), turn2Body)
@@ -451,6 +485,224 @@ func TestOpenAIResponsesMultiTurnFunctionCallAndEncryptedReasoningRoundTrip(t *t
 	if sent2.Input[4]["type"] != "function_call_output" || sent2.Input[4]["call_id"] != "call_t1" || sent2.Input[4]["output"] != "42" {
 		t.Fatalf("input[4] = %+v, want function_call_output", sent2.Input[4])
 	}
+
+	t.Run("encrypted_content and phase only in response.completed with no summary, restart recovery, and model switch isolation", func(t *testing.T) {
+		const encCompletedOnly = "enc_only_in_response_completed_blob"
+		srvHandler := NewMockHandler(
+			// Turn 1: reasoning (empty summary, encrypted_content ONLY in response.completed),
+			// commentary assistant message with phase, and function_call — all delivered via response.completed.output.
+			MockStep{
+				Chunks: []MockChunk{
+					{Event: "response.completed", Data: `{"type":"response.completed","response":{"id":"resp_comp_1","model":"gpt-5.3-codex","status":"completed","output":[{"id":"rs_comp_1","type":"reasoning","status":"completed","summary":[],"encrypted_content":"` + encCompletedOnly + `"},{"id":"msg_comp_1","type":"message","role":"assistant","status":"completed","phase":"commentary","content":[{"type":"output_text","text":"Checking workspace."}]},{"id":"fc_comp_1","type":"function_call","status":"completed","call_id":"call_comp_1","name":"run_code","arguments":"{\"code\":\"2+2\"}"}],"usage":{"input_tokens":90,"output_tokens":35,"total_tokens":125}}}`},
+				},
+			},
+			// Turn 2 (after restart recovery on same reasoning model): returns final_answer.
+			MockStep{
+				Chunks: []MockChunk{
+					{Event: "response.completed", Data: `{"type":"response.completed","response":{"id":"resp_comp_2","model":"gpt-5.3-codex","status":"completed","output":[{"id":"msg_comp_2","type":"message","role":"assistant","status":"completed","phase":"final_answer","content":[{"type":"output_text","text":"4"}]}]}}`},
+				},
+			},
+			// Turn 3 (model switch to non-reasoning gpt-4o): must drop incompatible reasoning + phase state.
+			MockStep{
+				Chunks: []MockChunk{
+					{Event: "response.completed", Data: `{"type":"response.completed","response":{"id":"resp_comp_3","model":"gpt-4o","status":"completed","output":[{"id":"msg_comp_3","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"switched ok"}]}]}}`},
+				},
+			},
+		)
+
+		c1, srv := newOpenAIResponsesTestClient(t, srvHandler, "gpt-5.3-codex", "sk-resp-restart")
+		u1 := TextMessage(RoleUser, "What is 2+2?")
+		r1, err := c1.Stream(context.Background(), Request{
+			Messages: []Message{u1},
+			Tools:    []ToolDef{{Name: "run_code"}},
+		}, func(ev Event) error {
+			rawEv, _ := json.Marshal(ev)
+			if strings.Contains(string(rawEv), encCompletedOnly) || strings.Contains(string(rawEv), "commentary") {
+				t.Errorf("provider-private state leaked into public event: %s", rawEv)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("Turn 1 failed: %v", err)
+		}
+		if r1.Thinking != "" || r1.Content != "Checking workspace." || len(r1.ToolCalls) != 1 || r1.ToolCalls[0].ID != "call_comp_1" {
+			t.Fatalf("unexpected Turn 1 response: thinking=%q content=%q calls=%+v", r1.Thinking, r1.Content, r1.ToolCalls)
+		}
+
+		// Cross-protocol filtering strips encrypted_content, phase message_meta, and function_call_meta.
+		for _, target := range []Protocol{ProtocolAnthropic, ProtocolOpenAI} {
+			filtered := r1.Message().FilterForProtocol(target)
+			rawFiltered, _ := json.Marshal(filtered)
+			if strings.Contains(string(rawFiltered), encCompletedOnly) || strings.Contains(string(rawFiltered), "commentary") || strings.Contains(string(rawFiltered), "fc_comp_1") {
+				t.Fatalf("FilterForProtocol(%s) leaked Responses state: %s", target, rawFiltered)
+			}
+		}
+
+		// Persist full history to JSON and reload in a brand-new client (restart recovery).
+		persisted, err := json.Marshal([]Message{
+			u1,
+			r1.Message(),
+			ToolResultMessage("call_comp_1", "run_code", "4", false),
+		})
+		if err != nil {
+			t.Fatalf("marshal persisted history: %v", err)
+		}
+		var reloaded []Message
+		if err := json.Unmarshal(persisted, &reloaded); err != nil {
+			t.Fatalf("unmarshal persisted history: %v", err)
+		}
+
+		cRestarted, err := NewClient(Config{
+			Protocol: ProtocolOpenAIResponses,
+			BaseURL:  srv.URL,
+			Model:    "gpt-5.3-codex",
+			APIKey:   NewSecret("sk-resp-restart"),
+		}, WithHTTPClient(srv.Client()))
+		if err != nil {
+			t.Fatalf("NewClient (restarted): %v", err)
+		}
+
+		r2, err := cRestarted.Stream(context.Background(), Request{
+			Messages: reloaded,
+			Tools:    []ToolDef{{Name: "run_code"}},
+		}, nil)
+		if err != nil {
+			t.Fatalf("Turn 2 (restarted) failed: %v", err)
+		}
+		if r2.Content != "4" {
+			t.Fatalf("Turn 2 content = %q, want 4", r2.Content)
+		}
+
+		// Model switch to reasoning-unsupported gpt-4o using the same persisted history.
+		r3, err := cRestarted.Stream(context.Background(), Request{
+			Model:    "gpt-4o",
+			Messages: reloaded,
+			Tools:    []ToolDef{{Name: "run_code"}},
+		}, nil)
+		if err != nil {
+			t.Fatalf("Turn 3 (model switch to gpt-4o) failed: %v", err)
+		}
+		if r3.Content != "switched ok" {
+			t.Fatalf("Turn 3 content = %q, want switched ok", r3.Content)
+		}
+
+		allRecs := srvHandler.Recorded()
+		if len(allRecs) != 3 {
+			t.Fatalf("recorded %d requests, want 3", len(allRecs))
+		}
+
+		// Inspect Turn 2 actual request JSON: store=false, inline encrypted reasoning, phase=commentary, correlated fc_comp_1.
+		var req2 struct {
+			Store   *bool            `json:"store"`
+			Include []string         `json:"include"`
+			Input   []map[string]any `json:"input"`
+		}
+		if err := json.Unmarshal(allRecs[1].Body, &req2); err != nil {
+			t.Fatalf("unmarshal Turn 2: %v", err)
+		}
+		if req2.Store == nil || *req2.Store {
+			t.Fatalf("Turn 2 store = %v, want false", req2.Store)
+		}
+		if len(req2.Include) != 1 || req2.Include[0] != "reasoning.encrypted_content" {
+			t.Fatalf("Turn 2 include = %v, want [reasoning.encrypted_content]", req2.Include)
+		}
+		if len(req2.Input) != 5 {
+			t.Fatalf("Turn 2 input count = %d, want 5; body=%s", len(req2.Input), allRecs[1].Body)
+		}
+		if req2.Input[1]["type"] != "reasoning" || req2.Input[1]["id"] != "rs_comp_1" || req2.Input[1]["encrypted_content"] != encCompletedOnly {
+			t.Fatalf("Turn 2 input[1] = %+v, want inline reasoning item with encrypted_content", req2.Input[1])
+		}
+		if req2.Input[2]["type"] != "message" || req2.Input[2]["role"] != "assistant" || req2.Input[2]["phase"] != "commentary" {
+			t.Fatalf("Turn 2 input[2] = %+v, want assistant message preserving phase=commentary", req2.Input[2])
+		}
+		if req2.Input[3]["type"] != "function_call" || req2.Input[3]["id"] != "fc_comp_1" || req2.Input[3]["call_id"] != "call_comp_1" {
+			t.Fatalf("Turn 2 input[3] = %+v, want correlated function_call", req2.Input[3])
+		}
+
+		// Inspect Turn 3 (gpt-4o) actual request JSON: incompatible reasoning + phase dropped, portable content preserved.
+		req3Body := string(allRecs[2].Body)
+		if strings.Contains(req3Body, encCompletedOnly) || strings.Contains(req3Body, "rs_comp_1") || strings.Contains(req3Body, `"phase"`) {
+			t.Fatalf("Turn 3 (gpt-4o) carried incompatible reasoning/phase state: %s", req3Body)
+		}
+		var req3 struct {
+			Store     *bool            `json:"store"`
+			Include   []string         `json:"include"`
+			Reasoning map[string]any   `json:"reasoning"`
+			Input     []map[string]any `json:"input"`
+		}
+		if err := json.Unmarshal(allRecs[2].Body, &req3); err != nil {
+			t.Fatalf("unmarshal Turn 3: %v", err)
+		}
+		if req3.Store == nil || *req3.Store || len(req3.Include) != 0 || req3.Reasoning != nil {
+			t.Fatalf("Turn 3 (gpt-4o) unexpected store/include/reasoning: %+v", req3)
+		}
+		if len(req3.Input) != 4 {
+			t.Fatalf("Turn 3 (gpt-4o) input count = %d, want 4 (user, assistant, function_call, function_call_output); body=%s", len(req3.Input), req3Body)
+		}
+	})
+
+	t.Run("encrypted_content and phase in output_item.done with empty text and custom -chat model ID reasoning bridge", func(t *testing.T) {
+		const encDoneOnly = "enc_only_in_output_item_done_no_summary"
+		srvHandler := NewMockHandler(
+			MockStep{
+				Chunks: []MockChunk{
+					{Event: "response.output_item.added", Data: `{"type":"response.output_item.added","output_index":0,"item":{"id":"rs_d1","type":"reasoning","status":"in_progress","summary":[]}}`},
+					{Event: "response.output_item.done", Data: `{"type":"response.output_item.done","output_index":0,"item":{"id":"rs_d1","type":"reasoning","status":"completed","summary":[],"encrypted_content":"` + encDoneOnly + `"}}`},
+					// Empty text message item must not produce a bogus empty assistant message on Turn 2.
+					{Event: "response.output_item.done", Data: `{"type":"response.output_item.done","output_index":1,"item":{"id":"msg_empty","type":"message","role":"assistant","status":"completed","phase":"commentary","content":[{"type":"output_text","text":""}]}}`},
+					{Event: "response.output_item.done", Data: `{"type":"response.output_item.done","output_index":2,"item":{"id":"msg_d1","type":"message","role":"assistant","status":"completed","phase":"commentary","content":[{"type":"output_text","text":"Working"}]}}`},
+					{Event: "response.output_item.done", Data: `{"type":"response.output_item.done","output_index":3,"item":{"id":"fc_d1","type":"function_call","status":"completed","call_id":"call_d1","name":"run_code","arguments":"{\"code\":\"1\"}"}}`},
+					{Event: "response.completed", Data: `{"type":"response.completed","response":{"id":"resp_d1","model":"custom-chat-reasoner","status":"completed"}}`},
+				},
+			},
+			MockStep{
+				Chunks: []MockChunk{
+					{Event: "response.completed", Data: `{"type":"response.completed","response":{"id":"resp_d2","model":"custom-chat-reasoner","status":"completed","output":[{"id":"msg_d2","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok"}]}]}}`},
+				},
+			},
+		)
+
+		// Model name contains "-chat" which Fantasy v0.48.6's built-in regex classifies
+		// as non-reasoning; Doro's protocol-boundary bridge must still send reasoning + include.
+		cCustom, _ := newOpenAIResponsesTestClient(t, srvHandler, "custom-chat-reasoner", "sk-resp-custom-chat")
+		u := TextMessage(RoleUser, "run")
+		r1, err := cCustom.Stream(context.Background(), Request{
+			Effort:   EffortHigh,
+			Messages: []Message{u},
+		}, nil)
+		if err != nil {
+			t.Fatalf("Turn 1 failed: %v", err)
+		}
+		if r1.Thinking != "" || r1.Content != "Working" || len(r1.ToolCalls) != 1 {
+			t.Fatalf("unexpected Turn 1: thinking=%q content=%q calls=%+v", r1.Thinking, r1.Content, r1.ToolCalls)
+		}
+
+		if _, err := cCustom.Stream(context.Background(), Request{
+			Effort: EffortHigh,
+			Messages: []Message{
+				u,
+				r1.Message(),
+				ToolResultMessage("call_d1", "run_code", "1", false),
+			},
+		}, nil); err != nil {
+			t.Fatalf("Turn 2 failed: %v", err)
+		}
+
+		allRecs := srvHandler.Recorded()
+		var sent1, sent2 openAIResponsesRequest
+		_ = json.Unmarshal(allRecs[0].Body, &sent1)
+		_ = json.Unmarshal(allRecs[1].Body, &sent2)
+		if sent1.Store == nil || *sent1.Store || sent1.Reasoning == nil || sent1.Reasoning.Effort != "high" ||
+			len(sent1.Include) != 1 || sent1.Include[0] != "reasoning.encrypted_content" {
+			t.Fatalf("custom -chat model Turn 1 missing store=false/reasoning/include: %+v", sent1)
+		}
+		if sent2.Store == nil || *sent2.Store || len(sent2.Input) != 5 {
+			t.Fatalf("Turn 2 expected store=false and 5 input items (empty text message omitted), got %d: %s", len(sent2.Input), allRecs[1].Body)
+		}
+		if !strings.Contains(string(allRecs[1].Body), encDoneOnly) || !strings.Contains(string(allRecs[1].Body), `"phase":"commentary"`) {
+			t.Fatalf("Turn 2 missing replayed encrypted_content or phase: %s", allRecs[1].Body)
+		}
+	})
 }
 
 func TestOpenAIResponsesEncryptedReasoningOnlyWithoutSummary(t *testing.T) {
@@ -914,6 +1166,255 @@ func TestOpenAIResponsesMissingUsageStaysNilAndZeroPreserved(t *testing.T) {
 		resp2.Usage.TotalTokens != nil || resp2.Usage.CacheWriteTokens != nil {
 		t.Fatalf("unexpected zero-vs-nil usage: %+v", resp2.Usage)
 	}
+
+	t.Run("duplicate terminal events do not double-count usage or duplicate output", func(t *testing.T) {
+		dupHandler := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Event: "response.output_item.added", Data: `{"type":"response.output_item.added","output_index":0,"item":{"id":"rs_dup","type":"reasoning","status":"in_progress","summary":[]}}`},
+				// reasoning_summary_part.added must NOT inject a spurious leading "\n".
+				{Event: "response.reasoning_summary_part.added", Data: `{"type":"response.reasoning_summary_part.added","item_id":"rs_dup","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":""}}`},
+				{Event: "response.reasoning_summary_text.delta", Data: `{"type":"response.reasoning_summary_text.delta","item_id":"rs_dup","output_index":0,"summary_index":0,"delta":"Exact thought"}`},
+				{Event: "response.output_item.done", Data: `{"type":"response.output_item.done","output_index":0,"item":{"id":"rs_dup","type":"reasoning","status":"completed","summary":[{"type":"summary_text","text":"Exact thought"}]}}`},
+				{Event: "response.output_text.delta", Data: `{"type":"response.output_text.delta","item_id":"msg_dup","output_index":1,"content_index":0,"delta":"hi"}`},
+				{Event: "response.completed", Data: `{"type":"response.completed","response":{"id":"resp_dup","model":"gpt-5","status":"completed","usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":40},"output_tokens":20,"output_tokens_details":{"reasoning_tokens":10},"total_tokens":120}}}`},
+				// Duplicate terminal event with inflated numbers and extra output must be ignored.
+				{Event: "response.completed", Data: `{"type":"response.completed","response":{"id":"resp_dup","model":"gpt-5","status":"completed","output":[{"id":"msg_dup2","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"duplicate"}]}],"usage":{"input_tokens":999,"input_tokens_details":{"cached_tokens":500},"output_tokens":888,"total_tokens":1887}}}`},
+			},
+		})
+		dupClient, _ := newOpenAIResponsesTestClient(t, dupHandler, "gpt-5", "sk-resp-dup")
+		var usageEvents, doneEvents int
+		resp, err := dupClient.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "dup")}}, func(ev Event) error {
+			switch ev.Type {
+			case EventUsage:
+				usageEvents++
+			case EventDone:
+				doneEvents++
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("Stream failed: %v", err)
+		}
+		if resp.Thinking != "Exact thought" {
+			t.Fatalf("Thinking = %q, want %q (no spurious leading newline)", resp.Thinking, "Exact thought")
+		}
+		if resp.Content != "hi" {
+			t.Fatalf("Content = %q, want %q", resp.Content, "hi")
+		}
+		if usageEvents != 1 || doneEvents != 1 {
+			t.Fatalf("usageEvents=%d doneEvents=%d, want 1/1", usageEvents, doneEvents)
+		}
+		if resp.Usage.InputTokens == nil || *resp.Usage.InputTokens != 100 ||
+			resp.Usage.CacheReadTokens == nil || *resp.Usage.CacheReadTokens != 40 ||
+			resp.Usage.OutputTokens == nil || *resp.Usage.OutputTokens != 20 ||
+			resp.Usage.ReasoningTokens == nil || *resp.Usage.ReasoningTokens != 10 ||
+			resp.Usage.TotalTokens == nil || *resp.Usage.TotalTokens != 120 {
+			t.Fatalf("duplicate terminal contaminated usage: %+v", resp.Usage)
+		}
+		if ctxIn := resp.Usage.ContextInputTokens(ProtocolOpenAIResponses); ctxIn == nil || *ctxIn != 100 {
+			t.Fatalf("ContextInputTokens = %v, want 100", ctxIn)
+		}
+		if effTot := resp.Usage.EffectiveTotalTokens(ProtocolOpenAIResponses); effTot == nil || *effTot != 120 {
+			t.Fatalf("EffectiveTotalTokens = %v, want 120", effTot)
+		}
+	})
+
+	t.Run("single-prefix BaseURL resolution and zero hidden SDK retries", func(t *testing.T) {
+		okStep := MockStep{
+			Chunks: []MockChunk{
+				{Event: "response.completed", Data: `{"type":"response.completed","response":{"id":"resp_ep","model":"gpt-5","status":"completed","output":[{"id":"msg_ep","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok"}]}]}}`},
+			},
+		}
+		prefixCases := []struct {
+			suffix   string
+			wantPath string
+		}{
+			{"", "/v1/responses"},
+			{"/v1", "/v1/responses"},
+			{"/v1/responses", "/v1/responses"},
+			{"/responses", "/responses"},
+			{"/custom/gw", "/custom/gw/v1/responses"},
+			{"/custom/gw/v1", "/custom/gw/v1/responses"},
+			{"/custom/gw/responses", "/custom/gw/responses"},
+		}
+		for _, tc := range prefixCases {
+			h := NewMockHandler(okStep)
+			srv := httptest.NewServer(h)
+			c, err := NewClient(Config{
+				Protocol: ProtocolOpenAIResponses,
+				BaseURL:  srv.URL + tc.suffix,
+				Model:    "gpt-5",
+				APIKey:   NewSecret("sk-resp-prefix"),
+			}, WithHTTPClient(srv.Client()))
+			if err != nil {
+				srv.Close()
+				t.Fatalf("NewClient(%q): %v", tc.suffix, err)
+			}
+			_, err = c.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "hi")}}, nil)
+			srv.Close()
+			if err != nil {
+				t.Fatalf("Stream(%q): %v", tc.suffix, err)
+			}
+			recs := h.Recorded()
+			if len(recs) != 1 || recs[0].Path != tc.wantPath {
+				t.Fatalf("suffix %q: got path=%q count=%d, want %q/1", tc.suffix, recs[0].Path, len(recs), tc.wantPath)
+			}
+		}
+
+		for _, status := range []int{http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusServiceUnavailable} {
+			h := NewMockHandler(MockStep{
+				StatusCode: status,
+				Body:       `{"error":{"type":"server_error","message":"busy"}}`,
+			})
+			c, _ := newOpenAIResponsesTestClient(t, h, "gpt-5", "sk-resp-no-retry")
+			if _, err := c.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "hi")}}, nil); err == nil {
+				t.Fatalf("expected error for HTTP %d", status)
+			}
+			if got := len(h.Recorded()); got != 1 {
+				t.Fatalf("HTTP %d triggered %d requests, want exactly 1 (zero hidden SDK retries)", status, got)
+			}
+		}
+	})
+
+	t.Run("top-level null error field and keep-alive post-completed stream do not fail or hang", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			_, _ = w.Write([]byte("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"error\":null,\"item_id\":\"msg_ka\",\"output_index\":0,\"content_index\":0,\"delta\":\"hello\"}\n\n"))
+			_, _ = w.Write([]byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"error\":null,\"response\":{\"id\":\"resp_ka\",\"model\":\"gpt-5\",\"status\":\"completed\",\"usage\":{\"input_tokens\":12,\"output_tokens\":3}}}\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			// Simulate a keep-alive proxy holding the connection open after response.completed.
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+		}))
+		defer srv.Close()
+
+		c, err := NewClient(Config{
+			Protocol: ProtocolOpenAIResponses,
+			BaseURL:  srv.URL,
+			Model:    "gpt-5",
+			APIKey:   NewSecret("sk-resp-ka"),
+		}, WithHTTPClient(srv.Client()))
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		start := time.Now()
+		resp, err := c.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "hi")}}, nil)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("Stream failed on null-error / keep-alive stream: %v", err)
+		}
+		if resp.Content != "hello" || resp.Usage.InputTokens == nil || *resp.Usage.InputTokens != 12 {
+			t.Fatalf("unexpected response: content=%q usage=%+v", resp.Content, resp.Usage)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("keep-alive stream hung for %s after response.completed", elapsed)
+		}
+	})
+
+	t.Run("incomplete terminal with already-completed function_call rejects atomically with zero ToolCallReady", func(t *testing.T) {
+		incHandler := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Event: "response.output_item.added", Data: `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_done","type":"function_call","status":"in_progress","call_id":"call_done","name":"run_code","arguments":""}}`},
+				{Event: "response.function_call_arguments.delta", Data: `{"type":"response.function_call_arguments.delta","item_id":"fc_done","output_index":0,"delta":"{\"code\":\"1\"}"}`},
+				{Event: "response.output_item.done", Data: `{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_done","type":"function_call","status":"completed","call_id":"call_done","name":"run_code","arguments":"{\"code\":\"1\"}"}}`},
+				{Event: "response.incomplete", Data: `{"type":"response.incomplete","response":{"id":"resp_inc_done","model":"gpt-5","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}`},
+			},
+		})
+		incClient, _ := newOpenAIResponsesTestClient(t, incHandler, "gpt-5", "sk-resp-inc-done")
+		var readyCount int
+		_, err := incClient.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "run")}}, func(ev Event) error {
+			if ev.Type == EventToolCallReady {
+				readyCount++
+			}
+			return nil
+		})
+		if err == nil || ErrorKindOf(err) != ErrKindInvalidToolArgs || readyCount != 0 {
+			t.Fatalf("expected ErrKindInvalidToolArgs with 0 ToolCallReady on response.incomplete, got err=%v ready=%d", err, readyCount)
+		}
+	})
+
+	t.Run("ambient SDK env vars do not leak headers into Responses requests", func(t *testing.T) {
+		t.Setenv("OPENAI_ORG_ID", "org-ambient-leak")
+		t.Setenv("OPENAI_PROJECT_ID", "proj-ambient-leak")
+		t.Setenv("OPENAI_API_KEY", "sk-ambient-wrong")
+		t.Setenv("OPENAI_CUSTOM_HEADERS", "X-Ambient-Leak: leaked\n")
+
+		var gotAuth, gotOrg, gotProj, gotCustom string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotAuth = r.Header.Get("Authorization")
+			gotOrg = r.Header.Get("Openai-Organization")
+			gotProj = r.Header.Get("Openai-Project")
+			gotCustom = r.Header.Get("X-Ambient-Leak")
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_env\",\"model\":\"gpt-5\",\"status\":\"completed\",\"output\":[{\"id\":\"msg_e\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"isolated\"}]}]}}\n\n"))
+		}))
+		defer srv.Close()
+
+		c, err := NewClient(Config{
+			Protocol: ProtocolOpenAIResponses,
+			BaseURL:  srv.URL,
+			Model:    "gpt-5",
+			APIKey:   NewSecret("sk-explicit-responses-key"),
+		}, WithHTTPClient(srv.Client()))
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		resp, err := c.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "hi")}}, nil)
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		if resp.Content != "isolated" {
+			t.Fatalf("Content = %q, want isolated", resp.Content)
+		}
+		if gotAuth != "Bearer sk-explicit-responses-key" || gotOrg != "" || gotProj != "" || gotCustom != "" {
+			t.Fatalf("ambient headers leaked: auth=%q org=%q proj=%q custom=%q", gotAuth, gotOrg, gotProj, gotCustom)
+		}
+	})
+
+	t.Run("WithCapabilitiesResolver override enables reasoning on gpt-4-prefixed custom model", func(t *testing.T) {
+		ovHandler := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Event: "response.completed", Data: `{"type":"response.completed","response":{"id":"resp_ov","model":"gpt-4-custom-reasoner","status":"completed","output":[{"id":"msg_ov","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok"}]}]}}`},
+			},
+		})
+		srv := httptest.NewServer(ovHandler)
+		defer srv.Close()
+
+		c, err := NewClient(Config{
+			Protocol: ProtocolOpenAIResponses,
+			BaseURL:  srv.URL,
+			Model:    "gpt-4-custom-reasoner",
+			APIKey:   NewSecret("sk-resp-ov"),
+		}, WithHTTPClient(srv.Client()), WithCapabilitiesResolver(func(model string) Capabilities {
+			if model == "gpt-4-custom-reasoner" {
+				return Capabilities{Reasoning: CapabilitySupported}
+			}
+			return Capabilities{}
+		}))
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		if _, err := c.Stream(context.Background(), Request{
+			Effort:   EffortMedium,
+			Messages: []Message{TextMessage(RoleUser, "think")},
+		}, nil); err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		var sent openAIResponsesRequest
+		if err := json.Unmarshal(ovHandler.Recorded()[0].Body, &sent); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if sent.Store == nil || *sent.Store || sent.Reasoning == nil || sent.Reasoning.Effort != "medium" ||
+			len(sent.Include) != 1 || sent.Include[0] != "reasoning.encrypted_content" {
+			t.Fatalf("gpt-4-custom-reasoner with Reasoning override missing store=false/reasoning/include: %+v", sent)
+		}
+	})
 }
 
 func TestOpenAIResponsesStreamRetryDiscardAndRebuild(t *testing.T) {

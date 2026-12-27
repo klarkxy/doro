@@ -274,12 +274,8 @@ func classifyHTTPError(proto Protocol, resp *http.Response, secret string) error
 		// 2xx application/json is never a transient network failure by itself;
 		// classify from the parsed error envelope and default to non-retryable stream error.
 		switch proto {
-		case ProtocolAnthropic:
+		case ProtocolAnthropic, ProtocolOpenAI, ProtocolOpenAIResponses:
 			kind = classifyProviderEventError(errCode, errType, topCode, topType)
-		case ProtocolOpenAI:
-			kind = classifyProviderEventError(errCode, errType, topCode, topType)
-		case ProtocolOpenAIResponses:
-			kind = classifyOpenAIResponsesEventError(errCode, errType, topCode, topType)
 		default:
 			kind = ErrKindStream
 		}

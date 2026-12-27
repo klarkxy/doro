@@ -316,11 +316,21 @@ func (*submitCloseCause) Unwrap() error { return context.Canceled }
 // A custom VM may report cancellation only in Result. Preserve its typed
 // error when present, and never infer failure solely from a canceled context.
 func interruptedSubmitError(by error, res mode.Result, err error) error {
-	if err == nil {
-		status := res.Status
-		if status == "" && res.Error != nil {
-			status = res.Error.Status
+	status := res.Status
+	if status == "" && res.Error != nil {
+		status = res.Error.Status
+	}
+	// The runtime fixes the outcome before invoking TurnEventEnd. A close
+	// in that callback cancels the host context, not the completed evaluation.
+	switch status {
+	case mode.StatusTimeout, mode.StatusRuntimeError, mode.StatusSyntaxError, mode.StatusInvalidInput, mode.StatusBusy:
+		if err == nil {
+			return nil
 		}
+		return errors.Join(by, err)
+	}
+
+	if err == nil {
 		switch status {
 		case mode.StatusCanceled:
 			err = mode.ErrCanceled
@@ -333,14 +343,16 @@ func interruptedSubmitError(by error, res mode.Result, err error) error {
 		}
 		if res.Error != nil {
 			// A custom VM need not repeat Result.Status in Error.Status.
-			if errors.Is(res.Error, err) {
+			if res.Error.Status == status {
 				err = res.Error
 			} else {
 				err = errors.Join(err, res.Error)
 			}
 		}
 	}
-	if errors.Is(err, mode.ErrClosed) {
+	// Leave arbitrary Is and Unwrap methods to the caller. Even after
+	// releasing busy, a reentrant Close would wait for this Submit.
+	if err == mode.ErrClosed || (res.Error != nil && err == res.Error && res.Error.Status == mode.StatusClosed) {
 		return errors.Join(by, err)
 	}
 	return errors.Join(by, mode.ErrClosed, err)
@@ -358,8 +370,8 @@ func interruptedSubmitError(by error, res mode.Result, err error) error {
 // If the session is already busy with another foreground turn, Submit returns ErrSessionBusy.
 // If all MaxHotVMs slots are simultaneously busy executing foreground turns and a new VM
 // is required, Submit returns a retryable *PoolBusyError wrapping ErrPoolBusy.
-// If CloseSession or Close cancels a running turn first, a VM error or
-// structured cancellation matches ErrSessionClosed or ErrHostClosed,
+// If CloseSession or Close cancels a running turn first, an interruption
+// or an unclassified VM error matches ErrSessionClosed or ErrHostClosed,
 // mode.ErrClosed, and the original VM error. A close during finalization
 // adds only the host marker to an existing error. It does not reclassify
 // a caller cancellation or turn a successful evaluation into a failure.
@@ -644,7 +656,6 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 		finalState = s.state
 	})
 
-	// Inspect custom error chains only after releasing the busy slot.
 	if canceledBy != nil {
 		submitErr = interruptedSubmitError(canceledBy, res, submitErr)
 	} else if closingBy != nil && !callerCanceled && submitErr != nil {

@@ -112,3 +112,75 @@ func TestSampledNestedKeyKeepsSnapshot(t *testing.T) {
 		})
 	}
 }
+
+func TestSampledMixedArrayAfterReservation(t *testing.T) {
+	const limit = 64
+	for _, tc := range []struct{ member, want string }{
+		{"undefined", "undefined"},
+		{"1n", "1n"},
+		{"/ok/i", "/ok/i"},
+		{"[undefined]", "[ undefined ]"},
+		{"{a:1n}", "{ a: 1n }"},
+	} {
+		t.Run(tc.member, func(t *testing.T) {
+			calls := 0
+			r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, MaxResultBytes: limit, Redact: func(s string) string {
+				if s == strings.Repeat("x", 56) {
+					calls++
+					if calls == 1 {
+						return "*"
+					}
+				}
+				return s
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			got := mustEval(t, r, `["x".repeat(56),`+tc.member+`,2,3,"end"]`, nil)
+			if calls != 1 || !got.Preview || got.Truncated || got.Coverage.Kind != "" ||
+				got.Value != `[ "*", `+tc.want+`, 2, 3, "end" ]` {
+				t.Fatalf("masks=%d result=%+v", calls, got)
+			}
+		})
+	}
+}
+
+func TestSampledReservationStillSkipsGetters(t *testing.T) {
+	for _, tail := range []string{"2,3", "2,undefined"} {
+		calls := 0
+		r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, MaxResultBytes: 64, Redact: func(s string) string {
+			if s == strings.Repeat("x", 56) {
+				calls++
+			}
+			return s
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := mustEval(t, r, `let reads=0; const rows=["x".repeat(56),0,`+tail+`,"end"];
+			Object.defineProperty(rows,"1",{get(){reads++;return 7}}); rows`, nil)
+		reads := mustEval(t, r, "reads", nil).Value
+		r.Close()
+		if calls != 1 || reads != int64(0) || !got.Truncated || got.Coverage.Total != 5 {
+			t.Fatalf("tail=%s calls=%d reads=%v result=%+v", tail, calls, reads, got)
+		}
+	}
+}
+
+func TestSampledReservationKeepsJSONCoverage(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, MaxResultBytes: 64, Redact: func(s string) string {
+		if s == strings.Repeat("x", 56) {
+			return "*"
+		}
+		return s
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got := mustEval(t, r, `["x".repeat(56),1,2,3,"end"]`, nil)
+	if !got.Truncated || got.Coverage.Total != 5 || got.Value != `["*",{"omitted":3},"end"]` {
+		t.Fatalf("oversized JSON lost structured coverage: %+v", got)
+	}
+}

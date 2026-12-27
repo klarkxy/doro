@@ -129,34 +129,7 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 		}
 	}
 
-	if r.samplePreviews && st.oversized {
-		if js, ok := v.(goja.String); ok {
-			return r.textPreview(js, maxBytes)
-		}
-		if sample, ok := p.structuredPreview(v, maxBytes); ok {
-			return sample
-		}
-	}
-	preview, trunc := p.formatPreview(v, maxBytes)
-	if r.samplePreviews && trunc && !st.oversized {
-		// A non-JSON member may have stopped preflight before the
-		// formatter encountered a size or depth limit.
-		if sample, ok := p.structuredPreview(v, maxBytes); ok {
-			return sample
-		}
-	}
-	if st.oversized && !trunc {
-		if !r.samplePreviews {
-			preview = forceTruncateUTF8(preview, maxBytes)
-		}
-		trunc = true
-	}
-	return ExecResult{
-		HasResult: true,
-		Value:     preview,
-		Preview:   true,
-		Truncated: trunc,
-	}
+	return st.preview(v)
 }
 
 type jsonResultState struct {
@@ -167,6 +140,7 @@ type jsonResultState struct {
 	maxBytes         int
 	usedBytes        int
 	oversized        bool
+	tryMixed         bool
 	needsMarshal     bool
 	visiting         map[*goja.Object]struct{}
 }
@@ -354,6 +328,7 @@ func (s *jsonResultState) convertObject(obj *goja.Object, depth int) (any, bool)
 			}
 			elem, ok := s.convertField(obj, key, elemVal, depth+1)
 			if !ok {
+				s.checkMixedArray(elemVal, i, n)
 				s.rememberPrefix(obj, previewPrefix{items: arr, total: rawLen, stoppedAt: key, value: elemVal})
 				return nil, false
 			}
@@ -429,13 +404,13 @@ type previewFormatter struct {
 	maxBytes  int
 	truncated bool
 	omitted   bool
+	mixed     bool
 	regexps   map[*goja.Object]string
 	buf       strings.Builder
 }
 
-func (p *resultSampler) formatPreview(v goja.Value, maxBytes int) (string, bool) {
-	r := p.rt
-	f := &previewFormatter{resultSampler: p, maxBytes: maxBytes}
+func (f *previewFormatter) formatPreview(v goja.Value) (string, bool) {
+	r, maxBytes := f.rt, f.maxBytes
 	f.writeValue(v, 0)
 	s := f.buf.String()
 	if r.redact != nil {
@@ -574,6 +549,7 @@ func (f *previewFormatter) writeValue(v goja.Value, depth int) {
 		return
 	}
 	if v == nil || goja.IsUndefined(v) {
+		f.mixed = true
 		f.writeStr("undefined")
 		return
 	}
@@ -582,10 +558,12 @@ func (f *previewFormatter) writeValue(v goja.Value, depth int) {
 		return
 	}
 	if goja.IsBigInt(v) {
+		f.mixed = true
 		f.writeStr(safeValueString(v) + "n")
 		return
 	}
 	if sym, isSym := v.(*goja.Symbol); isSym {
+		f.mixed = true
 		desc := sym.String()
 		if desc == "" {
 			f.writeStr("Symbol()")
@@ -632,10 +610,12 @@ func (f *previewFormatter) writeValue(v goja.Value, depth int) {
 	}
 	if goja.IsNumber(v) {
 		if goja.IsNaN(v) {
+			f.mixed = true
 			f.writeStr("NaN")
 			return
 		}
 		if goja.IsInfinity(v) {
+			f.mixed = true
 			f.writeStr(safeValueString(v))
 			return
 		}
@@ -704,10 +684,12 @@ func (f *previewFormatter) writeFieldValue(obj *goja.Object, key string, v goja.
 
 func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
 	if f.rt.samplePreviews && isJSProxy(obj) {
+		f.mixed = true
 		f.writeStr("[Proxy]")
 		return
 	}
 	if _, isFn := goja.AssertFunction(obj); isFn {
+		f.mixed = true
 		name := ""
 		if f.rt.samplePreviews {
 			name = f.rt.safeFuncName(f.vm, obj)
@@ -723,11 +705,16 @@ func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
 	}
 
 	if et := obj.ExportType(); et != nil && et.String() == "*goja.Promise" {
+		f.mixed = true
 		f.writeStr("[Promise]")
 		return
 	}
 
 	proto := obj.Prototype()
+	cls := obj.ClassName()
+	if cls != "Array" && (cls != "Object" || proto != nil && proto != f.rt.objectProto) {
+		f.mixed = true
+	}
 	if proto != nil && f.rt.mapProto != nil && proto.SameAs(f.rt.mapProto) {
 		f.writeCollection(obj, depth, true)
 		return
@@ -737,7 +724,6 @@ func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
 		return
 	}
 
-	cls := obj.ClassName()
 	switch cls {
 	case "Date":
 		if f.rt.dateToISO != nil {

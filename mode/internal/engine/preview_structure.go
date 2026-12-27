@@ -611,3 +611,44 @@ func (p *resultSampler) ambiguousKey(obj *goja.Object, key string, keys []string
 	}
 	return duplicates[key] || !p.rt.safeOwnPropDesc(p.vm, obj, key).enumerable
 }
+
+// Retry the mixed formatter only when reserving later array slots stopped
+// a string that previously fit. It reads data descriptors, never more getters.
+func (s *jsonResultState) checkMixedArray(value goja.Value, i, n int) {
+	js, ok := value.(goja.String)
+	if !ok || !s.samplePreviews || !s.oversized || s.sampler.rt.redact == nil || i+1 >= n || n > maxPreviewItems {
+		return
+	}
+	// Each following slot holds one digit and its comma. The current
+	// string still needs its two quotes.
+	room := s.maxBytes - s.usedBytes + 2*(n-i-1) - 2
+	_, s.tryMixed = fitJSString(js, s.directStringType, room)
+}
+
+// Keep structured coverage for oversized JSON. Only a complete mixed
+// rendering (including nested non-JSON members) can supersede the sample.
+func (s *jsonResultState) preview(v goja.Value) ExecResult {
+	p, limit := s.sampler, s.maxBytes
+	if s.samplePreviews && s.oversized && !s.tryMixed {
+		if js, ok := v.(goja.String); ok {
+			return p.rt.textPreview(js, limit)
+		}
+		if sample, ok := p.structuredPreview(v, limit); ok {
+			return sample
+		}
+	}
+	f := previewFormatter{resultSampler: p, maxBytes: limit}
+	text, trunc := f.formatPreview(v)
+	if s.samplePreviews && (trunc || s.tryMixed && !f.mixed) {
+		if sample, ok := p.structuredPreview(v, limit); ok {
+			return sample
+		}
+	}
+	if s.oversized && !trunc && !(s.tryMixed && f.mixed) {
+		if !s.samplePreviews {
+			text = forceTruncateUTF8(text, limit)
+		}
+		trunc = true
+	}
+	return ExecResult{HasResult: true, Value: text, Preview: true, Truncated: trunc}
+}

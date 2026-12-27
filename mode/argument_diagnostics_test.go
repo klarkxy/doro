@@ -292,3 +292,41 @@ func TestArgumentHelpAfterInputDocEviction(t *testing.T) {
 		}
 	}
 }
+
+func TestForwardedArgumentRespectsSessionRedaction(t *testing.T) {
+	const secret = "9876543210123456"
+	res, forwarded := mode.Run(t.Context(), mode.Options{
+		Redact: func(s string) string { return strings.ReplaceAll(s, secret, "[hidden]") },
+	}, mode.Request{Code: "1", Inputs: map[string]any{"private": int64(9876543210123456)}})
+	var detail *engine.InputError
+	if !errors.Is(forwarded, mode.ErrInvalidInput) || !errors.As(forwarded, &detail) ||
+		!strings.Contains(detail.Message, secret) || !strings.Contains(forwarded.Error(), "[hidden]") {
+		t.Fatalf("expected a redacted session error wrapping an input failure: %v", forwarded)
+	}
+	for name, failure := range map[string]error{
+		"session":       forwarded,
+		"wrapped cause": fmt.Errorf("validation: %w", res.Error.Cause),
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := catalogSession(t, nil)
+			fn := mode.NewHostFunc(mode.HostFuncOptions{
+				Name: "check", ValidateArgs: func([]any) error { return failure },
+			}, func(context.Context, []any) (any, error) { return nil, nil })
+			req := mode.Request{Code: "try { await inputs.fn() } catch (e) { return String(e) }", Inputs: map[string]any{"fn": fn}}
+			caught, err := s.Submit(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Code = "await inputs.fn()"
+			failed, err := s.Submit(t.Context(), req)
+			if !errors.Is(err, mode.ErrRuntime) || failed.Error == nil {
+				t.Fatalf("expected argument error: %v", err)
+			}
+			for _, msg := range []string{caught.Value.(string), failed.Error.Message, catalogEval(t, s, "String(_error)").(string)} {
+				if strings.Contains(msg, secret) || strings.Contains(msg, "private") || !strings.Contains(msg, "[hidden]") {
+					t.Errorf("diagnostic lost redaction or exposed a path: %q", msg)
+				}
+			}
+		})
+	}
+}

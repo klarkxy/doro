@@ -32,12 +32,16 @@ func (s *jsExtractState) fail(cause error, path valuePath, msg string) error {
 // Keep the full path on InputError for the host. Object keys in JS arguments
 // may themselves be private paths or credentials, so only show indices in JS.
 func argumentMessage(err error) string {
+	// An outer error may already have redacted the message (for example,
+	// when forwarding another session's failure). Only shorten paths in
+	// its public text. Never rebuild the message from the private cause.
+	msg := err.Error()
 	var detail *InputError
-	if errors.As(err, &detail) && detail.Path != "" {
+	if errors.As(err, &detail) && detail != nil && detail.Path != "" {
 		indices, _, _ := strings.Cut(detail.Path, ".")
-		return trimToUTF8Bytes(indices, 64) + ": " + detail.Message
+		msg = strings.ReplaceAll(msg, detail.Path+": ", trimToUTF8Bytes(indices, 64)+": ")
 	}
-	return err.Error()
+	return msg
 }
 
 // Goja makes the GoError's value and its exported methods callable from JS.

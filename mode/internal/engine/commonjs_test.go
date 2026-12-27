@@ -91,9 +91,9 @@ func TestCommonJS_TwoLevelDepsCacheReuseAndExports(t *testing.T) {
 	}
 	extra := m1["noExtraProps"].(map[string]any)
 	for k, v := range extra {
-		if k == "list" || k == "available" {
+		if k == "list" || k == "available" || k == "reload" {
 			if v != "function" {
-				t.Errorf("require.%s should be function (#76/#87), got %v", k, v)
+				t.Errorf("require.%s should be function, got %v", k, v)
 			}
 			continue
 		}

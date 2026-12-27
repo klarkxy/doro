@@ -75,6 +75,7 @@ func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 	b.WriteString("  - sleep(ms): async Promise delay honoring soft-interrupt cancellation\n")
 	b.WriteString("  - exit([code]): stop current turn and signal exit to host frontend\n")
 	b.WriteString("  - require(name), require.list(), require.available(): CommonJS modules\n")
+	b.WriteString("  - require.reload(name): replace one loaded local module in this window on success, keeping old references\n")
 	b.WriteString("  - _, _error, _n: last result, last error, and turn n result history\n")
 
 	// 4. User top-level globals & history
@@ -142,12 +143,17 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 				return joinHelp(fmt.Sprintf("module %q (package, %s): %s", name, status, pkg.Description), pkg.Help.Detail)
 			}
 			if mod, ok := r.modLoader.lookupLoadedPackage(name); ok && mod.moduleObj != nil {
-				if expVal, ok := safeGetProp(mod.moduleObj, "exports"); ok && expVal != nil {
-					if expObj, ok := expVal.(*goja.Object); ok {
-						return r.formatLoadedModuleHelp(vm, expObj, moduleDoc{Name: name})
-					}
-					return fmt.Sprintf("module %q (package, loaded): %s", name, r.safeTypeSummary(vm, expVal))
+				exp := r.safeOwnPropDesc(vm, mod.moduleObj, "exports")
+				switch {
+				case exp.readErr != nil || !exp.exists:
+					return fmt.Sprintf("module %q (package, loaded): [Unreadable]", name)
+				case exp.isAccessor:
+					return fmt.Sprintf("module %q (package, loaded): %s", name, exp.accessorLabel)
 				}
+				if obj, ok := exp.value.(*goja.Object); ok {
+					return r.formatLoadedModuleHelp(vm, obj, moduleDoc{Name: name}, "package, loaded")
+				}
+				return fmt.Sprintf("module %q (package, loaded): %s", name, r.safeTypeSummary(vm, exp.value))
 			}
 			for _, info := range r.modLoader.listAvailableInfos() {
 				if info.Name == name {
@@ -156,7 +162,7 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 			}
 		}
 		if obj := r.helpGlobal(vm, name); obj != nil {
-			return r.formatLoadedModuleHelp(vm, obj, r.modDocs[obj])
+			return r.formatLoadedModuleHelp(vm, obj, r.modDocs[obj], "global")
 		}
 		return fmt.Sprintf("string(%d): %s", len(text), strconv.Quote(trimToUTF8Bytes(text, 256)))
 	}
@@ -175,7 +181,7 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 		if mdoc.Global && !r.globalAttached(mdoc.Name) {
 			return "Host global is not attached."
 		}
-		return r.formatLoadedModuleHelp(vm, obj, mdoc)
+		return r.formatLoadedModuleHelp(vm, obj, mdoc, "native")
 	}
 
 	// Generic bounded trap-free & getter-free inspection.
@@ -261,12 +267,12 @@ func (r *Runtime) formatNativeModuleSpecHelp(nm *modules.NativeModule) string {
 	return out
 }
 
-func (r *Runtime) formatLoadedModuleHelp(vm *goja.Runtime, obj *goja.Object, mdoc moduleDoc) string {
+func (r *Runtime) formatLoadedModuleHelp(vm *goja.Runtime, obj *goja.Object, mdoc moduleDoc, kind string) string {
 	var b strings.Builder
 	if mdoc.Global {
 		b.WriteString("global " + mdoc.Name)
 	} else {
-		b.WriteString(fmt.Sprintf("module %q (native)", mdoc.Name))
+		b.WriteString(fmt.Sprintf("module %q (%s)", mdoc.Name, kind))
 	}
 	if mdoc.Description != "" {
 		b.WriteString(": " + mdoc.Description)

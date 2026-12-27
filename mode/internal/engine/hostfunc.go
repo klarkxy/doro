@@ -229,7 +229,7 @@ func IsBackgroundHostCall(ctx context.Context) bool {
 	return v
 }
 
-func (r *Runtime) deriveCallContext() (context.Context, *evalScope, func()) {
+func (r *Runtime) deriveCallContext(candidate *evalScope) (context.Context, *evalScope, func()) {
 	var (
 		parent     context.Context
 		ownerScope *evalScope
@@ -268,13 +268,14 @@ func (r *Runtime) deriveCallContext() (context.Context, *evalScope, func()) {
 	if r.baseCtx != nil && parent != r.baseCtx {
 		stopAfter = context.AfterFunc(r.baseCtx, cancel)
 	}
-	var unregHost func()
-	if ownerScope != nil {
-		unregHost = ownerScope.registerHostCancel(cancel)
-	}
+	unregHost := ownerScope.registerHostCancel(cancel)
+	unregCandidate := candidate.registerHostCancel(cancel)
 	cleanup := func() {
 		if unregHost != nil {
 			unregHost()
+		}
+		if unregCandidate != nil {
+			unregCandidate()
 		}
 		if stopAfter != nil {
 			stopAfter()
@@ -378,11 +379,22 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 		err = safeHostError(err)
 		if errors.Is(err, ErrInvalidArgument) {
 			msg := r.argumentDiagnostic(hf, name, "failed", err, fnObj)
-			return newHostFailure(vm, msg, err)
+			return r.newHostFailure(vm, msg, err)
 		}
-		return newGoError(vm, fmt.Errorf("host function %q failed: %w", name, err))
+		wrapped := fmt.Errorf("host function %q failed: %w", name, err)
+		var resolution *moduleResolutionCause
+		if errors.As(err, &resolution) {
+			return r.newGoError(vm, &moduleResolutionError{message: wrapped.Error(), cause: wrapped})
+		}
+		return r.newGoError(vm, wrapped)
 	}
 	fnVal := vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		if !hf.sync && r.loop.reloadAborted() {
+			// As with a canceled in-flight call, leave the Promise pending.
+			// No handler, dispatch accounting or settlement is needed.
+			promise, _, _ := vm.NewPromise()
+			return vm.ToValue(promise)
+		}
 		args, valErr := extractJSArgs(vm, r.objectProto, call.Arguments, r.inputLimits)
 		if !r.loop.IsBackgroundExecution() {
 			if scope := r.getScope(r.loop.CurrentExecScope()); scope != nil && scope.exitRequested.Load() {
@@ -405,7 +417,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 		}
 
 		if hf.sync {
-			callCtx, ownerScope, cleanup := r.deriveCallContext()
+			callCtx, ownerScope, cleanup := r.deriveCallContext(nil)
 			defer cleanup()
 			callCtx = context.WithValue(callCtx, syncHostCallKey{}, true)
 
@@ -428,7 +440,11 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 		// in a goroutine, validate return value off-loop, and settle back via RunWithScope
 		// (skipping settlement if the owning turn was soft-interrupted).
 		promise, resolve, reject := vm.NewPromise()
-		callCtx, ownerScope, cleanup := r.deriveCallContext()
+		var candidate *evalScope
+		if r.modLoader != nil && r.modLoader.reload != nil {
+			candidate = r.modLoader.reload.calls
+		}
+		callCtx, ownerScope, cleanup := r.deriveCallContext(candidate)
 		if hf.captureContext != nil {
 			captured, err := decorateHostContext(callCtx, hf.captureContext)
 			if err != nil {
@@ -442,16 +458,20 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 		if ownerScope != nil {
 			ownerSeq = ownerScope.scopeID
 		}
+		aborted := func() bool {
+			return (ownerScope != nil && ownerScope.aborted.Load()) || (candidate != nil && candidate.aborted.Load())
+		}
 		scheduleSettle := func(fn func(*goja.Runtime)) {
-			if ownerScope != nil && ownerScope.aborted.Load() {
+			if aborted() {
 				return
 			}
+			// The handler may finish and enqueue its result before initialization throws.
 			wrapped := func(vm *goja.Runtime) {
 				// The context can be canceled before the watcher marks the
 				// foreground scope aborted. Do not resume its JS in that gap.
 				// A completed submission may still have a saved Promise.
-				if ownerScope != nil && (ownerScope.aborted.Load() ||
-					(!ownerScope.outcomeSent.Load() && ownerScope.ctx.Err() != nil)) {
+				if aborted() || (ownerScope != nil &&
+					!ownerScope.outcomeSent.Load() && ownerScope.ctx.Err() != nil) {
 					return
 				}
 				fn(vm)
@@ -464,6 +484,9 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 		}
 		go func() {
 			defer cleanup()
+			if candidate != nil && candidate.aborted.Load() {
+				return
+			}
 
 			res, err := invokeHostHandler(callCtx, hf, args)
 			if err != nil {

@@ -629,7 +629,7 @@ func (l *dirSourceLoader) relativeLink(dest string) (string, error) {
 // Never propagate OS errors or guard configuration (including absolute paths)
 // to the VM. A denied read is terminal, not a reason to try the other layout.
 func deniedModuleRead(virtualPath string) error {
-	return fmt.Errorf("%w: access denied reading module %q", mode.ErrInvalidSpecifier, virtualPath)
+	return fmt.Errorf("%w: %q", mode.ErrModuleAccessDenied, virtualPath)
 }
 
 func readModuleFile(root *os.Root, target string, info os.FileInfo, virtualPath string, read moduleRead) ([]byte, error) {

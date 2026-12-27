@@ -215,7 +215,7 @@ return report.slice(0, 5)
 | `require(name)` | v0.1 | 按宿主登记模块同步取得模块，加载成功后在本活 VM 内复用实例 |
 | `require.resolve(name)` | 后续扩展 | 查询可见的来源身份；不得泄露宿主私有路径 |
 | `require.list()`、`require.available()` | v0.1 | 分别列出已加载和当前可直接加载的包 |
-| `require.reload(name)` | 后续扩展 | 显式重新初始化当前目标。成功后更新本窗口缓存，失败保留旧实例。不递归更新，不自动升版 |
+| `require.reload(name)` | v0.1 本地模块 | 同步重载已从 `--modules-dir` 加载的单个目标，返回新导出。成功只替换当前窗口的缓存，旧引用和已缓存的依赖继续可用。失败抛错并保留旧实例，不自动重试。外部副作用无法回滚。见[重载说明与可运行示例](examples/reload.md) |
 | `require.dependencies()` | 后续扩展 | 读取已解析版本摘要。完整依赖锁的持久化由宿主负责 |
 | `require("npm")` | 后续扩展 | 提供异步的 `search`、`info`、`versions`、`readme`、`install`，来源为配置的 Registry |
 

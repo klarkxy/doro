@@ -122,13 +122,6 @@ func TestMissingAndFailedSourceAreNotRetried(t *testing.T) {
 func TestExplicitReload(t *testing.T) {
 	lib := sample.Bundled()
 	reg := mode.NewStaticRegistry(lib)
-	// The original v0.1 baseline predates #157. Once the public registry
-	// supports origins, a missing or broken require.reload must fail this test.
-	if _, ok := any(reg).(interface {
-		LoadSourceWithOrigin(string) ([]byte, string, error)
-	}); !ok {
-		t.Skip("requires #157 origin-aware registry")
-	}
 	a, b := openWindow(t, reg), openWindow(t, reg)
 	data := sample.Articles()
 	check(t, a, load+run, params(data[0]), `{"calls":1,"ranking":`+data[0].Want+"}")

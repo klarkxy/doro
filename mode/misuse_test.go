@@ -85,6 +85,9 @@ func TestReloadRejectionsOmitRequestedNames(t *testing.T) {
 func TestReloadResolveErrorsAreRedacted(t *testing.T) {
 	loaderErr := errors.New("private loader detail")
 	reg := mode.NewStaticRegistry(mode.SourceLoaderFunc(func(path string) ([]byte, error) {
+		if path == "/node_modules/private-blocked/package.json" {
+			return nil, errors.Join(mode.ErrModuleAccessDenied, loaderErr)
+		}
 		if path == "/node_modules/private-loader/package.json" {
 			return nil, loaderErr
 		}
@@ -98,6 +101,8 @@ func TestReloadResolveErrorsAreRedacted(t *testing.T) {
 		want error
 	}{
 		{`require.reload("private-loader")`, loaderErr},
+		{`require.reload("private-blocked")`, mode.ErrModuleAccessDenied},
+		{`require("private-blocked")`, mode.ErrModuleAccessDenied},
 		{`require.reload("private-missing")`, mode.ErrModuleNotFound},
 		{`await Promise.resolve().then(() => require.reload("private-missing"))`, mode.ErrModuleNotFound},
 		{`require.reload("/private/path")`, mode.ErrInvalidSpecifier},
@@ -118,12 +123,102 @@ func TestReloadResolveErrorsAreRedacted(t *testing.T) {
 				t.Errorf("internal reload frame in public stack: %+v", res.Error.Stack)
 			}
 		}
+		if tc.want == mode.ErrModuleAccessDenied && (!errors.Is(err, mode.ErrInvalidSpecifier) ||
+			!strings.Contains(res.Error.Message, "access denied")) {
+			t.Errorf("denied read lost its error classification: %v", err)
+		}
 		if tc.want == mode.ErrModuleNotFound && !errors.Is(err, mode.ErrCapabilityNotFound) {
 			t.Errorf("missing module lost capability error: %v", err)
 		}
 		if msg := res.Error.Message; strings.Contains(msg, "private") || strings.Contains(err.Error(), "private") ||
 			!strings.Contains(msg, `help.search("")`) || !strings.Contains(msg, "require.available()") {
 			t.Errorf("%s: unexpected diagnostic %q (%v)", tc.code, msg, err)
+		}
+	}
+}
+
+// The Go host needs its typed error back. JavaScript receives only the
+// public classification, even when an application catches the exception.
+func TestModuleErrorKeepsPrivateCauseOnHost(t *testing.T) {
+	for _, kind := range []error{mode.ErrSubpathNotExported, mode.ErrInvalidSpecifier, mode.ErrModuleNotFound, mode.ErrUnsupportedFormat, errors.New("private cause")} {
+		loaderErr := &moduleFixtureError{kind}
+		reg := mode.NewStaticRegistry(mode.SourceLoaderFunc(func(string) ([]byte, error) {
+			return nil, loaderErr
+		}))
+		for _, code := range []string{
+			`require("private-example")`,
+			`require.reload("private-example")`,
+			`await Promise.resolve().then(() => require.reload("private-example"))`,
+		} {
+			res, err := mode.Run(t.Context(), mode.Options{Modules: reg}, mode.Request{Code: code})
+			var actual *moduleFixtureError
+			// A not-found probe continues to other candidates; the resolver
+			// reports its own final miss, not an individual probe error.
+			if !errors.Is(err, kind) || (kind != mode.ErrModuleNotFound &&
+				(!errors.Is(err, loaderErr) || !errors.As(err, &actual) || actual != loaderErr)) {
+				t.Errorf("%s lost the loader error: %v", code, err)
+			}
+			if res.Error == nil || strings.Contains(res.Error.Message, "private") || strings.Contains(err.Error(), "private") {
+				t.Errorf("private diagnostic: %+v, %v", res.Error, err)
+			}
+		}
+		res, err := mode.Run(t.Context(), mode.Options{Modules: reg}, mode.Request{Code: `
+			(() => {
+				try { require("private-example") } catch (e) {
+					return typeof e.value.Unwrap === "undefined" &&
+						!String(e).includes("private") && !String(e.value).includes("private")
+				}
+			})()
+		`})
+		if err != nil || res.Value != true {
+			t.Errorf("resolution cause exposed to JS: %+v, %v", res, err)
+		}
+	}
+}
+
+type moduleFixtureError struct{ kind error }
+
+func (e *moduleFixtureError) Error() string { return "private loader diagnostic" }
+func (e *moduleFixtureError) Unwrap() error { return e.kind }
+
+func TestBorrowFloorModuleErrorKeepsPrivateCauseOnHost(t *testing.T) {
+	loaderErr := &moduleFixtureError{mode.ErrSubpathNotExported}
+	reg := mode.NewStaticRegistry(mode.SourceLoaderFunc(func(string) ([]byte, error) {
+		return nil, loaderErr
+	}))
+	var sess *mode.Session
+	child := mode.NewFunc("child", func(ctx context.Context, args []any) (any, error) {
+		return sess.BorrowFloor(ctx, mode.BorrowOptions{TargetActor: "child"}, func(ctx context.Context) (any, error) {
+			_, err := sess.Submit(ctx, mode.Request{Actor: "child", Code: args[0].(string)})
+			return nil, err
+		})
+	})
+	var err error
+	sess, err = mode.New(mode.Options{Modules: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	for _, code := range []string{
+		`require("private-module")`,
+		`await Promise.resolve().then(() => require.reload("private-module"))`,
+	} {
+		submit := func(js string) (mode.Result, error) {
+			return sess.Submit(t.Context(), mode.Request{Actor: "parent", Code: js, Inputs: map[string]any{"child": child, "code": code}})
+		}
+		got, err := submit(`
+			await inputs.child(inputs.code).catch(e =>
+				typeof e.value.Unwrap === "undefined" && typeof e.value.Cause === "undefined" &&
+				!String(e).includes("private") && !String(e.value).includes("private"))
+		`)
+		if err != nil || got.Value != true {
+			t.Errorf("%s: nested loader cause accessible to script: %+v, %v", code, got, err)
+		}
+		got, err = submit(`await inputs.child(inputs.code)`)
+		var actual *moduleFixtureError
+		if !errors.Is(err, mode.ErrSubpathNotExported) || !errors.As(err, &actual) || actual != loaderErr ||
+			got.Error == nil || strings.Contains(err.Error(), "private") || strings.Contains(got.Error.Message, "private") {
+			t.Errorf("%s: nested caller lost typed cause or exposed private message: %+v, %v", code, got.Error, err)
 		}
 	}
 }

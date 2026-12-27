@@ -15,11 +15,9 @@ import (
 )
 
 const (
-	cjsWrapperHeader = "(function(exports, require, module, __filename, __dirname) {\n"
-	cjsWrapperFooter = "\n})"
-	// The compiled program carries the marker through closures and rejected
-	// promises, even after a failed reload has discarded its module cache.
-	cjsSourcePrefix   = "doro-cjs:"
+	// Keep real filenames and lines even in Error.stack read directly by JS.
+	cjsWrapperHeader  = "(function(exports, require, module, __filename, __dirname) { "
+	cjsWrapperFooter  = "\n})"
 	maxRecordedCycles = 32
 )
 
@@ -31,12 +29,7 @@ type cjsModule struct {
 	origin      string
 	sourceBytes int
 	packageHelp *modules.PackageHelp
-}
-
-type resolveKey struct {
-	fromID      string
-	fromPkgRoot string
-	spec        string
+	pins        map[string]string // used only after this instance is discarded
 }
 
 // moduleLoader implements a per-Runtime (per-Session) controlled CommonJS loader
@@ -57,7 +50,7 @@ type moduleCache struct {
 	cache          map[string]*cjsModule
 	loadedPackages map[string]string
 	resolvedIDs    map[resolveKey]string
-	pendingIDs     map[resolveKey]string // cyclic reads awaiting successful target initialization
+	pendingIDs     map[resolveKey][]string // reentrant reads in completion order
 	cycles         [][]string
 	loadedCount    int
 	totalBytes     int
@@ -81,7 +74,7 @@ func newModuleLoader(rt *Runtime, reg modules.Registry, limits modules.Limits, p
 			cache:          make(map[string]*cjsModule),
 			loadedPackages: make(map[string]string),
 			resolvedIDs:    make(map[resolveKey]string),
-			pendingIDs:     make(map[resolveKey]string),
+			pendingIDs:     make(map[resolveKey][]string),
 		},
 	}
 }
@@ -123,6 +116,10 @@ func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja
 		}
 		return obj
 	}
+	var candidate *evalScope
+	if m.reload != nil {
+		candidate = m.reload.calls
+	}
 	key := func(call goja.FunctionCall, name string) resolveKey {
 		arg := call.Argument(0)
 		var k resolveKey
@@ -134,13 +131,25 @@ func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja
 		}
 		if parent != nil {
 			k.fromID, k.fromPkgRoot = parent.id, parent.packageRoot
+			// A dependency can finish before the enclosing reload rolls back.
+			if (!parent.loaded && m.cache[parent.id] != parent) || (candidate != nil && candidate.aborted.Load()) {
+				k.discarded = parent
+			}
 		}
 		return k
 	}
-	req := builtin("require(name)", "Load a registered module in this window. See require.available(), require.list() and require.reload(name)",
-		func(call goja.FunctionCall) goja.Value {
-			return m.requireFrom(vm, key(call, "require"))
-		})
+	nativeRequire := vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		return m.requireFrom(vm, key(call, "require"))
+	})
+	nativeReload := vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		return m.reloadFrom(vm, key(call, "require.reload"))
+	})
+	wrapped, err := m.rt.wrapRequire(goja.Undefined(), nativeRequire, nativeReload)
+	if err != nil {
+		panic(err)
+	}
+	methods := wrapped.ToObject(vm)
+	req := builtin("require(name)", "Load a registered module in this window. See require.available(), require.list() and require.reload(name)", methods.Get("require"))
 	list := builtin("require.list()", "Return sorted IDs of modules currently loaded in this window",
 		func(goja.FunctionCall) goja.Value {
 			loaded := m.listLoaded()
@@ -159,14 +168,7 @@ func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja
 			}
 			return vm.NewArray(elems...)
 		})
-	nativeReload := vm.ToValue(func(call goja.FunctionCall) goja.Value {
-		return m.reloadFrom(vm, key(call, "require.reload"))
-	})
-	wrapped, err := m.rt.wrapReload(goja.Undefined(), nativeReload)
-	if err != nil {
-		panic(err)
-	}
-	reload := builtin("require.reload(name)", "Reinitialize one loaded local module in this window. Old references and cached dependencies stay unchanged. Failure keeps the cache without retrying. External effects cannot be undone.", wrapped)
+	reload := builtin("require.reload(name)", "Reinitialize one loaded local module in this window. Old references and cached dependencies stay unchanged. Failure keeps the cache without retrying. External effects cannot be undone.", methods.Get("reload"))
 	_ = req.DefineDataProperty("list", list, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
 	_ = req.DefineDataProperty("available", available, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
 	_ = req.DefineDataProperty("reload", reload, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
@@ -357,15 +359,6 @@ func extractPackageNameFromPath(id, pkgRoot string) string {
 	return ""
 }
 
-// A successful cyclic read pins the caller even before the target finishes.
-// A later change to the package entry must not redirect a read or reload.
-func (c *moduleCache) boundModule(key resolveKey) *cjsModule {
-	if entry := c.cache[c.resolvedIDs[key]]; entry != nil {
-		return entry
-	}
-	return c.cache[c.pendingIDs[key]]
-}
-
 func (m *moduleLoader) requireFrom(vm *goja.Runtime, key resolveKey) goja.Value {
 	if cached := m.boundModule(key); cached != nil {
 		return m.cachedExports(cached)
@@ -375,12 +368,8 @@ func (m *moduleLoader) requireFrom(vm *goja.Runtime, key resolveKey) goja.Value 
 		panic(m.wrapResolveError(vm, key.spec, err))
 	}
 	if cached := m.cache[resolved.ID]; cached != nil {
-		if cached.loaded {
-			m.resolvedIDs[key] = resolved.ID
-			return m.cachedExports(cached)
-		}
 		exports := m.cachedExports(cached)
-		m.pendingIDs[key] = resolved.ID
+		m.bindRead(key, cached)
 		return exports
 	}
 	return m.loadResolved(vm, key, resolved)
@@ -451,57 +440,42 @@ func (m *moduleLoader) loadResolved(vm *goja.Runtime, key resolveKey, resolved *
 			}
 		}
 	}
-	m.resolvedIDs[key] = resolved.ID
+	m.bindRead(key, m.cache[resolved.ID])
 	succeeded = true
 	return exports
 }
 
-// Only JS publishes a partial module. A nested reload may have replaced
-// the cache maps while sharing this initializing entry.
-func (c *moduleCache) finishJS(entry *cjsModule) {
-	if c.cache[entry.id] != entry {
-		return
-	}
-	if !entry.loaded {
-		delete(c.cache, entry.id)
-	}
-	for key, target := range c.pendingIDs {
-		if target != entry.id {
-			continue
-		}
-		// An exports getter may have committed a binding before the
-		// original cyclic read returned and recorded its pending ID.
-		if entry.loaded && c.resolvedIDs[key] == "" {
-			c.resolvedIDs[key] = entry.id
-		}
-		delete(c.pendingIDs, key)
-	}
-}
-
 func (m *moduleLoader) wrapResolveError(vm *goja.Runtime, spec string, err error) *goja.Object {
-	// Specifiers and resolver diagnostics can include private paths or input
-	// values. Preserve the public error categories without repeating either.
+	// Never expose a loader's error value or exported Unwrap method to JS.
+	// Keep only the fixed diagnostic on the JS-facing error.
+	message := "cannot load module (hint: " + discoverHint + ")"
 	switch {
 	case errors.Is(err, modules.ErrModuleNotFound):
-		return vm.NewGoError(fmt.Errorf("%w: %w (hint: %s)", ErrCapabilityNotFound, modules.ErrModuleNotFound, m.rt.requireHint(spec)))
+		message = fmt.Sprintf("%s: %s (hint: %s)", ErrCapabilityNotFound, modules.ErrModuleNotFound, m.rt.requireHint(spec))
+		err = errors.Join(ErrCapabilityNotFound, err)
+	case errors.Is(err, modules.ErrModuleAccessDenied):
+		message = fmt.Sprintf("%s (hint: check the mounted module read permissions, %s)", modules.ErrModuleAccessDenied, discoverHint)
 	case errors.Is(err, modules.ErrInvalidSpecifier):
-		return vm.NewGoError(fmt.Errorf("%w: use a virtual CommonJS name (hint: %s)", modules.ErrInvalidSpecifier, discoverHint))
+		message = fmt.Sprintf("%s: use a virtual CommonJS name (hint: %s)", modules.ErrInvalidSpecifier, discoverHint)
 	case errors.Is(err, modules.ErrUnsupportedFormat):
-		return vm.NewGoError(fmt.Errorf("%w: CommonJS only (hint: %s)", modules.ErrUnsupportedFormat, discoverHint))
+		message = fmt.Sprintf("%s: CommonJS only (hint: %s)", modules.ErrUnsupportedFormat, discoverHint)
 	case errors.Is(err, modules.ErrSubpathNotExported):
-		return vm.NewGoError(fmt.Errorf("%w (hint: %s)", modules.ErrSubpathNotExported, discoverHint))
+		message = fmt.Sprintf("%s (hint: %s)", modules.ErrSubpathNotExported, discoverHint)
 	}
-	return vm.NewGoError(&moduleResolutionError{cause: err})
+	return vm.NewGoError(&moduleResolutionError{message: message, cause: err})
 }
 
-// A malformed manifest or a host loader error can include private paths.
-// Retain its cause for errors.Is/As without printing resolver input.
-type moduleResolutionError struct{ cause error }
-
-func (e *moduleResolutionError) Error() string {
-	return "cannot load module (hint: " + discoverHint + ")"
+type moduleResolutionError struct {
+	message string
+	cause   error
 }
-func (e *moduleResolutionError) Unwrap() error { return e.cause }
+
+func (e *moduleResolutionError) Error() string { return e.message }
+
+// Only a Go-side diagnostic can traverse the original error chain.
+type moduleResolutionCause struct{ *moduleResolutionError }
+
+func (e *moduleResolutionCause) Unwrap() error { return e.cause }
 
 func newCJSModule(vm *goja.Runtime, resolved *modules.ResolvedModule, exports goja.Value, loaded bool) *cjsModule {
 	// Define own, mutable CommonJS metadata without invoking inherited setters.
@@ -618,9 +592,12 @@ func (m *moduleLoader) loadJS(vm *goja.Runtime, resolved *modules.ResolvedModule
 		panic(vm.NewGoError(err))
 	}
 
-	// A throwing exports getter still counts as failed initialization.
+	// Both the exports read and the loaded write can run user code.
+	// Keep the entry provisional until both succeed.
 	exports := modObj.Get("exports")
-	_ = modObj.Set("loaded", true)
+	if err := modObj.Set("loaded", true); err != nil {
+		panic(err)
+	}
 	entry.loaded = true
 	return exports
 }
@@ -656,9 +633,9 @@ func compileCJSModule(filename, source string) (*goja.Program, error) {
 	lineCount := countUserLines(source)
 	wrapped := cjsWrapperHeader + source + cjsWrapperFooter
 
-	prg, err := parser.ParseFile(nil, cjsSourcePrefix+filename, wrapped, 0, parser.WithDisableSourceMaps)
+	prg, err := parser.ParseFile(nil, filename, wrapped, 0, parser.WithDisableSourceMaps)
 	if err != nil {
-		ev := mapParseError(filename, lineCount, err)
+		ev := mapParseError(filename, lineCount, len(cjsWrapperHeader), err)
 		if looksLikeESM(source) {
 			ev.Cause = fmt.Errorf("%w: %w", modules.ErrUnsupportedFormat, err)
 			ev.Message += ` (hint: ESM import/export syntax is not supported. Use CommonJS require("...") and module.exports. To find modules, ` + discoverHint + ")"
@@ -700,9 +677,10 @@ func compileCJSModule(filename, source string) (*goja.Program, error) {
 		}
 	}
 
+	rebaseCommonJS(prg, fnLit, source)
 	compiled, err := goja.CompileAST(prg, false)
 	if err != nil {
-		return nil, mapCompileError(filename, lineCount, err)
+		return nil, mapCompileError(filename, 0, err)
 	}
 	if cacheable {
 		cjsCacheMu.Lock()

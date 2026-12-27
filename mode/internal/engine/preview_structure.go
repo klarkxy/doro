@@ -40,7 +40,10 @@ func (p *resultSampler) structuredPreview(v any, maxBytes int) (ExecResult, bool
 	return ExecResult{HasResult: true, Preview: true, Truncated: true, Value: raw, Coverage: p.coverage}, true
 }
 
-const minSampleBytes = 7 // escaped JSON string containing one ellipsis
+const (
+	minSampleBytes     = 7 // escaped JSON string containing one ellipsis
+	maxSampleTextBytes = 512
+)
 
 type resultSampler struct {
 	rt       *Runtime
@@ -135,32 +138,43 @@ func (p *resultSampler) fieldText(field previewField, js goja.String, room int) 
 	if m, ok := p.texts[field]; ok {
 		return m
 	}
-	plain, fits := fitJSString(js, p.rt.hostStringType, room)
-	if fits && p.rt.redact != nil {
-		plain = p.rt.redact(plain)
-	}
-	// Reuse the first mask even when escaping makes it too large.
-	// stringEdges already redacts fields that failed the raw size check.
-	first, last := plain, plain
-	whole := fits
-	if !fits {
-		var w stringWindow
-		first, last, w = p.rt.stringEdges(js, room+previewRedactSlackBytes)
-		whole = w.whole
-	}
-	m := maskedText{first, last, whole}
+	// An alias can get a larger slot later. Mask once with enough context
+	// for any sample, or for the mixed formatter's larger first pass.
+	limit := max(room, maxSampleTextBytes)
+	first, last, w := p.rt.stringEdges(js, limit+previewRedactSlackBytes)
+	m := maskedText{first, last, w.whole}
 	if p.rt.redact != nil {
 		if p.texts == nil {
 			p.texts = make(map[previewField]maskedText)
 		}
-		p.texts[field] = m
+		cached := m.forCache(limit)
+		p.texts[field] = cached
+		if cached.whole {
+			return cached // The sample itself must not pin a larger backing string.
+		}
 	}
 	return m
 }
 
+// Clone even short masks: the redactor may return a slice of a large UTF-8
+// conversion. Only the formatter can reuse a whole field over the sample cap,
+// and it stops as soon as the output exceeds its budget.
+func (m maskedText) forCache(limit int) maskedText {
+	if m.whole && len(m.first) <= limit {
+		s := strings.Clone(m.first)
+		return maskedText{s, s, true}
+	}
+	// sampleText spends at most a quarter of a slot on each escaped edge.
+	const edge = maxSampleTextBytes / 4
+	return maskedText{
+		first: strings.Clone(takeJSONText(m.first, edge, false)),
+		last:  strings.Clone(takeJSONText(m.last, edge, true)),
+	}
+}
+
 func (p *resultSampler) text(field previewField, js goja.String, room int) string {
 	// A single field is only a sample. Do not let it consume the result.
-	room = min(room, 512)
+	room = min(room, maxSampleTextBytes)
 	return sampleText(p.fieldText(field, js, room), room)
 }
 
@@ -370,7 +384,7 @@ func (p *resultSampler) object(obj any, keys []string, room, depth int) any {
 func (p *resultSampler) detached(value any, room, depth int) any {
 	switch v := value.(type) {
 	case string:
-		return sampleText(maskedText{first: v, last: v, whole: true}, min(room, 512))
+		return sampleText(maskedText{first: v, last: v, whole: true}, min(room, maxSampleTextBytes))
 	case []any:
 		if depth < maxPreviewDepth {
 			return p.array(v, int64(len(v)), room, depth)

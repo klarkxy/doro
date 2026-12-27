@@ -728,7 +728,6 @@ func (g *PathGuard) resolveLinksWithinRootsWithHops(candidate, rawPath string) (
 	}
 	remaining := splitPathComponents(rel)
 	cur := root
-	curRoot := root
 	hops := 0
 	var hopPaths []string
 
@@ -746,6 +745,9 @@ func (g *PathGuard) resolveLinksWithinRootsWithHops(candidate, rawPath string) (
 				return "", nil, fmt.Errorf("access path %q: %w", rawPath, syscall.ENOTDIR)
 			}
 			if os.IsNotExist(err) {
+				if slices.Contains(remaining, "..") {
+					return "", nil, fmt.Errorf("access path %q: %w", rawPath, fs.ErrNotExist)
+				}
 				finalPath := next
 				for _, tail := range remaining {
 					finalPath = filepath.Join(finalPath, tail)
@@ -768,11 +770,8 @@ func (g *PathGuard) resolveLinksWithinRootsWithHops(candidate, rawPath string) (
 			if rlErr != nil {
 				return "", nil, fmt.Errorf("%w: path %q is an unresolvable symlink (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
 			}
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(filepath.Dir(next), target)
-			}
-			target = filepath.Clean(target)
-			hopPaths = append(hopPaths, target)
+			target, guardPath, tail := splitLinkTarget(cur, target)
+			hopPaths = append(hopPaths, guardPath)
 			// An in-workspace target can itself be a link. Walk its remaining
 			// components so every intermediate name reaches the guard.
 			if _, inside := g.matchRoot(target); !inside {
@@ -786,13 +785,16 @@ func (g *PathGuard) resolveLinksWithinRootsWithHops(candidate, rawPath string) (
 			if relErr != nil {
 				return "", nil, fmt.Errorf("%w: path %q escapes workspace via symlink (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
 			}
-			curRoot = targetRoot
-			cur = curRoot
+			cur = targetRoot
 			targetParts := splitPathComponents(targetRel)
+			targetParts = append(targetParts, tail...)
 			remaining = append(targetParts, remaining...)
 			continue
 		}
 
+		if !linfo.IsDir() && slices.Contains(remaining, "..") {
+			return "", nil, fmt.Errorf("access path %q: %w", rawPath, syscall.ENOTDIR)
+		}
 		cur = next
 	}
 
@@ -831,6 +833,12 @@ func (g *PathGuard) resolveLinksUnconfinedWithHops(candidate, rawPath string) (s
 
 		linfo, err := os.Lstat(next)
 		if err != nil {
+			if slices.Contains(remaining, "..") {
+				if os.IsNotExist(err) {
+					return "", nil, fmt.Errorf("access path %q: %w", rawPath, fs.ErrNotExist)
+				}
+				return "", nil, fmt.Errorf("access path %q: %w", rawPath, errPathInspection)
+			}
 			finalPath := next
 			for _, tail := range remaining {
 				finalPath = filepath.Join(finalPath, tail)
@@ -848,20 +856,21 @@ func (g *PathGuard) resolveLinksUnconfinedWithHops(candidate, rawPath string) (s
 			if rlErr != nil {
 				return "", nil, fmt.Errorf("%w: path %q is an unresolvable symlink", ErrPathGuardDenied, rawPath)
 			}
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(filepath.Dir(next), target)
-			}
-			target = filepath.Clean(target)
-			hopPaths = append(hopPaths, target)
+			target, guardPath, tail := splitLinkTarget(cur, target)
+			hopPaths = append(hopPaths, guardPath)
 			targetRoot, targetParts := splitRootAndComponents(target)
 			if targetRoot == "" {
 				return target, hopPaths, nil
 			}
 			cur = targetRoot
+			targetParts = append(targetParts, tail...)
 			remaining = append(targetParts, remaining...)
 			continue
 		}
 
+		if !linfo.IsDir() && slices.Contains(remaining, "..") {
+			return "", nil, fmt.Errorf("access path %q: %w", rawPath, syscall.ENOTDIR)
+		}
 		cur = next
 	}
 
@@ -869,6 +878,37 @@ func (g *PathGuard) resolveLinksUnconfinedWithHops(candidate, rawPath string) (s
 		cur = resolved
 	}
 	return cur, hopPaths, nil
+}
+
+// splitLinkTarget separates the part safe to clean from parent steps that must
+// wait for the directory before them to resolve. A leading ".." is relative
+// to an already resolved directory. Keep the full lexical name for guard
+// checks only, even when it differs from the filesystem destination.
+func splitLinkTarget(dir, target string) (prefix, guardPath string, tail []string) {
+	absolute := filepath.IsAbs(target)
+	if absolute {
+		guardPath = filepath.Clean(target)
+	} else {
+		guardPath = filepath.Join(dir, target)
+	}
+	if !strings.Contains(target, "..") {
+		return guardPath, guardPath, nil
+	}
+
+	var parts []string
+	if absolute {
+		dir, parts = splitRootAndComponents(target)
+	} else {
+		parts = splitPathComponents(target)
+	}
+	for len(parts) > 0 && parts[0] == ".." {
+		dir = filepath.Dir(dir)
+		parts = parts[1:]
+	}
+	if i := slices.Index(parts, ".."); i >= 0 {
+		return filepath.Join(dir, filepath.Join(parts[:i]...)), guardPath, parts[i:]
+	}
+	return guardPath, guardPath, nil
 }
 
 func readLinkClean(linkPath string) (string, error) {

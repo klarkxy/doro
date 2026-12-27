@@ -247,12 +247,28 @@ func (c *openAIResponsesClient) Stream(ctx context.Context, req Request, emit fu
 		sb.WriteString(delta)
 	}
 
-	for part := range stream {
+	var (
+		streamErr error
+		stopped   bool
+	)
+	// Invoke stream directly instead of `for part := range stream` because
+	// Fantasy v0.48.6's responsesLanguageModel.Stream ignores yield(Warnings)==false
+	// and calls yield(Finish) afterward, which would panic Go's range-func runtime
+	// on early termination.
+	// Removal condition: remove once Fantasy checks every yield() return value.
+	stream(func(part fantasy.StreamPart) bool {
+		if stopped {
+			return false
+		}
 		if err := ctx.Err(); err != nil {
-			return Response{}, classifyStreamReadError(ctx, ProtocolOpenAIResponses, err, secret)
+			streamErr = classifyStreamReadError(ctx, ProtocolOpenAIResponses, err, secret)
+			stopped = true
+			return false
 		}
 		if err := emitPendingCallUsage(callState, emit, &resp); err != nil {
-			return Response{}, err
+			streamErr = err
+			stopped = true
+			return false
 		}
 
 		switch part.Type {
@@ -261,7 +277,9 @@ func (c *openAIResponsesClient) Stream(ctx context.Context, req Request, emit fu
 				textBuf.WriteString(part.Delta)
 				appendKeyed(textByKey, part.ID, part.Delta)
 				if err := emitEvent(emit, Event{Type: EventTextDelta, Text: part.Delta}); err != nil {
-					return Response{}, err
+					streamErr = err
+					stopped = true
+					return false
 				}
 			}
 
@@ -270,13 +288,15 @@ func (c *openAIResponsesClient) Stream(ctx context.Context, req Request, emit fu
 				thinkingBuf.WriteString(part.Delta)
 				appendKeyed(thinkingByKey, part.ID, part.Delta)
 				if err := emitEvent(emit, Event{Type: EventThinkingDelta, Thinking: part.Delta}); err != nil {
-					return Response{}, err
+					streamErr = err
+					stopped = true
+					return false
 				}
 			}
 
 		case fantasy.StreamPartTypeToolInputStart:
 			if part.ProviderExecuted {
-				continue
+				return true
 			}
 			slot := toolBuf.start(part.ID, part.ToolCallName, inspector.toolOutputIndex(part.ID))
 			if err := emitEvent(emit, Event{
@@ -285,12 +305,14 @@ func (c *openAIResponsesClient) Stream(ctx context.Context, req Request, emit fu
 				ToolCallID:    slot.id,
 				ToolCallName:  slot.name,
 			}); err != nil {
-				return Response{}, err
+				streamErr = err
+				stopped = true
+				return false
 			}
 
 		case fantasy.StreamPartTypeToolInputDelta:
 			if part.ProviderExecuted {
-				continue
+				return true
 			}
 			delta := part.Delta
 			if delta == "" {
@@ -308,7 +330,9 @@ func (c *openAIResponsesClient) Stream(ctx context.Context, req Request, emit fu
 				ToolCallName:   slot.name,
 				ArgumentsDelta: delta,
 			}); err != nil {
-				return Response{}, err
+				streamErr = err
+				stopped = true
+				return false
 			}
 
 		case fantasy.StreamPartTypeToolInputEnd:
@@ -318,11 +342,13 @@ func (c *openAIResponsesClient) Stream(ctx context.Context, req Request, emit fu
 
 		case fantasy.StreamPartTypeToolCall:
 			if part.ProviderExecuted {
-				continue
+				return true
 			}
 			slot, err := toolBuf.complete(ProtocolOpenAIResponses, part.ID, part.ToolCallName, part.ToolCallInput)
 			if err != nil {
-				return Response{}, err
+				streamErr = err
+				stopped = true
+				return false
 			}
 			if idx := inspector.toolOutputIndex(part.ID); idx >= 0 {
 				slot.index = idx
@@ -330,9 +356,13 @@ func (c *openAIResponsesClient) Stream(ctx context.Context, req Request, emit fu
 
 		case fantasy.StreamPartTypeError:
 			if err := emitPendingCallUsage(callState, emit, &resp); err != nil {
-				return Response{}, err
+				streamErr = err
+				stopped = true
+				return false
 			}
-			return Response{}, classifyFantasyError(ctx, ProtocolOpenAIResponses, part.Error, callState, secret)
+			streamErr = classifyFantasyError(ctx, ProtocolOpenAIResponses, part.Error, callState, secret)
+			stopped = true
+			return false
 
 		case fantasy.StreamPartTypeFinish:
 			sawFinish = true
@@ -343,6 +373,10 @@ func (c *openAIResponsesClient) Stream(ctx context.Context, req Request, emit fu
 				}
 			}
 		}
+		return true
+	})
+	if streamErr != nil {
+		return Response{}, streamErr
 	}
 
 	// Refresh tool slot indices in case authoritative output_index arrived late.
@@ -1121,6 +1155,9 @@ func (r *openAIResponsesSSEInspector) InspectFrame(frame *fantasySSEFrame) ([]fa
 		if err := json.Unmarshal([]byte(data), &ev); err != nil {
 			return nil, true, r.streamErr(reqID, fmt.Sprintf("failed to decode %s", evType), err)
 		}
+		if ev.OutputIndex != nil && *ev.OutputIndex < 0 {
+			return nil, true, r.streamErr(reqID, fmt.Sprintf("invalid negative output_index %d in %s", *ev.OutputIndex, evType), nil)
+		}
 		frames, drop, err := r.reconcileOutputItem(ev.OutputIndex, ev.Item, evType == "response.output_item.done", false, false, reqID)
 		if err != nil {
 			return nil, true, err
@@ -1154,6 +1191,9 @@ func (r *openAIResponsesSSEInspector) InspectFrame(frame *fantasySSEFrame) ([]fa
 		}
 		if err := json.Unmarshal([]byte(data), &ev); err != nil {
 			return nil, true, r.streamErr(reqID, fmt.Sprintf("failed to decode %s", evType), err)
+		}
+		if ev.OutputIndex != nil && *ev.OutputIndex < 0 {
+			return nil, true, r.streamErr(reqID, fmt.Sprintf("invalid negative output_index %d in %s", *ev.OutputIndex, evType), nil)
 		}
 		st := r.findItem(ev.ItemID, ev.OutputIndex)
 		isDelta := evType == "response.function_call_arguments.delta"
@@ -1304,6 +1344,12 @@ func (r *openAIResponsesSSEInspector) handlePartEvent(evType, data, reqID string
 	if err := json.Unmarshal([]byte(data), &ev); err != nil {
 		return nil, true, r.streamErr(reqID, fmt.Sprintf("failed to decode %s", evType), err)
 	}
+	if ev.OutputIndex != nil && *ev.OutputIndex < 0 {
+		return nil, true, r.streamErr(reqID, fmt.Sprintf("invalid negative output_index %d in %s", *ev.OutputIndex, evType), nil)
+	}
+	if ev.ContentIndex < 0 || ev.SummaryIndex < 0 {
+		return nil, true, r.streamErr(reqID, fmt.Sprintf("invalid negative part index in %s", evType), nil)
+	}
 
 	isDone := strings.HasSuffix(evType, ".done")
 	var (
@@ -1383,6 +1429,11 @@ func (r *openAIResponsesSSEInspector) reconcileOutputItem(
 		return nil, true, r.streamErr(reqID, "failed to decode OpenAI Responses output item", err)
 	}
 	itemType := strings.TrimSpace(item.Type)
+	if itemType == "function_call" && item.CallID != "" {
+		if existing, ok := r.byCallID[item.CallID]; ok && item.ID != "" && existing.itemID != "" && existing.itemID != item.ID {
+			return nil, true, r.streamErr(reqID, fmt.Sprintf("duplicate function_call call_id %q across distinct items (%q vs %q)", item.CallID, existing.itemID, item.ID), nil)
+		}
+	}
 	st := r.getOrCreateItem(item.ID, item.CallID, itemType, outputIndex)
 	if item.Status != "" {
 		st.status = item.Status
@@ -1502,11 +1553,15 @@ func (r *openAIResponsesSSEInspector) ensureReasoningActiveAndEmitDelta(st *resp
 		frames = append(frames, makeSyntheticReasoningItemFrame("response.output_item.added", st.streamKey))
 		st.fantasyReasoningActive = true
 	}
+	// Always pass index 0 to Fantasy v0.48.6's reasoning delta handler so
+	// negative or large provider content_index/summary_index values can never
+	// panic or allocate huge slices in responsesLanguageModel.Stream; real
+	// per-part deduplication is already tracked in st.seenParts.
 	payload := map[string]any{"type": evType, "item_id": st.streamKey, "delta": delta}
 	if evType == "response.reasoning_summary_text.delta" {
-		payload["summary_index"] = idx
+		payload["summary_index"] = 0
 	} else {
-		payload["content_index"] = idx
+		payload["content_index"] = 0
 	}
 	if raw, err := json.Marshal(payload); err == nil {
 		frames = append(frames, fantasySSEFrame{Event: evType, Data: string(raw)})

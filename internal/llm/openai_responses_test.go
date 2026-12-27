@@ -1377,6 +1377,64 @@ func TestOpenAIResponsesMissingUsageStaysNilAndZeroPreserved(t *testing.T) {
 		}
 	})
 
+	t.Run("negative part/output indices, huge reasoning index, and duplicate call_id across distinct items do not panic", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			chunks []MockChunk
+		}{
+			{
+				name: "negative summary_index",
+				chunks: []MockChunk{
+					{Event: "response.output_item.added", Data: `{"type":"response.output_item.added","output_index":0,"item":{"id":"rs_neg","type":"reasoning","status":"in_progress","summary":[]}}`},
+					{Event: "response.reasoning_summary_text.delta", Data: `{"type":"response.reasoning_summary_text.delta","item_id":"rs_neg","output_index":0,"summary_index":-1,"delta":"boom"}`},
+				},
+			},
+			{
+				name: "negative content_index on reasoning_text",
+				chunks: []MockChunk{
+					{Event: "response.output_item.added", Data: `{"type":"response.output_item.added","output_index":0,"item":{"id":"rs_neg2","type":"reasoning","status":"in_progress","summary":[]}}`},
+					{Event: "response.reasoning_text.delta", Data: `{"type":"response.reasoning_text.delta","item_id":"rs_neg2","output_index":0,"content_index":-1,"delta":"boom"}`},
+				},
+			},
+			{
+				name: "negative output_index",
+				chunks: []MockChunk{
+					{Event: "response.output_item.added", Data: `{"type":"response.output_item.added","output_index":-1,"item":{"id":"msg_neg","type":"message","role":"assistant","status":"in_progress","content":[]}}`},
+				},
+			},
+			{
+				name: "duplicate call_id across distinct function_call items",
+				chunks: []MockChunk{
+					{Event: "response.output_item.added", Data: `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","status":"in_progress","call_id":"call_dup","name":"run_code","arguments":""}}`},
+					{Event: "response.output_item.added", Data: `{"type":"response.output_item.added","output_index":1,"item":{"id":"fc_2","type":"function_call","status":"in_progress","call_id":"call_dup","name":"run_code","arguments":""}}`},
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				h := NewMockHandler(MockStep{Chunks: tc.chunks})
+				c, _ := newOpenAIResponsesTestClient(t, h, "gpt-5", "sk-resp-guard")
+				if _, err := c.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "hi")}}, nil); ErrorKindOf(err) != ErrKindStream {
+					t.Fatalf("%s: expected ErrKindStream, got %v", tc.name, err)
+				}
+			})
+		}
+
+		// Large positive reasoning content_index must not OOM Fantasy's slice growth loop.
+		hLarge := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Event: "response.output_item.added", Data: `{"type":"response.output_item.added","output_index":0,"item":{"id":"rs_big","type":"reasoning","status":"in_progress","summary":[]}}`},
+				{Event: "response.reasoning_text.delta", Data: `{"type":"response.reasoning_text.delta","item_id":"rs_big","output_index":0,"content_index":100000000,"delta":"safe"}`},
+				{Event: "response.completed", Data: `{"type":"response.completed","response":{"id":"resp_big","model":"gpt-5","status":"completed"}}`},
+			},
+		})
+		cLarge, _ := newOpenAIResponsesTestClient(t, hLarge, "gpt-5", "sk-resp-large")
+		resp, err := cLarge.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "hi")}}, nil)
+		if err != nil || resp.Thinking != "safe" {
+			t.Fatalf("large content_index stream failed: resp=%+v err=%v", resp, err)
+		}
+	})
+
 	t.Run("WithCapabilitiesResolver override enables reasoning on gpt-4-prefixed custom model", func(t *testing.T) {
 		ovHandler := NewMockHandler(MockStep{
 			Chunks: []MockChunk{

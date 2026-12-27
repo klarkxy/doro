@@ -190,7 +190,7 @@ func sortedModuleInfos(infos []modules.ModuleInfo) []modules.ModuleInfo {
 }
 
 // Only the off-loop snapshot of a custom listing may consult the source
-// registry to distinguish verified manuals for the same virtual path.
+// registry to distinguish manuals for the same public package.
 func sortedRegistryInfos(reg modules.Registry, infos []modules.ModuleInfo) []modules.ModuleInfo {
 	infos = slices.DeleteFunc(infos, func(info modules.ModuleInfo) bool {
 		return info.Kind != "native" && info.Kind != "package"
@@ -202,35 +202,14 @@ func sortedRegistryInfos(reg modules.Registry, infos []modules.ModuleInfo) []mod
 		if a.Kind != b.Kind {
 			return strings.Compare(a.Kind, b.Kind)
 		}
-		if a.Description != b.Description || a.Kind != "package" {
-			return strings.Compare(a.Description, b.Description)
-		}
-		// Keep the whole documented entry, including its source identity.
-		// Never graft one registration's manual onto another registration.
-		switch {
-		case a.Help == b.Help:
-			return 0
-		case a.Help == nil:
-			return 1
-		case b.Help == nil:
-			return -1
-		case a.Help.Detail == "" && b.Help.Detail != "":
-			return 1
-		case b.Help.Detail == "" && a.Help.Detail != "":
-			return -1
-		}
-		if a.Help.Detail != b.Help.Detail {
-			return strings.Compare(a.Help.Detail, b.Help.Detail)
-		}
-		// With identical manuals prefer a verified entry over static-only help.
-		return strings.Compare(modules.HelpEntryID(b.Help), modules.HelpEntryID(a.Help))
+		return strings.Compare(a.Description, b.Description)
 	}
 	slices.SortFunc(infos, compare)
 	n := 0
 	for i := 0; i < len(infos); {
 		best := infos[i]
 		j := i + 1
-		if best.Kind == "package" && best.Help != nil {
+		if best.Kind == "package" {
 			for j < len(infos) && compare(best, infos[j]) == 0 {
 				j++
 			}

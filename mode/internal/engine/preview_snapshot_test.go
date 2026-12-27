@@ -89,3 +89,34 @@ func TestPreviewFloatOverflowKeepsFirstRead(t *testing.T) {
 		})
 	}
 }
+
+func TestSampledSnapshotOriginalKeys(t *testing.T) {
+	for _, rename := range []bool{false, true} {
+		r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, MaxResultBytes: 192, Redact: func(s string) string {
+			if rename && s == "A" {
+				return "id"
+			}
+			return s
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		got := mustEval(t, r, `let reads=0; ({first:1,A:100,a:7,id:42,path:"/real",z:5,get body(){reads++;return "<".repeat(64)},last:9})`, nil)
+		var payload struct {
+			Sample  map[string]any
+			Omitted int
+		}
+		raw, _ := got.Value.(string)
+		id := "id"
+		if rename {
+			id = "id [2]"
+		}
+		if json.Unmarshal([]byte(raw), &payload) != nil || payload.Omitted != 4 ||
+			payload.Sample["first"] != float64(1) || payload.Sample["last"] != float64(9) ||
+			payload.Sample["path"] != "/real" || payload.Sample[id] != float64(42) ||
+			mustEval(t, r, "reads", nil).Value != int64(1) {
+			t.Fatalf("rename=%v got=%+v", rename, got)
+		}
+	}
+}

@@ -121,6 +121,33 @@ Configure `doro` as a stdio MCP server in your DSH MCP settings:
 - `--archive-dir <dir>` / `--no-archive` / `--archive-retention <dur>`: cold session archive persistence (default `~/.doro/sessions`, 7-day retention).
 - `--timeout <dur>`: default per-call soft-interrupt timeout (default `120s`, `0` = unlimited; overridable per call via `timeout_ms`).
 
+## Read once and inspect later
+
+Start `doro mcp --preset readonly --workdir . --confine-workdir` in a workspace with an `events.jsonl` file containing one record such as `{"id":1,"score":4}` per line. Send the following code to `run_code` with `session: "new"`. Only the count, score sum and two IDs leave the window.
+
+```js results-summary
+const rows = await (async () => {
+  const page = await require("fs").read("events.jsonl")
+  if (page.truncated) throw Error("Partial input. Retry smaller line ranges.")
+  return page.content.split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line))
+})()
+return {
+  count: rows.length,
+  sum: rows.reduce((total, row) => total + row.score, 0),
+  sample: rows.slice(0, 2).map(row => row.id)
+}
+```
+
+If the first turn succeeded, reuse the returned `session_id` for a second `run_code` call. This reads the saved array even if the file is no longer available.
+
+```js results-slice
+rows.slice(500, 503).map(({ id, score }) => ({ id, score }))
+```
+
+Here `_1` holds the summary if this was turn 1. The name `rows` holds the data. If you returned the array itself and received `truncated: true`, use the reference in `notice` in the same live VM. Never parse a sample as complete input. A client may also store an intact MCP reply in a file.
+
+For clients with smaller inline displays, try `--max-result-bytes 8192 --max-log-bytes 4096` or set `max_result_bytes` and `max_log_bytes` in that server's JSON config. The defaults are 65536 bytes for the result and 32768 bytes each for foreground and background logs. Allow space for the rest of the MCP message. See [window lifetime, safe batching and measured sizes](large-results.md).
+
 ## Working with named sessions
 
 Reuse the returned `session` or `session_id` to keep a window's directory and explicit environment changes. Use `session: "new"` for independent workers. A reset clears JS values and retains logical history. If a call returns `session_archived`, its code did not run. Read the notice and decide whether to restore selected JSON data or initialize again. Never replay a write automatically.

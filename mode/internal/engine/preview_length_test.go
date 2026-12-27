@@ -244,6 +244,9 @@ func TestPreviewCancelDuringFirstMask(t *testing.T) {
 			}
 			defer r.Close()
 			mustEval(t, r, "7", nil)
+			// The setup turn may now redact numeric literals too. Count
+			// only the calls made while building the canceled preview.
+			whole = 0
 			got, err := r.Eval(ctx, code, map[string]any{"text": strings.Repeat("界", 20000)})
 			var ev *EvalError
 			if !errors.As(err, &ev) || ev.Kind != ErrKindInterrupted || ev.Stuck || got.HasResult ||

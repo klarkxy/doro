@@ -216,6 +216,7 @@ func TestReloadBackgroundOverflowRestoresUnscopedJob(t *testing.T) {
 			return ctx
 		}}, func(context.Context, []any) (any, error) { return 1, nil }),
 	})
+	bgScope := r.LastTurnSeq()
 	files["demo.js"] = `
 		gate.then(() => {
 			mark()
@@ -226,7 +227,7 @@ func TestReloadBackgroundOverflowRestoresUnscopedJob(t *testing.T) {
 	`
 	expectReloadError(t, r, `require.reload("demo")`, "rollback")
 
-	run := func(code string) {
+	run := func(code string, scopeID int64) {
 		t.Helper()
 		script, err := moejs.CompileScript("<bg>", code)
 		if err != nil {
@@ -234,8 +235,15 @@ func TestReloadBackgroundOverflowRestoresUnscopedJob(t *testing.T) {
 		}
 		done := make(chan error, 1)
 		r.loop.RunOnLoop(func(vm *moejs.Runtime) {
-			_, err := vm.RunScript(script)
-			done <- err
+			exec := func() {
+				_, err := vm.RunScript(script)
+				done <- err
+			}
+			if scopeID != 0 {
+				r.loop.WithScopeOnLoop(scopeID, exec)
+			} else {
+				exec()
+			}
 		})
 		select {
 		case err := <-done:
@@ -246,18 +254,23 @@ func TestReloadBackgroundOverflowRestoresUnscopedJob(t *testing.T) {
 			t.Fatal("background job did not finish")
 		}
 	}
-	run(`start().then(openGate)`)
+	// Run background HostFunc under the completed Turn 1 scope (IsBackgroundHostCall
+	// is true while preserving fail-closed HostFunc admission on unattributed jobs),
+	// and keep the post-overflow timer registration completely unscoped (scopeID == 0)
+	// to prove execScope.reload was cleared after stack overflow.
+	run(`start().then(openGate)`, bgScope)
 	select {
 	case <-entered:
 	case <-time.After(3 * time.Second):
 		t.Fatal("background settlement did not resume the candidate")
 	}
 	mustEval(t, r, `1`, nil) // An intervening scoped turn must not restore stale state.
-	run(`globalThis.handle = setInterval(() => {}, 60000); start()`)
+	run(`globalThis.handle = setInterval(() => {}, 60000)`, 0)
+	run(`start()`, bgScope)
 	if n := r.loop.ActiveTimers(); n != 1 || dispatched.Load() != 2 {
 		t.Fatalf("unrelated background work blocked after overflow: timers=%d dispatches=%d", n, dispatched.Load())
 	}
-	run(`clearInterval(handle)`)
+	run(`clearInterval(handle)`, 0)
 }
 
 func TestReloadUnscopedBackgroundJobWorksWhileForegroundTurnSuspended(t *testing.T) {

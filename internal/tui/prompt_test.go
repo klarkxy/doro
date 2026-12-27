@@ -243,6 +243,8 @@ func TestExpiredAnswerCannotReachAnotherPrompt(t *testing.T) {
 		want    string
 		confirm bool
 	}{
+		{"interrupt confirmation", []string{keys.CtrlC, "42", keys.Enter}, "42", true},
+		{"interrupt while discarding", []string{"y", "es", keys.CtrlC, "42", keys.Enter}, "42", true},
 		{"approval", []string{"y", keys.Enter, "n", keys.Enter}, "n", true},
 		{"approval with draft", []string{"y", "es", keys.CtrlJ, "continued", keys.Enter, "n", keys.Enter}, "n", true},
 		{"top-level", []string{"/", "/ old answer", keys.Enter, "42", keys.Enter}, "42", false},
@@ -273,22 +275,38 @@ func TestExpiredAnswerCannotReachAnotherPrompt(t *testing.T) {
 				ui := New(Config{Editor: editor, HasModel: true, Stdout: io.Discard, Stderr: io.Discard})
 				defer ui.Close()
 				turn, finish := ui.InterruptController().BeginExecution(t.Context(), nil)
-				tool, cancel := context.WithCancel(turn)
+				tool, cancel := context.WithTimeout(turn, time.Second)
+				defer cancel()
 				done := make(chan error, 1)
 				go func() {
 					_, _, err := ui.PromptAnswer(tool, "doro", 2, "first?", false)
 					done <- err
 				}()
 				<-waiting
-				cancel()
+				interrupt := slices.Contains(tc.keys, keys.CtrlC)
+				if interrupt {
+					<-tool.Done()
+				} else {
+					cancel()
+				}
 				var got string
 				var err error
 				var wantHistory []string
 				if tc.confirm {
 					got, err = ui.PromptConfirmation(turn, "Allow the next call?")
-					finish()
-				} else {
-					finish()
+					if interrupt {
+						if got != "" || !errors.Is(err, ErrInterrupted) || !errors.Is(turn.Err(), context.Canceled) {
+							t.Fatalf("confirmation = %q, %v, turn = %v", got, err, turn.Err())
+						}
+						time.Sleep(time.Second)
+						if out := finish(); !out.SoftInterrupted || out.HardDestroyed || len(editor.history) != 0 {
+							t.Fatalf("interrupt = %+v, history = %q", out, editor.history)
+						}
+					}
+				}
+				finish()
+				// An interrupted confirmation must leave the next command intact.
+				if !tc.confirm || interrupt {
 					got, _, err = ui.readSubmission(t.Context(), 0)
 					wantHistory = []string{tc.want}
 				}

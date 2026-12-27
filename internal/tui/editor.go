@@ -223,6 +223,16 @@ func (k promptKeys) discardReply(key string) {
 		}
 		key = next
 	}
+	// A physical Ctrl+C belongs to the live execution, even when it
+	// ends a discarded reply. Never forward the reply to a confirmation.
+	p := k.prompt
+	if key == keys.CtrlC && k.ctx.Err() != nil && p.turn != nil {
+		if next := p.owner.promptGeneration.Load(); next == p {
+			p.owner.interrupts.softInterruptTurn(p.turn)
+		} else if next.turn == p.turn {
+			next.firstKey = keys.CtrlC
+		}
+	}
 }
 
 // AddHistory appends entry to the interactive history list.

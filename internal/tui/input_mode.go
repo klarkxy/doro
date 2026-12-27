@@ -67,6 +67,7 @@ type lineInput struct {
 	prompt   *inputPrompt
 	mode     inputMode
 	first    bool
+	literal  bool // Pasted or recalled text must not become a mode command.
 	readline *ReadlineEditor
 }
 
@@ -96,7 +97,7 @@ func (input *lineInput) collect(ctx context.Context, ed LineEditor, primary, con
 			prompt = cont
 		}
 
-		input.first = first
+		input.first, input.literal = first, false
 		line, err := ed.ReadLine(ctx, prompt)
 		if err != nil {
 			if errors.Is(err, io.EOF) && !first && strings.TrimSpace(buf.String()) != "" {
@@ -105,7 +106,7 @@ func (input *lineInput) collect(ctx context.Context, ed LineEditor, primary, con
 			return "", "", err
 		}
 		if first {
-			if next := m.command(line); next != "" {
+			if next := m.command(line); !input.literal && next != "" {
 				return "", next, nil
 			}
 			if strings.TrimSpace(line) == "" {
@@ -147,22 +148,25 @@ type inputPrompt struct {
 	mode  inputMode
 	turn  <-chan struct{}
 
-	// Only an announced, non-secret question may inherit an in-flight
-	// key from a retry of the same kind in this execution.
+	// A retry can receive Ctrl+/ while its question is being printed.
+	// Only after announcement may it inherit a text key.
+	reply      bool
+	done       <-chan struct{}
 	replyReady atomic.Bool
 
-	// Only accessed under the window's ReadlineEditor.mu.
-	firstKey string
+	// A physical interrupt cancels its turn immediately. This flag lets
+	// the current prompt report it even if cancellation ends the read.
+	interrupted atomic.Bool
 }
 
-func (t *TUI) beginPrompt(ctx context.Context) (*inputPrompt, error) {
+func (t *TUI) beginPrompt(ctx context.Context, reply bool) (*inputPrompt, error) {
 	t.inputMu.Lock()
 	defer t.inputMu.Unlock()
 	// BorrowFloor can detach a callback before it reaches the editor.
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	p := &inputPrompt{owner: t, mode: t.inputMode, turn: t.interrupts.currentTurn()}
+	p := &inputPrompt{owner: t, mode: t.inputMode, turn: t.interrupts.currentTurn(), reply: reply, done: ctx.Done()}
 	t.promptGeneration.Store(p)
 	return p, nil
 }
@@ -172,6 +176,9 @@ func (t *TUI) beginPrompt(ctx context.Context) (*inputPrompt, error) {
 func (t *TUI) promptErrorLocked(ctx context.Context, p *inputPrompt, err error) error {
 	if t.promptGeneration.Load() != p {
 		return errPromptSuperseded
+	}
+	if p.interrupted.Load() {
+		err = ErrInterrupted
 	}
 	if errors.Is(err, ErrInterrupted) && p.turn != nil {
 		if t.interrupts.softInterruptTurn(p.turn) != InterruptSoft {
@@ -187,7 +194,7 @@ func (t *TUI) promptErrorLocked(ctx context.Context, p *inputPrompt, err error) 
 }
 
 func (t *TUI) readSubmission(ctx context.Context, depth int) (string, InputClassification, error) {
-	p, err := t.beginPrompt(ctx)
+	p, err := t.beginPrompt(ctx, false)
 	if err != nil {
 		return "", InputClassification{}, err
 	}

@@ -418,7 +418,7 @@ func (t *TUI) PromptAskFrom(ctx context.Context, fromActor string, floorDepth in
 func (t *TUI) PromptAnswer(ctx context.Context, fromActor string, floorDepth int, question string, secret bool) (string, InputClassification, error) {
 	// Register before displaying the question: the first keystroke after
 	// the announcement can still arrive at a detached readline.
-	p, err := t.beginPrompt(ctx)
+	p, err := t.beginPrompt(ctx, !secret)
 	if err != nil {
 		return "", InputClassification{}, err
 	}
@@ -441,7 +441,7 @@ func (t *TUI) PromptAnswer(ctx context.Context, fromActor string, floorDepth int
 
 // PromptConfirmation reads the CLI's y/n decision literally in either mode.
 func (t *TUI) PromptConfirmation(ctx context.Context, question string) (string, error) {
-	p, err := t.beginPrompt(ctx)
+	p, err := t.beginPrompt(ctx, false)
 	if err != nil {
 		return "", err
 	}

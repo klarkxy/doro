@@ -573,15 +573,6 @@ func (w *Window) getActiveEmit() func(tui.WindowEvent) error {
 	return w.activeEmit
 }
 
-func (w *Window) cancelActiveSubmit() {
-	w.activeMu.RLock()
-	cancel := w.activeCancel
-	w.activeMu.RUnlock()
-	if cancel != nil {
-		cancel()
-	}
-}
-
 func (w *Window) setActiveToolCallID(id string) string {
 	w.activeMu.Lock()
 	prev := w.activeToolCallID
@@ -590,24 +581,12 @@ func (w *Window) setActiveToolCallID(id string) string {
 	return prev
 }
 
-func (w *Window) getActiveToolCallID() string {
-	w.activeMu.RLock()
-	defer w.activeMu.RUnlock()
-	return w.activeToolCallID
-}
-
 func (w *Window) setActiveExecDone(ch <-chan struct{}) <-chan struct{} {
 	w.activeMu.Lock()
 	prev := w.activeExecDone
 	w.activeExecDone = ch
 	w.activeMu.Unlock()
 	return prev
-}
-
-func (w *Window) getActiveExecDone() <-chan struct{} {
-	w.activeMu.RLock()
-	defer w.activeMu.RUnlock()
-	return w.activeExecDone
 }
 
 func (w *Window) markActiveTurnUsedDoroAsk() {
@@ -1168,6 +1147,11 @@ func (w *Window) executeHumanTurn(
 	return outcome, nil
 }
 
+// A nested user.ask can outlive its tool. Carry the owning Agent's cancel
+// function through that tool's context so a late interrupt cannot target
+// another invocation, even on the same session.
+type agentInterruptKey struct{}
+
 func (w *Window) borrowForAgent(ctx context.Context, d *DoroParticipant, question string) (any, error) {
 	sess := w.currentSession()
 	if sess == nil || sess.Closed() {
@@ -1178,7 +1162,10 @@ func (w *Window) borrowForAgent(ctx context.Context, d *DoroParticipant, questio
 		if depth < 1 {
 			depth = 1
 		}
-		return d.runOnBorrowedFloor(floorCtx, sess, depth, question, w.getActiveEmit())
+		agentCtx, cancelAgent := context.WithCancel(floorCtx)
+		defer cancelAgent()
+		agentCtx = context.WithValue(agentCtx, agentInterruptKey{}, cancelAgent)
+		return d.runOnBorrowedFloor(agentCtx, sess, depth, question, w.getActiveEmit())
 	})
 }
 
@@ -1201,9 +1188,17 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		if depth < 1 {
 			depth = 1
 		}
+		// BorrowFloor can detach this callback during the read. Capture the
+		// owning submit and tool together while this borrow is still live.
+		w.activeMu.RLock()
+		cancel, execDone, callID := w.activeCancel, w.activeExecDone, w.activeToolCallID
+		w.activeMu.RUnlock()
+		if err := floorCtx.Err(); err != nil {
+			return nil, err
+		}
 		reply, err := u.asker(floorCtx, UserAskRequest{
 			SessionID:  sid,
-			ToolCallID: w.getActiveToolCallID(),
+			ToolCallID: callID,
 			FromActor:  fromActor,
 			FloorDepth: depth,
 			Question:   question,
@@ -1211,11 +1206,27 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		})
 		if err != nil {
 			if errors.Is(err, tui.ErrInterrupted) {
-				interruptedExec = w.getActiveExecDone()
-				// Cancel the outer evaluation before an inner tool can finish
-				// unwinding and deliver a rejection to its caller.
-				w.cancelActiveSubmit()
-				sess.InterruptAll()
+				interruptedExec = execDone
+				if cancel != nil {
+					// Stop the outer evaluation first so JS cannot catch the
+					// Agent's rejection. The session slot may then be reused.
+					cancel()
+				} else {
+					// A direct Session.Submit has no window cancel function.
+					// Its root TurnEventEnd takes w.mu before releasing the
+					// slot, so it cannot be replaced between check and signal.
+					w.mu.RLock()
+					if w.sess == sess && floorCtx.Err() == nil {
+						sess.InterruptAll()
+					}
+					w.mu.RUnlock()
+				}
+				// Cancellation of the outer evaluation can reach async host
+				// calls later. Cancel this Agent before releasing the user
+				// floor and letting a timed-out tool return to its loop.
+				if cancelAgent, ok := floorCtx.Value(agentInterruptKey{}).(context.CancelFunc); ok {
+					cancelAgent()
+				}
 				return nil, context.Canceled
 			}
 			return nil, err

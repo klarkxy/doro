@@ -322,7 +322,7 @@ func TestCommonJSPublicStackPositions(t *testing.T) {
 			}
 		}
 		stack := mustEval(t, r, "(() => {try {"+code+"} catch (e) {return e.stack}})()", nil).Value.(string)
-		if strings.Contains(stack, "doro-cjs:") || !strings.Contains(stack, fmt.Sprintf("/node_modules/%s.js:%d:", tc.name, tc.line)) {
+		if strings.Contains(stack, "doro-cjs:") || !strings.Contains(stack, fmt.Sprintf("/node_modules/%s.js:%d:12(", tc.name, tc.line)) {
 			t.Errorf("raw stack exposed the wrapper: %s", stack)
 		}
 	}
@@ -330,5 +330,63 @@ func TestCommonJSPublicStackPositions(t *testing.T) {
 	var ev *EvalError
 	if !errors.As(err, &ev) || ev.Filename != "doro-cjs:/other.js" || ev.Line != 12 || ev.Column != 73 {
 		t.Fatalf("external source changed: %v", err)
+	}
+}
+
+func TestCommonJSFirstLineStackAcrossReload(t *testing.T) {
+	const original = `var make = () => Error("original"); module.exports = make; return`
+	files := reloadFiles{"demo.js": original}
+	r := reloadRuntime(t, modules.NewStaticRegistry(files), modules.Limits{})
+	mustEval(t, r, `const old = require("demo")`, nil)
+	files["demo.js"] = `module.exports = () => Error("new")`
+	mustEval(t, r, `const fresh = require.reload("demo")`, nil)
+	for _, tc := range []struct{ fn, source string }{{"old", original}, {"fresh", files["demo.js"]}} {
+		column := strings.Index(tc.source, "Error(") + len("Error(")
+		want := fmt.Sprintf("/node_modules/demo.js:1:%d(", column)
+		// No throw or exception mapping runs before the script sees this.
+		stack := mustEval(t, r, tc.fn+"().stack", nil).Value.(string)
+		if !strings.Contains(stack, want) {
+			t.Errorf("%s stack = %s, want %s", tc.fn, stack, want)
+		}
+		for _, code := range []string{"throw " + tc.fn + "()", "await Promise.reject(" + tc.fn + "())"} {
+			_, err := r.Eval(t.Context(), code, nil)
+			var ev *EvalError
+			if !errors.As(err, &ev) || ev.Filename != "/node_modules/demo.js" || ev.Line != 1 || ev.Column != column {
+				t.Errorf("%s: expected %s, got %v", code, want, err)
+			}
+		}
+	}
+}
+
+func TestReloadExternalFirstLineWithProgramCounter(t *testing.T) {
+	r := reloadRuntime(t, modules.NewStaticRegistry(reloadFiles{"demo.js": `exports.n = 1`}), modules.Limits{})
+	mustEval(t, r, `require("demo")`, nil)
+	for _, file := range []string{"/srv/remote.js", "/node_modules/demo.js"} {
+		_, err := r.Eval(t.Context(), `await Promise.reject({stack: inputs.stack})`, map[string]any{
+			"stack": "Error: remote\n    at run (" + file + ":1:86(4))\n    at " + file + ":1:7(10)",
+		})
+		var ev *EvalError
+		if !errors.As(err, &ev) || ev.Filename != file || ev.Line != 1 || ev.Column != 86 ||
+			len(ev.Stack) != 2 || ev.Stack[0].Column != 86 || ev.Stack[1].Column != 7 {
+			t.Errorf("external frame %s changed: %+v", file, ev)
+		}
+	}
+}
+
+func TestCommonJSSyntaxPositions(t *testing.T) {
+	for _, tc := range []struct {
+		source       string
+		line, column int
+	}{
+		{`const x = ;`, 1, 11},              // parser, before rebasing
+		{`const x = 1; const x = 2`, 1, 20}, // compiler, after rebasing
+		{"const x = 1;\r\nconst x = 2", 2, 7},
+	} {
+		_, err := compileCJSModule("/demo.js", tc.source)
+		var ev *EvalError
+		if !errors.As(err, &ev) || ev.Kind != ErrKindSyntax || ev.Filename != "/demo.js" ||
+			ev.Line != tc.line || ev.Column != tc.column {
+			t.Errorf("compile %q: got %v, want %d:%d", tc.source, err, tc.line, tc.column)
+		}
 	}
 }

@@ -165,3 +165,116 @@ func TestReloadDiscardedCallerCannotRebindFromPromise(t *testing.T) {
 		})
 	}
 }
+
+func TestReloadRejectsDiscardedCallerAfterEntryChange(t *testing.T) {
+	for _, fail := range []string{"caller", "candidate", "candidate dependency"} {
+		t.Run(fail, func(t *testing.T) {
+			files := reloadFiles{
+				"caller.js":    `module.exports = require`,
+				"pkg/index.js": `exports.version = 1`,
+				"pkg/next.js":  `exports.version = ++globalThis.loads`,
+			}
+			r := reloadRuntime(t, modules.NewStaticRegistry(files), modules.Limits{})
+			if fail == "caller" {
+				files["caller.js"] = `globalThis.escaped = require; throw Error("discard")`
+				expectReloadError(t, r, `require("caller")`, "discard")
+			} else {
+				mustEval(t, r, `const original = require("caller")`, nil)
+				files["caller.js"] = `globalThis.escaped = require; throw Error("discard")`
+				if fail == "candidate dependency" {
+					files["caller.js"] = `require("./dep"); throw Error("discard")`
+					files["dep.js"] = `globalThis.escaped = require`
+				}
+				expectReloadError(t, r, `require.reload("caller")`, "discard")
+			}
+			mustEval(t, r, `
+				globalThis.loads = 0
+				const first = escaped("pkg")
+				const refresh = escaped.reload
+			`, nil)
+			files["pkg/package.json"] = `{"main":"next.js"}`
+			files["caller.js"] = `module.exports = require`
+			mustEval(t, r, `const next = require("pkg/next")`, nil)
+			expectReloadError(t, r, `refresh("pkg")`, "source changed")
+			if mustEval(t, r, `
+				first.version === 1 && loads === 1 && require("pkg/next") === next &&
+					require("caller")("pkg") === next && escaped("pkg") === first
+			`, nil).Value != true {
+				t.Fatal("the escaped caller replaced the new entry or pinned its successor")
+			}
+		})
+	}
+}
+
+func TestReloadDiscardedCallerPinsStayPrivateAcrossRollback(t *testing.T) {
+	files := reloadFiles{
+		"caller.js":    `globalThis.escaped = require; throw Error("discard")`,
+		"pkg/index.js": `exports.version = 1`,
+		"pkg/next.js":  `exports.version = 2`,
+		"root.js":      `exports.ready = true`,
+	}
+	r := reloadRuntime(t, modules.NewStaticRegistry(files), modules.Limits{})
+	expectReloadError(t, r, `require("caller")`, "discard")
+	mustEval(t, r, `const first = escaped; const old = first("pkg"); require("root")`, nil)
+	expectReloadError(t, r, `require("caller")`, "discard")
+	files["root.js"] = `escaped("pkg"); throw Error("rollback")`
+	expectReloadError(t, r, `require.reload("root")`, "rollback")
+	files["pkg/package.json"] = `{"main":"next.js"}`
+	files["caller.js"] = `module.exports = require`
+	if mustEval(t, r, `
+		const next = escaped("pkg")
+		next.version === 2 && first("pkg") === old && require("caller")("pkg") === next
+	`, nil).Value != true {
+		t.Fatal("a private binding was shared across attempts or survived candidate rollback")
+	}
+	files["pkg/next.js"] = `exports.version = 3`
+	if mustEval(t, r, `escaped.reload("pkg").version === 3 && first("pkg") === old`, nil).Value != true {
+		t.Fatal("unchanged private target could not be reloaded independently")
+	}
+}
+
+func TestReloadCycleUsesNextReadWhenFirstTargetFails(t *testing.T) {
+	for _, outer := range []string{"fresh", "cached", "initializing"} {
+		t.Run(outer, func(t *testing.T) {
+			files := reloadFiles{
+				"caller.js": `exports.read = () => require("pkg"); exports.refresh = () => require.reload("pkg")`,
+				"pkg/index.js": `
+					Object.defineProperty(module, "exports", {get() {
+						if (armed) {
+							armed = false
+							changeEntry()
+							exports.inner = caller.read()
+						}
+						return exports
+					}})
+					if (reenter) caller.read()
+				`,
+				"pkg/next.js": `
+					if (++attempts > 1) throw Error("retried failed target")
+					globalThis.outer = reenter ? require("./index") : caller.read()
+					if (outer.inner !== exports || caller.read() !== exports) throw Error("lost first read")
+					throw Error("first target failed")
+				`,
+			}
+			r := reloadRuntime(t, modules.NewStaticRegistry(files), modules.Limits{})
+			mustEval(t, r, `
+				globalThis.armed = false
+				globalThis.attempts = 0
+				globalThis.changeEntry = inputs.change
+				globalThis.reenter = inputs.reenter
+				const caller = require("caller")
+				if (inputs.preload) require("pkg/index")
+				armed = true
+			`, map[string]any{"change": changePackageEntry(files), "preload": outer == "cached", "reenter": outer == "initializing"})
+			expectReloadError(t, r, `require("pkg/next")`, "first target failed")
+			// The package still points to the failed inner target. The outer
+			// read completed second and its target finished successfully.
+			if mustEval(t, r, `caller.read() === outer && attempts === 1`, nil).Value != true || len(r.modLoader.pendingIDs) != 0 {
+				t.Fatal("lost the surviving read or retained a provisional binding")
+			}
+			files["pkg/next.js"] = `exports.version = 2`
+			mustEval(t, r, `require("pkg/next")`, nil)
+			expectReloadError(t, r, `caller.refresh()`, "source changed")
+		})
+	}
+}

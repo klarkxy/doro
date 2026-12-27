@@ -50,6 +50,18 @@ func TestSummaryBudgetConfiguration(t *testing.T) {
 		show(1024, args...)
 		show(64, append(args, "--max-summary-bytes", "64")...)
 	}
+	if err := os.WriteFile(path, []byte(`{}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	show(1024, "mcp", "--config", path)
+	for _, raw := range []string{`"64"`, "64.5", "true"} {
+		if err := os.WriteFile(path, []byte(`{"max_summary_bytes":`+raw+`}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadMCPConfigFile(path); err == nil || !strings.Contains(err.Error(), "max_summary_bytes") {
+			t.Errorf("non-integer config %s: %v", raw, err)
+		}
+	}
 	write(16384)
 	show(16384, "mcp", "--config", path)
 	got := show(1024, "mcp", "--config", path, "--max-summary-bytes", "1024")
@@ -65,6 +77,21 @@ func TestSummaryBudgetConfiguration(t *testing.T) {
 		if _, err := LoadMCPConfigFile(path); err == nil || !strings.Contains(err.Error(), "max_summary_bytes") {
 			t.Fatalf("bad config %d: %v", n, err)
 		}
+	}
+}
+
+func TestSummaryBudgetRejectsNull(t *testing.T) {
+	doctor, out, _ := doctorFixture(t)
+	path := filepath.Join(doctor.WorkDir, "mcp.json")
+	if err := os.WriteFile(path, []byte(`{"max_summary_bytes":null}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	app, _, stderr := newTestApp("", emptyEnv)
+	if rc := app.Run([]string{"mcp", "--config", path, "--show-config"}); rc != 2 || !strings.Contains(stderr.String(), "max_summary_bytes") {
+		t.Errorf("mcp accepted null or missed field name: exit %d, %s", rc, stderr)
+	}
+	if rc := doctor.Run([]string{"doctor", "--mcp-config", path}); rc != 1 || !strings.Contains(out.String(), "FAIL  mcp config") {
+		t.Errorf("doctor failed to diagnose null: exit %d, %s", rc, out)
 	}
 }
 

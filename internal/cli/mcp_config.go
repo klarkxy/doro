@@ -35,7 +35,7 @@ type MCPConfigFile struct {
 	Timeout         *string            `json:"timeout,omitempty"`
 	MaxResultBytes  *int               `json:"max_result_bytes,omitempty"`
 	MaxLogBytes     *int               `json:"max_log_bytes,omitempty"`
-	MaxSummaryBytes *int               `json:"max_summary_bytes,omitempty"`
+	MaxSummaryBytes json.RawMessage    `json:"max_summary_bytes,omitempty"`
 	MaxHotVMs       *int               `json:"max_hot_vms,omitempty"`
 	MaxSessions     *int               `json:"max_sessions,omitempty"`
 	IdleTTL         *string            `json:"idle_ttl,omitempty"`
@@ -291,11 +291,14 @@ func LoadMCPConfigFileForWorkDirs(path string, workDirs []string) (ResolvedMCPCo
 		v := *file.MaxLogBytes
 		res.MaxLogBytes = &v
 	}
+	// A missing field selects the default. An explicit JSON null is not an integer.
 	if file.MaxSummaryBytes != nil {
-		if err := preset.ValidateSummaryBytes(*file.MaxSummaryBytes); err != nil {
+		if err := json.Unmarshal(file.MaxSummaryBytes, &res.MaxSummaryBytes); err != nil || res.MaxSummaryBytes == nil {
+			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: field \"max_summary_bytes\" must be an integer", cleanPath)
+		}
+		if err := preset.ValidateSummaryBytes(*res.MaxSummaryBytes); err != nil {
 			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: field \"max_summary_bytes\" %w", cleanPath, err)
 		}
-		res.MaxSummaryBytes = file.MaxSummaryBytes
 	}
 
 	// max_hot_vms vs deprecated max_sessions

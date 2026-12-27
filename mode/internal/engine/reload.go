@@ -13,7 +13,10 @@ type reloadAttempt struct {
 	published moduleCache
 	// Register async calls for cancellation in addition to their owning turn.
 	// A separate pointer keeps successful callbacks from retaining the old cache.
-	calls        *evalScope
+	calls *evalScope
+	// Settlement is queued on the same loop, so none of these calls can
+	// settle before the synchronous initializer commits or rolls back.
+	pending      map[int64]int
 	privateReads []resolveKey
 }
 
@@ -71,7 +74,11 @@ func checkReloadable(vm *goja.Runtime, entry *cjsModule) {
 // dependencies. Shared JS objects and external effects are not transactional.
 func (m *moduleLoader) replaceModule(vm *goja.Runtime, key resolveKey, resolved *modules.ResolvedModule, old *cjsModule) goja.Value {
 	before := m.moduleCache
-	attempt := &reloadAttempt{published: before, calls: &evalScope{}}
+	attempt := &reloadAttempt{
+		published: before,
+		calls:     &evalScope{hosts: &hostLifetime{}},
+		pending:   make(map[int64]int),
+	}
 	m.reload = attempt
 	loop := m.rt.loop
 	// Keep the caller's turn. If a discarded reaction starts another
@@ -100,6 +107,7 @@ func (m *moduleLoader) replaceModule(vm *goja.Runtime, key resolveKey, resolved 
 		if !committed {
 			attempt.calls.aborted.Store(true)
 			attempt.calls.cancelHostCalls()
+			loop.abandonReloadCalls(attempt.pending)
 			loop.cancelTimersAfter(timers)
 			for _, key := range attempt.privateReads {
 				delete(key.discarded.pins, key.spec)

@@ -264,7 +264,8 @@ type Request struct {
 
 	// Internal executes setup/bootstrap code in the live VM without allocating or
 	// incrementing TurnSeq, without binding _ / _<n> / _error, without draining
-	// BackgroundLogs, and without emitting OnTurnEvent / OnExit callbacks.
+	// BackgroundLogs or BackgroundSourceWarnings, and without emitting
+	// OnTurnEvent / OnExit callbacks.
 	// Cancellation, timeouts, floor mutual exclusion, and Redact still apply.
 	Internal bool
 }
@@ -277,6 +278,12 @@ type Result struct {
 	// SourceWarningsDropped counts calls not covered by those eight, including
 	// every repeat of an unretained warning. Delivery order can affect the count.
 	SourceWarningsDropped int `json:"source_warnings_dropped,omitempty"`
+
+	// BackgroundSourceWarnings is a separate batch from completed turns.
+	// The first eight distinct (turn, warning) pairs are retained, with the
+	// same drop policy as SourceWarnings. Internal submissions do not drain it.
+	BackgroundSourceWarnings        []BackgroundSourceWarning `json:"background_source_warnings,omitempty"`
+	BackgroundSourceWarningsDropped int                       `json:"background_source_warnings_dropped,omitempty"`
 
 	SessionID string `json:"session_id,omitempty"`
 	// TurnSeq is the globally monotonic turn sequence number (1-based) matching turn-N.js.
@@ -686,7 +693,10 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 		turnID:    turnID,
 	}
 	evalCtx := withFloorToken(turnCtx, tok)
-	hostBaseCtx := withFloorToken(execCtx, tok)
+	// The transport releases execCtx as soon as it sends the response. Keep
+	// its values for saved Promises. The engine enforces the original deadline,
+	// explicit turn interruption and VM closure independently of that release.
+	hostBaseCtx := withFloorToken(context.WithoutCancel(execCtx), tok)
 
 	var (
 		turnSeq      int64
@@ -745,9 +755,10 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 	defer releaseSlot()
 
 	execRes, err := s.rt.EvalWithOptions(evalCtx, req.Code, req.Inputs, engine.EvalOptions{
-		Internal:    req.Internal,
-		MinTurnSeq:  req.MinTurnSeq,
-		HostBaseCtx: hostBaseCtx,
+		Internal:     req.Internal,
+		MinTurnSeq:   req.MinTurnSeq,
+		HostBaseCtx:  hostBaseCtx,
+		HostFrameCtx: frame.borrowCtx,
 		OnLogScopeStart: func(scopeID int64) {
 			s.mu.Lock()
 			logScopeID = scopeID
@@ -778,12 +789,6 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 		},
 	})
 
-	for i := range execRes.SourceWarnings {
-		w := &execRes.SourceWarnings[i]
-		w.Source = s.redactWarningField(w.Source, engine.MaxSourceNameBytes)
-		w.Reason = s.redactWarningField(w.Reason, engine.MaxSourceReasonBytes)
-		w.Hint = s.redactWarningField(w.Hint, engine.MaxSourceHintBytes)
-	}
 	effectiveSeq := turnSeq
 	if !req.Internal && effectiveSeq == 0 {
 		if execRes.TurnSeq > 0 {
@@ -833,8 +838,6 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 			FloorDepth:              depth,
 			Status:                  StatusCompleted,
 			HasResult:               execRes.HasResult,
-			SourceWarnings:          execRes.SourceWarnings,
-			SourceWarningsDropped:   execRes.SourceWarningsDropped,
 			Value:                   execRes.Value,
 			Preview:                 execRes.Preview,
 			Truncated:               execRes.Truncated,
@@ -850,6 +853,7 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 			ExitRequested:           execRes.ExitRequested,
 			ExitCode:                execRes.ExitCode,
 		}
+		s.attachSourceWarnings(&res, execRes, req.Internal)
 		emitEnd(res)
 		releaseSlot()
 		if !req.Internal && res.ExitRequested && s.onExit != nil {
@@ -860,8 +864,7 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 
 	res, submitErr := s.mapSubmitError(turnCtx, actor, depth, effectiveSeq, err, bgSnap, prepareFinish)
 	res.LastTurnSeq = lastSeq()
-	res.SourceWarnings = execRes.SourceWarnings
-	res.SourceWarningsDropped = execRes.SourceWarningsDropped
+	s.attachSourceWarnings(&res, execRes, req.Internal)
 	emitEnd(res)
 	releaseSlot()
 	return res, submitErr

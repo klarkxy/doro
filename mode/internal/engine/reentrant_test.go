@@ -232,6 +232,8 @@ func TestRuntime_CrossScopeSharedPromiseThenSoftInterrupt(t *testing.T) {
 		outerRes, outerErr = r.Eval(context.Background(), `
 			const surviving = "ok";
 			globalThis.hp = inputs.slowHost();
+			let sibling = "";
+			hp.then(v => v).then(v => { sibling = v });
 			let caught = "";
 			try {
 				await inputs.ask();
@@ -266,7 +268,7 @@ func TestRuntime_CrossScopeSharedPromiseThenSoftInterrupt(t *testing.T) {
 	if m["surviving"] != "ok" || m["caught"] == "" {
 		t.Fatalf("unexpected outer result: %#v", outerRes.Value)
 	}
-	if got := mustEval(t, r, `surviving`, nil).Value; got != "ok" {
+	if got := mustEval(t, r, `surviving + ":" + sibling`, nil).Value; got != "ok:settled-by-A" {
 		t.Fatalf("runtime corrupted after cross-scope .then soft interrupt: %#v", got)
 	}
 }

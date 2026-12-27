@@ -203,6 +203,12 @@ func emitAgentEvent(
 		if len(tr.Logs) > 0 {
 			rawOut["logs"] = tr.Logs
 		}
+		if len(tr.BackgroundSourceWarnings) > 0 {
+			rawOut["background_source_warnings"] = tr.BackgroundSourceWarnings
+		}
+		if tr.BackgroundSourceWarningsDropped > 0 {
+			rawOut["background_source_warnings_dropped"] = tr.BackgroundSourceWarningsDropped
+		}
 		if tr.LogsTruncated {
 			rawOut["logs_truncated"] = true
 			rawOut["logs_dropped"] = tr.LogsDropped
@@ -313,8 +319,8 @@ func formatToolResultContent(tr *agent.ToolCallResultEvent) string {
 			parts = append(parts, fmt.Sprintf("error: %s", tr.Error.Message))
 		}
 	}
-	if tr.Notice != "" {
-		parts = append(parts, tr.Notice)
+	if notice := tr.DisplayNotice(); notice != "" {
+		parts = append(parts, notice)
 	}
 	return strings.Join(parts, "\n")
 }

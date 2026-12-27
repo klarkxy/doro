@@ -220,6 +220,11 @@ type RunCodeOutput struct {
 	BackgroundLogsTruncated bool            `json:"background_logs_truncated,omitempty"`
 	BackgroundLogsDropped   int             `json:"background_logs_dropped,omitempty"`
 	Error                   *mode.Error     `json:"error,omitempty"`
+
+	// Late deliveries belong to the indicated original turns, independently
+	// of the current result and its output budget.
+	BackgroundSourceWarnings        []mode.BackgroundSourceWarning `json:"background_source_warnings,omitempty"`
+	BackgroundSourceWarningsDropped int                            `json:"background_source_warnings_dropped,omitempty"`
 }
 
 // Server exposes doro mode over MCP stdio with a single run_code tool backed by host.Manager.
@@ -1113,5 +1118,8 @@ func buildRunCodeOutput(sessionName, logicalSessionID string, vmGen int, res mod
 		BackgroundLogsTruncated: res.BackgroundLogsTruncated,
 		BackgroundLogsDropped:   res.BackgroundLogsDropped,
 		Error:                   res.Error,
+
+		BackgroundSourceWarnings:        res.BackgroundSourceWarnings,
+		BackgroundSourceWarningsDropped: res.BackgroundSourceWarningsDropped,
 	}
 }

@@ -54,7 +54,7 @@ func TestWindowCatalogKeepsPackageCandidatesAndPrivateMetadataApart(t *testing.T
 		t.Errorf("listed %d times in standalone window", reg.listed)
 	}
 	bridge := &HostBridge{humanActor: "user"}
-	s, err := bridge.createDeferredSession(opts, newWindowCatalog(opts))
+	s, err := bridge.createDeferredSession(opts, newWindowCatalog(opts), &statusVM{})
 	if err != nil {
 		t.Fatal(err)
 	}

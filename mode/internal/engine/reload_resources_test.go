@@ -34,6 +34,9 @@ func TestReloadCancelsOnlyCandidateTimers(t *testing.T) {
 	if result.Value != "reject,before" || r.loop.ActiveTimers() != 2 {
 		t.Fatalf("got %v and %d timers, want only the original and caller timers", result.Value, r.loop.ActiveTimers())
 	}
+	if a := r.loop.BackgroundActivity(); a.Timers != 2 {
+		t.Fatalf("expected the original and caller timers only: %+v", a)
+	}
 	files["demo.js"] = `setImmediate(() => events.push("committed"))`
 	result = mustEval(t, r, `
 		require.reload("demo")
@@ -143,6 +146,9 @@ func TestReloadCancelsPendingAndQueuedHostCalls(t *testing.T) {
 	`, nil)
 	if got.Value != true || effects.Load() != 1 {
 		t.Fatalf("unexpected settlement, cache or side effect: %v, calls=%d", got.Value, effects.Load())
+	}
+	if a := r.loop.BackgroundActivity(); a.PendingCalls != 0 || a.UnconfirmedCalls != 2 {
+		t.Fatalf("rolled-back calls still pending or counted twice: %+v", a)
 	}
 	files["demo.js"] = `exports.result = require("probe").fast()`
 	if got := mustEval(t, r, `await require.reload("demo").result`, nil); got.Value != int64(42) {

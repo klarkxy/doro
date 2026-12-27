@@ -1336,6 +1336,8 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 					notice = "Execution outcome is unconfirmed after write dispatch; automatic replay was suppressed. Verify external state before continuing."
 				}
 				resEv := ToolCallResultEvent{
+					BackgroundWarnings: execRes.BackgroundWarnings,
+
 					CallID:         tc.ID,
 					ToolName:       tc.Name,
 					Index:          execRes.Index,
@@ -1397,6 +1399,8 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 					}
 				}
 				resEv := ToolCallResultEvent{
+					BackgroundWarnings: execRes.BackgroundWarnings,
+
 					CallID:         tc.ID,
 					ToolName:       tc.Name,
 					Index:          execRes.Index,
@@ -1458,6 +1462,8 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 			}
 
 			resEv := ToolCallResultEvent{
+				BackgroundWarnings: execRes.BackgroundWarnings,
+
 				CallID:         tc.ID,
 				ToolName:       tc.Name,
 				Index:          execRes.Index,
@@ -1542,6 +1548,7 @@ func parseRunCodeArguments(raw json.RawMessage) (runCodeArgs, error) {
 }
 
 type toolFeedbackPayload struct {
+	BackgroundWarnings
 	Index                   int64           `json:"index,omitempty"`
 	VMGeneration            int             `json:"vm_generation,omitempty"`
 	Status                  string          `json:"status"`
@@ -1567,6 +1574,8 @@ type toolFeedbackPayload struct {
 
 func marshalToolFeedback(ev ToolCallResultEvent, bg *BackgroundLogsEvent, extraNotice string) string {
 	p := toolFeedbackPayload{
+		BackgroundWarnings: ev.BackgroundWarnings,
+
 		Index:          ev.Index,
 		VMGeneration:   ev.VMGeneration,
 		Status:         ev.Status,

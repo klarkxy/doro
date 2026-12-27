@@ -135,7 +135,7 @@ func newMCPSessionVM(ctx context.Context, cfg mcpVMBuildConfig) (*mcpSessionVM, 
 	}
 	isNamed := !cfg.Spec.Ephemeral && cfg.HostMgr != nil
 	if isNamed {
-		overlay.sessionExports = host.SessionModuleExports(cfg.HostMgr, cfg.Spec.Key)
+		overlay.sessionExports = cfg.HostMgr.SessionControl(cfg.Spec.Key).ModuleExports(cfg.ModeOpts.InputLimits)
 	}
 
 	opts := cfg.ModeOpts

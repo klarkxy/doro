@@ -164,6 +164,7 @@ func (r *hostSessionRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		BackgroundLogs:          res.BackgroundLogs,
 		BackgroundLogsTruncated: res.BackgroundLogsTruncated,
 		BackgroundLogsDropped:   res.BackgroundLogsDropped,
+		BackgroundWarnings:      agent.BackgroundWarningsFrom(res),
 		StatePartial:            res.StatePartial,
 		SessionClosed:           sessClosed,
 		SessionRebuilt:          sessRebuilt,

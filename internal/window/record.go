@@ -3,6 +3,7 @@ package window
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +17,7 @@ import (
 // Everything in PublicRecord is visible to both the human and Agent participants;
 // private Agent reasoning/thinking never enters PublicRecord.
 type PublicTurn struct {
+	agent.BackgroundWarnings
 	TurnSeq        int64            `json:"turn_seq"`
 	VMSeq          int64            `json:"vm_seq,omitempty"`
 	Actor          string           `json:"actor"`
@@ -96,6 +98,7 @@ func (p *PublicRecord) Append(turn PublicTurn) int64 {
 	if turn.Timestamp.IsZero() {
 		turn.Timestamp = time.Now().UTC()
 	}
+	turn.BackgroundSourceWarnings = slices.Clone(turn.BackgroundSourceWarnings)
 	if len(turn.Logs) > 0 {
 		turn.Logs = append([]mode.LogEntry(nil), turn.Logs...)
 	}
@@ -173,7 +176,37 @@ func (p *PublicRecord) Get(turnSeq int64) (PublicTurn, bool) {
 	return clonePublicTurn(p.turns[idx]), true
 }
 
+// toolWarnings is called just after the tool is recorded. Its reserved
+// sequence precedes any user.ask replies made while it held the floor.
+// Only model feedback combines them. Each screen turn keeps its own receipt.
+func (p *PublicRecord) toolWarnings(seq int64) agent.BackgroundWarnings {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	idx, ok := p.bySeq[seq]
+	if !ok {
+		return agent.BackgroundWarnings{}
+	}
+	tool := p.turns[idx]
+	out := tool.BackgroundWarnings
+	out.BackgroundSourceWarnings = slices.Clone(out.BackgroundSourceWarnings)
+	const limit = 8 // Match the mode background warning batch limit.
+	for _, reply := range p.turns[idx+1:] {
+		if reply.FloorDepth <= tool.FloorDepth {
+			break
+		}
+		if !reply.IsHuman || reply.FloorDepth != tool.FloorDepth+1 {
+			continue
+		}
+		ws := reply.BackgroundSourceWarnings
+		keep := min(max(0, limit-len(out.BackgroundSourceWarnings)), len(ws))
+		out.BackgroundSourceWarnings = append(out.BackgroundSourceWarnings, ws[:keep]...)
+		out.BackgroundSourceWarningsDropped += reply.BackgroundSourceWarningsDropped + len(ws) - keep
+	}
+	return out
+}
+
 func clonePublicTurn(t PublicTurn) PublicTurn {
+	t.BackgroundSourceWarnings = slices.Clone(t.BackgroundSourceWarnings)
 	if len(t.Logs) > 0 {
 		t.Logs = append([]mode.LogEntry(nil), t.Logs...)
 	}
@@ -314,6 +347,11 @@ func (p *PublicRecord) formatSingleTurnForAgent(t PublicTurn) string {
 		}
 	}
 
+	if notice := t.BackgroundNotice(); notice != "" {
+		b.WriteString(tui.StripANSI(r.RenderSystemNotice(t.FloorDepth, notice)))
+		b.WriteByte('\n')
+	}
+
 	if t.Error != nil || t.ErrorMessage != "" {
 		errInfo := tui.ErrorInfo{
 			Status:  string(t.Status),
@@ -391,6 +429,9 @@ func (p *PublicRecord) ExportJS() string {
 			if summary != "" {
 				fmt.Fprintf(&b, "// => %s\n", summary)
 			}
+		}
+		if notice := t.BackgroundNotice(); notice != "" {
+			fmt.Fprintf(&b, "// %s\n", sanitizeJSLineComment(notice))
 		}
 		if t.ErrorMessage != "" {
 			fmt.Fprintf(&b, "// error: %s\n", sanitizeJSLineComment(t.ErrorMessage))

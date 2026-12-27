@@ -189,9 +189,17 @@ func TestReloadBackgroundOverflowRestoresUnscopedJob(t *testing.T) {
 
 	entered := make(chan struct{})
 	var dispatched atomic.Int32
+	// The failed turn cannot dispatch another host function. Use a
+	// loop-only test marker so the overflow is actually reached.
+	ready := make(chan error, 1)
+	r.loop.RunOnLoop(func(vm *goja.Runtime) {
+		ready <- vm.Set("mark", func() { close(entered) })
+	})
+	if err := <-ready; err != nil {
+		t.Fatal(err)
+	}
 	mustEval(t, r, `
 		globalThis.start = inputs.start
-		globalThis.mark = inputs.mark
 		globalThis.gate = new Promise(resolve => { globalThis.openGate = resolve })
 		require("demo")
 	`, map[string]any{
@@ -201,10 +209,6 @@ func TestReloadBackgroundOverflowRestoresUnscopedJob(t *testing.T) {
 			}
 			return ctx
 		}}, func(context.Context, []any) (any, error) { return 1, nil }),
-		"mark": NewSyncFunc("mark", func(context.Context, []any) (any, error) {
-			close(entered)
-			return nil, nil
-		}),
 	})
 	files["demo.js"] = `
 		gate.then(() => {

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/internal/window"
@@ -404,8 +405,7 @@ waitLoop:
 				return ExitRuntimeError
 			}
 		} else {
-			// Source notices are delivered at turn end, even when console
-			// output was already streamed before exit(code).
+			// Warnings arrive at turn end, even when logs were already streamed.
 			res.HasResult = false
 			res.Error = nil
 			writeHumanTurnOutputWithOptions(a.stdout(), a.stderr(), "run", res, nil, false, opts.LiveConsole)
@@ -502,6 +502,9 @@ func writeHumanTurnOutputWithOptions(stdout, stderr io.Writer, prefix string, re
 		}
 	}
 
+	if notice := agent.BackgroundWarningsFrom(res).BackgroundNotice(); notice != "" {
+		fmt.Fprintf(stderr, "[notice] %s\n", notice)
+	}
 	if res.HasResult {
 		writeResultValue(stdout, res)
 		switch {

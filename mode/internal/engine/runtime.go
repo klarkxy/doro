@@ -20,15 +20,30 @@ import (
 // event loop to stop and clear an interrupt before reporting EvalError.Stuck = true.
 const DefaultInterruptGrace = 150 * time.Millisecond
 
+// hostLifetime stays reachable through pending callbacks after unregisterScope.
+// A failed turn still delivers rejections, but cannot start more host work.
+type hostLifetime struct {
+	activity scopeActivity // protected by EventLoop.mu until LeaveScope
+	// Count of outstanding goja subscriptions, protected by EventLoop.mu.
+	reactions uint64
+	deadline  time.Time
+	timed     bool
+	frameCtx  context.Context
+	stopped   atomic.Bool
+}
+
 type evalScope struct {
 	scopeID int64
 	ctx     context.Context
 	hostCtx context.Context
+	hosts   *hostLifetime
 	aborted atomic.Bool
 
-	exitRequested atomic.Bool
-	exitCode      atomic.Int64
-	onExitFunc    func(code int)
+	exitRequested      atomic.Bool
+	exitCode           atomic.Int64
+	onExitFunc         func(code int)
+	beginInterrupt     func(error) uint64
+	commitRuntimeError func(error) // loop only, including async host delivery
 
 	hostMu      sync.Mutex
 	nextHostID  uint64
@@ -40,7 +55,7 @@ type evalScope struct {
 	sourceWarningsDropped int
 }
 
-func (s *evalScope) triggerExit(code int) {
+func (s *evalScope) triggerExit(loop *EventLoop, code int) {
 	if s == nil {
 		return
 	}
@@ -49,6 +64,9 @@ func (s *evalScope) triggerExit(code int) {
 	}
 	s.exitCode.Store(int64(code))
 	s.aborted.Store(true)
+	// The waiting caller may unregister this scope immediately on publication.
+	loop.CancelScope(s.scopeID)
+	s.cancelHostCalls()
 	if s.onExitFunc != nil {
 		s.onExitFunc(code)
 	}
@@ -59,7 +77,7 @@ func (s *evalScope) registerHostCancel(cancel context.CancelFunc) func() {
 		return nil
 	}
 	s.hostMu.Lock()
-	if s.aborted.Load() {
+	if s.aborted.Load() || s.hosts.stopped.Load() {
 		s.hostMu.Unlock()
 		cancel()
 		return nil
@@ -83,6 +101,7 @@ func (s *evalScope) cancelHostCalls() {
 		return
 	}
 	s.hostMu.Lock()
+	s.hosts.stopped.Store(true)
 	cancels := make([]context.CancelFunc, 0, len(s.hostCancels))
 	for id, fn := range s.hostCancels {
 		cancels = append(cancels, fn)
@@ -138,12 +157,13 @@ type EvalOptions struct {
 	// positive EventLoop scope ID used to tag ConsoleEntry.Scope for this call.
 	OnLogScopeStart func(scopeID int64)
 
-	// HostBaseCtx optionally overrides the parent context used for async HostFunc calls
-	// launched during this turn (defaulting to the eval ctx). When set to a context that
-	// outlives a turn's cancel handle on normal completion, background async HostFunc calls
-	// launched by a no-timeout turn survive normal completion while still being canceled
-	// immediately if this turn is interrupted, timed out, or closed.
+	// HostBaseCtx optionally supplies a parent independent of request cleanup.
+	// Host calls retain the eval deadline and are canceled on interrupt or close,
+	// even when their parent outlives successful foreground completion.
 	HostBaseCtx context.Context
+
+	// HostFrameCtx bounds saved host calls to their optional borrowed frame.
+	HostFrameCtx context.Context
 }
 
 // RuntimeOptions configures an engine Runtime.
@@ -221,6 +241,7 @@ type Runtime struct {
 	autoUnderscoreFn goja.Callable
 	recordErrorFn    goja.Callable
 	listHistoryFn    goja.Callable
+	hasOwnProperty   goja.Callable
 	safeGetOwnDescFn goja.Callable
 	safeOwnMemberFn  goja.Callable
 	safeOwnNamesFn   goja.Callable
@@ -240,10 +261,17 @@ type Runtime struct {
 	dateToISO        goja.Callable
 	jsonParseFn      goja.Callable
 	goErrorCtor      goja.Value
+	rangeErrorCtor   goja.Value
 	promiseCtor      *goja.Object
 	promiseResolve   goja.Callable
 	promiseThen      goja.Callable
+	observeAwait     goja.Callable
+	forwardRecordFn  goja.Callable
 	modLoader        *moduleLoader
+
+	arrayProto         *goja.Object
+	arrayReserved      map[string]bool
+	backgroundWarnings backgroundWarningBuffer
 
 	// Loop-goroutine-only metadata maps for help() and snapshot classification.
 	// Keep native help for the lifetime of each callable without rooting
@@ -264,12 +292,12 @@ type Runtime struct {
 	misuseHints         []MisuseHint
 
 	turnSeq             atomic.Int64
-	scopeSeq            atomic.Int64
 	bootstrapSeq        atomic.Int64
 	turnLines           sync.Map // filename -> userLineCount (int)
 	pendingSyntheticErr atomic.Pointer[error]
 
 	// Loop-goroutine-only state for tracking unhandled rejections within a job.
+	afterJob          []func()
 	pendingRejections []PromiseRejectionEvent
 	rejectionTracker  map[*goja.Promise]PromiseRejectionEvent
 
@@ -310,7 +338,7 @@ func compiledSlotBootstrap() (*goja.Program, error) {
 	return slotBootstrapProg, slotBootstrapErr
 }
 
-const slotBootstrapJS = `(function(takePendingErr, trackSettlement, subscribe) {
+const slotBootstrapJS = `(function(takePendingErr, protectReaction, subscribeTracked, resolvePromiseVal, isPromise, retainResolver, trackSettlement, subscribe) {
   const slots = Object.create(null);
   const windowGlobal = globalThis;
   const defineProp = Object.defineProperty;
@@ -328,6 +356,7 @@ const slotBootstrapJS = `(function(takePendingErr, trackSettlement, subscribe) {
   // Keep local require help as long as its function is reachable, even across reloads.
   const requireDocs = new WeakMap();
 
+` + promiseReactionJS + `
   let underscoreVal = undefined;
   let underscoreUserOwned = false;
   let errorVal = undefined;
@@ -352,7 +381,9 @@ const slotBootstrapJS = `(function(takePendingErr, trackSettlement, subscribe) {
     return d;
   }
 
+  {
 ` + reloadThenJS + `
+  }
   function underscoreGet() {
     return underscoreVal;
   }
@@ -593,33 +624,25 @@ const slotBootstrapJS = `(function(takePendingErr, trackSettlement, subscribe) {
     }
     return out;
   }
-  function wrapAsyncIter(src, guard) {
-    if (src == null) return src;
-    return {
-      [Symbol.asyncIterator]: function() {
-        const getAsync = src[Symbol.asyncIterator];
-        const iter = typeof getAsync === "function"
-          ? getAsync.call(src)
-          : src[Symbol.iterator]();
-        return {
-          next: function(v) { return guard(iter.next(v)); },
-          return: function(v) {
-            if (typeof iter.return === "function") return guard(iter.return(v));
-            return Promise.resolve({ done: true, value: v });
-          },
-          throw: function(e) {
-            if (typeof iter.throw === "function") return guard(iter.throw(e));
-            return Promise.reject(e);
-          }
-        };
-      }
-    };
-  }
+` + asyncIteratorJS + `
   return {
     def: def,
     ensureVar: ensureVar,
     noResult: Symbol("doro.no_result"),
     wrapAsyncIter: wrapAsyncIter,
+    forwardRecord: forwardRecord,
+    promiseResolve: wrappedResolve,
+    enterResolver: enterResolver,
+    // Native await observes a Promise without invoking its species
+    // constructor. Only the internal gate runs on this continuation.
+    async observeAwait(input, deliver, iterator) {
+      let result;
+      try {
+        result = await input;
+        if (iterator) result = forwardRecord(result);
+      } catch (reason) { deliver(reason, true); return }
+      deliver(result, false);
+    },
     listSlots: listSlots,
     restoreSlot: restoreSlot,
     recordResult: recordResult,
@@ -640,7 +663,7 @@ const slotBootstrapJS = `(function(takePendingErr, trackSettlement, subscribe) {
     wrapRequire: (load, refresh) => ({
       require(name) { return load(name); },
       reload(name) { return refresh(name); }
-    })
+    }),
   };
 })`
 
@@ -715,7 +738,8 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 				r.onTimerError(err)
 			}
 		},
-		OnJobComplete: r.flushUnhandledRejections,
+		OnJobComplete: r.finishJob,
+		OnAsyncError:  r.reportAsyncError,
 		MapError: func(err error) *EvalError {
 			return r.mapRuntimeError("<timer>", err)
 		},
@@ -738,6 +762,9 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 			r.logs = append(r.logs, entry)
 			r.logMu.Unlock()
 		})
+
+		r.goErrorCtor = vm.Get("GoError")
+		r.rangeErrorCtor = vm.Get("RangeError")
 
 		// Track per-promise unhandled rejections on the loop goroutine and flush
 		// any rejections still unhandled after the current job finishes.
@@ -763,6 +790,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 			if pVal, ok := safeGetProp(ctorObj, "prototype"); ok && pVal != nil {
 				if pObj, ok := pVal.(*goja.Object); ok {
 					r.objectProto = pObj
+					r.hasOwnProperty, _ = goja.AssertFunction(pObj.Get("hasOwnProperty"))
 				}
 			}
 		}
@@ -808,22 +836,13 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 				}
 			}
 		}
-		r.goErrorCtor = vm.Get("GoError")
 		if promCtor := vm.Get("Promise"); promCtor != nil && !goja.IsUndefined(promCtor) && !goja.IsNull(promCtor) {
 			pCtorObj := promCtor.ToObject(vm)
 			r.promiseCtor = pCtorObj
+			r.promiseThen, _ = goja.AssertFunction(pCtorObj.Get("prototype").ToObject(vm).Get("then"))
 			if resVal, ok := safeGetProp(pCtorObj, "resolve"); ok {
 				if fn, ok := goja.AssertFunction(resVal); ok {
 					r.promiseResolve = fn
-				}
-			}
-			if pVal, ok := safeGetProp(pCtorObj, "prototype"); ok && pVal != nil {
-				if pObj, ok := pVal.(*goja.Object); ok {
-					if thenVal, ok := safeGetProp(pObj, "then"); ok {
-						if fn, ok := goja.AssertFunction(thenVal); ok {
-							r.promiseThen = fn
-						}
-					}
 				}
 			}
 		}
@@ -850,19 +869,52 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 			}
 			return r.newGoError(vm, *ptr)
 		})
-		val, err := bootFactory(goja.Undefined(), takePendingErr, vm.ToValue(r.trackSettlement), vm.ToValue(r.subscribe))
+		isPromise := vm.ToValue(func(c goja.FunctionCall) goja.Value {
+			return vm.ToValue(nativePromise(c.Argument(0)) != nil)
+		})
+		retainResolver := vm.ToValue(func(goja.FunctionCall) goja.Value {
+			r.loop.lastSubscription.resolver = true
+			return goja.Undefined()
+		})
+		val, err := bootFactory(goja.Undefined(), takePendingErr, vm.ToValue(r.loop.guardReaction), vm.ToValue(r.subscribeTracked), vm.ToValue(r.resolvePromiseValue), isPromise, retainResolver, vm.ToValue(r.trackSettlement), vm.ToValue(r.subscribe))
 		if err != nil {
 			initErr <- err
 			return
 		}
 		obj := val.ToObject(vm)
+		r.loop.enterResolver = obj.Get("enterResolver").Export().(func(goja.FunctionCall) goja.Value)
 		r.defFn = obj.Get("def")
 		r.varFn = obj.Get("ensureVar")
 		r.noResSym = obj.Get("noResult")
+		r.observeAwait, ok = goja.AssertFunction(obj.Get("observeAwait"))
+		r.forwardRecordFn, _ = goja.AssertFunction(obj.Get("forwardRecord"))
+		if fn, ok := goja.AssertFunction(obj.Get("promiseResolve")); ok {
+			r.promiseResolve = fn
+		}
+		if !ok || r.promiseResolve == nil || r.promiseCtor == nil || r.promiseThen == nil {
+			initErr <- errors.New("await bootstrap is incomplete")
+			return
+		}
+		// Preserve the VM's original array and object API even if a script
+		// later deletes a method or changes the global constructors.
+		r.arrayProto = vm.NewArray().Prototype()
+		r.arrayReserved = map[string]bool{"then": true, "toJSON": true}
+		for p := r.arrayProto; p != nil; p = p.Prototype() {
+			for _, key := range p.GetOwnPropertyNames() {
+				r.arrayReserved[key] = true
+			}
+		}
 		if wVal := obj.Get("wrapAsyncIter"); wVal != nil {
 			if wFn, ok := goja.AssertFunction(wVal); ok {
 				r.wrapAsyncIterFn = wFn
 			}
+		}
+		// One immutable, non-enumerable VM property for sloppy with blocks.
+		// The guard selects its scope on use and captures no turn inputs.
+		if err := vm.GlobalObject().DefineDataProperty(awaitGuardName, r.makeAwaitGuard(vm),
+			goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE); err != nil {
+			initErr <- err
+			return
 		}
 		if fnVal := obj.Get("listSlots"); fnVal != nil {
 			if fn, ok := goja.AssertFunction(fnVal); ok {
@@ -927,8 +979,29 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 	return r, nil
 }
 
+func (r *Runtime) reportAsyncError(scopeID int64, err error) {
+	if scope := r.getScope(scopeID); scope != nil && !scope.outcomeSent.Load() && scope.commitRuntimeError != nil {
+		scope.commitRuntimeError(err)
+		return
+	}
+	if r.onTimerError != nil && !r.loop.IsClosing() {
+		r.onTimerError(r.mapRuntimeError("<async>", err))
+	}
+}
+
+func (r *Runtime) finishJob() {
+	r.flushUnhandledRejections()
+	ready := r.afterJob
+	r.afterJob = nil
+	for _, commit := range ready {
+		commit()
+	}
+}
+
 func (r *Runtime) flushUnhandledRejections() {
-	if len(r.rejectionTracker) == 0 {
+	// An isolated await still belongs to this microtask checkpoint. Its
+	// continuation can attach a handler before the next timer or submission.
+	if len(r.rejectionTracker) == 0 || r.loop.hasContinuations() {
 		return
 	}
 	if r.loop.IsClosing() {
@@ -1021,10 +1094,15 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 
 	var (
 		seq      int64
+		scopeID  int64
 		filename string
 	)
+	// Callbacks already carry their scope ID across turns. Use the public
+	// turn number directly so attribution needs no table of past scopes.
+	// Internal evaluations occupy a disjoint, non-public range.
 	if opts.Internal {
 		bootSeq := r.bootstrapSeq.Add(1)
+		scopeID = MaxSafeInteger + bootSeq
 		filename = fmt.Sprintf("<bootstrap-%d>", bootSeq)
 	} else {
 		seq, err = r.reserveTurn(opts.MinTurnSeq)
@@ -1032,8 +1110,8 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			return ExecResult{}, err
 		}
 		filename = fmt.Sprintf("turn-%d.js", seq)
+		scopeID = seq
 	}
-	scopeID := r.scopeSeq.Add(1)
 	attachSeq := func(e error) error {
 		if seq > 0 {
 			var ev *EvalError
@@ -1070,13 +1148,15 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		return ExecResult{TurnSeq: seq}, ev
 	}
 
+	deadline, timed := ctx.Deadline()
 	scope := &evalScope{
 		scopeID: scopeID,
 		ctx:     ctx,
 		hostCtx: hostCtx,
+		hosts:   &hostLifetime{deadline: deadline, timed: timed, frameCtx: opts.HostFrameCtx},
 	}
 	r.registerScope(scope)
-	r.loop.EnterScope(scopeID)
+	r.loop.EnterScope(scopeID, scope.hosts)
 	defer func() {
 		// Failed, interrupted and exiting turns bypass sendResult but may
 		// already have dropped the last import from all JS bindings.
@@ -1117,6 +1197,15 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		if !scope.outcomeSent.CompareAndSwap(false, true) {
 			return
 		}
+		// A failed foreground turn cannot leave host operations running.
+		// Unlike a soft interrupt, it can still deliver their rejections.
+		if out.err != nil {
+			scope.cancelHostCalls()
+		}
+		// The next loop job can run before Eval receives doneCh. Move any
+		// remaining work to the background now. The deferred LeaveScope
+		// is idempotent and also covers interrupts and early returns.
+		r.loop.LeaveScope(scopeID)
 		select {
 		case doneCh <- out:
 		default:
@@ -1142,7 +1231,10 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		})
 		intMu.Unlock()
 	}
-	beginInterrupt := func(cause error) uint64 {
+	// Either the context watcher or the event loop can observe expiry first.
+	// Wake Eval on the committed interrupt even if ctx.Done is still pending.
+	interruptCh := make(chan error, 1)
+	scope.beginInterrupt = func(cause error) uint64 {
 		intMu.Lock()
 		if completed {
 			intMu.Unlock()
@@ -1153,7 +1245,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		if intTok == 0 {
 			interrupted.Store(true)
 			scope.aborted.Store(true)
-			r.loop.CancelScopeTimers(scopeID)
+			r.loop.CancelScope(scopeID)
 			intTok = r.loop.BeginInterruptForScope(scopeID, cause)
 			cancelHosts = true
 		}
@@ -1161,6 +1253,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		intMu.Unlock()
 		if cancelHosts {
 			scope.cancelHostCalls()
+			interruptCh <- cause
 		}
 		return tok
 	}
@@ -1177,7 +1270,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		defer close(watchDone)
 		select {
 		case <-ctx.Done():
-			beginInterrupt(ctx.Err())
+			scope.beginInterrupt(ctx.Err())
 		case <-stopWatch:
 		}
 	}()
@@ -1245,6 +1338,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			}
 			sendOutcome(outcome{res: ExecResult{TurnSeq: seq}, err: mapped})
 		}
+		scope.commitRuntimeError = commitRuntimeError
 
 		abortBeforeStart := func() bool {
 			ctxErr := ctx.Err()
@@ -1256,7 +1350,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			interrupted.Store(true)
 			completed = true
 			intMu.Unlock()
-			r.loop.CancelScopeTimers(scopeID)
+			r.loop.CancelScope(scopeID)
 			scope.cancelHostCalls()
 			sendOutcome(outcome{
 				res: ExecResult{TurnSeq: seq},
@@ -1296,13 +1390,16 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		}
 
 		jsInputs := r.materializeInputs(vm, preparedInputs)
-		awaitGuard := r.makeAwaitGuard(vm, scope)
+		awaitGuard := r.makeAwaitGuard(vm)
 
 		if abortBeforeStart() {
 			return
 		}
 		started.Store(true)
-		retVal, err := fn(goja.Undefined(), jsInputs, r.defFn, r.varFn, r.noResSym, awaitGuard)
+		var retVal goja.Value
+		r.loop.withAsyncScope(r.loop.execScope, func() {
+			retVal, err = fn(goja.Undefined(), jsInputs, r.defFn, r.varFn, r.noResSym, awaitGuard)
+		})
 		if err != nil {
 			commitRuntimeError(err)
 			return
@@ -1311,41 +1408,52 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			return
 		}
 
-		sendResult := func(v goja.Value) {
-			if scope.aborted.Load() {
-				return
-			}
-			// Once a public turn has run, a global may be user-provided.
-			// Later internal evaluations must not grant it host documentation.
-			if opts.Internal && r.LastTurnSeq() == 0 {
-				r.captureGlobalHelp(vm)
-			}
-			res := r.buildResult(vm, v)
-			res.TurnSeq = seq
-			r.flushUnhandledRejections()
-			// A preview callback can cancel synchronously, before the
-			// watcher runs. Reject any later throw or rejection from a
-			// custom then() while the interrupt path takes ownership.
-			if r.samplePreviews && (r.closed.Load() || ctx.Err() != nil) {
-				scope.aborted.Store(true)
-				return
-			}
-			intMu.Lock()
-			if intTok != 0 || scope.aborted.Load() {
+		finish := func(v goja.Value, out outcome) {
+			commit := func() {
+				intMu.Lock()
+				if completed || intTok != 0 || scope.aborted.Load() {
+					intMu.Unlock()
+					return
+				}
+				completed = true
 				intMu.Unlock()
+				if !opts.Internal {
+					if out.err != nil {
+						r.recordTurnErrorOnLoop(vm, v)
+					} else if v != nil && (r.noResSym == nil || !v.SameAs(r.noResSym)) {
+						out.res.ResultRef = r.recordTurnResultOnLoop(vm, seq, v)
+						r.lastResultRef = out.res.ResultRef
+					}
+				}
+				if out.err == nil && r.samplePreviews {
+					r.rememberPreviewLength(v, out.res)
+				}
+				sendOutcome(out)
+			}
+			// A foreground subscriber can precede a catch in the same goja
+			// drain. Report only after that drain, before waking the caller.
+			if len(r.rejectionTracker) != 0 && !r.loop.hasContinuations() {
+				if out.err != nil {
+					scope.cancelHostCalls()
+				}
+				r.afterJob = append(r.afterJob, commit)
 				return
 			}
-			completed = true
-			intMu.Unlock()
-			// Record live untruncated JS value in _ and _<seq> only after committing completion.
-			if !opts.Internal && v != nil && (r.noResSym == nil || !v.SameAs(r.noResSym)) {
-				res.ResultRef = r.recordTurnResultOnLoop(vm, seq, v)
-				r.lastResultRef = res.ResultRef
+			commit()
+		}
+		sendResult := func(v goja.Value) {
+			if !scope.aborted.Load() {
+				if opts.Internal && r.LastTurnSeq() == 0 {
+					r.captureGlobalHelp(vm)
+				}
+				res := r.buildResult(vm, v)
+				if r.samplePreviews && (r.closed.Load() || ctx.Err() != nil) {
+					scope.aborted.Store(true)
+					return
+				}
+				res.TurnSeq = seq
+				finish(v, outcome{res: res})
 			}
-			if r.samplePreviews {
-				r.rememberPreviewLength(v, res)
-			}
-			sendOutcome(outcome{res: res})
 		}
 
 		if retVal == nil || goja.IsUndefined(retVal) || goja.IsNull(retVal) {
@@ -1385,18 +1493,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			if scope.exitRequested.Load() || scope.aborted.Load() {
 				return goja.Undefined()
 			}
-			r.flushUnhandledRejections()
-			intMu.Lock()
-			if completed || intTok != 0 || scope.aborted.Load() || scope.exitRequested.Load() {
-				intMu.Unlock()
-				return goja.Undefined()
-			}
-			completed = true
-			intMu.Unlock()
-			if !opts.Internal {
-				r.recordTurnErrorOnLoop(vm, reason)
-			}
-			sendOutcome(outcome{res: ExecResult{TurnSeq: seq}, err: mapped})
+			finish(reason, outcome{res: ExecResult{TurnSeq: seq}, err: mapped})
 			return goja.Undefined()
 		})
 
@@ -1438,7 +1535,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			}
 		}
 		if out.err != nil && ctx.Err() != nil && errors.Is(out.err, ctx.Err()) {
-			tok := beginInterrupt(ctx.Err())
+			tok := scope.beginInterrupt(ctx.Err())
 			stuck := false
 			if !r.closed.Load() {
 				if tok != 0 {
@@ -1473,57 +1570,30 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		<-watchDone
 		return finalizeOutcome(out)
 
-	case <-ctx.Done():
+	case cause := <-interruptCh:
 		close(stopWatch)
 		<-watchDone
-		// Prefer an already-completed outcome if doneCh committed before beginInterrupt.
-		// Keep any drained error outcome so we never block on <-doneCh a second time
-		// below when beginInterrupt observes completed == true and returns tok == 0.
-		var (
-			drainedOut    outcome
-			hasDrainedOut bool
-		)
+		// The token is already committed. A pre-start abort or exit may also
+		// have published an outcome while the watcher was stopping.
+		tok := getInterruptTok()
 		select {
 		case out := <-doneCh:
-			if out.err == nil {
-				return finalizeOutcome(out)
-			}
-			drainedOut = out
-			hasDrainedOut = true
+			return finalizeOutcome(out)
 		default:
 		}
 		if r.closed.Load() {
-			if tok := getInterruptTok(); tok != 0 {
-				r.loop.EndInterrupt(tok, 0)
-			}
+			r.loop.EndInterrupt(tok, 0)
 			return ExecResult{TurnSeq: seq}, ErrRuntimeClosed
-		}
-		tok := beginInterrupt(ctx.Err())
-		if tok == 0 {
-			// completed was already committed (e.g. concurrent exit(), normal completion,
-			// or error outcome drained above); prefer the committed outcome over
-			// synthesizing an interrupt error.
-			if hasDrainedOut {
-				return finalizeOutcome(drainedOut)
-			}
-			select {
-			case out := <-doneCh:
-				return finalizeOutcome(out)
-			case <-r.baseCtx.Done():
-				return ExecResult{TurnSeq: seq}, ErrRuntimeClosed
-			case <-r.loop.doneCh:
-				return ExecResult{TurnSeq: seq}, ErrRuntimeClosed
-			}
 		}
 		responsive := r.loop.EndInterrupt(tok, r.interruptGrace)
 		ev := &EvalError{
 			Kind:     ErrKindInterrupted,
 			TurnSeq:  seq,
-			Message:  ctx.Err().Error(),
+			Message:  cause.Error(),
 			Filename: filename,
 			Started:  started.Load(),
 			Stuck:    !responsive,
-			Cause:    ctx.Err(),
+			Cause:    cause,
 		}
 		if responsive && !r.closed.Load() {
 			recordSynErr(ev)
@@ -1546,66 +1616,6 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		}
 		return ExecResult{TurnSeq: seq}, ErrRuntimeClosed
 	}
-}
-
-// makeAwaitGuard creates the per-turn __doro_await(val) gate (and __doro_await.iter(src)
-// for `for await` loops). Consistent with goja's vm.Interrupt semantics (which unwinds
-// tight loops without running JS catch/finally), an aborted turn's top-level awaits never
-// settle so dead turns cannot resume as zombies in later turns.
-func (r *Runtime) makeAwaitGuard(vm *goja.Runtime, scope *evalScope) goja.Value {
-	guardVal := vm.ToValue(func(call goja.FunctionCall) goja.Value {
-		if scope.aborted.Load() {
-			p, _, _ := vm.NewPromise()
-			return vm.ToValue(p)
-		}
-		arg := call.Argument(0)
-		if r.promiseResolve == nil || r.promiseThen == nil || r.promiseCtor == nil {
-			return arg
-		}
-		srcVal, err := r.promiseResolve(r.promiseCtor, arg)
-		if err != nil {
-			p, _, reject := vm.NewPromise()
-			_ = reject(err)
-			return vm.ToValue(p)
-		}
-		gated, resolve, reject := vm.NewPromise()
-		onFulfilled := vm.ToValue(func(c goja.FunctionCall) goja.Value {
-			if scope.aborted.Load() {
-				return goja.Undefined()
-			}
-			r.loop.WithScopeOnLoop(scope.scopeID, func() {
-				_ = resolve(c.Argument(0))
-			})
-			return goja.Undefined()
-		})
-		onRejected := vm.ToValue(func(c goja.FunctionCall) goja.Value {
-			if scope.aborted.Load() {
-				return goja.Undefined()
-			}
-			r.loop.WithScopeOnLoop(scope.scopeID, func() {
-				_ = reject(c.Argument(0))
-			})
-			return goja.Undefined()
-		})
-		if _, err := r.promiseThen(srcVal, onFulfilled, onRejected); err != nil {
-			_ = reject(err)
-		}
-		return vm.ToValue(gated)
-	})
-	if guardObj := guardVal.ToObject(vm); guardObj != nil {
-		_ = guardObj.Set("iter", vm.ToValue(func(call goja.FunctionCall) goja.Value {
-			src := call.Argument(0)
-			if r.wrapAsyncIterFn == nil {
-				return src
-			}
-			wrapped, err := r.wrapAsyncIterFn(goja.Undefined(), src, guardVal)
-			if err != nil {
-				return src
-			}
-			return wrapped
-		}))
-	}
-	return guardVal
 }
 
 func (r *Runtime) clearInterruptSync(maxWait time.Duration) bool {
@@ -1704,16 +1714,15 @@ func (e *EvalError) setStack(frames []StackFrame) {
 }
 
 func (r *Runtime) mapRuntimeError(defaultFile string, err error) *EvalError {
-	// Recognize JS exceptions before errors.As can traverse their live value.
-	var ex *goja.Exception
-	if errors.As(err, &ex) {
+	if ex, ok := err.(*goja.Exception); ok {
 		ev := r.exceptionToEvalError(defaultFile, ex)
 		r.enrichRuntimeError(ev)
 		return ev
 	}
 
-	var intErr *goja.InterruptedError
-	if errors.As(err, &intErr) {
+	// goja returns these errors directly. Walking Exception.Unwrap can run
+	// a thrown Proxy's getPrototypeOf trap just to classify the error.
+	if intErr, ok := err.(*goja.InterruptedError); ok {
 		cause := err
 		if c, ok := intErr.Value().(error); ok {
 			cause = c
@@ -1726,8 +1735,7 @@ func (r *Runtime) mapRuntimeError(defaultFile string, err error) *EvalError {
 		}
 	}
 
-	var stackErr *goja.StackOverflowError
-	if errors.As(err, &stackErr) {
+	if stackErr, ok := err.(*goja.StackOverflowError); ok {
 		msg := safeValueString(stackErr.Value())
 		if msg == "" || msg == "undefined" || msg == "[object Object]" {
 			msg = "RangeError: Maximum call stack size exceeded"

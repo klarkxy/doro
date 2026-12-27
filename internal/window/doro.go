@@ -99,14 +99,15 @@ type DoroParticipant struct {
 	compactor      agent.Compactor
 	decider        agent.PermissionDecider
 
-	history         []llm.Message
-	contextBaseline agent.ContextBaselineSnapshot
-	modelGen        uint64
-	forgetGen       uint64
-	compactGen      uint64
-	lastSeenSeq     int64
-	totalSteps      int
-	totalToolCalls  int
+	history              []llm.Message
+	contextBaseline      agent.ContextBaselineSnapshot
+	modelGen             uint64
+	forgetGen            uint64
+	compactGen           uint64
+	lastSeenSeq          int64
+	pendingAskWarningSeq int64
+	totalSteps           int
+	totalToolCalls       int
 }
 
 var _ Participant = (*DoroParticipant)(nil)
@@ -491,6 +492,7 @@ func (d *DoroParticipant) Forget() map[string]any {
 	d.history = nil
 	d.contextBaseline = agent.ContextBaselineSnapshot{}
 	d.forgetGen++
+	d.pendingAskWarningSeq = 0
 	d.lastSeenSeq = d.win.record.LatestAppendedSeq()
 	lastSeen := d.lastSeenSeq
 	d.mu.Unlock()
@@ -502,8 +504,13 @@ func (d *DoroParticipant) Forget() map[string]any {
 
 // markSeen advances lastSeenSeq monotonically so originating ask turns already
 // answered by doro are not replayed as new unseen public turns.
-func (d *DoroParticipant) markSeen(seq int64) {
+func (d *DoroParticipant) markSeen(seq int64, hasWarnings bool) {
 	d.mu.Lock()
+	// An outer ask finishes after the inner loop commits. Its reserved
+	// sequence can already be behind lastSeenSeq. Only the receipt is new.
+	if hasWarnings {
+		d.pendingAskWarningSeq = seq
+	}
 	if seq > d.lastSeenSeq {
 		d.lastSeenSeq = seq
 	}
@@ -594,6 +601,7 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 	startForgetGen := d.forgetGen
 	startCompactGen := d.compactGen
 	seenSeq := d.lastSeenSeq
+	pendingSeq := d.pendingAskWarningSeq
 	d.mu.Unlock()
 
 	// Gather ONLY newly added public turns since lastSeenSeq (append-only for cache friendliness).
@@ -601,6 +609,13 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 	maxObservedSeq := seenSeq
 	if len(newPublicTurns) > 0 {
 		maxObservedSeq = newPublicTurns[len(newPublicTurns)-1].TurnSeq
+	}
+
+	if pendingSeq != 0 {
+		if t, ok := d.win.record.Get(pendingSeq); ok {
+			receipt := PublicTurn{TurnSeq: pendingSeq, BackgroundWarnings: t.BackgroundWarnings}
+			newPublicTurns = append([]PublicTurn{receipt}, newPublicTurns...)
+		}
 	}
 
 	var userMsgBuilder strings.Builder
@@ -707,6 +722,15 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 		if ev.Type == agent.EventToolCallResult && ev.ToolResult != nil {
 			if seq, ok := runner.turnSeqForCall(ev.ToolResult.CallID); ok {
 				we.ShowIndex = int(seq)
+				// The nested reply was already displayed. Keep the combined
+				// receipt on the original event for the model only.
+				if ev.ToolResult.HasBackgroundWarnings() {
+					if turn, ok := d.win.record.Get(seq); ok {
+						display := *ev.ToolResult
+						display.BackgroundWarnings = turn.BackgroundWarnings
+						we.ToolResult = &display
+					}
+				}
 			}
 			if vmSeq, ok := runner.vmSeqForCall(ev.ToolResult.CallID); ok {
 				if runner.valueBoundForCall(ev.ToolResult.CallID) {
@@ -727,6 +751,9 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 	d.totalSteps += res.Steps
 	d.totalToolCalls += res.ToolCalls
 	if historyCommitted {
+		if d.pendingAskWarningSeq == pendingSeq {
+			d.pendingAskWarningSeq = 0
+		}
 		loopHist := loop.History()
 		switch {
 		case d.forgetGen != startForgetGen:
@@ -927,6 +954,8 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 			Message: fmt.Sprintf("exit(%d) requested", res.ExitCode),
 		}
 		seq = r.win.record.Append(PublicTurn{
+			BackgroundWarnings: agent.BackgroundWarningsFrom(res),
+
 			TurnSeq:       seq,
 			VMSeq:         res.TurnSeq,
 			Actor:         r.actor,
@@ -957,6 +986,7 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 			BackgroundLogs:          res.BackgroundLogs,
 			BackgroundLogsTruncated: res.BackgroundLogsTruncated,
 			BackgroundLogsDropped:   res.BackgroundLogsDropped,
+			BackgroundWarnings:      r.win.record.toolWarnings(seq),
 			StatePartial:            res.StatePartial,
 			SessionClosed:           true,
 			Error:                   exitErr,
@@ -990,6 +1020,8 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 	}
 
 	turn := PublicTurn{
+		BackgroundWarnings: agent.BackgroundWarningsFrom(res),
+
 		TurnSeq:        seq,
 		VMSeq:          res.TurnSeq,
 		Actor:          r.actor,
@@ -1064,6 +1096,7 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		BackgroundLogs:          res.BackgroundLogs,
 		BackgroundLogsTruncated: res.BackgroundLogsTruncated,
 		BackgroundLogsDropped:   res.BackgroundLogsDropped,
+		BackgroundWarnings:      r.win.record.toolWarnings(seq),
 		StatePartial:            res.StatePartial,
 		SessionClosed:           sessClosed,
 		SessionRebuilt:          sessRebuilt,

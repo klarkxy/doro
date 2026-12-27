@@ -470,8 +470,8 @@ func (r *lineEventRenderer) Handle(ev agent.Event) error {
 					fmt.Fprintf(r.stderr, "[error] %s: %s\n", tr.Status, tr.Error.Message)
 				}
 			}
-			if tr.Notice != "" {
-				fmt.Fprintf(r.stderr, "[notice] %s\n", tr.Notice)
+			if notice := tr.DisplayNotice(); notice != "" {
+				fmt.Fprintf(r.stderr, "[notice] %s\n", notice)
 			}
 		}
 

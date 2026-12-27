@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -154,20 +155,34 @@ func (w *Window) setSessionDisplaySettings(opts map[string]any) (map[string]any,
 	}, nil
 }
 
-func (w *Window) sessionStatus() (map[string]any, error) {
-	if w.cfg.HostBridge != nil {
-		return w.sessionStatusFor(w.cfg.HostBridge.registeredModules())
-	}
-	w.mu.RLock()
-	native := w.activeModules
-	w.mu.RUnlock()
-	return w.sessionStatusFor(native)
+// Each VM gets its own status binding before bootstrap. Until publication,
+// the Window or HostBridge may still point at the previous generation.
+type statusVM struct {
+	sess          *mode.Session
+	sessionID     string
+	generation    int
+	bridgeModules []string
 }
 
-// A bootstrap hook runs before the new VM is published. Bind JS status to
-// the VM's own immutable listing, including during a failed or pending reset.
-func (w *Window) sessionStatusFor(native []string) (map[string]any, error) {
+func (w *Window) effectiveModules(owner *statusVM) []string {
+	if owner != nil {
+		return append([]string{}, owner.bridgeModules...)
+	}
+	if w.cfg.HostBridge != nil {
+		return append([]string{}, w.cfg.HostBridge.registeredModules()...)
+	}
 	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return append([]string{}, w.activeModules...)
+}
+
+func (w *Window) sessionStatus() (map[string]any, error) {
+	return w.sessionStatusFor(context.Background(), nil)
+}
+
+func (w *Window) sessionStatusFor(ctx context.Context, owner *statusVM) (map[string]any, error) {
+	w.mu.RLock()
+	sess := w.sess
 	sessionID := w.sessionID
 	vmGen := w.vmGeneration
 	closed := w.closed
@@ -178,8 +193,12 @@ func (w *Window) sessionStatusFor(native []string) (map[string]any, error) {
 	ctrl := w.cfg.HostSessionControl
 	w.mu.RUnlock()
 
-	sess := w.currentSession()
-	modules := append([]string{}, native...)
+	if owner != nil {
+		sess, sessionID, vmGen = owner.sess, owner.sessionID, owner.generation
+	} else if w.cfg.HostBridge != nil {
+		sess = w.cfg.HostBridge.CurrentSession()
+	}
+	modules := w.effectiveModules(owner)
 	if presets == nil {
 		presets = []string{}
 	}
@@ -216,20 +235,55 @@ func (w *Window) sessionStatusFor(native []string) (map[string]any, error) {
 		},
 		"color": w.renderer.ColorEnabled(),
 	}
+	activity := mode.BackgroundActivity{State: "stopped"}
 	if ctrl != nil {
 		view, err := ctrl.Status()
 		if err != nil {
 			return nil, fmt.Errorf("session.status: %w", err)
 		}
-		out["session_id"] = view.SessionID
-		out["state"] = string(view.State)
-		out["vm_generation"] = view.VMGeneration
-		out["has_archive"] = view.HasArchive
+		if owner != nil && view.SessionID != sessionID {
+			return nil, mode.ErrClosed
+		}
 		if view.CWD != "" {
 			out["cwd"] = view.CWD
 		}
+		if owner == nil || (view.VMGeneration == vmGen && view.VMID == sess.ID()) {
+			out["session_id"] = view.SessionID
+			out["state"] = string(view.State)
+			out["vm_generation"] = view.VMGeneration
+			activity = view.BackgroundActivity
+		} else {
+			// Reset and wake publish the candidate's cd changes only after
+			// OnSessionReady succeeds. Read the same live directory as pwd().
+			activity = sess.BackgroundActivity()
+			if dir := preset.CWDFromContext(preset.CaptureCWD(ctx)); dir != "" {
+				out["cwd"] = filepath.ToSlash(dir)
+			}
+		}
+		out["has_archive"] = view.HasArchive
+	} else if sess != nil {
+		activity = sess.BackgroundActivity()
+	}
+	out["background_activity"] = map[string]any{
+		"state":             activity.State,
+		"timers":            activity.Timers,
+		"pending_calls":     activity.PendingCalls,
+		"unconfirmed_calls": activity.UnconfirmedCalls,
 	}
 	return out, nil
+}
+
+// Use the same JSON field names as tool feedback and expose only plain JS data.
+func (t PublicTurn) addBackgroundWarnings(out map[string]any) error {
+	if !t.HasBackgroundWarnings() {
+		return nil
+	}
+	fields, err := structToPlainMap(t.BackgroundWarnings)
+	if err != nil {
+		return err
+	}
+	maps.Copy(out, fields)
+	return nil
 }
 
 func (w *Window) sessionShow(turnNum int64) (map[string]any, error) {
@@ -261,6 +315,9 @@ func (w *Window) sessionShow(turnNum int64) (map[string]any, error) {
 		if logs != "" {
 			renderedParts = append(renderedParts, logs)
 		}
+	}
+	if notice := t.BackgroundNotice(); notice != "" {
+		renderedParts = append(renderedParts, tui.StripANSI(w.renderer.RenderSystemNotice(0, notice)))
 	}
 	if t.Error != nil || t.ErrorMessage != "" {
 		errInfo := tui.ErrorInfo{
@@ -316,6 +373,9 @@ func (w *Window) sessionShow(turnNum int64) (map[string]any, error) {
 	}
 	if t.Notice != "" {
 		out["notice"] = t.Notice
+	}
+	if err := t.addBackgroundWarnings(out); err != nil {
+		return nil, err
 	}
 	if t.Error != nil {
 		if errMap, err := structToPlainMap(t.Error); err == nil {
@@ -396,6 +456,9 @@ func (w *Window) sessionHistoryJS(args []any) (any, error) {
 		}
 		if t.Notice != "" {
 			row["notice"] = t.Notice
+		}
+		if err := t.addBackgroundWarnings(row); err != nil {
+			return nil, err
 		}
 		out[i] = row
 	}
@@ -586,10 +649,10 @@ func (w *Window) doroSetJS(args []any) (any, error) {
 	return w.doro.Set(opts)
 }
 
-func (w *Window) buildSessionExports(native []string) map[string]any {
+func (w *Window) buildSessionExports(owner *statusVM) map[string]any {
 	exports := map[string]any{
-		"status": windowSessionFunc("status", true, func(_ context.Context, _ []any) (any, error) {
-			return w.sessionStatusFor(native)
+		"status": windowSessionFunc("status", true, func(ctx context.Context, _ []any) (any, error) {
+			return w.sessionStatusFor(ctx, owner)
 		}),
 		"history": windowSessionFunc("history", true, func(_ context.Context, args []any) (any, error) {
 			return w.sessionHistoryJS(args)

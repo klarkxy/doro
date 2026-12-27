@@ -78,7 +78,7 @@ type Config struct {
 	ModulesDir string
 
 	// Modules optionally supplies a pre-built controlled module registry (e.g. in tests).
-	// When non-nil, it takes precedence over ModulesDir.
+	// When non-nil, it takes precedence over ModulesDir and remains caller-owned.
 	Modules mode.ModuleRegistry
 
 	// ModuleFactory optionally constructs a per-VM ModuleRegistry (and optional per-VM
@@ -219,6 +219,7 @@ type Server struct {
 	defaultTimeout time.Duration
 	namespace      string
 	hostMgr        *host.Manager
+	closeModules   func() error
 	archiveStore   host.ArchiveStore
 	debugRec       *debuglog.Recorder
 	mcpServer      *mcp.Server
@@ -226,12 +227,13 @@ type Server struct {
 	mu              sync.Mutex
 	inFlightKeys    map[host.SessionKey]struct{}
 	destroyedReason map[host.SessionKey]string
-	closed          bool
+	closeDone       chan struct{} // non-nil as soon as shutdown starts
+	closeErr        error         // published by closing closeDone
 }
 
 // New validates cfg, mounts any configured --modules-dir, initializes host.Manager,
 // and creates a ready MCP Server.
-func New(cfg Config) (*Server, error) {
+func New(cfg Config) (server *Server, err error) {
 	if !cfg.TrustMode {
 		return nil, ErrTrustModeRequired
 	}
@@ -313,12 +315,17 @@ func New(cfg Config) (*Server, error) {
 
 	reg := cfg.Modules
 	hasLocalModules := cfg.HasLocalModules
+	var closeModules func() error
 	if reg == nil && strings.TrimSpace(cfg.ModulesDir) != "" {
-		dirReg, err := NewDirModuleRegistry(cfg.ModulesDir)
+		reg, closeModules, err = NewDirModuleRegistry(cfg.ModulesDir)
 		if err != nil {
 			return nil, err
 		}
-		reg = dirReg
+		defer func() {
+			if server == nil {
+				_ = closeModules()
+			}
+		}()
 		hasLocalModules = true
 	}
 
@@ -408,7 +415,6 @@ func New(cfg Config) (*Server, error) {
 		})
 	}
 
-	var err error
 	hostMgr, err = host.NewManager(host.Config{
 		MaxHotVMs:     maxHotVMs,
 		IdleTTL:       idleTTL,
@@ -435,6 +441,7 @@ func New(cfg Config) (*Server, error) {
 		defaultTimeout:  timeout,
 		namespace:       ns,
 		hostMgr:         hostMgr,
+		closeModules:    closeModules,
 		archiveStore:    store,
 		debugRec:        cfg.DebugRecorder,
 		inFlightKeys:    make(map[host.SessionKey]struct{}),
@@ -632,18 +639,25 @@ func (s *Server) ServeTransport(ctx context.Context, transport mcp.Transport) er
 }
 
 // Close gracefully archives idle sessions, closes all live VMs, and stops the Host Manager.
-// It is safe to call repeatedly.
+// Concurrent and repeated calls wait for server-owned mounts to be released
+// and return the same shutdown result.
 func (s *Server) Close() error {
 	s.mu.Lock()
-	if s.closed {
+	if done := s.closeDone; done != nil {
 		s.mu.Unlock()
-		return nil
+		<-done
+		return s.closeErr
 	}
-	s.closed = true
+	s.closeDone = make(chan struct{})
 	s.destroyedReason = nil
 	s.mu.Unlock()
 
-	return s.hostMgr.Close()
+	defer close(s.closeDone)
+	s.closeErr = s.hostMgr.Close()
+	if s.closeModules != nil {
+		s.closeErr = errors.Join(s.closeErr, s.closeModules())
+	}
+	return s.closeErr
 }
 
 func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in RunCodeInput) (*mcp.CallToolResult, RunCodeOutput, error) {
@@ -879,7 +893,7 @@ func (s *Server) resolveSessionInput(ctx context.Context, rawSession string) (ho
 func (s *Server) tryAcquireKey(key host.SessionKey) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closeDone != nil {
 		return host.ErrHostClosed
 	}
 	if s.inFlightKeys == nil {
@@ -945,7 +959,7 @@ func (s *Server) recordDestroyedReason(key host.SessionKey, reason string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closeDone != nil {
 		return
 	}
 	if len(s.destroyedReason) >= maxDestroyedHistory {

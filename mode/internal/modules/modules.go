@@ -245,7 +245,8 @@ type StaticRegistry struct {
 	native          map[string]NativeModule
 	sources         map[string]*registeredSource
 	loader          SourceLoader
-	probeOnly       bool // Bounded discovery needs entry identity and manifests, never script bytes.
+	// Non-nil only on the private, synchronous discovery view.
+	probeManifests map[*registeredSource]scannedManifest
 }
 
 // NewStaticRegistry creates an empty StaticRegistry with an optional virtual SourceLoader.
@@ -375,8 +376,22 @@ func (r *StaticRegistry) LoadSource(virtualPath string) ([]byte, error) {
 
 // loadSourceWithOrigin only forwards reload support for an actual loader hit.
 // An in-memory source shadowing a local file is still an in-memory source.
-// Capture the immutable registration with the bytes under the same lock.
 func (r *StaticRegistry) loadSourceWithOrigin(virtualPath string, resolved *ResolvedModule) ([]byte, string, error) {
+	return r.readSource(virtualPath, func(src *registeredSource) ([]byte, error) {
+		if resolved != nil {
+			resolved.registration = src
+		}
+		// Listing reads registered manifests directly through scanManifest.
+		if r.probeManifests != nil {
+			return nil, nil
+		}
+		return slices.Clone(src.data), nil
+	})
+}
+
+// Snapshot the immutable registration before calling out. A nil read function
+// only checks the existence of a registered entry.
+func (r *StaticRegistry) readSource(virtualPath string, read func(*registeredSource) ([]byte, error)) ([]byte, string, error) {
 	if r == nil {
 		return nil, "", ErrModuleNotFound
 	}
@@ -386,23 +401,25 @@ func (r *StaticRegistry) loadSourceWithOrigin(virtualPath string, resolved *Reso
 	}
 
 	r.mu.RLock()
-	if src, ok := r.sources[cleaned]; ok {
-		if resolved != nil {
-			resolved.registration = src
-		}
-		var copied []byte
-		// Resolve uses LoadSource (resolved == nil) for package.json.
-		if !r.probeOnly || resolved == nil {
-			copied = slices.Clone(src.data)
-		}
-		r.mu.RUnlock()
-		return copied, "", nil
-	}
-	loader := r.loader
+	registered, loader := r.sources[cleaned], r.loader
 	r.mu.RUnlock()
+	if registered != nil {
+		if read == nil {
+			return nil, "", nil
+		}
+		data, err := read(registered)
+		return data, "", err
+	}
 
 	if loader == nil {
 		return nil, "", ErrModuleNotFound
+	}
+	// A package.json entry still needs the loader's path and file checks,
+	// but it is not a request to read and charge manifest bytes.
+	if read == nil {
+		if probe, ok := loader.(interface{ CheckModuleEntry(string) error }); ok {
+			return nil, "", probe.CheckModuleEntry(cleaned)
+		}
 	}
 	if withOrigin, ok := loader.(OriginLoader); ok {
 		return withOrigin.LoadSourceWithOrigin(cleaned)
@@ -438,6 +455,7 @@ func (r *StaticRegistry) ListSourcePackages() []string {
 
 // A bounded loader supplies one synchronous probe for the entire listing.
 // prepare checks memory candidates first and returns the directory filter.
+// A scanner that loses its mount can repeat prepare with an offline probe.
 type packageScanner interface {
 	ListPackagesWithProbe(prepare func(SourceLoader) func(string) bool) []string
 }
@@ -454,7 +472,7 @@ func (r *StaticRegistry) listSourcePackages(available map[string]ModuleInfo) []s
 	var view *StaticRegistry
 	if bounded {
 		view = NewStaticRegistry(nil)
-		view.probeOnly = true
+		view.probeManifests = make(map[*registeredSource]scannedManifest)
 	}
 	r.mu.RLock()
 	owned := make(map[string]bool, len(r.native))
@@ -481,6 +499,7 @@ func (r *StaticRegistry) listSourcePackages(available map[string]ModuleInfo) []s
 
 	verifyMemory := func(reg *StaticRegistry) {
 		for _, name := range candidates {
+			delete(available, name) // discard an earlier scan's mixed-source result
 			if entry := reg.resolvePackage(name); entry != nil {
 				info := ModuleInfo{Name: name, Kind: "package"}
 				if source := entry.registration; source != nil && source.help != nil {
@@ -500,7 +519,15 @@ func (r *StaticRegistry) listSourcePackages(available map[string]ModuleInfo) []s
 		raw = scanner.ListPackagesWithProbe(func(probe SourceLoader) func(string) bool {
 			view.loader = probe
 			verifyMemory(view)
-			return func(name string) bool { return include(name) && view.CanResolvePackage(name) }
+			return func(name string) bool {
+				if !include(name) {
+					return false
+				}
+				// A directory named foo.js can resolve to the registered
+				// file for foo. Only advertise actual loader entries here.
+				entry := view.resolvePackage(name)
+				return entry != nil && entry.registration == nil
+			}
 		})
 	} else {
 		verifyMemory(r)
@@ -520,6 +547,50 @@ func (r *StaticRegistry) listSourcePackages(available map[string]ModuleInfo) []s
 	}
 	slices.Sort(names)
 	return slices.Compact(names)
+}
+
+type manifestBudget interface {
+	ChargeManifest(int) bool
+}
+
+// An exact check can use a budgeted loader without the listing snapshot.
+// Keep its budget local to the check so explicit loads still see full sources.
+type specifierProbe struct {
+	*StaticRegistry
+	budget manifestBudget
+}
+
+// Resolve uses LoadSource for package metadata and LoadSourceWithOrigin
+// for entries. An entry can itself be package.json.
+func (p specifierProbe) LoadSource(virtualPath string) ([]byte, error) {
+	src, _, err := p.readSource(virtualPath, func(src *registeredSource) ([]byte, error) {
+		if !p.budget.ChargeManifest(len(src.data)) {
+			return nil, ErrModuleLimitExceeded
+		}
+		return src.data, nil
+	})
+	return src, err
+}
+
+func (p specifierProbe) LoadSourceWithOrigin(virtualPath string) ([]byte, string, error) {
+	return p.readSource(virtualPath, nil)
+}
+
+// CheckBareSpecifier resolves an exact bare name or package subpath without
+// initializing the module. Supply a discovery loader to avoid reading scripts.
+func (r *StaticRegistry) CheckBareSpecifier(name string) error {
+	if !ValidCatalogName(name) {
+		return ErrInvalidSpecifier
+	}
+	if r == nil {
+		return ErrModuleNotFound
+	}
+	var reg Registry = r
+	if budget, ok := r.loader.(manifestBudget); ok {
+		reg = specifierProbe{r, budget}
+	}
+	_, err := Resolve(reg, "", "", name)
+	return err
 }
 
 // CanResolvePackage checks a top-level require without initializing the module.
@@ -568,28 +639,19 @@ func virtualPackageNameFromPath(vp string) (string, bool) {
 	}
 	rest := strings.TrimPrefix(vp, prefix)
 	parts := strings.Split(rest, "/")
-	if len(parts) == 1 {
-		// Support single-file virtual modules like /node_modules/foo.js or /node_modules/foo.json.
-		file := parts[0]
-		for _, ext := range []string{".js", ".cjs", ".json"} {
-			if strings.HasSuffix(file, ext) {
-				pkg := strings.TrimSuffix(file, ext)
-				return pkg, isValidPackageName(pkg)
+	scoped := strings.HasPrefix(parts[0], "@")
+	if len(parts) == 1 || scoped && len(parts) == 2 {
+		switch ext := path.Ext(rest); ext {
+		case ".js", ".cjs", ".json":
+			pkg := strings.TrimSuffix(rest, ext)
+			if checkUnsupportedExt(pkg) != nil {
+				pkg = rest
 			}
+			return pkg, isValidPackageName(pkg)
 		}
 		return "", false
 	}
-	if strings.HasPrefix(parts[0], "@") {
-		if len(parts) == 2 {
-			file := parts[1]
-			for _, ext := range []string{".js", ".cjs", ".json"} {
-				if strings.HasSuffix(file, ext) {
-					pkg := parts[0] + "/" + strings.TrimSuffix(file, ext)
-					return pkg, isValidPackageName(pkg)
-				}
-			}
-			return "", false
-		}
+	if scoped {
 		pkg := parts[0] + "/" + parts[1]
 		return pkg, isValidPackageName(pkg)
 	}

@@ -154,36 +154,19 @@ func (w *Window) setSessionDisplaySettings(opts map[string]any) (map[string]any,
 	}, nil
 }
 
-func (w *Window) effectiveModules() []string {
-	seen := make(map[string]bool)
-	var out []string
-	add := func(name string) {
-		name = strings.TrimSpace(name)
-		if name != "" && name != internalWindowModuleName && !seen[name] {
-			seen[name] = true
-			out = append(out, name)
-		}
-	}
+func (w *Window) sessionStatus() (map[string]any, error) {
 	if w.cfg.HostBridge != nil {
-		for _, m := range w.cfg.HostBridge.registeredModules() {
-			add(m)
-		}
-	} else if w.cfg.ModeOptions.Modules != nil {
-		for _, m := range w.cfg.ModeOptions.Modules.ListNative() {
-			add(m)
-		}
+		return w.sessionStatusFor(w.cfg.HostBridge.registeredModules())
 	}
-	for _, m := range w.cfg.RegisteredModules {
-		add(m)
-	}
-	slices.Sort(out)
-	if out == nil {
-		return []string{}
-	}
-	return out
+	w.mu.RLock()
+	native := w.activeModules
+	w.mu.RUnlock()
+	return w.sessionStatusFor(native)
 }
 
-func (w *Window) sessionStatus() (map[string]any, error) {
+// A bootstrap hook runs before the new VM is published. Bind JS status to
+// the VM's own immutable listing, including during a failed or pending reset.
+func (w *Window) sessionStatusFor(native []string) (map[string]any, error) {
 	w.mu.RLock()
 	sessionID := w.sessionID
 	vmGen := w.vmGeneration
@@ -196,7 +179,7 @@ func (w *Window) sessionStatus() (map[string]any, error) {
 	w.mu.RUnlock()
 
 	sess := w.currentSession()
-	modules := w.effectiveModules()
+	modules := append([]string{}, native...)
 	if presets == nil {
 		presets = []string{}
 	}
@@ -303,6 +286,9 @@ func (w *Window) sessionShow(turnNum int64) (map[string]any, error) {
 		}
 	}
 
+	if t.Notice != "" {
+		renderedParts = append(renderedParts, tui.StripANSI(w.renderer.RenderSystemNotice(0, t.Notice)))
+	}
 	logsOut := make([]any, len(t.Logs))
 	for i, entry := range t.Logs {
 		logsOut[i] = map[string]any{
@@ -327,6 +313,9 @@ func (w *Window) sessionShow(turnNum int64) (map[string]any, error) {
 		"logs_dropped":    t.LogsDropped,
 		"error_message":   t.ErrorMessage,
 		"rendered":        strings.Join(renderedParts, "\n"),
+	}
+	if t.Notice != "" {
+		out["notice"] = t.Notice
 	}
 	if t.Error != nil {
 		if errMap, err := structToPlainMap(t.Error); err == nil {
@@ -365,6 +354,20 @@ func (w *Window) sessionSave(ctx context.Context, rawPath string) (map[string]an
 	}, nil
 }
 
+// Both overlays mount session.history. Standalone archive and restore
+// methods are stubs, and a detached bridge has no active controls.
+func (*windowOverlayRegistry) GlobalSessionControls() (history, archiveRestore bool) {
+	return true, false
+}
+
+func (d *deferredWindowOverlayRegistry) GlobalSessionControls() (history, archiveRestore bool) {
+	w, err := d.bridge.activeWindow()
+	if err != nil {
+		return false, false
+	}
+	return true, w.cfg.HostSessionControl != nil
+}
+
 func (w *Window) sessionHistoryJS(args []any) (any, error) {
 	limit := 0
 	if len(args) >= 1 && args[0] != nil {
@@ -377,7 +380,7 @@ func (w *Window) sessionHistoryJS(args []any) (any, error) {
 	turns := w.record.History(limit)
 	out := make([]any, len(turns))
 	for i, t := range turns {
-		out[i] = map[string]any{
+		row := map[string]any{
 			"turn_seq":        t.TurnSeq,
 			"actor":           t.Actor,
 			"floor_depth":     t.FloorDepth,
@@ -391,6 +394,10 @@ func (w *Window) sessionHistoryJS(args []any) (any, error) {
 			"folded_lines":    t.FoldedLines,
 			"error_message":   t.ErrorMessage,
 		}
+		if t.Notice != "" {
+			row["notice"] = t.Notice
+		}
+		out[i] = row
 	}
 	return out, nil
 }
@@ -579,10 +586,10 @@ func (w *Window) doroSetJS(args []any) (any, error) {
 	return w.doro.Set(opts)
 }
 
-func (w *Window) buildSessionExports() map[string]any {
+func (w *Window) buildSessionExports(native []string) map[string]any {
 	exports := map[string]any{
 		"status": windowSessionFunc("status", true, func(_ context.Context, _ []any) (any, error) {
-			return w.sessionStatus()
+			return w.sessionStatusFor(native)
 		}),
 		"history": windowSessionFunc("history", true, func(_ context.Context, args []any) (any, error) {
 			return w.sessionHistoryJS(args)

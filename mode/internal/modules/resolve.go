@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"path"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // ResolvedKind classifies a resolved CommonJS target.
@@ -203,7 +205,9 @@ func resolveBare(reg Registry, fromPkgRoot, spec string) (*ResolvedModule, error
 
 // ValidCatalogName checks only syntax. It must not read package sources.
 func ValidCatalogName(name string) bool {
-	if name == "" || strings.TrimSpace(name) != name || validateSpecifierSyntax(name) != nil || isRelativeSpecifier(name) {
+	if name == "" || !utf8.ValidString(name) || strings.Contains(name, ":") ||
+		strings.TrimSpace(name) != name || strings.IndexFunc(name, unicode.IsControl) >= 0 ||
+		validateSpecifierSyntax(name) != nil || isRelativeSpecifier(name) {
 		return false
 	}
 	_, _, err := parseBareSpecifier(name)
@@ -323,8 +327,18 @@ func resolvePackageDir(reg Registry, pkgDir, pkgName, subpath string) (*Resolved
 	return resolveDirIndex(reg, pkgDir, pkgDir, isESMDefault)
 }
 
+type scannedManifest struct {
+	pkg *packageJSON
+	err error
+}
+
 func loadPackageJSON(reg Registry, pkgDir string) (*packageJSON, bool, error) {
 	pkgPath := path.Join(pkgDir, "package.json")
+	if view, _ := reg.(*StaticRegistry); view != nil && view.probeManifests != nil {
+		if src := view.sources[pkgPath]; src != nil {
+			return view.scanManifest(pkgPath, src)
+		}
+	}
 	raw, err := reg.LoadSource(pkgPath)
 	if err != nil {
 		if errors.Is(err, ErrModuleNotFound) {
@@ -332,11 +346,31 @@ func loadPackageJSON(reg Registry, pkgDir string) (*packageJSON, bool, error) {
 		}
 		return nil, false, err
 	}
+	pkg, err := parsePackageJSON(pkgPath, raw)
+	return pkg, err == nil, err
+}
+
+// The discovery view snapshots immutable registrations. Charge and parse
+// each memory manifest once, including malformed parents and offline rechecks.
+func (view *StaticRegistry) scanManifest(pkgPath string, src *registeredSource) (*packageJSON, bool, error) {
+	if hit, ok := view.probeManifests[src]; ok {
+		return hit.pkg, hit.err == nil, hit.err
+	}
+	budget, limited := view.loader.(manifestBudget)
+	if limited && !budget.ChargeManifest(len(src.data)) {
+		return nil, false, ErrModuleLimitExceeded
+	}
+	pkg, err := parsePackageJSON(pkgPath, src.data)
+	view.probeManifests[src] = scannedManifest{pkg, err}
+	return pkg, err == nil, err
+}
+
+func parsePackageJSON(pkgPath string, raw []byte) (*packageJSON, error) {
 	var pkg packageJSON
 	if err := json.Unmarshal(raw, &pkg); err != nil {
-		return nil, false, fmt.Errorf("invalid %s: %w", pkgPath, err)
+		return nil, fmt.Errorf("invalid %s: %w", pkgPath, err)
 	}
-	return &pkg, true, nil
+	return &pkg, nil
 }
 
 func resolveDirectFile(reg Registry, targetPath, pkgRoot string) (*ResolvedModule, error) {

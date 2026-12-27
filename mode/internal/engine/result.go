@@ -41,6 +41,14 @@ func normalizeMaxResultBytes(n int) int {
 // never corrupts the runtime.
 func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 	maxBytes := normalizeMaxResultBytes(r.maxResultBytes)
+	clip := truncateUTF8
+	var scope *evalScope
+	if r.samplePreviews {
+		// A callback can outlive EvalWithOptions and scope registration.
+		// Keep the same cancellation source throughout result construction.
+		scope = r.previewScope()
+		clip = fitPreview
+	}
 	defer func() {
 		if rec := recover(); rec != nil {
 			repanicInterrupt(rec)
@@ -48,7 +56,7 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 			if r.redact != nil {
 				raw = r.redact(raw)
 			}
-			msg, trunc := truncateUTF8(raw, maxBytes)
+			msg, trunc := clip(raw, maxBytes)
 			res = ExecResult{
 				HasResult: true,
 				Value:     msg,
@@ -72,7 +80,7 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 		if r.redact != nil {
 			raw = r.redact(raw)
 		}
-		preview, trunc := truncateUTF8(raw, maxBytes)
+		preview, trunc := clip(raw, maxBytes)
 		return ExecResult{
 			HasResult: true,
 			IsUndef:   true,
@@ -82,14 +90,22 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 		}
 	}
 
+	p := resultSampler{rt: r, vm: vm, scope: scope, visiting: make(map[*goja.Object]struct{})}
 	st := jsonResultState{
+		sampler:     &p,
+		scope:       scope,
 		objectProto: r.objectProto, directStringType: r.importedStringType(vm), maxBytes: maxBytes,
-		visiting: make(map[*goja.Object]struct{}),
+		samplePreviews: r.samplePreviews,
+		visiting:       p.visiting,
 	}
 	val, ok := st.convert(v, 0)
 	if ok {
+		rawText, _ := val.(string)
 		if r.redact != nil {
 			val = st.redactValue(val, r.redact)
+			if r.samplePreviews && r.previewCanceled(scope) {
+				return ExecResult{}
+			}
 		}
 		if !st.needsMarshal {
 			// No escapes, floating-point formatting or redaction changes.
@@ -104,37 +120,36 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 					Value:     val,
 				}
 			}
-			preview, _ := truncateUTF8(string(encoded), maxBytes)
-			return ExecResult{
-				HasResult: true,
-				Value:     preview,
-				Preview:   true,
-				Truncated: true,
+			// Reuse the first snapshot. Redactors, getters and proxy traps
+			// can all return different values on a second read.
+			if js, text := v.(goja.String); r.samplePreviews && text {
+				masked := val.(string)
+				w := stringWindow{whole: true, redacted: masked != rawText, total: utf16Units(rawText)}
+				return r.fitTextPreview(js, maxBytes, masked, masked, w)
 			}
+			if r.samplePreviews {
+				if sample, ok := p.structuredPreview(val, maxBytes); ok {
+					return sample
+				}
+			}
+			preview, _ := clip(string(encoded), maxBytes)
+			return ExecResult{HasResult: true, Value: preview, Preview: true, Truncated: true}
 		}
 	}
 
-	preview, trunc := r.formatPreview(vm, v, maxBytes)
-	if st.oversized && !trunc {
-		// Structure exceeded byte budget even if preview representation happened to fit;
-		// ensure the caller always receives an explicit Truncated signal.
-		preview = forceTruncateUTF8(preview, maxBytes)
-		trunc = true
-	}
-	return ExecResult{
-		HasResult: true,
-		Value:     preview,
-		Preview:   true,
-		Truncated: trunc,
-	}
+	return st.preview(v)
 }
 
 type jsonResultState struct {
+	sampler          *resultSampler
+	scope            *evalScope
 	objectProto      *goja.Object
 	directStringType reflect.Type
+	samplePreviews   bool
 	maxBytes         int
 	usedBytes        int
 	oversized        bool
+	tryMixed         bool
 	needsMarshal     bool
 	visiting         map[*goja.Object]struct{}
 }
@@ -163,6 +178,25 @@ func (s *jsonResultState) addString(str string) bool {
 				break
 			}
 		}
+	}
+	return true
+}
+
+func (s *jsonResultState) addKey(key string, index int) bool {
+	// Colon and (except for the first member) comma.
+	sep := 1
+	if index > 0 {
+		sep++
+	}
+	if !s.addBytes(sep) || !s.addString(key) {
+		return false
+	}
+	// A redactor can rename the key. Otherwise its escapes are unavoidable,
+	// even when they belong to a sibling we have not yet visited.
+	if s.samplePreviews && s.needsMarshal && (s.sampler == nil || s.sampler.rt.redact == nil) &&
+		len(takeJSONText(key, len(key), false)) != len(key) {
+		quoted, _ := json.Marshal(key)
+		return s.addBytes(len(quoted) - len(key) - 2)
 	}
 	return true
 }
@@ -213,6 +247,17 @@ func (s *jsonResultState) convert(v goja.Value, depth int) (any, bool) {
 			if math.IsNaN(num) || math.IsInf(num, 0) {
 				return nil, false
 			}
+			// Preflight must not reject an exact-fit JSON result before
+			// marshal. In the ranges where 'g' uses exponents, its width
+			// can differ in either direction from encoding/json's.
+			if a := math.Abs(num); s.samplePreviews && (a < 1e-4 || a >= 1e6) {
+				encoded, _ := json.Marshal(num) // finite by the check above
+				// Correct overestimates without abandoning a snapshot
+				// that the original preflight could finish. A longer JSON
+				// spelling is charged by the mandatory marshal above, so
+				// overflow can reuse the first reads of getters and proxies.
+				return num, s.addBytes(min(floatBytes(num), len(encoded)))
+			}
 			if !s.addBytes(floatBytes(num)) {
 				return nil, false
 			}
@@ -232,6 +277,16 @@ func (s *jsonResultState) convert(v goja.Value, depth int) (any, bool) {
 		return b, true
 	}
 	return nil, false
+}
+
+// Keep field identity until redaction, without calling the redactor on an
+// incomplete conversion or reading the live property again.
+func (s *jsonResultState) convertField(obj *goja.Object, key string, v goja.Value, depth int) (any, bool) {
+	value, ok := s.convert(v, depth)
+	if ok && s.samplePreviews && s.sampler.rt.redact != nil && goja.IsNumber(v) {
+		return previewNumber{previewField{obj, key}, value}, true
+	}
+	return value, ok
 }
 
 func (s *jsonResultState) convertObject(obj *goja.Object, depth int) (any, bool) {
@@ -258,27 +313,36 @@ func (s *jsonResultState) convertObject(obj *goja.Object, depth int) (any, bool)
 		if rawLen < 0 {
 			return nil, false
 		}
-		// Each array element takes at least 1 byte (+ separator), so length > maxBytes guarantees overflow.
 		if rawLen > int64(s.maxBytes) {
 			s.oversized = true
+			return nil, false
+		}
+		n := int(rawLen)
+		// Charge commas and one digit per entry up front. Release only the
+		// current digit so nested containers cannot spend their siblings' room.
+		if s.samplePreviews && n > 0 && (!s.addBytes(n) || !s.addBytes(n-1)) {
 			return nil, false
 		}
 
 		s.visiting[obj] = struct{}{}
 		defer delete(s.visiting, obj)
 
-		n := int(rawLen)
 		arr := make([]any, 0, min(n, 256))
 		for i := range n {
-			if i > 0 && !s.addBytes(1) {
+			if s.samplePreviews {
+				s.usedBytes--
+			} else if i > 0 && !s.addBytes(1) {
 				return nil, false
 			}
-			elemVal, err := safeGetPropErr(obj, strconv.Itoa(i))
+			key := strconv.Itoa(i)
+			elemVal, err := safeGetPropErr(obj, key)
 			if err != nil {
 				return nil, false
 			}
-			elem, ok := s.convert(elemVal, depth+1)
+			elem, ok := s.convertField(obj, key, elemVal, depth+1)
 			if !ok {
+				s.checkMixedArray(elemVal, i, n)
+				s.rememberPrefix(obj, previewPrefix{items: arr, total: rawLen, stoppedAt: key, value: elemVal})
 				return nil, false
 			}
 			arr = append(arr, elem)
@@ -303,26 +367,41 @@ func (s *jsonResultState) convertObject(obj *goja.Object, depth int) (any, bool)
 		if err != nil {
 			return nil, false
 		}
+		if s.samplePreviews {
+			// Reserve every key and a one-digit value before reading any
+			// properties. The same reservation survives recursive conversion.
+			for i, k := range keys {
+				if s.sampler != nil && s.sampler.ambiguousKey(obj, k, keys) {
+					s.oversized = true
+					return nil, false
+				}
+				if !s.addBytes(1) || !s.addKey(k, i) {
+					return nil, false
+				}
+			}
+		}
 		// A result with many keys can exceed the byte budget after just
 		// a few properties. Avoid reserving a full map before we know.
 		out := make(map[string]any, min(len(keys), (s.maxBytes-s.usedBytes)/4))
 		for i, k := range keys {
-			sep := 1
-			if i > 0 {
-				sep++
-			}
-			if !s.addBytes(sep) || !s.addString(k) {
+			if s.samplePreviews {
+				s.usedBytes--
+			} else if !s.addKey(k, i) {
 				return nil, false
 			}
 			propVal, err := safeGetPropErr(obj, k)
 			if err != nil {
 				return nil, false
 			}
-			val, ok := s.convert(propVal, depth+1)
+			val, ok := s.convertField(obj, k, propVal, depth+1)
 			if !ok {
+				s.rememberPrefix(obj, previewPrefix{fields: out, keys: keys, stoppedAt: k, value: propVal})
 				return nil, false
 			}
 			out[k] = val
+		}
+		if s.samplePreviews && len(keys) != 0 {
+			s.sampler.rememberKeys(out, keys)
 		}
 		return out, true
 
@@ -334,30 +413,37 @@ func (s *jsonResultState) convertObject(obj *goja.Object, depth int) (any, bool)
 // --- Bounded deterministic preview formatter ---
 
 type previewFormatter struct {
-	rt        *Runtime
-	vm        *goja.Runtime
+	*resultSampler
 	maxBytes  int
 	truncated bool
+	omitted   bool
+	mixed     bool
+	regexps   map[*goja.Object]string
 	buf       strings.Builder
-	visiting  map[*goja.Object]struct{}
 }
 
-func (r *Runtime) formatPreview(vm *goja.Runtime, v goja.Value, maxBytes int) (string, bool) {
-	f := &previewFormatter{
-		rt:       r,
-		vm:       vm,
-		maxBytes: maxBytes,
-		visiting: make(map[*goja.Object]struct{}),
-	}
+func (f *previewFormatter) formatPreview(v goja.Value) (string, bool) {
+	r, maxBytes := f.rt, f.maxBytes
+	scope := f.scope
 	f.writeValue(v, 0)
 	s := f.buf.String()
 	if r.redact != nil {
+		if r.samplePreviews && r.previewCanceled(scope) {
+			return "", true
+		}
 		s = r.redact(s)
 	}
-	if f.truncated || len(s) > maxBytes {
-		return forceTruncateUTF8(s, maxBytes), true
+	if !r.samplePreviews {
+		if f.truncated {
+			return forceTruncateUTF8(s, maxBytes), true
+		}
+		return truncateUTF8(s, maxBytes)
 	}
-	return s, false
+	if f.truncated {
+		s += truncatedResultSuffix
+	}
+	s, clipped := fitPreview(s, maxBytes)
+	return s, f.truncated || f.omitted || clipped
 }
 
 // redactValue owns the detached tree produced by convert. Reuse its slices
@@ -365,6 +451,19 @@ func (r *Runtime) formatPreview(vm *goja.Runtime, v goja.Value, maxBytes int) (s
 // map, since it might otherwise overwrite another entry before we visit it.
 func (s *jsonResultState) redactValue(v any, redact func(string) string) any {
 	switch x := v.(type) {
+	case previewNumber:
+		masked := s.sampler.number(x.field, x.value)
+		if masked != x.value {
+			s.needsMarshal = true
+		}
+		return masked
+	case int64, float64:
+		if s.samplePreviews {
+			if masked := redactNumber(x, redact); masked != x {
+				s.needsMarshal = true
+				return masked
+			}
+		}
 	case string:
 		if masked := redact(x); masked != x {
 			s.needsMarshal = true
@@ -372,6 +471,9 @@ func (s *jsonResultState) redactValue(v any, redact func(string) string) any {
 		}
 	case []any:
 		for i, elem := range x {
+			if s.scope.previewCanceled() {
+				return nil
+			}
 			x[i] = s.redactValue(elem, redact)
 		}
 	case map[string]any:
@@ -385,9 +487,16 @@ func (s *jsonResultState) redactValue(v any, redact func(string) string) any {
 		}
 		slices.Sort(keys)
 		var renamed map[string]any
+		var order *snapshotKeys
 		var suffix map[string]int
 		for i, k := range keys {
+			if s.scope.previewCanceled() {
+				return nil
+			}
 			rk := redact(k)
+			if s.scope.previewCanceled() {
+				return nil
+			}
 			if renamed == nil && rk == k {
 				x[k] = s.redactValue(x[k], redact)
 				continue
@@ -395,6 +504,9 @@ func (s *jsonResultState) redactValue(v any, redact func(string) string) any {
 			if renamed == nil {
 				s.needsMarshal = true
 				renamed = make(map[string]any, len(x))
+				if s.samplePreviews {
+					order = s.sampler.moveKeys(x, renamed)
+				}
 				for _, prev := range keys[:i] {
 					renamed[prev] = x[prev]
 				}
@@ -411,6 +523,9 @@ func (s *jsonResultState) redactValue(v any, redact func(string) string) any {
 						break
 					}
 				}
+			}
+			if order != nil && rk != k {
+				order.renamed[k] = rk
 			}
 			renamed[rk] = s.redactValue(x[k], redact)
 		}
@@ -460,6 +575,7 @@ func (f *previewFormatter) writeValue(v goja.Value, depth int) {
 		return
 	}
 	if v == nil || goja.IsUndefined(v) {
+		f.mixed = true
 		f.writeStr("undefined")
 		return
 	}
@@ -468,10 +584,12 @@ func (f *previewFormatter) writeValue(v goja.Value, depth int) {
 		return
 	}
 	if goja.IsBigInt(v) {
+		f.mixed = true
 		f.writeStr(safeValueString(v) + "n")
 		return
 	}
 	if sym, isSym := v.(*goja.Symbol); isSym {
+		f.mixed = true
 		desc := sym.String()
 		if desc == "" {
 			f.writeStr("Symbol()")
@@ -486,6 +604,16 @@ func (f *previewFormatter) writeValue(v goja.Value, depth int) {
 	}
 	if js, ok := v.(goja.String); ok {
 		maxUnquoted := f.previewLimit()
+		if depth > 0 && f.rt.samplePreviews && f.rt.redact != nil {
+			// Protect the raw cut before quoting or clipping a nested field.
+			first, _, w := f.rt.stringEdges(js, maxUnquoted, f.scope)
+			if f.rt.previewCanceled(f.scope) {
+				f.truncated = true
+				return
+			}
+			f.writeMaskedString(first, w.whole)
+			return
+		}
 		str := previewString(js, maxUnquoted)
 		if depth == 0 {
 			f.writeStr(str)
@@ -512,10 +640,12 @@ func (f *previewFormatter) writeValue(v goja.Value, depth int) {
 	}
 	if goja.IsNumber(v) {
 		if goja.IsNaN(v) {
+			f.mixed = true
 			f.writeStr("NaN")
 			return
 		}
 		if goja.IsInfinity(v) {
+			f.mixed = true
 			f.writeStr(safeValueString(v))
 			return
 		}
@@ -533,10 +663,67 @@ func (f *previewFormatter) writeValue(v goja.Value, depth int) {
 	f.writeStr(safeValueString(v))
 }
 
+func (f *previewFormatter) writeMaskedString(first string, whole bool) {
+	limit := f.previewLimit()
+	f.writeStr(strconv.Quote(trimToUTF8Bytes(first, limit)))
+	if !whole || len(first) > limit {
+		f.truncated = true
+	}
+}
+
+// JSON conversion may already have read a getter before encountering
+// a non-JSON member. Sample only own data properties on this second pass.
+func (f *previewFormatter) writeField(obj *goja.Object, key string, depth int) {
+	if !f.rt.samplePreviews {
+		v, err := safeGetPropErr(obj, key)
+		if err != nil {
+			f.writeStr(fmt.Sprintf("[Getter threw: %v]", err))
+			return
+		}
+		f.writeValue(v, depth)
+		return
+	}
+	d := f.rt.safeOwnPropDesc(f.vm, obj, key)
+	if d.readErr != nil {
+		f.writeStr("[Unreadable]")
+		return
+	}
+	if d.isAccessor {
+		f.writeStr(d.accessorLabel)
+		return
+	}
+	if js, ok := d.value.(goja.String); ok && f.rt.redact != nil {
+		m := f.fieldText(previewField{obj, key}, js, f.previewLimit()-previewRedactSlackBytes)
+		f.writeMaskedString(m.first, m.whole)
+		return
+	}
+	f.writeFieldValue(obj, key, d.value, depth)
+}
+
+// Collection entries need the same per-literal check as ordinary fields.
+// Separate the key and value slots so aliases reuse the first mask.
+func (f *previewFormatter) writeFieldValue(obj *goja.Object, key string, v goja.Value, depth int) {
+	if !f.truncated && f.rt.samplePreviews && f.rt.redact != nil && v != nil && goja.IsNumber(v) {
+		if masked, ok := f.number(previewField{obj, key}, v.Export()).(string); ok {
+			f.writeMaskedString(masked, true)
+			return
+		}
+	}
+	f.writeValue(v, depth)
+}
+
 func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
+	if f.rt.samplePreviews && isJSProxy(obj) {
+		f.mixed = true
+		f.writeStr("[Proxy]")
+		return
+	}
 	if _, isFn := goja.AssertFunction(obj); isFn {
+		f.mixed = true
 		name := ""
-		if nameVal, ok := safeGetProp(obj, "name"); ok && nameVal != nil && goja.IsString(nameVal) {
+		if f.rt.samplePreviews {
+			name = f.rt.safeFuncName(f.vm, obj)
+		} else if nameVal, ok := safeGetProp(obj, "name"); ok && nameVal != nil && goja.IsString(nameVal) {
 			name = nameVal.String()
 		}
 		if name != "" {
@@ -548,21 +735,25 @@ func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
 	}
 
 	if et := obj.ExportType(); et != nil && et.String() == "*goja.Promise" {
+		f.mixed = true
 		f.writeStr("[Promise]")
 		return
 	}
 
 	proto := obj.Prototype()
+	cls := obj.ClassName()
+	if cls != "Array" && (cls != "Object" || proto != nil && proto != f.rt.objectProto) {
+		f.mixed = true
+	}
 	if proto != nil && f.rt.mapProto != nil && proto.SameAs(f.rt.mapProto) {
-		f.writeMap(obj, depth)
+		f.writeCollection(obj, depth, true)
 		return
 	}
 	if proto != nil && f.rt.setProto != nil && proto.SameAs(f.rt.setProto) {
-		f.writeSet(obj, depth)
+		f.writeCollection(obj, depth, false)
 		return
 	}
 
-	cls := obj.ClassName()
 	switch cls {
 	case "Date":
 		if f.rt.dateToISO != nil {
@@ -571,10 +762,25 @@ func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
 				return
 			}
 		}
+		if f.rt.samplePreviews {
+			f.writeStr("Date(Invalid Date)")
+			return
+		}
 		f.writeStr("Date(" + safeValueString(obj) + ")")
 		return
-	case "RegExp", "Error":
-		f.writeStr(safeValueString(obj))
+	case "RegExp":
+		if f.rt.samplePreviews || f.rt.redact != nil {
+			f.writeRegExp(obj)
+		} else {
+			f.writeStr(safeValueString(obj))
+		}
+		return
+	case "Error":
+		if f.rt.samplePreviews {
+			f.writeError(obj)
+		} else {
+			f.writeStr(safeValueString(obj))
+		}
 		return
 	case "Array":
 		f.writeArray(obj, depth)
@@ -586,7 +792,11 @@ func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
 		return
 	}
 	if depth >= maxPreviewDepth {
-		f.writeStr("[" + describeJSObject(obj) + "]")
+		f.omitted = true
+		if !f.rt.samplePreviews {
+			cls = describeJSObject(obj)
+		}
+		f.writeStr("[" + cls + "]")
 		return
 	}
 
@@ -595,7 +805,12 @@ func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
 
 	prefix := ""
 	if cls != "Object" || !isPlainResultObject(obj, f.rt.objectProto) {
-		desc := describeJSObject(obj)
+		desc := cls
+		if !f.rt.samplePreviews {
+			desc = describeJSObject(obj)
+		} else if cls == "Object" && proto != nil {
+			desc = f.className(proto)
+		}
 		if desc != "" && desc != "Object" {
 			prefix = desc + " "
 		}
@@ -603,7 +818,10 @@ func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
 
 	keys, err := safeObjectKeys(obj)
 	if err != nil {
-		f.writeStr(fmt.Sprintf("[%s: %v]", describeJSObject(obj), err))
+		if !f.rt.samplePreviews {
+			cls = describeJSObject(obj)
+		}
+		f.writeStr(fmt.Sprintf("[%s: %v]", cls, err))
 		return
 	}
 	if len(keys) == 0 {
@@ -621,13 +839,23 @@ func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
 			f.writeStr(", ")
 		}
 		k := keys[i]
-		f.writeStr(k + ": ")
-		propVal, pErr := safeGetPropErr(obj, k)
-		if pErr != nil {
-			f.writeStr(fmt.Sprintf("[Getter threw: %v]", pErr))
-			continue
+		name := k
+		if f.rt.samplePreviews {
+			if f.ambiguousKey(obj, k, keys) {
+				f.omitted = true
+				return
+			}
+			// An exact-field redactor cannot recognize a key after formatting.
+			name = f.name(obj, k)
+			if f.rt.previewCanceled(f.scope) {
+				f.truncated = true
+				return
+			}
 		}
-		f.writeValue(propVal, depth+1)
+		if !f.writeStr(name + ": ") {
+			return
+		}
+		f.writeField(obj, k, depth+1)
 	}
 	if len(keys) > limit {
 		f.writeStr(fmt.Sprintf(", ... %d more keys", len(keys)-limit))
@@ -642,6 +870,7 @@ func (f *previewFormatter) writeArray(obj *goja.Object, depth int) {
 		return
 	}
 	if depth >= maxPreviewDepth {
+		f.omitted = true
 		f.writeStr("[Array]")
 		return
 	}
@@ -669,12 +898,7 @@ func (f *previewFormatter) writeArray(obj *goja.Object, depth int) {
 		if i > 0 {
 			f.writeStr(", ")
 		}
-		elemVal, pErr := safeGetPropErr(obj, strconv.Itoa(i))
-		if pErr != nil {
-			f.writeStr(fmt.Sprintf("[Getter threw: %v]", pErr))
-			continue
-		}
-		f.writeValue(elemVal, depth+1)
+		f.writeField(obj, strconv.Itoa(i), depth+1)
 	}
 	if rawLen > int64(limit) {
 		f.writeStr(fmt.Sprintf(", ... %d more items", rawLen-int64(limit)))
@@ -683,29 +907,49 @@ func (f *previewFormatter) writeArray(obj *goja.Object, depth int) {
 	f.writeStr(" ]")
 }
 
-func (f *previewFormatter) writeMap(obj *goja.Object, depth int) {
+func (f *previewFormatter) writeCollection(obj *goja.Object, depth int, isMap bool) {
 	if _, seen := f.visiting[obj]; seen {
 		f.writeStr("[Circular]")
 		return
 	}
-	size := int64(0)
-	if szVal, ok := safeGetProp(obj, "size"); ok && szVal != nil {
-		size = szVal.ToInteger()
+	kind, unit := "Set", "items"
+	getSize, each := f.rt.setSize, f.rt.setForEach
+	if isMap {
+		kind, unit = "Map", "entries"
+		getSize, each = f.rt.mapSize, f.rt.mapForEach
 	}
+	var size int64
+	if f.rt.samplePreviews {
+		if !isPreviewCollection(obj, isMap) {
+			f.writeStr("[Object]")
+			return
+		}
+		v, err := safeCallCallable(getSize, obj)
+		if err != nil || !goja.IsNumber(v) {
+			f.writeStr("[Object]")
+			return
+		}
+		size = v.ToInteger()
+		if depth > 0 && size > maxPreviewItems {
+			f.truncated = true
+			return
+		}
+	} else if val, ok := safeGetProp(obj, "size"); ok && val != nil {
+		size = val.ToInteger()
+	}
+	f.writeStr(fmt.Sprintf("%s(%d)", kind, size))
 	if depth >= maxPreviewDepth {
-		f.writeStr(fmt.Sprintf("Map(%d)", size))
+		f.omitted = true
+		return
+	}
+	if size == 0 || each == nil || f.vm == nil {
+		f.writeStr(" {}")
 		return
 	}
 
 	f.visiting[obj] = struct{}{}
 	defer delete(f.visiting, obj)
-
-	if size == 0 || f.rt.mapForEach == nil || f.vm == nil {
-		f.writeStr(fmt.Sprintf("Map(%d) {}", size))
-		return
-	}
-
-	f.writeStr(fmt.Sprintf("Map(%d) { ", size))
+	f.writeStr(" { ")
 	count := 0
 	cb := f.vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		if f.truncated || count >= maxPreviewItems {
@@ -714,58 +958,17 @@ func (f *previewFormatter) writeMap(obj *goja.Object, depth int) {
 		if count > 0 {
 			f.writeStr(", ")
 		}
-		f.writeValue(call.Argument(1), depth+1)
-		f.writeStr(" => ")
-		f.writeValue(call.Argument(0), depth+1)
+		if isMap {
+			f.writeFieldValue(obj, strconv.Itoa(2*count), call.Argument(1), depth+1)
+			f.writeStr(" => ")
+		}
+		f.writeFieldValue(obj, strconv.Itoa(2*count+1), call.Argument(0), depth+1)
 		count++
 		return goja.Undefined()
 	})
-	_, _ = safeCallCallable(f.rt.mapForEach, obj, cb)
+	_, _ = safeCallCallable(each, obj, cb)
 	if size > int64(count) {
-		f.writeStr(fmt.Sprintf(", ... %d more entries", size-int64(count)))
-		f.truncated = true
-	}
-	f.writeStr(" }")
-}
-
-func (f *previewFormatter) writeSet(obj *goja.Object, depth int) {
-	if _, seen := f.visiting[obj]; seen {
-		f.writeStr("[Circular]")
-		return
-	}
-	size := int64(0)
-	if szVal, ok := safeGetProp(obj, "size"); ok && szVal != nil {
-		size = szVal.ToInteger()
-	}
-	if depth >= maxPreviewDepth {
-		f.writeStr(fmt.Sprintf("Set(%d)", size))
-		return
-	}
-
-	f.visiting[obj] = struct{}{}
-	defer delete(f.visiting, obj)
-
-	if size == 0 || f.rt.setForEach == nil || f.vm == nil {
-		f.writeStr(fmt.Sprintf("Set(%d) {}", size))
-		return
-	}
-
-	f.writeStr(fmt.Sprintf("Set(%d) { ", size))
-	count := 0
-	cb := f.vm.ToValue(func(call goja.FunctionCall) goja.Value {
-		if f.truncated || count >= maxPreviewItems {
-			panic(errPreviewStop)
-		}
-		if count > 0 {
-			f.writeStr(", ")
-		}
-		f.writeValue(call.Argument(0), depth+1)
-		count++
-		return goja.Undefined()
-	})
-	_, _ = safeCallCallable(f.rt.setForEach, obj, cb)
-	if size > int64(count) {
-		f.writeStr(fmt.Sprintf(", ... %d more items", size-int64(count)))
+		f.writeStr(fmt.Sprintf(", ... %d more %s", size-int64(count), unit))
 		f.truncated = true
 	}
 	f.writeStr(" }")

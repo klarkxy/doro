@@ -123,6 +123,9 @@ func TestCatalogDescriptionFollowsNativeWithoutAvailableLister(t *testing.T) {
 	register("startup")
 	// Expose just the required interface. There is no public description override.
 	reg := struct{ mode.ModuleRegistry }{base}
+	if infos := mode.ModuleCandidates(reg); len(infos) != 1 || infos[0].Description != "startup docs" {
+		t.Fatalf("host overlay lost fallback description: %+v", infos)
+	}
 	s := catalogSession(t, reg)
 	register("bound")
 	check := func() {

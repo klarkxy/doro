@@ -170,7 +170,7 @@ func formatWorkspaceScope(ctx PromptContext) string {
 // Shared by dynamic help() and the built-in agent's prompt.
 const (
 	fsReadUsage   = "await fs.read(path, { startLine?, endLine?, numbered?, maxBytes? }?) -> { path, content, bytes, truncated }"
-	fsListUsage   = "await fs.list(dir?, { recursive?, includeHidden?, maxEntries? }?) -> [{ name, path, isDir, size }]"
+	fsListUsage   = "await fs.list(dir?, { recursive?, includeHidden?, maxEntries?, offset? }?) -> [{ name, path, isDir, size }]"
 	fsGrepUsage   = "await fs.grep(pattern, { path?, regex?, caseInsensitive?, glob?, context?, mode?, offset?, maxMatches?, noIgnore? }?) -> { mode, matches, offset, truncated, truncatedReason? } (respects .gitignore by default; mode: \"content\"|\"files\"|\"count\"; context: 0-10 merged hunks)"
 	fsGlobUsage   = "await fs.glob(pattern, { cwd?, includeHidden?, maxEntries? }?) -> [path]"
 	fsStatUsage   = "await fs.stat(path) -> { exists, isDir, size }"

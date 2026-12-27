@@ -551,3 +551,62 @@ func TestPackageHelpTieCannotAuthorizeLaterReplacement(t *testing.T) {
 		t.Fatal("a new registration inherited an earlier entry's manual")
 	}
 }
+
+func TestPackageHelpCurrentEntryPrecedesManualAndPathOrder(t *testing.T) {
+	for _, tc := range []struct{ name, oldFile, oldDetail string }{
+		{"manual", "a.js", "aaa obsolete"},
+		{"path", "z.js", "current notes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := modules.NewStaticRegistry(nil)
+			register := func(file, detail, member string) modules.ModuleInfo {
+				t.Helper()
+				const dir = "/node_modules/book/"
+				if err := base.RegisterSource(dir+"package.json", []byte(fmt.Sprintf(`{"main":%q}`, file))); err != nil {
+					t.Fatal(err)
+				}
+				if err := base.RegisterSourceWithHelp(dir+file, []byte("exports.read = () => 1"),
+					&modules.PackageHelp{Summary: "shared", Detail: detail, Members: map[string]string{"read": member}}); err != nil {
+					t.Fatal(err)
+				}
+				return base.ListAvailable()[0]
+			}
+			old := register(tc.oldFile, tc.oldDetail, "obsolete member")
+			current := register("a.js", "current notes", "current member")
+			for _, infos := range [][]modules.ModuleInfo{{old, current}, {current, old}} {
+				r, err := NewRuntime(RuntimeOptions{Modules: &listedHelpRegistry{Registry: base, infos: infos}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer r.Close()
+				got := mustEval(t, r, `
+					const book = require("book");
+					[help("book"), help("package:book:book"), help(book.read)].join("|")
+				`, nil).Value.(string)
+				if !strings.Contains(got, "package, loaded") || strings.Count(got, "current notes") != 2 || !strings.Contains(got, "current member") {
+					t.Errorf("wrong package documentation: %q", got)
+				}
+			}
+		})
+	}
+}
+
+func TestPackageHelpDuplicateClippedDescriptionIsStable(t *testing.T) {
+	base := modules.NewStaticRegistry(nil)
+	prefix := strings.Repeat("x", modules.MaxSummaryBytes-len("…"))
+	entry := func(summary string) modules.ModuleInfo {
+		return modules.ModuleInfo{Name: "book", Kind: "package", Help: &modules.PackageHelp{Summary: summary, Detail: "same"}}
+	}
+	short, long := entry(prefix+"…"), entry(prefix+" tail")
+	for _, infos := range [][]modules.ModuleInfo{{short, long}, {long, short}} {
+		reg := &listedHelpRegistry{Registry: base, infos: infos}
+		r, err := NewRuntime(RuntimeOptions{Modules: reg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		if got := mustEval(t, r, `help.search("book").partial`, nil).Value; got != true {
+			t.Errorf("lost partial signal with first description of %d bytes", len(infos[0].Help.Summary))
+		}
+	}
+}

@@ -129,6 +129,9 @@ func TestCodingPresetRequiresTrustModeAndZeroModulesWithoutPreset(t *testing.T) 
 		if !strings.Contains(strings.ToLower(res.Error.Message), "capability not found") {
 			t.Fatalf("require(%q) error = %q, want capability not found", modName, res.Error.Message)
 		}
+		if !errors.Is(runErr, mode.ErrCapabilityNotFound) || !errors.Is(runErr, mode.ErrModuleNotFound) {
+			t.Fatalf("require(%q) error = %v, want ErrCapabilityNotFound and ErrModuleNotFound", modName, runErr)
+		}
 	}
 }
 

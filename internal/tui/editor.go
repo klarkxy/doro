@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	"github.com/nyaosorg/go-readline-ny/keys"
 	"github.com/nyaosorg/go-readline-ny/simplehistory"
 	"github.com/nyaosorg/go-ttyadapter"
+	"golang.org/x/term"
 )
 
 // ErrInterrupted is returned by a LineEditor when the user presses Ctrl+C while editing.
@@ -57,6 +59,15 @@ type ReadlineEditor struct {
 	history   *simplehistory.Container
 	aiHistory *simplehistory.Container
 	colored   bool
+
+	// A retry may expire before taking mu. Keep the in-flight key with
+	// the editor so a later reader cannot inherit just the buffered tail.
+	pending *pendingKey
+}
+
+type pendingKey struct {
+	prompt *inputPrompt
+	key    string
 }
 
 // DefaultJSHighlights returns regex-based JS syntax highlight rules for go-readline-ny.
@@ -81,6 +92,8 @@ func NewReadlineEditor(cfg ReadlineConfig) *ReadlineEditor {
 		History:        hist,
 		HistoryCycling: true,
 	}
+	bindWordCommands(ed)
+	ed.BindKey(keys.CtrlR, searchBackward)
 	if cfg.Color {
 		theme := DefaultTheme(true)
 		hl := cfg.Highlight
@@ -116,8 +129,43 @@ func (e *ReadlineEditor) readLine(ctx context.Context, prompt string, mode input
 		defer readlineHighlightMu.Unlock()
 	}
 
+	// A detached prompt may have been waiting for the previous editor read.
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	input, _ := ctx.Value(lineInputKey{}).(*lineInput)
+	if input == nil {
+		input = &lineInput{mode: mode, first: first}
+	}
+	if p := input.prompt; p != nil && p.owner.promptGeneration.Load() != p {
+		return "", errPromptSuperseded
+	}
+	if old := e.pending; old != nil && old.prompt != input.prompt {
+		// Finish an abandoned retry with its own mode and bindings. Its
+		// contents never reach the current prompt or either history.
+		_, err := e.editLine(ctx, "", &lineInput{prompt: old.prompt, mode: old.prompt.mode, first: true})
+		if e.pending != nil {
+			return "", err // Could not open the terminal to consume the key.
+		}
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
+	if p := input.prompt; p != nil && p.owner.promptGeneration.Load() != p {
+		return "", errPromptSuperseded
+	}
+	return e.editLine(ctx, prompt, input)
+}
+
+// editLine runs with the editor lock held.
+func (e *ReadlineEditor) editLine(ctx context.Context, prompt string, input *lineInput) (string, error) {
+	mode, first := input.mode, input.first
+	if input.prompt != nil || mode != "" {
+		input.readline = e
+		defer installPromptKeys(ctx, e.editor, input)()
+	}
 	if mode == aiInput {
-		// Never recall a raw question as executable JS (or as a nested answer).
+		// Keep raw questions out of executable JS history.
 		highlight := e.editor.Highlight
 		e.editor.History, e.editor.Highlight = e.aiHistory, nil
 		defer func() {
@@ -138,10 +186,7 @@ func (e *ReadlineEditor) readLine(ctx context.Context, prompt string, mode input
 		defer e.editor.BindKey(keys.CtrlUnderbar, nil)
 	}
 
-	e.editor.PromptWriter = func(w io.Writer) (int, error) {
-		return io.WriteString(w, prompt)
-	}
-	line, err := e.editor.ReadLine(ctx)
+	line, err := readWithPrompt(ctx, e.editor, prompt)
 	if toggle && err == nil {
 		return ".mode toggle", nil
 	}
@@ -151,18 +196,120 @@ func (e *ReadlineEditor) readLine(ctx context.Context, prompt string, mode input
 	return line, err
 }
 
-// AddHistory appends entry to the interactive history list.
-func (e *ReadlineEditor) AddHistory(entry string) {
-	e.addHistory(entry, e.history)
+// The Linux adapter makes /dev/tty raw for each read, then restores it
+// while readline paints. In that gap the kernel can consume Backspace or
+// turn Enter into a newline. Keep the same terminal raw for the whole line.
+func readRawLine(ctx context.Context, ed *readline.Editor) (line string, err error) {
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		return "", err
+	}
+	defer tty.Close()
+	fd := int(tty.Fd())
+	state, err := term.MakeRaw(fd)
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		if restoreErr := term.Restore(fd, state); restoreErr != nil {
+			err = errors.Join(err, restoreErr)
+		}
+	}()
+	if ed.LineFeedWriter == nil {
+		// Raw output disables the terminal's automatic LF to CRLF mapping.
+		ed.LineFeedWriter = func(_ readline.Result, w io.Writer) (int, error) {
+			return io.WriteString(w, "\r\n")
+		}
+		defer func() { ed.LineFeedWriter = nil }()
+	}
+	return ed.ReadLine(ctx)
 }
 
-func (e *ReadlineEditor) addHistory(entry string, history *simplehistory.Container) {
+// GetKey has no cancellation API. A physical read can outlive a question.
+// The editor lock serializes both reads, including key handoff and line discard.
+type promptKeys struct {
+	ttyadapter.Tty
+	input *lineInput
+	ctx   context.Context
+
+	started  bool
+	draining bool
+}
+
+func (k *promptKeys) readKey() (string, error) {
+	p := k.input.prompt
+	if p == nil {
+		return readTerminalKey(k.Tty)
+	}
+	ed := k.input.readline
+	if pending := ed.pending; pending != nil {
+		if pending.prompt != p {
+			return "", errPromptSuperseded
+		}
+		ed.pending = nil
+		k.started = true
+		return pending.key, nil
+	}
+	if p.owner.promptGeneration.Load() != p {
+		if !k.started {
+			return "", errPromptSuperseded
+		}
+		// The adapter may still hold the suffix of a partially edited
+		// line. It survives a close and reopen of the terminal.
+		k.draining = true
+	}
+	k.started = true
+	if p.interrupted.Load() {
+		return "", ErrInterrupted
+	}
+	key, err := readTerminalKey(k.Tty)
+	next := p.owner.promptGeneration.Load()
+	if err != nil || (next == p && k.ctx.Err() == nil) {
+		return key, err
+	}
+	if (k.draining || k.ctx.Err() != nil) && p.turn != nil && p.turn == next.turn {
+		if key == keys.CtrlC {
+			// The retry may itself have expired while waiting for the lock.
+			// Never rely on another readline to deliver a turn interrupt.
+			next.interrupted.Store(true)
+			p.owner.interrupts.softInterruptTurn(p.turn)
+			return "", ErrInterrupted
+		}
+		if next != p && !k.draining && p.replyReady.Load() && next.reply &&
+			(key == keys.CtrlUnderbar || next.replyReady.Load()) {
+			select {
+			case <-next.done:
+				// Even a published retry can expire before the first key.
+			default:
+				ed.pending = &pendingKey{prompt: next, key: key}
+				return "", errPromptSuperseded
+			}
+		}
+	}
+	// Keep this readline in charge until it finishes the old line. Only
+	// it knows whether Ctrl+D deletes a character or ends input, and
+	// whether Ctrl+/ toggles or is ignored. promptErrorLocked rejects
+	// the entire result before it can change history, mode or permission.
+	k.draining = true
+	return key, nil
+}
+
+// AddHistory appends entry to the interactive history list.
+func (e *ReadlineEditor) AddHistory(entry string) {
+	e.addHistory(entry, jsInput)
+}
+
+func (e *ReadlineEditor) addHistory(entry string, mode inputMode) {
 	if strings.TrimSpace(entry) == "" {
 		return
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	history.Add(entry)
+	if mode == aiInput {
+		e.aiHistory.Add(entry)
+	} else {
+		e.history.Add(entry)
+	}
 }
 
 // History returns the JS history. AI recall is isolated from executable input.

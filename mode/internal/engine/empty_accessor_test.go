@@ -110,3 +110,51 @@ func TestEmptyAccessorUsesCapturedIntrinsics(t *testing.T) {
 		t.Fatalf("user callbacks ran %v times", got.Value)
 	}
 }
+
+func TestHelpNestedGlobalAvoidsLazyPrototypeSetters(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got := mustEval(t, r, `
+		(() => {
+			let calls=0;
+			Object.defineProperty(Object.prototype,"source",{configurable:true,set(){ calls++ }});
+			Object.defineProperty(Object.prototype,"value",{configurable:true,value:0,writable:false});
+			try {
+				help({g:globalThis});
+				return calls;
+			} finally {
+				delete Object.prototype.value;
+				delete Object.prototype.source;
+			}
+		})()
+	`, nil).Value
+	if got != int64(0) {
+		t.Errorf("global inspection invoked a setter %v times", got)
+	}
+}
+
+func TestHelpKeepsOriginalSurrogateKeys(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got := mustEval(t, r, `
+		const mixed={["\ud800"]:undefined,["\ufffd"]:42,["\udc00"]:7};
+		const hiddenLone=Object.defineProperty({["\ufffd"]:1},"\ud800",{get:undefined});
+		(() => {
+			Object.defineProperty(Object.prototype,"value",{configurable:true,value:0});
+			try {return help(mixed)+"|"+help({["\ud800"]:undefined})}
+			finally {delete Object.prototype.value}
+		})()
+	`, nil).Value
+	// A read-only inherited value does not hide the descriptor's own
+	// writable flag. That still identifies undefined data unambiguously.
+	if got != "{ �: undefined, �: 42, �: 7 }|{ �: undefined }" {
+		t.Errorf("misidentified key: %v", got)
+	}
+	checkPropertySnapshots(t, r, map[string]string{"mixed": "lone_surrogate", "hiddenLone": ""})
+}

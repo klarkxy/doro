@@ -95,3 +95,22 @@ func TestHostSourceWarningsBoundedAndIndependentOfBudgets(t *testing.T) {
 		t.Fatalf("res=%+v err=%v", res, err)
 	}
 }
+
+func TestSourceNoticeNextOffset(t *testing.T) {
+	res := mode.Result{SourceWarnings: []mode.SourceWarning{
+		{Source: "lookup", Reason: "limit", Truncated: true, NextOffset: 12},
+		{Source: "list", Reason: "limit", Truncated: true, NextOffset: 24, Hint: "Keep the same filter."},
+		{Source: "grep", Reason: "limit", Truncated: true, NextOffset: 36, Hint: "Continue with offset: 36."},
+		{Source: "other", Reason: "limit", Truncated: true, NextOffset: 4, Hint: "Maximum offset: 40."},
+		{Source: "read", Reason: "ioError"},
+	}}
+	notice := res.AppendSourceNotice("Existing notice.")
+	for _, want := range []string{"Existing notice.", "offset: 12", "Keep the same filter.", "offset: 24", "offset: 36", "offset: 4."} {
+		if strings.Count(notice, want) != 1 {
+			t.Errorf("expected %q once in %q", want, notice)
+		}
+	}
+	if strings.Contains(notice, "offset: 0") {
+		t.Errorf("invented continuation: %q", notice)
+	}
+}

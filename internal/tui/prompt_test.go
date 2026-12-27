@@ -245,6 +245,8 @@ func TestExpiredAnswerCannotReachAnotherPrompt(t *testing.T) {
 	}{
 		{"interrupt confirmation", []string{keys.CtrlC, "42", keys.Enter}, "42", true},
 		{"interrupt while discarding", []string{"y", "es", keys.CtrlC, "42", keys.Enter}, "42", true},
+		{"approval after paste", []string{"\x1b[200", "~", "old", keys.Enter, "yes", keys.Enter, "\x1b[201", "~", keys.Enter, "n", keys.Enter}, "n", true},
+		{"top-level after paste", []string{"old", "\x1b[200~", keys.Enter, "exit(7)", keys.Enter, "\x1b[201~", keys.Enter, "42", keys.Enter}, "42", false},
 		{"approval", []string{"y", keys.Enter, "n", keys.Enter}, "n", true},
 		{"approval with draft", []string{"y", "es", keys.CtrlJ, "continued", keys.Enter, "n", keys.Enter}, "n", true},
 		{"top-level", []string{"/", "/ old answer", keys.Enter, "42", keys.Enter}, "42", false},

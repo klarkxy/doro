@@ -120,18 +120,14 @@ func (e *ReadlineEditor) readLine(ctx context.Context, prompt string, mode input
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if input, ok := ctx.Value(lineInputKey{}).(*lineInput); ok {
+	input, _ := ctx.Value(lineInputKey{}).(*lineInput)
+	if input != nil {
 		input.readline = e
 		mode, first = input.mode, input.first
-		if p := input.prompt; p != nil {
-			if p.owner.promptGeneration.Load() != p {
-				return "", errPromptSuperseded
-			}
-			e.editor.Init()
-			tty := e.editor.Tty
-			e.editor.Tty = promptKeys{Tty: tty, prompt: p, ctx: ctx}
-			defer func() { e.editor.Tty = tty }()
+		if p := input.prompt; p != nil && p.owner.promptGeneration.Load() != p {
+			return "", errPromptSuperseded
 		}
+		defer installPromptKeys(ctx, e.editor, input)()
 	}
 	if mode == aiInput {
 		// Keep raw questions out of executable JS history.
@@ -177,12 +173,15 @@ func (e *ReadlineEditor) readLine(ctx context.Context, prompt string, mode input
 // The editor lock serializes both reads, including firstKey and line discard.
 type promptKeys struct {
 	ttyadapter.Tty
-	prompt *inputPrompt
-	ctx    context.Context
+	input *lineInput
+	ctx   context.Context
 }
 
-func (k promptKeys) GetKey() (string, error) {
-	p := k.prompt
+func (k promptKeys) readKey() (string, error) {
+	p := k.input.prompt
+	if p == nil {
+		return readTerminalKey(k.Tty)
+	}
 	if p.owner.promptGeneration.Load() != p {
 		return "", errPromptSuperseded
 	}
@@ -190,7 +189,7 @@ func (k promptKeys) GetKey() (string, error) {
 		p.firstKey = ""
 		return key, nil
 	}
-	key, err := k.Tty.GetKey()
+	key, err := readTerminalKey(k.Tty)
 	if next := p.owner.promptGeneration.Load(); next != p {
 		if err == nil {
 			if k.ctx.Err() != nil && p.turn != nil && p.turn == next.turn &&
@@ -217,7 +216,7 @@ func (k promptKeys) discardReply(key string) {
 		return
 	}
 	for key != keys.Enter && key != keys.CtrlC && key != keys.CtrlD {
-		next, err := k.Tty.GetKey()
+		next, err := readTerminalKey(k.Tty)
 		if err != nil {
 			return
 		}
@@ -225,7 +224,7 @@ func (k promptKeys) discardReply(key string) {
 	}
 	// A physical Ctrl+C belongs to the live execution, even when it
 	// ends a discarded reply. Never forward the reply to a confirmation.
-	p := k.prompt
+	p := k.input.prompt
 	if key == keys.CtrlC && k.ctx.Err() != nil && p.turn != nil {
 		if next := p.owner.promptGeneration.Load(); next == p {
 			p.owner.interrupts.softInterruptTurn(p.turn)

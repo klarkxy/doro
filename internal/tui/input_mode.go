@@ -67,6 +67,7 @@ type lineInput struct {
 	prompt   *inputPrompt
 	mode     inputMode
 	first    bool
+	literal  bool // Pasted or recalled text must not become a mode command.
 	readline *ReadlineEditor
 }
 
@@ -96,7 +97,7 @@ func (input *lineInput) collect(ctx context.Context, ed LineEditor, primary, con
 			prompt = cont
 		}
 
-		input.first = first
+		input.first, input.literal = first, false
 		line, err := ed.ReadLine(ctx, prompt)
 		if err != nil {
 			if errors.Is(err, io.EOF) && !first && strings.TrimSpace(buf.String()) != "" {
@@ -105,7 +106,7 @@ func (input *lineInput) collect(ctx context.Context, ed LineEditor, primary, con
 			return "", "", err
 		}
 		if first {
-			if next := m.command(line); next != "" {
+			if next := m.command(line); !input.literal && next != "" {
 				return "", next, nil
 			}
 			if strings.TrimSpace(line) == "" {
@@ -147,8 +148,8 @@ type inputPrompt struct {
 	mode  inputMode
 	turn  <-chan struct{}
 
-	// Only an announced, non-secret question may inherit an in-flight
-	// key from a retry of the same kind in this execution.
+	// Only an announced, non-secret retry in this execution may inherit
+	// reply text. A physical Ctrl+C can also interrupt a confirmation.
 	replyReady atomic.Bool
 
 	// Only accessed under the window's ReadlineEditor.mu.

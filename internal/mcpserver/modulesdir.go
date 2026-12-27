@@ -223,21 +223,26 @@ func (l *dirSourceLoader) Load(virtualPath string) ([]byte, error) {
 	return src, err
 }
 
-// NewDirSourceLoader validates dir and returns a read-only virtual CommonJS
-// SourceLoader confined to dir. It also implements mode.PackageLister and
-// io.Closer. Virtual IDs and errors omit host OS paths. Links cannot escape dir.
-func NewDirSourceLoader(dir string) (mode.SourceLoader, error) {
+// DirSourceLoader owns a read-only CommonJS mount. The caller must close it.
+type DirSourceLoader interface {
+	mode.SourceLoader
+	io.Closer
+}
+
+// NewDirSourceLoader confines reads to dir and implements mode.PackageLister.
+// Virtual IDs and errors omit host OS paths. Links cannot escape dir.
+func NewDirSourceLoader(dir string) (DirSourceLoader, error) {
 	return NewGuardedDirSourceLoader(dir, preset.PathGuardConfig{})
 }
 
 // NewGuardedDirSourceLoader treats the explicitly mounted directory as its
 // own read boundary, independently of the current window's mutable cwd.
-func NewGuardedDirSourceLoader(dir string, cfg preset.PathGuardConfig) (mode.SourceLoader, error) {
+func NewGuardedDirSourceLoader(dir string, cfg preset.PathGuardConfig) (DirSourceLoader, error) {
 	mount, err := NewModuleMount(dir)
 	if err != nil {
 		return nil, err
 	}
-	loader, err := mount.Loader(nil, cfg)
+	loader, err := mount.newLoader(nil, cfg)
 	if err != nil {
 		mount.Close()
 	}
@@ -294,13 +299,18 @@ func pinModuleRoot(absDir string, root *os.Root) (*ModuleMount, error) {
 	return m, nil
 }
 
-// Loader applies workspace rules to a pinned mount. A nil mount means no
-// local modules. The root handle enforces confinement independently of the
-// rule matcher. For mounts outside all workspaces, match relative to the mount.
+// Loader borrows the mount with workspace-specific rules. Only the owner
+// closes the mount, after all windows finish. A nil mount means no modules.
 func (m *ModuleMount) Loader(workDirs []string, cfg preset.PathGuardConfig) (mode.SourceLoader, error) {
 	if m == nil {
 		return nil, nil
 	}
+	return m.newLoader(workDirs, cfg)
+}
+
+// The root handle enforces confinement independently of the rule matcher.
+// For mounts outside all workspaces, match relative to the mount.
+func (m *ModuleMount) newLoader(workDirs []string, cfg preset.PathGuardConfig) (DirSourceLoader, error) {
 	if m.closed.Load() {
 		return nil, fs.ErrClosed
 	}
@@ -314,13 +324,14 @@ func (m *ModuleMount) Loader(workDirs []string, cfg preset.PathGuardConfig) (mod
 // NewDirModuleRegistry mounts a host local directory as a read-only virtual
 // CommonJS module registry. Scripts can only require modules inside dir;
 // host OS paths are never exposed in virtual IDs or errors, and symlinks
-// escaping dir are strictly rejected.
-func NewDirModuleRegistry(dir string) (*mode.StaticRegistry, error) {
+// escaping dir are strictly rejected. Call the returned cleanup after the
+// last user of the registry has stopped.
+func NewDirModuleRegistry(dir string) (*mode.StaticRegistry, func() error, error) {
 	loader, err := NewDirSourceLoader(dir)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return mode.NewStaticRegistry(loader), nil
+	return mode.NewStaticRegistry(loader), loader.Close, nil
 }
 
 // LoadSourceWithOrigin distinguishes the two layouts even when they share a

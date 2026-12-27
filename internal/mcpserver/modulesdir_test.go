@@ -48,6 +48,7 @@ func TestDirPackagesFollowCommonJSBeforeLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer loader.Close()
 	if names := loader.(mode.PackageLister).ListPackages(); !slices.Equal(names, []string{"main", "z"}) {
 		t.Fatalf("unexpected package list: %v", names)
 	}
@@ -71,7 +72,7 @@ func TestDirPackagesSingleFilesInBothLayouts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer loader.(*dirSourceLoader).Close()
+	defer loader.Close()
 	reg := mode.NewStaticRegistry(loader)
 	want := []string{"@nested/data", "@nested/file", "@root/data", "@root/file", "data", "nested", "shadow"}
 	if names := reg.ListSourcePackages(); !slices.Equal(names, want) {
@@ -96,7 +97,7 @@ func TestLocalListingCountsVisiblePackagesBeforeCapping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer loader.(*dirSourceLoader).Close()
+	defer loader.Close()
 	reg := mode.NewStaticRegistry(loader)
 	for i := range maxScannedModuleNames {
 		name := fmt.Sprintf("a%03d", i)
@@ -126,7 +127,7 @@ func TestLocalPackageListingHonorsRegistryPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer loader.(*dirSourceLoader).Close()
+	defer loader.Close()
 	reg := mode.NewStaticRegistry(loader)
 	if err := reg.RegisterNative("native", map[string]any{"value": 42}); err != nil {
 		t.Fatal(err)
@@ -322,10 +323,11 @@ func TestDirPackagesLimitInvalidCandidates(t *testing.T) {
 		writeLocalModule(t, root, fmt.Sprintf("bad%03d/package.json", i), "{")
 	}
 	writeLocalModule(t, root, "z.cjs", "available on demand")
-	reg, err := NewDirModuleRegistry(root)
+	reg, cleanup, err := NewDirModuleRegistry(root)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer cleanup()
 	if names := reg.ListSourcePackages(); !slices.Equal(names, []string{"a"}) {
 		t.Errorf("candidate budget: %v", names)
 	}
@@ -399,10 +401,11 @@ func TestDirPackagesLimitManifestReads(t *testing.T) {
 	writeLocalModule(t, root, "d/package.json", manifest+strings.Repeat(" ", maxManifestBytes/2-len(manifest)))
 	writeLocalModule(t, root, "d/entry.cjs", "last verified")
 	writeLocalModule(t, root, "z.cjs", "after budget")
-	reg, err := NewDirModuleRegistry(root)
+	reg, cleanup, err := NewDirModuleRegistry(root)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer cleanup()
 	if names := reg.ListSourcePackages(); !slices.Equal(names, []string{"b", "d"}) {
 		t.Errorf("manifest budget: %v", names)
 	}
@@ -470,10 +473,11 @@ func TestDirPackageLongNameFallsBackToIndex(t *testing.T) {
 		t.Skipf("filesystem does not support 255-character names: %v", err)
 	}
 	writeLocalModule(t, root, name+"/index.js", "module.exports = 42")
-	reg, err := NewDirModuleRegistry(root)
+	reg, cleanup, err := NewDirModuleRegistry(root)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer cleanup()
 	if _, err := reg.LoadSource("/node_modules/" + name + ".js"); !errors.Is(err, mode.ErrModuleNotFound) {
 		t.Fatalf("overlong extension probe: %v", err)
 	}
@@ -504,10 +508,11 @@ func TestDirSourceFollowsLinkComponentsInOrder(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	reg, err := NewDirModuleRegistry(root)
+	reg, cleanup, err := NewDirModuleRegistry(root)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer cleanup()
 	for _, name := range []string{"entry.js", "absolute.js"} {
 		src, origin, err := mode.LoadSourceWithOrigin(reg, "/node_modules/"+name)
 		if err != nil || string(src) != "correct" || origin != name+"\x00real/value.js" {
@@ -527,6 +532,7 @@ func TestDirSourceFollowsLinkComponentsInOrder(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer loader.Close()
 		if _, err := loader.Load("/node_modules/" + entry); !errors.Is(err, mode.ErrInvalidSpecifier) {
 			t.Errorf("ignored protection on %s: %v", rule, err)
 		}
@@ -543,10 +549,11 @@ func TestDirSourceRejectsLinkLeavingAndReenteringMount(t *testing.T) {
 	if err := os.Symlink(filepath.Join(parent, "back", "ok.js"), filepath.Join(root, "outside.js")); err != nil {
 		t.Fatal(err)
 	}
-	reg, err := NewDirModuleRegistry(root)
+	reg, cleanup, err := NewDirModuleRegistry(root)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer cleanup()
 	if _, err := reg.LoadSource("/node_modules/outside.js"); !errors.Is(err, mode.ErrInvalidSpecifier) {
 		t.Errorf("expected denial at intermediate link: %v", err)
 	}
@@ -564,6 +571,7 @@ func TestDirPackageScanRejectsReplacedRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := loader.(*dirSourceLoader)
+	defer l.Close()
 	root, err := l.openRoot()
 	if err != nil {
 		t.Fatal(err)
@@ -729,6 +737,64 @@ func TestModuleMountNestedWorkspaceRules(t *testing.T) {
 	}
 }
 
+type callerOwnedRegistry struct {
+	*mode.StaticRegistry
+	close func() error
+}
+
+func (r callerOwnedRegistry) Close() error { return r.close() }
+
+func TestServerModuleMountOwnership(t *testing.T) {
+	dir := t.TempDir()
+	const path = "/node_modules/answer.js"
+	const source = "module.exports = 42"
+	writeLocalModule(t, dir, "answer.js", source)
+
+	t.Run("server owns configured directory", func(t *testing.T) {
+		srv, err := New(Config{TrustMode: true, ModulesDir: dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+		reg := srv.modeOpts.Modules
+		for _, name := range []string{"", "A", "B"} {
+			_, out, err := srv.handleRunCode(t.Context(), nil, RunCodeInput{Session: name, Code: `require("answer")`})
+			if err != nil || out.Result != int64(42) {
+				t.Fatalf("window %q: %+v, %v", name, out, err)
+			}
+		}
+		for range 2 {
+			if err := srv.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := reg.LoadSource(path); !errors.Is(err, mode.ErrInvalidSpecifier) {
+			t.Errorf("server left its mount readable: %v", err)
+		}
+	})
+
+	t.Run("injected registry stays usable", func(t *testing.T) {
+		reg, cleanup, err := NewDirModuleRegistry(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+		srv, err := New(Config{
+			TrustMode: true, ModulesDir: filepath.Join(dir, "unused"),
+			Modules: callerOwnedRegistry{reg, cleanup}, HasLocalModules: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if src, err := reg.LoadSource(path); err != nil || string(src) != source {
+			t.Fatalf("server closed injected registry: %q, %v", src, err)
+		}
+	})
+}
+
 func TestModuleMountClose(t *testing.T) {
 	dir := t.TempDir()
 	writeLocalModule(t, dir, "ok.js", "ok")
@@ -736,6 +802,7 @@ func TestModuleMountClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer mount.Close()
 	loader, err := mount.Loader(nil, preset.PathGuardConfig{})
 	if err != nil {
 		t.Fatal(err)
@@ -783,7 +850,7 @@ func TestDirSourceGuardIncludesConfiguredMountPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer loader.(*dirSourceLoader).Close()
+	defer loader.Close()
 	for _, name := range []string{"private.js", "alias.js"} {
 		if _, err := loader.Load("/node_modules/" + name); !errors.Is(err, mode.ErrInvalidSpecifier) {
 			t.Errorf("guard missed %q: %v", name, err)
@@ -800,7 +867,7 @@ func TestModuleMountRejectsRecreatedDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer loader.(*dirSourceLoader).Close()
+	defer loader.Close()
 	if err := os.Remove(dir); err != nil {
 		t.Fatal(err)
 	}
@@ -840,7 +907,7 @@ func TestDirSourceRetargetedLink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer loader.(*dirSourceLoader).Close()
+	defer loader.Close()
 	reg := mode.NewStaticRegistry(loader)
 	const path = "/node_modules/entry.js"
 	first, a, err := mode.LoadSourceWithOrigin(reg, path)
@@ -874,6 +941,7 @@ func TestDirSourceOriginAndGuard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer loader.Close()
 	reg := mode.NewStaticRegistry(loader)
 	if names := reg.ListSourcePackages(); !slices.Equal(names, []string{"same"}) {
 		t.Fatalf("unexpected local packages: %v", names)

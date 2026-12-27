@@ -62,6 +62,8 @@
 
 `doro mcp --preset readonly --workdir . --confine-workdir` 适合只读检查。用 `const { fs, cd, pwd } = require("readonly")` 获取文件和目录操作，用 `help(fs.grep)` 查看搜索参数。需要写文件或运行命令时可选 `--preset coding`。工作区路径约束只覆盖受控的文件操作，不为外部命令提供操作系统沙箱。
 
+在 JS 与宿主间传递参数或返回值时，`doro mcp` 按结构估算每次传递的数据量，上限为 68 MiB，嵌套深度上限为 128 层。`fs.read` 每次最多返回 32 MiB，按行请求最多扫描 64 MiB。聚合前先核对读取标志并保存缺口。回执顶层的 `truncated` 只描述 JS 结果预览。参见[大结果回读与分批示例](integrations/large-results.md)。
+
 同名窗口的 `cd()` 和显式环境变更会跨轮保留。重置或归档唤醒后，逻辑轮次延续，旧的 `_n` 随 VM 释放。返回 `session_archived` 时该轮代码尚未执行，可先查看 `await session.archive()` 再决定恢复哪些绑定。归档包含历史、目录和过滤后的变量变更，请将其放在私有目录。
 
 使用 `-tags debug` 构建并将 `DORO_DEBUG_LOG` 指向私有 JSONL 文件或目录，可在 MCP 执行记录中查看 `profile`。常规构建不启用这项记录。
@@ -73,7 +75,7 @@
 | `profile.active_us` | 已计时的宿主操作占用的时间，重叠区间只计一次，单位微秒 |
 | `profile.operations` | 按操作名汇总调用数 `calls`、错误数 `errors`、记录时仍在执行的数量 `pending`，以及已完成调用的累计和最长耗时 `total_us`、`max_us` |
 
-并发时各操作累计耗时之和可能超过总耗时。未计入 `active_us` 的时间还可能包括排队、VM 初始化和数据转换，不能直接视为 JS 运行时间。计时字段不记录路径和参数，但调试日志的其他字段可能包含代码、输入、结果预览和错误信息。分享前务必脱敏。
+并发时各操作累计耗时之和可能超过总耗时。未计入 `active_us` 的时间还可能包括排队、VM 初始化和数据转换，不能直接视为 JS 运行时间。计时字段不记录路径和参数。启用调试记录后，本版本的 MCP 日志仍可能包含工作目录、会话名、代码、错误、结果预览，以及 `run_code.inputs` 的键名、字节数和预览（`input_keys`、`inputs_bytes`、`inputs_preview`）。请使用私有路径，分享前逐项检查并脱敏。
 
 ## 事件流与 Headless CLI 契约
 

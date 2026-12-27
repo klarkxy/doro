@@ -112,6 +112,39 @@ func TestStructuredPreviewDoesNotInvokeTailGetter(t *testing.T) {
 	}
 }
 
+func TestStructuredPreviewMixedMembers(t *testing.T) {
+	// A non-JSON member stops conversion before the formatter detects overflow.
+	// Sampling must use the first masks and must not run the getter again.
+	keyCalls, valueCalls := 0, 0
+	r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, MaxResultBytes: 256, Redact: func(s string) string {
+		switch s {
+		case "privateKey":
+			keyCalls++
+			if keyCalls == 1 {
+				return "keyMask"
+			}
+		case "privateValue":
+			valueCalls++
+			if valueCalls == 1 {
+				return "valueMask"
+			}
+		}
+		return s
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got := mustEval(t, r, `let reads=0;
+		({get id(){return ++reads}, privateKey:"privateValue", missing:undefined, tail:"x".repeat(1000)})`, nil)
+	s, ok := got.Value.(string)
+	reads := mustEval(t, r, "reads", nil).Value
+	if !ok || !got.Truncated || !json.Valid([]byte(s)) || !strings.Contains(s, `"keyMask":"valueMask"`) ||
+		strings.Contains(s, "private") || keyCalls != 1 || valueCalls != 1 || reads != int64(1) {
+		t.Fatalf("key masks=%d value masks=%d getter reads=%v result=%+v", keyCalls, valueCalls, reads, got)
+	}
+}
+
 func TestStructuredPreviewRedactionAndBoundaries(t *testing.T) {
 	r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, MaxResultBytes: 256, Redact: func(s string) string {
 		return strings.NewReplacer("private-1", "***", "private-2", "***").Replace(s)
@@ -130,5 +163,78 @@ func TestStructuredPreviewRedactionAndBoundaries(t *testing.T) {
 		if exact := mustEval(t, r, code, nil); exact.Truncated || exact.Preview || exact.Coverage.Kind != "" {
 			t.Fatalf("false positive: %+v", exact)
 		}
+	}
+}
+
+// A compact JSON array needs at least two bytes per entry including its
+// separator. An object needs the key, quotes, colon and at least one digit.
+// Do not observe a getter when even that representation cannot fit.
+func TestStructuredPreviewImpossibleFit(t *testing.T) {
+	for _, tc := range []struct {
+		name, code string
+	}{
+		{"array", `Object.defineProperty(Array(64).fill(0), "0", {get(){reads++; return 0}})`},
+		{"object", `({get a(){reads++; return 0}, ["x".repeat(117)]:0})`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, MaxResultBytes: 128})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			got := mustEval(t, r, `let reads = 0; const item=`+tc.code+`; item`, nil)
+			if !got.Truncated || got.Coverage.Kind != tc.name || mustEval(t, r, "reads", nil).Value != int64(0) {
+				t.Fatal("unnecessary getter read or missing coverage")
+			}
+			r.maxResultBytes++
+			exact := mustEval(t, r, "item", nil)
+			raw, err := json.Marshal(exact.Value)
+			if err != nil || exact.Preview || len(raw) != 129 || mustEval(t, r, "reads", nil).Value != int64(1) {
+				t.Fatalf("exact fit changed: bytes=%d preview=%t", len(raw), exact.Preview)
+			}
+		})
+	}
+}
+
+func TestStructuredPreviewEscapedBudgets(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{
+		SamplePreviews: true,
+		Redact: func(s string) string {
+			return strings.ReplaceAll(s, "sensitive", "<mask>\n\"\\")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	mustEval(t, r, `const long = "sensitive" + "\x00<>&\u2028\u2029\n\"\\😀".repeat(500) + "sensitive";
+		const mixed = [undefined, long, NaN, null, 1n, false, {id:7, path:long}, long];
+		const wide = {sensitive:long, id:1, mixed, path:long, last:undefined};
+		void 0`, nil)
+	for _, expr := range []string{"mixed", "wide"} {
+		for limit := 2; limit <= 520; limit++ {
+			r.maxResultBytes = limit
+			got := mustEval(t, r, expr, nil)
+			s, ok := got.Value.(string)
+			data, err := json.Marshal(got.Value)
+			if !ok || err != nil || !got.Truncated || !got.Preview || !utf8.ValidString(s) ||
+				len(data) > limit || strings.Contains(s, "sensitive") || (limit >= 4 && !json.Valid([]byte(s))) {
+				t.Fatalf("expr=%s budget=%d encoded=%d coverage=%+v", expr, limit, len(data), got.Coverage)
+			}
+		}
+	}
+}
+
+func TestSampledObjectIdentifierBudget(t *testing.T) {
+	const want = `{"omitted":2,"sample":{"a":1,"id":"important","path":"/a","z":2}}`
+	wire, _ := json.Marshal(want)
+	r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, MaxResultBytes: len(wire)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got := mustEval(t, r, `({a:1, body:"x".repeat(500),id:"important", path:"/a", x:0,z:2})`, nil)
+	if got.Value != want || got.Coverage.Head != 4 || got.Coverage.Total != 6 {
+		t.Fatalf("limit=%d want=%s got=%+v", len(wire), want, got)
 	}
 }

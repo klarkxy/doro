@@ -209,7 +209,7 @@ func New(cfg Config) (*Window, error) {
 			// doro.ask() does not dump all old archived turns into its prompt; they
 			// remain queryable via session.history() and session.show(n).
 			if w.doro != nil {
-				w.doro.markSeen(w.record.LatestAppendedSeq())
+				w.doro.markSeen(w.record.LatestAppendedSeq(), false)
 			}
 		}
 		return w, nil
@@ -831,7 +831,7 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 	}
 
 	valueAvail := res.HasResult && !res.IsUndefined && res.TurnSeq > 0 && !out.SessionClosed
-	w.record.Append(PublicTurn{
+	turnSeq = w.record.Append(PublicTurn{
 		BackgroundWarnings: out.BackgroundWarnings,
 
 		TurnSeq:        turnSeq,
@@ -854,6 +854,7 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 		Error:          out.Error,
 		ErrorMessage:   errMsg,
 	})
+	out.BackgroundWarnings = w.record.toolWarnings(turnSeq)
 
 	// If script called exit(code), close the window cleanly so subsequent tool steps
 	// observe SessionClosed rather than continuing on an exited session.
@@ -1091,7 +1092,7 @@ func (w *Window) executeHumanTurn(
 	usedDoro := w.activeTurnUsedDoro
 	w.activeMu.RUnlock()
 	if (isCommentOnly || usedDoro) && w.doro != nil && toolErr == nil {
-		w.doro.markSeen(seq)
+		w.doro.markSeen(seq, turn.HasBackgroundWarnings())
 	}
 
 	if emit != nil {

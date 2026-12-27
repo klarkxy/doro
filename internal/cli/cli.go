@@ -681,7 +681,7 @@ func (a *App) runAgent(args []string) int {
 			return 1
 		}
 		eff := a.assembleEffectiveConfig(m, common, resolvedPresets, initialBuild.Modules)
-		eff.taskIndex = preset.CapabilitySummary(initialBuild.Registry, a.buildSecretScrubber(secretValues...).Redact)
+		eff.taskIndex = preset.CapabilitySummaryWithBudget(initialBuild.Registry, a.buildSecretScrubber(secretValues...).Redact, eff.MaxSummaryBytes)
 		if eff.WorkDir == "" {
 			eff.WorkDir = effectiveWD
 		}
@@ -720,7 +720,7 @@ func (a *App) runAgent(args []string) int {
 	defer buildRes.Close()
 
 	eff := a.assembleEffectiveConfig(m, common, resolvedPresets, buildRes.Modules)
-	eff.taskIndex = preset.CapabilitySummary(buildRes.Registry, a.buildSecretScrubber(secretValues...).Redact)
+	eff.taskIndex = preset.CapabilitySummaryWithBudget(buildRes.Registry, a.buildSecretScrubber(secretValues...).Redact, eff.MaxSummaryBytes)
 	if eff.WorkDir == "" {
 		eff.WorkDir = effectiveWD
 	}
@@ -1287,6 +1287,7 @@ func (a *App) runMCP(args []string) int {
 		NoTimeout:           common.Timeout == 0,
 		MaxResultBytes:      common.MaxResultBytes,
 		MaxLogBytes:         common.MaxLogBytes,
+		MaxSummaryBytes:     common.MaxSummaryBytes,
 		InputLimits:         mode.InputLimits{MaxBytes: defaultCLIInputMaxBytes, MaxDepth: defaultCLIInputMaxDepth},
 		Redact:              a.buildSecretScrubber().Redact,
 		DebugRecorder:       debugRec,

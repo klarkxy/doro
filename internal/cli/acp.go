@@ -295,9 +295,9 @@ func (a *App) runACP(args []string) int {
 	dynamicSessionWD := common.PrimaryWorkDir("") == "" && (len(common.Presets) > 0 || mount != nil)
 	eff := a.assembleEffectiveConfig(ModeAgent, common, resolvedPresets, buildRes.Modules)
 	if !dynamicSessionWD {
-		eff.taskIndex = preset.CapabilitySummary(buildRes.Registry, a.buildSecretScrubber(secretValues...).Redact)
+		eff.taskIndex = preset.CapabilitySummaryWithBudget(buildRes.Registry, a.buildSecretScrubber(secretValues...).Redact, eff.MaxSummaryBytes)
 	} else {
-		eff.taskIndex = "Capabilities vary by workspace. Use help.search(query) in the current window."
+		eff.taskIndex = "Capabilities vary by workspace. Use help.search(query)."
 	}
 	eff.Mode = modeACP
 	if dynamicSessionWD {

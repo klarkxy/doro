@@ -121,6 +121,7 @@ Configure `doro` as a stdio MCP server in your DSH MCP settings:
 - `--preset readonly` mounts `fs` and `readonly` for file inspection, directory changes, and search. Use `help(require("fs").grep)` to check the search options.
 - `--preset coding` includes file mutation, `exec`, `$`, `process`, and the `coding` facade. No preset is mounted by default.
 - `--workdir <dir>` (repeatable) & `--confine-workdir`: configure one or more workspace directories.
+- `--max-summary-bytes <n>` limits the startup task index in each of the tool description and server instructions (64–16384 UTF-8 bytes, default 1024). The flag overrides `max_summary_bytes` in the MCP config. Use `help.search(query)` for the live catalog. Restart the server and refresh the client's tool list to update the index.
 - `--max-hot-vms <n>`: max live Hot VMs (default `64`, `0` = unlimited).
 - `--idle-ttl <dur>`: idle demotion TTL (default `30m`, `0` = disabled).
 - `--archive-dir <dir>` / `--no-archive` / `--archive-retention <dur>`: cold session archive persistence (default `~/.doro/sessions`, 7-day retention).

@@ -52,6 +52,7 @@ type CommonFlags struct {
 	Timeout           time.Duration
 	MaxResultBytes    int
 	MaxLogBytes       int
+	MaxSummaryBytes   int
 	ShowConfig        bool
 
 	// Mode-specific optional fields reflected in EffectiveConfig when applicable.
@@ -121,11 +122,12 @@ func DefaultMaxLogBytesForMode(m Mode) int {
 // policies and interactive approvals are deferred to later releases.
 func DefaultCommonFlagsForMode(m Mode) CommonFlags {
 	return CommonFlags{
-		Presets:        []string{},
-		TrustMode:      true,
-		Timeout:        DefaultTimeoutForMode(m),
-		MaxResultBytes: mode.DefaultMaxResultBytes,
-		MaxLogBytes:    DefaultMaxLogBytesForMode(m),
+		Presets:         []string{},
+		TrustMode:       true,
+		Timeout:         DefaultTimeoutForMode(m),
+		MaxResultBytes:  mode.DefaultMaxResultBytes,
+		MaxLogBytes:     DefaultMaxLogBytesForMode(m),
+		MaxSummaryBytes: preset.SummaryBytes,
 	}
 }
 
@@ -156,6 +158,7 @@ type EffectiveConfig struct {
 	TimeoutMS         int64                `json:"timeout_ms"`
 	MaxResultBytes    int                  `json:"max_result_bytes"`
 	MaxLogBytes       int                  `json:"max_log_bytes"`
+	MaxSummaryBytes   int                  `json:"max_summary_bytes"`
 	MaxSessions       int                  `json:"max_sessions,omitempty"`
 	JSONOutput        bool                 `json:"json_output,omitempty"`
 	ModelConfigUsed   bool                 `json:"model_config_used"`
@@ -180,6 +183,9 @@ func (f CommonFlags) Validate(m Mode) error {
 	}
 	if f.MaxLogBytes <= 0 {
 		return fmt.Errorf("--max-log-bytes must be > 0 (got %d)", f.MaxLogBytes)
+	}
+	if err := preset.ValidateSummaryBytes(f.MaxSummaryBytes); err != nil {
+		return fmt.Errorf("--max-summary-bytes %w", err)
 	}
 	if m == ModeMCP && f.MaxSessions <= 0 {
 		return fmt.Errorf("--max-sessions must be > 0 (got %d)", f.MaxSessions)
@@ -301,6 +307,7 @@ func registerCommonFlags(fs *flag.FlagSet, dst *CommonFlags, presetsFlag *preset
 	fs.DurationVar(&dst.Timeout, "timeout", dst.Timeout, "per-call JavaScript execution timeout (0 = unlimited)")
 	fs.IntVar(&dst.MaxResultBytes, "max-result-bytes", dst.MaxResultBytes, "maximum serialized result/preview size in bytes")
 	fs.IntVar(&dst.MaxLogBytes, "max-log-bytes", dst.MaxLogBytes, "maximum foreground and background log buffer size in bytes")
+	fs.IntVar(&dst.MaxSummaryBytes, "max-summary-bytes", dst.MaxSummaryBytes, fmt.Sprintf("startup capability summary size in UTF-8 bytes (%d-%d)", preset.MinSummaryBytes, preset.MaxSummaryBytes))
 	fs.BoolVar(&dst.ShowConfig, "show-config", false, "print the resolved effective configuration as JSON and exit")
 }
 
@@ -354,6 +361,9 @@ func (a *App) EffectiveConfig(ctx context.Context, m Mode, flags CommonFlags) (E
 	}
 	if flags.MaxLogBytes == 0 {
 		flags.MaxLogBytes = DefaultMaxLogBytesForMode(m)
+	}
+	if flags.MaxSummaryBytes == 0 {
+		flags.MaxSummaryBytes = preset.SummaryBytes
 	}
 	if m == ModeMCP && flags.MaxSessions == 0 {
 		flags.MaxSessions = mcpserver.DefaultMaxSessions
@@ -468,6 +478,7 @@ func (a *App) assembleEffectiveConfig(m Mode, flags CommonFlags, resolved []pres
 		TimeoutMS:         flags.Timeout.Milliseconds(),
 		MaxResultBytes:    flags.MaxResultBytes,
 		MaxLogBytes:       flags.MaxLogBytes,
+		MaxSummaryBytes:   flags.MaxSummaryBytes,
 		JSONOutput:        flags.JSONOutput,
 		ModelConfigUsed:   m.usesModelConfig(),
 	}

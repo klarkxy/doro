@@ -833,6 +833,9 @@ func (g *PathGuard) resolveLinksUnconfinedWithHops(candidate, rawPath string) (s
 
 		linfo, err := os.Lstat(next)
 		if err != nil {
+			if errors.Is(err, syscall.ENOTDIR) {
+				return "", nil, fmt.Errorf("access path %q: %w", rawPath, syscall.ENOTDIR)
+			}
 			if slices.Contains(remaining, "..") {
 				if os.IsNotExist(err) {
 					return "", nil, fmt.Errorf("access path %q: %w", rawPath, fs.ErrNotExist)

@@ -103,3 +103,15 @@ func TestSymlinkTargetParent(t *testing.T) {
 		})
 	}
 }
+
+func TestUnconfinedPrefixIsNotADirectory(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "plain")
+	if err := os.WriteFile(file, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Lstat on the second component sees ENOTDIR, not a missing leaf.
+	path := filepath.Join(file, "child")
+	if _, _, err := (&PathGuard{}).resolveLinksUnconfinedWithHops(path, path); !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("non-directory prefix: got %v, want ENOTDIR", err)
+	}
+}

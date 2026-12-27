@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -89,5 +90,39 @@ func TestPreviewCancelDuringWholeField(t *testing.T) {
 				t.Fatalf("interrupted turn changed history: %+v", v)
 			}
 		})
+	}
+}
+
+func TestPreviewCancelWinsOverThenThrow(t *testing.T) {
+	// Let the loop observe synchronous cancellation before the watcher runs.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	r, err := NewRuntime(RuntimeOptions{
+		SamplePreviews: true, MaxResultBytes: 64,
+		Redact: func(s string) string { return s },
+		RedactPreviewEdge: func(s string, tail bool) (string, bool) {
+			cancel()
+			return s, false
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got, err := r.Eval(ctx, `
+		const original = Promise.prototype.then;
+		Promise.prototype.then = function(resolve) {
+			Promise.prototype.then = original;
+			resolve("a".repeat(20000));
+			throw Error("after preview");
+		};
+		1`, nil)
+	var ev *EvalError
+	if !errors.As(err, &ev) || ev.Kind != ErrKindInterrupted || ev.Stuck || got.HasResult || !errors.Is(err, context.Canceled) {
+		t.Fatalf("throw replaced interrupt: %+v %v", got, err)
+	}
+	if v := mustEval(t, r, `typeof _1 === "undefined"`, nil); v.Value != true {
+		t.Fatalf("interrupted result was recorded: %+v", v)
 	}
 }

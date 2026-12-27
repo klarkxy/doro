@@ -1233,9 +1233,11 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			res := r.buildResult(vm, v)
 			res.TurnSeq = seq
 			r.flushUnhandledRejections()
-			// A sampled preview may have observed cancellation before the
-			// watcher. Leave completion to the interrupt path in that case.
+			// A preview callback can cancel synchronously, before the
+			// watcher runs. Reject any later throw or rejection from a
+			// custom then() while the interrupt path takes ownership.
 			if r.samplePreviews && (r.closed.Load() || ctx.Err() != nil) {
+				scope.aborted.Store(true)
 				return
 			}
 			intMu.Lock()

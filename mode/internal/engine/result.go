@@ -427,6 +427,7 @@ type previewFormatter struct {
 	maxBytes  int
 	truncated bool
 	omitted   bool
+	regexps   map[*goja.Object]string
 	buf       strings.Builder
 }
 
@@ -749,13 +750,18 @@ func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
 		}
 		f.writeStr("Date(" + safeValueString(obj) + ")")
 		return
-	case "RegExp", "Error":
-		if !f.rt.samplePreviews {
-			f.writeStr(safeValueString(obj))
-		} else if cls == "RegExp" {
+	case "RegExp":
+		if f.rt.samplePreviews || f.rt.redact != nil {
 			f.writeRegExp(obj)
 		} else {
+			f.writeStr(safeValueString(obj))
+		}
+		return
+	case "Error":
+		if f.rt.samplePreviews {
 			f.writeError(obj)
+		} else {
+			f.writeStr(safeValueString(obj))
 		}
 		return
 	case "Array":

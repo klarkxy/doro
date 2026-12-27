@@ -2,6 +2,7 @@ package engine
 
 import (
 	"math"
+	"strings"
 
 	"github.com/dop251/goja"
 )
@@ -56,14 +57,48 @@ func (f *previewFormatter) writeError(obj *goja.Object) {
 }
 
 func (f *previewFormatter) writeRegExp(obj *goja.Object) {
+	// Reading source can build a new escaped copy of the entire pattern.
+	// Cache only the bounded display, including failures and omissions.
+	text, ok := f.regexps[obj]
+	if !ok {
+		text = f.regexpText(obj)
+		if f.regexps == nil {
+			f.regexps = make(map[*goja.Object]string)
+		}
+		f.regexps[obj] = text
+	}
+	f.writeStr(text)
+}
+
+func (f *previewFormatter) regexpText(obj *goja.Object) string {
+	const hidden = "[RegExp]"
 	v, err := safeCallCallable(f.rt.regexpParts, goja.Undefined(), obj)
 	parts, ok := v.(*goja.Object)
 	if err != nil || !ok {
-		f.writeStr("[RegExp]")
-		return
+		return hidden
 	}
-	f.writeStr("/")
-	f.writeStr(f.metadataText(obj, "source", parts.Get("source")))
-	f.writeStr("/")
-	f.writeStr(parts.Get("flags").String())
+	source, ok := parts.Get("source").(goja.String)
+	if !ok {
+		return hidden
+	}
+	var text string
+	if f.rt.redact == nil {
+		text = f.metadataText(obj, "source", source)
+	} else {
+		// Goja escapes slashes and line terminators before exposing source.
+		// These spellings are indistinguishable from literal escapes in
+		// the input. Never feed a rewritten or partial pattern to Redact.
+		if source.Length() > max(DefaultMaxResultBytes, f.previewLimit()) {
+			f.omitted = true
+			return hidden
+		}
+		text = source.String()
+		for _, escape := range []string{`\u002f`, `\u002F`, `\/`, `\n`, `\r`, `\u2028`, `\u2029`} {
+			if strings.Contains(text, escape) {
+				return hidden
+			}
+		}
+		text = trimToUTF8Bytes(f.rt.redact(text), f.previewLimit())
+	}
+	return "/" + text + "/" + parts.Get("flags").String()
 }

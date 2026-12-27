@@ -73,3 +73,58 @@ func TestArgumentGetterOverflowAfterAwait(t *testing.T) {
 		})
 	}
 }
+
+func TestRethrownGoErrorDoesNotReadValue(t *testing.T) {
+	const rethrow = `
+		try { inputs.fail() } catch (err) {
+			globalThis.caught = err
+			Object.defineProperty(err, "value", {get() {
+				if (++reads === 4) throw Error("read during error recording")
+			}})
+			throw err
+		}
+	`
+	for name, code := range map[string]string{
+		"rejection": rethrow,
+		"exception": `
+			const original = Promise.prototype.then
+			Promise.prototype.then = function() {
+				Promise.prototype.then = original
+				` + rethrow + `
+			}
+			1`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, err := NewRuntime(RuntimeOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			fn := NewSyncFunc("fail", func(context.Context, []any) (any, error) { return nil, ErrInvalidArgument })
+			// A panic after the turn commits can strand Eval even after cancellation.
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := r.Eval(ctx, "let reads = 0; "+code, map[string]any{"fail": fn})
+				done <- err
+			}()
+			select {
+			case err = <-done:
+			case <-time.After(4 * time.Second):
+				t.Fatal("no outcome after cancellation")
+			}
+			var ev *EvalError
+			if !errors.As(err, &ev) || ev.Kind != ErrKindRuntime || !strings.Contains(ev.Message, "GoError:") {
+				t.Fatalf("lost original exception: %v", err)
+			}
+			// Ordinary host-side error inspection must not re-enter the VM.
+			if errors.Is(err, context.Canceled) {
+				t.Fatal("unexpected cancellation")
+			}
+			if got := mustEval(t, r, `[_error === caught, reads].join("|")`, nil); got.Value != "true|0" {
+				t.Fatalf("recorded original error | getter reads = %v", got.Value)
+			}
+		})
+	}
+}

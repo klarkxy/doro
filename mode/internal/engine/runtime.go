@@ -1538,16 +1538,16 @@ func (r *Runtime) recordGojaErrorOnLoop(vm *goja.Runtime, err error) {
 	if err == nil {
 		return
 	}
-	var intErr *goja.InterruptedError
-	if errors.As(err, &intErr) {
+	// These are direct results of Goja calls. Traversing a JS exception's
+	// error chain here could execute a getter after the turn has committed.
+	switch e := err.(type) {
+	case *goja.InterruptedError:
 		return
+	case *goja.Exception:
+		r.recordTurnErrorOnLoop(vm, e.Value())
+	default:
+		r.recordTurnErrorOnLoop(vm, vm.NewGoError(err))
 	}
-	var ex *goja.Exception
-	if errors.As(err, &ex) {
-		r.recordTurnErrorOnLoop(vm, ex.Value())
-		return
-	}
-	r.recordTurnErrorOnLoop(vm, vm.NewGoError(err))
 }
 
 // OnLoopGoroutine reports whether the caller is currently executing on this
@@ -1578,6 +1578,14 @@ func (r *Runtime) recordSyntheticError(err error) {
 }
 
 func (r *Runtime) mapRuntimeError(defaultFile string, err error) *EvalError {
+	// Recognize JS exceptions before errors.As can traverse their live value.
+	var ex *goja.Exception
+	if errors.As(err, &ex) {
+		ev := r.exceptionToEvalError(defaultFile, ex)
+		r.enrichRuntimeError(ev)
+		return ev
+	}
+
 	var intErr *goja.InterruptedError
 	if errors.As(err, &intErr) {
 		cause := err
@@ -1619,13 +1627,6 @@ func (r *Runtime) mapRuntimeError(defaultFile string, err error) *EvalError {
 		return ev
 	}
 
-	var ex *goja.Exception
-	if errors.As(err, &ex) {
-		ev := r.exceptionToEvalError(defaultFile, ex)
-		r.enrichRuntimeError(ev)
-		return ev
-	}
-
 	ev := &EvalError{
 		Kind:     ErrKindRuntime,
 		Message:  err.Error(),
@@ -1643,8 +1644,12 @@ func (r *Runtime) exceptionToEvalError(defaultFile string, ex *goja.Exception) *
 		Message:  safeValueString(ex.Value()),
 		Filename: defaultFile,
 		Stack:    frames,
-		Cause:    hostArgumentCause(ex),
 	}
+	cause := &exceptionCause{exception: ex, message: ev.Message}
+	if obj, ok := ex.Value().(*goja.Object); ok && obj.ClassName() == "Error" {
+		cause.cause = r.hostErrorCause(obj)
+	}
+	ev.Cause = cause
 	for _, f := range frames {
 		if f.Line > 0 {
 			ev.Filename = f.Filename
@@ -1664,22 +1669,14 @@ func (r *Runtime) mapRejectedReason(defaultFile string, reason goja.Value) *Eval
 	}
 
 	if obj, ok := reason.(*goja.Object); ok {
-		if exported, ok := safeExport(obj); ok {
-			if ex, ok := exported.(*goja.Exception); ok {
-				exEv := r.exceptionToEvalError(defaultFile, ex)
-				r.enrichRuntimeError(exEv)
-				return exEv
-			}
-			if goErr, ok := exported.(error); ok {
-				ev.Cause = goErr
-			}
+		ev.Cause = exportedError(obj)
+		if ex, ok := ev.Cause.(*goja.Exception); ok {
+			exEv := r.exceptionToEvalError(defaultFile, ex)
+			r.enrichRuntimeError(exEv)
+			return exEv
 		}
 		if ev.Cause == nil {
-			if valProp, ok := safeGetProp(obj, "value"); ok && valProp != nil && !goja.IsUndefined(valProp) && !goja.IsNull(valProp) {
-				if goErr, ok := valProp.Export().(error); ok {
-					ev.Cause = goErr
-				}
-			}
+			ev.Cause = r.hostErrorCause(obj)
 		}
 		if stackVal, ok := safeGetProp(obj, "stack"); ok && stackVal != nil && !goja.IsUndefined(stackVal) && !goja.IsNull(stackVal) {
 			frames := r.parseJSStackString(safeValueString(stackVal))
@@ -1694,7 +1691,6 @@ func (r *Runtime) mapRejectedReason(defaultFile string, reason goja.Value) *Eval
 			}
 		}
 	}
-	ev.Cause = hostArgumentCause(ev.Cause)
 	r.enrichRuntimeError(ev)
 	return ev
 }

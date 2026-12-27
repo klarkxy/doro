@@ -49,18 +49,6 @@ type argumentFailure struct {
 
 func (e *argumentFailure) Error() string { return e.message }
 
-func hostArgumentCause(err error) error {
-	switch e := err.(type) {
-	case *argumentFailure:
-		return e.cause
-	case *goja.Exception:
-		if failure, ok := e.Unwrap().(*argumentFailure); ok {
-			return errors.Join(e, failure.cause)
-		}
-	}
-	return err
-}
-
 const maxArgumentBytes = 512
 
 // BoundArgumentDiagnostic applies the budget after whole-message redaction.

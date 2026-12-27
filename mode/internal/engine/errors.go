@@ -1,6 +1,11 @@
 package engine
 
-import "fmt"
+import (
+	"fmt"
+	"reflect"
+
+	"github.com/dop251/goja"
+)
 
 // ErrorKind classifies an EvalError returned by the JS engine.
 type ErrorKind string
@@ -72,4 +77,46 @@ func (e *EvalError) Error() string {
 
 func (e *EvalError) Unwrap() error {
 	return e.Cause
+}
+
+// Goja's Exception.Unwrap reads the mutable JS property "value". Keep the
+// exception available to errors.As, but only unwrap the cause captured on
+// the event loop. Later errors.Is/As calls must never re-enter the VM.
+type exceptionCause struct {
+	exception *goja.Exception
+	message   string
+	cause     error
+}
+
+func (e *exceptionCause) Error() string        { return e.message }
+func (e *exceptionCause) Unwrap() error        { return e.cause }
+func (e *exceptionCause) Is(target error) bool { return target == e.exception }
+func (e *exceptionCause) As(target any) bool {
+	p, ok := target.(**goja.Exception)
+	if ok {
+		*p = e.exception
+	}
+	return ok
+}
+
+// Exporting an ordinary JS object recursively evaluates its enumerable getters.
+func exportedError(obj *goja.Object) error {
+	if typ := obj.ExportType(); typ == nil || !typ.Implements(reflect.TypeFor[error]()) {
+		return nil
+	}
+	value, _ := safeExport(obj)
+	err, _ := value.(error)
+	if failure, ok := err.(*argumentFailure); ok {
+		return failure.cause
+	}
+	return err
+}
+
+func (r *Runtime) hostErrorCause(obj *goja.Object) error {
+	desc := r.safeOwnPropDesc(r.loop.vm, obj, "value")
+	value, ok := desc.value.(*goja.Object)
+	if !ok {
+		return nil
+	}
+	return exportedError(value)
 }

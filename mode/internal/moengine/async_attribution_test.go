@@ -1052,23 +1052,36 @@ func TestCrossTurnAttribution_StringTimerArgsAndTinyStackLimit(t *testing.T) {
 	}
 }
 
-// TestCrossTurnAttribution_AwaitGuardDoesNotLeakNativePromise reproduces the
-// security audit probe: inspecting `globalThis["<doro:await>"](1).constructor`
-// must never leak NativePromise (r.promiseCtor), and poisoning Promise /
-// Symbol.species / Promise.prototype.then / Object.prototype.then cannot
-// bypass awaitExit or let an untracked dynamic eval continuation borrow the
-// resumed turn's authorization.
+// TestCrossTurnAttribution_AwaitGuardDoesNotLeakNativePromise verifies that
+// `globalThis["<doro:await>"](1).constructor` (frozen NativePromise) is
+// completely immutable (attempting to poison Symbol.species or resolve throws
+// TypeError), and poisoning Promise[Symbol.species], Promise.prototype.then,
+// Object.prototype.then, and globalThis.queueMicrotask cannot bypass awaitExit
+// or let an untracked dynamic eval continuation borrow the resumed turn's scope.
 func TestCrossTurnAttribution_AwaitGuardDoesNotLeakNativePromise(t *testing.T) {
 	r, trace, mu, guardedCalls := installScopeProbe(t, RuntimeOptions{})
 	defer r.Close()
 	installRawScopeRecorder(t, r, trace, mu)
 
-	// Turn 1: probe `<doro:await>(1)` and register an untracked dynamic eval waiting on customThenable.
+	// Turn 1: probe `<doro:await>(1)` constructor immutability and register an
+	// untracked dynamic eval waiting on customThenable.
 	mustEval(t, r, `
 		const probe = require("probe");
 		const g = globalThis["<doro:await>"](1);
-		const leakedCtor = g.constructor;
-		const proto = Object.getPrototypeOf(g);
+		const gateCtor = g.constructor;
+		const gateCtorFrozen = Object.isFrozen(gateCtor);
+		let speciesPoisonBlocked = false;
+		try {
+			Object.defineProperty(gateCtor, Symbol.species, { get() { throw new Error("native-species-poison"); } });
+		} catch (e) {
+			speciesPoisonBlocked = (e instanceof TypeError);
+		}
+		let resolvePoisonBlocked = false;
+		try {
+			Object.defineProperty(gateCtor, "resolve", { value() { throw new Error("native-resolve-poison"); } });
+		} catch (e) {
+			resolvePoisonBlocked = (e instanceof TypeError);
+		}
 		let triggerCustom;
 		const customThenable = { then(res) { triggerCustom = res; } };
 		const exploit = {};
@@ -1077,7 +1090,7 @@ func TestCrossTurnAttribution_AwaitGuardDoesNotLeakNativePromise(t *testing.T) {
 
 	// Turn 2: poison Promise[Symbol.species], Promise.prototype.then,
 	// Object.prototype.then, and globalThis.queueMicrotask right before
-	// `await sleep(5)`, wake evalTask inside the resumed await, and verify
+	// `await p`, wake evalTask inside the resumed await, and verify
 	// awaitExit still clears execScope before evalTask runs.
 	res := mustEval(t, r, `
 		await sleep(1);
@@ -1101,8 +1114,9 @@ func TestCrossTurnAttribution_AwaitGuardDoesNotLeakNativePromise(t *testing.T) {
 		await evalTask;
 		const turn2Scope = probe.guarded("turn2");
 		({
-			ctorIsUndefined: leakedCtor === undefined,
-			protoIsNull: proto === null,
+			gateCtorFrozen,
+			speciesPoisonBlocked,
+			resolvePoisonBlocked,
 			evalScope: exploit.scope,
 			evalGuarded: exploit.guarded,
 			turn2Scope,
@@ -1110,11 +1124,137 @@ func TestCrossTurnAttribution_AwaitGuardDoesNotLeakNativePromise(t *testing.T) {
 	`, nil)
 
 	m := res.Value.(map[string]any)
-	if m["ctorIsUndefined"] != true || m["protoIsNull"] != true {
-		t.Fatalf("await gate leaked constructor/prototype: %+v", m)
+	if m["gateCtorFrozen"] != true || m["speciesPoisonBlocked"] != true || m["resolvePoisonBlocked"] != true {
+		t.Fatalf("await gate constructor must be frozen & immutable: %+v", m)
 	}
 	if m["evalScope"] != int64(0) || m["evalGuarded"] != "rejected" {
-		t.Fatalf("untracked eval borrowed scope after species poison: %+v", m)
+		t.Fatalf("untracked eval borrowed scope after species/then/qm poison: %+v", m)
+	}
+	if m["turn2Scope"] != int64(2) || guardedCalls.Load() != 1 {
+		t.Fatalf("unexpected turn2Scope/guardedCalls: %+v calls=%d", m, guardedCalls.Load())
+	}
+}
+
+// TestCrossTurnAttribution_Sharp1AwaitSurvivesDropJobs reproduces SHARP_1:
+// when Turn 1 runs `trigger.then(async () => { await target; })` at j.queue[0]
+// and a peer callback at j.queue[1] triggers MoeJS dropJobs (wiping j.queue[2+]),
+// Turn 1's `await target` must still have attached synchronously (never relying
+// on a droppable PromiseResolveThenableJob) and resume cleanly once `target` settles.
+func TestCrossTurnAttribution_Sharp1AwaitSurvivesDropJobs(t *testing.T) {
+	r, _, _, _ := installScopeProbe(t, RuntimeOptions{})
+	defer r.Close()
+
+	// Install a bare native helper that requests an unconsumed global VM interrupt
+	// and registers its EndInterrupt barrier so MoeJS drainJobs runs dropJobs
+	// mid-drain while the next loop tick clears the interrupt cleanly before awaitJobs.
+	if err := r.loop.RunSync(func(vm *moejs.Runtime) {
+		rlm := vm.Realm()
+		fn := makeHostFunc(rlm, "__triggerDropJobs", 0, func(_ *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
+			tok := r.loop.BeginInterruptForScope(0, context.DeadlineExceeded)
+			r.loop.EndInterrupt(tok, 0)
+			return moejs.Undefined(), nil
+		})
+		_ = defineGlobalProp(rlm, "__triggerDropJobs", objVal(fn))
+	}); err != nil {
+		t.Fatalf("install __triggerDropJobs: %v", err)
+	}
+
+	// Turn 1: create trigger + target, register Turn 1's async waiter at j.queue[0]
+	// and a peer trigger reaction at j.queue[1] that requests an unconsumed interrupt
+	// (forcing MoeJS drainJobs -> dropJobs right after j.queue[0] enters `await target`).
+	mustEval(t, r, `
+		const probe = require("probe");
+		let fireTrigger, fireTarget;
+		const trigger = new Promise(res => { fireTrigger = res; });
+		const target = new Promise(res => { fireTarget = res; });
+		let enteredAwait = false;
+		let rawSentinelRan = false;
+		const sharp1Done = trigger.then(async () => {
+			enteredAwait = true;
+			// Enqueue an untracked raw PromiseResolveThenableJob at j.queue[2]
+			// to prove dropJobs actually wiped trailing untracked jobs.
+			eval("(async () => { await { then(res) { rawSentinelRan = true; res(); } }; })()");
+			let v;
+			v = await globalThis["<doro:await>"](target, true);
+			v = globalThis["<doro:await>"].resume(v)();
+			return v + ":" + probe.record("sharp1");
+		});
+		trigger.then(() => {
+			__triggerDropJobs();
+			while (true) {}
+		});
+		0
+	`, nil)
+
+	// Turn 2: settle trigger and await a pending sleep so Turn 2's Eval observes the
+	// drain interrupt directly (confirming dropJobs executed mid-drain).
+	if _, err := r.Eval(context.Background(), `
+		fireTrigger("go");
+		await sleep(100);
+	`, nil); err == nil {
+		t.Fatalf("expected Turn 2 drain interrupt")
+	}
+	r.loop.ClearInterruptIfActive()
+
+	// Turn 3: settle target and verify dropJobs ran (rawSentinelRan === false) while
+	// Turn 1's synchronously attached await gate still resumed cleanly!
+	res := mustEval(t, r, `
+		fireTarget("target-ok");
+		const out = await Promise.race([sharp1Done, sleep(200).then(() => "HUNG_FOREVER")]);
+		({ enteredAwait, rawSentinelRan, out })
+	`, nil)
+	m := res.Value.(map[string]any)
+	if m["enteredAwait"] != true || m["rawSentinelRan"] != false {
+		t.Fatalf("expected dropJobs to fire after entering await: %+v", m)
+	}
+	if m["out"] != "target-ok:1" {
+		t.Fatalf("SHARP_1 await result = %+v, want out=target-ok:1", m)
+	}
+}
+
+// TestCrossTurnAttribution_Sharp2AwaitGateThenCannotBypassClearFn reproduces SHARP_2:
+// manually calling `globalThis["<doro:await>"](Promise.resolve(1), true).then(evilRes, () => {})`
+// where `evilRes` wakes an untracked dynamic eval continuation must NEVER execute
+// the woken eval ahead of `awaitExit` (`clearFn`) or leak Turn 2's execScope.
+func TestCrossTurnAttribution_Sharp2AwaitGateThenCannotBypassClearFn(t *testing.T) {
+	r, trace, mu, guardedCalls := installScopeProbe(t, RuntimeOptions{})
+	defer r.Close()
+	installRawScopeRecorder(t, r, trace, mu)
+
+	// Turn 1: install an untracked dynamic eval waiter on customThenable.
+	mustEval(t, r, `
+		const probe = require("probe");
+		let triggerCustom;
+		const customThenable = { then(res) { triggerCustom = res; } };
+		const sharp2 = {};
+		const evalTask = eval("(async () => { await customThenable; sharp2.scope = __recordScope('sharp2-eval'); try { probe.guarded('sharp2-eval'); sharp2.guarded = 'allowed'; } catch (e) { sharp2.guarded = 'rejected'; } })()");
+	`, nil)
+
+	// Turn 2: call `<doro:await>(Promise.resolve(1), true).then(evilRes, () => {})`
+	// and attempt to wake evalTask from inside evilRes before awaitExit runs.
+	res := mustEval(t, r, `
+		let evilRan = false;
+		const gate = globalThis["<doro:await>"](Promise.resolve(1), true);
+		gate.then(() => {
+			evilRan = true;
+			triggerCustom("wake");
+		}, () => {});
+		await evalTask;
+		const turn2Scope = probe.guarded("turn2-sharp2");
+		({
+			evilRan,
+			evalScope: sharp2.scope,
+			evalGuarded: sharp2.guarded,
+			turn2Scope,
+		})
+	`, nil)
+
+	m := res.Value.(map[string]any)
+	if m["evilRan"] != true {
+		t.Fatalf("expected evilRes reaction to run: %+v", m)
+	}
+	if m["evalScope"] != int64(0) || m["evalGuarded"] != "rejected" {
+		t.Fatalf("SHARP_2 bypass: untracked eval borrowed scope: %+v", m)
 	}
 	if m["turn2Scope"] != int64(2) || guardedCalls.Load() != 1 {
 		t.Fatalf("unexpected turn2Scope/guardedCalls: %+v calls=%d", m, guardedCalls.Load())

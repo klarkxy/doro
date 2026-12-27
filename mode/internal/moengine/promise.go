@@ -147,6 +147,7 @@ const promiseReactionJS = `
   defineProp(PublicPromise, "prototype", makeDataDesc(promiseProto, false, false, false));
   defineProp(PublicPromise, "resolve", makeDataDesc(wrappedResolve, true, false, true));
   defineProp(NativePromise, "resolve", makeDataDesc(wrappedResolve, true, false, true));
+  freezeObj(NativePromise);
   defineProp(promiseProto, "constructor", makeDataDesc(PublicPromise, true, false, true));
   defineProp(windowGlobal, "Promise", makeDataDesc(PublicPromise, true, false, true));
 
@@ -968,18 +969,17 @@ func (r *Runtime) fulfillWithoutSecondThen(vm *moejs.Runtime, resolveFn *moejs.O
 	return err
 }
 
-// settleResolvedAwaitValueFn settles an internal await resolver with val while
+// settleResolvedAwaitValue settles an internal host await promise with val while
 // HoldJobs is active, temporarily suppressing any "then" property on val so
 // plain objects and mutated then properties are never re-read or re-assimilated
 // before the awaiting async function resumes and observes the restored object.
-func (r *Runtime) settleResolvedAwaitValueFn(vm *moejs.Runtime, resFn *moejs.Object, val moejs.Value) error {
+func (r *Runtime) settleResolvedAwaitValue(vm *moejs.Runtime, p *moejs.Object, val moejs.Value) error {
 	if val.IsObject() {
 		if restore := r.suppressThenProp(vm, val.AsObject(), true); restore != nil {
 			defer restore()
 		}
 	}
-	_, err := vm.Realm().CallObject(resFn, moejs.Undefined(), []moejs.Value{val})
-	return err
+	return vm.Realm().SettlePromise(p, val, false)
 }
 
 func (r *Runtime) resolvePromiseValue(rlm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
@@ -1061,30 +1061,16 @@ func (r *Runtime) shieldInternalPromise(vm *moejs.Runtime, obj *moejs.Object) {
 	_ = defineDataProp(vm.Realm(), obj, "constructor", objVal(r.loop.internalZeroCtor), false, false, false)
 }
 
-// newPrivateAwaitGate returns a sealed null-prototype thenable for `await`.
-// It has no prototype and no `constructor` property (so calling
-// `globalThis["<doro:await>"](x).constructor` returns undefined and can never
-// leak NativePromise or be poisoned via Promise.prototype / Symbol.species).
-func (r *Runtime) newPrivateAwaitGate(rlm *moejs.Realm, onAttach func(resolveFn, rejectFn *moejs.Object)) moejs.Value {
-	gate := rlm.NewObjectWithProto(nil)
-	attached := false
-	thenFn := makeHostFunc(rlm, "then", 2, func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
-		if attached {
-			return moejs.Undefined(), nil
-		}
-		resVal := moejs.Arg(args, 0)
-		rejVal := moejs.Arg(args, 1)
-		if !isCallable(resVal) || !isCallable(rejVal) {
-			return moejs.Undefined(), nil
-		}
-		attached = true
-		if onAttach != nil {
-			onAttach(resVal.AsObject(), rejVal.AsObject())
-		}
-		return moejs.Undefined(), nil
-	})
-	_ = defineDataProp(rlm, gate, "then", objVal(thenFn), false, false, false)
-	return objVal(gate)
+// newPrivateAwaitPromise creates a pending host Promise whose own `constructor`
+// is non-writable/non-enumerable/non-configurable frozen NativePromise so MoeJS
+// `awaitTarget` attaches the awaiting asyncFrame synchronously (zero droppable
+// PromiseResolveThenableJob) and user JS cannot poison NativePromise[Symbol.species]
+// or inject a custom resolver before awaitExit.
+func (r *Runtime) newPrivateAwaitPromise(vm *moejs.Runtime) (*moejs.Object, moejs.Value) {
+	rlm := vm.Realm()
+	p := rlm.NewHostPromise()
+	_ = defineDataProp(rlm, p, "constructor", objVal(r.promiseCtor), false, false, false)
+	return p, objVal(p)
 }
 
 func (r *Runtime) makeAwaitGuard(vm *moejs.Runtime) moejs.Value {
@@ -1124,7 +1110,8 @@ func (r *Runtime) makeAwaitGuard(vm *moejs.Runtime) moejs.Value {
 func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume bool) (moejs.Value, error) {
 	rlm := vm.Realm()
 	if r.loop.currentScopeCanceled() {
-		return r.newPrivateAwaitGate(rlm, nil), nil
+		_, pendingVal := r.newPrivateAwaitPromise(vm)
+		return pendingVal, nil
 	}
 	origin := r.loop.execScope
 	if origin.id == 0 && origin.hosts == nil {
@@ -1224,27 +1211,17 @@ func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume boo
 		}
 	}
 
-	type gateState struct {
-		attached  bool
-		ready     bool
-		scheduled bool
-		val       moejs.Value
-		rejected  bool
-		resFn     *moejs.Object
-		rejFn     *moejs.Object
-	}
-	gs := &gateState{}
+	gatedObj, gatedVal := r.newPrivateAwaitPromise(vm)
 
-	scheduleResumption := func() {
-		if gs.scheduled || !gs.attached || !gs.ready {
+	var settledOnce bool
+	enqueueGatedSettlement := func(val moejs.Value, rejected bool) {
+		if r.loop.onAwaitObserver != nil {
+			r.loop.onAwaitObserver(origin.id)
+		}
+		if settledOnce || r.loop.IsScopeCanceled(origin.id) {
 			return
 		}
-		if r.loop.IsScopeCanceled(origin.id) {
-			return
-		}
-		gs.scheduled = true
-		val, rejected := gs.val, gs.rejected
-		resFn, rejFn := gs.resFn, gs.rejFn
+		settledOnce = true
 		r.loop.enqueueAwaitJob(func(vm *moejs.Runtime) {
 			if r.loop.IsScopeCanceled(origin.id) {
 				return
@@ -1255,14 +1232,17 @@ func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume boo
 					return
 				}
 				// Queue a post-resumption sentinel microtask via MoeJS's native
-				// queueMicrotask right after settling the private await promise
-				// while HoldJobs is active. Because the job queue is empty at
-				// awaitJob entry, this guarantees FIFO order [af, clearFn] without
-				// touching user-mutable Promise.prototype / Symbol.species:
+				// queueMicrotask right after settling gatedObj in pure Go while
+				// HoldJobs is active. Because gatedObj is a HostPromise (zero
+				// user JS runs during SettlePromise) and the job queue is empty
+				// at awaitJob entry, this guarantees strict FIFO order
+				// [af, ..., clearFn] without touching Promise.prototype /
+				// Symbol.species / globalThis.queueMicrotask:
 				//   1. af resumes with l.execScope == origin.
 				//   2. clearFn runs next and clears l.execScope to unattributed ({}).
 				//   3. Any untracked dynamic eval/Function microtask woken by af
-				//      runs after clearFn with unattributed scope.
+				//      (or by a user .then on gatedObj) runs after clearFn with
+				//      unattributed scope.
 				clearFn := makeHostFunc(rm, "awaitExit", 0, func(_ *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
 					r.loop.clearExecScopeForDrain()
 					return moejs.Undefined(), nil
@@ -1271,11 +1251,11 @@ func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume boo
 				rm.HoldJobs()
 				var err error
 				if checksResume {
-					_, err = rm.CallObject(resFn, moejs.Undefined(), []moejs.Value{(&awaitCompletion{value: val, rejected: rejected}).box(rm)})
+					err = rm.SettlePromise(gatedObj, (&awaitCompletion{value: val, rejected: rejected}).box(rm), false)
 				} else if rejected {
-					_, err = rm.CallObject(rejFn, moejs.Undefined(), []moejs.Value{val})
+					err = rm.SettlePromise(gatedObj, val, true)
 				} else {
-					err = r.settleResolvedAwaitValueFn(vm, resFn, val)
+					err = r.settleResolvedAwaitValue(vm, gatedObj, val)
 				}
 				var qErr error
 				if err == nil {
@@ -1299,29 +1279,6 @@ func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume boo
 				}
 			})
 		})
-	}
-
-	gatedVal := r.newPrivateAwaitGate(rlm, func(resFn, rejFn *moejs.Object) {
-		gs.attached = true
-		gs.resFn = resFn
-		gs.rejFn = rejFn
-		scheduleResumption()
-	})
-
-	enqueueGatedSettlement := func(val moejs.Value, rejected bool) {
-		if r.loop.onAwaitObserver != nil {
-			r.loop.onAwaitObserver(origin.id)
-		}
-		if r.loop.IsScopeCanceled(origin.id) {
-			return
-		}
-		if gs.ready {
-			return
-		}
-		gs.ready = true
-		gs.val = val
-		gs.rejected = rejected
-		scheduleResumption()
 	}
 
 	if alreadySettled {

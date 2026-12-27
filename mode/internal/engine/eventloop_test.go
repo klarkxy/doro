@@ -1,11 +1,13 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/dop251/goja"
@@ -352,4 +354,39 @@ func TestEventLoop_TerminateTimeoutDetachesStuckCall(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatalf("detached loop goroutine did not exit after stuck call returned")
 	}
+}
+
+func TestIntervalSurvivesFailedTurnException(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var reports []string
+		r, err := NewRuntime(RuntimeOptions{OnTimerError: func(ev *EvalError) {
+			reports = append(reports, ev.Message)
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		work := NewSyncFunc("work", func(context.Context, []any) (any, error) {
+			t.Error("restarted host work while mapping the timer error")
+			return nil, nil
+		})
+		_, err = r.Eval(t.Context(), `
+			let ticks = 0;
+			const timer = setInterval(() => {
+				if (++ticks === 2) { clearInterval(timer); return }
+				throw new Proxy({toString() { return "first tick" }}, {
+					getPrototypeOf() { inputs.work(); return null }
+				})
+			}, 1);
+			throw Error("failed")`, map[string]any{"work": work})
+		if err == nil {
+			t.Fatal("expected failed turn")
+		}
+		time.Sleep(5 * time.Millisecond)
+		synctest.Wait()
+		got := mustEval(t, r, "ticks", nil)
+		if got.Value != int64(2) || r.loop.ActiveTimers() != 0 || len(reports) != 1 || reports[0] != "first tick" {
+			t.Fatalf("ticks=%v registered=%d reports=%v", got.Value, r.loop.ActiveTimers(), reports)
+		}
+	})
 }

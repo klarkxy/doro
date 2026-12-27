@@ -77,6 +77,62 @@ func TestQueuedAwaitStopsWithSubscriber(t *testing.T) {
 	}
 }
 
+// No pending subscriptions from other turns: exercise the inline path.
+func TestStoppedAwaitCannotReachUserCode(t *testing.T) {
+	for _, tc := range []struct{ name, code string }{
+		{"overridden constructor", `const p = Promise.resolve(1);
+			p.constructor = null;
+			p.then = (_, reject) => { Promise.resolve().then(stop); reject("error") };
+			try { await p } catch { seen.push("catch") } finally { seen.push("finally") }`},
+		{"array binding", `Promise.resolve().then(stop); const [x] = [1]`},
+		{"object binding", `Promise.resolve().then(stop); const {x} = {x:1}`},
+		{"reject", `Promise.resolve().then(() => { Promise.resolve().then(stop) });
+			try { await Promise.reject(1) } catch { seen.push("catch") } finally { seen.push("finally") }`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := mode.New(mode.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			got, err := s.Submit(t.Context(), mode.Request{
+				Code: `const seen = []; function stop() { seen.push("stop"); exit(7) }
+				` + tc.code + `; seen.push("late")`, Timeout: time.Second})
+			if err != nil || !got.ExitRequested || got.ExitCode != 7 || got.SessionClosed {
+				t.Fatalf("expected exit: %+v err=%v", got, err)
+			}
+			got, err = s.Submit(t.Context(), mode.Request{Code: `seen.join("|")`, Timeout: time.Second})
+			if err != nil || got.Value != "stop" || len(got.BackgroundLogs) != 0 {
+				t.Fatalf("late continuation: %+v err=%v", got, err)
+			}
+		})
+	}
+}
+
+func TestAwaitDoesNotConsultSpeciesOrRepeatConstructorLookup(t *testing.T) {
+	s, err := mode.New(mode.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	got, err := s.Submit(t.Context(), mode.Request{Code: `
+		// Let the host subscribe to the submission before instrumenting its inner awaits.
+		await sleep(1);
+		let reads = 0;
+		const results = [], error = {};
+		const species = Object.getOwnPropertyDescriptor(Promise, Symbol.species);
+		Object.defineProperty(Promise, Symbol.species, {get() { throw Error("species") }});
+		for (const p of [Promise.resolve(42), Promise.reject(error), sleep(1)]) {
+			Object.defineProperty(p, "constructor", {get() { reads++; return Promise }});
+			try { results.push(await p) } catch (e) { results.push(e === error) }
+		}
+		Object.defineProperty(Promise, Symbol.species, species);
+		[reads, ...results].join("|")`, Timeout: time.Second})
+	if err != nil || got.Value != "3|42|true|" || len(got.BackgroundLogs) != 0 {
+		t.Fatalf("await constructor or species: %+v, err=%v", got, err)
+	}
+}
+
 func TestAwaitCompletionPreservesValuesAndOrder(t *testing.T) {
 	s, err := mode.New(mode.Options{})
 	if err != nil {
@@ -94,5 +150,44 @@ func TestAwaitCompletionPreservesValuesAndOrder(t *testing.T) {
 		[...events, v === value, reads].join("|")`, Timeout: time.Second})
 	if err != nil || got.Value != "a|b|true|c|true|1" || len(got.BackgroundLogs) != 0 {
 		t.Fatalf("changed completion: %+v, err=%v", got, err)
+	}
+}
+
+func TestPrivateAwaitPromisesIgnorePrototypeConstructor(t *testing.T) {
+	for _, name := range []string{"inline", "cross turn"} {
+		t.Run(name, func(t *testing.T) {
+			s, err := mode.New(mode.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			if name == "cross turn" {
+				if _, err := s.Submit(t.Context(), mode.Request{Code: `const peer = new Promise(() => {}).then(() => 1)`}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := s.Submit(t.Context(), mode.Request{Code: `
+				await sleep(1);
+				const custom = Promise.resolve(1);
+				custom.constructor = null;
+				custom.then = resolve => resolve(42);
+				const proto = Object.getOwnPropertyDescriptor(Promise.prototype, "constructor");
+				const species = Object.getOwnPropertyDescriptor(Promise, Symbol.species);
+				class Sub extends Promise { then(resolve) { resolve(7) } }
+				const sub = Sub.resolve(0);
+				const out = [];
+				try {
+					Object.defineProperty(Promise.prototype, "constructor", {get() { throw Error("internal constructor") }});
+					Object.defineProperty(Promise, Symbol.species, {get() { throw Error("internal species") }});
+					out.push(await 1, await custom, await sub, await {then(resolve) { resolve(8) }});
+				} finally {
+					Object.defineProperty(Promise.prototype, "constructor", proto);
+					Object.defineProperty(Promise, Symbol.species, species);
+				}
+				out.join("|")`, Timeout: time.Second})
+			if err != nil || got.Value != "1|42|7|8" || len(got.BackgroundLogs) != 0 {
+				t.Fatalf("private promise exposed: %+v err=%v", got, err)
+			}
+		})
 	}
 }

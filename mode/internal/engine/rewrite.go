@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/MoeForge/moejs"
@@ -1249,17 +1250,34 @@ func turnLooksLikeESM(source string) bool {
 	isIdentChar := func(b byte) bool {
 		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
 	}
+	isWS := func(pos int) (int, bool) {
+		if pos >= n {
+			return 0, false
+		}
+		switch source[pos] {
+		case ' ', '\t', '\v', '\f':
+			return 1, true
+		}
+		if source[pos] < utf8.RuneSelf {
+			return 0, false
+		}
+		r, sz := utf8.DecodeRuneInString(source[pos:])
+		if r == '\u00A0' || r == '\uFEFF' || unicode.Is(unicode.Zs, r) {
+			return sz, true
+		}
+		return 0, false
+	}
 	skipWSAndComments := func(pos int) int {
 		for pos < n {
-			c := source[pos]
-			if c == ' ' || c == '\t' {
-				pos++
+			if step, ok := isWS(pos); ok {
+				pos += step
 				continue
 			}
 			if step, ok := lineTerminatorAt(source, pos); ok {
 				pos += step
 				continue
 			}
+			c := source[pos]
 			if c == '/' && pos+1 < n {
 				if source[pos+1] == '/' {
 					pos += 2
@@ -1303,8 +1321,8 @@ func turnLooksLikeESM(source string) bool {
 			i += step
 			continue
 		}
-		if c == ' ' || c == '\t' {
-			i++
+		if step, ok := isWS(i); ok {
+			i += step
 			continue
 		}
 		if c == '/' {

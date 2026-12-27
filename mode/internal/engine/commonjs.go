@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 	"weak"
 
 	"github.com/MoeForge/moejs"
@@ -749,17 +751,34 @@ func looksLikeESM(source string) bool {
 		}
 		return 0, false
 	}
+	isWS := func(pos int) (int, bool) {
+		if pos >= n {
+			return 0, false
+		}
+		switch source[pos] {
+		case ' ', '\t', '\v', '\f':
+			return 1, true
+		}
+		if source[pos] < utf8.RuneSelf {
+			return 0, false
+		}
+		r, sz := utf8.DecodeRuneInString(source[pos:])
+		if r == '\u00A0' || r == '\uFEFF' || unicode.Is(unicode.Zs, r) {
+			return sz, true
+		}
+		return 0, false
+	}
 	skipWSAndComments := func(pos int) int {
 		for pos < n {
-			c := source[pos]
-			if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
-				pos++
+			if step, ok := isWS(pos); ok {
+				pos += step
 				continue
 			}
 			if step, ok := isLineSep(pos); ok {
 				pos += step
 				continue
 			}
+			c := source[pos]
 			if c == '/' && pos+1 < n {
 				if source[pos+1] == '/' {
 					pos += 2
@@ -804,8 +823,8 @@ func looksLikeESM(source string) bool {
 			i += step
 			continue
 		}
-		if c == ' ' || c == '\t' {
-			i++
+		if step, ok := isWS(i); ok {
+			i += step
 			continue
 		}
 		// Comments or regex literal

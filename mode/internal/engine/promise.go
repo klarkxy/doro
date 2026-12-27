@@ -837,6 +837,7 @@ func (l *EventLoop) recoverDroppedReactions() {
 	}
 	type dropped struct {
 		sub    *pendingReaction
+		source *moejs.Object
 		state  moejs.PromiseState
 		result moejs.Value
 	}
@@ -895,7 +896,7 @@ func (l *EventLoop) recoverDroppedReactions() {
 		sub.strongSource = nil
 		delete(l.pendingSubs, id)
 		decrementLocked(sub)
-		ready = append(ready, dropped{sub: sub, state: state, result: result})
+		ready = append(ready, dropped{sub: sub, source: p, state: state, result: result})
 	}
 	l.mu.Unlock()
 	if len(ready) == 0 {
@@ -905,8 +906,19 @@ func (l *EventLoop) recoverDroppedReactions() {
 		return cmp.Compare(a.sub.id, b.sub.id)
 	})
 	for _, item := range ready {
-		sub, state, result := item.sub, item.state, item.result
-		l.enqueueAwaitJob(func(vm *moejs.Runtime) {
+		sub, source, state, result := item.sub, item.source, item.state, item.result
+		roots := make([]moejs.Value, 0, 4)
+		roots = append(roots, result)
+		if source != nil {
+			roots = append(roots, objVal(source))
+		}
+		if sub.onFulfilled != nil {
+			roots = append(roots, objVal(sub.onFulfilled))
+		}
+		if sub.onRejected != nil {
+			roots = append(roots, objVal(sub.onRejected))
+		}
+		l.enqueueAwaitJobWithRoots(func(vm *moejs.Runtime) {
 			if sub.started || l.IsScopeCanceled(sub.origin.id) {
 				return
 			}
@@ -939,7 +951,7 @@ func (l *EventLoop) recoverDroppedReactions() {
 			if err != nil && !isSoftInterrupt(err) && l.onAsyncError != nil {
 				l.onAsyncError(sub.origin.id, err)
 			}
-		})
+		}, roots...)
 	}
 }
 
@@ -1536,7 +1548,7 @@ func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume boo
 			_ = rlm.SettlePromise(gatedObj, boxed, false)
 			return
 		}
-		r.loop.enqueueAwaitJob(func(vm *moejs.Runtime) {
+		r.loop.enqueueAwaitJobWithRoots(func(vm *moejs.Runtime) {
 			if r.loop.IsScopeCanceled(origin.id) {
 				return
 			}
@@ -1596,7 +1608,7 @@ func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume boo
 					r.reportAsyncError(origin.id, err)
 				}
 			})
-		})
+		}, val, objVal(gatedObj))
 	}
 
 	if alreadySettled {

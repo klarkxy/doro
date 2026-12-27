@@ -6,7 +6,7 @@
 
 - **普通提交、CommonJS、直接 `eval` 与显式 `.then` 链全收口（#346）**：
   - 提交正文、CommonJS 模块与调用点改写的直接 `eval(...)`（不替换 `globalThis.eval`，保留原生 `%eval%` 与遮蔽语义）中的 `await` / `for await` / `async` 函数 `return thenable` 均经 AST 改写走 `gateAwait` / `<doro:await>.ret`；普通 `Promise.prototype.then`、`new Promise`、`Promise.resolve` 与标准 `Promise` 子类均经 `PublicPromise` + `subscribeTracked` + `adoptThenable` 跟踪每条注册的归属轮次。
-  - 在裸 MoeJS 对照测试（无 Doro 适配层）下，7 种中断时机 × 6 次运行 = 42 次中断中，原生 `dropJobs` 导致 `0/42` 条共享链完成；在 Doro MoeJS 适配层下，同样的 7 种时机 × 6 次（3 次 `InterruptTop()` + 3 次真实 `while (true) {}` CPU 死循环超时软中断）= **42/42 全通过**（`ok123` 完成、顺序 `1,2,3` 严格各 1 次、无重放、原 `Runtime` 指针存活、新订阅 `ok!` 正常完成）。
+  - 在裸 MoeJS 对照测试（无 Doro 适配层）下，7 种中断时机 × 6 次运行 = 42 次中断中，原生 `dropJobs` 导致 `0/42` 条共享链完成；在 Doro MoeJS 适配层下，同样的 7 种时机 × 6 次（3 次显式上下文取消 `turnBCancel` + 3 次真实 `while (true) {}` CPU 死循环超时软中断）= **42/42 全通过**（`ok123` 完成、顺序 `1,2,3` 严格各 1 次、无重放、原 `Runtime` 指针存活、新订阅 `ok!` 正常完成）。公开 `Session.InterruptTop()` 路径另由 [async_reaction_test.go](async_reaction_test.go) 与 [async_test.go](async_test.go) 独立覆盖验证。
 - **已取消轮次的迟到宿主操作默认拒绝（fail-closed，#344）**：
   - 无论第 2 轮因超时还是 `InterruptTop()` 取消，直接 `eval(...)` 的异步 `await` 会随所属轮次直接取消（连纯 JS 迟到写入一并阻止）；而未改写的间接 `(0, eval)` / `new Function` 原生续体在后续轮次结算共享 Promise 时，因微任务排空前已通过同步切片退出与 `clearExecScopeForDrain()` 清除 `execScope`（未归属 `{}`），经过 `wrapHostFunc` 的同步/异步宿主函数（含直接调用、多层嵌套 thenable 内的调用）均会在参数提取（`extractJSArgs`）与进入 Go handler 前被拒绝，真实宿主调用数为 `0`，不会借用结算轮次或其他轮次的授权。
   - 内建异步与控制操作按作用域隔离：`setTimeout`/`setInterval`/`setImmediate` 阻止定时器注册；`sleep` 阻止调度；`exit()` 不会退出或中断其他轮次；`console.log` 不会混入其他轮次的前台 `Logs`。
@@ -18,7 +18,7 @@
 
 ## 42/42 vs 0/42 软中断矩阵对照（#346）
 
-测试实现位于 [soft_interrupt_test.go](internal/engine/soft_interrupt_test.go)（`TestSoftInterrupt_BareMoeJSControl_DropsQueuedReactions` 与 `TestSoftInterrupt_SharedChainMatrix_42of42`），覆盖 7 种中断时机 × 6 次运行（每时机 3 次 `InterruptTop()` + 3 次 `while (true) {}` 超时软中断）：
+测试实现位于 [soft_interrupt_test.go](internal/engine/soft_interrupt_test.go)（`TestSoftInterrupt_BareMoeJSControl_DropsQueuedReactions` 与 `TestSoftInterrupt_SharedChainMatrix_42of42`），覆盖 7 种中断时机 × 6 次运行（每时机 3 次显式上下文取消 `turnBCancel` + 3 次 `while (true) {}` 超时软中断）；公开 `Session.InterruptTop()` 路径另由 [async_reaction_test.go](async_reaction_test.go)（`TestInterruptAfterAwaitKeepsSharedChain`、`TestCrossTurnCancelBlocksLateHostCalls`、`TestCrossTurnEvalInterruptKeepsSharedChain`、`TestInterruptRunningSubscriberPreservesSharedReactions`）与 [async_test.go](async_test.go) 覆盖：
 
 | 中断时机（每项 6 次运行） | 裸 MoeJS 对照（无 Doro 适配层，`dropJobs`） | Doro MoeJS 适配层（`mode/internal/engine`） |
 | --- | --- | --- |

@@ -103,6 +103,11 @@ type pendingInterrupt struct {
 	cause any
 }
 
+type awaitJob struct {
+	fn    func(*moejs.Runtime)
+	roots []moejs.Value
+}
+
 // EventLoop owns a single moejs.Runtime and runs all JS execution and timer
 // callbacks sequentially on one dedicated goroutine.
 type EventLoop struct {
@@ -144,7 +149,7 @@ type EventLoop struct {
 	asyncStack           []asyncScopeFrame
 	sharedBatch          bool
 	lastBatchScope       int64
-	awaitJobs            []func(*moejs.Runtime)
+	awaitJobs            []awaitJob
 	nextSubID            uint64
 	pendingSubs          map[uint64]*pendingReaction
 	settledPin           []*moejs.Object
@@ -157,6 +162,7 @@ type EventLoop struct {
 	resolvedZero         *moejs.Object
 	assimilateThenable   *moejs.Object
 	internalZeroCtor     *moejs.Object
+	patchedPromiseThen   *moejs.Object
 	internalThenDepth    int
 	nativeThenDepth      int
 
@@ -293,7 +299,7 @@ func (l *EventLoop) SetPromiseRejectionTracker(fn func(p moejs.Value, op moejs.P
 func (l *EventLoop) collectLiveRoots(add func(moejs.Value)) {
 	for _, o := range []*moejs.Object{
 		l.nativeQueueMicrotask, l.publicPromiseCtor, l.publicSpeciesGetter,
-		l.resolvedZero, l.assimilateThenable, l.internalZeroCtor,
+		l.resolvedZero, l.assimilateThenable, l.internalZeroCtor, l.patchedPromiseThen,
 	} {
 		if o != nil {
 			add(objVal(o))
@@ -308,7 +314,17 @@ func (l *EventLoop) collectLiveRoots(add func(moejs.Value)) {
 			add(arg)
 		}
 	}
+	for _, job := range l.awaitJobs {
+		for _, root := range job.roots {
+			add(root)
+		}
+	}
 	l.mu.Unlock()
+	for _, p := range l.settledPin {
+		if p != nil {
+			add(objVal(p))
+		}
+	}
 	for _, sub := range l.pendingSubs {
 		if sub.strongSource != nil {
 			add(objVal(sub.strongSource))
@@ -884,6 +900,8 @@ func (l *EventLoop) RunOnLoop(fn func(*moejs.Runtime)) bool {
 
 // RunSync executes fn synchronously on the EventLoop goroutine and waits for completion.
 // Returns ErrLoopReentrant if called from the EventLoop goroutine itself, or ErrRuntimeClosed if closed.
+// Synchronizes task claim against termination so RunSync never returns ErrRuntimeClosed
+// while fn is executing or after fn has started.
 func (l *EventLoop) RunSync(fn func(*moejs.Runtime)) error {
 	if fn == nil {
 		return nil
@@ -891,8 +909,17 @@ func (l *EventLoop) RunSync(fn func(*moejs.Runtime)) error {
 	if l.OnLoopGoroutine() {
 		return ErrLoopReentrant
 	}
+	const (
+		runSyncPending  int32 = 0
+		runSyncRunning  int32 = 1
+		runSyncCanceled int32 = 2
+	)
+	var state atomic.Int32
 	done := make(chan struct{})
 	if !l.RunOnLoop(func(vm *moejs.Runtime) {
+		if !state.CompareAndSwap(runSyncPending, runSyncRunning) {
+			return
+		}
 		defer close(done)
 		fn(vm)
 	}) {
@@ -909,16 +936,30 @@ func (l *EventLoop) RunSync(fn func(*moejs.Runtime)) error {
 			return ErrRuntimeClosed
 		}
 	case <-l.closingCh:
+		if state.CompareAndSwap(runSyncPending, runSyncCanceled) {
+			return ErrRuntimeClosed
+		}
+		// The loop goroutine already claimed and started fn; wait for fn to
+		// complete so caller memory is never accessed after RunSync returns.
 		select {
 		case <-done:
 			return nil
-		default:
-			return ErrRuntimeClosed
+		case <-l.doneCh:
+			select {
+			case <-done:
+				return nil
+			default:
+				return ErrRuntimeClosed
+			}
 		}
 	}
 }
 
 func (l *EventLoop) enqueueAwaitJob(fn func(*moejs.Runtime)) {
+	l.enqueueAwaitJobWithRoots(fn)
+}
+
+func (l *EventLoop) enqueueAwaitJobWithRoots(fn func(*moejs.Runtime), roots ...moejs.Value) {
 	if fn == nil {
 		return
 	}
@@ -927,7 +968,7 @@ func (l *EventLoop) enqueueAwaitJob(fn func(*moejs.Runtime)) {
 		l.mu.Unlock()
 		return
 	}
-	l.awaitJobs = append(l.awaitJobs, fn)
+	l.awaitJobs = append(l.awaitJobs, awaitJob{fn: fn, roots: roots})
 	l.mu.Unlock()
 	l.signal()
 }
@@ -1339,13 +1380,13 @@ func (l *EventLoop) run() {
 		// Each gets its own MoeJS drain, so an interrupt cannot drop a peer.
 		if len(l.awaitJobs) != 0 {
 			job := l.awaitJobs[0]
-			l.awaitJobs[0] = nil
+			l.awaitJobs[0] = awaitJob{}
 			l.awaitJobs = l.awaitJobs[1:]
 			if len(l.awaitJobs) == 0 {
 				l.awaitJobs = nil
 			}
 			l.mu.Unlock()
-			l.runJobSafe(job)
+			l.runJobSafe(job.fn)
 			continue
 		}
 		if len(l.jobs) == 0 {

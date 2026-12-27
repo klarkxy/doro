@@ -841,6 +841,13 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		if pr := getCallable("promiseResolve"); pr != nil {
 			r.promiseResolve = pr
 		}
+		if promCtor := getGlobal(realm, "Promise"); promCtor.IsObject() {
+			if protoVal, ok := safeGetProp(realm, promCtor.AsObject(), "prototype"); ok && protoVal.IsObject() {
+				if thenVal, ok := safeGetProp(realm, protoVal.AsObject(), "then"); ok && isCallable(thenVal) {
+					r.loop.patchedPromiseThen = thenVal.AsObject()
+				}
+			}
+		}
 		if r.observeAwait == nil || r.promiseResolve == nil || r.promiseCtor == nil || r.promiseThen == nil {
 			initErr <- errors.New("await bootstrap is incomplete")
 			return
@@ -1628,7 +1635,19 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		realm.HoldJobs()
 		var thenErr error
 		r.loop.withAsyncScope(turnScope, func() {
-			_, thenErr = realm.CallObject(thenVal.AsObject(), retVal, []moejs.Value{objVal(onFulfilled), objVal(onRejected)})
+			thenObj := thenVal.AsObject()
+			bonus := 0
+			if thenObj == r.loop.patchedPromiseThen {
+				// Account for internal JS wrapper frames inside patchedPromiseThen
+				// (reloadThenJS -> prevThen -> promiseReactionJS -> ordinaryPromise /
+				// nativeThen uncurryThis helpers) so tiny MaxCallStackSize (e.g. 2)
+				// never starves ordinary turns while still bounding recursive user
+				// [Symbol.species] constructors.
+				bonus = 10
+			}
+			_, thenErr = r.loop.callWithDepthLimitBonus(bonus, func() (moejs.Value, error) {
+				return realm.CallObject(thenObj, retVal, []moejs.Value{objVal(onFulfilled), objVal(onRejected)})
+			})
 		})
 		// Clear execScope before draining native microtasks so untracked native
 		// continuations (e.g. dynamic eval) never borrow turnScope's authorization.

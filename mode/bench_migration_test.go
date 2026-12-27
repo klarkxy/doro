@@ -273,6 +273,10 @@ func BenchmarkMigration_CrossTurnPromise(b *testing.B) {
 	}
 }
 
+// BenchmarkMigration_ConcurrentWindows measures concurrent per-worker window
+// throughput under b.RunParallel. Each worker initializes its own Session and
+// counter once before its pb.Next() loop (amortized over b.N iterations per
+// worker, identical between pre-cutover Goja and post-cutover MoeJS runs).
 func BenchmarkMigration_ConcurrentWindows(b *testing.B) {
 	ctx := context.Background()
 	b.ReportAllocs()

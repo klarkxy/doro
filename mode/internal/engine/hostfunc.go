@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 	"weak"
 
@@ -725,22 +726,67 @@ func (r *Runtime) wrapHostFunc(vm *moejs.Runtime, hf *HostFunc, path string, isN
 			}
 		}
 
+		// Atomic claim between async handler dispatch and scope/reload
+		// cancellation so once cancellation claims a pending call, the
+		// goroutine never enters invokeHostHandler.
+		const (
+			dispatchPending  int32 = 0
+			dispatchEntered  int32 = 1
+			dispatchCanceled int32 = 2
+		)
+		var dispatchState atomic.Int32
+		claimCancel := func() { dispatchState.CompareAndSwap(dispatchPending, dispatchCanceled) }
+		unregOwnerClaim := ownerScope.registerHostCancel(claimCancel)
+		var unregBoundClaim func()
+		if boundScope != nil && boundScope.scopeID == origin.id && boundScope != ownerScope && !boundScope.outcomeSent.Load() {
+			unregBoundClaim = boundScope.registerHostCancel(claimCancel)
+		}
+		unregCandidateClaim := candidate.registerHostCancel(claimCancel)
+		var finished atomic.Bool
+		finishAbortedOnce := func() {
+			if finished.CompareAndSwap(false, true) {
+				r.loop.finishHostCall(origin.id, false)
+			}
+		}
+
 		go func() {
-			defer cleanup()
+			defer func() {
+				if unregOwnerClaim != nil {
+					unregOwnerClaim()
+				}
+				if unregBoundClaim != nil {
+					unregBoundClaim()
+				}
+				if unregCandidateClaim != nil {
+					unregCandidateClaim()
+				}
+				cleanup()
+			}()
 			if candidate != nil && candidate.aborted.Load() {
 				if !trackedReload {
-					r.loop.finishHostCall(origin.id, false)
+					finishAbortedOnce()
 				}
 				return
 			}
 
 			var res any
 			err := r.checkHostAuthorization(origin, boundScope, callCtx)
-			if ownerScope != nil && ownerScope.aborted.Load() {
-				return
-			}
 			if err == nil {
-				res, err = invokeHostHandler(callCtx, hf, args)
+				if !dispatchState.CompareAndSwap(dispatchPending, dispatchEntered) {
+					err = context.Canceled
+				} else if reErr := r.checkHostAuthorization(origin, boundScope, callCtx); reErr != nil {
+					err = reErr
+				} else if (ownerScope != nil && ownerScope.aborted.Load()) ||
+					(candidate != nil && candidate.aborted.Load()) ||
+					r.closed.Load() || r.loop.IsClosing() {
+					err = context.Canceled
+				} else {
+					res, err = invokeHostHandler(callCtx, hf, args)
+				}
+			}
+			if ownerScope != nil && ownerScope.aborted.Load() {
+				finishAbortedOnce()
+				return
 			}
 			var retNode preparedValue
 			var warning *SourceWarning
@@ -748,8 +794,8 @@ func (r *Runtime) wrapHostFunc(vm *moejs.Runtime, hf *HostFunc, path string, isN
 				retNode, warning, err = prepareHostResult(res, r.inputLimits, name)
 			}
 			if (ownerScope != nil && ownerScope.aborted.Load()) || (candidate != nil && candidate.aborted.Load()) {
-				if candidate != nil && candidate.aborted.Load() && !trackedReload {
-					r.loop.finishHostCall(origin.id, false)
+				if candidate == nil || !candidate.aborted.Load() || !trackedReload {
+					finishAbortedOnce()
 				}
 				return
 			}
@@ -762,8 +808,11 @@ func (r *Runtime) wrapHostFunc(vm *moejs.Runtime, hf *HostFunc, path string, isN
 						!ownerScope.canSettleHostCall() ||
 						r.loop.currentScopeCanceled() {
 						if !trackedReload || candidate == nil || !candidate.aborted.Load() {
-							r.loop.finishHostCall(origin.id, false)
+							finishAbortedOnce()
 						}
+						return
+					}
+					if !finished.CompareAndSwap(false, true) {
 						return
 					}
 					var value moejs.Value
@@ -777,7 +826,7 @@ func (r *Runtime) wrapHostFunc(vm *moejs.Runtime, hf *HostFunc, path string, isN
 				})
 			})
 			if !scheduled {
-				r.loop.finishHostCall(origin.id, false)
+				finishAbortedOnce()
 			}
 		}()
 

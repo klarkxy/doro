@@ -274,7 +274,8 @@ func (s *jsExtractState) extract(v moejs.Value, depth int, path valuePath) (any,
 			)
 		}
 		if math.Trunc(num) == num {
-			if num > float64(MaxSafeInteger) || num < float64(MinSafeInteger) {
+			const maxUnsafeIntFloat = float64(int64(1) << 53)
+			if num >= maxUnsafeIntFloat || num <= -maxUnsafeIntFloat || num > float64(MaxSafeInteger) || num < float64(MinSafeInteger) {
 				return nil, s.fail(
 					ErrUnsafeInteger,
 					path,
@@ -282,6 +283,13 @@ func (s *jsExtractState) extract(v moejs.Value, depth int, path valuePath) (any,
 				)
 			}
 			iv := int64(num)
+			if iv > MaxSafeInteger || iv < MinSafeInteger || float64(iv) != num {
+				return nil, s.fail(
+					ErrUnsafeInteger,
+					path,
+					fmt.Sprintf("number %g exceeds JavaScript safe integer range [%d, %d]; pass large integers as strings", num, MinSafeInteger, MaxSafeInteger),
+				)
+			}
 			if err := s.addBytes(integerBytes(iv), path); err != nil {
 				return nil, err
 			}

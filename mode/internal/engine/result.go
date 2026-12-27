@@ -63,28 +63,24 @@ func isPlainSnapshotObject(obj, objectProto *moejs.Object) bool {
 	return objectProto != nil && proto == objectProto
 }
 
-func isPlainPreviewObject(realm *moejs.Realm, obj, objectProto *moejs.Object) (bool, error) {
+func isPlainPreviewObject(obj, objectProto *moejs.Object) bool {
 	if obj == nil {
-		return false, nil
+		return false
 	}
 	if obj.Class() == moejsengine.ClassProxy {
-		proto, err := realm.PrototypeOf(obj)
-		if err != nil {
-			return false, err
-		}
-		if proto == nil {
-			return true, nil
-		}
-		return objectProto != nil && proto == objectProto, nil
+		// Treat non-revoked Proxies as eligible for plain-object JSON
+		// conversion without invoking their getPrototypeOf trap; any failing
+		// ownKeys/get trap or non-JSON field degrades cleanly to [Proxy].
+		return !obj.IsRevokedProxy()
 	}
 	if obj.Class() != moejsengine.ClassObject {
-		return false, nil
+		return false
 	}
 	proto := obj.Proto()
 	if proto == nil {
-		return true, nil
+		return true
 	}
-	return objectProto != nil && proto == objectProto, nil
+	return objectProto != nil && proto == objectProto
 }
 
 func describePreviewObject(realm *moejs.Realm, obj *moejs.Object) string {
@@ -463,14 +459,7 @@ func (s *jsonResultState) convertObject(obj *moejs.Object, depth int) (any, bool
 		return arr, true
 	}
 
-	plain, err := isPlainPreviewObject(s.realm, obj, s.objectProto)
-	if err != nil {
-		if isInterruptedErr(err) {
-			s.interrupted = true
-		}
-		return nil, false
-	}
-	if !plain {
+	if !isPlainPreviewObject(obj, s.objectProto) {
 		return nil, false
 	}
 	if _, seen := s.visiting[obj]; seen {

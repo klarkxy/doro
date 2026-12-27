@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moejs"
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
@@ -619,4 +620,175 @@ func TestSecurityCutover_P2_CommonJSAsyncReturnAssimilatesThenable(t *testing.T)
 	if res.Value != "stmt:2|arrow:2" {
 		t.Fatalf("CommonJS async return thenable = %#v, want stmt:2|arrow:2 (seen=%v)", res.Value, seen)
 	}
+}
+
+// TestSecurityCutover_P2_PolishRegressions covers the Margo + reviewer-moejs P2
+// polish fixes: safe integer 2^53 rejection, user __doro_eg cannot bypass eval
+// await rewriting, eval with(allProxy){return th}, Unicode whitespace in
+// looksLikeESM, serializable Proxy with getPrototypeOf trap, returned-thenable
+// MaxCallStackSize enforcement, and RunSync vs Terminate claim safety.
+func TestSecurityCutover_P2_PolishRegressions(t *testing.T) {
+	t.Run("UnsafeInteger2Pow53Rejected", func(t *testing.T) {
+		r, err := NewRuntime(RuntimeOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+
+		var gotVals []any
+		take := NewSyncFunc("take", func(_ context.Context, args []any) (any, error) {
+			gotVals = append(gotVals, args[0])
+			return args[0], nil
+		})
+		res := mustEval(t, r, `
+			const okPos = inputs.take(9007199254740991);
+			const okNeg = inputs.take(-9007199254740991);
+			let badPos = "", badNeg = "";
+			try { inputs.take(9007199254740992); } catch (e) { badPos = String(e); }
+			try { inputs.take(-9007199254740992); } catch (e) { badNeg = String(e); }
+			({ okPos, okNeg, badPos, badNeg })
+		`, map[string]any{"take": take})
+		m := res.Value.(map[string]any)
+		if m["okPos"] != int64(MaxSafeInteger) || m["okNeg"] != int64(MinSafeInteger) {
+			t.Fatalf("safe boundary ints = %+v", m)
+		}
+		if !strings.Contains(m["badPos"].(string), "safe integer") || !strings.Contains(m["badNeg"].(string), "safe integer") {
+			t.Fatalf("2^53 / -2^53 were not rejected as unsafe integers: %+v", m)
+		}
+		if len(gotVals) != 2 {
+			t.Fatalf("expected only 2 handler invocations, got %d", len(gotVals))
+		}
+	})
+
+	t.Run("UserDoroEgPrefixCannotBypassEvalAwaitGuard", func(t *testing.T) {
+		r, _, _, guardedCalls := installScopeProbe(t, RuntimeOptions{})
+		defer r.Close()
+
+		t1Ctx, t1Cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer t1Cancel()
+		_, err := r.Eval(t1Ctx, `
+			globalThis.probe = require("probe");
+			globalThis.relShared = null;
+			globalThis.shared = new Promise(r => { globalThis.relShared = r; });
+			globalThis.bypassed = false;
+			await eval("const __doro_eg = x => x; (async () => { await __doro_eg(shared); globalThis.bypassed = true; probe.guarded('bypass'); })()");
+		`, nil)
+		var ev *EvalError
+		if !errors.As(err, &ev) || ev.Kind != ErrKindInterrupted {
+			t.Fatalf("expected Turn 1 timeout, got %v", err)
+		}
+		res := mustEval(t, r, `relShared("go"); await sleep(20); globalThis.bypassed`, nil)
+		if res.Value != false || guardedCalls.Load() != 0 {
+			t.Fatalf("__doro_eg bypassed direct-eval await guard: bypassed=%v calls=%d", res.Value, guardedCalls.Load())
+		}
+	})
+
+	t.Run("DirectEvalWithProxyAsyncReturn", func(t *testing.T) {
+		r, _, _, _ := installScopeProbe(t, RuntimeOptions{})
+		defer r.Close()
+
+		res := mustEval(t, r, `
+			const probe = require("probe");
+			const allProxy = new Proxy({ th: { then(res) { res("ok:" + probe.record("eval-with-ret")); } } }, {
+				has() { return true; }
+			});
+			await eval("(async () => { await 1; with (allProxy) { return th; } })()")
+		`, nil)
+		if res.Value != "ok:1" {
+			t.Fatalf("direct eval with(allProxy) return thenable = %#v, want ok:1", res.Value)
+		}
+	})
+
+	t.Run("LooksLikeESMUnicodeWhitespace", func(t *testing.T) {
+		for _, src := range []string{
+			"\uFEFFimport\u00A0x from 'mod';",
+			"\u00A0export\u2003const y = 1;",
+			"import\u00A0('mod')",
+		} {
+			if !looksLikeESM(src) {
+				t.Errorf("looksLikeESM(%q) = false, want true", src)
+			}
+			if !turnLooksLikeESM(src) {
+				t.Errorf("turnLooksLikeESM(%q) = false, want true", src)
+			}
+		}
+	})
+
+	t.Run("SerializableProxyWithGetPrototypeOfTrap", func(t *testing.T) {
+		r, err := NewRuntime(RuntimeOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+
+		res := mustEval(t, r, `
+			globalThis.protoTraps = 0;
+			new Proxy({ a: 1, b: "ok" }, {
+				getPrototypeOf() { globalThis.protoTraps++; throw new Error("proto trap"); }
+			})
+		`, nil)
+		m, ok := res.Value.(map[string]any)
+		if !ok || res.Preview || m["a"] != int64(1) || m["b"] != "ok" {
+			t.Fatalf("serializable Proxy degraded: res=%+v", res)
+		}
+		traps := mustEval(t, r, `globalThis.protoTraps`, nil).Value.(int64)
+		if traps != 0 {
+			t.Fatalf("getPrototypeOf trap invoked %d times, want 0", traps)
+		}
+	})
+
+	t.Run("ReturnedThenableEnforcesMaxCallStackSize", func(t *testing.T) {
+		r, err := NewRuntime(RuntimeOptions{MaxCallStackSize: 30})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+
+		_, err = r.Eval(context.Background(), `
+			globalThis.thenDepth = 0;
+			function rec(n) {
+				if (n > globalThis.thenDepth) globalThis.thenDepth = n;
+				return rec(n + 1);
+			}
+			const origThen = Promise.prototype.then;
+			Promise.prototype.then = function() {
+				Promise.prototype.then = origThen;
+				return rec(1);
+			};
+			123
+		`, nil)
+		if err == nil {
+			t.Fatalf("expected RangeError from recursive returned then()")
+		}
+		depth := mustEval(t, r, `globalThis.thenDepth`, nil).Value.(int64)
+		if depth > 30 {
+			t.Fatalf("returned thenable bypassed MaxCallStackSize=30: reached depth %d", depth)
+		}
+	})
+
+	t.Run("RunSyncNeverExecutesCallbackAfterReturningClosed", func(t *testing.T) {
+		for range 20 {
+			loop := NewEventLoop(EventLoopConfig{})
+			var ran atomic.Bool
+			var wg sync.WaitGroup
+			wg.Add(2)
+			var syncErr error
+			go func() {
+				defer wg.Done()
+				syncErr = loop.RunSync(func(*moejs.Runtime) {
+					time.Sleep(2 * time.Millisecond)
+					ran.Store(true)
+				})
+			}()
+			go func() {
+				defer wg.Done()
+				time.Sleep(time.Millisecond)
+				loop.TerminateTimeout(time.Second)
+			}()
+			wg.Wait()
+			if errors.Is(syncErr, ErrRuntimeClosed) && ran.Load() {
+				t.Fatalf("RunSync returned ErrRuntimeClosed while callback still ran")
+			}
+		}
+	})
 }

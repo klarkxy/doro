@@ -70,24 +70,31 @@ func (rw *evalRewriter) guardAwaitText(argSrc string) string {
 	)
 }
 
+func isGeneratedAwaitGuardExpr(expr syntax.Expr) bool {
+	switch c := expr.(type) {
+	case *syntax.MemberExpr:
+		if !c.Computed {
+			return false
+		}
+		objIdent, ok := c.Object.(*syntax.Ident)
+		if !ok || objIdent.Name != "globalThis" {
+			return false
+		}
+		sl, ok := c.Prop.(*syntax.StringLit)
+		return ok && sl.Value == awaitGuardName
+	case *syntax.Ident:
+		// Synthetic non-identifier binding name (cannot occur in user JS source).
+		return c.Name == awaitGuardName
+	}
+	return false
+}
+
 func isAlreadyGuardedAwait(e *syntax.AwaitExpr) bool {
 	call, ok := e.X.(*syntax.CallExpr)
 	if !ok {
 		return false
 	}
-	switch c := call.Callee.(type) {
-	case *syntax.MemberExpr:
-		if c.Computed {
-			if sl, ok := c.Prop.(*syntax.StringLit); ok && sl.Value == awaitGuardName {
-				return true
-			}
-		}
-	case *syntax.Ident:
-		if strings.HasPrefix(c.Name, "__doro_eg") || c.Name == awaitGuardName {
-			return true
-		}
-	}
-	return false
+	return isGeneratedAwaitGuardExpr(call.Callee)
 }
 
 func isDirectEvalCall(e *syntax.CallExpr) bool {
@@ -103,10 +110,10 @@ func isDirectEvalCall(e *syntax.CallExpr) bool {
 			return false
 		}
 	}
-	// Avoid double-wrapping eval(<guard>.rewriteEval(eval, ...)).
+	// Avoid double-wrapping only for our own generated <guard>.rewriteEval(eval, ...).
 	if innerCall, ok := e.Args[0].(*syntax.CallExpr); ok {
 		if mem, ok := innerCall.Callee.(*syntax.MemberExpr); ok && !mem.Computed {
-			if prop, ok := mem.Prop.(*syntax.Ident); ok && prop.Name == "rewriteEval" {
+			if prop, ok := mem.Prop.(*syntax.Ident); ok && prop.Name == "rewriteEval" && isGeneratedAwaitGuardExpr(mem.Object) {
 				return false
 			}
 		}
@@ -114,7 +121,7 @@ func isDirectEvalCall(e *syntax.CallExpr) bool {
 	return true
 }
 
-func evalContainsAwaitOrAsyncReturn(node syntax.Node) bool {
+func evalContainsAwaitOrAsyncReturn(node syntax.Node, inAsync bool) bool {
 	if node == nil {
 		return false
 	}
@@ -131,6 +138,11 @@ func evalContainsAwaitOrAsyncReturn(node syntax.Node) bool {
 			}
 		case *syntax.ForInOfStmt:
 			if s.Of && s.Await {
+				found = true
+				return false
+			}
+		case *syntax.ReturnStmt:
+			if inAsync && s.Result != nil {
 				found = true
 				return false
 			}
@@ -461,7 +473,7 @@ func (rw *evalRewriter) collectStmtEdits(stmt syntax.Stmt, edits *[]textEdit) {
 		rw.collectExprEdits(s.Object, edits)
 		prevInWith, prevWithGuard := rw.inWith, rw.withGuard
 		rw.inWith = true
-		if canWrapWithBody(s.Body) && evalContainsAwaitOrAsyncReturn(s.Body) {
+		if canWrapWithBody(s.Body) && evalContainsAwaitOrAsyncReturn(s.Body, rw.inAsync) {
 			rw.withGuard = true
 			bodyPos, bodyEnd := s.Body.Range()
 			var bodyEdits []textEdit

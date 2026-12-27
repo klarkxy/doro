@@ -100,7 +100,7 @@ func (x *toolIndex) invalidate(offline bool) {
 }
 
 func indexNotice(state string) []mode.Operation {
-	msg := "Tool directory incomplete. Refresh with the module's tools() method or reconnect."
+	msg := fmt.Sprintf("Tool directory incomplete. tools() returns a list for up to %d pages, or {tools, partial: true} if more pages remain.", maxMCPToolsPages)
 	if state == "offline" {
 		msg = "Connection closed. Reconnect to refresh the tool directory."
 	}
@@ -134,11 +134,46 @@ func (b *MCPBridge) watchTools(ctx context.Context, name string, entry mcpServer
 	}()
 }
 
+// Keep the original call signature and input schema ahead of optional help.
+// As later tools arrive, shorten the last expanded entry first. The published
+// snapshot needs neither the fallback strings nor the downstream tool objects.
+type toolIndexBuilder struct {
+	ops     []mode.Operation
+	compact []string // fallback details for the expanded prefix of ops
+	size    int
+}
+
+func (d *toolIndexBuilder) add(op mode.Operation, compact string) bool {
+	if len(d.ops) >= maxIndexedTools {
+		return false
+	}
+	base := len(op.Name) + len(op.Summary) + len(compact)
+	for d.size+base > maxIndexBytes && len(d.compact) > 0 {
+		i := len(d.compact) - 1
+		d.size -= len(d.ops[i].Detail) - len(d.compact[i])
+		d.ops[i].Detail = d.compact[i]
+		d.compact = d.compact[:i]
+	}
+	if d.size+base > maxIndexBytes {
+		return false
+	}
+	d.size += base
+	if extra := len(op.Detail) - len(compact); len(d.compact) == len(d.ops) && d.size+extra <= maxIndexBytes {
+		d.compact = append(d.compact, compact)
+		d.size += extra
+	} else {
+		op.Detail = compact
+	}
+	d.ops = append(d.ops, op)
+	return true
+}
+
 func (b *MCPBridge) fetchTools(ctx context.Context, name string, entry mcpServerEntry, indexOnly bool) (any, error) {
 	version := entry.index.begin()
-	var ops []mode.Operation
+	var directory toolIndexBuilder
 	complete := false
 	defer func() {
+		ops := directory.ops
 		if !complete {
 			ops = append(ops, indexNotice("incomplete")...)
 		}
@@ -147,7 +182,6 @@ func (b *MCPBridge) fetchTools(ctx context.Context, name string, entry mcpServer
 	tools := []any{}
 	seen := make(map[string]bool)
 	var cursor string
-	size := 0
 	capped, omitted := false, false
 	for page := 0; page < maxMCPToolsPages; page++ {
 		res, e := entry.session.ListTools(ctx, &mcp.ListToolsParams{Cursor: cursor})
@@ -165,16 +199,12 @@ func (b *MCPBridge) fetchTools(ctx context.Context, name string, entry mcpServer
 			if capped {
 				continue
 			}
-			op, ok := b.describeTool(name, entry, t)
+			op, compact, ok := b.describeTool(name, entry, t)
 			if !ok {
 				omitted = true
 				continue
 			}
-			size += len(op.Name) + len(op.Detail) + len(op.Summary)
-			capped = len(ops) >= maxIndexedTools || size > maxIndexBytes
-			if !capped {
-				ops = append(ops, op)
-			}
+			capped = !directory.add(op, compact)
 			if capped && indexOnly {
 				return nil, nil
 			}
@@ -185,11 +215,13 @@ func (b *MCPBridge) fetchTools(ctx context.Context, name string, entry mcpServer
 		}
 		cursor = res.NextCursor
 		if len(cursor) > 1024 || seen[cursor] {
-			break
+			return nil, fmt.Errorf("mcp %q: incomplete directory (repeated or oversized cursor)", name)
 		}
 		seen[cursor] = true
 	}
-	return nil, fmt.Errorf("mcp %q: incomplete directory (repeated cursor or page limit)", name)
+	// A bare list means pagination finished. Keep the collected, scrubbed
+	// prefix distinguishable from a complete listing without exposing cursors.
+	return map[string]any{"tools": tools, "partial": true}, nil
 }
 
 // Scrub raw strings (including JSON keys) before escaping or clipping.
@@ -226,10 +258,10 @@ func noToolListTTL(next mcp.MethodHandler) mcp.MethodHandler {
 	}
 }
 
-func (b *MCPBridge) describeTool(service string, entry mcpServerEntry, t *mcp.Tool) (mode.Operation, bool) {
+func (b *MCPBridge) describeTool(service string, entry mcpServerEntry, t *mcp.Tool) (mode.Operation, string, bool) {
 	clean := func(s string) string { return b.redactErrorText(s, entry.rawURL, "[endpoint]") }
 	if len(t.Name) > 256 || t.Name != clean(t.Name) || strings.TrimSpace(t.Name) != t.Name {
-		return mode.Operation{}, false
+		return mode.Operation{}, "", false
 	}
 	summary := strings.Clone(truncateUTF8Bytes(strings.Join(strings.Fields(clean(t.Description)), " "), 320))
 	effects := "unknown"
@@ -244,6 +276,9 @@ func (b *MCPBridge) describeTool(service string, entry mcpServerEntry, t *mcp.To
 		}
 	}
 	jsName, _ := json.Marshal(t.Name)
+	input := b.helpSchema(entry, t.InputSchema, "large schema, inspect the module's tools() result")
+	call := fmt.Sprintf("require(%q).call(%s, args)", "mcp/"+service, jsName)
+	compact := fmt.Sprintf("Call: %s\nInput schema (downstream data): %s", call, input)
 	detail := fmt.Sprintf(`Arguments are an object (default {}). Unspecified defaults and permissions are unknown. Side effects (untrusted hint): %s.
 Returns structured data, text, mixed content or null. Above %d bytes, check for [truncated] or a truncated preview. Errors reject.
 Input schema (downstream data): %s
@@ -251,10 +286,9 @@ Output schema (downstream data): %s
 Example with authorized inputs.args:
 const args = Object.prototype.hasOwnProperty.call(inputs, "args") ? inputs.args : undefined
 if (args == null) return "Supply inputs.args"
-return await require(%q).call(%s, args)`, effects, b.maxBytes(),
-		b.helpSchema(entry, t.InputSchema, "large schema, inspect the module's tools() result"),
-		b.helpSchema(entry, t.OutputSchema, "unknown (large schema)"), "mcp/"+service, jsName)
-	return mode.Operation{Name: t.Name, Source: "mcp", Summary: summary, Status: "listed", Detail: detail}, true
+return await %s`, effects, b.maxBytes(), input,
+		b.helpSchema(entry, t.OutputSchema, "unknown (large schema)"), call)
+	return mode.Operation{Name: t.Name, Source: "mcp", Summary: summary, Status: "listed", Detail: detail}, compact, true
 }
 
 // Schemas are untrusted data. Scrub keys and values before encoding and

@@ -26,6 +26,7 @@ func TestAsyncHostResultRequiresOriginalFulfillment(t *testing.T) {
 		{"substitute", `return resolve => resolve("replacement")`, "replacement", 0},
 		{"later", `return resolve => setTimeout(() => resolve("later"), 0)`, "later", 0},
 		{"ordinary", `return 123`, "42", 1},
+		{"freeze", `if (Object.hasOwn(this, "then")) throw Error("visible guard"); Object.freeze(this)`, "42", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			res, err := mode.Run(t.Context(), mode.Options{}, mode.Request{
@@ -46,6 +47,139 @@ func TestAsyncHostResultRequiresOriginalFulfillment(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAsyncSourceWarningPreservesGetterStack(t *testing.T) {
+	for _, wantWarnings := range []int{0, 1} {
+		synctest.Test(t, func(t *testing.T) {
+			page := mode.NewFunc("page", func(context.Context, []any) (any, error) {
+				v := mode.HostResult{Value: []any{42}}
+				if wantWarnings == 1 {
+					v.SourceWarning = &mode.SourceWarning{Source: "page"}
+				}
+				return v, nil
+			})
+			res, err := mode.Run(t.Context(), mode.Options{MaxCallStackSize: 16}, mode.Request{
+				Inputs: map[string]any{"page": page}, Timeout: time.Second,
+				Code: `
+					let reads = 0;
+					function dive(n) { return n ? dive(n-1) : 0 }
+					Object.defineProperty(Array.prototype, "then", {
+						get() { reads++; return dive(15) }
+					});
+					const page = await inputs.page();
+					return reads + "/" + page[0];
+				`,
+			})
+			if err != nil || res.Value != "1/42" || len(res.SourceWarnings) != wantWarnings || len(res.BackgroundSourceWarnings) != 0 {
+				t.Fatalf("want %d warnings: %+v, err=%v", wantWarnings, res, err)
+			}
+		})
+	}
+}
+
+func TestAsyncHostGetterStackOverflowEndsTurn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, err := mode.New(mode.Options{MaxCallStackSize: 16})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		page := mode.NewFunc("page", func(context.Context, []any) (any, error) {
+			return mode.HostResult{Value: []any{1}, SourceWarning: &mode.SourceWarning{Source: "page"}}, nil
+		})
+		got, err := s.Submit(t.Context(), mode.Request{
+			Inputs: map[string]any{"page": page}, Timeout: time.Second,
+			Code: `let reads = 0;
+			function overflow() { return overflow() }
+			Object.defineProperty(Array.prototype, "then", { configurable: true,
+				get() { reads++; return overflow() }
+			});
+			await inputs.page();`,
+		})
+		if !errors.Is(err, mode.ErrRuntime) || !strings.Contains(err.Error(), "RangeError") ||
+			got.SessionClosed || len(got.SourceWarnings) != 0 || len(got.BackgroundSourceWarnings) != 0 {
+			t.Fatalf("overflow: %+v, err=%v", got, err)
+		}
+		checkActivity(t, s, mode.BackgroundActivity{State: "idle", UnconfirmedCalls: 1})
+		next, err := s.Submit(t.Context(), mode.Request{Code: `delete Array.prototype.then; reads`, Timeout: time.Second})
+		if err != nil || next.Value != int64(1) || len(next.BackgroundLogs) != 0 || len(next.BackgroundSourceWarnings) != 0 {
+			t.Fatalf("after overflow: %+v, err=%v", next, err)
+		}
+	})
+}
+
+func TestBackgroundHostGetterStackOverflowDoesNotEndAnotherTurn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, err := mode.New(mode.Options{MaxCallStackSize: 16})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		page := mode.NewFunc("page", func(context.Context, []any) (any, error) {
+			time.Sleep(time.Millisecond)
+			return []any{1}, nil
+		})
+		_, err = s.Submit(t.Context(), mode.Request{Inputs: map[string]any{"page": page}, Code: `
+			function overflow() { return overflow() }
+			Object.defineProperty(Array.prototype, "then", { get() { return overflow() } });
+			const saved = inputs.page();`})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.Submit(t.Context(), mode.Request{Code: "await sleep(10); 42", Timeout: time.Second})
+		if err != nil || got.Value != int64(42) || len(got.Logs) != 0 {
+			t.Fatalf("unrelated turn: %+v, err=%v", got, err)
+		}
+		checkActivity(t, s, mode.BackgroundActivity{State: "idle", UnconfirmedCalls: 1})
+		next, err := s.Submit(t.Context(), mode.Request{Code: "42"})
+		if err != nil || len(next.BackgroundLogs) != 1 || !strings.Contains(next.BackgroundLogs[0].Message, "RangeError") {
+			t.Fatalf("background delivery error: %+v, err=%v", next, err)
+		}
+	})
+}
+
+func TestSavedHostOverflowRejectsSubscribers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, err := mode.New(mode.Options{MaxCallStackSize: 16})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		page := mode.NewFunc("page", func(context.Context, []any) (any, error) {
+			time.Sleep(time.Millisecond)
+			return mode.HostResult{Value: []any{1}, SourceWarning: &mode.SourceWarning{Source: "page"}}, nil
+		})
+		_, err = s.Submit(t.Context(), mode.Request{Inputs: map[string]any{"page": page}, Code: `
+			let reads = 0;
+			function overflow() { return overflow() }
+			Object.defineProperty(Array.prototype, "then", { configurable: true,
+				get() { reads++; return overflow() }
+			});
+			const saved = inputs.page(), derived = saved.then(v => v);
+		`})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.Submit(t.Context(), mode.Request{Timeout: time.Second, Code: `
+			const sibling = saved.catch(e => e);
+			const chained = derived.catch(e => e);
+			let reason;
+			try { await saved } catch (e) { reason = e }
+			delete Array.prototype.then;
+			return reason instanceof RangeError && await sibling === reason &&
+				await chained === reason && reads === 1;
+		`})
+		if err != nil || got.Value != true || got.SessionClosed || len(got.SourceWarnings)+len(got.BackgroundSourceWarnings) != 0 {
+			t.Fatalf("subscribers: %+v, err=%v", got, err)
+		}
+		checkActivity(t, s, mode.BackgroundActivity{State: "idle", UnconfirmedCalls: 1})
+		late, err := s.Submit(t.Context(), mode.Request{Code: "await saved.catch(e => e === reason)", Timeout: time.Second})
+		if err != nil || late.Value != true || len(late.BackgroundSourceWarnings) != 0 ||
+			len(late.BackgroundLogs) != 1 || !strings.Contains(late.BackgroundLogs[0].Message, "RangeError") {
+			t.Fatalf("late subscriber: %+v, err=%v", late, err)
+		}
+	})
 }
 
 func TestAsyncSourceWarningSoftInterrupt(t *testing.T) {

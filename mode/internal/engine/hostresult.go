@@ -3,6 +3,7 @@ package engine
 import (
 	"fmt"
 	"math"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -104,22 +105,40 @@ func prepareHostResult(value any, limits InputLimits, name string) (preparedValu
 	return pv, &warning, nil
 }
 
-// Check extensions as well as the immutable set of original names. Inspect
-// descriptors without invoking getters or Proxy traps. Fail closed if the
-// prototype chain cannot be inspected within the normal depth bound.
+// Check for presence only. Even requesting a descriptor for a lazy Error.stack
+// makes goja format the stack and read user-defined name and message getters.
 func (r *Runtime) reservedArrayProperty(vm *goja.Runtime, name string) bool {
-	if r.arrayReserved[name] {
+	if r.arrayReserved[name] || r.hasOwnProperty == nil {
 		return true
 	}
+	key := vm.ToValue(name)
 	for p, depth := r.arrayProto, 0; p != nil; p, depth = p.Prototype(), depth+1 {
-		if depth >= DefaultMaxInputDepth {
+		if depth >= DefaultMaxInputDepth || isJSProxy(p) || hasGoMapMethod(p, name) {
 			return true
 		}
-		if info := r.safeOwnPropDesc(vm, p, name); info.readErr != nil || info.exists {
+		if own, err := safeCallCallable(r.hasOwnProperty, p, key); err != nil || own.ToBoolean() {
 			return true
 		}
 	}
 	return false
+}
+
+// Goja's reflected maps check only keys in hasOwnProperty, but expose
+// methods from the pointer type even for a map passed by value. Inspect
+// the type without exporting the object or materializing JS descriptors.
+func hasGoMapMethod(obj *goja.Object, name string) bool {
+	t := obj.ExportType()
+	if t == nil {
+		return false
+	}
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t.Kind() != reflect.Map || t.Name() == "" {
+		return false
+	}
+	_, ok := reflect.PointerTo(t).MethodByName(name)
+	return ok
 }
 
 // Synchronous calls deliver on return. Async calls pass a nil warning here
@@ -144,22 +163,127 @@ func (r *Runtime) deliverHostResult(vm *goja.Runtime, scope *evalScope, pv prepa
 	return value, nil
 }
 
-// resolve can run all awaiting JS, including sendOutcome, before returning
-// to Go. Keep a JS frame active to inspect *this* Promise before reactions
-// run. A throwing then getter rejects it, a callable then starts assimilation
-// and may deliver something entirely different. Neither confirms this value.
-func (r *Runtime) resolveHostResult(vm *goja.Runtime, scope *evalScope, promise *goja.Promise, resolve func(any) error, value goja.Value, warning *SourceWarning) {
-	if warning == nil {
-		_ = resolve(value)
-		return
+// The functions returned by vm.NewPromise drain all reactions before they
+// return to Go. Capture the same native resolvers via the original Promise
+// constructor so we can confirm delivery before a reaction can end the turn.
+type hostPromise struct {
+	promise         *goja.Promise
+	resolve, reject func(goja.FunctionCall) goja.Value
+}
+
+func (r *Runtime) newHostPromise(vm *goja.Runtime) hostPromise {
+	var p hostPromise
+	obj, err := vm.New(r.promiseCtor, vm.ToValue(func(c goja.FunctionCall) goja.Value {
+		p.resolve = c.Argument(0).Export().(func(goja.FunctionCall) goja.Value)
+		p.reject = c.Argument(1).Export().(func(goja.FunctionCall) goja.Value)
+		return goja.Undefined()
+	}))
+	if err != nil {
+		panic(err)
 	}
-	deliver := vm.ToValue(func(goja.FunctionCall) goja.Value {
-		if err := resolve(value); err == nil && promise.State() == goja.PromiseStateFulfilled && promise.Result().SameAs(value) {
+	p.promise = nativePromise(obj)
+	return p
+}
+
+// Goja consumes both resolvers before reading then. A stack overflow would
+// escape its exception handler and strand every subscriber. On fresh host
+// objects only, intercept that one lookup and turn overflow into a JS throw
+// inside the resolver. Remove the guard before any user code sees the object;
+// an own then from the data-only payload never needs guarding.
+func (r *Runtime) resolveHostValue(vm *goja.Runtime, p hostPromise, c goja.FunctionCall) (overflow *goja.StackOverflowError) {
+	obj, ok := c.Argument(0).(*goja.Object)
+	if !ok {
+		p.resolve(c)
+		return nil
+	}
+	own, err := r.hasOwnProperty(obj, vm.ToValue("then"))
+	if err != nil {
+		panic(err)
+	}
+	if own.ToBoolean() {
+		p.resolve(c)
+		return nil
+	}
+	get := vm.ToValue(func(goja.FunctionCall) goja.Value {
+		if err := obj.Delete("then"); err != nil {
+			panic(err)
+		}
+		defer func() {
+			if rec := recover(); rec != nil {
+				stack, ok := rec.(*goja.StackOverflowError)
+				if !ok {
+					panic(rec)
+				}
+				overflow = stack
+				reason, err := vm.New(r.rangeErrorCtor, vm.ToValue("Maximum call stack size exceeded"))
+				if err != nil {
+					panic(err)
+				}
+				panic(reason)
+			}
+		}()
+		// Restore goja's stacks before constructing the rejection reason.
+		var then goja.Value
+		if ex := vm.Try(func() { then = obj.Get("then") }); ex != nil {
+			panic(ex)
+		}
+		return then
+	})
+	if err := obj.DefineAccessorProperty("then", get, nil, goja.FLAG_TRUE, goja.FLAG_FALSE); err != nil {
+		panic(err)
+	}
+	p.resolve(c)
+	return overflow
+}
+
+// A native entry point gives goja one outer job drain without adding JS
+// frames to the then getter. Only the resolver reads then. A throwing
+// getter rejects the call and a callable then starts adoption, neither
+// of which confirms that the original host value reached the caller.
+func (r *Runtime) settleHostPromise(vm *goja.Runtime, scope *evalScope, p hostPromise, value goja.Value, rejected bool, warning *SourceWarning) {
+	id := r.loop.CurrentExecScope()
+	delivered := false
+	deliver, _ := goja.AssertFunction(vm.ToValue(func(c goja.FunctionCall) goja.Value {
+		var overflow *goja.StackOverflowError
+		if rejected {
+			p.reject(c)
+		} else {
+			overflow = r.resolveHostValue(vm, p, c)
+		}
+		delivered = true
+		if !r.loop.finishHostCall(id, overflow == nil) {
+			return goja.Undefined()
+		}
+		if overflow != nil {
+			// Report this VM error once, even for a detached, unhandled call.
+			delete(r.rejectionTracker, p.promise)
+			r.reportHostDeliveryError(scope, id, overflow)
+		} else if warning != nil &&
+			p.promise.State() == goja.PromiseStateFulfilled && p.promise.Result().SameAs(value) {
 			r.routeSourceWarning(scope, *warning)
 		}
 		return goja.Undefined()
-	})
-	_, _ = r.withDeliveryFrame(goja.Undefined(), deliver)
+	}))
+	if _, err := deliver(goja.Undefined(), value); err != nil {
+		if delivered {
+			// The resolver returned. A later reaction failed in the drain.
+			panic(err)
+		}
+		if r.loop.finishHostCall(id, false) {
+			r.reportHostDeliveryError(scope, id, err)
+		}
+	}
+}
+
+func (r *Runtime) reportHostDeliveryError(scope *evalScope, id int64, err error) {
+	if scope != nil && !scope.outcomeSent.Load() {
+		scope.commitRuntimeError(err)
+	} else if r.onConsole != nil && !r.loop.IsClosing() {
+		r.onConsole(ConsoleEntry{
+			Level: "error", Scope: id, Background: true,
+			Message: "host delivery failed: " + r.mapRuntimeError("<host>", err).Error(),
+		})
+	}
 }
 
 // Return false only for work that outlived its foreground response.

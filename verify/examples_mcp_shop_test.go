@@ -15,10 +15,33 @@ import (
 
 const shopDeclaration = "shopctl=金额格式化 format currency"
 
+// Unix PATH has no escape for ':'. If GOTMPDIR is unsuitable, try the
+// system temp directory, then the Unix default if TMPDIR also has a colon.
+func shopctlDir(t *testing.T, dir string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" || !strings.ContainsRune(dir, os.PathListSeparator) {
+		return dir
+	}
+	root := os.TempDir()
+	if !filepath.IsAbs(root) || strings.ContainsRune(root, os.PathListSeparator) {
+		root = "/tmp"
+	}
+	safe, err := os.MkdirTemp(root, "doro-shopctl-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(safe); err != nil {
+			t.Error(err)
+		}
+	})
+	return safe
+}
+
 // Build the real cents command used by verify/eval, outside the workspace.
 func buildShopctl(t *testing.T) string {
 	t.Helper()
-	dir := t.TempDir()
+	dir := shopctlDir(t, t.TempDir())
 	exe := filepath.Join(dir, "shopctl")
 	if runtime.GOOS == "windows" {
 		exe += ".exe"
@@ -37,11 +60,19 @@ func buildShopctl(t *testing.T) string {
 // Only the child sees this PATH. Record actual argv, including startup probes.
 func (ws *exampleWorkspace) useShopctl(t *testing.T, dir string) func(...string) {
 	t.Helper()
+	// Startup LookPath and the window's exec.run both use filepath.SplitList.
+	path := dir
+	if runtime.GOOS == "windows" && strings.ContainsRune(dir, os.PathListSeparator) {
+		path = `"` + dir + `"`
+	}
+	if dirs := filepath.SplitList(path); len(dirs) != 1 || dirs[0] != dir || !filepath.IsAbs(dir) {
+		t.Fatalf("shopctl needs a single absolute PATH entry, got %q", path)
+	}
 	trace := filepath.Join(t.TempDir(), "calls.jsonl")
 	if err := os.WriteFile(trace, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	ws.env = append(ws.env, "PATH="+dir, "PATHEXT=.EXE", "DORO_VERIFY_SHOPCTL_TRACE="+trace)
+	ws.env = append(ws.env, "PATH="+path, "PATHEXT=.EXE", "NoDefaultCurrentDirectoryInExePath=1", "DORO_VERIFY_SHOPCTL_TRACE="+trace)
 	return func(want ...string) {
 		t.Helper()
 		raw, err := os.ReadFile(trace)
@@ -63,6 +94,24 @@ func TestExamplesMCPShop(t *testing.T) {
 	dir := buildShopctl(t)
 	t.Run("checkout", func(t *testing.T) { testCheckout(t, dir) })
 	t.Run("boundaries", func(t *testing.T) { testShopBoundaries(t, dir) })
+	t.Run("path_separator", func(t *testing.T) {
+		// Put a real executable behind the same lookup and invocation as checkout.
+		candidate := filepath.Join(t.TempDir(), "shop"+string(os.PathListSeparator)+" bin")
+		bin := shopctlDir(t, candidate)
+		if err := os.CopyFS(bin, os.DirFS(dir)); err != nil {
+			t.Fatal(err)
+		}
+		ws := newExampleWorkspace(t, "mcp")
+		checkCLI := ws.useShopctl(t, bin)
+		m := ws.startMCP(t, "--preset", "coding", "--cli", shopDeclaration)
+		m.checkSummary("cli/shopctl", "金额格式化")
+		checkCLI()
+		out := m.call("", `(await require("exec").run("shopctl", ["cents", "450"])).stdout`, nil)
+		if out.Status != "completed" || out.Result != "4.50" || !out.SessionClosed {
+			t.Fatalf("shopctl lookup with PATH separator: %+v", out)
+		}
+		checkCLI("450")
+	})
 }
 
 func testCheckout(t *testing.T, dir string) {
@@ -210,7 +259,9 @@ func testShopBoundaries(t *testing.T, dir string) {
 
 	t.Run("missing_executable", func(t *testing.T) {
 		// A different workspace has an empty PATH but a trusted declaration.
-		m := newExampleWorkspace(t, "mcp").startMCP(t, "--preset", "coding", "--cli", shopDeclaration)
+		missing := newExampleWorkspace(t, "mcp")
+		missing.env = append(missing.env, "PATH=", "NoDefaultCurrentDirectoryInExePath=1")
+		m := missing.startMCP(t, "--preset", "coding", "--cli", shopDeclaration)
 		if strings.Contains(m.description+m.instructions, "shopctl") {
 			t.Fatal("missing program advertised before first call")
 		}

@@ -458,6 +458,14 @@ func TestManager_ReaperShutdownRetryKeepsVMVisible(t *testing.T) {
 	if st := mgr.Stats(); st.ArchivedSessions != 1 || st.HotVMs != 0 || !vm.Closed() || attempts != 2 {
 		t.Fatalf("failed to account for shutdown retry: attempts=%d stats=%+v", attempts, st)
 	}
+	snap, ok := mgr.Get(key)
+	list := mgr.List()
+	status, err := mgr.SessionControl(key).Status()
+	if !ok || snap.State != host.StateArchived || snap.VMID != "" || snap.LastArchive == nil ||
+		len(list) != 1 || list[0].State != host.StateArchived || list[0].VMID != "" ||
+		err != nil || status.State != host.StateArchived || status.VMID != "" || !status.HasArchive {
+		t.Fatalf("shutdown retry not published: get=%+v list=%+v status=%+v err=%v", snap, list, status, err)
+	}
 }
 
 func TestManager_RetryBuilderCleanup(t *testing.T) {

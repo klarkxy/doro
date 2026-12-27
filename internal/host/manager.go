@@ -694,8 +694,8 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 	default:
 		if postArchive != nil {
 			archCtx, cancelArch := m.deriveRunContext(ctx)
+			defer cancelArch()
 			_, _, _ = m.finishArchive(archCtx, *postArchive)
-			cancelArch()
 		}
 	}
 
@@ -896,8 +896,8 @@ func (m *Manager) Archive(ctx context.Context, key SessionKey, reason ArchiveRea
 		}
 
 		archCtx, cancelArch := m.deriveRunContext(ctx)
+		defer cancelArch()
 		finalSnap, _, archErr := m.finishArchive(archCtx, work)
-		cancelArch()
 		return finalSnap, archErr
 	}
 }
@@ -1306,8 +1306,21 @@ func (m *Manager) SweepIdle(ctx context.Context) int {
 	archCtx, cancelArch := m.deriveRunContext(ctx)
 	defer cancelArch()
 
+	// finishArchive releases its own claim even on panic. Roll back the
+	// remaining claims if a callback unwinds the sweep.
+	defer func() {
+		if len(victims) != 0 {
+			m.withLock(func() {
+				for _, w := range victims {
+					w.session.finishOpLocked()
+				}
+			})
+		}
+	}()
 	demoted := 0
-	for _, w := range victims {
+	for len(victims) > 0 {
+		w := victims[0]
+		victims = victims[1:]
 		if _, retired, _ := m.finishArchive(archCtx, w); retired {
 			demoted++
 		}

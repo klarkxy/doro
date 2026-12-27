@@ -141,15 +141,29 @@ go test -count=1 -v ./verify -run '^TestExamplesMCP$'
 省略 `session` 会创建一次性窗口，读不到原窗口的 `quote`。宿主会验证这些分支，
 最后调用 `await session.close()`，关闭本地进程和服务并删除临时目录。
 
+启动时的摘要会同时出现在 `run_code` 描述与 MCP Instructions 中。可以单独复现服务离线的情形。
+
+```sh
+go test -count=1 -v ./verify -run '^TestExamplesMCPOffline$'
+```
+
+宿主在生成摘要后关闭库存服务。脚本在 `tools()` 核对参数时停止，后续搜索返回
+`partial: true`，旧操作不再标为 `listed`。业务调用仍为零，测试结束自动清理。
+
+**继续开小票。** [组合示例](mcp/README.md)在同一组服务上增加本地 CommonJS 模块和显式登记的
+`shopctl`，先按用途搜索，再点名命令复算。运行 `go test -count=1 -v ./verify -run '^TestExamplesMCPShop$'`，
+应看到 `9.75` 和 `13.00`，另有未登记、只读和工作区隔离对照。
+
 ## 由宿主驱动的其他示例
 
-前三例由 Go 宿主直接提供能力，无需 CLI 预设。回执测试会自行启用 `coding`。
+前四例由 Go 宿主直接提供能力，无需 CLI 预设。回执测试会自行启用 `coding`。
 在仓库根目录运行表内的回归命令，测试结束自动清理。
 
 | 场景 | 回归命令 | 观察重点 |
 | --- | --- | --- |
 | [只读审查对照](review/README.md) | `go test -count=1 ./examples/review` | 比较 Go 与窗口结果，区分截断、缺页和读取失败 |
 | [换参复用](articles/README.md) | `go test -count=1 ./examples/articles` | 同一程序换文章和词表，首名从 pine 3 换为 sand 2 |
+| [显式热重载](articles/README.md) | `go test -count=1 -v ./examples/articles -run '^TestExplicitReload$'` | 支持 #157 时检查 `require.reload("adjacent")` 只替换本窗口的模块实例。缺少来源接口时显示 `SKIP` |
 | [文章分析与复查](discovery/README.md) | `go test -count=1 ./examples/discovery` | 发现模块后读取文章，下一轮复查无需重读 |
 | [回执处理和归档恢复](../integrations/README.md#run-the-receipt-examples) | `go test -count=1 -v ./verify -run '^TestDoroModeReceipts$'` | 重启后先收到 `session_archived`，恢复并重算得 32 |
 
@@ -161,5 +175,5 @@ go test -count=1 -v ./verify -run '^TestExamples'
 
 此命令覆盖基础脚本、目录统计、批量命令和命名 MCP 窗口。其他宿主示例见上表。
 回归入口会构建本地二进制，把示例复制到空的临时工作区，隔离用户目录与 doro 环境变量，
-并让示例进程的 `PATH` 只指向空目录，检查实际输出和失败分支。测试结束自动清理。
+示例进程的 `PATH` 只指向空目录或仅含 `shopctl` 的临时目录。测试检查实际输出和失败分支，结束后自动清理。
 要强制 Go 离线解析依赖，可在当前进程设置 `GOPROXY=off`。

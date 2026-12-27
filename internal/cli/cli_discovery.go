@@ -2,7 +2,6 @@ package cli
 
 import (
 	"fmt"
-	"os/exec"
 	"regexp"
 	"slices"
 	"strings"
@@ -86,14 +85,15 @@ func addCLIMetadata(reg *mode.StaticRegistry, flags CommonFlags, scrubber *prese
 	}
 	var ops []mode.Operation
 	for _, d := range flags.CLI {
-		// A single startup lookup per explicit name. Never enumerate PATH or run
-		// the program. Window state can change, so availability is not guaranteed.
-		status := "on_path"
-		if _, err := exec.LookPath(d.Command); err != nil {
-			status = "not_found"
-		}
+		// Keep secret-bearing names out of both PATH probes and the catalog.
 		if scrubber.Redact(d.Command) != d.Command {
 			continue
+		}
+		// A single startup lookup per public name. Never enumerate PATH or run
+		// the program. Window state can change, so availability is not guaranteed.
+		status := "on_path"
+		if !preset.CommandOnStartupPath(d.Command) {
+			status = "not_found"
 		}
 		op := mode.Operation{Source: "cli", Name: d.Command, Summary: scrubber.Redact(d.Description), Priority: d.Priority, Status: status}
 		for _, key := range append(slices.Clone(d.Aliases), d.Keywords...) {

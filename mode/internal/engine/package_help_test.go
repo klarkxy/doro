@@ -392,3 +392,51 @@ func TestPackageHelpRequiresOriginalRegistration(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadedPackageHelpAvoidsDescriptorSetters(t *testing.T) {
+	reg := modules.NewStaticRegistry(nil)
+	if err := reg.RegisterSource("/node_modules/number.js", []byte("module.exports = 42")); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RegisterSource("/node_modules/object.js", []byte(`
+		module.exports = {
+			n: 1,
+			get lazy() { hits++ },
+			set write(v) { hits++ },
+			get both() { hits++ },
+			set both(v) { hits++ }
+		};
+		Object.setPrototypeOf(module.exports, new Proxy({}, {
+			get() { hits++ }, getOwnPropertyDescriptor() { hits++ }
+		}));
+	`)); err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got := mustEval(t, r, `
+		(() => {
+			globalThis.hits = 0;
+			require("number");
+			require("object");
+			const fields = ["value", "writable", "get", "set", "enumerable", "configurable"];
+			const hook = Object.create(null);
+			hook.configurable = true;
+			hook.set = () => { hits++ };
+			for (const field of fields) Object.defineProperty(Object.prototype, field, hook);
+			try {
+				return [help("number"), help("object"), hits].join("|");
+			} finally {
+				for (const field of fields) delete Object.prototype[field];
+			}
+		})()
+	`, nil).Value.(string)
+	for _, want := range []string{"loaded): number|", "n: number", "lazy: [Getter]", "write: [Setter]", "both: [Getter/Setter]", "|0"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in package help and hook count: %s", want, got)
+		}
+	}
+}

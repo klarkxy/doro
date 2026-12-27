@@ -573,15 +573,6 @@ func (w *Window) getActiveEmit() func(tui.WindowEvent) error {
 	return w.activeEmit
 }
 
-func (w *Window) cancelActiveSubmit() {
-	w.activeMu.RLock()
-	cancel := w.activeCancel
-	w.activeMu.RUnlock()
-	if cancel != nil {
-		cancel()
-	}
-}
-
 func (w *Window) setActiveToolCallID(id string) string {
 	w.activeMu.Lock()
 	prev := w.activeToolCallID
@@ -590,24 +581,12 @@ func (w *Window) setActiveToolCallID(id string) string {
 	return prev
 }
 
-func (w *Window) getActiveToolCallID() string {
-	w.activeMu.RLock()
-	defer w.activeMu.RUnlock()
-	return w.activeToolCallID
-}
-
 func (w *Window) setActiveExecDone(ch <-chan struct{}) <-chan struct{} {
 	w.activeMu.Lock()
 	prev := w.activeExecDone
 	w.activeExecDone = ch
 	w.activeMu.Unlock()
 	return prev
-}
-
-func (w *Window) getActiveExecDone() <-chan struct{} {
-	w.activeMu.RLock()
-	defer w.activeMu.RUnlock()
-	return w.activeExecDone
 }
 
 func (w *Window) markActiveTurnUsedDoroAsk() {
@@ -1201,9 +1180,17 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		if depth < 1 {
 			depth = 1
 		}
+		// BorrowFloor can detach this callback during the read. Capture the
+		// owning submit and tool together while this borrow is still live.
+		w.activeMu.RLock()
+		cancel, execDone, callID := w.activeCancel, w.activeExecDone, w.activeToolCallID
+		w.activeMu.RUnlock()
+		if err := floorCtx.Err(); err != nil {
+			return nil, err
+		}
 		reply, err := u.asker(floorCtx, UserAskRequest{
 			SessionID:  sid,
-			ToolCallID: w.getActiveToolCallID(),
+			ToolCallID: callID,
 			FromActor:  fromActor,
 			FloorDepth: depth,
 			Question:   question,
@@ -1211,11 +1198,21 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		})
 		if err != nil {
 			if errors.Is(err, tui.ErrInterrupted) {
-				interruptedExec = w.getActiveExecDone()
-				// Cancel the outer evaluation before an inner tool can finish
-				// unwinding and deliver a rejection to its caller.
-				w.cancelActiveSubmit()
-				sess.InterruptAll()
+				interruptedExec = execDone
+				if cancel != nil {
+					// This cancels the outer evaluation and its children. The
+					// session slot may already be reused when cancel returns.
+					cancel()
+				} else {
+					// A direct Session.Submit has no window cancel function.
+					// Its root TurnEventEnd takes w.mu before releasing the
+					// slot, so it cannot be replaced between check and signal.
+					w.mu.RLock()
+					if w.sess == sess && floorCtx.Err() == nil {
+						sess.InterruptAll()
+					}
+					w.mu.RUnlock()
+				}
 				return nil, context.Canceled
 			}
 			return nil, err

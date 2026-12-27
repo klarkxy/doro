@@ -835,16 +835,51 @@ func TestMergePreservedHistoryPrefix_SurvivesThinkingPruning(t *testing.T) {
 	}
 
 	merged := mergePreservedHistoryPrefix(rawLoaded, current)
-	// Turn 1: pruned thinking must NOT be resurrected, while foreign BlockProvider is restored.
+	// Turn 1: pruned thinking must NOT be resurrected, while foreign BlockProvider is restored in-place before text.
 	if merged[1].ThinkingContent() != "" {
 		t.Fatalf("pruned thinking should not be resurrected, got %q", merged[1].ThinkingContent())
 	}
-	if len(merged[1].ProviderPayloadsFor(llm.ProtocolAnthropic)) != 1 {
-		t.Fatalf("foreign BlockProvider on pruned message should be preserved: %+v", merged[1].Blocks)
+	if len(merged[1].Blocks) != 2 || merged[1].Blocks[0].Type != llm.BlockProvider || merged[1].Blocks[1].Type != llm.BlockText {
+		t.Fatalf("foreign BlockProvider on pruned message should be restored in-place before text: %+v", merged[1].Blocks)
 	}
 	// Turn 2: subsequent unchanged prefix message MUST still recover its Anthropic signature & BlockProvider.
 	if len(merged[3].ProviderPayloadsFor(llm.ProtocolAnthropic)) != 1 || merged[3].Blocks[0].Thinking.Signature != "sig-2" {
 		t.Fatalf("subsequent turn's Anthropic payloads were lost after earlier thinking prune: %+v", merged[3].Blocks)
+	}
+
+	// OpenAI Responses message with thinking pruned must preserve reasoning, message_meta, and function_call_meta in-place.
+	respReasoning := llm.ProviderBlock(llm.ProtocolOpenAIResponses, "reasoning", json.RawMessage(`{"id":"rs_1","type":"reasoning","summary":[],"encrypted_content":"enc_keep"}`))
+	respMsgMeta := llm.ProviderBlock(llm.ProtocolOpenAIResponses, "message_meta", json.RawMessage(`{"item_id":"msg_1","phase":"commentary"}`))
+	respFCMeta := llm.ProviderBlock(llm.ProtocolOpenAIResponses, "function_call_meta", json.RawMessage(`{"item_id":"fc_1","call_id":"call_1"}`))
+	tcBlock := llm.ToolCallBlock(llm.ToolCall{ID: "call_1", Name: "run_code", Arguments: json.RawMessage(`{"code":"1"}`)})
+	rawResp := []llm.Message{
+		llm.TextMessage(llm.RoleUser, "run"),
+		llm.BlocksMessage(llm.RoleAssistant,
+			llm.ThinkingContentBlock("pruned thought", "", llm.ProtocolOpenAIResponses),
+			respReasoning,
+			llm.TextBlock("checking"),
+			respMsgMeta,
+			tcBlock,
+			respFCMeta,
+		),
+	}
+	curResp := []llm.Message{
+		llm.TextMessage(llm.RoleUser, "run"),
+		llm.BlocksMessage(llm.RoleAssistant,
+			llm.TextBlock("checking"),
+			tcBlock,
+		),
+		llm.ToolResultMessage("call_1", "run_code", "1", false),
+	}
+	mergedResp := mergePreservedHistoryPrefix(rawResp, curResp)
+	gotBlocks := mergedResp[1].Blocks
+	if len(gotBlocks) != 5 ||
+		gotBlocks[0].Type != llm.BlockProvider || gotBlocks[0].Provider.Kind != "reasoning" ||
+		gotBlocks[1].Type != llm.BlockText || gotBlocks[1].Text != "checking" ||
+		gotBlocks[2].Type != llm.BlockProvider || gotBlocks[2].Provider.Kind != "message_meta" ||
+		gotBlocks[3].Type != llm.BlockToolCall ||
+		gotBlocks[4].Type != llm.BlockProvider || gotBlocks[4].Provider.Kind != "function_call_meta" {
+		t.Fatalf("Responses BlockProvider order corrupted after thinking prune: %+v", gotBlocks)
 	}
 }
 

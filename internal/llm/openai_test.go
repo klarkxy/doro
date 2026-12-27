@@ -756,10 +756,10 @@ func TestOpenAICompatSwitchesAndEffortMapping(t *testing.T) {
 		}
 	})
 
-	t.Run("EffortOff and EffortHigh on gpt-4o and namespaced openai/gpt-4o or o1/gpt-4o behave identically", func(t *testing.T) {
+	t.Run("EffortOff and EffortHigh on gpt-4o and official openai/gpt-4o behave identically while non-official o1/gpt-4o stays unknown", func(t *testing.T) {
 		handler := NewMockHandler(okStep, okStep, okStep)
 		client, _ := newOpenAITestClient(t, handler, "sk-4o")
-		for _, m := range []string{"gpt-4o", "openai/gpt-4o", "o1/gpt-4o"} {
+		for _, m := range []string{"gpt-4o", "openai/gpt-4o"} {
 			if _, err := client.Stream(context.Background(), Request{
 				Model:    m,
 				Effort:   EffortOff,
@@ -767,7 +767,7 @@ func TestOpenAICompatSwitchesAndEffortMapping(t *testing.T) {
 			}, nil); err != nil {
 				t.Fatalf("Stream(%s, EffortOff) failed: %v", m, err)
 			}
-			// Active effort on known non-reasoning model (bare or namespaced) must be rejected locally.
+			// Active effort on known non-reasoning model (bare or official openai/) must be rejected locally.
 			if _, err := client.Stream(context.Background(), Request{
 				Model:    m,
 				Effort:   EffortHigh,
@@ -782,6 +782,19 @@ func TestOpenAICompatSwitchesAndEffortMapping(t *testing.T) {
 			if _, exists := raw["reasoning_effort"]; exists {
 				t.Fatalf("rec[%d] EffortOff on non-reasoning model must omit reasoning_effort: %v", i, raw)
 			}
+		}
+
+		// Non-official prefix o1/gpt-4o must neither strip its prefix to inherit official
+		// gpt-4o capabilities nor be misclassified as legacy o1 in defaultOpenAICompat.
+		if c := defaultOpenAICompat("o1/gpt-4o"); c.MaxTokensField != "max_tokens" || c.SupportsDeveloperRole == nil || *c.SupportsDeveloperRole {
+			t.Fatalf("o1/gpt-4o compat unexpectedly classified as o1: %+v", c)
+		}
+		if _, err := client.Stream(context.Background(), Request{
+			Model:    "o1/gpt-4o",
+			Effort:   EffortHigh,
+			Messages: []Message{TextMessage(RoleUser, "hi")},
+		}, nil); err != nil {
+			t.Fatalf("Stream(o1/gpt-4o, EffortHigh) should pass through as unknown non-official prefix: %v", err)
 		}
 	})
 }

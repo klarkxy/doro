@@ -46,25 +46,12 @@ func (c *anthropicClient) resolveCapabilities(model string) (Capabilities, error
 	if m == "" {
 		m = strings.TrimSpace(c.cfg.Model)
 	}
-	defaults := DefaultCapabilities(ProtocolAnthropic, m)
-	if !defaults.Reasoning.IsKnown() || !defaults.StructuredOutput.IsKnown() {
-		if major, minor, ok := parseClaudeModelVersion(m); ok {
-			if !defaults.Reasoning.IsKnown() {
-				if major < 3 || (major == 3 && minor <= 5) {
-					defaults.Reasoning = CapabilityUnsupported
-				} else if major >= 4 || (major == 3 && minor >= 7) {
-					defaults.Reasoning = CapabilitySupported
-				}
-			}
-			if !defaults.StructuredOutput.IsKnown() {
-				if major < 3 || (major == 3 && minor <= 5) {
-					defaults.StructuredOutput = CapabilityUnsupported
-				} else if major >= 4 {
-					defaults.StructuredOutput = CapabilitySupported
-				}
-			}
-		}
-	}
+	defaults := DefaultCapabilitiesFor(ModelLookup{
+		Protocol: ProtocolAnthropic,
+		Provider: c.cfg.CatalogProvider,
+		BaseURL:  strings.TrimSpace(c.cfg.BaseURL),
+		Model:    m,
+	})
 	base := MergeCapabilities(defaults, c.cfg.Capabilities)
 	if c.capsResolver != nil {
 		ov := c.capsResolver(m)

@@ -572,8 +572,11 @@ func (p specifierProbe) LoadSourceWithOrigin(virtualPath string) ([]byte, string
 // CheckBareSpecifier resolves an exact bare name or package subpath without
 // initializing the module. Supply a discovery loader to avoid reading scripts.
 func (r *StaticRegistry) CheckBareSpecifier(name string) error {
-	if r == nil || !ValidCatalogName(name) {
+	if !ValidCatalogName(name) {
 		return ErrInvalidSpecifier
+	}
+	if r == nil {
+		return ErrModuleNotFound
 	}
 	var reg Registry = r
 	if budget, ok := r.loader.(manifestBudget); ok {

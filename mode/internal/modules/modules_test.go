@@ -206,6 +206,20 @@ func TestStaticRegistry_LoadSourceDoesNotHoldLockAcrossLoader(t *testing.T) {
 	}
 }
 
+func TestCheckBareSpecifierTypedNilStaticRegistry(t *testing.T) {
+	var reg *StaticRegistry
+	for _, name := range []string{"fs", "pkg/subpath", "@scope/pkg"} {
+		if err := reg.CheckBareSpecifier(name); !errors.Is(err, ErrModuleNotFound) {
+			t.Errorf("CheckBareSpecifier(%q) = %v, want ErrModuleNotFound", name, err)
+		}
+	}
+	for _, name := range []string{"", "./missing", "pkg/../other", " pkg "} {
+		if err := reg.CheckBareSpecifier(name); !errors.Is(err, ErrInvalidSpecifier) {
+			t.Errorf("CheckBareSpecifier(%q) = %v, want ErrInvalidSpecifier", name, err)
+		}
+	}
+}
+
 func TestResolveTypedNilStaticRegistry(t *testing.T) {
 	// A host with no presets can pass a nil *StaticRegistry through Registry.
 	var reg *StaticRegistry

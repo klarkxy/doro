@@ -67,6 +67,7 @@ func errorSignature(ev ToolCallResultEvent) (guardErrorKey, bool) {
 // and error filename/line/stack) so identical results across turns match and
 // any substantive change in result, logs, error, or VM generation breaks the streak.
 type guardOutcomeSnapshot struct {
+	BackgroundWarnings
 	Status                  string          `json:"status"`
 	IsError                 bool            `json:"is_error,omitempty"`
 	HasResult               bool            `json:"has_result"`
@@ -99,6 +100,8 @@ type guardCallSignature struct {
 
 func makeCallKey(toolName, code string, inputs map[string]any, ev ToolCallResultEvent, bg *BackgroundLogsEvent) string {
 	outcome := guardOutcomeSnapshot{
+		BackgroundWarnings: ev.BackgroundWarnings,
+
 		Status:         ev.Status,
 		IsError:        ev.IsError,
 		HasResult:      ev.HasResult,

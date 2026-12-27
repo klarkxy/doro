@@ -740,6 +740,7 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 		BackgroundLogs:          res.BackgroundLogs,
 		BackgroundLogsTruncated: res.BackgroundLogsTruncated,
 		BackgroundLogsDropped:   res.BackgroundLogsDropped,
+		BackgroundWarnings:      agent.BackgroundWarningsFrom(res),
 		StatePartial:            res.StatePartial,
 		SessionClosed:           res.SessionClosed || sess.Closed(),
 	}

@@ -14,6 +14,7 @@ import (
 )
 
 const shopDeclaration = "shopctl=金额格式化 format currency"
+const shopFormatterResult = `{"formatter":"cli:exec:shopctl","receipt":"package:receipt:receipt"}`
 
 // Unix PATH has no escape for ':'. If GOTMPDIR is unsuitable, try the
 // system temp directory, then the Unix default if TMPDIR also has a colon.
@@ -94,6 +95,7 @@ func TestExamplesMCPShop(t *testing.T) {
 	dir := buildShopctl(t)
 	t.Run("checkout", func(t *testing.T) { testCheckout(t, dir) })
 	t.Run("boundaries", func(t *testing.T) { testShopBoundaries(t, dir) })
+	t.Run("pagination", func(t *testing.T) { testShopPagination(t, dir) })
 	t.Run("path_separator", func(t *testing.T) {
 		// Put a real executable behind the same lookup and invocation as checkout.
 		candidate := filepath.Join(t.TempDir(), "shop"+string(os.PathListSeparator)+" bin")
@@ -131,8 +133,7 @@ func testCheckout(t *testing.T, dir string) {
 	discoverFormatter := func(query string) {
 		t.Helper()
 		t.Logf("formatting query: %q", query)
-		out := m.run("formatter.js", map[string]any{"query": query},
-			`{"formatter":"cli:exec:shopctl","receipt":"package:receipt:receipt"}`)
+		out := m.run("formatter.js", map[string]any{"query": query}, shopFormatterResult)
 		if len(out.Logs) != 2 || !strings.Contains(out.Logs[0].Message, `require("exec").run("shopctl", args)`) ||
 			!strings.Contains(out.Logs[0].Message, "on_path") || !strings.Contains(out.Logs[1].Message, `require("receipt")`) {
 			t.Fatalf("missing formatter or package details: %+v", out)
@@ -169,6 +170,62 @@ func testCheckout(t *testing.T, dir string) {
 	m.closeWindow()
 	checkCalls(1)
 	checkCLI("975", "1300")
+}
+
+func testShopPagination(t *testing.T, dir string) {
+	ws := newExampleWorkspace(t, "mcp")
+	checkCLI := ws.useShopctl(t, dir)
+	// Names outrank descriptions. These packages put shopctl's task keywords
+	// on a later page, while the exact receipt package stays on page one.
+	modules := filepath.Join(ws.dir, "examples", "mcp", "modules")
+	for i := range 24 {
+		file := filepath.Join(modules, fmt.Sprintf("receipt-format-currency-%02d.js", i))
+		if err := os.WriteFile(file, []byte(`throw Error("unexpected package")`), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var calls atomic.Int32
+	svc := exampleLookup(t, "查库存", exampleProduct{Available: 4}, &calls)
+	m := ws.startMCP(t, "--preset", "coding", "--cli", shopDeclaration, "--cli", "currency=alternate",
+		"--modules-dir", "examples/mcp/modules", "--mcp-server", "q7="+svc.URL)
+	out := m.call("", `
+		const pkg = help.search("receipt");
+		const task = help.search("format");
+		pkg.truncated && !pkg.partial && pkg.matches.some(x => x.id === "package:receipt:receipt") &&
+		task.truncated && !task.partial && !task.matches.some(x => x.source === "cli")
+	`, nil)
+	if out.Status != "completed" || out.Result != true {
+		t.Fatalf("expected a paginated catalog with the package first and CLI later: %+v", out)
+	}
+	for _, query := range []string{"shopctl", "format"} {
+		m.run("formatter.js", map[string]any{"query": query}, shopFormatterResult)
+	}
+	m.closeWindow()
+
+	expectError := func(query, message string) {
+		t.Helper()
+		out := m.call("", m.script("formatter.js"), map[string]any{"query": query})
+		if out.Status != "runtime_error" || out.Error == nil || !strings.Contains(out.Error.Message, message) {
+			t.Fatalf("query %q: want %q, got %+v", query, message, out)
+		}
+	}
+	// One command on the first page and a second one on a later page.
+	expectError("currency", "2 commands")
+	// A fresh VM rescans the private copy. Similar names cannot stand in for receipt.
+	if err := os.Remove(filepath.Join(modules, "receipt.js")); err != nil {
+		t.Fatal(err)
+	}
+	expectError("shopctl", "missing receipt package")
+	svc.Close()
+	out = m.call("", `await require("mcp/q7").tools()`, nil)
+	if out.Status != "runtime_error" || out.Error == nil || !strings.Contains(out.Error.Message, "list tools") {
+		t.Fatalf("expected directory refresh to fail: %+v", out)
+	}
+	expectError("shopctl", "search incomplete")
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("discovery made %d business calls", n)
+	}
+	checkCLI()
 }
 
 func testShopBoundaries(t *testing.T, dir string) {

@@ -232,7 +232,11 @@ func (s *jsonResultState) convert(v goja.Value, depth int) (any, bool) {
 			// can differ in either direction from encoding/json's.
 			if a := math.Abs(num); s.exactFloatBytes && (a < 1e-4 || a >= 1e6) {
 				encoded, _ := json.Marshal(num) // finite by the check above
-				return num, s.addBytes(len(encoded))
+				// Correct overestimates without abandoning a snapshot
+				// that the original preflight could finish. A longer JSON
+				// spelling is charged by the mandatory marshal above, so
+				// overflow can reuse the first reads of getters and proxies.
+				return num, s.addBytes(min(floatBytes(num), len(encoded)))
 			}
 			if !s.addBytes(floatBytes(num)) {
 				return nil, false

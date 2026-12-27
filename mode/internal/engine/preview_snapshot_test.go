@@ -55,3 +55,37 @@ func TestPreviewUsesFirstEncodedSnapshot(t *testing.T) {
 		})
 	}
 }
+
+func TestPreviewFloatOverflowKeepsFirstRead(t *testing.T) {
+	const budget = 32
+	for _, tc := range []struct {
+		name, code, key string
+	}{
+		{"object", `({get a(){return read()}, b:1e20})`, "a"},
+		{"array", `Object.defineProperty([0, 1e20, "tail"], "0", {get:read})`, "0"},
+		{"proxy", `new Proxy({a:0, b:1e20}, {get(t,k){return k==="a" ? read() : t[k]}})`, "a"},
+		// The float fits but the following field exceeds the exact size.
+		{"later", `({get a(){return read()}, b:1e-6, c:true})`, "a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, MaxResultBytes: budget})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			got := mustEval(t, r, `let calls=0; function read(){
+				return ++calls === 1 ? "FIRST" : "AGAIN"
+			}; `+tc.code, nil)
+			p, ok := got.Value.(string)
+			raw, err := json.Marshal(p)
+			if !ok || err != nil || len(raw) > budget || !got.Preview || !got.Truncated ||
+				!strings.Contains(p, "FIRST") || strings.Contains(p, "AGAIN") || got.ResultRef != "_1" {
+				t.Errorf("expected first snapshot within budget: %+v (%v)", got, err)
+			}
+			check := mustEval(t, r, `[calls, _1[inputs.key], calls].join("|")`, map[string]any{"key": tc.key})
+			if check.Value != "1|AGAIN|2" {
+				t.Fatalf("only explicit readback may call the getter again: %+v", check)
+			}
+		})
+	}
+}

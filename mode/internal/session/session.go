@@ -327,6 +327,7 @@ type Session struct {
 	onTurnEvent     func(TurnEvent)
 	onExit          func(code int)
 	redact          func(string) string
+	redactEdge      func(string, bool) (string, bool)
 
 	// eventMu serializes OnTurnEvent callbacks. Lock ordering: s.mu must NEVER be held
 	// while acquiring eventMu or invoking onTurnEvent so callbacks can safely call
@@ -378,6 +379,7 @@ func New(opts Options) (*Session, error) {
 		onTurnEvent:     opts.OnTurnEvent,
 		onExit:          opts.OnExit,
 		redact:          opts.Redact,
+		redactEdge:      opts.RedactPreviewEdge,
 		closedCh:        make(chan struct{}),
 		turnLogMap:      make(map[int64]*boundedLogBuffer),
 		bgLogs:          newBoundedLogBuffer(maxBgLogBytes),
@@ -499,28 +501,30 @@ func (s *Session) redactError(se *Error) {
 }
 
 func (s *Session) appendConsole(entry LogEntry, scope int64, background bool) {
-	if s.redact != nil {
-		entry.Message = s.redactString(entry.Message)
+	if background {
+		scope = 0
 	}
-	s.mu.Lock()
-	if !background && scope > 0 {
-		if buf, ok := s.turnLogMap[scope]; ok {
+	if s.redact != nil && entry.Message != "" {
+		// The message may shrink to nothing, but the entry overhead is
+		// fixed. Count guaranteed drops without calling a redactor.
+		s.mu.Lock()
+		buf := s.logBuffer(scope)
+		if buf.maxBytes-buf.usedBytes < len(entry.Level)+2 {
 			buf.append(entry)
 			s.mu.Unlock()
 			return
 		}
+		s.mu.Unlock()
+		entry.Message = s.redactLogMessage(entry.Message)
 	}
-	s.bgLogs.append(entry)
+	// Redactors run outside the lock. A turn may have detached meanwhile.
+	s.mu.Lock()
+	s.logBuffer(scope).append(entry)
 	s.mu.Unlock()
 }
 
 func (s *Session) appendBackground(entry LogEntry) {
-	if s.redact != nil {
-		entry.Message = s.redactString(entry.Message)
-	}
-	s.mu.Lock()
-	s.bgLogs.append(entry)
-	s.mu.Unlock()
+	s.appendConsole(entry, 0, true)
 }
 
 // Closed reports whether the session has been closed.

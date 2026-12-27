@@ -250,3 +250,22 @@ func TestMCPPreviewCascadingMasks(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPRedactsLargeLogsBeforeTruncation(t *testing.T) {
+	const key = "synthetic-long-key"
+	srv, err := New(Config{TrustMode: true, DisableArchive: true, MaxLogBytes: 64,
+		Secrets: preset.NewSecretScrubber(key),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	_, out, err := srv.handleRunCode(t.Context(), nil, RunCodeInput{
+		Code:   `console.log(inputs.line); console.log(inputs.line); 1`,
+		Inputs: map[string]any{"line": strings.Repeat("x", 40) + key + strings.Repeat("z", 1<<20)},
+	})
+	want := strings.Repeat("x", 40) + "***z... [truncated]"
+	if err != nil || len(out.Logs) != 1 || out.Logs[0].Message != want || !out.LogsTruncated || out.LogsDropped != 1 {
+		t.Fatalf("unexpected large log: %+v (%v)", out, err)
+	}
+}

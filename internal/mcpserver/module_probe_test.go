@@ -207,3 +207,42 @@ func TestProbeLocalModulesFollowsJSONManifestLink(t *testing.T) {
 		t.Fatalf("JSON manifest with extensionless entry should resolve: %v", got)
 	}
 }
+
+func TestProbeDoesNotReportReplacementAsMissing(t *testing.T) {
+	dir := t.TempDir()
+	writeLocalModule(t, dir, "entry.js", "old")
+	writeLocalModule(t, dir, "replacement.js", "new")
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	f, err := root.Open("entry.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := f.Stat()
+	f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(dir, "entry.js"), filepath.Join(dir, "old.js")); err != nil {
+		t.Fatal(err)
+	}
+	verify := func() {
+		t.Helper()
+		for _, probe := range []moduleRead{{entryOnly: true}, {manifest: newModuleScanBudget()}} {
+			if data, err := readModuleFile(root, "entry.js", info, "/entry.js", probe); data != nil || !errors.Is(err, errProbeChanged) {
+				t.Fatalf("probe did not preserve unverified identity: %v, %v", data, err)
+			}
+		}
+		if data, err := readModuleFile(root, "entry.js", info, "/entry.js", moduleRead{}); data != nil || !errors.Is(err, mode.ErrInvalidSpecifier) {
+			t.Fatalf("runtime must continue to reject a changed file: %v, %v", data, err)
+		}
+	}
+	verify()
+	if err := os.Rename(filepath.Join(dir, "replacement.js"), filepath.Join(dir, "entry.js")); err != nil {
+		t.Fatal(err)
+	}
+	verify()
+}

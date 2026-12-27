@@ -244,7 +244,9 @@ func TestDoctorCustomPresetNamedCoding(t *testing.T) {
 	if err := app.Presets.Register(doctorCustomCoding{}); err != nil {
 		t.Fatal(err)
 	}
-	if code := app.Run([]string{"doctor", "--preset", "coding", "--cli", "private=private-purpose"}); code != 0 || stderr.Len() != 0 {
+	// The host replacement doesn't export the built-in CommonJS aliases.
+	registerDoctorPreset(t, app, "private-alias", []string{"process/index", "$/index.js"}, nil)
+	if code := app.Run([]string{"doctor", "--preset", "coding,private-alias", "--cli", "private=private-purpose"}); code != 0 || stderr.Len() != 0 {
 		t.Fatalf("unexpected exit %d or diagnostics", code)
 	}
 	requireDoctorOutput(t, out.String(), "SKIP  preset names", "SKIP  CLI visibility  1 restricted", "SKIP  summary")
@@ -433,6 +435,45 @@ func TestDoctorDeclaredModuleNames(t *testing.T) {
 				_, problem := app.readDoctorCapabilities(flags)
 				if (tc.want == "") != (problem == "") || !strings.Contains(problem, tc.want) || strings.Contains(problem, "private") {
 					t.Errorf("trust=%t: unexpected or sensitive diagnostic %q, want %q", trusted, problem, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestDoctorCodingPackageExports(t *testing.T) {
+	for _, tc := range []struct {
+		presets, name string
+		conflict      bool
+	}{
+		{"coding,private-custom", "process", true},
+		{"coding,private-custom", "$", true},
+		{"coding,private-custom", "process/index", true},
+		{"private-custom,coding", "process/index.js", true},
+		{"coding,private-custom", "$/index", true},
+		{"private-custom,coding", "$/index.js", true},
+		{"coding,private-custom", "process/other", false},
+		{"coding,private-custom", "$/index.json", false},
+		{"readonly,private-custom", "process/index.js", false},
+	} {
+		t.Run(tc.presets+"/"+tc.name, func(t *testing.T) {
+			app, out, stderr := doctorFixture(t)
+			registerDoctorPreset(t, app, "private-custom", []string{"\u2003" + tc.name + "\t"}, nil)
+			for _, trust := range []bool{true, false} {
+				out.Reset()
+				exit := app.Run([]string{"doctor", "--preset", tc.presets, fmt.Sprintf("--trust-mode=%t", trust)})
+				report := out.String()
+				if stderr.Len() != 0 || strings.Contains(report, "private-custom") ||
+					(strings.Contains(tc.name, "/") && strings.Contains(report, tc.name)) {
+					t.Fatal("private declaration in diagnostics")
+				}
+				if tc.conflict {
+					if exit != 1 || strings.Contains(report, "PASS  capabilities") {
+						t.Fatalf("trust=%t: missed conflict, exit %d", trust, exit)
+					}
+					requireDoctorOutput(t, report, "FAIL  capabilities  Preset name conflict", "SKIP  summary")
+				} else if exit != 0 || !strings.Contains(report, "PASS  capabilities") {
+					t.Fatalf("trust=%t: unexpected conflict, exit %d: %s", trust, exit, report)
 				}
 			}
 		})

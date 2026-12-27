@@ -97,12 +97,19 @@ func (a *App) readDoctorCapabilities(flags CommonFlags) (doctorCapabilities, str
 			declaredCount++
 		}
 	}
-	modules := declared.ListNative()
 	names := map[string]bool{"session": true}
-	for _, name := range append(modules, builtinPackages...) {
+	// Native names take precedence over every export of registerCodingPackage.
+	// Reserve the exact aliases for conflicts without counting extra modules.
+	for _, pkg := range builtinPackages {
+		names[pkg] = true
+		names[pkg+"/index"] = true
+		names[pkg+"/index.js"] = true
+	}
+	reserved := len(names)
+	for _, name := range declared.ListNative() {
 		names[name] = true
 	}
-	if len(names) != 1+declaredCount+len(builtinPackages) {
+	if len(names) != reserved+declaredCount {
 		return c, "Preset name conflict. Remove overlapping module declarations."
 	}
 	if len(servers) > 0 {

@@ -103,10 +103,12 @@ type gatedCancelVM struct {
 	observed  chan struct{}
 	release   chan struct{}
 	cancelErr error
+	cause     error
 }
 
 func (v *gatedCancelVM) Submit(ctx context.Context, req mode.Request) (mode.Result, error) {
 	res, err := v.ctxOnlyVM.Submit(ctx, req)
+	v.cause = context.Cause(ctx)
 	close(v.observed)
 	<-v.release
 	if v.cancelErr != nil {
@@ -115,83 +117,88 @@ func (v *gatedCancelVM) Submit(ctx context.Context, req mode.Request) (mode.Resu
 	return res, err
 }
 
+func submitAtCancelGate(t *testing.T, closeErr, callerCause, vmErr error) (submitErr, cause error) {
+	t.Helper()
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	vm := &gatedCancelVM{
+		ctxOnlyVM: ctxOnlyVM{id: "gated", entered: make(chan struct{})},
+		observed:  make(chan struct{}),
+		release:   make(chan struct{}),
+		cancelErr: vmErr,
+	}
+	vm.closeFn = func() error {
+		defer close(vm.release)
+		select {
+		case <-vm.observed:
+			if vmErr == nil {
+				// Cancel late, while Submit is still at the gate.
+				cancel(context.Canceled)
+			}
+			return nil
+		case <-time.After(5 * time.Second):
+			cancel(nil)
+			return errors.New("VM did not observe cancellation before Close")
+		}
+	}
+	mgr, err := host.NewManager(host.Config{VMFactory: func(context.Context, host.VMSpec) (host.VM, error) {
+		return vm, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	key := host.SessionKey{Name: "busy"}
+	done := make(chan error, 1)
+	go func() {
+		_, err := mgr.Submit(ctx, key, mode.Request{Code: "1"}, host.SubmitOptions{})
+		done <- err
+	}()
+	select {
+	case <-vm.entered:
+	case err := <-done:
+		t.Fatalf("Submit returned before entering VM: %v", err)
+	}
+	if callerCause != nil {
+		cancel(callerCause)
+		select {
+		case <-vm.observed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("VM did not observe caller cancellation")
+		}
+	}
+	if closeErr == host.ErrSessionClosed {
+		err = mgr.CloseSession(t.Context(), key)
+	} else {
+		err = mgr.Close()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	submitErr = <-done
+	return submitErr, vm.cause
+}
+
 func TestManager_BusyTurnFirstCancellation(t *testing.T) {
 	stopped := errors.New("evaluation aborted")
 	custom := fmt.Errorf("custom VM: %w", stopped)
 	for _, tc := range []struct {
 		name        string
 		closeErr    error
-		callerFirst bool
+		callerCause error
 		vmErr       error
 	}{
-		{"CloseSessionThenCaller", host.ErrSessionClosed, false, nil},
-		{"CloseThenCaller", host.ErrHostClosed, false, nil},
-		{"CallerThenCloseSession", host.ErrSessionClosed, true, nil},
-		{"CallerThenClose", host.ErrHostClosed, true, nil},
-		{"CustomCloseSession", host.ErrSessionClosed, false, custom},
-		{"CustomClose", host.ErrHostClosed, false, custom},
-		{"CustomCallerThenCloseSession", host.ErrSessionClosed, true, custom},
-		{"CustomCallerThenClose", host.ErrHostClosed, true, custom},
+		{"CloseSessionThenCaller", host.ErrSessionClosed, nil, nil},
+		{"CloseThenCaller", host.ErrHostClosed, nil, nil},
+		{"CallerThenCloseSession", host.ErrSessionClosed, host.ErrSessionClosed, nil},
+		{"CallerThenClose", host.ErrHostClosed, host.ErrHostClosed, nil},
+		{"CustomCloseSession", host.ErrSessionClosed, nil, custom},
+		{"CustomClose", host.ErrHostClosed, nil, custom},
+		{"CustomCallerThenCloseSession", host.ErrSessionClosed, host.ErrSessionClosed, custom},
+		{"CustomCallerThenClose", host.ErrHostClosed, host.ErrHostClosed, custom},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancelCause(t.Context())
-			defer cancel(nil)
-			vm := &gatedCancelVM{
-				ctxOnlyVM: ctxOnlyVM{id: "gated", entered: make(chan struct{})},
-				observed:  make(chan struct{}),
-				release:   make(chan struct{}),
-				cancelErr: tc.vmErr,
-			}
-			vm.closeFn = func() error {
-				defer close(vm.release)
-				select {
-				case <-vm.observed:
-					if tc.vmErr == nil {
-						// Cancel late, while Submit is still at the gate.
-						cancel(context.Canceled)
-					}
-					return nil
-				case <-time.After(5 * time.Second):
-					cancel(nil)
-					return errors.New("VM did not observe cancellation before Close")
-				}
-			}
-			mgr, err := host.NewManager(host.Config{VMFactory: func(context.Context, host.VMSpec) (host.VM, error) {
-				return vm, nil
-			}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer mgr.Close()
-			key := host.SessionKey{Name: "busy"}
-			done := make(chan error, 1)
-			go func() {
-				_, err := mgr.Submit(ctx, key, mode.Request{Code: "1"}, host.SubmitOptions{})
-				done <- err
-			}()
-			select {
-			case <-vm.entered:
-			case err := <-done:
-				t.Fatalf("Submit returned before entering VM: %v", err)
-			}
-			if tc.callerFirst {
-				// A caller-supplied cause can itself be a public close sentinel.
-				cancel(tc.closeErr)
-				select {
-				case <-vm.observed:
-				case <-time.After(5 * time.Second):
-					t.Fatal("VM did not observe caller cancellation")
-				}
-			}
-			if tc.closeErr == host.ErrSessionClosed {
-				err = mgr.CloseSession(t.Context(), key)
-			} else {
-				err = mgr.Close()
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			submitErr := <-done
+			submitErr, _ := submitAtCancelGate(t, tc.closeErr, tc.callerCause, tc.vmErr)
 			if tc.vmErr == nil {
 				if !errors.Is(submitErr, context.Canceled) {
 					t.Errorf("Submit lost VM cancellation: %v", submitErr)
@@ -200,11 +207,23 @@ func TestManager_BusyTurnFirstCancellation(t *testing.T) {
 				t.Errorf("Submit lost custom VM error chain: %v", submitErr)
 			}
 			for _, closed := range []error{host.ErrSessionClosed, host.ErrHostClosed, mode.ErrClosed} {
-				want := !tc.callerFirst && (closed == tc.closeErr || closed == mode.ErrClosed)
+				want := tc.callerCause == nil && (closed == tc.closeErr || closed == mode.ErrClosed)
 				if errors.Is(submitErr, closed) != want {
 					t.Errorf("errors.Is(%v, %v) = %t, want %t", submitErr, closed, !want, want)
 				}
 			}
 		})
 	}
+
+	t.Run("ForwardedCloseCause", func(t *testing.T) {
+		// A caller may pass on a cancellation cause from another turn.
+		_, cause := submitAtCancelGate(t, host.ErrSessionClosed, nil, custom)
+		if !errors.Is(cause, context.Canceled) {
+			t.Fatalf("VM cancellation cause = %v, want context.Canceled", cause)
+		}
+		err, _ := submitAtCancelGate(t, host.ErrHostClosed, cause, custom)
+		if err != custom {
+			t.Fatalf("forwarded caller cancellation reclassified as a local close: %v", err)
+		}
+	})
 }

@@ -331,13 +331,16 @@ func (m *Manager) Acquire(ctx context.Context, key SessionKey, opts AcquireOptio
 	}, nil
 }
 
-// Private causes distinguish a Manager cancellation from a caller that supplied
-// the same public sentinel to WithCancelCause. VMs returning context.Cause
-// still report cancellation through errors.Is.
-var (
-	errSubmitHostClose    = fmt.Errorf("%w: %w", ErrHostClosed, context.Canceled)
-	errSubmitSessionClose = fmt.Errorf("%w: %w", ErrSessionClosed, context.Canceled)
-)
+// A VM can pass its context to another Submit. Only the turn whose Done
+// channel we canceled should classify that cancellation as a local close.
+type submitCloseCause struct {
+	turn <-chan struct{}
+	by   error
+}
+
+// Preserve cancellation for VMs that return context.Cause instead of ctx.Err.
+func (*submitCloseCause) Error() string { return context.Canceled.Error() }
+func (*submitCloseCause) Unwrap() error { return context.Canceled }
 
 // Submit executes one foreground turn on the logical session identified by key.
 //
@@ -408,7 +411,10 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 
 	execCtx, cancelExec := context.WithCancelCause(ctx)
 	defer cancelExec(nil)
-	stop := context.AfterFunc(m.closeCtx, func() { cancelExec(errSubmitHostClose) })
+	cancelForClose := func(by error) {
+		cancelExec(&submitCloseCause{turn: execCtx.Done(), by: by})
+	}
+	stop := context.AfterFunc(m.closeCtx, func() { cancelForClose(ErrHostClosed) })
 	defer stop()
 
 	m.withLock(func() {
@@ -472,7 +478,7 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 		startTime = m.now()
 		s.lastActiveAt = startTime
 		s.lastActiveSeq = m.nextSeqLocked()
-		s.submitCancel = cancelExec
+		s.submitCancel = cancelForClose
 	})
 
 	if preExecErr != nil {
@@ -503,11 +509,8 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 	// Snapshot the first cancellation before any post-turn work can race a close.
 	var closedBy error
 	if submitErr != nil {
-		switch context.Cause(execCtx) {
-		case errSubmitSessionClose:
-			closedBy = ErrSessionClosed
-		case errSubmitHostClose:
-			closedBy = ErrHostClosed
+		if cause, ok := context.Cause(execCtx).(*submitCloseCause); ok && cause.turn == execCtx.Done() {
+			closedBy = cause.by
 		}
 	}
 	endTime := m.now()
@@ -1187,7 +1190,7 @@ func (m *Manager) CloseSession(ctx context.Context, key SessionKey) error {
 		}
 
 		if cancelSub != nil {
-			cancelSub(errSubmitSessionClose)
+			cancelSub(ErrSessionClosed)
 		}
 		var closeErr error
 		if vm != nil {
@@ -1535,7 +1538,7 @@ func (m *Manager) Close() error {
 
 	var errs []error
 	for _, cancel := range busyCancels {
-		cancel(errSubmitHostClose)
+		cancel(ErrHostClosed)
 	}
 	for _, vm := range ephemeralVMs {
 		if err := vm.closeOnce(); err != nil {

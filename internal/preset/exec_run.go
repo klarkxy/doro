@@ -89,13 +89,13 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 			cwdAbs = resolvedCwd
 		}
 		if v, exists := opts["timeoutMs"]; exists && v != nil {
-			ms, err := toNonNegativeInt(v, "timeoutMs")
+			ms, err := toNonNegativeInt64(v, "timeoutMs")
 			if err != nil {
 				return nil, err
 			}
 			if ms > 0 {
 				const maxTimeoutMs = int64(math.MaxInt64 / time.Millisecond)
-				clamped := min(int64(ms), maxTimeoutMs)
+				clamped := min(ms, maxTimeoutMs)
 				timeout = time.Duration(clamped) * time.Millisecond
 				hasExplicitTimeout = true
 			}

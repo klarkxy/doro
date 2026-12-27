@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 
 	"github.com/klarkxy/doro/mode"
@@ -167,6 +168,37 @@ func TestEnumerationBrokenLinkCoverage(t *testing.T) {
 	want := []any{"a.txt", "maxEntries", int64(1), "c.txt", true, false, nil}
 	if !reflect.DeepEqual(res.Value, []any{want, want}) || len(res.SourceWarnings) != 2 {
 		t.Fatalf("broken links changed pagination: %+v", res)
+	}
+}
+
+func TestEnumerationNativeLinkName(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("backslash is a path separator")
+	}
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.txt"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	const name = "b\\alias.txt"
+	if err := os.Symlink("a.txt", filepath.Join(root, name)); err != nil {
+		t.Fatal(err)
+	}
+	for _, confined := range []bool{false, true} {
+		s, closeSession := buildCodingSessionWithOpts(t, ApplyOptions{WorkDir: root, TrustMode: true, ConfineWorkDir: confined})
+		res := submitFS(t, s, `
+			const fs = require("fs"), opts = {maxEntries: 1};
+			const names = [];
+			for (const query of [o => fs.list(".", o), o => fs.glob("*.txt", o)]) {
+				const first = await query(opts);
+				const last = await query({...opts, offset: first.nextOffset});
+				names.push(first.nextOffset, last[0]?.name ?? last[0], last.complete);
+			}
+			return names;
+		`)
+		closeSession()
+		if !reflect.DeepEqual(res.Value, []any{int64(1), name, true, int64(1), name, true}) || len(res.SourceWarnings) != 2 {
+			t.Fatalf("confined=%t: %+v", confined, res)
+		}
 	}
 }
 

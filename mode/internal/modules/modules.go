@@ -184,7 +184,11 @@ func (h *PackageHelp) clone() *PackageHelp {
 // SnapshotListing detaches a host-owned listing, retaining any verified
 // entry identity. Registration, in contrast, copies only public help fields.
 func SnapshotListing(in []ModuleInfo) []ModuleInfo {
-	out := slices.Clone(in)
+	// Only packages with a top-level name can be advertised. Native
+	// registrations may have exact names containing slashes (e.g. mcp/x).
+	out := slices.DeleteFunc(slices.Clone(in), func(info ModuleInfo) bool {
+		return info.Kind == "package" && !isValidPackageName(info.Name)
+	})
 	for i := range out {
 		if h := out[i].Help; h != nil {
 			copied := *h

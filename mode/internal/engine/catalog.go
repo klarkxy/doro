@@ -373,7 +373,10 @@ func (c *catalogIndex) metadata(op modules.Operation) modules.Operation {
 	return op
 }
 
-func (c *catalogIndex) packageOperation(info modules.ModuleInfo) modules.Operation {
+func (c *catalogIndex) moduleOperation(info modules.ModuleInfo) modules.Operation {
+	if info.Kind == "native" {
+		return modules.Operation{Source: "module", Name: info.Name, Summary: info.Description}
+	}
 	summary := info.Description
 	if !c.bounded || c.redact != nil {
 		summary = modules.FullDescription(info)
@@ -415,7 +418,7 @@ func (c *catalogIndex) collect(lookup func(string) (*modules.NativeModule, bool)
 			continue
 		}
 		if mod == nil {
-			c.add(name, c.packageOperation(info))
+			c.add(name, c.moduleOperation(info))
 			continue
 		}
 
@@ -427,7 +430,7 @@ func (c *catalogIndex) collect(lookup func(string) (*modules.NativeModule, bool)
 			if c.nativeDoc {
 				info.Description = mod.Description
 			}
-			c.add(name, modules.Operation{Source: "module", Name: name, Summary: info.Description})
+			c.add(name, c.moduleOperation(info))
 		}
 		if start.phase != "op" && len(mod.Exports) > 0 {
 			if c.stop(i, "member", start.at) {

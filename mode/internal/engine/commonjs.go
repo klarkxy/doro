@@ -125,7 +125,7 @@ func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja
 	if reqObj, ok := reqVal.(*goja.Object); ok {
 		m.rt.recordHostDoc(reqObj, hostDoc{
 			Name:        "require(name)",
-			Description: "Load a registered native or virtual CommonJS module; see require.available() and require.list()",
+			Description: "Load a registered module. See require.available() for names, require.resolve(name) for a help ID and require.list() for loaded IDs.",
 			Sync:        true,
 			Builtin:     true,
 		})
@@ -140,7 +140,7 @@ func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja
 		if listObj, ok := listFn.(*goja.Object); ok {
 			m.rt.recordHostDoc(listObj, hostDoc{
 				Name:        "require.list()",
-				Description: "Return sorted IDs of modules currently loaded in this window",
+				Description: "Return sorted loaded IDs (public native names and virtual CommonJS paths). Use require.resolve(name) for a help ID.",
 				Sync:        true,
 				Builtin:     true,
 			})
@@ -155,11 +155,12 @@ func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja
 		if availObj, ok := availFn.(*goja.Object); ok {
 			m.rt.recordHostDoc(availObj, hostDoc{
 				Name:        "require.available()",
-				Description: "Return sorted names of modules available to require() in this window",
+				Description: "List visible module names without loading them. Packages reflect the VM startup snapshot.",
 				Sync:        true,
 				Builtin:     true,
 			})
 		}
+		m.installResolve(vm, reqObj)
 		_ = reqObj.DefineDataProperty("list", listFn, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
 		_ = reqObj.DefineDataProperty("available", availFn, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
 	}
@@ -169,8 +170,16 @@ func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja
 func (m *moduleLoader) listLoaded() []string {
 	ids := make([]string, 0, len(m.cache))
 	for id, entry := range m.cache {
-		if entry != nil && entry.loaded {
-			ids = append(ids, strings.TrimPrefix(id, "native:"))
+		if entry == nil || !entry.loaded {
+			continue
+		}
+		if name, native := strings.CutPrefix(id, "native:"); native {
+			if m.visibleKind(name) == "native" {
+				ids = append(ids, name)
+			}
+		} else if m.rt.redact == nil || m.rt.redact(id) == id {
+			// Loaded virtual files may have no top-level package entry.
+			ids = append(ids, id)
 		}
 	}
 	slices.Sort(ids)

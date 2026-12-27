@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/dop251/goja"
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
@@ -41,6 +42,41 @@ func (m *moduleLoader) catalogModule(name string) (modules.ModuleInfo, *modules.
 	return info, mod, ok
 }
 
+const resolveHelp = "Return a visible top-level module ID for help(id) or null without loading the module."
+
+// Local require functions share the window's top-level catalog. Neither
+// relative resolution nor inspecting the source or its operations is needed.
+func (m *moduleLoader) installResolve(vm *goja.Runtime, require *goja.Object) {
+	fn := vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		js, ok := call.Argument(0).(goja.String)
+		if !ok {
+			return goja.Null()
+		}
+		raw, fits := fitJSString(js, m.rt.importedStringType(vm), maxQueryBytes)
+		if !fits || hasLoneSurrogate(js, raw) {
+			return goja.Null()
+		}
+		name := strings.TrimSpace(raw)
+		info, _, visible := m.catalogModule(name)
+		if !visible {
+			return goja.Null()
+		}
+		// Apply the same combined ID length and redaction checks as search.
+		c := catalogIndex{bounded: true, redact: m.rt.redact}
+		item, ok := c.candidate(name, c.moduleOperation(info))
+		if !ok {
+			return goja.Null()
+		}
+		return vm.ToValue(item.ID)
+	}).ToObject(vm)
+	_ = fn.DefineDataProperty("name", vm.ToValue("resolve"), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
+	m.rt.recordHostDoc(fn, hostDoc{
+		Name: "require.resolve(name)", Description: resolveHelp, Sync: true, Builtin: true,
+		Detail: "Uses the VM startup snapshot for packages. Does not probe files or return paths.",
+	})
+	_ = require.DefineDataProperty("resolve", fn, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
+}
+
 // Look up a capability without building a potentially incomplete global
 // index. Split only twice because the final, opaque name can contain colons.
 func (m *moduleLoader) lookupCapability(scope *evalScope, id string) (modules.Capability, bool) {
@@ -64,14 +100,10 @@ func (m *moduleLoader) lookupCapability(scope *evalScope, id string) (modules.Ca
 
 	// Reuse the VM's validation, clipping, and callable descriptions.
 	switch source {
-	case "module":
-		if mod != nil {
-			c.add(name, modules.Operation{Source: "module", Name: name, Summary: info.Description})
-		}
-	case "package":
-		if mod == nil {
-			op := c.packageOperation(info)
-			if info.Help != nil {
+	case "module", "package":
+		op := c.moduleOperation(info)
+		if op.Source == source && member == name {
+			if mod == nil && info.Help != nil {
 				op.Detail = m.rt.helpText(info.Help.Detail)
 			}
 			c.add(name, op)

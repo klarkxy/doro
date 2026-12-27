@@ -246,7 +246,8 @@ func (r *Runtime) describeCapability(js goja.String, id string) (string, bool) {
 			detail += "\n" + c.Detail
 		}
 	case "module":
-		detail = "require(" + jsStringLiteral(c.Module) + ")"
+		name := jsStringLiteral(c.Module)
+		detail = "Load with require(" + name + "). Inspect members without loading with help(" + name + ")."
 	}
 	line := fmt.Sprintf("%s (%s) [%s] · %s", c.Name, c.Source, c.Status, c.Module)
 	if c.Summary != "" {

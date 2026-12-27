@@ -71,7 +71,8 @@ func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 	b.WriteString("  - dir([x]): list visible window symbols or own property names of x\n")
 	b.WriteString("  - sleep(ms): async Promise delay honoring soft-interrupt cancellation\n")
 	b.WriteString("  - exit([code]): stop current turn and signal exit to host frontend\n")
-	b.WriteString("  - require(name), require.list(), require.available(): CommonJS modules\n")
+	b.WriteString("  - require(name) loads a module. require.available() lists visible names. require.list() lists loaded IDs.\n")
+	b.WriteString("  - " + defaultWindowBuiltins["require.resolve"] + "\n")
 	b.WriteString("  - _, _error, _n: last result, last error, and turn n result history\n")
 
 	// 4. User top-level globals & history

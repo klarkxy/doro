@@ -1,5 +1,3 @@
-// Baseline MoeJS EventLoop for Wave 1 (#348).
-// TODO(#345/#346): complete full EventLoop, async attribution, and 42/42 soft-interrupt hardening in #345/#346.
 package moengine
 
 import (
@@ -33,7 +31,9 @@ const (
 	minInterval     = time.Millisecond
 )
 
-var errLoopTerminated = errors.New("event loop terminated")
+var (
+	errLoopTerminated = errors.New("event loop terminated")
+)
 
 // PromiseRejectionEvent captures a Promise rejection lifecycle event reported
 // by MoeJS's HostPromiseRejectionTracker.
@@ -80,6 +80,7 @@ type timerEntry struct {
 	id         int64
 	ownerScope int64
 	hosts      *hostLifetime
+	reload     *evalScope
 	interval   bool
 	delay      time.Duration
 	fn         *moejs.Object
@@ -87,7 +88,7 @@ type timerEntry struct {
 	args       []moejs.Value
 	timer      *time.Timer
 	canceled   bool
-	fired      bool
+	fired      bool // one-shot callback in progress, no longer clearable
 }
 
 // Reactions and timers outlive foreground registration. Carry only the
@@ -96,6 +97,10 @@ type asyncScope struct {
 	id     int64
 	hosts  *hostLifetime
 	reload *evalScope // cancellation for a discarded module initialization
+}
+
+func (s asyncScope) isReloadAborted() bool {
+	return s.reload != nil && s.reload.aborted.Load()
 }
 
 // EventLoop owns a single moejs.Runtime and runs all JS execution and timer
@@ -122,6 +127,11 @@ type EventLoop struct {
 	interruptBarriers []func()         // run under mu between jobs, before isolated awaits
 	activeInterrupts  map[uint64]int64 // tok -> target scope (0 = global/unscoped)
 
+	// activeScope holds the ID of the currently active foreground turn (0 when idle).
+	// goroutineID and jobActive detect reentrant blocking calls made from the loop goroutine itself.
+	// inTimer, depthBiasApplied, execScope, asyncStack, sharedBatch, lastBatchScope,
+	// pendingSubs, selfInterruptedScope, and Promise bootstrap handles are accessed
+	// exclusively on the single loop goroutine.
 	activeScope          atomic.Int64
 	goroutineID          atomic.Uint64
 	jobActive            atomic.Bool
@@ -130,10 +140,22 @@ type EventLoop struct {
 	execScope            asyncScope
 	asyncStack           []asyncScopeFrame
 	sharedBatch          bool
+	lastBatchScope       int64
 	awaitJobs            []func(*moejs.Runtime)
 	nextSubID            uint64
 	pendingSubs          map[uint64]*pendingReaction
 	selfInterruptedScope int64
+
+	nativeQueueMicrotask *moejs.Object
+	wrappedMicrotasks    map[*moejs.Object]struct{}
+	publicPromiseCtor    *moejs.Object
+	publicSpeciesGetter  *moejs.Object
+	resolvedZero         *moejs.Object
+	assimilateThenable   *moejs.Object
+	internalThenDepth    int
+
+	// Optional loop-goroutine-only test hook invoked when an await observer delivers.
+	onAwaitObserver func(scope int64)
 
 	wakeupCh  chan struct{}
 	closingCh chan struct{}
@@ -148,8 +170,8 @@ type EventLoop struct {
 }
 
 // NewEventLoop creates a new EventLoop with its own moejs.Runtime (mutable intrinsics,
-// pure Go interpreter), installs timer globals, registers the Promise rejection tracker,
-// and starts the single loop goroutine.
+// pure Go interpreter), installs timer and microtask globals, registers the Promise
+// rejection tracker, and starts the single loop goroutine.
 func NewEventLoop(cfg EventLoopConfig) *EventLoop {
 	vm := moejs.NewRuntime(moejs.Options{
 		MutableIntrinsics: true,
@@ -179,6 +201,7 @@ func NewEventLoop(cfg EventLoopConfig) *EventLoop {
 		canceledScopes:     make(map[int64]struct{}),
 		activeInterrupts:   make(map[uint64]int64),
 		pendingSubs:        make(map[uint64]*pendingReaction),
+		wrappedMicrotasks:  make(map[*moejs.Object]struct{}),
 		wakeupCh:           make(chan struct{}, 1),
 		closingCh:          make(chan struct{}),
 		doneCh:             make(chan struct{}),
@@ -216,7 +239,53 @@ func NewEventLoop(cfg EventLoopConfig) *EventLoop {
 	return l
 }
 
+// NewPromise creates a pending Promise on the EventLoop's runtime along with
+// resolve and reject functions. Must be called on the loop goroutine.
+// Settling from outside an active JS call isolates the resulting microtask
+// drain so untracked native continuations never inherit the settling scope,
+// while restoring the caller's scope before returning.
+func (l *EventLoop) NewPromise() (p moejs.Value, resolve, reject func(moejs.Value) error) {
+	p, rawResolve, rawReject := l.vm.NewPromise()
+	wrap := func(settle func(moejs.Value) error) func(moejs.Value) error {
+		return func(v moejs.Value) error {
+			if l.realm.CallDepth() > 0 {
+				return settle(v)
+			}
+			prevExec := l.execScope
+			l.mu.Lock()
+			prevRunning := l.runningScope
+			l.mu.Unlock()
+
+			l.realm.HoldJobs()
+			err := settle(v)
+			l.clearExecScopeForDrain()
+			err = l.realm.ReleaseJobs(err)
+
+			l.execScope = prevExec
+			l.mu.Lock()
+			l.runningScope = prevRunning
+			l.mu.Unlock()
+			return err
+		}
+	}
+	return p, wrap(rawResolve), wrap(rawReject)
+}
+
+// SetPromiseRejectionTracker sets the Promise rejection lifecycle callback on
+// the underlying MoeJS runtime. Must be called on the loop goroutine.
+func (l *EventLoop) SetPromiseRejectionTracker(fn func(p moejs.Value, op moejs.PromiseRejectionOperation)) {
+	l.vm.SetPromiseRejectionTracker(fn)
+}
+
 func (l *EventLoop) collectLiveRoots(add func(moejs.Value)) {
+	for _, o := range []*moejs.Object{
+		l.nativeQueueMicrotask, l.publicPromiseCtor, l.publicSpeciesGetter,
+		l.resolvedZero, l.assimilateThenable,
+	} {
+		if o != nil {
+			add(objVal(o))
+		}
+	}
 	l.mu.Lock()
 	for _, entry := range l.timers {
 		if entry.fn != nil {
@@ -228,6 +297,9 @@ func (l *EventLoop) collectLiveRoots(add func(moejs.Value)) {
 	}
 	l.mu.Unlock()
 	for _, sub := range l.pendingSubs {
+		if !sub.microtask && sub.source.Value() == nil {
+			continue
+		}
 		if sub.onFulfilled != nil {
 			add(objVal(sub.onFulfilled))
 		}
@@ -237,15 +309,40 @@ func (l *EventLoop) collectLiveRoots(add func(moejs.Value)) {
 	}
 }
 
+func isSoftInterrupt(err error) bool {
+	if err == nil {
+		return false
+	}
+	intErr, ok := err.(*moejs.InterruptedError)
+	if !ok {
+		return false
+	}
+	var memErr *moejs.MemoryLimitError
+	return !errors.As(intErr, &memErr)
+}
+
+func isMemoryLimitError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var memErr *moejs.MemoryLimitError
+	return errors.As(err, &memErr)
+}
+
 // callWithDepthLimit enforces l.maxCallStackSize inside user JS execution by
-// biasing MoeJS's callDepth up to MaxCallDepth - maxCallStackSize on outermost entry.
+// biasing MoeJS's callDepth so user frames have up to maxCallStackSize depth
+// without internal HoldJobs frames starving small configured stack limits.
 // Must be called on the loop goroutine.
 func (l *EventLoop) callWithDepthLimit(fn func() (moejs.Value, error)) (moejs.Value, error) {
 	if l.depthBiasApplied || l.maxCallStackSize <= 0 || l.maxCallStackSize >= moejsengine.MaxCallDepth {
 		return fn()
 	}
-	bias := moejsengine.MaxCallDepth - l.maxCallStackSize
-	avail := moejsengine.MaxCallDepth - 1 - l.realm.CallDepth()
+	curDepth := l.realm.CallDepth()
+	bias := moejsengine.MaxCallDepth - l.maxCallStackSize - curDepth
+	if bias <= 0 {
+		return fn()
+	}
+	avail := moejsengine.MaxCallDepth - 1 - curDepth
 	if avail <= 0 {
 		return fn()
 	}
@@ -343,7 +440,9 @@ func (l *EventLoop) CurrentConsoleContext() (int64, bool) {
 }
 
 // IsBackgroundExecution reports whether code currently executing on the loop
-// goroutine belongs to a background context. Must be called on the loop goroutine.
+// goroutine belongs to a background context (either no foreground turn is active,
+// or a timer/reaction callback from a finished turn is firing). Must be called on
+// the loop goroutine.
 func (l *EventLoop) IsBackgroundExecution() bool {
 	_, bg := l.CurrentConsoleContext()
 	return bg
@@ -354,12 +453,17 @@ func (l *EventLoop) currentOwnerScope() int64 {
 }
 
 // SelfInterrupt requests an immediate VM interrupt on the event loop goroutine
-// scoped to the currently executing scope (e.g. builtin exit()).
+// scoped to the currently executing scope (e.g. builtin exit()). The interrupt
+// flag is guaranteed to be cleared as soon as scope exits if not already consumed.
+// Must be called on the event loop goroutine.
 func (l *EventLoop) SelfInterrupt(scope int64, v any) {
 	l.selfInterruptedScope = scope
 	l.vm.Interrupt(v)
 }
 
+// releaseScopeInterruptsLocked removes any active interrupt tokens scoped specifically
+// to scope once that scope exits execution on the loop goroutine, and clears the VM
+// interrupt flag immediately if no other interrupt tokens remain.
 func (l *EventLoop) releaseScopeInterruptsLocked(scope int64) {
 	if scope <= 0 || len(l.activeInterrupts) == 0 {
 		return
@@ -411,6 +515,7 @@ func (l *EventLoop) restoreScopeOnExit(stackBase int, prevExec asyncScope, prevR
 
 // WithScopeOnLoop executes fn synchronously on the loop goroutine while attributing
 // both execScope and runningScope to scope (restoring previous values on return).
+// Must be called on the loop goroutine.
 func (l *EventLoop) WithScopeOnLoop(scope int64, fn func()) {
 	l.mu.Lock()
 	hosts := l.liveScopes[scope]
@@ -418,6 +523,8 @@ func (l *EventLoop) WithScopeOnLoop(scope int64, fn func()) {
 	l.withAsyncScope(asyncScope{id: scope, hosts: hosts}, fn)
 }
 
+// withAsyncScope executes fn on the loop goroutine with execScope and runningScope
+// bound to scope, restoring the previous scope on normal return, throw, or panic.
 func (l *EventLoop) withAsyncScope(scope asyncScope, fn func()) {
 	stackBase := len(l.asyncStack)
 	prevExec := l.execScope
@@ -426,8 +533,22 @@ func (l *EventLoop) withAsyncScope(scope asyncScope, fn func()) {
 	l.runningScope = scope.id
 	l.execScope = scope
 	l.mu.Unlock()
+	l.asyncStack = append(l.asyncStack, asyncScopeFrame{
+		prevExec:    prevExec,
+		prevRunning: prevRunning,
+		scope:       scope.id,
+	})
 	defer l.restoreScopeOnExit(stackBase, prevExec, prevRunning, scope.id)
 	fn()
+}
+
+func (l *EventLoop) noteBatchScope(scopeID int64) {
+	if scopeID != 0 {
+		if l.lastBatchScope != 0 && l.lastBatchScope != scopeID {
+			l.sharedBatch = true
+		}
+		l.lastBatchScope = scopeID
+	}
 }
 
 func (l *EventLoop) installGlobals() {
@@ -438,9 +559,41 @@ func (l *EventLoop) installGlobals() {
 	_ = defineGlobalProp(realm, "clearInterval", objVal(makeHostFunc(realm, "clearInterval", 1, l.jsClearTimer)))
 	_ = defineGlobalProp(realm, "setImmediate", objVal(makeHostFunc(realm, "setImmediate", 1, l.jsSetImmediate)))
 	_ = defineGlobalProp(realm, "clearImmediate", objVal(makeHostFunc(realm, "clearImmediate", 1, l.jsClearTimer)))
+
+	// Wrap queueMicrotask at EventLoop creation so even bare EventLoops capture
+	// registering asyncScope. Deduplicated via wrappedMicrotaskTag when Runtime
+	// bootstrap also wraps queueMicrotask.
+	if qm := getGlobal(realm, "queueMicrotask"); isCallable(qm) {
+		l.nativeQueueMicrotask = qm.AsObject()
+		wrappedQM := makeHostFunc(realm, "queueMicrotask", 1, l.jsQueueMicrotask)
+		_ = defineDataProp(realm, realm.Global, "queueMicrotask", objVal(wrappedQM), true, false, true)
+	}
 }
 
-// wrapMicrotask captures the registering asyncScope for queueMicrotask callbacks.
+func (l *EventLoop) jsQueueMicrotask(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+	cbVal := moejs.Arg(args, 0)
+	if !isCallable(cbVal) {
+		return r.CallObject(l.nativeQueueMicrotask, moejs.Undefined(), args)
+	}
+	// If already wrapped by slotBootstrapJS -> wrapMicrotask, do not double-wrap.
+	cbObj := cbVal.AsObject()
+	if _, already := l.wrappedMicrotasks[cbObj]; already {
+		delete(l.wrappedMicrotasks, cbObj)
+		return r.CallObject(l.nativeQueueMicrotask, moejs.Undefined(), []moejs.Value{cbVal})
+	}
+	wrapped, err := l.wrapMicrotask(r, moejs.Undefined(), []moejs.Value{cbVal})
+	if err != nil {
+		return moejs.Undefined(), err
+	}
+	if wrapped.IsObject() {
+		delete(l.wrappedMicrotasks, wrapped.AsObject())
+	}
+	return r.CallObject(l.nativeQueueMicrotask, moejs.Undefined(), []moejs.Value{wrapped})
+}
+
+// wrapMicrotask captures the registering asyncScope for queueMicrotask callbacks
+// and registers them in pendingSubs so surviving turns' microtasks recover if
+// another turn interrupts and triggers MoeJS dropJobs.
 func (l *EventLoop) wrapMicrotask(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
 	cbVal := moejs.Arg(args, 0)
 	if !isCallable(cbVal) {
@@ -448,21 +601,60 @@ func (l *EventLoop) wrapMicrotask(r *moejs.Realm, _ moejs.Value, args []moejs.Va
 	}
 	cb := cbVal.AsObject()
 	origin := asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts, reload: l.execScope.reload}
+
+	l.mu.Lock()
+	canceled := l.closing || l.closed || l.isScopeCanceledLocked(origin.id) || origin.isReloadAborted()
+	tracked := false
+	if !canceled && origin.hosts != nil {
+		origin.hosts.reactions++
+		l.pendingReactions++
+		tracked = true
+	}
+	l.mu.Unlock()
+
+	if canceled {
+		noop := makeHostFunc(r, "microtask", 0, func(_ *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
+			return moejs.Undefined(), nil
+		})
+		l.wrappedMicrotasks[noop] = struct{}{}
+		return objVal(noop), nil
+	}
+
+	l.nextSubID++
+	sub := &pendingReaction{
+		id:        l.nextSubID,
+		origin:    origin,
+		tracked:   tracked,
+		microtask: true,
+	}
+
 	wrapped := makeHostFunc(r, "microtask", 0, func(rlm *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
-		if l.IsScopeCanceled(origin.id) {
+		if !l.claimReactionExecution(sub) {
 			return moejs.Undefined(), nil
 		}
+		if l.IsScopeCanceled(origin.id) || origin.isReloadAborted() {
+			return moejs.Undefined(), nil
+		}
+		l.noteBatchScope(origin.id)
 		var err error
 		l.withAsyncScope(origin, func() {
-			if l.currentScopeCanceled() {
+			if l.currentScopeCanceled() || origin.isReloadAborted() {
 				return
 			}
 			_, err = l.callWithDepthLimit(func() (moejs.Value, error) {
 				return rlm.CallObject(cb, moejs.Undefined(), nil)
 			})
+			if isSoftInterrupt(err) && l.consumeReactionInterrupt(origin.id) {
+				err = nil
+			}
 		})
 		return moejs.Undefined(), err
 	})
+	l.wrappedMicrotasks[wrapped] = struct{}{}
+	sub.onFulfilled = wrapped
+	if l.pendingSubs != nil {
+		l.pendingSubs[sub.id] = sub
+	}
 	return objVal(wrapped), nil
 }
 
@@ -503,12 +695,38 @@ func (l *EventLoop) RunSync(fn func(*moejs.Runtime)) error {
 	case <-done:
 		return nil
 	case <-l.doneCh:
-		return ErrRuntimeClosed
+		select {
+		case <-done:
+			return nil
+		default:
+			return ErrRuntimeClosed
+		}
+	case <-l.closingCh:
+		select {
+		case <-done:
+			return nil
+		default:
+			return ErrRuntimeClosed
+		}
 	}
 }
 
+func (l *EventLoop) enqueueAwaitJob(fn func(*moejs.Runtime)) {
+	if fn == nil {
+		return
+	}
+	l.mu.Lock()
+	if l.closing || l.closed {
+		l.mu.Unlock()
+		return
+	}
+	l.awaitJobs = append(l.awaitJobs, fn)
+	l.mu.Unlock()
+	l.signal()
+}
+
 func (l *EventLoop) cancelTimerLocked(entry *timerEntry) {
-	entry.canceled = true
+	entry.canceled = true // also guards callbacks already queued for the loop
 	if entry.timer != nil {
 		entry.timer.Stop()
 	}
@@ -532,7 +750,7 @@ func (l *EventLoop) cancelTimersAfter(checkpoint int64) {
 }
 
 // CancelScope discards pending timers, queued callbacks and host settlements
-// for the interrupted turn.
+// for the interrupted turn. The runtime separately cancels the Go handlers.
 func (l *EventLoop) CancelScope(scope int64) {
 	if scope <= 0 {
 		return
@@ -611,6 +829,7 @@ func (l *EventLoop) BeginInterruptForScope(scope int64, v any) uint64 {
 
 // EndInterrupt schedules a barrier job on the event loop that releases tok and clears
 // the VM interrupt flag once no other interrupt tokens remain active.
+// Waiting up to grace proves whether the loop goroutine stopped and is responsive.
 func (l *EventLoop) EndInterrupt(tok uint64, grace time.Duration) bool {
 	if tok == 0 {
 		return true
@@ -688,7 +907,8 @@ func (l *EventLoop) Terminate() {
 	l.TerminateTimeout(defaultTerminateGrace)
 }
 
-// TerminateTimeout initiates loop termination and waits up to wait for the loop
+// TerminateTimeout initiates loop termination (stopping new jobs, canceling all
+// timers, and interrupting the VM immediately) and waits up to wait for the loop
 // goroutine to exit cleanly.
 func (l *EventLoop) TerminateTimeout(wait time.Duration) bool {
 	l.mu.Lock()
@@ -765,9 +985,14 @@ func (l *EventLoop) OnLoopGoroutine() bool {
 
 func (l *EventLoop) runJobSafe(job func(*moejs.Runtime)) {
 	l.sharedBatch = false
+	l.lastBatchScope = 0
 	l.jobActive.Store(true)
+	cs := l.realm.CallState()
+	startDepth := l.realm.CallDepth()
 	defer func() {
+		panicked := false
 		if rec := recover(); rec != nil {
+			panicked = true
 			if _, isInt := rec.(*moejs.InterruptedError); isInt {
 				l.mu.Lock()
 				if !l.closing && len(l.activeInterrupts) == 0 {
@@ -781,6 +1006,14 @@ func (l *EventLoop) runJobSafe(job func(*moejs.Runtime)) {
 					Filename: "<eventloop>",
 				})
 			}
+		}
+		l.internalThenDepth = 0
+		// If a Go panic unwound out of a held call (even if caught inside job,
+		// such as runtime.go's Eval panic guard), restore MoeJS's interpreter
+		// call depth and drop stranded jobs so future turns never wedge.
+		if panicked || (startDepth == 0 && l.realm.CallDepth() != 0) {
+			l.realm.RestoreCallState(cs)
+			l.realm.DropJobs(errors.New("event loop recovered panic"))
 		}
 		if len(l.asyncStack) > 0 || l.execScope != (asyncScope{}) {
 			l.restoreScopeOnExit(0, asyncScope{}, 0, 0)
@@ -814,14 +1047,21 @@ func (l *EventLoop) run() {
 			l.mu.Unlock()
 			return
 		}
+		// Reaching the next job proves responsiveness. A backlog of other
+		// turns' continuations must not consume the interrupt grace period.
 		for _, acknowledge := range l.interruptBarriers {
 			acknowledge()
 		}
 		l.interruptBarriers = nil
+		// Finish isolated continuations before timers and other submissions.
+		// Each gets its own MoeJS drain, so an interrupt cannot drop a peer.
 		if len(l.awaitJobs) != 0 {
 			job := l.awaitJobs[0]
 			l.awaitJobs[0] = nil
 			l.awaitJobs = l.awaitJobs[1:]
+			if len(l.awaitJobs) == 0 {
+				l.awaitJobs = nil
+			}
 			l.mu.Unlock()
 			l.runJobSafe(job)
 			continue
@@ -858,7 +1098,10 @@ func (l *EventLoop) scheduleTimer(r *moejs.Realm, args []moejs.Value, interval b
 	}
 	cb := cbVal.AsObject()
 
-	delay := parseDelay(moejs.Arg(args, 1))
+	delay, err := parseDelay(r, moejs.Arg(args, 1))
+	if err != nil {
+		return moejs.Undefined(), err
+	}
 	if interval && delay < minInterval {
 		delay = minInterval
 	}
@@ -869,18 +1112,21 @@ func (l *EventLoop) scheduleTimer(r *moejs.Realm, args []moejs.Value, interval b
 		copy(cbArgs, args[2:])
 	}
 	ownerScope := l.currentOwnerScope()
+	hosts := l.execScope.hosts
+	reload := l.execScope.reload
 
 	l.mu.Lock()
 	l.nextTimerID++
 	id := l.nextTimerID
-	if l.closing || l.closed || l.isScopeCanceledLocked(ownerScope) || l.reloadAborted() {
+	if l.closing || l.closed || l.isScopeCanceledLocked(ownerScope) || (reload != nil && reload.aborted.Load()) {
 		l.mu.Unlock()
 		return moejs.Int(id), nil
 	}
 	entry := &timerEntry{
 		id:         id,
 		ownerScope: ownerScope,
-		hosts:      l.execScope.hosts,
+		hosts:      hosts,
+		reload:     reload,
 		interval:   interval,
 		delay:      delay,
 		fn:         cb,
@@ -908,38 +1154,47 @@ func (l *EventLoop) jsSetImmediate(r *moejs.Realm, _ moejs.Value, args []moejs.V
 		copy(cbArgs, args[1:])
 	}
 	ownerScope := l.currentOwnerScope()
+	hosts := l.execScope.hosts
+	reload := l.execScope.reload
 
 	l.mu.Lock()
 	l.nextTimerID++
 	id := l.nextTimerID
-	if l.closing || l.closed || l.isScopeCanceledLocked(ownerScope) || l.reloadAborted() {
+	if l.closing || l.closed || l.isScopeCanceledLocked(ownerScope) || (reload != nil && reload.aborted.Load()) {
 		l.mu.Unlock()
 		return moejs.Int(id), nil
 	}
 	entry := &timerEntry{
 		id:         id,
 		ownerScope: ownerScope,
-		hosts:      l.execScope.hosts,
+		hosts:      hosts,
+		reload:     reload,
 		fn:         cb,
 		args:       cbArgs,
 	}
 	l.registerTimerLocked(entry)
-	l.mu.Unlock()
-
-	l.RunOnLoop(func(vm *moejs.Runtime) {
+	l.jobs = append(l.jobs, func(*moejs.Runtime) {
 		l.executeTimerEntry(id, entry)
 	})
+	l.mu.Unlock()
+	l.signal()
+
 	return moejs.Int(id), nil
 }
 
+// Keep the registering callback's host limits even after its foreground
+// scope leaves. Promise resolution can run JS outside the reaction itself.
 func (l *EventLoop) scheduleCallback(origin asyncScope, delay time.Duration, fn func(*moejs.Runtime)) bool {
 	if fn == nil {
 		return false
 	}
+	if delay < 0 {
+		delay = 0
+	}
 	l.mu.Lock()
 	l.nextTimerID++
 	id := l.nextTimerID
-	if l.closing || l.closed || l.isScopeCanceledLocked(origin.id) || l.reloadAborted() {
+	if l.closing || l.closed || l.isScopeCanceledLocked(origin.id) || origin.isReloadAborted() {
 		l.mu.Unlock()
 		return false
 	}
@@ -947,16 +1202,11 @@ func (l *EventLoop) scheduleCallback(origin asyncScope, delay time.Duration, fn 
 		id:         id,
 		ownerScope: origin.id,
 		hosts:      origin.hosts,
+		reload:     origin.reload,
 		delay:      delay,
 		goFn:       fn,
 	}
 	l.registerTimerLocked(entry)
-	if delay <= 0 {
-		l.mu.Unlock()
-		return l.RunOnLoop(func(vm *moejs.Runtime) {
-			l.executeTimerEntry(id, entry)
-		})
-	}
 	entry.timer = time.AfterFunc(delay, func() {
 		l.fireTimer(id, entry)
 	})
@@ -964,12 +1214,12 @@ func (l *EventLoop) scheduleCallback(origin asyncScope, delay time.Duration, fn 
 	return true
 }
 
-func (l *EventLoop) jsClearTimer(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+func (l *EventLoop) jsClearTimer(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
 	if len(args) == 0 {
 		return moejs.Undefined(), nil
 	}
-	id, ok := valueToInt64(args[0])
-	if !ok || id <= 0 {
+	id, ok := parseTimerID(r, args[0])
+	if !ok {
 		return moejs.Undefined(), nil
 	}
 	l.mu.Lock()
@@ -981,74 +1231,158 @@ func (l *EventLoop) jsClearTimer(_ *moejs.Realm, _ moejs.Value, args []moejs.Val
 }
 
 func (l *EventLoop) fireTimer(id int64, entry *timerEntry) {
-	l.RunOnLoop(func(vm *moejs.Runtime) {
+	l.mu.Lock()
+	if l.closing || l.closed || entry.canceled || l.isScopeCanceledLocked(entry.ownerScope) || (entry.reload != nil && entry.reload.aborted.Load()) {
+		l.removeTimerLocked(id)
+		l.mu.Unlock()
+		return
+	}
+	l.jobs = append(l.jobs, func(*moejs.Runtime) {
 		l.executeTimerEntry(id, entry)
 	})
+	l.mu.Unlock()
+	l.signal()
 }
 
 func (l *EventLoop) executeTimerEntry(id int64, entry *timerEntry) {
 	l.mu.Lock()
-	if l.closing || l.closed || entry.canceled || l.isScopeCanceledLocked(entry.ownerScope) {
+	if l.closing || l.closed || entry.canceled || l.isScopeCanceledLocked(entry.ownerScope) || (entry.reload != nil && entry.reload.aborted.Load()) {
+		l.removeTimerLocked(id)
 		l.mu.Unlock()
 		return
 	}
-	if !entry.interval {
-		entry.fired = true
-		l.removeTimerLocked(id)
-	}
+	entry.fired = !entry.interval
 	l.mu.Unlock()
+	if !entry.interval {
+		// Count a one-shot (including an immediate) until its callback exits.
+		defer func() {
+			l.mu.Lock()
+			l.removeTimerLocked(id)
+			l.mu.Unlock()
+		}()
+	}
 
+	// Even a panic while reporting an exception must not strand an interval timer.
+	if entry.interval {
+		defer l.rescheduleInterval(id, entry)
+	}
+
+	origin := asyncScope{id: entry.ownerScope, hosts: entry.hosts, reload: entry.reload}
 	prevInTimer := l.inTimer
 	l.inTimer = true
 	defer func() { l.inTimer = prevInTimer }()
 
-	scope := asyncScope{id: entry.ownerScope, hosts: entry.hosts}
+	reportTimerErr := func(err error) {
+		if err == nil || l.IsClosing() {
+			return
+		}
+		if isMemoryLimitError(err) {
+			l.ClearInterruptIfActive()
+			l.vm.ResetAllocation()
+		}
+		if !isSoftInterrupt(err) && l.onTimerError != nil {
+			// Mapping an exception can invoke getters, toString or more JS. Keep
+			// the timer's lifetime through that work, including for setImmediate.
+			l.withAsyncScope(origin, func() { l.onTimerError(l.mapError(err)) })
+		}
+	}
+
 	if entry.goFn != nil {
-		l.withAsyncScope(scope, func() {
+		// Bracket goFn (e.g. sleep settlement) with HoldJobs -> clearExecScopeForDrain
+		// -> ReleaseJobs so untracked native continuations woken by settlement cannot
+		// borrow the timer's registering turn authorization.
+		l.realm.HoldJobs()
+		l.withAsyncScope(origin, func() {
+			// Re-check cancellation AFTER publishing runningScope so a racing
+			// CancelScope + BeginInterruptForScope cannot miss this callback.
+			if l.currentScopeCanceled() || origin.isReloadAborted() {
+				return
+			}
 			entry.goFn(l.vm)
 		})
-	} else if entry.fn != nil {
+		l.clearExecScopeForDrain()
+		drainErr := l.realm.ReleaseJobs(nil)
+		reportTimerErr(drainErr)
+		return
+	}
+
+	if entry.fn != nil {
 		var callErr error
 		l.realm.HoldJobs()
-		l.withAsyncScope(scope, func() {
+		l.withAsyncScope(origin, func() {
+			// Re-check cancellation AFTER publishing runningScope so a racing
+			// CancelScope + BeginInterruptForScope cannot miss this callback.
+			if l.currentScopeCanceled() || origin.isReloadAborted() {
+				return
+			}
 			_, callErr = l.callWithDepthLimit(func() (moejs.Value, error) {
 				return l.realm.CallObject(entry.fn, moejs.Undefined(), entry.args)
 			})
 		})
 		l.clearExecScopeForDrain()
 		callErr = l.realm.ReleaseJobs(callErr)
-		if callErr != nil && !l.IsClosing() {
-			if _, isInt := callErr.(*moejs.InterruptedError); !isInt && l.onTimerError != nil {
-				l.onTimerError(l.mapError(callErr))
-			}
-		}
-	}
-
-	if entry.interval {
-		l.mu.Lock()
-		if !l.closing && !l.closed && !entry.canceled && !l.isScopeCanceledLocked(entry.ownerScope) {
-			entry.timer = time.AfterFunc(entry.delay, func() {
-				l.fireTimer(id, entry)
-			})
-		} else {
-			l.removeTimerLocked(id)
-		}
-		l.mu.Unlock()
+		reportTimerErr(callErr)
 	}
 }
 
-func parseDelay(v moejs.Value) time.Duration {
-	if !v.IsNumber() {
-		return 0
+func (l *EventLoop) rescheduleInterval(id int64, entry *timerEntry) {
+	l.mu.Lock()
+	if l.closing || l.closed || entry.canceled || l.isScopeCanceledLocked(entry.ownerScope) || (entry.reload != nil && entry.reload.aborted.Load()) {
+		l.removeTimerLocked(id)
+		l.mu.Unlock()
+		return
 	}
-	f := v.AsNumber()
+	entry.timer = time.AfterFunc(entry.delay, func() {
+		l.fireTimer(id, entry)
+	})
+	l.mu.Unlock()
+}
+
+func parseDelay(r *moejs.Realm, v moejs.Value) (time.Duration, error) {
+	if v.IsUndefined() || v.IsNull() || v.IsHole() {
+		return 0, nil
+	}
+	var f float64
+	if v.IsNumber() {
+		f = v.AsNumber()
+	} else {
+		n, err := r.ToNumber(v)
+		if err != nil {
+			return 0, err
+		}
+		f = n
+	}
 	if math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 {
-		return 0
+		return 0, nil
 	}
 	if f > maxTimerDelayMs {
 		f = maxTimerDelayMs
 	}
-	return time.Duration(int64(f)) * time.Millisecond
+	return time.Duration(int64(f)) * time.Millisecond, nil
+}
+
+func parseTimerID(r *moejs.Realm, v moejs.Value) (int64, bool) {
+	if v.IsUndefined() || v.IsNull() || v.IsHole() {
+		return 0, false
+	}
+	var f float64
+	if v.IsNumber() {
+		f = v.AsNumber()
+	} else {
+		n, err := r.ToNumber(v)
+		if err != nil {
+			return 0, false
+		}
+		f = n
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 {
+		return 0, false
+	}
+	id := int64(f)
+	if float64(id) != math.Trunc(f) {
+		return 0, false
+	}
+	return id, true
 }
 
 func defaultMapLoopError(err error) *EvalError {

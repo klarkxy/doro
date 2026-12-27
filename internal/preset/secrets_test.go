@@ -715,3 +715,20 @@ func TestOverlappingPreviewKeepsAdjacentMasks(t *testing.T) {
 		t.Fatalf("adjacent masks in suffix: got %q changed=%v, want %q", got, changed, want)
 	}
 }
+
+func TestPreviewBoundsDeepMaskCascades(t *testing.T) {
+	s := NewSecretScrubber("synthetic-key", "***aaaaa")
+	if got := s.RedactOverlapping("synthetic-key" + strings.Repeat("a", 50000)); got != SecretMask {
+		t.Fatalf("deep cascade left %d bytes", len(got))
+	}
+}
+
+func BenchmarkRedactSparseField(b *testing.B) {
+	const key = "synthetic-key"
+	s := NewSecretScrubber(key, "unmatched-key")
+	text := key + strings.Repeat("x", 1<<20)
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = s.RedactOverlapping(text)
+	}
+}

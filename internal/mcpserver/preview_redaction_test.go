@@ -225,3 +225,47 @@ func TestMCPPreviewOverlappingLiterals(t *testing.T) {
 		})
 	}
 }
+
+func TestMCPPreviewCascadingMasks(t *testing.T) {
+	const raw = "synthetic-key"
+	// The middle mask creates a longer literal that sorts before it.
+	// The second field forms two matches sharing the bytes between masks.
+	const edge = "LEFTabc" + raw + "deRIGHT/START" + raw + "uv" + raw + "FINAL"
+	srv, err := New(Config{TrustMode: true, DisableArchive: true, MaxResultBytes: 128,
+		Secrets: preset.NewSecretScrubber(raw, "abc***de", "LEFT***RIGHT", "START***uv", "uv***FINAL"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	for _, middle := range []string{"/", strings.Repeat("x", 10000)} {
+		_, out, err := srv.handleRunCode(t.Context(), nil, RunCodeInput{
+			Code:   "console.log(inputs.source); inputs.source",
+			Inputs: map[string]any{"source": edge + middle + edge},
+		})
+		p, ok := out.Result.(string)
+		if err != nil || !ok || !strings.HasPrefix(p, "***/***") || !strings.HasSuffix(p, "***/***") ||
+			len(out.Logs) != 1 || out.Logs[0].Message != "***/***"+middle+"***/***" {
+			t.Fatalf("middle=%d result=%q logs=%d err=%v", len(middle), p, len(out.Logs), err)
+		}
+	}
+}
+
+func TestMCPRedactsLargeLogsBeforeTruncation(t *testing.T) {
+	const key = "synthetic-long-key"
+	srv, err := New(Config{TrustMode: true, DisableArchive: true, MaxLogBytes: 64,
+		Secrets: preset.NewSecretScrubber(key),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	_, out, err := srv.handleRunCode(t.Context(), nil, RunCodeInput{
+		Code:   `console.log(inputs.line); console.log(inputs.line); 1`,
+		Inputs: map[string]any{"line": strings.Repeat("x", 40) + key + strings.Repeat("z", 1<<20)},
+	})
+	want := strings.Repeat("x", 40) + "***z... [truncated]"
+	if err != nil || len(out.Logs) != 1 || out.Logs[0].Message != want || !out.LogsTruncated || out.LogsDropped != 1 {
+		t.Fatalf("unexpected large log: %+v (%v)", out, err)
+	}
+}

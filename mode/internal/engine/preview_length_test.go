@@ -43,7 +43,7 @@ func TestPreviewLengthFastPaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, w := r.stringEdges(ascii.(goja.String), 64)
+	_, _, w := r.stringEdges(ascii.(goja.String), 64, nil)
 	if w.total != 100000 {
 		t.Fatalf("native ASCII length not available at the edges: %+v", w)
 	}
@@ -59,18 +59,18 @@ func TestPreviewLengthFastPaths(t *testing.T) {
 	runtime.GC() // the live binding must still hit after collection
 	// Disable scanning to distinguish cache hits from equal byte lengths.
 	r.closed.Store(true)
-	if n, ok := r.importedPreviewUnits(js); !ok || n != 100000 {
+	if n, ok := r.importedPreviewUnits(js, nil); !ok || n != 100000 {
 		t.Fatalf("repeated import: %d %v", n, ok)
 	}
-	if _, ok := r.importedPreviewUnits(other); ok {
+	if _, ok := r.importedPreviewUnits(other, nil); ok {
 		t.Fatal("different import reused the previous count")
 	}
 	r.rememberPreviewLength(nil, ExecResult{})
-	if _, ok := r.importedPreviewUnits(js); ok {
+	if _, ok := r.importedPreviewUnits(js, nil); ok {
 		t.Fatal("count retained past a different result")
 	}
 	_ = other.Length()
-	if n, ok := r.importedPreviewUnits(other); !ok || n != 200000 {
+	if n, ok := r.importedPreviewUnits(other, nil); !ok || n != 200000 {
 		t.Fatalf("Goja already inspected this string: %d %v", n, ok)
 	}
 }

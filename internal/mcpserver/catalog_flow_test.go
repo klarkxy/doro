@@ -137,3 +137,22 @@ func TestRunCodeSearchToAuthorizedCallInOneTurn(t *testing.T) {
 	}
 	t.Logf("hit=%s, run_code=1, downstream calls=%d, extra discovery POSTs=%d", out.Result, calls.Load(), posts-calls.Load())
 }
+
+func TestCatalogDelegationPreservesSessionOverride(t *testing.T) {
+	base := mode.NewStaticRegistry(nil)
+	if err := base.RegisterModule(mode.NativeModule{Name: "session", Discover: func() []mode.Operation {
+		t.Error("consulted shadowed session provider")
+		return nil
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	reg := &vmOverlayRegistry{base: base, sessionExports: map[string]any{"active": true}}
+	got, err := mode.Run(t.Context(), mode.Options{Modules: reg}, mode.Request{Code: `
+		require.available().join() === "session" && help("session").includes("active") &&
+		help.search("module:session:session").matches[0].summary.includes("session controls") &&
+		require("session").active === true
+	`})
+	if err != nil || got.Value != true {
+		t.Fatalf("session override lost: %v, %v", got.Value, err)
+	}
+}

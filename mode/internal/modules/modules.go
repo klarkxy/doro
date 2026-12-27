@@ -118,6 +118,9 @@ type NativeModule struct {
 	// Discover returns current, public operation metadata for this module.
 	// The host supplies an in-memory snapshot. It must never perform I/O,
 	// initialize a module or invoke a business operation on the JS loop.
+	// Keep (Source, Name) unique and the order stable across calls for
+	// unchanged data, especially when a provider spans multiple raw scans.
+	// Do not mutate a returned snapshot while callers are reading it.
 	Discover func() []Operation
 }
 
@@ -151,6 +154,7 @@ type PackageHelp struct {
 	// Preserve the catalog's partial signal unless an overlay replaces the description.
 	clippedDescription string
 	fullDescription    string
+	summaryAtClip      string
 
 	// A snapshot should never label a different, nested or replaced export.
 	entryID      string
@@ -181,7 +185,11 @@ func (h *PackageHelp) clone() *PackageHelp {
 // SnapshotListing detaches a host-owned listing, retaining any verified
 // entry identity. Registration, in contrast, copies only public help fields.
 func SnapshotListing(in []ModuleInfo) []ModuleInfo {
-	out := slices.Clone(in)
+	// Only packages with a top-level name can be advertised. Native
+	// registrations may have exact names containing slashes (e.g. mcp/x).
+	out := slices.DeleteFunc(slices.Clone(in), func(info ModuleInfo) bool {
+		return info.Kind == "package" && !isValidPackageName(info.Name)
+	})
 	for i := range out {
 		if h := out[i].Help; h != nil {
 			copied := *h
@@ -196,6 +204,12 @@ func SnapshotListing(in []ModuleInfo) []ModuleInfo {
 }
 
 func (info *ModuleInfo) setPackageDescription() {
+	// An overlay can narrow Summary to the visible prefix without changing
+	// Description. Never recover text from an earlier version of either field.
+	h := info.Help
+	if h.clippedDescription != info.Description || h.summaryAtClip != h.Summary {
+		h.clippedDescription, h.fullDescription, h.summaryAtClip = "", "", ""
+	}
 	if info.Description == "" {
 		info.Description = info.Help.Summary
 	}
@@ -204,9 +218,9 @@ func (info *ModuleInfo) setPackageDescription() {
 		for n > 0 && !utf8.RuneStart(info.Description[n]) {
 			n--
 		}
-		info.Help.fullDescription = info.Description
+		h.fullDescription, h.summaryAtClip = info.Description, h.Summary
 		info.Description = info.Description[:n] + "…"
-		info.Help.clippedDescription = info.Description
+		h.clippedDescription = info.Description
 	}
 }
 
@@ -228,6 +242,11 @@ func FullDescription(info ModuleInfo) string {
 // An overlay that only adds native modules may implement UnwrapModuleSources()
 // Registry to delegate virtual file resolution, including registration identity,
 // to its base. Overlays that change source bytes or origins must not unwrap.
+//
+// CatalogNativeSource(owner Registry, name string) Registry optionally delegates
+// read-only inspection of a native registration. Return nil unless owner is the
+// exact receiver and LookupNative forwards that name unchanged to the returned
+// registry. Source delegation alone never opts into native delegation.
 type Registry interface {
 	LookupNative(name string) (*NativeModule, bool)
 	LoadSource(virtualPath string) ([]byte, error)
@@ -236,6 +255,8 @@ type Registry interface {
 
 // AvailableLister is an optional Registry extension that reports all loadable
 // native modules and virtual packages (without leaking host filesystem paths).
+// It may publish both kinds for the same name. The engine resolves the
+// candidates against LookupNative without reading package sources on the VM.
 type AvailableLister interface {
 	ListAvailable() []ModuleInfo
 }

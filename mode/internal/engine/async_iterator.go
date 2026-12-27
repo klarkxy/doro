@@ -40,8 +40,8 @@ const asyncIteratorJS = `
   // Native async iterators await the result object, never its value.
   // Forward only the fields goja reads, after the cancellation check.
   // Resolving the gate with the original object would read "then" again.
-  async function asyncStep(result) {
-    const record = iteratorObject(await result);
+  function forwardRecord(result) {
+    const record = iteratorObject(result);
     return {
       __proto__: null,
       get done() { return record.done },
@@ -64,11 +64,11 @@ const asyncIteratorJS = `
           };
         }
         return {
-          next() { return guard(asyncStep(apply(next, iter, []))) },
+          next() { return guard(apply(next, iter, [])) },
           get return() {
             const close = iter.return;
             if (close == null) return undefined;
-            return () => guard(asyncStep(apply(close, iter, [])));
+            return () => guard(apply(close, iter, []));
           }
         };
       }

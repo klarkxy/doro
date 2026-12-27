@@ -459,6 +459,8 @@ func (m *moduleLoader) wrapResolveError(vm *goja.Runtime, spec string, err error
 	case errors.Is(err, modules.ErrModuleNotFound):
 		message = fmt.Sprintf("%s: %s (hint: %s)", ErrCapabilityNotFound, modules.ErrModuleNotFound, m.rt.requireHint(spec))
 		err = errors.Join(ErrCapabilityNotFound, err)
+	case errors.Is(err, modules.ErrModuleAccessDenied):
+		message = fmt.Sprintf("%s (hint: check the mounted module read permissions, %s)", modules.ErrModuleAccessDenied, discoverHint)
 	case errors.Is(err, modules.ErrInvalidSpecifier):
 		message = fmt.Sprintf("%s: use a virtual CommonJS name (hint: %s)", modules.ErrInvalidSpecifier, discoverHint)
 	case errors.Is(err, modules.ErrUnsupportedFormat):

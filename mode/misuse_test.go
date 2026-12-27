@@ -85,6 +85,9 @@ func TestReloadRejectionsOmitRequestedNames(t *testing.T) {
 func TestReloadResolveErrorsAreRedacted(t *testing.T) {
 	loaderErr := errors.New("private loader detail")
 	reg := mode.NewStaticRegistry(mode.SourceLoaderFunc(func(path string) ([]byte, error) {
+		if path == "/node_modules/private-blocked/package.json" {
+			return nil, errors.Join(mode.ErrModuleAccessDenied, loaderErr)
+		}
 		if path == "/node_modules/private-loader/package.json" {
 			return nil, loaderErr
 		}
@@ -98,6 +101,8 @@ func TestReloadResolveErrorsAreRedacted(t *testing.T) {
 		want error
 	}{
 		{`require.reload("private-loader")`, loaderErr},
+		{`require.reload("private-blocked")`, mode.ErrModuleAccessDenied},
+		{`require("private-blocked")`, mode.ErrModuleAccessDenied},
 		{`require.reload("private-missing")`, mode.ErrModuleNotFound},
 		{`await Promise.resolve().then(() => require.reload("private-missing"))`, mode.ErrModuleNotFound},
 		{`require.reload("/private/path")`, mode.ErrInvalidSpecifier},
@@ -117,6 +122,10 @@ func TestReloadResolveErrorsAreRedacted(t *testing.T) {
 			if frame.Filename == "<doro-bootstrap>" {
 				t.Errorf("internal reload frame in public stack: %+v", res.Error.Stack)
 			}
+		}
+		if tc.want == mode.ErrModuleAccessDenied && (!errors.Is(err, mode.ErrInvalidSpecifier) ||
+			!strings.Contains(res.Error.Message, "access denied")) {
+			t.Errorf("denied read lost its error classification: %v", err)
 		}
 		if tc.want == mode.ErrModuleNotFound && !errors.Is(err, mode.ErrCapabilityNotFound) {
 			t.Errorf("missing module lost capability error: %v", err)

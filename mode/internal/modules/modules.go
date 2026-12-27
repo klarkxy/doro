@@ -37,6 +37,10 @@ var (
 	// (such as host OS paths, drive letters, UNC paths, or package-escaping traversals).
 	ErrInvalidSpecifier = errors.New("invalid module specifier")
 
+	// ErrModuleAccessDenied identifies refused reads without disclosing the
+	// loader's diagnostic. Keep the existing ErrInvalidSpecifier category.
+	ErrModuleAccessDenied = fmt.Errorf("%w: module access denied", ErrInvalidSpecifier)
+
 	// ErrModuleLimitExceeded indicates that a module loading limit (depth, count, or total bytes) was exceeded.
 	ErrModuleLimitExceeded = errors.New("module limit exceeded")
 

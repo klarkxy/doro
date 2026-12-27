@@ -46,6 +46,7 @@ var (
 	ErrModuleNotFound      = modules.ErrModuleNotFound
 	ErrInvalidModuleName   = modules.ErrInvalidModuleName
 	ErrInvalidSpecifier    = modules.ErrInvalidSpecifier
+	ErrModuleAccessDenied  = modules.ErrModuleAccessDenied
 	ErrModuleLimitExceeded = modules.ErrModuleLimitExceeded
 	ErrUnsupportedFormat   = modules.ErrUnsupportedFormat
 	ErrSubpathNotExported  = modules.ErrSubpathNotExported

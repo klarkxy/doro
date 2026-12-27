@@ -267,3 +267,43 @@ func TestHostSessionRunner_ArchivedAfterFailedResetDoesNotReportSessionClosed(t 
 		t.Fatalf("Archived state must clear Index to 0 so _n is never suggested: %+v", res)
 	}
 }
+
+func TestHostSessionRunnerSourceWarnings(t *testing.T) {
+	key := host.SessionKey{Namespace: "acp", Name: "coverage"}
+	reg := mode.NewStaticRegistry(nil)
+	if err := reg.RegisterNative("fixture", map[string]any{
+		"page": mode.NewFunc("page", func(context.Context, []any) (any, error) {
+			return mode.HostResult{Value: []any{"first"}, SourceWarning: &mode.SourceWarning{
+				Source: "fs.glob", Reason: "maxPatterns", Hint: "Narrow the pattern.",
+			}}, nil
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := host.NewManager(host.Config{
+		DisableReaper: true,
+		VMFactory: func(context.Context, host.VMSpec) (host.VM, error) {
+			sess, err := mode.New(mode.Options{Modules: reg})
+			if err != nil {
+				return nil, err
+			}
+			return host.NewModeVM(sess), nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	runner := newHostSessionRunner(mgr, key, t.TempDir(), nil)
+	for _, failed := range []bool{false, true} {
+		code := `const page = await require("fixture").page(); return page.length`
+		if failed {
+			code = `await require("fixture").page(); throw Error("after page")`
+		}
+		got, err := runner.Execute(t.Context(), agent.ExecRequest{Code: code, ToolName: agent.DefaultToolName, CallID: "test"})
+		if (err != nil) != failed || (got.Error != nil) != failed || !got.SourceTruncated || got.Truncated ||
+			!strings.Contains(got.Notice, "fs.glob coverage is uncertain") || !strings.Contains(got.Notice, "Narrow the pattern.") {
+			t.Fatalf("failed=%v: %+v, %v", failed, got, err)
+		}
+	}
+}

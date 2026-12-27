@@ -27,6 +27,7 @@ func isMissingHistoryRef(message string) bool {
 // by the script, never the completeness of a file, search, or tool response.
 func applyResultHints(out *RunCodeOutput, sub host.SubmitResult) {
 	res := sub.Result
+	out.Notice = res.AppendSourceNotice(out.Notice)
 	var hints []string
 	if out.Notice != "" {
 		hints = append(hints, out.Notice)
@@ -114,6 +115,9 @@ func resultHint(sub host.SubmitResult) string {
 	}
 	if res.ResultRef == "_" {
 		hint += " The numbered binding was unavailable. Save _ to a variable before returning another value."
+	}
+	if len(res.SourceWarnings) > 0 {
+		hint += " Slicing cannot recover omitted source data."
 	}
 	return prefix + hint
 }

@@ -194,6 +194,10 @@ type RunCodeInput struct {
 
 // RunCodeOutput defines the structured JSON response for the run_code tool.
 type RunCodeOutput struct {
+	// Independent of output/log truncation, even for scalar JS results.
+	SourceWarnings        []mode.SourceWarning `json:"source_warnings,omitempty"`
+	SourceWarningsDropped int                  `json:"source_warnings_dropped,omitempty"`
+
 	Session                 string          `json:"session,omitempty"`
 	SessionID               string          `json:"session_id,omitempty"`
 	VMGeneration            int             `json:"vm_generation,omitempty"`
@@ -1101,6 +1105,8 @@ func buildRunCodeOutput(sessionName, logicalSessionID string, vmGen int, res mod
 		SessionID:               sessionID,
 		VMGeneration:            vmGen,
 		TurnSeq:                 res.TurnSeq,
+		SourceWarnings:          res.SourceWarnings,
+		SourceWarningsDropped:   res.SourceWarningsDropped,
 		SessionRebuilt:          rebuilt,
 		Notice:                  notice,
 		StatePartial:            res.StatePartial,

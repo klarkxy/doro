@@ -382,7 +382,7 @@ func (s *jsonResultState) convertObject(obj *goja.Object, depth int) (any, bool)
 			// Reserve every key and a one-digit value before reading any
 			// properties. The same reservation survives recursive conversion.
 			for i, k := range keys {
-				if s.sampler != nil && s.sampler.ambiguousKey(obj, k) {
+				if s.sampler != nil && s.sampler.ambiguousKey(obj, k, keys) {
 					s.oversized = true
 					return nil, false
 				}
@@ -807,7 +807,7 @@ func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
 		k := keys[i]
 		name := k
 		if f.rt.samplePreviews {
-			if f.ambiguousKey(obj, k) {
+			if f.ambiguousKey(obj, k, keys) {
 				f.omitted = true
 				return
 			}

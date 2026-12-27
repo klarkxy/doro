@@ -185,3 +185,33 @@ func TestSampledMixedCollectionNumbers(t *testing.T) {
 		}
 	}
 }
+
+func TestSampledWideReplacementKey(t *testing.T) {
+	for _, enumerable := range []string{"true", "false"} {
+		r, err := NewRuntime(RuntimeOptions{SamplePreviews: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		got := mustEval(t, r, `const o={}; for(let i=0;i<220;i++)Object.defineProperty(o,"k"+i,{value:i,enumerable:`+enumerable+`});
+			o["\ufffd"]=7; o`, nil)
+		m, _ := got.Value.(map[string]any)
+		if got.Preview || m["�"] != int64(7) || (enumerable == "true" && len(m) != 221) {
+			t.Fatalf("enumerable=%s preview=%v coverage=%+v fields=%d", enumerable, got.Preview, got.Coverage, len(m))
+		}
+	}
+}
+
+func TestSampledReplacementKeyCollision(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{SamplePreviews: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got := mustEval(t, r, `let reads=0;
+		({["\ud800"]:1, get ["\ufffd"](){reads++;return "hidden"},id:7})`, nil)
+	raw, _ := got.Value.(string)
+	if !got.Truncated || strings.Contains(raw, "hidden") || !strings.Contains(raw, `"id":7`) || mustEval(t, r, "reads", nil).Value != int64(0) {
+		t.Fatal(got)
+	}
+}

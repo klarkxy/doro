@@ -355,7 +355,7 @@ func (p *resultSampler) object(obj any, keys []string, room, depth int) any {
 		}
 		name := k
 		if live, ok := obj.(*goja.Object); ok {
-			if p.ambiguousKey(live, k) {
+			if p.ambiguousKey(live, k, keys) {
 				continue
 			}
 			name = p.name(live, k)
@@ -476,26 +476,26 @@ func (p *resultSampler) number(field previewField, value any) any {
 	return masked
 }
 
-// Converting a lone UTF-16 surrogate to Go text replaces it with U+FFFD.
-// Never look up the replacement key on the user's object. Skip only names
-// that collide or cannot be disambiguated within the inspection budget.
-func (p *resultSampler) ambiguousKey(obj *goja.Object, key string) bool {
+// A lone surrogate and a literal U+FFFD decode to the same Go key. A
+// unique decoded name is safe only if the exact replacement-character
+// spelling is itself enumerable. Hidden properties must never supply values.
+func (p *resultSampler) ambiguousKey(obj *goja.Object, key string, keys []string) bool {
 	if !strings.ContainsRune(key, '\ufffd') {
 		return false
 	}
-	bad, cached := p.ambiguous[obj]
+	if p.ambiguous == nil {
+		p.ambiguous = make(map[*goja.Object]map[string]bool)
+	}
+	duplicates, cached := p.ambiguous[obj]
 	if !cached {
-		if p.ambiguous == nil {
-			p.ambiguous = make(map[*goja.Object]map[string]bool)
-		}
-		names, lone, total, ok := p.rt.safeOwnPropNamesWithSurrogates(p.vm, obj, maxDirItems)
-		if ok && total == len(names) {
-			bad = make(map[string]bool)
-			for i := range lone {
-				bad[names[i]] = true
+		duplicates = make(map[string]bool)
+		for _, k := range keys {
+			if strings.ContainsRune(k, '\ufffd') {
+				_, seen := duplicates[k]
+				duplicates[k] = seen
 			}
 		}
-		p.ambiguous[obj] = bad
+		p.ambiguous[obj] = duplicates
 	}
-	return bad == nil || bad[key]
+	return duplicates[key] || !p.rt.safeOwnPropDesc(p.vm, obj, key).enumerable
 }

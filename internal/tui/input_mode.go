@@ -148,22 +148,25 @@ type inputPrompt struct {
 	mode  inputMode
 	turn  <-chan struct{}
 
-	// Only an announced, non-secret retry in this execution may inherit
-	// reply text. A physical Ctrl+C can also interrupt a confirmation.
+	// A retry can receive Ctrl+/ while its question is being printed.
+	// Only after announcement may it inherit a text key.
+	reply      bool
+	done       <-chan struct{}
 	replyReady atomic.Bool
 
-	// Only accessed under the window's ReadlineEditor.mu.
-	firstKey string
+	// A physical interrupt cancels its turn immediately. This flag lets
+	// the current prompt report it even if cancellation ends the read.
+	interrupted atomic.Bool
 }
 
-func (t *TUI) beginPrompt(ctx context.Context) (*inputPrompt, error) {
+func (t *TUI) beginPrompt(ctx context.Context, reply bool) (*inputPrompt, error) {
 	t.inputMu.Lock()
 	defer t.inputMu.Unlock()
 	// BorrowFloor can detach a callback before it reaches the editor.
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	p := &inputPrompt{owner: t, mode: t.inputMode, turn: t.interrupts.currentTurn()}
+	p := &inputPrompt{owner: t, mode: t.inputMode, turn: t.interrupts.currentTurn(), reply: reply, done: ctx.Done()}
 	t.promptGeneration.Store(p)
 	return p, nil
 }
@@ -173,6 +176,9 @@ func (t *TUI) beginPrompt(ctx context.Context) (*inputPrompt, error) {
 func (t *TUI) promptErrorLocked(ctx context.Context, p *inputPrompt, err error) error {
 	if t.promptGeneration.Load() != p {
 		return errPromptSuperseded
+	}
+	if p.interrupted.Load() {
+		err = ErrInterrupted
 	}
 	if errors.Is(err, ErrInterrupted) && p.turn != nil {
 		if t.interrupts.softInterruptTurn(p.turn) != InterruptSoft {
@@ -188,7 +194,7 @@ func (t *TUI) promptErrorLocked(ctx context.Context, p *inputPrompt, err error) 
 }
 
 func (t *TUI) readSubmission(ctx context.Context, depth int) (string, InputClassification, error) {
-	p, err := t.beginPrompt(ctx)
+	p, err := t.beginPrompt(ctx, false)
 	if err != nil {
 		return "", InputClassification{}, err
 	}

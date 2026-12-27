@@ -14,6 +14,7 @@ import (
 	"github.com/nyaosorg/go-readline-ny"
 	"github.com/nyaosorg/go-readline-ny/moji"
 	"github.com/nyaosorg/go-ttyadapter"
+	"github.com/nyaosorg/go-ttyadapter/fav"
 )
 
 // Reserve space for the largest escaped rune before any input arrives.
@@ -82,6 +83,9 @@ func readWithPrompt(ctx context.Context, ed *readline.Editor, prompt string) (st
 		ed.Tty, ed.PromptWriter = term.Tty, writer
 		ed.OnAfterRender, ed.AfterCommand = render, after
 	}()
+	if _, standard := term.Tty.(*fav.Tty); standard && runtime.GOOS == "linux" && !term.Tty.IsOpen() {
+		return readRawLine(ctx, ed)
+	}
 	return ed.ReadLine(ctx)
 }
 

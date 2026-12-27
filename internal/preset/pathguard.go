@@ -646,11 +646,13 @@ func (g *PathGuard) checkEntry(fullPath string, d fs.DirEntry) (bool, error) {
 		if g.confineWorkDir && errors.Is(err, ErrPathGuardDenied) {
 			return false, nil
 		}
-		// Failed inspection never grants access. A known protected hop
-		// already rules this entry out, even if a later lookup failed.
-		for _, hop := range hops {
-			if g.IsSensitiveForTraversal(hop) {
-				return false, nil
+		// A protected hop excludes the entry only if the unknown final
+		// target cannot override that denial. Never allow a failed lookup.
+		if len(g.allowed) == 0 {
+			for _, hop := range hops {
+				if g.IsSensitiveForTraversal(hop) {
+					return false, nil
+				}
 			}
 		}
 		return false, err

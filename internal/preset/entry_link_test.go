@@ -53,6 +53,44 @@ func TestGlobFirstLinkLookupTooLong(t *testing.T) {
 	}
 }
 
+func TestTraversalAllowlistedTargetInspectionFailure(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "src"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// An overlong component fails inspection even when running as root.
+	target := strings.Repeat("d", 300) + "/visible"
+	if _, err := os.Lstat(filepath.Join(root, target)); err == nil || os.IsNotExist(err) {
+		t.Skip("filesystem permits the long component")
+	}
+	if err := os.Symlink(target, filepath.Join(root, "hop.private")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../hop.private", filepath.Join(root, "src", "alias")); err != nil {
+		t.Fatal(err)
+	}
+	for _, confined := range []bool{false, true} {
+		t.Run(fmt.Sprintf("confined=%t", confined), func(t *testing.T) {
+			s, closeSession := buildCodingSessionWithOpts(t, ApplyOptions{
+				WorkDir: root, TrustMode: true, ConfineWorkDir: confined,
+				PathGuard: PathGuardConfig{ProtectedPaths: []string{"*.private"}, AllowedPaths: []string{"visible"}},
+			})
+			defer closeSession()
+			res := submitFS(t, s, `
+				const fs = require("fs");
+				const list = await fs.list("src");
+				const glob = await fs.glob("src/*");
+				const grep = await fs.grep("hit", {path:"src"});
+				return [list, glob].every(p => !p.length && !p.complete && p.truncated === null &&
+					p.nextOffset === null && p.truncatedReason === "ioError") && grep.ioError && !grep.matches.length;
+			`)
+			if res.Value != true || len(res.SourceWarnings) != 3 {
+				t.Fatalf("inspection failure: %+v", res)
+			}
+		})
+	}
+}
+
 func TestTraversalLinkCoverageWithParentSteps(t *testing.T) {
 	root := t.TempDir()
 	for _, dir := range []string{"real/child", "src", "other"} {

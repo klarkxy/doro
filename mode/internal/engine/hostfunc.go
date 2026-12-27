@@ -230,11 +230,9 @@ func IsBackgroundHostCall(ctx context.Context) bool {
 
 // A saved Promise can outlive the request that started it. Keep the decorated
 // parent and the original absolute deadline, releasing the timer in cleanup.
-func (s *evalScope) newCallContext(parent context.Context) (context.Context, context.CancelFunc) {
-	if s != nil {
-		if deadline, ok := s.ctx.Deadline(); ok {
-			return context.WithDeadline(parent, deadline)
-		}
+func (h *hostLifetime) newCallContext(parent context.Context) (context.Context, context.CancelFunc) {
+	if h != nil && h.timed {
+		return context.WithDeadline(parent, h.deadline)
 	}
 	return context.WithCancel(parent)
 }
@@ -248,50 +246,61 @@ func (s *evalScope) canSettleHostCall() bool {
 		return true
 	}
 	if !s.outcomeSent.Load() {
-		cause := s.ctx.Err()
-		if deadline, timed := s.ctx.Deadline(); cause == nil && timed && !time.Now().Before(deadline) {
-			cause = context.DeadlineExceeded
-		}
-		if cause != nil {
+		if cause := contextLimitError(s.ctx); cause != nil {
 			s.beginInterrupt(cause)
 		}
 	}
 	return !s.aborted.Load()
 }
 
-func (r *Runtime) deriveCallContext() (context.Context, *evalScope, func()) {
-	var (
-		parent     context.Context
-		ownerScope *evalScope
-		isBg       bool
-	)
-	// When invoked from a prior completed turn's background timer callback while
-	// another foreground turn is suspended on await, do NOT bind to any foreground
-	// turn's ctx or abort scope, and tag the context as background so Session.BorrowFloor
-	// rejects floor borrows from background continuations.
-	if !r.loop.IsBackgroundExecution() {
-		seq := r.loop.CurrentExecScope()
-		ownerScope = r.getScope(seq)
-		if ownerScope != nil {
-			if ownerScope.hostCtx != nil {
-				parent = ownerScope.hostCtx
-			} else {
-				parent = ownerScope.ctx
-			}
-		} else {
-			isBg = true
+// A context's deadline can pass before its cancellation is delivered.
+func contextLimitError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, timed := ctx.Deadline(); timed && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+// A validator or context decorator can outlive the registering turn's
+// limits. Check the saved limits directly as well as the call context:
+// the frame's AfterFunc and deadline timer may still be waiting to run.
+func (h *hostLifetime) dispatchError(ctx context.Context) error {
+	if err := contextLimitError(ctx); err != nil {
+		return err
+	}
+	if h != nil {
+		if h.stopped.Load() {
+			return context.Canceled
 		}
-	} else {
-		isBg = true
+		if h.frameCtx != nil {
+			if err := contextLimitError(h.frameCtx); err != nil {
+				return err
+			}
+		}
+		if h.timed && !time.Now().Before(h.deadline) {
+			return context.DeadlineExceeded
+		}
 	}
-	if parent == nil {
-		parent = r.baseCtx
+	return nil
+}
+
+func (r *Runtime) deriveCallContext() (context.Context, *evalScope, func()) {
+	// The registering turn supplies the limits even after it unregisters.
+	// Only a still-active foreground turn can supply a floor token.
+	hosts := r.loop.execScope.hosts
+	parent := r.baseCtx
+	var ownerScope *evalScope
+	if !r.loop.IsBackgroundExecution() {
+		if scope := r.getScope(r.loop.CurrentExecScope()); scope != nil && !scope.outcomeSent.Load() {
+			ownerScope = scope
+			parent = scope.hostCtx
+		}
 	}
-	if parent == nil {
-		parent = context.Background()
-	}
-	callCtx, cancel := ownerScope.newCallContext(parent)
-	if isBg {
+	callCtx, cancel := hosts.newCallContext(parent)
+	if ownerScope == nil {
 		callCtx = context.WithValue(callCtx, bgHostCallKey{}, true)
 	}
 	var stopAfter, stopFrame func() bool
@@ -301,8 +310,15 @@ func (r *Runtime) deriveCallContext() (context.Context, *evalScope, func()) {
 	var unregHost func()
 	if ownerScope != nil {
 		unregHost = ownerScope.registerHostCancel(cancel)
-		if ownerScope.frameCtx != nil {
-			stopFrame = context.AfterFunc(ownerScope.frameCtx, cancel)
+	}
+	if hosts != nil {
+		if hosts.frameCtx != nil {
+			stopFrame = context.AfterFunc(hosts.frameCtx, cancel)
+		}
+		// AfterFunc runs asynchronously even if the frame already ended.
+		// Reject before dispatching any work in that case.
+		if hosts.stopped.Load() || (hosts.frameCtx != nil && hosts.frameCtx.Err() != nil) {
+			cancel()
 		}
 	}
 	cleanup := func() {
@@ -380,6 +396,7 @@ func (r *Runtime) materializeValue(vm *goja.Runtime, pv preparedValue, path valu
 func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNative bool) goja.Value {
 	name := hf.displayName(path)
 	fnVal := vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		r.loop.markHostContinuation()
 		args, valErr := extractJSArgs(r.objectProto, call.Arguments, r.inputLimits)
 		if !r.loop.IsBackgroundExecution() {
 			if scope := r.getScope(r.loop.CurrentExecScope()); scope != nil && scope.exitRequested.Load() {
@@ -387,12 +404,9 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 				return goja.Undefined()
 			}
 		}
-		if valErr == nil {
-			valErr = hf.validateArityAndCustom(args)
-		}
-
-		if valErr != nil {
-			jsErr := newJSArgError(vm, name, valErr)
+		callCtx, ownerScope, cleanup := r.deriveCallContext()
+		rejectCall := func(jsErr *goja.Object) goja.Value {
+			cleanup()
 			if hf.sync {
 				panic(jsErr)
 			}
@@ -400,9 +414,31 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 			_ = reject(jsErr)
 			return vm.ToValue(promise)
 		}
+		origin := r.loop.execScope
+		stopDispatch := func() goja.Value {
+			if !ownerScope.canSettleHostCall() {
+				cleanup()
+				return goja.Undefined()
+			}
+			if err := origin.hosts.dispatchError(callCtx); err != nil {
+				return rejectCall(r.newJSHostError(vm, name, err))
+			}
+			return nil
+		}
+		if result := stopDispatch(); result != nil {
+			return result
+		}
+		if valErr == nil {
+			valErr = hf.validateArityAndCustom(args)
+			if result := stopDispatch(); result != nil {
+				return result
+			}
+		}
+		if valErr != nil {
+			return rejectCall(newJSArgError(vm, name, valErr))
+		}
 
 		if hf.sync {
-			callCtx, ownerScope, cleanup := r.deriveCallContext()
 			defer cleanup()
 			callCtx = context.WithValue(callCtx, syncHostCallKey{}, true)
 
@@ -411,86 +447,78 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 				return goja.Undefined()
 			}
 			if err != nil {
-				panic(newJSHostError(vm, name, err))
+				panic(r.newJSHostError(vm, name, err))
 			}
 			retNode, warning, retErr := prepareHostResult(res, r.inputLimits, name)
 			if retErr != nil {
-				panic(newJSHostError(vm, name, retErr))
+				panic(r.newJSHostError(vm, name, retErr))
 			}
 			v, err := r.deliverHostResult(vm, ownerScope, retNode, warning)
 			if err != nil {
-				panic(newJSHostError(vm, name, err))
+				panic(r.newJSHostError(vm, name, err))
 			}
 			return v
 		}
 
 		// Default async path: create Promise on the event loop, run business handler
-		// in a goroutine, validate return value off-loop, and settle back via RunWithScope
+		// in a goroutine, validate return value off-loop, and settle in the captured scope
 		// (skipping settlement if the owning turn was soft-interrupted).
-		promise, resolve, reject := vm.NewPromise()
-		callCtx, ownerScope, cleanup := r.deriveCallContext()
 		if hf.captureContext != nil {
 			captured, err := decorateHostContext(callCtx, hf.captureContext)
-			if !ownerScope.canSettleHostCall() {
-				cleanup()
-				return goja.Undefined()
+			if err == nil {
+				callCtx = captured
+			}
+			if result := stopDispatch(); result != nil {
+				return result
 			}
 			if err != nil {
-				cleanup()
-				_ = reject(newJSHostError(vm, name, err))
-				return vm.ToValue(promise)
+				return rejectCall(r.newJSHostError(vm, name, err))
 			}
-			callCtx = captured
 		}
-		var ownerSeq int64
-		if ownerScope != nil {
-			ownerSeq = ownerScope.scopeID
-		}
-		scheduleSettle := func(fn func(*goja.Runtime)) {
-			if ownerScope != nil && ownerScope.aborted.Load() {
-				return
-			}
-			wrapped := func(vm *goja.Runtime) {
-				if ownerScope.canSettleHostCall() {
-					fn(vm)
-				}
-			}
-			if ownerSeq > 0 {
-				r.loop.RunWithScope(ownerSeq, wrapped)
-			} else {
-				r.loop.RunOnLoop(wrapped)
-			}
+		p := r.newHostPromise(vm)
+		if !r.loop.beginHostCall(origin.id) {
+			cleanup()
+			return vm.ToValue(p.promise)
 		}
 		go func() {
 			defer cleanup()
 
-			res, err := invokeHostHandler(callCtx, hf, args)
-			if err != nil {
-				scheduleSettle(func(vm *goja.Runtime) {
-					_ = reject(newJSHostError(vm, name, err))
-				})
+			var res any
+			err := origin.hosts.dispatchError(callCtx)
+			if ownerScope != nil && ownerScope.aborted.Load() {
 				return
 			}
-
-			retNode, warning, retErr := prepareHostResult(res, r.inputLimits, name)
-			if retErr != nil {
-				scheduleSettle(func(vm *goja.Runtime) {
-					_ = reject(newJSHostError(vm, name, retErr))
-				})
+			if err == nil {
+				res, err = invokeHostHandler(callCtx, hf, args)
+			}
+			var retNode preparedValue
+			var warning *SourceWarning
+			if err == nil {
+				retNode, warning, err = prepareHostResult(res, r.inputLimits, name)
+			}
+			if ownerScope != nil && ownerScope.aborted.Load() {
 				return
 			}
-
-			scheduleSettle(func(vm *goja.Runtime) {
-				value, err := r.deliverHostResult(vm, ownerScope, retNode, warning)
-				if err != nil {
-					_ = reject(newJSHostError(vm, name, err))
-					return
-				}
-				_ = resolve(value)
+			r.loop.RunOnLoop(func(vm *goja.Runtime) {
+				// Publish runningScope before the cancellation check so interrupts
+				// also reach JS getters run during Promise resolution.
+				r.loop.withAsyncScope(origin, func() {
+					if r.closed.Load() || !ownerScope.canSettleHostCall() || r.loop.currentScopeCanceled() {
+						return
+					}
+					var value goja.Value
+					if err == nil {
+						value, err = r.deliverHostResult(vm, ownerScope, retNode, nil)
+					}
+					if err != nil {
+						value = r.newJSHostError(vm, name, err)
+					}
+					r.settleHostPromise(vm, ownerScope, p, value, err != nil, warning)
+				})
 			})
 		}()
 
-		return vm.ToValue(promise)
+		return vm.ToValue(p.promise)
 	})
 	if fnObj, ok := fnVal.(*goja.Object); ok {
 		r.recordHostDoc(fnObj, hostDoc{
@@ -534,6 +562,20 @@ func newJSArgError(vm *goja.Runtime, fnName string, err error) *goja.Object {
 	return vm.NewTypeError(fmt.Sprintf("host function %q invalid argument: %s", fnName, err.Error()))
 }
 
-func newJSHostError(vm *goja.Runtime, fnName string, err error) *goja.Object {
-	return vm.NewGoError(fmt.Errorf("host function %q failed: %w", fnName, err))
+func (r *Runtime) newJSHostError(vm *goja.Runtime, fnName string, err error) *goja.Object {
+	return r.newGoError(vm, fmt.Errorf("host function %q failed: %w", fnName, err))
+}
+
+// NewGoError uses Set, which can run an inherited value setter before an
+// async rejection reaches its Promise. Keep GoError identity and unwrapping
+// while defining the cause directly on the fresh error.
+func (r *Runtime) newGoError(vm *goja.Runtime, cause error) *goja.Object {
+	obj, err := vm.New(r.goErrorCtor, vm.ToValue(cause.Error()))
+	if err != nil {
+		panic(err)
+	}
+	if err := obj.DefineDataProperty("value", vm.ToValue(cause), goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE); err != nil {
+		panic(err)
+	}
+	return obj
 }

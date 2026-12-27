@@ -315,3 +315,41 @@ func TestReadlineSplitUTF8(t *testing.T) {
 		t.Fatalf("got %q, err=%v", got, err)
 	}
 }
+
+func TestReadlineJoinedTabPaint(t *testing.T) {
+	enableTabSequences(t)
+	joins := moji.ZeroWidthJoinSequenceOk
+	moji.ZeroWidthJoinSequenceOk = true
+	t.Cleanup(func() { moji.ZeroWidthJoinSequenceOk = joins })
+
+	for _, tc := range []struct {
+		name  string
+		input []string
+		paint string
+	}{
+		{"joined tab", []string{"x\t\u200d\tZ"}, "x   \u200dZ"},
+		{"raw tab", []string{"x\u200d\tZ"}, "x\u200dZ"},
+		{"nested tab", []string{"x\t\u200d\t🏻Z"}, "x   \u200d🏻Z"},
+		{"pending variation", []string{"x\t\ufe0f", "\u200d", "Z"}, "   \ufe0f\x1b8\u200dZ"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			p := &auto.Pilot{Text: append(tc.input, keys.Enter)}
+			p.OnGetKey = func(p *auto.Pilot) error {
+				if len(p.Text) == 2 {
+					out.Reset()
+				}
+				return nil
+			}
+			ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
+			defer ed.Close()
+			got, err := ed.ReadLine(t.Context(), "p> ")
+			if err != nil || got != strings.Join(tc.input, "") {
+				t.Fatalf("got %q, err=%v", got, err)
+			}
+			if strings.ContainsRune(out.String(), '\t') || !strings.Contains(out.String(), tc.paint) {
+				t.Errorf("want %q without raw tabs, got %q", tc.paint, out.String())
+			}
+		})
+	}
+}

@@ -368,21 +368,27 @@ func (t *promptTTY) GetKey() (string, error) {
 func (t *promptTTY) fitCells(limit int) (int, bool) {
 	need, changed := minEditWidth, false
 	column := 0
-	t.clipped, t.hasTabs = false, false
+	t.clipped = false
+	// With joiners enabled, readline can stash the last tab in its private
+	// pending string across commands. Keep staging inserts for this line
+	// once a tab has appeared, even while no tab is visible in the buffer.
+	t.hasTabs = t.hasTabs && moji.ZeroWidthJoinSequenceOk
 	for i := range t.buffer.Buffer {
 		cell := &t.buffer.Buffer[i]
 		_, wasClipped := cell.Moji.(clippedMoji)
 		m := originalMoji(cell.Moji)
-		if tab := baseTab(m); tab != nil {
+		if tab, hasTab := cellTabs(m); hasTab {
 			t.hasTabs = true
 			if _, fitted := m.(fittedTab); !fitted {
-				m = fittedTab{m}
+				m = fittedTab{m, tab}
 				cell.Moji = m
 			}
 			// Tabs advance to the next multiple of four display columns.
-			before := tab.Width()
-			tab.SetPosition(int16(column % 4))
-			changed = changed || tab.Width() != before
+			if tab != nil {
+				before := tab.Width()
+				tab.SetPosition(int16(column % 4))
+				changed = changed || tab.Width() != before
+			}
 		}
 		width := int(m.Width())
 		clip := limit > 0 && width > limit

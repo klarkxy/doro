@@ -1,0 +1,1817 @@
+{
+  "schema_version": 1,
+  "source": "https://models.dev/api.json",
+  "input_sha256": "e2376d8ca76876d873aef73a6eeb9e7adaffb87709353e66d3d5e71b13a252da",
+  "providers": [
+    {
+      "id": "alibaba",
+      "models": [
+        {
+          "id": "ZHIPU/GLM-5.2",
+          "context": 1000000,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "ZHIPU/GLM-5.3",
+          "context": 1000000,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "deepseek-v4-flash-0731",
+          "context": 1000000,
+          "output": 393216,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "deepseek-v4.1-flash-1214",
+          "context": 1000000,
+          "output": 393216,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "glm-5.2",
+          "context": 1000000,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "glm-5.2-fast-preview",
+          "context": 1000000,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "glm-5.3-prime",
+          "context": 1000000,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "glm-5.4",
+          "context": 1048576,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "kimi-k3",
+          "context": 1048576,
+          "output": 1048576,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "kimi-k3.1-pro",
+          "context": 1048576,
+          "output": 1048576,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "kimi-k3.1-pro-prime",
+          "context": 1048576,
+          "output": 1048576,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "kimi/kimi-k3",
+          "context": 1048576,
+          "output": 1048576,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "mindlab/macaron-v1-tall",
+          "context": 262144,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "mindlab/macaron-v1.1-coding-venti",
+          "context": 1048576,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "mindlab/macaron-v1.1-venti",
+          "context": 1048576,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "mindlab/macaron-v1.1-venti-max",
+          "context": 1048576,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "mindlab/macaron-v1.1-venti-pro",
+          "context": 1048576,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "mindlab/macaron-v1.1-venti-ultra",
+          "context": 1048576,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "qwen-flash",
+          "context": 1000000,
+          "output": 32768,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "qwen-flash-character",
+          "context": 32768,
+          "output": 32768,
+          "reasoning": false,
+          "tool_call": false
+        },
+        {
+          "id": "qwen-max",
+          "context": 32768,
+          "output": 8192,
+          "reasoning": false,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "qwen-mt-flash",
+          "context": 16384,
+          "output": 8192,
+          "reasoning": false,
+          "tool_call": false
+        },
+        {
+          "id": "qwen-mt-lite",
+          "context": 16384,
+          "output": 8192,
+          "reasoning": false,
+          "tool_call": false
+        },
+        {
+          "id": "qwen-mt-plus",
+          "context": 16384,
+          "output": 8192,
+          "reasoning": false,
+          "tool_call": false
+        },
+        {
+          "id": "qwen-plus",
+          "context": 1000000,
+          "output": 32768,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "qwen-plus-character",
+          "context": 131072,
+          "output": 32768,
+          "reasoning": false,
+          "tool_call": false,
+          "structured_output": true
+        },
+        {
+          "id": "qwen-plus-character-ja",
+          "context": 8192,
+          "output": 512,
+          "reasoning": false,
+          "tool_call": false
+        },
+        {
+          "id": "qwen-vl-ocr",
+          "context": 38192,
+          "output": 8192,
+          "reasoning": false,
+          "tool_call": false
+        },
+        {
+          "id": "qwen3-coder-flash",
+          "context": 1000000,
+          "output": 65536,
+          "reasoning": false,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "qwen3-omni-flash",
+          "context": 65536,
+          "output": 16384,
+          "reasoning": true,
+          "tool_call": true
+        },
+        {
+          "id": "qwen3-vl-30b-a3b",
+          "context": 131072,
+          "output": 32768,
+          "reasoning": true,
+          "tool_call": true
+        },
+        {
+          "id": "qwen3-vl-plus",
+          "context": 262144,
+          "output": 32768,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "qwen3.5-122b-a10b",
+          "context": 262144,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "qwen3.5-27b",
+          "context": 262144,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "qwen3.5-35b-a3b",
+          "context": 262144,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "qwen3.5-397b-a17b",
+          "context": 262144,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "qwen3.5-flash",
+          "context": 1000000,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "qwen3.5-omni-flash",
+          "context": 262144,
+          "output": 65536,
+          "reasoning": false,
+          "tool_call": true
+        },
+        {
+          "id": "qwen3.5-omni-plus",
+          "context": 262144,
+          "output": 65536,
+          "reasoning": false,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "qwen3.5-plus",
+          "context": 1000000,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "qwen3.6-27b",
+          "context": 262144,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "qwen3.6-35b-a3b",
+          "context": 262144,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "qwen3.6-flash",
+          "context": 1000000,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "qwen3.6-plus",
+          "context": 1000000,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "qwen3.7-flash",
+          "context": 1000000,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "qwen3.7-max",
+          "context": 1000000,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "qwen3.7-plus",
+          "context": 1000000,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "qwen3.8-flash",
+          "context": 1000000,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "qwen3.8-max",
+          "context": 1000000,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "qwen3.8-omni-flash",
+          "context": 1000000,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "qwen4-35b-a3b",
+          "context": 1000000,
+          "output": 262144,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "qwen4-max",
+          "context": 1000000,
+          "output": 262144,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        }
+      ]
+    },
+    {
+      "id": "anthropic",
+      "models": [
+        {
+          "id": "claude-fable-5",
+          "context": 1000000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "claude-fable-5-1",
+          "context": 1000000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "claude-fable-5-2",
+          "context": 1000000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "claude-haiku-4-5",
+          "context": 200000,
+          "output": 64000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "claude-haiku-4-5-20251001",
+          "context": 200000,
+          "output": 64000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "claude-haiku-5-5",
+          "context": 1000000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "claude-opus-4-5",
+          "context": 200000,
+          "output": 64000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "claude-opus-4-5-20251101",
+          "context": 200000,
+          "output": 64000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "claude-opus-4-6",
+          "context": 1000000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "claude-opus-4-7",
+          "context": 1000000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "claude-opus-4-8",
+          "context": 1000000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "claude-opus-5",
+          "context": 1000000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "claude-opus-5-5",
+          "context": 1000000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "claude-opus-5-6",
+          "context": 1000000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "claude-sonnet-4-6",
+          "context": 1000000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "claude-sonnet-5",
+          "context": 1000000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "claude-sonnet-5-5",
+          "context": 1000000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "claude-sonnet-5-6",
+          "context": 1000000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        }
+      ]
+    },
+    {
+      "id": "cohere",
+      "models": [
+        {
+          "id": "c4ai-aya-expanse-32b",
+          "context": 128000,
+          "output": 4000,
+          "reasoning": false,
+          "tool_call": false,
+          "structured_output": false
+        },
+        {
+          "id": "c4ai-aya-vision-32b",
+          "context": 16000,
+          "output": 4000,
+          "reasoning": false,
+          "tool_call": false,
+          "structured_output": false
+        },
+        {
+          "id": "command-a-03-2025",
+          "context": 256000,
+          "output": 8000,
+          "reasoning": false,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "command-a-plus-05-2026",
+          "context": 128000,
+          "output": 64000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "command-a-reasoning-08-2025",
+          "context": 256000,
+          "output": 32000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "command-a-translate-08-2025",
+          "context": 8000,
+          "output": 8000,
+          "reasoning": false,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "command-a-vision-07-2025",
+          "context": 128000,
+          "output": 8000,
+          "reasoning": false,
+          "tool_call": false,
+          "structured_output": true
+        },
+        {
+          "id": "command-r-08-2024",
+          "context": 128000,
+          "output": 4000,
+          "reasoning": false,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "command-r-plus-08-2024",
+          "context": 128000,
+          "output": 4000,
+          "reasoning": false,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "command-r7b-12-2024",
+          "context": 128000,
+          "output": 4000,
+          "reasoning": false,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "command-r7b-arabic-02-2025",
+          "context": 128000,
+          "output": 4000,
+          "reasoning": false,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "north-mini-code-1-0",
+          "context": 256000,
+          "output": 64000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": false
+        },
+        {
+          "id": "north-mini-code-1.0",
+          "context": 256000,
+          "output": 64000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": false
+        },
+        {
+          "id": "north-small-translate-09-2026",
+          "context": 32768,
+          "output": 16000,
+          "reasoning": false,
+          "tool_call": false,
+          "structured_output": false
+        },
+        {
+          "id": "north-small-translate-1.0",
+          "context": 32768,
+          "output": 16000,
+          "reasoning": false,
+          "tool_call": false,
+          "structured_output": false
+        },
+        {
+          "id": "tiny-aya-earth",
+          "context": 8000,
+          "output": 8000,
+          "reasoning": false,
+          "tool_call": true,
+          "structured_output": false
+        },
+        {
+          "id": "tiny-aya-fire",
+          "context": 8000,
+          "output": 8000,
+          "reasoning": false,
+          "tool_call": true,
+          "structured_output": false
+        },
+        {
+          "id": "tiny-aya-global",
+          "context": 8000,
+          "output": 8000,
+          "reasoning": false,
+          "tool_call": true,
+          "structured_output": false
+        },
+        {
+          "id": "tiny-aya-water",
+          "context": 8000,
+          "output": 8000,
+          "reasoning": false,
+          "tool_call": true,
+          "structured_output": false
+        }
+      ]
+    },
+    {
+      "id": "deepseek",
+      "models": [
+        {
+          "id": "deepseek-flash",
+          "context": 1048576,
+          "output": 393216,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "deepseek-v4-flash",
+          "context": 1048576,
+          "output": 393216,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "deepseek-v4-flash-vision-exp",
+          "context": 1048576,
+          "output": 393216,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "deepseek-v4-pro",
+          "context": 1048576,
+          "output": 393216,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        }
+      ]
+    },
+    {
+      "id": "google",
+      "models": [
+        {
+          "id": "deep-research-max-preview-04-2026",
+          "context": 1048576,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true
+        },
+        {
+          "id": "deep-research-preview-04-2026",
+          "context": 1048576,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true
+        },
+        {
+          "id": "gemini-2.5-flash",
+          "context": 1048576,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gemini-2.5-flash-lite",
+          "context": 1048576,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gemini-2.5-pro",
+          "context": 1048576,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gemini-3-flash-preview",
+          "context": 1048576,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gemini-3.1-flash-lite",
+          "context": 1048576,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gemini-3.1-pro-preview",
+          "context": 1048576,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gemini-3.1-pro-preview-customtools",
+          "context": 1048576,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gemini-3.5-flash",
+          "context": 1048576,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gemini-3.5-flash-lite",
+          "context": 1048576,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gemini-3.6-flash",
+          "context": 1048576,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gemini-3.7-flash",
+          "context": 1048576,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gemini-3.8-flash",
+          "context": 1048576,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gemini-4-argon",
+          "context": 1048576,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gemini-4-carbon",
+          "context": 1048576,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gemini-4-hydrogen",
+          "context": 1048576,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gemini-4-neon",
+          "context": 1048576,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gemini-flash-latest",
+          "context": 1048576,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gemini-flash-lite-latest",
+          "context": 1048576,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gemini-helium",
+          "context": 1048576,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gemini-pro-latest",
+          "context": 1048576,
+          "output": 65536,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gemma-4-26b-a4b-it",
+          "context": 262144,
+          "output": 32768,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gemma-4-31b-it",
+          "context": 262144,
+          "output": 32768,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "lyria-3-clip-preview",
+          "context": 131072,
+          "output": 65536,
+          "reasoning": false,
+          "tool_call": false,
+          "structured_output": false
+        },
+        {
+          "id": "lyria-3-pro-preview",
+          "context": 131072,
+          "output": 65536,
+          "reasoning": false,
+          "tool_call": false,
+          "structured_output": false
+        }
+      ]
+    },
+    {
+      "id": "minimax",
+      "models": [
+        {
+          "id": "DeepSeek-Flash",
+          "context": 1000000,
+          "output": 393216,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": false
+        },
+        {
+          "id": "MiniMax-M2",
+          "context": 204800,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true
+        },
+        {
+          "id": "MiniMax-M2.1",
+          "context": 204800,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true
+        },
+        {
+          "id": "MiniMax-M2.5",
+          "context": 204800,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true
+        },
+        {
+          "id": "MiniMax-M2.5-highspeed",
+          "context": 204800,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true
+        },
+        {
+          "id": "MiniMax-M2.7",
+          "context": 204800,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true
+        },
+        {
+          "id": "MiniMax-M2.7-highspeed",
+          "context": 204800,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true
+        },
+        {
+          "id": "MiniMax-M3",
+          "context": 1000000,
+          "output": 524288,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": false
+        },
+        {
+          "id": "MiniMax-M3.1-Flash",
+          "context": 1000000,
+          "output": 524288,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": false
+        },
+        {
+          "id": "MiniMax-M4",
+          "context": 1000000,
+          "output": 262144,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": false
+        },
+        {
+          "id": "MiniMax-M4-Highspeed",
+          "context": 1000000,
+          "output": 262144,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": false
+        }
+      ]
+    },
+    {
+      "id": "mistral",
+      "models": [
+        {
+          "id": "codestral-2508",
+          "context": 256000,
+          "output": 8192,
+          "reasoning": false,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "codestral-latest",
+          "context": 256000,
+          "output": 4096,
+          "reasoning": false,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "deepseek-v4-1-flash-1017",
+          "context": 1048576,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "magistral-medium-latest",
+          "context": 262144,
+          "output": 262144,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "ministral-14b-2512",
+          "context": 262144,
+          "output": 262144,
+          "reasoning": false,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "ministral-14b-latest",
+          "context": 262144,
+          "output": 262144,
+          "reasoning": false,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "ministral-3b-2512",
+          "context": 131072,
+          "output": 131072,
+          "reasoning": false,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "ministral-3b-latest",
+          "context": 131072,
+          "output": 131072,
+          "reasoning": false,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "ministral-8b-2512",
+          "context": 262144,
+          "output": 262144,
+          "reasoning": false,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "ministral-8b-latest",
+          "context": 262144,
+          "output": 262144,
+          "reasoning": false,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "mistral-5-flash",
+          "context": 1048576,
+          "output": 256000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "mistral-5-nano",
+          "context": 1048576,
+          "output": 256000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "mistral-large-2512",
+          "context": 262144,
+          "output": 262144,
+          "reasoning": false,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "mistral-large-4",
+          "context": 1048576,
+          "output": 262144,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "mistral-large-latest",
+          "context": 1048576,
+          "output": 262144,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "mistral-medium-2604",
+          "context": 262144,
+          "output": 262144,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "mistral-medium-latest",
+          "context": 262144,
+          "output": 262144,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "mistral-small-2603",
+          "context": 262144,
+          "output": 256000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "mistral-small-latest",
+          "context": 262144,
+          "output": 256000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "voxtral-small-2507",
+          "context": 32768,
+          "output": 32000,
+          "reasoning": false,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "voxtral-small-latest",
+          "context": 32768,
+          "output": 32000,
+          "reasoning": false,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "zai-glm-5-3",
+          "context": 1048576,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "zai-glm-5-3-flash",
+          "context": 1048576,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "zai-glm-5-4",
+          "context": 1048576,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        }
+      ]
+    },
+    {
+      "id": "moonshotai",
+      "models": [
+        {
+          "id": "kimi-k2.6",
+          "context": 262144,
+          "output": 262144,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "kimi-k2.7-code",
+          "context": 262144,
+          "output": 262144,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "kimi-k2.7-code-highspeed",
+          "context": 262144,
+          "output": 262144,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "kimi-k3",
+          "context": 1048576,
+          "output": 1048576,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "kimi-k3.1-pro",
+          "context": 1048576,
+          "output": 1048576,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "kimi-k3.1-pro-highspeed",
+          "context": 1048576,
+          "output": 1048576,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        }
+      ]
+    },
+    {
+      "id": "openai",
+      "models": [
+        {
+          "id": "gpt-4.1",
+          "context": 1047576,
+          "output": 32768,
+          "reasoning": false,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-4.1-mini",
+          "context": 1047576,
+          "output": 32768,
+          "reasoning": false,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-4o",
+          "context": 128000,
+          "output": 16384,
+          "reasoning": false,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-4o-2024-08-06",
+          "context": 128000,
+          "output": 16384,
+          "reasoning": false,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-4o-2024-11-20",
+          "context": 128000,
+          "output": 16384,
+          "reasoning": false,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-4o-mini",
+          "context": 128000,
+          "output": 16384,
+          "reasoning": false,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-5.1",
+          "context": 400000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-5.2",
+          "context": 400000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-5.2-pro",
+          "context": 400000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": false
+        },
+        {
+          "id": "gpt-5.3-codex",
+          "context": 400000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-5.4",
+          "context": 1050000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-5.4-mini",
+          "context": 400000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-5.4-nano",
+          "context": 400000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-5.4-pro",
+          "context": 1050000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": false
+        },
+        {
+          "id": "gpt-5.5",
+          "context": 1050000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-5.5-pro",
+          "context": 1050000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-5.6",
+          "context": 1050000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-5.6-luna",
+          "context": 1050000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-5.6-sol",
+          "context": 1050000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-5.6-terra",
+          "context": 1050000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-6-astra",
+          "context": 1050000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-6-astra-healthcare",
+          "context": 1050000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-6-luna",
+          "context": 1050000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-6-luna-healthcare",
+          "context": 1050000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-6-sol",
+          "context": 1050000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-6.1-sol",
+          "context": 1050000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-6.1-sol-healthcare",
+          "context": 1050000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-6.1-terra",
+          "context": 1050000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-6.1-terra-healthcare",
+          "context": 1050000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-6.2-astra",
+          "context": 1050000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-6.2-astra-healthcare",
+          "context": 1050000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-6.2-sol",
+          "context": 1050000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-6.2-sol-healthcare",
+          "context": 1050000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-6.3-astra",
+          "context": 1050000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-6.3-astra-healthcare",
+          "context": 1050000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-daybreak-blue-latest",
+          "context": 1050000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "gpt-daybreak-red-latest",
+          "context": 400000,
+          "output": 128000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        }
+      ]
+    },
+    {
+      "id": "xai",
+      "models": [
+        {
+          "id": "grok-4.20-0309-non-reasoning",
+          "context": 1000000,
+          "output": 30000,
+          "reasoning": false,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "grok-4.20-0309-reasoning",
+          "context": 1000000,
+          "output": 30000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "grok-4.20-multi-agent-0309",
+          "context": 1000000,
+          "output": 30000,
+          "reasoning": true,
+          "tool_call": false,
+          "structured_output": true
+        },
+        {
+          "id": "grok-4.3",
+          "context": 1000000,
+          "output": 30000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "grok-4.5",
+          "context": 500000,
+          "output": 500000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "grok-4.6",
+          "context": 500000,
+          "output": 500000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "grok-4.7",
+          "context": 500000,
+          "output": 500000,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        }
+      ]
+    },
+    {
+      "id": "zhipuai",
+      "models": [
+        {
+          "id": "glm-4.5",
+          "context": 131072,
+          "output": 98304,
+          "reasoning": true,
+          "tool_call": true
+        },
+        {
+          "id": "glm-4.5-air",
+          "context": 131072,
+          "output": 98304,
+          "reasoning": true,
+          "tool_call": true
+        },
+        {
+          "id": "glm-4.5-flash",
+          "context": 131072,
+          "output": 98304,
+          "reasoning": true,
+          "tool_call": true
+        },
+        {
+          "id": "glm-4.5v",
+          "context": 65536,
+          "output": 16384,
+          "reasoning": true,
+          "tool_call": true
+        },
+        {
+          "id": "glm-4.6",
+          "context": 202752,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true
+        },
+        {
+          "id": "glm-4.6v",
+          "context": 131072,
+          "output": 32768,
+          "reasoning": true,
+          "tool_call": true
+        },
+        {
+          "id": "glm-4.6v-flash",
+          "context": 131072,
+          "output": 32768,
+          "reasoning": true,
+          "tool_call": true
+        },
+        {
+          "id": "glm-4.7",
+          "context": 202752,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true
+        },
+        {
+          "id": "glm-4.7-flash",
+          "context": 202752,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true
+        },
+        {
+          "id": "glm-4.7-flashx",
+          "context": 202752,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true
+        },
+        {
+          "id": "glm-5",
+          "context": 202752,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true
+        },
+        {
+          "id": "glm-5.1",
+          "context": 202752,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "glm-5.2",
+          "context": 1000000,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "glm-5.3",
+          "context": 1000000,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "glm-5.3-flash",
+          "context": 1000000,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "glm-5.3-flashx",
+          "context": 1000000,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "glm-5.3-flashx-legal",
+          "context": 1000000,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "glm-5.4",
+          "context": 1000000,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true,
+          "structured_output": true
+        },
+        {
+          "id": "glm-5v-turbo",
+          "context": 202752,
+          "output": 131072,
+          "reasoning": true,
+          "tool_call": true
+        }
+      ]
+    }
+  ]
+}

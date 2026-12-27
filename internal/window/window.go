@@ -778,6 +778,8 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 
 	valueAvail := res.HasResult && !res.IsUndefined && res.TurnSeq > 0 && !out.SessionClosed
 	w.record.Append(PublicTurn{
+		BackgroundWarnings: out.BackgroundWarnings,
+
 		TurnSeq:        turnSeq,
 		VMSeq:          res.TurnSeq,
 		Actor:          actor,
@@ -1003,6 +1005,8 @@ func (w *Window) executeHumanTurn(
 	}
 
 	turn := PublicTurn{
+		BackgroundWarnings: agent.BackgroundWarningsFrom(res),
+
 		TurnSeq:        seq,
 		VMSeq:          res.TurnSeq,
 		Actor:          actor,
@@ -1045,8 +1049,10 @@ func (w *Window) executeHumanTurn(
 		// errors, logs, full history, and `_n`.
 		didStream := streamedText != nil && streamedText.Load()
 		suppressDuplicateResult := isCommentOnly && didStream && toolErr == nil && runErr == nil && res.Error == nil
-		if !suppressDuplicateResult || len(res.Logs) > 0 || res.LogsTruncated {
+		if !suppressDuplicateResult || len(res.Logs) > 0 || res.LogsTruncated || turn.HasBackgroundWarnings() {
 			tr := &agent.ToolCallResultEvent{
+				BackgroundWarnings: turn.BackgroundWarnings,
+
 				Status:        string(res.Status),
 				IsError:       toolErr != nil,
 				HasResult:     res.HasResult && !suppressDuplicateResult,
@@ -1311,7 +1317,10 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 			}
 		}
 
+		warnings := agent.BackgroundWarningsFrom(res)
 		w.record.Append(PublicTurn{
+			BackgroundWarnings: warnings,
+
 			TurnSeq:        seq,
 			VMSeq:          res.TurnSeq,
 			Actor:          u.Name(),
@@ -1345,6 +1354,8 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 				ShowIndex:  int(seq),
 				SourceCode: reply.RawInput,
 				ToolResult: &agent.ToolCallResultEvent{
+					BackgroundWarnings: warnings,
+
 					Status:        string(res.Status),
 					IsError:       toolErr != nil,
 					HasResult:     res.HasResult,

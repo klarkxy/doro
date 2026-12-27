@@ -928,6 +928,8 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 			Message: fmt.Sprintf("exit(%d) requested", res.ExitCode),
 		}
 		seq = r.win.record.Append(PublicTurn{
+			BackgroundWarnings: agent.BackgroundWarningsFrom(res),
+
 			TurnSeq:       seq,
 			VMSeq:         res.TurnSeq,
 			Actor:         r.actor,
@@ -989,6 +991,8 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 	}
 
 	turn := PublicTurn{
+		BackgroundWarnings: agent.BackgroundWarningsFrom(res),
+
 		TurnSeq:        seq,
 		VMSeq:          res.TurnSeq,
 		Actor:          r.actor,

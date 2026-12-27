@@ -149,18 +149,24 @@ func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat str
 	// walking at the deepest static ancestor instead of scanning the entire filesystem.
 	basePrefix, patRemainder := splitGlobStaticPrefix(slashed)
 
-	var walkRoot string
-	var patSegs []string
-	var err error
-
+	patSegs := splitSlashSegments(patRemainder)
+	excluded := globRequiresSkippedDir(patSegs)
+	walkRoot := activeCWD
 	if basePrefix != "" {
 		if pathHasSkippedDir(basePrefix) {
 			return nil
 		}
 		var disp string
 		var hops []string
+		var err error
 		walkRoot, disp, hops, err = w.guard.resolvePathFrom(activeCWD, basePrefix, true)
 		if errors.Is(err, errPathInspection) {
+			// The raw prefix is checked even when the resolved target differs.
+			// Only an allowlist on that unknown target could override a denial.
+			if excluded || (len(w.guard.allowed) == 0 &&
+				errors.Is(w.guard.CheckOperation(PathOpList, basePrefix, "", ""), ErrPathGuardDenied)) {
+				return nil
+			}
 			page.unknown = "ioError"
 			return nil
 		}
@@ -181,10 +187,10 @@ func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat str
 		if rel, relErr := filepath.Rel(activeCWD, walkRoot); relErr == nil && !strings.HasPrefix(rel, "..") && pathHasSkippedDir(rel) {
 			return nil
 		}
-		patSegs = splitSlashSegments(patRemainder)
-	} else {
-		walkRoot = activeCWD
-		patSegs = splitSlashSegments(slashed)
+	}
+	// Preserve syntax and confinement errors from the static prefix.
+	if excluded {
+		return nil
 	}
 
 	info, statErr := os.Stat(walkRoot)
@@ -387,6 +393,20 @@ func findFirstExpandableBrace(p string) (openIdx, closeIdx int, alts []string, o
 		}
 	}
 	return 0, 0, nil, false
+}
+
+func globRequiresSkippedDir(segs []string) bool {
+	// Trailing ** can match zero names. The last required segment may
+	// itself be a regular file named node_modules or .git.
+	for len(segs) > 0 && segs[len(segs)-1] == "**" {
+		segs = segs[:len(segs)-1]
+	}
+	for i := 0; i+1 < len(segs); i++ {
+		if shouldSkipDefaultDir(segs[i], true, true) {
+			return true
+		}
+	}
+	return false
 }
 
 func pathHasSkippedDir(p string) bool {

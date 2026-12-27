@@ -259,8 +259,8 @@ func (s *summaryTracker) record(ev WindowEvent) {
 			if tr.Error != nil {
 				rec.ErrorMessage = tr.Error.Message
 			}
-			if tr.Notice != "" {
-				s.summary.Notices = append(s.summary.Notices, tr.Notice)
+			if notice := tr.DisplayNotice(); notice != "" {
+				s.summary.Notices = append(s.summary.Notices, notice)
 			}
 			s.summary.ToolResults = append(s.summary.ToolResults, rec)
 		}
@@ -535,8 +535,8 @@ func (c *TUIConsumer) Consume(ev WindowEvent) error {
 				return err
 			}
 		}
-		if tr.Notice != "" {
-			if err := c.renderer.WriteLine(c.renderer.RenderSystemNotice(ev.FloorDepth, tr.Notice)); err != nil {
+		if notice := tr.DisplayNotice(); notice != "" {
+			if err := c.renderer.WriteLine(c.renderer.RenderSystemNotice(ev.FloorDepth, notice)); err != nil {
 				return err
 			}
 		}
@@ -866,8 +866,8 @@ func (p *PlainConsumer) Consume(ev WindowEvent) error {
 				return err
 			}
 		}
-		if tr.Notice != "" {
-			if _, err := fmt.Fprintf(p.stderr, "%s%s\n", FloorIndent(ev.FloorDepth), tr.Notice); err != nil {
+		if notice := tr.DisplayNotice(); notice != "" {
+			if _, err := fmt.Fprintf(p.stderr, "%s%s\n", FloorIndent(ev.FloorDepth), notice); err != nil {
 				return err
 			}
 		}

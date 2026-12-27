@@ -4,13 +4,20 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"sort"
+	"strconv"
 	"strings"
 	"sync"
+
+	"charm.land/fantasy"
+	fantasyopenai "charm.land/fantasy/providers/openai"
+	"charm.land/fantasy/providers/openaicompat"
+	openaisdk "github.com/charmbracelet/openai-go"
+	openaisdkopt "github.com/charmbracelet/openai-go/option"
+	"github.com/charmbracelet/openai-go/packages/param"
+	"github.com/charmbracelet/openai-go/shared"
 )
 
 // CompatResolverSetter is implemented by OpenAI-compatible clients so multi-model
@@ -34,9 +41,7 @@ func (c *openAIClient) SetCompatResolver(fn func(model string) CompatConfig) {
 	c.compatMu.Unlock()
 }
 
-func (c *openAIClient) Protocol() Protocol {
-	return ProtocolOpenAI
-}
+func (c *openAIClient) Protocol() Protocol { return ProtocolOpenAI }
 
 func (c *openAIClient) Capabilities(model string) Capabilities {
 	caps, _ := c.resolveCapabilities(model)
@@ -113,7 +118,6 @@ func defaultOpenAICompat(model string) CompatConfig {
 	// OpenAI o1/o3/o4/gpt-5 models expect the "developer" role (o1/o3-mini reject "system"),
 	// except legacy o1-mini/o1-preview. Explicit compat.supports_developer_role always overrides.
 	devRole := isOpenAIReasoningModelName(base) && !legacyO1NoDevOrEffort
-
 	streamUsage := true
 	preserveTurnReasoning := strings.HasPrefix(base, "deepseek-reasoner") || strings.HasPrefix(base, "deepseek-r1")
 
@@ -144,9 +148,6 @@ func isOpenAILegacyO1MiniOrPreview(base string) bool {
 	return hasModelTokenPrefix(base, "o1-mini") || hasModelTokenPrefix(base, "o1-preview")
 }
 
-// isOpenAILegacyOSeriesModel reports whether base is an OpenAI o1/o3/o4 model
-// whose Chat Completions reasoning_effort parameter only accepts low/medium/high
-// (rejecting "none", "minimal", and "xhigh").
 func isOpenAILegacyOSeriesModel(base string) bool {
 	for _, prefix := range []string{"o1", "o3", "o4"} {
 		if hasModelTokenPrefix(base, prefix) {
@@ -156,128 +157,23 @@ func isOpenAILegacyOSeriesModel(base string) bool {
 	return false
 }
 
-type openAIRequest struct {
-	Model               string                `json:"model"`
-	Messages            []openAIMessage       `json:"messages"`
-	Tools               []openAITool          `json:"tools,omitempty"`
-	Stream              bool                  `json:"stream"`
-	StreamOptions       *openAIStreamOptions  `json:"stream_options,omitempty"`
-	MaxTokens           int                   `json:"max_tokens,omitempty"`
-	MaxCompletionTokens int                   `json:"max_completion_tokens,omitempty"`
-	ReasoningEffort     string                `json:"reasoning_effort,omitempty"`
-	ResponseFormat      *openAIResponseFormat `json:"response_format,omitempty"`
-	Temperature         *float64              `json:"temperature,omitempty"`
-	Stop                []string              `json:"stop,omitempty"`
-}
-
-type openAIResponseFormat struct {
-	Type       string                      `json:"type"`
-	JSONSchema *openAIResponseFormatSchema `json:"json_schema,omitempty"`
-}
-
-type openAIResponseFormatSchema struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	Schema      json.RawMessage `json:"schema"`
-	Strict      *bool           `json:"strict,omitempty"`
-}
-
-type openAIStreamOptions struct {
-	IncludeUsage bool `json:"include_usage"`
-}
-
-type openAIMessage struct {
-	Role             string           `json:"role"`
-	Content          any              `json:"content,omitempty"`
-	ReasoningContent string           `json:"reasoning_content,omitempty"`
-	Reasoning        string           `json:"reasoning,omitempty"`
-	Name             string           `json:"name,omitempty"`
-	ToolCallID       string           `json:"tool_call_id,omitempty"`
-	ToolCalls        []openAIToolCall `json:"tool_calls,omitempty"`
-}
-
-type openAIToolCall struct {
-	ID       string             `json:"id"`
-	Type     string             `json:"type"`
-	Function openAIFunctionCall `json:"function"`
-}
-
-type openAIFunctionCall struct {
-	Name      string `json:"name"`
-	Arguments string `json:"arguments"`
-}
-
-type openAITool struct {
-	Type     string            `json:"type"`
-	Function openAIToolDefFunc `json:"function"`
-}
-
-type openAIToolDefFunc struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	Parameters  json.RawMessage `json:"parameters,omitempty"`
-}
-
 func (c *openAIClient) Stream(ctx context.Context, req Request, emit func(Event) error) (Response, error) {
 	secret := c.cfg.APIKey.Value()
 	if err := ctx.Err(); err != nil {
 		return Response{}, classifyTransportError(ctx, ProtocolOpenAI, err, secret)
 	}
 
-	endpoint, err := resolveEndpointURL(
+	endpoint, providerBaseURL, err := resolveFantasyEndpoint(
 		c.cfg.BaseURL,
 		[]string{"/chat/completions"},
 		"/chat/completions",
 		"/v1/chat/completions",
+		"/chat/completions",
 	)
 	if err != nil {
-		return Response{}, &ConfigError{
-			Field:   "base_url",
-			Message: "failed to resolve OpenAI chat completions endpoint",
-			Cause:   err,
-		}
+		return Response{}, &ConfigError{Field: "base_url", Message: "failed to resolve OpenAI chat completions endpoint", Cause: err}
 	}
 
-	payload, compat, err := c.buildPayload(req)
-	if err != nil {
-		return Response{}, err
-	}
-	bodyBytes, err := json.Marshal(payload)
-	if err != nil {
-		return Response{}, &APIError{
-			Kind:     ErrKindBadRequest,
-			Protocol: ProtocolOpenAI,
-			Message:  "failed to encode OpenAI request payload",
-			Err:      err,
-		}
-	}
-
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return Response{}, classifyTransportError(ctx, ProtocolOpenAI, err, secret)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Accept", "text/event-stream")
-	httpReq.Header.Set("Authorization", "Bearer "+secret)
-
-	httpResp, err := c.httpClient.Do(httpReq)
-	if err != nil {
-		return Response{}, classifyTransportError(ctx, ProtocolOpenAI, err, secret)
-	}
-	defer httpResp.Body.Close()
-
-	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		return Response{}, classifyHTTPError(ProtocolOpenAI, httpResp, secret)
-	}
-
-	if ct := strings.ToLower(httpResp.Header.Get("Content-Type")); strings.HasPrefix(ct, "application/json") {
-		return Response{}, classifyHTTPError(ProtocolOpenAI, httpResp, secret)
-	}
-
-	return c.consumeStream(ctx, httpResp.Body, compat, emit, secret)
-}
-
-func (c *openAIClient) buildPayload(req Request) (openAIRequest, CompatConfig, error) {
 	model := strings.TrimSpace(req.Model)
 	if model == "" {
 		model = strings.TrimSpace(c.cfg.Model)
@@ -288,26 +184,25 @@ func (c *openAIClient) buildPayload(req Request) (openAIRequest, CompatConfig, e
 	}
 	caps, err := c.resolveCapabilities(model)
 	if err != nil {
-		return openAIRequest{}, CompatConfig{}, &APIError{
-			Kind:     ErrKindBadRequest,
-			Protocol: ProtocolOpenAI,
-			Err:      err,
-		}
+		return Response{}, &APIError{Kind: ErrKindBadRequest, Protocol: ProtocolOpenAI, Err: err}
 	}
 	if err := ValidateEffort(eff, caps); err != nil {
-		return openAIRequest{}, CompatConfig{}, &APIError{
-			Kind:     ErrKindBadRequest,
-			Protocol: ProtocolOpenAI,
-			Err:      err,
-		}
+		return Response{}, &APIError{Kind: ErrKindBadRequest, Protocol: ProtocolOpenAI, Err: err}
 	}
 	compat, err := c.resolveCompat(model)
 	if err != nil {
-		return openAIRequest{}, CompatConfig{}, &APIError{
-			Kind:     ErrKindBadRequest,
-			Protocol: ProtocolOpenAI,
-			Err:      err,
+		return Response{}, &APIError{Kind: ErrKindBadRequest, Protocol: ProtocolOpenAI, Err: err}
+	}
+	if req.OutputSchema != nil {
+		if err := req.OutputSchema.ValidateCompiled(); err != nil {
+			return Response{}, &APIError{Kind: ErrKindBadRequest, Protocol: ProtocolOpenAI, Err: err}
 		}
+	}
+
+	useNativeSchema := req.OutputSchema != nil && caps.StructuredOutput.IsSupported() && req.OutputSchema.IsNativeObjectSchema()
+	prompt, err := buildOpenAIChatPrompt(req, compat, useNativeSchema)
+	if err != nil {
+		return Response{}, err
 	}
 
 	maxTokens := req.MaxTokens
@@ -315,186 +210,833 @@ func (c *openAIClient) buildPayload(req Request) (openAIRequest, CompatConfig, e
 		maxTokens = c.cfg.MaxTokens
 	}
 
-	sysRole := "system"
-	if compat.SupportsDeveloperRole != nil && *compat.SupportsDeveloperRole {
-		sysRole = "developer"
+	inspector := &openAISSEInspector{
+		secret:       secret,
+		toolsByIndex: make(map[int]*openAIWireToolState),
+		idToIndex:    make(map[string]int),
+	}
+	callHTTPClient, callState := newFantasyCallHTTPClient(ctx, c.httpClient, fantasyCallOptions{
+		Protocol:     ProtocolOpenAI,
+		Endpoint:     endpoint,
+		Secret:       secret,
+		SSEInspector: inspector,
+	})
+	inspector.state = callState
+	defer callState.closeBody()
+
+	provOpts := []openaicompat.Option{
+		openaicompat.WithBaseURL(providerBaseURL),
+		openaicompat.WithAPIKey(secret),
+		openaicompat.WithHTTPClient(callHTTPClient),
+		openaicompat.WithLanguageModelOptions(
+			fantasyopenai.WithLanguageModelToPromptFunc(makeOpenAIChatToPromptFunc(compat)),
+			fantasyopenai.WithLanguageModelPrepareCallFunc(makeOpenAIChatPrepareCallFunc(model, maxTokens, eff, caps, compat, req, useNativeSchema)),
+			fantasyopenai.WithLanguageModelStreamUsageFunc(makeOpenAIChatStreamUsageFunc(callState)),
+			fantasyopenai.WithLanguageModelStreamExtraFunc(makeOpenAIChatStreamExtraFunc(compat)),
+		),
+	}
+	if compat.SupportsStreamUsage != nil && !*compat.SupportsStreamUsage {
+		provOpts = append(provOpts, openaicompat.WithSDKOptions(openaisdkopt.WithJSONDel("stream_options")))
 	}
 
+	prov, err := openaicompat.New(provOpts...)
+	if err != nil {
+		return Response{}, classifyFantasyError(ctx, ProtocolOpenAI, err, callState, secret)
+	}
+	lm, err := prov.LanguageModel(ctx, model)
+	if err != nil {
+		return Response{}, classifyFantasyError(ctx, ProtocolOpenAI, err, callState, secret)
+	}
+
+	call := fantasy.Call{
+		Prompt:      prompt,
+		Temperature: req.Temperature,
+		Tools:       toolDefsToFantasyTools(req.Tools, nil),
+	}
+	if maxTokens > 0 {
+		call.MaxOutputTokens = Int64Ptr(int64(maxTokens))
+	}
+
+	stream, err := lm.Stream(ctx, call)
+	if err != nil {
+		return Response{}, classifyFantasyError(ctx, ProtocolOpenAI, err, callState, secret)
+	}
+
+	var (
+		resp         Response
+		textBuf      strings.Builder
+		thinkingBuf  strings.Builder
+		toolBuf      = newFantasyToolCallBuffer()
+		sawFinish    bool
+		finishReason fantasy.FinishReason
+	)
+	toolBuf.requireWireArgs = true
+
+	streamErr := consumeFantasyStream(stream, func(part fantasy.StreamPart) error {
+		if err := ctx.Err(); err != nil {
+			return classifyStreamReadError(ctx, ProtocolOpenAI, err, secret)
+		}
+		if part.Type == fantasy.StreamPartTypeWarnings || part.Type == fantasy.StreamPartTypeKeepalive {
+			return nil
+		}
+		if err := emitPendingCallUsage(callState, emit, &resp); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return classifyStreamReadError(ctx, ProtocolOpenAI, err, secret)
+		}
+		switch part.Type {
+		case fantasy.StreamPartTypeReasoningDelta:
+			if part.Delta != "" {
+				thinkingBuf.WriteString(part.Delta)
+				if err := emitEvent(emit, Event{Type: EventThinkingDelta, Thinking: part.Delta}); err != nil {
+					return err
+				}
+			}
+		case fantasy.StreamPartTypeTextDelta:
+			if part.Delta != "" {
+				textBuf.WriteString(part.Delta)
+				if err := emitEvent(emit, Event{Type: EventTextDelta, Text: part.Delta}); err != nil {
+					return err
+				}
+			}
+		case fantasy.StreamPartTypeToolInputStart:
+			if part.ProviderExecuted {
+				return nil
+			}
+			idx := -1
+			name := part.ToolCallName
+			if meta, ok := inspector.resolveToolMeta(part.ID); ok {
+				idx = meta.index
+				if meta.name != "" {
+					name = meta.name
+				}
+			}
+			if _, err := toolBuf.startChecked(ProtocolOpenAI, part.ID, name, idx); err != nil {
+				return err
+			}
+		case fantasy.StreamPartTypeToolInputDelta:
+			if part.ProviderExecuted {
+				return nil
+			}
+			delta := part.Delta
+			if delta == "" {
+				delta = part.ToolCallInput
+			}
+			meta, hasMeta := inspector.resolveToolMeta(part.ID)
+			slot, ok := toolBuf.delta(part.ID, delta)
+			if !ok {
+				idx := -1
+				name := part.ToolCallName
+				if hasMeta {
+					idx = meta.index
+					if meta.name != "" {
+						name = meta.name
+					}
+				}
+				var err error
+				slot, err = toolBuf.startChecked(ProtocolOpenAI, part.ID, name, idx)
+				if err != nil {
+					return err
+				}
+				slot, ok = toolBuf.delta(part.ID, delta)
+				if !ok || slot == nil {
+					return &APIError{Kind: ErrKindInvalidToolArgs, Protocol: ProtocolOpenAI, Message: fmt.Sprintf("unable to track tool call delta for id %q", part.ID)}
+				}
+			}
+			evID := slot.id
+			evName := slot.name
+			if hasMeta {
+				if meta.id != "" {
+					evID = meta.id
+				}
+				if meta.name != "" {
+					evName = meta.name
+				}
+			}
+			if err := emitEvent(emit, Event{
+				Type:           EventToolCallDelta,
+				ToolCallIndex:  slot.index,
+				ToolCallID:     evID,
+				ToolCallName:   evName,
+				ArgumentsDelta: delta,
+			}); err != nil {
+				return err
+			}
+		case fantasy.StreamPartTypeToolInputEnd:
+			if part.ProviderExecuted {
+				return nil
+			}
+			toolBuf.endInput(part.ID)
+		case fantasy.StreamPartTypeToolCall:
+			if part.ProviderExecuted {
+				return nil
+			}
+			finalID := part.ID
+			finalName := part.ToolCallName
+			idx := -1
+			sawArgs := false
+			if meta, ok := inspector.resolveToolMeta(part.ID); ok {
+				idx = meta.index
+				if meta.id != "" {
+					finalID = meta.id
+				}
+				if meta.name != "" {
+					finalName = meta.name
+				}
+				sawArgs = meta.sawArgs
+			}
+			if _, err := toolBuf.completeWithMeta(ProtocolOpenAI, part.ID, finalID, finalName, idx, sawArgs, part.ToolCallInput); err != nil {
+				return err
+			}
+		case fantasy.StreamPartTypeError:
+			return classifyFantasyError(ctx, ProtocolOpenAI, part.Error, callState, secret)
+		case fantasy.StreamPartTypeFinish:
+			sawFinish = true
+			finishReason = part.FinishReason
+			if _, seen := callState.currentUsage(); !seen {
+				if u := fantasyUsageToDoroUsage(ProtocolOpenAI, part.Usage); !u.IsEmpty() {
+					callState.mergeUsage(u)
+				}
+			}
+		}
+		return nil
+	})
+	if streamErr != nil {
+		return Response{}, streamErr
+	}
+
+	if apiErr := callState.apiError(); apiErr != nil {
+		return Response{}, apiErr
+	}
+	if err := ctx.Err(); err != nil {
+		return Response{}, classifyStreamReadError(ctx, ProtocolOpenAI, err, secret)
+	}
+	if len(toolBuf.order) > 0 || inspector.hasWireTools() {
+		if inspector.rawFinishReasonValue() == "" {
+			return Response{}, &APIError{
+				Kind:     ErrKindInvalidToolArgs,
+				Protocol: ProtocolOpenAI,
+				Message:  "tool call stream ended without explicit finish_reason",
+			}
+		}
+		if len(toolBuf.order) < inspector.wireToolCount() {
+			return Response{}, &APIError{
+				Kind:     ErrKindInvalidToolArgs,
+				Protocol: ProtocolOpenAI,
+				Message:  "incomplete tool call omitted before terminal finish",
+			}
+		}
+	}
+
+	if _, err := finalizeFantasyStream(ctx, ProtocolOpenAI, callState, toolBuf, finishReason, sawFinish, secret, emit, &resp); err != nil {
+		return Response{}, err
+	}
+
+	resp.Content = textBuf.String()
+	resp.Thinking = thinkingBuf.String()
+	resp.StopReason = mapFantasyFinishReason(finishReason)
+	if resp.Thinking != "" {
+		resp.Blocks = append(resp.Blocks, ThinkingContentBlock(resp.Thinking, "", ProtocolOpenAI))
+	}
+	if resp.Content != "" {
+		resp.Blocks = append(resp.Blocks, TextBlock(resp.Content))
+	}
+	for _, tc := range resp.ToolCalls {
+		resp.Blocks = append(resp.Blocks, ToolCallBlock(tc))
+	}
+	if err := ctx.Err(); err != nil {
+		return Response{}, classifyStreamReadError(ctx, ProtocolOpenAI, err, secret)
+	}
+	if err := emitFantasyStreamDone(emit, &resp); err != nil {
+		return Response{}, err
+	}
+	return resp, nil
+}
+
+func buildOpenAIChatPrompt(req Request, compat CompatConfig, useNativeSchema bool) (fantasy.Prompt, error) {
 	preserveReasoning := compat.PreserveTurnReasoning != nil && *compat.PreserveTurnReasoning && compat.ReasoningContentField != "none"
 	lastUserIdx := -1
 	if preserveReasoning {
 		lastUserIdx = activeTurnUserIndex(req.Messages)
 	}
 
-	var msgs []openAIMessage
+	var prompt fantasy.Prompt
 	if s := strings.TrimSpace(req.System); s != "" {
-		msgs = append(msgs, openAIMessage{
-			Role:    sysRole,
-			Content: s,
-		})
+		prompt = append(prompt, fantasy.NewSystemMessage(s))
 	}
+
 	for i, m := range req.Messages {
 		switch m.Role {
 		case RoleSystem:
-			msgs = append(msgs, openAIMessage{
-				Role:    sysRole,
-				Content: m.TextContent(),
+			prompt = append(prompt, fantasy.Message{
+				Role:    fantasy.MessageRoleSystem,
+				Content: []fantasy.MessagePart{fantasy.TextPart{Text: m.TextContent()}},
 			})
 		case RoleUser:
-			msgs = append(msgs, openAIMessage{
-				Role:    "user",
-				Content: m.TextContent(),
-			})
+			prompt = append(prompt, fantasy.NewUserMessage(m.TextContent()))
 		case RoleAssistant:
-			om := openAIMessage{
-				Role: "assistant",
+			var parts []fantasy.MessagePart
+			if preserveReasoning && lastUserIdx >= 0 && i > lastUserIdx {
+				if reasoning := openAIThinkingContent(m); reasoning != "" {
+					parts = append(parts, fantasy.ReasoningPart{Text: reasoning})
+				}
 			}
 			text := m.TextContent()
 			calls := m.ToolCalls()
 			if text != "" || len(calls) == 0 {
-				om.Content = text
-			}
-			if preserveReasoning && lastUserIdx >= 0 && i > lastUserIdx {
-				if reasoning := openAIThinkingContent(m); reasoning != "" {
-					switch compat.ReasoningContentField {
-					case "reasoning":
-						om.Reasoning = reasoning
-					case "reasoning_content", "":
-						om.ReasoningContent = reasoning
-					}
-				}
+				parts = append(parts, fantasy.TextPart{Text: text})
 			}
 			for _, tc := range calls {
 				args := string(bytes.TrimSpace(tc.Arguments))
 				if args == "" {
 					args = "{}"
 				}
-				om.ToolCalls = append(om.ToolCalls, openAIToolCall{
-					ID:   tc.ID,
-					Type: "function",
-					Function: openAIFunctionCall{
-						Name:      tc.Name,
-						Arguments: args,
-					},
-				})
+				parts = append(parts, fantasy.ToolCallPart{ToolCallID: tc.ID, ToolName: tc.Name, Input: args})
 			}
-			msgs = append(msgs, om)
+			prompt = append(prompt, fantasy.Message{Role: fantasy.MessageRoleAssistant, Content: parts})
 		case RoleTool:
 			results := m.ToolResults()
 			if len(results) == 0 {
-				return openAIRequest{}, CompatConfig{}, &APIError{
-					Kind:     ErrKindBadRequest,
-					Protocol: ProtocolOpenAI,
-					Message:  "tool message missing tool_result",
-				}
+				return nil, &APIError{Kind: ErrKindBadRequest, Protocol: ProtocolOpenAI, Message: "tool message missing tool_result"}
 			}
+			parts := make([]fantasy.MessagePart, 0, len(results))
 			for _, tr := range results {
-				msgs = append(msgs, openAIMessage{
-					Role:       "tool",
+				parts = append(parts, fantasy.ToolResultPart{
 					ToolCallID: tr.ToolCallID,
-					Name:       tr.Name,
-					Content:    tr.Content,
+					Output:     fantasy.ToolResultOutputContentText{Text: tr.Content},
 				})
 			}
+			prompt = append(prompt, fantasy.Message{Role: fantasy.MessageRoleTool, Content: parts})
 		default:
-			return openAIRequest{}, CompatConfig{}, &APIError{
-				Kind:     ErrKindBadRequest,
-				Protocol: ProtocolOpenAI,
-				Message:  fmt.Sprintf("unsupported message role %q", m.Role),
-			}
+			return nil, &APIError{Kind: ErrKindBadRequest, Protocol: ProtocolOpenAI, Message: fmt.Sprintf("unsupported message role %q", m.Role)}
 		}
 	}
 
-	var tools []openAITool
-	for _, t := range req.Tools {
-		params := t.Parameters
-		if len(bytes.TrimSpace(params)) == 0 {
-			params = json.RawMessage(`{"type":"object","properties":{}}`)
-		}
-		tools = append(tools, openAITool{
-			Type: "function",
-			Function: openAIToolDefFunc{
-				Name:        t.Name,
-				Description: t.Description,
-				Parameters:  params,
-			},
-		})
-	}
-
-	out := openAIRequest{
-		Model:       model,
-		Messages:    msgs,
-		Tools:       tools,
-		Stream:      true,
-		Temperature: req.Temperature,
-		Stop:        req.StopSequences,
-	}
-	if compat.SupportsStreamUsage == nil || *compat.SupportsStreamUsage {
-		out.StreamOptions = &openAIStreamOptions{IncludeUsage: true}
-	}
-	if maxTokens > 0 {
-		switch compat.MaxTokensField {
-		case "max_completion_tokens":
-			out.MaxCompletionTokens = maxTokens
-		default:
-			out.MaxTokens = maxTokens
-		}
-	}
-	if compat.ReasoningEffortField != "none" {
-		out.ReasoningEffort = mapOpenAIWireEffort(model, eff, caps)
-	}
-	if req.OutputSchema != nil {
-		if err := req.OutputSchema.ValidateCompiled(); err != nil {
-			return openAIRequest{}, CompatConfig{}, &APIError{
-				Kind:     ErrKindBadRequest,
-				Protocol: ProtocolOpenAI,
-				Err:      err,
-			}
-		}
-		if caps.StructuredOutput.IsSupported() && req.OutputSchema.IsNativeObjectSchema() {
-			strict := req.OutputSchema.IsStrictNativeCompatible()
-			out.ResponseFormat = &openAIResponseFormat{
-				Type: "json_schema",
-				JSONSchema: &openAIResponseFormatSchema{
-					Name:        req.OutputSchema.WireName(),
-					Description: req.OutputSchema.Description,
-					Schema:      req.OutputSchema.SchemaBytes(),
-					Strict:      &strict,
-				},
-			}
-		} else if instr := OutputSchemaPromptInstruction(req.OutputSchema); instr != "" {
-			if len(out.Messages) > 0 && (out.Messages[0].Role == "system" || out.Messages[0].Role == "developer") {
-				if existing, ok := out.Messages[0].Content.(string); ok && strings.TrimSpace(existing) != "" {
-					out.Messages[0].Content = existing + "\n\n" + instr
+	if req.OutputSchema != nil && !useNativeSchema {
+		if instr := OutputSchemaPromptInstruction(req.OutputSchema); instr != "" {
+			if len(prompt) > 0 && prompt[0].Role == fantasy.MessageRoleSystem {
+				if len(prompt[0].Content) > 0 {
+					if tp, ok := fantasy.AsMessagePart[fantasy.TextPart](prompt[0].Content[0]); ok && strings.TrimSpace(tp.Text) != "" {
+						prompt[0].Content[0] = fantasy.TextPart{Text: tp.Text + "\n\n" + instr}
+					} else {
+						prompt[0].Content = []fantasy.MessagePart{fantasy.TextPart{Text: instr}}
+					}
 				} else {
-					out.Messages[0].Content = instr
+					prompt[0].Content = []fantasy.MessagePart{fantasy.TextPart{Text: instr}}
 				}
 			} else {
-				out.Messages = append([]openAIMessage{{
-					Role:    sysRole,
-					Content: instr,
-				}}, out.Messages...)
+				prompt = append(fantasy.Prompt{fantasy.NewSystemMessage(instr)}, prompt...)
 			}
 		}
 	}
-	return out, compat, nil
+	return prompt, nil
 }
 
-// activeTurnUserIndex returns the index of the latest real RoleUser message that
-// started the active user turn. Transient synthetic reminders appended by
-// agent.Loop (prefixed with "[System budget notice]" or "[System context notice]")
-// do not reset the active turn boundary, whereas real user messages always start
-// a new turn even if the previous turn ended on a RoleTool result.
+// makeOpenAIChatToPromptFunc delegates prompt encoding to Fantasy's
+// openaicompat.ToPromptFunc and overlays CompatConfig's SupportsDeveloperRole
+// and ReasoningContentField switches.
+func makeOpenAIChatToPromptFunc(compat CompatConfig) fantasyopenai.LanguageModelToPromptFunc {
+	useDevRole := compat.SupportsDeveloperRole != nil && *compat.SupportsDeveloperRole
+	return func(prompt fantasy.Prompt, provider, model string) ([]openaisdk.ChatCompletionMessageParamUnion, []fantasy.CallWarning) {
+		msgs, warnings := openaicompat.ToPromptFunc(prompt, provider, model)
+		if !useDevRole && compat.ReasoningContentField != "reasoning" {
+			return msgs, warnings
+		}
+		if useDevRole {
+			for i := range msgs {
+				if msgs[i].OfSystem != nil && !param.IsOmitted(msgs[i].OfSystem.Content.OfString) {
+					msgs[i] = openaisdk.DeveloperMessage(msgs[i].OfSystem.Content.OfString.Value)
+				}
+			}
+		}
+		if compat.ReasoningContentField == "reasoning" {
+			for i := range msgs {
+				if msgs[i].OfAssistant != nil {
+					if rc, ok := msgs[i].OfAssistant.ExtraFields()["reasoning_content"]; ok {
+						msgs[i].OfAssistant.SetExtraFields(map[string]any{"reasoning": rc})
+					}
+				}
+			}
+		}
+		return msgs, warnings
+	}
+}
+
+func makeOpenAIChatPrepareCallFunc(
+	model string,
+	maxTokens int,
+	eff ReasoningEffort,
+	caps Capabilities,
+	compat CompatConfig,
+	req Request,
+	useNativeSchema bool,
+) fantasyopenai.LanguageModelPrepareCallFunc {
+	return func(_ fantasy.LanguageModel, params *openaisdk.ChatCompletionNewParams, _ fantasy.Call) ([]fantasy.CallWarning, error) {
+		params.MaxTokens = param.Opt[int64]{}
+		params.MaxCompletionTokens = param.Opt[int64]{}
+		if maxTokens > 0 {
+			if compat.MaxTokensField == "max_completion_tokens" {
+				params.MaxCompletionTokens = param.NewOpt(int64(maxTokens))
+			} else {
+				params.MaxTokens = param.NewOpt(int64(maxTokens))
+			}
+		}
+		if req.Temperature != nil {
+			params.Temperature = param.NewOpt(*req.Temperature)
+		} else {
+			params.Temperature = param.Opt[float64]{}
+		}
+		if len(req.StopSequences) > 0 {
+			params.Stop = openaisdk.ChatCompletionNewParamsStopUnion{OfStringArray: req.StopSequences}
+		}
+		if compat.ReasoningEffortField != "none" {
+			if wireEff := mapOpenAIWireEffort(model, eff, caps); wireEff != "" {
+				params.ReasoningEffort = shared.ReasoningEffort(wireEff)
+			}
+		}
+		if useNativeSchema && req.OutputSchema != nil {
+			var schemaObj any
+			if err := json.Unmarshal(req.OutputSchema.SchemaBytes(), &schemaObj); err != nil {
+				return nil, err
+			}
+			js := shared.ResponseFormatJSONSchemaJSONSchemaParam{
+				Name:   req.OutputSchema.WireName(),
+				Schema: schemaObj,
+				Strict: param.NewOpt(req.OutputSchema.IsStrictNativeCompatible()),
+			}
+			if req.OutputSchema.Description != "" {
+				js.Description = param.NewOpt(req.OutputSchema.Description)
+			}
+			params.ResponseFormat = openaisdk.ChatCompletionNewParamsResponseFormatUnion{
+				OfJSONSchema: &shared.ResponseFormatJSONSchemaParam{JSONSchema: js},
+			}
+		}
+		return nil, nil
+	}
+}
+
+func makeOpenAIChatStreamUsageFunc(state *fantasyCallState) fantasyopenai.LanguageModelStreamUsageFunc {
+	return func(chunk openaisdk.ChatCompletionChunk, _ map[string]any, metadata fantasy.ProviderMetadata) (fantasy.Usage, fantasy.ProviderMetadata) {
+		if chunk.Model != "" {
+			state.setModel(chunk.Model)
+		}
+		u := extractOpenAINullableUsage(chunk.Usage)
+		if u.IsEmpty() {
+			return fantasy.Usage{}, metadata
+		}
+		state.mergeUsage(u)
+
+		var fu fantasy.Usage
+		var promptTok, cacheRead int64
+		if u.InputTokens != nil {
+			promptTok = *u.InputTokens
+		}
+		if u.CacheReadTokens != nil {
+			cacheRead = *u.CacheReadTokens
+			fu.CacheReadTokens = cacheRead
+		}
+		fu.InputTokens = max(promptTok-cacheRead, 0)
+		if u.OutputTokens != nil {
+			fu.OutputTokens = *u.OutputTokens
+		}
+		if u.ReasoningTokens != nil {
+			fu.ReasoningTokens = *u.ReasoningTokens
+		}
+		if u.TotalTokens != nil {
+			fu.TotalTokens = *u.TotalTokens
+		}
+		return fu, metadata
+	}
+}
+
+func extractOpenAINullableUsage(raw openaisdk.CompletionUsage) Usage {
+	var out Usage
+	if raw.JSON.PromptTokens.Valid() {
+		out.InputTokens = Int64Ptr(raw.PromptTokens)
+	}
+	if raw.JSON.CompletionTokens.Valid() {
+		out.OutputTokens = Int64Ptr(raw.CompletionTokens)
+	}
+	if raw.JSON.TotalTokens.Valid() {
+		out.TotalTokens = Int64Ptr(raw.TotalTokens)
+	}
+	if raw.PromptTokensDetails.JSON.CachedTokens.Valid() {
+		out.CacheReadTokens = Int64Ptr(raw.PromptTokensDetails.CachedTokens)
+	} else if f, ok := raw.JSON.ExtraFields["prompt_cache_hit_tokens"]; ok {
+		if rawVal := strings.TrimSpace(f.Raw()); rawVal != "" && rawVal != "null" {
+			var hit int64
+			if json.Unmarshal([]byte(rawVal), &hit) == nil {
+				out.CacheReadTokens = Int64Ptr(hit)
+			}
+		}
+	}
+	if raw.CompletionTokensDetails.JSON.ReasoningTokens.Valid() {
+		out.ReasoningTokens = Int64Ptr(raw.CompletionTokensDetails.ReasoningTokens)
+	}
+	return out
+}
+
+func makeOpenAIChatStreamExtraFunc(compat CompatConfig) fantasyopenai.LanguageModelStreamExtraFunc {
+	return func(chunk openaisdk.ChatCompletionChunk, yield func(fantasy.StreamPart) bool, extraCtx map[string]any) (map[string]any, bool) {
+		filtered := make([]openaisdk.ChatCompletionChunkChoice, 0, len(chunk.Choices))
+		for _, ch := range chunk.Choices {
+			if ch.Index != 0 {
+				continue
+			}
+			// Guard against upstream openaicompat.StreamExtraFunc unmarshalling
+			// empty delta JSON on finish-only chunks (e.g. {"index":0,"finish_reason":"stop"}).
+			rawDelta := strings.TrimSpace(ch.Delta.RawJSON())
+			if rawDelta != "" && rawDelta != "null" {
+				filtered = append(filtered, ch)
+			}
+		}
+		if compat.ReasoningContentField == "none" || len(filtered) == 0 {
+			return extraCtx, true
+		}
+		if compat.ReasoningContentField != "reasoning" {
+			chunkCopy := chunk
+			chunkCopy.Choices = filtered
+			return openaicompat.StreamExtraFunc(chunkCopy, yield, extraCtx)
+		}
+		for _, ch := range filtered {
+			var rd struct {
+				Reasoning        string `json:"reasoning"`
+				ReasoningContent string `json:"reasoning_content"`
+			}
+			if json.Unmarshal([]byte(ch.Delta.RawJSON()), &rd) == nil {
+				thinking := rd.Reasoning
+				if thinking == "" {
+					thinking = rd.ReasoningContent
+				}
+				if thinking != "" && !yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeReasoningDelta, ID: "0", Delta: thinking}) {
+					return extraCtx, false
+				}
+			}
+		}
+		return extraCtx, true
+	}
+}
+
+type openAIWireToolState struct {
+	index   int
+	id      string
+	name    string
+	sawArgs bool
+}
+
+type openAISSEInspector struct {
+	state           *fantasyCallState
+	secret          string
+	sawDone         bool
+	mu              sync.Mutex
+	rawFinishReason string
+	toolsByIndex    map[int]*openAIWireToolState
+	idToIndex       map[string]int
+}
+
+func (o *openAISSEInspector) rawFinishReasonValue() string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.rawFinishReason
+}
+
+func (o *openAISSEInspector) hasWireTools() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return len(o.toolsByIndex) > 0
+}
+
+func (o *openAISSEInspector) wireToolCount() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return len(o.toolsByIndex)
+}
+
+func (o *openAISSEInspector) resolveToolMeta(partID string) (openAIWireToolState, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if idx, ok := o.idToIndex[partID]; ok {
+		if st, ok := o.toolsByIndex[idx]; ok {
+			return *st, true
+		}
+	}
+	if rest, ok := strings.CutPrefix(partID, "tool-call-"); ok {
+		if idx, err := strconv.Atoi(rest); err == nil {
+			if st, ok := o.toolsByIndex[idx]; ok {
+				return *st, true
+			}
+		}
+	}
+	return openAIWireToolState{}, false
+}
+
+func mergeChunkedToken(cur, next string) string {
+	if next == "" {
+		return cur
+	}
+	if cur == "" {
+		return next
+	}
+	if next == cur {
+		return cur
+	}
+	if strings.HasPrefix(next, cur) {
+		return next
+	}
+	return cur + next
+}
+
+func (o *openAISSEInspector) InspectFrame(frame *fantasySSEFrame) ([]fantasySSEFrame, bool, error) {
+	data := strings.TrimSpace(frame.Data)
+	reqID := o.state.requestIDValue()
+	if data == "" {
+		if strings.EqualFold(strings.TrimSpace(frame.Event), "error") {
+			return nil, true, &APIError{
+				Kind:      ErrKindStream,
+				Protocol:  ProtocolOpenAI,
+				RequestID: RedactSecrets(reqID, o.secret),
+				Message:   "empty OpenAI SSE error event",
+			}
+		}
+		return nil, true, nil
+	}
+	if data == "[DONE]" {
+		o.sawDone = true
+		frame.Data = "[DONE]"
+		return nil, false, io.EOF
+	}
+
+	var env struct {
+		Choices json.RawMessage `json:"choices"`
+		Usage   json.RawMessage `json:"usage"`
+		Error   json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(data), &env); err != nil {
+		if strings.EqualFold(strings.TrimSpace(frame.Event), "error") {
+			redacted := truncateDiagnosticText(RedactSecrets(data, o.secret), 512)
+			return nil, true, &APIError{
+				Kind:      ErrKindStream,
+				Protocol:  ProtocolOpenAI,
+				RequestID: RedactSecrets(reqID, o.secret),
+				Message:   redacted,
+				Transient: isTransientTransportMessage(redacted),
+			}
+		}
+		return nil, true, &APIError{
+			Kind:      ErrKindStream,
+			Protocol:  ProtocolOpenAI,
+			RequestID: RedactSecrets(reqID, o.secret),
+			Message:   fmt.Sprintf("invalid OpenAI SSE JSON: %s", RedactSecrets(err.Error(), o.secret)),
+		}
+	}
+	if hasJSONValue(env.Error) || strings.EqualFold(strings.TrimSpace(frame.Event), "error") {
+		apiErr, _ := parseProviderSSEError(ProtocolOpenAI, data, frame.Event, reqID, o.secret, true)
+		return nil, true, apiErr
+	}
+	if !hasNonEmptyJSONArray(env.Choices) && !hasJSONValue(env.Usage) {
+		if apiErr, ok := parseProviderSSEError(ProtocolOpenAI, data, frame.Event, reqID, o.secret, false); ok {
+			return nil, true, apiErr
+		}
+	}
+
+	needStripNullErr := len(env.Error) > 0
+	var (
+		filteredChoices  []json.RawMessage
+		choicesRewritten bool
+	)
+	if hasNonEmptyJSONArray(env.Choices) {
+		var rawChoices []json.RawMessage
+		if json.Unmarshal(env.Choices, &rawChoices) == nil {
+			filteredChoices = make([]json.RawMessage, 0, len(rawChoices))
+			for _, rc := range rawChoices {
+				var ch struct {
+					Index        int    `json:"index"`
+					FinishReason string `json:"finish_reason"`
+					Delta        struct {
+						ToolCalls []struct {
+							Index    int    `json:"index"`
+							ID       string `json:"id"`
+							Function struct {
+								Name      string `json:"name"`
+								Arguments string `json:"arguments"`
+							} `json:"function"`
+						} `json:"tool_calls"`
+					} `json:"delta"`
+				}
+				if json.Unmarshal(rc, &ch) != nil {
+					filteredChoices = append(filteredChoices, rc)
+					continue
+				}
+				if ch.Index != 0 {
+					choicesRewritten = true
+					continue
+				}
+				if ch.FinishReason != "" {
+					o.mu.Lock()
+					o.rawFinishReason = ch.FinishReason
+					o.mu.Unlock()
+				}
+				choiceBytes := rc
+				if len(ch.Delta.ToolCalls) > 0 {
+					needIDInject := false
+					o.mu.Lock()
+					for _, tc := range ch.Delta.ToolCalls {
+						if tc.Index < 0 {
+							continue
+						}
+						st, exists := o.toolsByIndex[tc.Index]
+						if !exists {
+							st = &openAIWireToolState{index: tc.Index}
+							o.toolsByIndex[tc.Index] = st
+						}
+						st.id = mergeChunkedToken(st.id, tc.ID)
+						st.name = mergeChunkedToken(st.name, tc.Function.Name)
+						if tc.Function.Arguments != "" {
+							st.sawArgs = true
+						}
+						if st.id != "" {
+							o.idToIndex[st.id] = tc.Index
+						}
+						if tc.ID != "" {
+							o.idToIndex[tc.ID] = tc.Index
+						}
+						o.idToIndex[fmt.Sprintf("tool-call-%d", tc.Index)] = tc.Index
+						if tc.ID == "" && st.id != "" {
+							needIDInject = true
+						}
+					}
+					o.mu.Unlock()
+
+					if needIDInject {
+						if patched, ok := o.injectAccumulatedToolIDs(rc); ok {
+							choiceBytes = patched
+							choicesRewritten = true
+						}
+					}
+				}
+				filteredChoices = append(filteredChoices, choiceBytes)
+			}
+		}
+	}
+
+	// Rewrite frame.Data when stripping `"error": null` (openai-go ssestream
+	// treats any top-level "error" key as fatal), filtering non-zero choices,
+	// or injecting accumulated chunked tool IDs.
+	if needStripNullErr || choicesRewritten {
+		var obj map[string]json.RawMessage
+		if json.Unmarshal([]byte(data), &obj) == nil {
+			changed := false
+			if needStripNullErr {
+				if rawErr, exists := obj["error"]; exists && !hasJSONValue(rawErr) {
+					delete(obj, "error")
+					changed = true
+				}
+			}
+			if choicesRewritten {
+				if encodedChoices, err := json.Marshal(filteredChoices); err == nil {
+					obj["choices"] = encodedChoices
+					changed = true
+				}
+			}
+			if changed {
+				if cleaned, err := json.Marshal(obj); err == nil {
+					frame.Data = string(cleaned)
+				}
+			}
+		}
+	}
+	return nil, false, nil
+}
+
+func (o *openAISSEInspector) injectAccumulatedToolIDs(choiceRaw json.RawMessage) (json.RawMessage, bool) {
+	var chObj map[string]json.RawMessage
+	if json.Unmarshal(choiceRaw, &chObj) != nil {
+		return nil, false
+	}
+	var deltaObj map[string]json.RawMessage
+	if json.Unmarshal(chObj["delta"], &deltaObj) != nil {
+		return nil, false
+	}
+	var rawTCs []json.RawMessage
+	if json.Unmarshal(deltaObj["tool_calls"], &rawTCs) != nil {
+		return nil, false
+	}
+	changed := false
+	o.mu.Lock()
+	for i, rtc := range rawTCs {
+		var tcObj map[string]json.RawMessage
+		if json.Unmarshal(rtc, &tcObj) != nil {
+			continue
+		}
+		var idx int
+		if json.Unmarshal(tcObj["index"], &idx) != nil || idx < 0 {
+			continue
+		}
+		var curID string
+		_ = json.Unmarshal(tcObj["id"], &curID)
+		if curID != "" {
+			continue
+		}
+		if st, ok := o.toolsByIndex[idx]; ok && st.id != "" {
+			if encodedID, err := json.Marshal(st.id); err == nil {
+				tcObj["id"] = encodedID
+				if encodedTC, err := json.Marshal(tcObj); err == nil {
+					rawTCs[i] = encodedTC
+					changed = true
+				}
+			}
+		}
+	}
+	o.mu.Unlock()
+	if !changed {
+		return nil, false
+	}
+	encodedTCs, err := json.Marshal(rawTCs)
+	if err != nil {
+		return nil, false
+	}
+	deltaObj["tool_calls"] = encodedTCs
+	encodedDelta, err := json.Marshal(deltaObj)
+	if err != nil {
+		return nil, false
+	}
+	chObj["delta"] = encodedDelta
+	encodedChoice, err := json.Marshal(chObj)
+	if err != nil {
+		return nil, false
+	}
+	return encodedChoice, true
+}
+
+func (o *openAISSEInspector) OnEOF() error {
+	if !o.sawDone {
+		return &APIError{
+			Kind:      ErrKindStream,
+			Protocol:  ProtocolOpenAI,
+			RequestID: RedactSecrets(o.state.requestIDValue(), o.secret),
+			Message:   "unexpected EOF before [DONE]",
+			Transient: true,
+		}
+	}
+	return nil
+}
+
+func hasNonEmptyJSONArray(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '[' {
+		return false
+	}
+	var items []json.RawMessage
+	return json.Unmarshal(trimmed, &items) == nil && len(items) > 0
+}
+
 func activeTurnUserIndex(msgs []Message) int {
 	lastRealUser := -1
 	for i, m := range msgs {
-		if m.Role != RoleUser {
-			continue
+		if m.Role == RoleUser && !isSyntheticLoopReminder(m) {
+			lastRealUser = i
 		}
-		if isSyntheticLoopReminder(m) {
-			continue
-		}
-		lastRealUser = i
 	}
 	return lastRealUser
 }
@@ -510,9 +1052,6 @@ func isSyntheticLoopReminder(m Message) bool {
 		strings.HasPrefix(text, "[System output schema notice]")
 }
 
-// openAIThinkingContent extracts ordered reasoning text from BlockThinking blocks
-// belonging to ProtocolOpenAI or protocol-neutral blocks (Protocol == ""),
-// excluding blocks explicitly tagged with a foreign protocol (e.g. Anthropic).
 func openAIThinkingContent(m Message) string {
 	var first string
 	var sb strings.Builder
@@ -521,8 +1060,7 @@ func openAIThinkingContent(m Message) string {
 		if b.Type != BlockThinking || b.Thinking == nil || b.Thinking.Text == "" {
 			continue
 		}
-		p := NormalizeProtocol(b.Thinking.Protocol)
-		if p != "" && p != ProtocolOpenAI {
+		if p := NormalizeProtocol(b.Thinking.Protocol); p != "" && p != ProtocolOpenAI {
 			continue
 		}
 		if count == 0 {
@@ -547,7 +1085,6 @@ func mapOpenAIWireEffort(model string, eff ReasoningEffort, caps Capabilities) s
 	case EffortDefault:
 		return ""
 	case EffortOff:
-		// Non-reasoning models and OpenAI o1/o3/o4 models reject reasoning_effort="none".
 		if caps.Reasoning.IsUnsupported() || legacyO {
 			return ""
 		}
@@ -571,383 +1108,4 @@ func mapOpenAIWireEffort(model string, eff ReasoningEffort, caps Capabilities) s
 	default:
 		return ""
 	}
-}
-
-type openAIStreamChunk struct {
-	Model   string `json:"model"`
-	Choices []struct {
-		Index int `json:"index"`
-		Delta struct {
-			Content          string `json:"content"`
-			ReasoningContent string `json:"reasoning_content"`
-			Reasoning        string `json:"reasoning"`
-			ToolCalls        []struct {
-				Index    *int   `json:"index"`
-				ID       string `json:"id"`
-				Type     string `json:"type"`
-				Function struct {
-					Name      string `json:"name"`
-					Arguments string `json:"arguments"`
-				} `json:"function"`
-			} `json:"tool_calls"`
-		} `json:"delta"`
-		FinishReason *string `json:"finish_reason"`
-	} `json:"choices"`
-	Usage *openAIUsage    `json:"usage"`
-	Error json.RawMessage `json:"error"`
-}
-
-type openAIUsage struct {
-	PromptTokens         *int64 `json:"prompt_tokens"`
-	CompletionTokens     *int64 `json:"completion_tokens"`
-	TotalTokens          *int64 `json:"total_tokens"`
-	PromptCacheHitTokens *int64 `json:"prompt_cache_hit_tokens"`
-	PromptTokensDetails  *struct {
-		CachedTokens *int64 `json:"cached_tokens"`
-	} `json:"prompt_tokens_details"`
-	CompletionTokensDetails *struct {
-		ReasoningTokens *int64 `json:"reasoning_tokens"`
-	} `json:"completion_tokens_details"`
-}
-
-func (u *openAIUsage) toUsage() Usage {
-	if u == nil {
-		return Usage{}
-	}
-	var cacheRead *int64
-	if u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens != nil {
-		cacheRead = cloneInt64Ptr(u.PromptTokensDetails.CachedTokens)
-	} else if u.PromptCacheHitTokens != nil {
-		cacheRead = cloneInt64Ptr(u.PromptCacheHitTokens)
-	}
-	var reasoning *int64
-	if u.CompletionTokensDetails != nil {
-		reasoning = cloneInt64Ptr(u.CompletionTokensDetails.ReasoningTokens)
-	}
-	return Usage{
-		InputTokens:     cloneInt64Ptr(u.PromptTokens),
-		OutputTokens:    cloneInt64Ptr(u.CompletionTokens),
-		CacheReadTokens: cacheRead,
-		ReasoningTokens: reasoning,
-		TotalTokens:     cloneInt64Ptr(u.TotalTokens),
-	}
-}
-
-type openAIToolAcc struct {
-	index   int
-	seq     int
-	id      string
-	name    string
-	argsBuf strings.Builder
-}
-
-func (c *openAIClient) consumeStream(ctx context.Context, body io.Reader, compat CompatConfig, emit func(Event) error, secret string) (Response, error) {
-	reader := newSSEReader(body)
-
-	var (
-		resp        Response
-		textBuf     strings.Builder
-		thinkingBuf strings.Builder
-		sawDone     bool
-		byIndex     = make(map[int]*openAIToolAcc)
-		byID        = make(map[string]*openAIToolAcc)
-		order       []*openAIToolAcc
-	)
-
-	getOrCreateAcc := func(idxPtr *int, id string) *openAIToolAcc {
-		if id != "" {
-			if existing, ok := byID[id]; ok {
-				return existing
-			}
-		}
-		if idxPtr != nil {
-			idx := *idxPtr
-			if existing, ok := byIndex[idx]; ok {
-				if id != "" && existing.id != "" && existing.id != id {
-					acc := &openAIToolAcc{index: idx, seq: len(order), id: id}
-					byIndex[idx] = acc
-					byID[id] = acc
-					order = append(order, acc)
-					return acc
-				}
-				if id != "" && existing.id == "" {
-					existing.id = id
-					byID[id] = existing
-				}
-				return existing
-			}
-			acc := &openAIToolAcc{index: idx, seq: len(order), id: id}
-			byIndex[idx] = acc
-			if id != "" {
-				byID[id] = acc
-			}
-			order = append(order, acc)
-			return acc
-		}
-		if id != "" {
-			acc := &openAIToolAcc{index: len(order), seq: len(order), id: id}
-			byID[id] = acc
-			order = append(order, acc)
-			return acc
-		}
-		if len(order) > 0 {
-			return order[len(order)-1]
-		}
-		acc := &openAIToolAcc{index: 0, seq: 0}
-		byIndex[0] = acc
-		order = append(order, acc)
-		return acc
-	}
-
-	for {
-		if err := ctx.Err(); err != nil {
-			return Response{}, classifyStreamReadError(ctx, ProtocolOpenAI, err, secret)
-		}
-
-		frame, err := reader.Next()
-		if errors.Is(err, io.EOF) {
-			if !sawDone {
-				return Response{}, &APIError{
-					Kind:      ErrKindStream,
-					Protocol:  ProtocolOpenAI,
-					Message:   "unexpected EOF before [DONE]",
-					Transient: true,
-				}
-			}
-			break
-		}
-		if err != nil {
-			return Response{}, classifyStreamReadError(ctx, ProtocolOpenAI, err, secret)
-		}
-
-		data := strings.TrimSpace(frame.Data)
-		if data == "" {
-			continue
-		}
-		if data == "[DONE]" {
-			sawDone = true
-			break
-		}
-
-		var chunk openAIStreamChunk
-		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-			if strings.EqualFold(strings.TrimSpace(frame.Event), "error") {
-				redacted := truncateDiagnosticText(RedactSecrets(data, secret), 512)
-				return Response{}, &APIError{
-					Kind:      ErrKindStream,
-					Protocol:  ProtocolOpenAI,
-					Message:   redacted,
-					Transient: isTransientTransportMessage(redacted),
-				}
-			}
-			return Response{}, &APIError{
-				Kind:     ErrKindStream,
-				Protocol: ProtocolOpenAI,
-				Message:  fmt.Sprintf("invalid OpenAI SSE JSON: %s", RedactSecrets(err.Error(), secret)),
-			}
-		}
-
-		if hasJSONValue(chunk.Error) || strings.EqualFold(strings.TrimSpace(frame.Event), "error") {
-			apiErr, _ := parseProviderSSEError(ProtocolOpenAI, data, frame.Event, "", secret, true)
-			return Response{}, apiErr
-		}
-		if len(chunk.Choices) == 0 && chunk.Usage == nil {
-			if apiErr, ok := parseProviderSSEError(ProtocolOpenAI, data, frame.Event, "", secret, false); ok {
-				return Response{}, apiErr
-			}
-		}
-
-		if chunk.Model != "" {
-			resp.Model = chunk.Model
-		}
-
-		for _, ch := range chunk.Choices {
-			if ch.Index != 0 {
-				continue
-			}
-			var thinking string
-			switch compat.ReasoningContentField {
-			case "none":
-				thinking = ""
-			case "reasoning":
-				thinking = ch.Delta.Reasoning
-				if thinking == "" {
-					thinking = ch.Delta.ReasoningContent
-				}
-			default:
-				thinking = ch.Delta.ReasoningContent
-				if thinking == "" {
-					thinking = ch.Delta.Reasoning
-				}
-			}
-			if thinking != "" {
-				thinkingBuf.WriteString(thinking)
-				if err := emitEvent(emit, Event{
-					Type:     EventThinkingDelta,
-					Thinking: thinking,
-				}); err != nil {
-					return Response{}, err
-				}
-			}
-			if ch.Delta.Content != "" {
-				textBuf.WriteString(ch.Delta.Content)
-				if err := emitEvent(emit, Event{
-					Type: EventTextDelta,
-					Text: ch.Delta.Content,
-				}); err != nil {
-					return Response{}, err
-				}
-			}
-			for _, tc := range ch.Delta.ToolCalls {
-				acc := getOrCreateAcc(tc.Index, tc.ID)
-				if tc.Function.Name != "" {
-					if acc.name == "" {
-						acc.name = tc.Function.Name
-					} else if tc.Function.Name != acc.name {
-						acc.name += tc.Function.Name
-					}
-				}
-				if tc.Function.Arguments != "" {
-					acc.argsBuf.WriteString(tc.Function.Arguments)
-				}
-				// Observe fragment only; NEVER emit EventToolCallReady before stream completion and JSON validation.
-				if err := emitEvent(emit, Event{
-					Type:           EventToolCallDelta,
-					ToolCallIndex:  acc.index,
-					ToolCallID:     acc.id,
-					ToolCallName:   acc.name,
-					ArgumentsDelta: tc.Function.Arguments,
-				}); err != nil {
-					return Response{}, err
-				}
-			}
-			if ch.FinishReason != nil && *ch.FinishReason != "" {
-				resp.StopReason = mapOpenAIFinishReason(*ch.FinishReason)
-			}
-		}
-
-		if chunk.Usage != nil {
-			u := chunk.Usage.toUsage()
-			if !u.IsEmpty() {
-				resp.Usage.Merge(u)
-				evUsage := resp.Usage.Clone()
-				if err := emitEvent(emit, Event{
-					Type:  EventUsage,
-					Model: resp.Model,
-					Usage: &evUsage,
-				}); err != nil {
-					return Response{}, err
-				}
-			}
-		}
-	}
-
-	// Stream reached [DONE] cleanly. Validate all accumulated tool calls atomically
-	// in deterministic index order before emitting any executable EventToolCallReady.
-	sort.Slice(order, func(i, j int) bool {
-		if order[i].index != order[j].index {
-			return order[i].index < order[j].index
-		}
-		return order[i].seq < order[j].seq
-	})
-
-	validatedCalls := make([]struct {
-		index int
-		call  ToolCall
-	}, 0, len(order))
-
-	for _, acc := range order {
-		if strings.TrimSpace(acc.name) == "" {
-			return Response{}, &APIError{
-				Kind:     ErrKindInvalidToolArgs,
-				Protocol: ProtocolOpenAI,
-				Message:  fmt.Sprintf("tool call at index %d (id=%q) missing function name", acc.index, acc.id),
-			}
-		}
-		validArgs, err := validateToolArguments(acc.argsBuf.String())
-		if err != nil {
-			return Response{}, &APIError{
-				Kind:     ErrKindInvalidToolArgs,
-				Protocol: ProtocolOpenAI,
-				Message:  fmt.Sprintf("tool call %q (index %d, id=%q): %v", acc.name, acc.index, acc.id, err),
-			}
-		}
-		validatedCalls = append(validatedCalls, struct {
-			index int
-			call  ToolCall
-		}{
-			index: acc.index,
-			call: ToolCall{
-				ID:        acc.id,
-				Name:      acc.name,
-				Arguments: validArgs,
-			},
-		})
-	}
-
-	for _, vc := range validatedCalls {
-		resp.ToolCalls = append(resp.ToolCalls, vc.call)
-		tcCopy := ToolCall{
-			ID:        vc.call.ID,
-			Name:      vc.call.Name,
-			Arguments: append(json.RawMessage(nil), vc.call.Arguments...),
-		}
-		if err := emitEvent(emit, Event{
-			Type:          EventToolCallReady,
-			ToolCallIndex: vc.index,
-			ToolCallID:    tcCopy.ID,
-			ToolCallName:  tcCopy.Name,
-			ToolCall:      &tcCopy,
-		}); err != nil {
-			return Response{}, err
-		}
-	}
-
-	resp.Content = textBuf.String()
-	resp.Thinking = thinkingBuf.String()
-	if resp.Thinking != "" {
-		resp.Blocks = append(resp.Blocks, ThinkingContentBlock(resp.Thinking, "", ProtocolOpenAI))
-	}
-	if resp.Content != "" {
-		resp.Blocks = append(resp.Blocks, TextBlock(resp.Content))
-	}
-	for _, tc := range resp.ToolCalls {
-		resp.Blocks = append(resp.Blocks, ToolCallBlock(tc))
-	}
-
-	var doneUsage *Usage
-	if !resp.Usage.IsEmpty() {
-		u := resp.Usage.Clone()
-		doneUsage = &u
-	}
-	if err := emitEvent(emit, Event{
-		Type:       EventDone,
-		Model:      resp.Model,
-		StopReason: resp.StopReason,
-		Usage:      doneUsage,
-	}); err != nil {
-		return Response{}, err
-	}
-
-	return resp, nil
-}
-
-func mapOpenAIFinishReason(r string) StopReason {
-	switch r {
-	case "stop":
-		return StopReasonEndTurn
-	case "tool_calls", "function_call":
-		return StopReasonToolUse
-	case "length":
-		return StopReasonMaxTokens
-	default:
-		if r == "" {
-			return StopReasonUnknown
-		}
-		return StopReasonOther
-	}
-}
-
-func classifyOpenAIEventError(codes ...string) ErrorKind {
-	return classifyProviderEventError(codes...)
 }

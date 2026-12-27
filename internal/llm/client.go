@@ -275,9 +275,9 @@ func classifyHTTPError(proto Protocol, resp *http.Response, secret string) error
 		// classify from the parsed error envelope and default to non-retryable stream error.
 		switch proto {
 		case ProtocolAnthropic:
-			kind = classifyAnthropicEventError(errCode, errType, topCode, topType)
+			kind = classifyProviderEventError(errCode, errType, topCode, topType)
 		case ProtocolOpenAI:
-			kind = classifyOpenAIEventError(errCode, errType, topCode, topType)
+			kind = classifyProviderEventError(errCode, errType, topCode, topType)
 		case ProtocolOpenAIResponses:
 			kind = classifyOpenAIResponsesEventError(errCode, errType, topCode, topType)
 		default:

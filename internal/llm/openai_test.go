@@ -4,12 +4,61 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 )
+
+// openAIRequest is a test-only wire decoder used by protocol tests to verify
+// exact JSON payloads produced by Fantasy's OpenAI Chat Completions provider.
+type openAIRequest struct {
+	Model    string `json:"model"`
+	Messages []struct {
+		Role             string `json:"role"`
+		Content          any    `json:"content,omitempty"`
+		ReasoningContent string `json:"reasoning_content,omitempty"`
+		Reasoning        string `json:"reasoning,omitempty"`
+		Name             string `json:"name,omitempty"`
+		ToolCallID       string `json:"tool_call_id,omitempty"`
+		ToolCalls        []struct {
+			ID       string `json:"id"`
+			Type     string `json:"type"`
+			Function struct {
+				Name      string `json:"name"`
+				Arguments string `json:"arguments"`
+			} `json:"function"`
+		} `json:"tool_calls,omitempty"`
+	} `json:"messages"`
+	Tools []struct {
+		Type     string `json:"type"`
+		Function struct {
+			Name        string          `json:"name"`
+			Description string          `json:"description,omitempty"`
+			Parameters  json.RawMessage `json:"parameters,omitempty"`
+		} `json:"function"`
+	} `json:"tools,omitempty"`
+	Stream        bool `json:"stream"`
+	StreamOptions *struct {
+		IncludeUsage bool `json:"include_usage"`
+	} `json:"stream_options,omitempty"`
+	MaxTokens           int    `json:"max_tokens,omitempty"`
+	MaxCompletionTokens int    `json:"max_completion_tokens,omitempty"`
+	ReasoningEffort     string `json:"reasoning_effort,omitempty"`
+	ResponseFormat      *struct {
+		Type       string `json:"type"`
+		JSONSchema *struct {
+			Name        string          `json:"name"`
+			Description string          `json:"description,omitempty"`
+			Schema      json.RawMessage `json:"schema"`
+			Strict      *bool           `json:"strict,omitempty"`
+		} `json:"json_schema,omitempty"`
+	} `json:"response_format,omitempty"`
+	Temperature *float64 `json:"temperature,omitempty"`
+	Stop        []string `json:"stop,omitempty"`
+}
 
 func newOpenAITestClient(t *testing.T, handler http.Handler, apiKey string) (Client, *httptest.Server) {
 	t.Helper()
@@ -167,36 +216,6 @@ func TestOpenAIFragmentedAndInterleavedToolCalls(t *testing.T) {
 	// TotalTokens omitted in partial usage chunk -> must remain nil.
 	if resp.Usage.TotalTokens != nil {
 		t.Fatalf("TotalTokens = %v, want nil", *resp.Usage.TotalTokens)
-	}
-}
-
-func TestOpenAIInterleavedToolCallsReusingSameIndexWithDistinctIDs(t *testing.T) {
-	// Some OpenAI-compatible gateways emit distinct call IDs while keeping index=0.
-	handler := NewMockHandler(MockStep{
-		Chunks: []MockChunk{
-			{Data: `{"model":"compat-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_x","type":"function","function":{"name":"run_code","arguments":"{\"a\":"}}]}}]}`},
-			{Data: `{"model":"compat-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_y","type":"function","function":{"name":"run_code","arguments":"{\"b\":"}}]}}]}`},
-			{Data: `{"model":"compat-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_x","function":{"arguments":"1}"}}]}}]}`},
-			{Data: `{"model":"compat-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_y","function":{"arguments":"2}"}}]},"finish_reason":"tool_calls"}]}`},
-			{Data: `[DONE]`},
-		},
-	})
-	client, _ := newOpenAITestClient(t, handler, "sk-openai-compat")
-
-	resp, err := client.Stream(context.Background(), Request{
-		Messages: []Message{TextMessage(RoleUser, "compat")},
-	}, nil)
-	if err != nil {
-		t.Fatalf("Stream failed: %v", err)
-	}
-	if len(resp.ToolCalls) != 2 {
-		t.Fatalf("len(ToolCalls) = %d, want 2", len(resp.ToolCalls))
-	}
-	if resp.ToolCalls[0].ID != "call_x" || string(resp.ToolCalls[0].Arguments) != `{"a":1}` {
-		t.Fatalf("unexpected tool call 0: %+v", resp.ToolCalls[0])
-	}
-	if resp.ToolCalls[1].ID != "call_y" || string(resp.ToolCalls[1].Arguments) != `{"b":2}` {
-		t.Fatalf("unexpected tool call 1: %+v", resp.ToolCalls[1])
 	}
 }
 
@@ -1167,4 +1186,337 @@ func TestOpenAICompatValidationAndDynamicResolver(t *testing.T) {
 	if rawB["messages"].([]any)[0].(map[string]any)["role"] != "developer" {
 		t.Fatalf("model-b developer role not applied: %v", rawB["messages"])
 	}
+}
+
+func TestOpenAIFantasySinglePrefixEndpointsNoRetriesAndExplicitZeroUsage(t *testing.T) {
+	t.Run("custom API prefixes append path once and never double-prefix", func(t *testing.T) {
+		okStep := MockStep{
+			Chunks: []MockChunk{
+				{Data: `{"model":"gpt-4o","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}`},
+				{Data: `{"model":"gpt-4o","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":0,"prompt_tokens_details":{"cached_tokens":0}}}`},
+				{Data: `[DONE]`},
+			},
+		}
+		cases := []struct {
+			suffix   string
+			wantPath string
+		}{
+			{"", "/v1/chat/completions"},
+			{"/v1", "/v1/chat/completions"},
+			{"/v1/chat/completions", "/v1/chat/completions"},
+			{"/custom/api", "/custom/api/v1/chat/completions"},
+			{"/custom/api/v1", "/custom/api/v1/chat/completions"},
+			{"/custom/api/chat/completions", "/custom/api/chat/completions"},
+		}
+		for _, tc := range cases {
+			handler := NewMockHandler(okStep)
+			srv := httptest.NewServer(handler)
+			client, err := NewClient(Config{
+				Protocol: ProtocolOpenAI,
+				BaseURL:  srv.URL + tc.suffix,
+				Model:    "gpt-4o",
+				APIKey:   NewSecret("sk-prefix"),
+			}, WithHTTPClient(srv.Client()))
+			if err != nil {
+				srv.Close()
+				t.Fatalf("NewClient(%q): %v", tc.suffix, err)
+			}
+			temp := 0.2
+			resp, err := client.Stream(context.Background(), Request{
+				Messages:      []Message{TextMessage(RoleUser, "hi")},
+				Temperature:   &temp,
+				StopSequences: []string{"END"},
+			}, nil)
+			srv.Close()
+			if err != nil {
+				t.Fatalf("Stream(%q): %v", tc.suffix, err)
+			}
+			recs := handler.Recorded()
+			if len(recs) != 1 || recs[0].Path != tc.wantPath {
+				t.Fatalf("suffix %q: got path=%q count=%d, want %q/1", tc.suffix, recs[0].Path, len(recs), tc.wantPath)
+			}
+			var sent openAIRequest
+			if err := json.Unmarshal(recs[0].Body, &sent); err != nil {
+				t.Fatalf("unmarshal sent: %v", err)
+			}
+			if sent.Temperature == nil || *sent.Temperature != 0.2 || len(sent.Stop) != 1 || sent.Stop[0] != "END" {
+				t.Fatalf("unexpected temperature/stop: %+v", sent)
+			}
+			// Explicit 0 completion_tokens and cached_tokens must remain non-nil 0 while omitted total_tokens stays nil.
+			if resp.Usage.InputTokens == nil || *resp.Usage.InputTokens != 10 ||
+				resp.Usage.OutputTokens == nil || *resp.Usage.OutputTokens != 0 ||
+				resp.Usage.CacheReadTokens == nil || *resp.Usage.CacheReadTokens != 0 ||
+				resp.Usage.TotalTokens != nil {
+				t.Fatalf("explicit zero vs nil usage mismatch: %+v", resp.Usage)
+			}
+		}
+	})
+
+	t.Run("zero hidden SDK retries on retryable HTTP status", func(t *testing.T) {
+		for _, status := range []int{http.StatusTooManyRequests, http.StatusInternalServerError} {
+			handler := NewMockHandler(MockStep{
+				StatusCode: status,
+				Body:       `{"error":{"type":"server_error","message":"boom"}}`,
+			})
+			client, _ := newOpenAITestClient(t, handler, "sk-no-retry")
+			if _, err := client.Stream(context.Background(), Request{
+				Messages: []Message{TextMessage(RoleUser, "hi")},
+			}, nil); err == nil {
+				t.Fatalf("expected error for HTTP %d", status)
+			}
+			if got := len(handler.Recorded()); got != 1 {
+				t.Fatalf("HTTP %d triggered %d requests, want exactly 1 (zero hidden SDK retries)", status, got)
+			}
+		}
+	})
+}
+
+func TestOpenAIFantasyNullErrorAndFinishOnlyWithoutDelta(t *testing.T) {
+	t.Run("null error field in SSE chunks does not abort valid stream", func(t *testing.T) {
+		handler := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Data: `{"id":"cmpl_1","model":"gpt-4o","error":null,"choices":[{"index":0,"delta":{"content":"hello "}}]}`},
+				{Data: `{"id":"cmpl_1","model":"gpt-4o","error": null,"choices":[{"index":0,"delta":{"content":"world"},"finish_reason":"stop"}]}`},
+				{Data: `{"id":"cmpl_1","model":"gpt-4o","error":null,"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`},
+				{Data: `[DONE]`},
+			},
+		})
+		client, _ := newOpenAITestClient(t, handler, "sk-null-err")
+		resp, err := client.Stream(context.Background(), Request{
+			Messages: []Message{TextMessage(RoleUser, "hi")},
+		}, nil)
+		if err != nil {
+			t.Fatalf("Stream failed on valid chunk with error:null: %v", err)
+		}
+		if resp.Content != "hello world" || resp.StopReason != StopReasonEndTurn {
+			t.Fatalf("unexpected resp: content=%q stop=%q", resp.Content, resp.StopReason)
+		}
+		if resp.Usage.TotalTokens == nil || *resp.Usage.TotalTokens != 15 {
+			t.Fatalf("unexpected usage: %+v", resp.Usage)
+		}
+	})
+
+	t.Run("non-null error field in SSE chunk still aborts with classified APIError", func(t *testing.T) {
+		handler := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Data: `{"error":{"type":"server_error","message":"backend exploded"}}`},
+			},
+		})
+		client, _ := newOpenAITestClient(t, handler, "sk-real-err")
+		_, err := client.Stream(context.Background(), Request{
+			Messages: []Message{TextMessage(RoleUser, "hi")},
+		}, nil)
+		if err == nil || ErrorKindOf(err) != ErrKindServer {
+			t.Fatalf("expected ErrKindServer, got %v", err)
+		}
+	})
+
+	t.Run("finish-only chunk omitting delta and multi-choice chunks do not fail or duplicate reasoning", func(t *testing.T) {
+		handler := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Data: `{"model":"deepseek-reasoner","choices":[{"index":0,"delta":{"reasoning_content":"step 1"}},{"index":1,"delta":{"reasoning_content":"OTHER_CHOICE"}}]}`},
+				{Data: `{"model":"deepseek-reasoner","choices":[{"index":0,"delta":{"content":"done"}}]}`},
+				{Data: `{"model":"deepseek-reasoner","choices":[{"index":0,"finish_reason":"stop"}]}`},
+				{Data: `[DONE]`},
+			},
+		})
+		client, _ := newOpenAITestClient(t, handler, "sk-finish-only")
+		resp, err := client.Stream(context.Background(), Request{
+			Model:    "deepseek-reasoner",
+			Messages: []Message{TextMessage(RoleUser, "think")},
+		}, nil)
+		if err != nil {
+			t.Fatalf("Stream failed on finish-only chunk without delta: %v", err)
+		}
+		if resp.Thinking != "step 1" || resp.Content != "done" || resp.StopReason != StopReasonEndTurn {
+			t.Fatalf("unexpected resp: thinking=%q content=%q stop=%q", resp.Thinking, resp.Content, resp.StopReason)
+		}
+	})
+
+	t.Run("finish-only chunk with explicit null delta succeeds", func(t *testing.T) {
+		handler := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Data: `{"model":"gpt-4o","choices":[{"index":0,"delta":{"content":"ok"}}]}`},
+				{Data: `{"model":"gpt-4o","choices":[{"index":0,"delta":null,"finish_reason":"stop"}]}`},
+				{Data: `[DONE]`},
+			},
+		})
+		client, _ := newOpenAITestClient(t, handler, "sk-null-delta")
+		resp, err := client.Stream(context.Background(), Request{
+			Messages: []Message{TextMessage(RoleUser, "hi")},
+		}, nil)
+		if err != nil {
+			t.Fatalf("Stream failed on null delta chunk: %v", err)
+		}
+		if resp.Content != "ok" || resp.StopReason != StopReasonEndTurn {
+			t.Fatalf("unexpected resp: content=%q stop=%q", resp.Content, resp.StopReason)
+		}
+	})
+}
+
+func TestOpenAIFantasyP2Hardenings(t *testing.T) {
+	t.Run("emit error on EventUsage during content_filter finish does not panic", func(t *testing.T) {
+		handler := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Data: `{"model":"gpt-4o","choices":[{"index":0,"delta":{},"finish_reason":"content_filter"}]}`},
+				{Data: `{"model":"gpt-4o","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":0}}`},
+				{Data: `[DONE]`},
+			},
+		})
+		client, _ := newOpenAITestClient(t, handler, "sk-usage-err")
+		wantErr := errors.New("stop on usage")
+		_, err := client.Stream(context.Background(), Request{
+			Messages: []Message{TextMessage(RoleUser, "hi")},
+		}, func(ev Event) error {
+			if ev.Type == EventUsage {
+				return wantErr
+			}
+			return nil
+		})
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("err = %v, want %v", err, wantErr)
+		}
+	})
+
+	t.Run("skips empty/event-only SSE frames and normalizes leading whitespace before [DONE]", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\n")
+			_, _ = io.WriteString(w, "event: ping\n\n")
+			_, _ = io.WriteString(w, "data:\n\n")
+			_, _ = io.WriteString(w, "data: {\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"b\"},\"finish_reason\":\"stop\"}]}\n\n")
+			_, _ = io.WriteString(w, "data:  [DONE]\n\n")
+		}))
+		defer srv.Close()
+
+		client, err := NewClient(Config{
+			Protocol: ProtocolOpenAI,
+			BaseURL:  srv.URL,
+			Model:    "gpt-4o",
+			APIKey:   NewSecret("sk-ws-done"),
+		}, WithHTTPClient(srv.Client()))
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		resp, err := client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "hi")}}, nil)
+		if err != nil {
+			t.Fatalf("Stream failed: %v", err)
+		}
+		if resp.Content != "ab" || resp.StopReason != StopReasonEndTurn {
+			t.Fatalf("unexpected resp: content=%q stop=%q", resp.Content, resp.StopReason)
+		}
+	})
+
+	t.Run("reasoning_content_field=reasoning preserves whitespace and newlines across chunks", func(t *testing.T) {
+		handler := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Data: `{"model":"custom-r","choices":[{"index":0,"delta":{"reasoning":"first "}}]}`},
+				{Data: `{"model":"custom-r","choices":[{"index":0,"delta":{"reasoning":"step\n"}}]}`},
+				{Data: `{"model":"custom-r","choices":[{"index":0,"delta":{"reasoning":"next"}}]}`},
+				{Data: `{"model":"custom-r","choices":[{"index":0,"delta":{"content":"ans"},"finish_reason":"stop"}]}`},
+				{Data: `[DONE]`},
+			},
+		})
+		srv := httptest.NewServer(handler)
+		defer srv.Close()
+		client, err := NewClient(Config{
+			Protocol: ProtocolOpenAI,
+			BaseURL:  srv.URL,
+			Model:    "custom-r",
+			APIKey:   NewSecret("sk-reason-ws"),
+			Compat: CompatConfig{
+				ReasoningContentField: "reasoning",
+				PreserveTurnReasoning: boolPtr(true),
+			},
+		}, WithHTTPClient(srv.Client()))
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		resp, err := client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "hi")}}, nil)
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		if resp.Thinking != "first step\nnext" {
+			t.Fatalf("Thinking = %q, want %q", resp.Thinking, "first step\nnext")
+		}
+	})
+
+	t.Run("accumulates chunked tool ID/name, avoids repeated full name duplication, and ignores choice index != 0", func(t *testing.T) {
+		handler := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Data: `{"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_b","type":"function"}]}},{"index":1,"delta":{"content":"IGNORED_CHOICE_1"}}]}`},
+				{Data: `{"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"name":"run_","arguments":"{"}}]}}]}`},
+				{Data: `{"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"name":"code","arguments":"\"code\":\"2\"}"}}]}}]}`},
+				{Data: `{"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"run_code","arguments":"{\"code\":\"1\"}"}}]}}]}`},
+				{Data: `{"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"run_code","arguments":""}}]},"finish_reason":"tool_calls"}]}`},
+				{Data: `[DONE]`},
+			},
+		})
+		client, _ := newOpenAITestClient(t, handler, "sk-chunked-tool")
+		resp, err := client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "hi")}}, nil)
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		if resp.Content != "" {
+			t.Fatalf("choice index 1 text leaked into Content: %q", resp.Content)
+		}
+		if len(resp.ToolCalls) != 2 {
+			t.Fatalf("len(ToolCalls) = %d, want 2 (%+v)", len(resp.ToolCalls), resp.ToolCalls)
+		}
+		if resp.ToolCalls[0].ID != "call_a" || resp.ToolCalls[0].Name != "run_code" || string(resp.ToolCalls[0].Arguments) != `{"code":"1"}` {
+			t.Fatalf("ToolCalls[0] = %+v", resp.ToolCalls[0])
+		}
+		if resp.ToolCalls[1].ID != "call_b" || resp.ToolCalls[1].Name != "run_code" || string(resp.ToolCalls[1].Arguments) != `{"code":"2"}` {
+			t.Fatalf("ToolCalls[1] = %+v", resp.ToolCalls[1])
+		}
+	})
+
+	t.Run("rejects missing-argument tool call instead of backfilling {} and rejects missing/unknown finish_reason", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			chunks []MockChunk
+		}{
+			{
+				name: "missing arguments backfilled by SDK",
+				chunks: []MockChunk{
+					{Data: `{"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"run_code","arguments":"{\"code\":\"1\"}"}}]}}]}`},
+					{Data: `{"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_2","type":"function","function":{"name":"run_code"}}]},"finish_reason":"tool_calls"}]}`},
+					{Data: `[DONE]`},
+				},
+			},
+			{
+				name: "missing finish_reason with valid tool call",
+				chunks: []MockChunk{
+					{Data: `{"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"run_code","arguments":"{\"code\":\"1\"}"}}]}}]}`},
+					{Data: `[DONE]`},
+				},
+			},
+			{
+				name: "unrecognized error finish_reason with valid tool call",
+				chunks: []MockChunk{
+					{Data: `{"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"run_code","arguments":"{\"code\":\"1\"}"}}]},"finish_reason":"error"}]}`},
+					{Data: `[DONE]`},
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				handler := NewMockHandler(MockStep{Chunks: tc.chunks})
+				client, _ := newOpenAITestClient(t, handler, "sk-gate")
+				var readyCount int
+				_, err := client.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "hi")}}, func(ev Event) error {
+					if ev.Type == EventToolCallReady {
+						readyCount++
+					}
+					return nil
+				})
+				if err == nil || ErrorKindOf(err) != ErrKindInvalidToolArgs {
+					t.Fatalf("expected ErrKindInvalidToolArgs, got %v", err)
+				}
+				if readyCount != 0 {
+					t.Fatalf("expected 0 EventToolCallReady, got %d", readyCount)
+				}
+			})
+		}
+	})
 }

@@ -218,7 +218,7 @@ func (r *Runtime) installBuiltins(vm *goja.Runtime) {
 			ownerSeq = r.loop.CurrentExecScope()
 			ownerScope = r.getScope(ownerSeq)
 		}
-		if ownerScope != nil && ownerScope.aborted.Load() {
+		if r.loop.reloadAborted() || (ownerScope != nil && ownerScope.aborted.Load()) {
 			return vm.ToValue(promise)
 		}
 

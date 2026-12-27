@@ -16,6 +16,13 @@ type reloadAttempt struct {
 	calls *evalScope
 }
 
+// Called on the loop only. Reactions can still run JS and read the
+// published cache. Gate new timers and async host calls at registration.
+func (l *EventLoop) reloadAborted() bool {
+	owner := l.execScope.reload
+	return owner != nil && owner.aborted.Load()
+}
+
 // Resolve through the same parent and package rules as require. An old binding
 // pins both the virtual ID and the backing file. A new alias may address an
 // already loaded module, but reload never performs a first initialization.
@@ -65,7 +72,14 @@ func (m *moduleLoader) replaceModule(vm *goja.Runtime, key resolveKey, resolved 
 	before := m.moduleCache
 	attempt := &reloadAttempt{published: before, calls: &evalScope{}}
 	m.reload = attempt
-	timers := m.rt.loop.timerCheckpoint()
+	loop := m.rt.loop
+	// Keep the caller's turn. If a discarded reaction starts another
+	// reload, it cannot regain the ability to schedule background work.
+	previous := loop.execScope.reload
+	if !loop.reloadAborted() {
+		loop.execScope.reload = attempt.calls
+	}
+	timers := loop.timerCheckpoint()
 	m.moduleCache = moduleCache{
 		cache:          maps.Clone(before.cache),
 		loadedPackages: maps.Clone(before.loadedPackages),
@@ -82,10 +96,11 @@ func (m *moduleLoader) replaceModule(vm *goja.Runtime, key resolveKey, resolved 
 	committed := false
 	defer func() {
 		m.reload = nil
+		loop.execScope.reload = previous
 		if !committed {
 			attempt.calls.aborted.Store(true)
 			attempt.calls.cancelHostCalls()
-			m.rt.loop.cancelTimersAfter(timers)
+			loop.cancelTimersAfter(timers)
 			m.moduleCache = before
 			m.rt.nativeHostDocs, m.rt.modDocs = hostDocs, modDocs
 		}

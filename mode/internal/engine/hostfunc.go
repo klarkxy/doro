@@ -343,6 +343,12 @@ func (r *Runtime) materializeValue(vm *goja.Runtime, pv preparedValue, path valu
 func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNative bool) goja.Value {
 	name := hf.displayName(path)
 	fnVal := vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		if !hf.sync && r.loop.reloadAborted() {
+			// As with a canceled in-flight call, leave the Promise pending.
+			// No handler, dispatch accounting or settlement is needed.
+			promise, _, _ := vm.NewPromise()
+			return vm.ToValue(promise)
+		}
 		args, valErr := extractJSArgs(r.objectProto, call.Arguments, r.inputLimits)
 		if !r.loop.IsBackgroundExecution() {
 			if scope := r.getScope(r.loop.CurrentExecScope()); scope != nil && scope.exitRequested.Load() {

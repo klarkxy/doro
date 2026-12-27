@@ -253,10 +253,7 @@ func (r *Runtime) installBuiltins(vm *goja.Runtime) {
 		if !r.loop.IsBackgroundExecution() {
 			seq := r.loop.CurrentExecScope()
 			if scope := r.getScope(seq); scope != nil {
-				// Cancel before publishing the exit result can release this scope.
-				r.loop.CancelScope(seq)
-				scope.triggerExit(code)
-				scope.cancelHostCalls()
+				scope.triggerExit(r.loop, code)
 				r.loop.SelfInterrupt(seq, exitInterrupt{code: code})
 			}
 		}

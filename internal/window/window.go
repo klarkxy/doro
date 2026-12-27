@@ -1212,8 +1212,10 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		if err != nil {
 			if errors.Is(err, tui.ErrInterrupted) {
 				interruptedExec = w.getActiveExecDone()
-				sess.InterruptAll()
+				// Cancel the outer evaluation before an inner tool can finish
+				// unwinding and deliver a rejection to its caller.
 				w.cancelActiveSubmit()
+				sess.InterruptAll()
 				return nil, context.Canceled
 			}
 			return nil, err

@@ -406,7 +406,11 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 				return
 			}
 			wrapped := func(vm *goja.Runtime) {
-				if ownerScope != nil && ownerScope.aborted.Load() {
+				// The context can be canceled before the watcher marks the
+				// foreground scope aborted. Do not resume its JS in that gap.
+				// A completed submission may still have a saved Promise.
+				if ownerScope != nil && (ownerScope.aborted.Load() ||
+					(!ownerScope.outcomeSent.Load() && ownerScope.ctx.Err() != nil)) {
 					return
 				}
 				fn(vm)

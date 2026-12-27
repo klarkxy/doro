@@ -31,10 +31,16 @@ func (s *evalScope) catalogCanceled() bool {
 // Keep the lexically first public description per (name, kind). A listed
 // native may disappear while a package of the same name is still available.
 func sortedModuleInfos(infos []modules.ModuleInfo) []modules.ModuleInfo {
+	return sortedRegistryInfos(nil, infos)
+}
+
+// Only the off-loop snapshot of a custom listing may consult the source
+// registry to distinguish verified manuals for the same virtual path.
+func sortedRegistryInfos(reg modules.Registry, infos []modules.ModuleInfo) []modules.ModuleInfo {
 	infos = slices.DeleteFunc(infos, func(info modules.ModuleInfo) bool {
 		return info.Kind != "native" && info.Kind != "package"
 	})
-	slices.SortFunc(infos, func(a, b modules.ModuleInfo) int {
+	compare := func(a, b modules.ModuleInfo) int {
 		if a.Name != b.Name {
 			return strings.Compare(a.Name, b.Name)
 		}
@@ -63,10 +69,29 @@ func sortedModuleInfos(infos []modules.ModuleInfo) []modules.ModuleInfo {
 		}
 		// With identical manuals prefer a verified entry over static-only help.
 		return strings.Compare(modules.HelpEntryID(b.Help), modules.HelpEntryID(a.Help))
-	})
-	return slices.CompactFunc(infos, func(a, b modules.ModuleInfo) bool {
-		return a.Name == b.Name && a.Kind == b.Kind
-	})
+	}
+	slices.SortFunc(infos, compare)
+	n := 0
+	for i := 0; i < len(infos); {
+		best := infos[i]
+		j := i + 1
+		if best.Kind == "package" && best.Help != nil {
+			for j < len(infos) && compare(best, infos[j]) == 0 {
+				j++
+			}
+			if j > i+1 {
+				best = modules.SelectPackageHelp(reg, infos[i:j])
+			}
+		}
+		for j < len(infos) && infos[j].Name == best.Name && infos[j].Kind == best.Kind {
+			j++
+		}
+		infos[n] = best
+		n++
+		i = j
+	}
+	clear(infos[n:])
+	return infos[:n]
 }
 
 // Resolve each sorted name once. A private native shadows a public package

@@ -82,7 +82,7 @@ func snapshotAvailableModules(reg modules.Registry) []modules.ModuleInfo {
 		return sr.ListAvailable() // Already detached, including help and member maps.
 	}
 	if al, ok := reg.(modules.AvailableLister); ok {
-		return sortedModuleInfos(modules.SnapshotListing(al.ListAvailable()))
+		return sortedRegistryInfos(reg, modules.SnapshotListing(al.ListAvailable()))
 	}
 	// ListNative publishes names only. Select the description together
 	// with the effective registration, which can change before first use.

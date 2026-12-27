@@ -476,3 +476,78 @@ func TestPackageHelpSurvivesDuplicateListings(t *testing.T) {
 		}
 	}
 }
+
+func TestPackageHelpTiesUseTheRegisteredSourceAndStableMemberDocs(t *testing.T) {
+	const path = "/node_modules/manual.js"
+	base := modules.NewStaticRegistry(nil)
+	register := func(label string) modules.ModuleInfo {
+		t.Helper()
+		err := base.RegisterSourceWithHelp(path, []byte("exports.read = () => 42; exports.extra = () => 0"),
+			&modules.PackageHelp{Summary: "summary", Detail: "manual text", Members: map[string]string{"read": label}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return base.ListAvailable()[0]
+	}
+	stale := register("a-stale")
+	stale.Help.Members["extra"] = "foreign member"
+	current := register("current")
+	other := base.ListAvailable()[0]
+	other.Help.Members["read"] = "z-other"
+	for _, tc := range []struct {
+		name          string
+		first, second modules.ModuleInfo
+	}{
+		{"versions", stale, current},
+		{"members", other, current},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, infos := range [][]modules.ModuleInfo{{tc.first, tc.second}, {tc.second, tc.first}} {
+				reg := &listedHelpRegistry{Registry: base, infos: infos}
+				r, err := NewRuntime(RuntimeOptions{Modules: reg})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer r.Close()
+				got := mustEval(t, r, `
+					const before = help("manual");
+					const m = require("manual");
+					[before.includes("not yet loaded"), help("manual").includes("package, loaded"),
+						help().includes("manual (package) [loaded]"), help(m.read),
+						help(m.extra).includes("foreign member"), help.search("package:manual:manual").total].join("|")
+				`, nil).Value
+				if got != "true|true|true|manual.read\ncurrent|false|1" {
+					t.Errorf("first=%q: got %q", infos[0].Help.Members["read"], got)
+				}
+			}
+		})
+	}
+}
+
+func TestPackageHelpTieCannotAuthorizeLaterReplacement(t *testing.T) {
+	const path = "/node_modules/replaced.js"
+	base := modules.NewStaticRegistry(nil)
+	register := func() modules.ModuleInfo {
+		t.Helper()
+		err := base.RegisterSourceWithHelp(path, []byte("exports.read = () => 1"),
+			&modules.PackageHelp{Detail: "same manual", Members: map[string]string{"read": "member notes"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return base.ListAvailable()[0]
+	}
+	reg := &listedHelpRegistry{Registry: base, infos: []modules.ModuleInfo{register(), register()}}
+	r, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	register()
+	if got := mustEval(t, r, `
+		const replaced = require("replaced");
+		help("replaced").includes("startup snapshot only") &&
+			!help(replaced.read).includes("member notes")
+	`, nil); got.Value != true {
+		t.Fatal("a new registration inherited an earlier entry's manual")
+	}
+}

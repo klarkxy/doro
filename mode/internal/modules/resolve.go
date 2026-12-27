@@ -451,11 +451,7 @@ func checkUnsupportedExt(p string) error {
 	}
 }
 
-func loadExactFile(reg Registry, virtualPath, pkgRoot string, isESMDefault bool) (*ResolvedModule, error) {
-	if extErr := checkUnsupportedExt(virtualPath); extErr != nil {
-		return nil, extErr
-	}
-
+func moduleSourceRegistry(reg Registry) Registry {
 	// Only overlays that explicitly delegate all virtual files can preserve
 	// a registration. Embedding StaticRegistry can override LoadSource.
 	for {
@@ -465,6 +461,15 @@ func loadExactFile(reg Registry, virtualPath, pkgRoot string, isESMDefault bool)
 		}
 		reg = overlay.UnwrapModuleSources()
 	}
+	return reg
+}
+
+func loadExactFile(reg Registry, virtualPath, pkgRoot string, isESMDefault bool) (*ResolvedModule, error) {
+	if extErr := checkUnsupportedExt(virtualPath); extErr != nil {
+		return nil, extErr
+	}
+
+	reg = moduleSourceRegistry(reg)
 	mod := &ResolvedModule{ID: virtualPath, PackageRoot: pkgRoot}
 	var err error
 	if sr, ok := reg.(*StaticRegistry); ok {

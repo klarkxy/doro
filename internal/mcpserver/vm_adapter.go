@@ -37,6 +37,12 @@ func (r *vmOverlayRegistry) LookupNative(name string) (*mode.NativeModule, bool)
 	return nil, false
 }
 
+func (r *vmOverlayRegistry) UnwrapModuleSources() mode.ModuleRegistry { return r.base }
+
+func (r *vmOverlayRegistry) LoadSourceWithOrigin(virtualPath string) ([]byte, string, error) {
+	return mode.LoadSourceWithOrigin(r.base, virtualPath)
+}
+
 func (r *vmOverlayRegistry) LoadSource(virtualPath string) ([]byte, error) {
 	if r.base != nil {
 		return r.base.LoadSource(virtualPath)
@@ -80,12 +86,11 @@ func (r *vmOverlayRegistry) ListAvailable() []mode.ModuleInfo {
 		}
 	}
 	if r.sessionExports != nil {
-		if _, exists := seen["session"]; !exists {
-			seen["session"] = mode.ModuleInfo{
-				Name:        "session",
-				Kind:        "native",
-				Description: "Logical session controls (status, history, archive, restore, reset, close)",
-			}
+		// The native control module shadows any virtual package named session.
+		seen["session"] = mode.ModuleInfo{
+			Name:        "session",
+			Kind:        "native",
+			Description: "Logical session controls (status, history, archive, restore, reset, close)",
 		}
 	}
 	out := make([]mode.ModuleInfo, 0, len(seen))

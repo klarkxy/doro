@@ -26,6 +26,10 @@ type HostFuncOptions struct {
 	// by help(fn) and help(module).
 	Description string
 
+	// Detail is public, on-demand help for this function. It is excluded from
+	// module summaries, search results and nested value inspection.
+	Detail string
+
 	// Sync opts into synchronous execution directly on the JS event loop goroutine.
 	// By default (Sync == false), host functions are async: they return a JS Promise,
 	// execute the Go handler in a goroutine, and settle the Promise back on the VM
@@ -64,6 +68,7 @@ type HostFuncOptions struct {
 type HostFunc struct {
 	name           string
 	description    string
+	detail         string
 	sync           bool
 	minArgs        int
 	maxArgs        int
@@ -79,6 +84,7 @@ func NewHostFunc(opts HostFuncOptions, handler HostFuncHandler) *HostFunc {
 	return &HostFunc{
 		name:           opts.Name,
 		description:    opts.Description,
+		detail:         opts.Detail,
 		sync:           opts.Sync,
 		minArgs:        opts.MinArgs,
 		maxArgs:        opts.MaxArgs,
@@ -358,7 +364,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 		}
 
 		if hf.sync {
-			callCtx, _, cleanup := r.deriveCallContext()
+			callCtx, ownerScope, cleanup := r.deriveCallContext()
 			defer cleanup()
 			callCtx = context.WithValue(callCtx, syncHostCallKey{}, true)
 
@@ -366,11 +372,15 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 			if err != nil {
 				panic(newJSHostError(vm, name, err))
 			}
-			retNode, retErr := prepareGoValue(res, r.inputLimits, false, name+" return")
+			retNode, warning, retErr := prepareHostResult(res, r.inputLimits, name)
 			if retErr != nil {
 				panic(newJSHostError(vm, name, retErr))
 			}
-			return r.materializeValue(vm, retNode, nil, false)
+			v, err := r.deliverHostResult(vm, ownerScope, retNode, warning)
+			if err != nil {
+				panic(newJSHostError(vm, name, err))
+			}
+			return v
 		}
 
 		// Default async path: create Promise on the event loop, run business handler
@@ -418,7 +428,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 				return
 			}
 
-			retNode, retErr := prepareGoValue(res, r.inputLimits, false, name+" return")
+			retNode, warning, retErr := prepareHostResult(res, r.inputLimits, name)
 			if retErr != nil {
 				scheduleSettle(func(vm *goja.Runtime) {
 					_ = reject(newJSHostError(vm, name, retErr))
@@ -427,7 +437,12 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 			}
 
 			scheduleSettle(func(vm *goja.Runtime) {
-				_ = resolve(r.materializeValue(vm, retNode, nil, false))
+				value, err := r.deliverHostResult(vm, ownerScope, retNode, warning)
+				if err != nil {
+					_ = reject(newJSHostError(vm, name, err))
+					return
+				}
+				_ = resolve(value)
 			})
 		}()
 
@@ -437,6 +452,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 		r.recordHostDoc(fnObj, hostDoc{
 			Name:        name,
 			Description: hf.description,
+			Detail:      hf.detail,
 			Sync:        hf.sync,
 			Native:      isNative,
 		})

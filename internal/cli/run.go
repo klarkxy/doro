@@ -58,6 +58,12 @@ func (o *runUserOverlayRegistry) LookupNative(name string) (*mode.NativeModule, 
 	return nil, false
 }
 
+func (o *runUserOverlayRegistry) UnwrapModuleSources() mode.ModuleRegistry { return o.base }
+
+func (o *runUserOverlayRegistry) LoadSourceWithOrigin(virtualPath string) ([]byte, string, error) {
+	return mode.LoadSourceWithOrigin(o.base, virtualPath)
+}
+
 func (o *runUserOverlayRegistry) LoadSource(virtualPath string) ([]byte, error) {
 	if o.base != nil {
 		return o.base.LoadSource(virtualPath)

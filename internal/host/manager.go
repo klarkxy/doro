@@ -1436,6 +1436,14 @@ func (m *Manager) Close() error {
 			return
 		}
 		m.closed = true
+		// Decide which busy VMs must close without saving before cancellation
+		// can let Submit clear its busy flag. Otherwise shutdown may archive a
+		// partially woken VM over the last recoverable snapshot.
+		for _, s := range m.sessions {
+			if s.vm != nil && s.busy {
+				s.closing = true
+			}
+		}
 		reaperStop = m.reaperStop
 		reaperDone = m.reaperDone
 		for vm := range m.ephemeralVMs {

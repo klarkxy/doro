@@ -1,0 +1,54 @@
+package preset
+
+import "fmt"
+
+// These notes travel with the actual HostFunc, including aliases on the
+// workspace facade. Keep the shared one-line prompt signatures in readonly.go.
+const resultBudgetHelp = "The turn's preview/truncated flags describe output formatting. Check the source result first, then keep it in a binding and return a count or slice. If present, source_warnings report partial calls even after aggregation."
+
+func entryLimitHelp() string {
+	return fmt.Sprintf(`maxEntries bounds returned entries after filtering (positive integer, default %d, clamped to %d). Traversal skips sensitive paths, .git and node_modules directories.
+Inspect the original array before slicing or serializing. If it has .complete, offset defaults to 0 and .offset and .maxEntries report the effective page. Repeat unchanged options with offset: page.nextOffset while .nextOffset is a number, on a stable tree. Only .complete === true verifies the end. .truncated is true for more entries, false at a verified end, null if unknown. If incomplete without a continuation, check .truncatedReason and narrow or retry.
+Without .complete, a full array may be partial. Increase maxEntries or split by directory. Length alone cannot prove completeness.`, defaultListMaxEntries, hardListMaxEntries)
+}
+
+func fsHelpDetail(name string) string {
+	switch name {
+	case "fs.list":
+		return `Read directory entries. dir defaults to "." (window cwd), recursive and includeHidden default to false. Each item has name, path, isDir and size in bytes.
+` + entryLimitHelp() + "\n" + resultBudgetHelp + `
+Example: const page = await require("fs").list(".", {recursive: true, maxEntries: 100}); ({count: page.length, complete: page.complete ?? null, nextOffset: page.nextOffset ?? null})`
+	case "glob", "fs.glob":
+		return `Find unique paths matching a nonempty pattern (*, ?, **, {a,b}). cwd defaults to the window directory and sets the base for returned paths. includeHidden defaults to false (explicit dot patterns can match). At most 64 brace expansions are considered. Split larger sets into separate searches and deduplicate. Each page is sorted independently.
+` + entryLimitHelp() + "\n" + resultBudgetHelp + `
+Example: const page = await require("fs").glob("**/*.go"); ({files: page.slice(0, 5), complete: page.complete ?? null, nextOffset: page.nextOffset ?? null})`
+	case "fs.read":
+		return fmt.Sprintf(`Read text from a permitted file. Use .content for the string, .bytes for returned bytes after redaction. startLine and endLine are inclusive, 1-based (default first through last). numbered defaults to false.
+maxBytes is positive (default %d, clamped to %d). Ranges and numbered reads scan at most %d input bytes from the beginning. If .truncated, completeness is not guaranteed. Raise maxBytes or retry smaller line ranges for a byte limit. The scan ceiling still applies from the start even when startLine is later.
+%s
+Example: const file = await require("fs").read("README.md", {endLine: 10}); ({text: file.content, partial: file.truncated})`, defaultReadMaxBytes, hardReadMaxBytes, maxLineScanFileBytes, resultBudgetHelp)
+	case "fs.grep":
+		return fmt.Sprintf(`Search lines under path (default ".", file or directory). Nonempty literal by default. regex (Go syntax), caseInsensitive and noIgnore default to false. glob optionally filters relative paths (up to %d expansions). noIgnore bypasses .gitignore and node_modules filtering. .git and path guards still apply during traversal.
+mode defaults to "content" with {path, line, text} matches. context defaults to 0 (max %d). Positive context merges hunks into {path, startLine, endLine, matchLines, lines: [{line, text, match}]}. "files" returns paths and "count" returns {path, count} per matching file.
+offset skips result items (default 0). maxMatches is positive (default %d, clamped to %d). Check .truncated and .truncatedReason. For maxMatches or maxOutput advance by matches.length, except maxOutput with context may cut a hunk. For a partial hunk, discard the page and retry the same offset with smaller maxMatches and unchanged context. If changing context, restart at offset 0 and replace earlier pages. Narrow path/glob on maxFiles or no progress. For maxFileBytes inspect large files separately with fs.read. If .ioError is true, even with maxMatches or maxOutput, check access, restart at offset 0 and replace earlier pages.
+Budgets: %d files, %d bytes/file, %d output bytes, %d lines/hunk and %d context lines. Binary, oversized or unreadable files may be skipped. Text over %d bytes is clipped even if pagination ends. Check .textTruncated even when another limit also applies. Read full lines with fs.read.
+%s
+Example: const hits = await require("fs").grep("TODO", {glob: "**/*.go"}); ({sample: hits.matches.slice(0, 3), partial: hits.truncated})`,
+			maxGrepGlobExpansions, maxGrepContext, defaultGrepMaxMatches, hardGrepMaxMatches,
+			defaultGrepMaxFiles, maxGrepFileBytes, defaultGrepMaxOutputBytes, defaultGrepMaxHunkLines,
+			defaultGrepMaxContextLines, maxGrepLineChars, resultBudgetHelp)
+	case "fs.stat":
+		return `Inspect a permitted path without reading its contents. size is in bytes. Missing paths return {exists: false, isDir: false, size: 0}.
+Example: await require("fs").stat("README.md")`
+	case "fs.write":
+		return `Create parent directories and create or overwrite a permitted file with string content. bytes counts the bytes written.
+Example: await require("fs").write("notes.txt", "draft")`
+	case "fs.edit":
+		return fmt.Sprintf(`Modify a permitted file up to %d bytes. The nonempty literal target must occur exactly once unless replaceAll is true (default false). No match rejects.
+Example: await require("fs").edit("notes.txt", "draft", "final")`, maxEditFileBytes)
+	case "fs.remove":
+		return `Delete a permitted file or directory recursively. A link is unlinked without deleting its target. Missing paths return removed: false.
+Example: await require("fs").remove("notes.txt")`
+	}
+	return ""
+}

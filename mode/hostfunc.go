@@ -30,6 +30,8 @@ type (
 	HostFuncHandler = session.HostFuncHandler
 	HostFuncOptions = session.HostFuncOptions
 	HostFunc        = session.HostFunc
+	HostResult      = session.HostResult
+	SourceWarning   = session.SourceWarning
 )
 
 // NewHostFunc constructs a controlled host function that can be passed via

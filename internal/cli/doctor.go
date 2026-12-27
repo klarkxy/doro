@@ -1,0 +1,275 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/mcpserver"
+	"github.com/klarkxy/doro/mode"
+)
+
+// Only fixed diagnostics, build metadata and counts belong in a report.
+// Parser errors, flag values and subprocess output may all contain credentials.
+type doctorReport struct {
+	out      io.Writer
+	exit     int
+	writeErr error
+}
+
+// Write keeps the first failure, including a short write without an error.
+// Never print the underlying error, which can contain the destination path.
+func (r *doctorReport) Write(p []byte) (int, error) {
+	if r.writeErr != nil {
+		return 0, r.writeErr
+	}
+	n, err := r.out.Write(p)
+	if n != len(p) && err == nil {
+		err = io.ErrShortWrite
+	}
+	r.writeErr = err
+	return n, err
+}
+
+func (r *doctorReport) finish(stderr io.Writer) int {
+	if r.writeErr != nil {
+		fmt.Fprintln(stderr, "doctor: cannot write report. Check output permissions and free space.")
+		return 1
+	}
+	return r.exit
+}
+
+func (r *doctorReport) pass(check, message string) {
+	fmt.Fprintf(r, "PASS  %s  %s\n", check, message)
+}
+
+func (r *doctorReport) fail(check, remedy string) {
+	r.exit = 1
+	fmt.Fprintf(r, "FAIL  %s  %s\n", check, remedy)
+}
+
+func (r *doctorReport) skip(check, reason string) {
+	fmt.Fprintf(r, "SKIP  %s  %s\n", check, reason)
+}
+
+func (a *App) runDoctor(args []string) int {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	fs.SetOutput(io.Discard) // flag errors echo the offending argument
+	common := DefaultCommonFlagsForMode(ModeMCP)
+	pool := DefaultMCPPoolFlags()
+	fs.StringVar(&common.ConfigPath, "config", "", "user/model JSON file (default: DORO_CONFIG or normal discovery)")
+	fs.StringVar(&pool.ConfigPath, "mcp-config", "", "inspect a doro mcp --config file offline")
+	fs.Var(&workdirListFlag{dst: &common}, "workdir", "workspace to check (repeatable)")
+	fs.BoolVar(&common.TrustMode, "trust-mode", true, "inspect MCP trust policy")
+	fs.StringVar(&pool.ArchiveDir, "archive-dir", "", "check session directory permissions without writing")
+	fs.BoolVar(&pool.NoArchive, "no-archive", false, "skip session storage as for doro mcp --no-archive")
+	r := &doctorReport{out: a.stdout()}
+	err := fs.Parse(args)
+	if errors.Is(err, flag.ErrHelp) {
+		fmt.Fprintln(r, "Usage: doro doctor [flags]\nOffline checks only. No model requests, user scripts or downstream services.")
+		fmt.Fprintln(r, "Exit 0 for no failures, 1 for a failed check, 2 for invalid arguments.")
+		fs.SetOutput(r)
+		fs.PrintDefaults()
+		return r.finish(a.stderr())
+	}
+	if err != nil || fs.NArg() != 0 || (pool.NoArchive && strings.TrimSpace(pool.ArchiveDir) != "") {
+		fmt.Fprintln(a.stderr(), "doctor: invalid arguments. See doro doctor --help.")
+		return 2
+	}
+
+	r.pass("version", a.versionString())
+	a.doctorModel(r, common)
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	pool.ArchiveDirSet = visited["archive-dir"]
+	pool.NoArchiveSet = visited["no-archive"]
+	a.doctorMCPConfig(r, common, pool, visited)
+	r.runtime()
+	r.stdio()
+	r.skip("external host", "Check in your client whether it loaded doro and selected run_code.")
+	return r.finish(a.stderr())
+}
+
+func (a *App) doctorModel(r *doctorReport, common CommonFlags) {
+	explicitWD := common.PrimaryWorkDir("")
+	var model ModelConfig
+	err := a.applyWorkspaceConfig(ModeAgent, &common)
+	if err == nil {
+		model, err = ResolveModelConfigWithOptions(ModelConfigOptions{
+			ConfigPath: common.ConfigPath, Getenv: a.getenv, WorkDir: explicitWD,
+			WorkDirs: common.EffectiveWorkDirs(""), FallbackWorkDir: common.PrimaryWorkDir(a.workDir()),
+		})
+	}
+	if err != nil && !errors.Is(err, ErrModelConfigMissing) {
+		switch {
+		case errors.Is(err, ErrWorkspaceAPIKeyNotAllowed), errors.Is(err, ErrWorkspaceBaseURLNotAllowed):
+			r.fail("config", "Move credentials and gateway settings out of workspace .doro.json into user config.")
+		case errors.Is(err, ErrWorkspaceConfinementNotAllowed), errors.Is(err, ErrWorkspaceAllowlistNotAllowed):
+			r.fail("config", "Remove workspace overrides of workdirs, confinement and allowed paths.")
+		default:
+			r.fail("config", "Check user and workspace JSON, --config, DORO_CONFIG and model environment settings.")
+		}
+		r.skip("workdir", "Fix configuration to resolve workspace settings.")
+		r.skip("model", "Fix configuration first.")
+		return
+	}
+	r.pass("config", "User and workspace configuration parsed.")
+	r.workdirs("workdir", common.EffectiveWorkDirs(a.workDir()))
+	switch {
+	case errors.Is(err, ErrModelConfigMissing) && (strings.TrimSpace(common.ConfigPath) != "" || strings.TrimSpace(a.getenv(EnvConfigFile)) != ""):
+		r.fail("model", "Explicit model configuration requires an API key. Check user configuration or provider environment settings.")
+	case errors.Is(err, ErrModelConfigMissing):
+		r.skip("model", "No model configured. A pure JS window is supported.")
+	case model.ToLLMConfig().Validate() != nil:
+		r.fail("model", "Check the model name, protocol and gateway URL in user config or environment.")
+	default:
+		r.pass("model", "Configured locally. Credentials and connectivity untested.")
+	}
+}
+
+func (a *App) doctorMCPConfig(r *doctorReport, common CommonFlags, pool MCPPoolFlags, visited map[string]bool) {
+	if strings.TrimSpace(pool.ConfigPath) != "" {
+		cfg, err := LoadMCPConfigFileForWorkDirs(pool.ConfigPath, common.EffectiveWorkDirs(a.workDir()))
+		if err != nil {
+			r.fail("mcp config", "Check --mcp-config readability, JSON fields and conflicting settings.")
+			r.skip("mcp workdir / storage / trust", "Fix MCP configuration first.")
+			return
+		}
+		applyMCPConfigFile(cfg, &common, &pool, visited)
+	}
+	if problem := a.doctorMCPSettings(common, pool); problem != "" {
+		r.fail("mcp config", problem)
+	} else {
+		r.pass("mcp config", "Local settings parsed.")
+	}
+	if err := a.applyWorkspaceConfig(ModeMCP, &common); err != nil {
+		r.fail("mcp workdir", "Check workspace JSON and user-level workdir settings.")
+		r.skip("storage", "Resolve workspace settings to select the session namespace.")
+	} else {
+		dirs := common.EffectiveWorkDirs(a.workDir())
+		r.workdirs("mcp workdir", dirs)
+		r.storage(pool, dirs)
+	}
+	if CheckTrustMode(ModeMCP, common.TrustMode, nil) != nil {
+		r.pass("trust", "Disabled. doro mcp will refuse to start. Enable only for trusted callers.")
+	} else {
+		r.pass("trust", "Enabled. In-process MCP execution requires a trusted caller.")
+	}
+}
+
+// Use the same side-effect-free checks as runMCP. EffectiveConfig and
+// buildModules can apply presets or connect downstream services.
+func (a *App) doctorMCPSettings(common CommonFlags, pool MCPPoolFlags) string {
+	common.MaxSessions = pool.MaxHotVMs
+	if common.MaxSessions == 0 { // unlimited, but Validate requires a positive legacy limit
+		common.MaxSessions = mcpserver.DefaultMaxHotVMs
+	}
+	if err := common.Validate(ModeMCP); err != nil {
+		return "Check limits and use unique downstream MCP names."
+	}
+	if _, err := a.presetRegistry().Resolve(common.Presets); err != nil {
+		return "Check for unknown or conflicting presets."
+	}
+	if dir := strings.TrimSpace(common.ModulesDir); dir != "" {
+		if _, err := mcpserver.NewDirSourceLoader(dir); err != nil {
+			return "Check that the configured modules directory exists and is accessible."
+		}
+	}
+	return ""
+}
+
+type doctorAccess int
+
+const (
+	doctorListWorkspace doctorAccess = iota
+	doctorCreateDirectory
+	doctorCreateFile
+)
+
+func (r *doctorReport) workdirs(check string, dirs []string) {
+	for i, dir := range dirs {
+		dir = host.ResolveWorkspaceDir(dir)
+		if st, err := os.Stat(dir); err != nil || !st.IsDir() || !doctorDirectoryAccess(dir, doctorListWorkspace) {
+			r.fail(check, fmt.Sprintf("Check directory #%d exists and permits listing and traversal.", i+1))
+			return
+		}
+	}
+	if len(dirs) == 0 {
+		r.fail(check, "Set --workdir to an accessible directory.")
+		return
+	}
+	r.pass(check, fmt.Sprintf("%d accessible.", len(dirs)))
+}
+
+func (r *doctorReport) storage(pool MCPPoolFlags, workDirs []string) {
+	if pool.NoArchive {
+		r.skip("storage", "Session archiving disabled.")
+		return
+	}
+	dir := strings.TrimSpace(pool.ArchiveDir)
+	if dir == "" {
+		dir, _ = host.DefaultArchiveDir()
+	}
+	ns := strings.TrimSpace(pool.Namespace)
+	if ns == "" {
+		ns = host.NamespaceForWorkspaces(workDirs...)
+	}
+	// Save writes a temporary file in the namespace itself. An existing
+	// parent only needs to allow directory creation if that scope is missing.
+	scope := host.ArchiveScopeDir(dir, ns)
+	for path := scope; dir != ""; path = filepath.Dir(path) {
+		st, err := os.Stat(path)
+		if errors.Is(err, os.ErrNotExist) && filepath.Dir(path) != path {
+			if _, linkErr := os.Lstat(path); errors.Is(linkErr, os.ErrNotExist) {
+				continue
+			}
+		}
+		access := doctorCreateDirectory
+		if path == scope {
+			access = doctorCreateFile
+		}
+		if err != nil || !st.IsDir() || !doctorDirectoryAccess(path, access) {
+			break
+		}
+		if path == scope {
+			r.pass("storage", "Session directory permissions allow access. No files written.")
+		} else {
+			r.pass("storage", "Not created yet. Parent permits directory creation.")
+		}
+		return
+	}
+	r.fail("storage", "Check session directory permissions or choose a writable --archive-dir.")
+}
+
+func (r *doctorReport) runtime() {
+	reg := mode.NewStaticRegistry(nil)
+	moduleErr := reg.RegisterSource("/node_modules/doctor/index.js", []byte("module.exports = n => n + 1"))
+	sess, err := mode.New(mode.Options{Modules: reg})
+	if err != nil {
+		r.fail("javascript", "Cannot create a JS window. Check the installation and available memory.")
+		r.skip("commonjs", "Requires a working JS window.")
+		return
+	}
+	defer sess.Close()
+	check := func(code string) bool {
+		res, err := sess.Submit(context.Background(), mode.Request{Code: code, Timeout: 3 * time.Second})
+		return err == nil && res.Status == mode.StatusCompleted && res.HasResult && res.Value == int64(42)
+	}
+	if !check("6 * 7") {
+		r.fail("javascript", "Built-in expression failed. Check or reinstall this build.")
+	} else {
+		r.pass("javascript", "JS evaluation succeeded.")
+	}
+	if moduleErr != nil || !check(`require("doctor")(41)`) {
+		r.fail("commonjs", "In-memory module load failed. Check or reinstall this build.")
+	} else {
+		r.pass("commonjs", "Loaded an in-memory CommonJS module.")
+	}
+}

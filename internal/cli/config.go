@@ -45,6 +45,9 @@ type CommonFlags struct {
 	ConfineWorkDirSet bool
 	Guardrails        preset.PathGuardConfig
 	MCPServers        []string
+	CLI               []CLIDeclaration
+	discoveryErr      error
+	MCPHints          []MCPHint
 	TrustMode         bool
 	Timeout           time.Duration
 	MaxResultBytes    int
@@ -134,6 +137,7 @@ type EffectiveMCPServer struct {
 
 // EffectiveConfig is the queryable, secret-free effective configuration for any mode.
 type EffectiveConfig struct {
+	taskIndex         string               // derived from the runtime registry, omitted from --show-config
 	Mode              Mode                 `json:"mode"`
 	Presets           []string             `json:"presets"`
 	PresetDetails     []preset.Info        `json:"preset_details"`
@@ -159,6 +163,15 @@ type EffectiveConfig struct {
 
 // Validate checks shared numeric bounds and flag syntax across all modes.
 func (f CommonFlags) Validate(m Mode) error {
+	if f.discoveryErr != nil {
+		return f.discoveryErr
+	}
+	if err := validateMCPHints(f.MCPHints, f.MCPServers); err != nil {
+		return err
+	}
+	if err := validateDeclarations(f.CLI); err != nil {
+		return err
+	}
 	if f.Timeout < 0 {
 		return fmt.Errorf("--timeout must be >= 0 (0 = unlimited; got %s)", f.Timeout)
 	}
@@ -271,6 +284,18 @@ func registerCommonFlags(fs *flag.FlagSet, dst *CommonFlags, presetsFlag *preset
 	fs.StringVar(&dst.ModulesDir, "modules-dir", "", "optional local directory mounted as read-only virtual CommonJS modules")
 	fs.Var(&workdirListFlag{dst: dst}, "workdir", "workspace root directory for presets such as coding (repeatable or comma-separated; first is initial cwd)")
 	fs.BoolVar(&dst.ConfineWorkDir, "confine-workdir", false, "strictly confine fs.* and exec cwd to configured --workdir directories (including symlink/junction checks)")
+	// flag.Func echoes the entire input on failure. Delay diagnostics to
+	// validation so malformed metadata never becomes executable help text.
+	privateFlag := func(parse func(string) error) func(string) error {
+		return func(raw string) error {
+			if err := parse(raw); err != nil && dst.discoveryErr == nil {
+				dst.discoveryErr = err
+			}
+			return nil
+		}
+	}
+	fs.Func("mcp-hint", "describe an existing MCP operation for discovery: server/tool=purpose (repeatable)", privateFlag(dst.declareMCPHint))
+	fs.Func("cli", "describe an existing command for discovery: name=purpose (repeatable, requires exec)", privateFlag(dst.declareCLI))
 	fs.Var((*mcpServerListFlag)(&dst.MCPServers), "mcp-server", "mount a downstream MCP server as name=url or name=stdio:cmd (repeatable)")
 	fs.BoolVar(&dst.TrustMode, "trust-mode", true, "enable trusted in-process JS execution (default true / YOLO in v0.1; pass --trust-mode=false to refuse)")
 	fs.DurationVar(&dst.Timeout, "timeout", dst.Timeout, "per-call JavaScript execution timeout (0 = unlimited)")

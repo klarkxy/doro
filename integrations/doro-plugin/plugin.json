@@ -3,7 +3,7 @@
   "name": "doro",
   "displayName": "doro",
   "version": "0.1.0",
-  "description": "Persistent JavaScript code-mode window (run_code) for multi-step analysis, batch filtering, stateful cross-turn scripting, and cross-platform command orchestration.",
+  "description": "doro mode exposes run_code, a persistent JavaScript window for batch analysis, cross-turn reuse of variables and cross-platform command orchestration.",
   "author": {
     "name": "klarkxy",
     "url": "https://github.com/klarkxy"
@@ -13,6 +13,7 @@
   "license": "Apache-2.0",
   "keywords": [
     "doro",
+    "doro-mode",
     "code-mode",
     "javascript",
     "mcp",

@@ -6,12 +6,6 @@ import (
 	"github.com/klarkxy/doro/mode"
 )
 
-// RegisterDollarModuleSource mounts the pure-JS `$` tagged template sugar module
-// at `require("$")` backed by `require("exec").run`.
-func registerDollarModuleSource(reg *mode.StaticRegistry) error {
-	return reg.RegisterSource("/node_modules/$/index.js", []byte(dollarModuleSource))
-}
-
 // CodingGlobalsBootstrapJS installs the standard coding window globals
 // (fs, exec, coding, cd, pwd, glob, $, process) inside a session whose registry
 // has the coding preset enabled. When live console streaming is enabled by the

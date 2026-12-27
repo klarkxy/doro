@@ -1,0 +1,186 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/mode"
+)
+
+func TestDoctorExplicitConfigWithoutKey(t *testing.T) {
+	for _, fromEnv := range []bool{false, true} {
+		app, out, _ := doctorFixture(t)
+		path := filepath.Join(app.WorkDir, "test-config.json")
+		if err := os.WriteFile(path, []byte(`{"model":"test"}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		args := []string{"doctor", "--no-archive", "--archive-dir", "  ", "--mcp-config", "  "}
+		if fromEnv {
+			app.Getenv = mapEnv(map[string]string{EnvConfigFile: path, "HOME": app.WorkDir, "USERPROFILE": app.WorkDir})
+		} else {
+			args = append(args, "--config", path)
+		}
+		if code := app.Run(args); code != 1 {
+			t.Fatalf("env=%t got %d %s", fromEnv, code, out)
+		}
+		requireDoctorOutput(t, out.String(), "FAIL  model", "PASS  mcp config", "SKIP  storage")
+	}
+}
+
+type doctorBrokenOutput struct {
+	calls int
+	short bool
+}
+
+func (w *doctorBrokenOutput) Write(p []byte) (int, error) {
+	w.calls++
+	if w.calls == 1 {
+		return len(p), nil
+	}
+	if w.short {
+		return len(p) - 1, nil
+	}
+	return 0, errors.New("no space on private-volume")
+}
+
+func TestDoctorReportWriteFailure(t *testing.T) {
+	for _, args := range [][]string{{"doctor"}, {"doctor", "--help"}} {
+		for _, short := range []bool{false, true} {
+			app, _, stderr := doctorFixture(t)
+			out := &doctorBrokenOutput{short: short}
+			app.Stdout = out
+			if code := app.Run(args); code != 1 || out.calls != 2 {
+				t.Fatalf("write failure: exit %d, attempts %d", code, out.calls)
+			}
+			if strings.Contains(stderr.String(), "private") || strings.Count(stderr.String(), "cannot write report") != 1 {
+				t.Fatal("expected one sanitized output error")
+			}
+		}
+	}
+}
+
+func TestDoctorModelValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name, model, protocol, url string
+		exit                       int
+	}{
+		{"missing name", "", "openai", "", 1},
+		{"unsupported protocol", "private-model", "private-protocol", "https://example.invalid", 1},
+		{"invalid endpoint", "private-model", "openai", "http://private-user:PASSWORD@example.invalid", 1},
+		{"provider default endpoint", "private-model", "openai", "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app, out, stderr := doctorFixture(t)
+			app.Getenv = mapEnv(map[string]string{
+				"HOME": app.WorkDir, "DORO_API_KEY": "private-key", "DORO_MODEL": tc.model,
+				"DORO_PROTOCOL": tc.protocol, "DORO_BASE_URL": tc.url,
+			})
+			if code := app.Run([]string{"doctor"}); code != tc.exit || stderr.Len() != 0 || strings.Contains(out.String(), "private") {
+				t.Fatalf("wrong exit %d or exposed settings", code)
+			}
+			if tc.exit == 1 {
+				requireDoctorOutput(t, out.String(), "FAIL  model")
+			} else {
+				requireDoctorOutput(t, out.String(), "PASS  model")
+			}
+		})
+	}
+}
+
+func TestDoctorOfflineMCPValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name, config string
+		exit         int
+	}{
+		{"conflict", `{"presets":["coding","readonly"]}`, 1},
+		{"unknown", `{"presets":["private-missing"]}`, 1},
+		{"duplicate", `{"mcp_servers":["same=stdio:private-a","same=stdio:private-b"]}`, 1},
+		{"missing directory", `{"modules_dir":"private-missing"}`, 1},
+		{"regular file", `{"modules_dir":"private.json"}`, 1},
+		{"unlimited", `{"max_hot_vms":0,"presets":["private-probe"],"mcp_servers":["test=stdio:private-command"],"modules_dir":"."}`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app, out, stderr := doctorFixture(t)
+			if err := app.Presets.Register(preset.FuncPreset{
+				PresetName: "private-probe",
+				ApplyFunc: func(context.Context, preset.ApplyOptions, *mode.StaticRegistry) error {
+					t.Fatal("diagnosis applied a preset")
+					return nil
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			file := filepath.Join(app.WorkDir, "private.json")
+			if err := os.WriteFile(file, []byte(tc.config), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if code := app.Run([]string{"doctor", "--mcp-config", file}); code != tc.exit || stderr.Len() != 0 || strings.Contains(out.String(), "private") {
+				t.Fatalf("unexpected exit %d or private configuration in output", code)
+			}
+			if tc.exit == 1 {
+				requireDoctorOutput(t, out.String(), "FAIL  mcp config")
+			} else {
+				requireDoctorOutput(t, out.String(), "PASS  mcp config")
+			}
+		})
+	}
+}
+
+func TestDoctorArchiveNamespace(t *testing.T) {
+	for _, tc := range []struct {
+		name, namespace string
+		dangling        bool
+	}{
+		{"derived from all workdirs", "", false},
+		{"explicit", "private-namespace", false},
+		{"dangling link", "private-link", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app, out, stderr := doctorFixture(t)
+			dirs := []string{t.TempDir(), t.TempDir()}
+			root := t.TempDir()
+			ns := tc.namespace
+			if ns == "" {
+				ns = host.NamespaceForWorkspaces(dirs...)
+			}
+			scope := host.ArchiveScopeDir(root, ns)
+			if tc.dangling {
+				if err := os.Symlink(filepath.Join(root, "missing"), scope); err != nil {
+					t.Skipf("cannot create test symlink: %v", err)
+				}
+			} else if err := os.WriteFile(scope, []byte("private"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := json.Marshal(MCPConfigFile{Namespace: tc.namespace, WorkDirs: dirs, Archive: &MCPArchiveJSON{Dir: root}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			file := filepath.Join(app.WorkDir, "mcp.json")
+			if err := os.WriteFile(file, cfg, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if code := app.Run([]string{"doctor", "--mcp-config", file}); code != 1 || stderr.Len() != 0 || strings.Contains(out.String(), root) || strings.Contains(out.String(), "private") {
+				t.Fatal("invalid scope accepted or private path exposed")
+			}
+			requireDoctorOutput(t, out.String(), "PASS  mcp workdir  2", "FAIL  storage")
+		})
+	}
+}
+
+func checkDoctorStorage(t *testing.T, root string, want int) {
+	t.Helper()
+	var out bytes.Buffer
+	r := &doctorReport{out: &out}
+	r.storage(MCPPoolFlags{ArchiveDir: root, Namespace: "test"}, nil)
+	if r.exit != want || strings.Contains(out.String(), root) {
+		t.Fatalf("storage exit %d, want %d", r.exit, want)
+	}
+}

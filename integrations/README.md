@@ -2,15 +2,17 @@
 
 `doro mcp` works with any MCP-compatible Agent Harness. Use the portable **Agent Plugins 1.1.0** bundle ([`doro-plugin/`](./doro-plugin/README.md)), inline CLI flags, or a minimal JSON config file (`doro mcp --config doro.json`, see [`doro.mcp.example.json`](./doro.mcp.example.json)).
 
-For standalone MCP setups (without a plugin loader), install the universal Skill [`doro-code-mode/SKILL.md`](./doro-code-mode/SKILL.md) alongside the MCP server so the model knows how to discover mounted capabilities (`help()`, `require.available()`), avoid common evaluation pitfalls, use `session: "new"` in parallel swarms, and handle two-beat `session_archived` wake-ups.
+For standalone MCP setups (without a plugin loader), install the universal doro mode Skill [`doro-mode/SKILL.md`](./doro-mode/SKILL.md) alongside the MCP server so the model knows how to discover mounted capabilities (`help()`, `require.available()`), avoid common evaluation pitfalls, use `session: "new"` in parallel swarms, and handle two-beat `session_archived` wake-ups.
 
 ---
+
+Upgrading an existing installation? Follow the [doro mode migration checklist](./MIGRATION.md) to preserve custom rules and verify that only one copy loads.
 
 ## 0. Universal Agent Plugin (Agent Plugins 1.1.0 — Recommended)
 
 [`integrations/doro-plugin/`](./doro-plugin/README.md) is a portable [Agent Plugins 1.1.0](https://agent-plugins.org/) package containing:
 - `plugin.json` (`1.1.0/plugin.schema.json`) & `mcp.json` (`1.1.0/mcp.schema.json`)
-- `skills/doro-code-mode/SKILL.md` (progressive-disclosure skill)
+- `skills/doro-mode/SKILL.md` (progressive-disclosure skill)
 - `mcp_config.json` & `rules/AGENTS.md` (Antigravity compatibility & concise routing rule)
 
 Install `integrations/doro-plugin/` directly in any Agent Plugins 1.1-compatible client (or copy it to `~/.gemini/config/plugins/doro/` on Antigravity).
@@ -70,7 +72,7 @@ args = ["mcp", "--preset", "coding"]
 Copy [`integrations/doro-plugin/`](./doro-plugin/README.md) to `~/.gemini/config/plugins/doro/` (`%USERPROFILE%\.gemini\config\plugins\doro\` on Windows), and remove any duplicate standalone `"doro"` entry from `~/.gemini/config/mcp_config.json`. This bundles:
 - `plugin.json` & `mcp.json` (Agent Plugins 1.1.0 standard, server key `mode`, tool `run_code`) plus `mcp_config.json` (eager-loaded `run_code` fallback for Antigravity installations with the Agent Plugins spec flag off)
 - `rules/AGENTS.md` (concise routing rule so Antigravity reaches for `doro` when scripting/filtering beats chaining tools)
-- `skills/doro-code-mode/SKILL.md` (progressive-disclosure usage, exploration, and session lifecycle guide)
+- `skills/doro-mode/SKILL.md` (progressive-disclosure usage, exploration, and session lifecycle guide)
 
 > Tip: add `"--workdir", "/path/to/code"` to `args` (or set `workdirs` in `~/.doro/config.json`) if your host spawns plugin MCP servers from `$HOME` rather than your project directory.
 
@@ -89,7 +91,7 @@ Add to your Antigravity MCP configuration (`~/.gemini/config/mcp_config.json`):
 }
 ```
 
-Copy `integrations/doro-code-mode/SKILL.md` to your skills directory (e.g. `~/.agents/skills/doro-code-mode/SKILL.md`).
+Copy `integrations/doro-mode/SKILL.md` to your skills directory (e.g. `~/.agents/skills/doro-mode/SKILL.md`).
 
 ## 5. DSH (DeepSeek Harness)
 
@@ -121,6 +123,24 @@ Configure `doro` as a stdio MCP server in your DSH MCP settings:
 
 ## Working with named sessions
 
-Reuse the returned `session` or `session_id` to keep a window's directory and explicit environment changes. Use `session: "new"` for independent workers. A reset clears JS values and retains logical history. If a call returns `session_archived`, its code did not run. Check `await session.archive()`, restore selected JSON bindings if needed, then resubmit.
+Reuse the returned `session` or `session_id` to keep a window's directory and explicit environment changes. Use `session: "new"` for independent workers. A reset clears JS values and retains logical history. If a call returns `session_archived`, its code did not run. Read the notice and decide whether to restore selected JSON data or initialize again. Never replay a write automatically.
 
 Check `(await fs.read(path)).truncated` before parsing a whole file. A separate MCP response limit controls the preview sent to the caller. Keep large data in the live window and return small summaries. See [MCP diagnostics](../CLI.md#mcp-窗口与诊断) for timing fields and log privacy.
+
+### Run the receipt examples
+
+Run the [receipt handler](./doro-mode/SKILL.md#read-the-full-mcp-receipt) and
+[named-window examples](./doro-mode/SKILL.md#live-values-and-history) from the
+repository root with Go and cached dependencies. The test builds a local
+binary, calls `run_code` over MCP stdio and restarts the server with an
+isolated temporary archive. No model or host installation is needed.
+
+```sh
+go test -count=1 -v -run '^TestDoroModeReceipts$' ./verify
+```
+
+Each line pairs the caller's decision with its full receipt. For `basket`,
+look for `timeout` followed by a successful calculation, then
+`session_archived` without a `turn_seq`. The next call continues the logical
+turn count in a new VM. Restoring the data and redeclaring the function
+produces the same sum, `32`.

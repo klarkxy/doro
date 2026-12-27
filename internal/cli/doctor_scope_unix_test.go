@@ -1,0 +1,68 @@
+//go:build unix
+
+package cli
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/klarkxy/doro/internal/host"
+)
+
+func TestDoctorWorkspaceCleanBeforeSymlinks(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "target", "child")
+	if err := os.MkdirAll(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "target", "present"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	raw := link + "/../present"
+	if _, err := os.Stat(raw); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	r := &doctorReport{out: &out}
+	r.workdirs("workdir", []string{raw})
+	requireDoctorOutput(t, out.String(), "FAIL  workdir")
+}
+
+func TestDoctorScopePermissions(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can bypass permission bits")
+	}
+	root := t.TempDir()
+	scope := host.ArchiveScopeDir(root, "test")
+	if err := os.Chmod(root, 0300); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(root, 0700)
+	if st, err := os.Stat(root); err != nil {
+		t.Fatal(err)
+	} else if st.Mode().Perm() != 0300 {
+		t.Skip("filesystem does not preserve Unix permission bits")
+	}
+	checkDoctorStorage(t, root, 0) // parent can create, cannot list
+	if err := os.Mkdir(scope, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(root, 0100); err != nil {
+		t.Fatal(err)
+	}
+	checkDoctorStorage(t, root, 0) // only traversal needed above existing scope
+	if err := os.Chmod(scope, 0300); err != nil {
+		t.Fatal(err)
+	}
+	checkDoctorStorage(t, root, 1) // cannot look up existing sessions
+	if err := os.Chmod(scope, 0500); err != nil {
+		t.Fatal(err)
+	}
+	checkDoctorStorage(t, root, 1)
+}

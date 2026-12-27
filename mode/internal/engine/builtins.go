@@ -39,6 +39,7 @@ type MisuseHint struct {
 type hostDoc struct {
 	Name        string
 	Description string
+	Detail      string
 	Sync        bool
 	Builtin     bool
 	Native      bool
@@ -70,19 +71,20 @@ var defaultWindowBuiltins = []string{
 	"sleep",
 }
 
-var defaultMemberHints = map[string]MisuseHint{
-	"readFileSync":  {Module: "fs", Member: "readFileSync", Message: "fs.readFileSync is not available; use await fs.read(path)"},
-	"readFile":      {Module: "fs", Member: "readFile", Message: "fs.readFile is not available; use await fs.read(path)"},
-	"writeFileSync": {Module: "fs", Member: "writeFileSync", Message: "fs.writeFileSync is not available; use await fs.write(path, content)"},
-	"writeFile":     {Module: "fs", Member: "writeFile", Message: "fs.writeFile is not available; use await fs.write(path, content)"},
-	"readdirSync":   {Module: "fs", Member: "readdirSync", Message: "fs.readdirSync is not available; use await fs.list(dir)"},
-	"readdir":       {Module: "fs", Member: "readdir", Message: "fs.readdir is not available; use await fs.list(dir)"},
-	"existsSync":    {Module: "fs", Member: "existsSync", Message: "fs.existsSync is not available; use await fs.stat(path)"},
-	"mkdirSync":     {Module: "fs", Member: "mkdirSync", Message: "fs.mkdirSync is not available; use await fs.mkdir(dir)"},
-	"statSync":      {Module: "fs", Member: "statSync", Message: "fs.statSync is not available; use await fs.stat(path)"},
-	"unlinkSync":    {Module: "fs", Member: "unlinkSync", Message: "fs.unlinkSync is not available; use await fs.remove(path)"},
-	"execSync":      {Module: "exec", Member: "execSync", Message: "execSync is not available; use await exec.run(cmd, args)"},
-	"spawnSync":     {Module: "exec", Member: "spawnSync", Message: "spawnSync is not available; use await exec.run(cmd, args)"},
+// Only suggest a replacement if the window exports that function.
+var defaultMemberHints = map[string]struct{ module, method, args string }{
+	"readFileSync":  {"fs", "read", "path"},
+	"readFile":      {"fs", "read", "path"},
+	"writeFileSync": {"fs", "write", "path, content"},
+	"writeFile":     {"fs", "write", "path, content"},
+	"readdirSync":   {"fs", "list", "dir"},
+	"readdir":       {"fs", "list", "dir"},
+	"existsSync":    {"fs", "stat", "path"},
+	"mkdirSync":     {"fs", "mkdir", "dir"},
+	"statSync":      {"fs", "stat", "path"},
+	"unlinkSync":    {"fs", "remove", "path"},
+	"execSync":      {"exec", "run", "cmd, args"},
+	"spawnSync":     {"exec", "run", "cmd, args"},
 }
 
 func isJSProxy(obj *goja.Object) bool {
@@ -151,6 +153,7 @@ func (r *Runtime) installBuiltins(vm *goja.Runtime) {
 		return vm.ToValue(r.formatValueHelp(vm, call.Argument(0)))
 	})
 	if obj, ok := helpVal.(*goja.Object); ok {
+		r.installSearch(vm, obj)
 		r.recordHostDoc(obj, hostDoc{
 			Name:        "help([x])",
 			Description: "Inspect available modules, globals, builtins, or a specific function/module/value (read-only, bounded, no getters/Proxy traps)",
@@ -337,6 +340,11 @@ type ownPropInfo struct {
 }
 
 func (r *Runtime) safeOwnPropDesc(vm *goja.Runtime, obj *goja.Object, key string) ownPropInfo {
+	// Goja materializes a lazy Error.stack even for a descriptor lookup,
+	// which can call user-defined name and message getters.
+	if key == "stack" && obj != nil && !isJSProxy(obj) && obj.ClassName() == "Error" {
+		return ownPropInfo{readErr: errors.New("cannot safely inspect Error.stack")}
+	}
 	return r.safeOwnPropDescKey(obj, vm.ToValue(key))
 }
 

@@ -29,6 +29,80 @@ func TestResolveVirtualPath(t *testing.T) {
 	}
 }
 
+type originTestLoader struct{ SourceLoader }
+
+func (l originTestLoader) LoadSourceWithOrigin(p string) ([]byte, string, error) {
+	source, err := l.Load(p)
+	return source, "local:demo.js", err
+}
+
+func TestResolveOriginOnlyForOptedInFiles(t *testing.T) {
+	load := SourceLoaderFunc(func(p string) ([]byte, error) {
+		if p == "/node_modules/demo.js" {
+			return []byte("exports.ok = true"), nil
+		}
+		return nil, ErrModuleNotFound
+	})
+	check := func(reg Registry, want string) {
+		t.Helper()
+		mod, err := Resolve(reg, "", "", "demo")
+		if err != nil || mod.Origin != want {
+			t.Fatalf("Resolve(demo) = %+v, %v, want origin %q", mod, err, want)
+		}
+	}
+	check(NewStaticRegistry(load), "")
+	reg := NewStaticRegistry(originTestLoader{load})
+	check(reg, "local:demo.js")
+	if err := reg.RegisterSource("/node_modules/demo.js", []byte("exports.memory = true")); err != nil {
+		t.Fatal(err)
+	}
+	check(reg, "")
+	if err := reg.RegisterNative("demo", nil); err != nil {
+		t.Fatal(err)
+	}
+	check(reg, "")
+}
+
+type legacyRegistry struct{ *StaticRegistry }
+
+func (r legacyRegistry) LoadSource(p string) ([]byte, error) {
+	if p == "/node_modules/demo.js" {
+		return []byte("legacy"), nil
+	}
+	return r.StaticRegistry.LoadSource(p)
+}
+
+func TestResolveHonorsEmbeddedRegistryOverride(t *testing.T) {
+	base := NewStaticRegistry(originTestLoader{SourceLoaderFunc(func(p string) ([]byte, error) {
+		if p == "/node_modules/demo.js" {
+			return []byte("base"), nil
+		}
+		return nil, ErrModuleNotFound
+	})})
+	mod, err := Resolve(legacyRegistry{base}, "", "", "demo")
+	if err != nil || string(mod.Source) != "legacy" || mod.Origin != "" {
+		t.Fatalf("embedded LoadSource override lost: %+v, %v", mod, err)
+	}
+}
+
+func TestListAvailableRejectsPaddedPackageNames(t *testing.T) {
+	reg := NewStaticRegistry(nil)
+	if err := reg.RegisterNative("demo", nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{" demo", "demo "} {
+		if err := reg.RegisterSource("/node_modules/"+name+"/index.js", []byte("exports.x = 1")); err != nil {
+			t.Fatal(err)
+		}
+		if reg.CanResolvePackage(name) {
+			t.Fatalf("unexpected resolution of %q", name)
+		}
+	}
+	if got := reg.ListAvailable(); len(got) != 1 || got[0].Name != "demo" || got[0].Kind != "native" {
+		t.Fatalf("unexpected available modules: %+v", got)
+	}
+}
+
 func TestStaticRegistry(t *testing.T) {
 	loader := SourceLoaderFunc(func(p string) ([]byte, error) {
 		if p == "/node_modules/demo/index.js" {

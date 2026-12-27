@@ -68,7 +68,7 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 	if err != nil {
 		ev := mapParseError(filename, userLineCount, err)
 		if looksLikeESM(userCode) {
-			ev.Message = fmt.Sprintf(`%s (hint: ESM import/export syntax is not supported in this window; use CommonJS require("...") instead, or call help() to list available modules)`, ev.Message)
+			ev.Message += esmHint
 		}
 		return nil, ev
 	}
@@ -117,7 +117,7 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 		if _, err := goja.CompileAST(prg, false); err != nil {
 			ev := mapCompileError(filename, userLineCount, err)
 			if looksLikeESM(userCode) {
-				ev.Message = fmt.Sprintf(`%s (hint: ESM import/export syntax is not supported in this window; use CommonJS require("...") instead, or call help() to list available modules)`, ev.Message)
+				ev.Message += esmHint
 			}
 			return nil, ev
 		}
@@ -130,7 +130,7 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 	if err != nil {
 		ev := mapCompileError(filename, userLineCount, err)
 		if looksLikeESM(userCode) {
-			ev.Message = fmt.Sprintf(`%s (hint: ESM import/export syntax is not supported in this window; use CommonJS require("...") instead, or call help() to list available modules)`, ev.Message)
+			ev.Message += esmHint
 		}
 		return nil, ev
 	}

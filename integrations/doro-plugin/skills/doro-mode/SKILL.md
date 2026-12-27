@@ -1,9 +1,9 @@
 ---
-name: doro-code-mode
-description: Use doro's `run_code` MCP JavaScript window for multi-step analysis, batch inspection, data transformation, stateful cross-turn scripting, and cross-platform command orchestration across any Agent Harness.
+name: doro-mode
+description: Use doro mode (MCP `run_code`) for batch analysis, data transformation and cross-turn reuse of variables in a persistent JavaScript window.
 ---
 
-# Using `doro` Code Mode (`run_code`)
+# doro mode (`run_code`)
 
 `doro mcp` exposes a single `run_code` tool backed by a persistent JavaScript window (powered by goja) with host-mounted capabilities (such as `--preset coding`, local CommonJS modules, or bridged downstream MCP servers).
 
@@ -35,6 +35,40 @@ Prefer `run_code` over chaining many individual tool calls or writing brittle on
   - `inputs` — per-turn JSON snapshot passed via the `inputs` argument (omit or pass `{}` when unused).
   - `_`, `_error`, `_1`, `_2`, ... — last result, last error, and prior turn results kept in the window so you can reuse them without recomputing.
   - `sleep(ms)` — async delay that honors soft-interrupt cancellation.
+
+### Read the full MCP receipt
+
+In the **caller**, run `readReceipt(reply)` on the MCP response, including errors.
+Keep the receipt for its `notice`, `error`, logs and session metadata. If transport
+fails or the receipt is missing, check what happened before retrying a write.
+`busy` and `pool_busy` reject a request before execution. Keep the error details.
+Only `session_archived` signals the first step of archive wake-up.
+
+```js receipt
+function readReceipt(reply) {
+  const r = reply?.structuredContent;
+  if (!r || typeof r.has_result !== "boolean") throw new Error("Missing run_code receipt");
+  if (["session_archived", "busy", "pool_busy"].includes(r.status)) return {kind: "not-run", receipt: r};
+  if (reply.isError || r.status !== "completed") return {kind: "error", receipt: r};
+  if (!r.has_result) return {kind: "no-result", receipt: r};
+  if (r.is_undefined) return {kind: "undefined", receipt: r};
+  if (r.preview || r.truncated) return {kind: "preview", receipt: r};
+  return {kind: "value", value: r.is_null ? null : r.result, receipt: r};
+}
+```
+
+Send each line as a separate `run_code` call. The declaration and the block
+both complete without a result. The explicit `return` yields `42`.
+
+```jsonl block
+{"session":"block","code":"const n = 21;"}
+{"session":"block","code":"if (n) { n * 2; }"}
+{"session":"block","code":"if (n) { return n * 2; }"}
+```
+
+A bare `return;` also has no result. `return undefined` has a result, flagged
+`is_undefined` even when the preview says `"undefined"`. `0`, `false`, `""` and
+`null` are values. For `null`, `is_null` is set and `result` can be absent.
 
 ## 3. Common Capabilities (`--preset coding`)
 
@@ -95,13 +129,70 @@ rows.filter(r => r.level === "error").slice(0, 5).map(r => ({ time: r.time, type
   - `await session.close()` — schedule session closure and delete its cold archive when done.
 - **Subagent boundary**: `doro mcp` intentionally does **not** expose built-in subagent orchestration — keep multi-agent coordination in your host Harness.
 
-### Handling Two-Beat Archive Wake-Up (`status: "session_archived"`)
+### Live values and history
 
-Idle demotion (default `30m`) and LRU eviction can archive a window. Across a clean server restart, resumption requires an unexpired disk archive. The archive stores the working directory, filtered environment overrides, explicit deletions and retained history.
-1. On the first call hitting an archived session, `doro` attaches a fresh empty VM under the **same `session_id`**, does **not** execute your submitted `code`, and returns `status: "session_archived"` with a `notice` listing previous bindings and history pointers.
-2. Review the notice: either call `await session.restore()` / `await session.history()`, or simply resend/adjust your code on the next call (no extra flags needed).
+Start a fresh named window. These are three separate calls.
+
+```jsonl history
+{"session":"basket","code":"const rows = [10, 20]; const total = xs => xs.reduce((a, b) => a + b, 0); rows"}
+{"session":"basket","code":"const label = 'net';"}
+{"session":"basket","code":"throw new Error('check')"}
+```
+
+The declaration and the `runtime_error` leave `_` pointing at the first
+result. In `basket`, compare its live reference (`_1`) with the bounded
+`result_summary` saved at turn 1. A preview can be incomplete.
+
+```js compare
+rows[0] = 12;
+const first = (await session.history()).find(h => h.turn_seq === 1);
+return {before: first.result_summary, now: _1[0], same: _ === rows,
+        error: _error.message, sum: total(rows)};
+```
+
+Expect `"[10,20]"`, `12`, `true`, `"check"` and `32`. Leave `_`, `_error` and
+numbered results to the window. Assigning to `_` disables its automatic updates.
+
+### Two-beat archive wake-up
+
+Idle or evicted windows can be archived. To try this with `basket`, stop
+the server cleanly with disk archives enabled, then restart it with the
+same workspace and archive directory before the archive expires.
+
+1. **First call** — try `await session.status()` in `basket`. A reply with
+   `session_archived` means the submitted code **did not run**.
+   Read `notice`. The same `session_id` now has a new `vm_generation`.
+   No logical turn was consumed. Never automatically replay a write.
+2. **Next call** — send a new request in `basket`. If the inputs are cheap
+   and safe to recreate, initialize them again. Otherwise inspect what survived.
+
+```js inspect
+const {bindings = []} = await session.archive();
+const [last] = await session.history(1);
+return {latest: typeof _, old: typeof _1, data: typeof rows, fn: typeof total,
+        previous: last ? [last.turn_seq, last.vm_generation] : null,
+        bindings: bindings.filter(b => ["rows", "total"].includes(b.name))};
+```
+
+All four types are `"undefined"` in the fresh VM. Look for `restorable`
+on `rows` and `unarchived_reason` on `total`. Restore only the selected
+bindings, check each skipped `name` and `reason`, and recreate the function.
+If restoration fails or required data is missing, stop and reload the inputs.
+
+```js restore
+const {restored, skipped = []} = await session.restore(["rows", "total"]);
+if (!restored.includes("rows") || skipped.some(b => b.name !== "total")) {
+  return {restored, skipped};
+}
+const total = xs => xs.reduce((a, b) => a + b, 0);
+return {restored, skipped, sum: total(rows)};
+```
+
+Expect `rows` restored, `total` skipped and the recomputed sum `32`. Neither
+`session.history()` nor `session.archive()` replays code or reloads values.
 
 ## 5. Timeouts & Output Budgets
 
 - Default per-call timeout is `120s` with **soft interrupt** (partial state may have changed while variables normally survive; if a stuck synchronous call exceeds interrupt grace, the VM is hard-destroyed with `session_closed: true` and the next call rebuilds a fresh session). Override per call with `timeout_ms` (e.g. `timeout_ms: 300000`, or `timeout_ms: 0` for unlimited).
+- For `timeout` or `interrupted`, inspect `state_partial`, `notice` and `session_closed`. Verify surviving variables before continuing. A soft interrupt does not roll back changes.
 - MCP responses default to 64 KiB for results and 32 KiB for logs. For a truncated response in a live named VM, use the suggested `_n` or a named variable in the next turn to slice or summarize the full value. This cannot recover bytes omitted by `fs.read` itself. After a reset or wake, inspect `session.history()` for prior turns and `session.archive()` for restorable bindings.

@@ -86,37 +86,6 @@ type asyncScope struct {
 	hosts *hostLifetime
 }
 
-type asyncScopeFrame struct {
-	prevExec    asyncScope
-	prevRunning int64
-	scope       int64
-}
-
-type loopAsyncTracker struct {
-	l *EventLoop
-}
-
-func (t *loopAsyncTracker) Grab() any {
-	l := t.l
-	scope := asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts}
-	l.mu.Lock()
-	if scope.hosts != nil && !l.isScopeCanceledLocked(scope.id) {
-		scope.hosts.reactions++
-		l.pendingReactions++
-	}
-	l.mu.Unlock()
-	return scope
-}
-
-func (t *loopAsyncTracker) Resumed(v any) {
-	scope, _ := v.(asyncScope)
-	t.l.pushAsyncScope(scope)
-}
-
-func (t *loopAsyncTracker) Exited() {
-	t.l.popAsyncScope()
-}
-
 // EventLoop owns a single goja.Runtime and runs all JS execution and timer
 // callbacks sequentially on one dedicated goroutine.
 type EventLoop struct {
@@ -148,6 +117,7 @@ type EventLoop struct {
 	inTimer              bool
 	execScope            asyncScope
 	asyncStack           []asyncScopeFrame
+	lastSubscription     *promiseSubscription
 	sharedBatch          bool // loop-only, sticky until this goja drain ends
 	awaitJobs            []func(*goja.Runtime)
 	selfInterruptedScope int64
@@ -285,29 +255,6 @@ func (l *EventLoop) currentOwnerScope() int64 {
 	return l.CurrentExecScope()
 }
 
-func (l *EventLoop) pushAsyncScope(scope asyncScope) {
-	prevExec := l.execScope
-	// Thenable jobs queued by this reaction have no tracker callbacks.
-	// A peer can still be settling after its last subscription retires.
-	if prevExec.id != scope.id {
-		l.sharedBatch = true
-	}
-	l.execScope = scope
-	l.mu.Lock()
-	if scope.hosts != nil && scope.hosts.reactions > 0 {
-		scope.hosts.reactions--
-		l.pendingReactions--
-	}
-	prevRunning := l.runningScope
-	l.runningScope = scope.id
-	l.mu.Unlock()
-	l.asyncStack = append(l.asyncStack, asyncScopeFrame{
-		prevExec:    prevExec,
-		prevRunning: prevRunning,
-		scope:       scope.id,
-	})
-}
-
 // SelfInterrupt requests an immediate VM interrupt on the event loop goroutine
 // scoped to the currently executing scope (e.g. builtin exit()). The interrupt
 // flag is guaranteed to be cleared as soon as scope exits if not already consumed.
@@ -315,29 +262,6 @@ func (l *EventLoop) pushAsyncScope(scope asyncScope) {
 func (l *EventLoop) SelfInterrupt(scope int64, v any) {
 	l.selfInterruptedScope = scope
 	l.vm.Interrupt(v)
-}
-
-func (l *EventLoop) popAsyncScope() {
-	n := len(l.asyncStack)
-	if n == 0 {
-		return
-	}
-	top := l.asyncStack[n-1]
-	l.asyncStack[n-1] = asyncScopeFrame{}
-	l.asyncStack = l.asyncStack[:n-1]
-	l.execScope = top.prevExec
-	l.mu.Lock()
-	l.runningScope = top.prevRunning
-	if l.runningScope != top.scope {
-		l.releaseScopeInterruptsLocked(top.scope)
-		if l.selfInterruptedScope == top.scope {
-			l.selfInterruptedScope = 0
-			if len(l.activeInterrupts) == 0 && !l.closing && !l.closed {
-				l.vm.ClearInterrupt()
-			}
-		}
-	}
-	l.mu.Unlock()
 }
 
 // releaseScopeInterruptsLocked removes any active interrupt tokens scoped specifically
@@ -706,6 +630,7 @@ func (l *EventLoop) runJobSafe(job func(*goja.Runtime)) {
 		if l.onJobComplete != nil && !l.IsClosing() {
 			l.onJobComplete()
 		}
+		l.lastSubscription = nil
 		l.jobActive.Store(false)
 	}()
 

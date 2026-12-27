@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -58,4 +59,55 @@ func TestInterruptBarrierPrecedesQueuedAwaits(t *testing.T) {
 		}
 		<-drained
 	})
+}
+
+// Run the watcher exactly after goja selects the await observer, before
+// its first instruction. The rest of the current job queue includes a peer.
+type interruptOnResume struct {
+	*loopAsyncTracker
+	fire func()
+}
+
+func (t *interruptOnResume) Resumed(v any) {
+	t.loopAsyncTracker.Resumed(v)
+	if t.fire != nil && t.l.CurrentExecScope() == 2 {
+		fire := t.fire
+		t.fire = nil
+		fire()
+	}
+}
+
+func TestTimeoutDuringAwaitObserverPreservesPeer(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	mustEval(t, r, `
+		let release;
+		const shared = new Promise(r => { release = r }), seen = [];
+		const peer = shared.then(v => v + "1").then(v => v + "2");`, nil)
+	r.loop.RunOnLoop(func(vm *goja.Runtime) {
+		vm.SetAsyncContextTracker(&interruptOnResume{&loopAsyncTracker{r.loop}, func() {
+			r.getScope(2).beginInterrupt(context.DeadlineExceeded)
+		}})
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	_, err = r.Eval(ctx, `
+		const waiting = (async () => {
+			try { await shared; seen.push("late") } finally { seen.push("finally") }
+		})();
+		release("ok");
+		await waiting`, nil)
+	var ev *EvalError
+	if !errors.As(err, &ev) || ev.Kind != ErrKindInterrupted || ev.Stuck || ctx.Err() != nil {
+		t.Fatalf("expected a scoped timeout during the observer, got %v", err)
+	}
+	got := mustEval(t, r, `
+		const result = await Promise.race([peer, sleep(25).then(() => "lost")]);
+		[result,...seen].join("|")`, nil)
+	if got.Value != "ok12" {
+		t.Fatalf("lost peer or late continuation: %v", got.Value)
+	}
 }

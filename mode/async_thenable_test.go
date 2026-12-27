@@ -174,3 +174,57 @@ func TestExitCannotDiscardPendingAdoption(t *testing.T) {
 		})
 	}
 }
+
+func TestSleepReactionAdoptionKeepsDeadline(t *testing.T) {
+	s, err := mode.New(mode.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	deadline := time.Now().Add(time.Minute)
+	ctx, cancel := context.WithDeadline(t.Context(), deadline)
+	defer cancel()
+	work := mode.NewSyncFunc("work", func(ctx context.Context, _ []any) (any, error) {
+		d, ok := ctx.Deadline()
+		return ok && d.Equal(deadline) && engine.IsBackgroundHostCall(ctx), nil
+	})
+	_, err = s.Submit(ctx, mode.Request{Code: `
+		const saved = sleep(5).then(() => ({then(resolve){resolve(inputs.work())}}));`,
+		Inputs: map[string]any{"work": work}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Submit(t.Context(), mode.Request{Code: "await saved", Timeout: time.Second})
+	if err != nil || got.Value != true || len(got.BackgroundLogs) != 0 {
+		t.Fatalf("lost timer deadline: %+v err=%v", got, err)
+	}
+}
+
+func TestBackgroundAwaitCannotBorrowSettlingTurn(t *testing.T) {
+	s, err := mode.New(mode.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	work := mode.NewSyncFunc("work", func(context.Context, []any) (any, error) {
+		t.Error("failed turn started work after a background await")
+		return "ran", nil
+	})
+	_, err = s.Submit(t.Context(), mode.Request{Code: `
+		let start, finish, ready;
+		const wait = new Promise(r=>{finish=r});
+		const started = new Promise(r=>{ready=r});
+		const saved = new Promise(r=>{start=r}).then(async () => {
+			ready();
+			await wait;
+			return {then(r) { try {r(inputs.work())} catch {r("blocked")} }}
+		});
+		throw Error("failed")`, Inputs: map[string]any{"work": work}})
+	if !errors.Is(err, mode.ErrRuntime) {
+		t.Fatal(err)
+	}
+	got, err := s.Submit(t.Context(), mode.Request{Code: `start(); await started; finish(); await saved`, Timeout: time.Second})
+	if err != nil || got.Value != "blocked" || len(got.BackgroundLogs) != 0 {
+		t.Fatalf("background await: value=%v err=%v logs=%v", got.Value, err, got.BackgroundLogs)
+	}
+}

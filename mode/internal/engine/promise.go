@@ -6,6 +6,99 @@ import (
 	"github.com/dop251/goja"
 )
 
+type asyncScopeFrame struct {
+	prevExec    asyncScope
+	prevRunning int64
+	scope       int64
+}
+
+type promiseSubscription struct {
+	asyncScope
+	observer bool
+}
+
+type loopAsyncTracker struct {
+	l *EventLoop
+}
+
+func (t *loopAsyncTracker) Grab() any {
+	l := t.l
+	scope := asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts}
+	l.mu.Lock()
+	if scope.hosts != nil && !l.isScopeCanceledLocked(scope.id) {
+		scope.hosts.reactions++
+		l.pendingReactions++
+	}
+	l.mu.Unlock()
+	sub := &promiseSubscription{asyncScope: scope}
+	l.lastSubscription = sub
+	return sub
+}
+
+func (t *loopAsyncTracker) Resumed(v any) {
+	t.l.pushAsyncScope(v.(*promiseSubscription))
+}
+
+func (t *loopAsyncTracker) Exited() {
+	t.l.popAsyncScope()
+}
+
+func (l *EventLoop) pushAsyncScope(sub *promiseSubscription) {
+	scope := sub.asyncScope
+	prevExec := l.execScope
+	// Thenable jobs queued by this reaction have no tracker callbacks.
+	// A peer can still be settling after its last subscription retires.
+	if prevExec.id != scope.id {
+		l.sharedBatch = true
+	}
+	l.execScope = scope
+	l.mu.Lock()
+	if scope.hosts != nil && scope.hosts.reactions > 0 {
+		scope.hosts.reactions--
+		l.pendingReactions--
+	}
+	prevRunning := l.runningScope
+	l.runningScope = scope.id
+	// The private observer only boxes a value or queues delivery. It
+	// checks cancellation itself. Interrupting its JS would discard every
+	// remaining job, including unrelated turns' reactions.
+	if sub.observer {
+		l.runningScope = 0
+	}
+	if prevRunning != l.runningScope {
+		l.releaseScopeInterruptsLocked(prevRunning)
+	}
+	l.mu.Unlock()
+	l.asyncStack = append(l.asyncStack, asyncScopeFrame{
+		prevExec:    prevExec,
+		prevRunning: prevRunning,
+		scope:       scope.id,
+	})
+}
+
+func (l *EventLoop) popAsyncScope() {
+	n := len(l.asyncStack)
+	if n == 0 {
+		return
+	}
+	top := l.asyncStack[n-1]
+	l.asyncStack[n-1] = asyncScopeFrame{}
+	l.asyncStack = l.asyncStack[:n-1]
+	l.execScope = top.prevExec
+	l.mu.Lock()
+	l.runningScope = top.prevRunning
+	if l.runningScope != top.scope {
+		l.releaseScopeInterruptsLocked(top.scope)
+		if l.selfInterruptedScope == top.scope {
+			l.selfInterruptedScope = 0
+			if len(l.activeInterrupts) == 0 && !l.closing && !l.closed {
+				l.vm.ClearInterrupt()
+			}
+		}
+	}
+	l.mu.Unlock()
+}
+
 // guardReaction wraps a bootstrap JS closure, never a user-supplied object.
 // goja drains a whole batch of Promise jobs together. An interrupt escaping
 // the reaction would discard both its siblings and the next batch, including
@@ -190,8 +283,9 @@ func (r *Runtime) gateAwait(vm *goja.Runtime, arg goja.Value, checksResume bool)
 		return r.privateAwaitPromise(r.loop.pendingPromise())
 	}
 	origin := r.loop.execScope
-	scope := r.getScope(origin.id)
-	if scope == nil || scope.outcomeSent.Load() {
+	// Detached callbacks still have a host lifetime. A later turn may
+	// settle their input and drain a returned thenable after tracker exit.
+	if origin.hosts == nil {
 		return arg
 	}
 	isolate := !checksResume || r.loop.mayShareBatch()
@@ -260,5 +354,9 @@ func (r *Runtime) gateAwait(vm *goja.Runtime, arg goja.Value, checksResume bool)
 	if immediateThrow != nil {
 		panic(immediateThrow)
 	}
+	// Native await registers last, after PromiseResolve and any user
+	// constructor getter. Mark only that subscription, never ones created
+	// by the getter, and never the eventual user continuation.
+	r.loop.lastSubscription.observer = true
 	return r.privateAwaitPromise(vm.ToValue(gated))
 }

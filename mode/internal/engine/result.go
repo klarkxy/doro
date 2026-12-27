@@ -410,6 +410,9 @@ func (s *jsonResultState) convertObject(obj *goja.Object, depth int) (any, bool)
 			}
 			out[k] = val
 		}
+		if s.samplePreviews && len(keys) != 0 {
+			s.sampler.rememberKeys(out, keys)
+		}
 		return out, true
 
 	default:
@@ -486,6 +489,7 @@ func (s *jsonResultState) redactValue(v any, redact func(string) string) any {
 		}
 		slices.Sort(keys)
 		var renamed map[string]any
+		var order *snapshotKeys
 		var suffix map[string]int
 		for i, k := range keys {
 			rk := redact(k)
@@ -496,6 +500,9 @@ func (s *jsonResultState) redactValue(v any, redact func(string) string) any {
 			if renamed == nil {
 				s.needsMarshal = true
 				renamed = make(map[string]any, len(x))
+				if s.samplePreviews {
+					order = s.sampler.moveKeys(x, renamed)
+				}
 				for _, prev := range keys[:i] {
 					renamed[prev] = x[prev]
 				}
@@ -512,6 +519,9 @@ func (s *jsonResultState) redactValue(v any, redact func(string) string) any {
 						break
 					}
 				}
+			}
+			if order != nil && rk != k {
+				order.renamed[k] = rk
 			}
 			renamed[rk] = s.redactValue(x[k], redact)
 		}

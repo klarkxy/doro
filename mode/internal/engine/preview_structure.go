@@ -2,7 +2,7 @@ package engine
 
 import (
 	"encoding/json"
-	"maps"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -57,10 +57,41 @@ type resultSampler struct {
 	texts     map[previewField]maskedText
 	numbers   map[previewNumber]any
 	ambiguous map[*goja.Object]map[string]bool
+	orders    map[reflect.Value]*snapshotKeys
 
 	// One whole-field conversion per sampler, never a mask shared across fields.
 	lastNative goja.String
 	lastUTF8   string
+}
+
+// Keep JS enumeration order per detached map, even for different snapshots
+// of the same object. Use original names for selection and only final names
+// for lookup and display, including collision suffixes.
+type snapshotKeys struct {
+	original []string
+	renamed  map[string]string
+}
+
+func (p *resultSampler) rememberKeys(obj map[string]any, keys []string) {
+	if p.orders == nil {
+		p.orders = make(map[reflect.Value]*snapshotKeys)
+	}
+	p.orders[reflect.ValueOf(obj)] = &snapshotKeys{original: keys}
+}
+
+func (p *resultSampler) moveKeys(from, to map[string]any) *snapshotKeys {
+	order := p.orders[reflect.ValueOf(from)]
+	delete(p.orders, reflect.ValueOf(from))
+	order.renamed = make(map[string]string)
+	p.orders[reflect.ValueOf(to)] = order
+	return order
+}
+
+func (s snapshotKeys) name(key string) string {
+	if masked, ok := s.renamed[key]; ok {
+		return masked
+	}
+	return key
 }
 
 type previewField struct {
@@ -229,7 +260,7 @@ func (p *resultSampler) container(obj *goja.Object, room, depth int) any {
 	case "Object":
 		if isPlainResultObject(obj, p.rt.objectProto) {
 			if keys, err := safeObjectKeys(obj); err == nil {
-				return p.object(obj, keys, room, depth)
+				return p.object(obj, snapshotKeys{original: keys}, room, depth)
 			}
 		}
 	}
@@ -331,14 +362,19 @@ func sampleKeys(keys []string, count int) []string {
 	return out
 }
 
-func (p *resultSampler) object(obj any, keys []string, room, depth int) any {
+func (p *resultSampler) object(obj any, fields snapshotKeys, room, depth int) any {
+	keys := fields.original
 	total := len(keys)
 	if depth == 0 {
 		p.coverage = PreviewCoverage{Kind: "object", Total: int64(total)}
 	}
 	selected := sampleKeys(keys, min(maxPreviewItems, max(4, room/128)))
 	out := make(map[string]any, len(selected))
-	var order []string
+	type member struct {
+		name       string
+		identifier bool
+	}
+	var order []member
 	if total == 0 {
 		return out
 	}
@@ -350,10 +386,11 @@ func (p *resultSampler) object(obj any, keys []string, room, depth int) any {
 	}
 	share := remaining / len(selected)
 	for _, k := range selected {
-		if len(k) > max(0, share)+previewRedactSlackBytes {
+		keyName := fields.name(k)
+		if len(keyName) > max(0, share)+previewRedactSlackBytes {
 			continue
 		}
-		name := k
+		name := keyName
 		if live, ok := obj.(*goja.Object); ok {
 			if p.ambiguousKey(live, k, keys) {
 				continue
@@ -370,7 +407,7 @@ func (p *resultSampler) object(obj any, keys []string, room, depth int) any {
 		key, _ := json.Marshal(string(encoded))
 		// The two outer quotes cancel the colon and comma allowance.
 		if budget := share - len(key); budget >= 1 {
-			value := p.field(obj, k, budget, depth+1)
+			value := p.field(obj, keyName, budget, depth+1)
 			if _, ok := encodeSample(value, budget); !ok {
 				if budget < minSampleBytes {
 					continue
@@ -378,7 +415,7 @@ func (p *resultSampler) object(obj any, keys []string, room, depth int) any {
 				value = "…"
 			}
 			out[name] = value
-			order = append(order, name)
+			order = append(order, member{name, k == "id" || k == "path"})
 		}
 	}
 	if depth == 0 {
@@ -399,12 +436,12 @@ func (p *resultSampler) object(obj any, keys []string, room, depth int) any {
 		}
 		drop := len(order) - 1
 		for i := drop; i >= 0; i-- {
-			if order[i] != "id" && order[i] != "path" {
+			if !order[i].identifier {
 				drop = i
 				break
 			}
 		}
-		delete(out, order[drop])
+		delete(out, order[drop].name)
 		order = slices.Delete(order, drop, drop+1)
 	}
 	if depth == 0 {
@@ -412,7 +449,7 @@ func (p *resultSampler) object(obj any, keys []string, room, depth int) any {
 		// A fully masked snapshot may contain only an oversized renamed
 		// key. Show it as preview text, never as a partial field name.
 		if _, detached := obj.(map[string]any); detached && total == 1 {
-			name := keys[0]
+			name := fields.name(keys[0])
 			hint := map[string]any{"omitted": 1, "keyPreview": sampleText(maskedText{first: name, last: name, whole: true}, room-32)}
 			if _, ok := encodeSample(hint, room); ok {
 				return hint
@@ -442,7 +479,10 @@ func (p *resultSampler) detached(value any, room, depth int) any {
 		}
 	case map[string]any:
 		if depth < maxPreviewDepth {
-			return p.object(v, slices.Sorted(maps.Keys(v)), room, depth)
+			if len(v) == 0 {
+				return v
+			}
+			return p.object(v, *p.orders[reflect.ValueOf(v)], room, depth)
 		}
 	default:
 		return value

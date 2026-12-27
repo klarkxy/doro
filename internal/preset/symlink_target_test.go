@@ -112,6 +112,71 @@ func TestSymlinkTargetParent(t *testing.T) {
 	}
 }
 
+func TestSymlinkTargetSiblingWorkspace(t *testing.T) {
+	parent := t.TempDir()
+	a, b := filepath.Join(parent, "ws-a"), filepath.Join(parent, "ws-b")
+	for _, dir := range []string{filepath.Join(a, "sub"), b, filepath.Join(parent, "outside")} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(b, "b.txt"), []byte("from B"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{
+		"direct":   "../ws-b/b.txt",
+		"steps":    "sub/../../ws-b/b.txt",
+		"via":      "sub/../sub",
+		"nested":   "via/../../ws-b/b.txt",
+		"new":      "sub/../../ws-b/new.txt",
+		"parent":   "sub/../..",
+		"detour":   "sub/../../outside/../ws-b/b.txt",
+		"out":      "../outside",
+		"indirect": "out/../ws-b/b.txt",
+		"after":    "sub/../../ws-b/out",
+	} {
+		if err := os.Symlink(target, filepath.Join(a, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("../outside", filepath.Join(b, "out")); err != nil {
+		t.Fatal(err)
+	}
+	opts := ApplyOptions{WorkDirs: []string{a, b}, ConfineWorkDir: true}
+	w, err := newWorkspace(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"direct", "steps", "nested"} {
+		checkSymlinkFile(t, a, name, "from B")
+		if got, err := w.fsRead(t.Context(), []any{name}); err != nil || got.(map[string]any)["content"] != "from B" {
+			t.Errorf("read %s: %v, %v", name, got, err)
+		}
+	}
+	for _, name := range []string{"parent", "parent/ws-b/b.txt", "detour", "indirect", "after"} {
+		if _, err := w.fsRead(t.Context(), []any{name}); !errors.Is(err, ErrPathGuardDenied) {
+			t.Errorf("read %s: expected confinement denial, got %v", name, err)
+		}
+	}
+	opts.PathGuard.ProtectedPaths = []string{"via"}
+	guarded, err := newWorkspace(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := guarded.fsRead(t.Context(), []any{"nested"}); !errors.Is(err, ErrPathGuardDenied) {
+		t.Errorf("protected link before sibling transition: %v", err)
+	}
+	if err := os.Rename(b, filepath.Join(parent, "original-b")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("outside", b); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := w.guard.ResolvePath("new", false); !errors.Is(err, ErrPathGuardDenied) {
+		t.Errorf("sibling root replaced by an outside link: %v", err)
+	}
+}
+
 func TestUnconfinedPrefixIsNotADirectory(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "plain")
 	if err := os.WriteFile(file, nil, 0600); err != nil {

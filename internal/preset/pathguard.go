@@ -772,8 +772,15 @@ func (g *PathGuard) walkConfinedLinks(candidate, rawPath string, unlinkOnly bool
 	cur := root
 	hops := 0
 	var hopPaths []string
+	// Count suffixes from the end so nested link expansion cannot move
+	// the boundary between a link target and its caller's path.
+	var linkEnds []int
 
+walk:
 	for len(remaining) > 0 {
+		for len(linkEnds) > 0 && len(remaining) <= linkEnds[len(linkEnds)-1] {
+			linkEnds = linkEnds[:len(linkEnds)-1]
+		}
 		part := remaining[0]
 		remaining = remaining[1:]
 		// A directory suffix adds no name to confine. Unlinking the link
@@ -786,6 +793,28 @@ func (g *PathGuard) walkConfinedLinks(candidate, rawPath string, unlinkOnly bool
 			return "", hopPaths, err
 		}
 		if _, ok := g.matchRoot(next); !ok {
+			// As with a leading "../sibling", switch directly between
+			// configured roots. Never probe the common parent or allow a
+			// caller's suffix to rescue a link ending outside the roots.
+			if part == ".." && len(linkEnds) > 0 && len(remaining) > linkEnds[len(linkEnds)-1] {
+				for _, sibling := range g.roots {
+					if sibling == cur || filepath.Dir(sibling) != next || filepath.Base(sibling) != remaining[0] {
+						continue
+					}
+					// A configured root replaced by a link is no longer a
+					// safe starting point, especially for a missing leaf.
+					info, err := os.Lstat(sibling)
+					if err != nil {
+						return "", hopPaths, fmt.Errorf("access path %q: %w", rawPath, errPathInspection)
+					}
+					if !info.IsDir() || info.Mode()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
+						break
+					}
+					hopPaths = append(hopPaths, sibling)
+					cur, remaining = sibling, remaining[1:]
+					continue walk
+				}
+			}
 			return "", nil, fmt.Errorf("%w: path %q escapes workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
 		}
 
@@ -856,6 +885,9 @@ func (g *PathGuard) walkConfinedLinks(candidate, rawPath string, unlinkOnly bool
 			}
 			cur = targetRoot
 			targetParts := splitPathComponents(targetRel)
+			if len(tail) > 0 && len(g.roots) > 1 {
+				linkEnds = append(linkEnds, len(remaining))
+			}
 			targetParts = append(targetParts, tail...)
 			remaining = append(targetParts, remaining...)
 			continue

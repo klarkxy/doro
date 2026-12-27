@@ -164,7 +164,8 @@ func (o ApplyOptions) EffectiveWorkDirs() []string {
 }
 
 // RegisterCleanup registers a cleanup callback to be invoked when BuildResult.Close is called.
-// Cleanups run in reverse registration order (LIFO).
+// Cleanups run in reverse registration order (LIFO). A later Close retries
+// only callbacks that returned an error.
 func (o *ApplyOptions) RegisterCleanup(fn func() error) {
 	if o == nil || fn == nil || o.onClose == nil {
 		return
@@ -212,8 +213,8 @@ type BuildResult struct {
 	Presets  []Info
 	Modules  []string
 
-	closeOnce sync.Once
-	cleanups  []func() error
+	closeMu  sync.Mutex
+	cleanups []func() error
 }
 
 // Close releases any resources registered by applied presets in reverse order.
@@ -222,14 +223,19 @@ func (r *BuildResult) Close() error {
 	if r == nil {
 		return nil
 	}
+	r.closeMu.Lock()
+	defer r.closeMu.Unlock()
 	var errs []error
-	r.closeOnce.Do(func() {
-		for i := len(r.cleanups) - 1; i >= 0; i-- {
-			if err := r.cleanups[i](); err != nil {
-				errs = append(errs, err)
-			}
+	for i := len(r.cleanups) - 1; i >= 0; i-- {
+		if r.cleanups[i] == nil {
+			continue
 		}
-	})
+		if err := r.cleanups[i](); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		r.cleanups[i] = nil
+	}
 	return errors.Join(errs...)
 }
 

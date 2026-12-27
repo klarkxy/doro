@@ -3,9 +3,12 @@
 package preset
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -113,5 +116,107 @@ func TestUnconfinedPrefixIsNotADirectory(t *testing.T) {
 	path := filepath.Join(file, "child")
 	if _, _, err := (&PathGuard{}).resolveLinksUnconfinedWithHops(path, path); !errors.Is(err, syscall.ENOTDIR) {
 		t.Fatalf("non-directory prefix: got %v, want ENOTDIR", err)
+	}
+}
+
+func TestSymlinkTargetSearchPermission(t *testing.T) {
+	for _, confined := range []bool{false, true} {
+		t.Run(fmt.Sprintf("confined=%t", confined), func(t *testing.T) {
+			root := t.TempDir()
+			locked := filepath.Join(root, "real", "locked")
+			if err := os.MkdirAll(locked, 0700); err != nil {
+				t.Fatal(err)
+			}
+			for _, dir := range []string{"src", "real/sub"} {
+				if err := os.Mkdir(filepath.Join(root, dir), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, name := range []string{"note", "real/note", "real/sub/child", "src/a.txt"} {
+				if err := os.WriteFile(filepath.Join(root, name), []byte("original"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for name, target := range map[string]string{
+				"via":       "real/locked",
+				"src/b.txt": "../via/../note",
+				"parent":    root + "/real/locked/../sub",
+			} {
+				if err := os.Symlink(target, filepath.Join(root, name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Chmod(locked, 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := os.Chmod(locked, 0700); err != nil {
+					t.Error(err)
+				}
+			})
+			if _, err := os.Stat(filepath.Join(root, "src/b.txt")); err == nil {
+				t.Skip("process can search a directory without execute permission")
+			} else if !errors.Is(err, os.ErrPermission) {
+				t.Fatal(err)
+			}
+
+			opts := ApplyOptions{WorkDir: root, ConfineWorkDir: confined, TrustMode: true}
+			w, err := newWorkspace(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := t.Context()
+			for _, op := range []struct {
+				name string
+				call func(context.Context, []any) (any, error)
+				args []any
+			}{
+				{"stat", w.fsStat, []any{"src/b.txt"}},
+				{"edit", w.fsEdit, []any{"src/b.txt", "original", "edited"}},
+				{"write", w.fsWrite, []any{"src/b.txt", "written"}},
+				{"remove", w.fsRemove, []any{"parent/child"}},
+			} {
+				_, err := op.call(ctx, op.args)
+				if !errors.Is(err, errPathInspection) || !errors.Is(err, os.ErrPermission) || strings.Contains(err.Error(), root) {
+					t.Errorf("%s: expected a redacted permission error, got %v", op.name, err)
+				}
+			}
+			for _, name := range []string{"note", "real/note", "real/sub/child"} {
+				checkSymlinkFile(t, root, name, "original")
+			}
+
+			s, closeSession := buildCodingSessionWithOpts(t, opts)
+			defer closeSession()
+			res := submitFS(t, s, `
+				const fs = require("fs");
+				const opts = {maxEntries: 1};
+				const list = await fs.list("src", opts);
+				const glob = await fs.glob("*.txt", {...opts, cwd:"src"});
+				return list[0].name === "a.txt" && glob[0] === "a.txt" &&
+					[list, glob].every(page => page.length === 1 && !page.complete &&
+						page.truncated === null && page.nextOffset === null && page.truncatedReason === "ioError");
+			`)
+			if res.Value != true || len(res.SourceWarnings) != 2 {
+				t.Errorf("unverified link changed page boundaries: %+v", res)
+			}
+
+			// Search permission suffices; the directory need not be readable.
+			if err := os.Chmod(locked, 0100); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.fsWrite(ctx, []any{"src/b.txt", "allowed"}); err != nil {
+				t.Fatal(err)
+			}
+			checkSymlinkFile(t, root, "real/note", "allowed")
+			checkSymlinkFile(t, root, "note", "original")
+		})
+	}
+}
+
+func checkSymlinkFile(t *testing.T, root, name, want string) {
+	t.Helper()
+	got, err := os.ReadFile(filepath.Join(root, name))
+	if err != nil || string(got) != want {
+		t.Errorf("read %s = %q, %v, want %q", name, got, err, want)
 	}
 }

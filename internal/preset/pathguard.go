@@ -734,7 +734,10 @@ func (g *PathGuard) resolveLinksWithinRootsWithHops(candidate, rawPath string) (
 	for len(remaining) > 0 {
 		part := remaining[0]
 		remaining = remaining[1:]
-		next := filepath.Join(cur, part)
+		next, err := joinLinkComponent(cur, part, rawPath)
+		if err != nil {
+			return "", hopPaths, err
+		}
 		if _, ok := g.matchRoot(next); !ok {
 			return "", nil, fmt.Errorf("%w: path %q escapes workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
 		}
@@ -829,7 +832,10 @@ func (g *PathGuard) resolveLinksUnconfinedWithHops(candidate, rawPath string) (s
 	for len(remaining) > 0 {
 		part := remaining[0]
 		remaining = remaining[1:]
-		next := filepath.Join(cur, part)
+		next, err := joinLinkComponent(cur, part, rawPath)
+		if err != nil {
+			return "", hopPaths, err
+		}
 
 		linfo, err := os.Lstat(next)
 		if err != nil {
@@ -881,6 +887,21 @@ func (g *PathGuard) resolveLinksUnconfinedWithHops(candidate, rawPath string) (s
 		cur = resolved
 	}
 	return cur, hopPaths, nil
+}
+
+// A directory can be visible to Lstat without being searchable. On POSIX,
+// ask the kernel to look up "." in it before Join discards the parent step.
+// This also respects ACLs and does not require permission to list the directory.
+func joinLinkComponent(dir, part, rawPath string) (string, error) {
+	if runtime.GOOS != "windows" && part == ".." {
+		if _, err := os.Stat(dir + "/."); err != nil {
+			if errors.Is(err, syscall.EACCES) {
+				return "", fmt.Errorf("access path %q: %w: %w", rawPath, errPathInspection, syscall.EACCES)
+			}
+			return "", fmt.Errorf("access path %q: %w", rawPath, errPathInspection)
+		}
+	}
+	return filepath.Join(dir, part), nil
 }
 
 // splitLinkTarget separates the part safe to clean from parent steps that must

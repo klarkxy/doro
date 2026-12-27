@@ -10,7 +10,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"syscall"
 
 	"github.com/klarkxy/doro/mode"
 )
@@ -165,7 +164,7 @@ func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat str
 			page.unknown = "ioError"
 			return nil
 		}
-		if errors.Is(err, syscall.ENOTDIR) {
+		if missingEntryTarget(err) {
 			return nil
 		}
 		if err != nil {
@@ -190,7 +189,7 @@ func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat str
 
 	info, statErr := os.Stat(walkRoot)
 	if statErr != nil {
-		if !os.IsNotExist(statErr) && !errors.Is(statErr, syscall.ENOTDIR) {
+		if !missingEntryTarget(statErr) {
 			page.unknown = "ioError"
 		}
 		return nil

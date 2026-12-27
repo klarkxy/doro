@@ -91,6 +91,7 @@ type Window struct {
 
 	mu             sync.RWMutex
 	sessionID      string
+	activeModules  []string
 	vmGeneration   int
 	sess           *mode.Session
 	noModelNoticed bool
@@ -220,9 +221,9 @@ func New(cfg Config) (*Window, error) {
 	return w, nil
 }
 
-func (w *Window) windowModuleExports() map[string]any {
+func (w *Window) windowModuleExports(native []string) map[string]any {
 	exports := map[string]any{
-		"session": w.buildSessionExports(),
+		"session": w.buildSessionExports(native),
 		"user":    w.buildUserExports(),
 	}
 	if w.doro != nil {
@@ -231,7 +232,7 @@ func (w *Window) windowModuleExports() map[string]any {
 	return exports
 }
 
-func (w *Window) createBootstrappedSession(baseOpts mode.Options) (*mode.Session, error) {
+func (w *Window) createBootstrappedSession(baseOpts mode.Options, catalog windowCatalog) (*mode.Session, error) {
 	opts := baseOpts
 	if !slices.Contains(opts.ReentrantActors, w.user.Name()) {
 		opts.ReentrantActors = append(slices.Clone(opts.ReentrantActors), w.user.Name())
@@ -254,9 +255,10 @@ func (w *Window) createBootstrappedSession(baseOpts mode.Options) (*mode.Session
 		}
 	}
 	opts.Modules = &windowOverlayRegistry{
-		base:    opts.Modules,
-		name:    internalWindowModuleName,
-		exports: w.windowModuleExports(),
+		windowCatalog: catalog,
+		base:          opts.Modules,
+		name:          internalWindowModuleName,
+		exports:       w.windowModuleExports(catalog.native),
 	}
 
 	sess, err := mode.New(opts)
@@ -322,7 +324,20 @@ func (w *Window) isInternalSubmitActive() bool {
 }
 
 func (w *Window) initStandaloneSession(incrementGen bool) error {
-	sess, err := w.createBootstrappedSession(w.cfg.ModeOptions)
+	catalog := newWindowCatalog(w.cfg.ModeOptions)
+	// Keep display-only configuration for standalone hosts without a registry.
+	// When a registry exists, its public listing is authoritative, even if empty.
+	if w.cfg.ModeOptions.Modules == nil {
+		for _, name := range w.cfg.RegisteredModules {
+			info := mode.ModuleInfo{Name: name, Kind: "native"}
+			if _, visible := mode.VisibleModuleID(info, w.cfg.ModeOptions.Redact); visible && name != internalWindowModuleName && name != internalWindowDoroModuleName {
+				catalog.native = append(catalog.native, name)
+			}
+		}
+		slices.Sort(catalog.native)
+		catalog.native = slices.Compact(catalog.native)
+	}
+	sess, err := w.createBootstrappedSession(w.cfg.ModeOptions, catalog)
 	if err != nil {
 		return err
 	}
@@ -335,6 +350,7 @@ func (w *Window) initStandaloneSession(incrementGen bool) error {
 	}
 	old := w.sess
 	w.sess = sess
+	w.activeModules = catalog.native
 	if w.sessionID == "" {
 		w.sessionID = sess.ID()
 	}
@@ -1435,6 +1451,7 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 }
 
 type windowOverlayRegistry struct {
+	windowCatalog
 	base    mode.ModuleRegistry
 	name    string
 	exports map[string]any

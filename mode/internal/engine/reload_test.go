@@ -210,18 +210,22 @@ func TestReloadHelpAvoidsLazyErrorStack(t *testing.T) {
 
 func TestReloadRetainedLocalRequireHelp(t *testing.T) {
 	files := reloadFiles{"pkg/index.js": `module.exports = require`, "pkg/data.json": `42`}
-	r := reloadRuntime(t, modules.NewStaticRegistry(files), modules.Limits{})
+	reg := modules.NewStaticRegistry(files)
+	if err := reg.RegisterNative("public", nil); err != nil {
+		t.Fatal(err)
+	}
+	r := reloadRuntime(t, reg, modules.Limits{})
 	permanent := len(r.nativeHostDocs)
 	got := mustEval(t, r, `
 		const old = require("pkg")
-		const functions = [old, old.list, old.available, old.reload]
+		const functions = [old, old.list, old.available, old.reload, old.resolve]
 		const docs = functions.map(fn => help(fn))
 		WeakMap.prototype.get = WeakMap.prototype.set = () => { throw Error("modified WeakMap") }
 		for (let i = 0; i < 5; i++) require.reload("pkg")
 		const fresh = require("pkg")
 		old !== fresh && old("./data") === 42 && old.reload("./data") === 42 &&
 			docs.every((doc, i) => doc.startsWith("require") && help(functions[i]) === doc) &&
-			help(fresh.reload) === docs[3]
+			help(fresh.reload) === docs[3] && help(fresh.resolve) === docs[4] && old.resolve("public") === "module:public:public" && fresh.resolve("public") === old.resolve("public")
 	`, nil)
 	if got.Value != true {
 		t.Fatal("retained local require functions lost their behavior or help")
@@ -257,6 +261,6 @@ func TestReloadPromiseCallbackObservesPublishedCache(t *testing.T) {
 		observed === fresh && fresh === require("a") && fresh !== old
 	`, nil)
 	if got.Value != true || len(r.modLoader.cycles) != 0 {
-		t.Fatal("a queued microtask ran before commit")
+		t.Fatalf("a queued microtask ran before commit: %v, cycles=%v, after=%v", got.Value, r.modLoader.cycles, mustEval(t, r, `[observed.version,fresh.version,require("a").version,old.version, observed === fresh, fresh === require("a")]`, nil).Value)
 	}
 }

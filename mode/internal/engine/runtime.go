@@ -256,6 +256,9 @@ type Runtime struct {
 	inputHostOrder []*goja.Object
 	modDocs        map[*goja.Object]moduleDoc
 
+	// Only initial, trusted bootstraps can publish shortcut identities.
+	bootstrapGlobals map[string]*goja.Object
+
 	unavailableCaps     map[string]string
 	unavailableCapsList []UnavailableCapability
 	misuseHints         []MisuseHint

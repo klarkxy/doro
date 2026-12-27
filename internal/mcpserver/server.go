@@ -345,11 +345,6 @@ func New(cfg Config) (server *Server, err error) {
 		hasLocalModules = true
 	}
 
-	var virtualModules []string
-	if local, ok := reg.(*mode.StaticRegistry); hasLocalModules && ok {
-		virtualModules = local.ListSourcePackages()
-	}
-
 	ns := strings.TrimSpace(cfg.Namespace)
 	if ns == "" && len(cfg.WorkDirs) > 0 {
 		ns = host.NamespaceForWorkspaces(cfg.WorkDirs...)
@@ -471,14 +466,23 @@ func New(cfg Config) (server *Server, err error) {
 		destroyedReason: make(map[host.SessionKey]string),
 	}
 
-	var summary string
-	toolDesc, serverInstructions := describeMCPCapabilities(reg, hasLocalModules, virtualModules, cfg.Presets, cfg.MCPServerNames)
+	var toolDesc, serverInstructions, summary string
 	if cfg.ModuleFactory != nil {
 		// The factory replaces the startup registry. It may vary by session.
-		toolDesc, serverInstructions = describeMCPCapabilities(nil, false, nil, nil, nil)
+		toolDesc, serverInstructions = describeMCPCapabilities(nil, false, nil, nil)
 		summary = "Capabilities vary by window. Use help.search(query)."
 	} else {
-		summary = preset.CapabilitySummaryWithBudget(reg, redact, cfg.MaxSummaryBytes)
+		var native, packages []string
+		summary, native, packages = preset.StartupCatalogWithBudget(reg, redact, cfg.MaxSummaryBytes)
+		var local []string
+		if sr, ok := reg.(*mode.StaticRegistry); hasLocalModules && ok {
+			for _, name := range sr.ListSourcePackages() {
+				if _, visible := slices.BinarySearch(packages, name); visible {
+					local = append(local, name)
+				}
+			}
+		}
+		toolDesc, serverInstructions = describeMCPCapabilities(native, hasLocalModules, local, cfg.Presets)
 	}
 	toolDesc, serverInstructions = redactMCPDescriptions(toolDesc, serverInstructions, summary, cfg.MaxSummaryBytes, redact)
 
@@ -523,21 +527,16 @@ func redactMCPDescriptions(description, instructions, summary string, budget int
 	return desc, inst
 }
 
-func describeMCPCapabilities(reg mode.ModuleRegistry, hasModulesDir bool, virtualModules, presets, mcpServerNames []string) (toolDesc, serverInstructions string) {
-	var native []string
-	if reg != nil {
-		native = reg.ListNative()
-	}
-
+func describeMCPCapabilities(native []string, hasModulesDir bool, virtualModules, presets []string) (toolDesc, serverInstructions string) {
 	var mountParts []string
-	if len(presets) > 0 && reg != nil {
+	if len(presets) > 0 {
 		var verifiedPresets []string
 		for _, p := range presets {
 			name := strings.TrimSpace(p)
 			if name == "" || slices.Contains(verifiedPresets, name) {
 				continue
 			}
-			if _, ok := reg.LookupNative(name); ok {
+			if _, ok := slices.BinarySearch(native, name); ok {
 				verifiedPresets = append(verifiedPresets, name)
 			}
 		}
@@ -549,26 +548,15 @@ func describeMCPCapabilities(reg mode.ModuleRegistry, hasModulesDir bool, virtua
 	if len(native) > 0 {
 		mountParts = append(mountParts, fmt.Sprintf("mounted modules (%s)", strings.Join(native, ", ")))
 	}
-	if reg != nil {
-		var verifiedMCP []string
-		for _, name := range mcpServerNames {
-			n := strings.TrimSpace(name)
-			if n == "" {
-				continue
-			}
-			if _, ok := reg.LookupNative("mcp/" + n); ok && !slices.Contains(verifiedMCP, n) {
-				verifiedMCP = append(verifiedMCP, n)
-			}
+	// Only mounted mcp/<name> modules represent configured services.
+	var verifiedMCP []string
+	for _, modName := range native {
+		if name, ok := strings.CutPrefix(modName, "mcp/"); ok && name != "" {
+			verifiedMCP = append(verifiedMCP, name)
 		}
-		for _, modName := range native {
-			if srvName, ok := strings.CutPrefix(modName, "mcp/"); ok && srvName != "" && !slices.Contains(verifiedMCP, srvName) {
-				verifiedMCP = append(verifiedMCP, srvName)
-			}
-		}
-		if len(verifiedMCP) > 0 {
-			slices.Sort(verifiedMCP)
-			mountParts = append(mountParts, fmt.Sprintf("downstream MCP servers (%s)", strings.Join(verifiedMCP, ", ")))
-		}
+	}
+	if len(verifiedMCP) > 0 {
+		mountParts = append(mountParts, fmt.Sprintf("downstream MCP servers (%s)", strings.Join(verifiedMCP, ", ")))
 	}
 	if hasModulesDir {
 		if len(virtualModules) > 0 {

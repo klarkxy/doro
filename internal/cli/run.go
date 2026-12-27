@@ -58,6 +58,13 @@ func (o *runUserOverlayRegistry) LookupNative(name string) (*mode.NativeModule, 
 	return nil, false
 }
 
+func (o *runUserOverlayRegistry) CatalogNativeSource(owner mode.ModuleRegistry, name string) mode.ModuleRegistry {
+	if owner != o || name == internalRunUserModuleName {
+		return nil
+	}
+	return o.base
+}
+
 func (o *runUserOverlayRegistry) UnwrapModuleSources() mode.ModuleRegistry { return o.base }
 
 func (o *runUserOverlayRegistry) LoadSourceWithOrigin(virtualPath string) ([]byte, string, error) {
@@ -81,22 +88,11 @@ func (o *runUserOverlayRegistry) ListNative() []string {
 }
 
 func (o *runUserOverlayRegistry) ListAvailable() []mode.ModuleInfo {
-	if o.base == nil {
-		return nil
-	}
-	if al, ok := o.base.(mode.AvailableLister); ok {
-		return al.ListAvailable()
-	}
-	names := o.ListNative()
-	out := make([]mode.ModuleInfo, 0, len(names))
-	for _, name := range names {
-		desc := ""
-		if nm, ok := o.base.LookupNative(name); ok && nm != nil {
-			desc = nm.Description
-		}
-		out = append(out, mode.ModuleInfo{Name: name, Kind: "native", Description: desc})
-	}
-	return out
+	// The bootstrap participant is private even if the base published a
+	// module with the same name. Resolution always selects the overlay.
+	return slices.DeleteFunc(mode.ModuleCandidates(o.base), func(info mode.ModuleInfo) bool {
+		return info.Name == internalRunUserModuleName
+	})
 }
 
 func buildRunUserExports() map[string]any {

@@ -3,6 +3,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"path"
 	"slices"
 	"strings"
@@ -25,6 +26,7 @@ type cjsModule struct {
 	id          string
 	packageRoot string
 	moduleObj   *goja.Object
+	native      *modules.NativeModule // registration bound to this instance
 	loaded      bool
 	origin      string
 	sourceBytes int
@@ -39,21 +41,23 @@ type moduleLoader struct {
 	reg                modules.Registry
 	limits             modules.Limits
 	cachedAvailable    []modules.ModuleInfo
+	cachedNativeCount  int
+	catalogClipped     bool
 	cachedPackages     []modules.ModuleInfo
 	hasCachedAvailable bool
+	discoveryHints     catalogHints
 	loading            []string
 	moduleCache
 	reload *reloadAttempt
 }
 
 type moduleCache struct {
-	cache          map[string]*cjsModule
-	loadedPackages map[string]string
-	resolvedIDs    map[resolveKey]string
-	pendingIDs     map[resolveKey][]string // reentrant reads in completion order
-	cycles         [][]string
-	loadedCount    int
-	totalBytes     int
+	cache       map[string]*cjsModule
+	resolvedIDs map[resolveKey]string
+	pendingIDs  map[resolveKey][]string // reentrant reads in completion order
+	cycles      [][]string
+	loadedCount int
+	totalBytes  int
 }
 
 func newModuleLoader(rt *Runtime, reg modules.Registry, limits modules.Limits, precomputedAvailable []modules.ModuleInfo) *moduleLoader {
@@ -63,20 +67,44 @@ func newModuleLoader(rt *Runtime, reg modules.Registry, limits modules.Limits, p
 			pkgs = append(pkgs, info)
 		}
 	}
-	return &moduleLoader{
+	m := &moduleLoader{
 		rt:                 rt,
 		reg:                reg,
 		limits:             limits.Normalize(),
-		cachedAvailable:    precomputedAvailable,
+		cachedNativeCount:  len(precomputedAvailable) - len(pkgs),
 		cachedPackages:     pkgs,
 		hasCachedAvailable: true,
 		moduleCache: moduleCache{
-			cache:          make(map[string]*cjsModule),
-			loadedPackages: make(map[string]string),
-			resolvedIDs:    make(map[resolveKey]string),
-			pendingIDs:     make(map[resolveKey][]string),
+			cache:       make(map[string]*cjsModule),
+			resolvedIDs: make(map[resolveKey]string),
+			pendingIDs:  make(map[resolveKey][]string),
 		},
 	}
+	m.cachedAvailable = m.windowInfos(precomputedAvailable)
+	return m
+}
+
+// Filter owned snapshots before sorting or comparing adjacent names on the
+// loop. Keep the full native count so filtered names do not force refreshes.
+func (m *moduleLoader) windowInfos(infos []modules.ModuleInfo) []modules.ModuleInfo {
+	visible := slices.DeleteFunc(infos, func(info modules.ModuleInfo) bool { return len(info.Name) > 384 })
+	m.catalogClipped = len(visible) != len(infos)
+	return visible
+}
+
+// ModuleCandidates returns an owned public listing for overlays. Unlike
+// the VM's name snapshot, the listing needs standalone descriptions even
+// when the base registry only implements ListNative.
+func ModuleCandidates(reg modules.Registry) []modules.ModuleInfo {
+	infos := snapshotAvailableModules(reg)
+	if _, listed := reg.(modules.AvailableLister); !listed {
+		for i := range infos {
+			if mod, ok := reg.LookupNative(infos[i].Name); ok && mod != nil {
+				infos[i].Description = mod.Description
+			}
+		}
+	}
+	return infos
 }
 
 func snapshotAvailableModules(reg modules.Registry) []modules.ModuleInfo {
@@ -87,22 +115,16 @@ func snapshotAvailableModules(reg modules.Registry) []modules.ModuleInfo {
 		return sr.ListAvailable() // Already detached, including help and member maps.
 	}
 	if al, ok := reg.(modules.AvailableLister); ok {
-		return modules.SnapshotListing(al.ListAvailable())
+		return sortedRegistryInfos(reg, modules.SnapshotListing(al.ListAvailable()))
 	}
+	// ListNative publishes names only. Select the description together
+	// with the effective registration, which can change before first use.
 	native := reg.ListNative()
 	out := make([]modules.ModuleInfo, 0, len(native))
 	for _, name := range native {
-		desc := ""
-		if nm, ok := reg.LookupNative(name); ok && nm != nil {
-			desc = nm.Description
-		}
-		out = append(out, modules.ModuleInfo{
-			Name:        name,
-			Kind:        "native",
-			Description: desc,
-		})
+		out = append(out, modules.ModuleInfo{Name: name, Kind: "native"})
 	}
-	return out
+	return sortedModuleInfos(out)
 }
 
 func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja.Value {
@@ -149,8 +171,8 @@ func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja
 		panic(err)
 	}
 	methods := wrapped.ToObject(vm)
-	req := builtin("require(name)", "Load a registered module in this window. See require.available(), require.list() and require.reload(name)", methods.Get("require"))
-	list := builtin("require.list()", "Return sorted IDs of modules currently loaded in this window",
+	req := builtin("require(name)", "Load a registered module in this window. See require.available(), require.resolve(name) for a help ID, require.list() and require.reload(name)", methods.Get("require"))
+	list := builtin("require.list()", "Return sorted loaded IDs (public native names and virtual CommonJS paths). Use require.resolve(name) for a help ID.",
 		func(goja.FunctionCall) goja.Value {
 			loaded := m.listLoaded()
 			elems := make([]any, len(loaded))
@@ -159,12 +181,11 @@ func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja
 			}
 			return vm.NewArray(elems...)
 		})
-	available := builtin("require.available()", "Return sorted names of modules available to require() in this window",
+	available := builtin("require.available()", "List visible module names without loading them. Packages reflect the VM startup snapshot.",
 		func(goja.FunctionCall) goja.Value {
-			avail := m.listAvailableInfos()
-			elems := make([]any, len(avail))
-			for i, info := range avail {
-				elems[i] = info.Name
+			var elems []any
+			for info := range m.visibleModules {
+				elems = append(elems, info.Name)
 			}
 			return vm.NewArray(elems...)
 		})
@@ -172,6 +193,7 @@ func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja
 	_ = req.DefineDataProperty("list", list, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
 	_ = req.DefineDataProperty("available", available, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
 	_ = req.DefineDataProperty("reload", reload, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
+	m.installResolve(vm, req, parent != nil)
 	return req
 }
 
@@ -186,8 +208,16 @@ func (m *moduleLoader) listLoaded() []string {
 	cache := m.visibleCache().cache
 	ids := make([]string, 0, len(cache))
 	for id, entry := range cache {
-		if entry != nil && entry.loaded {
-			ids = append(ids, strings.TrimPrefix(id, "native:"))
+		if entry == nil || !entry.loaded {
+			continue
+		}
+		if name, native := strings.CutPrefix(id, "native:"); native {
+			if m.visibleKind(name) == "native" {
+				ids = append(ids, name)
+			}
+		} else if m.rt.redact == nil || m.rt.redact(id) == id {
+			// Loaded virtual files may have no top-level package entry.
+			ids = append(ids, id)
 		}
 	}
 	slices.Sort(ids)
@@ -196,27 +226,24 @@ func (m *moduleLoader) listLoaded() []string {
 
 func (m *moduleLoader) lookupLoadedPackage(name string) (*cjsModule, bool) {
 	visible := m.visibleCache()
-	// A package's internal helper can finish loading before its entry point.
-	// Prefer the binding the window actually obtained with require(name).
-	id, ok := visible.resolvedIDs[resolveKey{spec: name}]
-	if !ok {
-		id = visible.loadedPackages[name]
-	}
-	entry, ok := visible.cache[id]
-	if !ok || entry == nil || !entry.loaded {
-		return nil, false
-	}
-	return entry, true
+	// A subpath and a dependency inside another package can share this
+	// name. Only the exact top-level require identifies the public exports.
+	entry := visible.cache[visible.resolvedIDs[resolveKey{spec: name}]]
+	return entry, entry != nil && entry.loaded && entry.native == nil
 }
 
 func (m *moduleLoader) availableStatus(info modules.ModuleInfo) string {
 	visible := m.visibleCache()
-	id := info.Name
-	if info.Kind == "native" {
-		id = "native:" + info.Name
-	} else if info.Help != nil {
-		// A nested dependency or another file in this package may have
-		// populated loadedPackages first. Only trust the documented entry.
+	id := "native:" + info.Name
+	if info.Kind != "native" {
+		if info.Help == nil {
+			if m.resolvedPackage(info.Name) {
+				return "loaded"
+			}
+			return ""
+		}
+		// An alias may reach the verified entry before the top-level name.
+		// A different file or registration cannot inherit its documentation.
 		id = modules.HelpEntryID(info.Help)
 		actual := visible.resolvedIDs[resolveKey{spec: info.Name}]
 		if id == "" || (actual != "" && actual != id) {
@@ -225,8 +252,6 @@ func (m *moduleLoader) availableStatus(info modules.ModuleInfo) string {
 		if entry := visible.cache[id]; entry != nil && entry.loaded && !modules.SameHelpEntry(entry.packageHelp, info.Help) {
 			return "startup snapshot only"
 		}
-	} else if _, ok := m.lookupLoadedPackage(info.Name); ok {
-		return "loaded"
 	}
 	if entry := visible.cache[id]; entry != nil && entry.loaded {
 		return "loaded"
@@ -234,39 +259,25 @@ func (m *moduleLoader) availableStatus(info modules.ModuleInfo) string {
 	return ""
 }
 
-func (m *moduleLoader) listAvailableInfos() []modules.ModuleInfo {
-	// For in-memory *modules.StaticRegistry, combine live in-memory native registrations
-	// (no external I/O) with the off-loop precomputed virtual package list so post-New
-	// RegisterNative* calls stay consistent across require(), help(), and require.available().
+func (m *moduleLoader) availableInfos(scope *evalScope) []modules.ModuleInfo {
+	if scope.catalogCanceled() {
+		return nil
+	}
+	// Only a direct StaticRegistry advertises live native registrations.
+	// Package visibility remains the off-loop startup snapshot.
 	if sr, ok := m.reg.(*modules.StaticRegistry); ok && sr != nil {
-		seen := make(map[string]modules.ModuleInfo, len(m.cachedPackages)+8)
-		for _, pkg := range m.cachedPackages {
-			seen[pkg.Name] = pkg
+		out := modules.NativeCatalogInfo(sr, scope.catalogCanceled)
+		// Keep both candidates. A top-level package may still be initializing
+		// when a new native name triggers this refresh. Resolve the winner
+		// at use time, just as for public listings from wrappers.
+		if scope.catalogCanceled() {
+			return nil
 		}
-		for _, name := range sr.ListNative() {
-			desc := ""
-			if nm, ok := modules.ReadOnlyNative(sr, name); ok && nm != nil {
-				desc = nm.Description
-			}
-			seen[name] = modules.ModuleInfo{
-				Name:        name,
-				Kind:        "native",
-				Description: desc,
-			}
-		}
-		out := make([]modules.ModuleInfo, 0, len(seen))
-		for _, info := range seen {
-			out = append(out, info)
-		}
-		slices.SortFunc(out, func(a, b modules.ModuleInfo) int {
-			return strings.Compare(a.Name, b.Name)
-		})
-		return out
+		out = append(out, m.cachedPackages...)
+		return sortedModuleInfos(m.windowInfos(out))
 	}
 	if m.hasCachedAvailable {
-		out := make([]modules.ModuleInfo, len(m.cachedAvailable))
-		copy(out, m.cachedAvailable)
-		return out
+		return m.cachedAvailable
 	}
 	return snapshotAvailableModules(m.reg)
 }
@@ -274,89 +285,20 @@ func (m *moduleLoader) listAvailableInfos() []modules.ModuleInfo {
 // Hints follow the same visible list as help.search. A loaded module or
 // private overlay may be resolvable without being advertised by the host.
 func (m *moduleLoader) visibleKind(name string) string {
-	if m != nil && modules.ValidCatalogName(name) {
-		for _, info := range m.listAvailableInfos() {
-			if info.Name == name {
-				return info.Kind
-			}
+	if m != nil {
+		if info, _, ok := m.catalogModule(name); ok {
+			return info.Kind
 		}
 	}
 	return ""
 }
 
 func (m *moduleLoader) visibleFunction(module, member string) *HostFunc {
-	if m.visibleKind(module) != "native" {
-		return nil
-	}
-	mod, ok := m.reg.LookupNative(module)
+	_, mod, ok := m.catalogModule(module)
 	if !ok || mod == nil {
 		return nil
 	}
-	switch fn := mod.Exports[member].(type) {
-	case *HostFunc:
-		return fn
-	case HostFunc:
-		return &fn
-	}
-	return nil
-}
-
-func extractPackageNameFromPath(id, pkgRoot string) string {
-	const marker = "/node_modules/"
-	// When pkgRoot is known (directory package), preserve exact directory name
-	// without stripping .js/.json/.cjs (a package directory may legally be named "foo.js").
-	if pkgRoot != "" {
-		if idx := strings.LastIndex(pkgRoot, marker); idx >= 0 {
-			rest := strings.TrimSuffix(pkgRoot[idx+len(marker):], "/")
-			if rest != "" {
-				if strings.HasPrefix(rest, "@") {
-					parts := strings.SplitN(rest, "/", 3)
-					if len(parts) >= 2 {
-						return parts[0] + "/" + parts[1]
-					}
-				} else {
-					parts := strings.SplitN(rest, "/", 2)
-					if len(parts) >= 1 && parts[0] != "" {
-						return parts[0]
-					}
-				}
-			}
-		}
-	}
-	// Single-file package directly under /node_modules/<pkg>.(js|cjs|json).
-	if id != "" {
-		if idx := strings.LastIndex(id, marker); idx >= 0 {
-			rest := id[idx+len(marker):]
-			if rest != "" {
-				stripSingleFileExt := func(name string) string {
-					for _, ext := range []string{".js", ".cjs", ".json"} {
-						if strings.HasSuffix(name, ext) {
-							return strings.TrimSuffix(name, ext)
-						}
-					}
-					return name
-				}
-				if strings.HasPrefix(rest, "@") {
-					parts := strings.SplitN(rest, "/", 3)
-					if len(parts) == 2 {
-						return parts[0] + "/" + stripSingleFileExt(parts[1])
-					}
-					if len(parts) >= 3 {
-						return parts[0] + "/" + parts[1]
-					}
-				} else {
-					parts := strings.SplitN(rest, "/", 2)
-					if len(parts) == 1 {
-						return stripSingleFileExt(parts[0])
-					}
-					if len(parts) >= 2 && parts[0] != "" {
-						return parts[0]
-					}
-				}
-			}
-		}
-	}
-	return ""
+	return hostFunction(mod.Exports[member])
 }
 
 func (m *moduleLoader) requireFrom(vm *goja.Runtime, key resolveKey) goja.Value {
@@ -434,11 +376,6 @@ func (m *moduleLoader) loadResolved(vm *goja.Runtime, key resolveKey, resolved *
 	}
 	if resolved.Kind != modules.KindNative {
 		m.recordPackageHelp(vm, resolved, exports)
-		if pkgName := extractPackageNameFromPath(resolved.ID, resolved.PackageRoot); pkgName != "" {
-			if _, exists := m.loadedPackages[pkgName]; !exists {
-				m.loadedPackages[pkgName] = resolved.ID
-			}
-		}
 	}
 	m.bindRead(key, m.cache[resolved.ID])
 	succeeded = true
@@ -492,6 +429,7 @@ func newCJSModule(vm *goja.Runtime, resolved *modules.ResolvedModule, exports go
 		id:          resolved.ID,
 		packageRoot: resolved.PackageRoot,
 		origin:      resolved.Origin,
+		native:      resolved.Native,
 		sourceBytes: len(resolved.Source),
 		moduleObj:   obj,
 		loaded:      loaded,
@@ -499,15 +437,21 @@ func newCJSModule(vm *goja.Runtime, resolved *modules.ResolvedModule, exports go
 }
 
 func (m *moduleLoader) loadNative(vm *goja.Runtime, resolved *modules.ResolvedModule) goja.Value {
+	// A custom registry may reuse both the returned struct and its export
+	// map on the very next lookup. Bind and retain the same snapshot. Keep
+	// Discover itself live, without snapshotting its operation list.
+	// StaticRegistry.LookupNative already returns an owned copy.
+	if _, static := m.reg.(*modules.StaticRegistry); !static {
+		owned := *resolved.Native
+		owned.Exports = maps.Clone(owned.Exports)
+		resolved.Native = &owned
+	}
 	expObj, err := m.rt.BindNativeExports(vm, resolved.Native.Name, resolved.Native.Exports)
 	if err != nil {
 		panic(m.rt.newGoError(vm, fmt.Errorf("failed to bind registered module %q: %w", resolved.Native.Name, err)))
 	}
 	m.rt.bindLazyHelp(vm, resolved.Native.Name, expObj)
-	m.rt.recordModuleDoc(expObj, moduleDoc{
-		Name:        resolved.Native.Name,
-		Description: resolved.Native.Description,
-	})
+	m.rt.recordModuleDoc(expObj, moduleDoc{Name: resolved.Native.Name})
 
 	m.cache[resolved.ID] = newCJSModule(vm, resolved, expObj, true)
 	return expObj
@@ -678,6 +622,7 @@ func compileCJSModule(filename, source string) (*goja.Program, error) {
 	}
 
 	rebaseCommonJS(prg, fnLit, source)
+
 	compiled, err := goja.CompileAST(prg, false)
 	if err != nil {
 		return nil, mapCompileError(filename, 0, err)

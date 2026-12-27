@@ -215,6 +215,9 @@ func (c *doctorCapabilities) inspectCatalog(flags CommonFlags, builtins []string
 func (c *doctorCapabilities) countCatalog(reg *mode.StaticRegistry) int {
 	var modules int
 	for _, item := range mode.Capabilities(reg) {
+		if !item.FitsWindowLimits() {
+			continue
+		}
 		switch item.Source {
 		case "module", "package":
 			modules++

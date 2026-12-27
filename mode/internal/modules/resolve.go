@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"path"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // ResolvedKind classifies a resolved CommonJS target.
@@ -203,7 +205,9 @@ func resolveBare(reg Registry, fromPkgRoot, spec string) (*ResolvedModule, error
 
 // ValidCatalogName checks only syntax. It must not read package sources.
 func ValidCatalogName(name string) bool {
-	if name == "" || strings.TrimSpace(name) != name || validateSpecifierSyntax(name) != nil || isRelativeSpecifier(name) {
+	if name == "" || !utf8.ValidString(name) || strings.Contains(name, ":") ||
+		strings.TrimSpace(name) != name || strings.IndexFunc(name, unicode.IsControl) >= 0 ||
+		validateSpecifierSyntax(name) != nil || isRelativeSpecifier(name) {
 		return false
 	}
 	_, _, err := parseBareSpecifier(name)
@@ -481,11 +485,7 @@ func checkUnsupportedExt(p string) error {
 	}
 }
 
-func loadExactFile(reg Registry, virtualPath, pkgRoot string, isESMDefault bool) (*ResolvedModule, error) {
-	if extErr := checkUnsupportedExt(virtualPath); extErr != nil {
-		return nil, extErr
-	}
-
+func moduleSourceRegistry(reg Registry) Registry {
 	// Only overlays that explicitly delegate all virtual files can preserve
 	// a registration. Embedding StaticRegistry can override LoadSource.
 	for {
@@ -495,6 +495,15 @@ func loadExactFile(reg Registry, virtualPath, pkgRoot string, isESMDefault bool)
 		}
 		reg = overlay.UnwrapModuleSources()
 	}
+	return reg
+}
+
+func loadExactFile(reg Registry, virtualPath, pkgRoot string, isESMDefault bool) (*ResolvedModule, error) {
+	if extErr := checkUnsupportedExt(virtualPath); extErr != nil {
+		return nil, extErr
+	}
+
+	reg = moduleSourceRegistry(reg)
 	mod := &ResolvedModule{ID: virtualPath, PackageRoot: pkgRoot}
 	var err error
 	if sr, ok := reg.(*StaticRegistry); ok {

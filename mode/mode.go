@@ -124,10 +124,38 @@ func Run(ctx context.Context, opts Options, req Request) (Result, error) {
 	return session.Run(ctx, opts, req)
 }
 
+// ModuleCandidates returns an owned snapshot for host registry overlays.
+// It preserves separate public native and package candidates for a name.
+// Run off the VM loop: listing packages may do I/O. Use Capabilities for
+// the resolved view. Neither function initializes CommonJS modules.
+func ModuleCandidates(reg ModuleRegistry) []ModuleInfo {
+	return engine.ModuleCandidates(reg)
+}
+
 // Capabilities lists public, host-supplied metadata without importing packages
 // or invoking tools. Call off the VM loop, as enumerating packages may do I/O.
 func Capabilities(reg ModuleRegistry) []Capability {
 	return engine.Capabilities(reg)
+}
+
+// VisibleModuleName checks the syntax and redaction policy used by ordinary
+// window help. It does not check registration or the separate search ID budget.
+func VisibleModuleName(name string, redact func(string) string) bool {
+	return engine.VisibleModuleName(name, redact)
+}
+
+// VisibleModuleID checks whether a selected public candidate has a usable
+// window help ID. The caller remains responsible for registry visibility.
+func VisibleModuleID(info ModuleInfo, redact func(string) string) (string, bool) {
+	return engine.VisibleModuleID(info, redact)
+}
+
+// HasNative checks current registration without copying static exports.
+// Like LookupNative it does not enforce a public listing. For discovery,
+// check only names already published by ModuleCandidates.
+func HasNative(reg ModuleRegistry, name string) bool {
+	mod, ok := modules.LookupCatalogNative(reg, name)
+	return ok && mod != nil
 }
 
 // NewStaticRegistry creates an empty in-memory controlled module registry.

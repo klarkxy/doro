@@ -2,7 +2,6 @@ package engine
 
 import (
 	"fmt"
-	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,55 +15,57 @@ import (
 
 func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 	var b strings.Builder
-	const notice = "\n[help truncated]"
-	truncated := func() string {
-		return trimToUTF8Bytes(b.String(), maxHelpBytes-len(notice)) + notice
-	}
-	b.WriteString("Window Help:\n  help.search(query, offset?) finds capabilities by task. Use help(match.id) for details.\n")
+	partial := false
+	b.WriteString("Window Help:\n  help.search(query, offset?, cursor?) finds capabilities by task. Use help(match.id) for details.\n")
+	b.WriteString("  Use help(name) for a module overview and help(fn) for usage, options and limits.\n")
 
-	// 1. Available modules
-	avail := r.modLoader.listAvailableInfos()
+	// Reserve room for the builtins and the other sections. Counting all
+	// omitted entries would defeat the lazy, visibility-filtered iterator.
 	b.WriteString("\nModules (load with require(\"<name>\")):\n")
-	if len(avail) == 0 {
-		b.WriteString("  (none registered)\n")
-	} else {
-		for _, info := range avail {
-			status := ""
-			if state := r.modLoader.availableStatus(info); state != "" {
-				status = " [" + state + "]"
-			}
-			line := fmt.Sprintf("  - %s (%s)%s", info.Name, info.Kind, status)
-			if info.Description != "" {
-				line += ": " + trimToUTF8Bytes(info.Description, maxHelpBytes)
-			}
-			if info.Kind == "native" && r.modLoader.reg != nil {
-				if nm, ok := r.modLoader.reg.LookupNative(info.Name); ok && nm != nil && len(nm.Exports) > 0 {
-					keys := make([]string, 0, len(nm.Exports))
-					for k := range nm.Exports {
-						keys = append(keys, k)
-					}
-					slices.Sort(keys)
-					if len(keys) > 12 {
-						keys = append(keys[:12], fmt.Sprintf("...+%d", len(keys)-12))
-					}
-					line += " [" + strings.Join(keys, ", ") + "]"
+	count := 0
+	for info, nm := range r.modLoader.visibleModules {
+		if count == maxHelpItems || b.Len() >= maxHelpBytes/2 {
+			b.WriteString("  ... more modules. Use require.available() for names or help.search(query) to browse.\n")
+			partial = true
+			break
+		}
+		count++
+		status := ""
+		if state := r.modLoader.availableStatus(info); state != "" {
+			status = " [" + state + "]"
+		}
+		line := fmt.Sprintf("  - %s (%s)%s", info.Name, info.Kind, status)
+		if info.Description != "" {
+			line += ": " + r.moduleSummary(info)
+		}
+		if nm != nil && len(nm.Exports) > 0 {
+			if len(nm.Exports) > maxCatalogItems {
+				line += " [large export table, search by exact member name]"
+			} else {
+				keys := r.publicExportNames(nm)
+				if len(keys) > 12 {
+					keys = append(keys[:12], fmt.Sprintf("...+%d", len(keys)-12))
 				}
-			}
-			b.WriteString(line + "\n")
-			if b.Len() >= maxHelpBytes {
-				return truncated()
+				line += " [" + strings.Join(keys, ", ") + "]"
 			}
 		}
+		b.WriteString(overviewText(line) + "\n")
+	}
+	if count == 0 {
+		b.WriteString("  (none registered)\n")
 	}
 
 	// 2. Unavailable capabilities
 	if len(r.unavailableCapsList) > 0 {
 		b.WriteString("\nUnavailable capabilities:\n")
-		for _, uc := range r.unavailableCapsList {
-			b.WriteString(fmt.Sprintf("  - %s: unavailable (%s)\n", uc.Name, uc.Reason))
-			if b.Len() >= maxHelpBytes {
-				return truncated()
+		for i, uc := range r.unavailableCapsList {
+			if i == maxHelpItems || b.Len() >= 3*maxHelpBytes/4 {
+				fmt.Fprintf(&b, "  ... (%d more unavailable). Check help(name).\n", len(r.unavailableCapsList)-i)
+				partial = true
+				break
 			}
+			line := fmt.Sprintf("  - %s: unavailable (%s)", r.helpText(uc.Name), r.helpText(uc.Reason))
+			b.WriteString(overviewText(line) + "\n")
 		}
 	}
 
@@ -74,7 +75,8 @@ func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 	b.WriteString("  - dir([x]): list visible window symbols or own property names of x\n")
 	b.WriteString("  - sleep(ms): async Promise delay honoring soft-interrupt cancellation\n")
 	b.WriteString("  - exit([code]): stop current turn and signal exit to host frontend\n")
-	b.WriteString("  - require(name), require.list(), require.available(): CommonJS modules\n")
+	b.WriteString("  - require(name) loads a module. require.available() lists visible names. require.list() lists loaded IDs.\n")
+	b.WriteString("  - " + defaultWindowBuiltins["require.resolve"] + "\n")
 	b.WriteString("  - require.reload(name): replace one loaded local module in this window on success, keeping old references\n")
 	b.WriteString("  - _, _error, _n: last result, last error, and turn n result history\n")
 
@@ -91,13 +93,13 @@ func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 			if s.isConst {
 				kind = "const"
 			}
-			b.WriteString(fmt.Sprintf("  - %s (%s %s)\n", s.name, kind, r.safeTypeSummary(vm, s.value)))
 			if b.Len() >= maxHelpBytes {
-				return truncated()
+				break
 			}
+			fmt.Fprintf(&b, "  - %s (%s %s)\n", overviewText(s.name), kind, r.safeTypeSummary(vm, s.value))
 		}
 		if len(slots) > limit {
-			b.WriteString(fmt.Sprintf("  ... (%d more globals)\n", len(slots)-limit))
+			b.WriteString(fmt.Sprintf("  ... (%d more globals). Try dir().\n", len(slots)-limit))
 		}
 	}
 
@@ -109,10 +111,18 @@ func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 		b.WriteString("\nHistory vars: " + strings.Join(hist, ", ") + "\n")
 	}
 
-	if b.Len() > maxHelpBytes {
-		return truncated()
+	if partial {
+		b.WriteString("[help truncated]")
 	}
-	return strings.TrimRight(b.String(), "\n")
+	return boundedHelp(strings.TrimRight(b.String(), "\n"), "Try dir() or help.search(query).")
+}
+
+// Clip only after redaction, never in the middle of a UTF-8 character.
+func overviewText(text string) string {
+	if len(text) > modules.MaxSummaryBytes {
+		return trimToUTF8Bytes(text, modules.MaxSummaryBytes-len("…")) + "…"
+	}
+	return text
 }
 
 func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
@@ -123,24 +133,39 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 		return "null"
 	}
 	if js, ok := v.(goja.String); ok {
-		text, _ := fitJSString(js, r.importedStringType(vm), math.MaxInt)
+		text, fits := fitJSString(js, r.importedStringType(vm), maxHelpBytes)
+		if !fits {
+			return "Long string (preview omitted). Inspect a slice or use help(name) with a shorter name."
+		}
+		if hasLoneSurrogate(js, text) {
+			return "String contains an unpaired surrogate. Use a valid name or ID."
+		}
 		name := strings.TrimSpace(text)
 		if detail, found := r.describeCapability(js, text); found {
 			return detail
 		}
 		if reason, ok := r.unavailableCaps[name]; ok {
-			return fmt.Sprintf("%s: unavailable — %s", name, reason)
+			return boundedHelp(fmt.Sprintf("%s: unavailable — %s", r.helpText(name), r.helpText(reason)), "Try help.search(query) for alternatives.")
 		}
-		if r.modLoader != nil && r.modLoader.reg != nil {
-			if nm, ok := r.modLoader.reg.LookupNative(name); ok && nm != nil {
-				return r.formatNativeModuleSpecHelp(nm)
+		info, nm, visible := r.modLoader.catalogModule(name)
+		// A plain static registry may load a subpath or a file outside its
+		// startup listing. An exact top-level binding can still be inspected.
+		// Never supplement an overlay's more restrictive public snapshot.
+		if _, direct := r.modLoader.reg.(*modules.StaticRegistry); direct &&
+			!visible && r.publicName(name) && !strings.Contains(name, ":") && modules.ValidCatalogName(name) && r.modLoader.resolvedPackage(name) {
+			info = modules.ModuleInfo{Name: name, Kind: "package"}
+			visible = true
+		}
+		if visible {
+			if nm != nil {
+				return r.formatNativeModuleSpecHelp(info, nm)
 			}
-			if pkg, ok := r.modLoader.documentedPackage(name); ok {
-				status := r.modLoader.availableStatus(pkg)
+			if info.Help != nil {
+				status := r.modLoader.availableStatus(info)
 				if status == "" {
 					status = "not yet loaded"
 				}
-				return joinHelp(fmt.Sprintf("module %q (package, %s): %s", name, status, pkg.Description), pkg.Help.Detail)
+				return joinHelp(fmt.Sprintf("module %q (package, %s): %s", name, status, r.moduleSummary(info)), r.helpText(info.Help.Detail))
 			}
 			if mod, ok := r.modLoader.lookupLoadedPackage(name); ok && mod.moduleObj != nil {
 				exp := r.safeOwnPropDesc(vm, mod.moduleObj, "exports")
@@ -148,48 +173,54 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 				case exp.readErr != nil || !exp.exists:
 					return fmt.Sprintf("module %q (package, loaded): [Unreadable]", name)
 				case exp.isAccessor:
-					return fmt.Sprintf("module %q (package, loaded): %s", name, exp.accessorLabel)
+					return fmt.Sprintf("module %q (package, loaded): exports not inspected %s", name, exp.accessorLabel)
 				}
-				if obj, ok := exp.value.(*goja.Object); ok {
-					return r.formatLoadedModuleHelp(vm, obj, moduleDoc{Name: name}, "package, loaded")
+				if obj, ok := exp.value.(*goja.Object); ok && !isJSProxy(obj) {
+					info.Kind = "package, loaded"
+					return r.formatLoadedModuleHelp(vm, obj, info)
 				}
 				return fmt.Sprintf("module %q (package, loaded): %s", name, r.safeTypeSummary(vm, exp.value))
 			}
-			for _, info := range r.modLoader.listAvailableInfos() {
-				if info.Name == name {
-					return fmt.Sprintf("module %q (%s, not yet loaded): load with require(%q)", info.Name, info.Kind, info.Name)
-				}
-			}
+			return fmt.Sprintf("module %q (%s, not yet loaded): load with require(%q)", name, info.Kind, name)
 		}
 		if obj := r.helpGlobal(vm, name); obj != nil {
-			return r.formatLoadedModuleHelp(vm, obj, r.modDocs[obj], "global")
+			return r.formatLoadedModuleHelp(vm, obj, modules.ModuleInfo{Name: name, Kind: "global"})
 		}
-		return fmt.Sprintf("string(%d): %s", len(text), strconv.Quote(trimToUTF8Bytes(text, 256)))
+		preview := r.helpText(text)
+		if len(preview) > 256 {
+			return fmt.Sprintf("string(%d), preview: %s… Inspect a slice.", len(text), strconv.Quote(trimToUTF8Bytes(preview, 256)))
+		}
+		return fmt.Sprintf("string(%d): %s", len(text), strconv.Quote(preview))
 	}
 
 	obj, ok := v.(*goja.Object)
 	if !ok {
-		return fmt.Sprintf("%s: %s", r.safeTypeSummary(vm, v), safeValueString(v))
+		return boundedHelp(fmt.Sprintf("%s: %s", r.safeTypeSummary(vm, v), safeValueString(v)), "Inspect a smaller value.")
 	}
 	if isJSProxy(obj) {
-		return "[Proxy (opaque; traps not invoked)]"
+		return "[Proxy (opaque, traps not invoked)] Use help(name) for a known module."
 	}
 	if doc, ok := r.lookupHostDoc(obj); ok {
-		return joinHelp(formatHostDoc(doc), doc.Detail)
+		return joinHelp(r.formatHostDoc(doc), r.helpText(doc.Detail))
 	}
 	if mdoc, ok := r.modDocs[obj]; ok {
-		if mdoc.Global && !r.globalAttached(mdoc.Name) {
+		if mdoc.Global && (!r.publicName(mdoc.Name) || !r.globalAttached(mdoc.Name)) {
 			return "Host global is not attached."
 		}
-		return r.formatLoadedModuleHelp(vm, obj, mdoc, "native")
+		if mdoc.Global {
+			return r.formatLoadedModuleHelp(vm, obj, modules.ModuleInfo{Name: mdoc.Name, Kind: "global"})
+		}
+		if info, mod, visible := r.modLoader.catalogModule(mdoc.Name); visible && mod != nil {
+			return r.formatLoadedModuleHelp(vm, obj, info)
+		}
+		return "Module not listed in this window."
 	}
 
 	// Generic bounded trap-free & getter-free inspection.
 	var b strings.Builder
 	visiting := make(map[*goja.Object]struct{})
 	r.writeSafeInspect(vm, &b, v, 0, visiting)
-	out, _ := truncateUTF8(b.String(), maxHelpBytes)
-	return out
+	return boundedHelp(b.String(), "Use dir(value) or inspect a smaller value.")
 }
 
 // Keep long usage notes out of module lists and recursive value previews.
@@ -197,13 +228,27 @@ func joinHelp(summary, detail string) string {
 	if detail != "" {
 		summary += "\n" + trimToUTF8Bytes(detail, maxHelpBytes)
 	}
-	if out, cut := truncateUTF8(summary, maxHelpBytes-48); cut {
-		return out + "\n[help truncated]"
-	}
-	return summary
+	return boundedHelp(summary, "Use help(name) for a module overview.")
 }
 
-func formatHostDoc(doc hostDoc) string {
+func boundedHelp(text, hint string) string {
+	if len(text) <= maxHelpBytes {
+		return text
+	}
+	suffix := "\n" + hint + "\n[help truncated]"
+	return trimToUTF8Bytes(text, maxHelpBytes-len(suffix)) + suffix
+}
+
+func (r *Runtime) hostDescription(doc hostDoc) string {
+	if doc.packageInfo != nil {
+		return r.moduleSummary(*doc.packageInfo)
+	}
+	return r.helpText(doc.Description)
+}
+
+func (r *Runtime) formatHostDoc(doc hostDoc) string {
+	doc.Name = r.helpText(doc.Name)
+	doc.Description = r.hostDescription(doc)
 	mode := "async"
 	if doc.Sync {
 		mode = "sync"
@@ -230,20 +275,22 @@ func hostFunction(value any) *HostFunc {
 	return nil
 }
 
-func (r *Runtime) formatNativeModuleSpecHelp(nm *modules.NativeModule) string {
+func (r *Runtime) formatNativeModuleSpecHelp(info modules.ModuleInfo, nm *modules.NativeModule) string {
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("module %q (native)", nm.Name))
-	if nm.Description != "" {
-		b.WriteString(": " + nm.Description)
+	b.WriteString(fmt.Sprintf("module %q (native)", info.Name))
+	if info.Description != "" {
+		b.WriteString(": " + r.helpText(info.Description))
 	}
 	b.WriteString("\n")
-	keys := make([]string, 0, len(nm.Exports))
-	for k := range nm.Exports {
-		keys = append(keys, k)
+	if len(nm.Exports) > maxCatalogItems {
+		return joinHelp(b.String(), "Large export table. Use help.search(query) with an exact member name.")
 	}
-	slices.Sort(keys)
+	keys := r.publicExportNames(nm)
 	limit := min(len(keys), maxHelpItems)
 	for i := range limit {
+		if b.Len() >= maxHelpBytes {
+			break
+		}
 		k := keys[i]
 		val := nm.Exports[k]
 		if hf := hostFunction(val); hf != nil {
@@ -252,7 +299,7 @@ func (r *Runtime) formatNativeModuleSpecHelp(nm *modules.NativeModule) string {
 				mode = "sync"
 			}
 			if hf.Description() != "" {
-				b.WriteString(fmt.Sprintf("  - %s (%s): %s\n", k, mode, hf.Description()))
+				b.WriteString(fmt.Sprintf("  - %s (%s): %s\n", k, mode, r.helpText(hf.Description())))
 			} else {
 				b.WriteString(fmt.Sprintf("  - %s (%s)\n", k, mode))
 			}
@@ -261,27 +308,51 @@ func (r *Runtime) formatNativeModuleSpecHelp(nm *modules.NativeModule) string {
 		}
 	}
 	if len(keys) > limit {
-		b.WriteString(fmt.Sprintf("  ... (%d more exports)\n", len(keys)-limit))
+		fmt.Fprintf(&b, "  ... (%d more exports). Use help.search(query) for member details.\n", len(keys)-limit)
 	}
-	out, _ := truncateUTF8(strings.TrimRight(b.String(), "\n"), maxHelpBytes)
-	return out
+	return boundedHelp(strings.TrimRight(b.String(), "\n"), "Use help.search(query) for member details.")
 }
 
-func (r *Runtime) formatLoadedModuleHelp(vm *goja.Runtime, obj *goja.Object, mdoc moduleDoc, kind string) string {
+func (r *Runtime) formatLoadedModuleHelp(vm *goja.Runtime, obj *goja.Object, mdoc modules.ModuleInfo) string {
 	var b strings.Builder
-	if mdoc.Global {
+	if mdoc.Kind == "global" {
 		b.WriteString("global " + mdoc.Name)
 	} else {
-		b.WriteString(fmt.Sprintf("module %q (%s)", mdoc.Name, kind))
+		b.WriteString(fmt.Sprintf("module %q (%s)", mdoc.Name, mdoc.Kind))
 	}
 	if mdoc.Description != "" {
-		b.WriteString(": " + mdoc.Description)
+		// A custom listing can supply a description without PackageHelp.
+		// Leave room for the loaded exports even for unbounded host text.
+		summary, cut := catalogText(mdoc.Description, modules.MaxSummaryBytes, r.redact)
+		b.WriteString(": " + summary)
+		if cut {
+			b.WriteString("…")
+		}
 	}
 	b.WriteString("\n")
-	names, total, _ := r.safeOwnPropNames(vm, obj, maxHelpItems)
-	slices.Sort(names)
-	for _, k := range names {
-		info := r.safeOwnPropDesc(vm, obj, k)
+	if obj == vm.GlobalObject() {
+		return b.String() + "[globalThis]"
+	}
+	scope := r.getScope(r.loop.CurrentExecScope())
+	raw, count, _ := r.safeOwnPropKeys(vm, obj, maxCatalogItems)
+	names := raw[:0]
+	for _, key := range raw {
+		if scope.catalogCanceled() {
+			return ""
+		}
+		if !hasLoneSurrogate(key.raw, key.name) && r.publicName(key.name) {
+			names = append(names, key)
+		}
+	}
+	total := len(names)
+	names = names[:min(total, maxHelpItems)]
+	slices.SortStableFunc(names, func(a, b ownPropKey) int { return strings.Compare(a.name, b.name) })
+	for _, key := range names {
+		k := key.name
+		if scope.catalogCanceled() || b.Len() >= maxHelpBytes {
+			break
+		}
+		info := r.safeOwnPropDescKey(obj, key.raw)
 		if info.readErr != nil {
 			b.WriteString(fmt.Sprintf("  - %s: [Unreadable]\n", k))
 			continue
@@ -299,8 +370,8 @@ func (r *Runtime) formatLoadedModuleHelp(vm *goja.Runtime, obj *goja.Object, mdo
 				if doc.Sync {
 					mode = "sync"
 				}
-				if doc.Description != "" {
-					b.WriteString(fmt.Sprintf("  - %s (%s): %s\n", k, mode, doc.Description))
+				if description := r.hostDescription(doc); description != "" {
+					b.WriteString(fmt.Sprintf("  - %s (%s): %s\n", k, mode, description))
 				} else {
 					b.WriteString(fmt.Sprintf("  - %s (%s)\n", k, mode))
 				}
@@ -309,11 +380,13 @@ func (r *Runtime) formatLoadedModuleHelp(vm *goja.Runtime, obj *goja.Object, mdo
 		}
 		b.WriteString(fmt.Sprintf("  - %s: %s\n", k, r.safeTypeSummary(vm, info.value)))
 	}
-	if total > len(names) {
-		b.WriteString(fmt.Sprintf("  ... (%d more exports)\n", total-len(names)))
+	if count > len(raw) {
+		// Visibility beyond the scan limit is unknown.
+		b.WriteString("  [help truncated]\n")
+	} else if total > len(names) {
+		fmt.Fprintf(&b, "  ... (%d more exports). Try dir(value).\n", total-len(names))
 	}
-	out, _ := truncateUTF8(strings.TrimRight(b.String(), "\n"), maxHelpBytes)
-	return out
+	return boundedHelp(strings.TrimRight(b.String(), "\n"), "Try dir(value) or help(fn).")
 }
 
 func (r *Runtime) writeSafeInspect(vm *goja.Runtime, b *strings.Builder, v goja.Value, depth int, visiting map[*goja.Object]struct{}) {
@@ -341,8 +414,14 @@ func (r *Runtime) writeSafeInspect(vm *goja.Runtime, b *strings.Builder, v goja.
 			b.WriteString("[Proxy]")
 			return
 		}
+		// Inspecting lazy globals such as RegExp may assign through setters
+		// installed on Object.prototype after the VM was initialized.
+		if obj == vm.GlobalObject() {
+			b.WriteString("[globalThis]")
+			return
+		}
 		if doc, hasDoc := r.lookupHostDoc(obj); hasDoc {
-			b.WriteString(formatHostDoc(doc))
+			b.WriteString(r.formatHostDoc(doc))
 			return
 		}
 		if _, isFn := goja.AssertFunction(obj); isFn {
@@ -363,7 +442,7 @@ func (r *Runtime) writeSafeInspect(vm *goja.Runtime, b *strings.Builder, v goja.
 			return
 		}
 		if depth >= maxHelpDepth {
-			b.WriteString("[" + r.safeTypeSummary(vm, obj) + "]")
+			b.WriteString("[" + r.safeTypeSummary(vm, obj) + " — inspect with dir(value)]")
 			return
 		}
 
@@ -406,13 +485,13 @@ func (r *Runtime) writeSafeInspect(vm *goja.Runtime, b *strings.Builder, v goja.
 				r.writeSafeInspect(vm, b, info.value, depth+1, visiting)
 			}
 			if rawLen > int64(limit) {
-				b.WriteString(fmt.Sprintf(", ... %d more items", rawLen-int64(limit)))
+				b.WriteString(fmt.Sprintf(", ... %d more items (inspect a slice)", rawLen-int64(limit)))
 			}
 			b.WriteString(" ]")
 			return
 		}
 
-		names, total, ok := r.safeOwnPropNames(vm, obj, maxHelpItems)
+		names, total, ok := r.safeOwnPropKeys(vm, obj, maxHelpItems)
 		if !ok {
 			b.WriteString("[" + cls + "]")
 			return
@@ -436,8 +515,8 @@ func (r *Runtime) writeSafeInspect(vm *goja.Runtime, b *strings.Builder, v goja.
 			if i > 0 {
 				b.WriteString(", ")
 			}
-			b.WriteString(k + ": ")
-			info := r.safeOwnPropDesc(vm, obj, k)
+			b.WriteString(k.name + ": ")
+			info := r.safeOwnPropDescKey(obj, k.raw)
 			if info.readErr != nil {
 				b.WriteString("[Unreadable]")
 				continue
@@ -453,7 +532,10 @@ func (r *Runtime) writeSafeInspect(vm *goja.Runtime, b *strings.Builder, v goja.
 			r.writeSafeInspect(vm, b, info.value, depth+1, visiting)
 		}
 		if total > len(names) {
-			b.WriteString(fmt.Sprintf(", ... %d more keys", total-len(names)))
+			if len(names) > 0 {
+				b.WriteString(", ")
+			}
+			fmt.Fprintf(b, "... %d more keys (try dir(value))", total-len(names))
 		}
 		b.WriteString(" }")
 		return
@@ -516,7 +598,7 @@ func (r *Runtime) safeTypeSummary(vm *goja.Runtime, v goja.Value) string {
 			return "array"
 		case "Object":
 			// Pass limit=1 so we read total count without copying keys into Go.
-			if _, total, ok := r.safeOwnPropNames(vm, obj, 1); ok {
+			if _, total, ok := r.safeOwnPropKeys(vm, obj, 1); ok {
 				return fmt.Sprintf("object(%d keys)", total)
 			}
 			return "object"

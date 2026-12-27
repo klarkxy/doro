@@ -237,9 +237,12 @@ func (t *promptTTY) showSearch() {
 		t.searchWidth = t.pendingWidth
 		// Keep the result visible without splitting a display cell.
 		start, left := len(cells), t.searchWidth-1
-		for start > 0 && int(cells[start-1].Width()) <= left {
+		for start > 0 {
+			left -= renderedCell(cells[start-1]).width
+			if left < 0 {
+				break
+			}
 			start--
-			left -= int(cells[start].Width())
 		}
 		cells = cells[start:]
 	} else if !t.wrapped {
@@ -457,8 +460,13 @@ func (c reflowCell) advance(column, columns int) int {
 }
 
 func renderedCell(m readline.Moji) reflowCell {
-	_, raw := m.(moji.RawCodePoint)
-	return reflowCell{int(m.Width()), raw}
+	// A CJK locale can make readline count an ambiguous rune twice.
+	// Only raw runes use terminal widths. Escapes, padding and fitted
+	// tabs still occupy the number of columns printed by readline.
+	if r, ok := m.(moji.RawCodePoint); ok {
+		return reflowCell{widthCondition.RuneWidth(rune(r)), true}
+	}
+	return reflowCell{width: int(m.Width())}
 }
 
 func reflowText(s string, columns int) int {
@@ -487,7 +495,11 @@ func (t *promptTTY) clearPrompt(next int) {
 	if next > 0 && next < t.visibleWidth() && reflowsCursorLine() {
 		cursor := 0
 		if t.searchWidth == 0 && !t.wrapped {
-			cursor = reflowText(StripANSI(t.prompt), next)
+			// GotoHead uses an absolute column. A combining mark can
+			// leave padding between the printed prompt and that column.
+			// Count only the extra gaps introduced by wide-glyph reflow.
+			prompt := StripANSI(t.prompt)
+			cursor = t.columns + reflowText(prompt, next) - DisplayWidth(prompt)
 		} else if up > 0 {
 			up += (reflowText(label, next) - 1) / next
 		}

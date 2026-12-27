@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/mattn/go-runewidth"
 	"github.com/nyaosorg/go-readline-ny"
 	"github.com/nyaosorg/go-readline-ny/keys"
 	"github.com/nyaosorg/go-readline-ny/moji"
@@ -609,6 +610,10 @@ func TestReadlineResizeReflowsWidePrompt(t *testing.T) {
 	// Measured with both native and WSL output in a ConPTY resized to
 	// five columns. Each pair of CJK glyphs leaves a one-column gap.
 	setDirectWSL(t)
+	// A CJK locale changes readline's widths, not the terminal's.
+	original := runewidth.DefaultCondition
+	runewidth.DefaultCondition = &runewidth.Condition{EastAsianWidth: true, StrictEmojiNeutral: true}
+	t.Cleanup(func() { runewidth.DefaultCondition = original })
 	for _, tc := range []struct {
 		name, prompt, input string
 		width, up           int
@@ -617,6 +622,9 @@ func TestReadlineResizeReflowsWidePrompt(t *testing.T) {
 		{"label", "\x1b[36m中文中文中文中\x1b[0m> ", "", 20, 4},
 		{"continue into input", "中文中文中文中", "a中", 80, 4},
 		{"combining label", "\x1b[36mCafe\u0301\x1b[0m> ", "", 16, 1},
+		{"ambiguous input", "p> ", strings.Repeat("·", 10), 80, 2},
+		{"combining inline", "Cafe\u0301> ", "1234", 80, 3},
+		{"combining inline empty", "Cafe\u0301> ", "", 80, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var out bytes.Buffer

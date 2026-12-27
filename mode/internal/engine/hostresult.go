@@ -144,22 +144,48 @@ func (r *Runtime) deliverHostResult(vm *goja.Runtime, scope *evalScope, pv prepa
 	return value, nil
 }
 
-// resolve can run all awaiting JS, including sendOutcome, before returning
-// to Go. Keep a JS frame active to inspect *this* Promise before reactions
-// run. A throwing then getter rejects it, a callable then starts assimilation
-// and may deliver something entirely different. Neither confirms this value.
-func (r *Runtime) resolveHostResult(vm *goja.Runtime, scope *evalScope, promise *goja.Promise, resolve func(any) error, value goja.Value, warning *SourceWarning) {
-	if warning == nil {
-		_ = resolve(value)
-		return
+// The functions returned by vm.NewPromise drain all reactions before they
+// return to Go. Capture the same native resolvers via the original Promise
+// constructor so we can confirm delivery before a reaction can end the turn.
+type hostPromise struct {
+	promise         *goja.Promise
+	resolve, reject func(goja.FunctionCall) goja.Value
+}
+
+func (r *Runtime) newHostPromise(vm *goja.Runtime) hostPromise {
+	var p hostPromise
+	obj, err := vm.New(r.promiseCtor, vm.ToValue(func(c goja.FunctionCall) goja.Value {
+		p.resolve = c.Argument(0).Export().(func(goja.FunctionCall) goja.Value)
+		p.reject = c.Argument(1).Export().(func(goja.FunctionCall) goja.Value)
+		return goja.Undefined()
+	}))
+	if err != nil {
+		panic(err)
 	}
-	deliver := vm.ToValue(func(goja.FunctionCall) goja.Value {
-		if err := resolve(value); err == nil && promise.State() == goja.PromiseStateFulfilled && promise.Result().SameAs(value) {
+	p.promise = nativePromise(obj)
+	return p
+}
+
+// A native entry point gives goja one outer job drain without adding JS
+// frames to the then getter. Only the resolver reads then. A throwing
+// getter rejects the call and a callable then starts adoption, neither
+// of which confirms that the original host value reached the caller.
+func (r *Runtime) settleHostPromise(vm *goja.Runtime, scope *evalScope, p hostPromise, value goja.Value, rejected bool, warning *SourceWarning) {
+	id := r.loop.CurrentExecScope()
+	deliver, _ := goja.AssertFunction(vm.ToValue(func(c goja.FunctionCall) goja.Value {
+		if rejected {
+			p.reject(c)
+		} else {
+			p.resolve(c)
+		}
+		if r.loop.settleHostCall(id) && warning != nil && p.promise.State() == goja.PromiseStateFulfilled && p.promise.Result().SameAs(value) {
 			r.routeSourceWarning(scope, *warning)
 		}
 		return goja.Undefined()
-	})
-	_, _ = r.withDeliveryFrame(goja.Undefined(), deliver)
+	}))
+	if _, err := deliver(goja.Undefined(), value); err != nil {
+		panic(err)
+	}
 }
 
 // Return false only for work that outlived its foreground response.

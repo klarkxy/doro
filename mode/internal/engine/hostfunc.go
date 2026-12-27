@@ -462,20 +462,10 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 				return rejectCall(newJSHostError(vm, name, err))
 			}
 		}
-		promise, resolve, reject := vm.NewPromise()
+		p := r.newHostPromise(vm)
 		if !r.loop.beginHostCall(origin.id) {
 			cleanup()
-			return vm.ToValue(promise)
-		}
-		scheduleSettle := func(fn func(*goja.Runtime)) {
-			if ownerScope != nil && ownerScope.aborted.Load() {
-				return
-			}
-			r.loop.RunOnLoop(func(vm *goja.Runtime) {
-				if !r.closed.Load() && ownerScope.canSettleHostCall() && r.loop.settleHostCall(origin.id) {
-					r.loop.withAsyncScope(origin, func() { fn(vm) })
-				}
-			})
+			return vm.ToValue(p.promise)
 		}
 		go func() {
 			defer cleanup()
@@ -485,32 +475,32 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 			if err == nil {
 				res, err = invokeHostHandler(callCtx, hf, args)
 			}
-			if err != nil {
-				scheduleSettle(func(vm *goja.Runtime) {
-					_ = reject(newJSHostError(vm, name, err))
-				})
+			var retNode preparedValue
+			var warning *SourceWarning
+			if err == nil {
+				retNode, warning, err = prepareHostResult(res, r.inputLimits, name)
+			}
+			if ownerScope != nil && ownerScope.aborted.Load() {
 				return
 			}
-
-			retNode, warning, retErr := prepareHostResult(res, r.inputLimits, name)
-			if retErr != nil {
-				scheduleSettle(func(vm *goja.Runtime) {
-					_ = reject(newJSHostError(vm, name, retErr))
+			r.loop.RunOnLoop(func(vm *goja.Runtime) {
+				r.loop.withAsyncScope(origin, func() {
+					if r.closed.Load() || !ownerScope.canSettleHostCall() || r.loop.currentScopeCanceled() {
+						return
+					}
+					var value goja.Value
+					if err == nil {
+						value, err = r.deliverHostResult(vm, ownerScope, retNode, nil)
+					}
+					if err != nil {
+						value = newJSHostError(vm, name, err)
+					}
+					r.settleHostPromise(vm, ownerScope, p, value, err != nil, warning)
 				})
-				return
-			}
-
-			scheduleSettle(func(vm *goja.Runtime) {
-				value, err := r.deliverHostResult(vm, ownerScope, retNode, nil)
-				if err != nil {
-					_ = reject(newJSHostError(vm, name, err))
-					return
-				}
-				r.resolveHostResult(vm, ownerScope, promise, resolve, value, warning)
 			})
 		}()
 
-		return vm.ToValue(promise)
+		return vm.ToValue(p.promise)
 	})
 	if fnObj, ok := fnVal.(*goja.Object); ok {
 		r.recordHostDoc(fnObj, hostDoc{

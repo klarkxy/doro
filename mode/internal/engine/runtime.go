@@ -242,7 +242,6 @@ type Runtime struct {
 	observeAwait     goja.Callable
 	modLoader        *moduleLoader
 
-	withDeliveryFrame  goja.Callable
 	arrayProto         *goja.Object
 	arrayReserved      map[string]bool
 	backgroundWarnings backgroundWarningBuffer
@@ -568,8 +567,7 @@ const slotBootstrapJS = `(function(takePendingErr, protectReaction, passValue, p
     recordError: recordError,
     listHistory: listHistory,
     safeGetOwnDesc: safeGetOwnDesc,
-    safeOwnNames: safeOwnNames,
-    withDeliveryFrame: function(deliver) { deliver(); }
+    safeOwnNames: safeOwnNames
   };
 })`
 
@@ -788,10 +786,6 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		r.observeAwait, ok = goja.AssertFunction(obj.Get("observeAwait"))
 		if !ok || r.promiseResolve == nil || r.promiseCtor == nil {
 			initErr <- errors.New("await bootstrap is incomplete")
-			return
-		}
-		if r.withDeliveryFrame, ok = goja.AssertFunction(obj.Get("withDeliveryFrame")); !ok {
-			initErr <- errors.New("missing host delivery frame")
 			return
 		}
 		// Preserve the VM's original array and object API even if a script

@@ -48,6 +48,35 @@ func TestAsyncHostResultRequiresOriginalFulfillment(t *testing.T) {
 	}
 }
 
+func TestAsyncSourceWarningPreservesGetterStack(t *testing.T) {
+	for _, wantWarnings := range []int{0, 1} {
+		synctest.Test(t, func(t *testing.T) {
+			page := mode.NewFunc("page", func(context.Context, []any) (any, error) {
+				v := mode.HostResult{Value: []any{42}}
+				if wantWarnings == 1 {
+					v.SourceWarning = &mode.SourceWarning{Source: "page"}
+				}
+				return v, nil
+			})
+			res, err := mode.Run(t.Context(), mode.Options{MaxCallStackSize: 16}, mode.Request{
+				Inputs: map[string]any{"page": page}, Timeout: time.Second,
+				Code: `
+					let reads = 0;
+					function dive(n) { return n ? dive(n-1) : 0 }
+					Object.defineProperty(Array.prototype, "then", {
+						get() { reads++; return dive(15) }
+					});
+					const page = await inputs.page();
+					return reads + "/" + page[0];
+				`,
+			})
+			if err != nil || res.Value != "1/42" || len(res.SourceWarnings) != wantWarnings || len(res.BackgroundSourceWarnings) != 0 {
+				t.Fatalf("want %d warnings: %+v, err=%v", wantWarnings, res, err)
+			}
+		})
+	}
+}
+
 func TestAsyncSourceWarningSoftInterrupt(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, err := mode.New(mode.Options{})

@@ -10,12 +10,16 @@ const promiseReactionJS = `
   const PromiseCtor = Promise, promiseProto = Promise.prototype;
   const then = uncurryThis(promiseProto.then);
   const getProto = Object.getPrototypeOf, species = Symbol.species;
-  const speciesGetter = getOwnDesc(PromiseCtor, species).get;
+  const reactionGetter = uncurryThis(Object.prototype.__lookupGetter__);
+  const speciesGetter = reactionGetter(PromiseCtor, species);
   function ordinaryPromise(p) {
     if (!isPromise(p) || getProto(p) !== promiseProto || hasOwn(p, "constructor")) return false;
-    const ctor = getOwnDesc(promiseProto, "constructor"), desc = getOwnDesc(PromiseCtor, species);
-    return ctor && hasOwn(ctor, "value") && ctor.value === PromiseCtor &&
-      desc && hasOwn(desc, "get") && desc.get === speciesGetter;
+    // Goja materializes descriptors via ordinary writes. A user-installed
+    // Object.prototype setter must not run while selecting a reaction path.
+    return hasOwn(promiseProto, "constructor") &&
+      reactionGetter(promiseProto, "constructor") === undefined &&
+      promiseProto.constructor === PromiseCtor &&
+      hasOwn(PromiseCtor, species) && reactionGetter(PromiseCtor, species) === speciesGetter;
   }
   // Supply the standard defaults too: goja otherwise grabs a subscription
   // but never resumes its missing branch.

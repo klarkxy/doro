@@ -81,3 +81,26 @@ func checkSubscriberWarning(t *testing.T, result string, syncHost bool) {
 	}
 	checkActivity(t, s, mode.BackgroundActivity{State: "idle"})
 }
+
+func TestPromiseTrackingDoesNotInvokeInheritedDescriptorSetters(t *testing.T) {
+	for _, key := range []string{"value", "get", "set", "writable", "configurable", "enumerable"} {
+		t.Run(key, func(t *testing.T) {
+			s := catalogSession(t, nil)
+			got, err := s.Submit(t.Context(), mode.Request{
+				Inputs: map[string]any{"key": key},
+				Code: `
+					let writes = 0
+					Object.defineProperty(Object.prototype, inputs.key, {
+						configurable: true, set() { writes++ }
+					})
+					const result = await Promise.resolve(41).then(n => n+1)
+					delete Object.prototype[inputs.key]
+					result === 42 && writes === 0
+				`,
+			})
+			if err != nil || got.Value != true {
+				t.Fatalf("unexpected inherited setter during Promise resolution: %v, %v", got.Value, err)
+			}
+		})
+	}
+}

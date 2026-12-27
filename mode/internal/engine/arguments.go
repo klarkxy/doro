@@ -35,25 +35,43 @@ func argumentMessage(err error) string {
 	// An outer error may already have redacted the message (for example,
 	// when forwarding another session's failure). Only shorten paths in
 	// its public text. Never rebuild the message from the private cause.
-	return hideArgumentPaths(err.Error(), err)
+	return hideArgumentPaths(err.Error(), err, make(map[string]int))
 }
 
 // errors.As stops at the first match, but joined errors may display several
 // private paths. Strip each one without formatting the underlying errors.
-func hideArgumentPaths(msg string, err error) string {
+func hideArgumentPaths(msg string, err error, covered map[string]int) string {
 	for err != nil {
 		switch e := err.(type) {
 		case *InputError:
-			if e != nil && e.Path != "" {
-				indices, _, _ := strings.Cut(e.Path, ".")
-				msg = strings.ReplaceAll(msg, e.Path+": ", trimToUTF8Bytes(indices, 64)+": ")
+			if e == nil || e.Path == "" {
+				return msg
 			}
-			return msg
-		case *goja.Exception, *exceptionCause, *hostExceptionBranch:
+			indices, _, private := strings.Cut(e.Path, ".")
+			prefix := e.Path + ": "
+			if private {
+				// ReplaceAll handles repeated paths in one pass. Account
+				// for each match just once across the joined errors.
+				if covered[prefix] > 0 {
+					covered[prefix]--
+					return msg
+				}
+				n := strings.Count(msg, prefix)
+				if n == 0 {
+					// A redactor may have changed part of the path. Keys
+					// can contain ": " and newlines, so don't guess its end.
+					return "invalid argument (input path omitted)"
+				}
+				if n > 1 {
+					covered[prefix] = n - 1
+				}
+			}
+			return strings.ReplaceAll(msg, prefix, trimToUTF8Bytes(indices, 64)+": ")
+		case *goja.Exception, *exceptionCause, *hostErrorBranch:
 			return msg
 		case interface{ Unwrap() []error }:
 			for _, child := range e.Unwrap() {
-				msg = hideArgumentPaths(msg, child)
+				msg = hideArgumentPaths(msg, child, covered)
 			}
 			return msg
 		default:
@@ -62,15 +80,6 @@ func hideArgumentPaths(msg string, err error) string {
 	}
 	return msg
 }
-
-// Goja makes the GoError's value and its exported methods callable from JS.
-// Only restore the cause on the Go side, never via a JS-visible Unwrap.
-type argumentFailure struct {
-	message string
-	cause   error
-}
-
-func (e *argumentFailure) Error() string { return e.message }
 
 const maxArgumentBytes = 512
 

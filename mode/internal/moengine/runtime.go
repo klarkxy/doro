@@ -1078,6 +1078,9 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 	if r.closed.Load() {
 		return ExecResult{}, ErrRuntimeClosed
 	}
+	if r.loop.OnLoopGoroutine() {
+		return ExecResult{}, ErrLoopReentrant
+	}
 
 	preparedInputs, err := prepareInputs(inputs, r.inputLimits)
 	if err != nil {
@@ -1317,6 +1320,9 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 				vm.ResetAllocation()
 			}
 			mapped := attachSeq(r.mapRuntimeError(filename, err))
+			if ev, ok := mapped.(*EvalError); ok && ev.Kind == ErrKindInterrupted {
+				ev.Started = started.Load()
+			}
 			if scope.exitRequested.Load() || scope.aborted.Load() {
 				return
 			}
@@ -1427,6 +1433,11 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 					intMu.Unlock()
 					return
 				}
+				if cause := ctx.Err(); cause != nil {
+					intMu.Unlock()
+					scope.beginInterrupt(cause)
+					return
+				}
 				completed = true
 				intMu.Unlock()
 				if !opts.Internal {
@@ -1451,19 +1462,51 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			}
 			commit()
 		}
+		guardOutcomePanic := func(fn func()) {
+			defer func() {
+				if rec := recover(); rec != nil {
+					if scope.exitRequested.Load() {
+						sendOutcome(outcome{
+							res: ExecResult{
+								TurnSeq:       seq,
+								ExitRequested: true,
+								ExitCode:      int(scope.exitCode.Load()),
+							},
+						})
+						return
+					}
+					if _, isInt := rec.(*moejs.InterruptedError); isInt || scope.aborted.Load() {
+						return
+					}
+					commitRuntimeError(fmt.Errorf("internal runtime panic: %v", rec))
+				}
+			}()
+			fn()
+		}
 		sendResult := func(v moejs.Value) {
-			if !scope.aborted.Load() {
+			guardOutcomePanic(func() {
+				if scope.aborted.Load() || scope.exitRequested.Load() {
+					return
+				}
+				if cause := ctx.Err(); cause != nil {
+					scope.beginInterrupt(cause)
+					return
+				}
 				if opts.Internal && r.LastTurnSeq() == 0 {
 					r.captureGlobalHelp(vm)
 				}
 				res := r.buildResult(vm, v)
-				if r.samplePreviews && (r.closed.Load() || ctx.Err() != nil) {
-					scope.aborted.Store(true)
+				if r.closed.Load() || ctx.Err() != nil {
+					if cause := ctx.Err(); cause != nil {
+						scope.beginInterrupt(cause)
+					} else {
+						scope.aborted.Store(true)
+					}
 					return
 				}
 				res.TurnSeq = seq
 				finish(v, outcome{res: res})
-			}
+			})
 		}
 
 		if !retVal.IsObject() {
@@ -1506,16 +1549,18 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			return moejs.Undefined(), nil
 		})
 		onRejected := makeHostFunc(realm, "onRejected", 1, func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
-			if scope.exitRequested.Load() || scope.aborted.Load() {
+			if scope.aborted.Load() {
 				return moejs.Undefined(), nil
 			}
 			reason := moejs.Arg(args, 0)
 			r.loop.withAsyncScope(turnScope, func() {
-				mapped := attachSeq(r.mapRejectedReason(filename, reason))
-				if scope.exitRequested.Load() || scope.aborted.Load() {
-					return
-				}
-				finish(reason, outcome{res: ExecResult{TurnSeq: seq}, err: mapped})
+				guardOutcomePanic(func() {
+					mapped := attachSeq(r.mapRejectedReason(filename, reason))
+					if scope.exitRequested.Load() || scope.aborted.Load() {
+						return
+					}
+					finish(reason, outcome{res: ExecResult{TurnSeq: seq}, err: mapped})
+				})
 			})
 			return moejs.Undefined(), nil
 		})
@@ -1526,6 +1571,16 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		r.loop.clearExecScopeForDrain()
 		drainErr := realm.ReleaseJobs(thenErr)
 		if drainErr != nil {
+			// If another turn's reaction invoked exit() during this microtask drain,
+			// do not fail the settling turn with that foreign exitInterrupt: clear
+			// the consumed interrupt so runJobSafe's recoverDroppedReactions() replays
+			// this turn's own completion reaction cleanly.
+			if intErr, ok := drainErr.(*moejs.InterruptedError); ok {
+				if ei, isExit := intErr.Value.(exitInterrupt); isExit && ei.scopeID != scope.scopeID {
+					r.loop.ClearInterruptIfActive()
+					return
+				}
+			}
 			commitRuntimeError(drainErr)
 		}
 	})
@@ -1800,12 +1855,18 @@ func (r *Runtime) exceptionToEvalError(defaultFile string, ex *moejs.Exception) 
 		}
 	}
 	ev.Cause = cause
+	if ex.Value.IsObject() && r.loop != nil && r.loop.realm != nil {
+		if frames := r.extractErrorFrames(ex.Value.AsObject(), msg); len(frames) > 0 {
+			ev.setStack(frames)
+			return ev
+		}
+	}
 	stackText := ex.Stack
 	if stackText == "" && r.loop != nil && r.loop.vm != nil {
 		stackText = r.loop.vm.StackTrace(ex)
 	}
 	if stackText != "" {
-		ev.setStack(r.parseJSStackString(stackText))
+		ev.setStack(r.parseJSStackString(stripErrorHeader(stackText, msg)))
 	}
 	return ev
 }
@@ -1824,16 +1885,42 @@ func (r *Runtime) mapRejectedReason(defaultFile string, reason moejs.Value) *Eva
 		} else {
 			ev.Cause = r.hostErrorCause(obj)
 		}
-		if r.loop != nil && r.loop.realm != nil {
-			if stackText := r.loop.realm.StackTrace(reason); stackText != "" {
-				ev.setStack(r.parseJSStackString(stackText))
-			} else if stackVal, ok := safeGetProp(r.loop.realm, obj, "stack"); ok && stackVal.IsString() {
-				ev.setStack(r.parseJSStackString(stackVal.AsString().GoString()))
+		if r.loop != nil && r.loop.realm != nil && !isJSProxy(obj) {
+			if frames := r.extractErrorFrames(obj, ev.Message); len(frames) > 0 {
+				ev.setStack(frames)
+			} else if stackVal, ok := obj.GetOwnDataValue(r.loop.realm.KeyFromGoString("stack")); ok && stackVal.IsString() {
+				// Only inspect own data property "stack"; never invoke user getters or Proxy traps.
+				ev.setStack(r.parseJSStackString(stripErrorHeader(stackVal.AsString().GoString(), ev.Message)))
 			}
 		}
 	}
 	r.enrichRuntimeError(ev)
 	return ev
+}
+
+func (r *Runtime) extractErrorFrames(obj *moejs.Object, header string) []StackFrame {
+	if obj == nil || r.loop == nil || r.loop.realm == nil {
+		return nil
+	}
+	if ed := obj.ErrorData(); ed != nil {
+		if raw := ed.Frames(); len(raw) > 0 {
+			return r.parseJSStackString(moejsengine.FormatStack(r.loop.realm, raw))
+		}
+		if stackText := r.loop.realm.StackTrace(objVal(obj)); stackText != "" {
+			return r.parseJSStackString(stripErrorHeader(stackText, header))
+		}
+	}
+	return nil
+}
+
+// stripErrorHeader removes the leading "Name: message\n" header from a V8/MoeJS
+// Error.stack string so multiline error messages containing "    at ..." cannot
+// spoof real stack frames.
+func stripErrorHeader(stackStr, header string) string {
+	if header != "" && strings.HasPrefix(stackStr, header+"\n") {
+		return stackStr[len(header)+1:]
+	}
+	return stackStr
 }
 
 func (r *Runtime) sourceLine(filename string, line int) int {

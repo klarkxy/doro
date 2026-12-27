@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -62,7 +63,8 @@ type moduleDoc struct {
 }
 
 type exitInterrupt struct {
-	code int
+	scopeID int64
+	code    int
 }
 
 // Describe the installed API without reading mutable JavaScript properties.
@@ -146,7 +148,7 @@ func (r *Runtime) lookupHostDoc(obj *moejs.Object) (hostDoc, bool) {
 				(len(doc.packageMember) > maxHelpBytes+previewRedactSlackBytes || r.redact(doc.packageMember) != doc.packageMember)) {
 			return hostDoc{}, false
 		}
-		if doc.Native {
+		if doc.Native && len(r.bootstrapGlobals) > 0 && doc.exports == nil {
 			if name, _, found := strings.Cut(doc.Name, "."); found && !r.globalAttached(name) {
 				return hostDoc{}, false
 			}
@@ -288,7 +290,7 @@ func (r *Runtime) installBuiltins(vm *moejs.Runtime) {
 			seq := r.loop.CurrentExecScope()
 			if scope := r.getScope(seq); scope != nil {
 				scope.triggerExit(r.loop, code)
-				intr := exitInterrupt{code: code}
+				intr := exitInterrupt{scopeID: seq, code: code}
 				r.loop.SelfInterrupt(seq, intr)
 				return moejs.Undefined(), &moejs.InterruptedError{Value: intr}
 			}
@@ -332,27 +334,48 @@ func (r *Runtime) readOwnPropNames(vm *moejs.Runtime, obj *moejs.Object, limit i
 	if obj == nil || isJSProxy(obj) {
 		return nil, nil, 0, false
 	}
-	keys := obj.OwnPropertyKeys()
-	strKeys := make([]moejsengine.PropertyKey, 0, len(keys))
-	for _, k := range keys {
-		if !k.IsSymbol() && !k.IsPrivate() {
-			strKeys = append(strKeys, k)
+	// Avoid allocating millions of index keys for large TypedArrays when a bounded
+	// limit is requested (e.g. dir(new Uint8Array(32*1024*1024))).
+	if obj.Class() == moejsengine.ClassTypedArray && limit > 0 {
+		if elems, ok := obj.TypedArrayElements(); ok {
+			elemLen := reflect.ValueOf(elems).Len()
+			if elemLen > limit {
+				out := make([]string, 0, min(limit, maxDirItems+1))
+				remaining := maxHelpBytes
+				for i := range limit {
+					name := strconv.Itoa(i)
+					if forHelp {
+						if len(name) > remaining {
+							break
+						}
+						remaining -= len(name)
+					}
+					out = append(out, name)
+				}
+				return out, nil, elemLen, true
+			}
 		}
 	}
-	total := len(strKeys)
-	n := total
-	if limit > 0 && n > limit {
-		n = limit
+	keys := obj.OwnPropertyKeys()
+	outCap := len(keys)
+	if limit > 0 && outCap > limit {
+		outCap = limit
 	}
-	out := make([]string, 0, min(n, maxDirItems+1))
+	out := make([]string, 0, min(outCap, maxDirItems+1))
 	var loneIdx map[int]bool
 	remaining := maxHelpBytes
-	for i := range n {
-		k := strKeys[i]
-		var rawStr *moejsengine.String
+	total := 0
+	for _, k := range keys {
+		if k.IsSymbol() || k.IsPrivate() {
+			continue
+		}
+		total++
+		if limit > 0 && len(out) >= limit {
+			continue
+		}
 		var name string
 		if k.IsString() {
-			rawStr = k.String()
+			rawStr := k.String()
 			if forHelp {
 				key, fits := fitJSString(rawStr, remaining)
 				if fits && !hasLoneSurrogate(rawStr, key) {

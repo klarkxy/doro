@@ -40,16 +40,22 @@ jobs:
           set -euo pipefail
 
           # 1. Runtime module (mode/) go.mod guardrails:
-          #    - sole direct dependency must be github.com/dop251/goja
-          #    - all requires (direct + indirect) must stay within the audited goja runtime allowlist
+          #    - direct dependencies must stay limited to the audited JS engine(s)
+          #      (temporarily both goja and moejs during migration #343; #352 removes goja)
+          #    - all requires (direct + indirect) must stay within the audited runtime allowlist
+          expected_mode_direct_deps="$(printf '%s\n' \
+            'github.com/MoeForge/moejs' \
+            'github.com/dop251/goja' | sort)"
           mode_direct_deps="$(cd mode && go mod edit -json | jq -r '.Require[]? | select((.Indirect // false) | not) | .Path' | sort)"
-          if [ "$mode_direct_deps" != "github.com/dop251/goja" ]; then
-            echo "ERROR: mode/go.mod must only directly require github.com/dop251/goja, got:"
+          if [ "$mode_direct_deps" != "$expected_mode_direct_deps" ]; then
+            echo "ERROR: mode/go.mod direct dependencies must only be github.com/MoeForge/moejs and github.com/dop251/goja (during migration), got:"
             echo "$mode_direct_deps"
             exit 1
           fi
 
           allowed_mode_reqs="$(printf '%s\n' \
+            'github.com/MoeForge/moego' \
+            'github.com/MoeForge/moejs' \
             'github.com/dlclark/regexp2/v2' \
             'github.com/dop251/goja' \
             'github.com/go-sourcemap/sourcemap' \
@@ -73,39 +79,58 @@ jobs:
 
           forbidden_pattern='^(github\.com/dop251/goja_nodejs|github\.com/modelcontextprotocol|github\.com/openai|github\.com/anthropics|github\.com/sashabaranov/go-openai|google\.golang\.org/genai|github\.com/charmbracelet|github\.com/rivo/tview|github\.com/gdamore/tcell|github\.com/jroimartin/gocui)(/|$)|agent-client-protocol|agentclientprotocol|(^|/)(acp|acp-go|go-acp)(/|$)'
 
-          # 2. Package-graph & boundary import guardrails across all release OS targets, default/debug tags, and tests.
-          for goos in linux darwin windows; do
+          # 2. Package-graph & boundary import guardrails across all release OS/arch targets, default/debug tags, and tests.
+          for target in "linux amd64" "linux arm64" "darwin amd64" "darwin arm64" "windows amd64" "windows arm64"; do
+            read -r goos goarch <<< "$target"
             for tags in "" "debug"; do
               tag_args=()
               if [ -n "$tags" ]; then
                 tag_args=(-tags "$tags")
               fi
 
-              mode_deps="$(cd mode && CGO_ENABLED=0 GOOS="$goos" GOARCH=amd64 go list "${tag_args[@]}" -test -deps ./...)"
+              mode_deps="$(cd mode && CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go list "${tag_args[@]}" -test -deps ./...)"
               if grep -Eiq "$forbidden_pattern" <<< "$mode_deps"; then
-                echo "ERROR: forbidden dependency detected in mode/ package graph (GOOS=${goos}, tags=${tags:-none}):"
+                echo "ERROR: forbidden dependency detected in mode/ package graph (GOOS=${goos}, GOARCH=${goarch}, tags=${tags:-none}):"
                 grep -Ei "$forbidden_pattern" <<< "$mode_deps"
                 exit 1
               fi
 
-              mode_boundary_imports="$(cd mode && CGO_ENABLED=0 GOOS="$goos" GOARCH=amd64 go list "${tag_args[@]}" -f '{{range .Imports}}{{.}}{{"\n"}}{{end}}{{range .TestImports}}{{.}}{{"\n"}}{{end}}{{range .XTestImports}}{{.}}{{"\n"}}{{end}}' . ./internal/session ./internal/modules)"
-              if grep -Eq '^github\.com/dop251/goja(/|$)' <<< "$mode_boundary_imports"; then
-                echo "ERROR: goja must not be imported directly by mode, mode/internal/session, or mode/internal/modules (GOOS=${goos}, tags=${tags:-none}):"
-                grep -E '^github\.com/dop251/goja(/|$)' <<< "$mode_boundary_imports"
+              mode_pkg_imports="$(cd mode && CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go list "${tag_args[@]}" -f '{{$p := .ImportPath}}{{range .Imports}}{{$p}} {{.}}{{"\n"}}{{end}}{{range .TestImports}}{{$p}} {{.}}{{"\n"}}{{end}}{{range .XTestImports}}{{$p}} {{.}}{{"\n"}}{{end}}' ./...)"
+              bad_goja_imports="$(awk '$1 != "github.com/klarkxy/doro/mode/internal/engine" && $2 ~ /^github\.com\/dop251\/goja(\/|$)/' <<< "$mode_pkg_imports")"
+              if [ -n "$bad_goja_imports" ]; then
+                echo "ERROR: goja must only be imported by mode/internal/engine (GOOS=${goos}, GOARCH=${goarch}, tags=${tags:-none}):"
+                echo "$bad_goja_imports"
+                exit 1
+              fi
+              bad_moejs_imports="$(awk '$1 != "github.com/klarkxy/doro/mode/internal/moengine" && $2 ~ /^github\.com\/MoeForge\/moejs(\/|$)/' <<< "$mode_pkg_imports")"
+              if [ -n "$bad_moejs_imports" ]; then
+                echo "ERROR: moejs must only be imported by mode/internal/moengine (GOOS=${goos}, GOARCH=${goarch}, tags=${tags:-none}):"
+                echo "$bad_moejs_imports"
+                exit 1
+              fi
+              bad_moego_imports="$(awk '$2 ~ /^github\.com\/MoeForge\/moego(\/|$)/' <<< "$mode_pkg_imports")"
+              if [ -n "$bad_moego_imports" ]; then
+                echo "ERROR: moego must not be imported directly by any mode package (GOOS=${goos}, GOARCH=${goarch}, tags=${tags:-none}):"
+                echo "$bad_moego_imports"
                 exit 1
               fi
 
-              root_deps="$(CGO_ENABLED=0 GOOS="$goos" GOARCH=amd64 go list "${tag_args[@]}" -test -deps ./...)"
+              root_deps="$(CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go list "${tag_args[@]}" -test -deps ./...)"
               if grep -Eq '^github\.com/dop251/goja_nodejs(/|$)' <<< "$root_deps"; then
-                echo "ERROR: forbidden dependency github.com/dop251/goja_nodejs detected in root module (GOOS=${goos}, tags=${tags:-none}):"
+                echo "ERROR: forbidden dependency github.com/dop251/goja_nodejs detected in root module (GOOS=${goos}, GOARCH=${goarch}, tags=${tags:-none}):"
                 grep -E '^github\.com/dop251/goja_nodejs(/|$)' <<< "$root_deps"
                 exit 1
               fi
 
-              root_direct_imports="$(CGO_ENABLED=0 GOOS="$goos" GOARCH=amd64 go list "${tag_args[@]}" -f '{{range .Imports}}{{.}}{{"\n"}}{{end}}{{range .TestImports}}{{.}}{{"\n"}}{{end}}{{range .XTestImports}}{{.}}{{"\n"}}{{end}}' ./...)"
+              root_direct_imports="$(CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go list "${tag_args[@]}" -f '{{range .Imports}}{{.}}{{"\n"}}{{end}}{{range .TestImports}}{{.}}{{"\n"}}{{end}}{{range .XTestImports}}{{.}}{{"\n"}}{{end}}' ./...)"
               if grep -Eq '^github\.com/dop251/goja(/|$)' <<< "$root_direct_imports"; then
-                echo "ERROR: root CLI packages must not import goja directly (GOOS=${goos}, tags=${tags:-none}):"
+                echo "ERROR: root CLI packages must not import goja directly (GOOS=${goos}, GOARCH=${goarch}, tags=${tags:-none}):"
                 grep -E '^github\.com/dop251/goja(/|$)' <<< "$root_direct_imports"
+                exit 1
+              fi
+              if grep -Eq '^github\.com/MoeForge/(moejs|moego)(/|$)' <<< "$root_direct_imports"; then
+                echo "ERROR: root CLI packages must not import moejs or moego directly (GOOS=${goos}, GOARCH=${goarch}, tags=${tags:-none}):"
+                grep -E '^github\.com/MoeForge/(moejs|moego)(/|$)' <<< "$root_direct_imports"
                 exit 1
               fi
             done

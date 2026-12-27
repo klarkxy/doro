@@ -7,7 +7,6 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -304,15 +303,25 @@ func TestRuntimeLifecycle_RecoveryAfterJSException(t *testing.T) {
 		t.Fatalf("small stack recovery = %#v, want 5", got.Value)
 	}
 
-	// 6. Soft interrupt on tight CPU spin recovers cleanly for next turn.
-	spinCtx, spinCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	// 6. Soft interrupt on tight CPU spin (synchronized via sync host callback
+	// so the spin is guaranteed running before cancellation) recovers cleanly.
+	spinReady := make(chan struct{})
+	spinCtx, spinCancel := context.WithCancel(context.Background())
 	defer spinCancel()
-	if _, err := r.Eval(spinCtx, `while (true) {}`, nil); err == nil {
+	go func() {
+		<-spinReady
+		spinCancel()
+	}()
+	readyFn := NewSyncFunc("ready", func(_ context.Context, _ []any) (any, error) {
+		close(spinReady)
+		return nil, nil
+	})
+	if _, err := r.Eval(spinCtx, `inputs.ready(); while (true) {}`, map[string]any{"ready": readyFn}); err == nil {
 		t.Fatalf("expected interrupted error for infinite loop")
 	} else {
 		var ev *EvalError
-		if !errors.As(err, &ev) || ev.Kind != ErrKindInterrupted || ev.Stuck {
-			t.Fatalf("infinite loop interrupt = %+v, want non-stuck InterruptedError", err)
+		if !errors.As(err, &ev) || ev.Kind != ErrKindInterrupted || !ev.Started || ev.Stuck {
+			t.Fatalf("infinite loop interrupt = %+v, want Started=true Stuck=false InterruptedError", err)
 		}
 	}
 
@@ -329,50 +338,70 @@ func TestRuntimeLifecycle_RecoveryAfterJSException(t *testing.T) {
 }
 
 func TestRuntimeLifecycle_ShutdownAndCancelRaceSafety(t *testing.T) {
-	for round := range 10 {
+	for round := range 8 {
 		r, err := NewRuntime(RuntimeOptions{})
 		if err != nil {
 			t.Fatalf("round %d NewRuntime: %v", round, err)
 		}
 
-		var hostStarted atomic.Int32
+		hostStarted := make(chan struct{})
+		hostExited := make(chan error, 1)
 		slowHost := NewFunc("slow", func(ctx context.Context, _ []any) (any, error) {
-			hostStarted.Add(1)
+			close(hostStarted)
 			select {
 			case <-ctx.Done():
+				hostExited <- ctx.Err()
 				return nil, ctx.Err()
-			case <-time.After(2 * time.Second):
+			case <-time.After(5 * time.Second):
+				hostExited <- nil
 				return "done", nil
 			}
 		})
 
-		var wg sync.WaitGroup
-		// Concurrent foreground eval waiting on slow async host call.
-		evalCtx, evalCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-		wg.Add(1)
+		evalCtx, evalCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		evalErrCh := make(chan error, 1)
 		go func() {
-			defer wg.Done()
-			_, _ = r.Eval(evalCtx, `setInterval(() => {}, 5); await inputs.slow()`, map[string]any{"slow": slowHost})
+			_, evalErr := r.Eval(evalCtx, `setInterval(() => {}, 5); await inputs.slow()`, map[string]any{"slow": slowHost})
+			evalErrCh <- evalErr
 		}()
 
-		// Concurrent eval spinning in JS.
-		spinCtx, spinCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_, _ = r.Eval(spinCtx, `let x = 0; for (let i = 0; i < 1e7; i++) x += i; x`, nil)
-		}()
+		select {
+		case <-hostStarted:
+		case <-time.After(2 * time.Second):
+			evalCancel()
+			r.Close()
+			t.Fatalf("round %d: slow host call did not start in time", round)
+		}
 
-		time.Sleep(15 * time.Millisecond)
+		var closedCleanly bool
 		if round%2 == 0 {
 			evalCancel()
-			r.CloseTimeout(2 * time.Second)
+			closedCleanly = r.CloseTimeout(2 * time.Second)
 		} else {
-			r.CloseTimeout(2 * time.Second)
+			closedCleanly = r.CloseTimeout(2 * time.Second)
 			evalCancel()
 		}
-		spinCancel()
-		wg.Wait()
+		if !closedCleanly {
+			t.Fatalf("round %d: CloseTimeout returned false", round)
+		}
+
+		select {
+		case hErr := <-hostExited:
+			if hErr == nil {
+				t.Fatalf("round %d: expected canceled host error, got nil", round)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("round %d: slow host goroutine did not observe cancellation", round)
+		}
+
+		select {
+		case evalErr := <-evalErrCh:
+			if evalErr == nil {
+				t.Fatalf("round %d: expected canceled/closed eval error, got nil", round)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("round %d: Eval did not return after Close", round)
+		}
 	}
 }
 
@@ -457,5 +486,135 @@ func TestRuntimeLifecycle_MemoryLimitMeasurementAndRebase(t *testing.T) {
 	}
 	if res := mustEval(t, r, `40 + 2`, nil); res.Value != int64(42) {
 		t.Fatalf("subsequent turn after MemoryLimit recovery = %#v, want 42", res.Value)
+	}
+}
+
+func TestRuntimeLifecycle_CrossTurnExitDoesNotInterruptSettlingTurn(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	defer r.Close()
+
+	turnAReady := make(chan struct{})
+	readyFn := NewSyncFunc("ready", func(_ context.Context, _ []any) (any, error) {
+		close(turnAReady)
+		return nil, nil
+	})
+
+	type turnOut struct {
+		res ExecResult
+		err error
+	}
+	turnACh := make(chan turnOut, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		res, evalErr := r.Eval(ctx, `
+			let release;
+			const shared = new Promise(res => { release = res; });
+			shared.then(() => { exit(7); });
+			inputs.ready();
+			await new Promise(() => {});
+		`, map[string]any{"ready": readyFn})
+		turnACh <- turnOut{res: res, err: evalErr}
+	}()
+
+	<-turnAReady
+
+	// Turn B resolves Turn A's shared Promise (triggering Turn A's exit(7) callback)
+	// and must still complete cleanly with 42 instead of receiving Turn A's interrupt.
+	resB := mustEval(t, r, `release(); 42`, nil)
+	if resB.Value != int64(42) {
+		t.Fatalf("Turn B got %+v, want Value=42", resB)
+	}
+
+	outA := <-turnACh
+	if outA.err != nil {
+		t.Fatalf("Turn A err = %v, want clean exit(7)", outA.err)
+	}
+	if !outA.res.ExitRequested || outA.res.ExitCode != 7 {
+		t.Fatalf("Turn A = %+v, want ExitRequested=true ExitCode=7", outA.res)
+	}
+}
+
+func TestRuntimeLifecycle_ReviewEdgeCases(t *testing.T) {
+	// 1. Reentrant Eval from loop goroutine returns ErrLoopReentrant without deadlocking.
+	var reentrantErr error
+	var rRe *Runtime
+	rRe, err := NewRuntime(RuntimeOptions{
+		OnConsole: func(ConsoleEntry) {
+			_, reentrantErr = rRe.Eval(context.Background(), `1`, nil)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRuntime reentrant: %v", err)
+	}
+	mustEval(t, rRe, `console.log("hi"); 1`, nil)
+	rRe.Close()
+	if !errors.Is(reentrantErr, ErrLoopReentrant) {
+		t.Fatalf("reentrant Eval err = %v, want ErrLoopReentrant", reentrantErr)
+	}
+
+	// 2. Direct Loop().Interrupt preserves EvalError.Started = true.
+	r, err := NewRuntime(RuntimeOptions{})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	defer r.Close()
+
+	startedCh := make(chan struct{})
+	go func() {
+		<-startedCh
+		r.Loop().Interrupt(context.Canceled)
+	}()
+	markReady := NewSyncFunc("markReady", func(_ context.Context, _ []any) (any, error) {
+		close(startedCh)
+		return nil, nil
+	})
+	_, err = r.Eval(context.Background(), `globalThis.changed = 1; inputs.markReady(); while (true) {}`, map[string]any{"markReady": markReady})
+	var ev *EvalError
+	if !errors.As(err, &ev) || ev.Kind != ErrKindInterrupted || !ev.Started {
+		t.Fatalf("direct loop interrupt = %+v, want ErrKindInterrupted with Started=true", err)
+	}
+
+	// 3. Rejected plain object with stack getter must NOT invoke getter during tracking.
+	if got := mustEval(t, r, `let reads = 0; Promise.reject({get stack(){ reads++; return ""; }}).catch(() => {}); reads`, nil); got.Value != int64(0) {
+		t.Fatalf("stack getter reads = %#v, want 0", got.Value)
+	}
+
+	// 4. Multiline error message containing fake "at ..." lines must not spoof stack frames.
+	_, err = r.Eval(context.Background(), `throw new Error("failed\n    at spoofed (other.js:77:9)")`, nil)
+	if !errors.As(err, &ev) || ev.Kind != ErrKindRuntime {
+		t.Fatalf("multiline error = %v, want ErrKindRuntime", err)
+	}
+	if ev.Filename == "other.js" || (len(ev.Stack) > 0 && ev.Stack[0].Filename == "other.js") {
+		t.Fatalf("multiline message spoofed stack: filename=%q stack=%+v", ev.Filename, ev.Stack)
+	}
+
+	// 5. Bounded dir() on large TypedArray and help() on loaded native module functions.
+	reg := modules.NewStaticRegistry(nil)
+	if err := reg.RegisterNative("fs", map[string]any{
+		"read": NewHostFunc(HostFuncOptions{
+			Name:        "fs.read",
+			Description: "read(path) reads a file",
+			Sync:        true,
+		}, func(_ context.Context, _ []any) (any, error) { return "ok", nil }),
+	}); err != nil {
+		t.Fatalf("RegisterNative fs: %v", err)
+	}
+	rMod, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatalf("NewRuntime mod: %v", err)
+	}
+	defer rMod.Close()
+
+	helpStr := mustEval(t, rMod, `help(require("fs").read)`, nil).Value.(string)
+	if !strings.Contains(helpStr, "read(path) reads a file") {
+		t.Fatalf("help(require('fs').read) = %q, missing host description", helpStr)
+	}
+	dirRes := mustEval(t, rMod, `dir(new Uint8Array(1024 * 1024)).length`, nil)
+	if dirRes.Value != int64(maxDirItems+1) {
+		t.Fatalf("dir(large Uint8Array).length = %#v, want %d", dirRes.Value, maxDirItems+1)
 	}
 }

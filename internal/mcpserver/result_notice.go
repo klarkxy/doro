@@ -27,7 +27,7 @@ func isMissingHistoryRef(message string) bool {
 // by the script, never the completeness of a file, search, or tool response.
 func applyResultHints(out *RunCodeOutput, sub host.SubmitResult) {
 	res := sub.Result
-	notice = res.AppendSourceNotice(notice)
+	out.Notice = res.AppendSourceNotice(out.Notice)
 	var hints []string
 	if out.Notice != "" {
 		hints = append(hints, out.Notice)

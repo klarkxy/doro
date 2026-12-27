@@ -154,7 +154,9 @@ func TestSourceHintPreservesLifecycleNotice(t *testing.T) {
 		HasResult: true, Truncated: true, SourceWarningsDropped: 1, BackgroundLogsTruncated: true,
 		SourceWarnings: []mode.SourceWarning{{Source: "fs.list", Reason: "maxEntries", Truncated: true, Hint: "Continue with offset: 1."}},
 	}}
-	hint := appendTruncationHint("Existing notice.", partial)
+	out := RunCodeOutput{Notice: "Existing notice."}
+	applyResultHints(&out, partial)
+	hint := out.Notice
 	for _, want := range []string{"Existing notice.", "fs.list", "offset: 1", "reset", "omitted", "Background logs"} {
 		if !strings.Contains(hint, want) {
 			t.Errorf("missing %q from %q", want, hint)

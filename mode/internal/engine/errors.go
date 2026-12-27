@@ -111,10 +111,15 @@ func safeHostError(err error) error {
 	return err
 }
 
+func nilErrorPointer(err error) bool {
+	v := reflect.ValueOf(err)
+	return v.Kind() == reflect.Pointer && v.IsNil()
+}
+
 func snapshotHostBranch(err error) error {
 	// Do not leave a nil receiver in the tree for a later errors.Is/As
 	// traversal, even when an earlier sibling supplied the classification.
-	if v := reflect.ValueOf(err); v.Kind() == reflect.Pointer && v.IsNil() {
+	if nilErrorPointer(err) {
 		return &hostErrorBranch{original: err}
 	}
 	switch e := err.(type) {
@@ -153,8 +158,25 @@ type hostErrorBranch struct {
 
 func (e *hostErrorBranch) Error() string   { return "host error (details unavailable)" }
 func (e *hostErrorBranch) Unwrap() []error { return e.children }
+
+// Match the original node only. Calling errors.Is or errors.As on it
+// would traverse the live JS branch instead of the captured children.
 func (e *hostErrorBranch) Is(target error) bool {
-	return reflect.ValueOf(e.original).Comparable() && e.original == target
+	if reflect.ValueOf(e.original).Comparable() && e.original == target {
+		return true
+	}
+	matcher, ok := e.original.(interface{ Is(error) bool })
+	return ok && !nilErrorPointer(e.original) && matcher.Is(target)
+}
+
+func (e *hostErrorBranch) As(target any) bool {
+	dst := reflect.ValueOf(target).Elem()
+	if v := reflect.ValueOf(e.original); v.Type().AssignableTo(dst.Type()) {
+		dst.Set(v)
+		return true
+	}
+	matcher, ok := e.original.(interface{ As(any) bool })
+	return ok && !nilErrorPointer(e.original) && matcher.As(target)
 }
 
 // Exporting an ordinary JS object recursively evaluates its enumerable getters.

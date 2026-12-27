@@ -82,13 +82,12 @@ func (m *moduleLoader) replaceModule(vm *goja.Runtime, key resolveKey, resolved 
 	}
 	timers := loop.timerCheckpoint()
 	m.moduleCache = moduleCache{
-		cache:          maps.Clone(before.cache),
-		loadedPackages: maps.Clone(before.loadedPackages),
-		resolvedIDs:    maps.Clone(before.resolvedIDs),
-		pendingIDs:     maps.Clone(before.pendingIDs),
-		cycles:         slices.Clone(before.cycles),
-		loadedCount:    before.loadedCount - 1,
-		totalBytes:     before.totalBytes - old.sourceBytes,
+		cache:       maps.Clone(before.cache),
+		resolvedIDs: maps.Clone(before.resolvedIDs),
+		pendingIDs:  maps.Clone(before.pendingIDs),
+		cycles:      slices.Clone(before.cycles),
+		loadedCount: before.loadedCount - 1,
+		totalBytes:  before.totalBytes - old.sourceBytes,
 	}
 	// Discard newly bound native exports' help alongside a failed candidate.
 	hostDocs, modDocs := m.rt.nativeHostDocs, m.rt.modDocs

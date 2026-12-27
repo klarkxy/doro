@@ -28,12 +28,64 @@ const (
 	maxModuleEntries      = 1024
 	maxModuleProbes       = 1024
 	maxManifestBytes      = 1 << 20
+	maxProbeNameBytes     = 384 // same name bound as the capability catalog
 )
+
+var errScriptManifest = errors.New("cannot inspect a script as a manifest during discovery")
 
 type moduleScanBudget struct {
 	entries       int
 	probes        int
 	manifestBytes int64
+}
+
+func newModuleScanBudget() *moduleScanBudget {
+	return &moduleScanBudget{entries: maxModuleEntries, probes: maxModuleProbes, manifestBytes: maxManifestBytes}
+}
+
+func (b *moduleScanBudget) exhausted() bool {
+	return b.probes == 0 || b.manifestBytes == 0
+}
+
+// ProbeLocalModules checks exact bare names, including exported subpaths, on
+// a loader from ModuleMount.Loader or NewGuardedDirSourceLoader. It checks
+// files and reads manifests only, without listing directories or running JS.
+// A present key reports whether the local entry resolves. Missing keys are
+// unverified (unavailable loader, script-backed manifest or scan limit). Pass all
+// declarations together in priority order so they share one scan budget.
+func ProbeLocalModules(loader mode.SourceLoader, names []string) map[string]bool {
+	l, ok := loader.(*dirSourceLoader)
+	if !ok || l == nil || len(names) == 0 {
+		return nil
+	}
+	root, err := l.openRoot()
+	if err != nil {
+		return nil
+	}
+	defer root.Close()
+	budget := newModuleScanBudget()
+	reg := mode.NewStaticRegistry(l.probeLoader(root, budget))
+	results := make(map[string]bool)
+	for _, name := range names[:min(len(names), maxModuleCandidates)] {
+		if budget.exhausted() {
+			break
+		}
+		if len(name) > maxProbeNameBytes {
+			continue
+		}
+		if _, seen := results[name]; seen {
+			continue
+		}
+		err := reg.CheckBareSpecifier(name)
+		if errors.Is(err, mode.ErrModuleLimitExceeded) || errors.Is(err, errScriptManifest) {
+			continue
+		}
+		results[name] = err == nil
+	}
+	if l.currentRoot() == nil {
+		return nil
+	}
+	return results
 }
 
 // ListPackages captures an independent, bounded view at window creation.
@@ -55,7 +107,7 @@ func (l *dirSourceLoader) ListPackagesMatching(include func(string) bool) []stri
 // ListPackagesWithProbe binds memory and directory candidates to one root
 // and budget. The probe is only valid for the duration of the scan.
 func (l *dirSourceLoader) ListPackagesWithProbe(prepare func(mode.SourceLoader) func(string) bool) []string {
-	budget := &moduleScanBudget{entries: maxModuleEntries, probes: maxModuleProbes, manifestBytes: maxManifestBytes}
+	budget := newModuleScanBudget()
 	root, err := l.openRoot()
 	if err != nil {
 		prepare(l.probeLoader(nil, budget))
@@ -140,8 +192,7 @@ func (l *dirSourceLoader) listPackages(root *os.Root, budget *moduleScanBudget, 
 	seen := make(map[string]struct{})
 	var names []string
 	done := func() bool {
-		return len(names) >= maxScannedModuleNames || len(seen) >= maxModuleCandidates ||
-			budget.probes == 0 || budget.manifestBytes == 0
+		return len(names) >= maxScannedModuleNames || len(seen) >= maxModuleCandidates || budget.exhausted()
 	}
 	add := func(dir, scope string, entry fs.DirEntry) {
 		name := entry.Name()
@@ -561,6 +612,12 @@ func readModuleFile(root *os.Root, target string, info os.FileInfo, virtualPath 
 	if scan != nil {
 		if !strings.HasSuffix(virtualPath, "/package.json") {
 			return nil, nil
+		}
+		// A package.json symlink can point at a script. Never read its
+		// contents as discovery metadata, even if the link itself was allowed.
+		switch strings.ToLower(filepath.Ext(target)) {
+		case ".js", ".cjs", ".mjs":
+			return nil, errScriptManifest
 		}
 		if st.Size() > scan.manifestBytes {
 			return nil, mode.ErrModuleLimitExceeded

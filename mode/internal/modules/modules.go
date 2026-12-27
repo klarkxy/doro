@@ -533,6 +533,16 @@ func (r *StaticRegistry) listSourcePackages(available map[string]ModuleInfo) []s
 	return slices.Compact(names)
 }
 
+// CheckBareSpecifier resolves an exact bare name or package subpath without
+// initializing the module. Supply a discovery loader to avoid reading scripts.
+func (r *StaticRegistry) CheckBareSpecifier(name string) error {
+	if r == nil || !ValidCatalogName(name) {
+		return ErrInvalidSpecifier
+	}
+	_, err := Resolve(r, "", "", name)
+	return err
+}
+
 // CanResolvePackage checks a top-level require without initializing the module.
 // Resolution can call the source loader, including for package.json metadata.
 func (r *StaticRegistry) CanResolvePackage(name string) bool {

@@ -80,7 +80,7 @@ func StartupCatalogWithBudget(reg mode.ModuleRegistry, redact func(string) strin
 			}
 		}
 		visible = append(visible, c)
-		if !identifier.MatchString(c.Module) {
+		if !c.FitsWindowLimits() || !identifier.MatchString(c.Module) {
 			continue
 		}
 		switch c.Source {
@@ -108,7 +108,7 @@ func summarize(items []mode.Capability, budget int) string {
 	groups := map[string]*taskGroup{}
 	partial := false
 	for _, c := range items {
-		if c.Source == "index" {
+		if c.Source == "index" || !c.FitsWindowLimits() {
 			partial = true
 			continue
 		}

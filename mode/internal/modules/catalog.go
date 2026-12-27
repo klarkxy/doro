@@ -23,6 +23,13 @@ type Capability struct {
 	Operation
 }
 
+// FitsWindowLimits checks only the identity and status byte limits shared
+// by search and help(id). Visibility, redaction and execution policy are
+// separate checks. Host metadata can retain operations beyond these limits.
+func (c Capability) FitsWindowLimits() bool {
+	return len(c.Source)+len(c.Module)+len(c.Name) <= 384 && len(c.Status) <= 64
+}
+
 // NativeCatalogCount detects additions because StaticRegistry only supports
 // registering and replacing native modules. Replacements keep the same name.
 func NativeCatalogCount(r *StaticRegistry) int {

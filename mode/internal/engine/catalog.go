@@ -319,7 +319,8 @@ func (c *catalogIndex) add(module string, op modules.Operation) {
 }
 
 func (c *catalogIndex) candidate(module string, op modules.Operation) (modules.Capability, bool) {
-	if c.bounded && (len(op.Name)+len(module)+len(op.Source) > 384 || len(op.Status) > 64) {
+	item := modules.Capability{Module: module, Operation: op}
+	if c.bounded && !item.FitsWindowLimits() {
 		c.partial = true
 		return modules.Capability{}, false
 	}
@@ -344,7 +345,8 @@ func (c *catalogIndex) candidate(module string, op modules.Operation) (modules.C
 		}
 		c.seen[id] = struct{}{}
 	}
-	return modules.Capability{ID: id, Module: module, Operation: c.metadata(op)}, true
+	item.ID, item.Operation = id, c.metadata(op)
+	return item, true
 }
 
 func (c *catalogIndex) metadata(op modules.Operation) modules.Operation {

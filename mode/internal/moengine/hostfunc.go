@@ -441,6 +441,13 @@ func (r *Runtime) deriveCallContext(candidate *evalScope, boundScope *evalScope,
 	return callCtx, ownerScope, cleanup
 }
 
+// reloadCallTracker is optionally implemented by *reloadAttempt (see #350 reload.go)
+// so HostFunc records pending async calls started during a module reload attempt
+// while keeping hostfunc.go build-compatible with the Wave 1 baseline reloadAttempt.
+type reloadCallTracker interface {
+	trackPendingCall(scopeID int64)
+}
+
 // A native host can expose an object from a private module as a global
 // even when attaching to an existing VM. Only trust the original export.
 type globalExportProvider interface {
@@ -582,6 +589,15 @@ func (r *Runtime) wrapHostFunc(vm *moejs.Runtime, hf *HostFunc, path string, isN
 		if origin.id == 0 && origin.hosts == nil {
 			return rejectImmediate(hostError(context.Canceled))
 		}
+		if r.loop.IsScopeCanceled(origin.id) || (origin.hosts != nil && origin.hosts.stopped.Load()) {
+			if scope := r.getScope(origin.id); scope != nil && !scope.outcomeSent.Load() && !r.loop.IsBackgroundExecution() {
+				if hf.sync {
+					return moejs.Undefined(), nil
+				}
+				return r.loop.pendingPromise(), nil
+			}
+			return rejectImmediate(hostError(context.Canceled))
+		}
 		if boundScope != nil && (boundScope.aborted.Load() || r.loop.IsScopeCanceled(boundScope.scopeID) ||
 			(boundScope.hosts != nil && boundScope.hosts.stopped.Load())) {
 			return rejectImmediate(hostError(context.Canceled))
@@ -594,15 +610,17 @@ func (r *Runtime) wrapHostFunc(vm *moejs.Runtime, hf *HostFunc, path string, isN
 		}
 		if !r.loop.IsBackgroundExecution() {
 			if scope := r.getScope(r.loop.CurrentExecScope()); scope != nil && scope.exitRequested.Load() {
-				intr := exitInterrupt{code: int(scope.exitCode.Load())}
+				intr := exitInterrupt{scopeID: scope.scopeID, code: int(scope.exitCode.Load())}
 				r.loop.SelfInterrupt(scope.scopeID, intr)
 				return moejs.Undefined(), &moejs.InterruptedError{Value: intr}
 			}
 		}
 
 		var candidate *evalScope
+		var activeReload *reloadAttempt
 		if !hf.sync && r.modLoader != nil && r.modLoader.reload != nil {
-			candidate = r.modLoader.reload.owner
+			activeReload = r.modLoader.reload
+			candidate = activeReload.owner
 		}
 		origin = r.resolveHostOrigin(r.loop.execScope, boundScope)
 		callCtx, ownerScope, cleanup := r.deriveCallContext(candidate, boundScope, origin)
@@ -680,10 +698,20 @@ func (r *Runtime) wrapHostFunc(vm *moejs.Runtime, hf *HostFunc, path string, isN
 			cleanup()
 			return objVal(p.promise), nil
 		}
+		trackedReload := false
+		if candidate != nil && activeReload != nil {
+			if tracker, ok := any(activeReload).(reloadCallTracker); ok {
+				tracker.trackPendingCall(origin.id)
+				trackedReload = true
+			}
+		}
 
 		go func() {
 			defer cleanup()
 			if candidate != nil && candidate.aborted.Load() {
+				if !trackedReload {
+					r.loop.finishHostCall(origin.id, false)
+				}
 				return
 			}
 
@@ -701,6 +729,9 @@ func (r *Runtime) wrapHostFunc(vm *moejs.Runtime, hf *HostFunc, path string, isN
 				retNode, warning, err = prepareHostResult(res, r.inputLimits, name)
 			}
 			if (ownerScope != nil && ownerScope.aborted.Load()) || (candidate != nil && candidate.aborted.Load()) {
+				if candidate != nil && candidate.aborted.Load() && !trackedReload {
+					r.loop.finishHostCall(origin.id, false)
+				}
 				return
 			}
 			scheduled := r.loop.RunOnLoop(func(vm *moejs.Runtime) {
@@ -711,7 +742,7 @@ func (r *Runtime) wrapHostFunc(vm *moejs.Runtime, hf *HostFunc, path string, isN
 						(candidate != nil && candidate.aborted.Load()) ||
 						!ownerScope.canSettleHostCall() ||
 						r.loop.currentScopeCanceled() {
-						if candidate == nil || !candidate.aborted.Load() {
+						if !trackedReload || candidate == nil || !candidate.aborted.Load() {
 							r.loop.finishHostCall(origin.id, false)
 						}
 						return

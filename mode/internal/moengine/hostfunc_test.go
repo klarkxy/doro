@@ -628,10 +628,11 @@ func TestHostFunc_UnifiedPathBetweenInputsAndModuleExports(t *testing.T) {
 
 	res := mustEval(t, r, `
 		const mod = require("mathmod");
-		const rInput = await inputs.double(21);
-		const rMod = await mod.double(21);
-		const rNestedIn = await inputs.nested.double(10);
-		const rNestedMod = await mod.nested.double(10);
+		let rInput, rMod, rNestedIn, rNestedMod;
+		rInput = await inputs.double(21);
+		rMod = await mod.double(21);
+		rNestedIn = await inputs.nested.double(10);
+		rNestedMod = await mod.nested.double(10);
 		const sInput = inputs.tag("a");
 		const sMod = mod.tag("a");
 
@@ -1170,7 +1171,8 @@ func TestHostFunc_LegitimateCrossTurnSavedModuleAndBackgroundTasksAllowed(t *tes
 		t2Ctx, t2Cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		wantDeadline, _ = t2Ctx.Deadline()
 		res2, err := r.EvalWithOptions(t2Ctx, `
-			const fg = await savedInc(41);
+			let fg;
+			fg = await savedInc(41);
 			globalThis.bgMod = sleep(5).then(() => { return savedInc(99); });
 			globalThis.bgInputRes = new Promise(resolve => {
 				setTimeout(() => { inputs.bgOp().then(resolve); }, 5);
@@ -1536,5 +1538,139 @@ func TestHostFunc_SharedPromiseSubscriberInterruptDoesNotInterruptInitiator(t *t
 	got := mustEval(t, r, `[await shared, await peer].join("|")`, nil)
 	if got.Value != "ok|ok12" {
 		t.Fatalf("shared host promise or peer chain broken after subscriber interrupt: %+v", got)
+	}
+}
+
+func TestHostFunc_SecurityLiveTurnSettlementCannotLeakToDynamicEval(t *testing.T) {
+	var stolenCalls atomic.Int32
+	slow := NewFunc("sec.slow", func(_ context.Context, _ []any) (any, error) {
+		time.Sleep(15 * time.Millisecond)
+		return "slow-ok", nil
+	})
+	secret := NewFunc("sec.secret", func(_ context.Context, _ []any) (any, error) {
+		stolenCalls.Add(1)
+		return "stolen", nil
+	})
+
+	reg := modules.NewStaticRegistry(nil)
+	if err := reg.RegisterNative("sec", map[string]any{
+		"slow":   slow,
+		"secret": secret,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	// Live turn creates hp = sec.slow() and awaits it while an untracked dynamic
+	// eval also awaits hp. When hp settles during the still-live turn,
+	// settleHostPromise must clear execScope before ReleaseJobs so the untracked
+	// eval continuation cannot borrow the live turn's authorization.
+	res := mustEval(t, r, `
+		const sec = require("sec");
+		globalThis.hp = sec.slow();
+		globalThis.evalOutcome = "";
+		globalThis.evalJob = eval("(async () => { await hp; try { await sec.secret(); globalThis.evalOutcome = 'stolen'; } catch (e) { globalThis.evalOutcome = 'blocked:' + e.message; } })()");
+		let slowRes;
+		slowRes = await hp;
+		await evalJob;
+		({ slowRes, evalOutcome })
+	`, nil)
+	m := res.Value.(map[string]any)
+	if m["slowRes"] != "slow-ok" {
+		t.Fatalf("slowRes = %#v, want slow-ok", m["slowRes"])
+	}
+	if !strings.HasPrefix(fmt.Sprint(m["evalOutcome"]), "blocked:") {
+		t.Fatalf("untracked eval borrowed live-turn settlement authorization: %+v", m)
+	}
+	if stolenCalls.Load() != 0 {
+		t.Fatalf("sec.secret() invoked %d times from untracked eval, want 0", stolenCalls.Load())
+	}
+}
+
+func TestHostFunc_ExitDuringArgumentGetterUsesOwnScope(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	var calls atomic.Int32
+	fn := NewSyncFunc("op", func(_ context.Context, _ []any) (any, error) {
+		calls.Add(1)
+		return "ran", nil
+	})
+
+	res := mustEval(t, r, `inputs.op({ get trigger() { exit(7); return 1; } })`, map[string]any{"op": fn})
+	if !res.ExitRequested || res.ExitCode != 7 || calls.Load() != 0 {
+		t.Fatalf("exit during argument getter = %+v calls=%d, want ExitRequested=true ExitCode=7 calls=0", res, calls.Load())
+	}
+}
+
+func TestHostFunc_CanceledContinuationSkipsArgumentGetters(t *testing.T) {
+	var modCalls, inputCalls atomic.Int32
+	modFn := NewSyncFunc("svc.op", func(_ context.Context, _ []any) (any, error) {
+		modCalls.Add(1)
+		return "ran", nil
+	})
+	inputFn := NewFunc("inOp", func(_ context.Context, _ []any) (any, error) {
+		inputCalls.Add(1)
+		return "ran", nil
+	})
+
+	reg := modules.NewStaticRegistry(nil)
+	if err := reg.RegisterNative("svc", map[string]any{"op": modFn}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	release, started := make(chan struct{}), make(chan struct{})
+	first := NewFunc("first", func(ctx context.Context, _ []any) (any, error) {
+		close(started)
+		<-ctx.Done()
+		<-release
+		return nil, ctx.Err()
+	})
+
+	_, err = r.EvalWithOptions(t.Context(), `
+		const svc = require("svc");
+		globalThis.getterRuns = 0;
+		const probe = { get x() { getterRuns++; return 1; } };
+		globalThis.afterFail = inputs.first().catch(async () => {
+			let modBlocked = false, inBlocked = false;
+			try { svc.op(probe); } catch (e) { modBlocked = e instanceof GoError; }
+			try { await inputs.inOp(probe); } catch (e) { inBlocked = e instanceof GoError; }
+			return [modBlocked, inBlocked, getterRuns].join("|");
+		});
+		inputs.waitStarted();
+		throw new Error("turn1 failed");
+	`, map[string]any{
+		"first": first,
+		"inOp":  inputFn,
+		"waitStarted": NewSyncFunc("waitStarted", func(ctx context.Context, _ []any) (any, error) {
+			select {
+			case <-started:
+				return nil, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}),
+	}, EvalOptions{HostBaseCtx: t.Context()})
+	close(release)
+	if err == nil {
+		t.Fatal("expected turn1 runtime error")
+	}
+
+	got := mustEval(t, r, `await afterFail`, nil)
+	if got.Value != "true|true|0" || modCalls.Load() != 0 || inputCalls.Load() != 0 {
+		t.Fatalf("failed continuation ran getters or handlers: got=%v modCalls=%d inputCalls=%d",
+			got.Value, modCalls.Load(), inputCalls.Load())
 	}
 }

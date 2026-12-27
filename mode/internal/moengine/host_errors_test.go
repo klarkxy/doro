@@ -10,12 +10,12 @@ import (
 	"github.com/MoeForge/moejs"
 )
 
-type nilHostError struct{ cause error }
+type hostNilError struct{ cause error }
 
-func (*nilHostError) Error() string   { return "nil host error" }
-func (e *nilHostError) Unwrap() error { return e.cause }
-func (e *nilHostError) Is(error) bool { panic("called Is on typed nil") }
-func (e *nilHostError) As(any) bool   { panic("called As on typed nil") }
+func (*hostNilError) Error() string   { return "nil host error" }
+func (e *hostNilError) Unwrap() error { return e.cause }
+func (e *hostNilError) Is(error) bool { panic("called Is on typed nil") }
+func (e *hostNilError) As(any) bool   { panic("called As on typed nil") }
 
 func TestAsyncArgumentWithTypedNilBranch(t *testing.T) {
 	r, err := NewRuntime(RuntimeOptions{})
@@ -24,7 +24,7 @@ func TestAsyncArgumentWithTypedNilBranch(t *testing.T) {
 	}
 	defer r.Close()
 	detail := &InputError{Category: ErrInvalidArgument, Path: "arg[0].private", Message: "expected text"}
-	var empty *nilHostError
+	var empty *hostNilError
 	failure := errors.Join(detail, empty)
 	fn := NewFunc("check", func(context.Context, []any) (any, error) { return nil, failure })
 	inputs := map[string]any{"fn": fn}
@@ -42,7 +42,7 @@ func TestAsyncArgumentWithTypedNilBranch(t *testing.T) {
 		!errors.Is(err, empty) || errors.Is(err, context.Canceled) {
 		t.Fatal("lost or misclassified a joined host error")
 	}
-	var matched *nilHostError
+	var matched *hostNilError
 	var absent *moejs.Exception
 	if !errors.As(err, &matched) || matched != nil || errors.As(err, &absent) {
 		t.Fatal("unexpected type matching for a typed nil branch")
@@ -53,15 +53,15 @@ func TestAsyncArgumentWithTypedNilBranch(t *testing.T) {
 	}
 }
 
-type classifiedHostError struct {
+type hostClassifiedError struct {
 	exception *moejs.Exception
 	detail    *InputError
 }
 
-func (e *classifiedHostError) Error() string        { return e.exception.Error() }
-func (e *classifiedHostError) Unwrap() error        { return e.exception }
-func (e *classifiedHostError) Is(target error) bool { return target == ErrInvalidArgument }
-func (e *classifiedHostError) As(target any) bool {
+func (e *hostClassifiedError) Error() string        { return e.exception.Error() }
+func (e *hostClassifiedError) Unwrap() error        { return e.exception }
+func (e *hostClassifiedError) Is(target error) bool { return target == ErrInvalidArgument }
+func (e *hostClassifiedError) As(target any) bool {
 	p, ok := target.(**InputError)
 	if ok {
 		*p = e.detail
@@ -83,7 +83,7 @@ func TestHostExceptionPreservesWrapperMatching(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected a foreign exception: %v", thrown)
 	}
-	failure := &classifiedHostError{exception: ex, detail: &InputError{Message: "custom detail"}}
+	failure := &hostClassifiedError{exception: ex, detail: &InputError{Message: "custom detail"}}
 	r, err := NewRuntime(RuntimeOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -94,7 +94,7 @@ func TestHostExceptionPreservesWrapperMatching(t *testing.T) {
 	defer cancel()
 	_, err = r.Eval(ctx, "await inputs.fn()", map[string]any{"fn": fn})
 	var ev *EvalError
-	var matched *classifiedHostError
+	var matched *hostClassifiedError
 	var detail *InputError
 	var nested *moejs.Exception
 	if !errors.As(err, &ev) || ev.Kind != ErrKindRuntime || !strings.Contains(ev.Message, "help()") ||

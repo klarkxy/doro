@@ -180,12 +180,11 @@ func (r *Runtime) settleHostPromise(vm *moejs.Runtime, scope *evalScope, p hostP
 		}
 	}
 
-	// Clear execScope before the outermost background drain so untracked native
-	// continuations (e.g. dynamic eval) never borrow a completed turn's scope;
-	// tracked reactions restore their own registering origin explicitly.
-	// Keep execScope while the creating foreground turn is still live so
-	// direct awaits inside that turn retain their own scope attribution.
-	if rlm.CallDepth() == 1 && (scope == nil || scope.outcomeSent.Load()) {
+	// Always clear execScope before the outermost drain so untracked native
+	// continuations (e.g. dynamic eval / new Function) can never borrow the
+	// settling turn's authorization; tracked reactions and rewritten awaits
+	// restore their own registering origin explicitly.
+	if rlm.CallDepth() == 1 {
 		r.loop.clearExecScopeForDrain()
 	}
 	drainErr := rlm.ReleaseJobs(settleErr)

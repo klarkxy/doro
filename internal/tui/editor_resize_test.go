@@ -460,6 +460,25 @@ func TestReadlineScrollByDisplayWidth(t *testing.T) {
 	}
 }
 
+func TestReadlineBackspaceFullWidthTab(t *testing.T) {
+	// The last tab occupies the entire viewport. After deleting it the
+	// previous tab and its prefix should scroll back into view together.
+	var out bytes.Buffer
+	p := &auto.Pilot{Width: 5, Text: []string{"x\t\t", keys.Backspace, keys.Enter}}
+	p.OnGetKey = func(pilot *auto.Pilot) error {
+		if pilot.Text[0] == keys.Backspace {
+			out.Reset()
+		}
+		return nil
+	}
+	ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
+	defer ed.Close()
+	got, err := ed.ReadLine(t.Context(), "user > ")
+	if err != nil || got != "x\t" || !strings.Contains(StripANSI(out.String()), "x   ") {
+		t.Fatalf("got %q, err=%v, expected visible suffix after deletion: %q", got, err, out.String())
+	}
+}
+
 func TestReadlineScrollAfterTransposingTab(t *testing.T) {
 	// Swapping c and the tab grows the visible prefix from four to five
 	// columns. The next repaint must not slice beyond the four-column view.

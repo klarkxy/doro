@@ -308,7 +308,10 @@ func (t *promptTTY) redraw() {
 	need, changed := t.fitCells()
 	if !resized {
 		if !changed && need == t.minWidth {
-			if t.oldPrefix != nil || b.GetWidthBetween(b.ViewStart, b.Cursor) > b.ViewWidth() {
+			// Deleting the only visible cell can strand ViewStart at
+			// the end of a nonempty line. Bring the suffix back into view.
+			emptyView := b.ViewStart > 0 && b.ViewStart == len(b.Buffer)
+			if t.oldPrefix != nil || emptyView || b.GetWidthBetween(b.ViewStart, b.Cursor) > b.ViewWidth() {
 				b.RepaintAfterPrompt()
 				b.Out.Flush()
 			}

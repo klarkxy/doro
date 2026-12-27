@@ -9,6 +9,12 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+type advertisedPackages struct{ mode.SourceLoader }
+
+func (advertisedPackages) ListPackages() []string {
+	return []string{"z", " a ", "/host/private", "a", "bad/name", "@scope/pkg", "C:\\host\\private", "b", "c", "d", "e", "f", "g"}
+}
+
 func TestMCPToolDescriptionReflectsMountedCapabilitiesWithoutSyntaxDetails(t *testing.T) {
 	inspect := func(t *testing.T, cfg Config) (toolDesc, instructions string) {
 		t.Helper()
@@ -80,6 +86,22 @@ func TestMCPToolDescriptionReflectsMountedCapabilitiesWithoutSyntaxDetails(t *te
 		for _, forbidden := range []string{"await", "fs.read", "exec.run", "Promise"} {
 			if strings.Contains(desc, forbidden) || strings.Contains(inst, forbidden) {
 				t.Fatalf("description/instructions must not include syntax detail %q: desc=%q inst=%q", forbidden, desc, inst)
+			}
+		}
+	})
+
+	t.Run("only validated loader packages count toward the summary", func(t *testing.T) {
+		reg := mode.NewStaticRegistry(advertisedPackages{mode.SourceLoaderFunc(func(string) ([]byte, error) {
+			return nil, mode.ErrModuleNotFound
+		})})
+		if err := reg.RegisterPackage("builtin", map[string]string{"index.js": ""}); err != nil {
+			t.Fatal(err)
+		}
+		desc, inst := inspect(t, Config{TrustMode: true, Modules: reg, HasLocalModules: true})
+		for _, text := range []string{desc, inst} {
+			if !strings.Contains(text, "local virtual modules (@scope/pkg, a, b, c, d, e, f, g, +1 more)") ||
+				strings.Contains(text, "private") || !strings.Contains(text, "Task index:") || !strings.Contains(text, "builtin") {
+				t.Fatalf("unexpected local package summary: %q", text)
 			}
 		}
 	})

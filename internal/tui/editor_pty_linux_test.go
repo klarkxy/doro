@@ -82,40 +82,49 @@ func checkKeysDuringPaint(t *testing.T) {
 	// The adapter reads 1024 bytes at a time. A three-byte rune spans
 	// the first boundary when the terminal delivers a full chunk.
 	paste := strings.Repeat("中", 600) + "\t!"
-	for _, tc := range []struct {
-		first, during, want string
-		err                 error
-	}{
-		{"a", keys.Backspace + "b" + keys.Enter, "b", nil},
-		{"a", keys.CtrlC, "", ErrInterrupted},
-		{keys.CtrlD, "", "", io.EOF},
-		{paste + keys.Enter, "", paste, nil},
-	} {
-		ed.editor.OnAfterRender = func(*readline.Buffer, int) {
-			ed.editor.OnAfterRender = nil
-			send(tc.first)
+	for _, wrapped := range []bool{false, true} {
+		ctx := t.Context()
+		if wrapped {
+			owner := new(TUI)
+			p := &inputPrompt{owner: owner}
+			owner.promptGeneration.Store(p)
+			ctx = context.WithValue(ctx, lineInputKey{}, &lineInput{prompt: p, mode: jsInput, first: true})
 		}
-		during := tc.during
-		ed.editor.AfterCommand = func(*readline.Buffer) {
-			if during == "" {
-				return
+		for _, tc := range []struct {
+			first, during, want string
+			err                 error
+		}{
+			{"a", keys.Backspace + "b" + keys.Enter, "b", nil},
+			{"a", keys.CtrlC, "", ErrInterrupted},
+			{keys.CtrlD, "", "", io.EOF},
+			{paste + keys.Enter, "", paste, nil},
+		} {
+			ed.editor.OnAfterRender = func(*readline.Buffer, int) {
+				ed.editor.OnAfterRender = nil
+				send(tc.first)
 			}
-			if state().Lflag&unix.ICANON != 0 {
-				t.Fatal("terminal would consume editing keys during the edit")
+			during := tc.during
+			ed.editor.AfterCommand = func(*readline.Buffer) {
+				if during == "" {
+					return
+				}
+				if state().Lflag&unix.ICANON != 0 {
+					t.Fatal("terminal would consume editing keys during the edit")
+				}
+				send(during)
+				during = ""
 			}
-			send(during)
-			during = ""
-		}
-		out.Reset()
-		got, err := ed.ReadLine(t.Context(), "first\nsecond\r\np> ")
-		if !strings.HasPrefix(out.String(), "first\r\nsecond\r\np> \x1b[4G") {
-			t.Fatalf("incorrect initial prompt or cursor column: %.80q", out.String())
-		}
-		if !errors.Is(err, tc.err) || got != tc.want {
-			t.Fatalf("input %q: got %q, err=%v", tc.first+tc.during, got, err)
-		}
-		if state() != before || ed.editor.LineFeedWriter != nil || !bytes.Contains(out.Bytes(), []byte("\r\n")) {
-			t.Fatalf("terminal or newline handling changed after %q: %q", tc.first+tc.during, out.Bytes())
+			out.Reset()
+			got, err := ed.ReadLine(ctx, "first\nsecond\r\np> ")
+			if !strings.HasPrefix(out.String(), "first\r\nsecond\r\np> \x1b[4G") {
+				t.Fatalf("incorrect initial prompt or cursor column: %.80q", out.String())
+			}
+			if !errors.Is(err, tc.err) || got != tc.want {
+				t.Fatalf("input %q: got %q, err=%v", tc.first+tc.during, got, err)
+			}
+			if state() != before || ed.editor.LineFeedWriter != nil || !bytes.Contains(out.Bytes(), []byte("\r\n")) {
+				t.Fatalf("terminal or newline handling changed after %q: %q", tc.first+tc.during, out.Bytes())
+			}
 		}
 	}
 }

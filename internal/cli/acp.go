@@ -17,7 +17,6 @@ import (
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/llm"
-	"github.com/klarkxy/doro/internal/mcpserver"
 	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 )
@@ -266,7 +265,6 @@ func (a *App) runACP(args []string) int {
 	defaultArchiveDir, _ := host.DefaultArchiveDir()
 
 	baseGuardrails := clonePathGuardConfig(common.Guardrails)
-	dynamicSessionWD := len(common.WorkDirs) == 0 && strings.TrimSpace(common.WorkDir) == "" && len(common.Presets) > 0
 
 	workDirs := common.EffectiveWorkDirs(a.workDir())
 	var protectedInternal []string
@@ -287,13 +285,14 @@ func (a *App) runACP(args []string) int {
 
 	// Build unified module registry once for validation / shared MCP bridge, and
 	// materialize per-session CWD into preset registries when --workdir/workdirs are not pinned.
-	buildRes, err := a.buildModules(ctx, common, secretValues...)
+	buildRes, mount, err := a.buildModulesAndMount(ctx, common, nil, secretValues...)
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
 		return 1
 	}
 	defer buildRes.Close()
 
+	dynamicSessionWD := common.PrimaryWorkDir("") == "" && (len(common.Presets) > 0 || mount != nil)
 	eff := a.assembleEffectiveConfig(ModeAgent, common, resolvedPresets, buildRes.Modules)
 	if !dynamicSessionWD {
 		eff.taskIndex = preset.CapabilitySummary(buildRes.Registry, a.buildSecretScrubber(secretValues...).Redact)
@@ -313,15 +312,6 @@ func (a *App) runACP(args []string) int {
 	modeOpts := a.buildModeOptions(common, buildRes.Registry, secretValues...)
 	systemPrompt := a.buildAgentSystemPromptWithConfig(eff, resolvedSystemPrompt, "")
 	bootstrapScripts := a.presetRegistry().BootstrapScripts(eff.Presets)
-
-	var loader mode.SourceLoader
-	if strings.TrimSpace(common.ModulesDir) != "" {
-		loader, err = mcpserver.NewDirSourceLoader(common.ModulesDir)
-		if err != nil {
-			fmt.Fprintf(a.stderr(), "acp: %v\n", err)
-			return 1
-		}
-	}
 
 	// Build per-session mode.Options so NewSession.Cwd takes effect on presets
 	// when --workdir / user workdirs were not explicitly pinned, preserving
@@ -358,10 +348,12 @@ func (a *App) runACP(args []string) int {
 					homeDir := homeDirForEnv(a.getenv, customEnv)
 					loaded, loadErr := loadConfigFile(wsFile, true, false, defaultPath, homeDir)
 					if loadErr != nil {
-						return mode.Options{}, nil, loadErr
+						return mode.Options{}, nil, acpWorkspaceError(loadErr, "cannot load workspace .doro.json")
 					}
 					sessCommon.Guardrails.ProtectedPaths = appendUniqueStrings(sessCommon.Guardrails.ProtectedPaths, loaded.workspace.Guardrails.ProtectedPaths...)
 					sessCommon.Guardrails.ProtectedWritePaths = appendUniqueStrings(sessCommon.Guardrails.ProtectedWritePaths, loaded.workspace.Guardrails.ProtectedWritePaths...)
+				} else if !errors.Is(statErr, os.ErrNotExist) {
+					return mode.Options{}, nil, errors.New("cannot inspect workspace .doro.json")
 				}
 			}
 
@@ -376,9 +368,14 @@ func (a *App) runACP(args []string) int {
 				sessCommon.Guardrails.ProtectedPaths = appendUniqueStrings(sessCommon.Guardrails.ProtectedPaths, sessProtected...)
 			}
 
+			loader, err := mount.Loader(sessCommon.WorkDirs, sessCommon.Guardrails)
+			if err != nil {
+				return mode.Options{}, nil, acpWorkspaceError(err, "cannot initialize workspace module rules")
+			}
+
 			perSessRes, buildErr := a.presetRegistry().Build(buildCtx, pinnedPresets, a.applyOptionsForFlags(sessCommon, baseSecrets), loader)
 			if buildErr != nil {
-				return mode.Options{}, nil, buildErr
+				return mode.Options{}, nil, acpWorkspaceError(buildErr, "cannot initialize workspace presets")
 			}
 			if len(sessCommon.CLI) > 0 {
 				if err := addCLIMetadata(perSessRes.Registry, sessCommon, preset.NewSecretScrubberFromEnv(os.Environ(), baseSecrets...)); err != nil {
@@ -454,6 +451,20 @@ func (a *App) runACP(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// Both session/new and later VM rebuilds can forward builder errors to the
+// client. Preserve actionable policy errors without their host path context.
+func acpWorkspaceError(err error, fallback string) error {
+	for _, public := range []error{
+		ErrWorkspaceAllowlistNotAllowed, ErrWorkspaceConfinementNotAllowed,
+		context.Canceled, context.DeadlineExceeded,
+	} {
+		if errors.Is(err, public) {
+			return public
+		}
+	}
+	return errors.New(fallback)
 }
 
 func clonePathGuardConfig(cfg preset.PathGuardConfig) preset.PathGuardConfig {

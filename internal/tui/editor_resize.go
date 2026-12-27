@@ -84,7 +84,12 @@ func readWithPrompt(ctx context.Context, ed *readline.Editor, prompt string) (st
 		ed.Tty, ed.PromptWriter = term.Tty, writer
 		ed.OnAfterRender, ed.AfterCommand = render, after
 	}()
-	if _, standard := term.Tty.(*fav.Tty); standard && runtime.GOOS == "linux" && !term.Tty.IsOpen() {
+	device := term.Tty
+	if keys, ok := device.(*promptKeys); ok {
+		// The input owner wraps the same terminal to reject stale replies.
+		device = keys.Tty
+	}
+	if _, standard := device.(*fav.Tty); standard && runtime.GOOS == "linux" && !device.IsOpen() {
 		// MakeRaw disables OPOST for the first paint as well as for Enter.
 		if term.promptPrefix != "" {
 			term.promptPrefix = strings.NewReplacer("\r\n", "\r\n", "\n", "\r\n").Replace(term.promptPrefix)

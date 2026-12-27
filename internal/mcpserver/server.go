@@ -323,8 +323,8 @@ func New(cfg Config) (*Server, error) {
 	}
 
 	var virtualModules []string
-	if hasLocalModules && strings.TrimSpace(cfg.ModulesDir) != "" {
-		virtualModules = ScanDirModuleNames(cfg.ModulesDir)
+	if local, ok := reg.(*mode.StaticRegistry); hasLocalModules && ok {
+		virtualModules = local.ListSourcePackages()
 	}
 
 	ns := strings.TrimSpace(cfg.Namespace)
@@ -693,7 +693,7 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 			}
 			return buildToolResult(out, true)
 		}
-		notice := appendTruncationHint("", subRes)
+		notice := s.redactString(appendTruncationHint("", subRes))
 		out := buildRunCodeOutput("", subRes.SessionID, subRes.VMGeneration, subRes.Result, false, notice)
 		out.SessionClosed = true
 		if debuglog.Enabled && s.debugRec != nil {
@@ -755,7 +755,7 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 			SessionID:      subRes.SessionID,
 			VMGeneration:   subRes.VMGeneration,
 			SessionRebuilt: true,
-			Notice:         subRes.Notice,
+			Notice:         s.redactString(subRes.Notice + " Previous _n references expired with the archived VM. Only saved named bindings can be restored."),
 			Status:         string(host.StatusSessionArchived),
 			HasResult:      false,
 		}
@@ -896,34 +896,6 @@ func (s *Server) releaseKey(key host.SessionKey) {
 	s.mu.Lock()
 	delete(s.inFlightKeys, key)
 	s.mu.Unlock()
-}
-
-func appendTruncationHint(notice string, sub host.SubmitResult) string {
-	res := sub.Result
-	if !res.Truncated && !res.LogsTruncated {
-		return notice
-	}
-	var hint string
-	switch {
-	case res.Truncated && sub.ResetAfterTurn:
-		hint = "Output was truncated and the session was reset after this turn. The old value is no longer available."
-	case res.Truncated && !sub.Ephemeral && (sub.State != host.StateHot || res.SessionClosed):
-		hint = "Output was truncated and the old VM is no longer available. Return a smaller result when rerunning."
-	case res.Truncated && !sub.Ephemeral && res.HasResult:
-		if res.TurnSeq > 0 {
-			hint = fmt.Sprintf("Output was truncated to fit the MCP response budget; the full untruncated value remains available in _ (and _%d) or in named-session variables for slicing.", res.TurnSeq)
-		} else {
-			hint = "Output was truncated to fit the MCP response budget; the full untruncated value remains available in _ or in named-session variables for slicing."
-		}
-	case res.Truncated:
-		hint = "Output was truncated to fit the MCP response budget; use a named session to retain and slice large values across turns."
-	default:
-		hint = "Logs were truncated to fit the MCP response budget; filter or aggregate data in code before logging."
-	}
-	if notice == "" {
-		return hint
-	}
-	return notice + " " + hint
 }
 
 func (s *Server) redactString(v string) string {

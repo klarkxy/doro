@@ -270,8 +270,11 @@ type Result struct {
 	TurnSeq int64 `json:"turn_seq,omitempty"`
 	// LastTurnSeq is the highest number reserved by this submission,
 	// including nested public turns. It is host bookkeeping only.
-	LastTurnSeq int64  `json:"-"`
-	Actor       string `json:"actor,omitempty"`
+	LastTurnSeq int64 `json:"-"`
+	// ResultRef is the live binding at commit time. Hosts must check the
+	// VM lifecycle before advertising it to a client.
+	ResultRef string `json:"-"`
+	Actor     string `json:"actor,omitempty"`
 	// FloorDepth is the 0-based floor stack index at which this turn executed (0 for root
 	// turns, 1+ for nested BorrowFloor turns). Distinct from Session.FloorDepth(), which
 	// returns the current count of active frames on the stack.
@@ -802,6 +805,7 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 			SessionID:               s.id,
 			TurnSeq:                 effectiveSeq,
 			LastTurnSeq:             lastSeq(),
+			ResultRef:               execRes.ResultRef,
 			Actor:                   actor,
 			FloorDepth:              depth,
 			Status:                  StatusCompleted,

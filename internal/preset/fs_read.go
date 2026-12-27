@@ -98,31 +98,61 @@ func (w *workspace) fsRead(ctx context.Context, args []any) (any, error) {
 		if startLine == 0 {
 			startLine = 1
 		}
-		content, truncated, err := readLineRange(ctx, f, startLine, endLine, maxBytes, numbered, secrets, info.Size())
+		content, coverage, err := readRangeCoverage(ctx, f, startLine, endLine, maxBytes, numbered, secrets, info.Size())
 		if err != nil {
 			return nil, fmt.Errorf("read %q: %w", displayPath, err)
 		}
-		return map[string]any{
-			"path":      displayPath,
-			"content":   content,
-			"bytes":     int64(len(content)),
-			"truncated": truncated,
-		}, nil
+		return readResult(displayPath, content, coverage), nil
 	}
 
 	// Read iteratively with lookahead so multiple redacted secrets shortening the
 	// buffer can never pull an incomplete second secret prefix across maxBytes.
-	content, truncated, err := readRedactedBounded(ctx, f, maxBytes, secrets, info.Size())
+	content, coverage, err := readBoundedCoverage(ctx, f, maxBytes, secrets, info.Size())
 	if err != nil {
 		return nil, fmt.Errorf("read %q failed", displayPath)
 	}
 
-	return map[string]any{
-		"path":      displayPath,
-		"content":   content,
-		"bytes":     int64(len(content)),
-		"truncated": truncated,
-	}, nil
+	return readResult(displayPath, content, coverage), nil
+}
+
+// Preserve the conservative JS flag while distinguishing confirmed loss
+// from a raw scan limit that left the requested range unverified.
+type readCoverage uint8
+
+const (
+	readComplete readCoverage = iota
+	readClipped
+	readUnverified
+	scanUnverified
+	scanClipped
+)
+
+// The scan reader saw at least one additional raw byte. If masking can
+// change its representation, avoid claiming additional output is certain.
+func lineLimitCoverage(secrets *SecretScrubber) readCoverage {
+	if secrets.MaxSecretLen() > 0 {
+		return scanUnverified
+	}
+	return scanClipped
+}
+
+// A line range is the requested input. Ending at endLine isn't a
+// truncation. The byte or scan limit can cut through a line, so the
+// returned byte count is not a safe offset into the original file.
+func readResult(path, content string, coverage readCoverage) any {
+	truncated := coverage != readComplete
+	res := map[string]any{"path": path, "content": content, "bytes": int64(len(content)), "truncated": truncated}
+	if !truncated {
+		return res
+	}
+	hint := "Retry with smaller startLine/endLine ranges or a larger maxBytes. Check truncated before using .content."
+	if coverage == scanUnverified || coverage == scanClipped {
+		hint = fmt.Sprintf("Line scanning stopped at %d bytes from the start. Changing startLine or maxBytes cannot extend this limit. Use a smaller input file.", maxLineScanFileBytes)
+	}
+	return mode.HostResult{Value: res, SourceWarning: &mode.SourceWarning{
+		Source: "fs.read", Reason: "readLimit", Truncated: coverage == readClipped || coverage == scanClipped,
+		Hint: hint,
+	}}
 }
 
 func boundedReadLimit(maxBytes, lookahead int) int64 {
@@ -137,9 +167,9 @@ func boundedReadLimit(maxBytes, lookahead int) int64 {
 
 // sizeHint is a preallocation hint from stat, never an input bound. The
 // file may have changed since stat or may report a size of zero despite data.
-func readRedactedBounded(ctx context.Context, r io.Reader, maxBytes int, secrets *SecretScrubber, sizeHint int64) (string, bool, error) {
+func readBoundedCoverage(ctx context.Context, r io.Reader, maxBytes int, secrets *SecretScrubber, sizeHint int64) (string, readCoverage, error) {
 	if err := ctx.Err(); err != nil {
-		return "", false, err
+		return "", readComplete, err
 	}
 	lookahead := secrets.MaxSecretLen()
 	rawCap := boundedReadLimit(maxBytes, lookahead)
@@ -159,7 +189,7 @@ func readRedactedBounded(ctx context.Context, r io.Reader, maxBytes int, secrets
 	hitEOF := false
 	for totalRawRead < rawCap && out.Len() <= maxBytes {
 		if err := ctx.Err(); err != nil {
-			return "", false, err
+			return "", readComplete, err
 		}
 		want := min(chunkSize, rawCap-totalRawRead)
 		n, err := r.Read(chunk[:want])
@@ -181,7 +211,7 @@ func readRedactedBounded(ctx context.Context, r io.Reader, maxBytes int, secrets
 		}
 		if err != nil {
 			if !errors.Is(err, io.EOF) {
-				return "", false, err
+				return "", readComplete, err
 			}
 			hitEOF = true
 			break
@@ -193,12 +223,15 @@ func readRedactedBounded(ctx context.Context, r io.Reader, maxBytes int, secrets
 		out.WriteString(tail)
 	}
 	if out.Len() > maxBytes {
-		return truncateUTF8Bytes(out.String(), maxBytes), true, nil
+		return truncateUTF8Bytes(out.String(), maxBytes), readClipped, nil
 	}
-	return out.String(), !hitEOF, nil
+	if !hitEOF {
+		return out.String(), readUnverified, nil
+	}
+	return out.String(), readComplete, nil
 }
 
-func readLineRange(ctx context.Context, r io.Reader, startLine, endLine, maxBytes int, numbered bool, secrets *SecretScrubber, sizeHint int64) (string, bool, error) {
+func readRangeCoverage(ctx context.Context, r io.Reader, startLine, endLine, maxBytes int, numbered bool, secrets *SecretScrubber, sizeHint int64) (string, readCoverage, error) {
 	var input io.Reader = &lineScanReader{io.LimitedReader{R: r, N: maxLineScanFileBytes + 1}}
 	// Detect registrations after each read and always mask before
 	// splitting. A newly registered value may span physical lines.
@@ -213,7 +246,7 @@ func readLineRange(ctx context.Context, r io.Reader, startLine, endLine, maxByte
 	// buffer. Avoid allocating discarded lines or retaining an entire long line.
 	for lineNum+1 < startLine {
 		if err := ctx.Err(); err != nil {
-			return "", false, err
+			return "", readComplete, err
 		}
 		_, err := br.ReadSlice('\n')
 		switch err {
@@ -222,11 +255,11 @@ func readLineRange(ctx context.Context, r io.Reader, startLine, endLine, maxByte
 		case bufio.ErrBufferFull:
 			continue
 		case io.EOF:
-			return "", false, nil
+			return "", readComplete, nil
 		case errLineScanLimit:
-			return "", true, nil
+			return "", scanUnverified, nil
 		default:
-			return "", false, err
+			return "", readComplete, err
 		}
 	}
 
@@ -236,13 +269,14 @@ func readLineRange(ctx context.Context, r io.Reader, startLine, endLine, maxByte
 	continuing := false
 	for {
 		if err := ctx.Err(); err != nil {
-			return "", false, err
+			return "", readComplete, err
 		}
 		fragment, err := br.ReadSlice('\n')
 		if err != nil && err != bufio.ErrBufferFull && err != errLineScanLimit && !errors.Is(err, io.EOF) {
-			return "", false, err
+			return "", readComplete, err
 		}
-		if !continuing && len(fragment) > 0 {
+		atLineStart := !continuing
+		if atLineStart && len(fragment) > 0 {
 			lineNum++
 			if numbered {
 				out.Write(strconv.AppendInt(digits[:0], int64(lineNum), 10))
@@ -253,25 +287,34 @@ func readLineRange(ctx context.Context, r io.Reader, startLine, endLine, maxByte
 		// Keep one extra byte to distinguish an exact fit. Truncate the
 		// entire output so a UTF-8 rune may straddle the fragment boundary.
 		out.Write(fragment[:min(len(fragment), max(0, maxBytes+1-out.Len()))])
-		if out.Len() > maxBytes || err == errLineScanLimit {
-			return truncateUTF8Bytes(out.String(), maxBytes), true, nil
+		if out.Len() > maxBytes {
+			return truncateUTF8Bytes(out.String(), maxBytes), readClipped, nil
+		}
+		if err == errLineScanLimit {
+			if atLineStart && len(fragment) == 0 {
+				return out.String(), scanClipped, nil
+			}
+			return truncateUTF8Bytes(out.String(), maxBytes), lineLimitCoverage(secrets), nil
 		}
 		if continuing {
 			continue
 		}
 		if err != nil || lineNum == endLine {
-			return out.String(), false, nil
+			return out.String(), readComplete, nil
 		}
 		if out.Len() == maxBytes {
 			// Probe only the next byte after an exactly fitting line.
 			_, err = br.Peek(1)
 			if err == errLineScanLimit {
-				return out.String(), true, nil
+				return out.String(), scanClipped, nil
 			}
 			if err != nil && !errors.Is(err, io.EOF) {
-				return "", false, err
+				return "", readComplete, err
 			}
-			return out.String(), err == nil, nil
+			if err == nil {
+				return out.String(), readClipped, nil
+			}
+			return out.String(), readComplete, nil
 		}
 	}
 }

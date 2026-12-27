@@ -82,13 +82,18 @@ func newWindow(t *testing.T, reg *mode.StaticRegistry) *mode.Session {
 	return s
 }
 
-func (f files) workspace(t *testing.T) (string, *mode.Session) {
+func isolateModelEnv(t *testing.T) {
 	t.Helper()
 	// Avoid matching a developer's model variables against synthetic data.
 	// These changes apply to this test process only and are restored by Go.
 	for _, key := range preset.DefaultSecretEnvVars {
 		t.Setenv(key, "")
 	}
+}
+
+func (f files) workspace(t *testing.T) (string, *mode.Session) {
+	t.Helper()
+	isolateModelEnv(t)
 	root := t.TempDir()
 	f.write(t, root)
 	t.Cleanup(func() { f.verify(t, root) })

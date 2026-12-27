@@ -150,11 +150,15 @@ const (
 // NewPathGuard constructs a PathGuard for the given workspace roots, confinement mode,
 // and extensible guardrail configuration.
 func NewPathGuard(workDirs []string, confineWorkDir bool, cfg PathGuardConfig) (*PathGuard, error) {
-	roots, err := resolveWorkspaceRoots(workDirs)
+	roots, err := resolveWorkspaceRoots(workDirs, true)
 	if err != nil {
 		return nil, err
 	}
+	return newPathGuard(roots, confineWorkDir, cfg), nil
+}
 
+// newPathGuard compiles rules for already canonicalized roots.
+func newPathGuard(roots []string, confineWorkDir bool, cfg PathGuardConfig) *PathGuard {
 	homeDir := strings.TrimSpace(cfg.HomeDir)
 	if homeDir == "" {
 		if h, err := os.UserHomeDir(); err == nil {
@@ -238,17 +242,17 @@ func NewPathGuard(workDirs []string, confineWorkDir bool, cfg PathGuardConfig) (
 		}
 	}
 
-	return g, nil
+	return g
 }
 
-func resolveWorkspaceRoots(workDirs []string) ([]string, error) {
+func resolveWorkspaceRoots(workDirs []string, defaultToCWD bool) ([]string, error) {
 	var inputs []string
 	for _, raw := range workDirs {
 		if s := strings.TrimSpace(raw); s != "" {
 			inputs = append(inputs, s)
 		}
 	}
-	if len(inputs) == 0 {
+	if len(inputs) == 0 && defaultToCWD {
 		wd, err := os.Getwd()
 		if err != nil {
 			return nil, fmt.Errorf("resolve workspace directory: %w", err)
@@ -607,18 +611,28 @@ func (g *PathGuard) IsSensitiveForTraversal(absPath string) bool {
 // EntryAllowed reports whether a directory entry discovered while walking
 // is permitted under current confinement rules.
 func (g *PathGuard) EntryAllowed(fullPath string, d fs.DirEntry) bool {
+	ok, _ := g.checkEntry(fullPath, d)
+	return ok
+}
+
+// Explicit exclusions do not affect completeness. A failed filesystem probe
+// means the caller cannot know whether all eligible entries were enumerated.
+func (g *PathGuard) checkEntry(fullPath string, d fs.DirEntry) (bool, error) {
 	if !g.confineWorkDir {
-		return true
+		return true, nil
 	}
 	if _, ok := g.matchRoot(fullPath); !ok {
-		return false
+		return false, nil
 	}
 	if d.IsDir() || d.Type()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
 		if _, err := g.resolveLinksWithinRoots(fullPath, d.Name()); err != nil {
-			return false
+			if errors.Is(err, ErrPathGuardDenied) {
+				return false, nil
+			}
+			return false, err
 		}
 	}
-	return true
+	return true, nil
 }
 
 // CheckLinkTargetConfined verifies that an existing symlink/junction at targetPath

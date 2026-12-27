@@ -89,6 +89,7 @@ type UserAskRequest struct {
 // When HasDirectValue is true (ACP / `--json`), DirectValue is returned verbatim.
 type UserAskReply struct {
 	RawInput       string
+	CommentText    *string // optional original TUI text before JS comment wrapping
 	EvaluateAsJS   bool
 	DirectValue    any
 	HasDirectValue bool

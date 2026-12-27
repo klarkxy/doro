@@ -241,6 +241,7 @@ type Runtime struct {
 	setForEach       goja.Callable
 	dateToISO        goja.Callable
 	jsonParseFn      goja.Callable
+	goErrorCtor      goja.Value
 	promiseCtor      *goja.Object
 	promiseResolve   goja.Callable
 	observeAwait     goja.Callable
@@ -659,6 +660,8 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 			r.logMu.Unlock()
 		})
 
+		r.goErrorCtor = vm.Get("GoError")
+
 		// Track per-promise unhandled rejections on the loop goroutine and flush
 		// any rejections still unhandled after the current job finishes.
 		vm.SetPromiseRejectionTracker(func(p *goja.Promise, op goja.PromiseRejectionOperation) {
@@ -762,7 +765,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 			if ptr == nil || *ptr == nil {
 				return goja.Null()
 			}
-			return vm.NewGoError(*ptr)
+			return r.newGoError(vm, *ptr)
 		})
 		isPromise := vm.ToValue(func(c goja.FunctionCall) goja.Value {
 			return vm.ToValue(nativePromise(c.Argument(0)) != nil)
@@ -1172,7 +1175,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 					Filename: filename,
 				}
 				if !opts.Internal {
-					r.recordTurnErrorOnLoop(vm, vm.NewGoError(ev))
+					r.recordTurnErrorOnLoop(vm, r.newGoError(vm, ev))
 				}
 				sendOutcome(outcome{res: ExecResult{TurnSeq: seq}, err: ev})
 			}
@@ -1519,7 +1522,7 @@ func (r *Runtime) recordGojaErrorOnLoop(vm *goja.Runtime, err error) {
 		r.recordTurnErrorOnLoop(vm, ex.Value())
 		return
 	}
-	r.recordTurnErrorOnLoop(vm, vm.NewGoError(err))
+	r.recordTurnErrorOnLoop(vm, r.newGoError(vm, err))
 }
 
 // OnLoopGoroutine reports whether the caller is currently executing on this
@@ -1545,7 +1548,7 @@ func (r *Runtime) recordSyntheticError(err error) {
 		if ptr == nil || *ptr == nil {
 			return
 		}
-		r.recordTurnErrorOnLoop(vm, vm.NewGoError(*ptr))
+		r.recordTurnErrorOnLoop(vm, r.newGoError(vm, *ptr))
 	})
 }
 

@@ -119,14 +119,52 @@ func TestBorrowedContinuationHostLifetime(t *testing.T) {
 	}
 }
 
+func TestFailedTimerCannotRestartHostWhileMappingError(t *testing.T) {
+	for _, timer := range []string{"setImmediate", "setTimeout"} {
+		t.Run(timer, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, err := mode.New(mode.Options{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Close()
+				work := mode.NewSyncFunc("work", func(context.Context, []any) (any, error) {
+					t.Error("restarted host work during exception mapping")
+					return nil, nil
+				})
+				_, err = s.Submit(t.Context(), mode.Request{
+					Code: `const seen = [];
+					` + timer + `(() => { throw {toString() {
+						try { inputs.work() } catch { seen.push("blocked") }
+						setImmediate(() => { try { inputs.work() } catch { seen.push("later") } });
+						return "timer failed"
+					}} }, 5);
+					throw Error("failed")`,
+					Inputs: map[string]any{"work": work},
+				})
+				if !errors.Is(err, mode.ErrRuntime) {
+					t.Fatal(err)
+				}
+				time.Sleep(10 * time.Millisecond)
+				synctest.Wait()
+				got, err := s.Submit(t.Context(), mode.Request{Code: `seen.join("|")`, Timeout: time.Second})
+				if err != nil || got.Value != "blocked|later" || len(got.BackgroundLogs) != 1 || !strings.Contains(got.BackgroundLogs[0].Message, "timer failed") {
+					t.Fatalf("timer error: %+v err=%v", got, err)
+				}
+			})
+		})
+	}
+}
+
 func TestFailedContinuationCannotRestartHost(t *testing.T) {
 	s, err := mode.New(mode.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	release := make(chan struct{})
+	release, started := make(chan struct{}), make(chan struct{})
 	first := mode.NewFunc("first", func(ctx context.Context, _ []any) (any, error) {
+		close(started)
 		<-ctx.Done()
 		<-release // do not deliver the rejection until the failed scope has left
 		return nil, ctx.Err()
@@ -157,8 +195,17 @@ func TestFailedContinuationCannotRestartHost(t *testing.T) {
 				}, 0));
 				return seen.join("|");
 			});
+			inputs.started();
 			throw Error("failed")`,
-		Inputs: map[string]any{"first": first, "sync": mode.NewSyncFunc("sync", work), "retry": retry},
+		Inputs: map[string]any{"first": first, "sync": mode.NewSyncFunc("sync", work), "retry": retry,
+			"started": mode.NewSyncFunc("started", func(ctx context.Context, _ []any) (any, error) {
+				select {
+				case <-started:
+					return nil, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			})}, Timeout: time.Second,
 	})
 	close(release)
 	if !errors.Is(err, mode.ErrRuntime) {

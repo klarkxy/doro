@@ -63,6 +63,7 @@ func TestMCPWindowCrossTurnPromise(t *testing.T) {
 	// Leave the actual host operation outstanding across two completed MCP requests.
 	first := runAs("Alice", `
 		const work = require("probe").work();
+		const readName = () => inputs.name;
 		const a = work.then(v => { console.log(inputs.name); return inputs.name + ":" + v });
 	`)
 	if first.HasResult {
@@ -78,6 +79,7 @@ func TestMCPWindowCrossTurnPromise(t *testing.T) {
 	}
 	second := runAs("Bob", `
 		const b = work.then(v => { console.log(inputs.name); return inputs.name + ":" + v });
+		const reused = work.then(readName); // Defined by Alice, registered by Bob.
 		console.log("foreground", inputs.name);
 		"other work"
 	`)
@@ -86,8 +88,8 @@ func TestMCPWindowCrossTurnPromise(t *testing.T) {
 	}
 
 	close(release)
-	third := c.run(t, "shared", `[await a, await b, await work, await work].join("|")`)
-	if third.Result != "Alice:done|Bob:done|done|done" || len(third.Logs) != 0 || calls.Load() != 1 {
+	third := c.run(t, "shared", `[await a, await b, await reused, await work, await work].join("|")`)
+	if third.Result != "Alice:done|Bob:done|Alice|done|done" || len(third.Logs) != 0 || calls.Load() != 1 {
 		t.Fatalf("await: %+v, calls=%d", third, calls.Load())
 	}
 	// The callbacks can finish on either side of the third submission's log drain.

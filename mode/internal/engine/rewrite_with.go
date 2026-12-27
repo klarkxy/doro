@@ -19,6 +19,12 @@ import (
 // the original with object intact, including method receivers and Proxy
 // traps for user names.
 func bindWithAwaitGuard(s *ast.WithStatement) {
+	// A declaration in statement position must still reach the compiler
+	// there. A synthetic block would make it a valid block declaration.
+	switch s.Body.(type) {
+	case *ast.FunctionDeclaration, *ast.ClassDeclaration, *ast.LexicalDeclaration:
+		return
+	}
 	pos, end := s.With, s.Body.Idx1()
 	global := &ast.CallExpression{
 		Callee: &ast.FunctionLiteral{

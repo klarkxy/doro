@@ -2160,6 +2160,9 @@ func (m *Manager) completeReset(ctx context.Context, s *logicalSession, oldVM *m
 				m.releaseHotSlotLocked(s)
 			}
 			s.finishOpLocked()
+			if s.vm != nil {
+				snap = s.snapshotLocked()
+			}
 		})
 	}()
 
@@ -2168,8 +2171,8 @@ func (m *Manager) completeReset(ctx context.Context, s *logicalSession, oldVM *m
 	}
 	released, oldCloseErr := m.closeForRelease(oldVM)
 	if !released {
-		m.withLock(func() { snap = s.snapshotLocked() })
-		return snap, oldCloseErr
+		// The rollback publishes any timer changes before taking the snapshot.
+		return SessionSnapshot{}, oldCloseErr
 	}
 
 	var spec VMSpec

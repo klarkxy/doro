@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,6 +31,12 @@ type fantasySSEFrame struct {
 // Implementations may tap protocol metadata (actual model, nullable usage),
 // intercept mid-stream SSE error frames, synthesize missing event headers,
 // or verify terminal sentinels on EOF.
+//
+// Returning io.EOF from InspectFrame signals a clean terminal SSE frame: any
+// non-dropped frame and extra frames are flushed to the stream consumer first,
+// after which subsequent Reads return io.EOF immediately without reading
+// further from the underlying HTTP response body (preventing hangs or
+// post-terminal socket errors on keep-alive connections).
 type fantasySSEInspector interface {
 	InspectFrame(frame *fantasySSEFrame) (extra []fantasySSEFrame, drop bool, err error)
 	OnEOF() error
@@ -259,6 +266,7 @@ func (t *fantasyTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		reqCopy.URL = targetURL
 		reqCopy.Host = targetURL.Host
 	}
+	sanitizeFantasyRequestHeaders(reqCopy, t.proto, t.secret)
 
 	if t.bodyMutator != nil && reqCopy.Body != nil {
 		origBody, err := io.ReadAll(reqCopy.Body)
@@ -317,6 +325,67 @@ func (t *fantasyTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		t.state.trackBody(resp.Body)
 	}
 	return resp, nil
+}
+
+func sanitizeFantasyRequestHeaders(req *http.Request, proto Protocol, secret string) {
+	if req == nil {
+		return
+	}
+	if req.Header == nil {
+		req.Header = make(http.Header)
+	}
+	// Strip ambient OpenAI org/project headers injected by SDK DefaultClientOptions.
+	req.Header.Del("Openai-Organization")
+	req.Header.Del("Openai-Project")
+
+	switch NormalizeProtocol(proto) {
+	case ProtocolAnthropic:
+		stripAmbientCustomHeaders(req.Header, "ANTHROPIC_CUSTOM_HEADERS")
+		if secret != "" {
+			req.Header.Set("X-Api-Key", secret)
+			req.Header.Set("Authorization", "Bearer "+secret)
+		} else {
+			req.Header.Del("X-Api-Key")
+			req.Header.Del("Authorization")
+		}
+		req.Header.Set("Anthropic-Version", anthropicVersion)
+	default:
+		stripAmbientCustomHeaders(req.Header, "OPENAI_CUSTOM_HEADERS")
+		req.Header.Del("X-Api-Key")
+		if secret != "" {
+			req.Header.Set("Authorization", "Bearer "+secret)
+		} else {
+			req.Header.Del("Authorization")
+		}
+	}
+}
+
+func stripAmbientCustomHeaders(h http.Header, envVar string) {
+	raw, ok := os.LookupEnv(envVar)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return
+	}
+	for _, line := range strings.Split(raw, "\n") {
+		colon := strings.Index(line, ":")
+		if colon < 0 {
+			continue
+		}
+		key := strings.TrimSpace(line[:colon])
+		if key == "" || isProtectedWireHeader(key) {
+			continue
+		}
+		h.Del(key)
+	}
+}
+
+func isProtectedWireHeader(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "content-type", "accept", "content-encoding", "accept-encoding",
+		"content-length", "host", "user-agent", "anthropic-version", "anthropic-beta":
+		return true
+	default:
+		return false
+	}
 }
 
 func classifyFantasyTransportErr(callCtx context.Context, proto Protocol, err error, secret string) *APIError {
@@ -384,6 +453,19 @@ func (g *fantasySSEBodyGuard) Read(p []byte) (int, error) {
 		frame := fantasySSEFrame{Event: ev.Event, Data: ev.Data}
 		extra, drop, inspectErr := g.inspector.InspectFrame(&frame)
 		if inspectErr != nil {
+			if errors.Is(inspectErr, io.EOF) {
+				if !drop {
+					writeSSEFrame(&g.out, frame)
+				}
+				for _, ex := range extra {
+					writeSSEFrame(&g.out, ex)
+				}
+				g.done, g.eofErr = true, io.EOF
+				if g.out.Len() > 0 {
+					return g.out.Read(p)
+				}
+				return 0, io.EOF
+			}
 			if apiErr, ok := inspectErr.(*APIError); ok {
 				g.state.setAPIError(apiErr)
 			}

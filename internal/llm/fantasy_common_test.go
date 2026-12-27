@@ -317,3 +317,123 @@ func TestNormalizeToolSchemaMapPreservesRequiredStrings(t *testing.T) {
 		t.Fatalf("required = %#v (%T), want []string{\"code\"}", m["required"], m["required"])
 	}
 }
+
+func TestFantasyAmbientEnvHeaderIsolation(t *testing.T) {
+	t.Run("strips ambient OpenAI and Anthropic env headers and enforces configured credentials", func(t *testing.T) {
+		t.Setenv("OPENAI_ORG_ID", "org-ambient-leak")
+		t.Setenv("OPENAI_PROJECT_ID", "proj-ambient-leak")
+		t.Setenv("OPENAI_API_KEY", "sk-ambient-openai")
+		t.Setenv("OPENAI_BASE_URL", "https://ambient-openai.invalid/v1")
+		t.Setenv("OPENAI_CUSTOM_HEADERS", "X-Ambient-OpenAI: leak-oai\nX-Api-Key: leak-key")
+		t.Setenv("ANTHROPIC_API_KEY", "sk-ambient-anthropic")
+		t.Setenv("ANTHROPIC_AUTH_TOKEN", "tok-ambient-anthropic")
+		t.Setenv("ANTHROPIC_BASE_URL", "https://ambient-anthropic.invalid")
+		t.Setenv("ANTHROPIC_CUSTOM_HEADERS", "X-Ambient-Anthropic: leak-anth")
+
+		var (
+			mu      sync.Mutex
+			oaiHdr  http.Header
+			anthHdr http.Header
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			switch r.URL.Path {
+			case "/v1/chat/completions":
+				mu.Lock()
+				oaiHdr = r.Header.Clone()
+				mu.Unlock()
+				_, _ = io.WriteString(w, "data: {\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+			case "/v1/messages":
+				mu.Lock()
+				anthHdr = r.Header.Clone()
+				mu.Unlock()
+				_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-5\"}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		oaiClient, err := NewClient(Config{
+			Protocol: ProtocolOpenAI,
+			BaseURL:  srv.URL,
+			Model:    "gpt-4o",
+			APIKey:   NewSecret("sk-doro-openai"),
+		}, WithHTTPClient(srv.Client()))
+		if err != nil {
+			t.Fatalf("NewClient(OpenAI): %v", err)
+		}
+		if _, err := oaiClient.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "hi")}}, nil); err != nil {
+			t.Fatalf("OpenAI Stream: %v", err)
+		}
+
+		anthClient, err := NewClient(Config{
+			Protocol: ProtocolAnthropic,
+			BaseURL:  srv.URL,
+			Model:    "claude-sonnet-4-5",
+			APIKey:   NewSecret("sk-doro-anth"),
+		}, WithHTTPClient(srv.Client()))
+		if err != nil {
+			t.Fatalf("NewClient(Anthropic): %v", err)
+		}
+		if _, err := anthClient.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "hi")}}, nil); err != nil {
+			t.Fatalf("Anthropic Stream: %v", err)
+		}
+
+		if got := oaiHdr.Get("Authorization"); got != "Bearer sk-doro-openai" {
+			t.Fatalf("OpenAI Authorization = %q, want Bearer sk-doro-openai", got)
+		}
+		for _, forbidden := range []string{"Openai-Organization", "Openai-Project", "X-Api-Key", "X-Ambient-OpenAI"} {
+			if got := oaiHdr.Get(forbidden); got != "" {
+				t.Fatalf("OpenAI leaked ambient header %s=%q", forbidden, got)
+			}
+		}
+
+		if got := anthHdr.Get("X-Api-Key"); got != "sk-doro-anth" {
+			t.Fatalf("Anthropic X-Api-Key = %q, want sk-doro-anth", got)
+		}
+		if got := anthHdr.Get("Authorization"); got != "Bearer sk-doro-anth" {
+			t.Fatalf("Anthropic Authorization = %q, want Bearer sk-doro-anth", got)
+		}
+		if got := anthHdr.Get("Anthropic-Version"); got != anthropicVersion {
+			t.Fatalf("Anthropic Anthropic-Version = %q, want %q", got, anthropicVersion)
+		}
+		for _, forbidden := range []string{"Openai-Organization", "Openai-Project", "X-Ambient-Anthropic"} {
+			if got := anthHdr.Get(forbidden); got != "" {
+				t.Fatalf("Anthropic leaked ambient header %s=%q", forbidden, got)
+			}
+		}
+	})
+
+	t.Run("strips ANTHROPIC_CUSTOM_HEADERS even when ambient Anthropic key env vars are unset", func(t *testing.T) {
+		t.Setenv("ANTHROPIC_API_KEY", "")
+		t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
+		t.Setenv("ANTHROPIC_CUSTOM_HEADERS", "X-Ambient-Custom: secret-leak\nX-Another-Leak: bad")
+
+		var anthHdr http.Header
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			anthHdr = r.Header.Clone()
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-5\"}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+		}))
+		defer srv.Close()
+
+		anthClient, err := NewClient(Config{
+			Protocol: ProtocolAnthropic,
+			BaseURL:  srv.URL,
+			Model:    "claude-sonnet-4-5",
+			APIKey:   NewSecret("sk-doro-anth-2"),
+		}, WithHTTPClient(srv.Client()))
+		if err != nil {
+			t.Fatalf("NewClient(Anthropic): %v", err)
+		}
+		if _, err := anthClient.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "hi")}}, nil); err != nil {
+			t.Fatalf("Anthropic Stream: %v", err)
+		}
+		for _, forbidden := range []string{"X-Ambient-Custom", "X-Another-Leak"} {
+			if got := anthHdr.Get(forbidden); got != "" {
+				t.Fatalf("Anthropic leaked ambient custom header %s=%q", forbidden, got)
+			}
+		}
+	})
+}

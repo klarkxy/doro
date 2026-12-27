@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"sort"
 	"strings"
@@ -16,14 +17,15 @@ import (
 )
 
 const (
-	anthropicVersion               = "2023-06-01"
-	anthropicDefaultMaxTokens      = 16384
-	anthropicLegacyClaude3Max      = 4096
-	anthropicLegacyClaude35Max     = 8192
-	anthropicMinThinkingBudget     = 1024
-	anthropicThinkingOutputReserve = 4096
-	anthropicMaxCacheBreakpoints   = 4
-	anthropicThinkingOnlySentinel  = "\x00__doro_thinking_only_turn__\x00"
+	anthropicVersion                = "2023-06-01"
+	anthropicDefaultMaxTokens       = 16384
+	anthropicLegacyClaude3Max       = 4096
+	anthropicLegacyClaude35Max      = 8192
+	anthropicMinThinkingBudget      = 1024
+	anthropicThinkingOutputReserve  = 4096
+	anthropicMaxCacheBreakpoints    = 4
+	anthropicThinkingOnlySentinel   = "\x00__doro_thinking_only_turn__\x00"
+	anthropicRawBlockSentinelPrefix = "\x00__doro_raw_provider_block__:"
 )
 
 type anthropicClient struct {
@@ -120,7 +122,7 @@ func (c *anthropicClient) Stream(ctx context.Context, req Request, emit func(Eve
 	}
 
 	useNativeSchema := req.OutputSchema != nil && caps.StructuredOutput.IsSupported() && req.OutputSchema.IsStrictNativeCompatible()
-	prompt, joinedSystem, emptyToolResultIDs, hasThinkingOnlyTurn, err := buildAnthropicFantasyPrompt(req, caps, useNativeSchema)
+	prompt, joinedSystem, emptyToolResultIDs, hasThinkingOnlyTurn, rawProviderBlocks, err := buildAnthropicFantasyPrompt(req, caps, useNativeSchema)
 	if err != nil {
 		return Response{}, err
 	}
@@ -177,8 +179,8 @@ func (c *anthropicClient) Stream(ctx context.Context, req Request, emit func(Eve
 	}
 
 	var bodyMutator func([]byte) ([]byte, error)
-	if len(emptyToolResultIDs) > 0 || hasThinkingOnlyTurn {
-		bodyMutator = makeAnthropicBodyMutator(emptyToolResultIDs, hasThinkingOnlyTurn)
+	if len(emptyToolResultIDs) > 0 || hasThinkingOnlyTurn || len(rawProviderBlocks) > 0 {
+		bodyMutator = makeAnthropicBodyMutator(emptyToolResultIDs, hasThinkingOnlyTurn, rawProviderBlocks)
 	}
 
 	inspector := &anthropicSSEInspector{
@@ -436,6 +438,7 @@ func buildAnthropicFantasyPrompt(req Request, caps Capabilities, useNativeSchema
 	joinedSystem string,
 	emptyToolResultIDs map[string]bool,
 	hasThinkingOnlyTurn bool,
+	rawProviderBlocks map[string]json.RawMessage,
 	err error,
 ) {
 	var systemParts []string
@@ -491,17 +494,30 @@ func buildAnthropicFantasyPrompt(req Request, caps Capabilities, useNativeSchema
 					parts = append(parts, fantasy.ToolCallPart{ToolCallID: b.ToolCall.ID, ToolName: b.ToolCall.Name, Input: args})
 					hasVisible = true
 				case BlockProvider:
-					if raw, ok := validAnthropicProviderBlock(b.Provider); ok && b.Provider.Kind == "redacted_thinking" && !caps.Reasoning.IsUnsupported() {
-						var red struct {
-							Data string `json:"data"`
+					if raw, ok := validAnthropicProviderBlock(b.Provider); ok {
+						if b.Provider.Kind == "redacted_thinking" {
+							if caps.Reasoning.IsUnsupported() {
+								continue
+							}
+							var red struct {
+								Data string `json:"data"`
+							}
+							if json.Unmarshal(raw, &red) == nil && red.Data != "" {
+								parts = append(parts, fantasy.ReasoningPart{
+									ProviderOptions: fantasy.ProviderOptions{
+										fantasyanthropic.Name: &fantasyanthropic.ReasoningOptionMetadata{RedactedData: red.Data},
+									},
+								})
+							}
+							continue
 						}
-						if json.Unmarshal(raw, &red) == nil && red.Data != "" {
-							parts = append(parts, fantasy.ReasoningPart{
-								ProviderOptions: fantasy.ProviderOptions{
-									fantasyanthropic.Name: &fantasyanthropic.ReasoningOptionMetadata{RedactedData: red.Data},
-								},
-							})
+						if rawProviderBlocks == nil {
+							rawProviderBlocks = make(map[string]json.RawMessage)
 						}
+						sentinel := fmt.Sprintf("%s%d\x00", anthropicRawBlockSentinelPrefix, len(rawProviderBlocks))
+						rawProviderBlocks[sentinel] = raw
+						parts = append(parts, fantasy.TextPart{Text: sentinel})
+						hasVisible = true
 					}
 				}
 			}
@@ -516,7 +532,7 @@ func buildAnthropicFantasyPrompt(req Request, caps Capabilities, useNativeSchema
 		case RoleTool:
 			results := m.ToolResults()
 			if len(results) == 0 {
-				return nil, "", nil, false, &APIError{Kind: ErrKindBadRequest, Protocol: ProtocolAnthropic, Message: "tool message missing tool_result"}
+				return nil, "", nil, false, nil, &APIError{Kind: ErrKindBadRequest, Protocol: ProtocolAnthropic, Message: "tool message missing tool_result"}
 			}
 			parts := make([]fantasy.MessagePart, 0, len(results))
 			for _, tr := range results {
@@ -536,7 +552,7 @@ func buildAnthropicFantasyPrompt(req Request, caps Capabilities, useNativeSchema
 			}
 			msgList = append(msgList, fantasy.Message{Role: fantasy.MessageRoleTool, Content: parts})
 		default:
-			return nil, "", nil, false, &APIError{Kind: ErrKindBadRequest, Protocol: ProtocolAnthropic, Message: fmt.Sprintf("unsupported message role %q", m.Role)}
+			return nil, "", nil, false, nil, &APIError{Kind: ErrKindBadRequest, Protocol: ProtocolAnthropic, Message: fmt.Sprintf("unsupported message role %q", m.Role)}
 		}
 	}
 
@@ -550,7 +566,7 @@ func buildAnthropicFantasyPrompt(req Request, caps Capabilities, useNativeSchema
 		prompt = append(prompt, fantasy.NewSystemMessage(joinedSystem))
 	}
 	prompt = append(prompt, msgList...)
-	return prompt, joinedSystem, emptyToolResultIDs, hasThinkingOnlyTurn, nil
+	return prompt, joinedSystem, emptyToolResultIDs, hasThinkingOnlyTurn, rawProviderBlocks, nil
 }
 
 func stripSystemMessagesFromPrompt(prompt fantasy.Prompt) fantasy.Prompt {
@@ -573,7 +589,7 @@ func isAnthropicPartCacheable(p fantasy.MessagePart) bool {
 	switch p.GetType() {
 	case fantasy.ContentTypeText:
 		tp, ok := fantasy.AsMessagePart[fantasy.TextPart](p)
-		return ok && tp.Text != "" && tp.Text != anthropicThinkingOnlySentinel
+		return ok && tp.Text != "" && tp.Text != anthropicThinkingOnlySentinel && !strings.HasPrefix(tp.Text, anthropicRawBlockSentinelPrefix)
 	case fantasy.ContentTypeToolCall:
 		return true
 	case fantasy.ContentTypeToolResult:
@@ -724,7 +740,7 @@ func anthropicPromptSupportsThinking(prompt fantasy.Prompt) bool {
 	return true
 }
 
-func makeAnthropicBodyMutator(emptyToolResultIDs map[string]bool, hasThinkingOnlyTurn bool) func([]byte) ([]byte, error) {
+func makeAnthropicBodyMutator(emptyToolResultIDs map[string]bool, hasThinkingOnlyTurn bool, rawProviderBlocks map[string]json.RawMessage) func([]byte) ([]byte, error) {
 	return func(body []byte) ([]byte, error) {
 		var root map[string]any
 		if json.Unmarshal(body, &root) != nil {
@@ -751,9 +767,18 @@ func makeAnthropicBodyMutator(emptyToolResultIDs map[string]bool, hasThinkingOnl
 					filtered = append(filtered, rc)
 					continue
 				}
-				if hasThinkingOnlyTurn && blk["type"] == "text" && blk["text"] == anthropicThinkingOnlySentinel {
-					changed = true
-					continue
+				if blk["type"] == "text" {
+					if text, _ := blk["text"].(string); text != "" {
+						if hasThinkingOnlyTurn && text == anthropicThinkingOnlySentinel {
+							changed = true
+							continue
+						}
+						if raw, ok := rawProviderBlocks[text]; ok {
+							filtered = append(filtered, raw)
+							changed = true
+							continue
+						}
+					}
 				}
 				if len(emptyToolResultIDs) > 0 && blk["type"] == "tool_result" {
 					if id, _ := blk["tool_use_id"].(string); emptyToolResultIDs[id] {
@@ -966,6 +991,7 @@ func (a *anthropicSSEInspector) InspectFrame(frame *fantasySSEFrame) ([]fantasyS
 			}
 		}
 		a.sawStop = true
+		return extra, false, io.EOF
 	}
 
 	return extra, false, nil

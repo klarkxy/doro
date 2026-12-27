@@ -1269,3 +1269,86 @@ func TestOpenAIFantasySinglePrefixEndpointsNoRetriesAndExplicitZeroUsage(t *test
 		}
 	})
 }
+
+func TestOpenAIFantasyNullErrorAndFinishOnlyWithoutDelta(t *testing.T) {
+	t.Run("null error field in SSE chunks does not abort valid stream", func(t *testing.T) {
+		handler := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Data: `{"id":"cmpl_1","model":"gpt-4o","error":null,"choices":[{"index":0,"delta":{"content":"hello "}}]}`},
+				{Data: `{"id":"cmpl_1","model":"gpt-4o","error": null,"choices":[{"index":0,"delta":{"content":"world"},"finish_reason":"stop"}]}`},
+				{Data: `{"id":"cmpl_1","model":"gpt-4o","error":null,"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`},
+				{Data: `[DONE]`},
+			},
+		})
+		client, _ := newOpenAITestClient(t, handler, "sk-null-err")
+		resp, err := client.Stream(context.Background(), Request{
+			Messages: []Message{TextMessage(RoleUser, "hi")},
+		}, nil)
+		if err != nil {
+			t.Fatalf("Stream failed on valid chunk with error:null: %v", err)
+		}
+		if resp.Content != "hello world" || resp.StopReason != StopReasonEndTurn {
+			t.Fatalf("unexpected resp: content=%q stop=%q", resp.Content, resp.StopReason)
+		}
+		if resp.Usage.TotalTokens == nil || *resp.Usage.TotalTokens != 15 {
+			t.Fatalf("unexpected usage: %+v", resp.Usage)
+		}
+	})
+
+	t.Run("non-null error field in SSE chunk still aborts with classified APIError", func(t *testing.T) {
+		handler := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Data: `{"error":{"type":"server_error","message":"backend exploded"}}`},
+			},
+		})
+		client, _ := newOpenAITestClient(t, handler, "sk-real-err")
+		_, err := client.Stream(context.Background(), Request{
+			Messages: []Message{TextMessage(RoleUser, "hi")},
+		}, nil)
+		if err == nil || ErrorKindOf(err) != ErrKindServer {
+			t.Fatalf("expected ErrKindServer, got %v", err)
+		}
+	})
+
+	t.Run("finish-only chunk omitting delta and multi-choice chunks do not fail or duplicate reasoning", func(t *testing.T) {
+		handler := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Data: `{"model":"deepseek-reasoner","choices":[{"index":0,"delta":{"reasoning_content":"step 1"}},{"index":1,"delta":{"reasoning_content":"OTHER_CHOICE"}}]}`},
+				{Data: `{"model":"deepseek-reasoner","choices":[{"index":0,"delta":{"content":"done"}}]}`},
+				{Data: `{"model":"deepseek-reasoner","choices":[{"index":0,"finish_reason":"stop"}]}`},
+				{Data: `[DONE]`},
+			},
+		})
+		client, _ := newOpenAITestClient(t, handler, "sk-finish-only")
+		resp, err := client.Stream(context.Background(), Request{
+			Model:    "deepseek-reasoner",
+			Messages: []Message{TextMessage(RoleUser, "think")},
+		}, nil)
+		if err != nil {
+			t.Fatalf("Stream failed on finish-only chunk without delta: %v", err)
+		}
+		if resp.Thinking != "step 1" || resp.Content != "done" || resp.StopReason != StopReasonEndTurn {
+			t.Fatalf("unexpected resp: thinking=%q content=%q stop=%q", resp.Thinking, resp.Content, resp.StopReason)
+		}
+	})
+
+	t.Run("finish-only chunk with explicit null delta succeeds", func(t *testing.T) {
+		handler := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Data: `{"model":"gpt-4o","choices":[{"index":0,"delta":{"content":"ok"}}]}`},
+				{Data: `{"model":"gpt-4o","choices":[{"index":0,"delta":null,"finish_reason":"stop"}]}`},
+				{Data: `[DONE]`},
+			},
+		})
+		client, _ := newOpenAITestClient(t, handler, "sk-null-delta")
+		resp, err := client.Stream(context.Background(), Request{
+			Messages: []Message{TextMessage(RoleUser, "hi")},
+		}, nil)
+		if err != nil {
+			t.Fatalf("Stream failed on null delta chunk: %v", err)
+		}
+		if resp.Content != "ok" || resp.StopReason != StopReasonEndTurn {
+			t.Fatalf("unexpected resp: content=%q stop=%q", resp.Content, resp.StopReason)
+		}
+	})
+}

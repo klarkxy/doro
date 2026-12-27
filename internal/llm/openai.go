@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -584,6 +585,7 @@ func makeOpenAIChatStreamExtraFunc(
 	toolIndexByID map[string]int,
 ) fantasyopenai.LanguageModelStreamExtraFunc {
 	return func(chunk openaisdk.ChatCompletionChunk, yield func(fantasy.StreamPart) bool, extraCtx map[string]any) (map[string]any, bool) {
+		filtered := make([]openaisdk.ChatCompletionChunkChoice, 0, len(chunk.Choices))
 		for _, ch := range chunk.Choices {
 			if ch.Index != 0 {
 				continue
@@ -597,17 +599,22 @@ func makeOpenAIChatStreamExtraFunc(
 				}
 				toolIndexMu.Unlock()
 			}
+			// Guard against upstream openaicompat.StreamExtraFunc unmarshalling
+			// empty delta JSON on finish-only chunks (e.g. {"index":0,"finish_reason":"stop"}).
+			rawDelta := strings.TrimSpace(ch.Delta.RawJSON())
+			if rawDelta != "" && rawDelta != "null" {
+				filtered = append(filtered, ch)
+			}
 		}
-		if compat.ReasoningContentField == "none" {
+		if compat.ReasoningContentField == "none" || len(filtered) == 0 {
 			return extraCtx, true
 		}
 		if compat.ReasoningContentField != "reasoning" {
-			return openaicompat.StreamExtraFunc(chunk, yield, extraCtx)
+			chunkCopy := chunk
+			chunkCopy.Choices = filtered
+			return openaicompat.StreamExtraFunc(chunkCopy, yield, extraCtx)
 		}
-		for _, ch := range chunk.Choices {
-			if ch.Index != 0 {
-				continue
-			}
+		for _, ch := range filtered {
 			var rd struct {
 				Reasoning        string `json:"reasoning"`
 				ReasoningContent string `json:"reasoning_content"`
@@ -636,7 +643,7 @@ func (o *openAISSEInspector) InspectFrame(frame *fantasySSEFrame) ([]fantasySSEF
 	}
 	if data == "[DONE]" {
 		o.sawDone = true
-		return nil, false, nil
+		return nil, false, io.EOF
 	}
 	reqID := o.state.requestIDValue()
 
@@ -670,6 +677,20 @@ func (o *openAISSEInspector) InspectFrame(frame *fantasySSEFrame) ([]fantasySSEF
 	if !hasNonEmptyJSONArray(env.Choices) && !hasJSONValue(env.Usage) {
 		if apiErr, ok := parseProviderSSEError(ProtocolOpenAI, data, frame.Event, reqID, o.secret, false); ok {
 			return nil, true, apiErr
+		}
+	}
+	// openai-go's ssestream.Stream.Next treats any present top-level "error"
+	// field (including `"error": null`) as a fatal stream error via gjson.Exists.
+	// Strip null "error" keys before forwarding valid chunks to the SDK.
+	if len(env.Error) > 0 {
+		var obj map[string]json.RawMessage
+		if json.Unmarshal([]byte(data), &obj) == nil {
+			if rawErr, exists := obj["error"]; exists && !hasJSONValue(rawErr) {
+				delete(obj, "error")
+				if cleaned, err := json.Marshal(obj); err == nil {
+					frame.Data = string(cleaned)
+				}
+			}
 		}
 	}
 	return nil, false, nil

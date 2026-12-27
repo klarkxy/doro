@@ -12,7 +12,7 @@ import (
 // whereas a wrapper's startup list is authoritative even for a known ID.
 // Neither path needs a package rescan or an export enumeration.
 func (m *moduleLoader) catalogModule(name string) (modules.ModuleInfo, *modules.NativeModule, bool) {
-	if !m.rt.publicName(name) || strings.Contains(name, ":") || !modules.ValidCatalogName(name) {
+	if !VisibleModuleName(name, m.rt.redact) {
 		return modules.ModuleInfo{}, nil, false
 	}
 	if m.rt.getScope(m.rt.loop.CurrentExecScope()).catalogCanceled() {

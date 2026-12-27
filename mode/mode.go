@@ -137,6 +137,12 @@ func Capabilities(reg ModuleRegistry) []Capability {
 	return engine.Capabilities(reg)
 }
 
+// VisibleModuleName checks the syntax and redaction policy used by ordinary
+// window help. It does not check registration or the separate search ID budget.
+func VisibleModuleName(name string, redact func(string) string) bool {
+	return engine.VisibleModuleName(name, redact)
+}
+
 // HasNative checks current registration without copying static exports.
 // Like LookupNative it does not enforce a public listing. For discovery,
 // check only names already published by ModuleCandidates.

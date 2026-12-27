@@ -14,12 +14,18 @@ func (r *Runtime) captureGlobalHelp(vm *goja.Runtime) {
 	// Presets also bind enumerable shortcuts (e.g. fs or pwd). Remember
 	// their identities for dir() without granting them module/member docs.
 	clear(r.bootstrapGlobals)
+	// Reserved facades have their own identity checks. A later script
+	// can make a replacement enumerable without making it a shortcut.
+	var reserved []string
+	if p, ok := r.modLoader.reg.(globalHelpProvider); ok {
+		reserved = p.HelpGlobals()
+	}
 	keys := vm.GlobalObject().Keys()
 	for _, name := range keys[:min(len(keys), maxDirItems)] {
 		if len(r.bootstrapGlobals) == maxHelpItems {
 			break
 		}
-		if _, builtin := defaultWindowBuiltins[name]; builtin || name == "inputs" || !r.publicName(name) {
+		if _, builtin := defaultWindowBuiltins[name]; builtin || name == "inputs" || slices.Contains(reserved, name) || !r.publicName(name) {
 			continue
 		}
 		prop := r.safeOwnPropDesc(vm, vm.GlobalObject(), name)

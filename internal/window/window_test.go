@@ -771,6 +771,23 @@ func TestWindowHostSessionControlAndTUIRunIntegration(t *testing.T) {
 	if err != nil || !outExit.Exit || outExit.ExitCode != 7 || outExit.SessionClosed {
 		t.Fatalf("HostBridge exit(7) failed: out=%+v err=%v", outExit, err)
 	}
+	checkHelp := func(attached bool) {
+		t.Helper()
+		s := bridge.CurrentSession()
+		if s == nil {
+			t.Fatal("missing live VM")
+		}
+		got, err := s.Submit(t.Context(), mode.Request{Code: `
+			dir().includes("session") === inputs.attached &&
+			help("session").includes("session.show(n)") === inputs.attached &&
+			help(session).includes("session.show(n)") === inputs.attached &&
+			help(session.show).includes("logs_dropped") === inputs.attached
+		`, Inputs: map[string]any{"attached": attached}})
+		if err != nil || got.Value != true {
+			t.Fatalf("session help attached=%t: %+v, %v", attached, got, err)
+		}
+	}
+	checkHelp(false)
 	win2, err := New(Config{
 		HostBridge:         bridge,
 		HostSessionControl: ctrl,
@@ -779,6 +796,7 @@ func TestWindowHostSessionControlAndTUIRunIntegration(t *testing.T) {
 		t.Fatalf("re-attach win2 after exit(7) failed: %v", err)
 	}
 	defer win2.Close()
+	checkHelp(true)
 
 	// Closing already-exited win1 must NOT kill win2's shared live VM.
 	_ = win.Close()

@@ -58,7 +58,7 @@ func cancelOnMarker(ctx context.Context, c *client, path string) func(*Call) err
 	}
 }
 
-func checks(ctx context.Context, bin string, profile bool) (result []Check, err error) {
+func checks(ctx context.Context, bin *measuredBinary, profile bool) (result []Check, err error) {
 	dir, err := os.MkdirTemp("", "doro-checks-*")
 	if err != nil {
 		return nil, err

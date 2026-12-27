@@ -101,6 +101,10 @@ func NewReadlineEditor(cfg ReadlineConfig) *ReadlineEditor {
 
 // ReadLine displays prompt and reads a line using go-readline-ny.
 func (e *ReadlineEditor) ReadLine(ctx context.Context, prompt string) (string, error) {
+	if input, ok := ctx.Value(lineInputKey{}).(*lineInput); ok {
+		input.readline = e
+		return e.readLine(ctx, prompt, input.mode, input.first)
+	}
 	return e.readLine(ctx, prompt, "", false)
 }
 

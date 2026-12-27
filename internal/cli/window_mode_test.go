@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -88,6 +89,9 @@ func TestWindowInputModes(t *testing.T) {
 	})
 	if code != 3 || len(pilot.Text) != 0 || ctx.Err() != nil {
 		t.Fatalf("exit=%d remaining=%q err=%v\nstdout=%s\nstderr=%s", code, pilot.Text, ctx.Err(), stdout, stderr)
+	}
+	if history := ed.History(); slices.Contains(history, "y") {
+		t.Errorf("tool approval entered JS history: %q", history)
 	}
 	out := stdout.String()
 	for _, want := range []string{"Allow run_code?", "请确认", "input cleared", "确认 */ exit(7):42"} {

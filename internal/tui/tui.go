@@ -438,13 +438,14 @@ func (t *TUI) PromptConfirmation(ctx context.Context, question string) (string, 
 	if err := t.announceAsk("doro", 1, question, false); err != nil {
 		return "", err
 	}
-	raw, _, err := inputMode("").collect(ctx, t.editor, t.renderer.FormatPrompt(t.actor, 1), t.renderer.FormatContPrompt(t.actor, 1))
+	var input lineInput
+	raw, _, err := input.collect(ctx, t.editor, t.renderer.FormatPrompt(t.actor, 1), t.renderer.FormatContPrompt(t.actor, 1))
 	t.inputMu.Lock()
 	defer t.inputMu.Unlock()
 	if err := t.promptErrorLocked(ctx, p, err); err != nil {
 		return "", err
 	}
-	inputMode("").remember(t.editor, raw)
+	// Authorization decisions are neither JS submissions nor AI questions.
 	return raw, nil
 }
 

@@ -582,6 +582,24 @@ func (r *Runtime) wrapHostFunc(vm *moejs.Runtime, hf *HostFunc, path string, isN
 			return r.loop.pendingPromise(), nil
 		}
 
+		syncAbortErr := func(scope *evalScope) error {
+			// MoeJS FuncNative does not re-check the realm interrupt flag when
+			// a native Go function returns err == nil, so return the pending
+			// *moejs.InterruptedError directly to prevent trailing JS / catch /
+			// finally blocks from executing after an aborted sync HostFunc.
+			if err := rm.CheckInterrupt(); err != nil {
+				return err
+			}
+			if scope != nil && scope.aborted.Load() {
+				cause := contextLimitError(scope.ctx)
+				if cause == nil {
+					cause = context.Canceled
+				}
+				return &moejs.InterruptedError{Value: cause}
+			}
+			return nil
+		}
+
 		// Reject clearly unauthorized or canceled calls before reading JS argument
 		// getters so dead/unattributed continuations cannot enter argument probes
 		// or the Go handler.
@@ -592,7 +610,7 @@ func (r *Runtime) wrapHostFunc(vm *moejs.Runtime, hf *HostFunc, path string, isN
 		if r.loop.IsScopeCanceled(origin.id) || (origin.hosts != nil && origin.hosts.stopped.Load()) {
 			if scope := r.getScope(origin.id); scope != nil && !scope.outcomeSent.Load() && !r.loop.IsBackgroundExecution() {
 				if hf.sync {
-					return moejs.Undefined(), nil
+					return moejs.Undefined(), syncAbortErr(scope)
 				}
 				return r.loop.pendingPromise(), nil
 			}
@@ -633,7 +651,7 @@ func (r *Runtime) wrapHostFunc(vm *moejs.Runtime, hf *HostFunc, path string, isN
 			if !ownerScope.canSettleHostCall() {
 				cleanup()
 				if hf.sync {
-					return moejs.Undefined(), nil, true
+					return moejs.Undefined(), syncAbortErr(ownerScope), true
 				}
 				return r.loop.pendingPromise(), nil, true
 			}
@@ -662,7 +680,7 @@ func (r *Runtime) wrapHostFunc(vm *moejs.Runtime, hf *HostFunc, path string, isN
 
 			res, err := invokeHostHandler(callCtx, hf, args)
 			if !ownerScope.canSettleHostCall() {
-				return moejs.Undefined(), nil
+				return moejs.Undefined(), syncAbortErr(ownerScope)
 			}
 			if err != nil {
 				return moejs.Undefined(), rm.Throw(objVal(hostError(err)))

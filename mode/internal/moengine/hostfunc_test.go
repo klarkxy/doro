@@ -1674,3 +1674,71 @@ func TestHostFunc_CanceledContinuationSkipsArgumentGetters(t *testing.T) {
 			got.Value, modCalls.Load(), inputCalls.Load())
 	}
 }
+
+func TestHostFunc_SyncInterruptStopsTrailingTryCatchFinally(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code string
+	}{
+		{
+			name: "top-level",
+			code: `
+				globalThis.events = [];
+				try {
+					events.push("entered");
+					inputs.block();
+					events.push("returned");
+				} catch {
+					events.push("caught");
+				} finally {
+					events.push("finally");
+				}
+			`,
+		},
+		{
+			name: "promise-reaction",
+			code: `
+				globalThis.events = [];
+				await Promise.resolve().then(() => {
+					events.push("entered");
+					try {
+						inputs.block();
+						events.push("returned");
+					} catch {
+						events.push("caught");
+					} finally {
+						events.push("finally");
+					}
+				}).catch(() => { events.push("resumed"); });
+			`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, err := NewRuntime(RuntimeOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer r.Close()
+
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+				defer cancel()
+				block := NewSyncFunc("block", func(callCtx context.Context, _ []any) (any, error) {
+					<-callCtx.Done()
+					return nil, callCtx.Err()
+				})
+
+				_, err = r.Eval(ctx, tc.code, map[string]any{"block": block})
+				var ev *EvalError
+				if !errors.As(err, &ev) || ev.Kind != ErrKindInterrupted || !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("expected deadline interrupt EvalError, got %v", err)
+				}
+
+				got := mustEval(t, r, `events.join("|")`, nil)
+				if got.Value != "entered" {
+					t.Fatalf("trailing statements ran after sync HostFunc interrupt: events=%q, want %q", got.Value, "entered")
+				}
+			})
+		})
+	}
+}

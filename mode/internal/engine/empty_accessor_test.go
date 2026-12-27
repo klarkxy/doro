@@ -151,7 +151,9 @@ func TestHelpKeepsOriginalSurrogateKeys(t *testing.T) {
 			finally {delete Object.prototype.value}
 		})()
 	`, nil).Value
-	if got != "{ �: [Unreadable], �: 42, �: 7 }|{ �: [Unreadable] }" {
+	// A read-only inherited value does not hide the descriptor's own
+	// writable flag. That still identifies undefined data unambiguously.
+	if got != "{ �: undefined, �: 42, �: 7 }|{ �: undefined }" {
 		t.Errorf("misidentified key: %v", got)
 	}
 	checkPropertySnapshots(t, r, map[string]string{"mixed": "lone_surrogate", "hiddenLone": ""})

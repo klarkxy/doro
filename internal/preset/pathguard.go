@@ -734,7 +734,7 @@ func (g *PathGuard) resolveLinksWithinRootsWithHops(candidate, rawPath string) (
 	for len(remaining) > 0 {
 		part := remaining[0]
 		remaining = remaining[1:]
-		next, err := joinLinkComponent(cur, part, rawPath)
+		next, err := joinLinkComponents(rawPath, cur, part)
 		if err != nil {
 			return "", hopPaths, err
 		}
@@ -751,9 +751,9 @@ func (g *PathGuard) resolveLinksWithinRootsWithHops(candidate, rawPath string) (
 				if slices.Contains(remaining, "..") {
 					return "", nil, fmt.Errorf("access path %q: %w", rawPath, fs.ErrNotExist)
 				}
-				finalPath := next
-				for _, tail := range remaining {
-					finalPath = filepath.Join(finalPath, tail)
+				finalPath, err := joinLinkComponents(rawPath, next, remaining...)
+				if err != nil {
+					return "", hopPaths, err
 				}
 				if _, ok := g.matchRoot(finalPath); !ok {
 					return "", nil, fmt.Errorf("%w: path %q escapes workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
@@ -832,7 +832,7 @@ func (g *PathGuard) resolveLinksUnconfinedWithHops(candidate, rawPath string) (s
 	for len(remaining) > 0 {
 		part := remaining[0]
 		remaining = remaining[1:]
-		next, err := joinLinkComponent(cur, part, rawPath)
+		next, err := joinLinkComponents(rawPath, cur, part)
 		if err != nil {
 			return "", hopPaths, err
 		}
@@ -848,9 +848,9 @@ func (g *PathGuard) resolveLinksUnconfinedWithHops(candidate, rawPath string) (s
 				}
 				return "", nil, fmt.Errorf("access path %q: %w", rawPath, errPathInspection)
 			}
-			finalPath := next
-			for _, tail := range remaining {
-				finalPath = filepath.Join(finalPath, tail)
+			finalPath, err := joinLinkComponents(rawPath, next, remaining...)
+			if err != nil {
+				return "", hopPaths, err
 			}
 			return finalPath, hopPaths, nil
 		}
@@ -889,19 +889,33 @@ func (g *PathGuard) resolveLinksUnconfinedWithHops(candidate, rawPath string) (s
 	return cur, hopPaths, nil
 }
 
-// A directory can be visible to Lstat without being searchable. On POSIX,
-// ask the kernel to look up "." in it before Join discards the parent step.
-// This also respects ACLs and does not require permission to list the directory.
-func joinLinkComponent(dir, part, rawPath string) (string, error) {
-	if runtime.GOOS != "windows" && part == ".." {
-		if _, err := os.Stat(dir + "/."); err != nil {
-			if errors.Is(err, syscall.EACCES) {
-				return "", fmt.Errorf("access path %q: %w: %w", rawPath, errPathInspection, syscall.EACCES)
+// Join discards "..", "." and a trailing slash. Replay their directory
+// requirements even in a missing suffix, where we normally permit creation.
+// Looking up "." checks search permission (including ACLs) without requiring
+// read permission or probing a parent outside the workspace.
+func joinLinkComponents(rawPath, dir string, parts ...string) (string, error) {
+	for _, part := range parts {
+		if runtime.GOOS != "windows" && (part == ".." || part == "." || part == "") {
+			probe := dir + "/"
+			if part != "" {
+				probe += "."
 			}
-			return "", fmt.Errorf("access path %q: %w", rawPath, errPathInspection)
+			if _, err := os.Stat(probe); err != nil {
+				cause := errPathInspection
+				switch {
+				case errors.Is(err, syscall.ENOTDIR):
+					cause = syscall.ENOTDIR
+				case errors.Is(err, fs.ErrNotExist):
+					cause = fs.ErrNotExist
+				case errors.Is(err, syscall.EACCES):
+					cause = fmt.Errorf("%w: %w", errPathInspection, syscall.EACCES)
+				}
+				return "", fmt.Errorf("access path %q: %w", rawPath, cause)
+			}
 		}
+		dir = filepath.Join(dir, part)
 	}
-	return filepath.Join(dir, part), nil
+	return dir, nil
 }
 
 // splitLinkTarget separates the part safe to clean from parent steps that must
@@ -915,8 +929,19 @@ func splitLinkTarget(dir, target string) (prefix, guardPath string, tail []strin
 	} else {
 		guardPath = filepath.Join(dir, target)
 	}
+	// Keep the last directory step across nested link expansions. A bare
+	// trailing slash requires a directory; an explicit dot also searches it.
+	var suffix []string
+	if runtime.GOOS != "windows" {
+		switch {
+		case strings.HasSuffix(strings.TrimRight(target, "/"), "/."):
+			suffix = []string{"."}
+		case strings.HasSuffix(target, "/"):
+			suffix = []string{""}
+		}
+	}
 	if !strings.Contains(target, "..") {
-		return guardPath, guardPath, nil
+		return guardPath, guardPath, suffix
 	}
 
 	var parts []string
@@ -930,9 +955,9 @@ func splitLinkTarget(dir, target string) (prefix, guardPath string, tail []strin
 		parts = parts[1:]
 	}
 	if i := slices.Index(parts, ".."); i >= 0 {
-		return filepath.Join(dir, filepath.Join(parts[:i]...)), guardPath, parts[i:]
+		return filepath.Join(dir, filepath.Join(parts[:i]...)), guardPath, append(parts[i:], suffix...)
 	}
-	return guardPath, guardPath, nil
+	return guardPath, guardPath, suffix
 }
 
 func readLinkClean(linkPath string) (string, error) {

@@ -220,3 +220,67 @@ func checkSymlinkFile(t *testing.T, root, name, want string) {
 		t.Errorf("read %s = %q, %v, want %q", name, got, err, want)
 	}
 }
+
+func TestSymlinkTargetDirectorySuffix(t *testing.T) {
+	for _, confined := range []bool{false, true} {
+		t.Run(fmt.Sprintf("confined=%t", confined), func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(root, "real/child"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"note", "real/note"} {
+				if err := os.WriteFile(filepath.Join(root, name), []byte("original"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Neither joining nor cleaning a payload may erase its directory suffix.
+			for name, target := range map[string]string{
+				"via":     "real/child",
+				"slash":   "via/../note/",
+				"dot":     root + "/via/../note/.",
+				"inner":   "via/../note",
+				"outer":   "inner/./",
+				"chain":   "slash",
+				"plain":   "note/",
+				"missing": "via/../new/",
+				"nested":  "via/../new/sub/.",
+				"valid":   "via/../child/.",
+			} {
+				if err := os.Symlink(target, filepath.Join(root, name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			w, err := newWorkspace(ApplyOptions{WorkDir: root, ConfineWorkDir: confined})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := t.Context()
+			for _, name := range []string{"slash", "dot", "outer", "chain", "plain", "missing", "nested"} {
+				want := error(syscall.ENOTDIR)
+				if name == "missing" || name == "nested" {
+					want = os.ErrNotExist
+				}
+				if _, err := os.Stat(filepath.Join(root, name)); !errors.Is(err, want) {
+					t.Fatalf("native stat %s: %v, want %v", name, err, want)
+				}
+				if _, err := w.fsEdit(ctx, []any{name, "original", "edited"}); !errors.Is(err, want) {
+					t.Errorf("edit %s: %v, want %v", name, err, want)
+				}
+				if _, err := w.fsWrite(ctx, []any{name, "written"}); !errors.Is(err, want) {
+					t.Errorf("write %s: %v, want %v", name, err, want)
+				}
+				checkSymlinkFile(t, root, "note", "original")
+				checkSymlinkFile(t, root, "real/note", "original")
+				for _, path := range []string{"new", "real/new"} {
+					if _, err := os.Lstat(filepath.Join(root, path)); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("unexpected creation of %s: %v", path, err)
+					}
+				}
+			}
+			if _, err := w.fsWrite(ctx, []any{"valid/new", "created"}); err != nil {
+				t.Fatal(err)
+			}
+			checkSymlinkFile(t, root, "real/child/new", "created")
+		})
+	}
+}

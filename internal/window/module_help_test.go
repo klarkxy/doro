@@ -17,10 +17,11 @@ func TestWindowOverlayPackageHelp(t *testing.T) {
 	}
 	defer build.Close()
 	base := build.Registry
-	bridge := NewHostBridge(host.SessionKey{Name: "help"}, mode.Options{Modules: base})
+	opts := mode.Options{Modules: base}
+	bridge := NewHostBridge(host.SessionKey{Name: "help"}, opts)
 	for name, reg := range map[string]mode.ModuleRegistry{
-		"standalone": &windowOverlayRegistry{base: base, name: internalWindowModuleName},
-		"host":       &deferredWindowOverlayRegistry{base: base, bridge: bridge},
+		"standalone": &windowOverlayRegistry{windowCatalog: newWindowCatalog(opts), base: base, name: internalWindowModuleName},
+		"host":       &deferredWindowOverlayRegistry{windowCatalog: newWindowCatalog(opts), base: base, bridge: bridge},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, err := mode.New(mode.Options{Modules: reg})

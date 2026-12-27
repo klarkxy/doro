@@ -123,39 +123,56 @@ func matchRank(c modules.Capability, raw, q string, terms []string) int {
 	return 1
 }
 
+const searchPreviewBytes = 240
+
+// Oversized providers also retain the public preview and normalized status.
+// The raw keyword list is no longer needed once the hit has a rank.
+type catalogHit struct {
+	i, rank, priority int
+	id                string
+	preview, status   string
+}
+
+func compareHits(a, b catalogHit) int {
+	if a.rank != b.rank {
+		return cmp.Compare(b.rank, a.rank)
+	}
+	if a.priority != b.priority {
+		return cmp.Compare(b.priority, a.priority)
+	}
+	return strings.Compare(a.id, b.id)
+}
+
 func searchPage(vm *goja.Runtime, index catalogIndex, query string, offset int) goja.Value {
 	q := strings.ToLower(strings.TrimSpace(query))
 	terms := strings.Fields(q)
-	type match struct{ i, rank int }
-	var matches []match
-	partial := index.partial
+	var matches []catalogHit
 	for i, c := range index.items {
-		if index.scope.catalogCanceled() {
-			return goja.Undefined()
+		if index.canceled() {
+			break
 		}
-		if c.Status == "incomplete" || c.Status == "offline" {
-			partial = true
+		rank := index.seen[c.ID]
+		if rank == 0 {
+			rank = matchRank(c, query, q, terms)
 		}
-		if rank := matchRank(c, query, q, terms); rank > 0 {
-			matches = append(matches, match{i, rank})
+		if rank > 0 {
+			matches = append(matches, catalogHit{i: i, rank: rank, priority: c.Priority, id: c.ID})
 		}
+	}
+	if !index.canceled() {
+		// Sort only hits. No need to sort the full VM catalog first.
+		slices.SortFunc(matches, compareHits)
 	}
 	if index.scope.catalogCanceled() {
 		return goja.Undefined()
 	}
-	// Sort only hits. There is no need to sort the full VM catalog first.
-	slices.SortFunc(matches, func(a, b match) int {
-		if a.rank != b.rank {
-			return cmp.Compare(b.rank, a.rank)
-		}
-		x, y := index.items[a.i], index.items[b.i]
-		if x.Priority != y.Priority {
-			return cmp.Compare(y.Priority, x.Priority)
-		}
-		return strings.Compare(x.ID, y.ID)
-	})
-	if index.scope.catalogCanceled() {
-		return goja.Undefined()
+	yielded := index.canceled()
+	if yielded {
+		// A background callback still expects a page. Do not publish
+		// incomplete rankings or advance its cursor past unscanned rows.
+		matches = nil
+		index.partial = true
+		index.next = ""
 	}
 	start := min(offset, len(matches))
 	stop := min(start+searchPageSize, len(matches))
@@ -167,13 +184,16 @@ func searchPage(vm *goja.Runtime, index catalogIndex, query string, offset int) 
 	}
 	for _, hit := range matches[start:stop] {
 		c := index.items[hit.i]
+		if index.hints != nil && c.Module == index.deepModule {
+			index.hints.remember(c.ID, index.start.at)
+		}
 		row := vm.CreateObject(nil)
 		put(row, "id", c.ID)
 		put(row, "name", c.Name)
 		put(row, "source", c.Source)
 		put(row, "module", c.Module)
 		put(row, "status", c.Status)
-		put(row, "summary", trimToUTF8Bytes(c.Summary, 240))
+		put(row, "summary", trimToUTF8Bytes(c.Summary, searchPreviewBytes))
 		rows = append(rows, row)
 	}
 	out := vm.CreateObject(nil)
@@ -182,19 +202,32 @@ func searchPage(vm *goja.Runtime, index catalogIndex, query string, offset int) 
 	_ = list.DefineDataProperty("then", goja.Undefined(), goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_FALSE)
 	put(out, "matches", list)
 	put(out, "total", len(matches))
-	put(out, "partial", partial)
+	put(out, "partial", index.partial)
+	put(out, "offline", index.offline)
+	put(out, "incomplete", index.incomplete)
 	put(out, "truncated", stop < len(matches))
-	if stop < len(matches) {
-		put(out, "nextOffset", stop)
-	}
-	hint := "Use help(match.id) for details. Page with help.search(query, nextOffset)."
 	if index.start.phase != "" {
 		put(out, "cursor", index.start.String())
-		hint = "Use help(match.id) for details. Page within this segment with help.search(query, nextOffset, cursor)."
+	}
+	hint := "Use help(match.id) for details."
+	if yielded {
+		hint = "Search paused for a foreground interrupt. Retry this segment."
+	} else if len(matches) == 0 {
+		hint = "No matches in this segment."
+	}
+	if stop < len(matches) {
+		put(out, "nextOffset", stop)
+		hint += " Page within this segment with help.search(query, nextOffset, cursor)."
 	}
 	if index.next != "" {
 		put(out, "nextCursor", index.next)
-		hint += " Continue with help.search(query, 0, nextCursor). Restart after catalog changes."
+		hint += " After the last page, continue with help.search(query, 0, nextCursor). Restart after catalog changes."
+	}
+	if index.offline {
+		hint += " A source is offline. Reconnect before retrying."
+	}
+	if index.incomplete {
+		hint += " A source directory is incomplete. Index limits may omit operations. For MCP, check the module's tools() result directly."
 	}
 	put(out, "hint", hint)
 	return out
@@ -210,6 +243,10 @@ func (r *Runtime) describeCapability(js goja.String, id string) (string, bool) {
 		return "", true
 	}
 	if !ok {
+		// An unmounted capability may itself have an ID-shaped name.
+		if _, unavailable := r.unavailableCaps[strings.TrimSpace(id)]; unavailable {
+			return "", false
+		}
 		// A stale ID is not a module specifier. Avoid a second, unscoped
 		// lookup and a full module scan in ordinary string help.
 		if source, tail, _ := strings.Cut(id, ":"); source != "" {
@@ -222,14 +259,19 @@ func (r *Runtime) describeCapability(js goja.String, id string) (string, bool) {
 	detail := c.Detail
 	switch c.Source {
 	case "builtin":
-		detail = "Window global: " + c.Name
+		if strings.Contains(c.Name, ".") {
+			detail = "Object member: " + c.Name
+		} else {
+			detail = "Window global: " + c.Name
+		}
 	case "package":
 		detail = "VM startup snapshot. Confirm with require(" + jsStringLiteral(c.Module) + "); use a new VM to rescan packages."
 		if c.Detail != "" {
 			detail += "\n" + c.Detail
 		}
 	case "module":
-		detail = "require(" + jsStringLiteral(c.Module) + ")"
+		name := jsStringLiteral(c.Module)
+		detail = "Load with require(" + name + "). Inspect members without loading with help(" + name + ")."
 	}
 	line := fmt.Sprintf("%s (%s) [%s] · %s", c.Name, c.Source, c.Status, c.Module)
 	if c.Summary != "" {

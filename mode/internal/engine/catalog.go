@@ -3,7 +3,6 @@ package engine
 import (
 	"encoding/json"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -20,17 +19,26 @@ const (
 // A cursor resumes within the sorted public list, never by a caller-supplied
 // registry key. As with offsets, restart if the provider snapshot changes.
 type catalogCursor struct {
-	module int
-	phase  string
-	at     int
+	module     int
+	phase      string
+	at         int
+	span, skip int // raw scan length and ordered hits consumed within it
 }
 
 func (p catalogCursor) String() string {
+	if p.span > 0 {
+		return fmt.Sprintf("%d %s %d %d %d", p.module, p.phase, p.at, p.span, p.skip)
+	}
 	return fmt.Sprintf("%d %s %d", p.module, p.phase, p.at)
 }
 
 func parseCatalogCursor(raw string) (catalogCursor, bool) {
 	var p catalogCursor
+	if strings.Count(raw, " ") == 4 {
+		_, err := fmt.Sscanf(raw, "%d %s %d %d %d", &p.module, &p.phase, &p.at, &p.span, &p.skip)
+		return p, err == nil && p.phase == "op" && p.module >= 0 && p.at >= 0 &&
+			p.skip > 0 && p.skip < p.span && p.span <= maxCatalogScan-2 && p.String() == raw
+	}
 	_, err := fmt.Sscanf(raw, "%d %s %d", &p.module, &p.phase, &p.at)
 	valid := (p.phase == "module" && p.at == 0) || p.phase == "member" || p.phase == "op"
 	return p, err == nil && valid && p.module >= 0 && p.at >= 0 && p.String() == raw
@@ -39,18 +47,23 @@ func parseCatalogCursor(raw string) (catalogCursor, bool) {
 // A zero-value catalog is the complete off-loop host view. A VM may have
 // no foreground scope (e.g. a timer), but must still enforce its budget.
 type catalogIndex struct {
-	items     []modules.Capability
-	seen      map[string]struct{}
-	scope     *evalScope
-	start     catalogCursor
-	query     string
-	preferred int
-	next      string
-	filter    func(modules.Capability) bool
-	scanned   int
-	bounded   bool
-	nativeDoc bool
-	partial   bool
+	items      []modules.Capability
+	seen       map[string]int // zero until an oversized provider has already ranked the hit
+	scope      *evalScope
+	background *Runtime
+	start      catalogCursor
+	query      string
+	preferred  int
+	next       string
+	deepModule string
+	hints      *catalogHints
+	scanned    int
+	bounded    bool
+	nativeDoc  bool
+	partial    bool
+	offline    bool
+	incomplete bool
+	redact     func(string) string
 }
 
 // Static registrations and bare ListNative names have no separate public
@@ -65,7 +78,8 @@ func useNativeDescription(reg modules.Registry) bool {
 func Capabilities(reg modules.Registry) []modules.Capability {
 	c := catalogIndex{nativeDoc: useNativeDescription(reg)}
 	c.collect(func(name string) (*modules.NativeModule, bool) {
-		return modules.LookupCatalogNative(reg, name)
+		mod, ok := modules.LookupCatalogNative(reg, name)
+		return mod, ok && mod != nil
 	}, snapshotAvailableModules(reg))
 	slices.SortFunc(c.items, func(a, b modules.Capability) int {
 		return strings.Compare(a.ID, b.ID)
@@ -75,22 +89,22 @@ func Capabilities(reg modules.Registry) []modules.Capability {
 
 func (m *moduleLoader) capabilities(query string, start catalogCursor) catalogIndex {
 	scope := m.rt.getScope(m.rt.loop.CurrentExecScope())
-	c := catalogIndex{bounded: true, scope: scope, start: start, query: query}
-	if query != "" {
-		q := strings.ToLower(strings.TrimSpace(query))
-		terms := strings.Fields(q)
-		c.filter = func(item modules.Capability) bool { return matchRank(item, query, q, terms) > 0 }
+	c := catalogIndex{bounded: true, scope: scope, start: start, query: query, redact: m.rt.redact}
+	if scope == nil {
+		c.background = m.rt
 	}
-	if scope.catalogCanceled() {
+	if c.canceled() {
 		return c
 	}
 	c.nativeDoc = useNativeDescription(m.reg)
 	visible := m.catalogInfos(scope)
-	c.preferred = preferredModule(visible, query)
-	// Only one provider can resume beyond the first raw scan in a segment.
-	// Remember its range, never its metadata, for subsequent help(match.id).
-	if start.phase == "op" && start.module < len(visible) {
-		m.discoveryHint = discoveryRange{module: visible[c.position(start.module)].Name, first: start.at}
+	c.partial = m.catalogClipped
+	c.preferred = m.preferredModule(visible, query)
+	// Only a continuation can refer to provider records beyond the
+	// first scan. Remember bounded hints for returned IDs, never details.
+	if start.phase == "op" && start.at > 0 && start.module < len(visible) {
+		c.hints = &m.discoveryHints
+		c.deepModule = visible[c.position(start.module)].Name
 	}
 	c.collect(m.catalogNative, visible)
 	return c
@@ -99,25 +113,44 @@ func (m *moduleLoader) capabilities(query string, start catalogCursor) catalogIn
 // Start with the module explicitly named by an ID or qualified query.
 // Search the public list only. A user-supplied name cannot trigger an
 // unlisted provider, and an unrelated full segment cannot hide the target.
-func preferredModule(visible []modules.ModuleInfo, query string) int {
-	if _, tail, ok := strings.Cut(query, ":"); ok {
-		if name, _, found := strings.Cut(tail, ":"); found && name != "" {
-			query = name
+func (m *moduleLoader) preferredModule(visible []modules.ModuleInfo, query string) int {
+	find := func(name string) (int, bool) {
+		return slices.BinarySearchFunc(visible, name, func(info modules.ModuleInfo, key string) int {
+			return strings.Compare(info.Name, key)
+		})
+	}
+	// An opaque member can contain any number of colons. Do not interpret
+	// the middle field as a module if a qualified function explains it.
+	head, tail, _ := strings.Cut(query, ":")
+	fallback, found := find(query)
+	if name, _, ok := strings.Cut(tail, ":"); ok && name != "" {
+		if i, listed := find(name); listed {
+			if reservedSource(head) {
+				return i
+			}
+			fallback, found = i, true
 		}
 	}
-	// Both modules and members can contain dots. Prefer the longest
-	// registered prefix, including the exact module name.
-	for query != "" {
-		if i, ok := slices.BinarySearchFunc(visible, query, func(info modules.ModuleInfo, name string) int {
-			return strings.Compare(info.Name, name)
-		}); ok {
-			return i
-		}
-		dot := strings.LastIndexByte(query, '.')
-		if dot < 0 {
+	// A qualified function outranks a module with the same full name.
+	// Only probe a listed prefix when the spelling is ambiguous. Never
+	// enumerate exports or invoke Discover to choose a traversal order.
+	for {
+		dot := strings.LastIndexByte(head, '.')
+		if dot <= 0 {
 			break
 		}
-		query = query[:dot]
+		head = head[:dot]
+		if i, listed := find(head); listed {
+			if !found {
+				return i
+			}
+			if _, mod, ok := m.catalogModule(head); ok && mod != nil && hostFunction(mod.Exports[query[dot+1:]]) != nil {
+				return i
+			}
+		}
+	}
+	if found {
+		return fallback
 	}
 	return 0
 }
@@ -161,8 +194,10 @@ func (m *moduleLoader) visibleModules(yield func(modules.ModuleInfo, *modules.Na
 		if i > 0 && infos[i-1].Name == item.Name {
 			continue // both public candidates were resolved together
 		}
-		if info, mod, ok := m.catalogModule(item.Name); ok && !yield(info, mod) {
-			return
+		if info, mod, ok := m.catalogModule(item.Name); ok {
+			if _, visible := VisibleModuleID(info, m.rt.redact); visible && !yield(info, mod) {
+				return
+			}
 		}
 	}
 }
@@ -171,14 +206,32 @@ func (s *evalScope) catalogCanceled() bool {
 	return s != nil && s.aborted.Load()
 }
 
-// Keep the lexically first public description per (name, kind). A listed
-// native may disappear while a package of the same name is still available.
+// An earlier turn's timer has no live scope of its own. A foreground
+// interrupt cannot stop that timer's JS, but its barrier still needs the
+// same loop. Yield the search, leaving the timer and its owner intact.
+func (c *catalogIndex) canceled() bool {
+	if c.background == nil {
+		return c.scope.catalogCanceled()
+	}
+	r := c.background
+	r.scopeMu.RLock()
+	defer r.scopeMu.RUnlock()
+	for _, s := range r.scopes {
+		if s.catalogCanceled() {
+			return true
+		}
+	}
+	return false
+}
+
+// Keep one public description per (name, kind). A native candidate may
+// disappear after startup, leaving a published package as the only choice.
 func sortedModuleInfos(infos []modules.ModuleInfo) []modules.ModuleInfo {
 	return sortedRegistryInfos(nil, infos)
 }
 
 // Only the off-loop snapshot of a custom listing may consult the source
-// registry to distinguish verified manuals for the same virtual path.
+// registry to distinguish manuals for the same public package.
 func sortedRegistryInfos(reg modules.Registry, infos []modules.ModuleInfo) []modules.ModuleInfo {
 	infos = slices.DeleteFunc(infos, func(info modules.ModuleInfo) bool {
 		return info.Kind != "native" && info.Kind != "package"
@@ -190,35 +243,14 @@ func sortedRegistryInfos(reg modules.Registry, infos []modules.ModuleInfo) []mod
 		if a.Kind != b.Kind {
 			return strings.Compare(a.Kind, b.Kind)
 		}
-		if a.Description != b.Description || a.Kind != "package" {
-			return strings.Compare(a.Description, b.Description)
-		}
-		// Keep the whole documented entry, including its source identity.
-		// Never graft one registration's manual onto another registration.
-		switch {
-		case a.Help == b.Help:
-			return 0
-		case a.Help == nil:
-			return 1
-		case b.Help == nil:
-			return -1
-		case a.Help.Detail == "" && b.Help.Detail != "":
-			return 1
-		case b.Help.Detail == "" && a.Help.Detail != "":
-			return -1
-		}
-		if a.Help.Detail != b.Help.Detail {
-			return strings.Compare(a.Help.Detail, b.Help.Detail)
-		}
-		// With identical manuals prefer a verified entry over static-only help.
-		return strings.Compare(modules.HelpEntryID(b.Help), modules.HelpEntryID(a.Help))
+		return strings.Compare(a.Description, b.Description)
 	}
 	slices.SortFunc(infos, compare)
 	n := 0
 	for i := 0; i < len(infos); {
 		best := infos[i]
 		j := i + 1
-		if best.Kind == "package" && best.Help != nil {
+		if best.Kind == "package" {
 			for j < len(infos) && compare(best, infos[j]) == 0 {
 				j++
 			}
@@ -237,33 +269,26 @@ func sortedRegistryInfos(reg modules.Registry, infos []modules.ModuleInfo) []mod
 	return infos[:n]
 }
 
-// Resolve each sorted name once. A private native shadows a public package
-// without becoming visible itself. The native candidate sorts first.
-func resolveCatalogCandidate(infos []modules.ModuleInfo, i int, lookup func(string) (*modules.NativeModule, bool)) (modules.ModuleInfo, *modules.NativeModule) {
+// i is the first entry for a name. Resolve both public candidates with one
+// native lookup. A private native shadows the package but stays unlisted.
+func resolveCatalogCandidate(infos []modules.ModuleInfo, i int, lookup func(string) (*modules.NativeModule, bool)) (modules.ModuleInfo, *modules.NativeModule, bool) {
 	info := infos[i]
-	if i > 0 && infos[i-1].Name == info.Name {
-		return modules.ModuleInfo{}, nil
+	// A cached top-level native can still occupy this name after its
+	// public metadata was withdrawn. No package is reachable in that VM.
+	if mod, occupied := lookup(info.Name); occupied {
+		return info, mod, mod != nil && info.Kind == "native"
 	}
-	if mod, ok := lookup(info.Name); ok && mod != nil {
-		if info.Kind == "native" {
-			return info, mod
-		}
-	} else {
-		if i+1 < len(infos) && infos[i+1].Name == info.Name {
-			info = infos[i+1]
-		}
-		if info.Kind == "package" {
-			return info, nil
-		}
+	if info.Kind == "native" && i+1 < len(infos) && infos[i+1].Name == info.Name {
+		info = infos[i+1]
 	}
-	return modules.ModuleInfo{}, nil
+	return info, nil, info.Kind == "package"
 }
 
 // A top-level require(name) may already resolve to a package even after a
 // native registration. Loading a subpath or a nested dependency is different.
 func (m *moduleLoader) resolvedPackage(name string) bool {
-	entry := m.cache[m.resolvedIDs[resolveKey{spec: name}]]
-	return entry != nil && entry.loaded && entry.native == nil
+	_, ok := m.lookupLoadedPackage(name)
+	return ok
 }
 
 func (m *moduleLoader) catalogNative(name string) (*modules.NativeModule, bool) {
@@ -275,14 +300,15 @@ func (m *moduleLoader) catalogNative(name string) (*modules.NativeModule, bool) 
 		// Its startup list is an upper bound, not a permanent grant.
 		if _, static := m.reg.(*modules.StaticRegistry); !static {
 			if live, ok := modules.LookupCatalogNative(m.reg, name); !ok || live == nil {
-				return nil, false
+				return nil, m.resolvedIDs[resolveKey{spec: name}] == entry.id
 			}
 		}
 		// Reuse the registration that created this instance, including its
 		// live Discover callback. Do not inspect mutable JavaScript exports.
 		return entry.native, true
 	}
-	return modules.LookupCatalogNative(m.reg, name)
+	mod, ok := modules.LookupCatalogNative(m.reg, name)
+	return mod, ok && mod != nil
 }
 
 func jsStringLiteral(s string) string {
@@ -293,99 +319,141 @@ func jsStringLiteral(s string) string {
 // Call only when there is more work. Cancellation ends the request, while
 // running out of room produces a usable page with explicit partial coverage.
 func (c *catalogIndex) stop(module int, phase string, at int) bool {
-	if c.scope.catalogCanceled() {
+	if c.canceled() {
 		return true
 	}
 	if c.bounded && (len(c.items) >= maxCatalogItems || c.scanned >= maxCatalogScan) {
-		c.partial = true
-		c.next = catalogCursor{module, phase, at}.String()
+		c.resume(module, phase, at)
 		return true
 	}
 	c.scanned++
 	return false
 }
 
-func (c *catalogIndex) add(module string, op modules.Operation) {
-	c.addFiltered(module, op, nil)
+func (c *catalogIndex) resume(module int, phase string, at int) {
+	c.partial = true
+	c.next = catalogCursor{module: module, phase: phase, at: at}.String()
 }
 
-func (c *catalogIndex) addFiltered(module string, op modules.Operation, filter func(modules.Capability) bool) {
-	if c.bounded && (len(op.Name)+len(module)+len(op.Source) > 384 || len(op.Status) > 64) {
+func (c *catalogIndex) add(module string, op modules.Operation) {
+	if item, ok := c.candidate(module, op); ok {
+		c.items = append(c.items, item)
+	}
+}
+
+func (c *catalogIndex) identify(module string, op modules.Operation) (modules.Capability, bool) {
+	item := modules.Capability{Module: module, Operation: op}
+	if c.bounded && !item.FitsWindowLimits() {
 		c.partial = true
-		return
+		return modules.Capability{}, false
 	}
 	if (op.Name == "" && op.Source != "function") || op.Source == "" || strings.Contains(op.Source, ":") {
-		return
+		return modules.Capability{}, false
 	}
-	if !utf8.ValidString(op.Name) || !utf8.ValidString(op.Source) {
+	if !utf8.ValidString(op.Name) || !utf8.ValidString(op.Source) || !utf8.ValidString(op.Status) {
 		c.partial = true
-		return
+		return modules.Capability{}, false
 	}
 	// The final field may itself contain colons. Only distinct public IDs
 	// count against the item budget. The first declaration owns the detail.
 	id := op.Source + ":" + module + ":" + op.Name
-	if c.seen != nil {
-		if _, exists := c.seen[id]; exists {
-			return
-		}
-		c.seen[id] = struct{}{}
+	// Do not rename or count private operations. A masked ID could collide
+	// with a different public operation and would never be safe to copy.
+	if c.redact != nil && (c.redact(op.Name) != op.Name || c.redact(op.Source) != op.Source ||
+		c.redact(id) != id || c.redact(op.Status) != op.Status) {
+		return modules.Capability{}, false
 	}
-	if c.bounded && (len(op.Summary) > modules.MaxSummaryBytes || len(op.Keywords) > 32) {
-		c.partial = true
-		op.Summary = trimToUTF8Bytes(op.Summary, modules.MaxSummaryBytes)
-		op.Keywords = op.Keywords[:min(len(op.Keywords), 32)]
+	item.ID = id
+	return item, true
+}
+
+func (c *catalogIndex) candidate(module string, op modules.Operation) (modules.Capability, bool) {
+	item, ok := c.identify(module, op)
+	if !ok {
+		return modules.Capability{}, false
+	}
+	if c.seen != nil {
+		if _, exists := c.seen[item.ID]; exists {
+			return modules.Capability{}, false
+		}
+		c.seen[item.ID] = 0
+	}
+	item.Operation = c.metadata(op)
+	return item, true
+}
+
+func (c *catalogIndex) metadata(op modules.Operation) modules.Operation {
+	if c.bounded {
+		op.Summary = c.searchText(op.Summary, modules.MaxSummaryBytes)
+		if len(op.Keywords) > 32 {
+			c.partial = true
+			op.Keywords = op.Keywords[:32]
+		}
 	}
 	op.Keywords = slices.Clone(op.Keywords)
 	if c.bounded {
 		for i, k := range op.Keywords {
-			if len(k) > 128 {
-				c.partial = true
-				op.Keywords[i] = trimToUTF8Bytes(k, 128)
-			}
+			op.Keywords[i] = c.searchText(k, 128)
 		}
 	}
 	if op.Status == "" {
 		op.Status = "registered"
 	}
-	item := modules.Capability{ID: id, Module: module, Operation: op}
-	if filter != nil && !filter(item) {
-		if op.Status == "offline" || op.Status == "incomplete" {
-			c.partial = true
-		}
-		return
+	switch op.Status {
+	case "offline":
+		c.offline, c.partial = true, true
+	case "incomplete", "unverified":
+		c.incomplete, c.partial = true, true
 	}
-	c.items = append(c.items, item)
+	return op
+}
+
+func (c *catalogIndex) moduleOperation(info modules.ModuleInfo) modules.Operation {
+	if info.Kind == "native" {
+		return modules.Operation{Source: "module", Name: info.Name, Summary: info.Description}
+	}
+	summary := info.Description
+	if !c.bounded || c.redact != nil {
+		summary = modules.FullDescription(info)
+	}
+	c.partial = c.partial || modules.DescriptionClipped(info)
+	return modules.Operation{Source: "package", Name: info.Name, Summary: summary, Status: "snapshot"}
 }
 
 func (c *catalogIndex) collect(lookup func(string) (*modules.NativeModule, bool), visible []modules.ModuleInfo) {
-	if c.scope.catalogCanceled() {
+	if c.canceled() {
 		return
 	}
-	c.seen = make(map[string]struct{})
+	c.seen = make(map[string]int)
 	if c.start.phase == "" {
-		for _, name := range defaultWindowBuiltins {
-			c.add("", modules.Operation{Source: "builtin", Name: name, Status: "available"})
+		for name, summary := range defaultWindowBuiltins {
+			c.add("", modules.Operation{Source: "builtin", Name: name, Summary: summary, Status: "available"})
 		}
 	} else {
 		c.partial = true // earlier segments are not part of this total
 	}
 	for i := c.start.module; i < len(visible); i++ {
+		pos := c.position(i)
+		name := visible[pos].Name
+		if pos > 0 && visible[pos-1].Name == name {
+			continue
+		}
 		if c.stop(i, "module", 0) {
 			return
 		}
-		pos := c.position(i)
-		name := visible[pos].Name
-		if (c.bounded && len(name) > 384) || !utf8.ValidString(name) || strings.Contains(name, ":") || !modules.ValidCatalogName(name) {
+		if (c.bounded && len(name) > 384) || !modules.ValidCatalogName(name) {
 			c.partial = true
 			continue
 		}
-		info, mod := resolveCatalogCandidate(visible, pos, lookup)
-		if info.Kind == "" {
+		if c.redact != nil && c.redact(name) != name {
+			continue
+		}
+		info, mod, ok := resolveCatalogCandidate(visible, pos, lookup)
+		if !ok {
 			continue
 		}
 		if mod == nil {
-			c.partial = c.partial || modules.DescriptionClipped(info)
-			c.add(name, modules.Operation{Source: "package", Name: name, Summary: info.Description, Status: "snapshot"})
+			c.add(name, c.moduleOperation(info))
 			continue
 		}
 
@@ -397,59 +465,59 @@ func (c *catalogIndex) collect(lookup func(string) (*modules.NativeModule, bool)
 			if c.nativeDoc {
 				info.Description = mod.Description
 			}
-			c.add(name, modules.Operation{Source: "module", Name: name, Summary: info.Description})
+			c.add(name, c.moduleOperation(info))
 		}
 		if start.phase != "op" && len(mod.Exports) > 0 {
 			if c.stop(i, "member", start.at) {
 				return
 			}
-			var members []string
-			if c.bounded && len(mod.Exports) > maxCatalogItems {
-				// Never enumerate an unbounded host map on the VM. Exact keys
-				// are still cheap and have the same validation as help(id).
-				c.partial = true
-				members = c.exactMembers(name)
-			} else {
-				members = slices.Sorted(maps.Keys(mod.Exports))
-				// A full map may straddle a segment. Keep the same order
-				// when resuming even if the next segment has more room.
-				c.preferMember(name, members)
-			}
-			for j := start.at; j < len(members); j++ {
+			members, rawCount := c.members(name, mod.Exports)
+			for j := start.at; j < rawCount; j++ {
 				if c.stop(i, "member", j) {
 					return
 				}
-				c.addMember(name, members[j], mod.Exports[members[j]])
+				// Skipped keys still consume raw scan steps after the sorted
+				// prefix, without further comparisons or map lookups.
+				if j < len(members) {
+					c.addMember(name, members[j], mod.Exports[members[j]])
+				}
 			}
 		}
 		if mod.Discover == nil {
 			continue
 		}
-		first := 0
-		if start.phase == "op" {
-			first = start.at
+		if start.phase != "op" {
+			start = catalogCursor{}
 		}
-		if c.stop(i, "op", first) {
+		if c.stop(i, "op", start.at) {
 			return
 		}
-		ops := mod.Discover()
-		// Narrow oversized snapshots before spending the item budget. Raw
-		// work is capped separately even if every candidate is filtered out.
-		var filter func(modules.Capability) bool
-		if len(ops)-first > maxCatalogItems-len(c.items) {
-			filter = c.filter
-		}
-		for j := first; j < len(ops); j++ {
-			if c.stop(i, "op", j) {
-				return
-			}
-			switch ops[j].Source {
-			case "builtin", "function", "module", "package":
-				continue // reserved for actual exports
-			}
-			c.addFiltered(name, ops[j], filter)
+		if !c.collectOperations(i, name, mod.Discover(), start) {
+			return
 		}
 	}
+}
+
+func (c *catalogIndex) members(name string, exports map[string]any) ([]string, int) {
+	if c.bounded && len(exports) > maxCatalogItems {
+		// Do not enumerate an unbounded map. Exact keys come from a
+		// length-limited query.
+		c.partial = true
+		keys := c.exactMembers(name)
+		return keys, len(keys)
+	}
+	keys := make([]string, 0, len(exports))
+	for key := range exports {
+		if c.bounded && len(key) > 384 {
+			c.partial = true
+			continue
+		}
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	// Retain the same ordering when a segment resumes with more room.
+	c.preferMember(name, keys, exports)
+	return keys, len(exports)
 }
 
 func (c *catalogIndex) exactMembers(module string) []string {
@@ -465,9 +533,9 @@ func (c *catalogIndex) exactMembers(module string) []string {
 	return []string{c.query}
 }
 
-func (c *catalogIndex) preferMember(name string, members []string) {
+func (c *catalogIndex) preferMember(name string, members []string, exports map[string]any) {
 	for _, key := range c.exactMembers(name) {
-		if j, found := slices.BinarySearch(members, key); found {
+		if j, found := slices.BinarySearch(members, key); found && hostFunction(exports[key]) != nil {
 			members[0], members[j] = members[j], members[0]
 			return
 		}

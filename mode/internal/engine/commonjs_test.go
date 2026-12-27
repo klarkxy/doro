@@ -70,7 +70,6 @@ func TestCommonJS_TwoLevelDepsCacheReuseAndExports(t *testing.T) {
 			fromB: a.fromB(),
 			meta: a.meta(),
 			noExtraProps: {
-				resolve: typeof require.resolve,
 				cache: typeof require.cache,
 				reload: typeof require.reload,
 				list: typeof require.list,

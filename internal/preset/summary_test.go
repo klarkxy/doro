@@ -189,3 +189,26 @@ func TestSummaryFiltersUnavailableAndUnsafeMetadata(t *testing.T) {
 		}
 	}
 }
+
+func TestStartupCatalogSkipsUnaddressableIDs(t *testing.T) {
+	reg := mode.NewStaticRegistry(nil)
+	ok := strings.Repeat("界", 63) // module plus two copies of the name = 384 bytes
+	for _, name := range []string{ok, ok + "b"} {
+		if err := reg.RegisterNative(name, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reg.RegisterModule(mode.NativeModule{Name: "tools", Discover: func() []mode.Operation {
+		return []mode.Operation{
+			{Source: "mcp", Name: "inventory", Summary: "库存查询"},
+			{Source: "mcp", Name: strings.Repeat("x", 400), Summary: "金额格式化"},
+		}
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	summary, names, _ := StartupCatalog(reg, nil)
+	if len(names) != 2 || names[0] != "tools" || names[1] != ok ||
+		!strings.Contains(summary, "库存") || strings.Contains(summary, "金额") || !strings.Contains(summary, "partial") {
+		t.Fatalf("startup names %q, summary %q", names, summary)
+	}
+}

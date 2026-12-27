@@ -20,11 +20,14 @@
 
 - 初始化期间登记的定时器会取消。已发起的异步宿主调用会收到取消信号，已排队的结果不再交付。外部操作可能已经发生。
 - goja 的公开 `AsyncContextTracker` 会记录 Promise 订阅时的重载状态。回滚后，带有该状态的回调仍能读取已发布缓存、写入全局量或调用同步函数，但不能再登记 `setTimeout`、`setInterval`、`setImmediate`、`sleep` 或发起异步宿主调用。被拦截的 `sleep` 和异步调用返回保持未结算的 Promise。其他订阅者不受影响。
+- 候选通过 `Promise.prototype.then` 订阅时，回滚保护也覆盖派生 Promise 的同步结算，包括读取返回值的 `then` 属性，以及调用 `Symbol.species` 提供的成功或失败结算函数。即使没有提供回调，结算也沿用订阅的重载状态。当前 goja 在结算前就退出跟踪上下文，所以引擎在订阅时包装这两个函数。读取真实构造器或运行用户代码前会恢复临时属性。异常中断跳过退出通知时，事件循环在任务结束时清理残留的上下文。
+- 若无法安全接管构造器查找（例如 `constructor` 和 `Symbol.species` 同时锁定，或需穿过代理），保留 goja 原生订阅语义。回调仍受保护，结算函数自行创建的任务可能存活。
 - 在当前 goja 版本 `9812e7653544` 中，`eval` 和 `Function` 自行编译的异步函数可在回滚后从原生 `await` 恢复。跟踪器能标记这次恢复，无法阻止 JS 语句执行或撤销其写入。不能据此保证整个回调被取消。
 - 自定义 thenable 还有一处限制。对于 `Promise.resolve({ then(resolve) { /* ... */ } }).then(fn)`，goja 单独调用对象的 `then` 方法时没有传递订阅上下文。该方法本身创建的定时器可能存活，后续注册的 `fn` 仍按其订阅来源处理。这个限制也适用于普通源码。涉及长期任务或外部写入时，建议在重载成功后由调用方显式启动。
 
-在 `mode` 目录运行以下回归。thenable 用例会报告显式清理前的定时器数量，并清理它创建的句柄。
+在 `mode` 目录运行以下回归。普通加载失败、锁定的构造器和 thenable 用例会报告显式清理前的定时器数量，并清理各自创建的句柄。
 
 ```sh
-go test -count=1 -v ./internal/engine -run 'Test(Reload|RequirePromiseCallback|RequireReadOnlyLoaded)'
+go test -count=1 -v ./internal/engine -run 'Test(Reload|CommonJS|RequirePromiseCallback|RequireReadOnlyLoaded)'
+go test -count=1 . -run 'Test(BorrowFloorModuleError|ModuleErrorKeepsPrivateCause)'
 ```

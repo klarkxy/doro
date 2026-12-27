@@ -660,9 +660,10 @@ func compileCJSModule(filename, source string) (*goja.Program, error) {
 		}
 	}
 
+	rebaseCommonJS(prg, fnLit, source)
 	compiled, err := goja.CompileAST(prg, false)
 	if err != nil {
-		return nil, mapCompileError(filename, lineCount, len(cjsWrapperHeader), err)
+		return nil, mapCompileError(filename, 0, err)
 	}
 	if cacheable {
 		cjsCacheMu.Lock()

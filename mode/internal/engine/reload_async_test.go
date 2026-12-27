@@ -4,7 +4,9 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/dop251/goja"
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
@@ -175,4 +177,73 @@ func TestReloadDiscardedReactionCannotReviveWorkWithAnotherReload(t *testing.T) 
 	if got.Value != int64(2) || r.loop.ActiveTimers() != 0 {
 		t.Fatalf("second reload version=%v timers=%d", got.Value, r.loop.ActiveTimers())
 	}
+}
+
+func TestReloadBackgroundOverflowRestoresUnscopedJob(t *testing.T) {
+	files := reloadFiles{"demo.js": `exports.version = 1`}
+	r, err := NewRuntime(RuntimeOptions{Modules: modules.NewStaticRegistry(files), MaxCallStackSize: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	entered := make(chan struct{})
+	var dispatched atomic.Int32
+	mustEval(t, r, `
+		globalThis.start = inputs.start
+		globalThis.mark = inputs.mark
+		globalThis.gate = new Promise(resolve => { globalThis.openGate = resolve })
+		require("demo")
+	`, map[string]any{
+		"start": NewHostFunc(HostFuncOptions{Name: "start", CaptureContext: func(ctx context.Context) context.Context {
+			if IsBackgroundHostCall(ctx) {
+				dispatched.Add(1)
+			}
+			return ctx
+		}}, func(context.Context, []any) (any, error) { return 1, nil }),
+		"mark": NewSyncFunc("mark", func(context.Context, []any) (any, error) {
+			close(entered)
+			return nil, nil
+		}),
+	})
+	files["demo.js"] = `
+		gate.then(() => {
+			mark()
+			function overflow() { overflow() }
+			overflow()
+		})
+		throw Error("rollback")
+	`
+	expectReloadError(t, r, `require.reload("demo")`, "rollback")
+
+	// A host call made after the foreground turn finishes settles via a
+	// bare RunOnLoop job. An uncatchable overflow skips the tracker's Exited.
+	run := func(code string) {
+		t.Helper()
+		done := make(chan error, 1)
+		r.loop.RunOnLoop(func(vm *goja.Runtime) {
+			_, err := vm.RunString(code)
+			done <- err
+		})
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("background job did not finish")
+		}
+	}
+	run(`start().then(openGate)`)
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("background settlement did not resume the candidate")
+	}
+	mustEval(t, r, `1`, nil) // An intervening scoped turn must not restore stale state.
+	run(`globalThis.handle = setInterval(() => {}, 60000); start()`)
+	if n := r.loop.ActiveTimers(); n != 1 || dispatched.Load() != 2 {
+		t.Fatalf("unrelated background work blocked after overflow: timers=%d dispatches=%d", n, dispatched.Load())
+	}
+	run(`clearInterval(handle)`)
 }

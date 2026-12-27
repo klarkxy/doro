@@ -7,6 +7,7 @@ import (
 	"io"
 	"math/big"
 	"os"
+	"regexp"
 	"testing"
 
 	"github.com/klarkxy/doro/internal/llm"
@@ -14,6 +15,11 @@ import (
 )
 
 var observationFile = flag.String("eval-observation", "", "one manually curated, anonymous pair JSON file to check offline")
+
+// Host logical IDs (internal/host/session.go) and VM IDs
+// (mode/internal/session/logbuf.go), including their fallback formats.
+// A public label may accidentally include an ID as just one component.
+var sessionID = regexp.MustCompile(`(?i)sess_([0-9a-f]{16}|[0-9]+)_[0-9]+|sess-([0-9a-f]{32}|seq-[0-9]+)`)
 
 // Use the local schema compiler only. No client, credentials, user config,
 // live evaluation toggle or session directory is involved. Never echo a
@@ -51,7 +57,7 @@ func validPairFields(dec *json.Decoder, root bool) bool {
 				return false
 			}
 		case string:
-			if root && v != evidence.SanitizeString(v) {
+			if sessionID.MatchString(v) || v != evidence.SanitizeString(v) {
 				return false
 			}
 			if key == "result" {
@@ -206,6 +212,27 @@ func checkObservation(t *testing.T, schema *llm.OutputSchema, pair map[string]an
 	delete(a, "transcript")
 	pair["model"] = "doro-synth-secret-redaction"
 	expect(false)
+}
+
+func TestObservationPublicLabels(t *testing.T) {
+	schema, err := llm.LoadOutputSchemaFile("observation.schema.json")
+	check(t, err)
+	pair := observationFixture(t, schema)
+	pair["host"], pair["server"] = "session-tests", "doro-v0.1"
+	expectPair(t, schema, pair, true)
+	for _, tc := range []struct{ field, value string }{
+		{"host", "sess_0123456789abcdef_7"},
+		{"server", "test.SESS_0123456789ABCDEF_42.local"},
+		{"doro", "sess_1700000000000000000_1"},
+		{"skill", "sess-0123456789abcdef0123456789abcdef"},
+		{"rules", "test-sess-seq-123"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			pair := observationFixture(t, schema)
+			pair[tc.field] = tc.value
+			expectPair(t, schema, pair, false)
+		})
+	}
 }
 
 func TestObservationOutcomes(t *testing.T) {

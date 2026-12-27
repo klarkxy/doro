@@ -744,6 +744,11 @@ func (g *PathGuard) walkConfinedLinks(candidate, rawPath string, unlinkOnly bool
 	for len(remaining) > 0 {
 		part := remaining[0]
 		remaining = remaining[1:]
+		// A directory suffix adds no name to confine. Unlinking the link
+		// does not require its checked destination to be a directory.
+		if unlinkOnly && (part == "" || part == ".") {
+			continue
+		}
 		next, err := joinLinkComponents(rawPath, cur, part)
 		if err != nil {
 			return "", hopPaths, err

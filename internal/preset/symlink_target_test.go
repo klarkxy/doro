@@ -286,6 +286,14 @@ func TestSymlinkTargetDirectorySuffix(t *testing.T) {
 					}
 				}
 			}
+			// The directory constraint applies when following the link. Unlink
+			// only the link itself, checking the chain before deleting its inner link.
+			for _, name := range []string{"chain", "slash", "dot", "outer", "plain", "missing", "nested"} {
+				checkSymlinkUnlink(t, w, ctx, root, name)
+			}
+			checkSymlinkFile(t, root, "note", "original")
+			checkSymlinkFile(t, root, "real/note", "original")
+			checkSymlinkFile(t, root, "inner", "original")
 			if _, err := w.fsWrite(ctx, []any{"valid/new", "created"}); err != nil {
 				t.Fatal(err)
 			}
@@ -308,13 +316,14 @@ func TestSymlinkTargetMissingParent(t *testing.T) {
 				}
 			}
 			for name, target := range map[string]string{
-				"broken":   "missing/../real",
-				"nested":   "missing/sub/../../real",
-				"chained":  "broken",
-				"trailing": "missing/",
-				"outside":  "../../outside",
-				"escape":   "missing/../../../outside",
-				"indirect": "missing/../outside",
+				"broken":         "missing/../real",
+				"nested":         "missing/sub/../../real",
+				"chained":        "broken",
+				"trailing":       "missing/",
+				"outside":        "../../outside",
+				"escape":         "missing/../../../outside",
+				"indirect":       "missing/../outside",
+				"outside-suffix": "outside/.",
 			} {
 				if err := os.Symlink(target, filepath.Join(root, "sub", name)); err != nil {
 					t.Fatal(err)
@@ -344,20 +353,14 @@ func TestSymlinkTargetMissingParent(t *testing.T) {
 				if _, err := w.fsWrite(ctx, []any{child, "wrong"}); !errors.Is(err, os.ErrNotExist) {
 					t.Errorf("write %s: %v", child, err)
 				}
-				got, err = w.fsRemove(ctx, []any{name})
-				if err != nil || !reflect.DeepEqual(got, map[string]any{"path": name, "removed": true}) {
-					t.Errorf("unlink %s: got %v, %v", name, got, err)
-				}
-				if _, err := os.Lstat(filepath.Join(root, "sub", name)); !errors.Is(err, os.ErrNotExist) {
-					t.Errorf("link %s still present: %v", name, err)
-				}
+				checkSymlinkUnlink(t, w, ctx, filepath.Join(root, "sub"), name)
 				checkSymlinkFile(t, root, "sub/real/child", "original")
 			}
 			if _, err := os.Lstat(filepath.Join(root, "sub/missing")); !errors.Is(err, os.ErrNotExist) {
 				t.Errorf("created missing component: %v", err)
 			}
 			if confined {
-				for _, name := range []string{"outside", "escape", "indirect"} {
+				for _, name := range []string{"outside", "escape", "indirect", "outside-suffix"} {
 					if _, err := w.fsRemove(ctx, []any{name}); !errors.Is(err, ErrPathGuardDenied) {
 						t.Errorf("expected confinement error removing %s, got %v", name, err)
 					}
@@ -371,5 +374,16 @@ func TestSymlinkTargetMissingParent(t *testing.T) {
 			}
 			checkSymlinkFile(t, parent, "outside", "original")
 		})
+	}
+}
+
+func checkSymlinkUnlink(t *testing.T, w *workspace, ctx context.Context, dir, name string) {
+	t.Helper()
+	got, err := w.fsRemove(ctx, []any{name})
+	if err != nil || !reflect.DeepEqual(got, map[string]any{"path": name, "removed": true}) {
+		t.Errorf("unlink %s: got %v, %v", name, got, err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("link %s still present: %v", name, err)
 	}
 }

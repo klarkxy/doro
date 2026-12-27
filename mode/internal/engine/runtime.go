@@ -225,6 +225,7 @@ type Runtime struct {
 	recordResultFn   goja.Callable
 	recordErrorFn    goja.Callable
 	listHistoryFn    goja.Callable
+	hasOwnProperty   goja.Callable
 	safeGetOwnDescFn goja.Callable
 	safeOwnNamesFn   goja.Callable
 	objectCtor       *goja.Object
@@ -689,6 +690,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 			if pVal, ok := safeGetProp(ctorObj, "prototype"); ok && pVal != nil {
 				if pObj, ok := pVal.(*goja.Object); ok {
 					r.objectProto = pObj
+					r.hasOwnProperty, _ = goja.AssertFunction(pObj.Get("hasOwnProperty"))
 				}
 			}
 		}

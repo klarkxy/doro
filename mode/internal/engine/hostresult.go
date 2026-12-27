@@ -104,18 +104,18 @@ func prepareHostResult(value any, limits InputLimits, name string) (preparedValu
 	return pv, &warning, nil
 }
 
-// Check extensions as well as the immutable set of original names. Inspect
-// descriptors without invoking getters or Proxy traps. Fail closed if the
-// prototype chain cannot be inspected within the normal depth bound.
+// Check for presence only. Even requesting a descriptor for a lazy Error.stack
+// makes goja format the stack and read user-defined name and message getters.
 func (r *Runtime) reservedArrayProperty(vm *goja.Runtime, name string) bool {
-	if r.arrayReserved[name] {
+	if r.arrayReserved[name] || r.hasOwnProperty == nil {
 		return true
 	}
+	key := vm.ToValue(name)
 	for p, depth := r.arrayProto, 0; p != nil; p, depth = p.Prototype(), depth+1 {
-		if depth >= DefaultMaxInputDepth {
+		if depth >= DefaultMaxInputDepth || isJSProxy(p) {
 			return true
 		}
-		if info := r.safeOwnPropDesc(vm, p, name); info.readErr != nil || info.exists {
+		if own, err := safeCallCallable(r.hasOwnProperty, p, key); err != nil || own.ToBoolean() {
 			return true
 		}
 	}

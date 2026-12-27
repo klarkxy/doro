@@ -84,6 +84,40 @@ func TestHostResultArrayNamesAndPointers(t *testing.T) {
 	}
 }
 
+func TestHostArrayPropertyCheckDoesNotReadLazyStack(t *testing.T) {
+	for _, syncCall := range []bool{false, true} {
+		fn := mode.NewHostFunc(mode.HostFuncOptions{Name: "page", Sync: syncCall}, func(context.Context, []any) (any, error) {
+			return mode.HostResult{Value: []any{}, ArrayProperties: map[string]any{"stack": "ok"},
+				SourceWarning: &mode.SourceWarning{Source: "page"}}, nil
+		})
+		res, err := mode.Run(t.Context(), mode.Options{}, mode.Request{
+			Timeout: time.Second, Inputs: map[string]any{"page": fn},
+			Code: `
+				let reads = 0, rejected = 0;
+				const original = Object.getPrototypeOf(Array.prototype);
+				const lazy = new Error();
+				for (const key of ["name", "message"]) {
+					Object.defineProperty(lazy, key, { get() { reads++; return key } });
+				}
+				const proxy = new Proxy({}, {
+					getOwnPropertyDescriptor() { reads++ },
+					getPrototypeOf() { reads++; return null }
+				});
+				Object.prototype.hasOwnProperty = () => { reads++; return false };
+				for (const proto of [lazy, proxy]) {
+					Object.setPrototypeOf(Array.prototype, proto);
+					try { await inputs.page() } catch { rejected++ }
+				}
+				Object.setPrototypeOf(Array.prototype, original);
+				return [rejected, reads, (await inputs.page()).stack].join("|");
+			`,
+		})
+		if err != nil || res.Value != "2|0|ok" || len(res.SourceWarnings) != 1 {
+			t.Fatalf("sync=%t: %+v, err=%v", syncCall, res, err)
+		}
+	}
+}
+
 func TestHostResultRedactionRespectsFieldBudgets(t *testing.T) {
 	fn := mode.NewSyncFunc("page", func(context.Context, []any) (any, error) {
 		return mode.HostResult{Value: 1, SourceWarning: &mode.SourceWarning{

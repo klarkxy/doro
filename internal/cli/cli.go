@@ -1268,7 +1268,7 @@ func (a *App) runMCP(args []string) int {
 		MaxLogBytes:         common.MaxLogBytes,
 		MaxSummaryBytes:     common.MaxSummaryBytes,
 		InputLimits:         mode.InputLimits{MaxBytes: defaultCLIInputMaxBytes, MaxDepth: defaultCLIInputMaxDepth},
-		Redact:              a.buildSecretScrubber().Redact,
+		Secrets:             a.buildSecretScrubber(),
 		DebugRecorder:       debugRec,
 	})
 	if err != nil {

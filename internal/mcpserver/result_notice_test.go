@@ -70,13 +70,19 @@ func TestMCPResultLifetime(t *testing.T) {
 func TestMCPResultHistoryEvictionAndDeletion(t *testing.T) {
 	c := openWindowClient(t, t.TempDir(), "", "readonly")
 	defer c.close()
-	// The history index only advertises the last 64 results. Existing
-	// scripts can still hold and use older bindings until they are removed.
+	// With 65 registered results, dir() indexes _2 through _65 and help()
+	// shows only _50 through _65. An older binding can still be read.
 	c.run(t, "history", `const saved = "x".repeat(70000); saved`)
 	for range 64 {
 		c.run(t, "history", "1")
 	}
-	c.want(t, "history", `[dir().includes("_1"),_1.length].join("|")`, "false|70000")
+	c.want(t, "history", `
+		const indexed = dir().filter(name => /^_\d+$/.test(name))
+		const expected = Array.from({length:64}, (_,i) => "_"+(i+2))
+		const shown = help().split("\n").find(line => line.startsWith("History vars: "))
+		return [indexed.length, expected.every(name => indexed.includes(name)),
+			shown === "History vars: "+expected.slice(-16).join(", "),
+			indexed.includes("_1"), _1.length].join("|")`, "64|true|true|false|70000")
 	c.want(t, "history", `delete globalThis._1; delete globalThis._2; [dir().includes("_2"), saved.length].join("|")`, "false|70000")
 	for _, ref := range []string{"_1", "otherName"} {
 		res, err := c.cs.CallTool(t.Context(), &mcp.CallToolParams{Name: RunCodeToolName,

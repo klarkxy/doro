@@ -186,6 +186,18 @@ type Options struct {
 	// from Submit. Zero uses DefaultMaxResultBytes (64 KiB).
 	MaxResultBytes int
 
+	// SamplePreviews opts into bounded head/tail samples with coverage.
+	// The default preserves the existing prefix format used by clients
+	// that inspect source envelopes. It never affects the live JS result.
+	SamplePreviews bool
+
+	// RedactPreviewEdge optionally applies Redact to an incomplete prefix
+	// or suffix (tail=true). It must withhold any partial matches at the
+	// cut and report whether masking invalidated the original offsets.
+	// Without it, sampled previews with Redact only use bounded, complete
+	// strings and omit text when safe boundaries cannot be established.
+	RedactPreviewEdge func(text string, tail bool) (safe string, redacted bool)
+
 	// MaxCallStackSize bounds maximum JS function call depth per session.
 	// Zero or negative values use DefaultMaxCallStackSize (1024).
 	MaxCallStackSize int
@@ -276,8 +288,9 @@ type Result struct {
 	LastTurnSeq int64 `json:"-"`
 	// ResultRef is the live binding at commit time. Hosts must check the
 	// VM lifecycle before advertising it to a client.
-	ResultRef string `json:"-"`
-	Actor     string `json:"actor,omitempty"`
+	ResultRef string                 `json:"-"`
+	Coverage  engine.PreviewCoverage `json:"-"`
+	Actor     string                 `json:"actor,omitempty"`
 	// FloorDepth is the 0-based floor stack index at which this turn executed (0 for root
 	// turns, 1+ for nested BorrowFloor turns). Distinct from Session.FloorDepth(), which
 	// returns the current count of active frames on the stack.
@@ -317,6 +330,7 @@ type Session struct {
 	onTurnEvent     func(TurnEvent)
 	onExit          func(code int)
 	redact          func(string) string
+	redactEdge      func(string, bool) (string, bool)
 
 	// eventMu serializes OnTurnEvent callbacks. Lock ordering: s.mu must NEVER be held
 	// while acquiring eventMu or invoking onTurnEvent so callbacks can safely call
@@ -368,6 +382,7 @@ func New(opts Options) (*Session, error) {
 		onTurnEvent:     opts.OnTurnEvent,
 		onExit:          opts.OnExit,
 		redact:          opts.Redact,
+		redactEdge:      opts.RedactPreviewEdge,
 		closedCh:        make(chan struct{}),
 		turnLogMap:      make(map[int64]*boundedLogBuffer),
 		bgLogs:          newBoundedLogBuffer(maxBgLogBytes),
@@ -379,6 +394,8 @@ func New(opts Options) (*Session, error) {
 		InputLimits:             opts.InputLimits,
 		ModuleLimits:            opts.ModuleLimits,
 		MaxResultBytes:          opts.MaxResultBytes,
+		SamplePreviews:          opts.SamplePreviews,
+		RedactPreviewEdge:       opts.RedactPreviewEdge,
 		MaxCallStackSize:        opts.MaxCallStackSize,
 		InterruptGrace:          opts.InterruptGrace,
 		UnavailableCapabilities: opts.UnavailableCapabilities,
@@ -487,28 +504,30 @@ func (s *Session) redactError(se *Error) {
 }
 
 func (s *Session) appendConsole(entry LogEntry, scope int64, background bool) {
-	if s.redact != nil {
-		entry.Message = s.redactString(entry.Message)
+	if background {
+		scope = 0
 	}
-	s.mu.Lock()
-	if !background && scope > 0 {
-		if buf, ok := s.turnLogMap[scope]; ok {
+	if s.redact != nil && entry.Message != "" {
+		// The message may shrink to nothing, but the entry overhead is
+		// fixed. Count guaranteed drops without calling a redactor.
+		s.mu.Lock()
+		buf := s.logBuffer(scope)
+		if buf.maxBytes-buf.usedBytes < len(entry.Level)+2 {
 			buf.append(entry)
 			s.mu.Unlock()
 			return
 		}
+		s.mu.Unlock()
+		entry.Message = s.redactLogMessage(entry.Message)
 	}
-	s.bgLogs.append(entry)
+	// Redactors run outside the lock. A turn may have detached meanwhile.
+	s.mu.Lock()
+	s.logBuffer(scope).append(entry)
 	s.mu.Unlock()
 }
 
 func (s *Session) appendBackground(entry LogEntry) {
-	if s.redact != nil {
-		entry.Message = s.redactString(entry.Message)
-	}
-	s.mu.Lock()
-	s.bgLogs.append(entry)
-	s.mu.Unlock()
+	s.appendConsole(entry, 0, true)
 }
 
 // Closed reports whether the session has been closed.
@@ -809,6 +828,7 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 			TurnSeq:                 effectiveSeq,
 			LastTurnSeq:             lastSeq(),
 			ResultRef:               execRes.ResultRef,
+			Coverage:                execRes.Coverage,
 			Actor:                   actor,
 			FloorDepth:              depth,
 			Status:                  StatusCompleted,

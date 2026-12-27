@@ -99,14 +99,15 @@ type DoroParticipant struct {
 	compactor      agent.Compactor
 	decider        agent.PermissionDecider
 
-	history         []llm.Message
-	contextBaseline agent.ContextBaselineSnapshot
-	modelGen        uint64
-	forgetGen       uint64
-	compactGen      uint64
-	lastSeenSeq     int64
-	totalSteps      int
-	totalToolCalls  int
+	history              []llm.Message
+	contextBaseline      agent.ContextBaselineSnapshot
+	modelGen             uint64
+	forgetGen            uint64
+	compactGen           uint64
+	lastSeenSeq          int64
+	pendingAskWarningSeq int64
+	totalSteps           int
+	totalToolCalls       int
 }
 
 var _ Participant = (*DoroParticipant)(nil)
@@ -491,6 +492,7 @@ func (d *DoroParticipant) Forget() map[string]any {
 	d.history = nil
 	d.contextBaseline = agent.ContextBaselineSnapshot{}
 	d.forgetGen++
+	d.pendingAskWarningSeq = 0
 	d.lastSeenSeq = d.win.record.LatestAppendedSeq()
 	lastSeen := d.lastSeenSeq
 	d.mu.Unlock()
@@ -502,8 +504,13 @@ func (d *DoroParticipant) Forget() map[string]any {
 
 // markSeen advances lastSeenSeq monotonically so originating ask turns already
 // answered by doro are not replayed as new unseen public turns.
-func (d *DoroParticipant) markSeen(seq int64) {
+func (d *DoroParticipant) markSeen(seq int64, hasWarnings bool) {
 	d.mu.Lock()
+	// An outer ask finishes after the inner loop commits. Its reserved
+	// sequence can already be behind lastSeenSeq. Only the receipt is new.
+	if hasWarnings {
+		d.pendingAskWarningSeq = seq
+	}
 	if seq > d.lastSeenSeq {
 		d.lastSeenSeq = seq
 	}
@@ -595,6 +602,7 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 	startForgetGen := d.forgetGen
 	startCompactGen := d.compactGen
 	seenSeq := d.lastSeenSeq
+	pendingSeq := d.pendingAskWarningSeq
 	d.mu.Unlock()
 
 	// Gather ONLY newly added public turns since lastSeenSeq (append-only for cache friendliness).
@@ -602,6 +610,13 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 	maxObservedSeq := seenSeq
 	if len(newPublicTurns) > 0 {
 		maxObservedSeq = newPublicTurns[len(newPublicTurns)-1].TurnSeq
+	}
+
+	if pendingSeq != 0 {
+		if t, ok := d.win.record.Get(pendingSeq); ok {
+			receipt := PublicTurn{TurnSeq: pendingSeq, BackgroundWarnings: t.BackgroundWarnings}
+			newPublicTurns = append([]PublicTurn{receipt}, newPublicTurns...)
+		}
 	}
 
 	var userMsgBuilder strings.Builder
@@ -728,6 +743,9 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 	d.totalSteps += res.Steps
 	d.totalToolCalls += res.ToolCalls
 	if historyCommitted {
+		if d.pendingAskWarningSeq == pendingSeq {
+			d.pendingAskWarningSeq = 0
+		}
 		loopHist := loop.History()
 		switch {
 		case d.forgetGen != startForgetGen:

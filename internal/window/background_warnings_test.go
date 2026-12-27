@@ -3,12 +3,14 @@ package window
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/tui"
 	"github.com/klarkxy/doro/mode"
 )
@@ -126,5 +128,72 @@ func TestWindowBackgroundWarningsHistoryShowSave(t *testing.T) {
 	}
 	if !strings.Contains(saved, "// => 42\n// Background result") || strings.ContainsAny(saved, "\u2028\u2029") || strings.Contains(saved, "\nthrow") {
 		t.Fatalf("unsafe export: %q", saved)
+	}
+}
+
+func TestOuterAskBackgroundWarningsOnce(t *testing.T) {
+	for _, code := range []string{"// primary", "await doro.ask('primary'); 'outer-only'"} {
+		t.Run(code, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			release, delivered := make(chan struct{}), make(chan struct{})
+			page := mode.NewFunc("page", func(ctx context.Context, _ []any) (any, error) {
+				select {
+				case <-release:
+					return mode.HostResult{Value: 42, SourceWarning: &mode.SourceWarning{Source: "late-page", Hint: "continue reading"}}, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			})
+			done := mode.NewSyncFunc("done", func(context.Context, []any) (any, error) {
+				close(delivered)
+				return nil, nil
+			})
+			var prompts []string
+			capture := func(_ context.Context, req llm.Request, _ func(llm.Event) error) (llm.Response, error) {
+				prompts = append(prompts, req.Messages[len(req.Messages)-1].TextContent())
+				return llm.Response{Content: "done", StopReason: llm.StopReasonEndTurn}, nil
+			}
+			mock := llm.NewMockClient(
+				func(context.Context, llm.Request, func(llm.Event) error) (llm.Response, error) {
+					return llm.Response{ToolCalls: []llm.ToolCall{{ID: "inner", Name: agent.DefaultToolName,
+						Arguments: json.RawMessage(`{"code":"21*2"}`)}}, StopReason: llm.StopReasonToolUse}, nil
+				},
+				func(ctx context.Context, _ llm.Request, _ func(llm.Event) error) (llm.Response, error) {
+					// The inner tool has committed a higher public sequence already.
+					close(release)
+					select {
+					case <-delivered:
+						return llm.Response{Content: "first answer", StopReason: llm.StopReasonEndTurn}, nil
+					case <-ctx.Done():
+						return llm.Response{}, ctx.Err()
+					}
+				}, capture, capture,
+			)
+			win, err := New(Config{Agent: &DoroConfig{Client: mock, Model: "mock"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer win.Close()
+			first, err := win.ExecuteAgentTool(ctx, agent.ExecRequest{
+				Inputs: map[string]any{"page": page, "done": done},
+				Code:   "const saved = inputs.page().then(() => inputs.done());",
+			})
+			if err != nil || first.Error != nil {
+				t.Fatalf("setup: %+v, %v", first, err)
+			}
+			for _, input := range []string{code, "// follow-up", "// again"} {
+				if _, err := win.Submit(ctx, tui.SubmitRequest{Code: input}, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			outer, ok := win.Record().Get(2)
+			if !ok || !outer.HasBackgroundWarnings() || len(prompts) != 2 ||
+				strings.Count(prompts[0], "late-page") != 1 || !strings.Contains(prompts[0], "turn 1") ||
+				strings.Contains(prompts[0], "primary") || strings.Contains(prompts[0], "first answer") ||
+				strings.Contains(prompts[0], "outer-only") || strings.Contains(prompts[1], "late-page") {
+				t.Fatalf("outer=%+v prompts=%q", outer, prompts)
+			}
+		})
 	}
 }

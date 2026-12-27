@@ -209,7 +209,7 @@ func New(cfg Config) (*Window, error) {
 			// doro.ask() does not dump all old archived turns into its prompt; they
 			// remain queryable via session.history() and session.show(n).
 			if w.doro != nil {
-				w.doro.markSeen(w.record.LatestAppendedSeq())
+				w.doro.markSeen(w.record.LatestAppendedSeq(), false)
 			}
 		}
 		return w, nil
@@ -1051,7 +1051,7 @@ func (w *Window) executeHumanTurn(
 	usedDoro := w.activeTurnUsedDoro
 	w.activeMu.RUnlock()
 	if (isCommentOnly || usedDoro) && w.doro != nil && toolErr == nil {
-		w.doro.markSeen(seq)
+		w.doro.markSeen(seq, turn.HasBackgroundWarnings())
 	}
 
 	if emit != nil {

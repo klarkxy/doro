@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -142,6 +143,43 @@ func (v *turnActionVM) Submit(ctx context.Context, _ mode.Request) (mode.Result,
 	return mode.Result{Status: mode.StatusCompleted}, err
 }
 
+func TestManager_ScheduledResetFailureRestartsIdleTimer(t *testing.T) {
+	clk := newFakeClock(time.Unix(1, 0))
+	key := host.SessionKey{Name: "long-turn"}
+	failure := errors.New("VM still live")
+	first := true
+	vm := &turnActionVM{ctxOnlyVM: &ctxOnlyVM{id: "old", closeFn: func() error {
+		if first {
+			first = false
+			return failure
+		}
+		return nil
+	}}}
+	mgr, err := host.NewManager(host.Config{
+		Clock: clk.Now, IdleTTL: time.Minute, DisableReaper: true,
+		VMFactory: func(context.Context, host.VMSpec) (host.VM, error) { return vm, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	vm.action = func(ctx context.Context) (host.SessionActionResult, error) {
+		clk.Advance(2 * time.Minute)
+		return mgr.SessionControl(key).Reset(ctx)
+	}
+	res, err := mgr.Submit(t.Context(), key, mode.Request{}, host.SubmitOptions{})
+	if !errors.Is(err, failure) || res.ResetAfterTurn || res.State != host.StateHot || res.VMGeneration != 1 {
+		t.Fatalf("turn: %+v %v", res, err)
+	}
+	if s, _ := mgr.Get(key); !s.LastActiveAt.Equal(clk.Now()) || mgr.SweepIdle(t.Context()) != 0 {
+		t.Fatalf("idle since %v, turn ended at %v", s.LastActiveAt, clk.Now())
+	}
+	clk.Advance(time.Minute)
+	if n := mgr.SweepIdle(t.Context()); n != 1 {
+		t.Fatalf("swept %d after TTL", n)
+	}
+}
+
 func TestManager_ArchivePublicationAcrossPaths(t *testing.T) {
 	for _, path := range []string{"manual", "lru", "shutdown", "reset", "turn-reset", "turn-close"} {
 		t.Run(path, func(t *testing.T) {
@@ -267,6 +305,66 @@ func TestManager_ReaperKeepsSlotOnFailedClose(t *testing.T) {
 	}
 	if st := mgr.Stats(); st.TotalIdleDemotions != 1 || st.HotVMs != 0 || st.ArchivedSessions != 1 {
 		t.Fatalf("retry counted demotion incorrectly: %+v", st)
+	}
+}
+
+func TestManager_SubmitReservesEvictionSlotDuringCallbacks(t *testing.T) {
+	for _, stage := range []string{"observer", "save"} {
+		for _, target := range []string{"new", "wake"} {
+			t.Run(stage+"/"+target, func(t *testing.T) {
+				old, next := host.SessionKey{Name: "old"}, host.SessionKey{Name: "next"}
+				var mgr *host.Manager
+				var calls int
+				acquire := func(ctx context.Context, snap host.PersistedSession, _ host.VM) *host.ArchiveRecord {
+					if snap.Key != old || snap.Archive.Reason != host.ArchiveReasonLRUEviction {
+						return nil
+					}
+					calls++
+					ctx, cancel := context.WithTimeout(ctx, time.Second)
+					defer cancel()
+					_, err := mgr.Acquire(ctx, host.SessionKey{Name: "third"}, host.AcquireOptions{})
+					var busy *host.PoolBusyError
+					if !errors.As(err, &busy) || !busy.Retryable() || busy.HotVMs != 1 || busy.BusyVMs != 1 {
+						t.Errorf("callback waited for its own eviction: %v", err)
+					}
+					if st := mgr.Stats(); st.HotVMs != 1 || st.BusyVMs != 0 || st.TotalLRUDemotions != 0 {
+						t.Errorf("premature slot transfer: %+v", st)
+					}
+					return nil
+				}
+				cfg := host.Config{MaxHotVMs: 1}
+				if stage == "observer" {
+					cfg.ArchiveObserver = host.ArchiveObserverFuncs{BeforeArchive: acquire}
+				} else {
+					store := newMemoryArchiveStore()
+					store.onSave = func(ctx context.Context, snap host.PersistedSession, vm host.VM) (*host.ArchiveRecord, error) {
+						return acquire(ctx, snap, vm), nil
+					}
+					cfg.ArchiveStore = store
+				}
+				var err error
+				mgr, err = host.NewManager(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer mgr.Close()
+				if target == "wake" {
+					if _, err := mgr.Acquire(t.Context(), next, host.AcquireOptions{}); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := mgr.Archive(t.Context(), next, host.ArchiveReasonManual); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := mgr.Acquire(t.Context(), old, host.AcquireOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				res, err := mgr.Submit(t.Context(), next, mode.Request{Code: "42"}, host.SubmitOptions{})
+				if err != nil || !res.CodeExecuted || calls != 1 || mgr.Stats().TotalLRUDemotions != 1 {
+					t.Fatalf("replacement failed: calls=%d res=%+v err=%v", calls, res, err)
+				}
+			})
+		}
 	}
 }
 
@@ -456,6 +554,71 @@ func TestManager_ReaperShutdownRetryKeepsVMVisible(t *testing.T) {
 	}
 	if st := mgr.Stats(); st.ArchivedSessions != 1 || st.HotVMs != 0 || !vm.Closed() || attempts != 2 {
 		t.Fatalf("failed to account for shutdown retry: attempts=%d stats=%+v", attempts, st)
+	}
+	snap, ok := mgr.Get(key)
+	list := mgr.List()
+	status, err := mgr.SessionControl(key).Status()
+	if !ok || snap.State != host.StateArchived || snap.VMID != "" || snap.LastArchive == nil ||
+		len(list) != 1 || list[0].State != host.StateArchived || list[0].VMID != "" ||
+		err != nil || status.State != host.StateArchived || status.VMID != "" || !status.HasArchive {
+		t.Fatalf("shutdown retry not published: get=%+v list=%+v status=%+v err=%v", snap, list, status, err)
+	}
+}
+
+func TestManager_RetryBuilderCleanup(t *testing.T) {
+	for _, path := range []string{"builder", "preset"} {
+		t.Run(path, func(t *testing.T) {
+			failure := errors.New("cleanup unavailable")
+			var attempts, released int
+			cleanup := func() error {
+				attempts++
+				if attempts == 1 {
+					return failure
+				}
+				return nil
+			}
+			factory := host.ModeVMFactoryWithBuilder(func(context.Context, host.VMSpec) (mode.Options, func() error, error) {
+				return mode.Options{}, cleanup, nil
+			})
+			if path == "preset" {
+				reg := preset.NewRegistry()
+				if err := reg.Register(preset.FuncPreset{
+					PresetName: "probe",
+					ApplyFunc: func(_ context.Context, opts preset.ApplyOptions, _ *mode.StaticRegistry) error {
+						opts.RegisterCleanup(cleanup)
+						opts.RegisterCleanup(func() error { released++; return nil })
+						return nil
+					},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				factory = host.PresetVMFactory(host.PresetVMConfig{Registry: reg, Presets: []string{"probe"}})
+			}
+			var raw host.VM
+			mgr, err := host.NewManager(host.Config{MaxHotVMs: 1, VMFactory: func(ctx context.Context, spec host.VMSpec) (host.VM, error) {
+				vm, err := factory(ctx, spec)
+				raw = vm
+				return vm, err
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer mgr.Close()
+			key := host.SessionKey{Name: path}
+			if _, err := mgr.Submit(t.Context(), key, mode.Request{Code: "1"}, host.SubmitOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			snap, err := mgr.Archive(t.Context(), key, host.ArchiveReasonManual)
+			if !errors.Is(err, failure) || !raw.Closed() || snap.State != host.StateArchived || mgr.Stats().HotVMs != 0 || attempts != 1 {
+				t.Fatalf("first close: snap=%+v err=%v attempts=%d", snap, err, attempts)
+			}
+			if err := mgr.Close(); err != nil || attempts != 2 {
+				t.Fatalf("shutdown did not retry cleanup: err=%v attempts=%d", err, attempts)
+			}
+			if err := raw.Close(); err != nil || attempts != 2 || (path == "preset" && released != 1) {
+				t.Fatalf("successful cleanup repeated: err=%v attempts=%d released=%d", err, attempts, released)
+			}
+		})
 	}
 }
 

@@ -60,6 +60,7 @@ type logicalSession struct {
 	window        *vmWindow
 	vmGen         int
 	hasHotSlot    bool
+	slotTarget    *logicalSession // LRU successor, reserved until the physical close finishes
 	turnCount     int
 	initialCWD    string
 	cwd           string
@@ -109,7 +110,11 @@ func (s *logicalSession) startOpLocked(kind sessionOpKind) chan struct{} {
 func (s *logicalSession) finishOpLocked() {
 	if s.vm == nil {
 		s.window = nil
+	} else if s.window != nil {
+		// A failed physical close left the same live generation attached.
+		s.applyPendingWindowChangesLocked()
 	}
+	s.slotTarget = nil
 	s.opKind = opNone
 	if s.opDone != nil {
 		close(s.opDone)

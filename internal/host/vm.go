@@ -226,7 +226,8 @@ func ModeVMFactory(opts mode.Options) VMFactory {
 // ModeVMFactoryWithBuilder returns a VMFactory that constructs per-generation mode.Options
 // (and an optional cleanup callback invoked when that physical VM closes) from VMSpec.
 // The cleanup callback should release only per-generation resources, never shared client-owned
-// handles such as a long-lived downstream MCP bridge.
+// handles such as a long-lived downstream MCP bridge. On failure it may be
+// retried at shutdown. A successful cleanup is never repeated.
 func ModeVMFactoryWithBuilder(build func(ctx context.Context, spec VMSpec) (mode.Options, func() error, error)) VMFactory {
 	return func(ctx context.Context, spec VMSpec) (VM, error) {
 		if ctx != nil {
@@ -259,7 +260,7 @@ func ModeVMFactoryWithBuilder(build func(ctx context.Context, spec VMSpec) (mode
 		if cleanup == nil {
 			return mvm, nil
 		}
-		return &cleanupVM{inner: mvm, cleanup: cleanup}, nil
+		return &cleanupVM{inner: mvm, closeRuntime: sync.OnceValue(mvm.Close), cleanup: retryCleanup(cleanup)}, nil
 	}
 }
 
@@ -354,10 +355,9 @@ func PresetVMFactory(cfg PresetVMConfig) VMFactory {
 }
 
 type cleanupVM struct {
-	inner   VM
-	cleanup func() error
-	once    sync.Once
-	err     error
+	inner        *ModeVM
+	closeRuntime func() error
+	cleanup      func() error
 }
 
 func (c *cleanupVM) ID() string { return c.inner.ID() }
@@ -367,15 +367,25 @@ func (c *cleanupVM) Submit(ctx context.Context, req mode.Request) (mode.Result, 
 func (c *cleanupVM) Closed() bool { return c.inner.Closed() }
 func (c *cleanupVM) UnwrapVM() VM { return c.inner }
 func (c *cleanupVM) Close() error {
-	c.once.Do(func() {
-		vmErr := c.inner.Close()
-		var cleanErr error
-		if c.cleanup != nil {
-			cleanErr = c.cleanup()
+	return errors.Join(c.closeRuntime(), c.cleanup())
+}
+
+// The retry can outlive the VM. Keep only the callback and its serialization
+// state, so a failed cleanup does not pin a stopped JS runtime until shutdown.
+func retryCleanup(fn func() error) func() error {
+	var mu sync.Mutex
+	return func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		if fn == nil {
+			return nil
 		}
-		c.err = errors.Join(vmErr, cleanErr)
-	})
-	return c.err
+		if err := fn(); err != nil {
+			return err
+		}
+		fn = nil
+		return nil
+	}
 }
 
 // managedVM wraps a physical VM inside Manager to cache its ID outside locks and
@@ -384,9 +394,8 @@ type managedVM struct {
 	raw VM
 	id  string
 
-	closeMu     sync.Mutex
-	closeCalled bool
-	closedOK    bool
+	closeMu  sync.Mutex
+	closedOK bool
 }
 
 func newManagedVM(raw VM) *managedVM {
@@ -405,21 +414,11 @@ func (v *managedVM) closeOnce() error {
 	if v.closedOK {
 		return nil
 	}
-	v.closeCalled = true
 	err := v.raw.Close()
 	if err == nil {
 		v.closedOK = true
 	}
 	return err
-}
-
-func (v *managedVM) isClosedOK() bool {
-	if v == nil {
-		return true
-	}
-	v.closeMu.Lock()
-	defer v.closeMu.Unlock()
-	return v.closedOK
 }
 
 // ArchiveStore optionally persists archived logical sessions across process restarts.

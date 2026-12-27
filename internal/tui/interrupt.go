@@ -165,7 +165,23 @@ func (c *InterruptController) HandleCtrlC() InterruptAction {
 // floor stack cleanly without risking a spurious 150ms grace_timeout window destroy.
 // A subsequent Ctrl+C via HandleCtrlC still escalates to InterruptHard.
 func (c *InterruptController) SoftInterruptNoTimer() InterruptAction {
+	return c.softInterruptTurn(nil)
+}
+
+// BeginExecution allocates a fresh stop channel even when timers are disabled.
+// Use that same identity to reject late editor interrupts across turns.
+func (c *InterruptController) currentTurn() <-chan struct{} {
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.graceStopCh
+}
+
+func (c *InterruptController) softInterruptTurn(expected <-chan struct{}) InterruptAction {
+	c.mu.Lock()
+	if expected != nil && c.graceStopCh != expected {
+		c.mu.Unlock()
+		return InterruptNone
+	}
 	if !c.executing {
 		c.mu.Unlock()
 		return InterruptClearBuffer

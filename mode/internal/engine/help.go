@@ -16,6 +16,10 @@ import (
 
 func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 	var b strings.Builder
+	const notice = "\n[help truncated]"
+	truncated := func() string {
+		return trimToUTF8Bytes(b.String(), maxHelpBytes-len(notice)) + notice
+	}
 	b.WriteString("Window Help:\n  help.search(query, offset?) finds capabilities by task. Use help(match.id) for details.\n")
 
 	// 1. Available modules
@@ -26,12 +30,12 @@ func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 	} else {
 		for _, info := range avail {
 			status := ""
-			if r.modLoader.isAvailableLoaded(info) {
-				status = " [loaded]"
+			if state := r.modLoader.availableStatus(info); state != "" {
+				status = " [" + state + "]"
 			}
 			line := fmt.Sprintf("  - %s (%s)%s", info.Name, info.Kind, status)
 			if info.Description != "" {
-				line += ": " + info.Description
+				line += ": " + trimToUTF8Bytes(info.Description, maxHelpBytes)
 			}
 			if info.Kind == "native" && r.modLoader.reg != nil {
 				if nm, ok := r.modLoader.reg.LookupNative(info.Name); ok && nm != nil && len(nm.Exports) > 0 {
@@ -47,6 +51,9 @@ func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 				}
 			}
 			b.WriteString(line + "\n")
+			if b.Len() >= maxHelpBytes {
+				return truncated()
+			}
 		}
 	}
 
@@ -55,6 +62,9 @@ func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 		b.WriteString("\nUnavailable capabilities:\n")
 		for _, uc := range r.unavailableCapsList {
 			b.WriteString(fmt.Sprintf("  - %s: unavailable (%s)\n", uc.Name, uc.Reason))
+			if b.Len() >= maxHelpBytes {
+				return truncated()
+			}
 		}
 	}
 
@@ -68,6 +78,9 @@ func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 	b.WriteString("  - _, _error, _n: last result, last error, and turn n result history\n")
 
 	// 4. User top-level globals & history
+	if names := r.helpGlobals(vm); len(names) != 0 {
+		b.WriteString("\nHost globals (inspect with help(value)): " + strings.Join(names, ", ") + "\n")
+	}
 	if slots, err := r.listSlotsOnLoop(vm); err == nil && len(slots) > 0 {
 		b.WriteString("\nGlobals:\n")
 		limit := min(len(slots), maxHelpItems)
@@ -78,6 +91,9 @@ func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 				kind = "const"
 			}
 			b.WriteString(fmt.Sprintf("  - %s (%s %s)\n", s.name, kind, r.safeTypeSummary(vm, s.value)))
+			if b.Len() >= maxHelpBytes {
+				return truncated()
+			}
 		}
 		if len(slots) > limit {
 			b.WriteString(fmt.Sprintf("  ... (%d more globals)\n", len(slots)-limit))
@@ -92,8 +108,10 @@ func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 		b.WriteString("\nHistory vars: " + strings.Join(hist, ", ") + "\n")
 	}
 
-	out, _ := truncateUTF8(strings.TrimRight(b.String(), "\n"), maxHelpBytes)
-	return out
+	if b.Len() > maxHelpBytes {
+		return truncated()
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
@@ -116,6 +134,13 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 			if nm, ok := r.modLoader.reg.LookupNative(name); ok && nm != nil {
 				return r.formatNativeModuleSpecHelp(nm)
 			}
+			if pkg, ok := r.modLoader.documentedPackage(name); ok {
+				status := r.modLoader.availableStatus(pkg)
+				if status == "" {
+					status = "not yet loaded"
+				}
+				return joinHelp(fmt.Sprintf("module %q (package, %s): %s", name, status, pkg.Description), pkg.Help.Detail)
+			}
 			if mod, ok := r.modLoader.lookupLoadedPackage(name); ok && mod.moduleObj != nil {
 				if expVal, ok := safeGetProp(mod.moduleObj, "exports"); ok && expVal != nil {
 					if expObj, ok := expVal.(*goja.Object); ok {
@@ -129,6 +154,9 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 					return fmt.Sprintf("module %q (%s, not yet loaded): load with require(%q)", info.Name, info.Kind, info.Name)
 				}
 			}
+		}
+		if obj := r.helpGlobal(vm, name); obj != nil {
+			return r.formatLoadedModuleHelp(vm, obj, r.modDocs[obj])
 		}
 		return fmt.Sprintf("string(%d): %s", len(text), strconv.Quote(trimToUTF8Bytes(text, 256)))
 	}
@@ -144,6 +172,9 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 		return joinHelp(formatHostDoc(doc), doc.Detail)
 	}
 	if mdoc, ok := r.modDocs[obj]; ok {
+		if mdoc.Global && !r.globalAttached(mdoc.Name) {
+			return "Host global is not attached."
+		}
 		return r.formatLoadedModuleHelp(vm, obj, mdoc)
 	}
 
@@ -232,7 +263,11 @@ func (r *Runtime) formatNativeModuleSpecHelp(nm *modules.NativeModule) string {
 
 func (r *Runtime) formatLoadedModuleHelp(vm *goja.Runtime, obj *goja.Object, mdoc moduleDoc) string {
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("module %q (native)", mdoc.Name))
+	if mdoc.Global {
+		b.WriteString("global " + mdoc.Name)
+	} else {
+		b.WriteString(fmt.Sprintf("module %q (native)", mdoc.Name))
+	}
 	if mdoc.Description != "" {
 		b.WriteString(": " + mdoc.Description)
 	}

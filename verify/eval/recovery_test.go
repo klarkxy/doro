@@ -28,8 +28,9 @@ func TestModuleRecompute(t *testing.T) {
 		"rate.js": []byte("module.exports = 2;"),
 	}
 	f.write(t, root)
-	reg, err := mcpserver.NewDirModuleRegistry(root)
+	reg, cleanup, err := mcpserver.NewDirModuleRegistry(root)
 	check(t, err)
+	t.Cleanup(func() { check(t, cleanup()) })
 	opts := mode.Options{Modules: reg}
 	mgr, err := host.NewManager(host.Config{ModeOptions: opts, DisableReaper: true, DefaultCWD: root})
 	check(t, err)

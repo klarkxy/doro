@@ -27,7 +27,7 @@ const (
 func (w *workspace) execModule() map[string]any {
 	return map[string]any{
 		"run": mode.NewHostFunc(mode.HostFuncOptions{
-			Name: "exec.run", Description: execRunUsage, CaptureContext: w.captureChildContext,
+			Name: "exec.run", Description: execRunUsage, Detail: execRunHelp(), CaptureContext: w.captureChildContext,
 		}, debuglog.Measure("exec.run", w.execRun)),
 	}
 }
@@ -101,11 +101,11 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 			}
 		}
 		if v, exists := opts["maxOutputBytes"]; exists && v != nil {
-			n, err := toPositiveInt(v, "maxOutputBytes")
+			n, err := toPositiveInt64(v, "maxOutputBytes")
 			if err != nil {
 				return nil, err
 			}
-			maxOutput = min(n, hardExecMaxOutput)
+			maxOutput = int(min(n, hardExecMaxOutput))
 		}
 		if v, exists := opts["stdin"]; exists && v != nil {
 			s, ok := v.(string)
@@ -258,12 +258,25 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 }
 
 func resolveCommandPath(cmdName, cwdAbs string, state *WindowState) string {
-	if state == nil || strings.TrimSpace(cmdName) == "" {
+	if state == nil {
+		return ""
+	}
+	return lookupCommand(cmdName, cwdAbs, state.EnvGet)
+}
+
+// CommandOnStartupPath checks a declared bare name with the same absolute
+// PATH entries and extension rules as exec.run, without starting a process.
+func CommandOnStartupPath(name string) bool {
+	return !strings.ContainsAny(name, `/\`) && lookupCommand(name, "", os.LookupEnv) != ""
+}
+
+func lookupCommand(cmdName, cwdAbs string, getenv func(string) (string, bool)) string {
+	if strings.TrimSpace(cmdName) == "" {
 		return ""
 	}
 	hasSep := strings.ContainsAny(cmdName, `/\`)
 	if runtime.GOOS == "windows" {
-		pathExt, _ := state.EnvGet("PATHEXT")
+		pathExt, _ := getenv("PATHEXT")
 		if strings.TrimSpace(pathExt) == "" {
 			pathExt = ".COM;.EXE;.BAT;.CMD"
 		}
@@ -299,7 +312,7 @@ func resolveCommandPath(cmdName, cwdAbs string, state *WindowState) string {
 			}
 			return findWin(base)
 		}
-		pathVal, ok := state.EnvGet("PATH")
+		pathVal, ok := getenv("PATH")
 		if !ok || strings.TrimSpace(pathVal) == "" {
 			return ""
 		}
@@ -331,7 +344,7 @@ func resolveCommandPath(cmdName, cwdAbs string, state *WindowState) string {
 		}
 		return ""
 	}
-	pathVal, ok := state.EnvGet("PATH")
+	pathVal, ok := getenv("PATH")
 	if !ok || strings.TrimSpace(pathVal) == "" {
 		return ""
 	}

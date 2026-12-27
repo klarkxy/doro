@@ -31,6 +31,8 @@ failures.map(row => row.name)
 
 结果依次为 `1` 和 `["parser"]`。如果测试数据来自宿主提供的包，也可以用 `await require("tests").list()` 取得。示例中的 `tests` 由宿主登记。
 
+从源码第一次运行，可以按[离线示例](examples/README.md)先算平均值，再用两个本地测试服务体验[命名 MCP 窗口](examples/README.md#用命名-mcp-窗口组合服务)。全程无需模型或账号。
+
 ## 核心设计与使用边界
 
 - **五层模型与 `Session ≠ VM`**：架构自顶向下分为**参与者（Participant）→ 客户端（Client）→ 宿主管理器（Host）→ 会话/窗口（Session）→ 虚拟机（VM）**。Session 是长期存在的逻辑工作台（`Hot ⇄ Archived → Closed`），VM 是按需分配、闲时可回收的计算实例（`1 : 0..1`）。Host 通过热 VM 池调度活跃实例（不限制逻辑会话总数），空闲自动冷归档并在续接时唤醒，支持多 Agent / Swarm 并发。

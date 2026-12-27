@@ -430,12 +430,6 @@ func toInt(v any, field string) (int, error) {
 	}
 }
 
-// RegisterProcessSource mounts the virtual CommonJS module `require("process")`
-// backed by coding's internal process host hooks.
-func registerProcessModuleSource(reg *mode.StaticRegistry) error {
-	return reg.RegisterSource("/node_modules/process/index.js", []byte(processModuleSource))
-}
-
 const processModuleSource = `"use strict";
 const coding = require("coding");
 const host = coding._process;

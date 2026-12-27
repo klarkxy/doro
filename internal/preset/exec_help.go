@@ -1,0 +1,33 @@
+package preset
+
+import (
+	"fmt"
+
+	"github.com/klarkxy/doro/mode"
+)
+
+func execRunHelp() string {
+	return fmt.Sprintf(`Start a local subprocess directly, without shell expansion. Requires trusted coding access. Commands can modify files and other host state.
+cmd is a nonempty executable name or path. args defaults to [] and must contain strings. Pass [] before options. cwd defaults to the window directory. stdin defaults to empty text. quiet defaults to false and suppresses live streaming when true.
+timeoutMs defaults to 0 (no extra deadline, turn cancellation still applies). An explicit timeout returns timedOut: true and exitCode: -1. Nonzero exits resolve with exitCode. Launch errors reject.
+maxOutputBytes is a positive per-stream budget (default %d bytes, clamped to %d). Check stdoutTruncated and stderrTruncated before parsing a returned result.
+The host separately limits the estimated size of the whole return object, including both streams and metadata (mode.Session default %d MiB, configurable). Exceeding it rejects the call even after a successful exit. No result or flags reach JS. If safe to rerun, request less output or fetch it in batches.
+%s
+Example: await require("exec").run("git", ["--version"], {timeoutMs: 5000})`,
+		defaultExecMaxOutput, hardExecMaxOutput, mode.DefaultMaxInputBytes>>20, resultBudgetHelp)
+}
+
+func dollarHelp() *mode.PackageHelp {
+	const parseHelp = `$.parse(strings, values) -> string[] splits a template into argv without starting a process. Supply literal segments and interpolated values separately.
+Example: require("$").parse(["git ", ""], ["--version"])`
+	return &mode.PackageHelp{
+		Summary: "Tagged template for local commands via exec.run (no shell). Supports .nothrow(), .quiet(), .timeout(), .stdin(), .text(), .lines(), .json(), .bytes() and $.parse.",
+		Detail: "Use const $ = require(\"$\") and await $`${cmd} ${args}`. Scalars stay in one argument. Unquoted, whitespace-separated arrays expand into arguments. Backslashes are literal. No glob or shell expansion.\n" +
+			fmt.Sprintf(`The first await, .then(), .catch(), .finally() or output helper starts a local subprocess with trusted coding access. It may modify host state. Chain options first: .quiet() suppresses live output, .stdin(text) supplies input, .timeout(ms) sets an extra deadline (default 0). Nonzero exits and timeouts reject with ProcessError unless .nothrow() is set. Launch errors still reject.
+Await yields {exitCode, stdout, stderr, stdoutTruncated, stderrTruncated, timedOut, durationMs}. Check both truncation flags (default %d bytes per stream). See help("function:exec:run") for custom limits.
+On the wrapper, await .text(), .lines(), .json() or .bytes() for stdout as text, lines, parsed JSON or UTF-8 bytes. On the resolved result these helpers are synchronous.
+%s`, defaultExecMaxOutput, parseHelp) +
+			"\nExample: const $ = require(\"$\"); await $`git --version`.quiet().text()",
+		Members: map[string]string{"parse": parseHelp},
+	}
+}

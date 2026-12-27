@@ -137,6 +137,39 @@ func TestEntryPageHardLimitAndUnverifiedLookahead(t *testing.T) {
 	}
 }
 
+func TestEnumerationBrokenLinkCoverage(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"a.txt", "c.txt"} {
+		if err := os.WriteFile(filepath.Join(root, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, target := range map[string]string{"b.txt": "a.txt/.env", "d.txt": "missing/../.env"} {
+		if err := os.Symlink(target, filepath.Join(root, name)); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+	}
+	s, closeSession := buildConfinedCodingSession(t, root)
+	defer closeSession()
+	res := submitFS(t, s, `
+		const fs = require("fs");
+		const broken = await fs.glob("{b.txt,d.txt}");
+		if (broken.length || !broken.complete) throw Error("broken static target");
+		const pages = [];
+		for (const query of [opts => fs.list(".", opts), opts => fs.glob("*.txt", opts)]) {
+			const first = await query({maxEntries: 1});
+			const last = await query({maxEntries: 1, offset: first.nextOffset});
+			pages.push([first[0].name ?? first[0], first.truncatedReason, first.nextOffset,
+			            last[0].name ?? last[0], last.complete, last.truncated, last.nextOffset]);
+		}
+		return pages;
+	`)
+	want := []any{"a.txt", "maxEntries", int64(1), "c.txt", true, false, nil}
+	if !reflect.DeepEqual(res.Value, []any{want, want}) || len(res.SourceWarnings) != 2 {
+		t.Fatalf("broken links changed pagination: %+v", res)
+	}
+}
+
 func TestEnumerationProbeFailureDoesNotClaimCompleteness(t *testing.T) {
 	root := t.TempDir()
 	w, err := newWorkspace(ApplyOptions{WorkDir: root, ConfineWorkDir: true})

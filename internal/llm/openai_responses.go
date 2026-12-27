@@ -515,8 +515,11 @@ func buildOpenAIResponsesPrompt(req Request, caps Capabilities, fallbackSchemaIn
 						continue
 					}
 					if raw, ok := validOpenAIResponsesProviderItem(b.Provider); ok {
+						if kind == openAIResponsesProviderKindReasoning {
+							raw = ensureReasoningReplaySummary(raw)
+						}
 						parts = append(parts, fantasy.TextPart{Text: openAIResponsesRawItemPlaceholder})
-						plan.assistantSlots = append(plan.assistantSlots, responsesAssistantSlot{rawItem: cloneRawMessage(raw)})
+						plan.assistantSlots = append(plan.assistantSlots, responsesAssistantSlot{rawItem: raw})
 					}
 
 				case BlockThinking:
@@ -1010,8 +1013,13 @@ func (r *openAIResponsesSSEInspector) mergeItemFields(st *responsesItemState, it
 func (r *openAIResponsesSSEInspector) findItem(itemID string, outputIndex *int) *responsesItemState {
 	if itemID != "" {
 		if st, ok := r.byItemID[itemID]; ok {
-			if outputIndex != nil && !st.hasOutputIndex {
-				r.bindOutputIndex(st, *outputIndex)
+			if outputIndex != nil {
+				if st.hasOutputIndex && st.outputIndex != *outputIndex {
+					return nil
+				}
+				if !st.hasOutputIndex {
+					r.bindOutputIndex(st, *outputIndex)
+				}
 			}
 			return st
 		}
@@ -1039,7 +1047,9 @@ func (r *openAIResponsesSSEInspector) getOrCreateItem(itemID, callID, itemType s
 	}
 	if callID != "" {
 		if st, ok := r.byCallID[callID]; ok {
-			return r.mergeItemFields(st, itemID, callID, itemType, outputIndex)
+			if itemID == "" || st.itemID == "" || st.itemID == itemID {
+				return r.mergeItemFields(st, itemID, callID, itemType, outputIndex)
+			}
 		}
 	}
 	if outputIndex != nil {
@@ -1752,6 +1762,24 @@ func extractResponsesMessagePhase(b ContentBlock) string {
 		return ""
 	}
 	return strings.TrimSpace(meta.Phase)
+}
+
+func ensureReasoningReplaySummary(raw json.RawMessage) json.RawMessage {
+	// Strict OpenAI /v1/responses requires `"summary"` (array, may be empty) on
+	// replayed reasoning input items; normalize missing/null `"summary"` to `[]`.
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return cloneRawMessage(raw)
+	}
+	if existing, ok := obj["summary"]; ok && hasJSONValue(existing) {
+		return cloneRawMessage(raw)
+	}
+	obj["summary"] = json.RawMessage(`[]`)
+	normalized, err := json.Marshal(obj)
+	if err != nil {
+		return cloneRawMessage(raw)
+	}
+	return normalized
 }
 
 func validOpenAIResponsesProviderItem(p *ProviderPayload) (json.RawMessage, bool) {

@@ -1409,6 +1409,13 @@ func TestOpenAIResponsesMissingUsageStaysNilAndZeroPreserved(t *testing.T) {
 					{Event: "response.output_item.added", Data: `{"type":"response.output_item.added","output_index":1,"item":{"id":"fc_2","type":"function_call","status":"in_progress","call_id":"call_dup","name":"run_code","arguments":""}}`},
 				},
 			},
+			{
+				name: "conflicting item_id and output_index on function_call_arguments.delta",
+				chunks: []MockChunk{
+					{Event: "response.output_item.added", Data: `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_idx0","type":"function_call","status":"in_progress","call_id":"call_idx0","name":"run_code","arguments":""}}`},
+					{Event: "response.function_call_arguments.delta", Data: `{"type":"response.function_call_arguments.delta","item_id":"fc_idx0","output_index":1,"delta":"{\"code\":\"bad\"}"}`},
+				},
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1432,6 +1439,36 @@ func TestOpenAIResponsesMissingUsageStaysNilAndZeroPreserved(t *testing.T) {
 		resp, err := cLarge.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "hi")}}, nil)
 		if err != nil || resp.Thinking != "safe" {
 			t.Fatalf("large content_index stream failed: resp=%+v err=%v", resp, err)
+		}
+
+		// Replaying a reasoning ProviderPayload that omitted "summary" must normalize "summary": [].
+		hNorm := NewMockHandler(MockStep{
+			Chunks: []MockChunk{
+				{Event: "response.completed", Data: `{"type":"response.completed","response":{"id":"resp_norm","model":"gpt-5","status":"completed","output":[{"id":"msg_n","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok"}]}]}}`},
+			},
+		})
+		cNorm, _ := newOpenAIResponsesTestClient(t, hNorm, "gpt-5", "sk-resp-norm")
+		if _, err := cNorm.Stream(context.Background(), Request{
+			Messages: []Message{
+				TextMessage(RoleUser, "hi"),
+				BlocksMessage(RoleAssistant,
+					ProviderBlock(ProtocolOpenAIResponses, "reasoning", json.RawMessage(`{"id":"rs_nosum_field","type":"reasoning","encrypted_content":"enc_no_sum_key"}`)),
+					TextBlock("prior"),
+				),
+				TextMessage(RoleUser, "next"),
+			},
+		}, nil); err != nil {
+			t.Fatalf("Stream with omitted summary reasoning item failed: %v", err)
+		}
+		var sentNorm struct {
+			Input []map[string]any `json:"input"`
+		}
+		if err := json.Unmarshal(hNorm.Recorded()[0].Body, &sentNorm); err != nil {
+			t.Fatalf("unmarshal norm body: %v", err)
+		}
+		sum, ok := sentNorm.Input[1]["summary"].([]any)
+		if !ok || len(sum) != 0 {
+			t.Fatalf("replayed reasoning item missing normalized empty summary array: %+v", sentNorm.Input[1])
 		}
 	})
 

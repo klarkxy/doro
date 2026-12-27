@@ -361,7 +361,12 @@ func (c *SessionControl) Close(ctx context.Context) (SessionActionResult, error)
 //   - reset()            -> SessionActionResult
 //   - close()            -> SessionActionResult
 func SessionModuleExports(mgr *Manager, key SessionKey) map[string]any {
-	ctrl := mgr.SessionControl(key)
+	return mgr.SessionControl(key).ModuleExports(mode.InputLimits{})
+}
+
+// ModuleExports builds the session module for a VM with the given host
+// boundary limits. The Go status view always includes activity.
+func (ctrl *SessionControl) ModuleExports(limits mode.InputLimits) map[string]any {
 	return map[string]any{
 		"archive": mode.NewFunc("session.archive", func(_ context.Context, _ []any) (any, error) {
 			view, err := ctrl.ArchiveInfo()
@@ -418,7 +423,12 @@ func SessionModuleExports(mgr *Manager, key SessionKey) map[string]any {
 			if err != nil {
 				return nil, err
 			}
-			return structToPlainMap(st)
+			out, err := structToPlainMap(st)
+			if limits.MaxDepth == 1 {
+				// Preserve the original flat status on single-level hosts.
+				delete(out, "background_activity")
+			}
+			return out, err
 		}),
 		"reset": mode.NewFunc("session.reset", func(ctx context.Context, _ []any) (any, error) {
 			res, err := ctrl.Reset(ctx)

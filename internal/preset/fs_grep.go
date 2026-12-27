@@ -69,11 +69,11 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 			caseInsensitive = b
 		}
 		if v, exists := opts["maxMatches"]; exists && v != nil {
-			n, err := toPositiveInt(v, "maxMatches")
+			n, err := toPositiveInt64(v, "maxMatches")
 			if err != nil {
 				return nil, err
 			}
-			maxMatches = min(n, hardGrepMaxMatches)
+			maxMatches = int(min(n, hardGrepMaxMatches))
 		}
 		if v, exists := opts["glob"]; exists && v != nil {
 			s, ok := v.(string)

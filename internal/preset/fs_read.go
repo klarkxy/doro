@@ -53,11 +53,11 @@ func (w *workspace) fsRead(ctx context.Context, args []any) (any, error) {
 			return nil, fmt.Errorf("%w: endLine (%d) must be >= startLine (%d)", mode.ErrInvalidArgument, endLine, startLine)
 		}
 		if v, exists := opts["maxBytes"]; exists && v != nil {
-			n, err := toPositiveInt(v, "maxBytes")
+			n, err := toPositiveInt64(v, "maxBytes")
 			if err != nil {
 				return nil, err
 			}
-			maxBytes = min(n, hardReadMaxBytes)
+			maxBytes = int(min(n, hardReadMaxBytes))
 		}
 		if v, exists := opts["numbered"]; exists && v != nil {
 			b, ok := v.(bool)

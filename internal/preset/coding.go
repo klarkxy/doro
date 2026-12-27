@@ -662,23 +662,30 @@ func shouldSkipDefaultDir(name string, isDir, includeHidden bool) bool {
 }
 
 func toPositiveInt(v any, field string) (int, error) {
+	n, err := toPositiveInt64(v, field)
+	if err != nil {
+		return 0, err
+	}
+	if int64(int(n)) != n {
+		return 0, fmt.Errorf("%w: %s exceeds the platform integer range", mode.ErrInvalidArgument, field)
+	}
+	return int(n), nil
+}
+
+// Keep capped options wide until their hard limits have been applied,
+// including when the host's int is only 32 bits.
+func toPositiveInt64(v any, field string) (int64, error) {
 	switch n := v.(type) {
 	case int64:
 		if n <= 0 {
 			return 0, fmt.Errorf("%w: %s must be > 0 (got %d)", mode.ErrInvalidArgument, field, n)
 		}
-		if int64(int(n)) != int64(n) {
-			return 0, fmt.Errorf("%w: %s exceeds the platform integer range", mode.ErrInvalidArgument, field)
-		}
-		return int(n), nil
+		return n, nil
 	case float64:
 		if n <= 0 || n != float64(int64(n)) {
 			return 0, fmt.Errorf("%w: %s must be a positive integer", mode.ErrInvalidArgument, field)
 		}
-		if int64(int(n)) != int64(n) {
-			return 0, fmt.Errorf("%w: %s exceeds the platform integer range", mode.ErrInvalidArgument, field)
-		}
-		return int(n), nil
+		return int64(n), nil
 	default:
 		return 0, fmt.Errorf("%w: %s must be a positive integer", mode.ErrInvalidArgument, field)
 	}

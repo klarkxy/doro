@@ -24,11 +24,11 @@ type entryPage struct {
 func newEntryPage(opts map[string]any) (*entryPage, error) {
 	p := &entryPage{limit: defaultListMaxEntries, items: make([]any, 0)}
 	if v := opts["maxEntries"]; v != nil {
-		n, err := toPositiveInt(v, "maxEntries")
+		n, err := toPositiveInt64(v, "maxEntries")
 		if err != nil {
 			return nil, err
 		}
-		p.limit = min(n, hardListMaxEntries)
+		p.limit = int(min(n, hardListMaxEntries))
 	}
 	if v := opts["offset"]; v != nil {
 		n, err := toNonNegativeInt(v, "offset")

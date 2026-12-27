@@ -422,14 +422,18 @@ func TestRuntimeLifecycle_MemoryLimitMeasurementAndRebase(t *testing.T) {
 	}
 
 	// 2. Genuinely retained allocations exceeding MemoryLimit MUST trip ErrMemoryLimit.
+	// Hold the allocation in a local closure so once the turn unwinds and the runtime
+	// resets its request allocation budget, the heap drops back below limit.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_, err = r.Eval(ctx, `
-		const retained = [];
-		for (let i = 0; i < 4000; i++) {
-			retained.push("keep-" + i + "-" + "A".repeat(1024));
-		}
-		retained.length
+		(() => {
+			const retained = [];
+			for (let i = 0; i < 4000; i++) {
+				retained.push("keep-" + i + "-" + "A".repeat(1024));
+			}
+			return retained.length;
+		})()
 	`, nil)
 	if err == nil {
 		t.Fatalf("expected MemoryLimit error for retained allocation > %d bytes", limit)
@@ -442,12 +446,16 @@ func TestRuntimeLifecycle_MemoryLimitMeasurementAndRebase(t *testing.T) {
 		t.Fatalf("expected *moejs.MemoryLimitError(Limit=%d), got %v", limit, err)
 	}
 
-	// 3. Releasing retained references allows subsequent small turns after reset.
+	// 3. Verify MemoryLimitHits recorded and subsequent turns succeed once the
+	// unwound turn's retained allocations are no longer reachable.
 	stAfter, err := r.Stats()
 	if err != nil {
 		t.Fatalf("Stats after hit: %v", err)
 	}
 	if stAfter.MemoryLimitHits < 1 {
 		t.Fatalf("expected MemoryLimitHits >= 1, got %+v", stAfter)
+	}
+	if res := mustEval(t, r, `40 + 2`, nil); res.Value != int64(42) {
+		t.Fatalf("subsequent turn after MemoryLimit recovery = %#v, want 42", res.Value)
 	}
 }

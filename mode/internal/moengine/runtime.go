@@ -917,6 +917,13 @@ func (r *Runtime) collectLiveRoots(add func(moejs.Value)) {
 			add(objVal(o))
 		}
 	}
+	if r.modLoader != nil {
+		for _, mod := range r.modLoader.cache {
+			if mod != nil && mod.moduleObj != nil {
+				add(objVal(mod.moduleObj))
+			}
+		}
+	}
 }
 
 func (r *Runtime) reportAsyncError(scopeID int64, err error) {
@@ -972,18 +979,51 @@ func (r *Runtime) Activity() BackgroundActivity {
 	return r.loop.BackgroundActivity()
 }
 
-// Stats returns a point-in-time snapshot of MoeJS runtime statistics (safe from
-// off-loop goroutines; returns zero Stats if closed).
-func (r *Runtime) Stats() (moejs.Stats, error) {
+// RuntimeStats is a moengine-owned snapshot of runtime counters so engine-internal
+// types never leak across the moengine boundary. Allocation counters populate only
+// when RuntimeOptions.MemoryLimit > 0.
+type RuntimeStats struct {
+	AllocatedBytes        int64
+	RequestAllocatedBytes int64
+	LiveBytes             int64
+	Objects               int64
+	Strings               int64
+	Shapes                int64
+	MemoryLimitHits       int64
+	Interrupts            int64
+	ICEntries             int
+	PendingJobs           int
+	RegisterStackBytes    int64
+}
+
+func fromMoeStats(s moejs.Stats) RuntimeStats {
+	return RuntimeStats{
+		AllocatedBytes:        s.AllocatedBytes,
+		RequestAllocatedBytes: s.RequestAllocatedBytes,
+		LiveBytes:             s.LiveBytes,
+		Objects:               s.Objects,
+		Strings:               s.Strings,
+		Shapes:                s.Shapes,
+		MemoryLimitHits:       s.MemoryLimitHits,
+		Interrupts:            s.Interrupts,
+		ICEntries:             s.ICEntries,
+		PendingJobs:           s.PendingJobs,
+		RegisterStackBytes:    s.RegisterStackBytes,
+	}
+}
+
+// Stats returns a point-in-time snapshot of runtime statistics (safe from
+// off-loop goroutines; returns ErrRuntimeClosed if closed).
+func (r *Runtime) Stats() (RuntimeStats, error) {
 	if r == nil || r.closed.Load() || r.loop.IsClosing() {
-		return moejs.Stats{}, ErrRuntimeClosed
+		return RuntimeStats{}, ErrRuntimeClosed
 	}
 	if r.loop.OnLoopGoroutine() {
-		return r.loop.vm.Stats(), nil
+		return fromMoeStats(r.loop.vm.Stats()), nil
 	}
-	var st moejs.Stats
+	var st RuntimeStats
 	err := r.loop.RunSync(func(vm *moejs.Runtime) {
-		st = vm.Stats()
+		st = fromMoeStats(vm.Stats())
 	})
 	return st, err
 }

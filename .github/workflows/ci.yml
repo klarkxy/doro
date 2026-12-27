@@ -85,15 +85,23 @@ jobs:
                 exit 1
               fi
 
-              mode_boundary_imports="$(cd mode && CGO_ENABLED=0 GOOS="$goos" GOARCH=amd64 go list "${tag_args[@]}" -f '{{range .Imports}}{{.}}{{"\n"}}{{end}}{{range .TestImports}}{{.}}{{"\n"}}{{end}}{{range .XTestImports}}{{.}}{{"\n"}}{{end}}' . ./internal/session ./internal/modules)"
-              if grep -Eq '^github\.com/dop251/goja(/|$)' <<< "$mode_boundary_imports"; then
-                echo "ERROR: goja must not be imported directly by mode, mode/internal/session, or mode/internal/modules (GOOS=${goos}, tags=${tags:-none}):"
-                grep -E '^github\.com/dop251/goja(/|$)' <<< "$mode_boundary_imports"
+              mode_pkg_imports="$(cd mode && CGO_ENABLED=0 GOOS="$goos" GOARCH=amd64 go list "${tag_args[@]}" -f '{{$p := .ImportPath}}{{range .Imports}}{{$p}} {{.}}{{"\n"}}{{end}}{{range .TestImports}}{{$p}} {{.}}{{"\n"}}{{end}}{{range .XTestImports}}{{$p}} {{.}}{{"\n"}}{{end}}' ./...)"
+              bad_goja_imports="$(awk '$1 != "github.com/klarkxy/doro/mode/internal/engine" && $2 ~ /^github\.com\/dop251\/goja(\/|$)/' <<< "$mode_pkg_imports")"
+              if [ -n "$bad_goja_imports" ]; then
+                echo "ERROR: goja must only be imported by mode/internal/engine (GOOS=${goos}, tags=${tags:-none}):"
+                echo "$bad_goja_imports"
                 exit 1
               fi
-              if grep -Eq '^github\.com/MoeForge/moejs(/|$)' <<< "$mode_boundary_imports"; then
-                echo "ERROR: moejs must not be imported directly by mode, mode/internal/session, or mode/internal/modules (GOOS=${goos}, tags=${tags:-none}):"
-                grep -E '^github\.com/MoeForge/moejs(/|$)' <<< "$mode_boundary_imports"
+              bad_moejs_imports="$(awk '$1 != "github.com/klarkxy/doro/mode/internal/moengine" && $2 ~ /^github\.com\/MoeForge\/moejs(\/|$)/' <<< "$mode_pkg_imports")"
+              if [ -n "$bad_moejs_imports" ]; then
+                echo "ERROR: moejs must only be imported by mode/internal/moengine (GOOS=${goos}, tags=${tags:-none}):"
+                echo "$bad_moejs_imports"
+                exit 1
+              fi
+              bad_moego_imports="$(awk '$2 ~ /^github\.com\/MoeForge\/moego(\/|$)/' <<< "$mode_pkg_imports")"
+              if [ -n "$bad_moego_imports" ]; then
+                echo "ERROR: moego must not be imported directly by any mode package (GOOS=${goos}, tags=${tags:-none}):"
+                echo "$bad_moego_imports"
                 exit 1
               fi
 
@@ -110,9 +118,9 @@ jobs:
                 grep -E '^github\.com/dop251/goja(/|$)' <<< "$root_direct_imports"
                 exit 1
               fi
-              if grep -Eq '^github\.com/MoeForge/moejs(/|$)' <<< "$root_direct_imports"; then
-                echo "ERROR: root CLI packages must not import moejs directly (GOOS=${goos}, tags=${tags:-none}):"
-                grep -E '^github\.com/MoeForge/moejs(/|$)' <<< "$root_direct_imports"
+              if grep -Eq '^github\.com/MoeForge/(moejs|moego)(/|$)' <<< "$root_direct_imports"; then
+                echo "ERROR: root CLI packages must not import moejs or moego directly (GOOS=${goos}, tags=${tags:-none}):"
+                grep -E '^github\.com/MoeForge/(moejs|moego)(/|$)' <<< "$root_direct_imports"
                 exit 1
               fi
             done

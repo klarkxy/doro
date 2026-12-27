@@ -84,8 +84,8 @@ func TestStoppedAwaitCannotReachUserCode(t *testing.T) {
 			p.constructor = null;
 			p.then = (_, reject) => { Promise.resolve().then(stop); reject("error") };
 			try { await p } catch { seen.push("catch") } finally { seen.push("finally") }`},
-		{"array binding", `Promise.resolve().then(stop); const [x] = [1]`},
-		{"object binding", `Promise.resolve().then(stop); const {x} = {x:1}`},
+		{"array binding", `Promise.resolve().then(stop); const [x = await 1] = []`},
+		{"object binding", `Promise.resolve().then(stop); const {x = await 1} = {}`},
 		{"reject", `Promise.resolve().then(() => { Promise.resolve().then(stop) });
 			try { await Promise.reject(1) } catch { seen.push("catch") } finally { seen.push("finally") }`},
 	} {

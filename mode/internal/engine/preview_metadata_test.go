@@ -156,10 +156,10 @@ func TestEmptyAccessorWithDescriptorNames(t *testing.T) {
 			}
 			defer r.Close()
 			got := mustEval(t, r, `const record=Object.defineProperty({},"empty",{enumerable:true,get:undefined,set:undefined});
-				record.data=undefined; Object.prototype["`+key+`"]=17; help(record)`, nil)
+				record.data=undefined; Object.prototype["`+key+`"]=17; [undefined, record]`, nil)
 			raw, _ := got.Value.(string)
 			if !strings.Contains(raw, "empty: [Getter]") || !strings.Contains(raw, "data: undefined") {
-				t.Errorf("help=%q", raw)
+				t.Errorf("preview=%q", raw)
 			}
 			bindings, err := r.InspectBindings(SnapshotOptions{})
 			if err != nil || len(bindings) != 1 || bindings[0].UnarchivedReason != "accessor_property" {

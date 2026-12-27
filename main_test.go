@@ -236,6 +236,7 @@ func TestModeModuleDependencyGuard(t *testing.T) {
 	}
 
 	forbiddenPrefixes := []string{
+		"github.com/dop251/goja",
 		"github.com/dop251/goja_nodejs",
 		"github.com/modelcontextprotocol/",
 		"github.com/openai/",

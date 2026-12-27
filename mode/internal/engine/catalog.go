@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -309,11 +308,6 @@ func (m *moduleLoader) catalogNative(name string) (*modules.NativeModule, bool) 
 	}
 	mod, ok := modules.LookupCatalogNative(m.reg, name)
 	return mod, ok && mod != nil
-}
-
-func jsStringLiteral(s string) string {
-	raw, _ := json.Marshal(s)
-	return string(raw)
 }
 
 // Call only when there is more work. Cancellation ends the request, while

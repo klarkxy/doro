@@ -10,7 +10,7 @@ import (
 	"unsafe"
 	"weak"
 
-	"github.com/dop251/goja"
+	"github.com/MoeForge/moejs"
 )
 
 func TestImportedPreviewCheckpoints(t *testing.T) {
@@ -36,42 +36,40 @@ func TestImportedPreviewCheckpoints(t *testing.T) {
 }
 
 func TestPreviewLengthFastPaths(t *testing.T) {
-	vm := goja.New()
+	vm := moejs.NewRuntime(moejs.Options{MutableIntrinsics: true})
 	r := Runtime{samplePreviews: true, maxResultBytes: 64}
-	r.importedStringType(vm)
-	ascii, err := vm.RunString(`"a".repeat(100000)`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _, w := r.stringEdges(ascii.(goja.String), 64, nil)
+	ascii := mustRunScript(t, vm, `"a".repeat(100000)`)
+	_, _, w := r.stringEdges(ascii.AsString(), 64, nil)
 	if w.total != 100000 {
 		t.Fatalf("native ASCII length not available at the edges: %+v", w)
 	}
 
-	js := vm.ToValue(strings.Repeat("😀", 50000)).(goja.String)
-	other := vm.ToValue(strings.Repeat("a", 200000)).(goja.String)
-	got := r.buildResult(vm, js)
+	jsVal := moejs.String(strings.Repeat("😀", 50000))
+	otherVal := moejs.String(strings.Repeat("a", 200000))
+	js := jsVal.AsString()
+	other := otherVal.AsString()
+	got := r.buildResult(vm, jsVal)
 	if got.Coverage.Total != 100000 {
 		t.Fatal(got)
 	}
 	got.ResultRef = "_1"
-	r.rememberPreviewLength(js, got)
+	r.rememberPreviewLength(jsVal, got)
 	runtime.GC() // the live binding must still hit after collection
-	// Disable scanning to distinguish cache hits from equal byte lengths.
+	// Mark closed to distinguish cache hits from fresh reads.
 	r.closed.Store(true)
 	if n, ok := r.importedPreviewUnits(js, nil); !ok || n != 100000 {
 		t.Fatalf("repeated import: %d %v", n, ok)
 	}
 	if _, ok := r.importedPreviewUnits(other, nil); ok {
-		t.Fatal("different import reused the previous count")
+		t.Fatal("different import reused the previous count while closed")
 	}
-	r.rememberPreviewLength(nil, ExecResult{})
+	r.rememberPreviewLength(moejs.Undefined(), ExecResult{})
 	if _, ok := r.importedPreviewUnits(js, nil); ok {
 		t.Fatal("count retained past a different result")
 	}
-	_ = other.Length()
+	r.closed.Store(false)
 	if n, ok := r.importedPreviewUnits(other, nil); !ok || n != 200000 {
-		t.Fatalf("Goja already inspected this string: %d %v", n, ok)
+		t.Fatalf("MoeJS O(1) string length: %d %v", n, ok)
 	}
 }
 
@@ -85,7 +83,7 @@ func TestPreviewLengthReleasedAfterFailedTurn(t *testing.T) {
 			defer r.Close()
 			cached := func() bool {
 				ch := make(chan bool, 1)
-				if !r.loop.RunOnLoop(func(*goja.Runtime) { ch <- r.lastPreviewLength.identity.Value() != nil }) {
+				if !r.loop.RunOnLoop(func(*moejs.Runtime) { ch <- r.lastPreviewLength.identity.Value() != nil }) {
 					t.Fatal("loop closed")
 				}
 				return <-ch
@@ -202,9 +200,13 @@ func TestPreviewLengthReleasedAfterBackgroundDelete(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("timer did not finish")
 	}
-	// Allow the callback to unwind without submitting another turn.
+	// Allow the callback to unwind and release MoeJS interpreter scratch slots
+	// without submitting another turn (verifying lastPreviewLength does not retain).
 	idle := make(chan struct{})
-	if !r.loop.RunOnLoop(func(*goja.Runtime) { close(idle) }) {
+	if !r.loop.RunOnLoop(func(vm *moejs.Runtime) {
+		vm.Realm().ReleaseScratch()
+		close(idle)
+	}) {
 		t.Fatal("loop closed")
 	}
 	<-idle

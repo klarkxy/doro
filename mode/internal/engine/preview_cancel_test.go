@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dop251/goja"
+	"github.com/MoeForge/moejs"
 )
 
 func TestDetachedPreviewStopsAfterFirstEdge(t *testing.T) {
@@ -42,7 +42,7 @@ func TestDetachedPreviewStopsAfterFirstEdge(t *testing.T) {
 		t.Fatalf("expected a detached turn, got %+v, %v", got, err)
 	}
 	idle := make(chan struct{})
-	if !r.loop.RunOnLoop(func(*goja.Runtime) { close(idle) }) {
+	if !r.loop.RunOnLoop(func(*moejs.Runtime) { close(idle) }) {
 		t.Fatal("loop closed")
 	}
 	select {

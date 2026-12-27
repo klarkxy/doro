@@ -7,7 +7,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/dop251/goja"
+	"github.com/MoeForge/moejs"
+	moejsengine "github.com/MoeForge/moejs/engine"
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
@@ -16,16 +17,13 @@ const (
 	maxQueryBytes  = 512
 )
 
-func (r *Runtime) installSearch(vm *goja.Runtime, help *goja.Object) {
-	// Goja captures native callers' names when creating a TypeError, even
-	// through call/apply. Build the fixed errors before user code runs and
-	// freeze them so a catch block cannot change a later validation error.
-	freeze, _ := goja.AssertFunction(vm.Get("Object").ToObject(vm).Get("freeze"))
-	validationError := func(message string) *goja.Object {
-		e := vm.NewTypeError(message)
-		if _, err := freeze(goja.Undefined(), e); err != nil {
-			panic(err)
-		}
+func (r *Runtime) installSearch(vm *moejs.Runtime, help *moejs.Object) {
+	rlm := vm.Realm()
+	// Pre-build and freeze fixed validation errors before user code runs so a
+	// catch block cannot mutate a later validation error.
+	validationError := func(message string) *moejs.Object {
+		e := newTypeError(rlm, "%s", message)
+		e.Freeze(rlm)
 		return e
 	}
 	badCursor := validationError("help.search cursor must be a nextCursor string")
@@ -34,49 +32,54 @@ func (r *Runtime) installSearch(vm *goja.Runtime, help *goja.Object) {
 	longQuery := validationError(fmt.Sprintf("help.search query exceeds %d UTF-8 bytes", maxQueryBytes))
 	badOffset := validationError("help.search offset must be a number")
 	invalidOffset := validationError("help.search offset must be a nonnegative integer up to 2147483647")
-	fn := vm.ToValue(func(call goja.FunctionCall) goja.Value {
-		s, ok := call.Argument(0).(goja.String)
-		if !ok {
-			panic(badQuery)
+
+	fn := makeHostFunc(rlm, "search", 1, func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		arg0 := moejs.Arg(args, 0)
+		if !arg0.IsString() {
+			return moejs.Undefined(), &moejs.Exception{Value: objVal(badQuery)}
 		}
-		query, ok := fitJSString(s, r.importedStringType(vm), maxQueryBytes)
+		js := arg0.AsString()
+		query, ok := fitJSString(js, maxQueryBytes)
 		if !ok {
-			panic(longQuery)
+			return moejs.Undefined(), &moejs.Exception{Value: objVal(longQuery)}
 		}
-		if hasLoneSurrogate(s, query) {
-			panic(invalidQuery)
+		if hasLoneSurrogate(js, query) {
+			return moejs.Undefined(), &moejs.Exception{Value: objVal(invalidQuery)}
 		}
 		var offset int
-		if arg := call.Argument(1); !goja.IsUndefined(arg) {
-			if !goja.IsNumber(arg) {
-				panic(badOffset)
+		if arg1 := moejs.Arg(args, 1); !arg1.IsUndefined() {
+			if !arg1.IsNumber() {
+				return moejs.Undefined(), &moejs.Exception{Value: objVal(badOffset)}
 			}
-			n := arg.ToFloat()
-			if n < 0 || n > math.MaxInt32 || math.Trunc(n) != n {
-				panic(invalidOffset)
+			n := arg1.AsNumber()
+			if math.IsNaN(n) || math.IsInf(n, 0) || n < 0 || n > math.MaxInt32 || math.Trunc(n) != n {
+				return moejs.Undefined(), &moejs.Exception{Value: objVal(invalidOffset)}
 			}
 			offset = int(n)
 		}
 		var start catalogCursor
-		if arg := call.Argument(2); !goja.IsUndefined(arg) {
-			cursor, ok := arg.(goja.String)
-			if !ok {
-				panic(badCursor)
+		if arg2 := moejs.Arg(args, 2); !arg2.IsUndefined() {
+			if !arg2.IsString() {
+				return moejs.Undefined(), &moejs.Exception{Value: objVal(badCursor)}
 			}
-			raw, ok := fitJSString(cursor, r.importedStringType(vm), 64)
+			raw, ok := fitJSString(arg2.AsString(), 64)
 			if !ok {
-				panic(badCursor)
+				return moejs.Undefined(), &moejs.Exception{Value: objVal(badCursor)}
 			}
 			start, ok = parseCatalogCursor(raw)
 			if !ok {
-				panic(badCursor)
+				return moejs.Undefined(), &moejs.Exception{Value: objVal(badCursor)}
 			}
 		}
-		return searchPage(vm, r.modLoader.capabilities(query, start), query, offset)
+		return searchPage(vm, r.modLoader.capabilities(query, start), query, offset), nil
 	})
-	_ = fn.ToObject(vm).DefineDataProperty("name", vm.ToValue("search"), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
-	r.recordHostDoc(fn.ToObject(vm), hostDoc{Name: "help.search(query, offset?, cursor?)", Description: "Find visible operations. Inspect help(match.id). Use nextOffset within a segment and nextCursor to continue.", Sync: true, Builtin: true})
-	_ = help.DefineDataProperty("search", fn, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
+	r.recordHostDoc(fn, hostDoc{
+		Name:        "help.search(query, offset?, cursor?)",
+		Description: "Find visible operations. Inspect help(match.id). Use nextOffset within a segment and nextCursor to continue.",
+		Sync:        true,
+		Builtin:     true,
+	})
+	_ = defineDataProp(rlm, help, "search", objVal(fn), true, true, true)
 }
 
 // Every term must match. Prefer names and explicit aliases to incidental
@@ -143,7 +146,7 @@ func compareHits(a, b catalogHit) int {
 	return strings.Compare(a.id, b.id)
 }
 
-func searchPage(vm *goja.Runtime, index catalogIndex, query string, offset int) goja.Value {
+func searchPage(vm *moejs.Runtime, index catalogIndex, query string, offset int) moejs.Value {
 	q := strings.ToLower(strings.TrimSpace(query))
 	terms := strings.Fields(q)
 	var matches []catalogHit
@@ -164,7 +167,7 @@ func searchPage(vm *goja.Runtime, index catalogIndex, query string, offset int) 
 		slices.SortFunc(matches, compareHits)
 	}
 	if index.scope.catalogCanceled() {
-		return goja.Undefined()
+		return moejs.Undefined()
 	}
 	yielded := index.canceled()
 	if yielded {
@@ -174,40 +177,41 @@ func searchPage(vm *goja.Runtime, index catalogIndex, query string, offset int) 
 		index.partial = true
 		index.next = ""
 	}
+	rlm := vm.Realm()
 	start := min(offset, len(matches))
 	stop := min(start+searchPageSize, len(matches))
-	rows := make([]any, 0, stop-start)
+	rows := make([]moejs.Value, 0, stop-start)
 	// Null prototypes also prevent promise resolution from consulting an
 	// inherited then getter when a turn returns the page or a row.
-	put := func(obj *goja.Object, key string, val any) {
-		_ = obj.DefineDataProperty(key, vm.ToValue(val), goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
+	put := func(obj *moejs.Object, key string, val moejs.Value) {
+		_ = defineDataProp(rlm, obj, key, val, true, true, true)
 	}
 	for _, hit := range matches[start:stop] {
 		c := index.items[hit.i]
 		if index.hints != nil && c.Module == index.deepModule {
 			index.hints.remember(c.ID, index.start.at)
 		}
-		row := vm.CreateObject(nil)
-		put(row, "id", c.ID)
-		put(row, "name", c.Name)
-		put(row, "source", c.Source)
-		put(row, "module", c.Module)
-		put(row, "status", c.Status)
-		put(row, "summary", trimToUTF8Bytes(c.Summary, searchPreviewBytes))
-		rows = append(rows, row)
+		row := rlm.NewObjectWithProto(nil)
+		put(row, "id", strVal(c.ID))
+		put(row, "name", strVal(c.Name))
+		put(row, "source", strVal(c.Source))
+		put(row, "module", strVal(c.Module))
+		put(row, "status", strVal(c.Status))
+		put(row, "summary", strVal(trimToUTF8Bytes(c.Summary, searchPreviewBytes)))
+		rows = append(rows, objVal(row))
 	}
-	out := vm.CreateObject(nil)
+	out := rlm.NewObjectWithProto(nil)
 	// Keep Array methods available when returning just page.matches.
-	list := vm.NewArray(rows...)
-	_ = list.DefineDataProperty("then", goja.Undefined(), goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_FALSE)
-	put(out, "matches", list)
-	put(out, "total", len(matches))
-	put(out, "partial", index.partial)
-	put(out, "offline", index.offline)
-	put(out, "incomplete", index.incomplete)
-	put(out, "truncated", stop < len(matches))
+	list := rlm.NewArrayFromSlice(rows)
+	_ = defineDataProp(rlm, list, "then", moejs.Undefined(), true, false, true)
+	put(out, "matches", objVal(list))
+	put(out, "total", moejs.Int(int64(len(matches))))
+	put(out, "partial", moejs.Bool(index.partial))
+	put(out, "offline", moejs.Bool(index.offline))
+	put(out, "incomplete", moejs.Bool(index.incomplete))
+	put(out, "truncated", moejs.Bool(stop < len(matches)))
 	if index.start.phase != "" {
-		put(out, "cursor", index.start.String())
+		put(out, "cursor", strVal(index.start.String()))
 	}
 	hint := "Use help(match.id) for details."
 	if yielded {
@@ -216,11 +220,11 @@ func searchPage(vm *goja.Runtime, index catalogIndex, query string, offset int) 
 		hint = "No matches in this segment."
 	}
 	if stop < len(matches) {
-		put(out, "nextOffset", stop)
+		put(out, "nextOffset", moejs.Int(int64(stop)))
 		hint += " Page within this segment with help.search(query, nextOffset, cursor)."
 	}
 	if index.next != "" {
-		put(out, "nextCursor", index.next)
+		put(out, "nextCursor", strVal(index.next))
 		hint += " After the last page, continue with help.search(query, 0, nextCursor). Restart after catalog changes."
 	}
 	if index.offline {
@@ -229,11 +233,11 @@ func searchPage(vm *goja.Runtime, index catalogIndex, query string, offset int) 
 	if index.incomplete {
 		hint += " A source directory is incomplete. Index limits may omit operations. For MCP, check the module's tools() result directly."
 	}
-	put(out, "hint", hint)
-	return out
+	put(out, "hint", strVal(hint))
+	return objVal(out)
 }
 
-func (r *Runtime) describeCapability(js goja.String, id string) (string, bool) {
+func (r *Runtime) describeCapability(js *moejsengine.String, id string) (string, bool) {
 	if len(id) > 386 || !strings.Contains(id, ":") || hasLoneSurrogate(js, id) {
 		return "", false
 	}

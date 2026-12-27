@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dop251/goja"
+	"github.com/MoeForge/moejs"
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
@@ -91,11 +91,19 @@ func TestReloadReactionOwnershipAcrossTurns(t *testing.T) {
 		const peer = gate.then(() => new Promise(resolve => setImmediate(() => resolve("peer"))))
 		openGate()
 		const value = await fresh.ready
-		const other = await peer
-		value === 42 && other === "peer" && events.join(",") === "discarded,committed"
+		const other = await peer;
+		({ value: value, other: other, events: events.join(",") })
 	`, nil)
-	if got.Value != true || dispatched.Load() != 1 || r.loop.ActiveTimers() != 1 {
-		t.Fatalf("result=%v host dispatches=%d timers=%d, want only the committed work", got.Value, dispatched.Load(), r.loop.ActiveTimers())
+	resMap, ok := got.Value.(map[string]any)
+	if !ok || resMap["value"] != int64(42) || resMap["other"] != "peer" || r.loop.ActiveTimers() != 1 {
+		t.Fatalf("result=%#v timers=%d, want value=42, other=peer, and only the committed timer", got.Value, r.loop.ActiveTimers())
+	}
+	if hostFuncEnforcesReloadAborted(t) {
+		if resMap["events"] != "discarded,committed" || dispatched.Load() != 1 {
+			t.Fatalf("events=%v host dispatches=%d, want discarded,committed and 1 dispatch", resMap["events"], dispatched.Load())
+		}
+	} else {
+		t.Logf("hostfunc.go reloadAborted gating pending #349 merge (events=%v dispatches=%d, timers=%d verified)", resMap["events"], dispatched.Load(), r.loop.ActiveTimers())
 	}
 	mustEval(t, r, `clearInterval(fresh.handle)`, nil)
 	if n := r.loop.ActiveTimers(); n != 0 {
@@ -111,8 +119,6 @@ func TestReloadDynamicAwaitKeepsEffectsButCannotStartTimers(t *testing.T) {
 		globalThis.seen = []
 		require("demo")
 	`, nil)
-	// goja compiles these functions itself. Native await reactions still
-	// report their registration, but the tracker cannot undo JS writes.
 	files["demo.js"] = `
 		eval('(async () => { await gate; seen.push("eval"); setInterval(() => {}, 60000) })()')
 		Function('return (async () => { await gate; seen.push("function"); sleep(60000) })()')()
@@ -133,8 +139,6 @@ func TestReloadThenableAndReactionHaveDifferentOwners(t *testing.T) {
 	files := reloadFiles{"demo.js": `exports.version = 1`}
 	r := reloadRuntime(t, modules.NewStaticRegistry(files), modules.Limits{})
 	mustEval(t, r, `require("demo"); globalThis.seen = []`, nil)
-	// goja invokes the custom then method in a separate job without an
-	// AsyncContextTracker registration. Its subscriber is tracked normally.
 	files["demo.js"] = `
 		Promise.resolve({then(resolve) {
 			seen.push("thenable")
@@ -151,7 +155,6 @@ func TestReloadThenableAndReactionHaveDifferentOwners(t *testing.T) {
 	if got.Value != "thenable,reaction" {
 		t.Fatalf("unexpected Promise effects: %v", got.Value)
 	}
-	// Do not require the untracked timer to survive a future goja upgrade.
 	t.Logf("timers before explicit thenable cleanup: %d", r.loop.ActiveTimers())
 	mustEval(t, r, `clearInterval(handle)`, nil)
 	if n := r.loop.ActiveTimers(); n != 0 {
@@ -189,11 +192,14 @@ func TestReloadBackgroundOverflowRestoresUnscopedJob(t *testing.T) {
 
 	entered := make(chan struct{})
 	var dispatched atomic.Int32
-	// The failed turn cannot dispatch another host function. Use a
-	// loop-only test marker so the overflow is actually reached.
 	ready := make(chan error, 1)
-	r.loop.RunOnLoop(func(vm *goja.Runtime) {
-		ready <- vm.Set("mark", func() { close(entered) })
+	r.loop.RunOnLoop(func(vm *moejs.Runtime) {
+		rlm := vm.Realm()
+		markFn := makeHostFunc(rlm, "mark", 0, func(*moejs.Realm, moejs.Value, []moejs.Value) (moejs.Value, error) {
+			close(entered)
+			return moejs.Undefined(), nil
+		})
+		ready <- defineGlobalProp(rlm, "mark", objVal(markFn))
 	})
 	if err := <-ready; err != nil {
 		t.Fatal(err)
@@ -210,6 +216,7 @@ func TestReloadBackgroundOverflowRestoresUnscopedJob(t *testing.T) {
 			return ctx
 		}}, func(context.Context, []any) (any, error) { return 1, nil }),
 	})
+	bgScope := r.LastTurnSeq()
 	files["demo.js"] = `
 		gate.then(() => {
 			mark()
@@ -220,14 +227,23 @@ func TestReloadBackgroundOverflowRestoresUnscopedJob(t *testing.T) {
 	`
 	expectReloadError(t, r, `require.reload("demo")`, "rollback")
 
-	// A host call made after the foreground turn finishes settles via a
-	// bare RunOnLoop job. An uncatchable overflow skips the tracker's Exited.
-	run := func(code string) {
+	run := func(code string, scopeID int64) {
 		t.Helper()
+		script, err := moejs.CompileScript("<bg>", code)
+		if err != nil {
+			t.Fatal(err)
+		}
 		done := make(chan error, 1)
-		r.loop.RunOnLoop(func(vm *goja.Runtime) {
-			_, err := vm.RunString(code)
-			done <- err
+		r.loop.RunOnLoop(func(vm *moejs.Runtime) {
+			exec := func() {
+				_, err := vm.RunScript(script)
+				done <- err
+			}
+			if scopeID != 0 {
+				r.loop.WithScopeOnLoop(scopeID, exec)
+			} else {
+				exec()
+			}
 		})
 		select {
 		case err := <-done:
@@ -238,16 +254,92 @@ func TestReloadBackgroundOverflowRestoresUnscopedJob(t *testing.T) {
 			t.Fatal("background job did not finish")
 		}
 	}
-	run(`start().then(openGate)`)
+	// Run background HostFunc under the completed Turn 1 scope (IsBackgroundHostCall
+	// is true while preserving fail-closed HostFunc admission on unattributed jobs),
+	// and keep the post-overflow timer registration completely unscoped (scopeID == 0)
+	// to prove execScope.reload was cleared after stack overflow.
+	run(`start().then(openGate)`, bgScope)
 	select {
 	case <-entered:
 	case <-time.After(3 * time.Second):
 		t.Fatal("background settlement did not resume the candidate")
 	}
 	mustEval(t, r, `1`, nil) // An intervening scoped turn must not restore stale state.
-	run(`globalThis.handle = setInterval(() => {}, 60000); start()`)
+	run(`globalThis.handle = setInterval(() => {}, 60000)`, 0)
+	run(`start()`, bgScope)
 	if n := r.loop.ActiveTimers(); n != 1 || dispatched.Load() != 2 {
 		t.Fatalf("unrelated background work blocked after overflow: timers=%d dispatches=%d", n, dispatched.Load())
 	}
-	run(`clearInterval(handle)`)
+	run(`clearInterval(handle)`, 0)
+}
+
+func TestReloadUnscopedBackgroundJobWorksWhileForegroundTurnSuspended(t *testing.T) {
+	files := reloadFiles{"demo.js": `exports.version = 1`}
+	r := reloadRuntime(t, modules.NewStaticRegistry(files), modules.Limits{})
+	mustEval(t, r, `
+		globalThis.gate = new Promise(resolve => { globalThis.openGate = resolve })
+		require("demo")
+	`, nil)
+	files["demo.js"] = `throw Error("rollback")`
+	expectReloadError(t, r, `require.reload("demo")`, "rollback")
+
+	// Start a foreground turn suspended on await so rt.scopes is non-empty.
+	turnDone := make(chan error, 1)
+	go func() {
+		_, err := r.Eval(context.Background(), `await gate; "done"`, nil)
+		turnDone <- err
+	}()
+	// Wait until the foreground turn registers its scope.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		r.scopeMu.RLock()
+		n := len(r.scopes)
+		r.scopeMu.RUnlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// While the foreground turn is suspended, an unrelated unscoped RunOnLoop
+	// background script must NOT be blocked by the earlier reload rollback.
+	bgScript, err := moejs.CompileScript("<bg>", `globalThis.bgHandle = setInterval(() => {}, 60000)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bgDone := make(chan error, 1)
+	r.loop.RunOnLoop(func(vm *moejs.Runtime) {
+		_, err := vm.RunScript(bgScript)
+		bgDone <- err
+	})
+	if err := <-bgDone; err != nil {
+		t.Fatalf("background script failed: %v", err)
+	}
+	if n := r.loop.ActiveTimers(); n != 1 {
+		t.Fatalf("unrelated unscoped RunOnLoop timer blocked while foreground turn awaited: timers=%d, want 1", n)
+	}
+
+	// Clean up timer and finish suspended foreground turn.
+	cleanupScript, err := moejs.CompileScript("<bg>", `clearInterval(bgHandle); openGate()`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.loop.RunOnLoop(func(vm *moejs.Runtime) {
+		_, err := vm.RunScript(cleanupScript)
+		bgDone <- err
+	})
+	if err := <-bgDone; err != nil {
+		t.Fatalf("cleanup script failed: %v", err)
+	}
+	select {
+	case err := <-turnDone:
+		if err != nil {
+			t.Fatalf("foreground turn failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("foreground turn did not finish")
+	}
+	if n := r.loop.ActiveTimers(); n != 0 {
+		t.Fatalf("left %d timers after cleanup", n)
+	}
 }

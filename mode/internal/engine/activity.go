@@ -52,6 +52,10 @@ func (l *EventLoop) beginHostCall(scope int64) bool {
 	return true
 }
 
+func (l *EventLoop) endHostCall(scope int64) {
+	l.finishHostCall(scope, true)
+}
+
 func (l *EventLoop) finishHostCall(scope int64, delivered bool) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()

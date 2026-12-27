@@ -9,12 +9,25 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/dop251/goja"
+	"github.com/MoeForge/moejs"
 )
 
+func mustRunScript(t testing.TB, vm *moejs.Runtime, src string) moejs.Value {
+	t.Helper()
+	sc, err := moejs.CompileScript("<test>", src)
+	if err != nil {
+		t.Fatalf("CompileScript(%q): %v", src, err)
+	}
+	v, err := vm.RunScript(sc)
+	if err != nil {
+		t.Fatalf("RunScript(%q): %v", src, err)
+	}
+	return v
+}
+
 func TestResultExactEncodedLimit(t *testing.T) {
-	vm := goja.New()
-	r := &Runtime{objectProto: vm.NewObject().Prototype()}
+	vm := moejs.NewRuntime(moejs.Options{MutableIntrinsics: true})
+	r := &Runtime{objectProto: vm.Realm().ObjectPrototype}
 	texts := []string{"simple", "中文😀", "<>&", "a\"\\b", "\u2028\u2029", "\n\t\r\b\f", string(utf8.RuneError)}
 	for i := 0; i < 32; i++ {
 		texts = append(texts, string(rune(i)))
@@ -28,10 +41,7 @@ func TestResultExactEncodedLimit(t *testing.T) {
 		// whose encoding/json format can differ from strconv 'g'.
 		for _, number := range []string{"123", "1e-5", "1e20", "1e-8", "-0.03251"} {
 			src := fmt.Sprintf(`({data:[{[%s]:%s},true,false,null,%s]})`, key, key, number)
-			js, err := vm.RunString(src)
-			if err != nil {
-				t.Fatal(err)
-			}
+			js := mustRunScript(t, vm, src)
 			r.maxResultBytes = 2048
 			full := r.buildResult(vm, js)
 			raw, err := json.Marshal(full.Value)
@@ -56,12 +66,9 @@ func TestResultExactEncodedLimit(t *testing.T) {
 }
 
 func TestResultRedactionPartialRename(t *testing.T) {
-	vm := goja.New()
-	value, err := vm.RunString(`({a:["s1"],"a [2]":2, nested:{s1:"s1",s2:"ok"},s1:3,s2:4,s3:5})`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := &Runtime{objectProto: vm.NewObject().Prototype()}
+	vm := moejs.NewRuntime(moejs.Options{MutableIntrinsics: true})
+	value := mustRunScript(t, vm, `({a:["s1"],"a [2]":2, nested:{s1:"s1",s2:"ok"},s1:3,s2:4,s3:5})`)
+	r := &Runtime{objectProto: vm.Realm().ObjectPrototype}
 	r.redact = func(s string) string {
 		if strings.HasPrefix(s, "s") {
 			return "a"
@@ -82,13 +89,10 @@ func TestResultRedactionPartialRename(t *testing.T) {
 }
 
 func TestResultRedactionExpandsBeyondLimit(t *testing.T) {
-	vm := goja.New()
+	vm := moejs.NewRuntime(moejs.Options{MutableIntrinsics: true})
 	for _, code := range []string{`["v"]`, `({v:1})`, `({foo:["v"]})`} {
-		js, err := vm.RunString(code)
-		if err != nil {
-			t.Fatal(err)
-		}
-		r := &Runtime{objectProto: vm.NewObject().Prototype(), maxResultBytes: 24,
+		js := mustRunScript(t, vm, code)
+		r := &Runtime{objectProto: vm.Realm().ObjectPrototype, maxResultBytes: 24,
 			redact: func(s string) string {
 				if s == "v" {
 					return strings.Repeat("汉", 20)

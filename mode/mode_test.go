@@ -68,18 +68,20 @@ func TestMode_TwoTurnAndBoundary(t *testing.T) {
 		t.Fatalf("expected mode.ErrClosed, got %v", err)
 	}
 
-	// Ensure exported Session methods expose no goja types.
+	// Ensure exported Session methods expose no JS engine types.
 	st := reflect.TypeOf(sess)
 	for i := range st.NumMethod() {
 		m := st.Method(i)
 		for j := range m.Type.NumIn() {
-			if strings.Contains(m.Type.In(j).String(), "goja") {
-				t.Fatalf("method %s input %d exposes goja type: %s", m.Name, j, m.Type.In(j))
+			s := m.Type.In(j).String()
+			if strings.Contains(s, "goja") || strings.Contains(s, "moejs") || strings.Contains(s, "moego") {
+				t.Fatalf("method %s input %d exposes JS engine type: %s", m.Name, j, s)
 			}
 		}
 		for j := range m.Type.NumOut() {
-			if strings.Contains(m.Type.Out(j).String(), "goja") {
-				t.Fatalf("method %s output %d exposes goja type: %s", m.Name, j, m.Type.Out(j))
+			s := m.Type.Out(j).String()
+			if strings.Contains(s, "goja") || strings.Contains(s, "moejs") || strings.Contains(s, "moego") {
+				t.Fatalf("method %s output %d exposes JS engine type: %s", m.Name, j, s)
 			}
 		}
 	}

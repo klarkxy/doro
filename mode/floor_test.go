@@ -71,7 +71,7 @@ func TestMode_FloorStackPublicAPIAndZeroGojaBoundary(t *testing.T) {
 		t.Fatalf("expected 4 TurnEvents (2 starts + 2 ends), got %d: %+v", evtCount, events)
 	}
 
-	// Verify sentinel errors and exported floor stack methods expose zero goja types.
+	// Verify sentinel errors and exported floor stack methods expose zero JS engine types.
 	if mode.ErrAskCycle == nil || mode.ErrMaxFloorDepth == nil || errors.Is(mode.ErrAskCycle, mode.ErrMaxFloorDepth) {
 		t.Fatalf("sentinel errors malformed")
 	}
@@ -82,8 +82,9 @@ func TestMode_FloorStackPublicAPIAndZeroGojaBoundary(t *testing.T) {
 		(*mode.Session).InterruptTop,
 		(*mode.Session).InterruptAll,
 	} {
-		if ft := reflect.TypeOf(fn); strings.Contains(ft.String(), "goja") {
-			t.Fatalf("exported mode API exposes goja type: %s", ft)
+		ft := reflect.TypeOf(fn).String()
+		if strings.Contains(ft, "goja") || strings.Contains(ft, "moejs") || strings.Contains(ft, "moego") {
+			t.Fatalf("exported mode API exposes JS engine type: %s", ft)
 		}
 	}
 }

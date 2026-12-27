@@ -2,13 +2,13 @@ package engine
 
 import (
 	"math"
-	"reflect"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
 	"weak"
 
-	"github.com/dop251/goja"
+	"github.com/MoeForge/moejs"
+	moejsengine "github.com/MoeForge/moejs/engine"
 )
 
 // PreviewCoverage describes samples of the top-level JS value, not upstream
@@ -76,50 +76,36 @@ func fitPreview(s string, maxBytes int) (string, bool) {
 	return takeJSONText(s, room-len(ellipsis), false) + ellipsis, true
 }
 
-func utf16Units(s string) int64 {
-	var units int64
-	for _, r := range s {
-		units += int64(utf16.RuneLen(r))
-	}
-	return units
-}
-
-// Keep one count for consecutive returns without owning the import. A
-// background callback can delete both history bindings between turns.
+// Keep one weak count for consecutive returns without owning the string.
+// A background callback can delete both history bindings between turns.
 type importedPreviewLength struct {
-	identity weak.Pointer[byte]
+	identity weak.Pointer[moejsengine.String]
 	units    int64
 }
 
-// Goja's pointer-backed import type is private. Use its address only for
-// identity, never dereference it or keep a numeric address across GC.
-func importedStringIdentity(v goja.Value) *byte {
-	return (*byte)(reflect.ValueOf(v).UnsafePointer())
-}
-
-func (r *Runtime) rememberPreviewLength(v goja.Value, res ExecResult) {
+func (r *Runtime) rememberPreviewLength(v moejs.Value, res ExecResult) {
 	r.lastPreviewLength = importedPreviewLength{}
-	if res.ResultRef != "" && res.Coverage.Kind == "string" && reflect.TypeOf(v) == r.hostStringType &&
-		r.hostStringType.Kind() == reflect.Pointer {
+	if res.ResultRef != "" && res.Coverage.Kind == "string" && v.IsString() {
 		r.lastPreviewLength = importedPreviewLength{
-			identity: weak.Make(importedStringIdentity(v)),
+			identity: weak.Make(v.AsString()),
 			units:    res.Coverage.Total,
 		}
 	}
 }
 
-func (r *Runtime) importedPreviewUnits(js goja.String, scope *evalScope) (int64, bool) {
-	if key := r.lastPreviewLength.identity.Value(); key != nil && key == importedStringIdentity(js) {
+func (r *Runtime) importedPreviewUnits(js *moejsengine.String, scope *evalScope) (int64, bool) {
+	if js == nil {
+		return 0, false
+	}
+	if key := r.lastPreviewLength.identity.Value(); key != nil && key == js {
 		return r.lastPreviewLength.units, true
 	}
-	// Once JS has inspected a Go import, Goja has cached its length and
-	// no longer serves its original lazy UTF-8 reader.
-	if _, lazy := js.Reader().(*strings.Reader); !lazy {
-		return int64(js.Length()), true
+	if r.previewCanceled(scope) {
+		return 0, false
 	}
-	return countImportedUnits(js.String(), func() bool {
-		return r.closed.Load() || scope.previewCanceled()
-	})
+	// MoeJS strings (ASCII, UTF-16, rope, and lazy host strings) store their
+	// exact UTF-16 code unit length in O(1) without decoding or flattening.
+	return int64(js.Len()), true
 }
 
 func (r *Runtime) previewScope() *evalScope {
@@ -139,47 +125,43 @@ func (r *Runtime) previewCanceled(scope *evalScope) bool {
 	return r.closed.Load() || scope.previewCanceled()
 }
 
-// Goja interrupts cannot stop Go code. Check at rune boundaries so a
-// multi-byte character crossing a checkpoint is always counted exactly once.
+// countImportedUnits counts UTF-16 code units with periodic cancellation checkpoints.
 func countImportedUnits(s string, canceled func() bool) (int64, bool) {
 	const chunkBytes = 32 << 10
 	var units int64
 	next := 0
 	for i, ch := range s {
 		if i >= next {
-			if canceled() {
+			if canceled != nil && canceled() {
 				return 0, false
 			}
 			next = i + chunkBytes
 		}
-		units += int64(utf16.RuneLen(ch))
+		if ch >= 0x10000 {
+			units += 2
+		} else {
+			units++
+		}
 	}
 	return units, true
 }
 
 type stringWindow struct {
-	total           int64 // -1 defers imported UTF-8 length accounting to top-level results
+	total           int64
 	whole, redacted bool
 }
 
 // stringEdges returns safe text before the caller applies the display budget.
 // Overlapping windows are one bounded field. Opaque redactors must also see a
 // whole field: bound the extra work and suppress larger unverifiable samples.
-func (r *Runtime) stringEdges(js goja.String, limit int, scope *evalScope) (first, last string, w stringWindow) {
-	var n int
-	if reflect.TypeOf(js) == r.hostStringType {
-		n = len(js.String())
-		w.total = -1
-	} else {
-		// Native ASCII and UTF-16 strings already know their JS length.
-		n = js.Length()
-		w.total = int64(n)
-	}
+func (r *Runtime) stringEdges(js *moejsengine.String, limit int, scope *evalScope) (first, last string, w stringWindow) {
+	n := js.Len()
+	w.total = int64(n)
 	opaque := r.redact != nil && r.redactPreviewEdge == nil
 	// Allow one extra code unit per edge for straddling surrogate pairs.
 	if n <= limit || n-limit-2 <= limit || opaque && n <= DefaultMaxResultBytes {
 		w.whole = true
-		s := js.String()
+		s := js.GoString()
 		if r.redact != nil {
 			masked := r.redact(s)
 			w.redacted = masked != s
@@ -191,20 +173,18 @@ func (r *Runtime) stringEdges(js goja.String, limit int, scope *evalScope) (firs
 		w.redacted = true
 		return "", "", w
 	}
-	if hasDirectString(js, r.hostStringType) {
-		s := js.String()
-		first = s[:previewByteCut(s, limit, false)]
-		last = s[previewByteCut(s, n-limit, true):]
-	} else {
-		end, start := limit, n-limit
-		if utf16.IsSurrogate(rune(js.CharAt(end - 1))) {
-			end++
-		}
-		if utf16.IsSurrogate(rune(js.CharAt(start))) {
-			start--
-		}
-		first, last = js.Substring(0, end).String(), js.Substring(start, n).String()
+	end, start := limit, n-limit
+	firstSub := js.Substring(0, end)
+	if firstSub.Len() > 0 && isHighSurrogate(firstSub.At(firstSub.Len()-1)) && end < n {
+		end++
+		firstSub = js.Substring(0, end)
 	}
+	lastSub := js.Substring(start, n)
+	if lastSub.Len() > 0 && isLowSurrogate(lastSub.At(0)) && start > 0 {
+		start--
+		lastSub = js.Substring(start, n)
+	}
+	first, last = firstSub.GoString(), lastSub.GoString()
 	if r.redact != nil {
 		var a, b bool
 		first, a = r.redactPreviewEdge(first, false)
@@ -232,8 +212,7 @@ func previewByteCut(s string, cut int, tail bool) int {
 	return cut
 }
 
-// Match Goja's decoding of host strings, one U+FFFD per invalid byte.
-// Repair only the bounded display text, after raw redaction and budgeting.
+// Repair any invalid UTF-8 bytes to U+FFFD for safe JSON egress.
 func previewUTF8(s string) string {
 	if utf8.ValidString(s) {
 		return s
@@ -243,48 +222,51 @@ func previewUTF8(s string) string {
 
 // Go replaces unpaired UTF-16 surrogates with U+FFFD. Keep only the part
 // of each displayed edge that a JS slice can reproduce, including genuine
-// U+FFFD characters. Call this only on native UTF-16 values.
-func reproducibleEdge(js goja.String, text string, tail bool) string {
+// U+FFFD characters.
+func reproducibleEdge(js *moejsengine.String, text string, tail bool) string {
 	if !strings.ContainsRune(text, utf8.RuneError) {
 		return text
 	}
-	offset := 0
-	if tail {
-		offset = js.Length() - int(utf16Units(text))
+	units := int(utf16Units(text))
+	if units == 0 || units > js.Len() {
+		return text
 	}
+	var sub *moejsengine.String
+	if tail {
+		sub = js.Substring(js.Len()-units, js.Len())
+	} else {
+		sub = js.Substring(0, units)
+	}
+	offset := 0
 	start := 0
 	for i, ch := range text {
-		if ch == utf8.RuneError && utf16.IsSurrogate(rune(js.CharAt(offset))) {
+		if ch == utf8.RuneError && offset < sub.Len() && utf16.IsSurrogate(rune(sub.At(offset))) {
 			if !tail {
 				return text[:i]
 			}
 			start = i + utf8.RuneLen(ch)
 		}
-		offset += utf16.RuneLen(ch)
+		if ch >= 0x10000 {
+			offset += 2
+		} else {
+			offset++
+		}
 	}
 	return text[start:]
 }
 
-func (r *Runtime) textPreview(js goja.String, maxBytes int, scope *evalScope) ExecResult {
+func (r *Runtime) textPreview(js *moejsengine.String, maxBytes int, scope *evalScope) ExecResult {
 	lookahead := min(maxBytes, math.MaxInt-previewRedactSlackBytes) + previewRedactSlackBytes
 	first, last, w := r.stringEdges(js, lookahead, scope)
 	if r.previewCanceled(scope) {
 		return ExecResult{}
-	}
-	if w.total < 0 {
-		var ok bool
-		w.total, ok = r.importedPreviewUnits(js, scope)
-		if !ok {
-			// sendResult discards aborted scopes before publishing history.
-			return ExecResult{}
-		}
 	}
 	return r.fitTextPreview(js, maxBytes, first, last, w)
 }
 
 // fitTextPreview budgets already redacted text. Only unmodified samples
 // need the original JS value to check for unpaired surrogates.
-func (r *Runtime) fitTextPreview(js goja.String, maxBytes int, first, last string, w stringWindow) ExecResult {
+func (r *Runtime) fitTextPreview(js *moejsengine.String, maxBytes int, first, last string, w stringWindow) ExecResult {
 	c := PreviewCoverage{Kind: "string", Total: w.total, Redacted: w.redacted}
 	room := maxBytes - 2
 	if w.whole && w.redacted && len(takeJSONText(first, room, false)) == len(first) {
@@ -301,7 +283,7 @@ func (r *Runtime) fitTextPreview(js goja.String, maxBytes int, first, last strin
 	room -= len(marker)
 	first = takeJSONText(first, (room+1)/2, false)
 	last = takeJSONText(last, room/2, true)
-	if !c.Redacted && !hasDirectString(js, r.hostStringType) {
+	if !c.Redacted && js != nil {
 		first = reproducibleEdge(js, first, false)
 		last = reproducibleEdge(js, last, true)
 	}

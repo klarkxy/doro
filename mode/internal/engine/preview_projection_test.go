@@ -155,6 +155,10 @@ func TestSampledNumberIdentity(t *testing.T) {
 	if string(wire) != `[{"n":"mask"},{"n":13}]` {
 		t.Fatalf("changed getter value: %s", wire)
 	}
+	topNum := mustEval(t, r, `12`, nil)
+	if topNum.Preview || topNum.Value != "mask" {
+		t.Fatalf("top-level number in full JSON with SamplePreviews not redacted: %+v", topNum)
+	}
 }
 
 func TestSampledMixedCollectionNumbers(t *testing.T) {
@@ -196,7 +200,7 @@ func TestSampledWideReplacementKey(t *testing.T) {
 		got := mustEval(t, r, `const o={}; for(let i=0;i<220;i++)Object.defineProperty(o,"k"+i,{value:i,enumerable:`+enumerable+`});
 			o["\ufffd"]=7; o`, nil)
 		m, _ := got.Value.(map[string]any)
-		if got.Preview || m["�"] != int64(7) || (enumerable == "true" && len(m) != 221) {
+		if got.Preview || m["\ufffd"] != int64(7) || (enumerable == "true" && len(m) != 221) {
 			t.Fatalf("enumerable=%s preview=%v coverage=%+v fields=%d", enumerable, got.Preview, got.Coverage, len(m))
 		}
 	}

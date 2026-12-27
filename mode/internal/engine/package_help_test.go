@@ -422,7 +422,7 @@ func TestLoadedPackageHelpAvoidsDescriptorSetters(t *testing.T) {
 			globalThis.hits = 0;
 			require("number");
 			require("object");
-			const fields = ["value", "writable", "get", "set", "enumerable", "configurable"];
+			const fields = ["value", "writable", "enumerable", "configurable", "get", "set"];
 			const hook = Object.create(null);
 			hook.configurable = true;
 			hook.set = () => { hits++ };

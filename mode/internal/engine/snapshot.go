@@ -10,10 +10,11 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"weak"
 
-	"github.com/dop251/goja"
-	"github.com/dop251/goja/ast"
-	"github.com/dop251/goja/parser"
+	"github.com/MoeForge/moejs"
+	moejsengine "github.com/MoeForge/moejs/engine"
+	"github.com/MoeForge/moejs/syntax"
 )
 
 const (
@@ -57,7 +58,7 @@ type BindingSnapshot struct {
 	UnarchivedReason string `json:"unarchived_reason,omitempty"`
 }
 
-// --- Top-level slots Snapshot & Restore API (for #91 Cold Archive) ---
+// --- Top-level slots Snapshot & Restore API (Cold Archive) ---
 
 // InspectBindings inspects all top-level user bindings in the runtime's slots table
 // strictly read-only without executing JS getters or Proxy traps, enforcing per-binding
@@ -76,7 +77,7 @@ func (r *Runtime) InspectBindings(opts SnapshotOptions) ([]BindingSnapshot, erro
 		err   error
 	}
 	done := make(chan snapRes, 1)
-	ok := r.loop.RunOnLoop(func(vm *goja.Runtime) {
+	ok := r.loop.RunOnLoop(func(vm *moejs.Runtime) {
 		defer func() {
 			if rec := recover(); rec != nil {
 				if r.closed.Load() || r.loop.IsClosing() {
@@ -113,7 +114,7 @@ func (r *Runtime) InspectBindings(opts SnapshotOptions) ([]BindingSnapshot, erro
 	}
 }
 
-func (r *Runtime) inspectBindingsOnLoop(vm *goja.Runtime, opts SnapshotOptions) ([]BindingSnapshot, error) {
+func (r *Runtime) inspectBindingsOnLoop(vm *moejs.Runtime, opts SnapshotOptions) ([]BindingSnapshot, error) {
 	slots, err := r.listSlotsOnLoop(vm)
 	if err != nil {
 		return nil, fmt.Errorf("enumerate window slots: %w", err)
@@ -133,11 +134,59 @@ func (r *Runtime) inspectBindingsOnLoop(vm *goja.Runtime, opts SnapshotOptions) 
 	return out, nil
 }
 
-func (r *Runtime) snapshotSlotOnLoop(vm *goja.Runtime, s slotEntry, opts SnapshotOptions, totalUsed *int) BindingSnapshot {
+func (r *Runtime) snapshotTypeSummary(vm *moejs.Runtime, v moejs.Value) string {
+	switch v.Type() {
+	case moejsengine.TypeUndefined, moejsengine.TypeHole:
+		return "undefined"
+	case moejsengine.TypeNull:
+		return "null"
+	case moejsengine.TypeBigInt:
+		return "bigint"
+	case moejsengine.TypeSymbol:
+		return "symbol"
+	case moejsengine.TypeString:
+		return "string"
+	case moejsengine.TypeNumber:
+		return "number"
+	case moejsengine.TypeBoolean:
+		return "boolean"
+	case moejsengine.TypeObject:
+		obj := v.AsObject()
+		if isJSProxy(obj) {
+			return "proxy"
+		}
+		if obj.IsCallable() {
+			if r.isHostHandle(obj) {
+				return "host_function"
+			}
+			return "function"
+		}
+		switch obj.Class() {
+		case moejsengine.ClassPromise:
+			return "promise"
+		case moejsengine.ClassArray:
+			if n, ok := r.safeArrayLength(vm, obj); ok {
+				return fmt.Sprintf("array(%d)", n)
+			}
+			return "array"
+		case moejsengine.ClassObject:
+			if _, total, ok := r.safeOwnPropKeys(vm, obj, 1); ok {
+				return fmt.Sprintf("object(%d keys)", total)
+			}
+			return "object"
+		default:
+			return strings.ToLower(obj.ClassName())
+		}
+	default:
+		return "unknown"
+	}
+}
+
+func (r *Runtime) snapshotSlotOnLoop(vm *moejs.Runtime, s slotEntry, opts SnapshotOptions, totalUsed *int) BindingSnapshot {
 	base := BindingSnapshot{
 		Name:        s.name,
 		IsConst:     s.isConst,
-		TypeSummary: r.safeTypeSummary(vm, s.value),
+		TypeSummary: r.snapshotTypeSummary(vm, s.value),
 	}
 
 	if !isValidJSIdentifier(s.name) {
@@ -168,7 +217,7 @@ func (r *Runtime) snapshotSlotOnLoop(vm *goja.Runtime, s slotEntry, opts Snapsho
 		varCap:   varBudget,
 		totalCap: remaining,
 		maxDepth: maxDepth,
-		visiting: make(map[*goja.Object]struct{}),
+		visiting: make(map[*moejs.Object]struct{}),
 	}
 	goVal, reason := st.convert(s.value, 0)
 	if reason != "" {
@@ -199,13 +248,13 @@ func (r *Runtime) snapshotSlotOnLoop(vm *goja.Runtime, s slotEntry, opts Snapsho
 
 type snapshotConvertState struct {
 	rt        *Runtime
-	vm        *goja.Runtime
+	vm        *moejs.Runtime
 	maxBytes  int
 	varCap    int
 	totalCap  int
 	maxDepth  int
 	usedBytes int
-	visiting  map[*goja.Object]struct{}
+	visiting  map[*moejs.Object]struct{}
 }
 
 func (s *snapshotConvertState) addBytes(n int) string {
@@ -219,28 +268,25 @@ func (s *snapshotConvertState) addBytes(n int) string {
 	return ""
 }
 
-func (s *snapshotConvertState) convert(v goja.Value, depth int) (any, string) {
-	if v == nil || goja.IsUndefined(v) {
+func (s *snapshotConvertState) convert(v moejs.Value, depth int) (any, string) {
+	switch v.Type() {
+	case moejsengine.TypeUndefined, moejsengine.TypeHole:
 		return nil, "undefined"
-	}
-	if goja.IsNull(v) {
+	case moejsengine.TypeNull:
 		if r := s.addBytes(4); r != "" {
 			return nil, r
 		}
 		return nil, ""
-	}
-	if goja.IsBigInt(v) {
+	case moejsengine.TypeBigInt:
 		return nil, "bigint"
-	}
-	if _, ok := v.(*goja.Symbol); ok {
+	case moejsengine.TypeSymbol:
 		return nil, "symbol"
-	}
-	if obj, ok := v.(*goja.Object); ok {
-		return s.convertObject(obj, depth)
-	}
-	if js, ok := v.(goja.String); ok {
+	case moejsengine.TypeObject:
+		return s.convertObject(v.AsObject(), depth)
+	case moejsengine.TypeString:
+		js := v.AsString()
 		// Check the per-binding cap first: the exact size determines which cap wins.
-		str, fits := fitJSString(js, s.rt.importedStringType(s.vm), s.varCap-s.usedBytes-2)
+		str, fits := fitJSString(js, s.varCap-s.usedBytes-2)
 		if !fits {
 			return nil, "var_size_exceeded"
 		}
@@ -251,21 +297,18 @@ func (s *snapshotConvertState) convert(v goja.Value, depth int) (any, string) {
 			return nil, "lone_surrogate"
 		}
 		return str, ""
-	}
-	if goja.IsNumber(v) {
-		if goja.IsNaN(v) || goja.IsInfinity(v) {
+	case moejsengine.TypeNumber:
+		f := v.AsNumber()
+		if math.IsNaN(f) || math.IsInf(f, 0) {
 			return nil, "non_finite_number"
 		}
-		switch num := v.Export().(type) {
+		switch num := exportJSNumber(f).(type) {
 		case int64:
-			if r := s.addBytes(len(strconv.FormatInt(num, 10))); r != "" {
+			if r := s.addBytes(integerBytes(num)); r != "" {
 				return nil, r
 			}
 			return num, ""
 		case float64:
-			if math.IsNaN(num) || math.IsInf(num, 0) {
-				return nil, "non_finite_number"
-			}
 			encodedNum, err := json.Marshal(num)
 			if err != nil {
 				return nil, "non_finite_number"
@@ -277,8 +320,8 @@ func (s *snapshotConvertState) convert(v goja.Value, depth int) (any, string) {
 		default:
 			return nil, "non_finite_number"
 		}
-	}
-	if bv, ok := v.Export().(bool); ok {
+	case moejsengine.TypeBoolean:
+		bv := v.AsBool()
 		cost := 5
 		if bv {
 			cost = 4
@@ -287,23 +330,37 @@ func (s *snapshotConvertState) convert(v goja.Value, depth int) (any, string) {
 			return nil, r
 		}
 		return bv, ""
+	default:
+		return nil, "unsupported_type"
 	}
-	return nil, "unsupported_type"
+}
+
+func (r *Runtime) isHostHandle(obj *moejs.Object) bool {
+	if obj == nil || !obj.IsCallable() {
+		return false
+	}
+	if doc, ok := r.lookupHostDoc(obj); ok && !doc.Builtin {
+		return true
+	}
+	if doc, ok := r.nativeHostDocs[weak.Make(obj)]; ok && !doc.Builtin {
+		return true
+	}
+	return false
 }
 
 const maxInspectOwnKeys = 65536
 
-func (s *snapshotConvertState) convertObject(obj *goja.Object, depth int) (any, string) {
+func (s *snapshotConvertState) convertObject(obj *moejs.Object, depth int) (any, string) {
 	if isJSProxy(obj) {
 		return nil, "proxy"
 	}
-	if _, isFn := goja.AssertFunction(obj); isFn {
-		if doc, ok := s.rt.lookupHostDoc(obj); ok && !doc.Builtin {
+	if obj.IsCallable() {
+		if s.rt.isHostHandle(obj) {
 			return nil, "host_handle"
 		}
 		return nil, "function"
 	}
-	if et := obj.ExportType(); et != nil && et.String() == "*goja.Promise" {
+	if obj.Class() == moejsengine.ClassPromise {
 		return nil, "promise"
 	}
 	// Match validateJSONPayload's 1-based container depth (e.g. {} has depth 1).
@@ -311,8 +368,8 @@ func (s *snapshotConvertState) convertObject(obj *goja.Object, depth int) (any, 
 		return nil, "max_depth_exceeded"
 	}
 
-	switch obj.ClassName() {
-	case "Array":
+	switch obj.Class() {
+	case moejsengine.ClassArray:
 		if _, seen := s.visiting[obj]; seen {
 			return nil, "circular_reference"
 		}
@@ -363,8 +420,8 @@ func (s *snapshotConvertState) convertObject(obj *goja.Object, depth int) (any, 
 		}
 		return arr, ""
 
-	case "Object":
-		if !isPlainResultObject(obj, s.rt.objectProto) {
+	case moejsengine.ClassObject:
+		if !isPlainSnapshotObject(obj, s.rt.objectProto) {
 			return nil, "non_json_object"
 		}
 		if _, seen := s.visiting[obj]; seen {
@@ -388,11 +445,12 @@ func (s *snapshotConvertState) convertObject(obj *goja.Object, depth int) (any, 
 			return nil, "too_many_keys"
 		}
 
+		realm := s.vm.Realm()
 		out := make(map[string]any, min(len(names), 64))
 		written := 0
 		for _, key := range names {
 			k := key.name
-			info := s.rt.safeOwnPropDescKey(obj, key.raw)
+			info := s.rt.safeOwnPropDescKey(realm.KeyFromString(key.raw), obj)
 			if info.enumerable && hasLoneSurrogate(key.raw, k) {
 				return nil, "lone_surrogate"
 			}
@@ -463,9 +521,9 @@ func (r *Runtime) RestoreBindingWithGuard(ctx context.Context, name string, rawJ
 		return err
 	}
 
-	rawCopy := string(rawJSON)
+	rawCopy := append([]byte(nil), rawJSON...)
 	done := make(chan error, 1)
-	ok := r.loop.RunOnLoop(func(vm *goja.Runtime) {
+	ok := r.loop.RunOnLoop(func(vm *moejs.Runtime) {
 		defer func() {
 			if rec := recover(); rec != nil {
 				if r.closed.Load() || r.loop.IsClosing() {
@@ -489,11 +547,14 @@ func (r *Runtime) RestoreBindingWithGuard(ctx context.Context, name string, rawJ
 				return
 			}
 		}
-		if r.jsonParseFn == nil || r.restoreSlotFn == nil {
+		if r.restoreSlotFn == nil {
 			done <- errors.New("runtime slot restore helpers unavailable")
 			return
 		}
-		parsed, err := safeCallCallable(r.jsonParseFn, goja.Undefined(), vm.ToValue(rawCopy))
+		// Parse directly with MoeJS's native JSON parser so values match JS JSON.parse
+		// semantics (including preserving own "__proto__" keys and avoiding Go float64
+		// pre-rounding) without invoking any polluted Object.prototype setters.
+		parsed, err := vm.ParseJSON(rawCopy)
 		if err != nil {
 			if r.closed.Load() || r.loop.IsClosing() {
 				done <- ErrRuntimeClosed
@@ -507,7 +568,7 @@ func (r *Runtime) RestoreBindingWithGuard(ctx context.Context, name string, rawJ
 			return
 		}
 		// Re-check ctx and preWriteCheck immediately before mutating slots in case
-		// cancellation raced with JSON.parse.
+		// cancellation raced with JSON parsing.
 		if err := ctx.Err(); err != nil {
 			done <- err
 			return
@@ -518,7 +579,7 @@ func (r *Runtime) RestoreBindingWithGuard(ctx context.Context, name string, rawJ
 				return
 			}
 		}
-		if _, err := safeCallCallable(r.restoreSlotFn, goja.Undefined(), vm.ToValue(name), parsed, vm.ToValue(isConst)); err != nil {
+		if _, err := callObj(vm.Realm(), r.restoreSlotFn, moejs.Undefined(), strVal(name), parsed, moejs.Bool(isConst)); err != nil {
 			if r.closed.Load() || r.loop.IsClosing() {
 				done <- ErrRuntimeClosed
 				return
@@ -646,21 +707,18 @@ func isValidJSIdentifier(name string) bool {
 	if isReservedHistoryVarName(name) {
 		return false
 	}
-	prg, err := parser.ParseFile(nil, "", "async function _doro_id(){ let "+name+"=0; }", 0, parser.WithDisableSourceMaps)
-	if err != nil || prg == nil || len(prg.Body) != 1 {
+	s, err := syntax.ParseScript("<ident>", "async function _doro_id(){ let "+name+"=0; }", syntax.Options{})
+	if err != nil || s == nil || len(s.Body) != 1 {
 		return false
 	}
-	fnDecl, ok := prg.Body[0].(*ast.FunctionDeclaration)
-	if !ok || fnDecl.Function == nil || fnDecl.Function.Body == nil || len(fnDecl.Function.Body.List) != 1 {
+	fnDecl, ok := s.Body[0].(*syntax.FuncDecl)
+	if !ok || fnDecl.Func == nil || fnDecl.Func.Body == nil || len(fnDecl.Func.Body.Body) != 1 {
 		return false
 	}
-	decl, ok := fnDecl.Function.Body.List[0].(*ast.LexicalDeclaration)
-	if !ok || len(decl.List) != 1 {
+	vd, ok := fnDecl.Func.Body.Body[0].(*syntax.VarDecl)
+	if !ok || vd.Kind != syntax.DeclLet || len(vd.Decls) != 1 {
 		return false
 	}
-	ident, ok := decl.List[0].Target.(*ast.Identifier)
-	if !ok {
-		return false
-	}
-	return ident.Name.String() == name
+	id, ok := vd.Decls[0].Target.(*syntax.Ident)
+	return ok && id.Name == name
 }

@@ -90,7 +90,7 @@ func TestFileMisuseRecovery(t *testing.T) {
 			misuse(`await fs.read(path, {maxBytes: Promise.resolve(10)})`, "Promise", "await", `help("function:fs:read")`)
 			misuse(`await fs.read(path, {["/private/".repeat(500)]: Promise.resolve(10)})`, "arg[1]", "await")
 			misuse(`await fs.read(path, {get maxBytes() { throw Error("private") }})`, "arg[1]", "failed reading argument property")
-			misuse(`await fs.read(path, new Proxy({}, {ownKeys(){throw Error("private")}}))`, "arg[1]", "failed reading argument property")
+			misuse(`await fs.read(path, new Proxy({}, {ownKeys(){throw Error("private")}}))`, "arg[1]", `unsupported JS object type "Proxy"`)
 			check(`help("function:fs:read").includes("maxBytes")`, true)
 			misuse(`await fs.grep("a", {mode: "private"})`, "mode must be one of", `help("function:fs:grep")`)
 			misuse(`await fs.grep("[private", {regex: true})`, "invalid grep regex", `help("function:fs:grep")`)

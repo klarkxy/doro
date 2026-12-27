@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dop251/goja"
+	"github.com/MoeForge/moejs"
 )
 
 func TestPreviewRegExpEscapedSecrets(t *testing.T) {
@@ -41,13 +41,19 @@ func TestSampledRegExpExtractOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	parts := r.regexpParts
 	calls := 0
-	r.regexpParts = func(this goja.Value, args ...goja.Value) (goja.Value, error) {
-		calls++
-		return parts(this, args...)
+	if err := r.loop.RunSync(func(vm *moejs.Runtime) {
+		orig := r.regexpParts
+		r.regexpParts = makeHostFunc(vm.Realm(), "regexpPartsWrap", 1, func(rlm *moejs.Realm, this moejs.Value, args []moejs.Value) (moejs.Value, error) {
+			calls++
+			return callObj(rlm, orig, this, args...)
+		})
+	}); err != nil {
+		t.Fatal(err)
 	}
-	got := mustEval(t, r, `const re = new RegExp("/".repeat(12000)); [undefined, ...Array(16).fill(re)]`, nil)
+	// MoeJS follows ES2015+ EscapeRegExpPattern ("\/", 2 chars per slash), so 35,000
+	// slashes produce a 70,000-unit escaped source exceeding DefaultMaxResultBytes (65,536).
+	got := mustEval(t, r, `const re = new RegExp("/".repeat(35000)); [undefined, ...Array(16).fill(re)]`, nil)
 	if calls != 1 || !got.Truncated {
 		t.Fatalf("source extractions=%d truncated=%v", calls, got.Truncated)
 	}

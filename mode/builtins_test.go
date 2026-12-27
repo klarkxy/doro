@@ -84,8 +84,9 @@ func TestMode_WindowBuiltinsAndSlotsSnapshotZeroGojaBoundary(t *testing.T) {
 		(*mode.StaticRegistry).RegisterNativeWithDescription,
 		(*mode.StaticRegistry).ListAvailable,
 	} {
-		if ft := reflect.TypeOf(fn); strings.Contains(ft.String(), "goja") {
-			t.Fatalf("exported mode API exposes goja type: %s", ft)
+		ft := reflect.TypeOf(fn).String()
+		if strings.Contains(ft, "goja") || strings.Contains(ft, "moejs") || strings.Contains(ft, "moego") {
+			t.Fatalf("exported mode API exposes JS engine type: %s", ft)
 		}
 	}
 }

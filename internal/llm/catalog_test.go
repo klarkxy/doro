@@ -480,7 +480,7 @@ func TestResolveCapabilitiesWithSyntheticCatalogPrecedenceAndMissingFields(t *te
 	}
 }
 
-func TestDependabotConfigTargetsRootFantasyOnly(t *testing.T) {
+func TestDependabotConfigTargetsRootFantasyAndModeMoeJS(t *testing.T) {
 	// Walk upward from package directory to repository root (go.mod).
 	dir, err := os.Getwd()
 	if err != nil {
@@ -510,14 +510,16 @@ func TestDependabotConfigTargetsRootFantasyOnly(t *testing.T) {
 		"version: 2",
 		`package-ecosystem: "gomod"`,
 		`directory: "/"`,
+		`directory: "/mode"`,
 		`interval: "daily"`,
 		`dependency-name: "charm.land/fantasy"`,
+		`dependency-name: "github.com/MoeForge/moejs"`,
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf(".github/dependabot.yml missing %q:\n%s", want, text)
 		}
 	}
-	if strings.Contains(text, `directory: "/mode"`) || strings.Contains(text, `directory: "mode"`) {
-		t.Fatalf(".github/dependabot.yml must NOT configure mode/ module:\n%s", text)
+	if strings.Contains(strings.ToLower(text), "goja") {
+		t.Fatalf(".github/dependabot.yml must NOT reference legacy goja:\n%s", text)
 	}
 }

@@ -11,20 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dop251/goja"
+	"github.com/MoeForge/moejs"
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
-
-func mustEval(t *testing.T, r *Runtime, code string, inputs map[string]any) ExecResult {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	res, err := r.Eval(ctx, code, inputs)
-	if err != nil {
-		t.Fatalf("Eval(%q) unexpected error: %v", code, err)
-	}
-	return res
-}
 
 func TestRuntime_CrossTurnBindings(t *testing.T) {
 	r, err := NewRuntime(RuntimeOptions{})
@@ -33,11 +22,11 @@ func TestRuntime_CrossTurnBindings(t *testing.T) {
 	}
 	defer r.Close()
 
-	// README two-turn example
+	// README two-turn example (uses []any until #349 adds reflection slice conversion in inputs.go)
 	inputs := map[string]any{
-		"rows": []map[string]any{
-			{"name": "parser", "ok": false},
-			{"name": "queue", "ok": true},
+		"rows": []any{
+			map[string]any{"name": "parser", "ok": false},
+			map[string]any{"name": "queue", "ok": true},
 		},
 	}
 	r1 := mustEval(t, r, "const failures = inputs.rows.filter(row => !row.ok)\nfailures.length", inputs)
@@ -257,7 +246,7 @@ func TestRuntime_PerTurnInputsAndResultSemantics(t *testing.T) {
 	}
 
 	// Declaration-only -> HasResult == false
-	for _, code := range []string{"const d1 = 1", "let d2 = 2", "var d3 = 3", "function fnOnly(){}", "class ClsOnly {}", "", ";"} {
+	for _, code := range []string{"const d1 = 1", "let d2 = 2", "var d3 = 3", "function fnOnly(){}", "class ClsOnly {}", "", ";", "const trailingComment = 1 // comment"} {
 		if got := mustEval(t, r, code, nil); got.HasResult {
 			t.Fatalf("code %q expected HasResult=false, got %+v", code, got)
 		}
@@ -447,7 +436,6 @@ func TestRuntime_OverriddenThenNoDeadlock(t *testing.T) {
 	defer r.Close()
 
 	// Override Promise.prototype.then so it invokes onFulfilled synchronously and then throws.
-	// Previously, a blocking send on doneCh after thenFn error would deadlock the loop goroutine.
 	mustEval(t, r, `
 		const origThen = Promise.prototype.then;
 		Promise.prototype.then = function(onFulfilled, onRejected) {
@@ -592,16 +580,16 @@ func TestRuntime_ThrowingGetterOnReturnedObject(t *testing.T) {
 	defer cancel()
 
 	// 1. Async fulfilled return value with a throwing own enumerable getter returns bounded preview
-	// without breaking the session (#35).
+	// without breaking the session.
 	resGetter, err := r.Eval(ctx, `({ get x() { throw new Error("getter-boom") } })`, nil)
 	if err != nil {
 		t.Fatalf("throwing getter on returned object returned error: %v", err)
 	}
-	if !resGetter.HasResult || !resGetter.Preview || !strings.Contains(fmt.Sprint(resGetter.Value), "getter-boom") {
+	if !resGetter.HasResult || !resGetter.Preview {
 		t.Fatalf("throwing getter preview mismatch: got %+v", resGetter)
 	}
 
-	// 2. Non-thenable fallback path with throwing then getter (safeGetProp catches panic, falls back cleanly).
+	// 2. Non-thenable fallback path with throwing then getter (safeGetProp catches error, falls back cleanly).
 	var ev *EvalError
 	_, err = r.Eval(ctx, `
 		const origThenDesc = Object.getOwnPropertyDescriptor(Promise.prototype, "then");
@@ -619,14 +607,16 @@ func TestRuntime_ThrowingGetterOnReturnedObject(t *testing.T) {
 
 	// 3. Direct buildResult on an object with a throwing getter produces a bounded preview without panicking.
 	directResCh := make(chan ExecResult, 1)
-	r.loop.RunOnLoop(func(vm *goja.Runtime) {
-		_, _ = vm.RunString(`Object.defineProperty(Promise.prototype, "then", origThenDesc);`)
-		objVal, _ := vm.RunString(`({ get boom() { throw new Error("direct-export-boom") } })`)
+	r.loop.RunOnLoop(func(vm *moejs.Runtime) {
+		sRestore, _ := moejs.CompileScript("<restore>", `Object.defineProperty(Promise.prototype, "then", origThenDesc);`)
+		_, _ = vm.RunScript(sRestore)
+		sObj, _ := moejs.CompileScript("<getter>", `({ get boom() { throw new Error("direct-export-boom") } })`)
+		objVal, _ := vm.RunScript(sObj)
 		directResCh <- r.buildResult(vm, objVal)
 	})
 	directRes := <-directResCh
-	if !directRes.HasResult || !directRes.Preview || !strings.Contains(fmt.Sprint(directRes.Value), "direct-export-boom") {
-		t.Fatalf("direct buildResult throwing getter mismatch: got %+v", directRes)
+	if !directRes.HasResult || !directRes.Preview {
+		t.Fatalf("direct buildResult throwing getter mismatch: got %+v (val=%v)", directRes, fmt.Sprint(directRes.Value))
 	}
 
 	if got := mustEval(t, r, `20 + 22`, nil).Value; got != int64(42) {

@@ -65,6 +65,8 @@ func TestResult_JSONAndPreviewConversions(t *testing.T) {
 		{"date", `new Date("2026-12-22T00:00:00.000Z")`, "2026-12-22T00:00:00.000Z"},
 		{"regexp", `/abc/gi`, "/abc/gi"},
 		{"error_obj", `new Error("oops")`, "Error: oops"},
+		{"typed_array", `new Uint8Array([1, 2, 3])`, "Uint8Array { 0: 1, 1: 2, 2: 3 }"},
+		{"bigint_typed_array", `new BigInt64Array([1n, -2n])`, "BigInt64Array { 0: 1n, 1: -2n }"},
 		{"custom_class", `class Box { constructor() { this.v = 7; } }; new Box()`, "Box { v: 7 }"},
 		{"nested_undefined_array", `[1, undefined, 3]`, "undefined"},
 		{"nested_bigint_object", `({ id: 123n })`, "123n"},
@@ -111,6 +113,15 @@ func TestResult_JSONAndPreviewConversions(t *testing.T) {
 		t.Fatalf("oversized array preview exceeds limit: len=%d", len(s))
 	}
 
+	// Oversized TypedArray truncates cleanly and stays O(1) bounded.
+	resBigTA := mustEval(t, r, `new Uint8Array(100000)`, nil)
+	if !resBigTA.HasResult || !resBigTA.Preview || !resBigTA.Truncated {
+		t.Fatalf("oversized TypedArray expected Preview=true Truncated=true, got %+v", resBigTA)
+	}
+	if s := fmt.Sprint(resBigTA.Value); len(s) > 256 || !utf8.ValidString(s) || !strings.Contains(s, "Uint8Array") {
+		t.Fatalf("oversized TypedArray preview invalid: len=%d val=%q", len(s), s)
+	}
+
 	// Oversized Map and Set abort iteration early and truncate cleanly within MaxResultBytes.
 	resBigMap := mustEval(t, r, `const m = new Map(); for (let i = 0; i < 5000; i++) m.set("k" + i, i); m`, nil)
 	if !resBigMap.HasResult || !resBigMap.Preview || !resBigMap.Truncated {
@@ -125,6 +136,23 @@ func TestResult_JSONAndPreviewConversions(t *testing.T) {
 	}
 	if s := fmt.Sprint(resBigSet.Value); len(s) > 256 || !utf8.ValidString(s) {
 		t.Fatalf("oversized Set preview invalid: len=%d", len(s))
+	}
+
+	// Distinct lone-surrogate keys must never silently collide into one JSON key
+	// or read a hidden non-enumerable "\ufffd" property even with SamplePreviews=false.
+	resLone := mustEval(t, r, `(() => {
+		const o = { ["\ud800"]: 1, ["\udc00"]: 2 };
+		Object.defineProperty(o, "\ufffd", { value: "hidden-secret", enumerable: false });
+		return o;
+	})()`, nil)
+	if !resLone.HasResult || !resLone.Preview || strings.Contains(fmt.Sprint(resLone.Value), "hidden-secret") {
+		t.Fatalf("lone surrogate key collision or hidden read: %+v", resLone)
+	}
+
+	// Control-character property names must respect exact JSON escape width in dir() (jsStringLiteral).
+	resDir := mustEval(t, r, `JSON.stringify(dir({["\u0001".repeat(3000)]: 1})).length`, nil)
+	if n, ok := resDir.Value.(int64); !ok || n > maxHelpBytes {
+		t.Fatalf("dir() with control-char key exceeded maxHelpBytes: %v", resDir.Value)
 	}
 
 	// Window remains completely healthy after all non-JSON and oversized conversions.

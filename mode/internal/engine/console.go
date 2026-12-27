@@ -5,7 +5,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/dop251/goja"
+	"github.com/MoeForge/moejs"
+	moejsengine "github.com/MoeForge/moejs/engine"
 )
 
 // ConsoleEntry represents a single captured console output record.
@@ -16,13 +17,18 @@ type ConsoleEntry struct {
 	Background bool
 }
 
-func installConsole(vm *goja.Runtime, currentScope func() (int64, bool), redact func(string) string, sink func(ConsoleEntry)) {
-	consoleObj := vm.NewObject()
-	emit := func(level string) func(goja.FunctionCall) goja.Value {
-		return func(call goja.FunctionCall) goja.Value {
-			parts := make([]string, len(call.Arguments))
-			for i, arg := range call.Arguments {
-				parts[i] = formatConsoleArg(vm, arg, redact)
+func installConsole(vm *moejs.Runtime, currentScope func() (int64, bool), redact func(string) string, sink func(ConsoleEntry)) {
+	realm := vm.Realm()
+	consoleObj := realm.NewObject()
+	emit := func(level string) moejs.NativeFunc {
+		return func(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+			parts := make([]string, len(args))
+			for i, arg := range args {
+				s, err := formatConsoleArg(vm, arg, redact)
+				if err != nil {
+					return moejs.Undefined(), err
+				}
+				parts[i] = s
 			}
 			if sink != nil {
 				var scope int64
@@ -30,148 +36,210 @@ func installConsole(vm *goja.Runtime, currentScope func() (int64, bool), redact 
 				if currentScope != nil {
 					scope, bg = currentScope()
 				}
+				msg := strings.Join(parts, " ")
+				if redact != nil {
+					msg = redact(msg)
+				}
 				sink(ConsoleEntry{
 					Level:      level,
-					Message:    strings.Join(parts, " "),
+					Message:    msg,
 					Scope:      scope,
 					Background: bg,
 				})
 			}
-			return goja.Undefined()
+			return moejs.Undefined(), nil
 		}
 	}
 
-	_ = consoleObj.Set("log", emit("log"))
-	_ = consoleObj.Set("info", emit("info"))
-	_ = consoleObj.Set("warn", emit("warn"))
-	_ = consoleObj.Set("error", emit("error"))
-	_ = consoleObj.Set("debug", emit("debug"))
-	_ = vm.Set("console", consoleObj)
+	for _, level := range []string{"log", "info", "warn", "error", "debug"} {
+		_ = defineDataProp(realm, consoleObj, level, objVal(makeHostFunc(realm, level, 0, emit(level))), true, true, true)
+	}
+	_ = defineGlobalProp(realm, "console", objVal(consoleObj))
 }
 
-func formatConsoleArg(vm *goja.Runtime, v goja.Value, redact func(string) string) string {
-	if v == nil || goja.IsUndefined(v) {
-		return "undefined"
-	}
-	if goja.IsNull(v) {
-		return "null"
-	}
-	if obj, ok := v.(*goja.Object); ok {
-		switch obj.ClassName() {
-		case "Error", "Function", "RegExp", "Date", "Symbol":
-			return safeValueString(obj)
+func formatConsoleArg(vm *moejs.Runtime, v moejs.Value, redact func(string) string) (string, error) {
+	realm := vm.Realm()
+	switch v.Type() {
+	case moejsengine.TypeUndefined, moejsengine.TypeHole:
+		return "undefined", nil
+	case moejsengine.TypeNull:
+		return "null", nil
+	case moejsengine.TypeBoolean:
+		if v.AsBool() {
+			return "true", nil
 		}
-		if s, ok := tryJSONStringify(vm, obj, redact); ok {
-			return s
+		return "false", nil
+	case moejsengine.TypeNumber:
+		return moejsengine.NumberToGoString(v.AsNumber()), nil
+	case moejsengine.TypeString:
+		s := v.AsString().GoString()
+		if redact != nil {
+			s = redact(s)
 		}
-		return safeValueString(obj)
-	}
-	return safeValueString(v)
-}
-
-func tryJSONStringify(vm *goja.Runtime, v goja.Value, redact func(string) string) (string, bool) {
-	jsonVal := vm.Get("JSON")
-	if jsonVal == nil || goja.IsUndefined(jsonVal) || goja.IsNull(jsonVal) {
-		return "", false
-	}
-	jsonObj := jsonVal.ToObject(vm)
-	stringify, ok := goja.AssertFunction(jsonObj.Get("stringify"))
-	if !ok {
-		return "", false
-	}
-	var (
-		res goja.Value
-		err error
-	)
-	if redact != nil {
-		// Redact string values before JSON escaping so secrets containing
-		// quotes, backslashes, or newlines are scrubbed before escaping.
-		replacer := vm.ToValue(func(call goja.FunctionCall) goja.Value {
-			val := call.Argument(1)
-			if val != nil && goja.IsString(val) {
-				return vm.ToValue(redact(val.String()))
+		return s, nil
+	case moejsengine.TypeSymbol:
+		s := v.String()
+		if redact != nil {
+			s = redact(s)
+		}
+		return s, nil
+	case moejsengine.TypeBigInt:
+		return v.AsBigInt().ToString(), nil
+	case moejsengine.TypeObject:
+		obj := v.AsObject()
+		switch obj.Class() {
+		case moejsengine.ClassError, moejsengine.ClassFunction, moejsengine.ClassRegExp, moejsengine.ClassDate, moejsengine.ClassSymbol:
+			s, err := consoleValueToString(realm, v)
+			if err != nil {
+				return "", err
 			}
-			return val
+			if redact != nil {
+				s = redact(s)
+			}
+			return s, nil
+		}
+		if s, ok, err := tryJSONStringify(vm, v, redact); err != nil {
+			return "", err
+		} else if ok {
+			return s, nil
+		}
+		s, err := consoleValueToString(realm, v)
+		if err != nil {
+			return "", err
+		}
+		if redact != nil {
+			s = redact(s)
+		}
+		return s, nil
+	default:
+		return "[unprintable value]", nil
+	}
+}
+
+func consoleValueToString(realm *moejs.Realm, v moejs.Value) (string, error) {
+	s, err := realm.ToString(v)
+	if err != nil {
+		var intErr *moejs.InterruptedError
+		if errors.As(err, &intErr) {
+			return "", intErr
+		}
+		return safeValueString(v), nil
+	}
+	return s.GoString(), nil
+}
+
+func tryJSONStringify(vm *moejs.Runtime, v moejs.Value, redact func(string) string) (string, bool, error) {
+	realm := vm.Realm()
+	jsonVal, err := getProp(realm, realm.Global, "JSON")
+	if err != nil {
+		var intErr *moejs.InterruptedError
+		if errors.As(err, &intErr) {
+			return "", false, intErr
+		}
+		return "", false, nil
+	}
+	if !jsonVal.IsObject() {
+		return "", false, nil
+	}
+	jsonObj := jsonVal.AsObject()
+	stringifyVal, err := getProp(realm, jsonObj, "stringify")
+	if err != nil {
+		var intErr *moejs.InterruptedError
+		if errors.As(err, &intErr) {
+			return "", false, intErr
+		}
+		return "", false, nil
+	}
+	if !isCallable(stringifyVal) {
+		return "", false, nil
+	}
+	var res moejs.Value
+	if redact != nil {
+		// Redact string values, boxed String objects, and property names before JSON
+		// escaping so secrets containing quotes, backslashes, or newlines are scrubbed
+		// before escaping alters their literal form.
+		cloned := make(map[*moejs.Object]*moejs.Object)
+		replacer := makeHostFunc(realm, "replacer", 2, func(rlm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+			val := moejs.Arg(args, 1)
+			if val.IsString() {
+				return strVal(redact(val.AsString().GoString())), nil
+			}
+			if !val.IsObject() {
+				return val, nil
+			}
+			obj := val.AsObject()
+			if obj.Class() == moejsengine.ClassString {
+				s, err := rlm.ToString(val)
+				if err != nil {
+					return moejs.Undefined(), err
+				}
+				return strVal(redact(s.GoString())), nil
+			}
+			if isJSProxy(obj) || obj.Class() != moejsengine.ClassObject {
+				return val, nil
+			}
+			if existing, seen := cloned[obj]; seen {
+				return objVal(existing), nil
+			}
+			keys := obj.OwnEnumerableStringKeys()
+			needsClone := false
+			for _, k := range keys {
+				ks, ok := propKeyToString(k)
+				if ok && redact(ks) != ks {
+					needsClone = true
+					break
+				}
+			}
+			if !needsClone {
+				return val, nil
+			}
+			copyObj := rlm.NewObject()
+			cloned[obj] = copyObj
+			used := make(map[string]int, len(keys))
+			for _, k := range keys {
+				ks, ok := propKeyToString(k)
+				if !ok {
+					continue
+				}
+				rk := redact(ks)
+				if count, dup := used[rk]; dup {
+					for idx := max(2, count); ; idx++ {
+						cand := fmt.Sprintf("%s [%d]", rk, idx)
+						if _, taken := used[cand]; !taken {
+							used[rk] = idx + 1
+							rk = cand
+							break
+						}
+					}
+				}
+				used[rk] = 2
+				pv, err := obj.GetProp(rlm, k)
+				if err != nil {
+					return moejs.Undefined(), err
+				}
+				if err := defineDataProp(rlm, copyObj, rk, pv, true, true, true); err != nil {
+					return moejs.Undefined(), err
+				}
+			}
+			return objVal(copyObj), nil
 		})
-		res, err = stringify(jsonObj, v, replacer)
+		res, err = realm.CallObject(stringifyVal.AsObject(), jsonVal, []moejs.Value{v, objVal(replacer)})
 	} else {
-		res, err = stringify(jsonObj, v)
+		res, err = realm.CallObject(stringifyVal.AsObject(), jsonVal, []moejs.Value{v})
 	}
 	if err != nil {
-		var intErr *goja.InterruptedError
+		var intErr *moejs.InterruptedError
 		if errors.As(err, &intErr) {
-			panic(intErr)
+			return "", false, intErr
 		}
-		return "", false
+		return "", false, nil
 	}
-	if res == nil || goja.IsUndefined(res) {
-		return "", false
+	if !res.IsString() {
+		return "", false, nil
 	}
-	return safeValueString(res), true
-}
-
-func repanicInterrupt(rec any) {
-	if _, ok := rec.(*goja.InterruptedError); ok {
-		panic(rec)
+	out := res.AsString().GoString()
+	if redact != nil {
+		out = redact(out)
 	}
-}
-
-func safeToString(v goja.Value) (out string, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			repanicInterrupt(r)
-			err = fmt.Errorf("%v", r)
-		}
-	}()
-	return v.String(), nil
-}
-
-// safeValueString converts a goja.Value to string without panicking on
-// null-prototype objects (Object.create(null)) or throwing toString() methods.
-func safeValueString(v goja.Value) string {
-	if v == nil || goja.IsUndefined(v) {
-		return "undefined"
-	}
-	if goja.IsNull(v) {
-		return "null"
-	}
-	if s, err := safeToString(v); err == nil {
-		return s
-	}
-	if obj, ok := v.(*goja.Object); ok {
-		if cls := obj.ClassName(); cls != "" {
-			return "[object " + cls + "]"
-		}
-	}
-	return "[unprintable value]"
-}
-
-// safeGetProp reads a property from a goja.Object without panicking if a getter throws.
-func safeGetProp(obj *goja.Object, name string) (val goja.Value, ok bool) {
-	if obj == nil {
-		return nil, false
-	}
-	defer func() {
-		if rec := recover(); rec != nil {
-			repanicInterrupt(rec)
-			val = nil
-			ok = false
-		}
-	}()
-	return obj.Get(name), true
-}
-
-// safeExport exports a goja.Object without panicking on exotic objects or throwing getters.
-func safeExport(obj *goja.Object) (val any, ok bool) {
-	if obj == nil {
-		return nil, false
-	}
-	defer func() {
-		if rec := recover(); rec != nil {
-			repanicInterrupt(rec)
-			val = nil
-			ok = false
-		}
-	}()
-	return obj.Export(), true
+	return out, true, nil
 }

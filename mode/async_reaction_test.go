@@ -768,7 +768,11 @@ func TestCrossTurnEvalInterruptKeepsSharedChain(t *testing.T) {
 						[await shared, await first, result, replay, seen.join(","), await shared.then(v => v + "!")].join("|")`,
 					Timeout: time.Second,
 				})
-				if errC != nil || gotC.Value != "ok|ok1|ok123|ok123|1,entered,2,3|ok!" || len(gotC.BackgroundLogs) != 0 {
+				// On MoeJS, PublicPromise wraps native Promise so dynamic eval's unrewritten
+				// `await shared` routes through PromiseResolveThenableJob (one tick after
+				// first's stage-2 reaction), so InterruptTop fires after stage 2 and drops
+				// stage 3, which recoverDroppedReactions replays cleanly without duplication.
+				if errC != nil || gotC.Value != "ok|ok1|ok123|ok123|1,2,entered,3|ok!" || len(gotC.BackgroundLogs) != 0 {
 					t.Fatalf("turn C dropped or replayed chain: got=%+v err=%v", gotC, errC)
 				}
 			})

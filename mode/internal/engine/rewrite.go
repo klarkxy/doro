@@ -3,26 +3,41 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
+	"strings"
 	"sync"
+	"unicode/utf8"
 
-	"github.com/dop251/goja"
-	"github.com/dop251/goja/ast"
-	"github.com/dop251/goja/file"
-	"github.com/dop251/goja/parser"
-	"github.com/dop251/goja/token"
-	"github.com/dop251/goja/unistring"
+	"github.com/MoeForge/moejs"
+	"github.com/MoeForge/moejs/syntax"
+	"github.com/klarkxy/doro/mode/internal/modules"
 )
+
+// TypeScript erasure evaluation (#347):
+// MoeJS supports native TypeScript type erasure via syntax.Options{TypeScript: true}
+// and moejs.CompileScriptWith(..., moejs.CompileOptions{TypeScript: true}), preserving
+// exact TypeScript byte spans on the erased AST. However, MoeJS's TypeScript script
+// mode unconditionally forces strict mode and disables HTML-like comments, which would
+// break Doro's JavaScript sloppy-mode REPL semantics (e.g. sloppy `with`, mapped
+// `arguments`, implicit globals, and opt-in `"use strict"` directive prologues).
+// CompileTurn therefore keeps TypeScript: false for standard JS REPL turns; any future
+// opt-in TypeScript mode can enable it cleanly without changing the AST rewrite design.
 
 const (
 	wrapperHeader = "(async function(inputs,__doro_def,__doro_var,__doro_no_result,__doro_await){\n"
 	wrapperFooter = "\n})"
-	// An AST-only name cannot collide with a parameter in a nested function.
+	// Non-identifier global property installed on globalThis by NewRuntime for
+	// sloppy `with` blocks that cannot resolve ordinary identifiers safely.
 	awaitGuardName = "<doro:await>"
+
+	turnDiscoverHint = `use help.search("") to browse this window or require.available() for module names`
+	turnESMHint      = ` (hint: ESM import/export syntax is not supported. For imports use CommonJS require("..."). For turn results use return or a final expression. To find modules, ` + turnDiscoverHint + `)`
 )
 
-// RewrittenProgram holds the compiled goja Program and metadata for line mapping.
+// RewrittenProgram holds the compiled MoeJS Script and metadata for line mapping.
 type RewrittenProgram struct {
-	Program   *goja.Program
+	Script    *moejs.Script
 	Filename  string
 	UserCode  string
 	LineCount int
@@ -63,20 +78,22 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 		}
 		turnCacheMu.RUnlock()
 	}
+
 	userLineCount := countUserLines(userCode)
 	wrapped := wrapperHeader + userCode + wrapperFooter
 
-	prg, err := parser.ParseFile(nil, filename, wrapped, 0, parser.WithDisableSourceMaps)
+	parsed, err := syntax.ParseScript(filename, wrapped, syntax.Options{})
 	if err != nil {
-		ev := mapParseError(filename, userLineCount, 0, err)
-		if looksLikeESM(userCode) {
-			ev.Message += esmHint
+		ev := mapSyntaxErrorWithPrefix(filename, userLineCount, 0, err)
+		if turnLooksLikeESM(userCode) {
+			ev.Message += turnESMHint
 		}
 		return nil, ev
 	}
 
-	// Guard against unbalanced braces escaping the async wrapper, e.g. "}); evil(); (async function(){".
-	if len(prg.Body) != 1 {
+	// Guard against unbalanced braces escaping the async wrapper,
+	// e.g. "}); evil(); (async function(){".
+	if len(parsed.Body) != 1 {
 		return nil, &EvalError{
 			Kind:     ErrKindSyntax,
 			Message:  "unexpected token (wrapper boundary violation)",
@@ -85,7 +102,7 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 			Column:   1,
 		}
 	}
-	exprStmt, ok := prg.Body[0].(*ast.ExpressionStatement)
+	exprStmt, ok := parsed.Body[0].(*syntax.ExprStmt)
 	if !ok {
 		return nil, &EvalError{
 			Kind:     ErrKindSyntax,
@@ -95,13 +112,10 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 			Column:   1,
 		}
 	}
-	// file.Idx is 1-based; verify both opening '{' of wrapperHeader and closing '}' of "\n})"
-	// plus the 5 wrapper parameters so unbalanced braces cannot escape the wrapper.
-	fnLit, ok := exprStmt.Expression.(*ast.FunctionLiteral)
-	if !ok || !fnLit.Async || fnLit.Body == nil ||
-		fnLit.ParameterList == nil || len(fnLit.ParameterList.List) != 5 ||
-		int(fnLit.Body.LeftBrace) != len(wrapperHeader)-1 ||
-		int(fnLit.Body.RightBrace) != len(wrapped)-1 {
+	fnLit, ok := exprStmt.X.(*syntax.Function)
+	if !ok || !fnLit.IsAsync || fnLit.IsGenerator || fnLit.IsArrow ||
+		fnLit.Body == nil || len(fnLit.Params) != 5 || fnLit.Rest != nil ||
+		fnLit.Body.Pos != len(wrapperHeader)-2 || fnLit.Body.End != len(wrapped)-1 {
 		return nil, &EvalError{
 			Kind:     ErrKindSyntax,
 			Message:  "unexpected token (wrapper boundary mismatch)",
@@ -111,34 +125,31 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 		}
 	}
 
-	// Static validation pass using goja's own compiler BEFORE rewriting, only when
-	// the turn contains declarations or control-flow blocks whose bindings will be
-	// rewritten to __doro_def/__doro_var. Pure expression/return turns are validated
-	// identically by the single post-rewrite CompileAST call below.
-	if needsPreRewriteValidation(fnLit.Body.List) {
-		if _, err := goja.CompileAST(prg, false); err != nil {
-			ev := mapCompileError(filename, userLineCount, err)
-			if looksLikeESM(userCode) {
-				ev.Message += esmHint
-			}
-			return nil, ev
+	if ic := findImportCall(fnLit.Body); ic != nil {
+		line, col := byteOffsetLineCol(wrapped, ic.Pos)
+		return nil, &EvalError{
+			Kind:     ErrKindSyntax,
+			Message:  "dynamic import() is not supported" + turnESMHint,
+			Filename: filename,
+			Line:     mapWrapperLine(line, userLineCount),
+			Column:   col,
+			Cause:    modules.ErrUnsupportedFormat,
 		}
 	}
 
-	// Rewrite top-level statements in-place on the AST while preserving original file.Idx positions.
-	rewriteTopLevel(fnLit)
+	rewritten := rewriteTopLevel(wrapped, fnLit)
 
-	compiled, err := goja.CompileAST(prg, false)
+	compiled, err := moejs.CompileScript(filename, rewritten)
 	if err != nil {
-		ev := mapCompileError(filename, userLineCount, err)
-		if looksLikeESM(userCode) {
-			ev.Message += esmHint
+		ev := mapSyntaxErrorWithPrefix(filename, userLineCount, 0, err)
+		if turnLooksLikeESM(userCode) {
+			ev.Message += turnESMHint
 		}
 		return nil, ev
 	}
 
 	res := &RewrittenProgram{
-		Program:   compiled,
+		Script:    compiled,
 		Filename:  filename,
 		UserCode:  userCode,
 		LineCount: userLineCount,
@@ -154,834 +165,1359 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 	return res, nil
 }
 
-func needsPreRewriteValidation(stmts []ast.Statement) bool {
-	for _, stmt := range stmts {
-		switch s := stmt.(type) {
-		case *ast.ExpressionStatement:
-			// Preserve pre-rewrite static validation whenever a top-level string
-			// literal expression exists so directive prologues (e.g. "use strict"
-			// following an octal escape string) are validated before the trailing
-			// expression is rewritten into a return statement.
-			if _, isStr := s.Expression.(*ast.StringLiteral); isStr {
-				return true
-			}
-		case *ast.ReturnStatement, *ast.EmptyStatement:
-		default:
-			return true
-		}
-	}
-	return false
+type textEdit struct {
+	pos  int
+	end  int
+	text string
+	seq  int
 }
 
-func rewriteTopLevel(fnLit *ast.FunctionLiteral) {
-	const guardParam = "<doro:await-argument>"
-	fnLit.ParameterList.List[4].Target.(*ast.Identifier).Name = guardParam
-	body := fnLit.Body.List
+func applyEdits(src string, baseStart, baseEnd int, edits []textEdit) string {
+	if len(edits) == 0 {
+		return src[baseStart:baseEnd]
+	}
+	slices.SortFunc(edits, func(a, b textEdit) int {
+		if a.pos != b.pos {
+			return a.pos - b.pos
+		}
+		if a.end != b.end {
+			return a.end - b.end
+		}
+		return a.seq - b.seq
+	})
+	var b strings.Builder
+	cursor := baseStart
+	for _, ed := range edits {
+		if ed.pos < cursor {
+			continue
+		}
+		b.WriteString(src[cursor:ed.pos])
+		b.WriteString(ed.text)
+		cursor = ed.end
+	}
+	b.WriteString(src[cursor:baseEnd])
+	return b.String()
+}
+
+type turnRewriter struct {
+	src            string
+	guardIdent     string
+	unwrapIdent    string
+	defIdent       string
+	varIdent       string
+	noResIdent     string
+	rhsIdent       string
+	hoistPrefix    string
+	withRetPrefix  string
+	hoistCount     int
+	withRetCount   int
+	editSeq        int
+	bareReturnStmt string
+	inWithReturn   bool
+	inAsync        bool
+	varNames       []string
+	varSeen        map[string]struct{}
+	hoistDefs      []string
+}
+
+func newTurnRewriter(src string) *turnRewriter {
+	noResIdent := freshIdent(src, "__doro_nr")
+	return &turnRewriter{
+		src:            src,
+		guardIdent:     freshIdent(src, "__doro_ag"),
+		unwrapIdent:    freshIdent(src, "__doro_au"),
+		defIdent:       freshIdent(src, "__doro_df"),
+		varIdent:       freshIdent(src, "__doro_vr"),
+		noResIdent:     noResIdent,
+		rhsIdent:       freshIdent(src, "__doro_rhs"),
+		hoistPrefix:    freshIdent(src, "__doro_hf"),
+		withRetPrefix:  freshIdent(src, "__doro_wr"),
+		bareReturnStmt: fmt.Sprintf("return %s;", noResIdent),
+		inAsync:        true,
+		varSeen:        make(map[string]struct{}),
+	}
+}
+
+func freshIdent(src, base string) string {
+	if !strings.Contains(src, base) {
+		return base
+	}
+	for i := 0; ; i++ {
+		cand := fmt.Sprintf("%s_%d", base, i)
+		if !strings.Contains(src, cand) {
+			return cand
+		}
+	}
+}
+
+func (rw *turnRewriter) nextSeq() int {
+	rw.editSeq++
+	return rw.editSeq
+}
+
+func (rw *turnRewriter) nextHoistName() string {
+	name := fmt.Sprintf("%s_%d", rw.hoistPrefix, rw.hoistCount)
+	rw.hoistCount++
+	return name
+}
+
+func (rw *turnRewriter) nextWithReturnNames() (flag, label string) {
+	id := rw.withRetCount
+	rw.withRetCount++
+	return fmt.Sprintf("%s_f_%d", rw.withRetPrefix, id), fmt.Sprintf("%s_l_%d", rw.withRetPrefix, id)
+}
+
+func (rw *turnRewriter) addVar(name string) {
+	if _, ok := rw.varSeen[name]; !ok {
+		rw.varSeen[name] = struct{}{}
+		rw.varNames = append(rw.varNames, name)
+	}
+}
+
+// guardAwaitText emits unwrapIdent(guardIdent.resume(await guardIdent(arg, true)) || await guardIdent()).
+// Starting with an identifier (unwrapIdent) guarantees ASI never accidentally merges
+// a line-leading rewritten await with the previous statement, while preserving exact
+// native microtask ordering for ready values, falsy values, and `(await f)()` receivers.
+func (rw *turnRewriter) guardAwaitText(argSrc string) string {
+	return fmt.Sprintf(
+		"%s(%s.resume(await %s(%s,true))||await %s())",
+		rw.unwrapIdent, rw.guardIdent, rw.guardIdent, argSrc, rw.guardIdent,
+	)
+}
+
+func rewriteTopLevel(wrapped string, fnLit *syntax.Function) string {
+	rw := newTurnRewriter(wrapped)
+	body := fnLit.Body.Body
 
 	// Determine the last meaningful (non-empty) statement index in the original body.
 	lastMeaningful := -1
 	for i := len(body) - 1; i >= 0; i-- {
-		if _, isEmpty := body[i].(*ast.EmptyStatement); !isEmpty {
+		if _, isEmpty := body[i].(*syntax.EmptyStmt); !isEmpty {
 			lastMeaningful = i
 			break
-		}
-	}
-
-	// Collect all var declarations in function scope (top-level and nested blocks, excluding inner functions).
-	var varNames []unistring.String
-	varSeen := make(map[unistring.String]struct{})
-	addVarName := func(name unistring.String) {
-		if _, ok := varSeen[name]; !ok {
-			varSeen[name] = struct{}{}
-			varNames = append(varNames, name)
 		}
 	}
 
 	// Preserve any leading directive prologue (e.g. "use strict") before hoisted
 	// statements so strict mode applies to the entire turn body and hoisted functions.
 	// A lone trailing string literal (i == lastMeaningful) is still auto-returned.
-	var directives []ast.Statement
 	startIdx := 0
 	for startIdx < len(body) && startIdx < lastMeaningful {
-		exprStmt, ok := body[startIdx].(*ast.ExpressionStatement)
+		es, ok := body[startIdx].(*syntax.ExprStmt)
 		if !ok {
 			break
 		}
-		if _, isStr := exprStmt.Expression.(*ast.StringLiteral); !isStr {
+		if _, isStr := es.X.(*syntax.StringLit); !isStr {
 			break
 		}
-		directives = append(directives, exprStmt)
 		startIdx++
 	}
 
-	var hoistedFuncs []ast.Statement
-	var rewrittenBody []ast.Statement
+	prologuePos := len(wrapperHeader) - 1 // right before '\n' of wrapperHeader
+	if startIdx > 0 {
+		_, prologuePos = body[startIdx-1].Range()
+	}
+
+	var edits []textEdit
 
 	for i := startIdx; i < len(body); i++ {
 		stmt := body[i]
-		// Handle bare top-level return (and bare returns inside top-level control-flow blocks).
-		rewriteBareReturns(stmt)
-		// Guard await expressions before moving declarations into window slots.
-		rewriteStmtAwaits(stmt)
+		prevAnchor := prologuePos
+		if i > startIdx {
+			_, prevAnchor = body[i-1].Range()
+		}
+		stmtPos, stmtEnd := stmt.Range()
+		canLiftPrefix := hasLineTerminator(wrapped[prevAnchor:stmtPos])
 
 		switch s := stmt.(type) {
-		case *ast.FunctionDeclaration:
-			// Hoist function declarations to the top of the turn so calling before definition works.
-			if s.Function != nil && s.Function.Name != nil {
-				hoistedFuncs = append(hoistedFuncs, makeDefCallStmt(s.Function.Idx0(), s.Function.Name.Name, s.Function, false))
+		case *syntax.FuncDecl:
+			if s.Func != nil && s.Func.Name != nil {
+				// Hoist via a top-level factory declaration so:
+				// 1) JS hoists the factory in both sloppy and strict mode before user code runs,
+				// 2) __doro_def binds globalThis[name] without shadowing it in the wrapper scope,
+				// 3) the function body stays at its exact original line and column.
+				hoistName := rw.nextHoistName()
+				rw.hoistDefs = append(rw.hoistDefs, fmt.Sprintf("%s(%s,%s(),false);", rw.defIdent, strconv.Quote(s.Func.Name.Name), hoistName))
+
+				if canLiftPrefix {
+					// Rewrite awaits / with inside the function body while keeping it in place.
+					rw.collectFuncBodyEdits(s.Func, &edits)
+					edits = append(edits, textEdit{
+						pos:  prevAnchor,
+						end:  prevAnchor,
+						text: fmt.Sprintf(";function %s(){return (", hoistName),
+						seq:  rw.nextSeq(),
+					})
+					edits = append(edits, textEdit{
+						pos:  s.Func.End,
+						end:  stmtEnd,
+						text: ")}" + preserveNewlines(wrapped[s.Func.End:stmtEnd], ""),
+						seq:  rw.nextSeq(),
+					})
+				} else {
+					funcSrc := rw.renderFunction(s.Func)
+					edits = append(edits, textEdit{
+						pos:  stmtPos,
+						end:  stmtEnd,
+						text: preserveNewlines(wrapped[stmtPos:stmtEnd], fmt.Sprintf("function %s(){return (%s)}", hoistName, funcSrc)),
+						seq:  rw.nextSeq(),
+					})
+				}
 			}
 
-		case *ast.ClassDeclaration:
-			// Keep class declarations in-place (classes are not hoisted and may evaluate extends expression).
+		case *syntax.ClassDecl:
 			if s.Class != nil && s.Class.Name != nil {
-				rewrittenBody = append(rewrittenBody, makeDefCallStmt(s.Class.Idx0(), s.Class.Name.Name, s.Class, false))
-			}
-
-		case *ast.LexicalDeclaration:
-			isConst := s.Token == token.CONST
-			for _, binding := range s.List {
-				rewrittenBody = append(rewrittenBody, rewriteBindingToDef(s.Idx, binding, isConst))
-			}
-
-		case *ast.VariableStatement:
-			for _, binding := range s.List {
-				for _, name := range extractTargetNames(binding.Target) {
-					addVarName(name)
+				if canLiftPrefix {
+					rw.collectClassEdits(s.Class, &edits)
+					edits = append(edits, textEdit{
+						pos:  prevAnchor,
+						end:  prevAnchor,
+						text: fmt.Sprintf(";%s(%s,(", rw.defIdent, strconv.Quote(s.Class.Name.Name)),
+						seq:  rw.nextSeq(),
+					})
+					edits = append(edits, textEdit{
+						pos:  s.Class.End,
+						end:  stmtEnd,
+						text: "),false);" + preserveNewlines(wrapped[s.Class.End:stmtEnd], ""),
+						seq:  rw.nextSeq(),
+					})
+				} else {
+					clsSrc := rw.renderClass(s.Class)
+					edits = append(edits, textEdit{
+						pos:  stmtPos,
+						end:  stmtEnd,
+						text: preserveNewlines(wrapped[stmtPos:stmtEnd], fmt.Sprintf("%s(%s,(%s),false);", rw.defIdent, strconv.Quote(s.Class.Name.Name), clsSrc)),
+						seq:  rw.nextSeq(),
+					})
 				}
-				if binding.Initializer != nil {
-					rewrittenBody = append(rewrittenBody, rewriteBindingToDef(s.Var, binding, false))
+			}
+
+		case *syntax.VarDecl:
+			isConst := s.Kind == syntax.DeclConst
+			isVar := s.Kind == syntax.DeclVar
+			if isVar {
+				for _, d := range s.Decls {
+					for _, id := range syntax.BoundNames(d.Target) {
+						rw.addVar(id.Name)
+					}
 				}
 			}
 
-		case *ast.ExpressionStatement:
+			// Single simple identifier with initializer on a new line: lift the
+			// __doro_def prefix onto prevAnchor and blank out `const name =` so
+			// the initializer stays at its exact original line and column.
+			if len(s.Decls) == 1 && s.Decls[0].Init != nil && canLiftPrefix {
+				d := s.Decls[0]
+				if id, ok := d.Target.(*syntax.Ident); ok {
+					initPos, _ := d.Init.Range()
+					afterEq := findAssignAfter(wrapped, id.End, initPos)
+					if afterEq > 0 {
+						edits = append(edits, textEdit{
+							pos:  prevAnchor,
+							end:  prevAnchor,
+							text: fmt.Sprintf(";%s(%s,(", rw.defIdent, strconv.Quote(id.Name)),
+							seq:  rw.nextSeq(),
+						})
+						edits = append(edits, textEdit{
+							pos:  stmtPos,
+							end:  afterEq,
+							text: blankNonNewlines(wrapped[stmtPos:afterEq]),
+							seq:  rw.nextSeq(),
+						})
+						rw.collectExprEdits(d.Init, &edits)
+						edits = append(edits, textEdit{
+							pos:  d.End,
+							end:  stmtEnd,
+							text: fmt.Sprintf("),%t);", isConst) + preserveNewlines(wrapped[d.End:stmtEnd], ""),
+							seq:  rw.nextSeq(),
+						})
+						continue
+					}
+				}
+			}
+
+			var parts []string
+			for _, d := range s.Decls {
+				if isVar && d.Init == nil {
+					continue
+				}
+				parts = append(parts, rw.rewriteDeclaratorToDef(d, isConst, isVar))
+			}
+			repl := ";"
+			if len(parts) > 0 {
+				repl = strings.Join(parts, ";") + ";"
+			}
+			edits = append(edits, textEdit{
+				pos:  stmtPos,
+				end:  stmtEnd,
+				text: preserveNewlines(wrapped[stmtPos:stmtEnd], repl),
+				seq:  rw.nextSeq(),
+			})
+
+		case *syntax.ExprStmt:
 			if i == lastMeaningful {
 				// Trailing expression auto-returns UNLESS it is an assignment expression.
-				if _, isAssign := s.Expression.(*ast.AssignExpression); !isAssign {
-					rewrittenBody = append(rewrittenBody, &ast.ReturnStatement{
-						Return:   s.Expression.Idx0(),
-						Argument: s.Expression,
-					})
+				if _, isAssign := s.X.(*syntax.AssignExpr); !isAssign {
+					exprEnd := stmtEnd
+					if exprEnd > stmtPos && wrapped[exprEnd-1] == ';' {
+						exprEnd--
+					}
+					if canLiftPrefix {
+						edits = append(edits, textEdit{
+							pos:  prevAnchor,
+							end:  prevAnchor,
+							text: fmt.Sprintf(";return %s.ret((", rw.guardIdent),
+							seq:  rw.nextSeq(),
+						})
+						rw.collectExprEdits(s.X, &edits)
+						edits = append(edits, textEdit{
+							pos:  exprEnd,
+							end:  stmtEnd,
+							text: "));" + preserveNewlines(wrapped[exprEnd:stmtEnd], ""),
+							seq:  rw.nextSeq(),
+						})
+					} else {
+						exprSrc := rw.renderRangeWithExpr(stmtPos, exprEnd, s.X)
+						edits = append(edits, textEdit{
+							pos:  stmtPos,
+							end:  stmtEnd,
+							text: preserveNewlines(wrapped[stmtPos:stmtEnd], fmt.Sprintf("return %s.ret((%s));", rw.guardIdent, exprSrc)),
+							seq:  rw.nextSeq(),
+						})
+					}
 					continue
 				}
 			}
-			rewrittenBody = append(rewrittenBody, s)
+			rw.collectStmtEdits(stmt, false, &edits)
 
 		default:
-			// Rewrite any var declarations inside top-level control-flow blocks (if/for/while/try/etc.)
-			// so they persist to session global rather than being trapped in the async wrapper scope.
-			stmt = rewriteNestedVars(stmt, addVarName)
-			rewrittenBody = append(rewrittenBody, stmt)
+			rw.collectStmtEdits(stmt, false, &edits)
 		}
 	}
 
-	// Assemble final statement list:
-	// 0. Leading directive prologue (e.g. "use strict")
-	// 1. __doro_var("name") for every hoisted var
-	// 2. __doro_def("fn", function fn(){...}, false) for hoisted functions
-	// 3. rewritten body statements
-	// 4. return __doro_no_result (sentinel when falling off the end)
-	var finalList []ast.Statement
-	finalList = append(finalList, directives...)
-	anchor := fnLit.Body.LeftBrace
-	// Sloppy-mode arguments[4] aliases the wrapper parameter. Capture it
-	// after directives and before any user code can replace that argument.
-	finalList = append(finalList, guardDeclaration(anchor, &ast.Identifier{Name: guardParam, Idx: anchor}))
-	for _, name := range varNames {
-		finalList = append(finalList, makeVarCallStmt(anchor, name))
+	// Build turn prologue (inserted BEFORE any lifted prefixes via seq=0):
+	// 1. Capture wrapper helpers into lexical consts before user code can mutate
+	//    arguments[1..4] in sloppy mode.
+	// 2. __doro_var("name") for every hoisted top-level and block-nested var.
+	// 3. __doro_def("fn", __hN(), false) for every hoisted top-level function.
+	var prologue strings.Builder
+	if startIdx > 0 {
+		prologue.WriteByte(';')
 	}
-	finalList = append(finalList, hoistedFuncs...)
-	finalList = append(finalList, rewrittenBody...)
-	finalList = append(finalList, &ast.ReturnStatement{
-		Return:   fnLit.Body.RightBrace,
-		Argument: &ast.Identifier{Name: "__doro_no_result", Idx: fnLit.Body.RightBrace},
+	fmt.Fprintf(&prologue, "const %s=__doro_await,%s=f=>f(),%s=__doro_def,%s=__doro_var,%s=__doro_no_result;",
+		rw.guardIdent, rw.unwrapIdent, rw.defIdent, rw.varIdent, rw.noResIdent)
+	for _, name := range rw.varNames {
+		prologue.WriteString(rw.varIdent)
+		prologue.WriteByte('(')
+		prologue.WriteString(strconv.Quote(name))
+		prologue.WriteString(");")
+	}
+	for _, def := range rw.hoistDefs {
+		prologue.WriteString(def)
+	}
+	edits = append(edits, textEdit{
+		pos:  prologuePos,
+		end:  prologuePos,
+		text: prologue.String(),
+		seq:  0,
 	})
 
-	fnLit.Body.List = finalList
-	// Clear wrapper-level var hoisting list since we hoisted all top-level/block vars to global slots.
-	fnLit.DeclarationList = nil
-}
-
-func makeDefCallStmt(pos file.Idx, name unistring.String, valExpr ast.Expression, isConst bool) ast.Statement {
-	boolLit := "false"
-	if isConst {
-		boolLit = "true"
-	}
-	return &ast.ExpressionStatement{
-		Expression: &ast.CallExpression{
-			Callee:          &ast.Identifier{Name: "__doro_def", Idx: pos},
-			LeftParenthesis: pos,
-			ArgumentList: []ast.Expression{
-				&ast.StringLiteral{Idx: pos, Literal: fmt.Sprintf("%q", name.String()), Value: name},
-				valExpr,
-				&ast.BooleanLiteral{Idx: pos, Literal: boolLit, Value: isConst},
-			},
-			RightParenthesis: valExpr.Idx1(),
-		},
-	}
-}
-
-func makeVarCallStmt(pos file.Idx, name unistring.String) ast.Statement {
-	return &ast.ExpressionStatement{
-		Expression: &ast.CallExpression{
-			Callee:          &ast.Identifier{Name: "__doro_var", Idx: pos},
-			LeftParenthesis: pos,
-			ArgumentList: []ast.Expression{
-				&ast.StringLiteral{Idx: pos, Literal: fmt.Sprintf("%q", name.String()), Value: name},
-			},
-			RightParenthesis: pos,
-		},
-	}
-}
-
-func rewriteBindingToDef(pos file.Idx, binding *ast.Binding, isConst bool) ast.Statement {
-	// Simple identifier binding: const x = expr  -->  __doro_def("x", expr, true)
-	if id, ok := binding.Target.(*ast.Identifier); ok {
-		initExpr := binding.Initializer
-		if initExpr == nil {
-			initExpr = &ast.Identifier{Name: "undefined", Idx: id.Idx}
-		}
-		return makeDefCallStmt(id.Idx, id.Name, initExpr, isConst)
-	}
-
-	// Destructuring binding: const { a, b: [c] } = rhs  -->
-	// await (async (__doro_rhs) => { const { a, b: [c] } = __doro_rhs; __doro_def("a", a, isConst); __doro_def("c", c, isConst); })(rhs)
-	// Preserves exact evaluation order, supports await in defaults, allows rhs to read old global bindings,
-	// and commits bindings atomically only after rhs & destructuring succeed.
-	names := extractTargetNames(binding.Target)
-	rhsParam := &ast.Identifier{Name: "__doro_rhs", Idx: pos}
-
-	innerBody := make([]ast.Statement, 0, 1+len(names))
-	innerBody = append(innerBody, &ast.LexicalDeclaration{
-		Idx:   pos,
-		Token: token.CONST,
-		List: []*ast.Binding{
-			{
-				Target:      binding.Target,
-				Initializer: rhsParam,
-			},
-		},
+	// Replace wrapperFooter ("\n})") with "\n;return <noResIdent>;})" so a
+	// trailing `//` comment on the last line of userCode cannot comment out the
+	// sentinel return, and user line numbers remain unchanged.
+	footerPos := len(wrapped) - len(wrapperFooter)
+	edits = append(edits, textEdit{
+		pos:  footerPos,
+		end:  len(wrapped),
+		text: fmt.Sprintf("\n;return %s;})", rw.noResIdent),
+		seq:  rw.nextSeq(),
 	})
-	for _, name := range names {
-		innerBody = append(innerBody, makeDefCallStmt(pos, name, &ast.Identifier{Name: name, Idx: pos}, isConst))
-	}
 
-	arrow := &ast.ArrowFunctionLiteral{
-		Start: pos,
-		ParameterList: &ast.ParameterList{
-			Opening: pos,
-			List: []*ast.Binding{
-				{Target: rhsParam},
-			},
-			Closing: pos,
-		},
-		Body: &ast.BlockStatement{
-			LeftBrace:  pos,
-			List:       innerBody,
-			RightBrace: binding.Idx1(),
-		},
-		End:   binding.Idx1(),
-		Async: true,
-	}
-
-	initExpr := binding.Initializer
-	if initExpr == nil {
-		initExpr = &ast.Identifier{Name: "undefined", Idx: pos}
-	}
-
-	call := &ast.CallExpression{
-		Callee:           arrow,
-		LeftParenthesis:  pos,
-		ArgumentList:     []ast.Expression{initExpr},
-		RightParenthesis: initExpr.Idx1(),
-	}
-
-	return &ast.ExpressionStatement{
-		// This await is introduced after the source traversal. It can
-		// resume behind a subscriber that already stopped the turn.
-		Expression: guardAwait(&ast.AwaitExpression{Await: pos, Argument: call}),
-	}
+	return applyEdits(wrapped, 0, len(wrapped), edits)
 }
 
-func extractTargetNames(target ast.Expression) []unistring.String {
-	var names []unistring.String
-	var walk func(expr ast.Expression)
-	walk = func(expr ast.Expression) {
-		if expr == nil {
-			return
+func (rw *turnRewriter) rewriteDeclaratorToDef(d *syntax.Declarator, isConst, isVar bool) string {
+	// Simple identifier binding: const x = expr  -->  <defIdent>("x", (expr), true)
+	if id, ok := d.Target.(*syntax.Ident); ok {
+		initSrc := "undefined"
+		if d.Init != nil {
+			initSrc = rw.renderDeclaratorInit(d)
 		}
-		switch t := expr.(type) {
-		case *ast.Identifier:
-			names = append(names, t.Name)
-		case *ast.Binding:
-			walk(t.Target)
-		case *ast.AssignExpression:
-			walk(t.Left)
-		case *ast.ArrayPattern:
-			for _, el := range t.Elements {
-				walk(el)
-			}
-			walk(t.Rest)
-		case *ast.ObjectPattern:
-			for _, prop := range t.Properties {
-				switch p := prop.(type) {
-				case *ast.PropertyShort:
-					names = append(names, p.Name.Name)
-				case *ast.PropertyKeyed:
-					walk(p.Value)
-				case *ast.SpreadElement:
-					walk(p.Expression)
-				}
-			}
-			walk(t.Rest)
-		case *ast.SpreadElement:
-			walk(t.Expression)
-		}
+		return fmt.Sprintf("%s(%s,(%s),%t)", rw.defIdent, strconv.Quote(id.Name), initSrc, isConst)
 	}
-	walk(target)
-	return names
+
+	// Destructuring binding:
+	//   - Without direct `await` in the pattern, emit a synchronous IIFE
+	//     `void ((__doro_rhs) => { const { a, b: [c] } = __doro_rhs; __doro_def(...); })((rhs))`
+	//     so synchronous microtask ordering is preserved with zero suspension.
+	//   - With direct `await` in defaults/computed keys, emit a guarded async IIFE
+	//     `guardAwait((async (__doro_rhs) => { ... })((rhs)))`.
+	// Both preserve exact evaluation order, allow rhs to read prior-turn global
+	// bindings, commit atomically only after destructuring succeeds, and use `var`
+	// inside the IIFE for sloppy `var` destructuring so duplicate names remain valid.
+	targetSrc := rw.renderPattern(d.Target)
+	initSrc := "undefined"
+	if d.Init != nil {
+		initSrc = rw.renderDeclaratorInit(d)
+	}
+	declKw := "const"
+	if isVar {
+		declKw = "var"
+	}
+
+	var body strings.Builder
+	fmt.Fprintf(&body, "%s %s=%s;", declKw, targetSrc, rw.rhsIdent)
+	seen := make(map[string]struct{})
+	for _, id := range syntax.BoundNames(d.Target) {
+		if _, dup := seen[id.Name]; dup {
+			continue
+		}
+		seen[id.Name] = struct{}{}
+		fmt.Fprintf(&body, "%s(%s,%s,%t);", rw.defIdent, strconv.Quote(id.Name), id.Name, isConst)
+	}
+	if containsDirectAwait(d.Target) {
+		call := fmt.Sprintf("(async(%s)=>{%s})((%s))", rw.rhsIdent, body.String(), initSrc)
+		return rw.guardAwaitText(call)
+	}
+	return fmt.Sprintf("void ((%s)=>{%s})((%s))", rw.rhsIdent, body.String(), initSrc)
 }
 
-// rewriteBareReturns converts bare `return;` in top-level statements/blocks
-// (not inside nested functions/arrows/classes) into `return __doro_no_result;`.
-func rewriteBareReturns(stmt ast.Statement) {
+func (rw *turnRewriter) renderDeclaratorInit(d *syntax.Declarator) string {
+	if d.Init == nil {
+		return "undefined"
+	}
+	_, targetEnd := d.Target.Range()
+	initPos, initEnd := d.Init.Range()
+	afterEq := findAssignAfter(rw.src, targetEnd, initPos)
+	if afterEq > 0 && d.End >= initEnd {
+		var edits []textEdit
+		rw.collectExprEdits(d.Init, &edits)
+		return applyEdits(rw.src, afterEq, d.End, edits)
+	}
+	return rw.renderExpr(d.Init)
+}
+
+func (rw *turnRewriter) renderRangeWithExpr(start, end int, expr syntax.Expr) string {
+	var edits []textEdit
+	rw.collectExprEdits(expr, &edits)
+	return applyEdits(rw.src, start, end, edits)
+}
+
+func (rw *turnRewriter) renderExpr(expr syntax.Expr) string {
+	if expr == nil {
+		return ""
+	}
+	if aw, ok := expr.(*syntax.AwaitExpr); ok {
+		return rw.renderAwaitExpr(aw)
+	}
+	pos, end := expr.Range()
+	var edits []textEdit
+	rw.collectExprEdits(expr, &edits)
+	return applyEdits(rw.src, pos, end, edits)
+}
+
+func (rw *turnRewriter) renderAwaitExpr(aw *syntax.AwaitExpr) string {
+	// The keyword `await` is always the 5 ASCII bytes at [aw.Pos, aw.Pos+5).
+	// Slicing [aw.Pos+5, aw.End) preserves any outer parentheses (such as
+	// `await (a, b)` or `await (x)`) and newlines around the operand.
+	argStart := aw.Pos + len("await")
+	var edits []textEdit
+	rw.collectExprEdits(aw.X, &edits)
+	argSrc := applyEdits(rw.src, argStart, aw.End, edits)
+	return rw.guardAwaitText(argSrc)
+}
+
+func (rw *turnRewriter) renderPattern(pat syntax.Pattern) string {
+	if pat == nil {
+		return ""
+	}
+	pos, end := pat.Range()
+	var edits []textEdit
+	rw.collectPatternEdits(pat, &edits)
+	return applyEdits(rw.src, pos, end, edits)
+}
+
+func (rw *turnRewriter) renderFunction(fn *syntax.Function) string {
+	var edits []textEdit
+	rw.collectFuncBodyEdits(fn, &edits)
+	return applyEdits(rw.src, fn.Pos, fn.End, edits)
+}
+
+func (rw *turnRewriter) renderClass(cls *syntax.Class) string {
+	var edits []textEdit
+	rw.collectClassEdits(cls, &edits)
+	return applyEdits(rw.src, cls.Pos, cls.End, edits)
+}
+
+func (rw *turnRewriter) renderStmt(stmt syntax.Stmt, inNestedFunc bool) string {
 	if stmt == nil {
+		return ""
+	}
+	pos, end := stmt.Range()
+	var edits []textEdit
+	rw.collectStmtEdits(stmt, inNestedFunc, &edits)
+	return applyEdits(rw.src, pos, end, edits)
+}
+
+func (rw *turnRewriter) collectFuncBodyEdits(fn *syntax.Function, edits *[]textEdit) {
+	if fn == nil {
 		return
 	}
-	switch s := stmt.(type) {
-	case *ast.ReturnStatement:
-		if s.Argument == nil {
-			s.Argument = &ast.Identifier{Name: "__doro_no_result", Idx: s.Return}
-		}
-	case *ast.BlockStatement:
-		for _, child := range s.List {
-			rewriteBareReturns(child)
-		}
-	case *ast.IfStatement:
-		rewriteBareReturns(s.Consequent)
-		rewriteBareReturns(s.Alternate)
-	case *ast.ForStatement:
-		rewriteBareReturns(s.Body)
-	case *ast.ForInStatement:
-		rewriteBareReturns(s.Body)
-	case *ast.ForOfStatement:
-		rewriteBareReturns(s.Body)
-	case *ast.WhileStatement:
-		rewriteBareReturns(s.Body)
-	case *ast.DoWhileStatement:
-		rewriteBareReturns(s.Body)
-	case *ast.SwitchStatement:
-		for _, c := range s.Body {
-			for _, child := range c.Consequent {
-				rewriteBareReturns(child)
-			}
-		}
-	case *ast.TryStatement:
-		if s.Body != nil {
-			rewriteBareReturns(s.Body)
-		}
-		if s.Catch != nil && s.Catch.Body != nil {
-			rewriteBareReturns(s.Catch.Body)
-		}
-		if s.Finally != nil {
-			rewriteBareReturns(s.Finally)
-		}
-	case *ast.WithStatement:
-		rewriteBareReturns(s.Body)
-	case *ast.LabelledStatement:
-		rewriteBareReturns(s.Statement)
+	prevAsync := rw.inAsync
+	rw.inAsync = fn.IsAsync && !fn.IsGenerator
+	defer func() { rw.inAsync = prevAsync }()
+	for _, p := range fn.Params {
+		rw.collectPatternEdits(p, edits)
 	}
-}
-
-// goja resumes await directly, bypassing Promise.prototype.then. Route
-// awaits in turn code (including async subscribers) through the same gate.
-// The gate looks up the executing scope, not the function's defining turn.
-func rewriteStmtAwaits(stmt ast.Statement) {
-	if stmt == nil {
-		return
+	if fn.Rest != nil {
+		rw.collectPatternEdits(fn.Rest, edits)
 	}
-	switch s := stmt.(type) {
-	case *ast.BlockStatement:
-		for _, child := range s.List {
-			rewriteStmtAwaits(child)
-		}
-	case *ast.ExpressionStatement:
-		s.Expression = rewriteExprAwaits(s.Expression)
-	case *ast.ReturnStatement:
-		s.Argument = rewriteExprAwaits(s.Argument)
-	case *ast.ThrowStatement:
-		s.Argument = rewriteExprAwaits(s.Argument)
-	case *ast.LexicalDeclaration:
-		for _, b := range s.List {
-			rewriteBindingAwaits(b)
-		}
-	case *ast.VariableStatement:
-		for _, b := range s.List {
-			rewriteBindingAwaits(b)
-		}
-	case *ast.FunctionDeclaration:
-		rewriteFunctionAwaits(s.Function.ParameterList, s.Function.Body)
-	case *ast.ClassDeclaration:
-		if s.Class != nil {
-			rewriteClassAwaits(s.Class)
-		}
-	case *ast.IfStatement:
-		s.Test = rewriteExprAwaits(s.Test)
-		rewriteStmtAwaits(s.Consequent)
-		rewriteStmtAwaits(s.Alternate)
-	case *ast.ForStatement:
-		switch init := s.Initializer.(type) {
-		case *ast.ForLoopInitializerExpression:
-			init.Expression = rewriteExprAwaits(init.Expression)
-		case *ast.ForLoopInitializerVarDeclList:
-			for _, b := range init.List {
-				rewriteBindingAwaits(b)
-			}
-		case *ast.ForLoopInitializerLexicalDecl:
-			for _, b := range init.LexicalDeclaration.List {
-				rewriteBindingAwaits(b)
-			}
-		}
-		s.Test = rewriteExprAwaits(s.Test)
-		s.Update = rewriteExprAwaits(s.Update)
-		rewriteStmtAwaits(s.Body)
-	case *ast.ForInStatement:
-		rewriteForIntoAwaits(s.Into)
-		s.Source = rewriteExprAwaits(s.Source)
-		rewriteStmtAwaits(s.Body)
-	case *ast.ForOfStatement:
-		rewriteForIntoAwaits(s.Into)
-		s.Source = rewriteExprAwaits(s.Source)
-		if s.Await && s.Source != nil {
-			pos := s.Source.Idx0()
-			s.Source = &ast.CallExpression{
-				Callee: &ast.DotExpression{
-					Left:       &ast.Identifier{Name: awaitGuardName, Idx: pos},
-					Identifier: ast.Identifier{Name: "iter", Idx: pos},
-				},
-				LeftParenthesis:  pos,
-				ArgumentList:     []ast.Expression{s.Source},
-				RightParenthesis: s.Source.Idx1(),
-			}
-		}
-		rewriteStmtAwaits(s.Body)
-	case *ast.WhileStatement:
-		s.Test = rewriteExprAwaits(s.Test)
-		rewriteStmtAwaits(s.Body)
-	case *ast.DoWhileStatement:
-		rewriteStmtAwaits(s.Body)
-		s.Test = rewriteExprAwaits(s.Test)
-	case *ast.SwitchStatement:
-		s.Discriminant = rewriteExprAwaits(s.Discriminant)
-		for _, c := range s.Body {
-			c.Test = rewriteExprAwaits(c.Test)
-			for _, child := range c.Consequent {
-				rewriteStmtAwaits(child)
-			}
-		}
-	case *ast.TryStatement:
-		if s.Body != nil {
-			rewriteStmtAwaits(s.Body)
-		}
-		if s.Catch != nil {
-			if s.Catch.Parameter != nil {
-				rewriteExprAwaits(s.Catch.Parameter)
-			}
-			if s.Catch.Body != nil {
-				rewriteStmtAwaits(s.Catch.Body)
-			}
-		}
-		if s.Finally != nil {
-			rewriteStmtAwaits(s.Finally)
-		}
-	case *ast.WithStatement:
-		s.Object = rewriteExprAwaits(s.Object)
-		rewriteStmtAwaits(s.Body)
-		bindWithAwaitGuard(s)
-	case *ast.LabelledStatement:
-		rewriteStmtAwaits(s.Statement)
+	if fn.Body != nil {
+		rw.collectStmtEdits(fn.Body, true, edits)
 	}
-}
-
-func rewriteBindingAwaits(b *ast.Binding) {
-	if b == nil {
-		return
-	}
-	if b.Target != nil {
-		rewriteExprAwaits(b.Target)
-	}
-	b.Initializer = rewriteExprAwaits(b.Initializer)
-}
-
-func rewriteForIntoAwaits(into ast.ForInto) {
-	switch v := into.(type) {
-	case *ast.ForIntoExpression:
-		v.Expression = rewriteExprAwaits(v.Expression)
-	case *ast.ForIntoVar:
-		rewriteBindingAwaits(v.Binding)
-	case *ast.ForDeclaration:
-		rewriteExprAwaits(v.Target)
-	}
-}
-
-func rewritePropertyAwaits(props []ast.Property) {
-	for _, prop := range props {
-		switch p := prop.(type) {
-		case *ast.PropertyKeyed:
-			p.Key = rewriteExprAwaits(p.Key)
-			p.Value = rewriteExprAwaits(p.Value)
-		case *ast.PropertyShort:
-			p.Initializer = rewriteExprAwaits(p.Initializer)
-		case *ast.SpreadElement:
-			p.Expression = rewriteExprAwaits(p.Expression)
+	if fn.ExprBody != nil {
+		if rw.inAsync {
+			pos, end := fn.ExprBody.Range()
+			exprSrc := rw.renderRangeWithExpr(pos, end, fn.ExprBody)
+			*edits = append(*edits, textEdit{
+				pos:  pos,
+				end:  end,
+				text: fmt.Sprintf("%s.ret((%s))", rw.guardIdent, exprSrc),
+				seq:  rw.nextSeq(),
+			})
+		} else {
+			rw.collectExprEdits(fn.ExprBody, edits)
 		}
 	}
 }
 
-func rewriteClassAwaits(cls *ast.ClassLiteral) {
+func (rw *turnRewriter) collectClassEdits(cls *syntax.Class, edits *[]textEdit) {
 	if cls == nil {
 		return
 	}
-	cls.SuperClass = rewriteExprAwaits(cls.SuperClass)
-	for _, el := range cls.Body {
-		switch m := el.(type) {
-		case *ast.FieldDefinition:
-			if m.Computed {
-				m.Key = rewriteExprAwaits(m.Key)
-			}
-			m.Initializer = rewriteExprAwaits(m.Initializer)
-		case *ast.MethodDefinition:
-			if m.Computed {
-				m.Key = rewriteExprAwaits(m.Key)
-			}
-			rewriteFunctionAwaits(m.Body.ParameterList, m.Body.Body)
-		case *ast.ClassStaticBlock:
-			rewriteStmtAwaits(m.Block)
+	if cls.Super != nil {
+		rw.collectExprEdits(cls.Super, edits)
+	}
+	for _, m := range cls.Members {
+		if m.Computed && m.Key != nil {
+			rw.collectExprEdits(m.Key, edits)
+		}
+		if m.Value != nil {
+			rw.collectExprEdits(m.Value, edits)
+		}
+		if m.Body != nil {
+			prevAsync := rw.inAsync
+			rw.inAsync = false
+			rw.collectStmtEdits(m.Body, true, edits)
+			rw.inAsync = prevAsync
 		}
 	}
 }
 
-func rewriteParamAwaits(params *ast.ParameterList) {
-	for _, param := range params.List {
-		rewriteBindingAwaits(param)
+func (rw *turnRewriter) collectPatternEdits(pat syntax.Pattern, edits *[]textEdit) {
+	if pat == nil {
+		return
 	}
-	params.Rest = rewriteExprAwaits(params.Rest)
+	switch p := pat.(type) {
+	case *syntax.Ident:
+	case *syntax.MemberExpr:
+		rw.collectExprEdits(p, edits)
+	case *syntax.ArrayPattern:
+		for _, el := range p.Elems {
+			rw.collectPatternEdits(el, edits)
+		}
+		rw.collectPatternEdits(p.Rest, edits)
+	case *syntax.ObjectPattern:
+		for _, prop := range p.Props {
+			if prop.Computed {
+				rw.collectExprEdits(prop.Key, edits)
+			}
+			rw.collectPatternEdits(prop.Value, edits)
+		}
+		rw.collectPatternEdits(p.Rest, edits)
+	case *syntax.AssignPattern:
+		rw.collectPatternEdits(p.Target, edits)
+		rw.collectExprEdits(p.Default, edits)
+	}
 }
 
-func rewriteFunctionAwaits(params *ast.ParameterList, body *ast.BlockStatement) {
-	rewriteParamAwaits(params)
-	if body != nil {
-		rewriteStmtAwaits(body)
-	}
-}
-
-// guardAwait emits (guard.resume(await guard(value, true)) || await guard())().
-// A ready value can use native await ordering. A sibling can still interrupt
-// the turn before that await resumes. In that case suspend again, without
-// throwing into JS or interrupting the rest of the VM's microtask batch.
-// The thunk preserves falsy values and the receiver of (await f)().
-func guardAwait(e *ast.AwaitExpression) ast.Expression {
-	pos, end := e.Argument.Idx0(), e.Argument.Idx1()
-	guard := &ast.Identifier{Name: awaitGuardName, Idx: pos}
-	call := func(fn ast.Expression, args ...ast.Expression) *ast.CallExpression {
-		return &ast.CallExpression{Callee: fn, LeftParenthesis: pos, ArgumentList: args, RightParenthesis: end}
-	}
-	e.Argument = call(guard, e.Argument, &ast.BooleanLiteral{Idx: pos, Literal: "true", Value: true})
-	resume := &ast.DotExpression{Left: guard, Identifier: ast.Identifier{Name: "resume", Idx: pos}}
-	return call(&ast.BinaryExpression{
-		Operator: token.LOGICAL_OR,
-		Left:     call(resume, e),
-		Right:    &ast.AwaitExpression{Await: e.Await, Argument: call(guard)},
-	})
-}
-
-func rewriteExprAwaits(expr ast.Expression) ast.Expression {
+func (rw *turnRewriter) collectExprEdits(expr syntax.Expr, edits *[]textEdit) {
 	if expr == nil {
-		return nil
+		return
 	}
 	switch e := expr.(type) {
-	case *ast.FunctionLiteral:
-		rewriteFunctionAwaits(e.ParameterList, e.Body)
-	case *ast.ArrowFunctionLiteral:
-		rewriteParamAwaits(e.ParameterList)
-		switch body := e.Body.(type) {
-		case *ast.BlockStatement:
-			rewriteStmtAwaits(body)
-		case *ast.ExpressionBody:
-			body.Expression = rewriteExprAwaits(body.Expression)
+	case *syntax.AwaitExpr:
+		*edits = append(*edits, textEdit{
+			pos:  e.Pos,
+			end:  e.End,
+			text: rw.renderAwaitExpr(e),
+			seq:  rw.nextSeq(),
+		})
+	case *syntax.Function:
+		rw.collectFuncBodyEdits(e, edits)
+	case *syntax.Class:
+		rw.collectClassEdits(e, edits)
+	case *syntax.UnaryExpr:
+		rw.collectExprEdits(e.X, edits)
+	case *syntax.UpdateExpr:
+		rw.collectExprEdits(e.X, edits)
+	case *syntax.BinaryExpr:
+		rw.collectExprEdits(e.X, edits)
+		rw.collectExprEdits(e.Y, edits)
+	case *syntax.LogicalExpr:
+		rw.collectExprEdits(e.X, edits)
+		rw.collectExprEdits(e.Y, edits)
+	case *syntax.AssignExpr:
+		rw.collectPatternEdits(e.Target, edits)
+		rw.collectExprEdits(e.Value, edits)
+	case *syntax.CondExpr:
+		rw.collectExprEdits(e.Test, edits)
+		rw.collectExprEdits(e.Cons, edits)
+		rw.collectExprEdits(e.Alt, edits)
+	case *syntax.SeqExpr:
+		for _, x := range e.Exprs {
+			rw.collectExprEdits(x, edits)
 		}
-	case *ast.ClassLiteral:
-		rewriteClassAwaits(e)
-		return e
-	case *ast.YieldExpression:
-		e.Argument = rewriteExprAwaits(e.Argument)
-	case *ast.AwaitExpression:
-		e.Argument = rewriteExprAwaits(e.Argument)
-		return guardAwait(e)
-	case *ast.AssignExpression:
-		e.Left = rewriteExprAwaits(e.Left)
-		e.Right = rewriteExprAwaits(e.Right)
-	case *ast.BinaryExpression:
-		e.Left = rewriteExprAwaits(e.Left)
-		e.Right = rewriteExprAwaits(e.Right)
-	case *ast.UnaryExpression:
-		e.Operand = rewriteExprAwaits(e.Operand)
-	case *ast.ConditionalExpression:
-		e.Test = rewriteExprAwaits(e.Test)
-		e.Consequent = rewriteExprAwaits(e.Consequent)
-		e.Alternate = rewriteExprAwaits(e.Alternate)
-	case *ast.CallExpression:
-		e.Callee = rewriteExprAwaits(e.Callee)
-		for i, arg := range e.ArgumentList {
-			e.ArgumentList[i] = rewriteExprAwaits(arg)
+	case *syntax.CallExpr:
+		rw.collectExprEdits(e.Callee, edits)
+		for _, a := range e.Args {
+			rw.collectExprEdits(a, edits)
 		}
-	case *ast.NewExpression:
-		e.Callee = rewriteExprAwaits(e.Callee)
-		for i, arg := range e.ArgumentList {
-			e.ArgumentList[i] = rewriteExprAwaits(arg)
+	case *syntax.NewExpr:
+		rw.collectExprEdits(e.Callee, edits)
+		for _, a := range e.Args {
+			rw.collectExprEdits(a, edits)
 		}
-	case *ast.SequenceExpression:
-		for i, item := range e.Sequence {
-			e.Sequence[i] = rewriteExprAwaits(item)
+	case *syntax.MemberExpr:
+		rw.collectExprEdits(e.Object, edits)
+		if e.Computed {
+			rw.collectExprEdits(e.Prop, edits)
 		}
-	case *ast.ArrayLiteral:
-		for i, item := range e.Value {
-			e.Value[i] = rewriteExprAwaits(item)
+	case *syntax.OptChain:
+		rw.collectExprEdits(e.X, edits)
+	case *syntax.SpreadElem:
+		rw.collectExprEdits(e.X, edits)
+	case *syntax.YieldExpr:
+		rw.collectExprEdits(e.X, edits)
+	case *syntax.ArrayLit:
+		for _, el := range e.Elems {
+			rw.collectExprEdits(el, edits)
 		}
-	case *ast.ObjectLiteral:
-		rewritePropertyAwaits(e.Value)
-	case *ast.TemplateLiteral:
-		e.Tag = rewriteExprAwaits(e.Tag)
-		for i, item := range e.Expressions {
-			e.Expressions[i] = rewriteExprAwaits(item)
+	case *syntax.ObjectLit:
+		for _, prop := range e.Props {
+			if prop.Computed && prop.Key != nil {
+				rw.collectExprEdits(prop.Key, edits)
+			}
+			rw.collectExprEdits(prop.Value, edits)
 		}
-	case *ast.PrivateDotExpression:
-		e.Left = rewriteExprAwaits(e.Left)
-	case *ast.DotExpression:
-		e.Left = rewriteExprAwaits(e.Left)
-	case *ast.BracketExpression:
-		e.Left = rewriteExprAwaits(e.Left)
-		e.Member = rewriteExprAwaits(e.Member)
-	case *ast.Optional:
-		e.Expression = rewriteExprAwaits(e.Expression)
-	case *ast.OptionalChain:
-		e.Expression = rewriteExprAwaits(e.Expression)
-	case *ast.SpreadElement:
-		e.Expression = rewriteExprAwaits(e.Expression)
-	case *ast.ArrayPattern:
-		for i, el := range e.Elements {
-			e.Elements[i] = rewriteExprAwaits(el)
+	case *syntax.TemplateLit:
+		for _, x := range e.Exprs {
+			rw.collectExprEdits(x, edits)
 		}
-		e.Rest = rewriteExprAwaits(e.Rest)
-	case *ast.ObjectPattern:
-		rewritePropertyAwaits(e.Properties)
-		e.Rest = rewriteExprAwaits(e.Rest)
-	case *ast.Binding:
-		rewriteBindingAwaits(e)
+	case *syntax.TaggedTemplate:
+		rw.collectExprEdits(e.Tag, edits)
+		if e.Quasi != nil {
+			rw.collectExprEdits(e.Quasi, edits)
+		}
+	case *syntax.ImportCall:
+		rw.collectExprEdits(e.Source, edits)
 	}
-	return expr
 }
 
-// rewriteNestedVars converts var declarations inside top-level control flow blocks
-// into assignments (since their names are hoisted via __doro_var at the top of the turn).
-func rewriteNestedVars(stmt ast.Statement, addVar func(unistring.String)) ast.Statement {
+func (rw *turnRewriter) rewriteNestedVarDecl(v *syntax.VarDecl, stmtContext bool) string {
+	var exprs []string
+	for _, d := range v.Decls {
+		for _, id := range syntax.BoundNames(d.Target) {
+			rw.addVar(id.Name)
+		}
+		if d.Init != nil {
+			targetSrc := rw.renderPattern(d.Target)
+			initSrc := rw.renderDeclaratorInit(d)
+			exprs = append(exprs, fmt.Sprintf("(%s=(%s))", targetSrc, initSrc))
+		}
+	}
+	if len(exprs) == 0 {
+		if stmtContext {
+			return ";"
+		}
+		return ""
+	}
+	joined := strings.Join(exprs, ",")
+	if stmtContext {
+		return joined + ";"
+	}
+	return joined
+}
+
+func (rw *turnRewriter) collectStmtEdits(stmt syntax.Stmt, inNestedFunc bool, edits *[]textEdit) {
 	if stmt == nil {
-		return nil
+		return
 	}
 	switch s := stmt.(type) {
-	case *ast.VariableStatement:
-		var exprs []ast.Expression
-		for _, b := range s.List {
-			for _, name := range extractTargetNames(b.Target) {
-				addVar(name)
-			}
-			if b.Initializer != nil {
-				exprs = append(exprs, &ast.AssignExpression{
-					Operator: token.ASSIGN,
-					Left:     b.Target,
-					Right:    b.Initializer,
-				})
-			}
+	case *syntax.BlockStmt:
+		for _, child := range s.Body {
+			rw.collectStmtEdits(child, inNestedFunc, edits)
 		}
-		if len(exprs) == 0 {
-			return &ast.EmptyStatement{Semicolon: s.Var}
+	case *syntax.ExprStmt:
+		rw.collectExprEdits(s.X, edits)
+	case *syntax.ReturnStmt:
+		if !inNestedFunc && s.Result == nil {
+			*edits = append(*edits, textEdit{
+				pos:  s.Pos,
+				end:  s.End,
+				text: preserveNewlines(rw.src[s.Pos:s.End], rw.bareReturnStmt),
+				seq:  rw.nextSeq(),
+			})
+			return
 		}
-		if len(exprs) == 1 {
-			return &ast.ExpressionStatement{Expression: exprs[0]}
+		if rw.inAsync && s.Result != nil {
+			resPos, resEnd := s.Result.Range()
+			resSrc := rw.renderRangeWithExpr(resPos, resEnd, s.Result)
+			*edits = append(*edits, textEdit{
+				pos:  resPos,
+				end:  resEnd,
+				text: fmt.Sprintf("%s.ret((%s))", rw.guardIdent, resSrc),
+				seq:  rw.nextSeq(),
+			})
+			return
 		}
-		return &ast.ExpressionStatement{Expression: &ast.SequenceExpression{Sequence: exprs}}
-
-	case *ast.BlockStatement:
-		for i, child := range s.List {
-			s.List[i] = rewriteNestedVars(child, addVar)
+		rw.collectExprEdits(s.Result, edits)
+	case *syntax.ThrowStmt:
+		rw.collectExprEdits(s.X, edits)
+	case *syntax.VarDecl:
+		if !inNestedFunc && s.Kind == syntax.DeclVar {
+			*edits = append(*edits, textEdit{
+				pos:  s.Pos,
+				end:  s.End,
+				text: preserveNewlines(rw.src[s.Pos:s.End], rw.rewriteNestedVarDecl(s, true)),
+				seq:  rw.nextSeq(),
+			})
+			return
 		}
-	case *ast.IfStatement:
-		s.Consequent = rewriteNestedVars(s.Consequent, addVar)
-		s.Alternate = rewriteNestedVars(s.Alternate, addVar)
-	case *ast.ForStatement:
-		if initVar, ok := s.Initializer.(*ast.ForLoopInitializerVarDeclList); ok {
-			var exprs []ast.Expression
-			for _, b := range initVar.List {
-				for _, name := range extractTargetNames(b.Target) {
-					addVar(name)
-				}
-				if b.Initializer != nil {
-					exprs = append(exprs, &ast.AssignExpression{
-						Operator: token.ASSIGN,
-						Left:     b.Target,
-						Right:    b.Initializer,
+		for _, d := range s.Decls {
+			rw.collectPatternEdits(d.Target, edits)
+			rw.collectExprEdits(d.Init, edits)
+		}
+	case *syntax.FuncDecl:
+		rw.collectFuncBodyEdits(s.Func, edits)
+	case *syntax.ClassDecl:
+		rw.collectClassEdits(s.Class, edits)
+	case *syntax.IfStmt:
+		rw.collectExprEdits(s.Cond, edits)
+		rw.collectStmtEdits(s.Then, inNestedFunc, edits)
+		rw.collectStmtEdits(s.Else, inNestedFunc, edits)
+	case *syntax.ForStmt:
+		if s.Init != nil {
+			switch init := s.Init.(type) {
+			case *syntax.VarDecl:
+				if !inNestedFunc && init.Kind == syntax.DeclVar {
+					*edits = append(*edits, textEdit{
+						pos:  init.Pos,
+						end:  init.End,
+						text: preserveNewlines(rw.src[init.Pos:init.End], rw.rewriteNestedVarDecl(init, false)),
+						seq:  rw.nextSeq(),
 					})
+				} else {
+					for _, d := range init.Decls {
+						rw.collectPatternEdits(d.Target, edits)
+						rw.collectExprEdits(d.Init, edits)
+					}
+				}
+			case syntax.Expr:
+				rw.collectExprEdits(init, edits)
+			}
+		}
+		rw.collectExprEdits(s.Cond, edits)
+		rw.collectExprEdits(s.Update, edits)
+		rw.collectStmtEdits(s.Body, inNestedFunc, edits)
+	case *syntax.ForInOfStmt:
+		var annexBInit *syntax.Declarator
+		switch left := s.Left.(type) {
+		case *syntax.VarDecl:
+			if !inNestedFunc && left.Kind == syntax.DeclVar && len(left.Decls) == 1 {
+				d := left.Decls[0]
+				for _, id := range syntax.BoundNames(d.Target) {
+					rw.addVar(id.Name)
+				}
+				targetSrc := rw.renderPattern(d.Target)
+				*edits = append(*edits, textEdit{
+					pos:  left.Pos,
+					end:  left.End,
+					text: preserveNewlines(rw.src[left.Pos:left.End], targetSrc),
+					seq:  rw.nextSeq(),
+				})
+				if d.Init != nil && !s.Of {
+					annexBInit = d
+				}
+			} else {
+				for _, d := range left.Decls {
+					rw.collectPatternEdits(d.Target, edits)
+					rw.collectExprEdits(d.Init, edits)
 				}
 			}
-			if len(exprs) == 0 {
-				s.Initializer = nil
-			} else if len(exprs) == 1 {
-				s.Initializer = &ast.ForLoopInitializerExpression{Expression: exprs[0]}
+		case syntax.Pattern:
+			rw.collectPatternEdits(left, edits)
+		}
+
+		if s.Right != nil {
+			rightPos, rightEnd := s.Right.Range()
+			if s.Of && s.Await {
+				rightSrc := rw.renderExpr(s.Right)
+				if _, isSeq := s.Right.(*syntax.SeqExpr); isSeq {
+					rightSrc = "(" + rightSrc + ")"
+				}
+				*edits = append(*edits, textEdit{
+					pos:  rightPos,
+					end:  rightEnd,
+					text: fmt.Sprintf("%s.iter(%s)", rw.guardIdent, rightSrc),
+					seq:  rw.nextSeq(),
+				})
+			} else if annexBInit != nil {
+				targetSrc := rw.renderPattern(annexBInit.Target)
+				initSrc := rw.renderDeclaratorInit(annexBInit)
+				rightSrc := rw.renderExpr(s.Right)
+				*edits = append(*edits, textEdit{
+					pos:  rightPos,
+					end:  rightEnd,
+					text: fmt.Sprintf("((%s=(%s)),(%s))", targetSrc, initSrc, rightSrc),
+					seq:  rw.nextSeq(),
+				})
 			} else {
-				s.Initializer = &ast.ForLoopInitializerExpression{Expression: &ast.SequenceExpression{Sequence: exprs}}
+				rw.collectExprEdits(s.Right, edits)
 			}
 		}
-		s.Body = rewriteNestedVars(s.Body, addVar)
-	case *ast.ForInStatement:
-		if intoVar, ok := s.Into.(*ast.ForIntoVar); ok && intoVar.Binding != nil {
-			for _, name := range extractTargetNames(intoVar.Binding.Target) {
-				addVar(name)
-			}
-			s.Into = &ast.ForIntoExpression{Expression: intoVar.Binding.Target}
-		}
-		s.Body = rewriteNestedVars(s.Body, addVar)
-	case *ast.ForOfStatement:
-		if intoVar, ok := s.Into.(*ast.ForIntoVar); ok && intoVar.Binding != nil {
-			for _, name := range extractTargetNames(intoVar.Binding.Target) {
-				addVar(name)
-			}
-			s.Into = &ast.ForIntoExpression{Expression: intoVar.Binding.Target}
-		}
-		s.Body = rewriteNestedVars(s.Body, addVar)
-	case *ast.WhileStatement:
-		s.Body = rewriteNestedVars(s.Body, addVar)
-	case *ast.DoWhileStatement:
-		s.Body = rewriteNestedVars(s.Body, addVar)
-	case *ast.SwitchStatement:
-		for _, c := range s.Body {
-			for i, child := range c.Consequent {
-				c.Consequent[i] = rewriteNestedVars(child, addVar)
+		rw.collectStmtEdits(s.Body, inNestedFunc, edits)
+	case *syntax.WhileStmt:
+		rw.collectExprEdits(s.Cond, edits)
+		rw.collectStmtEdits(s.Body, inNestedFunc, edits)
+	case *syntax.DoWhileStmt:
+		rw.collectStmtEdits(s.Body, inNestedFunc, edits)
+		rw.collectExprEdits(s.Cond, edits)
+	case *syntax.SwitchStmt:
+		rw.collectExprEdits(s.Disc, edits)
+		for _, c := range s.Cases {
+			rw.collectExprEdits(c.Test, edits)
+			for _, child := range c.Body {
+				rw.collectStmtEdits(child, inNestedFunc, edits)
 			}
 		}
-	case *ast.TryStatement:
-		if s.Body != nil {
-			rewriteNestedVars(s.Body, addVar)
+	case *syntax.TryStmt:
+		if s.Block != nil {
+			rw.collectStmtEdits(s.Block, inNestedFunc, edits)
 		}
-		if s.Catch != nil && s.Catch.Body != nil {
-			rewriteNestedVars(s.Catch.Body, addVar)
+		if s.Param != nil {
+			rw.collectPatternEdits(s.Param, edits)
 		}
-		if s.Finally != nil {
-			rewriteNestedVars(s.Finally, addVar)
+		if s.Handler != nil {
+			rw.collectStmtEdits(s.Handler, inNestedFunc, edits)
 		}
-	case *ast.WithStatement:
-		s.Body = rewriteNestedVars(s.Body, addVar)
-	case *ast.LabelledStatement:
-		s.Statement = rewriteNestedVars(s.Statement, addVar)
+		if s.Finalizer != nil {
+			rw.collectStmtEdits(s.Finalizer, inNestedFunc, edits)
+		}
+	case *syntax.WithStmt:
+		if !inNestedFunc && !rw.inWithReturn && canWrapWithBody(s.Body) && containsTopLevelBareReturn(s.Body) {
+			// A bare `return;` inside sloppy `with (proxy)` must never resolve
+			// the sentinel identifier through `proxy`. Jump out via a labeled
+			// break (labels bypass object environments) and return noResIdent
+			// outside the `with` scope, preserving try/finally & loop control flow.
+			flag, lbl := rw.nextWithReturnNames()
+			prevStmt, prevInWith := rw.bareReturnStmt, rw.inWithReturn
+			rw.bareReturnStmt = fmt.Sprintf("break %s;", lbl)
+			rw.inWithReturn = true
+
+			var innerEdits []textEdit
+			rw.collectExprEdits(s.Object, &innerEdits)
+			bodyPos, bodyEnd := s.Body.Range()
+			bodySrc := rw.renderStmt(s.Body, false)
+			if containsAwaitOrForAwait(s.Body) {
+				bodySrc = wrapWithAwaitGuard(bodySrc, rw.guardIdent, rw.unwrapIdent)
+			}
+			innerEdits = append(innerEdits, textEdit{
+				pos:  bodyPos,
+				end:  bodyEnd,
+				text: bodySrc,
+				seq:  rw.nextSeq(),
+			})
+			withSrc := applyEdits(rw.src, s.Pos, s.End, innerEdits)
+
+			rw.bareReturnStmt = prevStmt
+			rw.inWithReturn = prevInWith
+
+			*edits = append(*edits, textEdit{
+				pos:  s.Pos,
+				end:  s.End,
+				text: fmt.Sprintf("{let %s=true;%s:{%s;%s=false;}if(%s)return %s;}", flag, lbl, withSrc, flag, flag, rw.noResIdent),
+				seq:  rw.nextSeq(),
+			})
+			return
+		}
+		rw.collectExprEdits(s.Object, edits)
+		if canWrapWithBody(s.Body) && containsAwaitOrForAwait(s.Body) {
+			bodyPos, bodyEnd := s.Body.Range()
+			bodySrc := rw.renderStmt(s.Body, inNestedFunc)
+			*edits = append(*edits, textEdit{
+				pos:  bodyPos,
+				end:  bodyEnd,
+				text: wrapWithAwaitGuard(bodySrc, rw.guardIdent, rw.unwrapIdent),
+				seq:  rw.nextSeq(),
+			})
+			return
+		}
+		rw.collectStmtEdits(s.Body, inNestedFunc, edits)
+	case *syntax.LabeledStmt:
+		rw.collectStmtEdits(s.Body, inNestedFunc, edits)
 	}
-	return stmt
+}
+
+// findAssignAfter locates the '=' token between start and limit (skipping
+// whitespace and JS comments) and returns the byte offset immediately after '='.
+func findAssignAfter(src string, start, limit int) int {
+	i := start
+	for i < limit {
+		c := src[i]
+		if c == '/' && i+1 < limit {
+			if src[i+1] == '/' {
+				i += 2
+				for i < limit {
+					if step, ok := lineTerminatorAt(src, i); ok {
+						i += step
+						break
+					}
+					i++
+				}
+				continue
+			}
+			if src[i+1] == '*' {
+				i += 2
+				for i+1 < limit && !(src[i] == '*' && src[i+1] == '/') {
+					i++
+				}
+				if i+1 < limit {
+					i += 2
+				} else {
+					return -1
+				}
+				continue
+			}
+		}
+		if c == '=' {
+			return i + 1
+		}
+		i++
+	}
+	return -1
+}
+
+func lineTerminatorAt(s string, i int) (int, bool) {
+	if i >= len(s) {
+		return 0, false
+	}
+	switch s[i] {
+	case '\n':
+		return 1, true
+	case '\r':
+		if i+1 < len(s) && s[i+1] == '\n' {
+			return 2, true
+		}
+		return 1, true
+	case 0xe2:
+		if i+2 < len(s) && s[i+1] == 0x80 && (s[i+2] == 0xa8 || s[i+2] == 0xa9) {
+			return 3, true
+		}
+	}
+	return 0, false
+}
+
+func hasLineTerminator(s string) bool {
+	for i := 0; i < len(s); {
+		if _, ok := lineTerminatorAt(s, i); ok {
+			return true
+		}
+		i++
+	}
+	return false
+}
+
+func countLineTerminators(s string) int {
+	n := 0
+	for i := 0; i < len(s); {
+		if step, ok := lineTerminatorAt(s, i); ok {
+			n++
+			i += step
+			continue
+		}
+		i++
+	}
+	return n
+}
+
+func preserveNewlines(orig, replacement string) string {
+	origLines := countLineTerminators(orig)
+	replLines := countLineTerminators(replacement)
+	if origLines > replLines {
+		return replacement + strings.Repeat("\n", origLines-replLines)
+	}
+	return replacement
+}
+
+// blankNonNewlines replaces every non-line-terminator rune in s with an ASCII
+// space so column counts (measured in Unicode code points by syntax.File) and
+// line numbers stay identical to the original source.
+func blankNonNewlines(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if step, ok := lineTerminatorAt(s, i); ok {
+			b.WriteString(s[i : i+step])
+			i += step
+			continue
+		}
+		_, sz := utf8.DecodeRuneInString(s[i:])
+		b.WriteByte(' ')
+		i += sz
+	}
+	return b.String()
 }
 
 func countUserLines(s string) int {
-	lines := 1
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '\n':
-			lines++
-		case '\r':
-			lines++
-			if i+1 < len(s) && s[i+1] == '\n' {
-				i++
-			}
-		case 0xe2:
-			// UTF-8 encoding of U+2028 (E2 80 A8) and U+2029 (E2 80 A9).
-			if i+2 < len(s) && s[i+1] == 0x80 && (s[i+2] == 0xa8 || s[i+2] == 0xa9) {
-				lines++
-				i += 2
-			}
-		}
-	}
-	return lines
+	return 1 + countLineTerminators(s)
 }
 
-func mapWrapperLine(line, userLineCount int) int {
-	if line <= 1 {
+func byteOffsetLineCol(s string, offset int) (line, col int) {
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > len(s) {
+		offset = len(s)
+	}
+	line, col = 1, 1
+	for i := 0; i < offset; {
+		if step, ok := lineTerminatorAt(s, i); ok {
+			line++
+			col = 1
+			i += step
+			continue
+		}
+		_, sz := utf8.DecodeRuneInString(s[i:])
+		col++
+		i += sz
+	}
+	return line, col
+}
+
+// mapWrapperLine maps a 1-based line number from wrapped source back to 1-based user source.
+func mapWrapperLine(wrapperLine, userLineCount int) int {
+	if wrapperLine <= 0 {
+		return 0
+	}
+	if wrapperLine <= 1 {
 		return 1
 	}
-	mapped := line - 1
+	mapped := wrapperLine - 1
 	if userLineCount > 0 && mapped > userLineCount {
 		return userLineCount
 	}
 	return mapped
 }
 
-// Turns add a wrapper line. CommonJS keeps the original line numbers,
-// with only the first line shifted by the inline function header.
-func syntaxPosition(pos file.Position, lines, inlinePrefix int) file.Position {
+func mapSyntaxPosition(line, col, userLineCount, inlinePrefix int) (int, int) {
 	if inlinePrefix == 0 {
-		pos.Line = mapWrapperLine(pos.Line, lines)
+		line = mapWrapperLine(line, userLineCount)
 	} else {
-		if pos.Line == 1 {
-			pos.Column = max(1, pos.Column-inlinePrefix)
+		if line == 1 {
+			col = max(1, col-inlinePrefix)
 		}
-		pos.Line = max(1, min(lines, pos.Line))
+		if userLineCount > 0 {
+			line = max(1, min(userLineCount, line))
+		} else if line < 1 {
+			line = 1
+		}
 	}
-	return pos
+	return line, col
 }
 
-func mapParseError(filename string, userLineCount, inlinePrefix int, err error) *EvalError {
-	var errList parser.ErrorList
-	if errors.As(err, &errList) && len(errList) > 0 {
-		first := errList[0]
-		pos := file.Position{Filename: filename}
-		if first.File != nil {
-			pos = first.File.Position(first.Offset)
-		}
-		pos = syntaxPosition(pos, userLineCount, inlinePrefix)
+func mapSyntaxError(filename string, userLineCount int, err error) *EvalError {
+	return mapSyntaxErrorWithPrefix(filename, userLineCount, 0, err)
+}
+
+func mapSyntaxErrorWithPrefix(filename string, userLineCount, inlinePrefix int, err error) *EvalError {
+	var mse *moejs.SyntaxError
+	if errors.As(err, &mse) {
+		line, col := mapSyntaxPosition(mse.Line, mse.Column, userLineCount, inlinePrefix)
 		return &EvalError{
 			Kind:     ErrKindSyntax,
-			Message:  first.Message,
+			Message:  mse.Message,
 			Filename: filename,
-			Line:     pos.Line,
-			Column:   pos.Column,
-			Cause:    err,
+			Line:     line,
+			Column:   col,
+			Cause:    mse,
+		}
+	}
+	var sse *syntax.Error
+	if errors.As(err, &sse) {
+		line, col := mapSyntaxPosition(sse.Line, sse.Col, userLineCount, inlinePrefix)
+		return &EvalError{
+			Kind:     ErrKindSyntax,
+			Message:  sse.Message(),
+			Filename: filename,
+			Line:     line,
+			Column:   col,
+			Cause:    sse,
 		}
 	}
 	return &EvalError{
 		Kind:     ErrKindSyntax,
 		Message:  err.Error(),
 		Filename: filename,
+		Line:     1,
+		Column:   1,
 		Cause:    err,
 	}
 }
 
-// Only turn programs still have a wrapper line at compile time.
-func mapCompileError(filename string, turnLines int, err error) *EvalError {
-	var cse *goja.CompilerSyntaxError
-	if errors.As(err, &cse) {
-		pos := file.Position{Filename: filename}
-		if cse.File != nil {
-			pos = cse.File.Position(cse.Offset)
-		}
-		if turnLines > 0 {
-			pos.Line = mapWrapperLine(pos.Line, turnLines)
-		}
-		return &EvalError{
-			Kind:     ErrKindSyntax,
-			Message:  cse.Message,
-			Filename: filename,
-			Line:     pos.Line,
-			Column:   pos.Column,
-			Cause:    err,
-		}
+// turnLooksLikeESM performs a lightweight lexical scan skipping comments, strings,
+// templates, and regex literals while tracking ASI statement boundaries and member
+// access (obj.import) to detect ECMAScript import/export statements, import.meta,
+// or dynamic import().
+func turnLooksLikeESM(source string) bool {
+	n := len(source)
+	i := 0
+	isIdentChar := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
 	}
-	return &EvalError{
-		Kind:     ErrKindSyntax,
-		Message:  err.Error(),
-		Filename: filename,
-		Cause:    err,
+	skipWSAndComments := func(pos int) int {
+		for pos < n {
+			c := source[pos]
+			if c == ' ' || c == '\t' {
+				pos++
+				continue
+			}
+			if step, ok := lineTerminatorAt(source, pos); ok {
+				pos += step
+				continue
+			}
+			if c == '/' && pos+1 < n {
+				if source[pos+1] == '/' {
+					pos += 2
+					for pos < n {
+						if _, nl := lineTerminatorAt(source, pos); nl {
+							break
+						}
+						pos++
+					}
+					continue
+				}
+				if source[pos+1] == '*' {
+					pos += 2
+					for pos+1 < n && !(source[pos] == '*' && source[pos+1] == '/') {
+						pos++
+					}
+					if pos+1 < n {
+						pos += 2
+					} else {
+						pos = n
+					}
+					continue
+				}
+			}
+			break
+		}
+		return pos
 	}
+
+	atStmtStart := true
+	prevWasDot := false
+	regexAllowed := true
+	parenDepth := 0
+
+	for i < n {
+		c := source[i]
+		if step, ok := lineTerminatorAt(source, i); ok {
+			if parenDepth == 0 {
+				atStmtStart = true
+			}
+			i += step
+			continue
+		}
+		if c == ' ' || c == '\t' {
+			i++
+			continue
+		}
+		if c == '/' {
+			if i+1 < n && source[i+1] == '/' {
+				i += 2
+				for i < n {
+					if _, nl := lineTerminatorAt(source, i); nl {
+						break
+					}
+					i++
+				}
+				continue
+			}
+			if i+1 < n && source[i+1] == '*' {
+				i += 2
+				for i+1 < n && !(source[i] == '*' && source[i+1] == '/') {
+					if step, nl := lineTerminatorAt(source, i); nl {
+						if parenDepth == 0 {
+							atStmtStart = true
+						}
+						i += step
+						continue
+					}
+					i++
+				}
+				if i+1 < n {
+					i += 2
+				} else {
+					i = n
+				}
+				continue
+			}
+			if regexAllowed {
+				i++
+				inClass := false
+				for i < n {
+					if _, nl := lineTerminatorAt(source, i); nl {
+						break
+					}
+					ch := source[i]
+					if ch == '\\' {
+						i += 2
+						continue
+					}
+					if ch == '[' {
+						inClass = true
+						i++
+						continue
+					}
+					if ch == ']' && inClass {
+						inClass = false
+						i++
+						continue
+					}
+					if ch == '/' && !inClass {
+						i++
+						for i < n && isIdentChar(source[i]) {
+							i++
+						}
+						break
+					}
+					i++
+				}
+				atStmtStart = false
+				prevWasDot = false
+				regexAllowed = false
+				continue
+			}
+			atStmtStart = false
+			prevWasDot = false
+			regexAllowed = true
+			i++
+			continue
+		}
+		if c == '\'' || c == '"' || c == '`' {
+			quote := c
+			i++
+			for i < n {
+				if source[i] == '\\' {
+					i += 2
+					continue
+				}
+				if source[i] == quote {
+					i++
+					break
+				}
+				i++
+			}
+			atStmtStart = false
+			prevWasDot = false
+			regexAllowed = false
+			continue
+		}
+		if c == ';' || c == '{' || c == '}' {
+			atStmtStart = true
+			prevWasDot = false
+			regexAllowed = true
+			i++
+			continue
+		}
+		if c == '(' {
+			parenDepth++
+			atStmtStart = false
+			prevWasDot = false
+			regexAllowed = true
+			i++
+			continue
+		}
+		if c == ')' {
+			if parenDepth > 0 {
+				parenDepth--
+			}
+			atStmtStart = false
+			prevWasDot = false
+			regexAllowed = false
+			i++
+			continue
+		}
+		if c == '.' {
+			if i+2 < n && source[i+1] == '.' && source[i+2] == '.' {
+				atStmtStart = false
+				prevWasDot = false
+				regexAllowed = true
+				i += 3
+				continue
+			}
+			atStmtStart = false
+			prevWasDot = true
+			regexAllowed = false
+			i++
+			continue
+		}
+		if isIdentChar(c) {
+			start := i
+			for i < n && isIdentChar(source[i]) {
+				i++
+			}
+			word := source[start:i]
+			next := skipWSAndComments(i)
+			if !prevWasDot {
+				if word == "import" && next < n {
+					nc := source[next]
+					if nc == '(' || nc == '.' {
+						return true
+					}
+					if atStmtStart && (nc == '{' || nc == '*' || nc == '"' || nc == '\'' || isIdentChar(nc)) {
+						return true
+					}
+				}
+				if word == "export" && atStmtStart && next < n {
+					nc := source[next]
+					if nc == '{' || nc == '*' || isIdentChar(nc) {
+						return true
+					}
+				}
+			}
+			atStmtStart = false
+			prevWasDot = false
+			switch word {
+			case "return", "throw", "case", "in", "of", "typeof", "void", "delete", "new", "yield", "await", "else", "do":
+				regexAllowed = true
+			default:
+				regexAllowed = false
+			}
+			continue
+		}
+		atStmtStart = false
+		prevWasDot = false
+		switch c {
+		case ']', '+', '-':
+			regexAllowed = (c != ']')
+		case '[', ',', ':', '=', '!', '?', '&', '|', '^', '~', '*', '%', '<', '>':
+			regexAllowed = true
+		default:
+			regexAllowed = false
+		}
+		i++
+	}
+	return false
 }

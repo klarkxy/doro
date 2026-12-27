@@ -5,7 +5,7 @@ description: Use doro mode (MCP `run_code`) for batch analysis, data transformat
 
 # doro mode (`run_code`)
 
-`doro mcp` exposes a single `run_code` tool backed by a persistent JavaScript window (powered by goja) with host-mounted capabilities (such as `--preset coding`, local CommonJS modules, or bridged downstream MCP servers).
+`doro mcp` exposes a single `run_code` tool backed by a persistent JavaScript window (powered by MoeJS) with host-mounted capabilities (such as `--preset coding`, local CommonJS modules, or bridged downstream MCP servers).
 
 ## When to Reach for `run_code`
 

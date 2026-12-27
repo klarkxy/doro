@@ -114,7 +114,7 @@ func (f SourceLoaderFunc) Load(virtualPath string) ([]byte, error) {
 }
 
 // NativeModule describes a host-registered module with Go-typed exports.
-// Values in Exports must be plain Go values or HostFuncs (never goja types).
+// Values in Exports must be plain Go values or HostFuncs (never JS engine types).
 type NativeModule struct {
 	Name        string
 	Description string

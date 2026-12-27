@@ -8,12 +8,21 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
-	"github.com/dop251/goja"
+	"github.com/MoeForge/moejs"
 )
 
-// Only the engine knows the concrete JS exception type. The public
-// session test independently checks its exposed stack and host cause.
+func runForeignScript(t *testing.T, rt *moejs.Runtime, src string) (moejs.Value, error) {
+	t.Helper()
+	sc, err := moejs.CompileScript("foreign.js", src)
+	if err != nil {
+		t.Fatalf("CompileScript: %v", err)
+	}
+	return rt.RunScript(sc)
+}
+
+// Only the engine knows the concrete JS exception type.
 func TestSyncArgumentExceptionChain(t *testing.T) {
 	r, err := NewRuntime(RuntimeOptions{})
 	if err != nil {
@@ -26,9 +35,10 @@ func TestSyncArgumentExceptionChain(t *testing.T) {
 		const original = Promise.prototype.then
 		Promise.prototype.then = function() { Promise.prototype.then = original; inputs.fn() }
 		1`, map[string]any{"fn": fn})
-	var ex *goja.Exception
-	if !errors.As(err, &ex) || !errors.Is(err, cause) || len(ex.Stack()) == 0 {
-		t.Fatalf("missing synchronous exception, stack or cause: %v", err)
+	var ex *moejs.Exception
+	var ev *EvalError
+	if !errors.As(err, &ex) || !errors.As(err, &ev) || !errors.Is(err, cause) || len(ev.Stack) == 0 {
+		t.Fatalf("missing synchronous exception, stack or cause: err=%v ev=%+v", err, ev)
 	}
 }
 
@@ -131,21 +141,20 @@ func TestRethrownGoErrorDoesNotReadValue(t *testing.T) {
 }
 
 func TestHostArgumentWithJSException(t *testing.T) {
-	foreign := goja.New()
-	if err := foreign.Set("bad", foreign.NewGoError(errors.New("foreign"))); err != nil {
-		t.Fatal(err)
-	}
-	_, thrown := foreign.RunString(`
+	foreign := moejs.NewRuntime(moejs.Options{MutableIntrinsics: true})
+	installGoError(foreign.Realm())
+	_, thrown := runForeignScript(t, foreign, `
 		var reads = 0
+		var bad = new GoError("foreign")
 		Object.defineProperty(bad, "value", {get() { reads++; throw Error("unexpected read") }})
 		throw bad
 	`)
-	ex, ok := thrown.(*goja.Exception)
+	ex, ok := thrown.(*moejs.Exception)
 	if !ok {
-		t.Fatal("missing foreign exception")
+		t.Fatalf("missing foreign exception: %v", thrown)
 	}
 	wrapped := fmt.Errorf("%w: %w", ErrInvalidArgument, ex)
-	if _, err := foreign.RunString(`bad.toString = () => { reads++; return "foreign" }`); err != nil {
+	if _, err := runForeignScript(t, foreign, `bad.toString = () => { reads++; return "foreign" }`); err != nil {
 		t.Fatal(err)
 	}
 	for name, failure := range map[string]error{
@@ -168,7 +177,7 @@ func TestHostArgumentWithJSException(t *testing.T) {
 				!strings.Contains(ev.Message, "help()") {
 				t.Fatalf("expected settled argument rejection, got %v", err)
 			}
-			var nested *goja.Exception
+			var nested *moejs.Exception
 			if !errors.Is(err, failure) || !errors.Is(err, ErrInvalidArgument) || !errors.As(err, &nested) || nested != ex || errors.Is(err, context.Canceled) {
 				t.Fatal("lost host category or nested exception")
 			}
@@ -182,8 +191,9 @@ func TestHostArgumentWithJSException(t *testing.T) {
 				map[string]any{"fn": validator}); got.Value != true {
 				t.Fatalf("validator did not issue a TypeError: %v", got.Value)
 			}
-			if n := foreign.Get("reads").ToInteger(); n != 0 {
-				t.Fatalf("host error inspection executed JS %d times", n)
+			readsVal := getGlobal(foreign.Realm(), "reads")
+			if n, ok := valueToInt64(readsVal); !ok || n != 0 {
+				t.Fatalf("host error inspection executed JS %v times", readsVal)
 			}
 		})
 	}
@@ -207,4 +217,55 @@ type partlyRedactedInput struct{ error }
 func (e *partlyRedactedInput) Unwrap() error { return e.error }
 func (e *partlyRedactedInput) Error() string {
 	return strings.ReplaceAll(e.error.Error(), "private", "priv***")
+}
+
+func TestArgumentDiagnosticRedactionAndBudget(t *testing.T) {
+	secret := "private\"\\\n%s" + strings.Repeat("界", 180)
+	redact := func(s string) string { return strings.ReplaceAll(s, secret, "***") }
+	cause := errors.New("bad %s " + secret + strings.Repeat("读", 250))
+	handlerErr := fmt.Errorf("%w: %w", ErrInvalidArgument, cause)
+
+	for _, tc := range []struct {
+		name     string
+		sync     bool
+		validate bool
+	}{
+		{"validator", true, true},
+		{"async validator", false, true},
+		{"handler", true, false},
+		{"async handler", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := HostFuncOptions{Name: "op-" + secret + strings.Repeat("名", 150), Sync: tc.sync}
+			if tc.validate {
+				opts.ValidateArgs = func([]any) error { return cause }
+			}
+			fn := NewHostFunc(opts, func(context.Context, []any) (any, error) {
+				return nil, handlerErr
+			})
+			r, err := NewRuntime(RuntimeOptions{Redact: redact})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			_, err = r.Eval(t.Context(), "await inputs.fn()", map[string]any{"fn": fn})
+			var ev *EvalError
+			if !errors.As(err, &ev) || ev.Kind != ErrKindRuntime {
+				t.Fatalf("expected runtime error, got %v", err)
+			}
+			if !tc.validate && (!errors.Is(err, ErrInvalidArgument) || !errors.Is(err, cause)) {
+				t.Fatalf("lost handler cause: %v", err)
+			}
+			msg := BoundArgumentDiagnostic(ev.Message, redact(ev.Message))
+			if len(msg) > maxArgumentBytes || !utf8.ValidString(msg) || strings.Contains(msg, "private") ||
+				!strings.Contains(msg, "op-***") || !strings.Contains(msg, "bad %s ***读") ||
+				!strings.HasSuffix(msg, "help() to inspect available operations)") {
+				t.Errorf("unsafe or incomplete diagnostic (%d bytes): %q", len(msg), msg)
+			}
+			got := mustEval(t, r, `String(_error).includes("private") || String(_error).length > 512`, nil)
+			if got.Value != false {
+				t.Errorf("live error was not scrubbed before clipping: %v", got.Value)
+			}
+		})
+	}
 }

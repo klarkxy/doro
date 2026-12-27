@@ -10,7 +10,7 @@ import (
 	"testing"
 	"weak"
 
-	"github.com/dop251/goja"
+	"github.com/MoeForge/moejs"
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
@@ -65,22 +65,30 @@ func TestRawJSONSingleValue(t *testing.T) {
 }
 
 func TestExtractedPaths(t *testing.T) {
-	vm := goja.New()
-	proto := vm.NewObject().Prototype()
-	v, err := vm.RunString(`[{ok:1},{data:[2,undefined]}]`)
+	vm := moejs.NewRuntime(moejs.Options{MutableIntrinsics: true})
+	proto := vm.Realm().ObjectPrototype
+	scBad, err := moejs.CompileScript("bad.js", `([{ok:1},{data:[2,undefined]}])`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = extractJSArgs(vm, proto, []goja.Value{goja.Null(), v}, InputLimits{})
+	v, err := vm.RunScript(scBad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = extractJSArgs(vm, proto, []moejs.Value{moejs.Null(), v}, InputLimits{})
 	expectInputPath(t, err, ErrInvalidArgument, ErrUnsupportedType, "arg[1][1].data[1]")
 	if msg := argumentMessage(err); !strings.HasPrefix(msg, "arg[1][1]:") || strings.Contains(msg, "data") {
 		t.Fatalf("JS diagnostic should omit object keys: %s", msg)
 	}
-	valid, err := vm.RunString(`[{ok:1},{data:[2,"string"]}]`)
+	scValid, err := moejs.CompileScript("valid.js", `([{ok:1},{data:[2,"string"]}])`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	args, err := extractJSArgs(vm, proto, []goja.Value{valid}, InputLimits{})
+	valid, err := vm.RunScript(scValid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args, err := extractJSArgs(vm, proto, []moejs.Value{valid}, InputLimits{})
 	want := []any{[]any{map[string]any{"ok": int64(1)}, map[string]any{"data": []any{int64(2), "string"}}}}
 	if err != nil || !reflect.DeepEqual(args, want) {
 		t.Fatalf("arguments: %#v %v", args, err)
@@ -99,31 +107,62 @@ func TestNativeDocsReleaseDeletedNestedExports(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	vm := goja.New()
+	vm := moejs.NewRuntime(moejs.Options{MutableIntrinsics: true})
+	rlm := vm.Realm()
 	r := &Runtime{}
 	r.modLoader = newModuleLoader(r, reg, modules.Limits{}, nil)
-	exports := r.modLoader.loadNative(vm, resolved).ToObject(vm)
-	if err := vm.Set("tools", exports); err != nil {
+	exports, err := r.BindNativeExports(vm, resolved.Native.Name, resolved.Native.Exports)
+	if err != nil {
 		t.Fatal(err)
 	}
-	top, ok := r.lookupHostDoc(exports.Get("run").(*goja.Object))
+	if err := defineGlobalProp(rlm, "tools", objVal(exports)); err != nil {
+		t.Fatal(err)
+	}
+	runVal, err := getProp(rlm, exports, "run")
+	if err != nil || !runVal.IsObject() {
+		t.Fatalf("missing run export: %v %v", runVal, err)
+	}
+	top, ok := r.nativeHostDocs[weak.Make(runVal.AsObject())]
 	if !ok || top.exports != exports || top.member != "run" {
-		t.Fatal("lost top-level binding")
+		t.Fatalf("lost top-level binding: ok=%v doc=%+v", ok, top)
 	}
-	nested := exports.Get("nested").ToObject(vm).Get("0").ToObject(vm)
-	doc, ok := r.lookupHostDoc(nested.Get("run").(*goja.Object))
-	if !ok || !doc.Native || doc.exports != nil || doc.member != "" {
-		t.Error("nested functions need their own help but no module owner")
-	}
-	if _, err := vm.RunString(`
-		tools.nested[0].data = {payload: "script data"}
-		tools.nested[0].run.parent = tools.nested[0]
-		delete tools.nested
-	`); err != nil {
-		t.Fatal(err)
-	}
-	ref := weak.Make(nested.Get("data").ToObject(vm))
-	for range 3 {
+	ref := func() weak.Pointer[moejs.Object] {
+		nestedArrVal, err := getProp(rlm, exports, "nested")
+		if err != nil || !nestedArrVal.IsObject() {
+			t.Fatalf("missing nested export: %v %v", nestedArrVal, err)
+		}
+		nested0Val, err := nestedArrVal.AsObject().GetIndex(rlm, 0)
+		if err != nil || !nested0Val.IsObject() {
+			t.Fatalf("missing nested[0]: %v %v", nested0Val, err)
+		}
+		nested := nested0Val.AsObject()
+		nestedRunVal, err := getProp(rlm, nested, "run")
+		if err != nil || !nestedRunVal.IsObject() {
+			t.Fatalf("missing nested[0].run: %v %v", nestedRunVal, err)
+		}
+		doc, ok := r.nativeHostDocs[weak.Make(nestedRunVal.AsObject())]
+		if !ok || !doc.Native || doc.exports != nil || doc.member != "" {
+			t.Errorf("nested functions need their own help but no module owner: ok=%v doc=%+v", ok, doc)
+		}
+		sc, err := moejs.CompileScript("mutate.js", `
+			tools.nested[0].data = {payload: "script data"}
+			tools.nested[0].run.parent = tools.nested[0]
+			delete tools.nested
+		`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := vm.RunScript(sc); err != nil {
+			t.Fatal(err)
+		}
+		dataVal, err := getProp(rlm, nested, "data")
+		if err != nil || !dataVal.IsObject() {
+			t.Fatalf("missing nested.data: %v %v", dataVal, err)
+		}
+		return weak.Make(dataVal.AsObject())
+	}()
+	rlm.ReleaseScratch()
+	for range 5 {
 		runtime.GC()
 		if ref.Value() == nil {
 			break
@@ -132,7 +171,7 @@ func TestNativeDocsReleaseDeletedNestedExports(t *testing.T) {
 	if ref.Value() != nil {
 		t.Error("the deleted export still retains script data")
 	}
-	if doc, ok := r.lookupHostDoc(exports.Get("run").(*goja.Object)); !ok || doc != top {
+	if liveDoc, ok := r.nativeHostDocs[weak.Make(runVal.AsObject())]; !ok || liveDoc != top {
 		t.Error("live export lost its help after collection")
 	}
 	runtime.KeepAlive(vm)

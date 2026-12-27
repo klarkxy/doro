@@ -7,7 +7,7 @@ import (
 	"github.com/klarkxy/doro/mode/internal/engine"
 )
 
-// Validation and capability boundary constants (zero goja exposure).
+// Validation and capability boundary constants (zero engine-type exposure).
 const (
 	MaxSafeInteger       = engine.MaxSafeInteger
 	MinSafeInteger       = engine.MinSafeInteger
@@ -16,7 +16,7 @@ const (
 	UnlimitedInputLimit  = engine.UnlimitedInputLimit
 )
 
-// Validation and capability sentinel errors (zero goja exposure).
+// Validation and capability sentinel errors (zero engine-type exposure).
 var (
 	// ErrInvalidInput indicates host-provided inputs or native module exports failed validation.
 	ErrInvalidInput = engine.ErrInvalidInput
@@ -40,7 +40,7 @@ var (
 	ErrCapabilityNotFound = engine.ErrCapabilityNotFound
 )
 
-// Host-facing input validation and host function types (zero goja exposure).
+// Host-facing input validation and host function types (zero engine-type exposure).
 type (
 	InputLimits     = engine.InputLimits
 	HostFuncHandler = engine.HostFuncHandler

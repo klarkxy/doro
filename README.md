@@ -87,7 +87,7 @@ doro mcp --preset coding --workdir .
 根模块需要 Go >= 1.27（独立的 `mode/` 运行时模块仍支持 Go >= 1.26），纯 Go（`CGO_ENABLED=0`），仓库包含两个 module：
 
 - 根目录 `github.com/klarkxy/doro`：`doro` CLI、MCP、ACP 与 TUI 前端（仅根模块引入外部协议/界面依赖，如 `github.com/modelcontextprotocol/go-sdk`，MIT）
-- `mode/` `github.com/klarkxy/doro/mode`：运行时核心（仅直接依赖 `github.com/dop251/goja`，MIT；0.x 阶段不承诺公开 Go SDK 稳定性）
+- `mode/` `github.com/klarkxy/doro/mode`：运行时核心（仅直接依赖 `github.com/MoeForge/moejs`，纯 Go 解释器；0.x 阶段不承诺公开 Go SDK 稳定性）
 
 ~~~sh
 # 离线运行全部测试（双 module）

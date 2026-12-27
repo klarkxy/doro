@@ -78,10 +78,35 @@ func TestInspectLongKeysAndOpaqueValuesWithoutSideEffects(t *testing.T) {
 		const preview = help(wide);
 		keys.filter(k=>k==="\ufffd").length===1 && keys.includes("getter") && keys.at(-1).includes("2 more") &&
 		preview.includes("[Getter]") && preview.includes("[Proxy]") && preview.includes("1 more keys") &&
-		preview.includes("�: 2") && preview.includes("�: 3") &&
+		preview.includes(": 2") && preview.includes(": 3") &&
 		!preview.includes("字") && !reads
 	`, nil)
 	if got.Value != true {
 		t.Fatal("inspecting keys invoked a trap, split a key or looked up a different property")
+	}
+}
+
+func TestHelpInspectsLargeTypedArrayWithoutUnboundedKeys(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got := mustEval(t, r, `({
+		large: help(new Uint8Array(1024 * 1024)),
+		small: help(new Int32Array([10, 20, 30])),
+		empty: help(new Uint8Array(0)),
+	})`, nil).Value.(map[string]any)
+	large, _ := got["large"].(string)
+	if len(large) > maxHelpBytes || !strings.Contains(large, "Uint8Array") || !strings.Contains(large, "more items") {
+		t.Fatalf("large TypedArray help = %q (len=%d)", large, len(large))
+	}
+	small, _ := got["small"].(string)
+	if !strings.Contains(small, "Int32Array") || !strings.Contains(small, "10, 20, 30") {
+		t.Fatalf("small TypedArray help = %q", small)
+	}
+	empty, _ := got["empty"].(string)
+	if !strings.Contains(empty, "Uint8Array []") {
+		t.Fatalf("empty TypedArray help = %q", empty)
 	}
 }

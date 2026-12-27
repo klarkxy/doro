@@ -4,7 +4,7 @@ import (
 	"github.com/klarkxy/doro/mode/internal/session"
 )
 
-// Validation and safe-integer boundary constants (zero goja exposure).
+// Validation and safe-integer boundary constants (zero engine-type exposure).
 const (
 	MaxSafeInteger       = session.MaxSafeInteger
 	MinSafeInteger       = session.MinSafeInteger
@@ -13,7 +13,7 @@ const (
 	UnlimitedInputLimit  = session.UnlimitedInputLimit
 )
 
-// Validation and capability sentinel errors (zero goja exposure).
+// Validation and capability sentinel errors (zero engine-type exposure).
 var (
 	ErrInvalidInput       = session.ErrInvalidInput
 	ErrInvalidArgument    = session.ErrInvalidArgument
@@ -24,7 +24,7 @@ var (
 	ErrCapabilityNotFound = session.ErrCapabilityNotFound
 )
 
-// Host function and input validation types (zero goja exposure).
+// Host function and input validation types (zero engine-type exposure).
 type (
 	InputLimits     = session.InputLimits
 	HostFuncHandler = session.HostFuncHandler

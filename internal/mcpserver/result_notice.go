@@ -25,25 +25,33 @@ func isMissingHistoryRef(message string) bool {
 
 // Keep the existing MCP envelope. A reference describes the value returned
 // by the script, never the completeness of a file, search, or tool response.
-func appendTruncationHint(notice string, sub host.SubmitResult) string {
+func applyResultHints(out *RunCodeOutput, sub host.SubmitResult) {
 	res := sub.Result
 	var hints []string
-	if notice != "" {
-		hints = append(hints, notice)
+	if out.Notice != "" {
+		hints = append(hints, out.Notice)
 	}
 	if res.Truncated {
 		hints = append(hints, resultHint(sub))
 	}
 	// This is recovery advice for an error message, not evidence that a
 	// particular earlier turn existed or that any source was read.
-	if res.Status == mode.StatusRuntimeError && res.Error != nil && isMissingHistoryRef(res.Error.Message) {
-		hint := "A numbered result may be absent after a turn without a result, deletion, or a VM change."
-		if sub.Ephemeral {
-			hint = "One-shot windows have no previous results. Use the original named session."
-		} else {
-			hint += " Check session_id, vm_generation and session.history(). Use a saved variable or recompute if safe."
+	if res.Status == mode.StatusRuntimeError && out.Error != nil && isMissingHistoryRef(out.Error.Message) {
+		expired := expiredResultHint(sub)
+		switch {
+		case sub.Ephemeral:
+			hints = append(hints, "One-shot windows have no previous results. Use the original named session.")
+		case expired != "":
+			// The VM produced its hint before a scheduled reset or close.
+			// Correct only this receipt, preserving the host's original error.
+			updated := *out.Error
+			updated.Message, _, _ = strings.Cut(updated.Message, " (hint: ")
+			out.Error = &updated
+			hints = append(hints, expired)
+		default:
+			hints = append(hints, "A numbered result may be absent after a turn without a result, deletion, or a VM change. "+
+				"Check session_id, vm_generation and session.history(). Use a saved variable or recompute if safe.")
 		}
-		hints = append(hints, hint)
 	}
 	if res.LogsTruncated {
 		hints = append(hints, "Foreground logs were truncated. Filter or aggregate before logging.")
@@ -51,22 +59,31 @@ func appendTruncationHint(notice string, sub host.SubmitResult) string {
 	if res.BackgroundLogsTruncated {
 		hints = append(hints, "Background logs were truncated. Reduce background logging.")
 	}
-	return strings.Join(hints, " ")
+	out.Notice = strings.Join(hints, " ")
+}
+
+func expiredResultHint(sub host.SubmitResult) string {
+	switch {
+	case sub.ResetAfterTurn:
+		return "The session was reset after this turn. Old results expired. Recompute in the new VM if safe."
+	case sub.State == host.StateClosed || sub.Result.SessionClosed:
+		return "The window closed. Old results expired. Start a new named session and recompute if safe."
+	case sub.State != host.StateHot:
+		return "The old VM is unavailable. Check session.archive() for restorable named variables or recompute if safe."
+	}
+	return ""
 }
 
 func resultHint(sub host.SubmitResult) string {
 	res := sub.Result
 	const prefix = "Result preview truncated. "
-	switch {
-	case sub.Ephemeral:
+	if sub.Ephemeral {
 		return prefix + "The one-shot window has closed. Use a named session and return a summary when rerunning."
-	case sub.ResetAfterTurn:
-		return prefix + "The session was reset after this turn. Old results expired. Recompute in the new VM if safe."
-	case sub.State == host.StateClosed || res.SessionClosed:
-		return prefix + "The window closed. Old results expired. Start a new named session and recompute if safe."
-	case sub.State != host.StateHot:
-		return prefix + "The old VM is unavailable. Check session.archive() for restorable named variables or recompute if safe."
-	case !res.HasResult || res.ResultRef == "":
+	}
+	if hint := expiredResultHint(sub); hint != "" {
+		return prefix + hint
+	}
+	if !res.HasResult || res.ResultRef == "" {
 		return prefix + "No automatic history binding could be saved. Use a named variable or rerun with an explicit binding if safe."
 	}
 	hint := fmt.Sprintf("The JS value is available in %s in this VM.", res.ResultRef)

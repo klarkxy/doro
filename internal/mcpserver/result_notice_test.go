@@ -125,7 +125,9 @@ func TestMCPResultIndependentNotices(t *testing.T) {
 	sub := host.SubmitResult{State: host.StateHot, Result: mode.Result{
 		HasResult: true, ResultRef: "_42", Truncated: true, LogsTruncated: true, BackgroundLogsTruncated: true,
 	}}
-	got := appendTruncationHint("Earlier notice.", sub)
+	out := RunCodeOutput{Notice: "Earlier notice."}
+	applyResultHints(&out, sub)
+	got := out.Notice
 	for _, part := range []string{"Earlier notice.", "_42", "Foreground logs", "Background logs"} {
 		if !strings.Contains(got, part) {
 			t.Errorf("%q missing %q", got, part)
@@ -133,7 +135,53 @@ func TestMCPResultIndependentNotices(t *testing.T) {
 	}
 	sub.Result.Truncated = false
 	sub.Result.LogsTruncated = false
-	if got = appendTruncationHint("", sub); !strings.HasPrefix(got, "Background logs") || strings.Contains(got, "_42") {
+	out = RunCodeOutput{}
+	applyResultHints(&out, sub)
+	if got = out.Notice; !strings.HasPrefix(got, "Background logs") || strings.Contains(got, "_42") {
 		t.Fatal(got)
+	}
+}
+
+func TestMCPHistoryHintAfterSessionChange(t *testing.T) {
+	c := openWindowClient(t, t.TempDir(), t.TempDir(), "readonly")
+	defer c.close()
+	for _, action := range []string{"reset", "close"} {
+		c.run(t, action, "42")
+		res, err := c.cs.CallTool(t.Context(), &mcp.CallToolParams{Name: RunCodeToolName, Arguments: map[string]any{
+			"session": action, "code": "await session." + action + "(); delete globalThis._1; _1",
+		}})
+		if err != nil || !res.IsError {
+			t.Fatalf("%s: %v, %v", action, res, err)
+		}
+		out := decodeRunCodeOutput(t, res)
+		if out.Error == nil || !strings.Contains(out.Error.Message, "ReferenceError: _1 is not defined") ||
+			out.SessionClosed != (action == "close") || out.SessionRebuilt != (action == "reset") {
+			t.Fatalf("%s: %+v", action, out)
+		}
+		combined := out.Error.Message + " " + out.Notice
+		if !strings.Contains(out.Notice, action) || strings.Contains(combined, "may still be in _") ||
+			strings.Contains(combined, "session.history()") || strings.Contains(combined, "session.restore(") {
+			t.Errorf("%s: stale or missing recovery advice: %s", action, combined)
+		}
+		c.want(t, action, "[typeof _, typeof _1].join('|')", "undefined|undefined")
+	}
+}
+
+func TestMCPExpiredHintOnlyChangesReceipt(t *testing.T) {
+	const ref = "ReferenceError: _9 is not defined"
+	const original = ref + " (hint: save _)"
+	jsErr := &mode.Error{Status: mode.StatusRuntimeError, Message: original, Filename: "turn-10.js", Line: 3}
+	sub := host.SubmitResult{State: host.StateHot, Result: mode.Result{
+		Status: mode.StatusRuntimeError, Error: jsErr, SessionClosed: true, LogsTruncated: true,
+	}}
+	out := RunCodeOutput{Notice: "Earlier notice.", Error: jsErr}
+	applyResultHints(&out, sub)
+	if jsErr.Message != original || out.Error.Message != ref || out.Error.Filename != jsErr.Filename || out.Error.Line != jsErr.Line {
+		t.Fatalf("original=%+v receipt=%+v", jsErr, out.Error)
+	}
+	for _, part := range []string{"Earlier notice.", "window closed", "Foreground logs"} {
+		if !strings.Contains(out.Notice, part) {
+			t.Errorf("%q missing %q", out.Notice, part)
+		}
 	}
 }

@@ -354,6 +354,20 @@ func (r *StaticRegistry) RegisterPackage(pkgName string, files map[string]string
 
 // LookupNative returns a shallow copy of the registered native module's exports.
 func (r *StaticRegistry) LookupNative(name string) (*NativeModule, bool) {
+	m, ok := ReadOnlyNative(r, name)
+	if ok {
+		m.Exports = maps.Clone(m.Exports)
+	}
+	return m, ok
+}
+
+// ReadOnlyNative avoids copying all exports for internal metadata lookups.
+// RegisterModule replaces whole maps. Never mutate or expose the returned map.
+func ReadOnlyNative(reg Registry, name string) (*NativeModule, bool) {
+	r, ok := reg.(*StaticRegistry)
+	if !ok {
+		return reg.LookupNative(name)
+	}
 	if r == nil {
 		return nil, false
 	}
@@ -363,7 +377,6 @@ func (r *StaticRegistry) LookupNative(name string) (*NativeModule, bool) {
 	if !ok {
 		return nil, false
 	}
-	m.Exports = maps.Clone(m.Exports)
 	return &m, true
 }
 

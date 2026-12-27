@@ -67,3 +67,42 @@ func TestCatalogOwnsLoadedRegistrationButKeepsDiscoveryLive(t *testing.T) {
 		t.Fatalf("fresh VM saw %v", got)
 	}
 }
+
+type reusedFuncRegistry struct {
+	*mode.StaticRegistry
+	slot mode.HostFunc
+}
+
+func (r *reusedFuncRegistry) ListAvailable() []mode.ModuleInfo {
+	return []mode.ModuleInfo{{Name: "alpha", Kind: "native"}, {Name: "beta", Kind: "native"}}
+}
+
+func (r *reusedFuncRegistry) LookupNative(name string) (*mode.NativeModule, bool) {
+	if name != "alpha" && name != "beta" {
+		return nil, false
+	}
+	r.slot = *mode.NewHostFunc(mode.HostFuncOptions{
+		Name: name, Description: name + " summary", Detail: name + " notes", Sync: name == "alpha",
+	}, func(context.Context, []any) (any, error) { return name, nil })
+	return &mode.NativeModule{Name: name, Exports: map[string]any{
+		"run": &r.slot, "nested": []any{map[string]any{"run": &r.slot}},
+	}}, true
+}
+
+func TestCatalogPinsHostFuncAcrossRegistryLookups(t *testing.T) {
+	r := &reusedFuncRegistry{StaticRegistry: mode.NewStaticRegistry(nil)}
+	s := catalogSession(t, r)
+	catalogEval(t, s, `const a = require("alpha"); const nested = a.nested[0].run; require.available()`)
+	for _, code := range []string{
+		`a.run() === "alpha"`, `nested() === "alpha"`,
+		`help(a.run).includes("alpha notes")`,
+		`help("alpha").includes("run (sync): alpha summary")`,
+		`help.search("function:alpha:run").matches[0].summary === "alpha summary"`,
+		`help("function:alpha:run").includes("alpha notes")`,
+		`(await require("beta").run()) === "beta" && require("alpha").run() === "alpha"`,
+	} {
+		if got := catalogEval(t, s, code); got != true {
+			t.Errorf("reused HostFunc changed binding for %s", code)
+		}
+	}
+}

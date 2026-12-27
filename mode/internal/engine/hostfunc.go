@@ -284,11 +284,17 @@ func (r *Runtime) deriveCallContext() (context.Context, *evalScope, func()) {
 
 // BindNativeExports validates and materializes a host-registered native module's
 // exports onto vm using the exact same validation, snapshot, and HostFunc binding
-// pipeline as turn inputs. Exposed for the CommonJS module loader (#19).
+// pipeline as turn inputs. The CommonJS loader owns the exports map.
 func (r *Runtime) BindNativeExports(vm *goja.Runtime, moduleName string, exports map[string]any) (*goja.Object, error) {
 	prepared, err := prepareNativeExports(moduleName, exports, r.inputLimits)
 	if err != nil {
 		return nil, err
+	}
+	// The catalog and the JS closure must use the same function snapshot.
+	for _, entry := range prepared.entries {
+		if entry.val.kind == kindHostFunc {
+			exports[entry.key] = entry.val.fnVal
+		}
 	}
 	return r.materializeObject(vm, prepared.entries, rootValuePath(fmt.Sprintf("module %q", moduleName)), true), nil
 }

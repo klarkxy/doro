@@ -279,11 +279,10 @@ func (s *goPrepState) prepare(val any, depth int, path valuePath) (preparedValue
 			}
 			return preparedValue{kind: kindNull}, nil
 		}
-		return s.prepareHostFunc(v, path)
+		return s.prepareHostFunc(*v, path)
 
 	case HostFunc:
-		cp := v
-		return s.prepareHostFunc(&cp, path)
+		return s.prepareHostFunc(v, path)
 
 	case bool:
 		cost := 5
@@ -368,7 +367,9 @@ func (s *goPrepState) prepare(val any, depth int, path valuePath) (preparedValue
 	return s.prepareReflect(rv, depth, path)
 }
 
-func (s *goPrepState) prepareHostFunc(hf *HostFunc, path valuePath) (preparedValue, error) {
+// Snapshot the function by value, including functions nested in arrays or
+// objects. A registry may reuse the original pointer on its next lookup.
+func (s *goPrepState) prepareHostFunc(hf HostFunc, path valuePath) (preparedValue, error) {
 	if !s.allowFuncs {
 		return preparedValue{}, s.fail(
 			ErrUnsupportedType,
@@ -386,7 +387,7 @@ func (s *goPrepState) prepareHostFunc(hf *HostFunc, path valuePath) (preparedVal
 	if err := s.addBytes(16+len(hf.name), path); err != nil {
 		return preparedValue{}, err
 	}
-	return preparedValue{kind: kindHostFunc, fnVal: hf}, nil
+	return preparedValue{kind: kindHostFunc, fnVal: &hf}, nil
 }
 
 func (s *goPrepState) prepareInt64(v int64, path valuePath) (preparedValue, error) {

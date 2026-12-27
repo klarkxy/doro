@@ -150,6 +150,10 @@ go test -count=1 -v ./verify -run '^TestExamplesMCPOffline$'
 宿主在生成摘要后关闭库存服务。脚本在 `tools()` 核对参数时停止，后续搜索返回
 `partial: true`，旧操作不再标为 `listed`。业务调用仍为零，测试结束自动清理。
 
+**继续开小票。** [组合示例](mcp/README.md)在同一组服务上增加本地 CommonJS 模块和显式登记的
+`shopctl`，先按用途搜索，再点名命令复算。运行 `go test -count=1 -v ./verify -run '^TestExamplesMCPShop$'`，
+应看到 `9.75` 和 `13.00`，另有未登记、只读和工作区隔离对照。
+
 ## 由宿主驱动的其他示例
 
 前四例由 Go 宿主直接提供能力，无需 CLI 预设。回执测试会自行启用 `coding`。
@@ -171,5 +175,5 @@ go test -count=1 -v ./verify -run '^TestExamples'
 
 此命令覆盖基础脚本、目录统计、批量命令和命名 MCP 窗口。其他宿主示例见上表。
 回归入口会构建本地二进制，把示例复制到空的临时工作区，隔离用户目录与 doro 环境变量，
-并让示例进程的 `PATH` 只指向空目录，检查实际输出和失败分支。测试结束自动清理。
+示例进程的 `PATH` 只指向空目录或仅含 `shopctl` 的临时目录。测试检查实际输出和失败分支，结束后自动清理。
 要强制 Go 离线解析依赖，可在当前进程设置 `GOPROXY=off`。

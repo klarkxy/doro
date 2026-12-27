@@ -337,12 +337,13 @@ func (r *Runtime) safeOwnPropNames(vm *goja.Runtime, obj *goja.Object, limit int
 }
 
 type ownPropInfo struct {
-	exists        bool
-	enumerable    bool
-	isAccessor    bool
-	accessorLabel string
-	value         goja.Value
-	readErr       error
+	exists         bool
+	enumerable     bool
+	isAccessor     bool
+	accessorLabel  string
+	getter, setter goja.Value
+	value          goja.Value
+	readErr        error
 }
 
 func (r *Runtime) safeOwnPropDesc(vm *goja.Runtime, obj *goja.Object, key string) ownPropInfo {
@@ -379,14 +380,8 @@ func (r *Runtime) safeOwnPropDescKey(obj *goja.Object, key goja.Value) ownPropIn
 		isAccessor = accVal.ToBoolean()
 	}
 	if isAccessor {
-		hasGet := false
-		hasSet := false
-		if gv := descObj.Get("hasGet"); gv != nil {
-			hasGet = gv.ToBoolean()
-		}
-		if sv := descObj.Get("hasSet"); sv != nil {
-			hasSet = sv.ToBoolean()
-		}
+		getter, setter := descObj.Get("getter"), descObj.Get("setter")
+		hasGet, hasSet := !goja.IsUndefined(getter), !goja.IsUndefined(setter)
 		label := "[Getter]"
 		if hasGet && hasSet {
 			label = "[Getter/Setter]"
@@ -398,6 +393,8 @@ func (r *Runtime) safeOwnPropDescKey(obj *goja.Object, key goja.Value) ownPropIn
 			enumerable:    enumerable,
 			isAccessor:    true,
 			accessorLabel: label,
+			getter:        getter,
+			setter:        setter,
 		}
 	}
 	return ownPropInfo{

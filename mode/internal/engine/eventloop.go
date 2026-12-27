@@ -119,6 +119,8 @@ type EventLoop struct {
 	asyncStack           []asyncScopeFrame
 	lastSubscription     *promiseSubscription
 	sharedBatch          bool // loop-only, sticky until this goja drain ends
+	reactionJobs         []reactionJob
+	enterResolver        func(goja.FunctionCall) goja.Value
 	awaitJobs            []func(*goja.Runtime)
 	selfInterruptedScope int64
 
@@ -297,6 +299,9 @@ func (l *EventLoop) restoreScopeOnExit(stackBase int, prevExec asyncScope, prevR
 	}
 	l.execScope = prevExec
 	l.mu.Lock()
+	if l.runningScope != prevRunning {
+		l.releaseScopeInterruptsLocked(l.runningScope)
+	}
 	l.runningScope = prevRunning
 	for _, s := range unwound {
 		if l.runningScope != s {
@@ -644,6 +649,7 @@ func (l *EventLoop) run() {
 		l.mu.Lock()
 		if l.closing {
 			l.jobs = nil
+			l.reactionJobs = nil
 			l.awaitJobs = nil
 			l.interruptBarriers = nil
 			l.closed = true
@@ -656,6 +662,12 @@ func (l *EventLoop) run() {
 			acknowledge()
 		}
 		l.interruptBarriers = nil
+		// Finish sibling reactions in registration order before isolated awaits.
+		if len(l.reactionJobs) != 0 {
+			l.mu.Unlock()
+			l.runJobSafe(l.runReactions)
+			continue
+		}
 		// Finish isolated continuations before timers and other submissions.
 		// Each gets its own goja drain, so an interrupt cannot drop a peer.
 		if len(l.awaitJobs) != 0 {
@@ -858,7 +870,8 @@ func (l *EventLoop) execTimer(id int64, entry *timerEntry) {
 
 	// Mapping an exception can invoke getters, toString or more JS. Keep
 	// the timer's lifetime through that work, including for setImmediate.
-	l.withAsyncScope(asyncScope{id: entry.ownerScope, hosts: entry.hosts}, func() {
+	origin := asyncScope{id: entry.ownerScope, hosts: entry.hosts}
+	l.withAsyncScope(origin, func() {
 		prev := l.inTimer
 		l.inTimer = true
 		defer func() { l.inTimer = prev }()
@@ -869,7 +882,8 @@ func (l *EventLoop) execTimer(id int64, entry *timerEntry) {
 		_, err := entry.fn(goja.Undefined(), entry.args...)
 		_, interrupted := err.(*goja.InterruptedError)
 		if err != nil && !l.IsClosing() && !interrupted && l.onTimerError != nil {
-			l.onTimerError(l.mapError(err))
+			// The drain may have finished in a custom resolver's scope.
+			l.withAsyncScope(origin, func() { l.onTimerError(l.mapError(err)) })
 		}
 	})
 }

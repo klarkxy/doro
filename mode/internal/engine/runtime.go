@@ -305,7 +305,7 @@ func compiledSlotBootstrap() (*goja.Program, error) {
 	return slotBootstrapProg, slotBootstrapErr
 }
 
-const slotBootstrapJS = `(function(takePendingErr, protectReaction, passValue, passError) {
+const slotBootstrapJS = `(function(takePendingErr, protectReaction, isPromise, retainResolver) {
   const slots = Object.create(null);
   const defineProp = Object.defineProperty;
   const getOwnDesc = Object.getOwnPropertyDescriptor;
@@ -315,20 +315,7 @@ const slotBootstrapJS = `(function(takePendingErr, protectReaction, passValue, p
   const propIsEnum = uncurryThis(Object.prototype.propertyIsEnumerable);
   const createObj = Object.create;
 
-  // Keep native chaining, species and ordering. Pass only our own closure
-  // to the Go boundary, including for callable proxies and native handlers.
-  const PromiseCtor = Promise;
-  const then = uncurryThis(PromiseCtor.prototype.then);
-  function guardReaction(handler, fallback) {
-    if (typeof handler !== "function") return fallback;
-    return protectReaction(value => handler(value));
-  }
-  PromiseCtor.prototype.then = {
-    then(onFulfilled, onRejected) {
-      return then(this, guardReaction(onFulfilled, passValue), guardReaction(onRejected, passError));
-    }
-  }.then;
-
+` + promiseReactionJS + `
   let underscoreVal = undefined;
   let underscoreUserOwned = false;
   let errorVal = undefined;
@@ -558,6 +545,7 @@ const slotBootstrapJS = `(function(takePendingErr, protectReaction, passValue, p
     ensureVar: ensureVar,
     noResult: Symbol("doro.no_result"),
     wrapAsyncIter: wrapAsyncIter,
+    enterResolver: enterResolver,
     // Native await observes a Promise without invoking its species
     // constructor. Only the internal gate runs on this continuation.
     async observeAwait(input, deliver, iterator) {
@@ -776,17 +764,20 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 			}
 			return vm.NewGoError(*ptr)
 		})
-		// goja calls Grab but skips Resumed for a missing then handler.
-		// Supply the standard identity/throw defaults so the tracker retires
-		// both paths. There is no user code to call or cancel in either one.
-		passValue := vm.ToValue(func(c goja.FunctionCall) goja.Value { return c.Argument(0) })
-		passError := vm.ToValue(func(c goja.FunctionCall) goja.Value { panic(c.Argument(0)) })
-		val, err := bootFactory(goja.Undefined(), takePendingErr, vm.ToValue(r.loop.guardReaction), passValue, passError)
+		isPromise := vm.ToValue(func(c goja.FunctionCall) goja.Value {
+			return vm.ToValue(nativePromise(c.Argument(0)) != nil)
+		})
+		retainResolver := vm.ToValue(func(goja.FunctionCall) goja.Value {
+			r.loop.lastSubscription.resolver = true
+			return goja.Undefined()
+		})
+		val, err := bootFactory(goja.Undefined(), takePendingErr, vm.ToValue(r.loop.guardReaction), isPromise, retainResolver)
 		if err != nil {
 			initErr <- err
 			return
 		}
 		obj := val.ToObject(vm)
+		r.loop.enterResolver = obj.Get("enterResolver").Export().(func(goja.FunctionCall) goja.Value)
 		r.defFn = obj.Get("def")
 		r.varFn = obj.Get("ensureVar")
 		r.noResSym = obj.Get("noResult")
@@ -877,7 +868,7 @@ func (r *Runtime) finishJob() {
 func (r *Runtime) flushUnhandledRejections() {
 	// An isolated await still belongs to this microtask checkpoint. Its
 	// continuation can attach a handler before the next timer or submission.
-	if len(r.rejectionTracker) == 0 || len(r.loop.awaitJobs) != 0 {
+	if len(r.rejectionTracker) == 0 || r.loop.hasContinuations() {
 		return
 	}
 	if r.loop.IsClosing() {
@@ -1267,7 +1258,10 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			return
 		}
 		started.Store(true)
-		retVal, err := fn(goja.Undefined(), jsInputs, r.defFn, r.varFn, r.noResSym, awaitGuard)
+		var retVal goja.Value
+		r.loop.withAsyncScope(r.loop.execScope, func() {
+			retVal, err = fn(goja.Undefined(), jsInputs, r.defFn, r.varFn, r.noResSym, awaitGuard)
+		})
 		if err != nil {
 			commitRuntimeError(err)
 			return
@@ -1296,7 +1290,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			}
 			// A foreground subscriber can precede a catch in the same goja
 			// drain. Report only after that drain, before waking the caller.
-			if len(r.rejectionTracker) != 0 && len(r.loop.awaitJobs) == 0 {
+			if len(r.rejectionTracker) != 0 && !r.loop.hasContinuations() {
 				if out.err != nil {
 					scope.cancelHostCalls()
 				}

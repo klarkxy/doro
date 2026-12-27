@@ -111,3 +111,54 @@ func TestTimeoutDuringAwaitObserverPreservesPeer(t *testing.T) {
 		t.Fatalf("lost peer or late continuation: %v", got.Value)
 	}
 }
+
+// Turn one wakes the loop. Turn two registers a subscriber and owns any
+// host work it starts. Turn three only consumes the resulting value.
+func TestSubscriberThenableUsesRegisteringScope(t *testing.T) {
+	for _, body := range []string{
+		`Promise.resolve({then(resolve){resolve(inputs.work())}})`,
+		`({then(resolve){resolve(inputs.work())}})`,
+		`new Promise(resolve => resolve({then(next){next(inputs.work())}}))`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, err := NewRuntime(RuntimeOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer r.Close()
+				first, cancelFirst := context.WithTimeout(t.Context(), time.Minute)
+				defer cancelFirst()
+				_, err = r.Eval(first, `const source = sleep(10);`, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				second, cancelSecond := context.WithTimeout(t.Context(), 2*time.Minute)
+				defer cancelSecond()
+				want, _ := second.Deadline()
+				calls := 0
+				work := NewHostFunc(HostFuncOptions{Name: "work", CaptureContext: func(ctx context.Context) context.Context {
+					calls++
+					if d, ok := ctx.Deadline(); !ok || !d.Equal(want) || !IsBackgroundHostCall(ctx) || r.loop.CurrentExecScope() != 2 {
+						t.Errorf("dispatch scope=%d background=%t deadline=%v, want scope 2 background and %v", r.loop.CurrentExecScope(), IsBackgroundHostCall(ctx), d, want)
+					}
+					return ctx
+				}}, func(context.Context, []any) (any, error) {
+					return HostResult{Value: 42, SourceWarning: &SourceWarning{Source: "work", Reason: "limit"}}, nil
+				})
+				_, err = r.Eval(second, `const saved = source.then(() => `+body+`);`, map[string]any{"work": work})
+				if err != nil {
+					t.Fatal(err)
+				}
+				cancelFirst()
+				cancelSecond()
+				third, cancelThird := context.WithTimeout(t.Context(), time.Second)
+				defer cancelThird()
+				got, err := r.Eval(third, "await saved", nil)
+				if err != nil || got.Value != int64(42) || calls != 1 {
+					t.Fatalf("value=%v calls=%d err=%v", got.Value, calls, err)
+				}
+			})
+		})
+	}
+}

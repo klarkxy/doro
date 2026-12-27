@@ -1,12 +1,17 @@
 // A name and a business query use the same catalog. Never run help text.
 function search(query, source) {
   const matches = [];
+  let offset = 0;
   let page = help.search(query);
   for (;;) {
     if (page.partial) throw new Error("search incomplete");
     matches.push(...page.matches.filter(item => item.source === source));
     if (!page.truncated) return matches;
-    page = help.search(query, page.nextOffset);
+    if (!Number.isSafeInteger(page.nextOffset) || page.nextOffset <= offset) {
+      throw new Error("search incomplete");
+    }
+    offset = page.nextOffset;
+    page = help.search(query, offset);
   }
 }
 

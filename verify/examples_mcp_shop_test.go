@@ -16,8 +16,8 @@ import (
 const shopDeclaration = "shopctl=金额格式化 format currency"
 const shopFormatterResult = `{"formatter":"cli:exec:shopctl","receipt":"package:receipt:receipt"}`
 
-// Unix PATH has no escape for ':'. If GOTMPDIR is unsuitable, try the
-// system temp directory, then the Unix default if TMPDIR also has a colon.
+// Unix PATH has no escape for ':'. Keep the executable on the caller's
+// filesystem. Only the link needs a PATH-safe name, even on a noexec /tmp.
 func shopctlDir(t *testing.T, dir string) string {
 	t.Helper()
 	if runtime.GOOS == "windows" || !strings.ContainsRune(dir, os.PathListSeparator) {
@@ -36,7 +36,14 @@ func shopctlDir(t *testing.T, dir string) string {
 			t.Error(err)
 		}
 	})
-	return safe
+	link := filepath.Join(safe, "bin")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	return link
 }
 
 // Build the real cents command used by verify/eval, outside the workspace.
@@ -102,6 +109,13 @@ func TestExamplesMCPShop(t *testing.T) {
 		bin := shopctlDir(t, candidate)
 		if err := os.CopyFS(bin, os.DirFS(dir)); err != nil {
 			t.Fatal(err)
+		}
+		if runtime.GOOS != "windows" {
+			got, err := os.Stat(bin)
+			want, origErr := os.Stat(candidate)
+			if err != nil || origErr != nil || !os.SameFile(got, want) {
+				t.Fatalf("PATH alias moved fixture off its original filesystem: %v, %v", err, origErr)
+			}
 		}
 		ws := newExampleWorkspace(t, "mcp")
 		checkCLI := ws.useShopctl(t, bin)

@@ -14,7 +14,7 @@ go test -count=1 -v ./verify -run '^TestExamplesMCP'
 
 [测试宿主](../../verify/examples_mcp_shop_test.go)构建 doro 和 [shopctl 测试程序](../../verify/eval/discovery_test.go)，
 只把后者所在的临时目录放进 doro 子进程的 `PATH`。Windows 对含分号的目录加双引号。
-Unix 目录含冒号时，改在系统临时目录下新建独立目录。如果 `TMPDIR` 也含冒号，则在 `/tmp` 下新建。
+Unix 目录含冒号时，测试在系统临时目录下创建指向原目录的符号链接。如果 `TMPDIR` 也含冒号，则把链接放在 `/tmp` 下。可执行文件留在原目录，因此链接所在的文件系统可以挂载为 `noexec`。
 启动前核对 `PATH` 能还原为唯一的绝对目录。宿主用两个回环地址填入 `--mcp-server`，
 通过 stdio 驱动 `doro mcp --no-archive --workdir . --confine-workdir`。组合时额外传入
 `--preset coding --modules-dir examples/mcp/modules --cli "shopctl=金额格式化 format currency"`。

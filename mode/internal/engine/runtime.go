@@ -242,6 +242,7 @@ type Runtime struct {
 	dateToISO        goja.Callable
 	jsonParseFn      goja.Callable
 	goErrorCtor      goja.Value
+	rangeErrorCtor   goja.Value
 	promiseCtor      *goja.Object
 	promiseResolve   goja.Callable
 	observeAwait     goja.Callable
@@ -661,6 +662,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		})
 
 		r.goErrorCtor = vm.Get("GoError")
+		r.rangeErrorCtor = vm.Get("RangeError")
 
 		// Track per-promise unhandled rejections on the loop goroutine and flush
 		// any rejections still unhandled after the current job finishes.

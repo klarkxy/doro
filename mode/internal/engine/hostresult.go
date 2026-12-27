@@ -166,6 +166,57 @@ func (r *Runtime) newHostPromise(vm *goja.Runtime) hostPromise {
 	return p
 }
 
+// Goja consumes both resolvers before reading then. A stack overflow would
+// escape its exception handler and strand every subscriber. On fresh host
+// objects only, intercept that one lookup and turn overflow into a JS throw
+// inside the resolver. Remove the guard before any user code sees the object;
+// an own then from the data-only payload never needs guarding.
+func (r *Runtime) resolveHostValue(vm *goja.Runtime, p hostPromise, c goja.FunctionCall) (overflow *goja.StackOverflowError) {
+	obj, ok := c.Argument(0).(*goja.Object)
+	if !ok {
+		p.resolve(c)
+		return nil
+	}
+	own, err := r.hasOwnProperty(obj, vm.ToValue("then"))
+	if err != nil {
+		panic(err)
+	}
+	if own.ToBoolean() {
+		p.resolve(c)
+		return nil
+	}
+	get := vm.ToValue(func(goja.FunctionCall) goja.Value {
+		if err := obj.Delete("then"); err != nil {
+			panic(err)
+		}
+		defer func() {
+			if rec := recover(); rec != nil {
+				stack, ok := rec.(*goja.StackOverflowError)
+				if !ok {
+					panic(rec)
+				}
+				overflow = stack
+				reason, err := vm.New(r.rangeErrorCtor, vm.ToValue("Maximum call stack size exceeded"))
+				if err != nil {
+					panic(err)
+				}
+				panic(reason)
+			}
+		}()
+		// Restore goja's stacks before constructing the rejection reason.
+		var then goja.Value
+		if ex := vm.Try(func() { then = obj.Get("then") }); ex != nil {
+			panic(ex)
+		}
+		return then
+	})
+	if err := obj.DefineAccessorProperty("then", get, nil, goja.FLAG_TRUE, goja.FLAG_FALSE); err != nil {
+		panic(err)
+	}
+	p.resolve(c)
+	return overflow
+}
+
 // A native entry point gives goja one outer job drain without adding JS
 // frames to the then getter. Only the resolver reads then. A throwing
 // getter rejects the call and a callable then starts adoption, neither
@@ -174,13 +225,21 @@ func (r *Runtime) settleHostPromise(vm *goja.Runtime, scope *evalScope, p hostPr
 	id := r.loop.CurrentExecScope()
 	delivered := false
 	deliver, _ := goja.AssertFunction(vm.ToValue(func(c goja.FunctionCall) goja.Value {
+		var overflow *goja.StackOverflowError
 		if rejected {
 			p.reject(c)
 		} else {
-			p.resolve(c)
+			overflow = r.resolveHostValue(vm, p, c)
 		}
 		delivered = true
-		if r.loop.finishHostCall(id, true) && warning != nil &&
+		if !r.loop.finishHostCall(id, overflow == nil) {
+			return goja.Undefined()
+		}
+		if overflow != nil {
+			// Report this VM error once, even for a detached, unhandled call.
+			delete(r.rejectionTracker, p.promise)
+			r.reportHostDeliveryError(scope, id, overflow)
+		} else if warning != nil &&
 			p.promise.State() == goja.PromiseStateFulfilled && p.promise.Result().SameAs(value) {
 			r.routeSourceWarning(scope, *warning)
 		}
@@ -191,20 +250,20 @@ func (r *Runtime) settleHostPromise(vm *goja.Runtime, scope *evalScope, p hostPr
 			// The resolver returned. A later reaction failed in the drain.
 			panic(err)
 		}
-		// An uncatchable error (e.g. stack overflow in a then getter) can
-		// consume goja's one-shot resolver without settling the Promise.
-		// Retrying reject cannot wake it. Fail only the still-live owner.
-		if !r.loop.finishHostCall(id, false) {
-			return // interrupt or shutdown already accounted for this call
+		if r.loop.finishHostCall(id, false) {
+			r.reportHostDeliveryError(scope, id, err)
 		}
-		if scope != nil && !scope.outcomeSent.Load() {
-			scope.commitRuntimeError(err)
-		} else if r.onConsole != nil && !r.loop.IsClosing() {
-			r.onConsole(ConsoleEntry{
-				Level: "error", Scope: id, Background: true,
-				Message: "host delivery failed: " + r.mapRuntimeError("<host>", err).Error(),
-			})
-		}
+	}
+}
+
+func (r *Runtime) reportHostDeliveryError(scope *evalScope, id int64, err error) {
+	if scope != nil && !scope.outcomeSent.Load() {
+		scope.commitRuntimeError(err)
+	} else if r.onConsole != nil && !r.loop.IsClosing() {
+		r.onConsole(ConsoleEntry{
+			Level: "error", Scope: id, Background: true,
+			Message: "host delivery failed: " + r.mapRuntimeError("<host>", err).Error(),
+		})
 	}
 }
 

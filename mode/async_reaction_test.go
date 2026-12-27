@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/mode"
+	"github.com/klarkxy/doro/mode/internal/engine"
 )
 
 func TestInterruptRunningSubscriberPreservesSharedReactions(t *testing.T) {
@@ -880,4 +881,359 @@ func TestCrossTurnCancelHostPromiseBetweenTurnsAndSubclassNestedThenable(t *test
 			}
 		})
 	})
+}
+
+func TestCrossTurnCancelDeepNestedThenableCannotBorrowLiveScope(t *testing.T) {
+	// Finding #1 regression: a canceled eval continuation with 3+ levels of
+	// native thenables must never borrow Turn C's scope even when Turn C also
+	// runs multi-level raw `new Promise` (or `eval`) thenables calling host
+	// functions on each wave, in either execution order.
+	cases := []struct {
+		name      string
+		turnBCode string
+		turnCCode string
+		wantPings int32
+	}{
+		{
+			name:      "3-level eval vs Turn C 2-level new Promise (release first)",
+			turnBCode: `await eval("(async () => { await shared; await {then(a){a({then(b){b({then(c){inputs.mark({ get x() { seen.push('arg-getter'); return 1 } }); c()}})}})}} })()")`,
+			turnCCode: `release(); new Promise(r => r({then(a){inputs.ping(); a({then(b){inputs.ping(); b()}})}})); 42`,
+			wantPings: 2,
+		},
+		{
+			name:      "3-level eval vs Turn C 2-level new Promise (new Promise first)",
+			turnBCode: `await eval("(async () => { await shared; await {then(a){a({then(b){b({then(c){inputs.mark({ get x() { seen.push('arg-getter'); return 1 } }); c()}})}})}} })()")`,
+			turnCCode: `new Promise(r => r({then(a){inputs.ping(); a({then(b){inputs.ping(); b()}})}})); release(); 42`,
+			wantPings: 2,
+		},
+		{
+			name:      "4-level eval vs Turn C 3-level new Promise",
+			turnBCode: `await eval("(async () => { await shared; await {then(a){a({then(b){b({then(c){c({then(d){inputs.mark({ get x() { seen.push('arg-getter'); return 1 } }); d()}})}})}})}} })()")`,
+			turnCCode: `release(); new Promise(r => r({then(a){inputs.ping(); a({then(b){inputs.ping(); b({then(c){inputs.ping(); c()}})}})}})); 42`,
+			wantPings: 3,
+		},
+		{
+			name:      "3-level eval vs Turn C 2-level eval thenable",
+			turnBCode: `await eval("(async () => { await shared; await {then(a){a({then(b){b({then(c){inputs.mark(); c()}})}})}} })()")`,
+			turnCCode: `release(); eval("(async () => { await {then(a){inputs.ping(); a({then(b){inputs.ping(); b()}})}} })()"); 42`,
+			wantPings: 2,
+		},
+	}
+
+	for _, cancelMode := range []string{"timeout", "interruptTop"} {
+		for _, tc := range cases {
+			t.Run(cancelMode+"/"+tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					s, err := mode.New(mode.Options{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer s.Close()
+
+					if _, err := s.Submit(t.Context(), mode.Request{
+						Code:    `let release; const seen = []; const shared = new Promise(r => { release = r });`,
+						Timeout: time.Second,
+					}); err != nil {
+						t.Fatalf("turn A: %v", err)
+					}
+
+					var markCalls, pingCalls atomic.Int32
+					mark := mode.NewSyncFunc("mark", func(context.Context, []any) (any, error) {
+						markCalls.Add(1)
+						return "stolen", nil
+					})
+					ping := mode.NewSyncFunc("ping", func(ctx context.Context, _ []any) (any, error) {
+						if engine.IsBackgroundHostCall(ctx) {
+							t.Errorf("Turn C ping ran as background host call")
+						}
+						pingCalls.Add(1)
+						return "pong", nil
+					})
+
+					cancelTurnB(t, s, cancelMode, mode.Request{
+						Code:   tc.turnBCode,
+						Inputs: map[string]any{"mark": mark},
+					})
+
+					gotC, err := s.Submit(t.Context(), mode.Request{
+						Code:    tc.turnCCode,
+						Inputs:  map[string]any{"ping": ping},
+						Timeout: time.Second,
+					})
+					if err != nil || gotC.SessionClosed || gotC.ExitRequested || gotC.Value != int64(42) {
+						t.Fatalf("turn C failed: got=%+v err=%v", gotC, err)
+					}
+					gotSeen, err := s.Submit(t.Context(), mode.Request{Code: `seen.join(",")`, Timeout: time.Second})
+					if err != nil {
+						t.Fatalf("check seen: %v", err)
+					}
+					if strings.Contains(gotSeen.Value.(string), "arg-getter") {
+						t.Fatalf("canceled deep thenable evaluated arg getter: seen=%q", gotSeen.Value)
+					}
+					if markCalls.Load() != 0 {
+						t.Fatalf("canceled deep thenable invoked mark %d times, want 0", markCalls.Load())
+					}
+					if pingCalls.Load() != tc.wantPings {
+						t.Fatalf("Turn C ping calls=%d, want %d", pingCalls.Load(), tc.wantPings)
+					}
+				})
+			})
+		}
+	}
+}
+
+func TestCrossTurnSubclassAndSilentOuterThenableIsolation(t *testing.T) {
+	// Finding #2a: completed turn's Promise subclass returning a 2-level
+	// thenable without any host call in the outer layer must keep Turn A's
+	// background scope & deadline, and must never invoke exit() on Turn C.
+	for _, decl := range []struct {
+		name string
+		code string
+	}{
+		{"plain subclass", `class Sub extends Promise {}`},
+		{"custom species subclass", `class Sub extends Promise { static get [Symbol.species]() { return Sub } }`},
+	} {
+		t.Run("completed "+decl.name+" nested thenable cannot exit Turn C", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, err := mode.New(mode.Options{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Close()
+
+				deadline := time.Now().Add(time.Minute)
+				ctxA, cancelA := context.WithDeadline(t.Context(), deadline)
+				defer cancelA()
+				var bgCalls atomic.Int32
+				bgCheck := mode.NewSyncFunc("bgCheck", func(ctx context.Context, _ []any) (any, error) {
+					bgCalls.Add(1)
+					d, ok := ctx.Deadline()
+					if !engine.IsBackgroundHostCall(ctx) || !ok || !d.Equal(deadline) {
+						t.Errorf("inner thenable lost Turn A background scope/deadline: bg=%v ok=%v d=%v want=%v",
+							engine.IsBackgroundHostCall(ctx), ok, d, deadline)
+					}
+					return int64(42), nil
+				})
+
+				_, err = s.Submit(ctxA, mode.Request{
+					Code: `let release; ` + decl.code + `;
+						const src = new Sub(r => { release = r });
+						const saved = src.then(() => ({ then(r) { r({ then(next) { exit(99); next(inputs.bgCheck()) } }) } }));`,
+					Inputs: map[string]any{"bgCheck": bgCheck},
+				})
+				if err != nil {
+					t.Fatalf("turn A: %v", err)
+				}
+
+				gotC, err := s.Submit(t.Context(), mode.Request{
+					Code:    `release(); await sleep(5); [42, await saved].join("|")`,
+					Timeout: time.Second,
+				})
+				if err != nil || gotC.SessionClosed || gotC.ExitRequested || gotC.Value != "42|42" {
+					t.Fatalf("turn C affected by completed subclass nested thenable: got=%+v err=%v", gotC, err)
+				}
+				if bgCalls.Load() != 1 {
+					t.Fatalf("bgCheck calls=%d, want 1", bgCalls.Load())
+				}
+			})
+		})
+	}
+
+	// Finding #2b: Turn C's own 2-level raw `new Promise` thenable with no host
+	// call in level 1 must still succeed in Turn C's foreground scope when a
+	// canceled Turn B eval continuation runs in the same drain.
+	for _, cancelMode := range []string{"timeout", "interruptTop"} {
+		t.Run("Turn C silent-outer new Promise alongside canceled eval/"+cancelMode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, err := mode.New(mode.Options{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Close()
+
+				if _, err := s.Submit(t.Context(), mode.Request{
+					Code:    `let release; const shared = new Promise(r => { release = r });`,
+					Timeout: time.Second,
+				}); err != nil {
+					t.Fatalf("turn A: %v", err)
+				}
+
+				var markCalls, workCalls atomic.Int32
+				mark := mode.NewSyncFunc("mark", func(context.Context, []any) (any, error) {
+					markCalls.Add(1)
+					return "stolen", nil
+				})
+				work := mode.NewSyncFunc("work", func(ctx context.Context, _ []any) (any, error) {
+					if engine.IsBackgroundHostCall(ctx) {
+						t.Errorf("Turn C work ran in background scope")
+					}
+					workCalls.Add(1)
+					return "ok", nil
+				})
+
+				cancelTurnB(t, s, cancelMode, mode.Request{
+					Code:   `await eval("(async () => { await shared; await { then(r) { inputs.mark(); r() } } })()")`,
+					Inputs: map[string]any{"mark": mark},
+				})
+
+				gotC, err := s.Submit(t.Context(), mode.Request{
+					Code: `release();
+						const p = new Promise(r => r({ then(r1) { r1({ then(r2) { r2(inputs.work()) } }) } }));
+						await p`,
+					Inputs:  map[string]any{"work": work},
+					Timeout: time.Second,
+				})
+				if err != nil || gotC.SessionClosed || gotC.Value != "ok" {
+					t.Fatalf("turn C silent-outer new Promise failed: got=%+v err=%v", gotC, err)
+				}
+				if markCalls.Load() != 0 || workCalls.Load() != 1 {
+					t.Fatalf("markCalls=%d (want 0) workCalls=%d (want 1)", markCalls.Load(), workCalls.Load())
+				}
+			})
+		})
+	}
+
+	// Finding #2c: completed Turn A's `shared.then(() => new Promise(2-level thenable))`
+	// must keep Turn A's background scope even when canceled Turn B's eval runs in
+	// the same drain (in both A-before-B and B-before-A registration orders).
+	for _, cancelMode := range []string{"timeout", "interruptTop"} {
+		for _, aFirst := range []bool{true, false} {
+			order := "A_before_B"
+			if !aFirst {
+				order = "B_before_A"
+			}
+			t.Run("completed Turn A raw new Promise alongside canceled eval/"+order+"/"+cancelMode, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					s, err := mode.New(mode.Options{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer s.Close()
+
+					if _, err := s.Submit(t.Context(), mode.Request{
+						Code:    `let release; const shared = new Promise(r => { release = r });`,
+						Timeout: time.Second,
+					}); err != nil {
+						t.Fatalf("setup: %v", err)
+					}
+
+					deadline := time.Now().Add(time.Minute)
+					ctxA, cancelA := context.WithDeadline(t.Context(), deadline)
+					defer cancelA()
+					var bgCalls, markCalls atomic.Int32
+					bgWork := mode.NewSyncFunc("bgWork", func(ctx context.Context, _ []any) (any, error) {
+						bgCalls.Add(1)
+						d, ok := ctx.Deadline()
+						if !engine.IsBackgroundHostCall(ctx) || !ok || !d.Equal(deadline) {
+							t.Errorf("Turn A raw new Promise lost background scope/deadline: bg=%v ok=%v d=%v want=%v",
+								engine.IsBackgroundHostCall(ctx), ok, d, deadline)
+						}
+						return "bg-ok", nil
+					})
+					mark := mode.NewSyncFunc("mark", func(context.Context, []any) (any, error) {
+						markCalls.Add(1)
+						return "stolen", nil
+					})
+
+					registerA := func() {
+						_, err := s.Submit(ctxA, mode.Request{
+							Code: `globalThis.pA = shared.then(() => new Promise(r => r({
+								then(r1) {
+									r1({ then(r2) { exit(99); r2(Promise.resolve().then(() => inputs.bgWork())) } });
+								}
+							})));`,
+							Inputs: map[string]any{"bgWork": bgWork},
+						})
+						if err != nil {
+							t.Fatalf("register A: %v", err)
+						}
+					}
+					registerB := func() {
+						cancelTurnB(t, s, cancelMode, mode.Request{
+							Code:   `await eval("(async () => { await shared; await { then(r1) { r1({ then(r2) { inputs.mark(); r2() } }) } } })()")`,
+							Inputs: map[string]any{"mark": mark},
+						})
+					}
+					if aFirst {
+						registerA()
+						registerB()
+					} else {
+						registerB()
+						registerA()
+					}
+
+					gotC, err := s.Submit(t.Context(), mode.Request{
+						Code:    `release(); await pA`,
+						Timeout: time.Second,
+					})
+					if err != nil || gotC.SessionClosed || gotC.ExitRequested || gotC.Value != "bg-ok" {
+						t.Fatalf("turn C failed: got=%+v err=%v", gotC, err)
+					}
+					if markCalls.Load() != 0 || bgCalls.Load() != 1 {
+						t.Fatalf("markCalls=%d (want 0) bgCalls=%d (want 1)", markCalls.Load(), bgCalls.Load())
+					}
+				})
+			})
+		}
+	}
+}
+
+func TestCrossTurnForegroundSubclassBeforeFailedSubclass(t *testing.T) {
+	// Finding #4 regression: a foreground turn's Promise subclass callback
+	// running ahead of a failed turn's subclass callback in the same batch must
+	// not inherit the failed turn's stopped scope.
+	for _, decl := range []struct {
+		name string
+		code string
+	}{
+		{"plain subclass", `class Sub extends Promise {}`},
+		{"custom species subclass", `class Sub extends Promise { static get [Symbol.species]() { return Sub } }`},
+	} {
+		t.Run(decl.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, err := mode.New(mode.Options{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Close()
+
+				_, err = s.Submit(t.Context(), mode.Request{
+					Code: `let release; ` + decl.code + `;
+						const old = new Sub(r => { release = r });
+						const oldResult = old.then(() => 1);
+						throw Error("failed")`,
+				})
+				if !errors.Is(err, mode.ErrRuntime) {
+					t.Fatalf("turn A expected runtime error: %v", err)
+				}
+
+				var workCalls atomic.Int32
+				work := mode.NewSyncFunc("work", func(ctx context.Context, _ []any) (any, error) {
+					if engine.IsBackgroundHostCall(ctx) {
+						t.Errorf("foreground subclass work ran as background")
+					}
+					workCalls.Add(1)
+					return "ok", nil
+				})
+
+				gotC, err := s.Submit(t.Context(), mode.Request{
+					Code: `const seen = [];
+						const local = new Sub(r => r()).then(() => ({
+							then(r) {
+								try { seen.push(inputs.work()) } catch { seen.push("blocked") }
+								r();
+							}
+						}));
+						release();
+						await sleep(5);
+						seen.join(",")`,
+					Inputs:  map[string]any{"work": work},
+					Timeout: time.Second,
+				})
+				if err != nil || gotC.SessionClosed || gotC.Value != "ok" || workCalls.Load() != 1 {
+					t.Fatalf("foreground subclass blocked by failed turn: got=%+v err=%v calls=%d", gotC, err, workCalls.Load())
+				}
+			})
+		})
+	}
 }

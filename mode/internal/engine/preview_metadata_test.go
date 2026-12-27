@@ -1,0 +1,83 @@
+package engine
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestSampledImitationCollections(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{SamplePreviews: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got := mustEval(t, r, `let reads=0;
+		function fake(proto,target={id:7}) {
+			Object.setPrototypeOf(target,proto);
+			for(const key of [Symbol.toStringTag,"size"]) {
+				Object.defineProperty(target,key,{get(){reads++; return 0}});
+			}
+			return target
+		}
+		const a=fake(Map.prototype), b=fake(Set.prototype), c=fake(Set.prototype,[1]);
+		[undefined,a,b,c]`, nil)
+	s, _ := got.Value.(string)
+	if reads := mustEval(t, r, "reads", nil).Value; reads != int64(0) || strings.Count(s, "[Object]") != 3 || got.Truncated {
+		t.Fatalf("reads=%v preview=%q", reads, s)
+	}
+	for _, expr := range []string{"a", "b", "c"} {
+		got = mustEval(t, r, expr, nil)
+		if reads := mustEval(t, r, "reads", nil).Value; reads != int64(0) {
+			t.Fatalf("%s read %v getters: %+v", expr, reads, got)
+		}
+	}
+}
+
+func TestSampledMixedDescriptorHooks(t *testing.T) {
+	for _, key := range []string{"value", "writable", "get", "set", "enumerable", "configurable"} {
+		t.Run(key, func(t *testing.T) {
+			r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, MaxResultBytes: 256})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			// Keep automatic "_" registration out of the sampling probe.
+			got := mustEval(t, r, `_ = null; let writes=0;
+				const rows=[undefined,{id:7,missing:undefined},"x".repeat(1000),42];
+				Object.defineProperty(Object.prototype,"`+key+`",{configurable:true,set(){writes++;rows.length=0}});
+				rows`, nil)
+			state := mustEval(t, r, `delete Object.prototype.`+key+`; [writes,rows.length,rows[1]?.id].join(",")`, nil)
+			if state.Value != "0,4,7" || !got.Truncated || got.Coverage.Total != 4 {
+				t.Fatalf("live=%v result=%+v", state.Value, got)
+			}
+		})
+	}
+}
+
+func TestSampledIntrinsicCollectionSize(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{SamplePreviews: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got := mustEval(t, r, `let reads=0;
+		const m=new Map([["k",1]]), s=new Set([2]);
+		for(const proto of [Map.prototype,Set.prototype]){
+			for(const key of ["size","entries","forEach",Symbol.toStringTag]){
+				Object.defineProperty(proto,key,{get(){reads++; return 0}});
+			}
+		}
+		m`, nil)
+	if got.Value != `Map(1) { "k" => 1 }` || got.Truncated {
+		t.Fatal(got)
+	}
+	if got = mustEval(t, r, "s", nil); got.Value != "Set(1) { 2 }" || got.Truncated {
+		t.Fatal(got)
+	}
+	if got = mustEval(t, r, "[m,s]", nil); got.Value != `[ Map(1) { "k" => 1 }, Set(1) { 2 } ]` || got.Truncated {
+		t.Fatal(got)
+	}
+	if reads := mustEval(t, r, "reads", nil).Value; reads != int64(0) {
+		t.Fatalf("read %v getters", reads)
+	}
+}

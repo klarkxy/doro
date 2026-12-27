@@ -224,6 +224,8 @@ type Runtime struct {
 	hostStringType   reflect.Type
 	mapProto         *goja.Object
 	setProto         *goja.Object
+	mapSize          goja.Callable
+	setSize          goja.Callable
 	mapForEach       goja.Callable
 	setForEach       goja.Callable
 	dateToISO        goja.Callable
@@ -506,6 +508,17 @@ const slotBootstrapJS = `(function(takePendingErr) {
     out.len = n;
     return out;
   }
+  // Goja's size and forEach format an invalid receiver via toStringTag.
+  // Its entries intrinsic checks the internal slot without reading the
+  // receiver's properties. Only call the captured size accessor after that.
+  function collectionSize(proto) {
+    const entries = uncurryThis(proto.entries);
+    const size = uncurryThis(lookupGetter(proto, "size"));
+    return function(obj) {
+      entries(obj);
+      return size(obj);
+    };
+  }
   function safeGetOwnDesc(obj, key) {
     // Goja builds descriptors by assignment, which can call prototype
     // setters. Check ownership first so neither lookup walks a proxy prototype.
@@ -577,6 +590,8 @@ const slotBootstrapJS = `(function(takePendingErr) {
     recordResult: recordResult,
     recordError: recordError,
     listHistory: listHistory,
+    mapSize: collectionSize(Map.prototype),
+    setSize: collectionSize(Set.prototype),
     safeGetOwnDesc: safeGetOwnDesc,
     safeOwnNames: safeOwnNames
   };
@@ -839,6 +854,8 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 				r.safeOwnNamesFn = fn
 			}
 		}
+		r.mapSize, _ = goja.AssertFunction(obj.Get("mapSize"))
+		r.setSize, _ = goja.AssertFunction(obj.Get("setSize"))
 		r.installBuiltins(vm)
 		initErr <- nil
 	})

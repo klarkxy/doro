@@ -693,11 +693,11 @@ func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
 
 	proto := obj.Prototype()
 	if proto != nil && f.rt.mapProto != nil && proto.SameAs(f.rt.mapProto) {
-		f.writeMap(obj, depth)
+		f.writeCollection(obj, depth, true)
 		return
 	}
 	if proto != nil && f.rt.setProto != nil && proto.SameAs(f.rt.setProto) {
-		f.writeSet(obj, depth)
+		f.writeCollection(obj, depth, false)
 		return
 	}
 
@@ -844,51 +844,45 @@ func (f *previewFormatter) writeArray(obj *goja.Object, depth int) {
 	f.writeStr(" ]")
 }
 
-// In a mixed result even the size accessor can be user code. Count only
-// enough entries to detect truncation, using the captured intrinsic.
-func (f *previewFormatter) collectionSize(obj *goja.Object, depth int, each goja.Callable) int64 {
-	if !f.rt.samplePreviews || depth == 0 {
-		if val, ok := safeGetProp(obj, "size"); ok && val != nil {
-			return val.ToInteger()
-		}
-		return 0
-	}
-	var count int64
-	if each != nil && f.vm != nil {
-		_, _ = safeCallCallable(each, obj, f.vm.ToValue(func(goja.FunctionCall) goja.Value {
-			count++
-			if count > maxPreviewItems {
-				// The count is only a lower bound. Do not print it as exact.
-				f.truncated = true
-				panic(errPreviewStop)
-			}
-			return goja.Undefined()
-		}))
-	}
-	return count
-}
-
-func (f *previewFormatter) writeMap(obj *goja.Object, depth int) {
+func (f *previewFormatter) writeCollection(obj *goja.Object, depth int, isMap bool) {
 	if _, seen := f.visiting[obj]; seen {
 		f.writeStr("[Circular]")
 		return
 	}
-	size := f.collectionSize(obj, depth, f.rt.mapForEach)
+	kind, unit := "Set", "items"
+	getSize, each := f.rt.setSize, f.rt.setForEach
+	if isMap {
+		kind, unit = "Map", "entries"
+		getSize, each = f.rt.mapSize, f.rt.mapForEach
+	}
+	var size int64
+	if f.rt.samplePreviews {
+		v, err := safeCallCallable(getSize, goja.Undefined(), obj)
+		if err != nil || !goja.IsNumber(v) {
+			f.writeStr("[Object]")
+			return
+		}
+		size = v.ToInteger()
+		if depth > 0 && size > maxPreviewItems {
+			f.truncated = true
+			return
+		}
+	} else if val, ok := safeGetProp(obj, "size"); ok && val != nil {
+		size = val.ToInteger()
+	}
+	f.writeStr(fmt.Sprintf("%s(%d)", kind, size))
 	if depth >= maxPreviewDepth {
 		f.omitted = true
-		f.writeStr(fmt.Sprintf("Map(%d)", size))
+		return
+	}
+	if size == 0 || each == nil || f.vm == nil {
+		f.writeStr(" {}")
 		return
 	}
 
 	f.visiting[obj] = struct{}{}
 	defer delete(f.visiting, obj)
-
-	if size == 0 || f.rt.mapForEach == nil || f.vm == nil {
-		f.writeStr(fmt.Sprintf("Map(%d) {}", size))
-		return
-	}
-
-	f.writeStr(fmt.Sprintf("Map(%d) { ", size))
+	f.writeStr(" { ")
 	count := 0
 	cb := f.vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		if f.truncated || count >= maxPreviewItems {
@@ -897,56 +891,17 @@ func (f *previewFormatter) writeMap(obj *goja.Object, depth int) {
 		if count > 0 {
 			f.writeStr(", ")
 		}
-		f.writeValue(call.Argument(1), depth+1)
-		f.writeStr(" => ")
-		f.writeValue(call.Argument(0), depth+1)
-		count++
-		return goja.Undefined()
-	})
-	_, _ = safeCallCallable(f.rt.mapForEach, obj, cb)
-	if size > int64(count) {
-		f.writeStr(fmt.Sprintf(", ... %d more entries", size-int64(count)))
-		f.truncated = true
-	}
-	f.writeStr(" }")
-}
-
-func (f *previewFormatter) writeSet(obj *goja.Object, depth int) {
-	if _, seen := f.visiting[obj]; seen {
-		f.writeStr("[Circular]")
-		return
-	}
-	size := f.collectionSize(obj, depth, f.rt.setForEach)
-	if depth >= maxPreviewDepth {
-		f.omitted = true
-		f.writeStr(fmt.Sprintf("Set(%d)", size))
-		return
-	}
-
-	f.visiting[obj] = struct{}{}
-	defer delete(f.visiting, obj)
-
-	if size == 0 || f.rt.setForEach == nil || f.vm == nil {
-		f.writeStr(fmt.Sprintf("Set(%d) {}", size))
-		return
-	}
-
-	f.writeStr(fmt.Sprintf("Set(%d) { ", size))
-	count := 0
-	cb := f.vm.ToValue(func(call goja.FunctionCall) goja.Value {
-		if f.truncated || count >= maxPreviewItems {
-			panic(errPreviewStop)
-		}
-		if count > 0 {
-			f.writeStr(", ")
+		if isMap {
+			f.writeValue(call.Argument(1), depth+1)
+			f.writeStr(" => ")
 		}
 		f.writeValue(call.Argument(0), depth+1)
 		count++
 		return goja.Undefined()
 	})
-	_, _ = safeCallCallable(f.rt.setForEach, obj, cb)
+	_, _ = safeCallCallable(each, obj, cb)
 	if size > int64(count) {
-		f.writeStr(fmt.Sprintf(", ... %d more items", size-int64(count)))
+		f.writeStr(fmt.Sprintf(", ... %d more %s", size-int64(count), unit))
 		f.truncated = true
 	}
 	f.writeStr(" }")

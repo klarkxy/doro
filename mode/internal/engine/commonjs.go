@@ -351,6 +351,19 @@ func (c *moduleCache) boundModule(key resolveKey) *cjsModule {
 	return c.cache[c.pendingIDs[key]]
 }
 
+// An exports getter can reenter the same caller and complete a different
+// read first. Keep that binding, even if its target is still initializing.
+func (c *moduleCache) bindRead(key resolveKey, entry *cjsModule) {
+	if c.resolvedIDs[key] != "" || c.pendingIDs[key] != "" {
+		return
+	}
+	if entry.loaded {
+		c.resolvedIDs[key] = entry.id
+	} else {
+		c.pendingIDs[key] = entry.id
+	}
+}
+
 func (m *moduleLoader) requireFrom(vm *goja.Runtime, key resolveKey) goja.Value {
 	if cached := m.boundModule(key); cached != nil {
 		return m.cachedExports(cached)
@@ -360,12 +373,8 @@ func (m *moduleLoader) requireFrom(vm *goja.Runtime, key resolveKey) goja.Value 
 		panic(m.wrapResolveError(vm, key.spec, err))
 	}
 	if cached := m.cache[resolved.ID]; cached != nil {
-		if cached.loaded {
-			m.resolvedIDs[key] = resolved.ID
-			return m.cachedExports(cached)
-		}
 		exports := m.cachedExports(cached)
-		m.pendingIDs[key] = resolved.ID
+		m.bindRead(key, cached)
 		return exports
 	}
 	return m.loadResolved(vm, key, resolved)
@@ -435,7 +444,7 @@ func (m *moduleLoader) loadResolved(vm *goja.Runtime, key resolveKey, resolved *
 			}
 		}
 	}
-	m.resolvedIDs[key] = resolved.ID
+	m.bindRead(key, m.cache[resolved.ID])
 	succeeded = true
 	return exports
 }
@@ -448,14 +457,23 @@ func (c *moduleCache) finishJS(entry *cjsModule) {
 	}
 	if !entry.loaded {
 		delete(c.cache, entry.id)
+		// A completed dependency can already have promoted the failed
+		// caller's cyclic read. A retry at the same ID starts unbound.
+		for key := range c.resolvedIDs {
+			if key.fromID == entry.id {
+				delete(c.resolvedIDs, key)
+			}
+		}
 	}
 	for key, target := range c.pendingIDs {
+		if !entry.loaded && key.fromID == entry.id {
+			delete(c.pendingIDs, key)
+			continue
+		}
 		if target != entry.id {
 			continue
 		}
-		// An exports getter may have committed a binding before the
-		// original cyclic read returned and recorded its pending ID.
-		if entry.loaded && c.resolvedIDs[key] == "" {
+		if entry.loaded {
 			c.resolvedIDs[key] = entry.id
 		}
 		delete(c.pendingIDs, key)

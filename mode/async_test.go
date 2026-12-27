@@ -264,3 +264,26 @@ func TestInterruptedSubscriberLeavesSharedHostPromiseIntact(t *testing.T) {
 		}
 	})
 }
+
+func TestCapturedHostDeadlineBeforeCancellation(t *testing.T) {
+	s, err := mode.New(mode.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	work := mode.NewHostFunc(mode.HostFuncOptions{
+		Name: "work", CaptureContext: func(ctx context.Context) context.Context {
+			return delayedDeadline{ctx, time.Now().Add(-time.Second)}
+		},
+	}, func(context.Context, []any) (any, error) {
+		t.Error("entered handler past the captured deadline")
+		return nil, nil
+	})
+	got, err := s.Submit(t.Context(), mode.Request{
+		Code:   `try { await inputs.work() } catch (e) { return String(e).includes("deadline exceeded") }`,
+		Inputs: map[string]any{"work": work}, Timeout: time.Second,
+	})
+	if err != nil || got.Value != true || got.SessionClosed {
+		t.Fatalf("expected a local rejection, got %+v, err=%v", got, err)
+	}
+}

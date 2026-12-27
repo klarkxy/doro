@@ -67,27 +67,28 @@ func errorSignature(ev ToolCallResultEvent) (guardErrorKey, bool) {
 // and error filename/line/stack) so identical results across turns match and
 // any substantive change in result, logs, error, or VM generation breaks the streak.
 type guardOutcomeSnapshot struct {
-	Status                  string          `json:"status"`
-	IsError                 bool            `json:"is_error,omitempty"`
-	HasResult               bool            `json:"has_result"`
-	Result                  any             `json:"result,omitempty"`
-	Preview                 bool            `json:"preview,omitempty"`
-	Truncated               bool            `json:"truncated,omitempty"`
-	IsNull                  bool            `json:"is_null,omitempty"`
-	IsUndefined             bool            `json:"is_undefined,omitempty"`
-	Logs                    []mode.LogEntry `json:"logs,omitempty"`
-	LogsTruncated           bool            `json:"logs_truncated,omitempty"`
-	LogsDropped             int             `json:"logs_dropped,omitempty"`
-	BackgroundLogs          []mode.LogEntry `json:"background_logs,omitempty"`
-	BackgroundLogsTruncated bool            `json:"background_logs_truncated,omitempty"`
-	BackgroundLogsDropped   int             `json:"background_logs_dropped,omitempty"`
-	ErrorKind               string          `json:"error_kind,omitempty"`
-	ErrorMessage            string          `json:"error_message,omitempty"`
-	StatePartial            bool            `json:"state_partial,omitempty"`
-	SessionClosed           bool            `json:"session_closed,omitempty"`
-	SessionRebuilt          bool            `json:"session_rebuilt,omitempty"`
-	VMGeneration            int             `json:"vm_generation,omitempty"`
-	Unconfirmed             bool            `json:"unconfirmed,omitempty"`
+	Warnings                []mode.SourceWarning `json:"background_source_warnings,omitempty"`
+	Status                  string               `json:"status"`
+	IsError                 bool                 `json:"is_error,omitempty"`
+	HasResult               bool                 `json:"has_result"`
+	Result                  any                  `json:"result,omitempty"`
+	Preview                 bool                 `json:"preview,omitempty"`
+	Truncated               bool                 `json:"truncated,omitempty"`
+	IsNull                  bool                 `json:"is_null,omitempty"`
+	IsUndefined             bool                 `json:"is_undefined,omitempty"`
+	Logs                    []mode.LogEntry      `json:"logs,omitempty"`
+	LogsTruncated           bool                 `json:"logs_truncated,omitempty"`
+	LogsDropped             int                  `json:"logs_dropped,omitempty"`
+	BackgroundLogs          []mode.LogEntry      `json:"background_logs,omitempty"`
+	BackgroundLogsTruncated bool                 `json:"background_logs_truncated,omitempty"`
+	BackgroundLogsDropped   int                  `json:"background_logs_dropped,omitempty"`
+	ErrorKind               string               `json:"error_kind,omitempty"`
+	ErrorMessage            string               `json:"error_message,omitempty"`
+	StatePartial            bool                 `json:"state_partial,omitempty"`
+	SessionClosed           bool                 `json:"session_closed,omitempty"`
+	SessionRebuilt          bool                 `json:"session_rebuilt,omitempty"`
+	VMGeneration            int                  `json:"vm_generation,omitempty"`
+	Unconfirmed             bool                 `json:"unconfirmed,omitempty"`
 }
 
 type guardCallSignature struct {
@@ -115,6 +116,11 @@ func makeCallKey(toolName, code string, inputs map[string]any, ev ToolCallResult
 		SessionRebuilt: ev.SessionRebuilt,
 		VMGeneration:   ev.VMGeneration,
 		Unconfirmed:    ev.Unconfirmed,
+	}
+	// A new origin turn alone is not progress. Keep the warning content
+	// (including offsets) in order without modifying the delivered receipt.
+	for _, w := range ev.BackgroundSourceWarnings {
+		outcome.Warnings = append(outcome.Warnings, w.SourceWarning)
 	}
 	if bg != nil {
 		outcome.BackgroundLogs = bg.Entries
@@ -170,7 +176,8 @@ func (g *loopGuard) Observe(
 	// unchanged outcome: progressing fields past the truncation cutoff or hidden
 	// behind preview placeholders (depth cap, Map/Set own props, functions) produce
 	// identical preview strings.
-	outcomeLossy := ev.Truncated || ev.LogsTruncated || (bg != nil && bg.Truncated) || (ev.Preview && !ev.IsUndefined)
+	outcomeLossy := ev.Truncated || ev.LogsTruncated || ev.BackgroundSourceWarningsDropped > 0 ||
+		(bg != nil && bg.Truncated) || (ev.Preview && !ev.IsUndefined)
 	if !hasValidCode || outcomeLossy {
 		g.lastCallKey = ""
 		g.callStreak = 0

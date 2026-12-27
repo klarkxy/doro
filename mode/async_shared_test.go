@@ -146,3 +146,33 @@ func TestReadyAwaitPreservesOtherTurns(t *testing.T) {
 		})
 	}
 }
+
+func TestLastAwaitReportsOnlyUnhandledRejections(t *testing.T) {
+	for _, start := range []string{`await 0;`, `for await (const x of [1]) break;`, `const [x] = [1];`} {
+		for _, finish := range []string{"return 42", "throw Error('foreground')"} {
+			t.Run(start+"/"+finish, func(t *testing.T) {
+				s, err := mode.New(mode.Options{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Close()
+				_, err = s.Submit(t.Context(), mode.Request{Code: `const peer = new Promise(() => {}).then(() => 1)`})
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := s.Submit(t.Context(), mode.Request{Code: start + `
+					const caught = Promise.reject("caught in same drain");
+					Promise.reject("detached");
+					Promise.resolve().then(() => {}).then(() => caught.catch(() => {}));
+					` + finish, Timeout: time.Second})
+				if finish == "return 42" && (err != nil || got.Value != int64(42)) || finish != "return 42" && !errors.Is(err, mode.ErrRuntime) {
+					t.Fatalf("foreground: %+v err=%v", got, err)
+				}
+				next, err := s.Submit(t.Context(), mode.Request{Code: "1", Timeout: time.Second})
+				if err != nil || len(next.BackgroundLogs) != 1 || !strings.Contains(next.BackgroundLogs[0].Message, "detached") {
+					t.Fatalf("rejection reports: %+v err=%v", next.BackgroundLogs, err)
+				}
+			})
+		}
+	}
+}

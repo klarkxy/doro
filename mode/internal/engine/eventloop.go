@@ -58,6 +58,10 @@ type EventLoopConfig struct {
 	// finishes executing (when the loop is not closing).
 	OnJobComplete func()
 
+	// OnAsyncError is called on the event loop goroutine when an isolated
+	// async continuation encounters an uncatchable runtime error (e.g. StackOverflowError).
+	OnAsyncError func(scopeID int64, err error)
+
 	// MapError converts a goja execution error to a structured EvalError.
 	MapError func(err error) *EvalError
 
@@ -122,6 +126,8 @@ type EventLoop struct {
 	sharedBatch          bool // loop-only, sticky until this goja drain ends
 	enterResolver        func(goja.FunctionCall) goja.Value
 	awaitJobs            []func(*goja.Runtime)
+	nextSubID            uint64
+	pendingSubs          map[uint64]*pendingReaction
 	selfInterruptedScope int64
 
 	wakeupCh  chan struct{}
@@ -131,6 +137,7 @@ type EventLoop struct {
 	onTimerError       func(err *EvalError)
 	onPromiseRejection func(evt PromiseRejectionEvent)
 	onJobComplete      func()
+	onAsyncError       func(scopeID int64, err error)
 	mapError           func(err error) *EvalError
 	mapRejection       func(reason goja.Value) *EvalError
 }
@@ -152,12 +159,14 @@ func NewEventLoop(cfg EventLoopConfig) *EventLoop {
 		liveScopes:         make(map[int64]*hostLifetime),
 		canceledScopes:     make(map[int64]struct{}),
 		activeInterrupts:   make(map[uint64]int64),
+		pendingSubs:        make(map[uint64]*pendingReaction),
 		wakeupCh:           make(chan struct{}, 1),
 		closingCh:          make(chan struct{}),
 		doneCh:             make(chan struct{}),
 		onTimerError:       cfg.OnTimerError,
 		onPromiseRejection: cfg.OnPromiseRejection,
 		onJobComplete:      cfg.OnJobComplete,
+		onAsyncError:       cfg.OnAsyncError,
 		mapError:           cfg.MapError,
 		mapRejection:       cfg.MapRejection,
 	}
@@ -633,13 +642,6 @@ func (l *EventLoop) runJobSafe(job func(*goja.Runtime)) {
 	l.sharedBatch = false
 	l.jobActive.Store(true)
 	defer func() {
-		// Uncatchable failures can skip AsyncContextTracker.Exited even
-		// when goja returns an error instead of panicking, and custom
-		// Promise resolvers keep their scope until the end of the drain.
-		// Bare jobs have no WithScopeOnLoop to reset scope state.
-		if len(l.asyncStack) > 0 || l.execScope != (asyncScope{}) {
-			l.restoreScopeOnExit(0, asyncScope{}, 0, 0)
-		}
 		if rec := recover(); rec != nil {
 			// Never let an uncaught panic (such as *goja.InterruptedError triggered by
 			// exit() inside a bare loop job) escape EventLoop.run and crash the host process.
@@ -657,6 +659,16 @@ func (l *EventLoop) runJobSafe(job func(*goja.Runtime)) {
 				})
 			}
 		}
+		// Uncatchable failures can skip AsyncContextTracker.Exited even
+		// when goja returns an error instead of panicking, and custom
+		// Promise resolvers keep their scope until the end of the drain.
+		// Bare jobs have no WithScopeOnLoop to reset scope state.
+		if len(l.asyncStack) > 0 || l.execScope != (asyncScope{}) {
+			l.restoreScopeOnExit(0, asyncScope{}, 0, 0)
+		}
+		// If goja aborted the job queue (leaveAbrupt), re-schedule any
+		// surviving turns' reactions whose source Promises already settled.
+		l.recoverDroppedReactions()
 		if l.onJobComplete != nil && !l.IsClosing() {
 			l.onJobComplete()
 		}
@@ -675,6 +687,7 @@ func (l *EventLoop) run() {
 		if l.closing {
 			l.jobs = nil
 			l.awaitJobs = nil
+			l.pendingSubs = nil
 			l.interruptBarriers = nil
 			l.closed = true
 			l.mu.Unlock()

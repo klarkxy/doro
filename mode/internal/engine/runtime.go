@@ -266,6 +266,7 @@ type Runtime struct {
 	promiseResolve   goja.Callable
 	promiseThen      goja.Callable
 	observeAwait     goja.Callable
+	forwardRecordFn  goja.Callable
 	modLoader        *moduleLoader
 
 	arrayProto         *goja.Object
@@ -337,7 +338,7 @@ func compiledSlotBootstrap() (*goja.Program, error) {
 	return slotBootstrapProg, slotBootstrapErr
 }
 
-const slotBootstrapJS = `(function(takePendingErr, protectReaction, isPromise, retainResolver, trackSettlement, subscribe) {
+const slotBootstrapJS = `(function(takePendingErr, protectReaction, subscribeTracked, resolvePromiseVal, isPromise, retainResolver, trackSettlement, subscribe) {
   const slots = Object.create(null);
   const windowGlobal = globalThis;
   const defineProp = Object.defineProperty;
@@ -629,6 +630,8 @@ const slotBootstrapJS = `(function(takePendingErr, protectReaction, isPromise, r
     ensureVar: ensureVar,
     noResult: Symbol("doro.no_result"),
     wrapAsyncIter: wrapAsyncIter,
+    forwardRecord: forwardRecord,
+    promiseResolve: wrappedResolve,
     enterResolver: enterResolver,
     // Native await observes a Promise without invoking its species
     // constructor. Only the internal gate runs on this continuation.
@@ -736,6 +739,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 			}
 		},
 		OnJobComplete: r.finishJob,
+		OnAsyncError:  r.reportAsyncError,
 		MapError: func(err error) *EvalError {
 			return r.mapRuntimeError("<timer>", err)
 		},
@@ -872,7 +876,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 			r.loop.lastSubscription.resolver = true
 			return goja.Undefined()
 		})
-		val, err := bootFactory(goja.Undefined(), takePendingErr, vm.ToValue(r.loop.guardReaction), isPromise, retainResolver, vm.ToValue(r.trackSettlement), vm.ToValue(r.subscribe))
+		val, err := bootFactory(goja.Undefined(), takePendingErr, vm.ToValue(r.loop.guardReaction), vm.ToValue(r.subscribeTracked), vm.ToValue(r.resolvePromiseValue), isPromise, retainResolver, vm.ToValue(r.trackSettlement), vm.ToValue(r.subscribe))
 		if err != nil {
 			initErr <- err
 			return
@@ -883,6 +887,10 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		r.varFn = obj.Get("ensureVar")
 		r.noResSym = obj.Get("noResult")
 		r.observeAwait, ok = goja.AssertFunction(obj.Get("observeAwait"))
+		r.forwardRecordFn, _ = goja.AssertFunction(obj.Get("forwardRecord"))
+		if fn, ok := goja.AssertFunction(obj.Get("promiseResolve")); ok {
+			r.promiseResolve = fn
+		}
 		if !ok || r.promiseResolve == nil || r.promiseCtor == nil || r.promiseThen == nil {
 			initErr <- errors.New("await bootstrap is incomplete")
 			return
@@ -969,6 +977,16 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		return nil, err
 	}
 	return r, nil
+}
+
+func (r *Runtime) reportAsyncError(scopeID int64, err error) {
+	if scope := r.getScope(scopeID); scope != nil && !scope.outcomeSent.Load() && scope.commitRuntimeError != nil {
+		scope.commitRuntimeError(err)
+		return
+	}
+	if r.onTimerError != nil && !r.loop.IsClosing() {
+		r.onTimerError(r.mapRuntimeError("<async>", err))
+	}
 }
 
 func (r *Runtime) finishJob() {

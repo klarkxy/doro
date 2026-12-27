@@ -176,3 +176,94 @@ func TestLastAwaitReportsOnlyUnhandledRejections(t *testing.T) {
 		}
 	}
 }
+
+func TestInterruptAfterAwaitPreservesNewlySettledPeers(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		code    string
+		timeout time.Duration
+	}{
+		{"after await stop", `await 0; release(41); inputs.stop()`, time.Second},
+		{"top-level stop", `release(41); inputs.stop()`, time.Second},
+		{"after await timeout spin", `await 0; release(41); while (true) {}`, 40 * time.Millisecond},
+		{"top-level timeout spin", `release(41); while (true) {}`, 40 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := mode.New(mode.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			if _, err := s.Submit(t.Context(), mode.Request{Code: `
+				let release;
+				const shared = new Promise(r => { release = r });
+				const chain = shared.then(v => v + 1).then(v => v + 2);
+				const awaited = (async () => (await shared) + 10)();
+				const adopted = shared.then(v => ({then(r) { r(v + 20) }}));`}); err != nil {
+				t.Fatal(err)
+			}
+			stop := mode.NewSyncFunc("stop", func(ctx context.Context, _ []any) (any, error) {
+				s.InterruptTop()
+				<-ctx.Done()
+				return nil, ctx.Err()
+			})
+			got, err := s.Submit(t.Context(), mode.Request{
+				Code:    tc.code,
+				Inputs:  map[string]any{"stop": stop},
+				Timeout: tc.timeout,
+			})
+			if !errors.Is(err, mode.ErrInterrupted) || got.SessionClosed {
+				t.Fatalf("expected soft interrupt: %+v err=%v", got, err)
+			}
+			got, err = s.Submit(t.Context(), mode.Request{
+				Code: `const race = p => Promise.race([p, sleep(100).then(() => "lost")]);
+					[await shared, await race(chain), await race(awaited), await race(adopted)].join("|")`,
+				Timeout: time.Second,
+			})
+			if err != nil || got.Value != "41|44|51|61" || len(got.BackgroundLogs) != 0 {
+				t.Fatalf("lost peer after abrupt interrupt: got=%v logs=%v err=%v", got.Value, got.BackgroundLogs, err)
+			}
+		})
+	}
+}
+
+func TestStackOverflowAfterIsolatedAwaitReportsRuntimeError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code string
+	}{
+		{"for-await body", `for await (const x of [1]) { release(41); function boom() { return boom() } boom() }`},
+		{"isolated await body", `await 0; release(41); function boom() { return boom() } boom()`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := mode.New(mode.Options{MaxCallStackSize: 32})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			if _, err := s.Submit(t.Context(), mode.Request{Code: `
+				let release;
+				const shared = new Promise(r => { release = r });
+				const peer = shared.then(v => v + 1);`}); err != nil {
+				t.Fatal(err)
+			}
+			got, err := s.Submit(t.Context(), mode.Request{
+				Code:    tc.code,
+				Timeout: time.Second,
+			})
+			if !errors.Is(err, mode.ErrRuntime) || got.SessionClosed {
+				t.Fatalf("expected fast ErrRuntime on stack overflow: %+v err=%v", got, err)
+			}
+			if got.Error == nil || !strings.Contains(got.Error.Message, "RangeError") {
+				t.Fatalf("expected RangeError message, got: %+v", got.Error)
+			}
+			next, err := s.Submit(t.Context(), mode.Request{
+				Code:    `[await shared, await Promise.race([peer, sleep(100).then(() => "lost")])].join("|")`,
+				Timeout: time.Second,
+			})
+			if err != nil || next.Value != "41|42" || len(next.BackgroundLogs) != 0 {
+				t.Fatalf("session unhealthy or peer lost after overflow: got=%v logs=%v err=%v", next.Value, next.BackgroundLogs, err)
+			}
+		})
+	}
+}

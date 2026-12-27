@@ -1,7 +1,10 @@
 package engine
 
 import (
+	"cmp"
 	"reflect"
+	"slices"
+	"weak"
 
 	"github.com/dop251/goja"
 )
@@ -9,9 +12,16 @@ import (
 const promiseReactionJS = `
   const PromiseCtor = Promise, promiseProto = Promise.prototype;
   const then = uncurryThis(promiseProto.then);
+  const nativeResolve = uncurryThis(PromiseCtor.resolve);
+  const callFn = uncurryThis(Function.prototype.call);
   const getProto = Object.getPrototypeOf, species = Symbol.species;
   const reactionGetter = uncurryThis(Object.prototype.__lookupGetter__);
   const speciesGetter = reactionGetter(PromiseCtor, species);
+  const noop = () => {};
+  const resolvedZero = PromiseCtor.resolve();
+  const internalZeroCtor = createObj(null);
+  internalZeroCtor[species] = function(exec) { exec(noop, noop); };
+  defineProp(resolvedZero, "constructor", makeDataDesc(internalZeroCtor, false, false, false));
   function ordinaryPromise(p) {
     if (!isPromise(p) || getProto(p) !== promiseProto || hasOwn(p, "constructor")) return false;
     // Goja materializes descriptors via ordinary writes. A user-installed
@@ -34,6 +44,53 @@ const promiseReactionJS = `
       return handler(value);
     });
   }
+  // Assimilate thenables through a tracked, guarded reaction on resolvedZero
+  // instead of goja's untracked newPromiseResolveThenableJob. That keeps exact
+  // FIFO microtask order while enforcing cancellation, scope ownership, and
+  // abrupt-exit recovery.
+  function adoptThenable(thenable, thenAction, target, resolve, reject) {
+    const job = () => {
+      let done = false;
+      const res = next => {
+        if (done) return;
+        done = true;
+        if (next !== null && (typeof next === "object" || typeof next === "function")) {
+          resolvePromiseVal(target, resolve, reject, next, adoptThenable);
+        } else {
+          resolve(next);
+        }
+      };
+      const rej = reason => {
+        if (done) return;
+        done = true;
+        reject(reason);
+      };
+      try {
+        callFn(thenAction, thenable, res, rej);
+      } catch (error) {
+        if (!done) {
+          done = true;
+          reject(error);
+        }
+      }
+    };
+    subscribeTracked(resolvedZero, job, null);
+  }
+  const wrappedResolve = {
+    resolve(x) {
+      if (this !== PromiseCtor) return nativeResolve(this, x);
+      if (isPromise(x) && x.constructor === PromiseCtor) return x;
+      let resolve, reject;
+      const p = new PromiseCtor((r, j) => { resolve = r; reject = j });
+      if (x !== null && (typeof x === "object" || typeof x === "function")) {
+        resolvePromiseVal(p, resolve, reject, x, adoptThenable);
+      } else {
+        resolve(x);
+      }
+      return p;
+    }
+  }.resolve;
+  defineProp(PromiseCtor, "resolve", makeDataDesc(wrappedResolve, true, false, true));
   PromiseCtor.prototype.then = {
     then(onFulfilled, onRejected) {
       const ok = typeof onFulfilled === "function" ? onFulfilled : passValue;
@@ -46,11 +103,18 @@ const promiseReactionJS = `
       let resolve, reject;
       const result = new PromiseCtor((r, j) => { resolve = r; reject = j });
       function subscriber(handler) {
-        return protectReaction(value => {
-          try { resolve(handler(value)) } catch (error) { reject(error) }
-        }, true);
+        return value => {
+          try {
+            const out = handler(value);
+            if (out !== null && (typeof out === "object" || typeof out === "function")) {
+              resolvePromiseVal(result, resolve, reject, out, adoptThenable);
+            } else {
+              resolve(out);
+            }
+          } catch (error) { reject(error) }
+        };
       }
-      then(this, subscriber(ok), subscriber(fail));
+      subscribeTracked(this, subscriber(ok), subscriber(fail));
       return result;
     }
   }.then;
@@ -67,6 +131,22 @@ type promiseSubscription struct {
 	asyncScope
 	observer bool
 	resolver bool
+	tracked  bool
+}
+
+// pendingReaction tracks an ordinary Promise reaction, thenable adoption, or
+// gateAwait observer until it starts running. If goja's leaveAbrupt clears the
+// microtask queue after another turn interrupts or overflows, surviving turns'
+// already-settled sources are replayed in registration order.
+type pendingReaction struct {
+	id          uint64
+	source      weak.Pointer[goja.Promise]
+	origin      asyncScope
+	onFulfilled goja.Callable
+	onRejected  goja.Callable
+	deliver     func(goja.Value, bool)
+	fired       bool
+	tracked     bool
 }
 
 type loopAsyncTracker struct {
@@ -76,13 +156,15 @@ type loopAsyncTracker struct {
 func (t *loopAsyncTracker) Grab() any {
 	l := t.l
 	scope := asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts, reload: l.execScope.reload}
+	tracked := false
 	l.mu.Lock()
 	if scope.hosts != nil && !l.isScopeCanceledLocked(scope.id) {
 		scope.hosts.reactions++
 		l.pendingReactions++
+		tracked = true
 	}
 	l.mu.Unlock()
-	sub := &promiseSubscription{asyncScope: scope}
+	sub := &promiseSubscription{asyncScope: scope, tracked: tracked}
 	l.lastSubscription = sub
 	return sub
 }
@@ -229,14 +311,264 @@ func (l *EventLoop) pendingPromise() goja.Value {
 	return l.vm.ToValue(p)
 }
 
-// Only consume an interrupt committed for this subscriber. Shutdown and
-// unscoped interrupts must still unwind the whole job. The queued EndInterrupt
-// barrier still verifies responsiveness before the turn can return.
+// subscribeTracked wraps ordinary Promise reactions and thenable adoption jobs
+// in guardReaction-equivalent boundaries and tracks them until they start so
+// surviving turns recover if another turn triggers goja's leaveAbrupt.
+func (r *Runtime) subscribeTracked(call goja.FunctionCall) goja.Value {
+	l := r.loop
+	sourceVal := call.Argument(0)
+	source := nativePromise(sourceVal)
+	okInvoke := call.Argument(1).Export().(func(goja.FunctionCall) goja.Value)
+	var failInvoke func(goja.FunctionCall) goja.Value
+	if arg := call.Argument(2); arg != nil && !goja.IsUndefined(arg) && !goja.IsNull(arg) {
+		failInvoke = arg.Export().(func(goja.FunctionCall) goja.Value)
+	}
+
+	l.nextSubID++
+	sub := &pendingReaction{
+		id:     l.nextSubID,
+		source: weak.Make(source),
+		origin: asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts, reload: l.execScope.reload},
+	}
+	makeGuarded := func(invoke func(goja.FunctionCall) goja.Value) (goja.Value, goja.Callable) {
+		if invoke == nil {
+			return goja.Undefined(), nil
+		}
+		v := l.vm.ToValue(func(args goja.FunctionCall) goja.Value {
+			if !sub.fired {
+				sub.fired = true
+				delete(l.pendingSubs, sub.id)
+			}
+			if l.currentScopeCanceled() {
+				return goja.Undefined()
+			}
+			return l.invokeReaction(invoke, args, l.sharedBatch)
+		})
+		fn, _ := goja.AssertFunction(v)
+		return v, fn
+	}
+	gOk, gOkFn := makeGuarded(okInvoke)
+	gFail, gFailFn := makeGuarded(failInvoke)
+	sub.onFulfilled = gOkFn
+	sub.onRejected = gFailFn
+	if l.pendingSubs != nil {
+		l.pendingSubs[sub.id] = sub
+	}
+	if _, err := r.promiseThen(sourceVal, gOk, gFail); err != nil {
+		delete(l.pendingSubs, sub.id)
+		panic(err)
+	}
+	if l.lastSubscription != nil {
+		sub.tracked = l.lastSubscription.tracked
+	}
+	return goja.Undefined()
+}
+
+func (l *EventLoop) registerAwaitObserver(source *goja.Promise, origin asyncScope, tracked bool, deliver func(goja.Value, bool)) *pendingReaction {
+	if l.pendingSubs == nil || source == nil {
+		return nil
+	}
+	l.nextSubID++
+	sub := &pendingReaction{
+		id:      l.nextSubID,
+		source:  weak.Make(source),
+		origin:  origin,
+		deliver: deliver,
+		tracked: tracked,
+	}
+	l.pendingSubs[sub.id] = sub
+	return sub
+}
+
+func (l *EventLoop) recoverDroppedReactions() {
+	if len(l.pendingSubs) == 0 {
+		return
+	}
+	type dropped struct {
+		sub    *pendingReaction
+		state  goja.PromiseState
+		result goja.Value
+	}
+	var ready []dropped
+	l.mu.Lock()
+	if l.closing || l.closed {
+		l.mu.Unlock()
+		return
+	}
+	for id, sub := range l.pendingSubs {
+		p := sub.source.Value()
+		if p == nil || sub.fired {
+			delete(l.pendingSubs, id)
+			continue
+		}
+		if l.isScopeCanceledLocked(sub.origin.id) {
+			delete(l.pendingSubs, id)
+			continue
+		}
+		state := p.State()
+		if state == goja.PromiseStatePending {
+			continue
+		}
+		// goja's job queue is empty at the end of runJobSafe; a settled source
+		// whose reaction never started was dropped by leaveAbrupt.
+		sub.fired = true
+		delete(l.pendingSubs, id)
+		if sub.tracked && sub.origin.hosts != nil && sub.origin.hosts.reactions > 0 {
+			sub.origin.hosts.reactions--
+			l.pendingReactions--
+		}
+		ready = append(ready, dropped{sub: sub, state: state, result: p.Result()})
+	}
+	l.mu.Unlock()
+	if len(ready) == 0 {
+		return
+	}
+	slices.SortFunc(ready, func(a, b dropped) int {
+		return cmp.Compare(a.sub.id, b.sub.id)
+	})
+	for _, item := range ready {
+		sub, state, result := item.sub, item.state, item.result
+		l.awaitJobs = append(l.awaitJobs, func(*goja.Runtime) {
+			l.withAsyncScope(sub.origin, func() {
+				if l.currentScopeCanceled() {
+					return
+				}
+				if sub.deliver != nil {
+					sub.deliver(result, state == goja.PromiseStateRejected)
+					return
+				}
+				fn := sub.onFulfilled
+				if state == goja.PromiseStateRejected {
+					fn = sub.onRejected
+				}
+				if fn == nil {
+					return
+				}
+				if _, err := fn(goja.Undefined(), result); err != nil {
+					if _, interrupted := err.(*goja.InterruptedError); !interrupted && l.onAsyncError != nil {
+						l.onAsyncError(sub.origin.id, err)
+					}
+				}
+			})
+		})
+	}
+}
+
+type thenPropKind uint8
+
+const (
+	thenPropMissing thenPropKind = iota
+	thenPropData
+	thenPropAccessor
+	thenPropProxy
+)
+
+func (r *Runtime) lookupThenProp(vm *goja.Runtime, obj *goja.Object) (thenPropKind, *goja.Object, ownPropInfo) {
+	for cur := obj; cur != nil; cur = cur.Prototype() {
+		if isJSProxy(cur) {
+			return thenPropProxy, nil, ownPropInfo{}
+		}
+		desc := r.safeOwnPropDesc(vm, cur, "then")
+		if desc.readErr != nil {
+			return thenPropProxy, nil, ownPropInfo{}
+		}
+		if desc.exists {
+			if desc.isAccessor {
+				return thenPropAccessor, cur, desc
+			}
+			return thenPropData, cur, desc
+		}
+	}
+	return thenPropMissing, nil, ownPropInfo{}
+}
+
+func (r *Runtime) fulfillWithoutSecondThen(vm *goja.Runtime, resolveFn goja.Callable, obj *goja.Object) {
+	// Re-check in case the getter mutated or deleted "then" before returning
+	// a non-callable value, and temporarily suppress goja's second lookup.
+	kind, owner, desc := r.lookupThenProp(vm, obj)
+	var restore func()
+	if kind == thenPropAccessor && owner != nil && !isJSProxy(obj) {
+		const keep = goja.FLAG_NOT_SET
+		if owner != obj && obj.DefineDataProperty("then", goja.Undefined(), goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_FALSE) == nil {
+			restore = func() { _ = obj.Delete("then") }
+		} else if owner.DefineDataProperty("then", goja.Undefined(), keep, keep, keep) == nil {
+			restore = func() { _ = owner.DefineAccessorProperty("then", desc.getter, desc.setter, keep, keep) }
+		}
+	}
+	if restore != nil {
+		defer restore()
+	}
+	if _, err := resolveFn(goja.Undefined(), obj); err != nil {
+		panic(err)
+	}
+}
+
+func (r *Runtime) resolvePromiseValue(call goja.FunctionCall) goja.Value {
+	vm := r.loop.vm
+	target := call.Argument(0)
+	resolveFn, _ := goja.AssertFunction(call.Argument(1))
+	rejectFn, _ := goja.AssertFunction(call.Argument(2))
+	value := call.Argument(3)
+	adoptFn, _ := goja.AssertFunction(call.Argument(4))
+
+	if value.SameAs(target) {
+		if _, err := rejectFn(goja.Undefined(), vm.NewTypeError("Promise self-resolution")); err != nil {
+			panic(err)
+		}
+		return goja.Undefined()
+	}
+	obj, isObj := value.(*goja.Object)
+	if !isObj {
+		if _, err := resolveFn(goja.Undefined(), value); err != nil {
+			panic(err)
+		}
+		return goja.Undefined()
+	}
+
+	kind, _, desc := r.lookupThenProp(vm, obj)
+	switch kind {
+	case thenPropMissing:
+		if _, err := resolveFn(goja.Undefined(), value); err != nil {
+			panic(err)
+		}
+	case thenPropData:
+		if _, callable := goja.AssertFunction(desc.value); callable {
+			if _, err := adoptFn(goja.Undefined(), value, desc.value, target, call.Argument(1), call.Argument(2)); err != nil {
+				panic(err)
+			}
+		} else if _, err := resolveFn(goja.Undefined(), value); err != nil {
+			panic(err)
+		}
+	case thenPropAccessor, thenPropProxy:
+		var thenAction goja.Value
+		if ex := vm.Try(func() { thenAction = obj.Get("then") }); ex != nil {
+			if _, err := rejectFn(goja.Undefined(), ex.Value()); err != nil {
+				panic(err)
+			}
+			return goja.Undefined()
+		}
+		if _, callable := goja.AssertFunction(thenAction); callable {
+			if _, err := adoptFn(goja.Undefined(), value, thenAction, target, call.Argument(1), call.Argument(2)); err != nil {
+				panic(err)
+			}
+			return goja.Undefined()
+		}
+		r.fulfillWithoutSecondThen(vm, resolveFn, obj)
+	}
+	return goja.Undefined()
+}
+
+// Only consume an interrupt committed for this subscriber. Shutdown, unscoped
+// interrupts, and single-turn batches unwind the whole job so no untracked
+// native jobs of the canceled turn can continue running.
 func (l *EventLoop) consumeReactionInterrupt() bool {
 	scope := l.CurrentExecScope()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.closing || l.closed || !l.isScopeCanceledLocked(scope) {
+		return false
+	}
+	if !l.sharedBatch && l.execScope.hosts != nil && l.pendingReactions == l.execScope.hosts.reactions {
 		return false
 	}
 	if l.selfInterruptedScope != scope && len(l.activeInterrupts) == 0 {
@@ -369,6 +701,26 @@ func (r *Runtime) gateAwait(vm *goja.Runtime, arg goja.Value, checksResume bool)
 			// a newly created assimilation Promise can reach this point.
 			arg = r.privateAwaitPromise(src)
 		}
+	} else if obj, isObj := arg.(*goja.Object); isObj {
+		// Even on the isolated path, assimilate non-Promise thenables (and
+		// Promises with a non-Promise own data constructor) through our
+		// guarded Promise.resolve so observeAwait never enqueues an unguarded
+		// native thenable job.
+		p := nativePromise(arg)
+		needsResolve := p == nil
+		if !needsResolve {
+			desc := r.safeOwnPropDesc(vm, obj, "constructor")
+			if desc.exists && !desc.isAccessor && desc.readErr == nil && !desc.value.SameAs(r.promiseCtor) {
+				needsResolve = true
+			}
+		}
+		if needsResolve {
+			src, err := r.promiseResolve(r.promiseCtor, arg)
+			if err != nil {
+				panic(err)
+			}
+			arg = r.privateAwaitPromise(src)
+		}
 	}
 
 	gated, resolve, reject := vm.NewPromise()
@@ -376,14 +728,20 @@ func (r *Runtime) gateAwait(vm *goja.Runtime, arg goja.Value, checksResume bool)
 	// reach the original await without an intervening microtask.
 	var immediateThrow goja.Value
 	observing := true
-	deliver := vm.ToValue(func(c goja.FunctionCall) goja.Value {
-		if r.loop.currentScopeCanceled() {
-			return goja.Undefined()
+	delivered := false
+	var sub *pendingReaction
+	runDeliver := func(value goja.Value, rejected, detached bool) {
+		delivered = true
+		if sub != nil && !sub.fired {
+			sub.fired = true
+			delete(r.loop.pendingSubs, sub.id)
 		}
-		value, rejected := c.Argument(0), c.Argument(1).ToBoolean()
+		if r.loop.currentScopeCanceled() {
+			return
+		}
 		if observing && rejected {
 			immediateThrow = value
-			return goja.Undefined()
+			return
 		}
 		settle := resolve
 		if checksResume {
@@ -393,8 +751,16 @@ func (r *Runtime) gateAwait(vm *goja.Runtime, arg goja.Value, checksResume bool)
 		}
 		finish := func() {
 			if !r.loop.currentScopeCanceled() {
-				_ = settle(value)
+				if err := settle(value); err != nil {
+					if _, interrupted := err.(*goja.InterruptedError); !interrupted {
+						r.reportAsyncError(origin.id, err)
+					}
+				}
 			}
+		}
+		if detached {
+			finish()
+			return
 		}
 		// The implicit iterator await has no resume hook. Settle it in a
 		// fresh drain with no queued subscriber ahead of the continuation.
@@ -402,9 +768,14 @@ func (r *Runtime) gateAwait(vm *goja.Runtime, arg goja.Value, checksResume bool)
 			r.loop.awaitJobs = append(r.loop.awaitJobs, func(*goja.Runtime) {
 				r.loop.withAsyncScope(origin, finish)
 			})
-		} else {
-			finish()
+		} else if !r.loop.currentScopeCanceled() {
+			if err := settle(value); err != nil {
+				panic(err)
+			}
 		}
+	}
+	deliver := vm.ToValue(func(c goja.FunctionCall) goja.Value {
+		runDeliver(c.Argument(0), c.Argument(1).ToBoolean(), false)
 		return goja.Undefined()
 	})
 	_, err := r.observeAwait(goja.Undefined(), arg, deliver, vm.ToValue(!checksResume))
@@ -419,5 +790,26 @@ func (r *Runtime) gateAwait(vm *goja.Runtime, arg goja.Value, checksResume bool)
 	// constructor getter. Mark only that subscription, never ones created
 	// by the getter, and never the eventual user continuation.
 	r.loop.lastSubscription.observer = true
+	if !delivered {
+		if p := nativePromise(arg); p != nil {
+			sub = r.loop.registerAwaitObserver(p, origin, r.loop.lastSubscription.tracked, func(val goja.Value, rejected bool) {
+				if !checksResume && !rejected && r.forwardRecordFn != nil {
+					forwarded, err := r.forwardRecordFn(goja.Undefined(), val)
+					if err != nil {
+						if ex, ok := err.(*goja.Exception); ok {
+							runDeliver(ex.Value(), true, true)
+							return
+						}
+						if _, interrupted := err.(*goja.InterruptedError); !interrupted {
+							r.reportAsyncError(origin.id, err)
+						}
+						return
+					}
+					val = forwarded
+				}
+				runDeliver(val, rejected, true)
+			})
+		}
+	}
 	return r.privateAwaitPromise(vm.ToValue(gated))
 }

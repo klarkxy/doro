@@ -191,3 +191,79 @@ func TestPrivateAwaitPromisesIgnorePrototypeConstructor(t *testing.T) {
 		})
 	}
 }
+
+func TestInterruptedSubscriberStopsQueuedThenable(t *testing.T) {
+	for _, shared := range []bool{false, true} {
+		modeName := "single"
+		if shared {
+			modeName = "shared"
+		}
+		for _, signal := range []string{"exit(7)", "inputs.stop()"} {
+			cases := []struct{ name, code string }{
+				{"await thenable", `Promise.resolve().then(() => stop());
+					await {then(resolve) { seen.push("late"); resolve(1) }}`},
+				{"Promise.resolve thenable", `Promise.resolve().then(() => stop());
+					Promise.resolve({then(resolve) { seen.push("late"); resolve(1) }});
+					await new Promise(() => {})`},
+				{"reaction returning thenable", `Promise.resolve().then(() => ({then(resolve) { seen.push("late"); resolve(1) }}));
+					Promise.resolve().then(() => stop());
+					await new Promise(() => {})`},
+			}
+			if !shared {
+				cases = append(cases, struct{ name, code string }{
+					"raw new Promise thenable", `Promise.resolve().then(() => stop());
+						new Promise(r => r({then(resolve) { seen.push("late"); resolve(1) }}));
+						await new Promise(() => {})`,
+				})
+			}
+			for _, tc := range cases {
+				t.Run(modeName+"/"+signal+"/"+tc.name, func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						s, err := mode.New(mode.Options{})
+						if err != nil {
+							t.Fatal(err)
+						}
+						defer s.Close()
+						setup := `const seen = []; let release = () => {};`
+						if shared {
+							setup = `const seen = []; let release;
+								const peer = new Promise(r => { release = r }).then(v => v + "1").then(v => v + "2");`
+						}
+						if _, err := s.Submit(t.Context(), mode.Request{Code: setup}); err != nil {
+							t.Fatal(err)
+						}
+						stop := mode.NewSyncFunc("stop", func(ctx context.Context, _ []any) (any, error) {
+							s.InterruptTop()
+							<-ctx.Done()
+							return nil, ctx.Err()
+						})
+						got, err := s.Submit(t.Context(), mode.Request{
+							Code:   `function stop() { seen.push("stop"); release("p"); ` + signal + ` }; ` + tc.code,
+							Inputs: map[string]any{"stop": stop}, Timeout: time.Second,
+						})
+						if got.SessionClosed {
+							t.Fatalf("unexpected shutdown: %+v", got)
+						}
+						if signal == "exit(7)" {
+							if err != nil || !got.ExitRequested || got.ExitCode != 7 {
+								t.Fatalf("expected exit: %+v err=%v", got, err)
+							}
+						} else if !errors.Is(err, mode.ErrInterrupted) {
+							t.Fatalf("expected soft interrupt: %+v err=%v", got, err)
+						}
+						checkCode := `seen.join("|")`
+						want := "stop"
+						if shared {
+							checkCode = `[await Promise.race([peer, sleep(50).then(() => "lost")]), ...seen].join("|")`
+							want = "p12|stop"
+						}
+						got, err = s.Submit(t.Context(), mode.Request{Code: checkCode, Timeout: time.Second})
+						if err != nil || got.Value != want || len(got.BackgroundLogs) != 0 {
+							t.Fatalf("late thenable or lost peer: got=%v want=%s logs=%v err=%v", got.Value, want, got.BackgroundLogs, err)
+						}
+					})
+				})
+			}
+		}
+	}
+}

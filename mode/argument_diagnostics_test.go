@@ -558,3 +558,33 @@ func TestHostErrorCauseFollowsOriginalObject(t *testing.T) {
 		}
 	}
 }
+
+func TestForwardedInputArgumentBudget(t *testing.T) {
+	_, forwarded := mode.Run(t.Context(), mode.Options{}, mode.Request{
+		Code: "1", Inputs: map[string]any{"private": int64(9876543210123456)},
+	})
+	if !errors.Is(forwarded, mode.ErrInvalidInput) {
+		t.Fatal(forwarded)
+	}
+	failure := errors.Join(mode.ErrInvalidArgument, forwarded, errors.New(strings.Repeat("说明", 160)))
+	fn := mode.NewFunc("check", func(context.Context, []any) (any, error) { return nil, failure })
+	for name, opts := range map[string]mode.Options{
+		"plain":    {},
+		"expanded": {Redact: func(s string) string { return strings.ReplaceAll(s, "说明", "更长的说明") }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			res, err := mode.Run(t.Context(), opts, mode.Request{
+				Code: "await inputs.fn()", Inputs: map[string]any{"fn": fn},
+			})
+			if res.Error == nil || res.Status != mode.StatusInvalidInput || !errors.Is(err, failure) ||
+				!errors.Is(err, mode.ErrInvalidArgument) || !errors.Is(err, forwarded) {
+				t.Fatalf("lost joined failure: %v", err)
+			}
+			msg := res.Error.Message
+			if len(msg) > 512 || !utf8.ValidString(msg) || strings.Contains(msg, "private") ||
+				!strings.HasPrefix(msg, "GoError: host function") || !strings.HasSuffix(msg, "help() to inspect available operations)") {
+				t.Errorf("unsafe or incomplete session diagnostic (%d bytes): %q", len(msg), msg)
+			}
+		})
+	}
+}

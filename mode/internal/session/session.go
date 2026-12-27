@@ -904,6 +904,12 @@ func (s *Session) mapSubmitError(turnCtx context.Context, actor string, depth in
 
 	if errors.Is(err, engine.ErrInvalidInput) {
 		turnSnap := finishTurn()
+		// A handler can join an argument failure with another session's
+		// input error. Keep the input status and the whole chain, but don't
+		// spend the diagnostic budget twice on the kind and location.
+		if ev, ok := err.(*engine.EvalError); ok && ev.Kind == engine.ErrKindRuntime && errors.Is(ev.Cause, engine.ErrInvalidArgument) {
+			return makeErrorResult(turnSnap, runtimeSubmitError(StatusInvalidInput, ev), false)
+		}
 		se := &Error{
 			Status:  StatusInvalidInput,
 			Message: err.Error(),
@@ -1009,17 +1015,7 @@ func (s *Session) mapSubmitError(turnCtx context.Context, actor string, depth in
 				}
 				return makeErrorResult(turnSnap, se, false)
 			}
-			se := &Error{
-				Status:    StatusRuntimeError,
-				Message:   ev.Message,
-				Filename:  ev.Filename,
-				Line:      ev.Line,
-				Column:    ev.Column,
-				Stack:     convertStack(ev.Stack),
-				Cause:     ev,
-				HintAdded: ev.HintAdded,
-			}
-			return makeErrorResult(turnSnap, se, false)
+			return makeErrorResult(turnSnap, runtimeSubmitError(StatusRuntimeError, ev), false)
 		}
 	}
 
@@ -1030,6 +1026,19 @@ func (s *Session) mapSubmitError(turnCtx context.Context, actor string, depth in
 		Cause:   err,
 	}
 	return makeErrorResult(turnSnap, se, false)
+}
+
+func runtimeSubmitError(status Status, ev *engine.EvalError) *Error {
+	return &Error{
+		Status:    status,
+		Message:   ev.Message,
+		Filename:  ev.Filename,
+		Line:      ev.Line,
+		Column:    ev.Column,
+		Stack:     convertStack(ev.Stack),
+		Cause:     ev,
+		HintAdded: ev.HintAdded,
+	}
 }
 
 func convertStack(frames []engine.StackFrame) []StackFrame {

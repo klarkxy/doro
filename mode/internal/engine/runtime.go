@@ -338,7 +338,7 @@ func compiledSlotBootstrap() (*goja.Program, error) {
 	return slotBootstrapProg, slotBootstrapErr
 }
 
-const slotBootstrapJS = `(function(takePendingErr, protectReaction, subscribeTracked, resolvePromiseVal, isPromise, retainResolver, trackSettlement, subscribe) {
+const slotBootstrapJS = `(function(takePendingErr, protectReaction, subscribeTracked, resolvePromiseVal, isPromise, isProxy, retainResolver, trackSettlement, subscribe) {
   const slots = Object.create(null);
   const windowGlobal = globalThis;
   const defineProp = Object.defineProperty;
@@ -872,11 +872,15 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		isPromise := vm.ToValue(func(c goja.FunctionCall) goja.Value {
 			return vm.ToValue(nativePromise(c.Argument(0)) != nil)
 		})
+		isProxy := vm.ToValue(func(c goja.FunctionCall) goja.Value {
+			obj, ok := c.Argument(0).(*goja.Object)
+			return vm.ToValue(ok && isJSProxy(obj))
+		})
 		retainResolver := vm.ToValue(func(goja.FunctionCall) goja.Value {
 			r.loop.lastSubscription.resolver = true
 			return goja.Undefined()
 		})
-		val, err := bootFactory(goja.Undefined(), takePendingErr, vm.ToValue(r.loop.guardReaction), vm.ToValue(r.subscribeTracked), vm.ToValue(r.resolvePromiseValue), isPromise, retainResolver, vm.ToValue(r.trackSettlement), vm.ToValue(r.subscribe))
+		val, err := bootFactory(goja.Undefined(), takePendingErr, vm.ToValue(r.loop.guardReaction), vm.ToValue(r.subscribeTracked), vm.ToValue(r.resolvePromiseValue), isPromise, isProxy, retainResolver, vm.ToValue(r.trackSettlement), vm.ToValue(r.subscribe))
 		if err != nil {
 			initErr <- err
 			return

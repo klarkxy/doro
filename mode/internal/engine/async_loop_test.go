@@ -162,3 +162,69 @@ func TestSubscriberThenableUsesRegisteringScope(t *testing.T) {
 		})
 	}
 }
+
+// Fire a scoped interrupt during the exact Grab() window inside
+// markResolverScope() when pushAsyncScope temporarily clears runningScope=0
+// and records markingScope=target. The interrupt must be buffered and delivered
+// immediately upon restoring runningScope before user JS enters a busy loop.
+type interruptOnNativeMarkerGrab struct {
+	*loopAsyncTracker
+	targetScope int64
+	fired       bool
+	fire        func()
+}
+
+func (t *interruptOnNativeMarkerGrab) Grab() any {
+	sub := t.loopAsyncTracker.Grab()
+	if !t.fired && t.l.markingResolver {
+		t.l.mu.Lock()
+		inWindow := t.l.runningScope == 0 && t.l.markingScope == t.targetScope
+		t.l.mu.Unlock()
+		if inWindow {
+			t.fired = true
+			t.fire()
+		}
+	}
+	return sub
+}
+
+func TestInterruptDuringNativeMarkerRegistrationIsDelivered(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{InterruptGrace: 200 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	mustEval(t, r, `
+		let start;
+		const shared = new Promise(r => { start = () => r("ok") });
+		const peer = shared.then(v => v + "1").then(v => v + "2").then(v => v + "3");`, nil)
+
+	tracker := &interruptOnNativeMarkerGrab{
+		loopAsyncTracker: &loopAsyncTracker{r.loop},
+		targetScope:      2,
+		fire: func() {
+			r.getScope(2).beginInterrupt(context.Canceled)
+		},
+	}
+	r.loop.RunOnLoop(func(vm *goja.Runtime) {
+		vm.SetAsyncContextTracker(tracker)
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	_, err = r.Eval(ctx, `
+		const task = eval("(async () => { await shared; while (true) {} })()");
+		start();
+		await task`, nil)
+	if !tracker.fired {
+		t.Fatal("expected hook to fire during markResolverScope() with runningScope=0 and markingScope=2")
+	}
+	var ev *EvalError
+	if !errors.As(err, &ev) || ev.Kind != ErrKindInterrupted || ev.Stuck || ctx.Err() != nil {
+		t.Fatalf("expected clean soft interrupt without stuck loop: err=%v ev=%+v", err, ev)
+	}
+	got := mustEval(t, r, `await peer`, nil)
+	if got.Value != "ok123" {
+		t.Fatalf("peer chain broken after deferred marker interrupt: %+v", got)
+	}
+}

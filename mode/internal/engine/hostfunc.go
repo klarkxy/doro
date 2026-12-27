@@ -289,6 +289,20 @@ func (h *hostLifetime) dispatchError(ctx context.Context) error {
 	return nil
 }
 
+func (l *EventLoop) canceledScopeError(scope asyncScope) error {
+	if scope.hosts != nil {
+		if scope.hosts.frameCtx != nil {
+			if err := contextLimitError(scope.hosts.frameCtx); err != nil {
+				return err
+			}
+		}
+		if scope.hosts.timed && !time.Now().Before(scope.hosts.deadline) {
+			return context.DeadlineExceeded
+		}
+	}
+	return context.Canceled
+}
+
 func (r *Runtime) deriveCallContext(candidate *evalScope) (context.Context, *evalScope, func()) {
 	// The registering turn supplies the limits even after it unregisters.
 	// Only a still-active foreground turn can supply a floor token.
@@ -456,6 +470,26 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 			return vm.ToValue(promise)
 		}
 		r.loop.markHostContinuation()
+		if r.loop.currentScopeCanceled() {
+			if !r.loop.IsBackgroundExecution() {
+				if scope := r.getScope(r.loop.CurrentExecScope()); scope != nil {
+					if scope.exitRequested.Load() {
+						r.loop.SelfInterrupt(scope.scopeID, exitInterrupt{code: int(scope.exitCode.Load())})
+						return goja.Undefined()
+					}
+					if !scope.canSettleHostCall() {
+						return goja.Undefined()
+					}
+				}
+			}
+			jsErr := hostError(r.loop.canceledScopeError(r.loop.execScope))
+			if hf.sync {
+				panic(jsErr)
+			}
+			promise, _, reject := vm.NewPromise()
+			_ = reject(jsErr)
+			return vm.ToValue(promise)
+		}
 		args, valErr := extractJSArgs(vm, r.objectProto, call.Arguments, r.inputLimits)
 		if !r.loop.IsBackgroundExecution() {
 			if scope := r.getScope(r.loop.CurrentExecScope()); scope != nil && scope.exitRequested.Load() {
@@ -482,6 +516,9 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 			if !ownerScope.canSettleHostCall() {
 				cleanup()
 				return goja.Undefined()
+			}
+			if r.loop.isScopeCanceled(origin.id) {
+				return rejectCall(hostError(r.loop.canceledScopeError(origin)))
 			}
 			if err := origin.hosts.dispatchError(callCtx); err != nil {
 				return rejectCall(hostError(err))
@@ -554,7 +591,7 @@ func (r *Runtime) wrapHostFunc(vm *goja.Runtime, hf *HostFunc, path string, isNa
 
 			var res any
 			err := origin.hosts.dispatchError(callCtx)
-			if ownerScope != nil && ownerScope.aborted.Load() {
+			if (ownerScope != nil && ownerScope.aborted.Load()) || r.loop.isScopeCanceled(origin.id) {
 				return
 			}
 			if err == nil {

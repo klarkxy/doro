@@ -22,6 +22,41 @@ const promiseReactionJS = `
   const internalZeroCtor = createObj(null);
   internalZeroCtor[species] = function(exec) { exec(noop, noop); };
   defineProp(resolvedZero, "constructor", makeDataDesc(internalZeroCtor, false, false, false));
+  const fnProto = Function.prototype;
+  const fnToString = uncurryThis(fnProto.toString);
+  const isExtensible = Object.isExtensible;
+  let nativeResolveStr;
+  function isNativeResolve(fn) {
+    if (typeof fn !== "function" || isProxy(fn) || getProto(fn) !== fnProto) return false;
+    if (!hasOwn(fn, "name") || lookupGetter(fn, "name") !== undefined || fn.name !== "") return false;
+    if (!hasOwn(fn, "length") || lookupGetter(fn, "length") !== undefined || fn.length !== 1) return false;
+    if (hasOwn(fn, "prototype")) return false;
+    if (nativeResolveStr === undefined) {
+      new PromiseCtor(r => { nativeResolveStr = fnToString(r); });
+    }
+    return fnToString(fn) === nativeResolveStr;
+  }
+  function lookupSpeciesCtor(p) {
+    if (!isPromise(p) || hasOwn(p, "constructor") || !isExtensible(p)) return null;
+    let ctor = undefined;
+    for (let cur = getProto(p); cur !== null; cur = getProto(cur)) {
+      if (isProxy(cur)) return null;
+      if (hasOwn(cur, "constructor")) {
+        if (lookupGetter(cur, "constructor") !== undefined || lookupSetter(cur, "constructor") !== undefined) return null;
+        ctor = cur.constructor;
+        break;
+      }
+    }
+    if (typeof ctor !== "function" || isProxy(ctor)) return null;
+    for (let cur = ctor; cur !== null; cur = getProto(cur)) {
+      if (isProxy(cur)) return null;
+      if (hasOwn(cur, species)) {
+        if (lookupGetter(cur, species) === speciesGetter) return ctor;
+        return null;
+      }
+    }
+    return null;
+  }
   function ordinaryPromise(p) {
     if (!isPromise(p) || getProto(p) !== promiseProto || hasOwn(p, "constructor")) return false;
     // Goja materializes descriptors via ordinary writes. A user-installed
@@ -38,11 +73,7 @@ const promiseReactionJS = `
   // exits. Place a scope marker before any jobs the callback can start.
   async function enterResolver() { await 0 }
   function nativeSubscriber(handler) {
-    return protectReaction(value => {
-      enterResolver();
-      retainResolver();
-      return handler(value);
-    });
+    return protectReaction(value => handler(value));
   }
   // Assimilate thenables through a tracked, guarded reaction on resolvedZero
   // instead of goja's untracked newPromiseResolveThenableJob. That keeps exact
@@ -96,9 +127,45 @@ const promiseReactionJS = `
       const ok = typeof onFulfilled === "function" ? onFulfilled : passValue;
       const fail = typeof onRejected === "function" ? onRejected : passError;
       if (!ordinaryPromise(this)) {
+        const subCtor = lookupSpeciesCtor(this);
+        if (subCtor !== null) {
+          let resolve, reject;
+          const result = new subCtor((r, j) => {
+            if (resolve !== undefined || reject !== undefined) {
+              throw new TypeError("Promise capability executor already called");
+            }
+            resolve = r;
+            reject = j;
+          });
+          if (typeof resolve !== "function" || typeof reject !== "function") {
+            throw new TypeError("Promise resolve or reject function is not callable");
+          }
+          const nativeRes = isNativeResolve(resolve);
+          function subSubscriber(handler) {
+            return value => {
+              try {
+                const out = handler(value);
+                if (nativeRes && out !== null && (typeof out === "object" || typeof out === "function")) {
+                  resolvePromiseVal(result, resolve, reject, out, adoptThenable);
+                } else {
+                  resolve(out);
+                }
+              } catch (error) { reject(error) }
+            };
+          }
+          defineProp(this, "constructor", makeDataDesc(internalZeroCtor, true, false, true));
+          try {
+            subscribeTracked(this, subSubscriber(ok), subSubscriber(fail), !nativeRes);
+          } finally {
+            delete this.constructor;
+          }
+          return result;
+        }
         // Leave observable constructor/species lookup and exotic resolvers
         // to native then. The resolver must receive the original value.
-        return then(this, nativeSubscriber(ok), nativeSubscriber(fail));
+        const out = then(this, nativeSubscriber(ok), nativeSubscriber(fail));
+        protectReaction();
+        return out;
       }
       let resolve, reject;
       const result = new PromiseCtor((r, j) => { resolve = r; reject = j });
@@ -125,13 +192,24 @@ type asyncScopeFrame struct {
 	prevRunning    int64
 	scope          int64
 	nativeResolver bool
+	bracketStart   *promiseSubscription
 }
 
 type promiseSubscription struct {
 	asyncScope
-	observer bool
-	resolver bool
-	tracked  bool
+	observer        bool
+	resolver        bool
+	endMarker       bool
+	waveGuard       bool
+	waveCarry       bool
+	waveEnd         bool
+	deferredEnd     bool
+	guarded         bool
+	tracked         bool
+	seenLiveSeq     uint64
+	queuedWaveGuard bool
+	queuedWaveCarry bool
+	pairedStart     *promiseSubscription
 }
 
 // pendingReaction tracks an ordinary Promise reaction, thenable adoption, or
@@ -158,7 +236,7 @@ func (t *loopAsyncTracker) Grab() any {
 	scope := asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts, reload: l.execScope.reload}
 	tracked := false
 	l.mu.Lock()
-	if scope.hosts != nil && !l.isScopeCanceledLocked(scope.id) {
+	if !l.markingResolver && scope.hosts != nil && !l.isScopeCanceledLocked(scope.id) {
 		scope.hosts.reactions++
 		l.pendingReactions++
 		tracked = true
@@ -177,9 +255,82 @@ func (t *loopAsyncTracker) Exited() {
 	t.l.popAsyncScope()
 }
 
+func (l *EventLoop) recordUntrackedScopeLocked(scope asyncScope) {
+	// Prefer a canceled scope over a merely failed/expired stopped scope so
+	// late host calls in the fail-closed tail reject before argument extraction.
+	if !l.hasUntrackedScope || (l.isScopeCanceledLocked(scope.id) && !l.isScopeCanceledLocked(l.untrackedScope.id)) {
+		l.hasUntrackedScope = true
+		l.untrackedScope = scope
+	}
+}
+
 func (l *EventLoop) pushAsyncScope(sub *promiseSubscription) {
+	if l.needDeferredEndMarker {
+		l.needDeferredEndMarker = false
+		start := l.deferredEndStart
+		l.deferredEndStart = nil
+		l.markResolverEnd(start, true)
+	}
+
 	scope := sub.asyncScope
 	prevExec := l.execScope
+	if sub.endMarker {
+		endScope := prevExec
+		switch {
+		case sub.deferredEnd:
+			// An exotic nativeResolver's EndMarker was deferred to the start of
+			// the next wave (before its inner thenables run). If a stopped
+			// untracked scope is active, fail closed to it; otherwise preserve
+			// prevExec so completed background nested thenables never revert to
+			// the settling foreground turn.
+			if l.hasUntrackedScope {
+				endScope = l.untrackedScope
+			}
+		case sub.waveEnd:
+			// Second-wave EndMarker paired with a one-shot waveCarry.
+			if l.hasUntrackedScope {
+				endScope = l.untrackedScope
+			}
+		case sub.pairedStart != nil && sub.pairedStart.queuedWaveCarry:
+			// First-wave EndMarker of a live bracket whose StartMarker queued a
+			// one-shot waveCarry for Wave+1. Place waveEnd right after any
+			// level-2 thenables enqueued inside this bracket, and restore
+			// drainRootScope for the rest of the current wave.
+			l.markWaveEnd()
+			endScope = l.drainRootScope
+		case sub.pairedStart != nil && sub.pairedStart.queuedWaveGuard:
+			// First-wave EndMarker of a stopped bracket whose StartMarker already
+			// placed waveGuard at the head of Wave+1. Restore drainRootScope for
+			// sibling jobs in the remainder of this wave while Wave+1+ stays
+			// fail-closed to the stopped scope.
+			endScope = l.drainRootScope
+		case l.hasUntrackedScope:
+			endScope = l.untrackedScope
+		default:
+			endScope = l.drainRootScope
+		}
+		l.execScope = endScope
+		l.mu.Lock()
+		prevRunning := l.runningScope
+		l.runningScope = 0
+		if prevRunning != endScope.id {
+			l.releaseScopeInterruptsLocked(prevRunning)
+		}
+		l.mu.Unlock()
+		l.asyncStack = append(l.asyncStack, asyncScopeFrame{
+			prevExec:       prevExec,
+			prevRunning:    prevRunning,
+			scope:          endScope.id,
+			nativeResolver: true,
+		})
+		return
+	}
+
+	if !l.hasDrainRoot {
+		l.hasDrainRoot = true
+		l.drainRootScope = prevExec
+	}
+
 	// Thenable jobs queued by this reaction have no tracker callbacks.
 	// A peer can still be settling after its last subscription retires.
 	if prevExec.id != scope.id {
@@ -187,27 +338,89 @@ func (l *EventLoop) pushAsyncScope(sub *promiseSubscription) {
 	}
 	l.execScope = scope
 	l.mu.Lock()
-	if scope.hosts != nil && scope.hosts.reactions > 0 {
+	if sub.tracked && scope.hosts != nil && scope.hosts.reactions > 0 {
 		scope.hosts.reactions--
 		l.pendingReactions--
 	}
+	stopped := l.isScopeStoppedLocked(scope)
 	prevRunning := l.runningScope
-	l.runningScope = scope.id
 	// These bootstrap continuations only record a scope or deliver a
 	// completion. Interrupting them would discard unrelated reactions.
 	// User handlers and actual await continuations stay interruptible.
+	nextRunning := scope.id
 	if sub.observer || sub.resolver {
-		l.runningScope = 0
+		nextRunning = 0
 	}
-	if prevRunning != l.runningScope {
+	if prevRunning != nextRunning {
 		l.releaseScopeInterruptsLocked(prevRunning)
 	}
+	canMark := l.enterResolver != nil && !l.closing && !l.closed && len(l.activeInterrupts) == 0 && l.selfInterruptedScope == 0
+	// Stopped resolver: arm waveGuard on the first wave (!sub.waveGuard), and
+	// re-arm whenever a live StartMarker/waveCarry was queued after this
+	// waveGuard captured liveMarkerSeq. Because each re-arm advances
+	// seenLiveSeq to liveMarkerSeq, this covers arbitrary nesting depth while
+	// strictly terminating even under nested goja leave() drains.
+	markWave := sub.resolver && stopped && (!sub.waveGuard || l.liveMarkerSeq != sub.seenLiveSeq) && canMark
+	// Live StartMarker: place a strictly one-shot waveCarry for Wave+1 so a
+	// completed or foreground turn's level-2 raw `new Promise` thenable keeps
+	// its own scope without requiring a host call in level 1.
+	markCarry := sub.resolver && !stopped && !sub.waveGuard && !sub.waveCarry && canMark
+	markNative := !sub.observer && !sub.resolver && !sub.guarded && (l.sharedBatch || stopped) && canMark
+	if (sub.resolver || markNative) && stopped {
+		l.recordUntrackedScopeLocked(scope)
+	}
+	// Shield internal marker registration from scoped interrupts, while recording
+	// markingScope so any interrupt arriving during registration is buffered and
+	// delivered immediately upon restoring runningScope before user code executes.
+	if markWave || markCarry || markNative {
+		l.runningScope = 0
+		l.markingScope = nextRunning
+	} else {
+		l.runningScope = nextRunning
+	}
 	l.mu.Unlock()
+
+	if sub.resolver {
+		if markWave {
+			l.markWaveGuard(l.liveMarkerSeq)
+			sub.queuedWaveGuard = true
+		} else if markCarry {
+			l.markWaveCarry()
+			sub.queuedWaveCarry = true
+		}
+	}
+
+	var bracketStart *promiseSubscription
+	// Unguarded native reactions (such as dynamic eval / new Function async
+	// continuations) bypass subscribeTracked's invokeReaction mark. Bracket any
+	// untracked thenable jobs they enqueue in a shared batch (or when the scope
+	// is already stopped) so they never borrow another turn's authorization.
+	if markNative {
+		bracketStart = l.markResolverScope()
+	}
+
+	if markWave || markCarry || markNative {
+		l.mu.Lock()
+		l.markingScope = 0
+		l.runningScope = nextRunning
+		if nextRunning != 0 && len(l.deferredInterrupts) > 0 {
+			for _, d := range l.deferredInterrupts {
+				if d.scope == nextRunning && !l.closing && !l.closed {
+					l.activeInterrupts[d.tok] = d.scope
+					l.vm.Interrupt(d.val)
+				}
+			}
+			clear(l.deferredInterrupts)
+			l.deferredInterrupts = l.deferredInterrupts[:0]
+		}
+		l.mu.Unlock()
+	}
 	l.asyncStack = append(l.asyncStack, asyncScopeFrame{
 		prevExec:       prevExec,
 		prevRunning:    prevRunning,
 		scope:          scope.id,
 		nativeResolver: sub.resolver,
+		bracketStart:   bracketStart,
 	})
 }
 
@@ -225,6 +438,13 @@ func (l *EventLoop) popAsyncScope() {
 	if top.nativeResolver {
 		l.runningScope = top.scope
 		l.mu.Unlock()
+		if top.bracketStart != nil {
+			// For exotic nativeSubscriber, reaction.capability.resolve(handlerResult)
+			// runs immediately after Exited and may enqueue a thenable job.
+			// Defer EndMarker until the next tracked job begins.
+			l.needDeferredEndMarker = true
+			l.deferredEndStart = top.bracketStart
+		}
 		return
 	}
 	l.execScope = top.prevExec
@@ -239,11 +459,20 @@ func (l *EventLoop) popAsyncScope() {
 		}
 	}
 	l.mu.Unlock()
+	if top.bracketStart != nil {
+		l.markResolverEnd(top.bracketStart, false)
+	}
 }
 
 // Only bootstrap closures cross this boundary. Calling the exported JS
 // closure avoids recursively draining unrelated reactions in the same batch.
 func (l *EventLoop) guardReaction(call goja.FunctionCall) goja.Value {
+	if len(call.Arguments) == 0 {
+		if l.lastSubscription != nil {
+			l.lastSubscription.guarded = true
+		}
+		return goja.Undefined()
+	}
 	invoke := call.Argument(0).Export().(func(goja.FunctionCall) goja.Value)
 	owned := call.Argument(1).ToBoolean()
 	return l.vm.ToValue(func(args goja.FunctionCall) goja.Value {
@@ -257,7 +486,10 @@ func (l *EventLoop) guardReaction(call goja.FunctionCall) goja.Value {
 		if !owned && n != 0 {
 			l.asyncStack[n-1].nativeResolver = true
 		}
-		return l.invokeReaction(invoke, args, owned && l.sharedBatch)
+		// Always mark exotic/subclass resolvers (!owned), even before another
+		// turn's reaction sets sharedBatch, so a foreground subclass running
+		// ahead of a failed turn's subclass preserves its own scope.
+		return l.invokeReaction(invoke, args, !owned || l.sharedBatch)
 	})
 }
 
@@ -280,7 +512,15 @@ func (l *EventLoop) invokeReaction(invoke func(goja.FunctionCall) goja.Value, ar
 		// registering scope before either can enqueue one in a shared drain.
 		// The marker itself must be inside the same interrupt boundary.
 		if markScope {
-			l.markResolverScope()
+			l.mu.Lock()
+			if l.isScopeStoppedLocked(l.execScope) {
+				l.recordUntrackedScopeLocked(l.execScope)
+			}
+			l.mu.Unlock()
+			start := l.markResolverScope()
+			if n := len(l.asyncStack); n != 0 {
+				l.asyncStack[n-1].bracketStart = start
+			}
 		}
 		result = invoke(args)
 	}); ex != nil {
@@ -293,17 +533,91 @@ func (l *EventLoop) hasContinuations() bool {
 	return len(l.awaitJobs) != 0
 }
 
-// A native thenable can call a host and enqueue another thenable before
-// returning. Carry its scope across this observable callback boundary.
+func (l *EventLoop) canMarkResolver() bool {
+	if l.enterResolver == nil {
+		return false
+	}
+	l.mu.Lock()
+	ok := !l.closing && !l.closed && len(l.activeInterrupts) == 0 && l.selfInterruptedScope == 0
+	l.mu.Unlock()
+	return ok
+}
+
+// A native thenable can call a host or register a tracked Promise reaction
+// and enqueue another thenable before returning. Carry its scope across this
+// observable callback boundary.
 func (l *EventLoop) markHostContinuation() {
-	if l.sharedBatch && len(l.asyncStack) == 0 && l.execScope.hosts != nil && l.enterResolver != nil {
+	if l.sharedBatch && !l.markingResolver && len(l.asyncStack) == 0 && l.execScope.hosts != nil && l.canMarkResolver() {
 		l.markResolverScope()
 	}
 }
 
-func (l *EventLoop) markResolverScope() {
+func (l *EventLoop) markResolverScope() *promiseSubscription {
+	l.markingResolver = true
+	defer func() { l.markingResolver = false }()
+	l.mu.Lock()
+	stopped := l.isScopeStoppedLocked(l.execScope)
+	l.mu.Unlock()
 	l.enterResolver(goja.FunctionCall{This: goja.Undefined()})
-	l.lastSubscription.resolver = true
+	sub := l.lastSubscription
+	if sub != nil {
+		sub.resolver = true
+		if !stopped {
+			l.liveMarkerSeq++
+		}
+	}
+	return sub
+}
+
+func (l *EventLoop) markResolverEnd(pairedStart *promiseSubscription, deferred bool) {
+	if !l.canMarkResolver() {
+		return
+	}
+	l.markingResolver = true
+	defer func() { l.markingResolver = false }()
+	l.enterResolver(goja.FunctionCall{This: goja.Undefined()})
+	if l.lastSubscription != nil {
+		l.lastSubscription.resolver = true
+		l.lastSubscription.endMarker = true
+		l.lastSubscription.deferredEnd = deferred
+		l.lastSubscription.pairedStart = pairedStart
+	}
+}
+
+func (l *EventLoop) markWaveGuard(seenLiveSeq uint64) {
+	l.markingResolver = true
+	defer func() { l.markingResolver = false }()
+	l.enterResolver(goja.FunctionCall{This: goja.Undefined()})
+	if l.lastSubscription != nil {
+		l.lastSubscription.resolver = true
+		l.lastSubscription.waveGuard = true
+		l.lastSubscription.seenLiveSeq = seenLiveSeq
+	}
+}
+
+func (l *EventLoop) markWaveCarry() {
+	l.markingResolver = true
+	defer func() { l.markingResolver = false }()
+	l.enterResolver(goja.FunctionCall{This: goja.Undefined()})
+	if l.lastSubscription != nil {
+		l.lastSubscription.resolver = true
+		l.lastSubscription.waveCarry = true
+		l.liveMarkerSeq++
+	}
+}
+
+func (l *EventLoop) markWaveEnd() {
+	if !l.canMarkResolver() {
+		return
+	}
+	l.markingResolver = true
+	defer func() { l.markingResolver = false }()
+	l.enterResolver(goja.FunctionCall{This: goja.Undefined()})
+	if l.lastSubscription != nil {
+		l.lastSubscription.resolver = true
+		l.lastSubscription.endMarker = true
+		l.lastSubscription.waveEnd = true
+	}
 }
 
 func (l *EventLoop) pendingPromise() goja.Value {
@@ -316,6 +630,7 @@ func (l *EventLoop) pendingPromise() goja.Value {
 // surviving turns recover if another turn triggers goja's leaveAbrupt.
 func (r *Runtime) subscribeTracked(call goja.FunctionCall) goja.Value {
 	l := r.loop
+	l.markHostContinuation()
 	sourceVal := call.Argument(0)
 	source := nativePromise(sourceVal)
 	okInvoke := call.Argument(1).Export().(func(goja.FunctionCall) goja.Value)
@@ -323,6 +638,7 @@ func (r *Runtime) subscribeTracked(call goja.FunctionCall) goja.Value {
 	if arg := call.Argument(2); arg != nil && !goja.IsUndefined(arg) && !goja.IsNull(arg) {
 		failInvoke = arg.Export().(func(goja.FunctionCall) goja.Value)
 	}
+	alwaysMark := len(call.Arguments) > 3 && call.Argument(3).ToBoolean()
 
 	l.nextSubID++
 	sub := &pendingReaction{
@@ -342,7 +658,7 @@ func (r *Runtime) subscribeTracked(call goja.FunctionCall) goja.Value {
 			if l.currentScopeCanceled() {
 				return goja.Undefined()
 			}
-			return l.invokeReaction(invoke, args, l.sharedBatch)
+			return l.invokeReaction(invoke, args, alwaysMark || l.sharedBatch)
 		})
 		fn, _ := goja.AssertFunction(v)
 		return v, fn
@@ -360,6 +676,7 @@ func (r *Runtime) subscribeTracked(call goja.FunctionCall) goja.Value {
 	}
 	if l.lastSubscription != nil {
 		sub.tracked = l.lastSubscription.tracked
+		l.lastSubscription.guarded = true
 	}
 	return goja.Undefined()
 }

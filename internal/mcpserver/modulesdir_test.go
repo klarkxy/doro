@@ -585,7 +585,7 @@ func TestDirPackageScanRejectsReplacedRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeLocalModule(t, dir, "node_modules/@scope/new/index.js", "new")
-	if src, _, err := l.load(root, "/node_modules/old.js", nil); err != nil || string(src) != "old" {
+	if src, _, err := l.load(root, "/node_modules/old.js", moduleRead{}); err != nil || string(src) != "old" {
 		t.Fatalf("scan handle lost original source: %q, %v", src, err)
 	}
 	budget := &moduleScanBudget{entries: maxModuleEntries, probes: maxModuleProbes, manifestBytes: maxManifestBytes}

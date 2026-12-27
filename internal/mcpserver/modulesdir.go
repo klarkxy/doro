@@ -28,12 +28,64 @@ const (
 	maxModuleEntries      = 1024
 	maxModuleProbes       = 1024
 	maxManifestBytes      = 1 << 20
+	maxProbeNameBytes     = 384 // same name bound as the capability catalog
 )
+
+var errScriptManifest = errors.New("cannot inspect a script as a manifest during discovery")
 
 type moduleScanBudget struct {
 	entries       int
 	probes        int
 	manifestBytes int64
+}
+
+func newModuleScanBudget() *moduleScanBudget {
+	return &moduleScanBudget{entries: maxModuleEntries, probes: maxModuleProbes, manifestBytes: maxManifestBytes}
+}
+
+func (b *moduleScanBudget) exhausted() bool {
+	return b.probes == 0 || b.manifestBytes == 0
+}
+
+// ProbeLocalModules checks exact bare names, including exported subpaths, on
+// a loader from ModuleMount.Loader or NewGuardedDirSourceLoader. It checks
+// files and reads manifests only, without listing directories or running JS.
+// A present key reports whether the local entry resolves. Missing keys are
+// unverified (unavailable loader, script-backed manifest or scan limit). Pass all
+// declarations together in priority order so they share one scan budget.
+func ProbeLocalModules(loader mode.SourceLoader, names []string) map[string]bool {
+	l, ok := loader.(*dirSourceLoader)
+	if !ok || l == nil || len(names) == 0 {
+		return nil
+	}
+	root, err := l.openRoot()
+	if err != nil {
+		return nil
+	}
+	defer root.Close()
+	budget := newModuleScanBudget()
+	reg := mode.NewStaticRegistry(l.probeLoader(root, budget))
+	results := make(map[string]bool)
+	for _, name := range names[:min(len(names), maxModuleCandidates)] {
+		if budget.exhausted() {
+			break
+		}
+		if len(name) > maxProbeNameBytes {
+			continue
+		}
+		if _, seen := results[name]; seen {
+			continue
+		}
+		err := reg.CheckBareSpecifier(name)
+		if errors.Is(err, mode.ErrModuleLimitExceeded) || errors.Is(err, errScriptManifest) {
+			continue
+		}
+		results[name] = err == nil
+	}
+	if l.currentRoot() == nil {
+		return nil
+	}
+	return results
 }
 
 // ListPackages captures an independent, bounded view at window creation.
@@ -55,24 +107,18 @@ func (l *dirSourceLoader) ListPackagesMatching(include func(string) bool) []stri
 // ListPackagesWithProbe binds memory and directory candidates to one root
 // and budget. The probe is only valid for the duration of the scan.
 func (l *dirSourceLoader) ListPackagesWithProbe(prepare func(mode.SourceLoader) func(string) bool) []string {
-	// A memory manifest may still depend on a file in the mount. If the
-	// scan loses its root, replace those resolutions using a closed loader.
-	offline := func() {
-		prepare(mode.SourceLoaderFunc(func(p string) ([]byte, error) {
-			return nil, deniedModuleRead(p)
-		}))
-	}
+	budget := newModuleScanBudget()
 	root, err := l.openRoot()
 	if err != nil {
-		offline()
+		prepare(l.probeLoader(nil, budget))
 		return nil
 	}
 	defer root.Close()
-	budget := &moduleScanBudget{entries: maxModuleEntries, probes: maxModuleProbes, manifestBytes: maxManifestBytes}
 	accept := prepare(l.probeLoader(root, budget))
 	names, valid := l.listPackages(root, budget, accept)
 	if !valid {
-		offline()
+		// Recheck mixed sources offline without resetting the manifest budget.
+		prepare(l.probeLoader(nil, budget))
 	}
 	return names
 }
@@ -85,23 +131,63 @@ func (m *ModuleMount) currentRoot() os.FileInfo {
 	return st
 }
 
-// A single candidate can make many probes through nested package mains.
+type moduleProbe struct {
+	loader *dirSourceLoader
+	root   *os.Root
+	budget *moduleScanBudget
+}
+
 func (l *dirSourceLoader) probeLoader(root *os.Root, budget *moduleScanBudget) mode.SourceLoader {
-	return mode.SourceLoaderFunc(func(p string) ([]byte, error) {
-		if budget.probes == 0 {
-			return nil, mode.ErrModuleLimitExceeded
-		}
-		budget.probes--
-		src, _, err := l.load(root, p, budget)
-		return src, err
-	})
+	return moduleProbe{l, root, budget}
+}
+
+// ChargeManifest shares the disk scan's byte limit with in-memory manifests.
+func (p moduleProbe) ChargeManifest(size int) bool {
+	if size < 0 || int64(size) > p.budget.manifestBytes {
+		return false
+	}
+	p.budget.manifestBytes -= int64(size)
+	return true
+}
+
+// The zero value reads a runtime source. Discovery either reads bounded
+// metadata or only checks that the entry can be opened.
+type moduleRead struct {
+	manifest  *moduleScanBudget
+	entryOnly bool
+}
+
+func (p moduleProbe) Load(path string) ([]byte, error) {
+	if strings.HasSuffix(path, "/package.json") {
+		return p.probe(path, moduleRead{manifest: p.budget})
+	}
+	return nil, p.CheckModuleEntry(path)
+}
+
+// CheckModuleEntry also handles entries named package.json.
+func (p moduleProbe) CheckModuleEntry(path string) error {
+	_, err := p.probe(path, moduleRead{entryOnly: true})
+	return err
+}
+
+// A single candidate can make many probes through nested package mains.
+func (p moduleProbe) probe(path string, read moduleRead) ([]byte, error) {
+	if p.root == nil {
+		return nil, deniedModuleRead(path)
+	}
+	if p.budget.probes == 0 {
+		return nil, mode.ErrModuleLimitExceeded
+	}
+	p.budget.probes--
+	src, _, err := p.loader.load(p.root, path, read)
+	return src, err
 }
 
 func (l *dirSourceLoader) readModuleDir(root *os.Root, name string, budget *moduleScanBudget) []fs.DirEntry {
 	if budget.entries == 0 {
 		return nil
 	}
-	target, info, err := l.resolve(root, name)
+	target, info, err := l.resolve(root, name, false)
 	if err != nil || !info.IsDir() {
 		return nil
 	}
@@ -126,8 +212,7 @@ func (l *dirSourceLoader) listPackages(root *os.Root, budget *moduleScanBudget, 
 	seen := make(map[string]struct{})
 	var names []string
 	done := func() bool {
-		return len(names) >= maxScannedModuleNames || len(seen) >= maxModuleCandidates ||
-			budget.probes == 0 || budget.manifestBytes == 0
+		return len(names) >= maxScannedModuleNames || len(seen) >= maxModuleCandidates || budget.exhausted()
 	}
 	add := func(dir, scope string, entry fs.DirEntry) {
 		name := entry.Name()
@@ -136,8 +221,11 @@ func (l *dirSourceLoader) listPackages(root *os.Root, budget *moduleScanBudget, 
 		}
 		kind := entry.Type()
 		if kind&(os.ModeSymlink|fs.ModeIrregular) != 0 {
-			_, info, err := l.resolve(root, filepath.Join(dir, name))
-			if err != nil {
+			_, info, err := l.resolve(root, filepath.Join(dir, name), false)
+			// A confined directory link can have an explicitly allowed
+			// entry even when the directory itself cannot be listed.
+			// Only classify it here. accept probes the guarded file.
+			if err != nil && (info == nil || !info.IsDir() || !errors.Is(err, preset.ErrPathGuardDenied)) {
 				return
 			}
 			kind = info.Mode()
@@ -354,7 +442,7 @@ func (l *dirSourceLoader) LoadSourceWithOrigin(virtualPath string) ([]byte, stri
 		return nil, "", deniedModuleRead(virtualPath)
 	}
 	defer root.Close()
-	return l.load(root, virtualPath, nil)
+	return l.load(root, virtualPath, moduleRead{})
 }
 
 // OpenRoot may block opening a non-directory such as a POSIX FIFO. Check
@@ -382,7 +470,7 @@ func (m *ModuleMount) openRoot() (*os.Root, error) {
 	return root, nil
 }
 
-func (l *dirSourceLoader) load(root *os.Root, virtualPath string, scan *moduleScanBudget) ([]byte, string, error) {
+func (l *dirSourceLoader) load(root *os.Root, virtualPath string, read moduleRead) ([]byte, string, error) {
 	rel := strings.TrimPrefix(virtualPath, "/")
 	if !fs.ValidPath(rel) || !filepath.IsLocal(rel) || strings.ContainsAny(rel, "\\:\x00") {
 		return nil, "", fmt.Errorf("%w: %q", mode.ErrInvalidSpecifier, virtualPath)
@@ -392,7 +480,10 @@ func (l *dirSourceLoader) load(root *os.Root, virtualPath string, scan *moduleSc
 		candidates = append(candidates, trimmed)
 	}
 	for _, name := range candidates {
-		target, info, err := l.resolve(root, name)
+		target, info, err := l.resolve(root, name, read.manifest != nil)
+		if errors.Is(err, errScriptManifest) {
+			return nil, "", err
+		}
 		if errors.Is(err, mode.ErrModuleNotFound) {
 			continue
 		}
@@ -402,7 +493,7 @@ func (l *dirSourceLoader) load(root *os.Root, virtualPath string, scan *moduleSc
 		if !info.Mode().IsRegular() {
 			continue
 		}
-		src, err := readModuleFile(root, target, info, virtualPath, scan)
+		src, err := readModuleFile(root, target, info, virtualPath, read)
 		if err != nil {
 			return nil, "", err
 		}
@@ -425,8 +516,9 @@ func missingModuleCandidate(name string, err error) bool {
 // resolve walks link targets through the same handle used to read the file.
 // Cleaning a target such as "link/../file" up front would skip the link and
 // could change both the protected path and the source identity.
-func (l *dirSourceLoader) resolve(root *os.Root, name string) (string, os.FileInfo, error) {
+func (l *dirSourceLoader) resolve(root *os.Root, name string, manifest bool) (string, os.FileInfo, error) {
 	var hops []string
+	var nonJSONFile bool
 	addHop := func(rel string) {
 		hops = append(hops, filepath.Join(l.realRoot, rel))
 		if l.configuredRoot != l.realRoot {
@@ -485,6 +577,12 @@ func (l *dirSourceLoader) resolve(root *os.Root, name string) (string, os.FileIn
 			}
 			addHop(dir)
 		}
+		// Only file aliases matter. A directory link may have any name, but
+		// every file name in a manifest chain must identify JSON. Even an
+		// extensionless file can be a CommonJS entry via exports.
+		if manifest && info.Mode().IsRegular() && !strings.EqualFold(filepath.Ext(path), ".json") {
+			nonJSONFile = true
+		}
 		return dir, info, nil
 	}
 	target, info, err := walk(".", name)
@@ -500,6 +598,9 @@ func (l *dirSourceLoader) resolve(root *os.Root, name string) (string, os.FileIn
 		}
 	}
 	err = l.guard.Check(raw, resolved, name, hops)
+	if err == nil && nonJSONFile {
+		err = errScriptManifest
+	}
 	return target, info, err
 }
 
@@ -527,7 +628,7 @@ func deniedModuleRead(virtualPath string) error {
 	return fmt.Errorf("%w: access denied reading module %q", mode.ErrInvalidSpecifier, virtualPath)
 }
 
-func readModuleFile(root *os.Root, target string, info os.FileInfo, virtualPath string, scan *moduleScanBudget) ([]byte, error) {
+func readModuleFile(root *os.Root, target string, info os.FileInfo, virtualPath string, read moduleRead) ([]byte, error) {
 	if info.Size() > int64(maxModuleFileBytes) {
 		return nil, fmt.Errorf("%w: module file %q exceeds maximum allowed file size", mode.ErrModuleLimitExceeded, virtualPath)
 	}
@@ -540,11 +641,12 @@ func readModuleFile(root *os.Root, target string, info os.FileInfo, virtualPath 
 	if err != nil || !os.SameFile(info, st) {
 		return nil, deniedModuleRead(virtualPath)
 	}
+	if read.entryOnly {
+		return nil, nil
+	}
 	limit := int64(maxModuleFileBytes) + 1
+	scan := read.manifest
 	if scan != nil {
-		if !strings.HasSuffix(virtualPath, "/package.json") {
-			return nil, nil
-		}
 		if st.Size() > scan.manifestBytes {
 			return nil, mode.ErrModuleLimitExceeded
 		}

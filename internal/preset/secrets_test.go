@@ -680,3 +680,24 @@ func TestPreviewEdgesWithoutTextOrScrubber(t *testing.T) {
 		}
 	}
 }
+
+func TestPreviewEdgesRedactLiteralsFormedByMasks(t *testing.T) {
+	const inner = "synthetic-inner-value"
+	const outer = "abcd***efgh"
+	s := NewSecretScrubber(inner, outer)
+	field := "visible-abcd" + inner + "efgh-end"
+	want := s.Redact(field)
+	if want != "visible-***-end" {
+		t.Fatal(want)
+	}
+	guard := strings.Repeat(".", s.MaxSecretLen()-1)
+	for _, tail := range []bool{false, true} {
+		text := field + guard
+		if tail {
+			text = guard + field
+		}
+		if got, masked := s.RedactPreviewEdge(text, tail); !masked || got != want {
+			t.Fatalf("tail=%t got %q masked=%t, want %q", tail, got, masked, want)
+		}
+	}
+}

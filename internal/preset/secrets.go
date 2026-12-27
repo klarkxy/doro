@@ -322,7 +322,9 @@ func (s *SecretScrubber) RedactPreviewEdge(text string, tail bool) (string, bool
 			out.WriteString(SecretMask)
 		}
 	}
-	return out.String(), true
+	// The mask itself can complete another registered literal. Apply the
+	// ordinary replacement order using the same snapshot as the raw guard.
+	return redactLiterals(out.String(), vals), true
 }
 
 // RedactPreservingLines replaces every registered secret in text with "***"

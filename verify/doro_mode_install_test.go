@@ -132,7 +132,7 @@ func checkModeStdio(t *testing.T, bin string, args []string, withCLI bool) {
 	p := startRealMCPSubprocess(t, ctx, bin, env, t.TempDir(), args...)
 	init := p.session.InitializeResult()
 	if init == nil || init.ServerInfo == nil || init.ServerInfo.Name != "doro" {
-		t.Fatal("expected doro at initialize")
+		t.Fatal("expected doro in the SDK session metadata")
 	}
 	list, err := p.session.ListTools(ctx, nil)
 	if err != nil {
@@ -141,9 +141,9 @@ func checkModeStdio(t *testing.T, bin string, args []string, withCLI bool) {
 	if list.NextCursor != "" || len(list.Tools) != 1 || list.Tools[0].Name != "run_code" {
 		t.Fatal("expected exactly one run_code tool")
 	}
-	checkModeDescription(t, "initialize.instructions", init.Instructions, withCLI)
+	checkModeDescription(t, "server instructions", init.Instructions, withCLI)
 	checkModeDescription(t, "run_code.description", list.Tools[0].Description, withCLI)
-	t.Logf("stdio: initialize.instructions and run_code.description include coding tasks, help.search, declared CLI=%t", withCLI)
+	t.Logf("stdio protocol %s: server instructions and run_code.description include coding tasks, help.search, declared CLI=%t", init.ProtocolVersion, withCLI)
 	call := func(args map[string]any) mcpserver.RunCodeOutput {
 		t.Helper()
 		res, err := p.session.CallTool(ctx, &mcp.CallToolParams{Name: "run_code", Arguments: args})

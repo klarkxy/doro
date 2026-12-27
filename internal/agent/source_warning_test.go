@@ -15,7 +15,7 @@ func TestSourceWarningReachesModelAfterAggregation(t *testing.T) {
 	err := reg.RegisterNative("fixture", map[string]any{
 		"page": mode.NewFunc("page", func(context.Context, []any) (any, error) {
 			return mode.HostResult{Value: []any{"first"}, SourceWarning: &mode.SourceWarning{
-				Source: "fs.list", Reason: "maxEntries", Truncated: true, NextOffset: 1, Hint: "Continue with offset: 1.",
+				Source: "fs.list", Reason: "maxEntries", Truncated: true, NextOffset: 1,
 			}}, nil
 		}),
 	})

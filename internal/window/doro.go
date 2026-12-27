@@ -940,6 +940,7 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 			LogsDropped:   res.LogsDropped,
 			Error:         exitErr,
 			ErrorMessage:  exitErr.Message,
+			Notice:        res.AppendSourceNotice(""),
 		})
 		r.mu.Lock()
 		if r.callTurnSeq == nil {
@@ -1008,6 +1009,7 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		LogsTruncated:  res.LogsTruncated,
 		LogsDropped:    res.LogsDropped,
 		Error:          toolErr,
+		Notice:         res.AppendSourceNotice(""),
 	}
 	if toolErr != nil {
 		turn.ErrorMessage = toolErr.Message

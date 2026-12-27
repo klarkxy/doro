@@ -407,12 +407,12 @@ waitLoop:
 				fmt.Fprintf(a.stderr(), "run: encode JSON result: %v\n", err)
 				return ExitRuntimeError
 			}
-		} else if !opts.LiveConsole {
-			// Flush buffered console logs emitted before exit(code) when live
-			// console streaming wasn't active (e.g. zero-module / --trust-mode=false).
+		} else {
+			// Source notices are delivered at turn end, even when console
+			// output was already streamed before exit(code).
 			res.HasResult = false
 			res.Error = nil
-			writeHumanTurnOutputWithOptions(a.stdout(), a.stderr(), "run", res, nil, false, false)
+			writeHumanTurnOutputWithOptions(a.stdout(), a.stderr(), "run", res, nil, false, opts.LiveConsole)
 		}
 		return exitCode
 	}
@@ -520,6 +520,9 @@ func writeHumanTurnOutputWithOptions(stdout, stderr io.Writer, prefix string, re
 		fmt.Fprintln(stderr, "[has_result: false]")
 	}
 
+	if notice := res.AppendSourceNotice(""); notice != "" {
+		fmt.Fprintf(stderr, "[notice] %s\n", notice)
+	}
 	if res.Error != nil {
 		writeStructuredError(stderr, prefix, res.Status, res.Error)
 	} else if runErr != nil {

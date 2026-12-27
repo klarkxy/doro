@@ -67,11 +67,22 @@ func (r Result) AppendSourceNotice(notice string) string {
 			out.WriteByte(' ')
 		}
 		if w.Truncated {
-			fmt.Fprintf(&out, "Upstream %s returned partial data (%s). ", w.Source, w.Reason)
+			fmt.Fprintf(&out, "Upstream %s returned partial data (%s).", w.Source, w.Reason)
 		} else {
-			fmt.Fprintf(&out, "Upstream %s coverage is uncertain (%s). ", w.Source, w.Reason)
+			fmt.Fprintf(&out, "Upstream %s coverage is uncertain (%s).", w.Source, w.Reason)
 		}
-		out.WriteString(w.Hint)
+		if w.Hint != "" {
+			out.WriteByte(' ')
+			out.WriteString(w.Hint)
+		}
+		if w.NextOffset > 0 {
+			// Built-in hints already spell out the offset. Custom hosts may only set NextOffset.
+			offset := fmt.Sprintf("offset: %d", w.NextOffset)
+			_, tail, found := strings.Cut(w.Hint, offset)
+			if !found || (len(tail) > 0 && tail[0] >= '0' && tail[0] <= '9') {
+				fmt.Fprintf(&out, " Next %s.", offset)
+			}
+		}
 	}
 	if r.SourceWarningsDropped > 0 {
 		fmt.Fprintf(&out, " Source warnings for %d additional calls omitted.", r.SourceWarningsDropped)

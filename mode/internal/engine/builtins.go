@@ -305,6 +305,76 @@ func (r *Runtime) installBuiltins(vm *goja.Runtime) {
 
 // --- Trap-free, getter-free, prototype-pollution-proof property inspection helpers ---
 
+func (r *Runtime) safeOwnPropNamesWithSurrogates(vm *goja.Runtime, obj *goja.Object, limit int) ([]string, map[int]bool, int, bool) {
+	return r.readOwnPropNames(vm, obj, limit, false)
+}
+
+func (r *Runtime) readOwnPropNames(vm *goja.Runtime, obj *goja.Object, limit int, forHelp bool) ([]string, map[int]bool, int, bool) {
+	if obj == nil || isJSProxy(obj) || r.safeOwnNamesFn == nil {
+		return nil, nil, 0, false
+	}
+	res, err := safeCallCallable(r.safeOwnNamesFn, goja.Undefined(), obj, vm.ToValue(limit))
+	if err != nil || res == nil || goja.IsUndefined(res) || goja.IsNull(res) {
+		return nil, nil, 0, false
+	}
+	outObj, ok := res.(*goja.Object)
+	if !ok {
+		return nil, nil, 0, false
+	}
+	// outObj has a null prototype (Object.create(null)), so Get() never touches Object.prototype.
+	totalVal := outObj.Get("total")
+	lenVal := outObj.Get("len")
+	if totalVal == nil || lenVal == nil {
+		return nil, nil, 0, false
+	}
+	total := int(totalVal.ToInteger())
+	n := int(lenVal.ToInteger())
+	if n < 0 {
+		n = 0
+	}
+	out := make([]string, 0, min(n, maxDirItems+1))
+	var loneIdx map[int]bool
+	remaining := maxHelpBytes
+	for i := range n {
+		raw, ok := outObj.Get(strconv.Itoa(i)).(goja.String)
+		if !ok {
+			continue
+		}
+		if forHelp {
+			// Keep only complete, addressable names. Snapshot serialization
+			// handles lone surrogates separately and has its own budgets.
+			key, fits := fitJSString(raw, r.importedStringType(vm), remaining)
+			if fits && !hasLoneSurrogate(raw, key) {
+				out = append(out, key)
+				remaining -= len(key)
+			}
+			continue
+		}
+		key := raw.String()
+		if hasLoneSurrogate(raw, key) {
+			// Keep the original JS key for the enumerability check. A Go
+			// string would conflate it with a real replacement character.
+			info := r.safeOwnPropDescKey(obj, raw)
+			if info.readErr != nil && !info.exists {
+				return nil, nil, 0, false
+			}
+			if info.enumerable {
+				if loneIdx == nil {
+					loneIdx = make(map[int]bool)
+				}
+				loneIdx[len(out)] = true
+			}
+		}
+		out = append(out, key)
+	}
+	return out, loneIdx, total, true
+}
+
+func (r *Runtime) safeOwnPropNames(vm *goja.Runtime, obj *goja.Object, limit int) ([]string, int, bool) {
+	names, _, total, ok := r.readOwnPropNames(vm, obj, limit, true)
+	return names, total, ok
+}
+
 // Preserve the original JS key for lookups. Its display string may replace
 // unpaired UTF-16 surrogates with U+FFFD, which can be a different own key.
 type ownPropKey struct {
@@ -313,6 +383,12 @@ type ownPropKey struct {
 }
 
 func (r *Runtime) safeOwnPropKeys(vm *goja.Runtime, obj *goja.Object, limit int) ([]ownPropKey, int, bool) {
+	return r.readOwnPropKeys(vm, obj, limit, true)
+}
+
+// Snapshot validation must inspect all original keys up to the inspection
+// cap. Presentation budgets only apply to the keys shown in help.
+func (r *Runtime) readOwnPropKeys(vm *goja.Runtime, obj *goja.Object, limit int, forHelp bool) ([]ownPropKey, int, bool) {
 	if obj == nil || isJSProxy(obj) || r.safeOwnNamesFn == nil {
 		return nil, 0, false
 	}
@@ -328,9 +404,17 @@ func (r *Runtime) safeOwnPropKeys(vm *goja.Runtime, obj *goja.Object, limit int)
 	}
 	n := max(0, int(lenVal.ToInteger()))
 	out := make([]ownPropKey, 0, min(n, maxDirItems+1))
+	remaining := maxHelpBytes
 	for i := range n {
 		if raw, ok := outObj.Get(strconv.Itoa(i)).(goja.String); ok {
-			out = append(out, ownPropKey{raw.String(), raw})
+			if !forHelp {
+				out = append(out, ownPropKey{raw.String(), raw})
+				continue
+			}
+			if key, fits := fitJSString(raw, r.importedStringType(vm), remaining); fits {
+				out = append(out, ownPropKey{key, raw})
+				remaining -= len(key)
+			}
 		}
 	}
 	return out, int(totalVal.ToInteger()), true
@@ -563,13 +647,9 @@ func (r *Runtime) dirValue(vm *goja.Runtime, v goja.Value) []string {
 	if isJSProxy(obj) {
 		return []string{"[Proxy]"}
 	}
-	keys, total, ok := r.safeOwnPropKeys(vm, obj, maxDirItems)
+	names, total, ok := r.safeOwnPropNames(vm, obj, maxDirItems)
 	if !ok {
 		return nil
-	}
-	names := make([]string, len(keys))
-	for i, k := range keys {
-		names[i] = k.name
 	}
 	slices.Sort(names)
 	return boundedDir(names, total)

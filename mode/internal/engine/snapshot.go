@@ -380,7 +380,7 @@ func (s *snapshotConvertState) convertObject(obj *goja.Object, depth int) (any, 
 		// Bound own-key materialization by a hard inspection cap so objects with many
 		// non-enumerable keys still inspect accurately while huge adversarial objects
 		// cannot stall the EventLoop or cause unbounded allocations.
-		names, total, ok := s.rt.safeOwnPropKeys(s.vm, obj, maxInspectOwnKeys)
+		names, total, ok := s.rt.readOwnPropKeys(s.vm, obj, maxInspectOwnKeys, false)
 		if !ok {
 			return nil, "inspect_error"
 		}

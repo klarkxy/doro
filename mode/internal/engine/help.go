@@ -146,7 +146,16 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 		if reason, ok := r.unavailableCaps[name]; ok {
 			return boundedHelp(fmt.Sprintf("%s: unavailable — %s", r.helpText(name), r.helpText(reason)), "Try help.search(query) for alternatives.")
 		}
-		if info, nm, ok := r.modLoader.catalogModule(name); ok {
+		info, nm, visible := r.modLoader.catalogModule(name)
+		// A plain static registry may load a subpath or a file outside its
+		// startup listing. An exact top-level binding can still be inspected.
+		// Never supplement an overlay's more restrictive public snapshot.
+		if _, direct := r.modLoader.reg.(*modules.StaticRegistry); direct &&
+			!visible && r.publicName(name) && !strings.Contains(name, ":") && modules.ValidCatalogName(name) && r.modLoader.resolvedPackage(name) {
+			info = modules.ModuleInfo{Name: name, Kind: "package"}
+			visible = true
+		}
+		if visible {
 			if nm != nil {
 				return r.formatNativeModuleSpecHelp(info, nm)
 			}
@@ -339,8 +348,8 @@ func (r *Runtime) formatLoadedModuleHelp(vm *goja.Runtime, obj *goja.Object, mdo
 	slices.SortStableFunc(names, func(a, b ownPropKey) int { return strings.Compare(a.name, b.name) })
 	for _, key := range names {
 		k := key.name
-		if scope.catalogCanceled() {
-			return ""
+		if scope.catalogCanceled() || b.Len() >= maxHelpBytes {
+			break
 		}
 		info := r.safeOwnPropDescKey(obj, key.raw)
 		if info.readErr != nil {

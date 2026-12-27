@@ -192,3 +192,34 @@ func (m *moduleLoader) lookupCapability(scope *evalScope, id string) (modules.Ca
 	}
 	return modules.Capability{}, false
 }
+
+// Count every preceding export as a possible entry. Never call Discover on
+// an error path. An unknown or excessive cost rules out a link, not help(fn).
+func (m *moduleLoader) argumentTarget(module, member string, fn *HostFunc) (visible, listed bool) {
+	// A custom registry may block even on LookupNative. Its snapshot
+	// proves module visibility alone. Check the bound export separately.
+	_, static := m.reg.(*modules.StaticRegistry)
+	if !static {
+		return slices.ContainsFunc(m.cachedAvailable, func(info modules.ModuleInfo) bool { return info.Name == module && info.Kind == "native" }), false
+	}
+	remaining := maxCatalogItems - len(defaultWindowBuiltins)
+	for _, info := range m.availableInfos(m.rt.getScope(m.rt.loop.CurrentExecScope())) {
+		remaining-- // module or package
+		if info.Kind != "native" || (remaining <= 0 && info.Name != module) {
+			continue
+		}
+		mod, ok := m.catalogNative(info.Name)
+		if !ok || mod == nil {
+			continue
+		}
+		remaining -= len(mod.Exports)
+		if info.Name == module {
+			visible = hostFunction(mod.Exports[member]) == fn
+			return visible, visible && remaining >= 0
+		}
+		if mod.Discover != nil {
+			remaining = 0
+		}
+	}
+	return false, false
+}

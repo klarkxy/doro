@@ -330,7 +330,7 @@ type scannedManifest struct {
 
 func loadPackageJSON(reg Registry, pkgDir string) (*packageJSON, bool, error) {
 	pkgPath := path.Join(pkgDir, "package.json")
-	if view, ok := reg.(*StaticRegistry); ok && view.probeManifests != nil {
+	if view, _ := reg.(*StaticRegistry); view != nil && view.probeManifests != nil {
 		if src := view.sources[pkgPath]; src != nil {
 			return view.scanManifest(pkgPath, src)
 		}

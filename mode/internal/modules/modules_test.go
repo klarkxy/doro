@@ -206,6 +206,16 @@ func TestStaticRegistry_LoadSourceDoesNotHoldLockAcrossLoader(t *testing.T) {
 	}
 }
 
+func TestResolveTypedNilStaticRegistry(t *testing.T) {
+	// A host with no presets can pass a nil *StaticRegistry through Registry.
+	var reg *StaticRegistry
+	for _, spec := range []string{"fs", "pkg/subpath", "./missing"} {
+		if got, err := Resolve(reg, "", "", spec); got != nil || !errors.Is(err, ErrModuleNotFound) {
+			t.Errorf("Resolve(%q) = (%v, %v), want (nil, ErrModuleNotFound)", spec, got, err)
+		}
+	}
+}
+
 func TestResolve_ForbiddenPathsAndPackageExports(t *testing.T) {
 	reg := NewStaticRegistry(nil)
 	if err := reg.RegisterPackage("exp-pkg", map[string]string{

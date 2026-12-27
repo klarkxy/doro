@@ -104,7 +104,7 @@ func addCLIMetadata(reg *mode.StaticRegistry, flags CommonFlags, scrubber *prese
 			op.Detail = fmt.Sprintf(`Found on startup PATH only. Local execution requires trusted access and may change host state. Command options, defaults, permissions and side effects are unknown.
 Pass an array of argument strings (default []). Check exitCode, timedOut, stdout, stderr and both truncation flags. See help("function:exec:run") for limits.
 Example with authorized inputs.args:
-const args = inputs.args
+const args = Object.prototype.hasOwnProperty.call(inputs, "args") ? inputs.args : undefined
 if (!Array.isArray(args)) return "Supply inputs.args"
 return await require("exec").run(%q, args)`, d.Command)
 		}

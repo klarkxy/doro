@@ -79,6 +79,10 @@ func TestMCPIndexRefreshVisibilityAndRedaction(t *testing.T) {
 		helpTurn(t, s, example) != "Supply inputs.args" || helpTurn(t, s, "require.list().length") != int64(0) || calls.Load() != 0 {
 		t.Fatalf("discovery or missing inputs invoked a tool or lacked help: %s", doc)
 	}
+	helpTurn(t, s, `Object.prototype.args = {}`)
+	if helpTurn(t, s, example) != "Supply inputs.args" || helpTurn(t, s, "require.list().length") != int64(0) || calls.Load() != 0 {
+		t.Fatal("inherited args loaded the module or invoked the tool")
+	}
 	out, err := s.Submit(ctx, mode.Request{Code: example, Inputs: map[string]any{"args": map[string]any{}}})
 	if err != nil || out.Value != "ok" || calls.Load() != 1 {
 		t.Fatal(out, err)

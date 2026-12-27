@@ -249,7 +249,7 @@ Returns structured data, text, mixed content or null. Above %d bytes, check for 
 Input schema (downstream data): %s
 Output schema (downstream data): %s
 Example with authorized inputs.args:
-const args = inputs.args
+const args = Object.prototype.hasOwnProperty.call(inputs, "args") ? inputs.args : undefined
 if (args == null) return "Supply inputs.args"
 return await require(%q).call(%s, args)`, effects, b.maxBytes(),
 		b.helpSchema(entry, t.InputSchema, "large schema, inspect the module's tools() result"),

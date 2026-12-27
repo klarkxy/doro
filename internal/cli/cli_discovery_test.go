@@ -118,6 +118,10 @@ func TestCLIHelpExample(t *testing.T) {
 		run(example) != "Supply inputs.args" || run("require.list().length") != int64(0) {
 		t.Fatal(doc)
 	}
+	run(`Object.prototype.args = ["--version"]`)
+	if run(example) != "Supply inputs.args" || run("require.list().length") != int64(0) {
+		t.Fatal("inherited args loaded exec or ran the command")
+	}
 	result := run(example, "--version").(map[string]any)
 	if result["exitCode"] != int64(0) || !strings.HasPrefix(result["stdout"].(string), "git version ") {
 		t.Fatal(result)

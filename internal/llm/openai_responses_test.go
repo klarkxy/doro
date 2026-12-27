@@ -1339,6 +1339,116 @@ func TestOpenAIResponsesMissingUsageStaysNilAndZeroPreserved(t *testing.T) {
 		}
 	})
 
+	t.Run("abnormal response.completed status/error/incomplete_details, in_progress item.status, and keep-alive response.cancelled gate tools", func(t *testing.T) {
+		gateCases := []struct {
+			name     string
+			chunks   []MockChunk
+			wantKind ErrorKind
+		}{
+			{
+				name: "response.completed with non-null response.error",
+				chunks: []MockChunk{
+					{Event: "response.output_item.done", Data: `{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_e","type":"function_call","status":"completed","call_id":"call_e","name":"run_code","arguments":"{\"code\":\"1\"}"}}`},
+					{Event: "response.completed", Data: `{"type":"response.completed","response":{"id":"resp_err","model":"gpt-5","status":"completed","error":{"code":"server_error","message":"upstream failed"}}}`},
+				},
+				wantKind: ErrKindServer,
+			},
+			{
+				name: "response.completed with non-empty incomplete_details.reason",
+				chunks: []MockChunk{
+					{Event: "response.output_item.done", Data: `{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_r","type":"function_call","status":"completed","call_id":"call_r","name":"run_code","arguments":"{\"code\":\"1\"}"}}`},
+					{Event: "response.completed", Data: `{"type":"response.completed","response":{"id":"resp_r","model":"gpt-5","status":"completed","incomplete_details":{"reason":"turn_detected"}}}`},
+				},
+				wantKind: ErrKindInvalidToolArgs,
+			},
+			{
+				name: "response.completed with response.status incomplete",
+				chunks: []MockChunk{
+					{Event: "response.output_item.done", Data: `{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_si","type":"function_call","status":"completed","call_id":"call_si","name":"run_code","arguments":"{\"code\":\"1\"}"}}`},
+					{Event: "response.completed", Data: `{"type":"response.completed","response":{"id":"resp_si","model":"gpt-5","status":"incomplete"}}`},
+				},
+				wantKind: ErrKindInvalidToolArgs,
+			},
+			{
+				name: "output_item.done function_call with status in_progress",
+				chunks: []MockChunk{
+					{Event: "response.output_item.added", Data: `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_ip","type":"function_call","status":"in_progress","call_id":"call_ip","name":"run_code","arguments":""}}`},
+					{Event: "response.output_item.done", Data: `{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_ip","type":"function_call","status":"in_progress","call_id":"call_ip","name":"run_code","arguments":"{\"code\":\"1\"}"}}`},
+					{Event: "response.completed", Data: `{"type":"response.completed","response":{"id":"resp_ip","model":"gpt-5","status":"completed"}}`},
+				},
+				wantKind: ErrKindInvalidToolArgs,
+			},
+			{
+				name: "response.completed.output function_call with status in_progress",
+				chunks: []MockChunk{
+					{Event: "response.completed", Data: `{"type":"response.completed","response":{"id":"resp_ip2","model":"gpt-5","status":"completed","output":[{"id":"fc_ip2","type":"function_call","status":"in_progress","call_id":"call_ip2","name":"run_code","arguments":"{\"code\":\"1\"}"}]}}`},
+				},
+				wantKind: ErrKindInvalidToolArgs,
+			},
+		}
+		for _, tc := range gateCases {
+			t.Run(tc.name, func(t *testing.T) {
+				h := NewMockHandler(MockStep{Chunks: tc.chunks})
+				c, _ := newOpenAIResponsesTestClient(t, h, "gpt-5", "sk-resp-gate")
+				var readyCount int
+				_, err := c.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "run")}}, func(ev Event) error {
+					if ev.Type == EventToolCallReady {
+						readyCount++
+					}
+					return nil
+				})
+				if err == nil || ErrorKindOf(err) != tc.wantKind || readyCount != 0 {
+					t.Fatalf("%s: got err=%v (kind=%q) ready=%d, want kind=%q ready=0", tc.name, err, ErrorKindOf(err), readyCount, tc.wantKind)
+				}
+			})
+		}
+
+		// response.cancelled on a keep-alive connection must flush usage, emit 0 ToolCallReady, and return promptly.
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			_, _ = w.Write([]byte("event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_can\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_can\",\"name\":\"run_code\",\"arguments\":\"{\\\"code\\\":\\\"1\\\"}\"}}\n\n"))
+			_, _ = w.Write([]byte("event: response.cancelled\ndata: {\"type\":\"response.cancelled\",\"response\":{\"id\":\"resp_can_ka\",\"model\":\"gpt-5\",\"status\":\"cancelled\",\"usage\":{\"input_tokens\":33,\"output_tokens\":7}}}\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+		}))
+		defer srv.Close()
+
+		cCan, err := NewClient(Config{
+			Protocol: ProtocolOpenAIResponses,
+			BaseURL:  srv.URL,
+			Model:    "gpt-5",
+			APIKey:   NewSecret("sk-resp-can-ka"),
+		}, WithHTTPClient(srv.Client()))
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		var sawUsage bool
+		var readyCount int
+		start := time.Now()
+		_, err = cCan.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "run")}}, func(ev Event) error {
+			if ev.Type == EventUsage && ev.Usage != nil && ev.Usage.InputTokens != nil && *ev.Usage.InputTokens == 33 {
+				sawUsage = true
+			}
+			if ev.Type == EventToolCallReady {
+				readyCount++
+			}
+			return nil
+		})
+		elapsed := time.Since(start)
+		if err == nil || ErrorKindOf(err) != ErrKindCanceled || !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected ErrKindCanceled wrapping context.Canceled, got %v", err)
+		}
+		if !sawUsage || readyCount != 0 || elapsed > 2*time.Second {
+			t.Fatalf("response.cancelled keep-alive mismatch: sawUsage=%v ready=%d elapsed=%s", sawUsage, readyCount, elapsed)
+		}
+	})
+
 	t.Run("ambient SDK env vars do not leak headers into Responses requests", func(t *testing.T) {
 		t.Setenv("OPENAI_ORG_ID", "org-ambient-leak")
 		t.Setenv("OPENAI_PROJECT_ID", "proj-ambient-leak")

@@ -1254,10 +1254,16 @@ func (r *openAIResponsesSSEInspector) InspectFrame(frame *fantasySSEFrame) ([]fa
 		case "cancelled", "canceled":
 			return nil, true, responsesCanceledError(r.ctx, reqID, r.secret)
 		}
-		r.terminalStatus = status
+		if ev.Response.Error != nil && (strings.TrimSpace(ev.Response.Error.Message) != "" || stringifyAny(ev.Response.Error.Code) != "" || strings.TrimSpace(ev.Response.Error.Type) != "") {
+			return nil, true, responsesFailedError(ev.Response, reqID, r.secret)
+		}
 		if ev.Response.IncompleteDetails != nil {
 			r.incompleteReason = strings.ToLower(strings.TrimSpace(ev.Response.IncompleteDetails.Reason))
+			if r.incompleteReason != "" {
+				status = "incomplete"
+			}
 		}
+		r.terminalStatus = status
 
 		terminalCompleted := status == "completed"
 		for i, rawItem := range ev.Response.Output {
@@ -1279,7 +1285,7 @@ func (r *openAIResponsesSSEInspector) InspectFrame(frame *fantasySSEFrame) ([]fa
 			}
 			statusLower := strings.ToLower(strings.TrimSpace(st.status))
 			if statusLower == "incomplete" ||
-				(statusLower == "in_progress" && !st.itemDone && !st.sawArgsDone) ||
+				statusLower == "in_progress" ||
 				r.terminalStatus == "incomplete" {
 				return nil, true, &APIError{
 					Kind:      ErrKindInvalidToolArgs,
@@ -1467,11 +1473,9 @@ func (r *openAIResponsesSSEInspector) reconcileOutputItem(
 
 	if isDone {
 		statusLower := strings.ToLower(strings.TrimSpace(item.Status))
-		if !fromTerminal {
-			if statusLower != "incomplete" {
-				st.itemDone = true
-			}
-		} else if statusLower == "completed" || (terminalCompleted && statusLower != "incomplete" && statusLower != "in_progress") {
+		if statusLower == "incomplete" || statusLower == "in_progress" {
+			st.itemDone = false
+		} else if !fromTerminal || statusLower == "completed" || terminalCompleted {
 			st.itemDone = true
 		}
 	}
@@ -1544,7 +1548,8 @@ func (r *openAIResponsesSSEInspector) reconcileOutputItem(
 		if fromTerminal || st.callID == "" {
 			return nil, true, nil
 		}
-		if isDone && strings.EqualFold(strings.TrimSpace(item.Status), "incomplete") {
+		statusLower := strings.ToLower(strings.TrimSpace(item.Status))
+		if isDone && (statusLower == "incomplete" || statusLower == "in_progress") {
 			return nil, true, nil
 		}
 		return r.flushFunctionCallToFantasy(st, isDone), true, nil

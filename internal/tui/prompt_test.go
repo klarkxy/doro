@@ -5,10 +5,12 @@ import (
 	"errors"
 	"io"
 	"slices"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/nyaosorg/go-readline-ny"
 	"github.com/nyaosorg/go-readline-ny/keys"
 	"github.com/nyaosorg/go-ttyadapter/auto"
 )
@@ -111,6 +113,94 @@ func TestPromptInterruptAfterToolTimeout(t *testing.T) {
 	})
 }
 
+// Hold the first physical key read across a tool deadline. The second
+// user.ask has already announced its question but cannot lock readline yet.
+func TestPromptRetryAfterToolTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		draft, keys []string
+		newTurn     bool
+	}{
+		{"interrupt", []string{"old draft"}, []string{keys.CtrlC}, false},
+		{"toggle", nil, []string{keys.CtrlUnderbar, "exit(7)", keys.Enter}, false},
+		{"toggle after continuation", []string{"1 +", keys.Enter, "2"}, []string{keys.CtrlUnderbar, "exit(7)", keys.Enter}, false},
+		{"command", []string{"old draft"}, []string{".", "m", "o", "d", "e", " ", "a", "i", keys.Enter, "exit(7)", keys.Enter}, false},
+		{"stale interrupt", nil, []string{keys.CtrlC, "42", keys.Enter}, true},
+		{"stale toggle", nil, []string{keys.CtrlUnderbar, "42", keys.Enter}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				waiting, retry := make(chan struct{}), make(chan struct{})
+				pilot := &auto.Pilot{Text: slices.Concat(tc.draft, tc.keys)}
+				pilot.OnGetKey = func(p *auto.Pilot) error {
+					if len(p.Text) == len(tc.keys) {
+						close(waiting)
+						<-retry
+					}
+					return nil
+				}
+				ed := NewReadlineEditor(ReadlineConfig{Writer: io.Discard, Tty: pilot})
+				defer ed.Close()
+				resume := sync.OnceFunc(func() { close(retry) })
+				// Signal at the LineEditor boundary, before taking the editor lock.
+				wrapped := &promptEditor{read: func(ctx context.Context, prompt string) (string, error) {
+					select {
+					case <-waiting:
+						resume()
+					default:
+					}
+					return ed.ReadLine(ctx, prompt)
+				}}
+				ui := New(Config{Editor: wrapped, HasModel: true, Stdout: io.Discard, Stderr: io.Discard})
+				defer ui.Close()
+				turn, finish := ui.InterruptController().BeginExecution(t.Context(), nil)
+				defer finish()
+				tool, cancel := context.WithTimeout(turn, time.Second)
+				defer cancel()
+				done := make(chan error, 1)
+				go func() {
+					_, _, err := ui.PromptAnswer(tool, "doro", 2, "first?", false)
+					done <- err
+				}()
+				<-waiting
+				<-tool.Done()
+				if tc.newTurn {
+					finish()
+					turn, finish = ui.InterruptController().BeginExecution(t.Context(), nil)
+					defer finish()
+				}
+				raw, cls, err := ui.PromptAnswer(turn, "doro", 2, "again?", false)
+				if old := <-done; !errors.Is(old, context.Canceled) {
+					t.Fatalf("expired prompt returned %v", old)
+				}
+				if tc.newTurn {
+					if err != nil || turn.Err() != nil || raw != "42" || cls.Kind != InputCode || !slices.Equal(wrapped.history, []string{"42"}) {
+						t.Fatalf("new turn = %q, %+v, %v, turn = %v, history = %q", raw, cls, err, turn.Err(), wrapped.history)
+					}
+					return
+				}
+				if len(wrapped.history) != 0 || len(ed.History()) != 0 || len(pilot.Text) != 0 {
+					t.Fatalf("JS history %q / %q, keys left %q", wrapped.history, ed.History(), pilot.Text)
+				}
+				if tc.keys[0] == keys.CtrlC {
+					if !errors.Is(err, ErrInterrupted) || !errors.Is(turn.Err(), context.Canceled) || ed.aiHistory.Len() != 0 {
+						t.Fatalf("retry interrupt = %v, turn = %v, AI entries = %d", err, turn.Err(), ed.aiHistory.Len())
+					}
+					time.Sleep(time.Second)
+					if out := finish(); !out.SoftInterrupted || out.HardDestroyed {
+						t.Fatalf("interrupt = %+v", out)
+					}
+					return
+				}
+				if err != nil || raw != "// exit(7)" || cls.CommentText != "exit(7)" || ui.inputMode != aiInput ||
+					ed.aiHistory.Len() != 1 || ed.aiHistory.At(0) != "exit(7)" || turn.Err() != nil {
+					t.Fatalf("retry = %q, %+v, %v, mode = %v, AI entries = %d, turn = %v", raw, cls, err, ui.inputMode, ed.aiHistory.Len(), turn.Err())
+				}
+			})
+		})
+	}
+}
+
 func TestPromptStaleInterruptCannotCancelAnotherReadOrTurn(t *testing.T) {
 	for _, newTurn := range []bool{false, true} {
 		name := "new prompt"
@@ -142,6 +232,163 @@ func TestPromptStaleInterruptCannotCancelAnotherReadOrTurn(t *testing.T) {
 			}
 			if outcome := finish(); outcome.SoftInterrupted || outcome.HardDestroyed {
 				t.Fatalf("active turn was interrupted: %+v", outcome)
+			}
+		})
+	}
+}
+
+func TestExpiredAnswerCannotReachAnotherPrompt(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		keys    []string
+		want    string
+		confirm bool
+	}{
+		{"interrupt confirmation", []string{keys.CtrlC, "42", keys.Enter}, "42", true},
+		{"interrupt while discarding", []string{"y", "es", keys.CtrlC, "42", keys.Enter}, "42", true},
+		{"approval after paste", []string{"\x1b[200", "~", "old", keys.Enter, "yes", keys.Enter, "\x1b[201", "~", keys.Enter, "n", keys.Enter}, "n", true},
+		{"top-level after paste", []string{"old", "\x1b[200~", keys.Enter, "exit(7)", keys.Enter, "\x1b[201~", keys.Enter, "42", keys.Enter}, "42", false},
+		{"approval", []string{"y", keys.Enter, "n", keys.Enter}, "n", true},
+		{"approval with draft", []string{"y", "es", keys.CtrlJ, "continued", keys.Enter, "n", keys.Enter}, "n", true},
+		{"top-level", []string{"/", "/ old answer", keys.Enter, "42", keys.Enter}, "42", false},
+		{"top-level pasted", []string{"old", " draft", keys.Enter, "42", keys.Enter}, "42", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				waiting, resume := make(chan struct{}), make(chan struct{})
+				pilot := &auto.Pilot{Text: slices.Clone(tc.keys)}
+				pilot.OnGetKey = func(p *auto.Pilot) error {
+					if len(p.Text) == len(tc.keys) {
+						close(waiting)
+						<-resume
+					}
+					return nil
+				}
+				ed := NewReadlineEditor(ReadlineConfig{Writer: io.Discard, Tty: pilot})
+				defer ed.Close()
+				release := sync.OnceFunc(func() { close(resume) })
+				editor := &promptEditor{read: func(ctx context.Context, prompt string) (string, error) {
+					select {
+					case <-waiting:
+						release()
+					default:
+					}
+					return ed.ReadLine(ctx, prompt)
+				}}
+				ui := New(Config{Editor: editor, HasModel: true, Stdout: io.Discard, Stderr: io.Discard})
+				defer ui.Close()
+				turn, finish := ui.InterruptController().BeginExecution(t.Context(), nil)
+				tool, cancel := context.WithTimeout(turn, time.Second)
+				defer cancel()
+				done := make(chan error, 1)
+				go func() {
+					_, _, err := ui.PromptAnswer(tool, "doro", 2, "first?", false)
+					done <- err
+				}()
+				<-waiting
+				interrupt := slices.Contains(tc.keys, keys.CtrlC)
+				if interrupt {
+					<-tool.Done()
+				} else {
+					cancel()
+				}
+				var got string
+				var err error
+				var wantHistory []string
+				if tc.confirm {
+					got, err = ui.PromptConfirmation(turn, "Allow the next call?")
+					if interrupt {
+						if got != "" || !errors.Is(err, ErrInterrupted) || !errors.Is(turn.Err(), context.Canceled) {
+							t.Fatalf("confirmation = %q, %v, turn = %v", got, err, turn.Err())
+						}
+						time.Sleep(time.Second)
+						if out := finish(); !out.SoftInterrupted || out.HardDestroyed || len(editor.history) != 0 {
+							t.Fatalf("interrupt = %+v, history = %q", out, editor.history)
+						}
+					}
+				}
+				finish()
+				// An interrupted confirmation must leave the next command intact.
+				if !tc.confirm || interrupt {
+					got, _, err = ui.readSubmission(t.Context(), 0)
+					wantHistory = []string{tc.want}
+				}
+				if old := <-done; !errors.Is(old, context.Canceled) {
+					t.Fatalf("expired read: %v", old)
+				}
+				if err != nil || got != tc.want || !slices.Equal(editor.history, wantHistory) || len(pilot.Text) != 0 {
+					t.Fatalf("got %q err=%v; history=%q, remaining=%q", got, err, editor.history, pilot.Text)
+				}
+			})
+		})
+	}
+}
+
+func TestPromptSupersededDraftCannotLeakSuffix(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		suffix           []string
+		between, confirm bool
+	}{
+		{"between keys to approval", []string{"yes"}, true, true},
+		{"between keys to JS", []string{"exit(7)"}, true, false},
+		{"delete in draft", []string{keys.CtrlD, "yes"}, false, true},
+		{"toggle in draft", []string{keys.CtrlUnderbar, "yes"}, false, true},
+		{"delete during discard", []string{"x", keys.CtrlD, "exit(7)"}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			waiting, resume := make(chan struct{}), make(chan struct{})
+			pause := sync.OnceFunc(func() { close(waiting); <-resume })
+			want := "42"
+			if tc.confirm {
+				want = "n"
+			}
+			pilot := &auto.Pilot{Text: slices.Concat([]string{"draft"}, tc.suffix, []string{keys.Enter, want, keys.Enter})}
+			ed := NewReadlineEditor(ReadlineConfig{Writer: io.Discard, Tty: pilot})
+			defer ed.Close()
+			if tc.between {
+				ed.editor.AfterCommand = func(*readline.Buffer) { pause() }
+			} else {
+				pilot.OnGetKey = func(p *auto.Pilot) error {
+					if p.Text[0] != "draft" {
+						pause()
+					}
+					return nil
+				}
+			}
+			editor := &promptEditor{read: func(ctx context.Context, prompt string) (string, error) {
+				select {
+				case <-waiting:
+					close(resume)
+				default:
+				}
+				return ed.ReadLine(ctx, prompt)
+			}}
+			ui := New(Config{Editor: editor, Stdout: io.Discard, Stderr: io.Discard, HasModel: true})
+			defer ui.Close()
+			turn, finish := ui.interrupts.BeginExecution(t.Context(), nil)
+			defer finish()
+			tool, cancel := context.WithCancel(turn)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { _, err := ui.PromptAsk(tool, 2, "first?", false); done <- err }()
+			<-waiting
+			cancel()
+			var got string
+			var err error
+			var history []string
+			if tc.confirm {
+				got, err = ui.PromptConfirmation(turn, "Allow?")
+			} else {
+				finish()
+				got, _, err = ui.readSubmission(t.Context(), 0)
+				history = []string{want}
+			}
+			if old := <-done; !errors.Is(old, context.Canceled) {
+				t.Fatalf("expired read: %v", old)
+			}
+			if err != nil || got != want || len(pilot.Text) != 0 || !slices.Equal(editor.history, history) || ui.inputMode != jsInput {
+				t.Fatalf("got=%q, err=%v, remaining=%q, history=%q, mode=%s", got, err, pilot.Text, editor.history, ui.inputMode)
 			}
 		})
 	}

@@ -110,24 +110,21 @@ func TestInputModeReadline(t *testing.T) {
 // Exercise both method promotion and a decorator exposing only LineEditor.
 func TestInputModeWrappedEditorHistory(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		wrap     func(*ReadlineEditor) LineEditor
-		aiRecall bool
+		name string
+		wrap func(*ReadlineEditor) LineEditor
 	}{
-		{"embedded", func(ed *ReadlineEditor) LineEditor { return struct{ *ReadlineEditor }{ed} }, true},
-		{"generic", func(ed *ReadlineEditor) LineEditor { return struct{ LineEditor }{ed} }, false},
+		{"embedded", func(ed *ReadlineEditor) LineEditor { return struct{ *ReadlineEditor }{ed} }},
+		{"generic", func(ed *ReadlineEditor) LineEditor { return struct{ LineEditor }{ed} }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			keysIn := []string{
+			pilot := &auto.Pilot{Text: []string{
 				"40 + 2", keys.Enter,
-				".mode ai", keys.Enter, "exit(7)", keys.Enter,
-			}
-			if tc.aiRecall {
-				keysIn = append(keysIn, keys.Up, keys.Enter, keys.CtrlUnderbar)
-			} else {
-				keysIn = append(keysIn, ".mode js", keys.Enter)
-			}
-			pilot := &auto.Pilot{Text: append(keysIn, keys.Up, keys.Enter)}
+				".mode ai", keys.Enter,
+				keys.Up, keys.Enter, // no AI history yet, must not recall JS
+				"exit(7)", keys.Enter,
+				keys.Up, keys.Enter,
+				keys.CtrlUnderbar, keys.Up, keys.Enter,
+			}}
 			ed := NewReadlineEditor(ReadlineConfig{Writer: io.Discard, Tty: pilot})
 			defer ed.Close()
 			ui := New(Config{Editor: tc.wrap(ed), Stdout: io.Discard, Stderr: io.Discard, HasModel: true})
@@ -140,11 +137,9 @@ func TestInputModeWrappedEditorHistory(t *testing.T) {
 			if err != nil || got != "// exit(7)" {
 				t.Fatalf("AI reply = %q, %v", got, err)
 			}
-			if tc.aiRecall {
-				got, cls, err := ui.readSubmission(t.Context(), 0)
-				if err != nil || got != "// exit(7)" || cls.CommentText != "exit(7)" {
-					t.Fatalf("AI recall = %q, %+v, %v", got, cls, err)
-				}
+			got, cls, err := ui.readSubmission(t.Context(), 0)
+			if err != nil || got != "// exit(7)" || cls.CommentText != "exit(7)" {
+				t.Fatalf("AI recall = %q, %+v, %v", got, cls, err)
 			}
 			code, cls, err := ui.readSubmission(t.Context(), 0)
 			if err != nil || code != "40 + 2" || cls.Kind != InputCode || len(pilot.Text) != 0 {
@@ -154,6 +149,43 @@ func TestInputModeWrappedEditorHistory(t *testing.T) {
 				t.Fatalf("executable history = %q", got)
 			}
 		})
+	}
+}
+
+func TestInputModeConfirmationHistory(t *testing.T) {
+	pilot := &auto.Pilot{Text: []string{
+		"40 + 2", keys.Enter,
+		".mode ai", keys.Enter, "question", keys.Enter,
+		"y", keys.Enter, keys.Up, keys.Enter,
+		".mode js", keys.Enter, keys.Up, keys.Enter,
+		".mode ai", keys.Enter, keys.Up, keys.Enter,
+	}}
+	ed := NewReadlineEditor(ReadlineConfig{Writer: io.Discard, Tty: pilot})
+	defer ed.Close()
+	ui := New(Config{Editor: ed, Stdout: io.Discard, Stderr: io.Discard, HasModel: true})
+	defer ui.Close()
+
+	read := func(want string) {
+		t.Helper()
+		if got, _, err := ui.readSubmission(t.Context(), 0); err != nil || got != want {
+			t.Fatalf("submission = %q, %v, want %q", got, err, want)
+		}
+	}
+	confirm := func(want string) {
+		t.Helper()
+		if got, err := ui.PromptConfirmation(t.Context(), "Allow run_code?"); err != nil || got != want {
+			t.Fatalf("confirmation = %q, %v, want %q", got, err, want)
+		}
+	}
+	read("40 + 2")
+	read("// question")
+	confirm("y")
+	read("// question")
+	read("40 + 2")
+	confirm(".mode ai") // literal even when typed in JS mode
+	read("40 + 2")
+	if len(pilot.Text) != 0 || ed.aiHistory.Len() != 2 || !slices.Equal(ed.History(), []string{"40 + 2", "40 + 2", "40 + 2"}) {
+		t.Fatalf("remaining %q, AI entries %d, JS history %q", pilot.Text, ed.aiHistory.Len(), ed.History())
 	}
 }
 

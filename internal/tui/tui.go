@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/term"
@@ -116,7 +117,7 @@ type TUI struct {
 	interactive      bool
 	inputMode        inputMode
 	inputMu          sync.Mutex
-	promptGeneration uint64
+	promptGeneration atomic.Pointer[inputPrompt]
 	plain            bool
 	color            bool
 	ownedEd          bool
@@ -415,7 +416,10 @@ func (t *TUI) PromptAskFrom(ctx context.Context, fromActor string, floorDepth in
 
 // PromptAnswer keeps the original human text alongside its replay-safe JS.
 func (t *TUI) PromptAnswer(ctx context.Context, fromActor string, floorDepth int, question string, secret bool) (string, InputClassification, error) {
-	if err := ctx.Err(); err != nil {
+	// Register before displaying the question: the first keystroke after
+	// the announcement can still arrive at a detached readline.
+	p, err := t.beginPrompt(ctx, !secret)
+	if err != nil {
 		return "", InputClassification{}, err
 	}
 	floorDepth = max(1, floorDepth)
@@ -423,28 +427,35 @@ func (t *TUI) PromptAnswer(ctx context.Context, fromActor string, floorDepth int
 		return "", InputClassification{}, err
 	}
 	if secret {
-		raw, err := t.PromptAskInput(ctx, floorDepth, true)
-		return raw, InputClassification{}, err
+		raw, err := t.readSecretLine(ctx, t.renderer.FormatPrompt(t.actor, floorDepth))
+		t.inputMu.Lock()
+		defer t.inputMu.Unlock()
+		if err := t.promptErrorLocked(ctx, p, err); err != nil {
+			return "", InputClassification{}, err
+		}
+		return raw, InputClassification{}, nil
 	}
-	return t.readSubmission(ctx, floorDepth)
+	p.replyReady.Store(true)
+	return t.readPrompt(ctx, p, floorDepth)
 }
 
 // PromptConfirmation reads the CLI's y/n decision literally in either mode.
 func (t *TUI) PromptConfirmation(ctx context.Context, question string) (string, error) {
-	p, err := t.beginPrompt(ctx)
+	p, err := t.beginPrompt(ctx, false)
 	if err != nil {
 		return "", err
 	}
 	if err := t.announceAsk("doro", 1, question, false); err != nil {
 		return "", err
 	}
-	raw, _, err := inputMode("").collect(ctx, t.editor, t.renderer.FormatPrompt(t.actor, 1), t.renderer.FormatContPrompt(t.actor, 1))
+	input := lineInput{prompt: p}
+	raw, _, err := input.collect(ctx, t.editor, t.renderer.FormatPrompt(t.actor, 1), t.renderer.FormatContPrompt(t.actor, 1))
 	t.inputMu.Lock()
 	defer t.inputMu.Unlock()
 	if err := t.promptErrorLocked(ctx, p, err); err != nil {
 		return "", err
 	}
-	inputMode("").remember(t.editor, raw)
+	// Authorization decisions are neither JS submissions nor AI questions.
 	return raw, nil
 }
 
@@ -470,23 +481,7 @@ func (t *TUI) announceAsk(fromActor string, floorDepth int, question string, sec
 // InterruptController so the root turn is soft-interrupted rather than throwing a
 // catchable error inside the asking Agent.
 func (t *TUI) PromptAskInput(ctx context.Context, floorDepth int, secret bool) (string, error) {
-	if floorDepth < 1 {
-		floorDepth = 1
-	}
-	if secret {
-		p, err := t.beginPrompt(ctx)
-		if err != nil {
-			return "", err
-		}
-		raw, err := t.readSecretLine(ctx, t.renderer.FormatPrompt(t.actor, floorDepth))
-		t.inputMu.Lock()
-		defer t.inputMu.Unlock()
-		if err := t.promptErrorLocked(ctx, p, err); err != nil {
-			return "", err
-		}
-		return raw, nil
-	}
-	raw, _, err := t.readSubmission(ctx, floorDepth)
+	raw, _, err := t.PromptAnswer(ctx, "", floorDepth, "", secret)
 	return raw, err
 }
 

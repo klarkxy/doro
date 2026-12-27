@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync/atomic"
 )
 
 // The zero value keeps stream input and confirmation prompts on the original JS
@@ -57,25 +58,35 @@ func (m inputMode) prepare(text string) (string, InputClassification) {
 	}
 }
 
-// A decorator embedding *ReadlineEditor inherits both capabilities. Editors
-// exposing only LineEditor can switch by command but have no safe AI history.
-type modeEditor interface {
-	readLine(ctx context.Context, prompt string, mode inputMode, first bool) (string, error)
-	addHistory(entry string, mode inputMode)
+// Pass editing options through ReadLine so a decorator that exposes only
+// LineEditor still uses the right history and key bindings. The underlying
+// readline registers its AI history sink during this synchronous read.
+type lineInputKey struct{}
+
+type lineInput struct {
+	prompt   *inputPrompt
+	mode     inputMode
+	first    bool
+	literal  bool // Pasted or recalled text must not become a mode command.
+	readline *ReadlineEditor
 }
 
 // readInput returns either one complete submission or a mode change. Mode
 // commands are recognized only on the first line and never enter history.
 func (m inputMode) readInput(ctx context.Context, ed LineEditor, primary, cont string) (text string, switchTo inputMode, err error) {
-	text, switchTo, err = m.collect(ctx, ed, primary, cont)
+	input := lineInput{mode: m}
+	text, switchTo, err = input.collect(ctx, ed, primary, cont)
 	if err == nil && ctx.Err() == nil {
-		m.remember(ed, text)
+		input.remember(ed, text)
 	}
 	return
 }
 
-func (m inputMode) collect(ctx context.Context, ed LineEditor, primary, cont string) (text string, switchTo inputMode, err error) {
-	interactive, _ := ed.(modeEditor)
+func (input *lineInput) collect(ctx context.Context, ed LineEditor, primary, cont string) (text string, switchTo inputMode, err error) {
+	m := input.mode
+	if m != "" || input.prompt != nil {
+		ctx = context.WithValue(ctx, lineInputKey{}, input)
+	}
 	var buf strings.Builder
 	for first := true; ; first = false {
 		if err := ctx.Err(); err != nil {
@@ -86,12 +97,8 @@ func (m inputMode) collect(ctx context.Context, ed LineEditor, primary, cont str
 			prompt = cont
 		}
 
-		var line string
-		if interactive != nil && m != "" {
-			line, err = interactive.readLine(ctx, prompt, m, first)
-		} else {
-			line, err = ed.ReadLine(ctx, prompt)
-		}
+		input.first, input.literal = first, false
+		line, err := ed.ReadLine(ctx, prompt)
 		if err != nil {
 			if errors.Is(err, io.EOF) && !first && strings.TrimSpace(buf.String()) != "" {
 				break
@@ -99,7 +106,7 @@ func (m inputMode) collect(ctx context.Context, ed LineEditor, primary, cont str
 			return "", "", err
 		}
 		if first {
-			if next := m.command(line); next != "" {
+			if next := m.command(line); !input.literal && next != "" {
 				return "", next, nil
 			}
 			if strings.TrimSpace(line) == "" {
@@ -118,13 +125,13 @@ func (m inputMode) collect(ctx context.Context, ed LineEditor, primary, cont str
 	return buf.String(), "", nil
 }
 
-func (m inputMode) remember(ed LineEditor, text string) {
+func (input *lineInput) remember(ed LineEditor, text string) {
 	if strings.TrimSpace(text) == "" {
 		return
 	}
-	if m == aiInput {
-		if interactive, ok := ed.(modeEditor); ok {
-			interactive.addHistory(text, m)
+	if input.mode == aiInput {
+		if input.readline != nil {
+			input.readline.addHistory(text, aiInput)
 		}
 		return
 	}
@@ -134,28 +141,44 @@ func (m inputMode) remember(ed LineEditor, text string) {
 // Supersession cancels one read, not the window's root context.
 var errPromptSuperseded = fmt.Errorf("tui: prompt superseded: %w", context.Canceled)
 
+// Each new prompt has a distinct identity. Readline checks it atomically
+// while holding the editor lock, since history takes inputMu before that lock.
 type inputPrompt struct {
-	generation uint64
-	mode       inputMode
-	turn       <-chan struct{}
+	owner *TUI
+	mode  inputMode
+	turn  <-chan struct{}
+
+	// A retry can receive Ctrl+/ while its question is being printed.
+	// Only after announcement may it inherit a text key.
+	reply      bool
+	done       <-chan struct{}
+	replyReady atomic.Bool
+
+	// A physical interrupt cancels its turn immediately. This flag lets
+	// the current prompt report it even if cancellation ends the read.
+	interrupted atomic.Bool
 }
 
-func (t *TUI) beginPrompt(ctx context.Context) (inputPrompt, error) {
+func (t *TUI) beginPrompt(ctx context.Context, reply bool) (*inputPrompt, error) {
 	t.inputMu.Lock()
 	defer t.inputMu.Unlock()
 	// BorrowFloor can detach a callback before it reaches the editor.
 	if err := ctx.Err(); err != nil {
-		return inputPrompt{}, err
+		return nil, err
 	}
-	t.promptGeneration++
-	return inputPrompt{generation: t.promptGeneration, mode: t.inputMode, turn: t.interrupts.currentTurn()}, nil
+	p := &inputPrompt{owner: t, mode: t.inputMode, turn: t.interrupts.currentTurn(), reply: reply, done: ctx.Done()}
+	t.promptGeneration.Store(p)
+	return p, nil
 }
 
 // Called under inputMu before applying a read to history, mode or the turn.
 // An expired tool can still own the terminal while its Agent turn is live.
-func (t *TUI) promptErrorLocked(ctx context.Context, p inputPrompt, err error) error {
-	if p.generation != t.promptGeneration {
+func (t *TUI) promptErrorLocked(ctx context.Context, p *inputPrompt, err error) error {
+	if t.promptGeneration.Load() != p {
 		return errPromptSuperseded
+	}
+	if p.interrupted.Load() {
+		err = ErrInterrupted
 	}
 	if errors.Is(err, ErrInterrupted) && p.turn != nil {
 		if t.interrupts.softInterruptTurn(p.turn) != InterruptSoft {
@@ -170,12 +193,16 @@ func (t *TUI) promptErrorLocked(ctx context.Context, p inputPrompt, err error) e
 	return err
 }
 
-// readSubmission is shared by the top-level prompt and user.ask replies.
 func (t *TUI) readSubmission(ctx context.Context, depth int) (string, InputClassification, error) {
-	p, err := t.beginPrompt(ctx)
+	p, err := t.beginPrompt(ctx, false)
 	if err != nil {
 		return "", InputClassification{}, err
 	}
+	return t.readPrompt(ctx, p, depth)
+}
+
+// readPrompt is shared by the top-level prompt and user.ask replies.
+func (t *TUI) readPrompt(ctx context.Context, p *inputPrompt, depth int) (string, InputClassification, error) {
 	for {
 		label := t.actor
 		if p.mode != "" {
@@ -184,7 +211,8 @@ func (t *TUI) readSubmission(ctx context.Context, depth int) (string, InputClass
 		theme, _, _, _, _, _, _ := t.renderer.snapshot()
 		primary := FormatPromptForRole(label, depth, true, theme)
 		cont := FormatContPrompt(label, depth, theme)
-		text, next, err := p.mode.collect(ctx, t.editor, primary, cont)
+		input := lineInput{mode: p.mode, prompt: p}
+		text, next, err := input.collect(ctx, t.editor, primary, cont)
 		code, cls := p.mode.prepare(text)
 
 		t.inputMu.Lock()
@@ -194,7 +222,7 @@ func (t *TUI) readSubmission(ctx context.Context, depth int) (string, InputClass
 		}
 		switch {
 		case next == "":
-			p.mode.remember(t.editor, text)
+			input.remember(t.editor, text)
 			t.inputMu.Unlock()
 			if p.mode == aiInput && cls.Kind == InputEmpty {
 				continue

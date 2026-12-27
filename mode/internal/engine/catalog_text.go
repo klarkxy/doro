@@ -53,6 +53,15 @@ func (r *Runtime) helpText(raw string) string {
 	return text
 }
 
+// VisibleModuleName keeps ordinary module lookup independent of search IDs.
+// Bound the work passed to the synchronous redactor as for other help text.
+func VisibleModuleName(name string, redact func(string) string) bool {
+	if redact != nil && len(name) > maxHelpBytes+previewRedactSlackBytes {
+		return false
+	}
+	return modules.ValidCatalogName(name) && (redact == nil || redact(name) == name)
+}
+
 func (r *Runtime) publicName(name string) bool {
 	return len(name) <= 384 && utf8.ValidString(name) && (r.redact == nil || r.redact(name) == name)
 }

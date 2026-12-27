@@ -17,11 +17,14 @@ type windowCatalog struct {
 func newWindowCatalog(opts mode.Options) windowCatalog {
 	entries := slices.DeleteFunc(mode.ModuleCandidates(opts.Modules), func(info mode.ModuleInfo) bool {
 		return info.Name == internalWindowModuleName || info.Name == internalWindowDoroModuleName ||
-			opts.Redact != nil && opts.Redact(info.Name) != info.Name
+			!mode.VisibleModuleName(info.Name, opts.Redact)
 	})
 	catalog := windowCatalog{entries: entries}
 	for _, info := range entries {
-		if info.Kind == "native" && mode.HasNative(opts.Modules, info.Name) {
+		if info.Kind != "native" {
+			continue
+		}
+		if _, visible := mode.VisibleModuleID(info, opts.Redact); visible && mode.HasNative(opts.Modules, info.Name) {
 			catalog.native = append(catalog.native, info.Name)
 		}
 	}

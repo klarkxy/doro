@@ -49,7 +49,7 @@ func parseCatalogCursor(raw string) (catalogCursor, bool) {
 // no foreground scope (e.g. a timer), but must still enforce its budget.
 type catalogIndex struct {
 	items      []modules.Capability
-	seen       map[string]struct{}
+	seen       map[string]int // zero until an oversized provider has already ranked the hit
 	scope      *evalScope
 	start      catalogCursor
 	query      string
@@ -78,7 +78,8 @@ func useNativeDescription(reg modules.Registry) bool {
 func Capabilities(reg modules.Registry) []modules.Capability {
 	c := catalogIndex{nativeDoc: useNativeDescription(reg)}
 	c.collect(func(name string) (*modules.NativeModule, bool) {
-		return modules.LookupCatalogNative(reg, name)
+		mod, ok := modules.LookupCatalogNative(reg, name)
+		return mod, ok && mod != nil
 	}, snapshotAvailableModules(reg))
 	slices.SortFunc(c.items, func(a, b modules.Capability) int {
 		return strings.Compare(a.ID, b.ID)
@@ -173,8 +174,10 @@ func (m *moduleLoader) visibleModules(yield func(modules.ModuleInfo, *modules.Na
 		if i > 0 && infos[i-1].Name == item.Name {
 			continue // both public candidates were resolved together
 		}
-		if info, mod, ok := m.catalogModule(item.Name); ok && !yield(info, mod) {
-			return
+		if info, mod, ok := m.catalogModule(item.Name); ok {
+			if _, visible := VisibleModuleID(info, m.rt.redact); visible && !yield(info, mod) {
+				return
+			}
 		}
 	}
 }
@@ -253,8 +256,10 @@ func sortedRegistryInfos(reg modules.Registry, infos []modules.ModuleInfo) []mod
 // native lookup. A private native shadows the package but stays unlisted.
 func resolveCatalogCandidate(infos []modules.ModuleInfo, i int, lookup func(string) (*modules.NativeModule, bool)) (modules.ModuleInfo, *modules.NativeModule, bool) {
 	info := infos[i]
-	if mod, ok := lookup(info.Name); ok && mod != nil {
-		return info, mod, info.Kind == "native"
+	// A cached top-level native can still occupy this name after its
+	// public metadata was withdrawn. No package is reachable in that VM.
+	if mod, occupied := lookup(info.Name); occupied {
+		return info, mod, mod != nil && info.Kind == "native"
 	}
 	if info.Kind == "native" && i+1 < len(infos) && infos[i+1].Name == info.Name {
 		info = infos[i+1]
@@ -278,14 +283,15 @@ func (m *moduleLoader) catalogNative(name string) (*modules.NativeModule, bool) 
 		// Its startup list is an upper bound, not a permanent grant.
 		if _, static := m.reg.(*modules.StaticRegistry); !static {
 			if live, ok := modules.LookupCatalogNative(m.reg, name); !ok || live == nil {
-				return nil, false
+				return nil, m.resolvedIDs[resolveKey{spec: name}] == entry.id
 			}
 		}
 		// Reuse the registration that created this instance, including its
 		// live Discover callback. Do not inspect mutable JavaScript exports.
 		return entry.native, true
 	}
-	return modules.LookupCatalogNative(m.reg, name)
+	mod, ok := modules.LookupCatalogNative(m.reg, name)
+	return mod, ok && mod != nil
 }
 
 func jsStringLiteral(s string) string {
@@ -318,7 +324,7 @@ func (c *catalogIndex) add(module string, op modules.Operation) {
 	}
 }
 
-func (c *catalogIndex) candidate(module string, op modules.Operation) (modules.Capability, bool) {
+func (c *catalogIndex) identify(module string, op modules.Operation) (modules.Capability, bool) {
 	item := modules.Capability{Module: module, Operation: op}
 	if c.bounded && !item.FitsWindowLimits() {
 		c.partial = true
@@ -340,13 +346,22 @@ func (c *catalogIndex) candidate(module string, op modules.Operation) (modules.C
 		c.redact(id) != id || c.redact(op.Status) != op.Status) {
 		return modules.Capability{}, false
 	}
+	item.ID = id
+	return item, true
+}
+
+func (c *catalogIndex) candidate(module string, op modules.Operation) (modules.Capability, bool) {
+	item, ok := c.identify(module, op)
+	if !ok {
+		return modules.Capability{}, false
+	}
 	if c.seen != nil {
-		if _, exists := c.seen[id]; exists {
+		if _, exists := c.seen[item.ID]; exists {
 			return modules.Capability{}, false
 		}
-		c.seen[id] = struct{}{}
+		c.seen[item.ID] = 0
 	}
-	item.ID, item.Operation = id, c.metadata(op)
+	item.Operation = c.metadata(op)
 	return item, true
 }
 
@@ -392,7 +407,7 @@ func (c *catalogIndex) collect(lookup func(string) (*modules.NativeModule, bool)
 	if c.scope.catalogCanceled() {
 		return
 	}
-	c.seen = make(map[string]struct{})
+	c.seen = make(map[string]int)
 	if c.start.phase == "" {
 		for name, summary := range defaultWindowBuiltins {
 			c.add("", modules.Operation{Source: "builtin", Name: name, Summary: summary, Status: "available"})
@@ -409,7 +424,7 @@ func (c *catalogIndex) collect(lookup func(string) (*modules.NativeModule, bool)
 		if c.stop(i, "module", 0) {
 			return
 		}
-		if (c.bounded && len(name) > 384) || !utf8.ValidString(name) || strings.Contains(name, ":") || !modules.ValidCatalogName(name) {
+		if (c.bounded && len(name) > 384) || !modules.ValidCatalogName(name) {
 			c.partial = true
 			continue
 		}

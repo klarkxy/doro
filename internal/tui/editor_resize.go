@@ -12,7 +12,6 @@ import (
 
 	"github.com/clipperhouse/uax29/v2/graphemes"
 	"github.com/nyaosorg/go-readline-ny"
-	"github.com/nyaosorg/go-readline-ny/keys"
 	"github.com/nyaosorg/go-readline-ny/moji"
 	"github.com/nyaosorg/go-ttyadapter"
 )
@@ -181,9 +180,13 @@ func (t *promptTTY) GetKey() (string, error) {
 	t.mu.Unlock()
 
 	key, err := t.Tty.GetKey()
-	// A quoted insert consumes exactly one more key. Wait for it here
-	// while resize can still repaint the original line without deadlock.
-	if err == nil && (key == keys.CtrlV || key == keys.CtrlQ) {
+	// Only the effective quoted-insert binding consumes another key. Wait
+	// here so resize can still repaint before readline locks the command.
+	var cmd readline.Command
+	if err == nil && t.buffer != nil {
+		cmd = t.buffer.LookupCommand(key)
+	}
+	if cmd == readline.CmdQuotedInsert {
 		t.quoted = &quotedKey{}
 		t.quoted.key, t.quoted.err = t.Tty.GetKey()
 	}
@@ -191,8 +194,8 @@ func (t *promptTTY) GetKey() (string, error) {
 	t.waiting = false
 	t.mu.Unlock()
 
-	if b := t.buffer; b != nil && err == nil {
-		switch cmd := b.LookupCommand(key); cmd {
+	if b := t.buffer; cmd != nil {
+		switch cmd {
 		case readline.CmdForwardChar, readline.CmdForwardCharOrAcceptPredict:
 			// ForwardChar drops at most two cells. Bring the entire next
 			// cell into view before the command writes directly.

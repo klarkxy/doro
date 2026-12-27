@@ -434,9 +434,22 @@ func TestReadlineHistoryFitsBeforeFirstPaint(t *testing.T) {
 	}
 }
 
+func TestReadlineReboundQuoteKeys(t *testing.T) {
+	for _, key := range []string{keys.CtrlV, keys.CtrlQ} {
+		p := &auto.Pilot{Text: []string{"ab", key, "x", keys.Enter}}
+		ed := NewReadlineEditor(ReadlineConfig{Writer: &bytes.Buffer{}, Tty: p})
+		ed.editor.BindKey(keys.Code(key), readline.CmdBeginningOfLine)
+		got, err := ed.ReadLine(t.Context(), "user > ")
+		ed.Close()
+		if err != nil || got != "xab" {
+			t.Errorf("rebound %q: got %q, err=%v, want xab", key, got, err)
+		}
+	}
+}
+
 func TestReadlineResizeWhileQuoting(t *testing.T) {
 	const input = "0123456789abcdef"
-	for _, quote := range []string{keys.CtrlV, keys.CtrlQ} {
+	for _, quote := range []string{keys.CtrlV, keys.CtrlQ, keys.CtrlX} {
 		var out bytes.Buffer
 		p := &resizePilot{}
 		p.Width, p.Text = 80, []string{input, keys.Home, quote, keys.CtrlW, keys.Enter}
@@ -445,6 +458,9 @@ func TestReadlineResizeWhileQuoting(t *testing.T) {
 			case keys.CtrlW:
 				out.Reset()
 				p.resize(5, 24)
+				if !strings.Contains(out.String(), "\x1b[1G") {
+					t.Errorf("binding %q did not redraw while awaiting the quoted key", quote)
+				}
 			case keys.Enter:
 				got := StripANSI(out.String())
 				if strings.Contains(got, input) || !strings.Contains(got, "^W01") {
@@ -454,6 +470,7 @@ func TestReadlineResizeWhileQuoting(t *testing.T) {
 			return nil
 		}
 		ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
+		ed.editor.BindKey(keys.CtrlX, readline.CmdQuotedInsert)
 		got, err := ed.ReadLine(t.Context(), "user > ")
 		ed.Close()
 		if err != nil || got != keys.CtrlW+input {

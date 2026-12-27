@@ -32,12 +32,6 @@ type cjsModule struct {
 	pins        map[string]string // used only after this instance is discarded
 }
 
-type resolveKey struct {
-	fromID      string
-	fromPkgRoot string
-	spec        string
-}
-
 // moduleLoader implements a per-Runtime (per-Session) controlled CommonJS loader
 // and cache. It is accessed exclusively on the Runtime's single event loop goroutine.
 type moduleLoader struct {

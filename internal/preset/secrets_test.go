@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/klarkxy/doro/mode"
 )
@@ -648,5 +649,86 @@ func main() {
 	lm := rLarge.Value.(map[string]any)
 	if lm["truncated"] != false || lm["len"] != int64(512*1024) {
 		t.Fatalf("expected 512 KiB untruncated stdout, got len=%v truncated=%v", lm["len"], lm["truncated"])
+	}
+}
+
+func TestSecretScrubberPreviewEdges(t *testing.T) {
+	const key = "fixture-secret"
+	s := NewSecretScrubber(key)
+	for split := 1; split < len(key); split++ {
+		pad := strings.Repeat("界😀", 20)
+		head, changed := s.RedactPreviewEdge("seen"+key+pad+key[:split], false)
+		tail, changedTail := s.RedactPreviewEdge(key[split:]+pad+key+"end", true)
+		if !changed || !changedTail || !utf8.ValidString(head+tail) ||
+			!strings.HasPrefix(head, "seen***") || !strings.HasSuffix(tail, "***end") ||
+			strings.Trim(strings.TrimPrefix(head, "seen***"), "界😀") != "" ||
+			strings.Trim(strings.TrimSuffix(tail, "***end"), "界😀") != "" {
+			t.Fatalf("split=%d: %q / %q", split, head, tail)
+		}
+	}
+}
+
+func TestPreviewEdgesWithoutTextOrScrubber(t *testing.T) {
+	var absent *SecretScrubber
+	enabled := NewSecretScrubber("fixture-secret")
+	for _, tail := range []bool{false, true} {
+		if got, masked := absent.RedactPreviewEdge("unchanged", tail); masked || got != "unchanged" {
+			t.Fatalf("nil scrubber: %q masked=%v", got, masked)
+		}
+		if got, masked := enabled.RedactPreviewEdge("", tail); masked || got != "" {
+			t.Fatalf("empty text: %q masked=%v", got, masked)
+		}
+	}
+}
+
+func TestPreviewEdgesRedactLiteralsFormedByMasks(t *testing.T) {
+	const inner = "synthetic-inner-value"
+	const outer = "abcd***efgh"
+	s := NewSecretScrubber(inner, outer)
+	field := "visible-abcd" + inner + "efgh-end"
+	want := s.Redact(field)
+	if want != "visible-***-end" {
+		t.Fatal(want)
+	}
+	guard := strings.Repeat(".", s.MaxSecretLen()-1)
+	for _, tail := range []bool{false, true} {
+		text := field + guard
+		if tail {
+			text = guard + field
+		}
+		if got, masked := s.RedactPreviewEdge(text, tail); !masked || got != want {
+			t.Fatalf("tail=%t got %q masked=%t, want %q", tail, got, masked, want)
+		}
+	}
+}
+
+func TestOverlappingPreviewKeepsAdjacentMasks(t *testing.T) {
+	const a, b = "synthetic-A", "synthetic-B"
+	s := NewSecretScrubber(a, b)
+	const text = "start-" + a + b + "-end"
+	want := s.Redact(text)
+	if got := s.RedactOverlapping(text); got != want {
+		t.Fatalf("adjacent masks: got %q, want %q", got, want)
+	}
+	guard := strings.Repeat(".", s.MaxSecretLen()-1)
+	if got, changed := s.RedactPreviewEdge(guard+text, true); !changed || got != want {
+		t.Fatalf("adjacent masks in suffix: got %q changed=%v, want %q", got, changed, want)
+	}
+}
+
+func TestPreviewBoundsDeepMaskCascades(t *testing.T) {
+	s := NewSecretScrubber("synthetic-key", "***aaaaa")
+	if got := s.RedactOverlapping("synthetic-key" + strings.Repeat("a", 50000)); got != SecretMask {
+		t.Fatalf("deep cascade left %d bytes", len(got))
+	}
+}
+
+func BenchmarkRedactSparseField(b *testing.B) {
+	const key = "synthetic-key"
+	s := NewSecretScrubber(key, "unmatched-key")
+	text := key + strings.Repeat("x", 1<<20)
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = s.RedactOverlapping(text)
 	}
 }

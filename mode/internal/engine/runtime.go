@@ -107,6 +107,7 @@ type ExecResult struct {
 	SourceWarningsDropped int
 	TurnSeq               int64
 	ResultRef             string // successfully recorded live history binding, if any
+	Coverage              PreviewCoverage
 	HasResult             bool
 	Value                 any
 	Preview               bool
@@ -168,6 +169,12 @@ type RuntimeOptions struct {
 	// from Eval. Zero uses DefaultMaxResultBytes (64 KiB).
 	MaxResultBytes int
 
+	// SamplePreviews opts into head/tail samples and JS coverage metadata.
+	SamplePreviews bool
+
+	// RedactPreviewEdge also protects partial matches at a raw window cut.
+	RedactPreviewEdge func(text string, tail bool) (safe string, redacted bool)
+
 	// MaxCallStackSize bounds maximum JS function call depth per runtime.
 	// Zero or negative values use DefaultMaxCallStackSize (1024).
 	MaxCallStackSize int
@@ -225,8 +232,11 @@ type Runtime struct {
 	hostStringType   reflect.Type
 	mapProto         *goja.Object
 	setProto         *goja.Object
+	mapSize          goja.Callable
+	setSize          goja.Callable
 	mapForEach       goja.Callable
 	setForEach       goja.Callable
+	regexpParts      goja.Callable
 	dateToISO        goja.Callable
 	jsonParseFn      goja.Callable
 	goErrorCtor      goja.Value
@@ -264,9 +274,12 @@ type Runtime struct {
 	onTimerError         func(*EvalError)
 	onUnhandledRejection func(PromiseRejectionEvent)
 	redact               func(string) string
+	redactPreviewEdge    func(string, bool) (string, bool)
+	lastPreviewLength    importedPreviewLength
 
 	inputLimits     InputLimits
 	maxResultBytes  int
+	samplePreviews  bool
 	interruptGrace  time.Duration
 	baseCtx         context.Context
 	baseCancel      context.CancelFunc
@@ -300,6 +313,8 @@ const slotBootstrapJS = `(function(takePendingErr, trackSettlement, subscribe) {
   const defineProp = Object.defineProperty;
   const tryDefineProp = Reflect.defineProperty;
   const getOwnDesc = Object.getOwnPropertyDescriptor;
+  const objectProto = Object.prototype;
+  const getPrototypeOf = Object.getPrototypeOf;
   const getOwnNames = Object.getOwnPropertyNames;
   const uncurryThis = Function.prototype.bind.bind(Function.prototype.call);
   const hasOwn = uncurryThis(Object.prototype.hasOwnProperty);
@@ -509,6 +524,24 @@ const slotBootstrapJS = `(function(takePendingErr, trackSettlement, subscribe) {
       return obj[key]; // A setter-only accessor also yields undefined.
     }
   }
+  // RegExp.prototype.toString and .flags both consult configurable
+  // properties. Capture the individual intrinsic readers once instead.
+  const reSource = uncurryThis(lookupGetter(RegExp.prototype, "source"));
+  const reFlags = ["global", "ignoreCase", "multiline", "dotAll", "unicode", "sticky"];
+  // Avoid an extra callback frame during low-stack initialization.
+  for (let i = 0; i < reFlags.length; i++) {
+    reFlags[i] = uncurryThis(lookupGetter(RegExp.prototype, reFlags[i]));
+  }
+  function regexpParts(obj) {
+    const parts = createObj(null);
+    parts.source = reSource(obj);
+    let flags = "";
+    for (let i = 0; i < reFlags.length; i++) {
+      if (reFlags[i](obj)) flags += "gimsuy"[i];
+    }
+    parts.flags = flags;
+    return parts;
+  }
   function safeGetOwnDesc(obj, key) {
     // Goja builds descriptors by assignment, which can call prototype
     // setters. Check ownership first so neither lookup walks a proxy prototype.
@@ -518,7 +551,31 @@ const slotBootstrapJS = `(function(takePendingErr, trackSettlement, subscribe) {
     out.getter = lookupGetter(obj, key);
     out.setter = lookupSetter(obj, key);
     out.isAccessor = out.getter !== undefined || out.setter !== undefined;
-    if (!out.isAccessor) out.value = obj[key];
+    if (!out.isAccessor) {
+      const value = obj[key];
+      // Comparing a Goja concatenation by value can flatten the entire
+      // string before the preview has had a chance to inspect its length.
+      if (typeof value === "undefined") {
+        // Legacy lookups cannot distinguish an empty accessor from data
+        // holding undefined. Goja assigns these six fields on a fresh
+        // ordinary object. Never let a prototype hook intercept a write.
+        if (getPrototypeOf(objectProto) !== null ||
+            lookupSetter(objectProto, "get") || lookupSetter(objectProto, "set") ||
+            lookupSetter(objectProto, "value") || lookupSetter(objectProto, "writable") ||
+            lookupSetter(objectProto, "enumerable") || lookupSetter(objectProto, "configurable")) {
+          out.unreadable = true;
+          return out;
+        }
+        const desc = getOwnDesc(obj, key);
+        out.isAccessor = hasOwn(desc, "get") || hasOwn(desc, "set");
+        // Read-only inherited fields may suppress descriptor assignments.
+        if (!out.isAccessor && !hasOwn(desc, "value") && !hasOwn(desc, "writable")) {
+          out.unreadable = true;
+          return out;
+        }
+      }
+      if (!out.isAccessor) out.value = value;
+    }
     return out;
   }
   function safeOwnNames(obj, limit) {
@@ -566,6 +623,9 @@ const slotBootstrapJS = `(function(takePendingErr, trackSettlement, subscribe) {
     autoUnderscore: autoUnderscore,
     recordError: recordError,
     listHistory: listHistory,
+    regexpParts: regexpParts,
+    mapSize: lookupGetter(Map.prototype, "size"),
+    setSize: lookupGetter(Set.prototype, "size"),
     safeGetOwnDesc: safeGetOwnDesc,
     safeOwnMember: safeOwnMember,
     safeOwnNames: safeOwnNames,
@@ -630,6 +690,8 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		rejectionTracker:     make(map[*goja.Promise]PromiseRejectionEvent),
 		inputLimits:          opts.InputLimits.normalize(),
 		maxResultBytes:       normalizeMaxResultBytes(opts.MaxResultBytes),
+		samplePreviews:       opts.SamplePreviews,
+		redactPreviewEdge:    opts.RedactPreviewEdge,
 		interruptGrace:       grace,
 		baseCtx:              baseCtx,
 		baseCancel:           baseCancel,
@@ -836,6 +898,9 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 				r.safeOwnNamesFn = fn
 			}
 		}
+		r.regexpParts, _ = goja.AssertFunction(obj.Get("regexpParts"))
+		r.mapSize, _ = goja.AssertFunction(obj.Get("mapSize"))
+		r.setSize, _ = goja.AssertFunction(obj.Get("setSize"))
 		r.wrapRequire, _ = goja.AssertFunction(obj.Get("wrapRequire"))
 		r.getRequireDoc, _ = goja.AssertFunction(obj.Get("getRequireDoc"))
 		r.setRequireDoc, _ = goja.AssertFunction(obj.Get("setRequireDoc"))
@@ -1010,6 +1075,11 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 	r.registerScope(scope)
 	r.loop.EnterScope(scopeID)
 	defer func() {
+		// Failed, interrupted and exiting turns bypass sendResult but may
+		// already have dropped the last import from all JS bindings.
+		if r.samplePreviews && (err != nil || result.ExitRequested) {
+			r.loop.RunOnLoop(func(*goja.Runtime) { r.lastPreviewLength = importedPreviewLength{} })
+		}
 		scope.takeSourceWarnings(&result)
 		r.loop.LeaveScope(scopeID)
 		r.unregisterScope(scopeID)
@@ -1250,6 +1320,13 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			res := r.buildResult(vm, v)
 			res.TurnSeq = seq
 			r.flushUnhandledRejections()
+			// A preview callback can cancel synchronously, before the
+			// watcher runs. Reject any later throw or rejection from a
+			// custom then() while the interrupt path takes ownership.
+			if r.samplePreviews && (r.closed.Load() || ctx.Err() != nil) {
+				scope.aborted.Store(true)
+				return
+			}
 			intMu.Lock()
 			if intTok != 0 || scope.aborted.Load() {
 				intMu.Unlock()
@@ -1261,6 +1338,9 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			if !opts.Internal && v != nil && (r.noResSym == nil || !v.SameAs(r.noResSym)) {
 				res.ResultRef = r.recordTurnResultOnLoop(vm, seq, v)
 				r.lastResultRef = res.ResultRef
+			}
+			if r.samplePreviews {
+				r.rememberPreviewLength(v, res)
 			}
 			sendOutcome(outcome{res: res})
 		}

@@ -242,6 +242,7 @@ func (r *hostSessionRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		}
 	}
 
+	out.ApplySourceWarnings(res)
 	if debuglog.Enabled && r.debugRec != nil {
 		r.recordExec(start, req, out, err)
 	}

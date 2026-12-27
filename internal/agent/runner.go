@@ -80,6 +80,19 @@ type ExecResult struct {
 	Error                   *ToolError
 	Unconfirmed             bool
 	CapabilityMissing       bool
+
+	// A source warning alone must not suppress the loop's cancellation notice.
+	sourceNoticeOnly bool
+}
+
+// ApplySourceWarnings carries host evidence into model feedback. The
+// existing preview guard also treats uncertain coverage as incomplete.
+func (r *ExecResult) ApplySourceWarnings(res mode.Result) {
+	if len(res.SourceWarnings) != 0 {
+		r.SourceTruncated = true
+		r.sourceNoticeOnly = r.Notice == ""
+		r.Notice = res.AppendSourceNotice(r.Notice)
+	}
 }
 
 // Runner abstracts the single code-execution window so callers can plug in a
@@ -242,5 +255,6 @@ func (r *SessionRunner) Execute(ctx context.Context, req ExecRequest) (ExecResul
 		}
 	}
 
+	out.ApplySourceWarnings(res)
 	return out, err
 }

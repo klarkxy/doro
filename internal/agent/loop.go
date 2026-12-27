@@ -1376,11 +1376,11 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 				}
 				sessClosed := execRes.SessionClosed || runnerClosed()
 				notice := execRes.Notice
-				if notice == "" {
+				if notice == "" || execRes.sourceNoticeOnly {
 					if sessClosed {
-						notice = "Execution interrupted; the JS window was destroyed and previous variables were lost."
+						notice = appendNotice("Execution interrupted; the JS window was destroyed and previous variables were lost.", notice)
 					} else {
-						notice = "Execution interrupted mid-turn; the JS window and variables were preserved, though partial state may have changed."
+						notice = appendNotice("Execution interrupted mid-turn; the JS window and variables were preserved, though partial state may have changed.", notice)
 					}
 				}
 				errObj := execRes.Error

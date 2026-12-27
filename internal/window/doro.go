@@ -939,6 +939,7 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 			LogsDropped:   res.LogsDropped,
 			Error:         exitErr,
 			ErrorMessage:  exitErr.Message,
+			Notice:        res.AppendSourceNotice(""),
 		})
 		r.mu.Lock()
 		if r.callTurnSeq == nil {
@@ -959,6 +960,8 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 			StatePartial:            res.StatePartial,
 			SessionClosed:           true,
 			Error:                   exitErr,
+			SourceTruncated:         len(res.SourceWarnings) > 0,
+			Notice:                  res.AppendSourceNotice(""),
 		}, mode.ErrClosed
 	}
 
@@ -1005,6 +1008,7 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		LogsTruncated:  res.LogsTruncated,
 		LogsDropped:    res.LogsDropped,
 		Error:          toolErr,
+		Notice:         res.AppendSourceNotice(""),
 	}
 	if toolErr != nil {
 		turn.ErrorMessage = toolErr.Message
@@ -1066,5 +1070,6 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		Notice:                  notice,
 		Error:                   toolErr,
 	}
+	out.ApplySourceWarnings(res)
 	return out, err
 }

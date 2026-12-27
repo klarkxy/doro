@@ -5,6 +5,9 @@ build from `5c40749`, plugin 0.1.0, Codex CLI 0.179.0 and Antigravity CLI
 (`agy`) 1.6.4. **Codex called `run_code` directly. Antigravity exposed a
 plugin inventory.** No desktop or model turn was run.
 
+Both Codex reruns on 2026-12-27 passed with the local build from `67930e4`,
+Go 1.26.0 and Codex CLI 0.179.0.
+
 ## Repeat offline
 
 Run from the repository root in disposable PowerShell with cached Go
@@ -16,14 +19,18 @@ paths. For a non-npm install, set `$codex` to the native CLI path directly.
 $env:GOPROXY = 'off'
 go test -count=1 -run '^TestIntegrationsPluginBundleConsistency$' .
 go test -count=1 -v -run '^TestDoroModeInstallTemplates$' ./verify
+go test -count=1 -v -run '^TestCodex' ./verify
 
-$agy = (Get-Command agy.exe -ErrorAction Stop).Source
+# Codex CLI
 $npm = Split-Path -Parent (Get-Command codex -ErrorAction Stop).Source
 $native = @(Get-ChildItem -LiteralPath (Join-Path $npm 'node_modules/@openai/codex') -File -Recurse -Filter codex.exe)
 if ($native.Count -ne 1) { throw 'Select the intended native Codex CLI binary' }
 $codex = $native[0].FullName
-go test -count=1 -v -run '^TestDoroModeAntigravity$' ./verify -args -agy-bin $agy
 go test -count=1 -v -run '^TestDoroModeCodex$' ./verify -args -codex-bin $codex
+
+# Antigravity CLI
+$agy = (Get-Command agy.exe -ErrorAction Stop).Source
+go test -count=1 -v -run '^TestDoroModeAntigravity$' ./verify -args -agy-bin $agy
 ```
 
 Tests use synthetic inputs, temporary homes and an environment allowlist
@@ -31,6 +38,13 @@ without credentials. They check configuration paths before CLI mutations.
 Codex uses `--no-daemon`, file credential stores and loopback endpoints.
 Windows can still expose other Skill roots. Tests check fixture paths and
 markers without logging raw inventories or prompts.
+
+`thread/start` can return while an MCP server is still `starting`. The
+probe rechecks only `mcpServerStatus/list` in that case, with a 10-second
+retry budget. An RPC error stops the check and reports the method and
+code even if the response ID is null or missing. An empty inventory
+requires an explicit `"data": []`. The check fails if `result` is null
+or `data` is missing or null.
 
 ## Evidence by layer
 
@@ -62,11 +76,14 @@ reapplied a customization and restored the old bundle on rollback.
    all three plugin components.
 2. Compare registrations and the **enabled tool list**. Repeated Codex adds
    under one name yielded one registration. An alias exposed two connected
-   copies. `enabled = false` disabled the server. `disabled_tools = ["run_code"]`
-   left it **connected with zero tools**. Rules and Skill remained visible
-   in both cases. In agy, check `plugin list --json` for `enabled` alongside
-   `mcp list`, which showed only standalone registrations. A separate `doro`
-   entry coexisted with plugin `mode`.
+   copies. Immediately after `mcp remove doro_copy`, `mcp list --json`
+   showed only the enabled `doro` registration, before any config rewrite.
+   With `enabled = false`, the runtime listed `doro` as disabled with no
+   tools. With `disabled_tools = ["run_code"]`, it stayed **connected with
+   zero tools**. Rules and Skill remained visible in both cases. In agy,
+   check `plugin list --json` for `enabled` alongside `mcp list`, which showed
+   only standalone registrations. A separate `doro` entry coexisted with
+   plugin `mode`.
 3. Check task terms before calling. Direct stdio exposed `filesystem`,
    `subprocess` and `help.search` in both `run_code.description` and
    the server instructions exposed by the Go SDK's `InitializeResult()`.
@@ -75,9 +92,12 @@ reapplied a customization and restored the old bundle on rollback.
    With an unexecuted PATH stub, only adding
    `--cli "shopctl=金额格式化 format currency"` exposed those extra terms.
    Searches for `金额格式化` and `shopctl` each went from zero to one match.
-   Codex showed the same description change and search results. Its status
-   lacked an instructions field and the rendered input lacked the task index.
-   Model visibility remains unknown.
+   Codex showed the same description change and search results. Both reruns
+   logged `instructions in status=absent` for each server listing `run_code`.
+   This means `mcpServerStatus/list` omitted the `instructions` field. The
+   probe reports `null`, `empty` and `nonempty` separately without logging
+   the text. The rendered input lacked the task index. Model visibility
+   remains unknown.
 
 ## Remaining manual checks
 

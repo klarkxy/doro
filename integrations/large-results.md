@@ -36,37 +36,47 @@
 
 ## 按已知行范围安全分批
 
-下面的例子假定文件稳定且已知需要处理第 1 至 2048 行。行号从 1 开始，首尾行都包括。遇到截断会丢掉该次部分内容并缩小范围，避免重复计数。一行仍太长时只记录这行的缺口。若文件提前结束，按实际行数标记尚未取得的范围。成功的页保留在 `batch.parts`，返回值只带页数和缺失范围。
+下面的例子假定文件稳定，需要处理第 1 至 2048 行。行号从 1 开始，首尾都包括。每次按行读取都会从文件开头扫描，最多扫描 64 MiB。若返回空内容且 `truncated: true`，起始行可能已超出扫描范围。此时立即停止，把当前起始行到请求末尾都标为未核实，避免逐行重扫。提前到达文件末尾时同样记录剩余缺口。
+
+非空但截断的页会被丢弃，按行号二分后先读左半段。单行仍过长时只记下这一行，再尝试后续行。`batch.parts` 保留已核实的页，`batch.reads` 记录读取次数。只把成功页数和缺失范围返回给客户端。
 
 ```js results-batch
 async function readBatch(path, first, last) {
   const parts = []
   const missing = []
   const read = require("fs").read
-  async function visit(lo, hi) {
+  const pending = [[first, last]]
+  let reads = 0
+  while (pending.length) {
+    const [lo, hi] = pending.pop()
     const page = await read(path, { startLine: lo, endLine: hi, maxBytes: 24576 })
+    reads++
     if (!page.truncated) {
       const text = page.content
       const count = (text.match(/\n/g) || []).length +
         Number(text.length > 0 && !text.endsWith("\n"))
       if (count) parts.push({ first: lo, last: lo + count - 1, text })
-      if (lo + count <= hi) missing.push({ first: lo + count, last: hi })
+      if (lo + count <= hi) {
+        missing.push({ first: lo + count, last })
+        break
+      }
+    } else if (page.content === "") {
+      missing.push({ first: lo, last })
+      break
     } else if (lo === hi) {
       missing.push({ first: lo, last: hi })
     } else {
       const mid = Math.floor((lo + hi) / 2)
-      await visit(lo, mid)
-      await visit(mid + 1, hi)
+      pending.push([mid + 1, hi], [lo, mid])
     }
   }
-  await visit(first, last)
-  return { parts, missing }
+  return { parts, missing, reads }
 }
 const batch = await readBatch("events.jsonl", 1, 2048)
 return { accepted: batch.parts.length, missing: batch.missing }
 ```
 
-`page.truncated === false` 只覆盖请求的范围。若文件在分批期间变化，应丢弃该批。权限错误和超出扫描限制需要按任务另行核对。取不到的行不能按零分或空记录计入。多文件可在有限批次内用 `Promise.allSettled` 分别记录失败项，先校验每项再合并。已有可用窗口值时，直接在该值上分批。
+`page.truncated === false` 只覆盖该次请求，仍要核对实际行数。缺失范围可能包含文件末尾以外的行，不能按空记录或零分计入。扫描范围不足时，可在授权范围内先把源文件按完整行分成较小文件，保留原始行号映射。权限错误会中止本例。若文件在读取期间发生变化，应丢弃该批。已有可用窗口值时，直接在该值上分批。多文件可分成有限批次，用 `Promise.allSettled` 分别记录失败项，先校验每项再合并。
 
 ## 预算与调整
 

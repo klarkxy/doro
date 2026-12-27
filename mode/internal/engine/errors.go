@@ -115,7 +115,7 @@ func snapshotExceptionBranch(err error) error {
 	switch e := err.(type) {
 	case *goja.Exception:
 		return &exceptionCause{exception: e, message: "JavaScript exception"}
-	case *exceptionCause:
+	case *exceptionCause, *hostExceptionBranch:
 		return nil // already captured on the originating loop
 	case interface{ Unwrap() error }:
 		if child := snapshotExceptionBranch(e.Unwrap()); child != nil {

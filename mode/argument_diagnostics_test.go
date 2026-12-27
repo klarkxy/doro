@@ -439,3 +439,43 @@ func TestArgumentDiagnosticHidesJoinedPaths(t *testing.T) {
 		}
 	}
 }
+
+func TestCopiedHostValueWithNestedJSException(t *testing.T) {
+	reg := mode.NewStaticRegistry(nil)
+	if err := reg.RegisterPackage("broken", map[string]string{"data.json": "{"}); err != nil {
+		t.Fatal(err)
+	}
+	for name, code := range map[string]string{
+		"exception": `
+			const original = Promise.prototype.then
+			Promise.prototype.then = function() {
+				Promise.prototype.then = original
+				const failure = Error("script")
+				failure.value = saved.value
+				throw failure
+			}
+			1`,
+		"rejection":  "throw saved",
+		"bare cause": "throw saved.value",
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := catalogSession(t, reg)
+			// JSON module errors wrap the parser's original JS exception.
+			catalogEval(t, s, `
+				let reads = 0, saved
+				try { require("broken/data.json") } catch (e) { saved = e }
+				if (!String(saved).includes("failed to parse JSON")) throw Error("expected parse error")
+				Object.setPrototypeOf(SyntaxError.prototype, GoError.prototype)
+				Object.defineProperty(SyntaxError.prototype, "value", {get() { reads++ }})
+			`)
+			res, err := s.Submit(t.Context(), mode.Request{Code: code})
+			var input *engine.InputError
+			if !errors.Is(err, mode.ErrRuntime) || res.Error == nil || errors.Is(err, context.Canceled) || errors.As(err, &input) {
+				t.Fatalf("unexpected submission error: %v", err)
+			}
+			if got := catalogEval(t, s, "reads"); got != int64(0) {
+				t.Fatalf("error inspection re-entered JS %v times", got)
+			}
+		})
+	}
+}

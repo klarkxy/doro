@@ -1667,6 +1667,10 @@ func (r *Runtime) mapRejectedReason(defaultFile string, reason goja.Value) *Eval
 		}
 		if ev.Cause == nil {
 			ev.Cause = r.hostErrorCause(obj)
+		} else {
+			// A script can reject with GoError.value directly. Its Go
+			// wrapper can still contain a live nested JS exception.
+			ev.Cause = safeHostError(ev.Cause)
 		}
 		if stackVal, ok := safeGetProp(obj, "stack"); ok && stackVal != nil && !goja.IsUndefined(stackVal) && !goja.IsNull(stackVal) {
 			frames := r.parseJSStackString(safeValueString(stackVal))

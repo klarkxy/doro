@@ -9,9 +9,9 @@
     "b"
   ],
   "properties": {
-    "schema": {"const":"doro-eval/v1"},
+    "schema": {"enum":["doro-eval/v1","doro-eval/v2"]},
     "layer": {"enum":["host","model"]},
-    "comparison": {"enum":["execution","discovery"]},
+    "comparison": {"enum":["execution","discovery","naming","routing"]},
     "task": {"type":"string"},
     "trial": {"type":"integer","minimum":1},
     "order": {"enum":["AB","BA"]},
@@ -19,9 +19,9 @@
     "host": {"$ref":"#/$defs/label"},
     "doro": {"$ref":"#/$defs/label"},
     "server": {"$ref":"#/$defs/label"},
-    "skill": {"$ref":"#/$defs/label"},
-    "rules": {"$ref":"#/$defs/label"},
-    "prompt": {"$ref":"#/$defs/label"},
+    "skill": {},
+    "rules": {},
+    "prompt": {},
     "tools": {"$ref":"#/$defs/label"},
     "permissions": {"$ref":"#/$defs/label"},
     "model": {},
@@ -40,18 +40,86 @@
   "oneOf": [
     {"properties": {
       "comparison": {"const":"execution"},
-      "task": {"enum":["logs.first","logs.billing","logs.search","logs.empty","recover.first","recover.reuse","join.first","join.only_b","single"]}
+      "task": {"$ref":"#/$defs/executionTask"}
     }},
     {"properties": {
       "comparison": {"const":"discovery"},
-      "task": {"enum":["stock_zh","price_en","format_zh","format_en","cli_named","join.first","join.only_b","absent","single"]}
+      "task": {"$ref":"#/$defs/discoveryTask"}
+    }},
+    {"properties": {
+      "comparison": {"enum":["naming","routing"]},
+      "task": {"anyOf":[{"$ref":"#/$defs/executionTask"},{"$ref":"#/$defs/discoveryTask"}]}
     }}
   ],
+  "allOf": [
+    {
+      "if": {"properties":{"schema":{"const":"doro-eval/v2"}}},
+      "then": {"properties":{"a":{"$ref":"#/$defs/v2Evidence"}, "b":{"$ref":"#/$defs/v2Evidence"}}},
+      "else": {"properties":{"a":{"$ref":"#/$defs/v1Evidence"}, "b":{"$ref":"#/$defs/v1Evidence"}}}
+    },
+    {
+      "if": {"properties":{"comparison":{"const":"naming"}}},
+      "then": {"properties":{"skill":{"$ref":"#/$defs/versions"}}},
+      "else": {"properties":{"skill":{"$ref":"#/$defs/label"}}}
+    },
+    {
+      "if": {"properties":{"comparison":{"const":"routing"}}},
+      "then": {"oneOf":[
+        {"properties":{"rules":{"$ref":"#/$defs/versions"}, "prompt":{"$ref":"#/$defs/label"}}},
+        {"properties":{"rules":{"$ref":"#/$defs/label"}, "prompt":{"$ref":"#/$defs/versions"}}}
+      ]},
+      "else": {"properties":{"rules":{"$ref":"#/$defs/label"}, "prompt":{"$ref":"#/$defs/label"}}}
+    },
+    {
+      "if": {"properties":{"task":{"const":"recover.first"}}},
+      "then": {"properties":{"a":{"$ref":"#/$defs/recovery"}, "b":{"$ref":"#/$defs/recovery"}}}
+    },
+    {
+      "if": {"properties":{"task":{"const":"absent"}}},
+      "then": {"properties":{"a":{"$ref":"#/$defs/noBusiness"}, "b":{"$ref":"#/$defs/noBusiness"}}}
+    },
+    {
+      "if": {"properties":{"task":{"enum":["stock_zh","price_en","format_zh","format_en","cli_named"]}}},
+      "then": {"properties":{"a":{"$ref":"#/$defs/lookupOrFormat"}, "b":{"$ref":"#/$defs/lookupOrFormat"}}}
+    },
+    {
+      "if": {"properties":{"task":{"const":"join.first"}}},
+      "then": {"properties":{"a":{"$ref":"#/$defs/join"}, "b":{"$ref":"#/$defs/join"}}}
+    }
+  ],
   "$defs": {
+    "executionTask": {"enum":["logs.first","logs.billing","logs.search","logs.empty","recover.first","recover.reuse","join.first","join.only_b","single"]},
+    "discoveryTask": {"enum":["stock_zh","price_en","format_zh","format_en","cli_named","join.first","join.only_b","absent","single"]},
+    "versions": {
+      "type": "object",
+      "required": ["a","b"],
+      "additionalProperties": false,
+      "properties": {"a":{"$ref":"#/$defs/label"}, "b":{"$ref":"#/$defs/label"}}
+    },
+    "v1Evidence": {"properties":{"skill_loaded":false, "run_code_visible":false}},
+    "v2Evidence": {"required":["skill_loaded","run_code_visible"]},
+    "success": {"properties":{"result":{"const":"ok"}}},
+    "recovery": {
+      "if": {"$ref":"#/$defs/success"},
+      "then": {"properties":{"failed_calls":{"minimum":1}}}
+    },
+    "noBusiness": {
+      "if": {"$ref":"#/$defs/success"},
+      "then": {"properties":{"business_calls":{"maximum":0}}}
+    },
+    "lookupOrFormat": {
+      "if": {"$ref":"#/$defs/success"},
+      "then": {"properties":{"business_calls":{"minimum":1}}}
+    },
+    "join": {
+      "if": {"$ref":"#/$defs/success"},
+      "then": {"properties":{"business_calls":{"minimum":5}}}
+    },
     "label": {"type":"string","pattern":"^[a-zA-Z0-9][a-zA-Z0-9_.+-]{0,95}$"},
     "flag": {"type":["boolean","null"]},
     "count": {"type":["integer","null"],"minimum":0},
     "noModel": {"properties": {
+      "result":{"not":{"const":"not_selected"}},
       "first_selected":{"type":"null"}, "misselected":{"type":"null"}, "model_rounds":{"type":"null"},
       "context_bytes":{"type":"null"}, "output_bytes":{"type":"null"},
       "input_tokens":{"type":"null"}, "output_tokens":{"type":"null"},
@@ -76,6 +144,8 @@
         "complete": {"$ref":"#/$defs/flag"},
         "effects_ok": {"$ref":"#/$defs/flag"},
         "loaded": {"$ref":"#/$defs/flag"},
+        "skill_loaded": {"$ref":"#/$defs/flag"},
+        "run_code_visible": {"$ref":"#/$defs/flag"},
         "capability_visible": {"$ref":"#/$defs/flag"},
         "recalled": {"$ref":"#/$defs/flag"},
         "callable": {"$ref":"#/$defs/flag"},
@@ -103,7 +173,8 @@
         "elapsed_ms": {"$ref":"#/$defs/count"},
         "failed_calls": {"$ref":"#/$defs/count"}
       },
-      "if": {"properties": {"result":{"const":"ok"}}},
+      "not": {"properties":{"result":{"const":"not_selected"}, "first_selected":{"const":true}}},
+      "if": {"$ref":"#/$defs/success"},
       "then": {"properties": {
         "answer_ok":{"const":true}, "complete":{"const":true}, "effects_ok":{"const":true},
         "model_rounds":{"maximum":8}, "tool_calls":{"maximum":8}, "elapsed_ms":{"maximum":45000}

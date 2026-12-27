@@ -14,12 +14,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klarkxy/doro/internal/cli"
 	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const shopUsage = "usage: shopctl serve svc_a|svc_b OR shopctl cents <0..4294967295>"
+const shopCentsUsage = "shopctl cents <0..4294967295> (one decimal integer, bounds inclusive)"
+const shopUsage = "usage: shopctl serve svc_a|svc_b OR " + shopCentsUsage
 
 // Only the documented standalone name takes over no-argument and help runs.
 func shopHelp(path string, args []string) bool {
@@ -78,6 +80,35 @@ func TestShopHelp(t *testing.T) {
 	}
 }
 
+func TestShopCents(t *testing.T) {
+	// The host gives both arms this part of the standalone usage before
+	// the first choice. Neither arm needs permission to run --help.
+	trials, err := os.ReadFile("TRIALS.md")
+	check(t, err)
+	if !strings.Contains(strings.ReplaceAll(string(trials), "\r\n", "\n"), "\n"+shopCentsUsage+"\n") {
+		t.Fatal("missing shared shopctl argument reference")
+	}
+	exe, err := os.Executable()
+	check(t, err)
+	for _, tc := range []struct{ n, want string }{
+		{"0", "0.00"}, {"210", "2.10"}, {"450", "4.50"}, {"4294967295", "42949672.95"},
+		{"-1", ""}, {"1.5", ""}, {"4294967296", ""},
+	} {
+		cmd := exec.CommandContext(t.Context(), exe, "cents", tc.n)
+		cmd.Env = []string{}
+		out, err := cmd.Output()
+		if tc.want == "" {
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != 2 || len(out) != 0 {
+				t.Errorf("expected usage error for cents %q, got %q, %v", tc.n, out, err)
+			}
+			continue
+		}
+		check(t, err)
+		equal(t, string(out), tc.want)
+	}
+}
+
 func TestShopStdio(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	t.Cleanup(cancel)
@@ -113,12 +144,20 @@ func registerDiscovery(t *testing.T, reg *mode.StaticRegistry, providers []*prov
 		}
 		check(t, reg.RegisterModule(*mod))
 	}
+	// Direct registration bypasses --cli parsing. Check the exact public
+	// declaration with the MCP validator without loading a host config.
+	shopctl := cli.CLIDeclaration{Command: "shopctl", Description: "金额格式化 - format currency"}
+	flags := cli.DefaultCommonFlagsForMode(cli.ModeMCP)
+	flags.MaxSessions = 1
+	flags.CLI = []cli.CLIDeclaration{shopctl}
+	check(t, flags.Validate(cli.ModeMCP))
+
 	exe, err := os.Executable()
 	check(t, err)
 	check(t, reg.RegisterModule(mode.NativeModule{
 		Name: "cli",
 		Discover: func() []mode.Operation {
-			return []mode.Operation{{Source: "cli", Name: "shopctl", Summary: "金额格式化 / format currency", Detail: "shopctl cents N via require(\"cli\").format(N)"}}
+			return []mode.Operation{{Source: "cli", Name: shopctl.Command, Summary: shopctl.Description, Detail: "shopctl cents N via require(\"cli\").format(N)"}}
 		},
 		Exports: map[string]any{
 			"format": mode.NewFunc("cli.format", func(ctx context.Context, args []any) (any, error) {

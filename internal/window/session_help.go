@@ -26,11 +26,11 @@ func windowSessionHelp(member string) (summary, detail string) {
 Example: session.status().modules`
 	case "history":
 		return "session.history(limit?) -> [{turn_seq, actor, code, status, folded_result, ...}]",
-			`Read public turns in order. limit selects recent turns (nonnegative integer, default 0 for all retained turns). Check value_available, preview and truncated before reusing a result. Use session.show(turn_seq) for details.
+			`Read public turns in order. limit selects recent turns (nonnegative integer, default 0 for all retained turns). value_available, preview and truncated describe the end of that turn. History survives a reset, but live _n bindings do not. Use session.show(turn_seq) for the recorded result.
 Example: session.history(3)`
 	case "show":
 		return "session.show(n) -> {turn_seq, actor, code, status, result, logs, rendered, ...}",
-			`Read one retained turn by positive turn number. Check has_result, value_available, preview, truncated, logs_truncated, logs_dropped and error_message. Missing turns throw.
+			`Read one retained turn by positive turn number. result is the recorded output and may be a preview. has_result, value_available, preview and truncated describe that turn. Check the current VM before reusing _n. See logs_truncated, logs_dropped and error_message for diagnostics. Missing turns throw.
 Example: session.show(1)`
 	case "set":
 		return "session.set(opts) -> {agent_code_fold, result_fold, color}",
@@ -38,7 +38,7 @@ Example: session.show(1)`
 Example: session.set({result_fold: 10})`
 	case "reset":
 		return "session.reset() -> {action, scheduled, session_id, state, vm_generation}",
-			`Schedule a fresh VM after the current turn. Live bindings are lost. The returned generation precedes the reset.
+			`Schedule a fresh VM after the current turn. Live bindings are lost. A successful host-managed reset deletes the stored archive and clears its in-memory record. Save needed values first. session.restore() cannot recover them afterward. The returned generation precedes the reset.
 Example: session.reset()`
 	case "close":
 		return "session.close() -> {action, scheduled, session_id, state, vm_generation}",

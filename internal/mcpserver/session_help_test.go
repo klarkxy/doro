@@ -74,3 +74,15 @@ func TestInternalTurnDoesNotDocumentReplacedSession(t *testing.T) {
 		t.Fatalf("host help followed a user replacement: %+v, %v", res, err)
 	}
 }
+
+func TestNamedSessionResetHelpWarnsBeforeLoading(t *testing.T) {
+	c := openWindowClient(t, t.TempDir(), "", "readonly")
+	defer c.close()
+	c.want(t, "reset-help", `
+		const resetHelp = help(session.reset);
+		String(resetHelp.includes("successful reset deletes the stored archive") &&
+			resetHelp.includes("session.restore() cannot recover") && resetHelp.includes("public history persist") &&
+			!require.list().includes("session") &&
+			help(require("session").reset) === resetHelp)
+	`, "true")
+}

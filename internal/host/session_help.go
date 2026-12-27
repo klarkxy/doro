@@ -24,7 +24,7 @@ Example: (await session.archive()).has_archive`
 Example: await session.restore(["rows"])`
 	case "reset":
 		return "await session.reset() -> {action, scheduled, session_id, state, vm_generation}",
-			`Schedule a fresh VM after this turn. Live bindings are lost. Logical identity, cwd, environment and public history persist. The returned generation precedes the reset.
+			`Schedule a fresh VM after this turn. Live bindings are lost. A successful reset deletes the stored archive and clears its in-memory record. Save needed values before resetting. session.restore() cannot recover them afterward. Logical identity, cwd, environment and public history persist. The returned generation precedes the reset.
 Example: await session.reset()`
 	case "close":
 		return "await session.close() -> {action, scheduled, session_id, state, vm_generation}",

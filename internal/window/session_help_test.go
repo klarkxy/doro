@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/klarkxy/doro/internal/tui"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -39,5 +40,30 @@ func TestInteractiveSessionHelpUsesRealExports(t *testing.T) {
 		if err != nil || res.Value != true {
 			t.Fatalf("save=%v: %+v, %v", save, res, err)
 		}
+	}
+}
+
+func TestSessionHelpDistinguishesRecordedAndLiveResults(t *testing.T) {
+	w, err := New(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	for _, code := range []string{"42", "session.reset()"} {
+		if _, err := w.Submit(t.Context(), tui.SubmitRequest{Code: code}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := w.Session().Submit(t.Context(), mode.Request{Code: `
+		const first = session.history().find(row => row.turn_seq === 1);
+		const saved = session.show(1);
+		first.value_available && saved.value_available && saved.result === 42 && typeof _1 === "undefined" &&
+			help(session.history).includes("end of that turn") && help(session.history).includes("live _n") &&
+			help(session.show).includes("recorded output") &&
+			help(session.reset).includes("host-managed reset deletes the stored archive") &&
+			help(session.reset).includes("session.restore() cannot recover")
+	`})
+	if err != nil || res.Value != true {
+		t.Fatalf("recorded result after reset: %+v, %v", res, err)
 	}
 }

@@ -53,3 +53,41 @@ func TestDetachedPreviewStopsAfterFirstEdge(t *testing.T) {
 		t.Fatalf("detached preview invoked %d edge callbacks", edges)
 	}
 }
+
+func TestPreviewCancelDuringWholeField(t *testing.T) {
+	for _, code := range []string{
+		`["first", "later"]`, `({first:"later", second:"later"})`,
+		`({a:["first", "later"], b:"later"})`,
+		`[undefined, "first", "later"]`, `({first:undefined, second:"later"})`,
+	} {
+		t.Run(code, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var calls []string
+			r, err := NewRuntime(RuntimeOptions{
+				SamplePreviews: true, MaxResultBytes: 64,
+				Redact: func(s string) string {
+					calls = append(calls, s)
+					if s == "first" {
+						cancel()
+					}
+					return s
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			mustEval(t, r, "7", nil)
+			got, err := r.Eval(ctx, code, nil)
+			var ev *EvalError
+			if !errors.As(err, &ev) || ev.Kind != ErrKindInterrupted || ev.Stuck || got.HasResult ||
+				len(calls) == 0 || calls[len(calls)-1] != "first" {
+				t.Fatalf("result=%+v err=%v callbacks=%q", got, err, calls)
+			}
+			if v := mustEval(t, r, `_ === 7 && typeof _2 === "undefined"`, nil); v.Value != true {
+				t.Fatalf("interrupted turn changed history: %+v", v)
+			}
+		})
+	}
+}

@@ -91,6 +91,7 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 	}
 
 	st := jsonResultState{
+		scope:       scope,
 		objectProto: r.objectProto, directStringType: r.importedStringType(vm), maxBytes: maxBytes,
 		exactFloatBytes: r.samplePreviews,
 		visiting:        make(map[*goja.Object]struct{}),
@@ -100,6 +101,9 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 		rawText, _ := val.(string)
 		if r.redact != nil {
 			val = st.redactValue(val, r.redact)
+			if r.samplePreviews && r.previewCanceled(scope) {
+				return ExecResult{}
+			}
 		}
 		if !st.needsMarshal {
 			// No escapes, floating-point formatting or redaction changes.
@@ -147,6 +151,7 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 }
 
 type jsonResultState struct {
+	scope            *evalScope
 	objectProto      *goja.Object
 	directStringType reflect.Type
 	exactFloatBytes  bool
@@ -413,6 +418,9 @@ func (s *jsonResultState) redactValue(v any, redact func(string) string) any {
 		}
 	case []any:
 		for i, elem := range x {
+			if s.scope.previewCanceled() {
+				return nil
+			}
 			x[i] = s.redactValue(elem, redact)
 		}
 	case map[string]any:
@@ -428,7 +436,13 @@ func (s *jsonResultState) redactValue(v any, redact func(string) string) any {
 		var renamed map[string]any
 		var suffix map[string]int
 		for i, k := range keys {
+			if s.scope.previewCanceled() {
+				return nil
+			}
 			rk := redact(k)
+			if s.scope.previewCanceled() {
+				return nil
+			}
 			if renamed == nil && rk == k {
 				x[k] = s.redactValue(x[k], redact)
 				continue
@@ -530,6 +544,10 @@ func (f *previewFormatter) writeValue(v goja.Value, depth int) {
 		if depth > 0 && f.rt.samplePreviews && f.rt.redact != nil {
 			// Protect the raw cut before quoting or clipping a nested field.
 			first, _, w := f.rt.stringEdges(js, maxUnquoted, f.scope)
+			if f.rt.previewCanceled(f.scope) {
+				f.truncated = true
+				return
+			}
 			f.writeStr(strconv.Quote(trimToUTF8Bytes(first, maxUnquoted)))
 			if !w.whole || len(first) > maxUnquoted {
 				f.truncated = true
@@ -675,6 +693,10 @@ func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
 		if f.rt.samplePreviews && f.rt.redact != nil {
 			// An exact-field redactor cannot recognize a key after formatting.
 			name = f.rt.redact(k)
+			if f.rt.previewCanceled(f.scope) {
+				f.truncated = true
+				return
+			}
 		}
 		if !f.writeStr(name + ": ") {
 			return

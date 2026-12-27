@@ -545,6 +545,7 @@ func (r *Runtime) enrichRuntimeError(ev *EvalError) {
 	}
 	if hint := r.runtimeHint(ev.Message); hint != "" {
 		ev.Message += " (hint: " + r.boundedHint(hint, maxHintBytes) + ")"
+		ev.HintAdded = true
 	}
 }
 
@@ -557,16 +558,27 @@ func (r *Runtime) argumentHint(fn *HostFunc, name string, obj *goja.Object) stri
 		modules.ValidCatalogName(module) && !strings.Contains(module, ":") {
 		visible, listed = r.modLoader.argumentTarget(module, member, fn)
 	}
-	if listed {
+	// Input docs are evicted by JS function identity, even when a script
+	// retains the closure or a later input wraps the same Go HostFunc.
+	doc, documented := r.lookupHostDoc(obj)
+	direct, candidate := !doc.Native, false
+	if !listed && visible && doc.member == member && doc.exports != nil && r.modDocs[doc.exports].Name == module {
+		direct = r.safeOwnPropDesc(r.loop.vm, doc.exports, member).value == obj
+		_, static := r.modLoader.reg.(*modules.StaticRegistry)
+		candidate = !direct && !static
+	}
+	if listed || candidate {
 		quoted := jsStringLiteral("function:" + module + ":" + member)
 		if len(quoted) <= 192 && (r.redact == nil || r.redact(quoted) == quoted) {
+			if candidate {
+				// A custom registry's catalog budget may be unknown. The ID
+				// is the original export's, not a claim that it is indexed.
+				return " (hint: if listed in the catalog, check arguments with help(" + quoted + "))"
+			}
 			return " (hint: check arguments with help(" + quoted + "))"
 		}
 	}
-	// Input docs are evicted by JS function identity, even when a script
-	// retains the closure or a later input wraps the same Go HostFunc.
-	doc, ok := r.lookupHostDoc(obj)
-	if ok && (!doc.Native || visible) && (doc.Description != "" || doc.Detail != "") {
+	if documented && direct && (doc.Description != "" || doc.Detail != "") {
 		return " (hint: pass the called function to help() to inspect its arguments)"
 	}
 	return " (hint: use help() to inspect available operations)"

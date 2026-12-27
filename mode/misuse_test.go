@@ -171,3 +171,21 @@ func TestHistoryHintRequiresAutomaticUnderscore(t *testing.T) {
 		}
 	}
 }
+
+func TestHistoryHintIgnoresDescriptorSetters(t *testing.T) {
+	s := catalogSession(t, nil)
+	catalogEval(t, s, "let writes = 0; 42")
+	res, err := s.Submit(t.Context(), mode.Request{Code: `
+		Object.defineProperty(Object.prototype, "set", {
+			configurable: true, set(v) { writes++; _ = "changed" }
+		})
+		delete globalThis._1
+		_1
+	`})
+	if !errors.Is(err, mode.ErrRuntime) || res.Error == nil || !strings.Contains(res.Error.Message, "may still be in _") {
+		t.Fatalf("missing recovery hint: %v", err)
+	}
+	if got := catalogEval(t, s, `delete Object.prototype.set; [writes, _, String(_error)].join("|")`); got != "0|42|ReferenceError: _1 is not defined" {
+		t.Fatalf("writes, latest and error after recovery check: %v", got)
+	}
+}

@@ -42,11 +42,14 @@ func applyResultHints(out *RunCodeOutput, sub host.SubmitResult) {
 		case sub.Ephemeral:
 			hints = append(hints, "One-shot windows have no previous results. Use the original named session.")
 		case expired != "":
-			// The VM produced its hint before a scheduled reset or close.
-			// Correct only this receipt, preserving the host's original error.
-			updated := *out.Error
-			updated.Message, _, _ = strings.Cut(updated.Message, " (hint: ")
-			out.Error = &updated
+			// A script may throw the exact text of a previous VM hint.
+			// Correct only engine-added advice on this copy of the receipt.
+			if out.Error.HintAdded {
+				updated := *out.Error
+				updated.Message, _, _ = strings.Cut(updated.Message, " (hint: ")
+				updated.HintAdded = false
+				out.Error = &updated
+			}
 			hints = append(hints, expired)
 		default:
 			hints = append(hints, "A numbered result may be absent after a turn without a result, deletion, or a VM change. "+

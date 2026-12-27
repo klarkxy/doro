@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"weak"
 
 	"github.com/dop251/goja"
 )
@@ -43,6 +44,9 @@ type hostDoc struct {
 	Sync        bool
 	Builtin     bool
 	Native      bool
+	// Only top-level native exports have an owner in Runtime.modDocs.
+	exports *goja.Object
+	member  string
 }
 
 type moduleDoc struct {
@@ -100,9 +104,9 @@ func (r *Runtime) recordHostDoc(obj *goja.Object, doc hostDoc) {
 	}
 	if doc.Builtin || doc.Native {
 		if r.nativeHostDocs == nil {
-			r.nativeHostDocs = make(map[*goja.Object]hostDoc)
+			r.nativeHostDocs = make(map[weak.Pointer[goja.Object]]hostDoc)
 		}
-		r.nativeHostDocs[obj] = doc
+		r.nativeHostDocs[weak.Make(obj)] = doc
 		return
 	}
 	if r.inputHostDocs == nil {
@@ -124,7 +128,11 @@ func (r *Runtime) lookupHostDoc(obj *goja.Object) (hostDoc, bool) {
 	if obj == nil {
 		return hostDoc{}, false
 	}
-	if doc, ok := r.nativeHostDocs[obj]; ok {
+	// Avoid registering weak pointers for arbitrary data visited by help().
+	if _, callable := goja.AssertFunction(obj); !callable {
+		return hostDoc{}, false
+	}
+	if doc, ok := r.nativeHostDocs[weak.Make(obj)]; ok {
 		return doc, true
 	}
 	if doc, ok := r.inputHostDocs[obj]; ok {
@@ -358,9 +366,6 @@ func (r *Runtime) safeOwnPropDescKey(obj *goja.Object, key goja.Value) ownPropIn
 	descObj, ok := res.(*goja.Object)
 	if !ok {
 		return ownPropInfo{readErr: errors.New("unexpected descriptor object")}
-	}
-	if unred := descObj.Get("unreadable"); unred != nil && unred.ToBoolean() {
-		return ownPropInfo{readErr: errors.New("property descriptor obscured")}
 	}
 	enumerable := false
 	if enumVal := descObj.Get("enumerable"); enumVal != nil {

@@ -154,6 +154,7 @@ type PackageHelp struct {
 	// Preserve the catalog's partial signal unless an overlay replaces the description.
 	clippedDescription string
 	fullDescription    string
+	summaryAtClip      string
 
 	// A snapshot should never label a different, nested or replaced export.
 	entryID      string
@@ -184,7 +185,11 @@ func (h *PackageHelp) clone() *PackageHelp {
 // SnapshotListing detaches a host-owned listing, retaining any verified
 // entry identity. Registration, in contrast, copies only public help fields.
 func SnapshotListing(in []ModuleInfo) []ModuleInfo {
-	out := slices.Clone(in)
+	// Only packages with a top-level name can be advertised. Native
+	// registrations may have exact names containing slashes (e.g. mcp/x).
+	out := slices.DeleteFunc(slices.Clone(in), func(info ModuleInfo) bool {
+		return info.Kind == "package" && !isValidPackageName(info.Name)
+	})
 	for i := range out {
 		if h := out[i].Help; h != nil {
 			copied := *h
@@ -199,6 +204,12 @@ func SnapshotListing(in []ModuleInfo) []ModuleInfo {
 }
 
 func (info *ModuleInfo) setPackageDescription() {
+	// An overlay can narrow Summary to the visible prefix without changing
+	// Description. Never recover text from an earlier version of either field.
+	h := info.Help
+	if h.clippedDescription != info.Description || h.summaryAtClip != h.Summary {
+		h.clippedDescription, h.fullDescription, h.summaryAtClip = "", "", ""
+	}
 	if info.Description == "" {
 		info.Description = info.Help.Summary
 	}
@@ -207,9 +218,9 @@ func (info *ModuleInfo) setPackageDescription() {
 		for n > 0 && !utf8.RuneStart(info.Description[n]) {
 			n--
 		}
-		info.Help.fullDescription = info.Description
+		h.fullDescription, h.summaryAtClip = info.Description, h.Summary
 		info.Description = info.Description[:n] + "…"
-		info.Help.clippedDescription = info.Description
+		h.clippedDescription = info.Description
 	}
 }
 

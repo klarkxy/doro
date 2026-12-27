@@ -22,7 +22,13 @@ const searchGuide = "Find operations by task with " + searchCall + ", then help(
 // words below are deliberately finite. Raw metadata stays in on-demand help.
 var taskVocabulary = strings.Fields("issue issues PR pull request review reviews repositories commits git branches browser screenshot navigate pages web search filesystem read write edit remove list grep glob subprocess command files directory database query SQL tables schema data documents tickets tasks calendar events email messages logs containers docker deployments charts images video audio media convert resize transcode books authors chapter chapters publish inventory stock price pricing currency payments invoices orders analytics feedback bugs tests code 库存 单价 金额 商品 订单 小说 章节 检索 更新 排行 作者 书籍 发布 问题 缺陷 反馈 仓库 提交 评审 数据库 查询 文件 搜索 转码 图片 视频")
 var taskWord = regexp.MustCompile(`[a-z0-9]+`)
-var identifier = regexp.MustCompile(`^[@\p{L}\p{N}_$.-][\p{L}\p{N}_.$/@+-]{0,95}$`)
+
+const identifierPattern = `^[@\p{L}\p{N}_$.-][\p{L}\p{N}_.$/@+-]`
+
+var identifier = regexp.MustCompile(identifierPattern + `{0,95}$`)
+
+// Mount listings have their own byte budget and must still use safe names.
+var mountIdentifier = regexp.MustCompile(identifierPattern + `*$`)
 
 func taskTerms(name, summary string) []string {
 	text := strings.ToLower(name + " " + summary)
@@ -70,7 +76,10 @@ func StartupCatalogWithBudget(reg mode.ModuleRegistry, redact func(string) strin
 	visible := items[:0]
 	for _, c := range items {
 		if redact != nil {
-			if redact(c.ID) != c.ID || redact(c.Status) != c.Status ||
+			// Native module status is synthesized by Capabilities after the
+			// window checks the original fields. Provider statuses are explicit.
+			if redact(c.ID) != c.ID || redact(c.Source) != c.Source ||
+				(c.Source != "module" && redact(c.Status) != c.Status) ||
 				redact(c.Name) != c.Name || redact(c.Module) != c.Module {
 				continue
 			}
@@ -80,7 +89,7 @@ func StartupCatalogWithBudget(reg mode.ModuleRegistry, redact func(string) strin
 			}
 		}
 		visible = append(visible, c)
-		if !identifier.MatchString(c.Module) {
+		if !c.FitsWindowLimits() || !mountIdentifier.MatchString(c.Module) {
 			continue
 		}
 		switch c.Source {
@@ -108,7 +117,7 @@ func summarize(items []mode.Capability, budget int) string {
 	groups := map[string]*taskGroup{}
 	partial := false
 	for _, c := range items {
-		if c.Source == "index" {
+		if c.Source == "index" || !c.FitsWindowLimits() {
 			partial = true
 			continue
 		}

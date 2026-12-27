@@ -44,10 +44,11 @@ type moduleLoader struct {
 	limits             modules.Limits
 	cachedAvailable    []modules.ModuleInfo
 	cachedNativeCount  int
+	catalogClipped     bool
 	cachedPackages     []modules.ModuleInfo
 	hasCachedAvailable bool
 	cache              map[string]*cjsModule
-	discoveryHints     map[string]int
+	discoveryHints     catalogHints
 	resolvedIDs        map[resolveKey]string
 	loading            []string
 	cycles             [][]string
@@ -62,17 +63,26 @@ func newModuleLoader(rt *Runtime, reg modules.Registry, limits modules.Limits, p
 			pkgs = append(pkgs, info)
 		}
 	}
-	return &moduleLoader{
+	m := &moduleLoader{
 		rt:                 rt,
 		reg:                reg,
 		limits:             limits.Normalize(),
-		cachedAvailable:    precomputedAvailable,
 		cachedNativeCount:  len(precomputedAvailable) - len(pkgs),
 		cachedPackages:     pkgs,
 		hasCachedAvailable: true,
 		cache:              make(map[string]*cjsModule),
 		resolvedIDs:        make(map[resolveKey]string),
 	}
+	m.cachedAvailable = m.windowInfos(precomputedAvailable)
+	return m
+}
+
+// Filter owned snapshots before sorting or comparing adjacent names on the
+// loop. Keep the full native count so filtered names do not force refreshes.
+func (m *moduleLoader) windowInfos(infos []modules.ModuleInfo) []modules.ModuleInfo {
+	visible := slices.DeleteFunc(infos, func(info modules.ModuleInfo) bool { return len(info.Name) > 384 })
+	m.catalogClipped = len(visible) != len(infos)
+	return visible
 }
 
 // ModuleCandidates returns an owned public listing for overlays. Unlike
@@ -125,7 +135,7 @@ func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja
 	if reqObj, ok := reqVal.(*goja.Object); ok {
 		m.rt.recordHostDoc(reqObj, hostDoc{
 			Name:        "require(name)",
-			Description: "Load a registered native or virtual CommonJS module; see require.available() and require.list()",
+			Description: "Load a registered module. See require.available() for names, require.resolve(name) for a help ID and require.list() for loaded IDs.",
 			Sync:        true,
 			Builtin:     true,
 		})
@@ -140,7 +150,7 @@ func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja
 		if listObj, ok := listFn.(*goja.Object); ok {
 			m.rt.recordHostDoc(listObj, hostDoc{
 				Name:        "require.list()",
-				Description: "Return sorted IDs of modules currently loaded in this window",
+				Description: "Return sorted loaded IDs (public native names and virtual CommonJS paths). Use require.resolve(name) for a help ID.",
 				Sync:        true,
 				Builtin:     true,
 			})
@@ -155,11 +165,12 @@ func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja
 		if availObj, ok := availFn.(*goja.Object); ok {
 			m.rt.recordHostDoc(availObj, hostDoc{
 				Name:        "require.available()",
-				Description: "Return sorted names of modules available to require() in this window",
+				Description: "List visible module names without loading them. Packages reflect the VM startup snapshot.",
 				Sync:        true,
 				Builtin:     true,
 			})
 		}
+		m.installResolve(vm, reqObj)
 		_ = reqObj.DefineDataProperty("list", listFn, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
 		_ = reqObj.DefineDataProperty("available", availFn, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
 	}
@@ -169,8 +180,16 @@ func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja
 func (m *moduleLoader) listLoaded() []string {
 	ids := make([]string, 0, len(m.cache))
 	for id, entry := range m.cache {
-		if entry != nil && entry.loaded {
-			ids = append(ids, strings.TrimPrefix(id, "native:"))
+		if entry == nil || !entry.loaded {
+			continue
+		}
+		if name, native := strings.CutPrefix(id, "native:"); native {
+			if m.visibleKind(name) == "native" {
+				ids = append(ids, name)
+			}
+		} else if m.rt.redact == nil || m.rt.redact(id) == id {
+			// Loaded virtual files may have no top-level package entry.
+			ids = append(ids, id)
 		}
 	}
 	slices.Sort(ids)
@@ -217,29 +236,15 @@ func (m *moduleLoader) availableInfos(scope *evalScope) []modules.ModuleInfo {
 	// Only a direct StaticRegistry advertises live native registrations.
 	// Package visibility remains the off-loop startup snapshot.
 	if sr, ok := m.reg.(*modules.StaticRegistry); ok && sr != nil {
-		seen := modules.NativeCatalogInfo(sr, scope.catalogCanceled)
-		for _, pkg := range m.cachedPackages {
-			if scope.catalogCanceled() {
-				return nil
-			}
-			if _, native := seen[pkg.Name]; !native || m.resolvedPackage(pkg.Name) {
-				seen[pkg.Name] = pkg
-			}
-		}
-		out := make([]modules.ModuleInfo, 0, len(seen))
-		for _, info := range seen {
-			if scope.catalogCanceled() {
-				return nil
-			}
-			if entry := m.cache["native:"+info.Name]; info.Kind == "native" && entry != nil && entry.native != nil {
-				info.Description = entry.native.Description
-			}
-			out = append(out, info)
-		}
+		out := modules.NativeCatalogInfo(sr, scope.catalogCanceled)
+		// Keep both candidates. A top-level package may still be initializing
+		// when a new native name triggers this refresh. Resolve the winner
+		// at use time, just as for public listings from wrappers.
 		if scope.catalogCanceled() {
 			return nil
 		}
-		return sortedModuleInfos(out)
+		out = append(out, m.cachedPackages...)
+		return sortedModuleInfos(m.windowInfos(out))
 	}
 	if m.hasCachedAvailable {
 		return m.cachedAvailable

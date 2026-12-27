@@ -76,6 +76,7 @@ type timerEntry struct {
 	args       []goja.Value
 	timer      *time.Timer
 	canceled   bool
+	fired      bool // one-shot callback in progress, no longer clearable
 }
 
 // Reactions and timers outlive foreground registration. Carry only the
@@ -85,54 +86,26 @@ type asyncScope struct {
 	hosts *hostLifetime
 }
 
-type asyncScopeFrame struct {
-	prevExec    asyncScope
-	prevRunning int64
-	scope       int64
-}
-
-type loopAsyncTracker struct {
-	l *EventLoop
-}
-
-func (t *loopAsyncTracker) Grab() any {
-	l := t.l
-	scope := asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts}
-	l.mu.Lock()
-	if scope.hosts != nil && !l.isScopeCanceledLocked(scope.id) {
-		scope.hosts.reactions++
-		l.pendingReactions++
-	}
-	l.mu.Unlock()
-	return scope
-}
-
-func (t *loopAsyncTracker) Resumed(v any) {
-	scope, _ := v.(asyncScope)
-	t.l.pushAsyncScope(scope)
-}
-
-func (t *loopAsyncTracker) Exited() {
-	t.l.popAsyncScope()
-}
-
 // EventLoop owns a single goja.Runtime and runs all JS execution and timer
 // callbacks sequentially on one dedicated goroutine.
 type EventLoop struct {
 	vm *goja.Runtime
 
-	mu               sync.Mutex
-	closing          bool
-	closed           bool
-	jobs             []func(*goja.Runtime)
-	timers           map[int64]*timerEntry
-	nextTimerID      int64
-	liveScopes       map[int64]*hostLifetime
-	canceledScopes   map[int64]struct{}
-	pendingReactions uint64
-	runningScope     int64
-	interruptSeq     uint64
-	activeInterrupts map[uint64]int64 // tok -> target scope (0 = global/unscoped)
+	mu                sync.Mutex
+	closing           bool
+	closed            bool
+	jobs              []func(*goja.Runtime)
+	timers            map[int64]*timerEntry
+	nextTimerID       int64
+	liveScopes        map[int64]*hostLifetime
+	background        scopeActivity
+	unconfirmedCalls  int
+	canceledScopes    map[int64]struct{}
+	pendingReactions  uint64
+	runningScope      int64
+	interruptSeq      uint64
+	interruptBarriers []func()         // run under mu between jobs, before isolated awaits
+	activeInterrupts  map[uint64]int64 // tok -> target scope (0 = global/unscoped)
 
 	// activeScope holds the ID of the currently active foreground turn (0 when idle).
 	// goroutineID and jobActive detect reentrant blocking calls made from the loop goroutine itself.
@@ -144,6 +117,9 @@ type EventLoop struct {
 	inTimer              bool
 	execScope            asyncScope
 	asyncStack           []asyncScopeFrame
+	lastSubscription     *promiseSubscription
+	sharedBatch          bool // loop-only, sticky until this goja drain ends
+	enterResolver        func(goja.FunctionCall) goja.Value
 	awaitJobs            []func(*goja.Runtime)
 	selfInterruptedScope int64
 
@@ -228,7 +204,11 @@ func (l *EventLoop) LeaveScope(scope int64) {
 		return
 	}
 	l.mu.Lock()
-	delete(l.liveScopes, scope)
+	if live := l.liveScopes[scope]; live != nil {
+		l.background.timers += live.activity.timers
+		l.background.calls += live.activity.calls
+		delete(l.liveScopes, scope)
+	}
 	l.mu.Unlock()
 }
 
@@ -276,24 +256,6 @@ func (l *EventLoop) currentOwnerScope() int64 {
 	return l.CurrentExecScope()
 }
 
-func (l *EventLoop) pushAsyncScope(scope asyncScope) {
-	prevExec := l.execScope
-	l.execScope = scope
-	l.mu.Lock()
-	if scope.hosts != nil && scope.hosts.reactions > 0 {
-		scope.hosts.reactions--
-		l.pendingReactions--
-	}
-	prevRunning := l.runningScope
-	l.runningScope = scope.id
-	l.mu.Unlock()
-	l.asyncStack = append(l.asyncStack, asyncScopeFrame{
-		prevExec:    prevExec,
-		prevRunning: prevRunning,
-		scope:       scope.id,
-	})
-}
-
 // SelfInterrupt requests an immediate VM interrupt on the event loop goroutine
 // scoped to the currently executing scope (e.g. builtin exit()). The interrupt
 // flag is guaranteed to be cleared as soon as scope exits if not already consumed.
@@ -301,29 +263,6 @@ func (l *EventLoop) pushAsyncScope(scope asyncScope) {
 func (l *EventLoop) SelfInterrupt(scope int64, v any) {
 	l.selfInterruptedScope = scope
 	l.vm.Interrupt(v)
-}
-
-func (l *EventLoop) popAsyncScope() {
-	n := len(l.asyncStack)
-	if n == 0 {
-		return
-	}
-	top := l.asyncStack[n-1]
-	l.asyncStack[n-1] = asyncScopeFrame{}
-	l.asyncStack = l.asyncStack[:n-1]
-	l.execScope = top.prevExec
-	l.mu.Lock()
-	l.runningScope = top.prevRunning
-	if l.runningScope != top.scope {
-		l.releaseScopeInterruptsLocked(top.scope)
-		if l.selfInterruptedScope == top.scope {
-			l.selfInterruptedScope = 0
-			if len(l.activeInterrupts) == 0 && !l.closing && !l.closed {
-				l.vm.ClearInterrupt()
-			}
-		}
-	}
-	l.mu.Unlock()
 }
 
 // releaseScopeInterruptsLocked removes any active interrupt tokens scoped specifically
@@ -359,6 +298,9 @@ func (l *EventLoop) restoreScopeOnExit(stackBase int, prevExec asyncScope, prevR
 	}
 	l.execScope = prevExec
 	l.mu.Lock()
+	if l.runningScope != prevRunning {
+		l.releaseScopeInterruptsLocked(l.runningScope)
+	}
 	l.runningScope = prevRunning
 	for _, s := range unwound {
 		if l.runningScope != s {
@@ -427,19 +369,18 @@ func (l *EventLoop) RunOnLoop(fn func(*goja.Runtime)) bool {
 	return true
 }
 
-// CancelScopeTimers cancels and removes all pending timers/immediates owned by scope,
-// including one-shot timers or immediates already queued behind a running turn.
-// Returns the number of registered timers canceled.
-func (l *EventLoop) CancelScopeTimers(scope int64) int {
+// CancelScope discards pending timers, queued callbacks and host settlements
+// for the interrupted turn. The runtime separately cancels the Go handlers.
+func (l *EventLoop) CancelScope(scope int64) {
 	if scope <= 0 {
-		return 0
+		return
 	}
-	canceled := 0
 	l.mu.Lock()
 	l.canceledScopes[scope] = struct{}{}
 	if hosts := l.liveScopes[scope]; hosts != nil {
 		l.pendingReactions -= hosts.reactions
 		hosts.reactions = 0
+		l.abandonCallsLocked(&hosts.activity)
 	}
 	for id, entry := range l.timers {
 		if entry.ownerScope == scope {
@@ -447,12 +388,10 @@ func (l *EventLoop) CancelScopeTimers(scope int64) int {
 			if entry.timer != nil {
 				entry.timer.Stop()
 			}
-			delete(l.timers, id)
-			canceled++
+			l.removeTimerLocked(id)
 		}
 	}
 	l.mu.Unlock()
-	return canceled
 }
 
 // Called on the loop while the async tracker holds the reaction's scope.
@@ -511,21 +450,21 @@ func (l *EventLoop) EndInterrupt(tok uint64, grace time.Duration) bool {
 		return true
 	}
 	cleared := make(chan struct{})
-	scheduled := l.RunOnLoop(func(*goja.Runtime) {
-		l.mu.Lock()
-		delete(l.activeInterrupts, tok)
-		if len(l.activeInterrupts) == 0 && !l.closing && !l.closed {
-			l.vm.ClearInterrupt()
-		}
-		l.mu.Unlock()
-		close(cleared)
-	})
-	if !scheduled {
-		l.mu.Lock()
+	l.mu.Lock()
+	if l.closing || l.closed {
 		delete(l.activeInterrupts, tok)
 		l.mu.Unlock()
 		return false
 	}
+	l.interruptBarriers = append(l.interruptBarriers, func() {
+		delete(l.activeInterrupts, tok)
+		if len(l.activeInterrupts) == 0 {
+			l.vm.ClearInterrupt()
+		}
+		close(cleared)
+	})
+	l.mu.Unlock()
+	l.signal()
 	if grace <= 0 {
 		select {
 		case <-cleared:
@@ -596,12 +535,16 @@ func (l *EventLoop) TerminateTimeout(wait time.Duration) bool {
 	if !l.closing {
 		l.closing = true
 		close(l.closingCh)
+		l.abandonCallsLocked(&l.background)
+		for _, live := range l.liveScopes {
+			l.abandonCallsLocked(&live.activity)
+		}
 		for id, entry := range l.timers {
 			entry.canceled = true
 			if entry.timer != nil {
 				entry.timer.Stop()
 			}
-			delete(l.timers, id)
+			l.removeTimerLocked(id)
 		}
 		l.jobs = nil
 		// Interrupt while holding l.mu so ClearInterruptIfActive cannot race and clear it.
@@ -668,6 +611,7 @@ func (l *EventLoop) OnLoopGoroutine() bool {
 }
 
 func (l *EventLoop) runJobSafe(job func(*goja.Runtime)) {
+	l.sharedBatch = false
 	l.jobActive.Store(true)
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -690,6 +634,7 @@ func (l *EventLoop) runJobSafe(job func(*goja.Runtime)) {
 		if l.onJobComplete != nil && !l.IsClosing() {
 			l.onJobComplete()
 		}
+		l.lastSubscription = nil
 		l.jobActive.Store(false)
 	}()
 
@@ -704,10 +649,17 @@ func (l *EventLoop) run() {
 		if l.closing {
 			l.jobs = nil
 			l.awaitJobs = nil
+			l.interruptBarriers = nil
 			l.closed = true
 			l.mu.Unlock()
 			return
 		}
+		// Reaching the next job proves responsiveness. A backlog of other
+		// turns' continuations must not consume the interrupt grace period.
+		for _, acknowledge := range l.interruptBarriers {
+			acknowledge()
+		}
+		l.interruptBarriers = nil
 		// Finish isolated continuations before timers and other submissions.
 		// Each gets its own goja drain, so an interrupt cannot drop a peer.
 		if len(l.awaitJobs) != 0 {
@@ -777,7 +729,7 @@ func (l *EventLoop) scheduleTimer(call goja.FunctionCall, interval bool) goja.Va
 		fn:         cb,
 		args:       args,
 	}
-	l.timers[id] = entry
+	l.registerTimerLocked(entry)
 	entry.timer = time.AfterFunc(delay, func() {
 		l.fireTimer(id, entry)
 	})
@@ -813,7 +765,7 @@ func (l *EventLoop) jsSetImmediate(call goja.FunctionCall) goja.Value {
 		fn:         cb,
 		args:       args,
 	}
-	l.timers[id] = entry
+	l.registerTimerLocked(entry)
 	l.jobs = append(l.jobs, func(*goja.Runtime) {
 		l.execTimer(id, entry)
 	})
@@ -829,12 +781,12 @@ func (l *EventLoop) jsClearTimer(call goja.FunctionCall) goja.Value {
 		return goja.Undefined()
 	}
 	l.mu.Lock()
-	if entry, exists := l.timers[id]; exists {
+	if entry := l.timers[id]; entry != nil && !entry.fired {
 		entry.canceled = true
 		if entry.timer != nil {
 			entry.timer.Stop()
 		}
-		delete(l.timers, id)
+		l.removeTimerLocked(id)
 	}
 	l.mu.Unlock()
 	return goja.Undefined()
@@ -843,7 +795,7 @@ func (l *EventLoop) jsClearTimer(call goja.FunctionCall) goja.Value {
 func (l *EventLoop) fireTimer(id int64, entry *timerEntry) {
 	l.mu.Lock()
 	if l.closing || l.closed || entry.canceled || l.isScopeCanceledLocked(entry.ownerScope) {
-		delete(l.timers, id)
+		l.removeTimerLocked(id)
 		l.mu.Unlock()
 		return
 	}
@@ -854,10 +806,9 @@ func (l *EventLoop) fireTimer(id int64, entry *timerEntry) {
 	l.signal()
 }
 
-// ScheduleCallback schedules a one-shot Go callback on the event loop after delay,
-// owned by ownerScope so CancelScopeTimers(ownerScope) and Terminate() cancel it cleanly
-// without leaking timers. Returns false if the loop is closing or ownerScope is canceled.
-func (l *EventLoop) ScheduleCallback(ownerScope int64, delay time.Duration, fn func(*goja.Runtime)) bool {
+// Keep the registering callback's host limits even after its foreground
+// scope leaves. Promise resolution can run JS outside the reaction itself.
+func (l *EventLoop) scheduleCallback(origin asyncScope, delay time.Duration, fn func(*goja.Runtime)) bool {
 	if fn == nil {
 		return false
 	}
@@ -867,17 +818,18 @@ func (l *EventLoop) ScheduleCallback(ownerScope int64, delay time.Duration, fn f
 	l.mu.Lock()
 	l.nextTimerID++
 	id := l.nextTimerID
-	if l.closing || l.closed || l.isScopeCanceledLocked(ownerScope) {
+	if l.closing || l.closed || l.isScopeCanceledLocked(origin.id) {
 		l.mu.Unlock()
 		return false
 	}
 	entry := &timerEntry{
 		id:         id,
-		ownerScope: ownerScope,
+		ownerScope: origin.id,
+		hosts:      origin.hosts,
 		delay:      delay,
 		goFn:       fn,
 	}
-	l.timers[id] = entry
+	l.registerTimerLocked(entry)
 	entry.timer = time.AfterFunc(delay, func() {
 		l.fireTimer(id, entry)
 	})
@@ -888,18 +840,30 @@ func (l *EventLoop) ScheduleCallback(ownerScope int64, delay time.Duration, fn f
 func (l *EventLoop) execTimer(id int64, entry *timerEntry) {
 	l.mu.Lock()
 	if l.closing || l.closed || entry.canceled || l.isScopeCanceledLocked(entry.ownerScope) {
-		delete(l.timers, id)
+		l.removeTimerLocked(id)
 		l.mu.Unlock()
 		return
 	}
-	if !entry.interval {
-		delete(l.timers, id)
-	}
+	entry.fired = !entry.interval
 	l.mu.Unlock()
+	if !entry.interval {
+		// Count a one-shot (including an immediate) until its callback exits.
+		defer func() {
+			l.mu.Lock()
+			l.removeTimerLocked(id)
+			l.mu.Unlock()
+		}()
+	}
+
+	// Even a panic while reporting an exception must not strand a timer.
+	if entry.interval {
+		defer l.rescheduleInterval(id, entry)
+	}
 
 	// Mapping an exception can invoke getters, toString or more JS. Keep
 	// the timer's lifetime through that work, including for setImmediate.
-	l.withAsyncScope(asyncScope{id: entry.ownerScope, hosts: entry.hosts}, func() {
+	origin := asyncScope{id: entry.ownerScope, hosts: entry.hosts}
+	l.withAsyncScope(origin, func() {
 		prev := l.inTimer
 		l.inTimer = true
 		defer func() { l.inTimer = prev }()
@@ -908,19 +872,18 @@ func (l *EventLoop) execTimer(id int64, entry *timerEntry) {
 			return
 		}
 		_, err := entry.fn(goja.Undefined(), entry.args...)
-		var interrupted *goja.InterruptedError
-		if err != nil && !l.IsClosing() && !errors.As(err, &interrupted) && l.onTimerError != nil {
-			l.onTimerError(l.mapError(err))
+		_, interrupted := err.(*goja.InterruptedError)
+		if err != nil && !l.IsClosing() && !interrupted && l.onTimerError != nil {
+			// The drain may have finished in a custom resolver's scope.
+			l.withAsyncScope(origin, func() { l.onTimerError(l.mapError(err)) })
 		}
 	})
+}
 
-	if !entry.interval {
-		return
-	}
-
+func (l *EventLoop) rescheduleInterval(id int64, entry *timerEntry) {
 	l.mu.Lock()
 	if l.closing || l.closed || entry.canceled || l.isScopeCanceledLocked(entry.ownerScope) {
-		delete(l.timers, id)
+		l.removeTimerLocked(id)
 		l.mu.Unlock()
 		return
 	}

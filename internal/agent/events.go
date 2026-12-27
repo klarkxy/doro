@@ -136,8 +136,23 @@ type ToolCallStartEvent struct {
 	RawArguments json.RawMessage `json:"raw_arguments,omitempty"`
 }
 
+// BackgroundWarnings retains the originating turn of each late host result.
+// A receipt here says nothing about truncation of the collecting turn.
+type BackgroundWarnings struct {
+	BackgroundSourceWarnings        []mode.BackgroundSourceWarning `json:"background_source_warnings,omitempty"`
+	BackgroundSourceWarningsDropped int                            `json:"background_source_warnings_dropped,omitempty"`
+}
+
+func BackgroundWarningsFrom(res mode.Result) BackgroundWarnings {
+	return BackgroundWarnings{
+		BackgroundSourceWarnings:        res.BackgroundSourceWarnings,
+		BackgroundSourceWarningsDropped: res.BackgroundSourceWarningsDropped,
+	}
+}
+
 // ToolCallResultEvent carries structured execution results for a tool call.
 type ToolCallResultEvent struct {
+	BackgroundWarnings
 	CallID         string          `json:"call_id"`
 	ToolName       string          `json:"tool_name"`
 	Index          int64           `json:"index,omitempty"`

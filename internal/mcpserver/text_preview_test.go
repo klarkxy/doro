@@ -53,7 +53,7 @@ func TestMCPTextPreviewMaskedOffsets(t *testing.T) {
 }
 
 func TestMCPEmptyPreviewBudget(t *testing.T) {
-	const emptyError = `Object.assign(new Error(), {toString: () => ""})`
+	const emptyError = `Object.assign(new Error(), {name: "", toString() {throw Error("must not run")}})`
 	for _, budget := range []int{1, 2} {
 		srv, err := New(Config{TrustMode: true, DisableArchive: true, MaxResultBytes: budget,
 			Redact: func(s string) string { return strings.ReplaceAll(s, "undefined", "") }})
@@ -85,6 +85,26 @@ func TestMCPEmptyPreviewBudget(t *testing.T) {
 					t.Fatalf("budget=%d code=%s: %s", budget, code, raw)
 				}
 			}
+		}
+	}
+}
+
+func TestMCPErrorPreviewUsesDataFields(t *testing.T) {
+	srv, err := New(Config{TrustMode: true, DisableArchive: true, MaxResultBytes: 64,
+		Redact: func(s string) string { return strings.ReplaceAll(s, "private-name", "") }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	for code, want := range map[string]string{
+		`Object.assign(new Error(), {toString: () => ""})`:                                           "Error",
+		`Object.assign(new Error("message"), {name: ""})`:                                            "message",
+		`Object.assign(new Error("message"), {name: "private-name"})`:                                "message",
+		`Object.defineProperty(new Error("message"), "name", {get() {throw Error("must not run")}})`: "Error: message",
+	} {
+		_, out, err := srv.handleRunCode(t.Context(), nil, RunCodeInput{Session: "metadata", Code: code})
+		if err != nil || !out.HasResult || !out.Preview || out.Truncated || out.IsUndefined || out.Result != want {
+			t.Fatalf("code=%s: %+v, %v", code, out, err)
 		}
 	}
 }

@@ -40,13 +40,17 @@ func (f *previewFormatter) writeError(obj *goja.Object) {
 		d = f.rt.safeOwnPropDesc(f.vm, obj.Prototype(), "name")
 	}
 	name := f.metadataText(obj, "name", d.value)
-	if name == "" {
+	// Empty names are intentional (or fully redacted). Only supply a
+	// default for unreadable or non-string names, without coercing them.
+	if _, ok := d.value.(goja.String); !ok {
 		name = "Error"
 	}
 	f.writeStr(name)
 	msg := f.rt.safeOwnPropDesc(f.vm, obj, "message")
 	if text := f.metadataText(obj, "message", msg.value); text != "" {
-		f.writeStr(": ")
+		if name != "" {
+			f.writeStr(": ")
+		}
 		f.writeStr(text)
 	}
 }

@@ -245,6 +245,13 @@ func (o *overlayRegistry) LookupNative(name string) (*mode.NativeModule, bool) {
 	return nil, false
 }
 
+func (o *overlayRegistry) CatalogNativeSource(owner mode.ModuleRegistry, name string) mode.ModuleRegistry {
+	if owner != o || name == o.name {
+		return nil
+	}
+	return o.base
+}
+
 func (o *overlayRegistry) UnwrapModuleSources() mode.ModuleRegistry { return o.base }
 
 func (o *overlayRegistry) LoadSourceWithOrigin(virtualPath string) ([]byte, string, error) {

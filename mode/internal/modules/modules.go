@@ -231,6 +231,11 @@ func FullDescription(info ModuleInfo) string {
 // An overlay that only adds native modules may implement UnwrapModuleSources()
 // Registry to delegate virtual file resolution, including registration identity,
 // to its base. Overlays that change source bytes or origins must not unwrap.
+//
+// CatalogNativeSource(owner Registry, name string) Registry optionally delegates
+// read-only inspection of a native registration. Return nil unless owner is the
+// exact receiver and LookupNative forwards that name unchanged to the returned
+// registry. Source delegation alone never opts into native delegation.
 type Registry interface {
 	LookupNative(name string) (*NativeModule, bool)
 	LoadSource(virtualPath string) ([]byte, error)

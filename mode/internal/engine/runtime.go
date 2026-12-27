@@ -228,6 +228,7 @@ type Runtime struct {
 	setSize          goja.Callable
 	mapForEach       goja.Callable
 	setForEach       goja.Callable
+	regexpParts      goja.Callable
 	dateToISO        goja.Callable
 	jsonParseFn      goja.Callable
 	promiseCtor      *goja.Object
@@ -519,6 +520,21 @@ const slotBootstrapJS = `(function(takePendingErr) {
       return size(obj);
     };
   }
+  // RegExp.prototype.toString and .flags both consult configurable
+  // properties. Capture the individual intrinsic readers once instead.
+  const reSource = uncurryThis(lookupGetter(RegExp.prototype, "source"));
+  const reFlags = ["global", "ignoreCase", "multiline", "dotAll", "unicode", "sticky"]
+    .map(key => uncurryThis(lookupGetter(RegExp.prototype, key)));
+  function regexpParts(obj) {
+    const parts = createObj(null);
+    parts.source = reSource(obj);
+    let flags = "";
+    for (let i = 0; i < reFlags.length; i++) {
+      if (reFlags[i](obj)) flags += "gimsuy"[i];
+    }
+    parts.flags = flags;
+    return parts;
+  }
   function safeGetOwnDesc(obj, key) {
     // Goja builds descriptors by assignment, which can call prototype
     // setters. Check ownership first so neither lookup walks a proxy prototype.
@@ -590,6 +606,7 @@ const slotBootstrapJS = `(function(takePendingErr) {
     recordResult: recordResult,
     recordError: recordError,
     listHistory: listHistory,
+    regexpParts: regexpParts,
     mapSize: collectionSize(Map.prototype),
     setSize: collectionSize(Set.prototype),
     safeGetOwnDesc: safeGetOwnDesc,
@@ -854,6 +871,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 				r.safeOwnNamesFn = fn
 			}
 		}
+		r.regexpParts, _ = goja.AssertFunction(obj.Get("regexpParts"))
 		r.mapSize, _ = goja.AssertFunction(obj.Get("mapSize"))
 		r.setSize, _ = goja.AssertFunction(obj.Get("setSize"))
 		r.installBuiltins(vm)

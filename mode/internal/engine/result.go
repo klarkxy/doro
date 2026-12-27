@@ -710,20 +710,20 @@ func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
 				return
 			}
 		}
-		if f.rt.samplePreviews && depth > 0 {
+		if f.rt.samplePreviews {
 			f.writeStr("Date(Invalid Date)")
 			return
 		}
 		f.writeStr("Date(" + safeValueString(obj) + ")")
 		return
 	case "RegExp", "Error":
-		// String coercion can run user-defined hooks and property getters
-		// before the formatter discovers a later oversized sibling.
-		if f.rt.samplePreviews && depth > 0 {
-			f.writeStr("[" + cls + "]")
-			return
+		if !f.rt.samplePreviews {
+			f.writeStr(safeValueString(obj))
+		} else if cls == "RegExp" {
+			f.writeRegExp(obj)
+		} else {
+			f.writeError(obj)
 		}
-		f.writeStr(safeValueString(obj))
 		return
 	case "Array":
 		f.writeArray(obj, depth)
@@ -751,6 +751,8 @@ func (f *previewFormatter) writeObject(obj *goja.Object, depth int) {
 		desc := cls
 		if !f.rt.samplePreviews {
 			desc = describeJSObject(obj)
+		} else if cls == "Object" && proto != nil {
+			desc = f.className(proto)
 		}
 		if desc != "" && desc != "Object" {
 			prefix = desc + " "

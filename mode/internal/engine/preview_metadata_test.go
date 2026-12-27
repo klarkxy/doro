@@ -81,3 +81,68 @@ func TestSampledIntrinsicCollectionSize(t *testing.T) {
 		t.Fatalf("read %v getters", reads)
 	}
 }
+
+func TestSampledSmallMixedDetails(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{SamplePreviews: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got := mustEval(t, r, `class Box { constructor(){this.v=7} }
+		[undefined, new TypeError("oops"),/a\//gim,new Box()]`, nil)
+	if !got.Preview || got.Truncated || got.Value != `[ undefined, TypeError: oops, /a\//gim, Box { v: 7 } ]` {
+		t.Fatalf("small mixed preview=%+v", got)
+	}
+}
+
+func TestSampledDetailsSkipUserHooks(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{SamplePreviews: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got := mustEval(t, r, `let reads=0;
+		function trap(o,k){Object.defineProperty(o,k,{get(){reads++;return "unexpected"}})}
+		const re=/abc/gimsuy, e=new Error("hidden");
+		for(const key of ["source","flags","global","ignoreCase","multiline","dotAll","unicode","sticky","toString",Symbol.toPrimitive]) {
+			trap(re,key); trap(RegExp.prototype,key)
+		}
+		for(const key of ["message","name","toString",Symbol.toPrimitive]) trap(e,key);
+		class X {}
+		trap(X,"name");
+		const inherited=Object.create(new Proxy({},{get(){reads++},getOwnPropertyDescriptor(){reads++}}));
+		const invalid=new Date(NaN);
+		trap(invalid,"toString");
+		[undefined,e,re,new X(),inherited,invalid]`, nil)
+	s, _ := got.Value.(string)
+	if got.Truncated || !strings.Contains(s, "/abc/gimsuy") || strings.Contains(s, "unexpected") {
+		t.Fatalf("unsafe metadata: %+v", got)
+	}
+	for _, expr := range []string{"e", "re", "invalid", "new X()"} {
+		mustEval(t, r, expr, nil)
+	}
+	if reads := mustEval(t, r, "reads", nil).Value; reads != int64(0) {
+		t.Fatalf("read %v getters", reads)
+	}
+}
+
+func TestSampledDetailsRedactBeforeFormatting(t *testing.T) {
+	calls := 0
+	r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, Redact: func(s string) string {
+		if s == "secret" {
+			calls++
+			return "***"
+		}
+		return s
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got := mustEval(t, r, `class secret {}; const e=Error("secret"), re=/secret/i;
+		[undefined,e,re,new secret(),e,re]`, nil)
+	raw, _ := got.Value.(string)
+	if got.Truncated || strings.Contains(raw, "secret") || strings.Count(raw, "***") != 5 || calls != 3 {
+		t.Fatalf("masks=%d preview=%q", calls, raw)
+	}
+}

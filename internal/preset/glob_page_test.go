@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -204,6 +205,40 @@ func TestGlobIntermediateProtectedLink(t *testing.T) {
 	res := raw.(mode.HostResult)
 	if len(res.Value.([]any)) != 0 || res.SourceWarning != nil {
 		t.Fatalf("intermediate rule: %+v", res)
+	}
+}
+
+func TestGlobContinuationAtOffsetLimit(t *testing.T) {
+	const last = int(min(int64(math.MaxInt), mode.MaxSafeInteger))
+	for _, offset := range []int{last - 2, last - 1} {
+		entries, err := newEntryPage(map[string]any{"offset": int64(offset), "maxEntries": int64(2)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Resume just before a deep offset without constructing billions of files.
+		page := globPage{entryPage: entries}
+		page.skipped = offset - 1
+		page.add("skip")
+		page.add("a")
+		page.add("b")
+		if res := page.result("fs.glob"); res.SourceWarning != nil || res.ArrayProperties["complete"] != true {
+			t.Fatalf("exact fit at %d: %+v", offset, res)
+		}
+		page.add("c")
+		res := page.result("fs.glob")
+		w, props := res.SourceWarning, res.ArrayProperties
+		if w == nil || !w.Truncated || props["truncated"] != true || props["complete"] != false ||
+			!reflect.DeepEqual(res.Value, []any{"a", "b"}) {
+			t.Fatalf("omitted third item at %d: %+v", offset, res)
+		}
+		if offset == last-2 {
+			if w.Reason != "maxEntries" || w.NextOffset != last || props["nextOffset"] != last {
+				t.Fatalf("last valid continuation: %+v, %+v", props, w)
+			}
+		} else if w.Reason != "offsetLimit" || props["truncatedReason"] != w.Reason ||
+			w.NextOffset != 0 || props["nextOffset"] != nil || w.Hint == "" {
+			t.Fatalf("unusable continuation: %+v, %+v", props, w)
+		}
 	}
 }
 

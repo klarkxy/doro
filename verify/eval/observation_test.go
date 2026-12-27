@@ -276,6 +276,62 @@ func TestObservationComparisons(t *testing.T) {
 	}
 }
 
+func TestObservationEvidence(t *testing.T) {
+	schema, err := llm.LoadOutputSchemaFile("observation.schema.json")
+	check(t, err)
+	for _, side := range []string{"a", "b"} {
+		t.Run(side, func(t *testing.T) {
+			pair := observationFixture(t, schema)
+			pair["comparison"], pair["skill"] = "naming", map[string]string{"a": "old", "b": "new"}
+			arm := pair[side].(map[string]any)
+			// A host can show a tool without describing the task, and
+			// load the service without loading the Skill.
+			arm["loaded"], arm["skill_loaded"] = true, false
+			arm["capability_visible"], arm["run_code_visible"] = false, true
+			expectPair(t, schema, pair, true)
+			arm["first_selected"] = false
+			expectPair(t, schema, pair, false) // no model decision on the host layer
+			pair["layer"], pair["model"], pair["effort"] = "model", "unit-test", "off"
+			expectPair(t, schema, pair, true)
+			arm["first_selected"] = true
+			expectPair(t, schema, pair, true)
+			arm["result"] = "not_selected"
+			expectPair(t, schema, pair, false)
+			arm["result"] = "unverified"
+			for _, field := range []string{"skill_loaded", "run_code_visible"} {
+				for _, value := range []any{true, false, nil} {
+					arm[field] = value
+					expectPair(t, schema, pair, true)
+				}
+				arm[field] = "unknown"
+				expectPair(t, schema, pair, false)
+				delete(arm, field)
+				expectPair(t, schema, pair, false)
+				arm[field] = nil
+			}
+			// The original closed form has neither field, even as null.
+			pair["schema"] = "doro-eval/v1"
+			for _, k := range []string{"a", "b"} {
+				old := pair[k].(map[string]any)
+				delete(old, "skill_loaded")
+				delete(old, "run_code_visible")
+			}
+			expectPair(t, schema, pair, true)
+			for _, field := range []string{"skill_loaded", "run_code_visible"} {
+				arm[field] = nil
+				expectPair(t, schema, pair, false)
+				delete(arm, field)
+			}
+			arm["result"] = "not_selected"
+			expectPair(t, schema, pair, false)
+			arm["first_selected"] = nil
+			expectPair(t, schema, pair, true)
+			pair["schema"] = "doro-eval/v2"
+			expectPair(t, schema, pair, false)
+		})
+	}
+}
+
 func TestObservationPublicLabels(t *testing.T) {
 	schema, err := llm.LoadOutputSchemaFile("observation.schema.json")
 	check(t, err)

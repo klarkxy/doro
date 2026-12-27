@@ -9,7 +9,7 @@
     "b"
   ],
   "properties": {
-    "schema": {"const":"doro-eval/v1"},
+    "schema": {"enum":["doro-eval/v1","doro-eval/v2"]},
     "layer": {"enum":["host","model"]},
     "comparison": {"enum":["execution","discovery","naming","routing"]},
     "task": {"type":"string"},
@@ -53,6 +53,11 @@
   ],
   "allOf": [
     {
+      "if": {"properties":{"schema":{"const":"doro-eval/v2"}}},
+      "then": {"properties":{"a":{"$ref":"#/$defs/v2Evidence"}, "b":{"$ref":"#/$defs/v2Evidence"}}},
+      "else": {"properties":{"a":{"$ref":"#/$defs/v1Evidence"}, "b":{"$ref":"#/$defs/v1Evidence"}}}
+    },
+    {
       "if": {"properties":{"comparison":{"const":"naming"}}},
       "then": {"properties":{"skill":{"$ref":"#/$defs/versions"}}},
       "else": {"properties":{"skill":{"$ref":"#/$defs/label"}}}
@@ -91,6 +96,8 @@
       "additionalProperties": false,
       "properties": {"a":{"$ref":"#/$defs/label"}, "b":{"$ref":"#/$defs/label"}}
     },
+    "v1Evidence": {"properties":{"skill_loaded":false, "run_code_visible":false}},
+    "v2Evidence": {"required":["skill_loaded","run_code_visible"]},
     "success": {"properties":{"result":{"const":"ok"}}},
     "recovery": {
       "if": {"$ref":"#/$defs/success"},
@@ -137,6 +144,8 @@
         "complete": {"$ref":"#/$defs/flag"},
         "effects_ok": {"$ref":"#/$defs/flag"},
         "loaded": {"$ref":"#/$defs/flag"},
+        "skill_loaded": {"$ref":"#/$defs/flag"},
+        "run_code_visible": {"$ref":"#/$defs/flag"},
         "capability_visible": {"$ref":"#/$defs/flag"},
         "recalled": {"$ref":"#/$defs/flag"},
         "callable": {"$ref":"#/$defs/flag"},
@@ -164,6 +173,7 @@
         "elapsed_ms": {"$ref":"#/$defs/count"},
         "failed_calls": {"$ref":"#/$defs/count"}
       },
+      "not": {"properties":{"result":{"const":"not_selected"}, "first_selected":{"const":true}}},
       "if": {"$ref":"#/$defs/success"},
       "then": {"properties": {
         "answer_ok":{"const":true}, "complete":{"const":true}, "effects_ok":{"const":true},

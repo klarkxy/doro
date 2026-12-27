@@ -1,6 +1,10 @@
 package mcpserver
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/klarkxy/doro/mode"
+)
 
 func TestSessionHelpDoesNotResolveLazyFacade(t *testing.T) {
 	c := openWindowClient(t, t.TempDir(), "", "readonly")
@@ -40,4 +44,33 @@ func TestSessionHelpDoesNotResolveLazyFacade(t *testing.T) {
 		String(!invoked && inspected.includes("Getter") && help(statusFn).includes("turn_count") &&
 			!help(session.status).includes("turn_count"))
 	`, "true")
+}
+
+func TestInternalTurnDoesNotDocumentReplacedSession(t *testing.T) {
+	reg := &vmOverlayRegistry{sessionExports: map[string]any{}}
+	s, err := mode.New(mode.Options{Modules: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Bootstrap(t.Context(), mcpSessionGlobalBootstrapJS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Submit(t.Context(), mode.Request{Code: `
+		const originalSession = session;
+		globalThis.session = {status() {}};
+	`}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Bootstrap(t.Context(), "void 0"); err != nil {
+		t.Fatal(err)
+	}
+	res, err := s.Submit(t.Context(), mode.Request{Code: `
+		help(originalSession).startsWith("global session") &&
+		!help(session).startsWith("global session") &&
+		!help().includes("Host globals (inspect with help(value)): session")
+	`})
+	if err != nil || res.Value != true {
+		t.Fatalf("host help followed a user replacement: %+v, %v", res, err)
+	}
 }

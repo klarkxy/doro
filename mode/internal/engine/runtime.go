@@ -1225,7 +1225,9 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			if scope.aborted.Load() {
 				return
 			}
-			if opts.Internal {
+			// Once a public turn has run, a global may be user-provided.
+			// Later internal evaluations must not grant it host documentation.
+			if opts.Internal && r.LastTurnSeq() == 0 {
 				r.captureGlobalHelp(vm)
 			}
 			res := r.buildResult(vm, v)

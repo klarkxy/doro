@@ -2,6 +2,7 @@ package engine
 
 import (
 	"slices"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/klarkxy/doro/mode/internal/modules"
@@ -23,7 +24,11 @@ func catalogText(raw string, limit int, redact func(string) string) (string, boo
 	if !utf8.ValidString(text) {
 		return "", true
 	}
-	return text, len(text) != len(raw)
+	if len(text) != len(raw) {
+		// A small prefix in the index must not pin a large redactor result.
+		return strings.Clone(text), true
+	}
+	return text, false
 }
 
 func (c *catalogIndex) searchText(raw string, limit int) string {
@@ -53,8 +58,12 @@ func (r *Runtime) publicName(name string) bool {
 }
 
 func (r *Runtime) publicExportNames(nm *modules.NativeModule) []string {
+	scope := r.getScope(r.loop.CurrentExecScope())
 	keys := make([]string, 0, len(nm.Exports))
 	for key := range nm.Exports {
+		if scope.catalogCanceled() {
+			return nil
+		}
 		if r.publicName(key) {
 			keys = append(keys, key)
 		}

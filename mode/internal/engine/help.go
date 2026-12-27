@@ -123,7 +123,7 @@ func (r *Runtime) formatValueHelp(vm *goja.Runtime, v goja.Value) string {
 			return detail
 		}
 		if reason, ok := r.unavailableCaps[name]; ok {
-			return fmt.Sprintf("%s: unavailable — %s", r.helpText(name), r.helpText(reason))
+			return joinHelp(fmt.Sprintf("%s: unavailable — %s", r.helpText(name), r.helpText(reason)), "")
 		}
 		if info, nm, ok := r.modLoader.catalogModule(name); ok {
 			if nm != nil {
@@ -270,11 +270,23 @@ func (r *Runtime) formatLoadedModuleHelp(vm *goja.Runtime, obj *goja.Object, mdo
 		b.WriteString(": " + r.helpText(mdoc.Description))
 	}
 	b.WriteString("\n")
-	names, total, _ := r.safeOwnPropNames(vm, obj, maxHelpItems)
+	scope := r.getScope(r.loop.CurrentExecScope())
+	raw, lone, count, _ := r.safeOwnPropNamesWithSurrogates(vm, obj, maxCatalogItems)
+	names := raw[:0]
+	for i, k := range raw {
+		if scope.catalogCanceled() {
+			return ""
+		}
+		if !lone[i] && r.publicName(k) {
+			names = append(names, k)
+		}
+	}
+	total := len(names)
+	names = names[:min(total, maxHelpItems)]
 	slices.Sort(names)
 	for _, k := range names {
-		if !r.publicName(k) {
-			continue
+		if scope.catalogCanceled() {
+			return ""
 		}
 		info := r.safeOwnPropDesc(vm, obj, k)
 		if info.readErr != nil {
@@ -304,7 +316,10 @@ func (r *Runtime) formatLoadedModuleHelp(vm *goja.Runtime, obj *goja.Object, mdo
 		}
 		b.WriteString(fmt.Sprintf("  - %s: %s\n", k, r.safeTypeSummary(vm, info.value)))
 	}
-	if total > len(names) {
+	if count > len(raw) {
+		// Visibility beyond the scan limit is unknown.
+		b.WriteString("  [help truncated]\n")
+	} else if total > len(names) {
 		b.WriteString(fmt.Sprintf("  ... (%d more exports)\n", total-len(names)))
 	}
 	out, _ := truncateUTF8(strings.TrimRight(b.String(), "\n"), maxHelpBytes)

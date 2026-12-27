@@ -841,16 +841,73 @@ func mergePreservedHistoryPrefix(rawLoaded, current []llm.Message) []llm.Message
 		}
 		// Thinking blocks were pruned on this prefix message: keep the pruned
 		// thinking state (do NOT resurrect deleted thinking), while restoring
-		// any stripped foreign BlockProvider payloads so cross-protocol data survives.
+		// stripped foreign BlockProvider payloads in their original relative
+		// positions so protocol-specific metadata (e.g. Responses reasoning and
+		// message_meta, Anthropic redacted_thinking) stays intact.
 		if rawLoaded[i].HasProviderPayloads() && !merged[i].HasProviderPayloads() {
-			for _, b := range rawLoaded[i].Blocks {
-				if b.Type == llm.BlockProvider && b.Provider != nil {
-					merged[i].Blocks = append(merged[i].Blocks, b.Clone())
-				}
-			}
+			merged[i].Blocks = mergePrunedMessageBlocks(rawLoaded[i].Blocks, merged[i].Blocks)
 		}
 	}
 	return merged
+}
+
+// mergePrunedMessageBlocks reconstructs a thinking-pruned message's blocks by
+// preserving rawBlocks' BlockProvider entries in their original relative slots
+// around the matching non-thinking, non-provider anchor blocks while keeping
+// currentBlocks' surviving thinking state untouched.
+func mergePrunedMessageBlocks(rawBlocks, currentBlocks []llm.ContentBlock) []llm.ContentBlock {
+	isAnchor := func(b llm.ContentBlock) bool {
+		return b.Type != llm.BlockThinking && b.Type != llm.BlockProvider
+	}
+	out := make([]llm.ContentBlock, 0, len(currentBlocks)+len(rawBlocks))
+	ri, ci := 0, 0
+	for {
+		afterAnchor := ri > 0
+		if afterAnchor {
+			for ri < len(rawBlocks) && !isAnchor(rawBlocks[ri]) {
+				if rawBlocks[ri].Type == llm.BlockProvider && rawBlocks[ri].Provider != nil {
+					out = append(out, rawBlocks[ri].Clone())
+				}
+				ri++
+			}
+			for ci < len(currentBlocks) && !isAnchor(currentBlocks[ci]) {
+				if currentBlocks[ci].Type == llm.BlockThinking {
+					out = append(out, currentBlocks[ci].Clone())
+				}
+				ci++
+			}
+		} else {
+			for ci < len(currentBlocks) && !isAnchor(currentBlocks[ci]) {
+				if currentBlocks[ci].Type == llm.BlockThinking {
+					out = append(out, currentBlocks[ci].Clone())
+				}
+				ci++
+			}
+			for ri < len(rawBlocks) && !isAnchor(rawBlocks[ri]) {
+				if rawBlocks[ri].Type == llm.BlockProvider && rawBlocks[ri].Provider != nil {
+					out = append(out, rawBlocks[ri].Clone())
+				}
+				ri++
+			}
+		}
+		if ci >= len(currentBlocks) || ri >= len(rawBlocks) {
+			break
+		}
+		out = append(out, currentBlocks[ci].Clone())
+		ci++
+		ri++
+	}
+	for ; ri < len(rawBlocks); ri++ {
+		if rawBlocks[ri].Type == llm.BlockProvider && rawBlocks[ri].Provider != nil {
+			out = append(out, rawBlocks[ri].Clone())
+		}
+	}
+	for ; ci < len(currentBlocks); ci++ {
+		if currentBlocks[ci].Type != llm.BlockProvider {
+			out = append(out, currentBlocks[ci].Clone())
+		}
+	}
+	return out
 }
 
 func messagesEqualNonThinkingPortable(a, b llm.Message) bool {

@@ -1147,8 +1147,14 @@ func normalizeToolSchemaMap(raw json.RawMessage) map[string]any {
 	if len(trimmed) == 0 {
 		return map[string]any{"type": "object", "properties": map[string]any{}}
 	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
 	var m map[string]any
-	if err := json.Unmarshal(trimmed, &m); err != nil || m == nil {
+	if err := dec.Decode(&m); err != nil || m == nil {
+		return map[string]any{"type": "object", "properties": map[string]any{}}
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
 		return map[string]any{"type": "object", "properties": map[string]any{}}
 	}
 	if _, ok := m["type"]; !ok {

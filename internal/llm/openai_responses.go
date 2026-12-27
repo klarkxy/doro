@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -83,8 +84,9 @@ type openAIResponsesFunctionCallMeta struct {
 }
 
 type openAIResponsesMessageMeta struct {
-	ItemID string `json:"item_id,omitempty"`
-	Phase  string `json:"phase"`
+	ItemID    string `json:"item_id,omitempty"`
+	Phase     string `json:"phase"`
+	TextIndex *int   `json:"text_index,omitempty"`
 }
 
 func (c *openAIResponsesClient) Stream(ctx context.Context, req Request, emit func(Event) error) (Response, error) {
@@ -316,6 +318,9 @@ func (c *openAIResponsesClient) Stream(ctx context.Context, req Request, emit fu
 					return &APIError{Kind: ErrKindInvalidToolArgs, Protocol: ProtocolOpenAIResponses, Message: fmt.Sprintf("unable to track tool call delta for id %q", part.ID)}
 				}
 			}
+			if idx := inspector.toolOutputIndex(part.ID); idx >= 0 {
+				slot.index = idx
+			}
 			if err := emitEvent(emit, Event{
 				Type:           EventToolCallDelta,
 				ToolCallIndex:  slot.index,
@@ -364,9 +369,16 @@ func (c *openAIResponsesClient) Stream(ctx context.Context, req Request, emit fu
 		return Response{}, streamErr
 	}
 
-	// Refresh tool slot indices in case authoritative output_index arrived late.
+	// Align tool slot indices strictly with orderedItems() (indexed items
+	// ascending by output_index, followed by unindexed items in arrival order)
+	// so EventToolCallReady, Response.ToolCalls, and assistant Blocks always
+	// share the exact same deterministic order.
+	ordered := inspector.orderedItems()
+	canonicalToolIdx := canonicalResponsesToolIndices(ordered)
 	for _, slot := range toolBuf.order {
-		if idx := inspector.toolOutputIndex(slot.id); idx >= 0 {
+		if idx, ok := canonicalToolIdx[slot.id]; ok {
+			slot.index = idx
+		} else if idx := inspector.toolOutputIndex(slot.id); idx >= 0 {
 			slot.index = idx
 		}
 	}
@@ -391,7 +403,7 @@ func (c *openAIResponsesClient) Stream(ctx context.Context, req Request, emit fu
 
 	resp.Content = textBuf.String()
 	resp.Thinking = thinkingBuf.String()
-	resp.Blocks = assembleOpenAIResponsesBlocks(inspector.orderedItems(), textByKey, thinkingByKey, callByID, resp.Content, resp.Thinking)
+	resp.Blocks = assembleOpenAIResponsesBlocks(ordered, textByKey, thinkingByKey, callByID, resp.Content, resp.Thinking)
 
 	switch {
 	case incomplete && (incompleteReason == "max_output_tokens" || incompleteReason == "max_tokens"):
@@ -485,7 +497,9 @@ func buildOpenAIResponsesPrompt(req Request, caps Capabilities, fallbackSchemaIn
 
 		case RoleAssistant:
 			fcMeta := extractResponsesFunctionCallMeta(m.Blocks)
+			msgPhaseByTextIdx := extractResponsesMessagePhaseByIndex(m.Blocks)
 			var parts []fantasy.MessagePart
+			textIdx := 0
 			for i := 0; i < len(m.Blocks); i++ {
 				b := m.Blocks[i]
 				switch b.Type {
@@ -521,9 +535,15 @@ func buildOpenAIResponsesPrompt(req Request, caps Capabilities, fallbackSchemaIn
 					}
 					parts = append(parts, fantasy.TextPart{Text: b.Text})
 					phase := ""
-					if allowReasoningState && i+1 < len(m.Blocks) {
-						phase = extractResponsesMessagePhase(m.Blocks[i+1])
+					if allowReasoningState {
+						if i+1 < len(m.Blocks) {
+							phase = extractResponsesAdjacentMessagePhase(m.Blocks[i+1], textIdx)
+						}
+						if phase == "" {
+							phase = msgPhaseByTextIdx[textIdx]
+						}
 					}
+					textIdx++
 					plan.assistantSlots = append(plan.assistantSlots, responsesAssistantSlot{phase: phase})
 
 				case BlockToolCall:
@@ -616,8 +636,10 @@ func buildOpenAIResponsesPrompt(req Request, caps Capabilities, fallbackSchemaIn
 //     reasoning items inline under store=false and preserves message phase + fc_* IDs.
 func makeOpenAIResponsesBodyMutator(plan responsesBodyPatchPlan) func([]byte) ([]byte, error) {
 	return func(body []byte) ([]byte, error) {
+		dec := json.NewDecoder(bytes.NewReader(body))
+		dec.UseNumber()
 		var root map[string]any
-		if err := json.Unmarshal(body, &root); err != nil {
+		if err := dec.Decode(&root); err != nil || root == nil {
 			return body, nil
 		}
 
@@ -757,15 +779,15 @@ type openAIResponsesResponseObj struct {
 }
 
 type openAIResponsesOutputItem struct {
-	ID               string `json:"id"`
-	Type             string `json:"type"`
-	Status           string `json:"status"`
-	Role             string `json:"role"`
-	Phase            string `json:"phase"`
-	CallID           string `json:"call_id"`
-	Name             string `json:"name"`
-	Arguments        string `json:"arguments"`
-	EncryptedContent string `json:"encrypted_content"`
+	ID               string  `json:"id"`
+	Type             string  `json:"type"`
+	Status           string  `json:"status"`
+	Role             string  `json:"role"`
+	Phase            string  `json:"phase"`
+	CallID           string  `json:"call_id"`
+	Name             string  `json:"name"`
+	Arguments        *string `json:"arguments"`
+	EncryptedContent string  `json:"encrypted_content"`
 	Content          []struct {
 		Type    string `json:"type"`
 		Text    string `json:"text"`
@@ -796,6 +818,7 @@ type responsesItemState struct {
 	argsBuf                strings.Builder
 	sawArgsDelta           bool
 	doneArgs               string
+	hasDoneArgs            bool
 	sawArgsDone            bool
 	addedArgs              string
 	doneItemArgs           string
@@ -834,7 +857,7 @@ func (st *responsesItemState) authoritativeArgs() string {
 	switch {
 	case st.hasDoneItemArgs:
 		return st.doneItemArgs
-	case st.sawArgsDone:
+	case st.hasDoneArgs:
 		return st.doneArgs
 	case st.sawArgsDelta:
 		return st.argsBuf.String()
@@ -928,6 +951,10 @@ func (r *openAIResponsesSSEInspector) incompleteState() (bool, string) {
 func (r *openAIResponsesSSEInspector) orderedItems() []*responsesItemState {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.orderedItemsLocked()
+}
+
+func (r *openAIResponsesSSEInspector) orderedItemsLocked() []*responsesItemState {
 	out := make([]*responsesItemState, len(r.items))
 	copy(out, r.items)
 	sort.Slice(out, func(i, j int) bool {
@@ -942,6 +969,37 @@ func (r *openAIResponsesSSEInspector) orderedItems() []*responsesItemState {
 	return out
 }
 
+func canonicalResponsesToolIndices(ordered []*responsesItemState) map[string]int {
+	maxIndexed := -1
+	for _, st := range ordered {
+		if st.hasOutputIndex && st.outputIndex > maxIndexed {
+			maxIndexed = st.outputIndex
+		}
+	}
+	useOrdinal := maxIndexed >= math.MaxInt-len(ordered)
+	nextUnindexed := 0
+	if !useOrdinal && maxIndexed >= 0 {
+		nextUnindexed = maxIndexed + 1
+	}
+	out := make(map[string]int, len(ordered))
+	for i, st := range ordered {
+		if st.itemType != "function_call" || st.callID == "" {
+			continue
+		}
+		if useOrdinal {
+			out[st.callID] = i
+			continue
+		}
+		if st.hasOutputIndex {
+			out[st.callID] = st.outputIndex
+		} else {
+			out[st.callID] = nextUnindexed
+			nextUnindexed++
+		}
+	}
+	return out
+}
+
 func (r *openAIResponsesSSEInspector) ensureFantasyIdx(st *responsesItemState) int64 {
 	if st.fantasyIdx == 0 {
 		r.nextFantasyIdx++
@@ -950,10 +1008,13 @@ func (r *openAIResponsesSSEInspector) ensureFantasyIdx(st *responsesItemState) i
 	return st.fantasyIdx
 }
 
-func (r *openAIResponsesSSEInspector) bindOutputIndex(st *responsesItemState, idx int) {
+func (r *openAIResponsesSSEInspector) bindOutputIndex(st *responsesItemState, idx int, reqID string) error {
+	if existing, ok := r.byIndex[idx]; ok && existing != st {
+		return r.streamErr(reqID, fmt.Sprintf("output_index %d already bound to another item (%q vs %q)", idx, existing.itemID, st.itemID), nil)
+	}
 	if st.hasOutputIndex && st.outputIndex == idx {
 		r.byIndex[idx] = st
-		return
+		return nil
 	}
 	if st.hasOutputIndex && r.byIndex[st.outputIndex] == st {
 		delete(r.byIndex, st.outputIndex)
@@ -961,27 +1022,51 @@ func (r *openAIResponsesSSEInspector) bindOutputIndex(st *responsesItemState, id
 	st.outputIndex = idx
 	st.hasOutputIndex = true
 	r.byIndex[idx] = st
+	return nil
 }
 
 func (r *openAIResponsesSSEInspector) registerItem(st *responsesItemState) {
-	if st.hasOutputIndex {
-		r.byIndex[st.outputIndex] = st
+	if st.streamKey == "" {
+		st.streamKey = "item:" + strconv.Itoa(st.seq)
 	}
 	if st.itemID != "" {
 		r.byItemID[st.itemID] = st
-		if st.streamKey == "" {
-			st.streamKey = st.itemID
-		}
 	}
 	if st.callID != "" {
 		r.byCallID[st.callID] = st
 	}
-	if st.streamKey == "" {
-		st.streamKey = "__doro_item_" + strconv.Itoa(st.seq)
-	}
 }
 
-func (r *openAIResponsesSSEInspector) mergeItemFields(st *responsesItemState, itemID, callID, itemType string, outputIndex *int) *responsesItemState {
+func (r *openAIResponsesSSEInspector) mergeItemFields(st *responsesItemState, itemID, callID, itemType string, outputIndex *int, reqID string) (*responsesItemState, error) {
+	if itemID != "" {
+		if st.itemID != "" && st.itemID != itemID {
+			return nil, r.streamErr(reqID, fmt.Sprintf("conflicting item_id %q for item %q", itemID, st.itemID), nil)
+		}
+		if existing, ok := r.byItemID[itemID]; ok && existing != st {
+			return nil, r.streamErr(reqID, fmt.Sprintf("duplicate item_id %q across distinct items", itemID), nil)
+		}
+	}
+	if callID != "" {
+		if st.callID != "" && st.callID != callID {
+			return nil, r.streamErr(reqID, fmt.Sprintf("conflicting call_id %q for item %q (already bound to %q)", callID, st.itemID, st.callID), nil)
+		}
+		if existing, ok := r.byCallID[callID]; ok && existing != st {
+			return nil, r.streamErr(reqID, fmt.Sprintf("duplicate call_id %q across distinct items (%q vs %q)", callID, existing.itemID, firstNonEmpty(itemID, st.itemID)), nil)
+		}
+	}
+	if itemType != "" && st.itemType != "" && st.itemType != itemType {
+		return nil, r.streamErr(reqID, fmt.Sprintf("conflicting item type %q for item %q (already %q)", itemType, firstNonEmpty(itemID, st.itemID), st.itemType), nil)
+	}
+	if outputIndex != nil {
+		if st.hasOutputIndex && st.outputIndex != *outputIndex {
+			return nil, r.streamErr(reqID, fmt.Sprintf("conflicting output_index %d for item %q (already bound to %d)", *outputIndex, firstNonEmpty(itemID, st.itemID), st.outputIndex), nil)
+		}
+		if !st.hasOutputIndex {
+			if err := r.bindOutputIndex(st, *outputIndex, reqID); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if itemID != "" && st.itemID == "" {
 		st.itemID = itemID
 	}
@@ -991,76 +1076,72 @@ func (r *openAIResponsesSSEInspector) mergeItemFields(st *responsesItemState, it
 	if itemType != "" && st.itemType == "" {
 		st.itemType = itemType
 	}
-	if outputIndex != nil && !st.hasOutputIndex {
-		r.bindOutputIndex(st, *outputIndex)
-	}
 	r.registerItem(st)
-	return st
+	return st, nil
 }
 
-func (r *openAIResponsesSSEInspector) findItem(itemID string, outputIndex *int) *responsesItemState {
+func (r *openAIResponsesSSEInspector) findItem(itemID string, outputIndex *int, reqID string) (*responsesItemState, error) {
 	if itemID != "" {
 		if st, ok := r.byItemID[itemID]; ok {
 			if outputIndex != nil {
 				if st.hasOutputIndex && st.outputIndex != *outputIndex {
-					return nil
+					return nil, r.streamErr(reqID, fmt.Sprintf("conflicting output_index %d for item %q (already bound to %d)", *outputIndex, itemID, st.outputIndex), nil)
 				}
 				if !st.hasOutputIndex {
-					r.bindOutputIndex(st, *outputIndex)
+					if err := r.bindOutputIndex(st, *outputIndex, reqID); err != nil {
+						return nil, err
+					}
 				}
 			}
-			return st
+			return st, nil
 		}
 	}
 	if outputIndex != nil {
 		if st, ok := r.byIndex[*outputIndex]; ok {
 			if itemID != "" {
 				if st.itemID != "" && st.itemID != itemID {
-					return nil
+					return nil, r.streamErr(reqID, fmt.Sprintf("conflicting item_id %q at output_index %d (already bound to %q)", itemID, *outputIndex, st.itemID), nil)
 				}
 				st.itemID = itemID
 				r.byItemID[itemID] = st
 			}
-			return st
+			return st, nil
 		}
 	}
-	return nil
+	return nil, nil
 }
 
-func (r *openAIResponsesSSEInspector) getOrCreateItem(itemID, callID, itemType string, outputIndex *int) *responsesItemState {
+func (r *openAIResponsesSSEInspector) getOrCreateItem(itemID, callID, itemType string, outputIndex *int, reqID string) (*responsesItemState, error) {
 	if itemID != "" {
 		if st, ok := r.byItemID[itemID]; ok {
-			return r.mergeItemFields(st, itemID, callID, itemType, outputIndex)
+			return r.mergeItemFields(st, itemID, callID, itemType, outputIndex, reqID)
 		}
 	}
 	if callID != "" {
 		if st, ok := r.byCallID[callID]; ok {
-			if itemID == "" || st.itemID == "" || st.itemID == itemID {
-				return r.mergeItemFields(st, itemID, callID, itemType, outputIndex)
-			}
+			return r.mergeItemFields(st, itemID, callID, itemType, outputIndex, reqID)
 		}
 	}
 	if outputIndex != nil {
 		if existing, ok := r.byIndex[*outputIndex]; ok {
-			if (itemID == "" || existing.itemID == "" || existing.itemID == itemID) &&
-				(callID == "" || existing.callID == "" || existing.callID == callID) {
-				return r.mergeItemFields(existing, itemID, callID, itemType, nil)
-			}
+			return r.mergeItemFields(existing, itemID, callID, itemType, outputIndex, reqID)
 		}
 	}
 	st := &responsesItemState{
-		seq:      len(r.items),
-		itemID:   itemID,
-		callID:   callID,
-		itemType: itemType,
+		seq:       len(r.items),
+		streamKey: "item:" + strconv.Itoa(len(r.items)),
+		itemID:    itemID,
+		callID:    callID,
+		itemType:  itemType,
 	}
 	if outputIndex != nil {
-		st.outputIndex = *outputIndex
-		st.hasOutputIndex = true
+		if err := r.bindOutputIndex(st, *outputIndex, reqID); err != nil {
+			return nil, err
+		}
 	}
 	r.items = append(r.items, st)
 	r.registerItem(st)
-	return st
+	return st, nil
 }
 
 func (r *openAIResponsesSSEInspector) InspectFrame(frame *fantasySSEFrame) ([]fantasySSEFrame, bool, error) {
@@ -1097,6 +1178,34 @@ func (r *openAIResponsesSSEInspector) InspectFrame(frame *fantasySSEFrame) ([]fa
 	}
 
 	evType := firstNonEmpty(envelope.Type, frame.Event)
+	// Dispatch Responses terminal failure/cancellation events BEFORE the generic
+	// top-level `"error"` check so response.cancelled preserves ErrKindCanceled +
+	// usage and response.failed merges terminal model/usage even when a gateway
+	// attaches a top-level `"error"` field alongside `"response"`.
+	switch evType {
+	case "response.failed", "response.cancelled", "response.canceled":
+		var ev struct {
+			Response *openAIResponsesResponseObj `json:"response"`
+		}
+		if err := json.Unmarshal([]byte(data), &ev); err != nil && evType == "response.failed" {
+			return nil, true, r.streamErr(reqID, "failed to decode response.failed", err)
+		}
+		if ev.Response != nil {
+			if ev.Response.Model != "" {
+				r.state.setModel(ev.Response.Model)
+			}
+			r.state.mergeUsage(ev.Response.Usage.toUsage())
+		}
+		if evType == "response.cancelled" || evType == "response.canceled" {
+			return nil, true, responsesCanceledError(r.ctx, reqID, r.secret)
+		}
+		if !hasResponsesObjError(ev.Response) && hasJSONValue(envelope.Error) {
+			apiErr, _ := parseProviderSSEError(ProtocolOpenAIResponses, data, frame.Event, reqID, r.secret, true)
+			return nil, true, apiErr
+		}
+		return nil, true, responsesFailedError(ev.Response, reqID, r.secret)
+	}
+
 	if hasJSONValue(envelope.Error) || strings.EqualFold(strings.TrimSpace(frame.Event), "error") || strings.EqualFold(evType, "error") {
 		apiErr, _ := parseProviderSSEError(ProtocolOpenAIResponses, data, frame.Event, reqID, r.secret, true)
 		return nil, true, apiErr
@@ -1112,8 +1221,10 @@ func (r *openAIResponsesSSEInspector) InspectFrame(frame *fantasySSEFrame) ([]fa
 	needStripNullError := len(bytes.TrimSpace(envelope.Error)) > 0
 	needInjectType := strings.TrimSpace(envelope.Type) == "" && strings.HasPrefix(evType, "response.")
 	if needStripNullError || needInjectType {
+		dec := json.NewDecoder(strings.NewReader(data))
+		dec.UseNumber()
 		var rawObj map[string]any
-		if json.Unmarshal([]byte(data), &rawObj) == nil && rawObj != nil {
+		if dec.Decode(&rawObj) == nil && rawObj != nil {
 			if needStripNullError {
 				delete(rawObj, "error")
 			}
@@ -1181,11 +1292,11 @@ func (r *openAIResponsesSSEInspector) InspectFrame(frame *fantasySSEFrame) ([]fa
 
 	case "response.function_call_arguments.delta", "response.function_call_arguments.done":
 		var ev struct {
-			ItemID      string `json:"item_id"`
-			OutputIndex *int   `json:"output_index"`
-			Name        string `json:"name"`
-			Delta       string `json:"delta"`
-			Arguments   string `json:"arguments"`
+			ItemID      string  `json:"item_id"`
+			OutputIndex *int    `json:"output_index"`
+			Name        string  `json:"name"`
+			Delta       string  `json:"delta"`
+			Arguments   *string `json:"arguments"`
 		}
 		if err := json.Unmarshal([]byte(data), &ev); err != nil {
 			return nil, true, r.streamErr(reqID, fmt.Sprintf("failed to decode %s", evType), err)
@@ -1193,7 +1304,10 @@ func (r *openAIResponsesSSEInspector) InspectFrame(frame *fantasySSEFrame) ([]fa
 		if ev.OutputIndex != nil && *ev.OutputIndex < 0 {
 			return nil, true, r.streamErr(reqID, fmt.Sprintf("invalid negative output_index %d in %s", *ev.OutputIndex, evType), nil)
 		}
-		st := r.findItem(ev.ItemID, ev.OutputIndex)
+		st, err := r.findItem(ev.ItemID, ev.OutputIndex, reqID)
+		if err != nil {
+			return nil, true, err
+		}
 		isDelta := evType == "response.function_call_arguments.delta"
 		if st == nil || st.itemType != "function_call" || (isDelta && st.itemDone) {
 			return nil, true, r.streamErr(reqID, fmt.Sprintf("received %s for unknown, closed, or non-function item (item_id=%q)", strings.TrimPrefix(evType, "response."), ev.ItemID), nil)
@@ -1211,7 +1325,10 @@ func (r *openAIResponsesSSEInspector) InspectFrame(frame *fantasySSEFrame) ([]fa
 			if ev.Name != "" && st.name == "" {
 				st.name = ev.Name
 			}
-			st.doneArgs = ev.Arguments
+			if ev.Arguments != nil {
+				st.doneArgs = *ev.Arguments
+				st.hasDoneArgs = true
+			}
 			st.sawArgsDone = true
 		}
 
@@ -1235,14 +1352,19 @@ func (r *openAIResponsesSSEInspector) InspectFrame(frame *fantasySSEFrame) ([]fa
 			status = "incomplete"
 		}
 		switch strings.ToLower(strings.TrimSpace(ev.Response.Status)) {
-		case "incomplete":
-			status = "incomplete"
+		case "", "completed":
+			// keep status derived from event type
 		case "failed":
 			return nil, true, responsesFailedError(ev.Response, reqID, r.secret)
 		case "cancelled", "canceled":
 			return nil, true, responsesCanceledError(r.ctx, reqID, r.secret)
+		default:
+			// Allowlist explicit "completed" only; treat "incomplete", "queued",
+			// "in_progress", or any unrecognized status as incomplete so tools
+			// are never dispatched on non-completed turns.
+			status = "incomplete"
 		}
-		if ev.Response.Error != nil && (strings.TrimSpace(ev.Response.Error.Message) != "" || stringifyAny(ev.Response.Error.Code) != "" || strings.TrimSpace(ev.Response.Error.Type) != "") {
+		if hasResponsesObjError(ev.Response) {
 			return nil, true, responsesFailedError(ev.Response, reqID, r.secret)
 		}
 		if ev.Response.IncompleteDetails != nil {
@@ -1263,18 +1385,17 @@ func (r *openAIResponsesSSEInspector) InspectFrame(frame *fantasySSEFrame) ([]fa
 			pre = append(pre, frames...)
 		}
 
-		for _, st := range r.items {
-			if st.itemType == "reasoning" && st.fantasyReasoningActive {
-				pre = append(pre, makeSyntheticReasoningItemFrame("response.output_item.done", st.streamKey))
-				st.fantasyReasoningActive = false
-			}
+		// Atomically validate EVERY function_call across all reconciled output
+		// snapshots BEFORE flushing any synthetic output_item.done to Fantasy.
+		ordered := r.orderedItemsLocked()
+		for _, st := range ordered {
 			if st.itemType != "function_call" {
 				continue
 			}
 			statusLower := strings.ToLower(strings.TrimSpace(st.status))
-			if statusLower == "incomplete" ||
-				statusLower == "in_progress" ||
-				r.terminalStatus == "incomplete" {
+			if r.terminalStatus != "completed" ||
+				(statusLower != "" && statusLower != "completed") ||
+				(!st.itemDone && !st.sawArgsDone) {
 				return nil, true, &APIError{
 					Kind:      ErrKindInvalidToolArgs,
 					Protocol:  ProtocolOpenAIResponses,
@@ -1298,7 +1419,21 @@ func (r *openAIResponsesSSEInspector) InspectFrame(frame *fantasySSEFrame) ([]fa
 					Message:   fmt.Sprintf("function_call %q (output_index=%d) missing call_id", st.name, st.effectiveToolIndex()),
 				}
 			}
-			if !st.sentToFantasyDone {
+			if _, err := validateToolArguments(st.authoritativeArgs()); err != nil {
+				return nil, true, &APIError{
+					Kind:      ErrKindInvalidToolArgs,
+					Protocol:  ProtocolOpenAIResponses,
+					RequestID: RedactSecrets(reqID, r.secret),
+					Message:   fmt.Sprintf("tool call %q (output_index=%d, call_id=%q): %v", st.name, st.effectiveToolIndex(), st.callID, err),
+				}
+			}
+		}
+		for _, st := range ordered {
+			if st.itemType == "reasoning" && st.fantasyReasoningActive {
+				pre = append(pre, makeSyntheticReasoningItemFrame("response.output_item.done", st.streamKey))
+				st.fantasyReasoningActive = false
+			}
+			if st.itemType == "function_call" && !st.sentToFantasyDone {
 				pre = append(pre, r.flushFunctionCallToFantasy(st, true)...)
 			}
 		}
@@ -1308,24 +1443,6 @@ func (r *openAIResponsesSSEInspector) InspectFrame(frame *fantasySSEFrame) ([]fa
 		// frames so keep-alive proxies, post-completed disconnects, or duplicate
 		// terminal frames can never hang, fail, or double-count a completed turn.
 		terminalEOF = true
-
-	case "response.failed", "response.cancelled", "response.canceled":
-		var ev struct {
-			Response *openAIResponsesResponseObj `json:"response"`
-		}
-		if err := json.Unmarshal([]byte(data), &ev); err != nil && evType == "response.failed" {
-			return nil, true, r.streamErr(reqID, "failed to decode response.failed", err)
-		}
-		if ev.Response != nil {
-			if ev.Response.Model != "" {
-				r.state.setModel(ev.Response.Model)
-			}
-			r.state.mergeUsage(ev.Response.Usage.toUsage())
-		}
-		if evType == "response.failed" {
-			return nil, true, responsesFailedError(ev.Response, reqID, r.secret)
-		}
-		return nil, true, responsesCanceledError(r.ctx, reqID, r.secret)
 	}
 
 	extra, drop := emitInspectorFrames(frame, pre, dropCurrent)
@@ -1393,16 +1510,16 @@ func (r *openAIResponsesSSEInspector) handlePartEvent(evType, data, reqID string
 	if payload == "" {
 		return nil, true, nil
 	}
-	st := r.getOrCreateItem(ev.ItemID, "", itemType, ev.OutputIndex)
+	st, err := r.getOrCreateItem(ev.ItemID, "", itemType, ev.OutputIndex, reqID)
+	if err != nil {
+		return nil, true, err
+	}
 	alreadySeen := st.markPartSeen(partKind, partIdx)
 	if isDone && alreadySeen {
 		return nil, true, nil
 	}
 	if itemType == "reasoning" {
 		return r.ensureReasoningActiveAndEmitDelta(st, synthEv, partIdx, payload), true, nil
-	}
-	if evType == "response.output_text.delta" && ev.ItemID == st.streamKey {
-		return nil, false, nil
 	}
 	return []fantasySSEFrame{makeSyntheticTextDeltaFrame(st.streamKey, payload)}, true, nil
 }
@@ -1433,12 +1550,10 @@ func (r *openAIResponsesSSEInspector) reconcileOutputItem(
 		return nil, true, r.streamErr(reqID, "failed to decode OpenAI Responses output item", err)
 	}
 	itemType := strings.TrimSpace(item.Type)
-	if itemType == "function_call" && item.CallID != "" {
-		if existing, ok := r.byCallID[item.CallID]; ok && item.ID != "" && existing.itemID != "" && existing.itemID != item.ID {
-			return nil, true, r.streamErr(reqID, fmt.Sprintf("duplicate function_call call_id %q across distinct items (%q vs %q)", item.CallID, existing.itemID, item.ID), nil)
-		}
+	st, err := r.getOrCreateItem(item.ID, item.CallID, itemType, outputIndex, reqID)
+	if err != nil {
+		return nil, true, err
 	}
-	st := r.getOrCreateItem(item.ID, item.CallID, itemType, outputIndex)
 	if item.Status != "" {
 		st.status = item.Status
 	} else if isDone && (!fromTerminal || terminalCompleted) && strings.EqualFold(strings.TrimSpace(st.status), "in_progress") {
@@ -1447,21 +1562,13 @@ func (r *openAIResponsesSSEInspector) reconcileOutputItem(
 	if item.Name != "" {
 		st.name = item.Name
 	}
-	if item.CallID != "" {
-		st.callID = item.CallID
-		r.byCallID[item.CallID] = st
-	}
-	if item.ID != "" {
-		st.itemID = item.ID
-		r.byItemID[item.ID] = st
-	}
 	if phase := strings.TrimSpace(item.Phase); phase != "" {
 		st.phase = phase
 	}
 
 	if isDone {
-		statusLower := strings.ToLower(strings.TrimSpace(item.Status))
-		if statusLower == "incomplete" || statusLower == "in_progress" {
+		statusLower := strings.ToLower(strings.TrimSpace(st.status))
+		if statusLower != "" && statusLower != "completed" {
 			st.itemDone = false
 		} else if !fromTerminal || statusLower == "completed" || terminalCompleted {
 			st.itemDone = true
@@ -1525,22 +1632,33 @@ func (r *openAIResponsesSSEInspector) reconcileOutputItem(
 		return out, true, nil
 
 	case "function_call":
-		if item.Arguments != "" {
+		if item.Arguments != nil {
 			if isDone {
-				st.doneItemArgs = item.Arguments
+				st.doneItemArgs = *item.Arguments
 				st.hasDoneItemArgs = true
 			} else {
-				st.addedArgs = item.Arguments
+				st.addedArgs = *item.Arguments
 			}
 		}
 		if fromTerminal || st.callID == "" {
 			return nil, true, nil
 		}
-		statusLower := strings.ToLower(strings.TrimSpace(item.Status))
-		if isDone && (statusLower == "incomplete" || statusLower == "in_progress") {
+		if isDone {
+			// Defer emitting synthetic response.output_item.done until normal
+			// terminal response.completed merges all response.output snapshots
+			// and validates the whole tool batch atomically. Still flush
+			// synthetic added + pending deltas once call_id arrives on a normal
+			// output_item.done so delayed-call_id deltas stream live.
+			statusLower := strings.ToLower(strings.TrimSpace(st.status))
+			if statusLower != "" && statusLower != "completed" {
+				return nil, true, nil
+			}
+			if !st.sentToFantasyAdded {
+				return r.flushFunctionCallToFantasy(st, false), true, nil
+			}
 			return nil, true, nil
 		}
-		return r.flushFunctionCallToFantasy(st, isDone), true, nil
+		return r.flushFunctionCallToFantasy(st, false), true, nil
 
 	default:
 		if itemType != "" && isValidJSONObject(trimmed) && (len(st.rawItem) == 0 || !fromTerminal) {
@@ -1674,6 +1792,7 @@ func assembleOpenAIResponsesBlocks(
 	}
 
 	out := make([]ContentBlock, 0, len(items))
+	textIdx := 0
 	for _, st := range items {
 		switch st.itemType {
 		case "reasoning":
@@ -1687,10 +1806,12 @@ func assembleOpenAIResponsesBlocks(
 			if sb := textByKey[st.streamKey]; sb != nil && sb.Len() > 0 {
 				out = append(out, TextBlock(sb.String()))
 				if st.phase != "" {
-					if metaBytes, err := json.Marshal(openAIResponsesMessageMeta{ItemID: st.itemID, Phase: st.phase}); err == nil {
+					idx := textIdx
+					if metaBytes, err := json.Marshal(openAIResponsesMessageMeta{ItemID: st.itemID, Phase: st.phase, TextIndex: &idx}); err == nil {
 						out = append(out, ProviderBlock(ProtocolOpenAIResponses, openAIResponsesProviderKindMessageMeta, metaBytes))
 					}
 				}
+				textIdx++
 			}
 		case "function_call":
 			if tc, ok := callByID[st.callID]; ok {
@@ -1744,7 +1865,7 @@ func extractResponsesFunctionCallMeta(blocks []ContentBlock) map[string]string {
 	return out
 }
 
-func extractResponsesMessagePhase(b ContentBlock) string {
+func extractResponsesAdjacentMessagePhase(b ContentBlock, textIdx int) string {
 	if b.Type != BlockProvider || b.Provider == nil ||
 		NormalizeProtocol(b.Provider.Protocol) != ProtocolOpenAIResponses ||
 		strings.TrimSpace(b.Provider.Kind) != openAIResponsesProviderKindMessageMeta {
@@ -1754,7 +1875,32 @@ func extractResponsesMessagePhase(b ContentBlock) string {
 	if json.Unmarshal(b.Provider.Data, &meta) != nil {
 		return ""
 	}
+	if meta.TextIndex != nil && *meta.TextIndex != textIdx {
+		return ""
+	}
 	return strings.TrimSpace(meta.Phase)
+}
+
+func extractResponsesMessagePhaseByIndex(blocks []ContentBlock) map[int]string {
+	var out map[int]string
+	for _, b := range blocks {
+		if b.Type != BlockProvider || b.Provider == nil ||
+			NormalizeProtocol(b.Provider.Protocol) != ProtocolOpenAIResponses ||
+			strings.TrimSpace(b.Provider.Kind) != openAIResponsesProviderKindMessageMeta {
+			continue
+		}
+		var meta openAIResponsesMessageMeta
+		if json.Unmarshal(b.Provider.Data, &meta) != nil || meta.TextIndex == nil || *meta.TextIndex < 0 {
+			continue
+		}
+		if phase := strings.TrimSpace(meta.Phase); phase != "" {
+			if out == nil {
+				out = make(map[int]string)
+			}
+			out[*meta.TextIndex] = phase
+		}
+	}
+	return out
 }
 
 func ensureReasoningReplaySummary(raw json.RawMessage) json.RawMessage {
@@ -1812,6 +1958,11 @@ func responsesCanceledError(ctx context.Context, requestID, secret string) error
 		Message:   "response canceled",
 		Err:       cause,
 	}
+}
+
+func hasResponsesObjError(r *openAIResponsesResponseObj) bool {
+	return r != nil && r.Error != nil &&
+		(strings.TrimSpace(r.Error.Message) != "" || stringifyAny(r.Error.Code) != "" || strings.TrimSpace(r.Error.Type) != "")
 }
 
 func responsesFailedError(r *openAIResponsesResponseObj, requestID, secret string) error {

@@ -545,6 +545,7 @@ func (r *Runtime) enrichRuntimeError(ev *EvalError) {
 	}
 	if hint := r.runtimeHint(ev.Message); hint != "" {
 		ev.Message += " (hint: " + r.boundedHint(hint, maxHintBytes) + ")"
+		ev.HintAdded = true
 	}
 }
 

@@ -57,16 +57,17 @@ func collapseStackFrames(frames []StackFrame) []StackFrame {
 
 // EvalError represents a syntax, runtime, or interrupt error with user-source position.
 type EvalError struct {
-	Kind     ErrorKind
-	TurnSeq  int64 // globally monotonic turn sequence number (0 if error occurred before sequence allocation)
-	Message  string
-	Filename string
-	Line     int // 1-based line in user source (0 if unknown)
-	Column   int // 1-based column in user source (0 if unknown)
-	Stack    []StackFrame
-	Started  bool // true when user JS execution had started before interruption
-	Stuck    bool // true when an interrupt failed to stop the event loop within InterruptGrace
-	Cause    error
+	Kind      ErrorKind
+	TurnSeq   int64 // globally monotonic turn sequence number (0 if error occurred before sequence allocation)
+	Message   string
+	Filename  string
+	Line      int // 1-based line in user source (0 if unknown)
+	Column    int // 1-based column in user source (0 if unknown)
+	Stack     []StackFrame
+	Started   bool // true when user JS execution had started before interruption
+	Stuck     bool // true when an interrupt failed to stop the event loop within InterruptGrace
+	Cause     error
+	HintAdded bool // enrichRuntimeError appended a hint to Message
 }
 
 func (e *EvalError) Error() string {

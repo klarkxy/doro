@@ -1,6 +1,7 @@
 package mcpserver
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -170,18 +171,53 @@ func TestMCPHistoryHintAfterSessionChange(t *testing.T) {
 func TestMCPExpiredHintOnlyChangesReceipt(t *testing.T) {
 	const ref = "ReferenceError: _9 is not defined"
 	const original = ref + " (hint: save _)"
-	jsErr := &mode.Error{Status: mode.StatusRuntimeError, Message: original, Filename: "turn-10.js", Line: 3}
+	jsErr := &mode.Error{Status: mode.StatusRuntimeError, Message: original, Filename: "turn-10.js", Line: 3, HintAdded: true}
 	sub := host.SubmitResult{State: host.StateHot, Result: mode.Result{
 		Status: mode.StatusRuntimeError, Error: jsErr, SessionClosed: true, LogsTruncated: true,
 	}}
 	out := RunCodeOutput{Notice: "Earlier notice.", Error: jsErr}
 	applyResultHints(&out, sub)
+	if !jsErr.HintAdded || out.Error.HintAdded {
+		t.Fatalf("incorrect provenance: original=%+v receipt=%+v", jsErr, out.Error)
+	}
 	if jsErr.Message != original || out.Error.Message != ref || out.Error.Filename != jsErr.Filename || out.Error.Line != jsErr.Line {
 		t.Fatalf("original=%+v receipt=%+v", jsErr, out.Error)
 	}
 	for _, part := range []string{"Earlier notice.", "window closed", "Foreground logs"} {
 		if !strings.Contains(out.Notice, part) {
 			t.Errorf("%q missing %q", out.Notice, part)
+		}
+	}
+}
+
+func TestMCPPreservesScriptHistoryHintAfterSessionChange(t *testing.T) {
+	c := openWindowClient(t, t.TempDir(), t.TempDir(), "readonly")
+	defer c.close()
+	// Even a byte-for-byte copy of a VM hint belongs to the script on rethrow.
+	generated := runtimeFailure(t, c, "source", "_9")
+	if !strings.Contains(generated, " (hint: ") {
+		t.Fatalf("missing source hint: %q", generated)
+	}
+	for _, action := range []string{"reset", "close"} {
+		for _, msg := range []string{"ReferenceError: _9 is not defined (hint: keep my explanation)", generated} {
+			res, err := c.cs.CallTool(t.Context(), &mcp.CallToolParams{Name: RunCodeToolName, Arguments: map[string]any{
+				"session": action, "code": "await session." + action + "(); throw inputs.message",
+				"inputs": map[string]any{"message": msg},
+			}})
+			if err != nil || !res.IsError || len(res.Content) != 1 {
+				t.Fatalf("%s: %v, %v", action, res, err)
+			}
+			out := decodeRunCodeOutput(t, res)
+			var serialized RunCodeOutput
+			body, ok := res.Content[0].(*mcp.TextContent)
+			if !ok || json.Unmarshal([]byte(body.Text), &serialized) != nil {
+				t.Fatalf("%s: expected JSON text: %v", action, res.Content)
+			}
+			for _, got := range []RunCodeOutput{out, serialized} {
+				if got.Error == nil || got.Error.Message != msg || !strings.Contains(got.Notice, action) {
+					t.Errorf("%s: expected unchanged %q, got %v with notice %q", action, msg, got.Error, got.Notice)
+				}
+			}
 		}
 	}
 }

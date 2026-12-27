@@ -91,6 +91,9 @@ type Error struct {
 	Stack         []StackFrame `json:"stack,omitempty"`
 	SessionClosed bool         `json:"session_closed,omitempty"`
 	Cause         error        `json:"-"`
+	// HintAdded distinguishes a runtime suggestion appended to Message
+	// from identical text supplied by the script. Host bookkeeping only.
+	HintAdded bool `json:"-"`
 }
 
 func (e *Error) Error() string {
@@ -1002,17 +1005,19 @@ func (s *Session) mapSubmitError(turnCtx context.Context, actor string, depth in
 					Stack:         stack,
 					SessionClosed: innerSE.SessionClosed || s.Closed(),
 					Cause:         innerSE,
+					HintAdded:     ev.HintAdded,
 				}
 				return makeErrorResult(turnSnap, se, false)
 			}
 			se := &Error{
-				Status:   StatusRuntimeError,
-				Message:  ev.Message,
-				Filename: ev.Filename,
-				Line:     ev.Line,
-				Column:   ev.Column,
-				Stack:    convertStack(ev.Stack),
-				Cause:    ev,
+				Status:    StatusRuntimeError,
+				Message:   ev.Message,
+				Filename:  ev.Filename,
+				Line:      ev.Line,
+				Column:    ev.Column,
+				Stack:     convertStack(ev.Stack),
+				Cause:     ev,
+				HintAdded: ev.HintAdded,
 			}
 			return makeErrorResult(turnSnap, se, false)
 		}

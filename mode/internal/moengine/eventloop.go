@@ -98,6 +98,11 @@ type asyncScope struct {
 	reload *evalScope // cancellation for a discarded module initialization
 }
 
+type pendingInterrupt struct {
+	scope int64
+	cause any
+}
+
 // EventLoop owns a single moejs.Runtime and runs all JS execution and timer
 // callbacks sequentially on one dedicated goroutine.
 type EventLoop struct {
@@ -118,15 +123,18 @@ type EventLoop struct {
 	canceledScopes    map[int64]struct{}
 	pendingReactions  uint64
 	runningScope      int64
+	inDrain           bool
+	drainOwnerScope   int64
 	interruptSeq      uint64
-	interruptBarriers []func()         // run under mu between jobs, before isolated awaits
-	activeInterrupts  map[uint64]int64 // tok -> target scope (0 = global/unscoped)
+	interruptBarriers []func()                    // run under mu between jobs, before isolated awaits
+	activeInterrupts  map[uint64]int64            // tok -> target scope (0 = global/unscoped)
+	pendingInterrupts map[uint64]pendingInterrupt // deferred scoped interrupts for bounded escalation
 
 	// activeScope holds the ID of the currently active foreground turn (0 when idle).
 	// goroutineID and jobActive detect reentrant blocking calls made from the loop goroutine itself.
 	// inTimer, depthBiasApplied, execScope, asyncStack, sharedBatch, lastBatchScope,
-	// pendingSubs, selfInterruptedScope, and Promise bootstrap handles are accessed
-	// exclusively on the single loop goroutine.
+	// pendingSubs, settledPin, selfInterruptedScope, and Promise bootstrap handles are
+	// accessed exclusively on the single loop goroutine.
 	activeScope          atomic.Int64
 	goroutineID          atomic.Uint64
 	jobActive            atomic.Bool
@@ -139,6 +147,7 @@ type EventLoop struct {
 	awaitJobs            []func(*moejs.Runtime)
 	nextSubID            uint64
 	pendingSubs          map[uint64]*pendingReaction
+	settledPin           []*moejs.Object
 	selfInterruptedScope int64
 
 	nativeQueueMicrotask *moejs.Object
@@ -149,6 +158,7 @@ type EventLoop struct {
 	assimilateThenable   *moejs.Object
 	internalZeroCtor     *moejs.Object
 	internalThenDepth    int
+	nativeThenDepth      int
 
 	// Optional loop-goroutine-only test hook invoked when an await observer delivers.
 	onAwaitObserver func(scope int64)
@@ -196,6 +206,7 @@ func NewEventLoop(cfg EventLoopConfig) *EventLoop {
 		liveScopes:         make(map[int64]*hostLifetime),
 		canceledScopes:     make(map[int64]struct{}),
 		activeInterrupts:   make(map[uint64]int64),
+		pendingInterrupts:  make(map[uint64]pendingInterrupt),
 		pendingSubs:        make(map[uint64]*pendingReaction),
 		wrappedMicrotasks:  make(map[*moejs.Object]struct{}),
 		wakeupCh:           make(chan struct{}, 1),
@@ -242,14 +253,18 @@ func NewEventLoop(cfg EventLoopConfig) *EventLoop {
 // while restoring the caller's scope before returning.
 func (l *EventLoop) NewPromise() (p moejs.Value, resolve, reject func(moejs.Value) error) {
 	p, rawResolve, rawReject := l.vm.NewPromise()
+	pObj := nativePromise(p)
 	wrap := func(settle func(moejs.Value) error) func(moejs.Value) error {
 		return func(v moejs.Value) error {
+			l.pinSettled(pObj)
 			if l.realm.CallDepth() > 0 {
 				return settle(v)
 			}
 			prevExec := l.execScope
 			l.mu.Lock()
 			prevRunning := l.runningScope
+			prevInDrain := l.inDrain
+			prevDrainOwner := l.drainOwnerScope
 			l.mu.Unlock()
 
 			l.realm.HoldJobs()
@@ -260,6 +275,8 @@ func (l *EventLoop) NewPromise() (p moejs.Value, resolve, reject func(moejs.Valu
 			l.execScope = prevExec
 			l.mu.Lock()
 			l.runningScope = prevRunning
+			l.inDrain = prevInDrain
+			l.drainOwnerScope = prevDrainOwner
 			l.mu.Unlock()
 			return err
 		}
@@ -364,13 +381,47 @@ func (l *EventLoop) callWithDepthLimit(fn func() (moejs.Value, error)) (moejs.Va
 	return fn()
 }
 
+// pinSettled retains a strong reference to a settled Promise for the remainder
+// of the current EventLoop job so Go GC cannot collect anonymous intermediate
+// Promises in a chain before recoverDroppedReactions reads PromiseResult().
+// Loop-goroutine only.
+func (l *EventLoop) pinSettled(p *moejs.Object) {
+	if p == nil || len(l.pendingSubs) == 0 {
+		return
+	}
+	l.settledPin = append(l.settledPin, p)
+}
+
+func (l *EventLoop) clearSettledPins() {
+	if len(l.settledPin) == 0 {
+		return
+	}
+	clear(l.settledPin)
+	if cap(l.settledPin) > 256 {
+		l.settledPin = nil
+	} else {
+		l.settledPin = l.settledPin[:0]
+	}
+}
+
 // clearExecScopeForDrain drops execScope and runningScope to unattributed before
 // realm.ReleaseJobs drains native microtasks so untracked native continuations
 // cannot borrow the synchronous caller's turn authorization.
 func (l *EventLoop) clearExecScopeForDrain() {
+	l.clearExecScopeForDrainOwner(0)
+}
+
+func (l *EventLoop) clearExecScopeForDrainOwner(ownerHint int64) {
 	prev := l.execScope.id
 	l.execScope = asyncScope{}
 	l.mu.Lock()
+	owner := l.runningScope
+	if owner == 0 {
+		owner = prev
+	}
+	if owner == 0 {
+		owner = ownerHint
+	}
 	if l.runningScope != 0 {
 		l.releaseScopeInterruptsLocked(l.runningScope)
 	}
@@ -378,6 +429,8 @@ func (l *EventLoop) clearExecScopeForDrain() {
 		l.releaseScopeInterruptsLocked(prev)
 	}
 	l.runningScope = 0
+	l.inDrain = true
+	l.drainOwnerScope = owner
 	l.mu.Unlock()
 }
 
@@ -478,6 +531,47 @@ func (l *EventLoop) releaseScopeInterruptsLocked(scope int64) {
 	}
 }
 
+// releaseAllScopedInterruptsLocked clears any per-scope interrupt tokens once
+// a job has completely exited on the loop goroutine so a canceled turn's
+// interrupt flag can never leak into recoverDroppedReactions(), peer awaitJobs,
+// or a subsequent turn before EndInterrupt's barrier runs.
+func (l *EventLoop) releaseAllScopedInterruptsLocked() {
+	if len(l.activeInterrupts) == 0 {
+		return
+	}
+	changed := false
+	for tok, target := range l.activeInterrupts {
+		if target > 0 {
+			delete(l.activeInterrupts, tok)
+			changed = true
+		}
+	}
+	if changed && len(l.activeInterrupts) == 0 && !l.closing && !l.closed {
+		l.vm.ClearInterrupt()
+	}
+}
+
+func (l *EventLoop) isScopeLiveLocked(scope int64) bool {
+	if scope <= 0 {
+		return false
+	}
+	_, ok := l.liveScopes[scope]
+	return ok
+}
+
+// canInterruptUnattributedDrainLocked reports whether an interrupt for scope
+// may safely force-interrupt an unattributed native microtask drain
+// (runningScope == 0 && inDrain, e.g. dynamic eval / new Function CPU spin).
+// Requiring scope to be live guarantees a late/stale interrupt from a finished
+// turn can never poison a subsequent turn, and a drain owned by a different
+// live foreground turn is never interrupted collaterally.
+func (l *EventLoop) canInterruptUnattributedDrainLocked(scope int64) bool {
+	if !l.inDrain || l.runningScope != 0 || !l.isScopeLiveLocked(scope) {
+		return false
+	}
+	return l.drainOwnerScope == 0 || l.drainOwnerScope == scope || !l.isScopeLiveLocked(l.drainOwnerScope)
+}
+
 func (l *EventLoop) restoreScopeOnExit(stackBase int, prevExec asyncScope, prevRunning, scope int64) {
 	var unwound []int64
 	if len(l.asyncStack) > stackBase {
@@ -521,6 +615,26 @@ func (l *EventLoop) WithScopeOnLoop(scope int64, fn func()) {
 	l.withAsyncScope(asyncScope{id: scope, hosts: hosts}, fn)
 }
 
+// releaseForeignScopedInterruptsLocked clears per-scope interrupt tokens targeting
+// other scopes when entering a top-level scope execution (prevRunning == 0), so a
+// canceled turn's interrupt set during an unattributed drain gap can never hit an
+// unrelated surviving turn's reaction or timer.
+func (l *EventLoop) releaseForeignScopedInterruptsLocked(scope int64) {
+	if scope <= 0 || len(l.activeInterrupts) == 0 {
+		return
+	}
+	changed := false
+	for tok, target := range l.activeInterrupts {
+		if target > 0 && target != scope {
+			delete(l.activeInterrupts, tok)
+			changed = true
+		}
+	}
+	if changed && len(l.activeInterrupts) == 0 && !l.closing && !l.closed {
+		l.vm.ClearInterrupt()
+	}
+}
+
 // withAsyncScope executes fn on the loop goroutine with execScope and runningScope
 // bound to scope, restoring the previous scope on normal return, throw, or panic.
 func (l *EventLoop) withAsyncScope(scope asyncScope, fn func()) {
@@ -530,6 +644,9 @@ func (l *EventLoop) withAsyncScope(scope asyncScope, fn func()) {
 	prevRunning := l.runningScope
 	l.runningScope = scope.id
 	l.execScope = scope
+	if prevRunning == 0 && scope.id > 0 {
+		l.releaseForeignScopedInterruptsLocked(scope.id)
+	}
 	l.mu.Unlock()
 	l.asyncStack = append(l.asyncStack, asyncScopeFrame{
 		prevExec:    prevExec,
@@ -627,18 +744,20 @@ func (l *EventLoop) wrapMicrotask(r *moejs.Realm, _ moejs.Value, args []moejs.Va
 	}
 
 	wrapped := makeHostFunc(r, "microtask", 0, func(rlm *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
-		if !l.claimReactionExecution(sub) {
-			return moejs.Undefined(), nil
-		}
 		if l.IsScopeCanceled(origin.id) {
+			l.retireReaction(sub)
 			return moejs.Undefined(), nil
 		}
-		l.noteBatchScope(origin.id)
 		var err error
 		l.withAsyncScope(origin, func() {
 			if l.currentScopeCanceled() {
+				l.retireReaction(sub)
 				return
 			}
+			if !l.claimReactionExecution(sub) {
+				return
+			}
+			l.noteBatchScope(origin.id)
 			_, err = l.callWithDepthLimit(func() (moejs.Value, error) {
 				return rlm.CallObject(cb, moejs.Undefined(), nil)
 			})
@@ -812,14 +931,25 @@ func (l *EventLoop) BeginInterrupt(scope int64, cause error) uint64 {
 }
 
 // BeginInterruptForScope registers an interrupt token and calls vm.Interrupt(v) only when
-// scope == 0 or the event loop is currently executing JS belonging to scope.
+// scope == 0, the event loop is currently executing JS belonging to scope, or an
+// unattributed native microtask drain (such as dynamic eval) is running while scope
+// is live and no other live foreground turn owns the drain.
+// Deferred scoped interrupts are retained in pendingInterrupts so EndInterrupt can
+// escalate cleanly if the loop transitions from a peer reaction into an unattributed
+// CPU busy-loop before reaching the interrupt barrier.
 func (l *EventLoop) BeginInterruptForScope(scope int64, v any) uint64 {
 	l.mu.Lock()
 	l.interruptSeq++
 	tok := l.interruptSeq
-	if scope == 0 || l.runningScope == scope {
+	if l.closing || l.closed {
+		l.mu.Unlock()
+		return tok
+	}
+	if scope == 0 || l.runningScope == scope || l.canInterruptUnattributedDrainLocked(scope) {
 		l.activeInterrupts[tok] = scope
 		l.vm.Interrupt(v)
+	} else if scope > 0 {
+		l.pendingInterrupts[tok] = pendingInterrupt{scope: scope, cause: v}
 	}
 	l.mu.Unlock()
 	return tok
@@ -836,11 +966,14 @@ func (l *EventLoop) EndInterrupt(tok uint64, grace time.Duration) bool {
 	l.mu.Lock()
 	if l.closing || l.closed {
 		delete(l.activeInterrupts, tok)
+		delete(l.pendingInterrupts, tok)
 		l.mu.Unlock()
 		return false
 	}
+	_, hasDeferred := l.pendingInterrupts[tok]
 	l.interruptBarriers = append(l.interruptBarriers, func() {
 		delete(l.activeInterrupts, tok)
+		delete(l.pendingInterrupts, tok)
 		if len(l.activeInterrupts) == 0 {
 			l.vm.ClearInterrupt()
 		}
@@ -853,17 +986,61 @@ func (l *EventLoop) EndInterrupt(tok uint64, grace time.Duration) bool {
 		case <-cleared:
 			return true
 		default:
+			l.mu.Lock()
+			delete(l.pendingInterrupts, tok)
+			l.mu.Unlock()
 			return false
 		}
 	}
 	timer := time.NewTimer(grace)
 	defer timer.Stop()
+
+	if hasDeferred {
+		escalateStep := min(grace/3, 20*time.Millisecond)
+		if escalateStep > 0 && escalateStep < grace {
+			ticker := time.NewTicker(escalateStep)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-cleared:
+					return true
+				case <-l.doneCh:
+					return false
+				case <-timer.C:
+					l.mu.Lock()
+					delete(l.pendingInterrupts, tok)
+					l.mu.Unlock()
+					return false
+				case <-ticker.C:
+					l.mu.Lock()
+					pi, ok := l.pendingInterrupts[tok]
+					if !ok || l.closing || l.closed {
+						l.mu.Unlock()
+						goto waitFinal
+					}
+					if l.runningScope == pi.scope || l.canInterruptUnattributedDrainLocked(pi.scope) {
+						delete(l.pendingInterrupts, tok)
+						l.activeInterrupts[tok] = pi.scope
+						l.vm.Interrupt(pi.cause)
+						l.mu.Unlock()
+						goto waitFinal
+					}
+					l.mu.Unlock()
+				}
+			}
+		}
+	}
+
+waitFinal:
 	select {
 	case <-cleared:
 		return true
 	case <-l.doneCh:
 		return false
 	case <-timer.C:
+		l.mu.Lock()
+		delete(l.pendingInterrupts, tok)
+		l.mu.Unlock()
 		return false
 	}
 }
@@ -1006,6 +1183,7 @@ func (l *EventLoop) runJobSafe(job func(*moejs.Runtime)) {
 			}
 		}
 		l.internalThenDepth = 0
+		l.nativeThenDepth = 0
 		// If a Go panic unwound out of a held call (even if caught inside job,
 		// such as runtime.go's Eval panic guard), restore MoeJS's interpreter
 		// call depth and drop stranded jobs so future turns never wedge.
@@ -1016,7 +1194,19 @@ func (l *EventLoop) runJobSafe(job func(*moejs.Runtime)) {
 		if len(l.asyncStack) > 0 || l.execScope != (asyncScope{}) {
 			l.restoreScopeOnExit(0, asyncScope{}, 0, 0)
 		}
+		l.mu.Lock()
+		l.inDrain = false
+		l.drainOwnerScope = 0
+		l.releaseAllScopedInterruptsLocked()
+		if l.selfInterruptedScope != 0 {
+			l.selfInterruptedScope = 0
+			if len(l.activeInterrupts) == 0 && !l.closing && !l.closed {
+				l.vm.ClearInterrupt()
+			}
+		}
+		l.mu.Unlock()
 		l.recoverDroppedReactions()
+		l.clearSettledPins()
 		if l.onJobComplete != nil && !l.IsClosing() {
 			l.onJobComplete()
 		}
@@ -1040,7 +1230,11 @@ func (l *EventLoop) run() {
 			l.jobs = nil
 			l.awaitJobs = nil
 			l.pendingSubs = nil
+			l.settledPin = nil
 			l.interruptBarriers = nil
+			l.pendingInterrupts = nil
+			l.inDrain = false
+			l.drainOwnerScope = 0
 			l.closed = true
 			l.mu.Unlock()
 			return
@@ -1296,7 +1490,7 @@ func (l *EventLoop) executeTimerEntry(id int64, entry *timerEntry) {
 			}
 			entry.goFn(l.vm)
 		})
-		l.clearExecScopeForDrain()
+		l.clearExecScopeForDrainOwner(origin.id)
 		drainErr := l.realm.ReleaseJobs(nil)
 		reportTimerErr(drainErr)
 		return
@@ -1315,7 +1509,7 @@ func (l *EventLoop) executeTimerEntry(id int64, entry *timerEntry) {
 				return l.realm.CallObject(entry.fn, moejs.Undefined(), entry.args)
 			})
 		})
-		l.clearExecScopeForDrain()
+		l.clearExecScopeForDrainOwner(origin.id)
 		callErr = l.realm.ReleaseJobs(callErr)
 		reportTimerErr(callErr)
 	}

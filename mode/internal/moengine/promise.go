@@ -2,6 +2,7 @@ package moengine
 
 import (
 	"cmp"
+	"runtime"
 	"slices"
 	"weak"
 
@@ -27,8 +28,9 @@ const promiseReactionJS = `
   // nativeThenWrap holds a scope-binding wrapper only during the synchronous
   // nativeThen(this, ...) call for non-ordinary Promises (subclasses / custom species)
   // so derived capabilities' resolve/reject execute in the registering turn's scope.
+  // Gated by Go-side l.nativeThenDepth (reset unconditionally in runJobSafe defer)
+  // so an uncatchable interrupt skipping JS finally can never leak nativeThenWrap.
   let nativeThenWrap = null;
-  let internalThenDepth = 0;
 
   // Assimilate thenables through a tracked, guarded reaction on resolvedZero
   // instead of MoeJS's untracked promiseResolveThenableJob. That keeps exact
@@ -40,8 +42,9 @@ const promiseReactionJS = `
       const res = next => {
         if (done) return;
         done = true;
+        const tgt = box ? box.p : target;
+        subscribeTracked("__pin__", tgt);
         if (next !== null && (typeof next === "object" || typeof next === "function")) {
-          const tgt = box ? box.p : target;
           resolvePromiseVal(tgt, resolve, reject, next, adoptThenable, box);
         } else {
           resolve(next);
@@ -50,6 +53,7 @@ const promiseReactionJS = `
       const rej = reason => {
         if (done) return;
         done = true;
+        subscribeTracked("__pin__", box ? box.p : target);
         reject(reason);
       };
       try {
@@ -57,6 +61,7 @@ const promiseReactionJS = `
       } catch (error) {
         if (!done) {
           done = true;
+          subscribeTracked("__pin__", box ? box.p : target);
           reject(error);
         }
       }
@@ -67,6 +72,7 @@ const promiseReactionJS = `
   function assimilateThenable(x) {
     let resolve, reject;
     const p = new NativePromise((r, j) => { resolve = r; reject = j });
+    subscribeTracked("__pin__", p);
     if (x !== null && (typeof x === "object" || typeof x === "function")) {
       resolvePromiseVal(p, resolve, reject, x, adoptThenable);
     } else {
@@ -82,20 +88,21 @@ const promiseReactionJS = `
     if (!new.target) {
       return NativePromise(executor);
     }
-    if ((internalThenDepth > 0 || subscribeTracked("__internal__")) && new.target === PublicPromise) {
+    if (new.target === PublicPromise && subscribeTracked("__internal__")) {
       executor(noop, noop);
       return resolvedZero;
     }
     if (typeof executor !== "function") {
       return reflectConstruct(NativePromise, arguments, new.target);
     }
-    const wrapResolver = nativeThenWrap;
+    const wrapResolver = nativeThenWrap !== null && subscribeTracked("__in_native_then__") ? nativeThenWrap : null;
     const box = createObj(null);
     const wrappedExec = (resolve, reject) => {
       let settled = false;
       let wrappedResolve = value => {
         if (settled) return;
         settled = true;
+        subscribeTracked("__pin__", box.p);
         if (value !== null && (typeof value === "object" || typeof value === "function")) {
           resolvePromiseVal(box.p, resolve, reject, value, adoptThenable, box);
         } else {
@@ -105,6 +112,7 @@ const promiseReactionJS = `
       let wrappedReject = reason => {
         if (settled) return;
         settled = true;
+        subscribeTracked("__pin__", box.p);
         reject(reason);
       };
       if (wrapResolver !== null) {
@@ -116,6 +124,7 @@ const promiseReactionJS = `
       } catch (err) {
         if (!settled) {
           settled = true;
+          subscribeTracked("__pin__", box.p);
           reject(err);
         }
       }
@@ -174,7 +183,7 @@ const promiseReactionJS = `
         // and registering recoverable settlement in pendingSubs for dropJobs protection.
         let capResolve = null, capReject = null;
         const pair = subscribeTracked(null, ok, fail, this);
-        const prevWrap = nativeThenWrap;
+        const prevWrap = subscribeTracked("__enter_native_then__") ? null : nativeThenWrap;
         nativeThenWrap = (fn, isReject) => {
           const wrapped = subscribeTracked(undefined, fn);
           if (isReject) {
@@ -191,6 +200,7 @@ const promiseReactionJS = `
           pair[2](null, null);
           throw err;
         } finally {
+          subscribeTracked("__exit_native_then__");
           nativeThenWrap = prevWrap;
         }
         if (capResolve !== null && capReject !== null) {
@@ -204,20 +214,19 @@ const promiseReactionJS = `
         return value => {
           try {
             const out = handler(value);
+            subscribeTracked("__pin__", result);
             if (out !== null && (typeof out === "object" || typeof out === "function")) {
               resolvePromiseVal(result, resolve, reject, out, adoptThenable);
             } else {
               resolve(out);
             }
-          } catch (error) { reject(error) }
+          } catch (error) {
+            subscribeTracked("__pin__", result);
+            reject(error);
+          }
         };
       }
-      internalThenDepth++;
-      try {
-        subscribeTracked(this, subscriber(ok), subscriber(fail));
-      } finally {
-        internalThenDepth--;
-      }
+      subscribeTracked(this, subscriber(ok), subscriber(fail));
       return result;
     }
   }.then;
@@ -362,6 +371,22 @@ func (r *Runtime) subscribeTracked(rlm *moejs.Realm, _ moejs.Value, args []moejs
 			return moejs.Undefined(), nil
 		case "__internal__":
 			return moejs.Bool(l.internalThenDepth > 0), nil
+		case "__enter_native_then__":
+			outermost := l.nativeThenDepth == 0
+			l.nativeThenDepth++
+			return moejs.Bool(outermost), nil
+		case "__exit_native_then__":
+			if l.nativeThenDepth > 0 {
+				l.nativeThenDepth--
+			}
+			return moejs.Undefined(), nil
+		case "__in_native_then__":
+			return moejs.Bool(l.nativeThenDepth > 0), nil
+		case "__pin__":
+			if p := nativePromise(moejs.Arg(args, 1)); p != nil {
+				l.pinSettled(p)
+			}
+			return moejs.Undefined(), nil
 		}
 	}
 
@@ -410,19 +435,21 @@ func (r *Runtime) subscribeTracked(rlm *moejs.Realm, _ moejs.Value, args []moejs
 			return nil
 		}
 		return makeHostFunc(rlm, "reaction", 1, func(rm *moejs.Realm, _ moejs.Value, rArgs []moejs.Value) (moejs.Value, error) {
-			if !l.claimReactionExecution(sub) {
-				return moejs.Undefined(), nil
-			}
 			if l.IsScopeCanceled(sub.origin.id) {
+				l.retireReaction(sub)
 				return moejs.Undefined(), nil
 			}
-			l.noteBatchScope(sub.origin.id)
 			var out moejs.Value
 			var callErr error
 			l.withAsyncScope(sub.origin, func() {
 				if l.currentScopeCanceled() {
+					l.retireReaction(sub)
 					return
 				}
+				if !l.claimReactionExecution(sub) {
+					return
+				}
+				l.noteBatchScope(sub.origin.id)
 				out, callErr = l.callWithDepthLimit(func() (moejs.Value, error) {
 					return rm.CallObject(target, moejs.Undefined(), rArgs)
 				})
@@ -439,10 +466,33 @@ func (r *Runtime) subscribeTracked(rlm *moejs.Realm, _ moejs.Value, args []moejs
 	sub.onRejected = makeGuarded(failFn)
 	if l.pendingSubs != nil && source != nil {
 		l.pendingSubs[sub.id] = sub
+		if st, _, ok := source.PromiseResult(); ok && st != moejs.PromisePending {
+			l.pinSettled(source)
+		}
+	}
+
+	// pinNative passes a thin wrapper to MoeJS's native reaction list (never stored
+	// on sub/pendingSubs) that retains source only while source's own reaction list
+	// or MoeJS's active microtask queue holds the job. Unreachable forever-pending
+	// promises stay 100% GC-able, while settled anonymous chain promises stay pinned
+	// across CPU spins until dropJobs/recoverDroppedReactions.
+	pinNative := func(guarded *moejs.Object) moejs.Value {
+		if guarded == nil {
+			return moejs.Undefined()
+		}
+		if source == nil {
+			return objVal(guarded)
+		}
+		pinned := source
+		return objVal(makeHostFunc(rlm, "pinReaction", 1, func(rm *moejs.Realm, _ moejs.Value, rArgs []moejs.Value) (moejs.Value, error) {
+			res, err := rm.CallObject(guarded, moejs.Undefined(), rArgs)
+			runtime.KeepAlive(pinned)
+			return res, err
+		}))
 	}
 
 	l.internalThenDepth++
-	_, err := rlm.CallObject(r.promiseThen, sourceVal, []moejs.Value{objVal(sub.onFulfilled), objVal(sub.onRejected)})
+	_, err := rlm.CallObject(r.promiseThen, sourceVal, []moejs.Value{pinNative(sub.onFulfilled), pinNative(sub.onRejected)})
 	l.internalThenDepth--
 	if err != nil {
 		l.retireReaction(sub)
@@ -484,20 +534,23 @@ func (r *Runtime) wrapNativeReactionPair(rlm *moejs.Realm, okVal, failVal, sourc
 		}
 		target := v.AsObject()
 		return makeHostFunc(rlm, "nativeReaction", 1, func(rm *moejs.Realm, _ moejs.Value, rArgs []moejs.Value) (moejs.Value, error) {
-			if !l.claimReactionExecution(sub) {
-				return l.pendingPromise(), nil
-			}
 			if l.IsScopeCanceled(origin.id) {
+				l.retireReaction(sub)
 				return l.pendingPromise(), nil
 			}
-			l.noteBatchScope(origin.id)
 			var out moejs.Value
 			var callErr error
 			l.withAsyncScope(origin, func() {
 				if l.currentScopeCanceled() {
+					l.retireReaction(sub)
 					out = l.pendingPromise()
 					return
 				}
+				if !l.claimReactionExecution(sub) {
+					out = l.pendingPromise()
+					return
+				}
+				l.noteBatchScope(origin.id)
 				out, callErr = l.callWithDepthLimit(func() (moejs.Value, error) {
 					return rm.CallObject(target, moejs.Undefined(), rArgs)
 				})
@@ -546,7 +599,7 @@ func (r *Runtime) wrapNativeReactionPair(rlm *moejs.Realm, okVal, failVal, sourc
 			} else {
 				settleErr = callErr
 			}
-			l.clearExecScopeForDrain()
+			l.clearExecScopeForDrainOwner(origin.id)
 			settleErr = rm.ReleaseJobs(settleErr)
 			if settleErr != nil && !isSoftInterrupt(settleErr) {
 				if l.onAsyncError != nil {
@@ -556,19 +609,28 @@ func (r *Runtime) wrapNativeReactionPair(rlm *moejs.Realm, okVal, failVal, sourc
 		}
 		if l.pendingSubs != nil && source != nil && !sub.queued && !sub.started {
 			l.pendingSubs[sub.id] = sub
+			if st, _, ok := source.PromiseResult(); ok && st != moejs.PromisePending {
+				l.pinSettled(source)
+			}
 		}
 		return moejs.Undefined(), nil
 	})
 
-	outOk := okVal
-	if okObj != nil {
-		outOk = objVal(okObj)
+	pinNative := func(orig moejs.Value, guarded *moejs.Object) moejs.Value {
+		if guarded == nil {
+			return orig
+		}
+		if source == nil {
+			return objVal(guarded)
+		}
+		pinned := source
+		return objVal(makeHostFunc(rlm, "pinNativeReaction", 1, func(rm *moejs.Realm, _ moejs.Value, rArgs []moejs.Value) (moejs.Value, error) {
+			res, err := rm.CallObject(guarded, moejs.Undefined(), rArgs)
+			runtime.KeepAlive(pinned)
+			return res, err
+		}))
 	}
-	outFail := failVal
-	if failObj != nil {
-		outFail = objVal(failObj)
-	}
-	return objVal(rlm.NewArrayFromSlice([]moejs.Value{outOk, outFail, objVal(bindResolvers)}))
+	return objVal(rlm.NewArrayFromSlice([]moejs.Value{pinNative(okVal, okObj), pinNative(failVal, failObj), objVal(bindResolvers)}))
 }
 
 // subscribeTrackedWithBridge wraps (okVal, badVal) with full pendingSubs,
@@ -608,25 +670,30 @@ func (r *Runtime) subscribeTrackedWithBridge(
 			target = v.AsObject()
 		}
 		return makeHostFunc(rlm, "bridgedReaction", 1, func(rm *moejs.Realm, _ moejs.Value, rArgs []moejs.Value) (moejs.Value, error) {
-			if !l.claimReactionExecution(sub) {
-				return l.pendingPromise(), nil
-			}
 			if l.IsScopeCanceled(origin.id) {
+				l.retireReaction(sub)
 				return l.pendingPromise(), nil
-			}
-			l.noteBatchScope(origin.id)
-			val := moejs.Arg(rArgs, 0)
-			if target == nil {
-				if rethrowDefault {
-					return moejs.Undefined(), &moejs.Exception{Value: val}
-				}
-				return val, nil
 			}
 			var out moejs.Value
 			var callErr error
 			l.withAsyncScope(origin, func() {
 				if l.currentScopeCanceled() {
+					l.retireReaction(sub)
 					out = l.pendingPromise()
+					return
+				}
+				if !l.claimReactionExecution(sub) {
+					out = l.pendingPromise()
+					return
+				}
+				l.noteBatchScope(origin.id)
+				val := moejs.Arg(rArgs, 0)
+				if target == nil {
+					if rethrowDefault {
+						callErr = &moejs.Exception{Value: val}
+					} else {
+						out = val
+					}
 					return
 				}
 				out, callErr = l.callWithDepthLimit(func() (moejs.Value, error) {
@@ -646,7 +713,22 @@ func (r *Runtime) subscribeTrackedWithBridge(
 	sub.onFulfilled = okObj
 	sub.onRejected = badObj
 
-	derived, resFn, rejFn, err := attachNative(objVal(okObj), objVal(badObj))
+	pinNative := func(guarded *moejs.Object) moejs.Value {
+		if guarded == nil {
+			return moejs.Undefined()
+		}
+		if source == nil {
+			return objVal(guarded)
+		}
+		pinned := source
+		return objVal(makeHostFunc(rlm, "pinBridgedReaction", 1, func(rm *moejs.Realm, _ moejs.Value, rArgs []moejs.Value) (moejs.Value, error) {
+			res, err := rm.CallObject(guarded, moejs.Undefined(), rArgs)
+			runtime.KeepAlive(pinned)
+			return res, err
+		}))
+	}
+
+	derived, resFn, rejFn, err := attachNative(pinNative(okObj), pinNative(badObj))
 	if err != nil {
 		l.retireReaction(sub)
 		return moejs.Undefined(), err
@@ -675,13 +757,16 @@ func (r *Runtime) subscribeTrackedWithBridge(
 			} else {
 				settleErr = callErr
 			}
-			l.clearExecScopeForDrain()
+			l.clearExecScopeForDrainOwner(origin.id)
 			settleErr = rm.ReleaseJobs(settleErr)
 			if settleErr != nil && !isSoftInterrupt(settleErr) && l.onAsyncError != nil {
 				l.onAsyncError(origin.id, settleErr)
 			}
 		}
 		l.pendingSubs[sub.id] = sub
+		if st, _, ok := source.PromiseResult(); ok && st != moejs.PromisePending {
+			l.pinSettled(source)
+		}
 	}
 	return derived, nil
 }
@@ -849,7 +934,7 @@ func (l *EventLoop) recoverDroppedReactions() {
 			}
 			rlm.HoldJobs()
 			_, err := rlm.CallObject(fn, moejs.Undefined(), callArgs)
-			l.clearExecScopeForDrain()
+			l.clearExecScopeForDrainOwner(sub.origin.id)
 			err = rlm.ReleaseJobs(err)
 			if err != nil && !isSoftInterrupt(err) && l.onAsyncError != nil {
 				l.onAsyncError(sub.origin.id, err)

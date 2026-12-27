@@ -493,8 +493,8 @@ func DeferredSpecs() []DeferredSpec {
 		{
 			ID:                "DEF-02",
 			Area:              "npm_and_hot_reload",
-			Specification:     "On-demand npm registry search/install (require('npm')), require.dependencies() and explicit module hot reload (require.reload).",
-			CurrentContract:   "v0.1 supports host-registered CommonJS require(), require.list(), require.available() and require.resolve(name) for visible catalog IDs.",
+			Specification:     "On-demand npm search/install, require.dependencies(), and reload policies for remote or version-locked sources.",
+			CurrentContract:   "v0.1 supports require.resolve(name) for visible catalog IDs and require.reload(name) for loaded local CommonJS modules in the current window. A failed reload keeps the previous instance.",
 			ExcludedFromDenom: true,
 		},
 		{

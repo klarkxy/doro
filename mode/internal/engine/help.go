@@ -77,6 +77,7 @@ func (r *Runtime) formatGlobalHelp(vm *goja.Runtime) string {
 	b.WriteString("  - exit([code]): stop current turn and signal exit to host frontend\n")
 	b.WriteString("  - require(name) loads a module. require.available() lists visible names. require.list() lists loaded IDs.\n")
 	b.WriteString("  - " + defaultWindowBuiltins["require.resolve"] + "\n")
+	b.WriteString("  - require.reload(name): replace one loaded local module in this window on success, keeping old references\n")
 	b.WriteString("  - _, _error, _n: last result, last error, and turn n result history\n")
 
 	// 4. User top-level globals & history

@@ -160,6 +160,12 @@ func (r *Runtime) lookupHostDoc(obj *goja.Object) (hostDoc, bool) {
 	if doc, ok := r.inputHostDocs[obj]; ok {
 		return doc, true
 	}
+	if _, callable := goja.AssertFunction(obj); callable && r.getRequireDoc != nil {
+		if v, err := r.getRequireDoc(goja.Undefined(), obj); err == nil && !goja.IsUndefined(v) {
+			doc, ok := v.Export().(hostDoc)
+			return doc, ok
+		}
+	}
 	return hostDoc{}, false
 }
 
@@ -242,7 +248,7 @@ func (r *Runtime) installBuiltins(vm *goja.Runtime) {
 			ownerSeq = r.loop.CurrentExecScope()
 			ownerScope = r.getScope(ownerSeq)
 		}
-		if ownerScope != nil && ownerScope.aborted.Load() {
+		if r.loop.reloadAborted() || (ownerScope != nil && ownerScope.aborted.Load()) {
 			return vm.ToValue(promise)
 		}
 
@@ -421,12 +427,13 @@ func (r *Runtime) readOwnPropKeys(vm *goja.Runtime, obj *goja.Object, limit int,
 }
 
 type ownPropInfo struct {
-	exists        bool
-	enumerable    bool
-	isAccessor    bool
-	accessorLabel string
-	value         goja.Value
-	readErr       error
+	exists         bool
+	enumerable     bool
+	isAccessor     bool
+	accessorLabel  string
+	getter, setter goja.Value
+	value          goja.Value
+	readErr        error
 }
 
 func (r *Runtime) safeOwnPropDesc(vm *goja.Runtime, obj *goja.Object, key string) ownPropInfo {
@@ -462,14 +469,8 @@ func (r *Runtime) safeOwnPropDescKey(obj *goja.Object, key goja.Value) ownPropIn
 		isAccessor = accVal.ToBoolean()
 	}
 	if isAccessor {
-		hasGet := false
-		hasSet := false
-		if gv := descObj.Get("hasGet"); gv != nil {
-			hasGet = gv.ToBoolean()
-		}
-		if sv := descObj.Get("hasSet"); sv != nil {
-			hasSet = sv.ToBoolean()
-		}
+		getter, setter := descObj.Get("getter"), descObj.Get("setter")
+		hasGet, hasSet := !goja.IsUndefined(getter), !goja.IsUndefined(setter)
 		label := "[Getter]"
 		if hasGet && hasSet {
 			label = "[Getter/Setter]"
@@ -481,6 +482,8 @@ func (r *Runtime) safeOwnPropDescKey(obj *goja.Object, key goja.Value) ownPropIn
 			enumerable:    enumerable,
 			isAccessor:    true,
 			accessorLabel: label,
+			getter:        getter,
+			setter:        setter,
 		}
 	}
 	// An explicit JS undefined is a non-nil goja.Value. A missing value

@@ -295,7 +295,7 @@ func (m *moduleLoader) catalogNative(name string) (*modules.NativeModule, bool) 
 	if m.resolvedPackage(name) {
 		return nil, false
 	}
-	if entry := m.cache["native:"+name]; entry != nil && entry.native != nil {
+	if entry := m.visibleCache().cache["native:"+name]; entry != nil && entry.native != nil {
 		// A wrapper may withdraw an entire module after it was loaded.
 		// Its startup list is an upper bound, not a permanent grant.
 		if _, static := m.reg.(*modules.StaticRegistry); !static {

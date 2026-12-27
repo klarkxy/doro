@@ -191,13 +191,21 @@ type hostFailure struct {
 
 func (e *hostFailure) Error() string { return e.message }
 
-func newGoError(vm *goja.Runtime, err error) *goja.Object {
-	return newHostFailure(vm, err.Error(), err)
+func (r *Runtime) newGoError(vm *goja.Runtime, err error) *goja.Object {
+	return r.newHostFailure(vm, err.Error(), err)
 }
 
-func newHostFailure(vm *goja.Runtime, message string, cause error) *goja.Object {
+func (r *Runtime) newHostFailure(vm *goja.Runtime, message string, cause error) *goja.Object {
 	failure := &hostFailure{message: message, cause: cause}
-	obj := vm.NewGoError(failure)
+	// Define the cause on the fresh object. An inherited setter must
+	// not intercept the rejection or acquire the private cause.
+	obj, err := vm.New(r.goErrorCtor, vm.ToValue(message))
+	if err != nil {
+		panic(err)
+	}
+	if err := obj.DefineDataProperty("value", vm.ToValue(failure), goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE); err != nil {
+		panic(err)
+	}
 	failure.owner = weak.Make(obj)
 	return obj
 }

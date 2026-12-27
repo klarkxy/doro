@@ -87,7 +87,7 @@ const resolveHelp = "Return a visible top-level module ID for help(id) or null w
 
 // Local require functions share the window's top-level catalog. Neither
 // relative resolution nor inspecting the source or its operations is needed.
-func (m *moduleLoader) installResolve(vm *goja.Runtime, require *goja.Object) {
+func (m *moduleLoader) installResolve(vm *goja.Runtime, require *goja.Object, local bool) {
 	fn := vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		js, ok := call.Argument(0).(goja.String)
 		if !ok {
@@ -110,10 +110,15 @@ func (m *moduleLoader) installResolve(vm *goja.Runtime, require *goja.Object) {
 		return vm.ToValue(id)
 	}).ToObject(vm)
 	_ = fn.DefineDataProperty("name", vm.ToValue("resolve"), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
-	m.rt.recordHostDoc(fn, hostDoc{
+	doc := hostDoc{
 		Name: "require.resolve(name)", Description: resolveHelp, Sync: true, Builtin: true,
 		Detail: "Uses the VM startup snapshot for packages. Does not probe files or return paths.",
-	})
+	}
+	if !local {
+		m.rt.recordHostDoc(fn, doc)
+	} else if _, err := m.rt.setRequireDoc(goja.Undefined(), fn, vm.ToValue(doc)); err != nil {
+		panic(err)
+	}
 	_ = require.DefineDataProperty("resolve", fn, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
 }
 

@@ -263,7 +263,7 @@ return report.slice(0, 5)
 | `require.resolve(name)` | v0.1 | 同步定向查询当前窗口可见的顶层模块，返回可交给 `help(id)` 的目录 ID，或 `null`。不初始化模块，不探测文件，不返回宿主路径 |
 | `require.available()` | v0.1 | 列出当前可见的模块名。虚拟包以本代 VM 的启动清单为准 |
 | `require.list()` | v0.1 | 列出已加载的公开原生模块名和虚拟 CommonJS 文件 ID。已加载的子文件即使没有顶层入口，也可能出现在这里 |
-| `require.reload(name)` | 后续扩展 | 显式重新初始化当前目标。成功后更新本窗口缓存，失败保留旧实例。不递归更新，不自动升版 |
+| `require.reload(name)` | v0.1 本地模块 | 同步重载已从 `--modules-dir` 加载的单个目标，返回新导出。成功只替换当前窗口的缓存，旧引用和已缓存的依赖继续可用。失败抛错并保留旧实例，不自动重试。外部副作用无法回滚。见[重载说明与可运行示例](examples/reload.md) |
 | `require.dependencies()` | 后续扩展 | 读取已解析版本摘要。完整依赖锁的持久化由宿主负责 |
 | `require("npm")` | 后续扩展 | 提供异步的 `search`、`info`、`versions`、`readme`、`install`，来源为配置的 Registry |
 

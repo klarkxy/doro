@@ -42,7 +42,11 @@ func normalizeMaxResultBytes(n int) int {
 func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 	maxBytes := normalizeMaxResultBytes(r.maxResultBytes)
 	clip := truncateUTF8
+	var scope *evalScope
 	if r.samplePreviews {
+		// A callback can outlive EvalWithOptions and scope registration.
+		// Keep the same cancellation source throughout result construction.
+		scope = r.previewScope()
 		clip = fitPreview
 	}
 	defer func() {
@@ -124,10 +128,10 @@ func (r *Runtime) buildResult(vm *goja.Runtime, v goja.Value) (res ExecResult) {
 
 	if r.samplePreviews && st.oversized {
 		if js, ok := v.(goja.String); ok {
-			return r.textPreview(js, maxBytes)
+			return r.textPreview(js, maxBytes, scope)
 		}
 	}
-	preview, trunc := r.formatPreview(vm, v, maxBytes)
+	preview, trunc := r.formatPreview(vm, v, maxBytes, scope)
 	if st.oversized && !trunc {
 		if !r.samplePreviews {
 			preview = forceTruncateUTF8(preview, maxBytes)
@@ -359,6 +363,7 @@ func (s *jsonResultState) convertObject(obj *goja.Object, depth int) (any, bool)
 // --- Bounded deterministic preview formatter ---
 
 type previewFormatter struct {
+	scope     *evalScope
 	rt        *Runtime
 	vm        *goja.Runtime
 	maxBytes  int
@@ -367,8 +372,9 @@ type previewFormatter struct {
 	visiting  map[*goja.Object]struct{}
 }
 
-func (r *Runtime) formatPreview(vm *goja.Runtime, v goja.Value, maxBytes int) (string, bool) {
+func (r *Runtime) formatPreview(vm *goja.Runtime, v goja.Value, maxBytes int, scope *evalScope) (string, bool) {
 	f := &previewFormatter{
+		scope:    scope,
 		rt:       r,
 		vm:       vm,
 		maxBytes: maxBytes,
@@ -377,7 +383,7 @@ func (r *Runtime) formatPreview(vm *goja.Runtime, v goja.Value, maxBytes int) (s
 	f.writeValue(v, 0)
 	s := f.buf.String()
 	if r.redact != nil {
-		if r.samplePreviews && r.previewCanceled() {
+		if r.samplePreviews && r.previewCanceled(scope) {
 			return "", true
 		}
 		s = r.redact(s)
@@ -523,7 +529,7 @@ func (f *previewFormatter) writeValue(v goja.Value, depth int) {
 		maxUnquoted := f.previewLimit()
 		if depth > 0 && f.rt.samplePreviews && f.rt.redact != nil {
 			// Protect the raw cut before quoting or clipping a nested field.
-			first, _, w := f.rt.stringEdges(js, maxUnquoted)
+			first, _, w := f.rt.stringEdges(js, maxUnquoted, f.scope)
 			f.writeStr(strconv.Quote(trimToUTF8Bytes(first, maxUnquoted)))
 			if !w.whole || len(first) > maxUnquoted {
 				f.truncated = true

@@ -108,7 +108,7 @@ func (r *Runtime) rememberPreviewLength(v goja.Value, res ExecResult) {
 	}
 }
 
-func (r *Runtime) importedPreviewUnits(js goja.String) (int64, bool) {
+func (r *Runtime) importedPreviewUnits(js goja.String, scope *evalScope) (int64, bool) {
 	if key := r.lastPreviewLength.identity.Value(); key != nil && key == importedStringIdentity(js) {
 		return r.lastPreviewLength.units, true
 	}
@@ -117,8 +117,6 @@ func (r *Runtime) importedPreviewUnits(js goja.String) (int64, bool) {
 	if _, lazy := js.Reader().(*strings.Reader); !lazy {
 		return int64(js.Length()), true
 	}
-	// Hold the scope for the scan even if a timed-out turn detaches.
-	scope := r.previewScope()
 	return countImportedUnits(js.String(), func() bool {
 		return r.closed.Load() || scope.previewCanceled()
 	})
@@ -137,8 +135,8 @@ func (s *evalScope) previewCanceled() bool {
 	return s != nil && (s.aborted.Load() || s.ctx != nil && s.ctx.Err() != nil)
 }
 
-func (r *Runtime) previewCanceled() bool {
-	return r.closed.Load() || r.previewScope().previewCanceled()
+func (r *Runtime) previewCanceled(scope *evalScope) bool {
+	return r.closed.Load() || scope.previewCanceled()
 }
 
 // Goja interrupts cannot stop Go code. Check at rune boundaries so a
@@ -167,7 +165,7 @@ type stringWindow struct {
 // stringEdges returns safe text before the caller applies the display budget.
 // Overlapping windows are one bounded field. Opaque redactors must also see a
 // whole field: bound the extra work and suppress larger unverifiable samples.
-func (r *Runtime) stringEdges(js goja.String, limit int) (first, last string, w stringWindow) {
+func (r *Runtime) stringEdges(js goja.String, limit int, scope *evalScope) (first, last string, w stringWindow) {
 	var n int
 	if reflect.TypeOf(js) == r.hostStringType {
 		n = len(js.String())
@@ -210,7 +208,7 @@ func (r *Runtime) stringEdges(js goja.String, limit int) (first, last string, w 
 	if r.redact != nil {
 		var a, b bool
 		first, a = r.redactPreviewEdge(first, false)
-		if r.previewCanceled() {
+		if r.previewCanceled(scope) {
 			return "", "", stringWindow{}
 		}
 		last, b = r.redactPreviewEdge(last, true)
@@ -267,15 +265,15 @@ func reproducibleEdge(js goja.String, text string, tail bool) string {
 	return text[start:]
 }
 
-func (r *Runtime) textPreview(js goja.String, maxBytes int) ExecResult {
+func (r *Runtime) textPreview(js goja.String, maxBytes int, scope *evalScope) ExecResult {
 	lookahead := min(maxBytes, math.MaxInt-previewRedactSlackBytes) + previewRedactSlackBytes
-	first, last, w := r.stringEdges(js, lookahead)
-	if r.previewCanceled() {
+	first, last, w := r.stringEdges(js, lookahead, scope)
+	if r.previewCanceled(scope) {
 		return ExecResult{}
 	}
 	if w.total < 0 {
 		var ok bool
-		w.total, ok = r.importedPreviewUnits(js)
+		w.total, ok = r.importedPreviewUnits(js, scope)
 		if !ok {
 			// sendResult discards aborted scopes before publishing history.
 			return ExecResult{}

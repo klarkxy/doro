@@ -421,3 +421,21 @@ func TestWrappedNativeArgumentHelp(t *testing.T) {
 		t.Fatalf("getter calls and catalog help: %v", got)
 	}
 }
+
+func TestArgumentDiagnosticHidesJoinedPaths(t *testing.T) {
+	first := &engine.InputError{Category: mode.ErrInvalidArgument, Path: "arg[0].private.first", Message: "expected a count"}
+	second := &engine.InputError{Category: mode.ErrInvalidArgument, Path: "arg[1].private.second", Message: "expected text"}
+	failure := fmt.Errorf("validation: %w", errors.Join(first, second))
+	fn := mode.NewFunc("check", func(context.Context, []any) (any, error) { return nil, failure })
+	s := catalogSession(t, nil)
+	res, err := s.Submit(t.Context(), mode.Request{Code: "await inputs.fn()", Inputs: map[string]any{"fn": fn}})
+	if !errors.Is(err, first) || !errors.Is(err, second) || !errors.Is(err, mode.ErrRuntime) || res.Error == nil {
+		t.Fatalf("lost an input failure: %v", err)
+	}
+	for _, msg := range []string{res.Error.Message, catalogEval(t, s, "String(_error)").(string)} {
+		if strings.Contains(msg, "private") || !strings.Contains(msg, "arg[0]: expected a count") ||
+			!strings.Contains(msg, "arg[1]: expected text") {
+			t.Errorf("unsafe or incomplete joined diagnostic: %q", msg)
+		}
+	}
+}

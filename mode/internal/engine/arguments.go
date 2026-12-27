@@ -35,11 +35,30 @@ func argumentMessage(err error) string {
 	// An outer error may already have redacted the message (for example,
 	// when forwarding another session's failure). Only shorten paths in
 	// its public text. Never rebuild the message from the private cause.
-	msg := err.Error()
-	var detail *InputError
-	if errors.As(err, &detail) && detail != nil && detail.Path != "" {
-		indices, _, _ := strings.Cut(detail.Path, ".")
-		msg = strings.ReplaceAll(msg, detail.Path+": ", trimToUTF8Bytes(indices, 64)+": ")
+	return hideArgumentPaths(err.Error(), err)
+}
+
+// errors.As stops at the first match, but joined errors may display several
+// private paths. Strip each one without formatting the underlying errors.
+func hideArgumentPaths(msg string, err error) string {
+	for err != nil {
+		switch e := err.(type) {
+		case *InputError:
+			if e != nil && e.Path != "" {
+				indices, _, _ := strings.Cut(e.Path, ".")
+				msg = strings.ReplaceAll(msg, e.Path+": ", trimToUTF8Bytes(indices, 64)+": ")
+			}
+			return msg
+		case *goja.Exception, *exceptionCause, *hostExceptionBranch:
+			return msg
+		case interface{ Unwrap() []error }:
+			for _, child := range e.Unwrap() {
+				msg = hideArgumentPaths(msg, child)
+			}
+			return msg
+		default:
+			err = errors.Unwrap(err)
+		}
 	}
 	return msg
 }

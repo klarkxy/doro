@@ -43,8 +43,8 @@ const (
 
 // Sentinel errors returned by Manager operations.
 var (
-	// ErrPoolBusy indicates every Hot VM slot (up to MaxHotVMs) is simultaneously
-	// busy executing a foreground turn, so no idle VM can be demoted via LRU.
+	// ErrPoolBusy indicates every Hot VM slot is in use or reserved by a
+	// foreground turn, so no further idle VM can be demoted via LRU.
 	// Callers may retry once an active turn finishes.
 	ErrPoolBusy = errors.New("host: hot VM pool is busy")
 

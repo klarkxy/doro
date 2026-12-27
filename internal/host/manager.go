@@ -2038,8 +2038,8 @@ func (m *Manager) attachFreshVM(
 //   - If full with no idle victim, but some slot is held by a non-busy transition
 //     (e.g. opArchiving/opClosing/opCreatingVM/opResetting), returns waitCh so the caller
 //     waits for that transition to settle instead of spuriously returning ErrPoolBusy.
-//   - Only when all hot slots are simultaneously executing foreground turns (busy==true)
-//     does it return *PoolBusyError wrapping ErrPoolBusy.
+//   - When all slots are occupied or reserved by foreground turns, return
+//     *PoolBusyError wrapping ErrPoolBusy.
 func (m *Manager) ensureHotSlotForLocked(target *logicalSession, now time.Time) (victim *archiveWork, waitCh chan struct{}, err error) {
 	if target.hasHotSlot {
 		return nil, nil, nil
@@ -2058,8 +2058,12 @@ func (m *Manager) ensureHotSlotForLocked(target *logicalSession, now time.Time) 
 		if cand == target {
 			continue
 		}
-		if cand.hasHotSlot && cand.busy {
+		// A foreground replacement already owns admission, but the victim
+		// keeps its physical slot until Close returns. A callback acquiring
+		// another key must not wait for its own eviction to finish.
+		if cand.hasHotSlot && (cand.busy || (cand.slotTarget != nil && cand.slotTarget.busy)) {
 			busyCount++
+			continue
 		}
 		if cand.isEvictableIdleLocked() {
 			if lruVictim == nil || isOlderLRU(cand, lruVictim) {
@@ -2067,14 +2071,14 @@ func (m *Manager) ensureHotSlotForLocked(target *logicalSession, now time.Time) 
 			}
 			continue
 		}
-		if cand.hasHotSlot && !cand.busy && cand.opDone != nil && transitioning == nil {
+		if cand.hasHotSlot && cand.opDone != nil && transitioning == nil {
 			transitioning = cand
 		}
 	}
 
 	if lruVictim != nil {
 		work := m.beginArchiveLocked(lruVictim, ArchiveReasonLRUEviction, now)
-		work.slotTarget = target
+		lruVictim.slotTarget = target
 		return &work, nil, nil
 	}
 

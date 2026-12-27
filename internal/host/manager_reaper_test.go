@@ -271,6 +271,66 @@ func TestManager_ReaperKeepsSlotOnFailedClose(t *testing.T) {
 	}
 }
 
+func TestManager_SubmitReservesEvictionSlotDuringCallbacks(t *testing.T) {
+	for _, stage := range []string{"observer", "save"} {
+		for _, target := range []string{"new", "wake"} {
+			t.Run(stage+"/"+target, func(t *testing.T) {
+				old, next := host.SessionKey{Name: "old"}, host.SessionKey{Name: "next"}
+				var mgr *host.Manager
+				var calls int
+				acquire := func(ctx context.Context, snap host.PersistedSession, _ host.VM) *host.ArchiveRecord {
+					if snap.Key != old || snap.Archive.Reason != host.ArchiveReasonLRUEviction {
+						return nil
+					}
+					calls++
+					ctx, cancel := context.WithTimeout(ctx, time.Second)
+					defer cancel()
+					_, err := mgr.Acquire(ctx, host.SessionKey{Name: "third"}, host.AcquireOptions{})
+					var busy *host.PoolBusyError
+					if !errors.As(err, &busy) || !busy.Retryable() || busy.HotVMs != 1 || busy.BusyVMs != 1 {
+						t.Errorf("callback waited for its own eviction: %v", err)
+					}
+					if st := mgr.Stats(); st.HotVMs != 1 || st.BusyVMs != 0 || st.TotalLRUDemotions != 0 {
+						t.Errorf("premature slot transfer: %+v", st)
+					}
+					return nil
+				}
+				cfg := host.Config{MaxHotVMs: 1}
+				if stage == "observer" {
+					cfg.ArchiveObserver = host.ArchiveObserverFuncs{BeforeArchive: acquire}
+				} else {
+					store := newMemoryArchiveStore()
+					store.onSave = func(ctx context.Context, snap host.PersistedSession, vm host.VM) (*host.ArchiveRecord, error) {
+						return acquire(ctx, snap, vm), nil
+					}
+					cfg.ArchiveStore = store
+				}
+				var err error
+				mgr, err = host.NewManager(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer mgr.Close()
+				if target == "wake" {
+					if _, err := mgr.Acquire(t.Context(), next, host.AcquireOptions{}); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := mgr.Archive(t.Context(), next, host.ArchiveReasonManual); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := mgr.Acquire(t.Context(), old, host.AcquireOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				res, err := mgr.Submit(t.Context(), next, mode.Request{Code: "42"}, host.SubmitOptions{})
+				if err != nil || !res.CodeExecuted || calls != 1 || mgr.Stats().TotalLRUDemotions != 1 {
+					t.Fatalf("replacement failed: calls=%d res=%+v err=%v", calls, res, err)
+				}
+			})
+		}
+	}
+}
+
 func TestManager_ReaperFailedEvictionDoesNotAdmitReplacement(t *testing.T) {
 	key := host.SessionKey{Name: "original"}
 	next := host.SessionKey{Name: "next"}

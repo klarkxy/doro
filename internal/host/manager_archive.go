@@ -12,7 +12,6 @@ type archiveWork struct {
 	vmAlreadyClosed bool
 	returnSnapshot  bool // explicit Archive caller needs the final session view
 	idleSweep       bool
-	slotTarget      *logicalSession // LRU replacement, admitted only after physical close
 	persisted       PersistedSession
 }
 
@@ -124,8 +123,8 @@ func (m *Manager) closeAndPublishArchive(w archiveWork, published *ArchiveRecord
 		s.queuePersistLocked()
 	}
 	m.releaseHotSlotLocked(s)
-	if w.slotTarget != nil {
-		m.claimHotSlotLocked(w.slotTarget)
+	if s.slotTarget != nil {
+		m.claimHotSlotLocked(s.slotTarget)
 		m.totalLRUDemotions++
 	}
 	if w.idleSweep {

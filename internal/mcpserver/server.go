@@ -973,13 +973,15 @@ func (s *Server) clearDestroyedReason(key host.SessionKey) {
 
 func (s *Server) recordRunCode(start *debuglog.Timer, in RunCodeInput, out RunCodeOutput, isError bool) {
 	duration, profile := start.Snapshot()
+	// Deliberately omit in.Inputs. Even a short input preview can copy
+	// private source material into diagnostics when JS only returned ranks.
+	// Keep the operation profile and the already scrubbed egress instead.
 	ev := debuglog.Execution{
-		Session:                 out.Session,
+		Session:                 s.redactString(out.Session),
 		SessionID:               out.SessionID,
 		SessionRebuilt:          out.SessionRebuilt,
 		SessionClosed:           out.SessionClosed,
-		Code:                    in.Code,
-		Inputs:                  in.Inputs,
+		Code:                    s.redactString(in.Code),
 		Duration:                duration,
 		Profile:                 profile,
 		Status:                  out.Status,

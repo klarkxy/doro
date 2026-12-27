@@ -2,6 +2,7 @@ package tui
 
 import (
 	"bytes"
+	"errors"
 	"regexp"
 	"strings"
 	"testing"
@@ -351,5 +352,41 @@ func TestReadlineJoinedTabPaint(t *testing.T) {
 				t.Errorf("want %q without raw tabs, got %q", tc.paint, out.String())
 			}
 		})
+	}
+}
+
+func TestReadlineSplitUTF8AfterEscape(t *testing.T) {
+	for _, char := range []string{"é", "中", "😀"} {
+		input := keys.Escape + char
+		for split := 1; split < len(char); split++ {
+			p := &auto.Pilot{Text: []string{keys.Escape + char[:split]}}
+			for i := split; i < len(char); i++ {
+				p.Text = append(p.Text, char[i:i+1])
+			}
+			p.Text = append(p.Text, keys.Enter)
+			ed := NewReadlineEditor(ReadlineConfig{Writer: &bytes.Buffer{}, Tty: p})
+			got, err := ed.ReadLine(t.Context(), "p> ")
+			ed.Close()
+			if err != nil || got != input {
+				t.Errorf("split %q at %d: got %q, err=%v", input, split, got, err)
+			}
+		}
+	}
+}
+
+func TestReadlineQuotedReadError(t *testing.T) {
+	want := errors.New("continuation read failed")
+	p := &auto.Pilot{Text: []string{keys.CtrlV, "\xe4", "x", keys.Enter}}
+	p.OnGetKey = func(p *auto.Pilot) error {
+		if len(p.Text) == 2 {
+			p.OnGetKey = nil
+			return want
+		}
+		return nil
+	}
+	ed := NewReadlineEditor(ReadlineConfig{Writer: &bytes.Buffer{}, Tty: p})
+	defer ed.Close()
+	if got, err := ed.ReadLine(t.Context(), "p> "); !errors.Is(err, want) || got != "" || len(p.Text) != 2 {
+		t.Fatalf("got %q, err=%v, remaining keys %q", got, err, p.Text)
 	}
 }

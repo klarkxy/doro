@@ -26,21 +26,22 @@ const minEditWidth = int(readline.ScrollMargin) + len("<10FFFF>")
 // Only touch the buffer while readline is waiting for the next top-level key.
 type promptTTY struct {
 	ttyadapter.Tty
-	prompt    string
-	columns   int
-	width     int // physical terminal width
-	minWidth  int // scroll margin plus the widest display cell
-	ownsTTY   bool
-	wrapped   bool
-	clipped   bool
-	hasTabs   bool
-	buffer    *readline.Buffer
-	inCommand readline.Command
-	quoted    *quotedKey
-	unread    string
-	out       *bufio.Writer
-	search    strings.Builder
-	oldPrefix []reflowCell // Non-nil during an off-screen edit, even for an empty prefix.
+	promptPrefix string // Earlier rows, written only on a full prompt paint.
+	prompt       string
+	columns      int
+	width        int // physical terminal width
+	minWidth     int // scroll margin plus the widest display cell
+	ownsTTY      bool
+	wrapped      bool
+	clipped      bool
+	hasTabs      bool
+	buffer       *readline.Buffer
+	inCommand    readline.Command
+	quoted       string
+	unread       string
+	out          *bufio.Writer
+	search       strings.Builder
+	oldPrefix    []reflowCell // Non-nil during an off-screen edit, even for an empty prefix.
 
 	mu            sync.Mutex
 	waiting       bool
@@ -51,14 +52,12 @@ type promptTTY struct {
 	resize        func(int, int)
 }
 
-type quotedKey struct {
-	key string
-	err error
-}
-
 func readWithPrompt(ctx context.Context, ed *readline.Editor, prompt string) (string, error) {
 	ed.Init() // Resolve the default TTY and install readline's own render hooks.
-	term := &promptTTY{Tty: ed.Tty, out: ed.Out, prompt: prompt, columns: int(readline.GetStringWidth(StripANSI(prompt)))}
+	// readline positions the input relative to the last prompt row.
+	start := strings.LastIndexByte(prompt, '\n') + 1
+	term := &promptTTY{Tty: ed.Tty, out: ed.Out, promptPrefix: prompt[:start], prompt: prompt[start:]}
+	term.columns = int(readline.GetStringWidth(StripANSI(term.prompt)))
 	coloring := ed.Coloring
 	writer, render, after := ed.PromptWriter, ed.OnAfterRender, ed.AfterCommand
 	ed.Tty, ed.PromptWriter = term, term.writePrompt
@@ -86,6 +85,10 @@ func readWithPrompt(ctx context.Context, ed *readline.Editor, prompt string) (st
 		ed.OnAfterRender, ed.AfterCommand = render, after
 	}()
 	if _, standard := term.Tty.(*fav.Tty); standard && runtime.GOOS == "linux" && !term.Tty.IsOpen() {
+		// MakeRaw disables OPOST for the first paint as well as for Enter.
+		if term.promptPrefix != "" {
+			term.promptPrefix = strings.NewReplacer("\r\n", "\r\n", "\n", "\r\n").Replace(term.promptPrefix)
+		}
 		return readRawLine(ctx, ed)
 	}
 	return ed.ReadLine(ctx)
@@ -121,15 +124,17 @@ func (t *promptTTY) cellLimit() int {
 }
 
 func (t *promptTTY) writePrompt(w io.Writer) (int, error) {
-	if !t.wrapped {
+	if t.waiting {
+		// RepaintLastLine must not replay earlier rows over the input.
+		if t.wrapped {
+			return 0, nil
+		}
 		return io.WriteString(w, t.prompt)
 	}
-	if t.waiting {
-		// RepaintLastLine turns newlines into carriage returns. The label is
-		// already on the row above the editable line.
-		return 0, nil
+	if t.wrapped {
+		return io.WriteString(w, t.promptPrefix+t.labelLine())
 	}
-	return io.WriteString(w, t.labelLine())
+	return io.WriteString(w, t.promptPrefix+t.prompt)
 }
 
 // Keep the mode and prompt glyph as long as they fit. Shorten the plain
@@ -201,9 +206,13 @@ func (t *promptTTY) readKey() (key string, err error) {
 	if key == "" {
 		key, err = t.Tty.GetKey()
 	}
-	// tty10pe decodes each 1024-byte read separately. Complete only
-	// a split UTF-8 rune and leave the next independent key for dispatch.
-	for err == nil && key != "" && !utf8.FullRuneInString(key) {
+	// tty10pe can return an escape prefix together with the first byte
+	// of a split rune. Only the final rune can need continuation bytes.
+	start := len(key) - 1
+	for start > 0 && !utf8.RuneStart(key[start]) {
+		start--
+	}
+	for err == nil && start >= 0 && !utf8.FullRuneInString(key[start:]) {
 		next, nextErr := t.Tty.GetKey()
 		if nextErr != nil {
 			return "", nextErr
@@ -282,9 +291,8 @@ func (t *promptTTY) showSearch() {
 
 func (t *promptTTY) GetKey() (string, error) {
 	if t.inCommand != nil {
-		if q := t.quoted; q != nil {
-			t.quoted = nil
-			return q.key, q.err
+		if t.inCommand == readline.CmdQuotedInsert {
+			return t.quoted, nil
 		}
 		if t.inCommand == readline.CmdISearchBackward {
 			t.mu.Lock()
@@ -314,12 +322,16 @@ func (t *promptTTY) GetKey() (string, error) {
 		cmd = t.buffer.LookupCommand(key)
 	}
 	if cmd == readline.CmdQuotedInsert {
-		t.quoted = &quotedKey{}
-		t.quoted.key, t.quoted.err = t.readKey()
+		// QuotedInsert silently ignores read errors. Propagate them from
+		// this top-level read before dispatching the command.
+		t.quoted, err = t.readKey()
 	}
 	t.mu.Lock()
 	t.waiting = false
 	t.mu.Unlock()
+	if err != nil {
+		return "", err
+	}
 
 	if b := t.buffer; cmd != nil {
 		switch cmd {

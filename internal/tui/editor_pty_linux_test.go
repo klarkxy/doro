@@ -107,7 +107,10 @@ func checkKeysDuringPaint(t *testing.T) {
 			during = ""
 		}
 		out.Reset()
-		got, err := ed.ReadLine(t.Context(), "p> ")
+		got, err := ed.ReadLine(t.Context(), "first\nsecond\r\np> ")
+		if !strings.HasPrefix(out.String(), "first\r\nsecond\r\np> \x1b[4G") {
+			t.Fatalf("incorrect initial prompt or cursor column: %.80q", out.String())
+		}
 		if !errors.Is(err, tc.err) || got != tc.want {
 			t.Fatalf("input %q: got %q, err=%v", tc.first+tc.during, got, err)
 		}

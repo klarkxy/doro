@@ -816,3 +816,28 @@ func TestReadlineAlreadyOpenSearch(t *testing.T) {
 		t.Fatalf("got %q, err=%v", got, err)
 	}
 }
+
+func TestReadlineMultilinePromptResize(t *testing.T) {
+	var out bytes.Buffer
+	p := &resizePilot{}
+	p.Width, p.Text = 24, []string{"x", keys.Enter}
+	header := strings.Repeat("A", 20) + "\r\n"
+	p.OnGetKey = func(pilot *auto.Pilot) error {
+		if len(pilot.Text) == 1 {
+			if !strings.HasPrefix(out.String(), header+"p> \x1b[4G") {
+				t.Errorf("initial prompt: %q", out.String())
+			}
+			out.Reset()
+			p.resize(20, 24)
+			if strings.Contains(out.String(), "A") || !strings.Contains(out.String(), "p> \x1b[4Gx") {
+				t.Errorf("expected only final prompt row on resize: %q", out.String())
+			}
+		}
+		return nil
+	}
+	ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
+	defer ed.Close()
+	if got, err := ed.ReadLine(t.Context(), header+"p> "); err != nil || got != "x" {
+		t.Fatalf("got %q, err=%v", got, err)
+	}
+}

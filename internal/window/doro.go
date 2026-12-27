@@ -723,6 +723,15 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 		if ev.Type == agent.EventToolCallResult && ev.ToolResult != nil {
 			if seq, ok := runner.turnSeqForCall(ev.ToolResult.CallID); ok {
 				we.ShowIndex = int(seq)
+				// The nested reply was already displayed. Keep the combined
+				// receipt on the original event for the model only.
+				if ev.ToolResult.HasBackgroundWarnings() {
+					if turn, ok := d.win.record.Get(seq); ok {
+						display := *ev.ToolResult
+						display.BackgroundWarnings = turn.BackgroundWarnings
+						we.ToolResult = &display
+					}
+				}
 			}
 			if vmSeq, ok := runner.vmSeqForCall(ev.ToolResult.CallID); ok {
 				if runner.valueBoundForCall(ev.ToolResult.CallID) {
@@ -977,7 +986,7 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 			BackgroundLogs:          res.BackgroundLogs,
 			BackgroundLogsTruncated: res.BackgroundLogsTruncated,
 			BackgroundLogsDropped:   res.BackgroundLogsDropped,
-			BackgroundWarnings:      agent.BackgroundWarningsFrom(res),
+			BackgroundWarnings:      r.win.record.toolWarnings(seq),
 			StatePartial:            res.StatePartial,
 			SessionClosed:           true,
 			Error:                   exitErr,
@@ -1084,7 +1093,7 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		BackgroundLogs:          res.BackgroundLogs,
 		BackgroundLogsTruncated: res.BackgroundLogsTruncated,
 		BackgroundLogsDropped:   res.BackgroundLogsDropped,
-		BackgroundWarnings:      agent.BackgroundWarningsFrom(res),
+		BackgroundWarnings:      r.win.record.toolWarnings(seq),
 		StatePartial:            res.StatePartial,
 		SessionClosed:           sessClosed,
 		SessionRebuilt:          sessRebuilt,

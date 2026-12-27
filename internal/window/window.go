@@ -791,7 +791,7 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 	}
 
 	valueAvail := res.HasResult && !res.IsUndefined && res.TurnSeq > 0 && !out.SessionClosed
-	w.record.Append(PublicTurn{
+	turnSeq = w.record.Append(PublicTurn{
 		BackgroundWarnings: out.BackgroundWarnings,
 
 		TurnSeq:        turnSeq,
@@ -814,6 +814,7 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 		Error:          out.Error,
 		ErrorMessage:   errMsg,
 	})
+	out.BackgroundWarnings = w.record.toolWarnings(turnSeq)
 
 	// If script called exit(code), close the window cleanly so subsequent tool steps
 	// observe SessionClosed rather than continuing on an exited session.

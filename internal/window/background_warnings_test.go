@@ -197,3 +197,87 @@ func TestOuterAskBackgroundWarningsOnce(t *testing.T) {
 		})
 	}
 }
+
+func TestNestedReplyBackgroundWarningsOnce(t *testing.T) {
+	var feedback, repeated, nextPrompt string
+	mock := llm.NewMockClient(
+		func(context.Context, llm.Request, func(llm.Event) error) (llm.Response, error) {
+			return llm.Response{ToolCalls: []llm.ToolCall{{ID: "ask", Name: agent.DefaultToolName,
+				Arguments: json.RawMessage(`{"code":"const answer = await user.ask('value?'); releaseOuter(); await outer; answer + 1"}`)}}, StopReason: llm.StopReasonToolUse}, nil
+		},
+		func(_ context.Context, req llm.Request, _ func(llm.Event) error) (llm.Response, error) {
+			feedback = lastToolResultText(req)
+			return llm.Response{ToolCalls: []llm.ToolCall{{ID: "again", Name: agent.DefaultToolName,
+				Arguments: json.RawMessage(`{"code":"await saved"}`)}}, StopReason: llm.StopReasonToolUse}, nil
+		},
+		func(_ context.Context, req llm.Request, _ func(llm.Event) error) (llm.Response, error) {
+			repeated = lastToolResultText(req)
+			return llm.Response{Content: "done", StopReason: llm.StopReasonEndTurn}, nil
+		},
+		func(_ context.Context, req llm.Request, _ func(llm.Event) error) (llm.Response, error) {
+			nextPrompt = req.Messages[len(req.Messages)-1].TextContent()
+			return llm.Response{Content: "done", StopReason: llm.StopReasonEndTurn}, nil
+		},
+	)
+	win, err := New(Config{
+		Agent: &DoroConfig{Client: mock, Model: "mock"},
+		UserAsker: TUIUserAsker(func(context.Context, int, string, bool) (string, error) {
+			return "release(); await saved", nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer win.Close()
+	page := mode.NewSyncFunc("page", func(_ context.Context, args []any) (any, error) {
+		return mode.HostResult{Value: 42, SourceWarning: &mode.SourceWarning{
+			Source: args[0].(string), Truncated: true, NextOffset: 11, Hint: "continue",
+		}}, nil
+	})
+	first, err := win.ExecuteAgentTool(t.Context(), agent.ExecRequest{Inputs: map[string]any{"page": page}, Code: `
+		let release, releaseOuter;
+		const saved = new Promise(r => { release = r }).then(() => {
+			for (let i=0; i<9; i++) inputs.page("reply-page-" + i);
+			return 42;
+		});
+		const outer = new Promise(r => { releaseOuter = r }).then(() => inputs.page("tool-page"));
+	`})
+	if err != nil || first.Error != nil {
+		t.Fatalf("setup: %+v, %v", first, err)
+	}
+	var screen strings.Builder
+	for _, code := range []string{"// start", "// next"} {
+		_, err := win.Submit(t.Context(), tui.SubmitRequest{Code: code}, func(ev tui.WindowEvent) error {
+			if tr := ev.ToolResult; tr != nil {
+				screen.WriteString(tr.BackgroundNotice())
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got struct {
+		agent.BackgroundWarnings
+		Result    int
+		Truncated bool
+	}
+	if json.Unmarshal([]byte(feedback), &got) != nil || got.Result != 43 || got.Truncated ||
+		len(got.BackgroundSourceWarnings) != 8 || got.BackgroundSourceWarningsDropped != 2 ||
+		strings.Count(feedback, "reply-page") != 7 || strings.Count(feedback, "tool-page") != 1 {
+		t.Fatalf("waiting model feedback: %s", feedback)
+	}
+	for _, w := range got.BackgroundSourceWarnings {
+		if w.TurnSeq != first.Index || w.Hint != "continue" || w.NextOffset != 11 {
+			t.Fatalf("lost origin or hint: %+v", w)
+		}
+	}
+	if repeated == "" || strings.Contains(repeated, "background_source_warnings") || nextPrompt != "next" {
+		t.Fatalf("replayed receipt: %q, %q", repeated, nextPrompt)
+	}
+	for _, text := range []string{screen.String(), win.Record().ExportJS()} {
+		if strings.Count(text, `for "reply-page-`) != 8 || strings.Count(text, `for "tool-page"`) != 1 || strings.Count(text, "omitted (1)") != 1 {
+			t.Fatalf("duplicate or missing public notice: %s", text)
+		}
+	}
+}

@@ -1195,7 +1195,8 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 	sid := w.sessionID
 	w.mu.RUnlock()
 
-	return sess.BorrowFloor(ctx, mode.BorrowOptions{TargetActor: u.Name()}, func(floorCtx context.Context) (any, error) {
+	var interruptedExec <-chan struct{}
+	value, err := sess.BorrowFloor(ctx, mode.BorrowOptions{TargetActor: u.Name()}, func(floorCtx context.Context) (any, error) {
 		depth := sess.FloorDepth() - 1
 		if depth < 1 {
 			depth = 1
@@ -1209,22 +1210,10 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 			Secret:     secret,
 		})
 		if err != nil {
-			// Ctrl+C during nested prompting must interrupt the entire floor stack
-			// and wait for the asking turn's evalScope to finish aborting before
-			// returning, so the asking Agent's try/catch can NEVER race ahead and
-			// swallow the Ctrl+C rejection.
 			if errors.Is(err, tui.ErrInterrupted) {
-				execDone := w.getActiveExecDone()
+				interruptedExec = w.getActiveExecDone()
 				sess.InterruptAll()
 				w.cancelActiveSubmit()
-				if execDone != nil {
-					timer := time.NewTimer(2 * time.Second)
-					select {
-					case <-execDone:
-					case <-timer.C:
-					}
-					timer.Stop()
-				}
 				return nil, context.Canceled
 			}
 			return nil, err
@@ -1410,6 +1399,19 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		}
 		return res.Value, nil
 	})
+	// The asking JS must finish aborting before its try/catch can see a
+	// rejection. Release the user floor first: the tool cannot finish while
+	// that frame is borrowed, and waiting inside it can exhaust interrupt
+	// grace and destroy a responsive window.
+	if interruptedExec != nil {
+		timer := time.NewTimer(2 * time.Second)
+		select {
+		case <-interruptedExec:
+		case <-timer.C:
+		}
+		timer.Stop()
+	}
+	return value, err
 }
 
 type windowOverlayRegistry struct {

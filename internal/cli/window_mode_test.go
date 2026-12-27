@@ -160,6 +160,89 @@ func TestWindowInputModesNestedInterruptAfterToolTimeout(t *testing.T) {
 	})
 }
 
+// Notify a blocked GetKey only when the next prompt reaches the editor.
+// An unbuffered send ignores reads before the first tool starts waiting.
+type retryLineEditor struct {
+	tui.LineEditor
+	retry chan struct{}
+}
+
+func (e retryLineEditor) ReadLine(ctx context.Context, prompt string) (string, error) {
+	select {
+	case e.retry <- struct{}{}:
+	default:
+	}
+	return e.LineEditor.ReadLine(ctx, prompt)
+}
+
+func TestWindowInputModesRetryAfterToolTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		keys     []string
+		requests int
+	}{
+		{"interrupt", []string{keys.CtrlC, "exit(keep + 2)", keys.Enter}, 2},
+		{"toggle", []string{keys.CtrlUnderbar, "exit(7)", keys.Enter, ".mode js", keys.Enter,
+			`exit(reply === "exit(7)" ? keep + 2 : 1)`, keys.Enter}, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				app, stdout, stderr := newTestApp("", emptyEnv)
+				app.WorkDir = t.TempDir()
+				ask := func(id, args string) func(context.Context, llm.Request, func(llm.Event) error) (llm.Response, error) {
+					return func(_ context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+						call := llm.ToolCall{ID: id, Name: "run_code", Arguments: json.RawMessage(args)}
+						_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &call})
+						return llm.Response{Model: req.Model, ToolCalls: []llm.ToolCall{call}, StopReason: llm.StopReasonToolUse}, nil
+					}
+				}
+				client := llm.NewMockClient(
+					ask("first", `{"code":"await user.ask('first?')"}`),
+					ask("retry", `{"code":"const reply = await user.ask('again?'); reply"}`),
+					func(context.Context, llm.Request, func(llm.Event) error) (llm.Response, error) {
+						return llm.Response{Content: "done", StopReason: llm.StopReasonEndTurn}, nil
+					},
+				)
+				app.LLMClient = client
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				retry := make(chan struct{})
+				pilot := &auto.Pilot{Text: append([]string{
+					"const keep = 40", keys.Enter, "// ask me", keys.Enter, "old draft",
+				}, tc.keys...)}
+				pilot.OnGetKey = func(p *auto.Pilot) error {
+					if len(p.Text) == len(tc.keys) {
+						select {
+						case <-retry:
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					}
+					return nil
+				}
+				var terminal bytes.Buffer
+				ed := tui.NewReadlineEditor(tui.ReadlineConfig{Writer: &terminal, Tty: pilot})
+				defer ed.Close()
+				code := app.runInteractiveWindow(ctx, interactiveWindowOptions{
+					Mode: ModeAgent, Common: DefaultCommonFlagsForMode(ModeAgent),
+					Effective: EffectiveConfig{WorkDir: app.WorkDir}, HasModel: true,
+					ToolTimeout: time.Second, Editor: retryLineEditor{ed, retry},
+				})
+				out, reqs := stdout.String(), client.Requests()
+				interrupted := strings.Contains(out, "interrupted (Ctrl+C): window and variables preserved")
+				if code != 42 || len(pilot.Text) != 0 || len(reqs) != tc.requests || ctx.Err() != nil ||
+					!strings.Contains(out, "again?") || interrupted != (tc.keys[0] == keys.CtrlC) {
+					t.Fatalf("exit=%d requests=%d remaining=%q err=%v stdout=%s stderr=%s terminal=%q", code, len(reqs), pilot.Text, ctx.Err(), out, stderr, terminal.String())
+				}
+				msgs := reqs[1].Messages
+				if result := msgs[len(msgs)-1].ToolResult(); result == nil || !strings.Contains(result.Content, `"status":"timeout"`) {
+					t.Fatalf("first tool did not time out: %+v", result)
+				}
+			})
+		})
+	}
+}
+
 func TestWindowInputModesNoModel(t *testing.T) {
 	app, stdout, stderr := newTestApp("", emptyEnv)
 	app.WorkDir = t.TempDir()

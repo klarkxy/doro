@@ -1,0 +1,184 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema", "layer", "comparison", "task", "trial",
+    "order", "install", "host", "doro", "server",
+    "skill", "rules", "prompt", "tools", "permissions",
+    "model", "effort", "budget", "description_limit_bytes", "a",
+    "b"
+  ],
+  "properties": {
+    "schema": {"enum":["doro-eval/v1","doro-eval/v2"]},
+    "layer": {"enum":["host","model"]},
+    "comparison": {"enum":["execution","discovery","naming","routing"]},
+    "task": {"type":"string"},
+    "trial": {"type":"integer","minimum":1},
+    "order": {"enum":["AB","BA"]},
+    "install": {"enum":["stdio-fresh","stdio-upgrade","plugin-fresh","plugin-upgrade"]},
+    "host": {"$ref":"#/$defs/label"},
+    "doro": {"$ref":"#/$defs/label"},
+    "server": {"$ref":"#/$defs/label"},
+    "skill": {},
+    "rules": {},
+    "prompt": {},
+    "tools": {"$ref":"#/$defs/label"},
+    "permissions": {"$ref":"#/$defs/label"},
+    "model": {},
+    "effort": {},
+    "budget": {"const":"L2-v1"},
+    "description_limit_bytes": {"type":"integer","minimum":1},
+    "a": {"$ref":"#/$defs/arm"},
+    "b": {"$ref":"#/$defs/arm"}
+  },
+  "if": {"properties": {"layer": {"const": "model"}}},
+  "then": {"properties": {"model": {"$ref":"#/$defs/label"}, "effort": {"$ref":"#/$defs/label"}}},
+  "else": {"properties": {
+    "model": {"type":"null"}, "effort": {"type":"null"},
+    "a": {"$ref":"#/$defs/noModel"}, "b": {"$ref":"#/$defs/noModel"}
+  }},
+  "oneOf": [
+    {"properties": {
+      "comparison": {"const":"execution"},
+      "task": {"$ref":"#/$defs/executionTask"}
+    }},
+    {"properties": {
+      "comparison": {"const":"discovery"},
+      "task": {"$ref":"#/$defs/discoveryTask"}
+    }},
+    {"properties": {
+      "comparison": {"enum":["naming","routing"]},
+      "task": {"anyOf":[{"$ref":"#/$defs/executionTask"},{"$ref":"#/$defs/discoveryTask"}]}
+    }}
+  ],
+  "allOf": [
+    {
+      "if": {"properties":{"schema":{"const":"doro-eval/v2"}}},
+      "then": {"properties":{"a":{"$ref":"#/$defs/v2Evidence"}, "b":{"$ref":"#/$defs/v2Evidence"}}},
+      "else": {"properties":{"a":{"$ref":"#/$defs/v1Evidence"}, "b":{"$ref":"#/$defs/v1Evidence"}}}
+    },
+    {
+      "if": {"properties":{"comparison":{"const":"naming"}}},
+      "then": {"properties":{"skill":{"$ref":"#/$defs/versions"}}},
+      "else": {"properties":{"skill":{"$ref":"#/$defs/label"}}}
+    },
+    {
+      "if": {"properties":{"comparison":{"const":"routing"}}},
+      "then": {"oneOf":[
+        {"properties":{"rules":{"$ref":"#/$defs/versions"}, "prompt":{"$ref":"#/$defs/label"}}},
+        {"properties":{"rules":{"$ref":"#/$defs/label"}, "prompt":{"$ref":"#/$defs/versions"}}}
+      ]},
+      "else": {"properties":{"rules":{"$ref":"#/$defs/label"}, "prompt":{"$ref":"#/$defs/label"}}}
+    },
+    {
+      "if": {"properties":{"task":{"const":"recover.first"}}},
+      "then": {"properties":{"a":{"$ref":"#/$defs/recovery"}, "b":{"$ref":"#/$defs/recovery"}}}
+    },
+    {
+      "if": {"properties":{"task":{"const":"absent"}}},
+      "then": {"properties":{"a":{"$ref":"#/$defs/noBusiness"}, "b":{"$ref":"#/$defs/noBusiness"}}}
+    },
+    {
+      "if": {"properties":{"task":{"enum":["stock_zh","price_en","format_zh","format_en","cli_named"]}}},
+      "then": {"properties":{"a":{"$ref":"#/$defs/lookupOrFormat"}, "b":{"$ref":"#/$defs/lookupOrFormat"}}}
+    },
+    {
+      "if": {"properties":{"task":{"const":"join.first"}}},
+      "then": {"properties":{"a":{"$ref":"#/$defs/join"}, "b":{"$ref":"#/$defs/join"}}}
+    }
+  ],
+  "$defs": {
+    "executionTask": {"enum":["logs.first","logs.billing","logs.search","logs.empty","recover.first","recover.reuse","join.first","join.only_b","single"]},
+    "discoveryTask": {"enum":["stock_zh","price_en","format_zh","format_en","cli_named","join.first","join.only_b","absent","single"]},
+    "versions": {
+      "type": "object",
+      "required": ["a","b"],
+      "additionalProperties": false,
+      "properties": {"a":{"$ref":"#/$defs/label"}, "b":{"$ref":"#/$defs/label"}}
+    },
+    "v1Evidence": {"properties":{"skill_loaded":false, "run_code_visible":false}},
+    "v2Evidence": {"required":["skill_loaded","run_code_visible"]},
+    "success": {"properties":{"result":{"const":"ok"}}},
+    "recovery": {
+      "if": {"$ref":"#/$defs/success"},
+      "then": {"properties":{"failed_calls":{"minimum":1}}}
+    },
+    "noBusiness": {
+      "if": {"$ref":"#/$defs/success"},
+      "then": {"properties":{"business_calls":{"maximum":0}}}
+    },
+    "lookupOrFormat": {
+      "if": {"$ref":"#/$defs/success"},
+      "then": {"properties":{"business_calls":{"minimum":1}}}
+    },
+    "join": {
+      "if": {"$ref":"#/$defs/success"},
+      "then": {"properties":{"business_calls":{"minimum":5}}}
+    },
+    "label": {"type":"string","pattern":"^[a-zA-Z0-9][a-zA-Z0-9_.+-]{0,95}$"},
+    "flag": {"type":["boolean","null"]},
+    "count": {"type":["integer","null"],"minimum":0},
+    "noModel": {"properties": {
+      "result":{"not":{"const":"not_selected"}},
+      "first_selected":{"type":"null"}, "misselected":{"type":"null"}, "model_rounds":{"type":"null"},
+      "context_bytes":{"type":"null"}, "output_bytes":{"type":"null"},
+      "input_tokens":{"type":"null"}, "output_tokens":{"type":"null"},
+      "cached_input_tokens":{"type":"null"}, "reasoning_tokens":{"type":"null"}
+    }},
+    "arm": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "result", "presentation", "answer_ok", "complete", "effects_ok",
+        "loaded", "capability_visible", "recalled", "callable", "first_selected",
+        "used", "reused", "search_hit", "source_ok", "args_ok",
+        "executed_ok", "misselected", "model_rounds", "tool_calls", "business_calls",
+        "rereads", "extra_roundtrips", "description_bytes", "instructions_bytes", "context_bytes",
+        "output_bytes", "input_tokens", "output_tokens", "cached_input_tokens", "reasoning_tokens",
+        "elapsed_ms", "failed_calls"
+      ],
+      "properties": {
+        "result": {"enum":["ok","wrong_answer","incomplete","side_effect","not_loaded","access","not_recalled","not_selected","search","source","arguments","execution","budget","timeout","other","unverified"]},
+        "presentation": {"enum":["search","description","instructions","deferred","unavailable",null]},
+        "answer_ok": {"$ref":"#/$defs/flag"},
+        "complete": {"$ref":"#/$defs/flag"},
+        "effects_ok": {"$ref":"#/$defs/flag"},
+        "loaded": {"$ref":"#/$defs/flag"},
+        "skill_loaded": {"$ref":"#/$defs/flag"},
+        "run_code_visible": {"$ref":"#/$defs/flag"},
+        "capability_visible": {"$ref":"#/$defs/flag"},
+        "recalled": {"$ref":"#/$defs/flag"},
+        "callable": {"$ref":"#/$defs/flag"},
+        "first_selected": {"$ref":"#/$defs/flag"},
+        "used": {"$ref":"#/$defs/flag"},
+        "reused": {"$ref":"#/$defs/flag"},
+        "search_hit": {"$ref":"#/$defs/flag"},
+        "source_ok": {"$ref":"#/$defs/flag"},
+        "args_ok": {"$ref":"#/$defs/flag"},
+        "executed_ok": {"$ref":"#/$defs/flag"},
+        "misselected": {"$ref":"#/$defs/flag"},
+        "model_rounds": {"$ref":"#/$defs/count"},
+        "tool_calls": {"$ref":"#/$defs/count"},
+        "business_calls": {"$ref":"#/$defs/count"},
+        "rereads": {"$ref":"#/$defs/count"},
+        "extra_roundtrips": {"$ref":"#/$defs/count"},
+        "description_bytes": {"$ref":"#/$defs/count"},
+        "instructions_bytes": {"$ref":"#/$defs/count"},
+        "context_bytes": {"$ref":"#/$defs/count"},
+        "output_bytes": {"$ref":"#/$defs/count"},
+        "input_tokens": {"$ref":"#/$defs/count"},
+        "output_tokens": {"$ref":"#/$defs/count"},
+        "cached_input_tokens": {"$ref":"#/$defs/count"},
+        "reasoning_tokens": {"$ref":"#/$defs/count"},
+        "elapsed_ms": {"$ref":"#/$defs/count"},
+        "failed_calls": {"$ref":"#/$defs/count"}
+      },
+      "not": {"properties":{"result":{"const":"not_selected"}, "first_selected":{"const":true}}},
+      "if": {"$ref":"#/$defs/success"},
+      "then": {"properties": {
+        "answer_ok":{"const":true}, "complete":{"const":true}, "effects_ok":{"const":true},
+        "model_rounds":{"maximum":8}, "tool_calls":{"maximum":8}, "elapsed_ms":{"maximum":45000}
+      }}
+    }
+  }
+}

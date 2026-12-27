@@ -212,6 +212,7 @@ type Runtime struct {
 	recordErrorFn    goja.Callable
 	listHistoryFn    goja.Callable
 	safeGetOwnDescFn goja.Callable
+	safeOwnMemberFn  goja.Callable
 	safeOwnNamesFn   goja.Callable
 	wrapReload       goja.Callable
 	getRequireDoc    goja.Callable
@@ -235,6 +236,7 @@ type Runtime struct {
 	// inputHostDocs is a ring-evicted map for per-turn Request.Inputs HostFuncs
 	// so temporary input churn can never evict module docs or leak closures.
 	nativeHostDocs map[*goja.Object]hostDoc
+	lazyHelp       map[string][]*lazyHelpMember
 	inputHostDocs  map[*goja.Object]hostDoc
 	inputHostOrder []*goja.Object
 	modDocs        map[*goja.Object]moduleDoc
@@ -296,6 +298,8 @@ const slotBootstrapJS = `(function(takePendingErr) {
   const uncurryThis = Function.prototype.bind.bind(Function.prototype.call);
   const hasOwn = uncurryThis(Object.prototype.hasOwnProperty);
   const propIsEnum = uncurryThis(Object.prototype.propertyIsEnumerable);
+  const lookupGetter = uncurryThis(Object.prototype.__lookupGetter__);
+  const lookupSetter = uncurryThis(Object.prototype.__lookupSetter__);
   const createObj = Object.create;
   // Keep local require help as long as its function is reachable, even across reloads.
   const requireDocs = new WeakMap();
@@ -500,24 +504,24 @@ const slotBootstrapJS = `(function(takePendingErr) {
     out.len = n;
     return out;
   }
-  function safeGetOwnDesc(obj, key) {
-    const d = getOwnDesc(obj, key);
-    if (!d) return null;
-    const out = createObj(null);
-    out.enumerable = !!propIsEnum(obj, key);
-    const hasVal = hasOwn(d, "value");
-    const hasGetProp = hasOwn(d, "get");
-    const hasSetProp = hasOwn(d, "set");
-    if (!hasVal && !hasGetProp && !hasSetProp) {
-      out.unreadable = true;
-      return out;
+  // Goja builds descriptor objects by assignment, which may invoke setters
+  // on Object.prototype. For package help we only need callable values.
+  // Check ownership first so lookupGetter never walks a proxy prototype.
+  function safeOwnMember(obj, key) {
+    if (hasOwn(obj, key) && lookupGetter(obj, key) === undefined) {
+      return obj[key]; // A setter-only accessor also yields undefined.
     }
-    const hasGet = hasGetProp && d.get !== undefined;
-    const hasSet = hasSetProp && d.set !== undefined;
-    out.isAccessor = hasGet || hasSet || (!hasVal && (hasGetProp || hasSetProp));
-    out.hasGet = hasGet;
-    out.hasSet = hasSet;
-    out.value = (!out.isAccessor && hasVal) ? d.value : undefined;
+  }
+  function safeGetOwnDesc(obj, key) {
+    // Goja builds descriptors by assignment, which can call prototype
+    // setters. Check ownership first so neither lookup walks a proxy prototype.
+    if (!hasOwn(obj, key)) return null;
+    const out = createObj(null);
+    out.enumerable = propIsEnum(obj, key);
+    out.hasGet = lookupGetter(obj, key) !== undefined;
+    out.hasSet = lookupSetter(obj, key) !== undefined;
+    out.isAccessor = out.hasGet || out.hasSet;
+    if (!out.isAccessor) out.value = obj[key];
     return out;
   }
   function safeOwnNames(obj, limit) {
@@ -565,6 +569,7 @@ const slotBootstrapJS = `(function(takePendingErr) {
     recordError: recordError,
     listHistory: listHistory,
     safeGetOwnDesc: safeGetOwnDesc,
+    safeOwnMember: safeOwnMember,
     safeOwnNames: safeOwnNames,
     getRequireDoc: requireDocs.get.bind(requireDocs),
     setRequireDoc: requireDocs.set.bind(requireDocs),
@@ -822,6 +827,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 				r.safeGetOwnDescFn = fn
 			}
 		}
+		r.safeOwnMemberFn, _ = goja.AssertFunction(obj.Get("safeOwnMember"))
 		if fnVal := obj.Get("safeOwnNames"); fnVal != nil {
 			if fn, ok := goja.AssertFunction(fnVal); ok {
 				r.safeOwnNamesFn = fn
@@ -1232,6 +1238,11 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		sendResult := func(v goja.Value) {
 			if scope.aborted.Load() {
 				return
+			}
+			// Once a public turn has run, a global may be user-provided.
+			// Later internal evaluations must not grant it host documentation.
+			if opts.Internal && r.LastTurnSeq() == 0 {
+				r.captureGlobalHelp(vm)
 			}
 			res := r.buildResult(vm, v)
 			res.TurnSeq = seq

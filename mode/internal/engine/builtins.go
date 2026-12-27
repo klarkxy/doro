@@ -43,11 +43,13 @@ type hostDoc struct {
 	Sync        bool
 	Builtin     bool
 	Native      bool
+	delegate    *lazyHelpMember
 }
 
 type moduleDoc struct {
 	Name        string
 	Description string
+	Global      bool
 }
 
 type exitInterrupt struct {
@@ -125,6 +127,14 @@ func (r *Runtime) lookupHostDoc(obj *goja.Object) (hostDoc, bool) {
 		return hostDoc{}, false
 	}
 	if doc, ok := r.nativeHostDocs[obj]; ok {
+		if doc.delegate != nil && !doc.delegate.current(r) {
+			return hostDoc{}, false
+		}
+		if doc.Native {
+			if name, _, found := strings.Cut(doc.Name, "."); found && !r.globalAttached(name) {
+				return hostDoc{}, false
+			}
+		}
 		return doc, true
 	}
 	if doc, ok := r.inputHostDocs[obj]; ok {
@@ -346,6 +356,11 @@ type ownPropInfo struct {
 }
 
 func (r *Runtime) safeOwnPropDesc(vm *goja.Runtime, obj *goja.Object, key string) ownPropInfo {
+	// Goja materializes a lazy Error.stack even for a descriptor lookup,
+	// which can call user-defined name and message getters.
+	if key == "stack" && obj != nil && !isJSProxy(obj) && obj.ClassName() == "Error" {
+		return ownPropInfo{readErr: errors.New("cannot safely inspect Error.stack")}
+	}
 	return r.safeOwnPropDescKey(obj, vm.ToValue(key))
 }
 
@@ -364,9 +379,6 @@ func (r *Runtime) safeOwnPropDescKey(obj *goja.Object, key goja.Value) ownPropIn
 	descObj, ok := res.(*goja.Object)
 	if !ok {
 		return ownPropInfo{readErr: errors.New("unexpected descriptor object")}
-	}
-	if unred := descObj.Get("unreadable"); unred != nil && unred.ToBoolean() {
-		return ownPropInfo{readErr: errors.New("property descriptor obscured")}
 	}
 	enumerable := false
 	if enumVal := descObj.Get("enumerable"); enumVal != nil {
@@ -519,6 +531,9 @@ func (r *Runtime) listWindowSymbols(vm *goja.Runtime) []string {
 	seen := make(map[string]struct{}, len(defaultWindowBuiltins)+16)
 	for _, b := range defaultWindowBuiltins {
 		seen[b] = struct{}{}
+	}
+	for _, name := range r.helpGlobals(vm) {
+		seen[name] = struct{}{}
 	}
 	seen["_"] = struct{}{}
 	seen["_error"] = struct{}{}

@@ -48,4 +48,5 @@ Unix 目录含冒号时，改在系统临时目录下新建独立目录。如果
 - 找命令和小票包时，`formatter.js` 会沿 `nextOffset` 翻页。跨页出现多个候选命令时停止。目录标为 `partial` 时报告 `search incomplete`。
 - 仅登记命令、未挂载模块目录时，搜 `format currency` 仍能找到 `shopctl`，但脚本报告 `missing receipt package`，不会启动命令。
 - 当前目录的 `.doro.json` 不能自动挂载命令、本地包或退款服务。显式把含 CLI 登记的该文件传给 `--config` 也会以退出码 2 拒绝。
-- 一次性窗口没有报价、小票或已加载的本地包实例。另一个临时工作区即使用同一窗口名也看不到原来的挂载和结果。
+- 同一宿主的一次性窗口仍可用 `require("receipt")`，但不会继承报价、小票或模块实例。加载前，`require.available()` 包含 `receipt`，`require.list()` 没有 `/node_modules/receipt.js`。加载后该路径出现。验收还会分别标记两个窗口的模块导出对象，回到命名窗口时应保留原标记。
+- 另一个临时工作区即使用同一窗口名也看不到原来的挂载和结果。

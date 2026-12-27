@@ -161,12 +161,35 @@ func testCheckout(t *testing.T, dir string) {
 	checkCLI("975")
 	m.run("budget.js", map[string]any{"budgetCents": 2000}, `{"sku":"tea","units":4,"totalCents":1300}`)
 	m.run("checkout.js", nil, `{"sku":"tea","units":4,"amount":"13.00"}`)
-	// Same mounts, new VM. Neither the result nor the loaded module instance crosses over.
-	out := m.call("", `typeof quote === "undefined" && typeof receipt === "undefined" &&
-		typeof formatter === "undefined" && !require.list().includes("receipt")`, nil)
-	if out.Status != "completed" || out.Result != true || !out.SessionClosed {
-		t.Fatalf("one-shot window inherited checkout state: %+v", out)
+	// Both windows can resolve the package. Check the loaded ID before and
+	// after require(), and mark the actual exports object in each VM.
+	probe := func(window, marker, wantPrevious string) {
+		t.Helper()
+		named := window != ""
+		out := m.call(window, `
+			const loaded = () => require.list().includes("/node_modules/receipt.js");
+			if (!require.available().includes("receipt") || loaded() !== inputs.named) {
+			  throw Error("unexpected modules before require: " + require.list());
+			}
+			if (!inputs.named && (typeof quote !== "undefined" || typeof receipt !== "undefined" ||
+			    typeof formatter !== "undefined" || typeof printReceipt !== "undefined")) {
+			  throw Error("inherited checkout bindings");
+			}
+			const pkg = require("receipt");
+			if (!loaded() || typeof pkg.printerFor !== "function") throw Error("receipt not loaded");
+			const previous = pkg.marker ?? "fresh";
+			pkg.marker = inputs.marker;
+			previous;
+		`, map[string]any{"named": named, "marker": marker})
+		if out.Status != "completed" || out.Result != wantPrevious || out.SessionClosed != (window == "") ||
+			(named && out.SessionID != m.sessionID) {
+			t.Fatalf("receipt in %q: want previous marker %q, got %+v", window, wantPrevious, out)
+		}
+		t.Logf("receipt marker: %s -> %s, closed=%t", out.Result, marker, out.SessionClosed)
 	}
+	probe(basketWindow, "basket", "fresh")
+	probe("", "one-shot", "fresh")
+	probe(basketWindow, "basket", "basket")
 	m.closeWindow()
 	checkCalls(1)
 	checkCLI("975", "1300")

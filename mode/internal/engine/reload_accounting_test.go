@@ -56,3 +56,56 @@ func TestRequirePromiseCallbackReservesOneModule(t *testing.T) {
 		})
 	}
 }
+
+func TestReloadLoadedSetterFailureRollsBack(t *testing.T) {
+	const initial = `exports.version = 1`
+	const candidate = `
+		Object.defineProperty(module, "loaded", {set(value) {
+			if (!value || require("./dep").a !== exports) throw Error("unexpected cycle")
+			setInterval(() => {}, 60000)
+			throw Error("loaded setter")
+		}})
+	`
+	const dep = `exports.a = require("./a")`
+	const limit = len(candidate) + len(dep)
+	files := reloadFiles{
+		"a.js": initial, "dep.js": dep,
+		"extra.js": strings.Repeat(" ", limit-len(initial)),
+	}
+	r := reloadRuntime(t, modules.NewStaticRegistry(files), modules.Limits{MaxModules: 2, MaxTotalBytes: limit})
+	mustEval(t, r, `const old = require("a")`, nil)
+	files["a.js"] = candidate
+	for range 2 {
+		expectReloadError(t, r, `require.reload("a")`, "loaded setter")
+		m := r.modLoader
+		if m.loadedCount != 1 || m.totalBytes != len(initial) || len(m.pendingIDs) != 0 ||
+			len(m.resolvedIDs) != 1 || len(m.cycles) != 0 || r.loop.ActiveTimers() != 0 {
+			t.Fatalf("failed finalization retained candidate state: count=%d bytes=%d timers=%d", m.loadedCount, m.totalBytes, r.loop.ActiveTimers())
+		}
+		if mustEval(t, r, `require("a") === old && require.list().length === 1`, nil).Value != true {
+			t.Fatal("failed finalization replaced the original module")
+		}
+	}
+	// Both the spare module slot and every remaining byte must be reusable.
+	mustEval(t, r, `require("extra")`, nil)
+	files["a.js"] = `exports.version = 2`
+	if mustEval(t, r, `require.reload("a").version === 2 && old.version === 1`, nil).Value != true {
+		t.Fatal("retry after failed finalization did not replace just the requested entry")
+	}
+}
+
+func TestRequireReadOnlyLoadedDoesNotCommit(t *testing.T) {
+	files := reloadFiles{"a.js": `Object.freeze(module)`}
+	r := reloadRuntime(t, modules.NewStaticRegistry(files), modules.Limits{MaxModules: 1})
+	if got := mustEval(t, r, `
+		let failed = false
+		try { require("a") } catch (e) { failed = e instanceof TypeError }
+		failed && require.list().length === 0
+	`, nil); got.Value != true || r.modLoader.loadedCount != 0 || r.modLoader.totalBytes != 0 {
+		t.Fatal("initial load with a read-only loaded property committed or leaked quota")
+	}
+	files["a.js"] = `exports.ready = () => module.loaded`
+	if mustEval(t, r, `require("a").ready()`, nil).Value != true {
+		t.Fatal("a repaired first load did not reach loaded state")
+	}
+}

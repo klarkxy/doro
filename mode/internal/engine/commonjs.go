@@ -625,9 +625,12 @@ func (m *moduleLoader) loadJS(vm *goja.Runtime, resolved *modules.ResolvedModule
 		panic(vm.NewGoError(err))
 	}
 
-	// A throwing exports getter still counts as failed initialization.
+	// Both the exports read and the loaded write can run user code.
+	// Keep the entry provisional until both succeed.
 	exports := modObj.Get("exports")
-	_ = modObj.Set("loaded", true)
+	if err := modObj.Set("loaded", true); err != nil {
+		panic(err)
+	}
 	entry.loaded = true
 	return exports
 }

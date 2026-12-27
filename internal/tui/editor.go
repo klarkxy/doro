@@ -175,63 +175,46 @@ type promptKeys struct {
 	ttyadapter.Tty
 	input *lineInput
 	ctx   context.Context
+
+	started  bool
+	draining bool
 }
 
-func (k promptKeys) readKey() (string, error) {
+func (k *promptKeys) readKey() (string, error) {
 	p := k.input.prompt
 	if p == nil {
 		return readTerminalKey(k.Tty)
 	}
 	if p.owner.promptGeneration.Load() != p {
-		return "", errPromptSuperseded
+		if !k.started {
+			return "", errPromptSuperseded
+		}
+		// The adapter may still hold the suffix of a partially edited
+		// line. It survives a close and reopen of the terminal.
+		k.draining = true
 	}
+	k.started = true
 	if key := p.firstKey; key != "" {
 		p.firstKey = ""
 		return key, nil
 	}
 	key, err := readTerminalKey(k.Tty)
-	if next := p.owner.promptGeneration.Load(); next != p {
-		if err == nil {
-			if k.ctx.Err() != nil && p.turn != nil && p.turn == next.turn &&
-				p.replyReady.Load() && next.replyReady.Load() {
-				next.firstKey = key
-			} else {
-				k.discardReply(key)
-			}
-		}
-		return "", errPromptSuperseded
+	next := p.owner.promptGeneration.Load()
+	if err != nil || (next == p && k.ctx.Err() == nil) {
+		return key, err
 	}
-	if err == nil && k.ctx.Err() != nil && key != keys.CtrlC {
-		k.discardReply(key)
-		return "", k.ctx.Err()
-	}
-	return key, err
-}
-
-// A reply belongs to the prompt that began reading it. Do not let a
-// buffered suffix and Enter turn into a confirmation or executable JS.
-// Ctrl+/ and Ctrl+C are standalone actions at the start of a fresh input.
-func (k promptKeys) discardReply(key string) {
-	if key == keys.CtrlUnderbar {
-		return
-	}
-	for key != keys.Enter && key != keys.CtrlC && key != keys.CtrlD {
-		next, err := readTerminalKey(k.Tty)
-		if err != nil {
-			return
-		}
-		key = next
-	}
-	// A physical Ctrl+C belongs to the live execution, even when it
-	// ends a discarded reply. Never forward the reply to a confirmation.
-	p := k.input.prompt
-	if key == keys.CtrlC && k.ctx.Err() != nil && p.turn != nil {
-		if next := p.owner.promptGeneration.Load(); next == p {
-			p.owner.interrupts.softInterruptTurn(p.turn)
-		} else if next.turn == p.turn {
-			next.firstKey = keys.CtrlC
+	if next != p && k.ctx.Err() != nil && p.turn != nil && p.turn == next.turn {
+		if key == keys.CtrlC || (!k.draining && p.replyReady.Load() && next.replyReady.Load()) {
+			next.firstKey = key
+			return "", errPromptSuperseded
 		}
 	}
+	// Keep this readline in charge until it finishes the old line. Only
+	// it knows whether Ctrl+D deletes a character or ends input, and
+	// whether Ctrl+/ toggles or is ignored. promptErrorLocked rejects
+	// the entire result before it can change history, mode or permission.
+	k.draining = true
+	return key, nil
 }
 
 // AddHistory appends entry to the interactive history list.

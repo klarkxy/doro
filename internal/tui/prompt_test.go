@@ -10,6 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nyaosorg/go-readline-ny"
 	"github.com/nyaosorg/go-readline-ny/keys"
 	"github.com/nyaosorg/go-ttyadapter/auto"
 )
@@ -319,6 +320,76 @@ func TestExpiredAnswerCannotReachAnotherPrompt(t *testing.T) {
 					t.Fatalf("got %q err=%v; history=%q, remaining=%q", got, err, editor.history, pilot.Text)
 				}
 			})
+		})
+	}
+}
+
+func TestPromptSupersededDraftCannotLeakSuffix(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		suffix           []string
+		between, confirm bool
+	}{
+		{"between keys to approval", []string{"yes"}, true, true},
+		{"between keys to JS", []string{"exit(7)"}, true, false},
+		{"delete in draft", []string{keys.CtrlD, "yes"}, false, true},
+		{"toggle in draft", []string{keys.CtrlUnderbar, "yes"}, false, true},
+		{"delete during discard", []string{"x", keys.CtrlD, "exit(7)"}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			waiting, resume := make(chan struct{}), make(chan struct{})
+			pause := sync.OnceFunc(func() { close(waiting); <-resume })
+			want := "42"
+			if tc.confirm {
+				want = "n"
+			}
+			pilot := &auto.Pilot{Text: slices.Concat([]string{"draft"}, tc.suffix, []string{keys.Enter, want, keys.Enter})}
+			ed := NewReadlineEditor(ReadlineConfig{Writer: io.Discard, Tty: pilot})
+			defer ed.Close()
+			if tc.between {
+				ed.editor.AfterCommand = func(*readline.Buffer) { pause() }
+			} else {
+				pilot.OnGetKey = func(p *auto.Pilot) error {
+					if p.Text[0] != "draft" {
+						pause()
+					}
+					return nil
+				}
+			}
+			editor := &promptEditor{read: func(ctx context.Context, prompt string) (string, error) {
+				select {
+				case <-waiting:
+					close(resume)
+				default:
+				}
+				return ed.ReadLine(ctx, prompt)
+			}}
+			ui := New(Config{Editor: editor, Stdout: io.Discard, Stderr: io.Discard, HasModel: true})
+			defer ui.Close()
+			turn, finish := ui.interrupts.BeginExecution(t.Context(), nil)
+			defer finish()
+			tool, cancel := context.WithCancel(turn)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { _, err := ui.PromptAsk(tool, 2, "first?", false); done <- err }()
+			<-waiting
+			cancel()
+			var got string
+			var err error
+			var history []string
+			if tc.confirm {
+				got, err = ui.PromptConfirmation(turn, "Allow?")
+			} else {
+				finish()
+				got, _, err = ui.readSubmission(t.Context(), 0)
+				history = []string{want}
+			}
+			if old := <-done; !errors.Is(old, context.Canceled) {
+				t.Fatalf("expired read: %v", old)
+			}
+			if err != nil || got != want || len(pilot.Text) != 0 || !slices.Equal(editor.history, history) || ui.inputMode != jsInput {
+				t.Fatalf("got=%q, err=%v, remaining=%q, history=%q, mode=%s", got, err, pilot.Text, editor.history, ui.inputMode)
+			}
 		})
 	}
 }

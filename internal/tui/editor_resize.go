@@ -32,6 +32,7 @@ type promptTTY struct {
 	ownsTTY   bool
 	wrapped   bool
 	clipped   bool
+	hasTabs   bool
 	buffer    *readline.Buffer
 	inCommand readline.Command
 	quoted    *quotedKey
@@ -248,8 +249,14 @@ func (t *promptTTY) GetKey() (string, error) {
 				b.Cursor--
 				b.ViewStart = min(b.ViewStart, b.Cursor)
 			}
+		case readline.CmdBackwardDeleteChar, readline.CmdDeleteChar, readline.CmdDeleteOrAbort, readline.CmdUnixLineDiscard:
+			if t.hasTabs {
+				t.stageEdit()
+			}
 		default:
-			if s, ok := cmd.(readline.SelfInserter); ok && strings.ContainsRune(string(s), '\t') {
+			// Fitted tabs bypass refreshColor. Even an ordinary edit can
+			// move the next tab stop before the first visible repaint.
+			if s, ok := cmd.(readline.SelfInserter); ok && (t.hasTabs || strings.ContainsRune(string(s), '\t')) {
 				t.stageEdit()
 			}
 		}
@@ -263,12 +270,13 @@ func (t *promptTTY) GetKey() (string, error) {
 func (t *promptTTY) fitCells(limit int) (int, bool) {
 	need, changed := minEditWidth, false
 	column := 0
-	t.clipped = false
+	t.clipped, t.hasTabs = false, false
 	for i := range t.buffer.Buffer {
 		cell := &t.buffer.Buffer[i]
 		_, wasClipped := cell.Moji.(clippedMoji)
 		m := originalMoji(cell.Moji)
 		if tab := baseTab(m); tab != nil {
+			t.hasTabs = true
 			if _, fitted := m.(fittedTab); !fitted {
 				m = fittedTab{m}
 				cell.Moji = m

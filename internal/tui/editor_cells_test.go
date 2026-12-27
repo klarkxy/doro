@@ -264,3 +264,40 @@ func TestReadlineModifierBeforeWideTab(t *testing.T) {
 		}
 	}
 }
+
+func TestReadlineTabFirstPaintAfterEdit(t *testing.T) {
+	for _, tc := range []struct {
+		name, input string
+		keys        []string
+		want        string
+	}{
+		{"insert", "a\tZ", []string{keys.Home, "x"}, "xa\tZ"},
+		{"backspace", "ab\tZ", []string{keys.Home, keys.Right, keys.Backspace}, "b\tZ"},
+		{"delete", "ab\tZ", []string{keys.Home, keys.Delete}, "b\tZ"},
+		{"ctrl-d", "ab\tZ", []string{keys.Home, keys.CtrlD}, "b\tZ"},
+		{"discard", "ab\tZ", []string{keys.Home, keys.Right, keys.CtrlU}, "b\tZ"},
+		{"rubout", "ab\tZ", []string{keys.Home, keys.Right, keys.CtrlW}, "b\tZ"},
+		{"kill word", "ab \tZ", []string{keys.Home, keys.AltD}, " \tZ"},
+		{"backward kill word", "ab\tZ", []string{keys.Home, keys.Right, keys.AltBackspace}, "b\tZ"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			p := &auto.Pilot{Text: append(append([]string{tc.input}, tc.keys...), keys.Enter)}
+			p.OnGetKey = func(pilot *auto.Pilot) error {
+				if len(pilot.Text) == 2 {
+					out.Reset()
+				}
+				return nil
+			}
+			ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
+			defer ed.Close()
+			got, err := ed.ReadLine(t.Context(), "user > ")
+			if err != nil || got != tc.want {
+				t.Fatalf("got %q, err=%v, want %q", got, err, tc.want)
+			}
+			if want := ExpandTabs(tc.want, 4); !strings.HasPrefix(StripANSI(out.String()), want) {
+				t.Errorf("first visible paint should start with %q: %q", want, out.String())
+			}
+		})
+	}
+}

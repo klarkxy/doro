@@ -98,7 +98,11 @@ func originalMoji(m readline.Moji) readline.Moji {
 func bindWordCommands(ed *readline.Editor) {
 	bind := func(cmd *readline.GoCommand, codes ...keys.Code) {
 		action := readline.AnonymousCommand(func(ctx context.Context, b *readline.Buffer) readline.Result {
-			if tty, ok := b.Tty.(*promptTTY); !ok || !tty.clipped {
+			tty, ok := b.Tty.(*promptTTY)
+			if ok && tty.hasTabs && cmd != readline.CmdForwardWord && cmd != readline.CmdBackwardWord {
+				tty.stageEdit()
+			}
+			if !ok || !tty.clipped {
 				return cmd.Call(ctx, b)
 			}
 			editClippedWord(b, cmd)

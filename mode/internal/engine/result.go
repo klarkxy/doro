@@ -292,6 +292,16 @@ func (s *jsonResultState) convert(v goja.Value, depth int) (any, bool) {
 	return nil, false
 }
 
+// Keep field identity until redaction, without calling the redactor on an
+// incomplete conversion or reading the live property again.
+func (s *jsonResultState) convertField(obj *goja.Object, key string, v goja.Value, depth int) (any, bool) {
+	value, ok := s.convert(v, depth)
+	if ok && s.samplePreviews && s.sampler.rt.redact != nil && goja.IsNumber(v) {
+		return previewNumber{previewField{obj, key}, value}, true
+	}
+	return value, ok
+}
+
 func (s *jsonResultState) convertObject(obj *goja.Object, depth int) (any, bool) {
 	if _, isFn := goja.AssertFunction(obj); isFn {
 		return nil, false
@@ -337,11 +347,12 @@ func (s *jsonResultState) convertObject(obj *goja.Object, depth int) (any, bool)
 			} else if i > 0 && !s.addBytes(1) {
 				return nil, false
 			}
-			elemVal, err := safeGetPropErr(obj, strconv.Itoa(i))
+			key := strconv.Itoa(i)
+			elemVal, err := safeGetPropErr(obj, key)
 			if err != nil {
 				return nil, false
 			}
-			elem, ok := s.convert(elemVal, depth+1)
+			elem, ok := s.convertField(obj, key, elemVal, depth+1)
 			if !ok {
 				return nil, false
 			}
@@ -393,7 +404,7 @@ func (s *jsonResultState) convertObject(obj *goja.Object, depth int) (any, bool)
 			if err != nil {
 				return nil, false
 			}
-			val, ok := s.convert(propVal, depth+1)
+			val, ok := s.convertField(obj, k, propVal, depth+1)
 			if !ok {
 				return nil, false
 			}
@@ -442,6 +453,12 @@ func (p *resultSampler) formatPreview(v goja.Value, maxBytes int) (string, bool)
 // map, since it might otherwise overwrite another entry before we visit it.
 func (s *jsonResultState) redactValue(v any, redact func(string) string) any {
 	switch x := v.(type) {
+	case previewNumber:
+		masked := s.sampler.number(x.field, x.value)
+		if masked != x.value {
+			s.needsMarshal = true
+		}
+		return masked
 	case int64, float64:
 		if s.samplePreviews {
 			if masked := redactNumber(x, redact); masked != x {

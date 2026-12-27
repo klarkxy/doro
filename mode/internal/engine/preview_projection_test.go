@@ -105,3 +105,54 @@ func TestSampledProjectionKeepsCompleteMaskOnce(t *testing.T) {
 		t.Fatalf("mask appeared more than once: %q", s)
 	}
 }
+
+func TestSampledNumberAliases(t *testing.T) {
+	for _, tc := range []struct {
+		name, code string
+		preview    bool
+	}{
+		{"object", `const row={id:765432109876}; [row,"<".repeat(80),row,row]`, true},
+		{"array", `const row=[765432109876]; [row,"<".repeat(80),row,row]`, true},
+		{"complete", `const row={id:765432109876}; [row,row]`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, MaxResultBytes: 192, Redact: func(s string) string {
+				if s == "765432109876" {
+					calls++
+					if calls == 1 {
+						return "mask"
+					}
+				}
+				return s
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			got := mustEval(t, r, tc.code, nil)
+			wire, err := json.Marshal(got.Value)
+			if err != nil || got.Preview != tc.preview || len(wire) > 192 || calls != 1 || strings.Contains(string(wire), "765432109876") || strings.Count(string(wire), "mask") != 2 {
+				t.Fatalf("calls=%d result=%+v err=%v", calls, got, err)
+			}
+		})
+	}
+}
+
+func TestSampledNumberIdentity(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{SamplePreviews: true, Redact: func(s string) string {
+		if s == "12" {
+			return "mask"
+		}
+		return s
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got := mustEval(t, r, `let reads=11; const row={get n(){return ++reads}}; [row,row]`, nil)
+	wire, _ := json.Marshal(got.Value)
+	if string(wire) != `[{"n":"mask"},{"n":13}]` {
+		t.Fatalf("changed getter value: %s", wire)
+	}
+}

@@ -55,7 +55,7 @@ type resultSampler struct {
 	// formatter and the sampler. Never retain a JS object across turns.
 	names     map[previewField]string
 	texts     map[previewField]maskedText
-	numbers   map[previewField]any
+	numbers   map[previewNumber]any
 	ambiguous map[*goja.Object]map[string]bool
 
 	// One whole-field conversion per sampler, never a mask shared across fields.
@@ -66,6 +66,12 @@ type resultSampler struct {
 type previewField struct {
 	obj *goja.Object
 	key string
+}
+
+// A getter can return different numbers on successive visits to the same field.
+type previewNumber struct {
+	field previewField
+	value any
 }
 
 type maskedText struct {
@@ -435,14 +441,15 @@ func redactNumber(value any, redact func(string) string) any {
 }
 
 func (p *resultSampler) number(field previewField, value any) any {
-	if masked, ok := p.numbers[field]; ok {
+	key := previewNumber{field, value}
+	if masked, ok := p.numbers[key]; ok {
 		return masked
 	}
 	if p.numbers == nil {
-		p.numbers = make(map[previewField]any)
+		p.numbers = make(map[previewNumber]any)
 	}
 	masked := redactNumber(value, p.rt.redact)
-	p.numbers[field] = masked
+	p.numbers[key] = masked
 	return masked
 }
 

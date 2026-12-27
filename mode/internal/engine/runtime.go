@@ -287,6 +287,8 @@ const slotBootstrapJS = `(function(takePendingErr) {
   const windowGlobal = globalThis;
   const defineProp = Object.defineProperty;
   const getOwnDesc = Object.getOwnPropertyDescriptor;
+  const objectProto = Object.prototype;
+  const getPrototypeOf = Object.getPrototypeOf;
   const getOwnNames = Object.getOwnPropertyNames;
   const uncurryThis = Function.prototype.bind.bind(Function.prototype.call);
   const hasOwn = uncurryThis(Object.prototype.hasOwnProperty);
@@ -512,7 +514,22 @@ const slotBootstrapJS = `(function(takePendingErr) {
     out.hasGet = lookupGetter(obj, key) !== undefined;
     out.hasSet = lookupSetter(obj, key) !== undefined;
     out.isAccessor = out.hasGet || out.hasSet;
-    if (!out.isAccessor) out.value = obj[key];
+    if (!out.isAccessor) {
+      const value = obj[key];
+      if (value === undefined) {
+        // Legacy lookups cannot distinguish an empty accessor from data
+        // holding undefined. Goja assigns these six fields on a fresh
+        // ordinary object. Never let a prototype hook intercept a write.
+        if (getPrototypeOf(objectProto) !== null ||
+            hasOwn(objectProto, "get") || hasOwn(objectProto, "set") ||
+            hasOwn(objectProto, "value") || hasOwn(objectProto, "writable") ||
+            hasOwn(objectProto, "enumerable") || hasOwn(objectProto, "configurable")) {
+          return out; // Own and enumerable flags are known, value is unsafe.
+        }
+        out.isAccessor = hasOwn(getOwnDesc(obj, key), "get");
+      }
+      if (!out.isAccessor) out.value = value;
+    }
     return out;
   }
   function safeOwnNames(obj, limit) {

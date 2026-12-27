@@ -395,10 +395,15 @@ func (s *snapshotConvertState) convertObject(obj *goja.Object, depth int) (any, 
 				return nil, "lone_surrogate"
 			}
 			info := s.rt.safeOwnPropDesc(s.vm, obj, k)
+			// A known non-enumerable property is outside the snapshot even
+			// when inspecting its value would be unsafe.
+			if info.exists && !info.enumerable {
+				continue
+			}
 			if info.readErr != nil {
 				return nil, "inspect_error"
 			}
-			if !info.exists || !info.enumerable {
+			if !info.exists {
 				continue
 			}
 			if info.isAccessor {

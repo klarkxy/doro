@@ -310,7 +310,7 @@ func (r *Runtime) safeOwnPropNamesWithSurrogates(vm *goja.Runtime, obj *goja.Obj
 			// Keep the original JS key for the enumerability check. A Go
 			// string would conflate it with a real replacement character.
 			info := r.safeOwnPropDescKey(obj, raw)
-			if info.readErr != nil {
+			if info.readErr != nil && !info.exists {
 				return nil, nil, 0, false
 			}
 			if info.enumerable {
@@ -394,11 +394,13 @@ func (r *Runtime) safeOwnPropDescKey(obj *goja.Object, key goja.Value) ownPropIn
 			accessorLabel: label,
 		}
 	}
-	return ownPropInfo{
-		exists:     true,
-		enumerable: enumerable,
-		value:      descObj.Get("value"),
+	// An explicit JS undefined is a non-nil goja.Value. A missing value
+	// means the helper could verify ownership but not the descriptor kind.
+	info := ownPropInfo{exists: true, enumerable: enumerable, value: descObj.Get("value")}
+	if info.value == nil {
+		info.readErr = errors.New("cannot safely distinguish an empty accessor")
 	}
+	return info
 }
 
 func (r *Runtime) safeFuncName(vm *goja.Runtime, obj *goja.Object) string {

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klarkxy/doro/internal/cli"
 	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -113,12 +114,20 @@ func registerDiscovery(t *testing.T, reg *mode.StaticRegistry, providers []*prov
 		}
 		check(t, reg.RegisterModule(*mod))
 	}
+	// Direct registration bypasses --cli parsing. Check the exact public
+	// declaration with the MCP validator without loading a host config.
+	shopctl := cli.CLIDeclaration{Command: "shopctl", Description: "金额格式化 - format currency"}
+	flags := cli.DefaultCommonFlagsForMode(cli.ModeMCP)
+	flags.MaxSessions = 1
+	flags.CLI = []cli.CLIDeclaration{shopctl}
+	check(t, flags.Validate(cli.ModeMCP))
+
 	exe, err := os.Executable()
 	check(t, err)
 	check(t, reg.RegisterModule(mode.NativeModule{
 		Name: "cli",
 		Discover: func() []mode.Operation {
-			return []mode.Operation{{Source: "cli", Name: "shopctl", Summary: "金额格式化 / format currency", Detail: "shopctl cents N via require(\"cli\").format(N)"}}
+			return []mode.Operation{{Source: "cli", Name: shopctl.Command, Summary: shopctl.Description, Detail: "shopctl cents N via require(\"cli\").format(N)"}}
 		},
 		Exports: map[string]any{
 			"format": mode.NewFunc("cli.format", func(ctx context.Context, args []any) (any, error) {

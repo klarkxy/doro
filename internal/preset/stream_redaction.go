@@ -129,24 +129,35 @@ func (r *redactionStream) writeWindow(dst redactionWriter, raw []byte, s *Secret
 	return 0
 }
 
-// finish locates the partial suffix on the original bytes, before a
-// shorter complete match can erase the evidence. Carry that boundary
-// through each pass, including complete matches that straddle it.
 func (r *redactionStream) finish(text string, s *SecretScrubber, preserveLines, truncated bool) string {
+	text, _ = r.finishWithTail(text, s, preserveLines, truncated)
+	return text
+}
+
+// finishWithTail also reports the number of trailing output bytes masked
+// only as a precaution at a hard cutoff. Locate the partial suffix before
+// a shorter match can erase it, then carry its boundary through each pass.
+func (r *redactionStream) finishWithTail(text string, s *SecretScrubber, preserveLines, truncated bool) (string, int) {
 	vals, _ := s.snapshot()
 	if r.suppress {
 		if text == "" {
-			return ""
+			return "", 0
 		}
-		return replacement(text, preserveLines)
+		mask := replacement(text, preserveLines)
+		if truncated {
+			return mask, len(mask)
+		}
+		return mask, 0
 	}
+	raw := text
+	var confirmed string
 	cut := -1
 	if truncated {
 		if start := trailingPrefixStart(text, vals); start < len(text) {
 			cut = start
 		}
 	}
-	for _, secret := range vals {
+	for i, secret := range vals {
 		if !strings.Contains(text, secret) {
 			continue
 		}
@@ -160,6 +171,13 @@ func (r *redactionStream) finish(text string, s *SecretScrubber, preserveLines, 
 				}
 				offset += at
 				if offset+len(secret) > cut {
+					// Keep masking the entire overlap. Complete lines in this
+					// match are stable unless an earlier replacement could
+					// still consume part of it when more input arrives.
+					confirmed = ""
+					if len(mask) > len(SecretMask) && trailingPrefixStart(raw, vals[:i]) == len(raw) {
+						confirmed = mask[:len(mask)-len(SecretMask)]
+					}
 					cut = offset
 					break
 				}
@@ -172,7 +190,8 @@ func (r *redactionStream) finish(text string, s *SecretScrubber, preserveLines, 
 	}
 	*r = redactionStream{}
 	if cut >= 0 {
-		return text[:cut] + replacement(text[cut:], preserveLines)
+		tail := replacement(text[cut:], preserveLines)
+		return text[:cut] + tail, len(strings.TrimPrefix(tail, confirmed))
 	}
-	return text
+	return text, 0
 }

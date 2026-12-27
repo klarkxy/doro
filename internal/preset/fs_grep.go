@@ -285,17 +285,8 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 
 			allowed, guardErr := w.guard.checkEntry(full, d)
 			if guardErr != nil {
-				// A readable link may point at a protected name below an
-				// inaccessible parent. Exclusion never grants access.
-				if target, e := readLinkClean(full); e == nil {
-					if !filepath.IsAbs(target) {
-						target = filepath.Join(dir, target)
-					}
-					if w.guard.IsSensitiveForTraversal(filepath.Clean(target)) {
-						continue
-					}
-				}
 				p.ioError = true
+				continue
 			}
 			if !allowed {
 				continue
@@ -304,12 +295,8 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 			if isLink {
 				resolved, evalErr := filepath.EvalSymlinks(full)
 				if evalErr != nil {
-					// A broken link may still have a known, explicitly excluded
-					// target. An unknown eligible target remains an I/O failure.
-					target, display, hops, e := w.guard.resolvePathFrom(activeCWD, full, true)
-					if e == nil && w.guard.CheckOperationWithHops(PathOpGrep, full, target, display, hops) != nil {
-						continue
-					}
+					// checkEntry already excluded protected destinations and
+					// intermediate hops. Remaining failures invalidate offsets.
 					p.ioError = true
 					continue
 				}
@@ -346,7 +333,7 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 // Prune only anchored prefixes that cannot contain a matching file.
 // A recursive ** or an unanchored basename still warrants a visit.
 func (m *grepGlobMatcher) mayDescend(dir string) bool {
-	parts := splitSlashSegments(strings.TrimPrefix(strings.ReplaceAll(dir, `\`, "/"), "./"))
+	parts := grepPathSegments(dir)
 patterns:
 	for _, p := range m.patterns {
 		if !p.anchored {
@@ -363,7 +350,10 @@ patterns:
 				continue patterns
 			}
 		}
-		if len(parts) < len(p.segs) {
+		// A Unix filename made entirely of backslashes adds no segments
+		// after Match normalizes it. A fully matched directory can still
+		// contain a matching file on those platforms.
+		if len(parts) < len(p.segs) || !os.IsPathSeparator('\\') {
 			return true
 		}
 	}
@@ -591,6 +581,9 @@ func (p *grepPage) scanReader(ctx context.Context, buffers *grepBuffers, r io.Re
 	if p.grepMode == "files" && p.seenItems != before.seenItems && readErr == nil && !oversized {
 		if f, ok := r.(interface{ Stat() (fs.FileInfo, error) }); ok {
 			fi, statErr := f.Stat()
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			if statErr != nil {
 				readErr = statErr
 			} else {
@@ -654,8 +647,19 @@ func (p *grepPage) scanHunks(ctx context.Context, lines *bufio.Scanner, displayP
 	// context lines and output bytes so large matching files never OOM or exceed
 	// mode's cross-boundary InputLimits.
 	type numberedRawLine struct {
-		lineNo int
-		raw    []byte
+		lineNo  int
+		raw     []byte
+		clipped bool
+	}
+	formatContext := func(line numberedRawLine) (string, bool) {
+		if !line.clipped {
+			return p.formatLine(line.raw)
+		}
+		// A value registered since caching may shorten the prefix or
+		// straddle its cut. Mask that boundary and retain the ellipsis.
+		var stream redactionStream
+		text := stream.finish(string(line.raw), p.secrets, false, true)
+		return truncateUTF8Bytes(text, maxGrepLineChars) + "...", true
 	}
 	prevBuf := make([]numberedRawLine, 0, p.contextLines)
 	gapBuf := make([]numberedRawLine, 0, p.contextLines)
@@ -670,8 +674,9 @@ func (p *grepPage) scanHunks(ctx context.Context, lines *bufio.Scanner, displayP
 	var hunkMatchLines []any
 	var hunkLines []any
 
-	appendHunkLine := func(ln int, raw []byte, isMatch bool) bool {
-		ft, clipped := p.formatLine(raw)
+	appendHunkLine := func(line numberedRawLine, isMatch bool) bool {
+		ln := line.lineNo
+		ft, clipped := formatContext(line)
 		cost := len(ft) + 48
 		if p.emittedContextLines >= grepMaxContextLines || p.emittedBytes+cost > grepMaxOutputBytes {
 			return false
@@ -742,11 +747,11 @@ func (p *grepPage) scanHunks(ctx context.Context, lines *bufio.Scanner, displayP
 		if hunkEmitting {
 			p.emittedBytes += len(displayPath) + 64
 			for _, pl := range before {
-				if !appendHunkLine(pl.lineNo, pl.raw, false) {
+				if !appendHunkLine(pl, false) {
 					return hitOutputCap()
 				}
 			}
-			if !appendHunkLine(matchLineNo, rawLine, true) {
+			if !appendHunkLine(numberedRawLine{lineNo: matchLineNo, raw: rawLine}, true) {
 				return hitOutputCap()
 			}
 		}
@@ -791,7 +796,7 @@ func (p *grepPage) scanHunks(ctx context.Context, lines *bufio.Scanner, displayP
 					neededBytes := 0
 					gapClipped := false
 					for i, gl := range gapBuf {
-						ft, clipped := p.formatLine(gl.raw)
+						ft, clipped := formatContext(gl)
 						gapClipped = gapClipped || clipped
 						formattedGap[i] = ft
 						neededBytes += len(ft) + 48
@@ -832,18 +837,17 @@ func (p *grepPage) scanHunks(ctx context.Context, lines *bufio.Scanner, displayP
 		// referenced on a later iteration by prevBuf or gapBuf. Keep the
 		// preceding context plus the current line in reusable slots.
 		slot := lineNo % (p.contextLines + 1)
-		if len(rawLine) > maxGrepLineChars && p.secrets.MaxSecretLen() == 0 {
-			// One extra byte preserves the ellipsis in formatLine. If
-			// masking can change the length, retain the full input instead.
+		clipped := len(rawLine) > maxGrepLineChars+1 && p.secrets.MaxSecretLen() == 0
+		if clipped {
 			rawLine = rawLine[:maxGrepLineChars+1]
 		}
 		retained[slot] = append(retained[slot][:0], rawLine...)
-		rawLine = retained[slot]
+		cached := numberedRawLine{lineNo: lineNo, raw: retained[slot], clipped: clipped}
 		if inHunk {
 			if trailingRemaining > 0 && hunkLineCount < grepMaxHunkLines {
 				hunkLineCount++
 				if hunkEmitting {
-					if !appendHunkLine(lineNo, rawLine, false) {
+					if !appendHunkLine(cached, false) {
 						return hitOutputCap()
 					}
 				}
@@ -852,9 +856,9 @@ func (p *grepPage) scanHunks(ctx context.Context, lines *bufio.Scanner, displayP
 				// Current hunk reached grepMaxHunkLines during trailing context:
 				// close it cleanly and begin tracking prevBuf for any later match.
 				flushHunk()
-				prevBuf = append(prevBuf[:0], numberedRawLine{lineNo: lineNo, raw: rawLine})
+				prevBuf = append(prevBuf[:0], cached)
 			} else if len(gapBuf) < p.contextLines {
-				gapBuf = append(gapBuf, numberedRawLine{lineNo: lineNo, raw: rawLine})
+				gapBuf = append(gapBuf, cached)
 			} else {
 				// More than contextLines non-matching lines after the open hunk's end:
 				// any future match is guaranteed not to overlap or be adjacent.
@@ -863,15 +867,15 @@ func (p *grepPage) scanHunks(ctx context.Context, lines *bufio.Scanner, displayP
 				if p.contextLines > 1 {
 					prevBuf = append(prevBuf, gapBuf[1:]...)
 				}
-				prevBuf = append(prevBuf, numberedRawLine{lineNo: lineNo, raw: rawLine})
+				prevBuf = append(prevBuf, cached)
 				flushHunk()
 			}
 		} else {
 			if len(prevBuf) == p.contextLines {
 				copy(prevBuf, prevBuf[1:])
-				prevBuf[p.contextLines-1] = numberedRawLine{lineNo: lineNo, raw: rawLine}
+				prevBuf[p.contextLines-1] = cached
 			} else {
-				prevBuf = append(prevBuf, numberedRawLine{lineNo: lineNo, raw: rawLine})
+				prevBuf = append(prevBuf, cached)
 			}
 		}
 	}

@@ -269,6 +269,9 @@ func redactLiterals(text string, vals []string) string {
 // Compute the guard and all matches in raw coordinates. A tail can start
 // mid-secret, shifting ReplaceAll's non-overlapping matches to the wrong phase.
 func (s *SecretScrubber) RedactPreviewEdge(text string, tail bool) (string, bool) {
+	if s == nil || text == "" {
+		return text, false
+	}
 	vals, _ := s.snapshot()
 	if len(vals) == 0 {
 		return text, false

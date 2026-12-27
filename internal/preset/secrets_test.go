@@ -667,3 +667,16 @@ func TestSecretScrubberPreviewEdges(t *testing.T) {
 		}
 	}
 }
+
+func TestPreviewEdgesWithoutTextOrScrubber(t *testing.T) {
+	var absent *SecretScrubber
+	enabled := NewSecretScrubber("fixture-secret")
+	for _, tail := range []bool{false, true} {
+		if got, masked := absent.RedactPreviewEdge("unchanged", tail); masked || got != "unchanged" {
+			t.Fatalf("nil scrubber: %q masked=%v", got, masked)
+		}
+		if got, masked := enabled.RedactPreviewEdge("", tail); masked || got != "" {
+			t.Fatalf("empty text: %q masked=%v", got, masked)
+		}
+	}
+}

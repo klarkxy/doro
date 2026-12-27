@@ -438,6 +438,7 @@ func (r *StaticRegistry) ListSourcePackages() []string {
 
 // A bounded loader supplies one synchronous probe for the entire listing.
 // prepare checks memory candidates first and returns the directory filter.
+// A scanner that loses its mount can repeat prepare with an offline probe.
 type packageScanner interface {
 	ListPackagesWithProbe(prepare func(SourceLoader) func(string) bool) []string
 }
@@ -481,6 +482,7 @@ func (r *StaticRegistry) listSourcePackages(available map[string]ModuleInfo) []s
 
 	verifyMemory := func(reg *StaticRegistry) {
 		for _, name := range candidates {
+			delete(available, name) // discard an earlier scan's mixed-source result
 			if entry := reg.resolvePackage(name); entry != nil {
 				info := ModuleInfo{Name: name, Kind: "package"}
 				if source := entry.registration; source != nil && source.help != nil {
@@ -568,28 +570,19 @@ func virtualPackageNameFromPath(vp string) (string, bool) {
 	}
 	rest := strings.TrimPrefix(vp, prefix)
 	parts := strings.Split(rest, "/")
-	if len(parts) == 1 {
-		// Support single-file virtual modules like /node_modules/foo.js or /node_modules/foo.json.
-		file := parts[0]
-		for _, ext := range []string{".js", ".cjs", ".json"} {
-			if strings.HasSuffix(file, ext) {
-				pkg := strings.TrimSuffix(file, ext)
-				return pkg, isValidPackageName(pkg)
+	scoped := strings.HasPrefix(parts[0], "@")
+	if len(parts) == 1 || scoped && len(parts) == 2 {
+		switch ext := path.Ext(rest); ext {
+		case ".js", ".cjs", ".json":
+			pkg := strings.TrimSuffix(rest, ext)
+			if checkUnsupportedExt(pkg) != nil {
+				pkg = rest
 			}
+			return pkg, isValidPackageName(pkg)
 		}
 		return "", false
 	}
-	if strings.HasPrefix(parts[0], "@") {
-		if len(parts) == 2 {
-			file := parts[1]
-			for _, ext := range []string{".js", ".cjs", ".json"} {
-				if strings.HasSuffix(file, ext) {
-					pkg := parts[0] + "/" + strings.TrimSuffix(file, ext)
-					return pkg, isValidPackageName(pkg)
-				}
-			}
-			return "", false
-		}
+	if scoped {
 		pkg := parts[0] + "/" + parts[1]
 		return pkg, isValidPackageName(pkg)
 	}

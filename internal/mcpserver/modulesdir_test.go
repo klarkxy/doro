@@ -590,8 +590,8 @@ func TestDirPackageScanRejectsReplacedRoot(t *testing.T) {
 	}
 	budget := &moduleScanBudget{entries: maxModuleEntries, probes: maxModuleProbes, manifestBytes: maxManifestBytes}
 	reg := mode.NewStaticRegistry(l.probeLoader(root, budget))
-	if names := l.listPackages(root, budget, reg.CanResolvePackage); len(names) != 0 {
-		t.Fatalf("stale scan returned %v", names)
+	if names, valid := l.listPackages(root, budget, reg.CanResolvePackage); valid || len(names) != 0 {
+		t.Fatalf("stale scan returned %v, valid=%v", names, valid)
 	}
 	if names := l.ListPackages(); len(names) != 0 {
 		t.Fatalf("new scan accepted replaced directory: %v", names)

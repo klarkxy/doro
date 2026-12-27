@@ -55,19 +55,26 @@ func (l *dirSourceLoader) ListPackagesMatching(include func(string) bool) []stri
 // ListPackagesWithProbe binds memory and directory candidates to one root
 // and budget. The probe is only valid for the duration of the scan.
 func (l *dirSourceLoader) ListPackagesWithProbe(prepare func(mode.SourceLoader) func(string) bool) []string {
-	root, err := l.openRoot()
-	if err != nil {
-		// Fully in-memory resolutions can still succeed. A disk lookup
-		// must fail closed just as it would during an explicit require.
+	// A memory manifest may still depend on a file in the mount. If the
+	// scan loses its root, replace those resolutions using a closed loader.
+	offline := func() {
 		prepare(mode.SourceLoaderFunc(func(p string) ([]byte, error) {
 			return nil, deniedModuleRead(p)
 		}))
+	}
+	root, err := l.openRoot()
+	if err != nil {
+		offline()
 		return nil
 	}
 	defer root.Close()
 	budget := &moduleScanBudget{entries: maxModuleEntries, probes: maxModuleProbes, manifestBytes: maxManifestBytes}
 	accept := prepare(l.probeLoader(root, budget))
-	return l.listPackages(root, budget, accept)
+	names, valid := l.listPackages(root, budget, accept)
+	if !valid {
+		offline()
+	}
+	return names
 }
 
 func (m *ModuleMount) currentRoot() os.FileInfo {
@@ -115,7 +122,7 @@ func (l *dirSourceLoader) readModuleDir(root *os.Root, name string, budget *modu
 	return entries
 }
 
-func (l *dirSourceLoader) listPackages(root *os.Root, budget *moduleScanBudget, accept func(string) bool) []string {
+func (l *dirSourceLoader) listPackages(root *os.Root, budget *moduleScanBudget, accept func(string) bool) ([]string, bool) {
 	seen := make(map[string]struct{})
 	var names []string
 	done := func() bool {
@@ -141,7 +148,11 @@ func (l *dirSourceLoader) listPackages(root *os.Root, budget *moduleScanBudget, 
 			}
 			switch ext := filepath.Ext(name); ext {
 			case ".js", ".cjs", ".json":
-				name = strings.TrimSuffix(name, ext)
+				// The resolver rejects .mjs and .node before adding extensions.
+				stem := strings.TrimSuffix(name, ext)
+				if inner := strings.ToLower(filepath.Ext(stem)); inner != ".mjs" && inner != ".node" {
+					name = stem
+				}
 			default:
 				return
 			}
@@ -164,7 +175,7 @@ func (l *dirSourceLoader) listPackages(root *os.Root, budget *moduleScanBudget, 
 		}
 		entries := l.readModuleDir(root, container, budget)
 		if container == "." && len(entries) == 0 {
-			return nil
+			break
 		}
 		for _, entry := range entries {
 			if done() {
@@ -189,10 +200,10 @@ func (l *dirSourceLoader) listPackages(root *os.Root, budget *moduleScanBudget, 
 	}
 	// A scan handle can outlive a rename. Don't publish a replaced mount.
 	if l.currentRoot() == nil {
-		return nil
+		return nil, false
 	}
 	slices.Sort(names)
-	return names
+	return names, true
 }
 
 // ModuleMount pins the canonical directory and its identity across VM builds.

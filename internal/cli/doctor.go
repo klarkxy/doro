@@ -74,6 +74,8 @@ func (a *App) runDoctor(args []string) int {
 	fs.StringVar(&pool.ConfigPath, "mcp-config", "", "inspect a doro mcp --config file offline (the stdio probe uses isolated defaults, see DOCTOR.md)")
 	fs.Var(&workdirListFlag{dst: &common}, "workdir", "workspace to check (repeatable)")
 	fs.BoolVar(&common.TrustMode, "trust-mode", true, "inspect MCP trust policy")
+	fs.IntVar(&common.MaxSummaryBytes, "max-summary-bytes", common.MaxSummaryBytes,
+		fmt.Sprintf("offline task index size in UTF-8 bytes (%d-%d)", preset.MinSummaryBytes, preset.MaxSummaryBytes))
 	fs.StringVar(&pool.ArchiveDir, "archive-dir", "", "check session directory permissions without writing")
 	fs.BoolVar(&pool.NoArchive, "no-archive", false, "skip session storage as for doro mcp --no-archive")
 	r := &doctorReport{out: a.stdout()}
@@ -85,7 +87,8 @@ func (a *App) runDoctor(args []string) int {
 		fs.PrintDefaults()
 		return r.finish(a.stderr())
 	}
-	if err != nil || fs.NArg() != 0 || (pool.NoArchive && strings.TrimSpace(pool.ArchiveDir) != "") {
+	if err != nil || fs.NArg() != 0 || preset.ValidateSummaryBytes(common.MaxSummaryBytes) != nil ||
+		(pool.NoArchive && strings.TrimSpace(pool.ArchiveDir) != "") {
 		fmt.Fprintln(a.stderr(), "doctor: invalid arguments. See doro doctor --help.")
 		return 2
 	}
@@ -145,8 +148,9 @@ func (a *App) doctorMCPConfig(r *doctorReport, common CommonFlags, pool MCPPoolF
 	if strings.TrimSpace(pool.ConfigPath) != "" {
 		cfg, err := LoadMCPConfigFileForWorkDirs(pool.ConfigPath, common.EffectiveWorkDirs(a.workDir()))
 		if err != nil {
-			r.fail("mcp config", "Check --mcp-config readability, JSON fields, CLI names and aliases, and conflicting settings.")
+			r.fail("mcp config", "Check --mcp-config readability, JSON fields, budget limits, CLI names and aliases, and conflicting settings.")
 			r.skip("mcp workdir / storage / trust / capabilities", "Fix MCP configuration first.")
+			r.skip("summary", "Fix MCP configuration first.")
 			return
 		}
 		applyMCPConfigFile(cfg, &common, &pool, visited)

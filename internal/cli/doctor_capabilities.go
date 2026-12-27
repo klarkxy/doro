@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/klarkxy/doro/internal/host"
@@ -18,8 +20,9 @@ type doctorCapabilities struct {
 	presets, downstream, local     int
 	visible, restricted, filtered  int
 	customPresets, unverifiedNames int
+	unverifiedLocal                int
 	cli, onPath, missing           int
-	summaryBytes                   int
+	summaryBytes, maxSummaryBytes  int
 	trustRestricted, hasModuleDir  bool
 }
 
@@ -140,14 +143,26 @@ func (a *App) readDoctorCapabilities(flags CommonFlags) (doctorCapabilities, str
 		if err != nil {
 			return c, "Cannot check local modules. Verify all working directories and workspace rules."
 		}
+		// Keep positive evidence from the listing even if exact probes run
+		// out of budget. Only listed packages belong in the offline catalog.
+		const localConflict = "Local module name conflict. Check preset, session and downstream MCP names."
 		packages = mode.NewStaticRegistry(loader).ListSourcePackages()
 		for _, name := range packages {
 			if names[name] {
-				return c, "Local module name conflict. Check preset, session and downstream MCP names."
+				return c, localConflict
 			}
-			names[name] = true
 		}
 		c.local = len(packages)
+
+		// A package can export a subpath while hiding its root. Give every
+		// declaration the same deterministic order and one shared budget.
+		results := mcpserver.ProbeLocalModules(loader, slices.Sorted(maps.Keys(names)))
+		for _, found := range results {
+			if found {
+				return c, localConflict
+			}
+		}
+		c.unverifiedLocal = len(names) - len(results)
 	}
 	if c.trustRestricted {
 		problem := c.inspectRestricted(builtinNative, append(packages, builtinPackages...))
@@ -192,7 +207,8 @@ func (c *doctorCapabilities) inspectCatalog(flags CommonFlags, builtins []string
 		return "Check CLI commands, descriptions and duplicate aliases."
 	}
 	c.visible = c.countCatalog(snapshot.Registry)
-	c.summaryBytes = len(preset.CapabilitySummary(snapshot.Registry, scrubber.Redact))
+	c.maxSummaryBytes = flags.MaxSummaryBytes
+	c.summaryBytes = len(preset.CapabilitySummaryWithBudget(snapshot.Registry, scrubber.Redact, c.maxSummaryBytes))
 	return ""
 }
 
@@ -221,15 +237,22 @@ func (r *doctorReport) capabilities(c doctorCapabilities, problem string) {
 		return
 	}
 	if c.hasModuleDir {
-		r.skip("module scan", "Bounded name scan only. Nested directory access and completeness unverified.")
+		r.skip("module scan", "Bounded package listing. Nested directory access and completeness unverified.")
 	}
 	if c.presets+c.downstream+c.local+c.cli == 0 && !c.hasModuleDir {
 		r.skip("capabilities", "No optional MCP capabilities registered. The default window supports pure JS.")
 		r.skip("summary", "No optional names to advertise.")
 		return
 	}
-	r.pass("capabilities", fmt.Sprintf("Registered locally (presets=%d, downstream=%d, local modules=%d, CLI=%d). No conflicts among inspected names.",
-		c.presets, c.downstream, c.local, c.cli))
+	message := fmt.Sprintf("Registered locally (presets=%d, downstream=%d, local modules=%d, CLI=%d).",
+		c.presets, c.downstream, c.local, c.cli)
+	if c.unverifiedLocal == 0 {
+		message += " No conflicts among inspected names."
+	}
+	r.pass("capabilities", message)
+	if c.unverifiedLocal > 0 {
+		r.skip("local conflicts", fmt.Sprintf("Unverified against local modules (names=%d).", c.unverifiedLocal))
+	}
 	if c.customPresets != 0 {
 		r.skip("preset names", fmt.Sprintf("%d custom presets unverified. Only declared names checked for conflicts.", c.customPresets))
 	}
@@ -256,10 +279,10 @@ func (r *doctorReport) capabilities(c doctorCapabilities, problem string) {
 	switch {
 	case c.summaryBytes == 0:
 		r.skip("summary", "No eligible entries in the offline task index.")
-	case c.summaryBytes > preset.SummaryBytes:
-		r.fail("summary", "Offline task index exceeds the shared byte budget. Check this build.")
+	case c.summaryBytes > c.maxSummaryBytes:
+		r.fail("summary", fmt.Sprintf("Offline task index uses %d bytes, exceeding the %d-byte budget. Check this build.", c.summaryBytes, c.maxSummaryBytes))
 	default:
-		r.pass("summary", fmt.Sprintf("Offline task index uses %d of %d bytes. Live contents unverified.", c.summaryBytes, preset.SummaryBytes))
+		r.pass("summary", fmt.Sprintf("Offline task index uses %d of %d bytes. Live contents unverified.", c.summaryBytes, c.maxSummaryBytes))
 	}
 	r.skip("live capabilities", "Untested. No user module, downstream service or business command was run.")
 }

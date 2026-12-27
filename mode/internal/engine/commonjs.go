@@ -245,7 +245,7 @@ func (m *moduleLoader) listAvailableInfos() []modules.ModuleInfo {
 		}
 		for _, name := range sr.ListNative() {
 			desc := ""
-			if nm, ok := sr.LookupNative(name); ok && nm != nil {
+			if nm, ok := modules.ReadOnlyNative(sr, name); ok && nm != nil {
 				desc = nm.Description
 			}
 			seen[name] = modules.ModuleInfo{
@@ -388,20 +388,20 @@ func (m *moduleLoader) loadResolved(vm *goja.Runtime, key resolveKey, resolved *
 	// Enforce dependency depth, module count, and total loaded bytes limits before loading.
 	if len(m.loading) >= m.limits.MaxDepth {
 		chain := append(append([]string(nil), m.loading...), resolved.ID)
-		panic(vm.NewGoError(fmt.Errorf(
+		panic(m.rt.newGoError(vm, fmt.Errorf(
 			"%w: max dependency depth %d exceeded while requiring %q (%s)",
 			modules.ErrModuleLimitExceeded, m.limits.MaxDepth, spec, strings.Join(chain, " -> "),
 		)))
 	}
 	if m.loadedCount >= m.limits.MaxModules {
-		panic(vm.NewGoError(fmt.Errorf(
+		panic(m.rt.newGoError(vm, fmt.Errorf(
 			"%w: max loaded modules %d exceeded while requiring %q (%s)",
 			modules.ErrModuleLimitExceeded, m.limits.MaxModules, spec, resolved.ID,
 		)))
 	}
 	sourceBytes := len(resolved.Source)
 	if sourceBytes > m.limits.MaxTotalBytes-m.totalBytes {
-		panic(vm.NewGoError(fmt.Errorf(
+		panic(m.rt.newGoError(vm, fmt.Errorf(
 			"%w: max total module bytes %d exceeded while requiring %q (%s, %d bytes)",
 			modules.ErrModuleLimitExceeded, m.limits.MaxTotalBytes, spec, resolved.ID, sourceBytes,
 		)))
@@ -430,7 +430,7 @@ func (m *moduleLoader) loadResolved(vm *goja.Runtime, key resolveKey, resolved *
 	case modules.KindJS:
 		exports = m.loadJS(vm, resolved)
 	default:
-		panic(vm.NewGoError(fmt.Errorf("%w: unknown module kind for %q", modules.ErrUnsupportedFormat, spec)))
+		panic(m.rt.newGoError(vm, fmt.Errorf("%w: unknown module kind for %q", modules.ErrUnsupportedFormat, spec)))
 	}
 	if resolved.Kind != modules.KindNative {
 		m.recordPackageHelp(vm, resolved, exports)
@@ -462,7 +462,7 @@ func (m *moduleLoader) wrapResolveError(vm *goja.Runtime, spec string, err error
 	case errors.Is(err, modules.ErrSubpathNotExported):
 		message = fmt.Sprintf("%s (hint: %s)", modules.ErrSubpathNotExported, discoverHint)
 	}
-	return vm.NewGoError(&moduleResolutionError{message: message, cause: err})
+	return m.rt.newGoError(vm, &moduleResolutionError{message: message, cause: err})
 }
 
 type moduleResolutionError struct {
@@ -501,7 +501,7 @@ func newCJSModule(vm *goja.Runtime, resolved *modules.ResolvedModule, exports go
 func (m *moduleLoader) loadNative(vm *goja.Runtime, resolved *modules.ResolvedModule) goja.Value {
 	expObj, err := m.rt.BindNativeExports(vm, resolved.Native.Name, resolved.Native.Exports)
 	if err != nil {
-		panic(vm.NewGoError(fmt.Errorf("failed to bind registered module %q: %w", resolved.Native.Name, err)))
+		panic(m.rt.newGoError(vm, fmt.Errorf("failed to bind registered module %q: %w", resolved.Native.Name, err)))
 	}
 	m.rt.bindLazyHelp(vm, resolved.Native.Name, expObj)
 	m.rt.recordModuleDoc(expObj, moduleDoc{
@@ -515,11 +515,11 @@ func (m *moduleLoader) loadNative(vm *goja.Runtime, resolved *modules.ResolvedMo
 
 func (m *moduleLoader) loadJSON(vm *goja.Runtime, resolved *modules.ResolvedModule) goja.Value {
 	if m.rt.jsonParseFn == nil {
-		panic(vm.NewGoError(fmt.Errorf("failed to parse JSON module %q: JSON.parse unavailable", resolved.ID)))
+		panic(m.rt.newGoError(vm, fmt.Errorf("failed to parse JSON module %q: JSON.parse unavailable", resolved.ID)))
 	}
 	val, err := m.rt.jsonParseFn(goja.Undefined(), vm.ToValue(string(resolved.Source)))
 	if err != nil {
-		panic(vm.NewGoError(fmt.Errorf("failed to parse JSON module %q: %w", resolved.ID, err)))
+		panic(m.rt.newGoError(vm, fmt.Errorf("failed to parse JSON module %q: %w", resolved.ID, err)))
 	}
 
 	m.cache[resolved.ID] = newCJSModule(vm, resolved, val, true)
@@ -530,7 +530,7 @@ func (m *moduleLoader) loadJS(vm *goja.Runtime, resolved *modules.ResolvedModule
 	source := string(resolved.Source)
 	compiled, err := compileCJSModule(resolved.ID, source)
 	if err != nil {
-		panic(vm.NewGoError(err))
+		panic(m.rt.newGoError(vm, err))
 	}
 
 	fnVal, err := vm.RunProgram(compiled)
@@ -547,11 +547,11 @@ func (m *moduleLoader) loadJS(vm *goja.Runtime, resolved *modules.ResolvedModule
 		if errors.As(err, &ex) {
 			panic(ex)
 		}
-		panic(vm.NewGoError(err))
+		panic(m.rt.newGoError(vm, err))
 	}
 	fn, ok := goja.AssertFunction(fnVal)
 	if !ok {
-		panic(vm.NewGoError(fmt.Errorf("compiled module %q did not evaluate to function", resolved.ID)))
+		panic(m.rt.newGoError(vm, fmt.Errorf("compiled module %q did not evaluate to function", resolved.ID)))
 	}
 
 	exportsObj := vm.NewObject()
@@ -589,7 +589,7 @@ func (m *moduleLoader) loadJS(vm *goja.Runtime, resolved *modules.ResolvedModule
 		if errors.As(err, &ex) {
 			panic(ex)
 		}
-		panic(vm.NewGoError(err))
+		panic(m.rt.newGoError(vm, err))
 	}
 
 	// Both the exports read and the loaded write can run user code.

@@ -47,6 +47,10 @@ func (b *moduleScanBudget) exhausted() bool {
 	return b.probes == 0 || b.manifestBytes == 0
 }
 
+// An entry changed between inspection and open. A retry can classify it,
+// but this scan has no evidence for either presence or absence.
+var errProbeChanged = errors.New("module identity unverified")
+
 // ProbeLocalModules checks exact bare names, including exported subpaths, on
 // a loader from ModuleMount.Loader or NewGuardedDirSourceLoader. It checks
 // files and reads manifests only, without listing directories or running JS.
@@ -77,7 +81,7 @@ func ProbeLocalModules(loader mode.SourceLoader, names []string) map[string]bool
 			continue
 		}
 		err := reg.CheckBareSpecifier(name)
-		if errors.Is(err, mode.ErrModuleLimitExceeded) || errors.Is(err, errScriptManifest) {
+		if errors.Is(err, mode.ErrModuleLimitExceeded) || errors.Is(err, errScriptManifest) || errors.Is(err, errProbeChanged) {
 			continue
 		}
 		results[name] = err == nil
@@ -632,14 +636,20 @@ func readModuleFile(root *os.Root, target string, info os.FileInfo, virtualPath 
 	if info.Size() > int64(maxModuleFileBytes) {
 		return nil, fmt.Errorf("%w: module file %q exceeds maximum allowed file size", mode.ErrModuleLimitExceeded, virtualPath)
 	}
+	unverified := func() error {
+		if read.entryOnly || read.manifest != nil {
+			return errProbeChanged
+		}
+		return deniedModuleRead(virtualPath)
+	}
 	f, err := root.Open(target)
 	if err != nil {
-		return nil, deniedModuleRead(virtualPath)
+		return nil, unverified()
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil || !os.SameFile(info, st) {
-		return nil, deniedModuleRead(virtualPath)
+		return nil, unverified()
 	}
 	if read.entryOnly {
 		return nil, nil

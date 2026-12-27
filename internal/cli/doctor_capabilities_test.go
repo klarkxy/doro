@@ -361,17 +361,91 @@ func TestDoctorSharedSummary(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := preset.CapabilitySummary(ref.Registry, app.buildSecretScrubber().Redact)
-		_ = ref.Close()
-		if !strings.Contains(want, "查询库存") || (size == 64 && !strings.Contains(want, "omitted")) {
-			t.Fatal("fixture did not exercise CLI priority and summary truncation")
-		}
+		defer ref.Close()
 		check := flags
 		check.MCPServers = []string{"private=stdio:private"}
-		got, problem := app.readDoctorCapabilities(check)
-		if problem != "" || got.summaryBytes != len(want) || got.summaryBytes > preset.SummaryBytes ||
-			got.visible != size+5 || got.onPath != 1 || got.missing != 1 {
-			t.Fatalf("unexpected offline counts %+v, problem %q, shared size %d", got, problem, len(want))
+		for _, budget := range []int{preset.MinSummaryBytes, preset.SummaryBytes, preset.MaxSummaryBytes} {
+			check.MaxSummaryBytes = budget
+			want := preset.CapabilitySummaryWithBudget(ref.Registry, app.buildSecretScrubber().Redact, budget)
+			if budget == preset.SummaryBytes && (!strings.Contains(want, "查询库存") || size == 64 && !strings.Contains(want, "omitted")) {
+				t.Fatal("fixture did not exercise CLI priority and summary truncation")
+			}
+			if size == 64 && budget == preset.MaxSummaryBytes && len(want) <= preset.SummaryBytes {
+				t.Fatal("fixture did not exceed the default summary budget")
+			}
+			got, problem := app.readDoctorCapabilities(check)
+			if problem != "" || got.maxSummaryBytes != budget || got.summaryBytes != len(want) || got.summaryBytes > budget ||
+				got.visible != size+5 || got.onPath != 1 || got.missing != 1 {
+				t.Fatalf("budget %d: offline counts %+v, problem %q, shared size %d", budget, got, problem, len(want))
+			}
+		}
+	}
+}
+
+func TestDoctorSummaryBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name, config string
+		args         []string
+		exit, budget int
+	}{
+		{"file", `{"max_summary_bytes":64,"max_log_bytes":512,"max_result_bytes":2048}`, nil, 0, 64},
+		{"override", `{"max_summary_bytes":64}`, []string{"--max-summary-bytes", "1024"}, 0, 1024},
+		{"flag", "", []string{"--max-summary-bytes=16384"}, 0, 16384},
+		{"restricted", `{"max_summary_bytes":64,"trust_mode":false}`, nil, 0, 0},
+		{"bad file", `{"max_summary_bytes":0}`, nil, 1, 0},
+		{"bad file with override", `{"max_summary_bytes":16385}`, []string{"--max-summary-bytes", "64"}, 1, 0},
+		{"zero", "", []string{"--max-summary-bytes=0"}, 2, 0},
+		{"too small", "", []string{"--max-summary-bytes=63"}, 2, 0},
+		{"too large", "", []string{"--max-summary-bytes=16385"}, 2, 0},
+		{"malformed", "", []string{"--max-summary-bytes=private"}, 2, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app, out, stderr := doctorFixture(t)
+			args := []string{"doctor", "--preset", "coding"}
+			if tc.config != "" {
+				path := filepath.Join(app.WorkDir, "private.json")
+				if err := os.WriteFile(path, []byte(tc.config), 0600); err != nil {
+					t.Fatal(err)
+				}
+				args = append(args, "--mcp-config", path)
+			}
+			exit := app.Run(append(args, tc.args...))
+			report := out.String() + stderr.String()
+			if strings.Contains(report, "private") || strings.Contains(report, app.WorkDir) || strings.Contains(report, "Task index:") {
+				t.Fatal("leaked configuration or task index")
+			}
+			if exit != tc.exit || strings.Contains(report, "PASS  summary") != (tc.budget > 0) {
+				t.Fatalf("exit %d, want %d with budget %d: %s", exit, tc.exit, tc.budget, report)
+			}
+			switch {
+			case tc.budget > 0:
+				requireDoctorOutput(t, report, fmt.Sprintf("of %d bytes.", tc.budget))
+			case tc.exit == 2:
+				requireDoctorOutput(t, report, "invalid arguments")
+			case tc.exit == 1:
+				requireDoctorOutput(t, report, "FAIL  mcp config", "SKIP  summary", "PASS  commonjs")
+			default:
+				requireDoctorOutput(t, report, "SKIP  summary")
+			}
+		})
+	}
+}
+
+func TestDoctorSummaryLimit(t *testing.T) {
+	for _, tc := range []struct {
+		used, limit, exit int
+		want              string
+	}{
+		{0, 64, 0, "SKIP  summary"},
+		{64, 64, 0, "PASS  summary  Offline task index uses 64 of 64 bytes."},
+		{65, 64, 1, "FAIL  summary  Offline task index uses 65 bytes, exceeding the 64-byte budget."},
+		{1025, 2048, 0, "PASS  summary  Offline task index uses 1025 of 2048 bytes."},
+	} {
+		var out strings.Builder
+		r := doctorReport{out: &out}
+		r.capabilities(doctorCapabilities{presets: 1, summaryBytes: tc.used, maxSummaryBytes: tc.limit}, "")
+		if r.exit != tc.exit || !strings.Contains(out.String(), tc.want) {
+			t.Errorf("used=%d limit=%d: exit %d, report %s", tc.used, tc.limit, r.exit, out.String())
 		}
 	}
 }

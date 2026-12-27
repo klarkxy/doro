@@ -365,6 +365,20 @@ func (w *Window) sessionSave(ctx context.Context, rawPath string) (map[string]an
 	}, nil
 }
 
+// Both overlays mount session.history. Standalone archive and restore
+// methods are stubs, and a detached bridge has no active controls.
+func (*windowOverlayRegistry) GlobalSessionControls() (history, archiveRestore bool) {
+	return true, false
+}
+
+func (d *deferredWindowOverlayRegistry) GlobalSessionControls() (history, archiveRestore bool) {
+	w, err := d.bridge.activeWindow()
+	if err != nil {
+		return false, false
+	}
+	return true, w.cfg.HostSessionControl != nil
+}
+
 func (w *Window) sessionHistoryJS(args []any) (any, error) {
 	limit := 0
 	if len(args) >= 1 && args[0] != nil {

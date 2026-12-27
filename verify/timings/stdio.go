@@ -36,7 +36,7 @@ type Call struct {
 	Truncated     bool         `json:"truncated"`
 	TurnSeq       int64        `json:"turn_seq"`
 	Generation    int          `json:"vm_generation"`
-	ProfileStatUS int64        `json:"profile_stat_us,omitempty"`
+	ProfileStatUS *int64       `json:"profile_stat_us,omitempty"`
 	Debug         *observation `json:"debug,omitempty"`
 
 	// Private reference data for pairing logs and external host receipts.
@@ -240,7 +240,8 @@ func (c *client) call(id string, args mcpserver.RunCodeInput, afterWrite func(*C
 	if c.logPath != "" {
 		start := now()
 		info, err := os.Stat(c.logPath)
-		m.ProfileStatUS = now().Sub(start).Microseconds()
+		statUS := now().Sub(start).Microseconds()
+		m.ProfileStatUS = &statUS
 		if err != nil {
 			return nil, out, errors.New("missing MCP profile: build doro with -tags debug")
 		}

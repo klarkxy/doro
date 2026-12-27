@@ -66,6 +66,8 @@ go test -count=1 ./verify/timings ./verify/cmd/timings
 
 `-prepare-host` 会创建保留的合成工作目录并输出带脚本的计划。目标目录必须不存在。此步骤不调用宿主。
 
+当前计划的 `id` 以 `v2-` 开头。前缀只用于宿主记录与直连调用的映射，不写入 `arguments` 或直连帧。请原样保留计划 ID。旧计划中带 `inputs.timing_id` 和去掉该字段后的请求曾共用同一组无前缀 ID，单凭回执无法区分。`-host` 会拒绝含无前缀 ID 的整份报告。请用当前驱动重新生成计划并实测，勿给旧记录补前缀。
+
 ```powershell
 & "$dir/timings.exe" -prepare-host "$dir/fixture" -n 20 -rows 1 > "$dir/plan.jsonl"
 ```
@@ -78,6 +80,7 @@ go test -count=1 ./verify/timings ./verify/cmd/timings
 | --- | --- |
 | 根对象 | `host`、`version`、`os`、`arch`、`doro_version` 为 1–80 位 ASCII 字母、数字或 `._+-` 标签，另含整数 `rows_per_shard` 和数组 `calls` |
 | `calls[]` 必填 | 计划 `id`，实测非负整数 `elapsed_us`，回执 `status`、`session_id`、`vm_generation`、`turn_seq`、数值 `result`。归档首拍省略 result，turn_seq 为 0。可用同一逻辑会话的固定匿名代号替代 session_id |
+| `calls[]` 会话校验 | 回执提供时保留 `session` 和 `session_closed`。`session` 必须与计划中的合成窗口名相同，已关闭的窗口会被拒绝。当前计划的回执缺失 `session` 时，报告将 `external_host_session_name` 标为不可核实。 |
 | `calls[]` 可选 | `host_wait_us`、`sent_bytes`、`received_bytes` 以及本次宿主对应的 `handler_ms`、`lookup_us`、`active_us`。缺失即省略或 null，不能填零代替未知 |
 
 ```powershell

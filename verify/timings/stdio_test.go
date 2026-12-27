@@ -127,3 +127,24 @@ func TestDebugJoin(t *testing.T) {
 		t.Fatal("accepted missing last record")
 	}
 }
+
+func TestProfileStatDistinguishesZeroFromUnmeasured(t *testing.T) {
+	for _, measured := range []bool{false, true} {
+		call := &Call{}
+		if measured {
+			call.ProfileStatUS = new(int64)
+		}
+		b, err := json.Marshal(call)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var row map[string]json.RawMessage
+		if err := json.Unmarshal(b, &row); err != nil {
+			t.Fatal(err)
+		}
+		v, present := row["profile_stat_us"]
+		if present != measured || (present && string(v) != "0") {
+			t.Errorf("measured=%v: profile_stat_us=%q", measured, v)
+		}
+	}
+}

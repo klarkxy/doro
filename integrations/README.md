@@ -8,6 +8,8 @@ For standalone MCP setups (without a plugin loader), install the universal doro 
 
 Upgrading an existing installation? Follow the [doro mode migration checklist](./MIGRATION.md) to preserve custom rules and verify that only one copy loads.
 
+For [offline Codex and Antigravity checks](./HOSTS.md), compare registration, enabled tools and a two-turn call before investigating model choice.
+
 ## 0. Universal Agent Plugin (Agent Plugins 1.1.0 — Recommended)
 
 [`integrations/doro-plugin/`](./doro-plugin/README.md) is a portable [Agent Plugins 1.1.0](https://agent-plugins.org/) package containing:
@@ -56,6 +58,9 @@ Add to `.cursor/mcp.json` (project) or `~/.cursor/mcp.json` (global):
 ```
 
 ## 3. Codex CLI
+
+Install the [Skill](./doro-mode/SKILL.md) once, for example at `$CODEX_HOME/skills/doro-mode/SKILL.md`.
+Check `codex mcp list --json` for duplicate registrations. A connected server can still have `run_code` filtered by `disabled_tools`.
 
 Add to `~/.codex/config.toml`:
 

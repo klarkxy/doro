@@ -28,13 +28,7 @@ type cjsModule struct {
 	loaded      bool
 	origin      string
 	sourceBytes int
-}
-
-type resolveKey struct {
-	fromID      string
-	fromPkgRoot string
-	spec        string
-	discarded   bool // an escaped require from a failed caller cannot pin its successor
+	pins        map[string]string // used only after this instance is discarded
 }
 
 // moduleLoader implements a per-Runtime (per-Session) controlled CommonJS loader
@@ -134,8 +128,9 @@ func (m *moduleLoader) makeRequireFunc(vm *goja.Runtime, parent *cjsModule) goja
 		if parent != nil {
 			k.fromID, k.fromPkgRoot = parent.id, parent.packageRoot
 			// A dependency can finish before the enclosing reload rolls back.
-			k.discarded = (!parent.loaded && m.cache[parent.id] != parent) ||
-				(candidate != nil && candidate.aborted.Load())
+			if (!parent.loaded && m.cache[parent.id] != parent) || (candidate != nil && candidate.aborted.Load()) {
+				k.discarded = parent
+			}
 		}
 		return k
 	}
@@ -351,28 +346,6 @@ func extractPackageNameFromPath(id, pkgRoot string) string {
 	return ""
 }
 
-// A successful cyclic read pins the caller even before the target finishes.
-// A later change to the package entry must not redirect a read or reload.
-func (c *moduleCache) boundModule(key resolveKey) *cjsModule {
-	if entry := c.cache[c.resolvedIDs[key]]; entry != nil {
-		return entry
-	}
-	return c.cache[c.pendingIDs[key]]
-}
-
-// An exports getter can reenter the same caller and complete a different
-// read first. Keep that binding, even if its target is still initializing.
-func (c *moduleCache) bindRead(key resolveKey, entry *cjsModule) {
-	if key.discarded || c.resolvedIDs[key] != "" || c.pendingIDs[key] != "" {
-		return
-	}
-	if entry.loaded {
-		c.resolvedIDs[key] = entry.id
-	} else {
-		c.pendingIDs[key] = entry.id
-	}
-}
-
 func (m *moduleLoader) requireFrom(vm *goja.Runtime, key resolveKey) goja.Value {
 	if cached := m.boundModule(key); cached != nil {
 		return m.cachedExports(cached)
@@ -456,37 +429,6 @@ func (m *moduleLoader) loadResolved(vm *goja.Runtime, key resolveKey, resolved *
 	m.bindRead(key, m.cache[resolved.ID])
 	succeeded = true
 	return exports
-}
-
-// Only JS publishes a partial module. A nested reload may have replaced
-// the cache maps while sharing this initializing entry.
-func (c *moduleCache) finishJS(entry *cjsModule) {
-	if c.cache[entry.id] != entry {
-		return
-	}
-	if !entry.loaded {
-		delete(c.cache, entry.id)
-		// A completed dependency can already have promoted the failed
-		// caller's cyclic read. A retry at the same ID starts unbound.
-		for key := range c.resolvedIDs {
-			if key.fromID == entry.id {
-				delete(c.resolvedIDs, key)
-			}
-		}
-	}
-	for key, target := range c.pendingIDs {
-		if !entry.loaded && key.fromID == entry.id {
-			delete(c.pendingIDs, key)
-			continue
-		}
-		if target != entry.id {
-			continue
-		}
-		if entry.loaded {
-			c.resolvedIDs[key] = entry.id
-		}
-		delete(c.pendingIDs, key)
-	}
 }
 
 func (m *moduleLoader) wrapResolveError(vm *goja.Runtime, spec string, err error) *goja.Object {

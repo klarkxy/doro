@@ -577,6 +577,13 @@ func (s *Server) Prompt(ctx context.Context, params acpsdk.PromptRequest) (acpsd
 	emitState := &turnEmitState{}
 	conn := s.getConn()
 	emit := func(ev agent.Event) error {
+		// The SDK cancels the prompt context too. Give already collected
+		// receipts a bounded chance to reach the client and agent history.
+		if ev.Type == agent.EventToolCallResult || ev.Type == agent.EventBackgroundLogs {
+			receiptCtx, cancel := context.WithTimeout(context.WithoutCancel(turnCtx), DefaultShutdownTimeout)
+			defer cancel()
+			return emitAgentEvent(receiptCtx, conn, params.SessionId, ev, emitState)
+		}
 		return emitAgentEvent(turnCtx, conn, params.SessionId, ev, emitState)
 	}
 

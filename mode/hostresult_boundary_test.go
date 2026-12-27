@@ -22,6 +22,15 @@ func TestHostResultArrayNamesAndPointers(t *testing.T) {
 		}{
 			{"invalid UTF-8", map[string]any{"\xff": 1, "\xfe": 2}, false, "rejected"},
 			{"index zero", map[string]any{"0": 1}, true, "rejected"},
+			{"map", map[string]any{"map": 1}, false, "rejected"},
+			{"extension", map[string]any{"myMethod": 1}, true, "rejected"},
+			{"getter", map[string]any{"myGetter": 1}, false, "rejected"},
+			{"sort", map[string]any{"sort": false}, true, "rejected"},
+			{"constructor", map[string]any{"constructor": 1}, false, "rejected"},
+			{"inherited", map[string]any{"hasOwnProperty": nil}, false, "rejected"},
+			{"prototype", map[string]any{"__proto__": 1}, true, "rejected"},
+			{"then", map[string]any{"then": 1}, false, "rejected"},
+			{"serialization", map[string]any{"toJSON": 1}, false, "rejected"},
 			{"last index", map[string]any{"4294967294": 1}, false, "rejected"},
 			{"non-index", map[string]any{"01": 1, "4294967295": 2, "-0": 3, "1e0": 4}, false, "array"},
 			{"pointer", map[string]any{"label": "ok"}, true, "array"},
@@ -49,10 +58,13 @@ func TestHostResultArrayNamesAndPointers(t *testing.T) {
 					Timeout: time.Second,
 					Inputs:  map[string]any{"page": fn, "sync": syncCall},
 					Code: `
+                        Array.prototype.myMethod = function() {};
+                        let reads = 0;
+                        Object.defineProperty(Array.prototype, "myGetter", {get() { reads++; }});
                         let rows;
                         try {
                             rows=inputs.sync ? inputs.page() : await inputs.page();
-                        }catch(e){return "rejected"}
+                        }catch(e){return reads ? "called getter" : "rejected"}
                         if(rows===null) return "null";
                         if(!Array.isArray(rows) || rows.length!==1 || rows[0]!=="item" ||
                            "SourceWarning" in rows || Object.keys(rows).join()!=="0") return "bad envelope";
@@ -64,10 +76,44 @@ func TestHostResultArrayNamesAndPointers(t *testing.T) {
 				if tc.want == "array" {
 					want = []mode.SourceWarning{w}
 				}
-				if err != nil || res.Value != tc.want || !reflect.DeepEqual(res.SourceWarnings, want) {
+				if err != nil || res.Value != tc.want || !reflect.DeepEqual(res.SourceWarnings, want) || len(res.BackgroundSourceWarnings) != 0 {
 					t.Fatalf("want %s, got status=%s value=%v warnings=%+v err=%v", tc.want, res.Status, res.Value, res.SourceWarnings, err)
 				}
 			})
+		}
+	}
+}
+
+func TestHostArrayPropertyCheckDoesNotReadLazyStack(t *testing.T) {
+	for _, syncCall := range []bool{false, true} {
+		fn := mode.NewHostFunc(mode.HostFuncOptions{Name: "page", Sync: syncCall}, func(context.Context, []any) (any, error) {
+			return mode.HostResult{Value: []any{}, ArrayProperties: map[string]any{"stack": "ok"},
+				SourceWarning: &mode.SourceWarning{Source: "page"}}, nil
+		})
+		res, err := mode.Run(t.Context(), mode.Options{}, mode.Request{
+			Timeout: time.Second, Inputs: map[string]any{"page": fn},
+			Code: `
+				let reads = 0, rejected = 0;
+				const original = Object.getPrototypeOf(Array.prototype);
+				const lazy = new Error();
+				for (const key of ["name", "message"]) {
+					Object.defineProperty(lazy, key, { get() { reads++; return key } });
+				}
+				const proxy = new Proxy({}, {
+					getOwnPropertyDescriptor() { reads++ },
+					getPrototypeOf() { reads++; return null }
+				});
+				Object.prototype.hasOwnProperty = () => { reads++; return false };
+				for (const proto of [lazy, proxy]) {
+					Object.setPrototypeOf(Array.prototype, proto);
+					try { await inputs.page() } catch { rejected++ }
+				}
+				Object.setPrototypeOf(Array.prototype, original);
+				return [rejected, reads, (await inputs.page()).stack].join("|");
+			`,
+		})
+		if err != nil || res.Value != "2|0|ok" || len(res.SourceWarnings) != 1 {
+			t.Fatalf("sync=%t: %+v, err=%v", syncCall, res, err)
 		}
 	}
 }
@@ -184,7 +230,7 @@ func TestHostResultWarningDeliveryAndInterruption(t *testing.T) {
 					t.Fatal("expected soft interruption")
 				}
 				next, err := sess.Submit(t.Context(), mode.Request{Code: "kept"})
-				if err != nil || next.Value != int64(42) || len(next.SourceWarnings) != 0 || next.SourceWarningsDropped != 0 {
+				if err != nil || next.Value != int64(42) || len(next.SourceWarnings) != 0 || next.SourceWarningsDropped != 0 || len(next.BackgroundSourceWarnings) != 0 {
 					t.Fatalf("next: %+v, %v", next, err)
 				}
 			}

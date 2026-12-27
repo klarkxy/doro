@@ -177,7 +177,7 @@ func TestEmbeddedModelCatalogRealModelLookupsAndCollisionSafety(t *testing.T) {
 	}
 
 	// 10. Uncataloged dated OpenAI GPT-4.1 / GPT-4o variants reuse official base snapshot,
-	//     while arbitrary non-dated custom names stay unknown.
+	//     while invalid calendar dates, repeated date suffixes, custom names, and nil catalog stay safe.
 	gpt41Dated := DefaultCapabilities(ProtocolOpenAI, "gpt-4.1-2025-04-14")
 	if gpt41Dated.ContextWindow != 1047576 || gpt41Dated.MaxOutputTokens != 32768 || !gpt41Dated.Reasoning.IsUnsupported() || !gpt41Dated.StructuredOutput.IsSupported() {
 		t.Fatalf("gpt-4.1-2025-04-14 fallback mismatch: %+v", gpt41Dated)
@@ -186,25 +186,49 @@ func TestEmbeddedModelCatalogRealModelLookupsAndCollisionSafety(t *testing.T) {
 	if gpt4oMiniDated.ContextWindow != 128000 || gpt4oMiniDated.MaxOutputTokens != 16384 || !gpt4oMiniDated.Reasoning.IsUnsupported() || !gpt4oMiniDated.StructuredOutput.IsSupported() {
 		t.Fatalf("gpt-4o-mini-2024-07-18 fallback mismatch: %+v", gpt4oMiniDated)
 	}
-	if custom4o := DefaultCapabilities(ProtocolOpenAI, "gpt-4o-custom"); !custom4o.IsEmpty() {
-		t.Fatalf("gpt-4o-custom should stay unknown, got %+v", custom4o)
+	for _, badDated := range []string{"gpt-4o-custom", "gpt-4o-2025-99-99", "gpt-4o-2024-08-06-2025-01-01", "gpt-6.1-sol-2026-01-01"} {
+		if c := DefaultCapabilities(ProtocolOpenAI, badDated); !c.IsEmpty() {
+			t.Fatalf("%q should stay unknown, got %+v", badDated, c)
+		}
+	}
+	if nilCat := ResolveCapabilitiesWithCatalog(nil, ModelLookup{Protocol: ProtocolOpenAI, Model: "gpt-4.1-2025-04-14"}, Capabilities{}); !nilCat.IsEmpty() {
+		t.Fatalf("nil catalog dated lookup should not panic and stay unknown, got %+v", nilCat)
 	}
 
-	// 11. Custom provider with same-named non-OpenAI model (qwen-max) does not inherit
-	//     alibaba's reasoning=false during Config.Validate / NewClient / Stream.
-	customCfg := Config{
+	// 11. Custom provider with official-catalog same-named model (gpt-4o, where OpenAI
+	//     has reasoning=false) must NOT inherit OpenAI's reasoning=false during
+	//     Config.Validate / NewClient (ignoring CatalogProvider would fail EffortHigh).
+	customOAI := Config{
 		Protocol:        ProtocolOpenAI,
 		CatalogProvider: "custom-vendor",
 		BaseURL:         "https://custom-gateway.example/v1",
-		Model:           "qwen-max",
+		Model:           "gpt-4o",
 		APIKey:          NewSecret("sk-custom"),
 		Effort:          EffortHigh,
 	}
-	if err := customCfg.Validate(); err != nil {
-		t.Fatalf("custom-vendor qwen-max Config.Validate failed: %v", err)
+	if err := customOAI.Validate(); err != nil {
+		t.Fatalf("custom-vendor gpt-4o Config.Validate failed: %v", err)
 	}
-	if _, err := NewClient(customCfg); err != nil {
-		t.Fatalf("custom-vendor qwen-max NewClient failed: %v", err)
+	if _, err := NewClient(customOAI); err != nil {
+		t.Fatalf("custom-vendor gpt-4o NewClient failed: %v", err)
+	}
+	// And non-OpenAI same-named model (qwen-max) also succeeds through real openAIClient.Stream.
+	qwenHandler := NewMockHandler(MockStep{
+		Chunks: []MockChunk{
+			{Data: `{"model":"qwen-max","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}`},
+			{Data: `[DONE]`},
+		},
+	})
+	qwenClient, _ := newOpenAITestClient(t, qwenHandler, "sk-custom-qwen")
+	if _, err := qwenClient.Stream(context.Background(), Request{
+		Model:    "qwen-max",
+		Effort:   EffortHigh,
+		Messages: []Message{TextMessage(RoleUser, "hi")},
+	}, nil); err != nil {
+		t.Fatalf("custom qwen-max Stream(EffortHigh) failed: %v", err)
+	}
+	if len(qwenHandler.Recorded()) != 1 {
+		t.Fatalf("expected 1 recorded request for custom qwen-max, got %d", len(qwenHandler.Recorded()))
 	}
 
 	// 12. Relay-prefixed non-OpenAI model (my-relay/gemini-2.5-flash) must NOT enable
@@ -332,7 +356,8 @@ func TestResolveCapabilitiesWithSyntheticCatalogPrecedenceAndMissingFields(t *te
 	oai := ResolveCapabilitiesWithCatalog(cat, ModelLookup{Protocol: ProtocolOpenAI, Provider: "openai", Model: "shared-x"}, Capabilities{})
 	ds := ResolveCapabilitiesWithCatalog(cat, ModelLookup{Protocol: ProtocolOpenAI, Provider: "deepseek", Model: "shared-x"}, Capabilities{})
 	anth := ResolveCapabilitiesWithCatalog(cat, ModelLookup{Protocol: ProtocolAnthropic, Model: "shared-x"}, Capabilities{})
-	bareOAI := ResolveCapabilitiesWithCatalog(cat, ModelLookup{Protocol: ProtocolOpenAI, BaseURL: "https://proxy.example/v1", Model: "shared-x"}, Capabilities{})
+	bareColliding := ResolveCapabilitiesWithCatalog(cat, ModelLookup{Protocol: ProtocolOpenAI, BaseURL: "https://proxy.example/v1", Model: "shared-x"}, Capabilities{})
+	bareUniqueOAI := ResolveCapabilitiesWithCatalog(cat, ModelLookup{Protocol: ProtocolOpenAI, BaseURL: "https://proxy.example/v1", Model: "gpt-5-partial"}, Capabilities{})
 	bareNoProto := ResolveCapabilitiesWithCatalog(cat, ModelLookup{BaseURL: "https://proxy.example/v1", Model: "shared-x"}, Capabilities{})
 
 	if oai.ContextWindow != 128000 || oai.MaxOutputTokens != 16384 || !oai.Reasoning.IsUnsupported() || !oai.StructuredOutput.IsSupported() {
@@ -344,11 +369,34 @@ func TestResolveCapabilitiesWithSyntheticCatalogPrecedenceAndMissingFields(t *te
 	if anth.ContextWindow != 200000 || anth.MaxOutputTokens != 32000 || !anth.PromptCaching.IsSupported() || anth.StructuredOutput.IsKnown() {
 		t.Fatalf("anthropic/shared-x mismatch: %+v", anth)
 	}
-	if bareOAI.ContextWindow != 128000 || !bareOAI.Reasoning.IsUnsupported() {
-		t.Fatalf("ProtocolOpenAI bare lookup should lock to openai, got %+v", bareOAI)
+	if !bareColliding.IsEmpty() {
+		t.Fatalf("bare colliding model on custom proxy must stay unknown, got %+v", bareColliding)
+	}
+	if bareUniqueOAI.ContextWindow != 400000 || !bareUniqueOAI.Reasoning.IsSupported() {
+		t.Fatalf("unique openai model on ProtocolOpenAI mismatch: %+v", bareUniqueOAI)
 	}
 	if !bareNoProto.IsEmpty() {
 		t.Fatalf("unscoped bare lookup without protocol must stay unknown, got %+v", bareNoProto)
+	}
+
+	// Prefix naming a known official provider whose catalog lacks the suffix must NEVER
+	// fall through to a different provider even when that other provider holds the full string.
+	prefixCat, err := ParseModelCatalog([]byte(`{
+  "schema_version": 1,
+  "source": "test://prefix-isolation",
+  "providers": [
+    {"id": "alibaba", "models": [{"id": "ZHIPU/GLM-5.2", "context": 1000000}]},
+    {"id": "zhipuai", "models": [{"id": "glm-5.3", "context": 1000000}]}
+  ]
+}`))
+	if err != nil {
+		t.Fatalf("ParseModelCatalog(prefixCat): %v", err)
+	}
+	if e, p, ok := prefixCat.Lookup(ModelLookup{Protocol: ProtocolOpenAI, Model: "ZHIPU/GLM-5.2"}); ok {
+		t.Fatalf("known prefix zhipu must not fall through to alibaba: prov=%q entry=%+v", p, e)
+	}
+	if e, p, ok := prefixCat.Lookup(ModelLookup{Protocol: ProtocolOpenAI, Provider: "alibaba", Model: "ZHIPU/GLM-5.2"}); !ok || p != "alibaba" || e.ID != "ZHIPU/GLM-5.2" {
+		t.Fatalf("explicit provider alibaba should resolve ZHIPU/GLM-5.2: ok=%v prov=%q entry=%+v", ok, p, e)
 	}
 
 	// 3. Explicit unknown vendor must not fall back to openai.

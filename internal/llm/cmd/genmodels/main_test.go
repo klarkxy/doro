@@ -235,6 +235,8 @@ func TestGenModels_InvalidOrEmptyInputNeverOverwritesExistingSnapshot(t *testing
 		{name: "duplicate exact provider key", raw: []byte(`{"openai":{"models":{"a":{"id":"a","limit":{"context":100}}}},"openai":{"models":{"b":{"id":"b","limit":{"context":200}}}}}`)},
 		{name: "duplicate exact model key", raw: []byte(`{"openai":{"models":{"m":{"limit":{"context":-1}},"m":{"limit":{"context":100}}}}}`)},
 		{name: "duplicate field inside model", raw: []byte(`{"openai":{"models":{"m":{"id":"m","limit":{"context":100,"context":200}}}}}`)},
+		{name: "case-folded duplicate field inside limit", raw: []byte(`{"openai":{"models":{"m":{"id":"m","limit":{"context":-1,"CONTEXT":128000}}}}}`)},
+		{name: "whitespace-only model key with nested id", raw: []byte(`{"openai":{"models":{"   ":{"id":"gpt-4o","limit":{"context":1}}}}}`)},
 		{name: "malformed provider object", raw: []byte(`{"openai":"not-an-object"}`)},
 		{name: "null whitelisted provider alongside valid provider", raw: []byte(`{"openai":null,"anthropic":{"models":{"m":{"id":"m","limit":{"context":100}}}}}`)},
 		{name: "empty whitelisted provider object alongside valid provider", raw: []byte(`{"openai":{},"anthropic":{"models":{"m":{"id":"m","limit":{"context":100}}}}}`)},
@@ -262,6 +264,23 @@ func TestGenModels_InvalidOrEmptyInputNeverOverwritesExistingSnapshot(t *testing
 			}
 		})
 	}
+
+	// Large JSON numbers in unconsumed metadata (e.g. cost: 1e400) must not fail refresh.
+	t.Run("large number in unconsumed metadata tolerated", func(t *testing.T) {
+		inPath := filepath.Join(dir, "large_unconsumed_num.json")
+		outLarge := filepath.Join(dir, "snap_large_num.json")
+		payload := `{"openai":{"models":{"m":{"id":"m","limit":{"context":128000,"output":4096},"cost":{"input":1e400}}}}}`
+		if err := os.WriteFile(inPath, []byte(payload), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		stats, err := run(generateOptions{InPath: inPath, OutPath: outLarge})
+		if err != nil {
+			t.Fatalf("large unconsumed number should succeed: %v", err)
+		}
+		if stats.Providers != 1 || stats.Models != 1 {
+			t.Fatalf("unexpected stats: %+v", stats)
+		}
+	})
 
 	// Non-official third-party providers must be rejected even via -providers.
 	t.Run("non-official provider rejected via -providers", func(t *testing.T) {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // ReasoningEffort selects the unified reasoning intensity level for a request.
@@ -437,22 +438,26 @@ func unknownModelFallbackCapabilities(cat *ModelCatalog, lookup ModelLookup) Cap
 		}
 	case ProtocolOpenAI, ProtocolOpenAIResponses:
 		if scopedProv == "" || scopedProv == "openai" {
-			// Reuse official OpenAI snapshot entry for dated official variants
-			// absent from the current snapshot (e.g. gpt-4.1-2025-04-14,
-			// gpt-4o-mini-2024-07-18, gpt-4.1-nano-2025-04-14).
-			if base, ok := stripISODateSuffix(m); ok {
-				if entry, ok := cat.lookupInProvider("openai", base); ok {
-					return entry.Capabilities()
+			// Reuse official OpenAI snapshot entry ONLY for validated dated official
+			// GPT-4.1 / GPT-4o variants absent from the current snapshot (e.g.
+			// gpt-4.1-2025-04-14, gpt-4o-mini-2024-07-18, gpt-4.1-nano-2025-04-14).
+			if cat != nil {
+				if base, ok := stripISODateSuffix(m); ok {
+					switch base {
+					case "gpt-4.1", "gpt-4.1-mini", "gpt-4o", "gpt-4o-mini":
+						if entry, ok := cat.lookupInProvider("openai", base); ok {
+							return entry.Capabilities()
+						}
+					case "gpt-4.1-nano":
+						if entry, ok := cat.lookupInProvider("openai", "gpt-4.1"); ok {
+							return entry.Capabilities()
+						}
+					}
 				}
-				if base == "gpt-4.1-nano" {
+				if m == "gpt-4.1-nano" {
 					if entry, ok := cat.lookupInProvider("openai", "gpt-4.1"); ok {
 						return entry.Capabilities()
 					}
-				}
-			}
-			if m == "gpt-4.1-nano" {
-				if entry, ok := cat.lookupInProvider("openai", "gpt-4.1"); ok {
-					return entry.Capabilities()
 				}
 			}
 			switch {
@@ -482,8 +487,10 @@ func unknownModelFallbackCapabilities(cat *ModelCatalog, lookup ModelLookup) Cap
 	return caps
 }
 
-// stripISODateSuffix removes a trailing "-YYYY-MM-DD" official release date
-// suffix from model (e.g. "gpt-4.1-2025-04-14" -> "gpt-4.1").
+// stripISODateSuffix removes a single trailing valid "-YYYY-MM-DD" calendar
+// release date suffix from model (e.g. "gpt-4.1-2025-04-14" -> "gpt-4.1").
+// Invalid calendar dates (e.g. 2025-99-99) and stacked/repeated date suffixes
+// (e.g. gpt-4o-2024-08-06-2025-01-01) are rejected.
 func stripISODateSuffix(model string) (string, bool) {
 	// "-YYYY-MM-DD" is 11 ASCII bytes.
 	if len(model) <= 11 {
@@ -498,7 +505,16 @@ func stripISODateSuffix(model string) (string, bool) {
 			return "", false
 		}
 	}
-	return model[:len(model)-11], true
+	t, err := time.Parse("2006-01-02", sfx[1:])
+	if err != nil || t.Year() < 2020 || t.Year() > 2099 {
+		return "", false
+	}
+	base := model[:len(model)-11]
+	// Reject repeated date suffixes (e.g. "gpt-4o-2024-08-06-2025-01-01").
+	if _, nestedDate := stripISODateSuffix(base); nestedDate {
+		return "", false
+	}
+	return base, true
 }
 
 // ValidateEffort checks whether effort is valid and compatible with caps.

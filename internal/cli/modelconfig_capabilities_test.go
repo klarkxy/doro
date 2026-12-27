@@ -956,6 +956,45 @@ func TestModelConfig_ReviewFixesIsolationAndDynamicProtocol(t *testing.T) {
 		t.Fatalf("ToLLMConfig().BaseURL = %q, want https://api.openai.com/v1", gotURL)
 	}
 
+	// 1b. [P0] Explicit concrete --protocol openai must NOT adopt ANTHROPIC_API_KEY
+	//     and send it to OPENAI_BASE_URL when OPENAI_API_KEY / DORO_API_KEY are absent.
+	if _, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		Protocol: "openai",
+		Getenv: mapEnv(map[string]string{
+			"ANTHROPIC_API_KEY": "sk-anthropic-must-not-leak-to-openai",
+			"OPENAI_MODEL":      "gpt-4o",
+			"OPENAI_BASE_URL":   "https://openai-gateway.example/v1",
+		}),
+	}); err == nil {
+		t.Fatalf("expected missing credentials error when --protocol openai has only ANTHROPIC_API_KEY")
+	}
+	// Conversely, --protocol anthropic must NOT adopt OPENAI_API_KEY.
+	if _, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		Protocol: "anthropic",
+		Getenv: mapEnv(map[string]string{
+			"OPENAI_API_KEY":     "sk-openai-must-not-leak-to-anthropic",
+			"ANTHROPIC_MODEL":    "claude-sonnet-4-6",
+			"ANTHROPIC_BASE_URL": "https://anthropic-gateway.example",
+		}),
+	}); err == nil {
+		t.Fatalf("expected missing credentials error when --protocol anthropic has only OPENAI_API_KEY")
+	}
+	// Explicit --protocol auto still discovers vendor key + model + base URL together.
+	cfgAutoEnv, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		Protocol: "auto",
+		Getenv: mapEnv(map[string]string{
+			"OPENAI_API_KEY":  "sk-auto-openai",
+			"OPENAI_MODEL":    "gpt-4o",
+			"OPENAI_BASE_URL": "https://gateway.example/v1",
+		}),
+	})
+	if err != nil {
+		t.Fatalf("ResolveModelConfigWithOptions(--protocol auto): %v", err)
+	}
+	if cfgAutoEnv.Protocol != "auto" || cfgAutoEnv.APIKey != "sk-auto-openai" || cfgAutoEnv.Model != "gpt-4o" || cfgAutoEnv.BaseURL != "https://gateway.example/v1" {
+		t.Fatalf("--protocol auto failed vendor env discovery: %+v", cfgAutoEnv)
+	}
+
 	// 2. Repeating same protocol (--protocol openai or DORO_PROTOCOL=openai) preserves
 	//    explicit provider:"openai" restriction on a custom endpoint (qwen-max stays unknown).
 	oaiScopedPath := filepath.Join(t.TempDir(), "oai_scoped.json")
@@ -1033,6 +1072,53 @@ func TestModelConfig_ReviewFixesIsolationAndDynamicProtocol(t *testing.T) {
 		t.Fatalf("stale deepseek ExplicitProvider blocked openai host override: res=%+v err=%v", res, err)
 	}
 
+	// 3b. Official --base-url override also clears a protocol-named stale provider (provider:"anthropic" + protocol:"openai").
+	anthProvFilePath := filepath.Join(t.TempDir(), "anth_prov_oai_proto.json")
+	if err := os.WriteFile(anthProvFilePath, []byte(`{
+  "provider": "anthropic",
+  "protocol": "openai",
+  "base_url": "https://custom-gateway.example/v1",
+  "model": "gpt-5.4",
+  "api_key": "sk-oai-2"
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	overrideAnthProvCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		ConfigPath: anthProvFilePath,
+		Getenv:     emptyEnv,
+		BaseURL:    "https://api.openai.com/v1",
+		Model:      "gpt-5.4",
+	})
+	if err != nil {
+		t.Fatalf("override base_url over provider=anthropic: %v", err)
+	}
+	if res, err := overrideAnthProvCfg.ResolveForModel("gpt-5.4"); err != nil || res.Capabilities.ContextWindow != 1050000 {
+		t.Fatalf("stale protocol-named Provider=anthropic resurrected after --base-url override: res=%+v err=%v", res, err)
+	}
+
+	// 3c. Supplying --protocol openai to a provider-only config (provider:"alibaba", no protocol)
+	//     MUST preserve ExplicitProvider:"alibaba" on custom gateway!
+	provOnlyPath := filepath.Join(t.TempDir(), "prov_only.json")
+	if err := os.WriteFile(provOnlyPath, []byte(`{
+  "provider": "alibaba",
+  "base_url": "https://custom-gateway.example/v1",
+  "model": "glm-5.4",
+  "api_key": "sk-ali-only"
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	provOnlyCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		ConfigPath: provOnlyPath,
+		Getenv:     emptyEnv,
+		Protocol:   "openai",
+	})
+	if err != nil {
+		t.Fatalf("provider-only config + --protocol openai: %v", err)
+	}
+	if res, err := provOnlyCfg.ResolveForModel("glm-5.4"); err != nil || res.Capabilities.ContextWindow != 1048576 {
+		t.Fatalf("supplying --protocol openai dropped ExplicitProvider=alibaba: res=%+v err=%v", res, err)
+	}
+
 	// 4. Custom provider with same-named model (custom-vendor + qwen-max + effort=high)
 	//    must succeed in BOTH ResolveModelConfigWithOptions AND llm.NewClient(ToLLMConfig()).
 	customVendorPath := filepath.Join(t.TempDir(), "custom_vendor.json")
@@ -1102,8 +1188,31 @@ func TestModelConfig_ReviewFixesIsolationAndDynamicProtocol(t *testing.T) {
 	if code := autoApp.Run(nil); code != ExitOK {
 		t.Fatalf("auto-protocol switch real HTTP exit = %d, stderr = %q", code, autoStderr.String())
 	}
-	if len(autoHandler.Recorded()) != 2 {
-		t.Fatalf("expected 2 real HTTP requests on shared Anthropic client, got %d", len(autoHandler.Recorded()))
+	autoRecs := autoHandler.Recorded()
+	if len(autoRecs) != 2 {
+		t.Fatalf("expected 2 real HTTP requests on shared Anthropic client, got %d", len(autoRecs))
+	}
+	for i, rec := range autoRecs {
+		if !strings.HasSuffix(rec.Path, "/messages") {
+			t.Fatalf("autoRecs[%d] path = %q, want Anthropic /messages", i, rec.Path)
+		}
+	}
+	var autoReq0, autoReq1 map[string]any
+	if err := json.Unmarshal(autoRecs[0].Body, &autoReq0); err != nil {
+		t.Fatalf("unmarshal autoRecs[0]: %v", err)
+	}
+	if err := json.Unmarshal(autoRecs[1].Body, &autoReq1); err != nil {
+		t.Fatalf("unmarshal autoRecs[1]: %v", err)
+	}
+	if autoReq0["model"] != "claude-sonnet-4-6" {
+		t.Fatalf("autoRecs[0] model = %v, want claude-sonnet-4-6", autoReq0["model"])
+	}
+	if autoReq1["model"] != "gpt-4o" {
+		t.Fatalf("autoRecs[1] model = %v, want gpt-4o", autoReq1["model"])
+	}
+	thinkingMap, ok := autoReq1["thinking"].(map[string]any)
+	if !ok || thinkingMap["type"] != "enabled" || thinkingMap["budget_tokens"] != float64(8192) {
+		t.Fatalf("autoRecs[1] thinking = %v, want enabled budget_tokens=8192", autoReq1["thinking"])
 	}
 
 	// 6. doro.status() and doro.set() must expose capabilities.tool_call when known

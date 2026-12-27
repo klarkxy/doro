@@ -329,6 +329,10 @@ func buildSnapshot(raw []byte, source string, allowProviders []string) (snapshot
 		seenModels := make(map[string]bool, len(rawModelKeys))
 
 		for _, mk := range rawModelKeys {
+			trimmedKey := strings.TrimSpace(mk)
+			if trimmedKey == "" {
+				return snapshotFile{}, fmt.Errorf("provider %q contains empty or whitespace-only model key", provID)
+			}
 			rawModelBytes := bytes.TrimSpace(rawModelsMap[mk])
 			if len(rawModelBytes) == 0 || bytes.Equal(rawModelBytes, []byte("null")) || rawModelBytes[0] != '{' {
 				return snapshotFile{}, fmt.Errorf("provider %q model %q: null or non-object model record", provID, mk)
@@ -337,22 +341,15 @@ func buildSnapshot(raw []byte, source string, allowProviders []string) (snapshot
 			if err := json.Unmarshal(rawModelBytes, &rm); err != nil {
 				return snapshotFile{}, fmt.Errorf("provider %q model %q: %w", provID, mk, err)
 			}
-			trimmedKey := strings.TrimSpace(mk)
 			trimmedID := strings.TrimSpace(rm.ID)
-			if trimmedID != "" && trimmedKey != "" && trimmedID != trimmedKey {
+			if trimmedID != "" && trimmedID != trimmedKey {
 				return snapshotFile{}, fmt.Errorf("provider %q model %q: mismatched id field %q", provID, mk, rm.ID)
 			}
 			if !isLanguageModel(rm) {
 				continue
 			}
 
-			modelID := trimmedID
-			if modelID == "" {
-				modelID = trimmedKey
-			}
-			if modelID == "" {
-				return snapshotFile{}, fmt.Errorf("provider %q contains model with empty ID", provID)
-			}
+			modelID := trimmedKey
 
 			entry := snapshotModel{ID: modelID}
 			if rm.Limit != nil {
@@ -426,6 +423,7 @@ func buildSnapshot(raw []byte, source string, allowProviders []string) (snapshot
 // keys (exact, or case-folded when normalizeLower is true) plus any trailing data.
 func decodeUniqueObjectMembers(data []byte, normalizeLower bool) (map[string]json.RawMessage, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
 	tok, err := dec.Token()
 	if err != nil {
 		return nil, err
@@ -481,9 +479,12 @@ func decodeUniqueObjectMembers(data []byte, normalizeLower bool) (map[string]jso
 }
 
 // validateNoDuplicateJSONKeys recursively checks every JSON object in data for
-// duplicate member keys before structured unmarshaling can silently overwrite them.
+// exact or case-folded duplicate member keys before structured unmarshaling can
+// silently overwrite them. UseNumber() avoids float64 overflow on large numbers
+// in unconsumed metadata fields.
 func validateNoDuplicateJSONKeys(data []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
 	if err := checkDuplicateKeysValue(dec); err != nil {
 		return err
 	}
@@ -504,7 +505,7 @@ func checkDuplicateKeysValue(dec *json.Decoder) error {
 	}
 	switch delim {
 	case '{':
-		seen := make(map[string]bool)
+		seenLower := make(map[string]bool)
 		for dec.More() {
 			kTok, err := dec.Token()
 			if err != nil {
@@ -514,10 +515,11 @@ func checkDuplicateKeysValue(dec *json.Decoder) error {
 			if !ok {
 				return errors.New("expected object key string")
 			}
-			if seen[k] {
+			lk := strings.ToLower(k)
+			if seenLower[lk] {
 				return fmt.Errorf("duplicate JSON key %q", k)
 			}
-			seen[k] = true
+			seenLower[lk] = true
 			if err := checkDuplicateKeysValue(dec); err != nil {
 				return err
 			}

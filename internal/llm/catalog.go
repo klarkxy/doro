@@ -261,7 +261,7 @@ func (c *ModelCatalog) Lookup(lookup ModelLookup) (ModelCatalogEntry, string, bo
 	}
 
 	if prefix, rest, hasSlash := strings.Cut(model, "/"); hasSlash {
-		exactEntry, exactProv, exactCount := c.lookupExactFullModelAcrossProviders(model)
+		_, exactProv, exactCount := c.lookupExactFullModelAcrossProviders(model)
 		prefixProv := c.resolveKnownPrefixProvider(prefix)
 		if prefixProv != "" {
 			if e, ok := c.lookupInProvider(prefixProv, rest); ok {
@@ -273,10 +273,11 @@ func (c *ModelCatalog) Lookup(lookup ModelLookup) (ModelCatalogEntry, string, bo
 				}
 				return e, prefixProv, true
 			}
-			if exactCount == 1 {
-				return exactEntry, exactProv, true
+			// Allow exact full-ID match ONLY within the prefix's own provider;
+			// never fall through to a different provider when an official prefix was named.
+			if e, ok := c.lookupInProvider(prefixProv, model); ok {
+				return e, prefixProv, true
 			}
-			// Prefix named a known provider: never fall through to other providers.
 			return ModelCatalogEntry{}, "", false
 		}
 		// Non-official prefix: do NOT strip relay prefixes.
@@ -290,8 +291,18 @@ func (c *ModelCatalog) Lookup(lookup ModelLookup) (ModelCatalogEntry, string, bo
 			return e, "anthropic", true
 		}
 		return ModelCatalogEntry{}, "", false
-	case ProtocolOpenAI, ProtocolOpenAIResponses:
+	case ProtocolOpenAIResponses:
 		if e, ok := c.lookupInProvider("openai", model); ok {
+			return e, "openai", true
+		}
+		return ModelCatalogEntry{}, "", false
+	case ProtocolOpenAI:
+		if e, ok := c.lookupInProvider("openai", model); ok {
+			// On an unscoped OpenAI-compatible custom endpoint, refuse to guess if
+			// another catalog provider also defines the exact same bare model ID.
+			if _, _, count := c.lookupExactFullModelAcrossProviders(model); count > 1 {
+				return ModelCatalogEntry{}, "", false
+			}
 			return e, "openai", true
 		}
 		return ModelCatalogEntry{}, "", false
@@ -331,6 +342,9 @@ func (c *ModelCatalog) lookupInScopedProvider(provID, model string) (ModelCatalo
 }
 
 func (c *ModelCatalog) lookupInProvider(provID, model string) (ModelCatalogEntry, bool) {
+	if c == nil {
+		return ModelCatalogEntry{}, false
+	}
 	idx, ok := c.byProvider[provID]
 	if !ok {
 		return ModelCatalogEntry{}, false

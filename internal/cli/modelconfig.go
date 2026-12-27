@@ -403,7 +403,7 @@ func isWireProtocolLabel(raw string) bool {
 }
 
 // clearStaleExplicitProviderOnBaseURLChange clears a lower layer's
-// ExplicitProvider (and non-protocol Provider copy) when a higher layer
+// ExplicitProvider (and syncs Provider to Protocol) when a higher layer
 // overrides BaseURL to a different official provider host.
 func clearStaleExplicitProviderOnBaseURLChange(cfg *ModelConfig, nextBaseURL string) {
 	urlProv := llm.CatalogProviderFromBaseURL(nextBaseURL)
@@ -416,9 +416,7 @@ func clearStaleExplicitProviderOnBaseURLChange(cfg *ModelConfig, nextBaseURL str
 	}
 	if llm.CanonicalCatalogProvider(cur) != urlProv {
 		cfg.ExplicitProvider = ""
-		if cfg.Provider != "" && !isWireProtocolLabel(cfg.Provider) {
-			cfg.Provider = cfg.Protocol
-		}
+		cfg.Provider = cfg.Protocol
 	}
 }
 
@@ -909,8 +907,10 @@ func ResolveModelConfigWithOptions(opts ModelConfigOptions) (ModelConfig, error)
 		prevProto := strings.ToLower(strings.TrimSpace(cfg.Protocol))
 		nextProto := strings.ToLower(v)
 		cfg.Protocol = nextProto
-		if prevProto != "" && nextProto != prevProto {
-			// Higher layer switched to a different wire protocol: drop stale provider hint.
+		if isWireProtocolLabel(prevProto) && nextProto != prevProto {
+			// Higher layer switched from a real prior wire protocol to a different one:
+			// drop stale provider hint. Supplying a wire protocol for a provider-only
+			// config (e.g. provider:"alibaba" without protocol) preserves ExplicitProvider.
 			cfg.Provider = nextProto
 			cfg.ExplicitProvider = ""
 		} else if cfg.Provider == "" || isWireProtocolLabel(cfg.Provider) {
@@ -1074,7 +1074,7 @@ func mergeModelConfig(dst *ModelConfig, src ModelConfig) {
 	prevProto := strings.ToLower(strings.TrimSpace(dst.Protocol))
 	if src.Protocol != "" {
 		dst.Protocol = src.Protocol
-		if src.ExplicitProvider == "" && prevProto != "" && strings.ToLower(strings.TrimSpace(src.Protocol)) != prevProto {
+		if src.ExplicitProvider == "" && isWireProtocolLabel(prevProto) && strings.ToLower(strings.TrimSpace(src.Protocol)) != prevProto {
 			dst.ExplicitProvider = ""
 			dst.Provider = src.Protocol
 		}
@@ -1382,7 +1382,7 @@ func applyEnvModelConfig(cfg *ModelConfig, getenv func(string) string, cliProtoH
 	if envProto != "" {
 		prevProto := strings.ToLower(strings.TrimSpace(cfg.Protocol))
 		cfg.Protocol = envProto
-		if prevProto != "" && envProto != prevProto {
+		if isWireProtocolLabel(prevProto) && envProto != prevProto {
 			cfg.Provider = envProto
 			cfg.ExplicitProvider = ""
 		} else if cfg.Provider == "" || isWireProtocolLabel(cfg.Provider) {
@@ -1444,34 +1444,48 @@ func applyEnvModelConfig(cfg *ModelConfig, getenv func(string) string, cliProtoH
 		cfg.EnvContextWindowSet = true
 	}
 
-	hint := cliProtoHint
-	if hint == "" {
-		hint = cfg.Protocol
-	}
-	if hint == "" {
-		hint = cfg.Provider
+	// Determine concrete wire protocol (if explicitly chosen via CLI, env, or config).
+	// "auto" and empty values leave protocol discovery open so vendor env groups
+	// (e.g. OPENAI_API_KEY + OPENAI_MODEL + OPENAI_BASE_URL) still work together.
+	concreteProto := ""
+	for _, cand := range []string{cliProtoHint, envProto, cfg.Protocol} {
+		p := llm.NormalizeProtocol(llm.Protocol(cand))
+		if llm.IsConcreteProtocol(p) {
+			concreteProto = string(p)
+			break
+		}
 	}
 
 	type envKey struct {
 		envName  string
 		provider string
 	}
-	providerCandidates := []envKey{
-		{envName: "ANTHROPIC_API_KEY", provider: "anthropic"},
-		{envName: "ANTHROPIC_AUTH_TOKEN", provider: "anthropic"},
-		{envName: "OPENAI_API_KEY", provider: "openai"},
-		{envName: "GEMINI_API_KEY", provider: "gemini"},
-	}
-	if hint == string(llm.ProtocolOpenAI) || hint == string(llm.ProtocolOpenAIResponses) {
+	// When a concrete wire protocol is explicitly selected, only auto-select
+	// that protocol's matching vendor-specific API key so an Anthropic key can
+	// never be routed to an OpenAI endpoint (or vice versa). Generic DORO_API_KEY
+	// and file api_key always work for any protocol or custom endpoint.
+	var providerCandidates []envKey
+	switch concreteProto {
+	case string(llm.ProtocolOpenAI), string(llm.ProtocolOpenAIResponses):
 		providerCandidates = []envKey{
 			{envName: "OPENAI_API_KEY", provider: "openai"},
+		}
+	case string(llm.ProtocolAnthropic):
+		providerCandidates = []envKey{
 			{envName: "ANTHROPIC_API_KEY", provider: "anthropic"},
 			{envName: "ANTHROPIC_AUTH_TOKEN", provider: "anthropic"},
+		}
+	default:
+		providerCandidates = []envKey{
+			{envName: "ANTHROPIC_API_KEY", provider: "anthropic"},
+			{envName: "ANTHROPIC_AUTH_TOKEN", provider: "anthropic"},
+			{envName: "OPENAI_API_KEY", provider: "openai"},
 			{envName: "GEMINI_API_KEY", provider: "gemini"},
 		}
 	}
 
 	// DORO_API_KEY takes precedence over file api_key; provider keys fill when unset.
+	discoveredKeyVendor := ""
 	if v := strings.TrimSpace(getenv("DORO_API_KEY")); v != "" {
 		cfg.APIKey = v
 		cfg.Source = "env:DORO_API_KEY"
@@ -1480,6 +1494,7 @@ func applyEnvModelConfig(cfg *ModelConfig, getenv func(string) string, cliProtoH
 			if v := strings.TrimSpace(getenv(c.envName)); v != "" {
 				cfg.APIKey = v
 				cfg.Source = "env:" + c.envName
+				discoveredKeyVendor = c.provider
 				if cfg.Provider == "" && c.provider != "" {
 					cfg.Provider = c.provider
 				}
@@ -1491,12 +1506,16 @@ func applyEnvModelConfig(cfg *ModelConfig, getenv func(string) string, cliProtoH
 		}
 	}
 
-	connProto := cliProtoHint
+	// Discover vendor-specific *_MODEL and *_BASE_URL strictly from the concrete
+	// connection protocol or the vendor whose API key was actually selected.
+	connProto := concreteProto
 	if connProto == "" {
-		connProto = strings.ToLower(strings.TrimSpace(cfg.Protocol))
+		connProto = discoveredKeyVendor
 	}
 	if connProto == "" {
-		connProto = strings.ToLower(strings.TrimSpace(cfg.Provider))
+		if p := llm.NormalizeProtocol(llm.Protocol(cfg.Provider)); llm.IsConcreteProtocol(p) {
+			connProto = string(p)
+		}
 	}
 	if connProto == string(llm.ProtocolAnthropic) {
 		if cfg.Model == "" {
@@ -1511,8 +1530,7 @@ func applyEnvModelConfig(cfg *ModelConfig, getenv func(string) string, cliProtoH
 		}
 	}
 	if connProto == string(llm.ProtocolOpenAI) ||
-		connProto == string(llm.ProtocolOpenAIResponses) ||
-		hint == string(llm.ProtocolOpenAIResponses) {
+		connProto == string(llm.ProtocolOpenAIResponses) {
 		if cfg.Model == "" {
 			if v := strings.TrimSpace(getenv("OPENAI_MODEL")); v != "" {
 				cfg.Model = v

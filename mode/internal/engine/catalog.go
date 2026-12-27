@@ -336,7 +336,8 @@ func (c *catalogIndex) candidate(module string, op modules.Operation) (modules.C
 	id := op.Source + ":" + module + ":" + op.Name
 	// Do not rename or count private operations. A masked ID could collide
 	// with a different public operation and would never be safe to copy.
-	if c.redact != nil && (c.redact(id) != id || c.redact(op.Status) != op.Status) {
+	if c.redact != nil && (c.redact(op.Name) != op.Name || c.redact(op.Source) != op.Source ||
+		c.redact(id) != id || c.redact(op.Status) != op.Status) {
 		return modules.Capability{}, false
 	}
 	if c.seen != nil {

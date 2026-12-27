@@ -154,6 +154,7 @@ type PackageHelp struct {
 	// Preserve the catalog's partial signal unless an overlay replaces the description.
 	clippedDescription string
 	fullDescription    string
+	summaryAtClip      string
 
 	// A snapshot should never label a different, nested or replaced export.
 	entryID      string
@@ -203,6 +204,12 @@ func SnapshotListing(in []ModuleInfo) []ModuleInfo {
 }
 
 func (info *ModuleInfo) setPackageDescription() {
+	// An overlay can narrow Summary to the visible prefix without changing
+	// Description. Never recover text from an earlier version of either field.
+	h := info.Help
+	if h.clippedDescription != info.Description || h.summaryAtClip != h.Summary {
+		h.clippedDescription, h.fullDescription, h.summaryAtClip = "", "", ""
+	}
 	if info.Description == "" {
 		info.Description = info.Help.Summary
 	}
@@ -211,9 +218,9 @@ func (info *ModuleInfo) setPackageDescription() {
 		for n > 0 && !utf8.RuneStart(info.Description[n]) {
 			n--
 		}
-		info.Help.fullDescription = info.Description
+		h.fullDescription, h.summaryAtClip = info.Description, h.Summary
 		info.Description = info.Description[:n] + "…"
-		info.Help.clippedDescription = info.Description
+		h.clippedDescription = info.Description
 	}
 }
 

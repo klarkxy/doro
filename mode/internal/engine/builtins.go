@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/dop251/goja"
+	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
 const (
@@ -37,6 +38,7 @@ type MisuseHint struct {
 }
 
 type hostDoc struct {
+	packageInfo *modules.ModuleInfo // Reapply current redaction before clipping callable summaries.
 	Name        string
 	Description string
 	Detail      string

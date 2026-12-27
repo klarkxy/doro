@@ -191,9 +191,16 @@ func joinHelp(summary, detail string) string {
 	return summary
 }
 
+func (r *Runtime) hostDescription(doc hostDoc) string {
+	if doc.packageInfo != nil {
+		return r.moduleSummary(*doc.packageInfo)
+	}
+	return r.helpText(doc.Description)
+}
+
 func (r *Runtime) formatHostDoc(doc hostDoc) string {
 	doc.Name = r.helpText(doc.Name)
-	doc.Description = r.helpText(doc.Description)
+	doc.Description = r.hostDescription(doc)
 	mode := "async"
 	if doc.Sync {
 		mode = "sync"
@@ -287,8 +294,8 @@ func (r *Runtime) formatLoadedModuleHelp(vm *goja.Runtime, obj *goja.Object, mdo
 				if doc.Sync {
 					mode = "sync"
 				}
-				if doc.Description != "" {
-					b.WriteString(fmt.Sprintf("  - %s (%s): %s\n", k, mode, r.helpText(doc.Description)))
+				if description := r.hostDescription(doc); description != "" {
+					b.WriteString(fmt.Sprintf("  - %s (%s): %s\n", k, mode, description))
 				} else {
 					b.WriteString(fmt.Sprintf("  - %s (%s)\n", k, mode))
 				}

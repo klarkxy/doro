@@ -33,7 +33,7 @@ func (c *catalogIndex) searchText(raw string, limit int) string {
 }
 
 func (r *Runtime) moduleSummary(info modules.ModuleInfo) string {
-	if r.redact != nil && modules.DescriptionClipped(info) {
+	if info.Kind == "package" && r.redact != nil {
 		text, _ := catalogText(modules.FullDescription(info), modules.MaxSummaryBytes, r.redact)
 		return text
 	}

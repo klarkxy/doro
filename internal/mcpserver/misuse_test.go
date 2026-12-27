@@ -68,3 +68,19 @@ func TestMCPMisuseAfterArchive(t *testing.T) {
 	c.want(t, name, `(await session.archive()).bindings.find(b => b.restorable).name`, "saved")
 	c.want(t, name, `await session.restore("saved"); [saved, typeof _1, typeof replayed].join("|")`, "end|undefined|undefined")
 }
+
+func TestMCPWrappedNativeArgumentHelp(t *testing.T) {
+	c := openWindowClient(t, t.TempDir(), "", "readonly")
+	defer c.close()
+	msg := runtimeFailure(t, c, "wrapped", `
+		const mod = require("fs")
+		const read = mod.read
+		mod.read = (...args) => read(...args)
+		await mod.read(undefined)
+	`)
+	const link = `help("function:fs:read")`
+	if !strings.Contains(msg, link) || strings.Contains(msg, "pass the called function") {
+		t.Fatalf("expected native catalog help: %s", msg)
+	}
+	c.want(t, "wrapped", `String(!help(mod.read).includes("maxBytes") && `+link+`.includes("maxBytes"))`, "true")
+}

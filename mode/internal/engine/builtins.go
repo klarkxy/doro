@@ -43,6 +43,9 @@ type hostDoc struct {
 	Sync        bool
 	Builtin     bool
 	Native      bool
+	// Only top-level native exports have an owner in Runtime.modDocs.
+	exports *goja.Object
+	member  string
 }
 
 type moduleDoc struct {

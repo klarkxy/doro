@@ -382,3 +382,42 @@ func TestRejectionCauseIgnoresDescriptorSetters(t *testing.T) {
 		})
 	}
 }
+
+func TestWrappedNativeArgumentHelp(t *testing.T) {
+	fn := mode.NewHostFunc(mode.HostFuncOptions{
+		Name: "tools.run", Detail: "takes a count", Sync: true, MinArgs: 1,
+	}, func(context.Context, []any) (any, error) { return nil, nil })
+	reg := &argumentRegistry{StaticRegistry: mode.NewStaticRegistry(nil)}
+	if err := reg.RegisterNative("tools", map[string]any{"run": fn}); err != nil {
+		t.Fatal(err)
+	}
+	s := catalogSession(t, reg)
+	catalogEval(t, s, `
+		const tools = require("tools")
+		const original = tools.run
+		tools.run = (...args) => original(...args)
+	`)
+	if catalogEval(t, s, `help(tools.run).includes("takes a count")`) != false {
+		t.Fatal("wrapper unexpectedly has native docs")
+	}
+	const link = `help("function:tools:run")`
+	for _, code := range []string{
+		"tools.run()",
+		`let reads = 0
+		Object.defineProperty(tools, "run", {get() { reads++; throw Error("getter") }})
+		original()`,
+	} {
+		reg.lookups = nil
+		res, err := s.Submit(t.Context(), mode.Request{Code: code})
+		if !errors.Is(err, mode.ErrRuntime) || res.Error == nil || !strings.Contains(res.Error.Message, link) ||
+			strings.Contains(res.Error.Message, "pass the called function") {
+			t.Errorf("expected catalog help for a replaced export: %v", err)
+		}
+		if len(reg.lookups) != 0 {
+			t.Errorf("diagnostic queried the registry: %v", reg.lookups)
+		}
+	}
+	if got := catalogEval(t, s, `[reads, `+link+`.includes("takes a count")].join("|")`); got != "0|true" {
+		t.Fatalf("getter calls and catalog help: %v", got)
+	}
+}

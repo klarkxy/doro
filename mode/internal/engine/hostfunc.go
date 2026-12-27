@@ -306,6 +306,13 @@ func (r *Runtime) materializeObject(vm *goja.Runtime, entries []preparedEntry, p
 	for _, entry := range entries {
 		childPath := path.field(entry.key)
 		jsVal := r.materializeValue(vm, entry.val, childPath, isNative)
+		if isNative && entry.val.kind == kindHostFunc {
+			// Retain the original binding without re-reading JS or the registry.
+			fn := jsVal.(*goja.Object)
+			doc := r.nativeHostDocs[fn]
+			doc.exports, doc.member = obj, entry.key
+			r.nativeHostDocs[fn] = doc
+		}
 		// DefineDataProperty installs an own data property even for keys like "__proto__",
 		// preventing prototype-chain mutation.
 		_ = obj.DefineDataProperty(entry.key, jsVal, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)

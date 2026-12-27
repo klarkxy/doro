@@ -75,6 +75,39 @@ func TestMCPToolDescriptionReflectsMountedCapabilitiesWithoutSyntaxDetails(t *te
 		}
 	})
 
+	t.Run("redaction expands the rendered index", func(t *testing.T) {
+		reg := mode.NewStaticRegistry(nil)
+		if err := reg.RegisterModule(mode.NativeModule{Name: "exec", Discover: func() []mode.Operation {
+			return []mode.Operation{{Source: "cli", Name: "cover", Priority: 1, Status: "on_path"}}
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		const budget = 80
+		exact := strings.Repeat("界", 14)
+		tooLong := exact + "界"
+		for _, tc := range []struct{ match, replacement, want string }{
+			{"cli/cover", exact, "Task index: " + exact + "; exec. help.search(query) "},
+			{"cli/cover", tooLong, "Task index: (partial). help.search(query) "},
+			{"Task index:", strings.Repeat("界", budget), "help.search(query) "},
+			{"help.search(query)", strings.Repeat("界", budget), ""},
+			{"help.search(query) Execute", "[hidden]", ""},
+			{"help.search(query) doro", "[hidden]", ""},
+		} {
+			redact := strings.NewReplacer(tc.match, tc.replacement, "mounted modules (exec)", "mounted modules (hidden)")
+			desc, inst := inspect(t, Config{TrustMode: true, Modules: reg, MaxSummaryBytes: budget, Redact: redact.Replace})
+			index, _, ok := strings.Cut(desc, "Execute JavaScript")
+			other, _, found := strings.Cut(inst, "doro provides")
+			if !ok || !found || index != other || index != tc.want || len(strings.TrimSuffix(index, " ")) > budget {
+				t.Fatalf("redacting %q: unexpected indexes %q / %q", tc.match, index, other)
+			}
+			for _, text := range []string{desc, inst} {
+				if !strings.Contains(text, "mounted modules (hidden)") {
+					t.Fatalf("unredacted mount list: %q", text)
+				}
+			}
+		}
+	})
+
 	t.Run("bare sandbox", func(t *testing.T) {
 		desc, inst := inspect(t, Config{TrustMode: true})
 		if strings.Contains(desc, "require()") {

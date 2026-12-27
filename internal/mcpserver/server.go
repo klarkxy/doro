@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/host"
@@ -459,11 +460,7 @@ func New(cfg Config) (*Server, error) {
 	} else {
 		summary = preset.CapabilitySummaryWithBudget(reg, redact, cfg.MaxSummaryBytes)
 	}
-	if summary != "" {
-		toolDesc = summary + " " + toolDesc
-		serverInstructions = summary + " " + serverInstructions
-	}
-	toolDesc, serverInstructions = redact(toolDesc), redact(serverInstructions)
+	toolDesc, serverInstructions = redactMCPDescriptions(toolDesc, serverInstructions, summary, cfg.MaxSummaryBytes, redact)
 
 	s.mcpServer = mcp.NewServer(&mcp.Implementation{
 		Name:    "doro",
@@ -484,6 +481,26 @@ func New(cfg Config) (*Server, error) {
 	}, s.handleRunCode)
 
 	return s, nil
+}
+
+// Redact whole messages so matches can span generated labels or the join
+// with the body. Publish only a common, bounded prefix, never a cut identifier.
+func redactMCPDescriptions(description, instructions, summary string, budget int, redact func(string) string) (string, string) {
+	desc, inst := redact(description), redact(instructions)
+	if summary == "" {
+		return desc, inst
+	}
+	for _, candidate := range []string{summary, "Task index: (partial). help.search(query)", "help.search(query)"} {
+		tool := redact(candidate + " " + description)
+		index, ok := strings.CutSuffix(tool, " "+desc)
+		if !ok || index == "" || len(index) > budget || !utf8.ValidString(index) {
+			continue
+		}
+		if server := redact(candidate + " " + instructions); server == index+" "+inst {
+			return tool, server
+		}
+	}
+	return desc, inst
 }
 
 func describeMCPCapabilities(reg mode.ModuleRegistry, hasModulesDir bool, virtualModules, presets, mcpServerNames []string) (toolDesc, serverInstructions string) {

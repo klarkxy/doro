@@ -669,7 +669,7 @@ func TestCommonJS_CanceledScopeStopsNamedHelp(t *testing.T) {
 		t.Fatal(err)
 	}
 	scope := &evalScope{scopeID: 1, ctx: t.Context()}
-	r := &Runtime{loop: &EventLoop{execScope: 1}, scopes: map[int64]*evalScope{1: scope}}
+	r := &Runtime{loop: &EventLoop{execScope: asyncScope{id: 1}}, scopes: map[int64]*evalScope{1: scope}}
 	m := newModuleLoader(r, reg, modules.Limits{}, reg.ListAvailable())
 	if m.visibleKind("target") != "native" {
 		t.Fatal("missing active module")

@@ -24,7 +24,7 @@ func TestCatalogClippedKeywordOwnsBoundedStorage(t *testing.T) {
 
 func TestCatalogExportRedactionStopsOnCancel(t *testing.T) {
 	scope := &evalScope{}
-	r := &Runtime{loop: &EventLoop{execScope: 1}, scopes: map[int64]*evalScope{1: scope}}
+	r := &Runtime{loop: &EventLoop{execScope: asyncScope{id: 1}}, scopes: map[int64]*evalScope{1: scope}}
 	calls := 0
 	r.redact = func(key string) string { calls++; scope.aborted.Store(true); return key }
 	r.publicExportNames(&modules.NativeModule{Exports: map[string]any{"a": 1, "b": 2, "c": 3}})

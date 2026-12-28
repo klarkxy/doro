@@ -249,18 +249,23 @@ func (w *Window) describe(i *Inspection, c windowCatalog, live mode.LiveSnapshot
 	}
 
 	// Window bootstrap defines these frozen, non-configurable facades.
+	// Rely on live own descriptors captured in live.Globals so late-attached
+	// HostBridge VMs or deleted properties are reflected accurately.
 	host := func(obj, key, summary string) {
 		if _, ok := mode.VisibleCapabilityID(obj, mode.Operation{Source: "function", Name: key}, c.redact); ok {
 			add(obj, key, summary)
 		}
 	}
-	if _, attached := globals["session"]; attached {
+	if sessionMethods, attached := globals["session"]; attached {
 		add("", "session", "当前窗口")
 		for _, key := range []string{"status", "history", "show", "set", "reset", "close", "archive", "restore", "save"} {
 			if key == "save" && w.cfg.SaveFileFunc == nil {
 				continue
 			}
 			if (key == "archive" || key == "restore") && w.cfg.HostSessionControl == nil {
+				continue
+			}
+			if !slices.Contains(sessionMethods, key) {
 				continue
 			}
 			desc, _ := windowSessionHelp(key)
@@ -270,23 +275,40 @@ func (w *Window) describe(i *Inspection, c windowCatalog, live mode.LiveSnapshot
 			host("session", key, desc)
 		}
 	}
-	if w.doro != nil {
+	if doroMethods, attached := globals["doro"]; w.doro != nil && attached {
 		add("", "doro", "当前 Agent")
-		host("doro", "name", "string")
-		host("doro", "ask", "await doro.ask(question)")
-		host("doro", "set", "doro.set({model})")
-		for _, key := range []string{"status", "compact", "forget"} {
-			host("doro", key, "doro."+key+"()")
+		if slices.Contains(doroMethods, "name") {
+			host("doro", "name", "string")
+		}
+		for _, pair := range [][2]string{
+			{"ask", "await doro.ask(question)"},
+			{"set", "doro.set({model})"},
+			{"status", "doro.status()"},
+			{"compact", "doro.compact()"},
+			{"forget", "doro.forget()"},
+		} {
+			if slices.Contains(doroMethods, pair[0]) {
+				host("doro", pair[0], pair[1])
+			}
 		}
 	}
-	add("", "user", "当前用户")
-	host("user", "name", "string")
-	host("user", "status", "user.status()")
-	host("user", "ask", "await user.ask(question, opts?)")
+	if userMethods, attached := globals["user"]; attached {
+		add("", "user", "当前用户")
+		if slices.Contains(userMethods, "name") {
+			host("user", "name", "string")
+		}
+		if slices.Contains(userMethods, "status") {
+			host("user", "status", "user.status()")
+		}
+		if slices.Contains(userMethods, "ask") {
+			host("user", "ask", "await user.ask(question, opts?)")
+		}
+	}
 
 	// Only advertised modules and still-bound startup identities qualify.
 	// Never load CommonJS, execute Discover or scan a package directory.
 	seen := map[string]bool{}
+	seenGlobalShortcuts := map[string]bool{}
 	for _, m := range c.entries {
 		if len(i.Modules) >= 256 {
 			i.Partial = true
@@ -299,6 +321,26 @@ func (w *Window) describe(i *Inspection, c windowCatalog, live mode.LiveSnapshot
 		if _, mounted := globals["require"]; mounted && c.visibleText("require") {
 			i.Modules = append(i.Modules, m.Name)
 		}
+		// Surface live global shortcuts (pwd/cd/glob) even if globalThis.coding/readonly was replaced.
+		if m.Kind == "native" && (m.Name == "coding" || m.Name == "readonly") && slices.Contains(c.native, m.Name) {
+			for _, k := range []string{"glob", "pwd", "cd"} {
+				if seenGlobalShortcuts[k] {
+					continue
+				}
+				if _, mounted := globals[k]; mounted {
+					desc := live.Signatures[m.Name][k]
+					if desc == "" {
+						desc = k + "()"
+					}
+					if c.visibleText(k) {
+						if _, ok := mode.VisibleCapabilityID(m.Name, mode.Operation{Source: "function", Name: k}, c.redact); ok {
+							add("", k, desc)
+							seenGlobalShortcuts[k] = true
+						}
+					}
+				}
+			}
+		}
 		methods, bound := globals[m.Name]
 		if !bound {
 			continue
@@ -310,10 +352,12 @@ func (w *Window) describe(i *Inspection, c windowCatalog, live mode.LiveSnapshot
 			add("", m.Name, "require("+strconv.Quote(m.Name)+")")
 			for _, k := range methods {
 				desc := ""
-				if m.Help != nil {
+				if sig, ok := live.Signatures[m.Name][k]; ok && sig != "" {
+					desc = sig
+				} else if m.Help != nil {
 					desc = m.Help.Members[k]
 				}
-				if m.Name == "process" {
+				if desc == "" && m.Name == "process" {
 					switch k {
 					case "cwd":
 						desc = "process.cwd() -> string"
@@ -343,9 +387,10 @@ func (w *Window) describe(i *Inspection, c windowCatalog, live mode.LiveSnapshot
 				continue
 			}
 			add(m.Name, k, desc)
-			if (m.Name == "coding" || m.Name == "readonly") && (k == "glob" || k == "pwd" || k == "cd") {
+			if (m.Name == "coding" || m.Name == "readonly") && (k == "glob" || k == "pwd" || k == "cd") && !seenGlobalShortcuts[k] {
 				if _, mounted := globals[k]; mounted {
 					add("", k, desc)
+					seenGlobalShortcuts[k] = true
 				}
 			}
 		}

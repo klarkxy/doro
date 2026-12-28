@@ -642,9 +642,12 @@ func (a *workspace) dispatchPluginCommand(pl *plugins.Plugin, cmd plugins.Comman
 
 // insertPluginDraft appends a safe template into the active sheet's draft without ever submitting it.
 func (a *workspace) insertPluginDraft(target, snippet string) error {
-	p := a.active()
-	if a.closed.Load() || p.run.Peek() != nil || p.ended.Peek() {
+	p := a.activeOrNil()
+	if a.closed.Load() || p == nil || p.run.Peek() != nil || p.ended.Peek() {
 		return nil
+	}
+	if p.state.Peek() != stateHot || p.win == nil {
+		return errors.New("当前窗口已归档，请先重新打开窗口后再插入草稿")
 	}
 	if st := p.editors[p.draft]; st != nil && st.Composing() {
 		return nil

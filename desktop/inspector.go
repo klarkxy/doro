@@ -179,6 +179,12 @@ func (a *workspace) insertReference(p *sheet, view *snapshot, name string) {
 	if p.ai.Peek() {
 		return
 	}
+	if p.pos < len(p.history) && p.draft.String() == p.history[p.pos] {
+		p.draft.Set(p.saved)
+		if st := p.editors[p.draft]; st != nil {
+			st.Select(p.draft.Len(), p.draft.Len())
+		}
+	}
 	p.pos = len(p.history)
 	if st := p.editors[p.draft]; st != nil {
 		st.Insert(name)

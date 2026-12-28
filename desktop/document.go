@@ -15,6 +15,7 @@ import (
 // expose FollowEnd, HoldPlace or ScrollToEnd. Keep those controls here.
 func (a *workspace) document(p *sheet) {
 	ui.Column().Selectable().Style(flex, s.Width(s.Fill)).Hidden(func() bool { return a.current.Get() != p.id }).Children(func() {
+		a.inlineRecoveryBanner(p)
 		p.list = ui.List(p.rows, func(r *row) int { return r.id }, func(r *row, _ ui.ListRow) {
 			ui.Column().Style(s.Width(s.Fill), s.Padding(0, 18)).Children(func() {
 				switch r.kind {
@@ -217,6 +218,11 @@ func (a *workspace) prompt(p *sheet, r *row) {
 							a.openInspector()
 						}
 						return true
+					case ev.Key == ui.KeyK && ev.Mods == ui.Cmd:
+						if !ev.Repeat {
+							a.focusSearch()
+						}
+						return true
 					case ev.Key == ui.KeySlash && ev.Mods == ui.Cmd:
 						if !ev.Repeat {
 							p.toggleMode()
@@ -266,7 +272,7 @@ func (a *workspace) prompt(p *sheet, r *row) {
 					return false
 				}
 				p.field = editor.View(st).Style(s.Width(s.Fill), s.MinHeight(26))
-				if !a.picker.Peek() && !a.drawer.Peek() && !a.inspector.Peek() {
+				if !a.picker.Peek() && !a.drawer.Peek() && !a.inspector.Peek() && !a.addProjectOpen.Peek() && !a.renameOpen.Peek() && !a.isSearchFocused() {
 					if a.current.Peek() == p.id {
 						p.field.AutoFocus(ui.FocusOptions{PreventScroll: true})
 					}

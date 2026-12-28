@@ -128,65 +128,100 @@ func (r *Runtime) inspectBindingsOnLoop(vm *moejs.Runtime, opts SnapshotOptions)
 		if r.closed.Load() || r.loop.IsClosing() {
 			return nil, ErrRuntimeClosed
 		}
-		snap := r.snapshotSlotOnLoop(context.Background(), vm, s, opts, &totalUsed, nil, nil)
+		snap := r.snapshotSlotOnLoop(context.Background(), vm, s, opts, &totalUsed, nil, nil, nil)
 		out = append(out, snap)
 	}
 	return out, nil
 }
 
 func (r *Runtime) snapshotTypeSummary(vm *moejs.Runtime, v moejs.Value) string {
+	summary, _ := r.snapshotTypeSummaryBudget(vm, v, nil, nil, nil)
+	return summary
+}
+
+func (r *Runtime) snapshotTypeSummaryBudget(vm *moejs.Runtime, v moejs.Value, ctx context.Context, remainingKeys *int, keyCache map[*moejs.Object]int) (string, *moejs.Object) {
 	switch v.Type() {
 	case moejsengine.TypeUndefined, moejsengine.TypeHole:
-		return "undefined"
+		return "undefined", nil
 	case moejsengine.TypeNull:
-		return "null"
+		return "null", nil
 	case moejsengine.TypeBigInt:
-		return "bigint"
+		return "bigint", nil
 	case moejsengine.TypeSymbol:
-		return "symbol"
+		return "symbol", nil
 	case moejsengine.TypeString:
-		return "string"
+		return "string", nil
 	case moejsengine.TypeNumber:
-		return "number"
+		return "number", nil
 	case moejsengine.TypeBoolean:
-		return "boolean"
+		return "boolean", nil
 	case moejsengine.TypeObject:
 		obj := v.AsObject()
 		if isJSProxy(obj) {
-			return "proxy"
+			return "proxy", nil
 		}
 		if obj.IsCallable() {
 			if r.isHostHandle(obj) {
-				return "host_function"
+				return "host_function", nil
 			}
-			return "function"
+			return "function", nil
 		}
 		switch obj.Class() {
 		case moejsengine.ClassPromise:
-			return "promise"
+			return "promise", nil
 		case moejsengine.ClassArray:
 			if n, ok := r.safeArrayLength(vm, obj); ok {
-				return fmt.Sprintf("array(%d)", n)
+				return fmt.Sprintf("array(%d)", n), nil
 			}
-			return "array"
+			return "array", nil
 		case moejsengine.ClassObject:
-			if _, total, ok := r.safeOwnPropKeys(vm, obj, 1); ok {
-				return fmt.Sprintf("object(%d keys)", total)
+			if keyCache != nil {
+				if cached, ok := keyCache[obj]; ok {
+					return fmt.Sprintf("object(%d keys)", cached), nil
+				}
 			}
-			return "object"
+			if remainingKeys != nil {
+				if isJSProxy(obj) || (ctx != nil && ctx.Err() != nil) || *remainingKeys <= 0 {
+					if *remainingKeys <= 0 {
+						*remainingKeys = -1
+					}
+					return "object", nil
+				}
+				keys := obj.OwnPropertyKeys()
+				if len(keys) > *remainingKeys {
+					*remainingKeys = -1
+					return "object", nil
+				}
+				*remainingKeys -= len(keys)
+				total := 0
+				for _, k := range keys {
+					if !k.IsSymbol() && !k.IsPrivate() {
+						total++
+					}
+				}
+				if keyCache != nil {
+					keyCache[obj] = total
+				}
+				return fmt.Sprintf("object(%d keys)", total), obj
+			}
+			if _, total, ok := r.safeOwnPropKeys(vm, obj, 1); ok {
+				return fmt.Sprintf("object(%d keys)", total), nil
+			}
+			return "object", nil
 		default:
-			return strings.ToLower(obj.ClassName())
+			return strings.ToLower(obj.ClassName()), nil
 		}
 	default:
-		return "unknown"
+		return "unknown", nil
 	}
 }
 
-func (r *Runtime) snapshotSlotOnLoop(ctx context.Context, vm *moejs.Runtime, s slotEntry, opts SnapshotOptions, totalUsed *int, previews map[string][]byte, remainingKeys *int) BindingSnapshot {
+func (r *Runtime) snapshotSlotOnLoop(ctx context.Context, vm *moejs.Runtime, s slotEntry, opts SnapshotOptions, totalUsed *int, previews map[string][]byte, remainingKeys *int, keyCache map[*moejs.Object]int) BindingSnapshot {
+	summary, precharged := r.snapshotTypeSummaryBudget(vm, s.value, ctx, remainingKeys, keyCache)
 	base := BindingSnapshot{
 		Name:        s.name,
 		IsConst:     s.isConst,
-		TypeSummary: r.snapshotTypeSummary(vm, s.value),
+		TypeSummary: summary,
 	}
 
 	if !isValidJSIdentifier(s.name) {
@@ -214,6 +249,7 @@ func (r *Runtime) snapshotSlotOnLoop(ctx context.Context, vm *moejs.Runtime, s s
 		ctx:           ctx,
 		live:          previews != nil,
 		remainingKeys: remainingKeys,
+		prechargedObj: precharged,
 		rt:            r,
 		vm:            vm,
 		maxBytes:      min(varBudget, remaining),
@@ -258,6 +294,7 @@ type snapshotConvertState struct {
 	ctx           context.Context
 	live          bool
 	remainingKeys *int
+	prechargedObj *moejs.Object
 	preview       string
 	rt            *Runtime
 	vm            *moejs.Runtime
@@ -473,7 +510,7 @@ func (s *snapshotConvertState) convertObject(obj *moejs.Object, depth int) (any,
 		// Bound own-key materialization by a hard inspection cap so objects with many
 		// non-enumerable keys still inspect accurately while huge adversarial objects
 		// cannot stall the EventLoop or cause unbounded allocations.
-		if s.live && *s.remainingKeys <= 0 {
+		if s.live && obj != s.prechargedObj && *s.remainingKeys <= 0 {
 			return nil, "inspection_budget"
 		}
 		names, total, ok := s.rt.readOwnPropKeys(s.vm, obj, maxInspectOwnKeys, false, s)
@@ -494,13 +531,8 @@ func (s *snapshotConvertState) convertObject(obj *moejs.Object, depth int) (any,
 			if s.live && s.ctx.Err() != nil {
 				return nil, "canceled"
 			}
-			k := key.name
 			info := s.rt.safeOwnPropDescKey(realm.KeyFromString(key.raw), obj)
-			if info.enumerable && hasLoneSurrogate(key.raw, k) {
-				return nil, "lone_surrogate"
-			}
-			// A known non-enumerable property is outside the snapshot even
-			// when inspecting its value would be unsafe.
+			// Skip non-enumerable properties BEFORE decoding potentially huge non-ASCII keys.
 			if info.exists && !info.enumerable {
 				continue
 			}
@@ -510,12 +542,26 @@ func (s *snapshotConvertState) convertObject(obj *moejs.Object, depth int) (any,
 			if !info.exists {
 				continue
 			}
+			if !s.live && info.enumerable && hasLoneSurrogate(key.raw, key.name) {
+				return nil, "lone_surrogate"
+			}
 			if info.isAccessor {
 				return nil, "accessor_property"
 			}
 			sep := 1
 			if written > 0 {
 				sep++
+			}
+			k := key.name
+			if k == "" && key.raw != nil {
+				fitted, fits := fitJSString(key.raw, s.varCap-s.usedBytes-2-sep)
+				if !fits {
+					return nil, "var_size_exceeded"
+				}
+				k = fitted
+			}
+			if info.enumerable && hasLoneSurrogate(key.raw, k) {
+				return nil, "lone_surrogate"
 			}
 			if r := s.addBytes(len(k) + 2 + sep); r != "" {
 				return nil, r

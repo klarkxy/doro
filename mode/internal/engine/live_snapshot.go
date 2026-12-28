@@ -108,6 +108,33 @@ func (r *Runtime) liveNames(ctx context.Context, vm *moejs.Runtime, out *LiveSna
 		slices.Sort(methods)
 		out.Globals[name] = methods
 	}
+	// Probe only the fixed window-facade member names via O(1) descriptor
+	// lookups so custom user objects (e.g. a large unmounted globalThis.doro)
+	// never trigger unbounded key enumeration, and merge with any startup list.
+	facadeKeys := map[string][]string{
+		"session": {"status", "history", "show", "set", "reset", "close", "archive", "restore", "save"},
+		"user":    {"name", "status", "ask"},
+		"doro":    {"name", "ask", "set", "status", "compact", "forget"},
+	}
+	for _, name := range []string{"session", "user", "doro"} {
+		prop := r.safeOwnPropDesc(vm, global, name)
+		if !prop.exists || prop.isAccessor || !prop.value.IsObject() || isJSProxy(prop.value.AsObject()) {
+			continue
+		}
+		obj := prop.value.AsObject()
+		methods := slices.Clone(out.Globals[name])
+		for _, key := range facadeKeys[name] {
+			if slices.Contains(methods, key) {
+				continue
+			}
+			member := r.safeOwnPropDesc(vm, obj, key)
+			if member.exists && !member.isAccessor {
+				methods = append(methods, key)
+			}
+		}
+		slices.Sort(methods)
+		out.Globals[name] = methods
+	}
 	for _, binding := range r.recentBindings {
 		prop := r.safeOwnPropDesc(vm, global, binding.name)
 		if prop.exists && !prop.isAccessor && prop.readErr == nil && binding.identity == resultKey(prop.value) {
@@ -156,12 +183,13 @@ func (r *Runtime) InspectLive(ctx context.Context, opts SnapshotOptions) (LiveSn
 		// Charge descriptor work separately from the byte cap. A large
 		// non-enumerable object can be very cheap to serialize repeatedly.
 		remainingKeys := maxInspectOwnKeys
+		keyCache := make(map[*moejs.Object]int)
 		for _, s := range slots {
 			if ctx.Err() != nil || r.closed.Load() {
 				return
 			}
-			item := r.snapshotSlotOnLoop(ctx, vm, s, opts, &total, out.Previews, &remainingKeys)
-			if item.UnarchivedReason == "inspection_budget" {
+			item := r.snapshotSlotOnLoop(ctx, vm, s, opts, &total, out.Previews, &remainingKeys, keyCache)
+			if item.UnarchivedReason == "inspection_budget" || remainingKeys < 0 {
 				out.Partial = true
 			}
 			out.Bindings = append(out.Bindings, item)

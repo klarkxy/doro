@@ -19,6 +19,7 @@ import (
 
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/console"
+	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/window"
 	"github.com/klarkxy/doro/mode"
 )
@@ -27,15 +28,33 @@ import (
 // to that thread, always addressed to the sheet that started the evaluation.
 type workspace struct {
 	open                        openWindow
+	archiveStore                host.ArchiveStore
 	panels                      *ui.Signal[[]*panel]
 	panel                       *ui.Signal[*panel]
 	variables                   *panel
 	preview                     *previewHost
 	plugins                     *pluginHost
-	dir, path                   string
+	dir, path, statePath        string
 	c                           *ui.Context
+	projects                    *ui.Signal[[]*projectRecord]
+	selectedProject             *ui.Signal[string]
 	current                     *ui.Signal[string]
 	sheets                      *ui.Signal[[]*sheet]
+	searchQuery                 *ui.Signal[string]
+	searchScope                 *ui.Signal[string]
+	searchFieldWide             ui.Element
+	searchFieldNarrow           ui.Element
+	searchRev                   *ui.Signal[int]
+	ownedWindows                map[string]bool
+	removedWindows              map[string]bool
+	removedProjects             map[string]bool
+	addProjectOpen              *ui.Signal[bool]
+	addProjectInput             *ui.Signal[string]
+	addProjectErr               *ui.Signal[string]
+	renameOpen                  *ui.Signal[bool]
+	renameTargetID              string
+	renameInput                 *ui.Signal[string]
+	renameErr                   *ui.Signal[string]
 	left, right                 *ui.Signal[bool]
 	leftWidth, rightWidth, zoom *ui.Signal[float32]
 	font                        *ui.Signal[int]
@@ -43,6 +62,8 @@ type workspace struct {
 	errorText                   *ui.Signal[string]
 	picker                      *ui.Signal[bool]
 	closed                      atomic.Bool
+	restoringState              bool
+	stateReadOnly               bool
 	next                        int
 }
 
@@ -90,14 +111,44 @@ func saveLayout(path string, l layout) error {
 	return os.Rename(f.Name(), path)
 }
 
+type workspaceOptions struct {
+	Boundary *capabilityBoundary
+}
+
 func newWorkspace(dir, path string) (*workspace, error) {
 	return workspaceWith(dir, path, standalone)
 }
+
 func workspaceWith(dir, path string, open openWindow) (*workspace, error) {
+	return workspaceWithOptions(dir, path, open, workspaceOptions{})
+}
+
+func workspaceWithOptions(dir, path string, open openWindow, opts workspaceOptions) (*workspace, error) {
 	l := loadLayout(path)
-	a := &workspace{dir: dir, path: path, open: open,
+	var store host.ArchiveStore
+	if dirPath := archiveStoreDir(path); dirPath != "" {
+		cfg := host.DefaultFileArchiveStoreConfig()
+		cfg.Dir = dirPath
+		fs, err := host.NewFileArchiveStore(cfg)
+		if err != nil {
+			return nil, err
+		}
+		store = fs
+	} else {
+		store = newMemArchiveStore()
+	}
+
+	canonDir := canonicalProjectDir(dir)
+	a := &workspace{
+		dir: canonDir, path: path, statePath: workspaceStatePath(path),
+		open: open, archiveStore: store,
 		panels: ui.NewSignalFunc([]*panel{}, nil), panel: ui.NewSignal[*panel](nil),
+		projects: ui.NewSignalFunc([]*projectRecord{}, nil), selectedProject: ui.NewSignal(""),
 		sheets: ui.NewSignalFunc([]*sheet{}, nil), current: ui.NewSignal(""),
+		searchQuery: ui.NewSignal(""), searchScope: ui.NewSignal(searchScopeProject), searchRev: ui.NewSignal(0),
+		ownedWindows: make(map[string]bool), removedWindows: make(map[string]bool), removedProjects: make(map[string]bool),
+		addProjectOpen: ui.NewSignal(false), addProjectInput: ui.NewSignal(""), addProjectErr: ui.NewSignal(""),
+		renameOpen: ui.NewSignal(false), renameInput: ui.NewSignal(""), renameErr: ui.NewSignal(""),
 		left: ui.NewSignal(l.Left), right: ui.NewSignal(l.Right),
 		leftWidth: ui.NewSignal(l.LeftWidth), rightWidth: ui.NewSignal(l.RightWidth),
 		font: ui.NewSignal(l.Font), zoom: ui.NewSignal(l.Zoom),
@@ -107,12 +158,199 @@ func workspaceWith(dir, path string, open openWindow) (*workspace, error) {
 	if _, err := a.registerPanel(a.variables); err != nil {
 		return nil, err
 	}
+	a.hydrateOrInit(canonDir, opts.Boundary)
 	a.initPreview()
 	a.initPlugins()
-	if err := a.addSheet(); err != nil {
-		return nil, err
+	if len(a.sheets.Peek()) == 0 {
+		if err := a.addSheet(); err != nil {
+			return nil, err
+		}
 	}
 	return a, nil
+}
+
+func (a *workspace) probeProjectBoundary(dir string) (capabilityBoundary, bool) {
+	if a.open == nil || strings.TrimSpace(dir) == "" {
+		return capabilityBoundary{}, false
+	}
+	probe := &sheet{
+		project:   canonicalProjectDir(dir),
+		probeOnly: true,
+	}
+	if err := a.open(a, probe); err != nil {
+		return capabilityBoundary{}, false
+	}
+	if probe.boundary.PrimaryWorkDir == "" {
+		return capabilityBoundary{}, false
+	}
+	return probe.boundary.normalize(), true
+}
+
+func (a *workspace) hydrateOrInit(initialDir string, boundaryOverride *capabilityBoundary) {
+	a.restoringState = true
+	defer func() { a.restoringState = false }()
+
+	var initialProj *projectRecord
+	if initialDir != "" {
+		b := boundaryOverride
+		regDir := initialDir
+		if b == nil {
+			if probed, ok := a.probeProjectBoundary(initialDir); ok {
+				b = &probed
+				if probed.PrimaryWorkDir != "" {
+					regDir = probed.PrimaryWorkDir
+				}
+			}
+		} else if b.PrimaryWorkDir != "" {
+			regDir = b.PrimaryWorkDir
+		}
+		initialProj = a.ensureProject(regDir, b)
+		a.dir = initialProj.Dir
+	}
+
+	var persisted *persistedWorkspaceState
+	var loadErr error
+	var corruptBackedUp bool
+	if a.statePath != "" {
+		lockErr := withWorkspaceLock(a.statePath, func() error {
+			persisted, loadErr = loadWorkspaceState(a.statePath)
+			if loadErr != nil && errors.Is(loadErr, errCorruptWorkspaceState) {
+				if renErr := os.Rename(a.statePath, fmt.Sprintf("%s.corrupt-%d", a.statePath, time.Now().UnixNano())); renErr == nil {
+					corruptBackedUp = true
+				}
+			}
+			return nil
+		})
+		if lockErr != nil && loadErr == nil {
+			loadErr = lockErr
+		}
+	}
+	if loadErr != nil {
+		if corruptBackedUp {
+			a.errorText.Set("工作区索引文件损坏，已备份旧文件并以全新状态启动。")
+		} else if errors.Is(loadErr, errUnsupportedWorkspaceState) {
+			a.stateReadOnly = true
+			a.errorText.Set("工作区索引版本不兼容，已以只读模式启动，未覆盖原文件。")
+		} else {
+			a.stateReadOnly = true
+			a.errorText.Set("读取工作区索引失败，已以只读模式启动，未覆盖原文件。")
+		}
+		if initialProj != nil {
+			a.selectedProject.Set(initialProj.ID)
+		}
+		return
+	}
+	if persisted == nil {
+		if initialProj != nil {
+			a.selectedProject.Set(initialProj.ID)
+		}
+		return
+	}
+	if persisted.NextSeq > a.next {
+		a.next = persisted.NextSeq
+	}
+	for _, pp := range persisted.Projects {
+		if strings.TrimSpace(pp.Dir) == "" {
+			continue
+		}
+		b := pp.Boundary.normalize()
+		if initialProj != nil && projectIDForDir(pp.Dir) == initialProj.ID && boundaryOverride != nil {
+			b = boundaryOverride.normalize()
+		} else if probed, ok := a.probeProjectBoundary(pp.Dir); ok {
+			b = probed
+		}
+		a.ensureProject(pp.Dir, &b)
+	}
+	if initialProj != nil && boundaryOverride != nil {
+		initialProj.Boundary = boundaryOverride.normalize()
+	}
+
+	authorized := a.authorizedProjectSet()
+	var restored []*sheet
+	for _, pw := range persisted.Windows {
+		proj, ok := authorized[pw.ProjectID]
+		if !ok || strings.TrimSpace(pw.ID) == "" {
+			continue
+		}
+		// Previously hot windows were archived on graceful shutdown (or lost their
+		// process VM on crash), so after restart they resume explicitly as ARCHIVED.
+		st := pw.State
+		if st == stateHot || st == "" {
+			st = stateArchived
+		}
+		var loadedHistory []host.TurnRecord
+		pwBoundary := pw.Boundary.normalize()
+		expectedKey := host.SessionKey{Namespace: pwBoundary.namespace(), Name: pw.ID}
+		identityCorrupt := (pw.SessionKey.Name != "" && pw.SessionKey.Normalize() != expectedKey) ||
+			(pw.BoundaryFingerprint != "" && pw.BoundaryFingerprint != pwBoundary.fingerprint())
+		if st == stateArchived && a.archiveStore != nil && !identityCorrupt &&
+			pwBoundary.fingerprint() == proj.Boundary.normalize().fingerprint() {
+			// Only load persisted archive details when identity & capability boundary match.
+			if loaded, loadErr := a.archiveStore.Load(context.Background(), expectedKey); loadErr == nil && loaded != nil {
+				pw.Bindings = loaded.Archive.Bindings
+				pw.FilteredEnvKeys = loaded.Archive.FilteredEnvKeys
+				loadedHistory = loaded.History
+				if !loaded.Archive.ArchivedAt.IsZero() {
+					pw.ArchivedAt = loaded.Archive.ArchivedAt
+				}
+				if loaded.Archive.Reason != "" {
+					pw.ArchiveReason = loaded.Archive.Reason
+				}
+				if loaded.VMGeneration > 0 {
+					pw.VMGeneration = loaded.VMGeneration
+				}
+				if loaded.CWD != "" {
+					pw.CWD = loaded.CWD
+				}
+			} else if loadErr == nil && loaded == nil {
+				// Archive expired or missing on disk: clear stale cached bindings.
+				pw.Bindings = nil
+				pw.FilteredEnvKeys = nil
+			}
+		}
+		s := newSheetShell(pw.ID, proj, pw.Title, pw.TitleSource, st)
+		s.sessionKey = pw.SessionKey
+		if s.sessionKey.Name == "" {
+			s.sessionKey = expectedKey
+		}
+		s.boundary = pwBoundary
+		s.identityCorrupt = identityCorrupt
+		if pw.CWD != "" {
+			s.cwd.Set(pw.CWD)
+		}
+		if pw.VMGeneration > 0 {
+			s.generation.Set(pw.VMGeneration)
+		}
+		s.totalTurns = pw.TurnCount
+		s.lastActiveAt = pw.LastActiveAt
+		s.archivedAt = pw.ArchivedAt
+		s.archiveReason = pw.ArchiveReason
+		s.archiveSaveFailed = pw.ArchiveSaveFailed
+		s.archivedBindings = slices.Clone(pw.Bindings)
+		s.filteredEnvKeys = slices.Clone(pw.FilteredEnvKeys)
+		s.archivedHistory = slices.Clone(loadedHistory)
+		s.ended.Set(st == stateClosed)
+		s.live.Set(false)
+		if st == stateArchived {
+			a.refreshArchiveBoundary(s, proj.Boundary)
+		}
+		restored = append(restored, s)
+	}
+	a.sheets.Set(restored)
+
+	if persisted.SelectedProject != "" && a.projectByID(persisted.SelectedProject) != nil {
+		a.selectedProject.Set(persisted.SelectedProject)
+	} else if initialProj != nil {
+		a.selectedProject.Set(initialProj.ID)
+	} else if list := a.projects.Peek(); len(list) > 0 {
+		a.selectedProject.Set(list[0].ID)
+	}
+
+	if persisted.ActiveWindowID != "" && a.sheetByID(persisted.ActiveWindowID) != nil {
+		a.current.Set(persisted.ActiveWindowID)
+	} else if len(restored) > 0 {
+		a.current.Set(restored[0].id)
+	}
 }
 
 type row struct {
@@ -132,43 +370,293 @@ type row struct {
 }
 
 type sheet struct {
-	id               string
-	title            *ui.Signal[string]
-	win              *window.Window
-	snapshot         *ui.Signal[*snapshot]
-	historical       *ui.Signal[*row]
-	redact           func(string) string
-	backend          console.WindowBackend
-	release          func()
-	model            *ui.Signal[string]
-	modelRevision    *ui.Signal[int]
-	ai               *ui.Signal[bool]
-	alternate        *editor.Buffer
-	otherHistory     []string
-	otherPos         int
-	otherSaved       string
-	project          string
-	cwd              *ui.Signal[string]
-	lastEnd          *agent.TurnEndEvent
-	answerDisplayed  bool
-	comment          bool
-	waiting          *ui.Signal[*interaction]
-	forms            map[string]*formState
-	pendingFollowups *ui.Signal[[]string]
-	stream           *row
-	editors          map[*editor.Buffer]*editor.State
-	live             *ui.Signal[bool]
-	list             *ui.ListElement[*row, int]
-	rows             *ui.Signal[[]*row]
-	draft            *editor.Buffer
-	field            ui.Element
-	history          []string
-	pos              int
-	saved            string
-	run              *ui.Signal[*execution]
-	number           int
-	generation       *ui.Signal[int]
-	ended            *ui.Signal[bool]
+	id                string
+	projectID         string
+	title             *ui.Signal[string]
+	titleSource       titleSource
+	state             *ui.Signal[windowState]
+	unread            *ui.Signal[int]
+	sessionKey        host.SessionKey
+	boundary          capabilityBoundary
+	boundaryChanged   *ui.Signal[bool]
+	boundaryDiff      []string
+	identityCorrupt   bool
+	wokeFromArchive   bool
+	wokeArchive       *host.ArchiveRecord
+	wokeHistory       []host.TurnRecord
+	reopenCWDNotice   string
+	probeOnly         bool
+	reopening         bool
+	mgr               *host.Manager
+	ctrl              *host.SessionControl
+	sessionLease      *sessionLease
+	archiveHook       func(host.ArchiveReason) (bool, error)
+	closeHook         func() error
+	recovery          *ui.Signal[*archiveRecoveryState]
+	totalTurns        int
+	streamUnread      bool
+	archiveSaveFailed bool
+	lastActiveAt      time.Time
+	archivedAt        time.Time
+	archiveReason     host.ArchiveReason
+	archivedBindings  []host.BindingSummary
+	filteredEnvKeys   []string
+	archivedHistory   []host.TurnRecord
+	win               *window.Window
+	snapshot          *ui.Signal[*snapshot]
+	historical        *ui.Signal[*row]
+	redact            func(string) string
+	backend           console.WindowBackend
+	release           func()
+	model             *ui.Signal[string]
+	modelRevision     *ui.Signal[int]
+	ai                *ui.Signal[bool]
+	alternate         *editor.Buffer
+	otherHistory      []string
+	otherPos          int
+	otherSaved        string
+	project           string
+	cwd               *ui.Signal[string]
+	lastEnd           *agent.TurnEndEvent
+	answerDisplayed   bool
+	comment           bool
+	waiting           *ui.Signal[*interaction]
+	forms             map[string]*formState
+	pendingFollowups  *ui.Signal[[]string]
+	stream            *row
+	editors           map[*editor.Buffer]*editor.State
+	live              *ui.Signal[bool]
+	list              *ui.ListElement[*row, int]
+	rows              *ui.Signal[[]*row]
+	draft             *editor.Buffer
+	field             ui.Element
+	history           []string
+	pos               int
+	saved             string
+	run               *ui.Signal[*execution]
+	number            int
+	generation        *ui.Signal[int]
+	ended             *ui.Signal[bool]
+}
+
+func editorLanguageJS() *editor.Language {
+	return editor.LanguageFor("prompt.js")
+}
+
+func newSheetShell(id string, proj *projectRecord, title string, src titleSource, st windowState) *sheet {
+	dir := ""
+	projID := ""
+	var boundary capabilityBoundary
+	if proj != nil {
+		dir = proj.Dir
+		projID = proj.ID
+		boundary = proj.Boundary.normalize()
+	}
+	if src == "" {
+		src = titleDefault
+	}
+	return &sheet{
+		id:               id,
+		projectID:        projID,
+		project:          dir,
+		title:            ui.NewSignal(title),
+		titleSource:      src,
+		state:            ui.NewSignal(st),
+		unread:           ui.NewSignal(0),
+		boundary:         boundary,
+		boundaryChanged:  ui.NewSignal(false),
+		recovery:         ui.NewSignalFunc[*archiveRecoveryState](nil, nil),
+		editors:          make(map[*editor.Buffer]*editor.State),
+		live:             ui.NewSignal(st == stateHot),
+		model:            ui.NewSignal(""),
+		modelRevision:    ui.NewSignal(0),
+		ai:               ui.NewSignal(false),
+		waiting:          ui.NewSignal[*interaction](nil),
+		forms:            map[string]*formState{},
+		pendingFollowups: ui.NewSignalFunc([]string(nil), slices.Equal),
+		alternate:        editor.NewBuffer(""),
+		cwd:              ui.NewSignal(dir),
+		snapshot:         ui.NewSignal[*snapshot](nil),
+		historical:       ui.NewSignal[*row](nil),
+		rows:             ui.NewSignalFunc([]*row{}, nil),
+		draft:            editor.NewBuffer(""),
+		run:              ui.NewSignal[*execution](nil),
+		generation:       ui.NewSignal(1),
+		ended:            ui.NewSignal(st == stateClosed),
+		lastActiveAt:     time.Now(),
+	}
+}
+
+func (s *sheet) turnCount() int {
+	n := s.totalTurns
+	if local := len(s.history) + len(s.otherHistory); local > n {
+		n = local
+	}
+	if len(s.archivedHistory) > n {
+		n = len(s.archivedHistory)
+	}
+	return n
+}
+
+func (s *sheet) captureArchiveRecord(rec *host.ArchiveRecord, history []host.TurnRecord) {
+	if rec != nil {
+		s.archivedAt = rec.ArchivedAt
+		s.archiveReason = rec.Reason
+		s.archivedBindings = sanitizeBindingSummaries(rec.Bindings, s.redact)
+		s.filteredEnvKeys = slices.Clone(rec.FilteredEnvKeys)
+	}
+	if len(history) > 0 {
+		redactedHist := make([]host.TurnRecord, len(history))
+		for i, h := range history {
+			h.Code = ""
+			if s.redact != nil {
+				h.ResultSummary = s.redact(h.ResultSummary)
+				h.ErrorMessage = s.redact(h.ErrorMessage)
+			}
+			redactedHist[i] = h
+		}
+		s.archivedHistory = redactedHist
+	}
+}
+
+func (s *sheet) captureSnapshotMetadata(snap host.SessionSnapshot) {
+	if snap.VMGeneration > 0 {
+		s.generation.Set(snap.VMGeneration)
+	}
+	if snap.CWD != "" {
+		s.cwd.Set(snap.CWD)
+	}
+	s.captureArchiveRecord(snap.LastArchive, snap.History)
+}
+
+func (s *sheet) releaseLease() {
+	if s.sessionLease != nil {
+		s.sessionLease.Release()
+		s.sessionLease = nil
+	}
+}
+
+func (s *sheet) collectRedactedHistory(gen int, existing []host.TurnRecord) []host.TurnRecord {
+	const maxArchivedHistory = 200
+	if s.win == nil {
+		return slices.Clone(existing)
+	}
+	turns := s.win.Record().History(maxArchivedHistory)
+	if len(turns) == 0 {
+		return slices.Clone(existing)
+	}
+	// window.New rehydrates persisted host history into PublicRecord using each
+	// turn's original TurnSeq. Index prior records by Turn so re-archiving a
+	// reopened window preserves original Turn numbers and VMGeneration values
+	// without duplicating older turns.
+	prevByTurn := make(map[int]host.TurnRecord, len(existing))
+	for _, h := range existing {
+		h.Code = ""
+		if s.redact != nil {
+			h.ResultSummary = s.redact(h.ResultSummary)
+			h.ErrorMessage = s.redact(h.ErrorMessage)
+		}
+		prevByTurn[h.Turn] = h
+	}
+	out := make([]host.TurnRecord, 0, len(turns))
+	for _, t := range turns {
+		turnNum := int(t.TurnSeq)
+		if old, ok := prevByTurn[turnNum]; ok {
+			out = append(out, old)
+			continue
+		}
+		res := t.FoldedResult
+		if res == "" && t.IsCommentOnly {
+			res = t.CommentText
+		}
+		if s.redact != nil {
+			res = s.redact(res)
+		}
+		res = truncateTitleUTF8(sanitizeTitle(res, 0), 240)
+		errMsg := t.ErrorMessage
+		if s.redact != nil {
+			errMsg = s.redact(errMsg)
+		}
+		errMsg = truncateTitleUTF8(sanitizeTitle(errMsg, 0), 240)
+		out = append(out, host.TurnRecord{
+			Turn:          turnNum,
+			VMGeneration:  gen,
+			Participant:   t.Actor,
+			Timestamp:     t.Timestamp,
+			Status:        t.Status,
+			HasResult:     t.HasResult,
+			ResultSummary: res,
+			ErrorMessage:  errMsg,
+		})
+	}
+	if len(out) > maxArchivedHistory {
+		out = out[len(out)-maxArchivedHistory:]
+	}
+	return out
+}
+
+func (s *sheet) archiveAndDetach(reason host.ArchiveReason) (bool, error) {
+	if s.archiveHook != nil {
+		archived, err := s.archiveHook(reason)
+		if !archived {
+			return false, err
+		}
+		s.archiveHook = nil
+		s.closeHook = nil
+		s.backend = nil
+		s.mgr = nil
+		s.ctrl = nil
+		s.releaseLease()
+		return true, err
+	}
+	if s.release != nil {
+		s.release()
+	}
+	s.backend = nil
+	s.mgr = nil
+	s.ctrl = nil
+	s.releaseLease()
+	return true, nil
+}
+
+func (s *sheet) archiveForShutdown() {
+	if s.state.Peek() != stateHot || s.ended.Peek() {
+		return
+	}
+	if e := s.run.Peek(); e != nil {
+		e.cancel()
+		<-e.done
+	}
+	if s.ended.Peek() {
+		_ = s.closeAndPurge()
+		s.state.Set(stateClosed)
+		s.live.Set(false)
+		return
+	}
+	archived, err := s.archiveAndDetach(host.ArchiveReasonHostShutdown)
+	if !archived && s.release != nil {
+		s.release()
+	}
+	s.releaseLease()
+	s.archiveSaveFailed = err != nil
+	s.state.Set(stateArchived)
+	s.live.Set(false)
+}
+
+func (s *sheet) closeAndPurge() error {
+	var err error
+	if s.closeHook != nil {
+		err = s.closeHook()
+		s.closeHook = nil
+		s.archiveHook = nil
+	} else if s.release != nil {
+		s.release()
+	}
+	s.backend = nil
+	s.mgr = nil
+	s.ctrl = nil
+	s.releaseLease()
+	return err
 }
 
 type execution struct {
@@ -179,35 +667,122 @@ type execution struct {
 }
 
 func (a *workspace) addSheet() error {
-	a.next++
-	name := fmt.Sprintf("窗口 %d", a.next)
-	s := &sheet{id: fmt.Sprint(a.next), title: ui.NewSignal(name), editors: make(map[*editor.Buffer]*editor.State), live: ui.NewSignal(true),
-		model: ui.NewSignal(""), modelRevision: ui.NewSignal(0), ai: ui.NewSignal(false),
-		waiting: ui.NewSignal[*interaction](nil), forms: map[string]*formState{},
-		pendingFollowups: ui.NewSignalFunc([]string(nil), slices.Equal), alternate: editor.NewBuffer(""),
-		rows: ui.NewSignalFunc([]*row{}, nil), draft: editor.NewBuffer(""),
-		run: ui.NewSignal[*execution](nil), generation: ui.NewSignal(1), ended: ui.NewSignal(false),
+	projID := a.selectedProject.Peek()
+	if projID == "" {
+		if cur := a.activeOrNil(); cur != nil {
+			projID = cur.projectID
+		}
 	}
-	if err := a.open(a, s); err != nil {
+	if projID == "" {
+		proj := a.ensureProject(a.dir, nil)
+		projID = proj.ID
+	}
+	return a.addSheetInProject(projID)
+}
+
+func (a *workspace) addSheetInProject(projectID string) error {
+	proj := a.projectByID(projectID)
+	if proj == nil {
+		proj = a.ensureProject(a.dir, nil)
+	}
+	a.next++
+	id := newUniqueWindowID()
+	for a.sheetByID(id) != nil {
+		id = newUniqueWindowID()
+	}
+	name := fmt.Sprintf("窗口 %d", a.next)
+	s := newSheetShell(id, proj, name, titleDefault, stateHot)
+	s.sessionKey = host.SessionKey{Namespace: proj.Boundary.namespace(), Name: id}
+	lease, err := tryAcquireSessionLease(archiveStoreDir(a.path), s.sessionKey)
+	if err != nil {
 		return err
 	}
-	if s.project == "" {
-		s.project = a.dir
+	if err := a.open(a, s); err != nil {
+		lease.Release()
+		return err
 	}
-	s.cwd = ui.NewSignal(s.project)
+	if resolvedKey := s.sessionKey.Normalize(); resolvedKey.Name != "" && resolvedKey != (host.SessionKey{Namespace: proj.Boundary.namespace(), Name: id}).Normalize() {
+		lease.Release()
+		lease, err = tryAcquireSessionLease(archiveStoreDir(a.path), resolvedKey)
+		if err != nil {
+			_ = s.closeAndPurge()
+			return err
+		}
+	}
+	s.sessionLease = lease
+	if s.project == "" {
+		s.project = proj.Dir
+	}
+	s.cwd.Set(s.project)
 	s.win.Renderer().LockColorOff()
-	s.snapshot = ui.NewSignal(takeSnapshot(context.Background(), s.win))
-	s.historical = ui.NewSignal[*row](nil)
+	s.snapshot.Set(takeSnapshot(context.Background(), s.win))
 	s.redact = s.win.DisplayRedactor()
 	if s.ai.Peek() {
-		s.alternate.SetLanguage(editor.LanguageFor("prompt.js"))
+		s.alternate.SetLanguage(editorLanguageJS())
 	} else {
-		s.draft.SetLanguage(editor.LanguageFor("prompt.js"))
+		s.draft.SetLanguage(editorLanguageJS())
 	}
 	s.append("prompt", "", "")
-	a.sheets.Set(append(a.sheets.Peek(), s))
+	a.ownedWindows[s.id] = true
+	delete(a.removedWindows, s.id)
+	a.sheets.Set(append(slices.Clone(a.sheets.Peek()), s))
+	a.selectedProject.Set(proj.ID)
+	a.selectWindow(s.id)
+	a.drawer.Set(false)
+	a.persistState()
+	return nil
+}
+
+func (a *workspace) sheetByID(id string) *sheet {
+	for _, s := range a.sheets.Peek() {
+		if s.id == id {
+			return s
+		}
+	}
+	return nil
+}
+
+func (a *workspace) selectWindow(id string) {
+	s := a.sheetByID(id)
+	if s == nil {
+		return
+	}
+	s.unread.Set(0)
+	s.streamUnread = false
+	if s.projectID != "" {
+		a.selectedProject.Set(s.projectID)
+	}
+	if s.state.Peek() == stateArchived {
+		if proj := a.projectByID(s.projectID); proj != nil {
+			a.refreshArchiveBoundary(s, proj.Boundary)
+		} else {
+			s.recovery.Set(a.buildArchiveRecoveryState(s))
+		}
+	}
 	a.current.Set(s.id)
 	a.drawer.Set(false)
+	a.persistState()
+}
+
+func (a *workspace) markUnreadIfInactive(s *sheet) {
+	if s == nil || a.closed.Load() {
+		return
+	}
+	if a.current.Peek() != s.id {
+		s.unread.Update(func(n int) int { return n + 1 })
+	}
+}
+
+func (a *workspace) activeOrNil() *sheet {
+	id := a.current.Peek()
+	for _, s := range a.sheets.Peek() {
+		if s.id == id {
+			return s
+		}
+	}
+	if list := a.sheets.Peek(); len(list) > 0 {
+		return list[0]
+	}
 	return nil
 }
 
@@ -218,6 +793,9 @@ func (a *workspace) active() *sheet {
 			return s
 		}
 	}
+	if list := a.sheets.Get(); len(list) > 0 {
+		return list[0]
+	}
 	panic("active window is missing")
 }
 
@@ -226,12 +804,33 @@ func (a *workspace) close() {
 		return
 	}
 	for _, s := range a.sheets.Peek() {
+		if s.state.Peek() != stateHot {
+			continue
+		}
 		if e := s.run.Peek(); e != nil {
 			e.cancel()
 			<-e.done
 		}
-		s.release()
+		if s.ended.Peek() {
+			_ = s.closeAndPurge()
+			s.state.Set(stateClosed)
+			s.live.Set(false)
+			a.ownedWindows[s.id] = true
+			continue
+		}
+		// Archive live windows cleanly before closing so restart can offer
+		// selective binding restoration without leaving missing/stale archives.
+		archived, err := s.archiveAndDetach(host.ArchiveReasonHostShutdown)
+		if !archived && s.release != nil {
+			s.release()
+		}
+		s.releaseLease()
+		s.archiveSaveFailed = err != nil
+		s.state.Set(stateArchived)
+		s.live.Set(false)
+		a.ownedWindows[s.id] = true
 	}
+	a.persistState()
 	l := layout{a.left.Peek(), a.right.Peek(), a.leftWidth.Peek(), a.rightWidth.Peek(), a.zoom.Peek(), a.font.Peek()}
 	a.closePreview()
 	a.closePlugins()
@@ -270,7 +869,7 @@ func (a *workspace) submit(s *sheet) {
 	if st := s.editors[s.draft]; st != nil && st.Composing() {
 		return
 	}
-	if a.closed.Load() || s.run.Peek() != nil || s.ended.Peek() {
+	if a.closed.Load() || s.state.Peek() != stateHot || s.backend == nil || s.run.Peek() != nil || s.ended.Peek() {
 		return
 	}
 	text := s.draft.String()
@@ -278,6 +877,11 @@ func (a *workspace) submit(s *sheet) {
 	if cls.Kind == console.InputEmpty {
 		return
 	}
+	a.ownedWindows[s.id] = true
+	s.totalTurns++
+	a.applyAutoTitle(s, text, s.ai.Peek())
+	s.lastActiveAt = time.Now()
+	s.streamUnread = false
 	s.lastEnd = nil
 	s.comment = cls.Kind == console.InputCommentOnly
 	s.answerDisplayed = false
@@ -356,8 +960,23 @@ func (a *workspace) submit(s *sheet) {
 				return nil
 			}
 			post(func() {
-				if !a.closed.Load() && s.run.Peek() == e {
+				if !a.closed.Load() && s.state.Peek() == stateHot && s.run.Peek() == e {
+					before := len(s.rows.Peek())
 					s.consume(ev)
+					if len(s.rows.Peek()) > before {
+						if ev.Type == console.EventTextDelta && a.current.Peek() != s.id {
+							s.streamUnread = true
+						}
+						a.markUnreadIfInactive(s)
+					} else if ev.Type == console.EventTextDelta && ev.Text != "" {
+						if a.current.Peek() != s.id && !s.streamUnread {
+							s.streamUnread = true
+							a.markUnreadIfInactive(s)
+						}
+						if strings.TrimSpace(a.searchQuery.Peek()) != "" {
+							a.searchRev.Update(func(n int) int { return n + 1 })
+						}
+					}
 				}
 			})
 			return nil
@@ -392,7 +1011,7 @@ func (a *workspace) submit(s *sheet) {
 			return
 		}
 		post(func() {
-			if a.closed.Load() || s.run.Peek() != e {
+			if a.closed.Load() || s.state.Peek() != stateHot || s.run.Peek() != e {
 				return
 			}
 			if captured != nil && !captured.Current(s.win) {
@@ -408,9 +1027,15 @@ func (a *workspace) submit(s *sheet) {
 			}
 			s.snapshot.Set(captured)
 			s.finish(out, err)
-			if !out.Exit {
+			if s.unread.Peek() == 0 {
+				a.markUnreadIfInactive(s)
+			}
+			if out.Exit {
+				s.state.Set(stateClosed)
+			} else {
 				a.flushPendingFollowups(s)
 			}
+			a.persistState()
 		})
 	}()
 }
@@ -450,10 +1075,26 @@ func (s *sheet) finish(out console.SubmitOutcome, err error) {
 	switch {
 	case out.Exit:
 		s.ended.Set(true)
+		s.state.Set(stateClosed)
+		s.archivedBindings = nil
+		s.filteredEnvKeys = nil
+		s.recovery.Set(nil)
 		s.append("note", "结束", "窗口已关闭")
-		// Events posted by the worker were consumed before finish. Shutdown
-		// can also join this idempotent release without a round trip to UI.
-		go s.release()
+		// Events posted by the worker were consumed before finish. Purge any
+		// prior archive and close the host session asynchronously without
+		// mutating sheet pointers off the UI thread.
+		closeHook, release, lease := s.closeHook, s.release, s.sessionLease
+		s.closeHook = nil
+		s.archiveHook = nil
+		s.sessionLease = nil
+		go func() {
+			if closeHook != nil {
+				closeHook()
+			} else if release != nil {
+				release()
+			}
+			lease.Release()
+		}()
 	case out.SessionClosed:
 		s.append("note", "中断", "执行环境已关闭，下一次提交会创建新环境。")
 	case out.ResetPending:
@@ -508,7 +1149,7 @@ func (s *sheet) noteRebuild(generation int) {
 }
 
 func (s *sheet) refreshStatus() {
-	if s.ended.Peek() {
+	if s.ended.Peek() || s.state.Peek() != stateHot || s.win == nil {
 		return
 	}
 	if view := s.snapshot.Peek(); view != nil && s.run.Peek() == nil && !view.Current(s.win) {

@@ -106,7 +106,6 @@ type Window struct {
 	// Concurrent candidates must suppress only their own ready-hook turns.
 	bootstrapping sync.Map // *mode.Session -> struct{}
 	submitSeq     atomic.Uint64
-	rootID        atomic.Uint64
 
 	activeMu            sync.RWMutex
 	activeEmit          func(console.WindowEvent) error
@@ -257,6 +256,7 @@ func (w *Window) createBootstrappedSession(baseOpts mode.Options, catalog window
 		exports:       w.windowModuleExports(owner),
 	}
 
+	bindSubmissionScope(&opts)
 	sess, err := mode.New(opts)
 	if err != nil {
 		return nil, fmt.Errorf("window: create session: %w", err)
@@ -564,8 +564,6 @@ func (w *Window) onTurnEvent(ev mode.TurnEvent) {
 	if ev.Kind != mode.TurnEventEnd || ev.FloorDepth != 0 {
 		return
 	}
-	// Revoke callback routing before the slot is released and OnExit runs.
-	w.rootID.Store(0)
 	w.mu.Lock()
 	if w.pendingAction == "" || w.pendingSubID != 0 {
 		w.mu.Unlock()
@@ -661,31 +659,6 @@ func (w *Window) lastDirectDoroReply() (string, bool) {
 	w.activeMu.RLock()
 	defer w.activeMu.RUnlock()
 	return w.lastDoroReply, w.hasLastDoroReply
-}
-
-// The context follows the borrowed floor. A direct Session.Submit may run
-// while a Window.Submit is still announcing its input to a slow observer.
-type submissionKey struct{}
-
-// Unlike the lifetime of a frontend callback, this lease ends exactly
-// when the root VM evaluation returns, before any result observer runs.
-type rootSubmission struct{ id console.SubmissionID }
-
-func (w *Window) submitRoot(ctx context.Context, sess *mode.Session, req mode.Request) (mode.Result, error) {
-	id, _ := ctx.Value(submissionKey{}).(console.SubmissionID)
-	root := rootSubmission{id: id}
-	w.rootID.Store(id.Number)
-	defer w.rootID.CompareAndSwap(id.Number, 0)
-	return sess.Submit(context.WithValue(ctx, submissionKey{}, root), req)
-}
-
-func (w *Window) submission(ctx context.Context) console.SubmissionID {
-	if root, ok := ctx.Value(submissionKey{}).(rootSubmission); ok && root.id.Window == w.id {
-		if root.id.Number == w.rootID.Load() {
-			return root.id
-		}
-	}
-	return console.SubmissionID{Window: w.id}
 }
 
 func (w *Window) getActiveEmit(ctx context.Context) func(console.WindowEvent) error {

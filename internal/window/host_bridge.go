@@ -504,6 +504,7 @@ func (b *HostBridge) createDeferredSession(opts mode.Options, catalog windowCata
 	if !containsString(opts.ReentrantActors, b.humanActor) {
 		opts.ReentrantActors = append(append([]string(nil), opts.ReentrantActors...), b.humanActor)
 	}
+	bindSubmissionScope(&opts)
 	sess, err := mode.New(opts)
 	owner.sess = sess
 	return sess, err

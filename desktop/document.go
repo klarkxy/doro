@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 
 	s "github.com/egoist/mygo/style"
@@ -14,25 +15,47 @@ import (
 // CrychicUI's VirtualList wraps ui.List in a fixed-height container and doesn't
 // expose FollowEnd, HoldPlace or ScrollToEnd. Keep those controls here.
 func (a *workspace) document(p *sheet) {
-	ui.Column().Selectable().Style(flex, s.Width(s.Fill)).Hidden(func() bool { return a.current.Get() != p.id }).Children(func() {
-		p.list = ui.List(p.rows, func(r *row) int { return r.id }, func(r *row, _ ui.ListRow) {
-			ui.Column().Style(s.Width(s.Fill), s.Padding(0, 18)).Children(func() {
-				switch r.kind {
-				case "prompt":
-					a.prompt(p, r)
-				case "busy":
-					a.busy(p)
-				case "markdown":
-					a.markdownRow(p, r)
-				case "form":
-					a.formRow(p, r)
-				default:
-					a.line(p, r)
+	ui.Box().Style(flex, s.Width(s.Fill), s.Position(s.Relative)).Hidden(func() bool { return a.current.Get() != p.id }).Children(func() {
+		ui.Column().Selectable().Style(full).Children(func() {
+			p.list = ui.List(p.projectedItems, func(it docItem) string { return it.key }, func(it docItem, _ ui.ListRow) {
+				ui.Column().Style(s.Width(s.Fill), s.Padding(0, 18)).Children(func() {
+					switch it.kind {
+					case docItemTraceSummary:
+						a.traceSummaryRow(p, it.groupID)
+					case docItemTraceStep:
+						a.traceStepRow(p, it.groupID, it.eventID)
+					default:
+						r := it.raw
+						switch r.kind {
+						case "prompt":
+							a.prompt(p, r)
+						case "busy":
+							a.busy(p)
+						case "markdown":
+							a.markdownRow(p, r)
+						case "form":
+							a.formRow(p, r)
+						default:
+							a.line(p, r)
+						}
+					}
+				})
+			}).Label("交互记录").FollowEnd().EstimatedRowHeight(52).
+				RowStyle(s.Of(s.Padding(0), s.Background(surface))).
+				Style(flex, s.Width(s.Fill), s.Background(surface), s.BorderWidth(0), s.Radius(0))
+		})
+		ui.Show(func() bool { return p.list != nil && p.list.Valid() && !p.list.AtEnd() }, func() {
+			ui.Column().Unselectable().Style(s.Position(s.Absolute), s.Bottom(16), s.Right(24)).Children(func() {
+				label := "回到活动提示符"
+				if p.run.Get() != nil {
+					label = "回到最新输出"
 				}
+				action("arrow-down-to-line", label, label, a.bottom).KeepFocus().Unselectable().Style(
+					s.Background(side), s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+					s.Radius(999), s.Padding(6, 12), s.TextColor(pink),
+				)
 			})
-		}).Label("交互记录").FollowEnd().EstimatedRowHeight(52).
-			RowStyle(s.Of(s.Padding(0), s.Background(surface))).
-			Style(flex, s.Width(s.Fill), s.Background(surface), s.BorderWidth(0), s.Radius(0))
+		})
 	})
 	ui.OnCleanup(func() { p.list = nil; p.field = ui.Element{} })
 }
@@ -63,51 +86,52 @@ func (a *workspace) line(p *sheet, r *row) {
 				return "历史"
 			}
 			return caption
-		}).Style(s.Width(90), s.Shrink(0), s.Font(mono), s.FontSize(14), s.LineHeight(1.6), s.FontWeight(s.Semibold), s.TextColor(color), s.TextAlign(s.End))
+		}).Unselectable().Style(s.Width(90), s.Shrink(0), s.Font(mono), s.FontSize(14), s.LineHeight(1.6), s.FontWeight(s.Semibold), s.TextColor(color), s.TextAlign(s.End))
 		if r.card != nil {
 			ui.Column().Style(s.MinWidth(0), s.Grow(1)).Children(func() {
 				a.drawCard(p, r.card, func() string { return r.display(p) })
 			})
+		} else if r.kind == "log" {
+			logKey := fmt.Sprintf("log:row:%d", r.id)
+			ui.DynamicOn(func() bool {
+				if p.traceRev != nil {
+					p.traceRev.Get()
+				}
+				return p.traceExpanded != nil && p.traceExpanded[logKey]
+			}, func(expanded bool) {
+				bounded, totalLines, truncated, canExpandMore := boundLogText(r.display(p), expanded)
+				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
+					ui.Text(bounded).Style(s.Width(s.Fill), s.Font(mono), s.LineHeight(1.5), s.FontSize(func() float32 { return float32(a.font.Get()) }), s.TextColor(color))
+					if truncated {
+						ui.Row().Unselectable().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+							msg := fmt.Sprintf("日志已按上限截断展示（共 %d 行）", totalLines)
+							if canExpandMore {
+								msg = fmt.Sprintf("长日志已折叠（共 %d 行）", totalLines)
+							}
+							ui.Text(msg).Style(muted, s.FontSize(12), s.Grow(1), s.MinWidth(0))
+							if canExpandMore {
+								ui.Button("展开更多日志").KeepFocus().OnClick(func() {
+									p.toggleTraceOpen(logKey, true)
+								}).Style(s.FontSize(12), s.Padding(3, 8))
+							}
+						})
+					}
+				})
+			})
 		} else {
 			text := ui.Text(func() string { return strings.ReplaceAll(r.display(p), "\x1b", "\\x1b") }).Style(s.Grow(1), s.MinWidth(0), s.Font(mono), s.LineHeight(1.5), s.FontSize(func() float32 { return float32(a.font.Get()) }))
-			if r.kind == "error" || r.kind == "log" || r.kind == "note" {
+			if r.kind == "error" || r.kind == "note" {
 				text.Style(s.TextColor(color))
+			}
+			if r.kind == "error" {
+				rowKey := fmt.Sprintf("row:%d", r.id)
+				text.Style(s.When(func() bool { return p.focusedFailure.Get() == rowKey }, s.Of(s.Background(s.Palette.Danger.Alpha(0.10)), s.Radius(6), s.Padding(4, 8))))
 			}
 		}
 		if r.kind == "input" || r.kind == "question" || r.kind == "tool" {
 			action("pencil-line", "复制到提示符", "", func() {
-				if st := p.editors[p.draft]; st != nil && st.Composing() {
-					return
-				}
-				if p.run.Peek() != nil || p.ended.Peek() {
-					return
-				}
-				if p.ai.Peek() != (r.kind == "question") {
-					p.toggleMode()
-				}
-				if p.ai.Peek() != (r.kind == "question") {
-					return
-				}
-				old := p.draft.String()
-				if old != "" {
-					old += "\n"
-				}
-				p.draft.Set(old + r.text)
-				target := p.draft
-				a.c.Post(func() {
-					if a.closed.Load() || p.draft != target || p.run.Peek() != nil {
-						return
-					}
-					if st := p.editors[target]; st != nil {
-						st.Select(target.Len(), target.Len())
-					}
-				})
-				p.pos = len(p.history)
-				if st := p.editors[p.draft]; st != nil {
-					st.Select(p.draft.Len(), p.draft.Len())
-				}
-				a.bottom()
-			}).KeepFocus()
+				a.copyRowToDraft(p, r)
+			}).KeepFocus().Unselectable()
 		} else {
 			if r.kind == "result" && r.turn > 0 {
 				action("braces", "检查历史结果 "+r.caption, "", func() {
@@ -116,16 +140,16 @@ func (a *workspace) line(p *sheet, r *row) {
 					}
 					p.historical.Set(r)
 					a.showInspector()
-				}).KeepFocus()
+				}).KeepFocus().Unselectable()
 			}
-			action("copy", "复制输出", "", func() { a.c.WriteClipboard(r.display(p)) })
+			action("copy", "复制输出", "", func() { a.c.WriteClipboard(r.display(p)) }).KeepFocus().Unselectable()
 		}
 	})
 }
 
 func (a *workspace) prompt(p *sheet, r *row) {
 	if r.id == 1 {
-		ui.Column().Style(s.Padding(28, 10, 7, 24), s.Gap(6)).Children(func() {
+		ui.Column().Unselectable().Style(s.Padding(28, 10, 7, 24), s.Gap(6)).Children(func() {
 			ui.Text(func() string {
 				if p.ai.Get() {
 					return "向 doro 提问"
@@ -141,7 +165,7 @@ func (a *workspace) prompt(p *sheet, r *row) {
 		})
 	}
 	ui.Row().Style(s.Width(s.Fill), s.Padding(18, 0, 70, 0), s.Align(s.Start), s.Gap(10)).Children(func() {
-		mode := ui.ButtonBase().KeepFocus().Label("切换 AI 和 JS").OnClick(func() { p.toggleMode(); a.c.Post(a.focus) }).Style(s.Width(90), s.Shrink(0))
+		mode := ui.ButtonBase().KeepFocus().Unselectable().Label("切换 AI 和 JS").OnClick(func() { p.toggleMode(); a.c.Post(a.focus) }).Style(s.Width(90), s.Shrink(0))
 		mode.DimDisabled(false).Disabled(func() bool { return p.model.Get() == "" })
 		mode.Children(func() {
 			ui.Text(func() string {
@@ -267,7 +291,9 @@ func (a *workspace) prompt(p *sheet, r *row) {
 				}
 				p.field = editor.View(st).Style(s.Width(s.Fill), s.MinHeight(26))
 				if !a.picker.Peek() && !a.drawer.Peek() && !a.inspector.Peek() {
-					if a.current.Peek() == p.id {
+					if p.suppressPromptAutoFocus {
+						p.suppressPromptAutoFocus = false
+					} else if a.current.Peek() == p.id {
 						p.field.AutoFocus(ui.FocusOptions{PreventScroll: true})
 					}
 				}
@@ -281,7 +307,7 @@ func (a *workspace) prompt(p *sheet, r *row) {
 			if strings.TrimSpace(p.draft.String()) != "" {
 				a.submit(p)
 			}
-		}).KeepFocus().Disabled(func() bool { st := p.editors[p.draft]; return st != nil && st.Composing() }).Style(s.TextColor(pink))
+		}).KeepFocus().Unselectable().Disabled(func() bool { st := p.editors[p.draft]; return st != nil && st.Composing() }).Style(s.TextColor(pink))
 	})
 }
 

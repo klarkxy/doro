@@ -126,6 +126,7 @@ func (a *workspace) view() {
 	once(ui.KeyN, a.openWindow)
 	once(ui.KeyI, a.showDetails)
 	once(ui.KeyJ, a.openInspector)
+	once(ui.KeyE, func() { a.jumpToFailedStep(a.active(), "") })
 	ui.Shortcut(ui.Cmd, ui.KeyEnd, a.bottom)
 	once(ui.KeyC, func() { a.active().stop() })
 	ui.Shortcut(0, ui.KeyEscape, func() {
@@ -223,6 +224,11 @@ func (a *workspace) mainPane() {
 			ui.Spacer()
 			ui.Show(func() bool { return a.active().run.Get() != nil }, func() {
 				action("circle-stop", "停止执行", "停止", func() { a.active().stop() }).Style(s.TextColor(s.Palette.Danger))
+			})
+			ui.Show(func() bool { return a.failedCount(a.active()) > 0 }, func() {
+				action("alert-circle", "定位失败步骤", "失败步骤", func() {
+					a.jumpToFailedStep(a.active(), "")
+				}).KeepFocus().Style(s.TextColor(s.Palette.Danger))
 			})
 			a.modelButton()
 			action("arrow-down-to-line", "返回末尾", "", a.bottom)

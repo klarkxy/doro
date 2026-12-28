@@ -173,6 +173,21 @@ func (a *workspace) insertReference(p *sheet, view *snapshot, name string) {
 	if st := p.editors[p.draft]; st != nil && st.Composing() {
 		return
 	}
+	// Re-check live bindings before inserting so a background timer (setTimeout)
+	// that deleted or overwrote _n / a variable cannot cause a stale insert.
+	if p.run.Peek() == nil && !p.ended.Peek() {
+		fresh := takeSnapshot(context.Background(), p.win)
+		if fresh == nil || !fresh.Current(p.win) {
+			p.snapshot.Set(nil)
+			return
+		}
+		stillPresent := slices.ContainsFunc(fresh.Results, func(r window.ResultReference) bool { return r.Name == name }) ||
+			slices.ContainsFunc(fresh.Variables, func(v window.Variable) bool { return v.Name == name })
+		if !stillPresent {
+			p.snapshot.Set(fresh)
+			return
+		}
+	}
 	if p.ai.Peek() {
 		p.toggleMode()
 	}

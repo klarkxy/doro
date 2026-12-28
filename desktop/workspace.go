@@ -127,6 +127,14 @@ type row struct {
 	reconciledText      string
 	form                *formState
 	filter              func(string) string
+	eventID             string
+	callID              string
+	parentEventID       string
+	turnLabel           string
+	status              string
+	duration            time.Duration
+	startedAt           time.Time
+	detached            bool
 }
 
 type sheet struct {
@@ -154,19 +162,29 @@ type sheet struct {
 	forms            map[string]*formState
 	pendingFollowups *ui.Signal[[]string]
 	stream           *row
-	editors         map[*editor.Buffer]*editor.State
-	live            *ui.Signal[bool]
-	list            *ui.ListElement[*row, int]
-	rows            *ui.Signal[[]*row]
-	draft           *editor.Buffer
-	field           ui.Element
-	history         []string
-	pos             int
-	saved           string
-	run             *ui.Signal[*execution]
-	number          int
-	generation      *ui.Signal[int]
-	ended           *ui.Signal[bool]
+	editors          map[*editor.Buffer]*editor.State
+	live             *ui.Signal[bool]
+	list             *ui.ListElement[docItem, string]
+	rows             *ui.Signal[[]*row]
+	draft            *editor.Buffer
+	field            ui.Element
+	history          []string
+	pos              int
+	saved            string
+	run              *ui.Signal[*execution]
+	number           int
+	generation       *ui.Signal[int]
+	ended            *ui.Signal[bool]
+	traceExpanded    map[string]bool
+	traceRev         *ui.Signal[int]
+	focusedFailure   *ui.Signal[string]
+	activeExecs      map[string]*row
+	activeHumanExec  *row
+	cachedRows              []*row
+	cachedTraceRev          int
+	cachedItems             []docItem
+	cachedGroups            map[string]*traceGroup
+	suppressPromptAutoFocus bool
 }
 
 type execution struct {
@@ -185,6 +203,8 @@ func (a *workspace) addSheet() error {
 		pendingFollowups: ui.NewSignalFunc([]string(nil), slices.Equal), alternate: editor.NewBuffer(""),
 		rows: ui.NewSignalFunc([]*row{}, nil), draft: editor.NewBuffer(""),
 		run: ui.NewSignal[*execution](nil), generation: ui.NewSignal(1), ended: ui.NewSignal(false),
+		traceExpanded: map[string]bool{}, traceRev: ui.NewSignal(0), focusedFailure: ui.NewSignal(""),
+		activeExecs: map[string]*row{},
 	}
 	if err := a.open(a, s); err != nil {
 		return err
@@ -289,8 +309,20 @@ func (a *workspace) submit(s *sheet) {
 	}
 	if s.ai.Peek() {
 		s.append("question", "user", text)
+		s.activeHumanExec = nil
 	} else {
-		s.append("input", "user", code)
+		s.number++
+		r := &row{
+			id:        s.number,
+			kind:      "input",
+			caption:   "user",
+			text:      code,
+			eventID:   fmt.Sprintf("exec:%d", s.number),
+			status:    traceStatusRunning,
+			startedAt: time.Now(),
+		}
+		s.activeHumanExec = r
+		s.rows.Set(append(s.rows.Peek(), r))
 	}
 	s.append("busy", "", "")
 	ctx, cancel := context.WithCancel(context.Background())
@@ -444,6 +476,35 @@ func (s *sheet) finish(out console.SubmitOutcome, err error) {
 	if err != nil && !errors.Is(err, context.Canceled) {
 		s.append("error", "错误", err.Error())
 	}
+	// Finalize any still-running execution step metadata without mutating history.
+	finalStatus := traceStatusDone
+	if stopping || errors.Is(err, context.Canceled) {
+		finalStatus = traceStatusCanceled
+	} else if err != nil {
+		finalStatus = traceStatusFailed
+	}
+	now := time.Now()
+	for id, st := range s.activeExecs {
+		if st.status == traceStatusRunning {
+			st.status = finalStatus
+			if st.duration == 0 && !st.startedAt.IsZero() {
+				st.duration = max(time.Since(st.startedAt), time.Millisecond)
+			}
+		}
+		delete(s.activeExecs, id)
+	}
+	if st := s.activeHumanExec; st != nil {
+		if st.status == traceStatusRunning {
+			st.status = finalStatus
+			if st.duration == 0 && !st.startedAt.IsZero() {
+				st.duration = max(now.Sub(st.startedAt), time.Millisecond)
+			}
+		}
+		s.activeHumanExec = nil
+	}
+	if s.traceRev != nil {
+		s.traceRev.Update(func(n int) int { return n + 1 })
+	}
 	switch {
 	case out.Exit:
 		s.ended.Set(true)
@@ -571,10 +632,29 @@ func (s *sheet) consume(ev console.WindowEvent) {
 	}
 	switch ev.Type {
 	case console.EventToolCallStart:
-		write("tool", "doro", ev.Code)
+		r := write("tool", "doro", ev.Code)
+		if r != nil {
+			r.startedAt = ev.Timestamp
+			if r.startedAt.IsZero() {
+				r.startedAt = time.Now()
+			}
+			r.status = traceStatusRunning
+			r.eventID = fmt.Sprintf("exec:%d", r.id)
+			if ev.ToolCall != nil && ev.ToolCall.CallID != "" {
+				r.callID = ev.ToolCall.CallID
+				r.eventID = "call:" + ev.ToolCall.CallID
+				if s.activeExecs == nil {
+					s.activeExecs = map[string]*row{}
+				}
+				s.activeExecs[r.callID] = r
+			}
+		}
 	case console.EventInput:
 		if ev.FloorDepth > 0 {
-			write("reply", "user", ev.Code)
+			r := write("reply", "user", ev.Code)
+			if r != nil && s.activeHumanExec != nil && len(s.activeExecs) == 0 {
+				r.parentEventID = s.activeHumanExec.eventID
+			}
 		}
 	case console.EventStreamRetry:
 		if ev.StreamRetry != nil && ev.StreamRetry.HadPartialOutput {
@@ -603,18 +683,71 @@ func (s *sheet) consume(ev console.WindowEvent) {
 		}
 	case console.EventAskPrompt:
 		if ev.AskPrompt != nil {
-			write("note", "追问", ev.AskPrompt.Question)
+			r := write("note", "追问", ev.AskPrompt.Question)
+			if r != nil && s.activeHumanExec != nil && len(s.activeExecs) == 0 {
+				r.parentEventID = s.activeHumanExec.eventID
+			}
 		}
 	case console.EventPermissionReply:
 		if ev.PermissionReply != nil && ev.PermissionReply.Decision == agent.PermissionDeny {
-			write("note", "授权", "已拒绝这次执行。")
+			r := write("note", "授权", "已拒绝这次执行。")
+			if r != nil && ev.PermissionReply.CallID != "" {
+				r.callID = ev.PermissionReply.CallID
+				if st := s.activeExecs[r.callID]; st != nil {
+					st.status = traceStatusCanceled
+					delete(s.activeExecs, r.callID)
+				}
+			}
 		}
 	case console.EventToolCallResult:
 		t := ev.ToolResult
 		if t == nil {
 			return
 		}
-		write("log", "日志", renderer.RenderLogs(0, t.Logs, t.LogsTruncated, t.LogsDropped, false))
+		var owner *row
+		callID := t.CallID
+		parentEventID := ""
+		if callID != "" && s.activeExecs != nil {
+			owner = s.activeExecs[callID]
+			delete(s.activeExecs, callID)
+		} else if ev.FloorDepth == 0 && ev.Actor == "user" && s.activeHumanExec != nil {
+			owner = s.activeHumanExec
+			parentEventID = owner.eventID
+		}
+		dur := ev.Duration
+		if dur <= 0 && owner != nil && !owner.startedAt.IsZero() {
+			if !ev.Timestamp.IsZero() && ev.Timestamp.After(owner.startedAt) {
+				dur = ev.Timestamp.Sub(owner.startedAt)
+			} else {
+				dur = time.Since(owner.startedAt)
+			}
+		}
+		if owner != nil {
+			if dur > 0 {
+				owner.duration = dur
+			}
+			if t.IsError || t.Error != nil {
+				owner.status = traceStatusFailed
+			} else if owner.status == traceStatusRunning {
+				owner.status = traceStatusDone
+			}
+			if ev.TurnIndex > 0 {
+				owner.turnLabel = fmt.Sprintf("_%d", ev.TurnIndex)
+			}
+			if ev.ShowIndex > 0 {
+				owner.turn = int64(ev.ShowIndex)
+			}
+		}
+		attachMeta := func(r *row) *row {
+			if r == nil {
+				return nil
+			}
+			r.callID = callID
+			r.parentEventID = parentEventID
+			r.duration = dur
+			return r
+		}
+		attachMeta(write("log", "日志", renderer.RenderLogs(0, t.Logs, t.LogsTruncated, t.LogsDropped, false)))
 		duplicate := s.comment && s.answerDisplayed && ev.FloorDepth == 0 && ev.Actor == "user" && s.lastEnd != nil && !t.IsError && t.Error == nil
 		if t.HasResult && !duplicate {
 			label := "结果"
@@ -623,17 +756,21 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			}
 			opts := console.ResultRenderOptions{IsUndefined: t.IsUndefined, IsNull: t.IsNull, TurnIndex: ev.TurnIndex, ShowIndex: ev.ShowIndex, Preview: t.Preview, Truncated: t.Truncated}
 			text, hidden := renderer.RenderResult(t.Result, opts)
-			r := write("result", label, s.resultText(text))
+			r := attachMeta(write("result", label, s.resultText(text)))
 			if r != nil && !t.Preview && !t.Truncated && !t.IsError && t.Error == nil {
 				r.card = s.resultCard(t.Result)
 			}
-			if ev.TurnIndex > 0 && r != nil {
-				r.generation = s.generation.Peek()
+			if r != nil && (ev.TurnIndex > 0 || ev.ShowIndex > 0) {
 				r.turn = int64(ev.ShowIndex)
+				if ev.TurnIndex > 0 {
+					r.generation = s.generation.Peek()
+				}
 				if hidden > 0 {
-					opts.TurnIndex = 0
-					archived, _ := renderer.RenderResult(t.Result, opts)
-					r.archived = s.resultText(archived)
+					if ev.TurnIndex > 0 {
+						opts.TurnIndex = 0
+						archived, _ := renderer.RenderResult(t.Result, opts)
+						r.archived = s.resultText(archived)
+					}
 					opts.ShowIndex = 0
 					closed, _ := renderer.RenderResult(t.Result, opts)
 					r.closedText = s.resultText(closed)
@@ -641,12 +778,16 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			}
 		}
 		if e := t.Error; e != nil {
-			write("error", "错误", renderer.RenderError(console.ErrorInfo{Message: e.Message, Status: e.Status, Source: ev.SourceCode, Filename: e.Filename, Line: e.Line, Column: e.Column, Stack: e.Stack}, 0))
+			attachMeta(write("error", "错误", renderer.RenderError(console.ErrorInfo{Message: e.Message, Status: e.Status, Source: ev.SourceCode, Filename: e.Filename, Line: e.Line, Column: e.Column, Stack: e.Stack}, 0)))
 		}
-		write("note", "提示", t.DisplayNotice())
+		attachMeta(write("note", "提示", t.DisplayNotice()))
 	case console.EventBackgroundLogs:
 		if l := ev.BackgroundLogs; l != nil {
-			write("log", "后台", renderer.RenderLogs(0, l.Entries, l.Truncated, l.Dropped, true))
+			// Detached background logs carry no causal CallID and must never be
+			// folded into an unrelated execution step.
+			if r := write("log", "后台", renderer.RenderLogs(0, l.Entries, l.Truncated, l.Dropped, true)); r != nil {
+				r.detached = true
+			}
 		}
 	case console.EventSystemNotice:
 		write("note", "提示", strings.TrimSpace(ev.Notice))

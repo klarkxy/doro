@@ -80,7 +80,7 @@ func (a *workspace) busy(p *sheet) {
 			if banner == "" {
 				return
 			}
-			ui.Row().Style(s.Width(s.Fill), s.Padding(8, 12), s.Background(side), s.Radius(8), s.Align(s.Center), s.Gap(8)).Children(func() {
+			ui.Row().Unselectable().Style(s.Width(s.Fill), s.Padding(8, 12), s.Background(side), s.Radius(8), s.Align(s.Center), s.Gap(8)).Children(func() {
 				ui.Text(banner).Style(s.Grow(1), s.MinWidth(0), s.FontSize(12), muted)
 				ui.Button("清除暂存").OnClick(func() { p.pendingFollowups.Set(nil) }).KeepFocus().Style(s.FontSize(12), s.Padding(3, 8))
 			})
@@ -93,7 +93,7 @@ func (a *workspace) formRow(p *sheet, r *row) {
 		return
 	}
 	ui.Row().Style(s.Width(s.Fill), s.Padding(8, 0), s.Align(s.Start), s.Gap(10)).Children(func() {
-		ui.Text(r.caption).Style(s.Width(90), s.Shrink(0), s.Font(mono), s.FontSize(14), s.LineHeight(1.6), s.FontWeight(s.Semibold), s.TextColor(quiet), s.TextAlign(s.End))
+		ui.Text(r.caption).Unselectable().Style(s.Width(90), s.Shrink(0), s.Font(mono), s.FontSize(14), s.LineHeight(1.6), s.FontWeight(s.Semibold), s.TextColor(quiet), s.TextAlign(s.End))
 		ui.Column().Style(flex).Children(func() {
 			a.drawFormCard(p, r.form, nil, true)
 		})
@@ -102,7 +102,7 @@ func (a *workspace) formRow(p *sheet, r *row) {
 
 func (a *workspace) markdownRow(p *sheet, r *row) {
 	ui.Row().Style(s.Width(s.Fill), s.Padding(13, 0), s.Align(s.Start), s.Gap(10)).Children(func() {
-		ui.Text("doro ›").Style(s.Width(90), s.Font(mono), s.FontWeight(s.Semibold), s.TextColor(ink), s.TextAlign(s.End))
+		ui.Text("doro ›").Unselectable().Style(s.Width(90), s.Font(mono), s.FontWeight(s.Semibold), s.TextColor(ink), s.TextAlign(s.End))
 		ui.Column().Style(flex).Children(func() {
 			markdown.Stream(r.live, r.done, &markdown.Options{ShareSelection: true, Code: map[string]func(*markdown.CodeBlockView){
 				"deepui": func(b *markdown.CodeBlockView) { a.deepFence(p, r, b) },

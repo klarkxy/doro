@@ -7,10 +7,11 @@
 
 人、Agent 和普通程序共用的常驻 JavaScript 终端窗口（Session）：输入一段代码，立刻看到结果，变量、模块和执行历史一直留着，下一轮接着算，无需重传数据。
 
-灵感来自 Python 的 `>>>` 与程序化工具调用（Programmatic Tool Calling，项目原名 go-ptc、jsmode）。**窗口才是产品**，人、模型和宿主程序都是它的平等参与者。项目由两部分组成：
+灵感来自 Python 的 `>>>` 与程序化工具调用（Programmatic Tool Calling，项目原名 go-ptc、jsmode）。**窗口才是产品**，人、模型和宿主程序都是它的平等参与者。项目包括以下入口。
 
+- [**doro 桌面端**](desktop/README.md) 是独立的 MyGo + CrychicUI 图形客户端，提供带原地提示符的常驻 JS 窗口。
 - 运行时 **doro mode**（`github.com/klarkxy/doro/mode`）：独立的纯 Go 嵌入式 JS 窗口运行时，不包含模型 SDK、MCP、ACP 或界面依赖。
-- **`doro` 命令**：建在运行时之上的三个核心前端——**MCP**（`doro mcp`）、**TUI**（IPython 式滚动终端窗口 `doro`）和 **ACP**（`doro acp`），另有 `doro run` 与 `doro -p` 等轻量 CLI 变体（未来可扩展 GUI）。直接运行 `doro` 就打开窗口：未配置模型时是纯 JS REPL；配置模型后人与 `doro` 共用同一个窗口，写注释即向 Agent 下指令，写代码直接执行。无论哪个入口，**始终只给模型一个工具 `run_code`**。见[命令行设计](CLI.md)。
+- **`doro` 命令**：建在运行时之上的三个核心前端——**MCP**（`doro mcp`）、**TUI**（IPython 式滚动终端窗口 `doro`）和 **ACP**（`doro acp`），另有 `doro run` 与 `doro -p` 等轻量 CLI 变体。直接运行 `doro` 就打开窗口：未配置模型时是纯 JS REPL；配置模型后人与 `doro` 共用同一个窗口，写注释即向 Agent 下指令，写代码直接执行。无论哪个入口，**始终只给模型一个工具 `run_code`**。见[命令行设计](CLI.md)。
 
 > **独立开发中（v0.1.0 里程碑）。** 当前主干已完整落地 [窗口优先总单 #72](https://github.com/klarkxy/doro/issues/72) 规划的 v0.1 核心能力：进程内窗口运行时与内置工具（`_`/`_n`/`_error`/`help`/`dir`/`sleep`/`exit`）、软中断与发言权栈（[#74](https://github.com/klarkxy/doro/issues/74)、[#75](https://github.com/klarkxy/doro/issues/75)）、`$` 跨平台宿主层与 `doro run`（[#77](https://github.com/klarkxy/doro/issues/77)、[#78](https://github.com/klarkxy/doro/issues/78)）、Host 热 VM 池与冷归档两拍唤醒（[#90](https://github.com/klarkxy/doro/issues/90)、[#91](https://github.com/klarkxy/doro/issues/91)）、多工作区与敏感路径护栏（[#93](https://github.com/klarkxy/doro/issues/93)）、secrets v0.1（[#81](https://github.com/klarkxy/doro/issues/81)）、统一 IPython 式滚动 TUI / 无模型纯 REPL 与首次运行引导（[#55](https://github.com/klarkxy/doro/issues/55)、[#80](https://github.com/klarkxy/doro/issues/80)）、`doro mcp`（含 `--config` 与下游 `--mcp-server`）、`doro -p/--json` 与 `doro acp`（[#54](https://github.com/klarkxy/doro/issues/54)）。**第一阶段（v0.1）默认 YOLO 运行**（`--trust-mode=true`），细粒度审批、进程隔离、完整 secrets 句柄、异步观察与 npm 留待后续版本补齐。本文与 [CLI.md](CLI.md)、[API.md](API.md) 描述现行 v0.1 契约。
 

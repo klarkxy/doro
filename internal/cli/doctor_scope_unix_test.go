@@ -39,7 +39,7 @@ func TestDoctorScopePermissions(t *testing.T) {
 		t.Skip("root can bypass permission bits")
 	}
 	root := t.TempDir()
-	scope := host.ArchiveScopeDir(root, "test")
+	scope := host.ArchiveScopeDir(root, doctorTestScope().PhysicalNamespace)
 	if err := os.Chmod(root, 0300); err != nil {
 		t.Fatal(err)
 	}

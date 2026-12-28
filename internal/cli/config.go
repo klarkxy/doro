@@ -211,18 +211,36 @@ type EffectiveMCPServer struct {
 	Endpoint string `json:"endpoint"`
 }
 
+// EffectiveArchiveScope is the secret-free resolved session archive scope shown by
+// `doro mcp --show-config`, derived via the unified host.DeriveArchiveScope rule.
+type EffectiveArchiveScope struct {
+	Version           int      `json:"version"`
+	LogicalNamespace  string   `json:"logical_namespace,omitempty"`
+	ExplicitNamespace bool     `json:"explicit_namespace,omitempty"`
+	BoundaryID        string   `json:"boundary_id"`
+	ScopeID           string   `json:"scope_id"`
+	PhysicalNamespace string   `json:"physical_namespace"`
+	HostCaps          []string `json:"host_caps"`
+	WorkDirsCount     int      `json:"workdirs_count"`
+	ConfineWorkDir    bool     `json:"confine_workdir"`
+	HasModulesDir     bool     `json:"has_modules_dir,omitempty"`
+	MCPServerCount    int      `json:"mcp_server_count,omitempty"`
+	Disabled          bool     `json:"disabled,omitempty"`
+}
+
 // EffectiveConfig is the queryable, secret-free effective configuration for any mode.
 type EffectiveConfig struct {
-	taskIndex         string               // derived from the runtime registry, omitted from --show-config
-	Mode              Mode                 `json:"mode"`
-	HostCaps          []string             `json:"host_caps"`
-	RegisteredModules []string             `json:"registered_modules"`
-	ModulesDir        string               `json:"modules_dir,omitempty"`
-	WorkDir           string               `json:"workdir,omitempty"`
-	WorkDirs          []string             `json:"workdirs,omitempty"`
-	ConfineWorkDir    bool                 `json:"confine_workdir,omitempty"`
-	MCPServers        []EffectiveMCPServer `json:"mcp_servers,omitempty"`
-	TrustMode         bool                 `json:"trust_mode"`
+	taskIndex         string                 // derived from the runtime registry, omitted from --show-config
+	Mode              Mode                   `json:"mode"`
+	HostCaps          []string               `json:"host_caps"`
+	RegisteredModules []string               `json:"registered_modules"`
+	ModulesDir        string                 `json:"modules_dir,omitempty"`
+	WorkDir           string                 `json:"workdir,omitempty"`
+	WorkDirs          []string               `json:"workdirs,omitempty"`
+	ConfineWorkDir    bool                   `json:"confine_workdir,omitempty"`
+	MCPServers        []EffectiveMCPServer   `json:"mcp_servers,omitempty"`
+	ArchiveScope      *EffectiveArchiveScope `json:"archive_scope,omitempty"`
+	TrustMode         bool                   `json:"trust_mode"`
 	TrustModeRequired bool                 `json:"trust_mode_required"`
 	TrustModeReason   string               `json:"trust_mode_reason"`
 	Nesting           NestingState         `json:"nesting"`
@@ -624,6 +642,66 @@ func (a *App) protectMCPPaths(common *CommonFlags, pool MCPPoolFlags) string {
 		common.Guardrails.ProtectedPaths = appendUniqueStrings(common.Guardrails.ProtectedPaths, protectedInternal...)
 	}
 	return archiveDir
+}
+
+func mcpServerIdentitiesFromSpecs(specs []mcpbridge.MCPServerSpec) []host.MCPServerIdentity {
+	if len(specs) == 0 {
+		return nil
+	}
+	out := make([]host.MCPServerIdentity, 0, len(specs))
+	for _, spec := range specs {
+		if strings.TrimSpace(spec.URL) != "" {
+			out = append(out, host.NewHTTPMCPServerIdentity(spec.Name, spec.URL))
+		} else if strings.TrimSpace(spec.Command) != "" {
+			out = append(out, host.NewStdioMCPServerIdentity(spec.Name, spec.Command, spec.Args))
+		}
+	}
+	return out
+}
+
+// resolveMCPArchiveScope applies internal MCP path protections and derives the
+// canonical logical + physical archive scope shared by `doro mcp`, `doro mcp --show-config`,
+// and `doro doctor`.
+func (a *App) resolveMCPArchiveScope(common CommonFlags, pool MCPPoolFlags) (host.ArchiveScope, string, CommonFlags) {
+	protected := common
+	protected.Guardrails.ProtectedPaths = slices.Clone(common.Guardrails.ProtectedPaths)
+	protected.Guardrails.ProtectedWritePaths = slices.Clone(common.Guardrails.ProtectedWritePaths)
+	protected.Guardrails.AllowedPaths = slices.Clone(common.Guardrails.AllowedPaths)
+
+	archiveDir := a.protectMCPPaths(&protected, pool)
+	workDirs := protected.EffectiveWorkDirs(a.workDir())
+	primaryWD := protected.PrimaryWorkDir(a.workDir())
+
+	mcpSpecs, _ := mcpbridge.ParseMCPServerSpecs(protected.MCPServers)
+	boundary := host.ArchiveBoundary{
+		Version:        host.ArchiveBoundaryVersion,
+		WorkDirs:       workDirs,
+		PrimaryWorkDir: primaryWD,
+		HostCaps:       protected.HostCaps.Normalize(),
+		ConfineWorkDir: protected.ConfineWorkDir,
+		Guardrails:     host.GuardrailBoundaryFromConfig(protected.Guardrails),
+		ModulesDir:     protected.ModulesDir,
+		MCPServers:     mcpServerIdentitiesFromSpecs(mcpSpecs),
+	}
+	scope := host.DeriveArchiveScope(pool.Namespace, boundary)
+	return scope, archiveDir, protected
+}
+
+func effectiveArchiveScopeFromHost(scope host.ArchiveScope, disabled bool) *EffectiveArchiveScope {
+	return &EffectiveArchiveScope{
+		Version:           scope.Version,
+		LogicalNamespace:  scope.LogicalNamespace,
+		ExplicitNamespace: scope.ExplicitNamespace,
+		BoundaryID:        scope.BoundaryID,
+		ScopeID:           scope.ScopeID,
+		PhysicalNamespace: scope.PhysicalNamespace,
+		HostCaps:          scope.Boundary.HostCaps.Names(),
+		WorkDirsCount:     len(scope.Boundary.WorkDirs),
+		ConfineWorkDir:    scope.Boundary.ConfineWorkDir,
+		HasModulesDir:     scope.Boundary.ModulesDir != "",
+		MCPServerCount:    len(scope.Boundary.MCPServers),
+		Disabled:          disabled,
+	}
 }
 
 // Diagnostic commands borrow no loader and must release the pin themselves.

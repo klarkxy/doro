@@ -1198,7 +1198,15 @@ func (a *App) runMCP(args []string) int {
 			fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
 			return 2
 		}
+		scopeCommon := common
+		if err := a.applyWorkspaceConfig(ModeMCP, &scopeCommon); err != nil {
+			fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
+			return 2
+		}
+		scopeCommon.finalizeHostCaps(ModeMCP)
+		scope, _, _ := a.resolveMCPArchiveScope(scopeCommon, pool)
 		eff.MaxSessions = pool.MaxHotVMs
+		eff.ArchiveScope = effectiveArchiveScopeFromHost(scope, pool.NoArchive)
 		return a.writeEffectiveConfig(eff)
 	}
 
@@ -1214,7 +1222,7 @@ func (a *App) runMCP(args []string) int {
 		return 2
 	}
 
-	archiveDir := a.protectMCPPaths(&common, pool)
+	scope, archiveDir, common := a.resolveMCPArchiveScope(common, pool)
 	workDirs := common.EffectiveWorkDirs(a.workDir())
 
 	buildRes, err := a.buildModules(ctx, common)
@@ -1238,6 +1246,7 @@ func (a *App) runMCP(args []string) int {
 	debugRec := a.openDebugRecorder(ModeMCP, common, common.PrimaryWorkDir(a.workDir()))
 	defer debugRec.Close()
 
+	boundary := scope.Boundary
 	srv, err := mcpserver.New(mcpserver.Config{
 		Version:                 a.version(),
 		TrustMode:               common.TrustMode,
@@ -1246,11 +1255,15 @@ func (a *App) runMCP(args []string) int {
 		MisuseHints:             buildRes.MisuseHints,
 		UnavailableCapabilities: buildRes.UnavailableCapabilities,
 		MCPServerNames:          mcpNames,
+		MCPServerIdentities:     scope.Boundary.MCPServers,
 		ModulesDir:              common.ModulesDir,
 		Modules:                 modulesReg,
 		HasLocalModules:         strings.TrimSpace(common.ModulesDir) != "",
 		WorkDirs:                workDirs,
+		ConfineWorkDir:          common.ConfineWorkDir,
+		Guardrails:              common.Guardrails,
 		Namespace:               pool.Namespace,
+		ArchiveBoundary:         &boundary,
 		MaxHotVMs:               pool.MaxHotVMs,
 		UnlimitedHotVMs:         pool.MaxHotVMs == 0,
 		IdleTTL:                 pool.IdleTTL,

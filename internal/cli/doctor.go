@@ -75,11 +75,14 @@ func (a *App) runDoctor(args []string) int {
 	fs.StringVar(&common.ConfigPath, "config", "", "user/model JSON file (default: DORO_CONFIG or normal discovery)")
 	fs.StringVar(&pool.ConfigPath, "mcp-config", "", "inspect a doro mcp --config file offline (the stdio probe uses isolated defaults, see DOCTOR.md)")
 	fs.Var(&workdirListFlag{dst: &common}, "workdir", "workspace to check (repeatable)")
+	fs.BoolVar(&common.ConfineWorkDir, "confine-workdir", false, "check confined workspace boundary as for doro mcp --confine-workdir")
 	fs.BoolVar(&common.TrustMode, "trust-mode", true, "inspect MCP trust policy")
 	fs.IntVar(&common.MaxSummaryBytes, "max-summary-bytes", common.MaxSummaryBytes,
 		fmt.Sprintf("offline task index size in UTF-8 bytes (%d-%d)", catalog.MinSummaryBytes, catalog.MaxSummaryBytes))
 	fs.StringVar(&pool.ArchiveDir, "archive-dir", "", "check session directory permissions without writing")
 	fs.BoolVar(&pool.NoArchive, "no-archive", false, "skip session storage as for doro mcp --no-archive")
+	fs.DurationVar(&pool.ArchiveRetention, "archive-retention", mcpserver.DefaultArchiveRetention, "retention window for counting active cold archives (0 = keep indefinitely)")
+	fs.StringVar(&pool.Namespace, "namespace", "", "inspect an explicit logical session namespace scope without echoing its name")
 	r := &doctorReport{out: a.stdout()}
 	err := parseFlagsWithLegacyPresetCheck(fs, args, nil, "doctor", true)
 	if errors.Is(err, flag.ErrHelp) {
@@ -95,6 +98,7 @@ func (a *App) runDoctor(args []string) int {
 		return 2
 	}
 	if err != nil || fs.NArg() != 0 || catalog.ValidateSummaryBytes(common.MaxSummaryBytes) != nil ||
+		pool.ArchiveRetention < 0 ||
 		(pool.NoArchive && strings.TrimSpace(pool.ArchiveDir) != "") {
 		fmt.Fprintln(a.stderr(), "doctor: invalid arguments. See doro doctor --help.")
 		return 2
@@ -105,8 +109,11 @@ func (a *App) runDoctor(args []string) int {
 	capsFlag.ApplyTo(&common)
 	visited := make(map[string]bool)
 	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	common.ConfineWorkDirSet = visited["confine-workdir"]
 	pool.ArchiveDirSet = visited["archive-dir"]
 	pool.NoArchiveSet = visited["no-archive"]
+	pool.ArchiveRetentionSet = visited["archive-retention"]
+	pool.NamespaceSet = visited["namespace"]
 	a.doctorMCPConfig(r, common, pool, visited)
 	r.runtime()
 	r.stdio()
@@ -184,11 +191,12 @@ func (a *App) doctorMCPConfig(r *doctorReport, common CommonFlags, pool MCPPoolF
 		r.skip("capabilities", "Resolve workspace settings before inspecting module visibility.")
 		r.skip("summary", "Resolve workspace settings first.")
 	} else {
+		common.finalizeHostCaps(ModeMCP)
 		dirs := common.EffectiveWorkDirs(a.workDir())
 		r.workdirs("mcp workdir", dirs)
-		r.storage(pool, dirs)
-		a.protectMCPPaths(&common, pool)
-		r.capabilities(a.readDoctorCapabilities(common))
+		scope, archiveDir, protectedCommon := a.resolveMCPArchiveScope(common, pool)
+		r.storage(pool, archiveDir, scope)
+		r.capabilities(a.readDoctorCapabilities(protectedCommon))
 	}
 	if CheckTrustMode(ModeMCP, common.TrustMode, hostcap.None()) != nil {
 		r.pass("trust", "Disabled. doro mcp will refuse to start. Enable only for trusted callers.")
@@ -245,23 +253,41 @@ func (r *doctorReport) workdirs(check string, dirs []string) {
 	r.pass(check, fmt.Sprintf("%d accessible.", len(dirs)))
 }
 
-func (r *doctorReport) storage(pool MCPPoolFlags, workDirs []string) {
+func formatDoctorArchiveScope(scope host.ArchiveScope) string {
+	nsLabel := "default"
+	if scope.ExplicitNamespace {
+		nsLabel = "explicit:" + scope.LogicalNamespaceDigest()
+	} else if scope.LogicalNamespace != "" {
+		nsLabel = "default:" + scope.LogicalNamespace
+	}
+	return fmt.Sprintf(
+		"namespace=%s, scope=%s, boundary=%s, host_caps=%s, workdirs=%d, confine=%t, mcp_servers=%d",
+		nsLabel,
+		scope.ScopeID,
+		scope.BoundaryID,
+		scope.Boundary.HostCaps.String(),
+		len(scope.Boundary.WorkDirs),
+		scope.Boundary.ConfineWorkDir,
+		len(scope.Boundary.MCPServers),
+	)
+}
+
+func (r *doctorReport) storage(pool MCPPoolFlags, dir string, scope host.ArchiveScope) {
 	if pool.NoArchive {
 		r.skip("storage", "Session archiving disabled.")
 		return
 	}
-	dir := strings.TrimSpace(pool.ArchiveDir)
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		dir = strings.TrimSpace(pool.ArchiveDir)
+	}
 	if dir == "" {
 		dir, _ = host.DefaultArchiveDir()
 	}
-	ns := strings.TrimSpace(pool.Namespace)
-	if ns == "" {
-		ns = host.NamespaceForWorkspaces(workDirs...)
-	}
-	// Save writes a temporary file in the namespace itself. An existing
-	// parent only needs to allow directory creation if that scope is missing.
-	scope := host.ArchiveScopeDir(dir, ns)
-	for path := scope; dir != ""; path = filepath.Dir(path) {
+	// Save writes a temporary file in the physical scope directory itself. An
+	// existing parent only needs to allow directory creation if that scope is missing.
+	scopeDir := host.ArchiveScopeDir(dir, scope.PhysicalNamespace)
+	for path := scopeDir; dir != ""; path = filepath.Dir(path) {
 		st, err := os.Stat(path)
 		if errors.Is(err, os.ErrNotExist) && filepath.Dir(path) != path {
 			if _, linkErr := os.Lstat(path); errors.Is(linkErr, os.ErrNotExist) {
@@ -269,16 +295,20 @@ func (r *doctorReport) storage(pool MCPPoolFlags, workDirs []string) {
 			}
 		}
 		access := doctorCreateDirectory
-		if path == scope {
+		if path == scopeDir {
 			access = doctorCreateFile
 		}
 		if err != nil || !st.IsDir() || !doctorDirectoryAccess(path, access) {
 			break
 		}
-		if path == scope {
-			r.pass("storage", "Session directory permissions allow access. No files written.")
+		if path == scopeDir {
+			archives, _, countErr := host.CountScopeArchives(dir, scope.PhysicalNamespace, pool.ArchiveRetention, time.Now())
+			if countErr != nil {
+				break
+			}
+			r.pass("storage", fmt.Sprintf("Session directory permissions allow access. No files written. (%s, archives=%d)", formatDoctorArchiveScope(scope), archives))
 		} else {
-			r.pass("storage", "Not created yet. Parent permits directory creation.")
+			r.pass("storage", fmt.Sprintf("Not created yet. Parent permits directory creation. (%s, archives=0)", formatDoctorArchiveScope(scope)))
 		}
 		return
 	}

@@ -137,24 +137,30 @@ func TestDoctorArchiveNamespace(t *testing.T) {
 			app, out, stderr := doctorFixture(t)
 			dirs := []string{t.TempDir(), t.TempDir()}
 			root := t.TempDir()
-			ns := tc.namespace
-			if ns == "" {
-				ns = host.NamespaceForWorkspaces(dirs...)
-			}
-			scope := host.ArchiveScopeDir(root, ns)
-			if tc.dangling {
-				if err := os.Symlink(filepath.Join(root, "missing"), scope); err != nil {
-					t.Skipf("cannot create test symlink: %v", err)
-				}
-			} else if err := os.WriteFile(scope, []byte("private"), 0600); err != nil {
-				t.Fatal(err)
-			}
 			cfg, err := json.Marshal(MCPConfigFile{Namespace: tc.namespace, WorkDirs: dirs, Archive: &MCPArchiveJSON{Dir: root}})
 			if err != nil {
 				t.Fatal(err)
 			}
 			file := filepath.Join(app.WorkDir, "mcp.json")
 			if err := os.WriteFile(file, cfg, 0600); err != nil {
+				t.Fatal(err)
+			}
+			common := DefaultCommonFlagsForMode(ModeMCP)
+			pool := DefaultMCPPoolFlags()
+			pool.ConfigPath = file
+			resolvedCfg, err := LoadMCPConfigFileForWorkDirs(file, common.EffectiveWorkDirs(app.workDir()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			applyMCPConfigFile(resolvedCfg, &common, &pool, map[string]bool{})
+			common.finalizeHostCaps(ModeMCP)
+			archiveScope, archiveDir, _ := app.resolveMCPArchiveScope(common, pool)
+			scope := host.ArchiveScopeDir(archiveDir, archiveScope.PhysicalNamespace)
+			if tc.dangling {
+				if err := os.Symlink(filepath.Join(root, "missing"), scope); err != nil {
+					t.Skipf("cannot create test symlink: %v", err)
+				}
+			} else if err := os.WriteFile(scope, []byte("private"), 0600); err != nil {
 				t.Fatal(err)
 			}
 			if code := app.Run([]string{"doctor", "--mcp-config", file}); code != 1 || stderr.Len() != 0 || strings.Contains(out.String(), root) || strings.Contains(out.String(), "private") {
@@ -165,11 +171,15 @@ func TestDoctorArchiveNamespace(t *testing.T) {
 	}
 }
 
+func doctorTestScope() host.ArchiveScope {
+	return host.DeriveArchiveScope("test", host.ArchiveBoundary{})
+}
+
 func checkDoctorStorage(t *testing.T, root string, want int) {
 	t.Helper()
 	var out bytes.Buffer
 	r := &doctorReport{out: &out}
-	r.storage(MCPPoolFlags{ArchiveDir: root, Namespace: "test"}, nil)
+	r.storage(MCPPoolFlags{ArchiveDir: root, Namespace: "test"}, root, doctorTestScope())
 	if r.exit != want || strings.Contains(out.String(), root) {
 		t.Fatalf("storage exit %d, want %d", r.exit, want)
 	}

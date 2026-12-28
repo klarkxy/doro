@@ -22,7 +22,7 @@ func TestDoctorScopePermissions(t *testing.T) {
 		t.Cleanup(func() { windows.CloseHandle(h) })
 	}
 	root := t.TempDir()
-	scope := host.ArchiveScopeDir(root, "test")
+	scope := host.ArchiveScopeDir(root, doctorTestScope().PhysicalNamespace)
 	if err := os.Mkdir(scope, 0700); err != nil {
 		t.Fatal(err)
 	}

@@ -55,15 +55,34 @@ type VMFactory func(ctx context.Context, spec VMSpec) (VM, error)
 // ModeVM adapts *mode.Session to host.VM, host.SlotInspector, and host.SlotRestorer
 // using mode.Session's native InspectBindings and RestoreBindingWithContext APIs (#76).
 type ModeVM struct {
-	session *mode.Session
+	session          *mode.Session
+	protectedGlobals map[string]struct{}
 }
 
 // NewModeVM wraps sess in a ModeVM implementing VM, SlotInspector, and SlotRestorer.
 func NewModeVM(sess *mode.Session) *ModeVM {
+	return NewModeVMWithProtectedGlobals(sess, nil)
+}
+
+// NewModeVMWithProtectedGlobals wraps sess in a ModeVM while marking the supplied
+// mounted module / global shortcut names as protected from session.restore().
+func NewModeVMWithProtectedGlobals(sess *mode.Session, globals []string) *ModeVM {
 	if sess == nil {
 		return nil
 	}
-	return &ModeVM{session: sess}
+	var protected map[string]struct{}
+	if len(globals) > 0 {
+		protected = make(map[string]struct{}, len(globals))
+		for _, g := range globals {
+			if name := strings.TrimSpace(g); name != "" {
+				protected[name] = struct{}{}
+			}
+		}
+		if len(protected) == 0 {
+			protected = nil
+		}
+	}
+	return &ModeVM{session: sess, protectedGlobals: protected}
 }
 
 // Session returns the underlying *mode.Session.
@@ -146,6 +165,7 @@ func (m *ModeVM) RestoreSlots(ctx context.Context, values map[string]json.RawMes
 	}
 
 	isConstByName := RestoreConstMapFromContext(ctx)
+	ctxProtected := RestoreProtectedGlobalsFromContext(ctx)
 	names := make([]string, 0, len(values))
 	for name := range values {
 		names = append(names, name)
@@ -159,10 +179,10 @@ func (m *ModeVM) RestoreSlots(ctx context.Context, values map[string]json.RawMes
 		if err := ctx.Err(); err != nil {
 			return rep, err
 		}
-		if isReservedRuntimeBinding(name) {
+		if IsReservedRuntimeBinding(name) || m.isProtectedGlobal(name) || hasProtectedGlobal(ctxProtected, name) {
 			rep.Skipped = append(rep.Skipped, SkippedBinding{
 				Name:   name,
-				Reason: "reserved runtime global cannot be overwritten by archive restore",
+				Reason: "reserved runtime or host capability global cannot be overwritten by archive restore",
 			})
 			continue
 		}
@@ -187,18 +207,152 @@ func (m *ModeVM) RestoreSlots(ctx context.Context, values map[string]json.RawMes
 	return rep, nil
 }
 
+type restoreProtectedGlobalsCtxKey struct{}
+
+// WithRestoreProtectedGlobals attaches additional protected global names
+// (mounted host modules, shortcuts, or window control objects) to ctx so
+// SlotRestorer implementations refuse to overwrite them during session.restore().
+func WithRestoreProtectedGlobals(ctx context.Context, names []string) context.Context {
+	if len(names) == 0 {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	merged := RestoreProtectedGlobalsFromContext(ctx)
+	if merged == nil {
+		merged = make(map[string]struct{}, len(names))
+	}
+	for _, raw := range names {
+		if n := strings.TrimSpace(raw); n != "" {
+			merged[n] = struct{}{}
+		}
+	}
+	if len(merged) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, restoreProtectedGlobalsCtxKey{}, merged)
+}
+
+// RestoreProtectedGlobalsFromContext returns a copy of any protected global names
+// attached via WithRestoreProtectedGlobals, or nil if none were attached.
+func RestoreProtectedGlobalsFromContext(ctx context.Context) map[string]struct{} {
+	if ctx == nil {
+		return nil
+	}
+	m, _ := ctx.Value(restoreProtectedGlobalsCtxKey{}).(map[string]struct{})
+	if len(m) == 0 {
+		return nil
+	}
+	cp := make(map[string]struct{}, len(m))
+	for k := range m {
+		cp[k] = struct{}{}
+	}
+	return cp
+}
+
+func hasProtectedGlobal(set map[string]struct{}, name string) bool {
+	if len(set) == 0 {
+		return false
+	}
+	_, ok := set[name]
+	return ok
+}
+
+func (m *ModeVM) isProtectedGlobal(name string) bool {
+	return m != nil && hasProtectedGlobal(m.protectedGlobals, name)
+}
+
 var reservedRuntimeBindings = map[string]struct{}{
 	"__proto__": {}, "prototype": {}, "constructor": {},
 	"globalThis": {}, "require": {}, "session": {}, "help": {}, "dir": {},
-	"exit": {}, "console": {}, "inputs": {}, "arguments": {}, "eval": {},
+	"exit": {}, "sleep": {}, "console": {}, "inputs": {}, "arguments": {}, "eval": {},
 	"undefined": {}, "NaN": {}, "Infinity": {},
+	"doro": {}, "user": {}, "show_view": {}, "ask_view": {},
+	"_": {}, "_error": {},
+	"setTimeout": {}, "clearTimeout": {}, "setInterval": {}, "clearInterval": {}, "queueMicrotask": {},
 }
 
-func isReservedRuntimeBinding(name string) bool {
+// IsReservedRuntimeBinding reports whether name belongs to built-in JS/mode
+// runtime primitives, turn-history bindings (_ / _n / _error), window control
+// objects (session / doro / user / show_view / ask_view), or internal __doro_*
+// slots that session.restore() must never overwrite.
+func IsReservedRuntimeBinding(name string) bool {
 	if _, bad := reservedRuntimeBindings[name]; bad {
 		return true
 	}
-	return strings.HasPrefix(name, "__doro_")
+	if strings.HasPrefix(name, "__doro_") {
+		return true
+	}
+	return isTurnResultBindingName(name)
+}
+
+func isTurnResultBindingName(name string) bool {
+	if len(name) < 2 || name[0] != '_' || name[1] < '1' || name[1] > '9' {
+		return false
+	}
+	for i := 2; i < len(name); i++ {
+		if name[i] < '0' || name[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// ProtectedGlobalsForRegistry inspects reg and returns the sorted list of mounted
+// native module names and host global convenience shortcuts that session.restore()
+// must refuse to overwrite for a VM created with reg.
+func ProtectedGlobalsForRegistry(reg mode.ModuleRegistry) []string {
+	if reg == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	add := func(name string) {
+		n := strings.TrimSpace(name)
+		if n == "" || strings.Contains(n, "/") {
+			return
+		}
+		seen[n] = struct{}{}
+	}
+	for _, modName := range reg.ListNative() {
+		add(modName)
+		if strings.HasPrefix(modName, "mcp/") {
+			add("mcp")
+		}
+	}
+	if _, ok := reg.LookupNative("fs"); ok {
+		add("fs")
+		add("glob")
+	}
+	if _, ok := reg.LookupNative("workspace"); ok {
+		add("workspace")
+		add("cd")
+		add("pwd")
+	}
+	if _, ok := reg.LookupNative("exec"); ok {
+		add("exec")
+		add("$")
+	}
+	if _, err := reg.LoadSource("/node_modules/$/index.js"); err == nil {
+		add("$")
+	}
+	if _, err := reg.LoadSource("/node_modules/process/index.js"); err == nil {
+		add("process")
+	}
+	if helper, ok := reg.(interface{ HelpGlobals() []string }); ok {
+		for _, g := range helper.HelpGlobals() {
+			add(g)
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
+	}
+	slices.Sort(out)
+	return out
 }
 
 // ModeVMFactory returns a VMFactory backed by *ModeVM (*mode.Session) using static opts.
@@ -219,7 +373,7 @@ func ModeVMFactory(opts mode.Options) VMFactory {
 		if err != nil {
 			return nil, err
 		}
-		return NewModeVM(sess), nil
+		return NewModeVMWithProtectedGlobals(sess, ProtectedGlobalsForRegistry(local.Modules)), nil
 	}
 }
 
@@ -256,7 +410,7 @@ func ModeVMFactoryWithBuilder(build func(ctx context.Context, spec VMSpec) (mode
 			}
 			return nil, err
 		}
-		mvm := NewModeVM(sess)
+		mvm := NewModeVMWithProtectedGlobals(sess, ProtectedGlobalsForRegistry(opts.Modules))
 		if cleanup == nil {
 			return mvm, nil
 		}

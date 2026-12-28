@@ -19,6 +19,7 @@ import (
 	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/hostcap"
+	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -76,6 +77,11 @@ type Config struct {
 	// MCPServerNames lists mounted downstream MCP server names for dynamic tools/list introspection.
 	MCPServerNames []string
 
+	// MCPServerIdentities supplies secret-free opaque identities for configured
+	// downstream MCP servers (full HTTP target URL or stdio command + ordered args
+	// hashed into TargetDigest) used to derive the ArchiveBoundary scope.
+	MCPServerIdentities []host.MCPServerIdentity
+
 	// ModulesDir optionally mounts a local directory as read-only virtual CommonJS modules.
 	// When empty (and Modules is nil), no modules are available to require().
 	ModulesDir string
@@ -95,11 +101,25 @@ type Config struct {
 	HasLocalModules bool
 
 	// WorkDirs optionally supplies workspace root directories used to derive the
-	// default session Namespace (when Namespace is empty) and default session CWD.
+	// default session Namespace (when Namespace is empty), ArchiveBoundary, and default CWD.
 	WorkDirs []string
 
-	// Namespace optionally overrides the logical session namespace used for scope isolation.
+	// ConfineWorkDir reports whether workspace confinement (--confine-workdir) is active.
+	// Included in ArchiveBoundary and enforced when re-validating restored session CWDs.
+	ConfineWorkDir bool
+
+	// Guardrails configures effective path guardrails (user-configured plus internal
+	// host protections). Included in ArchiveBoundary and enforced on CWD restore.
+	Guardrails pathguard.PathGuardConfig
+
+	// Namespace optionally overrides the logical session namespace used for logical grouping.
+	// Physical archive isolation always combines this logical namespace with ArchiveBoundary.
 	Namespace string
+
+	// ArchiveBoundary optionally supplies a pre-assembled ArchiveBoundary; when nil,
+	// ResolveArchiveScope constructs it from WorkDirs, HostCaps, ConfineWorkDir,
+	// Guardrails, ModulesDir, and MCPServerIdentities (or MCPServerNames).
+	ArchiveBoundary *host.ArchiveBoundary
 
 	// MaxHotVMs bounds simultaneously live Hot VMs in the Host pool.
 	// Zero uses DefaultMaxHotVMs (64) unless UnlimitedHotVMs is true.
@@ -235,11 +255,39 @@ type RunCodeOutput struct {
 	BackgroundSourceWarningsDropped int                            `json:"background_source_warnings_dropped,omitempty"`
 }
 
+// ResolveArchiveScope derives the canonical logical + physical archive scope for cfg
+// using the unified host.DeriveArchiveScope rule.
+func (cfg Config) ResolveArchiveScope() host.ArchiveScope {
+	if cfg.ArchiveBoundary != nil {
+		return host.DeriveArchiveScope(cfg.Namespace, *cfg.ArchiveBoundary)
+	}
+	servers := slices.Clone(cfg.MCPServerIdentities)
+	if len(servers) == 0 && len(cfg.MCPServerNames) > 0 {
+		servers = make([]host.MCPServerIdentity, 0, len(cfg.MCPServerNames))
+		for _, name := range cfg.MCPServerNames {
+			if trimmed := strings.TrimSpace(name); trimmed != "" {
+				servers = append(servers, host.MCPServerIdentity{Name: trimmed})
+			}
+		}
+	}
+	boundary := host.ArchiveBoundary{
+		Version:        host.ArchiveBoundaryVersion,
+		WorkDirs:       cfg.WorkDirs,
+		HostCaps:       cfg.HostCaps,
+		ConfineWorkDir: cfg.ConfineWorkDir,
+		Guardrails:     host.GuardrailBoundaryFromConfig(cfg.Guardrails),
+		ModulesDir:     cfg.ModulesDir,
+		MCPServers:     servers,
+	}
+	return host.DeriveArchiveScope(cfg.Namespace, boundary)
+}
+
 // Server exposes doro mode over MCP stdio with a single run_code tool backed by host.Manager.
 type Server struct {
 	cfg            Config
 	modeOpts       mode.Options
 	defaultTimeout time.Duration
+	scope          host.ArchiveScope
 	namespace      string
 	hostMgr        *host.Manager
 	closeModules   func() error
@@ -358,14 +406,29 @@ func New(cfg Config) (server *Server, err error) {
 		hasLocalModules = true
 	}
 
-	ns := strings.TrimSpace(cfg.Namespace)
-	if ns == "" && len(cfg.WorkDirs) > 0 {
-		ns = host.NamespaceForWorkspaces(cfg.WorkDirs...)
-	}
+	scope := cfg.ResolveArchiveScope()
+	ns := scope.PhysicalNamespace
 
 	defaultCWD := ""
 	if len(cfg.WorkDirs) > 0 {
 		defaultCWD = host.ResolveWorkspaceDir(strings.TrimSpace(cfg.WorkDirs[0]))
+	}
+
+	caps := cfg.HostCaps.Normalize()
+	restorePolicy := &host.RestorePolicy{
+		ExpectedNamespace: ns,
+		FallbackCWD:       defaultCWD,
+		DiscardEnv:        !caps.Env,
+	}
+	if len(cfg.WorkDirs) > 0 || caps.HasFS() || caps.HasWorkspace() || cfg.ConfineWorkDir {
+		pg, err := pathguard.NewPathGuard(cfg.WorkDirs, cfg.ConfineWorkDir, cfg.Guardrails)
+		if err != nil {
+			return nil, err
+		}
+		restorePolicy.PathGuard = pg
+		if restorePolicy.FallbackCWD == "" {
+			restorePolicy.FallbackCWD = pg.PrimaryRoot()
+		}
 	}
 
 	store := cfg.ArchiveStore
@@ -471,6 +534,7 @@ func New(cfg Config) (server *Server, err error) {
 		ModeOptions:   baseModeOpts,
 		VMFactory:     vmFactory,
 		ArchiveStore:  store,
+		RestorePolicy: restorePolicy,
 		Clock:         cfg.Clock,
 	})
 	if err != nil {
@@ -486,6 +550,7 @@ func New(cfg Config) (server *Server, err error) {
 		cfg:             cfg,
 		modeOpts:        baseModeOpts,
 		defaultTimeout:  timeout,
+		scope:           scope,
 		namespace:       ns,
 		hostMgr:         hostMgr,
 		closeModules:    closeModules,
@@ -695,9 +760,14 @@ func (s *Server) HostManager() *host.Manager {
 	return s.hostMgr
 }
 
-// Namespace returns the resolved logical session namespace for this Server.
+// Namespace returns the resolved physical session archive namespace for this Server.
 func (s *Server) Namespace() string {
 	return s.namespace
+}
+
+// ArchiveScope returns the resolved logical and physical archive scope for this Server.
+func (s *Server) ArchiveScope() host.ArchiveScope {
+	return s.scope
 }
 
 // ActiveSessions returns the number of currently live Hot VMs in the Host pool.

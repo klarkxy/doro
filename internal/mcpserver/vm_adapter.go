@@ -169,7 +169,7 @@ func newMCPSessionVM(ctx context.Context, cfg mcpVMBuildConfig) (*mcpSessionVM, 
 	}
 
 	vm := &mcpSessionVM{
-		inner:   host.NewModeVM(sess),
+		inner:   host.NewModeVMWithProtectedGlobals(sess, host.ProtectedGlobalsForRegistry(overlay)),
 		cleanup: cfg.Cleanup,
 	}
 

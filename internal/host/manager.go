@@ -69,6 +69,11 @@ type Config struct {
 	// ArchiveObserver optionally observes archive and wake lifecycle transitions.
 	ArchiveObserver ArchiveObserver
 
+	// RestorePolicy optionally hardens same-scope archive wake-up and binding restore
+	// (scope enforcement, PathGuard CWD re-validation, disabled-env dropping, and
+	// protected host/window globals).
+	RestorePolicy *RestorePolicy
+
 	// Clock optionally supplies the time source (defaults to time.Now) for deterministic tests.
 	Clock func() time.Time
 }
@@ -95,6 +100,7 @@ type Manager struct {
 	vmFactory              VMFactory
 	store                  ArchiveStore
 	observer               ArchiveObserver
+	restorePolicy          *RestorePolicy
 	clock                  func() time.Time
 
 	closeCtx    context.Context
@@ -178,6 +184,7 @@ func NewManager(cfg Config) (*Manager, error) {
 		vmFactory:              factory,
 		store:                  cfg.ArchiveStore,
 		observer:               cfg.ArchiveObserver,
+		restorePolicy:          cloneRestorePolicy(cfg.RestorePolicy),
 		clock:                  clk,
 		closeCtx:               closeCtx,
 		closeCancel:            closeCancel,
@@ -283,14 +290,14 @@ func (m *Manager) Acquire(ctx context.Context, key SessionKey, opts AcquireOptio
 	}
 	defer m.inFlightWG.Done()
 
-	_, snap, created, woke, prevArchive, err := m.ensureHotSession(ctx, key, opts.CWD, opts.Env, false)
+	_, snap, created, woke, prevArchive, restoreNotice, err := m.ensureHotSession(ctx, key, opts.CWD, opts.Env, false)
 	if err != nil {
 		return AcquireResult{}, err
 	}
 
 	var notice string
 	if woke {
-		notice = formatWakeNotice(key, prevArchive, snap.VMGeneration, true)
+		notice = appendNotice(formatWakeNotice(key, prevArchive, snap.VMGeneration, true), restoreNotice)
 	}
 
 	return AcquireResult{
@@ -395,7 +402,7 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 	}
 	defer m.inFlightWG.Done()
 
-	s, _, _, woke, prevArchive, err := m.ensureHotSession(ctx, key, opts.CWD, opts.Env, true)
+	s, _, _, woke, prevArchive, restoreNotice, err := m.ensureHotSession(ctx, key, opts.CWD, opts.Env, true)
 	if err != nil {
 		return SubmitResult{}, err
 	}
@@ -504,7 +511,7 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 	}
 
 	if interceptTwoBeat {
-		notice := formatWakeNotice(key, prevArchive, twoBeatSnap.VMGeneration, false)
+		notice := appendNotice(formatWakeNotice(key, prevArchive, twoBeatSnap.VMGeneration, false), restoreNotice)
 		return SubmitResult{
 			SessionID:       twoBeatSnap.SessionID,
 			Key:             twoBeatSnap.Key,
@@ -692,7 +699,7 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 
 	var notice string
 	if woke {
-		notice = formatWakeNotice(key, effectivePrev, vmGen, true)
+		notice = appendNotice(formatWakeNotice(key, effectivePrev, vmGen, true), restoreNotice)
 	}
 
 	return SubmitResult{
@@ -1567,7 +1574,7 @@ func (m *Manager) ensureHotSession(
 	initCWD string,
 	initEnv map[string]string,
 	markBusy bool,
-) (s *logicalSession, snap SessionSnapshot, created bool, woke bool, prevArchive *ArchiveRecord, err error) {
+) (s *logicalSession, snap SessionSnapshot, created bool, woke bool, prevArchive *ArchiveRecord, restoreNotice string, err error) {
 	for {
 		var (
 			waitCh          chan struct{}
@@ -1670,19 +1677,19 @@ func (m *Manager) ensureHotSession(
 		})
 
 		if retErr != nil {
-			return nil, SessionSnapshot{}, false, false, nil, retErr
+			return nil, SessionSnapshot{}, false, false, nil, "", retErr
 		}
 		if fastHit {
-			return s, snap, false, false, nil, nil
+			return s, snap, false, false, nil, "", nil
 		}
 		if waitCh != nil {
 			select {
 			case <-waitCh:
 				continue
 			case <-ctx.Done():
-				return nil, SessionSnapshot{}, false, false, nil, ctx.Err()
+				return nil, SessionSnapshot{}, false, false, nil, "", ctx.Err()
 			case <-m.closeCtx.Done():
-				return nil, SessionSnapshot{}, false, false, nil, ErrHostClosed
+				return nil, SessionSnapshot{}, false, false, nil, "", ErrHostClosed
 			}
 		}
 
@@ -1745,10 +1752,10 @@ func (m *Manager) ensureHotSession(
 				}
 			})
 			if retErr != nil {
-				return nil, SessionSnapshot{}, false, false, nil, retErr
+				return nil, SessionSnapshot{}, false, false, nil, "", retErr
 			}
 			if confirmedHit {
-				return s, snap, false, false, nil, nil
+				return s, snap, false, false, nil, "", nil
 			}
 			if deadArchive != nil {
 				archCtx, cancelArch := m.deriveRunContext(ctx)
@@ -1770,7 +1777,7 @@ func (m *Manager) ensureHotSession(
 		// Handle placeholder hydration from ArchiveStore outside m.mu with panic-safe cleanup.
 		persisted, loadErr := m.loadPlaceholderFromStore(ctx, key, loadPlaceholder)
 		if loadErr != nil {
-			return nil, SessionSnapshot{}, false, false, nil, loadErr
+			return nil, SessionSnapshot{}, false, false, nil, "", loadErr
 		}
 
 		// Re-acquire lock to hydrate placeholder and reserve a hot slot.
@@ -1852,20 +1859,20 @@ func (m *Manager) ensureHotSession(
 		})
 
 		if retErr != nil {
-			return nil, SessionSnapshot{}, false, false, nil, retErr
+			return nil, SessionSnapshot{}, false, false, nil, "", retErr
 		}
 		if poolWait != nil {
 			select {
 			case <-poolWait:
 				continue
 			case <-ctx.Done():
-				return nil, SessionSnapshot{}, false, false, nil, ctx.Err()
+				return nil, SessionSnapshot{}, false, false, nil, "", ctx.Err()
 			case <-m.closeCtx.Done():
-				return nil, SessionSnapshot{}, false, false, nil, ErrHostClosed
+				return nil, SessionSnapshot{}, false, false, nil, "", ErrHostClosed
 			}
 		}
 		if poolErr != nil {
-			return nil, SessionSnapshot{}, false, false, nil, poolErr
+			return nil, SessionSnapshot{}, false, false, nil, "", poolErr
 		}
 
 		return m.attachFreshVM(ctx, loadPlaceholder, spec, victim, isCreated, isWoke, prev)
@@ -1898,6 +1905,14 @@ func (m *Manager) loadPlaceholderFromStore(ctx context.Context, key SessionKey, 
 		return nil, fmt.Errorf("host: load archived session %q: %w", key, loadErr)
 	}
 	if persisted != nil {
+		// Verify archive belongs to the exact requested physical scope/key BEFORE
+		// hydrating History, manifest, bindings, CWD, or Env onto the logical session.
+		loadedKey := persisted.Key.Normalize()
+		if loadedKey != key || (m.restorePolicy != nil && m.restorePolicy.ExpectedNamespace != "" && loadedKey.Namespace != m.restorePolicy.ExpectedNamespace) {
+			completed = true
+			return nil, nil
+		}
+
 		// FileArchiveStore decodes into a new, exclusively owned session.
 		// A custom store may retain everything it returns. Take private
 		// copies before publishing and without holding the pool lock.
@@ -1912,9 +1927,82 @@ func (m *Manager) loadPlaceholderFromStore(ctx context.Context, key SessionKey, 
 		if !owned || (m.maxHistoryEntries > 0 && len(persisted.History) > m.maxHistoryEntries) {
 			persisted.History = trimAndCloneHistory(persisted.History, m.maxHistoryEntries)
 		}
+		if m.restorePolicy != nil && m.restorePolicy.DiscardEnv {
+			persisted.Env = nil
+			persisted.UnsetEnv = nil
+		}
 	}
 	completed = true
 	return persisted, nil
+}
+
+func (m *Manager) sanitizeWakeSpec(spec *VMSpec) (mutated bool, notice string) {
+	if m.restorePolicy == nil {
+		return false, ""
+	}
+	if m.restorePolicy.DiscardEnv && (len(spec.Env) > 0 || len(spec.UnsetEnv) > 0) {
+		spec.Env = nil
+		spec.UnsetEnv = nil
+		mutated = true
+	}
+	pg := m.restorePolicy.PathGuard
+	if pg == nil {
+		return mutated, ""
+	}
+	fallback := strings.TrimSpace(m.restorePolicy.FallbackCWD)
+	if fallback == "" {
+		fallback = pg.PrimaryRoot()
+	}
+	if fallback == "" {
+		fallback = m.defaultCWD
+	}
+
+	var notices []string
+	origCWD := spec.CWD
+	origInitial := spec.InitialCWD
+
+	if strings.TrimSpace(spec.CWD) == "" {
+		if fallback != "" && spec.CWD != fallback {
+			spec.CWD = fallback
+			mutated = true
+		}
+	} else {
+		resolved, reason, ok := validateRestoredDirectory(pg, spec.CWD)
+		if !ok {
+			spec.CWD = fallback
+			mutated = true
+			notices = append(notices, fmt.Sprintf("Archived working directory is no longer valid (%s); fell back to the current primary workspace.", reason))
+		} else if resolved != spec.CWD {
+			spec.CWD = resolved
+			mutated = true
+		}
+	}
+
+	if strings.TrimSpace(spec.InitialCWD) == "" {
+		if fallback != "" && spec.InitialCWD != fallback {
+			spec.InitialCWD = fallback
+			mutated = true
+		}
+	} else if origInitial == origCWD {
+		if spec.InitialCWD != spec.CWD {
+			spec.InitialCWD = spec.CWD
+			mutated = true
+		}
+	} else {
+		resolved, reason, ok := validateRestoredDirectory(pg, spec.InitialCWD)
+		if !ok {
+			spec.InitialCWD = fallback
+			mutated = true
+			if len(notices) == 0 {
+				notices = append(notices, fmt.Sprintf("Archived initial working directory is no longer valid (%s); fell back to the current primary workspace.", reason))
+			}
+		} else if resolved != spec.InitialCWD {
+			spec.InitialCWD = resolved
+			mutated = true
+		}
+	}
+
+	return mutated, strings.Join(notices, " ")
 }
 
 func (m *Manager) attachFreshVM(
@@ -1925,7 +2013,7 @@ func (m *Manager) attachFreshVM(
 	isCreated bool,
 	isWoke bool,
 	prevArchive *ArchiveRecord,
-) (*logicalSession, SessionSnapshot, bool, bool, *ArchiveRecord, error) {
+) (*logicalSession, SessionSnapshot, bool, bool, *ArchiveRecord, string, error) {
 	completed := false
 	var createdVM *managedVM
 
@@ -1950,13 +2038,21 @@ func (m *Manager) attachFreshVM(
 	// Complete LRU victim archival (and close its physical VM) BEFORE creating the replacement VM
 	// so live physical VMs never exceed MaxHotVMs.
 	if err := m.evictForReplacement(ctx, victim); err != nil {
-		return nil, SessionSnapshot{}, false, false, nil, err
+		return nil, SessionSnapshot{}, false, false, nil, "", err
+	}
+
+	var (
+		specMutated   bool
+		restoreNotice string
+	)
+	if isWoke && m.restorePolicy != nil {
+		specMutated, restoreNotice = m.sanitizeWakeSpec(&spec)
 	}
 
 	var createErr error
 	createdVM, createErr = m.createManagedVM(ctx, spec)
 	if createErr != nil {
-		return nil, SessionSnapshot{}, false, false, nil, fmt.Errorf("host: create VM for session %q: %w", s.key, createErr)
+		return nil, SessionSnapshot{}, false, false, nil, "", fmt.Errorf("host: create VM for session %q: %w", s.key, createErr)
 	}
 	now := m.now()
 
@@ -1974,6 +2070,14 @@ func (m *Manager) attachFreshVM(
 			return
 		}
 
+		if specMutated {
+			s.initialCWD = strings.Clone(spec.InitialCWD)
+			s.cwd = strings.Clone(spec.CWD)
+			if m.restorePolicy != nil && m.restorePolicy.DiscardEnv {
+				s.env = nil
+				s.unsetEnv = nil
+			}
+		}
 		s.publishVMLocked(createdVM)
 		s.lastActiveAt = now
 		s.lastActiveSeq = m.nextSeqLocked()
@@ -1987,7 +2091,7 @@ func (m *Manager) attachFreshVM(
 	})
 
 	if retErr != nil {
-		return nil, SessionSnapshot{}, false, false, nil, retErr
+		return nil, SessionSnapshot{}, false, false, nil, "", retErr
 	}
 
 	if isWoke && m.observer != nil {
@@ -1998,11 +2102,11 @@ func (m *Manager) attachFreshVM(
 		}()
 		completed = true
 		m.observer.OnWoken(snap, cloneArchiveRecord(prevArchive))
-		return s, snap, isCreated, isWoke, prevArchive, nil
+		return s, snap, isCreated, isWoke, prevArchive, restoreNotice, nil
 	}
 
 	completed = true
-	return s, snap, isCreated, isWoke, prevArchive, nil
+	return s, snap, isCreated, isWoke, prevArchive, restoreNotice, nil
 }
 
 // ensureHotSlotForLocked guarantees a hot slot for target under m.mu.
@@ -2256,7 +2360,10 @@ func (m *Manager) restoreSessionArchive(ctx context.Context, key SessionKey, nam
 			return RestoreReport{}, fmt.Errorf("host: load archive for restore %q: %w", key, err)
 		}
 		if persisted != nil {
-			archiveRec = cloneArchiveRecord(&persisted.Archive)
+			loadedKey := persisted.Key.Normalize()
+			if loadedKey == key && (m.restorePolicy == nil || m.restorePolicy.ExpectedNamespace == "" || loadedKey.Namespace == m.restorePolicy.ExpectedNamespace) {
+				archiveRec = cloneArchiveRecord(&persisted.Archive)
+			}
 		}
 	}
 
@@ -2286,7 +2393,11 @@ func (m *Manager) restoreSessionArchive(ctx context.Context, key SessionKey, nam
 				}
 			}
 			vmCtx, cancelVM := m.deriveRunContext(ctx)
-			vmReport, err := restorer.RestoreSlots(withRestoreConstMap(vmCtx, isConstByName), toRestore)
+			restoreCtx := withRestoreConstMap(vmCtx, isConstByName)
+			if m.restorePolicy != nil && len(m.restorePolicy.ProtectedGlobals) > 0 {
+				restoreCtx = WithRestoreProtectedGlobals(restoreCtx, m.restorePolicy.ProtectedGlobals)
+			}
+			vmReport, err := restorer.RestoreSlots(restoreCtx, toRestore)
 			cancelVM()
 			if err != nil {
 				return RestoreReport{}, fmt.Errorf("host: restore slots into VM for %q: %w", key, err)

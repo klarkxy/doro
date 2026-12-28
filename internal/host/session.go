@@ -343,6 +343,18 @@ func formatWakeNotice(key SessionKey, prev *ArchiveRecord, newGen int, codeExecu
 	return b.String()
 }
 
+func appendNotice(base, extra string) string {
+	extra = strings.TrimSpace(extra)
+	if extra == "" {
+		return base
+	}
+	base = strings.TrimSpace(base)
+	if base == "" {
+		return extra
+	}
+	return base + " " + extra
+}
+
 func formatBoundedList(items []string) string {
 	if len(items) == 0 {
 		return ""

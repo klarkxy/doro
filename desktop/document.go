@@ -21,7 +21,9 @@ func (a *workspace) document(p *sheet) {
 				case "prompt":
 					a.prompt(p, r)
 				case "busy":
-					ui.Text("运行中…").Style(muted, s.Padding(8, 100))
+					a.busy(p)
+				case "markdown":
+					a.markdownRow(r)
 				default:
 					a.line(p, r)
 				}
@@ -36,7 +38,7 @@ func (a *workspace) document(p *sheet) {
 func (a *workspace) line(p *sheet, r *row) {
 	color := quiet
 	pad := float32(4)
-	if r.kind == "input" {
+	if r.kind == "input" || r.kind == "question" || r.kind == "tool" {
 		pad = 18
 		color = ink
 	}
@@ -48,8 +50,11 @@ func (a *workspace) line(p *sheet, r *row) {
 	}
 	ui.Row().Style(s.Width(s.Fill), s.Padding(pad, 0, 5, 0), s.Align(s.Start), s.Gap(10)).Children(func() {
 		caption := r.caption
-		if r.kind == "input" {
+		switch r.kind {
+		case "input", "tool":
 			caption += "  JS ›"
+		case "question":
+			caption += "  AI ›"
 		}
 		ui.Text(func() string {
 			if r.expired(p) {
@@ -57,13 +62,22 @@ func (a *workspace) line(p *sheet, r *row) {
 			}
 			return caption
 		}).Style(s.Width(90), s.Shrink(0), s.Font(mono), s.FontSize(14), s.LineHeight(1.6), s.FontWeight(s.Semibold), s.TextColor(color), s.TextAlign(s.End))
-		text := ui.Text(func() string { return r.display(p) }).Style(s.Grow(1), s.MinWidth(0), s.Font(mono), s.LineHeight(1.5), s.FontSize(func() float32 { return float32(a.font.Get()) }))
+		text := ui.Text(func() string { return strings.ReplaceAll(r.display(p), "\x1b", "\\x1b") }).Style(s.Grow(1), s.MinWidth(0), s.Font(mono), s.LineHeight(1.5), s.FontSize(func() float32 { return float32(a.font.Get()) }))
 		if r.kind == "error" || r.kind == "log" || r.kind == "note" {
 			text.Style(s.TextColor(color))
 		}
-		if r.kind == "input" {
+		if r.kind == "input" || r.kind == "question" || r.kind == "tool" {
 			action("pencil-line", "复制到提示符", "", func() {
+				if st := p.editors[p.draft]; st != nil && st.Composing() {
+					return
+				}
 				if p.run.Peek() != nil || p.ended.Peek() {
+					return
+				}
+				if p.ai.Peek() != (r.kind == "question") {
+					p.toggleMode()
+				}
+				if p.ai.Peek() != (r.kind == "question") {
 					return
 				}
 				old := p.draft.String()
@@ -71,12 +85,21 @@ func (a *workspace) line(p *sheet, r *row) {
 					old += "\n"
 				}
 				p.draft.Set(old + r.text)
+				target := p.draft
+				a.c.Post(func() {
+					if a.closed.Load() || p.draft != target || p.run.Peek() != nil {
+						return
+					}
+					if st := p.editors[target]; st != nil {
+						st.Select(target.Len(), target.Len())
+					}
+				})
 				p.pos = len(p.history)
 				if st := p.editors[p.draft]; st != nil {
 					st.Select(p.draft.Len(), p.draft.Len())
 				}
 				a.bottom()
-			})
+			}).KeepFocus()
 		} else {
 			action("copy", "复制输出", "", func() { a.c.WriteClipboard(r.display(p)) })
 		}
@@ -86,14 +109,38 @@ func (a *workspace) line(p *sheet, r *row) {
 func (a *workspace) prompt(p *sheet, r *row) {
 	if r.id == 1 {
 		ui.Column().Style(s.Padding(28, 10, 7, 24), s.Gap(6)).Children(func() {
-			ui.Text("JavaScript").Style(s.FontWeight(s.Semibold), s.FontSize(19))
-			ui.Text("输入表达式，按 Enter 运行。Shift + Enter 换行。").Style(muted, s.FontSize(13))
+			ui.Text(func() string {
+				if p.ai.Get() {
+					return "向 doro 提问"
+				}
+				return "JavaScript"
+			}).Style(s.FontWeight(s.Semibold), s.FontSize(19))
+			ui.Text(func() string {
+				if p.model.Get() != "" {
+					return "Enter 提交，Shift + Enter 换行，Ctrl + / 切换 AI 和 JS。"
+				}
+				return "输入表达式，按 Enter 运行。Shift + Enter 换行。"
+			}).Style(muted, s.FontSize(13))
 		})
 	}
 	ui.Row().Style(s.Width(s.Fill), s.Padding(18, 0, 70, 0), s.Align(s.Start), s.Gap(10)).Children(func() {
-		ui.Text("user  JS ›").Style(s.Width(90), s.Shrink(0), s.Font(mono), s.FontSize(14), s.LineHeight(1.6), s.TextAlign(s.End), s.FontWeight(s.Bold), s.TextColor(pink))
+		mode := ui.ButtonBase().KeepFocus().Label("切换 AI 和 JS").OnClick(func() { p.toggleMode(); a.c.Post(a.focus) }).Style(s.Width(90), s.Shrink(0))
+		mode.Disabled(func() bool { return p.model.Get() == "" })
+		mode.Children(func() {
+			ui.Text(func() string {
+				if p.ai.Get() {
+					return "user  AI ›"
+				}
+				return "user  JS ›"
+			}).Style(s.Width(90), s.Shrink(0), s.Font(mono), s.FontSize(14), s.LineHeight(1.6), s.TextAlign(s.End), s.FontWeight(s.Bold), s.TextColor(pink))
+		})
 		ui.Column().Style(flex).Children(func() {
-			ui.DynamicOn(a.font.Get, func(font int) {
+			type key struct {
+				font int
+				ai   bool
+			}
+			ui.DynamicOn(func() key { return key{a.font.Get(), p.ai.Get()} }, func(k key) {
+				font := k.font
 				// The full CrychicUI CodeEditor always adds a status bar and
 				// fixed height. Use the same editor engine with FitContent.
 				st := p.editors[p.draft]
@@ -105,6 +152,12 @@ func (a *workspace) prompt(p *sheet, r *row) {
 						Placeholder: "1 + 2",
 					}
 					p.editors[p.draft] = st
+				}
+				if k.ai {
+					st.NoAutoClose = true
+					st.Label = "AI 输入"
+					st.Placeholder = "输入问题…"
+					st.Font.Family = ui.Untrack(a.c.Theme).Font
 				}
 				st.Font.Size = float32(font)
 				st.OnInput = func(ev editor.InputEvent) bool {
@@ -118,6 +171,11 @@ func (a *workspace) prompt(p *sheet, r *row) {
 						return ev.Mods == ui.Cmd && (ev.Key == ui.KeyEnter || ev.Key == ui.KeySlash)
 					}
 					switch {
+					case ev.Key == ui.KeySlash && ev.Mods == ui.Cmd:
+						if !ev.Repeat {
+							p.toggleMode()
+						}
+						return true
 					case ev.Key == ui.KeyEnd && ev.Mods == ui.Cmd:
 						a.bottom()
 						return true
@@ -125,7 +183,7 @@ func (a *workspace) prompt(p *sheet, r *row) {
 						if ev.Repeat {
 							return true
 						}
-						if ev.Mods == 0 && console.IsIncompleteJS(p.draft.String()) {
+						if !k.ai && ev.Mods == 0 && console.IsIncompleteJS(p.draft.String()) {
 							return false
 						}
 						a.submit(p)
@@ -162,14 +220,18 @@ func (a *workspace) prompt(p *sheet, r *row) {
 					return false
 				}
 				p.field = editor.View(st).Style(s.Width(s.Fill), s.MinHeight(26))
-				if !a.drawer.Peek() && !a.inspector.Peek() {
+				if !a.picker.Peek() && !a.drawer.Peek() && !a.inspector.Peek() {
 					if a.current.Peek() == p.id {
 						p.field.AutoFocus(ui.FocusOptions{PreventScroll: true})
 					}
 				}
 			})
 		})
-		action("play", "运行代码", "", func() {
+		buttonLabel := "运行代码"
+		if p.win.Doro() != nil {
+			buttonLabel = "提交"
+		}
+		action("play", buttonLabel, "", func() {
 			if strings.TrimSpace(p.draft.String()) != "" {
 				a.submit(p)
 			}

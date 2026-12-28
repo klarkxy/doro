@@ -508,3 +508,23 @@ func TestRecursivePanelRemoval(t *testing.T) {
 		t.Fatal("cleanup resurrected a panel")
 	}
 }
+
+func TestSelectionCopiesBeforeInterrupt(t *testing.T) {
+	a, tt := fixture(t)
+	p := a.active()
+	runLine(t, tt, p, "12345 * 2")
+	tt.Type("await sleep(30000)")
+	tt.Key(0, ui.KeyEnter)
+	waitExecuting(t, p)
+	bounds, ok := tt.Find("24690")
+	if !ok {
+		t.Fatal(tt.Texts())
+	}
+	tt.ClickCount(ui.Point{X: bounds.X + 12, Y: bounds.Y + bounds.H/2}, 2)
+	tt.Key(ui.Cmd, ui.KeyC)
+	if tt.Clipboard() != "24690" || p.run.Peek() == nil || p.run.Peek().stopping.Peek() {
+		t.Fatalf("copy shortcut got %q; stopped execution=%t", tt.Clipboard(), p.run.Peek() == nil || p.run.Peek().stopping.Peek())
+	}
+	p.stop()
+	waitIdle(t, tt, p)
+}

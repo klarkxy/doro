@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"path/filepath"
+	"time"
 
 	cc "github.com/ELY-Open-Source/CrychicUI/desktop"
 	"github.com/ELY-Open-Source/CrychicUI/icon"
@@ -49,7 +50,14 @@ func (a *workspace) narrow() bool {
 }
 func (a *workspace) focus() {
 	page := a.active()
-	if !a.closed.Load() && page.field.Valid() {
+	if a.closed.Load() || a.picker.Peek() || a.drawer.Peek() || a.inspector.Peek() {
+		return
+	}
+	if v := page.waiting.Peek(); v != nil && v.question != nil && v.field.Valid() {
+		v.field.Focus(ui.FocusOptions{PreventScroll: true})
+		return
+	}
+	if page.field.Valid() {
 		page.field.Focus(ui.FocusOptions{PreventScroll: true})
 	}
 }
@@ -88,7 +96,25 @@ func (a *workspace) view() {
 	a.c.SetThemes(ui.LightTheme().WithAccent(pink), ui.DarkTheme().WithAccent(pink))
 	ui.Effect(func() { a.c.SetZoom(a.zoom.Get()) })
 	ui.Watch(a.narrow, func(_, _ bool) { a.drawer.Set(false); a.inspector.Set(false) })
-	ui.Watch(a.current.Get, func(_, _ string) { a.drawer.Set(false); a.c.Post(a.focus) })
+	ui.Watch(a.current.Get, func(_, _ string) {
+		a.drawer.Set(false)
+		a.picker.Set(false)
+		a.active().refreshStatus()
+		a.c.Post(a.focus)
+	})
+	// Timers in an idle VM may change cwd or the model between submissions.
+	// Sample only the visible sheet. No JS evaluation, no background worker.
+	var stop func()
+	var refresh func()
+	refresh = func() {
+		if a.closed.Load() {
+			return
+		}
+		a.active().refreshStatus()
+		stop = a.c.After(500*time.Millisecond, refresh)
+	}
+	stop = a.c.After(500*time.Millisecond, refresh)
+	ui.OnCleanup(func() { stop() })
 	once := func(key ui.Key, fn func()) {
 		ui.Shortcut(ui.Cmd, key, func() {
 			if !a.c.ShortcutRepeated() {
@@ -157,21 +183,33 @@ func (a *workspace) sidebar() {
 		action("plus", "新建窗口", "新建窗口", a.openWindow).Style(s.Background(surface), s.Width(s.Fill), s.Justify(s.Start), s.Padding(10, 12))
 		ui.ScrollView().Style(flex).Children(func() {
 			cc.SourceList(func() []cc.SourceGroup {
-				group := cc.SourceGroup{ID: "workdir", Title: filepath.Base(a.dir)}
+				var groups []cc.SourceGroup
+				index := map[string]int{}
 				for _, sheet := range a.sheets.Get() {
 					item := cc.SourceItem{ID: sheet.id, Name: sheet.title.Get(), Icon: "terminal"}
-					if sheet.run.Get() != nil {
+					if sheet.waiting.Get() != nil {
+						item.Icon = "circle-help"
+					} else if sheet.run.Get() != nil {
 						item.Icon = "clock"
 					}
-					group.Items = append(group.Items, item)
+					i, found := index[sheet.project]
+					if !found {
+						i = len(groups)
+						index[sheet.project] = i
+						groups = append(groups, cc.SourceGroup{ID: sheet.project, Title: filepath.ToSlash(sheet.project)})
+					}
+					groups[i].Items = append(groups[i].Items, item)
 				}
-				return []cc.SourceGroup{group}
+				if len(groups) == 1 {
+					groups[0].Title = filepath.Base(groups[0].ID)
+				}
+				return groups
 			}, a.current).Style(s.Background(side))
 		})
 		ui.Divider()
 		ui.Row().Style(s.Padding(4, 6), s.Gap(6)).Children(func() {
 			ui.Icon(icon.Must("folder")).Style(s.Width(15), s.Height(15), muted)
-			ui.Text(a.dir).Style(muted, s.FontSize(12), s.NoWrap(true), s.Grow(1), s.MinWidth(0))
+			ui.Text(func() string { return a.active().cwd.Get() }).Style(muted, s.FontSize(12), s.NoWrap(true), s.Grow(1), s.MinWidth(0))
 		})
 	})
 }
@@ -185,6 +223,7 @@ func (a *workspace) mainPane() {
 			ui.Show(func() bool { return a.active().run.Get() != nil }, func() {
 				action("circle-stop", "停止执行", "停止", func() { a.active().stop() }).Style(s.TextColor(s.Palette.Danger))
 			})
+			a.modelButton()
 			action("arrow-down-to-line", "返回末尾", "", a.bottom)
 			a.panelButtons()
 			action("panel-right", "窗口详情", "", a.showDetails)
@@ -239,11 +278,11 @@ func (a *workspace) rightPane(drawer bool) {
 func (a *workspace) details() {
 	ui.ScrollView().Style(flex, s.Padding(16), s.Gap(14)).Children(func() {
 		ui.Text("工作目录").Style(muted, s.FontSize(12))
-		ui.Text(a.dir).Selectable()
+		ui.Text(func() string { return a.active().cwd.Get() }).Selectable()
 		ui.Text(func() string {
 			page := a.active()
 			page.rows.Get()
-			return fmt.Sprintf("VM %d    ·    已提交 %d 次", page.generation.Get(), len(page.history))
+			return fmt.Sprintf("VM %d    ·    已提交 %d 次", page.generation.Get(), len(page.history)+len(page.otherHistory))
 		}).Style(muted)
 		ui.Divider()
 		stepper := func(label string, value func() string, update func(int)) {

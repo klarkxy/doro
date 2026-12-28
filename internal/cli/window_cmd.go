@@ -21,6 +21,14 @@ import (
 	"github.com/klarkxy/doro/mode"
 )
 
+// WindowFrontend attaches an in-process view to a configured interactive
+// window. The callback must not use the window after returning. As with the
+// terminal, host policy and credentials are resolved before invoking Run.
+type WindowFrontend struct {
+	Ask window.UserAsker
+	Run func(context.Context, *window.Window, console.WindowBackend) error
+}
+
 type interactiveWindowOptions struct {
 	Mode           Mode
 	Common         CommonFlags
@@ -156,6 +164,12 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	}
 
 	sessionKey := host.SessionKey{Namespace: "tui", Name: "main"}
+	if a.Frontend != nil {
+		if a.Frontend.Run == nil {
+			return ExitSyntaxError
+		}
+		sessionKey.Namespace = "desktop"
+	}
 	bridge := window.NewHostBridgeWithConfig(window.HostBridgeConfig{
 		Key:        sessionKey,
 		HumanActor: "user",
@@ -231,9 +245,19 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		return reply, nil
 	}
 
+	if a.Frontend != nil {
+		userAsker = a.Frontend.Ask
+		sharedRenderer = console.NewRenderer(nil, console.RenderConfig{HumanActor: "user"})
+	}
+
 	var doroCfg *window.DoroConfig
 	if opts.HasModel && client != nil {
 		decider := a.PermissionDecider
+		if decider == nil && a.Frontend != nil {
+			decider = agent.PermissionDeciderFunc(func(context.Context, agent.PermissionRequest) (agent.PermissionReply, error) {
+				return agent.PermissionReply{Decision: agent.PermissionDeny, Reason: "no permission handler"}, nil
+			})
+		}
 		if decider == nil && opts.Confirm {
 			decider = agent.PermissionDeciderFunc(func(pCtx context.Context, req agent.PermissionRequest) (agent.PermissionReply, error) {
 				if ui == nil || (!interactive && !opts.ForcePrompt) {
@@ -330,25 +354,30 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		debugRec:          opts.DebugRecorder,
 	}
 
-	showPrompt := interactive || opts.ForcePrompt
-	tuiCfg := tui.Config{
-		Backend:     backend,
-		HasModel:    doroCfg != nil,
-		Editor:      opts.Editor,
-		Actor:       "user",
-		Stdin:       a.stdin(),
-		Stdout:      a.stdout(),
-		Stderr:      a.stderr(),
-		InterruptCh: opts.InterruptCh,
-		PlainMode:   plain,
-		ShowPrompt:  &showPrompt,
-		LookupEnv:   lookupEnv,
-		Renderer:    sharedRenderer,
-	}
-	ui = tui.New(tuiCfg)
-	defer func() { _ = ui.Close() }()
+	var runErr error
+	if a.Frontend != nil {
+		runErr = a.Frontend.Run(ctx, win, backend)
+	} else {
+		showPrompt := interactive || opts.ForcePrompt
+		tuiCfg := tui.Config{
+			Backend:     backend,
+			HasModel:    doroCfg != nil,
+			Editor:      opts.Editor,
+			Actor:       "user",
+			Stdin:       a.stdin(),
+			Stdout:      a.stdout(),
+			Stderr:      a.stderr(),
+			InterruptCh: opts.InterruptCh,
+			PlainMode:   plain,
+			ShowPrompt:  &showPrompt,
+			LookupEnv:   lookupEnv,
+			Renderer:    sharedRenderer,
+		}
+		ui = tui.New(tuiCfg)
+		defer func() { _ = ui.Close() }()
 
-	runErr := ui.Run(ctx)
+		runErr = ui.Run(ctx)
+	}
 
 	if opts.HasModel && opts.HistoryPath != "" && win.Doro() != nil {
 		toSave := mergePreservedHistoryPrefix(rawInitialHistory, win.Doro().History())
@@ -362,7 +391,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		fmt.Fprintf(a.stderr(), "doro: %v\n", runErr)
 		return ExitRuntimeError
 	}
-	if ui.Exited() {
+	if ui != nil && ui.Exited() {
 		return ui.LastExitCode()
 	}
 	return ExitOK

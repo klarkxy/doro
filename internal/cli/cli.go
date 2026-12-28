@@ -887,23 +887,12 @@ func (a *App) runScript(args []string) int {
 		opts.RunMode = true
 		opts.Argv = argv
 		opts.Stdin = scriptStdin
-		if a.RunHandler == nil {
-			opts.OnExit = ctrl.onExit
-		}
 		if liveStream {
 			opts.OnExecOutput = func(stream, chunk string) {
 				if stream == "stderr" {
 					ctrl.writeLocked(a.stderr(), chunk)
 				} else {
 					ctrl.writeLocked(a.stdout(), chunk)
-				}
-			}
-			opts.OnConsoleOutput = func(level, message string) {
-				switch level {
-				case "warn", "error":
-					ctrl.writeLocked(a.stderr(), message+"\n")
-				default:
-					ctrl.writeLocked(a.stdout(), message+"\n")
 				}
 			}
 		}
@@ -921,6 +910,19 @@ func (a *App) runScript(args []string) int {
 	modeOpts := a.buildModeOptions(common, buildRes)
 	if a.RunHandler == nil {
 		modeOpts.OnExit = ctrl.onExit
+		if liveStream {
+			modeOpts.OnConsole = func(ev mode.ConsoleEvent) {
+				if ev.Background {
+					return
+				}
+				switch ev.Entry.Level {
+				case "warn", "error":
+					ctrl.writeLocked(a.stderr(), ev.Entry.Message+"\n")
+				default:
+					ctrl.writeLocked(a.stdout(), ev.Entry.Message+"\n")
+				}
+			}
+		}
 	}
 
 	interruptCh, stopInterrupts := forwardInterrupts(a.RunInterrupt, 2)

@@ -1,0 +1,513 @@
+package hostcap
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/klarkxy/doro/internal/secrets"
+	"github.com/klarkxy/doro/mode"
+)
+
+func TestDollarAndExecEnvOverrideConcurrencyAndArchiveIsolation(t *testing.T) {
+	wsDir := t.TempDir()
+	helperExe := parityHelperExe(t)
+
+	// Wire BindWindow with a WindowChange observer to prove single-command env
+	// overrides NEVER emit archive/window change notifications.
+	var (
+		changeMu sync.Mutex
+		changes  []WindowChange
+	)
+	bind := BindWindow(wsDir, nil, nil, func(ch WindowChange) {
+		changeMu.Lock()
+		changes = append(changes, ch)
+		changeMu.Unlock()
+	})
+
+	buildRes, err := Build(context.Background(), FullLocal(), ApplyOptions{
+		WorkDir:   wsDir,
+		TrustMode: true,
+		InitialEnv: append(os.Environ(),
+			parityHelperEnv+"=1",
+			"BASE_KEEP=from-window",
+			"DROP_ME=inherited-val",
+			"SHARED=orig",
+		),
+	}, nil)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	defer buildRes.Close()
+
+	sess, err := mode.New(buildRes.ApplyModeOptions(mode.Options{
+		WithHostContext: bind,
+	}))
+	if err != nil {
+		t.Fatalf("mode.New: %v", err)
+	}
+	defer sess.Close()
+	if err := BootstrapSession(context.Background(), sess, buildRes.BootstrapScripts); err != nil {
+		t.Fatalf("BootstrapSession: %v", err)
+	}
+
+	// Trigger initial binding resolution before recording changes.
+	if _, err := sess.Submit(context.Background(), mode.Request{Code: `pwd()`}); err != nil {
+		t.Fatalf("prime binding: %v", err)
+	}
+	changeMu.Lock()
+	changes = nil
+	changeMu.Unlock()
+
+	res, err := sess.Submit(context.Background(), mode.Request{
+		Code: `
+			const mutObj = { GOOS: "plan9", EXTRA: "snap" };
+			const pDollarMut = $` + "`${inputs.exe} env-multi BASE_KEEP DROP_ME SHARED GOOS EXTRA UNIQUE`" + `.env(mutObj).json();
+			// Mutating the JS object passed to .env() after chaining must NOT affect the command.
+			mutObj.GOOS = "mutated-too-late";
+			mutObj.EXTRA = "mutated";
+
+			const [r1, r2, r3, r4, r5, r6] = await Promise.all([
+				exec.run(inputs.exe, ["env-multi", "BASE_KEEP", "DROP_ME", "SHARED", "GOOS", "UNIQUE"], {
+					env: { GOOS: "linux", DROP_ME: null, SHARED: "from-r1", UNIQUE: "u1" }
+				}).then(r => JSON.parse(r.stdout)),
+				exec.run(inputs.exe, ["env-multi", "BASE_KEEP", "DROP_ME", "SHARED", "GOOS", "UNIQUE"], {
+					env: { GOOS: "windows", SHARED: "from-r2", UNIQUE: "u2" }
+				}).then(r => JSON.parse(r.stdout)),
+				$` + "`${inputs.exe} env-multi BASE_KEEP DROP_ME SHARED GOOS UNIQUE`" + `.env({ GOOS: "darwin", DROP_ME: null, UNIQUE: "u3" }).json(),
+				$` + "`${inputs.exe} env-multi BASE_KEEP DROP_ME SHARED GOOS UNIQUE`" + `.env({ GOOS: "freebsd", SHARED: "first", UNIQUE: "u4" }).env({ SHARED: "chained", DROP_ME: null }).json(),
+				$` + "`${inputs.exe} env-multi BASE_KEEP DROP_ME SHARED GOOS UNIQUE`" + `.env({ GOOS: "cleared" }).env(null).json(),
+				pDollarMut,
+			]);
+
+			({
+				r1, r2, r3, r4, r5, r6,
+				afterKeep: process.env.BASE_KEEP,
+				afterDrop: process.env.DROP_ME,
+				afterShared: process.env.SHARED,
+				hasGoos: "GOOS" in process.env,
+				hasUnique: "UNIQUE" in process.env,
+				hasExtra: "EXTRA" in process.env,
+			})
+		`,
+		Inputs: map[string]any{"exe": helperExe},
+	})
+	if err != nil || res.Status != mode.StatusCompleted {
+		t.Fatalf("concurrent env override script failed: status=%s err=%v resErr=%+v", res.Status, err, res.Error)
+	}
+
+	m := res.Value.(map[string]any)
+	checkRow := func(name string, want map[string]any) {
+		t.Helper()
+		got, ok := m[name].(map[string]any)
+		if !ok {
+			t.Fatalf("%s = %#v, want map", name, m[name])
+		}
+		for k, wv := range want {
+			if got[k] != wv {
+				t.Errorf("%s[%q] = %#v, want %#v (full=%#v)", name, k, got[k], wv, got)
+			}
+		}
+	}
+
+	checkRow("r1", map[string]any{"BASE_KEEP": "from-window", "DROP_ME": nil, "SHARED": "from-r1", "GOOS": "linux", "UNIQUE": "u1"})
+	checkRow("r2", map[string]any{"BASE_KEEP": "from-window", "DROP_ME": "inherited-val", "SHARED": "from-r2", "GOOS": "windows", "UNIQUE": "u2"})
+	checkRow("r3", map[string]any{"BASE_KEEP": "from-window", "DROP_ME": nil, "SHARED": "orig", "GOOS": "darwin", "UNIQUE": "u3"})
+	checkRow("r4", map[string]any{"BASE_KEEP": "from-window", "DROP_ME": nil, "SHARED": "chained", "GOOS": "freebsd", "UNIQUE": "u4"})
+	checkRow("r5", map[string]any{"BASE_KEEP": "from-window", "DROP_ME": "inherited-val", "SHARED": "orig", "GOOS": nil, "UNIQUE": nil})
+	checkRow("r6", map[string]any{"BASE_KEEP": "from-window", "DROP_ME": "inherited-val", "SHARED": "orig", "GOOS": "plan9", "EXTRA": "snap", "UNIQUE": nil})
+
+	// Live process.env MUST be completely untouched.
+	if m["afterKeep"] != "from-window" || m["afterDrop"] != "inherited-val" || m["afterShared"] != "orig" ||
+		m["hasGoos"] != false || m["hasUnique"] != false || m["hasExtra"] != false {
+		t.Fatalf("process.env was mutated by single-command overrides: %#v", m)
+	}
+
+	// Zero WindowChange archive notifications must have been emitted.
+	changeMu.Lock()
+	gotChanges := slices.Clone(changes)
+	changeMu.Unlock()
+	if len(gotChanges) != 0 {
+		t.Fatalf("single-command env overrides polluted archive WindowChanges: %+v", gotChanges)
+	}
+
+	// Snapshot-at-invocation check: mutating process.env immediately after calling
+	// exec.run(...) does not affect the already-initiated command.
+	snapRes, err := sess.Submit(context.Background(), mode.Request{
+		Code: `
+			process.env.SNAP_VAR = "before";
+			const p1 = exec.run(inputs.exe, ["env", "SNAP_VAR"], { env: { EXTRA_TAG: "1" } });
+			process.env.SNAP_VAR = "after";
+			const [a, b] = await Promise.all([p1, exec.run(inputs.exe, ["env", "SNAP_VAR"])]);
+			({ first: a.stdout, second: b.stdout })
+		`,
+		Inputs: map[string]any{"exe": helperExe},
+	})
+	if err != nil || snapRes.Status != mode.StatusCompleted {
+		t.Fatalf("snapshot check failed: err=%v resErr=%+v", err, snapRes.Error)
+	}
+	sm := snapRes.Value.(map[string]any)
+	if sm["first"] != "before" || sm["second"] != "after" {
+		t.Fatalf("snapshot-at-call-time mismatch: %#v", sm)
+	}
+}
+
+func TestWindowsAndUnixExecEnvOverrideCaseFoldingAndPATHPATHEXT(t *testing.T) {
+	wsDir := t.TempDir()
+	helperExe := parityHelperExe(t)
+	trueVal := true
+	falseVal := false
+
+	// 1. Unit tests of applyCommandEnvOverrides across explicit caseFold=true (Windows)
+	//    and caseFold=false (Unix), running deterministically on every OS.
+	t.Run("case_folding_unit_matrix", func(t *testing.T) {
+		winState, err := NewWindowState(ApplyOptions{
+			WorkDir:            wsDir,
+			EnvCaseInsensitive: &trueVal,
+			InitialEnv:         []string{"Path=/orig/bin", "MixedKey=orig", "KEEP=yes"},
+		})
+		if err != nil {
+			t.Fatalf("NewWindowState(win): %v", err)
+		}
+
+		mergedWin, err := winState.applyCommandEnvOverrides(map[string]any{
+			"PATH":     "/override/bin",
+			"mixedkey": "updated",
+			"keep":     nil,
+		}, nil)
+		if err != nil {
+			t.Fatalf("applyCommandEnvOverrides(win): %v", err)
+		}
+		if v, ok := mergedWin.EnvGet("path"); !ok || v != "/override/bin" {
+			t.Fatalf("win merged PATH = (%q, %v), want /override/bin", v, ok)
+		}
+		if v, ok := mergedWin.EnvGet("MIXEDKEY"); !ok || v != "updated" {
+			t.Fatalf("win merged MIXEDKEY = (%q, %v), want updated", v, ok)
+		}
+		if _, ok := mergedWin.EnvGet("KEEP"); ok {
+			t.Fatalf("win merged KEEP should be deleted by lowercase null")
+		}
+		// Existing Windows canonical casing ("Path", "MixedKey") preserved on update!
+		if !slices.Equal(mergedWin.Environ(), []string{"MixedKey=updated", "Path=/override/bin"}) {
+			t.Fatalf("win merged Environ = %v, want [MixedKey=updated Path=/override/bin]", mergedWin.Environ())
+		}
+		// Original WindowState untouched.
+		if v, _ := winState.EnvGet("PATH"); v != "/orig/bin" {
+			t.Fatalf("live winState mutated: PATH=%q", v)
+		}
+		if v, _ := winState.EnvGet("KEEP"); v != "yes" {
+			t.Fatalf("live winState KEEP deleted: %q", v)
+		}
+
+		// Case-folding conflict within the same override object must reject deterministically.
+		for _, conflict := range []map[string]any{
+			{"foo": "1", "FOO": "2"},
+			{"path": nil, "PATH": "/new"},
+		} {
+			if _, err := winState.applyCommandEnvOverrides(conflict, nil); !errors.Is(err, mode.ErrInvalidArgument) {
+				t.Fatalf("win conflict %v err = %v, want ErrInvalidArgument", conflict, err)
+			}
+		}
+
+		// Unix case-sensitive semantics.
+		unixState, err := NewWindowState(ApplyOptions{
+			WorkDir:            wsDir,
+			EnvCaseInsensitive: &falseVal,
+			InitialEnv:         []string{"FOO=upper", "BAR=keep"},
+		})
+		if err != nil {
+			t.Fatalf("NewWindowState(unix): %v", err)
+		}
+		mergedUnix, err := unixState.applyCommandEnvOverrides(map[string]any{
+			"foo": "lower",
+			"bar": nil, // different case on Unix -> does NOT delete BAR
+			"FOO": nil, // exact case -> deletes FOO
+		}, nil)
+		if err != nil {
+			t.Fatalf("applyCommandEnvOverrides(unix): %v", err)
+		}
+		if _, ok := mergedUnix.EnvGet("FOO"); ok {
+			t.Fatalf("unix FOO should be deleted")
+		}
+		if v, ok := mergedUnix.EnvGet("foo"); !ok || v != "lower" {
+			t.Fatalf("unix foo = (%q, %v), want lower", v, ok)
+		}
+		if v, ok := mergedUnix.EnvGet("BAR"); !ok || v != "keep" {
+			t.Fatalf("unix BAR should remain intact when deleting lowercase 'bar', got (%q, %v)", v, ok)
+		}
+		if v, _ := unixState.EnvGet("FOO"); v != "upper" {
+			t.Fatalf("live unixState mutated: FOO=%q", v)
+		}
+	})
+
+	// 2. End-to-end subprocess check honoring native OS case semantics.
+	t.Run("native_os_subprocess_case_semantics", func(t *testing.T) {
+		res, err := runBootstrappedCodingScript(t, ApplyOptions{
+			WorkDir:    wsDir,
+			InitialEnv: append(os.Environ(), "CASE_TEST_VAR=inherited-upper"),
+		}, `
+			const rSet = await $`+"`${inputs.exe} env-multi CASE_TEST_VAR case_test_var`"+`.env({ case_test_var: "from-lower" }).json();
+			const rDel = await $`+"`${inputs.exe} env-multi CASE_TEST_VAR case_test_var`"+`.env({ case_test_var: null }).json();
+			({ rSet, rDel, live: process.env.CASE_TEST_VAR })
+		`, map[string]any{"exe": helperExe})
+		if err != nil || res.Status != mode.StatusCompleted {
+			t.Fatalf("native OS case test failed: err=%v resErr=%+v", err, res.Error)
+		}
+		m := res.Value.(map[string]any)
+		rSet := m["rSet"].(map[string]any)
+		rDel := m["rDel"].(map[string]any)
+		if m["live"] != "inherited-upper" {
+			t.Fatalf("live CASE_TEST_VAR mutated: %#v", m["live"])
+		}
+		if runtime.GOOS == "windows" {
+			if rSet["CASE_TEST_VAR"] != "from-lower" || rDel["CASE_TEST_VAR"] != nil {
+				t.Fatalf("Windows case-folding subprocess mismatch: set=%#v del=%#v", rSet, rDel)
+			}
+		} else {
+			if rSet["CASE_TEST_VAR"] != "inherited-upper" || rSet["case_test_var"] != "from-lower" ||
+				rDel["CASE_TEST_VAR"] != "inherited-upper" || rDel["case_test_var"] != nil {
+				t.Fatalf("Unix case-sensitive subprocess mismatch: set=%#v del=%#v", rSet, rDel)
+			}
+		}
+	})
+
+	// 3. Per-command PATH and (on Windows) PATHEXT command resolution + ErrDot protection.
+	t.Run("per_command_PATH_and_PATHEXT_resolution", func(t *testing.T) {
+		customBin := t.TempDir()
+		emptyBin := t.TempDir()
+		toolName := "doro_env_custom_tool"
+		plantedName := "doro_env_planted_tool"
+
+		if runtime.GOOS == "windows" {
+			if err := os.WriteFile(filepath.Join(customBin, toolName+".cmd"), []byte("@echo off\r\necho FROM_CMD\r\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(customBin, toolName+".bat"), []byte("@echo off\r\necho FROM_BAT\r\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(wsDir, plantedName+".cmd"), []byte("@echo HIJACK\r\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			// Start with emptyBin on PATH; customBin is ONLY supplied via per-command env override!
+			res, err := runBootstrappedCodingScript(t, ApplyOptions{
+				WorkDir:    wsDir,
+				InitialEnv: []string{"Path=" + emptyBin, "PATHEXT=.EXE"},
+			}, `
+				let missingErr = "";
+				try { await exec.run(inputs.tool, []); } catch (e) { missingErr = String(e.message || e); }
+
+				// Lowercase path/pathext overrides resolve .bat via Windows case-folding!
+				const batRes = await exec.run(inputs.tool, [], { env: { path: inputs.customBin, pathext: ".BAT" } });
+				// Dollar .env() with .CMD resolves .cmd!
+				const cmdOut = (await $`+"`${inputs.tool}`"+`.env({ PATH: inputs.customBin, PATHEXT: ".CMD" }).text()).trim();
+
+				// Relative PATH="." in per-command env MUST still refuse workspace-planted binary!
+				let dotErr = "";
+				try { await exec.run(inputs.planted, [], { env: { PATH: ".", PATHEXT: ".CMD" } }); } catch (e) { dotErr = String(e.message || e); }
+
+				({
+					missingErr,
+					batOut: batRes.stdout.trim(),
+					cmdOut,
+					dotErr,
+					livePath: process.env.PATH,
+					livePathExt: process.env.PATHEXT,
+				})
+			`, map[string]any{"tool": toolName, "customBin": customBin, "planted": plantedName})
+			if err != nil || res.Status != mode.StatusCompleted {
+				t.Fatalf("Windows PATH/PATHEXT override test failed: err=%v resErr=%+v", err, res.Error)
+			}
+			m := res.Value.(map[string]any)
+			if m["missingErr"] == "" || m["batOut"] != "FROM_BAT" || m["cmdOut"] != "FROM_CMD" || m["dotErr"] == "" {
+				t.Fatalf("Windows PATH/PATHEXT override mismatch: %#v", m)
+			}
+			if m["livePath"] != emptyBin || m["livePathExt"] != ".EXE" {
+				t.Fatalf("live PATH/PATHEXT mutated: %#v", m)
+			}
+
+			// Deleting PATH via { path: null } when customBin IS on window PATH prevents lookup.
+			delRes, err := runBootstrappedCodingScript(t, ApplyOptions{
+				WorkDir:    wsDir,
+				InitialEnv: []string{"Path=" + customBin, "PATHEXT=.CMD"},
+			}, `
+				const okOut = (await $`+"`${inputs.tool}`"+`.text()).trim();
+				let afterNullErr = "";
+				try { await $`+"`${inputs.tool}`"+`.env({ path: null }); } catch (e) { afterNullErr = String(e.message || e); }
+				const stillOk = (await $`+"`${inputs.tool}`"+`.text()).trim();
+				({ okOut, afterNullErr, stillOk })
+			`, map[string]any{"tool": toolName})
+			if err != nil || delRes.Status != mode.StatusCompleted {
+				t.Fatalf("Windows PATH:null test failed: err=%v resErr=%+v", err, delRes.Error)
+			}
+			dm := delRes.Value.(map[string]any)
+			if dm["okOut"] != "FROM_CMD" || dm["afterNullErr"] == "" || dm["stillOk"] != "FROM_CMD" {
+				t.Fatalf("Windows PATH:null mismatch: %#v", dm)
+			}
+		} else {
+			if err := os.WriteFile(filepath.Join(customBin, toolName), []byte("#!/bin/sh\necho FROM_UNIX_CUSTOM\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(wsDir, plantedName), []byte("#!/bin/sh\necho HIJACK\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			res, err := runBootstrappedCodingScript(t, ApplyOptions{
+				WorkDir:    wsDir,
+				InitialEnv: []string{"PATH=" + emptyBin},
+			}, `
+				let missingErr = "";
+				try { await exec.run(inputs.tool, []); } catch (e) { missingErr = String(e.message || e); }
+
+				const runRes = await exec.run(inputs.tool, [], { env: { PATH: inputs.customBin } });
+				const dollarOut = (await $`+"`${inputs.tool}`"+`.env({ PATH: inputs.customBin }).text()).trim();
+
+				let dotErr = "";
+				try { await exec.run(inputs.planted, [], { env: { PATH: "." } }); } catch (e) { dotErr = String(e.message || e); }
+
+				({
+					missingErr,
+					runOut: runRes.stdout.trim(),
+					dollarOut,
+					dotErr,
+					livePath: process.env.PATH,
+				})
+			`, map[string]any{"tool": toolName, "customBin": customBin, "planted": plantedName})
+			if err != nil || res.Status != mode.StatusCompleted {
+				t.Fatalf("Unix PATH override test failed: err=%v resErr=%+v", err, res.Error)
+			}
+			m := res.Value.(map[string]any)
+			if m["missingErr"] == "" || m["runOut"] != "FROM_UNIX_CUSTOM" || m["dollarOut"] != "FROM_UNIX_CUSTOM" || m["dotErr"] == "" {
+				t.Fatalf("Unix PATH override mismatch: %#v", m)
+			}
+			if m["livePath"] != emptyBin {
+				t.Fatalf("live PATH mutated: %#v", m["livePath"])
+			}
+
+			delRes, err := runBootstrappedCodingScript(t, ApplyOptions{
+				WorkDir:    wsDir,
+				InitialEnv: []string{"PATH=" + customBin},
+			}, `
+				const okOut = (await $`+"`${inputs.tool}`"+`.text()).trim();
+				let afterNullErr = "";
+				try { await $`+"`${inputs.tool}`"+`.env({ PATH: null }); } catch (e) { afterNullErr = String(e.message || e); }
+				const stillOk = (await $`+"`${inputs.tool}`"+`.text()).trim();
+				({ okOut, afterNullErr, stillOk })
+			`, map[string]any{"tool": toolName})
+			if err != nil || delRes.Status != mode.StatusCompleted {
+				t.Fatalf("Unix PATH:null test failed: err=%v resErr=%+v", err, delRes.Error)
+			}
+			dm := delRes.Value.(map[string]any)
+			if dm["okOut"] != "FROM_UNIX_CUSTOM" || dm["afterNullErr"] == "" || dm["stillOk"] != "FROM_UNIX_CUSTOM" {
+				t.Fatalf("Unix PATH:null mismatch: %#v", dm)
+			}
+		}
+	})
+}
+
+func TestDollarAndExecEnvOverrideValidationSecretsAndNestingGuard(t *testing.T) {
+	wsDir := t.TempDir()
+	helperExe := parityHelperExe(t)
+	const registeredSecret = "sk-exec-env-registered-secret-12345"
+	const envSecret = "sk-exec-env-doro-key-987654321"
+
+	// 1. Invalid env container, key names, value types, reserved secret keys, and secret values are rejected.
+	invalidCases := []struct {
+		name string
+		code string
+		want string
+	}{
+		{"exec_env_string", `await exec.run(inputs.exe, ["env", "X"], { env: "X=1" })`, "opts.env must be an object"},
+		{"exec_env_array", `await exec.run(inputs.exe, ["env", "X"], { env: ["X=1"] })`, "opts.env must be an object"},
+		{"exec_empty_key", `await exec.run(inputs.exe, ["env", "X"], { env: { "": "1" } })`, "invalid environment variable name"},
+		{"exec_empty_key_null", `await exec.run(inputs.exe, ["env", "X"], { env: { "": null } })`, "invalid environment variable name"},
+		{"exec_eq_in_key", `await exec.run(inputs.exe, ["env", "X"], { env: { "A=B": "1" } })`, "invalid environment variable name"},
+		{"exec_nul_in_key", `await exec.run(inputs.exe, ["env", "X"], { env: { ["A\0B"]: "1" } })`, "invalid environment variable name"},
+		{"exec_nul_in_val", `await exec.run(inputs.exe, ["env", "X"], { env: { OK: "a\0b" } })`, "NUL byte"},
+		{"exec_number_val", `await exec.run(inputs.exe, ["env", "X"], { env: { NUM: 123 } })`, "string or null"},
+		{"exec_bool_val", `await exec.run(inputs.exe, ["env", "X"], { env: { FLAG: true } })`, "string or null"},
+		{"exec_undefined_val", `await exec.run(inputs.exe, ["env", "X"], { env: { DROP: undefined } })`, "undefined"},
+		{"exec_reserved_doro_key", `await exec.run(inputs.exe, ["env", "DORO_API_KEY"], { env: { DORO_API_KEY: "sk-new-secret-1234" } })`, "reserved secret"},
+		{"exec_reserved_lower_key", `await exec.run(inputs.exe, ["env", "openai_api_key"], { env: { openai_api_key: "sk-new-secret-1234" } })`, "reserved secret"},
+		{"exec_secret_literal_val", `await exec.run(inputs.exe, ["env", "ALIAS"], { env: { ALIAS: inputs.secret } })`, "registered secret"},
+		{"dollar_env_non_object", `await $` + "`${inputs.exe} env X`" + `.env("bad")`, "plain object"},
+		{"dollar_env_array", `await $` + "`${inputs.exe} env X`" + `.env(["X=1"])`, "plain object"},
+		{"dollar_env_date", `await $` + "`${inputs.exe} env X`" + `.env(new Date())`, "plain object"},
+		{"dollar_env_number_val", `await $` + "`${inputs.exe} env X`" + `.env({ NUM: 42 })`, "string or null"},
+		{"dollar_env_undefined_val", `await $` + "`${inputs.exe} env X`" + `.env({ DROP: undefined })`, "use null to delete"},
+		{"dollar_env_reserved_key", `await $` + "`${inputs.exe} env ANTHROPIC_API_KEY`" + `.env({ ANTHROPIC_API_KEY: "sk-nope-12345678" })`, "reserved secret"},
+		{"dollar_env_secret_val", `await $` + "`${inputs.exe} env ALIAS`" + `.env({ ALIAS: inputs.secret })`, "registered secret"},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, _ := runBootstrappedCodingScript(t, ApplyOptions{
+				WorkDir:      wsDir,
+				SecretValues: []string{registeredSecret},
+				InitialEnv:   append(os.Environ(), "DORO_API_KEY="+envSecret),
+			}, tc.code, map[string]any{"exe": helperExe, "secret": registeredSecret})
+			if res.Status == mode.StatusCompleted || res.Error == nil {
+				t.Fatalf("%s unexpectedly succeeded: res=%+v", tc.name, res)
+			}
+			if !strings.Contains(res.Error.Message, tc.want) {
+				t.Fatalf("%s error = %q, want substring %q", tc.name, res.Error.Message, tc.want)
+			}
+			if strings.Contains(res.Error.Message, registeredSecret) || strings.Contains(res.Error.Message, envSecret) {
+				t.Fatalf("%s leaked secret in error message: %q", tc.name, res.Error.Message)
+			}
+		})
+	}
+
+	// 2. Protected secrets stay stripped & redacted, and DORO_NESTED / DORO_NESTING_DEPTH
+	//    cannot be cleared or lowered via { env } or $.env(...).
+	res, err := runBootstrappedCodingScript(t, ApplyOptions{
+		WorkDir:      wsDir,
+		SecretValues: []string{registeredSecret},
+		InitialEnv: append(os.Environ(),
+			"DORO_API_KEY="+envSecret,
+			"DORO_NESTED=1",
+			"DORO_NESTING_DEPTH=2",
+		),
+	}, `
+		// Attempt to clear/lower recursion markers and delete reserved API key; also echo registered secret to verify redaction.
+		const envCheck = await $`+"`${inputs.exe} env-multi DORO_API_KEY DORO_NESTED DORO_NESTING_DEPTH TEMP_OK`"+`.env({
+			DORO_API_KEY: null,
+			DORO_NESTED: null,
+			DORO_NESTING_DEPTH: null,
+			TEMP_OK: "yes",
+		}).json();
+		const lowerCheck = await exec.run(inputs.exe, ["env-multi", "DORO_NESTED", "DORO_NESTING_DEPTH"], {
+			env: { DORO_NESTED: "0", DORO_NESTING_DEPTH: "0" },
+		}).then(r => JSON.parse(r.stdout));
+		const echoRedacted = await $`+"`${inputs.exe} echo-args ${inputs.secret}`"+`.env({ EXTRA: "1" }).text();
+		({ envCheck, lowerCheck, echoRedacted })
+	`, map[string]any{"exe": helperExe, "secret": registeredSecret})
+	if err != nil || res.Status != mode.StatusCompleted {
+		t.Fatalf("secrets/nesting override check failed: err=%v resErr=%+v", err, res.Error)
+	}
+	m := res.Value.(map[string]any)
+	envCheck := m["envCheck"].(map[string]any)
+	if envCheck["DORO_API_KEY"] != nil || envCheck["TEMP_OK"] != "yes" {
+		t.Fatalf("envCheck mismatch: %#v", envCheck)
+	}
+	if envCheck["DORO_NESTED"] != "1" || envCheck["DORO_NESTING_DEPTH"] != "3" {
+		t.Fatalf("DORO_NESTED/DEPTH was cleared or lowered via null: %#v", envCheck)
+	}
+	lowerCheck := m["lowerCheck"].(map[string]any)
+	if lowerCheck["DORO_NESTED"] != "1" || lowerCheck["DORO_NESTING_DEPTH"] != "3" {
+		t.Fatalf("DORO_NESTED/DEPTH was cleared or lowered via '0': %#v", lowerCheck)
+	}
+	echoRedacted := m["echoRedacted"].(string)
+	if strings.Contains(echoRedacted, registeredSecret) || !strings.Contains(echoRedacted, secrets.SecretMask) {
+		t.Fatalf("registered secret not redacted in output: %q", echoRedacted)
+	}
+	if !reflect.DeepEqual(echoRedacted, `["***"]`) {
+		t.Fatalf("echoRedacted = %q, want [\"***\"]", echoRedacted)
+	}
+}

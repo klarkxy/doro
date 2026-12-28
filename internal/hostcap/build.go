@@ -19,13 +19,12 @@ const (
 )
 
 type builtinPackageRecord struct {
-	hasDollar      bool
-	dollarPkgJSON  string
-	dollarSource   string
-	hasProcess     bool
-	procPkgJSON    string
-	procSource     string
-	hasLiveConsole bool
+	hasDollar     bool
+	dollarPkgJSON string
+	dollarSource  string
+	hasProcess    bool
+	procPkgJSON   string
+	procSource    string
 }
 
 // IsReservedInternalModule reports whether name is a reserved internal hostcap
@@ -95,16 +94,9 @@ type ApplyOptions struct {
 	// Stdin optionally provides the readable stream backing process.stdin.text().
 	Stdin io.Reader
 
-	// OnExit is optionally invoked by process.exit(code) before unwinding execution.
-	OnExit func(code int)
-
 	// OnExecOutput is optionally invoked with real-time secret-redacted stdout/stderr
 	// chunks produced by exec.run / $ (when not called with .quiet()).
 	OnExecOutput func(stream, chunk string)
-
-	// OnConsoleOutput is optionally invoked with real-time secret-redacted console
-	// lines (level: "log"|"info"|"debug"|"warn"|"error") in streaming script runners.
-	OnConsoleOutput func(level, message string)
 
 	// WindowState optionally supplies an externally managed per-window cwd/env
 	// state (e.g. preserved across VM generations in a host pool).
@@ -334,7 +326,6 @@ func Build(ctx context.Context, caps HostCaps, opts ApplyOptions, sourceLoader m
 		return nil, err
 	}
 
-	liveConsole := opts.RunMode && opts.OnConsoleOutput != nil
 	if needsHostModules {
 		ws, err := newWorkspace(applyOpts)
 		if err != nil {
@@ -398,10 +389,9 @@ func Build(ctx context.Context, caps HostCaps, opts ApplyOptions, sourceLoader m
 			builtinRec.hasProcess = true
 			builtinRec.procPkgJSON = builtinHostPackageJSON
 			builtinRec.procSource = procSource
-			builtinRec.hasLiveConsole = liveConsole
 			res.Registry = &processOverlayRegistry{
 				base:    static,
-				exports: ws.processHostExports(caps.Env, opts.RunMode, liveConsole),
+				exports: ws.processHostExports(caps.Env, opts.RunMode),
 				builtin: builtinRec,
 			}
 		}
@@ -409,7 +399,7 @@ func Build(ctx context.Context, caps HostCaps, opts ApplyOptions, sourceLoader m
 
 	res.cleanups = cleanups
 	res.RefreshModules()
-	if script := generateGlobalsBootstrapJS(caps.HasFS(), caps.HasWorkspace(), caps.Exec, caps.Exec, hasProcess, liveConsole); script != "" {
+	if script := generateGlobalsBootstrapJS(caps.HasFS(), caps.HasWorkspace(), caps.Exec, caps.Exec, hasProcess); script != "" {
 		res.BootstrapScripts = []string{script}
 	}
 	return res, nil

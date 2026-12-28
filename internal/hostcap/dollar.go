@@ -194,6 +194,7 @@ function runCommand(cmd, args, baseOpts) {
   let quiet = false;
   let timeoutMs = null;
   let stdinStr = null;
+  let envOverrides = null;
   let started = null;
 
   function ensureStarted() {
@@ -207,6 +208,9 @@ function runCommand(cmd, args, baseOpts) {
     }
     if (stdinStr !== null) {
       opts.stdin = stdinStr;
+    }
+    if (envOverrides !== null) {
+      opts.env = envOverrides;
     }
     started = Promise.resolve(execMod.run(cmd, args, opts)).then(function (res) {
       if (!allowNonZero && (res.exitCode !== 0 || res.timedOut)) {
@@ -232,6 +236,36 @@ function runCommand(cmd, args, baseOpts) {
     },
     stdin(text) {
       stdinStr = String(text);
+      return wrapper;
+    },
+    env(vars) {
+      if (vars === undefined || vars === null) {
+        envOverrides = null;
+        return wrapper;
+      }
+      if (typeof vars !== "object" || Array.isArray(vars)) {
+        throw new TypeError("$.env(vars) expects a plain object mapping variable names to strings or null");
+      }
+      const proto = Object.getPrototypeOf(vars);
+      if (proto !== null && proto !== Object.prototype) {
+        throw new TypeError("$.env(vars) expects a plain object mapping variable names to strings or null");
+      }
+      const keys = Object.keys(vars);
+      const staged = new Array(keys.length);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const v = vars[k];
+        if (v !== null && typeof v !== "string") {
+          throw new TypeError("$.env() value for " + JSON.stringify(k) + " must be a string or null (use null to delete)");
+        }
+        staged[i] = [k, v];
+      }
+      if (envOverrides === null) {
+        envOverrides = Object.create(null);
+      }
+      for (let i = 0; i < staged.length; i++) {
+        envOverrides[staged[i][0]] = staged[i][1];
+      }
       return wrapper;
     },
     then(onFulfilled, onRejected) {

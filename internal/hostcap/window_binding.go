@@ -111,7 +111,7 @@ func (b *windowBinding) fromTemplate(base *WindowState) *WindowState {
 	s := &WindowState{
 		guard: base.guard, secrets: base.secrets, caseFold: base.caseFold,
 		cwd: base.cwd, env: maps.Clone(base.env),
-		argv: base.argv, stdin: base.stdin, onExit: base.onExit, onConsoleOutput: base.onConsoleOutput,
+		argv: base.argv, stdin: base.stdin,
 	}
 	base.mu.RUnlock()
 	// Capture must not perform filesystem I/O on the event loop. As with

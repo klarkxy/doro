@@ -324,16 +324,17 @@ func TestRunModeNoneProcessHelpAndExit(t *testing.T) {
 		RunMode: true,
 		Argv:    []string{"doro", "script.js", "--flag"},
 		Stdin:   strings.NewReader("hello stdin"),
-		OnExit: func(code int) {
-			exitCodes = append(exitCodes, code)
-		},
 	}, nil)
 	if err != nil {
 		t.Fatalf("Build(None, RunMode=true): %v", err)
 	}
 	defer res.Close()
 
-	sess, err := mode.New(res.ApplyModeOptions(mode.Options{}))
+	sess, err := mode.New(res.ApplyModeOptions(mode.Options{
+		OnExit: func(code int) {
+			exitCodes = append(exitCodes, code)
+		},
+	}))
 	if err != nil {
 		t.Fatalf("mode.New: %v", err)
 	}
@@ -363,14 +364,26 @@ func TestRunModeNoneProcessHelpAndExit(t *testing.T) {
 		t.Errorf("help(process.env) = %q, want --cap env guidance", envHelp)
 	}
 
-	// process.exit(code) invokes OnExit and stops execution.
-	exitRes, exitErr := sess.Submit(ctx, mode.Request{Code: `process.exit(42); "unreachable"`})
-	if exitErr == nil || exitRes.Error == nil {
-		t.Fatalf("expected process.exit(42) to unwind execution, got res=%+v err=%v", exitRes, exitErr)
+	// process.exit(code) shares builtin exit(code): invokes mode.Options.OnExit and stops immediately past try/catch/finally.
+	exitRes, exitErr := sess.Submit(ctx, mode.Request{Code: `
+		var afterExit = false;
+		try {
+			process.exit(42);
+			afterExit = true;
+		} catch (e) {
+			afterExit = true;
+		} finally {
+			afterExit = true;
+		}
+		"unreachable"
+	`})
+	if exitErr != nil || exitRes.Status != mode.StatusCompleted || !exitRes.ExitRequested || exitRes.ExitCode != 42 || exitRes.HasResult {
+		t.Fatalf("process.exit(42) = (%+v, %v), want StatusCompleted ExitRequested=true ExitCode=42", exitRes, exitErr)
 	}
 	if !slices.Equal(exitCodes, []int{42}) {
 		t.Fatalf("OnExit codes = %v, want [42]", exitCodes)
 	}
+	checkJS(t, sess, `afterExit`, false)
 }
 
 func TestReservedInternalModuleAndOverlayFiltering(t *testing.T) {

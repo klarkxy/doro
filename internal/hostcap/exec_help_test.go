@@ -11,7 +11,7 @@ func TestCommandHelpBeforeAndAfterLoad(t *testing.T) {
 	s := helpWindow(t, t.TempDir(), FullLocal())
 	byID := helpTurn(t, s, `help(help.search("exec.run").matches[0].id)`).(string)
 	for _, want := range []string{
-		"timeoutMs", "maxOutputBytes is a positive per-stream budget", "4194304", "33554432",
+		"env optionally overrides", "timeoutMs", "maxOutputBytes is a positive per-stream budget", "4194304", "33554432",
 		"exitCode: -1", "stdoutTruncated", "stderrTruncated", "Launch errors reject",
 		"whole return object", "both streams and metadata", "default 32 MiB, configurable",
 		"rejects the call", "in batches", "preview/truncated",
@@ -24,7 +24,7 @@ func TestCommandHelpBeforeAndAfterLoad(t *testing.T) {
 	if !strings.Contains(dollar, "not yet loaded") {
 		t.Fatal(dollar)
 	}
-	for _, want := range []string{".nothrow()", ".quiet()", ".stdin(text)", ".timeout(ms)", ".text()", ".lines()", ".json()", ".bytes()", "$.parse(", "ProcessError", `help("function:exec:run")`} {
+	for _, want := range []string{".env(vars)", ".nothrow()", ".quiet()", ".stdin(text)", ".timeout(ms)", ".text()", ".lines()", ".json()", ".bytes()", "$.parse(", "ProcessError", `help("function:exec:run")`} {
 		if !strings.Contains(dollar, want) {
 			t.Fatalf("missing %q: %s", want, dollar)
 		}

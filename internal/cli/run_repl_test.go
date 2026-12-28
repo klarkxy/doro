@@ -919,6 +919,148 @@ const mods = require.available();
 	}
 }
 
+func TestRun_ZeroCapLiveStreamingConsoleProcessExitAndJSONPurity(t *testing.T) {
+	wsDir := t.TempDir()
+	writeScript := func(name, body string) string {
+		t.Helper()
+		p := filepath.Join(wsDir, name)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		return p
+	}
+	const secret = "sk-run-live-secret-987654321"
+	envWithSecret := func(k string) string {
+		if k == "DORO_API_KEY" {
+			return secret
+		}
+		return ""
+	}
+
+	// 1. Zero-cap `doro run --trust-mode=false`: streams console.log & console.error live
+	//    BEFORE script exits, provides argv/stdin/exit, omits fs/exec/process.env, redacts secrets,
+	//    and stops immediately on process.exit(37) past try/catch/finally.
+	streamScript := writeScript("zero_cap_stream.js", `
+const stdinVal = (await process.stdin.text()).trim();
+console.log("ZERO_FIRST", stdinVal, process.argv.slice(2).join("|"));
+console.error("ZERO_ERR", { tok: "`+secret+`" });
+if (typeof fs !== "undefined" || typeof exec !== "undefined" || typeof $ !== "undefined") {
+  throw new Error("unexpected host capabilities mounted");
+}
+if (process.env !== undefined || ("env" in process)) {
+  throw new Error("process.env must be absent when env cap is disabled");
+}
+await sleep(250);
+console.log("ZERO_SECOND");
+try {
+  process.exit(37);
+} catch (e) {
+  console.log("MUST_NOT_CATCH");
+} finally {
+  console.log("MUST_NOT_FINALLY");
+}
+console.log("MUST_NOT_REACH");
+`)
+
+	firstSeen := make(chan struct{})
+	var firstOnce sync.Once
+	liveOut := &callbackWriter{
+		onWrite: func(s string) {
+			if strings.Contains(s, "ZERO_FIRST") {
+				firstOnce.Do(func() { close(firstSeen) })
+			}
+		},
+	}
+	var liveErr syncBuffer
+	app := NewApp("v0.1.0-test", strings.NewReader("piped-zero-stdin\n"), liveOut, &liveErr)
+	app.Getenv = envWithSecret
+	app.WorkDir = wsDir
+
+	doneRun := make(chan int, 1)
+	go func() {
+		doneRun <- app.Run([]string{"run", "--trust-mode=false", streamScript, "argA", "arg B"})
+	}()
+
+	select {
+	case <-firstSeen:
+		// Confirm script is STILL running when ZERO_FIRST was already written to stdout!
+		select {
+		case code := <-doneRun:
+			t.Fatalf("zero-cap script finished too early (exit %d) before streaming could be distinguished", code)
+		default:
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for live streamed ZERO_FIRST in zero-cap run")
+	}
+
+	var exitCode int
+	select {
+	case exitCode = <-doneRun:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("zero-cap run script hung")
+	}
+	if exitCode != 37 {
+		t.Fatalf("zero-cap process.exit(37) returned %d, want 37 (stdout=%q stderr=%q)", exitCode, liveOut.String(), liveErr.String())
+	}
+
+	gotOut := liveOut.String()
+	gotErr := liveErr.String()
+	wantOut := "ZERO_FIRST piped-zero-stdin argA|arg B\nZERO_SECOND\n"
+	if gotOut != wantOut {
+		t.Fatalf("zero-cap stdout = %q, want %q (no duplicate logs)", gotOut, wantOut)
+	}
+	if strings.Contains(gotErr, secret) || !strings.Contains(gotErr, `ZERO_ERR {"tok":"***"}`) {
+		t.Fatalf("zero-cap stderr redaction/stream mismatch: %q", gotErr)
+	}
+	if strings.Count(gotErr, "ZERO_ERR") != 1 {
+		t.Fatalf("zero-cap stderr duplicated console.error: %q", gotErr)
+	}
+
+	// 2. `doro run --trust-mode=false --json`: protocol stdout stays pure JSON (unpolluted by
+	//    live console), logs stay budgeted & redacted, and process.exit(37) yields clean receipt.
+	jsonScript := writeScript("zero_cap_json.js", `
+console.log("json-line-1", "`+secret+`");
+console.error("json-err-2");
+for (let i = 0; i < 40; i++) {
+  console.log("overflow-" + i + "-" + "x".repeat(20));
+}
+process.exit(37);
+`)
+	appJSON, outJSON, errJSON := newTestApp("", envWithSecret)
+	appJSON.WorkDir = wsDir
+	if code := appJSON.Run([]string{"run", "--trust-mode=false", "--json", "--max-log-bytes", "128", jsonScript}); code != 37 {
+		t.Fatalf("zero-cap --json exit = %d, want 37 (out=%q err=%q)", code, outJSON.String(), errJSON.String())
+	}
+	if errJSON.Len() != 0 {
+		t.Fatalf("zero-cap --json polluted stderr: %q", errJSON.String())
+	}
+	if strings.Contains(outJSON.String(), secret) {
+		t.Fatalf("secret leaked in --json output: %q", outJSON.String())
+	}
+	var receipt mode.Result
+	if err := json.Unmarshal(outJSON.Bytes(), &receipt); err != nil {
+		t.Fatalf("--json stdout is not pure valid JSON: %v (raw=%q)", err, outJSON.String())
+	}
+	if receipt.Status != mode.StatusCompleted || !receipt.ExitRequested || receipt.ExitCode != 37 || receipt.Error != nil {
+		t.Fatalf("unexpected --json exit receipt: %+v", receipt)
+	}
+	if !receipt.LogsTruncated || receipt.LogsDropped <= 0 || len(receipt.Logs) == 0 {
+		t.Fatalf("expected bounded LogsTruncated/LogsDropped in --json receipt: %+v", receipt)
+	}
+	if receipt.Logs[0].Message != "json-line-1 ***" {
+		t.Fatalf("receipt.Logs[0] = %+v, want redacted json-line-1 ***", receipt.Logs[0])
+	}
+
+	// 3. `process.exit("bad")` and `process.exit(null)` throw TypeError (consistent with builtin exit).
+	for _, expr := range []string{`process.exit("bad")`, `process.exit(null)`, `process.exit(1.5)`} {
+		appBad, outBad, errBad := newTestApp(expr, envWithSecret)
+		appBad.WorkDir = wsDir
+		if code := appBad.Run([]string{"run", "--trust-mode=false", "--json", "-"}); code != ExitRuntimeError {
+			t.Fatalf("%s returned %d, want %d (out=%q err=%q)", expr, code, ExitRuntimeError, outBad.String(), errBad.String())
+		}
+	}
+}
+
 type callbackWriter struct {
 	mu      sync.Mutex
 	buf     bytes.Buffer

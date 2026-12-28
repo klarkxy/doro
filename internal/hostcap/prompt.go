@@ -80,7 +80,7 @@ func PromptSection(caps HostCaps, ctx PromptContext) string {
 	if caps.Exec {
 		sb.WriteString("- require(\"exec\") & require(\"$\") (not an OS sandbox; subprocesses run with host-user permissions and may modify files):\n")
 		sb.WriteString("  - " + execRunUsage + "\n")
-		sb.WriteString("  - $`cmd arg` (no shell; .text(), .json(), .lines(), .bytes(), .nothrow())\n")
+		sb.WriteString("  - $`cmd arg` (no shell; .env(), .text(), .json(), .lines(), .bytes(), .nothrow())\n")
 	}
 
 	if caps.HasWorkspace() {

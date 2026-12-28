@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/debuglog"
+	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -67,6 +68,7 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	maxOutput := defaultExecMaxOutput
 	var stdinText string
 	quiet := false
+	var envOverrides map[string]any
 
 	if len(args) >= 3 && args[2] != nil {
 		opts, ok := args[2].(map[string]any)
@@ -87,6 +89,13 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 				return nil, fmt.Errorf("exec cwd %q is not an existing directory", displayCwd)
 			}
 			cwdAbs = resolvedCwd
+		}
+		if v, exists := opts["env"]; exists && v != nil {
+			m, ok := v.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("%w: exec.run opts.env must be an object mapping variable names to strings or null", mode.ErrInvalidArgument)
+			}
+			envOverrides = m
 		}
 		if v, exists := opts["timeoutMs"]; exists && v != nil {
 			ms, err := toNonNegativeInt64(v, "timeoutMs")
@@ -124,11 +133,16 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	}
 
 	state := w.activeState(ctx)
-	secrets := w.activeSecrets(ctx)
-	resolvedCmd := resolveCommandPath(cmdName, cwdAbs, state)
+	scrubber := w.activeSecrets(ctx)
+	scrubber.AddFromEnv(os.Environ())
+	childState, err := state.applyCommandEnvOverrides(envOverrides, scrubber)
+	if err != nil {
+		return nil, err
+	}
+	resolvedCmd := resolveCommandPath(cmdName, cwdAbs, childState)
 	if resolvedCmd == "" && !strings.ContainsAny(cmdName, `/\`) {
 		notFoundErr := &exec.Error{Name: cmdName, Err: exec.ErrNotFound}
-		msg := secrets.Redact(notFoundErr.Error())
+		msg := scrubber.Redact(notFoundErr.Error())
 		if hint := unixBuiltinHint(cmdName, w.fsAccess); hint != "" {
 			return nil, fmt.Errorf("exec %q failed: %s (hint: %s)", cmdName, msg, hint)
 		}
@@ -147,10 +161,10 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 		defer cancel()
 	}
 
-	// Build child env from per-window isolated env (never mutating host os.Environ),
-	// always scrubbing doro API keys and attaching recursion-guard markers.
-	windowEnv := state.Environ()
-	secrets.AddFromEnv(os.Environ())
+	// Build child env from per-window isolated env merged with any single-command
+	// overrides (never mutating live process.env or host os.Environ), preserving
+	// inherited recursion-guard markers and always scrubbing doro API keys.
+	windowEnv := preserveInheritedNestingEnv(childState.Environ(), state.Environ())
 
 	execTarget := cmdName
 	if resolvedCmd != "" {
@@ -166,20 +180,20 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 		}
 	}
 	cmd.Dir = cwdAbs
-	cmd.Env = secrets.ScrubEnv(w.childEnv(windowEnv))
+	cmd.Env = scrubber.ScrubEnv(w.childEnv(windowEnv))
 	cmd.WaitDelay = execProcessWaitDelay
 
 	procTree := prepareProcessTree(cmd)
 
-	lookahead := secrets.MaxSecretLen()
+	lookahead := scrubber.MaxSecretLen()
 	captureLimit := min(maxOutput+lookahead, hardExecMaxOutput+lookahead)
 	stdoutBuf := &limitedBuffer{limit: captureLimit}
 	stderrBuf := &limitedBuffer{limit: captureLimit}
 
 	var stdoutStream, stderrStream *redactingStreamWriter
 	if w.onExecOutput != nil && !quiet {
-		stdoutStream = newRedactingStreamWriter("stdout", maxOutput, secrets, w.onExecOutput)
-		stderrStream = newRedactingStreamWriter("stderr", maxOutput, secrets, w.onExecOutput)
+		stdoutStream = newRedactingStreamWriter("stdout", maxOutput, scrubber, w.onExecOutput)
+		stderrStream = newRedactingStreamWriter("stderr", maxOutput, scrubber, w.onExecOutput)
 		cmd.Stdout = io.MultiWriter(stdoutBuf, stdoutStream)
 		cmd.Stderr = io.MultiWriter(stderrBuf, stderrStream)
 	} else {
@@ -191,7 +205,6 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	}
 
 	start := time.Now()
-	var err error
 	if startErr := cmd.Start(); startErr != nil {
 		procTree.close(false)
 		err = startErr
@@ -205,8 +218,8 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	// Capture the execution outcome once. The deadline can also elapse
 	// while we decode output after the process has already finished.
 	stopErr := runCtx.Err()
-	stdoutStr, stdoutTruncated := finalizeExecStream(stdoutBuf, maxOutput, secrets, stopErr != nil)
-	stderrStr, stderrTruncated := finalizeExecStream(stderrBuf, maxOutput, secrets, stopErr != nil)
+	stdoutStr, stdoutTruncated := finalizeExecStream(stdoutBuf, maxOutput, scrubber, stopErr != nil)
+	stderrStr, stderrTruncated := finalizeExecStream(stderrBuf, maxOutput, scrubber, stopErr != nil)
 
 	if stdoutStream != nil {
 		stdoutStream.Flush(stdoutTruncated || stopErr != nil)
@@ -236,7 +249,7 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 		if errors.As(err, &exitErr) {
 			exitCode = int64(exitErr.ExitCode())
 		} else {
-			msg := secrets.Redact(err.Error())
+			msg := scrubber.Redact(err.Error())
 			if errors.Is(err, exec.ErrNotFound) {
 				if hint := unixBuiltinHint(cmdName, w.fsAccess); hint != "" {
 					return nil, fmt.Errorf("exec %q failed: %s (hint: %s)", cmdName, msg, hint)
@@ -359,6 +372,25 @@ func lookupCommand(cmdName, cwdAbs string, getenv func(string) (string, bool)) s
 		}
 	}
 	return ""
+}
+
+// preserveInheritedNestingEnv strips any per-command override of DORO_NESTED /
+// DORO_NESTING_DEPTH and restores the inherited pre-override markers so a
+// command's temporary env override can never clear DORO_NESTED or lower depth.
+func preserveInheritedNestingEnv(merged, inherited []string) []string {
+	out := make([]string, 0, len(merged)+2)
+	for _, entry := range merged {
+		if k, _, ok := strings.Cut(entry, "="); ok && secrets.IsProtectedInternalEnvVar(k) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	for _, entry := range inherited {
+		if k, _, ok := strings.Cut(entry, "="); ok && secrets.IsProtectedInternalEnvVar(k) {
+			out = append(out, entry)
+		}
+	}
+	return out
 }
 
 // defaultNestedChildEnv provides fallback recursion-guard env markers when

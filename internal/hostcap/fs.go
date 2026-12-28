@@ -48,7 +48,7 @@ const (
 	fsWriteUsage  = "await fs.write(path, content) -> { path, bytes }"
 	fsEditUsage   = "await fs.edit(path, target, replacement, { replaceAll? }?) -> { path, replacements }"
 	fsRemoveUsage = "await fs.remove(path) -> { path, removed }"
-	execRunUsage  = "await exec.run(cmd, args?, { cwd?, timeoutMs?, maxOutputBytes?, stdin?, quiet? }?) -> { exitCode, stdout, stderr, stdoutTruncated, stderrTruncated, timedOut, durationMs }"
+	execRunUsage  = "await exec.run(cmd, args?, { cwd?, env?, timeoutMs?, maxOutputBytes?, stdin?, quiet? }?) -> { exitCode, stdout, stderr, stdoutTruncated, stderrTruncated, timedOut, durationMs }"
 )
 
 // Package-level safety caps for fs.grep so unit tests can exercise truncation

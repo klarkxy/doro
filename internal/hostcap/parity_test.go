@@ -74,6 +74,18 @@ func runParityHelper(args []string) int {
 			fmt.Print("<UNSET>")
 		}
 		return 0
+	case "env-multi":
+		out := make(map[string]any, len(args)-1)
+		for _, k := range args[1:] {
+			if v, ok := os.LookupEnv(k); ok {
+				out[k] = v
+			} else {
+				out[k] = nil
+			}
+		}
+		b, _ := json.Marshal(out)
+		_, _ = os.Stdout.Write(b)
+		return 0
 	case "stream-utf8":
 		const emoji = "😀"
 		_, _ = os.Stdout.WriteString(strings.Repeat("中", 1500) + emoji[:2])

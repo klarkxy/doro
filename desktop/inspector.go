@@ -19,7 +19,8 @@ import (
 
 type snapshot struct {
 	window.Inspection
-	at time.Time
+	at     time.Time
+	filter func(string) string
 }
 
 func takeSnapshot(parent context.Context, w *window.Window) *snapshot {
@@ -29,7 +30,7 @@ func takeSnapshot(parent context.Context, w *window.Window) *snapshot {
 	if err != nil {
 		return nil
 	}
-	return &snapshot{Inspection: info, at: time.Now()}
+	return &snapshot{Inspection: info, at: time.Now(), filter: w.DisplayRedactor()}
 }
 
 func (a *workspace) openInspector() {
@@ -218,11 +219,23 @@ func (a *workspace) detail(p *sheet, view *snapshot, v window.Variable) {
 	ui.DynamicOn(page.Get, func(n int) {
 		val, start, end, total := valuePage(value, n)
 		if total > pageSize {
+			rangeText := fmt.Sprintf("%d–%d / %d", start+1, end, total)
+			if view.filter != nil {
+				rangeText = view.filter(rangeText)
+			}
 			ui.Row().Style(s.Gap(6)).Children(func() {
 				action("arrow-left", "上一页", "", func() { page.Set(n - 1) }).Disabled(n == 0)
-				ui.Text(fmt.Sprintf("%d–%d / %d", start+1, end, total)).Style(muted, s.FontSize(12))
+				ui.Text(rangeText).Style(muted, s.FontSize(12))
 				action("chevron-right", "下一页", "", func() { page.Set(n + 1) }).Disabled(end >= total)
 			})
+		}
+		if page, ok := val.(map[string]any); ok && view.filter != nil {
+			for key := range page {
+				if view.filter(key) != key {
+					ui.Text("本页含受保护的字段，已隐藏。").Style(muted)
+					return
+				}
+			}
 		}
 		switch val.(type) {
 		case []any, map[string]any:

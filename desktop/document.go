@@ -108,7 +108,13 @@ func (a *workspace) line(p *sheet, r *row) {
 			}).KeepFocus()
 		} else {
 			if r.kind == "result" && r.turn > 0 {
-				action("braces", "检查历史结果 "+r.caption, "", func() { p.historical.Set(r); a.showInspector() }).KeepFocus()
+				action("braces", "检查历史结果 "+r.caption, "", func() {
+					if st := p.editors[p.draft]; st != nil && st.Composing() {
+						return
+					}
+					p.historical.Set(r)
+					a.showInspector()
+				}).KeepFocus()
 			}
 			action("copy", "复制输出", "", func() { a.c.WriteClipboard(r.display(p)) })
 		}

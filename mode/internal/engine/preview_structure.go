@@ -619,6 +619,11 @@ func redactNumber(value any, redact func(string) string) any {
 			previous = text
 		}
 		if changed {
+			// A partially replaced numeric spelling can retain digits of
+			// an overlapping secret. Preserve only nonnumeric masks.
+			if strings.ContainsAny(masked, "0123456789") {
+				return "***"
+			}
 			return masked
 		}
 	}

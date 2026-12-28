@@ -378,3 +378,29 @@ func TestFirstLineSummaryUsesDisplayPolicy(t *testing.T) {
 		t.Fatalf("summary: %v %v", snap.Results, err)
 	}
 }
+func TestOverlappingNumbersAndBytePrefixes(t *testing.T) {
+	const prefix = "0123456789abcdefghijklmnopqrstuv"
+	mask := strings.NewReplacer("50000000000000000", "***", "1234567890123450", "***")
+	w, err := New(Config{ModeOptions: mode.Options{Redact: func(s string) string {
+		if s == prefix {
+			return "***"
+		}
+		return mask.Replace(s)
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	_, err = w.Submit(t.Context(), console.SubmitRequest{Code: `const bytes=new Uint8ClampedArray(Array.from("0123456789abcdefghijklmnopqrstuv!",c=>c.charCodeAt(0)));1.23456789012345e+30`}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := w.Inspect(t.Context())
+	if err != nil || len(snap.Variables) != 1 || snap.Variables[0].Sample != nil {
+		t.Fatal("sensitive byte prefix")
+	}
+	turn, _ := w.Record().Get(1)
+	if turn.Result != "***" {
+		t.Fatal("partially redacted numeric literal")
+	}
+}

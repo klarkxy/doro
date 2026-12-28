@@ -23,7 +23,7 @@ func (a *workspace) document(p *sheet) {
 				case "busy":
 					a.busy(p)
 				case "markdown":
-					a.markdownRow(r)
+					a.markdownRow(p, r)
 				default:
 					a.line(p, r)
 				}
@@ -62,9 +62,15 @@ func (a *workspace) line(p *sheet, r *row) {
 			}
 			return caption
 		}).Style(s.Width(90), s.Shrink(0), s.Font(mono), s.FontSize(14), s.LineHeight(1.6), s.FontWeight(s.Semibold), s.TextColor(color), s.TextAlign(s.End))
-		text := ui.Text(func() string { return strings.ReplaceAll(r.display(p), "\x1b", "\\x1b") }).Style(s.Grow(1), s.MinWidth(0), s.Font(mono), s.LineHeight(1.5), s.FontSize(func() float32 { return float32(a.font.Get()) }))
-		if r.kind == "error" || r.kind == "log" || r.kind == "note" {
-			text.Style(s.TextColor(color))
+		if r.card != nil {
+			ui.Column().Style(s.MinWidth(0), s.Grow(1)).Children(func() {
+				a.drawCard(p, r.card, r.display(p))
+			})
+		} else {
+			text := ui.Text(func() string { return strings.ReplaceAll(r.display(p), "\x1b", "\\x1b") }).Style(s.Grow(1), s.MinWidth(0), s.Font(mono), s.LineHeight(1.5), s.FontSize(func() float32 { return float32(a.font.Get()) }))
+			if r.kind == "error" || r.kind == "log" || r.kind == "note" {
+				text.Style(s.TextColor(color))
+			}
 		}
 		if r.kind == "input" || r.kind == "question" || r.kind == "tool" {
 			action("pencil-line", "复制到提示符", "", func() {

@@ -296,3 +296,38 @@ func (n Node) Markdown() string {
 	}
 	return b.String()
 }
+
+// Visible checks the decoded payload too. Escapes and formulas may produce
+// display text that wasn't present literally in the original code block.
+func (c *Card) Visible(redact func(string) string) bool {
+	if redact == nil {
+		return true
+	}
+	body, err := json.Marshal(c)
+	if err != nil {
+		return false
+	}
+	d := json.NewDecoder(bytes.NewReader(body))
+	for {
+		t, err := d.Token()
+		if err == io.EOF {
+			return true
+		}
+		if err != nil {
+			return false
+		}
+		switch v := t.(type) {
+		case string:
+			if redact(v) != v {
+				return false
+			}
+		case float64:
+			for _, f := range []byte{'f', 'g'} {
+				s := strconv.FormatFloat(v, f, -1, 64)
+				if redact(s) != s {
+					return false
+				}
+			}
+		}
+	}
+}

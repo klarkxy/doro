@@ -66,7 +66,7 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 		}
 		go func() {
 			defer close(done)
-			app.Run(append([]string{"--no-setup", "--confirm"}, args...))
+			app.Run(append([]string{"--no-setup", "--confirm", "--append-system-prompt", viewPrompt}, args...))
 		}()
 		select {
 		case <-done:

@@ -54,6 +54,42 @@ students.length
 - 最多列出 512 个变量。单个值预算 96 KiB，累计预算 512 KiB。循环引用以 [Circular] 标记，稀疏数组的空位以 [Empty] 标记。错误仅预览安全可读的名称和消息，二进制展示字节数和最多 32 个起始字节。代理、访问器以及超出预算或需要脱敏的数据可能只显示类型。
 - VM 忙碌时快照最多排队 350 毫秒。取消、超时或身份变化后，窗口放弃这次采集。未进入 VM 的注释复用同一环境的上次快照。
 
+## 在窗口里画图
+
+在 JS 提示符分别运行下面两段。第一段生成数组，第二段用现有数组返回视图。Agent 可以通过同一个 run_code 请求执行第二段。无需在对话里重复整份数据。
+
+```js
+const days = ["周一", "周二", "周三", "周四", "周五"]
+const visits = [12, 19, 15, 30, 24]
+```
+
+```js
+({deepui: {
+  title: "本周访问量",
+  view: {
+    type: "chart", kind: "line", categories: days,
+    series: [{name: "访问", values: visits}], unit: "次"
+  }
+}})
+```
+
+- 点击数据点或用前后两个按钮切换。点击「追问这个点」将问题追加到 AI 草稿，发送前可以继续编辑。JS 草稿保留。
+- 「查看数据」切成可排序表格。「复制表格」按当前顺序复制 Markdown。「查看原文」回到本轮原始输出。历史视图保存当时的数据，修改 visits 后重新运行会追加一张图。
+- 在 Agent 的 Markdown 回复中也可以使用 `deepui` 围栏。流式接收期间先显示占位，收到完整闭合围栏后显示组件。内容不完整、超限或无法解析时保留可读文本。
+
+```deepui
+title = "本周访问量"
+root = Stack([Row([total, average]), trend])
+visit = [12,19,15,30,24]
+total = Metric("总访问", sum(visit), "次")
+average = Metric("日均访问", mean(visit), "次")
+trend = Chart("bar", ["周一","周二","周三","周四","周五"], [Series("访问",visit)], "次")
+```
+
+支持 JSON 的 title / view 结构及部分 deepui-lang 声明。支持 Stack、Row、Text、Callout、Badge、Metric、Table、Col、Chart、Series，图表支持 bar、line 和 area。公式支持有限数字的四则运算、余数、幂、sum、mean、avg、min、max、abs、round、ceil、floor 和 sqrt。名称只引用同一围栏的声明，不读取窗口变量。解析器只检查语法树和已列出的运算，不执行脚本。每张视图限制为 32 KiB、40 个组件、6 层嵌套、50 行、8 列、48 个分类和 6 组系列。
+
+设置本机 Magpie 测试模型后可运行 `go test -count=1 -v -run '^TestLocalMagpieChart$' .`。仅允许内置示例中的一行绘图表达式，未配置模型时跳过。
+
 ## 组件边界
 
 桌面端是独立的 Go 模块。通过 `internal/console` 接收结构化事件，直接使用 `internal/window`，不解析终端显示文本。业务状态留在 Go，传入 UI 的回调只在主线程更新信号。关闭窗口时取消执行并释放 VM。

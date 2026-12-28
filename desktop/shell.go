@@ -2,10 +2,8 @@ package main
 
 import (
 	"fmt"
-	"path/filepath"
 	"time"
 
-	cc "github.com/ELY-Open-Source/CrychicUI/desktop"
 	"github.com/ELY-Open-Source/CrychicUI/icon"
 	"github.com/ELY-Open-Source/CrychicUI/kit"
 	s "github.com/egoist/mygo/style"
@@ -48,9 +46,17 @@ func action(glyph, label, text string, click func()) ui.Element {
 func (a *workspace) narrow() bool {
 	return a.c.Size().Get().Width < 840
 }
+func (a *workspace) isSearchFocused() bool {
+	return (a.searchFieldWide.Valid() && a.searchFieldWide.Focused()) ||
+		(a.searchFieldNarrow.Valid() && a.searchFieldNarrow.Focused())
+}
+
 func (a *workspace) focus() {
-	page := a.active()
-	if a.closed.Load() || a.picker.Peek() || a.drawer.Peek() || a.inspector.Peek() {
+	page := a.activeOrNil()
+	if page == nil || a.closed.Load() || a.picker.Peek() || a.drawer.Peek() || a.inspector.Peek() || a.addProjectOpen.Peek() || a.renameOpen.Peek() || a.isSearchFocused() {
+		return
+	}
+	if page.state.Peek() != stateHot {
 		return
 	}
 	if v := page.waiting.Peek(); v != nil && (v.question != nil || v.viewPrompt != nil) && v.field.Valid() {
@@ -96,10 +102,17 @@ func (a *workspace) view() {
 	a.c.SetThemes(ui.LightTheme().WithAccent(pink), ui.DarkTheme().WithAccent(pink))
 	ui.Effect(func() { a.c.SetZoom(a.zoom.Get()) })
 	ui.Watch(a.narrow, func(_, _ bool) { a.drawer.Set(false); a.inspector.Set(false) })
-	ui.Watch(a.current.Get, func(_, _ string) {
+	ui.Watch(a.current.Get, func(id, _ string) {
 		a.drawer.Set(false)
 		a.picker.Set(false)
-		a.active().refreshStatus()
+		if cur := a.sheetByID(id); cur != nil {
+			cur.unread.Set(0)
+			cur.streamUnread = false
+			if cur.projectID != "" {
+				a.selectedProject.Set(cur.projectID)
+			}
+			cur.refreshStatus()
+		}
 		a.c.Post(a.focus)
 	})
 	// Timers in an idle VM may change cwd or the model between submissions.
@@ -124,17 +137,22 @@ func (a *workspace) view() {
 	}
 	once(ui.KeyB, a.toggleLeft)
 	once(ui.KeyN, a.openWindow)
+	once(ui.KeyK, a.focusSearch)
 	once(ui.KeyI, a.showDetails)
 	once(ui.KeyJ, a.openInspector)
 	ui.Shortcut(ui.Cmd, ui.KeyEnd, a.bottom)
-	once(ui.KeyC, func() { a.active().stop() })
+	once(ui.KeyC, func() {
+		if cur := a.activeOrNil(); cur != nil {
+			cur.stop()
+		}
+	})
 	ui.Shortcut(0, ui.KeyEscape, func() {
 		a.drawer.Set(false)
 		a.inspector.Set(false)
 		a.focus()
 	})
 	ui.Column().Style(full, s.Background(surface)).Children(func() {
-		outer := ui.Split(a.leftWidth, a.sidebar, func() {
+		outer := ui.Split(a.leftWidth, func() { a.sidebar(false) }, func() {
 			ui.Split(a.rightWidth, a.mainPane, func() { a.rightPane(false) }).Second().Reset(304).Limits(ui.SplitLimits{FirstMin: 300, SecondMin: 200, SecondMax: 500}).
 				Collapsed(func() bool { return a.narrow() || !a.right.Get() }).Style(full)
 		}).Reset(244).Collapsed(func() bool { return a.narrow() || !a.left.Get() })
@@ -149,9 +167,31 @@ func (a *workspace) view() {
 	})
 	// MyGo's mobile drawer reads the layout direction once at mount.
 	ui.Untrack(func() struct{} {
-		mobile.Drawer(a.drawer, mobile.DrawerOptions{Width: 266}, func() { a.restoreDrawerFocus(); a.sidebar() })
+		mobile.Drawer(a.drawer, mobile.DrawerOptions{Width: 266}, func() { a.restoreDrawerFocus(); a.sidebar(true) })
 		mobile.Drawer(a.inspector, mobile.DrawerOptions{Width: 300, End: true}, func() { a.restoreDrawerFocus(); a.rightPane(true) })
 		return struct{}{}
+	})
+	a.dialogs()
+}
+
+func (a *workspace) focusSearch() {
+	if a.narrow() {
+		a.inspector.Set(false)
+		a.drawer.Set(true)
+	} else {
+		a.left.Set(true)
+	}
+	a.c.Post(func() {
+		if a.closed.Load() {
+			return
+		}
+		target := a.searchFieldWide
+		if a.narrow() {
+			target = a.searchFieldNarrow
+		}
+		if target.Valid() {
+			target.Focus(ui.FocusOptions{PreventScroll: true})
+		}
 	})
 }
 
@@ -168,61 +208,44 @@ func (a *workspace) restoreDrawerFocus() {
 	})
 }
 
-func (a *workspace) sidebar() {
-	ui.Column().Style(full, s.Background(side), s.Padding(14, 10), s.Gap(10)).Children(func() {
-		ui.Row().Style(s.Padding(6, 10, 14, 8)).Children(func() {
-			ui.DynamicOn(func() bool { return a.c.Theme().Dark }, func(dark bool) {
-				logo := whaleLight
-				if dark {
-					logo = whaleDark
-				}
-				ui.Image(logo).Style(s.Width(97), s.Height(29))
-			})
-			ui.Spacer()
-			ui.Show(a.narrow, func() { action("x", "关闭导航", "", a.toggleLeft) })
-		})
-		action("plus", "新建窗口", "新建窗口", a.openWindow).Style(s.Background(surface), s.Width(s.Fill), s.Justify(s.Start), s.Padding(10, 12))
-		ui.ScrollView().Style(flex).Children(func() {
-			cc.SourceList(func() []cc.SourceGroup {
-				var groups []cc.SourceGroup
-				index := map[string]int{}
-				for _, sheet := range a.sheets.Get() {
-					item := cc.SourceItem{ID: sheet.id, Name: sheet.title.Get(), Icon: "terminal"}
-					if sheet.waiting.Get() != nil {
-						item.Icon = "circle-help"
-					} else if sheet.run.Get() != nil {
-						item.Icon = "clock"
-					}
-					i, found := index[sheet.project]
-					if !found {
-						i = len(groups)
-						index[sheet.project] = i
-						groups = append(groups, cc.SourceGroup{ID: sheet.project, Title: filepath.ToSlash(sheet.project)})
-					}
-					groups[i].Items = append(groups[i].Items, item)
-				}
-				if len(groups) == 1 {
-					groups[0].Title = filepath.Base(groups[0].ID)
-				}
-				return groups
-			}, a.current).Style(s.Background(side))
-		})
-		ui.Divider()
-		ui.Row().Style(s.Padding(4, 6), s.Gap(6)).Children(func() {
-			ui.Icon(icon.Must("folder")).Style(s.Width(15), s.Height(15), muted)
-			ui.Text(func() string { return a.active().cwd.Get() }).Style(muted, s.FontSize(12), s.NoWrap(true), s.Grow(1), s.MinWidth(0))
-		})
-	})
-}
-
 func (a *workspace) mainPane() {
 	ui.Column().Style(full, s.Background(surface)).Children(func() {
-		ui.Row().Style(s.Height(54), s.Padding(0, 14), s.Gap(7)).Children(func() {
+		ui.Row().Style(s.Height(54), s.Padding(0, 14), s.Gap(7), s.Align(s.Center)).Children(func() {
 			action("panel-left", "项目导航", "", a.toggleLeft)
 			ui.Text(func() string { return a.active().title.Get() }).Style(s.FontWeight(s.Semibold), s.FontSize(14), s.NoWrap(true), s.MinWidth(0))
+			ui.DynamicOn(func() windowState { return a.active().state.Get() }, func(st windowState) {
+				switch st {
+				case stateArchived:
+					kit.Chip("已归档", ink)
+				case stateClosed:
+					kit.Chip("已关闭", quiet)
+				}
+			})
+			action("pencil", "重命名窗口", "", func() { a.openRenameDialog(a.active().id) })
 			ui.Spacer()
 			ui.Show(func() bool { return a.active().run.Get() != nil }, func() {
 				action("circle-stop", "停止执行", "停止", func() { a.active().stop() }).Style(s.TextColor(s.Palette.Danger))
+			})
+			ui.Show(func() bool {
+				cur := a.active()
+				return cur.state.Get() == stateHot && cur.run.Get() == nil && !cur.ended.Get()
+			}, func() {
+				action("archive", "归档窗口", "", func() {
+					if err := a.archiveSheet(a.active().id); err != nil {
+						a.errorText.Set(err.Error())
+						return
+					}
+					a.errorText.Set("")
+				})
+			})
+			ui.Show(func() bool { return a.active().state.Get() != stateClosed }, func() {
+				action("archive-x", "关闭窗口", "", func() {
+					if err := a.closeSheet(a.active().id); err != nil {
+						a.errorText.Set(err.Error())
+						return
+					}
+					a.errorText.Set("")
+				})
 			})
 			a.modelButton()
 			action("arrow-down-to-line", "返回末尾", "", a.bottom)
@@ -230,10 +253,26 @@ func (a *workspace) mainPane() {
 			action("panel-right", "窗口详情", "", a.showDetails)
 		})
 		ui.Divider()
-		ui.Show(func() bool { return a.errorText.Get() != "" }, func() { ui.Text(a.errorText).Style(s.TextColor(s.Palette.Danger)) })
-		// Keep each virtual list mounted. Hiding a sheet preserves its
+		ui.Show(func() bool { return a.errorText.Get() != "" }, func() {
+			ui.Row().Style(s.Padding(6, 14), s.Align(s.Center), s.Gap(8)).Children(func() {
+				ui.Text(a.errorText).Style(s.TextColor(s.Palette.Danger), s.Grow(1), s.MinWidth(0))
+				action("x", "关闭错误提示", "", func() { a.errorText.Set("") })
+			})
+		})
+		// Keep each virtual list mounted while HOT. Hiding a sheet preserves its
 		// exact pixel offset, even in the middle of a long log entry.
-		ui.For(a.sheets, func(p *sheet) string { return p.id }, a.document)
+		ui.For(a.sheets, func(p *sheet) string { return p.id }, func(p *sheet) {
+			ui.DynamicOn(p.state.Get, func(st windowState) {
+				switch st {
+				case stateArchived:
+					a.archivedView(p)
+				case stateClosed:
+					a.closedView(p)
+				default:
+					a.document(p)
+				}
+			})
+		})
 	})
 }
 func (a *workspace) bottom() {
@@ -283,8 +322,9 @@ func (a *workspace) details() {
 		ui.Text(func() string {
 			page := a.active()
 			page.rows.Get()
-			return fmt.Sprintf("VM %d    ·    已提交 %d 次", page.generation.Get(), len(page.history)+len(page.otherHistory))
+			return fmt.Sprintf("状态 %s · VM %d · 已提交 %d 次", windowStateLabel(page.state.Get()), page.generation.Get(), page.turnCount())
 		}).Style(muted)
+		ui.Text(func() string { return "能力边界：" + a.active().boundary.summary() }).Style(muted, s.FontSize(12))
 		ui.Divider()
 		stepper := func(label string, value func() string, update func(int)) {
 			ui.Row().Style(s.Gap(6)).Children(func() {
@@ -314,7 +354,7 @@ func (a *workspace) details() {
 		})
 		ui.Divider()
 		ui.Text("快捷键").Style(muted, s.FontSize(12))
-		for _, pair := range [][2]string{{"运行", "Ctrl + Enter"}, {"换行", "Shift + Enter"}, {"停止", "Ctrl + C"}, {"历史", "↑  ↓"}, {"新建窗口", "Ctrl + N"}, {"项目导航", "Ctrl + B"}, {"窗口详情", "Ctrl + I"}, {"变量与结果", "Ctrl + J"}} {
+		for _, pair := range [][2]string{{"运行", "Ctrl + Enter"}, {"换行", "Shift + Enter"}, {"停止", "Ctrl + C"}, {"历史", "↑  ↓"}, {"新建窗口", "Ctrl + N"}, {"搜索窗口", "Ctrl + K"}, {"项目导航", "Ctrl + B"}, {"窗口详情", "Ctrl + I"}, {"变量与结果", "Ctrl + J"}} {
 			ui.Row().Children(func() { ui.Text(pair[0]); ui.Spacer(); ui.Text(pair[1]).Style(muted, s.Font(mono), s.FontSize(12)) })
 		}
 	})

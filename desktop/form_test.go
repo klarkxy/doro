@@ -178,7 +178,7 @@ func TestFormDraftPreservedAcrossVirtualizationStreamingAndWindowSwitch(t *testi
 	if a.active() == p {
 		t.Fatal("failed to open second window")
 	}
-	clickCard(t, tt, "窗口 1")
+	clickCard(t, tt, p.title.Peek())
 	p.list.ScrollToEnd()
 	tt.Advance(300 * time.Millisecond)
 

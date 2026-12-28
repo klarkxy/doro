@@ -614,6 +614,9 @@ func (g *PathGuard) IsSensitiveForTraversal(absPath string) bool {
 
 // EntryAllowed reports whether a directory entry discovered while walking
 // is permitted under current confinement rules.
+//
+// Callers must walk from a root already verified by resolvePathFrom or
+// effectiveCWD and must not descend into symlink or junction directories.
 func (g *PathGuard) EntryAllowed(fullPath string, d fs.DirEntry) bool {
 	ok, _ := g.checkEntry(fullPath, d)
 	return ok
@@ -628,10 +631,10 @@ func (g *PathGuard) checkEntry(fullPath string, d fs.DirEntry) (bool, error) {
 			return false, nil
 		}
 	}
-	if !isLink && (!g.confineWorkDir || !d.IsDir()) {
+	if !isLink {
 		return true, nil
 	}
-	if isLink && validatePathSyntax(fullPath) != nil {
+	if validatePathSyntax(fullPath) != nil {
 		return false, nil
 	}
 
@@ -657,7 +660,7 @@ func (g *PathGuard) checkEntry(fullPath string, d fs.DirEntry) (bool, error) {
 		}
 		return false, err
 	}
-	if isLink && g.CheckOperationWithHops(PathOpRead, fullPath, target, fullPath, hops) != nil {
+	if g.CheckOperationWithHops(PathOpRead, fullPath, target, fullPath, hops) != nil {
 		return false, nil
 	}
 	return true, nil

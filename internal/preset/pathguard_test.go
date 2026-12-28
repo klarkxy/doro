@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1158,3 +1159,137 @@ func TestPathGuardDotDoroJSONAndColdSessionArchives(t *testing.T) {
 		t.Fatalf("unexpected AllowedPaths override results: %#v", am)
 	}
 }
+
+type fakeDirEntry struct {
+	name string
+	typ  fs.FileMode
+}
+
+func (e fakeDirEntry) Name() string               { return e.name }
+func (e fakeDirEntry) IsDir() bool                { return e.typ.IsDir() }
+func (e fakeDirEntry) Type() fs.FileMode          { return e.typ }
+func (e fakeDirEntry) Info() (fs.FileInfo, error) { return nil, fs.ErrInvalid }
+
+func findDirEntry(t *testing.T, dir, name string) fs.DirEntry {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir(%q): %v", dir, err)
+	}
+	for _, e := range entries {
+		if e.Name() == name {
+			return e
+		}
+	}
+	t.Fatalf("entry %q not found in %q", name, dir)
+	return nil
+}
+
+func TestPathGuardEntryAllowed(t *testing.T) {
+	parent := t.TempDir()
+	wsDir := filepath.Join(parent, "workspace")
+	nestedDir := filepath.Join(wsDir, "sub", "nested")
+	outsideDir := filepath.Join(parent, "outside")
+	for _, d := range []string{nestedDir, outsideDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %q: %v", d, err)
+		}
+	}
+
+	gConfined, err := NewPathGuard([]string{wsDir}, true, PathGuardConfig{})
+	if err != nil {
+		t.Fatalf("NewPathGuard(confined): %v", err)
+	}
+	gUnconfined, err := NewPathGuard([]string{wsDir}, false, PathGuardConfig{})
+	if err != nil {
+		t.Fatalf("NewPathGuard(unconfined): %v", err)
+	}
+
+	root := gConfined.PrimaryRoot()
+	canonSub := filepath.Join(root, "sub")
+	canonNested := filepath.Join(canonSub, "nested")
+	canonOutside := filepath.Join(filepath.Dir(root), "outside")
+
+	// 1. Regular subdirectories inside root pass without triggering link resolution.
+	subEntry := findDirEntry(t, root, "sub")
+	nestedEntry := findDirEntry(t, canonSub, "nested")
+	if !gConfined.EntryAllowed(canonSub, subEntry) {
+		t.Fatalf("confined EntryAllowed rejected regular subdir %q", canonSub)
+	}
+	if !gConfined.EntryAllowed(canonNested, nestedEntry) {
+		t.Fatalf("confined EntryAllowed rejected nested regular subdir %q", canonNested)
+	}
+	if !gUnconfined.EntryAllowed(canonNested, nestedEntry) {
+		t.Fatalf("unconfined EntryAllowed rejected nested regular subdir %q", canonNested)
+	}
+	// A NUL-containing regular dir path under root still passes because regular dirs skip Lstat.
+	badProbePath := filepath.Join(root, "bad\x00name")
+	if !gConfined.EntryAllowed(badProbePath, fakeDirEntry{name: "bad\x00name", typ: fs.ModeDir}) {
+		t.Fatalf("expected regular dir entry to skip filesystem link resolution")
+	}
+
+	// 2. Regular directory outside root is rejected when confined, allowed when unconfined.
+	outsideEntry := findDirEntry(t, filepath.Dir(root), "outside")
+	if gConfined.EntryAllowed(canonOutside, outsideEntry) {
+		t.Fatalf("confined EntryAllowed allowed outside dir %q", canonOutside)
+	}
+	if !gUnconfined.EntryAllowed(canonOutside, outsideEntry) {
+		t.Fatalf("unconfined EntryAllowed rejected outside dir %q", canonOutside)
+	}
+
+	// 3. Symlinks: in-root allowed, escaping rejected when confined.
+	inRootLink := filepath.Join(root, "link-in-root")
+	escapeLink := filepath.Join(root, "link-escape")
+	if err := os.Symlink(canonNested, inRootLink); err == nil {
+		if err := os.Symlink(canonOutside, escapeLink); err != nil {
+			t.Fatalf("symlink escape: %v", err)
+		}
+		inRootEntry := findDirEntry(t, root, "link-in-root")
+		escapeEntry := findDirEntry(t, root, "link-escape")
+
+		if !gConfined.EntryAllowed(inRootLink, inRootEntry) {
+			t.Fatalf("confined EntryAllowed rejected in-root symlink %q", inRootLink)
+		}
+		if gConfined.EntryAllowed(escapeLink, escapeEntry) {
+			t.Fatalf("confined EntryAllowed allowed escaping symlink %q", escapeLink)
+		}
+		if !gUnconfined.EntryAllowed(escapeLink, escapeEntry) {
+			t.Fatalf("unconfined EntryAllowed rejected non-sensitive symlink %q", escapeLink)
+		}
+
+		// 4. Irregular reparse point mode (used for Windows NTFS junctions) always
+		// triggers link resolution: escaping returns false, in-root returns true.
+		if gConfined.EntryAllowed(escapeLink, fakeDirEntry{name: "link-escape", typ: fs.ModeIrregular}) {
+			t.Fatalf("confined EntryAllowed allowed escaping ModeIrregular entry")
+		}
+		if !gConfined.EntryAllowed(inRootLink, fakeDirEntry{name: "link-in-root", typ: fs.ModeIrregular}) {
+			t.Fatalf("confined EntryAllowed rejected in-root ModeIrregular entry")
+		}
+	}
+
+	// Even without symlink privileges, verify ModeIrregular probes the filesystem and rejects unresolvable entries.
+	if gConfined.EntryAllowed(badProbePath, fakeDirEntry{name: "bad\x00name", typ: fs.ModeIrregular}) {
+		t.Fatalf("confined EntryAllowed allowed unresolvable ModeIrregular entry")
+	}
+
+	// 5. Real Windows NTFS directory junctions via mklink /J.
+	if runtime.GOOS == "windows" {
+		inRootJunction := filepath.Join(root, "junction-in-root")
+		escapeJunction := filepath.Join(root, "junction-escape")
+		if out, err := exec.Command("cmd", "/C", "mklink", "/J", inRootJunction, canonNested).CombinedOutput(); err != nil {
+			t.Skipf("mklink /J in-root failed: %v (%s)", err, string(out))
+		}
+		if out, err := exec.Command("cmd", "/C", "mklink", "/J", escapeJunction, canonOutside).CombinedOutput(); err != nil {
+			t.Skipf("mklink /J escape failed: %v (%s)", err, string(out))
+		}
+		inRootJEntry := findDirEntry(t, root, "junction-in-root")
+		escapeJEntry := findDirEntry(t, root, "junction-escape")
+		if !gConfined.EntryAllowed(inRootJunction, inRootJEntry) {
+			t.Fatalf("confined EntryAllowed rejected in-root NTFS junction")
+		}
+		if gConfined.EntryAllowed(escapeJunction, escapeJEntry) {
+			t.Fatalf("confined EntryAllowed allowed escaping NTFS junction")
+		}
+	}
+}
+

@@ -135,6 +135,80 @@ func BenchmarkListWindow(b *testing.B) {
 	}
 }
 
+// BenchmarkListNestedDirs measures confined vs unconfined recursive fs.list,
+// fs.glob, and fs.grep across 2,000 nested directories (250 branches x depth 8).
+func BenchmarkListNestedDirs(b *testing.B) {
+	dir := b.TempDir()
+	const (
+		branches = 250
+		depth    = 8
+	)
+	for i := range branches {
+		parts := make([]string, 0, depth+1)
+		parts = append(parts, dir, fmt.Sprintf("b%03d", i))
+		for d := 1; d < depth; d++ {
+			parts = append(parts, fmt.Sprintf("d%d", d))
+		}
+		leafDir := filepath.Join(parts...)
+		if err := os.MkdirAll(leafDir, 0o755); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(leafDir, "leaf.txt"), []byte("needle\n"), 0o600); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	const wantListEntries = branches*depth + branches
+	const wantLeafFiles = branches
+
+	for _, confined := range []bool{false, true} {
+		w, err := newWorkspace(ApplyOptions{WorkDir: dir, ConfineWorkDir: confined})
+		if err != nil {
+			b.Fatal(err)
+		}
+		ctx := WithCWD(b.Context(), dir)
+
+		b.Run(fmt.Sprintf("list/confined=%t", confined), func(b *testing.B) {
+			args := []any{".", map[string]any{"recursive": true, "maxEntries": int64(wantListEntries + 100)}}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				items, err := w.fsList(ctx, args)
+				if err != nil || len(items.(mode.HostResult).Value.([]any)) != wantListEntries {
+					b.Fatalf("list returned %v, %v", items, err)
+				}
+			}
+		})
+
+		b.Run(fmt.Sprintf("glob/confined=%t", confined), func(b *testing.B) {
+			args := []any{"**/*.txt", map[string]any{"maxEntries": int64(wantLeafFiles + 100)}}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				items, err := w.fsGlob(ctx, args)
+				if err != nil || len(items.(mode.HostResult).Value.([]any)) != wantLeafFiles {
+					b.Fatalf("glob returned %v, %v", items, err)
+				}
+			}
+		})
+
+		b.Run(fmt.Sprintf("grep/confined=%t", confined), func(b *testing.B) {
+			args := []any{"needle", map[string]any{"path": "."}}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				got, err := w.fsGrep(ctx, args)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if n := len(got.(map[string]any)["matches"].([]any)); n != wantLeafFiles {
+					b.Fatalf("grep got %d matches, want %d", n, wantLeafFiles)
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkGrepFile covers large log searches, including the two cases
 // that should be able to stop reading after the first buffer.
 func BenchmarkGrepFile(b *testing.B) {

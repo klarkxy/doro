@@ -45,7 +45,7 @@ func action(glyph, label, text string, click func()) ui.Element {
 }
 
 func (a *workspace) narrow() bool {
-	return a.c.Size().Get().Width < max(840, a.leftWidth.Get()+a.rightWidth.Get()+300)
+	return a.c.Size().Get().Width < 840
 }
 func (a *workspace) focus() {
 	page := a.active()
@@ -89,12 +89,27 @@ func (a *workspace) view() {
 	ui.Effect(func() { a.c.SetZoom(a.zoom.Get()) })
 	ui.Watch(a.leftWidth.Get, func(w, _ float32) { a.leftWidth.Set(max(168, min(420, w))) })
 	ui.Watch(a.rightWidth.Get, func(w, _ float32) { a.rightWidth.Set(max(200, min(500, w))) })
+	ui.Effect(func() {
+		width := a.c.Size().Get().Width
+		if width < 840 {
+			return
+		}
+		left, right := a.leftWidth.Get(), a.rightWidth.Get()
+		if a.left.Get() && a.right.Get() {
+			if left+right > width-300 {
+				left = min(left, (width-300)*.48)
+				a.leftWidth.Set(left)
+				a.rightWidth.Set(min(right, width-300-left))
+			}
+		}
+	})
 	ui.Watch(a.narrow, func(_, _ bool) { a.drawer.Set(false); a.inspector.Set(false) })
 	ui.Watch(a.current.Get, func(_, _ string) { a.drawer.Set(false); a.c.Post(a.focus) })
 	ui.Shortcut(ui.Cmd, ui.KeyB, a.toggleLeft)
 	ui.Shortcut(ui.Cmd, ui.KeyN, a.openWindow)
 	ui.Shortcut(ui.Cmd, ui.KeyI, a.showDetails)
 	ui.Shortcut(ui.Cmd, ui.KeyEnd, a.bottom)
+	ui.Shortcut(ui.Cmd, ui.KeyC, func() { a.active().stop() })
 	ui.Shortcut(0, ui.KeyEscape, func() {
 		a.drawer.Set(false)
 		a.inspector.Set(false)
@@ -102,15 +117,28 @@ func (a *workspace) view() {
 	})
 	ui.Column().Style(full, s.Background(surface)).Children(func() {
 		ui.Split(a.leftWidth, a.sidebar, func() {
-			ui.Split(a.rightWidth, a.mainPane, a.rightPane).Second().Reset(304).
+			ui.Split(a.rightWidth, a.mainPane, func() { a.rightPane(false) }).Second().Reset(304).
 				Collapsed(func() bool { return a.narrow() || !a.right.Get() }).Style(full)
 		}).Reset(244).Collapsed(func() bool { return a.narrow() || !a.left.Get() }).Style(full)
 	})
 	// MyGo's mobile drawer reads the layout direction once at mount.
 	ui.Untrack(func() struct{} {
-		mobile.Drawer(a.drawer, mobile.DrawerOptions{Width: 266}, a.sidebar)
-		mobile.Drawer(a.inspector, mobile.DrawerOptions{Width: 300, End: true}, a.rightPane)
+		mobile.Drawer(a.drawer, mobile.DrawerOptions{Width: 266}, func() { a.restoreDrawerFocus(); a.sidebar() })
+		mobile.Drawer(a.inspector, mobile.DrawerOptions{Width: 300, End: true}, func() { a.restoreDrawerFocus(); a.rightPane(true) })
 		return struct{}{}
+	})
+}
+
+func (a *workspace) restoreDrawerFocus() {
+	ui.OnCleanup(func() {
+		if a.closed.Load() {
+			return
+		}
+		a.c.Post(func() {
+			if !a.closed.Load() && !a.drawer.Peek() && !a.inspector.Peek() {
+				a.focus()
+			}
+		})
 	})
 }
 
@@ -164,7 +192,9 @@ func (a *workspace) mainPane() {
 		})
 		ui.Divider()
 		ui.Show(func() bool { return a.errorText.Get() != "" }, func() { ui.Text(a.errorText).Style(s.TextColor(s.Palette.Danger)) })
-		ui.DynamicOn(a.current.Get, func(_ string) { a.document(ui.Untrack(a.active)) })
+		// Keep each virtual list mounted. Hiding a sheet preserves its
+		// exact pixel offset, even in the middle of a long log entry.
+		ui.For(a.sheets, func(p *sheet) string { return p.id }, a.document)
 	})
 }
 func (a *workspace) bottom() {
@@ -179,7 +209,7 @@ func (a *workspace) bottom() {
 	})
 }
 
-func (a *workspace) rightPane() {
+func (a *workspace) rightPane(drawer bool) {
 	ui.Column().Style(full, s.Background(side)).Children(func() {
 		ui.Row().Style(s.Height(54), s.Padding(0, 15)).Children(func() {
 			ui.Text(func() string {
@@ -195,10 +225,10 @@ func (a *workspace) rightPane() {
 		ui.DynamicOn(a.panel.Get, func(p *panel) {
 			if p != nil {
 				ui.Show(func() bool {
-					if a.narrow() {
-						return a.inspector.Get()
+					if drawer {
+						return a.narrow() && a.inspector.Get()
 					}
-					return a.right.Get()
+					return !a.narrow() && a.right.Get()
 				}, p.render)
 				return
 			}

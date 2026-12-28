@@ -102,6 +102,8 @@ func newWorkspace(dir, path string) (*workspace, error) {
 type row struct {
 	id                  int
 	kind, caption, text string
+	generation          int
+	archived            string
 }
 
 type sheet struct {
@@ -117,8 +119,8 @@ type sheet struct {
 	saved      string
 	run        *ui.Signal[*execution]
 	number     int
-	anchor     int
-	follow     bool
+	editors    map[*editor.Buffer]*editor.State
+	live       *ui.Signal[bool]
 	generation *ui.Signal[int]
 	ended      *ui.Signal[bool]
 }
@@ -138,9 +140,10 @@ func (a *workspace) addSheet() error {
 	a.next++
 	name := fmt.Sprintf("窗口 %d", a.next)
 	s := &sheet{id: fmt.Sprint(a.next), title: ui.NewSignal(name), win: w,
-		follow: true, rows: ui.NewSignalFunc([]*row{}, nil), draft: editor.NewBuffer(""),
+		editors: make(map[*editor.Buffer]*editor.State), live: ui.NewSignal(true), rows: ui.NewSignalFunc([]*row{}, nil), draft: editor.NewBuffer(""),
 		run: ui.NewSignal[*execution](nil), generation: ui.NewSignal(1), ended: ui.NewSignal(false),
 	}
+	s.win.Renderer().LockColorOff()
 	s.draft.SetLanguage(editor.LanguageFor("prompt.js"))
 	s.append("prompt", "", "")
 	a.sheets.Set(append(a.sheets.Peek(), s))
@@ -183,6 +186,13 @@ func (s *sheet) append(kind, caption, text string) {
 }
 
 func (s *sheet) recall(delta int) {
+	if s.pos < len(s.history) && s.draft.String() != s.history[s.pos] {
+		s.pos = len(s.history)
+		s.saved = s.draft.String()
+		if delta > 0 {
+			return
+		}
+	}
 	if s.pos == len(s.history) {
 		s.saved = s.draft.String()
 	}
@@ -195,6 +205,9 @@ func (s *sheet) recall(delta int) {
 }
 
 func (a *workspace) submit(s *sheet) {
+	if st := s.editors[s.draft]; st != nil && st.Composing() {
+		return
+	}
 	if a.closed.Load() || s.run.Peek() != nil || s.ended.Peek() {
 		return
 	}
@@ -220,6 +233,7 @@ func (a *workspace) submit(s *sheet) {
 	post := a.c.Post
 	go func() {
 		defer close(e.done)
+		var target atomic.Pointer[mode.Session]
 		var interrupts sync.WaitGroup
 		interrupts.Add(1)
 		finished := make(chan struct{})
@@ -238,13 +252,31 @@ func (a *workspace) submit(s *sheet) {
 			case <-timer.C:
 			case <-e.escalate:
 			}
-			_ = s.win.HardInterrupt()
+			if original := target.Load(); original != nil {
+				_ = original.Close()
+			}
 		}()
 		emit := func(ev console.WindowEvent) error {
 			if a.closed.Load() {
 				return context.Canceled
 			}
-			if ev.Type == console.EventInput && ev.FloorDepth == 0 || ev.Type == console.EventThinkingDelta {
+			if ev.Type == console.EventInput && ev.FloorDepth == 0 {
+				// Freeze the actual session before executing any user code.
+				// A late escalation can only close this VM, never its replacement.
+				target.Store(s.win.Session())
+				identity, ok := s.win.LiveVM()
+				post(func() {
+					if a.closed.Load() || s.run.Peek() != e || !ok {
+						return
+					}
+					if identity.Generation != s.generation.Peek() {
+						s.noteRebuild(identity.Generation)
+					}
+					s.live.Set(true)
+				})
+				return nil
+			}
+			if ev.Type == console.EventThinkingDelta {
 				return nil
 			}
 			post(func() {
@@ -286,6 +318,9 @@ func (s *sheet) stop() {
 
 func (s *sheet) finish(out console.SubmitOutcome, err error) {
 	stopping := s.run.Peek().stopping.Peek()
+	if out.SessionClosed || out.ResetPending || out.Exit {
+		s.live.Set(false)
+	}
 	s.run.Set(nil)
 	rs := s.rows.Peek()
 	if len(rs) > 0 && rs[len(rs)-1].kind == "busy" {
@@ -313,10 +348,35 @@ func (s *sheet) finish(out console.SubmitOutcome, err error) {
 	}
 }
 
+func (r *row) expired(p *sheet) bool {
+	return r.generation != 0 && (!p.live.Get() || p.generation.Get() != r.generation)
+}
+
+func (r *row) display(p *sheet) string {
+	if r.expired(p) && r.archived != "" {
+		return r.archived
+	}
+	return r.text
+}
+
+func (s *sheet) noteRebuild(generation int) {
+	s.generation.Set(generation)
+	rs := s.rows.Peek()
+	if len(rs) == 0 {
+		return
+	}
+	s.number++
+	i := len(rs) - 1
+	if i > 0 && rs[i].kind == "busy" {
+		i--
+	}
+	note := &row{id: s.number, kind: "note", caption: "重建", text: "已创建新的执行环境。"}
+	next := append(rs[:i:i], note)
+	s.rows.Set(append(next, rs[i:]...))
+}
+
 func (s *sheet) consume(ev console.WindowEvent) {
-	// A renderer with colour disabled only formats values. The window's own
-	// session.set({color:true}) must never leak ANSI control codes into widgets.
-	renderer := console.NewRenderer(nil, console.RenderConfig{})
+	renderer := s.win.Renderer()
 	write := func(kind, label, text string) {
 		if text == "" {
 			return
@@ -334,13 +394,23 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			return
 		}
 		write("log", "日志", renderer.RenderLogs(0, t.Logs, t.LogsTruncated, t.LogsDropped, false))
-		if t.HasResult && !t.IsUndefined {
+		if t.HasResult {
 			label := "结果"
 			if ev.TurnIndex > 0 {
 				label = fmt.Sprintf("_%d", ev.TurnIndex)
 			}
-			text, _ := renderer.RenderResult(t.Result, console.ResultRenderOptions{IsNull: t.IsNull, TurnIndex: ev.TurnIndex, ShowIndex: ev.ShowIndex, Preview: t.Preview, Truncated: t.Truncated})
+			opts := console.ResultRenderOptions{IsUndefined: t.IsUndefined, IsNull: t.IsNull, TurnIndex: ev.TurnIndex, ShowIndex: ev.ShowIndex, Preview: t.Preview, Truncated: t.Truncated}
+			text, hidden := renderer.RenderResult(t.Result, opts)
 			write("result", label, text)
+			if ev.TurnIndex > 0 && text != "" {
+				r := s.rows.Peek()[len(s.rows.Peek())-1]
+				r.generation = s.generation.Peek()
+				if hidden > 0 {
+					opts.TurnIndex = 0
+					archived, _ := renderer.RenderResult(t.Result, opts)
+					r.archived = console.StripANSI(archived)
+				}
+			}
 		}
 		if e := t.Error; e != nil {
 			write("error", "错误", renderer.RenderError(console.ErrorInfo{Message: e.Message, Status: e.Status, Source: ev.SourceCode, Filename: e.Filename, Line: e.Line, Column: e.Column, Stack: e.Stack}, 0))

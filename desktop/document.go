@@ -14,7 +14,7 @@ import (
 // CrychicUI's VirtualList wraps ui.List in a fixed-height container and doesn't
 // expose FollowEnd, HoldPlace or ScrollToEnd. Keep those controls here.
 func (a *workspace) document(p *sheet) {
-	ui.Column().Selectable().Style(flex, s.Width(s.Fill)).Children(func() {
+	ui.Column().Selectable().Style(flex, s.Width(s.Fill)).Hidden(func() bool { return a.current.Get() != p.id }).Children(func() {
 		p.list = ui.List(p.rows, func(r *row) int { return r.id }, func(r *row, _ ui.ListRow) {
 			ui.Column().Style(s.Width(s.Fill), s.Padding(0, 18)).Children(func() {
 				switch r.kind {
@@ -30,24 +30,7 @@ func (a *workspace) document(p *sheet) {
 			RowStyle(s.Of(s.Padding(0), s.Background(surface))).
 			Style(flex, s.Width(s.Fill), s.Background(surface), s.BorderWidth(0), s.Radius(0))
 	})
-	if !p.follow {
-		a.c.Post(func() {
-			if !a.closed.Load() && p.list != nil && p.list.Valid() {
-				p.list.ScrollTo(p.anchor, s.Start)
-			}
-		})
-	}
-	ui.OnCleanup(func() {
-		p.follow = p.list.AtEnd()
-		p.anchor, _ = p.list.Visible()
-		p.list = nil
-		p.field = ui.Element{}
-	})
-	ui.Shortcut(ui.Cmd, ui.KeyC, func() {
-		if p.run.Peek() != nil {
-			p.stop()
-		}
-	})
+	ui.OnCleanup(func() { p.list = nil; p.field = ui.Element{} })
 }
 
 func (a *workspace) line(p *sheet, r *row) {
@@ -68,8 +51,13 @@ func (a *workspace) line(p *sheet, r *row) {
 		if r.kind == "input" {
 			caption += "  JS ›"
 		}
-		ui.Text(caption).Style(s.Width(90), s.Shrink(0), s.Font(mono), s.FontSize(14), s.LineHeight(1.6), s.FontWeight(s.Semibold), s.TextColor(color), s.TextAlign(s.End))
-		text := ui.Text(r.text).Style(s.Grow(1), s.MinWidth(0), s.Font(mono), s.LineHeight(1.5), s.FontSize(func() float32 { return float32(a.font.Get()) }))
+		ui.Text(func() string {
+			if r.expired(p) {
+				return "历史"
+			}
+			return caption
+		}).Style(s.Width(90), s.Shrink(0), s.Font(mono), s.FontSize(14), s.LineHeight(1.6), s.FontWeight(s.Semibold), s.TextColor(color), s.TextAlign(s.End))
+		text := ui.Text(func() string { return r.display(p) }).Style(s.Grow(1), s.MinWidth(0), s.Font(mono), s.LineHeight(1.5), s.FontSize(func() float32 { return float32(a.font.Get()) }))
 		if r.kind == "error" || r.kind == "log" || r.kind == "note" {
 			text.Style(s.TextColor(color))
 		}
@@ -83,10 +71,14 @@ func (a *workspace) line(p *sheet, r *row) {
 					old += "\n"
 				}
 				p.draft.Set(old + r.text)
+				p.pos = len(p.history)
+				if st := p.editors[p.draft]; st != nil {
+					st.Select(p.draft.Len(), p.draft.Len())
+				}
 				a.bottom()
 			})
 		} else {
-			action("copy", "复制输出", "", func() { a.c.WriteClipboard(r.text) })
+			action("copy", "复制输出", "", func() { a.c.WriteClipboard(r.display(p)) })
 		}
 	})
 }
@@ -104,15 +96,23 @@ func (a *workspace) prompt(p *sheet, r *row) {
 			ui.DynamicOn(a.font.Get, func(font int) {
 				// The full CrychicUI CodeEditor always adds a status bar and
 				// fixed height. Use the same editor engine with FitContent.
-				st := &editor.State{
-					Buffer: p.draft, Label: "JavaScript 输入", Font: editor.Font{Size: float32(font)},
-					LineNumbers: editor.LineNumbersOff, FitContent: true, SoftWrap: true,
-					GutterPadding: -1, NoStickyScroll: true, NoIndentGuides: true, NoActiveLine: true, NoFolding: true,
-					Placeholder: "1 + 2",
+				st := p.editors[p.draft]
+				if st == nil {
+					st = &editor.State{
+						Buffer: p.draft, Label: "JavaScript 输入", Font: editor.Font{Size: float32(font)},
+						LineNumbers: editor.LineNumbersOff, FitContent: true, SoftWrap: true,
+						GutterPadding: -1, NoStickyScroll: true, NoIndentGuides: true, NoActiveLine: true, NoFolding: true,
+						Placeholder: "1 + 2",
+					}
+					p.editors[p.draft] = st
 				}
+				st.Font.Size = float32(font)
 				st.OnInput = func(ev editor.InputEvent) bool {
-					if ev.Kind != editor.InputKeyDown || st.Composing() {
+					if ev.Kind != editor.InputKeyDown {
 						return false
+					}
+					if st.Composing() {
+						return ev.Mods == ui.Cmd && (ev.Key == ui.KeyEnter || ev.Key == ui.KeySlash)
 					}
 					switch {
 					case ev.Key == ui.KeyEnd && ev.Mods == ui.Cmd:
@@ -132,10 +132,20 @@ func (a *workspace) prompt(p *sheet, r *row) {
 						p.pos = len(p.history)
 						return true
 					case ev.Mods == 0 && (ev.Key == ui.KeyUp || ev.Key == ui.KeyDown) && st.SelectedText() == "":
-						pos := st.CursorPos()
-						if ev.Key == ui.KeyUp && pos.Line == 0 && p.pos > 0 {
+						caret, ok := st.Rect(st.Cursor())
+						edge := 0
+						if ev.Key == ui.KeyDown {
+							edge = p.draft.Len()
+						}
+						limit, shown := st.Rect(edge)
+						// Delegate to the editor between visual rows, even on
+						// a single logical line wrapped across the viewport.
+						if !ok || !shown || caret.Y != limit.Y {
+							return false
+						}
+						if ev.Key == ui.KeyUp && p.pos > 0 {
 							p.recall(-1)
-						} else if ev.Key == ui.KeyDown && pos.Line == p.draft.LineCount()-1 && p.pos < len(p.history) {
+						} else if ev.Key == ui.KeyDown && p.pos < len(p.history) {
 							p.recall(1)
 						} else {
 							return false
@@ -147,7 +157,9 @@ func (a *workspace) prompt(p *sheet, r *row) {
 				}
 				p.field = editor.View(st).Style(s.Width(s.Fill), s.MinHeight(26))
 				if !a.drawer.Peek() && !a.inspector.Peek() {
-					p.field.AutoFocus(ui.FocusOptions{PreventScroll: true})
+					if a.current.Peek() == p.id {
+						p.field.AutoFocus(ui.FocusOptions{PreventScroll: true})
+					}
 				}
 			})
 		})
@@ -155,6 +167,6 @@ func (a *workspace) prompt(p *sheet, r *row) {
 			if strings.TrimSpace(p.draft.String()) != "" {
 				a.submit(p)
 			}
-		}).Style(s.TextColor(pink))
+		}).KeepFocus().Disabled(func() bool { st := p.editors[p.draft]; return st != nil && st.Composing() }).Style(s.TextColor(pink))
 	})
 }

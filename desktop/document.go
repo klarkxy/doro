@@ -176,6 +176,9 @@ func (a *workspace) prompt(p *sheet, r *row) {
 						a.revealCaret(p, st)
 					}
 					if ev.Kind != editor.InputKeyDown {
+						if checkCompletion != nil && (ev.Kind == editor.InputCommand || ev.Kind == editor.InputText) {
+							checkCompletion(ev)
+						}
 						return false
 					}
 					if st.Composing() {

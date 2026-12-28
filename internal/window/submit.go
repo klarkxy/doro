@@ -182,7 +182,7 @@ func (w *Window) executeHumanTurn(
 
 	// mode natively binds `_` and `_<res.TurnSeq>` to the live untruncated JS value
 	// for every completed turn with a result (single or multi-statement, including Preview).
-	valueBound := res.HasResult && !res.IsUndefined && !res.SessionClosed && res.Error == nil && runErr == nil && res.TurnSeq > 0
+	valueBound := res.HasResult && !res.IsUndefined && !res.SessionClosed && res.Error == nil && runErr == nil && hasNumberedResult(res)
 
 	var toolErr *agent.ToolError
 	if res.Error != nil {

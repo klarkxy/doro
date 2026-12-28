@@ -3,12 +3,15 @@ package engine
 import (
 	"context"
 	"errors"
+	"math"
 	"slices"
 	"strings"
 	"weak"
 
 	"github.com/MoeForge/moejs"
 	moejsengine "github.com/MoeForge/moejs/engine"
+
+	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
 // LiveSnapshot is host data, not an archive. History is in binding order
@@ -19,6 +22,8 @@ type LiveSnapshot struct {
 	History        []string
 	AutoUnderscore bool
 	Globals        map[string][]string
+	Modules        map[string]string // currently visible name -> resolved kind
+	Signatures     map[string]map[string]string
 	Partial        bool
 }
 
@@ -62,8 +67,25 @@ func (r *Runtime) captureInspectionGlobals(vm *moejs.Runtime) {
 	}
 }
 
-func (r *Runtime) liveNames(vm *moejs.Runtime, out *LiveSnapshot) {
+func (r *Runtime) liveNames(ctx context.Context, vm *moejs.Runtime, out *LiveSnapshot) {
 	out.Globals = make(map[string][]string)
+	out.Modules = make(map[string]string)
+	out.Signatures = make(map[string]map[string]string)
+	// Resolve only advertised metadata using the same visibility and
+	// already-loaded registration rules as require.available().
+	r.modLoader.visibleModules(func(m modules.ModuleInfo, _ *modules.NativeModule) bool {
+		if ctx.Err() != nil || len(out.Modules) >= 256 {
+			out.Partial = true
+			return false
+		}
+		out.Modules[m.Name] = m.Kind
+		return true
+	})
+	for obj, doc := range r.modDocs {
+		if doc.Global && r.helpGlobal(vm, doc.Name) == obj {
+			out.Globals[doc.Name] = nil
+		}
+	}
 	global := vm.Realm().Global
 	for name, startup := range r.inspectionGlobals {
 		prop := r.safeOwnPropDesc(vm, global, name)
@@ -75,15 +97,21 @@ func (r *Runtime) liveNames(vm *moejs.Runtime, out *LiveSnapshot) {
 			member := r.safeOwnPropDesc(vm, prop.value.AsObject(), key)
 			if member.value.IsObject() && member.value.AsObject() == original.Value() {
 				methods = append(methods, key)
+				if doc, ok := r.lookupHostDoc(member.value.AsObject()); ok && doc.Native && r.publicName(doc.Name) {
+					if out.Signatures[name] == nil {
+						out.Signatures[name] = make(map[string]string)
+					}
+					out.Signatures[name][key] = doc.Description
+				}
 			}
 		}
 		slices.Sort(methods)
 		out.Globals[name] = methods
 	}
-	for _, key := range r.listHistoryVarsOnLoop() {
-		prop := r.safeOwnPropDesc(vm, global, key)
-		if prop.exists && !prop.isAccessor && prop.readErr == nil {
-			out.History = append(out.History, key)
+	for _, binding := range r.recentBindings {
+		prop := r.safeOwnPropDesc(vm, global, binding.name)
+		if prop.exists && !prop.isAccessor && prop.readErr == nil && binding.identity == resultKey(prop.value) {
+			out.History = append(out.History, binding.name)
 		}
 	}
 	if r.lastResultRef != "" && r.autoUnderscoreFn != nil {
@@ -125,14 +153,21 @@ func (r *Runtime) InspectLive(ctx context.Context, opts SnapshotOptions) (LiveSn
 		opts = opts.normalize()
 		out.Previews = make(map[string][]byte)
 		total := 0
+		// Charge descriptor work separately from the byte cap. A large
+		// non-enumerable object can be very cheap to serialize repeatedly.
+		remainingKeys := maxInspectOwnKeys
 		for _, s := range slots {
 			if ctx.Err() != nil || r.closed.Load() {
 				return
 			}
-			out.Bindings = append(out.Bindings, r.snapshotSlotOnLoop(ctx, vm, s, opts, &total, out.Previews))
+			item := r.snapshotSlotOnLoop(ctx, vm, s, opts, &total, out.Previews, &remainingKeys)
+			if item.UnarchivedReason == "inspection_budget" {
+				out.Partial = true
+			}
+			out.Bindings = append(out.Bindings, item)
 		}
 		if ctx.Err() == nil && !r.closed.Load() {
-			r.liveNames(vm, &out)
+			r.liveNames(ctx, vm, &out)
 		}
 	})
 	if err != nil {
@@ -198,4 +233,40 @@ func (s *snapshotConvertState) circular() (any, string) {
 	s.preview = "circular_reference"
 	const label = "[Circular]"
 	return label, s.addBytes(len(label) + 2)
+}
+
+// Use weak identity for heap values so deleting a numbered property releases
+// its payload. All keys are comparable and require no user coercion.
+type resultBinding struct {
+	name     string
+	identity any
+}
+
+func resultKey(v moejs.Value) any {
+	switch v.Type() {
+	case moejsengine.TypeObject:
+		return weak.Make(v.AsObject())
+	case moejsengine.TypeString:
+		return weak.Make(v.AsString())
+	case moejsengine.TypeBigInt:
+		return weak.Make(v.AsBigInt())
+	case moejsengine.TypeSymbol:
+		return weak.Make(v.AsSymbol())
+	case moejsengine.TypeNumber:
+		return math.Float64bits(v.AsNumber())
+	case moejsengine.TypeBoolean:
+		return toBoolean(v)
+	default:
+		return v.Type()
+	}
+}
+
+func (r *Runtime) trackResult(name string, v moejs.Value) {
+	if name == "" || name == "_" {
+		return
+	}
+	if len(r.recentBindings) == 64 {
+		r.recentBindings = slices.Delete(r.recentBindings, 0, 1)
+	}
+	r.recentBindings = append(r.recentBindings, resultBinding{name, resultKey(v)})
 }

@@ -93,6 +93,10 @@ func (p *PublicRecord) Append(turn PublicTurn) int64 {
 	return p.appendVM("", turn)
 }
 
+func hasNumberedResult(r mode.Result) bool {
+	return r.TurnSeq > 0 && r.ResultRef == fmt.Sprintf("_%d", r.TurnSeq)
+}
+
 func (p *PublicRecord) appendVM(vmID string, turn PublicTurn) int64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()

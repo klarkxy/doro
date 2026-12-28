@@ -41,6 +41,21 @@ func (i *Inspection) Current(w *Window) bool {
 	return sess != nil && !w.Closed() && !sess.Closed() && sess.ID() == i.physicalID && sid == i.VM.SessionID && gen == i.VM.Generation
 }
 
+func (w *Window) inspectionCatalog() windowCatalog {
+	if b := w.cfg.HostBridge; b != nil {
+		b.mu.RLock()
+		defer b.mu.RUnlock()
+		return b.activeCatalog
+	}
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.activeCatalog
+}
+
+// DisplayRedactor freezes the executing VM's policy for later formatting on
+// the UI thread, including folded output and historical representations.
+func (w *Window) DisplayRedactor() func(string) string { return w.inspectionCatalog().redact }
+
 // Inspect reads an idle VM without submitting a JS turn. The engine refuses
 // accessors and proxies. Filter decoded strings, keys and all numeric display
 // forms before exposing any part of a binding to an interactive view.
@@ -56,16 +71,7 @@ func (w *Window) Inspect(ctx context.Context) (Inspection, error) {
 	if sess == nil || sess.Closed() || w.Closed() {
 		return Inspection{}, mode.ErrClosed
 	}
-	var c windowCatalog
-	if b := w.cfg.HostBridge; b != nil {
-		b.mu.RLock()
-		c = b.activeCatalog
-		b.mu.RUnlock()
-	} else {
-		w.mu.RLock()
-		c = w.activeCatalog
-		w.mu.RUnlock()
-	}
+	c := w.inspectionCatalog()
 	live, err := sess.InspectLive(ctx, mode.SnapshotOptions{MaxVarBytes: 96 << 10, MaxTotalBytes: 512 << 10})
 	if err != nil {
 		return Inspection{}, err
@@ -113,7 +119,7 @@ func (w *Window) Inspect(ctx context.Context) (Inspection, error) {
 		}
 		result.Results = append(result.Results, item)
 	}
-	w.describe(&result, c, live.Globals)
+	w.describe(&result, c, live)
 	if err := ctx.Err(); err != nil {
 		return Inspection{}, err
 	}
@@ -160,14 +166,14 @@ func (c windowCatalog) visibleValue(value any) bool {
 	}
 	switch v := value.(type) {
 	case string:
-		return c.visibleText(v)
+		return c.visibleText(v) && c.visibleText(strconv.Quote(v))
 	case float64:
 		// JSON and CrychicUI's JSONTree use different exponent thresholds.
 		encoded, err := json.Marshal(v)
 		return err == nil && c.visibleText(string(encoded)) && c.visibleText(strconv.FormatFloat(v, 'f', -1, 64)) && c.visibleText(strconv.FormatFloat(v, 'g', -1, 64))
 	case map[string]any:
 		for k, x := range v {
-			if !c.visibleText(k) || !c.visibleValue(x) {
+			if !c.visibleText(k) || !c.visibleText(strconv.Quote(k)) || !c.visibleValue(x) {
 				return false
 			}
 		}
@@ -181,7 +187,8 @@ func (c windowCatalog) visibleValue(value any) bool {
 	return true
 }
 
-func (w *Window) describe(i *Inspection, c windowCatalog, globals map[string][]string) {
+func (w *Window) describe(i *Inspection, c windowCatalog, live mode.LiveSnapshot) {
+	globals := live.Globals
 	const maxMembers = 1024
 	count := 0
 	add := func(name, member, summary string) {
@@ -231,19 +238,21 @@ func (w *Window) describe(i *Inspection, c windowCatalog, globals map[string][]s
 			add(obj, key, summary)
 		}
 	}
-	add("", "session", "当前窗口")
-	for _, key := range []string{"status", "history", "show", "set", "reset", "close", "archive", "restore", "save"} {
-		if key == "save" && w.cfg.SaveFileFunc == nil {
-			continue
+	if _, attached := globals["session"]; attached {
+		add("", "session", "当前窗口")
+		for _, key := range []string{"status", "history", "show", "set", "reset", "close", "archive", "restore", "save"} {
+			if key == "save" && w.cfg.SaveFileFunc == nil {
+				continue
+			}
+			if (key == "archive" || key == "restore") && w.cfg.HostSessionControl == nil {
+				continue
+			}
+			desc, _ := windowSessionHelp(key)
+			if key == "save" {
+				desc = "await session.save(file)"
+			}
+			host("session", key, desc)
 		}
-		if (key == "archive" || key == "restore") && w.cfg.HostSessionControl == nil {
-			continue
-		}
-		desc, _ := windowSessionHelp(key)
-		if key == "save" {
-			desc = "await session.save(file)"
-		}
-		host("session", key, desc)
 	}
 	if w.doro != nil {
 		add("", "doro", "当前 Agent")
@@ -267,7 +276,7 @@ func (w *Window) describe(i *Inspection, c windowCatalog, globals map[string][]s
 			i.Partial = true
 			break
 		}
-		if _, ok := mode.VisibleModuleID(m, c.redact); !ok || seen[m.Name] {
+		if live.Modules[m.Name] != m.Kind || seen[m.Name] {
 			continue
 		}
 		seen[m.Name] = true
@@ -306,23 +315,19 @@ func (w *Window) describe(i *Inspection, c windowCatalog, globals map[string][]s
 		if !slices.Contains([]string{"fs", "exec", "coding", "readonly"}, m.Name) {
 			continue
 		}
-		mod, ok := c.registry.LookupNative(m.Name)
-		if !ok || mod == nil {
-			continue
-		}
 		add("", m.Name, "require("+strconv.Quote(m.Name)+")")
 		for _, k := range methods {
-			fn, ok := mod.Exports[k].(*mode.HostFunc)
-			if !ok || fn == nil || !c.visibleText(fn.Name()) || !c.visibleText(m.Name+"."+k) {
+			desc, ok := live.Signatures[m.Name][k]
+			if !ok || !c.visibleText(m.Name+"."+k) {
 				continue
 			}
 			if _, ok := mode.VisibleCapabilityID(m.Name, mode.Operation{Source: "function", Name: k}, c.redact); !ok {
 				continue
 			}
-			add(m.Name, k, fn.Description())
+			add(m.Name, k, desc)
 			if (m.Name == "coding" || m.Name == "readonly") && (k == "glob" || k == "pwd" || k == "cd") {
 				if _, mounted := globals[k]; mounted {
-					add("", k, fn.Description())
+					add("", k, desc)
 				}
 			}
 		}

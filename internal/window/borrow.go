@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
 	"time"
 
 	"github.com/klarkxy/doro/internal/agent"
@@ -237,7 +236,7 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 			return nil, context.Canceled
 		}
 
-		valueBound := res.HasResult && !res.IsUndefined && !res.SessionClosed && res.Error == nil && subErr == nil && res.TurnSeq > 0
+		valueBound := res.HasResult && !res.IsUndefined && !res.SessionClosed && res.Error == nil && subErr == nil && hasNumberedResult(res)
 
 		var toolErr *agent.ToolError
 		if res.Error != nil {
@@ -361,8 +360,8 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		if !res.HasResult || res.IsUndefined {
 			return map[string]any{askSentinelUndefined: true}, nil
 		}
-		if res.TurnSeq > 0 {
-			return map[string]any{askSentinelTurnVar: "_" + strconv.FormatInt(res.TurnSeq, 10)}, nil
+		if res.ResultRef != "" {
+			return map[string]any{askSentinelTurnVar: res.ResultRef}, nil
 		}
 		return res.Value, nil
 	})

@@ -243,6 +243,7 @@ type Runtime struct {
 	restoreSlotFn    *moejs.Object
 	recordResultFn   *moejs.Object
 	lastResultRef    string // loop-only, survives deletion of the latest _n
+	recentBindings   []resultBinding
 	autoUnderscoreFn *moejs.Object
 	recordErrorFn    *moejs.Object
 	listHistoryFn    *moejs.Object
@@ -1505,6 +1506,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 					} else if !v.IsHole() && (r.noResSym.IsUndefined() || !sameValue(v, r.noResSym)) {
 						out.res.ResultRef = r.recordTurnResultOnLoop(vm, seq, v)
 						r.lastResultRef = out.res.ResultRef
+						r.trackResult(out.res.ResultRef, v)
 					}
 				}
 				if out.err == nil && r.samplePreviews {

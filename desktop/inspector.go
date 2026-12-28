@@ -33,6 +33,13 @@ func takeSnapshot(parent context.Context, w *window.Window) *snapshot {
 }
 
 func (a *workspace) openInspector() {
+	p := a.active()
+	p.refreshStatus()
+	if p.historical.Peek() != nil {
+		p.historical.Set(nil)
+		a.showInspector()
+		return
+	}
 	if a.panel.Peek() == a.variables {
 		a.toggleRight()
 		return
@@ -72,7 +79,7 @@ func (a *workspace) historyDetail(p *sheet, r *row) {
 			if view != nil {
 				for _, ref := range view.Results {
 					if ref.Turn == r.turn && ref.Name == r.caption {
-						action("arrow-down-left", "插入历史编号", "插入 "+ref.Name, func() { a.insertReference(p, view, ref.Name) }).
+						action("arrow-down-left", "插入历史编号", "插入 "+ref.Name, func() { a.insertReference(p, view, ref.Name) }).KeepFocus().
 							Disabled(func() bool { return p.run.Get() != nil || p.ended.Get() || !p.live.Get() })
 						return
 					}
@@ -140,7 +147,7 @@ func (a *workspace) liveInspector(p *sheet) {
 					ui.Text("最近结果").Style(s.FontWeight(s.Semibold))
 					for _, result := range view.Results {
 						label := result.Name
-						ui.ButtonBase().Label("插入 "+label).Disabled(func() bool { return p.run.Get() != nil || p.ended.Get() || !p.live.Get() }).
+						ui.ButtonBase().KeepFocus().Label("插入 "+label).Disabled(func() bool { return p.run.Get() != nil || p.ended.Get() || !p.live.Get() }).
 							OnClick(func() { a.insertReference(p, view, label) }).Style(s.Radius(6), s.Padding(8), s.Background(surface)).Children(func() {
 							ui.Row().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 								ui.Text(label).Style(s.TextColor(pink), s.Font(mono))
@@ -196,7 +203,7 @@ func (a *workspace) insertReference(p *sheet, view *snapshot, name string) {
 func (a *workspace) detail(p *sheet, view *snapshot, v window.Variable) {
 	ui.Text(v.Name).Style(s.Font(mono), s.FontWeight(s.Semibold), s.FontSize(17)).Selectable()
 	ui.Text(v.Type).Style(muted)
-	action("arrow-down-left", "插入变量", "插入 JS 提示符", func() { a.insertReference(p, view, v.Name) }).
+	action("arrow-down-left", "插入变量", "插入 JS 提示符", func() { a.insertReference(p, view, v.Name) }).KeepFocus().
 		Disabled(func() bool { return !identifier(v.Name) || p.run.Get() != nil || p.ended.Get() || !p.live.Get() })
 	value := v.Value
 	if v.Sample != nil {

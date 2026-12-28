@@ -1,6 +1,7 @@
 package window
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -207,5 +208,88 @@ func TestLiveSamplesAreDetachedAndNotArchives(t *testing.T) {
 	res, err := w.Session().Submit(t.Context(), mode.Request{Code: "String(calls)"})
 	if err != nil || res.Value != "0" {
 		t.Fatal("preview executed a getter")
+	}
+}
+func TestInspectionHonorsHolesRedactionAndOverwrite(t *testing.T) {
+	redactor := strings.NewReplacer("badge\\x1b", "***")
+	w, err := New(Config{ModeOptions: mode.Options{Redact: redactor.Replace}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	for _, code := range []string{`let reads=0;const sparse=[,null];const escaped={v:"badge\u001b"};42`, `globalThis._1=99;Object.defineProperty(globalThis,"_2",{value:"mine"});12`} {
+		if _, err := w.Submit(t.Context(), console.SubmitRequest{Code: code}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap, err := w.Inspect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Results) != 0 || !snap.AutoUnderscore {
+		t.Errorf("stale or unbound results: %v", snap.Results)
+	}
+	turn, ok := w.Record().Get(2)
+	if !ok || turn.ValueAvailable {
+		t.Fatal("failed numbered binding was recorded as available")
+	}
+	for _, v := range snap.Variables {
+		if v.Name == "escaped" && (v.Value != nil || v.Sample != nil) {
+			t.Fatal("escaped secret disclosed")
+		}
+		if v.Name == "sparse" && fmt.Sprint(v.Sample) != "[[Empty] <nil>]" {
+			t.Fatalf("hole: %#v", v)
+		}
+	}
+}
+
+func TestInspectionWithdrawnModuleAndStableSignature(t *testing.T) {
+	reg := &revocableWindowRegistry{StaticRegistry: mode.NewStaticRegistry(nil)}
+	register := func(desc string) {
+		t.Helper()
+		read := mode.NewHostFunc(mode.HostFuncOptions{Name: "fs.read", Description: desc, Sync: true}, func(context.Context, []any) (any, error) { return "ok", nil })
+		if err := reg.RegisterNativeWithDescription("fs", "read", map[string]any{"read": read}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	register("fs.read(path)")
+	w, err := New(Config{ModeOptions: mode.Options{Modules: reg}, OnSessionReady: func(ctx context.Context, s *mode.Session) error {
+		return s.Bootstrap(ctx, `globalThis.fs = require("fs")`)
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	register("fs.read(path, options)")
+	snap, err := w.Inspect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if list := snap.Members["fs"]; len(list) != 1 || list[0].Description != "fs.read(path)" {
+		t.Fatalf("current signature: %v", list)
+	}
+	reg.withdrawn = true
+	snap, err = w.Inspect(t.Context())
+	if err != nil || len(snap.Modules) != 0 || len(snap.Members["fs"]) != 0 {
+		t.Fatal("withdrawn module remained in suggestions", snap.Modules, err)
+	}
+}
+
+func TestInspectionKeyBudgetPreservesOtherBindings(t *testing.T) {
+	w, err := New(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	_, err = w.Submit(t.Context(), console.SubmitRequest{Code: `const item={}; for(let i=0;i<500;i++)Object.defineProperty(item,"x"+i,{value:i}); const rows=Array(4000).fill(item);const z=42;1`}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := w.Inspect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snap.Partial || len(snap.Variables) != 3 || snap.Variables[1].Unavailable != "inspection_budget" || snap.Variables[2].Value != float64(42) {
+		t.Fatal("large binding prevented independent values from being inspected")
 	}
 }

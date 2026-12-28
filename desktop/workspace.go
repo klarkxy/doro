@@ -127,6 +127,7 @@ type sheet struct {
 	win             *window.Window
 	snapshot        *ui.Signal[*snapshot]
 	historical      *ui.Signal[*row]
+	redact          func(string) string
 	backend         console.WindowBackend
 	release         func()
 	model           *ui.Signal[string]
@@ -184,6 +185,7 @@ func (a *workspace) addSheet() error {
 	s.win.Renderer().LockColorOff()
 	s.snapshot = ui.NewSignal(takeSnapshot(context.Background(), s.win))
 	s.historical = ui.NewSignal[*row](nil)
+	s.redact = s.win.DisplayRedactor()
 	if s.ai.Peek() {
 		s.alternate.SetLanguage(editor.LanguageFor("prompt.js"))
 	} else {
@@ -319,10 +321,12 @@ func (a *workspace) submit(s *sheet) {
 				// A late escalation can only close this VM, never its replacement.
 				target.Store(s.win.Session())
 				identity, ok := s.win.LiveVM()
+				redact := s.win.DisplayRedactor()
 				post(func() {
 					if a.closed.Load() || s.run.Peek() != e || !ok {
 						return
 					}
+					s.redact = redact
 					if identity.Generation != s.generation.Peek() {
 						s.noteRebuild(identity.Generation)
 					}
@@ -368,6 +372,14 @@ func (a *workspace) submit(s *sheet) {
 		post(func() {
 			if a.closed.Load() || s.run.Peek() != e {
 				return
+			}
+			if captured != nil && !captured.Current(s.win) {
+				captured = nil
+				if id, ok := s.win.LiveVM(); ok {
+					out.SessionID, out.VMGeneration = id.SessionID, id.Generation
+				} else {
+					out.SessionClosed = true
+				}
 			}
 			if out.SessionClosed || out.Exit || out.ResetPending {
 				captured = nil
@@ -468,6 +480,14 @@ func (s *sheet) refreshStatus() {
 	if s.ended.Peek() {
 		return
 	}
+	if view := s.snapshot.Peek(); view != nil && s.run.Peek() == nil && !view.Current(s.win) {
+		s.snapshot.Set(nil)
+		id, ok := s.win.LiveVM()
+		s.live.Set(ok)
+		if ok {
+			s.generation.Set(id.Generation)
+		}
+	}
 	if dir := s.win.WorkDir(); dir != "" {
 		s.cwd.Set(dir)
 	}
@@ -485,6 +505,16 @@ func (s *sheet) endStream() {
 		s.stream.done.Set(true)
 		s.stream = nil
 	}
+}
+
+// Apply the originating VM's policy after formatting, before retaining
+// any presentation string for the transcript, inspector or clipboard.
+func (s *sheet) resultText(text string) string {
+	text = console.StripANSI(text)
+	if s.redact != nil {
+		return s.redact(text)
+	}
+	return text
 }
 
 func (s *sheet) consume(ev console.WindowEvent) {
@@ -560,17 +590,17 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			}
 			opts := console.ResultRenderOptions{IsUndefined: t.IsUndefined, IsNull: t.IsNull, TurnIndex: ev.TurnIndex, ShowIndex: ev.ShowIndex, Preview: t.Preview, Truncated: t.Truncated}
 			text, hidden := renderer.RenderResult(t.Result, opts)
-			r := write("result", label, text)
+			r := write("result", label, s.resultText(text))
 			if ev.TurnIndex > 0 && r != nil {
 				r.generation = s.generation.Peek()
 				r.turn = int64(ev.ShowIndex)
 				if hidden > 0 {
 					opts.TurnIndex = 0
 					archived, _ := renderer.RenderResult(t.Result, opts)
-					r.archived = console.StripANSI(archived)
+					r.archived = s.resultText(archived)
 					opts.ShowIndex = 0
 					closed, _ := renderer.RenderResult(t.Result, opts)
-					r.closedText = console.StripANSI(closed)
+					r.closedText = s.resultText(closed)
 				}
 			}
 		}

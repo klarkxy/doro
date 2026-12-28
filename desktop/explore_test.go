@@ -179,3 +179,60 @@ func TestHistoricResultSurvivesReset(t *testing.T) {
 		t.Fatal(tt.Texts())
 	}
 }
+func TestCompletionIgnoresAmbiguousContexts(t *testing.T) {
+	view := window.Inspection{Variables: []window.Variable{{Name: "child", Value: map[string]any{"wrong": 1}}, {Name: "process"}}}
+	for _, before := range []string{"obj. proc", "obj./* comment */proc", "parent. // note\nchild.", "const x = \"first\\\nproc"} {
+		if _, got := completions(&view, before); len(got) != 0 {
+			t.Errorf("%q: unexpected %v", before, got)
+		}
+	}
+	if _, got := completionsAt(&view, `proc\u0065ss`, 4); len(got) != 0 {
+		t.Fatal("offered candidate before escaped suffix")
+	}
+}
+
+func TestCompletionPasteAndComposition(t *testing.T) {
+	a, tt := fixture(t)
+	p := a.active()
+	tt.Type("session.st")
+	tt.Key(0, ui.KeyTab)
+	tt.Advance(200 * time.Millisecond)
+	tt.SetClipboard("atus(); const x = 42; x")
+	tt.Key(ui.Cmd, ui.KeyV)
+	tt.Frame()
+	tt.Key(0, ui.KeyEnter)
+	waitIdle(t, tt, p)
+	if len(p.history) != 1 || p.history[0] != "session.status(); const x = 42; x" {
+		t.Fatalf("pasted statement lost: %q", p.draft.String())
+	}
+	tt.Key(ui.Cmd, ui.KeyJ)
+	tt.Advance(200 * time.Millisecond)
+	tt.Compose("nihao", 5)
+	if err := tt.Click("插入 _1"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !p.editors[p.draft].Composing() || strings.Contains(p.draft.String(), "_1") {
+		t.Fatal("inspector interrupted composition")
+	}
+}
+
+func TestReviewResultRedactionAndExpiry(t *testing.T) {
+	a, tt := fixture(t)
+	p := a.active()
+	p.redact = strings.NewReplacer("12345678", "***").Replace
+	for _, text := range []string{"12345678", "\x1b[32m12345678\x1b[0m"} {
+		if strings.Contains(p.resultText(text), "12345678") {
+			t.Fatal("sensitive history")
+		}
+	}
+	runLine(t, tt, p, "const sample=42;sample")
+	if err := p.win.HardInterrupt(); err != nil {
+		t.Fatal(err)
+	}
+	a.openInspector()
+	tt.Advance(300 * time.Millisecond)
+	if p.snapshot.Peek() != nil || p.live.Peek() || tt.HasText("查看 sample") {
+		t.Fatal("stale snapshot after interrupt")
+	}
+}

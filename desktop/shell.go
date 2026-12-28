@@ -140,6 +140,7 @@ func (a *workspace) view() {
 	once(ui.KeyK, a.focusSearch)
 	once(ui.KeyI, a.showDetails)
 	once(ui.KeyJ, a.openInspector)
+	once(ui.KeyE, func() { a.jumpToFailedStep(a.active(), "") })
 	ui.Shortcut(ui.Cmd, ui.KeyEnd, a.bottom)
 	once(ui.KeyC, func() {
 		if cur := a.activeOrNil(); cur != nil {
@@ -228,6 +229,14 @@ func (a *workspace) mainPane() {
 			})
 			ui.Show(func() bool {
 				cur := a.active()
+				return cur.state.Get() == stateHot && a.failedCount(cur) > 0
+			}, func() {
+				action("alert-circle", "定位失败步骤", "失败步骤", func() {
+					a.jumpToFailedStep(a.active(), "")
+				}).KeepFocus().Style(s.TextColor(s.Palette.Danger))
+			})
+			ui.Show(func() bool {
+				cur := a.active()
 				return cur.state.Get() == stateHot && cur.run.Get() == nil && !cur.ended.Get()
 			}, func() {
 				action("archive", "归档窗口", "", func() {
@@ -282,8 +291,18 @@ func (a *workspace) bottom() {
 		page.list.ScrollToEnd()
 	}
 	a.c.Post(func() {
-		if !a.closed.Load() {
-			a.focus()
+		if a.closed.Load() {
+			return
+		}
+		if page.state.Peek() != stateHot || a.picker.Peek() || a.drawer.Peek() || a.inspector.Peek() || a.addProjectOpen.Peek() || a.renameOpen.Peek() {
+			return
+		}
+		if v := page.waiting.Peek(); v != nil && (v.question != nil || v.viewPrompt != nil) && v.field.Valid() {
+			v.field.Focus(ui.FocusOptions{PreventScroll: true})
+			return
+		}
+		if page.field.Valid() {
+			page.field.Focus(ui.FocusOptions{PreventScroll: true})
 		}
 	})
 }

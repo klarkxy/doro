@@ -369,83 +369,103 @@ type row struct {
 	reconciledText      string
 	form                *formState
 	filter              func(string) string
+	eventID             string
+	callID              string
+	parentEventID       string
+	turnLabel           string
+	status              string
+	duration            time.Duration
+	startedAt           time.Time
+	detached            bool
+	canceled            bool
 }
 
 type sheet struct {
-	id                string
-	projectID         string
-	title             *ui.Signal[string]
-	titleSource       titleSource
-	state             *ui.Signal[windowState]
-	unread            *ui.Signal[int]
-	sessionKey        host.SessionKey
-	boundary          capabilityBoundary
-	boundaryChanged   *ui.Signal[bool]
-	boundaryDiff      []string
-	identityCorrupt   bool
-	wokeFromArchive   bool
-	wokeArchive       *host.ArchiveRecord
-	wokeHistory       []host.TurnRecord
-	reopenCWDNotice   string
-	probeOnly         bool
-	reopening         bool
-	mgr               *host.Manager
-	ctrl              *host.SessionControl
-	sessionLease      *sessionLease
-	archiveHook       func(host.ArchiveReason) (bool, error)
-	closeHook         func() error
-	recovery          *ui.Signal[*archiveRecoveryState]
-	totalTurns        int
-	streamUnread      bool
-	archiveSaveFailed bool
-	lastActiveAt      time.Time
-	archivedAt        time.Time
-	archiveReason     host.ArchiveReason
-	archivedBindings  []host.BindingSummary
-	filteredEnvKeys   []string
-	archivedHistory   []host.TurnRecord
-	win               *window.Window
-	snapshot          *ui.Signal[*snapshot]
-	historical        *ui.Signal[*row]
-	redact            func(string) string
-	backend           console.WindowBackend
-	release           func()
-	model             *ui.Signal[string]
-	modelRevision     *ui.Signal[int]
-	modelInfo         *ui.Signal[cli.WindowModelInfo]
-	modelState        *ui.Signal[modelAvailability]
-	modelError        *ui.Signal[string]
-	pendingModel        *ui.Signal[string]
-	pendingEffort       *ui.Signal[llm.ReasoningEffort]
-	pendingEffortSet    *ui.Signal[bool]
-	pendingEffortTarget string
-	ai                *ui.Signal[bool]
-	alternate         *editor.Buffer
-	otherHistory      []string
-	otherPos          int
-	otherSaved        string
-	project           string
-	cwd               *ui.Signal[string]
-	lastEnd           *agent.TurnEndEvent
-	answerDisplayed   bool
-	comment           bool
-	waiting           *ui.Signal[*interaction]
-	forms             map[string]*formState
-	pendingFollowups  *ui.Signal[[]string]
-	stream            *row
-	editors           map[*editor.Buffer]*editor.State
-	live              *ui.Signal[bool]
-	list              *ui.ListElement[*row, int]
-	rows              *ui.Signal[[]*row]
-	draft             *editor.Buffer
-	field             ui.Element
-	history           []string
-	pos               int
-	saved             string
-	run               *ui.Signal[*execution]
-	number            int
-	generation        *ui.Signal[int]
-	ended             *ui.Signal[bool]
+	id                      string
+	projectID               string
+	title                   *ui.Signal[string]
+	titleSource             titleSource
+	state                   *ui.Signal[windowState]
+	unread                  *ui.Signal[int]
+	sessionKey              host.SessionKey
+	boundary                capabilityBoundary
+	boundaryChanged         *ui.Signal[bool]
+	boundaryDiff            []string
+	identityCorrupt         bool
+	wokeFromArchive         bool
+	wokeArchive             *host.ArchiveRecord
+	wokeHistory             []host.TurnRecord
+	reopenCWDNotice         string
+	probeOnly               bool
+	reopening               bool
+	mgr                     *host.Manager
+	ctrl                    *host.SessionControl
+	sessionLease            *sessionLease
+	archiveHook             func(host.ArchiveReason) (bool, error)
+	closeHook               func() error
+	recovery                *ui.Signal[*archiveRecoveryState]
+	totalTurns              int
+	streamUnread            bool
+	archiveSaveFailed       bool
+	lastActiveAt            time.Time
+	archivedAt              time.Time
+	archiveReason           host.ArchiveReason
+	archivedBindings        []host.BindingSummary
+	filteredEnvKeys         []string
+	archivedHistory         []host.TurnRecord
+	win                     *window.Window
+	snapshot                *ui.Signal[*snapshot]
+	historical              *ui.Signal[*row]
+	redact                  func(string) string
+	backend                 console.WindowBackend
+	release                 func()
+	model                   *ui.Signal[string]
+	modelRevision           *ui.Signal[int]
+	modelInfo               *ui.Signal[cli.WindowModelInfo]
+	modelState              *ui.Signal[modelAvailability]
+	modelError              *ui.Signal[string]
+	pendingModel            *ui.Signal[string]
+	pendingEffort           *ui.Signal[llm.ReasoningEffort]
+	pendingEffortSet        *ui.Signal[bool]
+	pendingEffortTarget     string
+	ai                      *ui.Signal[bool]
+	alternate               *editor.Buffer
+	otherHistory            []string
+	otherPos                int
+	otherSaved              string
+	project                 string
+	cwd                     *ui.Signal[string]
+	lastEnd                 *agent.TurnEndEvent
+	answerDisplayed         bool
+	comment                 bool
+	waiting                 *ui.Signal[*interaction]
+	forms                   map[string]*formState
+	pendingFollowups        *ui.Signal[[]string]
+	stream                  *row
+	editors                 map[*editor.Buffer]*editor.State
+	live                    *ui.Signal[bool]
+	list                    *ui.ListElement[docItem, string]
+	rows                    *ui.Signal[[]*row]
+	draft                   *editor.Buffer
+	field                   ui.Element
+	history                 []string
+	pos                     int
+	saved                   string
+	run                     *ui.Signal[*execution]
+	number                  int
+	generation              *ui.Signal[int]
+	ended                   *ui.Signal[bool]
+	traceExpanded           map[string]bool
+	traceRev                *ui.Signal[int]
+	focusedFailure          *ui.Signal[string]
+	activeExecs             map[string]*row
+	activeHumanExec         *row
+	cachedRows              []*row
+	cachedTraceRev          int
+	cachedItems             []docItem
+	cachedGroups            map[string]*traceGroup
+	cachedFailures          []failureTarget
+	suppressPromptAutoFocus bool
 }
 
 func editorLanguageJS() *editor.Language {
@@ -499,6 +519,10 @@ func newSheetShell(id string, proj *projectRecord, title string, src titleSource
 		generation:       ui.NewSignal(1),
 		ended:            ui.NewSignal(st == stateClosed),
 		lastActiveAt:     time.Now(),
+		traceExpanded:    map[string]bool{},
+		traceRev:         ui.NewSignal(0),
+		focusedFailure:   ui.NewSignal(""),
+		activeExecs:      map[string]*row{},
 	}
 }
 
@@ -898,6 +922,7 @@ func (a *workspace) submit(s *sheet) {
 	s.lastActiveAt = time.Now()
 	s.streamUnread = false
 	s.lastEnd = nil
+	s.suppressPromptAutoFocus = false
 	s.comment = cls.Kind == console.InputCommentOnly
 	s.answerDisplayed = false
 	s.history = append(s.history, text)
@@ -911,8 +936,20 @@ func (a *workspace) submit(s *sheet) {
 	}
 	if s.ai.Peek() {
 		s.append("question", "user", text)
+		s.activeHumanExec = nil
 	} else {
-		s.append("input", "user", code)
+		s.number++
+		r := &row{
+			id:        s.number,
+			kind:      "input",
+			caption:   "user",
+			text:      code,
+			eventID:   fmt.Sprintf("exec:%d", s.number),
+			status:    traceStatusRunning,
+			startedAt: time.Now(),
+		}
+		s.activeHumanExec = r
+		s.rows.Set(append(s.rows.Peek(), r))
 	}
 	s.append("busy", "", "")
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1086,10 +1123,41 @@ func (s *sheet) finish(out console.SubmitOutcome, err error) {
 	}
 	if err != nil && !errors.Is(err, context.Canceled) {
 		safeErr := s.safeErrorMessage(err.Error())
-		s.append("error", "错误", safeErr)
+		s.number++
+		s.rows.Set(append(s.rows.Peek(), &row{id: s.number, kind: "error", caption: "错误", text: safeErr, detached: true}))
 		if s.comment && s.modelError.Peek() == "" {
 			s.modelError.Set(safeErr)
 		}
+	}
+	s.suppressPromptAutoFocus = false
+	// Finalize any still-running execution step metadata without mutating history.
+	finalStatus := traceStatusDone
+	if stopping || errors.Is(err, context.Canceled) {
+		finalStatus = traceStatusCanceled
+	} else if err != nil {
+		finalStatus = traceStatusFailed
+	}
+	now := time.Now()
+	for id, st := range s.activeExecs {
+		if st.status == traceStatusRunning {
+			st.status = finalStatus
+			if st.duration == 0 && !st.startedAt.IsZero() {
+				st.duration = max(time.Since(st.startedAt), time.Millisecond)
+			}
+		}
+		delete(s.activeExecs, id)
+	}
+	if st := s.activeHumanExec; st != nil {
+		if st.status == traceStatusRunning {
+			st.status = finalStatus
+			if st.duration == 0 && !st.startedAt.IsZero() {
+				st.duration = max(now.Sub(st.startedAt), time.Millisecond)
+			}
+		}
+		s.activeHumanExec = nil
+	}
+	if s.traceRev != nil {
+		s.traceRev.Update(func(n int) int { return n + 1 })
 	}
 	if !out.Exit {
 		s.applyPendingModelSelection()
@@ -1237,14 +1305,41 @@ func (s *sheet) consume(ev console.WindowEvent) {
 	}
 	switch ev.Type {
 	case console.EventToolCallStart:
-		write("tool", "doro", ev.Code)
+		s.endStream()
+		s.number++
+		r := &row{
+			id:        s.number,
+			kind:      "tool",
+			caption:   "doro",
+			text:      ev.Code,
+			startedAt: ev.Timestamp,
+			status:    traceStatusRunning,
+			eventID:   fmt.Sprintf("exec:%d", s.number),
+		}
+		if r.startedAt.IsZero() {
+			r.startedAt = time.Now()
+		}
+		if ev.ToolCall != nil && ev.ToolCall.CallID != "" {
+			r.callID = ev.ToolCall.CallID
+			r.eventID = fmt.Sprintf("call:%d:%s", r.id, ev.ToolCall.CallID)
+			if s.activeExecs == nil {
+				s.activeExecs = map[string]*row{}
+			}
+			s.activeExecs[r.callID] = r
+		}
+		s.beforeBusy(r)
 	case console.EventInput:
 		if ev.FloorDepth > 0 {
-			write("reply", "user", ev.Code)
+			r := write("reply", "user", ev.Code)
+			if r != nil && s.activeHumanExec != nil && len(s.activeExecs) == 0 {
+				r.parentEventID = s.activeHumanExec.eventID
+			}
 		}
 	case console.EventStreamRetry:
 		if ev.StreamRetry != nil && ev.StreamRetry.HadPartialOutput {
-			write("note", "重试", "上一段输出未完成，正在重试。")
+			if r := write("note", "重试", "上一段输出未完成，正在重试。"); r != nil {
+				r.detached = true
+			}
 		}
 	case console.EventTurnEnd:
 		if end := ev.TurnEnd; end != nil {
@@ -1264,7 +1359,10 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			s.endStream()
 			if end.Error != "" {
 				safeErr := s.safeErrorMessage(end.Error)
-				write("error", "错误", safeErr)
+				if r := write("error", "错误", safeErr); r != nil {
+					r.detached = true
+					r.canceled = end.StopReason == agent.StopCanceled
+				}
 				switch end.StopReason {
 				case agent.StopCanceled, agent.StopMaxTurns, agent.StopBudgetExhausted, agent.StopPermissionDenied:
 					// User cancellation, permission denial, or execution budgets are not model/network outages.
@@ -1274,22 +1372,90 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			} else if end.StopReason == agent.StopCompleted {
 				s.modelError.Set("")
 			}
-			write("note", "提示", end.Notice)
+			if r := write("note", "提示", end.Notice); r != nil {
+				r.detached = true
+			}
 		}
 	case console.EventAskPrompt:
 		if ev.AskPrompt != nil {
-			write("note", "追问", ev.AskPrompt.Question)
+			r := write("note", "追问", ev.AskPrompt.Question)
+			if r != nil && s.activeHumanExec != nil && len(s.activeExecs) == 0 {
+				r.parentEventID = s.activeHumanExec.eventID
+			}
 		}
 	case console.EventPermissionReply:
 		if ev.PermissionReply != nil && ev.PermissionReply.Decision == agent.PermissionDeny {
-			write("note", "授权", "已拒绝这次执行。")
+			r := write("note", "授权", "已拒绝这次执行。")
+			if r != nil && ev.PermissionReply.CallID != "" {
+				r.callID = ev.PermissionReply.CallID
+				if st := s.activeExecs[r.callID]; st != nil {
+					r.parentEventID = st.eventID
+					st.status = traceStatusCanceled
+					if st.duration == 0 && !st.startedAt.IsZero() {
+						st.duration = max(time.Since(st.startedAt), time.Millisecond)
+					}
+					delete(s.activeExecs, r.callID)
+				}
+			}
 		}
 	case console.EventToolCallResult:
 		t := ev.ToolResult
 		if t == nil {
 			return
 		}
-		write("log", "日志", renderer.RenderLogs(0, t.Logs, t.LogsTruncated, t.LogsDropped, false))
+		var owner *row
+		callID := t.CallID
+		parentEventID := ""
+		if callID != "" && s.activeExecs != nil {
+			owner = s.activeExecs[callID]
+			if owner != nil {
+				parentEventID = owner.eventID
+			}
+			delete(s.activeExecs, callID)
+		} else if ev.FloorDepth == 0 && ev.Actor == "user" && s.activeHumanExec != nil {
+			owner = s.activeHumanExec
+			parentEventID = owner.eventID
+		}
+		dur := ev.Duration
+		if dur <= 0 && owner != nil && !owner.startedAt.IsZero() {
+			if !ev.Timestamp.IsZero() && ev.Timestamp.After(owner.startedAt) {
+				dur = ev.Timestamp.Sub(owner.startedAt)
+			} else {
+				dur = time.Since(owner.startedAt)
+			}
+		}
+		isCanceled := t.Error != nil && (t.Error.Status == "interrupted" || t.Error.Status == "canceled")
+		if owner != nil {
+			if dur > 0 {
+				owner.duration = dur
+			}
+			if isCanceled {
+				owner.status = traceStatusCanceled
+			} else if t.IsError || t.Error != nil {
+				owner.status = traceStatusFailed
+			} else if owner.status == traceStatusRunning {
+				owner.status = traceStatusDone
+			}
+			if ev.TurnIndex > 0 {
+				owner.turnLabel = fmt.Sprintf("_%d", ev.TurnIndex)
+			}
+			if ev.ShowIndex > 0 {
+				owner.turn = int64(ev.ShowIndex)
+			}
+			if s.traceRev != nil {
+				s.traceRev.Update(func(n int) int { return n + 1 })
+			}
+		}
+		attachMeta := func(r *row) *row {
+			if r == nil {
+				return nil
+			}
+			r.callID = callID
+			r.parentEventID = parentEventID
+			r.duration = dur
+			return r
+		}
+		attachMeta(write("log", "日志", renderer.RenderLogs(0, t.Logs, t.LogsTruncated, t.LogsDropped, false)))
 		duplicate := s.comment && s.answerDisplayed && ev.FloorDepth == 0 && ev.Actor == "user" && s.lastEnd != nil && !t.IsError && t.Error == nil
 		if t.HasResult && !duplicate {
 			label := "结果"
@@ -1298,17 +1464,21 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			}
 			opts := console.ResultRenderOptions{IsUndefined: t.IsUndefined, IsNull: t.IsNull, TurnIndex: ev.TurnIndex, ShowIndex: ev.ShowIndex, Preview: t.Preview, Truncated: t.Truncated}
 			text, hidden := renderer.RenderResult(t.Result, opts)
-			r := write("result", label, s.resultText(text))
+			r := attachMeta(write("result", label, s.resultText(text)))
 			if r != nil && !t.Preview && !t.Truncated && !t.IsError && t.Error == nil {
 				r.card = s.resultCard(t.Result)
 			}
-			if ev.TurnIndex > 0 && r != nil {
-				r.generation = s.generation.Peek()
+			if r != nil && (ev.TurnIndex > 0 || ev.ShowIndex > 0) {
 				r.turn = int64(ev.ShowIndex)
+				if ev.TurnIndex > 0 {
+					r.generation = s.generation.Peek()
+				}
 				if hidden > 0 {
-					opts.TurnIndex = 0
-					archived, _ := renderer.RenderResult(t.Result, opts)
-					r.archived = s.resultText(archived)
+					if ev.TurnIndex > 0 {
+						opts.TurnIndex = 0
+						archived, _ := renderer.RenderResult(t.Result, opts)
+						r.archived = s.resultText(archived)
+					}
 					opts.ShowIndex = 0
 					closed, _ := renderer.RenderResult(t.Result, opts)
 					r.closedText = s.resultText(closed)
@@ -1317,18 +1487,26 @@ func (s *sheet) consume(ev console.WindowEvent) {
 		}
 		if e := t.Error; e != nil {
 			renderedErr := renderer.RenderError(console.ErrorInfo{Message: e.Message, Status: e.Status, Source: ev.SourceCode, Filename: e.Filename, Line: e.Line, Column: e.Column, Stack: e.Stack}, 0)
-			write("error", "错误", s.safeErrorMessage(renderedErr))
+			if r := attachMeta(write("error", "错误", s.safeErrorMessage(renderedErr))); r != nil {
+				r.canceled = isCanceled
+			}
 			if s.comment && ev.FloorDepth == 0 && s.modelError.Peek() == "" && (s.lastEnd == nil || s.lastEnd.StopReason != agent.StopCanceled) {
 				s.modelError.Set(s.safeErrorMessage(e.Message))
 			}
 		}
-		write("note", "提示", t.DisplayNotice())
+		attachMeta(write("note", "提示", t.DisplayNotice()))
 	case console.EventBackgroundLogs:
 		if l := ev.BackgroundLogs; l != nil {
-			write("log", "后台", renderer.RenderLogs(0, l.Entries, l.Truncated, l.Dropped, true))
+			// Detached background logs carry no causal CallID and must never be
+			// folded into an unrelated execution step.
+			if r := write("log", "后台", renderer.RenderLogs(0, l.Entries, l.Truncated, l.Dropped, true)); r != nil {
+				r.detached = true
+			}
 		}
 	case console.EventSystemNotice:
-		write("note", "提示", strings.TrimSpace(ev.Notice))
+		if r := write("note", "提示", strings.TrimSpace(ev.Notice)); r != nil {
+			r.detached = true
+		}
 	}
 }
 func (s *sheet) beforeBusy(r *row) {

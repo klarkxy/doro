@@ -1,0 +1,185 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "doro-workbench-sample",
+  "displayName": "工作区速查样例",
+  "version": "0.1.0",
+  "description": "本地声明式侧栏与安全命令样例，验证导航固定、右侧视图渲染与卸载清理。",
+  "author": {
+    "name": "doro",
+    "url": "https://github.com/klarkxy/doro"
+  },
+  "license": "Apache-2.0",
+  "keywords": [
+    "doro",
+    "desktop",
+    "sidebar",
+    "sample"
+  ],
+  "extensions": {
+    "io.github.klarkxy.doro": {
+      "apiVersion": "doro.desktop/v0.1",
+      "resources": [
+        "./skills/quick-check/SKILL.md"
+      ],
+      "commands": [
+        {
+          "id": "insert-status",
+          "title": "插入会话状态检查",
+          "description": "向 JS 草稿插入 session.status()，不自动提交",
+          "action": "draft.insert",
+          "target": "js",
+          "text": "session.status()"
+        },
+        {
+          "id": "insert-modules",
+          "title": "插入可用模块查询",
+          "description": "向 JS 草稿插入 require.available()，不自动提交",
+          "action": "draft.insert",
+          "target": "js",
+          "text": "require.available()"
+        },
+        {
+          "id": "insert-ai-summary",
+          "title": "插入工作区总结提问",
+          "description": "向当前草稿追加总结提问模板，不自动发送",
+          "action": "draft.insert",
+          "target": "current",
+          "text": "请结合当前工作区总结最近的执行结果与关键变量。"
+        },
+        {
+          "id": "copy-cwd",
+          "title": "复制当前工作目录",
+          "action": "clipboard.copy",
+          "text": "{{workspace.cwd}}"
+        },
+        {
+          "id": "open-variables",
+          "title": "打开变量与结果",
+          "action": "host.open_inspector"
+        }
+      ],
+      "sidebarViews": [
+        {
+          "id": "workbench-guide",
+          "title": "工作区速查",
+          "icon": "book-open",
+          "summary": "由宿主 CrychicUI 组件声明式渲染的本地样例视图，不运行第三方脚本。",
+          "sections": [
+            {
+              "id": "boundary",
+              "kind": "callout",
+              "title": "声明式安全边界",
+              "body": "清单仅声明结构与宿主白名单动作，不包含任何 Go 控件名或可执行脚本。",
+              "tone": "info"
+            },
+            {
+              "id": "context",
+              "kind": "kv",
+              "title": "当前上下文",
+              "items": [
+                {
+                  "label": "工作目录",
+                  "value": "{{workspace.cwd}}"
+                },
+                {
+                  "label": "活动窗口",
+                  "value": "{{sheet.title}}"
+                },
+                {
+                  "label": "当前模式",
+                  "value": "{{sheet.mode}}"
+                },
+                {
+                  "label": "清单规范",
+                  "value": "Agent Plugins 1.1.0"
+                }
+              ]
+            },
+            {
+              "id": "counters",
+              "kind": "metrics",
+              "title": "窗口概览",
+              "items": [
+                {
+                  "label": "打开窗口",
+                  "value": "{{workspace.sheets}}",
+                  "unit": "个"
+                },
+                {
+                  "label": "VM 代次",
+                  "value": "{{sheet.generation}}",
+                  "unit": "代"
+                }
+              ]
+            },
+            {
+              "id": "quick-actions",
+              "kind": "actions",
+              "title": "快捷动作（仅写入草稿，不自动执行）",
+              "actions": [
+                {
+                  "command": "insert-status",
+                  "label": "插入会话状态",
+                  "icon": "terminal"
+                },
+                {
+                  "command": "insert-modules",
+                  "label": "插入可用模块",
+                  "icon": "code"
+                },
+                {
+                  "command": "insert-ai-summary",
+                  "label": "追加总结提问",
+                  "icon": "sparkles"
+                },
+                {
+                  "command": "copy-cwd",
+                  "label": "复制工作目录",
+                  "icon": "copy"
+                },
+                {
+                  "command": "open-variables",
+                  "label": "查看变量与结果",
+                  "icon": "braces"
+                }
+              ]
+            },
+            {
+              "id": "cheatsheet",
+              "kind": "table",
+              "title": "常用参考",
+              "columns": [
+                "操作",
+                "入口 / 表达式"
+              ],
+              "rows": [
+                [
+                  "查看可用模块",
+                  "require.available()"
+                ],
+                [
+                  "查看变量与结果",
+                  "Ctrl + J"
+                ],
+                [
+                  "切换 AI / JS",
+                  "Ctrl + /"
+                ]
+              ]
+            },
+            {
+              "id": "notes",
+              "kind": "list",
+              "title": "首版验收要点",
+              "list": [
+                "支持普通 Agent Plugins 标准清单（无需 GUI 字段）",
+                "卸载插件后清理全部命令与侧栏回调，重启不重复注册",
+                "Skills / MCP / Hooks 运行时启动与授权留给 #379"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

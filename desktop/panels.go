@@ -47,6 +47,31 @@ func (a *workspace) registerPanel(p *panel) (func(), error) {
 	}, nil
 }
 
+func (a *workspace) openPanel(p *panel) {
+	a.panel.Set(p)
+	if a.narrow() {
+		a.drawer.Set(false)
+		a.inspector.Set(true)
+	} else {
+		a.right.Set(true)
+	}
+}
+
+func (a *workspace) closePanel(p *panel) {
+	if a.panel.Peek() != p {
+		return
+	}
+	a.panel.Set(nil)
+	if a.narrow() {
+		a.inspector.Set(false)
+	} else {
+		a.right.Set(false)
+	}
+	if a.c != nil && !a.closed.Load() {
+		a.c.Post(a.focus)
+	}
+}
+
 func (a *workspace) panelButtons() {
 	ui.For(a.panels, func(p *panel) string { return p.id }, func(p *panel) {
 		action(p.glyph, p.title, "", func() {
@@ -54,15 +79,12 @@ func (a *workspace) panelButtons() {
 				a.toggleRight()
 				return
 			}
-			a.panel.Set(p)
-			if a.narrow() {
-				a.drawer.Set(false)
-				a.inspector.Set(true)
-			} else {
-				a.right.Set(true)
-			}
+			a.openPanel(p)
 		})
 	})
+	if a.plugins != nil && a.plugins.panel != nil {
+		action(a.plugins.panel.glyph, a.plugins.panel.title, "", a.openPlugins)
+	}
 }
 
 func (a *workspace) showDetails() {

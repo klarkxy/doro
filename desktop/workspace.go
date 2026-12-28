@@ -18,8 +18,10 @@ import (
 	"github.com/egoist/mygo/ui/editor"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/cli"
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/window"
 	"github.com/klarkxy/doro/mode"
 )
@@ -410,6 +412,13 @@ type sheet struct {
 	release           func()
 	model             *ui.Signal[string]
 	modelRevision     *ui.Signal[int]
+	modelInfo         *ui.Signal[cli.WindowModelInfo]
+	modelState        *ui.Signal[modelAvailability]
+	modelError        *ui.Signal[string]
+	pendingModel        *ui.Signal[string]
+	pendingEffort       *ui.Signal[llm.ReasoningEffort]
+	pendingEffortSet    *ui.Signal[bool]
+	pendingEffortTarget string
 	ai                *ui.Signal[bool]
 	alternate         *editor.Buffer
 	otherHistory      []string
@@ -470,6 +479,12 @@ func newSheetShell(id string, proj *projectRecord, title string, src titleSource
 		live:             ui.NewSignal(st == stateHot),
 		model:            ui.NewSignal(""),
 		modelRevision:    ui.NewSignal(0),
+		modelInfo:        ui.NewSignalFunc(cli.WindowModelInfo{}, nil),
+		modelState:       ui.NewSignal(modelStateMissing),
+		modelError:       ui.NewSignal(""),
+		pendingModel:     ui.NewSignal(""),
+		pendingEffort:    ui.NewSignal(llm.ReasoningEffort("")),
+		pendingEffortSet: ui.NewSignal(false),
 		ai:               ui.NewSignal(false),
 		waiting:          ui.NewSignal[*interaction](nil),
 		forms:            map[string]*formState{},
@@ -1070,7 +1085,14 @@ func (s *sheet) finish(out console.SubmitOutcome, err error) {
 		s.rows.Set(rs[: len(rs)-1 : len(rs)-1])
 	}
 	if err != nil && !errors.Is(err, context.Canceled) {
-		s.append("error", "错误", err.Error())
+		safeErr := s.safeErrorMessage(err.Error())
+		s.append("error", "错误", safeErr)
+		if s.comment && s.modelError.Peek() == "" {
+			s.modelError.Set(safeErr)
+		}
+	}
+	if !out.Exit {
+		s.applyPendingModelSelection()
 	}
 	switch {
 	case out.Exit:
@@ -1241,7 +1263,16 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			}
 			s.endStream()
 			if end.Error != "" {
-				write("error", "错误", end.Error)
+				safeErr := s.safeErrorMessage(end.Error)
+				write("error", "错误", safeErr)
+				switch end.StopReason {
+				case agent.StopCanceled, agent.StopMaxTurns, agent.StopBudgetExhausted, agent.StopPermissionDenied:
+					// User cancellation, permission denial, or execution budgets are not model/network outages.
+				default:
+					s.modelError.Set(safeErr)
+				}
+			} else if end.StopReason == agent.StopCompleted {
+				s.modelError.Set("")
 			}
 			write("note", "提示", end.Notice)
 		}
@@ -1285,7 +1316,11 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			}
 		}
 		if e := t.Error; e != nil {
-			write("error", "错误", renderer.RenderError(console.ErrorInfo{Message: e.Message, Status: e.Status, Source: ev.SourceCode, Filename: e.Filename, Line: e.Line, Column: e.Column, Stack: e.Stack}, 0))
+			renderedErr := renderer.RenderError(console.ErrorInfo{Message: e.Message, Status: e.Status, Source: ev.SourceCode, Filename: e.Filename, Line: e.Line, Column: e.Column, Stack: e.Stack}, 0)
+			write("error", "错误", s.safeErrorMessage(renderedErr))
+			if s.comment && ev.FloorDepth == 0 && s.modelError.Peek() == "" && (s.lastEnd == nil || s.lastEnd.StopReason != agent.StopCanceled) {
+				s.modelError.Set(s.safeErrorMessage(e.Message))
+			}
 		}
 		write("note", "提示", t.DisplayNotice())
 	case console.EventBackgroundLogs:

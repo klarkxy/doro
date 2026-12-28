@@ -589,9 +589,8 @@ func redactNumber(value any, redact func(string) string) any {
 	encoded, err := json.Marshal(value)
 	if err == nil {
 		raw := string(encoded)
-		if masked := redact(raw); masked != raw {
-			return masked
-		}
+		masked := redact(raw)
+		changed := masked != raw
 		// JSON, JS, Go display and native tree controls do not use the
 		// same exponent thresholds. Check the alternate spellings before
 		// a numeric literal reaches any transcript, preview or clipboard.
@@ -608,11 +607,19 @@ func redactNumber(value any, redact func(string) string) any {
 		for _, format := range []byte{'f', 'g'} {
 			text := strconv.FormatFloat(number, format, -1, 64)
 			if text != raw && text != previous {
-				if masked := redact(text); masked != text {
-					return masked
+				if alt := redact(text); alt != text {
+					// A shorter literal may occur inside the other spelling.
+					// Never return the exposed prefix of a partly masked number.
+					if changed && masked != alt {
+						return "***"
+					}
+					masked, changed = alt, true
 				}
 			}
 			previous = text
+		}
+		if changed {
+			return masked
 		}
 	}
 	return value

@@ -336,3 +336,45 @@ func TestProtectedNumbersStayOutOfRecordsAndEvents(t *testing.T) {
 		}
 	}
 }
+func TestDisplayLimitsDoNotBypassRedaction(t *testing.T) {
+	w, err := New(Config{ModeOptions: mode.Options{MaxResultBytes: 18, SamplePreviews: true, Redact: strings.NewReplacer("0.000000123456789012345", "***", "1234", "***").Replace}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	_, err = w.Submit(t.Context(), console.SubmitRequest{Code: "const rows=Array(1234).fill(0);1.23456789012345e-7"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := w.Inspect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Variables) != 1 || snap.Variables[0].Value != nil {
+		t.Fatal("private container length visible")
+	}
+	turn, _ := w.Record().Get(1)
+	if strings.Contains(turn.FoldedResult, "1.23456") {
+		t.Fatal("protected number prefix leaked")
+	}
+}
+func TestFirstLineSummaryUsesDisplayPolicy(t *testing.T) {
+	w, err := New(Config{ModeOptions: mode.Options{Redact: func(s string) string {
+		if s == "sensitive" {
+			return "***"
+		}
+		return s
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	_, err = w.Submit(t.Context(), console.SubmitRequest{Code: `"sensitive\nrest"`}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := w.Inspect(t.Context())
+	if err != nil || len(snap.Results) != 1 || snap.Results[0].Description != "" {
+		t.Fatalf("summary: %v %v", snap.Results, err)
+	}
+}

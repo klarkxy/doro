@@ -294,7 +294,12 @@ func displayCandidates(prefix string, items []editor.Completion, redact func(str
 	if redact == nil || len(items) == 0 {
 		return items
 	}
-	if len(prefix) > 8192 {
+	// Bound only the relevant operand. Text from earlier statements
+	// must not disable completion in a long multi-line draft.
+	if at := strings.LastIndexAny(prefix, " \t\r\n;=,(){}"); at >= 0 {
+		prefix = prefix[at+1:]
+	}
+	if len(prefix) > 2048 {
 		return nil
 	}
 	out := items[:0]
@@ -371,7 +376,7 @@ func (a *workspace) hookCompletion(p *sheet, st *editor.State) func(editor.Input
 	return func(ev editor.InputEvent) (bool, bool) {
 		if opened != nil {
 			bulkEdit := ev.Kind == editor.InputCommand || ev.Kind == editor.InputText && (utf8.RuneCountInString(ev.Text) != 1 || strings.IndexFunc(ev.Text, func(r rune) bool { return !identChar(r) }) >= 0) ||
-				(ev.Mods&ui.Cmd != 0 && (ev.Key == ui.KeyC || ev.Key == ui.KeyV || ev.Key == ui.KeyX || ev.Key == ui.KeyZ || ev.Key == ui.KeyY)) ||
+				(ev.Mods&ui.Cmd != 0 && (ev.Key == ui.KeyC || ev.Key == ui.KeyK || ev.Key == ui.KeyV || ev.Key == ui.KeyX || ev.Key == ui.KeyZ || ev.Key == ui.KeyY)) ||
 				(ev.Mods&ui.Shift != 0 && ev.Key == ui.KeyInsert)
 			// The editor can retain a filtered list when Backspace deletes
 			// its trigger. Close before edits cross the replacement anchor.

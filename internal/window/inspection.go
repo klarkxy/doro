@@ -249,18 +249,8 @@ func (w *Window) describe(i *Inspection, c windowCatalog, live mode.LiveSnapshot
 	}
 
 	// Window bootstrap defines these frozen, non-configurable facades.
-	// On a late-attached HostBridge VM, verify mounted capability flags before
-	// advertising session.save / doro, and respect captured method lists if present.
-	hasMountedSave := w.cfg.SaveFileFunc != nil
-	hasMountedDoro := w.doro != nil
-	if b := w.cfg.HostBridge; b != nil {
-		b.mu.RLock()
-		if b.bootstrappedSess != nil {
-			hasMountedSave = b.mountedHasSave
-			hasMountedDoro = b.mountedHasDoro
-		}
-		b.mu.RUnlock()
-	}
+	// Rely on live own descriptors captured in live.Globals so late-attached
+	// HostBridge VMs or deleted properties are reflected accurately.
 	host := func(obj, key, summary string) {
 		if _, ok := mode.VisibleCapabilityID(obj, mode.Operation{Source: "function", Name: key}, c.redact); ok {
 			add(obj, key, summary)
@@ -269,13 +259,13 @@ func (w *Window) describe(i *Inspection, c windowCatalog, live mode.LiveSnapshot
 	if sessionMethods, attached := globals["session"]; attached {
 		add("", "session", "当前窗口")
 		for _, key := range []string{"status", "history", "show", "set", "reset", "close", "archive", "restore", "save"} {
-			if key == "save" && !hasMountedSave {
+			if key == "save" && w.cfg.SaveFileFunc == nil {
 				continue
 			}
 			if (key == "archive" || key == "restore") && w.cfg.HostSessionControl == nil {
 				continue
 			}
-			if len(sessionMethods) > 0 && !slices.Contains(sessionMethods, key) {
+			if !slices.Contains(sessionMethods, key) {
 				continue
 			}
 			desc, _ := windowSessionHelp(key)
@@ -285,10 +275,11 @@ func (w *Window) describe(i *Inspection, c windowCatalog, live mode.LiveSnapshot
 			host("session", key, desc)
 		}
 	}
-	if hasMountedDoro {
-		doroMethods := globals["doro"]
+	if doroMethods, attached := globals["doro"]; w.doro != nil && attached {
 		add("", "doro", "当前 Agent")
-		host("doro", "name", "string")
+		if slices.Contains(doroMethods, "name") {
+			host("doro", "name", "string")
+		}
 		for _, pair := range [][2]string{
 			{"ask", "await doro.ask(question)"},
 			{"set", "doro.set({model})"},
@@ -296,19 +287,22 @@ func (w *Window) describe(i *Inspection, c windowCatalog, live mode.LiveSnapshot
 			{"compact", "doro.compact()"},
 			{"forget", "doro.forget()"},
 		} {
-			if len(doroMethods) == 0 || slices.Contains(doroMethods, pair[0]) {
+			if slices.Contains(doroMethods, pair[0]) {
 				host("doro", pair[0], pair[1])
 			}
 		}
 	}
-	userMethods := globals["user"]
-	add("", "user", "当前用户")
-	host("user", "name", "string")
-	if len(userMethods) == 0 || slices.Contains(userMethods, "status") {
-		host("user", "status", "user.status()")
-	}
-	if len(userMethods) == 0 || slices.Contains(userMethods, "ask") {
-		host("user", "ask", "await user.ask(question, opts?)")
+	if userMethods, attached := globals["user"]; attached {
+		add("", "user", "当前用户")
+		if slices.Contains(userMethods, "name") {
+			host("user", "name", "string")
+		}
+		if slices.Contains(userMethods, "status") {
+			host("user", "status", "user.status()")
+		}
+		if slices.Contains(userMethods, "ask") {
+			host("user", "ask", "await user.ask(question, opts?)")
+		}
 	}
 
 	// Only advertised modules and still-bound startup identities qualify.

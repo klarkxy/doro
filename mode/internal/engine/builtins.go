@@ -443,8 +443,12 @@ func (r *Runtime) readOwnPropKeys(vm *moejs.Runtime, obj *moejs.Object, limit in
 		}
 	}
 	keys := obj.OwnPropertyKeys()
-	if budget != nil && budget.live && !budget.chargeKeys(len(keys)) {
-		return nil, 0, false
+	if budget != nil && budget.live {
+		if budget.prechargedObj == obj {
+			budget.prechargedObj = nil
+		} else if !budget.chargeKeys(len(keys)) {
+			return nil, 0, false
+		}
 	}
 	outCap := len(keys)
 	if limit > 0 && outCap > limit {

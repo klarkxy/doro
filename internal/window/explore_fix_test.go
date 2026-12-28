@@ -7,6 +7,7 @@ import (
 
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/console"
+	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/window"
 	"github.com/klarkxy/doro/mode"
@@ -130,5 +131,57 @@ func TestInspectionReflectsLiveGlobalsAndShortcuts(t *testing.T) {
 	}
 	if !foundPwd {
 		t.Fatalf("expected live global shortcut pwd to survive replacing globalThis.coding; globals=%+v", info.Members[""])
+	}
+}
+
+func TestInspectionDoesNotAdvertiseUnmountedHostBridgeCapabilities(t *testing.T) {
+	key := host.SessionKey{Namespace: "test", Name: "late-attach-inspect"}
+	bridge := window.NewHostBridge(key, mode.Options{})
+	mgr, err := host.NewManager(host.Config{
+		DisableReaper: true,
+		VMFactory:     bridge.VMFactory(),
+	})
+	if err != nil {
+		t.Fatalf("host.NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	ctx := context.Background()
+	if _, err := mgr.Acquire(ctx, key, host.AcquireOptions{CWD: t.TempDir()}); err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	// Pre-load doro/window on the VM BEFORE window.New attaches with Agent + SaveFileFunc,
+	// so the cached module omits session.save and doro on globalThis.
+	if err := bridge.CurrentSession().Bootstrap(ctx, `require("doro/window"); void 0`); err != nil {
+		t.Fatalf("preload doro/window: %v", err)
+	}
+
+	client := llm.NewMockClient()
+	w, err := window.New(window.Config{
+		HostBridge:         bridge,
+		HostSessionControl: mgr.SessionControl(key),
+		Agent:              &window.DoroConfig{Client: client, Model: "mock"},
+		SaveFileFunc: func(context.Context, string, []byte) (string, error) {
+			return "", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("window.New: %v", err)
+	}
+	defer w.Close()
+
+	info, err := w.Inspect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range info.Members[""] {
+		if s.Name == "doro" {
+			t.Fatalf("unexpected unmounted doro advertised on late-attached HostBridge: %+v", info.Members[""])
+		}
+	}
+	for _, s := range info.Members["session"] {
+		if s.Name == "save" {
+			t.Fatalf("unexpected unmounted session.save advertised on late-attached HostBridge: %+v", info.Members["session"])
+		}
 	}
 }

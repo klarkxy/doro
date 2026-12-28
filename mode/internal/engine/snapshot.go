@@ -135,58 +135,59 @@ func (r *Runtime) inspectBindingsOnLoop(vm *moejs.Runtime, opts SnapshotOptions)
 }
 
 func (r *Runtime) snapshotTypeSummary(vm *moejs.Runtime, v moejs.Value) string {
-	return r.snapshotTypeSummaryBudget(vm, v, nil, nil, nil)
+	summary, _ := r.snapshotTypeSummaryBudget(vm, v, nil, nil, nil)
+	return summary
 }
 
-func (r *Runtime) snapshotTypeSummaryBudget(vm *moejs.Runtime, v moejs.Value, ctx context.Context, remainingKeys *int, keyCache map[*moejs.Object]int) string {
+func (r *Runtime) snapshotTypeSummaryBudget(vm *moejs.Runtime, v moejs.Value, ctx context.Context, remainingKeys *int, keyCache map[*moejs.Object]int) (string, *moejs.Object) {
 	switch v.Type() {
 	case moejsengine.TypeUndefined, moejsengine.TypeHole:
-		return "undefined"
+		return "undefined", nil
 	case moejsengine.TypeNull:
-		return "null"
+		return "null", nil
 	case moejsengine.TypeBigInt:
-		return "bigint"
+		return "bigint", nil
 	case moejsengine.TypeSymbol:
-		return "symbol"
+		return "symbol", nil
 	case moejsengine.TypeString:
-		return "string"
+		return "string", nil
 	case moejsengine.TypeNumber:
-		return "number"
+		return "number", nil
 	case moejsengine.TypeBoolean:
-		return "boolean"
+		return "boolean", nil
 	case moejsengine.TypeObject:
 		obj := v.AsObject()
 		if isJSProxy(obj) {
-			return "proxy"
+			return "proxy", nil
 		}
 		if obj.IsCallable() {
 			if r.isHostHandle(obj) {
-				return "host_function"
+				return "host_function", nil
 			}
-			return "function"
+			return "function", nil
 		}
 		switch obj.Class() {
 		case moejsengine.ClassPromise:
-			return "promise"
+			return "promise", nil
 		case moejsengine.ClassArray:
 			if n, ok := r.safeArrayLength(vm, obj); ok {
-				return fmt.Sprintf("array(%d)", n)
+				return fmt.Sprintf("array(%d)", n), nil
 			}
-			return "array"
+			return "array", nil
 		case moejsengine.ClassObject:
 			if keyCache != nil {
 				if cached, ok := keyCache[obj]; ok {
-					return fmt.Sprintf("object(%d keys)", cached)
+					return fmt.Sprintf("object(%d keys)", cached), nil
 				}
 			}
 			if remainingKeys != nil {
-				if (ctx != nil && ctx.Err() != nil) || *remainingKeys <= 0 {
-					return "object"
+				if isJSProxy(obj) || (ctx != nil && ctx.Err() != nil) || *remainingKeys <= 0 {
+					return "object", nil
 				}
 				keys := obj.OwnPropertyKeys()
 				if len(keys) > *remainingKeys {
 					*remainingKeys = 0
-					return "object"
+					return "object", nil
 				}
 				*remainingKeys -= len(keys)
 				total := 0
@@ -198,25 +199,26 @@ func (r *Runtime) snapshotTypeSummaryBudget(vm *moejs.Runtime, v moejs.Value, ct
 				if keyCache != nil {
 					keyCache[obj] = total
 				}
-				return fmt.Sprintf("object(%d keys)", total)
+				return fmt.Sprintf("object(%d keys)", total), obj
 			}
 			if _, total, ok := r.safeOwnPropKeys(vm, obj, 1); ok {
-				return fmt.Sprintf("object(%d keys)", total)
+				return fmt.Sprintf("object(%d keys)", total), nil
 			}
-			return "object"
+			return "object", nil
 		default:
-			return strings.ToLower(obj.ClassName())
+			return strings.ToLower(obj.ClassName()), nil
 		}
 	default:
-		return "unknown"
+		return "unknown", nil
 	}
 }
 
 func (r *Runtime) snapshotSlotOnLoop(ctx context.Context, vm *moejs.Runtime, s slotEntry, opts SnapshotOptions, totalUsed *int, previews map[string][]byte, remainingKeys *int, keyCache map[*moejs.Object]int) BindingSnapshot {
+	summary, precharged := r.snapshotTypeSummaryBudget(vm, s.value, ctx, remainingKeys, keyCache)
 	base := BindingSnapshot{
 		Name:        s.name,
 		IsConst:     s.isConst,
-		TypeSummary: r.snapshotTypeSummaryBudget(vm, s.value, ctx, remainingKeys, keyCache),
+		TypeSummary: summary,
 	}
 
 	if !isValidJSIdentifier(s.name) {
@@ -244,6 +246,7 @@ func (r *Runtime) snapshotSlotOnLoop(ctx context.Context, vm *moejs.Runtime, s s
 		ctx:           ctx,
 		live:          previews != nil,
 		remainingKeys: remainingKeys,
+		prechargedObj: precharged,
 		rt:            r,
 		vm:            vm,
 		maxBytes:      min(varBudget, remaining),
@@ -288,6 +291,7 @@ type snapshotConvertState struct {
 	ctx           context.Context
 	live          bool
 	remainingKeys *int
+	prechargedObj *moejs.Object
 	preview       string
 	rt            *Runtime
 	vm            *moejs.Runtime
@@ -503,7 +507,7 @@ func (s *snapshotConvertState) convertObject(obj *moejs.Object, depth int) (any,
 		// Bound own-key materialization by a hard inspection cap so objects with many
 		// non-enumerable keys still inspect accurately while huge adversarial objects
 		// cannot stall the EventLoop or cause unbounded allocations.
-		if s.live && *s.remainingKeys <= 0 {
+		if s.live && obj != s.prechargedObj && *s.remainingKeys <= 0 {
 			return nil, "inspection_budget"
 		}
 		names, total, ok := s.rt.readOwnPropKeys(s.vm, obj, maxInspectOwnKeys, false, s)

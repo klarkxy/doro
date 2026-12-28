@@ -43,6 +43,47 @@ func TestLiveSnapshotAliasedBigObjectAndNonEnumKeyBudget(t *testing.T) {
 		}
 	})
 
+	t.Run("single_large_object_under_budget_not_double_charged", func(t *testing.T) {
+		rt, err := NewRuntime(RuntimeOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rt.Close()
+
+		_, err = rt.Eval(context.Background(), `
+			const big = {};
+			for (let i = 0; i < 40000; i++) big["k" + i] = i;
+			void 0;
+		`, nil)
+		if err != nil {
+			t.Fatalf("setup failed: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		// MaxVarBytes/MaxTotalBytes are intentionally small so big exceeds byte size
+		// (too_large) rather than hitting inspection_budget from double-charging keys.
+		snap, err := rt.InspectLive(ctx, SnapshotOptions{MaxVarBytes: 64 << 10, MaxTotalBytes: 256 << 10})
+		if err != nil {
+			t.Fatalf("InspectLive failed: %v", err)
+		}
+		if snap.Partial {
+			t.Fatalf("expected single 40k-key object (<65536 budget) not to trip inspection_budget (partial=true): %+v", snap.Bindings)
+		}
+		var foundBig bool
+		for _, b := range snap.Bindings {
+			if b.Name == "big" {
+				foundBig = true
+				if b.UnarchivedReason == "inspection_budget" {
+					t.Fatalf("single 40k-key object double-charged key budget: %+v", b)
+				}
+			}
+		}
+		if !foundBig {
+			t.Fatalf("expected binding for big, got %+v", snap.Bindings)
+		}
+	})
+
 	t.Run("non_enumerable_huge_non_ascii_key_not_eagerly_decoded", func(t *testing.T) {
 		rt, err := NewRuntime(RuntimeOptions{})
 		if err != nil {

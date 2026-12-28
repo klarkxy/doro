@@ -87,6 +87,23 @@ func (r *Runtime) liveNames(ctx context.Context, vm *moejs.Runtime, out *LiveSna
 		}
 	}
 	global := vm.Realm().Global
+	for _, name := range []string{"session", "user", "doro"} {
+		prop := r.safeOwnPropDesc(vm, global, name)
+		if !prop.exists || prop.isAccessor || !prop.value.IsObject() || isJSProxy(prop.value.AsObject()) {
+			continue
+		}
+		obj := prop.value.AsObject()
+		names, _, _ := r.safeOwnPropNames(vm, obj, maxHelpItems)
+		methods := make([]string, 0, len(names))
+		for _, key := range names {
+			member := r.safeOwnPropDesc(vm, obj, key)
+			if member.exists && !member.isAccessor {
+				methods = append(methods, key)
+			}
+		}
+		slices.Sort(methods)
+		out.Globals[name] = methods
+	}
 	for name, startup := range r.inspectionGlobals {
 		prop := r.safeOwnPropDesc(vm, global, name)
 		if !prop.value.IsObject() || prop.value.AsObject() != startup.original.Value() {

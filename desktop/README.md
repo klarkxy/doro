@@ -122,7 +122,7 @@ trend = Chart("bar", ["周一","周二","周三","周四","周五"], [Series("�
 - 原型对照中，`data.VirtualList` 能展示多行记录，但不开放跟随末尾和定位接口。`code.CodeEditor` 预设高度且始终显示状态栏。只读 `editor.State` 与 `SetBlocks` 组合也能在原文不变时编辑嵌入的草稿，但需要额外维护文档行与执行记录的映射。
 - 中央文档使用相同引擎的 `ui.List` 和 `editor.View`，按记录 ID 虚拟化，`FitContent` 让输入随内容增长。提示符只占据最后一条活动记录。详情、历史和输入各自拥有独立状态。
 
-## 验证
+## 验证与 Windows 便携打包
 
 ```powershell
 go mod verify
@@ -131,18 +131,34 @@ go test -count=1 ./...
 go test -count=1 -run '^$' . -args -native-host
 ```
 
-普通测试用 MyGo 的内存渲染与真实 JS VM，覆盖连续执行、停止恢复、窗口切换、抽屉、字号和一万条变高记录。可将 `DORO_GUI_TEST_IMAGES` 指向已有目录保存测试截图。最后一条命令在 Windows 上单独启动隐藏的原生窗口，验证创建、缩放和退出。注入中文文本不能替代实际输入法候选框、组合态与上屏操作验收。
+### Windows x64 便携打包、安装、升级与回退
+
+使用仓库内置脚本可生成独立可解压运行的 Windows x64 便携包（自动按 `desktop/mygo.json` 嵌入 `assets/brand/doro.ico` 作为可执行文件图标，并生成 `BUILD.txt`、`快速开始.txt`、`sample.js`、`CLI.md`、`LICENSE`、`desktop/README.md`、`desktop/NOTICES.md`、`SHA256SUMS` 与 `.zip`）：
+
+```powershell
+pwsh -File desktop/scripts/pack-windows.ps1 -OutDir H:\Temp\doro-desktop-dist
+# 若本机已有预编译的 mygo.exe，可通过 -MyGoPath 指定以跳过构建工具编译：
+pwsh -File desktop/scripts/pack-windows.ps1 -OutDir H:\Temp\doro-desktop-dist -MyGoPath H:\Temp\doro-gui-365\mygo.exe
+```
+
+- **构建依赖与版本**：Go 1.27.x（windows/amd64，无需 CGO）、MyGo `v1.0.0-beta.15`、CrychicUI `v1.1.1`。产物不含密钥、自动启动项或已保存对话，未签名。
+- **安装（免安装便携运行）**：校验 `.zip.sha256` 或解压后目录内 `SHA256SUMS`，直接运行 `doro Desktop.exe`；若需指定项目目录，可在目标工作区的 PowerShell 中通过绝对路径启动。
+- **升级**：关闭所有运行中的 `doro Desktop.exe`，将新版本压缩包解压到**新目录**并启动。用户模型配置（`CLI.md`）与窗口布局/项目索引（用户配置目录下 `doro/`）自动沿用。
+- **回退**：关闭新版本，直接运行旧目录中的 `doro Desktop.exe` 即可；切换版本不删除已有用户配置或归档快照。
+
+普通测试用 MyGo 的内存渲染与真实 JS VM，覆盖连续执行、折叠轨迹与失败跳转（`Ctrl+E`）、停止恢复、窗口切换、抽屉、字号和一万条混合变高记录（`TestMixed10000`）。可将 `DORO_GUI_TEST_IMAGES` 指向已有目录保存测试截图。最后一条命令在 Windows 上单独启动隐藏的原生窗口，验证创建、缩放和退出。注入中文文本不能替代实际输入法候选框、组合态与上屏操作验收。
 
 ### 可选的本机 Magpie 验收
 
-测试显式启用后才会发送模型请求并消耗对应额度。默认测试使用模拟客户端。单独在当前 PowerShell 进程设置 `DORO_GUI_TEST_MAGPIE_MODEL` 为 `magpie models` 中可用的模型标识，网关需在回环地址的 3425 端口提供兼容接口。两条测试都使用临时工作区，且仅允许与测试样例完全匹配的一段 JS。
+测试显式启用后才会发送模型请求并消耗对应额度。默认测试使用模拟客户端。单独在当前 PowerShell 进程设置 `DORO_GUI_TEST_MAGPIE_MODEL` 为 `magpie models` 中可用的模型标识，网关需在回环地址的 3425 端口提供兼容接口。所有本机实测均使用 `t.TempDir()` 临时工作区与临时用户配置目录，且仅批准与固定安全样例逐字匹配的 JS 代码。
 
 ```powershell
-go test -count=1 -v -run '^TestLocalMagpie$' .
+$env:DORO_GUI_TEST_MAGPIE_MODEL = "remote-magpie/group/deepseek-v4.1-flash"
+go test -count=1 -v -run '^(TestLocalMagpie|TestLocalMagpieChart|TestLocalMagpieFullCollaboration)$' .
 go test -count=1 -v -run '^$' . -args -native-agent
 ```
 
-第一条用 MyGo 内存渲染、键盘和鼠标事件，第二条在 Windows 隐藏窗口中驱动原生事件循环。
+`TestLocalMagpieFullCollaboration` 覆盖完整人机协作链路：人准备 JS 数据 -> AI 引用变量绘制图表 -> 点击数据点生成追问 -> Agent 发起结构化 `ask_view` 表单 -> 人提交表单 -> JS 消费真实返回值计算 -> 切换第二项目验证隔离 -> 归档关闭重启并选择性恢复变量。
 
 ### 可选 WebView2 原型
 

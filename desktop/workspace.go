@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,6 +29,7 @@ type workspace struct {
 	open                        openWindow
 	panels                      *ui.Signal[[]*panel]
 	panel                       *ui.Signal[*panel]
+	variables                   *panel
 	dir, path                   string
 	c                           *ui.Context
 	current                     *ui.Signal[string]
@@ -99,6 +101,10 @@ func workspaceWith(dir, path string, open openWindow) (*workspace, error) {
 		font: ui.NewSignal(l.Font), zoom: ui.NewSignal(l.Zoom),
 		drawer: ui.NewSignal(false), inspector: ui.NewSignal(false), errorText: ui.NewSignal(""), picker: ui.NewSignal(false),
 	}
+	a.variables = &panel{id: "doro.variables", title: "变量与结果", glyph: "braces", render: a.inspectorView}
+	if _, err := a.registerPanel(a.variables); err != nil {
+		return nil, err
+	}
 	if err := a.addSheet(); err != nil {
 		return nil, err
 	}
@@ -109,6 +115,7 @@ type row struct {
 	id                  int
 	kind, caption, text string
 	generation          int
+	turn                int64
 	archived            string
 	live                *ui.Signal[string]
 	done                *ui.Signal[bool]
@@ -119,6 +126,9 @@ type sheet struct {
 	id              string
 	title           *ui.Signal[string]
 	win             *window.Window
+	snapshot        *ui.Signal[*snapshot]
+	historical      *ui.Signal[*row]
+	redact          func(string) string
 	backend         console.WindowBackend
 	release         func()
 	model           *ui.Signal[string]
@@ -174,6 +184,9 @@ func (a *workspace) addSheet() error {
 	}
 	s.cwd = ui.NewSignal(s.project)
 	s.win.Renderer().LockColorOff()
+	s.snapshot = ui.NewSignal(takeSnapshot(context.Background(), s.win))
+	s.historical = ui.NewSignal[*row](nil)
+	s.redact = s.win.DisplayRedactor()
 	if s.ai.Peek() {
 		s.alternate.SetLanguage(editor.LanguageFor("prompt.js"))
 	} else {
@@ -273,6 +286,7 @@ func (a *workspace) submit(s *sheet) {
 		s.list.ScrollToEnd()
 	}
 	post := a.c.Post
+	previous := s.snapshot.Peek()
 	go func() {
 		defer close(e.done)
 		var target atomic.Pointer[mode.Session]
@@ -308,10 +322,12 @@ func (a *workspace) submit(s *sheet) {
 				// A late escalation can only close this VM, never its replacement.
 				target.Store(s.win.Session())
 				identity, ok := s.win.LiveVM()
+				redact := s.win.DisplayRedactor()
 				post(func() {
 					if a.closed.Load() || s.run.Peek() != e || !ok {
 						return
 					}
+					s.redact = redact
 					if identity.Generation != s.generation.Peek() {
 						s.noteRebuild(identity.Generation)
 					}
@@ -333,6 +349,22 @@ func (a *workspace) submit(s *sheet) {
 		resolved.Store(true)
 		close(finished)
 		interrupts.Wait()
+		var captured *snapshot
+		if !out.SessionClosed && !out.ResetPending && !out.Exit && !a.closed.Load() {
+			// A comment that never entered the VM must not wait for a
+			// background callback, or revive a previous VM's references.
+			if cls.Kind == console.InputCommentOnly && out.Execution.SessionID == "" {
+				if previous != nil && previous.Current(s.win) {
+					captured = previous
+				}
+			} else if ctx.Err() == nil {
+				captured = takeSnapshot(ctx, s.win)
+			} else if _, alive := s.win.LiveVM(); alive && !a.closed.Load() {
+				// A soft interruption can leave a live, partially changed VM.
+				// Capture it under a fresh bounded deadline, never reuse old data.
+				captured = takeSnapshot(context.WithoutCancel(ctx), s.win)
+			}
+		}
 		if !out.Exit {
 			if _, ok := s.win.LiveVM(); !ok {
 				out.SessionClosed = true
@@ -346,6 +378,18 @@ func (a *workspace) submit(s *sheet) {
 			if a.closed.Load() || s.run.Peek() != e {
 				return
 			}
+			if captured != nil && !captured.Current(s.win) {
+				captured = nil
+				if id, ok := s.win.LiveVM(); ok {
+					out.SessionID, out.VMGeneration = id.SessionID, id.Generation
+				} else {
+					out.SessionClosed = true
+				}
+			}
+			if out.SessionClosed || out.Exit || out.ResetPending {
+				captured = nil
+			}
+			s.snapshot.Set(captured)
 			s.finish(out, err)
 		})
 	}()
@@ -415,8 +459,14 @@ func (r *row) display(p *sheet) string {
 	if r.closedText != "" && p.ended.Get() {
 		return r.closedText
 	}
-	if r.expired(p) && r.archived != "" {
-		return r.archived
+	if r.archived != "" {
+		if r.expired(p) {
+			return r.archived
+		}
+		view := p.snapshot.Get()
+		if view == nil || !slices.ContainsFunc(view.Results, func(ref window.ResultReference) bool { return ref.Turn == r.turn && ref.Name == r.caption }) {
+			return r.archived
+		}
 	}
 	return r.text
 }
@@ -441,6 +491,14 @@ func (s *sheet) refreshStatus() {
 	if s.ended.Peek() {
 		return
 	}
+	if view := s.snapshot.Peek(); view != nil && s.run.Peek() == nil && !view.Current(s.win) {
+		s.snapshot.Set(nil)
+		id, ok := s.win.LiveVM()
+		s.live.Set(ok)
+		if ok {
+			s.generation.Set(id.Generation)
+		}
+	}
 	if dir := s.win.WorkDir(); dir != "" {
 		s.cwd.Set(dir)
 	}
@@ -458,6 +516,16 @@ func (s *sheet) endStream() {
 		s.stream.done.Set(true)
 		s.stream = nil
 	}
+}
+
+// Apply the originating VM's policy after formatting, before retaining
+// any presentation string for the transcript, inspector or clipboard.
+func (s *sheet) resultText(text string) string {
+	text = strings.ReplaceAll(console.StripANSI(text), "\x1b", "\\x1b")
+	if s.redact != nil {
+		return s.redact(text)
+	}
+	return text
 }
 
 func (s *sheet) consume(ev console.WindowEvent) {
@@ -533,16 +601,17 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			}
 			opts := console.ResultRenderOptions{IsUndefined: t.IsUndefined, IsNull: t.IsNull, TurnIndex: ev.TurnIndex, ShowIndex: ev.ShowIndex, Preview: t.Preview, Truncated: t.Truncated}
 			text, hidden := renderer.RenderResult(t.Result, opts)
-			r := write("result", label, text)
+			r := write("result", label, s.resultText(text))
 			if ev.TurnIndex > 0 && r != nil {
 				r.generation = s.generation.Peek()
+				r.turn = int64(ev.ShowIndex)
 				if hidden > 0 {
 					opts.TurnIndex = 0
 					archived, _ := renderer.RenderResult(t.Result, opts)
-					r.archived = console.StripANSI(archived)
+					r.archived = s.resultText(archived)
 					opts.ShowIndex = 0
 					closed, _ := renderer.RenderResult(t.Result, opts)
-					r.closedText = console.StripANSI(closed)
+					r.closedText = s.resultText(closed)
 				}
 			}
 		}

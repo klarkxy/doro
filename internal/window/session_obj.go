@@ -173,7 +173,7 @@ func (w *Window) effectiveModules(owner *statusVM) []string {
 	}
 	w.mu.RLock()
 	defer w.mu.RUnlock()
-	return append([]string{}, w.activeModules...)
+	return append([]string{}, w.activeCatalog.native...)
 }
 
 // WorkDir returns the host's effective working directory. The configured

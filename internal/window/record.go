@@ -57,6 +57,14 @@ type PublicRecord struct {
 	turns    []PublicTurn
 	bySeq    map[int64]int
 	renderer *console.Renderer
+	recent   []boundTurn
+}
+
+// Keep the physical VM identity out of serialized public turns. A logical
+// session can be reattached or rebuilt while its transcript survives.
+type boundTurn struct {
+	vmID string
+	seq  int64
 }
 
 // NewPublicRecord creates a PublicRecord sharing renderer's folding thresholds.
@@ -82,6 +90,14 @@ func (p *PublicRecord) NextSeq() int64 {
 // Append adds a turn to the shared public record, freezing its screen-aligned
 // folded code & result views and returning its monotonic public turn sequence.
 func (p *PublicRecord) Append(turn PublicTurn) int64 {
+	return p.appendVM("", turn)
+}
+
+func hasNumberedResult(r mode.Result) bool {
+	return r.TurnSeq > 0 && r.ResultRef == fmt.Sprintf("_%d", r.TurnSeq)
+}
+
+func (p *PublicRecord) appendVM(vmID string, turn PublicTurn) int64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -154,6 +170,14 @@ func (p *PublicRecord) Append(turn PublicTurn) int64 {
 		for i := insertAt; i < len(p.turns); i++ {
 			p.bySeq[p.turns[i].TurnSeq] = i
 		}
+	}
+	if vmID != "" && turn.ValueAvailable && turn.VMSeq > 0 {
+		// Match the engine's 64-name history ring. The order of completion
+		// is independent of the reserved public turn order.
+		if len(p.recent) == 64 {
+			p.recent = slices.Delete(p.recent, 0, 1)
+		}
+		p.recent = append(p.recent, boundTurn{vmID, turn.TurnSeq})
 	}
 	return turn.TurnSeq
 }

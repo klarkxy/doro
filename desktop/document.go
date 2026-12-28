@@ -101,6 +101,15 @@ func (a *workspace) line(p *sheet, r *row) {
 				a.bottom()
 			}).KeepFocus()
 		} else {
+			if r.kind == "result" && r.turn > 0 {
+				action("braces", "检查历史结果 "+r.caption, "", func() {
+					if st := p.editors[p.draft]; st != nil && st.Composing() {
+						return
+					}
+					p.historical.Set(r)
+					a.showInspector()
+				}).KeepFocus()
+			}
 			action("copy", "复制输出", "", func() { a.c.WriteClipboard(r.display(p)) })
 		}
 	})
@@ -119,13 +128,13 @@ func (a *workspace) prompt(p *sheet, r *row) {
 				if p.model.Get() != "" {
 					return "Enter 提交，Shift + Enter 换行，Ctrl + / 切换 AI 和 JS。"
 				}
-				return "输入表达式，按 Enter 运行。Shift + Enter 换行。"
+				return "Enter 运行，Shift + Enter 换行，Tab 补全，Ctrl + J 查看变量。"
 			}).Style(muted, s.FontSize(13))
 		})
 	}
 	ui.Row().Style(s.Width(s.Fill), s.Padding(18, 0, 70, 0), s.Align(s.Start), s.Gap(10)).Children(func() {
 		mode := ui.ButtonBase().KeepFocus().Label("切换 AI 和 JS").OnClick(func() { p.toggleMode(); a.c.Post(a.focus) }).Style(s.Width(90), s.Shrink(0))
-		mode.Disabled(func() bool { return p.model.Get() == "" })
+		mode.DimDisabled(false).Disabled(func() bool { return p.model.Get() == "" })
 		mode.Children(func() {
 			ui.Text(func() string {
 				if p.ai.Get() {
@@ -152,6 +161,10 @@ func (a *workspace) prompt(p *sheet, r *row) {
 						Placeholder: "1 + 2",
 					}
 					p.editors[p.draft] = st
+					// The inspector can insert a reference before the first JS mount.
+					if end := p.draft.Len(); end > 0 {
+						st.Select(end, end)
+					}
 				}
 				if k.ai {
 					st.NoAutoClose = true
@@ -160,17 +173,34 @@ func (a *workspace) prompt(p *sheet, r *row) {
 					st.Font.Family = ui.Untrack(a.c.Theme).Font
 				}
 				st.Font.Size = float32(font)
+				var checkCompletion func(editor.InputEvent) (bool, bool)
+				if !k.ai {
+					checkCompletion = a.hookCompletion(p, st)
+				}
 				st.OnInput = func(ev editor.InputEvent) bool {
 					if ev.Kind == editor.InputKeyDown || ev.Kind == editor.InputText || ev.Kind == editor.InputCommand {
 						a.revealCaret(p, st)
 					}
 					if ev.Kind != editor.InputKeyDown {
+						if checkCompletion != nil && (ev.Kind == editor.InputCommand || ev.Kind == editor.InputText) {
+							checkCompletion(ev)
+						}
 						return false
 					}
 					if st.Composing() {
 						return ev.Mods == ui.Cmd && (ev.Key == ui.KeyEnter || ev.Key == ui.KeySlash)
 					}
+					if checkCompletion != nil {
+						if take, handled := checkCompletion(ev); handled {
+							return take
+						}
+					}
 					switch {
+					case ev.Key == ui.KeyJ && ev.Mods == ui.Cmd:
+						if !ev.Repeat {
+							a.openInspector()
+						}
+						return true
 					case ev.Key == ui.KeySlash && ev.Mods == ui.Cmd:
 						if !ev.Repeat {
 							p.toggleMode()

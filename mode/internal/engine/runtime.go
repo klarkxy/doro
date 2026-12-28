@@ -243,6 +243,7 @@ type Runtime struct {
 	restoreSlotFn    *moejs.Object
 	recordResultFn   *moejs.Object
 	lastResultRef    string // loop-only, survives deletion of the latest _n
+	recentBindings   []resultBinding
 	autoUnderscoreFn *moejs.Object
 	recordErrorFn    *moejs.Object
 	listHistoryFn    *moejs.Object
@@ -284,7 +285,8 @@ type Runtime struct {
 	modDocs        map[*moejs.Object]moduleDoc
 
 	// Only initial, trusted bootstraps can publish shortcut identities.
-	bootstrapGlobals map[string]*moejs.Object
+	bootstrapGlobals  map[string]*moejs.Object
+	inspectionGlobals map[string]inspectionGlobal
 
 	unavailableCaps     map[string]string
 	unavailableCapsList []UnavailableCapability
@@ -477,10 +479,15 @@ const slotBootstrapJS = `(function(takePendingErr, subscribeTracked, resolveProm
     install(name, slot);
     slots[name] = slot;
   }
-  function listSlots() {
+  function listSlots(liveLimit) {
     const out = createObj(null);
     let n = 0;
     for (const k in slots) {
+      if (liveLimit) {
+        if (n >= liveLimit) break;
+        const desc = getOwnDesc(windowGlobal, k);
+        if (!desc || !hasOwn(desc, "get") || desc.get !== slots[k].getter) continue;
+      }
       const item = createObj(null);
       item.name = k;
       item.isConst = slots[k].isConst;
@@ -889,6 +896,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		r.modLoader = newModuleLoader(r, opts.Modules, opts.ModuleLimits, precomputedAvailable)
 		_ = defineGlobalProp(realm, "require", r.modLoader.makeRequireFunc(vm, nil))
 		r.installBuiltins(vm)
+		r.captureInspectionGlobals(vm)
 
 		// Register Runtime's internal JS roots for MemoryLimit live measurements,
 		// and reset bootstrap allocation so initial setup does not consume user budget.
@@ -1498,6 +1506,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 					} else if !v.IsHole() && (r.noResSym.IsUndefined() || !sameValue(v, r.noResSym)) {
 						out.res.ResultRef = r.recordTurnResultOnLoop(vm, seq, v)
 						r.lastResultRef = out.res.ResultRef
+						r.trackResult(out.res.ResultRef, v)
 					}
 				}
 				if out.err == nil && r.samplePreviews {
@@ -1546,6 +1555,7 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 				}
 				if opts.Internal && r.LastTurnSeq() == 0 {
 					r.captureGlobalHelp(vm)
+					r.captureInspectionGlobals(vm)
 				}
 				var res ExecResult
 				_, _ = r.loop.runBracketed(func() error {

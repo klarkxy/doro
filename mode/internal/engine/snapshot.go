@@ -128,7 +128,7 @@ func (r *Runtime) inspectBindingsOnLoop(vm *moejs.Runtime, opts SnapshotOptions)
 		if r.closed.Load() || r.loop.IsClosing() {
 			return nil, ErrRuntimeClosed
 		}
-		snap := r.snapshotSlotOnLoop(vm, s, opts, &totalUsed)
+		snap := r.snapshotSlotOnLoop(context.Background(), vm, s, opts, &totalUsed, nil, nil)
 		out = append(out, snap)
 	}
 	return out, nil
@@ -182,7 +182,7 @@ func (r *Runtime) snapshotTypeSummary(vm *moejs.Runtime, v moejs.Value) string {
 	}
 }
 
-func (r *Runtime) snapshotSlotOnLoop(vm *moejs.Runtime, s slotEntry, opts SnapshotOptions, totalUsed *int) BindingSnapshot {
+func (r *Runtime) snapshotSlotOnLoop(ctx context.Context, vm *moejs.Runtime, s slotEntry, opts SnapshotOptions, totalUsed *int, previews map[string][]byte, remainingKeys *int) BindingSnapshot {
 	base := BindingSnapshot{
 		Name:        s.name,
 		IsConst:     s.isConst,
@@ -211,13 +211,16 @@ func (r *Runtime) snapshotSlotOnLoop(vm *moejs.Runtime, s slotEntry, opts Snapsh
 	}
 
 	st := &snapshotConvertState{
-		rt:       r,
-		vm:       vm,
-		maxBytes: min(varBudget, remaining),
-		varCap:   varBudget,
-		totalCap: remaining,
-		maxDepth: maxDepth,
-		visiting: make(map[*moejs.Object]struct{}),
+		ctx:           ctx,
+		live:          previews != nil,
+		remainingKeys: remainingKeys,
+		rt:            r,
+		vm:            vm,
+		maxBytes:      min(varBudget, remaining),
+		varCap:        varBudget,
+		totalCap:      remaining,
+		maxDepth:      maxDepth,
+		visiting:      make(map[*moejs.Object]struct{}),
 	}
 	goVal, reason := st.convert(s.value, 0)
 	if reason != "" {
@@ -241,20 +244,38 @@ func (r *Runtime) snapshotSlotOnLoop(vm *moejs.Runtime, s slotEntry, opts Snapsh
 	}
 	*totalUsed += len(encoded)
 	base.SizeBytes = len(encoded)
+	if st.preview != "" {
+		base.UnarchivedReason = st.preview
+		previews[s.name] = encoded
+		return base
+	}
 	base.Restorable = true
 	base.ValueJSON = encoded
 	return base
 }
 
 type snapshotConvertState struct {
-	rt        *Runtime
-	vm        *moejs.Runtime
-	maxBytes  int
-	varCap    int
-	totalCap  int
-	maxDepth  int
-	usedBytes int
-	visiting  map[*moejs.Object]struct{}
+	ctx           context.Context
+	live          bool
+	remainingKeys *int
+	preview       string
+	rt            *Runtime
+	vm            *moejs.Runtime
+	maxBytes      int
+	varCap        int
+	totalCap      int
+	maxDepth      int
+	usedBytes     int
+	visiting      map[*moejs.Object]struct{}
+}
+
+func (s *snapshotConvertState) chargeKeys(n int) bool {
+	if s.ctx.Err() != nil || n > *s.remainingKeys {
+		*s.remainingKeys = 0
+		return false
+	}
+	*s.remainingKeys -= n
+	return true
 }
 
 func (s *snapshotConvertState) addBytes(n int) string {
@@ -269,6 +290,9 @@ func (s *snapshotConvertState) addBytes(n int) string {
 }
 
 func (s *snapshotConvertState) convert(v moejs.Value, depth int) (any, string) {
+	if s.ctx != nil && s.ctx.Err() != nil {
+		return nil, "canceled"
+	}
 	switch v.Type() {
 	case moejsengine.TypeUndefined, moejsengine.TypeHole:
 		return nil, "undefined"
@@ -371,7 +395,7 @@ func (s *snapshotConvertState) convertObject(obj *moejs.Object, depth int) (any,
 	switch obj.Class() {
 	case moejsengine.ClassArray:
 		if _, seen := s.visiting[obj]; seen {
-			return nil, "circular_reference"
+			return s.circular()
 		}
 		rawLen, ok := s.rt.safeArrayLength(s.vm, obj)
 		if !ok {
@@ -393,6 +417,9 @@ func (s *snapshotConvertState) convertObject(obj *moejs.Object, depth int) (any,
 		n := int(rawLen)
 		arr := make([]any, 0, min(n, 64))
 		for i := range n {
+			if s.live && !s.chargeKeys(1) {
+				return nil, "inspection_budget"
+			}
 			if i > 0 {
 				if r := s.addBytes(1); r != "" {
 					return nil, r
@@ -403,6 +430,15 @@ func (s *snapshotConvertState) convertObject(obj *moejs.Object, depth int) (any,
 				return nil, "inspect_error"
 			}
 			if !info.exists {
+				if s.live {
+					s.preview = "sparse_array"
+					const hole = "[Empty]"
+					if r := s.addBytes(len(hole) + 2); r != "" {
+						return nil, r
+					}
+					arr = append(arr, hole)
+					continue
+				}
 				if r := s.addBytes(4); r != "" {
 					return nil, r
 				}
@@ -425,7 +461,7 @@ func (s *snapshotConvertState) convertObject(obj *moejs.Object, depth int) (any,
 			return nil, "non_json_object"
 		}
 		if _, seen := s.visiting[obj]; seen {
-			return nil, "circular_reference"
+			return s.circular()
 		}
 		if r := s.addBytes(2); r != "" {
 			return nil, r
@@ -437,7 +473,13 @@ func (s *snapshotConvertState) convertObject(obj *moejs.Object, depth int) (any,
 		// Bound own-key materialization by a hard inspection cap so objects with many
 		// non-enumerable keys still inspect accurately while huge adversarial objects
 		// cannot stall the EventLoop or cause unbounded allocations.
-		names, total, ok := s.rt.readOwnPropKeys(s.vm, obj, maxInspectOwnKeys, false)
+		if s.live && *s.remainingKeys <= 0 {
+			return nil, "inspection_budget"
+		}
+		names, total, ok := s.rt.readOwnPropKeys(s.vm, obj, maxInspectOwnKeys, false, s)
+		if !ok && s.live && *s.remainingKeys <= 0 {
+			return nil, "inspection_budget"
+		}
 		if !ok {
 			return nil, "inspect_error"
 		}
@@ -449,6 +491,9 @@ func (s *snapshotConvertState) convertObject(obj *moejs.Object, depth int) (any,
 		out := make(map[string]any, min(len(names), 64))
 		written := 0
 		for _, key := range names {
+			if s.live && s.ctx.Err() != nil {
+				return nil, "canceled"
+			}
 			k := key.name
 			info := s.rt.safeOwnPropDescKey(realm.KeyFromString(key.raw), obj)
 			if info.enumerable && hasLoneSurrogate(key.raw, k) {
@@ -485,6 +530,12 @@ func (s *snapshotConvertState) convertObject(obj *moejs.Object, depth int) (any,
 		return out, ""
 
 	default:
+		if s.live && depth == 0 {
+			if sample, ok := s.previewObject(obj); ok {
+				s.preview = "non_json_object"
+				return sample, ""
+			}
+		}
 		return nil, "non_json_object"
 	}
 }

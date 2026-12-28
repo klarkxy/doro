@@ -32,6 +32,9 @@ type SubmitRequest struct {
 
 // SubmitOutcome reports the backend outcome of a single submitted turn.
 type SubmitOutcome struct {
+	// Execution names the VM that produced this turn's numbered results.
+	// Compare with the post-turn session and generation before reusing them.
+	Execution  VMIdentity
 	Submission SubmissionID
 	// Pair SessionID with VMGeneration to identify live references. A
 	// recreated host session under the same name can start at generation 1.
@@ -43,6 +46,19 @@ type SubmitOutcome struct {
 	Exit          bool
 	ExitCode      int
 	SessionClosed bool
+}
+
+// VMIdentity distinguishes generations and recreated logical sessions.
+type VMIdentity struct {
+	SessionID  string
+	Generation int
+}
+
+// ResultsLive reports whether this turn's numbered results still belong
+// to the active VM. It does not tell whether the turn bound any result.
+func (o SubmitOutcome) ResultsLive() bool {
+	return !o.SessionClosed && !o.Exit && o.Execution.SessionID != "" &&
+		o.Execution.SessionID == o.SessionID && o.Execution.Generation == o.VMGeneration
 }
 
 // WindowBackend is the narrow bridge between an interactive frontend and

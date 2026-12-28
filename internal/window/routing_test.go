@@ -330,3 +330,65 @@ func TestNewSubmissionDoesNotInheritTool(t *testing.T) {
 		t.Fatalf("ask=%+v out=%+v err=%v", ask, out, err)
 	}
 }
+
+func TestResultVMAndHostClose(t *testing.T) {
+	key := host.SessionKey{Name: "live"}
+	b := NewHostBridge(key, mode.Options{})
+	mgr, err := host.NewManager(host.Config{DisableReaper: true, VMFactory: b.VMFactory()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	if _, err = mgr.Acquire(t.Context(), key, host.AcquireOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	w, err := New(Config{HostBridge: b, HostSessionControl: mgr.SessionControl(key)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	run := func(code string) console.SubmitOutcome {
+		t.Helper()
+		out, err := w.Submit(t.Context(), console.SubmitRequest{Code: code}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	reset := run("session.reset(); 42")
+	if reset.Execution.Generation != 1 || reset.VMGeneration != 2 || reset.ResultsLive() {
+		t.Fatalf("reset %+v", reset)
+	}
+	live := run("42")
+	if !live.ResultsLive() || live.Execution.Generation != 2 {
+		t.Fatalf("live %+v", live)
+	}
+	closed := run("session.close()")
+	if closed.SessionID != live.SessionID || closed.VMGeneration != 2 || !closed.SessionClosed || closed.ResultsLive() {
+		t.Fatalf("close %+v", closed)
+	}
+}
+
+func TestDirectSubmitReusingPreviousPromptContext(t *testing.T) {
+	var saved context.Context
+	var second UserAskRequest
+	w, err := New(Config{UserAsker: func(ctx context.Context, r UserAskRequest) (UserAskReply, error) {
+		if saved == nil {
+			saved = context.WithoutCancel(ctx)
+		} else {
+			second = r
+		}
+		return UserAskReply{DirectValue: 42, HasDirectValue: true}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if _, err = w.Submit(t.Context(), console.SubmitRequest{Actor: "doro", Code: "await user.ask('a')"}, nil); err != nil || saved == nil {
+		t.Fatalf("first: %v", err)
+	}
+	result, err := w.Session().Submit(saved, mode.Request{Actor: "doro", Code: "await user.ask('b')"})
+	if err != nil || second.Question != "b" || second.ToolCallID != "" || second.Submission.Number != 0 {
+		t.Fatalf("second: %+v %+v %v", second, result, err)
+	}
+}

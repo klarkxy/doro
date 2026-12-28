@@ -1,0 +1,80 @@
+package main
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/ELY-Open-Source/CrychicUI/icon"
+	"github.com/egoist/mygo/ui"
+)
+
+// Only trusted desktop code supplies a render function. A plugin will
+// contribute a validated description, never an executable Go callback.
+type panel struct {
+	id, title, glyph string
+	render           func()
+}
+
+// Register and remove on the UI thread. Switching panels disposes the old
+// subtree through DynamicOn. An old remover can't remove a new registration.
+func (a *workspace) registerPanel(p *panel) (func(), error) {
+	if p == nil || strings.TrimSpace(p.id) == "" || strings.TrimSpace(p.title) == "" || p.render == nil || !slices.Contains(icon.Names(), p.glyph) {
+		return nil, fmt.Errorf("invalid panel")
+	}
+	for _, v := range a.panels.Peek() {
+		if v.id == p.id {
+			return nil, fmt.Errorf("duplicate view %s", p.id)
+		}
+	}
+	a.panels.Set(append(slices.Clone(a.panels.Peek()), p))
+	removed := false
+	return func() {
+		if removed {
+			return
+		}
+		removed = true
+		if a.panel.Peek() == p {
+			a.panel.Set(nil)
+		}
+		// Disposing the old view can itself unregister more views.
+		list := a.panels.Peek()
+		i := slices.Index(list, p)
+		if i < 0 {
+			return
+		}
+		a.panels.Set(slices.Delete(slices.Clone(list), i, i+1))
+	}, nil
+}
+
+func (a *workspace) panelButtons() {
+	ui.For(a.panels, func(p *panel) string { return p.id }, func(p *panel) {
+		action(p.glyph, p.title, "", func() {
+			if a.panel.Peek() == p {
+				a.toggleRight()
+				return
+			}
+			a.panel.Set(p)
+			if a.narrow() {
+				a.drawer.Set(false)
+				a.inspector.Set(true)
+			} else {
+				a.right.Set(true)
+			}
+		})
+	})
+}
+
+func (a *workspace) showDetails() {
+	if a.panel.Peek() != nil {
+		a.panel.Set(nil)
+		if a.narrow() {
+			a.drawer.Set(false)
+			a.inspector.Set(true)
+		} else {
+			a.right.Set(true)
+		}
+		return
+	}
+	a.toggleRight()
+}

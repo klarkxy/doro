@@ -1,0 +1,200 @@
+package main
+
+import (
+	"strings"
+
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
+
+	"github.com/klarkxy/doro/internal/console"
+)
+
+// The prompt occupies a normal row. It disappears while a turn is running.
+// CrychicUI's VirtualList wraps ui.List in a fixed-height container and doesn't
+// expose FollowEnd, HoldPlace or ScrollToEnd. Keep those controls here.
+func (a *workspace) document(p *sheet) {
+	ui.Column().Selectable().Style(flex, s.Width(s.Fill)).Hidden(func() bool { return a.current.Get() != p.id }).Children(func() {
+		p.list = ui.List(p.rows, func(r *row) int { return r.id }, func(r *row, _ ui.ListRow) {
+			ui.Column().Style(s.Width(s.Fill), s.Padding(0, 18)).Children(func() {
+				switch r.kind {
+				case "prompt":
+					a.prompt(p, r)
+				case "busy":
+					ui.Text("运行中…").Style(muted, s.Padding(8, 100))
+				default:
+					a.line(p, r)
+				}
+			})
+		}).Label("交互记录").FollowEnd().EstimatedRowHeight(52).
+			RowStyle(s.Of(s.Padding(0), s.Background(surface))).
+			Style(flex, s.Width(s.Fill), s.Background(surface), s.BorderWidth(0), s.Radius(0))
+	})
+	ui.OnCleanup(func() { p.list = nil; p.field = ui.Element{} })
+}
+
+func (a *workspace) line(p *sheet, r *row) {
+	color := quiet
+	pad := float32(4)
+	if r.kind == "input" {
+		pad = 18
+		color = ink
+	}
+	if r.kind == "result" {
+		color = pink
+	}
+	if r.kind == "error" {
+		color = s.Palette.Danger
+	}
+	ui.Row().Style(s.Width(s.Fill), s.Padding(pad, 0, 5, 0), s.Align(s.Start), s.Gap(10)).Children(func() {
+		caption := r.caption
+		if r.kind == "input" {
+			caption += "  JS ›"
+		}
+		ui.Text(func() string {
+			if r.expired(p) {
+				return "历史"
+			}
+			return caption
+		}).Style(s.Width(90), s.Shrink(0), s.Font(mono), s.FontSize(14), s.LineHeight(1.6), s.FontWeight(s.Semibold), s.TextColor(color), s.TextAlign(s.End))
+		text := ui.Text(func() string { return r.display(p) }).Style(s.Grow(1), s.MinWidth(0), s.Font(mono), s.LineHeight(1.5), s.FontSize(func() float32 { return float32(a.font.Get()) }))
+		if r.kind == "error" || r.kind == "log" || r.kind == "note" {
+			text.Style(s.TextColor(color))
+		}
+		if r.kind == "input" {
+			action("pencil-line", "复制到提示符", "", func() {
+				if p.run.Peek() != nil || p.ended.Peek() {
+					return
+				}
+				old := p.draft.String()
+				if old != "" {
+					old += "\n"
+				}
+				p.draft.Set(old + r.text)
+				p.pos = len(p.history)
+				if st := p.editors[p.draft]; st != nil {
+					st.Select(p.draft.Len(), p.draft.Len())
+				}
+				a.bottom()
+			})
+		} else {
+			action("copy", "复制输出", "", func() { a.c.WriteClipboard(r.display(p)) })
+		}
+	})
+}
+
+func (a *workspace) prompt(p *sheet, r *row) {
+	if r.id == 1 {
+		ui.Column().Style(s.Padding(28, 10, 7, 24), s.Gap(6)).Children(func() {
+			ui.Text("JavaScript").Style(s.FontWeight(s.Semibold), s.FontSize(19))
+			ui.Text("输入表达式，按 Enter 运行。Shift + Enter 换行。").Style(muted, s.FontSize(13))
+		})
+	}
+	ui.Row().Style(s.Width(s.Fill), s.Padding(18, 0, 70, 0), s.Align(s.Start), s.Gap(10)).Children(func() {
+		ui.Text("user  JS ›").Style(s.Width(90), s.Shrink(0), s.Font(mono), s.FontSize(14), s.LineHeight(1.6), s.TextAlign(s.End), s.FontWeight(s.Bold), s.TextColor(pink))
+		ui.Column().Style(flex).Children(func() {
+			ui.DynamicOn(a.font.Get, func(font int) {
+				// The full CrychicUI CodeEditor always adds a status bar and
+				// fixed height. Use the same editor engine with FitContent.
+				st := p.editors[p.draft]
+				if st == nil {
+					st = &editor.State{
+						Buffer: p.draft, Label: "JavaScript 输入", Font: editor.Font{Size: float32(font)},
+						LineNumbers: editor.LineNumbersOff, FitContent: true, SoftWrap: true,
+						GutterPadding: -1, NoStickyScroll: true, NoIndentGuides: true, NoActiveLine: true, NoFolding: true,
+						Placeholder: "1 + 2",
+					}
+					p.editors[p.draft] = st
+				}
+				st.Font.Size = float32(font)
+				st.OnInput = func(ev editor.InputEvent) bool {
+					if ev.Kind == editor.InputKeyDown || ev.Kind == editor.InputText || ev.Kind == editor.InputCommand {
+						a.revealCaret(p, st)
+					}
+					if ev.Kind != editor.InputKeyDown {
+						return false
+					}
+					if st.Composing() {
+						return ev.Mods == ui.Cmd && (ev.Key == ui.KeyEnter || ev.Key == ui.KeySlash)
+					}
+					switch {
+					case ev.Key == ui.KeyEnd && ev.Mods == ui.Cmd:
+						a.bottom()
+						return true
+					case ev.Key == ui.KeyEnter && (ev.Mods == 0 || ev.Mods == ui.Cmd):
+						if ev.Repeat {
+							return true
+						}
+						if ev.Mods == 0 && console.IsIncompleteJS(p.draft.String()) {
+							return false
+						}
+						a.submit(p)
+						return true
+					case ev.Key == ui.KeyC && ev.Mods == ui.Cmd && st.SelectedText() == "":
+						p.draft.Reset("")
+						p.pos = len(p.history)
+						return true
+					case ev.Mods == 0 && (ev.Key == ui.KeyUp || ev.Key == ui.KeyDown) && st.SelectedText() == "":
+						if len(st.Selections()) != 1 {
+							return false
+						}
+						caret, ok := st.Rect(st.Cursor())
+						edge := 0
+						if ev.Key == ui.KeyDown {
+							edge = p.draft.Len()
+						}
+						limit, shown := st.Rect(edge)
+						// Delegate to the editor between visual rows, even on
+						// a single logical line wrapped across the viewport.
+						if !ok || !shown || caret.Y != limit.Y {
+							return false
+						}
+						if ev.Key == ui.KeyUp && p.pos > 0 {
+							p.recall(-1)
+						} else if ev.Key == ui.KeyDown && p.pos < len(p.history) {
+							p.recall(1)
+						} else {
+							return false
+						}
+						st.Select(p.draft.Len(), p.draft.Len())
+						return true
+					}
+					return false
+				}
+				p.field = editor.View(st).Style(s.Width(s.Fill), s.MinHeight(26))
+				if !a.drawer.Peek() && !a.inspector.Peek() {
+					if a.current.Peek() == p.id {
+						p.field.AutoFocus(ui.FocusOptions{PreventScroll: true})
+					}
+				}
+			})
+		})
+		action("play", "运行代码", "", func() {
+			if strings.TrimSpace(p.draft.String()) != "" {
+				a.submit(p)
+			}
+		}).KeepFocus().Disabled(func() bool { st := p.editors[p.draft]; return st != nil && st.Composing() }).Style(s.TextColor(pink))
+	})
+}
+
+// Only a user edit or a movement key requests a reveal. Scrolling through
+// the transcript or receiving output must leave the reader's place alone.
+func (a *workspace) revealCaret(p *sheet, st *editor.State) {
+	a.c.Post(func() {
+		if a.closed.Load() || a.current.Peek() != p.id || p.run.Peek() != nil || p.list == nil ||
+			!p.field.Valid() || p.editors[p.draft] != st || !st.Focused() {
+			return
+		}
+		caret, ok := st.Rect(st.Cursor())
+		if !ok {
+			return
+		}
+		viewport := p.list.Bounds()
+		y := p.field.Bounds().Y + caret.Y
+		if y < viewport.Y {
+			p.list.ScrollBy(y - viewport.Y - 6)
+		} else if y+caret.H > viewport.Y+viewport.H {
+			p.list.ScrollBy(y + caret.H - viewport.Y - viewport.H + 6)
+		}
+	})
+}

@@ -107,15 +107,7 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 					// A direct Session.Submit has no window cancel function.
 					// Its root TurnEventEnd takes w.mu before releasing the
 					// slot, so it cannot be replaced between check and signal.
-					w.mu.RLock()
-					current := w.sess
-					if b := w.cfg.HostBridge; b != nil {
-						current = b.CurrentSession()
-					}
-					if current == sess && floorCtx.Err() == nil {
-						sess.InterruptAll()
-					}
-					w.mu.RUnlock()
+					w.interruptDirect(floorCtx, sess)
 				}
 				// Cancellation of the outer evaluation can reach async host
 				// calls later. Cancel this Agent before releasing the user
@@ -149,15 +141,13 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 
 		// Recheck after classification, JS evaluation and any slow event
 		// observer. Do not let the owner turn change while committing a record.
-		appendCurrent := func(turns ...PublicTurn) bool {
+		appendCurrent := func(turn PublicTurn) bool {
 			w.activeMu.RLock()
 			defer w.activeMu.RUnlock()
 			if floorCtx.Err() != nil || (submission.Number != 0 && submission.Number != w.activeSubmitID) {
 				return false
 			}
-			for _, turn := range turns {
-				w.record.Append(turn)
-			}
+			w.record.Append(turn)
 			return true
 		}
 
@@ -232,7 +222,11 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 			}
 			w.activeMu.Unlock()
 		}
-		if !valid() {
+		// An expired answer that never entered JS must leave no trace.
+		// Once admitted, the evaluation has a reserved sequence and may
+		// have changed state or drained pending logs even on cancellation.
+		if !valid() && res.TurnSeq == 0 && len(res.BackgroundLogs) == 0 && !res.BackgroundLogsTruncated &&
+			res.BackgroundLogsDropped == 0 && len(res.BackgroundSourceWarnings) == 0 && res.BackgroundSourceWarningsDropped == 0 {
 			return nil, context.Canceled
 		}
 
@@ -281,13 +275,16 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 			Error:          toolErr,
 		}
 		// The VM has drained these logs. Commit them before calling a
-		// potentially blocking consumer, with the same ownership check.
+		// potentially blocking consumer. Detached observers must not receive them.
 		batch := []PublicTurn{completed}
 		if len(res.BackgroundLogs) > 0 || res.BackgroundLogsTruncated || res.BackgroundLogsDropped > 0 {
 			batch = append(batch, PublicTurn{Actor: u.Name(), FloorDepth: depth, IsHuman: true, Status: mode.StatusCompleted,
 				Logs: res.BackgroundLogs, LogsTruncated: res.BackgroundLogsTruncated, LogsDropped: res.BackgroundLogsDropped, BackgroundLogs: true})
 		}
-		if !appendCurrent(batch...) {
+		for _, turn := range batch {
+			w.record.Append(turn)
+		}
+		if !valid() {
 			return nil, context.Canceled
 		}
 		if emit != nil && valid() {
@@ -372,4 +369,26 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		timer.Stop()
 	}
 	return value, err
+}
+
+// Match HostBridge.attachWindow's bridge-before-window lock order.
+// onTurnEvent cannot release the old root while the interrupt is delivered.
+func (w *Window) interruptDirect(ctx context.Context, sess *mode.Session) {
+	b := w.cfg.HostBridge
+	if b != nil {
+		b.mu.RLock()
+		defer b.mu.RUnlock()
+	}
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	current := w.sess
+	if b != nil {
+		if b.win != w {
+			return
+		}
+		current = b.sess
+	}
+	if !w.closed && current == sess && ctx.Err() == nil {
+		sess.InterruptAll()
+	}
 }

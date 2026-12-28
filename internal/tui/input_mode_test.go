@@ -11,6 +11,7 @@ import (
 	"github.com/nyaosorg/go-readline-ny/keys"
 	"github.com/nyaosorg/go-ttyadapter/auto"
 
+	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -36,15 +37,15 @@ func TestAIInputIsOnlyJSComments(t *testing.T) {
 			t.Errorf("prepare(%q) = %q, want %q", tc.text, code, tc.code)
 		}
 		if tc.code == "" {
-			if cls.Kind != InputEmpty {
+			if cls.Kind != console.InputEmpty {
 				t.Errorf("blank input classified as %v", cls)
 			}
 			continue
 		}
-		if cls.Kind != InputCommentOnly || cls.CommentText != tc.text || ClassifyInput(code).Kind != InputCommentOnly {
+		if cls.Kind != console.InputCommentOnly || cls.CommentText != tc.text || console.ClassifyInput(code).Kind != console.InputCommentOnly {
 			t.Errorf("lost question or executable code: %q => %q, %+v", tc.text, code, cls)
 		}
-		// Exercise the real JS parser too. ClassifyInput alone cannot prove
+		// Exercise the real JS parser too. console.ClassifyInput alone cannot prove
 		// that CR and Unicode line separators cannot escape a line comment.
 		res, err := sess.Submit(t.Context(), mode.Request{Code: code + "\n'after'"})
 		if err != nil || res.Error != nil || res.Value != "after" {
@@ -142,7 +143,7 @@ func TestInputModeWrappedEditorHistory(t *testing.T) {
 				t.Fatalf("AI recall = %q, %+v, %v", got, cls, err)
 			}
 			code, cls, err := ui.readSubmission(t.Context(), 0)
-			if err != nil || code != "40 + 2" || cls.Kind != InputCode || len(pilot.Text) != 0 {
+			if err != nil || code != "40 + 2" || cls.Kind != console.InputCode || len(pilot.Text) != 0 {
 				t.Fatalf("JS recall = %q, %+v, %v, remaining %q", code, cls, err, pilot.Text)
 			}
 			if got := ed.History(); !slices.Equal(got, []string{"40 + 2", "40 + 2"}) {
@@ -276,7 +277,7 @@ func TestInputModeIsWindowLocalAndIgnoresSecrets(t *testing.T) {
 	second := New(cfg)
 	defer second.Close()
 	code, cls, err := second.readSubmission(t.Context(), 0)
-	if err != nil || code != "2 + 2" || cls.Kind != InputCode {
+	if err != nil || code != "2 + 2" || cls.Kind != console.InputCode {
 		t.Fatalf("second window: code=%q classification=%+v err=%v", code, cls, err)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/llm"
@@ -206,10 +207,10 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	plain := !interactive
 	color := !plain && !noColor
 
-	// Single shared *tui.Renderer passed to BOTH *window.Window and *tui.TUI so
+	// Single shared *console.Renderer passed to BOTH *window.Window and *tui.TUI so
 	// `session.set({ fold, result_fold, agent_code_fold, color })` updates both
 	// terminal scrollback and Agent context identically.
-	sharedRenderer := tui.NewRenderer(a.stdout(), tui.RenderConfig{
+	sharedRenderer := console.NewRenderer(a.stdout(), console.RenderConfig{
 		Color:      color,
 		HumanActor: "user",
 	})
@@ -224,7 +225,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 			return window.UserAskReply{}, err
 		}
 		reply := window.UserAskReply{RawInput: raw, EvaluateAsJS: true}
-		if cls.Kind == tui.InputCommentOnly {
+		if cls.Kind == console.InputCommentOnly {
 			reply.CommentText = &cls.CommentText
 		}
 		return reply, nil
@@ -244,7 +245,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 				question := fmt.Sprintf("Allow run_code? [y/N]\n%s", strings.TrimSpace(req.Code))
 				ans, err := ui.PromptConfirmation(pCtx, question)
 				if err != nil {
-					if errors.Is(err, tui.ErrInterrupted) || errors.Is(err, context.Canceled) {
+					if errors.Is(err, console.ErrInterrupted) || errors.Is(err, context.Canceled) {
 						return agent.PermissionReply{Decision: agent.PermissionDeny, Reason: "interrupted"}, err
 					}
 					return agent.PermissionReply{Decision: agent.PermissionDeny, Reason: err.Error()}, nil
@@ -374,7 +375,7 @@ type cliWindowBackend struct {
 	debugRec          *debuglog.Recorder
 }
 
-func (b *cliWindowBackend) Submit(ctx context.Context, req tui.SubmitRequest, emit func(tui.WindowEvent) error) (tui.SubmitOutcome, error) {
+func (b *cliWindowBackend) Submit(ctx context.Context, req console.SubmitRequest, emit func(console.WindowEvent) error) (console.SubmitOutcome, error) {
 	submitCtx := ctx
 	var cancel context.CancelFunc
 	if b.applyHumanTimeout && b.turnTimeout > 0 {
@@ -395,9 +396,9 @@ func (b *cliWindowBackend) Submit(ctx context.Context, req tui.SubmitRequest, em
 			callStartAt = make(map[string]time.Time)
 			pendingBG   = make(map[int]*agent.BackgroundLogsEvent)
 		)
-		wrappedEmit = func(ev tui.WindowEvent) error {
+		wrappedEmit = func(ev console.WindowEvent) error {
 			switch ev.Type {
-			case tui.EventToolCallStart:
+			case console.EventToolCallStart:
 				if ev.ToolCall != nil && ev.ToolCall.CallID != "" {
 					recMu.Lock()
 					cp := *ev.ToolCall
@@ -405,14 +406,14 @@ func (b *cliWindowBackend) Submit(ctx context.Context, req tui.SubmitRequest, em
 					callStartAt[cp.CallID] = time.Now()
 					recMu.Unlock()
 				}
-			case tui.EventBackgroundLogs:
+			case console.EventBackgroundLogs:
 				if ev.BackgroundLogs != nil {
 					recMu.Lock()
 					cp := *ev.BackgroundLogs
 					pendingBG[ev.FloorDepth] = &cp
 					recMu.Unlock()
 				}
-			case tui.EventToolCallResult:
+			case console.EventToolCallResult:
 				if tr := ev.ToolResult; tr != nil {
 					recMu.Lock()
 					tc := callStarts[tr.CallID]
@@ -505,7 +506,7 @@ func buildPrintModeWindowRunner(
 ) (*window.Window, *printModeWindowRunner, error) {
 	var asker = window.UnattendedUserAsker("-p")
 	if jsonMode && emitJSON != nil {
-		asker = window.JSONEventUserAsker(func(ev tui.WindowEvent) error {
+		asker = window.JSONEventUserAsker(func(ev console.WindowEvent) error {
 			return emitJSON(ev)
 		}, nil)
 	}

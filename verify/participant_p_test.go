@@ -12,9 +12,9 @@ import (
 
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/cli"
+	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/preset"
-	"github.com/klarkxy/doro/internal/tui"
 	"github.com/klarkxy/doro/internal/window"
 	"github.com/klarkxy/doro/mode"
 	"github.com/klarkxy/doro/verify/attribution"
@@ -63,11 +63,11 @@ func pRecordL1(
 	})
 }
 
-func pWindowEventsToSummaries(evs []tui.WindowEvent) []evidence.EventSummary {
+func pWindowEventsToSummaries(evs []console.WindowEvent) []evidence.EventSummary {
 	out := make([]evidence.EventSummary, 0, len(evs))
 	for _, ev := range evs {
 		detail := ev.Actor
-		if ev.Type == tui.EventThinkingDelta {
+		if ev.Type == console.EventThinkingDelta {
 			detail = ev.Thinking // SanitizeRecord must replace with [private_reasoning_omitted]
 		} else if ev.AskPrompt != nil {
 			detail = ev.AskPrompt.Question
@@ -149,7 +149,7 @@ func TestVerify_P01(t *testing.T) {
 				},
 			)
 
-			renderer := tui.NewRenderer(nil, tui.RenderConfig{Color: false, HumanActor: "user"})
+			renderer := console.NewRenderer(nil, console.RenderConfig{Color: false, HumanActor: "user"})
 			win, err := window.New(window.Config{
 				HumanActor: "user",
 				Renderer:   renderer,
@@ -163,16 +163,16 @@ func TestVerify_P01(t *testing.T) {
 			}
 			defer win.Close()
 
-			var allEvents []tui.WindowEvent
-			collect := func(ev tui.WindowEvent) error {
+			var allEvents []console.WindowEvent
+			collect := func(ev console.WindowEvent) error {
 				allEvents = append(allEvents, ev)
 				return nil
 			}
 
-			if _, err := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `session.set({ fold: 4 })`}, collect); err != nil {
+			if _, err := win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: `session.set({ fold: 4 })`}, collect); err != nil {
 				t.Fatalf("session.set fold: %v", err)
 			}
-			if _, err := win.Submit(context.Background(), tui.SubmitRequest{
+			if _, err := win.Submit(context.Background(), console.SubmitRequest{
 				Actor: "user",
 				Code:  `const bigLines = Array.from({ length: 12 }, (_, i) => "ROW_TOKEN_" + (i + 1) + "_VAL").join("\n"); bigLines`,
 			}, collect); err != nil {
@@ -186,13 +186,13 @@ func TestVerify_P01(t *testing.T) {
 			}
 			expectedFoldedResult = histBefore[1].FoldedResult
 
-			if _, err := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: "// count lines in bigLines"}, collect); err != nil {
+			if _, err := win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: "// count lines in bigLines"}, collect); err != nil {
 				t.Fatalf("ask 1: %v", err)
 			}
-			if _, err := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `const afterMark = 99; afterMark`}, collect); err != nil {
+			if _, err := win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: `const afterMark = 99; afterMark`}, collect); err != nil {
 				t.Fatalf("turn afterMark: %v", err)
 			}
-			if _, err := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: "// confirm incremental"}, collect); err != nil {
+			if _, err := win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: "// confirm incremental"}, collect); err != nil {
 				t.Fatalf("ask 2: %v", err)
 			}
 
@@ -224,7 +224,7 @@ func TestVerify_P01(t *testing.T) {
 
 			// Verify public non-thinking WindowEvents never contain private reasoning.
 			for _, ev := range allEvents {
-				if ev.Type == tui.EventThinkingDelta {
+				if ev.Type == console.EventThinkingDelta {
 					continue
 				}
 				raw, _ := json.Marshal(ev)
@@ -312,7 +312,7 @@ func TestVerify_P02(t *testing.T) {
 			defer win.Close()
 
 			// Step 1: Human creates live data.
-			if _, err := win.Submit(context.Background(), tui.SubmitRequest{
+			if _, err := win.Submit(context.Background(), console.SubmitRequest{
 				Actor: "user",
 				Code:  `const ledger = { items: [10, 20, 30], tax: 0.1 }; ledger.items.length`,
 			}, nil); err != nil {
@@ -321,11 +321,11 @@ func TestVerify_P02(t *testing.T) {
 
 			// Step 2: Agent processes human's data.
 			var ask1Stream strings.Builder
-			ask1Submit, err := win.Submit(context.Background(), tui.SubmitRequest{
+			ask1Submit, err := win.Submit(context.Background(), console.SubmitRequest{
 				Actor: "user",
 				Code:  `// compute subtotal and total into summary`,
-			}, func(ev tui.WindowEvent) error {
-				if ev.Type == tui.EventTextDelta {
+			}, func(ev console.WindowEvent) error {
+				if ev.Type == console.EventTextDelta {
 					ask1Stream.WriteString(ev.Text)
 				}
 				return nil
@@ -340,11 +340,11 @@ func TestVerify_P02(t *testing.T) {
 
 			// Step 3: Human edits live value and inspects Agent's `summary`.
 			var editRes any
-			if _, err := win.Submit(context.Background(), tui.SubmitRequest{
+			if _, err := win.Submit(context.Background(), console.SubmitRequest{
 				Actor: "user",
 				Code:  `ledger.items.push(40); ledger.tax = 0.2; ({ len: ledger.items.length, prevTotal: summary.total })`,
-			}, func(ev tui.WindowEvent) error {
-				if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+			}, func(ev console.WindowEvent) error {
+				if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
 					editRes = ev.ToolResult.Result
 				}
 				return nil
@@ -358,11 +358,11 @@ func TestVerify_P02(t *testing.T) {
 
 			// Step 4: Agent continues computing on the human-edited live value.
 			var ask2Stream strings.Builder
-			ask2Submit, err := win.Submit(context.Background(), tui.SubmitRequest{
+			ask2Submit, err := win.Submit(context.Background(), console.SubmitRequest{
 				Actor: "user",
 				Code:  `// recompute on edited ledger and compute delta`,
-			}, func(ev tui.WindowEvent) error {
-				if ev.Type == tui.EventTextDelta {
+			}, func(ev console.WindowEvent) error {
+				if ev.Type == console.EventTextDelta {
 					ask2Stream.WriteString(ev.Text)
 				}
 				return nil
@@ -377,11 +377,11 @@ func TestVerify_P02(t *testing.T) {
 
 			// Step 5: Human reads Agent's newly bound variables directly in live VM.
 			var finalCheck any
-			if _, err := win.Submit(context.Background(), tui.SubmitRequest{
+			if _, err := win.Submit(context.Background(), console.SubmitRequest{
 				Actor: "user",
 				Code:  `newTotal + delta`,
-			}, func(ev tui.WindowEvent) error {
-				if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+			}, func(ev console.WindowEvent) error {
+				if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
 					finalCheck = ev.ToolResult.Result
 				}
 				return nil
@@ -549,11 +549,11 @@ func TestVerify_P03(t *testing.T) {
 
 			// 1. Direct human self-ask (`user -> user.ask`) must be rejected with ErrAskCycle.
 			var userSelfErr any
-			if _, err := win.Submit(context.Background(), tui.SubmitRequest{
+			if _, err := win.Submit(context.Background(), console.SubmitRequest{
 				Actor: "user",
 				Code:  `let errMsg = ""; try { await user.ask("self?"); } catch (e) { errMsg = e.message; } errMsg`,
-			}, func(ev tui.WindowEvent) error {
-				if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+			}, func(ev console.WindowEvent) error {
+				if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
 					userSelfErr = ev.ToolResult.Result
 				}
 				return nil
@@ -566,11 +566,11 @@ func TestVerify_P03(t *testing.T) {
 
 			// 2. Execute legitimate nested user -> doro -> user.ask plus direct doro self-ask & indirect cycle.
 			var askStream strings.Builder
-			askSubmit, err := win.Submit(context.Background(), tui.SubmitRequest{
+			askSubmit, err := win.Submit(context.Background(), console.SubmitRequest{
 				Actor: "user",
 				Code:  `// run nested ask and cycle checks`,
-			}, func(ev tui.WindowEvent) error {
-				if ev.Type == tui.EventTextDelta {
+			}, func(ev console.WindowEvent) error {
+				if ev.Type == console.EventTextDelta {
 					askStream.WriteString(ev.Text)
 				}
 				return nil
@@ -630,7 +630,7 @@ func TestVerify_P03(t *testing.T) {
 			}
 			defer tightWin.Close()
 
-			if _, err := tightWin.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: "// trigger max depth"}, nil); err != nil {
+			if _, err := tightWin.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: "// trigger max depth"}, nil); err != nil {
 				t.Fatalf("tight depth submit: %v", err)
 			}
 			if err := depthDrv.AssertAllConsumed(); err != nil {
@@ -762,7 +762,7 @@ func TestVerify_P04(t *testing.T) {
 			}
 			defer win.Close()
 
-			if _, err := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: "// verify single tool"}, nil); err != nil {
+			if _, err := win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: "// verify single tool"}, nil); err != nil {
 				t.Fatalf("window submit: %v", err)
 			}
 			if err := drv.AssertAllConsumed(); err != nil {
@@ -1049,11 +1049,11 @@ func TestVerify_P05(t *testing.T) {
 					hasRes   bool
 					streamed strings.Builder
 				)
-				out, err := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: code}, func(ev tui.WindowEvent) error {
-					if ev.Type == tui.EventToolCallResult && ev.Actor == "user" && ev.FloorDepth == 0 && ev.ToolResult != nil {
+				out, err := win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: code}, func(ev console.WindowEvent) error {
+					if ev.Type == console.EventToolCallResult && ev.Actor == "user" && ev.FloorDepth == 0 && ev.ToolResult != nil {
 						res = ev.ToolResult.Result
 						hasRes = true
-					} else if ev.Type == tui.EventTextDelta {
+					} else if ev.Type == console.EventTextDelta {
 						streamed.WriteString(ev.Text)
 					}
 					return nil
@@ -1618,7 +1618,7 @@ func TestVerify_P08(t *testing.T) {
 				}
 				typ, _ := raw["type"].(string)
 				evSummaries = append(evSummaries, evidence.EventSummary{Type: typ})
-				if typ == string(tui.EventAskPrompt) {
+				if typ == string(console.EventAskPrompt) {
 					askPromptIdx = i
 					ts, _ := raw["timestamp"].(string)
 					if ts == "" || strings.HasPrefix(ts, "0001-") {

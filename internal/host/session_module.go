@@ -256,6 +256,19 @@ func (v *managedVM) backgroundActivity() mode.BackgroundActivity {
 	return mode.BackgroundActivity{State: "unknown"}
 }
 
+// PublishedIdentity is the logical identity and generation currently safe for
+// window submissions. A pending reset or close invalidates live references
+// even while another host call is still finishing on the old physical VM.
+func (c *SessionControl) PublishedIdentity() (string, int, bool) {
+	c.mgr.mu.Lock()
+	defer c.mgr.mu.Unlock()
+	s := c.mgr.visibleSessionLocked(c.key)
+	if s == nil {
+		return "", 0, false
+	}
+	return s.id, s.vmGen, !c.mgr.closed && s.state == StateHot && s.vm != nil && !s.closing && (s.opKind == opNone || s.opKind == opCreatingVM) && s.postTurn == postTurnNone
+}
+
 // Status returns read-only status metadata for the logical session.
 func (c *SessionControl) Status() (SessionStatusView, error) {
 	snap, err := c.metadata()

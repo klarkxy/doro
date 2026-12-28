@@ -13,6 +13,8 @@ import (
 	"github.com/nyaosorg/go-readline-ny"
 	"github.com/nyaosorg/go-readline-ny/keys"
 	"github.com/nyaosorg/go-ttyadapter/auto"
+
+	"github.com/klarkxy/doro/internal/console"
 )
 
 type promptEditor struct {
@@ -38,9 +40,9 @@ func TestPromptLateBorrowDuringMainRead(t *testing.T) {
 			var submitted []string
 			ui := New(Config{
 				Editor: ed, Stdout: io.Discard, Stderr: io.Discard,
-				Backend: WindowBackendFunc{SubmitFunc: func(_ context.Context, req SubmitRequest, _ func(WindowEvent) error) (SubmitOutcome, error) {
+				Backend: console.WindowBackendFunc{SubmitFunc: func(_ context.Context, req console.SubmitRequest, _ func(console.WindowEvent) error) (console.SubmitOutcome, error) {
 					submitted = append(submitted, req.Code)
-					return SubmitOutcome{Exit: true}, nil
+					return console.SubmitOutcome{Exit: true}, nil
 				}},
 			})
 			defer ui.Close()
@@ -174,7 +176,7 @@ func TestPromptRetryAfterToolTimeout(t *testing.T) {
 					t.Fatalf("expired prompt returned %v", old)
 				}
 				if tc.newTurn {
-					if err != nil || turn.Err() != nil || raw != "42" || cls.Kind != InputCode || !slices.Equal(wrapped.history, []string{"42"}) {
+					if err != nil || turn.Err() != nil || raw != "42" || cls.Kind != console.InputCode || !slices.Equal(wrapped.history, []string{"42"}) {
 						t.Fatalf("new turn = %q, %+v, %v, turn = %v, history = %q", raw, cls, err, turn.Err(), wrapped.history)
 					}
 					return

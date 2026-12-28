@@ -7,13 +7,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/mode"
 )
 
 func TestPromptsAndNestedAskIndentation(t *testing.T) {
-	colored := NewRenderer(nil, RenderConfig{Color: true})
-	plain := NewRenderer(nil, RenderConfig{Color: false})
+	colored := console.NewRenderer(nil, console.RenderConfig{Color: true})
+	plain := console.NewRenderer(nil, console.RenderConfig{Color: false})
 
 	// Primary prompts must use `actor › ` (no turn numbers, no legacy `doro>`).
 	userP := plain.FormatPrompt("user", 0)
@@ -25,10 +26,10 @@ func TestPromptsAndNestedAskIndentation(t *testing.T) {
 		t.Fatalf("plain user cont prompt = %q, want %q", userC, "     · ")
 	}
 	// Continuation `·` must align directly under primary `›`.
-	if VisibleDisplayWidth(userP) != VisibleDisplayWidth(userC) {
-		t.Fatalf("prompt width mismatch: primary=%d cont=%d", VisibleDisplayWidth(userP), VisibleDisplayWidth(userC))
+	if console.VisibleDisplayWidth(userP) != console.VisibleDisplayWidth(userC) {
+		t.Fatalf("prompt width mismatch: primary=%d cont=%d", console.VisibleDisplayWidth(userP), console.VisibleDisplayWidth(userC))
 	}
-	if strings.Index(userP, PromptGlyph) != strings.Index(userC, ContinuationGlyph) {
+	if strings.Index(userP, console.PromptGlyph) != strings.Index(userC, console.ContinuationGlyph) {
 		t.Fatalf("glyph byte/column alignment mismatch: %q vs %q", userP, userC)
 	}
 
@@ -52,8 +53,8 @@ func TestPromptsAndNestedAskIndentation(t *testing.T) {
 	if cjkP != "助手 › " || cjkC != "     · " {
 		t.Fatalf("CJK actor alignment: primary=%q cont=%q", cjkP, cjkC)
 	}
-	if VisibleDisplayWidth(cjkP) != VisibleDisplayWidth(cjkC) {
-		t.Fatalf("CJK prompt widths differ: %d vs %d", VisibleDisplayWidth(cjkP), VisibleDisplayWidth(cjkC))
+	if console.VisibleDisplayWidth(cjkP) != console.VisibleDisplayWidth(cjkC) {
+		t.Fatalf("CJK prompt widths differ: %d vs %d", console.VisibleDisplayWidth(cjkP), console.VisibleDisplayWidth(cjkC))
 	}
 
 	// Colored prompts dim the actor name and color `›` differently for user vs doro.
@@ -68,13 +69,13 @@ func TestPromptsAndNestedAskIndentation(t *testing.T) {
 	if !strings.Contains(cDoro, "\x1b[33m›\x1b[0m") {
 		t.Fatalf("doro chevron not yellow: %q", cDoro)
 	}
-	if StripANSI(cUser) != "user › " || StripANSI(cDoro) != "doro › " {
-		t.Fatalf("stripped colored prompts unexpected: %q / %q", StripANSI(cUser), StripANSI(cDoro))
+	if console.StripANSI(cUser) != "user › " || console.StripANSI(cDoro) != "doro › " {
+		t.Fatalf("stripped colored prompts unexpected: %q / %q", console.StripANSI(cUser), console.StripANSI(cDoro))
 	}
 }
 
 func TestCJKErrorCaretAlignment(t *testing.T) {
-	r := NewRenderer(nil, RenderConfig{Color: false})
+	r := console.NewRenderer(nil, console.RenderConfig{Color: false})
 
 	tests := []struct {
 		name      string
@@ -137,7 +138,7 @@ func TestCJKErrorCaretAlignment(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			out := r.RenderError(ErrorInfo{
+			out := r.RenderError(console.ErrorInfo{
 				Status:   "runtime_error",
 				Message:  "ReferenceError: bad is not defined",
 				Filename: "turn-1.js",
@@ -178,7 +179,7 @@ func TestCJKErrorCaretAlignment(t *testing.T) {
 }
 
 func TestFoldingHumanVsAgentCodeAndResults(t *testing.T) {
-	r := NewRenderer(nil, RenderConfig{
+	r := console.NewRenderer(nil, console.RenderConfig{
 		Color:              false,
 		AgentCodeFoldLines: 5,
 		ResultFoldLines:    4,
@@ -214,7 +215,7 @@ func TestFoldingHumanVsAgentCodeAndResults(t *testing.T) {
 
 	// Large result folds at print time with `已折叠 N 行，_n 取全部`.
 	bigStr := strings.Join([]string{"L1", "L2", "L3", "L4", "L5", "L6", "L7", "L8", "L9"}, "\n")
-	resOut, resFolded := r.RenderResult(bigStr, ResultRenderOptions{TurnIndex: 4})
+	resOut, resFolded := r.RenderResult(bigStr, console.ResultRenderOptions{TurnIndex: 4})
 	if resFolded != 5 {
 		t.Fatalf("result folded = %d, want 5", resFolded)
 	}
@@ -223,7 +224,7 @@ func TestFoldingHumanVsAgentCodeAndResults(t *testing.T) {
 	}
 
 	// RenderShow (helper for session.show(n)) renders full unfolded code & result.
-	showOut := r.RenderShow(4, "doro", tenLines, true, bigStr, ResultRenderOptions{})
+	showOut := r.RenderShow(4, "doro", tenLines, true, bigStr, console.ResultRenderOptions{})
 	if strings.Contains(showOut, "已折叠") {
 		t.Fatalf("RenderShow should never fold:\n%s", showOut)
 	}
@@ -233,12 +234,12 @@ func TestFoldingHumanVsAgentCodeAndResults(t *testing.T) {
 }
 
 func TestHumanVsAgentCommentStyling(t *testing.T) {
-	r := NewRenderer(nil, RenderConfig{Color: true})
+	r := console.NewRenderer(nil, console.RenderConfig{Color: true})
 
 	humanBlock, _ := r.RenderCodeBlock("user", 0, "// 修一下 parser", 1, true)
 	agentBlock, _ := r.RenderCodeBlock("doro", 1, "// 先找失败用例", 2, false)
 
-	theme := DefaultTheme(true)
+	theme := console.DefaultTheme(true)
 	if !strings.Contains(humanBlock, theme.CommentUser+"// 修一下 parser"+theme.Reset) {
 		t.Fatalf("human comment did not use CommentUser style: %q", humanBlock)
 	}
@@ -251,29 +252,29 @@ func TestHumanVsAgentCommentStyling(t *testing.T) {
 }
 
 func TestResultValueFormatsAndShellOutput(t *testing.T) {
-	rPlain := NewRenderer(nil, RenderConfig{Color: false})
-	rColor := NewRenderer(nil, RenderConfig{Color: true})
+	rPlain := console.NewRenderer(nil, console.RenderConfig{Color: false})
+	rColor := console.NewRenderer(nil, console.RenderConfig{Color: true})
 
 	// Primitives as JS literals (NO output prefix!).
-	if got, _ := rPlain.RenderResult(nil, ResultRenderOptions{IsUndefined: true}); got != "undefined" {
+	if got, _ := rPlain.RenderResult(nil, console.ResultRenderOptions{IsUndefined: true}); got != "undefined" {
 		t.Fatalf("undefined = %q", got)
 	}
-	if got, _ := rPlain.RenderResult(nil, ResultRenderOptions{IsNull: true}); got != "null" {
+	if got, _ := rPlain.RenderResult(nil, console.ResultRenderOptions{IsNull: true}); got != "null" {
 		t.Fatalf("null = %q", got)
 	}
-	if got, _ := rPlain.RenderResult(true, ResultRenderOptions{}); got != "true" {
+	if got, _ := rPlain.RenderResult(true, console.ResultRenderOptions{}); got != "true" {
 		t.Fatalf("bool = %q", got)
 	}
-	if got, _ := rPlain.RenderResult(json.Number("42"), ResultRenderOptions{}); got != "42" {
+	if got, _ := rPlain.RenderResult(json.Number("42"), console.ResultRenderOptions{}); got != "42" {
 		t.Fatalf("number = %q", got)
 	}
-	if got, _ := rPlain.RenderResult("hello 'world'", ResultRenderOptions{}); got != `'hello \'world\''` {
+	if got, _ := rPlain.RenderResult("hello 'world'", console.ResultRenderOptions{}); got != `'hello \'world\''` {
 		t.Fatalf("short string = %q", got)
 	}
 
 	// Multiline string printed verbatim without surrounding quotes.
 	ml := "line one\nline two"
-	if got, _ := rPlain.RenderResult(ml, ResultRenderOptions{}); got != "line one\nline two" {
+	if got, _ := rPlain.RenderResult(ml, console.ResultRenderOptions{}); got != "line one\nline two" {
 		t.Fatalf("multiline string = %q", got)
 	}
 
@@ -282,7 +283,7 @@ func TestResultValueFormatsAndShellOutput(t *testing.T) {
 		map[string]any{"name": "parser", "ok": true},
 		map[string]any{"name": "lexer", "ok": false},
 	}
-	gotArr, _ := rPlain.RenderResult(arrOfObjs, ResultRenderOptions{})
+	gotArr, _ := rPlain.RenderResult(arrOfObjs, console.ResultRenderOptions{})
 	if strings.Contains(gotArr, "┌") || strings.Contains(gotArr, "│") || strings.Contains(gotArr, "---") {
 		t.Fatalf("array of objects must not render as a table:\n%s", gotArr)
 	}
@@ -296,7 +297,7 @@ func TestResultValueFormatsAndShellOutput(t *testing.T) {
 			map[string]any{"alpha": "a very long string value to force multiline wrapping across inspect lines", "beta": 2},
 		},
 	}
-	gotNested, _ := rPlain.RenderResult(nested, ResultRenderOptions{})
+	gotNested, _ := rPlain.RenderResult(nested, console.ResultRenderOptions{})
 	if strings.Contains(gotNested, "      alpha:") && !strings.Contains(gotNested, "    {") {
 		t.Fatalf("nested object indentation looks broken:\n%s", gotNested)
 	}
@@ -310,8 +311,8 @@ func TestResultValueFormatsAndShellOutput(t *testing.T) {
 		"stderr":   "parser_test.go:42: want 3, got 2\n",
 		"exitCode": float64(1),
 	}
-	gotShellColor, _ := rColor.RenderResult(shellVal, ResultRenderOptions{})
-	theme := DefaultTheme(true)
+	gotShellColor, _ := rColor.RenderResult(shellVal, console.ResultRenderOptions{})
+	theme := console.DefaultTheme(true)
 	if !strings.Contains(gotShellColor, "ok  pkg/a\nFAIL pkg/b") {
 		t.Fatalf("shell stdout not verbatim:\n%s", gotShellColor)
 	}
@@ -323,20 +324,20 @@ func TestResultValueFormatsAndShellOutput(t *testing.T) {
 	}
 
 	// Zero exit code with stdout only: no exit annotation.
-	shellOK := ShellResult{Stdout: "clean\n", Stderr: "", ExitCode: 0}
-	gotOK, _ := rPlain.RenderResult(shellOK, ResultRenderOptions{})
+	shellOK := console.ShellResult{Stdout: "clean\n", Stderr: "", ExitCode: 0}
+	gotOK, _ := rPlain.RenderResult(shellOK, console.ResultRenderOptions{})
 	if gotOK != "clean" {
 		t.Fatalf("shell ok = %q, want %q", gotOK, "clean")
 	}
 }
 
 func TestTaskSummaryAndNoColor(t *testing.T) {
-	rColor := NewRenderer(nil, RenderConfig{Color: true})
-	rPlain := NewRenderer(nil, RenderConfig{Color: false})
+	rColor := console.NewRenderer(nil, console.RenderConfig{Color: true})
+	rPlain := console.NewRenderer(nil, console.RenderConfig{Color: false})
 
 	inTok := int64(10_000)
 	outTok := int64(2_300)
-	sum := TaskSummary{
+	sum := console.TaskSummary{
 		Steps:    3,
 		Duration: 8100 * time.Millisecond,
 		Usage: &llm.Usage{
@@ -348,12 +349,12 @@ func TestTaskSummaryAndNoColor(t *testing.T) {
 	if !strings.HasPrefix(coloredLine, "\x1b[90m") {
 		t.Fatalf("task summary should be grey: %q", coloredLine)
 	}
-	if StripANSI(coloredLine) != "— 3 步 · 12.3k tok · 8.1s" {
-		t.Fatalf("task summary = %q", StripANSI(coloredLine))
+	if console.StripANSI(coloredLine) != "— 3 步 · 12.3k tok · 8.1s" {
+		t.Fatalf("task summary = %q", console.StripANSI(coloredLine))
 	}
 
 	// Nullable usage fields must not fabricate 0 tok.
-	nilUsageLine := rPlain.RenderTaskSummary(0, TaskSummary{Steps: 2, Usage: &llm.Usage{}})
+	nilUsageLine := rPlain.RenderTaskSummary(0, console.TaskSummary{Steps: 2, Usage: &llm.Usage{}})
 	if nilUsageLine != "— 2 步" {
 		t.Fatalf("nil usage summary = %q, want %q", nilUsageLine, "— 2 步")
 	}
@@ -369,18 +370,18 @@ func TestTaskSummaryAndNoColor(t *testing.T) {
 		t.Fatal("NO_COLOR=1 should be true")
 	}
 
-	// Custom human Actor name uses human prompt & comment styling in FormatPrompt & RenderShow.
-	rCustom := NewRenderer(nil, RenderConfig{Color: true, HumanActor: "alice"})
-	theme := DefaultTheme(true)
-	if p := rCustom.FormatPrompt("alice", 0); !strings.Contains(p, theme.PromptUser+PromptGlyph+theme.Reset) {
+	// Custom human Actor name uses human prompt & comment styling in console.FormatPrompt & RenderShow.
+	rCustom := console.NewRenderer(nil, console.RenderConfig{Color: true, HumanActor: "alice"})
+	theme := console.DefaultTheme(true)
+	if p := rCustom.FormatPrompt("alice", 0); !strings.Contains(p, theme.PromptUser+console.PromptGlyph+theme.Reset) {
 		t.Fatalf("custom human actor prompt did not use PromptUser: %q", p)
 	}
-	if shown := rCustom.RenderShow(1, "alice", "// 人类注释", false, nil, ResultRenderOptions{}); !strings.Contains(shown, theme.CommentUser+"// 人类注释"+theme.Reset) {
+	if shown := rCustom.RenderShow(1, "alice", "// 人类注释", false, nil, console.ResultRenderOptions{}); !strings.Contains(shown, theme.CommentUser+"// 人类注释"+theme.Reset) {
 		t.Fatalf("RenderShow for custom human actor did not use CommentUser: %q", shown)
 	}
 
 	// undefined with Preview:true must not emit a spurious [preview] line.
-	if got, _ := rPlain.RenderResult("undefined", ResultRenderOptions{IsUndefined: true, Preview: true}); got != "undefined" {
+	if got, _ := rPlain.RenderResult("undefined", console.ResultRenderOptions{IsUndefined: true, Preview: true}); got != "undefined" {
 		t.Fatalf("undefined with preview = %q, want %q", got, "undefined")
 	}
 
@@ -390,8 +391,8 @@ func TestTaskSummaryAndNoColor(t *testing.T) {
 		t.Fatalf("unexpected truncated log notice (dropped=0): %q", truncLog)
 	}
 
-	// Backslash-continued string in HighlightJS keeps each line self-contained with ANSI reset.
-	hlStr := HighlightJS("const s = \"a\\\nb\";", true, theme)
+	// Backslash-continued string in console.HighlightJS keeps each line self-contained with ANSI reset.
+	hlStr := console.HighlightJS("const s = \"a\\\nb\";", true, theme)
 	hlLines := strings.Split(hlStr, "\n")
 	if len(hlLines) != 2 || !strings.HasSuffix(hlLines[0], theme.Reset) || !strings.HasPrefix(hlLines[1], theme.String) {
 		t.Fatalf("multiline backslash string highlight not self-contained per line: %#v", hlLines)

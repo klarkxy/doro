@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -150,5 +152,60 @@ func TestPromptCancellation(t *testing.T) {
 	_, err := window.PromptAsker(make(chan *window.Prompt))(ctx, window.UserAskRequest{})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
+	}
+}
+
+// Replay the same nested evaluation and error through independent consumers.
+// Ignore wall clocks and VM identity, never actor, depth or result order.
+func TestInteractiveTranscriptParity(t *testing.T) {
+	run := func(terminal bool) []string {
+		t.Helper()
+		var trace []string
+		var output bytes.Buffer
+		consumer := tui.NewTUIConsumer(console.NewRenderer(&output, console.RenderConfig{}))
+		emit := func(ev console.WindowEvent) error {
+			if ev.Submission.Window == 0 || ev.Submission.Number == 0 {
+				t.Errorf("unscoped %s", ev.Type)
+			}
+			entry := fmt.Sprintf("%s %s %d %s", ev.Type, ev.Actor, ev.FloorDepth, ev.Code)
+			if ev.AskPrompt != nil {
+				entry += " " + ev.AskPrompt.Question
+			}
+			if r := ev.ToolResult; r != nil {
+				entry += fmt.Sprintf(" %s %v %v", r.Status, r.Logs, r.Result)
+				if r.Error != nil {
+					entry += " " + r.Error.Message
+				}
+			}
+			trace = append(trace, entry)
+			if terminal {
+				return consumer.Consume(ev)
+			}
+			return nil
+		}
+		ask := window.JSONEventUserAsker(emit, window.TUIUserAsker(func(context.Context, int, string, bool) (string, error) { return "40+2", nil }))
+		w, err := window.New(window.Config{UserAsker: ask})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		for _, code := range []string{"const v=await user.ask('number?'); console.log('answer'); v", "throw new Error('boom')"} {
+			out, err := w.Submit(t.Context(), console.SubmitRequest{Actor: "doro", Code: code}, emit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			trace = append(trace, fmt.Sprint("end ", out.TurnIndex))
+		}
+		if terminal {
+			for _, part := range []string{"number?", "42", "answer", "boom"} {
+				if !strings.Contains(output.String(), part) {
+					t.Errorf("missing %q in %q", part, output.String())
+				}
+			}
+		}
+		return trace
+	}
+	if term, plain := run(true), run(false); !slices.Equal(term, plain) {
+		t.Fatalf("terminal %v, structured %v", term, plain)
 	}
 }

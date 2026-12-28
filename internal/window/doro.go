@@ -933,7 +933,7 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 
 	execDone := make(chan struct{})
 	defer close(execDone)
-	ctx = context.WithValue(ctx, toolKey{}, toolOrigin{id: req.CallID, done: execDone})
+	ctx = context.WithValue(ctx, toolKey{}, toolOrigin{window: r.win.id, id: req.CallID, done: execDone})
 
 	seq := r.win.record.NextSeq()
 	res, err := sess.Submit(ctx, mode.Request{

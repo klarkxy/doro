@@ -225,8 +225,108 @@ func TestHardInterruptInvalidatesLiveReference(t *testing.T) {
 	if !out.SessionClosed || out.VMGeneration == 0 {
 		t.Fatalf("hard interruption not visible: %+v, %v", out, err)
 	}
+	for _, comment := range []string{"//", "// no model"} {
+		noOp, e := w.Submit(t.Context(), console.SubmitRequest{Code: comment}, nil)
+		if e != nil || !noOp.SessionClosed || noOp.VMGeneration != out.VMGeneration {
+			t.Fatalf("no-op after interrupt: %+v %v", noOp, e)
+		}
+	}
 	next, err := w.Submit(t.Context(), console.SubmitRequest{Code: "42"}, nil)
 	if err != nil || next.SessionClosed || next.SessionID != out.SessionID || next.VMGeneration <= out.VMGeneration {
 		t.Fatalf("old=%+v next=%+v err=%v", out, next, err)
+	}
+}
+
+type gateDelete struct {
+	entered, release chan struct{}
+}
+
+func (*gateDelete) Load(context.Context, host.SessionKey) (*host.PersistedSession, error) {
+	return nil, nil
+}
+func (*gateDelete) Save(context.Context, host.PersistedSession, host.VM) (*host.ArchiveRecord, error) {
+	return nil, nil
+}
+func (g *gateDelete) Delete(ctx context.Context, _ host.SessionKey) error {
+	if g.entered == nil {
+		return nil
+	}
+	select {
+	case g.entered <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case <-g.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestWindowWaitsForHostPublication(t *testing.T) {
+	store := &gateDelete{}
+	key := host.SessionKey{Name: "publishing"}
+	b := NewHostBridge(key, mode.Options{})
+	mgr, err := host.NewManager(host.Config{ArchiveStore: store, DisableReaper: true, VMFactory: b.VMFactory()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	if _, err := mgr.Acquire(ctx, key, host.AcquireOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	w, err := New(Config{HostBridge: b, HostSessionControl: mgr.SessionControl(key)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	store.entered = make(chan struct{}, 1)
+	store.release = make(chan struct{})
+	reset := make(chan error, 1)
+	go func() { _, err := mgr.Reset(ctx, key); reset <- err }()
+	select {
+	case <-store.entered:
+	case err := <-reset:
+		t.Fatalf("no publication barrier: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	out, e := w.Submit(ctx, console.SubmitRequest{Code: "globalThis.leaked=42"}, nil)
+	close(store.release)
+	if err := <-reset; err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(e, mode.ErrBusy) || !out.SessionClosed {
+		t.Fatalf("used candidate: %+v, %v", out, e)
+	}
+	var result any
+	out, e = w.Submit(ctx, console.SubmitRequest{Code: "typeof leaked"}, func(ev console.WindowEvent) error {
+		if ev.ToolResult != nil {
+			result = ev.ToolResult.Result
+		}
+		return nil
+	})
+	if e != nil || result != "undefined" || out.SessionClosed || out.VMGeneration != 2 {
+		t.Fatalf("published VM: %+v, %v %v", out, result, e)
+	}
+}
+
+func TestNewSubmissionDoesNotInheritTool(t *testing.T) {
+	var ask UserAskRequest
+	win, err := New(Config{UserAsker: func(_ context.Context, r UserAskRequest) (UserAskReply, error) {
+		ask = r
+		return UserAskReply{HasDirectValue: true, DirectValue: 42}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer win.Close()
+	ctx := context.WithValue(t.Context(), toolKey{}, toolOrigin{window: win.id, id: "previous"})
+	out, err := win.Submit(ctx, console.SubmitRequest{Actor: "doro", Code: "await user.ask('test')"}, nil)
+	if err != nil || ask.ToolCallID != "" || ask.Submission != out.Submission || ask.Submission.Number == 0 {
+		t.Fatalf("ask=%+v out=%+v err=%v", ask, out, err)
 	}
 }

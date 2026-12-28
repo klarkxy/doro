@@ -419,16 +419,30 @@ func (w *Window) currentVMGeneration() int {
 }
 
 func (w *Window) currentIdentity() (string, int) {
+	id, gen, _ := w.publishedVM()
+	return id, gen
+}
+
+// The bridge installs a VM during construction. Host publication may still
+// roll back (for example on an archive deletion failure). Never treat a
+// candidate as usable until the manager names that same physical VM.
+func (w *Window) publishedVM() (string, int, *mode.Session) {
 	w.mu.RLock()
-	sessionID, vmGen := w.sessionID, w.vmGeneration
+	sessionID, vmGen, sess := w.sessionID, w.vmGeneration, w.sess
 	ctrl := w.cfg.HostSessionControl
 	w.mu.RUnlock()
 	if ctrl != nil {
-		if view, err := ctrl.Status(); err == nil && view.VMGeneration > 0 {
-			return view.SessionID, view.VMGeneration
+		sess = w.cfg.HostBridge.CurrentSession()
+		view, err := ctrl.Status()
+		if err != nil {
+			return sessionID, vmGen, nil
+		}
+		sessionID, vmGen = view.SessionID, view.VMGeneration
+		if sess == nil || view.VMID != sess.ID() {
+			return sessionID, vmGen, nil
 		}
 	}
-	return sessionID, vmGen
+	return sessionID, vmGen, sess
 }
 
 func (w *Window) currentSession() *mode.Session {
@@ -668,14 +682,24 @@ func (w *Window) getActiveEmit(ctx context.Context) func(console.WindowEvent) er
 // the physical session with no enclosing Window.Submit.
 type toolKey struct{}
 type toolOrigin struct {
-	id   string
-	done <-chan struct{}
+	window uint64
+	id     string
+	done   <-chan struct{}
 }
 
 func (w *Window) markActiveTurnUsedDoroAsk() {
 	w.activeMu.Lock()
 	w.activeTurnUsedDoro = true
 	w.activeMu.Unlock()
+}
+
+func (w *Window) checkPublished(sess *mode.Session) (*mode.Session, error) {
+	if w.cfg.HostBridge != nil {
+		if _, _, current := w.publishedVM(); current != sess {
+			return nil, mode.ErrBusy
+		}
+	}
+	return sess, nil
 }
 
 func (w *Window) ensureLiveSession(ctx context.Context) (*mode.Session, error) {
@@ -687,7 +711,7 @@ func (w *Window) ensureLiveSession(ctx context.Context) (*mode.Session, error) {
 	}
 	sess := w.currentSession()
 	if sess != nil && !sess.Closed() {
-		return sess, nil
+		return w.checkPublished(sess)
 	}
 	// If the underlying VM died (e.g. HardInterrupt or stuck self-destroy) while
 	// the logical Window is still open, rebuild a fresh VM generation cleanly.
@@ -699,7 +723,7 @@ func (w *Window) ensureLiveSession(ctx context.Context) (*mode.Session, error) {
 		if sess == nil || sess.Closed() {
 			return nil, mode.ErrClosed
 		}
-		return sess, nil
+		return w.checkPublished(sess)
 	}
 	if err := w.initStandaloneSession(true); err != nil {
 		return nil, err
@@ -755,7 +779,7 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 
 	subID := w.submitSeq.Add(1)
 	ctx = context.WithValue(ctx, submissionKey{}, console.SubmissionID{Window: w.id, Number: subID})
-	ctx = context.WithValue(ctx, toolKey{}, toolOrigin{id: req.CallID})
+	ctx = context.WithValue(ctx, toolKey{}, toolOrigin{window: w.id, id: req.CallID})
 	w.activeMu.Lock()
 	w.activeSubmitID = subID
 	w.inTopLevelSubmit = true
@@ -941,15 +965,17 @@ func (w *Window) Submit(ctx context.Context, req console.SubmitRequest, emit fun
 	id := console.SubmissionID{Window: w.id, Number: subID}
 	defer func() {
 		out.Submission = id
-		out.SessionID, out.VMGeneration = w.currentIdentity()
-		// A failed standalone reset preserves the old VM. A failed host
-		// replacement may already have retired it. Check the published VM.
-		if err != nil {
-			current := w.currentSession()
-			out.SessionClosed = current == nil || current.Closed()
+		var current *mode.Session
+		out.SessionID, out.VMGeneration, current = w.publishedVM()
+		// Comments can complete without rebuilding a dead VM. A host exit
+		// only detaches the view and already reports its explicit outcome.
+		if !out.Exit {
+			out.SessionClosed = out.SessionClosed || current == nil || current.Closed()
 		}
 	}()
 	runCtx = context.WithValue(runCtx, submissionKey{}, id)
+	runCtx = context.WithValue(runCtx, toolKey{}, toolOrigin{})
+	runCtx = context.WithValue(runCtx, agentInterruptKey{}, nil)
 	var streamedText atomic.Bool
 	wrappedEmit := emit
 	if emit != nil {
@@ -1299,6 +1325,9 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		submission := w.submission(floorCtx)
 		var cancel context.CancelFunc
 		tool, _ := floorCtx.Value(toolKey{}).(toolOrigin)
+		if tool.window != w.id {
+			tool = toolOrigin{}
+		}
 		var emit func(console.WindowEvent) error
 		if submission.Number != 0 {
 			w.activeMu.RLock()

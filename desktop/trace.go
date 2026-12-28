@@ -799,7 +799,7 @@ func (a *workspace) traceStepRow(p *sheet, groupID, eventID string) {
 
 		borderColor := func() s.Color {
 			st, _ := currentStep()
-			if p.focusedFailure.Get() == eventID {
+			if p.focusedFailure != nil && p.focusedFailure.Get() == eventID {
 				return s.Palette.Danger
 			}
 			if st.failed() {
@@ -1041,7 +1041,7 @@ func firstNonEmptyLine(text string) string {
 // copyRowToDraft populates the active draft from a historical input/question/tool row
 // without mutating stored history; submitting appends a brand-new turn.
 func (a *workspace) copyRowToDraft(p *sheet, r *row) {
-	if p == nil || r == nil {
+	if p == nil || r == nil || p.win == nil {
 		return
 	}
 	if st := p.editors[p.draft]; st != nil && st.Composing() {

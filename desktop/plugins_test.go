@@ -113,6 +113,11 @@ func TestPluginsSidebarPinOpenActionUnloadAndFocus(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(a2.close)
+	if a2.active().state.Peek() == stateArchived {
+		if err := a2.reopenArchivedSheet(a2.active().id, nil); err != nil {
+			t.Fatalf("reopen archived sheet after restart: %v", err)
+		}
+	}
 	tt2 := ui.NewTester(a2.view, 1140, 760)
 	t.Cleanup(tt2.Close)
 	tt2.Advance(350 * time.Millisecond)

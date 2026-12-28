@@ -371,7 +371,7 @@ func TestPermissionDetailsAfterSwitch(t *testing.T) {
 	if a.active() == p {
 		t.Fatal("did not switch")
 	}
-	if err := tt.Click("窗口 1"); err != nil {
+	if err := tt.Click(p.title.Peek()); err != nil {
 		t.Fatal(err)
 	}
 	tt.Advance(300 * time.Millisecond)
@@ -420,7 +420,7 @@ func TestQuestionFocusAfterSwitch(t *testing.T) {
 	awaitUI(t, tt, p, func() bool { return p.waiting.Peek() != nil && p.waiting.Peek().question != nil })
 	tt.Key(ui.Cmd, ui.KeyN)
 	tt.Advance(350 * time.Millisecond)
-	if err := tt.Click("窗口 1"); err != nil {
+	if err := tt.Click(p.title.Peek()); err != nil {
 		t.Fatal(err)
 	}
 	tt.Advance(350 * time.Millisecond)

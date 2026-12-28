@@ -175,7 +175,7 @@ func (a *workspace) insertReference(p *sheet, view *snapshot, name string) {
 	}
 	// Re-check live bindings before inserting so a background timer (setTimeout)
 	// that deleted or overwrote _n / a variable cannot cause a stale insert.
-	if p.run.Peek() == nil && !p.ended.Peek() {
+	if p.win != nil && p.run.Peek() == nil && !p.ended.Peek() {
 		fresh := takeSnapshot(context.Background(), p.win)
 		if fresh == nil || !fresh.Current(p.win) {
 			p.snapshot.Set(nil)

@@ -547,6 +547,15 @@ func ValidateEffort(effort ReasoningEffort, caps Capabilities) error {
 	return nil
 }
 
+// EffortFieldEnabled reports whether the wire profile permits sending
+// reasoning effort. Only Chat Completions has the field-name override.
+func EffortFieldEnabled(protocol Protocol, model string, compat CompatConfig) bool {
+	if protocol != ProtocolOpenAI && protocol != "" {
+		return true
+	}
+	return defaultOpenAICompat(model).Merge(compat).ReasoningEffortField != "none"
+}
+
 // CompatConfig holds explicit, enum-validated compatibility switches for
 // OpenAI-compatible and gateway endpoints (wired in full in HRN-04 / #118).
 type CompatConfig struct {

@@ -41,7 +41,7 @@ func smokeAgentHost() error {
 	if p.model.Peek() != model {
 		return fmt.Errorf("model not active")
 	}
-	var success atomic.Bool
+	var success, expired atomic.Bool
 	mygo.App.SetName("doro Agent integration")
 	mygo.App.WhenReady(func() {
 		w := mygo.NewWindow(mygo.WindowOptions{Hidden: true, Title: "doro Agent integration", Width: 1100, Height: 800, Content: ui.View(app.view)})
@@ -92,13 +92,7 @@ func smokeAgentHost() error {
 				}
 			case 4:
 				if p.run.Peek() == nil {
-					answered := false
-					for _, r := range p.rows.Peek() {
-						if r.live != nil && strings.Contains(r.live.Peek(), "42") {
-							answered = true
-						}
-					}
-					if !answered {
+					if !verifiedAnswer(p) {
 						w.Close()
 						return
 					}
@@ -122,12 +116,12 @@ func smokeAgentHost() error {
 		}
 		w.Update(tick)
 	})
-	timeout := time.AfterFunc(115*time.Second, func() { mygo.App.Quit() })
+	timeout := time.AfterFunc(115*time.Second, func() { expired.Store(true); mygo.App.Quit() })
 	defer timeout.Stop()
 	if err := mygo.App.Run(); err != nil {
 		return err
 	}
-	if !success.Load() {
+	if expired.Load() || !success.Load() {
 		return fmt.Errorf("native model/JS flow did not finish")
 	}
 	fmt.Println("native Windows agent: 30 + 12 = 42, shared JS answer + 1 = 43")

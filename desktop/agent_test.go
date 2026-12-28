@@ -30,10 +30,10 @@ func mockAgent() llm.Client {
 			return llm.Response{ToolCalls: []llm.ToolCall{call}, StopReason: llm.StopReasonToolUse}, nil
 		},
 		func(_ context.Context, _ llm.Request, emit func(llm.Event) error) (llm.Response, error) {
-			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "**计算结果** "})
-			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "42"})
+			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "4"})
+			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "2"})
 			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
-			return llm.Response{Content: "**计算结果** 42", StopReason: llm.StopReasonEndTurn}, nil
+			return llm.Response{Content: "42", StopReason: llm.StopReasonEndTurn}, nil
 		},
 	)
 }
@@ -101,7 +101,7 @@ func awaitUI(t *testing.T, tt *ui.Tester, p *sheet, condition func() bool) {
 	}
 }
 
-const liveQuestion = "只调用一次 run_code，不要传 inputs。必须逐字执行以下一行代码（含英文标点），不要添加任何内容。拿到结果后用中文回复计算结果。代码如下\n" + fixtureCall
+const liveQuestion = "只调用一次 run_code，不要传 inputs。必须逐字执行以下一行代码（含英文标点），不要添加任何内容。拿到结果后仅回复计算结果的十进制整数，不加标点或其他内容。代码如下\n" + fixtureCall
 
 func runAgentFlow(t *testing.T, model string, client llm.Client) {
 	a, tt := agentFixture(t, model, client)
@@ -137,18 +137,13 @@ func runAgentFlow(t *testing.T, model string, client llm.Client) {
 	if tt.HasText("internal-only") {
 		t.Fatal("private reasoning rendered")
 	}
-	var reply string
-	for _, r := range p.rows.Peek() {
-		if r.live != nil {
-			reply += r.live.Peek()
-		}
+	if !verifiedAnswer(p) {
+		t.Fatalf("expected successful final integer reply after the approved tool; %.900s", strings.Join(tt.Texts(), " "))
 	}
-	if !strings.Contains(reply, "42") {
-		t.Fatalf("missing streamed reply %q, %.1000s", reply, strings.Join(tt.Texts(), " "))
-	}
+	reply := p.lastEnd.FinalText
 	switchMode(t, tt, p, false)
 	runLine(t, tt, p, "answer + 1")
-	if !tt.HasText("43") {
+	if !tt.HasExactText("43") {
 		t.Fatalf("agent binding missing: %.1000s", strings.Join(tt.Texts(), " "))
 	}
 	capture(t, tt, "agent-window")
@@ -160,6 +155,9 @@ func TestAgentWindow(t *testing.T) { runAgentFlow(t, "mock", mockAgent()) }
 func TestAgentDeny(t *testing.T) {
 	a, tt := agentFixture(t, "mock", mockAgent())
 	p := a.active()
+	switchMode(t, tt, p, false)
+	runLine(t, tt, p, "const baseline=30")
+	switchMode(t, tt, p, true)
 	tt.Type("test")
 	tt.Key(0, ui.KeyEnter)
 	awaitUI(t, tt, p, func() bool { return p.waiting.Peek() != nil })
@@ -169,6 +167,14 @@ func TestAgentDeny(t *testing.T) {
 	}
 	old.decide(true)
 	waitIdle(t, tt, p)
+	for _, r := range p.rows.Peek() {
+		if r.kind == "result" && r.text == "undefined" {
+			continue
+		}
+		if r.kind == "result" || r.kind == "reply" && r.caption == "user" || r.caption == "追问" {
+			t.Fatal("denied call produced effects")
+		}
+	}
 	switchMode(t, tt, p, false)
 	runLine(t, tt, p, "typeof answer")
 	if !tt.HasText("undefined") {
@@ -201,10 +207,17 @@ func TestDraftToggle(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Advance(time.Second)
-	if !tt.HasText("mock-alt") {
+	if !tt.HasText("mock-alt") || !tt.HasExactText("mock") {
 		t.Fatal(fmt.Sprint(tt.Texts()))
 	}
 	capture(t, tt, "models")
+	tt.Key(0, ui.KeyTab)
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(time.Second)
+	tt.Type("!")
+	if p.draft.String() != "value!" {
+		t.Fatalf("picker focus: %q", p.draft.String())
+	}
 }
 
 // This opt-in end-to-end exercise only approves one exact synthetic program.
@@ -266,11 +279,13 @@ func TestNoModelAndBrokenConfig(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(a.close)
 		p := a.active()
 		if p.win.Doro() != nil || p.ai.Peek() {
 			t.Fatal("expected JS only")
 		}
 		tt := ui.NewTester(a.view, 960, 640)
+		t.Cleanup(tt.Close)
 		tt.Advance(time.Second)
 		if tt.HasText("never-print") || broken != tt.HasText("无法加载") {
 			t.Fatalf("config message mismatch %q", tt.Texts())
@@ -279,7 +294,180 @@ func TestNoModelAndBrokenConfig(t *testing.T) {
 		if !tt.HasText("42") {
 			t.Fatal(tt.Texts())
 		}
-		a.close()
-		tt.Close()
+	}
+}
+
+func verifiedAnswer(p *sheet) bool {
+	end := p.lastEnd
+	if end == nil || end.StopReason != agent.StopCompleted || end.Error != "" || strings.TrimSpace(end.FinalText) != "42" {
+		return false
+	}
+	foundTool, foundAnswer := false, false
+	for _, r := range p.rows.Peek() {
+		if r.kind == "error" {
+			return false
+		}
+		if r.kind == "tool" && strings.TrimSpace(r.text) == fixtureCall {
+			foundTool = true
+		}
+		if foundTool && r.kind == "result" && r.text == "42" {
+			foundAnswer = true
+		}
+		if foundAnswer && r.live != nil && r.done.Peek() && strings.TrimSpace(r.live.Peek()) == "42" {
+			return true
+		}
+	}
+	return false
+}
+
+func TestModeSpecificHistoryPreservesUnsubmittedDraft(t *testing.T) {
+	a, tt := agentFixture(t, "mock", mockAgent())
+	p := a.active()
+	switchMode(t, tt, p, false)
+	runLine(t, tt, p, "9*7")
+	tt.Type("unsubmitted")
+	tt.Key(0, ui.KeyUp)
+	switchMode(t, tt, p, true)
+	tt.Type("question")
+	switchMode(t, tt, p, false)
+	tt.Key(0, ui.KeyDown)
+	if p.draft.String() != "unsubmitted" {
+		t.Fatalf("lost draft %q", p.draft.String())
+	}
+	switchMode(t, tt, p, true)
+	if p.draft.String() != "question" {
+		t.Fatal(p.draft.String())
+	}
+}
+
+func TestConfiguredExitReleasesVM(t *testing.T) {
+	a, tt := agentFixture(t, "mock", mockAgent())
+	p := a.active()
+	switchMode(t, tt, p, false)
+	runLine(t, tt, p, "const timer=setInterval(()=>{},1000)")
+	session := p.win.Session()
+	runLine(t, tt, p, "exit()")
+	if !session.Closed() || !p.ended.Peek() {
+		t.Fatal("host stayed alive after exit")
+	}
+}
+
+func TestPermissionDetailsAfterSwitch(t *testing.T) {
+	a, tt := agentFixture(t, "mock", mockAgent())
+	p := a.active()
+	tt.Type("ask")
+	tt.Key(0, ui.KeyEnter)
+	awaitUI(t, tt, p, func() bool { return p.waiting.Peek() != nil })
+	if !tt.HasText("未传入参数") || !tt.HasText("执行代码") {
+		t.Fatal(tt.Texts())
+	}
+	tt.Key(ui.Cmd, ui.KeyN)
+	tt.Frame()
+	if a.active() == p {
+		t.Fatal("did not switch")
+	}
+	if err := tt.Click("窗口 1"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	if err := tt.Click("仅允许这次"); err != nil {
+		t.Fatal(err)
+	}
+	// This fixture intentionally has no baseline binding. Do not let
+	// the request wait if a provider short circuits to an error.
+	p.stop()
+	waitIdle(t, tt, p)
+}
+
+func TestFinalNonstreamReplyShownOnce(t *testing.T) {
+	client := llm.NewMockClient(func(context.Context, llm.Request, func(llm.Event) error) (llm.Response, error) {
+		return llm.Response{Content: "reply-once", StopReason: llm.StopReasonEndTurn}, nil
+	})
+	a, tt := agentFixture(t, "mock", client)
+	p := a.active()
+	runLine(t, tt, p, "ask")
+	count := 0
+	for _, r := range p.rows.Peek() {
+		if strings.Contains(r.text, "reply-once") {
+			count++
+		}
+		if r.live != nil && strings.Contains(r.live.Peek(), "reply-once") {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("reply shown %d times: %q", count, tt.Texts())
+	}
+}
+
+func TestQuestionFocusAfterSwitch(t *testing.T) {
+	a, tt := agentFixture(t, "mock", mockAgent())
+	p := a.active()
+	switchMode(t, tt, p, false)
+	runLine(t, tt, p, "const baseline=30")
+	switchMode(t, tt, p, true)
+	tt.Type("ask")
+	tt.Key(0, ui.KeyEnter)
+	awaitUI(t, tt, p, func() bool { return p.waiting.Peek() != nil })
+	if err := tt.Click("仅允许这次"); err != nil {
+		t.Fatal(err)
+	}
+	awaitUI(t, tt, p, func() bool { return p.waiting.Peek() != nil && p.waiting.Peek().question != nil })
+	tt.Key(ui.Cmd, ui.KeyN)
+	tt.Advance(350 * time.Millisecond)
+	if err := tt.Click("窗口 1"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(350 * time.Millisecond)
+	tt.Type("12")
+	if p.waiting.Peek().reply.Peek() != "12" {
+		t.Fatal("question not focused")
+	}
+	tt.Key(ui.Cmd, ui.KeyEnter)
+	waitIdle(t, tt, p)
+}
+
+func TestProviderDisablesEffort(t *testing.T) {
+	dir, home := t.TempDir(), t.TempDir()
+	path := filepath.Join(home, "cfg.json")
+	conf := []byte(`{"protocol":"openai","model":"dummy-reasoning","base_url":"http://127.0.0.1:3425/v1","capabilities":{"reasoning":true},"compat":{"reasoning_effort_field":"none"}}`)
+	if err := os.WriteFile(path, conf, 0600); err != nil {
+		t.Fatal(err)
+	}
+	a, err := workspaceWith(dir, "", configured(func(c *cli.App) {
+		c.Getenv = func(key string) string {
+			if key == "DORO_API_KEY" {
+				return "test-only"
+			}
+			return ""
+		}
+	}, "--config", path, "--workdir", dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.close()
+	p := a.active()
+	if p.win.Doro() == nil {
+		t.Fatal("config not applied")
+	}
+	if p.win.Doro().CanSetReasoningEffort() || p.setEffort(llm.EffortHigh) == nil {
+		t.Fatal("the transport cannot send effort")
+	}
+}
+
+func TestInactiveHistoryRetainsToolSource(t *testing.T) {
+	a, tt := agentFixture(t, "mock", mockAgent())
+	p := a.active()
+	src := "'\x1b[31mred\x1b[0m'.length"
+	old := p.rows.Peek()[0]
+	p.rows.Set([]*row{{id: 10, kind: "tool", caption: "doro", text: src}, old})
+	tt.Frame()
+	if err := tt.Click("复制到提示符"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	tt.Type(" + 1")
+	if p.ai.Peek() || p.draft.String() != src+" + 1" {
+		t.Fatalf("wrong copied tool source %q", p.draft.String())
 	}
 }

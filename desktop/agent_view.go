@@ -30,7 +30,15 @@ func (a *workspace) busy(p *sheet) {
 			if v.confirm != nil {
 				ui.Text("允许这次执行吗？").Style(s.FontWeight(s.Semibold))
 				ui.Text("代码可使用当前窗口的本机权限，包括文件和命令。").Style(muted)
-				ui.Text(v.detail).Style(s.Font(mono), s.FontSize(14)).Selectable()
+				ui.Text("执行代码").Style(s.FontWeight(s.Semibold))
+				ui.Text(strings.ReplaceAll(v.detail, "\x1b", "\\x1b")).Style(s.Font(mono), s.FontSize(14), s.Background(surface), s.Padding(8)).Selectable()
+				ui.Divider()
+				if v.inputs == "" {
+					ui.Text("未传入参数").Style(muted)
+				} else {
+					ui.Text("输入参数").Style(s.FontWeight(s.Semibold))
+					ui.Text(v.inputs).Style(s.Font(mono), s.FontSize(14), s.Background(surface), s.Padding(8)).Selectable()
+				}
 				ui.Row().Style(s.Gap(12)).Children(func() {
 					ui.Button("拒绝").OnClick(func() { v.decide(false) })
 					ui.PrimaryButton("仅允许这次").OnClick(func() { v.decide(true) })
@@ -44,7 +52,7 @@ func (a *workspace) busy(p *sheet) {
 			}
 			send := func() { v.answer(v.reply.Peek(), v.asJS.Peek()) }
 			box := ui.TextArea(v.reply).Lines(1, 10).OnSubmit(send)
-			box.Label("回答问题").AutoFocus(ui.FocusOptions{PreventScroll: true})
+			v.field = box.Label("回答问题").AutoFocus(ui.FocusOptions{PreventScroll: true})
 			ui.Row().Style(s.Gap(10)).Children(func() {
 				ui.Checkbox(v.asJS, "按 JavaScript 求值")
 				ui.Spacer()
@@ -66,7 +74,7 @@ func (a *workspace) markdownRow(r *row) {
 
 func (a *workspace) modelButton() {
 	ui.Show(func() bool { return a.active().model.Get() != "" }, func() {
-		button := ui.ButtonBase().Label("选择模型").Tooltip(func() string { return a.active().model.Get() }).Style(s.Padding(6, 9), s.Radius(6), s.MaxWidth(255),
+		button := ui.ButtonBase().KeepFocus().Label("选择模型").Tooltip(func() string { return a.active().model.Get() }).Style(s.Padding(6, 9), s.Radius(6), s.MaxWidth(255),
 			s.Hover(s.Background(s.Palette.SurfaceHover)))
 		button.Children(func() {
 			ui.Row().Style(s.Gap(6)).Children(func() {
@@ -81,8 +89,18 @@ func (a *workspace) modelButton() {
 			})
 		})
 		open := ui.NewSignal(false)
+		ui.Watch(open.Get, func(show, _ bool) {
+			if !show && button.Valid() {
+				a.c.Post(func() {
+					if button.Valid() && button.Focused() {
+						a.focus()
+					}
+				})
+			}
+		})
 		button.OnClick(func() { flip(open) })
-		ui.Popover(button, open, func(ui.Element) {
+		ui.Popover(button, open, func(panel ui.Element) {
+			panel.OnShortcut(0, ui.KeyEscape, func() { open.Set(false); a.c.Post(a.focus) })
 			ui.DynamicOn(a.current.Get, func(_ string) {
 				p := ui.Untrack(a.active)
 				if p.win.Doro() == nil {
@@ -114,7 +132,7 @@ func (a *workspace) modelButton() {
 								}
 							})
 						})
-						if status.Capabilities != nil && status.Capabilities.Reasoning.IsSupported() {
+						if p.win.Doro().CanSetReasoningEffort() {
 							ui.Text("推理强度").Style(muted)
 							ui.Row().Style(s.Gap(3)).Children(func() {
 								for _, e := range []llm.ReasoningEffort{llm.EffortDefault, llm.EffortLow, llm.EffortMedium, llm.EffortHigh, llm.EffortXHigh} {
@@ -128,7 +146,7 @@ func (a *workspace) modelButton() {
 								}
 							})
 						}
-						if status.Capabilities != nil && status.Capabilities.Reasoning.IsSupported() {
+						if p.win.Doro().CanSetReasoningEffort() {
 							ui.Text(fmt.Sprintf("当前推理强度 %s", status.Effort.Effective())).Style(muted, s.FontSize(12))
 						}
 					})

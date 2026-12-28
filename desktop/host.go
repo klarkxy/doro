@@ -52,6 +52,7 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 			Ask: window.PromptAsker(ask),
 			Run: func(_ context.Context, w *window.Window, backend console.WindowBackend) error {
 				p.win, p.backend = w, backend
+				p.project = w.WorkDir()
 				close(start)
 				for {
 					select {
@@ -71,7 +72,11 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 		case <-done:
 			// A configuration error must not leave a half-mounted workspace
 			// or echo the offending value (which may be a credential).
-			p.append("note", "配置", "无法加载 doro 配置。当前只运行本地 JS，未挂载外部模块。可用 doro doctor 检查配置。")
+			if cli.DetectNesting(app.Getenv).Nested {
+				p.append("note", "嵌套", "在 doro 子进程中已停用嵌套 Agent。当前只运行本地 JS。")
+			} else {
+				p.append("note", "配置", "无法加载 doro 配置。当前只运行本地 JS，未挂载外部模块。可用 doro doctor 检查配置。")
+			}
 			return standalone(a, p)
 		case <-start:
 			p.release = sync.OnceFunc(func() { close(release); <-done })
@@ -90,6 +95,8 @@ type interaction struct {
 	question *window.Prompt
 	confirm  *agent.PermissionRequest
 	detail   string
+	inputs   string
+	field    ui.Element
 	done     <-chan struct{}
 	decision chan bool
 	once     sync.Once
@@ -147,7 +154,7 @@ func (a *workspace) permission(ctx context.Context, p *sheet, req agent.Permissi
 		if err != nil {
 			return deny, err
 		}
-		v.detail += "\n\ninputs = " + string(data)
+		v.inputs = string(data)
 	}
 	a.present(p, v)
 	defer a.dismiss(p, v)
@@ -225,9 +232,12 @@ func (p *sheet) toggleMode() {
 	if p.win.Doro() == nil || p.run.Peek() != nil || p.ended.Peek() {
 		return
 	}
-	p.saved = ""
+	if st := p.editors[p.draft]; st != nil && st.Composing() {
+		return
+	}
+	p.saved, p.otherSaved = p.otherSaved, p.saved
+	p.pos, p.otherPos = p.otherPos, p.pos
 	p.draft, p.alternate = p.alternate, p.draft
 	p.history, p.otherHistory = p.otherHistory, p.history
-	p.pos = len(p.history)
 	flip(p.ai)
 }

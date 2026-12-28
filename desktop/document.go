@@ -62,7 +62,7 @@ func (a *workspace) line(p *sheet, r *row) {
 			}
 			return caption
 		}).Style(s.Width(90), s.Shrink(0), s.Font(mono), s.FontSize(14), s.LineHeight(1.6), s.FontWeight(s.Semibold), s.TextColor(color), s.TextAlign(s.End))
-		text := ui.Text(func() string { return r.display(p) }).Style(s.Grow(1), s.MinWidth(0), s.Font(mono), s.LineHeight(1.5), s.FontSize(func() float32 { return float32(a.font.Get()) }))
+		text := ui.Text(func() string { return strings.ReplaceAll(r.display(p), "\x1b", "\\x1b") }).Style(s.Grow(1), s.MinWidth(0), s.Font(mono), s.LineHeight(1.5), s.FontSize(func() float32 { return float32(a.font.Get()) }))
 		if r.kind == "error" || r.kind == "log" || r.kind == "note" {
 			text.Style(s.TextColor(color))
 		}
@@ -74,11 +74,23 @@ func (a *workspace) line(p *sheet, r *row) {
 				if p.ai.Peek() != (r.kind == "question") {
 					p.toggleMode()
 				}
+				if p.ai.Peek() != (r.kind == "question") {
+					return
+				}
 				old := p.draft.String()
 				if old != "" {
 					old += "\n"
 				}
 				p.draft.Set(old + r.text)
+				target := p.draft
+				a.c.Post(func() {
+					if a.closed.Load() || p.draft != target || p.run.Peek() != nil {
+						return
+					}
+					if st := p.editors[target]; st != nil {
+						st.Select(target.Len(), target.Len())
+					}
+				})
 				p.pos = len(p.history)
 				if st := p.editors[p.draft]; st != nil {
 					st.Select(p.draft.Len(), p.draft.Len())

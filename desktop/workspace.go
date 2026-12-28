@@ -16,6 +16,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 
+	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/window"
 	"github.com/klarkxy/doro/mode"
@@ -114,31 +115,38 @@ type row struct {
 }
 
 type sheet struct {
-	id            string
-	title         *ui.Signal[string]
-	win           *window.Window
-	backend       console.WindowBackend
-	release       func()
-	model         *ui.Signal[string]
-	modelRevision *ui.Signal[int]
-	ai            *ui.Signal[bool]
-	alternate     *editor.Buffer
-	otherHistory  []string
-	waiting       *ui.Signal[*interaction]
-	stream        *row
-	editors       map[*editor.Buffer]*editor.State
-	live          *ui.Signal[bool]
-	list          *ui.ListElement[*row, int]
-	rows          *ui.Signal[[]*row]
-	draft         *editor.Buffer
-	field         ui.Element
-	history       []string
-	pos           int
-	saved         string
-	run           *ui.Signal[*execution]
-	number        int
-	generation    *ui.Signal[int]
-	ended         *ui.Signal[bool]
+	id              string
+	title           *ui.Signal[string]
+	win             *window.Window
+	backend         console.WindowBackend
+	release         func()
+	model           *ui.Signal[string]
+	modelRevision   *ui.Signal[int]
+	ai              *ui.Signal[bool]
+	alternate       *editor.Buffer
+	otherHistory    []string
+	otherPos        int
+	otherSaved      string
+	project         string
+	cwd             *ui.Signal[string]
+	lastEnd         *agent.TurnEndEvent
+	answerDisplayed bool
+	comment         bool
+	waiting         *ui.Signal[*interaction]
+	stream          *row
+	editors         map[*editor.Buffer]*editor.State
+	live            *ui.Signal[bool]
+	list            *ui.ListElement[*row, int]
+	rows            *ui.Signal[[]*row]
+	draft           *editor.Buffer
+	field           ui.Element
+	history         []string
+	pos             int
+	saved           string
+	run             *ui.Signal[*execution]
+	number          int
+	generation      *ui.Signal[int]
+	ended           *ui.Signal[bool]
 }
 
 type execution struct {
@@ -160,6 +168,10 @@ func (a *workspace) addSheet() error {
 	if err := a.open(a, s); err != nil {
 		return err
 	}
+	if s.project == "" {
+		s.project = a.dir
+	}
+	s.cwd = ui.NewSignal(s.project)
 	s.win.Renderer().LockColorOff()
 	if s.ai.Peek() {
 		s.alternate.SetLanguage(editor.LanguageFor("prompt.js"))
@@ -237,6 +249,9 @@ func (a *workspace) submit(s *sheet) {
 	if cls.Kind == console.InputEmpty {
 		return
 	}
+	s.lastEnd = nil
+	s.comment = cls.Kind == console.InputCommentOnly
+	s.answerDisplayed = false
 	s.history = append(s.history, text)
 	s.pos = len(s.history)
 	s.saved = ""
@@ -317,7 +332,9 @@ func (a *workspace) submit(s *sheet) {
 		resolved.Store(true)
 		close(finished)
 		interrupts.Wait()
-		if !out.Exit {
+		if out.Exit {
+			s.release()
+		} else {
 			if _, ok := s.win.LiveVM(); !ok {
 				out.SessionClosed = true
 			}
@@ -357,6 +374,11 @@ func (s *sheet) finish(out console.SubmitOutcome, err error) {
 	s.run.Set(nil)
 	s.waiting.Set(nil)
 	s.endStream()
+	if !out.Exit {
+		if dir := s.win.WorkDir(); dir != "" {
+			s.cwd.Set(dir)
+		}
+	}
 	if d := s.win.Doro(); d != nil {
 		s.model.Set(d.Status().Model)
 		s.modelRevision.Update(func(n int) int { return n + 1 })
@@ -443,7 +465,10 @@ func (s *sheet) consume(ev console.WindowEvent) {
 		}
 		s.endStream()
 		s.number++
-		r := &row{id: s.number, kind: kind, caption: label, text: console.StripANSI(text)}
+		if kind != "tool" && kind != "reply" {
+			text = console.StripANSI(text)
+		}
+		r := &row{id: s.number, kind: kind, caption: label, text: text}
 		s.beforeBusy(r)
 		return r
 	}
@@ -460,6 +485,8 @@ func (s *sheet) consume(ev console.WindowEvent) {
 		}
 	case console.EventTurnEnd:
 		if end := ev.TurnEnd; end != nil {
+			s.lastEnd = end
+			s.answerDisplayed = end.FinalText != ""
 			if s.stream == nil && end.FinalText != "" {
 				write("reply", "doro", end.FinalText)
 			}
@@ -474,7 +501,7 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			write("note", "追问", ev.AskPrompt.Question)
 		}
 	case console.EventPermissionReply:
-		if ev.PermissionReply != nil && string(ev.PermissionReply.Decision) == "deny" {
+		if ev.PermissionReply != nil && ev.PermissionReply.Decision == agent.PermissionDeny {
 			write("note", "授权", "已拒绝这次执行。")
 		}
 	case console.EventToolCallResult:
@@ -483,7 +510,8 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			return
 		}
 		write("log", "日志", renderer.RenderLogs(0, t.Logs, t.LogsTruncated, t.LogsDropped, false))
-		if t.HasResult {
+		duplicate := s.comment && s.answerDisplayed && ev.FloorDepth == 0 && ev.Actor == "user" && s.lastEnd != nil && t.Result == s.lastEnd.FinalText
+		if t.HasResult && !duplicate {
 			label := "结果"
 			if ev.TurnIndex > 0 {
 				label = fmt.Sprintf("_%d", ev.TurnIndex)

@@ -69,7 +69,11 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		var emit func(console.WindowEvent) error
 		if submission.Number != 0 {
 			w.activeMu.RLock()
-			if w.activeSubmitID == submission.Number && !w.activeExitRequested {
+			if w.activeSubmitID == submission.Number && w.activeExitRequested {
+				w.activeMu.RUnlock()
+				return nil, mode.ErrClosed
+			}
+			if w.activeSubmitID == submission.Number {
 				cancel, emit = w.activeCancel, w.activeEmit
 			} else {
 				// A direct Session.Submit can use context.WithoutCancel on a

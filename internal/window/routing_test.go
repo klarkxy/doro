@@ -584,3 +584,62 @@ func TestDirectExitDoesNotOwnAnnouncedTurn(t *testing.T) {
 		t.Fatalf("wrong root %+v %+v %v", result, id, err)
 	}
 }
+
+func TestPublishedIdentityDuringWakeNotification(t *testing.T) {
+	key := host.SessionKey{Name: "wake-observer"}
+	b := NewHostBridge(key, mode.Options{})
+	var w *Window
+	var notified bool
+	mgr, err := host.NewManager(host.Config{DisableReaper: true, VMFactory: b.VMFactory(), ArchiveObserver: host.ArchiveObserverFuncs{
+		Woken: func(snap host.SessionSnapshot, _ *host.ArchiveRecord) {
+			if w == nil {
+				return
+			}
+			notified = true
+			id, live := w.LiveVM()
+			if !live || id.SessionID != snap.SessionID || id.Generation != snap.VMGeneration {
+				t.Errorf("published during wake %+v %v", id, live)
+			}
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	if _, err := mgr.Acquire(t.Context(), key, host.AcquireOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	w, err = New(Config{HostBridge: b, HostSessionControl: mgr.SessionControl(key)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if _, err = mgr.Archive(t.Context(), key, host.ArchiveReasonManual); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = mgr.Acquire(t.Context(), key, host.AcquireOptions{}); err != nil || !notified {
+		t.Fatalf("wake %v, err %v", notified, err)
+	}
+}
+
+func TestExitRejectsNextToolInBatch(t *testing.T) {
+	client := llm.NewMockClient(func(_ context.Context, _ llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+		calls := []llm.ToolCall{{ID: "exit", Name: agent.DefaultToolName, Arguments: json.RawMessage(`{"code":"exit(7)"}`)}, {ID: "late", Name: agent.DefaultToolName, Arguments: json.RawMessage(`{"code":"await user.ask('late')"}`)}}
+		for i := range calls {
+			_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &calls[i]})
+		}
+		return llm.Response{ToolCalls: calls, StopReason: llm.StopReasonToolUse}, nil
+	})
+	w, err := New(Config{Agent: &DoroConfig{Client: client, Model: "mock"}, UserAsker: func(_ context.Context, r UserAskRequest) (UserAskReply, error) {
+		t.Errorf("prompt after exit %+v", r)
+		return UserAskReply{}, context.Canceled
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	out, err := w.Submit(t.Context(), console.SubmitRequest{Code: "// exit now"}, nil)
+	if !out.Exit || out.ExitCode != 7 {
+		t.Fatalf("exit %+v, %v", out, err)
+	}
+}

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -84,7 +84,7 @@ func TestMCPReloadGuardAndSymlink(t *testing.T) {
 	outer := t.TempDir()
 	root := filepath.Join(outer, "modules")
 	file := writeLocalModule(t, root, "safe/index.js", "exports.n = 7")
-	loader, err := NewGuardedDirSourceLoader(root, preset.PathGuardConfig{
+	loader, err := NewGuardedDirSourceLoader(root, pathguard.PathGuardConfig{
 		ProtectedPaths: []string{filepath.Join(root, "node_modules", "safe", "index.js")},
 	})
 	if err != nil {

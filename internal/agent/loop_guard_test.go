@@ -1063,7 +1063,7 @@ func TestTurnRef_RealModePreviewSourceTruncationAndTypeAwareHints(t *testing.T) 
 			},
 			{
 				name: "dollar_exec_preview_truncated",
-				// JS property order produced by internal/preset/dollar.go decorateOutput.
+				// JS property order produced by internal/hostcap/dollar.go decorateOutput.
 				code: `({ stdout: 'c'.repeat(500), stderr: '', exitCode: 0, stdoutTruncated: true, stderrTruncated: false, timedOut: false, durationMs: 15 })`,
 			},
 			{

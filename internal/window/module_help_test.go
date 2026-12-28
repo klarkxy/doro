@@ -4,12 +4,12 @@ import (
 	"testing"
 
 	"github.com/klarkxy/doro/internal/host"
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/mode"
 )
 
 func TestWindowOverlayPackageHelp(t *testing.T) {
-	build, err := preset.DefaultRegistry().Build(t.Context(), []string{"coding"}, preset.ApplyOptions{
+	build, err := hostcap.Build(t.Context(), hostcap.FullLocal(), hostcap.ApplyOptions{
 		WorkDir: t.TempDir(), TrustMode: true, InitialEnv: []string{},
 	}, nil)
 	if err != nil {

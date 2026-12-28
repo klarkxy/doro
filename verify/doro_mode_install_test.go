@@ -91,7 +91,7 @@ func checkModeWindow(t *testing.T, call func(map[string]any) mcpserver.RunCodeOu
 
 func checkModeDescription(t *testing.T, field, value string, withCLI bool) {
 	t.Helper()
-	for _, term := range []string{"help.search", "filesystem", "subprocess", "coding"} {
+	for _, term := range []string{"help.search", "filesystem", "subprocess", "workspace"} {
 		if !strings.Contains(value, term) {
 			t.Fatalf("%s missing %q", field, term)
 		}

@@ -37,7 +37,7 @@ func TestDoctorLocalModuleSubpaths(t *testing.T) {
 		protected, conflict bool
 	}{
 		{"downstream", "mcp", "./svc", false, true},
-		{"custom preset", "@private/lib", "./svc", false, true},
+		{"builtin package", "process", "./index.js", false, true},
 		{"not exported", "mcp", "./other", false, false},
 		{"protected target", "mcp", "./svc", true, false},
 	} {
@@ -47,8 +47,7 @@ func TestDoctorLocalModuleSubpaths(t *testing.T) {
 			if tc.pkg == "mcp" {
 				cfg.MCPServers = []string{"svc=" + endpoint.URL + "/private"}
 			} else {
-				registerDoctorPreset(t, app, "private-preset", []string{"\u2003" + tc.pkg + "/svc\t"}, nil)
-				cfg.Presets = []string{"private-preset"}
+				cfg.Presets = []string{"coding"}
 			}
 			dir := filepath.Join(app.WorkDir, cfg.ModulesDir, tc.pkg)
 			// The manifest hides both the root index and any undeclared file.
@@ -90,39 +89,42 @@ func TestDoctorLocalConflictBudget(t *testing.T) {
 	flags := DefaultCommonFlagsForMode(ModeMCP)
 	flags.WorkDir = app.WorkDir
 	flags.ModulesDir = filepath.Join(app.WorkDir, "private-modules")
+	flags.Presets = []string{"readonly"}
 	flags.MCPServers = []string{"svc=stdio:private"}
 	writeDoctorModule(t, flags.ModulesDir, "mcp/package.json", `{"exports":{"./svc":"./private.js"}}`)
 	writeDoctorModule(t, flags.ModulesDir, "mcp/private.js", "throw Error('private-script')")
 	writeDoctorModule(t, flags.ModulesDir, "visible-private.js", "")
 
-	// One verified miss consumes the entire 1 MiB manifest budget. Sorting
-	// all declarations together puts it before or after the downstream name.
+	// One verified miss on "fs" (sorted before "mcp/svc") consumes the entire
+	// 1 MiB manifest budget, leaving mcp, mcp/svc, session, and workspace unchecked.
 	const manifest = `{"exports":{}}`
-	for _, pkg := range []string{"a-private", "z-private"} {
-		registerDoctorPreset(t, app, pkg, []string{pkg + "/missing", "@private/absent"}, nil)
-		writeDoctorModule(t, flags.ModulesDir, "node_modules/"+pkg+"/package.json",
-			manifest+strings.Repeat(" ", (1<<20)-len(manifest)))
-	}
-	flags.Presets = []string{"a-private"}
+	fsManifest := filepath.Join(flags.ModulesDir, "node_modules/fs/package.json")
+	writeDoctorModule(t, flags.ModulesDir, "node_modules/fs/package.json",
+		manifest+strings.Repeat(" ", (1<<20)-len(manifest)))
 	report := doctorReport{out: out}
 	report.capabilities(app.readDoctorCapabilities(flags))
 	if report.exit != 0 || strings.Contains(out.String(), "private") || strings.Contains(out.String(), "svc") ||
 		strings.Contains(out.String(), app.WorkDir) || strings.Contains(out.String(), "No conflicts") {
 		t.Fatalf("unexpected local conflict report: %s", out)
 	}
-	// Only mcp, mcp/svc and session remain unchecked against the mount.
-	// The listed package is not a declaration. Catalog verification is separate.
 	requireDoctorOutput(t, out.String(), "PASS  capabilities", "local modules=1",
-		"SKIP  local conflicts  Unverified against local modules (names=3)", "0 filtered by the catalog, 4 unverified")
+		"SKIP  local conflicts  Unverified against local modules (names=4)", "0 filtered by the catalog, 2 unverified")
 
-	flags.Presets = []string{"z-private"}
+	// Moving the 1 MiB manifest to "workspace" (sorted after "mcp/svc") lets the
+	// probe reach mcp/svc before exhausting budget and detect the collision.
+	if err := os.Remove(fsManifest); err != nil {
+		t.Fatal(err)
+	}
+	writeDoctorModule(t, flags.ModulesDir, "node_modules/workspace/package.json",
+		manifest+strings.Repeat(" ", (1<<20)-len(manifest)))
 	if _, problem := app.readDoctorCapabilities(flags); !strings.Contains(problem, "Local module name conflict") {
 		t.Fatalf("missed earlier downstream conflict: %q", problem)
 	}
 
 	// The independent top-level listing can still prove a collision when
 	// the exact-name probe runs out of budget before reaching session.
-	flags.Presets = []string{"a-private"}
+	writeDoctorModule(t, flags.ModulesDir, "node_modules/fs/package.json",
+		manifest+strings.Repeat(" ", (1<<20)-len(manifest)))
 	writeDoctorModule(t, flags.ModulesDir, "session.js", "")
 	if _, problem := app.readDoctorCapabilities(flags); !strings.Contains(problem, "Local module name conflict") {
 		t.Fatalf("lost listed conflict after probe exhaustion: %q", problem)

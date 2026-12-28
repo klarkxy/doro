@@ -16,10 +16,13 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/catalog"
 	"github.com/klarkxy/doro/internal/debuglog"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/llm"
+	"github.com/klarkxy/doro/internal/mcpbridge"
 	"github.com/klarkxy/doro/internal/mcpserver"
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -72,12 +75,11 @@ type App struct {
 	Version   string
 	Commit    string
 	BuildDate string
-	Presets   *preset.Registry
 	Stdin     io.Reader
 	Stdout    io.Writer
 	Stderr    io.Writer
 
-	// WorkDir optionally overrides os.Getwd() for preset ApplyOptions.
+	// WorkDir optionally overrides os.Getwd() for hostcap ApplyOptions.
 	WorkDir string
 
 	// Getenv optionally overrides os.Getenv (useful in tests).
@@ -123,13 +125,18 @@ type App struct {
 	// is fully configured. The CLI owns and closes the host when Run returns.
 	Frontend *WindowFrontend
 
+	// ExtraNativeModules optionally registers additional embedder-supplied native
+	// modules on top of built host capabilities (e.g. host integrations or test probes).
+	// It is never exposed via CLI flags or config files.
+	ExtraNativeModules []mode.NativeModule
+
 	// Hooks for follow-up issues (#48 run/repl, #50/#51 interactive agent & -p).
 	AgentHandler func(ctx context.Context, inv AgentInvocation) int
 	RunHandler   func(ctx context.Context, inv RunInvocation) int
 	REPLHandler  func(ctx context.Context, inv REPLInvocation) int
 }
 
-// NewApp creates an App wired with default IO streams and the default empty preset registry.
+// NewApp creates an App wired with default IO streams.
 func NewApp(version string, stdin io.Reader, stdout, stderr io.Writer) *App {
 	if strings.TrimSpace(version) == "" {
 		version = DefaultVersion
@@ -145,7 +152,6 @@ func NewApp(version string, stdin io.Reader, stdout, stderr io.Writer) *App {
 	}
 	return &App{
 		Version: version,
-		Presets: preset.DefaultRegistry(),
 		Stdin:   stdin,
 		Stdout:  stdout,
 		Stderr:  stderr,
@@ -188,13 +194,6 @@ func (a *App) getenv(key string) string {
 	return os.Getenv(key)
 }
 
-func (a *App) presetRegistry() *preset.Registry {
-	if a.Presets != nil {
-		return a.Presets
-	}
-	return preset.DefaultRegistry()
-}
-
 func (a *App) workDir() string {
 	if strings.TrimSpace(a.WorkDir) != "" {
 		return a.WorkDir
@@ -206,13 +205,13 @@ func (a *App) workDir() string {
 	return wd
 }
 
-func (a *App) applyOptionsForFlags(common CommonFlags, secretValues []string) preset.ApplyOptions {
+func (a *App) applyOptionsForFlags(common CommonFlags, secretValues []string) hostcap.ApplyOptions {
 	dirs := common.EffectiveWorkDirs(a.workDir())
 	primary := ""
 	if len(dirs) > 0 {
 		primary = dirs[0]
 	}
-	return preset.ApplyOptions{
+	return hostcap.ApplyOptions{
 		WorkDir:        primary,
 		WorkDirs:       dirs,
 		ConfineWorkDir: common.ConfineWorkDir,
@@ -433,13 +432,11 @@ func (a *App) runAgent(args []string) int {
 	}
 
 	common.Presets = presetsFlag.Values()
-	// Boundary #3: local interactive `doro` defaults to the coding host preset
+	// Boundary #3: local interactive `doro` defaults to full local host capabilities
 	// in v0.1 YOLO mode (unless --preset was explicitly supplied or --trust-mode=false);
 	// `doro -p` stays zero-module by default.
 	if m == ModeAgent && !presetExplicit && common.TrustMode {
-		if _, ok := a.presetRegistry().Get(preset.CodingPresetName); ok {
-			common.Presets = []string{preset.CodingPresetName}
-		}
+		common.Presets = []string{legacyPresetCoding}
 	}
 	if err := common.Validate(m); err != nil {
 		return failConfig("%v", err)
@@ -506,7 +503,7 @@ func (a *App) runAgent(args []string) int {
 	}
 
 	// 1. Validate presets (metadata only).
-	resolvedPresets, err := a.presetRegistry().Resolve(common.Presets)
+	resolvedCaps, presetDetails, err := resolveLegacyPresets(common.Presets)
 	if err != nil {
 		return failConfig("%v", err)
 	}
@@ -614,11 +611,11 @@ func (a *App) runAgent(args []string) int {
 		if _, err := CheckNesting(m, common.AllowNested, a.getenv); err != nil {
 			return failConfig("%v", err)
 		}
-		if err := CheckTrustMode(m, common.TrustMode, resolvedPresets); err != nil {
+		if err := CheckTrustMode(m, common.TrustMode, resolvedCaps); err != nil {
 			return failConfig("%v", err)
 		}
 	} else {
-		if err := CheckTrustMode(ModeREPL, common.TrustMode, resolvedPresets); err != nil {
+		if err := CheckTrustMode(ModeREPL, common.TrustMode, resolvedCaps); err != nil {
 			return failConfig("%v", err)
 		}
 	}
@@ -671,8 +668,8 @@ func (a *App) runAgent(args []string) int {
 			fmt.Fprintf(a.stderr(), "doro: %v\n", err)
 			return 1
 		}
-		eff := a.assembleEffectiveConfig(m, common, resolvedPresets, initialBuild.Modules)
-		eff.taskIndex = preset.CapabilitySummaryWithBudget(initialBuild.Registry, a.buildSecretScrubber(secretValues...).Redact, eff.MaxSummaryBytes)
+		eff := a.assembleEffectiveConfig(m, common, resolvedCaps, presetDetails, initialBuild.Modules)
+		eff.taskIndex = catalog.CapabilitySummaryWithBudget(initialBuild.Registry, a.buildSecretScrubber(secretValues...).Redact, eff.MaxSummaryBytes)
 		if eff.WorkDir == "" {
 			eff.WorkDir = effectiveWD
 		}
@@ -710,12 +707,12 @@ func (a *App) runAgent(args []string) int {
 	}
 	defer buildRes.Close()
 
-	eff := a.assembleEffectiveConfig(m, common, resolvedPresets, buildRes.Modules)
-	eff.taskIndex = preset.CapabilitySummaryWithBudget(buildRes.Registry, a.buildSecretScrubber(secretValues...).Redact, eff.MaxSummaryBytes)
+	eff := a.assembleEffectiveConfig(m, common, resolvedCaps, presetDetails, buildRes.Modules)
+	eff.taskIndex = catalog.CapabilitySummaryWithBudget(buildRes.Registry, a.buildSecretScrubber(secretValues...).Redact, eff.MaxSummaryBytes)
 	if eff.WorkDir == "" {
 		eff.WorkDir = effectiveWD
 	}
-	modeOpts := a.buildModeOptions(common, buildRes.Registry, secretValues...)
+	modeOpts := a.buildModeOptions(common, buildRes, secretValues...)
 
 	if a.AgentHandler != nil {
 		return a.AgentHandler(ctx, AgentInvocation{
@@ -738,24 +735,25 @@ func (a *App) runAgent(args []string) int {
 	}
 
 	return a.defaultRunAgent(ctx, agentRunOptions{
-		Mode:           m,
-		Prompt:         promptVal,
-		JSON:           common.JSONOutput,
-		OutputPath:     outputPath,
-		OutputSchema:   compiledOutputSchema,
-		Confirm:        confirmFlag,
-		HistoryPath:    strings.TrimSpace(historyPath),
-		SystemPrompt:   resolvedSystemPrompt,
-		MaxSteps:       maxSteps,
-		MaxToolCalls:   maxToolCalls,
-		MaxDuration:    maxDuration,
-		MaxTotalTokens: maxTokensBudget,
-		ToolTimeout:    common.Timeout,
-		ModelConfig:    modelCfg,
-		Effective:      eff,
-		ModeOptions:    modeOpts,
-		InterruptCh:    interruptCh,
-		DebugRecorder:  debugRec,
+		Mode:             m,
+		Prompt:           promptVal,
+		JSON:             common.JSONOutput,
+		OutputPath:       outputPath,
+		OutputSchema:     compiledOutputSchema,
+		Confirm:          confirmFlag,
+		HistoryPath:      strings.TrimSpace(historyPath),
+		SystemPrompt:     resolvedSystemPrompt,
+		MaxSteps:         maxSteps,
+		MaxToolCalls:     maxToolCalls,
+		MaxDuration:      maxDuration,
+		MaxTotalTokens:   maxTokensBudget,
+		ToolTimeout:      common.Timeout,
+		ModelConfig:      modelCfg,
+		Effective:        eff,
+		ModeOptions:      modeOpts,
+		BootstrapScripts: buildRes.BootstrapScripts,
+		InterruptCh:      interruptCh,
+		DebugRecorder:    debugRec,
 	})
 }
 
@@ -832,9 +830,7 @@ func (a *App) runScript(args []string) int {
 	markVisitedCommonFlags(fs, &common)
 	common.Presets = presetsFlag.Values()
 	if !presetExplicit && common.TrustMode {
-		if _, ok := a.presetRegistry().Get(preset.CodingPresetName); ok {
-			common.Presets = []string{preset.CodingPresetName}
-		}
+		common.Presets = []string{legacyPresetCoding}
 	}
 	if err := common.Validate(ModeRun); err != nil {
 		fmt.Fprintf(a.stderr(), "run: %v\n", err)
@@ -862,12 +858,12 @@ func (a *App) runScript(args []string) int {
 	scriptPath := fs.Arg(0)
 	scriptArgs := fs.Args()[1:]
 
-	resolvedPresets, err := a.presetRegistry().Resolve(common.Presets)
+	resolvedCaps, presetDetails, err := resolveLegacyPresets(common.Presets)
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "run: %v\n", err)
 		return 2
 	}
-	if err := CheckTrustMode(ModeRun, common.TrustMode, resolvedPresets); err != nil {
+	if err := CheckTrustMode(ModeRun, common.TrustMode, resolvedCaps); err != nil {
 		fmt.Fprintf(a.stderr(), "run: %v\n", err)
 		return 2
 	}
@@ -887,7 +883,8 @@ func (a *App) runScript(args []string) int {
 	}
 
 	liveStream := !common.JSONOutput && a.RunHandler == nil
-	buildRes, _, err := a.buildModulesAndMount(ctx, common, func(opts *preset.ApplyOptions) {
+	buildRes, _, err := a.buildModulesAndMount(ctx, common, func(opts *hostcap.ApplyOptions) {
+		opts.RunMode = true
 		opts.Argv = argv
 		opts.Stdin = scriptStdin
 		if a.RunHandler == nil {
@@ -920,8 +917,8 @@ func (a *App) runScript(args []string) int {
 	}
 	defer buildRes.Close()
 
-	eff := a.assembleEffectiveConfig(ModeRun, common, resolvedPresets, buildRes.Modules)
-	modeOpts := a.buildModeOptions(common, buildRes.Registry)
+	eff := a.assembleEffectiveConfig(ModeRun, common, resolvedCaps, presetDetails, buildRes.Modules)
+	modeOpts := a.buildModeOptions(common, buildRes)
 	if a.RunHandler == nil {
 		modeOpts.OnExit = ctrl.onExit
 	}
@@ -947,16 +944,14 @@ func (a *App) runScript(args []string) int {
 	debugRec := a.openDebugRecorder(ModeRun, common, eff.WorkDir)
 	defer debugRec.Close()
 
-	hasCoding := hasCodingPreset(eff.Presets)
-	bootstrapScripts := a.presetRegistry().BootstrapScripts(eff.Presets)
 	return a.defaultRunScript(ctx, runScriptOptions{
 		ScriptPath:       scriptPath,
 		InputsRaw:        *inputsRaw,
 		JSON:             common.JSONOutput,
 		Timeout:          common.Timeout,
 		ModeOptions:      modeOpts,
-		BootstrapScripts: bootstrapScripts,
-		LiveConsole:      hasCoding && liveStream,
+		BootstrapScripts: buildRes.BootstrapScripts,
+		LiveConsole:      liveStream,
 		Control:          ctrl,
 		Interrupt:        interruptCh,
 		DebugRecorder:    debugRec,
@@ -992,9 +987,7 @@ func (a *App) runREPL(args []string) int {
 	markVisitedCommonFlags(fs, &common)
 	common.Presets = presetsFlag.Values()
 	if !presetExplicit && common.TrustMode {
-		if _, ok := a.presetRegistry().Get(preset.CodingPresetName); ok {
-			common.Presets = []string{preset.CodingPresetName}
-		}
+		common.Presets = []string{legacyPresetCoding}
 	}
 	if err := common.Validate(ModeREPL); err != nil {
 		fmt.Fprintf(a.stderr(), "repl: %v\n", err)
@@ -1017,12 +1010,12 @@ func (a *App) runREPL(args []string) int {
 		return a.writeEffectiveConfig(eff)
 	}
 
-	resolvedPresets, err := a.presetRegistry().Resolve(common.Presets)
+	resolvedCaps, presetDetails, err := resolveLegacyPresets(common.Presets)
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "repl: %v\n", err)
 		return 2
 	}
-	if err := CheckTrustMode(ModeREPL, common.TrustMode, resolvedPresets); err != nil {
+	if err := CheckTrustMode(ModeREPL, common.TrustMode, resolvedCaps); err != nil {
 		fmt.Fprintf(a.stderr(), "repl: %v\n", err)
 		return 2
 	}
@@ -1040,8 +1033,8 @@ func (a *App) runREPL(args []string) int {
 		return 1
 	}
 
-	eff := a.assembleEffectiveConfig(ModeREPL, common, resolvedPresets, buildRes.Modules)
-	modeOpts := a.buildModeOptions(common, buildRes.Registry)
+	eff := a.assembleEffectiveConfig(ModeREPL, common, resolvedCaps, presetDetails, buildRes.Modules)
+	modeOpts := a.buildModeOptions(common, buildRes)
 
 	interruptCh, stopInterrupts := forwardInterrupts(a.REPLInterrupt, 1)
 	defer stopInterrupts()
@@ -1076,7 +1069,7 @@ func (a *App) runREPL(args []string) int {
 	}
 
 	defer buildRes.Close()
-	return a.defaultRunREPL(ctx, interruptCh, common.JSONOutput, common.Timeout, modeOpts, a.presetRegistry().BootstrapScripts(eff.Presets), debugRec)
+	return a.defaultRunREPL(ctx, interruptCh, common.JSONOutput, common.Timeout, modeOpts, buildRes.BootstrapScripts, debugRec)
 }
 
 func (a *App) runMCP(args []string) int {
@@ -1197,12 +1190,12 @@ func (a *App) runMCP(args []string) int {
 	}
 
 	// Never touch model config in MCP mode; enforce trust mode before starting.
-	resolvedPresets, err := a.presetRegistry().Resolve(common.Presets)
+	resolvedCaps, _, err := resolveLegacyPresets(common.Presets)
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
 		return 2
 	}
-	if err := CheckTrustMode(ModeMCP, common.TrustMode, resolvedPresets); err != nil {
+	if err := CheckTrustMode(ModeMCP, common.TrustMode, resolvedCaps); err != nil {
 		fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
 		return 2
 	}
@@ -1226,7 +1219,7 @@ func (a *App) runMCP(args []string) int {
 		modulesReg = buildRes.Registry
 	}
 
-	mcpSpecs, _ := preset.ParseMCPServerSpecs(common.MCPServers)
+	mcpSpecs, _ := mcpbridge.ParseMCPServerSpecs(common.MCPServers)
 	mcpNames := make([]string, 0, len(mcpSpecs))
 	for _, spec := range mcpSpecs {
 		mcpNames = append(mcpNames, spec.Name)
@@ -1236,32 +1229,34 @@ func (a *App) runMCP(args []string) int {
 	defer debugRec.Close()
 
 	srv, err := mcpserver.New(mcpserver.Config{
-		Version:             a.version(),
-		TrustMode:           common.TrustMode,
-		Presets:             common.Presets,
-		BootstrapScripts:    a.presetRegistry().BootstrapScripts(common.Presets),
-		MCPServerNames:      mcpNames,
-		ModulesDir:          common.ModulesDir,
-		Modules:             modulesReg,
-		HasLocalModules:     strings.TrimSpace(common.ModulesDir) != "",
-		WorkDirs:            workDirs,
-		Namespace:           pool.Namespace,
-		MaxHotVMs:           pool.MaxHotVMs,
-		UnlimitedHotVMs:     pool.MaxHotVMs == 0,
-		IdleTTL:             pool.IdleTTL,
-		DisableIdleTTL:      pool.IdleTTL == 0,
-		ArchiveDir:          archiveDir,
-		DisableArchive:      pool.NoArchive,
-		ArchiveRetention:    pool.ArchiveRetention,
-		ArchiveNoExpiration: pool.ArchiveRetention == 0,
-		Timeout:             common.Timeout,
-		NoTimeout:           common.Timeout == 0,
-		MaxResultBytes:      common.MaxResultBytes,
-		MaxLogBytes:         common.MaxLogBytes,
-		MaxSummaryBytes:     common.MaxSummaryBytes,
-		InputLimits:         mode.InputLimits{MaxBytes: defaultCLIInputMaxBytes, MaxDepth: defaultCLIInputMaxDepth},
-		Secrets:             a.buildSecretScrubber(),
-		DebugRecorder:       debugRec,
+		Version:                 a.version(),
+		TrustMode:               common.TrustMode,
+		Presets:                 common.Presets,
+		BootstrapScripts:        buildRes.BootstrapScripts,
+		MisuseHints:             buildRes.MisuseHints,
+		UnavailableCapabilities: buildRes.UnavailableCapabilities,
+		MCPServerNames:          mcpNames,
+		ModulesDir:              common.ModulesDir,
+		Modules:                 modulesReg,
+		HasLocalModules:         strings.TrimSpace(common.ModulesDir) != "",
+		WorkDirs:                workDirs,
+		Namespace:               pool.Namespace,
+		MaxHotVMs:               pool.MaxHotVMs,
+		UnlimitedHotVMs:         pool.MaxHotVMs == 0,
+		IdleTTL:                 pool.IdleTTL,
+		DisableIdleTTL:          pool.IdleTTL == 0,
+		ArchiveDir:              archiveDir,
+		DisableArchive:          pool.NoArchive,
+		ArchiveRetention:        pool.ArchiveRetention,
+		ArchiveNoExpiration:     pool.ArchiveRetention == 0,
+		Timeout:                 common.Timeout,
+		NoTimeout:               common.Timeout == 0,
+		MaxResultBytes:          common.MaxResultBytes,
+		MaxLogBytes:             common.MaxLogBytes,
+		MaxSummaryBytes:         common.MaxSummaryBytes,
+		InputLimits:             mode.InputLimits{MaxBytes: defaultCLIInputMaxBytes, MaxDepth: defaultCLIInputMaxDepth},
+		Secrets:                 a.buildSecretScrubber(),
+		DebugRecorder:           debugRec,
 	})
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
@@ -1275,20 +1270,25 @@ func (a *App) runMCP(args []string) int {
 	return 0
 }
 
-func (a *App) buildModules(ctx context.Context, common CommonFlags, secretValues ...string) (*preset.BuildResult, error) {
+func (a *App) buildModules(ctx context.Context, common CommonFlags, secretValues ...string) (*hostcap.BuildResult, error) {
 	res, _, err := a.buildModulesAndMount(ctx, common, nil, secretValues...)
 	return res, err
 }
 
 // The build owns the startup mount. ACP borrows it to rebuild workspace rules
 // for each VM without resolving --modules-dir again.
-func (a *App) buildModulesAndMount(ctx context.Context, common CommonFlags, hook func(*preset.ApplyOptions), secretValues ...string) (build *preset.BuildResult, shared *mcpserver.ModuleMount, err error) {
-	mcpSpecs, err := preset.ParseMCPServerSpecs(common.MCPServers)
+func (a *App) buildModulesAndMount(ctx context.Context, common CommonFlags, hook func(*hostcap.ApplyOptions), secretValues ...string) (build *hostcap.BuildResult, shared *mcpserver.ModuleMount, err error) {
+	mcpSpecs, err := mcpbridge.ParseMCPServerSpecs(common.MCPServers)
 	if err != nil {
 		return nil, nil, err
 	}
 	if len(mcpSpecs) > 0 && !common.TrustMode {
 		return nil, nil, fmt.Errorf("%w: --mcp-server requires --trust-mode because downstream MCP tools run without isolation or approval (#17)", ErrTrustModeRequired)
+	}
+
+	caps, _, err := resolveLegacyPresets(common.Presets)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	var mount *mcpserver.ModuleMount
@@ -1314,20 +1314,20 @@ func (a *App) buildModulesAndMount(ctx context.Context, common CommonFlags, hook
 	if err != nil {
 		return nil, nil, err
 	}
-	res, err := a.presetRegistry().Build(ctx, common.Presets, applyOpts, loader)
+	res, err := hostcap.Build(ctx, caps, applyOpts, loader)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	if len(common.CLI) > 0 {
-		if err := addCLIMetadata(res.Registry, common, a.buildSecretScrubber(secretValues...)); err != nil {
+		if err := addCLIMetadata(res.Static, common, a.buildSecretScrubber(secretValues...)); err != nil {
 			_ = res.Close()
 			return nil, nil, err
 		}
 	}
 	if len(mcpSpecs) > 0 {
-		scrubber := preset.NewSecretScrubberFromEnv(os.Environ(), secretValues...)
-		bridge, err := preset.ConnectMCPBridgeWithOptions(ctx, mcpSpecs, preset.MCPBridgeOptions{
+		scrubber := secrets.NewSecretScrubberFromEnv(os.Environ(), secretValues...)
+		bridge, err := mcpbridge.ConnectMCPBridgeWithOptions(ctx, mcpSpecs, mcpbridge.MCPBridgeOptions{
 			ChildEnv: ChildEnv,
 			Secrets:  scrubber,
 		})
@@ -1345,6 +1345,17 @@ func (a *App) buildModulesAndMount(ctx context.Context, common CommonFlags, hook
 		if err := applyMCPHints(reg, common.MCPHints, scrubber); err != nil {
 			_ = res.Close()
 			return nil, nil, err
+		}
+		res.RefreshModules()
+	}
+
+	if len(a.ExtraNativeModules) > 0 {
+		reg := res.EnsureRegistry(loader)
+		for _, mod := range a.ExtraNativeModules {
+			if err := reg.RegisterModule(mod); err != nil {
+				_ = res.Close()
+				return nil, nil, err
+			}
 		}
 		res.RefreshModules()
 	}
@@ -1443,10 +1454,10 @@ const (
 	defaultCLIInputMaxDepth = 128
 )
 
-func (a *App) buildSecretScrubber(secretValues ...string) *preset.SecretScrubber {
-	scrubber := preset.NewSecretScrubberFromEnv(os.Environ(), secretValues...)
+func (a *App) buildSecretScrubber(secretValues ...string) *secrets.SecretScrubber {
+	scrubber := secrets.NewSecretScrubberFromEnv(os.Environ(), secretValues...)
 	if a != nil && a.Getenv != nil {
-		for _, k := range preset.DefaultSecretEnvVars {
+		for _, k := range secrets.DefaultSecretEnvVars {
 			if v := a.Getenv(k); v != "" {
 				scrubber.AddValue(v)
 			}
@@ -1455,20 +1466,16 @@ func (a *App) buildSecretScrubber(secretValues ...string) *preset.SecretScrubber
 	return scrubber
 }
 
-func (a *App) buildModeOptions(common CommonFlags, reg *mode.StaticRegistry, secretValues ...string) mode.Options {
-	var modReg mode.ModuleRegistry
-	if reg != nil {
-		modReg = reg
-	}
+func (a *App) buildModeOptions(common CommonFlags, buildRes *hostcap.BuildResult, secretValues ...string) mode.Options {
 	scrubber := a.buildSecretScrubber(secretValues...)
-	return mode.Options{
-		Modules:               modReg,
+	opts := mode.Options{
 		InputLimits:           mode.InputLimits{MaxBytes: defaultCLIInputMaxBytes, MaxDepth: defaultCLIInputMaxDepth},
 		MaxResultBytes:        common.MaxResultBytes,
 		MaxLogBytes:           common.MaxLogBytes,
 		MaxBackgroundLogBytes: common.MaxLogBytes,
 		Redact:                scrubber.Redact,
 	}
+	return buildRes.ApplyModeOptions(opts)
 }
 
 // bootstrapModeSession silently executes preset convenience-global bootstrap

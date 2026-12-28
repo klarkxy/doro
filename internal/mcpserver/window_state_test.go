@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/host"
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -22,9 +22,11 @@ type windowClient struct {
 
 func openWindowClient(t *testing.T, root, archive, name string) windowClient {
 	t.Helper()
-	reg := preset.DefaultRegistry()
-	presets := []string{name}
-	res, err := reg.Build(t.Context(), presets, preset.ApplyOptions{
+	caps := hostcap.FullLocal()
+	if name == "readonly" {
+		caps = hostcap.ReadOnly()
+	}
+	res, err := hostcap.Build(t.Context(), caps, hostcap.ApplyOptions{
 		WorkDir: root, ConfineWorkDir: true, TrustMode: true,
 		InitialEnv: []string{"DORO_FIXTURE_BASE=original"},
 	}, nil)
@@ -33,8 +35,9 @@ func openWindowClient(t *testing.T, root, archive, name string) windowClient {
 	}
 	t.Cleanup(func() { _ = res.Close() })
 	srv, err := New(Config{
-		TrustMode: true, Modules: res.Registry, Presets: presets,
-		BootstrapScripts: reg.BootstrapScripts(presets), WorkDirs: []string{root},
+		TrustMode: true, Modules: res.Registry, Presets: []string{name},
+		BootstrapScripts: res.BootstrapScripts, WorkDirs: []string{root},
+		MisuseHints: res.MisuseHints, UnavailableCapabilities: res.UnavailableCapabilities,
 		DisableArchive: archive == "", ArchiveDir: archive,
 	})
 	if err != nil {
@@ -184,8 +187,7 @@ func TestMCPWindowChildFollowsMutableEnv(t *testing.T) {
 
 func TestReadOnlyMCPInferredBootstrap(t *testing.T) {
 	root := t.TempDir()
-	reg := preset.DefaultRegistry()
-	res, err := reg.Build(t.Context(), []string{"readonly"}, preset.ApplyOptions{
+	res, err := hostcap.Build(t.Context(), hostcap.ReadOnly(), hostcap.ApplyOptions{
 		WorkDir: root, ConfineWorkDir: true,
 	}, nil)
 	if err != nil {
@@ -197,7 +199,7 @@ func TestReadOnlyMCPInferredBootstrap(t *testing.T) {
 		presets, scripts []string
 		want             string
 	}{
-		{"inferred", []string{"readonly", " readonly "}, nil, "readonly,fs,cd,pwd,glob"},
+		{"inferred", []string{"readonly", " readonly "}, nil, "fs,cd,pwd,glob"},
 		{"explicit", []string{"readonly"}, []string{`globalThis.fromHost = "ok"`}, ""},
 		{"no preset", nil, nil, ""},
 	} {
@@ -218,7 +220,7 @@ func TestReadOnlyMCPInferredBootstrap(t *testing.T) {
 				c.want(t, name, `String(["write","edit","remove"].every(k => !(k in require("fs"))))`, "true")
 			}
 			if tc.name == "inferred" {
-				c.want(t, "task", `String(_2===_ && fs===readonly.fs && pwd()===readonly.pwd() && help(fs.grep).includes("maxMatches"))`, "true")
+				c.want(t, "task", `String(_2===_ && fs===require("fs") && pwd()===require("workspace").pwd() && help(fs.grep).includes("maxMatches"))`, "true")
 				c.run(t, "task", `await session.reset()`)
 				c.want(t, "task", `[typeof _1,typeof _2,typeof fs.read,typeof fs.edit].join("|")`, "undefined|undefined|function|undefined")
 			} else if tc.name == "explicit" {

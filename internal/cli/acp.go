@@ -15,9 +15,11 @@ import (
 
 	"github.com/klarkxy/doro/internal/acp"
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/catalog"
 	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/llm"
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -132,12 +134,12 @@ func (a *App) runACP(args []string) int {
 	}
 
 	// 2. Validate presets and enforce unified trust-mode guard (v0.1 default YOLO).
-	resolvedPresets, err := a.presetRegistry().Resolve(common.Presets)
+	hostCaps, presetDetails, err := resolveLegacyPresets(common.Presets)
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
 		return 2
 	}
-	if err := CheckTrustMode(ModeAgent, common.TrustMode, resolvedPresets); err != nil {
+	if err := CheckTrustMode(ModeAgent, common.TrustMode, hostCaps); err != nil {
 		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
 		return 2
 	}
@@ -292,10 +294,10 @@ func (a *App) runACP(args []string) int {
 	}
 	defer buildRes.Close()
 
-	dynamicSessionWD := common.PrimaryWorkDir("") == "" && (len(common.Presets) > 0 || mount != nil)
-	eff := a.assembleEffectiveConfig(ModeAgent, common, resolvedPresets, buildRes.Modules)
+	dynamicSessionWD := common.PrimaryWorkDir("") == "" && (!hostCaps.IsEmpty() || mount != nil)
+	eff := a.assembleEffectiveConfig(ModeAgent, common, hostCaps, presetDetails, buildRes.Modules)
 	if !dynamicSessionWD {
-		eff.taskIndex = preset.CapabilitySummaryWithBudget(buildRes.Registry, a.buildSecretScrubber(secretValues...).Redact, eff.MaxSummaryBytes)
+		eff.taskIndex = catalog.CapabilitySummaryWithBudget(buildRes.Registry, a.buildSecretScrubber(secretValues...).Redact, eff.MaxSummaryBytes)
 	} else {
 		eff.taskIndex = "Capabilities vary by workspace. Use help.search(query)."
 	}
@@ -309,21 +311,21 @@ func (a *App) runACP(args []string) int {
 		eff.WorkDir = effectiveWD
 	}
 
-	modeOpts := a.buildModeOptions(common, buildRes.Registry, secretValues...)
+	modeOpts := a.buildModeOptions(common, buildRes, secretValues...)
 	systemPrompt := a.buildAgentSystemPromptWithConfig(eff, resolvedSystemPrompt, "")
-	bootstrapScripts := a.presetRegistry().BootstrapScripts(eff.Presets)
+	bootstrapScripts := slices.Clone(buildRes.BootstrapScripts)
 
-	// Build per-session mode.Options so NewSession.Cwd takes effect on presets
+	// Build per-session mode.Options so NewSession.Cwd takes effect on host capabilities
 	// when --workdir / user workdirs were not explicitly pinned, preserving
 	// ConfineWorkDir, guardrails, explicit config/archive protections, SecretValues,
 	// and any shared downstream MCP native modules.
 	var sessionBuilder func(context.Context, host.VMSpec) (mode.Options, func() error, error)
 	if dynamicSessionWD {
-		pinnedPresets := append([]string(nil), common.Presets...)
+		pinnedCaps := hostCaps
 		baseOpts := modeOpts
 		baseCommon := common
 		baseSecrets := slices.Clone(secretValues)
-		sharedRegistry := buildRes.Registry
+		sharedRegistry := buildRes.Static
 		sessionBuilder = func(buildCtx context.Context, spec host.VMSpec) (mode.Options, func() error, error) {
 			// The workspace config follows session/new, never a later cd().
 			wd := strings.TrimSpace(spec.InitialCWD)
@@ -373,12 +375,12 @@ func (a *App) runACP(args []string) int {
 				return mode.Options{}, nil, acpWorkspaceError(err, "cannot initialize workspace module rules")
 			}
 
-			perSessRes, buildErr := a.presetRegistry().Build(buildCtx, pinnedPresets, a.applyOptionsForFlags(sessCommon, baseSecrets), loader)
+			perSessRes, buildErr := hostcap.Build(buildCtx, pinnedCaps, a.applyOptionsForFlags(sessCommon, baseSecrets), loader)
 			if buildErr != nil {
-				return mode.Options{}, nil, acpWorkspaceError(buildErr, "cannot initialize workspace presets")
+				return mode.Options{}, nil, acpWorkspaceError(buildErr, "cannot initialize workspace host capabilities")
 			}
 			if len(sessCommon.CLI) > 0 {
-				if err := addCLIMetadata(perSessRes.Registry, sessCommon, a.buildSecretScrubber(baseSecrets...)); err != nil {
+				if err := addCLIMetadata(perSessRes.Static, sessCommon, a.buildSecretScrubber(baseSecrets...)); err != nil {
 					_ = perSessRes.Close()
 					return mode.Options{}, nil, err
 				}
@@ -397,10 +399,7 @@ func (a *App) runACP(args []string) int {
 					}
 				}
 			}
-			opts := baseOpts
-			if perSessRes.Registry != nil {
-				opts.Modules = perSessRes.Registry
-			}
+			opts := perSessRes.ApplyModeOptions(baseOpts)
 			return opts, perSessRes.Close, nil
 		}
 	}
@@ -467,8 +466,8 @@ func acpWorkspaceError(err error, fallback string) error {
 	return errors.New(fallback)
 }
 
-func clonePathGuardConfig(cfg preset.PathGuardConfig) preset.PathGuardConfig {
-	return preset.PathGuardConfig{
+func clonePathGuardConfig(cfg pathguard.PathGuardConfig) pathguard.PathGuardConfig {
+	return pathguard.PathGuardConfig{
 		ProtectedPaths:      slices.Clone(cfg.ProtectedPaths),
 		ProtectedWritePaths: slices.Clone(cfg.ProtectedWritePaths),
 		AllowedPaths:        slices.Clone(cfg.AllowedPaths),

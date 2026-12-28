@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/klarkxy/doro/internal/host"
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -19,7 +19,7 @@ func TestHostBridgeStatusCWDDuringBootstrap(t *testing.T) {
 			if err := os.Mkdir(sub, 0700); err != nil {
 				t.Fatal(err)
 			}
-			reg, err := preset.DefaultRegistry().Build(t.Context(), []string{"coding"}, preset.ApplyOptions{
+			reg, err := hostcap.Build(t.Context(), hostcap.FullLocal(), hostcap.ApplyOptions{
 				WorkDir: root, ConfineWorkDir: true, TrustMode: true,
 			}, nil)
 			if err != nil {
@@ -43,7 +43,7 @@ func TestHostBridgeStatusCWDDuringBootstrap(t *testing.T) {
 					return nil
 				}
 				err := sess.Bootstrap(ctx, `
-					const {cd, pwd} = require("coding");
+					const {cd, pwd} = require("workspace");
 					cd("sub");
 					const st = session.status();
 					if (st.vm_generation !== 2 || st.cwd !== pwd()) throw Error(st.cwd + " != " + pwd());

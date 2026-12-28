@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -32,7 +32,7 @@ func TestProbeLocalModulesChecksExactNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer mount.Close()
-	loader, err := mount.Loader([]string{root}, preset.PathGuardConfig{
+	loader, err := mount.Loader([]string{root}, pathguard.PathGuardConfig{
 		ProtectedPaths: []string{"mcp/secret.js", "node_modules/blocked.js"},
 	})
 	if err != nil {

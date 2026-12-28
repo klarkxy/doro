@@ -10,7 +10,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -45,7 +45,7 @@ type VMSpec struct {
 	CWD            string
 	Env            map[string]string
 	UnsetEnv       []string
-	onWindowChange func(preset.WindowChange)
+	onWindowChange func(hostcap.WindowChange)
 }
 
 // VMFactory constructs a fresh physical VM for a logical session or ephemeral run.
@@ -264,18 +264,21 @@ func ModeVMFactoryWithBuilder(build func(ctx context.Context, spec VMSpec) (mode
 	}
 }
 
-// PresetVMConfig configures PresetVMFactory so each new VM generation materializes
-// VMSpec.CWD and VMSpec.Env (shared by process.env and child commands)
-// into a fresh per-generation preset.BuildResult whose cleanup runs when that VM closes.
-type PresetVMConfig struct {
-	// Registry holds the presets to build per VM generation.
-	Registry *preset.Registry
+// HostCapsVMConfig configures HostCapsVMFactory so each new VM generation
+// materializes VMSpec.CWD and VMSpec.Env (shared by process.env and child commands)
+// into a fresh per-generation hostcap.BuildResult whose cleanup runs when that VM closes.
+type HostCapsVMConfig struct {
+	// Caps specifies the HostCaps to build on each VM generation (e.g. hostcap.FullLocal()).
+	Caps hostcap.HostCaps
 
-	// Presets lists the preset names to apply on each VM generation (e.g. ["coding"]).
-	Presets []string
-
-	// TrustMode is forwarded to preset.ApplyOptions.TrustMode.
+	// TrustMode is forwarded to hostcap.ApplyOptions.TrustMode.
 	TrustMode bool
+
+	// RunMode is forwarded to hostcap.ApplyOptions.RunMode.
+	RunMode bool
+
+	// ConfineWorkDir is forwarded to hostcap.ApplyOptions.ConfineWorkDir.
+	ConfineWorkDir bool
 
 	// BaseChildEnv optionally transforms the window's current subprocess environment
 	// (e.g. attaching recursion-guard markers).
@@ -293,40 +296,31 @@ type PresetVMConfig struct {
 	BaseModeOptions mode.Options
 }
 
-// PresetVMFactory returns a VMFactory that builds a per-generation preset registry
-// applying VMSpec.CWD and VMSpec.Env so fs/exec and other presets observe updated
+// HostCapsVMFactory returns a VMFactory that builds a per-generation hostcap registry
+// applying VMSpec.CWD and VMSpec.Env so fs/exec and other host modules observe updated
 // logical session environments across creation, archive wake-up, and Reset.
-func PresetVMFactory(cfg PresetVMConfig) VMFactory {
-	presetNames := append([]string(nil), cfg.Presets...)
+func HostCapsVMFactory(cfg HostCapsVMConfig) VMFactory {
+	caps := cfg.Caps.Normalize()
 	return ModeVMFactoryWithBuilder(func(ctx context.Context, spec VMSpec) (mode.Options, func() error, error) {
 		opts := cfg.BaseModeOptions
-		var buildRes *preset.BuildResult
-
-		if cfg.Registry != nil && (len(presetNames) > 0 || cfg.SourceLoader != nil) {
-			root := spec.InitialCWD
-			if root == "" {
-				root = spec.CWD
-			}
-			applyOpts := preset.ApplyOptions{
-				WorkDir:   root,
-				TrustMode: cfg.TrustMode,
-				ChildEnv:  cfg.BaseChildEnv,
-			}
-			var err error
-			buildRes, err = cfg.Registry.Build(ctx, presetNames, applyOpts, cfg.SourceLoader)
-			if err != nil {
-				return mode.Options{}, nil, err
-			}
+		root := spec.InitialCWD
+		if root == "" {
+			root = spec.CWD
+		}
+		applyOpts := hostcap.ApplyOptions{
+			WorkDir:        root,
+			ConfineWorkDir: cfg.ConfineWorkDir,
+			TrustMode:      cfg.TrustMode,
+			RunMode:        cfg.RunMode,
+			ChildEnv:       cfg.BaseChildEnv,
+		}
+		buildRes, err := hostcap.Build(ctx, caps, applyOpts, cfg.SourceLoader)
+		if err != nil {
+			return mode.Options{}, nil, err
 		}
 
-		var reg *mode.StaticRegistry
-		if buildRes != nil && buildRes.Registry != nil {
-			reg = buildRes.Registry
-		} else if len(cfg.SharedNativeModules) > 0 || cfg.SourceLoader != nil {
-			reg = mode.NewStaticRegistry(cfg.SourceLoader)
-		}
-
-		if reg != nil && len(cfg.SharedNativeModules) > 0 {
+		if len(cfg.SharedNativeModules) > 0 {
+			reg := buildRes.EnsureRegistry(cfg.SourceLoader)
 			names := make([]string, 0, len(cfg.SharedNativeModules))
 			for name := range cfg.SharedNativeModules {
 				names = append(names, name)
@@ -334,23 +328,14 @@ func PresetVMFactory(cfg PresetVMConfig) VMFactory {
 			slices.Sort(names)
 			for _, name := range names {
 				if err := reg.RegisterNative(name, cfg.SharedNativeModules[name]); err != nil {
-					if buildRes != nil {
-						_ = buildRes.Close()
-					}
+					_ = buildRes.Close()
 					return mode.Options{}, nil, fmt.Errorf("register shared module %q: %w", name, err)
 				}
 			}
 		}
 
-		if reg != nil {
-			opts.Modules = reg
-		}
-
-		var cleanup func() error
-		if buildRes != nil {
-			cleanup = buildRes.Close
-		}
-		return opts, cleanup, nil
+		opts = buildRes.ApplyModeOptions(opts)
+		return opts, buildRes.Close, nil
 	})
 }
 

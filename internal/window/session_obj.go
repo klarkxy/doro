@@ -13,14 +13,14 @@ import (
 	"strings"
 
 	"github.com/klarkxy/doro/internal/console"
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/mode"
 )
 
-// PathGuardedSaveFileFunc builds a SaveFileFunc hardened with preset.PathGuard
+// PathGuardedSaveFileFunc builds a SaveFileFunc hardened with pathguard.PathGuard
 // (symlink hop resolution, PathOpWrite sensitive-path & workspace confinement,
 // parent-dir creation, post-MkdirAll re-verification, and directory rejection).
-func PathGuardedSaveFileFunc(guard *preset.PathGuard) func(ctx context.Context, path string, content []byte) (string, error) {
+func PathGuardedSaveFileFunc(guard *pathguard.PathGuard) func(ctx context.Context, path string, content []byte) (string, error) {
 	return func(ctx context.Context, rawPath string, content []byte) (string, error) {
 		if guard == nil {
 			return "", ErrSaveNotPermitted
@@ -36,7 +36,7 @@ func PathGuardedSaveFileFunc(guard *preset.PathGuard) func(ctx context.Context, 
 		if err != nil {
 			return "", err
 		}
-		if err := guard.CheckOperationWithHops(preset.PathOpWrite, rawPath, absPath, displayPath, hops); err != nil {
+		if err := guard.CheckOperationWithHops(pathguard.PathOpWrite, rawPath, absPath, displayPath, hops); err != nil {
 			return "", err
 		}
 
@@ -52,7 +52,7 @@ func PathGuardedSaveFileFunc(guard *preset.PathGuard) func(ctx context.Context, 
 		if err != nil {
 			return "", err
 		}
-		if err := guard.CheckOperationWithHops(preset.PathOpWrite, rawPath, absPath, displayPath, hops); err != nil {
+		if err := guard.CheckOperationWithHops(pathguard.PathOpWrite, rawPath, absPath, displayPath, hops); err != nil {
 			return "", err
 		}
 
@@ -267,7 +267,7 @@ func (w *Window) sessionStatusFor(ctx context.Context, owner *statusVM) (map[str
 			// Reset and wake publish the candidate's cd changes only after
 			// OnSessionReady succeeds. Read the same live directory as pwd().
 			activity = sess.BackgroundActivity()
-			if dir := preset.CWDFromContext(preset.CaptureCWD(ctx)); dir != "" {
+			if dir := pathguard.CWDFromContext(pathguard.CaptureCWD(ctx)); dir != "" {
 				out["cwd"] = filepath.ToSlash(dir)
 			}
 		}
@@ -398,7 +398,7 @@ func (w *Window) sessionShow(turnNum int64) (map[string]any, error) {
 
 func newSessionSaveFunc(handler mode.HostFuncHandler) *mode.HostFunc {
 	return mode.NewHostFunc(mode.HostFuncOptions{
-		Name: "session.save", CaptureContext: preset.CaptureCWD,
+		Name: "session.save", CaptureContext: pathguard.CaptureCWD,
 		Description: "await session.save(file) -> {path, turns, bytes}",
 		Detail:      "Write the public transcript as JavaScript to a host-authorized path. This may overwrite a file. Only present when saving is permitted.\nExample: await session.save(\"transcript.js\")",
 	}, handler)

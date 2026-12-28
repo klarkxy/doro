@@ -1,0 +1,409 @@
+package hostcap
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/klarkxy/doro/mode"
+)
+
+func TestHostCapsAll9CombinationsModulesAndGlobalsMatrix(t *testing.T) {
+	ctx := context.Background()
+	combos := CanonicalCombinations()
+	if len(combos) != 9 {
+		t.Fatalf("expected 9 canonical combinations, got %d", len(combos))
+	}
+
+	for _, runMode := range []bool{false, true} {
+		for _, caps := range combos {
+			name := caps.String()
+			if runMode {
+				name = "run/" + name
+			} else {
+				name = "nonrun/" + name
+			}
+			t.Run(name, func(t *testing.T) {
+				root := t.TempDir()
+				sub := filepath.Join(root, "sub")
+				if err := os.MkdirAll(sub, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(root, "hello.txt"), []byte("hello"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				opts := ApplyOptions{
+					WorkDir:        root,
+					ConfineWorkDir: true,
+					TrustMode:      true,
+					RunMode:        runMode,
+					InitialEnv:     []string{"MATRIX_VAR=matrix-ok"},
+					Argv:           []string{"doro", "script.js", "arg1"},
+					Stdin:          strings.NewReader("stdin-payload"),
+				}
+				res, err := Build(ctx, caps, opts, nil)
+				if err != nil {
+					t.Fatalf("Build(%s, runMode=%v): %v", caps, runMode, err)
+				}
+				defer res.Close()
+
+				// Registry must be nil ONLY when zero host modules and no loader.
+				wantRegistry := caps.HasFS() || caps.Exec || caps.HasProcess(runMode)
+				if (res.Registry != nil) != wantRegistry {
+					t.Fatalf("Registry != nil is %v, want %v", res.Registry != nil, wantRegistry)
+				}
+
+				// Expected public modules in require.available().
+				var wantAvailable []string
+				if caps.Exec {
+					wantAvailable = append(wantAvailable, "$", "exec")
+				}
+				if caps.HasFS() {
+					wantAvailable = append(wantAvailable, "fs")
+				}
+				if caps.HasProcess(runMode) {
+					wantAvailable = append(wantAvailable, "process")
+				}
+				if caps.HasWorkspace() {
+					wantAvailable = append(wantAvailable, "workspace")
+				}
+				slices.Sort(wantAvailable)
+
+				// BootstrapScriptsForRegistry must produce the exact same script as Build.
+				if fromReg := BootstrapScriptsForRegistry(res.Registry); !slices.Equal(fromReg, res.BootstrapScripts) {
+					t.Fatalf("BootstrapScriptsForRegistry = %v, want %v", fromReg, res.BootstrapScripts)
+				}
+
+				sess, err := mode.New(res.ApplyModeOptions(mode.Options{}))
+				if err != nil {
+					t.Fatalf("mode.New: %v", err)
+				}
+				defer sess.Close()
+
+				if err := BootstrapSession(ctx, sess, res.BootstrapScripts); err != nil {
+					t.Fatalf("BootstrapSession: %v", err)
+				}
+
+				// Verify require.available() strictly matches expected public modules,
+				// with zero leakage of coding, readonly, or doro/internal/process.
+				availRes, err := sess.Submit(ctx, mode.Request{Code: `require.available()`})
+				if err != nil {
+					t.Fatalf("require.available(): %v", err)
+				}
+				gotAvail := toStringSlice(t, availRes.Value)
+				if !slices.Equal(gotAvail, wantAvailable) {
+					t.Fatalf("require.available() = %v, want %v", gotAvail, wantAvailable)
+				}
+				for _, forbidden := range []string{"coding", "readonly", internalProcessModuleName} {
+					if slices.Contains(gotAvail, forbidden) {
+						t.Fatalf("forbidden module %q leaked into require.available(): %v", forbidden, gotAvail)
+					}
+				}
+
+				// Verify ListNative / mode.Capabilities also never leak internal process module.
+				if res.Registry != nil {
+					if slices.Contains(res.Registry.ListNative(), internalProcessModuleName) {
+						t.Fatalf("internal module %q leaked into ListNative()", internalProcessModuleName)
+					}
+					for _, capItem := range mode.Capabilities(res.Registry) {
+						if capItem.Module == internalProcessModuleName || capItem.Module == "coding" || capItem.Module == "readonly" {
+							t.Fatalf("forbidden module %q leaked into mode.Capabilities()", capItem.Module)
+						}
+					}
+				}
+
+				// Verify removed globals never exist.
+				checkJS(t, sess, `typeof globalThis.coding === "undefined" && typeof globalThis.readonly === "undefined"`, true)
+
+				// 1. fs module & shortcuts
+				if caps.HasFS() {
+					wantFSKeys := []string{"glob", "grep", "list", "read", "stat"}
+					if caps.HasFSWrite() {
+						wantFSKeys = []string{"edit", "glob", "grep", "list", "read", "remove", "stat", "write"}
+					}
+					fsKeysRes, err := sess.Submit(ctx, mode.Request{Code: `Object.keys(require("fs")).sort()`})
+					if err != nil {
+						t.Fatalf("Object.keys(fs): %v", err)
+					}
+					if got := toStringSlice(t, fsKeysRes.Value); !slices.Equal(got, wantFSKeys) {
+						t.Fatalf("fs exports = %v, want %v", got, wantFSKeys)
+					}
+					checkJS(t, sess, `globalThis.fs === require("fs")`, true)
+					checkJS(t, sess, `globalThis.glob === require("fs").glob`, true)
+					checkJS(t, sess, `(await fs.read("hello.txt")).content`, "hello")
+				} else {
+					checkJS(t, sess, `typeof globalThis.fs === "undefined" && typeof globalThis.glob === "undefined"`, true)
+					expectRequireError(t, sess, "fs")
+				}
+
+				// 2. workspace module & shortcuts ({ cd, pwd } only; NO workdir!)
+				if caps.HasWorkspace() {
+					wsKeysRes, err := sess.Submit(ctx, mode.Request{Code: `Object.keys(require("workspace")).sort()`})
+					if err != nil {
+						t.Fatalf("Object.keys(workspace): %v", err)
+					}
+					if got := toStringSlice(t, wsKeysRes.Value); !slices.Equal(got, []string{"cd", "pwd"}) {
+						t.Fatalf("workspace exports = %v, want [cd pwd]", got)
+					}
+					checkJS(t, sess, `"workdir" in require("workspace")`, false)
+					checkJS(t, sess, `require("workspace").workdir === undefined`, true)
+					checkJS(t, sess, `globalThis.cd === require("workspace").cd`, true)
+					checkJS(t, sess, `globalThis.pwd === require("workspace").pwd`, true)
+					checkJS(t, sess, `cd("sub").endsWith("/sub") && pwd().endsWith("/sub")`, true)
+				} else {
+					checkJS(t, sess, `typeof globalThis.cd === "undefined" && typeof globalThis.pwd === "undefined"`, true)
+					expectRequireError(t, sess, "workspace")
+				}
+
+				// 3. exec & $ modules & shortcuts
+				if caps.Exec {
+					execKeysRes, err := sess.Submit(ctx, mode.Request{Code: `Object.keys(require("exec")).sort()`})
+					if err != nil {
+						t.Fatalf("Object.keys(exec): %v", err)
+					}
+					if got := toStringSlice(t, execKeysRes.Value); !slices.Equal(got, []string{"run"}) {
+						t.Fatalf("exec exports = %v, want [run]", got)
+					}
+					checkJS(t, sess, `globalThis.exec === require("exec")`, true)
+					checkJS(t, sess, `globalThis.$ === require("$")`, true)
+					checkJS(t, sess, `typeof $ === "function" && typeof $.parse === "function"`, true)
+				} else {
+					checkJS(t, sess, `typeof globalThis.exec === "undefined" && typeof globalThis.$ === "undefined"`, true)
+					expectRequireError(t, sess, "exec")
+					expectRequireError(t, sess, "$")
+				}
+
+				// 4. process module & shortcuts
+				if caps.HasProcess(runMode) {
+					checkJS(t, sess, `globalThis.process === require("process")`, true)
+
+					var wantProcKeys []string
+					if runMode {
+						wantProcKeys = append(wantProcKeys, "argv", "cwd", "exit", "platform", "stdin")
+					} else {
+						wantProcKeys = append(wantProcKeys, "cwd", "platform")
+					}
+					if caps.Env {
+						wantProcKeys = append(wantProcKeys, "env")
+					}
+					slices.Sort(wantProcKeys)
+
+					procKeysRes, err := sess.Submit(ctx, mode.Request{Code: `Object.keys(require("process")).sort()`})
+					if err != nil {
+						t.Fatalf("Object.keys(process): %v", err)
+					}
+					if got := toStringSlice(t, procKeysRes.Value); !slices.Equal(got, wantProcKeys) {
+						t.Fatalf("process exports = %v, want %v", got, wantProcKeys)
+					}
+
+					checkJS(t, sess, `typeof process.platform === "string" && typeof process.cwd() === "string"`, true)
+
+					if caps.Env {
+						checkJS(t, sess, `"env" in process && process.env.MATRIX_VAR === "matrix-ok"`, true)
+					} else {
+						checkJS(t, sess, `process.env === undefined`, true)
+						checkJS(t, sess, `"env" in process`, false)
+						checkJS(t, sess, `Object.prototype.hasOwnProperty.call(process, "env")`, false)
+						checkJS(t, sess, `process.env?.HOME === undefined`, true)
+						checkJS(t, sess, `(process.env?.DEBUG ?? "0")`, "0")
+					}
+
+					if runMode {
+						checkJS(t, sess, `Array.isArray(process.argv) && process.argv[2] === "arg1"`, true)
+						checkJS(t, sess, `await process.stdin.text()`, "stdin-payload")
+						checkJS(t, sess, `typeof process.exit === "function"`, true)
+					} else {
+						checkJS(t, sess, `process.argv === undefined && !("argv" in process)`, true)
+						checkJS(t, sess, `process.stdin === undefined && !("stdin" in process)`, true)
+						checkJS(t, sess, `process.exit === undefined && !("exit" in process)`, true)
+					}
+				} else {
+					checkJS(t, sess, `typeof globalThis.process === "undefined"`, true)
+					msg := expectRequireError(t, sess, "process")
+					if !strings.Contains(msg, "--cap env") {
+						t.Errorf("require(\"process\") error missing --cap env hint: %q", msg)
+					}
+				}
+
+				// 5. Legacy require("coding") and require("readonly") MUST return clear migration errors.
+				codingErr := expectRequireError(t, sess, "coding")
+				for _, wantTok := range []string{"fs", "exec", "workspace", "$"} {
+					if !strings.Contains(codingErr, wantTok) {
+						t.Errorf("require(\"coding\") error %q missing migration target %q", codingErr, wantTok)
+					}
+				}
+				readonlyErr := expectRequireError(t, sess, "readonly")
+				for _, wantTok := range []string{"fs", "workspace"} {
+					if !strings.Contains(readonlyErr, wantTok) {
+						t.Errorf("require(\"readonly\") error %q missing migration target %q", readonlyErr, wantTok)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestBuildTrustModeAndCleanupOrder(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+
+	// TrustMode=false allows none and fs:read, rejects fs, env, exec.
+	for _, allowed := range []HostCaps{None(), ReadOnly()} {
+		res, err := Build(ctx, allowed, ApplyOptions{WorkDir: root, TrustMode: false}, nil)
+		if err != nil {
+			t.Fatalf("Build(%s, TrustMode=false) unexpected error: %v", allowed, err)
+		}
+		_ = res.Close()
+	}
+	for _, blocked := range []HostCaps{
+		{FS: FSReadWrite},
+		{Env: true},
+		{Exec: true, Env: true},
+		{FS: FSRead, Env: true},
+		FullLocal(),
+	} {
+		_, err := Build(ctx, blocked, ApplyOptions{WorkDir: root, TrustMode: false}, nil)
+		if !errors.Is(err, ErrHostCapRequiresTrustMode) {
+			t.Errorf("Build(%s, TrustMode=false) error = %v, want ErrHostCapRequiresTrustMode", blocked, err)
+		}
+	}
+
+	// BuildResult.Close runs cleanups in strict LIFO order, PrependCleanup runs last,
+	// and a subsequent Close retries ONLY callbacks that previously returned an error.
+	res, err := Build(ctx, ReadOnly(), ApplyOptions{WorkDir: root, TrustMode: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var order []string
+	failSecond := true
+	res.PrependCleanup(func() error {
+		order = append(order, "prepended")
+		return nil
+	})
+	res.AddCleanup(func() error {
+		order = append(order, "first")
+		return nil
+	})
+	res.AddCleanup(func() error {
+		order = append(order, "second")
+		if failSecond {
+			failSecond = false
+			return errors.New("transient close error")
+		}
+		return nil
+	})
+	if err := res.Close(); err == nil {
+		t.Fatal("first Close() expected error from second cleanup")
+	}
+	wantFirst := []string{"second", "first", "prepended"}
+	if !slices.Equal(order, wantFirst) {
+		t.Fatalf("first Close() order = %v, want %v", order, wantFirst)
+	}
+
+	order = nil
+	if err := res.Close(); err != nil {
+		t.Fatalf("second Close() unexpected error: %v", err)
+	}
+	if !slices.Equal(order, []string{"second"}) {
+		t.Fatalf("second Close() order = %v, want [second] (retry failed only)", order)
+	}
+}
+
+func TestRunModeNoneProcessHelpAndExit(t *testing.T) {
+	ctx := context.Background()
+	var exitCodes []int
+	res, err := Build(ctx, None(), ApplyOptions{
+		WorkDir: t.TempDir(),
+		RunMode: true,
+		Argv:    []string{"doro", "script.js", "--flag"},
+		Stdin:   strings.NewReader("hello stdin"),
+		OnExit: func(code int) {
+			exitCodes = append(exitCodes, code)
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Build(None, RunMode=true): %v", err)
+	}
+	defer res.Close()
+
+	sess, err := mode.New(res.ApplyModeOptions(mode.Options{}))
+	if err != nil {
+		t.Fatalf("mode.New: %v", err)
+	}
+	defer sess.Close()
+	if err := BootstrapSession(ctx, sess, res.BootstrapScripts); err != nil {
+		t.Fatalf("BootstrapSession: %v", err)
+	}
+
+	// help("process") lists available members and omits env; help("process.env") explains --cap env / --cap exec.
+	procHelpRes, err := sess.Submit(ctx, mode.Request{Code: `help("process")`})
+	if err != nil {
+		t.Fatalf("help(process): %v", err)
+	}
+	procHelp := procHelpRes.Value.(string)
+	for _, want := range []string{"argv", "stdin", "cwd", "platform", "exit"} {
+		if !strings.Contains(procHelp, want) {
+			t.Errorf("help(process) missing %q: %s", want, procHelp)
+		}
+	}
+
+	envHelpRes, err := sess.Submit(ctx, mode.Request{Code: `help("process.env")`})
+	if err != nil {
+		t.Fatalf("help(process.env): %v", err)
+	}
+	envHelp := envHelpRes.Value.(string)
+	if !strings.Contains(envHelp, "--cap env") {
+		t.Errorf("help(process.env) = %q, want --cap env guidance", envHelp)
+	}
+
+	// process.exit(code) invokes OnExit and stops execution.
+	exitRes, exitErr := sess.Submit(ctx, mode.Request{Code: `process.exit(42); "unreachable"`})
+	if exitErr == nil || exitRes.Error == nil {
+		t.Fatalf("expected process.exit(42) to unwind execution, got res=%+v err=%v", exitRes, exitErr)
+	}
+	if !slices.Equal(exitCodes, []int{42}) {
+		t.Fatalf("OnExit codes = %v, want [42]", exitCodes)
+	}
+}
+
+func checkJS(t *testing.T, sess *mode.Session, code string, want any) {
+	t.Helper()
+	res, err := sess.Submit(t.Context(), mode.Request{Code: code})
+	if err != nil {
+		t.Fatalf("JS %q failed: %v (res=%+v)", code, err, res)
+	}
+	if res.Value != want {
+		t.Fatalf("JS %q = %#v, want %#v", code, res.Value, want)
+	}
+}
+
+func expectRequireError(t *testing.T, sess *mode.Session, mod string) string {
+	t.Helper()
+	res, err := sess.Submit(t.Context(), mode.Request{Code: `require("` + mod + `")`})
+	if err == nil || res.Error == nil {
+		t.Fatalf("expected require(%q) to fail, got res=%+v err=%v", mod, res, err)
+	}
+	return res.Error.Message
+}
+
+func toStringSlice(t *testing.T, v any) []string {
+	t.Helper()
+	raw, ok := v.([]any)
+	if !ok {
+		t.Fatalf("expected []any, got %T (%#v)", v, v)
+	}
+	out := make([]string, len(raw))
+	for i, item := range raw {
+		s, ok := item.(string)
+		if !ok {
+			t.Fatalf("element[%d] = %T (%#v), want string", i, item, item)
+		}
+		out[i] = s
+	}
+	return out
+}

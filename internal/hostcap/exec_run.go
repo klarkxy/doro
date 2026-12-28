@@ -1,0 +1,393 @@
+package hostcap
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/klarkxy/doro/internal/debuglog"
+	"github.com/klarkxy/doro/mode"
+)
+
+const (
+	defaultExecMaxOutput = 4 * 1024 * 1024  // 4 MiB per stream
+	hardExecMaxOutput    = 32 * 1024 * 1024 // 32 MiB per stream
+	execProcessWaitDelay = 2 * time.Second
+)
+
+func (w *workspace) execModule() map[string]any {
+	return map[string]any{
+		"run": mode.NewHostFunc(mode.HostFuncOptions{
+			Name: "exec.run", Description: execRunUsage, Detail: execRunHelp(), CaptureContext: w.captureChildContext,
+		}, debuglog.Measure("exec.run", w.execRun)),
+	}
+}
+
+func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ctx = w.withActiveCWD(ctx)
+	if len(args) < 1 {
+		return nil, fmt.Errorf("%w: exec.run(cmd, args?, opts?) requires cmd", mode.ErrInvalidArgument)
+	}
+	cmdName, ok := args[0].(string)
+	if !ok || strings.TrimSpace(cmdName) == "" {
+		return nil, fmt.Errorf("%w: exec.run cmd must be a non-empty string", mode.ErrInvalidArgument)
+	}
+
+	var cmdArgs []string
+	if len(args) >= 2 && args[1] != nil {
+		rawSlice, ok := args[1].([]any)
+		if !ok {
+			return nil, fmt.Errorf("%w: exec.run args must be an array of strings", mode.ErrInvalidArgument)
+		}
+		cmdArgs = make([]string, len(rawSlice))
+		for i, item := range rawSlice {
+			s, ok := item.(string)
+			if !ok {
+				return nil, fmt.Errorf("%w: exec.run args[%d] must be a string", mode.ErrInvalidArgument, i)
+			}
+			cmdArgs[i] = s
+		}
+	}
+
+	cwdAbs := w.guard.EffectiveCWD(ctx)
+	var timeout time.Duration
+	hasExplicitTimeout := false
+	maxOutput := defaultExecMaxOutput
+	var stdinText string
+	quiet := false
+
+	if len(args) >= 3 && args[2] != nil {
+		opts, ok := args[2].(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("%w: exec.run opts must be an object", mode.ErrInvalidArgument)
+		}
+		if v, exists := opts["cwd"]; exists && v != nil {
+			cwdStr, ok := v.(string)
+			if !ok {
+				return nil, fmt.Errorf("%w: exec.run opts.cwd must be a string", mode.ErrInvalidArgument)
+			}
+			resolvedCwd, displayCwd, err := w.guard.ResolvePathCtx(ctx, cwdStr, true)
+			if err != nil {
+				return nil, err
+			}
+			fi, err := os.Stat(resolvedCwd)
+			if err != nil || !fi.IsDir() {
+				return nil, fmt.Errorf("exec cwd %q is not an existing directory", displayCwd)
+			}
+			cwdAbs = resolvedCwd
+		}
+		if v, exists := opts["timeoutMs"]; exists && v != nil {
+			ms, err := toNonNegativeInt64(v, "timeoutMs")
+			if err != nil {
+				return nil, err
+			}
+			if ms > 0 {
+				const maxTimeoutMs = int64(math.MaxInt64 / time.Millisecond)
+				clamped := min(ms, maxTimeoutMs)
+				timeout = time.Duration(clamped) * time.Millisecond
+				hasExplicitTimeout = true
+			}
+		}
+		if v, exists := opts["maxOutputBytes"]; exists && v != nil {
+			n, err := toPositiveInt64(v, "maxOutputBytes")
+			if err != nil {
+				return nil, err
+			}
+			maxOutput = int(min(n, hardExecMaxOutput))
+		}
+		if v, exists := opts["stdin"]; exists && v != nil {
+			s, ok := v.(string)
+			if !ok {
+				return nil, fmt.Errorf("%w: exec.run opts.stdin must be a string", mode.ErrInvalidArgument)
+			}
+			stdinText = s
+		}
+		if v, exists := opts["quiet"]; exists && v != nil {
+			b, ok := v.(bool)
+			if !ok {
+				return nil, fmt.Errorf("%w: exec.run opts.quiet must be a boolean", mode.ErrInvalidArgument)
+			}
+			quiet = b
+		}
+	}
+
+	state := w.activeState(ctx)
+	secrets := w.activeSecrets(ctx)
+	resolvedCmd := resolveCommandPath(cmdName, cwdAbs, state)
+	if resolvedCmd == "" && !strings.ContainsAny(cmdName, `/\`) {
+		notFoundErr := &exec.Error{Name: cmdName, Err: exec.ErrNotFound}
+		msg := secrets.Redact(notFoundErr.Error())
+		if hint := unixBuiltinHint(cmdName); hint != "" {
+			return nil, fmt.Errorf("exec %q failed: %s (hint: %s)", cmdName, msg, hint)
+		}
+		return nil, fmt.Errorf("exec %q failed: %s", cmdName, msg)
+	}
+	if runtime.GOOS == "windows" {
+		if err := ValidateBatchArgs(cmdName, resolvedCmd, cmdArgs); err != nil {
+			return nil, err
+		}
+	}
+
+	runCtx := ctx
+	var cancel context.CancelFunc
+	if hasExplicitTimeout {
+		runCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
+	// Build child env from per-window isolated env (never mutating host os.Environ),
+	// always scrubbing doro API keys and attaching recursion-guard markers.
+	windowEnv := state.Environ()
+	secrets.AddFromEnv(os.Environ())
+
+	execTarget := cmdName
+	if resolvedCmd != "" {
+		execTarget = resolvedCmd
+	}
+	cmd := exec.CommandContext(runCtx, execTarget, cmdArgs...)
+	if resolvedCmd != "" && len(cmd.Args) > 0 {
+		cmd.Args[0] = cmdName
+	}
+	if runtime.GOOS == "windows" {
+		if err := ValidateBatchArgs(cmdName, cmd.Path, cmdArgs); err != nil {
+			return nil, err
+		}
+	}
+	cmd.Dir = cwdAbs
+	cmd.Env = secrets.ScrubEnv(w.childEnv(windowEnv))
+	cmd.WaitDelay = execProcessWaitDelay
+
+	procTree := prepareProcessTree(cmd)
+
+	lookahead := secrets.MaxSecretLen()
+	captureLimit := min(maxOutput+lookahead, hardExecMaxOutput+lookahead)
+	stdoutBuf := &limitedBuffer{limit: captureLimit}
+	stderrBuf := &limitedBuffer{limit: captureLimit}
+
+	var stdoutStream, stderrStream *redactingStreamWriter
+	if w.onExecOutput != nil && !quiet {
+		stdoutStream = newRedactingStreamWriter("stdout", maxOutput, secrets, w.onExecOutput)
+		stderrStream = newRedactingStreamWriter("stderr", maxOutput, secrets, w.onExecOutput)
+		cmd.Stdout = io.MultiWriter(stdoutBuf, stdoutStream)
+		cmd.Stderr = io.MultiWriter(stderrBuf, stderrStream)
+	} else {
+		cmd.Stdout = stdoutBuf
+		cmd.Stderr = stderrBuf
+	}
+	if stdinText != "" {
+		cmd.Stdin = strings.NewReader(stdinText)
+	}
+
+	start := time.Now()
+	var err error
+	if startErr := cmd.Start(); startErr != nil {
+		procTree.close(false)
+		err = startErr
+	} else {
+		_ = procTree.afterStart()
+		err = cmd.Wait()
+		procTree.close(runCtx.Err() != nil)
+	}
+	durationMs := time.Since(start).Milliseconds()
+
+	// Capture the execution outcome once. The deadline can also elapse
+	// while we decode output after the process has already finished.
+	stopErr := runCtx.Err()
+	stdoutStr, stdoutTruncated := finalizeExecStream(stdoutBuf, maxOutput, secrets, stopErr != nil)
+	stderrStr, stderrTruncated := finalizeExecStream(stderrBuf, maxOutput, secrets, stopErr != nil)
+
+	if stdoutStream != nil {
+		stdoutStream.Flush(stdoutTruncated || stopErr != nil)
+	}
+	if stderrStream != nil {
+		stderrStream.Flush(stderrTruncated || stopErr != nil)
+	}
+
+	if hasExplicitTimeout && errors.Is(stopErr, context.DeadlineExceeded) && ctx.Err() == nil {
+		return map[string]any{
+			"exitCode":        int64(-1),
+			"stdout":          stdoutStr,
+			"stderr":          stderrStr,
+			"stdoutTruncated": stdoutTruncated,
+			"stderrTruncated": stderrTruncated,
+			"timedOut":        true,
+			"durationMs":      durationMs,
+		}, nil
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+
+	exitCode := int64(0)
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			exitCode = int64(exitErr.ExitCode())
+		} else {
+			msg := secrets.Redact(err.Error())
+			if errors.Is(err, exec.ErrNotFound) {
+				if hint := unixBuiltinHint(cmdName); hint != "" {
+					return nil, fmt.Errorf("exec %q failed: %s (hint: %s)", cmdName, msg, hint)
+				}
+			}
+			return nil, fmt.Errorf("exec %q failed: %s", cmdName, msg)
+		}
+	}
+
+	return map[string]any{
+		"exitCode":        exitCode,
+		"stdout":          stdoutStr,
+		"stderr":          stderrStr,
+		"stdoutTruncated": stdoutTruncated,
+		"stderrTruncated": stderrTruncated,
+		"timedOut":        false,
+		"durationMs":      durationMs,
+	}, nil
+}
+
+func resolveCommandPath(cmdName, cwdAbs string, state *WindowState) string {
+	if state == nil {
+		return ""
+	}
+	return lookupCommand(cmdName, cwdAbs, state.EnvGet)
+}
+
+// CommandOnStartupPath checks a declared bare name with the same absolute
+// PATH entries and extension rules as exec.run, without starting a process.
+func CommandOnStartupPath(name string) bool {
+	return !strings.ContainsAny(name, `/\`) && lookupCommand(name, "", os.LookupEnv) != ""
+}
+
+func lookupCommand(cmdName, cwdAbs string, getenv func(string) (string, bool)) string {
+	if strings.TrimSpace(cmdName) == "" {
+		return ""
+	}
+	hasSep := strings.ContainsAny(cmdName, `/\`)
+	if runtime.GOOS == "windows" {
+		pathExt, _ := getenv("PATHEXT")
+		if strings.TrimSpace(pathExt) == "" {
+			pathExt = ".COM;.EXE;.BAT;.CMD"
+		}
+		var exts []string
+		for _, e := range strings.Split(pathExt, ";") {
+			e = strings.TrimSpace(e)
+			if e == "" {
+				continue
+			}
+			if !strings.HasPrefix(e, ".") {
+				e = "." + e
+			}
+			exts = append(exts, e)
+		}
+		findWin := func(base string) string {
+			if filepath.Ext(base) != "" {
+				if fi, err := os.Stat(base); err == nil && !fi.IsDir() {
+					return base
+				}
+			}
+			for _, ext := range exts {
+				cand := base + ext
+				if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+					return cand
+				}
+			}
+			return ""
+		}
+		if hasSep {
+			base := cmdName
+			if !filepath.IsAbs(base) {
+				base = filepath.Join(cwdAbs, base)
+			}
+			return findWin(base)
+		}
+		pathVal, ok := getenv("PATH")
+		if !ok || strings.TrimSpace(pathVal) == "" {
+			return ""
+		}
+		for _, dir := range filepath.SplitList(pathVal) {
+			// Skip empty or relative PATH entries (such as ".") to preserve Go's
+			// os/exec.ErrDot protection against workspace-planted executable hijacking.
+			if dir == "" || !filepath.IsAbs(dir) {
+				continue
+			}
+			if found := findWin(filepath.Join(dir, cmdName)); found != "" {
+				return found
+			}
+		}
+		return ""
+	}
+
+	// Unix: resolve explicit relative/absolute paths or search absolute window PATH dirs.
+	isExec := func(p string) bool {
+		fi, err := os.Stat(p)
+		return err == nil && !fi.IsDir() && fi.Mode().Perm()&0o111 != 0
+	}
+	if hasSep {
+		base := cmdName
+		if !filepath.IsAbs(base) {
+			base = filepath.Join(cwdAbs, base)
+		}
+		if isExec(base) {
+			return base
+		}
+		return ""
+	}
+	pathVal, ok := getenv("PATH")
+	if !ok || strings.TrimSpace(pathVal) == "" {
+		return ""
+	}
+	for _, dir := range filepath.SplitList(pathVal) {
+		// Skip empty or relative PATH entries (preserving os/exec.ErrDot protection).
+		if dir == "" || !filepath.IsAbs(dir) {
+			continue
+		}
+		cand := filepath.Join(dir, cmdName)
+		if isExec(cand) {
+			return cand
+		}
+	}
+	return ""
+}
+
+// defaultNestedChildEnv provides fallback recursion-guard env markers when
+// ApplyOptions.ChildEnv is not supplied by the caller.
+func defaultNestedChildEnv(base []string) []string {
+	depth := 0
+	for _, entry := range base {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(k, "DORO_NESTING_DEPTH") {
+			if d, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && d > depth {
+				depth = d
+			} else if strings.TrimSpace(v) != "" {
+				depth = max(depth, 1)
+			}
+		} else if strings.EqualFold(k, "DORO_NESTED") && strings.TrimSpace(v) != "" && v != "0" && !strings.EqualFold(v, "false") {
+			depth = max(depth, 1)
+		}
+	}
+	out := make([]string, 0, len(base)+2)
+	for _, entry := range base {
+		k, _, ok := strings.Cut(entry, "=")
+		if ok && (strings.EqualFold(k, "DORO_NESTED") || strings.EqualFold(k, "DORO_NESTING_DEPTH")) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	out = append(out, "DORO_NESTED=1", "DORO_NESTING_DEPTH="+strconv.Itoa(depth+1))
+	return out
+}

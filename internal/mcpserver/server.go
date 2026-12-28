@@ -15,9 +15,11 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/klarkxy/doro/internal/catalog"
 	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/host"
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/hostcap"
+	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -162,7 +164,7 @@ type Config struct {
 	// MaxLogBytes bounds foreground logs and background_logs buffers. Zero uses DefaultMaxLogBytes (32 KiB).
 	MaxLogBytes int
 
-	// MaxSummaryBytes bounds each startup task index. Zero uses preset.SummaryBytes.
+	// MaxSummaryBytes bounds each startup task index. Zero uses catalog.SummaryBytes.
 	MaxSummaryBytes int
 
 	// ModuleLimits optionally bounds CommonJS loading depth, count, and total bytes per session.
@@ -172,9 +174,15 @@ type Config struct {
 	// Zero uses mode defaults (32 MiB / depth 128).
 	InputLimits mode.InputLimits
 
+	// MisuseHints optionally appends host module migration/availability hints.
+	MisuseHints []mode.MisuseHint
+
+	// UnavailableCapabilities optionally registers omitted capability notices for help().
+	UnavailableCapabilities []mode.UnavailableCapability
+
 	// Secrets protects mode egress and partial preview windows. It defaults
-	// to the secrets discovered by preset.NewSecretScrubberFromEnv.
-	Secrets *preset.SecretScrubber
+	// to the secrets discovered by secrets.NewSecretScrubberFromEnv.
+	Secrets *secrets.SecretScrubber
 
 	// Redact overrides Secrets with a custom whole-field redactor.
 	Redact func(string) string
@@ -295,9 +303,9 @@ func New(cfg Config) (server *Server, err error) {
 		return nil, fmt.Errorf("invalid --max-log-bytes %d: must be > 0", cfg.MaxLogBytes)
 	}
 	if cfg.MaxSummaryBytes == 0 {
-		cfg.MaxSummaryBytes = preset.SummaryBytes
+		cfg.MaxSummaryBytes = catalog.SummaryBytes
 	}
-	if err := preset.ValidateSummaryBytes(cfg.MaxSummaryBytes); err != nil {
+	if err := catalog.ValidateSummaryBytes(cfg.MaxSummaryBytes); err != nil {
 		return nil, fmt.Errorf("--max-summary-bytes %w", err)
 	}
 
@@ -387,24 +395,40 @@ func New(cfg Config) (server *Server, err error) {
 	redact := cfg.Redact
 	var redactEdge func(string, bool) (string, bool)
 	if redact == nil {
-		secrets := cfg.Secrets
-		if secrets == nil {
-			secrets = preset.NewSecretScrubberFromEnv(os.Environ())
+		scrubber := cfg.Secrets
+		if scrubber == nil {
+			scrubber = secrets.NewSecretScrubberFromEnv(os.Environ())
 		}
-		redact, redactEdge = secrets.RedactOverlapping, secrets.RedactPreviewEdge
+		redact, redactEdge = scrubber.RedactOverlapping, scrubber.RedactPreviewEdge
+	}
+
+	misuseHints := slices.Clone(cfg.MisuseHints)
+	for _, legacy := range hostcap.LegacyModuleMisuseHints() {
+		dup := false
+		for _, cur := range misuseHints {
+			if cur.Module == legacy.Module && cur.Member == legacy.Member {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			misuseHints = append(misuseHints, legacy)
+		}
 	}
 
 	baseModeOpts := mode.Options{
-		InterruptGrace:        cfg.InterruptGrace,
-		Modules:               reg,
-		ModuleLimits:          cfg.ModuleLimits,
-		InputLimits:           cfg.InputLimits,
-		MaxResultBytes:        maxResultBytes,
-		SamplePreviews:        true,
-		RedactPreviewEdge:     redactEdge,
-		MaxLogBytes:           maxLogBytes,
-		MaxBackgroundLogBytes: maxLogBytes,
-		Redact:                redact,
+		InterruptGrace:          cfg.InterruptGrace,
+		Modules:                 reg,
+		ModuleLimits:            cfg.ModuleLimits,
+		InputLimits:             cfg.InputLimits,
+		MaxResultBytes:          maxResultBytes,
+		SamplePreviews:          true,
+		RedactPreviewEdge:       redactEdge,
+		MaxLogBytes:             maxLogBytes,
+		MaxBackgroundLogBytes:   maxLogBytes,
+		Redact:                  redact,
+		MisuseHints:             misuseHints,
+		UnavailableCapabilities: slices.Clone(cfg.UnavailableCapabilities),
 	}
 
 	var hostMgr *host.Manager
@@ -474,20 +498,20 @@ func New(cfg Config) (server *Server, err error) {
 	var toolDesc, serverInstructions, summary string
 	if cfg.ModuleFactory != nil {
 		// The factory replaces the startup registry. It may vary by session.
-		toolDesc, serverInstructions = describeMCPCapabilities(nil, false, nil, nil)
+		toolDesc, serverInstructions = describeMCPCapabilities(nil, false, nil)
 		summary = "Capabilities vary by window. Use help.search(query)."
 	} else {
 		var native, packages []string
-		summary, native, packages = preset.StartupCatalogWithBudget(reg, redact, cfg.MaxSummaryBytes)
+		summary, native, packages = catalog.StartupCatalogWithBudget(reg, redact, cfg.MaxSummaryBytes)
 		var local []string
-		if sr, ok := reg.(*mode.StaticRegistry); hasLocalModules && ok {
+		if sr, ok := reg.(interface{ ListSourcePackages() []string }); hasLocalModules && ok {
 			for _, name := range sr.ListSourcePackages() {
 				if _, visible := slices.BinarySearch(packages, name); visible {
 					local = append(local, name)
 				}
 			}
 		}
-		toolDesc, serverInstructions = describeMCPCapabilities(native, hasLocalModules, local, cfg.Presets)
+		toolDesc, serverInstructions = describeMCPCapabilities(native, hasLocalModules, local)
 	}
 	toolDesc, serverInstructions = redactMCPDescriptions(toolDesc, serverInstructions, summary, cfg.MaxSummaryBytes, redact)
 
@@ -532,24 +556,8 @@ func redactMCPDescriptions(description, instructions, summary string, budget int
 	return desc, inst
 }
 
-func describeMCPCapabilities(native []string, hasModulesDir bool, virtualModules, presets []string) (toolDesc, serverInstructions string) {
+func describeMCPCapabilities(native []string, hasModulesDir bool, virtualModules []string) (toolDesc, serverInstructions string) {
 	var mountParts []string
-	if len(presets) > 0 {
-		var verifiedPresets []string
-		for _, p := range presets {
-			name := strings.TrimSpace(p)
-			if name == "" || slices.Contains(verifiedPresets, name) {
-				continue
-			}
-			if _, ok := slices.BinarySearch(native, name); ok {
-				verifiedPresets = append(verifiedPresets, name)
-			}
-		}
-		if len(verifiedPresets) > 0 {
-			slices.Sort(verifiedPresets)
-			mountParts = append(mountParts, fmt.Sprintf("presets (%s)", strings.Join(verifiedPresets, ", ")))
-		}
-	}
 	if len(native) > 0 {
 		mountParts = append(mountParts, fmt.Sprintf("mounted modules (%s)", strings.Join(native, ", ")))
 	}

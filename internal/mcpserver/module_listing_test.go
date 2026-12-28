@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -88,7 +88,7 @@ func TestListingFollowsGuardedScopedDirectoryLinks(t *testing.T) {
 			t.Skipf("cannot create directory symlinks: %v", err)
 		}
 	}
-	loader, err := NewGuardedDirSourceLoader(root, preset.PathGuardConfig{
+	loader, err := NewGuardedDirSourceLoader(root, pathguard.PathGuardConfig{
 		ProtectedPaths: []string{".private"},
 		AllowedPaths:   []string{".private/allowed/index.js"},
 	})

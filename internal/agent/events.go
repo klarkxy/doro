@@ -208,9 +208,6 @@ type PermissionReplyEvent struct {
 const (
 	// LimitReminderReasonStepLimit identifies near-MaxSteps convergence reminders.
 	LimitReminderReasonStepLimit = "step_limit"
-	// LimitReminderReasonMaxSteps is a Go source-compatibility alias for
-	// LimitReminderReasonStepLimit (the emitted wire value is "step_limit").
-	LimitReminderReasonMaxSteps = LimitReminderReasonStepLimit
 	// LimitReminderReasonTimeLimit identifies near-MaxDuration wrap-up/final reminders.
 	LimitReminderReasonTimeLimit = "time_limit"
 	// LimitReminderReasonTokenLimit identifies near-MaxTotalTokens convergence reminders.

@@ -58,6 +58,13 @@ func (p *sheet) resultCard(v any) *cardView {
 
 func fenceStart(s string) string {
 	trim := strings.TrimLeft(s, " \t>")
+	// Markdown allows a fence immediately after a list marker.
+	if n := strings.IndexAny(trim, " \t"); n > 0 {
+		prefix := trim[:n]
+		if prefix == "-" || prefix == "+" || prefix == "*" || (len(prefix) > 1 && strings.ContainsAny(prefix[len(prefix)-1:], ".)") && strings.Trim(prefix[:len(prefix)-1], "0123456789") == "") {
+			trim = strings.TrimLeft(trim[n:], " \t")
+		}
+	}
 	if !strings.HasPrefix(trim, "```") && !strings.HasPrefix(trim, "~~~") {
 		return ""
 	}
@@ -68,8 +75,15 @@ func fenceStart(s string) string {
 	return trim[:n]
 }
 
+func normalizedLines(s string) string {
+	if !strings.Contains(s, "\r") {
+		return s
+	}
+	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
+}
+
 func hasDeepFence(text string) bool {
-	for s := range strings.SplitSeq(text, "\n") {
+	for s := range strings.SplitSeq(normalizedLines(text), "\n") {
 		if fenceStart(s) != "" {
 			return true
 		}
@@ -89,22 +103,29 @@ func fenceSlot(text string, line int, code string) int {
 		remaining++
 	}
 	var marker string
+	quotes := 0
 	ordinal := 0
-	for s := range strings.SplitSeq(text, "\n") {
+	for s := range strings.SplitSeq(normalizedLines(text), "\n") {
 		line--
 		if line >= 0 {
 			marker = fenceStart(s)
 			if marker != "" {
 				ordinal++
 			}
-			if line == 0 && marker == "" {
-				return 0
+			if line == 0 {
+				if marker == "" {
+					return 0
+				}
+				quotes = strings.Count(s[:len(s)-len(strings.TrimLeft(s, " \t>"))], ">")
 			}
 			continue
 		}
 		if remaining > 0 {
 			remaining--
 			continue
+		}
+		if strings.Count(s[:len(s)-len(strings.TrimLeft(s, " \t>"))], ">") != quotes {
+			return 0
 		}
 		trim := strings.TrimSpace(strings.TrimLeft(s, " \t>"))
 		if strings.HasPrefix(trim, marker) && strings.Trim(trim, marker[:1]) == "" {
@@ -147,6 +168,17 @@ func (a *workspace) deepFence(p *sheet, r *row, b *markdown.CodeBlockView) {
 			r.cards = map[int]*cardView{}
 		}
 		v := r.cards[line]
+		if v != nil && v.src != state.code {
+			// A provider may finalize streamed parts in a different order.
+			// Move matching state, keeping a separate instance per block.
+			for old, other := range r.cards {
+				if other != nil && other.src == state.code {
+					r.cards[line], r.cards[old] = other, v
+					v = other
+					break
+				}
+			}
+		}
 		if v == nil || v.src != state.code {
 			card, err := deepview.Parse(state.code)
 			if err != nil || !card.Visible(r.filter) {

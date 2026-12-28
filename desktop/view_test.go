@@ -293,3 +293,13 @@ func TestChartDuringHistoryRecall(t *testing.T) {
 		t.Fatal("draft overwritten", p.draft.String())
 	}
 }
+func TestFenceBoundaries(t *testing.T) {
+	for _, src := range []string{"- ~~~deepui\n  root=Text(42)\n  ~~~", "1. ~~~deepui\n   root=Text(42)\n   ~~~", "~~~deepui\rroot=Text(42)\r~~~"} {
+		if !hasDeepFence(src) || fenceSlot(src, 1, "root=Text(42)\n") != 1 {
+			t.Fatal(src)
+		}
+	}
+	if fenceSlot("> ~~~deepui\n> root=Text(42)\n~~~\ncode\n~~~", 1, "root=Text(42)\n") != 0 {
+		t.Fatal("quote was not closed")
+	}
+}

@@ -91,6 +91,7 @@ func decode(raw []byte) (*Card, error) {
 	// Bound nesting before decoding into a recursive Go type. In particular,
 	// do not let an invalid stream make the JSON decoder allocate deep trees.
 	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
 	type frame struct {
 		keys    map[string]bool
 		wantKey bool
@@ -106,6 +107,13 @@ func decode(raw []byte) (*Card, error) {
 		}
 		if err != nil {
 			return nil, errUnsupported
+		}
+		if lit, ok := t.(json.Number); ok {
+			x, err := lit.Float64()
+			mantissa, _, _ := strings.Cut(strings.ToLower(string(lit)), "e")
+			if err != nil || !finite(x) || (x == 0 && strings.ContainsAny(mantissa, "123456789")) {
+				return nil, errUnsupported
+			}
 		}
 		p, _ := t.(json.Delim)
 		if p == '}' || p == ']' {
@@ -178,6 +186,18 @@ func (n *Node) check(depth int, left *int) bool {
 		return false
 	}
 	*left--
+	if n.Type != "chart" && (n.Kind != "" || n.Categories != nil || n.Series != nil) {
+		return false
+	}
+	if n.Type != "table" && (n.Columns != nil || n.Rows != nil || n.Sortable) {
+		return false
+	}
+	if n.Type != "metric" && n.Value != nil {
+		return false
+	}
+	if n.Text != nil && n.Type != "text" && n.Type != "badge" && n.Type != "callout" {
+		return false
+	}
 	if n.Type != "row" && n.Type != "stack" && len(n.Children) > 0 {
 		return false
 	}
@@ -328,6 +348,9 @@ func (c *Card) Visible(redact func(string) string) bool {
 	if redact == nil {
 		return true
 	}
+	if !c.View.visibleLabels(redact) {
+		return false
+	}
 	body, err := json.Marshal(c)
 	if err != nil {
 		return false
@@ -355,4 +378,35 @@ func (c *Card) Visible(redact func(string) string) bool {
 			}
 		}
 	}
+}
+
+// CrychicUI exposes formatted points in both tooltips and accessibility
+// labels. Check the final strings, including the joins between fields.
+func (n *Node) visibleLabels(redact func(string) string) bool {
+	ok := func(text string) bool { return redact(text) == text }
+	for i := range n.Children {
+		if !n.Children[i].visibleLabels(redact) {
+			return false
+		}
+	}
+	if n.Type != "chart" {
+		return true
+	}
+	for j, label := range n.Categories {
+		var parts []string
+		for _, series := range n.Series {
+			value := strconv.FormatFloat(series.Values[j], 'g', -1, 64)
+			if n.Unit != "" {
+				value += " " + n.Unit
+			}
+			if !ok(value) || !ok(label+", "+series.Name+": "+value) {
+				return false
+			}
+			parts = append(parts, series.Name+" "+value)
+		}
+		if !ok(label + ": " + strings.Join(parts, ", ")) {
+			return false
+		}
+	}
+	return true
 }

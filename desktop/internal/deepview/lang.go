@@ -15,6 +15,7 @@ import (
 type document struct {
 	defs         map[string]syntax.Expr
 	active       map[string]bool
+	used         map[string]bool
 	steps, bytes int
 }
 
@@ -32,7 +33,7 @@ func compile(src string) ([]byte, error) {
 	if err != nil || len(script.Body) > 64 {
 		return nil, errUnsupported
 	}
-	d := document{defs: map[string]syntax.Expr{}, active: map[string]bool{}, steps: 4096, bytes: MaxBytes}
+	d := document{defs: map[string]syntax.Expr{}, active: map[string]bool{}, used: map[string]bool{}, steps: 4096, bytes: MaxBytes}
 	for _, s := range script.Body {
 		st, ok := s.(*syntax.ExprStmt)
 		if !ok {
@@ -60,6 +61,11 @@ func compile(src string) ([]byte, error) {
 		}
 		out["title"] = title
 	}
+	// An unused declaration can hide unsupported components or calls.
+	// Keep all source visible in that case.
+	if len(d.used) != len(d.defs) {
+		return nil, errUnsupported
+	}
 	return json.Marshal(out)
 }
 
@@ -69,6 +75,7 @@ func (d *document) resolve(key string, depth int) (any, bool) {
 		return nil, false
 	}
 	d.active[key] = true
+	d.used[key] = true
 	value, ok := d.read(x, depth+1)
 	delete(d.active, key)
 	return value, ok

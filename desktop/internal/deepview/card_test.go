@@ -74,3 +74,18 @@ func TestDeepViewAmbiguousFieldsAndRounding(t *testing.T) {
 		t.Fatal("rounding", card, err)
 	}
 }
+func TestInvalidViewFallsBackAsAWhole(t *testing.T) {
+	for _, src := range []string{
+		`{"view":{"type":"metric","label":"x","value":1e-999}}`,
+		`{"view":{"type":"text","text":"summary","rows":[[42]]}}`,
+		"root=Text(42)\nunseen=UnknownWidget('detail')",
+	} {
+		if _, err := Parse(src); err == nil {
+			t.Errorf("misleading card from %s", src)
+		}
+	}
+	card, err := Parse(`root=Chart("bar",["A"],[Series("N",[1234])],"5678")`)
+	if err != nil || card.Visible(strings.NewReplacer("1234 5678", "***").Replace) {
+		t.Fatal("protected tooltip")
+	}
+}

@@ -359,6 +359,10 @@ func (a *workspace) submit(s *sheet) {
 				}
 			} else if ctx.Err() == nil {
 				captured = takeSnapshot(ctx, s.win)
+			} else if _, alive := s.win.LiveVM(); alive && !a.closed.Load() {
+				// A soft interruption can leave a live, partially changed VM.
+				// Capture it under a fresh bounded deadline, never reuse old data.
+				captured = takeSnapshot(context.WithoutCancel(ctx), s.win)
 			}
 		}
 		if !out.Exit {

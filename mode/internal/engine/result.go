@@ -759,7 +759,7 @@ func (f *previewFormatter) writeValue(v moejs.Value, depth int) {
 			f.writeStr(moejsengine.NumberToGoString(num))
 			return
 		}
-		if !f.rt.samplePreviews && f.rt.redact != nil {
+		if (!f.rt.samplePreviews || depth == 0) && f.rt.redact != nil {
 			if masked, ok := redactNumber(exportJSNumber(num), f.rt.redact).(string); ok {
 				f.writeMaskedString(masked, true)
 				return

@@ -179,6 +179,9 @@ func TestStopThenResumeAndClose(t *testing.T) {
 	waitExecuting(t, p)
 	tt.Key(ui.Cmd, ui.KeyC)
 	waitIdle(t, tt, p)
+	if v := p.snapshot.Peek(); v == nil || !p.matches(v) {
+		t.Fatal("soft interrupt lost the live snapshot")
+	}
 	runLine(t, tt, p, "original * 6")
 	if !tt.HasText("42") {
 		t.Fatal(tt.Texts())

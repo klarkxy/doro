@@ -121,7 +121,11 @@ func (w *Window) Inspect(ctx context.Context) (Inspection, error) {
 			if len(line) > 240 {
 				line = strings.ToValidUTF8(line[:240], "") + "…"
 			}
-			item.Description = strings.Clone(line)
+			if c.visibleText(line) {
+				item.Description = strings.Clone(line)
+			} else {
+				item.Description = ""
+			}
 		}
 		result.Results = append(result.Results, item)
 	}
@@ -178,12 +182,18 @@ func (c windowCatalog) visibleValue(path string, value any) bool {
 		encoded, err := json.Marshal(v)
 		return err == nil && c.visibleText(string(encoded)) && c.visibleText(strconv.FormatFloat(v, 'f', -1, 64)) && c.visibleText(strconv.FormatFloat(v, 'g', -1, 64))
 	case map[string]any:
+		if !c.visibleText(strconv.Itoa(len(v))) {
+			return false
+		}
 		for k, x := range v {
 			if !c.visibleText(k) || !c.visibleText(strconv.Quote(k)) || !c.visibleValue(path+"."+k, x) {
 				return false
 			}
 		}
 	case []any:
+		if !c.visibleText(strconv.Itoa(len(v))) {
+			return false
+		}
 		for j, x := range v {
 			if !c.visibleValue(path+"["+strconv.Itoa(j)+"]", x) {
 				return false

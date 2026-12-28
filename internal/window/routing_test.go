@@ -392,3 +392,71 @@ func TestDirectSubmitReusingPreviousPromptContext(t *testing.T) {
 		t.Fatalf("second: %+v %+v %v", second, result, err)
 	}
 }
+
+func TestPromptContextReusedWhileDeliveringResult(t *testing.T) {
+	var saved context.Context
+	var second UserAskRequest
+	w, err := New(Config{UserAsker: func(ctx context.Context, r UserAskRequest) (UserAskReply, error) {
+		if saved == nil {
+			saved = context.WithoutCancel(ctx)
+		} else {
+			second = r
+		}
+		return UserAskReply{DirectValue: 42, HasDirectValue: true}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	_, err = w.Submit(t.Context(), console.SubmitRequest{Actor: "doro", Code: "await user.ask('first')"}, func(ev console.WindowEvent) error {
+		if ev.ToolResult != nil && saved != nil {
+			if _, err := w.Session().Submit(saved, mode.Request{Actor: "doro", Code: "await user.ask('next')"}); err != nil {
+				t.Error(err)
+			}
+		}
+		return nil
+	})
+	if err != nil || second.Question != "next" || second.Submission.Number != 0 {
+		t.Fatalf("%+v, %v", second, err)
+	}
+}
+
+func TestCloseDuringRebuild(t *testing.T) {
+	w, err := New(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = w.HardInterrupt(); err != nil {
+		t.Fatal(err)
+	}
+	w.cfg.OnSessionReady = func(context.Context, *mode.Session) error { return w.Close() }
+	out, err := w.Submit(t.Context(), console.SubmitRequest{Code: "1"}, nil)
+	if !errors.Is(err, mode.ErrClosed) || !out.Exit || !out.SessionClosed {
+		t.Fatalf("out=%+v err=%v", out, err)
+	}
+}
+
+func TestHostToolInterruptCancelsOwningExecution(t *testing.T) {
+	key := host.SessionKey{Name: "host-tool"}
+	bridge := NewHostBridge(key, mode.Options{})
+	mgr, err := host.NewManager(host.Config{DisableReaper: true, VMFactory: bridge.VMFactory()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	if _, err = mgr.Acquire(t.Context(), key, host.AcquireOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	w, err := New(Config{HostBridge: bridge, HostSessionControl: mgr.SessionControl(key), UserAsker: TUIUserAsker(func(context.Context, int, string, bool) (string, error) { return "", console.ErrInterrupted })})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	result, _ := w.ExecuteAgentTool(t.Context(), agent.ExecRequest{CallID: "p", Code: "try{await user.ask('wait')}catch(e){globalThis.caught=true}"})
+	if result.Status == string(mode.StatusCompleted) {
+		t.Fatalf("turn was not cancelled: %+v", result)
+	}
+	if r, err := w.Session().Submit(t.Context(), mode.Request{Code: "typeof globalThis.caught"}); err != nil || r.Value != "undefined" {
+		t.Fatalf("aborted turn resumed: %+v, %v", r, err)
+	}
+}

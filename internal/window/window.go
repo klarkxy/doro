@@ -444,6 +444,13 @@ func (w *Window) publishedVM() (string, int, *mode.Session) {
 	return sessionID, vmGen, sess
 }
 
+// LiveVM resolves the currently published VM after an external host action.
+// Always re-check identity before reusing an earlier result reference.
+func (w *Window) LiveVM() (console.VMIdentity, bool) {
+	sid, gen, s := w.publishedVM()
+	return console.VMIdentity{SessionID: sid, Generation: gen}, s != nil && !s.Closed() && !w.Closed()
+}
+
 func (w *Window) currentSession() *mode.Session {
 	if w.cfg.HostBridge != nil {
 		return w.cfg.HostBridge.CurrentSession()
@@ -777,12 +784,15 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 	}
 
 	subID := w.submitSeq.Add(1)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	ctx = context.WithValue(ctx, submissionKey{}, console.SubmissionID{Window: w.id, Number: subID})
 	execDone := make(chan struct{})
 	defer close(execDone)
 	ctx = context.WithValue(ctx, toolKey{}, toolOrigin{window: w.id, id: req.CallID, done: execDone})
 	w.activeMu.Lock()
 	w.activeSubmitID = subID
+	w.activeCancel = cancel
 	w.inTopLevelSubmit = true
 	w.activeExitRequested = false
 	w.activeExitCode = 0
@@ -790,6 +800,7 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 	defer func() {
 		w.activeMu.Lock()
 		w.activeSubmitID = 0
+		w.activeCancel = nil
 		w.inTopLevelSubmit = false
 		w.activeExitRequested = false
 		w.activeExitCode = 0

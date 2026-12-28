@@ -183,7 +183,19 @@ func TestInteractiveTranscriptParity(t *testing.T) {
 			}
 			return nil
 		}
-		ask := window.JSONEventUserAsker(emit, window.TUIUserAsker(func(context.Context, int, string, bool) (string, error) { return "40+2", nil }))
+		responder := window.TUIUserAsker(func(context.Context, int, string, bool) (string, error) { return "40+2", nil })
+		if !terminal {
+			prompts := make(chan *window.Prompt)
+			responder = window.PromptAsker(prompts)
+			go func() {
+				select {
+				case p := <-prompts:
+					p.Reply(p.Request.Submission, window.UserAskReply{EvaluateAsJS: true, RawInput: "40+2"})
+				case <-t.Context().Done():
+				}
+			}()
+		}
+		ask := window.JSONEventUserAsker(emit, responder)
 		w, err := window.New(window.Config{UserAsker: ask})
 		if err != nil {
 			t.Fatal(err)

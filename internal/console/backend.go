@@ -46,6 +46,8 @@ type SubmitOutcome struct {
 	Exit          bool
 	ExitCode      int
 	SessionClosed bool
+	// ResetPending means the host accepted a deferred reset; discard live handles now.
+	ResetPending bool
 }
 
 // VMIdentity distinguishes generations and recreated logical sessions.
@@ -57,7 +59,7 @@ type VMIdentity struct {
 // ResultsLive reports whether this turn's numbered results still belong
 // to the active VM. It does not tell whether the turn bound any result.
 func (o SubmitOutcome) ResultsLive() bool {
-	return !o.SessionClosed && !o.Exit && o.Execution.SessionID != "" &&
+	return !o.SessionClosed && !o.ResetPending && !o.Exit && o.Execution.SessionID != "" &&
 		o.Execution.SessionID == o.SessionID && o.Execution.Generation == o.VMGeneration
 }
 

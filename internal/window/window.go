@@ -880,6 +880,9 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 	}
 
 	valueAvail := res.HasResult && !res.IsUndefined && hasNumberedResult(res) && !out.SessionClosed
+	if res.HasResult && !res.IsUndefined && !valueAvail {
+		out.Index = 0
+	}
 	turnSeq = w.record.appendVM(sess.ID(), PublicTurn{
 		BackgroundWarnings: out.BackgroundWarnings,
 

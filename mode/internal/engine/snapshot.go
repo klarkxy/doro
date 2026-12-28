@@ -128,13 +128,17 @@ func (r *Runtime) inspectBindingsOnLoop(vm *moejs.Runtime, opts SnapshotOptions)
 		if r.closed.Load() || r.loop.IsClosing() {
 			return nil, ErrRuntimeClosed
 		}
-		snap := r.snapshotSlotOnLoop(context.Background(), vm, s, opts, &totalUsed, nil, nil)
+		snap := r.snapshotSlotOnLoop(context.Background(), vm, s, opts, &totalUsed, nil, nil, nil)
 		out = append(out, snap)
 	}
 	return out, nil
 }
 
 func (r *Runtime) snapshotTypeSummary(vm *moejs.Runtime, v moejs.Value) string {
+	return r.snapshotTypeSummaryBudget(vm, v, nil, nil, nil)
+}
+
+func (r *Runtime) snapshotTypeSummaryBudget(vm *moejs.Runtime, v moejs.Value, ctx context.Context, remainingKeys *int, keyCache map[*moejs.Object]int) string {
 	switch v.Type() {
 	case moejsengine.TypeUndefined, moejsengine.TypeHole:
 		return "undefined"
@@ -170,6 +174,32 @@ func (r *Runtime) snapshotTypeSummary(vm *moejs.Runtime, v moejs.Value) string {
 			}
 			return "array"
 		case moejsengine.ClassObject:
+			if keyCache != nil {
+				if cached, ok := keyCache[obj]; ok {
+					return fmt.Sprintf("object(%d keys)", cached)
+				}
+			}
+			if remainingKeys != nil {
+				if (ctx != nil && ctx.Err() != nil) || *remainingKeys <= 0 {
+					return "object"
+				}
+				keys := obj.OwnPropertyKeys()
+				if len(keys) > *remainingKeys {
+					*remainingKeys = 0
+					return "object"
+				}
+				*remainingKeys -= len(keys)
+				total := 0
+				for _, k := range keys {
+					if !k.IsSymbol() && !k.IsPrivate() {
+						total++
+					}
+				}
+				if keyCache != nil {
+					keyCache[obj] = total
+				}
+				return fmt.Sprintf("object(%d keys)", total)
+			}
 			if _, total, ok := r.safeOwnPropKeys(vm, obj, 1); ok {
 				return fmt.Sprintf("object(%d keys)", total)
 			}
@@ -182,11 +212,11 @@ func (r *Runtime) snapshotTypeSummary(vm *moejs.Runtime, v moejs.Value) string {
 	}
 }
 
-func (r *Runtime) snapshotSlotOnLoop(ctx context.Context, vm *moejs.Runtime, s slotEntry, opts SnapshotOptions, totalUsed *int, previews map[string][]byte, remainingKeys *int) BindingSnapshot {
+func (r *Runtime) snapshotSlotOnLoop(ctx context.Context, vm *moejs.Runtime, s slotEntry, opts SnapshotOptions, totalUsed *int, previews map[string][]byte, remainingKeys *int, keyCache map[*moejs.Object]int) BindingSnapshot {
 	base := BindingSnapshot{
 		Name:        s.name,
 		IsConst:     s.isConst,
-		TypeSummary: r.snapshotTypeSummary(vm, s.value),
+		TypeSummary: r.snapshotTypeSummaryBudget(vm, s.value, ctx, remainingKeys, keyCache),
 	}
 
 	if !isValidJSIdentifier(s.name) {
@@ -494,13 +524,8 @@ func (s *snapshotConvertState) convertObject(obj *moejs.Object, depth int) (any,
 			if s.live && s.ctx.Err() != nil {
 				return nil, "canceled"
 			}
-			k := key.name
 			info := s.rt.safeOwnPropDescKey(realm.KeyFromString(key.raw), obj)
-			if info.enumerable && hasLoneSurrogate(key.raw, k) {
-				return nil, "lone_surrogate"
-			}
-			// A known non-enumerable property is outside the snapshot even
-			// when inspecting its value would be unsafe.
+			// Skip non-enumerable properties BEFORE decoding potentially huge non-ASCII keys.
 			if info.exists && !info.enumerable {
 				continue
 			}
@@ -516,6 +541,17 @@ func (s *snapshotConvertState) convertObject(obj *moejs.Object, depth int) (any,
 			sep := 1
 			if written > 0 {
 				sep++
+			}
+			k := key.name
+			if k == "" && key.raw != nil {
+				fitted, fits := fitJSString(key.raw, s.varCap-s.usedBytes-2-sep)
+				if !fits {
+					return nil, "var_size_exceeded"
+				}
+				k = fitted
+			}
+			if info.enumerable && hasLoneSurrogate(key.raw, k) {
+				return nil, "lone_surrogate"
 			}
 			if r := s.addBytes(len(k) + 2 + sep); r != "" {
 				return nil, r

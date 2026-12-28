@@ -1060,6 +1060,9 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 	r.mu.Unlock()
 
 	turnIndex := res.TurnSeq
+	if res.HasResult && !res.IsUndefined && !valueBound {
+		turnIndex = 0
+	}
 	vmGen := r.win.currentVMGeneration()
 	sessClosed := res.SessionClosed || sess.Closed()
 	sessRebuilt := false

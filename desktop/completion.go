@@ -9,6 +9,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 
@@ -130,6 +131,28 @@ func kind(v any) string {
 	return "value"
 }
 
+// stripTrailingLineComment uses the JS tokenizer so `"//"` inside string or
+// regex literals is never mistaken for a line comment.
+func stripTrailingLineComment(line string) (string, bool) {
+	lexer := editor.LanguageFor("prompt.js").Tokenizer
+	tokens, _ := lexer.Tokenize(line, 0, nil)
+	if len(tokens) == 0 {
+		return line, false
+	}
+	last := tokens[len(tokens)-1]
+	if last.Kind != editor.TokenComment {
+		return line, false
+	}
+	start := 0
+	if len(tokens) > 1 {
+		start = tokens[len(tokens)-2].End
+	}
+	if strings.HasPrefix(strings.TrimLeft(line[start:], " \t"), "//") {
+		return line[:start], true
+	}
+	return line, false
+}
+
 // A gap or a block comment after a dot is not a new top-level receiver.
 // Reject ambiguous paths instead of completing the wrong variable.
 func rootBoundary(prefix string) bool {
@@ -145,64 +168,178 @@ func rootBoundary(prefix string) bool {
 	if len(trimmed) < len(prefix) {
 		for len(trimmed) > 0 {
 			start := strings.LastIndexByte(trimmed, '\n') + 1
-			at := strings.Index(trimmed[start:], "//")
-			if at < 0 {
+			stripped, ok := stripTrailingLineComment(trimmed[start:])
+			if !ok {
 				break
 			}
-			trimmed = strings.TrimSpace(trimmed[:start+at])
+			trimmed = strings.TrimSpace(trimmed[:start] + stripped)
 		}
 	}
 	return !strings.HasSuffix(trimmed, ".") && !strings.HasSuffix(trimmed, "*/")
 }
 
-// Reuse the editor's JS tokenizer, including its multiline comment/string
-// state. Only complete a string in the first argument of a bare require.
-func completionContext(before string) (moduleAt int, ok bool) {
-	if len(before) > 256<<10 {
+// scanContinuedString advances past a backslash-continued single/double-quoted
+// string from a prior line. Returns the index right after the closing quote
+// (or -1 if the line still stays inside the string) and whether another
+// trailing backslash continues the string onto the next line.
+func scanContinuedString(line string, quote byte) (endIdx int, stillContinued bool) {
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if c == '\\' {
+			escaped = true
+			continue
+		}
+		if c == quote {
+			return i + 1, false
+		}
+	}
+	return -1, escaped
+}
+
+// Reuse the editor's JS tokenizer over the full line containing offset (while
+// preserving state across preceding lines) so cursors inside regex literals
+// (`/pattern/`) or backslash-continued strings are classified accurately.
+func completionContextAt(text string, offset int) (moduleAt int, ok bool) {
+	if offset < 0 || offset > len(text) || len(text) > 256<<10 {
 		return 0, false
 	}
 	lexer := editor.LanguageFor("prompt.js").Tokenizer
 	var state uint64
 	var tokens []editor.Token
 	lineStart := 0
-	continued := false
-	for line := range strings.SplitSeq(before, "\n") {
-		lineStart = len(before) - len(line)
-		if continued && lineStart == strings.LastIndexByte(before, '\n')+1 {
-			return 0, false
+	var continuedQuote byte
+	for {
+		relEnd := strings.IndexByte(text[lineStart:], '\n')
+		var line string
+		var nextStart int
+		if relEnd < 0 {
+			line = text[lineStart:]
+			nextStart = len(text)
+		} else {
+			line = text[lineStart : lineStart+relEnd]
+			nextStart = lineStart + relEnd + 1
 		}
-		tokens, state = lexer.Tokenize(line, state, tokens[:0])
-		continued = strings.HasSuffix(strings.TrimSuffix(line, "\r"), "\\") && (len(tokens) == 0 || tokens[len(tokens)-1].Kind != editor.TokenComment)
+		inTargetLine := offset >= lineStart && offset <= lineStart+len(line)
+		trimmedLine := strings.TrimSuffix(line, "\r")
+		if continuedQuote != 0 {
+			endIdx, nextCont := scanContinuedString(trimmedLine, continuedQuote)
+			if inTargetLine {
+				col := offset - lineStart
+				if endIdx < 0 || col <= endIdx {
+					return 0, false
+				}
+				// String closed before cursor on this line; tokenize remainder normally.
+				sub := line[endIdx:]
+				tokens, state = lexer.Tokenize(sub, 0, tokens[:0])
+				return classifyLineTokens(text, lineStart+endIdx, offset, tokens, state)
+			}
+			if endIdx < 0 {
+				if !nextCont {
+					continuedQuote = 0
+				}
+			} else {
+				continuedQuote = 0
+				tokens, state = lexer.Tokenize(line[endIdx:], 0, tokens[:0])
+			}
+		} else {
+			tokens, state = lexer.Tokenize(line, state, tokens[:0])
+			if inTargetLine {
+				return classifyLineTokens(text, lineStart, offset, tokens, state)
+			}
+			// Detect a backslash-continued single/double-quoted string on this line.
+			// The trailing `\` inside a string tokenizes as TokenEscape or TokenString.
+			if strings.HasSuffix(trimmedLine, "\\") && len(tokens) > 0 {
+				k := tokens[len(tokens)-1].Kind
+				if k == editor.TokenString || k == editor.TokenEscape {
+					idx := len(tokens) - 1
+					for idx > 0 && (tokens[idx-1].Kind == editor.TokenString || tokens[idx-1].Kind == editor.TokenEscape) {
+						idx--
+					}
+					tokStart := 0
+					if idx > 0 {
+						tokStart = tokens[idx-1].End
+					}
+					if tokStart < len(trimmedLine) && (trimmedLine[tokStart] == '\'' || trimmedLine[tokStart] == '"') {
+						continuedQuote = trimmedLine[tokStart]
+					}
+				}
+			}
+		}
+		if relEnd < 0 {
+			break
+		}
+		lineStart = nextStart
 	}
+	return 0, state == 0
+}
+
+func classifyLineTokens(text string, baseStart, offset int, tokens []editor.Token, endState uint64) (int, bool) {
+	col := offset - baseStart
 	if len(tokens) == 0 {
-		return 0, state == 0
+		return 0, endState == 0
 	}
-	switch tokens[len(tokens)-1].Kind {
-	case editor.TokenComment, editor.TokenRegexp, editor.TokenEscape:
-		return 0, false
-	case editor.TokenString:
-		quoteAt := lineStart
-		if len(tokens) > 1 {
-			quoteAt += tokens[len(tokens)-2].End
+	prevEnd := 0
+	for _, tok := range tokens {
+		tokStart := prevEnd
+		tokEnd := tok.End
+		if col >= tokStart && col <= tokEnd {
+			// Check whether cursor is strictly inside or at the end of a non-completable token.
+			switch tok.Kind {
+			case editor.TokenComment, editor.TokenRegexp, editor.TokenEscape:
+				if col > tokStart && (col < tokEnd || tok.Kind == editor.TokenComment || tok.Kind == editor.TokenEscape) {
+					return 0, false
+				}
+				// Cursor right at closing `/` of regex (or inside `/foo/`) is still inside regexp.
+				if tok.Kind == editor.TokenRegexp && col > tokStart {
+					return 0, false
+				}
+			case editor.TokenString:
+				quoteAt := baseStart + tokStart
+				if col <= tokStart {
+					return 0, true
+				}
+				if quoteAt >= len(text) || (text[quoteAt] != '\'' && text[quoteAt] != '"') {
+					return 0, false
+				}
+				// Allow module completion only inside require('...') / require("...").
+				if col > tokEnd || (col == tokEnd && tokEnd-tokStart >= 2 && text[baseStart+tokEnd-1] == text[quoteAt]) {
+					return 0, false
+				}
+				if strings.ContainsAny(text[quoteAt+1:offset], "\"'\r\n\\\u2028\u2029") {
+					return 0, false
+				}
+				const call = "require("
+				prefix, found := strings.CutSuffix(text[:quoteAt], call)
+				if !found || !rootBoundary(prefix) {
+					return 0, false
+				}
+				return quoteAt + 1, true
+			}
+			return 0, true
 		}
-		if quoteAt >= len(before) || (before[quoteAt] != '\'' && before[quoteAt] != '"') || strings.ContainsAny(before[quoteAt+1:], "\"'\r\n\\\u2028\u2029") {
-			return 0, false
-		}
-		const call = "require("
-		prefix, found := strings.CutSuffix(before[:quoteAt], call)
-		if !found || !rootBoundary(prefix) {
-			return 0, false
-		}
-		return quoteAt + 1, true
+		prevEnd = tokEnd
 	}
 	return 0, true
 }
 
+func completionContext(before string) (moduleAt int, ok bool) {
+	return completionContextAt(before, len(before))
+}
+
 func completionsAt(view *window.Inspection, text string, offset int) (int, []editor.Completion) {
-	if offset < 0 || offset > len(text) {
+	if offset < 0 || offset > len(text) || view == nil || !utf8.ValidString(text) {
 		return 0, nil
 	}
-	start, items := completions(view, text[:offset])
+	moduleAt, ok := completionContextAt(text, offset)
+	if !ok {
+		return 0, nil
+	}
+	start, items := completionsWithContext(view, text[:offset], moduleAt)
 	if len(items) > 0 && offset < len(text) {
 		next, _ := utf8.DecodeRuneInString(text[offset:])
 		if identChar(next) || next == '\\' || (items[0].Kind == editor.CompletionModule && (start == 0 || text[offset] != text[start-1])) {
@@ -213,6 +350,10 @@ func completionsAt(view *window.Inspection, text string, offset int) (int, []edi
 }
 
 func completions(view *window.Inspection, before string) (int, []editor.Completion) {
+	return completionsAt(view, before, len(before))
+}
+
+func completionsWithContext(view *window.Inspection, before string, moduleAt int) (int, []editor.Completion) {
 	if view == nil || !utf8.ValidString(before) {
 		return 0, nil
 	}
@@ -225,10 +366,6 @@ func completions(view *window.Inspection, before string) (int, []editor.Completi
 		}
 		seen[label] = true
 		out = append(out, editor.Completion{Label: label, Detail: detail, Kind: k})
-	}
-	moduleAt, ok := completionContext(before)
-	if !ok {
-		return 0, nil
 	}
 	if moduleAt != 0 {
 		start = moduleAt
@@ -344,7 +481,9 @@ func (a *workspace) hookCompletion(p *sheet, st *editor.State) func(editor.Input
 				opened = nil
 			}
 		})
-		editor.DefaultCompletions(panel, menu)
+		// Render completion rows with a live snapshot guard on click so mouse
+		// selection can never insert a stale candidate after HardInterrupt.
+		renderGuardedCompletions(panel, menu, func() bool { return p.matches(offered) })
 	}
 	offer := func(explicit bool) bool {
 		v := p.snapshot.Peek()
@@ -369,15 +508,27 @@ func (a *workspace) hookCompletion(p *sheet, st *editor.State) func(editor.Input
 		return true
 	}
 	st.OnCompletion = func(req editor.CompletionRequest) {
-		if req.Explicit && st.Buffer.Version() == req.Version && st.Cursor() == req.Offset {
+		if st.Buffer.Version() != req.Version || st.Cursor() != req.Offset {
+			return
+		}
+		if req.Explicit {
 			offer(true)
+			return
+		}
+		// Keep replacement anchor aligned on Unicode ID_Continue runes (e.g. middle dot / combining marks).
+		if opened != nil {
+			if !offer(true) {
+				opened.Close()
+				opened = nil
+			}
 		}
 	}
 	return func(ev editor.InputEvent) (bool, bool) {
 		if opened != nil {
-			bulkEdit := ev.Kind == editor.InputCommand || ev.Kind == editor.InputText && (utf8.RuneCountInString(ev.Text) != 1 || strings.IndexFunc(ev.Text, func(r rune) bool { return !identChar(r) }) >= 0) ||
-				(ev.Mods&ui.Cmd != 0 && (ev.Key == ui.KeyC || ev.Key == ui.KeyK || ev.Key == ui.KeyV || ev.Key == ui.KeyX || ev.Key == ui.KeyZ || ev.Key == ui.KeyY)) ||
-				(ev.Mods&ui.Shift != 0 && ev.Key == ui.KeyInsert)
+			bulkEdit := ev.Kind == editor.InputCommand ||
+				ev.Kind == editor.InputText && (utf8.RuneCountInString(ev.Text) != 1 || strings.IndexFunc(ev.Text, func(r rune) bool { return !identChar(r) }) >= 0) ||
+				(ev.Kind == editor.InputKeyDown && ev.Mods&(ui.Cmd|ui.Alt) != 0) ||
+				(ev.Mods&ui.Shift != 0 && (ev.Key == ui.KeyInsert || ev.Key == ui.KeyUp || ev.Key == ui.KeyDown || ev.Key == ui.KeyLeft || ev.Key == ui.KeyRight))
 			// The editor can retain a filtered list when Backspace deletes
 			// its trigger. Close before edits cross the replacement anchor.
 			lineBreak := ev.Key == ui.KeyEnter && ev.Mods == ui.Shift
@@ -394,4 +545,40 @@ func (a *workspace) hookCompletion(p *sheet, st *editor.State) func(editor.Input
 		take := ev.Key == ui.KeyTab && ev.Mods == 0 && offer(false)
 		return take, take
 	}
+}
+
+func renderGuardedCompletions(panel ui.Element, m *editor.CompletionMenu, valid func() bool) {
+	ct := m.Theme()
+	font := m.Font()
+	lh := m.LineHeight()
+	panel.Style(s.Padding(4), s.MinWidth(240), s.MaxWidth(600))
+	items := m.Items()
+	sel := m.Selected()
+	rowStyle := s.Of(
+		s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Padding(1, 6), s.Radius(4), s.Height(lh+2),
+		s.Checked(s.Background(s.Palette.Selection)),
+	)
+	ui.ScrollView().Style(s.MaxHeight(lh*9 + 18)).Children(func() {
+		for i, it := range items {
+			if i >= 50 {
+				break
+			}
+			idx := i
+			ui.Box().KeepFocus().Role(ui.RoleListItem).Label(it.Label).Checked(func() bool { return sel.Get() == idx }).
+				OnClick(func() {
+					if !valid() {
+						m.Close()
+						return
+					}
+					m.Choose(idx)
+				}).Style(rowStyle).Children(func() {
+				ui.Text(it.Kind.Icon()).Style(s.Font(font.Family), s.FontSize(font.Size-1), s.TextColor(ct.TokenColor(it.Kind.Token())), s.Width(16))
+				ui.Text(it.Label).Style(s.Font(font.Family), s.FontSize(font.Size), s.TextColor(ct.Text), s.NoWrap(true))
+				if it.Detail != "" {
+					ui.Spacer()
+					ui.Text(it.Detail).Style(s.Font(font.Family), s.FontSize(font.Size-1), s.TextColor(s.Palette.TextMuted), s.NoWrap(true))
+				}
+			})
+		}
+	})
 }

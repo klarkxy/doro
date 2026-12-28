@@ -156,12 +156,13 @@ func (r *Runtime) InspectLive(ctx context.Context, opts SnapshotOptions) (LiveSn
 		// Charge descriptor work separately from the byte cap. A large
 		// non-enumerable object can be very cheap to serialize repeatedly.
 		remainingKeys := maxInspectOwnKeys
+		keyCache := make(map[*moejs.Object]int)
 		for _, s := range slots {
 			if ctx.Err() != nil || r.closed.Load() {
 				return
 			}
-			item := r.snapshotSlotOnLoop(ctx, vm, s, opts, &total, out.Previews, &remainingKeys)
-			if item.UnarchivedReason == "inspection_budget" {
+			item := r.snapshotSlotOnLoop(ctx, vm, s, opts, &total, out.Previews, &remainingKeys, keyCache)
+			if item.UnarchivedReason == "inspection_budget" || remainingKeys <= 0 {
 				out.Partial = true
 			}
 			out.Bindings = append(out.Bindings, item)

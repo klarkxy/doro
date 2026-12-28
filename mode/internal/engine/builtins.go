@@ -443,8 +443,12 @@ func (r *Runtime) readOwnPropKeys(vm *moejs.Runtime, obj *moejs.Object, limit in
 		}
 	}
 	keys := obj.OwnPropertyKeys()
-	if budget != nil && budget.live && !budget.chargeKeys(len(keys)) {
-		return nil, 0, false
+	if budget != nil && budget.live {
+		if budget.prechargedObj == obj {
+			budget.prechargedObj = nil
+		} else if !budget.chargeKeys(len(keys)) {
+			return nil, 0, false
+		}
 	}
 	outCap := len(keys)
 	if limit > 0 && outCap > limit {
@@ -468,7 +472,12 @@ func (r *Runtime) readOwnPropKeys(vm *moejs.Runtime, obj *moejs.Object, limit in
 			raw = moejsengine.FromGoString(strconv.FormatUint(uint64(k.Index()), 10))
 		}
 		if !forHelp {
-			out = append(out, ownPropKey{name: raw.GoString(), raw: raw})
+			if budget != nil && budget.live {
+				// Defer decoding key strings until enumerability and byte budgets are checked.
+				out = append(out, ownPropKey{raw: raw})
+			} else {
+				out = append(out, ownPropKey{name: raw.GoString(), raw: raw})
+			}
 			continue
 		}
 		if key, fits := fitJSString(raw, remaining); fits {

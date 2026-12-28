@@ -46,6 +46,9 @@ func installConsole(vm *moejs.Runtime, currentScope func() (int64, bool), redact
 					Scope:      scope,
 					Background: bg,
 				})
+				if err := r.CheckInterrupt(); err != nil {
+					return moejs.Undefined(), err
+				}
 			}
 			return moejs.Undefined(), nil
 		}

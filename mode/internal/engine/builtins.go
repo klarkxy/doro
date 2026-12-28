@@ -284,16 +284,7 @@ func (r *Runtime) installBuiltins(vm *moejs.Runtime) {
 			code = int(f)
 		}
 
-		if !r.loop.IsBackgroundExecution() {
-			seq := r.loop.CurrentExecScope()
-			if scope := r.getScope(seq); scope != nil {
-				scope.triggerExit(r.loop, code)
-				intr := exitInterrupt{scopeID: seq, code: code}
-				r.loop.SelfInterrupt(seq, intr)
-				return moejs.Undefined(), &moejs.InterruptedError{Value: intr}
-			}
-		}
-		return moejs.Undefined(), nil
+		return r.triggerExitOnLoop(code)
 	})
 	r.recordHostDoc(exitFn, hostDoc{
 		Name:        "exit([code])",
@@ -302,6 +293,19 @@ func (r *Runtime) installBuiltins(vm *moejs.Runtime) {
 		Builtin:     true,
 	})
 	_ = defineGlobalProp(realm, "exit", objVal(exitFn))
+}
+
+func (r *Runtime) triggerExitOnLoop(code int) (moejs.Value, error) {
+	if !r.loop.IsBackgroundExecution() {
+		seq := r.loop.CurrentExecScope()
+		if scope := r.getScope(seq); scope != nil {
+			scope.triggerExit(r.loop, code)
+			intr := exitInterrupt{scopeID: seq, code: code}
+			r.loop.SelfInterrupt(seq, intr)
+			return moejs.Undefined(), &moejs.InterruptedError{Value: intr}
+		}
+	}
+	return moejs.Undefined(), nil
 }
 
 // --- Trap-free, getter-free, prototype-pollution-proof property inspection helpers ---

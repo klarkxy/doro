@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync/atomic"
 	"time"
 	"weak"
@@ -229,6 +230,34 @@ func IsBackgroundHostCall(ctx context.Context) bool {
 	}
 	v, _ := ctx.Value(bgHostCallKey{}).(bool)
 	return v
+}
+
+type exitRequestError struct {
+	code int
+}
+
+func (e *exitRequestError) Error() string {
+	return fmt.Sprintf("exit(%d)", e.code)
+}
+
+// RequestExit signals a clean turn exit with status code from a synchronous
+// HostFunc (Sync: true), reusing the exact same immediate-stop and OnExit
+// lifecycle as the window builtin exit(code).
+//
+// Return the error directly from the synchronous HostFunc handler:
+//
+//	return nil, engine.RequestExit(ctx, code)
+//
+// Calling RequestExit outside a synchronous HostFunc returns ErrInvalidInput;
+// a code outside the 32-bit signed integer range returns ErrInvalidArgument.
+func RequestExit(ctx context.Context, code int) error {
+	if !IsSyncHostCall(ctx) {
+		return fmt.Errorf("%w: RequestExit can only be called from a synchronous HostFunc on the event loop", ErrInvalidInput)
+	}
+	if code < math.MinInt32 || code > math.MaxInt32 {
+		return fmt.Errorf("%w: exit(code) expects a 32-bit integer exit code", ErrInvalidArgument)
+	}
+	return &exitRequestError{code: code}
 }
 
 // A saved Promise can outlive the request that started it. Keep the decorated
@@ -683,6 +712,10 @@ func (r *Runtime) wrapHostFunc(vm *moejs.Runtime, hf *HostFunc, path string, isN
 			res, err := invokeHostHandler(callCtx, hf, args)
 			if !ownerScope.canSettleHostCall() {
 				return moejs.Undefined(), syncAbortErr(ownerScope)
+			}
+			var exitReq *exitRequestError
+			if errors.As(err, &exitReq) {
+				return r.triggerExitOnLoop(exitReq.code)
 			}
 			if err != nil {
 				return moejs.Undefined(), rm.Throw(objVal(hostError(err)))

@@ -1,0 +1,807 @@
+package mode_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/klarkxy/doro/mode"
+)
+
+func TestMode_OnConsoleStreamingLevelsRedactionAndAttribution(t *testing.T) {
+	const (
+		secret      = "sk-live-CONSOLE-SECRET-42"
+		tricky      = "sk-line1\n\"quoted\\secret\""
+		splitSecret = "SPLIT SECRET TOKEN"
+	)
+	redact := func(s string) string {
+		s = strings.ReplaceAll(s, secret, "[REDACTED]")
+		s = strings.ReplaceAll(s, tricky, "[REDACTED]")
+		s = strings.ReplaceAll(s, splitSecret, "[REDACTED]")
+		return s
+	}
+
+	firstArrived := make(chan struct{})
+	releaseTurn := make(chan struct{})
+	var firstOnce sync.Once
+
+	reg := mode.NewStaticRegistry(nil)
+	if err := reg.RegisterNative("gate", map[string]any{
+		"wait": mode.NewFunc("gate.wait", func(ctx context.Context, _ []any) (any, error) {
+			select {
+			case <-releaseTurn:
+				return "released", nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}),
+	}); err != nil {
+		t.Fatalf("RegisterNative: %v", err)
+	}
+
+	var (
+		mu     sync.Mutex
+		events []mode.ConsoleEvent
+	)
+	sess, err := mode.New(mode.Options{
+		Modules: reg,
+		Redact:  redact,
+		OnConsole: func(ev mode.ConsoleEvent) {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+			if ev.Entry.Message == "FIRST_LIVE" {
+				firstOnce.Do(func() { close(firstArrived) })
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("mode.New: %v", err)
+	}
+	defer func() {
+		select {
+		case <-releaseTurn:
+		default:
+			close(releaseTurn)
+		}
+		_ = sess.Close()
+	}()
+
+	ctx := context.Background()
+
+	// Internal Bootstrap logs must NOT trigger OnConsole or leak into Turn 1.
+	if err := sess.Bootstrap(ctx, `console.log("bootstrap-hidden"); console.error("bootstrap-err");`); err != nil {
+		t.Fatalf("Bootstrap: %v", err)
+	}
+	if _, err := sess.Submit(ctx, mode.Request{Code: `console.warn("internal-hidden");`, Internal: true}); err != nil {
+		t.Fatalf("Internal Submit: %v", err)
+	}
+	mu.Lock()
+	if len(events) != 0 {
+		t.Fatalf("Internal/Bootstrap emitted OnConsole events: %+v", events)
+	}
+	mu.Unlock()
+
+	// Turn 1: live streaming arrives BEFORE turn completes!
+	type submitOut struct {
+		res mode.Result
+		err error
+	}
+	doneCh := make(chan submitOut, 1)
+	go func() {
+		r, e := sess.Submit(ctx, mode.Request{
+			Actor: "runner",
+			Code: fmt.Sprintf(`
+				const liveObj = { token: %q, tricky: %q };
+				console.log("FIRST_LIVE");
+				await require("gate").wait();
+				console.info("info-secret", %q);
+				console.warn("SPLIT", "SECRET", "TOKEN");
+				console.error({ msg: %q, boxed: new String(%q), [%q]: 1 });
+				console.debug(new Error("boom:" + %q));
+				console.log();
+				liveObj.token === %q && liveObj.tricky === %q
+			`, secret, tricky, secret, tricky, tricky, tricky, secret, secret, tricky),
+		})
+		doneCh <- submitOut{res: r, err: e}
+	}()
+
+	select {
+	case <-firstArrived:
+		select {
+		case out := <-doneCh:
+			t.Fatalf("turn completed before release gate: %+v", out)
+		default:
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for live FIRST_LIVE console event")
+	}
+
+	close(releaseTurn)
+	var out submitOut
+	select {
+	case out = <-doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("turn 1 hung after releasing gate")
+	}
+	if out.err != nil || out.res.Status != mode.StatusCompleted || out.res.Value != true {
+		t.Fatalf("turn 1 = (%+v, %v), want Value=true (live object unmutated)", out.res, out.err)
+	}
+
+	// Turn 2: exit() inside console.log toJSON must NOT emit a bogus console event.
+	rExit, err := sess.Submit(ctx, mode.Request{
+		Actor: "runner",
+		Code:  `console.log({ toJSON() { exit(9); return "MUST_NOT_EMIT"; } });`,
+	})
+	if err != nil || !rExit.ExitRequested || rExit.ExitCode != 9 {
+		t.Fatalf("turn 2 exit in toJSON = (%+v, %v)", rExit, err)
+	}
+
+	mu.Lock()
+	got := append([]mode.ConsoleEvent(nil), events...)
+	mu.Unlock()
+
+	wantLevels := []string{"log", "info", "warn", "error", "debug", "log"}
+	if len(got) != len(wantLevels) {
+		t.Fatalf("OnConsole count = %d, want %d: %+v", len(got), len(wantLevels), got)
+	}
+	if len(out.res.Logs) != len(wantLevels) {
+		t.Fatalf("Result.Logs count = %d, want %d: %+v", len(out.res.Logs), len(wantLevels), out.res.Logs)
+	}
+	for i, lvl := range wantLevels {
+		ev := got[i]
+		if ev.SessionID != sess.ID() || ev.TurnSeq != 1 || ev.Actor != "runner" || ev.FloorDepth != 0 || ev.Background || !ev.Buffered {
+			t.Errorf("event[%d] attribution mismatch: %+v", i, ev)
+		}
+		if ev.Entry.Level != lvl {
+			t.Errorf("event[%d] level = %q, want %q", i, ev.Entry.Level, lvl)
+		}
+		if ev.Entry != out.res.Logs[i] {
+			t.Errorf("event[%d] Entry = %+v != Result.Logs[%d] = %+v", i, ev.Entry, i, out.res.Logs[i])
+		}
+		for _, forbidden := range []string{secret, tricky, splitSecret, "sk-line1", "MUST_NOT_EMIT"} {
+			if strings.Contains(ev.Entry.Message, forbidden) {
+				t.Errorf("event[%d] leaked %q: %q", i, forbidden, ev.Entry.Message)
+			}
+		}
+	}
+	if got[1].Entry.Message != "info-secret [REDACTED]" {
+		t.Errorf("info message = %q", got[1].Entry.Message)
+	}
+	if got[2].Entry.Message != "[REDACTED]" {
+		t.Errorf("warn split-secret message = %q", got[2].Entry.Message)
+	}
+	if got[3].Entry.Message != `{"msg":"[REDACTED]","boxed":"[REDACTED]","[REDACTED]":1}` {
+		t.Errorf("error object message = %q", got[3].Entry.Message)
+	}
+	if !strings.Contains(got[4].Entry.Message, "Error: boom:[REDACTED]") {
+		t.Errorf("debug error message = %q", got[4].Entry.Message)
+	}
+	if got[5].Entry.Message != "" {
+		t.Errorf("empty console.log() message = %q, want empty string", got[5].Entry.Message)
+	}
+}
+
+func TestMode_OnConsoleBudgetAndBackgroundParity(t *testing.T) {
+	const secret = "sk-budget-secret-777"
+	redact := func(s string) string {
+		return strings.ReplaceAll(s, secret, "***")
+	}
+
+	runBudgetCase := func(withObserver bool) (mode.Result, mode.Result, []mode.ConsoleEvent) {
+		t.Helper()
+		var (
+			mu     sync.Mutex
+			events []mode.ConsoleEvent
+		)
+		bgMarked := make(chan struct{})
+		var bgOnce sync.Once
+		reg := mode.NewStaticRegistry(nil)
+		if err := reg.RegisterNative("probe", map[string]any{
+			"done": mode.NewSyncFunc("probe.done", func(context.Context, []any) (any, error) {
+				bgOnce.Do(func() { close(bgMarked) })
+				return nil, nil
+			}),
+		}); err != nil {
+			t.Fatalf("RegisterNative: %v", err)
+		}
+
+		opts := mode.Options{
+			Modules:               reg,
+			MaxLogBytes:           64,
+			MaxBackgroundLogBytes: 80,
+			Redact:                redact,
+		}
+		if withObserver {
+			opts.OnConsole = func(ev mode.ConsoleEvent) {
+				mu.Lock()
+				events = append(events, ev)
+				mu.Unlock()
+			}
+		}
+		sess, err := mode.New(opts)
+		if err != nil {
+			t.Fatalf("mode.New: %v", err)
+		}
+		defer sess.Close()
+
+		ctx := context.Background()
+		// Turn 1: single oversized entry (>64B) followed by two more entries -> first truncated in Logs, next two dropped.
+		r1, err := sess.Submit(ctx, mode.Request{
+			Actor: "budget",
+			Code: fmt.Sprintf(`
+				console.log("HEAD-" + "a".repeat(80) + "-" + %q + "-TAIL");
+				console.warn("SECOND-" + %q);
+				console.error("THIRD-" + %q);
+				"ok1"
+			`, secret, secret, secret),
+		})
+		if err != nil {
+			t.Fatalf("turn 1: %v", err)
+		}
+
+		// Turn 2: schedule background console log, timer error, and unhandled rejection, then drain on Turn 3.
+		if _, err := sess.Submit(ctx, mode.Request{
+			Code: fmt.Sprintf(`
+				Promise.reject(new Error("rej:" + %q));
+				setTimeout(() => { console.log("bg-console-" + %q); }, 5);
+				setTimeout(() => { require("probe").done(); throw new Error("bg-throw-" + %q); }, 15);
+				"armed"
+			`, secret, secret, secret),
+		}); err != nil {
+			t.Fatalf("turn 2: %v", err)
+		}
+
+		select {
+		case <-bgMarked:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for background timer")
+		}
+
+		var drained mode.Result
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			r3, err := sess.Submit(ctx, mode.Request{Code: `"drain"`})
+			if err != nil {
+				t.Fatalf("turn 3: %v", err)
+			}
+			drained.BackgroundLogs = append(drained.BackgroundLogs, r3.BackgroundLogs...)
+			drained.BackgroundLogsTruncated = drained.BackgroundLogsTruncated || r3.BackgroundLogsTruncated
+			drained.BackgroundLogsDropped += r3.BackgroundLogsDropped
+			if len(drained.BackgroundLogs) > 0 && (drained.BackgroundLogsTruncated || len(drained.BackgroundLogs) >= 3) {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+
+		mu.Lock()
+		gotEv := append([]mode.ConsoleEvent(nil), events...)
+		mu.Unlock()
+		return r1, drained, gotEv
+	}
+
+	r1NoObs, bgNoObs, _ := runBudgetCase(false)
+	r1Obs, bgObs, events := runBudgetCase(true)
+
+	// Result.Logs budget accounting must be IDENTICAL with or without OnConsole!
+	if !reflect.DeepEqual(r1Obs.Logs, r1NoObs.Logs) ||
+		r1Obs.LogsTruncated != r1NoObs.LogsTruncated ||
+		r1Obs.LogsDropped != r1NoObs.LogsDropped {
+		t.Fatalf("Result.Logs diverged with OnConsole:\nwith:    %+v (trunc=%v drop=%d)\nwithout: %+v (trunc=%v drop=%d)",
+			r1Obs.Logs, r1Obs.LogsTruncated, r1Obs.LogsDropped,
+			r1NoObs.Logs, r1NoObs.LogsTruncated, r1NoObs.LogsDropped)
+	}
+	if !r1Obs.LogsTruncated || r1Obs.LogsDropped != 2 || len(r1Obs.Logs) != 1 || len(r1Obs.Logs[0].Message) > 64 {
+		t.Fatalf("unexpected Turn 1 bounded logs: %+v (trunc=%v drop=%d)", r1Obs.Logs, r1Obs.LogsTruncated, r1Obs.LogsDropped)
+	}
+	if !bgNoObs.BackgroundLogsTruncated || !bgObs.BackgroundLogsTruncated {
+		t.Fatalf("expected BackgroundLogsTruncated=true in both runs: noObs=%+v obs=%+v", bgNoObs, bgObs)
+	}
+
+	// OnConsole must have received all 3 foreground entries (full redacted!) + 1 background console entry,
+	// and MUST NOT have received timer error or unhandled rejection!
+	var fgEv, bgEv []mode.ConsoleEvent
+	for _, ev := range events {
+		if strings.Contains(ev.Entry.Message, secret) {
+			t.Fatalf("secret leaked in ConsoleEvent: %+v", ev)
+		}
+		if strings.Contains(ev.Entry.Message, "timer error") || strings.Contains(ev.Entry.Message, "unhandled promise rejection") {
+			t.Fatalf("background runtime diagnostic unexpectedly sent to OnConsole: %+v", ev)
+		}
+		if ev.Background {
+			bgEv = append(bgEv, ev)
+		} else {
+			fgEv = append(fgEv, ev)
+		}
+	}
+	if len(fgEv) != 3 {
+		t.Fatalf("foreground OnConsole count = %d, want 3: %+v", len(fgEv), fgEv)
+	}
+	wantFull := "HEAD-" + strings.Repeat("a", 80) + "-***-TAIL"
+	if fgEv[0].Entry.Message != wantFull || !fgEv[0].Buffered {
+		t.Fatalf("fgEv[0] = %+v, want full redacted message with Buffered=true", fgEv[0])
+	}
+	if fgEv[1].Entry.Message != "SECOND-***" || fgEv[1].Entry.Level != "warn" || fgEv[1].Buffered {
+		t.Fatalf("fgEv[1] = %+v, want SECOND-*** warn Buffered=false", fgEv[1])
+	}
+	if fgEv[2].Entry.Message != "THIRD-***" || fgEv[2].Entry.Level != "error" || fgEv[2].Buffered {
+		t.Fatalf("fgEv[2] = %+v, want THIRD-*** error Buffered=false", fgEv[2])
+	}
+	if len(bgEv) != 1 || bgEv[0].Entry.Message != "bg-console-***" || bgEv[0].TurnSeq != 0 || bgEv[0].Actor != "" || bgEv[0].FloorDepth != 0 {
+		t.Fatalf("bgEv = %+v, want single background console event", bgEv)
+	}
+}
+
+func TestMode_OnConsoleNestedBorrowFloorAndCallbackSafety(t *testing.T) {
+	t.Run("nested_borrow_floor_attribution_and_serialization", func(t *testing.T) {
+		var (
+			sess     *mode.Session
+			inFlight atomic.Int32
+			maxConc  atomic.Int32
+			mu       sync.Mutex
+			timeline []string
+			conEvs   []mode.ConsoleEvent
+		)
+		reg := mode.NewStaticRegistry(nil)
+		if err := reg.RegisterNative("agent", map[string]any{
+			"ask": mode.NewFunc("agent.ask", func(ctx context.Context, _ []any) (any, error) {
+				return sess.BorrowFloor(ctx, mode.BorrowOptions{TargetActor: "doro"}, func(childCtx context.Context) (any, error) {
+					r, err := sess.Submit(childCtx, mode.Request{
+						Actor: "doro",
+						Code:  `console.log("nested-doro"); "doro-reply"`,
+					})
+					if err != nil {
+						return nil, err
+					}
+					return r.Value, nil
+				})
+			}),
+		}); err != nil {
+			t.Fatalf("RegisterNative: %v", err)
+		}
+
+		var err error
+		sess, err = mode.New(mode.Options{
+			Modules: reg,
+			OnTurnEvent: func(ev mode.TurnEvent) {
+				mu.Lock()
+				timeline = append(timeline, fmt.Sprintf("%s:%d:%s:%d", ev.Kind, ev.TurnSeq, ev.Actor, ev.FloorDepth))
+				mu.Unlock()
+			},
+			OnConsole: func(ev mode.ConsoleEvent) {
+				cur := inFlight.Add(1)
+				for {
+					prev := maxConc.Load()
+					if cur <= prev || maxConc.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				defer inFlight.Add(-1)
+
+				// Read-only queries and reentrant Submit must NEVER deadlock inside OnConsole.
+				if sess.ID() != ev.SessionID || sess.Closed() || sess.FloorDepth() <= 0 {
+					t.Errorf("unexpected read-only session query in OnConsole: id=%q closed=%v depth=%d", sess.ID(), sess.Closed(), sess.FloorDepth())
+				}
+				if top, ok := sess.FloorTop(); !ok || top.Actor != ev.Actor || top.Depth != ev.FloorDepth {
+					t.Errorf("FloorTop = (%+v, %v), want actor=%q depth=%d", top, ok, ev.Actor, ev.FloorDepth)
+				}
+				if _, busyErr := sess.Submit(context.Background(), mode.Request{Code: `1`}); !errors.Is(busyErr, mode.ErrBusy) {
+					t.Errorf("reentrant Submit in OnConsole err = %v, want ErrBusy", busyErr)
+				}
+
+				mu.Lock()
+				conEvs = append(conEvs, ev)
+				timeline = append(timeline, fmt.Sprintf("console:%d:%s:%d:%s", ev.TurnSeq, ev.Actor, ev.FloorDepth, ev.Entry.Message))
+				mu.Unlock()
+			},
+		})
+		if err != nil {
+			t.Fatalf("mode.New: %v", err)
+		}
+		defer sess.Close()
+
+		res, err := sess.Submit(context.Background(), mode.Request{
+			Actor: "user",
+			Code: `
+				console.log("root-before");
+				const reply = await require("agent").ask();
+				console.log("root-after:" + reply);
+				reply
+			`,
+		})
+		if err != nil || res.Value != "doro-reply" {
+			t.Fatalf("nested submit = (%+v, %v)", res, err)
+		}
+		if maxConc.Load() != 1 {
+			t.Fatalf("OnConsole invoked concurrently (max in-flight=%d)", maxConc.Load())
+		}
+		wantTimeline := []string{
+			"turn_start:1:user:0",
+			"console:1:user:0:root-before",
+			"turn_start:2:doro:1",
+			"console:2:doro:1:nested-doro",
+			"turn_end:2:doro:1",
+			"console:1:user:0:root-after:doro-reply",
+			"turn_end:1:user:0",
+		}
+		mu.Lock()
+		gotTimeline := append([]string(nil), timeline...)
+		mu.Unlock()
+		if !reflect.DeepEqual(gotTimeline, wantTimeline) {
+			t.Fatalf("timeline mismatch:\ngot:  %v\nwant: %v", gotTimeline, wantTimeline)
+		}
+	})
+
+	t.Run("interrupt_top_from_on_console_soft_interrupts_without_deadlock", func(t *testing.T) {
+		var sess *mode.Session
+		var err error
+		sess, err = mode.New(mode.Options{
+			OnConsole: func(ev mode.ConsoleEvent) {
+				if ev.Entry.Message == "TRIGGER_INTERRUPT" {
+					sess.InterruptTop()
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("mode.New: %v", err)
+		}
+		defer sess.Close()
+
+		if _, err := sess.Submit(context.Background(), mode.Request{Code: `const alive = 77;`}); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+		res, err := sess.Submit(context.Background(), mode.Request{
+			Code: `console.log("TRIGGER_INTERRUPT"); while (true) {}`,
+		})
+		if !errors.Is(err, mode.ErrInterrupted) || res.SessionClosed || sess.Closed() {
+			t.Fatalf("InterruptTop from OnConsole = (%+v, %v) closed=%v", res, err, sess.Closed())
+		}
+		chk, err := sess.Submit(context.Background(), mode.Request{Code: `alive`})
+		if err != nil || chk.Value != int64(77) {
+			t.Fatalf("post-interrupt check = (%+v, %v)", chk, err)
+		}
+	})
+
+	t.Run("close_from_on_console_stops_immediately_without_stall", func(t *testing.T) {
+		var sess *mode.Session
+		var afterCloseSeen atomic.Int32
+		var err error
+		sess, err = mode.New(mode.Options{
+			OnConsole: func(ev mode.ConsoleEvent) {
+				if ev.Entry.Message == "CLOSE_NOW" {
+					_ = sess.Close()
+					return
+				}
+				afterCloseSeen.Add(1)
+			},
+		})
+		if err != nil {
+			t.Fatalf("mode.New: %v", err)
+		}
+
+		start := time.Now()
+		res, err := sess.Submit(context.Background(), mode.Request{
+			Code: `console.log("CLOSE_NOW"); console.log("MUST_NOT_RUN"); 123`,
+		})
+		elapsed := time.Since(start)
+		if !errors.Is(err, mode.ErrClosed) || !res.SessionClosed || !sess.Closed() {
+			t.Fatalf("Close from OnConsole = (%+v, %v) closed=%v", res, err, sess.Closed())
+		}
+		if afterCloseSeen.Load() != 0 {
+			t.Fatalf("code after Close in OnConsole emitted %d extra console events", afterCloseSeen.Load())
+		}
+		if elapsed > 100*time.Millisecond {
+			t.Fatalf("Close from OnConsole stalled for %s (should not wait for TerminateTimeout grace)", elapsed)
+		}
+	})
+
+	t.Run("parallel_sessions_independent_observers", func(t *testing.T) {
+		const workers = 8
+		var wg sync.WaitGroup
+		errCh := make(chan error, workers)
+		for i := range workers {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				secret := fmt.Sprintf("sec-worker-%d", id)
+				var mu sync.Mutex
+				var msgs []string
+				s, err := mode.New(mode.Options{
+					Redact: func(v string) string {
+						return strings.ReplaceAll(v, secret, "[MASK]")
+					},
+					OnConsole: func(ev mode.ConsoleEvent) {
+						mu.Lock()
+						msgs = append(msgs, ev.Entry.Message)
+						mu.Unlock()
+					},
+				})
+				if err != nil {
+					errCh <- err
+					return
+				}
+				defer s.Close()
+				for turn := 1; turn <= 5; turn++ {
+					res, err := s.Submit(context.Background(), mode.Request{
+						Actor: fmt.Sprintf("w%d", id),
+						Code:  fmt.Sprintf(`console.log("w%d-t%d-" + %q); %d`, id, turn, secret, turn),
+					})
+					if err != nil || res.Value != int64(turn) {
+						errCh <- fmt.Errorf("worker %d turn %d: res=%+v err=%v", id, turn, res, err)
+						return
+					}
+				}
+				mu.Lock()
+				got := append([]string(nil), msgs...)
+				mu.Unlock()
+				if len(got) != 5 {
+					errCh <- fmt.Errorf("worker %d got %d messages: %v", id, len(got), got)
+					return
+				}
+				for idx, m := range got {
+					want := fmt.Sprintf("w%d-t%d-[MASK]", id, idx+1)
+					if m != want {
+						errCh <- fmt.Errorf("worker %d msg[%d] = %q, want %q", id, idx, m, want)
+						return
+					}
+				}
+			}(i)
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestMode_RequestExitSharedWithBuiltinExit(t *testing.T) {
+	makeExitReg := func() *mode.StaticRegistry {
+		reg := mode.NewStaticRegistry(nil)
+		if err := reg.RegisterNative("proc", map[string]any{
+			"exit": mode.NewSyncFunc("proc.exit", func(ctx context.Context, args []any) (any, error) {
+				code := 0
+				if len(args) >= 1 && args[0] != nil {
+					n, ok := args[0].(int64)
+					if !ok {
+						return nil, fmt.Errorf("%w: proc.exit expects an integer code", mode.ErrInvalidArgument)
+					}
+					if n < math.MinInt32 || n > math.MaxInt32 {
+						return nil, fmt.Errorf("%w: proc.exit expects a 32-bit integer code", mode.ErrInvalidArgument)
+					}
+					code = int(n)
+				}
+				return nil, mode.RequestExit(ctx, code)
+			}),
+			"asyncExit": mode.NewFunc("proc.asyncExit", func(ctx context.Context, _ []any) (any, error) {
+				return nil, mode.RequestExit(ctx, 1)
+			}),
+		}); err != nil {
+			t.Fatalf("RegisterNative: %v", err)
+		}
+		return reg
+	}
+
+	t.Run("sync_async_try_catch_finally_shadowed_global_and_on_console", func(t *testing.T) {
+		var (
+			mu        sync.Mutex
+			exitCodes []int
+			console   []string
+		)
+		sess, err := mode.New(mode.Options{
+			Modules: makeExitReg(),
+			OnConsole: func(ev mode.ConsoleEvent) {
+				mu.Lock()
+				console = append(console, ev.Entry.Message)
+				mu.Unlock()
+			},
+			OnExit: func(code int) {
+				mu.Lock()
+				exitCodes = append(exitCodes, code)
+				mu.Unlock()
+			},
+		})
+		if err != nil {
+			t.Fatalf("mode.New: %v", err)
+		}
+		defer sess.Close()
+
+		ctx := context.Background()
+		if _, err := sess.Submit(ctx, mode.Request{Code: `123`}); err != nil {
+			t.Fatalf("seed _: %v", err)
+		}
+
+		// 1. Even if user JS overwrites globalThis.exit, sync HostFunc using mode.RequestExit
+		//    still stops immediately past try/catch/finally, preserves logs & _, and fires OnExit.
+		r1, err := sess.Submit(ctx, mode.Request{
+			Code: `
+				globalThis.exit = () => { console.log("HIJACKED"); };
+				var afterExit = false;
+				console.log("before-proc-exit");
+				try {
+					require("proc").exit(42);
+					afterExit = true;
+				} catch (e) {
+					afterExit = true;
+				} finally {
+					afterExit = true;
+				}
+				console.log("after-proc-exit");
+			`,
+		})
+		if err != nil || r1.Status != mode.StatusCompleted || !r1.ExitRequested || r1.ExitCode != 42 {
+			t.Fatalf("proc.exit(42) = (%+v, %v)", r1, err)
+		}
+		if len(r1.Logs) != 1 || r1.Logs[0].Message != "before-proc-exit" {
+			t.Fatalf("proc.exit(42) Logs = %+v, want [before-proc-exit]", r1.Logs)
+		}
+		chk, err := sess.Submit(ctx, mode.Request{Code: `[afterExit, _]`})
+		if err != nil || !reflect.DeepEqual(chk.Value, []any{false, int64(123)}) {
+			t.Fatalf("post-exit state = (%+v, %v)", chk, err)
+		}
+
+		// 2. After await sleep(5), proc.exit(7) stops immediately.
+		r2, err := sess.Submit(ctx, mode.Request{
+			Code: `await sleep(5); require("proc").exit(7); globalThis.afterAsync = true;`,
+		})
+		if err != nil || !r2.ExitRequested || r2.ExitCode != 7 {
+			t.Fatalf("async proc.exit(7) = (%+v, %v)", r2, err)
+		}
+		chk2, err := sess.Submit(ctx, mode.Request{Code: `typeof globalThis.afterAsync`})
+		if err != nil || chk2.Value != "undefined" {
+			t.Fatalf("afterAsync = (%+v, %v)", chk2, err)
+		}
+
+		// 3. Inside console.log toJSON: stops without emitting bogus console entry.
+		r3, err := sess.Submit(ctx, mode.Request{
+			Code: `console.log({ toJSON() { require("proc").exit(11); return "NO_LOG"; } });`,
+		})
+		if err != nil || !r3.ExitRequested || r3.ExitCode != 11 {
+			t.Fatalf("toJSON proc.exit(11) = (%+v, %v)", r3, err)
+		}
+
+		// 4. Inside returned object getter: stops cleanly without running getter twice.
+		r4, err := sess.Submit(ctx, mode.Request{
+			Code: `
+				var getterRuns = 0;
+				({ get boom() { getterRuns++; require("proc").exit(13); return 1; } })
+			`,
+		})
+		if err != nil || !r4.ExitRequested || r4.ExitCode != 13 {
+			t.Fatalf("getter proc.exit(13) = (%+v, %v)", r4, err)
+		}
+		chk4, err := sess.Submit(ctx, mode.Request{Code: `getterRuns`})
+		if err != nil || chk4.Value != int64(1) {
+			t.Fatalf("getterRuns = (%+v, %v), want 1", chk4, err)
+		}
+
+		// 5. Internal submit using proc.exit must NOT fire OnExit or allocate TurnSeq.
+		rInt, err := sess.Submit(ctx, mode.Request{
+			Code:     `require("proc").exit(15)`,
+			Internal: true,
+		})
+		if err != nil || rInt.TurnSeq != 0 || !rInt.ExitRequested || rInt.ExitCode != 15 {
+			t.Fatalf("internal proc.exit(15) = (%+v, %v)", rInt, err)
+		}
+
+		// 6. Background timer calling proc.exit is a safe no-op.
+		if _, err := sess.Submit(ctx, mode.Request{
+			Code: `setTimeout(() => { require("proc").exit(99); }, 5); "armed"`,
+		}); err != nil {
+			t.Fatalf("arm bg timer: %v", err)
+		}
+		time.Sleep(30 * time.Millisecond)
+		rAlive, err := sess.Submit(ctx, mode.Request{Code: `"still-alive"`})
+		if err != nil || rAlive.ExitRequested || rAlive.Value != "still-alive" {
+			t.Fatalf("post-bg-exit submit = (%+v, %v)", rAlive, err)
+		}
+
+		// 7. Calling RequestExit from async HostFunc rejects with ErrInvalidInput (does NOT exit).
+		rAsyncErr, err := sess.Submit(ctx, mode.Request{Code: `await require("proc").asyncExit()`})
+		if !errors.Is(err, mode.ErrInvalidInput) || rAsyncErr.ExitRequested {
+			t.Fatalf("async RequestExit = (%+v, %v), want ErrInvalidInput without exit", rAsyncErr, err)
+		}
+
+		// Direct out-of-loop RequestExit and out-of-range code checks.
+		if err := mode.RequestExit(context.Background(), 0); !errors.Is(err, mode.ErrInvalidInput) {
+			t.Fatalf("RequestExit outside sync host = %v, want ErrInvalidInput", err)
+		}
+		if math.MaxInt > math.MaxInt32 {
+			regOverflow := mode.NewStaticRegistry(nil)
+			_ = regOverflow.RegisterNative("ovf", map[string]any{
+				"bad": mode.NewSyncFunc("ovf.bad", func(ctx context.Context, _ []any) (any, error) {
+					return nil, mode.RequestExit(ctx, int(math.MaxInt32)+1)
+				}),
+			})
+			resOvf, ovfErr := mode.Run(ctx, mode.Options{Modules: regOverflow}, mode.Request{Code: `require("ovf").bad()`})
+			if !errors.Is(ovfErr, mode.ErrInvalidArgument) || resOvf.ExitRequested {
+				t.Fatalf("overflow RequestExit = (%+v, %v), want ErrInvalidArgument", resOvf, ovfErr)
+			}
+		}
+
+		mu.Lock()
+		gotCodes := append([]int(nil), exitCodes...)
+		gotCon := append([]string(nil), console...)
+		mu.Unlock()
+		if !reflect.DeepEqual(gotCodes, []int{42, 7, 11, 13}) {
+			t.Fatalf("OnExit codes = %v, want [42 7 11 13]", gotCodes)
+		}
+		if !reflect.DeepEqual(gotCon, []string{"before-proc-exit"}) {
+			t.Fatalf("OnConsole messages = %v, want [before-proc-exit]", gotCon)
+		}
+	})
+
+	t.Run("nested_borrow_floor_exits_inner_only_and_on_exit_can_close", func(t *testing.T) {
+		var sess *mode.Session
+		reg := makeExitReg()
+		if err := reg.RegisterNative("agent", map[string]any{
+			"ask": mode.NewFunc("agent.ask", func(ctx context.Context, _ []any) (any, error) {
+				return sess.BorrowFloor(ctx, mode.BorrowOptions{TargetActor: "child"}, func(childCtx context.Context) (any, error) {
+					r, err := sess.Submit(childCtx, mode.Request{
+						Actor: "child",
+						Code:  `require("proc").exit(23); "unreachable"`,
+					})
+					if err != nil {
+						return nil, err
+					}
+					return map[string]any{"exited": r.ExitRequested, "code": r.ExitCode}, nil
+				})
+			}),
+		}); err != nil {
+			t.Fatalf("RegisterNative: %v", err)
+		}
+
+		var err error
+		sess, err = mode.New(mode.Options{Modules: reg})
+		if err != nil {
+			t.Fatalf("mode.New: %v", err)
+		}
+		defer sess.Close()
+
+		outer, err := sess.Submit(context.Background(), mode.Request{
+			Actor: "parent",
+			Code:  `await require("agent").ask()`,
+		})
+		if err != nil || outer.ExitRequested || !reflect.DeepEqual(outer.Value, map[string]any{"exited": true, "code": int64(23)}) {
+			t.Fatalf("outer submit after inner proc.exit = (%+v, %v)", outer, err)
+		}
+
+		// OnExit calling sess.Close() directly must not deadlock.
+		var sessClose *mode.Session
+		sessClose, err = mode.New(mode.Options{
+			Modules: makeExitReg(),
+			OnExit: func(int) {
+				_ = sessClose.Close()
+			},
+		})
+		if err != nil {
+			t.Fatalf("mode.New close: %v", err)
+		}
+		rClose, err := sessClose.Submit(context.Background(), mode.Request{Code: `require("proc").exit(5)`})
+		if err != nil || !rClose.ExitRequested || rClose.ExitCode != 5 || !sessClose.Closed() {
+			t.Fatalf("OnExit Close with proc.exit = (%+v, %v) closed=%v", rClose, err, sessClose.Closed())
+		}
+	})
+
+	t.Run("no_engine_type_exposure", func(t *testing.T) {
+		for _, typ := range []reflect.Type{
+			reflect.TypeOf(mode.ConsoleEvent{}),
+			reflect.TypeOf(mode.Options{}),
+			reflect.TypeOf(mode.RequestExit),
+		} {
+			s := typ.String()
+			for _, forbidden := range []string{"goja", "moejs", "moego"} {
+				if strings.Contains(s, forbidden) {
+					t.Fatalf("public mode API exposes %s type: %s", forbidden, s)
+				}
+			}
+		}
+	})
+}

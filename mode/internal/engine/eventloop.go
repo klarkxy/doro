@@ -1253,7 +1253,7 @@ func (l *EventLoop) TerminateTimeout(wait time.Duration) bool {
 	l.mu.Unlock()
 
 	l.signal()
-	if wait <= 0 {
+	if wait <= 0 || l.OnLoopGoroutine() {
 		select {
 		case <-l.doneCh:
 			return true

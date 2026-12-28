@@ -45,15 +45,15 @@ func logEntryCost(e LogEntry) int {
 	return len(e.Level) + len(e.Message) + 2
 }
 
-func (b *boundedLogBuffer) append(entry LogEntry) {
+func (b *boundedLogBuffer) append(entry LogEntry) bool {
 	if b.maxBytes <= 0 {
-		return
+		return false
 	}
 	cost := logEntryCost(entry)
 	if b.usedBytes+cost <= b.maxBytes {
 		b.entries = append(b.entries, entry)
 		b.usedBytes += cost
-		return
+		return true
 	}
 
 	// If the buffer is still empty and a single entry exceeds maxBytes, keep a
@@ -66,12 +66,13 @@ func (b *boundedLogBuffer) append(entry LogEntry) {
 			b.entries = append(b.entries, entry)
 			b.usedBytes = logEntryCost(entry)
 			b.truncated = true
-			return
+			return true
 		}
 	}
 
 	b.truncated = true
 	b.dropped++
+	return false
 }
 
 func (b *boundedLogBuffer) drain() logSnapshot {
@@ -114,10 +115,30 @@ func trimUTF8(s string, maxBytes int) string {
 	return s[:n]
 }
 
-// logBuffer requires s.mu. Detached scopes log to the background buffer.
-func (s *Session) logBuffer(scope int64) *boundedLogBuffer {
-	if buf := s.turnLogMap[scope]; scope > 0 && buf != nil {
-		return buf
+type turnLogSink struct {
+	buf        *boundedLogBuffer
+	turnSeq    int64
+	actor      string
+	floorDepth int
+	internal   bool
+}
+
+// turnSink requires s.mu. Returns nil when the scope is background or detached.
+func (s *Session) turnSink(scope int64) *turnLogSink {
+	if scope <= 0 {
+		return nil
+	}
+	sink := s.turnLogMap[scope]
+	if sink == nil || sink.buf == nil {
+		return nil
+	}
+	return sink
+}
+
+// logBufferForSink requires s.mu. Detached scopes log to the background buffer.
+func (s *Session) logBufferForSink(sink *turnLogSink) *boundedLogBuffer {
+	if sink != nil && sink.buf != nil {
+		return sink.buf
 	}
 	return &s.bgLogs
 }

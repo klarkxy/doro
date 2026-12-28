@@ -501,18 +501,6 @@ func (b *HostBridge) createDeferredSession(opts mode.Options, catalog windowCata
 			baseOnTurn(ev)
 		}
 	}
-	baseOnExit := opts.OnExit
-	opts.OnExit = func(code int) {
-		b.mu.RLock()
-		w := b.win
-		b.mu.RUnlock()
-		if w != nil {
-			w.recordExitRequest(code)
-		}
-		if baseOnExit != nil {
-			baseOnExit(code)
-		}
-	}
 	if !containsString(opts.ReentrantActors, b.humanActor) {
 		opts.ReentrantActors = append(append([]string(nil), opts.ReentrantActors...), b.humanActor)
 	}

@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"path/filepath"
+	"time"
 
 	cc "github.com/ELY-Open-Source/CrychicUI/desktop"
 	"github.com/ELY-Open-Source/CrychicUI/icon"
@@ -49,7 +50,7 @@ func (a *workspace) narrow() bool {
 }
 func (a *workspace) focus() {
 	page := a.active()
-	if a.closed.Load() {
+	if a.closed.Load() || a.picker.Peek() || a.drawer.Peek() || a.inspector.Peek() {
 		return
 	}
 	if v := page.waiting.Peek(); v != nil && v.question != nil && v.field.Valid() {
@@ -95,7 +96,25 @@ func (a *workspace) view() {
 	a.c.SetThemes(ui.LightTheme().WithAccent(pink), ui.DarkTheme().WithAccent(pink))
 	ui.Effect(func() { a.c.SetZoom(a.zoom.Get()) })
 	ui.Watch(a.narrow, func(_, _ bool) { a.drawer.Set(false); a.inspector.Set(false) })
-	ui.Watch(a.current.Get, func(_, _ string) { a.drawer.Set(false); a.c.Post(a.focus) })
+	ui.Watch(a.current.Get, func(_, _ string) {
+		a.drawer.Set(false)
+		a.picker.Set(false)
+		a.active().refreshStatus()
+		a.c.Post(a.focus)
+	})
+	// Timers in an idle VM may change cwd or the model between submissions.
+	// Sample only the visible sheet. No JS evaluation, no background worker.
+	var stop func()
+	var refresh func()
+	refresh = func() {
+		if a.closed.Load() {
+			return
+		}
+		a.active().refreshStatus()
+		stop = a.c.After(500*time.Millisecond, refresh)
+	}
+	stop = a.c.After(500*time.Millisecond, refresh)
+	ui.OnCleanup(func() { stop() })
 	once := func(key ui.Key, fn func()) {
 		ui.Shortcut(ui.Cmd, key, func() {
 			if !a.c.ShortcutRepeated() {

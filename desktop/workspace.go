@@ -37,6 +37,7 @@ type workspace struct {
 	font                        *ui.Signal[int]
 	drawer, inspector           *ui.Signal[bool]
 	errorText                   *ui.Signal[string]
+	picker                      *ui.Signal[bool]
 	closed                      atomic.Bool
 	next                        int
 }
@@ -96,7 +97,7 @@ func workspaceWith(dir, path string, open openWindow) (*workspace, error) {
 		left: ui.NewSignal(l.Left), right: ui.NewSignal(l.Right),
 		leftWidth: ui.NewSignal(l.LeftWidth), rightWidth: ui.NewSignal(l.RightWidth),
 		font: ui.NewSignal(l.Font), zoom: ui.NewSignal(l.Zoom),
-		drawer: ui.NewSignal(false), inspector: ui.NewSignal(false), errorText: ui.NewSignal(""),
+		drawer: ui.NewSignal(false), inspector: ui.NewSignal(false), errorText: ui.NewSignal(""), picker: ui.NewSignal(false),
 	}
 	if err := a.addSheet(); err != nil {
 		return nil, err
@@ -332,9 +333,7 @@ func (a *workspace) submit(s *sheet) {
 		resolved.Store(true)
 		close(finished)
 		interrupts.Wait()
-		if out.Exit {
-			s.release()
-		} else {
+		if !out.Exit {
 			if _, ok := s.win.LiveVM(); !ok {
 				out.SessionClosed = true
 			}
@@ -375,13 +374,7 @@ func (s *sheet) finish(out console.SubmitOutcome, err error) {
 	s.waiting.Set(nil)
 	s.endStream()
 	if !out.Exit {
-		if dir := s.win.WorkDir(); dir != "" {
-			s.cwd.Set(dir)
-		}
-	}
-	if d := s.win.Doro(); d != nil {
-		s.model.Set(d.Status().Model)
-		s.modelRevision.Update(func(n int) int { return n + 1 })
+		s.refreshStatus()
 	}
 	rs := s.rows.Peek()
 	if len(rs) > 0 && rs[len(rs)-1].kind == "busy" {
@@ -394,6 +387,9 @@ func (s *sheet) finish(out console.SubmitOutcome, err error) {
 	case out.Exit:
 		s.ended.Set(true)
 		s.append("note", "结束", "窗口已关闭")
+		// Events posted by the worker were consumed before finish. Shutdown
+		// can also join this idempotent release without a round trip to UI.
+		go s.release()
 	case out.SessionClosed:
 		s.append("note", "中断", "执行环境已关闭，下一次提交会创建新环境。")
 	case out.ResetPending:
@@ -441,6 +437,22 @@ func (s *sheet) noteRebuild(generation int) {
 	s.rows.Set(append(next, rs[i:]...))
 }
 
+func (s *sheet) refreshStatus() {
+	if s.ended.Peek() {
+		return
+	}
+	if dir := s.win.WorkDir(); dir != "" {
+		s.cwd.Set(dir)
+	}
+	if d := s.win.Doro(); d != nil {
+		model := d.Status().Model
+		if model != s.model.Peek() {
+			s.model.Set(model)
+			s.modelRevision.Update(func(n int) int { return n + 1 })
+		}
+	}
+}
+
 func (s *sheet) endStream() {
 	if s.stream != nil {
 		s.stream.done.Set(true)
@@ -486,7 +498,10 @@ func (s *sheet) consume(ev console.WindowEvent) {
 	case console.EventTurnEnd:
 		if end := ev.TurnEnd; end != nil {
 			s.lastEnd = end
-			s.answerDisplayed = end.FinalText != ""
+			s.answerDisplayed = end.FinalText != "" && end.StopReason == agent.StopCompleted && end.Error == ""
+			if s.stream != nil && s.answerDisplayed && s.stream.live.Peek() != end.FinalText {
+				s.stream.live.Set(end.FinalText)
+			}
 			if s.stream == nil && end.FinalText != "" {
 				write("reply", "doro", end.FinalText)
 			}
@@ -510,7 +525,7 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			return
 		}
 		write("log", "日志", renderer.RenderLogs(0, t.Logs, t.LogsTruncated, t.LogsDropped, false))
-		duplicate := s.comment && s.answerDisplayed && ev.FloorDepth == 0 && ev.Actor == "user" && s.lastEnd != nil && t.Result == s.lastEnd.FinalText
+		duplicate := s.comment && s.answerDisplayed && ev.FloorDepth == 0 && ev.Actor == "user" && s.lastEnd != nil && !t.IsError && t.Error == nil
 		if t.HasResult && !duplicate {
 			label := "结果"
 			if ev.TurnIndex > 0 {

@@ -13,6 +13,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/cli"
+	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/llm"
 )
 
@@ -347,6 +348,10 @@ func TestConfiguredExitReleasesVM(t *testing.T) {
 	runLine(t, tt, p, "const timer=setInterval(()=>{},1000)")
 	session := p.win.Session()
 	runLine(t, tt, p, "exit()")
+	deadline := time.Now().Add(3 * time.Second)
+	for !session.Closed() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
 	if !session.Closed() || !p.ended.Peek() {
 		t.Fatal("host stayed alive after exit")
 	}
@@ -469,5 +474,62 @@ func TestInactiveHistoryRetainsToolSource(t *testing.T) {
 	tt.Type(" + 1")
 	if p.ai.Peek() || p.draft.String() != src+" + 1" {
 		t.Fatalf("wrong copied tool source %q", p.draft.String())
+	}
+}
+
+func TestReplyAndFocusWithModelPicker(t *testing.T) {
+	a, tt := agentFixture(t, "mock", mockAgent())
+	p := a.active()
+	tt.Compose("nihao", 5)
+	if !p.editors[p.draft].Composing() {
+		t.Fatal("IME composition did not start")
+	}
+	if err := tt.Click("切换 AI 和 JS"); err != nil {
+		t.Fatal(err)
+	}
+	if !p.ai.Peek() {
+		t.Fatal("mode changed while composing")
+	}
+}
+
+func TestResolvedFinalText(t *testing.T) {
+	a, _ := fixture(t)
+	p := a.active()
+	p.comment = true
+	p.consume(console.WindowEvent{Type: console.EventTextDelta, Text: "42答案是"})
+	p.consume(console.WindowEvent{Type: console.EventTurnEnd, TurnEnd: &agent.TurnEndEvent{FinalText: "答案是42", StopReason: agent.StopCompleted}})
+	rows := p.rows.Peek()
+	if rows[len(rows)-1].live.Peek() != "答案是42" {
+		t.Fatal("retained out-of-order tokens")
+	}
+	p.consume(console.WindowEvent{Type: console.EventToolCallResult, Actor: "user", ToolResult: &agent.ToolCallResultEvent{HasResult: true, Preview: true, Truncated: true, Result: "答案…"}})
+	if len(p.rows.Peek()) != len(rows) {
+		t.Fatal("duplicated outer result preview")
+	}
+}
+
+func TestBackgroundModelChange(t *testing.T) {
+	a, tt := agentFixture(t, "mock", mockAgent())
+	p := a.active()
+	switchMode(t, tt, p, false)
+	runLine(t, tt, p, "setTimeout(()=> doro.set({model:'mock-alt'}),100); void 0")
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && p.model.Peek() != "mock-alt" {
+		time.Sleep(10 * time.Millisecond)
+		tt.Advance(550 * time.Millisecond)
+	}
+	if p.model.Peek() != "mock-alt" {
+		t.Fatal("header did not follow model")
+	}
+}
+
+func TestEffortBudget(t *testing.T) {
+	caps := llm.Capabilities{Reasoning: llm.CapabilitySupported}
+	const model = "claude-sonnet-4-5-20250929"
+	if llm.ValidateEffortBudget(llm.ProtocolAnthropic, model, llm.EffortHigh, caps, 1024) == nil {
+		t.Fatal("infeasible effort")
+	}
+	if err := llm.ValidateEffortBudget(llm.ProtocolAnthropic, model, llm.EffortDefault, caps, 1024); err != nil {
+		t.Fatal(err)
 	}
 }

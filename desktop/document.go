@@ -68,6 +68,9 @@ func (a *workspace) line(p *sheet, r *row) {
 		}
 		if r.kind == "input" || r.kind == "question" || r.kind == "tool" {
 			action("pencil-line", "复制到提示符", "", func() {
+				if st := p.editors[p.draft]; st != nil && st.Composing() {
+					return
+				}
 				if p.run.Peek() != nil || p.ended.Peek() {
 					return
 				}
@@ -96,7 +99,7 @@ func (a *workspace) line(p *sheet, r *row) {
 					st.Select(p.draft.Len(), p.draft.Len())
 				}
 				a.bottom()
-			})
+			}).KeepFocus()
 		} else {
 			action("copy", "复制输出", "", func() { a.c.WriteClipboard(r.display(p)) })
 		}
@@ -121,7 +124,7 @@ func (a *workspace) prompt(p *sheet, r *row) {
 		})
 	}
 	ui.Row().Style(s.Width(s.Fill), s.Padding(18, 0, 70, 0), s.Align(s.Start), s.Gap(10)).Children(func() {
-		mode := ui.ButtonBase().Label("切换 AI 和 JS").OnClick(func() { p.toggleMode(); a.c.Post(a.focus) }).Style(s.Width(90), s.Shrink(0))
+		mode := ui.ButtonBase().KeepFocus().Label("切换 AI 和 JS").OnClick(func() { p.toggleMode(); a.c.Post(a.focus) }).Style(s.Width(90), s.Shrink(0))
 		mode.Disabled(func() bool { return p.model.Get() == "" })
 		mode.Children(func() {
 			ui.Text(func() string {
@@ -217,7 +220,7 @@ func (a *workspace) prompt(p *sheet, r *row) {
 					return false
 				}
 				p.field = editor.View(st).Style(s.Width(s.Fill), s.MinHeight(26))
-				if !a.drawer.Peek() && !a.inspector.Peek() {
+				if !a.picker.Peek() && !a.drawer.Peek() && !a.inspector.Peek() {
 					if a.current.Peek() == p.id {
 						p.field.AutoFocus(ui.FocusOptions{PreventScroll: true})
 					}

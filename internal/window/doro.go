@@ -1005,17 +1005,8 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 	pendingAct := r.win.pendingActionForSession(sess)
 	valueBound := res.HasResult && !res.IsUndefined && !res.SessionClosed && res.Error == nil && err == nil && res.TurnSeq > 0 && pendingAct == ""
 
-	var toolErr *agent.ToolError
-	if res.Error != nil {
-		toolErr = &agent.ToolError{
-			Status:   string(res.Error.Status),
-			Message:  res.Error.Message,
-			Filename: res.Error.Filename,
-			Line:     res.Error.Line,
-			Column:   res.Error.Column,
-			Stack:    res.Error.Stack,
-		}
-	} else if err != nil {
+	toolErr := agent.ToolErrorFromMode(res.Error)
+	if toolErr == nil && err != nil {
 		toolErr = &agent.ToolError{
 			Status:  string(res.Status),
 			Message: err.Error(),
@@ -1082,30 +1073,12 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		notice = "session.close() is scheduled after this turn; the window will close and further run_code calls are disabled."
 	}
 
-	out := agent.ExecResult{
-		SessionID:               res.SessionID,
-		Index:                   turnIndex,
-		VMGeneration:            vmGen,
-		Status:                  string(res.Status),
-		HasResult:               res.HasResult,
-		Value:                   res.Value,
-		Preview:                 res.Preview,
-		Truncated:               res.Truncated,
-		IsNull:                  res.IsNull,
-		IsUndefined:             res.IsUndefined,
-		Logs:                    res.Logs,
-		LogsTruncated:           res.LogsTruncated,
-		LogsDropped:             res.LogsDropped,
-		BackgroundLogs:          res.BackgroundLogs,
-		BackgroundLogsTruncated: res.BackgroundLogsTruncated,
-		BackgroundLogsDropped:   res.BackgroundLogsDropped,
-		BackgroundWarnings:      r.win.record.toolWarnings(seq),
-		StatePartial:            res.StatePartial,
-		SessionClosed:           sessClosed,
-		SessionRebuilt:          sessRebuilt,
-		Notice:                  notice,
-		Error:                   toolErr,
-	}
+	out := agent.ExecResultFromMode(res, vmGen, sessClosed)
+	out.Index = turnIndex
+	out.BackgroundWarnings = r.win.record.toolWarnings(seq)
+	out.SessionRebuilt = sessRebuilt
+	out.Notice = notice
+	out.Error = toolErr
 	out.ApplySourceWarnings(res)
 	return out, err
 }

@@ -772,38 +772,10 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 		Timeout:    req.Timeout,
 	})
 
-	out := agent.ExecResult{
-		SessionID:               res.SessionID,
-		Index:                   res.TurnSeq,
-		VMGeneration:            w.currentVMGeneration(),
-		Status:                  string(res.Status),
-		HasResult:               res.HasResult,
-		Value:                   res.Value,
-		Preview:                 res.Preview,
-		Truncated:               res.Truncated,
-		IsNull:                  res.IsNull,
-		IsUndefined:             res.IsUndefined,
-		Logs:                    res.Logs,
-		LogsTruncated:           res.LogsTruncated,
-		LogsDropped:             res.LogsDropped,
-		BackgroundLogs:          res.BackgroundLogs,
-		BackgroundLogsTruncated: res.BackgroundLogsTruncated,
-		BackgroundLogsDropped:   res.BackgroundLogsDropped,
-		BackgroundWarnings:      agent.BackgroundWarningsFrom(res),
-		StatePartial:            res.StatePartial,
-		SessionClosed:           res.SessionClosed || sess.Closed(),
-	}
+	out := agent.ExecResultFromMode(res, w.currentVMGeneration(), res.SessionClosed || sess.Closed())
 	var errMsg string
-	if res.Error != nil {
-		errMsg = res.Error.Message
-		out.Error = &agent.ToolError{
-			Status:   string(res.Error.Status),
-			Message:  res.Error.Message,
-			Filename: res.Error.Filename,
-			Line:     res.Error.Line,
-			Column:   res.Error.Column,
-			Stack:    res.Error.Stack,
-		}
+	if out.Error != nil {
+		errMsg = out.Error.Message
 	} else if runErr != nil {
 		errMsg = runErr.Error()
 		out.Error = &agent.ToolError{

@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -180,11 +181,33 @@ func (r *SessionRunner) Execute(ctx context.Context, req ExecRequest) (ExecResul
 		Timeout: req.Timeout,
 	})
 
-	sessClosed := res.SessionClosed || sess.Closed()
-	out := ExecResult{
+	out := ExecResultFromMode(res, 1, res.SessionClosed || sess.Closed())
+	NormalizeExecResult(&out, res, ctx.Err(), err)
+	out.ApplySourceWarnings(res)
+	return out, err
+}
+
+// ToolErrorFromMode converts a mode.Error into a ToolError, returning nil when err is nil.
+func ToolErrorFromMode(err *mode.Error) *ToolError {
+	if err == nil {
+		return nil
+	}
+	return &ToolError{
+		Status:   string(err.Status),
+		Message:  err.Message,
+		Filename: err.Filename,
+		Line:     err.Line,
+		Column:   err.Column,
+		Stack:    err.Stack,
+	}
+}
+
+// ExecResultFromMode constructs an ExecResult populated with all shared fields from res.
+func ExecResultFromMode(res mode.Result, vmGeneration int, sessClosed bool) ExecResult {
+	return ExecResult{
 		SessionID:               res.SessionID,
 		Index:                   res.TurnSeq,
-		VMGeneration:            1,
+		VMGeneration:            vmGeneration,
 		Status:                  string(res.Status),
 		HasResult:               res.HasResult,
 		Value:                   res.Value,
@@ -201,38 +224,43 @@ func (r *SessionRunner) Execute(ctx context.Context, req ExecRequest) (ExecResul
 		BackgroundWarnings:      BackgroundWarningsFrom(res),
 		StatePartial:            res.StatePartial,
 		SessionClosed:           sessClosed,
+		Error:                   ToolErrorFromMode(res.Error),
+	}
+}
+
+// NormalizeExecResult applies interrupt, timeout, and hard-interrupt notices,
+// fills empty status defaults, and falls back to runErr when out.Error is nil.
+func NormalizeExecResult(out *ExecResult, res mode.Result, ctxErr, runErr error) {
+	if out == nil {
+		return
 	}
 
-	if res.Error != nil {
-		out.Error = &ToolError{
-			Status:   string(res.Error.Status),
-			Message:  res.Error.Message,
-			Filename: res.Error.Filename,
-			Line:     res.Error.Line,
-			Column:   res.Error.Column,
-			Stack:    res.Error.Stack,
-		}
-	}
-
+	// SessionClosed also describes a later host close. Only the original
+	// runtime error can attribute the closure to interrupt escalation.
+	graceExpired := out.SessionClosed && res.Error != nil && res.Error.SessionClosed
 	switch res.Status {
 	case mode.StatusInterrupted, mode.StatusCanceled:
-		if sessClosed {
-			out.Notice = "Execution interrupted and did not stop within grace period; the JS window was destroyed and previous variables were lost."
+		if graceExpired {
+			out.Notice = "Execution did not stop within the grace period. The JS window was destroyed and previous variables were lost."
+		} else if out.SessionClosed {
+			out.Notice = "Execution was interrupted. The JS window is closed."
 		} else if res.StatePartial {
 			out.Notice = "Execution interrupted mid-turn; the JS window and variables were preserved, though partial state may have changed."
 		} else {
 			out.Notice = "Execution interrupted before starting; the JS window and variables were preserved."
 		}
 	case mode.StatusTimeout:
-		if sessClosed {
-			out.Notice = "Execution timed out and did not stop within grace period; the JS window was destroyed and previous variables were lost."
+		if graceExpired {
+			out.Notice = "Execution timed out and did not stop within the grace period. The JS window was destroyed and previous variables were lost."
+		} else if out.SessionClosed {
+			out.Notice = "Execution timed out. The JS window is closed."
 		} else if res.StatePartial {
 			out.Notice = "Execution timed out mid-turn; the JS window and variables were preserved, though partial state may have changed."
 		} else {
 			out.Notice = "Execution timed out before starting; the JS window and variables were preserved."
 		}
 	case mode.StatusClosed:
-		if ctx.Err() != nil {
+		if ctxErr != nil {
 			out.Status = string(mode.StatusCanceled)
 			out.StatePartial = true
 			out.Notice = "Execution hard-interrupted; the JS window was destroyed and previous variables were lost."
@@ -244,19 +272,58 @@ func (r *SessionRunner) Execute(ctx context.Context, req ExecRequest) (ExecResul
 	}
 
 	if out.Status == "" {
-		if err != nil {
+		if runErr != nil {
 			out.Status = string(mode.StatusRuntimeError)
 		} else {
 			out.Status = StatusCompleted
 		}
 	}
-	if err != nil && out.Error == nil {
+	if runErr != nil && out.Error == nil {
 		out.Error = &ToolError{
 			Status:  out.Status,
-			Message: err.Error(),
+			Message: runErr.Error(),
 		}
 	}
+}
 
-	out.ApplySourceWarnings(res)
-	return out, err
+// RecordExecution records a completed execution turn to rec when debug logging is enabled.
+func RecordExecution(rec *debuglog.Recorder, start time.Time, req ExecRequest, out ExecResult, execErr error) {
+	if !debuglog.Enabled || rec == nil {
+		return
+	}
+	ev := debuglog.Execution{
+		SessionID:               out.SessionID,
+		SessionRebuilt:          out.SessionRebuilt,
+		SessionClosed:           out.SessionClosed,
+		CallID:                  req.CallID,
+		Interrupted:             out.Status == string(mode.StatusCanceled) || out.Status == string(mode.StatusInterrupted),
+		Code:                    req.Code,
+		Inputs:                  req.Inputs,
+		Duration:                time.Since(start),
+		Status:                  out.Status,
+		IsError:                 execErr != nil,
+		HasResult:               out.HasResult,
+		Result:                  out.Value,
+		IsNull:                  out.IsNull,
+		IsUndefined:             out.IsUndefined,
+		Preview:                 out.Preview,
+		Truncated:               out.Truncated,
+		LogsCount:               len(out.Logs),
+		LogsTruncated:           out.LogsTruncated,
+		LogsDropped:             out.LogsDropped,
+		BackgroundLogsCount:     len(out.BackgroundLogs),
+		BackgroundLogsTruncated: out.BackgroundLogsTruncated,
+		BackgroundLogsDropped:   out.BackgroundLogsDropped,
+		Notice:                  out.Notice,
+	}
+	if out.Error != nil {
+		ev.ErrorStatus = out.Error.Status
+		ev.ErrorMessage = out.Error.Message
+		ev.ErrorFilename = out.Error.Filename
+		ev.ErrorLine = out.Error.Line
+		ev.ErrorColumn = out.Error.Column
+	} else if execErr != nil {
+		ev.ErrorMessage = execErr.Error()
+	}
+	rec.Record(ev)
 }

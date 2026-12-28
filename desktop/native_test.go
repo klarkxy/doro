@@ -101,7 +101,7 @@ func TestNativeConsole(t *testing.T) {
 		t.Fatal("window state lost")
 	}
 	runLine(t, tt, p, "throw new Error('example')")
-	if !tt.HasText("example") {
+	if !tt.HasText("Error: example") {
 		t.Fatal(tt.Texts())
 	}
 	runLine(t, tt, p, "基数 + 3")
@@ -176,6 +176,7 @@ func TestStopThenResumeAndClose(t *testing.T) {
 	if p.run.Peek() == nil {
 		t.Fatal("not running")
 	}
+	waitExecuting(t, p)
 	tt.Key(ui.Cmd, ui.KeyC)
 	waitIdle(t, tt, p)
 	runLine(t, tt, p, "original * 6")
@@ -184,6 +185,7 @@ func TestStopThenResumeAndClose(t *testing.T) {
 	}
 	tt.Type("await sleep(30000)")
 	tt.Key(ui.Cmd, ui.KeyEnter)
+	waitExecuting(t, p)
 	a.close()
 	tt.Frame()
 	if !p.win.Closed() {
@@ -234,19 +236,19 @@ func TestDraftAndLayoutChanges(t *testing.T) {
 func TestBackgroundWindowOwnsResults(t *testing.T) {
 	app, tt := fixture(t)
 	first := app.active()
-	tt.Type("await sleep(50); 9283")
+	tt.Type("await sleep(50); 9280 + 3")
 	tt.Key(ui.Cmd, ui.KeyEnter)
 	tt.Key(ui.Cmd, ui.KeyN)
 	second := app.active()
 	waitIdle(t, tt, first)
-	if second == first || tt.HasText("9283") {
+	if second == first || tt.HasExactText("9283") {
 		t.Fatalf("background result leaked %v", tt.Texts())
 	}
 	if err := tt.Click("窗口 1"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Advance(time.Second)
-	if !tt.HasText("9283") {
+	if !tt.HasExactText("9283") {
 		t.Fatal(tt.Texts())
 	}
 }
@@ -281,5 +283,157 @@ func TestPanelRegistration(t *testing.T) {
 	remove()
 	if len(a.panels.Peek()) != 1 {
 		t.Fatal("stale removal")
+	}
+}
+
+func waitExecuting(t *testing.T, p *sheet) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if session := p.win.Session(); session != nil && session.FloorDepth() > 0 {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("expected a live JS floor")
+}
+
+func TestIMESubmitAndEditedEntry(t *testing.T) {
+	a, tt := fixture(t)
+	p := a.active()
+	runLine(t, tt, p, "1 + 2")
+	tt.Key(0, ui.KeyUp)
+	tt.Type(" + 3")
+	tt.Key(0, ui.KeyDown)
+	if p.draft.String() != "1 + 2 + 3" {
+		t.Fatalf("draft %q", p.draft.String())
+	}
+	tt.Key(ui.Cmd, ui.KeyC)
+	tt.Compose("nihao", 5)
+	before := p.draft.String()
+	tt.Key(ui.Cmd, ui.KeyEnter)
+	if p.run.Peek() != nil || p.draft.String() != before {
+		t.Fatalf("edited composing text %q", p.draft.String())
+	}
+	_ = tt.Click("运行代码")
+	if p.run.Peek() != nil || len(p.history) != 1 {
+		t.Fatal("executed an unconfirmed composition")
+	}
+}
+
+func TestResultsAndReset(t *testing.T) {
+	a, tt := fixture(t)
+	p := a.active()
+	runLine(t, tt, p, "({}).missing")
+	if !tt.HasExactText("undefined") {
+		t.Fatal(tt.Texts())
+	}
+	runLine(t, tt, p, "session.set({result_fold: 2})")
+	runLine(t, tt, p, "session.reset(); ['red','green','blue','yellow'].join('\\n')")
+	if !tt.HasText("session.show(") || tt.HasText("取全部") {
+		t.Fatal(tt.Texts())
+	}
+	if err := p.win.HardInterrupt(); err != nil {
+		t.Fatal(err)
+	}
+	runLine(t, tt, p, "40 + 2")
+	if !tt.HasExactText("42") || !tt.HasText("新的执行环境") {
+		t.Fatal(tt.Texts())
+	}
+}
+
+func TestNarrowPanelAndFocus(t *testing.T) {
+	a, tt := fixture(t)
+	tt.Resize(620, 490)
+	tt.Key(ui.Cmd, ui.KeyI)
+	tt.Advance(time.Second)
+	if err := tt.Click("增大代码字号"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(time.Second)
+	tt.Type("1+2")
+	if a.active().draft.String() != "1+2" {
+		t.Fatal("focus lost after closing drawer")
+	}
+	n := 0
+	_, err := a.registerPanel(&panel{id: "count", title: "计数", glyph: "files", render: func() { n++; ui.OnCleanup(func() { n-- }); ui.Text("test") }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click("计数"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(time.Second)
+	if n != 1 {
+		t.Fatalf("%d active panels", n)
+	}
+}
+
+func TestSelectionAndScrollSurviveWindowSwitch(t *testing.T) {
+	a, tt := fixture(t)
+	p := a.active()
+	tt.Type("const x = 41")
+	st := p.editors[p.draft]
+	if st == nil {
+		t.Fatal("missing editor")
+	}
+	st.Select(10, 12)
+	a.font.Set(16)
+	tt.Frame()
+	tt.Key(ui.Cmd, ui.KeyN)
+	tt.Advance(300 * time.Millisecond)
+	if err := tt.Click("窗口 1"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(time.Second)
+	tt.Type("42")
+	if got := p.draft.String(); got != "const x = 42" {
+		t.Fatalf("selection lost: %q", got)
+	}
+	tt.Key(ui.Cmd, ui.KeyEnter)
+	waitIdle(t, tt, p)
+	runLine(t, tt, p, `console.log(Array.from({length:180},(_,i)=>'entry '+i).join("\n"))`)
+	p.list.ScrollBy(-900)
+	tt.Frame()
+	var logText string
+	for _, r := range p.rows.Peek() {
+		if r.kind == "log" {
+			logText = r.text
+		}
+	}
+	if logText == "" {
+		t.Fatal("missing emitted log")
+	}
+	before, ok := tt.Find(logText)
+	if !ok || p.list.AtEnd() {
+		t.Fatalf("not scrolled %#v %t", before, ok)
+	}
+	tt.Key(ui.Cmd, ui.KeyN)
+	tt.Advance(250 * time.Millisecond)
+	if err := tt.Click("窗口 1"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	after, ok := tt.Find(logText)
+	if !ok || before.Y != after.Y {
+		t.Fatalf("log moved from %v to %v", before, after)
+	}
+}
+
+func TestWrappedCaretBeforeHistory(t *testing.T) {
+	a, tt := fixture(t)
+	p := a.active()
+	runLine(t, tt, p, "21 * 2")
+	text := strings.Repeat("wrapped line ", 60)
+	tt.Type(text)
+	tt.Frame()
+	tt.Key(0, ui.KeyUp)
+	if got := p.draft.String(); got != text {
+		t.Fatalf("up replaced wrapped text: %q", got)
+	}
+	if p.editors[p.draft].Cursor() == len(text) {
+		t.Fatal("caret stayed on final display row")
 	}
 }

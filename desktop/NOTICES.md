@@ -132,7 +132,9 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## Go module dependencies
+## Selected Go module dependencies
+
+The versions below reflect the desktop module. Upstream CrychicUI v1.1.1 uses an earlier set of transitive versions.
 
 Linked, not copied. Licenses ship with each module.
 
@@ -140,8 +142,8 @@ Linked, not copied. Licenses ship with each module.
 | --- | --- | --- |
 | github.com/egoist/mygo | v1.0.0-beta.15 | MIT |
 | github.com/Broderick-Westrope/pele-go | v0.2.0 | MIT |
-| github.com/ebitengine/purego | v0.11.1 | Apache-2.0 |
+| github.com/ebitengine/purego | v0.11.3 | Apache-2.0 |
 | github.com/go-text/typesetting | v0.3.5 | BSD-3-Clause OR Unlicense |
-| golang.org/x/image | v0.46.0 | BSD-3-Clause |
-| golang.org/x/net | v0.59.0 | BSD-3-Clause |
-| golang.org/x/text | v0.43.0 | BSD-3-Clause |
+| golang.org/x/image | v0.49.0 | BSD-3-Clause |
+| golang.org/x/net | v0.65.0 | BSD-3-Clause |
+| golang.org/x/text | v0.45.0 | BSD-3-Clause |

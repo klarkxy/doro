@@ -83,10 +83,14 @@ func smokeHost() error {
 		})
 		v.Page().LoadHTML("<!doctype html><meta http-equiv='Content-Security-Policy' content=\"default-src 'none'\"><title>doro-local-test</title><p>Static preview</p>", "")
 	})
-	deadline := time.AfterFunc(20*time.Second, func() { mygo.App.Quit() })
+	var timedOut atomic.Bool
+	deadline := time.AfterFunc(20*time.Second, func() { timedOut.Store(true); mygo.App.Quit() })
 	defer deadline.Stop()
 	if err := mygo.App.Run(); err != nil {
 		return err
+	}
+	if timedOut.Load() {
+		return fmt.Errorf("native host shutdown timed out")
 	}
 	if !loaded.Load() {
 		return fmt.Errorf("WebView did not report the static fixture title")

@@ -5,28 +5,187 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/egoist/mygo/ui"
 
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/cli"
 	"github.com/klarkxy/doro/internal/console"
+	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/window"
 )
 
 type openWindow func(*workspace, *sheet) error
 
+type memArchiveStore struct {
+	mu      sync.RWMutex
+	entries map[host.SessionKey]host.PersistedSession
+	policy  host.SnapshotPolicy
+}
+
+func newMemArchiveStore() *memArchiveStore {
+	return &memArchiveStore{
+		entries: make(map[host.SessionKey]host.PersistedSession),
+		policy:  host.DefaultSnapshotPolicy(),
+	}
+}
+
+func (m *memArchiveStore) Save(ctx context.Context, snap host.PersistedSession, vm host.VM) (*host.ArchiveRecord, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	key := snap.Key.Normalize()
+	if err := key.Validate(); err != nil {
+		return nil, err
+	}
+	snap.Key = key
+	rec := snap.Archive
+	if vm != nil {
+		bindings, snapshots, err := host.InspectAndExtractArchive(ctx, vm, m.policy)
+		if err == nil {
+			rec.Bindings = bindings
+			rec.Snapshots = snapshots
+		}
+	}
+	if len(snap.Env) > 0 {
+		filtered := make(map[string]string, len(snap.Env))
+		var stripped []string
+		for k, v := range snap.Env {
+			if host.IsSecretEnvKey(k) {
+				stripped = append(stripped, k)
+				continue
+			}
+			filtered[k] = v
+		}
+		slices.Sort(stripped)
+		rec.FilteredEnvKeys = stripped
+		if len(filtered) > 0 {
+			snap.Env = filtered
+		} else {
+			snap.Env = nil
+		}
+	}
+	snap.Archive = rec
+	m.mu.Lock()
+	m.entries[key] = clonePersistedSession(snap)
+	m.mu.Unlock()
+	cp := rec
+	return &cp, nil
+}
+
+func (m *memArchiveStore) Load(_ context.Context, key host.SessionKey) (*host.PersistedSession, error) {
+	key = key.Normalize()
+	m.mu.RLock()
+	entry, ok := m.entries[key]
+	m.mu.RUnlock()
+	if !ok {
+		return nil, nil
+	}
+	cp := clonePersistedSession(entry)
+	return &cp, nil
+}
+
+func (m *memArchiveStore) Delete(_ context.Context, key host.SessionKey) error {
+	m.mu.Lock()
+	delete(m.entries, key.Normalize())
+	m.mu.Unlock()
+	return nil
+}
+
+func clonePersistedSession(in host.PersistedSession) host.PersistedSession {
+	out := in
+	if in.Env != nil {
+		out.Env = maps.Clone(in.Env)
+	}
+	out.UnsetEnv = slices.Clone(in.UnsetEnv)
+	out.History = slices.Clone(in.History)
+	out.Archive.Bindings = slices.Clone(in.Archive.Bindings)
+	out.Archive.FilteredEnvKeys = slices.Clone(in.Archive.FilteredEnvKeys)
+	if len(in.Archive.Snapshots) > 0 {
+		out.Archive.Snapshots = make(map[string]json.RawMessage, len(in.Archive.Snapshots))
+		for k, v := range in.Archive.Snapshots {
+			cp := make(json.RawMessage, len(v))
+			copy(cp, v)
+			out.Archive.Snapshots[k] = cp
+		}
+	}
+	return out
+}
+
 func standalone(a *workspace, p *sheet) error {
-	w, err := window.New(window.Config{WorkDir: a.dir})
+	workDir := p.project
+	if workDir == "" {
+		workDir = a.dir
+	}
+	key := p.sessionKey
+	if key.Name == "" {
+		key = host.SessionKey{Namespace: p.boundary.namespace(), Name: p.id}
+	}
+	bridge := window.NewHostBridgeWithConfig(window.HostBridgeConfig{
+		Key:        key,
+		HumanActor: "user",
+	})
+	mgr, err := host.NewManager(host.Config{
+		DisableReaper: true,
+		VMFactory:     bridge.VMFactory(),
+		ArchiveStore:  a.archiveStore,
+		DefaultCWD:    workDir,
+	})
 	if err != nil {
+		return err
+	}
+	acq, err := mgr.Acquire(context.Background(), key, host.AcquireOptions{CWD: workDir})
+	if err != nil {
+		_ = mgr.Close()
+		return err
+	}
+	ctrl := mgr.SessionControl(key)
+	w, err := window.New(window.Config{
+		WorkDir:            workDir,
+		HostBridge:         bridge,
+		HostSessionControl: ctrl,
+	})
+	if err != nil {
+		_ = mgr.Close()
 		return err
 	}
 	p.win = w
 	p.backend = w
-	p.release = sync.OnceFunc(func() { _ = w.Close() })
+	p.mgr = mgr
+	p.ctrl = ctrl
+	p.sessionKey = key
+	p.wokeFromArchive = acq.WokeFromArchive
+	if acq.Session.VMGeneration > 0 {
+		p.generation.Set(acq.Session.VMGeneration)
+	}
+	if acq.PreviousArchive != nil {
+		p.captureArchiveRecord(acq.PreviousArchive, acq.Session.History)
+	}
+	p.release = sync.OnceFunc(func() {
+		_ = w.Close()
+		_ = mgr.Close()
+	})
+	p.archiveHook = func(reason host.ArchiveReason) error {
+		snap, err := mgr.Archive(context.Background(), key, reason)
+		if err == nil {
+			p.captureSnapshotMetadata(snap)
+		}
+		p.release()
+		return err
+	}
+	p.closeHook = func() {
+		_ = mgr.CloseSession(context.Background(), key)
+		p.release()
+	}
 	return nil
 }
 
@@ -35,8 +194,17 @@ func standalone(a *workspace, p *sheet) error {
 // as the terminal client. The desktop owns prompts and interrupt delivery.
 func configured(setup func(*cli.App), args ...string) openWindow {
 	return func(a *workspace, p *sheet) error {
+		workDir := p.project
+		if workDir == "" {
+			workDir = a.dir
+		}
+		key := p.sessionKey
+		if key.Name == "" {
+			key = host.SessionKey{Namespace: p.boundary.namespace(), Name: p.id}
+		}
+		effectiveArgs := rewriteWorkDirArgs(args, a.dir, workDir)
 		app := cli.NewApp("", strings.NewReader(""), io.Discard, io.Discard)
-		app.WorkDir = a.dir
+		app.WorkDir = workDir
 		app.AgentInterrupt = make(chan struct{})
 		if setup != nil {
 			setup(app)
@@ -45,18 +213,59 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 		release := make(chan struct{})
 		done := make(chan struct{})
 		ask := make(chan *window.Prompt)
+		var detachMode atomic.Int32 // 0 = release, 1 = archive, 2 = close
+		var archiveReasonMu sync.Mutex
+		var archiveReason host.ArchiveReason
+		archiveDone := make(chan error, 1)
+		var hostMgr *host.Manager
 		app.PermissionDecider = agent.PermissionDeciderFunc(func(ctx context.Context, req agent.PermissionRequest) (agent.PermissionReply, error) {
 			return a.permission(ctx, p, req)
 		})
 		app.Frontend = &cli.WindowFrontend{
-			Ask: window.PromptAsker(ask),
+			Ask:          window.PromptAsker(ask),
+			SessionKey:   key,
+			ArchiveStore: a.archiveStore,
+			OnAcquire: func(acq host.AcquireResult, mgr *host.Manager, ctrl *host.SessionControl) {
+				hostMgr = mgr
+				p.mgr = mgr
+				p.ctrl = ctrl
+				p.sessionKey = key
+				p.wokeFromArchive = acq.WokeFromArchive
+				if acq.Session.VMGeneration > 0 {
+					p.generation.Set(acq.Session.VMGeneration)
+				}
+				if acq.PreviousArchive != nil {
+					p.captureArchiveRecord(acq.PreviousArchive, acq.Session.History)
+				}
+			},
 			Run: func(_ context.Context, w *window.Window, backend console.WindowBackend) error {
 				p.win, p.backend = w, backend
-				p.project = w.WorkDir()
+				if dir := w.WorkDir(); dir != "" {
+					p.project = canonicalProjectDir(dir)
+				}
 				close(start)
 				for {
 					select {
 					case <-release:
+						switch detachMode.Load() {
+						case 1:
+							archiveReasonMu.Lock()
+							r := archiveReason
+							archiveReasonMu.Unlock()
+							if hostMgr != nil {
+								snap, err := hostMgr.Archive(context.Background(), key, r)
+								if err == nil {
+									p.captureSnapshotMetadata(snap)
+								}
+								archiveDone <- err
+							} else {
+								archiveDone <- nil
+							}
+						case 2:
+							if hostMgr != nil {
+								_ = hostMgr.CloseSession(context.Background(), key)
+							}
+						}
 						return nil
 					case req := <-ask:
 						a.ask(p, req)
@@ -66,7 +275,7 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 		}
 		go func() {
 			defer close(done)
-			app.Run(append([]string{"--no-setup", "--confirm", "--append-system-prompt", viewPrompt}, args...))
+			app.Run(append([]string{"--no-setup", "--confirm", "--append-system-prompt", viewPrompt}, effectiveArgs...))
 		}()
 		select {
 		case <-done:
@@ -77,9 +286,30 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 			} else {
 				p.append("note", "配置", "无法加载 doro 配置。当前只运行本地 JS，未挂载外部模块。可用 doro doctor 检查配置。")
 			}
+			// Fall back under a clean standalone boundary so broken config
+			// never accesses a trusted boundary's archive namespace.
+			p.boundary = defaultBoundaryForDir(workDir)
+			p.sessionKey = host.SessionKey{Namespace: p.boundary.namespace(), Name: p.id}
 			return standalone(a, p)
 		case <-start:
 			p.release = sync.OnceFunc(func() { close(release); <-done })
+			p.archiveHook = func(reason host.ArchiveReason) error {
+				archiveReasonMu.Lock()
+				archiveReason = reason
+				archiveReasonMu.Unlock()
+				detachMode.Store(1)
+				p.release()
+				select {
+				case err := <-archiveDone:
+					return err
+				default:
+					return nil
+				}
+			}
+			p.closeHook = func() {
+				detachMode.Store(2)
+				p.release()
+			}
 			if d := p.win.Doro(); d != nil {
 				p.model.Set(d.Status().Model)
 				p.ai.Set(true)
@@ -87,6 +317,28 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 			return nil
 		}
 	}
+}
+
+func rewriteWorkDirArgs(args []string, rootDir, targetDir string) []string {
+	out := slices.Clone(args)
+	if targetDir == "" || normalizedPathKey(targetDir) == normalizedPathKey(rootDir) {
+		return out
+	}
+	replaced := false
+	for i := 0; i < len(out); i++ {
+		if out[i] == "--workdir" && i+1 < len(out) {
+			out[i+1] = targetDir
+			replaced = true
+			i++
+		} else if strings.HasPrefix(out[i], "--workdir=") {
+			out[i] = "--workdir=" + targetDir
+			replaced = true
+		}
+	}
+	if !replaced {
+		out = append(out, "--workdir", targetDir)
+	}
+	return out
 }
 
 type interaction struct {
@@ -119,6 +371,7 @@ func (a *workspace) present(p *sheet, v *interaction) {
 			p.consume(console.WindowEvent{Type: console.EventAskPrompt, AskPrompt: &console.AskPromptEvent{Question: v.question.Request.Question}})
 		}
 		p.waiting.Set(v)
+		a.markUnreadIfInactive(p)
 		if p.list != nil && p.list.AtEnd() {
 			p.list.ScrollToEnd()
 		}

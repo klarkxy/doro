@@ -93,7 +93,7 @@ func TestNativeConsole(t *testing.T) {
 	if !tt.HasText("undefined") {
 		t.Fatalf("windows shared a binding: %q", tt.Texts())
 	}
-	if err := tt.Click("窗口 1"); err != nil {
+	if err := tt.Click(p.title.Peek()); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
@@ -220,7 +220,7 @@ func TestDraftAndLayoutChanges(t *testing.T) {
 	tt.Key(ui.Cmd, ui.KeyI)
 	tt.Key(ui.Cmd, ui.KeyN)
 	tt.Advance(time.Second)
-	if err := tt.Click("窗口 1"); err != nil {
+	if err := tt.Click(p.title.Peek()); err != nil {
 		t.Fatal(err)
 	}
 	tt.Advance(time.Second)
@@ -247,7 +247,7 @@ func TestBackgroundWindowOwnsResults(t *testing.T) {
 	if second == first || tt.HasExactText("9283") {
 		t.Fatalf("background result leaked %v", tt.Texts())
 	}
-	if err := tt.Click("窗口 1"); err != nil {
+	if err := tt.Click(first.title.Peek()); err != nil {
 		t.Fatal(err)
 	}
 	tt.Advance(time.Second)
@@ -394,7 +394,7 @@ func TestSelectionAndScrollSurviveWindowSwitch(t *testing.T) {
 	tt.Frame()
 	tt.Key(ui.Cmd, ui.KeyN)
 	tt.Advance(300 * time.Millisecond)
-	if err := tt.Click("窗口 1"); err != nil {
+	if err := tt.Click(p.title.Peek()); err != nil {
 		t.Fatal(err)
 	}
 	tt.Advance(time.Second)
@@ -422,7 +422,7 @@ func TestSelectionAndScrollSurviveWindowSwitch(t *testing.T) {
 	}
 	tt.Key(ui.Cmd, ui.KeyN)
 	tt.Advance(250 * time.Millisecond)
-	if err := tt.Click("窗口 1"); err != nil {
+	if err := tt.Click(p.title.Peek()); err != nil {
 		t.Fatal(err)
 	}
 	tt.Advance(250 * time.Millisecond)

@@ -15,6 +15,7 @@ import (
 // expose FollowEnd, HoldPlace or ScrollToEnd. Keep those controls here.
 func (a *workspace) document(p *sheet) {
 	ui.Column().Selectable().Style(flex, s.Width(s.Fill)).Hidden(func() bool { return a.current.Get() != p.id }).Children(func() {
+		a.inlineRecoveryBanner(p)
 		p.list = ui.List(p.rows, func(r *row) int { return r.id }, func(r *row, _ ui.ListRow) {
 			ui.Column().Style(s.Width(s.Fill), s.Padding(0, 18)).Children(func() {
 				switch r.kind {

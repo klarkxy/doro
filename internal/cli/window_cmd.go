@@ -25,8 +25,11 @@ import (
 // window. The callback must not use the window after returning. As with the
 // terminal, host policy and credentials are resolved before invoking Run.
 type WindowFrontend struct {
-	Ask window.UserAsker
-	Run func(context.Context, *window.Window, console.WindowBackend) error
+	Ask          window.UserAsker
+	Run          func(context.Context, *window.Window, console.WindowBackend) error
+	SessionKey   host.SessionKey
+	ArchiveStore host.ArchiveStore
+	OnAcquire    func(host.AcquireResult, *host.Manager, *host.SessionControl)
 }
 
 type interactiveWindowOptions struct {
@@ -164,11 +167,17 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	}
 
 	sessionKey := host.SessionKey{Namespace: "tui", Name: "main"}
+	var archiveStore host.ArchiveStore
 	if a.Frontend != nil {
 		if a.Frontend.Run == nil {
 			return ExitSyntaxError
 		}
-		sessionKey.Namespace = "desktop"
+		if a.Frontend.SessionKey.Name != "" {
+			sessionKey = a.Frontend.SessionKey.Normalize()
+		} else {
+			sessionKey.Namespace = "desktop"
+		}
+		archiveStore = a.Frontend.ArchiveStore
 	}
 	bridge := window.NewHostBridgeWithConfig(window.HostBridgeConfig{
 		Key:        sessionKey,
@@ -197,6 +206,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	mgr, err := host.NewManager(host.Config{
 		DisableReaper: true,
 		VMFactory:     bridge.VMFactory(),
+		ArchiveStore:  archiveStore,
 		DefaultCWD:    opts.Effective.WorkDir,
 	})
 	if err != nil {
@@ -205,7 +215,8 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	}
 	defer func() { _ = mgr.Close() }()
 
-	if _, err := mgr.Acquire(ctx, sessionKey, host.AcquireOptions{CWD: opts.Effective.WorkDir}); err != nil {
+	acqRes, err := mgr.Acquire(ctx, sessionKey, host.AcquireOptions{CWD: opts.Effective.WorkDir})
+	if err != nil {
 		fmt.Fprintf(a.stderr(), "doro: acquire window session: %v\n", err)
 		return ExitRuntimeError
 	}
@@ -356,6 +367,9 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 
 	var runErr error
 	if a.Frontend != nil {
+		if a.Frontend.OnAcquire != nil {
+			a.Frontend.OnAcquire(acqRes, mgr, ctrl)
+		}
 		runErr = a.Frontend.Run(ctx, win, backend)
 	} else {
 		showPrompt := interactive || opts.ForcePrompt

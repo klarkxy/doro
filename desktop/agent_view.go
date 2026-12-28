@@ -66,11 +66,13 @@ func (a *workspace) busy(p *sheet) {
 	})
 }
 
-func (a *workspace) markdownRow(r *row) {
+func (a *workspace) markdownRow(p *sheet, r *row) {
 	ui.Row().Style(s.Width(s.Fill), s.Padding(13, 0), s.Align(s.Start), s.Gap(10)).Children(func() {
 		ui.Text("doro ›").Style(s.Width(90), s.Font(mono), s.FontWeight(s.Semibold), s.TextColor(ink), s.TextAlign(s.End))
 		ui.Column().Style(flex).Children(func() {
-			markdown.Stream(r.live, r.done, &markdown.Options{ShareSelection: true})
+			markdown.Stream(r.live, r.done, &markdown.Options{ShareSelection: true, Code: map[string]func(*markdown.CodeBlockView){
+				"deepui": func(b *markdown.CodeBlockView) { a.deepFence(p, r, b) },
+			}})
 		})
 	})
 }

@@ -146,3 +146,18 @@ Licenses are available in the corresponding Go module sources.
 | golang.org/x/image | v0.49.0 | BSD-3-Clause |
 | golang.org/x/net | v0.65.0 | BSD-3-Clause |
 | golang.org/x/text | v0.45.0 | BSD-3-Clause |
+
+## Deep View
+
+The native data model, selected deepui-lang expressions, presentation
+semantics and test examples in desktop/internal/deepview and desktop/view.go
+are Go adaptations of the following Apache-2.0 projects.
+
+- dsh-deep-view by klarkxy, https://github.com/klarkxy/dsh-plugins/tree/a3915e04701049ba0ce8fcacac88302a4338d92e/plugins/dsh-deep-view
+- deep-view 0.1.0 by Fei2411, https://github.com/Fei2411/deep-view
+
+The original package credits deep-view for the formula language, view
+validation, UI components, charts and card composition. The desktop
+implementation uses a restricted syntax tree reader and native Go controls.
+It includes no DSH runtime, web libraries or external map styles. See the
+repository LICENSE for Apache License 2.0.

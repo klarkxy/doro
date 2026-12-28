@@ -120,6 +120,9 @@ type row struct {
 	live                *ui.Signal[string]
 	done                *ui.Signal[bool]
 	closedText          string
+	card                *cardView
+	cards               map[int]*cardView
+	filter              func(string) string
 }
 
 type sheet struct {
@@ -532,7 +535,7 @@ func (s *sheet) consume(ev console.WindowEvent) {
 	if ev.Type == console.EventTextDelta && ev.Text != "" {
 		if s.stream == nil {
 			s.number++
-			s.stream = &row{id: s.number, kind: "markdown", caption: "doro", live: ui.NewSignal(""), done: ui.NewSignal(false)}
+			s.stream = &row{id: s.number, kind: "markdown", caption: "doro", filter: s.redact, live: ui.NewSignal(""), done: ui.NewSignal(false)}
 			s.beforeBusy(s.stream)
 		}
 		s.stream.live.Set(s.stream.live.Peek() + ev.Text)
@@ -571,7 +574,12 @@ func (s *sheet) consume(ev console.WindowEvent) {
 				s.stream.live.Set(end.FinalText)
 			}
 			if s.stream == nil && end.FinalText != "" {
-				write("reply", "doro", end.FinalText)
+				if hasDeepFence(end.FinalText) {
+					s.number++
+					s.beforeBusy(&row{id: s.number, kind: "markdown", caption: "doro", filter: s.redact, live: ui.NewSignal(end.FinalText), done: ui.NewSignal(true)})
+				} else {
+					write("reply", "doro", end.FinalText)
+				}
 			}
 			s.endStream()
 			if end.Error != "" {
@@ -602,6 +610,9 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			opts := console.ResultRenderOptions{IsUndefined: t.IsUndefined, IsNull: t.IsNull, TurnIndex: ev.TurnIndex, ShowIndex: ev.ShowIndex, Preview: t.Preview, Truncated: t.Truncated}
 			text, hidden := renderer.RenderResult(t.Result, opts)
 			r := write("result", label, s.resultText(text))
+			if r != nil && !t.Preview && !t.Truncated && !t.IsError && t.Error == nil {
+				r.card = s.resultCard(t.Result)
+			}
 			if ev.TurnIndex > 0 && r != nil {
 				r.generation = s.generation.Peek()
 				r.turn = int64(ev.ShowIndex)

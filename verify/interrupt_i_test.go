@@ -17,10 +17,10 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/preset"
-	"github.com/klarkxy/doro/internal/tui"
 	"github.com/klarkxy/doro/internal/window"
 	"github.com/klarkxy/doro/mode"
 	"github.com/klarkxy/doro/verify/evidence"
@@ -431,10 +431,11 @@ func TestVerify_I04(t *testing.T) {
 }
 
 // TestVerify_I05 verifies BOTH:
-//  A. Blocked uninterruptible sync host call exceeding InterruptGrace triggers hard VM destroy,
-//     clears old heap, and rebuilds fresh VM generation preserving logical session history.
-//  B. Second forced interrupt (Window.HardInterrupt) triggers hard VM destroy, clears old heap,
-//     and rebuilds fresh VM generation preserving logical session identity & public history.
+//
+//	A. Blocked uninterruptible sync host call exceeding InterruptGrace triggers hard VM destroy,
+//	   clears old heap, and rebuilds fresh VM generation preserving logical session history.
+//	B. Second forced interrupt (Window.HardInterrupt) triggers hard VM destroy, clears old heap,
+//	   and rebuilds fresh VM generation preserving logical session identity & public history.
 func TestVerify_I05(t *testing.T) {
 	var (
 		actual string
@@ -557,14 +558,14 @@ func TestVerify_I05(t *testing.T) {
 	}
 	defer win.Close()
 
-	if _, err := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `const beforeHard = 123; beforeHard`}, nil); err != nil {
+	if _, err := win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: `const beforeHard = 123; beforeHard`}, nil); err != nil {
 		t.Fatalf("win seed: %v", err)
 	}
 
 	hardDone := make(chan struct{})
 	go func() {
 		defer close(hardDone)
-		_, _ = win.Submit(context.Background(), tui.SubmitRequest{
+		_, _ = win.Submit(context.Background(), console.SubmitRequest{
 			Actor: "user",
 			Code:  `require("probe").entered(); while (true) {}`,
 		}, nil)
@@ -576,11 +577,11 @@ func TestVerify_I05(t *testing.T) {
 	iWaitCh(t, hardDone, "Part B Submit exit after HardInterrupt")
 
 	var postHard any
-	_, err = win.Submit(context.Background(), tui.SubmitRequest{
+	_, err = win.Submit(context.Background(), console.SubmitRequest{
 		Actor: "user",
 		Code:  `({ prev: typeof beforeHard, gen: session.status().vm_generation, histLen: session.history().length })`,
-	}, func(ev tui.WindowEvent) error {
-		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+	}, func(ev console.WindowEvent) error {
+		if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
 			postHard = ev.ToolResult.Result
 		}
 		return nil
@@ -783,8 +784,9 @@ func TestVerify_I06(t *testing.T) {
 }
 
 // TestVerify_I07 verifies:
-//  A. Abandoned Promise from interrupted turn never resurrects in next turn.
-//  B. Interrupting $/exec terminates the entire process tree including grandchild.
+//
+//	A. Abandoned Promise from interrupted turn never resurrects in next turn.
+//	B. Interrupting $/exec terminates the entire process tree including grandchild.
 func TestVerify_I07(t *testing.T) {
 	var (
 		actual string
@@ -1135,7 +1137,7 @@ func TestVerify_I08(t *testing.T) {
 
 	firstDone := make(chan error, 1)
 	go func() {
-		_, e := win.Submit(context.Background(), tui.SubmitRequest{
+		_, e := win.Submit(context.Background(), console.SubmitRequest{
 			Actor: "user",
 			Code:  `await require("gate").hold()`,
 		}, nil)
@@ -1143,7 +1145,7 @@ func TestVerify_I08(t *testing.T) {
 	}()
 	iWaitCh(t, winStarted, "window barrier entered")
 
-	_, winBusyErr := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `1 + 1`}, nil)
+	_, winBusyErr := win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: `1 + 1`}, nil)
 	close(winRelease)
 	if err := <-firstDone; err != nil {
 		t.Fatalf("window first turn failed: %v", err)

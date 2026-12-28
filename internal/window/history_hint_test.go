@@ -5,15 +5,15 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/host"
-	"github.com/klarkxy/doro/internal/tui"
 	"github.com/klarkxy/doro/mode"
 )
 
 func TestWindowHistoryHints(t *testing.T) {
 	submit := func(t *testing.T, w *Window, code string) PublicTurn {
 		t.Helper()
-		out, err := w.Submit(t.Context(), tui.SubmitRequest{Code: code}, nil)
+		out, err := w.Submit(t.Context(), console.SubmitRequest{Code: code}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

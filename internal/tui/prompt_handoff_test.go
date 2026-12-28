@@ -11,6 +11,8 @@ import (
 
 	"github.com/nyaosorg/go-readline-ny/keys"
 	"github.com/nyaosorg/go-ttyadapter/auto"
+
+	"github.com/klarkxy/doro/internal/console"
 )
 
 // Return from Consume only after the pending key has reached the old
@@ -20,7 +22,7 @@ type retryAnnouncement struct {
 	visible func()
 }
 
-func (c retryAnnouncement) Consume(ev WindowEvent) error {
+func (c retryAnnouncement) Consume(ev console.WindowEvent) error {
 	err := c.EventConsumer.Consume(ev)
 	if ev.AskPrompt != nil && ev.AskPrompt.Question == "retry?" {
 		c.visible()

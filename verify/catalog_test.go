@@ -776,7 +776,7 @@ func CanonicalCatalog68() []evidence.CatalogEntry {
 			ExistingTests: []string{
 				"internal/window:TestCommentSugarDoroAskAndResultBinding",
 				"internal/window:TestPureREPLModeNoModelCommentNoticeOnce",
-				"internal/tui:TestClassifyInput",
+				"internal/console:TestClassifyInput",
 			},
 			VerifyTests: []string{"TestVerify_T02"},
 		},
@@ -786,7 +786,7 @@ func CanonicalCatalog68() []evidence.CatalogEntry {
 			Title:  "Mixed JS + comment executes as ordinary JS and never calls Agent",
 			Layers: []evidence.Layer{evidence.LayerL0},
 			ExistingTests: []string{
-				"internal/tui:TestClassifyInput",
+				"internal/console:TestClassifyInput",
 				"internal/window:TestCommentSugarDoroAskAndResultBinding",
 			},
 			VerifyTests: []string{"TestVerify_T03"},

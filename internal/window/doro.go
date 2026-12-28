@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/llm"
-	"github.com/klarkxy/doro/internal/tui"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -551,12 +551,12 @@ func (d *DoroParticipant) Ask(ctx context.Context, question string) (any, error)
 			gotVal any
 			gotErr error
 		)
-		_, submitErr := d.win.Submit(ctx, tui.SubmitRequest{
+		_, submitErr := d.win.Submit(ctx, console.SubmitRequest{
 			Actor:      d.win.user.Name(),
 			Code:       fmt.Sprintf("await doro.ask(%s)", string(quoted)),
 			FloorDepth: 0,
-		}, func(ev tui.WindowEvent) error {
-			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil && ev.Actor == d.win.user.Name() && ev.FloorDepth == 0 {
+		}, func(ev console.WindowEvent) error {
+			if ev.Type == console.EventToolCallResult && ev.ToolResult != nil && ev.Actor == d.win.user.Name() && ev.FloorDepth == 0 {
 				if ev.ToolResult.IsError && ev.ToolResult.Error != nil {
 					gotErr = fmt.Errorf("%s", ev.ToolResult.Error.Message)
 				} else if ev.ToolResult.HasResult {
@@ -585,7 +585,7 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 	sess *mode.Session,
 	floorDepth int,
 	question string,
-	emit func(tui.WindowEvent) error,
+	emit func(console.WindowEvent) error,
 ) (string, error) {
 	d.mu.Lock()
 	model := d.model
@@ -721,7 +721,7 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 		if emit == nil {
 			return nil
 		}
-		we := tui.FromAgentEvent(d.name, floorDepth, ev)
+		we := console.FromAgentEvent(d.name, floorDepth, ev)
 		if ev.Type == agent.EventToolCallResult && ev.ToolResult != nil {
 			if seq, ok := runner.turnSeqForCall(ev.ToolResult.CallID); ok {
 				we.ShowIndex = int(seq)
@@ -904,7 +904,7 @@ func (r *windowFloorRunner) valueBoundForCall(callID string) bool {
 
 func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) (agent.ExecResult, error) {
 	sess := r.sess
-	if sess == nil || sess.Closed() {
+	if r.Closed() {
 		return agent.ExecResult{
 			Status:            agent.StatusCapabilityMissing,
 			SessionClosed:     true,
@@ -931,15 +931,9 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		}, fmt.Errorf("window: %s", msg)
 	}
 
-	prevCallID := r.win.setActiveToolCallID(req.CallID)
-	defer r.win.setActiveToolCallID(prevCallID)
-
 	execDone := make(chan struct{})
-	prevExecDone := r.win.setActiveExecDone(execDone)
-	defer func() {
-		r.win.setActiveExecDone(prevExecDone)
-		close(execDone)
-	}()
+	defer close(execDone)
+	ctx = context.WithValue(ctx, toolKey{}, toolOrigin{window: r.win.id, id: req.CallID, done: execDone})
 
 	seq := r.win.record.NextSeq()
 	res, err := sess.Submit(ctx, mode.Request{

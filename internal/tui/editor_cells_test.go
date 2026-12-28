@@ -11,6 +11,8 @@ import (
 	"github.com/nyaosorg/go-readline-ny/keys"
 	"github.com/nyaosorg/go-readline-ny/moji"
 	"github.com/nyaosorg/go-ttyadapter/auto"
+
+	"github.com/klarkxy/doro/internal/console"
 )
 
 func TestReadlineClippedWordCommands(t *testing.T) {
@@ -52,7 +54,7 @@ func TestReadlineClippedHighlightOffsets(t *testing.T) {
 		name, color string
 		highlight   []readline.Highlight
 	}{
-		{"default", DefaultTheme(true).Keyword, nil},
+		{"default", console.DefaultTheme(true).Keyword, nil},
 		{"custom", "\x1b[31m", []readline.Highlight{{Pattern: regexp.MustCompile("let"), Sequence: "\x1b[31m"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -100,7 +102,7 @@ func TestReadlineLongTabResize(t *testing.T) {
 			}{{8, "?   "}, {80, "<10FFFF>    "}} {
 				out.Reset()
 				p.resize(tc.width, 24)
-				if !strings.Contains(StripANSI(out.String()), tc.want) {
+				if !strings.Contains(console.StripANSI(out.String()), tc.want) {
 					t.Errorf("width %d: want %q in %q", tc.width, tc.want, out.String())
 				}
 			}
@@ -171,7 +173,7 @@ func TestReadlineLongTabReplay(t *testing.T) {
 			if err != nil || got != tc.want {
 				t.Fatalf("long tab replay: len=%d, err=%v", len(got), err)
 			}
-			if !strings.Contains(StripANSI(out.String()), tc.tail) || !strings.Contains(out.String(), DefaultTheme(true).Keyword+"let") {
+			if !strings.Contains(console.StripANSI(out.String()), tc.tail) || !strings.Contains(out.String(), console.DefaultTheme(true).Keyword+"let") {
 				t.Errorf("incorrect tab or highlight on repaint: %q", out.String())
 			}
 		})
@@ -215,7 +217,7 @@ func TestReadlineModifiedTabOutput(t *testing.T) {
 				p.resize(80, 24)
 				if strings.ContainsRune(out.String(), '\t') ||
 					!strings.Contains(out.String(), "   "+suffix) ||
-					!strings.Contains(out.String(), DefaultTheme(true).Keyword+"let") {
+					!strings.Contains(out.String(), console.DefaultTheme(true).Keyword+"let") {
 					t.Errorf("incorrect tab expansion or highlighting for %q: %q", suffix, out.String())
 				}
 			}
@@ -296,7 +298,7 @@ func TestReadlineTabFirstPaintAfterEdit(t *testing.T) {
 			if err != nil || got != tc.want {
 				t.Fatalf("got %q, err=%v, want %q", got, err, tc.want)
 			}
-			if want := ExpandTabs(tc.want, 4); !strings.HasPrefix(StripANSI(out.String()), want) {
+			if want := console.ExpandTabs(tc.want, 4); !strings.HasPrefix(console.StripANSI(out.String()), want) {
 				t.Errorf("first visible paint should start with %q: %q", want, out.String())
 			}
 		})

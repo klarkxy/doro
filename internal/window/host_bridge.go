@@ -47,6 +47,8 @@ type HostBridge struct {
 	win              *Window
 	sess             *mode.Session
 	vm               *bridgedHostVM
+	sessionID        string
+	generation       int
 	bootstrappedSess *mode.Session
 	mountedHasDoro   bool
 	mountedDoroName  string
@@ -453,6 +455,7 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 		}
 		b.mu.Lock()
 		b.sess = sess
+		b.sessionID, b.generation = spec.SessionID, spec.VMGeneration
 		b.vm = vm
 		if bootstrapped {
 			b.bootstrappedSess = sess
@@ -498,21 +501,10 @@ func (b *HostBridge) createDeferredSession(opts mode.Options, catalog windowCata
 			baseOnTurn(ev)
 		}
 	}
-	baseOnExit := opts.OnExit
-	opts.OnExit = func(code int) {
-		b.mu.RLock()
-		w := b.win
-		b.mu.RUnlock()
-		if w != nil {
-			w.recordExitRequest(code)
-		}
-		if baseOnExit != nil {
-			baseOnExit(code)
-		}
-	}
 	if !containsString(opts.ReentrantActors, b.humanActor) {
 		opts.ReentrantActors = append(append([]string(nil), opts.ReentrantActors...), b.humanActor)
 	}
+	bindSubmissionScope(&opts)
 	sess, err := mode.New(opts)
 	owner.sess = sess
 	return sess, err

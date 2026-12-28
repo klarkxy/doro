@@ -15,10 +15,12 @@ import (
 	"github.com/nyaosorg/go-readline-ny/simplehistory"
 	"github.com/nyaosorg/go-ttyadapter"
 	"golang.org/x/term"
+
+	"github.com/klarkxy/doro/internal/console"
 )
 
 // ErrInterrupted is returned by a LineEditor when the user presses Ctrl+C while editing.
-var ErrInterrupted = errors.New("tui: input interrupted")
+var ErrInterrupted = console.ErrInterrupted
 
 // LineEditor abstracts interactive line reading behind a narrow interface so
 // the TUI can use go-readline-ny on real terminals and an io.Reader fallback
@@ -71,7 +73,7 @@ type pendingKey struct {
 }
 
 // DefaultJSHighlights returns regex-based JS syntax highlight rules for go-readline-ny.
-func DefaultJSHighlights(theme Theme) []readline.Highlight {
+func DefaultJSHighlights(theme console.Theme) []readline.Highlight {
 	if !theme.Enabled {
 		return nil
 	}
@@ -95,7 +97,7 @@ func NewReadlineEditor(cfg ReadlineConfig) *ReadlineEditor {
 	bindWordCommands(ed)
 	ed.BindKey(keys.CtrlR, searchBackward)
 	if cfg.Color {
-		theme := DefaultTheme(true)
+		theme := console.DefaultTheme(true)
 		hl := cfg.Highlight
 		if len(hl) == 0 {
 			hl = DefaultJSHighlights(theme)

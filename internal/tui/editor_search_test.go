@@ -9,6 +9,8 @@ import (
 	"github.com/nyaosorg/go-readline-ny/keys"
 	"github.com/nyaosorg/go-readline-ny/moji"
 	"github.com/nyaosorg/go-ttyadapter/auto"
+
+	"github.com/klarkxy/doro/internal/console"
 )
 
 func TestReadlineSearchUsesFullMatch(t *testing.T) {
@@ -18,8 +20,8 @@ func TestReadlineSearchUsesFullMatch(t *testing.T) {
 	p.Width, p.Text = 20, []string{keys.CtrlR, "x", "y", keys.Enter, keys.Enter}
 	check := func(want string, limit int) {
 		t.Helper()
-		row := strings.TrimLeft(StripANSI(out.String()), "\r")
-		if !strings.HasSuffix(row, want) || DisplayWidth(row) > limit {
+		row := strings.TrimLeft(console.StripANSI(out.String()), "\r")
+		if !strings.HasSuffix(row, want) || console.DisplayWidth(row) > limit {
 			t.Errorf("want suffix %q in %d columns, got %q", want, limit, row)
 		}
 		out.Reset()

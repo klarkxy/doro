@@ -8,6 +8,8 @@ import (
 
 	"github.com/nyaosorg/go-readline-ny/keys"
 	"github.com/nyaosorg/go-ttyadapter/auto"
+
+	"github.com/klarkxy/doro/internal/console"
 )
 
 func TestInputModeBracketedPaste(t *testing.T) {
@@ -36,14 +38,14 @@ func TestInputModeBracketedPaste(t *testing.T) {
 			defer ui.Close()
 			code, cls, err := ui.readSubmission(t.Context(), 0)
 			if err != nil || ui.inputMode != aiInput || cls.CommentText != tc.want ||
-				ClassifyInput(code).Kind != InputCommentOnly || !slices.Equal(pilot.Text, next) {
+				console.ClassifyInput(code).Kind != console.InputCommentOnly || !slices.Equal(pilot.Text, next) {
 				t.Fatalf("mode %q, code %q, question %q, err %v, remaining %q", ui.inputMode, code, cls.CommentText, err, pilot.Text)
 			}
 			if ed.aiHistory.Len() != 1 || ed.aiHistory.At(0) != tc.want || len(ed.History()) != 0 {
 				t.Fatalf("AI history %d, JS history %q", ed.aiHistory.Len(), ed.History())
 			}
 			code, cls, err = ui.readSubmission(t.Context(), 0)
-			if err != nil || code != "42" || cls.Kind != InputCode || ui.inputMode != jsInput || len(pilot.Text) != 0 {
+			if err != nil || code != "42" || cls.Kind != console.InputCode || ui.inputMode != jsInput || len(pilot.Text) != 0 {
 				t.Fatalf("ordinary mode command: %q, %+v, %v, remaining %q", code, cls, err, pilot.Text)
 			}
 		})

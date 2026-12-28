@@ -93,7 +93,7 @@ type Window struct {
 
 	mu             sync.RWMutex
 	sessionID      string
-	activeModules  []string
+	activeCatalog  windowCatalog
 	vmGeneration   int
 	sess           *mode.Session
 	noModelNoticed bool
@@ -372,7 +372,7 @@ func (w *Window) initStandaloneSessionFrom(expected *mode.Session, incrementGen 
 		return mode.ErrBusy
 	}
 	w.sess = sess
-	w.activeModules = catalog.native
+	w.activeCatalog = catalog
 	w.sessionID = owner.sessionID
 	w.vmGeneration = owner.generation
 	if a := w.pendingAsync; a != nil && old != nil && a.resetFrom == old {

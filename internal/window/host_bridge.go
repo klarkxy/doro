@@ -53,7 +53,7 @@ type HostBridge struct {
 	mountedHasDoro   bool
 	mountedDoroName  string
 	mountedHasSave   bool
-	activeModules    []string
+	activeCatalog    windowCatalog
 }
 
 // NewHostBridge creates a HostBridge bound to key using baseOpts (with default
@@ -95,7 +95,7 @@ func (b *HostBridge) CurrentSession() *mode.Session {
 func (b *HostBridge) registeredModules() []string {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return slices.Clone(b.activeModules)
+	return slices.Clone(b.activeCatalog.native)
 }
 
 // CloseCurrentVMFor closes the bridge's currently attached bridgedHostVM ONLY
@@ -472,7 +472,7 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 			b.mountedDoroName = ""
 			b.mountedHasSave = false
 		}
-		b.activeModules = catalog.native
+		b.activeCatalog = catalog
 		b.mu.Unlock()
 
 		return vm, nil
@@ -537,7 +537,7 @@ func (v *bridgedHostVM) Close() error {
 			v.bridge.mountedHasDoro = false
 			v.bridge.mountedDoroName = ""
 			v.bridge.mountedHasSave = false
-			v.bridge.activeModules = nil
+			v.bridge.activeCatalog = windowCatalog{}
 		}
 		v.bridge.mu.Unlock()
 		sessErr := v.sess.Close()

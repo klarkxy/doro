@@ -36,9 +36,6 @@ func (w *Window) Submit(ctx context.Context, req console.SubmitRequest, emit fun
 	if classification.Kind == console.InputEmpty && strings.TrimSpace(req.Code) != "" {
 		classification = console.ClassifyInput(req.Code)
 	}
-	if classification.Kind == console.InputEmpty {
-		return console.SubmitOutcome{}, nil
-	}
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -60,6 +57,9 @@ func (w *Window) Submit(ctx context.Context, req console.SubmitRequest, emit fun
 			out.SessionClosed = out.SessionClosed || current == nil || current.Closed()
 		}
 	}()
+	if classification.Kind == console.InputEmpty {
+		return console.SubmitOutcome{}, nil
+	}
 	runCtx = context.WithValue(runCtx, submissionKey{}, id)
 	runCtx = context.WithValue(runCtx, toolKey{}, toolOrigin{})
 	runCtx = context.WithValue(runCtx, agentInterruptKey{window: w.id}, nil)

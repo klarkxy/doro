@@ -69,12 +69,15 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		var emit func(console.WindowEvent) error
 		if submission.Number != 0 {
 			w.activeMu.RLock()
-			if w.activeSubmitID == submission.Number {
+			if w.activeSubmitID == submission.Number && !w.activeExitRequested {
 				cancel, emit = w.activeCancel, w.activeEmit
 			} else {
 				// A direct Session.Submit can use context.WithoutCancel on a
 				// prior prompt. Its fresh floor must not inherit that routing.
 				submission.Number = 0
+				if w.activeExitRequested {
+					tool = toolOrigin{}
+				}
 			}
 			w.activeMu.RUnlock()
 		}
@@ -284,10 +287,10 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		for _, turn := range batch {
 			w.record.Append(turn)
 		}
-		if !valid() {
-			return nil, context.Canceled
-		}
-		if emit != nil && valid() {
+		// A tool can expire while the top-level submission and observer
+		// remain live. Deliver completed data to that observer only; the
+		// subscription itself revokes delivery on return or detach.
+		if emit != nil {
 			turnIdx := 0
 			if valueBound {
 				turnIdx = int(res.TurnSeq)
@@ -322,7 +325,7 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		}
 
 		if len(batch) > 1 {
-			if emit != nil && valid() {
+			if emit != nil {
 				_ = emit(console.WindowEvent{
 					Type:       console.EventBackgroundLogs,
 					Actor:      u.Name(),
@@ -336,6 +339,9 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 			}
 		}
 
+		if !valid() {
+			return nil, context.Canceled
+		}
 		if subErr != nil {
 			return nil, subErr
 		}

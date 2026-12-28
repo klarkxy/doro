@@ -202,10 +202,24 @@ func TestBinarySecretRedactionJSONPrecisionUTF8BoundaryAndWideCSV(t *testing.T) 
 		t.Fatalf("wide CSV dropped extra cells: %+v err=%v", csvDoc, err)
 	}
 
-	// 5. Large line-count file under 512 KiB is clipped to MaxRenderLines.
+	// 5. Large line-count file under 512 KiB is clipped to MaxRenderLines, while exact MaxRenderLines + LF is NOT clipped.
 	writeTestFile(t, filepath.Join(ws, "manylines.txt"), []byte(strings.Repeat("0\n", MaxRenderLines+500)))
 	manyDoc, err := LoadFile(ws, "manylines.txt", nil)
 	if err != nil || !manyDoc.TruncatedText || manyDoc.TotalLines <= MaxRenderLines {
 		t.Fatalf("expected clipped render text: truncated=%v total=%d", manyDoc.TruncatedText, manyDoc.TotalLines)
+	}
+	exact400 := strings.Repeat("a\n", MaxRenderLines)
+	writeTestFile(t, filepath.Join(ws, "exact400.txt"), []byte(exact400))
+	exactDoc, err := LoadFile(ws, "exact400.txt", nil)
+	if err != nil || exactDoc.TruncatedText || exactDoc.TotalLines != MaxRenderLines || !strings.HasSuffix(exactDoc.Text, "\n") {
+		t.Fatalf("exact 400 lines with trailing LF misclassified: truncated=%v total=%d suffix=%v", exactDoc.TruncatedText, exactDoc.TotalLines, strings.HasSuffix(exactDoc.Text, "\n"))
+	}
+
+	// 6. Deeply nested JSON does not blow up memory via json.Indent.
+	deepJSON := strings.Repeat("[", 200) + "1" + strings.Repeat("]", 200)
+	writeTestFile(t, filepath.Join(ws, "deep.json"), []byte(deepJSON))
+	deepDoc, err := LoadFile(ws, "deep.json", nil)
+	if err != nil || deepDoc.ParseError != "" || deepDoc.Text != deepJSON {
+		t.Fatalf("deeply nested JSON mishandled: err=%v parseErr=%q len=%d", err, deepDoc.ParseError, len(deepDoc.Text))
 	}
 }

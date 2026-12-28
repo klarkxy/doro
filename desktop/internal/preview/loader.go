@@ -107,9 +107,10 @@ type Document struct {
 
 // DirListing holds one bounded directory listing inside the authorized workspace.
 type DirListing struct {
-	RelDir    string
-	Entries   []DirEntry
-	Truncated bool
+	RelDir        string
+	Entries       []DirEntry
+	Truncated     bool
+	ScanTruncated bool
 }
 
 // ListDir enumerates entries inside relDir under rootDir while strictly filtering out
@@ -141,7 +142,7 @@ func ListDir(rootDir, relDir string) (*DirListing, error) {
 	out := &DirListing{RelDir: relSlash}
 	if len(rawEntries) > MaxDirScanWindow {
 		rawEntries = rawEntries[:MaxDirScanWindow]
-		out.Truncated = true
+		out.ScanTruncated = true
 	}
 
 	for _, de := range rawEntries {
@@ -308,10 +309,14 @@ func LoadFile(rootDir, target string, redact func(string) string) (*Document, er
 			setClippedText(doc, redactedText)
 			doc.ParseError = applyRedact(redact, "JSON 解析失败："+err.Error())
 		} else {
-			// Indent original JSON bytes directly so large integers and precision are preserved verbatim.
-			var pretty bytes.Buffer
-			if err := json.Indent(&pretty, []byte(rawText), "", "  "); err == nil {
-				setClippedText(doc, applyRedact(redact, pretty.String()))
+			// Guard against deeply nested JSON causing huge indent expansion before clipping.
+			if len(rawText) <= MaxRenderBytes*4 && jsonNestingDepth(rawText) <= 64 {
+				var pretty bytes.Buffer
+				if err := json.Indent(&pretty, []byte(rawText), "", "  "); err == nil {
+					setClippedText(doc, applyRedact(redact, pretty.String()))
+				} else {
+					setClippedText(doc, redactedText)
+				}
 			} else {
 				setClippedText(doc, redactedText)
 			}
@@ -419,7 +424,9 @@ func setClippedText(doc *Document, text string) {
 		doc.TruncatedText = false
 		return
 	}
-	lines := strings.Split(text, "\n")
+	hasTrailingLF := strings.HasSuffix(text, "\n")
+	trimmed := strings.TrimSuffix(text, "\n")
+	lines := strings.Split(trimmed, "\n")
 	doc.TotalLines = len(lines)
 	truncated := false
 	if len(lines) > MaxRenderLines {
@@ -427,12 +434,48 @@ func setClippedText(doc *Document, text string) {
 		truncated = true
 	}
 	clipped := strings.Join(lines, "\n")
+	if hasTrailingLF && !truncated {
+		clipped += "\n"
+	}
 	if len(clipped) > MaxRenderBytes {
 		clipped = clipUTF8Bytes(clipped, MaxRenderBytes)
 		truncated = true
 	}
 	doc.Text = clipped
 	doc.TruncatedText = truncated
+}
+
+func jsonNestingDepth(s string) int {
+	depth, maxDepth := 0, 0
+	inString := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inString {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case '{', '[':
+			depth++
+			if depth > maxDepth {
+				maxDepth = depth
+			}
+		case '}', ']':
+			if depth > 0 {
+				depth--
+			}
+		}
+	}
+	return maxDepth
 }
 
 func clipUTF8Bytes(s string, maxBytes int) string {

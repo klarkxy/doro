@@ -18,14 +18,16 @@ import (
 )
 
 type sheetPreview struct {
-	relDir    string
-	inputPath *ui.Signal[string]
-	doc       *preview.Document
-	errText   string
-	errPath   string
-	freshness preview.Freshness
-	showRaw   *ui.Signal[bool]
-	notice    string
+	relDir      string
+	inputPath   *ui.Signal[string]
+	doc         *preview.Document
+	lastRoot    string
+	lastRawPath string
+	errText     string
+	errPath     string
+	freshness   preview.Freshness
+	showRaw     *ui.Signal[bool]
+	notice      string
 
 	// Cached directory listing so unrelated preview state updates (pin, error, notice)
 	// do not repeatedly re-scan the filesystem.
@@ -147,6 +149,9 @@ func (a *workspace) openPreview() {
 		a.toggleRight()
 		return
 	}
+	if st := a.previewState(a.active()); st != nil {
+		st.invalidateDirCache()
+	}
 	a.openPanel(a.preview.panel)
 }
 
@@ -170,6 +175,8 @@ func (a *workspace) openPreviewPath(p *sheet, target string) {
 		return
 	}
 	st.doc = doc
+	st.lastRoot = doc.RootDir
+	st.lastRawPath = doc.RawRelPath
 	st.errText = ""
 	st.errPath = ""
 	st.freshness = preview.Fresh
@@ -204,6 +211,26 @@ func (a *workspace) refreshPreview(p *sheet) {
 	}
 	st.invalidateDirCache()
 	if st.doc == nil {
+		if st.lastRawPath != "" {
+			root := st.lastRoot
+			if root == "" {
+				root = a.previewRoot(p)
+			}
+			doc, err := preview.LoadFile(root, st.lastRawPath, p.redact)
+			if err != nil {
+				st.errPath = redactPreviewText(p, st.lastRawPath)
+				st.errText = redactPreviewText(p, preview.HumanMessage(err))
+				a.preview.bump()
+				return
+			}
+			st.doc = doc
+			st.errText = ""
+			st.errPath = ""
+			st.freshness = preview.Fresh
+			st.notice = "已从磁盘重新加载最新内容"
+			a.preview.bump()
+			return
+		}
 		if target := strings.TrimSpace(st.inputPath.Peek()); target != "" {
 			a.openPreviewPath(p, target)
 			return
@@ -244,11 +271,13 @@ func (a *workspace) refreshPreview(p *sheet) {
 		return
 	}
 	st.doc = doc
+	st.lastRoot = doc.RootDir
+	st.lastRawPath = doc.RawRelPath
 	st.errText = ""
 	st.errPath = ""
 	st.freshness = preview.Fresh
 	st.notice = "已从磁盘重新加载最新内容"
-	if a.preview.pinnedOwner == p.id && a.preview.pinnedDoc != nil && a.preview.pinnedDoc.ID == doc.ID {
+	if a.preview.pinnedOwner == p.id && a.preview.pinnedDoc != nil && (a.preview.pinnedDoc.ID == doc.ID || a.preview.pinnedDoc.ID == oldID) {
 		a.preview.pinnedDoc = doc
 		a.preview.pinnedErr = ""
 	}
@@ -261,6 +290,8 @@ func (a *workspace) clearPreview(p *sheet) {
 		return
 	}
 	st.doc = nil
+	st.lastRoot = ""
+	st.lastRawPath = ""
 	st.errText = ""
 	st.errPath = ""
 	st.notice = ""
@@ -576,10 +607,10 @@ func (a *workspace) previewDocumentCard(p *sheet, st *sheetPreview, doc *preview
 			action("trash-2", "清空预览", "清空", func() { a.clearPreview(p) })
 		})
 
-		// Disk modification / VM reset staleness notice.
+		// Disk modification / VM reset staleness notice (only for matching active document).
 		if resultExpired {
 			ui.Text("执行环境已关闭或重置，该结果快照已过期，请清空或重新执行。").Style(s.FontSize(12), s.TextColor(ink), s.Background(surface), s.Radius(6), s.Padding(8))
-		} else {
+		} else if doc.Kind != preview.KindResult && st.doc != nil && st.doc.ID == doc.ID {
 			switch st.freshness {
 			case preview.Changed:
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Background(surface), s.Radius(6), s.Padding(8)).Children(func() {
@@ -615,9 +646,11 @@ func (a *workspace) previewDocumentCard(p *sheet, st *sheetPreview, doc *preview
 			})
 		}
 
-		if doc.TruncatedText && (doc.Kind != preview.KindTable || st.showRaw.Peek()) {
+		ui.Show(func() bool {
+			return doc.TruncatedText && (doc.Kind != preview.KindTable || doc.Table == nil || st.showRaw.Get())
+		}, func() {
 			kit.Muted(fmt.Sprintf("为保持界面流畅，已展示前 %d 行 / %s（共 %d 行）。", preview.MaxRenderLines, preview.FormatBytes(preview.MaxRenderBytes), doc.TotalLines)).Style(s.FontSize(11))
-		}
+		})
 
 		if !resultExpired {
 			a.renderPreviewBody(doc, st)
@@ -741,7 +774,11 @@ func (a *workspace) previewBrowserSection(p *sheet, st *sheetPreview) {
 		return
 	}
 	if len(listing.Entries) == 0 {
-		ui.Text("当前目录没有可预览的文件。").Style(muted, s.FontSize(12))
+		if listing.ScanTruncated {
+			ui.Text("当前目录条目过多，首轮扫描窗口内未找到可预览文件，请直接在上方输入相对路径打开。").Style(muted, s.FontSize(12))
+		} else {
+			ui.Text("当前目录没有可预览的文件。").Style(muted, s.FontSize(12))
+		}
 		return
 	}
 	ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
@@ -776,7 +813,9 @@ func (a *workspace) previewBrowserSection(p *sheet, st *sheetPreview) {
 			})
 		}
 		if listing.Truncated {
-			kit.Muted(fmt.Sprintf("仅展示前 %d 项", preview.MaxDirEntries)).Style(s.FontSize(11))
+			kit.Muted(fmt.Sprintf("仅展示前 %d 项，其他文件可在上方输入路径打开。", preview.MaxDirEntries)).Style(s.FontSize(11))
+		} else if listing.ScanTruncated {
+			kit.Muted(fmt.Sprintf("目录较大，已扫描前 %d 项，其他文件可在上方输入路径打开。", preview.MaxDirScanWindow)).Style(s.FontSize(11))
 		}
 	})
 }
@@ -791,7 +830,9 @@ func (a *workspace) previewRecentResultsSection(p *sheet) {
 		for _, res := range snap.Results[:min(len(snap.Results), 8)] {
 			item := res
 			desc := redactPreviewText(p, item.Description)
-			b := kit.Press(ui.ButtonBase().KeepFocus().Label("预览结果 "+item.Name).OnClick(func() {
+			b := kit.Press(ui.ButtonBase().KeepFocus().Label("预览结果 "+item.Name).Disabled(func() bool {
+				return p.run.Get() != nil || p.ended.Get() || !p.live.Get()
+			}).OnClick(func() {
 				if a.closed.Load() || a.active() != p || !p.live.Peek() || !p.matches(snap) {
 					return
 				}

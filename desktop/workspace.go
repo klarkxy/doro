@@ -574,7 +574,7 @@ func (s *sheet) consume(ev console.WindowEvent) {
 				s.stream.live.Set(end.FinalText)
 			}
 			if s.stream == nil && end.FinalText != "" {
-				if strings.Contains(end.FinalText, "deepui") {
+				if hasDeepFence(end.FinalText) {
 					s.number++
 					s.beforeBusy(&row{id: s.number, kind: "markdown", caption: "doro", filter: s.redact, live: ui.NewSignal(end.FinalText), done: ui.NewSignal(true)})
 				} else {

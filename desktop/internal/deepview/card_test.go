@@ -63,3 +63,14 @@ func TestNoScriptNoUnboundedExpansion(t *testing.T) {
 		}
 	}
 }
+func TestDeepViewAmbiguousFieldsAndRounding(t *testing.T) {
+	for _, src := range []string{`{"view":{"type":"metric","label":"a","value":42},"view":{"type":"metric","label":"b"}}`, `{"view":{"type":"metric","label":"A","value":2,"Value":99}}`, `root=Metric("X",12,{Value:99})`} {
+		if _, err := Parse(src); err == nil {
+			t.Fatal("ambiguous keys", src)
+		}
+	}
+	card, err := Parse("root = Metric('结果',round(0.49999999999999994))")
+	if err != nil || card.View.Value != float64(0) {
+		t.Fatal("rounding", card, err)
+	}
+}

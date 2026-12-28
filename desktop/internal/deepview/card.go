@@ -91,7 +91,11 @@ func decode(raw []byte) (*Card, error) {
 	// Bound nesting before decoding into a recursive Go type. In particular,
 	// do not let an invalid stream make the JSON decoder allocate deep trees.
 	dec := json.NewDecoder(bytes.NewReader(raw))
-	depth := 0
+	type frame struct {
+		keys    map[string]bool
+		wantKey bool
+	}
+	var stack []frame
 	for {
 		t, err := dec.Token()
 		if err == io.EOF {
@@ -103,15 +107,35 @@ func decode(raw []byte) (*Card, error) {
 		if err != nil {
 			return nil, errUnsupported
 		}
-		if p, ok := t.(json.Delim); ok {
-			if p == '{' || p == '[' {
-				depth++
-			} else {
-				depth--
+		p, _ := t.(json.Delim)
+		if p == '}' || p == ']' {
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		if len(stack) > 0 {
+			parent := &stack[len(stack)-1]
+			if parent.keys != nil {
+				if parent.wantKey {
+					key, ok := t.(string)
+					canonical := strings.ToLower(key)
+					// encoding/json folds case and merges repeated objects.
+					// Reject aliases before decoding into typed fields.
+					if !ok || parent.keys[canonical] || strings.IndexFunc(key, func(r rune) bool { return r > 127 }) >= 0 {
+						return nil, errUnsupported
+					}
+					parent.keys[canonical] = true
+				}
+				parent.wantKey = !parent.wantKey
 			}
-			if depth > 24 {
-				return nil, errUnsupported
-			}
+		}
+		switch p {
+		case '{':
+			stack = append(stack, frame{keys: map[string]bool{}, wantKey: true})
+		case '[':
+			stack = append(stack, frame{})
+		}
+		if len(stack) > 24 {
+			return nil, errUnsupported
 		}
 	}
 	var card Card
@@ -275,9 +299,10 @@ func Text(v any) string {
 // Markdown is a readable, copyable alternative to the visual table.
 func (n Node) Markdown() string {
 	var b strings.Builder
+	escape := strings.NewReplacer("\\", "\\\\", "|", "\\|", "*", "\\*", "_", "\\_", "`", "\\`", "~", "\\~", "[", "\\[", "]", "\\]", "<", "&lt;", ">", "&gt;", "&", "&amp;")
 	cell := func(v string) {
 		b.WriteString(" ")
-		b.WriteString(strings.NewReplacer("\\", "\\\\", "|", "\\|").Replace(v))
+		b.WriteString(escape.Replace(v))
 		b.WriteString(" |")
 	}
 	b.WriteString("|")

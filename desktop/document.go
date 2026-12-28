@@ -64,7 +64,7 @@ func (a *workspace) line(p *sheet, r *row) {
 		}).Style(s.Width(90), s.Shrink(0), s.Font(mono), s.FontSize(14), s.LineHeight(1.6), s.FontWeight(s.Semibold), s.TextColor(color), s.TextAlign(s.End))
 		if r.card != nil {
 			ui.Column().Style(s.MinWidth(0), s.Grow(1)).Children(func() {
-				a.drawCard(p, r.card, r.display(p))
+				a.drawCard(p, r.card, func() string { return r.display(p) })
 			})
 		} else {
 			text := ui.Text(func() string { return strings.ReplaceAll(r.display(p), "\x1b", "\\x1b") }).Style(s.Grow(1), s.MinWidth(0), s.Font(mono), s.LineHeight(1.5), s.FontSize(func() float32 { return float32(a.font.Get()) }))

@@ -22,6 +22,7 @@ type cardView struct {
 	card     *deepview.Card
 	src      string
 	raw      *ui.Signal[bool]
+	redact   func(string) string
 	controls map[*deepview.Node]*cardControls
 }
 
@@ -29,6 +30,7 @@ type cardControls struct {
 	tabular *ui.Signal[bool]
 	point   *ui.Signal[int]
 	sort    *ui.Signal[ui.SortOrder]
+	layout  *ui.Signal[ui.TableLayout]
 }
 
 func newCard(c *deepview.Card, src string) *cardView {
@@ -39,7 +41,7 @@ func (v *cardView) state(n *deepview.Node) *cardControls {
 	if st := v.controls[n]; st != nil {
 		return st
 	}
-	st := &cardControls{tabular: ui.NewSignal(false), point: ui.NewSignal(-1), sort: ui.NewSignal(ui.SortOrder{})}
+	st := &cardControls{tabular: ui.NewSignal(false), point: ui.NewSignal(-1), sort: ui.NewSignal(ui.SortOrder{}), layout: ui.NewSignalFunc(ui.TableLayout{}, ui.TableLayout.Equal)}
 	v.controls[n] = st
 	return st
 }
@@ -49,41 +51,75 @@ func (p *sheet) resultCard(v any) *cardView {
 	if err != nil || !c.Visible(p.redact) {
 		return nil
 	}
-	return newCard(c, "")
+	view := newCard(c, "")
+	view.redact = p.redact
+	return view
 }
 
-// Require an actual closing fence. Markdown can finalize a still-open
-// block at end-of-stream, including after an interrupted response.
-func closedFence(text string, line int) bool {
-	if line <= 0 {
-		return false
+func fenceStart(s string) string {
+	trim := strings.TrimLeft(s, " \t>")
+	if !strings.HasPrefix(trim, "```") && !strings.HasPrefix(trim, "~~~") {
+		return ""
 	}
-	var fence string
+	n := len(trim) - len(strings.TrimLeft(trim, trim[:1]))
+	if strings.TrimSpace(trim[n:]) != "deepui" {
+		return ""
+	}
+	return trim[:n]
+}
+
+func hasDeepFence(text string) bool {
 	for s := range strings.SplitSeq(text, "\n") {
-		line--
-		if line > 0 {
-			continue
-		}
-		trim := strings.TrimSpace(s)
-		if line == 0 {
-			if !strings.HasPrefix(trim, "```") && !strings.HasPrefix(trim, "~~~") {
-				return false
-			}
-			length := len(trim) - len(strings.TrimLeft(trim, trim[:1]))
-			fence = trim[:length]
-			continue
-		}
-		if strings.HasPrefix(trim, fence) && strings.Trim(trim, fence[:1]) == "" {
+		if fenceStart(s) != "" {
 			return true
 		}
 	}
 	return false
 }
 
+// Identify a block by its ordinal, so adding introductory prose to the
+// final response doesn't reset the reader's point selection. The closing
+// delimiter must be immediately after the lines consumed by this block.
+func fenceSlot(text string, line int, code string) int {
+	if line <= 0 {
+		return 0
+	}
+	remaining := strings.Count(code, "\n")
+	if code != "" && !strings.HasSuffix(code, "\n") {
+		remaining++
+	}
+	var marker string
+	ordinal := 0
+	for s := range strings.SplitSeq(text, "\n") {
+		line--
+		if line >= 0 {
+			marker = fenceStart(s)
+			if marker != "" {
+				ordinal++
+			}
+			if line == 0 && marker == "" {
+				return 0
+			}
+			continue
+		}
+		if remaining > 0 {
+			remaining--
+			continue
+		}
+		trim := strings.TrimSpace(strings.TrimLeft(s, " \t>"))
+		if strings.HasPrefix(trim, marker) && strings.Trim(trim, marker[:1]) == "" {
+			return ordinal
+		}
+		return 0
+	}
+	return 0
+}
+
 func (a *workspace) deepFence(p *sheet, r *row, b *markdown.CodeBlockView) {
 	type phase struct {
-		code            string
-		waiting, closed bool
+		code    string
+		waiting bool
+		slot    int
 	}
 	ui.DynamicOn(func() phase {
 		// Do not reparse a growing incomplete expression on every token.
@@ -94,7 +130,7 @@ func (a *workspace) deepFence(p *sheet, r *row, b *markdown.CodeBlockView) {
 		if len(src) > deepview.MaxBytes {
 			return phase{}
 		}
-		return phase{code: src, closed: closedFence(r.live.Get(), b.SourceLine())}
+		return phase{code: src, slot: fenceSlot(r.live.Peek(), b.SourceLine(), src)}
 	}, func(state phase) {
 		if state.waiting {
 			ui.Row().Style(s.Padding(15), s.Background(side), s.Gap(8), s.Radius(8)).Children(func() {
@@ -102,11 +138,11 @@ func (a *workspace) deepFence(p *sheet, r *row, b *markdown.CodeBlockView) {
 			})
 			return
 		}
-		if !state.closed {
+		if state.slot == 0 {
 			markdown.DefaultCodeBlock(b)
 			return
 		}
-		line := b.SourceLine()
+		line := state.slot
 		if r.cards == nil {
 			r.cards = map[int]*cardView{}
 		}
@@ -118,13 +154,14 @@ func (a *workspace) deepFence(p *sheet, r *row, b *markdown.CodeBlockView) {
 				return
 			}
 			v = newCard(card, state.code)
+			v.redact = r.filter
 			r.cards[line] = v
 		}
-		a.drawCard(p, v, state.code)
+		a.drawCard(p, v, func() string { return state.code })
 	})
 }
 
-func (a *workspace) drawCard(p *sheet, v *cardView, source string) {
+func (a *workspace) drawCard(p *sheet, v *cardView, source func() string) {
 	ui.Column().Style(s.Width(s.Fill), s.MinWidth(0), s.Padding(14), s.Background(side), s.Gap(12), s.Radius(10)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
 			ui.Text(v.card.Title).Style(s.Grow(1), s.MinWidth(0), s.FontWeight(s.Semibold), s.FontSize(16)).Selectable()
@@ -186,7 +223,7 @@ func (a *workspace) drawNode(p *sheet, v *cardView, n *deepview.Node) {
 			})
 		})
 	case "table":
-		a.cardTable(v.card.Title, *n, v.state(n))
+		a.cardTable(v, *n, v.state(n))
 	case "chart":
 		a.cardChart(p, v, n)
 	default:
@@ -210,7 +247,7 @@ func (a *workspace) cardChart(p *sheet, v *cardView, n *deepview.Node) {
 			ui.Text(func() string {
 				i := st.point.Get()
 				if i >= 0 && i < len(n.Categories) {
-					return pointText(n, i)
+					return v.safe(pointText(n, i))
 				}
 				return fmt.Sprintf("%d 个分类 · %d 组数据", len(n.Categories), len(n.Series))
 			}).Style(s.Grow(1), s.MinWidth(0), s.FontSize(13), s.TextColor(quiet))
@@ -221,7 +258,7 @@ func (a *workspace) cardChart(p *sheet, v *cardView, n *deepview.Node) {
 			action("braces", label, label, func() { flip(st.tabular) }).KeepFocus()
 		})
 		if table {
-			a.cardTable(v.card.Title, n.Table(), st)
+			a.cardTable(v, n.Table(), st)
 			return
 		}
 		label := v.card.Title
@@ -237,10 +274,10 @@ func (a *workspace) cardChart(p *sheet, v *cardView, n *deepview.Node) {
 			opts.Format = "%g " + strings.ReplaceAll(n.Unit, "%", "%%")
 		}
 		ui.Column().Style(s.Width(s.Fill), s.MinWidth(0), s.Background(surface), s.Radius(7), s.Padding(10)).Children(func() {
-			switch n.Kind {
-			case "bar":
+			switch {
+			case n.Kind == "bar" || len(n.Categories) == 1:
 				chart.GroupedBars(label, n.Categories, ss, st.point, opts).Style(s.Width(s.Fill))
-			case "area":
+			case n.Kind == "area":
 				chart.Area(label, n.Categories, ss, st.point, opts).Style(s.Width(s.Fill))
 			default:
 				chart.Line(label, n.Categories, ss, st.point, opts).Style(s.Width(s.Fill))
@@ -265,12 +302,25 @@ func (a *workspace) cardChart(p *sheet, v *cardView, n *deepview.Node) {
 				action("pencil-line", "追问数据点", "追问这个点", func() {
 					i := st.point.Peek()
 					if i >= 0 && i < len(n.Categories) {
-						a.askAboutPoint(p, v.card.Title, pointText(n, i))
+						title := v.card.Title
+						if n.Label != "" && n.Label != title {
+							title += " · " + n.Label
+						} else if n.ID != "" {
+							title += " · " + n.ID
+						}
+						a.askAboutPoint(p, v.safe("请分析图表《"+title+"》中的数据点「"+pointText(n, i)+"」。"))
 					}
 				}).KeepFocus().Disabled(func() bool { return st.point.Get() < 0 || p.run.Get() != nil || p.ended.Get() })
 			}
 		})
 	})
+}
+
+func (v *cardView) safe(text string) string {
+	if v.redact != nil && v.redact(text) != text {
+		return "内容已隐藏"
+	}
+	return text
 }
 
 func pointText(n *deepview.Node, i int) string {
@@ -282,7 +332,7 @@ func pointText(n *deepview.Node, i int) string {
 }
 
 // Follow-up is an editable draft. Never submit code or a model request.
-func (a *workspace) askAboutPoint(p *sheet, title, point string) {
+func (a *workspace) askAboutPoint(p *sheet, question string) {
 	if a.closed.Load() || a.active() != p || p.run.Peek() != nil || p.ended.Peek() || p.win.Doro() == nil {
 		return
 	}
@@ -296,10 +346,13 @@ func (a *workspace) askAboutPoint(p *sheet, title, point string) {
 		return
 	}
 	text := p.draft.String()
+	if p.pos < len(p.history) && text == p.history[p.pos] {
+		text = p.saved
+	}
 	if text != "" {
 		text += "\n"
 	}
-	p.draft.Set(text + "请分析图表《" + title + "》中的数据点「" + point + "」。")
+	p.draft.Set(text + question)
 	if st := p.editors[p.draft]; st != nil {
 		st.Select(p.draft.Len(), p.draft.Len())
 	}
@@ -338,13 +391,14 @@ func sortedRows(n deepview.Node, order ui.SortOrder) []int {
 	return indices
 }
 
-func (a *workspace) cardTable(label string, n deepview.Node, st *cardControls) {
+func (a *workspace) cardTable(v *cardView, n deepview.Node, st *cardControls) {
+	label := v.card.Title
 	cols := make([]ui.TableColumn, len(n.Columns))
 	for j, c := range n.Columns {
 		cols[j] = ui.TableColumn{ID: c.Key, Title: c.Label, MinWidth: 96, Sortable: n.Sortable}
 	}
 	items := func() []int { return sortedRows(n, st.sort.Get()) }
-	opts := data.DataTableOptions[int]{Height: float32(50 + min(7, len(n.Rows))*36), Empty: "没有数据"}
+	opts := data.DataTableOptions[int]{Height: float32(50 + min(7, len(n.Rows))*36), Empty: "没有数据", Layout: st.layout}
 	if n.Sortable {
 		opts.Sort = st.sort
 	}
@@ -355,12 +409,8 @@ func (a *workspace) cardTable(label string, n deepview.Node, st *cardControls) {
 		kit.Muted(fmt.Sprintf("%d 行", len(n.Rows))).Style(s.FontSize(12))
 		ui.Spacer()
 		action("copy", "复制为 Markdown 表格", "复制表格", func() {
-			out := n
-			out.Rows = make([][]any, 0, len(n.Rows))
-			for _, i := range sortedRows(n, st.sort.Peek()) {
-				out.Rows = append(out.Rows, n.Rows[i])
-			}
-			a.c.WriteClipboard(out.Markdown())
+			out := tableText(n, st.sort.Peek(), st.layout.Peek())
+			a.c.WriteClipboard(v.safe(out))
 		}).KeepFocus()
 	})
 }
@@ -368,3 +418,32 @@ func (a *workspace) cardTable(label string, n deepview.Node, st *cardControls) {
 // The desktop advertises an output convention, not another tool. Models can
 // build a card from existing JS bindings inside their normal approved turn.
 const viewPrompt = `The doro desktop renders optional native Deep View cards. When asked for a plot or table from window data, use the existing run_code tool and return a plain JS expression, for example ({deepui:{title:"Trend",view:{type:"chart",kind:"line",categories:days,series:[{name:"Visits",values:visits}]}}}). Use existing arrays, not a transcript of the data. Chart kinds: line, area, bar. Tables: {type:"table",columns:[{key:"x",label:"Day"}],rows:[[1],[2]],sortable:true}. Metrics: {type:"metric",label:"Total",value:42}. For a short illustrative card in prose use a fenced deepui block containing one statement per line, e.g. root = Chart("bar",["A","B"],[Series("Count",[3,4])]). No HTML or scripts in cards. Keep ordinary answers in text; don't repeat a rendered card.`
+
+// Preserve the user's visible order without mutating the source snapshot.
+func tableText(n deepview.Node, sort ui.SortOrder, layout ui.TableLayout) string {
+	out := deepview.Node{Type: "table"}
+	order := make([]int, 0, len(n.Columns))
+	for _, id := range layout.Order {
+		for j, col := range n.Columns {
+			if col.Key == id && !slices.Contains(order, j) {
+				order = append(order, j)
+			}
+		}
+	}
+	for j := range n.Columns {
+		if !slices.Contains(order, j) {
+			order = append(order, j)
+		}
+	}
+	for _, j := range order {
+		out.Columns = append(out.Columns, n.Columns[j])
+	}
+	for _, i := range sortedRows(n, sort) {
+		row := make([]any, len(order))
+		for k, j := range order {
+			row[k] = n.Rows[i][j]
+		}
+		out.Rows = append(out.Rows, row)
+	}
+	return out.Markdown()
+}

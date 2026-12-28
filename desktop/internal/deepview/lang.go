@@ -262,7 +262,13 @@ func formula(fn string, args []any) (any, bool) {
 			case "abs":
 				result = math.Abs(x)
 			case "round":
-				result = math.Floor(x + 0.5)
+				result = math.Floor(x)
+				if x-result >= 0.5 {
+					result++
+				}
+				if result == 0 {
+					result = math.Copysign(0, x)
+				}
 			case "ceil":
 				result = math.Ceil(x)
 			case "floor":

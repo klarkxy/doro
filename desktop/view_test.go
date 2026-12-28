@@ -251,3 +251,45 @@ func runPlotFlow(t *testing.T, model string, client llm.Client) {
 	}
 	t.Log("Rendered approved chart from existing arrays, prepared a point follow-up and reused the same data in JS")
 }
+func TestDeepViewReview(t *testing.T) {
+	const src = "root=Text(42)\n"
+	if hasDeepFence("## deepui 说明") || !hasDeepFence("> ~~~deepui\n> root=Text(42)\n> ~~~") {
+		t.Fatal("wrong markdown detection")
+	}
+	if fenceSlot("> ~~~deepui\n> root=Text(42)\n> ~~~", 1, src) != 1 || fenceSlot("- card\n\n  ~~~deepui\n  root=Text(42)\nprose\n~~~js\n2\n~~~", 3, src) != 0 {
+		t.Fatal("mismatched closing fence")
+	}
+	if fenceSlot("简介\n\n```deepui\nroot=Text(42)\n```\n", 3, src) != 1 {
+		t.Fatal("unstable slot")
+	}
+	card, err := deepview.Parse(`root=Chart("line",["A"],[Series("N",[1234])],"5678")`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := newCard(card, "")
+	v.redact = strings.NewReplacer("12345678", "***").Replace
+	if strings.Contains(v.safe(pointText(&card.View, 0)), "12345678") {
+		t.Fatal("joined point bypassed filter")
+	}
+	table, err := deepview.Parse(`root=Table([Col("a","甲"),Col("b","乙")],[["**text**","<b>&amp;"]])`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := tableText(table.View, ui.SortOrder{}, ui.TableLayout{Order: []string{"b", "a"}})
+	if !strings.HasPrefix(text, "| 乙 | 甲 |") || strings.Contains(text, "<b>") || strings.Contains(text, "**text**") {
+		t.Fatal(text)
+	}
+}
+
+func TestChartDuringHistoryRecall(t *testing.T) {
+	a, tt := agentFixture(t, "mock", mockAgent())
+	p := a.active()
+	p.history = []string{"old question"}
+	p.pos = 1
+	tt.Type("unsent")
+	p.recall(-1)
+	a.askAboutPoint(p, "point")
+	if p.draft.String() != "unsent\npoint" || p.run.Peek() != nil {
+		t.Fatal("draft overwritten", p.draft.String())
+	}
+}

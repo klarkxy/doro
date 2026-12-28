@@ -4,6 +4,7 @@ go 1.27.3
 
 require (
 	github.com/ELY-Open-Source/CrychicUI v1.1.1
+	github.com/MoeForge/moejs v0.2.0-alpha.7
 	github.com/egoist/mygo v1.0.0-beta.15
 	github.com/klarkxy/doro v0.0.0
 	github.com/klarkxy/doro/mode v0.0.0
@@ -15,7 +16,6 @@ require (
 	cloud.google.com/go/auth/oauth2adapt v0.3.1 // indirect
 	cloud.google.com/go/compute/metadata v0.10.0 // indirect
 	github.com/MoeForge/moego v0.1.0-alpha.3 // indirect
-	github.com/MoeForge/moejs v0.2.0-alpha.7 // indirect
 	github.com/anthropics/anthropic-sdk-go v1.84.0 // indirect
 	github.com/aws/aws-sdk-go-v2 v1.49.1 // indirect
 	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.7.30 // indirect

@@ -63,7 +63,7 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 			default:
 			}
 		}
-		if tool.window != w.id {
+		if tool.window != w.id || (tool.root != 0 && tool.root != submission.Number) {
 			tool = toolOrigin{}
 		}
 		var emit func(console.WindowEvent) error

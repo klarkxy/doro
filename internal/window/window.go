@@ -106,6 +106,7 @@ type Window struct {
 	// Concurrent candidates must suppress only their own ready-hook turns.
 	bootstrapping sync.Map // *mode.Session -> struct{}
 	submitSeq     atomic.Uint64
+	rootID        atomic.Uint64
 
 	activeMu            sync.RWMutex
 	activeEmit          func(console.WindowEvent) error
@@ -247,13 +248,6 @@ func (w *Window) createBootstrappedSession(baseOpts mode.Options, catalog window
 		w.onTurnEvent(ev)
 		if baseOnTurn != nil {
 			baseOnTurn(ev)
-		}
-	}
-	baseOnExit := opts.OnExit
-	opts.OnExit = func(code int) {
-		w.recordExitRequest(code)
-		if baseOnExit != nil {
-			baseOnExit(code)
 		}
 	}
 	opts.Modules = &windowOverlayRegistry{
@@ -438,12 +432,9 @@ func (w *Window) publishedVM() (string, int, *mode.Session) {
 		candidateID, candidateGen := b.sessionID, b.generation
 		sess = b.sess
 		b.mu.RUnlock()
-		view, err := ctrl.Status()
-		if err != nil {
-			return "", 0, nil
-		}
-		sessionID, vmGen = view.SessionID, view.VMGeneration
-		if sess == nil || view.State != host.StateHot || candidateID != sessionID || candidateGen != vmGen {
+		var available bool
+		sessionID, vmGen, available = ctrl.PublishedIdentity()
+		if sess == nil || !available || candidateID != sessionID || candidateGen != vmGen || b.CurrentSession() != sess {
 			return sessionID, vmGen, nil
 		}
 	}
@@ -573,6 +564,8 @@ func (w *Window) onTurnEvent(ev mode.TurnEvent) {
 	if ev.Kind != mode.TurnEventEnd || ev.FloorDepth != 0 {
 		return
 	}
+	// Revoke callback routing before the slot is released and OnExit runs.
+	w.rootID.Store(0)
 	w.mu.Lock()
 	if w.pendingAction == "" || w.pendingSubID != 0 {
 		w.mu.Unlock()
@@ -676,23 +669,19 @@ type submissionKey struct{}
 
 // Unlike the lifetime of a frontend callback, this lease ends exactly
 // when the root VM evaluation returns, before any result observer runs.
-type rootSubmission struct {
-	id   console.SubmissionID
-	done chan struct{}
-}
+type rootSubmission struct{ id console.SubmissionID }
 
-func submitRoot(ctx context.Context, sess *mode.Session, req mode.Request) (mode.Result, error) {
+func (w *Window) submitRoot(ctx context.Context, sess *mode.Session, req mode.Request) (mode.Result, error) {
 	id, _ := ctx.Value(submissionKey{}).(console.SubmissionID)
-	root := rootSubmission{id: id, done: make(chan struct{})}
-	defer close(root.done)
+	root := rootSubmission{id: id}
+	w.rootID.Store(id.Number)
+	defer w.rootID.CompareAndSwap(id.Number, 0)
 	return sess.Submit(context.WithValue(ctx, submissionKey{}, root), req)
 }
 
 func (w *Window) submission(ctx context.Context) console.SubmissionID {
 	if root, ok := ctx.Value(submissionKey{}).(rootSubmission); ok && root.id.Window == w.id {
-		select {
-		case <-root.done:
-		default:
+		if root.id.Number == w.rootID.Load() {
 			return root.id
 		}
 	}
@@ -715,6 +704,7 @@ type toolOrigin struct {
 	window uint64
 	id     string
 	done   <-chan struct{}
+	root   uint64
 }
 
 func (w *Window) markActiveTurnUsedDoroAsk() {
@@ -813,7 +803,7 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 	ctx = context.WithValue(ctx, submissionKey{}, console.SubmissionID{Window: w.id, Number: subID})
 	execDone := make(chan struct{})
 	defer close(execDone)
-	ctx = context.WithValue(ctx, toolKey{}, toolOrigin{window: w.id, id: req.CallID, done: execDone})
+	ctx = context.WithValue(ctx, toolKey{}, toolOrigin{window: w.id, id: req.CallID, done: execDone, root: subID})
 	w.activeMu.Lock()
 	w.activeSubmitID = subID
 	w.activeCancel = cancel
@@ -837,13 +827,16 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 	}
 
 	turnSeq := w.record.NextSeq()
-	res, runErr := submitRoot(ctx, sess, mode.Request{
+	res, runErr := w.submitRoot(ctx, sess, mode.Request{
 		MinTurnSeq: turnSeq,
 		Actor:      actor,
 		Code:       req.Code,
 		Inputs:     req.Inputs,
 		Timeout:    req.Timeout,
 	})
+	if res.ExitRequested {
+		w.recordExitRequest(res.ExitCode)
+	}
 
 	out := agent.ExecResult{
 		SessionID:               res.SessionID,

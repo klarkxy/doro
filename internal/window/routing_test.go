@@ -543,3 +543,44 @@ func TestPublishedVMWithDecoratedID(t *testing.T) {
 		t.Fatalf("decorated VM: %+v, %v", out, err)
 	}
 }
+
+func TestPromptCopyKeepsOwnerAndSharedReplySlot(t *testing.T) {
+	q := make(chan *Prompt)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	owner := console.SubmissionID{Window: 1, Number: 2}
+	done := make(chan error, 1)
+	go func() { _, err := PromptAsker(q)(ctx, UserAskRequest{Submission: owner}); done <- err }()
+	p := <-q
+	copied := *p
+	copied.Request.Submission.Number++
+	if copied.Reply(copied.Request.Submission, UserAskReply{}) || !p.Reply(owner, UserAskReply{}) || copied.Reply(owner, UserAskReply{}) {
+		t.Fatal("copied or edited metadata changed delivery")
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDirectExitDoesNotOwnAnnouncedTurn(t *testing.T) {
+	var id console.SubmissionID
+	w, err := New(Config{UserAsker: func(_ context.Context, req UserAskRequest) (UserAskReply, error) {
+		id = req.Submission
+		return UserAskReply{HasDirectValue: true, DirectValue: 42}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	result, err := w.Submit(t.Context(), console.SubmitRequest{Actor: "doro", Code: "await user.ask('n')"}, func(ev console.WindowEvent) error {
+		if ev.Type == console.EventInput && ev.FloorDepth == 0 {
+			if res, e := w.Session().Submit(t.Context(), mode.Request{Code: "exit(7)"}); e != nil || !res.ExitRequested {
+				t.Error(res, e)
+			}
+		}
+		return nil
+	})
+	if err != nil || result.Exit || id != result.Submission || id.Number == 0 {
+		t.Fatalf("wrong root %+v %+v %v", result, id, err)
+	}
+}

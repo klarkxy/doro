@@ -430,6 +430,10 @@ func scalar(v any) bool {
 	return false
 }
 
+func ScalarKey(v any) string {
+	return scalarKey(v)
+}
+
 func scalarKey(v any) string {
 	switch val := v.(type) {
 	case string:
@@ -815,6 +819,12 @@ func (n *Node) checkInput(ctx *checkCtx) bool {
 			return false
 		}
 	}
+	if n.ReadOnly && n.Required {
+		s, ok := n.Value.(string)
+		if !ok || strings.TrimSpace(s) == "" {
+			return false
+		}
+	}
 	return true
 }
 
@@ -1063,7 +1073,7 @@ func (n *Node) visibleLabels(redact func(string) string) bool {
 			return false
 		}
 	}
-	if n.Type == "metric" && n.Unit != "" {
+	if (n.Type == "metric" || n.Type == "slider" || n.Type == "number") && n.Unit != "" && n.Value != nil {
 		if !ok(FormatValueUnit(n.Value, n.Unit)) {
 			return false
 		}

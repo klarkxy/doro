@@ -256,7 +256,7 @@ func TestFormCancelTimeoutHistoryReadOnlyAndPermissionIsolation(t *testing.T) {
 	}
 
 	// 2. Timeout path.
-	p.draft.Set(`let timeoutErr = ""; try { await ask_view({ title: "超时卡片", view: { type: "submit", id: "s", label: "确认" }, timeoutMs: 80 }); } catch (e) { timeoutErr = String(e); } timeoutErr`)
+	p.draft.Set(`let timeoutErr = ""; try { await ask_view({ title: "超时卡片", view: { type: "submit", id: "s", label: "确认" }, timeoutMs: 250 }); } catch (e) { timeoutErr = String(e); } timeoutErr`)
 	a.submit(p)
 	awaitUI(t, tt, p, func() bool { return p.waiting.Peek() != nil && p.waiting.Peek().viewPrompt != nil })
 	timedOutView := p.waiting.Peek()
@@ -352,7 +352,7 @@ func TestChartFollowupPreservedWhileBusyAndComposing(t *testing.T) {
 		t.Fatalf("JS draft overwritten or auto-sent: js=%q running=%v", p.alternate.String(), p.run.Peek() != nil)
 	}
 
-	// Clicking follow-up while IME composing must queue cleanly instead of dropping the click.
+	// Clicking follow-up while IME composing must queue cleanly instead of dropping, and flush automatically when composition ends (no extra typing needed).
 	switchMode(t, tt, p, false)
 	tt.Compose("ce", 2)
 	tt.Frame()
@@ -361,7 +361,6 @@ func TestChartFollowupPreservedWhileBusyAndComposing(t *testing.T) {
 		t.Fatalf("follow-up during IME composition was dropped: %v", p.pendingFollowups.Peek())
 	}
 	tt.Compose("", 0)
-	tt.Type("1")
 	tt.Advance(250 * time.Millisecond)
 	if len(p.pendingFollowups.Peek()) != 0 || !p.ai.Peek() {
 		t.Fatalf("queued IME follow-up did not flush after composition ended: queued=%v ai=%v", p.pendingFollowups.Peek(), p.ai.Peek())
@@ -412,8 +411,10 @@ func TestDeepViewMargo390DefectsFixed(t *testing.T) {
 	if len(r3.cards) != 2 || r3.cards[1] == r3.cards[2] {
 		t.Fatalf("duplicate cards aliased or lost: %#v", r3.cards)
 	}
-	if r3.cards[1].state(&r3.cards[1].card.View).point.Peek() != 0 && r3.cards[2].state(&r3.cards[2].card.View).point.Peek() != 0 {
-		t.Fatal("interactive point selection lost on prepend reconciliation")
+	p1 := r3.cards[1].state(&r3.cards[1].card.View).point.Peek()
+	p2 := r3.cards[2].state(&r3.cards[2].card.View).point.Peek()
+	if !((p1 == 0 && p2 == -1) || (p1 == -1 && p2 == 0)) {
+		t.Fatalf("expected distinct point states (0, -1), got (%d, %d)", p1, p2)
 	}
 
 	// 3. Unclosed list fence must NOT match outer column-0 fence; nested list+quote fence must parse.
@@ -438,12 +439,12 @@ root = Tabs([Stack([Table([Col("k","项"),Col("v","值")], [["A",1],["B",2],["C"
 		t.Fatalf("table page did not advance: %.900s", strings.Join(tt.Texts(), " "))
 	}
 	clickCard(t, tt, "进度条")
-	if !tt.HasText("80%") {
+	if !tt.HasExactText("80%") {
 		t.Fatalf("tab switch failed: %.900s", strings.Join(tt.Texts(), " "))
 	}
 	tt.SetDark(true)
 	tt.Advance(300 * time.Millisecond)
-	if !tt.HasText("80%") {
+	if !tt.HasExactText("80%") {
 		t.Fatal("tab selection lost on theme switch")
 	}
 }

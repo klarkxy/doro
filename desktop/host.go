@@ -126,8 +126,8 @@ func (a *workspace) makeViewHost(p *sheet, askViews chan<- *window.ViewPrompt) w
 		if err != nil {
 			return nil, errors.New("show_view: invalid or unsupported Deep View specification")
 		}
-		if card.Interactive {
-			return nil, errors.New("show_view: display-only views cannot include options or submit; use ask_view")
+		if card.Interactive || len(card.InputNodes()) > 0 {
+			return nil, errors.New("show_view: display-only views cannot include form inputs, options, or submit; use ask_view")
 		}
 		var redact func(string) string
 		if p.win != nil {
@@ -144,7 +144,7 @@ func (a *workspace) makeViewHost(p *sheet, askViews chan<- *window.ViewPrompt) w
 				v := newCard(card, "")
 				v.redact = redact
 				p.number++
-				p.beforeBusy(&row{
+				p.beforeTail(&row{
 					id:      p.number,
 					kind:    "view",
 					caption: "视图",

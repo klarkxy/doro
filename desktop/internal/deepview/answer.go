@@ -202,7 +202,7 @@ func (c *Card) ValidateAnswer(requestID, actionID string, rawInputs map[string]a
 
 		case "number", "slider":
 			if in.Type == "number" && !in.Required {
-				if !provided || val == nil {
+				if (!provided && in.Value == nil) || val == nil {
 					validated[in.ID] = nil
 					continue
 				}

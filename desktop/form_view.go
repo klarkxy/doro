@@ -130,7 +130,7 @@ func (st *formState) initFromCard() {
 					for _, item := range arr {
 						matched := false
 						for _, opt := range n.Options {
-							if deepview.Text(opt.EffectiveValue()) == deepview.Text(item) {
+							if deepview.ScalarKey(opt.EffectiveValue()) == deepview.ScalarKey(item) {
 								initLabels = append(initLabels, opt.Label)
 								matched = true
 								break
@@ -150,7 +150,7 @@ func (st *formState) initFromCard() {
 				customText := ""
 				def := n.DefaultValue()
 				for _, opt := range n.Options {
-					if deepview.Text(opt.EffectiveValue()) == deepview.Text(def) {
+					if deepview.ScalarKey(opt.EffectiveValue()) == deepview.ScalarKey(def) {
 						initLabel = opt.Label
 						break
 					}
@@ -360,7 +360,7 @@ func (st *formState) commitHistoryRow(p *sheet) {
 	}
 	st.committed = true
 	p.number++
-	p.beforeBusy(&row{
+	p.beforeTail(&row{
 		id:      p.number,
 		kind:    "form",
 		caption: "表单",
@@ -535,7 +535,7 @@ func (a *workspace) drawFormChoice(p *sheet, st *formState, v *interaction, n *d
 				}
 			})
 			if n.AllowCustom {
-				a.drawCustomInput(p, st, v, n.ID, n.CustomPlaceholder, firstAssigned)
+				a.drawCustomInput(p, st, v, n, false, firstAssigned)
 			}
 		} else {
 			sig := st.singleVals[n.ID]
@@ -563,7 +563,7 @@ func (a *workspace) drawFormChoice(p *sheet, st *formState, v *interaction, n *d
 				}).Label(n.Label)
 				if n.AllowCustom {
 					ui.Show(func() bool { return sig.Get() == customChoiceSentinel }, func() {
-						a.drawCustomInput(p, st, v, n.ID, n.CustomPlaceholder, firstAssigned)
+						a.drawCustomInput(p, st, v, n, false, firstAssigned)
 					})
 				}
 			} else {
@@ -582,18 +582,23 @@ func (a *workspace) drawFormChoice(p *sheet, st *formState, v *interaction, n *d
 	})
 }
 
-func (a *workspace) drawCustomInput(p *sheet, st *formState, v *interaction, id, placeholder string, firstAssigned *bool) {
+func (a *workspace) drawCustomInput(p *sheet, st *formState, v *interaction, n *deepview.Node, isOptions bool, firstAssigned *bool) {
+	placeholder := n.CustomPlaceholder
 	if placeholder == "" {
 		placeholder = "输入自定义内容…"
 	}
-	sig := st.customVals[id]
+	sig := st.customVals[n.ID]
 	in := ui.TextInput(sig).Placeholder(placeholder)
-	in.Label(id + " 自定义").Style(s.Width(s.Fill))
-	compKey := id + ":custom"
+	in.Label(n.ID + " 自定义").Style(s.Width(s.Fill))
+	compKey := n.ID + ":custom"
 	st.composing[compKey] = in.Composing
 	ui.OnCleanup(func() { delete(st.composing, compKey) })
 	in.OnSubmit(func() {
 		if in.Composing() || st.anyComposing() {
+			return
+		}
+		if isOptions {
+			st.submit(p, v, n.ID, st.collectOptionsSelection(n, ""))
 			return
 		}
 		if act := st.defaultSubmitAction(); act != "" {
@@ -700,8 +705,8 @@ func (a *workspace) drawFormNumber(p *sheet, st *formState, v *interaction, n *d
 					v.field.AutoFocus(ui.FocusOptions{PreventScroll: true})
 				}
 			}
-			// CrychicUI NumberField stepper when bounds are finite.
-			if n.Min != nil && n.Max != nil {
+			// CrychicUI NumberField defaults Max==0 to 100, so only mount it when Max > 0.
+			if n.Min != nil && n.Max != nil && *n.Max > 0 {
 				step := float64(1)
 				if n.Step != nil {
 					step = *n.Step
@@ -751,7 +756,7 @@ func (a *workspace) drawFormSlider(st *formState, n *deepview.Node) {
 			ui.Text(n.Label).Style(s.FontSize(13), s.FontWeight(s.Semibold))
 			ui.Spacer()
 			ui.Text(func() string {
-				return deepview.FormatValueUnit(numSig.Get(), n.Unit)
+				return st.safe(deepview.FormatValueUnit(numSig.Get(), n.Unit))
 			}).Style(s.Font(mono), s.FontSize(13), muted)
 		})
 		choice.ValueSlider(n.Label, numSig, *n.Min, *n.Max, choice.ValueSliderOptions{Step: step})
@@ -798,9 +803,9 @@ func (a *workspace) drawFormOptions(p *sheet, st *formState, v *interaction, n *
 				for _, opt := range n.Options {
 					label := opt.Label
 					desc := opt.Description
-					btn := ui.ButtonBase().Label(label).OnClick(func() {
+					btn := ui.ButtonBase().KeepFocus().Label(label).OnClick(func() {
 						st.submit(p, v, n.ID, []string{label})
-					}).Style(
+					}).Disabled(func() bool { return st.anyComposing() || st.status.Get() != "" }).Style(
 						s.Width(s.Fill), s.Padding(10, 12), s.Radius(8),
 						s.Background(surface), s.BorderWidth(1), s.BorderColor(s.Palette.Border),
 						s.Hover(s.BorderColor(s.Palette.Accent)),
@@ -870,19 +875,19 @@ func (a *workspace) drawFormOptions(p *sheet, st *formState, v *interaction, n *
 			}
 			if n.AllowCustom {
 				if n.Multi {
-					a.drawCustomInput(p, st, v, n.ID, n.CustomPlaceholder, firstAssigned)
+					a.drawCustomInput(p, st, v, n, true, firstAssigned)
 				} else {
 					ui.Show(func() bool { return st.singleVals[n.ID].Get() == customChoiceSentinel }, func() {
-						a.drawCustomInput(p, st, v, n.ID, n.CustomPlaceholder, firstAssigned)
+						a.drawCustomInput(p, st, v, n, true, firstAssigned)
 					})
 				}
 			}
 			ui.Row().Style(s.Gap(10), s.Justify(s.End)).Children(func() {
-				ui.Button("取消").OnClick(func() { st.cancel(p, v) })
-				ui.PrimaryButton("确认选择").OnClick(func() {
+				ui.Button("取消").KeepFocus().OnClick(func() { st.cancel(p, v) })
+				ui.PrimaryButton("确认选择").KeepFocus().OnClick(func() {
 					sel := st.collectOptionsSelection(n, "")
 					st.submit(p, v, n.ID, sel)
-				})
+				}).Disabled(func() bool { return st.anyComposing() || st.status.Get() != "" })
 			})
 		}
 		ui.DynamicOn(errSig.Get, func(msg string) {
@@ -903,10 +908,10 @@ func (a *workspace) drawFormSubmit(p *sheet, st *formState, v *interaction, n *d
 		cancelLabel = "取消"
 	}
 	ui.Row().Style(s.Width(s.Fill), s.Gap(10), s.Justify(s.End)).Children(func() {
-		ui.Button(cancelLabel).OnClick(func() { st.cancel(p, v) })
-		ui.PrimaryButton(submitLabel).OnClick(func() {
+		ui.Button(cancelLabel).KeepFocus().OnClick(func() { st.cancel(p, v) })
+		ui.PrimaryButton(submitLabel).KeepFocus().OnClick(func() {
 			st.submit(p, v, n.ID, nil)
-		})
+		}).Disabled(func() bool { return st.anyComposing() || st.status.Get() != "" })
 	})
 }
 

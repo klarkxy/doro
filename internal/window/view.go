@@ -351,7 +351,11 @@ func (w *Window) askViewJS(ctx context.Context, args []any) (any, error) {
 	}
 	sid, _ := w.currentIdentity()
 
-	return sess.BorrowFloor(ctx, mode.BorrowOptions{TargetActor: "view"}, func(floorCtx context.Context) (any, error) {
+	target := "__doro_view__"
+	if fromActor == target {
+		target = "__doro_view_alt__"
+	}
+	return sess.BorrowFloor(ctx, mode.BorrowOptions{TargetActor: target}, func(floorCtx context.Context) (any, error) {
 		depth := sess.FloorDepth() - 1
 		if depth < 1 {
 			depth = 1

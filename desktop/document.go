@@ -181,6 +181,11 @@ func (a *workspace) prompt(p *sheet, r *row) {
 					st.Font.Family = ui.Untrack(a.c.Theme).Font
 				}
 				st.Font.Size = float32(font)
+				ui.Watch(st.Composing, func(composing, _ bool) {
+					if !composing && len(p.pendingFollowups.Peek()) > 0 {
+						a.c.Post(func() { a.flushPendingFollowups(p) })
+					}
+				})
 				var checkCompletion func(editor.InputEvent) (bool, bool)
 				if !k.ai {
 					checkCompletion = a.hookCompletion(p, st)

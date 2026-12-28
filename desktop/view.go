@@ -58,7 +58,7 @@ func (v *cardView) state(n *deepview.Node) *cardControls {
 
 func (p *sheet) resultCard(v any) *cardView {
 	c, err := deepview.FromResult(v)
-	if err != nil || c.Interactive || !c.Visible(p.redact) {
+	if err != nil || c.Interactive || len(c.InputNodes()) > 0 || !c.Visible(p.redact) {
 		return nil
 	}
 	view := newCard(c, "")
@@ -373,8 +373,8 @@ func (a *workspace) deepFence(p *sheet, r *row, b *markdown.CodeBlockView) {
 		v := r.cards[slot]
 		if v == nil || v.src != state.code {
 			card, err := deepview.Parse(state.code)
-			// Fenced blocks in prose are display-only; interactive forms must go through ask_view.
-			if err != nil || card.Interactive || !card.Visible(r.filter) {
+			// Fenced blocks in prose are display-only; interactive/input forms must go through ask_view.
+			if err != nil || card.Interactive || len(card.InputNodes()) > 0 || !card.Visible(r.filter) {
 				fallback()
 				return
 			}
@@ -617,6 +617,11 @@ func (a *workspace) askAboutPoint(p *sheet, question string) {
 	if p.run.Peek() != nil || composing {
 		p.pendingFollowups.Set(append(slices.Clone(p.pendingFollowups.Peek()), question))
 		return
+	}
+	// Preserve chronological order if any follow-ups were queued earlier.
+	if queued := p.pendingFollowups.Peek(); len(queued) > 0 {
+		p.pendingFollowups.Set(nil)
+		question = strings.Join(append(slices.Clone(queued), question), "\n")
 	}
 	a.applyFollowupToAIDraft(p, question)
 }

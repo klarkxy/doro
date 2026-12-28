@@ -280,7 +280,9 @@ func (a *workspace) submit(s *sheet) {
 	s.draft.Reset("")
 	// Replace the live prompt with immutable input before starting the worker.
 	rs := s.rows.Peek()
-	s.rows.Set(rs[: len(rs)-1 : len(rs)-1])
+	if len(rs) > 0 && rs[len(rs)-1].kind == "prompt" {
+		s.rows.Set(rs[: len(rs)-1 : len(rs)-1])
+	}
 	if s.ai.Peek() {
 		s.append("question", "user", text)
 	} else {
@@ -649,6 +651,18 @@ func (s *sheet) consume(ev console.WindowEvent) {
 func (s *sheet) beforeBusy(r *row) {
 	rows := s.rows.Peek()
 	if len(rows) > 0 && rows[len(rows)-1].kind == "busy" {
+		tail := rows[len(rows)-1]
+		s.rows.Set(append(rows[:len(rows)-1:len(rows)-1], r, tail))
+	} else {
+		s.rows.Set(append(rows, r))
+	}
+}
+
+// beforeTail keeps trailing active rows (busy indicator or active prompt) at
+// the end when asynchronous show_view or settled form rows arrive.
+func (s *sheet) beforeTail(r *row) {
+	rows := s.rows.Peek()
+	if len(rows) > 0 && (rows[len(rows)-1].kind == "busy" || rows[len(rows)-1].kind == "prompt") {
 		tail := rows[len(rows)-1]
 		s.rows.Set(append(rows[:len(rows)-1:len(rows)-1], r, tail))
 	} else {

@@ -202,18 +202,6 @@ func (a *App) workDir() string {
 	return wd
 }
 
-func (a *App) applyOptionsWithWorkDir(trustMode bool, overrideWorkDir string) preset.ApplyOptions {
-	wd := strings.TrimSpace(overrideWorkDir)
-	if wd == "" {
-		wd = a.workDir()
-	}
-	return preset.ApplyOptions{
-		WorkDir:   wd,
-		TrustMode: trustMode,
-		ChildEnv:  ChildEnv,
-	}
-}
-
 func (a *App) applyOptionsForFlags(common CommonFlags, secretValues []string) preset.ApplyOptions {
 	dirs := common.EffectiveWorkDirs(a.workDir())
 	primary := ""

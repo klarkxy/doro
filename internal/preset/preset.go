@@ -483,24 +483,6 @@ func (r *Registry) BootstrapSession(ctx context.Context, sess *mode.Session, nam
 	return nil
 }
 
-// BootstrapScript returns the combined JS bootstrap code for all selected
-// presets that implement GlobalsProvider, isolating each snippet in an IIFE
-// boundary to prevent cross-snippet lexical or ASI collisions.
-func (r *Registry) BootstrapScript(names []string) string {
-	scripts := r.BootstrapScripts(names)
-	if len(scripts) == 0 {
-		return ""
-	}
-	if len(scripts) == 1 {
-		return scripts[0]
-	}
-	wrapped := make([]string, len(scripts))
-	for i, s := range scripts {
-		wrapped[i] = ";(function(){\n" + s + "\n})();"
-	}
-	return strings.Join(wrapped, "\n")
-}
-
 func isValidPresetName(name string) bool {
 	if name == "" {
 		return false

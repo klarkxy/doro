@@ -162,7 +162,7 @@ func Run(ctx context.Context, binary string, n, rows int, paired bool) (*Report,
 		"doro_sha256": bin.digest,
 		"clock":       clockName, "debug_tag": false, "os": runtime.GOOS, "arch": runtime.GOARCH, "logical_cpus": runtime.NumCPU(),
 		"driver_go": runtime.Version(), "doro_go": bin.build.GoVersion, "protocol": protocol,
-		"host_caps": "fs,exec", "rows_per_shard": rows, "paired": paired,
+		"host_caps": []string{"fs", "exec"}, "rows_per_shard": rows, "paired": paired,
 	}
 	for _, setting := range bin.build.Settings {
 		switch setting.Key {

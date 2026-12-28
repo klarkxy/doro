@@ -5,8 +5,8 @@ Portable plugin bundle following the [Agent Plugins 1.1.0](https://agent-plugins
 ## Contents
 
 - `plugin.json` — standard Agent Plugins 1.1.0 manifest (`https://agent-plugins.org/schemas/1.1.0/plugin.schema.json`)
-- `mcp.json` — standard Agent Plugins 1.1.0 MCP server definition (`https://agent-plugins.org/schemas/1.1.0/mcp.schema.json`) launching `doro mcp --preset coding`
-- `skills/doro-mode/SKILL.md` — progressive-disclosure guide covering capability discovery (`help()`, `dir()`, `require.available()`), evaluation rules/pitfalls, `--preset coding` idioms, and session/archive lifecycle
+- `mcp.json` — standard Agent Plugins 1.1.0 MCP server definition (`https://agent-plugins.org/schemas/1.1.0/mcp.schema.json`) launching `doro mcp --cap fs,exec`
+- `skills/doro-mode/SKILL.md` — progressive-disclosure guide covering capability discovery (`help()`, `dir()`, `require.available()`), evaluation rules/pitfalls, `--cap fs,exec` / `--cap fs:read` idioms, and session/archive lifecycle
 - `mcp_config.json` & `rules/AGENTS.md` — Antigravity compatibility configuration and a concise routing rule. The validator reports that `mcp_config.json` is the fallback when the Agent Plugins spec flag is off. It requests `tools.run_code.eager: true`. Actual loading needs a live client check.
 
 ## Install

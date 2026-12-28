@@ -39,7 +39,7 @@ failures.map(row => row.name)
 - **五层模型与 `Session ≠ VM`**：架构自顶向下分为**参与者（Participant）→ 客户端（Client）→ 宿主管理器（Host）→ 会话/窗口（Session）→ 虚拟机（VM）**。Session 是长期存在的逻辑工作台（`Hot ⇄ Archived → Closed`），VM 是按需分配、闲时可回收的计算实例（`1 : 0..1`）。Host 通过热 VM 池调度活跃实例（不限制逻辑会话总数），空闲自动冷归档并在续接时唤醒，支持多 Agent / Swarm 并发。
 - **所有输入保持合法 JS**：支持熟悉的 JS 表达式、顶层 `await`、`return`、`throw`、CommonJS 与不经过 shell 的跨平台 `$` 命令模板；底层都是 JS 函数。仅提供 ESM 的包不在支持范围内，也不追求完整 Node.js 兼容。
 - **前端策略与软中断**：窗口只管执行、打断和销毁，不内置默认超时；执行期限、确认交互与出口折叠/截断预算由各客户端前端决定，底层只保留防宿主崩溃（OOM / 栈溢出 / 挂死）的安全阀。打断统一先走**软中断**（窗口和变量保留），仅在宽限期满停不下来或二次强制中止时才销毁 VM。
-- **按入口配置能力与多工作区护栏**：本机直接使用的 `doro`（含无模型纯窗口 / `doro repl`）与 `doro run` 默认提供标准能力，`doro mcp` 保持默认零模块、须显式配置挂载能力。支持一次性配置多个工作区，`fs.*` 默认随每窗口 `cwd` 移动，需要目录边界约束时可开启 `--confine-workdir`（约束宿主 `fs.*`/`glob`/`cd` 与受控 `cwd`）；默认保护 `.git/` 禁写以及 `.env`、用户级配置与归档目录、凭据密钥等敏感路径（在进程隔离与命令级审批落地前，`exec`/`$` 子进程内部的文件访问不受 OS 沙箱约束）。
+- **按入口配置能力与多工作区护栏**：主机能力通过可组合的 `--cap` / `host_caps`（`none`、`fs:read`、`fs`、`exec`、`env`；其中 `exec` 自动包含 `env`，`fs` 覆盖 `fs:read`）统一控制。本机直接使用的 `doro`（含无模型纯窗口 / `doro repl`）与 `doro run` 默认启用 `fs,exec`，`doro -p`、`doro acp` 与 `doro mcp` 保持默认零模块、须显式配置挂载能力。支持一次性配置多个工作区，`fs.*` 默认随每窗口 `cwd` 移动，需要目录边界约束时可开启 `--confine-workdir`（约束宿主 `fs.*`/`glob`/`cd` 与受控 `cwd`）；默认保护 `.git/` 禁写以及 `.env`、用户级配置与归档目录、凭据密钥等敏感路径（`PathGuard` 是宿主内路径护栏而非操作系统沙箱，开启 `exec`/`$` 含 `fs:read,exec` 后绝非只读模式，子进程内部文件访问不受 OS 沙箱约束）。旧版 `--preset` / `"presets"` 已移除，详见[命令行设计](CLI.md)。
 - **Secrets 原则**：v0.1 中 doro 自身模型 API key（`DORO_API_KEY`、`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`OPENAI_API_KEY`、`GEMINI_API_KEY` 及当前生效配置的模型 key）绝不进入窗口、会话记录、`process.env` 或子进程环境，仅通过用户级配置文件或环境变量提供，输出中若出现原值自动打码为 `***`（其他无关环境变量在 v0.1 保持原样，完整 secrets 句柄见 [#82](https://github.com/klarkxy/doro/issues/82)）；会话内容中的敏感信息过滤交给个人网关，doro 本身不处理。
 - **Subagent 客户端边界**：多 Agent / 子 Agent 协作能力限定在 TUI / GUI 客户端演进；`doro mcp` 与 `doro acp` 不开放 subagent 能力，编排权归上游 Harness。
 
@@ -79,7 +79,7 @@ Get-FileHash .\doro-windows-amd64.exe -Algorithm SHA256
 # 使用配置文件启动 doro mcp（默认零模块；v0.1 默认启用 --trust-mode=true）
 doro mcp --config integrations/doro.mcp.example.json
 
-# 或直接按能力启动（ACP 编辑器集成可用 doro acp）
+# 或直接通过 --cap 显式挂载主机能力（完整能力 fs,exec，只读文件 fs:read；ACP 集成可用 doro acp）
 doro mcp --cap fs,exec --workdir .
 ~~~
 
@@ -98,25 +98,25 @@ go test -count=1 ./... && (cd mode && go test -count=1 ./...)
 CGO_ENABLED=0 go build -o doro .
 ./doro smoke
 
-# 直接打开 IPython 式滚动窗口（未配置模型时即为纯 JS REPL；配置模型后人与 doro 共用同一窗口，默认启用 fs,exec,env）
+# 直接打开 IPython 式滚动窗口（未配置模型时即为纯 JS REPL；配置模型后人与 doro 共用同一窗口，默认启用 fs,exec）
 ./doro
 ./doro repl
 
 # 一次性 Headless 任务：输出 NDJSON 事件流、按 JSON Schema 校验结构化结果并原子落盘
-./doro -p "检查当前仓库测试状态" --preset readonly --json -o result.json \
+./doro -p "检查当前仓库测试状态" --cap fs:read --json -o result.json \
   --output-schema ./result.schema.json \
   --effort medium --max-duration 2m --max-tokens-budget 50000 \
   --append-system-prompt "仅输出关键结论"
 
-# 不经模型直接运行脚本（支持 $、cd/pwd/glob、process）
+# 不经模型直接运行脚本（默认 fs,exec，支持 fs、workspace、exec/$、process；--cap none 可关闭全部可选主机能力）
 ./doro run script.js
 
 # 启动 MCP run_code 服务（stdio，不读取模型配置，默认零模块；--modules-dir 须指向已存在目录）
-./doro mcp --preset coding
+./doro mcp --cap fs,exec
 ./doro mcp --modules-dir ./modules
 
 # 需要每次执行前人工确认时开启 --confirm；显式关闭默认 YOLO 可传 --trust-mode=false
-./doro --preset coding --confirm
+./doro --cap fs,exec --confirm
 ~~~
 
 ### 模型能力快照（models.dev）与依赖跟进

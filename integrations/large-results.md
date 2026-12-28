@@ -106,7 +106,7 @@ go test -count=1 -p=1 -parallel=1 -v ./internal/mcpserver -run 'TestMCP(Output|A
 go test -count=1 -p=1 -parallel=1 -tags debug ./internal/mcpserver ./internal/debuglog
 ```
 
-`TestDoroModeLargeResults` 通过真实的 `doro mcp --preset readonly --workdir . --confine-workdir --no-archive` 执行上面的代码块。它核对超长行前后的记录、无末尾换行的文件和提前结束的范围。另一个文件的第 2 行超过 64 MiB，第 3 行在扫描范围外。请求第 1 至 2048 行时，示例保留第 1 行，分别记录第 2 行和第 3 至 2048 行的缺口。直接从第 3 行请求到第 2048 行时，`reads` 为 1。
+`TestDoroModeLargeResults` 通过真实的 `doro mcp --cap fs:read --workdir . --confine-workdir --no-archive` 执行上面的代码块。它核对超长行前后的记录、无末尾换行的文件和提前结束的范围。另一个文件的第 2 行超过 64 MiB，第 3 行在扫描范围外。请求第 1 至 2048 行时，示例保留第 1 行，分别记录第 2 行和第 3 至 2048 行的缺口。直接从第 3 行请求到第 2048 行时，`reads` 为 1。
 
 `TestMCPOutputBudgetMatrix` 将同一组有序记录分别表示为 JSONL 文本和数组。每行的 `id` 从 0 开始，`path` 为 `文😀/` 加编号，`score` 为编号对 7 取余。Go 独立核对行数、分数总和及首尾 ID。下表使用 Go 1.26.0（windows/amd64）、仓库锁定的 Go MCP SDK 和默认结果预算。测试直接调用 `mcpserver.New`，未设置 `InputLimits`，因此使用 Go 零值对应的 32 MiB 上限。单位均为字节。
 

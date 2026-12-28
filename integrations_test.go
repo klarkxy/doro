@@ -166,4 +166,58 @@ func TestIntegrationsPluginBundleConsistency(t *testing.T) {
 		t.Fatalf("mcp_config.json mode server (%q %v) drifted from mcp.json (%q %v)",
 			compatSrv.Command, compatSrv.Args, modeSrv.Command, modeSrv.Args)
 	}
+
+	// 4. Verify official MCP templates and Skill use HostCaps (--cap / host_caps)
+	// and never guide users to removed --preset / "presets" / coding / readonly facades.
+	for _, args := range [][]string{modeSrv.Args, compatSrv.Args} {
+		if slices.Contains(args, "--preset") {
+			t.Fatalf("plugin MCP template must not pass removed --preset flag: %v", args)
+		}
+		if idx := slices.Index(args, "--cap"); idx < 0 || idx+1 >= len(args) || args[idx+1] != "fs,exec" {
+			t.Fatalf("plugin MCP template must pass --cap fs,exec, got %v", args)
+		}
+	}
+	dotMCPPath := filepath.Join("integrations", ".mcp.json")
+	dotMCPRaw, err := os.ReadFile(dotMCPPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", dotMCPPath, err)
+	}
+	var dotMCPDoc struct {
+		MCPServers map[string]struct {
+			Command string   `json:"command"`
+			Args    []string `json:"args"`
+		} `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(dotMCPRaw, &dotMCPDoc); err != nil {
+		t.Fatalf("unmarshal %s: %v", dotMCPPath, err)
+	}
+	if doroSrv, ok := dotMCPDoc.MCPServers["doro"]; !ok || slices.Contains(doroSrv.Args, "--preset") {
+		t.Fatalf("%s must define doro server without --preset, got %+v", dotMCPPath, dotMCPDoc.MCPServers)
+	} else if idx := slices.Index(doroSrv.Args, "--cap"); idx < 0 || idx+1 >= len(doroSrv.Args) || doroSrv.Args[idx+1] != "fs,exec" {
+		t.Fatalf("%s must pass --cap fs,exec, got %v", dotMCPPath, doroSrv.Args)
+	}
+
+	exampleCfgPath := filepath.Join("integrations", "doro.mcp.example.json")
+	exampleCfgRaw, err := os.ReadFile(exampleCfgPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", exampleCfgPath, err)
+	}
+	var exampleCfg map[string]any
+	if err := json.Unmarshal(exampleCfgRaw, &exampleCfg); err != nil {
+		t.Fatalf("unmarshal %s: %v", exampleCfgPath, err)
+	}
+	if _, legacy := exampleCfg["presets"]; legacy {
+		t.Fatalf("%s must not contain removed presets field", exampleCfgPath)
+	}
+	capsRaw, ok := exampleCfg["host_caps"].([]any)
+	if !ok || !reflect.DeepEqual(capsRaw, []any{"fs", "exec"}) {
+		t.Fatalf("%s host_caps = %#v, want [\"fs\", \"exec\"]", exampleCfgPath, exampleCfg["host_caps"])
+	}
+
+	skillText := string(srcSkill)
+	for _, forbidden := range []string{"--preset", `"presets"`, `require("coding")`, `require("readonly")`} {
+		if strings.Contains(skillText, forbidden) {
+			t.Fatalf("%s still contains removed contract token %q", srcSkillPath, forbidden)
+		}
+	}
 }

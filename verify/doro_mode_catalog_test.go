@@ -24,16 +24,17 @@ func TestDoroModeCatalogExamples(t *testing.T) {
 	if !ok {
 		t.Fatal("missing example query")
 	}
-	for _, scope := range []string{"empty", "readonly", "coding"} {
+	// Subtest names stay comma/colon-free: t.TempDir embeds them and --workdir splits on commas.
+	for _, scope := range []string{"empty", "fs_read", "fs_exec"} {
 		t.Run(scope, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 			defer cancel()
 			work := t.TempDir()
 			args := []string{"mcp", "--workdir", work, "--cli", "doro_catalog_17=封面转换"}
 			switch scope {
-			case "readonly":
+			case "fs_read":
 				args = append(args, "--cap", "fs:read")
-			case "coding":
+			case "fs_exec":
 				args = append(args, "--cap", "fs,exec")
 			}
 			env := isolatedEnv(t, "APPDATA="+t.TempDir(), "LOCALAPPDATA="+t.TempDir(), "PATH="+t.TempDir())
@@ -86,7 +87,7 @@ func TestDoroModeCatalogExamples(t *testing.T) {
 				return cli ? [cli.id, cli.status].join(" ") : "absent"
 			`)
 			want := "absent"
-			if scope == "coding" {
+			if scope == "fs_exec" {
 				want = "cli:exec:doro_catalog_17 not_found"
 			}
 			if result != want {

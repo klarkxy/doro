@@ -21,7 +21,7 @@
 {
   "command": "H:/Temp/doro-trial/bin/doro.exe",
   "cwd": "H:/Temp/doro-trial/input",
-  "args": ["mcp", "--preset", "readonly", "--workdir", "H:/Temp/doro-trial/input", "--confine-workdir", "--no-archive", "--timeout", "15s"],
+  "args": ["mcp", "--cap", "fs:read", "--workdir", "H:/Temp/doro-trial/input", "--confine-workdir", "--no-archive", "--timeout", "15s"],
   "env": {
     "HOME": "H:/Temp/doro-trial/home",
     "USERPROFILE": "H:/Temp/doro-trial/home",
@@ -36,7 +36,7 @@
 }
 ```
 
-先在相同环境给参数末尾加 `--show-config`，只在本机核对根目录、预设、限域和超时，去掉该参数后再由宿主启动 stdio 服务。预检不证明服务已连接。直连组和发现试验也分别隔离，禁止两组共用可写目录。无法隔离时停止该次试验并记为未验证。
+先在相同环境给参数末尾加 `--show-config`，只在本机核对根目录、`host_caps`、限域和超时，去掉该参数后再由宿主启动 stdio 服务。预检不证明服务已连接。直连组和发现试验也分别隔离，禁止两组共用可写目录。无法隔离时停止该次试验并记为未验证。
 
 ## 执行方式对照 `execution`
 

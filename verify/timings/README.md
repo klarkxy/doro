@@ -1,6 +1,6 @@
 # run_code 分段基准（#153）
 
-在仓库根目录构建并运行 `./verify/cmd/timings`。驱动启动本地 `doro mcp`，使用合成文件、隔离的 home 和归档，固定 `coding`、`--confine-workdir` 和 MCP `2025-11-25`。不连接模型、外部服务或已运行的窗口。常规报告只包含环境、计数、时长、字节数和合成调用标识。见[直连与宿主实测](RESULTS.md)。
+在仓库根目录构建并运行 `./verify/cmd/timings`。驱动启动本地 `doro mcp`，使用合成文件、隔离的 home 和归档，固定 `--cap fs,exec`、`--confine-workdir` 和 MCP `2025-11-25`。不连接模型、外部服务或已运行的窗口。常规报告只包含环境、计数、时长、字节数和合成调用标识。见[直连与宿主实测](RESULTS.md)。
 
 ## 复跑
 
@@ -72,7 +72,7 @@ go test -count=1 ./verify/timings ./verify/cmd/timings
 & "$dir/timings.exe" -prepare-host "$dir/fixture" -n 20 -rows 1 > "$dir/plan.jsonl"
 ```
 
-1. 每个 trial 和 task 组合使用全新进程，工作区指向 `fixture/work`，独立空归档放在工作区外。使用同一二进制、预设、权限和超时。按 JSONL 顺序把每行 `arguments` 原样传给宿主的 `run_code`。复用阶段保持窗口，唤醒前正常退出并保留该组归档重启。若宿主不能控制冷启动或重启，只提交实际可核实的完整阶段。
+1. 每个 trial 和 task 组合使用全新进程，工作区指向 `fixture/work`，独立空归档放在工作区外。使用同一二进制、`--cap` 能力配置、权限和超时。按 JSONL 顺序把每行 `arguments` 原样传给宿主的 `run_code`。复用阶段保持窗口，唤醒前正常退出并保留该组归档重启。若宿主不能控制冷启动或重启，只提交实际可核实的完整阶段。
 2. 在宿主侧保存计划行 `id` 到实际工具调用与回执的映射，无需改写 `arguments`。外层从提交工具到收到结果，单独记每拍。只有能独立确认对应记录时才提供本次 debug 数据。宿主不能给出单独等待时省略 `host_wait_us`。切勿用同 ID 的另一次 stdio 样本补测量。
 3. 保存一个 UTF-8 JSON 对象，字段见下表。只使用脱敏标签，环境不同的试验分别导入。可省略整组任务。每个提交阶段必须包含其全部调用。只提供复用阶段时，仍需按计划先执行 cold，使回执的 turn_seq 对齐。
 

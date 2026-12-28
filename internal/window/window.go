@@ -111,8 +111,6 @@ type Window struct {
 	activeMu            sync.RWMutex
 	activeEmit          func(console.WindowEvent) error
 	activeCancel        context.CancelFunc
-	activeToolCallID    string
-	activeExecDone      <-chan struct{}
 	activeTurnUsedDoro  bool
 	activeExitRequested bool
 	activeExitCode      int
@@ -416,16 +414,21 @@ func (w *Window) Session() *mode.Session {
 }
 
 func (w *Window) currentVMGeneration() int {
+	_, generation := w.currentIdentity()
+	return generation
+}
+
+func (w *Window) currentIdentity() (string, int) {
 	w.mu.RLock()
-	vmGen := w.vmGeneration
+	sessionID, vmGen := w.sessionID, w.vmGeneration
 	ctrl := w.cfg.HostSessionControl
 	w.mu.RUnlock()
 	if ctrl != nil {
 		if view, err := ctrl.Status(); err == nil && view.VMGeneration > 0 {
-			return view.VMGeneration
+			return view.SessionID, view.VMGeneration
 		}
 	}
-	return vmGen
+	return sessionID, vmGen
 }
 
 func (w *Window) currentSession() *mode.Session {
@@ -661,20 +664,12 @@ func (w *Window) getActiveEmit(ctx context.Context) func(console.WindowEvent) er
 	return w.activeEmit
 }
 
-func (w *Window) setActiveToolCallID(id string) string {
-	w.activeMu.Lock()
-	prev := w.activeToolCallID
-	w.activeToolCallID = id
-	w.activeMu.Unlock()
-	return prev
-}
-
-func (w *Window) setActiveExecDone(ch <-chan struct{}) <-chan struct{} {
-	w.activeMu.Lock()
-	prev := w.activeExecDone
-	w.activeExecDone = ch
-	w.activeMu.Unlock()
-	return prev
+// Tool ownership follows execution, even for doro.ask invoked directly on
+// the physical session with no enclosing Window.Submit.
+type toolKey struct{}
+type toolOrigin struct {
+	id   string
+	done <-chan struct{}
 }
 
 func (w *Window) markActiveTurnUsedDoroAsk() {
@@ -760,10 +755,10 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 
 	subID := w.submitSeq.Add(1)
 	ctx = context.WithValue(ctx, submissionKey{}, console.SubmissionID{Window: w.id, Number: subID})
+	ctx = context.WithValue(ctx, toolKey{}, toolOrigin{id: req.CallID})
 	w.activeMu.Lock()
 	w.activeSubmitID = subID
 	w.inTopLevelSubmit = true
-	w.activeToolCallID = req.CallID
 	w.activeExitRequested = false
 	w.activeExitCode = 0
 	w.activeMu.Unlock()
@@ -771,7 +766,6 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 		w.activeMu.Lock()
 		w.activeSubmitID = 0
 		w.inTopLevelSubmit = false
-		w.activeToolCallID = ""
 		w.activeExitRequested = false
 		w.activeExitCode = 0
 		w.activeMu.Unlock()
@@ -947,7 +941,7 @@ func (w *Window) Submit(ctx context.Context, req console.SubmitRequest, emit fun
 	id := console.SubmissionID{Window: w.id, Number: subID}
 	defer func() {
 		out.Submission = id
-		out.VMGeneration = w.currentVMGeneration()
+		out.SessionID, out.VMGeneration = w.currentIdentity()
 		// A failed standalone reset preserves the old VM. A failed host
 		// replacement may already have retired it. Check the published VM.
 		if err != nil {
@@ -972,7 +966,6 @@ func (w *Window) Submit(ctx context.Context, req console.SubmitRequest, emit fun
 	w.activeMu.Lock()
 	w.activeEmit = wrappedEmit
 	w.activeCancel = cancel
-	w.activeToolCallID = ""
 	w.activeTurnUsedDoro = false
 	w.activeExitRequested = false
 	w.activeExitCode = 0
@@ -985,7 +978,6 @@ func (w *Window) Submit(ctx context.Context, req console.SubmitRequest, emit fun
 		w.activeMu.Lock()
 		w.activeEmit = nil
 		w.activeCancel = nil
-		w.activeToolCallID = ""
 		w.activeTurnUsedDoro = false
 		w.activeExitRequested = false
 		w.activeExitCode = 0
@@ -1294,9 +1286,7 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 	if top, ok := sess.FloorTop(); ok {
 		fromActor = top.Actor
 	}
-	w.mu.RLock()
-	sid := w.sessionID
-	w.mu.RUnlock()
+	sid, _ := w.currentIdentity()
 
 	var interruptedExec <-chan struct{}
 	value, err := sess.BorrowFloor(ctx, mode.BorrowOptions{TargetActor: u.Name()}, func(floorCtx context.Context) (any, error) {
@@ -1308,8 +1298,7 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		// owning submit and tool together while this borrow is still live.
 		submission := w.submission(floorCtx)
 		var cancel context.CancelFunc
-		var execDone <-chan struct{}
-		var callID string
+		tool, _ := floorCtx.Value(toolKey{}).(toolOrigin)
 		var emit func(console.WindowEvent) error
 		if submission.Number != 0 {
 			w.activeMu.RLock()
@@ -1317,7 +1306,7 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 				w.activeMu.RUnlock()
 				return nil, context.Canceled
 			}
-			cancel, execDone, callID, emit = w.activeCancel, w.activeExecDone, w.activeToolCallID, w.activeEmit
+			cancel, emit = w.activeCancel, w.activeEmit
 			w.activeMu.RUnlock()
 		}
 		if err := floorCtx.Err(); err != nil {
@@ -1326,7 +1315,7 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		reply, err := u.asker(floorCtx, UserAskRequest{
 			Submission: submission,
 			SessionID:  sid,
-			ToolCallID: callID,
+			ToolCallID: tool.id,
 			FromActor:  fromActor,
 			FloorDepth: depth,
 			Question:   question,
@@ -1334,7 +1323,7 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		})
 		if err != nil {
 			if errors.Is(err, console.ErrInterrupted) {
-				interruptedExec = execDone
+				interruptedExec = tool.done
 				if cancel != nil {
 					// Stop the outer evaluation first so JS cannot catch the
 					// Agent's rejection. The session slot may then be reused.

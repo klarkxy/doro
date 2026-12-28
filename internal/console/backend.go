@@ -33,6 +33,9 @@ type SubmitRequest struct {
 // SubmitOutcome reports the backend outcome of a single submitted turn.
 type SubmitOutcome struct {
 	Submission SubmissionID
+	// Pair SessionID with VMGeneration to identify live references. A
+	// recreated host session under the same name can start at generation 1.
+	SessionID string
 	// VMGeneration identifies the VM after the turn, including any reset.
 	// SessionClosed also invalidates live references before a VM is rebuilt.
 	VMGeneration  int

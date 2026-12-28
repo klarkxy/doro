@@ -931,15 +931,9 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		}, fmt.Errorf("window: %s", msg)
 	}
 
-	prevCallID := r.win.setActiveToolCallID(req.CallID)
-	defer r.win.setActiveToolCallID(prevCallID)
-
 	execDone := make(chan struct{})
-	prevExecDone := r.win.setActiveExecDone(execDone)
-	defer func() {
-		r.win.setActiveExecDone(prevExecDone)
-		close(execDone)
-	}()
+	defer close(execDone)
+	ctx = context.WithValue(ctx, toolKey{}, toolOrigin{id: req.CallID, done: execDone})
 
 	seq := r.win.record.NextSeq()
 	res, err := sess.Submit(ctx, mode.Request{

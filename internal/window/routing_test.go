@@ -2,13 +2,16 @@ package window
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -138,4 +141,92 @@ func TestPromptConsumerBlockedPastSubmit(t *testing.T) {
 		close(resume)
 		synctest.Wait()
 	})
+}
+
+func TestRecreatedHostSessionInvalidatesReference(t *testing.T) {
+	key := host.SessionKey{Name: "same-name"}
+	b := NewHostBridge(key, mode.Options{})
+	mgr, err := host.NewManager(host.Config{DisableReaper: true, VMFactory: b.VMFactory()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	acquire := func() {
+		t.Helper()
+		if _, err := mgr.Acquire(t.Context(), key, host.AcquireOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	acquire()
+	w, err := New(Config{HostBridge: b, HostSessionControl: mgr.SessionControl(key)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	before, err := w.Submit(t.Context(), console.SubmitRequest{Code: "const original=42"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.CloseSession(t.Context(), key); err != nil {
+		t.Fatal(err)
+	}
+	acquire()
+	after, err := w.Submit(t.Context(), console.SubmitRequest{Code: "typeof original"}, nil)
+	if err != nil || before.SessionID == "" || after.SessionID == "" || before.SessionID == after.SessionID || before.VMGeneration != after.VMGeneration {
+		t.Fatalf("before %+v after %+v: %v", before, after, err)
+	}
+}
+
+func TestDirectAgentToolPromptOrigin(t *testing.T) {
+	ask := make(chan UserAskRequest, 1)
+	client := llm.NewMockClient(
+		func(_ context.Context, _ llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			call := llm.ToolCall{ID: "ask-1", Name: agent.DefaultToolName, Arguments: json.RawMessage(`{"code":"await user.ask('n')"}`)}
+			_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &call})
+			return llm.Response{ToolCalls: []llm.ToolCall{call}, StopReason: llm.StopReasonToolUse}, nil
+		}, func(context.Context, llm.Request, func(llm.Event) error) (llm.Response, error) {
+			return llm.Response{Content: "ok", StopReason: llm.StopReasonEndTurn}, nil
+		},
+	)
+	w, err := New(Config{Agent: &DoroConfig{Client: client, Model: "mock"}, UserAsker: func(_ context.Context, r UserAskRequest) (UserAskReply, error) {
+		ask <- r
+		return UserAskReply{HasDirectValue: true, DirectValue: 42}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	result, err := w.Session().Submit(t.Context(), mode.Request{Actor: "user", Code: "await doro.ask('test')"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case req := <-ask:
+		if req.Submission.Number != 0 || req.ToolCallID != "ask-1" {
+			t.Fatalf("bad direct tool identity %+v", req)
+		}
+	default:
+		t.Fatalf("no ask: %+v", result)
+	}
+}
+
+func TestHardInterruptInvalidatesLiveReference(t *testing.T) {
+	w, err := New(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	out, err := w.Submit(t.Context(), console.SubmitRequest{Code: "42"}, func(ev console.WindowEvent) error {
+		if ev.Type == console.EventInput {
+			return w.HardInterrupt()
+		}
+		return nil
+	})
+	if !out.SessionClosed || out.VMGeneration == 0 {
+		t.Fatalf("hard interruption not visible: %+v, %v", out, err)
+	}
+	next, err := w.Submit(t.Context(), console.SubmitRequest{Code: "42"}, nil)
+	if err != nil || next.SessionClosed || next.SessionID != out.SessionID || next.VMGeneration <= out.VMGeneration {
+		t.Fatalf("old=%+v next=%+v err=%v", out, next, err)
+	}
 }

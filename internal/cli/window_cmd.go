@@ -230,6 +230,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	// Keep the real directory selected at startup, including on reset.
 	// A symlink used to open the workspace can later point elsewhere.
 	dirs := opts.Common.EffectiveWorkDirs(opts.Effective.WorkDir)
+	dirsChanged := false
 	if a.Frontend != nil && strings.TrimSpace(a.Frontend.PrimaryWorkDir) != "" {
 		primary := host.ResolveWorkspaceDir(a.Frontend.PrimaryWorkDir)
 		reordered := []string{primary}
@@ -238,6 +239,9 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 			if resolved != "" && resolved != primary && !slices.Contains(reordered, resolved) {
 				reordered = append(reordered, resolved)
 			}
+		}
+		if !slices.Equal(reordered, dirs) {
+			dirsChanged = true
 		}
 		dirs = reordered
 	} else {
@@ -250,6 +254,17 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		opts.Common.WorkDir = dirs[0]
 		opts.Effective.WorkDir = dirs[0]
 		opts.Effective.WorkDirs = slices.Clone(dirs)
+	}
+	// If desktop overrode PrimaryWorkDir after CLI pre-built modules (e.g. with
+	// confine_workdir enabled), discard the pre-built bundle so generation 1
+	// constructs modules with the exact merged workspace directory list.
+	if dirsChanged {
+		initialBuildMu.Lock()
+		if initialBuild != nil {
+			_ = initialBuild.Close()
+			initialBuild = nil
+		}
+		initialBuildMu.Unlock()
 	}
 	hasCoding := hasCodingPreset(opts.Effective.Presets)
 	var saveFunc func(context.Context, string, []byte) (string, error)

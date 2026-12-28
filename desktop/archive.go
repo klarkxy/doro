@@ -108,7 +108,7 @@ func (a *workspace) buildArchiveRecoveryState(p *sheet) *archiveRecoveryState {
 	}
 	prevBoundary := p.boundary.normalize()
 	expectedKey := host.SessionKey{Namespace: prevBoundary.namespace(), Name: p.id}
-	identityMismatch := p.sessionKey.Name != "" && p.sessionKey.Normalize() != expectedKey
+	identityMismatch := p.identityCorrupt || (p.sessionKey.Name != "" && p.sessionKey.Normalize() != expectedKey)
 	boundaryChanged := p.boundaryChanged.Peek() || prevBoundary.fingerprint() != curBoundary.fingerprint() || identityMismatch
 	var diff []string
 	if boundaryChanged {
@@ -227,6 +227,50 @@ func validateRestoreCWD(savedCWD, projectDir string, confine bool) (string, stri
 	return resolved, ""
 }
 
+// buildLiveWakeRecoveryState builds the inline recovery banner directly from
+// the ArchiveRecord and History captured during host.Manager.Acquire so the
+// checkboxes always match the exact snapshot held by the live SessionControl.
+func (a *workspace) buildLiveWakeRecoveryState(p *sheet, cwdNotice string) *archiveRecoveryState {
+	bindings := sanitizeBindingSummaries(p.archivedBindings, p.redact)
+	filteredEnv := slices.Clone(p.filteredEnvKeys)
+	history := slices.Clone(p.wokeHistory)
+	archivedAt := p.archivedAt
+	reason := p.archiveReason
+	if p.wokeArchive != nil {
+		bindings = sanitizeBindingSummaries(p.wokeArchive.Bindings, p.redact)
+		filteredEnv = slices.Clone(p.wokeArchive.FilteredEnvKeys)
+		if !p.wokeArchive.ArchivedAt.IsZero() {
+			archivedAt = p.wokeArchive.ArchivedAt
+		}
+		if p.wokeArchive.Reason != "" {
+			reason = p.wokeArchive.Reason
+		}
+	}
+	rec := &archiveRecoveryState{
+		status:            archiveStatusAvailable,
+		vmGeneration:      p.generation.Peek(),
+		archivedAt:        archivedAt,
+		reason:            reason,
+		filteredEnv:       filteredEnv,
+		history:           history,
+		selected:          make(map[string]*ui.Signal[bool]),
+		restored:          make(map[string]bool),
+		cwdFallbackNotice: cwdNotice,
+		dismissed:         ui.NewSignal(false),
+		statusMessage:     ui.NewSignal(""),
+		revision:          ui.NewSignal(0),
+	}
+	for _, b := range bindings {
+		if b.Restorable {
+			rec.restorable = append(rec.restorable, b)
+			rec.selected[b.Name] = ui.NewSignal(false)
+		} else {
+			rec.skipped = append(rec.skipped, b)
+		}
+	}
+	return rec
+}
+
 // archiveSheet manually archives an idle HOT window via host.Manager so its
 // serializable bindings and public history are persisted to FileArchiveStore
 // and its physical VM is released. Never cancels an active run, and never
@@ -254,7 +298,12 @@ func (a *workspace) archiveSheet(windowID string) error {
 	p.waiting.Set(nil)
 	p.unread.Set(0)
 	a.ownedWindows[p.id] = true
-	p.recovery.Set(a.buildArchiveRecoveryState(p))
+	if proj := a.projectByID(p.projectID); proj != nil {
+		a.refreshArchiveBoundary(p, proj.Boundary)
+	} else {
+		p.recovery.Set(a.buildArchiveRecoveryState(p))
+	}
+	a.searchRev.Update(func(n int) int { return n + 1 })
 	a.persistState()
 	if err != nil {
 		return fmt.Errorf("归档持久化失败（VM 已释放）：%w", err)
@@ -290,8 +339,16 @@ func (a *workspace) closeSheet(windowID string) error {
 		}
 		closeErr = p.closeAndPurge()
 	} else if st == stateArchived {
-		expectedKey := host.SessionKey{Namespace: p.boundary.normalize().namespace(), Name: p.id}
-		if a.archiveStore != nil && !p.boundaryChanged.Peek() && (p.sessionKey.Name == "" || p.sessionKey.Normalize() == expectedKey) {
+		proj := a.projectByID(p.projectID)
+		curBoundary := p.boundary.normalize()
+		if proj != nil {
+			curBoundary = proj.Boundary.normalize()
+		}
+		expectedKey := host.SessionKey{Namespace: curBoundary.namespace(), Name: p.id}
+		compatible := !p.identityCorrupt && !p.boundaryChanged.Peek() &&
+			p.boundary.normalize().fingerprint() == curBoundary.fingerprint() &&
+			(p.sessionKey.Name == "" || p.sessionKey.Normalize() == expectedKey)
+		if a.archiveStore != nil && compatible {
 			if err := a.archiveStore.Delete(context.Background(), expectedKey); err != nil {
 				return fmt.Errorf("删除归档文件失败：%w", err)
 			}
@@ -398,9 +455,7 @@ func (a *workspace) reopenArchivedSheet(windowID string, selectedBindings []stri
 
 	var rec *archiveRecoveryState
 	if p.wokeFromArchive {
-		rec = a.buildArchiveRecoveryState(p)
-		rec.vmGeneration = p.generation.Peek()
-		rec.cwdFallbackNotice = cwdNotice
+		rec = a.buildLiveWakeRecoveryState(p, cwdNotice)
 		for _, name := range selectedBindings {
 			if sig := rec.selected[name]; sig != nil {
 				sig.Set(true)
@@ -570,9 +625,13 @@ func (a *workspace) archivedView(p *sheet) {
 					ui.Column().Style(s.Padding(14), s.Gap(8), s.Background(side), s.Radius(8), s.Width(s.Fill)).Children(func() {
 						ui.Text("归档读取失败").Style(s.FontWeight(s.Semibold), s.TextColor(s.Palette.Danger))
 						ui.Text(rec.loadError).Style(muted, s.FontSize(13))
+						ui.Show(func() bool { return rec.statusMessage.Get() != "" }, func() {
+							ui.Text(rec.statusMessage).Style(s.TextColor(s.Palette.Danger), s.FontSize(13))
+						})
 						ui.Row().Style(s.Gap(10), s.Padding(4, 0, 0, 0)).Children(func() {
 							ui.PrimaryButton("重试加载归档").OnClick(func() {
 								p.recovery.Set(a.buildArchiveRecoveryState(p))
+								a.searchRev.Update(func(n int) int { return n + 1 })
 							})
 							ui.Button("永久关闭窗口").OnClick(func() {
 								if err := a.closeSheet(p.id); err != nil {
@@ -588,6 +647,9 @@ func (a *workspace) archivedView(p *sheet) {
 					ui.Column().Style(s.Padding(14), s.Gap(8), s.Background(side), s.Radius(8), s.Width(s.Fill)).Children(func() {
 						ui.Text("归档快照已过期或不存在").Style(s.FontWeight(s.Semibold))
 						ui.Text("该窗口的磁盘归档已过期、被清理或未能持久化保存，无可恢复变量。重新打开将在同一项目中创建全新空白会话（新 VM）。").Style(muted, s.FontSize(13))
+						ui.Show(func() bool { return rec.statusMessage.Get() != "" }, func() {
+							ui.Text(rec.statusMessage).Style(s.TextColor(s.Palette.Danger), s.FontSize(13))
+						})
 						ui.Row().Style(s.Gap(10), s.Padding(4, 0, 0, 0)).Children(func() {
 							ui.PrimaryButton("打开空白会话（新 VM）").OnClick(func() {
 								if err := a.reopenArchivedSheet(p.id, nil); err != nil {

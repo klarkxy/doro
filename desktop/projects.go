@@ -395,6 +395,13 @@ func archiveStoreDir(layoutPath string) string {
 	return filepath.Join(filepath.Dir(layoutPath), "archives")
 }
 
+var (
+	errCorruptWorkspaceState     = errors.New("workspace state JSON is corrupt")
+	errUnsupportedWorkspaceState = errors.New("unsupported workspace state version")
+)
+
+// loadWorkspaceState performs a strictly read-only parse of workspace.json.
+// Returns (nil, nil) only when the file does not exist.
 func loadWorkspaceState(path string) (*persistedWorkspaceState, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, nil
@@ -408,43 +415,12 @@ func loadWorkspaceState(path string) (*persistedWorkspaceState, error) {
 	}
 	var st persistedWorkspaceState
 	if err := json.Unmarshal(raw, &st); err != nil {
-		// Preserve corrupt workspace index aside instead of silently overwriting.
-		_ = os.Rename(path, fmt.Sprintf("%s.corrupt-%d", path, time.Now().UnixNano()))
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", errCorruptWorkspaceState, err)
 	}
 	if st.Version != desktopStateVersion {
-		return nil, fmt.Errorf("unsupported workspace state version %d", st.Version)
+		return nil, fmt.Errorf("%w: %d", errUnsupportedWorkspaceState, st.Version)
 	}
 	return &st, nil
-}
-
-func withWorkspaceLock(path string, fn func() error) error {
-	if strings.TrimSpace(path) == "" {
-		return fn()
-	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	lockPath := path + ".lock"
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err == nil {
-			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
-			_ = f.Close()
-			defer os.Remove(lockPath)
-			return fn()
-		}
-		if info, statErr := os.Stat(lockPath); statErr == nil && time.Since(info.ModTime()) > 10*time.Second {
-			_ = os.Remove(lockPath)
-			continue
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("workspace lock busy: %w", err)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
 }
 
 func saveWorkspaceState(path string, st persistedWorkspaceState) error {
@@ -643,14 +619,14 @@ func (a *workspace) refreshArchiveBoundary(s *sheet, currentBoundary capabilityB
 	prevBoundary := s.boundary.normalize()
 	curBoundary := currentBoundary.normalize()
 	expectedKey := host.SessionKey{Namespace: prevBoundary.namespace(), Name: s.id}
-	identityMismatch := s.sessionKey.Name != "" && s.sessionKey.Normalize() != expectedKey
+	identityMismatch := s.identityCorrupt || (s.sessionKey.Name != "" && s.sessionKey.Normalize() != expectedKey)
 	prevFP := prevBoundary.fingerprint()
 	curFP := curBoundary.fingerprint()
 	if prevFP != curFP || identityMismatch {
 		s.boundaryChanged.Set(true)
 		s.boundaryDiff = describeBoundaryDiff(prevBoundary, curBoundary)
 		if identityMismatch {
-			s.boundaryDiff = append(s.boundaryDiff, "归档会话键与窗口身份不一致，已隔离")
+			s.boundaryDiff = append(s.boundaryDiff, "归档会话键或指纹与窗口身份不一致，已隔离")
 		}
 		s.recovery.Set(a.buildArchiveRecoveryState(s))
 		return
@@ -661,11 +637,16 @@ func (a *workspace) refreshArchiveBoundary(s *sheet, currentBoundary capabilityB
 }
 
 func (a *workspace) persistState() {
-	if a.statePath == "" || a.restoringState {
+	if a.statePath == "" || a.restoringState || a.stateReadOnly {
 		return
 	}
 	err := withWorkspaceLock(a.statePath, func() error {
-		disk, _ := loadWorkspaceState(a.statePath)
+		disk, loadErr := loadWorkspaceState(a.statePath)
+		if loadErr != nil {
+			// Never overwrite an unreadable, unsupported-version, or unbacked-up
+			// workspace.json with a partial in-memory state.
+			return loadErr
+		}
 
 		var nextRev uint64 = 1
 		nextSeq := a.next
@@ -760,7 +741,14 @@ func (a *workspace) persistState() {
 			Projects:        mergedProjects,
 			Windows:         mergedWindows,
 		}
-		return saveWorkspaceState(a.statePath, st)
+		if err := saveWorkspaceState(a.statePath, st); err != nil {
+			return err
+		}
+		// Clear one-shot deletion tombstones after committing them so another
+		// instance re-adding the same project later won't be re-deleted by us.
+		clear(a.removedProjects)
+		clear(a.removedWindows)
+		return nil
 	})
 	if err != nil {
 		log.Printf("save workspace state: %v", err)

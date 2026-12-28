@@ -11,7 +11,7 @@ import (
 )
 
 var (
-	oscSeqRe = regexp.MustCompile(`(?:\x1b\]|\x9d)[^\x07\x1b]*(?:\x07|\x1b\\|$)`)
+	oscSeqRe = regexp.MustCompile(`(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)`)
 	escSeqRe = regexp.MustCompile(`\x1b[@-_]`)
 )
 
@@ -184,19 +184,20 @@ func (a *workspace) applyAutoTitle(s *sheet, raw string, isAI bool) bool {
 	if s == nil || s.titleSource != titleDefault {
 		return false
 	}
-	safeRaw := raw
-	if s.redact != nil {
-		if redacted := s.redact(raw); redacted != raw {
-			// A secret matched anywhere in the submission: avoid persisting
-			// even a partial literal prefix into workspace.json.
-			s.title.Set("受保护输入")
-			s.titleSource = titleAuto
-			a.persistState()
-			return true
-		}
-		safeRaw = redactedOrRaw(s.redact, raw)
+	// First check whether the raw input is meaningful at all; punctuation-only
+	// or empty-comment inputs must leave titleDefault intact.
+	if autoTitleFromInput(raw, isAI) == "" {
+		return false
 	}
-	title := autoTitleFromInput(safeRaw, isAI)
+	if s.redact != nil && s.redact(raw) != raw {
+		// A secret matched anywhere in the submission: avoid persisting
+		// even a partial literal prefix into workspace.json.
+		s.title.Set("受保护输入")
+		s.titleSource = titleAuto
+		a.persistState()
+		return true
+	}
+	title := autoTitleFromInput(raw, isAI)
 	if title == "" {
 		return false
 	}
@@ -207,13 +208,6 @@ func (a *workspace) applyAutoTitle(s *sheet, raw string, isAI bool) bool {
 	s.titleSource = titleAuto
 	a.persistState()
 	return true
-}
-
-func redactedOrRaw(redact func(string) string, raw string) string {
-	if redact == nil {
-		return raw
-	}
-	return redact(raw)
 }
 
 // renameSheet applies a user-initiated rename and permanently protects the

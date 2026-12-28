@@ -195,6 +195,8 @@ func standalone(a *workspace, p *sheet) error {
 	p.ctrl = ctrl
 	p.sessionKey = key
 	p.wokeFromArchive = acq.WokeFromArchive
+	p.wokeArchive = acq.PreviousArchive
+	p.wokeHistory = slices.Clone(acq.Session.History)
 	if acq.Session.VMGeneration > 0 {
 		p.generation.Set(acq.Session.VMGeneration)
 	}
@@ -336,6 +338,8 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 					p.sessionKey = key
 				}
 				p.wokeFromArchive = acq.WokeFromArchive
+				p.wokeArchive = acq.PreviousArchive
+				p.wokeHistory = slices.Clone(acq.Session.History)
 				if acq.Session.VMGeneration > 0 {
 					p.generation.Set(acq.Session.VMGeneration)
 				}

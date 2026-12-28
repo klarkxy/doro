@@ -865,14 +865,21 @@ func TestMargoRegressionSuite(t *testing.T) {
 	if err := a.archiveSheet(w.id); err != nil {
 		t.Fatal(err)
 	}
-	// Delete underlying archive from store to simulate expiration.
+	// Delete underlying archive from store to simulate expiration, then re-select
+	// the window through normal UI switching to trigger live refresh.
 	if err := a.archiveStore.Delete(context.Background(), w.sessionKey); err != nil {
 		t.Fatal(err)
 	}
-	w.recovery.Set(a.buildArchiveRecoveryState(w))
+	if err := a.addSheet(); err != nil {
+		t.Fatal(err)
+	}
+	a.selectWindow(w.id)
 	tt.Frame()
 	if rec := w.recovery.Peek(); rec == nil || rec.status != archiveStatusMissing || len(rec.restorable) != 0 {
 		t.Fatalf("missing archive still exposed restorable items: %+v", rec)
+	}
+	if !tt.HasText("归档快照已过期或不存在") {
+		t.Fatalf("missing expired-archive notice in UI: %v", tt.Texts())
 	}
 	if err := a.reopenArchivedSheet(w.id, nil); err != nil {
 		t.Fatal(err)
@@ -883,6 +890,29 @@ func TestMargoRegressionSuite(t *testing.T) {
 	}
 	a.close()
 	tt.Close()
+
+	// 3b. Unsupported workspace.json version must NOT be overwritten on startup/close.
+	badLayout := filepath.Join(root, "unsupported-state", "layout.json")
+	badStatePath := workspaceStatePath(badLayout)
+	if err := os.MkdirAll(filepath.Dir(badStatePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	futureJSON := `{"version":999,"projects":[{"id":"p1","dir":"future"}]}`
+	if err := os.WriteFile(badStatePath, []byte(futureJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	roApp, err := newWorkspace(proj, badLayout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roApp.close()
+	gotFuture, err := os.ReadFile(badStatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotFuture) != futureJSON {
+		t.Fatalf("unsupported workspace.json was overwritten: %q", string(gotFuture))
+	}
 
 	// 4. Two concurrent desktop instances sharing workspace.json preserve each other's projects/windows
 	// and never collide on archive keys.

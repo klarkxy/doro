@@ -61,6 +61,7 @@ type workspace struct {
 	picker                      *ui.Signal[bool]
 	closed                      atomic.Bool
 	restoringState              bool
+	stateReadOnly               bool
 	next                        int
 }
 
@@ -204,11 +205,36 @@ func (a *workspace) hydrateOrInit(initialDir string, boundaryOverride *capabilit
 		a.dir = initialProj.Dir
 	}
 
-	persisted, err := loadWorkspaceState(a.statePath)
-	if err != nil {
-		a.errorText.Set("工作区索引文件损坏，已备份旧文件并以全新状态启动。")
+	var persisted *persistedWorkspaceState
+	var loadErr error
+	var corruptBackedUp bool
+	if a.statePath != "" {
+		_ = withWorkspaceLock(a.statePath, func() error {
+			persisted, loadErr = loadWorkspaceState(a.statePath)
+			if loadErr != nil && errors.Is(loadErr, errCorruptWorkspaceState) {
+				if renErr := os.Rename(a.statePath, fmt.Sprintf("%s.corrupt-%d", a.statePath, time.Now().UnixNano())); renErr == nil {
+					corruptBackedUp = true
+				}
+			}
+			return nil
+		})
 	}
-	if err != nil || persisted == nil {
+	if loadErr != nil {
+		if corruptBackedUp {
+			a.errorText.Set("工作区索引文件损坏，已备份旧文件并以全新状态启动。")
+		} else if errors.Is(loadErr, errUnsupportedWorkspaceState) {
+			a.stateReadOnly = true
+			a.errorText.Set("工作区索引版本不兼容，已以只读模式启动，未覆盖原文件。")
+		} else {
+			a.stateReadOnly = true
+			a.errorText.Set("读取工作区索引失败，已以只读模式启动，未覆盖原文件。")
+		}
+		if initialProj != nil {
+			a.selectedProject.Set(initialProj.ID)
+		}
+		return
+	}
+	if persisted == nil {
 		if initialProj != nil {
 			a.selectedProject.Set(initialProj.ID)
 		}
@@ -249,9 +275,9 @@ func (a *workspace) hydrateOrInit(initialDir string, boundaryOverride *capabilit
 		var loadedHistory []host.TurnRecord
 		pwBoundary := pw.Boundary.normalize()
 		expectedKey := host.SessionKey{Namespace: pwBoundary.namespace(), Name: pw.ID}
-		keyConsistent := (pw.SessionKey.Name == "" || pw.SessionKey.Normalize() == expectedKey) &&
-			(pw.BoundaryFingerprint == "" || pw.BoundaryFingerprint == pwBoundary.fingerprint())
-		if st == stateArchived && a.archiveStore != nil && keyConsistent &&
+		identityCorrupt := (pw.SessionKey.Name != "" && pw.SessionKey.Normalize() != expectedKey) ||
+			(pw.BoundaryFingerprint != "" && pw.BoundaryFingerprint != pwBoundary.fingerprint())
+		if st == stateArchived && a.archiveStore != nil && !identityCorrupt &&
 			pwBoundary.fingerprint() == proj.Boundary.normalize().fingerprint() {
 			// Only load persisted archive details when identity & capability boundary match.
 			if loaded, loadErr := a.archiveStore.Load(context.Background(), expectedKey); loadErr == nil && loaded != nil {
@@ -282,6 +308,7 @@ func (a *workspace) hydrateOrInit(initialDir string, boundaryOverride *capabilit
 			s.sessionKey = expectedKey
 		}
 		s.boundary = pwBoundary
+		s.identityCorrupt = identityCorrupt
 		if pw.CWD != "" {
 			s.cwd.Set(pw.CWD)
 		}
@@ -347,7 +374,10 @@ type sheet struct {
 	boundary          capabilityBoundary
 	boundaryChanged   *ui.Signal[bool]
 	boundaryDiff      []string
+	identityCorrupt   bool
 	wokeFromArchive   bool
+	wokeArchive       *host.ArchiveRecord
+	wokeHistory       []host.TurnRecord
 	probeOnly         bool
 	reopening         bool
 	mgr               *host.Manager
@@ -630,6 +660,13 @@ func (a *workspace) selectWindow(id string) {
 	if s.projectID != "" {
 		a.selectedProject.Set(s.projectID)
 	}
+	if s.state.Peek() == stateArchived {
+		if proj := a.projectByID(s.projectID); proj != nil {
+			a.refreshArchiveBoundary(s, proj.Boundary)
+		} else {
+			s.recovery.Set(a.buildArchiveRecoveryState(s))
+		}
+	}
 	a.current.Set(s.id)
 	a.drawer.Set(false)
 	a.persistState()
@@ -831,6 +868,9 @@ func (a *workspace) submit(s *sheet) {
 					before := len(s.rows.Peek())
 					s.consume(ev)
 					if len(s.rows.Peek()) > before {
+						if ev.Type == console.EventTextDelta && a.current.Peek() != s.id {
+							s.streamUnread = true
+						}
 						a.markUnreadIfInactive(s)
 					} else if ev.Type == console.EventTextDelta && ev.Text != "" {
 						if a.current.Peek() != s.id && !s.streamUnread {

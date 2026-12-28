@@ -331,6 +331,8 @@ func (s *sheet) finish(out console.SubmitOutcome, err error) {
 		s.append("note", "结束", "窗口已关闭")
 	case out.SessionClosed:
 		s.append("note", "中断", "执行环境已关闭，下一次提交会创建新环境。")
+	case out.ResetPending:
+		s.append("note", "重置", "宿主已安排重置，请勿继续引用旧结果。")
 	case out.VMGeneration > s.generation.Peek():
 		s.append("note", "重置", "已切换到新的执行环境。")
 	case stopping:
@@ -393,6 +395,10 @@ func (s *sheet) consume(ev console.WindowEvent) {
 				write("error", "错误", end.Error)
 			}
 			write("note", "提示", end.Notice)
+		}
+	case console.EventAskPrompt:
+		if ev.AskPrompt != nil {
+			write("note", "追问", ev.AskPrompt.Question)
 		}
 	case console.EventPermissionReply:
 		if ev.PermissionReply != nil && string(ev.PermissionReply.Decision) == "deny" {

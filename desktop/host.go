@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"strings"
 	"sync"
@@ -33,7 +32,7 @@ func standalone(a *workspace, p *sheet) error {
 
 // A separate CLI host per sheet shares the same configuration validation,
 // bootstrap, path guards, model policy, tool timeout and VM reset machinery
-// as the terminal client. No terminal editor or signal reader is started.
+// as the terminal client. The desktop owns prompts and interrupt delivery.
 func configured(setup func(*cli.App), args ...string) openWindow {
 	return func(a *workspace, p *sheet) error {
 		app := cli.NewApp("", strings.NewReader(""), io.Discard, io.Discard)
@@ -108,6 +107,9 @@ func (a *workspace) present(p *sheet, v *interaction) {
 		case <-v.done:
 			return
 		default:
+		}
+		if v.question != nil {
+			p.consume(console.WindowEvent{Type: console.EventAskPrompt, AskPrompt: &console.AskPromptEvent{Question: v.question.Request.Question}})
 		}
 		p.waiting.Set(v)
 		if p.list != nil && p.list.AtEnd() {
@@ -198,7 +200,7 @@ func (p *sheet) selectModel(name string) error {
 		return window.ErrModelNotConfigured
 	}
 	if _, err := d.Set(map[string]any{"model": name}); err != nil {
-		return fmt.Errorf("切换模型失败，请检查模型配置")
+		return errors.New("切换模型失败，请检查模型配置")
 	}
 	p.model.Set(d.Status().Model)
 	p.modelRevision.Update(func(n int) int { return n + 1 })

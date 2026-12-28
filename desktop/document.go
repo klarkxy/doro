@@ -78,10 +78,13 @@ func (a *workspace) line(p *sheet, r *row) {
 		if r.kind == "error" || r.kind == "log" || r.kind == "note" {
 			text.Style(s.TextColor(color))
 		}
-		if r.kind == "input" {
+		if r.kind == "input" || r.kind == "question" || r.kind == "tool" {
 			action("pencil-line", "复制到提示符", "", func() {
 				if p.run.Peek() != nil || p.ended.Peek() {
 					return
+				}
+				if p.ai.Peek() != (r.kind == "question") {
+					p.toggleMode()
 				}
 				old := p.draft.String()
 				if old != "" {
@@ -143,7 +146,7 @@ func (a *workspace) prompt(p *sheet, r *row) {
 					st.NoAutoClose = true
 					st.Label = "AI 输入"
 					st.Placeholder = "输入问题…"
-					st.Font.Family = a.c.Theme().Font
+					st.Font.Family = ui.Untrack(a.c.Theme).Font
 				}
 				st.OnInput = func(ev editor.InputEvent) bool {
 					if ev.Kind != editor.InputKeyDown || st.Composing() {

@@ -37,7 +37,7 @@ func (a *workspace) busy(p *sheet) {
 				})
 				return
 			}
-			ui.Text(v.question.Request.Question).Style(s.FontWeight(s.Semibold)).Selectable()
+			ui.Text("回答这次追问").Style(s.FontWeight(s.Semibold))
 			if v.reply == nil {
 				v.reply = ui.NewSignal("")
 				v.asJS = ui.NewSignal(false)
@@ -66,7 +66,7 @@ func (a *workspace) markdownRow(r *row) {
 
 func (a *workspace) modelButton() {
 	ui.Show(func() bool { return a.active().model.Get() != "" }, func() {
-		button := ui.ButtonBase().Label("选择模型").Style(s.Padding(6, 9), s.Radius(6), s.MaxWidth(255),
+		button := ui.ButtonBase().Label("选择模型").Tooltip(func() string { return a.active().model.Get() }).Style(s.Padding(6, 9), s.Radius(6), s.MaxWidth(255),
 			s.Hover(s.Background(s.Palette.SurfaceHover)))
 		button.Children(func() {
 			ui.Row().Style(s.Gap(6)).Children(func() {
@@ -110,7 +110,7 @@ func (a *workspace) modelButton() {
 											return
 										}
 										msg.Set("")
-									}).Style(s.Justify(s.Start), s.Width(s.Fill))
+									}).Style(s.Justify(s.Start), s.Width(s.Fill)).Disabled(func() bool { return p.run.Get() != nil || p.ended.Get() })
 								}
 							})
 						})
@@ -128,7 +128,9 @@ func (a *workspace) modelButton() {
 								}
 							})
 						}
-						ui.Text(fmt.Sprintf("当前推理强度 %s", status.Effort.Effective())).Style(muted, s.FontSize(12))
+						if status.Capabilities != nil && status.Capabilities.Reasoning.IsSupported() {
+							ui.Text(fmt.Sprintf("当前推理强度 %s", status.Effort.Effective())).Style(muted, s.FontSize(12))
+						}
 					})
 					ui.Text(msg).Style(s.TextColor(s.Palette.Danger))
 					ui.Button("完成").OnClick(func() { open.Set(false); a.focus() })

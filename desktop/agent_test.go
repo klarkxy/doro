@@ -216,3 +216,70 @@ func TestLocalMagpie(t *testing.T) {
 	}
 	runAgentFlow(t, model, nil)
 }
+
+func TestPromptApprovalLifecycle(t *testing.T) {
+	a, tt := agentFixture(t, "mock", mockAgent())
+	p := a.active()
+	tt.Type("ask")
+	tt.Key(0, ui.KeyEnter)
+	awaitUI(t, tt, p, func() bool { return p.waiting.Peek() != nil })
+	confirm := p.waiting.Peek()
+	if confirm.confirm == nil || confirm.answer("yes", false) {
+		t.Fatal("a text reply could authorize code")
+	}
+	if p.selectModel("mock-alt") == nil || p.setEffort(llm.EffortHigh) == nil {
+		t.Fatal("changed model while active")
+	}
+	p.stop()
+	waitIdle(t, tt, p)
+	confirm.decide(true)
+	if p.waiting.Peek() != nil {
+		t.Fatal("stale approval")
+	}
+	switchMode(t, tt, p, false)
+	runLine(t, tt, p, "typeof answer")
+	if !tt.HasText("undefined") {
+		t.Fatal("unapproved JS ran")
+	}
+}
+
+func TestNoModelAndBrokenConfig(t *testing.T) {
+	for _, broken := range []bool{false, true} {
+		dir, home := t.TempDir(), t.TempDir()
+		var args []string
+		if broken {
+			path := filepath.Join(home, "config.json")
+			if err := os.WriteFile(path, []byte(`{"api_key":"never-print",broken}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			args = []string{"--config", path}
+		}
+		a, err := workspaceWith(dir, "", configured(func(app *cli.App) {
+			app.Getenv = func(key string) string {
+				switch key {
+				case "HOME", "APPDATA", "USERPROFILE", "XDG_CONFIG_HOME":
+					return home
+				}
+				return ""
+			}
+		}, args...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := a.active()
+		if p.win.Doro() != nil || p.ai.Peek() {
+			t.Fatal("expected JS only")
+		}
+		tt := ui.NewTester(a.view, 960, 640)
+		tt.Advance(time.Second)
+		if tt.HasText("never-print") || broken != tt.HasText("无法加载") {
+			t.Fatalf("config message mismatch %q", tt.Texts())
+		}
+		runLine(t, tt, p, "21 * 2")
+		if !tt.HasText("42") {
+			t.Fatal(tt.Texts())
+		}
+		a.close()
+		tt.Close()
+	}
+}

@@ -44,6 +44,9 @@ func smokeHost() error {
 	}
 	defer app.close()
 	var loaded atomic.Bool
+	var stage atomic.Value
+	stage.Store("create native window")
+	var loadError error
 	mygo.App.SetName("doro GUI smoke")
 	mygo.App.WhenReady(func() {
 		pane := ui.NewSignal[*mygo.WebView](nil)
@@ -58,16 +61,30 @@ func smokeHost() error {
 				}).Second().Style(full)
 			})})
 		if !*nativeWeb {
-			w.Update(func() { w.SetContentSize(840, 520); loaded.Store(true); w.Close() })
+			stage.Store("first native frame")
+			w.OnReadyToShow(func() {
+				stage.Store("resize native content")
+				w.OnResize(func() {
+					width, height := w.ContentSize()
+					if width == 840 && height == 520 && loaded.CompareAndSwap(false, true) {
+						stage.Store("native window shutdown")
+						w.Update(w.Close)
+					}
+				})
+				w.SetContentSize(840, 520)
+			})
 			return
 		}
+		stage.Store("create WebView")
 		v, e := w.NewWebView(mygo.WebViewOptions{Page: mygo.PageOptions{Untrusted: true}})
 		if e != nil {
-			fmt.Fprintln(os.Stderr, e)
+			loadError = e
 			w.Close()
 			return
 		}
+		stage.Store("load local WebView page")
 		pane.Set(v)
+		v.Page().OnDidFailLoad(func(e *mygo.LoadError) { loadError = fmt.Errorf("WebView load failed: %v", e); w.Update(w.Close) })
 		v.Page().OnPageTitleUpdated(func(event *mygo.TitleEvent) {
 			if event.Title != "doro-local-test" || !loaded.CompareAndSwap(false, true) {
 				return
@@ -75,9 +92,11 @@ func smokeHost() error {
 			// Destroy the view and let WebView2 dispatch its final callbacks
 			// while the parent still has a live message pump.
 			w.Update(func() {
+				stage.Store("destroy WebView")
 				w.SetContentSize(860, 600)
 				pane.Set(nil)
 				v.Destroy()
+				stage.Store("native window shutdown")
 				time.AfterFunc(time.Second, w.Close)
 			})
 		})
@@ -89,8 +108,11 @@ func smokeHost() error {
 	if err := mygo.App.Run(); err != nil {
 		return err
 	}
+	if loadError != nil {
+		return loadError
+	}
 	if timedOut.Load() {
-		return fmt.Errorf("native host shutdown timed out")
+		return fmt.Errorf("timed out at %s", stage.Load())
 	}
 	if !loaded.Load() {
 		return fmt.Errorf("WebView did not report the static fixture title")

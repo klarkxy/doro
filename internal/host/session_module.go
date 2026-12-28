@@ -266,7 +266,7 @@ func (c *SessionControl) PublishedIdentity() (string, int, bool) {
 	if s == nil {
 		return "", 0, false
 	}
-	return s.id, s.vmGen, !c.mgr.closed && s.state == StateHot && s.vm != nil && !s.closing && s.opKind == opNone && s.postTurn == postTurnNone
+	return s.id, s.vmGen, !c.mgr.closed && s.state == StateHot && s.vm != nil && !s.closing && (s.opKind == opNone || s.opKind == opCreatingVM) && s.postTurn == postTurnNone
 }
 
 // Status returns read-only status metadata for the logical session.

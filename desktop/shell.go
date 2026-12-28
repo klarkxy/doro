@@ -87,39 +87,38 @@ func (a *workspace) view() {
 	a.c = ui.Current()
 	a.c.SetThemes(ui.LightTheme().WithAccent(pink), ui.DarkTheme().WithAccent(pink))
 	ui.Effect(func() { a.c.SetZoom(a.zoom.Get()) })
-	ui.Watch(a.leftWidth.Get, func(w, _ float32) { a.leftWidth.Set(max(168, min(420, w))) })
-	ui.Watch(a.rightWidth.Get, func(w, _ float32) { a.rightWidth.Set(max(200, min(500, w))) })
-	ui.Effect(func() {
-		width := a.c.Size().Get().Width
-		if width < 840 {
-			return
-		}
-		left, right := a.leftWidth.Get(), a.rightWidth.Get()
-		if a.left.Get() && a.right.Get() {
-			if left+right > width-300 {
-				left = min(left, (width-300)*.48)
-				a.leftWidth.Set(left)
-				a.rightWidth.Set(min(right, width-300-left))
-			}
-		}
-	})
 	ui.Watch(a.narrow, func(_, _ bool) { a.drawer.Set(false); a.inspector.Set(false) })
 	ui.Watch(a.current.Get, func(_, _ string) { a.drawer.Set(false); a.c.Post(a.focus) })
-	ui.Shortcut(ui.Cmd, ui.KeyB, a.toggleLeft)
-	ui.Shortcut(ui.Cmd, ui.KeyN, a.openWindow)
-	ui.Shortcut(ui.Cmd, ui.KeyI, a.showDetails)
+	once := func(key ui.Key, fn func()) {
+		ui.Shortcut(ui.Cmd, key, func() {
+			if !a.c.ShortcutRepeated() {
+				fn()
+			}
+		})
+	}
+	once(ui.KeyB, a.toggleLeft)
+	once(ui.KeyN, a.openWindow)
+	once(ui.KeyI, a.showDetails)
 	ui.Shortcut(ui.Cmd, ui.KeyEnd, a.bottom)
-	ui.Shortcut(ui.Cmd, ui.KeyC, func() { a.active().stop() })
+	once(ui.KeyC, func() { a.active().stop() })
 	ui.Shortcut(0, ui.KeyEscape, func() {
 		a.drawer.Set(false)
 		a.inspector.Set(false)
 		a.focus()
 	})
 	ui.Column().Style(full, s.Background(surface)).Children(func() {
-		ui.Split(a.leftWidth, a.sidebar, func() {
-			ui.Split(a.rightWidth, a.mainPane, func() { a.rightPane(false) }).Second().Reset(304).
+		outer := ui.Split(a.leftWidth, a.sidebar, func() {
+			ui.Split(a.rightWidth, a.mainPane, func() { a.rightPane(false) }).Second().Reset(304).Limits(ui.SplitLimits{FirstMin: 300, SecondMin: 200, SecondMax: 500}).
 				Collapsed(func() bool { return a.narrow() || !a.right.Get() }).Style(full)
-		}).Reset(244).Collapsed(func() bool { return a.narrow() || !a.left.Get() }).Style(full)
+		}).Reset(244).Collapsed(func() bool { return a.narrow() || !a.left.Get() })
+		outer.Style(full)
+		ui.Effect(func() {
+			remaining := float32(300)
+			if a.right.Get() {
+				remaining += 201
+			}
+			outer.Limits(ui.SplitLimits{FirstMin: 168, FirstMax: 420, SecondMin: remaining})
+		})
 	})
 	// MyGo's mobile drawer reads the layout direction once at mount.
 	ui.Untrack(func() struct{} {

@@ -146,6 +146,9 @@ func (a *workspace) prompt(p *sheet, r *row) {
 				}
 				st.Font.Size = float32(font)
 				st.OnInput = func(ev editor.InputEvent) bool {
+					if ev.Kind == editor.InputKeyDown || ev.Kind == editor.InputText || ev.Kind == editor.InputCommand {
+						a.revealCaret(p, st)
+					}
 					if ev.Kind != editor.InputKeyDown {
 						return false
 					}
@@ -175,6 +178,9 @@ func (a *workspace) prompt(p *sheet, r *row) {
 						p.pos = len(p.history)
 						return true
 					case ev.Mods == 0 && (ev.Key == ui.KeyUp || ev.Key == ui.KeyDown) && st.SelectedText() == "":
+						if len(st.Selections()) != 1 {
+							return false
+						}
 						caret, ok := st.Rect(st.Cursor())
 						edge := 0
 						if ev.Key == ui.KeyDown {
@@ -215,5 +221,27 @@ func (a *workspace) prompt(p *sheet, r *row) {
 				a.submit(p)
 			}
 		}).KeepFocus().Disabled(func() bool { st := p.editors[p.draft]; return st != nil && st.Composing() }).Style(s.TextColor(pink))
+	})
+}
+
+// Only a user edit or a movement key requests a reveal. Scrolling through
+// the transcript or receiving output must leave the reader's place alone.
+func (a *workspace) revealCaret(p *sheet, st *editor.State) {
+	a.c.Post(func() {
+		if a.closed.Load() || a.current.Peek() != p.id || p.run.Peek() != nil || p.list == nil ||
+			!p.field.Valid() || p.editors[p.draft] != st || !st.Focused() {
+			return
+		}
+		caret, ok := st.Rect(st.Cursor())
+		if !ok {
+			return
+		}
+		viewport := p.list.Bounds()
+		y := p.field.Bounds().Y + caret.Y
+		if y < viewport.Y {
+			p.list.ScrollBy(y - viewport.Y - 6)
+		} else if y+caret.H > viewport.Y+viewport.H {
+			p.list.ScrollBy(y + caret.H - viewport.Y - viewport.H + 6)
+		}
 	})
 }

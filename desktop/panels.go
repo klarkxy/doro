@@ -34,13 +34,14 @@ func (a *workspace) registerPanel(p *panel) (func(), error) {
 			return
 		}
 		removed = true
+		if a.panel.Peek() == p {
+			a.panel.Set(nil)
+		}
+		// Disposing the old view can itself unregister more views.
 		list := a.panels.Peek()
 		i := slices.Index(list, p)
 		if i < 0 {
 			return
-		}
-		if a.panel.Peek() == p {
-			a.panel.Set(nil)
 		}
 		a.panels.Set(slices.Delete(slices.Clone(list), i, i+1))
 	}, nil

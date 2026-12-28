@@ -904,7 +904,7 @@ func (r *windowFloorRunner) valueBoundForCall(callID string) bool {
 
 func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) (agent.ExecResult, error) {
 	sess := r.sess
-	if sess == nil || sess.Closed() {
+	if r.Closed() {
 		return agent.ExecResult{
 			Status:            agent.StatusCapabilityMissing,
 			SessionClosed:     true,

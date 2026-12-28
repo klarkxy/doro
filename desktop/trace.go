@@ -8,7 +8,6 @@ import (
 	"unicode/utf8"
 
 	ccagent "github.com/ELY-Open-Source/CrychicUI/agent"
-	cccode "github.com/ELY-Open-Source/CrychicUI/code"
 	"github.com/ELY-Open-Source/CrychicUI/icon"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -35,26 +34,26 @@ const (
 )
 
 type traceStep struct {
-	eventID   string
-	callID    string
-	actor     string
-	code      string
-	status    string
-	duration  time.Duration
-	turnLabel string
-	showIndex int64
-	startRow  *row
-	logRows   []*row
-	resultRow *row
-	errorRow  *row
-	askRows   []*row
-	noteRows  []*row
-	hasCard   bool
+	eventID       string
+	callID        string
+	actor         string
+	code          string
+	status        string
+	duration      time.Duration
+	turnLabel     string
+	showIndex     int64
+	startRow      *row
+	outcomes      []*row
+	lastResultRow *row
+	hasError      bool
+	hasCard       bool
 }
 
 type traceGroup struct {
 	groupID       string
 	steps         []*traceStep
+	stepByID      map[string]*traceStep
+	stepOrder     map[string]int
 	failedIndices []int
 	totalDuration time.Duration
 	resultLabels  []string
@@ -72,7 +71,7 @@ type docItem struct {
 }
 
 func (s *traceStep) failed() bool {
-	return s.status == traceStatusFailed || s.errorRow != nil
+	return s.status == traceStatusFailed || (s.hasError && s.status != traceStatusCanceled)
 }
 
 func (s *traceStep) ccState() ccagent.StepState {
@@ -146,30 +145,20 @@ func isExecOutcomeKind(r *row) bool {
 	return false
 }
 
-func outcomeBelongsToStep(r *row, st *traceStep, sameRun map[string]*traceStep) *traceStep {
+func outcomeBelongsToStep(r *row, sameRunByEvent map[string]*traceStep, sameRunByCall map[string]*traceStep) *traceStep {
 	if r == nil || !isExecOutcomeKind(r) {
 		return nil
 	}
-	// Strict causality: if the outcome carries an explicit CallID, match ONLY that step.
-	if r.callID != "" {
-		return sameRun[r.callID]
-	}
-	// If the outcome carries an explicit parentEventID, match ONLY that step.
+	// Strict causality: prefer exact parentEventID, then CallID. Never attach
+	// unattributed outcomes (such as turn-level errors or detached nested turns)
+	// to an unrelated preceding step.
 	if r.parentEventID != "" {
-		if st != nil && st.eventID == r.parentEventID {
-			return st
-		}
-		for _, candidate := range sameRun {
-			if candidate.eventID == r.parentEventID {
-				return candidate
-			}
-		}
-		return nil
+		return sameRunByEvent[r.parentEventID]
 	}
-	// Legacy/synthetic rows without explicit IDs attach to the immediately preceding
-	// step in the same run only when that step also has no explicit CallID or
-	// matches synchronous sequential output.
-	return st
+	if r.callID != "" {
+		return sameRunByCall[r.callID]
+	}
+	return nil
 }
 
 func buildStepFromStart(r *row) *traceStep {
@@ -199,11 +188,10 @@ func buildStepFromStart(r *row) *traceStep {
 }
 
 func attachOutcomeToStep(st *traceStep, r *row) {
+	st.outcomes = append(st.outcomes, r)
 	switch r.kind {
-	case "log":
-		st.logRows = append(st.logRows, r)
 	case "result":
-		st.resultRow = r
+		st.lastResultRow = r
 		if r.card != nil {
 			st.hasCard = true
 		}
@@ -217,34 +205,35 @@ func attachOutcomeToStep(st *traceStep, r *row) {
 			st.duration = r.duration
 		}
 	case "error":
-		st.errorRow = r
-		st.status = traceStatusFailed
+		if r.canceled {
+			st.status = traceStatusCanceled
+		} else {
+			st.hasError = true
+			st.status = traceStatusFailed
+		}
 		if st.duration == 0 && r.duration > 0 {
 			st.duration = r.duration
 		}
-	case "reply":
-		st.askRows = append(st.askRows, r)
 	case "note":
-		if r.caption == "追问" || r.caption == "授权" {
-			st.askRows = append(st.askRows, r)
-		} else {
-			if r.caption == "停止" && st.status == traceStatusRunning {
-				st.status = traceStatusCanceled
-			}
-			st.noteRows = append(st.noteRows, r)
+		if r.caption == "停止" && st.status == traceStatusRunning {
+			st.status = traceStatusCanceled
 		}
 	}
 }
 
 func finalizeTraceGroup(steps []*traceStep) *traceGroup {
 	g := &traceGroup{
-		groupID: "group:" + steps[0].eventID,
-		steps:   steps,
+		groupID:   "group:" + steps[0].eventID,
+		steps:     steps,
+		stepByID:  make(map[string]*traceStep, len(steps)),
+		stepOrder: make(map[string]int, len(steps)),
 	}
 	actorCounts := map[string]int{}
 	var actorOrder []string
 	var anyRunning, anyFailed, anyCanceled, anyHuman, anyCard bool
 	for i, st := range steps {
+		g.stepByID[st.eventID] = st
+		g.stepOrder[st.eventID] = i + 1
 		if _, seen := actorCounts[st.actor]; !seen {
 			actorOrder = append(actorOrder, st.actor)
 		}
@@ -300,9 +289,10 @@ func finalizeTraceGroup(steps []*traceStep) *traceGroup {
 // without mutating stored history, model context, or active drafts.
 // Returned docItem values are comparable and stable across re-projections so
 // ui.List never remounts unchanged rows (preserving focus, IME, and card state).
-func projectDocumentItems(rows []*row, expanded map[string]bool) ([]docItem, map[string]*traceGroup) {
+func projectDocumentItems(rows []*row, expanded map[string]bool) ([]docItem, map[string]*traceGroup, []failureTarget) {
 	items := make([]docItem, 0, len(rows))
 	groups := make(map[string]*traceGroup)
+	var failures []failureTarget
 	i := 0
 	for i < len(rows) {
 		if !isExecStartRow(rows[i]) {
@@ -312,6 +302,12 @@ func projectDocumentItems(rows []*row, expanded map[string]bool) ([]docItem, map
 				kind: docItemRow,
 				raw:  r,
 			})
+			if r != nil && r.kind == "error" && !r.canceled {
+				failures = append(failures, failureTarget{
+					eventID: fmt.Sprintf("row:%d", r.id),
+					rowID:   r.id,
+				})
+			}
 			i++
 			continue
 		}
@@ -319,23 +315,23 @@ func projectDocumentItems(rows []*row, expanded map[string]bool) ([]docItem, map
 		// Collect a maximal contiguous run of execution steps + strictly associated outcomes.
 		var steps []*traceStep
 		var rawSpan []*row
+		byEventID := map[string]*traceStep{}
 		byCallID := map[string]*traceStep{}
-		var currentStep *traceStep
 
 		for i < len(rows) {
 			r := rows[i]
 			if isExecStartRow(r) {
 				st := buildStepFromStart(r)
 				steps = append(steps, st)
+				byEventID[st.eventID] = st
 				if st.callID != "" {
 					byCallID[st.callID] = st
 				}
-				currentStep = st
 				rawSpan = append(rawSpan, r)
 				i++
 				continue
 			}
-			target := outcomeBelongsToStep(r, currentStep, byCallID)
+			target := outcomeBelongsToStep(r, byEventID, byCallID)
 			if target != nil {
 				attachOutcomeToStep(target, r)
 				rawSpan = append(rawSpan, r)
@@ -354,12 +350,26 @@ func projectDocumentItems(rows []*row, expanded map[string]bool) ([]docItem, map
 					kind: docItemRow,
 					raw:  r,
 				})
+				if r != nil && r.kind == "error" && !r.canceled {
+					failures = append(failures, failureTarget{
+						eventID: fmt.Sprintf("row:%d", r.id),
+						rowID:   r.id,
+					})
+				}
 			}
 			continue
 		}
 
 		group := finalizeTraceGroup(steps)
 		groups[group.groupID] = group
+		for _, idx := range group.failedIndices {
+			st := group.steps[idx]
+			failures = append(failures, failureTarget{
+				groupID: group.groupID,
+				eventID: st.eventID,
+				rowID:   st.startRow.id,
+			})
+		}
 		items = append(items, docItem{
 			key:     "trace:" + group.groupID,
 			kind:    docItemTraceSummary,
@@ -376,7 +386,7 @@ func projectDocumentItems(rows []*row, expanded map[string]bool) ([]docItem, map
 			}
 		}
 	}
-	return items, groups
+	return items, groups, failures
 }
 
 func (p *sheet) projectedItems() []docItem {
@@ -391,7 +401,7 @@ func (p *sheet) projectedItems() []docItem {
 	}
 	p.cachedRows = rows
 	p.cachedTraceRev = rev
-	p.cachedItems, p.cachedGroups = projectDocumentItems(rows, p.traceExpanded)
+	p.cachedItems, p.cachedGroups, p.cachedFailures = projectDocumentItems(rows, p.traceExpanded)
 	return p.cachedItems
 }
 
@@ -428,39 +438,12 @@ type failureTarget struct {
 	rowID   int
 }
 
-func collectFailureTargets(rows []*row) []failureTarget {
-	items, groups := projectDocumentItems(rows, nil)
-	var out []failureTarget
-	for _, it := range items {
-		switch it.kind {
-		case docItemRow:
-			if it.raw != nil && it.raw.kind == "error" {
-				out = append(out, failureTarget{
-					eventID: fmt.Sprintf("row:%d", it.raw.id),
-					rowID:   it.raw.id,
-				})
-			}
-		case docItemTraceSummary:
-			if g := groups[it.groupID]; g != nil {
-				for _, idx := range g.failedIndices {
-					st := g.steps[idx]
-					out = append(out, failureTarget{
-						groupID: g.groupID,
-						eventID: st.eventID,
-						rowID:   st.startRow.id,
-					})
-				}
-			}
-		}
-	}
-	return out
-}
-
 func (a *workspace) failedCount(p *sheet) int {
 	if p == nil {
 		return 0
 	}
-	return len(collectFailureTargets(p.rows.Get()))
+	p.projectedItems()
+	return len(p.cachedFailures)
 }
 
 // jumpToFailedStep locates a failed step (either within specificGroupID or
@@ -470,7 +453,7 @@ func (a *workspace) jumpToFailedStep(p *sheet, specificGroupID string) bool {
 	if p == nil {
 		return false
 	}
-	targets := collectFailureTargets(p.rows.Peek())
+	_, _, targets := projectDocumentItems(p.rows.Peek(), p.traceExpanded)
 	if specificGroupID != "" {
 		filtered := make([]failureTarget, 0, len(targets))
 		for _, t := range targets {
@@ -513,7 +496,7 @@ func (a *workspace) jumpToFailedStep(p *sheet, specificGroupID string) bool {
 	}
 	p.focusedFailure.Set(target.eventID)
 
-	items, _ := projectDocumentItems(p.rows.Peek(), p.traceExpanded)
+	items, _, _ := projectDocumentItems(p.rows.Peek(), p.traceExpanded)
 	targetIdx := -1
 	for i, it := range items {
 		if it.kind == docItemTraceStep && it.eventID == target.eventID {
@@ -586,7 +569,8 @@ func boundLogText(raw string, expanded bool) (text string, totalLines int, trunc
 		return "", 0, false, false
 	}
 	clean := strings.ReplaceAll(raw, "\x1b", "\\x1b")
-	totalLines = strings.Count(strings.TrimRight(clean, "\n"), "\n") + 1
+	counted := strings.TrimSuffix(clean, "\n")
+	totalLines = strings.Count(counted, "\n") + 1
 
 	maxLines := traceLogPreviewLines
 	maxBytes := traceLogPreviewBytes
@@ -633,10 +617,8 @@ func (p *sheet) findProjectedStep(groupID, eventID string) (*traceGroup, *traceS
 	if g == nil {
 		return nil, nil, 0
 	}
-	for i, st := range g.steps {
-		if st.eventID == eventID {
-			return g, st, i + 1
-		}
+	if st, ok := g.stepByID[eventID]; ok {
+		return g, st, g.stepOrder[eventID]
 	}
 	return g, nil, 0
 }
@@ -846,7 +828,7 @@ func (a *workspace) traceStepRow(p *sheet, groupID, eventID string) {
 					}).Style(s.Font(mono), s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(ink), s.NoWrap(true))
 					ui.Text(func() string {
 						st, _ := currentStep()
-						firstLine := firstNonEmptyLine(st.code)
+						firstLine := firstNonEmptyLine(stepDisplayCode(p, st))
 						if len(firstLine) > 72 {
 							cut := 72
 							for cut > 0 && !utf8.RuneStart(firstLine[cut]) {
@@ -880,22 +862,22 @@ func (a *workspace) traceStepRow(p *sheet, groupID, eventID string) {
 				}).KeepFocus().Unselectable()
 				ui.Show(func() bool {
 					st, _ := currentStep()
-					return st.resultRow != nil && st.resultRow.turn > 0
+					return st.lastResultRow != nil && st.lastResultRow.turn > 0
 				}, func() {
 					stNow, _ := currentStep()
 					lbl := "检查历史结果"
-					if stNow.resultRow != nil && stNow.resultRow.caption != "" {
-						lbl += " " + stNow.resultRow.caption
+					if stNow.lastResultRow != nil && stNow.lastResultRow.caption != "" {
+						lbl += " " + stNow.lastResultRow.caption
 					}
 					action("braces", lbl, "", func() {
 						st, _ := currentStep()
-						if st.resultRow == nil {
+						if st.lastResultRow == nil {
 							return
 						}
 						if ed := p.editors[p.draft]; ed != nil && ed.Composing() {
 							return
 						}
-						p.historical.Set(st.resultRow)
+						p.historical.Set(st.lastResultRow)
 						a.showInspector()
 					}).KeepFocus().Unselectable()
 				})
@@ -905,11 +887,7 @@ func (a *workspace) traceStepRow(p *sheet, groupID, eventID string) {
 				open        bool
 				logExpanded bool
 				status      string
-				logs        int
-				hasResult   bool
-				hasError    bool
-				asks        int
-				notes       int
+				outcomes    int
 			}
 			logKey := "log:" + eventID
 			ui.DynamicOn(func() bodySig {
@@ -919,11 +897,7 @@ func (a *workspace) traceStepRow(p *sheet, groupID, eventID string) {
 					open:        open,
 					logExpanded: p.traceExpanded != nil && p.traceExpanded[logKey],
 					status:      st.status,
-					logs:        len(st.logRows),
-					hasResult:   st.resultRow != nil,
-					hasError:    st.errorRow != nil,
-					asks:        len(st.askRows),
-					notes:       len(st.noteRows),
+					outcomes:    len(st.outcomes),
 				}
 			}, func(sig bodySig) {
 				if !sig.open {
@@ -931,102 +905,138 @@ func (a *workspace) traceStepRow(p *sheet, groupID, eventID string) {
 				}
 				st, stepIndex := currentStep()
 
-				// Expanded body: highlighted code, bounded logs, result/card, error, nested prompts.
-				if strings.TrimSpace(st.code) != "" {
-					cccode.CodeBlock("javascript", st.code, cccode.CodeBlockOptions{
-						Title: fmt.Sprintf("%s · 步骤 %d", st.actor, stepIndex),
-						Copy:  "复制代码",
+				// Render code with an Unselectable chrome header and pure selectable
+				// body so cross-block copy never mixes in titles, language tags, or line numbers.
+				if displayCode := stepDisplayCode(p, st); strings.TrimSpace(displayCode) != "" {
+					ui.Column().Style(s.Width(s.Fill), s.Background(side), s.Radius(6), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Padding(6, 10), s.Gap(4)).Children(func() {
+						ui.Row().Unselectable().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+							ui.Icon(icon.Must("code-2")).Style(s.Width(13), s.Height(13), muted)
+							ui.Text(fmt.Sprintf("%s · 步骤 %d", st.actor, stepIndex)).Style(s.FontSize(12), muted, s.FontWeight(s.Semibold))
+							ui.Text("javascript").Style(s.Font(mono), s.FontSize(11), muted)
+							ui.Spacer()
+							action("copy", "复制代码", "复制代码", func() { a.c.WriteClipboard(displayCode) }).KeepFocus().Unselectable().Style(s.FontSize(11), s.Padding(2, 6))
+						})
+						ui.Text(displayCode).Style(s.Width(s.Fill), s.Font(mono), s.FontSize(func() float32 { return float32(a.font.Get()) }), s.LineHeight(1.5))
 					})
 				}
 
-				if len(st.logRows) > 0 {
-					var buf strings.Builder
-					for idx, lr := range st.logRows {
-						if idx > 0 {
-							buf.WriteByte('\n')
+				// Render outcomes in exact chronological ingestion order so nested
+				// prompts, replies, logs, intermediate results, and errors are never
+				// reordered or overwritten.
+				for _, outRow := range st.outcomes {
+					r := outRow
+					switch r.kind {
+					case "log":
+						fullLog := r.display(p)
+						bounded, totalLines, truncated, canExpandMore := boundLogText(fullLog, sig.logExpanded)
+						if bounded == "" {
+							continue
 						}
-						buf.WriteString(lr.display(p))
-					}
-					fullLog := buf.String()
-					bounded, totalLines, truncated, canExpandMore := boundLogText(fullLog, sig.logExpanded)
-					if bounded != "" {
 						if truncated || sig.logExpanded {
 							logOpen := ui.NewSignal(true)
-							ccagent.ToolResult("执行日志", bounded, logOpen, ccagent.ToolResultOptions{
-								Lines: fmt.Sprintf("%%d / %d 行", totalLines),
-								Copy:  "复制日志",
-							})
-							if truncated {
+							ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+								ui.Column().Unselectable().Style(s.Width(s.Fill)).Children(func() {
+									ccagent.ToolResult("执行日志", bounded, logOpen, ccagent.ToolResultOptions{
+										Lines: fmt.Sprintf("%%d / %d 行", totalLines),
+										Copy:  "复制展示",
+									})
+								})
 								ui.Row().Unselectable().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 									msg := fmt.Sprintf("日志已按上限截断展示（共 %d 行）", totalLines)
 									if canExpandMore {
 										msg = fmt.Sprintf("长日志已折叠（共 %d 行）", totalLines)
 									}
 									ui.Text(msg).Style(muted, s.FontSize(12), s.Grow(1), s.MinWidth(0))
+									action("copy", "复制完整日志", "复制完整日志", func() { a.c.WriteClipboard(fullLog) }).KeepFocus().Unselectable().Style(s.FontSize(12), s.Padding(3, 8))
 									if canExpandMore {
 										ui.Button("展开更多日志").KeepFocus().OnClick(func() {
 											p.toggleTraceOpen(logKey, true)
 										}).Style(s.FontSize(12), s.Padding(3, 8))
 									}
 								})
-							}
+							})
 						} else {
 							ui.Text(bounded).Style(s.Width(s.Fill), s.Font(mono), s.LineHeight(1.5), s.FontSize(func() float32 { return float32(a.font.Get()) }), s.TextColor(quiet))
 						}
-					}
-				}
-
-				if st.resultRow != nil {
-					r := st.resultRow
-					ui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(8)).Children(func() {
-						ui.Text(func() string {
-							if r.expired(p) {
-								return "历史"
+					case "result":
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(8)).Children(func() {
+							ui.Text(func() string {
+								if r.expired(p) {
+									return "历史"
+								}
+								return r.caption
+							}).Unselectable().Style(s.Font(mono), s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(pink), s.Shrink(0))
+							if r.card != nil {
+								ui.Column().Style(flex).Children(func() {
+									a.drawCard(p, r.card, func() string { return r.display(p) })
+								})
+							} else {
+								ui.Text(func() string { return strings.ReplaceAll(r.display(p), "\x1b", "\\x1b") }).
+									Style(flex, s.Font(mono), s.LineHeight(1.5), s.FontSize(func() float32 { return float32(a.font.Get()) }))
 							}
-							return r.caption
-						}).Unselectable().Style(s.Font(mono), s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(pink), s.Shrink(0))
-						if r.card != nil {
-							ui.Column().Style(flex).Children(func() {
-								a.drawCard(p, r.card, func() string { return r.display(p) })
+							if r.turn > 0 {
+								action("braces", "检查历史结果 "+r.caption, "", func() {
+									if ed := p.editors[p.draft]; ed != nil && ed.Composing() {
+										return
+									}
+									p.historical.Set(r)
+									a.showInspector()
+								}).KeepFocus().Unselectable()
+							}
+							action("copy", "复制输出", "", func() { a.c.WriteClipboard(r.display(p)) }).KeepFocus().Unselectable()
+						})
+					case "error":
+						errColor := s.Palette.Danger
+						title := "执行失败"
+						if r.canceled {
+							errColor = s.Palette.Warning
+							title = "已取消"
+						}
+						ui.Column().Style(s.Width(s.Fill), s.Background(errColor.Alpha(0.08)), s.BorderWidth(1), s.BorderColor(errColor.Alpha(0.35)), s.Radius(6), s.Padding(8, 10), s.Gap(4)).Children(func() {
+							ui.Row().Unselectable().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+								ui.Icon(icon.Must("alert-triangle")).Style(s.Width(14), s.Height(14), s.TextColor(errColor))
+								ui.Text(title).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(errColor))
+								ui.Spacer()
+								action("copy", "复制错误", "", func() { a.c.WriteClipboard(r.display(p)) }).KeepFocus().Unselectable()
+							})
+							ui.Text(func() string { return strings.ReplaceAll(r.display(p), "\x1b", "\\x1b") }).
+								Style(s.Width(s.Fill), s.Font(mono), s.FontSize(13), s.LineHeight(1.5), s.TextColor(errColor))
+						})
+					case "reply":
+						ui.Row().Style(s.Width(s.Fill), s.Padding(4, 8), s.Background(side), s.Radius(6), s.Gap(8)).Children(func() {
+							ui.Text(r.caption).Unselectable().Style(s.Font(mono), s.FontSize(12), s.FontWeight(s.Semibold), muted, s.Shrink(0))
+							ui.Text(func() string { return strings.ReplaceAll(r.display(p), "\x1b", "\\x1b") }).Style(flex, s.Font(mono), s.FontSize(13))
+						})
+					case "note":
+						if r.caption == "追问" || r.caption == "授权" {
+							ui.Row().Style(s.Width(s.Fill), s.Padding(4, 8), s.Background(side), s.Radius(6), s.Gap(8)).Children(func() {
+								ui.Text(r.caption).Unselectable().Style(s.Font(mono), s.FontSize(12), s.FontWeight(s.Semibold), muted, s.Shrink(0))
+								ui.Text(func() string { return strings.ReplaceAll(r.display(p), "\x1b", "\\x1b") }).Style(flex, s.Font(mono), s.FontSize(13))
 							})
 						} else {
-							ui.Text(func() string { return strings.ReplaceAll(r.display(p), "\x1b", "\\x1b") }).
-								Style(flex, s.Font(mono), s.LineHeight(1.5), s.FontSize(func() float32 { return float32(a.font.Get()) }))
+							ui.Text(func() string { return r.caption + "：" + strings.ReplaceAll(r.display(p), "\x1b", "\\x1b") }).
+								Style(s.FontSize(12), muted)
 						}
-						action("copy", "复制输出", "", func() { a.c.WriteClipboard(r.display(p)) }).KeepFocus().Unselectable()
-					})
-				}
-
-				if st.errorRow != nil {
-					r := st.errorRow
-					ui.Column().Style(s.Width(s.Fill), s.Background(s.Palette.Danger.Alpha(0.08)), s.BorderWidth(1), s.BorderColor(s.Palette.Danger.Alpha(0.35)), s.Radius(6), s.Padding(8, 10), s.Gap(4)).Children(func() {
-						ui.Row().Unselectable().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-							ui.Icon(icon.Must("alert-triangle")).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.Danger))
-							ui.Text("执行失败").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Danger))
-							ui.Spacer()
-							action("copy", "复制错误", "", func() { a.c.WriteClipboard(r.display(p)) }).KeepFocus().Unselectable()
-						})
-						ui.Text(func() string { return strings.ReplaceAll(r.display(p), "\x1b", "\\x1b") }).
-							Style(s.Width(s.Fill), s.Font(mono), s.FontSize(13), s.LineHeight(1.5), s.TextColor(s.Palette.Danger))
-					})
-				}
-
-				for _, ar := range st.askRows {
-					rowRef := ar
-					ui.Row().Style(s.Width(s.Fill), s.Padding(4, 8), s.Background(side), s.Radius(6), s.Gap(8)).Children(func() {
-						ui.Text(rowRef.caption).Unselectable().Style(s.Font(mono), s.FontSize(12), s.FontWeight(s.Semibold), muted, s.Shrink(0))
-						ui.Text(func() string { return strings.ReplaceAll(rowRef.display(p), "\x1b", "\\x1b") }).Style(flex, s.Font(mono), s.FontSize(13))
-					})
-				}
-
-				for _, nr := range st.noteRows {
-					rowRef := nr
-					ui.Text(func() string { return rowRef.caption + "：" + strings.ReplaceAll(rowRef.display(p), "\x1b", "\\x1b") }).
-						Style(s.FontSize(12), muted)
+					}
 				}
 			})
 		})
 	})
+}
+
+func stepDisplayCode(p *sheet, st *traceStep) string {
+	if st == nil {
+		return ""
+	}
+	code := st.code
+	if st.startRow != nil {
+		code = st.startRow.display(p)
+	}
+	code = strings.ReplaceAll(code, "\x1b", "\\x1b")
+	if p != nil && p.redact != nil {
+		code = p.redact(code)
+	}
+	return code
 }
 
 func firstNonEmptyLine(text string) string {

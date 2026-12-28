@@ -373,6 +373,7 @@ type row struct {
 	duration            time.Duration
 	startedAt           time.Time
 	detached            bool
+	canceled            bool
 }
 
 type sheet struct {
@@ -452,6 +453,7 @@ type sheet struct {
 	cachedTraceRev          int
 	cachedItems             []docItem
 	cachedGroups            map[string]*traceGroup
+	cachedFailures          []failureTarget
 	suppressPromptAutoFocus bool
 }
 
@@ -902,6 +904,7 @@ func (a *workspace) submit(s *sheet) {
 	s.lastActiveAt = time.Now()
 	s.streamUnread = false
 	s.lastEnd = nil
+	s.suppressPromptAutoFocus = false
 	s.comment = cls.Kind == console.InputCommentOnly
 	s.answerDisplayed = false
 	s.history = append(s.history, text)
@@ -1101,8 +1104,10 @@ func (s *sheet) finish(out console.SubmitOutcome, err error) {
 		s.rows.Set(rs[: len(rs)-1 : len(rs)-1])
 	}
 	if err != nil && !errors.Is(err, context.Canceled) {
-		s.append("error", "错误", err.Error())
+		s.number++
+		s.rows.Set(append(s.rows.Peek(), &row{id: s.number, kind: "error", caption: "错误", text: err.Error(), detached: true}))
 	}
+	s.suppressPromptAutoFocus = false
 	// Finalize any still-running execution step metadata without mutating history.
 	finalStatus := traceStatusDone
 	if stopping || errors.Is(err, context.Canceled) {
@@ -1275,23 +1280,29 @@ func (s *sheet) consume(ev console.WindowEvent) {
 	}
 	switch ev.Type {
 	case console.EventToolCallStart:
-		r := write("tool", "doro", ev.Code)
-		if r != nil {
-			r.startedAt = ev.Timestamp
-			if r.startedAt.IsZero() {
-				r.startedAt = time.Now()
-			}
-			r.status = traceStatusRunning
-			r.eventID = fmt.Sprintf("exec:%d", r.id)
-			if ev.ToolCall != nil && ev.ToolCall.CallID != "" {
-				r.callID = ev.ToolCall.CallID
-				r.eventID = "call:" + ev.ToolCall.CallID
-				if s.activeExecs == nil {
-					s.activeExecs = map[string]*row{}
-				}
-				s.activeExecs[r.callID] = r
-			}
+		s.endStream()
+		s.number++
+		r := &row{
+			id:        s.number,
+			kind:      "tool",
+			caption:   "doro",
+			text:      ev.Code,
+			startedAt: ev.Timestamp,
+			status:    traceStatusRunning,
+			eventID:   fmt.Sprintf("exec:%d", s.number),
 		}
+		if r.startedAt.IsZero() {
+			r.startedAt = time.Now()
+		}
+		if ev.ToolCall != nil && ev.ToolCall.CallID != "" {
+			r.callID = ev.ToolCall.CallID
+			r.eventID = fmt.Sprintf("call:%d:%s", r.id, ev.ToolCall.CallID)
+			if s.activeExecs == nil {
+				s.activeExecs = map[string]*row{}
+			}
+			s.activeExecs[r.callID] = r
+		}
+		s.beforeBusy(r)
 	case console.EventInput:
 		if ev.FloorDepth > 0 {
 			r := write("reply", "user", ev.Code)
@@ -1301,7 +1312,9 @@ func (s *sheet) consume(ev console.WindowEvent) {
 		}
 	case console.EventStreamRetry:
 		if ev.StreamRetry != nil && ev.StreamRetry.HadPartialOutput {
-			write("note", "重试", "上一段输出未完成，正在重试。")
+			if r := write("note", "重试", "上一段输出未完成，正在重试。"); r != nil {
+				r.detached = true
+			}
 		}
 	case console.EventTurnEnd:
 		if end := ev.TurnEnd; end != nil {
@@ -1320,9 +1333,13 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			}
 			s.endStream()
 			if end.Error != "" {
-				write("error", "错误", end.Error)
+				if r := write("error", "错误", end.Error); r != nil {
+					r.detached = true
+				}
 			}
-			write("note", "提示", end.Notice)
+			if r := write("note", "提示", end.Notice); r != nil {
+				r.detached = true
+			}
 		}
 	case console.EventAskPrompt:
 		if ev.AskPrompt != nil {
@@ -1337,7 +1354,11 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			if r != nil && ev.PermissionReply.CallID != "" {
 				r.callID = ev.PermissionReply.CallID
 				if st := s.activeExecs[r.callID]; st != nil {
+					r.parentEventID = st.eventID
 					st.status = traceStatusCanceled
+					if st.duration == 0 && !st.startedAt.IsZero() {
+						st.duration = max(time.Since(st.startedAt), time.Millisecond)
+					}
 					delete(s.activeExecs, r.callID)
 				}
 			}
@@ -1352,6 +1373,9 @@ func (s *sheet) consume(ev console.WindowEvent) {
 		parentEventID := ""
 		if callID != "" && s.activeExecs != nil {
 			owner = s.activeExecs[callID]
+			if owner != nil {
+				parentEventID = owner.eventID
+			}
 			delete(s.activeExecs, callID)
 		} else if ev.FloorDepth == 0 && ev.Actor == "user" && s.activeHumanExec != nil {
 			owner = s.activeHumanExec
@@ -1365,11 +1389,14 @@ func (s *sheet) consume(ev console.WindowEvent) {
 				dur = time.Since(owner.startedAt)
 			}
 		}
+		isCanceled := t.Error != nil && (t.Error.Status == "interrupted" || t.Error.Status == "canceled")
 		if owner != nil {
 			if dur > 0 {
 				owner.duration = dur
 			}
-			if t.IsError || t.Error != nil {
+			if isCanceled {
+				owner.status = traceStatusCanceled
+			} else if t.IsError || t.Error != nil {
 				owner.status = traceStatusFailed
 			} else if owner.status == traceStatusRunning {
 				owner.status = traceStatusDone
@@ -1421,7 +1448,9 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			}
 		}
 		if e := t.Error; e != nil {
-			attachMeta(write("error", "错误", renderer.RenderError(console.ErrorInfo{Message: e.Message, Status: e.Status, Source: ev.SourceCode, Filename: e.Filename, Line: e.Line, Column: e.Column, Stack: e.Stack}, 0)))
+			if r := attachMeta(write("error", "错误", renderer.RenderError(console.ErrorInfo{Message: e.Message, Status: e.Status, Source: ev.SourceCode, Filename: e.Filename, Line: e.Line, Column: e.Column, Stack: e.Stack}, 0))); r != nil {
+				r.canceled = isCanceled
+			}
 		}
 		attachMeta(write("note", "提示", t.DisplayNotice()))
 	case console.EventBackgroundLogs:
@@ -1433,7 +1462,9 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			}
 		}
 	case console.EventSystemNotice:
-		write("note", "提示", strings.TrimSpace(ev.Notice))
+		if r := write("note", "提示", strings.TrimSpace(ev.Notice)); r != nil {
+			r.detached = true
+		}
 	}
 }
 func (s *sheet) beforeBusy(r *row) {

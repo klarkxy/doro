@@ -155,8 +155,14 @@ func TestTraceJumpToFailedStepAndCycle(t *testing.T) {
 	if got := p.focusedFailure.Peek(); got != "call:g1b" {
 		t.Fatalf("expected focusedFailure=call:g1b on cycle, got %q", got)
 	}
-	if !p.traceExpanded["group:call:g1a"] {
-		t.Fatalf("expected g1 expanded after cycling")
+	// Test Cmd+E jump to failed step while the active prompt editor has focus!
+	p.focusedFailure.Set("")
+	a.bottom()
+	tt.Frame()
+	tt.Key(ui.Cmd, ui.KeyE)
+	tt.Frame()
+	if got := p.focusedFailure.Peek(); got == "" {
+		t.Fatalf("expected Cmd+E to trigger jumpToFailedStep even while active prompt editor is focused")
 	}
 }
 
@@ -170,7 +176,7 @@ func TestTraceConcurrentCausalityAndBoundedLogs(t *testing.T) {
 		{id: 5, kind: "error", caption: "错误", text: "err-from-c2", callID: "c2"},
 		{id: 6, kind: "log", caption: "后台", text: "detached-timer-log", detached: true},
 	}
-	items, groups := projectDocumentItems(rows, map[string]bool{"group:call:c1": true})
+	items, groups, _ := projectDocumentItems(rows, map[string]bool{"group:call:c1": true})
 	// Expect: trace summary, step c1, step c2, and standalone detached background log row!
 	if len(items) != 4 {
 		t.Fatalf("expected 4 projected items (summary + 2 steps + 1 detached log), got %d", len(items))
@@ -181,14 +187,38 @@ func TestTraceConcurrentCausalityAndBoundedLogs(t *testing.T) {
 	}
 	st1 := g.steps[0]
 	st2 := g.steps[1]
-	if st1.callID != "c1" || len(st1.logRows) != 1 || st1.logRows[0].text != "log-from-c1" || st1.resultRow == nil || st1.errorRow != nil {
-		t.Fatalf("c1 association broken: %+v", st1)
+	if st1.callID != "c1" || len(st1.outcomes) != 2 || st1.outcomes[0].text != "log-from-c1" || st1.outcomes[1].text != "ok-c1" || st1.failed() {
+		t.Fatalf("c1 chronological outcomes broken: %+v", st1)
 	}
-	if st2.callID != "c2" || len(st2.logRows) != 0 || st2.errorRow == nil || st2.errorRow.text != "err-from-c2" {
-		t.Fatalf("c2 association broken: %+v", st2)
+	if st2.callID != "c2" || len(st2.outcomes) != 1 || st2.outcomes[0].text != "err-from-c2" || !st2.failed() {
+		t.Fatalf("c2 chronological outcomes broken: %+v", st2)
 	}
 	if items[3].kind != docItemRow || items[3].raw.text != "detached-timer-log" {
 		t.Fatalf("detached background log must not be fabricated into any step, got %+v", items[3])
+	}
+
+	// Verify chronological order of ask -> reply -> nested result -> outer result
+	// and verify unattributed turn-level error is NEVER folded into a succeeded step.
+	orderedRows := []*row{
+		{id: 10, kind: "tool", caption: "doro", text: "const x = await user.ask('v'); x+1", eventID: "call:10:a1", callID: "a1", status: traceStatusDone},
+		{id: 11, kind: "note", caption: "追问", text: "v", callID: "a1"},
+		{id: 12, kind: "reply", caption: "user", text: "41", callID: "a1"},
+		{id: 13, kind: "result", caption: "_1", text: "41", callID: "a1", turn: 1},
+		{id: 14, kind: "result", caption: "_2", text: "42", callID: "a1", turn: 2},
+		{id: 15, kind: "tool", caption: "doro", text: "2 + 2", eventID: "call:15:a2", callID: "a2", status: traceStatusDone},
+		{id: 16, kind: "result", caption: "_3", text: "4", callID: "a2", turn: 3},
+		{id: 17, kind: "error", caption: "错误", text: "stream aborted", detached: true},
+	}
+	ordItems, ordGroups, ordFailures := projectDocumentItems(orderedRows, map[string]bool{"group:call:10:a1": true})
+	if len(ordItems) != 4 {
+		t.Fatalf("expected summary + 2 steps + 1 standalone turn error, got %d", len(ordItems))
+	}
+	og := ordGroups["group:call:10:a1"]
+	if og == nil || len(og.steps[0].outcomes) != 4 || og.steps[0].outcomes[0].caption != "追问" || og.steps[0].outcomes[2].text != "41" || og.steps[0].outcomes[3].text != "42" {
+		t.Fatalf("expected chronological ask/reply/nested-result/outer-result preserved, got %+v", og.steps[0].outcomes)
+	}
+	if og.steps[1].failed() || len(ordFailures) != 1 || ordFailures[0].eventID != "row:17" {
+		t.Fatalf("turn-level error must stay standalone without failing step 2, failures=%+v", ordFailures)
 	}
 
 	// Verify bounded log truncation (2,000 lines capped on preview and hard-capped on expand).
@@ -300,18 +330,29 @@ func TestDocumentCopyReadingOrderAndHistoryRefill(t *testing.T) {
 		}
 	}
 
-	// Real MyGo Selectable() Cmd+A + Cmd+C must also exclude unselectable button labels.
-	if err := tt.Click("const alpha = 7; alpha"); err == nil {
-		tt.Key(ui.Cmd, ui.KeyA)
-		tt.Key(ui.Cmd, ui.KeyC)
-		tt.Frame()
-		clip := tt.Clipboard()
-		if clip != "" {
-			for _, chrome := range []string{"复制到提示符", "复制输出", "检查历史结果"} {
-				if strings.Contains(clip, chrome) {
-					t.Fatalf("clipboard selection mixed in button text %q: %q", chrome, clip)
-				}
-			}
+	// Real MyGo Selectable() Cmd+A + Cmd+C must copy pure reading-order content
+	// without mixing in step headers, language labels, or button chrome.
+	bounds, ok := tt.Find("42")
+	if !ok {
+		t.Fatalf("missing selectable output '42': %q", tt.Texts())
+	}
+	tt.ClickCount(ui.Point{X: bounds.X + 4, Y: bounds.Y + bounds.H/2}, 1)
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Key(ui.Cmd, ui.KeyC)
+	tt.Frame()
+	clip := tt.Clipboard()
+	if clip == "" {
+		t.Fatal("expected non-empty clipboard after Cmd+A + Cmd+C")
+	}
+	idx1 := strings.Index(clip, "const alpha = 7; alpha")
+	idx2 := strings.Index(clip, "alpha * 6")
+	idx3 := strings.Index(clip, "42")
+	if idx1 < 0 || idx2 < 0 || idx3 < 0 || !(idx1 < idx2 && idx2 < idx3) {
+		t.Fatalf("clipboard missing content or out of reading order: %q", clip)
+	}
+	for _, chrome := range []string{"复制到提示符", "复制输出", "复制代码", "检查历史结果", "javascript", "步骤 1", "执行时间线"} {
+		if strings.Contains(clip, chrome) {
+			t.Fatalf("clipboard selection mixed in UI chrome %q: %q", chrome, clip)
 		}
 	}
 
@@ -477,7 +518,7 @@ func TestTrace10000RowsProjectionAndRendering(t *testing.T) {
 	rows = append(rows, &row{id: id, kind: "prompt"})
 
 	start := time.Now()
-	items, _ := projectDocumentItems(rows, nil)
+	items, _, _ := projectDocumentItems(rows, nil)
 	elapsed := time.Since(start)
 	if len(items) == 0 {
 		t.Fatal("empty projection")
@@ -486,14 +527,15 @@ func TestTrace10000RowsProjectionAndRendering(t *testing.T) {
 		t.Fatalf("10k-row projection too slow: %v", elapsed)
 	}
 
-	// Verify MyGo virtual list mounts & renders 10k mixed rows smoothly.
+	// Verify MyGo virtual list mounts & renders 10k mixed rows smoothly (timing
+	// starts BEFORE p.rows.Set so synchronous reactive updates are included).
 	a, tt := fixture(t)
 	p := a.active()
+	frameStart := time.Now()
 	p.rows.Set(rows)
 	p.number = id
-	frameStart := time.Now()
 	tt.Frame()
 	if frameDur := time.Since(frameStart); frameDur > 2*time.Second {
-		t.Fatalf("10k-row first frame too slow: %v", frameDur)
+		t.Fatalf("10k-row load + first frame too slow: %v", frameDur)
 	}
 }

@@ -177,12 +177,23 @@ func (a *workspace) insertReference(p *sheet, view *snapshot, name string) {
 	// that deleted or overwrote _n / a variable cannot cause a stale insert.
 	if p.win != nil && p.run.Peek() == nil && !p.ended.Peek() {
 		fresh := takeSnapshot(context.Background(), p.win)
-		if fresh == nil || !fresh.Current(p.win) {
+		if fresh == nil {
+			if _, alive := p.win.LiveVM(); !alive {
+				p.snapshot.Set(nil)
+			}
+			return
+		}
+		if !fresh.Current(p.win) {
 			p.snapshot.Set(nil)
 			return
 		}
-		stillPresent := slices.ContainsFunc(fresh.Results, func(r window.ResultReference) bool { return r.Name == name }) ||
-			slices.ContainsFunc(fresh.Variables, func(v window.Variable) bool { return v.Name == name })
+		wasResult := slices.ContainsFunc(view.Results, func(r window.ResultReference) bool { return r.Name == name })
+		var stillPresent bool
+		if wasResult {
+			stillPresent = slices.ContainsFunc(fresh.Results, func(r window.ResultReference) bool { return r.Name == name })
+		} else {
+			stillPresent = slices.ContainsFunc(fresh.Variables, func(v window.Variable) bool { return v.Name == name })
+		}
 		if !stillPresent {
 			p.snapshot.Set(fresh)
 			return

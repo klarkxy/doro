@@ -47,14 +47,16 @@ func (a *workspace) document(p *sheet) {
 		})
 		ui.Show(func() bool { return p.list != nil && p.list.Valid() && !p.list.AtEnd() }, func() {
 			ui.Column().Unselectable().Style(s.Position(s.Absolute), s.Bottom(16), s.Right(24)).Children(func() {
-				label := "回到活动提示符"
-				if p.run.Get() != nil {
-					label = "回到最新输出"
-				}
-				action("arrow-down-to-line", label, label, a.bottom).KeepFocus().Unselectable().Style(
-					s.Background(side), s.BorderWidth(1), s.BorderColor(s.Palette.Border),
-					s.Radius(999), s.Padding(6, 12), s.TextColor(pink),
-				)
+				ui.DynamicOn(func() bool { return p.run.Get() != nil }, func(running bool) {
+					label := "回到活动提示符"
+					if running {
+						label = "回到最新输出"
+					}
+					action("arrow-down-to-line", label, label, a.bottom).KeepFocus().Unselectable().Style(
+						s.Background(side), s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+						s.Radius(999), s.Padding(6, 12), s.TextColor(pink),
+					)
+				})
 			})
 		})
 	})
@@ -216,6 +218,12 @@ func (a *workspace) prompt(p *sheet, r *row) {
 					checkCompletion = a.hookCompletion(p, st)
 				}
 				st.OnInput = func(ev editor.InputEvent) bool {
+					if ev.Kind == editor.InputKeyDown && ev.Key == ui.KeyE && ev.Mods == ui.Cmd && !st.Composing() {
+						if !ev.Repeat {
+							a.jumpToFailedStep(p, "")
+						}
+						return true
+					}
 					if ev.Kind == editor.InputKeyDown || ev.Kind == editor.InputText || ev.Kind == editor.InputCommand {
 						a.revealCaret(p, st)
 					}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -644,8 +645,8 @@ func TestRestartDuplicateBasenamesAndCapabilityBoundaryChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt2.Advance(250 * time.Millisecond)
-	runLine(t, tt2, rBeta, "origin")
-	if !tt2.HasText("from-beta") {
+	runLine(t, tt2, rBeta, `origin + "-verified-" + (40 + 2)`)
+	if !tt2.HasText("from-beta-verified-42") {
 		t.Fatalf("beta archive polluted: %v", tt2.Texts())
 	}
 	app2.close()
@@ -972,6 +973,9 @@ func TestMargoRegressionSuite(t *testing.T) {
 	defer ttCfg.Close()
 	ttCfg.Advance(250 * time.Millisecond)
 	cw := cfgApp.active()
+	if cw.win.Doro() == nil || !cw.ai.Peek() {
+		t.Fatal("configured window did not start in AI mode with model")
+	}
 	switchMode(t, ttCfg, cw, false)
 	ttCfg.Type("const jsDraft = 123")
 	if err := cfgApp.archiveSheet(cw.id); err != nil {
@@ -981,7 +985,69 @@ func TestMargoRegressionSuite(t *testing.T) {
 		t.Fatal(err)
 	}
 	ttCfg.Advance(200 * time.Millisecond)
-	if cw.ai.Peek() || cw.draft.String() != "const jsDraft = 123" {
-		t.Fatalf("reopened JS-mode window corrupted mode/draft: ai=%t draft=%q", cw.ai.Peek(), cw.draft.String())
+	if cw.win.Doro() == nil || cw.ai.Peek() || cw.draft.String() != "const jsDraft = 123" {
+		t.Fatalf("reopened JS-mode window corrupted mode/draft: doro=%v ai=%t draft=%q", cw.win.Doro() != nil, cw.ai.Peek(), cw.draft.String())
+	}
+
+	// 6. Archived desktop turns populate redacted history for post-restart search
+	// without exposing raw code, and concurrent multi-instance reopen/close/rename
+	// of the SAME archived window is blocked by an exclusive OS session lease.
+	leaseRoot := t.TempDir()
+	leaseProj := filepath.Join(leaseRoot, "lease-proj")
+	if err := os.MkdirAll(leaseProj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	leaseLayout := filepath.Join(leaseRoot, "state", "layout.json")
+	seedApp, err := newWorkspace(leaseProj, leaseLayout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedTT := ui.NewTester(seedApp.view, 1100, 720)
+	seedTT.Advance(250 * time.Millisecond)
+	seedWin := seedApp.active()
+	runLine(t, seedTT, seedWin, `"archived-needle-summary-991"`)
+	seedID := seedWin.id
+	seedApp.close()
+	seedTT.Close()
+
+	// Restart into two concurrent instances sharing the same workspace.json & archive dir.
+	rA, err := newWorkspace(leaseProj, leaseLayout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rA.close()
+	rB, err := newWorkspace(leaseProj, leaseLayout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rB.close()
+
+	// Post-restart search must find the redacted turn summary on the archived window.
+	histHits := rA.searchWindows("archived-needle-summary-991", searchScopeAll)
+	if len(histHits) != 1 || histHits[0].WindowID != seedID {
+		t.Fatalf("post-restart archived history search failed: %+v", histHits)
+	}
+
+	// Instance A reopens the archived window and acquires the exclusive session lease.
+	if err := rA.reopenArchivedSheet(seedID, nil); err != nil {
+		t.Fatalf("rA reopen failed: %v", err)
+	}
+	// Instance B must be blocked from reopening, renaming, or closing the same live session.
+	if err := rB.reopenArchivedSheet(seedID, nil); !errors.Is(err, errSessionLocked) {
+		t.Fatalf("rB concurrent reopen err=%v want errSessionLocked", err)
+	}
+	if err := rB.renameSheet(seedID, "Conflicting Title"); !errors.Is(err, errSessionLocked) {
+		t.Fatalf("rB concurrent rename err=%v want errSessionLocked", err)
+	}
+	if err := rB.closeSheet(seedID); !errors.Is(err, errSessionLocked) {
+		t.Fatalf("rB concurrent close err=%v want errSessionLocked", err)
+	}
+
+	// Once Instance A archives the window and releases the lease, Instance B can reopen it.
+	if err := rA.archiveSheet(seedID); err != nil {
+		t.Fatalf("rA archive failed: %v", err)
+	}
+	if err := rB.reopenArchivedSheet(seedID, nil); err != nil {
+		t.Fatalf("rB reopen after rA release failed: %v", err)
 	}
 }

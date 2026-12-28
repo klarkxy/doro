@@ -141,6 +141,97 @@ func fromCLIBoundary(wb cli.WindowBoundary) capabilityBoundary {
 	}.normalize()
 }
 
+// wakeArchiveStore wraps a host.ArchiveStore for one window lifecycle:
+//   - On Load for the target key, validates the loaded archive's CWD in-memory
+//     (falling back to projectDir when missing or confined) without rewriting
+//     or racing the on-disk archive.
+//   - Blocks Save until commitReady() is called (after window.New succeeds),
+//     so an init failure after Acquire never overwrites the original archive
+//     with an empty half-initialized VM.
+type wakeArchiveStore struct {
+	base       host.ArchiveStore
+	key        host.SessionKey
+	projectDir string
+	confine    bool
+	enrich     func(*host.PersistedSession)
+
+	mu          sync.Mutex
+	allowSave   bool
+	cwdNotice   string
+	effective   string
+	lastHistory []host.TurnRecord
+}
+
+func newWakeArchiveStore(base host.ArchiveStore, key host.SessionKey, projectDir string, confine bool, enrich func(*host.PersistedSession)) *wakeArchiveStore {
+	return &wakeArchiveStore{
+		base:       base,
+		key:        key.Normalize(),
+		projectDir: projectDir,
+		confine:    confine,
+		enrich:     enrich,
+	}
+}
+
+func (w *wakeArchiveStore) commitReady() {
+	w.mu.Lock()
+	w.allowSave = true
+	w.mu.Unlock()
+}
+
+func (w *wakeArchiveStore) cwdFallback() (effective, notice string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.effective, w.cwdNotice
+}
+
+func (w *wakeArchiveStore) savedHistory() []host.TurnRecord {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return slices.Clone(w.lastHistory)
+}
+
+func (w *wakeArchiveStore) Save(ctx context.Context, snap host.PersistedSession, vm host.VM) (*host.ArchiveRecord, error) {
+	w.mu.Lock()
+	allowed := w.allowSave
+	w.mu.Unlock()
+	if !allowed {
+		rec := snap.Archive
+		return &rec, nil
+	}
+	if w.enrich != nil {
+		w.enrich(&snap)
+	}
+	w.mu.Lock()
+	w.lastHistory = slices.Clone(snap.History)
+	w.mu.Unlock()
+	return w.base.Save(ctx, snap, vm)
+}
+
+func (w *wakeArchiveStore) Load(ctx context.Context, key host.SessionKey) (*host.PersistedSession, error) {
+	persisted, err := w.base.Load(ctx, key)
+	if err != nil || persisted == nil {
+		return persisted, err
+	}
+	if key.Normalize() == w.key {
+		eff, notice := validateRestoreCWD(persisted.CWD, w.projectDir, w.confine)
+		w.mu.Lock()
+		w.effective = eff
+		w.cwdNotice = notice
+		w.mu.Unlock()
+		if notice != "" {
+			cp := clonePersistedSession(*persisted)
+			cp.CWD = eff
+			cp.InitialCWD = eff
+			return &cp, nil
+		}
+	}
+	return persisted, nil
+}
+
+func (w *wakeArchiveStore) Delete(ctx context.Context, key host.SessionKey) error {
+	return w.base.Delete(ctx, key)
+}
+
 func standalone(a *workspace, p *sheet) error {
 	workDir := p.project
 	if workDir == "" {
@@ -159,6 +250,15 @@ func standalone(a *workspace, p *sheet) error {
 	release := make(chan struct{})
 	done := make(chan struct{})
 
+	var store host.ArchiveStore = a.archiveStore
+	var wakeStore *wakeArchiveStore
+	if a.archiveStore != nil {
+		wakeStore = newWakeArchiveStore(a.archiveStore, key, workDir, p.boundary.ConfineWorkDir, func(snap *host.PersistedSession) {
+			snap.History = p.collectRedactedHistory(snap.VMGeneration, snap.History)
+		})
+		store = wakeStore
+	}
+
 	bridge := window.NewHostBridgeWithConfig(window.HostBridgeConfig{
 		Key:        key,
 		HumanActor: "user",
@@ -166,7 +266,7 @@ func standalone(a *workspace, p *sheet) error {
 	mgr, err := host.NewManager(host.Config{
 		DisableReaper: true,
 		VMFactory:     bridge.VMFactory(),
-		ArchiveStore:  a.archiveStore,
+		ArchiveStore:  store,
 		DefaultCWD:    workDir,
 	})
 	if err != nil {
@@ -188,6 +288,10 @@ func standalone(a *workspace, p *sheet) error {
 	if err != nil {
 		_ = mgr.Close()
 		return err
+	}
+	if wakeStore != nil {
+		wakeStore.commitReady()
+		_, p.reopenCWDNotice = wakeStore.cwdFallback()
 	}
 	p.win = w
 	p.backend = w
@@ -225,6 +329,9 @@ func standalone(a *workspace, p *sheet) error {
 	p.archiveHook = func(reason host.ArchiveReason) (bool, error) {
 		snap, err := mgr.Archive(context.Background(), key, reason)
 		if err == nil {
+			if len(snap.History) == 0 && wakeStore != nil {
+				snap.History = wakeStore.savedHistory()
+			}
 			p.captureSnapshotMetadata(snap)
 			p.release()
 			return true, nil
@@ -302,6 +409,14 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 		if p.project != "" && normalizedPathKey(p.project) != normalizedPathKey(a.dir) {
 			primaryOverride = p.project
 		}
+		var store host.ArchiveStore = a.archiveStore
+		var wakeStore *wakeArchiveStore
+		if a.archiveStore != nil {
+			wakeStore = newWakeArchiveStore(a.archiveStore, key, workDir, p.boundary.ConfineWorkDir, func(snap *host.PersistedSession) {
+				snap.History = p.collectRedactedHistory(snap.VMGeneration, snap.History)
+			})
+			store = wakeStore
+		}
 		app.PermissionDecider = agent.PermissionDeciderFunc(func(ctx context.Context, req agent.PermissionRequest) (agent.PermissionReply, error) {
 			return a.permission(ctx, p, req)
 		})
@@ -309,7 +424,7 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 			Ask:            window.PromptAsker(ask),
 			View:           a.makeViewHost(p, askViews),
 			SessionKey:     key,
-			ArchiveStore:   a.archiveStore,
+			ArchiveStore:   store,
 			PrimaryWorkDir: primaryOverride,
 			ResolveSessionKey: func(wb cli.WindowBoundary) (host.SessionKey, error) {
 				rb := fromCLIBoundary(wb)
@@ -327,7 +442,15 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 					return host.SessionKey{}, errBoundaryMismatch
 				}
 				p.boundary = rb
-				return host.SessionKey{Namespace: rb.namespace(), Name: p.id}, nil
+				resolvedKey := host.SessionKey{Namespace: rb.namespace(), Name: p.id}
+				if wakeStore != nil {
+					wakeStore.mu.Lock()
+					wakeStore.key = resolvedKey.Normalize()
+					wakeStore.projectDir = rb.PrimaryWorkDir
+					wakeStore.confine = rb.ConfineWorkDir
+					wakeStore.mu.Unlock()
+				}
+				return resolvedKey, nil
 			},
 			OnAcquire: func(acq host.AcquireResult, mgr *host.Manager, ctrl *host.SessionControl) {
 				hostMgr = mgr
@@ -349,6 +472,10 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 			},
 			Run: func(_ context.Context, w *window.Window, backend console.WindowBackend) error {
 				p.win, p.backend = w, backend
+				if wakeStore != nil {
+					wakeStore.commitReady()
+					_, p.reopenCWDNotice = wakeStore.cwdFallback()
+				}
 				if dir := w.WorkDir(); dir != "" {
 					p.project = canonicalProjectDir(dir)
 				}
@@ -364,6 +491,9 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 						}
 						snap, err := hostMgr.Archive(context.Background(), p.sessionKey, req.reason)
 						if err == nil {
+							if len(snap.History) == 0 && wakeStore != nil {
+								snap.History = wakeStore.savedHistory()
+							}
 							p.captureSnapshotMetadata(snap)
 							req.reply <- archiveReply{archived: true, err: nil}
 							return nil
@@ -484,9 +614,12 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 				if !p.reopening {
 					p.ai.Set(true)
 				}
-			} else if p.ai.Peek() {
-				// Model unavailable on reopen: swap buffers cleanly back to JS.
-				p.swapBuffersForMode(false)
+			} else {
+				p.model.Set("")
+				if p.ai.Peek() {
+					// Model unavailable on reopen: swap buffers cleanly back to JS.
+					p.swapBuffersForMode(false)
+				}
 			}
 			return nil
 		}
@@ -525,6 +658,7 @@ func (a *workspace) makeViewHost(p *sheet, askViews chan<- *window.ViewPrompt) w
 					card:    v,
 					filter:  redact,
 				})
+				a.markUnreadIfInactive(p)
 				if p.list != nil && p.list.AtEnd() {
 					p.list.ScrollToEnd()
 				}

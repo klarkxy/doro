@@ -209,7 +209,7 @@ func (a *workspace) hydrateOrInit(initialDir string, boundaryOverride *capabilit
 	var loadErr error
 	var corruptBackedUp bool
 	if a.statePath != "" {
-		_ = withWorkspaceLock(a.statePath, func() error {
+		lockErr := withWorkspaceLock(a.statePath, func() error {
 			persisted, loadErr = loadWorkspaceState(a.statePath)
 			if loadErr != nil && errors.Is(loadErr, errCorruptWorkspaceState) {
 				if renErr := os.Rename(a.statePath, fmt.Sprintf("%s.corrupt-%d", a.statePath, time.Now().UnixNano())); renErr == nil {
@@ -218,6 +218,9 @@ func (a *workspace) hydrateOrInit(initialDir string, boundaryOverride *capabilit
 			}
 			return nil
 		})
+		if lockErr != nil && loadErr == nil {
+			loadErr = lockErr
+		}
 	}
 	if loadErr != nil {
 		if corruptBackedUp {
@@ -378,10 +381,12 @@ type sheet struct {
 	wokeFromArchive   bool
 	wokeArchive       *host.ArchiveRecord
 	wokeHistory       []host.TurnRecord
+	reopenCWDNotice   string
 	probeOnly         bool
 	reopening         bool
 	mgr               *host.Manager
 	ctrl              *host.SessionControl
+	sessionLease      *sessionLease
 	archiveHook       func(host.ArchiveReason) (bool, error)
 	closeHook         func() error
 	recovery          *ui.Signal[*archiveRecoveryState]
@@ -521,6 +526,67 @@ func (s *sheet) captureSnapshotMetadata(snap host.SessionSnapshot) {
 	s.captureArchiveRecord(snap.LastArchive, snap.History)
 }
 
+func (s *sheet) releaseLease() {
+	if s.sessionLease != nil {
+		s.sessionLease.Release()
+		s.sessionLease = nil
+	}
+}
+
+func (s *sheet) collectRedactedHistory(gen int, existing []host.TurnRecord) []host.TurnRecord {
+	const maxArchivedHistory = 200
+	if s.win == nil {
+		return slices.Clone(existing)
+	}
+	turns := s.win.Record().History(maxArchivedHistory)
+	if len(turns) == 0 {
+		return slices.Clone(existing)
+	}
+	out := make([]host.TurnRecord, 0, len(existing)+len(turns))
+	for _, h := range existing {
+		if h.VMGeneration == gen {
+			continue
+		}
+		h.Code = ""
+		if s.redact != nil {
+			h.ResultSummary = s.redact(h.ResultSummary)
+			h.ErrorMessage = s.redact(h.ErrorMessage)
+		}
+		out = append(out, h)
+	}
+	nextTurn := len(out)
+	for _, t := range turns {
+		nextTurn++
+		res := t.FoldedResult
+		if res == "" && t.IsCommentOnly {
+			res = t.CommentText
+		}
+		if s.redact != nil {
+			res = s.redact(res)
+		}
+		res = truncateTitleUTF8(sanitizeTitle(res, 0), 240)
+		errMsg := t.ErrorMessage
+		if s.redact != nil {
+			errMsg = s.redact(errMsg)
+		}
+		errMsg = truncateTitleUTF8(sanitizeTitle(errMsg, 0), 240)
+		out = append(out, host.TurnRecord{
+			Turn:          nextTurn,
+			VMGeneration:  gen,
+			Participant:   t.Actor,
+			Timestamp:     t.Timestamp,
+			Status:        t.Status,
+			HasResult:     t.HasResult,
+			ResultSummary: res,
+			ErrorMessage:  errMsg,
+		})
+	}
+	if len(out) > maxArchivedHistory {
+		out = out[len(out)-maxArchivedHistory:]
+	}
+	return out
+}
+
 func (s *sheet) archiveAndDetach(reason host.ArchiveReason) (bool, error) {
 	if s.archiveHook != nil {
 		archived, err := s.archiveHook(reason)
@@ -532,6 +598,7 @@ func (s *sheet) archiveAndDetach(reason host.ArchiveReason) (bool, error) {
 		s.backend = nil
 		s.mgr = nil
 		s.ctrl = nil
+		s.releaseLease()
 		return true, err
 	}
 	if s.release != nil {
@@ -540,6 +607,7 @@ func (s *sheet) archiveAndDetach(reason host.ArchiveReason) (bool, error) {
 	s.backend = nil
 	s.mgr = nil
 	s.ctrl = nil
+	s.releaseLease()
 	return true, nil
 }
 
@@ -561,6 +629,7 @@ func (s *sheet) archiveForShutdown() {
 	if !archived && s.release != nil {
 		s.release()
 	}
+	s.releaseLease()
 	s.archiveSaveFailed = err != nil
 	s.state.Set(stateArchived)
 	s.live.Set(false)
@@ -578,6 +647,7 @@ func (s *sheet) closeAndPurge() error {
 	s.backend = nil
 	s.mgr = nil
 	s.ctrl = nil
+	s.releaseLease()
 	return err
 }
 
@@ -615,9 +685,23 @@ func (a *workspace) addSheetInProject(projectID string) error {
 	name := fmt.Sprintf("窗口 %d", a.next)
 	s := newSheetShell(id, proj, name, titleDefault, stateHot)
 	s.sessionKey = host.SessionKey{Namespace: proj.Boundary.namespace(), Name: id}
-	if err := a.open(a, s); err != nil {
+	lease, err := tryAcquireSessionLease(archiveStoreDir(a.path), s.sessionKey)
+	if err != nil {
 		return err
 	}
+	if err := a.open(a, s); err != nil {
+		lease.Release()
+		return err
+	}
+	if resolvedKey := s.sessionKey.Normalize(); resolvedKey.Name != "" && resolvedKey != (host.SessionKey{Namespace: proj.Boundary.namespace(), Name: id}).Normalize() {
+		lease.Release()
+		lease, err = tryAcquireSessionLease(archiveStoreDir(a.path), resolvedKey)
+		if err != nil {
+			_ = s.closeAndPurge()
+			return err
+		}
+	}
+	s.sessionLease = lease
 	if s.project == "" {
 		s.project = proj.Dir
 	}
@@ -732,6 +816,7 @@ func (a *workspace) close() {
 		if !archived && s.release != nil {
 			s.release()
 		}
+		s.releaseLease()
 		s.archiveSaveFailed = err != nil
 		s.state.Set(stateArchived)
 		s.live.Set(false)

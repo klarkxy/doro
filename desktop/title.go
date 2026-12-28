@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/klarkxy/doro/internal/console"
+	"github.com/klarkxy/doro/internal/host"
 )
 
 var (
@@ -220,6 +221,17 @@ func (a *workspace) renameSheet(windowID, raw string) error {
 	title := sanitizeTitle(raw, maxWindowTitleBytes)
 	if title == "" {
 		return errEmptyTitle
+	}
+	if s.state.Peek() == stateArchived {
+		expectedKey := s.sessionKey
+		if expectedKey.Name == "" {
+			expectedKey = host.SessionKey{Namespace: s.boundary.normalize().namespace(), Name: s.id}
+		}
+		lease, err := tryAcquireSessionLease(archiveStoreDir(a.path), expectedKey)
+		if err != nil {
+			return err
+		}
+		defer lease.Release()
 	}
 	s.title.Set(title)
 	s.titleSource = titleManual

@@ -398,7 +398,20 @@ func archiveStoreDir(layoutPath string) string {
 var (
 	errCorruptWorkspaceState     = errors.New("workspace state JSON is corrupt")
 	errUnsupportedWorkspaceState = errors.New("unsupported workspace state version")
+	errSessionLocked             = errors.New("该窗口已在另一个 doro 实例中打开，请勿同时操作同一会话")
 )
+
+func sessionLeasePath(lockDir string, key host.SessionKey) string {
+	if strings.TrimSpace(lockDir) == "" {
+		return ""
+	}
+	k := key.Normalize()
+	if k.Name == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(k.Namespace + "\x00" + k.Name))
+	return filepath.Join(lockDir, ".leases", hex.EncodeToString(sum[:16])+".lock")
+}
 
 // loadWorkspaceState performs a strictly read-only parse of workspace.json.
 // Returns (nil, nil) only when the file does not exist.
@@ -534,11 +547,12 @@ func (a *workspace) addProject(rawDir string) (*projectRecord, error) {
 	}
 	rec := a.ensureProject(canon, nil)
 	delete(a.removedProjects, rec.ID)
-	if probed, ok := a.probeProjectBoundary(canon); ok {
-		rec.Boundary = probed
-	}
 	a.selectedProject.Set(rec.ID)
-	a.persistState()
+	if probed, ok := a.probeProjectBoundary(canon); ok {
+		a.updateProjectBoundary(rec.ID, probed)
+	} else {
+		a.persistState()
+	}
 	return rec, nil
 }
 

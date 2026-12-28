@@ -64,7 +64,7 @@ func (a *workspace) sidebar(narrow bool) {
 		ui.Row().Style(s.Padding(4, 6), s.Gap(6), s.Align(s.Center)).Children(func() {
 			ui.Icon(icon.Must("folder")).Style(s.Width(14), s.Height(14), muted)
 			ui.Text(func() string {
-				if cur := a.activeOrNil(); cur != nil {
+				if cur := a.active(); cur != nil {
 					return cur.cwd.Get()
 				}
 				return a.dir
@@ -89,6 +89,8 @@ func (a *workspace) searchResultList() {
 			sh.waiting.Get()
 			sh.unread.Get()
 			sh.rows.Get()
+			sh.boundaryChanged.Get()
+			sh.recovery.Get()
 		}
 		list := a.searchWindows(a.searchQuery.Get(), a.searchScope.Get())
 		byID := make(map[string]searchHit, len(list))

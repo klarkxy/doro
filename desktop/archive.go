@@ -349,6 +349,11 @@ func (a *workspace) closeSheet(windowID string) error {
 			p.boundary.normalize().fingerprint() == curBoundary.fingerprint() &&
 			(p.sessionKey.Name == "" || p.sessionKey.Normalize() == expectedKey)
 		if a.archiveStore != nil && compatible {
+			lease, err := tryAcquireSessionLease(archiveStoreDir(a.path), expectedKey)
+			if err != nil {
+				return err
+			}
+			defer lease.Release()
 			if err := a.archiveStore.Delete(context.Background(), expectedKey); err != nil {
 				return fmt.Errorf("删除归档文件失败：%w", err)
 			}
@@ -392,43 +397,32 @@ func (a *workspace) reopenArchivedSheet(windowID string, selectedBindings []stri
 		return errBoundaryMismatch
 	}
 
-	effectiveCWD, cwdNotice := validateRestoreCWD(p.cwd.Peek(), proj.Dir, curBoundary.ConfineWorkDir)
+	lease, err := tryAcquireSessionLease(archiveStoreDir(a.path), expectedKey)
+	if err != nil {
+		return err
+	}
+
 	prevProject := p.project
 	prevBoundary := p.boundary
 	prevKey := p.sessionKey
-	var savedPersisted *host.PersistedSession
-	if cwdNotice != "" && a.archiveStore != nil {
-		persisted, loadErr := a.archiveStore.Load(context.Background(), expectedKey)
-		if loadErr != nil {
-			return fmt.Errorf("读取归档以更新工作目录失败：%w", loadErr)
-		}
-		if persisted != nil {
-			cp := clonePersistedSession(*persisted)
-			savedPersisted = &cp
-			persisted.CWD = effectiveCWD
-			persisted.InitialCWD = effectiveCWD
-			if _, saveErr := a.archiveStore.Save(context.Background(), *persisted, nil); saveErr != nil {
-				return fmt.Errorf("更新归档工作目录失败：%w", saveErr)
-			}
-		}
-	}
 
 	p.project = proj.Dir
 	p.boundary = curBoundary
 	p.sessionKey = expectedKey
+	p.reopenCWDNotice = ""
 	p.reopening = true
 	openErr := a.open(a, p)
 	p.reopening = false
 	if openErr != nil {
+		lease.Release()
 		p.project = prevProject
 		p.boundary = prevBoundary
 		p.sessionKey = prevKey
-		if savedPersisted != nil && a.archiveStore != nil {
-			_, _ = a.archiveStore.Save(context.Background(), *savedPersisted, nil)
-		}
 		return openErr
 	}
+	p.sessionLease = lease
 
+	cwdNotice := p.reopenCWDNotice
 	p.rows.Set(nil)
 	p.number = 0
 	p.ended.Set(false)
@@ -437,9 +431,10 @@ func (a *workspace) reopenArchivedSheet(windowID string, selectedBindings []stri
 	p.streamUnread = false
 	p.historical.Set(nil)
 	p.archiveSaveFailed = false
-	if effectiveCWD != "" && p.mgr != nil {
-		_, _ = p.mgr.UpdateEnvironment(p.sessionKey, &effectiveCWD, nil, nil)
-		p.cwd.Set(effectiveCWD)
+	if dir := p.win.WorkDir(); dir != "" {
+		p.cwd.Set(dir)
+	} else {
+		p.cwd.Set(proj.Dir)
 	}
 	p.win.Renderer().LockColorOff()
 	p.redact = p.win.DisplayRedactor()

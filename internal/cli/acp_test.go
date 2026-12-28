@@ -421,7 +421,7 @@ func TestACPLocalModulesUseSessionRulesAndStartupMount(t *testing.T) {
 			if err := os.Symlink(second, link); err != nil {
 				t.Fatal(err)
 			}
-		}, "--preset", "coding")
+		}, "--cap", "fs,exec")
 		if !strings.Contains(got, `"value":"original"`) || !strings.Contains(got, `"listed":true`) {
 			t.Fatalf("session followed retargeted mount: %s", got)
 		}
@@ -458,7 +458,7 @@ func TestACPLocalModulesUseSessionRulesAndStartupMount(t *testing.T) {
 			if _, err := os.Stat(dir); !errors.Is(err, os.ErrPermission) {
 				t.Skipf("cannot simulate permission denial: %v", err)
 			}
-		}, "--preset", "coding")
+		}, "--cap", "fs,exec")
 		checkDenied(t, got)
 	})
 	t.Run("replaced canonical mount", func(t *testing.T) {
@@ -481,7 +481,7 @@ func TestACPSessionWorkspaceErrorsStayPrivate(t *testing.T) {
 	}
 	home := filepath.Join(t.TempDir(), "host-only-home")
 	env := mapEnv(map[string]string{"HOME": home, "USERPROFILE": home})
-	client, conn, stop := startCLITestACP(t, []string{"acp", "--modules-dir", dir, "--preset", "coding", "--confine-workdir"},
+	client, conn, stop := startCLITestACP(t, []string{"acp", "--modules-dir", dir, "--cap", "fs,exec", "--confine-workdir"},
 		env, t.TempDir(), runSingleTurnCodeClient(`(await fs.read("marker.txt")).content`))
 	defer func() {
 		if code, stderr := stop(); code != ExitOK {
@@ -672,7 +672,7 @@ func TestACPConfineWorkDirDynamicSessionCWDBlocksOutsideReads(t *testing.T) {
 	)
 
 	// Omit --workdir; --confine-workdir MUST still confine each session to its session/new cwd!
-	client, conn, stop := startCLITestACP(t, []string{"acp", "--preset", "coding", "--confine-workdir"}, emptyEnv, launchDir, mock)
+	client, conn, stop := startCLITestACP(t, []string{"acp", "--cap", "fs,exec", "--confine-workdir"}, emptyEnv, launchDir, mock)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -792,7 +792,7 @@ func TestACPWorkspaceConfigGuardrailsConfigProtectionAndSecrets(t *testing.T) {
 
 	client, conn, stop := startCLITestACP(
 		t,
-		[]string{"acp", "--preset", "coding", "--config", explicitCfgPath},
+		[]string{"acp", "--cap", "fs,exec", "--config", explicitCfgPath},
 		env,
 		outside,
 		runSingleTurnCodeClient(code),
@@ -882,7 +882,7 @@ func TestACPCodingPresetGlobalsAndDirectUserAsk(t *testing.T) {
 
 	client, conn, stop := startCLITestACP(
 		t,
-		[]string{"acp", "--preset", "coding"},
+		[]string{"acp", "--cap", "fs,exec"},
 		emptyEnv,
 		t.TempDir(),
 		runSingleTurnCodeClient(code),

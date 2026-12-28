@@ -89,14 +89,14 @@ func TestMCPToolDescription_DynamicPresetsModulesAndDownstreamMCP(t *testing.T) 
 		t.Errorf("server instructions missing capability or subagent policy: %q", inst)
 	}
 
-	// Unmounted Presets / MCPServerNames without backing registry entries MUST NOT be falsely advertised.
+	// Unmounted HostCaps / MCPServerNames without backing registry entries MUST NOT be falsely advertised.
 	fooOnlyReg := mode.NewStaticRegistry(nil)
 	if err := fooOnlyReg.RegisterNative("foo", map[string]any{}); err != nil {
 		t.Fatal(err)
 	}
 	unmountedSrv, err := New(Config{
 		TrustMode:      true,
-		Presets:        []string{"coding"},
+		HostCaps:       hostcap.FullLocal(),
 		MCPServerNames: []string{"ghost"},
 		Modules:        fooOnlyReg,
 	})
@@ -1172,7 +1172,7 @@ func TestMCP_CodingPresetGlobals_NamedEphemeralResetAndWake(t *testing.T) {
 		}
 		srv, err := New(Config{
 			TrustMode:        true,
-			Presets:          []string{"coding"},
+			HostCaps:         hostcap.FullLocal(),
 			BootstrapScripts: boot,
 			Modules:          buildRes.Registry,
 			WorkDirs:         []string{ws},

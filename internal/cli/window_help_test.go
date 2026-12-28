@@ -14,7 +14,7 @@ func TestPackageHelpAcrossCLIWindows(t *testing.T) {
 	app, out, stderr := newTestApp("", emptyEnv)
 	app.WorkDir = t.TempDir()
 	app.LLMClient = runSingleTurnCodeClient(code)
-	if exit := app.Run([]string{"-p", "inspect the help", "--preset", "coding"}); exit != ExitOK || !strings.Contains(out.String(), "command-help-ok") {
+	if exit := app.Run([]string{"-p", "inspect the help", "--cap", "fs,exec"}); exit != ExitOK || !strings.Contains(out.String(), "command-help-ok") {
 		t.Fatalf("print help: exit=%d out=%q err=%q", exit, out, stderr)
 	}
 }

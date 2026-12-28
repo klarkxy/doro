@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -49,7 +50,7 @@ func TestDoctorLocalModuleSubpaths(t *testing.T) {
 			if tc.pkg == "mcp" {
 				cfg.MCPServers = []string{"svc=" + endpoint.URL + "/private"}
 			} else {
-				cfg.Presets = []string{"coding"}
+				cfg.HostCaps = json.RawMessage(`["fs","exec"]`)
 			}
 			dir := filepath.Join(app.WorkDir, cfg.ModulesDir, tc.pkg)
 			// The manifest hides both the root index and any undeclared file.
@@ -91,7 +92,7 @@ func TestDoctorLocalConflictBudget(t *testing.T) {
 	flags := DefaultCommonFlagsForMode(ModeMCP)
 	flags.WorkDir = app.WorkDir
 	flags.ModulesDir = filepath.Join(app.WorkDir, "private-modules")
-	flags.Presets = []string{"readonly"}
+	flags.HostCaps = hostcap.ReadOnly()
 	flags.MCPServers = []string{"svc=stdio:private"}
 	writeDoctorModule(t, flags.ModulesDir, "mcp/package.json", `{"exports":{"./svc":"./private.js"}}`)
 	writeDoctorModule(t, flags.ModulesDir, "mcp/private.js", "throw Error('private-script')")
@@ -140,7 +141,7 @@ func TestDoctorReservedInternalAndExtraNativeModules(t *testing.T) {
 		writeDoctorModule(t, modDir, "doro/package.json", `{"exports":{"./internal/process":"./private-entry.js"}}`)
 		writeDoctorModule(t, modDir, "doro/private-entry.js", `throw new Error("private-script")`)
 
-		exit := app.Run([]string{"doctor", "--preset", "coding", "--modules-dir", modDir, "--no-archive"})
+		exit := app.Run([]string{"doctor", "--cap", "fs,exec", "--modules-dir", modDir, "--no-archive"})
 		report := out.String()
 		if exit != 1 || stderr.Len() != 0 {
 			t.Fatalf("expected conflict exit 1, got exit=%d out=%s stderr=%s", exit, report, stderr.String())
@@ -155,7 +156,7 @@ func TestDoctorReservedInternalAndExtraNativeModules(t *testing.T) {
 		modDir2 := filepath.Join(app2.WorkDir, "private-modules")
 		writeDoctorModule(t, modDir2, "doro/package.json", `{"exports":{"./internal/process":"./private-entry.js"}}`)
 		writeDoctorModule(t, modDir2, "doro/private-entry.js", `throw new Error("private-script")`)
-		if exit2 := app2.Run([]string{"doctor", "--preset", "readonly", "--modules-dir", modDir2, "--no-archive"}); exit2 != 0 || stderr2.Len() != 0 {
+		if exit2 := app2.Run([]string{"doctor", "--cap", "fs:read", "--modules-dir", modDir2, "--no-archive"}); exit2 != 0 || stderr2.Len() != 0 {
 			t.Fatalf("expected readonly without process to pass, got exit=%d out=%s stderr=%s", exit2, out2.String(), stderr2.String())
 		}
 	})

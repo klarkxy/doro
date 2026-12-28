@@ -97,12 +97,14 @@ func TestDoctorOfflineMCPValidation(t *testing.T) {
 		name, config string
 		exit         int
 	}{
-		{"conflict", `{"presets":["coding","readonly"]}`, 1},
-		{"unknown", `{"presets":["private-missing"]}`, 1},
+		{"legacy presets", `{"presets":["coding"]}`, 1},
+		{"none combined", `{"host_caps":["none","fs:read"]}`, 1},
+		{"unknown", `{"host_caps":["private-missing"]}`, 1},
+		{"null host_caps", `{"host_caps":null}`, 1},
 		{"duplicate", `{"mcp_servers":["same=stdio:private-a","same=stdio:private-b"]}`, 1},
 		{"missing directory", `{"modules_dir":"private-missing"}`, 1},
 		{"regular file", `{"modules_dir":"private.json"}`, 1},
-		{"unlimited", `{"max_hot_vms":0,"presets":["readonly"],"mcp_servers":["test=stdio:private-command"],"modules_dir":"."}`, 0},
+		{"unlimited", `{"max_hot_vms":0,"host_caps":["fs:read"],"mcp_servers":["test=stdio:private-command"],"modules_dir":"."}`, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			app, out, stderr := doctorFixture(t)

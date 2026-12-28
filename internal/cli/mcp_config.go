@@ -14,17 +14,19 @@ import (
 	"strings"
 	"time"
 
-	"github.com/klarkxy/doro/internal/host"
-	"github.com/klarkxy/doro/internal/mcpserver"
 	"github.com/klarkxy/doro/internal/catalog"
+	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/mcpbridge"
+	"github.com/klarkxy/doro/internal/mcpserver"
 	"github.com/klarkxy/doro/internal/pathguard"
 )
 
 // MCPConfigFile is the minimal JSON configuration schema accepted by `doro mcp --config <path>`.
 // Unknown fields are strictly rejected during decoding.
 type MCPConfigFile struct {
-	Presets         []string           `json:"presets,omitempty"`
+	HostCaps        json.RawMessage    `json:"host_caps,omitempty"`
+	LegacyPresets   json.RawMessage    `json:"presets,omitempty"`
 	WorkDir         string             `json:"workdir,omitempty"`
 	WorkDirs        []string           `json:"workdirs,omitempty"`
 	ConfineWorkDir  *bool              `json:"confine_workdir,omitempty"`
@@ -89,7 +91,8 @@ func DefaultMCPPoolFlags() MCPPoolFlags {
 // ResolvedMCPConfig is the validated, parsed result of LoadMCPConfigFile.
 type ResolvedMCPConfig struct {
 	Path             string
-	Presets          []string
+	HostCaps         hostcap.HostCaps
+	HostCapsSet      bool
 	WorkDirs         []string
 	ConfineWorkDir   *bool
 	Guardrails       pathguard.PathGuardConfig
@@ -159,6 +162,13 @@ func LoadMCPConfigFileForWorkDirs(path string, workDirs []string) (ResolvedMCPCo
 		return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: unexpected trailing JSON data", cleanPath)
 	}
 
+	if len(file.LegacyPresets) > 0 {
+		return ResolvedMCPConfig{}, fmt.Errorf(
+			"mcp config %q: field \"presets\" was removed; use \"host_caps\" instead (e.g. \"presets\":[\"coding\"] -> \"host_caps\":[\"fs\",\"exec\"], \"presets\":[\"readonly\"] -> \"host_caps\":[\"fs:read\"])",
+			cleanPath,
+		)
+	}
+
 	// Build full candidate workspace list (CLI/process workdirs plus any declared in file)
 	// so a workspace `.doro.json` in a secondary workdir or one that changes workdir
 	// cannot bypass workspace trust boundaries.
@@ -183,8 +193,17 @@ func LoadMCPConfigFileForWorkDirs(path string, workDirs []string) (ResolvedMCPCo
 		}
 	}
 	// The final workspace might come from user config after this parse.
-	// Never treat a project settings file as a trusted annotation source.
+	// Never treat a project settings file as a trusted capability or annotation source.
 	if isWSConfig || strings.EqualFold(filepath.Base(absPath), ".doro.json") || strings.EqualFold(filepath.Base(resolvedAbsPath), ".doro.json") {
+		if len(file.HostCaps) > 0 {
+			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: %w", cleanPath, ErrWorkspaceHostCapsNotAllowed)
+		}
+		if file.TrustMode != nil {
+			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: %w", cleanPath, ErrWorkspaceTrustEscalationNotAllowed)
+		}
+		if len(file.MCPServers) > 0 || strings.TrimSpace(file.ModulesDir) != "" {
+			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: %w", cleanPath, ErrWorkspaceExternalServiceNotAllowed)
+		}
 		if len(file.MCPHints) > 0 {
 			return ResolvedMCPConfig{}, errors.New("mcp_hints require explicit host configuration outside workspace .doro.json")
 		}
@@ -211,17 +230,22 @@ func LoadMCPConfigFileForWorkDirs(path string, workDirs []string) (ResolvedMCPCo
 	}
 	res.CLI = file.CLI
 	res.MCPHints = file.MCPHints
-	// presets
-	seenPresets := make(map[string]bool, len(file.Presets))
-	for i, p := range file.Presets {
-		name := strings.TrimSpace(p)
-		if name == "" {
-			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: field %q must not be empty", cleanPath, fmt.Sprintf("presets[%d]", i))
+	// host_caps (omitted = entry default none; [] = explicitly cleared none; null = error)
+	if len(file.HostCaps) > 0 {
+		trimmed := bytes.TrimSpace(file.HostCaps)
+		if bytes.Equal(trimmed, []byte("null")) {
+			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: field \"host_caps\" must be an array of capability names, not null", cleanPath)
 		}
-		if !seenPresets[name] {
-			seenPresets[name] = true
-			res.Presets = append(res.Presets, name)
+		var rawCaps []string
+		if err := json.Unmarshal(trimmed, &rawCaps); err != nil {
+			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: field \"host_caps\" must be an array of capability names", cleanPath)
 		}
+		parsedCaps, err := hostcap.ParseList(rawCaps)
+		if err != nil {
+			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: field \"host_caps\": %w", cleanPath, err)
+		}
+		res.HostCaps = parsedCaps
+		res.HostCapsSet = true
 	}
 
 	// workdir vs workdirs conflict
@@ -534,8 +558,9 @@ func redactSecretErrorText(msg string) string {
 // applyMCPConfigFile merges a loaded MCPConfigFile into common and pool flags,
 // giving precedence to explicitly visited CLI flags.
 func applyMCPConfigFile(cfg ResolvedMCPConfig, common *CommonFlags, pool *MCPPoolFlags, visited map[string]bool) {
-	if !visited["preset"] && len(cfg.Presets) > 0 {
-		common.Presets = slices.Clone(cfg.Presets)
+	if !visited["cap"] && cfg.HostCapsSet {
+		common.HostCaps = cfg.HostCaps.Normalize()
+		common.HostCapsSource = hostCapsSourceConfig
 	}
 	if !visited["workdir"] && len(cfg.WorkDirs) > 0 {
 		common.WorkDirs = slices.Clone(cfg.WorkDirs)

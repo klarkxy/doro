@@ -30,8 +30,11 @@ func TestDoroModeCatalogExamples(t *testing.T) {
 			defer cancel()
 			work := t.TempDir()
 			args := []string{"mcp", "--workdir", work, "--cli", "doro_catalog_17=封面转换"}
-			if scope != "empty" {
-				args = append(args, "--preset", scope)
+			switch scope {
+			case "readonly":
+				args = append(args, "--cap", "fs:read")
+			case "coding":
+				args = append(args, "--cap", "fs,exec")
 			}
 			env := isolatedEnv(t, "APPDATA="+t.TempDir(), "LOCALAPPDATA="+t.TempDir(), "PATH="+t.TempDir())
 			p := startRealMCPSubprocess(t, ctx, bin, env, work, args...)

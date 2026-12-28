@@ -34,7 +34,7 @@ func EvaluateTrustPolicy(m Mode, caps hostcap.HostCaps) TrustPolicy {
 			Required: true,
 			Reason:   "doro mcp executes model-supplied JavaScript in-process without isolation or approval",
 		}
-	case ModeAgent, ModePrompt:
+	case ModeAgent, ModePrompt, ModeACP:
 		return TrustPolicy{
 			Required: true,
 			Reason:   "agent mode executes model-generated JavaScript in-process without isolation or approval (code and read files may contain prompt injection)",
@@ -73,4 +73,15 @@ func CheckTrustMode(m Mode, trustMode bool, caps hostcap.HostCaps) error {
 		"%w: refusing to run doro %s without --trust-mode (%s); pass --trust-mode to explicitly acknowledge trusted in-process execution",
 		ErrTrustModeRequired, m, policy.Reason,
 	)
+}
+
+// CheckTrustModeWithMCP enforces CheckTrustMode plus the --mcp-server trust guard.
+func CheckTrustModeWithMCP(m Mode, trustMode bool, caps hostcap.HostCaps, mcpServers []string) error {
+	if err := CheckTrustMode(m, trustMode, caps); err != nil {
+		return err
+	}
+	if len(mcpServers) > 0 && !trustMode {
+		return fmt.Errorf("%w: --mcp-server requires --trust-mode because downstream MCP tools run without isolation or approval (#17)", ErrTrustModeRequired)
+	}
+	return nil
 }

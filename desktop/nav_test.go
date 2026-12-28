@@ -722,26 +722,27 @@ func TestCapabilityBoundaryFingerprintInvariants(t *testing.T) {
 	dirA := filepath.Join(root, "a")
 	dirB := filepath.Join(root, "b")
 
-	// Equivalent capability/preset order must produce identical namespace.
-	b1 := capabilityBoundary{PrimaryWorkDir: dirA, WorkDirs: []string{dirA, dirB}, Capabilities: []string{"fs", "exec"}, Presets: []string{"coding"}}
-	b2 := capabilityBoundary{PrimaryWorkDir: dirA, WorkDirs: []string{dirB, dirA}, Capabilities: []string{"exec", "fs", "fs"}, Presets: []string{"coding"}}
+	// Equivalent capability/host_caps order must produce identical namespace.
+	b1 := capabilityBoundary{PrimaryWorkDir: dirA, WorkDirs: []string{dirA, dirB}, Capabilities: []string{"fs", "exec"}, HostCaps: []string{"fs", "exec", "env"}}
+	b2 := capabilityBoundary{PrimaryWorkDir: dirA, WorkDirs: []string{dirB, dirA}, Capabilities: []string{"exec", "fs", "fs"}, HostCaps: []string{"env", "exec", "fs", "fs"}}
 	if b1.namespace() != b2.namespace() {
 		t.Fatalf("order-equivalent boundaries differed: %s vs %s", b1.namespace(), b2.namespace())
 	}
 
 	// Swapping PrimaryWorkDir must produce distinct namespace.
-	bPrimarySwap := capabilityBoundary{PrimaryWorkDir: dirB, WorkDirs: []string{dirB, dirA}, Capabilities: []string{"fs", "exec"}, Presets: []string{"coding"}}
+	bPrimarySwap := capabilityBoundary{PrimaryWorkDir: dirB, WorkDirs: []string{dirB, dirA}, Capabilities: []string{"fs", "exec"}, HostCaps: []string{"fs", "exec", "env"}}
 	if b1.namespace() == bPrimarySwap.namespace() {
 		t.Fatal("different PrimaryWorkDir produced identical namespace")
 	}
 
-	// Changing TrustMode, ConfineWorkDir, GuardrailsHash, ModulesDir, or MCPDigest must isolate namespace.
+	// Changing TrustMode, ConfineWorkDir, HostCaps, GuardrailsHash, ModulesDir, or MCPDigest must isolate namespace.
 	variants := []capabilityBoundary{
-		{PrimaryWorkDir: dirA, WorkDirs: []string{dirA, dirB}, Capabilities: []string{"fs", "exec"}, Presets: []string{"coding"}, TrustMode: true},
-		{PrimaryWorkDir: dirA, WorkDirs: []string{dirA, dirB}, Capabilities: []string{"fs", "exec"}, Presets: []string{"coding"}, ConfineWorkDir: true},
-		{PrimaryWorkDir: dirA, WorkDirs: []string{dirA, dirB}, Capabilities: []string{"fs", "exec"}, Presets: []string{"coding"}, GuardrailsHash: "g1"},
-		{PrimaryWorkDir: dirA, WorkDirs: []string{dirA, dirB}, Capabilities: []string{"fs", "exec"}, Presets: []string{"coding"}, ModulesDir: dirB},
-		{PrimaryWorkDir: dirA, WorkDirs: []string{dirA, dirB}, Capabilities: []string{"fs", "exec"}, Presets: []string{"coding"}, MCPDigest: "mcp-1"},
+		{PrimaryWorkDir: dirA, WorkDirs: []string{dirA, dirB}, Capabilities: []string{"fs", "exec"}, HostCaps: []string{"fs", "exec", "env"}, TrustMode: true},
+		{PrimaryWorkDir: dirA, WorkDirs: []string{dirA, dirB}, Capabilities: []string{"fs", "exec"}, HostCaps: []string{"fs", "exec", "env"}, ConfineWorkDir: true},
+		{PrimaryWorkDir: dirA, WorkDirs: []string{dirA, dirB}, Capabilities: []string{"fs", "exec"}, HostCaps: []string{"fs:read"}},
+		{PrimaryWorkDir: dirA, WorkDirs: []string{dirA, dirB}, Capabilities: []string{"fs", "exec"}, HostCaps: []string{"fs", "exec", "env"}, GuardrailsHash: "g1"},
+		{PrimaryWorkDir: dirA, WorkDirs: []string{dirA, dirB}, Capabilities: []string{"fs", "exec"}, HostCaps: []string{"fs", "exec", "env"}, ModulesDir: dirB},
+		{PrimaryWorkDir: dirA, WorkDirs: []string{dirA, dirB}, Capabilities: []string{"fs", "exec"}, HostCaps: []string{"fs", "exec", "env"}, MCPDigest: "mcp-1"},
 	}
 	seen := []string{b1.namespace()}
 	for i, v := range variants {

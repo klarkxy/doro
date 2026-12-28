@@ -4,8 +4,8 @@
       "command": "doro",
       "args": [
         "mcp",
-        "--preset",
-        "coding",
+        "--cap",
+        "fs,exec",
         "--workdir",
         "."
       ]

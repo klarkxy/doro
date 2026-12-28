@@ -36,7 +36,7 @@ func openWindowClient(t *testing.T, root, archive, name string) windowClient {
 	}
 	t.Cleanup(func() { _ = res.Close() })
 	srv, err := New(Config{
-		TrustMode: true, Modules: res.Registry, Presets: []string{name},
+		TrustMode: true, Modules: res.Registry, HostCaps: caps,
 		BootstrapScripts: res.BootstrapScripts, WorkDirs: []string{root},
 		MisuseHints: res.MisuseHints, UnavailableCapabilities: res.UnavailableCapabilities,
 		DisableArchive: archive == "", ArchiveDir: archive,
@@ -196,17 +196,18 @@ func TestReadOnlyMCPInferredBootstrap(t *testing.T) {
 	}
 	defer res.Close()
 	for _, tc := range []struct {
-		name             string
-		presets, scripts []string
-		want             string
+		name    string
+		caps    hostcap.HostCaps
+		scripts []string
+		want    string
 	}{
-		{"inferred", []string{"readonly", " readonly "}, nil, "fs,cd,pwd,glob"},
-		{"explicit", []string{"readonly"}, []string{`globalThis.fromHost = "ok"`}, ""},
-		{"no preset", nil, nil, ""},
+		{"inferred", hostcap.ReadOnly(), nil, "fs,cd,pwd,glob"},
+		{"explicit", hostcap.ReadOnly(), []string{`globalThis.fromHost = "ok"`}, ""},
+		{"no caps", hostcap.None(), nil, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, err := New(Config{
-				TrustMode: true, Modules: res.Registry, Presets: tc.presets,
+				TrustMode: true, Modules: res.Registry, HostCaps: tc.caps,
 				BootstrapScripts: tc.scripts, WorkDirs: []string{root}, DisableArchive: true,
 			})
 			if err != nil {

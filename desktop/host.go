@@ -130,7 +130,7 @@ func fromCLIBoundary(wb cli.WindowBoundary) capabilityBoundary {
 		Version:        archiveScopeVersion,
 		PrimaryWorkDir: wb.PrimaryWorkDir,
 		WorkDirs:       slices.Clone(wb.WorkDirs),
-		Presets:        slices.Clone(wb.Presets),
+		HostCaps:       slices.Clone(wb.HostCaps),
 		Capabilities:   slices.Clone(wb.Capabilities),
 		TrustMode:      wb.TrustMode,
 		ConfineWorkDir: wb.ConfineWorkDir,

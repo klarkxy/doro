@@ -98,11 +98,11 @@ func TestExamplesBasic(t *testing.T) {
 	ws.reject(t, 2, "--inputs", pure, "--inputs", "[]", slow)
 	ws.reject(t, 1, "expected numeric ms array and limit", pure, "--inputs", "{}", slow)
 
-	ws.check(t, `{"medianMs":26.5}`, "--preset", "readonly", "--modules-dir", modules, "--inputs", timings, report)
-	ws.check(t, `{"medianMs":9}`, "--preset", "readonly", "--modules-dir", modules, "--inputs", `{"ms":[20,9,4]}`, report)
-	out, stderr, exit := ws.run(t, "--preset", "readonly", "--inputs", timings, report)
+	ws.check(t, `{"medianMs":26.5}`, "--cap", "fs:read", "--modules-dir", modules, "--inputs", timings, report)
+	ws.check(t, `{"medianMs":9}`, "--cap", "fs:read", "--modules-dir", modules, "--inputs", `{"ms":[20,9,4]}`, report)
+	out, stderr, exit := ws.run(t, "--cap", "fs:read", "--inputs", timings, report)
 	if exit != 1 || out != "" || !strings.Contains(stderr, "module not found") || strings.Contains(stderr, "latency") {
 		t.Fatalf("missing module must be reported without its private name: exit=%d stdout=%q stderr=%q", exit, out, stderr)
 	}
-	ws.reject(t, 1, "non-empty", "--preset", "readonly", "--modules-dir", modules, "--inputs", `{"ms":[]}`, report)
+	ws.reject(t, 1, "non-empty", "--cap", "fs:read", "--modules-dir", modules, "--inputs", `{"ms":[]}`, report)
 }

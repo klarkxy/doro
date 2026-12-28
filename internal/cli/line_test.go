@@ -518,7 +518,7 @@ func TestAgent_CleanTeardownAndNoSelfRecursionWithCodingPreset(t *testing.T) {
 		},
 	)
 
-	if code := app.Run([]string{"-p", "check nesting env", "--preset", "coding", "--trust-mode"}); code != ExitOK {
+	if code := app.Run([]string{"-p", "check nesting env", "--cap", "fs,exec", "--trust-mode"}); code != ExitOK {
 		t.Fatalf("-p --preset coding exit = %d, stderr = %q", code, stderr.String())
 	}
 	if strings.TrimSpace(stdout.String()) != "DONE" {

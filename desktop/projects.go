@@ -35,14 +35,14 @@ const (
 
 // capabilityBoundary captures the security and resource boundary governing a
 // project's session archives (aligned with #326). Changes to workspace roots,
-// primary workdir, presets, capabilities, trust mode, workdir confinement,
+// primary workdir, host_caps, capabilities, trust mode, workdir confinement,
 // guardrails, local modules dir, or MCP targets produce a distinct namespace so
 // narrower/different scopes never load or overwrite another boundary's archive.
 type capabilityBoundary struct {
 	Version        int      `json:"version"`
 	PrimaryWorkDir string   `json:"primary_workdir"`
 	WorkDirs       []string `json:"workdirs,omitempty"`
-	Presets        []string `json:"presets,omitempty"`
+	HostCaps       []string `json:"host_caps,omitempty"`
 	Capabilities   []string `json:"capabilities,omitempty"`
 	TrustMode      bool     `json:"trust_mode"`
 	ConfineWorkDir bool     `json:"confine_workdir"`
@@ -119,7 +119,7 @@ func (b capabilityBoundary) normalize() capabilityBoundary {
 	if out.PrimaryWorkDir == "" && len(dirs) > 0 {
 		out.PrimaryWorkDir = dirs[0]
 	}
-	out.Presets = normalizeUniqueList(out.Presets)
+	out.HostCaps = normalizeUniqueList(out.HostCaps)
 	out.Capabilities = normalizeUniqueList(out.Capabilities)
 	out.GuardrailsHash = strings.TrimSpace(out.GuardrailsHash)
 	if out.ModulesDir != "" {
@@ -159,7 +159,7 @@ func (b capabilityBoundary) fingerprint() string {
 		Version        int      `json:"v"`
 		PrimaryWorkDir string   `json:"p"`
 		WorkDirs       []string `json:"w,omitempty"`
-		Presets        []string `json:"pr,omitempty"`
+		HostCaps       []string `json:"hc,omitempty"`
 		Capabilities   []string `json:"c,omitempty"`
 		TrustMode      bool     `json:"t"`
 		ConfineWorkDir bool     `json:"cf"`
@@ -170,7 +170,7 @@ func (b capabilityBoundary) fingerprint() string {
 	c := canonical{
 		Version:        n.Version,
 		PrimaryWorkDir: normalizedPathKey(n.PrimaryWorkDir),
-		Presets:        n.Presets,
+		HostCaps:       n.HostCaps,
 		Capabilities:   n.Capabilities,
 		TrustMode:      n.TrustMode,
 		ConfineWorkDir: n.ConfineWorkDir,
@@ -204,10 +204,10 @@ func (b capabilityBoundary) summary() string {
 	if n.ConfineWorkDir {
 		parts = append(parts, "限定工作区")
 	}
-	if len(n.Capabilities) > 0 {
+	if len(n.HostCaps) > 0 {
+		parts = append(parts, "宿主能力:"+strings.Join(n.HostCaps, ","))
+	} else if len(n.Capabilities) > 0 {
 		parts = append(parts, "能力:"+strings.Join(n.Capabilities, ","))
-	} else if len(n.Presets) > 0 {
-		parts = append(parts, "预设:"+strings.Join(n.Presets, ","))
 	} else {
 		parts = append(parts, "纯JS")
 	}
@@ -241,8 +241,8 @@ func describeBoundaryDiff(prev, cur capabilityBoundary) []string {
 	if !slices.Equal(a.Capabilities, b.Capabilities) {
 		diffs = append(diffs, fmt.Sprintf("能力集合变更：[%s] -> [%s]", strings.Join(a.Capabilities, ", "), strings.Join(b.Capabilities, ", ")))
 	}
-	if !slices.Equal(a.Presets, b.Presets) {
-		diffs = append(diffs, fmt.Sprintf("预设变更：[%s] -> [%s]", strings.Join(a.Presets, ", "), strings.Join(b.Presets, ", ")))
+	if !slices.Equal(a.HostCaps, b.HostCaps) {
+		diffs = append(diffs, fmt.Sprintf("宿主能力变更：[%s] -> [%s]", strings.Join(a.HostCaps, ", "), strings.Join(b.HostCaps, ", ")))
 	}
 	if a.GuardrailsHash != b.GuardrailsHash {
 		diffs = append(diffs, "路径防护规则变更")

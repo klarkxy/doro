@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/klarkxy/doro/internal/catalog"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -26,7 +27,7 @@ func TestCLIDiscoveryMatchesMountedExecution(t *testing.T) {
 	}
 	t.Setenv("PATH", dir)
 	cfgPath := filepath.Join(dir, "tools.json")
-	body := `{"presets":["coding"],"cli":[
+	body := `{"host_caps":["fs","exec"],"cli":[
  {"command":"demotool","description":"封面转换","aliases":["cover"],"keywords":["convert","hidden-literal"],"priority":5},
  {"command":"not-present","description":"query issues"}]}`
 	if err := os.WriteFile(cfgPath, []byte(body), 0600); err != nil {
@@ -77,15 +78,15 @@ func TestCLIDiscoveryMatchesMountedExecution(t *testing.T) {
 	if ops["not-present"].Status != "not_found" || strings.Contains(ops["not-present"].Detail, ".run(") {
 		t.Fatal(ops)
 	}
-	flags.Presets = []string{"readonly"}
+	flags.HostCaps = hostcap.ReadOnly()
 	if len(list(flags)) != 0 {
 		t.Fatal("readonly advertised CLI")
 	}
-	flags.Presets = nil
+	flags.HostCaps = hostcap.None()
 	if len(list(flags)) != 0 {
 		t.Fatal("empty registry advertised CLI")
 	}
-	flags.Presets = []string{"coding"}
+	flags.HostCaps = hostcap.FullLocal()
 	flags.CLI = nil
 	if len(list(flags)) != 0 {
 		t.Fatal("declaration survived removal")
@@ -98,7 +99,7 @@ func TestCLIHelpExample(t *testing.T) {
 	}
 	flags := DefaultCommonFlagsForMode(ModeMCP)
 	flags.WorkDir = t.TempDir()
-	flags.Presets = []string{"coding"}
+	flags.HostCaps = hostcap.FullLocal()
 	flags.CLI = []CLIDeclaration{{Command: "git", Description: "Version control"}}
 	build, err := (&App{}).buildModules(t.Context(), flags)
 	if err != nil {

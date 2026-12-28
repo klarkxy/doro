@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -19,13 +18,13 @@ import (
 // Only counts leave discovery. Names, descriptions, summaries, loader errors
 // and the paths returned by PATH lookup can all contain private data.
 type doctorCapabilities struct {
-	presets, downstream, local     int
-	visible, restricted, filtered  int
-	customPresets, unverifiedNames int
-	unverifiedLocal                int
-	cli, onPath, missing           int
-	summaryBytes, maxSummaryBytes  int
-	trustRestricted, hasModuleDir  bool
+	hostCaps, downstream, local   int
+	visible, restricted, filtered int
+	unverifiedNames               int
+	unverifiedLocal               int
+	cli, onPath, missing          int
+	summaryBytes, maxSummaryBytes int
+	trustRestricted, hasModuleDir bool
 }
 
 // Freeze the name scan for both catalog consumers. Even CommonJS resolution
@@ -37,13 +36,10 @@ func (doctorPackages) Load(string) ([]byte, error) { return nil, mode.ErrModuleN
 
 func (a *App) readDoctorCapabilities(flags CommonFlags) (doctorCapabilities, string) {
 	var c doctorCapabilities
-	caps, presetDetails, err := resolveLegacyPresets(flags.Presets)
-	if errors.Is(err, errLegacyPresetConflict) {
-		return c, "Conflicting presets. Choose one filesystem preset."
+	if err := flags.HostCaps.Validate(); err != nil {
+		return c, "Invalid host capability declaration. Check host_caps in the MCP configuration."
 	}
-	if err != nil {
-		return c, "Unregistered preset. Check preset names in the MCP configuration."
-	}
+	caps := flags.HostCaps.Normalize()
 	servers, err := mcpbridge.ParseMCPServerSpecs(flags.MCPServers)
 	if err != nil {
 		return c, "Check downstream declarations and use a unique name for each MCP server."
@@ -51,7 +47,7 @@ func (a *App) readDoctorCapabilities(flags CommonFlags) (doctorCapabilities, str
 	if err := validateMCPHints(flags.MCPHints, flags.MCPServers); err != nil {
 		return c, "Check mcp_hints and the referenced server and tool names."
 	}
-	c.presets, c.downstream, c.cli = len(presetDetails), len(servers), len(flags.CLI)
+	c.hostCaps, c.downstream, c.cli = len(caps.Names()), len(servers), len(flags.CLI)
 	c.trustRestricted = CheckTrustMode(ModeMCP, flags.TrustMode, caps) != nil
 
 	builtinNative := caps.NativeModules()
@@ -83,13 +79,13 @@ func (a *App) readDoctorCapabilities(flags CommonFlags) (doctorCapabilities, str
 	}
 	if len(servers) > 0 {
 		if names["mcp"] {
-			return c, "Preset conflicts with the downstream MCP namespace."
+			return c, "Host capability conflicts with the downstream MCP namespace."
 		}
 		names["mcp"] = true
 		c.unverifiedNames += 1 + len(servers) // bridge root and one module per server
 		for _, server := range servers {
 			if names["mcp/"+server.Name] {
-				return c, "Preset and downstream MCP module names conflict."
+				return c, "Host capability and downstream MCP module names conflict."
 			}
 			names["mcp/"+server.Name] = true
 		}
@@ -111,7 +107,7 @@ func (a *App) readDoctorCapabilities(flags CommonFlags) (doctorCapabilities, str
 		}
 		// Keep positive evidence from the listing even if exact probes run
 		// out of budget. Only listed packages belong in the offline catalog.
-		const localConflict = "Local module name conflict. Check preset, session and downstream MCP names."
+		const localConflict = "Local module name conflict. Check host capability, session and downstream MCP names."
 		packages = mode.NewStaticRegistry(loader).ListSourcePackages()
 		for _, name := range packages {
 			if names[name] {
@@ -206,22 +202,19 @@ func (r *doctorReport) capabilities(c doctorCapabilities, problem string) {
 	if c.hasModuleDir {
 		r.skip("module scan", "Bounded package listing. Nested directory access and completeness unverified.")
 	}
-	if c.presets+c.downstream+c.local+c.cli == 0 && !c.hasModuleDir {
+	if c.hostCaps+c.downstream+c.local+c.cli == 0 && !c.hasModuleDir {
 		r.skip("capabilities", "No optional MCP capabilities registered. The default window supports pure JS.")
 		r.skip("summary", "No optional names to advertise.")
 		return
 	}
-	message := fmt.Sprintf("Registered locally (presets=%d, downstream=%d, local modules=%d, CLI=%d).",
-		c.presets, c.downstream, c.local, c.cli)
+	message := fmt.Sprintf("Registered locally (host_caps=%d, downstream=%d, local modules=%d, CLI=%d).",
+		c.hostCaps, c.downstream, c.local, c.cli)
 	if c.unverifiedLocal == 0 {
 		message += " No conflicts among inspected names."
 	}
 	r.pass("capabilities", message)
 	if c.unverifiedLocal > 0 {
 		r.skip("local conflicts", fmt.Sprintf("Unverified against local modules (names=%d).", c.unverifiedLocal))
-	}
-	if c.customPresets != 0 {
-		r.skip("preset names", fmt.Sprintf("%d custom presets unverified. Only declared names checked for conflicts.", c.customPresets))
 	}
 	if c.downstream != 0 {
 		r.skip("downstream", "Unverified. Server names checked for conflicts only. No tools queried.")

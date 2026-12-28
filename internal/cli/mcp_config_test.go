@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/pathguard"
 )
 
@@ -27,7 +28,7 @@ func TestLoadMCPConfigFile_ValidMultiWorkDirPoolAndArchive(t *testing.T) {
 
 	cfgPath := filepath.Join(dir, "doro.mcp.json")
 	cfgJSON := map[string]any{
-		"presets":          []string{"coding"},
+		"host_caps":        []string{"fs", "exec"},
 		"workdirs":         []string{ws1, ws2},
 		"confine_workdir":  true,
 		"guardrails":       map[string]any{"protected_paths": []string{"secrets/**"}, "protected_write_paths": []string{"prod/**"}},
@@ -53,7 +54,7 @@ func TestLoadMCPConfigFile_ValidMultiWorkDirPoolAndArchive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMCPConfigFile: %v", err)
 	}
-	if !reflect.DeepEqual(resolved.Presets, []string{"coding"}) ||
+	if !resolved.HostCapsSet || !resolved.HostCaps.Equal(hostcap.FullLocal()) ||
 		!reflect.DeepEqual(resolved.WorkDirs, []string{ws1, ws2}) ||
 		resolved.ConfineWorkDir == nil || !*resolved.ConfineWorkDir ||
 		resolved.ModulesDir != modsDir ||
@@ -75,7 +76,7 @@ func TestLoadMCPConfigFile_ValidMultiWorkDirPoolAndArchive(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &eff); err != nil {
 		t.Fatalf("decode EffectiveConfig: %v", err)
 	}
-	if !reflect.DeepEqual(eff.Presets, []string{"coding"}) ||
+	if !reflect.DeepEqual(eff.HostCaps, []string{"fs", "exec", "env"}) ||
 		!reflect.DeepEqual(eff.WorkDirs, []string{ws1, ws2}) ||
 		!eff.ConfineWorkDir ||
 		eff.MaxSessions != 32 ||
@@ -97,7 +98,7 @@ func TestLoadMCPConfigFile_RejectsUnknownFieldsConflictsAndRedactsSecrets(t *tes
 	}
 
 	// 1. Unknown field rejected strictly.
-	pUnknown := writeCfg("unknown.json", `{"presets":["coding"],"bogus_field":123}`)
+	pUnknown := writeCfg("unknown.json", `{"host_caps":["fs","exec"],"bogus_field":123}`)
 	if _, err := LoadMCPConfigFile(pUnknown); err == nil || !strings.Contains(err.Error(), "bogus_field") {
 		t.Fatalf("expected unknown field error mentioning bogus_field, got %v", err)
 	}

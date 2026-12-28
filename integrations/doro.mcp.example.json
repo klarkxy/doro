@@ -1,5 +1,5 @@
 {
-  "presets": ["coding"],
+  "host_caps": ["fs", "exec"],
   "workdirs": [
     "/path/to/primary-repo",
     "/path/to/secondary-repo"

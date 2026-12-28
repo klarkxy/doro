@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/klarkxy/doro/internal/catalog"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/mode"
 )
@@ -54,7 +55,7 @@ func TestDoctorCapabilitiesOffline(t *testing.T) {
 	}))
 	defer endpoint.Close()
 	cfg := MCPConfigFile{
-		Presets: []string{"readonly"}, ModulesDir: "private-modules",
+		HostCaps: json.RawMessage(`["fs:read"]`), ModulesDir: "private-modules",
 		MCPServers: []string{
 			"private-stdio=stdio:" + filepath.Base(exe) + " doctor-downstream",
 			"private-http=" + endpoint.URL + "/private?key=private-query",
@@ -78,7 +79,7 @@ func TestDoctorCapabilitiesOffline(t *testing.T) {
 	if stderr.Len() != 0 || strings.Contains(out.String(), "private") || strings.Contains(out.String(), app.WorkDir) {
 		t.Fatal("sensitive name, key, URL or path in report")
 	}
-	requireDoctorOutput(t, out.String(), "PASS  capabilities", "presets=1, downstream=2, local modules=10",
+	requireDoctorOutput(t, out.String(), "PASS  capabilities", "host_caps=1, downstream=2, local modules=10",
 		"12 module names visible", "SKIP  downstream  Unverified", "PASS  summary",
 		fmt.Sprintf("of %d bytes", catalog.SummaryBytes), "SKIP  live capabilities", "PASS  mcp reuse")
 	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
@@ -98,15 +99,16 @@ func TestDoctorCapabilityConflictsAndPolicy(t *testing.T) {
 		expect string
 	}{
 		{"empty", nil, "", 0, "No optional MCP capabilities registered"},
-		{"unknown", []string{"--preset", "private-unknown"}, "", 1, "Unregistered preset"},
-		{"conflict", []string{"--preset", "coding,readonly"}, "", 1, "Conflicting presets"},
+		{"unknown", []string{"--cap", "private-unknown"}, "", 2, "invalid arguments"},
+		{"legacy preset", []string{"--preset", "private-secret"}, "", 2, "--preset was removed"},
+		{"none combined", []string{"--cap", "none,fs:read"}, "", 2, "invalid arguments"},
 		{"reserved", nil, "session.js", 1, "Local module name conflict"},
-		{"native", []string{"--preset", "readonly"}, "fs.js", 1, "Local module name conflict"},
-		{"workspace", []string{"--preset", "readonly"}, "workspace.js", 1, "Local module name conflict"},
-		{"package", []string{"--preset", "coding"}, "process.js", 1, "Local module name conflict"},
+		{"native", []string{"--cap", "fs:read"}, "fs.js", 1, "Local module name conflict"},
+		{"workspace", []string{"--cap", "fs:read"}, "workspace.js", 1, "Local module name conflict"},
+		{"package", []string{"--cap", "fs,exec"}, "process.js", 1, "Local module name conflict"},
 		{"bridge", []string{"--mcp-server", "a=stdio:private"}, "mcp.js", 1, "Local module name conflict"},
 		{"duplicate", []string{"--mcp-server", "a=stdio:private", "--mcp-server", "a=stdio:private"}, "", 1, "unique name"},
-		{"restricted", []string{"--trust-mode=false", "--preset", "coding"}, "", 0, "0 visible, 5 restricted"},
+		{"restricted", []string{"--trust-mode=false", "--cap", "fs,exec"}, "", 0, "0 visible, 5 restricted"},
 		{"invalid", []string{"--mcp-server", "private=http://user:private@localhost"}, "", 2, "invalid arguments"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -146,7 +148,7 @@ func TestDoctorCLIDiscovery(t *testing.T) {
 		{"file", nil, []string{"CLI=2", "on_path=1", "not_found=1", "Execution unverified"}, ""},
 		{"replace", []string{"--cli", "private-new=private-purpose"}, []string{"CLI=1", "not_found=1"}, "on_path="},
 		{"repeat", []string{"--cli", command + "=private-purpose", "--cli", "private-second=private-more"}, []string{"CLI=2", "on_path=1", "not_found=1"}, ""},
-		{"readonly", []string{"--preset", "readonly"}, []string{"CLI=2", "SKIP  CLI visibility  2 restricted"}, "CLI discovery"},
+		{"readonly", []string{"--cap", "fs:read"}, []string{"CLI=2", "SKIP  CLI visibility  2 restricted"}, "CLI discovery"},
 		{"disabled", []string{"--trust-mode=false"}, []string{"SKIP  visibility", "SKIP  CLI visibility  2 restricted", "SKIP  summary"}, "CLI discovery"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -154,7 +156,7 @@ func TestDoctorCLIDiscovery(t *testing.T) {
 			marker := filepath.Join(app.WorkDir, "private-marker")
 			t.Setenv("DOCTOR_TEST_MARKER", marker)
 			cfg := MCPConfigFile{
-				Presets: []string{"coding"},
+				HostCaps: json.RawMessage(`["fs","exec"]`),
 				CLI: []CLIDeclaration{
 					{Command: command, Description: "private-description", Aliases: []string{"private-alias"}, Keywords: []string{"private-keyword"}, Priority: 3},
 					{Command: "private-missing", Description: "private-description"},
@@ -243,7 +245,7 @@ func TestDoctorRejectsHintsForAbsentServers(t *testing.T) {
 func TestDoctorCapabilitiesUseAllWorkspaces(t *testing.T) {
 	app, out, _ := doctorFixture(t)
 	flags := DefaultCommonFlagsForMode(ModeMCP)
-	flags.Presets = []string{"readonly"}
+	flags.HostCaps = hostcap.ReadOnly()
 	flags.WorkDirs = []string{app.WorkDir, filepath.Join(app.WorkDir, "bad-private-root")}
 	if _, problem := app.readDoctorCapabilities(flags); problem == "" || strings.Contains(problem, "bad-private-root") {
 		t.Fatalf("invalid second workspace: %q", problem)
@@ -265,7 +267,7 @@ func TestDoctorExcludesItsOwnMCPConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "fs.json")
-	if err := os.WriteFile(path, []byte(`{"presets":["readonly"],"modules_dir":"."}`), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"host_caps":["fs:read"],"modules_dir":"."}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	code := app.Run([]string{"doctor", "--mcp-config", path, "--no-archive"})
@@ -311,7 +313,7 @@ func TestDoctorSharedSummary(t *testing.T) {
 	t.Setenv("PATH", filepath.Dir(exe))
 	t.Setenv("DORO_API_KEY", "private-token")
 	flags := DefaultCommonFlagsForMode(ModeMCP)
-	flags.Presets = []string{"coding"}
+	flags.HostCaps = hostcap.FullLocal()
 	flags.CLI = []CLIDeclaration{
 		{Command: filepath.Base(exe), Description: "查询库存", Keywords: []string{"private-token"}, Priority: 5},
 		{Command: "private-missing", Description: "hidden"},
@@ -371,7 +373,7 @@ func TestDoctorSummaryBudget(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			app, out, stderr := doctorFixture(t)
-			args := []string{"doctor", "--preset", "coding"}
+			args := []string{"doctor", "--cap", "fs,exec"}
 			if tc.config != "" {
 				path := filepath.Join(app.WorkDir, "private.json")
 				if err := os.WriteFile(path, []byte(tc.config), 0600); err != nil {
@@ -413,32 +415,27 @@ func TestDoctorSummaryLimit(t *testing.T) {
 	} {
 		var out strings.Builder
 		r := doctorReport{out: &out}
-		r.capabilities(doctorCapabilities{presets: 1, summaryBytes: tc.used, maxSummaryBytes: tc.limit}, "")
+		r.capabilities(doctorCapabilities{hostCaps: 1, summaryBytes: tc.used, maxSummaryBytes: tc.limit}, "")
 		if r.exit != tc.exit || !strings.Contains(out.String(), tc.want) {
 			t.Errorf("used=%d limit=%d: exit %d, report %s", tc.used, tc.limit, r.exit, out.String())
 		}
 	}
 }
 
-func TestDoctorMutuallyExclusivePresets(t *testing.T) {
-	for _, pair := range [][]string{
-		{"coding", "readonly"},
-		{"readonly", "coding"},
-	} {
-		app, _, _ := doctorFixture(t)
-		flags := DefaultCommonFlagsForMode(ModeMCP)
-		flags.Presets = pair
-		_, problem := app.readDoctorCapabilities(flags)
-		if !strings.Contains(problem, "Conflicting presets") || !strings.Contains(problem, "filesystem") {
-			t.Errorf("pair=%v: unexpected remedy %q", pair, problem)
-		}
+func TestDoctorInvalidHostCaps(t *testing.T) {
+	app, _, _ := doctorFixture(t)
+	flags := DefaultCommonFlagsForMode(ModeMCP)
+	flags.HostCaps = hostcap.HostCaps{FS: hostcap.FSAccess(99)}
+	_, problem := app.readDoctorCapabilities(flags)
+	if !strings.Contains(problem, "Invalid host capability") {
+		t.Errorf("unexpected remedy %q", problem)
 	}
 }
 
 func TestDoctorTrustOnlyRestrictsCatalogNames(t *testing.T) {
 	app, out, _ := doctorFixture(t)
 	flags := DefaultCommonFlagsForMode(ModeMCP)
-	flags.Presets = []string{"coding"}
+	flags.HostCaps = hostcap.FullLocal()
 	flags.MCPServers = []string{"private-svc=stdio:private"}
 	flags.ModulesDir = t.TempDir()
 	// The shared ID budget includes the source and two copies of the name.
@@ -502,7 +499,7 @@ func TestDoctorCLIInjectedCredentials(t *testing.T) {
 		}
 	}
 	flags := DefaultCommonFlagsForMode(ModeMCP)
-	flags.Presets = []string{"coding"}
+	flags.HostCaps = hostcap.FullLocal()
 	flags.CLI = []CLIDeclaration{
 		{Command: "demo.exe", Description: "List injected-token", Aliases: []string{"alias-process-token"}, Keywords: []string{"tag-injected-token"}},
 		{Command: "missing-public", Description: "Not installed"},

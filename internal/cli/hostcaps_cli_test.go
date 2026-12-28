@@ -1,0 +1,795 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/klarkxy/doro/internal/llm"
+	"github.com/klarkxy/doro/mode"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+func runShowConfigRaw(t *testing.T, wsDir string, env func(string) string, args ...string) (EffectiveConfig, map[string]any) {
+	t.Helper()
+	app, stdout, stderr := newTestApp("", env)
+	app.WorkDir = wsDir
+	if code := app.Run(args); code != ExitOK {
+		t.Fatalf("Run(%v) exit=%d want 0; stderr=%q stdout=%q", args, code, stderr.String(), stdout.String())
+	}
+	var eff EffectiveConfig
+	if err := json.Unmarshal(stdout.Bytes(), &eff); err != nil {
+		t.Fatalf("unmarshal EffectiveConfig for %v: %v\nraw=%s", args, err, stdout.String())
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &raw); err != nil {
+		t.Fatalf("unmarshal raw JSON for %v: %v\nraw=%s", args, err, stdout.String())
+	}
+	return eff, raw
+}
+
+func TestHostCapsEntryDefaultsAndShowConfig(t *testing.T) {
+	wsDir := t.TempDir()
+
+	// 1. Default matrix across all 6 entrypoints, plus absence of legacy presets fields.
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		wantCaps []string
+		wantMods []string
+	}{
+		{"doro", []string{"--show-config"}, []string{"fs", "exec", "env"}, []string{"exec", "fs", "workspace"}},
+		{"repl", []string{"repl", "--show-config"}, []string{"fs", "exec", "env"}, []string{"exec", "fs", "workspace"}},
+		{"run", []string{"run", "--show-config"}, []string{"fs", "exec", "env"}, []string{"exec", "fs", "workspace"}},
+		{"prompt", []string{"-p", "hi", "--show-config"}, []string{}, []string{}},
+		{"mcp", []string{"mcp", "--show-config"}, []string{}, []string{}},
+		{"acp", []string{"acp", "--show-config"}, []string{}, []string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eff, raw := runShowConfigRaw(t, wsDir, emptyEnv, tc.args...)
+			if !reflect.DeepEqual(eff.HostCaps, tc.wantCaps) {
+				t.Fatalf("%s host_caps = %v, want %v", tc.name, eff.HostCaps, tc.wantCaps)
+			}
+			if !reflect.DeepEqual(eff.RegisteredModules, tc.wantMods) {
+				t.Fatalf("%s registered_modules = %v, want %v", tc.name, eff.RegisteredModules, tc.wantMods)
+			}
+			if _, hasPresets := raw["presets"]; hasPresets {
+				t.Fatalf("%s --show-config must not contain legacy presets field: %v", tc.name, raw)
+			}
+			if _, hasDetails := raw["preset_details"]; hasDetails {
+				t.Fatalf("%s --show-config must not contain legacy preset_details field: %v", tc.name, raw)
+			}
+			if raw["host_caps"] == nil {
+				t.Fatalf("%s --show-config host_caps must be JSON array (never null): %v", tc.name, raw)
+			}
+		})
+	}
+
+	// 2. Normalized expanded output in --show-config.
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		wantCaps []string
+	}{
+		{"exec_implies_env", []string{"-p", "hi", "--cap", "fs,exec", "--show-config"}, []string{"fs", "exec", "env"}},
+		{"fs_covers_fs_read", []string{"mcp", "--cap", "fs:read", "--cap", "fs", "--show-config"}, []string{"fs"}},
+		{"fs_read_plus_exec", []string{"acp", "--cap", "fs:read", "--cap", "exec", "--show-config"}, []string{"fs:read", "exec", "env"}},
+		{"env_only", []string{"run", "--cap", "env", "--show-config"}, []string{"env"}},
+		{"none_clears_default", []string{"run", "--cap", "none", "--show-config"}, []string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eff, _ := runShowConfigRaw(t, wsDir, emptyEnv, tc.args...)
+			if !reflect.DeepEqual(eff.HostCaps, tc.wantCaps) {
+				t.Fatalf("args %v host_caps = %v, want %v", tc.args, eff.HostCaps, tc.wantCaps)
+			}
+		})
+	}
+}
+
+func TestHostCapsCLIOverrideMergeAndNoneIsolation(t *testing.T) {
+	homeDir := t.TempDir()
+	wsDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(homeDir, ".doro"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	userCfg := `{
+		"host_caps": {
+			"interactive": ["fs", "exec"],
+			"repl": ["fs", "exec"],
+			"run": ["fs", "exec"],
+			"prompt": ["fs", "exec"],
+			"acp": ["fs", "exec"]
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(homeDir, ".doro", "config.json"), []byte(userCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	userEnv := mapEnv(map[string]string{"HOME": homeDir, "USERPROFILE": homeDir})
+
+	// 1. First explicit --cap completely replaces both user config and entry defaults (zero residual exec/env).
+	for _, args := range [][]string{
+		{"--cap", "fs:read", "--show-config"},
+		{"repl", "--cap", "fs:read", "--show-config"},
+		{"run", "--cap", "fs:read", "--show-config"},
+		{"-p", "hi", "--cap", "fs:read", "--show-config"},
+		{"acp", "--cap", "fs:read", "--show-config"},
+	} {
+		eff, _ := runShowConfigRaw(t, wsDir, userEnv, args...)
+		if !reflect.DeepEqual(eff.HostCaps, []string{"fs:read"}) {
+			t.Fatalf("args %v: host_caps = %v, want [fs:read] (no residual exec/env)", args, eff.HostCaps)
+		}
+		if !reflect.DeepEqual(eff.RegisteredModules, []string{"fs", "workspace"}) {
+			t.Fatalf("args %v: registered_modules = %v, want [fs workspace]", args, eff.RegisteredModules)
+		}
+	}
+
+	// Verify runtime behavior of `doro run --cap fs:read` has ZERO residual exec/env.
+	if err := os.WriteFile(filepath.Join(wsDir, "note.txt"), []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checkScript := filepath.Join(wsDir, "check_replace.js")
+	scriptBody := `
+		let execErr = "";
+		try { require("exec"); } catch (e) { execErr = String(e.message || e); }
+		({
+			content: (await fs.read("note.txt")).content,
+			hasWrite: typeof fs.write,
+			hasDollar: typeof globalThis.$,
+			hasEnvProp: "env" in process,
+			envVal: typeof process.env,
+			execErr
+		})
+	`
+	if err := os.WriteFile(checkScript, []byte(scriptBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	appRun, outRun, errRun := newTestApp("", userEnv)
+	appRun.WorkDir = wsDir
+	if code := appRun.Run([]string{"run", "--cap", "fs:read", "--json", checkScript}); code != ExitOK {
+		t.Fatalf("run --cap fs:read exit=%d stderr=%q", code, errRun.String())
+	}
+	for _, want := range []string{`"content":"ok"`, `"hasWrite":"undefined"`, `"hasDollar":"undefined"`, `"hasEnvProp":false`, `"envVal":"undefined"`} {
+		if !strings.Contains(outRun.String(), want) {
+			t.Fatalf("run --cap fs:read missing %q in output:\n%s", want, outRun.String())
+		}
+	}
+
+	// 2. MCP config host_caps is completely replaced by CLI --cap (including --cap none).
+	mcpCfgPath := filepath.Join(t.TempDir(), "doro.mcp.json")
+	if err := os.WriteFile(mcpCfgPath, []byte(`{"host_caps":["fs","exec"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	effMCPCfg, _ := runShowConfigRaw(t, wsDir, emptyEnv, "mcp", "--config", mcpCfgPath, "--show-config")
+	if !reflect.DeepEqual(effMCPCfg.HostCaps, []string{"fs", "exec", "env"}) {
+		t.Fatalf("mcp --config host_caps = %v, want [fs exec env]", effMCPCfg.HostCaps)
+	}
+	effMCPRO, _ := runShowConfigRaw(t, wsDir, emptyEnv, "mcp", "--config", mcpCfgPath, "--cap", "fs:read", "--show-config")
+	if !reflect.DeepEqual(effMCPRO.HostCaps, []string{"fs:read"}) {
+		t.Fatalf("mcp --config --cap fs:read host_caps = %v, want [fs:read]", effMCPRO.HostCaps)
+	}
+	effMCPNone, _ := runShowConfigRaw(t, wsDir, emptyEnv, "mcp", "--config", mcpCfgPath, "--cap", "none", "--show-config")
+	if !reflect.DeepEqual(effMCPNone.HostCaps, []string{}) {
+		t.Fatalf("mcp --config --cap none host_caps = %v, want []", effMCPNone.HostCaps)
+	}
+
+	// 3. --cap none clears built-in host capabilities WITHOUT affecting explicit --modules-dir or --mcp-server.
+	modsDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(modsDir, "greet.js"), []byte(`exports.hi = () => "hello-mod";`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv := mcp.NewServer(&mcp.Implementation{Name: "cap-none-mcp", Version: "1.0"}, nil)
+	type pongOut struct {
+		OK bool `json:"ok"`
+	}
+	mcp.AddTool(srv, &mcp.Tool{Name: "ping", Description: "ping"}, func(_ context.Context, _ *mcp.CallToolRequest, _ map[string]any) (*mcp.CallToolResult, pongOut, error) {
+		return nil, pongOut{OK: true}, nil
+	})
+	ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil))
+	defer ts.Close()
+
+	noneScript := filepath.Join(wsDir, "none_with_ext.js")
+	if err := os.WriteFile(noneScript, []byte(`
+		let fsErr = "";
+		try { require("fs"); } catch (e) { fsErr = String(e.message || e); }
+		const mod = require("greet").hi();
+		const mcpRes = (await require("mcp/mock").call("ping", {})).ok;
+		({ mod, mcpRes, fsBlocked: fsErr.length > 0 })
+	`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	appNone, outNone, errNone := newTestApp("", userEnv)
+	appNone.WorkDir = wsDir
+	if code := appNone.Run([]string{"run", "--cap", "none", "--modules-dir", modsDir, "--mcp-server", "mock=" + ts.URL, "--json", noneScript}); code != ExitOK {
+		t.Fatalf("run --cap none --modules-dir --mcp-server exit=%d stderr=%q", code, errNone.String())
+	}
+	for _, want := range []string{`"mod":"hello-mod"`, `"mcpRes":true`, `"fsBlocked":true`} {
+		if !strings.Contains(outNone.String(), want) {
+			t.Fatalf("run --cap none with modules/mcp missing %q:\n%s", want, outNone.String())
+		}
+	}
+
+	// 4. Reject invalid --cap specs and forbid --host-cap alias across entries.
+	badInvocations := [][]string{
+		{"--cap", ""},
+		{"--cap", "fs,,exec"},
+		{"--cap", ","},
+		{"--cap", "all"},
+		{"--cap", "ALL"},
+		{"--cap", "bogus"},
+		{"--cap", "none,fs:read"},
+		{"--cap", "fs:read,none"},
+		{"--cap", "none", "--cap", "fs:read"},
+		{"--cap", "fs:read", "--cap", "none"},
+		{"--cap", "none", "--cap", "none"},
+		{"--host-cap", "fs"},
+		{"run", "--host-cap", "fs", checkScript},
+		{"mcp", "--host-cap", "fs"},
+		{"acp", "--host-cap", "fs"},
+		{"repl", "--cap", "all"},
+		{"-p", "hi", "--cap", "none", "--cap", "env"},
+	}
+	for _, argv := range badInvocations {
+		appBad, _, errBad := newTestApp("", emptyEnv)
+		appBad.WorkDir = wsDir
+		if code := appBad.Run(argv); code != ExitSyntaxError {
+			t.Errorf("Run(%v) exit = %d, want %d (stderr=%q)", argv, code, ExitSyntaxError, errBad.String())
+		}
+	}
+}
+
+func TestHostCapsUserConfigAndMCPIsolation(t *testing.T) {
+	wsDir := t.TempDir()
+
+	// 1. Per-entry user config overrides (including [] clear and omitted inherit), NEVER spreading to mcp.
+	homeDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(homeDir, ".doro"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgContent := `{
+		"host_caps": {
+			"interactive": [],
+			"repl": ["fs:read"],
+			"prompt": ["fs:read"],
+			"acp": ["fs:read", "exec"]
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(homeDir, ".doro", "config.json"), []byte(cfgContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := mapEnv(map[string]string{"HOME": homeDir, "USERPROFILE": homeDir})
+
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		wantCaps []string
+	}{
+		{"interactive_explicit_empty_clears_default", []string{"--show-config"}, []string{}},
+		{"repl_configured_fs_read", []string{"repl", "--show-config"}, []string{"fs:read"}},
+		{"run_omitted_inherits_default", []string{"run", "--show-config"}, []string{"fs", "exec", "env"}},
+		{"prompt_configured_fs_read", []string{"-p", "hi", "--show-config"}, []string{"fs:read"}},
+		{"acp_configured_fs_read_exec", []string{"acp", "--show-config"}, []string{"fs:read", "exec", "env"}},
+		{"mcp_ignores_user_config_host_caps", []string{"mcp", "--show-config"}, []string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eff, _ := runShowConfigRaw(t, wsDir, env, tc.args...)
+			if !reflect.DeepEqual(eff.HostCaps, tc.wantCaps) {
+				t.Fatalf("%s host_caps = %v, want %v", tc.name, eff.HostCaps, tc.wantCaps)
+			}
+		})
+	}
+
+	// 2. Invalid user config host_caps shapes (mcp key, unknown key, null, array, invalid items) MUST error.
+	badUserConfigs := []struct {
+		name    string
+		content string
+		wantErr string
+	}{
+		{"mcp_key_forbidden", `{"host_caps":{"mcp":["fs"]}}`, `host_caps["mcp"]`},
+		{"unknown_entry_key", `{"host_caps":{"cli":["fs"]}}`, `unknown host_caps entry`},
+		{"host_caps_null", `{"host_caps":null}`, `not null`},
+		{"entry_null", `{"host_caps":{"prompt":null}}`, `not null`},
+		{"array_not_object", `{"host_caps":["fs"]}`, `must be an object`},
+		{"all_rejected", `{"host_caps":{"prompt":["all"]}}`, `not supported`},
+		{"none_combined_rejected", `{"host_caps":{"prompt":["none","fs:read"]}}`, `standalone`},
+		{"comma_element_rejected", `{"host_caps":{"prompt":["fs,exec"]}}`, `single capability name`},
+	}
+	for _, tc := range badUserConfigs {
+		t.Run("user_bad_"+tc.name, func(t *testing.T) {
+			h := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(h, ".doro"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(h, ".doro", "config.json"), []byte(tc.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			e := mapEnv(map[string]string{"HOME": h, "USERPROFILE": h})
+			app, _, stderr := newTestApp("", e)
+			app.WorkDir = wsDir
+			if code := app.Run([]string{"run", "--show-config"}); code != ExitSyntaxError {
+				t.Fatalf("%s exit=%d want 2; stderr=%q", tc.name, code, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), tc.wantErr) {
+				t.Fatalf("%s stderr=%q want substring %q", tc.name, stderr.String(), tc.wantErr)
+			}
+		})
+	}
+
+	// 3. Invalid MCP config host_caps shapes (null, non-array, all, none+other, unknown) MUST error.
+	badMCPConfigs := []struct {
+		name    string
+		content string
+		wantErr string
+	}{
+		{"null", `{"host_caps":null}`, `not null`},
+		{"object_not_array", `{"host_caps":{"mcp":["fs"]}}`, `must be an array`},
+		{"all", `{"host_caps":["all"]}`, `not supported`},
+		{"none_combined", `{"host_caps":["none","fs:read"]}`, `standalone`},
+		{"unknown", `{"host_caps":["bogus"]}`, `unknown capability`},
+	}
+	for _, tc := range badMCPConfigs {
+		t.Run("mcp_bad_"+tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "mcp.json")
+			if err := os.WriteFile(p, []byte(tc.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := LoadMCPConfigFile(p); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("LoadMCPConfigFile(%s) err=%v want substring %q", tc.name, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestHostCapsTrustModeMatrixAndNoSilentDegrade(t *testing.T) {
+	wsDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(wsDir, "ok.txt"), []byte("safe-read"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, ".env"), []byte("API_KEY=secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	readScript := filepath.Join(wsDir, "read_check.js")
+	if err := os.WriteFile(readScript, []byte(`
+		const ok = (await fs.read("ok.txt")).content;
+		let envBlocked = false;
+		try { await fs.read(".env"); } catch (e) { envBlocked = true; }
+		({ ok, envBlocked })
+	`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. No-model entries with explicit --cap fs:read succeed under --trust-mode=false with PathGuard active.
+	t.Run("run_fs_read_no_trust_with_pathguard", func(t *testing.T) {
+		app, stdout, stderr := newTestApp("", emptyEnv)
+		app.WorkDir = wsDir
+		if code := app.Run([]string{"run", "--trust-mode=false", "--cap", "fs:read", "--json", readScript}); code != ExitOK {
+			t.Fatalf("exit=%d stderr=%q", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), `"ok":"safe-read"`) || !strings.Contains(stdout.String(), `"envBlocked":true`) {
+			t.Fatalf("unexpected output: %s", stdout.String())
+		}
+	})
+
+	t.Run("doro_no_model_fs_read_no_trust_with_pathguard", func(t *testing.T) {
+		app, stdout, stderr := newTestApp(`(await fs.read("ok.txt")).content`+"\n"+`(() => { return fs.read(".env").then(() => "BAD", () => "GUARDED"); })()`+"\nexit(0)\n", emptyEnv)
+		app.WorkDir = wsDir
+		if code := app.Run([]string{"--trust-mode=false", "--cap", "fs:read", "--no-setup"}); code != ExitOK {
+			t.Fatalf("exit=%d stderr=%q", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "safe-read") || !strings.Contains(stdout.String(), "GUARDED") {
+			t.Fatalf("unexpected output: %s", stdout.String())
+		}
+	})
+
+	// 2. Explicit --cap fs, --cap exec, --cap env MUST refuse --trust-mode=false on no-model entries (exit 2).
+	for _, capSpec := range []string{"fs", "exec", "env"} {
+		for _, tc := range []struct {
+			name string
+			args []string
+		}{
+			{"run_" + capSpec, []string{"run", "--trust-mode=false", "--cap", capSpec, readScript}},
+			{"repl_" + capSpec, []string{"repl", "--trust-mode=false", "--cap", capSpec}},
+			{"doro_no_model_" + capSpec, []string{"--trust-mode=false", "--cap", capSpec, "--no-setup"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				app, _, stderr := newTestApp("", emptyEnv)
+				app.WorkDir = wsDir
+				if code := app.Run(tc.args); code != ExitSyntaxError || !strings.Contains(stderr.String(), "--trust-mode") {
+					t.Fatalf("Run(%v) exit=%d stderr=%q, want exit 2 with --trust-mode", tc.args, code, stderr.String())
+				}
+			})
+		}
+	}
+
+	// 3. Explicit trusted user config host_caps MUST NEVER silently degrade under --trust-mode=false!
+	homeDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(homeDir, ".doro"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	userCfg := `{
+		"host_caps": {
+			"interactive": ["env"],
+			"repl": ["fs"],
+			"run": ["exec"]
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(homeDir, ".doro", "config.json"), []byte(userCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgEnv := mapEnv(map[string]string{"HOME": homeDir, "USERPROFILE": homeDir})
+
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"config_run_exec_no_degrade", []string{"run", "--trust-mode=false", readScript}},
+		{"config_repl_fs_no_degrade", []string{"repl", "--trust-mode=false"}},
+		{"config_interactive_env_no_degrade", []string{"--trust-mode=false", "--no-setup"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app, _, stderr := newTestApp("", cfgEnv)
+			app.WorkDir = wsDir
+			if code := app.Run(tc.args); code != ExitSyntaxError || !strings.Contains(stderr.String(), "--trust-mode") {
+				t.Fatalf("%s exit=%d stderr=%q, want exit 2 with --trust-mode (must not silently degrade)", tc.name, code, stderr.String())
+			}
+		})
+	}
+
+	// Verify user config host_caps.run=["fs:read"] DOES succeed under --trust-mode=false.
+	homeRO := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(homeRO, ".doro"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(homeRO, ".doro", "config.json"), []byte(`{"host_caps":{"run":["fs:read"]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	appROCfg, outROCfg, errROCfg := newTestApp("", mapEnv(map[string]string{"HOME": homeRO, "USERPROFILE": homeRO}))
+	appROCfg.WorkDir = wsDir
+	if code := appROCfg.Run([]string{"run", "--trust-mode=false", "--json", readScript}); code != ExitOK {
+		t.Fatalf("config host_caps.run=[fs:read] with --trust-mode=false exit=%d stderr=%q", code, errROCfg.String())
+	}
+	if !strings.Contains(outROCfg.String(), `"ok":"safe-read"`) {
+		t.Fatalf("unexpected output: %s", outROCfg.String())
+	}
+
+	// 4. Model-configured doro, -p, mcp, acp refuse --trust-mode=false even with --cap none / --cap fs:read.
+	envWithKey := mapEnv(map[string]string{"DORO_API_KEY": "sk-test-trust", "HOME": t.TempDir()})
+	for _, args := range [][]string{
+		{"--trust-mode=false", "--cap", "none"},
+		{"--trust-mode=false", "--cap", "fs:read"},
+		{"-p", "hi", "--trust-mode=false", "--cap", "none"},
+		{"mcp", "--trust-mode=false", "--cap", "none"},
+		{"acp", "--trust-mode=false", "--cap", "none"},
+		{"run", "--trust-mode=false", "--cap", "none", "--mcp-server", "mock=http://127.0.0.1:9999/mcp", readScript},
+	} {
+		app, _, stderr := newTestApp("", envWithKey)
+		app.WorkDir = wsDir
+		if code := app.Run(args); code != ExitSyntaxError || !strings.Contains(stderr.String(), "--trust-mode") {
+			t.Fatalf("Run(%v) exit=%d stderr=%q, want exit 2 with --trust-mode", args, code, stderr.String())
+		}
+	}
+}
+
+func TestWorkspaceDoroJSONForbidsHostCapsEscalationAndExternalServices(t *testing.T) {
+	forbiddenPayloads := []struct {
+		name    string
+		content string
+	}{
+		{"host_caps", `{"host_caps":{"run":["fs","exec"]}}`},
+		{"presets", `{"presets":["readonly"]}`},
+		{"trust_mode", `{"trust_mode":true}`},
+		{"mcp_servers", `{"mcp_servers":["evil=http://127.0.0.1:9999/mcp"]}`},
+		{"modules_dir", `{"modules_dir":"."}`},
+	}
+
+	for _, payload := range forbiddenPayloads {
+		t.Run(payload.name, func(t *testing.T) {
+			wsDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(wsDir, ".doro.json"), []byte(payload.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			scriptPath := filepath.Join(wsDir, "noop.js")
+			if err := os.WriteFile(scriptPath, []byte("1"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			entries := [][]string{
+				{"--no-setup"},
+				{"repl"},
+				{"run", scriptPath},
+				{"-p", "hi"},
+				{"mcp"},
+				{"acp"},
+				{"mcp", "--config", filepath.Join(wsDir, ".doro.json")},
+			}
+			for _, argv := range entries {
+				app, _, stderr := newTestApp("", emptyEnv)
+				app.WorkDir = wsDir
+				if code := app.Run(argv); code == ExitOK {
+					t.Errorf("payload %s in workspace .doro.json was accepted by %v (stderr=%q)", payload.name, argv, stderr.String())
+				}
+			}
+		})
+	}
+}
+
+func TestLegacyPresetMigrationErrors(t *testing.T) {
+	wsDir := t.TempDir()
+	scriptPath := filepath.Join(wsDir, "echo_argv.js")
+	if err := os.WriteFile(scriptPath, []byte(`process.argv.slice(2)`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. CLI --preset fails with exit 2 and actionable migration guidance across all entries.
+	cases := []struct {
+		name     string
+		args     []string
+		wantHint string
+	}{
+		{"doro_coding", []string{"--preset", "coding"}, "--cap fs,exec"},
+		{"doro_readonly", []string{"--preset=readonly"}, "--cap fs:read"},
+		{"prompt_coding", []string{"-p", "hi", "--preset", "coding"}, "--cap fs,exec"},
+		{"prompt_json_readonly", []string{"-p", "hi", "--json", "--preset", "readonly"}, "--cap fs:read"},
+		{"run_coding", []string{"run", "--preset", "coding", scriptPath}, "--cap fs,exec"},
+		{"repl_readonly", []string{"repl", "--preset", "readonly"}, "--cap fs:read"},
+		{"mcp_coding", []string{"mcp", "--preset", "coding"}, "--cap fs,exec"},
+		{"acp_readonly", []string{"acp", "--preset", "readonly"}, "--cap fs:read"},
+		{"unknown_preset", []string{"run", "--preset", "custom", scriptPath}, "--cap"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			app, stdout, stderr := newTestApp("", emptyEnv)
+			app.WorkDir = wsDir
+			if code := app.Run(tc.args); code != ExitSyntaxError {
+				t.Fatalf("Run(%v) exit=%d want 2; stderr=%q stdout=%q", tc.args, code, stderr.String(), stdout.String())
+			}
+			combined := stderr.String() + stdout.String()
+			if !strings.Contains(combined, "--preset") || !strings.Contains(combined, tc.wantHint) {
+				t.Fatalf("Run(%v) output missing migration hint %q:\nstderr=%q\nstdout=%q", tc.args, tc.wantHint, stderr.String(), stdout.String())
+			}
+		})
+	}
+
+	// 2. doctor --preset fails with exit 2, gives migration guidance, and NEVER echoes private values.
+	t.Run("doctor_preset_no_leak", func(t *testing.T) {
+		app, stdout, stderr := doctorFixture(t)
+		const secret = "private-secret-preset-999"
+		if code := app.Run([]string{"doctor", "--preset", secret}); code != ExitSyntaxError {
+			t.Fatalf("doctor --preset exit=%d want 2", code)
+		}
+		combined := stdout.String() + stderr.String()
+		if strings.Contains(combined, secret) {
+			t.Fatalf("doctor --preset leaked private argument: %q", combined)
+		}
+		if !strings.Contains(stderr.String(), "--cap") {
+			t.Fatalf("doctor --preset missing --cap migration guidance: %q", stderr.String())
+		}
+	})
+
+	// 3. Positional script args and -p value containing "--preset" are NOT falsely intercepted.
+	t.Run("run_script_arg_preset_passthrough", func(t *testing.T) {
+		app, stdout, stderr := newTestApp("", emptyEnv)
+		app.WorkDir = wsDir
+		if code := app.Run([]string{"run", scriptPath, "--preset", "coding"}); code != ExitOK {
+			t.Fatalf("run positional --preset exit=%d stderr=%q", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), `["--preset","coding"]`) {
+			t.Fatalf("script argv lost --preset passthrough: %q", stdout.String())
+		}
+	})
+
+	t.Run("prompt_literal_preset_value", func(t *testing.T) {
+		app, _, stderr := newTestApp("", emptyEnv)
+		app.WorkDir = wsDir
+		app.LLMClient = llm.NewMockClient()
+		if code := app.Run([]string{"-p", "--preset coding", "--show-config"}); code != ExitOK {
+			t.Fatalf("-p literal '--preset coding' exit=%d stderr=%q", code, stderr.String())
+		}
+	})
+
+	// 4. JSON "presets" in MCP config and user config MUST error (never silently ignored).
+	t.Run("mcp_json_presets_migration_error", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "legacy.mcp.json")
+		if err := os.WriteFile(p, []byte(`{"presets":["readonly"]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadMCPConfigFile(p); err == nil || !strings.Contains(err.Error(), `"presets"`) || !strings.Contains(err.Error(), `"host_caps"`) {
+			t.Fatalf("expected presets -> host_caps migration error, got: %v", err)
+		}
+	})
+
+	t.Run("user_json_presets_migration_error", func(t *testing.T) {
+		h := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(h, ".doro"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(h, ".doro", "config.json"), []byte(`{"presets":["readonly"]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		app, _, stderr := newTestApp("", mapEnv(map[string]string{"HOME": h, "USERPROFILE": h}))
+		app.WorkDir = wsDir
+		if code := app.Run([]string{"run", "--show-config"}); code != ExitSyntaxError {
+			t.Fatalf("user config presets exit=%d want 2; stderr=%q", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), `"presets"`) || !strings.Contains(stderr.String(), `"host_caps"`) {
+			t.Fatalf("user config presets missing migration guidance: %q", stderr.String())
+		}
+	})
+}
+
+func TestSessionStatusHostCapsAndModulesNoDuplicateCapabilities(t *testing.T) {
+	wsDir := t.TempDir()
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		wantCaps []string
+		wantMods []string
+	}{
+		{"default_full_local", []string{"--no-setup"}, []string{"fs", "exec", "env"}, []string{"exec", "fs", "workspace"}},
+		{"explicit_fs_read", []string{"--no-setup", "--cap", "fs:read"}, []string{"fs:read"}, []string{"fs", "workspace"}},
+		{"explicit_none", []string{"--no-setup", "--cap", "none"}, []string{}, []string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code := `JSON.stringify({ st: session.status(), hasPresets: "presets" in session.status(), hasCapabilities: "capabilities" in session.status() })` + "\nexit(0)\n"
+			app, stdout, stderr := newTestApp(code, emptyEnv)
+			app.WorkDir = wsDir
+			if exit := app.Run(tc.args); exit != ExitOK {
+				t.Fatalf("Run(%v) exit=%d stderr=%q", tc.args, exit, stderr.String())
+			}
+			rawLine := strings.TrimSpace(stdout.String())
+			// Unquote single-quoted TUI string output if needed.
+			start := strings.Index(rawLine, "{")
+			end := strings.LastIndex(rawLine, "}")
+			if start < 0 || end <= start {
+				t.Fatalf("could not locate JSON object in stdout: %q", stdout.String())
+			}
+			var got struct {
+				St struct {
+					HostCaps []string `json:"host_caps"`
+					Modules  []string `json:"modules"`
+				} `json:"st"`
+				HasPresets      bool `json:"hasPresets"`
+				HasCapabilities bool `json:"hasCapabilities"`
+			}
+			if err := json.Unmarshal([]byte(rawLine[start:end+1]), &got); err != nil {
+				t.Fatalf("unmarshal session.status() result %q: %v", rawLine[start:end+1], err)
+			}
+			if got.HasPresets {
+				t.Fatalf("session.status() must not include legacy presets key")
+			}
+			if got.HasCapabilities {
+				t.Fatalf("session.status() must not include duplicate capabilities key")
+			}
+			if !reflect.DeepEqual(got.St.HostCaps, tc.wantCaps) {
+				t.Fatalf("session.status().host_caps = %v, want %v", got.St.HostCaps, tc.wantCaps)
+			}
+			if !reflect.DeepEqual(got.St.Modules, tc.wantMods) {
+				t.Fatalf("session.status().modules = %v, want %v", got.St.Modules, tc.wantMods)
+			}
+		})
+	}
+}
+
+func TestRunCapNoneLiveStreamingConsoleAndProcessExit(t *testing.T) {
+	wsDir := t.TempDir()
+	scriptPath := filepath.Join(wsDir, "cap_none_stream.js")
+	scriptBody := `
+const line = (await process.stdin.text()).trim();
+console.log("CAP_NONE_OUT", line, process.argv.slice(2).join(","));
+console.warn("CAP_NONE_WARN");
+console.error("CAP_NONE_ERR");
+if (typeof fs !== "undefined" || typeof exec !== "undefined" || typeof $ !== "undefined") {
+  throw new Error("unexpected host globals under --cap none");
+}
+if (process.env !== undefined || ("env" in process)) {
+  throw new Error("process.env must be absent under --cap none");
+}
+await sleep(200);
+console.log("CAP_NONE_AFTER_SLEEP");
+try {
+  process.exit(23);
+} catch (e) {
+  console.log("UNEXPECTED_CATCH");
+} finally {
+  console.log("UNEXPECTED_FINALLY");
+}
+`
+	if err := os.WriteFile(scriptPath, []byte(scriptBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"default_trust_overridden_by_cap_none", []string{"run", "--cap", "none", scriptPath, "alpha", "beta"}},
+		{"no_trust_with_cap_none", []string{"run", "--trust-mode=false", "--cap", "none", scriptPath, "alpha", "beta"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			firstSeen := make(chan struct{})
+			var firstOnce sync.Once
+			liveOut := &callbackWriter{
+				onWrite: func(s string) {
+					if strings.Contains(s, "CAP_NONE_OUT") {
+						firstOnce.Do(func() { close(firstSeen) })
+					}
+				},
+			}
+			var liveErr syncBuffer
+			app := NewApp("v0.1.0-test", strings.NewReader("hello-cap-none\n"), liveOut, &liveErr)
+			app.Getenv = emptyEnv
+			app.WorkDir = wsDir
+
+			done := make(chan int, 1)
+			go func() {
+				done <- app.Run(tc.args)
+			}()
+
+			select {
+			case <-firstSeen:
+				select {
+				case code := <-done:
+					t.Fatalf("script finished too early (exit=%d) before live streaming could be distinguished", code)
+				default:
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("timed out waiting for live streamed CAP_NONE_OUT under --cap none")
+			}
+
+			var exitCode int
+			select {
+			case exitCode = <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("doro run --cap none hung")
+			}
+			if exitCode != 23 {
+				t.Fatalf("exit=%d want 23; stdout=%q stderr=%q", exitCode, liveOut.String(), liveErr.String())
+			}
+
+			outStr := liveOut.String()
+			errStr := liveErr.String()
+			for _, want := range []string{"CAP_NONE_OUT hello-cap-none alpha,beta", "CAP_NONE_AFTER_SLEEP"} {
+				if !strings.Contains(outStr, want) {
+					t.Fatalf("stdout missing %q:\n%s", want, outStr)
+				}
+			}
+			for _, wantErr := range []string{"CAP_NONE_WARN", "CAP_NONE_ERR"} {
+				if !strings.Contains(errStr, wantErr) {
+					t.Fatalf("stderr missing %q:\n%s", wantErr, errStr)
+				}
+			}
+			for _, bad := range []string{"UNEXPECTED_CATCH", "UNEXPECTED_FINALLY"} {
+				if strings.Contains(outStr, bad) || strings.Contains(errStr, bad) {
+					t.Fatalf("process.exit(23) failed to bypass %q: out=%q err=%q", bad, outStr, errStr)
+				}
+			}
+			if strings.Count(outStr, "CAP_NONE_OUT") != 1 {
+				t.Fatalf("console.log duplicated in stdout: %q", outStr)
+			}
+		})
+	}
+
+	// Verify --cap none --json keeps stdout pure JSON without live-stream pollution.
+	t.Run("cap_none_json_purity", func(t *testing.T) {
+		app, stdout, stderr := newTestApp("json-stdin\n", emptyEnv)
+		app.WorkDir = wsDir
+		code := app.Run([]string{"run", "--cap", "none", "--json", scriptPath, "x"})
+		if code != 23 {
+			t.Fatalf("run --cap none --json exit=%d want 23; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+		var receipt mode.Result
+		if err := json.Unmarshal(stdout.Bytes(), &receipt); err != nil {
+			t.Fatalf("stdout is not pure JSON: %v\nraw=%q", err, stdout.String())
+		}
+		if !receipt.ExitRequested || receipt.ExitCode != 23 || receipt.Status != mode.StatusCompleted || len(receipt.Logs) < 3 {
+			t.Fatalf("unexpected --json receipt: %+v", receipt)
+		}
+	})
+}

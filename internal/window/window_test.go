@@ -333,8 +333,7 @@ func TestIncrementalFoldedContextAndSessionShowSaveReset(t *testing.T) {
 	win, err := New(Config{
 		Renderer:          renderer,
 		WorkDir:           workDir,
-		Presets:           []string{"coding"},
-		Capabilities:      []string{"fs", "exec"},
+		HostCaps:          []string{"fs", "exec", "env"},
 		RegisteredModules: []string{"fs", "exec"},
 		TrustMode:         true,
 		SaveFileFunc:      PathGuardedSaveFileFunc(guard),
@@ -542,9 +541,11 @@ func TestPrivilegeEscalationRejected(t *testing.T) {
 				() => doro.set({ api_key: 'sk-leak' }),
 				() => doro.set({ endpoint: 'https://evil.example' }),
 				() => doro.set({ presets: ['coding'] }),
+				() => doro.set({ host_caps: ['fs'] }),
 				() => doro.set({ model: 'gpt-unconfigured' }),
 				() => session.set({ trust: true }),
 				() => session.set({ capabilities: ['exec'] }),
+				() => session.set({ host_caps: ['fs'] }),
 				() => session.set({ workdir: '/' }),
 			];
 			calls.map(fn => {
@@ -848,7 +849,7 @@ func TestAskCycleRejectionSecretUnsupportedAndFrozenGlobals(t *testing.T) {
 
 	win, err := New(Config{
 		WorkDir:           t.TempDir(),
-		Presets:           []string{"default"},
+		HostCaps:          []string{"fs", "exec", "env"},
 		RegisteredModules: []string{"fs", "shell"},
 		Agent: &DoroConfig{
 			Client:        mock,
@@ -935,7 +936,7 @@ func TestAskCycleRejectionSecretUnsupportedAndFrozenGlobals(t *testing.T) {
 	var meta any
 	_, err = win.Submit(context.Background(), console.SubmitRequest{
 		Actor: "user",
-		Code:  `({ frozen: Object.isFrozen(session) && Object.isFrozen(user) && Object.isFrozen(doro), doroStatus: doro.status(), userKind: user.status().kind, sessPresets: session.status().presets, hasSave: typeof session.save })`,
+		Code:  `({ frozen: Object.isFrozen(session) && Object.isFrozen(user) && Object.isFrozen(doro), doroStatus: doro.status(), userKind: user.status().kind, sessStatus: session.status(), hasSave: typeof session.save })`,
 	}, func(ev console.WindowEvent) error {
 		if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
 			meta = ev.ToolResult.Result
@@ -948,6 +949,16 @@ func TestAskCycleRejectionSecretUnsupportedAndFrozenGlobals(t *testing.T) {
 	m, ok := meta.(map[string]any)
 	if !ok || m["frozen"] != true || m["userKind"] != "human" || m["hasSave"] != "undefined" {
 		t.Fatalf("unexpected frozen/status meta: %#v", meta)
+	}
+	ss := m["sessStatus"].(map[string]any)
+	if _, hasLegacyPresets := ss["presets"]; hasLegacyPresets {
+		t.Fatalf("session.status() should not expose legacy presets: %+v", ss)
+	}
+	if _, hasDupCaps := ss["capabilities"]; hasDupCaps {
+		t.Fatalf("session.status() should not expose duplicate capabilities: %+v", ss)
+	}
+	if gotCaps, ok := ss["host_caps"].([]any); !ok || len(gotCaps) != 3 {
+		t.Fatalf("session.status().host_caps = %#v, want [fs exec env]", ss["host_caps"])
 	}
 	ds := m["doroStatus"].(map[string]any)
 	if ds["model"] != "m1" {

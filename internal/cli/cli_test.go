@@ -157,27 +157,27 @@ func TestTrustModeEnforcementAcrossModes(t *testing.T) {
 		t.Fatalf("doro repl stdout = %q, want 15", stdout.String())
 	}
 
-	// 5. doro run with a trusted preset refuses --trust-mode=false, and succeeds by default (YOLO);
-	// readonly succeeds with --trust-mode=false.
+	// 5. doro run with trusted host caps refuses --trust-mode=false, and succeeds by default (YOLO);
+	// fs:read succeeds with --trust-mode=false.
 	app, _, stderr = newTestApp("", emptyEnv)
-	if code := app.Run([]string{"run", "--preset", "coding", "--trust-mode=false", scriptPath}); code == 0 {
-		t.Fatalf("doro run --preset coding --trust-mode=false must fail")
+	if code := app.Run([]string{"run", "--cap", "fs,exec", "--trust-mode=false", scriptPath}); code == 0 {
+		t.Fatalf("doro run --cap fs,exec --trust-mode=false must fail")
 	}
 	if !strings.Contains(stderr.String(), "--trust-mode") {
-		t.Fatalf("expected --trust-mode explanation for trusted preset, got: %q", stderr.String())
+		t.Fatalf("expected --trust-mode explanation for trusted cap, got: %q", stderr.String())
 	}
 
 	app, stdout, stderr = newTestApp("", emptyEnv)
-	if code := app.Run([]string{"run", "--preset", "coding", scriptPath}); code != 0 {
-		t.Fatalf("doro run --preset coding (default YOLO) failed: code=%d stderr=%q", code, stderr.String())
+	if code := app.Run([]string{"run", "--cap", "fs,exec", scriptPath}); code != 0 {
+		t.Fatalf("doro run --cap fs,exec (default YOLO) failed: code=%d stderr=%q", code, stderr.String())
 	}
 	if strings.TrimSpace(stdout.String()) != "42" {
 		t.Fatalf("stdout = %q, want 42", stdout.String())
 	}
 
 	app, stdout, stderr = newTestApp("", emptyEnv)
-	if code := app.Run([]string{"run", "--preset", "readonly", "--trust-mode=false", scriptPath}); code != 0 {
-		t.Fatalf("doro run --preset readonly --trust-mode=false failed: code=%d stderr=%q", code, stderr.String())
+	if code := app.Run([]string{"run", "--cap", "fs:read", "--trust-mode=false", scriptPath}); code != 0 {
+		t.Fatalf("doro run --cap fs:read --trust-mode=false failed: code=%d stderr=%q", code, stderr.String())
 	}
 	if strings.TrimSpace(stdout.String()) != "42" {
 		t.Fatalf("stdout = %q, want 42", stdout.String())
@@ -295,41 +295,41 @@ func TestZeroModulesByDefaultAndPresetConsistencyAcrossAllModes(t *testing.T) {
 		t.Fatalf("expected clear module error, got: %q", stderr.String())
 	}
 
-	// 2. Unknown --preset fails immediately with list of known presets.
+	// 2. Unknown --cap fails immediately with list of valid capabilities.
 	app, _, stderr = newTestApp("", emptyEnv)
-	if code := app.Run([]string{"run", "--preset", "nonexistent", scriptPath}); code != 2 {
-		t.Fatalf("unknown preset exit = %d, want 2", code)
+	if code := app.Run([]string{"run", "--cap", "nonexistent", scriptPath}); code != 2 {
+		t.Fatalf("unknown cap exit = %d, want 2", code)
 	}
-	if !strings.Contains(stderr.String(), "coding, readonly") {
-		t.Fatalf("unknown preset error should list known presets, got: %q", stderr.String())
+	if !strings.Contains(stderr.String(), "fs:read, fs, exec, env, none") {
+		t.Fatalf("unknown cap error should list valid capabilities, got: %q", stderr.String())
 	}
 
-	// 3. With --preset readonly --trust-mode=false, run and repl both execute require("fs") cleanly.
+	// 3. With --cap fs:read --trust-mode=false, run and repl both execute require("fs") cleanly.
 	app, stdout, stderr := newTestApp("", emptyEnv)
 	app.WorkDir = wsDir
-	if code := app.Run([]string{"run", "--preset", "readonly", "--trust-mode=false", scriptPath}); code != 0 {
-		t.Fatalf("run --preset readonly failed: code=%d stderr=%q", code, stderr.String())
+	if code := app.Run([]string{"run", "--cap", "fs:read", "--trust-mode=false", scriptPath}); code != 0 {
+		t.Fatalf("run --cap fs:read failed: code=%d stderr=%q", code, stderr.String())
 	}
 	if strings.TrimSpace(stdout.String()) != `"42"` {
-		t.Fatalf("run --preset readonly stdout = %q, want \"42\"", stdout.String())
+		t.Fatalf("run --cap fs:read stdout = %q, want \"42\"", stdout.String())
 	}
 
 	app, stdout, stderr = newTestApp(`(await require("fs").read("note.txt")).content`+"\n", emptyEnv)
 	app.WorkDir = wsDir
-	if code := app.Run([]string{"repl", "--preset", "readonly", "--trust-mode=false"}); code != 0 {
-		t.Fatalf("repl --preset readonly failed: code=%d stderr=%q", code, stderr.String())
+	if code := app.Run([]string{"repl", "--cap", "fs:read", "--trust-mode=false"}); code != 0 {
+		t.Fatalf("repl --cap fs:read failed: code=%d stderr=%q", code, stderr.String())
 	}
 	if strings.TrimSpace(stdout.String()) != `'42'` {
-		t.Fatalf("repl --preset readonly stdout = %q, want '42'", stdout.String())
+		t.Fatalf("repl --cap fs:read stdout = %q, want '42'", stdout.String())
 	}
 
-	// 4. Same preset + repeatable/comma flags produce identical EffectiveConfig preset/module/limit fields across ALL modes.
+	// 4. Same --cap + repeatable/comma flags produce identical EffectiveConfig host_caps/module/limit fields across ALL modes.
 	invocations := [][]string{
-		{"--preset", "coding", "--preset", "coding,coding", "--trust-mode", "--timeout", "12s", "--show-config"},
-		{"-p", "hi", "--preset", "coding", "--trust-mode", "--timeout", "12s", "--show-config"},
-		{"run", "--preset", "coding", "--trust-mode", "--timeout", "12s", "--show-config"},
-		{"repl", "--preset", "coding", "--trust-mode", "--timeout", "12s", "--show-config"},
-		{"mcp", "--preset", "coding", "--trust-mode", "--timeout", "12s", "--show-config"},
+		{"--cap", "fs:read", "--cap", "fs,exec", "--trust-mode", "--timeout", "12s", "--show-config"},
+		{"-p", "hi", "--cap", "fs,exec", "--trust-mode", "--timeout", "12s", "--show-config"},
+		{"run", "--cap", "fs,exec", "--trust-mode", "--timeout", "12s", "--show-config"},
+		{"repl", "--cap", "fs,exec", "--trust-mode", "--timeout", "12s", "--show-config"},
+		{"mcp", "--cap", "fs,exec", "--trust-mode", "--timeout", "12s", "--show-config"},
 	}
 
 	var baseline *EffectiveConfig
@@ -344,19 +344,16 @@ func TestZeroModulesByDefaultAndPresetConsistencyAcrossAllModes(t *testing.T) {
 		}
 		if baseline == nil {
 			baseline = &eff
-			if !reflect.DeepEqual(eff.Presets, []string{"coding"}) {
-				t.Fatalf("baseline presets = %v, want [coding]", eff.Presets)
+			if !reflect.DeepEqual(eff.HostCaps, []string{"fs", "exec", "env"}) {
+				t.Fatalf("baseline host_caps = %v, want [fs exec env]", eff.HostCaps)
 			}
 			if !reflect.DeepEqual(eff.RegisteredModules, []string{"exec", "fs", "workspace"}) {
 				t.Fatalf("baseline modules = %v, want [exec fs workspace]", eff.RegisteredModules)
 			}
 			continue
 		}
-		if !reflect.DeepEqual(eff.Presets, baseline.Presets) {
-			t.Errorf("mode %s presets = %v, want %v", eff.Mode, eff.Presets, baseline.Presets)
-		}
-		if !reflect.DeepEqual(eff.PresetDetails, baseline.PresetDetails) {
-			t.Errorf("mode %s preset_details = %+v, want %+v", eff.Mode, eff.PresetDetails, baseline.PresetDetails)
+		if !reflect.DeepEqual(eff.HostCaps, baseline.HostCaps) {
+			t.Errorf("mode %s host_caps = %v, want %v", eff.Mode, eff.HostCaps, baseline.HostCaps)
 		}
 		if !reflect.DeepEqual(eff.RegisteredModules, baseline.RegisteredModules) {
 			t.Errorf("mode %s registered_modules = %v, want %v", eff.Mode, eff.RegisteredModules, baseline.RegisteredModules)
@@ -508,7 +505,7 @@ func TestPresetApplyRunsOnceAndComposesWithModulesDir(t *testing.T) {
 
 	app, stdout, stderr := newTestApp("", emptyEnv)
 	app.WorkDir = wsDir
-	if code := app.Run([]string{"run", "--preset", "readonly", "--trust-mode=false", "--modules-dir", modsDir, scriptPath}); code != 0 {
+	if code := app.Run([]string{"run", "--cap", "fs:read", "--trust-mode=false", "--modules-dir", modsDir, scriptPath}); code != 0 {
 		t.Fatalf("run with preset + modules-dir failed: code=%d stderr=%q", code, stderr.String())
 	}
 	if strings.TrimSpace(stdout.String()) != "41" {
@@ -564,19 +561,19 @@ func TestCLICodingPresetAndMCPServerFlags(t *testing.T) {
 		t.Fatalf("write read.js: %v", err)
 	}
 
-	// 1. --preset coding with explicit --trust-mode=false is refused even in `doro run`.
+	// 1. --cap fs,exec with explicit --trust-mode=false is refused even in `doro run`.
 	app, _, stderr := newTestApp("", emptyEnv)
-	if code := app.Run([]string{"run", "--preset", "coding", "--trust-mode=false", "--workdir", wsDir, scriptPath}); code == 0 {
-		t.Fatalf("doro run --preset coding --trust-mode=false must fail")
+	if code := app.Run([]string{"run", "--cap", "fs,exec", "--trust-mode=false", "--workdir", wsDir, scriptPath}); code == 0 {
+		t.Fatalf("doro run --cap fs,exec --trust-mode=false must fail")
 	}
 	if !strings.Contains(stderr.String(), "--trust-mode") {
 		t.Fatalf("expected --trust-mode refusal, got: %q", stderr.String())
 	}
 
-	// 2. --preset coding succeeds end-to-end by default (YOLO in v0.1).
+	// 2. --cap fs,exec succeeds end-to-end by default (YOLO in v0.1).
 	app, stdout, stderr := newTestApp("", emptyEnv)
-	if code := app.Run([]string{"run", "--preset", "coding", "--workdir", wsDir, scriptPath}); code != 0 {
-		t.Fatalf("doro run --preset coding failed: code=%d stderr=%q", code, stderr.String())
+	if code := app.Run([]string{"run", "--cap", "fs,exec", "--workdir", wsDir, scriptPath}); code != 0 {
+		t.Fatalf("doro run --cap fs,exec failed: code=%d stderr=%q", code, stderr.String())
 	}
 	if strings.TrimSpace(stdout.String()) != `"hello coding preset"` {
 		t.Fatalf("unexpected stdout: %q", stdout.String())
@@ -618,7 +615,7 @@ func TestCLICodingPresetAndMCPServerFlags(t *testing.T) {
 
 	// --show-config redacts query secrets and reports expected modules without connecting.
 	app, stdout, stderr = newTestApp("", emptyEnv)
-	if code := app.Run([]string{"--preset", "coding", "--mcp-server", "mock=http://127.0.0.1:3425/mcp/hub?token=supersecret", "--trust-mode", "--show-config"}); code != 0 {
+	if code := app.Run([]string{"--cap", "fs,exec", "--mcp-server", "mock=http://127.0.0.1:3425/mcp/hub?token=supersecret", "--trust-mode", "--show-config"}); code != 0 {
 		t.Fatalf("--show-config failed: code=%d stderr=%q", code, stderr.String())
 	}
 	if strings.Contains(stdout.String(), "supersecret") {
@@ -1014,7 +1011,7 @@ func TestCLIDefaultSessionHandlesMultiMBFileAndMCPPayload(t *testing.T) {
 	}
 
 	app, stdout, stderr := newTestApp("", emptyEnv)
-	if code := app.Run([]string{"run", "--preset", "coding", "--workdir", wsDir, scriptPath}); code != 0 {
+	if code := app.Run([]string{"run", "--cap", "fs,exec", "--workdir", wsDir, scriptPath}); code != 0 {
 		t.Fatalf("doro run multi-MB fs.read failed: code=%d stderr=%q", code, stderr.String())
 	}
 	var res map[string]any
@@ -1128,7 +1125,7 @@ func TestMultiWorkDirConfineFlagConfigAndMaxStepsZero(t *testing.T) {
 
 	// 1. Repeatable and comma-separated --workdir + --confine-workdir in --show-config.
 	app, stdout, stderr := newTestApp("", emptyEnv)
-	if code := app.Run([]string{"run", "--preset", "coding", "--workdir", wsA, "--workdir", wsB + "," + wsA, "--confine-workdir", "--show-config"}); code != 0 {
+	if code := app.Run([]string{"run", "--cap", "fs,exec", "--workdir", wsA, "--workdir", wsB + "," + wsA, "--confine-workdir", "--show-config"}); code != 0 {
 		t.Fatalf("--show-config failed: code=%d stderr=%q", code, stderr.String())
 	}
 	var eff EffectiveConfig
@@ -1147,7 +1144,7 @@ func TestMultiWorkDirConfineFlagConfigAndMaxStepsZero(t *testing.T) {
 	}
 	inputsJSON, _ := json.Marshal(map[string]any{"b": filepath.Join(wsB, "b.txt")})
 	app, stdout, stderr = newTestApp("", emptyEnv)
-	if code := app.Run([]string{"run", "--preset", "coding", "--workdir", wsA, "--workdir", wsB, "--confine-workdir", "--inputs", string(inputsJSON), scriptOK}); code != 0 {
+	if code := app.Run([]string{"run", "--cap", "fs,exec", "--workdir", wsA, "--workdir", wsB, "--confine-workdir", "--inputs", string(inputsJSON), scriptOK}); code != 0 {
 		t.Fatalf("multi-workdir run failed: code=%d stderr=%q", code, stderr.String())
 	}
 	if strings.TrimSpace(stdout.String()) != `"AB"` {
@@ -1160,7 +1157,7 @@ func TestMultiWorkDirConfineFlagConfigAndMaxStepsZero(t *testing.T) {
 	}
 	outInputs, _ := json.Marshal(map[string]any{"out": filepath.Join(outside, "out.txt")})
 	app, _, stderr = newTestApp("", emptyEnv)
-	if code := app.Run([]string{"run", "--preset", "coding", "--workdir", wsA, "--workdir", wsB, "--confine-workdir", "--inputs", string(outInputs), scriptOut}); code == 0 {
+	if code := app.Run([]string{"run", "--cap", "fs,exec", "--workdir", wsA, "--workdir", wsB, "--confine-workdir", "--inputs", string(outInputs), scriptOut}); code == 0 {
 		t.Fatalf("expected confined multi-workdir run to reject outside path")
 	}
 
@@ -1179,7 +1176,7 @@ func TestMultiWorkDirConfineFlagConfigAndMaxStepsZero(t *testing.T) {
 		t.Fatalf("write home config.json: %v", err)
 	}
 	app, stdout, stderr = newTestApp("", mapEnv(map[string]string{"HOME": homeDir}))
-	if code := app.Run([]string{"run", "--preset", "coding", "--show-config"}); code != 0 {
+	if code := app.Run([]string{"run", "--cap", "fs,exec", "--show-config"}); code != 0 {
 		t.Fatalf("config workdirs --show-config failed: code=%d stderr=%q", code, stderr.String())
 	}
 	var effCfg EffectiveConfig

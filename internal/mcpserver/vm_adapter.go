@@ -113,7 +113,7 @@ type mcpSessionVM struct {
 type mcpVMBuildConfig struct {
 	ModeOpts         mode.Options
 	BaseRegistry     mode.ModuleRegistry
-	Presets          []string
+	HostCaps         hostcap.HostCaps
 	BootstrapScripts []string
 	Cleanup          func() error
 	HostMgr          *host.Manager
@@ -163,7 +163,7 @@ func newMCPSessionVM(ctx context.Context, cfg mcpVMBuildConfig) (*mcpSessionVM, 
 		cleanup: cfg.Cleanup,
 	}
 
-	bootstrapScripts := resolveVMBootstrapScripts(cfg.BootstrapScripts, cfg.Presets, cfg.BaseRegistry)
+	bootstrapScripts := resolveVMBootstrapScripts(cfg.BootstrapScripts, cfg.HostCaps, cfg.BaseRegistry)
 	if err := vm.bootstrapSession(ctx, isNamed, bootstrapScripts); err != nil {
 		_ = vm.Close()
 		return nil, err
@@ -252,7 +252,7 @@ func (v *mcpSessionVM) runBootstrapScript(ctx context.Context, code string) erro
 	return err
 }
 
-func resolveVMBootstrapScripts(explicit, presets []string, reg mode.ModuleRegistry) []string {
+func resolveVMBootstrapScripts(explicit []string, caps hostcap.HostCaps, reg mode.ModuleRegistry) []string {
 	if len(explicit) > 0 {
 		out := make([]string, 0, len(explicit))
 		for _, s := range explicit {
@@ -262,7 +262,7 @@ func resolveVMBootstrapScripts(explicit, presets []string, reg mode.ModuleRegist
 		}
 		return out
 	}
-	if len(presets) == 0 || reg == nil {
+	if caps.IsEmpty() || reg == nil {
 		return nil
 	}
 	return hostcap.BootstrapScriptsForRegistry(reg)

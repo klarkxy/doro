@@ -33,8 +33,8 @@ func TestDebugRecorderFileModeAndTruncation(t *testing.T) {
 	rec := Open(logFile, Meta{
 		Mode:    "mcp",
 		Version: "v0.1.0-dev",
-		WorkDir: `H:\Code\doro`,
-		Presets: []string{"coding"},
+		WorkDir:  `H:\Code\doro`,
+		HostCaps: []string{"fs", "exec", "env"},
 	}, &errOut)
 	if rec == nil {
 		t.Fatal("expected non-nil recorder")
@@ -79,8 +79,8 @@ func TestDebugRecorderFileModeAndTruncation(t *testing.T) {
 	if got.Mode != "mcp" || got.Session != "work" || got.SessionID != "sess-1" || !got.SessionRebuilt {
 		t.Fatalf("unexpected metadata: %+v", got)
 	}
-	if len(got.Presets) != 1 || got.Presets[0] != "coding" {
-		t.Fatalf("unexpected presets: %+v", got.Presets)
+	if len(got.HostCaps) != 3 || got.HostCaps[0] != "fs" || got.HostCaps[1] != "exec" || got.HostCaps[2] != "env" {
+		t.Fatalf("unexpected host_caps: %+v", got.HostCaps)
 	}
 	if !got.CodeTruncated || got.CodeBytes != len(longCode) || len(got.Code) > maxRecordedCodeBytes || !utf8.ValidString(got.Code) {
 		t.Fatalf("unexpected code truncation: bytes=%d len=%d truncated=%v valid=%v", got.CodeBytes, len(got.Code), got.CodeTruncated, utf8.ValidString(got.Code))

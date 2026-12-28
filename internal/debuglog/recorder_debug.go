@@ -71,11 +71,11 @@ func Open(target string, meta Meta, errOut io.Writer) *Recorder {
 	dirMode := isDirectoryTarget(trimmed)
 	cleaned := filepath.Clean(trimmed)
 
-	var presetsCopy []string
-	if len(meta.Presets) > 0 {
-		presetsCopy = append([]string(nil), meta.Presets...)
+	var hostCapsCopy []string
+	if len(meta.HostCaps) > 0 {
+		hostCapsCopy = append([]string(nil), meta.HostCaps...)
 	}
-	meta.Presets = presetsCopy
+	meta.HostCaps = hostCapsCopy
 
 	return &Recorder{
 		target:  cleaned,
@@ -218,7 +218,7 @@ func (r *Recorder) buildRecord(now time.Time, ev Execution) Record {
 		Mode:                    r.meta.Mode,
 		Version:                 r.meta.Version,
 		WorkDir:                 r.meta.WorkDir,
-		Presets:                 r.meta.Presets,
+		HostCaps:                r.meta.HostCaps,
 		Session:                 sessionName,
 		SessionID:               ev.SessionID,
 		SessionRebuilt:          ev.SessionRebuilt,

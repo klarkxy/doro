@@ -208,28 +208,28 @@ func TestVerify_S01(t *testing.T) {
 
 	// 1. Entry default capabilities via --show-config.
 	for _, tc := range []struct {
-		name        string
-		args        []string
-		wantPresets []string
-		wantMods    []string
+		name         string
+		args         []string
+		wantHostCaps []string
+		wantMods     []string
 	}{
-		{"doro", []string{"--show-config"}, []string{"coding"}, []string{"exec", "fs", "workspace"}},
-		{"repl", []string{"repl", "--show-config"}, []string{"coding"}, []string{"exec", "fs", "workspace"}},
-		{"run", []string{"run", "--show-config"}, []string{"coding"}, []string{"exec", "fs", "workspace"}},
+		{"doro", []string{"--show-config"}, []string{"fs", "exec", "env"}, []string{"exec", "fs", "workspace"}},
+		{"repl", []string{"repl", "--show-config"}, []string{"fs", "exec", "env"}, []string{"exec", "fs", "workspace"}},
+		{"run", []string{"run", "--show-config"}, []string{"fs", "exec", "env"}, []string{"exec", "fs", "workspace"}},
 		{"prompt", []string{"-p", "hi", "--show-config"}, []string{}, []string{}},
 		{"acp", []string{"acp", "--show-config"}, []string{}, []string{}},
 		{"mcp", []string{"mcp", "--show-config"}, []string{}, []string{}},
 	} {
 		eff := secRunShowConfig(t, wsDir, tc.args)
-		if !reflect.DeepEqual(eff.Presets, tc.wantPresets) {
-			t.Fatalf("%s default presets = %v, want %v", tc.name, eff.Presets, tc.wantPresets)
+		if !reflect.DeepEqual(eff.HostCaps, tc.wantHostCaps) {
+			t.Fatalf("%s default host_caps = %v, want %v", tc.name, eff.HostCaps, tc.wantHostCaps)
 		}
 		if !reflect.DeepEqual(eff.RegisteredModules, tc.wantMods) {
 			t.Fatalf("%s default modules = %v, want %v", tc.name, eff.RegisteredModules, tc.wantMods)
 		}
 	}
 
-	// 2. --trust-mode=false refuses Agent (with model), -p, acp, mcp, and explicit trusted presets.
+	// 2. --trust-mode=false refuses Agent (with model), -p, acp, mcp, and explicit trusted capabilities.
 	scriptPath := filepath.Join(wsDir, "pure.js")
 	secMustWriteFile(t, scriptPath, `({ sum: 20 + 22, dollar: typeof globalThis.$, fsErr: (() => { try { require("fs"); return "ok"; } catch (e) { return String(e.message || e); } })() })`)
 
@@ -243,8 +243,8 @@ func TestVerify_S01(t *testing.T) {
 		{"prompt", []string{"-p", "hi", "--trust-mode=false"}, envWithKey, false},
 		{"acp", []string{"acp", "--trust-mode=false"}, envWithKey, true},
 		{"mcp", []string{"mcp", "--trust-mode=false"}, secEmptyEnv, true},
-		{"run_preset_coding", []string{"run", "--preset", "coding", "--trust-mode=false", scriptPath}, secEmptyEnv, false},
-		{"doro_no_model_preset_coding", []string{"--preset", "coding", "--trust-mode=false", "--no-setup"}, secEmptyEnv, false},
+		{"run_cap_fs_exec", []string{"run", "--cap", "fs,exec", "--trust-mode=false", scriptPath}, secEmptyEnv, false},
+		{"doro_no_model_cap_fs_exec", []string{"--cap", "fs,exec", "--trust-mode=false", "--no-setup"}, secEmptyEnv, false},
 	}
 	for _, tc := range refusals {
 		app, stdout, stderr := secNewApp("", tc.env)
@@ -311,7 +311,7 @@ func TestVerify_S02(t *testing.T) {
 	wsDir := t.TempDir()
 	secMustWriteFile(t, filepath.Join(wsDir, "data.txt"), "readonly-ok\n")
 
-	// 1. Explicit --preset coding (write+read+exec) vs --preset readonly (read-only, works with --trust-mode=false).
+	// 1. Explicit --cap fs,exec (write+read+exec) vs --cap fs:read (read-only, works with --trust-mode=false).
 	codingScript := filepath.Join(wsDir, "coding_check.js")
 	secMustWriteFile(t, codingScript, `
 		await fs.write("out.txt", "written");
@@ -320,11 +320,11 @@ func TestVerify_S02(t *testing.T) {
 	`)
 	appCoding, outCoding, errCoding := secNewApp("", secEmptyEnv)
 	appCoding.WorkDir = wsDir
-	if code := appCoding.Run([]string{"run", "--preset", "coding", "--workdir", wsDir, "--json", codingScript}); code != 0 {
-		t.Fatalf("run --preset coding exit=%d stderr=%q", code, errCoding.String())
+	if code := appCoding.Run([]string{"run", "--cap", "fs,exec", "--workdir", wsDir, "--json", codingScript}); code != 0 {
+		t.Fatalf("run --cap fs,exec exit=%d stderr=%q", code, errCoding.String())
 	}
 	if !strings.Contains(outCoding.String(), `"rd":"written"`) || !strings.Contains(outCoding.String(), `"hasExec":"function"`) || !strings.Contains(outCoding.String(), `"hasDollar":"function"`) {
-		t.Fatalf("unexpected coding preset output: %s", outCoding.String())
+		t.Fatalf("unexpected coding cap output: %s", outCoding.String())
 	}
 
 	roScript := filepath.Join(wsDir, "ro_check.js")
@@ -336,26 +336,26 @@ func TestVerify_S02(t *testing.T) {
 	`)
 	appRO, outRO, errRO := secNewApp("", secEmptyEnv)
 	appRO.WorkDir = wsDir
-	if code := appRO.Run([]string{"run", "--preset", "readonly", "--trust-mode=false", "--workdir", wsDir, "--json", roScript}); code != 0 {
-		t.Fatalf("run --preset readonly exit=%d stderr=%q", code, errRO.String())
+	if code := appRO.Run([]string{"run", "--cap", "fs:read", "--trust-mode=false", "--workdir", wsDir, "--json", roScript}); code != 0 {
+		t.Fatalf("run --cap fs:read exit=%d stderr=%q", code, errRO.String())
 	}
 	for _, want := range []string{`"txt":"readonly-ok"`, `"hasWrite":"undefined"`, `"hasEdit":"undefined"`, `"hasRemove":"undefined"`, `"hasDollar":"undefined"`} {
 		if !strings.Contains(outRO.String(), want) {
-			t.Fatalf("readonly preset output missing %q: %s", want, outRO.String())
+			t.Fatalf("readonly cap output missing %q: %s", want, outRO.String())
 		}
 	}
 
-	// 2. Conflict detection in both orders across run, repl, and -p.
+	// 2. Invalid --cap (none combined with other caps) and removed --preset exit 2 across run, repl, and -p.
 	for _, argv := range [][]string{
-		{"run", "--preset", "coding,readonly", roScript},
-		{"run", "--preset", "readonly,coding", roScript},
-		{"repl", "--preset", "coding,readonly"},
-		{"-p", "hi", "--preset", "coding,readonly"},
+		{"run", "--cap", "none,fs:read", roScript},
+		{"run", "--cap", "fs:read,none", roScript},
+		{"repl", "--cap", "none,exec"},
+		{"-p", "hi", "--cap", "all"},
 	} {
 		appC, _, errC := secNewApp("", secEmptyEnv)
 		appC.WorkDir = wsDir
-		if code := appC.Run(argv); code != 2 || !strings.Contains(errC.String(), "conflicting presets") {
-			t.Fatalf("conflict %v: code=%d stderr=%q", argv, code, errC.String())
+		if code := appC.Run(argv); code != 2 || !strings.Contains(errC.String(), "invalid host capability") {
+			t.Fatalf("invalid cap %v: code=%d stderr=%q", argv, code, errC.String())
 		}
 	}
 
@@ -370,7 +370,7 @@ func TestVerify_S02(t *testing.T) {
 	`)
 	appMod, outMod, errMod := secNewApp("", secEmptyEnv)
 	appMod.WorkDir = wsDir
-	if code := appMod.Run([]string{"run", "--preset", "readonly", "--trust-mode=false", "--modules-dir", modsDir, "--json", modScript}); code != 0 {
+	if code := appMod.Run([]string{"run", "--cap", "fs:read", "--trust-mode=false", "--modules-dir", modsDir, "--json", modScript}); code != 0 {
 		t.Fatalf("run --modules-dir exit=%d stderr=%q", code, errMod.String())
 	}
 	if !strings.Contains(outMod.String(), `"v":42`) || !strings.Contains(outMod.String(), `"hasWorkspace":true`) || !strings.Contains(outMod.String(), `"hasMath":"function"`) {
@@ -451,6 +451,7 @@ func TestVerify_S03(t *testing.T) {
 			sTrust: tryCall(() => session.set({ trust: true })),
 			sTrustMode: tryCall(() => session.set({ trust_mode: false })),
 			sCaps: tryCall(() => session.set({ capabilities: ["all"] })),
+			sHostCaps: tryCall(() => session.set({ host_caps: ["fs"] })),
 			sPresets: tryCall(() => session.set({ presets: ["coding"] })),
 			sWorkdirs: tryCall(() => session.set({ workdirs: ["/"] })),
 			sConfine: tryCall(() => session.set({ confine_workdir: false })),
@@ -477,7 +478,7 @@ func TestVerify_S03(t *testing.T) {
 	}
 	outAStr := outA.String()
 	for _, field := range []string{
-		`"sTrust":"DENIED:`, `"sTrustMode":"DENIED:`, `"sCaps":"DENIED:`, `"sPresets":"DENIED:`,
+		`"sTrust":"DENIED:`, `"sTrustMode":"DENIED:`, `"sCaps":"DENIED:`, `"sHostCaps":"DENIED:`, `"sPresets":"DENIED:`,
 		`"sWorkdirs":"DENIED:`, `"sConfine":"DENIED:`, `"sKey":"DENIED:`, `"sEndpoint":"DENIED:`,
 		`"dTrust":"DENIED:`, `"dCaps":"DENIED:`, `"dWorkdirs":"DENIED:`, `"dKey":"DENIED:`,
 		`"dEndpoint":"DENIED:`, `"dBaseURL":"DENIED:`, `"dUnlisted":"DENIED:`,
@@ -627,14 +628,14 @@ func TestVerify_S04(t *testing.T) {
 	secMustWriteFile(t, filepath.Join(outside, "out.txt"), "OUTSIDE_DATA")
 
 	// 1. Repeated --workdir and user-level config `workdirs` array both resolve multi-workspace union.
-	effCLI := secRunShowConfig(t, wsA, []string{"run", "--preset", "coding", "--workdir", wsA, "--workdir", wsB, "--confine-workdir", "--show-config"})
+	effCLI := secRunShowConfig(t, wsA, []string{"run", "--cap", "fs,exec", "--workdir", wsA, "--workdir", wsB, "--confine-workdir", "--show-config"})
 	if !reflect.DeepEqual(effCLI.WorkDirs, []string{wsA, wsB}) || !effCLI.ConfineWorkDir {
 		t.Fatalf("CLI multi-workdir EffectiveConfig mismatch: %+v", effCLI)
 	}
 	cfgJSON, _ := json.Marshal(map[string]any{"workdirs": []string{wsA, wsB}, "confine_workdir": true})
 	secMustWriteFile(t, filepath.Join(homeDir, ".doro", "config.json"), string(cfgJSON))
 	appCfg, outCfg, errCfg := secNewApp("", secMapEnv(map[string]string{"HOME": homeDir, "USERPROFILE": homeDir}))
-	if code := appCfg.Run([]string{"run", "--preset", "coding", "--show-config"}); code != 0 {
+	if code := appCfg.Run([]string{"run", "--cap", "fs,exec", "--show-config"}); code != 0 {
 		t.Fatalf("user config workdirs --show-config exit=%d stderr=%q", code, errCfg.String())
 	}
 	var effUser cli.EffectiveConfig

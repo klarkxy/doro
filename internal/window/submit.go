@@ -171,7 +171,7 @@ func (w *Window) executeHumanTurn(
 	// Reserve the single monotonic logical TurnSeq BEFORE executing so outer
 	// human turns always precede any nested doro/user turns in PublicRecord.
 	seq := w.record.NextSeq()
-	res, runErr := sess.Submit(ctx, mode.Request{
+	res, runErr := submitRoot(ctx, sess, mode.Request{
 		MinTurnSeq: seq,
 		Actor:      actor,
 		Code:       execCode,

@@ -460,3 +460,53 @@ func TestHostToolInterruptCancelsOwningExecution(t *testing.T) {
 		t.Fatalf("aborted turn resumed: %+v, %v", r, err)
 	}
 }
+
+func TestSavedModelContextCannotRouteAfterRootReturns(t *testing.T) {
+	var saved context.Context
+	client := llm.NewMockClient(func(ctx context.Context, _ llm.Request, _ func(llm.Event) error) (llm.Response, error) {
+		saved = context.WithoutCancel(ctx)
+		return llm.Response{Content: "done", StopReason: llm.StopReasonEndTurn}, nil
+	})
+	var req UserAskRequest
+	w, err := New(Config{Agent: &DoroConfig{Client: client, Model: "mock"}, UserAsker: func(_ context.Context, r UserAskRequest) (UserAskReply, error) {
+		req = r
+		return UserAskReply{HasDirectValue: true, DirectValue: 1}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	_, err = w.Submit(t.Context(), console.SubmitRequest{Code: "await doro.ask('first')"}, func(ev console.WindowEvent) error {
+		if ev.ToolResult != nil && ev.FloorDepth == 0 && saved != nil {
+			_, e := w.Session().Submit(saved, mode.Request{Actor: "doro", Code: "await user.ask('second')"})
+			if e != nil {
+				t.Error(e)
+			}
+		}
+		return nil
+	})
+	if err != nil || req.Question != "second" || req.Submission.Number != 0 {
+		t.Fatalf("ask=%+v, err=%v", req, err)
+	}
+}
+
+func TestInterruptedNestedJSRemainsRecorded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const answer = "globalThis.changed=42; console.log('entered'); await sleep(10000)"
+		w, err := New(Config{UserAsker: TUIUserAsker(func(context.Context, int, string, bool) (string, error) { return answer, nil })})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		ctx, stop := context.WithTimeout(t.Context(), time.Second)
+		defer stop()
+		_, _ = w.Submit(ctx, console.SubmitRequest{Actor: "doro", Code: "await user.ask('next')"}, nil)
+		synctest.Wait()
+		for _, r := range w.Record().Since(0) {
+			if r.Code == answer && r.FloorDepth == 1 && len(r.Logs) == 1 && r.Logs[0].Message == "entered" {
+				return
+			}
+		}
+		t.Fatalf("missing executed answer: %+v", w.Record().Since(0))
+	})
+}

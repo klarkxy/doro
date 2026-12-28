@@ -668,9 +668,27 @@ func (w *Window) lastDirectDoroReply() (string, bool) {
 // while a Window.Submit is still announcing its input to a slow observer.
 type submissionKey struct{}
 
+// Unlike the lifetime of a frontend callback, this lease ends exactly
+// when the root VM evaluation returns, before any result observer runs.
+type rootSubmission struct {
+	id   console.SubmissionID
+	done chan struct{}
+}
+
+func submitRoot(ctx context.Context, sess *mode.Session, req mode.Request) (mode.Result, error) {
+	id, _ := ctx.Value(submissionKey{}).(console.SubmissionID)
+	root := rootSubmission{id: id, done: make(chan struct{})}
+	defer close(root.done)
+	return sess.Submit(context.WithValue(ctx, submissionKey{}, root), req)
+}
+
 func (w *Window) submission(ctx context.Context) console.SubmissionID {
-	if id, ok := ctx.Value(submissionKey{}).(console.SubmissionID); ok && id.Window == w.id {
-		return id
+	if root, ok := ctx.Value(submissionKey{}).(rootSubmission); ok && root.id.Window == w.id {
+		select {
+		case <-root.done:
+		default:
+			return root.id
+		}
 	}
 	return console.SubmissionID{Window: w.id}
 }
@@ -813,7 +831,7 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 	}
 
 	turnSeq := w.record.NextSeq()
-	res, runErr := sess.Submit(ctx, mode.Request{
+	res, runErr := submitRoot(ctx, sess, mode.Request{
 		MinTurnSeq: turnSeq,
 		Actor:      actor,
 		Code:       req.Code,

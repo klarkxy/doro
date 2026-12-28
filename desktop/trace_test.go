@@ -461,7 +461,23 @@ func TestDeferred7SetTimeoutInvalidationAndShowIndexHistory(t *testing.T) {
 	if staleSnap == nil {
 		t.Fatal("missing snapshot")
 	}
-	time.Sleep(80 * time.Millisecond)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		fresh := takeSnapshot(context.Background(), p.win)
+		stillHas := false
+		if fresh != nil {
+			for _, ref := range fresh.Results {
+				if ref.Name == "_1" {
+					stillHas = true
+					break
+				}
+			}
+		}
+		if !stillHas {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
 	a.insertReference(p, staleSnap, "_1")
 	tt.Frame()
 	if got := p.draft.String(); got != "" {

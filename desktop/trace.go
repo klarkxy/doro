@@ -942,9 +942,13 @@ func (a *workspace) traceStepRow(p *sheet, groupID, eventID string) {
 									})
 								})
 								ui.Row().Unselectable().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-									msg := fmt.Sprintf("日志已按上限截断展示（共 %d 行）", totalLines)
-									if canExpandMore {
-										msg = fmt.Sprintf("长日志已折叠（共 %d 行）", totalLines)
+									msg := fmt.Sprintf("已展开全部日志（共 %d 行）", totalLines)
+									if truncated {
+										if canExpandMore {
+											msg = fmt.Sprintf("长日志已折叠（共 %d 行）", totalLines)
+										} else {
+											msg = fmt.Sprintf("日志已按上限截断展示（共 %d 行）", totalLines)
+										}
 									}
 									ui.Text(msg).Style(muted, s.FontSize(12), s.Grow(1), s.MinWidth(0))
 									action("copy", "复制完整日志", "复制完整日志", func() { a.c.WriteClipboard(fullLog) }).KeepFocus().Unselectable().Style(s.FontSize(12), s.Padding(3, 8))

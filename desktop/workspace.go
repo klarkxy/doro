@@ -1407,6 +1407,9 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			if ev.ShowIndex > 0 {
 				owner.turn = int64(ev.ShowIndex)
 			}
+			if s.traceRev != nil {
+				s.traceRev.Update(func(n int) int { return n + 1 })
+			}
 		}
 		attachMeta := func(r *row) *row {
 			if r == nil {

@@ -219,10 +219,12 @@ func (a *workspace) prompt(p *sheet, r *row) {
 				}
 				st.OnInput = func(ev editor.InputEvent) bool {
 					if ev.Kind == editor.InputKeyDown && ev.Key == ui.KeyE && ev.Mods == ui.Cmd && !st.Composing() {
-						if !ev.Repeat {
-							a.jumpToFailedStep(p, "")
+						if a.failedCount(p) > 0 {
+							if !ev.Repeat {
+								a.jumpToFailedStep(p, "")
+							}
+							return true
 						}
-						return true
 					}
 					if ev.Kind == editor.InputKeyDown || ev.Kind == editor.InputText || ev.Kind == editor.InputCommand {
 						a.revealCaret(p, st)

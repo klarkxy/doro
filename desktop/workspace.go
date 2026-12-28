@@ -543,21 +543,26 @@ func (s *sheet) collectRedactedHistory(gen int, existing []host.TurnRecord) []ho
 	if len(turns) == 0 {
 		return slices.Clone(existing)
 	}
-	out := make([]host.TurnRecord, 0, len(existing)+len(turns))
+	// window.New rehydrates persisted host history into PublicRecord using each
+	// turn's original TurnSeq. Index prior records by Turn so re-archiving a
+	// reopened window preserves original Turn numbers and VMGeneration values
+	// without duplicating older turns.
+	prevByTurn := make(map[int]host.TurnRecord, len(existing))
 	for _, h := range existing {
-		if h.VMGeneration == gen {
-			continue
-		}
 		h.Code = ""
 		if s.redact != nil {
 			h.ResultSummary = s.redact(h.ResultSummary)
 			h.ErrorMessage = s.redact(h.ErrorMessage)
 		}
-		out = append(out, h)
+		prevByTurn[h.Turn] = h
 	}
-	nextTurn := len(out)
+	out := make([]host.TurnRecord, 0, len(turns))
 	for _, t := range turns {
-		nextTurn++
+		turnNum := int(t.TurnSeq)
+		if old, ok := prevByTurn[turnNum]; ok {
+			out = append(out, old)
+			continue
+		}
 		res := t.FoldedResult
 		if res == "" && t.IsCommentOnly {
 			res = t.CommentText
@@ -572,7 +577,7 @@ func (s *sheet) collectRedactedHistory(gen int, existing []host.TurnRecord) []ho
 		}
 		errMsg = truncateTitleUTF8(sanitizeTitle(errMsg, 0), 240)
 		out = append(out, host.TurnRecord{
-			Turn:          nextTurn,
+			Turn:          turnNum,
 			VMGeneration:  gen,
 			Participant:   t.Actor,
 			Timestamp:     t.Timestamp,
@@ -1075,13 +1080,17 @@ func (s *sheet) finish(out console.SubmitOutcome, err error) {
 		// Events posted by the worker were consumed before finish. Purge any
 		// prior archive and close the host session asynchronously without
 		// mutating sheet pointers off the UI thread.
-		closeHook, release := s.closeHook, s.release
+		closeHook, release, lease := s.closeHook, s.release, s.sessionLease
+		s.closeHook = nil
+		s.archiveHook = nil
+		s.sessionLease = nil
 		go func() {
 			if closeHook != nil {
 				closeHook()
 			} else if release != nil {
 				release()
 			}
+			lease.Release()
 		}()
 	case out.SessionClosed:
 		s.append("note", "中断", "执行环境已关闭，下一次提交会创建新环境。")

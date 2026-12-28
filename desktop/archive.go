@@ -427,6 +427,8 @@ func (a *workspace) reopenArchivedSheet(windowID string, selectedBindings []stri
 	p.number = 0
 	p.ended.Set(false)
 	p.waiting.Set(nil)
+	clear(p.forms)
+	p.pendingFollowups.Set(nil)
 	p.stream = nil
 	p.streamUnread = false
 	p.historical.Set(nil)

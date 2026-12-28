@@ -643,8 +643,9 @@ func (a *workspace) makeViewHost(p *sheet, askViews chan<- *window.ViewPrompt) w
 			return nil, errors.New("show_view: view contains redacted content")
 		}
 		if !a.closed.Load() && a.c != nil {
+			expectedWin := p.win
 			a.c.Post(func() {
-				if a.closed.Load() || p.ended.Peek() {
+				if a.closed.Load() || p.ended.Peek() || p.state.Peek() != stateHot || p.win != expectedWin {
 					return
 				}
 				v := newCard(card, "")

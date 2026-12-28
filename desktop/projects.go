@@ -721,6 +721,10 @@ func (a *workspace) persistState() {
 			}
 			state := s.state.Peek()
 			b := s.boundary.normalize()
+			fp := b.fingerprint()
+			if s.identityCorrupt {
+				fp = "corrupt"
+			}
 			winMap[s.id] = persistedWindow{
 				ID:                  s.id,
 				ProjectID:           s.projectID,
@@ -729,7 +733,7 @@ func (a *workspace) persistState() {
 				State:               state,
 				SessionKey:          s.sessionKey,
 				Boundary:            b,
-				BoundaryFingerprint: b.fingerprint(),
+				BoundaryFingerprint: fp,
 				CWD:                 s.cwd.Peek(),
 				VMGeneration:        s.generation.Peek(),
 				TurnCount:           s.turnCount(),

@@ -222,6 +222,9 @@ func (a *workspace) renameSheet(windowID, raw string) error {
 	if title == "" {
 		return errEmptyTitle
 	}
+	if s.redact != nil && s.redact(title) != title {
+		return errors.New("窗口标题包含受保护的敏感内容，请更换名称")
+	}
 	if s.state.Peek() == stateArchived {
 		expectedKey := s.sessionKey
 		if expectedKey.Name == "" {

@@ -1005,6 +1005,9 @@ func TestMargoRegressionSuite(t *testing.T) {
 	seedTT := ui.NewTester(seedApp.view, 1100, 720)
 	seedTT.Advance(250 * time.Millisecond)
 	seedWin := seedApp.active()
+	if err := seedApp.renameSheet(seedWin.id, "Lease History Window"); err != nil {
+		t.Fatal(err)
+	}
 	runLine(t, seedTT, seedWin, `"archived-needle-summary-991"`)
 	seedID := seedWin.id
 	seedApp.close()
@@ -1022,10 +1025,14 @@ func TestMargoRegressionSuite(t *testing.T) {
 	}
 	defer rB.close()
 
-	// Post-restart search must find the redacted turn summary on the archived window.
+	// Post-restart search must match the redacted archived turn history (NOT title).
 	histHits := rA.searchWindows("archived-needle-summary-991", searchScopeAll)
-	if len(histHits) != 1 || histHits[0].WindowID != seedID {
+	if len(histHits) != 1 || histHits[0].WindowID != seedID || histHits[0].MatchField != "历史" {
 		t.Fatalf("post-restart archived history search failed: %+v", histHits)
+	}
+	origHistCount := len(rA.sheetByID(seedID).archivedHistory)
+	if origHistCount == 0 {
+		t.Fatal("expected archived history entries after restart")
 	}
 
 	// Instance A reopens the archived window and acquires the exclusive session lease.
@@ -1043,9 +1050,13 @@ func TestMargoRegressionSuite(t *testing.T) {
 		t.Fatalf("rB concurrent close err=%v want errSessionLocked", err)
 	}
 
-	// Once Instance A archives the window and releases the lease, Instance B can reopen it.
+	// Once Instance A archives the window and releases the lease, history must NOT
+	// duplicate across reopen+re-archive, and Instance B can reopen it.
 	if err := rA.archiveSheet(seedID); err != nil {
 		t.Fatalf("rA archive failed: %v", err)
+	}
+	if gotCount := len(rA.sheetByID(seedID).archivedHistory); gotCount != origHistCount {
+		t.Fatalf("reopen+re-archive duplicated history: got %d want %d", gotCount, origHistCount)
 	}
 	if err := rB.reopenArchivedSheet(seedID, nil); err != nil {
 		t.Fatalf("rB reopen after rA release failed: %v", err)

@@ -225,9 +225,10 @@ func (a *workspace) close() {
 		}
 		s.release()
 	}
+	l := layout{a.left.Peek(), a.right.Peek(), a.leftWidth.Peek(), a.rightWidth.Peek(), a.zoom.Peek(), a.font.Peek()}
 	a.closePlugins()
 	if a.path != "" {
-		if err := saveLayout(a.path, layout{a.left.Peek(), a.right.Peek(), a.leftWidth.Peek(), a.rightWidth.Peek(), a.zoom.Peek(), a.font.Peek()}); err != nil {
+		if err := saveLayout(a.path, l); err != nil {
 			log.Printf("save layout: %v", err)
 		}
 	}

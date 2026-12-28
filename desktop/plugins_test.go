@@ -167,3 +167,42 @@ func TestPluginsSidebarPinOpenActionUnloadAndFocus(t *testing.T) {
 		t.Fatalf("unloaded plugin re-registered after restart: panels=%d cmds=%d", len(a3.panels.Peek()), a3.plugins.manager.Commands().Count())
 	}
 }
+
+func TestPluginAIDraftGuardAndLayoutPreservationOnClose(t *testing.T) {
+	workDir := t.TempDir()
+	layoutPath := filepath.Join(t.TempDir(), "doro", "layout.json")
+	a, err := newWorkspace(workDir, layoutPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tt := ui.NewTester(a.view, 1140, 760)
+	t.Cleanup(tt.Close)
+	tt.Advance(300 * time.Millisecond)
+
+	// 1. Explicit target="ai" when no model is configured must return an error without touching JS draft.
+	p := a.active()
+	tt.Type("const keep = 1")
+	err = a.insertPluginDraft("ai", "请总结")
+	if err == nil {
+		t.Fatal("expected error inserting into AI draft when model is not configured")
+	}
+	if p.draft.String() != "const keep = 1" {
+		t.Fatalf("JS draft was modified on failed AI insert: %q", p.draft.String())
+	}
+
+	// 2. Closing app while a plugin sidebar view is open on wide layout preserves layout.Right == true.
+	sample := a.plugins.manager.Lookup("doro-workbench-sample")
+	if sample == nil || !sample.Plugin.HasSidebarViews() {
+		t.Fatal("missing bundled sample")
+	}
+	a.openPluginView(sample.Plugin, sample.Plugin.Manifest.Doro.SidebarViews[0])
+	tt.Advance(250 * time.Millisecond)
+	if !a.right.Peek() {
+		t.Fatal("expected right pane open")
+	}
+	a.close()
+	saved := loadLayout(layoutPath)
+	if !saved.Right {
+		t.Fatalf("expected layout.Right preserved as true on close, got %+v", saved)
+	}
+}

@@ -1,7 +1,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"log"
 	"path/filepath"
 	"strings"
 
@@ -21,6 +23,16 @@ type pluginHost struct {
 	notice     *ui.Signal[string]
 	viewPanels map[string]*panel // key: pluginID + ":" + viewID
 	viewOwners map[*panel]string // panel pointer -> pluginID
+}
+
+type pluginViewContext struct {
+	sheetID    string
+	title      string
+	generation int
+	ai         bool
+	model      string
+	cwd        string
+	sheets     int
 }
 
 func (a *workspace) pluginStatePath() string {
@@ -69,10 +81,14 @@ func (a *workspace) initPlugins() {
 		},
 		ClosePluginViews: func(pluginID string) {
 			cur := a.panel.Peek()
-			if cur == nil || host.viewOwners[cur] != pluginID {
-				return
+			if cur != nil && host.viewOwners[cur] == pluginID {
+				if a.closed.Load() {
+					a.panel.Set(nil)
+				} else {
+					a.closePanel(cur)
+				}
 			}
-			a.closePanel(cur)
+			host.clearPluginPanels(pluginID)
 		},
 		DispatchCommand: func(pl *plugins.Plugin, cmd plugins.CommandSpec) error {
 			return a.dispatchPluginCommand(pl, cmd)
@@ -87,7 +103,9 @@ func (a *workspace) closePlugins() {
 	if a.plugins == nil || a.plugins.manager == nil {
 		return
 	}
-	_ = a.plugins.manager.Close()
+	if err := a.plugins.manager.Close(); err != nil {
+		log.Printf("save plugin state: %v", err)
+	}
 }
 
 func (a *workspace) rescanPlugins() {
@@ -102,6 +120,21 @@ func (a *workspace) rescanPlugins() {
 
 func (h *pluginHost) bump() {
 	h.revision.Update(func(n int) int { return n + 1 })
+}
+
+func (h *pluginHost) clearPluginPanels(pluginID string) {
+	prefix := pluginID + ":"
+	for k, p := range h.viewPanels {
+		if strings.HasPrefix(k, prefix) {
+			delete(h.viewPanels, k)
+			delete(h.viewOwners, p)
+		}
+	}
+	for p, owner := range h.viewOwners {
+		if owner == pluginID {
+			delete(h.viewOwners, p)
+		}
+	}
 }
 
 func (h *pluginHost) panelForView(a *workspace, pl *plugins.Plugin, view plugins.ViewSpec) *panel {
@@ -191,7 +224,7 @@ func (a *workspace) pluginsManagerView() {
 							ui.Text(m.Plugin.Manifest.Title()).Style(muted, s.FontSize(13), s.Grow(1), s.MinWidth(0))
 							action("power", "重新启用 "+m.Plugin.ID, "重新加载", func() {
 								if err := host.manager.Enable(m.Plugin.ID); err != nil {
-									host.notice.Set(err.Error())
+									host.notice.Set("当前会话已更新，但保存失败：" + err.Error())
 								} else {
 									host.notice.Set("已重新加载 " + m.Plugin.Manifest.Title())
 								}
@@ -228,6 +261,13 @@ func (a *workspace) pluginsManagerView() {
 	})
 }
 
+func formatCapabilityCount(label string, valid, bad int) string {
+	if bad > 0 {
+		return fmt.Sprintf("%s %d (异常 %d)", label, valid, bad)
+	}
+	return fmt.Sprintf("%s %d", label, valid)
+}
+
 func (a *workspace) pluginCard(m *plugins.ManagedPlugin) {
 	host := a.plugins
 	pl := m.Plugin
@@ -262,8 +302,34 @@ func (a *workspace) pluginCard(m *plugins.ManagedPlugin) {
 			}
 		})
 
-		// Capability counters (read-only metadata in v0.1).
-		capLine := fmt.Sprintf("Skills %d · MCP %d · Hooks %d", len(pl.Capabilities.Skills), len(pl.Capabilities.MCP), len(pl.Capabilities.Hooks))
+		// Capability counters split by valid vs failed components (read-only metadata in v0.1).
+		var skOK, skBad, mcpOK, mcpBad, hookOK, hookBad int
+		for _, sk := range pl.Capabilities.Skills {
+			if sk.Valid {
+				skOK++
+			} else {
+				skBad++
+			}
+		}
+		for _, srv := range pl.Capabilities.MCP {
+			if srv.Valid {
+				mcpOK++
+			} else {
+				mcpBad++
+			}
+		}
+		for _, hk := range pl.Capabilities.Hooks {
+			if hk.Valid {
+				hookOK++
+			} else {
+				hookBad++
+			}
+		}
+		capLine := strings.Join([]string{
+			formatCapabilityCount("Skills", skOK, skBad),
+			formatCapabilityCount("MCP", mcpOK, mcpBad),
+			formatCapabilityCount("Hooks", hookOK, hookBad),
+		}, " · ")
 		if pl.Manifest.Doro != nil {
 			capLine += fmt.Sprintf(" · 视图 %d · 命令 %d", len(pl.Manifest.Doro.SidebarViews), len(pl.Manifest.Doro.Commands))
 		}
@@ -275,13 +341,18 @@ func (a *workspace) pluginCard(m *plugins.ManagedPlugin) {
 		if len(pl.Manifest.UnknownExtensions) > 0 {
 			kit.Muted("已保留其他客户端扩展: " + strings.Join(pl.Manifest.UnknownExtensions, ", ")).Style(s.FontSize(11))
 		}
+		for _, d := range pl.Diagnostics {
+			if d.Severity == plugins.SeverityWarning && d.Code != "unknown_top_level_property" {
+				ui.Text(fmt.Sprintf("告警 [%s] %s", d.Code, d.Message)).Style(s.FontSize(11), s.TextColor(ink))
+			}
+		}
 
 		// Lifecycle controls.
 		ui.Row().Style(s.Gap(6), s.Wrap(true)).Children(func() {
 			if m.Enabled {
 				action("power", "停用 "+pl.ID, "停用", func() {
 					if err := host.manager.Disable(pl.ID); err != nil {
-						host.notice.Set(err.Error())
+						host.notice.Set("停用失败或状态未保存：" + err.Error())
 					} else {
 						host.notice.Set("已停用 " + pl.Manifest.Title())
 					}
@@ -295,7 +366,7 @@ func (a *workspace) pluginCard(m *plugins.ManagedPlugin) {
 					if m.Pinned {
 						action("pin-off", "取消固定 "+pl.ID, "取消固定", func() {
 							if err := host.manager.Unpin(pl.ID); err != nil {
-								host.notice.Set(err.Error())
+								host.notice.Set("取消固定失败或状态未保存：" + err.Error())
 							} else {
 								host.notice.Set("已取消固定 " + v.Title)
 							}
@@ -304,7 +375,7 @@ func (a *workspace) pluginCard(m *plugins.ManagedPlugin) {
 					} else {
 						action("pin", "固定导航 "+pl.ID, "固定导航", func() {
 							if err := host.manager.Pin(pl.ID); err != nil {
-								host.notice.Set(err.Error())
+								host.notice.Set("固定失败或状态未保存：" + err.Error())
 							} else {
 								host.notice.Set("已固定到顶栏: " + v.Title)
 							}
@@ -315,7 +386,7 @@ func (a *workspace) pluginCard(m *plugins.ManagedPlugin) {
 			} else {
 				action("play", "启用 "+pl.ID, "启用", func() {
 					if err := host.manager.Enable(pl.ID); err != nil {
-						host.notice.Set(err.Error())
+						host.notice.Set("启用失败或状态未保存：" + err.Error())
 					} else {
 						host.notice.Set("已启用 " + pl.Manifest.Title())
 					}
@@ -324,7 +395,7 @@ func (a *workspace) pluginCard(m *plugins.ManagedPlugin) {
 			}
 			action("trash-2", "卸载 "+pl.ID, "卸载", func() {
 				if err := host.manager.Unload(pl.ID); err != nil {
-					host.notice.Set(err.Error())
+					host.notice.Set("卸载状态未保存：" + err.Error())
 				} else {
 					host.notice.Set("已卸载 " + pl.Manifest.Title() + " 并清理注册项")
 				}
@@ -359,11 +430,19 @@ func (a *workspace) renderDeclarativeView(pl *plugins.Plugin, view plugins.ViewS
 		if view.Summary != "" {
 			ui.Text(view.Summary).Style(muted, s.FontSize(12))
 		}
-		// React to sheet changes and generation updates when interpolating safe template tokens.
-		ui.DynamicOn(func() string {
+		// React to every template dependency: active sheet, title, generation, mode, model, cwd, and sheet count.
+		ui.DynamicOn(func() pluginViewContext {
 			p := a.active()
-			return fmt.Sprintf("%s:%d:%t:%s:%d", p.id, p.generation.Get(), p.ai.Get(), p.cwd.Get(), len(a.sheets.Get()))
-		}, func(_ string) {
+			return pluginViewContext{
+				sheetID:    p.id,
+				title:      p.title.Get(),
+				generation: p.generation.Get(),
+				ai:         p.ai.Get(),
+				model:      p.model.Get(),
+				cwd:        p.cwd.Get(),
+				sheets:     len(a.sheets.Get()),
+			}
+		}, func(_ pluginViewContext) {
 			for i := range view.Sections {
 				a.renderDeclarativeSection(pl, view.Sections[i])
 			}
@@ -392,9 +471,17 @@ func (a *workspace) renderDeclarativeSection(pl *plugins.Plugin, sec plugins.Sec
 			if sec.Title != "" {
 				ui.Text(sec.Title).Style(s.FontWeight(s.Semibold), s.FontSize(13))
 			}
-			pairs := make([]data.Pair, len(sec.Items))
-			for i, it := range sec.Items {
-				pairs[i] = data.Pair{Key: it.Label, Value: a.interpolatePluginText(pl, it.Value)}
+			pairs := make([]data.Pair, 0, len(sec.Items))
+			seen := map[string]bool{}
+			for _, it := range sec.Items {
+				if strings.TrimSpace(it.Label) == "" || seen[it.Label] {
+					continue
+				}
+				seen[it.Label] = true
+				pairs = append(pairs, data.Pair{Key: it.Label, Value: a.interpolatePluginText(pl, it.Value)})
+			}
+			if len(pairs) == 0 {
+				return
 			}
 			label := sec.Title
 			if label == "" {
@@ -456,9 +543,16 @@ func (a *workspace) renderDeclarativeSection(pl *plugins.Plugin, sec plugins.Sec
 			if sec.Title != "" {
 				ui.Text(sec.Title).Style(s.FontWeight(s.Semibold), s.FontSize(13))
 			}
-			cols := make([]ui.TableColumn, len(sec.Columns))
+			cols := make([]ui.TableColumn, 0, len(sec.Columns))
 			for j, col := range sec.Columns {
-				cols[j] = ui.TableColumn{ID: fmt.Sprintf("c%d", j), Title: col, MinWidth: 88}
+				title := strings.TrimSpace(col)
+				if title == "" {
+					title = fmt.Sprintf("列 %d", j+1)
+				}
+				cols = append(cols, ui.TableColumn{ID: fmt.Sprintf("c%d", j), Title: title, MinWidth: 88})
+			}
+			if len(cols) == 0 {
+				return
 			}
 			rows := make([]int, len(sec.Rows))
 			for i := range rows {
@@ -560,9 +654,18 @@ func (a *workspace) insertPluginDraft(target, snippet string) error {
 		if p.ai.Peek() {
 			p.toggleMode()
 		}
+		if p.ai.Peek() {
+			return errors.New("无法切换到 JS 模式，未修改草稿")
+		}
 	case "ai":
-		if !p.ai.Peek() && p.win.Doro() != nil {
+		if p.win.Doro() == nil {
+			return errors.New("当前窗口未配置模型，无法插入到 AI 草稿")
+		}
+		if !p.ai.Peek() {
 			p.toggleMode()
+		}
+		if !p.ai.Peek() {
+			return errors.New("无法切换到 AI 模式，未修改草稿")
 		}
 	}
 	cur := p.draft.String()

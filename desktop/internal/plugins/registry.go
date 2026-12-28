@@ -1,6 +1,8 @@
 package plugins
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -120,9 +122,24 @@ type PersistedState struct {
 	Plugins map[string]PersistedPlugin `json:"plugins"`
 }
 
+// StateKey returns a stable identity scoped to the plugin's origin and normalized package root,
+// preventing plugins with the same name in different workspaces from inheriting each other's state.
+func StateKey(p *Plugin) string {
+	if p == nil {
+		return ""
+	}
+	if p.Bundled {
+		return "bundled::" + p.ID
+	}
+	if p.RootDir != "" {
+		return "dir::" + filepath.ToSlash(filepath.Clean(p.RootDir)) + "::" + p.ID
+	}
+	return "src::" + p.Source + "::" + p.ID
+}
+
 // LoadState reads persisted plugin lifecycle state. Missing or corrupt files return empty defaults.
 func LoadState(path string) PersistedState {
-	empty := PersistedState{Version: 1, Plugins: map[string]PersistedPlugin{}}
+	empty := PersistedState{Version: 2, Plugins: map[string]PersistedPlugin{}}
 	if path == "" {
 		return empty
 	}
@@ -145,8 +162,8 @@ func SaveState(path string, st PersistedState) error {
 	if path == "" {
 		return nil
 	}
-	if st.Version == 0 {
-		st.Version = 1
+	if st.Version < 2 {
+		st.Version = 2
 	}
 	if st.Plugins == nil {
 		st.Plugins = map[string]PersistedPlugin{}
@@ -174,11 +191,29 @@ func SaveState(path string, st PersistedState) error {
 	return os.Rename(tmp, path)
 }
 
+// MergeSaveState reads the latest persisted state from disk, applies only delta updates
+// produced by the current instance, and atomically writes the merged result so concurrent
+// desktop instances do not overwrite each other's choices for different plugins.
+func MergeSaveState(path string, delta map[string]PersistedPlugin) error {
+	if path == "" || len(delta) == 0 {
+		return nil
+	}
+	cur := LoadState(path)
+	cur.Version = 2
+	if cur.Plugins == nil {
+		cur.Plugins = map[string]PersistedPlugin{}
+	}
+	for k, v := range delta {
+		cur.Plugins[k] = v
+	}
+	return SaveState(path, cur)
+}
+
 // HostHooks connects Manager lifecycle operations to the desktop shell without importing GUI packages.
 type HostHooks struct {
 	// RegisterView pins a declarative view into the desktop navigation bar and returns an idempotent teardown callback.
 	RegisterView func(plugin *Plugin, view ViewSpec) (remove func(), err error)
-	// ClosePluginViews closes any currently displayed right-sidebar view belonging to pluginID and restores focus.
+	// ClosePluginViews closes any active right-sidebar view and clears cached UI view state belonging to pluginID.
 	ClosePluginViews func(pluginID string)
 	// DispatchCommand executes a whitelisted host action for an enabled plugin command.
 	DispatchCommand func(plugin *Plugin, cmd CommandSpec) error
@@ -186,10 +221,11 @@ type HostHooks struct {
 
 // ManagedPlugin pairs a discovered Plugin with its live runtime lifecycle state.
 type ManagedPlugin struct {
-	Plugin   *Plugin
-	Enabled  bool
-	Pinned   bool
-	Unloaded bool
+	Plugin      *Plugin
+	Enabled     bool
+	Pinned      bool
+	Unloaded    bool
+	fingerprint string
 }
 
 // Manager coordinates discovery, enable/disable, pin/unpin, unload, command registration,
@@ -204,6 +240,7 @@ type Manager struct {
 	invalid  []*Plugin
 	removers map[string][]func() // pluginID -> active panel/view removers
 	state    PersistedState
+	dirty    map[string]PersistedPlugin // unsaved mutations owned by this instance
 }
 
 // NewManager creates a Manager, reconciles discovered plugins against persisted state,
@@ -216,6 +253,7 @@ func NewManager(statePath string, res DiscoveryResult, hooks HostHooks) *Manager
 		entries:   map[string]*ManagedPlugin{},
 		removers:  map[string][]func(){},
 		state:     LoadState(statePath),
+		dirty:     map[string]PersistedPlugin{},
 	}
 	m.Reconcile(res)
 	return m
@@ -226,9 +264,40 @@ func (m *Manager) Commands() *CommandRegistry {
 	return m.commands
 }
 
+func manifestFingerprint(p *Plugin) string {
+	data, _ := json.Marshal(struct {
+		Source   string
+		RootDir  string
+		Manifest Manifest
+	}{p.Source, p.RootDir, p.Manifest})
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func (m *Manager) lookupSaved(p *Plugin) (PersistedPlugin, bool) {
+	if m.state.Plugins == nil {
+		return PersistedPlugin{}, false
+	}
+	if saved, ok := m.state.Plugins[StateKey(p)]; ok {
+		return saved, true
+	}
+	// Conservative migration for v1 records: only honor legacy bare ID for the bundled sample.
+	if m.state.Version <= 1 && p.Bundled {
+		if saved, ok := m.state.Plugins[p.ID]; ok {
+			return saved, true
+		}
+	}
+	return PersistedPlugin{}, false
+}
+
 // Reconcile merges discovered plugins with persisted state without duplicating registrations.
+// Plugins removed from disk or failing validation on rescan are torn down cleanly; modified
+// enabled plugins refresh their registered commands and sidebar views.
 func (m *Manager) Reconcile(res DiscoveryResult) {
 	m.invalid = nil
+	discovered := make(map[string]*Plugin)
+	var discoveredOrder []string
+
 	for _, p := range res.Plugins {
 		if p == nil {
 			continue
@@ -237,30 +306,70 @@ func (m *Manager) Reconcile(res DiscoveryResult) {
 			m.invalid = append(m.invalid, p)
 			continue
 		}
-		if existing, ok := m.entries[p.ID]; ok {
-			existing.Plugin = p
+		if _, dup := discovered[p.ID]; dup {
 			continue
 		}
-		saved, hasSaved := m.state.Plugins[p.ID]
-		entry := &ManagedPlugin{Plugin: p}
+		discovered[p.ID] = p
+		discoveredOrder = append(discoveredOrder, p.ID)
+	}
+
+	// 1. Tear down and remove any previously loaded plugin that vanished or became invalid.
+	keptOrder := make([]string, 0, len(m.order))
+	for _, id := range m.order {
+		if _, stillValid := discovered[id]; !stillValid {
+			m.teardownRuntime(id)
+			delete(m.entries, id)
+			continue
+		}
+		keptOrder = append(keptOrder, id)
+	}
+	m.order = keptOrder
+
+	// 2. Refresh modified plugins or register newly discovered ones.
+	for _, id := range discoveredOrder {
+		p := discovered[id]
+		fp := manifestFingerprint(p)
+
+		if existing, ok := m.entries[id]; ok {
+			if existing.fingerprint == fp {
+				existing.Plugin = p
+				continue
+			}
+			wasEnabled := existing.Enabled
+			wasPinned := existing.Pinned
+			m.teardownRuntime(id)
+			existing.Plugin = p
+			existing.fingerprint = fp
+			existing.Enabled = false
+			if !p.HasSidebarViews() {
+				existing.Pinned = false
+			}
+			if wasEnabled {
+				if err := m.activateRuntime(existing, wasPinned && p.HasSidebarViews()); err != nil {
+					existing.Enabled = false
+					existing.Pinned = false
+				}
+			}
+			continue
+		}
+
+		saved, hasSaved := m.lookupSaved(p)
+		entry := &ManagedPlugin{Plugin: p, fingerprint: fp}
 		if hasSaved {
 			entry.Unloaded = saved.Unloaded
-			entry.Pinned = saved.Pinned && !saved.Unloaded
+			entry.Pinned = saved.Pinned && !saved.Unloaded && p.HasSidebarViews()
 		}
-		m.entries[p.ID] = entry
-		m.order = append(m.order, p.ID)
+		m.entries[id] = entry
+		m.order = append(m.order, id)
 
 		// Default: bundled local sample starts enabled (unpinned) on first launch;
-		// persisted state overrides this on subsequent restarts.
+		// persisted state overrides this on subsequent restarts without writing back to disk.
 		wantEnabled := p.Bundled
 		if hasSaved {
 			wantEnabled = saved.Enabled && !saved.Unloaded
 		}
 		if wantEnabled {
-			_ = m.Enable(p.ID)
-			if hasSaved && saved.Pinned && p.HasSidebarViews() {
-				_ = m.Pin(p.ID)
-			}
+			_ = m.activateRuntime(entry, entry.Pinned)
 		}
 	}
 }
@@ -292,38 +401,20 @@ func (m *Manager) Enable(id string) error {
 	if e == nil || !e.Plugin.Valid {
 		return fmt.Errorf("plugin %q is not available", id)
 	}
+	wasUnloaded := e.Unloaded
 	if e.Unloaded {
 		e.Unloaded = false
 	}
 	if e.Enabled {
-		// Idempotent: do not duplicate commands or panels.
+		if wasUnloaded {
+			return m.persist(e)
+		}
 		return nil
 	}
-	if ext := e.Plugin.Manifest.Doro; ext != nil {
-		for _, cmd := range ext.Commands {
-			spec := cmd
-			plugin := e.Plugin
-			if err := m.commands.Register(id, spec, func(c CommandSpec) error {
-				if m.hooks.DispatchCommand == nil {
-					return nil
-				}
-				return m.hooks.DispatchCommand(plugin, c)
-			}); err != nil {
-				m.commands.UnregisterPlugin(id)
-				return err
-			}
-		}
+	if err := m.activateRuntime(e, e.Pinned && e.Plugin.HasSidebarViews()); err != nil {
+		return err
 	}
-	e.Enabled = true
-	m.persist(id, e)
-	if e.Pinned && e.Plugin.HasSidebarViews() {
-		if err := m.registerViews(e); err != nil {
-			e.Pinned = false
-			m.persist(id, e)
-			return err
-		}
-	}
-	return nil
+	return m.persist(e)
 }
 
 // Disable tears down a plugin's commands, callbacks, and pinned sidebar panels cleanly.
@@ -334,8 +425,7 @@ func (m *Manager) Disable(id string) error {
 	}
 	m.teardownRuntime(id)
 	e.Enabled = false
-	m.persist(id, e)
-	return nil
+	return m.persist(e)
 }
 
 // Pin registers the plugin's declarative sidebar views in the host navigation bar.
@@ -352,15 +442,13 @@ func (m *Manager) Pin(id string) error {
 	}
 	if len(m.removers[id]) > 0 {
 		e.Pinned = true
-		m.persist(id, e)
-		return nil
+		return m.persist(e)
 	}
 	if err := m.registerViews(e); err != nil {
 		return err
 	}
 	e.Pinned = true
-	m.persist(id, e)
-	return nil
+	return m.persist(e)
 }
 
 // Unpin removes the plugin's navigation bar entries while keeping the plugin enabled.
@@ -371,8 +459,7 @@ func (m *Manager) Unpin(id string) error {
 	}
 	m.removeViews(id)
 	e.Pinned = false
-	m.persist(id, e)
-	return nil
+	return m.persist(e)
 }
 
 // Unload tears down all commands, callbacks, pinned navigation buttons, and open sidebar views,
@@ -386,8 +473,7 @@ func (m *Manager) Unload(id string) error {
 	e.Enabled = false
 	e.Pinned = false
 	e.Unloaded = true
-	m.persist(id, e)
-	return nil
+	return m.persist(e)
 }
 
 // ActiveCallbackCount returns the number of live panel removers registered for pluginID.
@@ -395,12 +481,46 @@ func (m *Manager) ActiveCallbackCount(pluginID string) int {
 	return len(m.removers[pluginID])
 }
 
-// Close tears down all active runtime registrations and flushes persisted state.
+// Close tears down all active runtime registrations and flushes any pending unsaved mutations.
 func (m *Manager) Close() error {
 	for _, id := range m.order {
 		m.teardownRuntime(id)
 	}
-	return SaveState(m.statePath, m.state)
+	if len(m.dirty) == 0 {
+		return nil
+	}
+	err := MergeSaveState(m.statePath, m.dirty)
+	if err == nil {
+		clear(m.dirty)
+	}
+	return err
+}
+
+func (m *Manager) activateRuntime(e *ManagedPlugin, pin bool) error {
+	if ext := e.Plugin.Manifest.Doro; ext != nil {
+		for _, cmd := range ext.Commands {
+			spec := cmd
+			plugin := e.Plugin
+			if err := m.commands.Register(e.Plugin.ID, spec, func(c CommandSpec) error {
+				if m.hooks.DispatchCommand == nil {
+					return nil
+				}
+				return m.hooks.DispatchCommand(plugin, c)
+			}); err != nil {
+				m.commands.UnregisterPlugin(e.Plugin.ID)
+				return err
+			}
+		}
+	}
+	e.Enabled = true
+	if pin && e.Plugin.HasSidebarViews() {
+		if err := m.registerViews(e); err != nil {
+			e.Pinned = false
+			return err
+		}
+		e.Pinned = true
+	}
+	return nil
 }
 
 func (m *Manager) registerViews(e *ManagedPlugin) error {
@@ -413,6 +533,9 @@ func (m *Manager) registerViews(e *ManagedPlugin) error {
 		if err != nil {
 			for _, fn := range added {
 				fn()
+			}
+			if m.hooks.ClosePluginViews != nil {
+				m.hooks.ClosePluginViews(e.Plugin.ID)
 			}
 			return err
 		}
@@ -440,14 +563,22 @@ func (m *Manager) teardownRuntime(id string) {
 	m.removeViews(id)
 }
 
-func (m *Manager) persist(id string, e *ManagedPlugin) {
-	if m.state.Plugins == nil {
-		m.state.Plugins = map[string]PersistedPlugin{}
-	}
-	m.state.Plugins[id] = PersistedPlugin{
+func (m *Manager) persist(e *ManagedPlugin) error {
+	key := StateKey(e.Plugin)
+	val := PersistedPlugin{
 		Enabled:  e.Enabled,
 		Pinned:   e.Pinned,
 		Unloaded: e.Unloaded,
 	}
-	_ = SaveState(m.statePath, m.state)
+	if m.state.Plugins == nil {
+		m.state.Plugins = map[string]PersistedPlugin{}
+	}
+	m.state.Version = 2
+	m.state.Plugins[key] = val
+	m.dirty[key] = val
+	if err := MergeSaveState(m.statePath, m.dirty); err != nil {
+		return fmt.Errorf("persist plugin state: %w", err)
+	}
+	clear(m.dirty)
+	return nil
 }

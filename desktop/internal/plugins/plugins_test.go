@@ -399,3 +399,154 @@ func TestDoroExtensionRejectsUnsafeActionsAndDuplicates(t *testing.T) {
 		}
 	}
 }
+
+func TestKVTableValidationNullFieldsAndComponentIsolation(t *testing.T) {
+	// 1. Empty/duplicate KV labels and empty Table column titles must fail validation (preventing CrychicUI panics).
+	dir1 := t.TempDir()
+	writeFile(t, filepath.Join(dir1, "plugin.json"), `{
+		"$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+		"name": "bad-sections",
+		"extensions": {
+			"io.github.klarkxy.doro": {
+				"apiVersion": "doro.desktop/v0.1",
+				"sidebarViews": [{
+					"id": "v1",
+					"title": "V1",
+					"sections": [
+						{"kind": "kv", "items": [{"label": "", "value": "x"}, {"label": "dup", "value": "1"}, {"label": "dup", "value": "2"}]},
+						{"kind": "table", "columns": ["ok", ""], "rows": [["a", "b"]]}
+					]
+				}]
+			}
+		}
+	}`)
+	p1 := LoadDir(dir1, "test:bad-sections")
+	if p1.Valid {
+		t.Fatal("expected kv/table validation failure")
+	}
+	for _, code := range []string{"empty_kv_label", "duplicate_kv_label", "empty_table_column"} {
+		if !hasDiag(p1.Diagnostics, code, SeverityError) {
+			t.Errorf("missing diagnostic %q in %+v", code, p1.Diagnostics)
+		}
+	}
+
+	// 2. Explicit empty version, null version, and null keyword element must fail validation.
+	for name, body := range map[string]string{
+		"empty-ver": `{"$schema":"https://agent-plugins.org/schemas/1.1.0/plugin.schema.json","name":"p-empty-ver","version":""}`,
+		"null-ver":  `{"$schema":"https://agent-plugins.org/schemas/1.1.0/plugin.schema.json","name":"p-null-ver","version":null}`,
+		"null-kw":   `{"$schema":"https://agent-plugins.org/schemas/1.1.0/plugin.schema.json","name":"p-null-kw","keywords":["ok",null]}`,
+	} {
+		d := t.TempDir()
+		writeFile(t, filepath.Join(d, "plugin.json"), body)
+		p := LoadDir(d, name)
+		if p.Valid {
+			t.Errorf("%s: expected invalid manifest", name)
+		}
+	}
+
+	// 3. Per-event isolation in hooks.json and top-level-only YAML frontmatter in SKILL.md.
+	dir3 := t.TempDir()
+	writeFile(t, filepath.Join(dir3, "plugin.json"), `{
+		"$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+		"name": "partial-hooks"
+	}`)
+	writeFile(t, filepath.Join(dir3, "hooks.json"), `{
+		"$schema": "https://agent-plugins.org/schemas/1.1.0/hooks.schema.json",
+		"hooks": {
+			"SessionStart": "not-an-array",
+			"Stop": [{"command": "doro"}]
+		}
+	}`)
+	writeFile(t, filepath.Join(dir3, "skills", "nested", "SKILL.md"), "---\nname: top-skill\ndescription: top desc\nmetadata:\n  name: nested-override\n  description: nested desc\n---\nbody\n")
+	p3 := LoadDir(dir3, "test:partial")
+	if !p3.Valid {
+		t.Fatalf("expected valid plugin with partial hooks: %+v", p3.Diagnostics)
+	}
+	if len(p3.Capabilities.Hooks) != 1 || p3.Capabilities.Hooks[0].Event != "Stop" || !p3.Capabilities.Hooks[0].Valid {
+		t.Fatalf("valid Stop hook lost due to malformed SessionStart: %+v", p3.Capabilities.Hooks)
+	}
+	if len(p3.Capabilities.Skills) != 1 || p3.Capabilities.Skills[0].Name != "top-skill" || p3.Capabilities.Skills[0].Description != "top desc" {
+		t.Fatalf("nested YAML overwrote top-level skill metadata: %+v", p3.Capabilities.Skills)
+	}
+}
+
+func TestReconcileRefreshDeleteAndWorkspaceIsolation(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "doro", "plugins.json")
+	wsA := t.TempDir()
+	wsB := t.TempDir()
+
+	writeV := func(dir, cmdText string) {
+		writeFile(t, filepath.Join(dir, "myplug", "plugin.json"), `{
+			"$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+			"name": "shared-name",
+			"version": "1.0.0",
+			"extensions": {
+				"io.github.klarkxy.doro": {
+					"apiVersion": "doro.desktop/v0.1",
+					"commands": [{"id": "say", "title": "Say", "action": "clipboard.copy", "text": "`+cmdText+`"}],
+					"sidebarViews": [{"id": "v", "title": "View", "sections": [{"kind": "text", "body": "`+cmdText+`"}]}]
+				}
+			}
+		}`)
+	}
+	writeV(wsA, "v1-text")
+	writeV(wsB, "wsB-text")
+
+	var lastText string
+	views := map[string]int{}
+	hooks := HostHooks{
+		RegisterView: func(pl *Plugin, v ViewSpec) (func(), error) {
+			key := pl.ID + ":" + v.ID
+			views[key]++
+			removed := false
+			return func() {
+				if !removed {
+					removed = true
+					views[key]--
+				}
+			}, nil
+		},
+		DispatchCommand: func(_ *Plugin, cmd CommandSpec) error {
+			lastText = cmd.Text
+			return nil
+		},
+	}
+
+	mgrA := NewManager(statePath, Discover(nil, SourceRoot{Label: "wsA", Dir: wsA}), hooks)
+	if err := mgrA.Enable("shared-name"); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgrA.Pin("shared-name"); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgrA.Commands().Execute(FullCommandID("shared-name", "say")); err != nil || lastText != "v1-text" {
+		t.Fatalf("got %q err=%v", lastText, err)
+	}
+
+	// Update manifest on disk and reconcile: command must refresh to v2-text!
+	writeV(wsA, "v2-text")
+	mgrA.Reconcile(Discover(nil, SourceRoot{Label: "wsA", Dir: wsA}))
+	if err := mgrA.Commands().Execute(FullCommandID("shared-name", "say")); err != nil || lastText != "v2-text" {
+		t.Fatalf("reconcile did not refresh command: got %q err=%v", lastText, err)
+	}
+	if views["shared-name:v"] != 1 {
+		t.Fatalf("reconcile broke pinned view count: %v", views)
+	}
+
+	// Workspace B with same plugin name must NOT inherit workspace A's enabled/pinned state!
+	mgrB := NewManager(statePath, Discover(nil, SourceRoot{Label: "wsB", Dir: wsB}), hooks)
+	if e := mgrB.Lookup("shared-name"); e == nil || e.Enabled || e.Pinned {
+		t.Fatalf("workspace B inherited workspace A state: %+v", e)
+	}
+
+	// Delete plugin from wsA and reconcile: commands and pinned view must be torn down!
+	if err := os.RemoveAll(filepath.Join(wsA, "myplug")); err != nil {
+		t.Fatal(err)
+	}
+	mgrA.Reconcile(Discover(nil, SourceRoot{Label: "wsA", Dir: wsA}))
+	if mgrA.Lookup("shared-name") != nil || mgrA.Commands().Count() != 0 || views["shared-name:v"] != 0 {
+		t.Fatalf("deleted plugin not torn down: lookup=%v cmds=%d views=%v", mgrA.Lookup("shared-name"), mgrA.Commands().Count(), views)
+	}
+	_ = mgrA.Close()
+	_ = mgrB.Close()
+}

@@ -236,6 +236,21 @@ func (p *Plugin) addWarn(code, field, msg string) {
 	})
 }
 
+func decodeNonNullString(raw json.RawMessage) (string, bool) {
+	if isJSONNull(raw) {
+		return "", false
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+func isJSONNull(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
 func parseAndValidateManifest(p *Plugin, data []byte, rootDir string, fsys fs.FS) {
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil || raw == nil {
@@ -249,20 +264,17 @@ func parseAndValidateManifest(p *Plugin, data []byte, rootDir string, fsys fs.FS
 	schemaRaw, ok := raw["$schema"]
 	if !ok {
 		p.addErr("missing_required_field", "$schema", "missing required $schema field")
+	} else if schema, ok := decodeNonNullString(schemaRaw); !ok {
+		p.addErr("invalid_field_type", "$schema", "$schema must be a string")
 	} else {
-		var schema string
-		if err := json.Unmarshal(schemaRaw, &schema); err != nil {
-			p.addErr("invalid_field_type", "$schema", "$schema must be a string")
-		} else {
-			p.Manifest.Schema = schema
-			switch schema {
-			case PluginSchema110:
-				p.Manifest.SpecVersion = SpecVersion110
-			case PluginSchema100:
-				p.Manifest.SpecVersion = SpecVersion100
-			default:
-				p.addErr("unsupported_schema_version", "$schema", fmt.Sprintf("unsupported Agent Plugins schema %q (expected 1.0.0 or 1.1.0)", schema))
-			}
+		p.Manifest.Schema = schema
+		switch schema {
+		case PluginSchema110:
+			p.Manifest.SpecVersion = SpecVersion110
+		case PluginSchema100:
+			p.Manifest.SpecVersion = SpecVersion100
+		default:
+			p.addErr("unsupported_schema_version", "$schema", fmt.Sprintf("unsupported Agent Plugins schema %q (expected 1.0.0 or 1.1.0)", schema))
 		}
 	}
 
@@ -270,16 +282,13 @@ func parseAndValidateManifest(p *Plugin, data []byte, rootDir string, fsys fs.FS
 	nameRaw, ok := raw["name"]
 	if !ok {
 		p.addErr("missing_required_field", "name", "missing required name field")
+	} else if name, ok := decodeNonNullString(nameRaw); !ok {
+		p.addErr("invalid_field_type", "name", "name must be a string")
+	} else if !ValidPluginName(name) {
+		p.addErr("invalid_plugin_name", "name", fmt.Sprintf("invalid plugin name %q (must be 1..64 lowercase alphanumeric with single '-' or '.')", name))
 	} else {
-		var name string
-		if err := json.Unmarshal(nameRaw, &name); err != nil {
-			p.addErr("invalid_field_type", "name", "name must be a string")
-		} else if !ValidPluginName(name) {
-			p.addErr("invalid_plugin_name", "name", fmt.Sprintf("invalid plugin name %q (must be 1..64 lowercase alphanumeric with single '-' or '.')", name))
-		} else {
-			p.Manifest.Name = name
-			p.ID = name
-		}
+		p.Manifest.Name = name
+		p.ID = name
 	}
 
 	// 3. Report and ignore unrecognized top-level properties per Agent Plugins 1.1.0 schema $comment.
@@ -301,20 +310,21 @@ func parseAndValidateManifest(p *Plugin, data []byte, rootDir string, fsys fs.FS
 		}
 	}
 
-	// 4. Validate optional standard string fields.
-	decodeOptString := func(field string, dst *string) {
+	// 4. Validate optional standard string fields (rejecting JSON null).
+	decodeOptString := func(field string, dst *string) bool {
 		v, exists := raw[field]
 		if !exists || !known[field] {
-			return
+			return false
 		}
-		var s string
-		if err := json.Unmarshal(v, &s); err != nil {
+		s, ok := decodeNonNullString(v)
+		if !ok {
 			p.addErr("invalid_field_type", field, fmt.Sprintf("%s must be a string", field))
-			return
+			return false
 		}
 		*dst = s
+		return true
 	}
-	decodeOptString("version", &p.Manifest.Version)
+	hasVersion := decodeOptString("version", &p.Manifest.Version)
 	decodeOptString("displayName", &p.Manifest.DisplayName)
 	decodeOptString("description", &p.Manifest.Description)
 	decodeOptString("homepage", &p.Manifest.Homepage)
@@ -323,34 +333,33 @@ func parseAndValidateManifest(p *Plugin, data []byte, rootDir string, fsys fs.FS
 	decodeOptString("privacyPolicyUrl", &p.Manifest.PrivacyPolicyURL)
 	decodeOptString("termsOfServiceUrl", &p.Manifest.TermsOfServiceURL)
 
-	if p.Manifest.Version != "" && !ValidSemVer(p.Manifest.Version) {
+	if hasVersion && !ValidSemVer(p.Manifest.Version) {
 		p.addErr("invalid_version", "version", fmt.Sprintf("invalid semver version %q", p.Manifest.Version))
 	}
 
 	// 5. Validate optional author object (additionalProperties: false).
 	if authorRaw, exists := raw["author"]; exists {
 		var authorMap map[string]json.RawMessage
-		if err := json.Unmarshal(authorRaw, &authorMap); err != nil || authorMap == nil {
+		if isJSONNull(authorRaw) || json.Unmarshal(authorRaw, &authorMap) != nil || authorMap == nil {
 			p.addErr("invalid_field_type", "author", "author must be an object")
 		} else {
 			a := &Author{}
 			for k, v := range authorMap {
-				var s string
 				switch k {
 				case "name":
-					if err := json.Unmarshal(v, &s); err != nil {
+					if s, ok := decodeNonNullString(v); !ok {
 						p.addErr("invalid_field_type", "author.name", "author.name must be a string")
 					} else {
 						a.Name = s
 					}
 				case "email":
-					if err := json.Unmarshal(v, &s); err != nil {
+					if s, ok := decodeNonNullString(v); !ok {
 						p.addErr("invalid_field_type", "author.email", "author.email must be a string")
 					} else {
 						a.Email = s
 					}
 				case "url":
-					if err := json.Unmarshal(v, &s); err != nil {
+					if s, ok := decodeNonNullString(v); !ok {
 						p.addErr("invalid_field_type", "author.url", "author.url must be a string")
 					} else {
 						a.URL = s
@@ -363,12 +372,21 @@ func parseAndValidateManifest(p *Plugin, data []byte, rootDir string, fsys fs.FS
 		}
 	}
 
-	// 6. Validate optional keywords string array.
+	// 6. Validate optional keywords string array (no null array or null elements).
 	if kwRaw, exists := raw["keywords"]; exists {
-		var keywords []string
-		if err := json.Unmarshal(kwRaw, &keywords); err != nil {
+		var kwElems []json.RawMessage
+		if isJSONNull(kwRaw) || json.Unmarshal(kwRaw, &kwElems) != nil || kwElems == nil {
 			p.addErr("invalid_field_type", "keywords", "keywords must be an array of strings")
 		} else {
+			keywords := make([]string, 0, len(kwElems))
+			for idx, elem := range kwElems {
+				s, ok := decodeNonNullString(elem)
+				if !ok {
+					p.addErr("invalid_field_type", fmt.Sprintf("keywords[%d]", idx), fmt.Sprintf("keywords[%d] must be a string", idx))
+					continue
+				}
+				keywords = append(keywords, s)
+			}
 			p.Manifest.Keywords = keywords
 		}
 	}
@@ -376,14 +394,14 @@ func parseAndValidateManifest(p *Plugin, data []byte, rootDir string, fsys fs.FS
 	// 7. Validate optional extensions map and separate doro-private extension from unknown namespaces.
 	if extRaw, exists := raw["extensions"]; exists {
 		var extMap map[string]json.RawMessage
-		if err := json.Unmarshal(extRaw, &extMap); err != nil || extMap == nil {
+		if isJSONNull(extRaw) || json.Unmarshal(extRaw, &extMap) != nil || extMap == nil {
 			p.addErr("invalid_field_type", "extensions", "extensions must be an object keyed by reverse-domain namespace")
 		} else {
 			p.Manifest.RawExtensions = extMap
 			var unknownNS []string
 			for ns, val := range extMap {
 				var obj map[string]json.RawMessage
-				if err := json.Unmarshal(val, &obj); err != nil || obj == nil {
+				if isJSONNull(val) || json.Unmarshal(val, &obj) != nil || obj == nil {
 					p.addErr("invalid_extension_value", "extensions."+ns, fmt.Sprintf("extension namespace %q must be a JSON object", ns))
 					continue
 				}
@@ -501,9 +519,31 @@ func parseDoroExtension(p *Plugin, raw json.RawMessage, rootDir string, fsys fs.
 				if strings.TrimSpace(sec.Body) == "" {
 					p.addErr("empty_section_body", sfield+".body", fmt.Sprintf("section %q requires non-empty body", sec.Kind))
 				}
-			case SectionKV, SectionMetrics:
+			case SectionKV:
 				if len(sec.Items) == 0 {
-					p.addErr("empty_section_items", sfield+".items", fmt.Sprintf("section %q requires at least one item", sec.Kind))
+					p.addErr("empty_section_items", sfield+".items", "kv section requires at least one item")
+				}
+				seenKeys := map[string]bool{}
+				for kIdx, it := range sec.Items {
+					ifield := fmt.Sprintf("%s.items[%d].label", sfield, kIdx)
+					if strings.TrimSpace(it.Label) == "" {
+						p.addErr("empty_kv_label", ifield, "kv item requires a non-empty label")
+						continue
+					}
+					if seenKeys[it.Label] {
+						p.addErr("duplicate_kv_label", ifield, fmt.Sprintf("duplicate kv label %q in section", it.Label))
+						continue
+					}
+					seenKeys[it.Label] = true
+				}
+			case SectionMetrics:
+				if len(sec.Items) == 0 {
+					p.addErr("empty_section_items", sfield+".items", "metrics section requires at least one item")
+				}
+				for kIdx, it := range sec.Items {
+					if strings.TrimSpace(it.Label) == "" {
+						p.addErr("empty_metric_label", fmt.Sprintf("%s.items[%d].label", sfield, kIdx), "metric item requires a non-empty label")
+					}
 				}
 			case SectionList:
 				if len(sec.List) == 0 {
@@ -512,6 +552,11 @@ func parseDoroExtension(p *Plugin, raw json.RawMessage, rootDir string, fsys fs.
 			case SectionTable:
 				if len(sec.Columns) == 0 {
 					p.addErr("empty_table_columns", sfield+".columns", "table section requires at least one column")
+				}
+				for cIdx, col := range sec.Columns {
+					if strings.TrimSpace(col) == "" {
+						p.addErr("empty_table_column", fmt.Sprintf("%s.columns[%d]", sfield, cIdx), "table column title cannot be empty")
+					}
 				}
 				for rIdx, row := range sec.Rows {
 					if len(row) != len(sec.Columns) {
@@ -565,6 +610,8 @@ func inspectDirCapabilities(p *Plugin, realRoot string) {
 				}
 				data, err := readLimitedFile(resolved, maxSkillBytes)
 				if err != nil {
+					p.addWarn("skill_read_error", rel, fmt.Sprintf("failed reading skill %q: %v", e.Name(), err))
+					p.Capabilities.Skills = append(p.Capabilities.Skills, SkillMeta{Name: e.Name(), RelPath: "./" + rel, Valid: false})
 					continue
 				}
 				name, desc := parseSkillFrontmatter(data, e.Name())
@@ -691,11 +738,8 @@ func validateMCP(p *Plugin, data []byte, rootDir string) {
 
 func validateHooks(p *Plugin, data []byte, rootDir string) {
 	var doc struct {
-		Schema string `json:"$schema"`
-		Hooks  map[string][]struct {
-			Command string   `json:"command"`
-			Args    []string `json:"args"`
-		} `json:"hooks"`
+		Schema string                     `json:"$schema"`
+		Hooks  map[string]json.RawMessage `json:"hooks"`
 	}
 	if err := json.Unmarshal(data, &doc); err != nil {
 		p.addWarn("invalid_hooks_json", "hooks.json", fmt.Sprintf("invalid hooks.json: %v", err))
@@ -714,20 +758,37 @@ func validateHooks(p *Plugin, data []byte, rootDir string) {
 			p.addWarn("unknown_hook_event", "hooks.json."+ev, fmt.Sprintf("unsupported hook event %q", ev))
 			continue
 		}
-		for i, h := range doc.Hooks[ev] {
+		var rawHandlers []json.RawMessage
+		if isJSONNull(doc.Hooks[ev]) || json.Unmarshal(doc.Hooks[ev], &rawHandlers) != nil || len(rawHandlers) == 0 {
+			p.addWarn("invalid_hook_event", "hooks.json."+ev, fmt.Sprintf("hook event %q must be a non-empty array of handlers", ev))
+			continue
+		}
+		for i, rawHandler := range rawHandlers {
+			var h struct {
+				Command string   `json:"command"`
+				Args    []string `json:"args"`
+			}
+			field := fmt.Sprintf("hooks.json.%s[%d]", ev, i)
+			if isJSONNull(rawHandler) || json.Unmarshal(rawHandler, &h) != nil {
+				p.addWarn("invalid_hook_handler", field, fmt.Sprintf("invalid hook handler at %s", field))
+				p.Capabilities.Hooks = append(p.Capabilities.Hooks, HookMeta{Event: ev, Valid: false})
+				continue
+			}
 			meta := HookMeta{Event: ev, Command: h.Command, Valid: true}
 			if h.Command == "" {
 				meta.Valid = false
-				p.addWarn("invalid_hook_handler", fmt.Sprintf("hooks.json.%s[%d].command", ev, i), "hook handler requires command")
+				p.addWarn("invalid_hook_handler", field+".command", "hook handler requires command")
 			} else if _, err := ContainPluginRootExpr(rootDir, h.Command, true); err != nil {
 				meta.Valid = false
-				p.addWarn("path_traversal", fmt.Sprintf("hooks.json.%s[%d].command", ev, i), fmt.Sprintf("hook handler command rejected: %v", err))
+				p.addWarn("path_traversal", field+".command", fmt.Sprintf("hook handler command rejected: %v", err))
 			}
 			p.Capabilities.Hooks = append(p.Capabilities.Hooks, meta)
 		}
 	}
 }
 
+// parseSkillFrontmatter extracts top-level name and description string fields from
+// YAML frontmatter without letting indented nested keys overwrite top-level values.
 func parseSkillFrontmatter(data []byte, fallbackName string) (name, description string) {
 	name = fallbackName
 	text := strings.ReplaceAll(string(data), "\r\n", "\n")
@@ -740,12 +801,21 @@ func parseSkillFrontmatter(data []byte, fallbackName string) (name, description 
 		return name, ""
 	}
 	for _, line := range strings.Split(rest[:end], "\n") {
+		// Skip blank lines, comments, and indented nested YAML keys.
+		if line == "" || line[0] == ' ' || line[0] == '\t' || line[0] == '#' {
+			continue
+		}
 		k, v, ok := strings.Cut(line, ":")
 		if !ok {
 			continue
 		}
 		k = strings.TrimSpace(k)
-		v = strings.Trim(strings.TrimSpace(v), `"'`)
+		v = strings.TrimSpace(v)
+		// Skip YAML block/mapping indicators (e.g. "|", ">", empty value starting a nested map).
+		if v == "" || v == "|" || v == ">" || v == "|-" || v == ">-" {
+			continue
+		}
+		v = strings.Trim(v, `"'`)
 		switch k {
 		case "name":
 			if v != "" {
@@ -775,6 +845,13 @@ func ValidSemVer(v string) bool {
 }
 
 func readLimitedFile(p string, limit int64) ([]byte, error) {
+	info, err := os.Stat(p)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("non-regular file %q rejected", p)
+	}
 	f, err := os.Open(p)
 	if err != nil {
 		return nil, err

@@ -71,11 +71,7 @@ func ContainPath(rootDir, rel string, requireDotSlash bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	resolved, err := resolveWithinRoot(realRoot, cleanSlash)
-	if err != nil {
-		return "", err
-	}
-	return resolved, nil
+	return resolveWithinRoot(realRoot, cleanSlash)
 }
 
 // ContainExistingFile checks that an existing file or directory inside rootDir does not escape via symlinks or junctions.
@@ -147,24 +143,30 @@ func isAbsoluteOrDrivePath(p string) bool {
 	return false
 }
 
-// resolveWithinRoot walks cleanSlash segment by segment under realRoot, following both
-// symlinks and Windows directory junctions/reparse points via os.Readlink and rejecting
-// any hop that leaves realRoot.
+// resolveWithinRoot walks cleanSlash segment by segment under realRoot in OS resolution order,
+// expanding both symlinks and Windows directory junctions/reparse points via os.Readlink
+// before resolving any subsequent ".." segments, and rejecting any hop that leaves realRoot.
 func resolveWithinRoot(realRoot, cleanSlash string) (string, error) {
 	if cleanSlash == "." || cleanSlash == "" {
 		return realRoot, nil
 	}
-	parts := strings.Split(cleanSlash, "/")
+	queue := strings.Split(cleanSlash, "/")
 	cur := realRoot
 	hops := 0
 
-	for i := 0; i < len(parts); i++ {
-		seg := parts[i]
+	for len(queue) > 0 {
+		seg := queue[0]
+		queue = queue[1:]
 		if seg == "" || seg == "." {
 			continue
 		}
 		if seg == ".." {
-			return "", fmt.Errorf("%w: traversal segment", ErrPathOutsideRoot)
+			parent := filepath.Dir(cur)
+			if cur == realRoot || !withinDir(realRoot, parent) {
+				return "", fmt.Errorf("%w: link target escapes root for %q", ErrPathOutsideRoot, cleanSlash)
+			}
+			cur = parent
+			continue
 		}
 		next := filepath.Join(cur, seg)
 		if !withinDir(realRoot, next) {
@@ -178,29 +180,29 @@ func resolveWithinRoot(realRoot, cleanSlash string) (string, error) {
 			}
 			// Strip Windows extended-length prefix if returned by Readlink on junctions.
 			linkTarget = strings.TrimPrefix(linkTarget, `\??\`)
-			if !filepath.IsAbs(linkTarget) {
-				linkTarget = filepath.Join(cur, linkTarget)
+			if filepath.IsAbs(linkTarget) || isAbsoluteOrDrivePath(linkTarget) {
+				cleaned := filepath.Clean(linkTarget)
+				if evaled, err := filepath.EvalSymlinks(cleaned); err == nil {
+					cleaned = evaled
+				}
+				if !withinDir(realRoot, cleaned) {
+					return "", fmt.Errorf("%w: link resolves outside root for %q", ErrPathOutsideRoot, cleanSlash)
+				}
+				relTarget, err := filepath.Rel(realRoot, cleaned)
+				if err != nil {
+					return "", fmt.Errorf("%w: link escapes root for %q", ErrPathOutsideRoot, cleanSlash)
+				}
+				cur = realRoot
+				if relTarget != "." {
+					prefix := strings.Split(filepath.ToSlash(relTarget), "/")
+					queue = append(prefix, queue...)
+				}
+				continue
 			}
-			linkTarget = filepath.Clean(linkTarget)
-			if evaled, err := filepath.EvalSymlinks(linkTarget); err == nil {
-				linkTarget = evaled
-			}
-			if !withinDir(realRoot, linkTarget) {
-				return "", fmt.Errorf("%w: link resolves outside root for %q", ErrPathOutsideRoot, cleanSlash)
-			}
-			// Restart walking from realRoot with the resolved relative remainder.
-			relTarget, err := filepath.Rel(realRoot, linkTarget)
-			if err != nil || !withinDir(realRoot, linkTarget) {
-				return "", fmt.Errorf("%w: link escapes root for %q", ErrPathOutsideRoot, cleanSlash)
-			}
-			var rest []string
-			if relTarget != "." {
-				rest = append(rest, strings.Split(filepath.ToSlash(relTarget), "/")...)
-			}
-			rest = append(rest, parts[i+1:]...)
-			parts = rest
-			cur = realRoot
-			i = -1
+			// Relative link target: prepend its segments to queue so nested links
+			// and any ".." segments are resolved in OS order relative to cur.
+			prefix := strings.Split(strings.ReplaceAll(linkTarget, "\\", "/"), "/")
+			queue = append(prefix, queue...)
 			continue
 		}
 		cur = next

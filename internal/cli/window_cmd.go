@@ -107,6 +107,7 @@ func normalizeSortedUnique(in []string) []string {
 // terminal, host policy and credentials are resolved before invoking Run.
 type WindowFrontend struct {
 	Ask               window.UserAsker
+	View              window.ViewHost
 	Run               func(context.Context, *window.Window, console.WindowBackend) error
 	SessionKey        host.SessionKey
 	ArchiveStore      host.ArchiveStore
@@ -358,8 +359,10 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		return reply, nil
 	}
 
+	var viewHost window.ViewHost
 	if a.Frontend != nil {
 		userAsker = a.Frontend.Ask
+		viewHost = a.Frontend.View
 		sharedRenderer = console.NewRenderer(nil, console.RenderConfig{HumanActor: "user"})
 	}
 
@@ -440,6 +443,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	win, err := window.New(window.Config{
 		HumanActor:         "user",
 		UserAsker:          userAsker,
+		ViewHost:           viewHost,
 		Agent:              doroCfg,
 		Renderer:           sharedRenderer,
 		WorkDir:            opts.Effective.WorkDir,

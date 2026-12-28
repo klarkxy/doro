@@ -44,7 +44,7 @@ func TestNativeDeepViewResult(t *testing.T) {
 	}
 	capture(t, tt, "chart")
 	clickCard(t, tt, "下一个数据点")
-	if !tt.HasText("周一 · 访问 12次") {
+	if !tt.HasText("周一 · 访问 12 次") {
 		t.Fatal(tt.Texts())
 	}
 	clickCard(t, tt, "查看数据")
@@ -54,7 +54,7 @@ func TestNativeDeepViewResult(t *testing.T) {
 		t.Fatal(tt.Clipboard())
 	}
 	clickCard(t, tt, "返回图表")
-	if !tt.HasText("周一 · 访问 12次") {
+	if !tt.HasText("周一 · 访问 12 次") {
 		t.Fatal("selection lost")
 	}
 	clickCard(t, tt, "查看原文")
@@ -101,7 +101,7 @@ func TestNativeDeepViewStream(t *testing.T) {
 	feed("周四最高。")
 	p.endStream()
 	tt.Advance(450 * time.Millisecond)
-	if !tt.HasText("周一 · 访问 12次") {
+	if !tt.HasText("周一 · 访问 12 次") {
 		t.Fatalf("selection lost on finalization %q", tt.Texts())
 	}
 	capture(t, tt, "stream-chart")
@@ -188,7 +188,7 @@ func TestChartFollowupDraft(t *testing.T) {
 	tt.Advance(450 * time.Millisecond)
 	clickCard(t, tt, "下一个数据点")
 	clickCard(t, tt, "追问数据点")
-	if !p.ai.Peek() || !strings.Contains(p.draft.String(), "保留问题\n") || !strings.Contains(p.draft.String(), "访问 12次") || p.alternate.String() != "visits[1]" || p.run.Peek() != nil {
+	if !p.ai.Peek() || !strings.Contains(p.draft.String(), "保留问题\n") || !strings.Contains(p.draft.String(), "访问 12 次") || p.alternate.String() != "visits[1]" || p.run.Peek() != nil {
 		t.Fatal("follow-up lost the existing draft or sent it")
 	}
 }
@@ -241,7 +241,7 @@ func runPlotFlow(t *testing.T, model string, client llm.Client) {
 	clickCard(t, tt, "下一个数据点")
 	capture(t, tt, "agent-chart")
 	clickCard(t, tt, "追问数据点")
-	if !strings.Contains(p.draft.String(), "访问 12次") || p.run.Peek() != nil {
+	if !strings.Contains(p.draft.String(), "访问 12 次") || p.run.Peek() != nil {
 		t.Fatal("follow-up draft")
 	}
 	switchMode(t, tt, p, false)

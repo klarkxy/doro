@@ -59,7 +59,7 @@ func (a *workspace) focus() {
 	if page.state.Peek() != stateHot {
 		return
 	}
-	if v := page.waiting.Peek(); v != nil && v.question != nil && v.field.Valid() {
+	if v := page.waiting.Peek(); v != nil && (v.question != nil || v.viewPrompt != nil) && v.field.Valid() {
 		v.field.Focus(ui.FocusOptions{PreventScroll: true})
 		return
 	}

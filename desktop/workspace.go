@@ -331,23 +331,25 @@ type row struct {
 	closedText          string
 	card                *cardView
 	cards               map[int]*cardView
+	reconciledText      string
+	form                *formState
 	filter              func(string) string
 }
 
 type sheet struct {
-	id               string
-	projectID        string
-	title            *ui.Signal[string]
-	titleSource      titleSource
-	state            *ui.Signal[windowState]
-	unread           *ui.Signal[int]
-	sessionKey       host.SessionKey
-	boundary         capabilityBoundary
-	boundaryChanged  *ui.Signal[bool]
-	boundaryDiff     []string
-	wokeFromArchive  bool
-	probeOnly        bool
-	reopening        bool
+	id                string
+	projectID         string
+	title             *ui.Signal[string]
+	titleSource       titleSource
+	state             *ui.Signal[windowState]
+	unread            *ui.Signal[int]
+	sessionKey        host.SessionKey
+	boundary          capabilityBoundary
+	boundaryChanged   *ui.Signal[bool]
+	boundaryDiff      []string
+	wokeFromArchive   bool
+	probeOnly         bool
+	reopening         bool
 	mgr               *host.Manager
 	ctrl              *host.SessionControl
 	archiveHook       func(host.ArchiveReason) (bool, error)
@@ -357,44 +359,46 @@ type sheet struct {
 	streamUnread      bool
 	archiveSaveFailed bool
 	lastActiveAt      time.Time
-	archivedAt       time.Time
-	archiveReason    host.ArchiveReason
-	archivedBindings []host.BindingSummary
-	filteredEnvKeys  []string
-	archivedHistory  []host.TurnRecord
-	win              *window.Window
-	snapshot         *ui.Signal[*snapshot]
-	historical       *ui.Signal[*row]
-	redact           func(string) string
-	backend          console.WindowBackend
-	release          func()
-	model            *ui.Signal[string]
-	modelRevision    *ui.Signal[int]
-	ai               *ui.Signal[bool]
-	alternate        *editor.Buffer
-	otherHistory     []string
-	otherPos         int
-	otherSaved       string
-	project          string
-	cwd              *ui.Signal[string]
-	lastEnd          *agent.TurnEndEvent
-	answerDisplayed  bool
-	comment          bool
-	waiting          *ui.Signal[*interaction]
-	stream           *row
-	editors          map[*editor.Buffer]*editor.State
-	live             *ui.Signal[bool]
-	list             *ui.ListElement[*row, int]
-	rows             *ui.Signal[[]*row]
-	draft            *editor.Buffer
-	field            ui.Element
-	history          []string
-	pos              int
-	saved            string
-	run              *ui.Signal[*execution]
-	number           int
-	generation       *ui.Signal[int]
-	ended            *ui.Signal[bool]
+	archivedAt        time.Time
+	archiveReason     host.ArchiveReason
+	archivedBindings  []host.BindingSummary
+	filteredEnvKeys   []string
+	archivedHistory   []host.TurnRecord
+	win               *window.Window
+	snapshot          *ui.Signal[*snapshot]
+	historical        *ui.Signal[*row]
+	redact            func(string) string
+	backend           console.WindowBackend
+	release           func()
+	model             *ui.Signal[string]
+	modelRevision     *ui.Signal[int]
+	ai                *ui.Signal[bool]
+	alternate         *editor.Buffer
+	otherHistory      []string
+	otherPos          int
+	otherSaved        string
+	project           string
+	cwd               *ui.Signal[string]
+	lastEnd           *agent.TurnEndEvent
+	answerDisplayed   bool
+	comment           bool
+	waiting           *ui.Signal[*interaction]
+	forms             map[string]*formState
+	pendingFollowups  *ui.Signal[[]string]
+	stream            *row
+	editors           map[*editor.Buffer]*editor.State
+	live              *ui.Signal[bool]
+	list              *ui.ListElement[*row, int]
+	rows              *ui.Signal[[]*row]
+	draft             *editor.Buffer
+	field             ui.Element
+	history           []string
+	pos               int
+	saved             string
+	run               *ui.Signal[*execution]
+	number            int
+	generation        *ui.Signal[int]
+	ended             *ui.Signal[bool]
 }
 
 func editorLanguageJS() *editor.Language {
@@ -414,32 +418,34 @@ func newSheetShell(id string, proj *projectRecord, title string, src titleSource
 		src = titleDefault
 	}
 	return &sheet{
-		id:              id,
-		projectID:       projID,
-		project:         dir,
-		title:           ui.NewSignal(title),
-		titleSource:     src,
-		state:           ui.NewSignal(st),
-		unread:          ui.NewSignal(0),
-		boundary:        boundary,
-		boundaryChanged: ui.NewSignal(false),
-		recovery:        ui.NewSignalFunc[*archiveRecoveryState](nil, nil),
-		editors:         make(map[*editor.Buffer]*editor.State),
-		live:            ui.NewSignal(st == stateHot),
-		model:           ui.NewSignal(""),
-		modelRevision:   ui.NewSignal(0),
-		ai:              ui.NewSignal(false),
-		waiting:         ui.NewSignal[*interaction](nil),
-		alternate:       editor.NewBuffer(""),
-		cwd:             ui.NewSignal(dir),
-		snapshot:        ui.NewSignal[*snapshot](nil),
-		historical:      ui.NewSignal[*row](nil),
-		rows:            ui.NewSignalFunc([]*row{}, nil),
-		draft:           editor.NewBuffer(""),
-		run:             ui.NewSignal[*execution](nil),
-		generation:      ui.NewSignal(1),
-		ended:           ui.NewSignal(st == stateClosed),
-		lastActiveAt:    time.Now(),
+		id:               id,
+		projectID:        projID,
+		project:          dir,
+		title:            ui.NewSignal(title),
+		titleSource:      src,
+		state:            ui.NewSignal(st),
+		unread:           ui.NewSignal(0),
+		boundary:         boundary,
+		boundaryChanged:  ui.NewSignal(false),
+		recovery:         ui.NewSignalFunc[*archiveRecoveryState](nil, nil),
+		editors:          make(map[*editor.Buffer]*editor.State),
+		live:             ui.NewSignal(st == stateHot),
+		model:            ui.NewSignal(""),
+		modelRevision:    ui.NewSignal(0),
+		ai:               ui.NewSignal(false),
+		waiting:          ui.NewSignal[*interaction](nil),
+		forms:            map[string]*formState{},
+		pendingFollowups: ui.NewSignalFunc([]string(nil), slices.Equal),
+		alternate:        editor.NewBuffer(""),
+		cwd:              ui.NewSignal(dir),
+		snapshot:         ui.NewSignal[*snapshot](nil),
+		historical:       ui.NewSignal[*row](nil),
+		rows:             ui.NewSignalFunc([]*row{}, nil),
+		draft:            editor.NewBuffer(""),
+		run:              ui.NewSignal[*execution](nil),
+		generation:       ui.NewSignal(1),
+		ended:            ui.NewSignal(st == stateClosed),
+		lastActiveAt:     time.Now(),
 	}
 }
 
@@ -752,7 +758,9 @@ func (a *workspace) submit(s *sheet) {
 	s.draft.Reset("")
 	// Replace the live prompt with immutable input before starting the worker.
 	rs := s.rows.Peek()
-	s.rows.Set(rs[: len(rs)-1 : len(rs)-1])
+	if len(rs) > 0 && rs[len(rs)-1].kind == "prompt" {
+		s.rows.Set(rs[: len(rs)-1 : len(rs)-1])
+	}
 	if s.ai.Peek() {
 		s.append("question", "user", text)
 	} else {
@@ -888,6 +896,8 @@ func (a *workspace) submit(s *sheet) {
 			}
 			if out.Exit {
 				s.state.Set(stateClosed)
+			} else {
+				a.flushPendingFollowups(s)
 			}
 			a.persistState()
 		})
@@ -1149,6 +1159,18 @@ func (s *sheet) consume(ev console.WindowEvent) {
 func (s *sheet) beforeBusy(r *row) {
 	rows := s.rows.Peek()
 	if len(rows) > 0 && rows[len(rows)-1].kind == "busy" {
+		tail := rows[len(rows)-1]
+		s.rows.Set(append(rows[:len(rows)-1:len(rows)-1], r, tail))
+	} else {
+		s.rows.Set(append(rows, r))
+	}
+}
+
+// beforeTail keeps trailing active rows (busy indicator or active prompt) at
+// the end when asynchronous show_view or settled form rows arrive.
+func (s *sheet) beforeTail(r *row) {
+	rows := s.rows.Peek()
+	if len(rows) > 0 && (rows[len(rows)-1].kind == "busy" || rows[len(rows)-1].kind == "prompt") {
 		tail := rows[len(rows)-1]
 		s.rows.Set(append(rows[:len(rows)-1:len(rows)-1], r, tail))
 	} else {

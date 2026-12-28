@@ -53,6 +53,7 @@ type HostBridge struct {
 	mountedHasDoro   bool
 	mountedDoroName  string
 	mountedHasSave   bool
+	mountedHasView   bool
 	activeCatalog    windowCatalog
 }
 
@@ -157,6 +158,7 @@ func (b *HostBridge) attachWindow(w *Window) error {
 		wantDoroName = w.doro.Name()
 	}
 	wantHasSave := w.cfg.SaveFileFunc != nil
+	wantHasView := w.cfg.ViewHost != nil
 
 	b.mu.Lock()
 	sess := b.sess
@@ -170,9 +172,9 @@ func (b *HostBridge) attachWindow(w *Window) error {
 	}
 	alreadyBootstrapped := b.bootstrappedSess == sess
 	if alreadyBootstrapped {
-		if b.mountedHasDoro != wantHasDoro || b.mountedDoroName != wantDoroName || b.mountedHasSave != wantHasSave {
+		if b.mountedHasDoro != wantHasDoro || b.mountedDoroName != wantDoroName || b.mountedHasSave != wantHasSave || b.mountedHasView != wantHasView {
 			b.mu.Unlock()
-			return fmt.Errorf("%w: re-attaching to a live VM requires matching doro/save configuration (reset the host session to change mounted globals)", mode.ErrInvalidArgument)
+			return fmt.Errorf("%w: re-attaching to a live VM requires matching doro/save/view configuration (reset the host session to change mounted globals)", mode.ErrInvalidArgument)
 		}
 		b.win = w
 		b.mu.Unlock()
@@ -196,6 +198,7 @@ func (b *HostBridge) attachWindow(w *Window) error {
 		b.mountedHasDoro = wantHasDoro
 		b.mountedDoroName = wantDoroName
 		b.mountedHasSave = wantHasSave
+		b.mountedHasView = wantHasView
 	}
 	b.mu.Unlock()
 	return nil
@@ -311,6 +314,22 @@ func (b *HostBridge) dynamicWindowModuleExports(owner *statusVM) map[string]any 
 	}
 	if w, err := b.activeWindow(); err == nil && w.doro != nil {
 		exports["doro"] = b.dynamicDoroExports(w.doro.Name())
+	}
+	if w, err := b.activeWindow(); err == nil && w.cfg.ViewHost != nil {
+		exports["show_view"] = mode.NewSyncFunc("show_view", func(ctx context.Context, args []any) (any, error) {
+			cur, err := b.activeWindow()
+			if err != nil {
+				return nil, err
+			}
+			return cur.showViewJS(ctx, args)
+		})
+		exports["ask_view"] = mode.NewFunc("ask_view", func(ctx context.Context, args []any) (any, error) {
+			cur, err := b.activeWindow()
+			if err != nil {
+				return nil, err
+			}
+			return cur.askViewJS(ctx, args)
+		})
 	}
 	return exports
 }

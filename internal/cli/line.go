@@ -970,19 +970,6 @@ func loadHistoryFile(path string) ([]llm.Message, error) {
 	return msgs, nil
 }
 
-// loadHistoryFileForProtocol loads history and filters protocol-private
-// ProviderPayload blocks and thinking signatures for targetProto. Same-protocol
-// payloads are preserved; cross-protocol payloads (or all private payloads when
-// targetProto is unknown/auto) are stripped while preserving portable text,
-// tool calls, tool results, and readable thinking text.
-func loadHistoryFileForProtocol(path string, targetProto llm.Protocol) ([]llm.Message, error) {
-	msgs, err := loadHistoryFile(path)
-	if err != nil || len(msgs) == 0 {
-		return msgs, err
-	}
-	return llm.FilterMessagesForProtocol(msgs, targetProto), nil
-}
-
 func saveHistoryFile(path string, msgs []llm.Message) error {
 	dir := filepath.Dir(path)
 	if dir != "" && dir != "." {

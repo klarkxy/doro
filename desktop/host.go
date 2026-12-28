@@ -12,6 +12,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"github.com/klarkxy/doro/desktop/internal/deepview"
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/cli"
 	"github.com/klarkxy/doro/internal/console"
@@ -153,6 +154,11 @@ func standalone(a *workspace, p *sheet) error {
 	if key.Name == "" {
 		key = host.SessionKey{Namespace: p.boundary.namespace(), Name: p.id}
 	}
+	ask := make(chan *window.Prompt)
+	askViews := make(chan *window.ViewPrompt)
+	release := make(chan struct{})
+	done := make(chan struct{})
+
 	bridge := window.NewHostBridgeWithConfig(window.HostBridgeConfig{
 		Key:        key,
 		HumanActor: "user",
@@ -174,6 +180,8 @@ func standalone(a *workspace, p *sheet) error {
 	ctrl := mgr.SessionControl(key)
 	w, err := window.New(window.Config{
 		WorkDir:            workDir,
+		UserAsker:          window.PromptAsker(ask),
+		ViewHost:           a.makeViewHost(p, askViews),
 		HostBridge:         bridge,
 		HostSessionControl: ctrl,
 	})
@@ -193,9 +201,24 @@ func standalone(a *workspace, p *sheet) error {
 	if acq.PreviousArchive != nil {
 		p.captureArchiveRecord(acq.PreviousArchive, acq.Session.History)
 	}
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-release:
+				return
+			case req := <-ask:
+				a.ask(p, req)
+			case req := <-askViews:
+				a.askView(p, req)
+			}
+		}
+	}()
 	p.release = sync.OnceFunc(func() {
+		close(release)
 		_ = w.Close()
 		_ = mgr.Close()
+		<-done
 	})
 	p.archiveHook = func(reason host.ArchiveReason) (bool, error) {
 		snap, err := mgr.Archive(context.Background(), key, reason)
@@ -265,6 +288,7 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 		release := make(chan struct{})
 		done := make(chan struct{})
 		ask := make(chan *window.Prompt)
+		askViews := make(chan *window.ViewPrompt)
 		archiveCh := make(chan archiveCall)
 		closeCh := make(chan closeCall)
 		var hostMgr *host.Manager
@@ -281,6 +305,7 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 		})
 		app.Frontend = &cli.WindowFrontend{
 			Ask:            window.PromptAsker(ask),
+			View:           a.makeViewHost(p, askViews),
 			SessionKey:     key,
 			ArchiveStore:   a.archiveStore,
 			PrimaryWorkDir: primaryOverride,
@@ -358,6 +383,8 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 						return nil
 					case req := <-ask:
 						a.ask(p, req)
+					case req := <-askViews:
+						a.askView(p, req)
 					}
 				}
 			},
@@ -462,25 +489,87 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 	}
 }
 
+func (a *workspace) makeViewHost(p *sheet, askViews chan<- *window.ViewPrompt) window.ViewHost {
+	return window.PromptViewHost(func(_ context.Context, req window.ViewRequest) (any, error) {
+		card, err := deepview.ParseValue(req.Title, req.View)
+		if err != nil {
+			return nil, errors.New("show_view: invalid or unsupported Deep View specification")
+		}
+		if card.Interactive || len(card.InputNodes()) > 0 {
+			return nil, errors.New("show_view: display-only views cannot include form inputs, options, or submit; use ask_view")
+		}
+		var redact func(string) string
+		if p.win != nil {
+			redact = p.win.DisplayRedactor()
+		}
+		if !card.Visible(redact) {
+			return nil, errors.New("show_view: view contains redacted content")
+		}
+		if !a.closed.Load() && a.c != nil {
+			a.c.Post(func() {
+				if a.closed.Load() || p.ended.Peek() {
+					return
+				}
+				v := newCard(card, "")
+				v.redact = redact
+				p.number++
+				p.beforeTail(&row{
+					id:      p.number,
+					kind:    "view",
+					caption: "视图",
+					text:    v.safe(card.AccessibleText()),
+					card:    v,
+					filter:  redact,
+				})
+				if p.list != nil && p.list.AtEnd() {
+					p.list.ScrollToEnd()
+				}
+			})
+		}
+		return map[string]any{
+			"id":    req.RequestID,
+			"title": card.Title,
+			"shown": true,
+		}, nil
+	}, askViews)
+}
+
 type interaction struct {
-	reply    *ui.Signal[string]
-	asJS     *ui.Signal[bool]
-	question *window.Prompt
-	confirm  *agent.PermissionRequest
-	detail   string
-	inputs   string
-	field    ui.Element
-	done     <-chan struct{}
-	decision chan bool
-	once     sync.Once
+	reply      *ui.Signal[string]
+	asJS       *ui.Signal[bool]
+	question   *window.Prompt
+	viewPrompt *window.ViewPrompt
+	formCard   *deepview.Card
+	formRedact func(string) string
+	confirm    *agent.PermissionRequest
+	detail     string
+	inputs     string
+	field      ui.Element
+	done       <-chan struct{}
+	decision   chan bool
+	once       sync.Once
+}
+
+func (v *interaction) rejectOnDrop() {
+	if v == nil {
+		return
+	}
+	if v.viewPrompt != nil {
+		v.viewPrompt.Cancel(v.viewPrompt.Request.Submission, window.ErrViewCancelled)
+	}
+	if v.confirm != nil {
+		v.decide(false)
+	}
 }
 
 func (a *workspace) present(p *sheet, v *interaction) {
-	if a.closed.Load() {
+	if a.closed.Load() || a.c == nil {
+		v.rejectOnDrop()
 		return
 	}
 	a.c.Post(func() {
 		if a.closed.Load() || p.run.Peek() == nil {
+			v.rejectOnDrop()
 			return
 		}
 		select {
@@ -500,7 +589,7 @@ func (a *workspace) present(p *sheet, v *interaction) {
 }
 
 func (a *workspace) dismiss(p *sheet, v *interaction) {
-	if a.closed.Load() {
+	if a.closed.Load() || a.c == nil {
 		return
 	}
 	a.c.Post(func() {
@@ -509,10 +598,56 @@ func (a *workspace) dismiss(p *sheet, v *interaction) {
 		}
 	})
 }
+
 func (a *workspace) ask(p *sheet, q *window.Prompt) {
 	v := &interaction{question: q, done: q.Done()}
 	a.present(p, v)
 	go func() { <-v.done; a.dismiss(p, v) }()
+}
+
+func (a *workspace) askView(p *sheet, q *window.ViewPrompt) {
+	card, err := deepview.ParseValue(q.Request.Title, q.Request.View)
+	if err != nil || !card.Interactive {
+		q.Cancel(q.Request.Submission, errors.New("ask_view requires a valid interactive card with options or submit"))
+		return
+	}
+	var redact func(string) string
+	if p.win != nil {
+		redact = p.win.DisplayRedactor()
+	}
+	if !card.Visible(redact) {
+		q.Cancel(q.Request.Submission, errors.New("ask_view contains redacted content"))
+		return
+	}
+	v := &interaction{
+		viewPrompt: q,
+		formCard:   card,
+		formRedact: redact,
+		done:       q.Done(),
+	}
+	a.present(p, v)
+	go func() {
+		<-v.done
+		a.settleView(p, v)
+	}()
+}
+
+func (a *workspace) settleView(p *sheet, v *interaction) {
+	if a.closed.Load() || a.c == nil {
+		return
+	}
+	a.c.Post(func() {
+		if a.closed.Load() {
+			return
+		}
+		if v.viewPrompt != nil && v.formCard != nil {
+			st := p.formStateFor(v.viewPrompt.Request.RequestID, v.formCard, v.formRedact)
+			st.settleClosed(p, v.viewPrompt.Err())
+		}
+		if p.waiting.Peek() == v {
+			p.waiting.Set(nil)
+		}
+	})
 }
 
 func (a *workspace) permission(ctx context.Context, p *sheet, req agent.PermissionRequest) (agent.PermissionReply, error) {
@@ -572,6 +707,22 @@ func (v *interaction) answer(text string, asJS bool) bool {
 	return v.question.Reply(v.question.Request.Submission, reply)
 }
 
+// submitView delivers a validated structured object through the dedicated
+// ViewPrompt channel. It can never authorize a PermissionRequest.
+func (v *interaction) submitView(answer any) bool {
+	if v == nil || v.viewPrompt == nil {
+		return false
+	}
+	return v.viewPrompt.Reply(v.viewPrompt.Request.Submission, answer)
+}
+
+func (v *interaction) cancelView() bool {
+	if v == nil || v.viewPrompt == nil {
+		return false
+	}
+	return v.viewPrompt.Cancel(v.viewPrompt.Request.Submission, window.ErrViewCancelled)
+}
+
 func (p *sheet) selectModel(name string) error {
 	if p.state.Peek() != stateHot || p.win == nil || p.run.Peek() != nil || p.ended.Peek() {
 		return errors.New("请等当前执行结束后再切换模型")
@@ -587,6 +738,7 @@ func (p *sheet) selectModel(name string) error {
 	p.modelRevision.Update(func(n int) int { return n + 1 })
 	return nil
 }
+
 func (p *sheet) setEffort(e llm.ReasoningEffort) error {
 	if p.state.Peek() != stateHot || p.win == nil || p.run.Peek() != nil || p.ended.Peek() {
 		return errors.New("请等当前执行结束后再调整推理强度")

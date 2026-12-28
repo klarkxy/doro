@@ -86,7 +86,7 @@ average = Metric("日均访问", mean(visit), "次")
 trend = Chart("bar", ["周一","周二","周三","周四","周五"], [Series("访问",visit)], "次")
 ```
 
-支持 JSON 的 title / view 结构及部分 deepui-lang 声明。支持 Stack、Row、Text、Callout、Badge、Metric、Table、Col、Chart、Series，图表支持 bar、line 和 area。公式支持有限数字的四则运算、余数、幂、sum、mean、avg、min、max、abs、round、ceil、floor 和 sqrt。名称只引用同一围栏的声明，不读取窗口变量。解析器只检查语法树和已列出的运算，不执行脚本。每张视图限制为 32 KiB、40 个组件、6 层嵌套、50 行、8 列、48 个分类和 6 组系列。
+支持 JSON 的 title / view 结构及部分 deepui-lang 声明。展示卡片支持 Stack、Row、Tabs、Text、Callout、Badge、Metric、Progress、Table、Col、Chart、Series，图表支持 bar、line 和 area；交互表单通过共享窗口的 `show_view` / `ask_view` 支持 Choice、Input、Number、Slider、Toggle、Options 与 Submit。公式支持有限数字的四则运算、余数、幂、sum、mean、avg、min、max、abs、round、ceil、floor 和 sqrt。名称只引用同一围栏的声明，不读取窗口变量。解析器只检查语法树和已列出的运算，不执行脚本。每张视图限制为 32 KiB、64 个组件、8 层嵌套（根节点深度为 0）、50 行、8 列、48 个分类和 6 组系列。
 
 设置本机 Magpie 测试模型后可运行 `go test -count=1 -v -run '^TestLocalMagpieChart$' .`。仅允许内置示例中的一行绘图表达式，未配置模型时跳过。
 

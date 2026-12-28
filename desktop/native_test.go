@@ -281,7 +281,7 @@ func TestPanelRegistration(t *testing.T) {
 		t.Fatal(err)
 	}
 	remove()
-	if len(a.panels.Peek()) != 1 {
+	if len(a.panels.Peek()) != 2 {
 		t.Fatal("stale removal")
 	}
 }
@@ -504,7 +504,7 @@ func TestRecursivePanelRemoval(t *testing.T) {
 	tt.Frame()
 	removeA()
 	tt.Frame()
-	if len(app.panels.Peek()) != 0 {
+	if len(app.panels.Peek()) != 1 {
 		t.Fatal("cleanup resurrected a panel")
 	}
 }

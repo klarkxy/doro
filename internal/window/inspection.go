@@ -1,9 +1,9 @@
 package window
 
 import (
-	"bytes"
 	"encoding/json"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -65,9 +65,7 @@ func (w *Window) Inspect() (Inspection, error) {
 		}
 		slot := Variable{Name: v.Name, Type: v.TypeSummary, Const: v.IsConst, Unavailable: v.UnarchivedReason}
 		if v.Restorable {
-			dec := json.NewDecoder(bytes.NewReader(v.ValueJSON))
-			dec.UseNumber()
-			if dec.Decode(&slot.Value) != nil || !c.visibleValue(slot.Value) {
+			if json.Unmarshal(v.ValueJSON, &slot.Value) != nil || !c.visibleValue(slot.Value) {
 				slot.Value = nil
 				slot.Unavailable = "hidden"
 			}
@@ -94,8 +92,8 @@ func (c windowCatalog) visibleValue(value any) bool {
 	switch v := value.(type) {
 	case string:
 		return c.visibleText(v)
-	case json.Number:
-		return c.visibleText(v.String())
+	case float64:
+		return c.visibleText(strconv.FormatFloat(v, 'g', -1, 64))
 	case map[string]any:
 		for k, x := range v {
 			if !c.visibleText(k) || !c.visibleValue(x) {
@@ -162,7 +160,9 @@ func (w *Window) describe(i *Inspection, c windowCatalog) {
 	}
 	if w.doro != nil {
 		add("", "doro", "当前 Agent")
-		for _, key := range []string{"ask", "status", "set", "compact", "forget"} {
+		add("doro", "ask", "await doro.ask(question)")
+		add("doro", "set", "doro.set({model})")
+		for _, key := range []string{"status", "compact", "forget"} {
 			add("doro", key, "doro."+key+"()")
 		}
 	}
@@ -194,7 +194,7 @@ func (w *Window) describe(i *Inspection, c windowCatalog) {
 			continue
 		}
 		if len(w.cfg.Presets) > 0 {
-			add("", m.Name, "require("+m.Name+")")
+			add("", m.Name, "require("+strconv.Quote(m.Name)+")")
 		}
 		names := make([]string, 0, len(mod.Exports))
 		for k := range mod.Exports {

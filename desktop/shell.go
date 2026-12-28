@@ -125,6 +125,7 @@ func (a *workspace) view() {
 	once(ui.KeyB, a.toggleLeft)
 	once(ui.KeyN, a.openWindow)
 	once(ui.KeyI, a.showDetails)
+	once(ui.KeyJ, a.openInspector)
 	ui.Shortcut(ui.Cmd, ui.KeyEnd, a.bottom)
 	once(ui.KeyC, func() { a.active().stop() })
 	ui.Shortcut(0, ui.KeyEscape, func() {
@@ -313,7 +314,7 @@ func (a *workspace) details() {
 		})
 		ui.Divider()
 		ui.Text("快捷键").Style(muted, s.FontSize(12))
-		for _, pair := range [][2]string{{"运行", "Ctrl + Enter"}, {"换行", "Shift + Enter"}, {"停止", "Ctrl + C"}, {"历史", "↑  ↓"}, {"新建窗口", "Ctrl + N"}, {"项目导航", "Ctrl + B"}, {"窗口详情", "Ctrl + I"}} {
+		for _, pair := range [][2]string{{"运行", "Ctrl + Enter"}, {"换行", "Shift + Enter"}, {"停止", "Ctrl + C"}, {"历史", "↑  ↓"}, {"新建窗口", "Ctrl + N"}, {"项目导航", "Ctrl + B"}, {"窗口详情", "Ctrl + I"}, {"变量与结果", "Ctrl + J"}} {
 			ui.Row().Children(func() { ui.Text(pair[0]); ui.Spacer(); ui.Text(pair[1]).Style(muted, s.Font(mono), s.FontSize(12)) })
 		}
 	})

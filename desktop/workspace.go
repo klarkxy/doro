@@ -28,6 +28,7 @@ type workspace struct {
 	open                        openWindow
 	panels                      *ui.Signal[[]*panel]
 	panel                       *ui.Signal[*panel]
+	variables                   *panel
 	dir, path                   string
 	c                           *ui.Context
 	current                     *ui.Signal[string]
@@ -99,6 +100,10 @@ func workspaceWith(dir, path string, open openWindow) (*workspace, error) {
 		font: ui.NewSignal(l.Font), zoom: ui.NewSignal(l.Zoom),
 		drawer: ui.NewSignal(false), inspector: ui.NewSignal(false), errorText: ui.NewSignal(""), picker: ui.NewSignal(false),
 	}
+	a.variables = &panel{id: "doro.variables", title: "变量与结果", glyph: "braces", render: a.inspectorView}
+	if _, err := a.registerPanel(a.variables); err != nil {
+		return nil, err
+	}
 	if err := a.addSheet(); err != nil {
 		return nil, err
 	}
@@ -119,6 +124,7 @@ type sheet struct {
 	id              string
 	title           *ui.Signal[string]
 	win             *window.Window
+	snapshot        *ui.Signal[*snapshot]
 	backend         console.WindowBackend
 	release         func()
 	model           *ui.Signal[string]
@@ -174,6 +180,7 @@ func (a *workspace) addSheet() error {
 	}
 	s.cwd = ui.NewSignal(s.project)
 	s.win.Renderer().LockColorOff()
+	s.snapshot = ui.NewSignal(takeSnapshot(s.win))
 	if s.ai.Peek() {
 		s.alternate.SetLanguage(editor.LanguageFor("prompt.js"))
 	} else {
@@ -330,6 +337,10 @@ func (a *workspace) submit(s *sheet) {
 			return nil
 		}
 		out, err := s.backend.Submit(ctx, console.SubmitRequest{Code: code, Classification: cls}, emit)
+		var captured *snapshot
+		if !out.SessionClosed && !out.ResetPending && !out.Exit && !a.closed.Load() {
+			captured = takeSnapshot(s.win)
+		}
 		resolved.Store(true)
 		close(finished)
 		interrupts.Wait()
@@ -346,6 +357,10 @@ func (a *workspace) submit(s *sheet) {
 			if a.closed.Load() || s.run.Peek() != e {
 				return
 			}
+			if out.SessionClosed || out.Exit || out.ResetPending {
+				captured = nil
+			}
+			s.snapshot.Set(captured)
 			s.finish(out, err)
 		})
 	}()

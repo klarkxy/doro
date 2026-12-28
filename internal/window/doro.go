@@ -1005,57 +1005,6 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 	pendingAct := r.win.pendingActionForSession(sess)
 	valueBound := res.HasResult && !res.IsUndefined && !res.SessionClosed && res.Error == nil && err == nil && res.TurnSeq > 0 && pendingAct == ""
 
-	toolErr := agent.ToolErrorFromMode(res.Error)
-	if toolErr == nil && err != nil {
-		toolErr = &agent.ToolError{
-			Status:  string(res.Status),
-			Message: err.Error(),
-		}
-	}
-
-	turn := PublicTurn{
-		BackgroundWarnings: agent.BackgroundWarningsFrom(res),
-
-		TurnSeq:        seq,
-		VMSeq:          res.TurnSeq,
-		Actor:          r.actor,
-		FloorDepth:     r.floorDepth,
-		Code:           req.Code,
-		IsHuman:        false,
-		Status:         res.Status,
-		HasResult:      res.HasResult,
-		Result:         res.Value,
-		ValueAvailable: valueBound,
-		IsNull:         res.IsNull,
-		IsUndefined:    res.IsUndefined,
-		Preview:        res.Preview,
-		Truncated:      res.Truncated,
-		Logs:           res.Logs,
-		LogsTruncated:  res.LogsTruncated,
-		LogsDropped:    res.LogsDropped,
-		Error:          toolErr,
-		Notice:         res.AppendSourceNotice(""),
-	}
-	if toolErr != nil {
-		turn.ErrorMessage = toolErr.Message
-	}
-	seq = r.win.record.Append(turn)
-
-	r.mu.Lock()
-	if r.callTurnSeq == nil {
-		r.callTurnSeq = make(map[string]int64)
-	}
-	if r.callVMSeq == nil {
-		r.callVMSeq = make(map[string]int64)
-	}
-	if r.callValBound == nil {
-		r.callValBound = make(map[string]bool)
-	}
-	r.callTurnSeq[req.CallID] = seq
-	r.callVMSeq[req.CallID] = res.TurnSeq
-	r.callValBound[req.CallID] = valueBound
-	r.mu.Unlock()
-
 	turnIndex := res.TurnSeq
 	vmGen := r.win.currentVMGeneration()
 	sessClosed := res.SessionClosed || sess.Closed()
@@ -1074,11 +1023,60 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 	}
 
 	out := agent.ExecResultFromMode(res, vmGen, sessClosed)
+	if out.Error == nil && err != nil {
+		out.Error = &agent.ToolError{
+			Status:  string(res.Status),
+			Message: err.Error(),
+		}
+	}
+
+	turn := PublicTurn{
+		BackgroundWarnings: out.BackgroundWarnings,
+
+		TurnSeq:        seq,
+		VMSeq:          res.TurnSeq,
+		Actor:          r.actor,
+		FloorDepth:     r.floorDepth,
+		Code:           req.Code,
+		IsHuman:        false,
+		Status:         res.Status,
+		HasResult:      res.HasResult,
+		Result:         res.Value,
+		ValueAvailable: valueBound,
+		IsNull:         res.IsNull,
+		IsUndefined:    res.IsUndefined,
+		Preview:        res.Preview,
+		Truncated:      res.Truncated,
+		Logs:           res.Logs,
+		LogsTruncated:  res.LogsTruncated,
+		LogsDropped:    res.LogsDropped,
+		Error:          out.Error,
+		Notice:         res.AppendSourceNotice(""),
+	}
+	if out.Error != nil {
+		turn.ErrorMessage = out.Error.Message
+	}
+	seq = r.win.record.Append(turn)
+
+	r.mu.Lock()
+	if r.callTurnSeq == nil {
+		r.callTurnSeq = make(map[string]int64)
+	}
+	if r.callVMSeq == nil {
+		r.callVMSeq = make(map[string]int64)
+	}
+	if r.callValBound == nil {
+		r.callValBound = make(map[string]bool)
+	}
+	r.callTurnSeq[req.CallID] = seq
+	r.callVMSeq[req.CallID] = res.TurnSeq
+	r.callValBound[req.CallID] = valueBound
+	r.mu.Unlock()
+
 	out.Index = turnIndex
 	out.BackgroundWarnings = r.win.record.toolWarnings(seq)
 	out.SessionRebuilt = sessRebuilt
 	out.Notice = notice
-	out.Error = toolErr
 	out.ApplySourceWarnings(res)
 	return out, err
 }

@@ -124,7 +124,7 @@ func (r *hostSessionRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 			},
 		}
 		if debuglog.Enabled && r.debugRec != nil {
-			r.recordExec(start, req, out, errors.New(notice))
+			agent.RecordExecution(r.debugRec, start, req, out, errors.New(notice))
 		}
 		return out, nil
 	}
@@ -167,12 +167,8 @@ func (r *hostSessionRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 
 	out.ApplySourceWarnings(res)
 	if debuglog.Enabled && r.debugRec != nil {
-		r.recordExec(start, req, out, err)
+		agent.RecordExecution(r.debugRec, start, req, out, err)
 	}
 
 	return out, err
-}
-
-func (r *hostSessionRunner) recordExec(start time.Time, req agent.ExecRequest, out agent.ExecResult, execErr error) {
-	agent.RecordExecution(r.debugRec, start, req, out, execErr)
 }

@@ -21,11 +21,14 @@ import (
 
 // Explicit v0.1 safety limits for read-only right-sidebar previews.
 const (
-	MaxPreviewBytes = 512 * 1024 // 512 KiB
-	MaxTableRows    = 200
-	MaxTableCols    = 24
-	MaxDirEntries   = 200
-	MaxHexBytes     = 32
+	MaxPreviewBytes  = 512 * 1024 // 512 KiB file read limit
+	MaxRenderLines   = 400        // bounded UI line widgets for code/text previews
+	MaxRenderBytes   = 32 * 1024  // bounded UI characters for code/text previews
+	MaxTableRows     = 200
+	MaxTableCols     = 24
+	MaxDirEntries    = 200
+	MaxDirScanWindow = 600 // bound raw readdir entries scanned per refresh to stay UI-responsive
+	MaxHexBytes      = 32
 )
 
 // Kind identifies how the desktop host renders a validated read-only preview.
@@ -48,7 +51,9 @@ const (
 	Fresh Freshness = iota
 	Changed
 	Deleted
+	PermissionDenied
 	Unauthorized
+	Unreadable
 )
 
 // TableData holds bounded tabular data extracted from CSV, TSV, or JSON arrays.
@@ -65,6 +70,7 @@ type BinaryMeta struct {
 	MIME       string
 	SHA256Head string
 	HexPrefix  string
+	Redacted   bool
 }
 
 // DirEntry describes one authorized child file or folder inside the workspace.
@@ -78,21 +84,25 @@ type DirEntry struct {
 
 // Document is an immutable, redacted read-only preview snapshot of a workspace file or execution result.
 type Document struct {
-	ID         string
-	Kind       Kind
-	Title      string
-	RelPath    string
-	FullPath   string
-	Language   string
-	Size       int64
-	ModTime    time.Time
-	Text       string
-	Notice     string
-	ParseError string
-	Table      *TableData
-	Binary     *BinaryMeta
-	Generation int   // non-zero for KindResult tied to a VM generation
-	Turn       int64 // non-zero for KindResult
+	ID            string
+	Kind          Kind
+	Title         string
+	RelPath       string // redacted display path
+	RawRelPath    string // original relative path for authorized refresh
+	RootDir       string // canonical authorized workspace root bound at load time
+	FullPath      string // canonical resolved path bound at load time
+	Language      string
+	Size          int64
+	ModTime       time.Time
+	Text          string // bounded & redacted text ready for UI rendering
+	TotalLines    int
+	TruncatedText bool
+	Notice        string
+	ParseError    string
+	Table         *TableData
+	Binary        *BinaryMeta
+	Generation    int   // non-zero for KindResult tied to a VM generation
+	Turn          int64 // non-zero for KindResult
 }
 
 // DirListing holds one bounded directory listing inside the authorized workspace.
@@ -103,7 +113,8 @@ type DirListing struct {
 }
 
 // ListDir enumerates entries inside relDir under rootDir while strictly filtering out
-// any symlink or junction target that escapes the authorized workspace root.
+// any symlink or junction target that escapes the authorized workspace root and bounding
+// scan volume so very large directories never block the UI.
 func ListDir(rootDir, relDir string) (*DirListing, error) {
 	resolved, relSlash, err := ResolveWithinWorkspace(rootDir, relDir)
 	if err != nil {
@@ -111,20 +122,28 @@ func ListDir(rootDir, relDir string) (*DirListing, error) {
 	}
 	info, err := os.Stat(resolved)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, &Error{Kind: ErrNotFound, Path: relDir, Cause: err, Message: "目录不存在。"}
-		}
-		return nil, &Error{Kind: ErrInvalidRoot, Path: relDir, Cause: err, Message: "无法读取目录：" + err.Error()}
+		return nil, mapFSError(err, relDir)
 	}
 	if !info.IsDir() {
 		return nil, &Error{Kind: ErrInvalidRoot, Path: relDir, Message: "指定路径不是目录。"}
 	}
-	rawEntries, err := os.ReadDir(resolved)
+	dirFile, err := os.Open(resolved)
 	if err != nil {
-		return nil, &Error{Kind: ErrInvalidRoot, Path: relDir, Cause: err, Message: "读取目录失败：" + err.Error()}
+		return nil, mapFSError(err, relDir)
+	}
+	defer dirFile.Close()
+
+	rawEntries, readErr := dirFile.ReadDir(MaxDirScanWindow + 1)
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return nil, mapFSError(readErr, relDir)
 	}
 
 	out := &DirListing{RelDir: relSlash}
+	if len(rawEntries) > MaxDirScanWindow {
+		rawEntries = rawEntries[:MaxDirScanWindow]
+		out.Truncated = true
+	}
+
 	for _, de := range rawEntries {
 		name := de.Name()
 		if name == ".git" {
@@ -172,18 +191,19 @@ func ListDir(rootDir, relDir string) (*DirListing, error) {
 }
 
 // LoadFile reads and formats a workspace-contained file safely without executing scripts or commands.
-// All displayed text fields are filtered through redact when provided.
+// All displayed text fields (including binary hex summaries) are guarded by redact when provided.
 func LoadFile(rootDir, target string, redact func(string) string) (*Document, error) {
-	resolved, relSlash, err := ResolveWithinWorkspace(rootDir, target)
+	realRoot, err := ResolveWorkspaceRoot(rootDir)
+	if err != nil {
+		return nil, err
+	}
+	resolved, relSlash, err := ResolveWithinWorkspace(realRoot, target)
 	if err != nil {
 		return nil, err
 	}
 	info, err := os.Stat(resolved)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, &Error{Kind: ErrNotFound, Path: relSlash, Cause: err, Message: fmt.Sprintf("找不到文件：%s", applyRedact(redact, relSlash))}
-		}
-		return nil, &Error{Kind: ErrNotFound, Path: relSlash, Cause: err, Message: "无法访问文件：" + applyRedact(redact, err.Error())}
+		return nil, mapFSErrorRedacted(err, relSlash, redact)
 	}
 	if info.IsDir() {
 		return nil, &Error{Kind: ErrIsDirectory, Path: relSlash, Message: fmt.Sprintf("%s 是目录，请选择目录内的具体文件。", applyRedact(redact, relSlash))}
@@ -203,13 +223,13 @@ func LoadFile(rootDir, target string, redact func(string) string) (*Document, er
 
 	f, err := os.Open(resolved)
 	if err != nil {
-		return nil, &Error{Kind: ErrNotFound, Path: relSlash, Cause: err, Message: "无法打开文件：" + applyRedact(redact, err.Error())}
+		return nil, mapFSErrorRedacted(err, relSlash, redact)
 	}
 	defer f.Close()
 
 	data, err := io.ReadAll(io.LimitReader(f, MaxPreviewBytes+1))
 	if err != nil {
-		return nil, &Error{Kind: ErrNotFound, Path: relSlash, Cause: err, Message: "读取文件失败：" + applyRedact(redact, err.Error())}
+		return nil, mapFSErrorRedacted(err, relSlash, redact)
 	}
 	if int64(len(data)) > MaxPreviewBytes {
 		return nil, &Error{
@@ -222,23 +242,32 @@ func LoadFile(rootDir, target string, redact func(string) string) (*Document, er
 	}
 
 	doc := &Document{
-		ID:       "file:" + relSlash,
-		Title:    applyRedact(redact, filepath.Base(relSlash)),
-		RelPath:  applyRedact(redact, relSlash),
-		FullPath: resolved,
-		Size:     int64(len(data)),
-		ModTime:  info.ModTime(),
+		ID:         "file:" + realRoot + "::" + relSlash,
+		Title:      applyRedact(redact, filepath.Base(relSlash)),
+		RelPath:    applyRedact(redact, relSlash),
+		RawRelPath: relSlash,
+		RootDir:    realRoot,
+		FullPath:   resolved,
+		Size:       int64(len(data)),
+		ModTime:    info.ModTime(),
 	}
 
 	if isBinary(data) {
 		sum := sha256.Sum256(data)
-		headLen := min(len(data), MaxHexBytes)
 		doc.Kind = KindBinary
 		doc.Notice = "检测到二进制文件：仅展示安全元信息，不渲染原始内容。"
+		hexSummary := formatHexPreview(data[:min(len(data), MaxHexBytes)])
+		redactedBinary := false
+		// Never expose reversible hex bytes if the file content matches any registered secret.
+		if redact != nil && redact(string(data)) != string(data) {
+			hexSummary = "（包含受保护内容，已隐藏字节摘要）"
+			redactedBinary = true
+		}
 		doc.Binary = &BinaryMeta{
 			MIME:       http.DetectContentType(data[:min(len(data), 512)]),
 			SHA256Head: hex.EncodeToString(sum[:8]),
-			HexPrefix:  formatHexPreview(data[:headLen]),
+			HexPrefix:  hexSummary,
+			Redacted:   redactedBinary,
 		}
 		return doc, nil
 	}
@@ -255,12 +284,12 @@ func LoadFile(rootDir, target string, redact func(string) string) (*Document, er
 		if doc.Language == "htm" {
 			doc.Language = "html"
 		}
-		doc.Text = redactedText
+		setClippedText(doc, redactedText)
 		doc.Notice = "安全边界：v0.1 不启用 WebView2 且不执行 HTML/SVG 脚本，仅展示只读源码（隔离画布在后续阶段验收）。"
 	case ".csv", ".tsv":
 		doc.Kind = KindTable
 		doc.Language = strings.TrimPrefix(ext, ".")
-		doc.Text = redactedText
+		setClippedText(doc, redactedText)
 		delim := ','
 		if ext == ".tsv" {
 			delim = '\t'
@@ -273,16 +302,18 @@ func LoadFile(rootDir, target string, redact func(string) string) (*Document, er
 		}
 	case ".json":
 		doc.Language = "json"
-		var parsed any
-		if err := json.Unmarshal([]byte(rawText), &parsed); err != nil {
+		parsed, err := decodeJSONStrict(rawText)
+		if err != nil {
 			doc.Kind = KindCode
-			doc.Text = redactedText
+			setClippedText(doc, redactedText)
 			doc.ParseError = applyRedact(redact, "JSON 解析失败："+err.Error())
 		} else {
-			if pretty, err := json.MarshalIndent(parsed, "", "  "); err == nil {
-				doc.Text = applyRedact(redact, string(pretty))
+			// Indent original JSON bytes directly so large integers and precision are preserved verbatim.
+			var pretty bytes.Buffer
+			if err := json.Indent(&pretty, []byte(rawText), "", "  "); err == nil {
+				setClippedText(doc, applyRedact(redact, pretty.String()))
 			} else {
-				doc.Text = redactedText
+				setClippedText(doc, redactedText)
 			}
 			if tbl := jsonToTable(parsed, redact); tbl != nil {
 				doc.Kind = KindTable
@@ -294,7 +325,7 @@ func LoadFile(rootDir, target string, redact func(string) string) (*Document, er
 	case ".md", ".markdown":
 		doc.Kind = KindMarkdown
 		doc.Language = "markdown"
-		doc.Text = redactedText
+		setClippedText(doc, redactedText)
 	default:
 		if lang := languageForExt(ext); lang != "" {
 			doc.Kind = KindCode
@@ -303,7 +334,7 @@ func LoadFile(rootDir, target string, redact func(string) string) (*Document, er
 			doc.Kind = KindText
 			doc.Language = "text"
 		}
-		doc.Text = redactedText
+		setClippedText(doc, redactedText)
 	}
 
 	return doc, nil
@@ -312,31 +343,42 @@ func LoadFile(rootDir, target string, redact func(string) string) (*Document, er
 // FromResult constructs a read-only preview document for a pinned execution result (_n).
 func FromResult(name, text string, generation int, turn int64, redact func(string) string) *Document {
 	clean := applyRedact(redact, normalizeLineEndings(text))
-	return &Document{
+	doc := &Document{
 		ID:         fmt.Sprintf("result:%d:%d:%s", generation, turn, name),
 		Kind:       KindResult,
 		Title:      "执行结果 " + name,
 		RelPath:    name,
 		Language:   "text",
 		Size:       int64(len(clean)),
-		Text:       clean,
 		Generation: generation,
 		Turn:       turn,
 	}
+	setClippedText(doc, clean)
+	return doc
 }
 
-// CheckFreshness inspects whether the source file behind doc has changed or disappeared on disk.
+// CheckFreshness inspects whether the source file behind doc has changed, lost permission, or disappeared on disk.
 func CheckFreshness(rootDir string, doc *Document) Freshness {
 	if doc == nil || doc.Kind == KindResult || doc.FullPath == "" {
 		return Fresh
 	}
-	resolved, _, err := ResolveWithinWorkspace(rootDir, doc.FullPath)
+	checkRoot := doc.RootDir
+	if checkRoot == "" {
+		checkRoot = rootDir
+	}
+	resolved, _, err := ResolveWithinWorkspace(checkRoot, doc.FullPath)
 	if err != nil {
 		return Unauthorized
 	}
 	info, err := os.Stat(resolved)
 	if err != nil {
-		return Deleted
+		if errors.Is(err, os.ErrNotExist) {
+			return Deleted
+		}
+		if errors.Is(err, os.ErrPermission) {
+			return PermissionDenied
+		}
+		return Unreadable
 	}
 	if !info.Mode().IsRegular() {
 		return Unauthorized
@@ -349,8 +391,8 @@ func CheckFreshness(rootDir string, doc *Document) Freshness {
 
 // FormatErrorDraft builds a safe, editable AI draft prompt describing a preview or parse error.
 // It never submits automatically and always redacts sensitive tokens.
-func FormatErrorDraft(path, errMsg string, redact func(string) string) string {
-	p := applyRedact(redact, strings.TrimSpace(path))
+func FormatErrorDraft(targetPath, errMsg string, redact func(string) string) string {
+	p := applyRedact(redact, strings.TrimSpace(targetPath))
 	msg := applyRedact(redact, strings.TrimSpace(errMsg))
 	if p != "" {
 		return fmt.Sprintf("预览文件 `%s` 时遇到问题：%s\n请帮我排查原因并给出修改建议。", p, msg)
@@ -370,6 +412,54 @@ func FormatBytes(n int64) string {
 	}
 }
 
+func setClippedText(doc *Document, text string) {
+	if text == "" {
+		doc.Text = ""
+		doc.TotalLines = 0
+		doc.TruncatedText = false
+		return
+	}
+	lines := strings.Split(text, "\n")
+	doc.TotalLines = len(lines)
+	truncated := false
+	if len(lines) > MaxRenderLines {
+		lines = lines[:MaxRenderLines]
+		truncated = true
+	}
+	clipped := strings.Join(lines, "\n")
+	if len(clipped) > MaxRenderBytes {
+		clipped = clipUTF8Bytes(clipped, MaxRenderBytes)
+		truncated = true
+	}
+	doc.Text = clipped
+	doc.TruncatedText = truncated
+}
+
+func clipUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+func decodeJSONStrict(rawText string) (any, error) {
+	dec := json.NewDecoder(strings.NewReader(rawText))
+	dec.UseNumber()
+	var parsed any
+	if err := dec.Decode(&parsed); err != nil {
+		return nil, err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, errors.New("JSON 内容末尾存在多余数据")
+	}
+	return parsed, nil
+}
+
 func parseDelimitedTable(text string, delim rune, redact func(string) string) (*TableData, error) {
 	r := csv.NewReader(strings.NewReader(text))
 	r.Comma = delim
@@ -382,22 +472,32 @@ func parseDelimitedTable(text string, delim rune, redact func(string) string) (*
 		return nil, errors.New("表格为空，未检测到数据行。")
 	}
 
-	rawCols := records[0]
+	// Determine full column width across header and data rows so wide data rows never silently vanish.
+	maxCols := len(records[0])
+	for _, rec := range records[1:] {
+		if len(rec) > maxCols {
+			maxCols = len(rec)
+		}
+	}
+	if maxCols == 0 {
+		return nil, errors.New("表格缺少列标题。")
+	}
 	truncCols := false
-	if len(rawCols) > MaxTableCols {
-		rawCols = rawCols[:MaxTableCols]
+	if maxCols > MaxTableCols {
+		maxCols = MaxTableCols
 		truncCols = true
 	}
-	cols := make([]string, len(rawCols))
-	for i, c := range rawCols {
-		title := strings.TrimSpace(applyRedact(redact, c))
+
+	cols := make([]string, maxCols)
+	for i := range maxCols {
+		var title string
+		if i < len(records[0]) {
+			title = strings.TrimSpace(applyRedact(redact, records[0][i]))
+		}
 		if title == "" {
 			title = fmt.Sprintf("列 %d", i+1)
 		}
 		cols[i] = title
-	}
-	if len(cols) == 0 {
-		return nil, errors.New("表格缺少列标题。")
 	}
 
 	dataRows := records[1:]
@@ -431,7 +531,6 @@ func jsonToTable(v any, redact func(string) string) *TableData {
 	if !ok || len(arr) == 0 {
 		return nil
 	}
-	// Convert JSON array of objects into a bounded table.
 	colSet := map[string]bool{}
 	var cols []string
 	for _, elem := range arr[:min(len(arr), MaxTableRows)] {
@@ -487,6 +586,8 @@ func jsonToTable(v any, redact func(string) string) *TableData {
 			switch tv := val.(type) {
 			case string:
 				row[j] = applyRedact(redact, tv)
+			case json.Number:
+				row[j] = applyRedact(redact, tv.String())
 			case float64, bool:
 				row[j] = applyRedact(redact, fmt.Sprint(tv))
 			default:
@@ -509,11 +610,12 @@ func isBinary(data []byte) bool {
 	if len(data) == 0 {
 		return false
 	}
-	sample := data[:min(len(data), 8192)]
-	if bytes.IndexByte(sample, 0) >= 0 {
+	if bytes.IndexByte(data, 0) >= 0 {
 		return true
 	}
-	return !utf8.Valid(sample)
+	// data is bounded to MaxPreviewBytes (512 KiB), so checking the full slice avoids
+	// splitting multi-byte UTF-8 sequences at an arbitrary sample boundary.
+	return !utf8.Valid(data)
 }
 
 func formatHexPreview(data []byte) string {
@@ -539,6 +641,22 @@ func applyRedact(redact func(string) string, s string) string {
 		return s
 	}
 	return redact(s)
+}
+
+func mapFSError(err error, target string) error {
+	return mapFSErrorRedacted(err, target, nil)
+}
+
+func mapFSErrorRedacted(err error, target string, redact func(string) string) error {
+	safeTarget := applyRedact(redact, target)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return &Error{Kind: ErrNotFound, Path: safeTarget, Cause: err, Message: fmt.Sprintf("找不到文件或目录：%s", safeTarget)}
+	case errors.Is(err, os.ErrPermission):
+		return &Error{Kind: ErrPermissionDenied, Path: safeTarget, Cause: err, Message: fmt.Sprintf("无权读取 %s：操作系统拒绝访问。", safeTarget)}
+	default:
+		return &Error{Kind: ErrIO, Path: safeTarget, Cause: err, Message: "读取失败：" + applyRedact(redact, err.Error())}
+	}
 }
 
 func languageForExt(ext string) string {

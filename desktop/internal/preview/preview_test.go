@@ -162,3 +162,50 @@ func TestFreshnessDetectionAndDraftFormatting(t *testing.T) {
 		t.Fatalf("bad error draft: %q", draft)
 	}
 }
+
+func TestBinarySecretRedactionJSONPrecisionUTF8BoundaryAndWideCSV(t *testing.T) {
+	ws := t.TempDir()
+	redact := strings.NewReplacer("TOP_SECRET_99", "[REDACTED]").Replace
+
+	// 1. Binary containing a registered secret must hide reversible hex bytes.
+	writeTestFile(t, filepath.Join(ws, "leak.bin"), append([]byte("TOP_SECRET_99"), 0x00, 0x01, 0x02))
+	binDoc, err := LoadFile(ws, "leak.bin", redact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if binDoc.Kind != KindBinary || binDoc.Binary == nil || !binDoc.Binary.Redacted || strings.Contains(binDoc.Binary.HexPrefix, "54 4f 50") {
+		t.Fatalf("binary hex leaked secret: %+v", binDoc.Binary)
+	}
+
+	// 2. JSON large integer (> 2^53) preserved verbatim in both source and table.
+	writeTestFile(t, filepath.Join(ws, "ids.json"), []byte(`[{"id":9007199254740993,"name":"Ada"}]`))
+	jsonDoc, err := LoadFile(ws, "ids.json", nil)
+	if err != nil || jsonDoc.Table == nil {
+		t.Fatalf("json load failed: doc=%+v err=%v", jsonDoc, err)
+	}
+	if !strings.Contains(jsonDoc.Text, "9007199254740993") || jsonDoc.Table.Rows[0][0] != "9007199254740993" {
+		t.Fatalf("JSON integer precision lost: text=%q row=%v", jsonDoc.Text, jsonDoc.Table.Rows[0])
+	}
+
+	// 3. Valid UTF-8 multibyte rune crossing byte 8192 must NOT be misclassified as binary.
+	utf8Payload := strings.Repeat("a", 8191) + "中文测试\n"
+	writeTestFile(t, filepath.Join(ws, "utf8.txt"), []byte(utf8Payload))
+	utf8Doc, err := LoadFile(ws, "utf8.txt", nil)
+	if err != nil || utf8Doc.Kind != KindText {
+		t.Fatalf("valid UTF-8 misclassified as binary: doc=%+v err=%v", utf8Doc, err)
+	}
+
+	// 4. CSV row wider than header synthesizes column titles instead of silently dropping cells.
+	writeTestFile(t, filepath.Join(ws, "wide.csv"), []byte("a,b\n1,2,extra3,extra4\n"))
+	csvDoc, err := LoadFile(ws, "wide.csv", nil)
+	if err != nil || csvDoc.Table == nil || len(csvDoc.Table.Columns) != 4 || csvDoc.Table.Rows[0][3] != "extra4" {
+		t.Fatalf("wide CSV dropped extra cells: %+v err=%v", csvDoc, err)
+	}
+
+	// 5. Large line-count file under 512 KiB is clipped to MaxRenderLines.
+	writeTestFile(t, filepath.Join(ws, "manylines.txt"), []byte(strings.Repeat("0\n", MaxRenderLines+500)))
+	manyDoc, err := LoadFile(ws, "manylines.txt", nil)
+	if err != nil || !manyDoc.TruncatedText || manyDoc.TotalLines <= MaxRenderLines {
+		t.Fatalf("expected clipped render text: truncated=%v total=%d", manyDoc.TruncatedText, manyDoc.TotalLines)
+	}
+}

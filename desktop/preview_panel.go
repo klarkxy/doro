@@ -3,7 +3,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"path"
 	"strings"
 	"time"
 
@@ -27,6 +26,14 @@ type sheetPreview struct {
 	freshness preview.Freshness
 	showRaw   *ui.Signal[bool]
 	notice    string
+
+	// Cached directory listing so unrelated preview state updates (pin, error, notice)
+	// do not repeatedly re-scan the filesystem.
+	dirCacheRoot string
+	dirCacheRel  string
+	dirListing   *preview.DirListing
+	dirErr       error
+	dirLoaded    bool
 }
 
 type previewHost struct {
@@ -37,6 +44,21 @@ type previewHost struct {
 	pinnedRemove func()
 	pinnedOwner  string // sheet.id that owns pinned doc
 	pinnedDoc    *preview.Document
+	pinnedErr    string
+}
+
+type previewRenderKey struct {
+	rev        int
+	generation int
+	live       bool
+	root       string
+}
+
+type pinnedRenderKey struct {
+	sheetID    string
+	generation int
+	live       bool
+	rev        int
 }
 
 func (a *workspace) initPreview() {
@@ -65,6 +87,22 @@ func (h *previewHost) bump() {
 	h.revision.Update(func(n int) int { return n + 1 })
 }
 
+// previewRoot returns the authorized project workspace root for sheet p, never widening
+// access if JS code temporarily calls cd("..") to change p.cwd.
+func (a *workspace) previewRoot(p *sheet) string {
+	if p != nil && strings.TrimSpace(p.project) != "" {
+		return p.project
+	}
+	return a.dir
+}
+
+func redactPreviewText(p *sheet, text string) string {
+	if p != nil && p.redact != nil {
+		return p.redact(text)
+	}
+	return text
+}
+
 func (a *workspace) previewState(p *sheet) *sheetPreview {
 	if a.preview == nil || p == nil {
 		return nil
@@ -79,6 +117,26 @@ func (a *workspace) previewState(p *sheet) *sheetPreview {
 		a.preview.states[p.id] = st
 	}
 	return st
+}
+
+func (st *sheetPreview) invalidateDirCache() {
+	st.dirLoaded = false
+	st.dirListing = nil
+	st.dirErr = nil
+}
+
+func (a *workspace) loadDirCached(p *sheet, st *sheetPreview) (*preview.DirListing, error) {
+	root := a.previewRoot(p)
+	if st.dirLoaded && st.dirCacheRoot == root && st.dirCacheRel == st.relDir {
+		return st.dirListing, st.dirErr
+	}
+	listing, err := preview.ListDir(root, st.relDir)
+	st.dirCacheRoot = root
+	st.dirCacheRel = st.relDir
+	st.dirListing = listing
+	st.dirErr = err
+	st.dirLoaded = true
+	return listing, err
 }
 
 func (a *workspace) openPreview() {
@@ -101,16 +159,13 @@ func (a *workspace) openPreviewPath(p *sheet, target string) {
 	}
 	st.notice = ""
 	st.showRaw.Set(false)
-	root := p.cwd.Peek()
+	root := a.previewRoot(p)
 	doc, err := preview.LoadFile(root, target, p.redact)
 	if err != nil {
 		st.doc = nil
 		st.freshness = preview.Fresh
-		st.errPath = target
-		st.errText = preview.HumanMessage(err)
-		if p.redact != nil {
-			st.errText = p.redact(st.errText)
-		}
+		st.errPath = redactPreviewText(p, target)
+		st.errText = redactPreviewText(p, preview.HumanMessage(err))
 		a.preview.bump()
 		return
 	}
@@ -119,6 +174,10 @@ func (a *workspace) openPreviewPath(p *sheet, target string) {
 	st.errPath = ""
 	st.freshness = preview.Fresh
 	st.inputPath.Set(doc.RelPath)
+	if a.preview.pinnedOwner == p.id && a.preview.pinnedDoc != nil && a.preview.pinnedDoc.ID == doc.ID {
+		a.preview.pinnedDoc = doc
+		a.preview.pinnedErr = ""
+	}
 	a.preview.bump()
 }
 
@@ -143,6 +202,7 @@ func (a *workspace) refreshPreview(p *sheet) {
 	if st == nil {
 		return
 	}
+	st.invalidateDirCache()
 	if st.doc == nil {
 		if target := strings.TrimSpace(st.inputPath.Peek()); target != "" {
 			a.openPreviewPath(p, target)
@@ -160,12 +220,39 @@ func (a *workspace) refreshPreview(p *sheet) {
 		a.preview.bump()
 		return
 	}
-	target := st.doc.RelPath
-	a.openPreviewPath(p, target)
-	if st.errText == "" {
-		st.notice = "已从磁盘重新加载最新内容"
-		a.preview.bump()
+	// Refresh using the exact root and raw path bound when the document was originally loaded.
+	root := st.doc.RootDir
+	if root == "" {
+		root = a.previewRoot(p)
 	}
+	target := st.doc.RawRelPath
+	if target == "" {
+		target = st.doc.FullPath
+	}
+	oldID := st.doc.ID
+	doc, err := preview.LoadFile(root, target, p.redact)
+	if err != nil {
+		errMsg := redactPreviewText(p, preview.HumanMessage(err))
+		st.doc = nil
+		st.freshness = preview.Fresh
+		st.errPath = redactPreviewText(p, target)
+		st.errText = errMsg
+		if a.preview.pinnedOwner == p.id && a.preview.pinnedDoc != nil && a.preview.pinnedDoc.ID == oldID {
+			a.preview.pinnedErr = errMsg
+		}
+		a.preview.bump()
+		return
+	}
+	st.doc = doc
+	st.errText = ""
+	st.errPath = ""
+	st.freshness = preview.Fresh
+	st.notice = "已从磁盘重新加载最新内容"
+	if a.preview.pinnedOwner == p.id && a.preview.pinnedDoc != nil && a.preview.pinnedDoc.ID == doc.ID {
+		a.preview.pinnedDoc = doc
+		a.preview.pinnedErr = ""
+	}
+	a.preview.bump()
 }
 
 func (a *workspace) clearPreview(p *sheet) {
@@ -190,6 +277,12 @@ func (a *workspace) pinActivePreview(p *sheet) {
 	if st == nil || st.doc == nil {
 		return
 	}
+	if st.doc.Kind == preview.KindResult && (!p.live.Peek() || p.generation.Peek() != st.doc.Generation) {
+		st.notice = "该执行结果已过期，无法固定。"
+		st.freshness = preview.Changed
+		a.preview.bump()
+		return
+	}
 	// Replace any existing pinned preview cleanly without leaving stale callbacks.
 	a.unpinPreview()
 	doc := st.doc
@@ -203,7 +296,7 @@ func (a *workspace) pinActivePreview(p *sheet) {
 		title: title,
 		glyph: "pin",
 		render: func() {
-			a.pinnedPreviewView(ownerID, doc)
+			a.pinnedPreviewView(ownerID)
 		},
 	}
 	remove, err := a.registerPanel(pinnedPanel)
@@ -216,6 +309,7 @@ func (a *workspace) pinActivePreview(p *sheet) {
 	a.preview.pinnedRemove = remove
 	a.preview.pinnedOwner = ownerID
 	a.preview.pinnedDoc = doc
+	a.preview.pinnedErr = ""
 	st.notice = "已固定到顶栏，中央执行位置保持不变"
 	a.preview.bump()
 }
@@ -240,10 +334,12 @@ func (a *workspace) unpinPreview() {
 	a.preview.pinned = nil
 	a.preview.pinnedOwner = ""
 	a.preview.pinnedDoc = nil
+	a.preview.pinnedErr = ""
 }
 
 // sendPreviewErrorToDraft writes preview error context into the active AI draft WITHOUT
 // auto-submitting, WITHOUT touching JS draft, and guarded against IME composition.
+// Only on explicit user error-to-draft invocation does it scroll the active prompt into view.
 func (a *workspace) sendPreviewErrorToDraft(p *sheet, targetPath, errMsg string) error {
 	if a.closed.Load() || p == nil || a.active() != p || p.run.Peek() != nil || p.ended.Peek() {
 		return errors.New("当前窗口不可编辑草稿")
@@ -251,7 +347,7 @@ func (a *workspace) sendPreviewErrorToDraft(p *sheet, targetPath, errMsg string)
 	if st := p.editors[p.draft]; st != nil && st.Composing() {
 		return errors.New("正在输入法组合中，未写入草稿")
 	}
-	if p.win.Doro() == nil {
+	if p.win == nil || p.win.Doro() == nil {
 		return errors.New("当前窗口未配置 AI 模型，未修改 JS 草稿")
 	}
 	if !p.ai.Peek() {
@@ -275,7 +371,7 @@ func (a *workspace) sendPreviewErrorToDraft(p *sheet, targetPath, errMsg string)
 	p.pos = len(p.history)
 	a.inspector.Set(false)
 	if a.c != nil {
-		a.c.Post(a.focus)
+		a.bottom()
 	}
 	return nil
 }
@@ -286,13 +382,17 @@ func (a *workspace) checkActiveFreshness(p *sheet) {
 		return
 	}
 	if st.doc.Kind == preview.KindResult {
+		next := preview.Fresh
 		if !p.live.Peek() || p.generation.Peek() != st.doc.Generation {
-			st.freshness = preview.Changed
+			next = preview.Changed
+		}
+		if next != st.freshness {
+			st.freshness = next
 			a.preview.bump()
 		}
 		return
 	}
-	next := preview.CheckFreshness(p.cwd.Peek(), st.doc)
+	next := preview.CheckFreshness(a.previewRoot(p), st.doc)
 	if next != st.freshness {
 		st.freshness = next
 		a.preview.bump()
@@ -335,13 +435,18 @@ func (a *workspace) previewPanelView() {
 			ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
 				ui.TextInput(st.inputPath).Placeholder("输入工作区相对路径，如 data.csv").Label("预览路径").Style(s.Grow(1), s.MinWidth(0))
 				action("eye", "打开预览路径", "打开", func() {
-					a.openPreviewPath(p, st.inputPath.Peek())
+					a.openPreviewPath(p, strings.TrimSpace(st.inputPath.Peek()))
 				})
 			})
 
-			ui.DynamicOn(func() string {
-				return fmt.Sprintf("%d:%d:%s", host.revision.Get(), p.generation.Get(), p.cwd.Get())
-			}, func(_ string) {
+			ui.DynamicOn(func() previewRenderKey {
+				return previewRenderKey{
+					rev:        host.revision.Get(),
+					generation: p.generation.Get(),
+					live:       p.live.Get(),
+					root:       a.previewRoot(p),
+				}
+			}, func(_ previewRenderKey) {
 				if st.notice != "" {
 					ui.Text(st.notice).Style(s.FontSize(12), s.TextColor(ink), s.Background(surface), s.Radius(6), s.Padding(8))
 				}
@@ -356,14 +461,14 @@ func (a *workspace) previewPanelView() {
 
 				ui.Divider()
 				a.previewBrowserSection(p, st)
-				a.previewRecentResultsSection(p)
 			})
+			// Subscribe directly to p.snapshot so newly executed results appear live while panel is open.
+			a.previewRecentResultsSection(p)
 		})
 	})
 }
 
-func (a *workspace) pinnedPreviewView(ownerID string, doc *preview.Document) {
-	p := a.active()
+func (a *workspace) pinnedPreviewView(ownerID string) {
 	ui.ScrollView().Style(flex, s.Padding(12), s.Gap(10)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
 			action("arrow-left", "返回预览面板", "文件预览", a.openPreview)
@@ -373,10 +478,15 @@ func (a *workspace) pinnedPreviewView(ownerID string, doc *preview.Document) {
 				a.preview.bump()
 			})
 		})
-		ui.DynamicOn(func() string {
+		ui.DynamicOn(func() pinnedRenderKey {
 			cur := a.active()
-			return fmt.Sprintf("%s:%d:%d", cur.id, cur.generation.Get(), a.preview.revision.Get())
-		}, func(_ string) {
+			return pinnedRenderKey{
+				sheetID:    cur.id,
+				generation: cur.generation.Get(),
+				live:       cur.live.Get(),
+				rev:        a.preview.revision.Get(),
+			}
+		}, func(_ pinnedRenderKey) {
 			cur := a.active()
 			if cur.id != ownerID {
 				kit.Card().Style(s.Width(s.Fill), s.Padding(10), s.Gap(4)).Children(func() {
@@ -384,9 +494,18 @@ func (a *workspace) pinnedPreviewView(ownerID string, doc *preview.Document) {
 				})
 				return
 			}
+			doc := a.preview.pinnedDoc
+			if doc == nil {
+				ui.Text("当前没有固定的预览内容。").Style(muted, s.FontSize(12))
+				return
+			}
+			if a.preview.pinnedErr != "" {
+				a.previewErrorCard(cur, doc.RelPath, a.preview.pinnedErr)
+				return
+			}
 			if doc.Kind == preview.KindResult && (!cur.live.Peek() || cur.generation.Peek() != doc.Generation) {
 				kit.Card().Style(s.Width(s.Fill), s.Padding(10), s.Gap(6)).Children(func() {
-					ui.Text("执行环境已重置，该固定结果快照已过期。").Style(s.FontSize(12), s.TextColor(ink))
+					ui.Text("执行环境已关闭或重置，该固定结果快照已过期。").Style(s.FontSize(12), s.TextColor(ink))
 					action("trash-2", "清理过期固定预览", "清理", func() {
 						a.unpinPreview()
 						a.preview.bump()
@@ -395,10 +514,7 @@ func (a *workspace) pinnedPreviewView(ownerID string, doc *preview.Document) {
 				return
 			}
 			st := a.previewState(cur)
-			if st.doc != nil && st.doc.ID == doc.ID {
-				doc = st.doc
-			}
-			a.previewDocumentCard(p, st, doc, false)
+			a.previewDocumentCard(cur, st, doc, false)
 		})
 	})
 }
@@ -422,6 +538,8 @@ func (a *workspace) previewErrorCard(p *sheet, targetPath, errMsg string) {
 }
 
 func (a *workspace) previewDocumentCard(p *sheet, st *sheetPreview, doc *preview.Document, showPin bool) {
+	resultExpired := doc.Kind == preview.KindResult && (!p.live.Peek() || p.generation.Peek() != doc.Generation)
+
 	kit.Card().Style(s.Width(s.Fill), s.Padding(11), s.Gap(8)).Children(func() {
 		kit.CardHead("file-text", doc.Title, func() {
 			kit.Chip(previewKindLabel(doc.Kind), quiet)
@@ -434,9 +552,9 @@ func (a *workspace) previewDocumentCard(p *sheet, st *sheetPreview, doc *preview
 		}
 		kit.Muted(metaLine).Style(s.FontSize(11))
 
-		// Action toolbar: pin, refresh, raw/table toggle, clear.
+		// Action toolbar: pin (disabled if result expired), refresh/raw toggle, clear.
 		ui.Row().Style(s.Gap(6), s.Wrap(true)).Children(func() {
-			if showPin {
+			if showPin && !resultExpired {
 				if a.preview.pinnedDoc != nil && a.preview.pinnedDoc.ID == doc.ID && a.preview.pinnedOwner == p.id {
 					action("pin-off", "取消固定预览", "取消固定", func() {
 						a.unpinPreview()
@@ -459,20 +577,24 @@ func (a *workspace) previewDocumentCard(p *sheet, st *sheetPreview, doc *preview
 		})
 
 		// Disk modification / VM reset staleness notice.
-		switch st.freshness {
-		case preview.Changed:
-			msg := "源文件已在磁盘修改"
-			if doc.Kind == preview.KindResult {
-				msg = "执行环境已重置，结果可能过期"
+		if resultExpired {
+			ui.Text("执行环境已关闭或重置，该结果快照已过期，请清空或重新执行。").Style(s.FontSize(12), s.TextColor(ink), s.Background(surface), s.Radius(6), s.Padding(8))
+		} else {
+			switch st.freshness {
+			case preview.Changed:
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Background(surface), s.Radius(6), s.Padding(8)).Children(func() {
+					ui.Text("源文件已在磁盘修改").Style(s.FontSize(12), s.TextColor(ink), s.Grow(1), s.MinWidth(0))
+					action("refresh-cw", "立即刷新预览", "立即刷新", func() { a.refreshPreview(p) })
+				})
+			case preview.Deleted:
+				ui.Text("源文件已从磁盘删除。").Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
+			case preview.PermissionDenied:
+				ui.Text("无权再读取该源文件（权限已变更）。").Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
+			case preview.Unauthorized:
+				ui.Text("源文件不再位于已授权工作区内。").Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
+			case preview.Unreadable:
+				ui.Text("暂时无法检查源文件状态。").Style(s.FontSize(12), muted)
 			}
-			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Background(surface), s.Radius(6), s.Padding(8)).Children(func() {
-				ui.Text(msg).Style(s.FontSize(12), s.TextColor(ink), s.Grow(1), s.MinWidth(0))
-				action("refresh-cw", "立即刷新预览", "立即刷新", func() { a.refreshPreview(p) })
-			})
-		case preview.Deleted:
-			ui.Text("源文件已从磁盘删除。").Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
-		case preview.Unauthorized:
-			ui.Text("源文件不再位于已授权工作区内。").Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
 		}
 
 		if doc.Notice != "" {
@@ -493,7 +615,13 @@ func (a *workspace) previewDocumentCard(p *sheet, st *sheetPreview, doc *preview
 			})
 		}
 
-		a.renderPreviewBody(doc, st)
+		if doc.TruncatedText && (doc.Kind != preview.KindTable || st.showRaw.Peek()) {
+			kit.Muted(fmt.Sprintf("为保持界面流畅，已展示前 %d 行 / %s（共 %d 行）。", preview.MaxRenderLines, preview.FormatBytes(preview.MaxRenderBytes), doc.TotalLines)).Style(s.FontSize(11))
+		}
+
+		if !resultExpired {
+			a.renderPreviewBody(doc, st)
+		}
 	})
 }
 
@@ -543,9 +671,15 @@ func (a *workspace) renderPreviewBody(doc *preview.Document, st *sheetPreview) {
 	case preview.KindCode, preview.KindStaticWeb:
 		renderSafeCodeBlock(doc.Title, doc.Language, doc.Text)
 	case preview.KindMarkdown, preview.KindText:
+		// Force a .txt display suffix for CrychicUI FilePreview so every text/markdown/env/no-ext
+		// file enters previewLines reliably and never takes the image or metadata-only branch.
+		displayName := doc.Title
+		if !strings.HasSuffix(strings.ToLower(displayName), ".txt") && !strings.HasSuffix(strings.ToLower(displayName), ".md") {
+			displayName += ".txt"
+		}
 		item := files.FileItem{
 			ID:       doc.ID,
-			Name:     safeNonImageName(doc.Title),
+			Name:     displayName,
 			Size:     doc.Size,
 			Modified: doc.ModTime,
 		}
@@ -576,41 +710,34 @@ func renderSafeCodeBlock(title, lang, body string) {
 	}).Style(s.Width(s.Fill))
 }
 
-// safeNonImageName guarantees files.FilePreview never takes the image branch without a bitmap.
-func safeNonImageName(name string) string {
-	if strings.TrimSpace(name) == "" {
-		return "preview.txt"
-	}
-	switch strings.ToLower(path.Ext(name)) {
-	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg", ".avif":
-		return name + ".txt"
-	default:
-		return name
-	}
-}
-
 func (a *workspace) previewBrowserSection(p *sheet, st *sheetPreview) {
 	ui.Text("工作区文件").Style(s.FontWeight(s.Semibold), s.FontSize(13))
-	parts := []string{"工作区"}
+	rawParts := []string{"工作区"}
+	displayParts := []string{"工作区"}
 	if st.relDir != "" && st.relDir != "." {
-		parts = append(parts, strings.Split(st.relDir, "/")...)
+		segs := strings.Split(st.relDir, "/")
+		rawParts = append(rawParts, segs...)
+		for _, seg := range segs {
+			displayParts = append(displayParts, redactPreviewText(p, seg))
+		}
 	}
-	at := ui.NewSignal(len(parts) - 1)
-	ui.Watch(at.Get, func(_, idx int) {
+	at := ui.NewSignal(len(rawParts) - 1)
+	ui.Watch(at.Get, func(idx, _ int) {
 		nextDir := "."
-		if idx > 0 && idx < len(parts) {
-			nextDir = strings.Join(parts[1:idx+1], "/")
+		if idx > 0 && idx < len(rawParts) {
+			nextDir = strings.Join(rawParts[1:idx+1], "/")
 		}
 		if nextDir != st.relDir {
 			st.relDir = nextDir
+			st.invalidateDirCache()
 			a.preview.bump()
 		}
 	})
-	files.PathBar("工作区路径", parts, at).Style(s.Width(s.Fill))
+	files.PathBar("工作区路径", displayParts, at).Style(s.Width(s.Fill))
 
-	listing, err := preview.ListDir(p.cwd.Peek(), st.relDir)
+	listing, err := a.loadDirCached(p, st)
 	if err != nil {
-		ui.Text(preview.HumanMessage(err)).Style(muted, s.FontSize(12))
+		ui.Text(redactPreviewText(p, preview.HumanMessage(err))).Style(muted, s.FontSize(12))
 		return
 	}
 	if len(listing.Entries) == 0 {
@@ -620,15 +747,18 @@ func (a *workspace) previewBrowserSection(p *sheet, st *sheetPreview) {
 	ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
 		for _, entry := range listing.Entries {
 			item := entry
+			safeName := redactPreviewText(p, item.Name)
+			safeRel := redactPreviewText(p, item.RelPath)
 			glyph := "file-text"
-			label := "预览文件 " + item.RelPath
+			label := "预览文件 " + safeRel
 			if item.Dir {
 				glyph = "folder"
-				label = "进入目录 " + item.RelPath
+				label = "进入目录 " + safeRel
 			}
-			b := kit.Press(ui.ButtonBase().Label(label).Tooltip(item.RelPath).OnClick(func() {
+			b := kit.Press(ui.ButtonBase().Label(label).Tooltip(safeRel).OnClick(func() {
 				if item.Dir {
 					st.relDir = item.RelPath
+					st.invalidateDirCache()
 					a.preview.bump()
 					return
 				}
@@ -639,7 +769,7 @@ func (a *workspace) previewBrowserSection(p *sheet, st *sheetPreview) {
 				s.Hover(s.Background(s.Palette.SurfaceHover))))
 			b.Children(func() {
 				ui.Icon(icon.Must(glyph)).Style(s.Width(14), s.Height(14), muted)
-				ui.Text(item.Name).Style(s.FontSize(12), s.Grow(1), s.MinWidth(0), s.NoWrap(true))
+				ui.Text(safeName).Style(s.FontSize(12), s.Grow(1), s.MinWidth(0), s.NoWrap(true))
 				if !item.Dir {
 					kit.Muted(preview.FormatBytes(item.Size)).Style(s.FontSize(11), s.NoWrap(true))
 				}
@@ -652,25 +782,30 @@ func (a *workspace) previewBrowserSection(p *sheet, st *sheetPreview) {
 }
 
 func (a *workspace) previewRecentResultsSection(p *sheet) {
-	snap := p.snapshot.Get()
-	if snap == nil || len(snap.Results) == 0 {
-		return
-	}
-	ui.Divider()
-	ui.Text("固定最近结果").Style(s.FontWeight(s.Semibold), s.FontSize(13))
-	for _, res := range snap.Results[:min(len(snap.Results), 8)] {
-		item := res
-		b := kit.Press(ui.ButtonBase().KeepFocus().Label("预览结果 "+item.Name).OnClick(func() {
-			a.openPreviewResult(p, item.Name, item.Description, snap.VM.Generation, item.Turn)
-		}).Style(
-			s.Width(s.Fill), s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8),
-			s.Radius(6), s.Padding(6, 8), s.Background(surface),
-			s.Hover(s.Background(s.Palette.SurfaceHover))))
-		b.Children(func() {
-			ui.Text(item.Name).Style(s.TextColor(pink), s.Font(mono), s.FontSize(12))
-			ui.Text(item.Description).Style(s.Grow(1), s.MinWidth(0), s.NoWrap(true), s.FontSize(12))
-		})
-	}
+	ui.DynamicOn(p.snapshot.Get, func(snap *snapshot) {
+		if snap == nil || len(snap.Results) == 0 {
+			return
+		}
+		ui.Divider()
+		ui.Text("固定最近结果").Style(s.FontWeight(s.Semibold), s.FontSize(13))
+		for _, res := range snap.Results[:min(len(snap.Results), 8)] {
+			item := res
+			desc := redactPreviewText(p, item.Description)
+			b := kit.Press(ui.ButtonBase().KeepFocus().Label("预览结果 "+item.Name).OnClick(func() {
+				if a.closed.Load() || a.active() != p || !p.live.Peek() || !p.matches(snap) {
+					return
+				}
+				a.openPreviewResult(p, item.Name, desc, snap.VM.Generation, item.Turn)
+			}).Style(
+				s.Width(s.Fill), s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8),
+				s.Radius(6), s.Padding(6, 8), s.Background(surface),
+				s.Hover(s.Background(s.Palette.SurfaceHover))))
+			b.Children(func() {
+				ui.Text(item.Name).Style(s.TextColor(pink), s.Font(mono), s.FontSize(12))
+				ui.Text(desc).Style(s.Grow(1), s.MinWidth(0), s.NoWrap(true), s.FontSize(12))
+			})
+		}
+	})
 }
 
 func previewKindLabel(k preview.Kind) string {

@@ -209,3 +209,102 @@ func TestPreviewErrorToAIDraftAndVMResetCleanup(t *testing.T) {
 		t.Fatalf("expected stale notice on pinned result after VM reset: %.800s", strings.Join(tt.Texts(), " | "))
 	}
 }
+
+func TestPreviewBreadcrumbsBrowserRedactionProjectRootAndLiveResults(t *testing.T) {
+	base := t.TempDir()
+	workDir := filepath.Join(base, "ws")
+	outside := filepath.Join(base, "outside")
+	if err := os.MkdirAll(filepath.Join(workDir, "sub", "nested"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outside, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "sub", "nested", "hello.txt"), []byte("nested-ok"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "secret-token-file.txt"), []byte("ok"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "escape.txt"), []byte("escaped"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	a, err := newWorkspace(workDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(a.close)
+	tt := ui.NewTester(a.view, 1140, 760)
+	t.Cleanup(tt.Close)
+	tt.Advance(300 * time.Millisecond)
+
+	p := a.active()
+	p.redact = strings.NewReplacer("secret-token", "[MASKED]").Replace
+
+	// 1. Open Preview panel: browser filenames must be redacted.
+	a.openPreview()
+	tt.Advance(250 * time.Millisecond)
+	joined := strings.Join(tt.Texts(), " | ")
+	if strings.Contains(joined, "secret-token") || !strings.Contains(joined, "[MASKED]-file.txt") {
+		t.Fatalf("browser leaked unredacted filename: %.800s", joined)
+	}
+
+	// 2. Navigate into nested directory and use breadcrumb PathBar to return to root.
+	if err := tt.Click("进入目录 sub"); err != nil {
+		t.Fatalf("enter sub: %v", err)
+	}
+	tt.Advance(200 * time.Millisecond)
+	if err := tt.Click("进入目录 sub/nested"); err != nil {
+		t.Fatalf("enter nested: %v", err)
+	}
+	tt.Advance(200 * time.Millisecond)
+	if !tt.HasText("hello.txt") {
+		t.Fatalf("did not stay in nested directory: %.600s", strings.Join(tt.Texts(), " | "))
+	}
+	if err := tt.Click("工作区"); err != nil {
+		t.Fatalf("click root breadcrumb: %v", err)
+	}
+	tt.Advance(200 * time.Millisecond)
+	if !tt.HasText("[MASKED]-file.txt") {
+		t.Fatalf("breadcrumb did not navigate back to root: %.600s", strings.Join(tt.Texts(), " | "))
+	}
+
+	// 3. Mutating p.cwd outside p.project must NOT widen preview access.
+	p.cwd.Set(outside)
+	a.openPreviewPath(p, filepath.Join(outside, "escape.txt"))
+	tt.Advance(200 * time.Millisecond)
+	if !tt.HasText("无权访问该路径") || tt.HasText("escaped") {
+		t.Fatalf("mutable cwd widened preview containment: %.600s", strings.Join(tt.Texts(), " | "))
+	}
+
+	// 4. Running new JS while preview panel is open updates recent results list live;
+	// HardInterrupt immediately invalidates pinned result even without generation increment.
+	a.previewState(p).errText = ""
+	a.preview.bump()
+	tt.Click("关闭详情")
+	tt.Advance(150 * time.Millisecond)
+	a.openPreview()
+	tt.Advance(150 * time.Millisecond)
+	a.focus()
+	runLine(t, tt, p, "21 * 2")
+	tt.Advance(200 * time.Millisecond)
+	if !tt.HasText("预览结果 _1") {
+		t.Fatalf("recent results list did not update live: %.800s", strings.Join(tt.Texts(), " | "))
+	}
+	if err := tt.Click("预览结果 _1"); err != nil {
+		t.Fatalf("click live result: %v", err)
+	}
+	tt.Advance(150 * time.Millisecond)
+	a.pinActivePreview(p)
+	a.openPanel(a.preview.pinned)
+	tt.Advance(150 * time.Millisecond)
+	if err := p.win.HardInterrupt(); err != nil {
+		t.Fatal(err)
+	}
+	p.refreshStatus()
+	tt.Advance(200 * time.Millisecond)
+	if !tt.HasText("已过期") {
+		t.Fatalf("HardInterrupt did not revoke pinned result: %.800s", strings.Join(tt.Texts(), " | "))
+	}
+}

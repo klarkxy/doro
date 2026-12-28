@@ -13,10 +13,12 @@ import (
 var (
 	ErrInvalidRoot      = errors.New("invalid workspace root")
 	ErrUnauthorizedPath = errors.New("path outside authorized workspace")
+	ErrPermissionDenied = errors.New("permission denied")
 	ErrNotFound         = errors.New("file not found")
 	ErrNotRegularFile   = errors.New("non-regular file rejected")
 	ErrIsDirectory      = errors.New("target is a directory")
 	ErrOversized        = errors.New("file exceeds preview size limit")
+	ErrIO               = errors.New("file read error")
 )
 
 const maxLinkHops = 40
@@ -63,6 +65,8 @@ func HumanMessage(err error) string {
 	switch {
 	case errors.Is(err, ErrUnauthorizedPath):
 		return "无权访问该路径：仅允许预览当前已授权工作区内的文件。"
+	case errors.Is(err, ErrPermissionDenied):
+		return "无权读取该文件：操作系统拒绝了访问权限。"
 	case errors.Is(err, ErrOversized):
 		return fmt.Sprintf("文件超过预览上限（最大 %s），请缩小范围或使用代码读取片段。", FormatBytes(MaxPreviewBytes))
 	case errors.Is(err, ErrNotFound):
@@ -99,26 +103,25 @@ func ResolveWorkspaceRoot(rootDir string) (string, error) {
 }
 
 // ResolveWithinWorkspace resolves target (relative to rootDir or an absolute path inside rootDir)
-// and enforces strict realpath containment, rejecting "..", absolute/drive/UNC escapes, symlinks,
-// and Windows NTFS directory junctions that resolve outside the authorized workspace root.
-// Returns the canonical resolved path and its workspace-relative slash path.
+// without stripping meaningful filename whitespace, enforcing strict realpath containment and
+// rejecting "..", absolute/drive/UNC escapes, symlinks, and Windows NTFS directory junctions
+// that resolve outside the authorized workspace root.
 func ResolveWithinWorkspace(rootDir, target string) (resolvedPath, relSlash string, err error) {
 	realRoot, err := ResolveWorkspaceRoot(rootDir)
 	if err != nil {
 		return "", "", err
 	}
-	raw := strings.TrimSpace(target)
-	if raw == "" || raw == "." || raw == "./" {
+	if target == "" || target == "." || target == "./" {
 		return realRoot, ".", nil
 	}
-	if strings.ContainsRune(raw, '\x00') {
+	if strings.ContainsRune(target, '\x00') {
 		return "", "", &Error{Kind: ErrUnauthorizedPath, Path: target, Message: "路径包含非法空字符，已拒绝访问。"}
 	}
 
 	var relClean string
-	if isAbsoluteOrDrivePath(raw) {
+	if isAbsoluteOrDrivePath(target) {
 		// Allow absolute paths ONLY if they resolve strictly inside realRoot.
-		candidate := raw
+		candidate := target
 		if evaled, evalErr := filepath.EvalSymlinks(candidate); evalErr == nil {
 			candidate = evaled
 		} else {
@@ -141,7 +144,7 @@ func ResolveWithinWorkspace(rootDir, target string) (resolvedPath, relSlash stri
 		}
 		relClean = filepath.ToSlash(rel)
 	} else {
-		norm := raw
+		norm := target
 		if filepath.Separator == '\\' {
 			norm = strings.ReplaceAll(norm, "\\", "/")
 		}

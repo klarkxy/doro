@@ -413,10 +413,10 @@ func (r *Runtime) safeOwnPropNames(vm *moejs.Runtime, obj *moejs.Object, limit i
 }
 
 func (r *Runtime) safeOwnPropKeys(vm *moejs.Runtime, obj *moejs.Object, limit int) ([]ownPropKey, int, bool) {
-	return r.readOwnPropKeys(vm, obj, limit, true)
+	return r.readOwnPropKeys(vm, obj, limit, true, nil)
 }
 
-func (r *Runtime) readOwnPropKeys(vm *moejs.Runtime, obj *moejs.Object, limit int, forHelp bool) ([]ownPropKey, int, bool) {
+func (r *Runtime) readOwnPropKeys(vm *moejs.Runtime, obj *moejs.Object, limit int, forHelp bool, budget *snapshotConvertState) ([]ownPropKey, int, bool) {
 	if obj == nil || isJSProxy(obj) {
 		return nil, 0, false
 	}
@@ -443,6 +443,9 @@ func (r *Runtime) readOwnPropKeys(vm *moejs.Runtime, obj *moejs.Object, limit in
 		}
 	}
 	keys := obj.OwnPropertyKeys()
+	if budget != nil && budget.live && !budget.chargeKeys(len(keys)) {
+		return nil, 0, false
+	}
 	outCap := len(keys)
 	if limit > 0 && outCap > limit {
 		outCap = limit

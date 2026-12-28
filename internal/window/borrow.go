@@ -363,7 +363,9 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		if res.ResultRef != "" {
 			return map[string]any{askSentinelTurnVar: res.ResultRef}, nil
 		}
-		return res.Value, nil
+		// No result slot could be committed. The serialized display value
+		// can be partial or redacted and cannot replace the actual JS value.
+		return nil, fmt.Errorf("user.ask: could not bind the reply in the current VM")
 	})
 	// The asking JS must finish aborting before its try/catch can see a
 	// rejection. Release the user floor first: the tool cannot finish while

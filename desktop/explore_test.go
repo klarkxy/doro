@@ -186,6 +186,9 @@ func TestCompletionIgnoresAmbiguousContexts(t *testing.T) {
 			t.Errorf("%q: unexpected %v", before, got)
 		}
 	}
+	if _, got := completions(&view, "// note\nproc"); len(got) == 0 {
+		t.Fatal("lost ordinary completion after comment")
+	}
 	if _, got := completionsAt(&view, `proc\u0065ss`, 4); len(got) != 0 {
 		t.Fatal("offered candidate before escaped suffix")
 	}

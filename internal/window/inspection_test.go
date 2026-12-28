@@ -211,13 +211,13 @@ func TestLiveSamplesAreDetachedAndNotArchives(t *testing.T) {
 	}
 }
 func TestInspectionHonorsHolesRedactionAndOverwrite(t *testing.T) {
-	redactor := strings.NewReplacer("badge\\x1b", "***")
+	redactor := strings.NewReplacer("badge\\x1b", "***", "profile.privateToken", "***")
 	w, err := New(Config{ModeOptions: mode.Options{Redact: redactor.Replace}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer w.Close()
-	for _, code := range []string{`let reads=0;const sparse=[,null];const escaped={v:"badge\u001b"};42`, `globalThis._1=99;Object.defineProperty(globalThis,"_2",{value:"mine"});12`} {
+	for _, code := range []string{`let reads=0;const sparse=[,null];const escaped={v:"badge\u001b"}; const profile={privateToken:42};42`, `globalThis._1=99;Object.defineProperty(globalThis,"_2",{value:"mine"});12`} {
 		if _, err := w.Submit(t.Context(), console.SubmitRequest{Code: code}, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -234,7 +234,7 @@ func TestInspectionHonorsHolesRedactionAndOverwrite(t *testing.T) {
 		t.Fatal("failed numbered binding was recorded as available")
 	}
 	for _, v := range snap.Variables {
-		if v.Name == "escaped" && (v.Value != nil || v.Sample != nil) {
+		if (v.Name == "escaped" || v.Name == "profile") && (v.Value != nil || v.Sample != nil) {
 			t.Fatal("escaped secret disclosed")
 		}
 		if v.Name == "sparse" && fmt.Sprint(v.Sample) != "[[Empty] <nil>]" {

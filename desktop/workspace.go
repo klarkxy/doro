@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -454,8 +455,16 @@ func (r *row) display(p *sheet) string {
 	if r.closedText != "" && p.ended.Get() {
 		return r.closedText
 	}
-	if r.expired(p) && r.archived != "" {
-		return r.archived
+	if r.archived != "" {
+		if r.expired(p) {
+			return r.archived
+		}
+		if p.run.Get() == nil {
+			view := p.snapshot.Get()
+			if view == nil || !slices.ContainsFunc(view.Results, func(ref window.ResultReference) bool { return ref.Turn == r.turn && ref.Name == r.caption }) {
+				return r.archived
+			}
+		}
 	}
 	return r.text
 }
@@ -510,7 +519,7 @@ func (s *sheet) endStream() {
 // Apply the originating VM's policy after formatting, before retaining
 // any presentation string for the transcript, inspector or clipboard.
 func (s *sheet) resultText(text string) string {
-	text = console.StripANSI(text)
+	text = strings.ReplaceAll(console.StripANSI(text), "\x1b", "\\x1b")
 	if s.redact != nil {
 		return s.redact(text)
 	}

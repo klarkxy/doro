@@ -98,7 +98,7 @@ func (w *Window) Inspect(ctx context.Context) (Inspection, error) {
 		}
 		if len(raw) > 0 {
 			var value any
-			if !c.visibleText(string(raw)) || json.Unmarshal(raw, &value) != nil || !c.visibleValue(value) {
+			if !c.visibleText(string(raw)) || json.Unmarshal(raw, &value) != nil || !c.visibleValue(v.Name, value) {
 				slot.Unavailable = "hidden"
 			} else if v.Restorable {
 				slot.Value = value
@@ -114,8 +114,14 @@ func (w *Window) Inspect(ctx context.Context) (Inspection, error) {
 		if !c.visibleText(item.Name) {
 			continue
 		}
-		if !c.visibleText(item.Description) {
+		if len(item.Description) > 8192 || !c.visibleText(item.Description) {
 			item.Description = ""
+		} else {
+			line, _, _ := strings.Cut(item.Description, "\n")
+			if len(line) > 240 {
+				line = strings.ToValidUTF8(line[:240], "") + "…"
+			}
+			item.Description = strings.Clone(line)
 		}
 		result.Results = append(result.Results, item)
 	}
@@ -141,12 +147,9 @@ func (p *PublicRecord) liveResults(vmID string, history []string) []ResultRefere
 			continue
 		}
 		t := p.turns[p.bySeq[ref.seq]]
-		line, _, _ := strings.Cut(t.FoldedResult, "\n")
-		if len(line) > 240 {
-			line = strings.ToValidUTF8(line[:240], "") + "…"
-		}
+		line := strings.ReplaceAll(t.FoldedResult, "\x1b", "\\x1b")
 		name := "_" + strconv.FormatInt(t.VMSeq, 10)
-		lines[name] = ResultReference{Name: name, Description: strings.Clone(line), Turn: t.TurnSeq}
+		lines[name] = ResultReference{Name: name, Description: line, Turn: t.TurnSeq}
 	}
 	var out []ResultReference
 	for i := len(history) - 1; i >= 0 && len(out) < 24; i-- {
@@ -160,9 +163,12 @@ func (p *PublicRecord) liveResults(vmID string, history []string) []ResultRefere
 func (c windowCatalog) visibleText(text string) bool {
 	return c.redact == nil || c.redact(text) == text
 }
-func (c windowCatalog) visibleValue(value any) bool {
+func (c windowCatalog) visibleValue(path string, value any) bool {
 	if c.redact == nil {
 		return true
+	}
+	if len(path) > 2048 || !c.visibleText(path) {
+		return false
 	}
 	switch v := value.(type) {
 	case string:
@@ -173,13 +179,13 @@ func (c windowCatalog) visibleValue(value any) bool {
 		return err == nil && c.visibleText(string(encoded)) && c.visibleText(strconv.FormatFloat(v, 'f', -1, 64)) && c.visibleText(strconv.FormatFloat(v, 'g', -1, 64))
 	case map[string]any:
 		for k, x := range v {
-			if !c.visibleText(k) || !c.visibleText(strconv.Quote(k)) || !c.visibleValue(x) {
+			if !c.visibleText(k) || !c.visibleText(strconv.Quote(k)) || !c.visibleValue(path+"."+k, x) {
 				return false
 			}
 		}
 	case []any:
-		for _, x := range v {
-			if !c.visibleValue(x) {
+		for j, x := range v {
+			if !c.visibleValue(path+"["+strconv.Itoa(j)+"]", x) {
 				return false
 			}
 		}
@@ -280,7 +286,9 @@ func (w *Window) describe(i *Inspection, c windowCatalog, live mode.LiveSnapshot
 			continue
 		}
 		seen[m.Name] = true
-		i.Modules = append(i.Modules, m.Name)
+		if _, mounted := globals["require"]; mounted && c.visibleText("require") {
+			i.Modules = append(i.Modules, m.Name)
+		}
 		methods, bound := globals[m.Name]
 		if !bound {
 			continue

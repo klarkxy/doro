@@ -25,8 +25,9 @@ import (
 // window. The callback must not use the window after returning. As with the
 // terminal, host policy and credentials are resolved before invoking Run.
 type WindowFrontend struct {
-	Ask window.UserAsker
-	Run func(context.Context, *window.Window, console.WindowBackend) error
+	Ask  window.UserAsker
+	View window.ViewHost
+	Run  func(context.Context, *window.Window, console.WindowBackend) error
 }
 
 type interactiveWindowOptions struct {
@@ -245,8 +246,10 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		return reply, nil
 	}
 
+	var viewHost window.ViewHost
 	if a.Frontend != nil {
 		userAsker = a.Frontend.Ask
+		viewHost = a.Frontend.View
 		sharedRenderer = console.NewRenderer(nil, console.RenderConfig{HumanActor: "user"})
 	}
 
@@ -327,6 +330,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	win, err := window.New(window.Config{
 		HumanActor:         "user",
 		UserAsker:          userAsker,
+		ViewHost:           viewHost,
 		Agent:              doroCfg,
 		Renderer:           sharedRenderer,
 		WorkDir:            opts.Effective.WorkDir,

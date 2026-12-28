@@ -24,6 +24,8 @@ func (a *workspace) document(p *sheet) {
 					a.busy(p)
 				case "markdown":
 					a.markdownRow(p, r)
+				case "form":
+					a.formRow(p, r)
 				default:
 					a.line(p, r)
 				}
@@ -190,6 +192,9 @@ func (a *workspace) prompt(p *sheet, r *row) {
 					if ev.Kind != editor.InputKeyDown {
 						if checkCompletion != nil && (ev.Kind == editor.InputCommand || ev.Kind == editor.InputText) {
 							checkCompletion(ev)
+						}
+						if !st.Composing() && len(p.pendingFollowups.Peek()) > 0 {
+							a.c.Post(func() { a.flushPendingFollowups(p) })
 						}
 						return false
 					}

@@ -30,6 +30,7 @@ type workspace struct {
 	panels                      *ui.Signal[[]*panel]
 	panel                       *ui.Signal[*panel]
 	variables                   *panel
+	preview                     *previewHost
 	plugins                     *pluginHost
 	dir, path                   string
 	c                           *ui.Context
@@ -106,6 +107,7 @@ func workspaceWith(dir, path string, open openWindow) (*workspace, error) {
 	if _, err := a.registerPanel(a.variables); err != nil {
 		return nil, err
 	}
+	a.initPreview()
 	a.initPlugins()
 	if err := a.addSheet(); err != nil {
 		return nil, err
@@ -154,19 +156,19 @@ type sheet struct {
 	forms            map[string]*formState
 	pendingFollowups *ui.Signal[[]string]
 	stream           *row
-	editors         map[*editor.Buffer]*editor.State
-	live            *ui.Signal[bool]
-	list            *ui.ListElement[*row, int]
-	rows            *ui.Signal[[]*row]
-	draft           *editor.Buffer
-	field           ui.Element
-	history         []string
-	pos             int
-	saved           string
-	run             *ui.Signal[*execution]
-	number          int
-	generation      *ui.Signal[int]
-	ended           *ui.Signal[bool]
+	editors          map[*editor.Buffer]*editor.State
+	live             *ui.Signal[bool]
+	list             *ui.ListElement[*row, int]
+	rows             *ui.Signal[[]*row]
+	draft            *editor.Buffer
+	field            ui.Element
+	history          []string
+	pos              int
+	saved            string
+	run              *ui.Signal[*execution]
+	number           int
+	generation       *ui.Signal[int]
+	ended            *ui.Signal[bool]
 }
 
 type execution struct {
@@ -231,6 +233,7 @@ func (a *workspace) close() {
 		s.release()
 	}
 	l := layout{a.left.Peek(), a.right.Peek(), a.leftWidth.Peek(), a.rightWidth.Peek(), a.zoom.Peek(), a.font.Peek()}
+	a.closePreview()
 	a.closePlugins()
 	if a.path != "" {
 		if err := saveLayout(a.path, l); err != nil {

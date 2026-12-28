@@ -30,6 +30,7 @@ type workspace struct {
 	panels                      *ui.Signal[[]*panel]
 	panel                       *ui.Signal[*panel]
 	variables                   *panel
+	plugins                     *pluginHost
 	dir, path                   string
 	c                           *ui.Context
 	current                     *ui.Signal[string]
@@ -105,6 +106,7 @@ func workspaceWith(dir, path string, open openWindow) (*workspace, error) {
 	if _, err := a.registerPanel(a.variables); err != nil {
 		return nil, err
 	}
+	a.initPlugins()
 	if err := a.addSheet(); err != nil {
 		return nil, err
 	}
@@ -223,6 +225,7 @@ func (a *workspace) close() {
 		}
 		s.release()
 	}
+	a.closePlugins()
 	if a.path != "" {
 		if err := saveLayout(a.path, layout{a.left.Peek(), a.right.Peek(), a.leftWidth.Peek(), a.rightWidth.Peek(), a.zoom.Peek(), a.font.Peek()}); err != nil {
 			log.Printf("save layout: %v", err)

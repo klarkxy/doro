@@ -253,6 +253,7 @@ func (a *workspace) mainPane() {
 			action("panel-right", "窗口详情", "", a.showDetails)
 		})
 		ui.Divider()
+		a.modelErrorBanner()
 		ui.Show(func() bool { return a.errorText.Get() != "" }, func() {
 			ui.Row().Style(s.Padding(6, 14), s.Align(s.Center), s.Gap(8)).Children(func() {
 				ui.Text(a.errorText).Style(s.TextColor(s.Palette.Danger), s.Grow(1), s.MinWidth(0))

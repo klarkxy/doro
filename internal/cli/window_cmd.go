@@ -102,6 +102,101 @@ func normalizeSortedUnique(in []string) []string {
 	return out
 }
 
+// WindowModelChoice describes one host-configured switchable model entry and
+// its resolved reasoning-effort capabilities without exposing credentials.
+type WindowModelChoice struct {
+	ID                string                // exact model identifier passed to doro.set({ model })
+	Provider          string                // explicit provider, route prefix, or protocol
+	Model             string                // short display model name (after provider/ prefix when present)
+	Protocol          llm.Protocol
+	SupportsReasoning bool
+	AllowedEfforts    []llm.ReasoningEffort
+	DefaultEffort     llm.ReasoningEffort
+	ContextWindow     int
+}
+
+// WindowModelInfo describes the secret-free model catalog and provider metadata
+// resolved for an interactive window.
+type WindowModelInfo struct {
+	Configured bool
+	Provider   string
+	Protocol   string
+	Source     string
+	Models     []WindowModelChoice
+}
+
+func splitWindowModelRoute(rawModel, defaultProvider string) (provider, shortModel string) {
+	id := strings.TrimSpace(rawModel)
+	if idx := strings.Index(id, "/"); idx > 0 && idx < len(id)-1 {
+		return strings.TrimSpace(id[:idx]), strings.TrimSpace(id[idx+1:])
+	}
+	return strings.TrimSpace(defaultProvider), id
+}
+
+func buildWindowModelInfo(mc ModelConfig, client llm.Client, clientInjected bool, allowedModels []string) WindowModelInfo {
+	fixedProto := mc.ToBaseLLMConfig().ResolvedProtocol()
+	if client != nil {
+		if pp, ok := client.(llm.ProtocolProvider); ok {
+			if p := llm.NormalizeProtocol(pp.Protocol()); llm.IsConcreteProtocol(p) {
+				fixedProto = p
+			}
+		}
+	}
+	defaultProvider := strings.TrimSpace(mc.ExplicitProvider)
+	if defaultProvider == "" {
+		defaultProvider = strings.TrimSpace(mc.Provider)
+	}
+	if defaultProvider == "" {
+		defaultProvider = string(fixedProto)
+	}
+	allEfforts := []llm.ReasoningEffort{
+		llm.EffortDefault,
+		llm.EffortLow,
+		llm.EffortMedium,
+		llm.EffortHigh,
+		llm.EffortXHigh,
+	}
+	choices := make([]WindowModelChoice, 0, len(allowedModels))
+	for _, id := range allowedModels {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		provider, shortName := splitWindowModelRoute(id, defaultProvider)
+		choice := WindowModelChoice{
+			ID:       id,
+			Provider: provider,
+			Model:    shortName,
+			Protocol: fixedProto,
+		}
+		if resolved, err := mc.ResolveForModelWithClient(id, client, clientInjected); err == nil {
+			choice.Protocol = resolved.Protocol
+			choice.DefaultEffort = resolved.Effort
+			choice.ContextWindow = resolved.Capabilities.ContextWindow
+			if resolved.Capabilities.Reasoning.IsSupported() && llm.EffortFieldEnabled(resolved.Protocol, resolved.Model, resolved.Compat) {
+				var allowed []llm.ReasoningEffort
+				for _, e := range allEfforts {
+					if llm.ValidateEffortBudget(resolved.Protocol, resolved.Model, e, resolved.Capabilities, resolved.MaxTokens) == nil {
+						allowed = append(allowed, e)
+					}
+				}
+				if len(allowed) > 0 {
+					choice.SupportsReasoning = true
+					choice.AllowedEfforts = allowed
+				}
+			}
+		}
+		choices = append(choices, choice)
+	}
+	return WindowModelInfo{
+		Configured: len(choices) > 0,
+		Provider:   defaultProvider,
+		Protocol:   string(fixedProto),
+		Source:     strings.TrimSpace(mc.Source),
+		Models:     choices,
+	}
+}
+
 // WindowFrontend attaches an in-process view to a configured interactive
 // window. The callback must not use the window after returning. As with the
 // terminal, host policy and credentials are resolved before invoking Run.
@@ -114,6 +209,7 @@ type WindowFrontend struct {
 	PrimaryWorkDir    string
 	ResolveSessionKey func(WindowBoundary) (host.SessionKey, error)
 	OnAcquire         func(host.AcquireResult, *host.Manager, *host.SessionControl)
+	OnModelInfo       func(WindowModelInfo)
 }
 
 type interactiveWindowOptions struct {
@@ -451,6 +547,14 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 					Compat:       resolved.Compat,
 				}, nil
 			},
+		}
+	}
+
+	if a.Frontend != nil && a.Frontend.OnModelInfo != nil {
+		if opts.HasModel && client != nil {
+			a.Frontend.OnModelInfo(buildWindowModelInfo(opts.ModelConfig, client, a.LLMClient != nil, allowedModels))
+		} else {
+			a.Frontend.OnModelInfo(WindowModelInfo{Configured: false})
 		}
 	}
 

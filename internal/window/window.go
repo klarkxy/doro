@@ -431,13 +431,19 @@ func (w *Window) publishedVM() (string, int, *mode.Session) {
 	ctrl := w.cfg.HostSessionControl
 	w.mu.RUnlock()
 	if ctrl != nil {
-		sess = w.cfg.HostBridge.CurrentSession()
+		// A host decorator may use its own public VM ID. Match the host's
+		// logical identity and generation against the factory spec instead.
+		b := w.cfg.HostBridge
+		b.mu.RLock()
+		candidateID, candidateGen := b.sessionID, b.generation
+		sess = b.sess
+		b.mu.RUnlock()
 		view, err := ctrl.Status()
 		if err != nil {
 			return "", 0, nil
 		}
 		sessionID, vmGen = view.SessionID, view.VMGeneration
-		if sess == nil || view.VMID != sess.ID() {
+		if sess == nil || view.State != host.StateHot || candidateID != sessionID || candidateGen != vmGen {
 			return sessionID, vmGen, nil
 		}
 	}
@@ -696,7 +702,7 @@ func (w *Window) submission(ctx context.Context) console.SubmissionID {
 func (w *Window) getActiveEmit(ctx context.Context) func(console.WindowEvent) error {
 	w.activeMu.RLock()
 	defer w.activeMu.RUnlock()
-	if id := w.submission(ctx); id.Number == 0 || id.Number != w.activeSubmitID {
+	if id := w.submission(ctx); w.activeExitRequested || id.Number == 0 || id.Number != w.activeSubmitID {
 		return nil
 	}
 	return w.activeEmit

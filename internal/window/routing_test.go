@@ -225,7 +225,7 @@ func TestHardInterruptInvalidatesLiveReference(t *testing.T) {
 	if !out.SessionClosed || out.VMGeneration == 0 {
 		t.Fatalf("hard interruption not visible: %+v, %v", out, err)
 	}
-	for _, comment := range []string{"//", "// no model"} {
+	for _, comment := range []string{"   ", "//", "// no model"} {
 		noOp, e := w.Submit(t.Context(), console.SubmitRequest{Code: comment}, nil)
 		if e != nil || !noOp.SessionClosed || noOp.VMGeneration != out.VMGeneration {
 			t.Fatalf("no-op after interrupt: %+v %v", noOp, e)
@@ -509,4 +509,37 @@ func TestInterruptedNestedJSRemainsRecorded(t *testing.T) {
 		}
 		t.Fatalf("missing executed answer: %+v", w.Record().Since(0))
 	})
+}
+
+type decoratedVM struct{ host.VM }
+
+func (d decoratedVM) ID() string        { return "wrapper-" + d.VM.ID() }
+func (d decoratedVM) UnwrapVM() host.VM { return d.VM }
+
+func TestPublishedVMWithDecoratedID(t *testing.T) {
+	key := host.SessionKey{Name: "wrapped"}
+	b := NewHostBridge(key, mode.Options{})
+	create := b.VMFactory()
+	mgr, err := host.NewManager(host.Config{DisableReaper: true, VMFactory: func(ctx context.Context, spec host.VMSpec) (host.VM, error) {
+		v, err := create(ctx, spec)
+		if err != nil {
+			return nil, err
+		}
+		return decoratedVM{v}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	if _, err = mgr.Acquire(t.Context(), key, host.AcquireOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	w, err := New(Config{HostBridge: b, HostSessionControl: mgr.SessionControl(key)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if out, err := w.Submit(t.Context(), console.SubmitRequest{Code: "42"}, nil); err != nil || !out.ResultsLive() {
+		t.Fatalf("decorated VM: %+v, %v", out, err)
+	}
 }

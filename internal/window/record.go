@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/agent"
-	"github.com/klarkxy/doro/internal/tui"
+	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -56,13 +56,21 @@ type PublicRecord struct {
 	nextSeq  int64
 	turns    []PublicTurn
 	bySeq    map[int64]int
-	renderer *tui.Renderer
+	renderer *console.Renderer
+	recent   []boundTurn
+}
+
+// Keep the physical VM identity out of serialized public turns. A logical
+// session can be reattached or rebuilt while its transcript survives.
+type boundTurn struct {
+	vmID string
+	seq  int64
 }
 
 // NewPublicRecord creates a PublicRecord sharing renderer's folding thresholds.
-func NewPublicRecord(r *tui.Renderer) *PublicRecord {
+func NewPublicRecord(r *console.Renderer) *PublicRecord {
 	if r == nil {
-		r = tui.NewRenderer(nil, tui.RenderConfig{Color: false})
+		r = console.NewRenderer(nil, console.RenderConfig{Color: false})
 	}
 	return &PublicRecord{
 		bySeq:    make(map[int64]int),
@@ -82,6 +90,14 @@ func (p *PublicRecord) NextSeq() int64 {
 // Append adds a turn to the shared public record, freezing its screen-aligned
 // folded code & result views and returning its monotonic public turn sequence.
 func (p *PublicRecord) Append(turn PublicTurn) int64 {
+	return p.appendVM("", turn)
+}
+
+func hasNumberedResult(r mode.Result) bool {
+	return r.TurnSeq > 0 && r.ResultRef == fmt.Sprintf("_%d", r.TurnSeq)
+}
+
+func (p *PublicRecord) appendVM(vmID string, turn PublicTurn) int64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -118,14 +134,14 @@ func (p *PublicRecord) Append(turn PublicTurn) int64 {
 		// Use turnIndex=0 for code blocks (matching screen EventToolCallStart) so
 		// code fold notices never point to the result slot `_n`.
 		renderedCode, _ := plainRenderer.RenderCodeBlock(turn.Actor, turn.FloorDepth, turn.Code, 0, turn.IsHuman)
-		turn.FoldedCode = tui.StripANSI(renderedCode)
+		turn.FoldedCode = console.StripANSI(renderedCode)
 	}
 	if turn.HasResult {
 		turnIdx := 0
 		if turn.ValueAvailable && turn.VMSeq > 0 {
 			turnIdx = int(turn.VMSeq)
 		}
-		folded, hidden := plainRenderer.RenderResult(turn.Result, tui.ResultRenderOptions{
+		folded, hidden := plainRenderer.RenderResult(turn.Result, console.ResultRenderOptions{
 			FloorDepth:  turn.FloorDepth,
 			TurnIndex:   turnIdx,
 			ShowIndex:   int(turn.TurnSeq),
@@ -134,7 +150,7 @@ func (p *PublicRecord) Append(turn PublicTurn) int64 {
 			Preview:     turn.Preview,
 			Truncated:   turn.Truncated,
 		})
-		turn.FoldedResult = tui.StripANSI(folded)
+		turn.FoldedResult = console.StripANSI(folded)
 		turn.FoldedLines = hidden
 	}
 
@@ -155,14 +171,22 @@ func (p *PublicRecord) Append(turn PublicTurn) int64 {
 			p.bySeq[p.turns[i].TurnSeq] = i
 		}
 	}
+	if vmID != "" && turn.ValueAvailable && turn.VMSeq > 0 {
+		// Match the engine's 64-name history ring. The order of completion
+		// is independent of the reserved public turn order.
+		if len(p.recent) == 64 {
+			p.recent = slices.Delete(p.recent, 0, 1)
+		}
+		p.recent = append(p.recent, boundTurn{vmID, turn.TurnSeq})
+	}
 	return turn.TurnSeq
 }
 
-func (p *PublicRecord) plainMirrorRenderer() *tui.Renderer {
+func (p *PublicRecord) plainMirrorRenderer() *console.Renderer {
 	if p.renderer != nil {
 		return p.renderer
 	}
-	return tui.NewRenderer(nil, tui.RenderConfig{Color: false})
+	return console.NewRenderer(nil, console.RenderConfig{Color: false})
 }
 
 // Get returns the recorded PublicTurn for turnSeq.
@@ -327,12 +351,12 @@ func (p *PublicRecord) formatSingleTurnForAgent(t PublicTurn) string {
 		b.WriteByte('\n')
 	} else if t.Code != "" {
 		rendered, _ := r.RenderCodeBlock(t.Actor, t.FloorDepth, t.Code, 0, t.IsHuman)
-		b.WriteString(tui.StripANSI(rendered))
+		b.WriteString(console.StripANSI(rendered))
 		b.WriteByte('\n')
 	}
 
 	if len(t.Logs) > 0 || t.LogsTruncated || t.LogsDropped > 0 {
-		logs := tui.StripANSI(r.RenderLogs(t.FloorDepth, t.Logs, t.LogsTruncated, t.LogsDropped, t.BackgroundLogs))
+		logs := console.StripANSI(r.RenderLogs(t.FloorDepth, t.Logs, t.LogsTruncated, t.LogsDropped, t.BackgroundLogs))
 		if logs != "" {
 			b.WriteString(logs)
 			b.WriteByte('\n')
@@ -340,7 +364,7 @@ func (p *PublicRecord) formatSingleTurnForAgent(t PublicTurn) string {
 	}
 
 	if t.HasResult {
-		res := tui.StripANSI(t.FoldedResult)
+		res := console.StripANSI(t.FoldedResult)
 		if res != "" {
 			b.WriteString(res)
 			b.WriteByte('\n')
@@ -348,12 +372,12 @@ func (p *PublicRecord) formatSingleTurnForAgent(t PublicTurn) string {
 	}
 
 	if notice := t.BackgroundNotice(); notice != "" {
-		b.WriteString(tui.StripANSI(r.RenderSystemNotice(t.FloorDepth, notice)))
+		b.WriteString(console.StripANSI(r.RenderSystemNotice(t.FloorDepth, notice)))
 		b.WriteByte('\n')
 	}
 
 	if t.Error != nil || t.ErrorMessage != "" {
-		errInfo := tui.ErrorInfo{
+		errInfo := console.ErrorInfo{
 			Status:  string(t.Status),
 			Message: t.ErrorMessage,
 			Source:  t.Code,
@@ -370,14 +394,14 @@ func (p *PublicRecord) formatSingleTurnForAgent(t PublicTurn) string {
 			errInfo.Column = t.Error.Column
 			errInfo.Stack = t.Error.Stack
 		}
-		errRendered := tui.StripANSI(r.RenderError(errInfo, t.FloorDepth))
+		errRendered := console.StripANSI(r.RenderError(errInfo, t.FloorDepth))
 		if errRendered != "" {
 			b.WriteString(errRendered)
 			b.WriteByte('\n')
 		}
 	}
 	if t.Notice != "" {
-		b.WriteString(tui.StripANSI(r.RenderSystemNotice(t.FloorDepth, t.Notice)))
+		b.WriteString(console.StripANSI(r.RenderSystemNotice(t.FloorDepth, t.Notice)))
 	}
 	return strings.TrimRight(b.String(), "\n")
 }

@@ -500,3 +500,50 @@ func TestIntervalSurvivesFailedTurnException(t *testing.T) {
 		}
 	})
 }
+func TestInspectionQueueCancellation(t *testing.T) {
+	l := NewEventLoop(EventLoopConfig{})
+	defer l.Terminate()
+	started, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	l.RunOnLoop(func(*moejs.Runtime) { close(started); <-release })
+	<-started
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	var called atomic.Bool
+	if err := l.runSyncContext(ctx, func(*moejs.Runtime) { called.Store(true) }); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	unblock()
+	if err := l.RunSync(func(*moejs.Runtime) {}); err != nil || called.Load() {
+		t.Fatalf("canceled callback ran, err=%v", err)
+	}
+}
+
+func TestInspectionCancellationJoinsClaimedJob(t *testing.T) {
+	l := NewEventLoop(EventLoopConfig{})
+	defer l.Terminate()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	started, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	done := make(chan error, 1)
+	go func() {
+		done <- l.runSyncContext(ctx, func(*moejs.Runtime) { close(started); <-release; close(finished) })
+	}()
+	<-started
+	cancel()
+	select {
+	case <-done:
+		t.Fatal("returned while VM still being inspected")
+	case <-time.After(20 * time.Millisecond):
+	}
+	unblock()
+	<-done
+	select {
+	case <-finished:
+	default:
+		t.Fatal("did not join inspection")
+	}
+}

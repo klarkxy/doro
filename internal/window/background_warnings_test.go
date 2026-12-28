@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/tui"
 	"github.com/klarkxy/doro/mode"
@@ -39,10 +40,10 @@ func TestWindowAgentBackgroundWarnings(t *testing.T) {
 			if name == "human" {
 				execute = func(ctx context.Context, req agent.ExecRequest) (agent.ExecResult, error) {
 					var screen, stdout, stderr bytes.Buffer
-					interactive := tui.NewTUIConsumer(tui.NewRenderer(&screen, tui.RenderConfig{}))
-					plain := tui.NewPlainConsumer(&stdout, &stderr, tui.RenderConfig{})
+					interactive := tui.NewTUIConsumer(console.NewRenderer(&screen, console.RenderConfig{}))
+					plain := tui.NewPlainConsumer(&stdout, &stderr, console.RenderConfig{})
 					var result agent.ExecResult
-					_, err := win.Submit(ctx, tui.SubmitRequest{Code: req.Code}, func(ev tui.WindowEvent) error {
+					_, err := win.Submit(ctx, console.SubmitRequest{Code: req.Code}, func(ev console.WindowEvent) error {
 						if tr := ev.ToolResult; tr != nil {
 							result.BackgroundWarnings, result.Value, result.Truncated = tr.BackgroundWarnings, tr.Result, tr.Truncated
 						}
@@ -183,7 +184,7 @@ func TestOuterAskBackgroundWarningsOnce(t *testing.T) {
 				t.Fatalf("setup: %+v, %v", first, err)
 			}
 			for _, input := range []string{code, "// follow-up", "// again"} {
-				if _, err := win.Submit(ctx, tui.SubmitRequest{Code: input}, nil); err != nil {
+				if _, err := win.Submit(ctx, console.SubmitRequest{Code: input}, nil); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -247,7 +248,7 @@ func TestNestedReplyBackgroundWarningsOnce(t *testing.T) {
 	}
 	var screen strings.Builder
 	for _, code := range []string{"// start", "// next"} {
-		_, err := win.Submit(t.Context(), tui.SubmitRequest{Code: code}, func(ev tui.WindowEvent) error {
+		_, err := win.Submit(t.Context(), console.SubmitRequest{Code: code}, func(ev console.WindowEvent) error {
 			if tr := ev.ToolResult; tr != nil {
 				screen.WriteString(tr.BackgroundNotice())
 			}

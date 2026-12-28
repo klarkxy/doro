@@ -12,11 +12,12 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/mode"
 )
 
-func scriptedWindowEvents() []WindowEvent {
+func scriptedWindowEvents() []console.WindowEvent {
 	inTok := int64(3200)
 	outTok := int64(800)
 	usage := llm.Usage{InputTokens: &inTok, OutputTokens: &outTok}
@@ -29,9 +30,9 @@ func scriptedWindowEvents() []WindowEvent {
 
 	errSrc := `const 名称 = "测试"; 名称.missing()`
 
-	return []WindowEvent{
+	return []console.WindowEvent{
 		{
-			Type:          EventInput,
+			Type:          console.EventInput,
 			Actor:         "user",
 			FloorDepth:    0,
 			TurnIndex:     1,
@@ -39,15 +40,15 @@ func scriptedWindowEvents() []WindowEvent {
 			IsHuman:       true,
 			IsCommentOnly: true,
 		},
-		FromAgentEvent("doro", 1, agent.Event{
+		console.FromAgentEvent("doro", 1, agent.Event{
 			Type:     agent.EventThinkingDelta,
 			Thinking: "private chain of thought must never appear on screen",
 		}),
-		FromAgentEvent("doro", 1, agent.Event{
+		console.FromAgentEvent("doro", 1, agent.Event{
 			Type: agent.EventTextDelta,
 			Text: "partial discarded chunk",
 		}),
-		FromAgentEvent("doro", 1, agent.Event{
+		console.FromAgentEvent("doro", 1, agent.Event{
 			Type: agent.EventStreamRetry,
 			StreamRetry: &agent.StreamRetryEvent{
 				Attempt:          1,
@@ -57,12 +58,12 @@ func scriptedWindowEvents() []WindowEvent {
 				HadPartialOutput: true,
 			},
 		}),
-		FromAgentEvent("doro", 1, agent.Event{
+		console.FromAgentEvent("doro", 1, agent.Event{
 			Type: agent.EventTextDelta,
 			Text: "// 先跑一下命令\n",
 		}),
 		{
-			Type:       EventToolCallStart,
+			Type:       console.EventToolCallStart,
 			Actor:      "doro",
 			FloorDepth: 1,
 			TurnIndex:  2,
@@ -72,7 +73,7 @@ func scriptedWindowEvents() []WindowEvent {
 				Code:     "await $`go test ./...`",
 			},
 		},
-		FromAgentEvent("doro", 1, agent.Event{
+		console.FromAgentEvent("doro", 1, agent.Event{
 			Type: agent.EventPermissionRequest,
 			PermissionRequest: &agent.PermissionRequestEvent{
 				RequestID: "perm-1",
@@ -81,7 +82,7 @@ func scriptedWindowEvents() []WindowEvent {
 				Reason:    "execute test command",
 			},
 		}),
-		FromAgentEvent("doro", 1, agent.Event{
+		console.FromAgentEvent("doro", 1, agent.Event{
 			Type: agent.EventPermissionReply,
 			PermissionReply: &agent.PermissionReplyEvent{
 				RequestID: "perm-1",
@@ -91,14 +92,14 @@ func scriptedWindowEvents() []WindowEvent {
 				Scope:     "once",
 			},
 		}),
-		FromAgentEvent("doro", 1, agent.Event{
+		console.FromAgentEvent("doro", 1, agent.Event{
 			Type: agent.EventBackgroundLogs,
 			BackgroundLogs: &agent.BackgroundLogsEvent{
 				Entries: []mode.LogEntry{{Level: "log", Message: "bg tick"}},
 			},
 		}),
 		{
-			Type:       EventToolCallResult,
+			Type:       console.EventToolCallResult,
 			Actor:      "doro",
 			FloorDepth: 1,
 			TurnIndex:  2,
@@ -119,7 +120,7 @@ func scriptedWindowEvents() []WindowEvent {
 			},
 		},
 		{
-			Type:       EventToolCallStart,
+			Type:       console.EventToolCallStart,
 			Actor:      "doro",
 			FloorDepth: 1,
 			TurnIndex:  3,
@@ -130,7 +131,7 @@ func scriptedWindowEvents() []WindowEvent {
 			},
 		},
 		{
-			Type:       EventToolCallResult,
+			Type:       console.EventToolCallResult,
 			Actor:      "doro",
 			FloorDepth: 1,
 			TurnIndex:  3,
@@ -154,7 +155,7 @@ func scriptedWindowEvents() []WindowEvent {
 			},
 		},
 		{
-			Type:       EventTurnEnd,
+			Type:       console.EventTurnEnd,
 			Actor:      "doro",
 			FloorDepth: 1,
 			Duration:   2500 * time.Millisecond,
@@ -174,10 +175,10 @@ func TestTUIConsumerAndPlainConsumerParity(t *testing.T) {
 	events := scriptedWindowEvents()
 
 	var tuiBuf bytes.Buffer
-	tuiConsumer := NewTUIConsumer(NewRenderer(&tuiBuf, RenderConfig{Color: true}))
+	tuiConsumer := NewTUIConsumer(console.NewRenderer(&tuiBuf, console.RenderConfig{Color: true}))
 
 	var plainOut, plainErr bytes.Buffer
-	plainConsumer := NewPlainConsumer(&plainOut, &plainErr, RenderConfig{Color: false})
+	plainConsumer := NewPlainConsumer(&plainOut, &plainErr, console.RenderConfig{Color: false})
 
 	for i, ev := range events {
 		if err := tuiConsumer.Consume(ev); err != nil {
@@ -223,7 +224,7 @@ func TestTUIConsumerAndPlainConsumerParity(t *testing.T) {
 	}
 
 	// Both must render prompt, folded result with `_3`, `$` non-zero exit, CJK error caret, retry notice, and summary.
-	for name, s := range map[string]string{"tui": StripANSI(tuiStr), "plain": plainStr} {
+	for name, s := range map[string]string{"tui": console.StripANSI(tuiStr), "plain": plainStr} {
 		for _, want := range []string{
 			"user › // 检查测试并分析结果",
 			"discarding partial output: transient EOF",
@@ -270,23 +271,23 @@ func TestEndToEndTUIRunWithModeSessionAndSoftInterrupt(t *testing.T) {
 		InterruptGrace: 2 * time.Second,
 		PlainMode:      true,
 		ShowPrompt:     &showPrompt,
-		RenderConfig: RenderConfig{
+		RenderConfig: console.RenderConfig{
 			ResultFoldLines: 3,
 		},
-		Backend: WindowBackendFunc{
-			SubmitFunc: func(ctx context.Context, req SubmitRequest, emit func(WindowEvent) error) (SubmitOutcome, error) {
+		Backend: console.WindowBackendFunc{
+			SubmitFunc: func(ctx context.Context, req console.SubmitRequest, emit func(console.WindowEvent) error) (console.SubmitOutcome, error) {
 				n := int(turnCounter.Add(1))
-				if req.Classification.Kind == InputCommentOnly {
+				if req.Classification.Kind == console.InputCommentOnly {
 					commentMu.Lock()
 					commentsReceived = append(commentsReceived, req.Classification.CommentText)
 					commentMu.Unlock()
-					_ = emit(WindowEvent{
-						Type:       EventTextDelta,
+					_ = emit(console.WindowEvent{
+						Type:       console.EventTextDelta,
 						Actor:      "doro",
 						FloorDepth: 1,
 						Text:       "收到指令: " + req.Classification.CommentText + "\n",
 					})
-					return SubmitOutcome{TurnIndex: n}, nil
+					return console.SubmitOutcome{TurnIndex: n}, nil
 				}
 
 				sessMu.Lock()
@@ -315,15 +316,15 @@ func TestEndToEndTUIRunWithModeSessionAndSoftInterrupt(t *testing.T) {
 						Stack:    res.Error.Stack,
 					}
 				}
-				_ = emit(WindowEvent{
-					Type:       EventToolCallResult,
+				_ = emit(console.WindowEvent{
+					Type:       console.EventToolCallResult,
 					Actor:      req.Actor,
 					FloorDepth: req.FloorDepth,
 					TurnIndex:  n,
 					SourceCode: req.Code,
 					ToolResult: tr,
 				})
-				return SubmitOutcome{TurnIndex: n, SessionClosed: res.SessionClosed}, nil
+				return console.SubmitOutcome{TurnIndex: n, SessionClosed: res.SessionClosed}, nil
 			},
 			HardInterruptFunc: func() error {
 				hardDestroyed.Add(1)
@@ -465,15 +466,15 @@ func TestTUIRunIdleCtrlCAndExitOutcome(t *testing.T) {
 			Stderr:      &errBuf,
 			InterruptCh: intCh,
 			PlainMode:   true,
-			Backend: WindowBackendFunc{
-				SubmitFunc: func(ctx context.Context, req SubmitRequest, emit func(WindowEvent) error) (SubmitOutcome, error) {
+			Backend: console.WindowBackendFunc{
+				SubmitFunc: func(ctx context.Context, req console.SubmitRequest, emit func(console.WindowEvent) error) (console.SubmitOutcome, error) {
 					mu.Lock()
 					submitted = append(submitted, req.Code)
 					mu.Unlock()
 					if strings.TrimSpace(req.Code) == "exit()" {
-						return SubmitOutcome{Exit: true}, nil
+						return console.SubmitOutcome{Exit: true}, nil
 					}
-					return SubmitOutcome{}, nil
+					return console.SubmitOutcome{}, nil
 				},
 			},
 		})
@@ -516,10 +517,10 @@ func TestPlainModeSharesRendererAndSessionClosedNotice(t *testing.T) {
 		Stdout:    &outBuf,
 		Stderr:    &errBuf,
 		PlainMode: true,
-		Backend: WindowBackendFunc{
-			SubmitFunc: func(ctx context.Context, req SubmitRequest, emit func(WindowEvent) error) (SubmitOutcome, error) {
-				_ = emit(WindowEvent{
-					Type:      EventToolCallResult,
+		Backend: console.WindowBackendFunc{
+			SubmitFunc: func(ctx context.Context, req console.SubmitRequest, emit func(console.WindowEvent) error) (console.SubmitOutcome, error) {
+				_ = emit(console.WindowEvent{
+					Type:      console.EventToolCallResult,
 					TurnIndex: 1,
 					ToolResult: &agent.ToolCallResultEvent{
 						Status:    agent.StatusCompleted,
@@ -527,7 +528,7 @@ func TestPlainModeSharesRendererAndSessionClosedNotice(t *testing.T) {
 						Result:    "L1\nL2\nL3\nL4",
 					},
 				})
-				return SubmitOutcome{TurnIndex: 1, SessionClosed: true}, nil
+				return console.SubmitOutcome{TurnIndex: 1, SessionClosed: true}, nil
 			},
 		},
 	})
@@ -548,7 +549,7 @@ func TestPlainModeSharesRendererAndSessionClosedNotice(t *testing.T) {
 }
 
 func TestLoopGuardEventRenderingInTUIAndPlainConsumer(t *testing.T) {
-	ev := FromAgentEvent("doro", 1, agent.Event{
+	ev := console.FromAgentEvent("doro", 1, agent.Event{
 		Type: agent.EventLoopGuard,
 		Step: 3,
 		LoopGuard: &agent.LoopGuardEvent{
@@ -559,12 +560,12 @@ func TestLoopGuardEventRenderingInTUIAndPlainConsumer(t *testing.T) {
 			Message:  "Loop guard: repeated 3 times.",
 		},
 	})
-	if ev.Type != EventLoopGuard || ev.LoopGuard == nil || ev.LoopGuard.Message != "Loop guard: repeated 3 times." {
-		t.Fatalf("FromAgentEvent failed for EventLoopGuard: %+v", ev)
+	if ev.Type != console.EventLoopGuard || ev.LoopGuard == nil || ev.LoopGuard.Message != "Loop guard: repeated 3 times." {
+		t.Fatalf("console.FromAgentEvent failed for console.EventLoopGuard: %+v", ev)
 	}
 
 	var tuiOut bytes.Buffer
-	tc := NewTUIConsumer(NewRenderer(&tuiOut, RenderConfig{Color: false}))
+	tc := NewTUIConsumer(console.NewRenderer(&tuiOut, console.RenderConfig{Color: false}))
 	if err := tc.Consume(ev); err != nil {
 		t.Fatalf("TUIConsumer.Consume: %v", err)
 	}
@@ -573,7 +574,7 @@ func TestLoopGuardEventRenderingInTUIAndPlainConsumer(t *testing.T) {
 	}
 
 	var plainOut, plainErr bytes.Buffer
-	pc := NewPlainConsumer(&plainOut, &plainErr, RenderConfig{Color: false})
+	pc := NewPlainConsumer(&plainOut, &plainErr, console.RenderConfig{Color: false})
 	if err := pc.Consume(ev); err != nil {
 		t.Fatalf("PlainConsumer.Consume: %v", err)
 	}
@@ -584,7 +585,7 @@ func TestLoopGuardEventRenderingInTUIAndPlainConsumer(t *testing.T) {
 
 func TestContextPrunedAndContextLimitEventRendering(t *testing.T) {
 	before, after := int64(820), int64(540)
-	prunedEv := FromAgentEvent("doro", 1, agent.Event{
+	prunedEv := console.FromAgentEvent("doro", 1, agent.Event{
 		Type: agent.EventContextPruned,
 		Step: 2,
 		ContextPruned: &agent.ContextPrunedEvent{
@@ -595,7 +596,7 @@ func TestContextPrunedAndContextLimitEventRendering(t *testing.T) {
 			Source:                agent.OccupancySourceProviderDelta,
 		},
 	})
-	limitEv := FromAgentEvent("doro", 1, agent.Event{
+	limitEv := console.FromAgentEvent("doro", 1, agent.Event{
 		Type: agent.EventLimitReminder,
 		Step: 2,
 		LimitReminder: &agent.LimitReminderEvent{
@@ -604,12 +605,12 @@ func TestContextPrunedAndContextLimitEventRendering(t *testing.T) {
 			Message: "[System context limit notice] high occupancy",
 		},
 	})
-	if prunedEv.Type != EventContextPruned || prunedEv.ContextPruned == nil {
-		t.Fatalf("FromAgentEvent failed for EventContextPruned: %+v", prunedEv)
+	if prunedEv.Type != console.EventContextPruned || prunedEv.ContextPruned == nil {
+		t.Fatalf("console.FromAgentEvent failed for console.EventContextPruned: %+v", prunedEv)
 	}
 
 	var tuiOut bytes.Buffer
-	tc := NewTUIConsumer(NewRenderer(&tuiOut, RenderConfig{Color: false}))
+	tc := NewTUIConsumer(console.NewRenderer(&tuiOut, console.RenderConfig{Color: false}))
 	if err := tc.Consume(prunedEv); err != nil {
 		t.Fatalf("TUIConsumer.Consume(pruned): %v", err)
 	}
@@ -621,7 +622,7 @@ func TestContextPrunedAndContextLimitEventRendering(t *testing.T) {
 	}
 
 	var plainOut, plainErr bytes.Buffer
-	pc := NewPlainConsumer(&plainOut, &plainErr, RenderConfig{Color: false})
+	pc := NewPlainConsumer(&plainOut, &plainErr, console.RenderConfig{Color: false})
 	if err := pc.Consume(prunedEv); err != nil {
 		t.Fatalf("PlainConsumer.Consume(pruned): %v", err)
 	}
@@ -634,7 +635,7 @@ func TestContextPrunedAndContextLimitEventRendering(t *testing.T) {
 
 	// Verify time_limit / merged reminders render their message instead of "step N/0".
 	remMs := int64(4000)
-	mergedEv := FromAgentEvent("doro", 1, agent.Event{
+	mergedEv := console.FromAgentEvent("doro", 1, agent.Event{
 		Type: agent.EventLimitReminder,
 		Step: 2,
 		LimitReminder: &agent.LimitReminderEvent{
@@ -661,5 +662,22 @@ func TestContextPrunedAndContextLimitEventRendering(t *testing.T) {
 	}
 	if !strings.Contains(plainErr.String(), "Multiple limits reached") || strings.Contains(plainErr.String(), "(2/0)") {
 		t.Fatalf("unexpected PlainConsumer merged reminder output: %q", plainErr.String())
+	}
+}
+
+func TestDeltaEndsBeforeNotice(t *testing.T) {
+	var out bytes.Buffer
+	consumer := NewTUIConsumer(console.NewRenderer(&out, console.RenderConfig{}))
+	for _, ev := range []console.WindowEvent{
+		{Type: console.EventTextDelta, Text: "part"},
+		{Type: console.EventTextDelta, Text: "ial"},
+		{Type: console.EventSystemNotice, Notice: "done"},
+	} {
+		if err := consumer.Consume(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := out.String(); got != "partial\ndone\n" {
+		t.Fatalf("streamed output %q", got)
 	}
 }

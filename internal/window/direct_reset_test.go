@@ -7,7 +7,7 @@ import (
 	"testing"
 	"testing/synctest"
 
-	"github.com/klarkxy/doro/internal/tui"
+	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -93,7 +93,7 @@ func TestDirectResetUsesFirstPublishedCandidate(t *testing.T) {
 
 		done := make(chan error, 1)
 		go func() {
-			out, err := w.Submit(t.Context(), tui.SubmitRequest{Code: `const kept = 42`}, nil)
+			out, err := w.Submit(t.Context(), console.SubmitRequest{Code: `const kept = 42`}, nil)
 			if out.SessionClosed {
 				t.Errorf("usable window reported closed: %v", err)
 			}

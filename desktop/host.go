@@ -1,0 +1,915 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"maps"
+	"slices"
+	"strings"
+	"sync"
+
+	"github.com/egoist/mygo/ui"
+
+	"github.com/klarkxy/doro/desktop/internal/deepview"
+	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/cli"
+	"github.com/klarkxy/doro/internal/console"
+	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/llm"
+	"github.com/klarkxy/doro/internal/window"
+)
+
+type openWindow func(*workspace, *sheet) error
+
+type memArchiveStore struct {
+	mu      sync.RWMutex
+	entries map[host.SessionKey]host.PersistedSession
+	policy  host.SnapshotPolicy
+}
+
+func newMemArchiveStore() *memArchiveStore {
+	return &memArchiveStore{
+		entries: make(map[host.SessionKey]host.PersistedSession),
+		policy:  host.DefaultSnapshotPolicy(),
+	}
+}
+
+func (m *memArchiveStore) Save(ctx context.Context, snap host.PersistedSession, vm host.VM) (*host.ArchiveRecord, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	key := snap.Key.Normalize()
+	if err := key.Validate(); err != nil {
+		return nil, err
+	}
+	snap.Key = key
+	rec := snap.Archive
+	if vm != nil {
+		bindings, snapshots, err := host.InspectAndExtractArchive(ctx, vm, m.policy)
+		if err == nil {
+			rec.Bindings = bindings
+			rec.Snapshots = snapshots
+		}
+	}
+	if len(snap.Env) > 0 {
+		filtered := make(map[string]string, len(snap.Env))
+		var stripped []string
+		for k, v := range snap.Env {
+			if host.IsSecretEnvKey(k) {
+				stripped = append(stripped, k)
+				continue
+			}
+			filtered[k] = v
+		}
+		slices.Sort(stripped)
+		rec.FilteredEnvKeys = stripped
+		if len(filtered) > 0 {
+			snap.Env = filtered
+		} else {
+			snap.Env = nil
+		}
+	}
+	snap.Archive = rec
+	m.mu.Lock()
+	m.entries[key] = clonePersistedSession(snap)
+	m.mu.Unlock()
+	cp := rec
+	return &cp, nil
+}
+
+func (m *memArchiveStore) Load(_ context.Context, key host.SessionKey) (*host.PersistedSession, error) {
+	key = key.Normalize()
+	m.mu.RLock()
+	entry, ok := m.entries[key]
+	m.mu.RUnlock()
+	if !ok {
+		return nil, nil
+	}
+	cp := clonePersistedSession(entry)
+	return &cp, nil
+}
+
+func (m *memArchiveStore) Delete(_ context.Context, key host.SessionKey) error {
+	m.mu.Lock()
+	delete(m.entries, key.Normalize())
+	m.mu.Unlock()
+	return nil
+}
+
+func clonePersistedSession(in host.PersistedSession) host.PersistedSession {
+	out := in
+	if in.Env != nil {
+		out.Env = maps.Clone(in.Env)
+	}
+	out.UnsetEnv = slices.Clone(in.UnsetEnv)
+	out.History = slices.Clone(in.History)
+	out.Archive.Bindings = slices.Clone(in.Archive.Bindings)
+	out.Archive.FilteredEnvKeys = slices.Clone(in.Archive.FilteredEnvKeys)
+	if len(in.Archive.Snapshots) > 0 {
+		out.Archive.Snapshots = make(map[string]json.RawMessage, len(in.Archive.Snapshots))
+		for k, v := range in.Archive.Snapshots {
+			cp := make(json.RawMessage, len(v))
+			copy(cp, v)
+			out.Archive.Snapshots[k] = cp
+		}
+	}
+	return out
+}
+
+var (
+	errBoundaryProbeDone = errors.New("desktop: boundary probe complete")
+	errBoundaryMismatch  = errors.New("能力边界已变更，无法恢复旧归档；请在当前能力边界新建窗口")
+)
+
+func fromCLIBoundary(wb cli.WindowBoundary) capabilityBoundary {
+	return capabilityBoundary{
+		Version:        archiveScopeVersion,
+		PrimaryWorkDir: wb.PrimaryWorkDir,
+		WorkDirs:       slices.Clone(wb.WorkDirs),
+		Presets:        slices.Clone(wb.Presets),
+		Capabilities:   slices.Clone(wb.Capabilities),
+		TrustMode:      wb.TrustMode,
+		ConfineWorkDir: wb.ConfineWorkDir,
+		GuardrailsHash: wb.GuardrailsHash,
+		ModulesDir:     wb.ModulesDir,
+		MCPDigest:      wb.MCPDigest,
+	}.normalize()
+}
+
+// wakeArchiveStore wraps a host.ArchiveStore for one window lifecycle:
+//   - On Load for the target key, validates the loaded archive's CWD in-memory
+//     (falling back to projectDir when missing or confined) without rewriting
+//     or racing the on-disk archive.
+//   - Blocks Save until commitReady() is called (after window.New succeeds),
+//     so an init failure after Acquire never overwrites the original archive
+//     with an empty half-initialized VM.
+type wakeArchiveStore struct {
+	base       host.ArchiveStore
+	key        host.SessionKey
+	projectDir string
+	confine    bool
+	enrich     func(*host.PersistedSession)
+
+	mu          sync.Mutex
+	allowSave   bool
+	cwdNotice   string
+	effective   string
+	lastHistory []host.TurnRecord
+}
+
+func newWakeArchiveStore(base host.ArchiveStore, key host.SessionKey, projectDir string, confine bool, enrich func(*host.PersistedSession)) *wakeArchiveStore {
+	return &wakeArchiveStore{
+		base:       base,
+		key:        key.Normalize(),
+		projectDir: projectDir,
+		confine:    confine,
+		enrich:     enrich,
+	}
+}
+
+func (w *wakeArchiveStore) commitReady() {
+	w.mu.Lock()
+	w.allowSave = true
+	w.mu.Unlock()
+}
+
+func (w *wakeArchiveStore) cwdFallback() (effective, notice string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.effective, w.cwdNotice
+}
+
+func (w *wakeArchiveStore) savedHistory() []host.TurnRecord {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return slices.Clone(w.lastHistory)
+}
+
+func (w *wakeArchiveStore) Save(ctx context.Context, snap host.PersistedSession, vm host.VM) (*host.ArchiveRecord, error) {
+	w.mu.Lock()
+	allowed := w.allowSave
+	w.mu.Unlock()
+	if !allowed {
+		rec := snap.Archive
+		return &rec, nil
+	}
+	if w.enrich != nil {
+		w.enrich(&snap)
+	}
+	w.mu.Lock()
+	w.lastHistory = slices.Clone(snap.History)
+	w.mu.Unlock()
+	return w.base.Save(ctx, snap, vm)
+}
+
+func (w *wakeArchiveStore) Load(ctx context.Context, key host.SessionKey) (*host.PersistedSession, error) {
+	persisted, err := w.base.Load(ctx, key)
+	if err != nil || persisted == nil {
+		return persisted, err
+	}
+	if key.Normalize() == w.key {
+		eff, notice := validateRestoreCWD(persisted.CWD, w.projectDir, w.confine)
+		w.mu.Lock()
+		w.effective = eff
+		w.cwdNotice = notice
+		w.mu.Unlock()
+		if notice != "" {
+			cp := clonePersistedSession(*persisted)
+			cp.CWD = eff
+			cp.InitialCWD = eff
+			return &cp, nil
+		}
+	}
+	return persisted, nil
+}
+
+func (w *wakeArchiveStore) Delete(ctx context.Context, key host.SessionKey) error {
+	return w.base.Delete(ctx, key)
+}
+
+func standalone(a *workspace, p *sheet) error {
+	workDir := p.project
+	if workDir == "" {
+		workDir = a.dir
+	}
+	if p.probeOnly {
+		p.boundary = defaultBoundaryForDir(workDir)
+		return nil
+	}
+	key := p.sessionKey
+	if key.Name == "" {
+		key = host.SessionKey{Namespace: p.boundary.namespace(), Name: p.id}
+	}
+	ask := make(chan *window.Prompt)
+	askViews := make(chan *window.ViewPrompt)
+	release := make(chan struct{})
+	done := make(chan struct{})
+
+	var store host.ArchiveStore = a.archiveStore
+	var wakeStore *wakeArchiveStore
+	if a.archiveStore != nil {
+		wakeStore = newWakeArchiveStore(a.archiveStore, key, workDir, p.boundary.ConfineWorkDir, func(snap *host.PersistedSession) {
+			snap.History = p.collectRedactedHistory(snap.VMGeneration, snap.History)
+		})
+		store = wakeStore
+	}
+
+	bridge := window.NewHostBridgeWithConfig(window.HostBridgeConfig{
+		Key:        key,
+		HumanActor: "user",
+	})
+	mgr, err := host.NewManager(host.Config{
+		DisableReaper: true,
+		VMFactory:     bridge.VMFactory(),
+		ArchiveStore:  store,
+		DefaultCWD:    workDir,
+	})
+	if err != nil {
+		return err
+	}
+	acq, err := mgr.Acquire(context.Background(), key, host.AcquireOptions{CWD: workDir})
+	if err != nil {
+		_ = mgr.Close()
+		return err
+	}
+	ctrl := mgr.SessionControl(key)
+	w, err := window.New(window.Config{
+		WorkDir:            workDir,
+		UserAsker:          window.PromptAsker(ask),
+		ViewHost:           a.makeViewHost(p, askViews),
+		HostBridge:         bridge,
+		HostSessionControl: ctrl,
+	})
+	if err != nil {
+		_ = mgr.Close()
+		return err
+	}
+	if wakeStore != nil {
+		wakeStore.commitReady()
+		_, p.reopenCWDNotice = wakeStore.cwdFallback()
+	}
+	p.win = w
+	p.backend = w
+	p.mgr = mgr
+	p.ctrl = ctrl
+	p.sessionKey = key
+	p.wokeFromArchive = acq.WokeFromArchive
+	p.wokeArchive = acq.PreviousArchive
+	p.wokeHistory = slices.Clone(acq.Session.History)
+	if acq.Session.VMGeneration > 0 {
+		p.generation.Set(acq.Session.VMGeneration)
+	}
+	if acq.PreviousArchive != nil {
+		p.captureArchiveRecord(acq.PreviousArchive, acq.Session.History)
+	}
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-release:
+				return
+			case req := <-ask:
+				a.ask(p, req)
+			case req := <-askViews:
+				a.askView(p, req)
+			}
+		}
+	}()
+	p.release = sync.OnceFunc(func() {
+		close(release)
+		_ = w.Close()
+		_ = mgr.Close()
+		<-done
+	})
+	p.archiveHook = func(reason host.ArchiveReason) (bool, error) {
+		snap, err := mgr.Archive(context.Background(), key, reason)
+		if err == nil {
+			if len(snap.History) == 0 && wakeStore != nil {
+				snap.History = wakeStore.savedHistory()
+			}
+			p.captureSnapshotMetadata(snap)
+			p.release()
+			return true, nil
+		}
+		// Check whether the host VM is still live (e.g. ErrSessionBusy or failed close).
+		if cur, ok := mgr.Get(key); ok && cur.State == host.StateHot {
+			return false, err
+		}
+		// VM was already closed even though persistence failed: detach cleanly
+		// so the window never stays HOT with a nil/dead backend.
+		p.release()
+		return true, err
+	}
+	var closeOnce sync.Once
+	var closeErr error
+	p.closeHook = func() error {
+		closeOnce.Do(func() {
+			closeErr = mgr.CloseSession(context.Background(), key)
+			if errors.Is(closeErr, host.ErrSessionNotFound) {
+				closeErr = nil
+			}
+			p.release()
+		})
+		return closeErr
+	}
+	return nil
+}
+
+type archiveReply struct {
+	archived bool
+	err      error
+}
+
+type archiveCall struct {
+	reason host.ArchiveReason
+	reply  chan archiveReply
+}
+
+type closeCall struct {
+	reply chan error
+}
+
+// A separate CLI host per sheet shares the same configuration validation,
+// bootstrap, path guards, model policy, tool timeout and VM reset machinery
+// as the terminal client. The desktop owns prompts and interrupt delivery.
+func configured(setup func(*cli.App), args ...string) openWindow {
+	return func(a *workspace, p *sheet) error {
+		workDir := p.project
+		if workDir == "" {
+			workDir = a.dir
+		}
+		key := p.sessionKey
+		if key.Name == "" {
+			key = host.SessionKey{Namespace: p.boundary.namespace(), Name: p.id}
+		}
+		app := cli.NewApp("", strings.NewReader(""), io.Discard, io.Discard)
+		app.WorkDir = workDir
+		app.AgentInterrupt = make(chan struct{})
+		if setup != nil {
+			setup(app)
+		}
+		start := make(chan struct{})
+		release := make(chan struct{})
+		done := make(chan struct{})
+		ask := make(chan *window.Prompt)
+		askViews := make(chan *window.ViewPrompt)
+		archiveCh := make(chan archiveCall)
+		closeCh := make(chan closeCall)
+		var hostMgr *host.Manager
+		var boundaryMu sync.Mutex
+		var resolvedBoundary capabilityBoundary
+		var boundaryResolved bool
+		var boundaryMismatch bool
+		primaryOverride := ""
+		if p.project != "" && normalizedPathKey(p.project) != normalizedPathKey(a.dir) {
+			primaryOverride = p.project
+		}
+		var store host.ArchiveStore = a.archiveStore
+		var wakeStore *wakeArchiveStore
+		if a.archiveStore != nil {
+			wakeStore = newWakeArchiveStore(a.archiveStore, key, workDir, p.boundary.ConfineWorkDir, func(snap *host.PersistedSession) {
+				snap.History = p.collectRedactedHistory(snap.VMGeneration, snap.History)
+			})
+			store = wakeStore
+		}
+		app.PermissionDecider = agent.PermissionDeciderFunc(func(ctx context.Context, req agent.PermissionRequest) (agent.PermissionReply, error) {
+			return a.permission(ctx, p, req)
+		})
+		app.Frontend = &cli.WindowFrontend{
+			Ask:            window.PromptAsker(ask),
+			View:           a.makeViewHost(p, askViews),
+			SessionKey:     key,
+			ArchiveStore:   store,
+			PrimaryWorkDir: primaryOverride,
+			ResolveSessionKey: func(wb cli.WindowBoundary) (host.SessionKey, error) {
+				rb := fromCLIBoundary(wb)
+				boundaryMu.Lock()
+				resolvedBoundary = rb
+				boundaryResolved = true
+				boundaryMu.Unlock()
+				if p.probeOnly {
+					return host.SessionKey{}, errBoundaryProbeDone
+				}
+				if p.reopening && p.boundary.normalize().fingerprint() != rb.fingerprint() {
+					boundaryMu.Lock()
+					boundaryMismatch = true
+					boundaryMu.Unlock()
+					return host.SessionKey{}, errBoundaryMismatch
+				}
+				p.boundary = rb
+				resolvedKey := host.SessionKey{Namespace: rb.namespace(), Name: p.id}
+				if wakeStore != nil {
+					wakeStore.mu.Lock()
+					wakeStore.key = resolvedKey.Normalize()
+					wakeStore.projectDir = rb.PrimaryWorkDir
+					wakeStore.confine = rb.ConfineWorkDir
+					wakeStore.mu.Unlock()
+				}
+				return resolvedKey, nil
+			},
+			OnAcquire: func(acq host.AcquireResult, mgr *host.Manager, ctrl *host.SessionControl) {
+				hostMgr = mgr
+				p.mgr = mgr
+				p.ctrl = ctrl
+				p.sessionKey = host.SessionKey{Namespace: acq.Session.Key.Namespace, Name: acq.Session.Key.Name}
+				if p.sessionKey.Name == "" {
+					p.sessionKey = key
+				}
+				p.wokeFromArchive = acq.WokeFromArchive
+				p.wokeArchive = acq.PreviousArchive
+				p.wokeHistory = slices.Clone(acq.Session.History)
+				if acq.Session.VMGeneration > 0 {
+					p.generation.Set(acq.Session.VMGeneration)
+				}
+				if acq.PreviousArchive != nil {
+					p.captureArchiveRecord(acq.PreviousArchive, acq.Session.History)
+				}
+			},
+			Run: func(_ context.Context, w *window.Window, backend console.WindowBackend) error {
+				p.win, p.backend = w, backend
+				if wakeStore != nil {
+					wakeStore.commitReady()
+					_, p.reopenCWDNotice = wakeStore.cwdFallback()
+				}
+				if dir := w.WorkDir(); dir != "" {
+					p.project = canonicalProjectDir(dir)
+				}
+				close(start)
+				for {
+					select {
+					case <-release:
+						return nil
+					case req := <-archiveCh:
+						if hostMgr == nil {
+							req.reply <- archiveReply{archived: true, err: nil}
+							return nil
+						}
+						snap, err := hostMgr.Archive(context.Background(), p.sessionKey, req.reason)
+						if err == nil {
+							if len(snap.History) == 0 && wakeStore != nil {
+								snap.History = wakeStore.savedHistory()
+							}
+							p.captureSnapshotMetadata(snap)
+							req.reply <- archiveReply{archived: true, err: nil}
+							return nil
+						}
+						if cur, ok := hostMgr.Get(p.sessionKey); ok && cur.State == host.StateHot {
+							// Physical VM stayed live; keep Run active so window remains usable.
+							req.reply <- archiveReply{archived: false, err: err}
+							continue
+						}
+						req.reply <- archiveReply{archived: true, err: err}
+						return nil
+					case req := <-closeCh:
+						var err error
+						if hostMgr != nil {
+							err = hostMgr.CloseSession(context.Background(), p.sessionKey)
+							if errors.Is(err, host.ErrSessionNotFound) {
+								err = nil
+							}
+						}
+						req.reply <- err
+						return nil
+					case req := <-ask:
+						a.ask(p, req)
+					case req := <-askViews:
+						a.askView(p, req)
+					}
+				}
+			},
+		}
+		go func() {
+			defer close(done)
+			app.Run(append([]string{"--no-setup", "--confirm", "--append-system-prompt", viewPrompt}, args...))
+		}()
+		select {
+		case <-done:
+			boundaryMu.Lock()
+			rb := resolvedBoundary
+			isResolved := boundaryResolved
+			isMismatch := boundaryMismatch
+			boundaryMu.Unlock()
+			if p.probeOnly {
+				if isResolved {
+					p.boundary = rb
+				} else {
+					p.boundary = defaultBoundaryForDir(workDir)
+				}
+				return nil
+			}
+			if isMismatch {
+				a.updateProjectBoundary(p.projectID, rb)
+				return errBoundaryMismatch
+			}
+			if p.reopening {
+				if isResolved {
+					// Boundary matched, but host initialization/acquire failed (e.g. transient
+					// archive read error). Keep project boundary and archived view intact.
+					return errors.New("加载归档会话失败，请稍后重试")
+				}
+				fallback := defaultBoundaryForDir(workDir)
+				if p.boundary.normalize().fingerprint() != fallback.fingerprint() {
+					a.updateProjectBoundary(p.projectID, fallback)
+					return errBoundaryMismatch
+				}
+			}
+			// A configuration error must not leave a half-mounted workspace
+			// or echo the offending value (which may be a credential).
+			if cli.DetectNesting(app.Getenv).Nested {
+				p.append("note", "嵌套", "在 doro 子进程中已停用嵌套 Agent。当前只运行本地 JS。")
+			} else {
+				p.append("note", "配置", "无法加载 doro 配置。当前只运行本地 JS，未挂载外部模块。可用 doro doctor 检查配置。")
+			}
+			// Fall back under a clean standalone boundary so broken config
+			// never accesses a trusted boundary's archive namespace.
+			fallback := defaultBoundaryForDir(workDir)
+			p.boundary = fallback
+			p.sessionKey = host.SessionKey{Namespace: fallback.namespace(), Name: p.id}
+			a.updateProjectBoundary(p.projectID, fallback)
+			return standalone(a, p)
+		case <-start:
+			boundaryMu.Lock()
+			rb := resolvedBoundary
+			isResolved := boundaryResolved
+			boundaryMu.Unlock()
+			if isResolved {
+				p.boundary = rb
+				a.updateProjectBoundary(p.projectID, rb)
+			}
+			p.release = sync.OnceFunc(func() { close(release); <-done })
+			p.archiveHook = func(reason host.ArchiveReason) (bool, error) {
+				replyCh := make(chan archiveReply, 1)
+				select {
+				case archiveCh <- archiveCall{reason: reason, reply: replyCh}:
+					res := <-replyCh
+					if res.archived {
+						<-done
+					}
+					return res.archived, res.err
+				case <-done:
+					return true, nil
+				}
+			}
+			var closeOnce sync.Once
+			var closeErr error
+			p.closeHook = func() error {
+				closeOnce.Do(func() {
+					replyCh := make(chan error, 1)
+					select {
+					case closeCh <- closeCall{reply: replyCh}:
+						closeErr = <-replyCh
+						<-done
+					case <-done:
+					}
+				})
+				return closeErr
+			}
+			if d := p.win.Doro(); d != nil {
+				p.model.Set(d.Status().Model)
+				if !p.reopening {
+					p.ai.Set(true)
+				}
+			} else {
+				p.model.Set("")
+				if p.ai.Peek() {
+					// Model unavailable on reopen: swap buffers cleanly back to JS.
+					p.swapBuffersForMode(false)
+				}
+			}
+			return nil
+		}
+	}
+}
+
+func (a *workspace) makeViewHost(p *sheet, askViews chan<- *window.ViewPrompt) window.ViewHost {
+	return window.PromptViewHost(func(_ context.Context, req window.ViewRequest) (any, error) {
+		card, err := deepview.ParseValue(req.Title, req.View)
+		if err != nil {
+			return nil, errors.New("show_view: invalid or unsupported Deep View specification")
+		}
+		if card.Interactive || len(card.InputNodes()) > 0 {
+			return nil, errors.New("show_view: display-only views cannot include form inputs, options, or submit; use ask_view")
+		}
+		var redact func(string) string
+		if p.win != nil {
+			redact = p.win.DisplayRedactor()
+		}
+		if !card.Visible(redact) {
+			return nil, errors.New("show_view: view contains redacted content")
+		}
+		if !a.closed.Load() && a.c != nil {
+			expectedWin := p.win
+			a.c.Post(func() {
+				if a.closed.Load() || p.ended.Peek() || p.state.Peek() != stateHot || p.win != expectedWin {
+					return
+				}
+				v := newCard(card, "")
+				v.redact = redact
+				p.number++
+				p.beforeTail(&row{
+					id:      p.number,
+					kind:    "view",
+					caption: "视图",
+					text:    v.safe(card.AccessibleText()),
+					card:    v,
+					filter:  redact,
+				})
+				a.markUnreadIfInactive(p)
+				if p.list != nil && p.list.AtEnd() {
+					p.list.ScrollToEnd()
+				}
+			})
+		}
+		return map[string]any{
+			"id":    req.RequestID,
+			"title": card.Title,
+			"shown": true,
+		}, nil
+	}, askViews)
+}
+
+type interaction struct {
+	reply      *ui.Signal[string]
+	asJS       *ui.Signal[bool]
+	question   *window.Prompt
+	viewPrompt *window.ViewPrompt
+	formCard   *deepview.Card
+	formRedact func(string) string
+	confirm    *agent.PermissionRequest
+	detail     string
+	inputs     string
+	field      ui.Element
+	done       <-chan struct{}
+	decision   chan bool
+	once       sync.Once
+}
+
+func (v *interaction) rejectOnDrop() {
+	if v == nil {
+		return
+	}
+	if v.viewPrompt != nil {
+		v.viewPrompt.Cancel(v.viewPrompt.Request.Submission, window.ErrViewCancelled)
+	}
+	if v.confirm != nil {
+		v.decide(false)
+	}
+}
+
+func (a *workspace) present(p *sheet, v *interaction) {
+	if a.closed.Load() || a.c == nil {
+		v.rejectOnDrop()
+		return
+	}
+	a.c.Post(func() {
+		if a.closed.Load() || p.run.Peek() == nil {
+			v.rejectOnDrop()
+			return
+		}
+		select {
+		case <-v.done:
+			return
+		default:
+		}
+		if v.question != nil {
+			p.consume(console.WindowEvent{Type: console.EventAskPrompt, AskPrompt: &console.AskPromptEvent{Question: v.question.Request.Question}})
+		}
+		p.waiting.Set(v)
+		a.markUnreadIfInactive(p)
+		if p.list != nil && p.list.AtEnd() {
+			p.list.ScrollToEnd()
+		}
+	})
+}
+
+func (a *workspace) dismiss(p *sheet, v *interaction) {
+	if a.closed.Load() || a.c == nil {
+		return
+	}
+	a.c.Post(func() {
+		if !a.closed.Load() && p.waiting.Peek() == v {
+			p.waiting.Set(nil)
+		}
+	})
+}
+
+func (a *workspace) ask(p *sheet, q *window.Prompt) {
+	v := &interaction{question: q, done: q.Done()}
+	a.present(p, v)
+	go func() { <-v.done; a.dismiss(p, v) }()
+}
+
+func (a *workspace) askView(p *sheet, q *window.ViewPrompt) {
+	card, err := deepview.ParseValue(q.Request.Title, q.Request.View)
+	if err != nil || !card.Interactive {
+		q.Cancel(q.Request.Submission, errors.New("ask_view requires a valid interactive card with options or submit"))
+		return
+	}
+	var redact func(string) string
+	if p.win != nil {
+		redact = p.win.DisplayRedactor()
+	}
+	if !card.Visible(redact) {
+		q.Cancel(q.Request.Submission, errors.New("ask_view contains redacted content"))
+		return
+	}
+	v := &interaction{
+		viewPrompt: q,
+		formCard:   card,
+		formRedact: redact,
+		done:       q.Done(),
+	}
+	a.present(p, v)
+	go func() {
+		<-v.done
+		a.settleView(p, v)
+	}()
+}
+
+func (a *workspace) settleView(p *sheet, v *interaction) {
+	if a.closed.Load() || a.c == nil {
+		return
+	}
+	a.c.Post(func() {
+		if a.closed.Load() {
+			return
+		}
+		if v.viewPrompt != nil && v.formCard != nil {
+			st := p.formStateFor(v.viewPrompt.Request.RequestID, v.formCard, v.formRedact)
+			st.settleClosed(p, v.viewPrompt.Err())
+		}
+		if p.waiting.Peek() == v {
+			p.waiting.Set(nil)
+		}
+	})
+}
+
+func (a *workspace) permission(ctx context.Context, p *sheet, req agent.PermissionRequest) (agent.PermissionReply, error) {
+	deny := agent.PermissionReply{Decision: agent.PermissionDeny, Reason: "declined"}
+	if a.closed.Load() {
+		return deny, context.Canceled
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	v := &interaction{confirm: &req, decision: make(chan bool, 1), done: ctx.Done(), detail: req.Code}
+	if len(req.Inputs) > 0 {
+		data, err := json.MarshalIndent(req.Inputs, "", "  ")
+		if err != nil {
+			return deny, err
+		}
+		v.inputs = string(data)
+	}
+	a.present(p, v)
+	defer a.dismiss(p, v)
+	select {
+	case <-ctx.Done():
+		return deny, ctx.Err()
+	case allowed := <-v.decision:
+		if ctx.Err() != nil {
+			return deny, ctx.Err()
+		}
+		if !allowed {
+			return deny, nil
+		}
+		return agent.PermissionReply{Decision: agent.PermissionAllow, Reason: "approved once"}, nil
+	}
+}
+
+func (v *interaction) decide(allow bool) {
+	if v.confirm == nil {
+		return
+	}
+	v.once.Do(func() {
+		select {
+		case <-v.done:
+		case v.decision <- allow:
+		}
+	})
+}
+
+// Only an explicit user answer resumes a question. The JS/AI prompt mode
+// never determines a permission decision.
+func (v *interaction) answer(text string, asJS bool) bool {
+	if v.question == nil || (!asJS && strings.TrimSpace(text) == "") {
+		return false
+	}
+	code, cls := console.PrepareInput(text, !asJS)
+	reply := window.UserAskReply{EvaluateAsJS: true, RawInput: code}
+	if cls.Kind == console.InputCommentOnly {
+		reply.CommentText = &cls.CommentText
+	}
+	return v.question.Reply(v.question.Request.Submission, reply)
+}
+
+// submitView delivers a validated structured object through the dedicated
+// ViewPrompt channel. It can never authorize a PermissionRequest.
+func (v *interaction) submitView(answer any) bool {
+	if v == nil || v.viewPrompt == nil {
+		return false
+	}
+	return v.viewPrompt.Reply(v.viewPrompt.Request.Submission, answer)
+}
+
+func (v *interaction) cancelView() bool {
+	if v == nil || v.viewPrompt == nil {
+		return false
+	}
+	return v.viewPrompt.Cancel(v.viewPrompt.Request.Submission, window.ErrViewCancelled)
+}
+
+func (p *sheet) selectModel(name string) error {
+	if p.state.Peek() != stateHot || p.win == nil || p.run.Peek() != nil || p.ended.Peek() {
+		return errors.New("请等当前执行结束后再切换模型")
+	}
+	d := p.win.Doro()
+	if d == nil {
+		return window.ErrModelNotConfigured
+	}
+	if _, err := d.Set(map[string]any{"model": name}); err != nil {
+		return errors.New("切换模型失败，请检查模型配置")
+	}
+	p.model.Set(d.Status().Model)
+	p.modelRevision.Update(func(n int) int { return n + 1 })
+	return nil
+}
+
+func (p *sheet) setEffort(e llm.ReasoningEffort) error {
+	if p.state.Peek() != stateHot || p.win == nil || p.run.Peek() != nil || p.ended.Peek() {
+		return errors.New("请等当前执行结束后再调整推理强度")
+	}
+	d := p.win.Doro()
+	if d == nil {
+		return window.ErrModelNotConfigured
+	}
+	if err := d.SetReasoningEffort(e); err != nil {
+		return errors.New("当前模型不支持这个推理强度")
+	}
+	p.modelRevision.Update(func(n int) int { return n + 1 })
+	return nil
+}
+
+func (p *sheet) swapBuffersForMode(ai bool) {
+	if p.ai.Peek() == ai {
+		return
+	}
+	p.saved, p.otherSaved = p.otherSaved, p.saved
+	p.pos, p.otherPos = p.otherPos, p.pos
+	p.draft, p.alternate = p.alternate, p.draft
+	p.history, p.otherHistory = p.otherHistory, p.history
+	p.ai.Set(ai)
+}
+
+func (p *sheet) toggleMode() {
+	if p.state.Peek() != stateHot || p.win == nil || p.win.Doro() == nil || p.run.Peek() != nil || p.ended.Peek() {
+		return
+	}
+	if st := p.editors[p.draft]; st != nil && st.Composing() {
+		return
+	}
+	p.swapBuffersForMode(!p.ai.Peek())
+}

@@ -219,8 +219,9 @@ func TestEnumerationProbeFailureDoesNotClaimCompleteness(t *testing.T) {
 	if p.allowed(w, filepath.Join(filepath.Dir(root), "other"), entries[0]) || p.unknown != "" {
 		t.Fatal("excluded path changed coverage")
 	}
-	// A NUL path makes Lstat fail on all supported OSes, including for root.
-	if p.allowed(w, filepath.Join(root, "bad\x00name"), entries[0]) || p.unknown != "ioError" {
+	// A NUL path makes Lstat fail on all supported OSes when probing a link entry.
+	linkEntry := fakeDirEntry{name: "bad\x00name", typ: os.ModeSymlink}
+	if p.allowed(w, filepath.Join(root, "bad\x00name"), linkEntry) || p.unknown != "ioError" {
 		t.Fatalf("probe: %+v", p)
 	}
 	if p.canProbe() || p.result("fs.list").SourceWarning.Reason != "ioError" {

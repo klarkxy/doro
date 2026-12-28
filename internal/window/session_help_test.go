@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/klarkxy/doro/internal/tui"
+	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -52,7 +52,7 @@ func TestSessionHelpDistinguishesRecordedAndLiveResults(t *testing.T) {
 	}
 	defer w.Close()
 	for _, code := range []string{"42", "session.reset()"} {
-		if _, err := w.Submit(t.Context(), tui.SubmitRequest{Code: code}, nil); err != nil {
+		if _, err := w.Submit(t.Context(), console.SubmitRequest{Code: code}, nil); err != nil {
 			t.Fatal(err)
 		}
 	}

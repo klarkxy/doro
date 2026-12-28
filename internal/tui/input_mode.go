@@ -7,6 +7,8 @@ import (
 	"io"
 	"strings"
 	"sync/atomic"
+
+	"github.com/klarkxy/doro/internal/console"
 )
 
 // The zero value keeps stream input and confirmation prompts on the original JS
@@ -36,26 +38,8 @@ func (m inputMode) command(line string) inputMode {
 	return ""
 }
 
-// All four JS line terminators must start a new comment, even in a single
-// pasted string. A line comment cannot be closed by a literal */ in prose.
-var commentBreaks = strings.NewReplacer(
-	"\r\n", "\n// ", "\r", "\n// ", "\n", "\n// ",
-	"\u2028", "\n// ", "\u2029", "\n// ",
-)
-
-func (m inputMode) prepare(text string) (string, InputClassification) {
-	if m != aiInput {
-		return text, ClassifyInput(text)
-	}
-	if strings.TrimSpace(text) == "" {
-		return "", InputClassification{Kind: InputEmpty}
-	}
-	// Pass through the original question. ClassifyInput intentionally trims
-	// ordinary JS comments and drops blank lines.
-	return "// " + commentBreaks.Replace(text), InputClassification{
-		Kind:        InputCommentOnly,
-		CommentText: text,
-	}
+func (m inputMode) prepare(text string) (string, console.InputClassification) {
+	return console.PrepareInput(text, m == aiInput)
 }
 
 // Pass editing options through ReadLine so a decorator that exposes only
@@ -115,9 +99,9 @@ func (input *lineInput) collect(ctx context.Context, ed LineEditor, primary, con
 		} else {
 			buf.WriteByte('\n')
 		}
-		stripped, explicit := StripTrailingLineContinuation(line)
+		stripped, explicit := console.StripTrailingLineContinuation(line)
 		buf.WriteString(stripped)
-		if !explicit && (m == aiInput || !IsIncompleteJS(buf.String())) {
+		if !explicit && (m == aiInput || !console.IsIncompleteJS(buf.String())) {
 			break
 		}
 	}
@@ -193,24 +177,24 @@ func (t *TUI) promptErrorLocked(ctx context.Context, p *inputPrompt, err error) 
 	return err
 }
 
-func (t *TUI) readSubmission(ctx context.Context, depth int) (string, InputClassification, error) {
+func (t *TUI) readSubmission(ctx context.Context, depth int) (string, console.InputClassification, error) {
 	p, err := t.beginPrompt(ctx, false)
 	if err != nil {
-		return "", InputClassification{}, err
+		return "", console.InputClassification{}, err
 	}
 	return t.readPrompt(ctx, p, depth)
 }
 
 // readPrompt is shared by the top-level prompt and user.ask replies.
-func (t *TUI) readPrompt(ctx context.Context, p *inputPrompt, depth int) (string, InputClassification, error) {
+func (t *TUI) readPrompt(ctx context.Context, p *inputPrompt, depth int) (string, console.InputClassification, error) {
 	for {
 		label := t.actor
 		if p.mode != "" {
 			label += " [" + string(p.mode) + "]"
 		}
-		theme, _, _, _, _, _, _ := t.renderer.snapshot()
-		primary := FormatPromptForRole(label, depth, true, theme)
-		cont := FormatContPrompt(label, depth, theme)
+		theme := t.renderer.Theme()
+		primary := console.FormatPromptForRole(label, depth, true, theme)
+		cont := console.FormatContPrompt(label, depth, theme)
 		input := lineInput{mode: p.mode, prompt: p}
 		text, next, err := input.collect(ctx, t.editor, primary, cont)
 		code, cls := p.mode.prepare(text)
@@ -218,24 +202,24 @@ func (t *TUI) readPrompt(ctx context.Context, p *inputPrompt, depth int) (string
 		t.inputMu.Lock()
 		if err := t.promptErrorLocked(ctx, p, err); err != nil {
 			t.inputMu.Unlock()
-			return "", InputClassification{}, err
+			return "", console.InputClassification{}, err
 		}
 		switch {
 		case next == "":
 			input.remember(t.editor, text)
 			t.inputMu.Unlock()
-			if p.mode == aiInput && cls.Kind == InputEmpty {
+			if p.mode == aiInput && cls.Kind == console.InputEmpty {
 				continue
 			}
 			return code, cls, nil
 		case next == aiInput && !t.cfg.HasModel:
 			t.inputMu.Unlock()
-			if err := t.consumer.Consume(WindowEvent{
-				Type:       EventSystemNotice,
+			if err := t.consumer.Consume(console.WindowEvent{
+				Type:       console.EventSystemNotice,
 				FloorDepth: depth,
 				Notice:     "未配置模型，无法切换到 AI。当前仍为 JS 模式。",
 			}); err != nil {
-				return "", InputClassification{}, err
+				return "", console.InputClassification{}, err
 			}
 		default:
 			t.inputMode, p.mode = next, next

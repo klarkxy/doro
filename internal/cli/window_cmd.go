@@ -2,15 +2,19 @@ package cli
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/llm"
@@ -19,6 +23,98 @@ import (
 	"github.com/klarkxy/doro/internal/window"
 	"github.com/klarkxy/doro/mode"
 )
+
+// WindowBoundary describes the secret-free capability & resource boundary
+// resolved for an interactive window before session acquisition.
+type WindowBoundary struct {
+	PrimaryWorkDir string
+	WorkDirs       []string
+	Presets        []string
+	Capabilities   []string
+	TrustMode      bool
+	ConfineWorkDir bool
+	GuardrailsHash string
+	ModulesDir     string
+	MCPDigest      string
+}
+
+func buildWindowBoundary(opts interactiveWindowOptions) WindowBoundary {
+	var guardrailsHash string
+	prot := normalizeSortedUnique(opts.Common.Guardrails.ProtectedPaths)
+	protWrite := normalizeSortedUnique(opts.Common.Guardrails.ProtectedWritePaths)
+	allowed := normalizeSortedUnique(opts.Common.Guardrails.AllowedPaths)
+	if len(prot) > 0 || len(protWrite) > 0 || len(allowed) > 0 {
+		raw, _ := json.Marshal(struct {
+			P []string `json:"p,omitempty"`
+			W []string `json:"w,omitempty"`
+			A []string `json:"a,omitempty"`
+		}{P: prot, W: protWrite, A: allowed})
+		sum := sha256.Sum256(raw)
+		guardrailsHash = hex.EncodeToString(sum[:12])
+	}
+	var mcpDigest string
+	if len(opts.Common.MCPServers) > 0 {
+		if specs, err := preset.ParseMCPServerSpecs(opts.Common.MCPServers); err == nil && len(specs) > 0 {
+			slices.SortFunc(specs, func(a, b preset.MCPServerSpec) int {
+				return strings.Compare(a.Name, b.Name)
+			})
+			raw, _ := json.Marshal(specs)
+			sum := sha256.Sum256(raw)
+			mcpDigest = hex.EncodeToString(sum[:12])
+		} else {
+			rawSpecs := normalizeSortedUnique(opts.Common.MCPServers)
+			raw, _ := json.Marshal(rawSpecs)
+			sum := sha256.Sum256(raw)
+			mcpDigest = hex.EncodeToString(sum[:12])
+		}
+	}
+	return WindowBoundary{
+		PrimaryWorkDir: opts.Effective.WorkDir,
+		WorkDirs:       slices.Clone(opts.Effective.WorkDirs),
+		Presets:        slices.Clone(opts.Effective.Presets),
+		Capabilities:   slices.Clone(opts.Effective.RegisteredModules),
+		TrustMode:      opts.Common.TrustMode,
+		ConfineWorkDir: opts.Common.ConfineWorkDir,
+		GuardrailsHash: guardrailsHash,
+		ModulesDir:     opts.Effective.ModulesDir,
+		MCPDigest:      mcpDigest,
+	}
+}
+
+func normalizeSortedUnique(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
+	for _, raw := range in {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			continue
+		}
+		if _, dup := seen[v]; dup {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// WindowFrontend attaches an in-process view to a configured interactive
+// window. The callback must not use the window after returning. As with the
+// terminal, host policy and credentials are resolved before invoking Run.
+type WindowFrontend struct {
+	Ask               window.UserAsker
+	View              window.ViewHost
+	Run               func(context.Context, *window.Window, console.WindowBackend) error
+	SessionKey        host.SessionKey
+	ArchiveStore      host.ArchiveStore
+	PrimaryWorkDir    string
+	ResolveSessionKey func(WindowBoundary) (host.SessionKey, error)
+	OnAcquire         func(host.AcquireResult, *host.Manager, *host.SessionControl)
+}
 
 type interactiveWindowOptions struct {
 	Mode           Mode
@@ -134,13 +230,41 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	// Keep the real directory selected at startup, including on reset.
 	// A symlink used to open the workspace can later point elsewhere.
 	dirs := opts.Common.EffectiveWorkDirs(opts.Effective.WorkDir)
-	for i, dir := range dirs {
-		dirs[i] = host.ResolveWorkspaceDir(dir)
+	dirsChanged := false
+	if a.Frontend != nil && strings.TrimSpace(a.Frontend.PrimaryWorkDir) != "" {
+		primary := host.ResolveWorkspaceDir(a.Frontend.PrimaryWorkDir)
+		reordered := []string{primary}
+		for _, dir := range dirs {
+			resolved := host.ResolveWorkspaceDir(dir)
+			if resolved != "" && resolved != primary && !slices.Contains(reordered, resolved) {
+				reordered = append(reordered, resolved)
+			}
+		}
+		if !slices.Equal(reordered, dirs) {
+			dirsChanged = true
+		}
+		dirs = reordered
+	} else {
+		for i, dir := range dirs {
+			dirs[i] = host.ResolveWorkspaceDir(dir)
+		}
 	}
 	if len(dirs) > 0 {
 		opts.Common.WorkDirs = dirs
 		opts.Common.WorkDir = dirs[0]
 		opts.Effective.WorkDir = dirs[0]
+		opts.Effective.WorkDirs = slices.Clone(dirs)
+	}
+	// If desktop overrode PrimaryWorkDir after CLI pre-built modules (e.g. with
+	// confine_workdir enabled), discard the pre-built bundle so generation 1
+	// constructs modules with the exact merged workspace directory list.
+	if dirsChanged {
+		initialBuildMu.Lock()
+		if initialBuild != nil {
+			_ = initialBuild.Close()
+			initialBuild = nil
+		}
+		initialBuildMu.Unlock()
 	}
 	hasCoding := hasCodingPreset(opts.Effective.Presets)
 	var saveFunc func(context.Context, string, []byte) (string, error)
@@ -155,6 +279,24 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	}
 
 	sessionKey := host.SessionKey{Namespace: "tui", Name: "main"}
+	var archiveStore host.ArchiveStore
+	if a.Frontend != nil {
+		if a.Frontend.Run == nil {
+			return ExitSyntaxError
+		}
+		if a.Frontend.ResolveSessionKey != nil {
+			resolvedKey, err := a.Frontend.ResolveSessionKey(buildWindowBoundary(opts))
+			if err != nil {
+				return ExitRuntimeError
+			}
+			sessionKey = resolvedKey.Normalize()
+		} else if a.Frontend.SessionKey.Name != "" {
+			sessionKey = a.Frontend.SessionKey.Normalize()
+		} else {
+			sessionKey.Namespace = "desktop"
+		}
+		archiveStore = a.Frontend.ArchiveStore
+	}
 	bridge := window.NewHostBridgeWithConfig(window.HostBridgeConfig{
 		Key:        sessionKey,
 		HumanActor: "user",
@@ -182,6 +324,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	mgr, err := host.NewManager(host.Config{
 		DisableReaper: true,
 		VMFactory:     bridge.VMFactory(),
+		ArchiveStore:  archiveStore,
 		DefaultCWD:    opts.Effective.WorkDir,
 	})
 	if err != nil {
@@ -190,7 +333,8 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	}
 	defer func() { _ = mgr.Close() }()
 
-	if _, err := mgr.Acquire(ctx, sessionKey, host.AcquireOptions{CWD: opts.Effective.WorkDir}); err != nil {
+	acqRes, err := mgr.Acquire(ctx, sessionKey, host.AcquireOptions{CWD: opts.Effective.WorkDir})
+	if err != nil {
 		fmt.Fprintf(a.stderr(), "doro: acquire window session: %v\n", err)
 		return ExitRuntimeError
 	}
@@ -206,10 +350,10 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	plain := !interactive
 	color := !plain && !noColor
 
-	// Single shared *tui.Renderer passed to BOTH *window.Window and *tui.TUI so
+	// Single shared *console.Renderer passed to BOTH *window.Window and *tui.TUI so
 	// `session.set({ fold, result_fold, agent_code_fold, color })` updates both
 	// terminal scrollback and Agent context identically.
-	sharedRenderer := tui.NewRenderer(a.stdout(), tui.RenderConfig{
+	sharedRenderer := console.NewRenderer(a.stdout(), console.RenderConfig{
 		Color:      color,
 		HumanActor: "user",
 	})
@@ -224,15 +368,27 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 			return window.UserAskReply{}, err
 		}
 		reply := window.UserAskReply{RawInput: raw, EvaluateAsJS: true}
-		if cls.Kind == tui.InputCommentOnly {
+		if cls.Kind == console.InputCommentOnly {
 			reply.CommentText = &cls.CommentText
 		}
 		return reply, nil
 	}
 
+	var viewHost window.ViewHost
+	if a.Frontend != nil {
+		userAsker = a.Frontend.Ask
+		viewHost = a.Frontend.View
+		sharedRenderer = console.NewRenderer(nil, console.RenderConfig{HumanActor: "user"})
+	}
+
 	var doroCfg *window.DoroConfig
 	if opts.HasModel && client != nil {
 		decider := a.PermissionDecider
+		if decider == nil && a.Frontend != nil {
+			decider = agent.PermissionDeciderFunc(func(context.Context, agent.PermissionRequest) (agent.PermissionReply, error) {
+				return agent.PermissionReply{Decision: agent.PermissionDeny, Reason: "no permission handler"}, nil
+			})
+		}
 		if decider == nil && opts.Confirm {
 			decider = agent.PermissionDeciderFunc(func(pCtx context.Context, req agent.PermissionRequest) (agent.PermissionReply, error) {
 				if ui == nil || (!interactive && !opts.ForcePrompt) {
@@ -244,7 +400,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 				question := fmt.Sprintf("Allow run_code? [y/N]\n%s", strings.TrimSpace(req.Code))
 				ans, err := ui.PromptConfirmation(pCtx, question)
 				if err != nil {
-					if errors.Is(err, tui.ErrInterrupted) || errors.Is(err, context.Canceled) {
+					if errors.Is(err, console.ErrInterrupted) || errors.Is(err, context.Canceled) {
 						return agent.PermissionReply{Decision: agent.PermissionDeny, Reason: "interrupted"}, err
 					}
 					return agent.PermissionReply{Decision: agent.PermissionDeny, Reason: err.Error()}, nil
@@ -302,6 +458,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	win, err := window.New(window.Config{
 		HumanActor:         "user",
 		UserAsker:          userAsker,
+		ViewHost:           viewHost,
 		Agent:              doroCfg,
 		Renderer:           sharedRenderer,
 		WorkDir:            opts.Effective.WorkDir,
@@ -329,25 +486,33 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		debugRec:          opts.DebugRecorder,
 	}
 
-	showPrompt := interactive || opts.ForcePrompt
-	tuiCfg := tui.Config{
-		Backend:     backend,
-		HasModel:    doroCfg != nil,
-		Editor:      opts.Editor,
-		Actor:       "user",
-		Stdin:       a.stdin(),
-		Stdout:      a.stdout(),
-		Stderr:      a.stderr(),
-		InterruptCh: opts.InterruptCh,
-		PlainMode:   plain,
-		ShowPrompt:  &showPrompt,
-		LookupEnv:   lookupEnv,
-		Renderer:    sharedRenderer,
-	}
-	ui = tui.New(tuiCfg)
-	defer func() { _ = ui.Close() }()
+	var runErr error
+	if a.Frontend != nil {
+		if a.Frontend.OnAcquire != nil {
+			a.Frontend.OnAcquire(acqRes, mgr, ctrl)
+		}
+		runErr = a.Frontend.Run(ctx, win, backend)
+	} else {
+		showPrompt := interactive || opts.ForcePrompt
+		tuiCfg := tui.Config{
+			Backend:     backend,
+			HasModel:    doroCfg != nil,
+			Editor:      opts.Editor,
+			Actor:       "user",
+			Stdin:       a.stdin(),
+			Stdout:      a.stdout(),
+			Stderr:      a.stderr(),
+			InterruptCh: opts.InterruptCh,
+			PlainMode:   plain,
+			ShowPrompt:  &showPrompt,
+			LookupEnv:   lookupEnv,
+			Renderer:    sharedRenderer,
+		}
+		ui = tui.New(tuiCfg)
+		defer func() { _ = ui.Close() }()
 
-	runErr := ui.Run(ctx)
+		runErr = ui.Run(ctx)
+	}
 
 	if opts.HasModel && opts.HistoryPath != "" && win.Doro() != nil {
 		toSave := mergePreservedHistoryPrefix(rawInitialHistory, win.Doro().History())
@@ -361,7 +526,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		fmt.Fprintf(a.stderr(), "doro: %v\n", runErr)
 		return ExitRuntimeError
 	}
-	if ui.Exited() {
+	if ui != nil && ui.Exited() {
 		return ui.LastExitCode()
 	}
 	return ExitOK
@@ -374,7 +539,7 @@ type cliWindowBackend struct {
 	debugRec          *debuglog.Recorder
 }
 
-func (b *cliWindowBackend) Submit(ctx context.Context, req tui.SubmitRequest, emit func(tui.WindowEvent) error) (tui.SubmitOutcome, error) {
+func (b *cliWindowBackend) Submit(ctx context.Context, req console.SubmitRequest, emit func(console.WindowEvent) error) (console.SubmitOutcome, error) {
 	submitCtx := ctx
 	var cancel context.CancelFunc
 	if b.applyHumanTimeout && b.turnTimeout > 0 {
@@ -395,9 +560,9 @@ func (b *cliWindowBackend) Submit(ctx context.Context, req tui.SubmitRequest, em
 			callStartAt = make(map[string]time.Time)
 			pendingBG   = make(map[int]*agent.BackgroundLogsEvent)
 		)
-		wrappedEmit = func(ev tui.WindowEvent) error {
+		wrappedEmit = func(ev console.WindowEvent) error {
 			switch ev.Type {
-			case tui.EventToolCallStart:
+			case console.EventToolCallStart:
 				if ev.ToolCall != nil && ev.ToolCall.CallID != "" {
 					recMu.Lock()
 					cp := *ev.ToolCall
@@ -405,14 +570,14 @@ func (b *cliWindowBackend) Submit(ctx context.Context, req tui.SubmitRequest, em
 					callStartAt[cp.CallID] = time.Now()
 					recMu.Unlock()
 				}
-			case tui.EventBackgroundLogs:
+			case console.EventBackgroundLogs:
 				if ev.BackgroundLogs != nil {
 					recMu.Lock()
 					cp := *ev.BackgroundLogs
 					pendingBG[ev.FloorDepth] = &cp
 					recMu.Unlock()
 				}
-			case tui.EventToolCallResult:
+			case console.EventToolCallResult:
 				if tr := ev.ToolResult; tr != nil {
 					recMu.Lock()
 					tc := callStarts[tr.CallID]
@@ -505,7 +670,7 @@ func buildPrintModeWindowRunner(
 ) (*window.Window, *printModeWindowRunner, error) {
 	var asker window.UserAsker = window.UnattendedUserAsker("-p")
 	if jsonMode && emitJSON != nil {
-		asker = window.JSONEventUserAsker(func(ev tui.WindowEvent) error {
+		asker = window.JSONEventUserAsker(func(ev console.WindowEvent) error {
 			return emitJSON(ev)
 		}, nil)
 	}

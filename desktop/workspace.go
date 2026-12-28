@@ -1,0 +1,1316 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
+
+	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/console"
+	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/window"
+	"github.com/klarkxy/doro/mode"
+)
+
+// The signal graph belongs to the UI thread. Workers deliver immutable messages
+// to that thread, always addressed to the sheet that started the evaluation.
+type workspace struct {
+	open                        openWindow
+	archiveStore                host.ArchiveStore
+	panels                      *ui.Signal[[]*panel]
+	panel                       *ui.Signal[*panel]
+	variables                   *panel
+	plugins                     *pluginHost
+	dir, path, statePath        string
+	c                           *ui.Context
+	projects                    *ui.Signal[[]*projectRecord]
+	selectedProject             *ui.Signal[string]
+	current                     *ui.Signal[string]
+	sheets                      *ui.Signal[[]*sheet]
+	searchQuery                 *ui.Signal[string]
+	searchScope                 *ui.Signal[string]
+	searchFieldWide             ui.Element
+	searchFieldNarrow           ui.Element
+	searchRev                   *ui.Signal[int]
+	ownedWindows                map[string]bool
+	removedWindows              map[string]bool
+	removedProjects             map[string]bool
+	addProjectOpen              *ui.Signal[bool]
+	addProjectInput             *ui.Signal[string]
+	addProjectErr               *ui.Signal[string]
+	renameOpen                  *ui.Signal[bool]
+	renameTargetID              string
+	renameInput                 *ui.Signal[string]
+	renameErr                   *ui.Signal[string]
+	left, right                 *ui.Signal[bool]
+	leftWidth, rightWidth, zoom *ui.Signal[float32]
+	font                        *ui.Signal[int]
+	drawer, inspector           *ui.Signal[bool]
+	errorText                   *ui.Signal[string]
+	picker                      *ui.Signal[bool]
+	closed                      atomic.Bool
+	restoringState              bool
+	stateReadOnly               bool
+	next                        int
+}
+
+type layout struct {
+	Left, Right                 bool
+	LeftWidth, RightWidth, Zoom float32
+	Font                        int
+}
+
+func loadLayout(path string) layout {
+	defaults := layout{Left: true, LeftWidth: 244, RightWidth: 304, Zoom: 1, Font: 15}
+	if path == "" {
+		return defaults
+	}
+	data, err := os.ReadFile(path)
+	l := defaults
+	if err != nil || json.Unmarshal(data, &l) != nil {
+		return defaults
+	}
+	l.LeftWidth = max(168, min(420, l.LeftWidth))
+	l.RightWidth = max(200, min(500, l.RightWidth))
+	l.Zoom = max(.8, min(1.4, l.Zoom))
+	l.Font = max(12, min(24, l.Font))
+	return l
+}
+
+func saveLayout(path string, l layout) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".layout-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	err = json.NewEncoder(f).Encode(l)
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(f.Name(), path)
+}
+
+type workspaceOptions struct {
+	Boundary *capabilityBoundary
+}
+
+func newWorkspace(dir, path string) (*workspace, error) {
+	return workspaceWith(dir, path, standalone)
+}
+
+func workspaceWith(dir, path string, open openWindow) (*workspace, error) {
+	return workspaceWithOptions(dir, path, open, workspaceOptions{})
+}
+
+func workspaceWithOptions(dir, path string, open openWindow, opts workspaceOptions) (*workspace, error) {
+	l := loadLayout(path)
+	var store host.ArchiveStore
+	if dirPath := archiveStoreDir(path); dirPath != "" {
+		cfg := host.DefaultFileArchiveStoreConfig()
+		cfg.Dir = dirPath
+		fs, err := host.NewFileArchiveStore(cfg)
+		if err != nil {
+			return nil, err
+		}
+		store = fs
+	} else {
+		store = newMemArchiveStore()
+	}
+
+	canonDir := canonicalProjectDir(dir)
+	a := &workspace{
+		dir: canonDir, path: path, statePath: workspaceStatePath(path),
+		open: open, archiveStore: store,
+		panels: ui.NewSignalFunc([]*panel{}, nil), panel: ui.NewSignal[*panel](nil),
+		projects: ui.NewSignalFunc([]*projectRecord{}, nil), selectedProject: ui.NewSignal(""),
+		sheets: ui.NewSignalFunc([]*sheet{}, nil), current: ui.NewSignal(""),
+		searchQuery: ui.NewSignal(""), searchScope: ui.NewSignal(searchScopeProject), searchRev: ui.NewSignal(0),
+		ownedWindows: make(map[string]bool), removedWindows: make(map[string]bool), removedProjects: make(map[string]bool),
+		addProjectOpen: ui.NewSignal(false), addProjectInput: ui.NewSignal(""), addProjectErr: ui.NewSignal(""),
+		renameOpen: ui.NewSignal(false), renameInput: ui.NewSignal(""), renameErr: ui.NewSignal(""),
+		left: ui.NewSignal(l.Left), right: ui.NewSignal(l.Right),
+		leftWidth: ui.NewSignal(l.LeftWidth), rightWidth: ui.NewSignal(l.RightWidth),
+		font: ui.NewSignal(l.Font), zoom: ui.NewSignal(l.Zoom),
+		drawer: ui.NewSignal(false), inspector: ui.NewSignal(false), errorText: ui.NewSignal(""), picker: ui.NewSignal(false),
+	}
+	a.variables = &panel{id: "doro.variables", title: "变量与结果", glyph: "braces", render: a.inspectorView}
+	if _, err := a.registerPanel(a.variables); err != nil {
+		return nil, err
+	}
+	a.hydrateOrInit(canonDir, opts.Boundary)
+	a.initPlugins()
+	if len(a.sheets.Peek()) == 0 {
+		if err := a.addSheet(); err != nil {
+			return nil, err
+		}
+	}
+	return a, nil
+}
+
+func (a *workspace) probeProjectBoundary(dir string) (capabilityBoundary, bool) {
+	if a.open == nil || strings.TrimSpace(dir) == "" {
+		return capabilityBoundary{}, false
+	}
+	probe := &sheet{
+		project:   canonicalProjectDir(dir),
+		probeOnly: true,
+	}
+	if err := a.open(a, probe); err != nil {
+		return capabilityBoundary{}, false
+	}
+	if probe.boundary.PrimaryWorkDir == "" {
+		return capabilityBoundary{}, false
+	}
+	return probe.boundary.normalize(), true
+}
+
+func (a *workspace) hydrateOrInit(initialDir string, boundaryOverride *capabilityBoundary) {
+	a.restoringState = true
+	defer func() { a.restoringState = false }()
+
+	var initialProj *projectRecord
+	if initialDir != "" {
+		b := boundaryOverride
+		regDir := initialDir
+		if b == nil {
+			if probed, ok := a.probeProjectBoundary(initialDir); ok {
+				b = &probed
+				if probed.PrimaryWorkDir != "" {
+					regDir = probed.PrimaryWorkDir
+				}
+			}
+		} else if b.PrimaryWorkDir != "" {
+			regDir = b.PrimaryWorkDir
+		}
+		initialProj = a.ensureProject(regDir, b)
+		a.dir = initialProj.Dir
+	}
+
+	var persisted *persistedWorkspaceState
+	var loadErr error
+	var corruptBackedUp bool
+	if a.statePath != "" {
+		lockErr := withWorkspaceLock(a.statePath, func() error {
+			persisted, loadErr = loadWorkspaceState(a.statePath)
+			if loadErr != nil && errors.Is(loadErr, errCorruptWorkspaceState) {
+				if renErr := os.Rename(a.statePath, fmt.Sprintf("%s.corrupt-%d", a.statePath, time.Now().UnixNano())); renErr == nil {
+					corruptBackedUp = true
+				}
+			}
+			return nil
+		})
+		if lockErr != nil && loadErr == nil {
+			loadErr = lockErr
+		}
+	}
+	if loadErr != nil {
+		if corruptBackedUp {
+			a.errorText.Set("工作区索引文件损坏，已备份旧文件并以全新状态启动。")
+		} else if errors.Is(loadErr, errUnsupportedWorkspaceState) {
+			a.stateReadOnly = true
+			a.errorText.Set("工作区索引版本不兼容，已以只读模式启动，未覆盖原文件。")
+		} else {
+			a.stateReadOnly = true
+			a.errorText.Set("读取工作区索引失败，已以只读模式启动，未覆盖原文件。")
+		}
+		if initialProj != nil {
+			a.selectedProject.Set(initialProj.ID)
+		}
+		return
+	}
+	if persisted == nil {
+		if initialProj != nil {
+			a.selectedProject.Set(initialProj.ID)
+		}
+		return
+	}
+	if persisted.NextSeq > a.next {
+		a.next = persisted.NextSeq
+	}
+	for _, pp := range persisted.Projects {
+		if strings.TrimSpace(pp.Dir) == "" {
+			continue
+		}
+		b := pp.Boundary.normalize()
+		if initialProj != nil && projectIDForDir(pp.Dir) == initialProj.ID && boundaryOverride != nil {
+			b = boundaryOverride.normalize()
+		} else if probed, ok := a.probeProjectBoundary(pp.Dir); ok {
+			b = probed
+		}
+		a.ensureProject(pp.Dir, &b)
+	}
+	if initialProj != nil && boundaryOverride != nil {
+		initialProj.Boundary = boundaryOverride.normalize()
+	}
+
+	authorized := a.authorizedProjectSet()
+	var restored []*sheet
+	for _, pw := range persisted.Windows {
+		proj, ok := authorized[pw.ProjectID]
+		if !ok || strings.TrimSpace(pw.ID) == "" {
+			continue
+		}
+		// Previously hot windows were archived on graceful shutdown (or lost their
+		// process VM on crash), so after restart they resume explicitly as ARCHIVED.
+		st := pw.State
+		if st == stateHot || st == "" {
+			st = stateArchived
+		}
+		var loadedHistory []host.TurnRecord
+		pwBoundary := pw.Boundary.normalize()
+		expectedKey := host.SessionKey{Namespace: pwBoundary.namespace(), Name: pw.ID}
+		identityCorrupt := (pw.SessionKey.Name != "" && pw.SessionKey.Normalize() != expectedKey) ||
+			(pw.BoundaryFingerprint != "" && pw.BoundaryFingerprint != pwBoundary.fingerprint())
+		if st == stateArchived && a.archiveStore != nil && !identityCorrupt &&
+			pwBoundary.fingerprint() == proj.Boundary.normalize().fingerprint() {
+			// Only load persisted archive details when identity & capability boundary match.
+			if loaded, loadErr := a.archiveStore.Load(context.Background(), expectedKey); loadErr == nil && loaded != nil {
+				pw.Bindings = loaded.Archive.Bindings
+				pw.FilteredEnvKeys = loaded.Archive.FilteredEnvKeys
+				loadedHistory = loaded.History
+				if !loaded.Archive.ArchivedAt.IsZero() {
+					pw.ArchivedAt = loaded.Archive.ArchivedAt
+				}
+				if loaded.Archive.Reason != "" {
+					pw.ArchiveReason = loaded.Archive.Reason
+				}
+				if loaded.VMGeneration > 0 {
+					pw.VMGeneration = loaded.VMGeneration
+				}
+				if loaded.CWD != "" {
+					pw.CWD = loaded.CWD
+				}
+			} else if loadErr == nil && loaded == nil {
+				// Archive expired or missing on disk: clear stale cached bindings.
+				pw.Bindings = nil
+				pw.FilteredEnvKeys = nil
+			}
+		}
+		s := newSheetShell(pw.ID, proj, pw.Title, pw.TitleSource, st)
+		s.sessionKey = pw.SessionKey
+		if s.sessionKey.Name == "" {
+			s.sessionKey = expectedKey
+		}
+		s.boundary = pwBoundary
+		s.identityCorrupt = identityCorrupt
+		if pw.CWD != "" {
+			s.cwd.Set(pw.CWD)
+		}
+		if pw.VMGeneration > 0 {
+			s.generation.Set(pw.VMGeneration)
+		}
+		s.totalTurns = pw.TurnCount
+		s.lastActiveAt = pw.LastActiveAt
+		s.archivedAt = pw.ArchivedAt
+		s.archiveReason = pw.ArchiveReason
+		s.archiveSaveFailed = pw.ArchiveSaveFailed
+		s.archivedBindings = slices.Clone(pw.Bindings)
+		s.filteredEnvKeys = slices.Clone(pw.FilteredEnvKeys)
+		s.archivedHistory = slices.Clone(loadedHistory)
+		s.ended.Set(st == stateClosed)
+		s.live.Set(false)
+		if st == stateArchived {
+			a.refreshArchiveBoundary(s, proj.Boundary)
+		}
+		restored = append(restored, s)
+	}
+	a.sheets.Set(restored)
+
+	if persisted.SelectedProject != "" && a.projectByID(persisted.SelectedProject) != nil {
+		a.selectedProject.Set(persisted.SelectedProject)
+	} else if initialProj != nil {
+		a.selectedProject.Set(initialProj.ID)
+	} else if list := a.projects.Peek(); len(list) > 0 {
+		a.selectedProject.Set(list[0].ID)
+	}
+
+	if persisted.ActiveWindowID != "" && a.sheetByID(persisted.ActiveWindowID) != nil {
+		a.current.Set(persisted.ActiveWindowID)
+	} else if len(restored) > 0 {
+		a.current.Set(restored[0].id)
+	}
+}
+
+type row struct {
+	id                  int
+	kind, caption, text string
+	generation          int
+	turn                int64
+	archived            string
+	live                *ui.Signal[string]
+	done                *ui.Signal[bool]
+	closedText          string
+	card                *cardView
+	cards               map[int]*cardView
+	reconciledText      string
+	form                *formState
+	filter              func(string) string
+}
+
+type sheet struct {
+	id                string
+	projectID         string
+	title             *ui.Signal[string]
+	titleSource       titleSource
+	state             *ui.Signal[windowState]
+	unread            *ui.Signal[int]
+	sessionKey        host.SessionKey
+	boundary          capabilityBoundary
+	boundaryChanged   *ui.Signal[bool]
+	boundaryDiff      []string
+	identityCorrupt   bool
+	wokeFromArchive   bool
+	wokeArchive       *host.ArchiveRecord
+	wokeHistory       []host.TurnRecord
+	reopenCWDNotice   string
+	probeOnly         bool
+	reopening         bool
+	mgr               *host.Manager
+	ctrl              *host.SessionControl
+	sessionLease      *sessionLease
+	archiveHook       func(host.ArchiveReason) (bool, error)
+	closeHook         func() error
+	recovery          *ui.Signal[*archiveRecoveryState]
+	totalTurns        int
+	streamUnread      bool
+	archiveSaveFailed bool
+	lastActiveAt      time.Time
+	archivedAt        time.Time
+	archiveReason     host.ArchiveReason
+	archivedBindings  []host.BindingSummary
+	filteredEnvKeys   []string
+	archivedHistory   []host.TurnRecord
+	win               *window.Window
+	snapshot          *ui.Signal[*snapshot]
+	historical        *ui.Signal[*row]
+	redact            func(string) string
+	backend           console.WindowBackend
+	release           func()
+	model             *ui.Signal[string]
+	modelRevision     *ui.Signal[int]
+	ai                *ui.Signal[bool]
+	alternate         *editor.Buffer
+	otherHistory      []string
+	otherPos          int
+	otherSaved        string
+	project           string
+	cwd               *ui.Signal[string]
+	lastEnd           *agent.TurnEndEvent
+	answerDisplayed   bool
+	comment           bool
+	waiting           *ui.Signal[*interaction]
+	forms             map[string]*formState
+	pendingFollowups  *ui.Signal[[]string]
+	stream            *row
+	editors           map[*editor.Buffer]*editor.State
+	live              *ui.Signal[bool]
+	list              *ui.ListElement[*row, int]
+	rows              *ui.Signal[[]*row]
+	draft             *editor.Buffer
+	field             ui.Element
+	history           []string
+	pos               int
+	saved             string
+	run               *ui.Signal[*execution]
+	number            int
+	generation        *ui.Signal[int]
+	ended             *ui.Signal[bool]
+}
+
+func editorLanguageJS() *editor.Language {
+	return editor.LanguageFor("prompt.js")
+}
+
+func newSheetShell(id string, proj *projectRecord, title string, src titleSource, st windowState) *sheet {
+	dir := ""
+	projID := ""
+	var boundary capabilityBoundary
+	if proj != nil {
+		dir = proj.Dir
+		projID = proj.ID
+		boundary = proj.Boundary.normalize()
+	}
+	if src == "" {
+		src = titleDefault
+	}
+	return &sheet{
+		id:               id,
+		projectID:        projID,
+		project:          dir,
+		title:            ui.NewSignal(title),
+		titleSource:      src,
+		state:            ui.NewSignal(st),
+		unread:           ui.NewSignal(0),
+		boundary:         boundary,
+		boundaryChanged:  ui.NewSignal(false),
+		recovery:         ui.NewSignalFunc[*archiveRecoveryState](nil, nil),
+		editors:          make(map[*editor.Buffer]*editor.State),
+		live:             ui.NewSignal(st == stateHot),
+		model:            ui.NewSignal(""),
+		modelRevision:    ui.NewSignal(0),
+		ai:               ui.NewSignal(false),
+		waiting:          ui.NewSignal[*interaction](nil),
+		forms:            map[string]*formState{},
+		pendingFollowups: ui.NewSignalFunc([]string(nil), slices.Equal),
+		alternate:        editor.NewBuffer(""),
+		cwd:              ui.NewSignal(dir),
+		snapshot:         ui.NewSignal[*snapshot](nil),
+		historical:       ui.NewSignal[*row](nil),
+		rows:             ui.NewSignalFunc([]*row{}, nil),
+		draft:            editor.NewBuffer(""),
+		run:              ui.NewSignal[*execution](nil),
+		generation:       ui.NewSignal(1),
+		ended:            ui.NewSignal(st == stateClosed),
+		lastActiveAt:     time.Now(),
+	}
+}
+
+func (s *sheet) turnCount() int {
+	n := s.totalTurns
+	if local := len(s.history) + len(s.otherHistory); local > n {
+		n = local
+	}
+	if len(s.archivedHistory) > n {
+		n = len(s.archivedHistory)
+	}
+	return n
+}
+
+func (s *sheet) captureArchiveRecord(rec *host.ArchiveRecord, history []host.TurnRecord) {
+	if rec != nil {
+		s.archivedAt = rec.ArchivedAt
+		s.archiveReason = rec.Reason
+		s.archivedBindings = sanitizeBindingSummaries(rec.Bindings, s.redact)
+		s.filteredEnvKeys = slices.Clone(rec.FilteredEnvKeys)
+	}
+	if len(history) > 0 {
+		redactedHist := make([]host.TurnRecord, len(history))
+		for i, h := range history {
+			h.Code = ""
+			if s.redact != nil {
+				h.ResultSummary = s.redact(h.ResultSummary)
+				h.ErrorMessage = s.redact(h.ErrorMessage)
+			}
+			redactedHist[i] = h
+		}
+		s.archivedHistory = redactedHist
+	}
+}
+
+func (s *sheet) captureSnapshotMetadata(snap host.SessionSnapshot) {
+	if snap.VMGeneration > 0 {
+		s.generation.Set(snap.VMGeneration)
+	}
+	if snap.CWD != "" {
+		s.cwd.Set(snap.CWD)
+	}
+	s.captureArchiveRecord(snap.LastArchive, snap.History)
+}
+
+func (s *sheet) releaseLease() {
+	if s.sessionLease != nil {
+		s.sessionLease.Release()
+		s.sessionLease = nil
+	}
+}
+
+func (s *sheet) collectRedactedHistory(gen int, existing []host.TurnRecord) []host.TurnRecord {
+	const maxArchivedHistory = 200
+	if s.win == nil {
+		return slices.Clone(existing)
+	}
+	turns := s.win.Record().History(maxArchivedHistory)
+	if len(turns) == 0 {
+		return slices.Clone(existing)
+	}
+	// window.New rehydrates persisted host history into PublicRecord using each
+	// turn's original TurnSeq. Index prior records by Turn so re-archiving a
+	// reopened window preserves original Turn numbers and VMGeneration values
+	// without duplicating older turns.
+	prevByTurn := make(map[int]host.TurnRecord, len(existing))
+	for _, h := range existing {
+		h.Code = ""
+		if s.redact != nil {
+			h.ResultSummary = s.redact(h.ResultSummary)
+			h.ErrorMessage = s.redact(h.ErrorMessage)
+		}
+		prevByTurn[h.Turn] = h
+	}
+	out := make([]host.TurnRecord, 0, len(turns))
+	for _, t := range turns {
+		turnNum := int(t.TurnSeq)
+		if old, ok := prevByTurn[turnNum]; ok {
+			out = append(out, old)
+			continue
+		}
+		res := t.FoldedResult
+		if res == "" && t.IsCommentOnly {
+			res = t.CommentText
+		}
+		if s.redact != nil {
+			res = s.redact(res)
+		}
+		res = truncateTitleUTF8(sanitizeTitle(res, 0), 240)
+		errMsg := t.ErrorMessage
+		if s.redact != nil {
+			errMsg = s.redact(errMsg)
+		}
+		errMsg = truncateTitleUTF8(sanitizeTitle(errMsg, 0), 240)
+		out = append(out, host.TurnRecord{
+			Turn:          turnNum,
+			VMGeneration:  gen,
+			Participant:   t.Actor,
+			Timestamp:     t.Timestamp,
+			Status:        t.Status,
+			HasResult:     t.HasResult,
+			ResultSummary: res,
+			ErrorMessage:  errMsg,
+		})
+	}
+	if len(out) > maxArchivedHistory {
+		out = out[len(out)-maxArchivedHistory:]
+	}
+	return out
+}
+
+func (s *sheet) archiveAndDetach(reason host.ArchiveReason) (bool, error) {
+	if s.archiveHook != nil {
+		archived, err := s.archiveHook(reason)
+		if !archived {
+			return false, err
+		}
+		s.archiveHook = nil
+		s.closeHook = nil
+		s.backend = nil
+		s.mgr = nil
+		s.ctrl = nil
+		s.releaseLease()
+		return true, err
+	}
+	if s.release != nil {
+		s.release()
+	}
+	s.backend = nil
+	s.mgr = nil
+	s.ctrl = nil
+	s.releaseLease()
+	return true, nil
+}
+
+func (s *sheet) archiveForShutdown() {
+	if s.state.Peek() != stateHot || s.ended.Peek() {
+		return
+	}
+	if e := s.run.Peek(); e != nil {
+		e.cancel()
+		<-e.done
+	}
+	if s.ended.Peek() {
+		_ = s.closeAndPurge()
+		s.state.Set(stateClosed)
+		s.live.Set(false)
+		return
+	}
+	archived, err := s.archiveAndDetach(host.ArchiveReasonHostShutdown)
+	if !archived && s.release != nil {
+		s.release()
+	}
+	s.releaseLease()
+	s.archiveSaveFailed = err != nil
+	s.state.Set(stateArchived)
+	s.live.Set(false)
+}
+
+func (s *sheet) closeAndPurge() error {
+	var err error
+	if s.closeHook != nil {
+		err = s.closeHook()
+		s.closeHook = nil
+		s.archiveHook = nil
+	} else if s.release != nil {
+		s.release()
+	}
+	s.backend = nil
+	s.mgr = nil
+	s.ctrl = nil
+	s.releaseLease()
+	return err
+}
+
+type execution struct {
+	cancel   context.CancelFunc
+	done     chan struct{}
+	stopping *ui.Signal[bool]
+	escalate chan struct{}
+}
+
+func (a *workspace) addSheet() error {
+	projID := a.selectedProject.Peek()
+	if projID == "" {
+		if cur := a.activeOrNil(); cur != nil {
+			projID = cur.projectID
+		}
+	}
+	if projID == "" {
+		proj := a.ensureProject(a.dir, nil)
+		projID = proj.ID
+	}
+	return a.addSheetInProject(projID)
+}
+
+func (a *workspace) addSheetInProject(projectID string) error {
+	proj := a.projectByID(projectID)
+	if proj == nil {
+		proj = a.ensureProject(a.dir, nil)
+	}
+	a.next++
+	id := newUniqueWindowID()
+	for a.sheetByID(id) != nil {
+		id = newUniqueWindowID()
+	}
+	name := fmt.Sprintf("窗口 %d", a.next)
+	s := newSheetShell(id, proj, name, titleDefault, stateHot)
+	s.sessionKey = host.SessionKey{Namespace: proj.Boundary.namespace(), Name: id}
+	lease, err := tryAcquireSessionLease(archiveStoreDir(a.path), s.sessionKey)
+	if err != nil {
+		return err
+	}
+	if err := a.open(a, s); err != nil {
+		lease.Release()
+		return err
+	}
+	if resolvedKey := s.sessionKey.Normalize(); resolvedKey.Name != "" && resolvedKey != (host.SessionKey{Namespace: proj.Boundary.namespace(), Name: id}).Normalize() {
+		lease.Release()
+		lease, err = tryAcquireSessionLease(archiveStoreDir(a.path), resolvedKey)
+		if err != nil {
+			_ = s.closeAndPurge()
+			return err
+		}
+	}
+	s.sessionLease = lease
+	if s.project == "" {
+		s.project = proj.Dir
+	}
+	s.cwd.Set(s.project)
+	s.win.Renderer().LockColorOff()
+	s.snapshot.Set(takeSnapshot(context.Background(), s.win))
+	s.redact = s.win.DisplayRedactor()
+	if s.ai.Peek() {
+		s.alternate.SetLanguage(editorLanguageJS())
+	} else {
+		s.draft.SetLanguage(editorLanguageJS())
+	}
+	s.append("prompt", "", "")
+	a.ownedWindows[s.id] = true
+	delete(a.removedWindows, s.id)
+	a.sheets.Set(append(slices.Clone(a.sheets.Peek()), s))
+	a.selectedProject.Set(proj.ID)
+	a.selectWindow(s.id)
+	a.drawer.Set(false)
+	a.persistState()
+	return nil
+}
+
+func (a *workspace) sheetByID(id string) *sheet {
+	for _, s := range a.sheets.Peek() {
+		if s.id == id {
+			return s
+		}
+	}
+	return nil
+}
+
+func (a *workspace) selectWindow(id string) {
+	s := a.sheetByID(id)
+	if s == nil {
+		return
+	}
+	s.unread.Set(0)
+	s.streamUnread = false
+	if s.projectID != "" {
+		a.selectedProject.Set(s.projectID)
+	}
+	if s.state.Peek() == stateArchived {
+		if proj := a.projectByID(s.projectID); proj != nil {
+			a.refreshArchiveBoundary(s, proj.Boundary)
+		} else {
+			s.recovery.Set(a.buildArchiveRecoveryState(s))
+		}
+	}
+	a.current.Set(s.id)
+	a.drawer.Set(false)
+	a.persistState()
+}
+
+func (a *workspace) markUnreadIfInactive(s *sheet) {
+	if s == nil || a.closed.Load() {
+		return
+	}
+	if a.current.Peek() != s.id {
+		s.unread.Update(func(n int) int { return n + 1 })
+	}
+}
+
+func (a *workspace) activeOrNil() *sheet {
+	id := a.current.Peek()
+	for _, s := range a.sheets.Peek() {
+		if s.id == id {
+			return s
+		}
+	}
+	if list := a.sheets.Peek(); len(list) > 0 {
+		return list[0]
+	}
+	return nil
+}
+
+func (a *workspace) active() *sheet {
+	id := a.current.Get()
+	for _, s := range a.sheets.Get() {
+		if s.id == id {
+			return s
+		}
+	}
+	if list := a.sheets.Get(); len(list) > 0 {
+		return list[0]
+	}
+	panic("active window is missing")
+}
+
+func (a *workspace) close() {
+	if !a.closed.CompareAndSwap(false, true) {
+		return
+	}
+	for _, s := range a.sheets.Peek() {
+		if s.state.Peek() != stateHot {
+			continue
+		}
+		if e := s.run.Peek(); e != nil {
+			e.cancel()
+			<-e.done
+		}
+		if s.ended.Peek() {
+			_ = s.closeAndPurge()
+			s.state.Set(stateClosed)
+			s.live.Set(false)
+			a.ownedWindows[s.id] = true
+			continue
+		}
+		// Archive live windows cleanly before closing so restart can offer
+		// selective binding restoration without leaving missing/stale archives.
+		archived, err := s.archiveAndDetach(host.ArchiveReasonHostShutdown)
+		if !archived && s.release != nil {
+			s.release()
+		}
+		s.releaseLease()
+		s.archiveSaveFailed = err != nil
+		s.state.Set(stateArchived)
+		s.live.Set(false)
+		a.ownedWindows[s.id] = true
+	}
+	a.persistState()
+	l := layout{a.left.Peek(), a.right.Peek(), a.leftWidth.Peek(), a.rightWidth.Peek(), a.zoom.Peek(), a.font.Peek()}
+	a.closePlugins()
+	if a.path != "" {
+		if err := saveLayout(a.path, l); err != nil {
+			log.Printf("save layout: %v", err)
+		}
+	}
+}
+
+func (s *sheet) append(kind, caption, text string) {
+	s.number++
+	s.rows.Set(append(s.rows.Peek(), &row{id: s.number, kind: kind, caption: caption, text: text}))
+}
+
+func (s *sheet) recall(delta int) {
+	if s.pos < len(s.history) && s.draft.String() != s.history[s.pos] {
+		s.pos = len(s.history)
+		s.saved = s.draft.String()
+		if delta > 0 {
+			return
+		}
+	}
+	if s.pos == len(s.history) {
+		s.saved = s.draft.String()
+	}
+	s.pos = max(0, min(len(s.history), s.pos+delta))
+	text := s.saved
+	if s.pos < len(s.history) {
+		text = s.history[s.pos]
+	}
+	s.draft.Set(text)
+}
+
+func (a *workspace) submit(s *sheet) {
+	if st := s.editors[s.draft]; st != nil && st.Composing() {
+		return
+	}
+	if a.closed.Load() || s.state.Peek() != stateHot || s.backend == nil || s.run.Peek() != nil || s.ended.Peek() {
+		return
+	}
+	text := s.draft.String()
+	code, cls := console.PrepareInput(text, s.ai.Peek())
+	if cls.Kind == console.InputEmpty {
+		return
+	}
+	a.ownedWindows[s.id] = true
+	s.totalTurns++
+	a.applyAutoTitle(s, text, s.ai.Peek())
+	s.lastActiveAt = time.Now()
+	s.streamUnread = false
+	s.lastEnd = nil
+	s.comment = cls.Kind == console.InputCommentOnly
+	s.answerDisplayed = false
+	s.history = append(s.history, text)
+	s.pos = len(s.history)
+	s.saved = ""
+	s.draft.Reset("")
+	// Replace the live prompt with immutable input before starting the worker.
+	rs := s.rows.Peek()
+	if len(rs) > 0 && rs[len(rs)-1].kind == "prompt" {
+		s.rows.Set(rs[: len(rs)-1 : len(rs)-1])
+	}
+	if s.ai.Peek() {
+		s.append("question", "user", text)
+	} else {
+		s.append("input", "user", code)
+	}
+	s.append("busy", "", "")
+	ctx, cancel := context.WithCancel(context.Background())
+	e := &execution{cancel: cancel, done: make(chan struct{}), stopping: ui.NewSignal(false), escalate: make(chan struct{}, 1)}
+	s.run.Set(e)
+	if s.list != nil && s.list.Valid() {
+		s.list.ScrollToEnd()
+	}
+	post := a.c.Post
+	previous := s.snapshot.Peek()
+	go func() {
+		defer close(e.done)
+		var target atomic.Pointer[mode.Session]
+		var resolved atomic.Bool
+		var interrupts sync.WaitGroup
+		interrupts.Add(1)
+		finished := make(chan struct{})
+		go func() {
+			defer interrupts.Done()
+			select {
+			case <-finished:
+				return
+			case <-ctx.Done():
+			}
+			timer := time.NewTimer(mode.DefaultInterruptGrace)
+			defer timer.Stop()
+			select {
+			case <-finished:
+				return
+			case <-timer.C:
+			case <-e.escalate:
+			}
+			if original := target.Load(); original != nil && resolved.CompareAndSwap(false, true) {
+				_ = original.Close()
+			}
+		}()
+		emit := func(ev console.WindowEvent) error {
+			if a.closed.Load() {
+				return context.Canceled
+			}
+			if ev.Type == console.EventInput && ev.FloorDepth == 0 {
+				// Freeze the actual session before executing any user code.
+				// A late escalation can only close this VM, never its replacement.
+				target.Store(s.win.Session())
+				identity, ok := s.win.LiveVM()
+				redact := s.win.DisplayRedactor()
+				post(func() {
+					if a.closed.Load() || s.run.Peek() != e || !ok {
+						return
+					}
+					s.redact = redact
+					if identity.Generation != s.generation.Peek() {
+						s.noteRebuild(identity.Generation)
+					}
+					s.live.Set(true)
+				})
+				return nil
+			}
+			if ev.Type == console.EventThinkingDelta {
+				return nil
+			}
+			post(func() {
+				if !a.closed.Load() && s.state.Peek() == stateHot && s.run.Peek() == e {
+					before := len(s.rows.Peek())
+					s.consume(ev)
+					if len(s.rows.Peek()) > before {
+						if ev.Type == console.EventTextDelta && a.current.Peek() != s.id {
+							s.streamUnread = true
+						}
+						a.markUnreadIfInactive(s)
+					} else if ev.Type == console.EventTextDelta && ev.Text != "" {
+						if a.current.Peek() != s.id && !s.streamUnread {
+							s.streamUnread = true
+							a.markUnreadIfInactive(s)
+						}
+						if strings.TrimSpace(a.searchQuery.Peek()) != "" {
+							a.searchRev.Update(func(n int) int { return n + 1 })
+						}
+					}
+				}
+			})
+			return nil
+		}
+		out, err := s.backend.Submit(ctx, console.SubmitRequest{Code: code, Classification: cls}, emit)
+		resolved.Store(true)
+		close(finished)
+		interrupts.Wait()
+		var captured *snapshot
+		if !out.SessionClosed && !out.ResetPending && !out.Exit && !a.closed.Load() {
+			// A comment that never entered the VM must not wait for a
+			// background callback, or revive a previous VM's references.
+			if cls.Kind == console.InputCommentOnly && out.Execution.SessionID == "" {
+				if previous != nil && previous.Current(s.win) {
+					captured = previous
+				}
+			} else if ctx.Err() == nil {
+				captured = takeSnapshot(ctx, s.win)
+			} else if _, alive := s.win.LiveVM(); alive && !a.closed.Load() {
+				// A soft interruption can leave a live, partially changed VM.
+				// Capture it under a fresh bounded deadline, never reuse old data.
+				captured = takeSnapshot(context.WithoutCancel(ctx), s.win)
+			}
+		}
+		if !out.Exit {
+			if _, ok := s.win.LiveVM(); !ok {
+				out.SessionClosed = true
+			}
+		}
+		cancel()
+		if a.closed.Load() {
+			return
+		}
+		post(func() {
+			if a.closed.Load() || s.state.Peek() != stateHot || s.run.Peek() != e {
+				return
+			}
+			if captured != nil && !captured.Current(s.win) {
+				captured = nil
+				if id, ok := s.win.LiveVM(); ok {
+					out.SessionID, out.VMGeneration = id.SessionID, id.Generation
+				} else {
+					out.SessionClosed = true
+				}
+			}
+			if out.SessionClosed || out.Exit || out.ResetPending {
+				captured = nil
+			}
+			s.snapshot.Set(captured)
+			s.finish(out, err)
+			if s.unread.Peek() == 0 {
+				a.markUnreadIfInactive(s)
+			}
+			if out.Exit {
+				s.state.Set(stateClosed)
+			} else {
+				a.flushPendingFollowups(s)
+			}
+			a.persistState()
+		})
+	}()
+}
+
+func (s *sheet) stop() {
+	if e := s.run.Peek(); e != nil {
+		if !e.stopping.Peek() {
+			e.stopping.Set(true)
+			e.cancel()
+			return
+		}
+		select {
+		case e.escalate <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (s *sheet) finish(out console.SubmitOutcome, err error) {
+	stopping := s.run.Peek().stopping.Peek()
+	if out.SessionClosed || out.ResetPending || out.Exit {
+		s.live.Set(false)
+	}
+	s.run.Set(nil)
+	s.waiting.Set(nil)
+	s.endStream()
+	if !out.Exit {
+		s.refreshStatus()
+	}
+	rs := s.rows.Peek()
+	if len(rs) > 0 && rs[len(rs)-1].kind == "busy" {
+		s.rows.Set(rs[: len(rs)-1 : len(rs)-1])
+	}
+	if err != nil && !errors.Is(err, context.Canceled) {
+		s.append("error", "错误", err.Error())
+	}
+	switch {
+	case out.Exit:
+		s.ended.Set(true)
+		s.state.Set(stateClosed)
+		s.archivedBindings = nil
+		s.filteredEnvKeys = nil
+		s.recovery.Set(nil)
+		s.append("note", "结束", "窗口已关闭")
+		// Events posted by the worker were consumed before finish. Purge any
+		// prior archive and close the host session asynchronously without
+		// mutating sheet pointers off the UI thread.
+		closeHook, release, lease := s.closeHook, s.release, s.sessionLease
+		s.closeHook = nil
+		s.archiveHook = nil
+		s.sessionLease = nil
+		go func() {
+			if closeHook != nil {
+				closeHook()
+			} else if release != nil {
+				release()
+			}
+			lease.Release()
+		}()
+	case out.SessionClosed:
+		s.append("note", "中断", "执行环境已关闭，下一次提交会创建新环境。")
+	case out.ResetPending:
+		s.append("note", "重置", "宿主已安排重置，请勿继续引用旧结果。")
+	case out.VMGeneration > s.generation.Peek():
+		s.append("note", "重置", "已切换到新的执行环境。")
+	case stopping:
+		s.append("note", "停止", "已请求停止，部分操作可能已经生效。")
+	}
+	if out.VMGeneration > 0 {
+		s.generation.Set(out.VMGeneration)
+	}
+	if !out.Exit {
+		s.append("prompt", "", "")
+	}
+}
+
+func (r *row) expired(p *sheet) bool {
+	return r.generation != 0 && (!p.live.Get() || p.generation.Get() != r.generation)
+}
+
+func (r *row) display(p *sheet) string {
+	if r.closedText != "" && p.ended.Get() {
+		return r.closedText
+	}
+	if r.archived != "" {
+		if r.expired(p) {
+			return r.archived
+		}
+		view := p.snapshot.Get()
+		if view == nil || !slices.ContainsFunc(view.Results, func(ref window.ResultReference) bool { return ref.Turn == r.turn && ref.Name == r.caption }) {
+			return r.archived
+		}
+	}
+	return r.text
+}
+
+func (s *sheet) noteRebuild(generation int) {
+	s.generation.Set(generation)
+	rs := s.rows.Peek()
+	if len(rs) == 0 {
+		return
+	}
+	s.number++
+	i := len(rs) - 1
+	if i > 0 && rs[i].kind == "busy" {
+		i--
+	}
+	note := &row{id: s.number, kind: "note", caption: "重建", text: "已创建新的执行环境。"}
+	next := append(rs[:i:i], note)
+	s.rows.Set(append(next, rs[i:]...))
+}
+
+func (s *sheet) refreshStatus() {
+	if s.ended.Peek() || s.state.Peek() != stateHot || s.win == nil {
+		return
+	}
+	if view := s.snapshot.Peek(); view != nil && s.run.Peek() == nil && !view.Current(s.win) {
+		s.snapshot.Set(nil)
+		id, ok := s.win.LiveVM()
+		s.live.Set(ok)
+		if ok {
+			s.generation.Set(id.Generation)
+		}
+	}
+	if dir := s.win.WorkDir(); dir != "" {
+		s.cwd.Set(dir)
+	}
+	if d := s.win.Doro(); d != nil {
+		model := d.Status().Model
+		if model != s.model.Peek() {
+			s.model.Set(model)
+			s.modelRevision.Update(func(n int) int { return n + 1 })
+		}
+	}
+}
+
+func (s *sheet) endStream() {
+	if s.stream != nil {
+		s.stream.done.Set(true)
+		s.stream = nil
+	}
+}
+
+// Apply the originating VM's policy after formatting, before retaining
+// any presentation string for the transcript, inspector or clipboard.
+func (s *sheet) resultText(text string) string {
+	text = strings.ReplaceAll(console.StripANSI(text), "\x1b", "\\x1b")
+	if s.redact != nil {
+		return s.redact(text)
+	}
+	return text
+}
+
+func (s *sheet) consume(ev console.WindowEvent) {
+	if ev.Type == console.EventTextDelta && ev.Text != "" {
+		if s.stream == nil {
+			s.number++
+			s.stream = &row{id: s.number, kind: "markdown", caption: "doro", filter: s.redact, live: ui.NewSignal(""), done: ui.NewSignal(false)}
+			s.beforeBusy(s.stream)
+		}
+		s.stream.live.Set(s.stream.live.Peek() + ev.Text)
+		return
+	}
+	renderer := s.win.Renderer()
+	write := func(kind, label, text string) *row {
+		if text == "" {
+			return nil
+		}
+		s.endStream()
+		s.number++
+		if kind != "tool" && kind != "reply" {
+			text = console.StripANSI(text)
+		}
+		r := &row{id: s.number, kind: kind, caption: label, text: text}
+		s.beforeBusy(r)
+		return r
+	}
+	switch ev.Type {
+	case console.EventToolCallStart:
+		write("tool", "doro", ev.Code)
+	case console.EventInput:
+		if ev.FloorDepth > 0 {
+			write("reply", "user", ev.Code)
+		}
+	case console.EventStreamRetry:
+		if ev.StreamRetry != nil && ev.StreamRetry.HadPartialOutput {
+			write("note", "重试", "上一段输出未完成，正在重试。")
+		}
+	case console.EventTurnEnd:
+		if end := ev.TurnEnd; end != nil {
+			s.lastEnd = end
+			s.answerDisplayed = end.FinalText != "" && end.StopReason == agent.StopCompleted && end.Error == ""
+			if s.stream != nil && s.answerDisplayed && s.stream.live.Peek() != end.FinalText {
+				s.stream.live.Set(end.FinalText)
+			}
+			if s.stream == nil && end.FinalText != "" {
+				if hasDeepFence(end.FinalText) {
+					s.number++
+					s.beforeBusy(&row{id: s.number, kind: "markdown", caption: "doro", filter: s.redact, live: ui.NewSignal(end.FinalText), done: ui.NewSignal(true)})
+				} else {
+					write("reply", "doro", end.FinalText)
+				}
+			}
+			s.endStream()
+			if end.Error != "" {
+				write("error", "错误", end.Error)
+			}
+			write("note", "提示", end.Notice)
+		}
+	case console.EventAskPrompt:
+		if ev.AskPrompt != nil {
+			write("note", "追问", ev.AskPrompt.Question)
+		}
+	case console.EventPermissionReply:
+		if ev.PermissionReply != nil && ev.PermissionReply.Decision == agent.PermissionDeny {
+			write("note", "授权", "已拒绝这次执行。")
+		}
+	case console.EventToolCallResult:
+		t := ev.ToolResult
+		if t == nil {
+			return
+		}
+		write("log", "日志", renderer.RenderLogs(0, t.Logs, t.LogsTruncated, t.LogsDropped, false))
+		duplicate := s.comment && s.answerDisplayed && ev.FloorDepth == 0 && ev.Actor == "user" && s.lastEnd != nil && !t.IsError && t.Error == nil
+		if t.HasResult && !duplicate {
+			label := "结果"
+			if ev.TurnIndex > 0 {
+				label = fmt.Sprintf("_%d", ev.TurnIndex)
+			}
+			opts := console.ResultRenderOptions{IsUndefined: t.IsUndefined, IsNull: t.IsNull, TurnIndex: ev.TurnIndex, ShowIndex: ev.ShowIndex, Preview: t.Preview, Truncated: t.Truncated}
+			text, hidden := renderer.RenderResult(t.Result, opts)
+			r := write("result", label, s.resultText(text))
+			if r != nil && !t.Preview && !t.Truncated && !t.IsError && t.Error == nil {
+				r.card = s.resultCard(t.Result)
+			}
+			if ev.TurnIndex > 0 && r != nil {
+				r.generation = s.generation.Peek()
+				r.turn = int64(ev.ShowIndex)
+				if hidden > 0 {
+					opts.TurnIndex = 0
+					archived, _ := renderer.RenderResult(t.Result, opts)
+					r.archived = s.resultText(archived)
+					opts.ShowIndex = 0
+					closed, _ := renderer.RenderResult(t.Result, opts)
+					r.closedText = s.resultText(closed)
+				}
+			}
+		}
+		if e := t.Error; e != nil {
+			write("error", "错误", renderer.RenderError(console.ErrorInfo{Message: e.Message, Status: e.Status, Source: ev.SourceCode, Filename: e.Filename, Line: e.Line, Column: e.Column, Stack: e.Stack}, 0))
+		}
+		write("note", "提示", t.DisplayNotice())
+	case console.EventBackgroundLogs:
+		if l := ev.BackgroundLogs; l != nil {
+			write("log", "后台", renderer.RenderLogs(0, l.Entries, l.Truncated, l.Dropped, true))
+		}
+	case console.EventSystemNotice:
+		write("note", "提示", strings.TrimSpace(ev.Notice))
+	}
+}
+func (s *sheet) beforeBusy(r *row) {
+	rows := s.rows.Peek()
+	if len(rows) > 0 && rows[len(rows)-1].kind == "busy" {
+		tail := rows[len(rows)-1]
+		s.rows.Set(append(rows[:len(rows)-1:len(rows)-1], r, tail))
+	} else {
+		s.rows.Set(append(rows, r))
+	}
+}
+
+// beforeTail keeps trailing active rows (busy indicator or active prompt) at
+// the end when asynchronous show_view or settled form rows arrive.
+func (s *sheet) beforeTail(r *row) {
+	rows := s.rows.Peek()
+	if len(rows) > 0 && (rows[len(rows)-1].kind == "busy" || rows[len(rows)-1].kind == "prompt") {
+		tail := rows[len(rows)-1]
+		s.rows.Set(append(rows[:len(rows)-1:len(rows)-1], r, tail))
+	} else {
+		s.rows.Set(append(rows, r))
+	}
+}

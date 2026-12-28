@@ -47,11 +47,14 @@ type HostBridge struct {
 	win              *Window
 	sess             *mode.Session
 	vm               *bridgedHostVM
+	sessionID        string
+	generation       int
 	bootstrappedSess *mode.Session
 	mountedHasDoro   bool
 	mountedDoroName  string
 	mountedHasSave   bool
-	activeModules    []string
+	mountedHasView   bool
+	activeCatalog    windowCatalog
 }
 
 // NewHostBridge creates a HostBridge bound to key using baseOpts (with default
@@ -93,7 +96,7 @@ func (b *HostBridge) CurrentSession() *mode.Session {
 func (b *HostBridge) registeredModules() []string {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return slices.Clone(b.activeModules)
+	return slices.Clone(b.activeCatalog.native)
 }
 
 // CloseCurrentVMFor closes the bridge's currently attached bridgedHostVM ONLY
@@ -155,6 +158,7 @@ func (b *HostBridge) attachWindow(w *Window) error {
 		wantDoroName = w.doro.Name()
 	}
 	wantHasSave := w.cfg.SaveFileFunc != nil
+	wantHasView := w.cfg.ViewHost != nil
 
 	b.mu.Lock()
 	sess := b.sess
@@ -168,9 +172,9 @@ func (b *HostBridge) attachWindow(w *Window) error {
 	}
 	alreadyBootstrapped := b.bootstrappedSess == sess
 	if alreadyBootstrapped {
-		if b.mountedHasDoro != wantHasDoro || b.mountedDoroName != wantDoroName || b.mountedHasSave != wantHasSave {
+		if b.mountedHasDoro != wantHasDoro || b.mountedDoroName != wantDoroName || b.mountedHasSave != wantHasSave || b.mountedHasView != wantHasView {
 			b.mu.Unlock()
-			return fmt.Errorf("%w: re-attaching to a live VM requires matching doro/save configuration (reset the host session to change mounted globals)", mode.ErrInvalidArgument)
+			return fmt.Errorf("%w: re-attaching to a live VM requires matching doro/save/view configuration (reset the host session to change mounted globals)", mode.ErrInvalidArgument)
 		}
 		b.win = w
 		b.mu.Unlock()
@@ -194,6 +198,7 @@ func (b *HostBridge) attachWindow(w *Window) error {
 		b.mountedHasDoro = wantHasDoro
 		b.mountedDoroName = wantDoroName
 		b.mountedHasSave = wantHasSave
+		b.mountedHasView = wantHasView
 	}
 	b.mu.Unlock()
 	return nil
@@ -309,6 +314,22 @@ func (b *HostBridge) dynamicWindowModuleExports(owner *statusVM) map[string]any 
 	}
 	if w, err := b.activeWindow(); err == nil && w.doro != nil {
 		exports["doro"] = b.dynamicDoroExports(w.doro.Name())
+	}
+	if w, err := b.activeWindow(); err == nil && w.cfg.ViewHost != nil {
+		exports["show_view"] = mode.NewSyncFunc("show_view", func(ctx context.Context, args []any) (any, error) {
+			cur, err := b.activeWindow()
+			if err != nil {
+				return nil, err
+			}
+			return cur.showViewJS(ctx, args)
+		})
+		exports["ask_view"] = mode.NewFunc("ask_view", func(ctx context.Context, args []any) (any, error) {
+			cur, err := b.activeWindow()
+			if err != nil {
+				return nil, err
+			}
+			return cur.askViewJS(ctx, args)
+		})
 	}
 	return exports
 }
@@ -453,6 +474,7 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 		}
 		b.mu.Lock()
 		b.sess = sess
+		b.sessionID, b.generation = spec.SessionID, spec.VMGeneration
 		b.vm = vm
 		if bootstrapped {
 			b.bootstrappedSess = sess
@@ -469,7 +491,7 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 			b.mountedDoroName = ""
 			b.mountedHasSave = false
 		}
-		b.activeModules = catalog.native
+		b.activeCatalog = catalog
 		b.mu.Unlock()
 
 		return vm, nil
@@ -498,21 +520,10 @@ func (b *HostBridge) createDeferredSession(opts mode.Options, catalog windowCata
 			baseOnTurn(ev)
 		}
 	}
-	baseOnExit := opts.OnExit
-	opts.OnExit = func(code int) {
-		b.mu.RLock()
-		w := b.win
-		b.mu.RUnlock()
-		if w != nil {
-			w.recordExitRequest(code)
-		}
-		if baseOnExit != nil {
-			baseOnExit(code)
-		}
-	}
 	if !containsString(opts.ReentrantActors, b.humanActor) {
 		opts.ReentrantActors = append(append([]string(nil), opts.ReentrantActors...), b.humanActor)
 	}
+	bindSubmissionScope(&opts)
 	sess, err := mode.New(opts)
 	owner.sess = sess
 	return sess, err
@@ -545,7 +556,7 @@ func (v *bridgedHostVM) Close() error {
 			v.bridge.mountedHasDoro = false
 			v.bridge.mountedDoroName = ""
 			v.bridge.mountedHasSave = false
-			v.bridge.activeModules = nil
+			v.bridge.activeCatalog = windowCatalog{}
 		}
 		v.bridge.mu.Unlock()
 		sessErr := v.sess.Close()

@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/debuglog"
-	"github.com/klarkxy/doro/internal/tui"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -296,7 +296,7 @@ func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, j
 
 			bufLines = append(bufLines, rawLine)
 			combined := strings.Join(bufLines, "\n")
-			if lineCont || tui.IsUnclosedBlockJS(combined) {
+			if lineCont || console.IsUnclosedBlockJS(combined) {
 				continue
 			}
 

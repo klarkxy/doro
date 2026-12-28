@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/internal/tui"
@@ -57,9 +58,9 @@ func TestSourceWarningsOnSharedWindow(t *testing.T) {
 	defer win.Close()
 
 	var screen, stdout, stderr bytes.Buffer
-	rich := tui.NewTUIConsumer(tui.NewRenderer(&screen, tui.RenderConfig{}))
-	plain := tui.NewPlainConsumer(&stdout, &stderr, tui.RenderConfig{})
-	emit := func(ev tui.WindowEvent) error {
+	rich := tui.NewTUIConsumer(console.NewRenderer(&screen, console.RenderConfig{}))
+	plain := tui.NewPlainConsumer(&stdout, &stderr, console.RenderConfig{})
+	emit := func(ev console.WindowEvent) error {
 		if tr := ev.ToolResult; tr != nil && tr.Notice != "" && (tr.Truncated || tr.Preview) {
 			t.Errorf("source warning changed output metadata: %+v", tr)
 		}
@@ -69,7 +70,7 @@ func TestSourceWarningsOnSharedWindow(t *testing.T) {
 		return plain.Consume(ev)
 	}
 	for _, code := range []string{`(await require("fs").read("a", {maxBytes:1})).bytes`, "// check the result", "42"} {
-		if _, err := win.Submit(t.Context(), tui.SubmitRequest{Actor: "user", Code: code}, emit); err != nil {
+		if _, err := win.Submit(t.Context(), console.SubmitRequest{Actor: "user", Code: code}, emit); err != nil {
 			t.Fatal(err)
 		}
 	}

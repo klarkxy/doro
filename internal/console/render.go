@@ -1,4 +1,4 @@
-package tui
+package console
 
 import (
 	"encoding/json"
@@ -66,8 +66,8 @@ type ShellResult struct {
 
 // ResultRenderOptions controls how a single turn result is rendered.
 type ResultRenderOptions struct {
-	FloorDepth  int
-	TurnIndex   int
+	FloorDepth int
+	TurnIndex  int
 	// ShowIndex optionally supplies the public record turn number for
 	// `session.show(n)` when it differs from the live VM `_<TurnIndex>` binding
 	// (e.g., after bootstrap or `session.reset()`).

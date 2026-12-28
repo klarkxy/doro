@@ -586,10 +586,60 @@ func (p *resultSampler) detached(value any, room, depth int) any {
 // A registered literal may also be the JSON spelling of a number. Keep
 // its numeric type unless the configured redactor actually replaced it.
 func redactNumber(value any, redact func(string) string) any {
+	return redactNumberWhile(value, redact, nil)
+}
+
+func redactNumberWhile(value any, redact func(string) string, canceled func() bool) any {
+	if canceled != nil && canceled() {
+		return nil
+	}
 	encoded, err := json.Marshal(value)
 	if err == nil {
 		raw := string(encoded)
-		if masked := redact(raw); masked != raw {
+		masked := redact(raw)
+		if canceled != nil && canceled() {
+			return nil
+		}
+		changed := masked != raw
+		// JSON, JS, Go display and native tree controls do not use the
+		// same exponent thresholds. Check the alternate spellings before
+		// a numeric literal reaches any transcript, preview or clipboard.
+		var number float64
+		switch n := value.(type) {
+		case float64:
+			number = n
+		case int64:
+			number = float64(n)
+		default:
+			return value
+		}
+		previous := raw
+		for _, format := range []byte{'f', 'g'} {
+			if canceled != nil && canceled() {
+				return nil
+			}
+			text := strconv.FormatFloat(number, format, -1, 64)
+			if text != raw && text != previous {
+				if alt := redact(text); alt != text {
+					if canceled != nil && canceled() {
+						return nil
+					}
+					// A shorter literal may occur inside the other spelling.
+					// Never return the exposed prefix of a partly masked number.
+					if changed && masked != alt {
+						return "***"
+					}
+					masked, changed = alt, true
+				}
+			}
+			previous = text
+		}
+		if changed {
+			// A partially replaced numeric spelling can retain digits of
+			// an overlapping secret. Preserve only nonnumeric masks.
+			if strings.ContainsAny(masked, "0123456789") {
+				return "***"
+			}
 			return masked
 		}
 	}
@@ -607,7 +657,10 @@ func (p *resultSampler) number(field previewField, value any) any {
 	if p.numbers == nil {
 		p.numbers = make(map[previewNumber]any)
 	}
-	masked := redactNumber(value, p.rt.redact)
+	masked := redactNumberWhile(value, p.rt.redact, p.scope.previewCanceled)
+	if p.scope.previewCanceled() {
+		return nil
+	}
 	p.numbers[key] = masked
 	return masked
 }

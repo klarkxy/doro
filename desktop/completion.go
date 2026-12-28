@@ -532,10 +532,11 @@ func (a *workspace) hookCompletion(p *sheet, st *editor.State) func(editor.Input
 			// The editor can retain a filtered list when Backspace deletes
 			// its trigger. Close before edits cross the replacement anchor.
 			lineBreak := ev.Key == ui.KeyEnter && ev.Mods == ui.Shift
+			ctrlEnter := ev.Key == ui.KeyEnter && ev.Mods == ui.Cmd
 			if lineBreak || bulkEdit || !p.matches(offered) || st.Cursor() < anchor || (ev.Key == ui.KeyBackspace && (st.Cursor() <= anchor || ev.Mods != 0)) || ev.Key == ui.KeyDelete {
 				opened.Close()
 				opened = nil
-				if !lineBreak && (ev.Key == ui.KeyEnter || ev.Key == ui.KeyTab) {
+				if !lineBreak && !ctrlEnter && (ev.Key == ui.KeyEnter || ev.Key == ui.KeyTab) {
 					return true, true
 				}
 			} else if ev.Mods == 0 {

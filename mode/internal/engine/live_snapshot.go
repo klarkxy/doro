@@ -87,23 +87,6 @@ func (r *Runtime) liveNames(ctx context.Context, vm *moejs.Runtime, out *LiveSna
 		}
 	}
 	global := vm.Realm().Global
-	for _, name := range []string{"session", "user", "doro"} {
-		prop := r.safeOwnPropDesc(vm, global, name)
-		if !prop.exists || prop.isAccessor || !prop.value.IsObject() || isJSProxy(prop.value.AsObject()) {
-			continue
-		}
-		obj := prop.value.AsObject()
-		names, _, _ := r.safeOwnPropNames(vm, obj, maxHelpItems)
-		methods := make([]string, 0, len(names))
-		for _, key := range names {
-			member := r.safeOwnPropDesc(vm, obj, key)
-			if member.exists && !member.isAccessor {
-				methods = append(methods, key)
-			}
-		}
-		slices.Sort(methods)
-		out.Globals[name] = methods
-	}
 	for name, startup := range r.inspectionGlobals {
 		prop := r.safeOwnPropDesc(vm, global, name)
 		if !prop.value.IsObject() || prop.value.AsObject() != startup.original.Value() {
@@ -120,6 +103,33 @@ func (r *Runtime) liveNames(ctx context.Context, vm *moejs.Runtime, out *LiveSna
 					}
 					out.Signatures[name][key] = doc.Description
 				}
+			}
+		}
+		slices.Sort(methods)
+		out.Globals[name] = methods
+	}
+	// Probe only the fixed window-facade member names via O(1) descriptor
+	// lookups so custom user objects (e.g. a large unmounted globalThis.doro)
+	// never trigger unbounded key enumeration, and merge with any startup list.
+	facadeKeys := map[string][]string{
+		"session": {"status", "history", "show", "set", "reset", "close", "archive", "restore", "save"},
+		"user":    {"name", "status", "ask"},
+		"doro":    {"name", "ask", "set", "status", "compact", "forget"},
+	}
+	for _, name := range []string{"session", "user", "doro"} {
+		prop := r.safeOwnPropDesc(vm, global, name)
+		if !prop.exists || prop.isAccessor || !prop.value.IsObject() || isJSProxy(prop.value.AsObject()) {
+			continue
+		}
+		obj := prop.value.AsObject()
+		methods := slices.Clone(out.Globals[name])
+		for _, key := range facadeKeys[name] {
+			if slices.Contains(methods, key) {
+				continue
+			}
+			member := r.safeOwnPropDesc(vm, obj, key)
+			if member.exists && !member.isAccessor {
+				methods = append(methods, key)
 			}
 		}
 		slices.Sort(methods)
@@ -179,7 +189,7 @@ func (r *Runtime) InspectLive(ctx context.Context, opts SnapshotOptions) (LiveSn
 				return
 			}
 			item := r.snapshotSlotOnLoop(ctx, vm, s, opts, &total, out.Previews, &remainingKeys, keyCache)
-			if item.UnarchivedReason == "inspection_budget" || remainingKeys <= 0 {
+			if item.UnarchivedReason == "inspection_budget" || remainingKeys < 0 {
 				out.Partial = true
 			}
 			out.Bindings = append(out.Bindings, item)

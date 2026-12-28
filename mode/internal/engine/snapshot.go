@@ -182,11 +182,14 @@ func (r *Runtime) snapshotTypeSummaryBudget(vm *moejs.Runtime, v moejs.Value, ct
 			}
 			if remainingKeys != nil {
 				if isJSProxy(obj) || (ctx != nil && ctx.Err() != nil) || *remainingKeys <= 0 {
+					if *remainingKeys <= 0 {
+						*remainingKeys = -1
+					}
 					return "object", nil
 				}
 				keys := obj.OwnPropertyKeys()
 				if len(keys) > *remainingKeys {
-					*remainingKeys = 0
+					*remainingKeys = -1
 					return "object", nil
 				}
 				*remainingKeys -= len(keys)
@@ -538,6 +541,9 @@ func (s *snapshotConvertState) convertObject(obj *moejs.Object, depth int) (any,
 			}
 			if !info.exists {
 				continue
+			}
+			if !s.live && info.enumerable && hasLoneSurrogate(key.raw, key.name) {
+				return nil, "lone_surrogate"
 			}
 			if info.isAccessor {
 				return nil, "accessor_property"

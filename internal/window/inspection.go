@@ -354,7 +354,7 @@ func (w *Window) describe(i *Inspection, c windowCatalog, live mode.LiveSnapshot
 				desc := ""
 				if sig, ok := live.Signatures[m.Name][k]; ok && sig != "" {
 					desc = sig
-				} else if m.Help != nil && len(live.Signatures[m.Name]) == 0 {
+				} else if m.Help != nil {
 					desc = m.Help.Members[k]
 				}
 				if desc == "" && m.Name == "process" {

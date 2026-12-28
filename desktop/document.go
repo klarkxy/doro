@@ -208,6 +208,11 @@ func (a *workspace) prompt(p *sheet, r *row) {
 							a.openInspector()
 						}
 						return true
+					case ev.Key == ui.KeyK && ev.Mods == ui.Cmd:
+						if !ev.Repeat {
+							a.focusSearch()
+						}
+						return true
 					case ev.Key == ui.KeySlash && ev.Mods == ui.Cmd:
 						if !ev.Repeat {
 							p.toggleMode()
@@ -257,7 +262,7 @@ func (a *workspace) prompt(p *sheet, r *row) {
 					return false
 				}
 				p.field = editor.View(st).Style(s.Width(s.Fill), s.MinHeight(26))
-				if !a.picker.Peek() && !a.drawer.Peek() && !a.inspector.Peek() {
+				if !a.picker.Peek() && !a.drawer.Peek() && !a.inspector.Peek() && !a.addProjectOpen.Peek() && !a.renameOpen.Peek() && !a.isSearchFocused() {
 					if a.current.Peek() == p.id {
 						p.field.AutoFocus(ui.FocusOptions{PreventScroll: true})
 					}

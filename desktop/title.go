@@ -2,11 +2,17 @@ package main
 
 import (
 	"errors"
+	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/klarkxy/doro/internal/console"
+)
+
+var (
+	oscSeqRe = regexp.MustCompile(`(?:\x1b\]|\x9d)[^\x07\x1b]*(?:\x07|\x1b\\|$)`)
+	escSeqRe = regexp.MustCompile(`\x1b[@-_]`)
 )
 
 type titleSource string
@@ -22,11 +28,13 @@ const (
 
 var errEmptyTitle = errors.New("窗口标题不能为空")
 
-// sanitizeTitle strips terminal escape sequences, control characters,
+// sanitizeTitle strips terminal escape sequences (OSC/CSI/ESC), control characters,
 // bidirectional override marks, and collapses whitespace into single spaces,
 // capping the result at maxBytes UTF-8 bytes without splitting runes.
 func sanitizeTitle(raw string, maxBytes int) string {
-	clean := console.StripANSI(raw)
+	clean := oscSeqRe.ReplaceAllString(raw, "")
+	clean = console.StripANSI(clean)
+	clean = escSeqRe.ReplaceAllString(clean, "")
 	var b strings.Builder
 	b.Grow(len(clean))
 	lastSpace := false
@@ -104,6 +112,9 @@ func stripOuterQuotes(s string) string {
 	}
 	first, firstSize := utf8.DecodeRuneInString(s)
 	last, lastSize := utf8.DecodeLastRuneInString(s)
+	if firstSize+lastSize > len(s) {
+		return s
+	}
 	inner := s[firstSize : len(s)-lastSize]
 	switch {
 	case (first == '"' && last == '"') || (first == '\'' && last == '\'') || (first == '`' && last == '`'):
@@ -167,19 +178,42 @@ func autoTitleFromInput(raw string, isAI bool) string {
 
 // applyAutoTitle sets an initial auto-generated title on the first meaningful
 // submission. Manual titles (and previously auto-titled windows) are never
-// overwritten.
+// overwritten. Full-input display redaction runs before truncation so secrets
+// never leak into persisted titles, search results, or workspace.json.
 func (a *workspace) applyAutoTitle(s *sheet, raw string, isAI bool) bool {
 	if s == nil || s.titleSource != titleDefault {
 		return false
 	}
-	title := autoTitleFromInput(raw, isAI)
+	safeRaw := raw
+	if s.redact != nil {
+		if redacted := s.redact(raw); redacted != raw {
+			// A secret matched anywhere in the submission: avoid persisting
+			// even a partial literal prefix into workspace.json.
+			s.title.Set("受保护输入")
+			s.titleSource = titleAuto
+			a.persistState()
+			return true
+		}
+		safeRaw = redactedOrRaw(s.redact, raw)
+	}
+	title := autoTitleFromInput(safeRaw, isAI)
 	if title == "" {
 		return false
+	}
+	if s.redact != nil && s.redact(title) != title {
+		title = "受保护输入"
 	}
 	s.title.Set(title)
 	s.titleSource = titleAuto
 	a.persistState()
 	return true
+}
+
+func redactedOrRaw(redact func(string) string, raw string) string {
+	if redact == nil {
+		return raw
+	}
+	return redact(raw)
 }
 
 // renameSheet applies a user-initiated rename and permanently protects the
@@ -195,6 +229,7 @@ func (a *workspace) renameSheet(windowID, raw string) error {
 	}
 	s.title.Set(title)
 	s.titleSource = titleManual
+	a.ownedWindows[s.id] = true
 	a.persistState()
 	return nil
 }

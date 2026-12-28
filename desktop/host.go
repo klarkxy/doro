@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/egoist/mygo/ui"
 
@@ -198,27 +197,49 @@ func standalone(a *workspace, p *sheet) error {
 		_ = w.Close()
 		_ = mgr.Close()
 	})
-	var archiveOnce sync.Once
-	p.archiveHook = func(reason host.ArchiveReason) error {
-		var archErr error
-		archiveOnce.Do(func() {
-			snap, err := mgr.Archive(context.Background(), key, reason)
-			if err == nil {
-				p.captureSnapshotMetadata(snap)
-			}
+	p.archiveHook = func(reason host.ArchiveReason) (bool, error) {
+		snap, err := mgr.Archive(context.Background(), key, reason)
+		if err == nil {
+			p.captureSnapshotMetadata(snap)
 			p.release()
-			archErr = err
-		})
-		return archErr
+			return true, nil
+		}
+		// Check whether the host VM is still live (e.g. ErrSessionBusy or failed close).
+		if cur, ok := mgr.Get(key); ok && cur.State == host.StateHot {
+			return false, err
+		}
+		// VM was already closed even though persistence failed: detach cleanly
+		// so the window never stays HOT with a nil/dead backend.
+		p.release()
+		return true, err
 	}
 	var closeOnce sync.Once
-	p.closeHook = func() {
+	var closeErr error
+	p.closeHook = func() error {
 		closeOnce.Do(func() {
-			_ = mgr.CloseSession(context.Background(), key)
+			closeErr = mgr.CloseSession(context.Background(), key)
+			if errors.Is(closeErr, host.ErrSessionNotFound) {
+				closeErr = nil
+			}
 			p.release()
 		})
+		return closeErr
 	}
 	return nil
+}
+
+type archiveReply struct {
+	archived bool
+	err      error
+}
+
+type archiveCall struct {
+	reason host.ArchiveReason
+	reply  chan archiveReply
+}
+
+type closeCall struct {
+	reply chan error
 }
 
 // A separate CLI host per sheet shares the same configuration validation,
@@ -234,7 +255,6 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 		if key.Name == "" {
 			key = host.SessionKey{Namespace: p.boundary.namespace(), Name: p.id}
 		}
-		effectiveArgs := rewriteWorkDirArgs(args, a.dir, workDir)
 		app := cli.NewApp("", strings.NewReader(""), io.Discard, io.Discard)
 		app.WorkDir = workDir
 		app.AgentInterrupt = make(chan struct{})
@@ -245,22 +265,25 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 		release := make(chan struct{})
 		done := make(chan struct{})
 		ask := make(chan *window.Prompt)
-		var detachMode atomic.Int32 // 0 = release, 1 = archive, 2 = close
-		var archiveReasonMu sync.Mutex
-		var archiveReason host.ArchiveReason
-		archiveDone := make(chan error, 1)
+		archiveCh := make(chan archiveCall)
+		closeCh := make(chan closeCall)
 		var hostMgr *host.Manager
 		var boundaryMu sync.Mutex
 		var resolvedBoundary capabilityBoundary
 		var boundaryResolved bool
 		var boundaryMismatch bool
+		primaryOverride := ""
+		if p.project != "" && normalizedPathKey(p.project) != normalizedPathKey(a.dir) {
+			primaryOverride = p.project
+		}
 		app.PermissionDecider = agent.PermissionDeciderFunc(func(ctx context.Context, req agent.PermissionRequest) (agent.PermissionReply, error) {
 			return a.permission(ctx, p, req)
 		})
 		app.Frontend = &cli.WindowFrontend{
-			Ask:          window.PromptAsker(ask),
-			SessionKey:   key,
-			ArchiveStore: a.archiveStore,
+			Ask:            window.PromptAsker(ask),
+			SessionKey:     key,
+			ArchiveStore:   a.archiveStore,
+			PrimaryWorkDir: primaryOverride,
 			ResolveSessionKey: func(wb cli.WindowBoundary) (host.SessionKey, error) {
 				rb := fromCLIBoundary(wb)
 				boundaryMu.Lock()
@@ -304,25 +327,34 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 				for {
 					select {
 					case <-release:
-						switch detachMode.Load() {
-						case 1:
-							archiveReasonMu.Lock()
-							r := archiveReason
-							archiveReasonMu.Unlock()
-							if hostMgr != nil {
-								snap, err := hostMgr.Archive(context.Background(), p.sessionKey, r)
-								if err == nil {
-									p.captureSnapshotMetadata(snap)
-								}
-								archiveDone <- err
-							} else {
-								archiveDone <- nil
-							}
-						case 2:
-							if hostMgr != nil {
-								_ = hostMgr.CloseSession(context.Background(), p.sessionKey)
+						return nil
+					case req := <-archiveCh:
+						if hostMgr == nil {
+							req.reply <- archiveReply{archived: true, err: nil}
+							return nil
+						}
+						snap, err := hostMgr.Archive(context.Background(), p.sessionKey, req.reason)
+						if err == nil {
+							p.captureSnapshotMetadata(snap)
+							req.reply <- archiveReply{archived: true, err: nil}
+							return nil
+						}
+						if cur, ok := hostMgr.Get(p.sessionKey); ok && cur.State == host.StateHot {
+							// Physical VM stayed live; keep Run active so window remains usable.
+							req.reply <- archiveReply{archived: false, err: err}
+							continue
+						}
+						req.reply <- archiveReply{archived: true, err: err}
+						return nil
+					case req := <-closeCh:
+						var err error
+						if hostMgr != nil {
+							err = hostMgr.CloseSession(context.Background(), p.sessionKey)
+							if errors.Is(err, host.ErrSessionNotFound) {
+								err = nil
 							}
 						}
+						req.reply <- err
 						return nil
 					case req := <-ask:
 						a.ask(p, req)
@@ -332,7 +364,7 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 		}
 		go func() {
 			defer close(done)
-			app.Run(append([]string{"--no-setup", "--confirm", "--append-system-prompt", viewPrompt}, effectiveArgs...))
+			app.Run(append([]string{"--no-setup", "--confirm", "--append-system-prompt", viewPrompt}, args...))
 		}()
 		select {
 		case <-done:
@@ -350,19 +382,18 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 				return nil
 			}
 			if isMismatch {
-				if proj := a.projectByID(p.projectID); proj != nil {
-					proj.Boundary = rb
-				}
-				a.refreshArchiveBoundary(p, rb)
+				a.updateProjectBoundary(p.projectID, rb)
 				return errBoundaryMismatch
 			}
 			if p.reopening {
+				if isResolved {
+					// Boundary matched, but host initialization/acquire failed (e.g. transient
+					// archive read error). Keep project boundary and archived view intact.
+					return errors.New("加载归档会话失败，请稍后重试")
+				}
 				fallback := defaultBoundaryForDir(workDir)
 				if p.boundary.normalize().fingerprint() != fallback.fingerprint() {
-					if proj := a.projectByID(p.projectID); proj != nil {
-						proj.Boundary = fallback
-					}
-					a.refreshArchiveBoundary(p, fallback)
+					a.updateProjectBoundary(p.projectID, fallback)
 					return errBoundaryMismatch
 				}
 			}
@@ -375,8 +406,10 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 			}
 			// Fall back under a clean standalone boundary so broken config
 			// never accesses a trusted boundary's archive namespace.
-			p.boundary = defaultBoundaryForDir(workDir)
-			p.sessionKey = host.SessionKey{Namespace: p.boundary.namespace(), Name: p.id}
+			fallback := defaultBoundaryForDir(workDir)
+			p.boundary = fallback
+			p.sessionKey = host.SessionKey{Namespace: fallback.namespace(), Name: p.id}
+			a.updateProjectBoundary(p.projectID, fallback)
 			return standalone(a, p)
 		case <-start:
 			boundaryMu.Lock()
@@ -385,64 +418,48 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 			boundaryMu.Unlock()
 			if isResolved {
 				p.boundary = rb
-				if proj := a.projectByID(p.projectID); proj != nil {
-					proj.Boundary = rb
-				}
+				a.updateProjectBoundary(p.projectID, rb)
 			}
 			p.release = sync.OnceFunc(func() { close(release); <-done })
-			var archiveOnce sync.Once
-			p.archiveHook = func(reason host.ArchiveReason) error {
-				var archErr error
-				archiveOnce.Do(func() {
-					archiveReasonMu.Lock()
-					archiveReason = reason
-					archiveReasonMu.Unlock()
-					detachMode.Store(1)
-					p.release()
-					select {
-					case err := <-archiveDone:
-						archErr = err
-					default:
+			p.archiveHook = func(reason host.ArchiveReason) (bool, error) {
+				replyCh := make(chan archiveReply, 1)
+				select {
+				case archiveCh <- archiveCall{reason: reason, reply: replyCh}:
+					res := <-replyCh
+					if res.archived {
+						<-done
 					}
-				})
-				return archErr
+					return res.archived, res.err
+				case <-done:
+					return true, nil
+				}
 			}
 			var closeOnce sync.Once
-			p.closeHook = func() {
+			var closeErr error
+			p.closeHook = func() error {
 				closeOnce.Do(func() {
-					detachMode.Store(2)
-					p.release()
+					replyCh := make(chan error, 1)
+					select {
+					case closeCh <- closeCall{reply: replyCh}:
+						closeErr = <-replyCh
+						<-done
+					case <-done:
+					}
 				})
+				return closeErr
 			}
 			if d := p.win.Doro(); d != nil {
 				p.model.Set(d.Status().Model)
-				p.ai.Set(true)
+				if !p.reopening {
+					p.ai.Set(true)
+				}
+			} else if p.ai.Peek() {
+				// Model unavailable on reopen: swap buffers cleanly back to JS.
+				p.swapBuffersForMode(false)
 			}
 			return nil
 		}
 	}
-}
-
-func rewriteWorkDirArgs(args []string, rootDir, targetDir string) []string {
-	out := slices.Clone(args)
-	if targetDir == "" || normalizedPathKey(targetDir) == normalizedPathKey(rootDir) {
-		return out
-	}
-	replaced := false
-	for i := 0; i < len(out); i++ {
-		if out[i] == "--workdir" && i+1 < len(out) {
-			out[i+1] = targetDir
-			replaced = true
-			i++
-		} else if strings.HasPrefix(out[i], "--workdir=") {
-			out[i] = "--workdir=" + targetDir
-			replaced = true
-		}
-	}
-	if !replaced {
-		out = append(out, "--workdir", targetDir)
-	}
-	return out
 }
 
 type interaction struct {
@@ -556,7 +573,7 @@ func (v *interaction) answer(text string, asJS bool) bool {
 }
 
 func (p *sheet) selectModel(name string) error {
-	if p.run.Peek() != nil || p.ended.Peek() {
+	if p.state.Peek() != stateHot || p.win == nil || p.run.Peek() != nil || p.ended.Peek() {
 		return errors.New("请等当前执行结束后再切换模型")
 	}
 	d := p.win.Doro()
@@ -571,7 +588,7 @@ func (p *sheet) selectModel(name string) error {
 	return nil
 }
 func (p *sheet) setEffort(e llm.ReasoningEffort) error {
-	if p.run.Peek() != nil || p.ended.Peek() {
+	if p.state.Peek() != stateHot || p.win == nil || p.run.Peek() != nil || p.ended.Peek() {
 		return errors.New("请等当前执行结束后再调整推理强度")
 	}
 	d := p.win.Doro()
@@ -585,16 +602,23 @@ func (p *sheet) setEffort(e llm.ReasoningEffort) error {
 	return nil
 }
 
-func (p *sheet) toggleMode() {
-	if p.win.Doro() == nil || p.run.Peek() != nil || p.ended.Peek() {
-		return
-	}
-	if st := p.editors[p.draft]; st != nil && st.Composing() {
+func (p *sheet) swapBuffersForMode(ai bool) {
+	if p.ai.Peek() == ai {
 		return
 	}
 	p.saved, p.otherSaved = p.otherSaved, p.saved
 	p.pos, p.otherPos = p.otherPos, p.pos
 	p.draft, p.alternate = p.alternate, p.draft
 	p.history, p.otherHistory = p.otherHistory, p.history
-	flip(p.ai)
+	p.ai.Set(ai)
+}
+
+func (p *sheet) toggleMode() {
+	if p.state.Peek() != stateHot || p.win == nil || p.win.Doro() == nil || p.run.Peek() != nil || p.ended.Peek() {
+		return
+	}
+	if st := p.editors[p.draft]; st != nil && st.Composing() {
+		return
+	}
+	p.swapBuffersForMode(!p.ai.Peek())
 }

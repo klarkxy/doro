@@ -40,20 +40,33 @@ type WindowBoundary struct {
 
 func buildWindowBoundary(opts interactiveWindowOptions) WindowBoundary {
 	var guardrailsHash string
-	if len(opts.Common.Guardrails.ProtectedPaths) > 0 ||
-		len(opts.Common.Guardrails.ProtectedWritePaths) > 0 ||
-		len(opts.Common.Guardrails.AllowedPaths) > 0 {
-		raw, _ := json.Marshal(opts.Common.Guardrails)
+	prot := normalizeSortedUnique(opts.Common.Guardrails.ProtectedPaths)
+	protWrite := normalizeSortedUnique(opts.Common.Guardrails.ProtectedWritePaths)
+	allowed := normalizeSortedUnique(opts.Common.Guardrails.AllowedPaths)
+	if len(prot) > 0 || len(protWrite) > 0 || len(allowed) > 0 {
+		raw, _ := json.Marshal(struct {
+			P []string `json:"p,omitempty"`
+			W []string `json:"w,omitempty"`
+			A []string `json:"a,omitempty"`
+		}{P: prot, W: protWrite, A: allowed})
 		sum := sha256.Sum256(raw)
 		guardrailsHash = hex.EncodeToString(sum[:12])
 	}
 	var mcpDigest string
 	if len(opts.Common.MCPServers) > 0 {
-		specs := slices.Clone(opts.Common.MCPServers)
-		slices.Sort(specs)
-		raw, _ := json.Marshal(specs)
-		sum := sha256.Sum256(raw)
-		mcpDigest = hex.EncodeToString(sum[:12])
+		if specs, err := preset.ParseMCPServerSpecs(opts.Common.MCPServers); err == nil && len(specs) > 0 {
+			slices.SortFunc(specs, func(a, b preset.MCPServerSpec) int {
+				return strings.Compare(a.Name, b.Name)
+			})
+			raw, _ := json.Marshal(specs)
+			sum := sha256.Sum256(raw)
+			mcpDigest = hex.EncodeToString(sum[:12])
+		} else {
+			rawSpecs := normalizeSortedUnique(opts.Common.MCPServers)
+			raw, _ := json.Marshal(rawSpecs)
+			sum := sha256.Sum256(raw)
+			mcpDigest = hex.EncodeToString(sum[:12])
+		}
 	}
 	return WindowBoundary{
 		PrimaryWorkDir: opts.Effective.WorkDir,
@@ -68,6 +81,27 @@ func buildWindowBoundary(opts interactiveWindowOptions) WindowBoundary {
 	}
 }
 
+func normalizeSortedUnique(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
+	for _, raw := range in {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			continue
+		}
+		if _, dup := seen[v]; dup {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	slices.Sort(out)
+	return out
+}
+
 // WindowFrontend attaches an in-process view to a configured interactive
 // window. The callback must not use the window after returning. As with the
 // terminal, host policy and credentials are resolved before invoking Run.
@@ -76,6 +110,7 @@ type WindowFrontend struct {
 	Run               func(context.Context, *window.Window, console.WindowBackend) error
 	SessionKey        host.SessionKey
 	ArchiveStore      host.ArchiveStore
+	PrimaryWorkDir    string
 	ResolveSessionKey func(WindowBoundary) (host.SessionKey, error)
 	OnAcquire         func(host.AcquireResult, *host.Manager, *host.SessionControl)
 }
@@ -194,13 +229,26 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	// Keep the real directory selected at startup, including on reset.
 	// A symlink used to open the workspace can later point elsewhere.
 	dirs := opts.Common.EffectiveWorkDirs(opts.Effective.WorkDir)
-	for i, dir := range dirs {
-		dirs[i] = host.ResolveWorkspaceDir(dir)
+	if a.Frontend != nil && strings.TrimSpace(a.Frontend.PrimaryWorkDir) != "" {
+		primary := host.ResolveWorkspaceDir(a.Frontend.PrimaryWorkDir)
+		reordered := []string{primary}
+		for _, dir := range dirs {
+			resolved := host.ResolveWorkspaceDir(dir)
+			if resolved != "" && resolved != primary && !slices.Contains(reordered, resolved) {
+				reordered = append(reordered, resolved)
+			}
+		}
+		dirs = reordered
+	} else {
+		for i, dir := range dirs {
+			dirs[i] = host.ResolveWorkspaceDir(dir)
+		}
 	}
 	if len(dirs) > 0 {
 		opts.Common.WorkDirs = dirs
 		opts.Common.WorkDir = dirs[0]
 		opts.Effective.WorkDir = dirs[0]
+		opts.Effective.WorkDirs = slices.Clone(dirs)
 	}
 	hasCoding := hasCodingPreset(opts.Effective.Presets)
 	var saveFunc func(context.Context, string, []byte) (string, error)

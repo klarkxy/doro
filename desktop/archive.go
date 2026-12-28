@@ -39,7 +39,19 @@ func windowStateLabel(st windowState) string {
 	}
 }
 
+type archiveLoadStatus int
+
+const (
+	archiveStatusAvailable archiveLoadStatus = iota
+	archiveStatusMissing
+	archiveStatusLoadError
+	archiveStatusBoundaryChanged
+)
+
 type archiveRecoveryState struct {
+	status            archiveLoadStatus
+	loadError         string
+	saveFailed        bool
 	vmGeneration      int
 	archivedAt        time.Time
 	reason            host.ArchiveReason
@@ -95,32 +107,49 @@ func (a *workspace) buildArchiveRecoveryState(p *sheet) *archiveRecoveryState {
 		curBoundary = proj.Boundary.normalize()
 	}
 	prevBoundary := p.boundary.normalize()
-	boundaryChanged := p.boundaryChanged.Peek() || prevBoundary.fingerprint() != curBoundary.fingerprint()
+	expectedKey := host.SessionKey{Namespace: prevBoundary.namespace(), Name: p.id}
+	identityMismatch := p.sessionKey.Name != "" && p.sessionKey.Normalize() != expectedKey
+	boundaryChanged := p.boundaryChanged.Peek() || prevBoundary.fingerprint() != curBoundary.fingerprint() || identityMismatch
 	var diff []string
 	if boundaryChanged {
 		diff = describeBoundaryDiff(prevBoundary, curBoundary)
+		if identityMismatch {
+			diff = append(diff, "归档会话键与窗口身份不一致，已隔离")
+		}
 	}
 
-	bindings := slices.Clone(p.archivedBindings)
-	filteredEnv := slices.Clone(p.filteredEnvKeys)
-	history := slices.Clone(p.archivedHistory)
+	var bindings []host.BindingSummary
+	var filteredEnv []string
+	var history []host.TurnRecord
 	archivedAt := p.archivedAt
 	reason := p.archiveReason
 	vmGen := p.generation.Peek()
+	status := archiveStatusAvailable
+	loadErrText := ""
 
-	// Only load cold archive details from FileArchiveStore when the capability
-	// boundary matches. Never read or offer bindings from a mismatched boundary.
-	if !boundaryChanged && a.archiveStore != nil && p.sessionKey.Name != "" {
-		if persisted, err := a.archiveStore.Load(context.Background(), p.sessionKey); err == nil && persisted != nil {
-			if len(persisted.Archive.Bindings) > 0 {
-				bindings = slices.Clone(persisted.Archive.Bindings)
-			}
-			if len(persisted.Archive.FilteredEnvKeys) > 0 {
-				filteredEnv = slices.Clone(persisted.Archive.FilteredEnvKeys)
-			}
-			if len(persisted.History) > 0 {
-				history = slices.Clone(persisted.History)
-			}
+	// Treat FileArchiveStore.Load as the authoritative source for restorable
+	// bindings. Never load archives when boundary or identity mismatches.
+	if boundaryChanged {
+		status = archiveStatusBoundaryChanged
+		bindings = sanitizeBindingSummaries(p.archivedBindings, p.redact)
+	} else if a.archiveStore != nil {
+		persisted, err := a.archiveStore.Load(context.Background(), expectedKey)
+		if err != nil {
+			status = archiveStatusLoadError
+			loadErrText = "读取归档失败，请稍后重试"
+		} else if persisted == nil {
+			status = archiveStatusMissing
+			p.archivedBindings = nil
+			p.archivedHistory = nil
+			p.filteredEnvKeys = nil
+		} else {
+			status = archiveStatusAvailable
+			bindings = sanitizeBindingSummaries(persisted.Archive.Bindings, p.redact)
+			filteredEnv = slices.Clone(persisted.Archive.FilteredEnvKeys)
+			history = slices.Clone(persisted.History)
+			p.archivedBindings = bindings
+			p.archivedHistory = history
+			p.filteredEnvKeys = filteredEnv
 			if !persisted.Archive.ArchivedAt.IsZero() {
 				archivedAt = persisted.Archive.ArchivedAt
 			}
@@ -131,9 +160,16 @@ func (a *workspace) buildArchiveRecoveryState(p *sheet) *archiveRecoveryState {
 				vmGen = persisted.VMGeneration
 			}
 		}
+	} else {
+		bindings = sanitizeBindingSummaries(p.archivedBindings, p.redact)
+		filteredEnv = slices.Clone(p.filteredEnvKeys)
+		history = slices.Clone(p.archivedHistory)
 	}
 
 	rec := &archiveRecoveryState{
+		status:          status,
+		loadError:       loadErrText,
+		saveFailed:      p.archiveSaveFailed,
 		vmGeneration:    vmGen,
 		archivedAt:      archivedAt,
 		reason:          reason,
@@ -149,7 +185,7 @@ func (a *workspace) buildArchiveRecoveryState(p *sheet) *archiveRecoveryState {
 		statusMessage:   ui.NewSignal(""),
 		revision:        ui.NewSignal(0),
 	}
-	if !boundaryChanged {
+	if status == archiveStatusAvailable {
 		for _, b := range bindings {
 			if b.Restorable {
 				rec.restorable = append(rec.restorable, b)
@@ -158,7 +194,7 @@ func (a *workspace) buildArchiveRecoveryState(p *sheet) *archiveRecoveryState {
 				rec.skipped = append(rec.skipped, b)
 			}
 		}
-	} else {
+	} else if status == archiveStatusBoundaryChanged {
 		// Under a changed capability boundary, mark every prior binding as
 		// skipped and never restorable.
 		for _, b := range bindings {
@@ -193,7 +229,8 @@ func validateRestoreCWD(savedCWD, projectDir string, confine bool) (string, stri
 
 // archiveSheet manually archives an idle HOT window via host.Manager so its
 // serializable bindings and public history are persisted to FileArchiveStore
-// and its physical VM is released. Never cancels an active run.
+// and its physical VM is released. Never cancels an active run, and never
+// leaves a window HOT with a nil/detached backend if persistence fails.
 func (a *workspace) archiveSheet(windowID string) error {
 	p := a.sheetByID(windowID)
 	if p == nil {
@@ -205,16 +242,23 @@ func (a *workspace) archiveSheet(windowID string) error {
 	if p.run.Peek() != nil {
 		return errors.New("窗口仍在运行，请先停止或等待结束后再归档")
 	}
-	if err := p.archiveAndDetach(host.ArchiveReasonManual); err != nil {
+	archived, err := p.archiveAndDetach(host.ArchiveReasonManual)
+	if !archived {
 		return err
 	}
+	a.picker.Set(false)
+	p.archiveSaveFailed = err != nil
 	p.state.Set(stateArchived)
 	p.live.Set(false)
 	p.snapshot.Set(nil)
 	p.waiting.Set(nil)
 	p.unread.Set(0)
+	a.ownedWindows[p.id] = true
 	p.recovery.Set(a.buildArchiveRecoveryState(p))
 	a.persistState()
+	if err != nil {
+		return fmt.Errorf("归档持久化失败（VM 已释放）：%w", err)
+	}
 	return nil
 }
 
@@ -230,15 +274,27 @@ func (a *workspace) closeSheet(windowID string) error {
 	if st == stateClosed {
 		return nil
 	}
+	a.picker.Set(false)
+	var closeErr error
 	if st == stateHot {
-		if e := p.run.Peek(); e != nil {
+		// Invalidate p.run BEFORE canceling so any late queued worker callbacks
+		// cannot mutate rows or re-mark unread after close starts.
+		e := p.run.Peek()
+		p.run.Set(nil)
+		p.waiting.Set(nil)
+		p.endStream()
+		p.state.Set(stateClosed)
+		if e != nil {
 			e.cancel()
 			<-e.done
 		}
-		p.closeAndPurge()
+		closeErr = p.closeAndPurge()
 	} else if st == stateArchived {
-		if a.archiveStore != nil && p.sessionKey.Name != "" && !p.boundaryChanged.Peek() {
-			_ = a.archiveStore.Delete(context.Background(), p.sessionKey)
+		expectedKey := host.SessionKey{Namespace: p.boundary.normalize().namespace(), Name: p.id}
+		if a.archiveStore != nil && !p.boundaryChanged.Peek() && (p.sessionKey.Name == "" || p.sessionKey.Normalize() == expectedKey) {
+			if err := a.archiveStore.Delete(context.Background(), expectedKey); err != nil {
+				return fmt.Errorf("删除归档文件失败：%w", err)
+			}
 		}
 	}
 	p.state.Set(stateClosed)
@@ -248,10 +304,13 @@ func (a *workspace) closeSheet(windowID string) error {
 	p.waiting.Set(nil)
 	p.unread.Set(0)
 	p.archivedBindings = nil
+	p.archivedHistory = nil
 	p.filteredEnvKeys = nil
+	p.archiveSaveFailed = false
 	p.recovery.Set(nil)
+	a.ownedWindows[p.id] = true
 	a.persistState()
-	return nil
+	return closeErr
 }
 
 // reopenArchivedSheet wakes an archived window into a brand-new VM without
@@ -269,11 +328,11 @@ func (a *workspace) reopenArchivedSheet(windowID string, selectedBindings []stri
 		return errors.New("目标窗口所属项目未授权")
 	}
 	curBoundary := proj.Boundary.normalize()
-	if p.boundary.normalize().fingerprint() != curBoundary.fingerprint() || p.boundaryChanged.Peek() {
-		p.boundaryChanged.Set(true)
-		p.boundaryDiff = describeBoundaryDiff(p.boundary, curBoundary)
-		p.recovery.Set(a.buildArchiveRecoveryState(p))
-		return errors.New("能力边界已变更，无法恢复旧归档；请在当前能力边界新建窗口")
+	expectedKey := host.SessionKey{Namespace: curBoundary.namespace(), Name: p.id}
+	if p.boundary.normalize().fingerprint() != curBoundary.fingerprint() || p.boundaryChanged.Peek() ||
+		(p.sessionKey.Name != "" && p.sessionKey.Normalize() != expectedKey) {
+		a.refreshArchiveBoundary(p, curBoundary)
+		return errBoundaryMismatch
 	}
 
 	effectiveCWD, cwdNotice := validateRestoreCWD(p.cwd.Peek(), proj.Dir, curBoundary.ConfineWorkDir)
@@ -282,18 +341,24 @@ func (a *workspace) reopenArchivedSheet(windowID string, selectedBindings []stri
 	prevKey := p.sessionKey
 	var savedPersisted *host.PersistedSession
 	if cwdNotice != "" && a.archiveStore != nil {
-		if persisted, err := a.archiveStore.Load(context.Background(), host.SessionKey{Namespace: curBoundary.namespace(), Name: p.id}); err == nil && persisted != nil {
+		persisted, loadErr := a.archiveStore.Load(context.Background(), expectedKey)
+		if loadErr != nil {
+			return fmt.Errorf("读取归档以更新工作目录失败：%w", loadErr)
+		}
+		if persisted != nil {
 			cp := clonePersistedSession(*persisted)
 			savedPersisted = &cp
 			persisted.CWD = effectiveCWD
 			persisted.InitialCWD = effectiveCWD
-			_, _ = a.archiveStore.Save(context.Background(), *persisted, nil)
+			if _, saveErr := a.archiveStore.Save(context.Background(), *persisted, nil); saveErr != nil {
+				return fmt.Errorf("更新归档工作目录失败：%w", saveErr)
+			}
 		}
 	}
 
 	p.project = proj.Dir
 	p.boundary = curBoundary
-	p.sessionKey = host.SessionKey{Namespace: curBoundary.namespace(), Name: p.id}
+	p.sessionKey = expectedKey
 	p.reopening = true
 	openErr := a.open(a, p)
 	p.reopening = false
@@ -312,7 +377,9 @@ func (a *workspace) reopenArchivedSheet(windowID string, selectedBindings []stri
 	p.ended.Set(false)
 	p.waiting.Set(nil)
 	p.stream = nil
+	p.streamUnread = false
 	p.historical.Set(nil)
+	p.archiveSaveFailed = false
 	if effectiveCWD != "" && p.mgr != nil {
 		_, _ = p.mgr.UpdateEnvironment(p.sessionKey, &effectiveCWD, nil, nil)
 		p.cwd.Set(effectiveCWD)
@@ -329,28 +396,33 @@ func (a *workspace) reopenArchivedSheet(windowID string, selectedBindings []stri
 		p.draft.SetLanguage(editorLanguageJS())
 	}
 
-	rec := a.buildArchiveRecoveryState(p)
-	rec.vmGeneration = p.generation.Peek()
-	rec.cwdFallbackNotice = cwdNotice
-	for _, name := range selectedBindings {
-		if sig := rec.selected[name]; sig != nil {
-			sig.Set(true)
+	var rec *archiveRecoveryState
+	if p.wokeFromArchive {
+		rec = a.buildArchiveRecoveryState(p)
+		rec.vmGeneration = p.generation.Peek()
+		rec.cwdFallbackNotice = cwdNotice
+		for _, name := range selectedBindings {
+			if sig := rec.selected[name]; sig != nil {
+				sig.Set(true)
+			}
 		}
-	}
-
-	p.append("note", "恢复", fmt.Sprintf("已从归档重新打开 · 新 VM（代次 %d），历史代码未重放。", p.generation.Peek()))
-	if cwdNotice != "" {
-		p.append("note", "目录", cwdNotice)
-	}
-	if len(rec.history) > 0 {
-		p.append("note", "历史", fmt.Sprintf("已保留 %d 条只读历史记录（可通过 session.history() 查看，不会自动执行）。", len(rec.history)))
+		p.append("note", "恢复", fmt.Sprintf("已从归档重新打开 · 新 VM（代次 %d），历史代码未重放。", p.generation.Peek()))
+		if cwdNotice != "" {
+			p.append("note", "目录", cwdNotice)
+		}
+		if len(rec.history) > 0 {
+			p.append("note", "历史", fmt.Sprintf("已保留 %d 条只读历史记录（可通过 session.history() 查看，不会自动执行）。", len(rec.history)))
+		}
+	} else {
+		p.append("note", "新建", fmt.Sprintf("原磁盘归档已过期或不存在，已创建全新空白会话（VM 代次 %d）。", p.generation.Peek()))
 	}
 	p.append("prompt", "", "")
 	p.state.Set(stateHot)
 	p.lastActiveAt = time.Now()
 	p.recovery.Set(rec)
+	a.ownedWindows[p.id] = true
 
-	if len(selectedBindings) > 0 {
+	if p.wokeFromArchive && len(selectedBindings) > 0 {
 		if _, err := a.restoreSelectedBindings(p, selectedBindings); err != nil {
 			rec.statusMessage.Set(err.Error())
 		}
@@ -492,6 +564,48 @@ func (a *workspace) archivedView(p *sheet) {
 						})
 					})
 					return
+				}
+
+				if rec.status == archiveStatusLoadError {
+					ui.Column().Style(s.Padding(14), s.Gap(8), s.Background(side), s.Radius(8), s.Width(s.Fill)).Children(func() {
+						ui.Text("归档读取失败").Style(s.FontWeight(s.Semibold), s.TextColor(s.Palette.Danger))
+						ui.Text(rec.loadError).Style(muted, s.FontSize(13))
+						ui.Row().Style(s.Gap(10), s.Padding(4, 0, 0, 0)).Children(func() {
+							ui.PrimaryButton("重试加载归档").OnClick(func() {
+								p.recovery.Set(a.buildArchiveRecoveryState(p))
+							})
+							ui.Button("永久关闭窗口").OnClick(func() {
+								if err := a.closeSheet(p.id); err != nil {
+									rec.statusMessage.Set(err.Error())
+								}
+							})
+						})
+					})
+					return
+				}
+
+				if rec.status == archiveStatusMissing {
+					ui.Column().Style(s.Padding(14), s.Gap(8), s.Background(side), s.Radius(8), s.Width(s.Fill)).Children(func() {
+						ui.Text("归档快照已过期或不存在").Style(s.FontWeight(s.Semibold))
+						ui.Text("该窗口的磁盘归档已过期、被清理或未能持久化保存，无可恢复变量。重新打开将在同一项目中创建全新空白会话（新 VM）。").Style(muted, s.FontSize(13))
+						ui.Row().Style(s.Gap(10), s.Padding(4, 0, 0, 0)).Children(func() {
+							ui.PrimaryButton("打开空白会话（新 VM）").OnClick(func() {
+								if err := a.reopenArchivedSheet(p.id, nil); err != nil {
+									rec.statusMessage.Set(err.Error())
+								}
+							})
+							ui.Button("永久关闭窗口").OnClick(func() {
+								if err := a.closeSheet(p.id); err != nil {
+									rec.statusMessage.Set(err.Error())
+								}
+							})
+						})
+					})
+					return
+				}
+
+				if rec.saveFailed {
+					ui.Text("提示：上次退出或归档时持久化写入未成功，下方展示最后一次成功保存的归档信息。").Style(s.TextColor(s.Palette.Danger), s.FontSize(12))
 				}
 
 				ui.Column().Style(s.Padding(14), s.Gap(8), s.Background(side), s.Radius(8), s.Width(s.Fill)).Children(func() {

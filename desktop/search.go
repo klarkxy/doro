@@ -107,29 +107,43 @@ func matchSheet(s *sheet, title, projLabel, needle string) (score int, field, sn
 		return 85, "标题", title
 	}
 
-	// Search live rows (redacted so sensitive values never leak into snippets).
-	rows := s.rows.Peek()
-	for i := len(rows) - 1; i >= 0; i-- {
-		r := rows[i]
-		if r == nil || r.kind == "prompt" || r.kind == "busy" {
-			continue
-		}
-		text := r.text
-		if r.live != nil {
-			text = r.live.Peek()
-		}
-		if s.redact != nil {
-			text = s.redact(text)
-		}
-		if sn := matchSnippet(text, needle); sn != "" {
-			return 60, "内容", sn
+	// Search live rows ONLY for HOT windows with valid boundaries (redacted so
+	// sensitive values never leak into snippets). Closed and boundary-mismatched
+	// windows must not expose prior content in search results.
+	if s.state.Peek() == stateHot && !s.boundaryChanged.Peek() {
+		rows := s.rows.Peek()
+		for i := len(rows) - 1; i >= 0; i-- {
+			r := rows[i]
+			if r == nil || r.kind == "prompt" || r.kind == "busy" {
+				continue
+			}
+			text := r.text
+			if r.live != nil {
+				text = r.live.Peek()
+			}
+			if s.redact != nil {
+				text = s.redact(text)
+			}
+			if sn := matchSnippet(text, needle); sn != "" {
+				return 60, "内容", sn
+			}
 		}
 	}
 
-	// Never search archived bindings belonging to a mismatched capability boundary.
-	// Raw archived code is intentionally excluded so unredacted inputs cannot
-	// leak into sidebar snippets before a live VM/redactor is attached.
-	if !s.boundaryChanged.Peek() {
+	// For compatible archived windows, search redacted archived result summaries,
+	// safe history metadata (participant/status), and sanitized binding names.
+	// Raw unredacted code is excluded so inline secrets never leak before reopen.
+	if s.state.Peek() == stateArchived && !s.boundaryChanged.Peek() {
+		for i := len(s.archivedHistory) - 1; i >= 0; i-- {
+			rec := s.archivedHistory[i]
+			if sn := matchSnippet(rec.ResultSummary, needle); sn != "" {
+				return 52, "历史", sn
+			}
+			meta := strings.TrimSpace(rec.Participant + " " + string(rec.Status))
+			if sn := matchSnippet(meta, needle); sn != "" {
+				return 48, "历史", sn
+			}
+		}
 		for _, b := range s.archivedBindings {
 			if strings.Contains(strings.ToLower(b.Name), needle) {
 				return 45, "绑定", b.Name + " (" + b.Type + ")"
@@ -145,22 +159,48 @@ func matchSheet(s *sheet, title, projLabel, needle string) (score int, field, sn
 }
 
 func matchSnippet(text, needle string) string {
-	if text == "" {
+	if text == "" || needle == "" {
 		return ""
 	}
 	clean := sanitizeTitle(text, 0)
-	lower := strings.ToLower(clean)
-	idx := strings.Index(lower, needle)
-	if idx < 0 {
+	if clean == "" {
 		return ""
 	}
-	start := max(0, idx-18)
-	for start > 0 && (clean[start]&0xc0) == 0x80 {
-		start--
+	// Map each rune index in clean to its lowercased expansion so case folding
+	// that changes UTF-8 byte length (e.g. 'İ', 'K') never indexes out of bounds.
+	cleanRunes := []rune(clean)
+	lowerRunes := make([]rune, 0, len(cleanRunes))
+	origIdx := make([]int, 0, len(cleanRunes))
+	for i, r := range cleanRunes {
+		for _, lr := range strings.ToLower(string(r)) {
+			lowerRunes = append(lowerRunes, lr)
+			origIdx = append(origIdx, i)
+		}
 	}
-	snippet := clean[start:]
-	if start > 0 {
+	needleRunes := []rune(needle)
+	pos := indexRunes(lowerRunes, needleRunes)
+	if pos < 0 {
+		return ""
+	}
+	startRune := max(0, origIdx[pos]-12)
+	snippet := string(cleanRunes[startRune:])
+	if startRune > 0 {
 		snippet = "…" + snippet
 	}
 	return truncateTitleUTF8(snippet, 72)
+}
+
+func indexRunes(haystack, needle []rune) int {
+	if len(needle) == 0 {
+		return 0
+	}
+	if len(needle) > len(haystack) {
+		return -1
+	}
+	for i := 0; i <= len(haystack)-len(needle); i++ {
+		if slices.Equal(haystack[i:i+len(needle)], needle) {
+			return i
+		}
+	}
+	return -1
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -18,6 +19,14 @@ import (
 
 	"github.com/klarkxy/doro/internal/host"
 )
+
+func newUniqueWindowID() string {
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err == nil {
+		return fmt.Sprintf("win_%x_%s", time.Now().UnixNano(), hex.EncodeToString(buf[:]))
+	}
+	return fmt.Sprintf("win_%x", time.Now().UnixNano())
+}
 
 const (
 	desktopStateVersion = 1
@@ -357,12 +366,14 @@ type persistedWindow struct {
 	LastActiveAt        time.Time             `json:"last_active_at,omitempty"`
 	ArchivedAt          time.Time             `json:"archived_at,omitempty"`
 	ArchiveReason       host.ArchiveReason    `json:"archive_reason,omitempty"`
+	ArchiveSaveFailed   bool                  `json:"archive_save_failed,omitempty"`
 	Bindings            []host.BindingSummary `json:"bindings,omitempty"`
 	FilteredEnvKeys     []string              `json:"filtered_env_keys,omitempty"`
 }
 
 type persistedWorkspaceState struct {
 	Version         int                `json:"version"`
+	Revision        uint64             `json:"revision,omitempty"`
 	NextSeq         int                `json:"next_seq"`
 	SelectedProject string             `json:"selected_project,omitempty"`
 	ActiveWindowID  string             `json:"active_window_id,omitempty"`
@@ -397,12 +408,43 @@ func loadWorkspaceState(path string) (*persistedWorkspaceState, error) {
 	}
 	var st persistedWorkspaceState
 	if err := json.Unmarshal(raw, &st); err != nil {
+		// Preserve corrupt workspace index aside instead of silently overwriting.
+		_ = os.Rename(path, fmt.Sprintf("%s.corrupt-%d", path, time.Now().UnixNano()))
 		return nil, err
 	}
 	if st.Version != desktopStateVersion {
-		return nil, nil
+		return nil, fmt.Errorf("unsupported workspace state version %d", st.Version)
 	}
 	return &st, nil
+}
+
+func withWorkspaceLock(path string, fn func() error) error {
+	if strings.TrimSpace(path) == "" {
+		return fn()
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	lockPath := path + ".lock"
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+			_ = f.Close()
+			defer os.Remove(lockPath)
+			return fn()
+		}
+		if info, statErr := os.Stat(lockPath); statErr == nil && time.Since(info.ModTime()) > 10*time.Second {
+			_ = os.Remove(lockPath)
+			continue
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("workspace lock busy: %w", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func saveWorkspaceState(path string, st persistedWorkspaceState) error {
@@ -469,12 +511,22 @@ func (a *workspace) projectByID(id string) *projectRecord {
 }
 
 func (a *workspace) projectLabel(id string) string {
-	labels := disambiguateProjectLabels(a.projects.Peek())
+	return projectLabelFromList(a.projects.Peek(), id)
+}
+
+func (a *workspace) projectLabelReactive(id string) string {
+	return projectLabelFromList(a.projects.Get(), id)
+}
+
+func projectLabelFromList(projects []*projectRecord, id string) string {
+	labels := disambiguateProjectLabels(projects)
 	if label, ok := labels[id]; ok {
 		return label
 	}
-	if p := a.projectByID(id); p != nil {
-		return filepath.ToSlash(p.Dir)
+	for _, p := range projects {
+		if p.ID == id {
+			return filepath.ToSlash(p.Dir)
+		}
 	}
 	return id
 }
@@ -505,6 +557,7 @@ func (a *workspace) addProject(rawDir string) (*projectRecord, error) {
 		return nil, fmt.Errorf("%s 不是一个目录", trimmed)
 	}
 	rec := a.ensureProject(canon, nil)
+	delete(a.removedProjects, rec.ID)
 	if probed, ok := a.probeProjectBoundary(canon); ok {
 		rec.Boundary = probed
 	}
@@ -546,7 +599,9 @@ func (a *workspace) removeProject(projectID string) error {
 		if s.state.Peek() == stateHot {
 			s.archiveForShutdown()
 		}
+		a.removedWindows[s.id] = true
 	}
+	a.removedProjects[projectID] = true
 	nextProjects := slices.Delete(slices.Clone(projects), idx, idx+1)
 	a.projects.Set(nextProjects)
 	if len(kept) == 0 {
@@ -585,11 +640,18 @@ func (a *workspace) updateProjectBoundary(projectID string, boundary capabilityB
 }
 
 func (a *workspace) refreshArchiveBoundary(s *sheet, currentBoundary capabilityBoundary) {
-	prevFP := s.boundary.fingerprint()
-	curFP := currentBoundary.fingerprint()
-	if prevFP != curFP {
+	prevBoundary := s.boundary.normalize()
+	curBoundary := currentBoundary.normalize()
+	expectedKey := host.SessionKey{Namespace: prevBoundary.namespace(), Name: s.id}
+	identityMismatch := s.sessionKey.Name != "" && s.sessionKey.Normalize() != expectedKey
+	prevFP := prevBoundary.fingerprint()
+	curFP := curBoundary.fingerprint()
+	if prevFP != curFP || identityMismatch {
 		s.boundaryChanged.Set(true)
-		s.boundaryDiff = describeBoundaryDiff(s.boundary, currentBoundary)
+		s.boundaryDiff = describeBoundaryDiff(prevBoundary, curBoundary)
+		if identityMismatch {
+			s.boundaryDiff = append(s.boundaryDiff, "归档会话键与窗口身份不一致，已隔离")
+		}
 		s.recovery.Set(a.buildArchiveRecoveryState(s))
 		return
 	}
@@ -602,58 +664,126 @@ func (a *workspace) persistState() {
 	if a.statePath == "" || a.restoringState {
 		return
 	}
-	st := persistedWorkspaceState{
-		Version:         desktopStateVersion,
-		NextSeq:         a.next,
-		SelectedProject: a.selectedProject.Peek(),
-		ActiveWindowID:  a.current.Peek(),
-	}
-	for _, p := range a.projects.Peek() {
-		st.Projects = append(st.Projects, persistedProject{
-			ID:       p.ID,
-			Dir:      p.Dir,
-			Boundary: p.Boundary.normalize(),
-		})
-	}
-	for _, s := range a.sheets.Peek() {
-		state := s.state.Peek()
-		// Live hot windows persist as archived once the app closes gracefully,
-		// and while running we persist their latest known metadata.
-		pw := persistedWindow{
-			ID:                  s.id,
-			ProjectID:           s.projectID,
-			Title:               s.title.Peek(),
-			TitleSource:         s.titleSource,
-			State:               state,
-			SessionKey:          s.sessionKey,
-			Boundary:            s.boundary.normalize(),
-			BoundaryFingerprint: s.boundary.fingerprint(),
-			CWD:                 s.cwd.Peek(),
-			VMGeneration:        s.generation.Peek(),
-			TurnCount:           s.turnCount(),
-			LastActiveAt:        s.lastActiveAt,
-			ArchivedAt:          s.archivedAt,
-			ArchiveReason:       s.archiveReason,
-			Bindings:            sanitizeBindingSummaries(s.archivedBindings),
-			FilteredEnvKeys:     slices.Clone(s.filteredEnvKeys),
+	err := withWorkspaceLock(a.statePath, func() error {
+		disk, _ := loadWorkspaceState(a.statePath)
+
+		var nextRev uint64 = 1
+		nextSeq := a.next
+		if disk != nil {
+			nextRev = disk.Revision + 1
+			if disk.NextSeq > nextSeq {
+				nextSeq = disk.NextSeq
+			}
 		}
-		st.Windows = append(st.Windows, pw)
-	}
-	if err := saveWorkspaceState(a.statePath, st); err != nil {
+
+		// Merge projects: preserve projects added by concurrent desktop instances
+		// unless explicitly removed by this instance.
+		projOrder := make([]string, 0)
+		projMap := make(map[string]persistedProject)
+		if disk != nil {
+			for _, pp := range disk.Projects {
+				if a.removedProjects[pp.ID] {
+					continue
+				}
+				projOrder = append(projOrder, pp.ID)
+				projMap[pp.ID] = pp
+			}
+		}
+		for _, p := range a.projects.Peek() {
+			if _, exists := projMap[p.ID]; !exists {
+				projOrder = append(projOrder, p.ID)
+			}
+			projMap[p.ID] = persistedProject{
+				ID:       p.ID,
+				Dir:      p.Dir,
+				Boundary: p.Boundary.normalize(),
+			}
+		}
+		mergedProjects := make([]persistedProject, 0, len(projOrder))
+		for _, id := range projOrder {
+			mergedProjects = append(mergedProjects, projMap[id])
+		}
+
+		// Merge windows: preserve windows created/updated by concurrent instances
+		// while writing all windows owned or modified by this instance.
+		winOrder := make([]string, 0)
+		winMap := make(map[string]persistedWindow)
+		if disk != nil {
+			for _, pw := range disk.Windows {
+				if a.removedWindows[pw.ID] || a.removedProjects[pw.ProjectID] {
+					continue
+				}
+				winOrder = append(winOrder, pw.ID)
+				winMap[pw.ID] = pw
+			}
+		}
+		for _, s := range a.sheets.Peek() {
+			if _, exists := winMap[s.id]; !exists {
+				winOrder = append(winOrder, s.id)
+			} else if !a.ownedWindows[s.id] {
+				// Keep newer updates from another instance if this instance never modified s.
+				continue
+			}
+			state := s.state.Peek()
+			b := s.boundary.normalize()
+			winMap[s.id] = persistedWindow{
+				ID:                  s.id,
+				ProjectID:           s.projectID,
+				Title:               s.title.Peek(),
+				TitleSource:         s.titleSource,
+				State:               state,
+				SessionKey:          s.sessionKey,
+				Boundary:            b,
+				BoundaryFingerprint: b.fingerprint(),
+				CWD:                 s.cwd.Peek(),
+				VMGeneration:        s.generation.Peek(),
+				TurnCount:           s.turnCount(),
+				LastActiveAt:        s.lastActiveAt,
+				ArchivedAt:          s.archivedAt,
+				ArchiveReason:       s.archiveReason,
+				ArchiveSaveFailed:   s.archiveSaveFailed,
+				Bindings:            sanitizeBindingSummaries(s.archivedBindings, s.redact),
+				FilteredEnvKeys:     slices.Clone(s.filteredEnvKeys),
+			}
+		}
+		mergedWindows := make([]persistedWindow, 0, len(winOrder))
+		for _, id := range winOrder {
+			mergedWindows = append(mergedWindows, winMap[id])
+		}
+
+		st := persistedWorkspaceState{
+			Version:         desktopStateVersion,
+			Revision:        nextRev,
+			NextSeq:         nextSeq,
+			SelectedProject: a.selectedProject.Peek(),
+			ActiveWindowID:  a.current.Peek(),
+			Projects:        mergedProjects,
+			Windows:         mergedWindows,
+		}
+		return saveWorkspaceState(a.statePath, st)
+	})
+	if err != nil {
 		log.Printf("save workspace state: %v", err)
 	}
 }
 
-// sanitizeBindingSummaries strips free-form value summaries before writing
-// workspace.json so navigation metadata never persists raw secret-bearing values.
-func sanitizeBindingSummaries(in []host.BindingSummary) []host.BindingSummary {
+// sanitizeBindingSummaries strips free-form value summaries and hides any
+// binding name that matches the window's display redactor so sensitive text
+// never leaks into workspace.json, search, or recovery UI.
+func sanitizeBindingSummaries(in []host.BindingSummary, redact func(string) string) []host.BindingSummary {
 	if len(in) == 0 {
 		return nil
 	}
-	out := make([]host.BindingSummary, len(in))
-	for i, b := range in {
+	out := make([]host.BindingSummary, 0, len(in))
+	for _, b := range in {
+		if redact != nil && redact(b.Name) != b.Name {
+			continue
+		}
 		b.Summary = ""
-		out[i] = b
+		if redact != nil && b.DroppedReason != "" {
+			b.DroppedReason = redact(b.DroppedReason)
+		}
+		out = append(out, b)
 	}
 	return out
 }

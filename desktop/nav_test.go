@@ -455,14 +455,15 @@ func TestReopenHotArchivedClosedAndSelectiveRestoreNoReplay(t *testing.T) {
 		t.Fatalf("states: w1=%s w2=%s w3=%s", w1.state.Peek(), w2.state.Peek(), w3.state.Peek())
 	}
 
-	// Re-selecting HOT w2 keeps the exact live VM (no new VM generation).
+	// Re-selecting HOT w2 keeps the exact live VM (no new VM generation) and
+	// computes a derived value never seen in earlier input/output.
 	a.selectWindow(w2.id)
 	tt.Advance(200 * time.Millisecond)
 	if w2.generation.Peek() != hotGen {
 		t.Fatalf("hot window created new VM: gen %d -> %d", hotGen, w2.generation.Peek())
 	}
-	runLine(t, tt, w2, "stillHot")
-	if !tt.HasText("live-vm-ok") {
+	runLine(t, tt, w2, `stillHot + "-verified-" + (40 + 2)`)
+	if !tt.HasText("live-vm-ok-verified-42") {
 		t.Fatalf("hot window lost live binding: %v", tt.Texts())
 	}
 
@@ -565,7 +566,7 @@ func TestRestartDuplicateBasenamesAndCapabilityBoundaryChange(t *testing.T) {
 	if err := app1.renameSheet(wAlpha.id, "生产排查"); err != nil {
 		t.Fatal(err)
 	}
-	runLine(t, tt1, wAlpha, `const origin = "from-alpha"; origin`)
+	runLine(t, tt1, wAlpha, `const alphaUniqueBinding = "from-alpha"; const origin = "from-alpha"; origin`)
 	// Simulate CWD having been inside subDir before shutdown.
 	wAlpha.cwd.Set(subDir)
 	if wAlpha.mgr != nil {
@@ -613,6 +614,10 @@ func TestRestartDuplicateBasenamesAndCapabilityBoundaryChange(t *testing.T) {
 	}
 	if rAlpha.title.Peek() != "生产排查" || rAlpha.titleSource != titleManual {
 		t.Fatalf("manual title lock lost across restart: %q (%q)", rAlpha.title.Peek(), rAlpha.titleSource)
+	}
+	// Under the same boundary, the unique archived binding name IS searchable.
+	if hits := app2.searchWindows("alphaUniqueBinding", searchScopeAll); len(hits) != 1 || hits[0].WindowID != rAlpha.id {
+		t.Fatalf("compatible archived binding not searchable: %+v", hits)
 	}
 
 	// Reopen both same-basename project windows and verify zero archive collision + CWD fallback!
@@ -677,9 +682,12 @@ func TestRestartDuplicateBasenamesAndCapabilityBoundaryChange(t *testing.T) {
 	if err := app3.reopenArchivedSheet(bAlpha.id, []string{"origin"}); err == nil {
 		t.Fatal("bypassed capability boundary check on reopen")
 	}
-	// Search must NOT leak old-boundary archived history/bindings.
+	// Search must NOT leak old-boundary archived binding names or history.
+	if hits := app3.searchWindows("alphaUniqueBinding", searchScopeAll); len(hits) != 0 {
+		t.Fatalf("old-boundary archived binding leaked into search: %+v", hits)
+	}
 	if hits := app3.searchWindows("from-alpha", searchScopeAll); len(hits) != 0 {
-		t.Fatalf("old-boundary archived content leaked into search: %+v", hits)
+		t.Fatalf("old-boundary archived history leaked into search: %+v", hits)
 	}
 	app3.close()
 	tt3.Close()
@@ -755,18 +763,25 @@ func TestConfiguredBoundaryChangeAndNoSecretCodeInWorkspaceJSON(t *testing.T) {
 		t.Fatal(err)
 	}
 	layoutPath := filepath.Join(root, "state", "layout.json")
-	envSetup := func(app *cli.App) {
+
+	// Run 1: configured() with a short secret API key that fits inside the 48-byte title limit.
+	const shortSecret = "sk-doro-9876"
+	envWithSecret := func(app *cli.App) {
 		app.Getenv = func(k string) string {
 			switch k {
+			case "DORO_API_KEY":
+				return shortSecret
 			case "HOME", "APPDATA", "USERPROFILE", "XDG_CONFIG_HOME":
 				return home
 			}
 			return ""
 		}
 	}
-
-	// Run 1: configured() without --confine-workdir (real CLI resolved boundary).
-	app1, err := workspaceWith(proj, layoutPath, configured(envSetup, "--workdir", proj))
+	cfgPath := filepath.Join(home, "cfg.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"protocol":"openai","model":"mock","base_url":"http://127.0.0.1:3425/v1"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	app1, err := workspaceWith(proj, layoutPath, configured(envWithSecret, "--config", cfgPath, "--workdir", proj))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -776,21 +791,28 @@ func TestConfiguredBoundaryChangeAndNoSecretCodeInWorkspaceJSON(t *testing.T) {
 	if !w1.boundary.TrustMode {
 		t.Fatalf("configured boundary did not inherit CLI TrustMode=true: %+v", w1.boundary)
 	}
-	runLine(t, tt1, w1, `const secretLiteral = "SUPER_SECRET_DO_NOT_WRITE_TO_WORKSPACE_JSON"; 42`)
+	switchMode(t, tt1, w1, false)
+	runLine(t, tt1, w1, `const token = "`+shortSecret+`"; 42`)
+	if strings.Contains(w1.title.Peek(), shortSecret) {
+		t.Fatalf("secret leaked into auto-title: %q", w1.title.Peek())
+	}
+	if hits := app1.searchWindows(shortSecret, searchScopeAll); len(hits) != 0 {
+		t.Fatalf("secret matched in search: %+v", hits)
+	}
 	app1.close()
 	tt1.Close()
 
-	// Verify workspace.json never persists raw code/secrets.
+	// Verify workspace.json never persists the short secret in titles or metadata.
 	rawState, err := os.ReadFile(workspaceStatePath(layoutPath))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(rawState), "SUPER_SECRET_DO_NOT_WRITE_TO_WORKSPACE_JSON") {
-		t.Fatal("raw code/secret leaked into workspace.json")
+	if strings.Contains(string(rawState), shortSecret) {
+		t.Fatal("secret leaked into workspace.json")
 	}
 
 	// Run 2: restart configured() with --confine-workdir (real CLI capability boundary change).
-	app2, err := workspaceWith(proj, layoutPath, configured(envSetup, "--workdir", proj, "--confine-workdir"))
+	app2, err := workspaceWith(proj, layoutPath, configured(envWithSecret, "--config", cfgPath, "--workdir", proj, "--confine-workdir"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -803,7 +825,133 @@ func TestConfiguredBoundaryChangeAndNoSecretCodeInWorkspaceJSON(t *testing.T) {
 	if w2 == nil || !w2.boundaryChanged.Peek() {
 		t.Fatalf("real configured() boundary change was not detected on restart: %+v", w2)
 	}
-	if err := app2.reopenArchivedSheet(w2.id, []string{"secretLiteral"}); err == nil {
+	if err := app2.reopenArchivedSheet(w2.id, []string{"token"}); err == nil {
 		t.Fatal("configured() bypassed capability boundary mismatch on reopen")
+	}
+}
+
+func TestMargoRegressionSuite(t *testing.T) {
+	// 1. Single multibyte CJK rune & OSC sequences in title sanitization must never panic.
+	if got := autoTitleFromInput("。", false); got != "" {
+		t.Fatalf("single CJK punctuation generated title=%q", got)
+	}
+	if got := autoTitleFromInput("中", false); got != "中" {
+		t.Fatalf("single CJK rune title=%q want 中", got)
+	}
+	if got := autoTitleFromInput("\x1b]0;osc-payload\x07//", false); got != "" {
+		t.Fatalf("OSC-only comment generated title=%q", got)
+	}
+
+	// 2. Unicode case-folding length expansion in matchSnippet must never panic.
+	if sn := matchSnippet(strings.Repeat("İ", 30)+"targetValue", "targetvalue"); !strings.Contains(sn, "targetValue") {
+		t.Fatalf("unicode case-fold snippet failed: %q", sn)
+	}
+
+	// 3. Expired/missing disk archive clears stale checkboxes and reports blank session on reopen.
+	root := t.TempDir()
+	proj := filepath.Join(root, "proj")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	layoutPath := filepath.Join(root, "state", "layout.json")
+	a, err := newWorkspace(proj, layoutPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tt := ui.NewTester(a.view, 1100, 720)
+	tt.Advance(250 * time.Millisecond)
+	w := a.active()
+	runLine(t, tt, w, `const ephemeralVal = 99`)
+	if err := a.archiveSheet(w.id); err != nil {
+		t.Fatal(err)
+	}
+	// Delete underlying archive from store to simulate expiration.
+	if err := a.archiveStore.Delete(context.Background(), w.sessionKey); err != nil {
+		t.Fatal(err)
+	}
+	w.recovery.Set(a.buildArchiveRecoveryState(w))
+	tt.Frame()
+	if rec := w.recovery.Peek(); rec == nil || rec.status != archiveStatusMissing || len(rec.restorable) != 0 {
+		t.Fatalf("missing archive still exposed restorable items: %+v", rec)
+	}
+	if err := a.reopenArchivedSheet(w.id, nil); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("原磁盘归档已过期或不存在") {
+		t.Fatalf("expected missing-archive reopen notice: %v", tt.Texts())
+	}
+	a.close()
+	tt.Close()
+
+	// 4. Two concurrent desktop instances sharing workspace.json preserve each other's projects/windows
+	// and never collide on archive keys.
+	proj2 := filepath.Join(root, "proj2")
+	if err := os.MkdirAll(proj2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	instA, err := newWorkspace(proj, layoutPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	instB, err := newWorkspace(proj, layoutPath)
+	if err != nil {
+		instA.close()
+		t.Fatal(err)
+	}
+	if err := instA.addSheet(); err != nil {
+		t.Fatal(err)
+	}
+	idA := instA.active().id
+	if _, err := instB.addProject(proj2); err != nil {
+		t.Fatal(err)
+	}
+	if err := instB.addSheetInProject(projectIDForDir(proj2)); err != nil {
+		t.Fatal(err)
+	}
+	idB := instB.active().id
+	if idA == idB {
+		t.Fatalf("concurrent instances collided on window ID %q", idA)
+	}
+	instA.close()
+	instB.close()
+
+	instC, err := newWorkspace(proj, layoutPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer instC.close()
+	if instC.sheetByID(idA) == nil || instC.sheetByID(idB) == nil {
+		t.Fatalf("concurrent instance merge lost windows: idA=%v idB=%v", instC.sheetByID(idA), instC.sheetByID(idB))
+	}
+	if instC.projectByID(projectIDForDir(proj2)) == nil {
+		t.Fatal("concurrent instance merge lost project2")
+	}
+
+	// 5. Reopening a configured window archived in JS mode preserves JS mode & JS draft.
+	home := filepath.Join(root, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgApp, err := testAgentWorkspace(proj, home, "mock", mockAgent())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cfgApp.close()
+	ttCfg := ui.NewTester(cfgApp.view, 1100, 720)
+	defer ttCfg.Close()
+	ttCfg.Advance(250 * time.Millisecond)
+	cw := cfgApp.active()
+	switchMode(t, ttCfg, cw, false)
+	ttCfg.Type("const jsDraft = 123")
+	if err := cfgApp.archiveSheet(cw.id); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfgApp.reopenArchivedSheet(cw.id, nil); err != nil {
+		t.Fatal(err)
+	}
+	ttCfg.Advance(200 * time.Millisecond)
+	if cw.ai.Peek() || cw.draft.String() != "const jsDraft = 123" {
+		t.Fatalf("reopened JS-mode window corrupted mode/draft: ai=%t draft=%q", cw.ai.Peek(), cw.draft.String())
 	}
 }

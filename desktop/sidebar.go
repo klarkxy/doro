@@ -16,7 +16,7 @@ import (
 // lists bound strictly to stable project and window IDs. CrychicUI's
 // desktop.SourceList panics on duplicate window/group titles and whenever a
 // search filter hides the active window, so the row list itself is keyed here.
-func (a *workspace) sidebar() {
+func (a *workspace) sidebar(narrow bool) {
 	ui.Column().Style(full, s.Background(side), s.Padding(12, 10), s.Gap(8)).Children(func() {
 		ui.Row().Style(s.Padding(4, 6, 8, 6), s.Align(s.Center)).Children(func() {
 			ui.DynamicOn(func() bool { return a.c.Theme().Dark }, func(dark bool) {
@@ -35,7 +35,13 @@ func (a *workspace) sidebar() {
 
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(4)).Children(func() {
 			searchBox := ui.TextInput(a.searchQuery).Placeholder("搜索窗口…").Label("搜索窗口")
-			a.searchField = searchBox
+			if narrow {
+				a.searchFieldNarrow = searchBox
+				ui.OnCleanup(func() { a.searchFieldNarrow = ui.Element{} })
+			} else {
+				a.searchFieldWide = searchBox
+				ui.OnCleanup(func() { a.searchFieldWide = ui.Element{} })
+			}
 			searchBox.Style(s.Grow(1), s.MinWidth(0))
 			ui.Show(func() bool { return a.searchQuery.Get() != "" }, func() {
 				action("x", "清空搜索", "", func() { a.searchQuery.Set("") })
@@ -68,9 +74,14 @@ func (a *workspace) sidebar() {
 }
 
 func (a *workspace) searchResultList() {
-	hits := func() []searchHit {
+	type searchSnap struct {
+		list []searchHit
+		byID map[string]searchHit
+	}
+	computed := ui.NewMemo(func() *searchSnap {
 		a.projects.Get()
 		a.selectedProject.Get()
+		a.searchRev.Get()
 		for _, sh := range a.sheets.Get() {
 			sh.title.Get()
 			sh.state.Get()
@@ -79,15 +90,15 @@ func (a *workspace) searchResultList() {
 			sh.unread.Get()
 			sh.rows.Get()
 		}
-		return a.searchWindows(a.searchQuery.Get(), a.searchScope.Get())
-	}
-	hitByID := func(id string) (searchHit, bool) {
-		for _, h := range hits() {
-			if h.WindowID == id {
-				return h, true
-			}
+		list := a.searchWindows(a.searchQuery.Get(), a.searchScope.Get())
+		byID := make(map[string]searchHit, len(list))
+		for _, h := range list {
+			byID[h.WindowID] = h
 		}
-		return searchHit{}, false
+		return &searchSnap{list: list, byID: byID}
+	})
+	hits := func() []searchHit {
+		return computed.Get().list
 	}
 	ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Role(ui.RoleList).Children(func() {
 		ui.Show(func() bool { return len(hits()) == 0 }, func() {
@@ -99,7 +110,7 @@ func (a *workspace) searchResultList() {
 				return
 			}
 			a.sidebarWindowRow(sh, func() (string, string, string) {
-				if cur, ok := hitByID(h.WindowID); ok {
+				if cur, ok := computed.Get().byID[h.WindowID]; ok {
 					return cur.ProjectLabel, cur.MatchField, cur.Snippet
 				}
 				return h.ProjectLabel, h.MatchField, h.Snippet
@@ -112,7 +123,7 @@ func (a *workspace) projectTreeList() {
 	ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 		ui.For(a.projects, func(p *projectRecord) string { return p.ID }, func(proj *projectRecord) {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(3)).Children(func() {
-				label := func() string { return a.projectLabel(proj.ID) }
+				label := func() string { return a.projectLabelReactive(proj.ID) }
 				selectedProj := func() bool { return a.selectedProject.Get() == proj.ID }
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(4), s.Padding(2, 4), s.Radius(6),
 					s.When(selectedProj, s.Background(s.Palette.SurfaceHover))).Children(func() {

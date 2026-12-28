@@ -46,9 +46,14 @@ func action(glyph, label, text string, click func()) ui.Element {
 func (a *workspace) narrow() bool {
 	return a.c.Size().Get().Width < 840
 }
+func (a *workspace) isSearchFocused() bool {
+	return (a.searchFieldWide.Valid() && a.searchFieldWide.Focused()) ||
+		(a.searchFieldNarrow.Valid() && a.searchFieldNarrow.Focused())
+}
+
 func (a *workspace) focus() {
 	page := a.activeOrNil()
-	if page == nil || a.closed.Load() || a.picker.Peek() || a.drawer.Peek() || a.inspector.Peek() || a.addProjectOpen.Peek() || a.renameOpen.Peek() {
+	if page == nil || a.closed.Load() || a.picker.Peek() || a.drawer.Peek() || a.inspector.Peek() || a.addProjectOpen.Peek() || a.renameOpen.Peek() || a.isSearchFocused() {
 		return
 	}
 	if page.state.Peek() != stateHot {
@@ -102,6 +107,7 @@ func (a *workspace) view() {
 		a.picker.Set(false)
 		if cur := a.sheetByID(id); cur != nil {
 			cur.unread.Set(0)
+			cur.streamUnread = false
 			if cur.projectID != "" {
 				a.selectedProject.Set(cur.projectID)
 			}
@@ -146,7 +152,7 @@ func (a *workspace) view() {
 		a.focus()
 	})
 	ui.Column().Style(full, s.Background(surface)).Children(func() {
-		outer := ui.Split(a.leftWidth, a.sidebar, func() {
+		outer := ui.Split(a.leftWidth, func() { a.sidebar(false) }, func() {
 			ui.Split(a.rightWidth, a.mainPane, func() { a.rightPane(false) }).Second().Reset(304).Limits(ui.SplitLimits{FirstMin: 300, SecondMin: 200, SecondMax: 500}).
 				Collapsed(func() bool { return a.narrow() || !a.right.Get() }).Style(full)
 		}).Reset(244).Collapsed(func() bool { return a.narrow() || !a.left.Get() })
@@ -161,7 +167,7 @@ func (a *workspace) view() {
 	})
 	// MyGo's mobile drawer reads the layout direction once at mount.
 	ui.Untrack(func() struct{} {
-		mobile.Drawer(a.drawer, mobile.DrawerOptions{Width: 266}, func() { a.restoreDrawerFocus(); a.sidebar() })
+		mobile.Drawer(a.drawer, mobile.DrawerOptions{Width: 266}, func() { a.restoreDrawerFocus(); a.sidebar(true) })
 		mobile.Drawer(a.inspector, mobile.DrawerOptions{Width: 300, End: true}, func() { a.restoreDrawerFocus(); a.rightPane(true) })
 		return struct{}{}
 	})
@@ -176,8 +182,15 @@ func (a *workspace) focusSearch() {
 		a.left.Set(true)
 	}
 	a.c.Post(func() {
-		if !a.closed.Load() && a.searchField.Valid() {
-			a.searchField.Focus(ui.FocusOptions{PreventScroll: true})
+		if a.closed.Load() {
+			return
+		}
+		target := a.searchFieldWide
+		if a.narrow() {
+			target = a.searchFieldNarrow
+		}
+		if target.Valid() {
+			target.Focus(ui.FocusOptions{PreventScroll: true})
 		}
 	})
 }

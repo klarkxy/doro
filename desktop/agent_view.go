@@ -1,15 +1,12 @@
 package main
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/ELY-Open-Source/CrychicUI/icon"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
-
-	"github.com/klarkxy/doro/internal/llm"
 )
 
 func (a *workspace) busy(p *sheet) {
@@ -107,96 +104,6 @@ func (a *workspace) markdownRow(p *sheet, r *row) {
 			markdown.Stream(r.live, r.done, &markdown.Options{ShareSelection: true, Code: map[string]func(*markdown.CodeBlockView){
 				"deepui": func(b *markdown.CodeBlockView) { a.deepFence(p, r, b) },
 			}})
-		})
-	})
-}
-
-func (a *workspace) modelButton() {
-	ui.Show(func() bool {
-		cur := a.active()
-		return cur.state.Get() == stateHot && !cur.ended.Get() && cur.model.Get() != ""
-	}, func() {
-		button := ui.ButtonBase().KeepFocus().Label("选择模型").Tooltip(func() string { return a.active().model.Get() }).Style(s.Padding(6, 9), s.Radius(6), s.MaxWidth(255),
-			s.Hover(s.Background(s.Palette.SurfaceHover)))
-		button.Children(func() {
-			ui.Row().Style(s.Gap(6)).Children(func() {
-				ui.Text(func() string {
-					m := a.active().model.Get()
-					if i := strings.LastIndex(m, "/"); i >= 0 {
-						return m[i+1:]
-					}
-					return m
-				}).Style(s.NoWrap(true), s.MinWidth(0))
-				ui.Icon(icon.Must("chevron-down")).Style(s.Width(14), s.Height(14))
-			})
-		})
-		open := a.picker
-		ui.OnCleanup(func() { open.Set(false) })
-		ui.Watch(open.Get, func(show, _ bool) {
-			if !show && button.Valid() {
-				a.c.Post(func() {
-					if button.Valid() && button.Focused() {
-						a.focus()
-					}
-				})
-			}
-		})
-		button.OnClick(func() { flip(open) })
-		ui.Popover(button, open, func(panel ui.Element) {
-			panel.OnShortcut(0, ui.KeyEscape, func() { open.Set(false); a.c.Post(a.focus) })
-			ui.DynamicOn(a.current.Get, func(_ string) {
-				p := ui.Untrack(a.active)
-				if p.win.Doro() == nil {
-					return
-				}
-				query := ui.NewSignal("")
-				msg := ui.NewSignal("")
-				ui.Column().Style(s.Width(318), s.Gap(10), s.Padding(14)).Children(func() {
-					ui.TextInput(query).Placeholder("搜索已配置的模型").AutoFocus()
-					ui.DynamicOn(p.modelRevision.Get, func(_ int) {
-						status := p.win.Doro().Status()
-						ui.ScrollView().Style(s.MaxHeight(224), s.Gap(4)).Children(func() {
-							ui.DynamicOn(query.Get, func(q string) {
-								for _, model := range status.AllowedModels {
-									if !strings.Contains(strings.ToLower(model), strings.ToLower(q)) {
-										continue
-									}
-									glyph := "circle"
-									if model == status.Model {
-										glyph = "check"
-									}
-									action(glyph, model, model, func() {
-										if err := p.selectModel(model); err != nil {
-											msg.Set(err.Error())
-											return
-										}
-										msg.Set("")
-									}).Style(s.Justify(s.Start), s.Width(s.Fill)).Disabled(func() bool { return p.run.Get() != nil || p.ended.Get() })
-								}
-							})
-						})
-						if p.win.Doro().CanSetReasoningEffort() {
-							ui.Text("推理强度").Style(muted)
-							ui.Row().Style(s.Gap(3)).Children(func() {
-								for _, e := range []llm.ReasoningEffort{llm.EffortDefault, llm.EffortLow, llm.EffortMedium, llm.EffortHigh, llm.EffortXHigh} {
-									ui.Button(string(e)).OnClick(func() {
-										if err := p.setEffort(e); err != nil {
-											msg.Set(err.Error())
-											return
-										}
-										msg.Set("")
-									}).Style(s.FontSize(12), s.Padding(5)).Disabled(func() bool { return p.run.Get() != nil || p.ended.Get() || !p.win.Doro().AllowsReasoningEffort(e) })
-								}
-							})
-						}
-						if p.win.Doro().CanSetReasoningEffort() {
-							ui.Text(fmt.Sprintf("当前推理强度 %s", status.Effort.Effective())).Style(muted, s.FontSize(12))
-						}
-					})
-					ui.Text(msg).Style(s.TextColor(s.Palette.Danger))
-					ui.Button("完成").OnClick(func() { open.Set(false); a.focus() })
-				})
-			})
 		})
 	})
 }

@@ -241,11 +241,20 @@ func TestPromptApprovalLifecycle(t *testing.T) {
 	if confirm.confirm == nil || confirm.answer("yes", false) {
 		t.Fatal("a text reply could authorize code")
 	}
-	if p.selectModel("mock-alt") == nil || p.setEffort(llm.EffortHigh) == nil {
-		t.Fatal("changed model while active")
+	if err := p.selectModel("mock-alt"); err != nil {
+		t.Fatalf("queue model while active failed: %v", err)
+	}
+	if p.win.Doro().Status().Model != "mock" || p.pendingModel.Peek() != "mock-alt" {
+		t.Fatalf("mid-run switch replaced active request: active=%q pending=%q", p.win.Doro().Status().Model, p.pendingModel.Peek())
+	}
+	if p.setEffort(llm.EffortHigh) == nil {
+		t.Fatal("accepted unsupported effort while active")
 	}
 	p.stop()
 	waitIdle(t, tt, p)
+	if p.win.Doro().Status().Model != "mock-alt" || p.model.Peek() != "mock-alt" || p.pendingModel.Peek() != "" {
+		t.Fatalf("queued model did not apply for next turn: status=%q header=%q pending=%q", p.win.Doro().Status().Model, p.model.Peek(), p.pendingModel.Peek())
+	}
 	confirm.decide(true)
 	if p.waiting.Peek() != nil {
 		t.Fatal("stale approval")

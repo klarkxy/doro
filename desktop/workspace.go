@@ -18,8 +18,10 @@ import (
 	"github.com/egoist/mygo/ui/editor"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/cli"
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/window"
 	"github.com/klarkxy/doro/mode"
 )
@@ -32,6 +34,7 @@ type workspace struct {
 	panels                      *ui.Signal[[]*panel]
 	panel                       *ui.Signal[*panel]
 	variables                   *panel
+	preview                     *previewHost
 	plugins                     *pluginHost
 	dir, path, statePath        string
 	c                           *ui.Context
@@ -158,6 +161,7 @@ func workspaceWithOptions(dir, path string, open openWindow, opts workspaceOptio
 		return nil, err
 	}
 	a.hydrateOrInit(canonDir, opts.Boundary)
+	a.initPreview()
 	a.initPlugins()
 	if len(a.sheets.Peek()) == 0 {
 		if err := a.addSheet(); err != nil {
@@ -417,6 +421,13 @@ type sheet struct {
 	release                 func()
 	model                   *ui.Signal[string]
 	modelRevision           *ui.Signal[int]
+	modelInfo               *ui.Signal[cli.WindowModelInfo]
+	modelState              *ui.Signal[modelAvailability]
+	modelError              *ui.Signal[string]
+	pendingModel            *ui.Signal[string]
+	pendingEffort           *ui.Signal[llm.ReasoningEffort]
+	pendingEffortSet        *ui.Signal[bool]
+	pendingEffortTarget     string
 	ai                      *ui.Signal[bool]
 	alternate               *editor.Buffer
 	otherHistory            []string
@@ -488,6 +499,12 @@ func newSheetShell(id string, proj *projectRecord, title string, src titleSource
 		live:             ui.NewSignal(st == stateHot),
 		model:            ui.NewSignal(""),
 		modelRevision:    ui.NewSignal(0),
+		modelInfo:        ui.NewSignalFunc(cli.WindowModelInfo{}, nil),
+		modelState:       ui.NewSignal(modelStateMissing),
+		modelError:       ui.NewSignal(""),
+		pendingModel:     ui.NewSignal(""),
+		pendingEffort:    ui.NewSignal(llm.ReasoningEffort("")),
+		pendingEffortSet: ui.NewSignal(false),
 		ai:               ui.NewSignal(false),
 		waiting:          ui.NewSignal[*interaction](nil),
 		forms:            map[string]*formState{},
@@ -854,6 +871,7 @@ func (a *workspace) close() {
 	}
 	a.persistState()
 	l := layout{a.left.Peek(), a.right.Peek(), a.leftWidth.Peek(), a.rightWidth.Peek(), a.zoom.Peek(), a.font.Peek()}
+	a.closePreview()
 	a.closePlugins()
 	if a.path != "" {
 		if err := saveLayout(a.path, l); err != nil {
@@ -1104,8 +1122,12 @@ func (s *sheet) finish(out console.SubmitOutcome, err error) {
 		s.rows.Set(rs[: len(rs)-1 : len(rs)-1])
 	}
 	if err != nil && !errors.Is(err, context.Canceled) {
+		safeErr := s.safeErrorMessage(err.Error())
 		s.number++
-		s.rows.Set(append(s.rows.Peek(), &row{id: s.number, kind: "error", caption: "错误", text: err.Error(), detached: true}))
+		s.rows.Set(append(s.rows.Peek(), &row{id: s.number, kind: "error", caption: "错误", text: safeErr, detached: true}))
+		if s.comment && s.modelError.Peek() == "" {
+			s.modelError.Set(safeErr)
+		}
 	}
 	s.suppressPromptAutoFocus = false
 	// Finalize any still-running execution step metadata without mutating history.
@@ -1136,6 +1158,9 @@ func (s *sheet) finish(out console.SubmitOutcome, err error) {
 	}
 	if s.traceRev != nil {
 		s.traceRev.Update(func(n int) int { return n + 1 })
+	}
+	if !out.Exit {
+		s.applyPendingModelSelection()
 	}
 	switch {
 	case out.Exit:
@@ -1333,9 +1358,19 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			}
 			s.endStream()
 			if end.Error != "" {
-				if r := write("error", "错误", end.Error); r != nil {
+				safeErr := s.safeErrorMessage(end.Error)
+				if r := write("error", "错误", safeErr); r != nil {
 					r.detached = true
+					r.canceled = end.StopReason == agent.StopCanceled
 				}
+				switch end.StopReason {
+				case agent.StopCanceled, agent.StopMaxTurns, agent.StopBudgetExhausted, agent.StopPermissionDenied:
+					// User cancellation, permission denial, or execution budgets are not model/network outages.
+				default:
+					s.modelError.Set(safeErr)
+				}
+			} else if end.StopReason == agent.StopCompleted {
+				s.modelError.Set("")
 			}
 			if r := write("note", "提示", end.Notice); r != nil {
 				r.detached = true
@@ -1451,8 +1486,12 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			}
 		}
 		if e := t.Error; e != nil {
-			if r := attachMeta(write("error", "错误", renderer.RenderError(console.ErrorInfo{Message: e.Message, Status: e.Status, Source: ev.SourceCode, Filename: e.Filename, Line: e.Line, Column: e.Column, Stack: e.Stack}, 0))); r != nil {
+			renderedErr := renderer.RenderError(console.ErrorInfo{Message: e.Message, Status: e.Status, Source: ev.SourceCode, Filename: e.Filename, Line: e.Line, Column: e.Column, Stack: e.Stack}, 0)
+			if r := attachMeta(write("error", "错误", s.safeErrorMessage(renderedErr))); r != nil {
 				r.canceled = isCanceled
+			}
+			if s.comment && ev.FloorDepth == 0 && s.modelError.Peek() == "" && (s.lastEnd == nil || s.lastEnd.StopReason != agent.StopCanceled) {
+				s.modelError.Set(s.safeErrorMessage(e.Message))
 			}
 		}
 		attachMeta(write("note", "提示", t.DisplayNotice()))

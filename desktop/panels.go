@@ -82,6 +82,9 @@ func (a *workspace) panelButtons() {
 			a.openPanel(p)
 		})
 	})
+	if a.preview != nil && a.preview.panel != nil {
+		action(a.preview.panel.glyph, a.preview.panel.title, "", a.openPreview)
+	}
 	if a.plugins != nil && a.plugins.panel != nil {
 		action(a.plugins.panel.glyph, a.plugins.panel.title, "", a.openPlugins)
 	}

@@ -64,7 +64,7 @@ func buildL2NativeSystemPrompt(withCoding bool, workDir string, customModules []
 		var sb strings.Builder
 		sb.WriteString("Additional mounted modules:")
 		for _, m := range customModules {
-			sb.WriteString(fmt.Sprintf("\n- require(%q)", m))
+			fmt.Fprintf(&sb, "\n- require(%q)", m)
 		}
 		capParts = append(capParts, sb.String())
 	}

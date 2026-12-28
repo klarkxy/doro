@@ -55,7 +55,7 @@ func TestSecretAndConfigRedaction(t *testing.T) {
 	outputs := []string{
 		cfg.String(),
 		cfg.GoString(),
-		fmt.Sprintf("%s", cfg),
+		cfg.String(),
 		fmt.Sprintf("%v", cfg),
 		fmt.Sprintf("%+v", cfg),
 		fmt.Sprintf("%#v", cfg),

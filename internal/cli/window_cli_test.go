@@ -905,8 +905,8 @@ func TestWindowCLI_MargoRegressionFixes(t *testing.T) {
 		app.LLMClient = llm.NewMockClient(
 			func(_ context.Context, _ llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 				tc := llm.ToolCall{
-					ID:   "reset-step-1",
-					Name: "run_code",
+					ID:        "reset-step-1",
+					Name:      "run_code",
 					Arguments: json.RawMessage(`{"code":"const transientVal = 777; const before = { dollar: typeof $, cd: typeof cd, pwd: typeof pwd, glob: typeof glob, proc: typeof process, cwdNonEmpty: typeof pwd() === 'string' && pwd().length > 0 }; session.reset(); before"}`),
 				}
 				_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})

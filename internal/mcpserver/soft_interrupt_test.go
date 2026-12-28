@@ -181,7 +181,8 @@ func TestServer_TimeoutOverridesSoftInterruptAndStuckRebuild(t *testing.T) {
 	close(release)
 	<-finished
 	_ = cs.Close()
-	<-srvErr
+	err = <-srvErr
+	_ = err
 }
 
 func TestMCPWindowResetAfterHardTimeout(t *testing.T) {

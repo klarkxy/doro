@@ -23,14 +23,14 @@ import (
 // testACPClient is an independent in-process ACP client implementing acpsdk.Client
 // + acpsdk.ExtensionMethodHandler connected over io.Pipe to Server.Serve.
 type testACPClient struct {
-	mu                sync.Mutex
-	updates           []acpsdk.SessionNotification
-	extNotifications  []extNotification
-	permissionReqs    []acpsdk.RequestPermissionRequest
-	elicitationReqs   []acpsdk.CreateElicitationRequest
-	onPermission      func(ctx context.Context, req acpsdk.RequestPermissionRequest) (acpsdk.RequestPermissionResponse, error)
-	onElicitation     func(ctx context.Context, req acpsdk.CreateElicitationRequest) (acpsdk.CreateElicitationResponse, error)
-	onUpdate          func(n acpsdk.SessionNotification)
+	mu               sync.Mutex
+	updates          []acpsdk.SessionNotification
+	extNotifications []extNotification
+	permissionReqs   []acpsdk.RequestPermissionRequest
+	elicitationReqs  []acpsdk.CreateElicitationRequest
+	onPermission     func(ctx context.Context, req acpsdk.RequestPermissionRequest) (acpsdk.RequestPermissionResponse, error)
+	onElicitation    func(ctx context.Context, req acpsdk.CreateElicitationRequest) (acpsdk.CreateElicitationResponse, error)
+	onUpdate         func(n acpsdk.SessionNotification)
 }
 
 type extNotification struct {
@@ -417,8 +417,8 @@ func TestACPUserAskViaClientElicitationAndUnsupportedFallback(t *testing.T) {
 		mock := llm.NewMockClient(
 			func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 				tc := llm.ToolCall{
-					ID:   "call-ask-err",
-					Name: agent.DefaultToolName,
+					ID:        "call-ask-err",
+					Name:      agent.DefaultToolName,
 					Arguments: json.RawMessage(`{"code":"const user = require('user'); let e1='', e2=''; try { await user.ask('hi'); } catch (e) { e1 = e.message; } try { await user.ask('tok', { secret: true }); } catch (e) { e2 = e.message; } ({ e1, e2 })"}`),
 				}
 				_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
@@ -892,8 +892,8 @@ func TestACPGlobalUserAndBootstrapScriptsAcrossArchiveWake(t *testing.T) {
 		// Turn 1: use global `user` directly (without require("user")) and custom bootstrap global.
 		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 			tc := llm.ToolCall{
-				ID:   "g1",
-				Name: agent.DefaultToolName,
+				ID:        "g1",
+				Name:      agent.DefaultToolName,
 				Arguments: json.RawMessage(`{"code":"const reply = await user.ask('Global ask?'); ({ reply, name: user.name, status: user.status(), frozen: Object.isFrozen(user), keys: Object.keys(user).sort(), helper: globalThis.__bootHelper() })"}`),
 			}
 			_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})

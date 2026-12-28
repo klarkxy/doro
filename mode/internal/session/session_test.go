@@ -301,7 +301,7 @@ func TestSession_LogsAndBackgroundLogs(t *testing.T) {
 	var sawTimerLog, sawTimerErr, sawRejection bool
 	var allBg []session.LogEntry
 	deadline := time.Now().Add(3 * time.Second)
-	for !(sawTimerLog && sawTimerErr && sawRejection) && time.Now().Before(deadline) {
+	for (!sawTimerLog || !sawTimerErr || !sawRejection) && time.Now().Before(deadline) {
 		rNext, err := sess.Submit(context.Background(), session.Request{Code: `"ok2"`})
 		if err != nil {
 			t.Fatalf("turn 2: %v", err)
@@ -317,7 +317,7 @@ func TestSession_LogsAndBackgroundLogs(t *testing.T) {
 				sawRejection = true
 			}
 		}
-		if !(sawTimerLog && sawTimerErr && sawRejection) {
+		if !sawTimerLog || !sawTimerErr || !sawRejection {
 			time.Sleep(15 * time.Millisecond)
 		}
 	}

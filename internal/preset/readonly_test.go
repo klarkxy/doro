@@ -40,12 +40,12 @@ func buildReadOnlySessionWithOpts(t *testing.T, applyOpts ApplyOptions) (*mode.S
 func TestReadOnlyPresetPositiveCapabilitiesAndStrictExclusion(t *testing.T) {
 	wsDir := t.TempDir()
 	files := map[string]string{
-		"README.md":       "hello readonly\nline2\n",
-		"sub/code.go":     "package sub\n// NEEDLE here\n",
-		".gitignore":      "ignored.log\n",
-		"ignored.log":     "NEEDLE ignored\n",
-		".env":            "SECRET=should-never-read\n",
-		"certs/priv.key":  "NEEDLE private key\n",
+		"README.md":      "hello readonly\nline2\n",
+		"sub/code.go":    "package sub\n// NEEDLE here\n",
+		".gitignore":     "ignored.log\n",
+		"ignored.log":    "NEEDLE ignored\n",
+		".env":           "SECRET=should-never-read\n",
+		"certs/priv.key": "NEEDLE private key\n",
 	}
 	for rel, content := range files {
 		full := filepath.Join(wsDir, filepath.FromSlash(rel))

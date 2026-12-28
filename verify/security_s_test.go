@@ -725,9 +725,9 @@ func TestVerify_S04(t *testing.T) {
 	// Relative and symlink/junction escapes must never leak the resolved host parent path.
 	slashParent := filepath.ToSlash(parent)
 	for _, tc := range []struct {
-		name         string
-		code         string
-		inputs       map[string]any
+		name          string
+		code          string
+		inputs        map[string]any
 		callerGaveAbs bool
 	}{
 		{"rel_escape", `await fs.read("../outside/out.txt")`, nil, false},

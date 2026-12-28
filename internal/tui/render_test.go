@@ -91,9 +91,9 @@ func TestCJKErrorCaretAlignment(t *testing.T) {
 			wantCaret: 10,
 		},
 		{
-			name:      "cjk_identifier_and_string",
-			source:    `const 名字 = "你好世界"; 名字.boom()`,
-			line:      1,
+			name:   "cjk_identifier_and_string",
+			source: `const 名字 = "你好世界"; 名字.boom()`,
+			line:   1,
 			// 1-based rune index:
 			// `const ` (6) + `名字` (2) + ` = "` (4) + `你好世界` (4) + `"; ` (3) + `名字` (2) + `.` (1) + `b` (col 23)
 			// Visual width before col 23:
@@ -102,33 +102,33 @@ func TestCJKErrorCaretAlignment(t *testing.T) {
 			wantCaret: 30,
 		},
 		{
-			name:      "fullwidth_punctuation_and_multiline",
-			source:    "const a = 1;\nconst s = \"中文，测试\" + missingVar;",
-			line:      2,
+			name:   "fullwidth_punctuation_and_multiline",
+			source: "const a = 1;\nconst s = \"中文，测试\" + missingVar;",
+			line:   2,
 			// Line 2: `const s = "` (11, width 11) + `中文，测试` (5 runes, width 10) + `" + ` (4, width 4) => col 21 is 'm', width = 25
 			col:       21,
 			wantCaret: 25,
 		},
 		{
-			name:      "tab_and_cjk",
-			source:    "\tconst 名称 = bad();",
-			line:      1,
+			name:   "tab_and_cjk",
+			source: "\tconst 名称 = bad();",
+			line:   1,
 			// `\t` (width 4) + `const ` (width 6) + `名称` (width 4) + ` = ` (width 3) => col 13 is 'b', width = 17
 			col:       13,
 			wantCaret: 17,
 		},
 		{
-			name:      "combining_mark_zero_width",
-			source:    "const s = \"e\u0301中文\" + x;",
-			line:      1,
+			name:   "combining_mark_zero_width",
+			source: "const s = \"e\u0301中文\" + x;",
+			line:   1,
 			// `const s = "` (11, w=11) + `e` (1, w=1) + `\u0301` (1, w=0) + `中文` (2, w=4) + `" + ` (4, w=4) => col 20 is 'x', w=20
 			col:       20,
 			wantCaret: 20,
 		},
 		{
-			name:      "multi_codepoint_emoji_grapheme",
-			source:    "const s = \"👍🏽\" + missingVar;",
-			line:      1,
+			name:   "multi_codepoint_emoji_grapheme",
+			source: "const s = \"👍🏽\" + missingVar;",
+			line:   1,
 			// `const s = "` (11 runes, w=11) + `👍🏽` (2 runes, 1 grapheme cluster w=2) + `" + ` (4 runes, w=4) => col 18 is 'm', w=17
 			col:       18,
 			wantCaret: 17,

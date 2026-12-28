@@ -135,7 +135,7 @@ func (p *entryPage) allowed(w *workspace, path string, d fs.DirEntry) bool {
 	}
 	isLink := d.Type()&(os.ModeSymlink|fs.ModeIrregular) != 0
 	ok, err := w.guard.checkEntry(path, d)
-	if err != nil && !(isLink && (missingEntryTarget(err) || errors.Is(err, ErrPathGuardDenied))) {
+	if err != nil && (!isLink || (!missingEntryTarget(err) && !errors.Is(err, ErrPathGuardDenied))) {
 		p.unknown = "ioError"
 	}
 	return ok

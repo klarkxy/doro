@@ -792,7 +792,7 @@ func looksLikeESM(source string) bool {
 				}
 				if source[pos+1] == '*' {
 					pos += 2
-					for pos+1 < n && !(source[pos] == '*' && source[pos+1] == '/') {
+					for pos+1 < n && (source[pos] != '*' || source[pos+1] != '/') {
 						pos++
 					}
 					if pos+1 < n {
@@ -841,7 +841,7 @@ func looksLikeESM(source string) bool {
 			}
 			if i+1 < n && source[i+1] == '*' {
 				i += 2
-				for i+1 < n && !(source[i] == '*' && source[i+1] == '/') {
+				for i+1 < n && (source[i] != '*' || source[i+1] != '/') {
 					if step, nl := isLineSep(i); nl {
 						if parenDepth == 0 {
 							atStmtStart = true

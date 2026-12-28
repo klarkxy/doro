@@ -172,9 +172,10 @@ func TestForAwaitProtocol(t *testing.T) {
 				}
 				defer s.Close()
 				code := "await (" + fn + ")()"
-				if entry == "top level" {
+				switch entry {
+				case "top level":
 					code = tc.body
-				} else if entry == "CommonJS" {
+				case "CommonJS":
 					code = `await require("iter")()`
 				}
 				got, err := s.Submit(t.Context(), mode.Request{Code: code, Timeout: time.Second})

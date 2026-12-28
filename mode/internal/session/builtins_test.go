@@ -556,10 +556,10 @@ func TestBuiltins_ActionableMisuseHints(t *testing.T) {
 	defer sess.Close()
 
 	cases := []struct {
-		name     string
-		code     string
-		wantSub  string
-		wantErr  error
+		name    string
+		code    string
+		wantSub string
+		wantErr error
 	}{
 		{
 			name:    "FsReadFileSync",

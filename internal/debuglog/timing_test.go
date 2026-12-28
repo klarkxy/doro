@@ -19,9 +19,9 @@ func TestProfileAccountsForOverlappingCalls(t *testing.T) {
 			time.Sleep(5 * time.Millisecond)
 			return nil, nil
 		})
-		go call(ctx, nil)
+		go func() { _, _ = call(ctx, nil) }()
 		time.Sleep(time.Millisecond)
-		go call(ctx, nil)
+		go func() { _, _ = call(ctx, nil) }()
 		time.Sleep(time.Millisecond)
 		_, pending := timer.Snapshot()
 		if s := pending.Operations["fs.read"]; s.Pending != 2 || pending.ActiveUS != 2000 {

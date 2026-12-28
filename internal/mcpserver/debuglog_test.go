@@ -134,7 +134,8 @@ func TestMCPDebugRecorderFollowsBuildTag(t *testing.T) {
 	}
 
 	cancel()
-	<-serveErr
+	err = <-serveErr
+	_ = err
 	_ = rec.Close()
 
 	if !debuglog.Enabled {

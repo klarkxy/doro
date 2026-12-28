@@ -110,9 +110,9 @@ func (s *memoryArchiveStore) counts() (saves, loads, deletes int) {
 
 // trackingVM wraps a real or stub VM to verify Close() invariants and inspect VMSpec.
 type trackingVM struct {
-	inner  host.VM
-	closed atomic.Bool
-	spec   host.VMSpec
+	inner   host.VM
+	closed  atomic.Bool
+	spec    host.VMSpec
 	onClose func()
 }
 
@@ -672,9 +672,9 @@ func TestManager_FullPoolLRUDemotionAndBusyPoolOverload(t *testing.T) {
 // Acceptance Criterion 4: Ephemeral execution never enters named registry, never triggers archive hooks, closes VM immediately, and works even when named pool is 100% busy.
 func TestManager_EphemeralExecution(t *testing.T) {
 	var (
-		archiveEvents atomic.Int32
+		archiveEvents   atomic.Int32
 		ephemeralClosed atomic.Bool
-		seenSpec      host.VMSpec
+		seenSpec        host.VMSpec
 	)
 	store := newMemoryArchiveStore()
 
@@ -798,10 +798,10 @@ func TestManager_TwoBeatWakeArchiveStoreResetAndLifecycle(t *testing.T) {
 	}
 
 	var (
-		mu             sync.Mutex
-		wokenCount     int
-		archivedCount  int
-		observedSpecs  []host.VMSpec
+		mu            sync.Mutex
+		wokenCount    int
+		archivedCount int
+		observedSpecs []host.VMSpec
 	)
 
 	makeManager := func() *host.Manager {
@@ -1288,7 +1288,6 @@ func TestManager_CloseBusySessionAndCloseManagerWhileBusy(t *testing.T) {
 	}
 }
 
-
 // ctxOnlyVM blocks in Submit strictly on ctx.Done() and does NOT interrupt Submit in Close(),
 // verifying Manager.Close cancels Submit and RunEphemeral via closeCtx (P1 #1).
 type ctxOnlyVM struct {
@@ -1521,7 +1520,8 @@ func TestManager_CloseUnblocksBlockedReaperAndBoundsShutdownArchive(t *testing.T
 	go func() { closeDone <- mgr.Close() }()
 
 	select {
-	case <-closeDone:
+	case err := <-closeDone:
+		_ = err
 	case <-time.After(2 * time.Second):
 		t.Fatalf("Manager.Close deadlocked with reaper blocked in ArchiveStore.Save")
 	}

@@ -202,7 +202,7 @@ func (s *WindowState) EnvGet(key string) (string, bool) {
 // Reserved doro model API key variable names and registered secret literals are
 // rejected so process.env stays consistent with child-process secret scrubbing.
 func (s *WindowState) EnvSet(key, val string) error {
-	return s.envSet(nil, key, val)
+	return s.envSet(context.Background(), key, val)
 }
 
 func (s *WindowState) envSet(ctx context.Context, key, val string) error {
@@ -235,7 +235,7 @@ func (s *WindowState) envSet(ctx context.Context, key, val string) error {
 
 // EnvDelete removes an environment variable from the window's private env map.
 func (s *WindowState) EnvDelete(key string) {
-	s.envDelete(nil, key)
+	s.envDelete(context.Background(), key)
 }
 
 func (s *WindowState) envDelete(ctx context.Context, key string) {

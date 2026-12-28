@@ -113,7 +113,7 @@ type unwrapSummaryCatalog struct {
 	infos []mode.ModuleInfo
 }
 
-func (r *unwrapSummaryCatalog) ListAvailable() []mode.ModuleInfo      { return r.infos }
+func (r *unwrapSummaryCatalog) ListAvailable() []mode.ModuleInfo         { return r.infos }
 func (r *unwrapSummaryCatalog) UnwrapModuleSources() mode.ModuleRegistry { return r.StaticRegistry }
 
 func TestOverlayReplacedPackageSummaryDropsStaleClippedPrefix(t *testing.T) {

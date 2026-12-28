@@ -665,8 +665,7 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 		return "", err
 	}
 
-	var agentEmit func(agent.Event) error
-	agentEmit = func(ev agent.Event) error {
+	agentEmit := func(ev agent.Event) error {
 		switch ev.Type {
 		case agent.EventToolCallStart:
 			if ev.ToolCall != nil {
@@ -675,8 +674,7 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 		case agent.EventToolCallResult:
 			if ev.ToolResult != nil {
 				if _, exists := runner.turnSeqForCall(ev.ToolResult.CallID); !exists {
-					// Tool call was skipped before Execute (permission denied, unknown tool,
-					// or invalid arguments) yet rendered to screen -> record it in PublicRecord.
+
 					code := runner.codeForCall(ev.ToolResult.CallID)
 					turn := PublicTurn{
 						Actor:          d.name,
@@ -725,8 +723,7 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 		if ev.Type == agent.EventToolCallResult && ev.ToolResult != nil {
 			if seq, ok := runner.turnSeqForCall(ev.ToolResult.CallID); ok {
 				we.ShowIndex = int(seq)
-				// The nested reply was already displayed. Keep the combined
-				// receipt on the original event for the model only.
+
 				if ev.ToolResult.HasBackgroundWarnings() {
 					if turn, ok := d.win.record.Get(seq); ok {
 						display := *ev.ToolResult

@@ -101,7 +101,7 @@ func (r *Runtime) formatGlobalHelp(vm *moejs.Runtime) string {
 			fmt.Fprintf(&b, "  - %s (%s %s)\n", overviewText(s.name), kind, r.safeTypeSummary(vm, s.value))
 		}
 		if len(slots) > limit {
-			b.WriteString(fmt.Sprintf("  ... (%d more globals). Try dir().\n", len(slots)-limit))
+			fmt.Fprintf(&b, "  ... (%d more globals). Try dir().\n", len(slots)-limit)
 		}
 	}
 
@@ -280,7 +280,7 @@ func hostFunction(value any) *HostFunc {
 
 func (r *Runtime) formatNativeModuleSpecHelp(info modules.ModuleInfo, nm *modules.NativeModule) string {
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("module %q (native)", info.Name))
+	fmt.Fprintf(&b, "module %q (native)", info.Name)
 	if info.Description != "" {
 		b.WriteString(": " + r.helpText(info.Description))
 	}
@@ -302,12 +302,12 @@ func (r *Runtime) formatNativeModuleSpecHelp(info modules.ModuleInfo, nm *module
 				mode = "sync"
 			}
 			if hf.Description() != "" {
-				b.WriteString(fmt.Sprintf("  - %s (%s): %s\n", k, mode, r.helpText(hf.Description())))
+				fmt.Fprintf(&b, "  - %s (%s): %s\n", k, mode, r.helpText(hf.Description()))
 			} else {
-				b.WriteString(fmt.Sprintf("  - %s (%s)\n", k, mode))
+				fmt.Fprintf(&b, "  - %s (%s)\n", k, mode)
 			}
 		} else {
-			b.WriteString(fmt.Sprintf("  - %s (%T)\n", k, val))
+			fmt.Fprintf(&b, "  - %s (%T)\n", k, val)
 		}
 	}
 	if len(keys) > limit {
@@ -322,7 +322,7 @@ func (r *Runtime) formatLoadedModuleHelp(vm *moejs.Runtime, obj *moejs.Object, m
 	if mdoc.Kind == "global" {
 		b.WriteString("global " + mdoc.Name)
 	} else {
-		b.WriteString(fmt.Sprintf("module %q (%s)", mdoc.Name, mdoc.Kind))
+		fmt.Fprintf(&b, "module %q (%s)", mdoc.Name, mdoc.Kind)
 	}
 	if mdoc.Description != "" {
 		// A custom listing can supply a description without PackageHelp.
@@ -366,14 +366,14 @@ func (r *Runtime) formatLoadedModuleHelp(vm *moejs.Runtime, obj *moejs.Object, m
 			continue
 		}
 		if info.readErr != nil {
-			b.WriteString(fmt.Sprintf("  - %s: [Unreadable]\n", k))
+			fmt.Fprintf(&b, "  - %s: [Unreadable]\n", k)
 			continue
 		}
 		if !info.exists {
 			continue
 		}
 		if info.isAccessor {
-			b.WriteString(fmt.Sprintf("  - %s: %s\n", k, info.accessorLabel))
+			fmt.Fprintf(&b, "  - %s: %s\n", k, info.accessorLabel)
 			continue
 		}
 		if info.value.IsObject() {
@@ -383,14 +383,14 @@ func (r *Runtime) formatLoadedModuleHelp(vm *moejs.Runtime, obj *moejs.Object, m
 					mode = "sync"
 				}
 				if description := r.hostDescription(doc); description != "" {
-					b.WriteString(fmt.Sprintf("  - %s (%s): %s\n", k, mode, description))
+					fmt.Fprintf(&b, "  - %s (%s): %s\n", k, mode, description)
 				} else {
-					b.WriteString(fmt.Sprintf("  - %s (%s)\n", k, mode))
+					fmt.Fprintf(&b, "  - %s (%s)\n", k, mode)
 				}
 				continue
 			}
 		}
-		b.WriteString(fmt.Sprintf("  - %s: %s\n", k, r.safeTypeSummary(vm, info.value)))
+		fmt.Fprintf(&b, "  - %s: %s\n", k, r.safeTypeSummary(vm, info.value))
 	}
 	if count > len(raw) {
 		// Visibility beyond the scan limit is unknown.
@@ -501,7 +501,7 @@ func (r *Runtime) writeSafeInspect(vm *moejs.Runtime, b *strings.Builder, v moej
 				r.writeSafeInspect(vm, b, info.value, depth+1, visiting)
 			}
 			if rawLen > int64(limit) {
-				b.WriteString(fmt.Sprintf(", ... %d more items (inspect a slice)", rawLen-int64(limit)))
+				fmt.Fprintf(b, ", ... %d more items (inspect a slice)", rawLen-int64(limit))
 			}
 			b.WriteString(" ]")
 			return

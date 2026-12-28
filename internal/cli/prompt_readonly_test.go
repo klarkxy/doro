@@ -286,10 +286,10 @@ func (customPromptPreset) Apply(_ context.Context, _ preset.ApplyOptions, reg *m
 
 type emptyPromptPreset struct{}
 
-func (emptyPromptPreset) Name() string                           { return "silent" }
-func (emptyPromptPreset) Description() string                    { return "silent module" }
-func (emptyPromptPreset) RequiresTrustMode() bool                { return false }
-func (emptyPromptPreset) OwnedModules() []string                 { return []string{"silent/mod"} }
+func (emptyPromptPreset) Name() string                              { return "silent" }
+func (emptyPromptPreset) Description() string                       { return "silent module" }
+func (emptyPromptPreset) RequiresTrustMode() bool                   { return false }
+func (emptyPromptPreset) OwnedModules() []string                    { return []string{"silent/mod"} }
 func (emptyPromptPreset) PromptSection(preset.PromptContext) string { return "" }
 func (emptyPromptPreset) Apply(_ context.Context, _ preset.ApplyOptions, reg *mode.StaticRegistry) error {
 	return reg.RegisterNative("silent/mod", map[string]any{"ok": true})

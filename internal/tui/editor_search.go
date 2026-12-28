@@ -135,6 +135,6 @@ func (t *promptTTY) showSearch() {
 		cell.PrintTo(t.out)
 		t.oldPrefix[i] = renderedCell(cell)
 	}
-	t.out.WriteString("\x1b[0K")
+	_, _ = t.out.WriteString("\x1b[0K")
 	t.out.Flush()
 }

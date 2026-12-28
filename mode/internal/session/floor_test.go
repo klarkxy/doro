@@ -19,11 +19,11 @@ import (
 
 func TestFloor_OuterAskWithMultiTurnNestedExecutionAndEvents(t *testing.T) {
 	var (
-		sess      *session.Session
-		doroRes1  session.Result
-		doroRes2  session.Result
-		eventsMu  sync.Mutex
-		turnEvts  []session.TurnEvent
+		sess     *session.Session
+		doroRes1 session.Result
+		doroRes2 session.Result
+		eventsMu sync.Mutex
+		turnEvts []session.TurnEvent
 	)
 
 	askFn := session.NewFunc("ask", func(ctx context.Context, args []any) (any, error) {
@@ -281,8 +281,7 @@ func TestFloor_BusyCycleMaxDepthInputsAndLogIsolation(t *testing.T) {
 		}
 	})
 
-	var runAsk func(ctx context.Context, target string) (any, error)
-	runAsk = func(ctx context.Context, target string) (any, error) {
+	runAsk := func(ctx context.Context, target string) (any, error) {
 		top, _ := sess.FloorTop()
 		res, err := sess.BorrowFloor(ctx, session.BorrowOptions{
 			TargetActor: target,

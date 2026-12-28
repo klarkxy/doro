@@ -503,7 +503,7 @@ func buildPrintModeWindowRunner(
 	emitJSON func(any) error,
 	debugRec *debuglog.Recorder,
 ) (*window.Window, *printModeWindowRunner, error) {
-	var asker window.UserAsker = window.UnattendedUserAsker("-p")
+	var asker = window.UnattendedUserAsker("-p")
 	if jsonMode && emitJSON != nil {
 		asker = window.JSONEventUserAsker(func(ev tui.WindowEvent) error {
 			return emitJSON(ev)

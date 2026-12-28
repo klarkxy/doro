@@ -219,8 +219,8 @@ func (a *App) runACP(args []string) int {
 	client := a.LLMClient
 	modelName := strings.TrimSpace(modelCfg.Model)
 	resolvedMaxTokens := modelCfg.MaxTokens
-	resolvedEffort := modelCfg.Effort
 	var (
+		resolvedEffort llm.ReasoningEffort
 		resolvedProto  llm.Protocol
 		resolvedCaps   llm.Capabilities
 		resolvedCompat llm.CompatConfig

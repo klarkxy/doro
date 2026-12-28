@@ -219,11 +219,11 @@ func TestThinkingPruner_ProtocolRetentionConstraints(t *testing.T) {
 		msgs := []llm.Message{
 			llm.TextMessage(llm.RoleUser, "turn 1"),
 			llm.BlocksMessage(llm.RoleAssistant,
-				llm.ThinkingContentBlock(big, "", llm.ProtocolOpenAI),               // removable
-				llm.ThinkingContentBlock("signed", "sig_xyz", llm.ProtocolOpenAI),   // signed on non-Anthropic -> KEEP
-				llm.ThinkingContentBlock("foreign", "", llm.ProtocolAnthropic),      // foreign protocol -> KEEP
-				encProvider,                                                          // BlockProvider -> KEEP
-				unknownBlock,                                                         // unknown BlockType -> KEEP
+				llm.ThinkingContentBlock(big, "", llm.ProtocolOpenAI),             // removable
+				llm.ThinkingContentBlock("signed", "sig_xyz", llm.ProtocolOpenAI), // signed on non-Anthropic -> KEEP
+				llm.ThinkingContentBlock("foreign", "", llm.ProtocolAnthropic),    // foreign protocol -> KEEP
+				encProvider,  // BlockProvider -> KEEP
+				unknownBlock, // unknown BlockType -> KEEP
 				llm.ToolCallBlock(tc),
 			),
 			llm.ToolResultMessage("oa1", DefaultToolName, `{"status":"completed","result":1}`, false),
@@ -314,8 +314,10 @@ func TestThinkingPruner_NoRepeatedRewriteWhenNoNewRemovableBlocks(t *testing.T) 
 
 	pruner := NewThinkingPruner(ThinkingPrunerConfig{})
 	loop, err := NewLoop(Config{
-		Client:         client,
-		Runner:         RunnerFunc(func(ctx context.Context, req ExecRequest) (ExecResult, error) { return ExecResult{Status: StatusCompleted, HasResult: true, Value: 1}, nil }),
+		Client: client,
+		Runner: RunnerFunc(func(ctx context.Context, req ExecRequest) (ExecResult, error) {
+			return ExecResult{Status: StatusCompleted, HasResult: true, Value: 1}, nil
+		}),
 		MaxTokens:      100, // AvailableWindow = 900
 		Compat:         llm.CompatConfig{PreserveTurnReasoning: boolPtr(true)},
 		Compactor:      pruner,

@@ -237,7 +237,7 @@ func TestEventLoop_PromiseRejectionTrackerHook(t *testing.T) {
 
 	var sawReject, sawHandle bool
 	deadline := time.After(2 * time.Second)
-	for !(sawReject && sawHandle) {
+	for !sawReject || !sawHandle {
 		select {
 		case evt := <-eventCh:
 			if !evt.Handled {

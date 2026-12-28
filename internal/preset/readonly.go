@@ -88,7 +88,7 @@ func (ReadOnlyPreset) PromptSection(ctx PromptContext) string {
 	}
 
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("Preset %q (%s; %s; %s):\n", ReadOnlyPresetName, boundary, accessHint, wsScope))
+	fmt.Fprintf(&sb, "Preset %q (%s; %s; %s):\n", ReadOnlyPresetName, boundary, accessHint, wsScope)
 	sb.WriteString("- require(\"fs\") (read-only; all methods return Promises, use await):\n")
 	writeReadOnlyFSGuidance(&sb)
 	if ctx.GlobalsBootstrapped {

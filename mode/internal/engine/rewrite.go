@@ -1042,7 +1042,7 @@ func findAssignAfter(src string, start, limit int) int {
 			}
 			if src[i+1] == '*' {
 				i += 2
-				for i+1 < limit && !(src[i] == '*' && src[i+1] == '/') {
+				for i+1 < limit && (src[i] != '*' || src[i+1] != '/') {
 					i++
 				}
 				if i+1 < limit {
@@ -1189,10 +1189,6 @@ func mapSyntaxPosition(line, col, userLineCount, inlinePrefix int) (int, int) {
 	return line, col
 }
 
-func mapSyntaxError(filename string, userLineCount int, err error) *EvalError {
-	return mapSyntaxErrorWithPrefix(filename, userLineCount, 0, err)
-}
-
 func mapSyntaxErrorWithPrefix(filename string, userLineCount, inlinePrefix int, err error) *EvalError {
 	var mse *moejs.SyntaxError
 	if errors.As(err, &mse) {
@@ -1291,7 +1287,7 @@ func turnLooksLikeESM(source string) bool {
 				}
 				if source[pos+1] == '*' {
 					pos += 2
-					for pos+1 < n && !(source[pos] == '*' && source[pos+1] == '/') {
+					for pos+1 < n && (source[pos] != '*' || source[pos+1] != '/') {
 						pos++
 					}
 					if pos+1 < n {
@@ -1338,7 +1334,7 @@ func turnLooksLikeESM(source string) bool {
 			}
 			if i+1 < n && source[i+1] == '*' {
 				i += 2
-				for i+1 < n && !(source[i] == '*' && source[i+1] == '/') {
+				for i+1 < n && (source[i] != '*' || source[i+1] != '/') {
 					if step, nl := lineTerminatorAt(source, i); nl {
 						if parenDepth == 0 {
 							atStmtStart = true

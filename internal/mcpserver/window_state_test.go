@@ -217,11 +217,12 @@ func TestReadOnlyMCPInferredBootstrap(t *testing.T) {
 					.filter(k => typeof globalThis[k] !== "undefined").join(",")`, tc.want)
 				c.want(t, name, `String(["write","edit","remove"].every(k => !(k in require("fs"))))`, "true")
 			}
-			if tc.name == "inferred" {
+			switch tc.name {
+			case "inferred":
 				c.want(t, "task", `String(_2===_ && fs===readonly.fs && pwd()===readonly.pwd() && help(fs.grep).includes("maxMatches"))`, "true")
 				c.run(t, "task", `await session.reset()`)
 				c.want(t, "task", `[typeof _1,typeof _2,typeof fs.read,typeof fs.edit].join("|")`, "undefined|undefined|function|undefined")
-			} else if tc.name == "explicit" {
+			case "explicit":
 				c.want(t, "task", `fromHost`, "ok")
 			}
 		})

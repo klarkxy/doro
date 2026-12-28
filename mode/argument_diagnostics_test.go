@@ -122,7 +122,8 @@ func TestArgumentHintRequiresCatalogEntry(t *testing.T) {
 			exports := map[string]any{"run": fn}
 			code := `await require("tools").run()`
 			discoveries := 0
-			if tc == "earlier discovery" {
+			switch tc {
+			case "earlier discovery":
 				if err := reg.RegisterModule(mode.NativeModule{Name: "earlier", Discover: func() []mode.Operation {
 					discoveries++
 					return nil
@@ -130,10 +131,10 @@ func TestArgumentHintRequiresCatalogEntry(t *testing.T) {
 					t.Fatal(err)
 				}
 				code = `for (let i=0; i<10; i++) { try { await require("tools").run() } catch {} }` + code
-			} else if tc == "different function" {
+			case "different function":
 				exports["run"] = mode.NewFunc("tools.run", func(context.Context, []any) (any, error) { return nil, nil })
 				code = "await inputs.fn()"
-			} else {
+			default:
 				many := make(map[string]any, 8192)
 				for i := range 8192 {
 					many[fmt.Sprintf("f%d", i)] = fn

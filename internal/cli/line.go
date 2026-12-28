@@ -59,10 +59,10 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 
 	client := a.LLMClient
 	modelName := strings.TrimSpace(opts.ModelConfig.Model)
-	maxTokens := opts.ModelConfig.MaxTokens
-	effort := opts.ModelConfig.Effort
 
 	var (
+		maxTokens    int
+		effort       llm.ReasoningEffort
 		historyProto llm.Protocol
 		caps         llm.Capabilities
 		compat       llm.CompatConfig
@@ -607,10 +607,6 @@ func exitCodeForStopReason(reason agent.StopReason) int {
 	}
 }
 
-func (a *App) buildAgentSystemPrompt(eff EffectiveConfig, extra string) string {
-	return buildAgentSystemPromptWithRegistry(a.presetRegistry(), eff, extra)
-}
-
 func (a *App) buildAgentSystemPromptWithConfig(eff EffectiveConfig, sp ResolvedSystemPrompt, legacyExtra string) string {
 	if sp.IsZero() {
 		return buildAgentSystemPromptWithRegistry(a.presetRegistry(), eff, legacyExtra)
@@ -758,7 +754,7 @@ func buildAgentSystemPromptWithRegistry(reg *preset.Registry, eff EffectiveConfi
 				sb.WriteString("\n- More MCP sources via help.search(query).")
 				break
 			}
-			sb.WriteString(fmt.Sprintf("\n- require(%q) -> { name, async tools(), async call(toolName, args?) }", m))
+			fmt.Fprintf(&sb, "\n- require(%q) -> { name, async tools(), async call(toolName, args?) }", m)
 		}
 		capParts = append(capParts, sb.String())
 	}
@@ -771,7 +767,7 @@ func buildAgentSystemPromptWithRegistry(reg *preset.Registry, eff EffectiveConfi
 				sb.WriteString("\n- More modules via help.search(query).")
 				break
 			}
-			sb.WriteString(fmt.Sprintf("\n- require(%q)", m))
+			fmt.Fprintf(&sb, "\n- require(%q)", m)
 		}
 		if hasModulesDir {
 			sb.WriteString("\n- Virtual CommonJS modules from --modules-dir can be loaded directly via require(\"<pkg>\").")
@@ -968,19 +964,6 @@ func loadHistoryFile(path string) ([]llm.Message, error) {
 		return nil, fmt.Errorf("corrupted history pairing: %w", err)
 	}
 	return msgs, nil
-}
-
-// loadHistoryFileForProtocol loads history and filters protocol-private
-// ProviderPayload blocks and thinking signatures for targetProto. Same-protocol
-// payloads are preserved; cross-protocol payloads (or all private payloads when
-// targetProto is unknown/auto) are stripped while preserving portable text,
-// tool calls, tool results, and readable thinking text.
-func loadHistoryFileForProtocol(path string, targetProto llm.Protocol) ([]llm.Message, error) {
-	msgs, err := loadHistoryFile(path)
-	if err != nil || len(msgs) == 0 {
-		return msgs, err
-	}
-	return llm.FilterMessagesForProtocol(msgs, targetProto), nil
 }
 
 func saveHistoryFile(path string, msgs []llm.Message) error {

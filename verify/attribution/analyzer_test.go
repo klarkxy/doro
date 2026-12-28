@@ -324,10 +324,10 @@ func TestReplayAndAnalyze_AndSanitization(t *testing.T) {
 
 	t.Run("replay_error_leads_to_product_defect_and_sanitizes_paths_and_secrets", func(t *testing.T) {
 		rec := ReplayAndAnalyze(context.Background(), ReplayInput{
-			CaseID:           "L2-05",
-			Layer:            evidence.LayerL2,
-			ContextInspected: true,
-			FeedbackClear:    evidence.BoolPtr(true),
+			CaseID:            "L2-05",
+			Layer:             evidence.LayerL2,
+			ContextInspected:  true,
+			FeedbackClear:     evidence.BoolPtr(true),
 			EnvOrGatewayError: "",
 		}, func(ctx context.Context) ReplayResult {
 			return ReplayResult{

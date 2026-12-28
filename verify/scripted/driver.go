@@ -346,10 +346,10 @@ func ValidateSingleRunCodeTools(tools []llm.ToolDef) error {
 		return fmt.Errorf("expected sole tool %q, got %q", agent.DefaultToolName, td.Name)
 	}
 	var schema struct {
-		Type                 string                    `json:"type"`
+		Type                 string                     `json:"type"`
 		Properties           map[string]json.RawMessage `json:"properties"`
-		Required             []string                  `json:"required"`
-		AdditionalProperties *bool                     `json:"additionalProperties"`
+		Required             []string                   `json:"required"`
+		AdditionalProperties *bool                      `json:"additionalProperties"`
 	}
 	if err := json.Unmarshal(td.Parameters, &schema); err != nil {
 		return fmt.Errorf("unmarshal run_code parameters schema: %w", err)

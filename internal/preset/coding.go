@@ -95,7 +95,7 @@ func (CodingPreset) PromptSection(ctx PromptContext) string {
 	}
 
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("Preset %q (%s; %s):\n", CodingPresetName, accessHint, wsScope))
+	fmt.Fprintf(&sb, "Preset %q (%s; %s):\n", CodingPresetName, accessHint, wsScope)
 	sb.WriteString("- require(\"fs\") (all methods return Promises, use await):\n")
 	writeReadOnlyFSGuidance(&sb)
 	sb.WriteString("  - " + fsWriteUsage + "\n")

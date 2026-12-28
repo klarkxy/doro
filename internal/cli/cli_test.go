@@ -285,7 +285,7 @@ func TestModelConfigLocatableErrorAndNoModelConfigForRunReplMCP(t *testing.T) {
 	}
 
 	var gotInv AgentInvocation
-	app, stdout, stderr = newTestApp("", emptyEnv)
+	app, _, stderr = newTestApp("", emptyEnv)
 	app.AgentHandler = func(ctx context.Context, inv AgentInvocation) int {
 		gotInv = inv
 		return 0
@@ -1124,7 +1124,8 @@ func TestCLIDefaultSessionHandlesMultiMBFileAndMCPPayload(t *testing.T) {
 	defer func() {
 		_ = cs.Close()
 		mcpCancel()
-		<-srvDone
+		err := <-srvDone
+		_ = err
 	}()
 
 	toolRes, err := cs.CallTool(mcpCtx, &mcp.CallToolParams{
@@ -1201,7 +1202,7 @@ func TestMultiWorkDirConfineFlagConfigAndMaxStepsZero(t *testing.T) {
 		t.Fatalf("write escape.js: %v", err)
 	}
 	outInputs, _ := json.Marshal(map[string]any{"out": filepath.Join(outside, "out.txt")})
-	app, _, stderr = newTestApp("", emptyEnv)
+	app, _, _ = newTestApp("", emptyEnv)
 	if code := app.Run([]string{"run", "--preset", "coding", "--workdir", wsA, "--workdir", wsB, "--confine-workdir", "--inputs", string(outInputs), scriptOut}); code == 0 {
 		t.Fatalf("expected confined multi-workdir run to reject outside path")
 	}

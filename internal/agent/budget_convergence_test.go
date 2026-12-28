@@ -744,8 +744,10 @@ func TestTokenClampDoesNotDriftThinkingPrunerAvailableWindow(t *testing.T) {
 	})
 
 	loop, err := NewLoop(Config{
-		Client:    mockLLM,
-		Runner:    RunnerFunc(func(ctx context.Context, req ExecRequest) (ExecResult, error) { return ExecResult{Status: StatusCompleted, HasResult: true, Value: 1}, nil }),
+		Client: mockLLM,
+		Runner: RunnerFunc(func(ctx context.Context, req ExecRequest) (ExecResult, error) {
+			return ExecResult{Status: StatusCompleted, HasResult: true, Value: 1}, nil
+		}),
 		MaxTokens: 4096,
 		Compactor: NewThinkingPruner(ThinkingPrunerConfig{ContextWindow: 8000}),
 		Budget:    Budget{MaxTotalTokens: 4000},
@@ -825,8 +827,10 @@ func TestUnifiedLimitReminderMergesMultipleLimitsWithStrictestPolicy(t *testing.
 			ReservedOutputTokens: 1000,
 		})
 		loop, err := NewLoop(Config{
-			Client:    mockLLM,
-			Runner:    RunnerFunc(func(ctx context.Context, req ExecRequest) (ExecResult, error) { return ExecResult{Status: StatusCompleted, HasResult: true, Value: 1}, nil }),
+			Client: mockLLM,
+			Runner: RunnerFunc(func(ctx context.Context, req ExecRequest) (ExecResult, error) {
+				return ExecResult{Status: StatusCompleted, HasResult: true, Value: 1}, nil
+			}),
 			Compactor: pruner,
 			Budget: Budget{
 				MaxSteps:       4,

@@ -41,7 +41,8 @@ func TestMCPToolDescriptionReflectsMountedCapabilitiesWithoutSyntaxDetails(t *te
 		defer func() {
 			_ = session.Close()
 			cancel()
-			<-serveErr
+			err := <-serveErr
+			_ = err
 		}()
 
 		listRes, err := session.ListTools(ctx, &mcp.ListToolsParams{})

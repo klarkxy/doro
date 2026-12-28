@@ -76,7 +76,7 @@ func (r *redactionStream) stablePass(text, secret string, preserveLines bool) st
 func (r *redactionStream) writeWindow(dst redactionWriter, raw []byte, s *SecretScrubber, preserveLines bool) int {
 	vals, patterns := s.snapshot()
 	if len(vals) == 0 {
-		dst.Write(raw)
+		_, _ = dst.Write(raw)
 		return len(raw)
 	}
 	keep := len(vals[0])
@@ -84,7 +84,7 @@ func (r *redactionStream) writeWindow(dst redactionWriter, raw []byte, s *Secret
 		return 0
 	}
 	if r.suppress {
-		dst.WriteString(replacement(string(raw), preserveLines))
+		_, _ = dst.WriteString(replacement(string(raw), preserveLines))
 		return len(raw)
 	}
 	// The common no-match case needs neither strings nor an offset index.
@@ -98,7 +98,7 @@ func (r *redactionStream) writeWindow(dst redactionWriter, raw []byte, s *Secret
 	}
 	if !matched {
 		chunk := truncateUTF8Bytes(raw, len(raw)-reserve)
-		dst.Write(chunk)
+		_, _ = dst.Write(chunk)
 		return len(chunk)
 	}
 	r.ends = r.ends[:0]
@@ -115,7 +115,7 @@ func (r *redactionStream) writeWindow(dst redactionWriter, raw []byte, s *Secret
 			used = r.ends[cut-1]
 		}
 		if used > 0 && (utf8.RuneStart(raw[used]) || len(truncateUTF8Bytes(raw, used)) == used) {
-			dst.WriteString(text[:cut])
+			_, _ = dst.WriteString(text[:cut])
 			return used
 		}
 	}
@@ -123,7 +123,7 @@ func (r *redactionStream) writeWindow(dst redactionWriter, raw []byte, s *Secret
 	// many masks. Bound retained input even when no raw boundary survives.
 	if len(raw) > max(256<<10, 2*reserve) {
 		r.suppress = true
-		dst.WriteString(replacement(string(raw), preserveLines))
+		_, _ = dst.WriteString(replacement(string(raw), preserveLines))
 		return len(raw)
 	}
 	return 0

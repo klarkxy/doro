@@ -107,19 +107,19 @@ func OutcomeForTurn(stop StopReason, cause error) OutcomeCategory {
 
 // Event is a single JSON-serializable agent loop event shaped for ACP mapping.
 type Event struct {
-	Type              EventType               `json:"type"`
-	Seq               int64                   `json:"seq"`
-	Timestamp         time.Time               `json:"timestamp"`
-	Step              int                     `json:"step,omitempty"`
-	Text              string                  `json:"text,omitempty"`
-	Thinking          string                  `json:"thinking,omitempty"`
-	ToolCall          *ToolCallStartEvent     `json:"tool_call,omitempty"`
-	ToolResult        *ToolCallResultEvent    `json:"tool_result,omitempty"`
-	BackgroundLogs    *BackgroundLogsEvent    `json:"background_logs,omitempty"`
-	PermissionRequest *PermissionRequestEvent `json:"permission_request,omitempty"`
-	PermissionReply   *PermissionReplyEvent   `json:"permission_reply,omitempty"`
-	LimitReminder     *LimitReminderEvent     `json:"limit_reminder,omitempty"`
-	ContextPruned     *ContextPrunedEvent     `json:"context_pruned,omitempty"`
+	Type                   EventType                    `json:"type"`
+	Seq                    int64                        `json:"seq"`
+	Timestamp              time.Time                    `json:"timestamp"`
+	Step                   int                          `json:"step,omitempty"`
+	Text                   string                       `json:"text,omitempty"`
+	Thinking               string                       `json:"thinking,omitempty"`
+	ToolCall               *ToolCallStartEvent          `json:"tool_call,omitempty"`
+	ToolResult             *ToolCallResultEvent         `json:"tool_result,omitempty"`
+	BackgroundLogs         *BackgroundLogsEvent         `json:"background_logs,omitempty"`
+	PermissionRequest      *PermissionRequestEvent      `json:"permission_request,omitempty"`
+	PermissionReply        *PermissionReplyEvent        `json:"permission_reply,omitempty"`
+	LimitReminder          *LimitReminderEvent          `json:"limit_reminder,omitempty"`
+	ContextPruned          *ContextPrunedEvent          `json:"context_pruned,omitempty"`
 	LoopGuard              *LoopGuardEvent              `json:"loop_guard,omitempty"`
 	StreamRetry            *StreamRetryEvent            `json:"stream_retry,omitempty"`
 	OutputValidationFailed *OutputValidationFailedEvent `json:"output_validation_failed,omitempty"`

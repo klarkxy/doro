@@ -75,7 +75,7 @@ func TestServerConcurrentCloseWaitsForArchiveWithInjectedRegistry(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer cleanup()
+		defer func() { _ = cleanup() }()
 		store := shutdownArchive{make(chan host.VM), make(chan struct{})}
 		srv, err := New(Config{
 			TrustMode: true, DisableReaper: true, ArchiveStore: store,

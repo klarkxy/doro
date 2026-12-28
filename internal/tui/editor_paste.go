@@ -22,7 +22,7 @@ func installPromptKeys(ctx context.Context, ed *readline.Editor, input *lineInpu
 	tty, after, out := ed.Tty, ed.AfterCommand, ed.Out
 	_, standard := tty.(*fav.Tty)
 	if standard {
-		out.WriteString("\x1b[?2004h")
+		_, _ = out.WriteString("\x1b[?2004h")
 	}
 	ed.Tty = &promptKeys{Tty: tty, input: input, ctx: ctx}
 	ed.AfterCommand = func(b *readline.Buffer) {
@@ -37,7 +37,7 @@ func installPromptKeys(ctx context.Context, ed *readline.Editor, input *lineInpu
 	return func() {
 		ed.Tty, ed.AfterCommand = tty, after
 		if standard {
-			out.WriteString("\x1b[?2004l")
+			_, _ = out.WriteString("\x1b[?2004l")
 			out.Flush()
 		}
 	}

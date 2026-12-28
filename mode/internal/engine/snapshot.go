@@ -652,7 +652,8 @@ func validateJSONPayload(name string, rawJSON []byte, limits InputLimits) error 
 		}
 		switch t := tok.(type) {
 		case json.Delim:
-			if t == '{' || t == '[' {
+			switch t {
+			case '{', '[':
 				depth++
 				if limits.MaxDepth > 0 && depth > limits.MaxDepth {
 					return &InputError{
@@ -661,7 +662,7 @@ func validateJSONPayload(name string, rawJSON []byte, limits InputLimits) error 
 						Message:  fmt.Sprintf("binding %q JSON nesting depth exceeds limit %d", name, limits.MaxDepth),
 					}
 				}
-			} else if t == '}' || t == ']' {
+			case '}', ']':
 				depth--
 			}
 		case json.Number:

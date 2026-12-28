@@ -395,9 +395,7 @@ func mergeLimitReminders(stepNum int, triggers []LimitReminderEvent) (LimitRemin
 	// Sort into canonical order (step_limit, time_limit, token_limit, context_limit)
 	// and deduplicate by Reason.
 	ordered := make([]LimitReminderEvent, 0, len(triggers))
-	for _, t := range triggers {
-		ordered = append(ordered, t)
-	}
+	ordered = append(ordered, triggers...)
 	for i := 1; i < len(ordered); i++ {
 		for j := i; j > 0 && limitReasonOrder(ordered[j].Reason) < limitReasonOrder(ordered[j-1].Reason); j-- {
 			ordered[j], ordered[j-1] = ordered[j-1], ordered[j]

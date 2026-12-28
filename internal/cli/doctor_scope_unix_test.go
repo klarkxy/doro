@@ -43,7 +43,7 @@ func TestDoctorScopePermissions(t *testing.T) {
 	if err := os.Chmod(root, 0300); err != nil {
 		t.Fatal(err)
 	}
-	defer os.Chmod(root, 0700)
+	defer func() { _ = os.Chmod(root, 0700) }()
 	if st, err := os.Stat(root); err != nil {
 		t.Fatal(err)
 	} else if st.Mode().Perm() != 0300 {

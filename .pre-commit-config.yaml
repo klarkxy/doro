@@ -1,0 +1,31 @@
+repos:
+  - repo: local
+    hooks:
+      - id: gofmt
+        name: gofmt
+        language: system
+        types: [go]
+        entry: >-
+          bash -c 'out="$(gofmt -l "$@")"; if [ -n "$out" ]; then echo "ERROR: unformatted Go files (run '\''gofmt -w .'\''):"; echo "$out"; exit 1; fi' --
+      - id: golangci-lint
+        name: golangci-lint (root and mode modules)
+        language: system
+        types: [go]
+        entry: >-
+          bash -c '
+            set -euo pipefail
+            run_root=0
+            run_mode=0
+            for f in "$@"; do
+              case "$f" in
+                mode/*) run_mode=1 ;;
+                *) run_root=1 ;;
+              esac
+            done
+            if [ "$run_root" -eq 1 ]; then
+              golangci-lint run ./...
+            fi
+            if [ "$run_mode" -eq 1 ]; then
+              (cd mode && golangci-lint run --config=../.golangci.yml ./...)
+            fi
+          ' --

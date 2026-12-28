@@ -175,6 +175,7 @@ func JSONEventUserAsker(emit func(console.WindowEvent) error, responder UserAske
 	return func(ctx context.Context, req UserAskRequest) (UserAskReply, error) {
 		if emit != nil {
 			if err := emit(console.WindowEvent{
+				Submission: req.Submission,
 				Type:       console.EventAskPrompt,
 				Timestamp:  time.Now().UTC(),
 				Actor:      req.FromActor,

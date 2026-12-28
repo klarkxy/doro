@@ -641,9 +641,23 @@ func (w *Window) lastDirectDoroReply() (string, bool) {
 	return w.lastDoroReply, w.hasLastDoroReply
 }
 
-func (w *Window) getActiveEmit() func(console.WindowEvent) error {
+// The context follows the borrowed floor. A direct Session.Submit may run
+// while a Window.Submit is still announcing its input to a slow observer.
+type submissionKey struct{}
+
+func (w *Window) submission(ctx context.Context) console.SubmissionID {
+	if id, ok := ctx.Value(submissionKey{}).(console.SubmissionID); ok && id.Window == w.id {
+		return id
+	}
+	return console.SubmissionID{Window: w.id}
+}
+
+func (w *Window) getActiveEmit(ctx context.Context) func(console.WindowEvent) error {
 	w.activeMu.RLock()
 	defer w.activeMu.RUnlock()
+	if id := w.submission(ctx); id.Number == 0 || id.Number != w.activeSubmitID {
+		return nil
+	}
 	return w.activeEmit
 }
 
@@ -745,6 +759,7 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 	}
 
 	subID := w.submitSeq.Add(1)
+	ctx = context.WithValue(ctx, submissionKey{}, console.SubmissionID{Window: w.id, Number: subID})
 	w.activeMu.Lock()
 	w.activeSubmitID = subID
 	w.inTopLevelSubmit = true
@@ -933,17 +948,26 @@ func (w *Window) Submit(ctx context.Context, req console.SubmitRequest, emit fun
 	defer func() {
 		out.Submission = id
 		out.VMGeneration = w.currentVMGeneration()
+		// A failed standalone reset preserves the old VM. A failed host
+		// replacement may already have retired it. Check the published VM.
+		if err != nil {
+			current := w.currentSession()
+			out.SessionClosed = current == nil || current.Closed()
+		}
 	}()
+	runCtx = context.WithValue(runCtx, submissionKey{}, id)
 	var streamedText atomic.Bool
 	wrappedEmit := emit
 	if emit != nil {
-		wrappedEmit = func(ev console.WindowEvent) error {
+		events := console.Subscribe(func(ev console.WindowEvent) error {
 			ev.Submission = id
 			if ev.Type == console.EventTextDelta && ev.Text != "" {
 				streamedText.Store(true)
 			}
 			return emit(ev)
-		}
+		})
+		defer events.Detach()
+		wrappedEmit = events.Emit
 	}
 	w.activeMu.Lock()
 	w.activeEmit = wrappedEmit
@@ -1016,7 +1040,7 @@ func (w *Window) executeHumanTurn(
 ) (console.SubmitOutcome, error) {
 	sess, err := w.ensureLiveSession(ctx)
 	if err != nil {
-		return console.SubmitOutcome{SessionClosed: true, Exit: w.Closed()}, err
+		return console.SubmitOutcome{Exit: w.Closed()}, err
 	}
 
 	// Emit EventInput before execution so PlainMode and structured consumers
@@ -1257,7 +1281,7 @@ func (w *Window) borrowForAgent(ctx context.Context, d *DoroParticipant, questio
 		agentCtx, cancelAgent := context.WithCancel(floorCtx)
 		defer cancelAgent()
 		agentCtx = context.WithValue(agentCtx, agentInterruptKey{}, cancelAgent)
-		return d.runOnBorrowedFloor(agentCtx, sess, depth, question, w.getActiveEmit())
+		return d.runOnBorrowedFloor(agentCtx, sess, depth, question, w.getActiveEmit(floorCtx))
 	})
 }
 
@@ -1282,10 +1306,20 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		}
 		// BorrowFloor can detach this callback during the read. Capture the
 		// owning submit and tool together while this borrow is still live.
-		w.activeMu.RLock()
-		cancel, execDone, callID := w.activeCancel, w.activeExecDone, w.activeToolCallID
-		submission := console.SubmissionID{Window: w.id, Number: w.activeSubmitID}
-		w.activeMu.RUnlock()
+		submission := w.submission(floorCtx)
+		var cancel context.CancelFunc
+		var execDone <-chan struct{}
+		var callID string
+		var emit func(console.WindowEvent) error
+		if submission.Number != 0 {
+			w.activeMu.RLock()
+			if w.activeSubmitID != submission.Number {
+				w.activeMu.RUnlock()
+				return nil, context.Canceled
+			}
+			cancel, execDone, callID, emit = w.activeCancel, w.activeExecDone, w.activeToolCallID, w.activeEmit
+			w.activeMu.RUnlock()
+		}
 		if err := floorCtx.Err(); err != nil {
 			return nil, err
 		}
@@ -1325,11 +1359,25 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 			}
 			return nil, err
 		}
+		// A responder may ignore cancellation and finish after the floor
+		// has been detached. Never look up a newer submission's callbacks.
+		valid := func() bool {
+			if floorCtx.Err() != nil {
+				return false
+			}
+			if submission.Number == 0 {
+				return true
+			}
+			w.activeMu.RLock()
+			defer w.activeMu.RUnlock()
+			return w.activeSubmitID == submission.Number
+		}
+		if !valid() {
+			return nil, context.Canceled
+		}
 		if reply.HasDirectValue || !reply.EvaluateAsJS {
 			return reply.DirectValue, nil
 		}
-
-		emit := w.getActiveEmit()
 
 		// TUI semantics: comment-only reply -> string; JS expression/script -> live evaluated value!
 		cls := console.ClassifyInput(reply.RawInput)
@@ -1377,6 +1425,9 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 			})
 		}
 
+		if !valid() {
+			return nil, context.Canceled
+		}
 		// Execute reply verbatim on the borrowed `user` floor. mode natively binds
 		// `_<res.TurnSeq>` to the exact live JS value (even for multi-statement scripts,
 		// Map/Set/functions/circular objects, or >64 KiB strings that trigger Preview).

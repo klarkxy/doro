@@ -21,9 +21,12 @@ func TestDetachedInterruptStaysWithOriginalSubmit(t *testing.T) {
 		name      string
 		raw       bool
 		nextAgent bool
+		answer    string
 	}{
 		{name: "cancel releases slot before Session.Submit", raw: true},
 		{name: "late reply during Window.Submit"},
+		{name: "successful late text", answer: "// stale answer"},
+		{name: "successful late JS", answer: "globalThis.stale = 1"},
 		{name: "late reply during next Agent call", nextAgent: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -74,6 +77,9 @@ func TestDetachedInterruptStaysWithOriginalSubmit(t *testing.T) {
 						} else {
 							<-resume
 						}
+						if tc.answer != "" {
+							return tc.answer, nil
+						}
 						return "", console.ErrInterrupted
 					}),
 				})
@@ -103,11 +109,21 @@ func TestDetachedInterruptStaysWithOriginalSubmit(t *testing.T) {
 					got = result.Value
 				} else {
 					_, err = win.Submit(ctx, console.SubmitRequest{Code: code}, func(ev console.WindowEvent) error {
+						if tc.answer != "" && ev.Code == tc.answer {
+							t.Errorf("stale event %+v", ev)
+						}
 						if ev.ToolResult != nil {
 							got = ev.ToolResult.Result
 						}
 						return nil
 					})
+				}
+				if tc.answer != "" {
+					for _, turn := range win.Record().Since(0) {
+						if turn.Code == tc.answer {
+							t.Errorf("late reply appended to public record: %s", tc.answer)
+						}
+					}
 				}
 				if err != nil || got != int64(42) || ctx.Err() != nil || win.Session().Closed() {
 					t.Fatalf("next turn = %v, err=%v, context=%v, closed=%t", got, err, ctx.Err(), win.Session().Closed())

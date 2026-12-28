@@ -837,7 +837,7 @@ func (a *workspace) traceStepRow(p *sheet, groupID, eventID string) {
 							firstLine = firstLine[:cut] + "…"
 						}
 						return firstLine
-					}).Style(s.Font(mono), s.FontSize(12), muted, s.Grow(1), s.MinWidth(0), s.NoWrap(true))
+					}).Style(s.Font(mono), s.FontSize(12), muted, s.Grow(1), s.MinWidth(0), s.SingleLine(true), s.Overflow(s.Clip))
 					ui.Text(func() string {
 						st, _ := currentStep()
 						return traceStatusText(st.status)

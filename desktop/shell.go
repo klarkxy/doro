@@ -213,7 +213,7 @@ func (a *workspace) mainPane() {
 	ui.Column().Style(full, s.Background(surface)).Children(func() {
 		ui.Row().Style(s.Height(54), s.Padding(0, 14), s.Gap(7), s.Align(s.Center)).Children(func() {
 			action("panel-left", "项目导航", "", a.toggleLeft)
-			ui.Text(func() string { return a.active().title.Get() }).Style(s.FontWeight(s.Semibold), s.FontSize(14), s.NoWrap(true), s.MinWidth(0))
+			ui.Text(func() string { return a.active().title.Get() }).Style(s.FontWeight(s.Semibold), s.FontSize(14), s.SingleLine(true), s.Overflow(s.Clip), s.MinWidth(0), s.MaxWidth(240))
 			ui.DynamicOn(func() windowState { return a.active().state.Get() }, func(st windowState) {
 				switch st {
 				case stateArchived:

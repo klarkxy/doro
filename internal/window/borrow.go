@@ -81,7 +81,13 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		if err := floorCtx.Err(); err != nil {
 			return nil, err
 		}
-		reply, err := u.asker(floorCtx, UserAskRequest{
+		// The application may retain or reuse the public callback context.
+		// Strip private routing credentials, including during result delivery
+		// before the enclosing Submit returns. The request carries its identity.
+		replyCtx := context.WithValue(floorCtx, submissionKey{}, nil)
+		replyCtx = context.WithValue(replyCtx, toolKey{}, nil)
+		replyCtx = context.WithValue(replyCtx, agentInterruptKey{window: w.id}, nil)
+		reply, err := u.asker(replyCtx, UserAskRequest{
 			Submission: submission,
 			SessionID:  sid,
 			ToolCallID: tool.id,
@@ -102,7 +108,11 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 					// Its root TurnEventEnd takes w.mu before releasing the
 					// slot, so it cannot be replaced between check and signal.
 					w.mu.RLock()
-					if w.sess == sess && floorCtx.Err() == nil {
+					current := w.sess
+					if b := w.cfg.HostBridge; b != nil {
+						current = b.CurrentSession()
+					}
+					if current == sess && floorCtx.Err() == nil {
 						sess.InterruptAll()
 					}
 					w.mu.RUnlock()
@@ -139,13 +149,15 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 
 		// Recheck after classification, JS evaluation and any slow event
 		// observer. Do not let the owner turn change while committing a record.
-		appendCurrent := func(turn PublicTurn) bool {
+		appendCurrent := func(turns ...PublicTurn) bool {
 			w.activeMu.RLock()
 			defer w.activeMu.RUnlock()
 			if floorCtx.Err() != nil || (submission.Number != 0 && submission.Number != w.activeSubmitID) {
 				return false
 			}
-			w.record.Append(turn)
+			for _, turn := range turns {
+				w.record.Append(turn)
+			}
 			return true
 		}
 
@@ -245,7 +257,7 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 
 		notice := res.AppendSourceNotice("")
 		warnings := agent.BackgroundWarningsFrom(res)
-		if !appendCurrent(PublicTurn{
+		completed := PublicTurn{
 			BackgroundWarnings: warnings,
 
 			TurnSeq:        seq,
@@ -267,11 +279,18 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 			LogsTruncated:  res.LogsTruncated,
 			LogsDropped:    res.LogsDropped,
 			Error:          toolErr,
-		}) {
+		}
+		// The VM has drained these logs. Commit them before calling a
+		// potentially blocking consumer, with the same ownership check.
+		batch := []PublicTurn{completed}
+		if len(res.BackgroundLogs) > 0 || res.BackgroundLogsTruncated || res.BackgroundLogsDropped > 0 {
+			batch = append(batch, PublicTurn{Actor: u.Name(), FloorDepth: depth, IsHuman: true, Status: mode.StatusCompleted,
+				Logs: res.BackgroundLogs, LogsTruncated: res.BackgroundLogsTruncated, LogsDropped: res.BackgroundLogsDropped, BackgroundLogs: true})
+		}
+		if !appendCurrent(batch...) {
 			return nil, context.Canceled
 		}
-
-		if emit != nil {
+		if emit != nil && valid() {
 			turnIdx := 0
 			if valueBound {
 				turnIdx = int(res.TurnSeq)
@@ -305,20 +324,8 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 			})
 		}
 
-		if len(res.BackgroundLogs) > 0 || res.BackgroundLogsTruncated || res.BackgroundLogsDropped > 0 {
-			if !appendCurrent(PublicTurn{
-				Actor:          u.Name(),
-				FloorDepth:     depth,
-				IsHuman:        true,
-				Status:         mode.StatusCompleted,
-				Logs:           res.BackgroundLogs,
-				LogsTruncated:  res.BackgroundLogsTruncated,
-				LogsDropped:    res.BackgroundLogsDropped,
-				BackgroundLogs: true,
-			}) {
-				return nil, context.Canceled
-			}
-			if emit != nil {
+		if len(batch) > 1 {
+			if emit != nil && valid() {
 				_ = emit(console.WindowEvent{
 					Type:       console.EventBackgroundLogs,
 					Actor:      u.Name(),

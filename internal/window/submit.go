@@ -145,7 +145,8 @@ func (w *Window) executeHumanTurn(
 ) (console.SubmitOutcome, error) {
 	sess, err := w.ensureLiveSession(ctx)
 	if err != nil {
-		return console.SubmitOutcome{Exit: w.Closed()}, err
+		closed := w.Closed()
+		return console.SubmitOutcome{Exit: closed, SessionClosed: closed}, err
 	}
 
 	sessionID, gen, executing := w.publishedVM()
@@ -346,9 +347,11 @@ func (w *Window) executeHumanTurn(
 		// Per API.md:143 & CLI.md:71, session.reset() rebuilds the live VM
 		// (`vm_generation + 1`) while preserving logical Session identity & PublicRecord.
 		if w.cfg.HostSessionControl != nil {
-			if _, err := w.cfg.HostSessionControl.Reset(context.Background()); err != nil {
+			reset, err := w.cfg.HostSessionControl.Reset(context.Background())
+			if err != nil {
 				return outcome, err
 			}
+			outcome.ResetPending = reset.Scheduled
 		} else {
 			if err := w.initStandaloneSession(true); err != nil {
 				return outcome, err

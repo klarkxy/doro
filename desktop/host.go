@@ -121,10 +121,34 @@ func clonePersistedSession(in host.PersistedSession) host.PersistedSession {
 	return out
 }
 
+var (
+	errBoundaryProbeDone = errors.New("desktop: boundary probe complete")
+	errBoundaryMismatch  = errors.New("能力边界已变更，无法恢复旧归档；请在当前能力边界新建窗口")
+)
+
+func fromCLIBoundary(wb cli.WindowBoundary) capabilityBoundary {
+	return capabilityBoundary{
+		Version:        archiveScopeVersion,
+		PrimaryWorkDir: wb.PrimaryWorkDir,
+		WorkDirs:       slices.Clone(wb.WorkDirs),
+		Presets:        slices.Clone(wb.Presets),
+		Capabilities:   slices.Clone(wb.Capabilities),
+		TrustMode:      wb.TrustMode,
+		ConfineWorkDir: wb.ConfineWorkDir,
+		GuardrailsHash: wb.GuardrailsHash,
+		ModulesDir:     wb.ModulesDir,
+		MCPDigest:      wb.MCPDigest,
+	}.normalize()
+}
+
 func standalone(a *workspace, p *sheet) error {
 	workDir := p.project
 	if workDir == "" {
 		workDir = a.dir
+	}
+	if p.probeOnly {
+		p.boundary = defaultBoundaryForDir(workDir)
+		return nil
 	}
 	key := p.sessionKey
 	if key.Name == "" {
@@ -174,17 +198,25 @@ func standalone(a *workspace, p *sheet) error {
 		_ = w.Close()
 		_ = mgr.Close()
 	})
+	var archiveOnce sync.Once
 	p.archiveHook = func(reason host.ArchiveReason) error {
-		snap, err := mgr.Archive(context.Background(), key, reason)
-		if err == nil {
-			p.captureSnapshotMetadata(snap)
-		}
-		p.release()
-		return err
+		var archErr error
+		archiveOnce.Do(func() {
+			snap, err := mgr.Archive(context.Background(), key, reason)
+			if err == nil {
+				p.captureSnapshotMetadata(snap)
+			}
+			p.release()
+			archErr = err
+		})
+		return archErr
 	}
+	var closeOnce sync.Once
 	p.closeHook = func() {
-		_ = mgr.CloseSession(context.Background(), key)
-		p.release()
+		closeOnce.Do(func() {
+			_ = mgr.CloseSession(context.Background(), key)
+			p.release()
+		})
 	}
 	return nil
 }
@@ -218,6 +250,10 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 		var archiveReason host.ArchiveReason
 		archiveDone := make(chan error, 1)
 		var hostMgr *host.Manager
+		var boundaryMu sync.Mutex
+		var resolvedBoundary capabilityBoundary
+		var boundaryResolved bool
+		var boundaryMismatch bool
 		app.PermissionDecider = agent.PermissionDeciderFunc(func(ctx context.Context, req agent.PermissionRequest) (agent.PermissionReply, error) {
 			return a.permission(ctx, p, req)
 		})
@@ -225,11 +261,32 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 			Ask:          window.PromptAsker(ask),
 			SessionKey:   key,
 			ArchiveStore: a.archiveStore,
+			ResolveSessionKey: func(wb cli.WindowBoundary) (host.SessionKey, error) {
+				rb := fromCLIBoundary(wb)
+				boundaryMu.Lock()
+				resolvedBoundary = rb
+				boundaryResolved = true
+				boundaryMu.Unlock()
+				if p.probeOnly {
+					return host.SessionKey{}, errBoundaryProbeDone
+				}
+				if p.reopening && p.boundary.normalize().fingerprint() != rb.fingerprint() {
+					boundaryMu.Lock()
+					boundaryMismatch = true
+					boundaryMu.Unlock()
+					return host.SessionKey{}, errBoundaryMismatch
+				}
+				p.boundary = rb
+				return host.SessionKey{Namespace: rb.namespace(), Name: p.id}, nil
+			},
 			OnAcquire: func(acq host.AcquireResult, mgr *host.Manager, ctrl *host.SessionControl) {
 				hostMgr = mgr
 				p.mgr = mgr
 				p.ctrl = ctrl
-				p.sessionKey = key
+				p.sessionKey = host.SessionKey{Namespace: acq.Session.Key.Namespace, Name: acq.Session.Key.Name}
+				if p.sessionKey.Name == "" {
+					p.sessionKey = key
+				}
 				p.wokeFromArchive = acq.WokeFromArchive
 				if acq.Session.VMGeneration > 0 {
 					p.generation.Set(acq.Session.VMGeneration)
@@ -253,7 +310,7 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 							r := archiveReason
 							archiveReasonMu.Unlock()
 							if hostMgr != nil {
-								snap, err := hostMgr.Archive(context.Background(), key, r)
+								snap, err := hostMgr.Archive(context.Background(), p.sessionKey, r)
 								if err == nil {
 									p.captureSnapshotMetadata(snap)
 								}
@@ -263,7 +320,7 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 							}
 						case 2:
 							if hostMgr != nil {
-								_ = hostMgr.CloseSession(context.Background(), key)
+								_ = hostMgr.CloseSession(context.Background(), p.sessionKey)
 							}
 						}
 						return nil
@@ -279,6 +336,36 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 		}()
 		select {
 		case <-done:
+			boundaryMu.Lock()
+			rb := resolvedBoundary
+			isResolved := boundaryResolved
+			isMismatch := boundaryMismatch
+			boundaryMu.Unlock()
+			if p.probeOnly {
+				if isResolved {
+					p.boundary = rb
+				} else {
+					p.boundary = defaultBoundaryForDir(workDir)
+				}
+				return nil
+			}
+			if isMismatch {
+				if proj := a.projectByID(p.projectID); proj != nil {
+					proj.Boundary = rb
+				}
+				a.refreshArchiveBoundary(p, rb)
+				return errBoundaryMismatch
+			}
+			if p.reopening {
+				fallback := defaultBoundaryForDir(workDir)
+				if p.boundary.normalize().fingerprint() != fallback.fingerprint() {
+					if proj := a.projectByID(p.projectID); proj != nil {
+						proj.Boundary = fallback
+					}
+					a.refreshArchiveBoundary(p, fallback)
+					return errBoundaryMismatch
+				}
+			}
 			// A configuration error must not leave a half-mounted workspace
 			// or echo the offending value (which may be a credential).
 			if cli.DetectNesting(app.Getenv).Nested {
@@ -292,23 +379,40 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 			p.sessionKey = host.SessionKey{Namespace: p.boundary.namespace(), Name: p.id}
 			return standalone(a, p)
 		case <-start:
-			p.release = sync.OnceFunc(func() { close(release); <-done })
-			p.archiveHook = func(reason host.ArchiveReason) error {
-				archiveReasonMu.Lock()
-				archiveReason = reason
-				archiveReasonMu.Unlock()
-				detachMode.Store(1)
-				p.release()
-				select {
-				case err := <-archiveDone:
-					return err
-				default:
-					return nil
+			boundaryMu.Lock()
+			rb := resolvedBoundary
+			isResolved := boundaryResolved
+			boundaryMu.Unlock()
+			if isResolved {
+				p.boundary = rb
+				if proj := a.projectByID(p.projectID); proj != nil {
+					proj.Boundary = rb
 				}
 			}
+			p.release = sync.OnceFunc(func() { close(release); <-done })
+			var archiveOnce sync.Once
+			p.archiveHook = func(reason host.ArchiveReason) error {
+				var archErr error
+				archiveOnce.Do(func() {
+					archiveReasonMu.Lock()
+					archiveReason = reason
+					archiveReasonMu.Unlock()
+					detachMode.Store(1)
+					p.release()
+					select {
+					case err := <-archiveDone:
+						archErr = err
+					default:
+					}
+				})
+				return archErr
+			}
+			var closeOnce sync.Once
 			p.closeHook = func() {
-				detachMode.Store(2)
-				p.release()
+				closeOnce.Do(func() {
+					detachMode.Store(2)
+					p.release()
+				})
 			}
 			if d := p.win.Doro(); d != nil {
 				p.model.Set(d.Status().Model)

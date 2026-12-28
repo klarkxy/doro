@@ -126,21 +126,10 @@ func matchSheet(s *sheet, title, projLabel, needle string) (score int, field, sn
 		}
 	}
 
-	// Never search archived history or bindings belonging to a mismatched
-	// capability boundary.
+	// Never search archived bindings belonging to a mismatched capability boundary.
+	// Raw archived code is intentionally excluded so unredacted inputs cannot
+	// leak into sidebar snippets before a live VM/redactor is attached.
 	if !s.boundaryChanged.Peek() {
-		// Search archived history (code & result summaries).
-		for i := len(s.archivedHistory) - 1; i >= 0; i-- {
-			rec := s.archivedHistory[i]
-			if sn := matchSnippet(rec.Code, needle); sn != "" {
-				return 55, "历史", sn
-			}
-			if sn := matchSnippet(rec.ResultSummary, needle); sn != "" {
-				return 50, "历史", sn
-			}
-		}
-
-		// Search archived binding names.
 		for _, b := range s.archivedBindings {
 			if strings.Contains(strings.ToLower(b.Name), needle) {
 				return 45, "绑定", b.Name + " (" + b.Type + ")"

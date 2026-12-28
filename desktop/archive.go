@@ -56,6 +56,7 @@ type archiveRecoveryState struct {
 	cwdFallbackNotice string
 	dismissed         *ui.Signal[bool]
 	statusMessage     *ui.Signal[string]
+	revision          *ui.Signal[int]
 }
 
 func (r *archiveRecoveryState) selectedNames() []string {
@@ -146,6 +147,7 @@ func (a *workspace) buildArchiveRecoveryState(p *sheet) *archiveRecoveryState {
 		curBoundary:     curBoundary,
 		dismissed:       ui.NewSignal(false),
 		statusMessage:   ui.NewSignal(""),
+		revision:        ui.NewSignal(0),
 	}
 	if !boundaryChanged {
 		for _, b := range bindings {
@@ -275,26 +277,42 @@ func (a *workspace) reopenArchivedSheet(windowID string, selectedBindings []stri
 	}
 
 	effectiveCWD, cwdNotice := validateRestoreCWD(p.cwd.Peek(), proj.Dir, curBoundary.ConfineWorkDir)
-	p.project = proj.Dir
-	p.boundary = curBoundary
-	p.sessionKey = host.SessionKey{Namespace: curBoundary.namespace(), Name: p.id}
+	prevProject := p.project
+	prevBoundary := p.boundary
+	prevKey := p.sessionKey
+	var savedPersisted *host.PersistedSession
 	if cwdNotice != "" && a.archiveStore != nil {
-		if persisted, err := a.archiveStore.Load(context.Background(), p.sessionKey); err == nil && persisted != nil {
+		if persisted, err := a.archiveStore.Load(context.Background(), host.SessionKey{Namespace: curBoundary.namespace(), Name: p.id}); err == nil && persisted != nil {
+			cp := clonePersistedSession(*persisted)
+			savedPersisted = &cp
 			persisted.CWD = effectiveCWD
 			persisted.InitialCWD = effectiveCWD
 			_, _ = a.archiveStore.Save(context.Background(), *persisted, nil)
 		}
 	}
+
+	p.project = proj.Dir
+	p.boundary = curBoundary
+	p.sessionKey = host.SessionKey{Namespace: curBoundary.namespace(), Name: p.id}
+	p.reopening = true
+	openErr := a.open(a, p)
+	p.reopening = false
+	if openErr != nil {
+		p.project = prevProject
+		p.boundary = prevBoundary
+		p.sessionKey = prevKey
+		if savedPersisted != nil && a.archiveStore != nil {
+			_, _ = a.archiveStore.Save(context.Background(), *savedPersisted, nil)
+		}
+		return openErr
+	}
+
 	p.rows.Set(nil)
 	p.number = 0
 	p.ended.Set(false)
 	p.waiting.Set(nil)
 	p.stream = nil
 	p.historical.Set(nil)
-
-	if err := a.open(a, p); err != nil {
-		return err
-	}
 	if effectiveCWD != "" && p.mgr != nil {
 		_, _ = p.mgr.UpdateEnvironment(p.sessionKey, &effectiveCWD, nil, nil)
 		p.cwd.Set(effectiveCWD)
@@ -385,6 +403,7 @@ func (a *workspace) restoreSelectedBindings(p *sheet, names []string) (host.Rest
 		}
 		msg := strings.Join(parts, " · ")
 		rec.statusMessage.Set(msg)
+		rec.revision.Update(func(n int) int { return n + 1 })
 		if msg != "" {
 			p.insertNoteBeforePrompt("恢复", msg)
 		}
@@ -535,12 +554,16 @@ func (a *workspace) archivedView(p *sheet) {
 
 				if len(rec.history) > 0 {
 					ui.Column().Style(s.Padding(14), s.Gap(6), s.Background(side), s.Radius(8), s.Width(s.Fill)).Children(func() {
-						ui.Text(fmt.Sprintf("历史记录摘要（共 %d 条，只读，不重放）", len(rec.history))).Style(s.FontWeight(s.Semibold))
+						ui.Text(fmt.Sprintf("历史记录摘要（共 %d 条，只读，不重放；重新打开后可通过 session.history() 查看）", len(rec.history))).Style(s.FontWeight(s.Semibold))
 						start := max(0, len(rec.history)-5)
 						for _, h := range rec.history[start:] {
-							line := fmt.Sprintf("#%d  %s", h.Turn, sanitizeTitle(h.Code, 80))
-							if h.ResultSummary != "" {
-								line += "  =>  " + sanitizeTitle(h.ResultSummary, 60)
+							actor := h.Participant
+							if actor == "" {
+								actor = "user"
+							}
+							line := fmt.Sprintf("#%d  [%s · %s]", h.Turn, actor, h.Status)
+							if !h.Timestamp.IsZero() {
+								line += "  " + h.Timestamp.Local().Format("15:04:05")
 							}
 							ui.Text(line).Style(muted, s.Font(mono), s.FontSize(12))
 						}
@@ -597,56 +620,57 @@ func (a *workspace) inlineRecoveryBanner(p *sheet) {
 			return
 		}
 		ui.Show(func() bool { return !rec.dismissed.Get() }, func() {
-			ui.Column().Style(s.Padding(12, 16), s.Gap(8), s.Background(side), s.Width(s.Fill)).Children(func() {
-				ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-					ui.Icon(icon.Must("archive-restore")).Style(s.Width(16), s.Height(16), s.TextColor(ink))
-					ui.Text(fmt.Sprintf("已从归档唤醒 · 新 VM（代次 %d）· 未重放历史代码", rec.vmGeneration)).Style(s.FontWeight(s.Semibold), s.FontSize(13))
-					ui.Spacer()
-					action("x", "关闭恢复提示", "", func() { rec.dismissed.Set(true) })
-				})
-				if len(rec.restorable) > 0 {
-					ui.Column().Style(s.Gap(4)).Children(func() {
-						ui.Text("按需恢复归档变量（仅恢复你勾选的值）：").Style(muted, s.FontSize(12))
-						for _, b := range rec.restorable {
-							if rec.restored[b.Name] {
-								ui.Text(fmt.Sprintf("✓ %s (%s) — 已恢复", b.Name, b.Type)).Style(s.Font(mono), s.FontSize(12), s.TextColor(ink))
-								continue
-							}
-							sig := rec.selected[b.Name]
-							ui.Checkbox(sig, fmt.Sprintf("%s (%s · %s)", b.Name, b.Type, formatBytes(b.SizeBytes)))
-						}
+			ui.DynamicOn(rec.revision.Get, func(_ int) {
+				ui.Column().Style(s.Padding(12, 16), s.Gap(8), s.Background(side), s.Width(s.Fill)).Children(func() {
+					ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+						ui.Icon(icon.Must("archive-restore")).Style(s.Width(16), s.Height(16), s.TextColor(ink))
+						ui.Text(fmt.Sprintf("已从归档唤醒 · 新 VM（代次 %d）· 未重放历史代码", rec.vmGeneration)).Style(s.FontWeight(s.Semibold), s.FontSize(13))
+						ui.Spacer()
+						action("x", "关闭恢复提示", "", func() { rec.dismissed.Set(true) })
 					})
-				}
-				if len(rec.skipped) > 0 {
-					var items []string
-					for _, b := range rec.skipped {
-						reason := b.DroppedReason
-						if reason == "" {
-							reason = "不可恢复"
-						}
-						items = append(items, fmt.Sprintf("%s（%s）", b.Name, reason))
-					}
-					ui.Text("已跳过绑定："+strings.Join(items, "；")).Style(muted, s.FontSize(12))
-				}
-				ui.Show(func() bool { return rec.statusMessage.Get() != "" }, func() {
-					ui.Text(rec.statusMessage).Style(s.FontSize(12), s.TextColor(ink))
-				})
-				ui.Row().Style(s.Gap(8)).Children(func() {
-					if rec.remainingRestorableCount() > 0 {
-						ui.PrimaryButton("恢复所选变量").Disabled(func() bool { return p.run.Get() != nil || p.ended.Get() }).OnClick(func() {
-							chosen := rec.selectedNames()
-							if _, err := a.restoreSelectedBindings(p, chosen); err != nil {
-								rec.statusMessage.Set(err.Error())
-								return
+					if len(rec.restorable) > 0 {
+						ui.Column().Style(s.Gap(4)).Children(func() {
+							ui.Text("按需恢复归档变量（仅恢复你勾选的值）：").Style(muted, s.FontSize(12))
+							for _, b := range rec.restorable {
+								if rec.restored[b.Name] {
+									ui.Text(fmt.Sprintf("✓ %s (%s) — 已恢复", b.Name, b.Type)).Style(s.Font(mono), s.FontSize(12), s.TextColor(ink))
+									continue
+								}
+								sig := rec.selected[b.Name]
+								ui.Checkbox(sig, fmt.Sprintf("%s (%s · %s)", b.Name, b.Type, formatBytes(b.SizeBytes)))
 							}
-							// Force banner re-render with updated restored markers.
-							p.recovery.Set(rec)
 						})
 					}
-					ui.Button("暂不恢复").OnClick(func() { rec.dismissed.Set(true) })
+					if len(rec.skipped) > 0 {
+						var items []string
+						for _, b := range rec.skipped {
+							reason := b.DroppedReason
+							if reason == "" {
+								reason = "不可恢复"
+							}
+							items = append(items, fmt.Sprintf("%s（%s）", b.Name, reason))
+						}
+						ui.Text("已跳过绑定："+strings.Join(items, "；")).Style(muted, s.FontSize(12))
+					}
+					ui.Show(func() bool { return rec.statusMessage.Get() != "" }, func() {
+						ui.Text(rec.statusMessage).Style(s.FontSize(12), s.TextColor(ink))
+					})
+					ui.Row().Style(s.Gap(8)).Children(func() {
+						if rec.remainingRestorableCount() > 0 {
+							ui.PrimaryButton("恢复所选变量").Disabled(func() bool { return p.run.Get() != nil || p.ended.Get() }).OnClick(func() {
+								chosen := rec.selectedNames()
+								if _, err := a.restoreSelectedBindings(p, chosen); err != nil {
+									rec.statusMessage.Set(err.Error())
+									return
+								}
+								a.c.Post(a.focus)
+							})
+						}
+						ui.Button("暂不恢复").OnClick(func() { rec.dismissed.Set(true) })
+					})
 				})
+				ui.Divider()
 			})
-			ui.Divider()
 		})
 	})
 }

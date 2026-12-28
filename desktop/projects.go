@@ -359,7 +359,6 @@ type persistedWindow struct {
 	ArchiveReason       host.ArchiveReason    `json:"archive_reason,omitempty"`
 	Bindings            []host.BindingSummary `json:"bindings,omitempty"`
 	FilteredEnvKeys     []string              `json:"filtered_env_keys,omitempty"`
-	History             []host.TurnRecord     `json:"history,omitempty"`
 }
 
 type persistedWorkspaceState struct {
@@ -506,6 +505,9 @@ func (a *workspace) addProject(rawDir string) (*projectRecord, error) {
 		return nil, fmt.Errorf("%s 不是一个目录", trimmed)
 	}
 	rec := a.ensureProject(canon, nil)
+	if probed, ok := a.probeProjectBoundary(canon); ok {
+		rec.Boundary = probed
+	}
 	a.selectedProject.Set(rec.ID)
 	a.persistState()
 	return rec, nil
@@ -632,13 +634,26 @@ func (a *workspace) persistState() {
 			LastActiveAt:        s.lastActiveAt,
 			ArchivedAt:          s.archivedAt,
 			ArchiveReason:       s.archiveReason,
-			Bindings:            slices.Clone(s.archivedBindings),
+			Bindings:            sanitizeBindingSummaries(s.archivedBindings),
 			FilteredEnvKeys:     slices.Clone(s.filteredEnvKeys),
-			History:             slices.Clone(s.archivedHistory),
 		}
 		st.Windows = append(st.Windows, pw)
 	}
 	if err := saveWorkspaceState(a.statePath, st); err != nil {
 		log.Printf("save workspace state: %v", err)
 	}
+}
+
+// sanitizeBindingSummaries strips free-form value summaries before writing
+// workspace.json so navigation metadata never persists raw secret-bearing values.
+func sanitizeBindingSummaries(in []host.BindingSummary) []host.BindingSummary {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]host.BindingSummary, len(in))
+	for i, b := range in {
+		b.Summary = ""
+		out[i] = b
+	}
+	return out
 }

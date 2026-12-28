@@ -159,13 +159,36 @@ func workspaceWithOptions(dir, path string, open openWindow, opts workspaceOptio
 	return a, nil
 }
 
+func (a *workspace) probeProjectBoundary(dir string) (capabilityBoundary, bool) {
+	if a.open == nil || strings.TrimSpace(dir) == "" {
+		return capabilityBoundary{}, false
+	}
+	probe := &sheet{
+		project:   canonicalProjectDir(dir),
+		probeOnly: true,
+	}
+	if err := a.open(a, probe); err != nil {
+		return capabilityBoundary{}, false
+	}
+	if probe.boundary.PrimaryWorkDir == "" {
+		return capabilityBoundary{}, false
+	}
+	return probe.boundary.normalize(), true
+}
+
 func (a *workspace) hydrateOrInit(initialDir string, boundaryOverride *capabilityBoundary) {
 	a.restoringState = true
 	defer func() { a.restoringState = false }()
 
 	var initialProj *projectRecord
 	if initialDir != "" {
-		initialProj = a.ensureProject(initialDir, boundaryOverride)
+		b := boundaryOverride
+		if b == nil {
+			if probed, ok := a.probeProjectBoundary(initialDir); ok {
+				b = &probed
+			}
+		}
+		initialProj = a.ensureProject(initialDir, b)
 	}
 
 	persisted, err := loadWorkspaceState(a.statePath)
@@ -185,6 +208,8 @@ func (a *workspace) hydrateOrInit(initialDir string, boundaryOverride *capabilit
 		b := pp.Boundary.normalize()
 		if initialProj != nil && projectIDForDir(pp.Dir) == initialProj.ID && boundaryOverride != nil {
 			b = boundaryOverride.normalize()
+		} else if probed, ok := a.probeProjectBoundary(pp.Dir); ok {
+			b = probed
 		}
 		a.ensureProject(pp.Dir, &b)
 	}
@@ -205,6 +230,7 @@ func (a *workspace) hydrateOrInit(initialDir string, boundaryOverride *capabilit
 		if st == stateHot || st == "" {
 			st = stateArchived
 		}
+		var loadedHistory []host.TurnRecord
 		if st == stateArchived && a.archiveStore != nil && pw.SessionKey.Name != "" &&
 			pw.Boundary.normalize().fingerprint() == proj.Boundary.normalize().fingerprint() {
 			// Only load persisted archive details when the capability boundary matches.
@@ -216,7 +242,7 @@ func (a *workspace) hydrateOrInit(initialDir string, boundaryOverride *capabilit
 					pw.FilteredEnvKeys = loaded.Archive.FilteredEnvKeys
 				}
 				if len(loaded.History) > 0 {
-					pw.History = loaded.History
+					loadedHistory = loaded.History
 				}
 				if !loaded.Archive.ArchivedAt.IsZero() {
 					pw.ArchivedAt = loaded.Archive.ArchivedAt
@@ -249,7 +275,7 @@ func (a *workspace) hydrateOrInit(initialDir string, boundaryOverride *capabilit
 		s.archiveReason = pw.ArchiveReason
 		s.archivedBindings = slices.Clone(pw.Bindings)
 		s.filteredEnvKeys = slices.Clone(pw.FilteredEnvKeys)
-		s.archivedHistory = slices.Clone(pw.History)
+		s.archivedHistory = slices.Clone(loadedHistory)
 		s.ended.Set(st == stateClosed)
 		s.live.Set(false)
 		if st == stateArchived {
@@ -300,6 +326,8 @@ type sheet struct {
 	boundaryChanged  *ui.Signal[bool]
 	boundaryDiff     []string
 	wokeFromArchive  bool
+	probeOnly        bool
+	reopening        bool
 	mgr              *host.Manager
 	ctrl             *host.SessionControl
 	archiveHook      func(host.ArchiveReason) error
@@ -372,7 +400,7 @@ func newSheetShell(id string, proj *projectRecord, title string, src titleSource
 		unread:          ui.NewSignal(0),
 		boundary:        boundary,
 		boundaryChanged: ui.NewSignal(false),
-		recovery:        ui.NewSignal[*archiveRecoveryState](nil),
+		recovery:        ui.NewSignalFunc[*archiveRecoveryState](nil, nil),
 		editors:         make(map[*editor.Buffer]*editor.State),
 		live:            ui.NewSignal(st == stateHot),
 		model:           ui.NewSignal(""),
@@ -427,7 +455,6 @@ func (s *sheet) archiveAndDetach(reason host.ArchiveReason) error {
 		err := s.archiveHook(reason)
 		s.archiveHook = nil
 		s.closeHook = nil
-		s.win = nil
 		s.backend = nil
 		s.mgr = nil
 		s.ctrl = nil
@@ -436,7 +463,6 @@ func (s *sheet) archiveAndDetach(reason host.ArchiveReason) error {
 	if s.release != nil {
 		s.release()
 	}
-	s.win = nil
 	s.backend = nil
 	s.mgr = nil
 	s.ctrl = nil
@@ -472,7 +498,6 @@ func (s *sheet) closeAndPurge() {
 	} else if s.release != nil {
 		s.release()
 	}
-	s.win = nil
 	s.backend = nil
 	s.mgr = nil
 	s.ctrl = nil
@@ -606,19 +631,15 @@ func (a *workspace) close() {
 		if e := s.run.Peek(); e != nil {
 			e.cancel()
 			<-e.done
-			if s.release != nil {
-				s.release()
-			}
-			s.state.Set(stateArchived)
-			s.live.Set(false)
-			continue
 		}
 		if s.ended.Peek() {
 			s.closeAndPurge()
+			s.state.Set(stateClosed)
+			s.live.Set(false)
 			continue
 		}
-		// Archive idle live windows cleanly before closing so restart can
-		// offer selective binding restoration without replaying code.
+		// Archive live windows cleanly before closing so restart can offer
+		// selective binding restoration without leaving missing/stale archives.
 		_ = s.archiveAndDetach(host.ArchiveReasonHostShutdown)
 		s.state.Set(stateArchived)
 		s.live.Set(false)
@@ -847,10 +868,22 @@ func (s *sheet) finish(out console.SubmitOutcome, err error) {
 	switch {
 	case out.Exit:
 		s.ended.Set(true)
+		s.state.Set(stateClosed)
+		s.archivedBindings = nil
+		s.filteredEnvKeys = nil
+		s.recovery.Set(nil)
 		s.append("note", "结束", "窗口已关闭")
-		// Events posted by the worker were consumed before finish. Shutdown
-		// can also join this idempotent release without a round trip to UI.
-		go s.release()
+		// Events posted by the worker were consumed before finish. Purge any
+		// prior archive and close the host session asynchronously without
+		// mutating sheet pointers off the UI thread.
+		closeHook, release := s.closeHook, s.release
+		go func() {
+			if closeHook != nil {
+				closeHook()
+			} else if release != nil {
+				release()
+			}
+		}()
 	case out.SessionClosed:
 		s.append("note", "中断", "执行环境已关闭，下一次提交会创建新环境。")
 	case out.ResetPending:

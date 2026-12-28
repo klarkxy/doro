@@ -11,6 +11,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"github.com/klarkxy/doro/internal/cli"
 	"github.com/klarkxy/doro/internal/host"
 )
 
@@ -509,6 +510,26 @@ func TestReopenHotArchivedClosedAndSelectiveRestoreNoReplay(t *testing.T) {
 	if !tt.HasText(`{"keep":42,"skip":"undefined","replay":"undefined","fn":"undefined"}`) {
 		t.Fatalf("selective restore / no-replay check failed: %v", tt.Texts())
 	}
+
+	// Verify inline recovery banner can restore an additional binding on demand
+	// and immediately re-renders the restored checkmark.
+	liveRec := w1.recovery.Peek()
+	if liveRec == nil || liveRec.selected["skipMe"] == nil {
+		t.Fatalf("missing inline recovery banner state: %+v", liveRec)
+	}
+	liveRec.selected["skipMe"].Set(true)
+	tt.Frame()
+	if err := tt.Click("恢复所选变量"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(150 * time.Millisecond)
+	if !tt.HasText("✓ skipMe") {
+		t.Fatalf("inline recovery banner did not re-render restored checkmark: %v", tt.Texts())
+	}
+	runLine(t, tt, w1, `skipMe`)
+	if !tt.HasText("unchosen") {
+		t.Fatalf("inline restored binding missing: %v", tt.Texts())
+	}
 }
 
 func TestRestartDuplicateBasenamesAndCapabilityBoundaryChange(t *testing.T) {
@@ -720,5 +741,69 @@ func TestCapabilityBoundaryFingerprintInvariants(t *testing.T) {
 			t.Fatalf("variant %d collided with existing namespace %s", i, ns)
 		}
 		seen = append(seen, ns)
+	}
+}
+
+func TestConfiguredBoundaryChangeAndNoSecretCodeInWorkspaceJSON(t *testing.T) {
+	root := t.TempDir()
+	proj := filepath.Join(root, "proj")
+	home := filepath.Join(root, "home")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	layoutPath := filepath.Join(root, "state", "layout.json")
+	envSetup := func(app *cli.App) {
+		app.Getenv = func(k string) string {
+			switch k {
+			case "HOME", "APPDATA", "USERPROFILE", "XDG_CONFIG_HOME":
+				return home
+			}
+			return ""
+		}
+	}
+
+	// Run 1: configured() without --confine-workdir (real CLI resolved boundary).
+	app1, err := workspaceWith(proj, layoutPath, configured(envSetup, "--workdir", proj))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tt1 := ui.NewTester(app1.view, 1100, 720)
+	tt1.Advance(300 * time.Millisecond)
+	w1 := app1.active()
+	if !w1.boundary.TrustMode {
+		t.Fatalf("configured boundary did not inherit CLI TrustMode=true: %+v", w1.boundary)
+	}
+	runLine(t, tt1, w1, `const secretLiteral = "SUPER_SECRET_DO_NOT_WRITE_TO_WORKSPACE_JSON"; 42`)
+	app1.close()
+	tt1.Close()
+
+	// Verify workspace.json never persists raw code/secrets.
+	rawState, err := os.ReadFile(workspaceStatePath(layoutPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawState), "SUPER_SECRET_DO_NOT_WRITE_TO_WORKSPACE_JSON") {
+		t.Fatal("raw code/secret leaked into workspace.json")
+	}
+
+	// Run 2: restart configured() with --confine-workdir (real CLI capability boundary change).
+	app2, err := workspaceWith(proj, layoutPath, configured(envSetup, "--workdir", proj, "--confine-workdir"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app2.close()
+	tt2 := ui.NewTester(app2.view, 1100, 720)
+	defer tt2.Close()
+	tt2.Advance(300 * time.Millisecond)
+
+	w2 := app2.sheetByID(w1.id)
+	if w2 == nil || !w2.boundaryChanged.Peek() {
+		t.Fatalf("real configured() boundary change was not detected on restart: %+v", w2)
+	}
+	if err := app2.reopenArchivedSheet(w2.id, []string{"secretLiteral"}); err == nil {
+		t.Fatal("configured() bypassed capability boundary mismatch on reopen")
 	}
 }

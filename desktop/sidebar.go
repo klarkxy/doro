@@ -132,7 +132,7 @@ func (a *workspace) projectTreeList() {
 						ui.Text(label).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.NoWrap(true), s.Grow(1), s.MinWidth(0),
 							s.When(selectedProj, s.TextColor(ink)))
 					})
-					action("plus", func() string { return "在 " + label() + " 新建窗口" }(), "", func() {
+					actionDyn("plus", func() string { return "在 " + label() + " 新建窗口" }, func() {
 						if err := a.addSheetInProject(proj.ID); err != nil {
 							a.errorText.Set(err.Error())
 							return
@@ -140,7 +140,7 @@ func (a *workspace) projectTreeList() {
 						a.errorText.Set("")
 					}).Style(s.MinHeight(24), s.Padding(3, 5))
 					ui.Show(func() bool { return len(a.projects.Get()) > 1 }, func() {
-						action("trash-2", "移除项目 "+label(), "", func() {
+						actionDyn("trash-2", func() string { return "移除项目 " + label() }, func() {
 							if err := a.removeProject(proj.ID); err != nil {
 								a.errorText.Set(err.Error())
 								return
@@ -166,6 +166,18 @@ func (a *workspace) projectTreeList() {
 			})
 		})
 	})
+}
+
+func actionDyn(glyph string, label func() string, click func()) ui.Element {
+	b := kit.Press(ui.ButtonBase().Label(label).Tooltip(label).OnClick(click).Style(
+		s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Center),
+		s.Radius(7), s.Gap(7), s.Padding(6, 8), s.MinHeight(30),
+		s.Hover(s.Background(s.Palette.SurfaceHover)),
+		s.Pressed(s.Background(s.Palette.SurfacePressed))))
+	b.Children(func() {
+		ui.Icon(icon.Must(glyph)).Style(s.Width(16), s.Height(16))
+	})
+	return b
 }
 
 func (a *workspace) sidebarWindowRow(sh *sheet, meta func() (sourceLabel, matchField, snippet string)) {

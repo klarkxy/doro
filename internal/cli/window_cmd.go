@@ -2,10 +2,13 @@ package cli
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -21,15 +24,60 @@ import (
 	"github.com/klarkxy/doro/mode"
 )
 
+// WindowBoundary describes the secret-free capability & resource boundary
+// resolved for an interactive window before session acquisition.
+type WindowBoundary struct {
+	PrimaryWorkDir string
+	WorkDirs       []string
+	Presets        []string
+	Capabilities   []string
+	TrustMode      bool
+	ConfineWorkDir bool
+	GuardrailsHash string
+	ModulesDir     string
+	MCPDigest      string
+}
+
+func buildWindowBoundary(opts interactiveWindowOptions) WindowBoundary {
+	var guardrailsHash string
+	if len(opts.Common.Guardrails.ProtectedPaths) > 0 ||
+		len(opts.Common.Guardrails.ProtectedWritePaths) > 0 ||
+		len(opts.Common.Guardrails.AllowedPaths) > 0 {
+		raw, _ := json.Marshal(opts.Common.Guardrails)
+		sum := sha256.Sum256(raw)
+		guardrailsHash = hex.EncodeToString(sum[:12])
+	}
+	var mcpDigest string
+	if len(opts.Common.MCPServers) > 0 {
+		specs := slices.Clone(opts.Common.MCPServers)
+		slices.Sort(specs)
+		raw, _ := json.Marshal(specs)
+		sum := sha256.Sum256(raw)
+		mcpDigest = hex.EncodeToString(sum[:12])
+	}
+	return WindowBoundary{
+		PrimaryWorkDir: opts.Effective.WorkDir,
+		WorkDirs:       slices.Clone(opts.Effective.WorkDirs),
+		Presets:        slices.Clone(opts.Effective.Presets),
+		Capabilities:   slices.Clone(opts.Effective.RegisteredModules),
+		TrustMode:      opts.Common.TrustMode,
+		ConfineWorkDir: opts.Common.ConfineWorkDir,
+		GuardrailsHash: guardrailsHash,
+		ModulesDir:     opts.Effective.ModulesDir,
+		MCPDigest:      mcpDigest,
+	}
+}
+
 // WindowFrontend attaches an in-process view to a configured interactive
 // window. The callback must not use the window after returning. As with the
 // terminal, host policy and credentials are resolved before invoking Run.
 type WindowFrontend struct {
-	Ask          window.UserAsker
-	Run          func(context.Context, *window.Window, console.WindowBackend) error
-	SessionKey   host.SessionKey
-	ArchiveStore host.ArchiveStore
-	OnAcquire    func(host.AcquireResult, *host.Manager, *host.SessionControl)
+	Ask               window.UserAsker
+	Run               func(context.Context, *window.Window, console.WindowBackend) error
+	SessionKey        host.SessionKey
+	ArchiveStore      host.ArchiveStore
+	ResolveSessionKey func(WindowBoundary) (host.SessionKey, error)
+	OnAcquire         func(host.AcquireResult, *host.Manager, *host.SessionControl)
 }
 
 type interactiveWindowOptions struct {
@@ -172,7 +220,13 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		if a.Frontend.Run == nil {
 			return ExitSyntaxError
 		}
-		if a.Frontend.SessionKey.Name != "" {
+		if a.Frontend.ResolveSessionKey != nil {
+			resolvedKey, err := a.Frontend.ResolveSessionKey(buildWindowBoundary(opts))
+			if err != nil {
+				return ExitRuntimeError
+			}
+			sessionKey = resolvedKey.Normalize()
+		} else if a.Frontend.SessionKey.Name != "" {
 			sessionKey = a.Frontend.SessionKey.Normalize()
 		} else {
 			sessionKey.Namespace = "desktop"

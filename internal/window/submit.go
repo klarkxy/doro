@@ -229,7 +229,7 @@ func (w *Window) executeHumanTurn(
 	if toolErr != nil {
 		turn.ErrorMessage = toolErr.Message
 	}
-	seq = w.record.Append(turn)
+	seq = w.record.appendVM(sess.ID(), turn)
 
 	w.activeMu.RLock()
 	usedDoro := w.activeTurnUsedDoro

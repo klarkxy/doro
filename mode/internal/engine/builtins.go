@@ -552,11 +552,15 @@ type slotEntry struct {
 }
 
 func (r *Runtime) listSlotsOnLoop(vm *moejs.Runtime) ([]slotEntry, error) {
+	return r.readSlots(vm, 0)
+}
+
+func (r *Runtime) readSlots(vm *moejs.Runtime, liveLimit int64) ([]slotEntry, error) {
 	if r.listSlotsFn == nil {
 		return nil, errors.New("slot enumeration helper unavailable")
 	}
 	realm := vm.Realm()
-	val, err := callObj(realm, r.listSlotsFn, moejs.Undefined())
+	val, err := callObj(realm, r.listSlotsFn, moejs.Undefined(), moejs.Int(liveLimit))
 	if err != nil {
 		return nil, err
 	}

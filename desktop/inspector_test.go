@@ -97,7 +97,7 @@ func TestLookupNeverExecutesAndUsesPublicMetadata(t *testing.T) {
 		t.Fatal("missing snapshot")
 	}
 	for src, want := range map[string]string{"fs.re": "read", "中文.字": "字段", "session.st": "status", "require(\"f": "fs", "rea": "reads", "_": "_"} {
-		_, opts := completions(&snap.Inspection, src, p.resultNames())
+		_, opts := completions(&snap.Inspection, src)
 		ok := false
 		for _, o := range opts {
 			if o.Label == want {
@@ -112,7 +112,7 @@ func TestLookupNeverExecutesAndUsesPublicMetadata(t *testing.T) {
 		}
 	}
 	for _, src := range []string{"obj.", "getData().", "中文[reads++].", "fs.read('file')."} {
-		if _, opts := completions(&snap.Inspection, src, nil); len(opts) > 0 {
+		if _, opts := completions(&snap.Inspection, src); len(opts) > 0 {
 			t.Fatalf("%q unsafe completion %v", src, opts)
 		}
 	}

@@ -128,7 +128,7 @@ func (r *Runtime) inspectBindingsOnLoop(vm *moejs.Runtime, opts SnapshotOptions)
 		if r.closed.Load() || r.loop.IsClosing() {
 			return nil, ErrRuntimeClosed
 		}
-		snap := r.snapshotSlotOnLoop(vm, s, opts, &totalUsed)
+		snap := r.snapshotSlotOnLoop(context.Background(), vm, s, opts, &totalUsed, nil)
 		out = append(out, snap)
 	}
 	return out, nil
@@ -182,7 +182,7 @@ func (r *Runtime) snapshotTypeSummary(vm *moejs.Runtime, v moejs.Value) string {
 	}
 }
 
-func (r *Runtime) snapshotSlotOnLoop(vm *moejs.Runtime, s slotEntry, opts SnapshotOptions, totalUsed *int) BindingSnapshot {
+func (r *Runtime) snapshotSlotOnLoop(ctx context.Context, vm *moejs.Runtime, s slotEntry, opts SnapshotOptions, totalUsed *int, previews map[string][]byte) BindingSnapshot {
 	base := BindingSnapshot{
 		Name:        s.name,
 		IsConst:     s.isConst,
@@ -211,6 +211,8 @@ func (r *Runtime) snapshotSlotOnLoop(vm *moejs.Runtime, s slotEntry, opts Snapsh
 	}
 
 	st := &snapshotConvertState{
+		ctx:      ctx,
+		live:     previews != nil,
 		rt:       r,
 		vm:       vm,
 		maxBytes: min(varBudget, remaining),
@@ -241,12 +243,20 @@ func (r *Runtime) snapshotSlotOnLoop(vm *moejs.Runtime, s slotEntry, opts Snapsh
 	}
 	*totalUsed += len(encoded)
 	base.SizeBytes = len(encoded)
+	if st.preview != "" {
+		base.UnarchivedReason = st.preview
+		previews[s.name] = encoded
+		return base
+	}
 	base.Restorable = true
 	base.ValueJSON = encoded
 	return base
 }
 
 type snapshotConvertState struct {
+	ctx       context.Context
+	live      bool
+	preview   string
 	rt        *Runtime
 	vm        *moejs.Runtime
 	maxBytes  int
@@ -269,6 +279,9 @@ func (s *snapshotConvertState) addBytes(n int) string {
 }
 
 func (s *snapshotConvertState) convert(v moejs.Value, depth int) (any, string) {
+	if s.ctx != nil && s.ctx.Err() != nil {
+		return nil, "canceled"
+	}
 	switch v.Type() {
 	case moejsengine.TypeUndefined, moejsengine.TypeHole:
 		return nil, "undefined"
@@ -371,7 +384,7 @@ func (s *snapshotConvertState) convertObject(obj *moejs.Object, depth int) (any,
 	switch obj.Class() {
 	case moejsengine.ClassArray:
 		if _, seen := s.visiting[obj]; seen {
-			return nil, "circular_reference"
+			return s.circular()
 		}
 		rawLen, ok := s.rt.safeArrayLength(s.vm, obj)
 		if !ok {
@@ -425,7 +438,7 @@ func (s *snapshotConvertState) convertObject(obj *moejs.Object, depth int) (any,
 			return nil, "non_json_object"
 		}
 		if _, seen := s.visiting[obj]; seen {
-			return nil, "circular_reference"
+			return s.circular()
 		}
 		if r := s.addBytes(2); r != "" {
 			return nil, r
@@ -485,6 +498,12 @@ func (s *snapshotConvertState) convertObject(obj *moejs.Object, depth int) (any,
 		return out, ""
 
 	default:
+		if s.live && depth == 0 {
+			if sample, ok := s.previewObject(obj); ok {
+				s.preview = "non_json_object"
+				return sample, ""
+			}
+		}
 		return nil, "non_json_object"
 	}
 }

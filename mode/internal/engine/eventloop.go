@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -903,6 +904,15 @@ func (l *EventLoop) RunOnLoop(fn func(*moejs.Runtime)) bool {
 // Synchronizes task claim against termination so RunSync never returns ErrRuntimeClosed
 // while fn is executing or after fn has started.
 func (l *EventLoop) RunSync(fn func(*moejs.Runtime)) error {
+	return l.runSyncContext(context.Background(), fn)
+}
+
+// A canceled pending job loses its claim on the loop. Once claimed, the
+// caller retains maintenance ownership until fn returns and observes ctx.
+func (l *EventLoop) runSyncContext(ctx context.Context, fn func(*moejs.Runtime)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if fn == nil {
 		return nil
 	}
@@ -935,6 +945,11 @@ func (l *EventLoop) RunSync(fn func(*moejs.Runtime)) error {
 		default:
 			return ErrRuntimeClosed
 		}
+	case <-ctx.Done():
+		if !state.CompareAndSwap(runSyncPending, runSyncCanceled) {
+			<-done
+		}
+		return ctx.Err()
 	case <-l.closingCh:
 		if state.CompareAndSwap(runSyncPending, runSyncCanceled) {
 			return ErrRuntimeClosed

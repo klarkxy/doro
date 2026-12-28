@@ -86,6 +86,7 @@ type (
 	MisuseHint            = session.MisuseHint
 	SnapshotOptions       = session.SnapshotOptions
 	BindingSnapshot       = session.BindingSnapshot
+	LiveSnapshot          = session.LiveSnapshot
 	Options               = session.Options
 	Request               = session.Request
 	Result                = session.Result
@@ -143,6 +144,12 @@ func Capabilities(reg ModuleRegistry) []Capability {
 // window help. It does not check registration or the separate search ID budget.
 func VisibleModuleName(name string, redact func(string) string) bool {
 	return engine.VisibleModuleName(name, redact)
+}
+
+// VisibleCapabilityID checks a static operation using the same visibility
+// rules as help.search, without calling a module's Discover callback.
+func VisibleCapabilityID(module string, op Operation, redact func(string) string) (string, bool) {
+	return engine.VisibleCapabilityID(module, op, redact)
 }
 
 // VisibleModuleID checks whether a selected public candidate has a usable

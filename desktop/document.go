@@ -101,6 +101,9 @@ func (a *workspace) line(p *sheet, r *row) {
 				a.bottom()
 			}).KeepFocus()
 		} else {
+			if r.kind == "result" && r.turn > 0 {
+				action("braces", "检查历史结果 "+r.caption, "", func() { p.historical.Set(r); a.showInspector() }).KeepFocus()
+			}
 			action("copy", "复制输出", "", func() { a.c.WriteClipboard(r.display(p)) })
 		}
 	})
@@ -152,6 +155,10 @@ func (a *workspace) prompt(p *sheet, r *row) {
 						Placeholder: "1 + 2",
 					}
 					p.editors[p.draft] = st
+					// The inspector can insert a reference before the first JS mount.
+					if end := p.draft.Len(); end > 0 {
+						st.Select(end, end)
+					}
 				}
 				if k.ai {
 					st.NoAutoClose = true

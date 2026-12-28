@@ -114,6 +114,7 @@ type row struct {
 	id                  int
 	kind, caption, text string
 	generation          int
+	turn                int64
 	archived            string
 	live                *ui.Signal[string]
 	done                *ui.Signal[bool]
@@ -125,6 +126,7 @@ type sheet struct {
 	title           *ui.Signal[string]
 	win             *window.Window
 	snapshot        *ui.Signal[*snapshot]
+	historical      *ui.Signal[*row]
 	backend         console.WindowBackend
 	release         func()
 	model           *ui.Signal[string]
@@ -180,7 +182,8 @@ func (a *workspace) addSheet() error {
 	}
 	s.cwd = ui.NewSignal(s.project)
 	s.win.Renderer().LockColorOff()
-	s.snapshot = ui.NewSignal(takeSnapshot(s.win))
+	s.snapshot = ui.NewSignal(takeSnapshot(context.Background(), s.win))
+	s.historical = ui.NewSignal[*row](nil)
 	if s.ai.Peek() {
 		s.alternate.SetLanguage(editor.LanguageFor("prompt.js"))
 	} else {
@@ -280,6 +283,7 @@ func (a *workspace) submit(s *sheet) {
 		s.list.ScrollToEnd()
 	}
 	post := a.c.Post
+	previous := s.snapshot.Peek()
 	go func() {
 		defer close(e.done)
 		var target atomic.Pointer[mode.Session]
@@ -337,13 +341,21 @@ func (a *workspace) submit(s *sheet) {
 			return nil
 		}
 		out, err := s.backend.Submit(ctx, console.SubmitRequest{Code: code, Classification: cls}, emit)
-		var captured *snapshot
-		if !out.SessionClosed && !out.ResetPending && !out.Exit && !a.closed.Load() {
-			captured = takeSnapshot(s.win)
-		}
 		resolved.Store(true)
 		close(finished)
 		interrupts.Wait()
+		var captured *snapshot
+		if !out.SessionClosed && !out.ResetPending && !out.Exit && !a.closed.Load() {
+			// A comment that never entered the VM must not wait for a
+			// background callback, or revive a previous VM's references.
+			if cls.Kind == console.InputCommentOnly && out.Execution.SessionID == "" {
+				if previous != nil && previous.Current(s.win) {
+					captured = previous
+				}
+			} else if ctx.Err() == nil {
+				captured = takeSnapshot(ctx, s.win)
+			}
+		}
 		if !out.Exit {
 			if _, ok := s.win.LiveVM(); !ok {
 				out.SessionClosed = true
@@ -551,6 +563,7 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			r := write("result", label, text)
 			if ev.TurnIndex > 0 && r != nil {
 				r.generation = s.generation.Peek()
+				r.turn = int64(ev.ShowIndex)
 				if hidden > 0 {
 					opts.TurnIndex = 0
 					archived, _ := renderer.RenderResult(t.Result, opts)

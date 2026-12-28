@@ -1042,7 +1042,7 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 	if toolErr != nil {
 		turn.ErrorMessage = toolErr.Message
 	}
-	seq = r.win.record.Append(turn)
+	seq = r.win.record.appendVM(sess.ID(), turn)
 
 	r.mu.Lock()
 	if r.callTurnSeq == nil {

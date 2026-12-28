@@ -289,7 +289,7 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 				Logs: res.BackgroundLogs, LogsTruncated: res.BackgroundLogsTruncated, LogsDropped: res.BackgroundLogsDropped, BackgroundLogs: true})
 		}
 		for _, turn := range batch {
-			w.record.Append(turn)
+			w.record.appendVM(sess.ID(), turn)
 		}
 		// A tool can expire while the top-level submission and observer
 		// remain live. Deliver completed data to that observer only; the

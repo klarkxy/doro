@@ -17,8 +17,11 @@ import (
 
 // The editor only sees detached values. Completion never invokes JS,
 // resolves a module, or calls a host function, even for a partial expression.
+func identFirst(r rune) bool {
+	return r == '$' || r == '_' || (unicode.In(r, unicode.L, unicode.Nl, unicode.Other_ID_Start) && !unicode.Is(unicode.Pattern_Syntax, r))
+}
 func identChar(r rune) bool {
-	return r == '_' || r == '$' || unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.Is(unicode.Mn, r)
+	return identFirst(r) || r == '\u200c' || r == '\u200d' || unicode.In(r, unicode.Mn, unicode.Mc, unicode.Nd, unicode.Pc, unicode.Other_ID_Continue)
 }
 func identStart(text string) int {
 	at := len(text)
@@ -33,7 +36,7 @@ func identStart(text string) int {
 }
 func identifier(s string) bool {
 	r, _ := utf8.DecodeRuneInString(s)
-	return s != "" && (r == '$' || r == '_' || unicode.IsLetter(r)) && identStart(s) == 0
+	return s != "" && identFirst(r) && identStart(s) == 0
 }
 
 func findVariable(view *window.Inspection, name string) (window.Variable, bool) {
@@ -75,6 +78,9 @@ func receiver(view *window.Inspection, text string) (name string, value any, kno
 			path = append(path, step{key: item})
 			end = start - 1
 			continue
+		}
+		if !rootBoundary(text[:start]) {
+			return "", nil, false
 		}
 		slot, found := findVariable(view, item)
 		if !found {
@@ -124,7 +130,70 @@ func kind(v any) string {
 	return "value"
 }
 
-func completions(view *window.Inspection, before string, results []string) (int, []editor.Completion) {
+// A gap or a block comment after a dot is not a new top-level receiver.
+// Reject ambiguous paths instead of completing the wrong variable.
+func rootBoundary(prefix string) bool {
+	last, _ := utf8.DecodeLastRuneInString(prefix)
+	if identChar(last) || last == '#' || last == '\\' {
+		return false
+	}
+	trimmed := strings.TrimSpace(prefix)
+	return !strings.HasSuffix(trimmed, ".") && !strings.HasSuffix(trimmed, "*/")
+}
+
+// Reuse the editor's JS tokenizer, including its multiline comment/string
+// state. Only complete a string in the first argument of a bare require.
+func completionContext(before string) (moduleAt int, ok bool) {
+	if len(before) > 256<<10 {
+		return 0, false
+	}
+	lexer := editor.LanguageFor("prompt.js").Tokenizer
+	var state uint64
+	var tokens []editor.Token
+	lineStart := 0
+	for line := range strings.SplitSeq(before, "\n") {
+		tokens, state = lexer.Tokenize(line, state, tokens[:0])
+		lineStart = len(before) - len(line)
+	}
+	if len(tokens) == 0 {
+		return 0, state == 0
+	}
+	switch tokens[len(tokens)-1].Kind {
+	case editor.TokenComment, editor.TokenRegexp, editor.TokenEscape:
+		return 0, false
+	case editor.TokenString:
+		quoteAt := lineStart
+		if len(tokens) > 1 {
+			quoteAt += tokens[len(tokens)-2].End
+		}
+		if quoteAt >= len(before) || (before[quoteAt] != '\'' && before[quoteAt] != '"') || strings.ContainsAny(before[quoteAt+1:], "\"'\r\n\\\u2028\u2029") {
+			return 0, false
+		}
+		const call = "require("
+		prefix, found := strings.CutSuffix(before[:quoteAt], call)
+		if !found || !rootBoundary(prefix) {
+			return 0, false
+		}
+		return quoteAt + 1, true
+	}
+	return 0, true
+}
+
+func completionsAt(view *window.Inspection, text string, offset int) (int, []editor.Completion) {
+	if offset < 0 || offset > len(text) {
+		return 0, nil
+	}
+	start, items := completions(view, text[:offset])
+	if len(items) > 0 && offset < len(text) {
+		next, _ := utf8.DecodeRuneInString(text[offset:])
+		if identChar(next) || (items[0].Kind == editor.CompletionModule && (start == 0 || text[offset] != text[start-1])) {
+			return 0, nil
+		}
+	}
+	return start, items
+}
+
+func completions(view *window.Inspection, before string) (int, []editor.Completion) {
 	if view == nil || !utf8.ValidString(before) {
 		return 0, nil
 	}
@@ -138,22 +207,18 @@ func completions(view *window.Inspection, before string, results []string) (int,
 		seen[label] = true
 		out = append(out, editor.Completion{Label: label, Detail: detail, Kind: k})
 	}
-	// A module name can contain slashes or dots. Replace just the quoted
-	// prefix and never synthesize another statement.
-	for _, quote := range []string{"\"", "'"} {
-		prefix := "require(" + quote
-		if index := strings.LastIndex(before, prefix); index >= 0 {
-			offset := index + len(prefix)
-			if !strings.ContainsAny(before[offset:], "\"'\n\r\\") {
-				start = offset
-				for _, module := range view.Modules {
-					if !strings.ContainsAny(module, "\"'\r\n\\\u2028\u2029") {
-						add(module, "模块", editor.CompletionModule)
-					}
-				}
-				return start, out
+	moduleAt, ok := completionContext(before)
+	if !ok {
+		return 0, nil
+	}
+	if moduleAt != 0 {
+		start = moduleAt
+		for _, module := range view.Modules {
+			if !strings.ContainsAny(module, "\"'\r\n\\\u2028\u2029") {
+				add(module, "模块", editor.CompletionModule)
 			}
 		}
+		return start, out
 	}
 	if start > 0 && before[start-1] == '.' {
 		name, v, found := receiver(view, before[:start-1])
@@ -186,11 +251,11 @@ func completions(view *window.Inspection, before string, results []string) (int,
 				add(v.Name, v.Type, editor.CompletionVariable)
 			}
 		}
-		if len(results) > 0 {
+		if view.AutoUnderscore {
 			add("_", "上一次结果", editor.CompletionVariable)
 		}
-		for _, n := range results {
-			add(n, "窗口结果", editor.CompletionVariable)
+		for _, result := range view.Results {
+			add(result.Name, "窗口结果", editor.CompletionVariable)
 		}
 		for _, m := range view.Members[""] {
 			if identifier(m.Name) {
@@ -201,30 +266,19 @@ func completions(view *window.Inspection, before string, results []string) (int,
 	return start, out
 }
 
-func (p *sheet) resultNames() []string {
-	rs := p.rows.Peek()
-	names := make([]string, 0, 24)
-	for i := len(rs) - 1; i >= 0 && len(names) < 24 && i >= len(rs)-512; i-- {
-		r := rs[i]
-		if r.kind == "result" && r.generation > 0 && r.generation == p.generation.Peek() && p.live.Peek() && strings.HasPrefix(r.caption, "_") {
-			names = append(names, r.caption)
-		}
-	}
-	return names
-}
-
 func (p *sheet) matches(view *snapshot) bool {
 	if view == nil || p.ended.Peek() || p.run.Peek() != nil || !p.live.Peek() || p.snapshot.Peek() != view {
 		return false
 	}
-	id, ok := p.win.LiveVM()
-	return ok && id == view.VM
+	return view.Current(p.win)
 }
 
 // hookCompletion returns a pre-key filter so the editor keeps Enter and
 // arrow keys while choosing a candidate. Ctrl+Enter still explicitly runs.
 func (a *workspace) hookCompletion(p *sheet, st *editor.State) func(editor.InputEvent) (bool, bool) {
 	var opened *editor.CompletionMenu
+	var offered *snapshot
+	var anchor int
 	st.RenderCompletions = func(panel ui.Element, menu *editor.CompletionMenu) {
 		opened = menu
 		ui.OnCleanup(func() {
@@ -247,10 +301,11 @@ func (a *workspace) hookCompletion(p *sheet, st *editor.State) func(editor.Input
 		if !explicit && (offset == 0 || strings.TrimSpace(text[strings.LastIndexByte(text[:offset], '\n')+1:offset]) == "") {
 			return false
 		}
-		start, items := completions(&v.Inspection, text[:offset], p.resultNames())
+		start, items := completionsAt(&v.Inspection, text, offset)
 		if len(items) == 0 {
 			return false
 		}
+		anchor, offered = start, v
 		st.ShowCompletions(start, items)
 		return true
 	}
@@ -260,8 +315,18 @@ func (a *workspace) hookCompletion(p *sheet, st *editor.State) func(editor.Input
 		}
 	}
 	return func(ev editor.InputEvent) (bool, bool) {
-		if opened != nil && ev.Mods == 0 {
-			return false, true
+		if opened != nil {
+			// The editor can retain a filtered list when Backspace deletes
+			// its trigger. Close before edits cross the replacement anchor.
+			if !p.matches(offered) || st.Cursor() < anchor || (ev.Key == ui.KeyBackspace && (st.Cursor() <= anchor || ev.Mods != 0)) || ev.Key == ui.KeyDelete {
+				opened.Close()
+				opened = nil
+				if ev.Key == ui.KeyEnter || ev.Key == ui.KeyTab {
+					return true, true
+				}
+			} else if ev.Mods == 0 {
+				return false, true
+			}
 		}
 		take := ev.Key == ui.KeyTab && ev.Mods == 0 && offer(false)
 		return take, take

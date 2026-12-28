@@ -104,6 +104,7 @@ type row struct {
 	kind, caption, text string
 	generation          int
 	archived            string
+	closedText          string
 }
 
 type sheet struct {
@@ -234,6 +235,7 @@ func (a *workspace) submit(s *sheet) {
 	go func() {
 		defer close(e.done)
 		var target atomic.Pointer[mode.Session]
+		var resolved atomic.Bool
 		var interrupts sync.WaitGroup
 		interrupts.Add(1)
 		finished := make(chan struct{})
@@ -252,7 +254,7 @@ func (a *workspace) submit(s *sheet) {
 			case <-timer.C:
 			case <-e.escalate:
 			}
-			if original := target.Load(); original != nil {
+			if original := target.Load(); original != nil && resolved.CompareAndSwap(false, true) {
 				_ = original.Close()
 			}
 		}()
@@ -287,8 +289,14 @@ func (a *workspace) submit(s *sheet) {
 			return nil
 		}
 		out, err := s.win.Submit(ctx, console.SubmitRequest{Code: code, Classification: cls}, emit)
+		resolved.Store(true)
 		close(finished)
 		interrupts.Wait()
+		if !out.Exit {
+			if _, ok := s.win.LiveVM(); !ok {
+				out.SessionClosed = true
+			}
+		}
 		cancel()
 		if a.closed.Load() {
 			return
@@ -353,6 +361,9 @@ func (r *row) expired(p *sheet) bool {
 }
 
 func (r *row) display(p *sheet) string {
+	if r.closedText != "" && p.ended.Get() {
+		return r.closedText
+	}
 	if r.expired(p) && r.archived != "" {
 		return r.archived
 	}
@@ -409,6 +420,9 @@ func (s *sheet) consume(ev console.WindowEvent) {
 					opts.TurnIndex = 0
 					archived, _ := renderer.RenderResult(t.Result, opts)
 					r.archived = console.StripANSI(archived)
+					opts.ShowIndex = 0
+					closed, _ := renderer.RenderResult(t.Result, opts)
+					r.closedText = console.StripANSI(closed)
 				}
 			}
 		}

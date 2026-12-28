@@ -311,11 +311,18 @@ func TestIMESubmitAndEditedEntry(t *testing.T) {
 	tt.Key(ui.Cmd, ui.KeyC)
 	tt.Compose("nihao", 5)
 	before := p.draft.String()
+	if !p.editors[p.draft].Composing() || before == "" {
+		t.Fatalf("not composing: %q", before)
+	}
 	tt.Key(ui.Cmd, ui.KeyEnter)
 	if p.run.Peek() != nil || p.draft.String() != before {
 		t.Fatalf("edited composing text %q", p.draft.String())
 	}
-	_ = tt.Click("运行代码")
+	button, found := tt.Find("运行代码")
+	if !found {
+		t.Fatal("missing run button")
+	}
+	tt.ClickAt(ui.Point{X: button.X + button.W/2, Y: button.Y + button.H/2})
 	if p.run.Peek() != nil || len(p.history) != 1 {
 		t.Fatal("executed an unconfirmed composition")
 	}
@@ -337,7 +344,7 @@ func TestResultsAndReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	runLine(t, tt, p, "40 + 2")
-	if !tt.HasExactText("42") || !tt.HasText("新的执行环境") {
+	if !tt.HasExactText("42") || !tt.HasExactText("已创建新的执行环境。") {
 		t.Fatal(tt.Texts())
 	}
 }
@@ -435,5 +442,69 @@ func TestWrappedCaretBeforeHistory(t *testing.T) {
 	}
 	if p.editors[p.draft].Cursor() == len(text) {
 		t.Fatal("caret stayed on final display row")
+	}
+}
+
+func TestNavigationLimitsAndRepeat(t *testing.T) {
+	a, tt := fixture(t)
+	tt.Resize(900, 650)
+	a.right.Set(true)
+	a.leftWidth.Set(390)
+	a.rightWidth.Set(210)
+	tt.Frame()
+	a.leftWidth.Set(400)
+	tt.Frame()
+	if a.leftWidth.Peek() != 400 || a.narrow() {
+		t.Fatal("sidebar resize discarded user preference")
+	}
+	tt.Resize(840, 600)
+	tt.Resize(900, 650)
+	if a.leftWidth.Peek() != 400 || a.rightWidth.Peek() != 210 {
+		t.Fatal("layout overwrote preferred widths")
+	}
+	tt.Key(ui.Cmd, ui.KeyN)
+	tt.KeyRepeat(ui.Cmd, ui.KeyN)
+	tt.KeyRepeat(ui.Cmd, ui.KeyN)
+	if len(a.sheets.Peek()) != 2 {
+		t.Fatal("repeated new window shortcut")
+	}
+}
+
+func TestLongDraftKeyboardReveal(t *testing.T) {
+	a, tt := fixture(t)
+	p := a.active()
+	tt.Type(strings.Repeat("// long line\n", 120))
+	tt.Frame()
+	tt.Key(ui.Cmd, ui.KeyHome)
+	tt.Type("// first")
+	tt.Advance(200 * time.Millisecond)
+	st := p.editors[p.draft]
+	r, ok := st.Rect(st.Cursor())
+	y := p.field.Bounds().Y + r.Y
+	box := p.list.Bounds()
+	if !ok || y < box.Y-1 || y+r.H > box.Y+box.H+1 {
+		t.Fatalf("off screen: y=%f, caret=%v, list=%v", y, r, box)
+	}
+}
+
+func TestRecursivePanelRemoval(t *testing.T) {
+	app, tt := fixture(t)
+	removeB, err := app.registerPanel(&panel{id: "b", glyph: "files", title: "B", render: func() { ui.Text("B") }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	removeA, err := app.registerPanel(&panel{id: "a", glyph: "files", title: "A", render: func() { ui.OnCleanup(removeB); ui.Text("A") }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click("A"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	removeA()
+	tt.Frame()
+	if len(app.panels.Peek()) != 0 {
+		t.Fatal("cleanup resurrected a panel")
 	}
 }

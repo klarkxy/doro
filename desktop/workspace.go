@@ -413,9 +413,10 @@ type sheet struct {
 	modelInfo         *ui.Signal[cli.WindowModelInfo]
 	modelState        *ui.Signal[modelAvailability]
 	modelError        *ui.Signal[string]
-	pendingModel      *ui.Signal[string]
-	pendingEffort     *ui.Signal[llm.ReasoningEffort]
-	pendingEffortSet  *ui.Signal[bool]
+	pendingModel        *ui.Signal[string]
+	pendingEffort       *ui.Signal[llm.ReasoningEffort]
+	pendingEffortSet    *ui.Signal[bool]
+	pendingEffortTarget string
 	ai                *ui.Signal[bool]
 	alternate         *editor.Buffer
 	otherHistory      []string
@@ -1261,7 +1262,12 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			if end.Error != "" {
 				safeErr := s.safeErrorMessage(end.Error)
 				write("error", "错误", safeErr)
-				s.modelError.Set(safeErr)
+				switch end.StopReason {
+				case agent.StopCanceled, agent.StopMaxTurns, agent.StopBudgetExhausted, agent.StopPermissionDenied:
+					// User cancellation, permission denial, or execution budgets are not model/network outages.
+				default:
+					s.modelError.Set(safeErr)
+				}
 			} else if end.StopReason == agent.StopCompleted {
 				s.modelError.Set("")
 			}
@@ -1308,9 +1314,8 @@ func (s *sheet) consume(ev console.WindowEvent) {
 		}
 		if e := t.Error; e != nil {
 			renderedErr := renderer.RenderError(console.ErrorInfo{Message: e.Message, Status: e.Status, Source: ev.SourceCode, Filename: e.Filename, Line: e.Line, Column: e.Column, Stack: e.Stack}, 0)
-			safeErr := s.safeErrorMessage(renderedErr)
-			write("error", "错误", safeErr)
-			if s.comment && ev.FloorDepth == 0 && s.modelError.Peek() == "" {
+			write("error", "错误", s.safeErrorMessage(renderedErr))
+			if s.comment && ev.FloorDepth == 0 && s.modelError.Peek() == "" && (s.lastEnd == nil || s.lastEnd.StopReason != agent.StopCanceled) {
 				s.modelError.Set(s.safeErrorMessage(e.Message))
 			}
 		}

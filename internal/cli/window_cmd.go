@@ -173,10 +173,20 @@ func buildWindowModelInfo(mc ModelConfig, client llm.Client, clientInjected bool
 			choice.Protocol = resolved.Protocol
 			choice.DefaultEffort = resolved.Effort
 			choice.ContextWindow = resolved.Capabilities.ContextWindow
-			if resolved.Capabilities.Reasoning.IsSupported() && llm.EffortFieldEnabled(resolved.Protocol, resolved.Model, resolved.Compat) {
+			// Mirror DoroParticipant.reasoningProtocol() so queued picker validation
+			// matches runtime SetReasoningEffort even for injected clients without ProtocolProvider.
+			effortProto := resolved.Protocol
+			if clientInjected && client != nil {
+				if pp, ok := client.(llm.ProtocolProvider); ok {
+					effortProto = pp.Protocol()
+				} else {
+					effortProto = ""
+				}
+			}
+			if resolved.Capabilities.Reasoning.IsSupported() && llm.EffortFieldEnabled(effortProto, resolved.Model, resolved.Compat) {
 				var allowed []llm.ReasoningEffort
 				for _, e := range allEfforts {
-					if llm.ValidateEffortBudget(resolved.Protocol, resolved.Model, e, resolved.Capabilities, resolved.MaxTokens) == nil {
+					if llm.ValidateEffortBudget(effortProto, resolved.Model, e, resolved.Capabilities, resolved.MaxTokens) == nil {
 						allowed = append(allowed, e)
 					}
 				}

@@ -177,6 +177,17 @@ func TestModelPickerSearchProviderDisambiguationAndKeyboard(t *testing.T) {
 	if got := p.win.Doro().Status().Model; got != "anthropic/claude-sonnet-4" {
 		t.Fatalf("ArrowDown+Enter model=%q want anthropic/claude-sonnet-4", got)
 	}
+
+	// Verify interleaved provider ordering keeps keyboard ArrowDown aligned with visual grouped order.
+	interleaved := []modelCatalogItem{
+		{ID: "openai/a", Provider: "openai", Model: "a"},
+		{ID: "anthropic/b", Provider: "anthropic", Model: "b"},
+		{ID: "openai/c", Provider: "openai", Model: "c"},
+	}
+	flat := flattenModelGroups(groupModelCatalog(interleaved))
+	if len(flat) != 3 || flat[0].ID != "openai/a" || flat[1].ID != "openai/c" || flat[2].ID != "anthropic/b" {
+		t.Fatalf("interleaved visual flatten order mismatch: %+v", flat)
+	}
 }
 
 func TestModelPickerMultiWindowIsolationAndVMVariables(t *testing.T) {
@@ -260,6 +271,9 @@ func TestModelPickerMidRunSwitchAppliesNextTurn(t *testing.T) {
 	dir, home := t.TempDir(), t.TempDir()
 	turn1Entered := make(chan struct{})
 	releaseTurn1 := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseTurn1) }) }
+	t.Cleanup(release)
 	var reqMu sync.Mutex
 	var recorded []struct {
 		model  string
@@ -342,7 +356,7 @@ func TestModelPickerMidRunSwitchAppliesNextTurn(t *testing.T) {
 	}
 
 	// Complete Turn 1 -> queued model & effort must auto-apply for Turn 2.
-	close(releaseTurn1)
+	release()
 	waitIdle(t, tt, p)
 	if got := p.win.Doro().Status().Model; got != "gpt-next" {
 		t.Fatalf("post-turn1 active model=%q want gpt-next", got)
@@ -407,9 +421,11 @@ func TestNoModelBrokenConfigAndOfflineDegradation(t *testing.T) {
 	tt1.Advance(200 * time.Millisecond)
 
 	// 2. Broken JSON config with embedded secret -> never leaks secret, preserves JS, recovers on new window once fixed.
+	const brokenSecret = "sk-broken-secret-88888"
+	const liveSecret = "sk-live-secret-77777"
 	dir2, home2 := t.TempDir(), t.TempDir()
 	badCfgPath := filepath.Join(home2, "config.json")
-	if err := os.WriteFile(badCfgPath, []byte(`{"api_key":"sk-broken-secret-88888",bad_json}`), 0o600); err != nil {
+	if err := os.WriteFile(badCfgPath, []byte(`{"api_key":"`+brokenSecret+`",bad_json}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	a2, err := workspaceWith(dir2, "", configured(func(app *cli.App) {
@@ -431,7 +447,7 @@ func TestNoModelBrokenConfigAndOfflineDegradation(t *testing.T) {
 	tt2.Advance(300 * time.Millisecond)
 
 	p2 := a2.active()
-	if p2.modelState.Peek() != modelStateBroken || tt2.HasText("sk-broken-secret-88888") {
+	if p2.modelState.Peek() != modelStateBroken || tt2.HasText(brokenSecret) {
 		t.Fatalf("broken config state=%q or secret leaked: %v", p2.modelState.Peek(), tt2.Texts())
 	}
 	runLine(t, tt2, p2, "const survivedBroken = 'ok-js'")
@@ -439,7 +455,7 @@ func TestNoModelBrokenConfigAndOfflineDegradation(t *testing.T) {
 		t.Fatalf("missing broken-config header pill: %v", tt2.Texts())
 	}
 	// Repair config file on disk and click "新建窗口检测配置" via popover -> new window picks up model while old JS window stays intact.
-	goodJSON := `{"protocol":"openai","model":"recovered-model","api_key":"sk-live-secret-77777","base_url":"http://127.0.0.1:3425/v1"}`
+	goodJSON := `{"protocol":"openai","model":"recovered-model","api_key":"` + liveSecret + `","base_url":"http://127.0.0.1:3425/v1"}`
 	if err := os.WriteFile(badCfgPath, []byte(goodJSON), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -455,7 +471,7 @@ func TestNoModelBrokenConfigAndOfflineDegradation(t *testing.T) {
 	if p2New.id == p2.id || p2New.win.Doro() == nil || p2New.model.Peek() != "recovered-model" {
 		t.Fatalf("recovery new window failed: id=%q doro=%v model=%q", p2New.id, p2New.win.Doro() != nil, p2New.model.Peek())
 	}
-	if tt2.HasText("sk-live-secret-77777") {
+	if tt2.HasText(liveSecret) {
 		t.Fatal("live API key leaked into UI after config recovery")
 	}
 
@@ -493,6 +509,16 @@ func TestNoModelBrokenConfigAndOfflineDegradation(t *testing.T) {
 	if p3.modelError.Peek() == "" || !tt3.HasText("切到 JS 模式") {
 		t.Fatalf("expected recoverable offline banner: err=%q texts=%v", p3.modelError.Peek(), tt3.Texts())
 	}
+	// IME composition must guard the banner's switch-to-JS button.
+	tt3.Compose("zhongwen", 8)
+	if err := tt3.Click("切到 JS 模式"); err != nil {
+		t.Fatal(err)
+	}
+	if !p3.ai.Peek() {
+		t.Fatal("error banner switched mode during IME composition")
+	}
+	tt3.Compose("", 0)
+	tt3.Frame()
 	if err := tt3.Click("切到 JS 模式"); err != nil {
 		t.Fatal(err)
 	}

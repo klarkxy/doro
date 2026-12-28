@@ -30,7 +30,7 @@ const (
 
 var (
 	secretBearerRe = regexp.MustCompile(`(?i)\b(bearer\s+)[A-Za-z0-9._\-+/=]{6,}`)
-	secretKeyValRe = regexp.MustCompile(`(?i)\b(api[_-]?key|authorization|x-api-key|token|secret)\s*([:=])\s*["']?[^\s"',;}{]+["']?`)
+	secretHeaderRe = regexp.MustCompile(`(?i)\b(authorization|x-api-key|api-key)\s*:\s*["']?[^\s"',;}{)]{6,}["']?`)
 	secretPrefixRe = regexp.MustCompile(`\b(sk-[A-Za-z0-9._\-]{6,}|AIza[0-9A-Za-z_\-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,})`)
 )
 
@@ -43,7 +43,7 @@ func redactErrorLiterals(raw string, redact func(string) string) string {
 		clean = redact(clean)
 	}
 	clean = secretBearerRe.ReplaceAllString(clean, "${1}[REDACTED]")
-	clean = secretKeyValRe.ReplaceAllString(clean, "${1}${2}[REDACTED]")
+	clean = secretHeaderRe.ReplaceAllString(clean, "${1}: [REDACTED]")
 	clean = secretPrefixRe.ReplaceAllString(clean, "[REDACTED]")
 	return strings.TrimSpace(clean)
 }
@@ -53,14 +53,15 @@ func (s *sheet) safeErrorMessage(raw string) string {
 }
 
 type modelCatalogItem struct {
-	ID                string
-	Provider          string
-	Model             string
-	DuplicateName     bool
-	SupportsReasoning bool
-	AllowedEfforts    []llm.ReasoningEffort
-	DefaultEffort     llm.ReasoningEffort
-	ContextWindow     int
+	ID                 string
+	Provider           string
+	Model              string
+	DuplicateName      bool
+	DuplicateInGroup   bool
+	SupportsReasoning  bool
+	AllowedEfforts     []llm.ReasoningEffort
+	DefaultEffort      llm.ReasoningEffort
+	ContextWindow      int
 }
 
 type modelProviderGroup struct {
@@ -145,6 +146,7 @@ func buildModelCatalog(info cli.WindowModelInfo, status window.ParticipantStatus
 
 	items := make([]modelCatalogItem, 0, len(orderedIDs))
 	nameCounts := make(map[string]int, len(orderedIDs))
+	provNameCounts := make(map[string]int, len(orderedIDs))
 	for _, id := range orderedIDs {
 		var item modelCatalogItem
 		if meta, ok := byID[id]; ok {
@@ -177,11 +179,15 @@ func buildModelCatalog(info cli.WindowModelInfo, status window.ParticipantStatus
 			}
 		}
 		nameCounts[strings.ToLower(item.Model)]++
+		provNameCounts[strings.ToLower(item.Provider)+"\x00"+strings.ToLower(item.Model)]++
 		items = append(items, item)
 	}
 	for i := range items {
 		if nameCounts[strings.ToLower(items[i].Model)] > 1 {
 			items[i].DuplicateName = true
+		}
+		if provNameCounts[strings.ToLower(items[i].Provider)+"\x00"+strings.ToLower(items[i].Model)] > 1 {
+			items[i].DuplicateInGroup = true
 		}
 	}
 	return items
@@ -230,6 +236,18 @@ func groupModelCatalog(items []modelCatalogItem) []modelProviderGroup {
 		groups[idx].Items = append(groups[idx].Items, it)
 	}
 	return groups
+}
+
+func flattenModelGroups(groups []modelProviderGroup) []modelCatalogItem {
+	total := 0
+	for _, g := range groups {
+		total += len(g.Items)
+	}
+	out := make([]modelCatalogItem, 0, total)
+	for _, g := range groups {
+		out = append(out, g.Items...)
+	}
+	return out
 }
 
 func (p *sheet) catalogItem(id string) (modelCatalogItem, bool) {
@@ -316,10 +334,14 @@ func (p *sheet) selectModel(name string) error {
 		}
 		// Drop any queued effort that the newly queued target model does not allow.
 		if p.pendingEffortSet.Peek() {
-			supported, allowed := p.effortOptionsForModel(p.targetModelForEffort())
+			target := p.targetModelForEffort()
+			supported, allowed := p.effortOptionsForModel(target)
 			if !supported || !slices.Contains(allowed, p.pendingEffort.Peek()) {
 				p.pendingEffort.Set("")
 				p.pendingEffortSet.Set(false)
+				p.pendingEffortTarget = ""
+			} else {
+				p.pendingEffortTarget = target
 			}
 		}
 		p.modelRevision.Update(func(n int) int { return n + 1 })
@@ -332,6 +354,7 @@ func (p *sheet) selectModel(name string) error {
 	p.pendingModel.Set("")
 	p.pendingEffort.Set("")
 	p.pendingEffortSet.Set(false)
+	p.pendingEffortTarget = ""
 	p.modelError.Set("")
 	p.model.Set(d.Status().Model)
 	p.modelRevision.Update(func(n int) int { return n + 1 })
@@ -362,6 +385,7 @@ func (p *sheet) setEffort(e llm.ReasoningEffort) error {
 		}
 		p.pendingEffort.Set(e)
 		p.pendingEffortSet.Set(true)
+		p.pendingEffortTarget = target
 		p.modelRevision.Update(func(n int) int { return n + 1 })
 		return nil
 	}
@@ -371,6 +395,7 @@ func (p *sheet) setEffort(e llm.ReasoningEffort) error {
 	}
 	p.pendingEffort.Set("")
 	p.pendingEffortSet.Set(false)
+	p.pendingEffortTarget = ""
 	p.modelRevision.Update(func(n int) int { return n + 1 })
 	return nil
 }
@@ -387,17 +412,20 @@ func (p *sheet) applyPendingModelSelection() {
 		p.pendingModel.Set("")
 		p.pendingEffort.Set("")
 		p.pendingEffortSet.Set(false)
+		p.pendingEffortTarget = ""
 		return
 	}
 	nextModel := p.pendingModel.Peek()
 	hasEffort := p.pendingEffortSet.Peek()
 	nextEffort := p.pendingEffort.Peek()
+	effortTarget := p.pendingEffortTarget
 	if nextModel == "" && !hasEffort {
 		return
 	}
 	p.pendingModel.Set("")
 	p.pendingEffort.Set("")
 	p.pendingEffortSet.Set(false)
+	p.pendingEffortTarget = ""
 
 	var applied []string
 	var errs []string
@@ -406,11 +434,14 @@ func (p *sheet) applyPendingModelSelection() {
 			errs = append(errs, "模型切换未生效，请重新选择")
 		} else {
 			p.model.Set(d.Status().Model)
+			p.modelError.Set("")
 			applied = append(applied, "模型 "+p.formatModelDisplay(d.Status().Model))
 		}
 	}
 	if hasEffort {
-		if err := d.SetReasoningEffort(nextEffort); err != nil {
+		if effortTarget != "" && d.Status().Model != effortTarget {
+			errs = append(errs, "本轮执行已切换模型，原预约的推理强度已取消")
+		} else if err := d.SetReasoningEffort(nextEffort); err != nil {
 			errs = append(errs, "推理强度未生效（当前模型不支持）")
 		} else {
 			applied = append(applied, "推理强度 "+effortLabel(nextEffort))
@@ -441,6 +472,9 @@ func (a *workspace) modelErrorBanner() {
 			}, func() {
 				ui.Button("切到 JS 模式").KeepFocus().OnClick(func() {
 					cur := a.active()
+					if st := cur.editors[cur.draft]; st != nil && st.Composing() {
+						return
+					}
 					if cur.ai.Peek() {
 						cur.swapBuffersForMode(false)
 					}
@@ -536,8 +570,12 @@ func (a *workspace) modelButton() {
 		open := a.picker
 		ui.OnCleanup(func() { open.Set(false) })
 		ui.Watch(open.Get, func(show, _ bool) {
-			if !show && a.c != nil {
-				a.c.Post(a.focus)
+			if !show && button.Valid() && a.c != nil {
+				a.c.Post(func() {
+					if button.Valid() && button.Focused() {
+						a.focus()
+					}
+				})
 			}
 		})
 		button.OnClick(func() { flip(open) })
@@ -566,7 +604,7 @@ func (a *workspace) modelButton() {
 				filteredItems := func() []modelCatalogItem {
 					p.modelRevision.Get()
 					items := buildModelCatalog(p.modelInfo.Get(), p.win.Doro().Status())
-					return filterModelCatalog(items, query.Get())
+					return flattenModelGroups(groupModelCatalog(filterModelCatalog(items, query.Get())))
 				}
 
 				var searchBox ui.Element
@@ -667,8 +705,9 @@ func (a *workspace) modelButton() {
 									return
 								}
 								groups := groupModelCatalog(visible)
-								indexByID := make(map[string]int, len(visible))
-								for idx, it := range visible {
+								ordered := flattenModelGroups(groups)
+								indexByID := make(map[string]int, len(ordered))
+								for idx, it := range ordered {
 									indexByID[it.ID] = idx
 								}
 								for _, g := range groups {
@@ -706,7 +745,9 @@ func (a *workspace) modelButton() {
 												ui.Icon(icon.Must(glyph)).Style(s.Width(14), s.Height(14), s.Shrink(0))
 												ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
 													ui.Text(it.Model).Style(s.FontSize(13), s.NoWrap(true))
-													if it.DuplicateName {
+													if it.DuplicateInGroup {
+														ui.Text(it.ID).Style(muted, s.FontSize(11), s.NoWrap(true))
+													} else if it.DuplicateName {
 														ui.Text(it.Provider).Style(muted, s.FontSize(11), s.NoWrap(true))
 													}
 												})
@@ -794,6 +835,7 @@ func (a *workspace) modelButton() {
 								p.pendingModel.Set("")
 								p.pendingEffort.Set("")
 								p.pendingEffortSet.Set(false)
+								p.pendingEffortTarget = ""
 								p.modelRevision.Update(func(n int) int { return n + 1 })
 								msg.Set("")
 							}).Style(s.FontSize(12), s.Padding(4, 8))
@@ -822,7 +864,7 @@ func (a *workspace) degradedModelPopover(p *sheet, closePicker func()) {
 			ui.Text("检测到当前运行在 doro 子进程中，已自动停用嵌套 Agent；本地 JS 与历史记录仍可正常使用。").Style(muted, s.FontSize(12))
 		default:
 			ui.Text("首次启动或尚未配置提供商与模型。当前窗口保留完整本地 JS 运行环境与历史记录，不依赖外部账号服务。").Style(muted, s.FontSize(12))
-			ui.Text("配置 ~/.config/doro/config.json 或设置 DORO_API_KEY / DORO_MODEL 后，可点击下方按钮新建窗口加载模型。").Style(muted, s.FontSize(12))
+			ui.Text(fmt.Sprintf("配置 %s 或设置 DORO_API_KEY / DORO_MODEL 后，可点击下方按钮新建窗口加载模型。", cli.DefaultConfigPath())).Style(muted, s.FontSize(12))
 		}
 		ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Padding(4, 0, 0, 0)).Children(func() {
 			ui.PrimaryButton("新建窗口检测配置").OnClick(func() {

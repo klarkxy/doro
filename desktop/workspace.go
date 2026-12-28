@@ -32,6 +32,7 @@ type workspace struct {
 	panels                      *ui.Signal[[]*panel]
 	panel                       *ui.Signal[*panel]
 	variables                   *panel
+	preview                     *previewHost
 	plugins                     *pluginHost
 	dir, path, statePath        string
 	c                           *ui.Context
@@ -158,6 +159,7 @@ func workspaceWithOptions(dir, path string, open openWindow, opts workspaceOptio
 		return nil, err
 	}
 	a.hydrateOrInit(canonDir, opts.Boundary)
+	a.initPreview()
 	a.initPlugins()
 	if len(a.sheets.Peek()) == 0 {
 		if err := a.addSheet(); err != nil {
@@ -830,6 +832,7 @@ func (a *workspace) close() {
 	}
 	a.persistState()
 	l := layout{a.left.Peek(), a.right.Peek(), a.leftWidth.Peek(), a.rightWidth.Peek(), a.zoom.Peek(), a.font.Peek()}
+	a.closePreview()
 	a.closePlugins()
 	if a.path != "" {
 		if err := saveLayout(a.path, l); err != nil {

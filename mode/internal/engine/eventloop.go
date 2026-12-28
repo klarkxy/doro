@@ -946,7 +946,11 @@ func (l *EventLoop) runSyncContext(ctx context.Context, fn func(*moejs.Runtime))
 			return ErrRuntimeClosed
 		}
 	case <-ctx.Done():
-		if !state.CompareAndSwap(runSyncPending, runSyncCanceled) {
+		if state.CompareAndSwap(runSyncPending, runSyncCanceled) {
+			// The queue may be behind a long-running timer. Release the
+			// canceled read and its context now. It cannot win the claim.
+			fn = nil
+		} else {
 			<-done
 		}
 		return ctx.Err()

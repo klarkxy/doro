@@ -212,7 +212,8 @@ func (s *snapshotConvertState) previewObject(obj *moejs.Object) (any, bool) {
 		}
 		if redact := s.rt.redact; redact != nil {
 			raw := string(data)
-			if redact(raw) != raw {
+			prefix := raw[:min(len(raw), 32)]
+			if redact(raw) != raw || (len(prefix) < len(raw) && redact(prefix) != prefix) {
 				return nil, false
 			}
 		}

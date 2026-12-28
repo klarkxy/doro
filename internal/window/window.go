@@ -72,7 +72,7 @@ type Config struct {
 	SaveFileFunc func(ctx context.Context, path string, content []byte) (string, error)
 
 	// OnSessionReady optionally runs additional host-level bootstrap code on every
-	// newly created or reset *mode.Session (such as coding preset globals `$`, `cd`,
+	// newly created or reset *mode.Session (such as HostCaps shortcut globals `$`, `cd`,
 	// `pwd`, `glob`, `process`) immediately after `session`/`user`/`doro` are mounted.
 	OnSessionReady func(ctx context.Context, sess *mode.Session) error
 }

@@ -775,7 +775,7 @@ func (b *cliWindowBackend) HardInterrupt() error {
 
 // buildPrintModeWindowRunner creates a *window.Window wired for unattended
 // `doro -p` / `doro -p --json` so `session`/`user` (and coding globals when
-// `--preset coding` is enabled) are mounted and re-bootstrapped across
+// `--cap fs,exec` is enabled) are mounted and re-bootstrapped across
 // `session.reset()` identically to TUI, and `user.ask()` emits a structured
 // ask_prompt NDJSON event (in `--json` mode) before throwing ErrUnattended.
 func buildPrintModeWindowRunner(

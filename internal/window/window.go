@@ -36,6 +36,10 @@ type Config struct {
 	// Defaults to UnattendedUserAsker("unattended") when nil.
 	UserAsker UserAsker
 
+	// ViewHost optionally handles `show_view` and `ask_view` structured cards.
+	// When nil, those globals are not mounted (preserving CLI/TUI/MCP/ACP).
+	ViewHost ViewHost
+
 	// Agent optionally attaches the `doro` Agent participant. When Agent == nil or
 	// Agent.Client == nil, the window runs in pure REPL mode and comment-only input
 	// is a no-op with a one-time notice ("未配置模型").
@@ -106,6 +110,7 @@ type Window struct {
 	// Concurrent candidates must suppress only their own ready-hook turns.
 	bootstrapping sync.Map // *mode.Session -> struct{}
 	submitSeq     atomic.Uint64
+	viewSeq       atomic.Uint64
 
 	activeMu            sync.RWMutex
 	activeEmit          func(console.WindowEvent) error
@@ -231,6 +236,14 @@ func (w *Window) windowModuleExports(owner *statusVM) map[string]any {
 	if w.doro != nil {
 		exports["doro"] = w.buildDoroExports()
 	}
+	if w.cfg.ViewHost != nil {
+		exports["show_view"] = mode.NewSyncFunc("show_view", func(ctx context.Context, args []any) (any, error) {
+			return w.showViewJS(ctx, args)
+		})
+		exports["ask_view"] = mode.NewFunc("ask_view", func(ctx context.Context, args []any) (any, error) {
+			return w.askViewJS(ctx, args)
+		})
+	}
 	return exports
 }
 
@@ -303,6 +316,8 @@ func (w *Window) bootstrapSession(sess *mode.Session) error {
   defineRO("session", w.session);
   defineRO("user", userObj);
   if (w.doro) defineRO("doro", w.doro);
+  if (w.show_view) defineRO("show_view", w.show_view);
+  if (w.ask_view) defineRO("ask_view", w.ask_view);
 })();`
 
 	w.bootstrapping.Store(sess, struct{}{})

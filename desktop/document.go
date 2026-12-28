@@ -24,6 +24,8 @@ func (a *workspace) document(p *sheet) {
 					a.busy(p)
 				case "markdown":
 					a.markdownRow(p, r)
+				case "form":
+					a.formRow(p, r)
 				default:
 					a.line(p, r)
 				}
@@ -179,6 +181,11 @@ func (a *workspace) prompt(p *sheet, r *row) {
 					st.Font.Family = ui.Untrack(a.c.Theme).Font
 				}
 				st.Font.Size = float32(font)
+				ui.Watch(st.Composing, func(composing, _ bool) {
+					if !composing && len(p.pendingFollowups.Peek()) > 0 {
+						a.c.Post(func() { a.flushPendingFollowups(p) })
+					}
+				})
 				var checkCompletion func(editor.InputEvent) (bool, bool)
 				if !k.ai {
 					checkCompletion = a.hookCompletion(p, st)
@@ -190,6 +197,9 @@ func (a *workspace) prompt(p *sheet, r *row) {
 					if ev.Kind != editor.InputKeyDown {
 						if checkCompletion != nil && (ev.Kind == editor.InputCommand || ev.Kind == editor.InputText) {
 							checkCompletion(ev)
+						}
+						if !st.Composing() && len(p.pendingFollowups.Peek()) > 0 {
+							a.c.Post(func() { a.flushPendingFollowups(p) })
 						}
 						return false
 					}

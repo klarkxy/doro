@@ -13,6 +13,7 @@ import (
 )
 
 type document struct {
+	src          string
 	defs         map[string]syntax.Expr
 	active       map[string]bool
 	used         map[string]bool
@@ -29,11 +30,12 @@ func compile(src string) ([]byte, error) {
 			lines[i] = ""
 		}
 	}
-	script, err := syntax.ParseScript("deepui", strings.Join(lines, "\n"), syntax.Options{})
+	joined := strings.Join(lines, "\n")
+	script, err := syntax.ParseScript("deepui", joined, syntax.Options{})
 	if err != nil || len(script.Body) > 64 {
 		return nil, errUnsupported
 	}
-	d := document{defs: map[string]syntax.Expr{}, active: map[string]bool{}, used: map[string]bool{}, steps: 4096, bytes: MaxBytes}
+	d := document{src: joined, defs: map[string]syntax.Expr{}, active: map[string]bool{}, used: map[string]bool{}, steps: 4096, bytes: MaxBytes}
 	for _, s := range script.Body {
 		st, ok := s.(*syntax.ExprStmt)
 		if !ok {
@@ -89,9 +91,20 @@ func (d *document) read(x syntax.Expr, depth int) (any, bool) {
 	switch v := x.(type) {
 	case *syntax.StringLit:
 		d.bytes -= len(v.Value)
-		return v.Value, d.bytes >= 0 && len(v.Value) <= 1024 && utf8.ValidString(v.Value)
+		return v.Value, d.bytes >= 0 && len(v.Value) <= maxText && utf8.ValidString(v.Value)
 	case *syntax.NumberLit:
-		return v.Value, finite(v.Value)
+		if !finite(v.Value) {
+			return nil, false
+		}
+		// Reject floating-point underflow literals (e.g. 1e-999 -> 0) for parity with JSON.
+		if v.Value == 0 && v.Pos >= 0 && v.End <= len(d.src) && v.Pos < v.End {
+			raw := strings.ToLower(d.src[v.Pos:v.End])
+			mantissa, _, _ := strings.Cut(raw, "e")
+			if strings.ContainsAny(mantissa, "123456789") {
+				return nil, false
+			}
+		}
+		return v.Value, true
 	case *syntax.BoolLit:
 		return v.Value, true
 	case *syntax.Ident:
@@ -187,6 +200,7 @@ func (d *document) number(x syntax.Expr, depth int) (float64, bool) {
 	n, isNumber := v.(float64)
 	return n, ok && isNumber
 }
+
 func (d *document) args(exprs []syntax.Expr, depth int) ([]any, bool) {
 	if len(exprs) > 64 {
 		return nil, false
@@ -203,16 +217,31 @@ func (d *document) args(exprs []syntax.Expr, depth int) ([]any, bool) {
 }
 
 var positional = map[string][]string{
-	"Stack": {"children"}, "Row": {"children"},
-	"Text": {"text", "tone"}, "Badge": {"text", "tone"}, "Callout": {"text", "tone"},
-	"Metric": {"label", "value", "unit", "tone", "caption"},
-	"Chart":  {"kind", "categories", "series", "unit", "caption"}, "Series": {"name", "values"},
-	"Table": {"columns", "rows", "caption"}, "Col": {"key", "label", "format"},
+	"Stack":    {"children"},
+	"Row":      {"children"},
+	"Tabs":     {"children"},
+	"Text":     {"text", "tone"},
+	"Badge":    {"text", "tone"},
+	"Callout":  {"text", "tone"},
+	"Metric":   {"label", "value", "unit", "tone", "caption"},
+	"Progress": {"label", "percent", "tone", "caption"},
+	"Chart":    {"kind", "categories", "series", "unit", "caption"},
+	"Series":   {"name", "values"},
+	"Table":    {"columns", "rows", "caption"},
+	"Col":      {"key", "label", "format"},
+	"Choice":   {"id", "label", "options"},
+	"Input":    {"id", "label"},
+	"Number":   {"id", "label", "value"},
+	"Slider":   {"id", "label", "value", "min", "max"},
+	"Toggle":   {"id", "label", "value"},
+	"Options":  {"id", "options"},
+	"Submit":   {"id", "label"},
+	"Opt":      {"label", "value", "description"},
 }
 
 func component(kind string, fields []string, args []any) (any, bool) {
 	out := map[string]any{}
-	if kind != "Col" && kind != "Series" {
+	if kind != "Col" && kind != "Series" && kind != "Opt" {
 		out["type"] = strings.ToLower(kind)
 	}
 	for i, v := range args {

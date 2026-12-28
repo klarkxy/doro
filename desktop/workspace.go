@@ -122,32 +122,36 @@ type row struct {
 	closedText          string
 	card                *cardView
 	cards               map[int]*cardView
+	reconciledText      string
+	form                *formState
 	filter              func(string) string
 }
 
 type sheet struct {
-	id              string
-	title           *ui.Signal[string]
-	win             *window.Window
-	snapshot        *ui.Signal[*snapshot]
-	historical      *ui.Signal[*row]
-	redact          func(string) string
-	backend         console.WindowBackend
-	release         func()
-	model           *ui.Signal[string]
-	modelRevision   *ui.Signal[int]
-	ai              *ui.Signal[bool]
-	alternate       *editor.Buffer
-	otherHistory    []string
-	otherPos        int
-	otherSaved      string
-	project         string
-	cwd             *ui.Signal[string]
-	lastEnd         *agent.TurnEndEvent
-	answerDisplayed bool
-	comment         bool
-	waiting         *ui.Signal[*interaction]
-	stream          *row
+	id               string
+	title            *ui.Signal[string]
+	win              *window.Window
+	snapshot         *ui.Signal[*snapshot]
+	historical       *ui.Signal[*row]
+	redact           func(string) string
+	backend          console.WindowBackend
+	release          func()
+	model            *ui.Signal[string]
+	modelRevision    *ui.Signal[int]
+	ai               *ui.Signal[bool]
+	alternate        *editor.Buffer
+	otherHistory     []string
+	otherPos         int
+	otherSaved       string
+	project          string
+	cwd              *ui.Signal[string]
+	lastEnd          *agent.TurnEndEvent
+	answerDisplayed  bool
+	comment          bool
+	waiting          *ui.Signal[*interaction]
+	forms            map[string]*formState
+	pendingFollowups *ui.Signal[[]string]
+	stream           *row
 	editors         map[*editor.Buffer]*editor.State
 	live            *ui.Signal[bool]
 	list            *ui.ListElement[*row, int]
@@ -175,7 +179,8 @@ func (a *workspace) addSheet() error {
 	name := fmt.Sprintf("窗口 %d", a.next)
 	s := &sheet{id: fmt.Sprint(a.next), title: ui.NewSignal(name), editors: make(map[*editor.Buffer]*editor.State), live: ui.NewSignal(true),
 		model: ui.NewSignal(""), modelRevision: ui.NewSignal(0), ai: ui.NewSignal(false),
-		waiting: ui.NewSignal[*interaction](nil), alternate: editor.NewBuffer(""),
+		waiting: ui.NewSignal[*interaction](nil), forms: map[string]*formState{},
+		pendingFollowups: ui.NewSignalFunc([]string(nil), slices.Equal), alternate: editor.NewBuffer(""),
 		rows: ui.NewSignalFunc([]*row{}, nil), draft: editor.NewBuffer(""),
 		run: ui.NewSignal[*execution](nil), generation: ui.NewSignal(1), ended: ui.NewSignal(false),
 	}
@@ -275,7 +280,9 @@ func (a *workspace) submit(s *sheet) {
 	s.draft.Reset("")
 	// Replace the live prompt with immutable input before starting the worker.
 	rs := s.rows.Peek()
-	s.rows.Set(rs[: len(rs)-1 : len(rs)-1])
+	if len(rs) > 0 && rs[len(rs)-1].kind == "prompt" {
+		s.rows.Set(rs[: len(rs)-1 : len(rs)-1])
+	}
 	if s.ai.Peek() {
 		s.append("question", "user", text)
 	} else {
@@ -394,6 +401,9 @@ func (a *workspace) submit(s *sheet) {
 			}
 			s.snapshot.Set(captured)
 			s.finish(out, err)
+			if !out.Exit {
+				a.flushPendingFollowups(s)
+			}
 		})
 	}()
 }
@@ -641,6 +651,18 @@ func (s *sheet) consume(ev console.WindowEvent) {
 func (s *sheet) beforeBusy(r *row) {
 	rows := s.rows.Peek()
 	if len(rows) > 0 && rows[len(rows)-1].kind == "busy" {
+		tail := rows[len(rows)-1]
+		s.rows.Set(append(rows[:len(rows)-1:len(rows)-1], r, tail))
+	} else {
+		s.rows.Set(append(rows, r))
+	}
+}
+
+// beforeTail keeps trailing active rows (busy indicator or active prompt) at
+// the end when asynchronous show_view or settled form rows arrive.
+func (s *sheet) beforeTail(r *row) {
+	rows := s.rows.Peek()
+	if len(rows) > 0 && (rows[len(rows)-1].kind == "busy" || rows[len(rows)-1].kind == "prompt") {
 		tail := rows[len(rows)-1]
 		s.rows.Set(append(rows[:len(rows)-1:len(rows)-1], r, tail))
 	} else {

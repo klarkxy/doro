@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/host"
-	"github.com/klarkxy/doro/internal/tui"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -46,10 +46,10 @@ type Config struct {
 	// includes HumanActor so `user -> doro -> user.ask` nesting works).
 	ModeOptions mode.Options
 
-	// Renderer optionally shares the active *tui.Renderer (pass the same instance
+	// Renderer optionally shares the active *console.Renderer (pass the same instance
 	// into tui.Config{Renderer: r}) so `session.set({ fold, color })` updates both
 	// terminal screen rendering and Agent context identically.
-	Renderer *tui.Renderer
+	Renderer *console.Renderer
 
 	// Read-only metadata surfaced by `session.status()`.
 	WorkDir           string
@@ -75,12 +75,15 @@ type Config struct {
 	OnSessionReady func(ctx context.Context, sess *mode.Session) error
 }
 
+var nextWindowID atomic.Uint64
+
 // Window coordinates a persistent JS session, its shared PublicRecord, the
 // `session`/`user`/`doro` global objects, comment-only `doro.ask` syntax sugar,
-// and implements tui.WindowBackend.
+// and implements console.WindowBackend.
 type Window struct {
+	id       uint64
 	cfg      Config
-	renderer *tui.Renderer
+	renderer *console.Renderer
 	record   *PublicRecord
 	user     *UserParticipant
 	doro     *DoroParticipant
@@ -106,7 +109,7 @@ type Window struct {
 	submitSeq     atomic.Uint64
 
 	activeMu            sync.RWMutex
-	activeEmit          func(tui.WindowEvent) error
+	activeEmit          func(console.WindowEvent) error
 	activeCancel        context.CancelFunc
 	activeToolCallID    string
 	activeExecDone      <-chan struct{}
@@ -119,7 +122,7 @@ type Window struct {
 	hasLastDoroReply    bool
 }
 
-var _ tui.WindowBackend = (*Window)(nil)
+var _ console.WindowBackend = (*Window)(nil)
 
 // New creates a Window, opens (or attaches via HostBridge to) its underlying
 // *mode.Session with reentrant `user` floor support, and mounts frozen
@@ -142,13 +145,14 @@ func New(cfg Config) (*Window, error) {
 
 	renderer := cfg.Renderer
 	if renderer == nil {
-		renderer = tui.NewRenderer(nil, tui.RenderConfig{
+		renderer = console.NewRenderer(nil, console.RenderConfig{
 			Color:      false,
 			HumanActor: humanActor,
 		})
 	}
 
 	w := &Window{
+		id:           nextWindowID.Add(1),
 		cfg:          cfg,
 		renderer:     renderer,
 		record:       NewPublicRecord(renderer),
@@ -448,8 +452,8 @@ func (w *Window) Doro() *DoroParticipant {
 	return w.doro
 }
 
-// Renderer returns the shared *tui.Renderer.
-func (w *Window) Renderer() *tui.Renderer {
+// Renderer returns the shared *console.Renderer.
+func (w *Window) Renderer() *console.Renderer {
 	return w.renderer
 }
 
@@ -477,7 +481,7 @@ func (w *Window) Close() error {
 	return nil
 }
 
-// HardInterrupt immediately terminates the active *mode.Session VM (tui.WindowBackend).
+// HardInterrupt immediately terminates the active *mode.Session VM (console.WindowBackend).
 // Unless the Window itself was explicitly closed, the next Submit rebuilds a fresh VM
 // (`vm_generation + 1`) so interactive TUI sessions can continue cleanly after Ctrl+C x2.
 func (w *Window) HardInterrupt() error {
@@ -637,7 +641,7 @@ func (w *Window) lastDirectDoroReply() (string, bool) {
 	return w.lastDoroReply, w.hasLastDoroReply
 }
 
-func (w *Window) getActiveEmit() func(tui.WindowEvent) error {
+func (w *Window) getActiveEmit() func(console.WindowEvent) error {
 	w.activeMu.RLock()
 	defer w.activeMu.RUnlock()
 	return w.activeEmit
@@ -894,19 +898,19 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 }
 
 // Submit executes one user turn (JS code or comment-only `doro.ask` sugar) and
-// streams WindowEvents to emit, implementing tui.WindowBackend.
+// streams WindowEvents to emit, implementing console.WindowBackend.
 // Concurrent top-level Submit calls return mode.ErrBusy immediately.
-func (w *Window) Submit(ctx context.Context, req tui.SubmitRequest, emit func(tui.WindowEvent) error) (tui.SubmitOutcome, error) {
+func (w *Window) Submit(ctx context.Context, req console.SubmitRequest, emit func(console.WindowEvent) error) (out console.SubmitOutcome, err error) {
 	if w.Closed() {
-		return tui.SubmitOutcome{SessionClosed: true, Exit: true}, mode.ErrClosed
+		return console.SubmitOutcome{SessionClosed: true, Exit: true}, mode.ErrClosed
 	}
 	if !w.submitMu.TryLock() {
-		return tui.SubmitOutcome{}, mode.ErrBusy
+		return console.SubmitOutcome{}, mode.ErrBusy
 	}
 	defer w.submitMu.Unlock()
 
 	if w.Closed() {
-		return tui.SubmitOutcome{SessionClosed: true, Exit: true}, mode.ErrClosed
+		return console.SubmitOutcome{SessionClosed: true, Exit: true}, mode.ErrClosed
 	}
 
 	actor := strings.TrimSpace(req.Actor)
@@ -914,22 +918,28 @@ func (w *Window) Submit(ctx context.Context, req tui.SubmitRequest, emit func(tu
 		actor = w.user.Name()
 	}
 	classification := req.Classification
-	if classification.Kind == tui.InputEmpty && strings.TrimSpace(req.Code) != "" {
-		classification = tui.ClassifyInput(req.Code)
+	if classification.Kind == console.InputEmpty && strings.TrimSpace(req.Code) != "" {
+		classification = console.ClassifyInput(req.Code)
 	}
-	if classification.Kind == tui.InputEmpty {
-		return tui.SubmitOutcome{}, nil
+	if classification.Kind == console.InputEmpty {
+		return console.SubmitOutcome{}, nil
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	subID := w.submitSeq.Add(1)
+	id := console.SubmissionID{Window: w.id, Number: subID}
+	defer func() {
+		out.Submission = id
+		out.VMGeneration = w.currentVMGeneration()
+	}()
 	var streamedText atomic.Bool
 	wrappedEmit := emit
 	if emit != nil {
-		wrappedEmit = func(ev tui.WindowEvent) error {
-			if ev.Type == tui.EventTextDelta && ev.Text != "" {
+		wrappedEmit = func(ev console.WindowEvent) error {
+			ev.Submission = id
+			if ev.Type == console.EventTextDelta && ev.Text != "" {
 				streamedText.Store(true)
 			}
 			return emit(ev)
@@ -961,29 +971,29 @@ func (w *Window) Submit(ctx context.Context, req tui.SubmitRequest, emit func(tu
 	}()
 
 	// Comment-only input: syntax sugar for `await doro.ask("...")`.
-	if classification.Kind == tui.InputCommentOnly {
+	if classification.Kind == console.InputCommentOnly {
 		// Empty-body comments like `//` or `/**/` are silent no-ops like blank input.
 		if strings.TrimSpace(classification.CommentText) == "" {
-			return tui.SubmitOutcome{}, nil
+			return console.SubmitOutcome{}, nil
 		}
 		if w.doro == nil {
 			w.mu.Lock()
 			firstNotice := !w.noModelNoticed
 			w.noModelNoticed = true
 			w.mu.Unlock()
-			if firstNotice && emit != nil {
-				_ = emit(tui.WindowEvent{
-					Type:       tui.EventSystemNotice,
+			if firstNotice && wrappedEmit != nil {
+				_ = wrappedEmit(console.WindowEvent{
+					Type:       console.EventSystemNotice,
 					FloorDepth: req.FloorDepth,
 					Notice:     "未配置模型，注释不会发给 Agent",
 				})
 			}
-			return tui.SubmitOutcome{}, nil
+			return console.SubmitOutcome{}, nil
 		}
 
 		quoted, err := json.Marshal(classification.CommentText)
 		if err != nil {
-			return tui.SubmitOutcome{}, err
+			return console.SubmitOutcome{}, err
 		}
 		execCode := fmt.Sprintf("await doro.ask(%s)", string(quoted))
 		return w.executeHumanTurn(runCtx, actor, req.FloorDepth, req.Code, execCode, classification.CommentText, true, req.AlreadyEchoed, wrappedEmit, &streamedText)
@@ -1001,19 +1011,19 @@ func (w *Window) executeHumanTurn(
 	commentText string,
 	isCommentOnly bool,
 	alreadyEchoed bool,
-	emit func(tui.WindowEvent) error,
+	emit func(console.WindowEvent) error,
 	streamedText *atomic.Bool,
-) (tui.SubmitOutcome, error) {
+) (console.SubmitOutcome, error) {
 	sess, err := w.ensureLiveSession(ctx)
 	if err != nil {
-		return tui.SubmitOutcome{SessionClosed: true, Exit: w.Closed()}, err
+		return console.SubmitOutcome{SessionClosed: true, Exit: w.Closed()}, err
 	}
 
 	// Emit EventInput before execution so PlainMode and structured consumers
 	// record human input consistently with interactive TTY echo.
 	if emit != nil {
-		_ = emit(tui.WindowEvent{
-			Type:          tui.EventInput,
+		_ = emit(console.WindowEvent{
+			Type:          console.EventInput,
 			Actor:         actor,
 			FloorDepth:    floorDepth,
 			Code:          displayCode,
@@ -1133,8 +1143,8 @@ func (w *Window) executeHumanTurn(
 			if valueBound {
 				turnIdx = int(res.TurnSeq)
 			}
-			_ = emit(tui.WindowEvent{
-				Type:       tui.EventToolCallResult,
+			_ = emit(console.WindowEvent{
+				Type:       console.EventToolCallResult,
 				Actor:      actor,
 				FloorDepth: floorDepth,
 				TurnIndex:  turnIdx,
@@ -1158,8 +1168,8 @@ func (w *Window) executeHumanTurn(
 			BackgroundLogs: true,
 		})
 		if emit != nil {
-			_ = emit(tui.WindowEvent{
-				Type:       tui.EventBackgroundLogs,
+			_ = emit(console.WindowEvent{
+				Type:       console.EventBackgroundLogs,
 				Actor:      actor,
 				FloorDepth: floorDepth,
 				BackgroundLogs: &agent.BackgroundLogsEvent{
@@ -1178,7 +1188,7 @@ func (w *Window) executeHumanTurn(
 	w.activeMu.RUnlock()
 	pending := w.consumePendingAction(sess, subID)
 	exited, exitCode := w.activeTurnExit()
-	outcome := tui.SubmitOutcome{
+	outcome := console.SubmitOutcome{
 		TurnIndex:     int(seq),
 		Exit:          exited,
 		ExitCode:      exitCode,
@@ -1274,11 +1284,13 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		// owning submit and tool together while this borrow is still live.
 		w.activeMu.RLock()
 		cancel, execDone, callID := w.activeCancel, w.activeExecDone, w.activeToolCallID
+		submission := console.SubmissionID{Window: w.id, Number: w.activeSubmitID}
 		w.activeMu.RUnlock()
 		if err := floorCtx.Err(); err != nil {
 			return nil, err
 		}
 		reply, err := u.asker(floorCtx, UserAskRequest{
+			Submission: submission,
 			SessionID:  sid,
 			ToolCallID: callID,
 			FromActor:  fromActor,
@@ -1287,7 +1299,7 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 			Secret:     secret,
 		})
 		if err != nil {
-			if errors.Is(err, tui.ErrInterrupted) {
+			if errors.Is(err, console.ErrInterrupted) {
 				interruptedExec = execDone
 				if cancel != nil {
 					// Stop the outer evaluation first so JS cannot catch the
@@ -1320,8 +1332,8 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		emit := w.getActiveEmit()
 
 		// TUI semantics: comment-only reply -> string; JS expression/script -> live evaluated value!
-		cls := tui.ClassifyInput(reply.RawInput)
-		if cls.Kind == tui.InputCommentOnly {
+		cls := console.ClassifyInput(reply.RawInput)
+		if cls.Kind == console.InputCommentOnly {
 			if reply.CommentText != nil {
 				cls.CommentText = *reply.CommentText
 			}
@@ -1340,8 +1352,8 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 				ValueAvailable: false,
 			})
 			if emit != nil {
-				_ = emit(tui.WindowEvent{
-					Type:          tui.EventInput,
+				_ = emit(console.WindowEvent{
+					Type:          console.EventInput,
 					Actor:         u.Name(),
 					FloorDepth:    depth,
 					Code:          reply.RawInput,
@@ -1351,13 +1363,13 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 			}
 			return cls.CommentText, nil
 		}
-		if cls.Kind == tui.InputEmpty {
+		if cls.Kind == console.InputEmpty {
 			return "", nil
 		}
 
 		if emit != nil {
-			_ = emit(tui.WindowEvent{
-				Type:       tui.EventInput,
+			_ = emit(console.WindowEvent{
+				Type:       console.EventInput,
 				Actor:      u.Name(),
 				FloorDepth: depth,
 				Code:       reply.RawInput,
@@ -1428,8 +1440,8 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 			if valueBound {
 				turnIdx = int(res.TurnSeq)
 			}
-			_ = emit(tui.WindowEvent{
-				Type:       tui.EventToolCallResult,
+			_ = emit(console.WindowEvent{
+				Type:       console.EventToolCallResult,
 				Actor:      u.Name(),
 				FloorDepth: depth,
 				TurnIndex:  turnIdx,
@@ -1469,8 +1481,8 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 				BackgroundLogs: true,
 			})
 			if emit != nil {
-				_ = emit(tui.WindowEvent{
-					Type:       tui.EventBackgroundLogs,
+				_ = emit(console.WindowEvent{
+					Type:       console.EventBackgroundLogs,
 					Actor:      u.Name(),
 					FloorDepth: depth,
 					BackgroundLogs: &agent.BackgroundLogsEvent{

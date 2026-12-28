@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/preset"
@@ -64,7 +65,7 @@ func TestCommentSugarDoroAskAndResultBinding(t *testing.T) {
 	defer win.Close()
 
 	// Turn 1: human defines `seed = 21` (PublicRecord TurnSeq 1, VM TurnSeq 2).
-	out1, err := win.Submit(context.Background(), tui.SubmitRequest{
+	out1, err := win.Submit(context.Background(), console.SubmitRequest{
 		Actor: "user",
 		Code:  "const seed = 21; seed",
 	}, nil)
@@ -73,11 +74,11 @@ func TestCommentSugarDoroAskAndResultBinding(t *testing.T) {
 	}
 
 	// Turn 2: human writes a comment-only instruction -> sugar for `await doro.ask(...)`.
-	var events []tui.WindowEvent
-	out2, err := win.Submit(context.Background(), tui.SubmitRequest{
+	var events []console.WindowEvent
+	out2, err := win.Submit(context.Background(), console.SubmitRequest{
 		Actor: "user",
 		Code:  "// 把 seed 翻倍",
-	}, func(ev tui.WindowEvent) error {
+	}, func(ev console.WindowEvent) error {
 		events = append(events, ev)
 		return nil
 	})
@@ -91,11 +92,11 @@ func TestCommentSugarDoroAskAndResultBinding(t *testing.T) {
 
 	// Verify `_3` holds doro's final answer "42" and human can immediately process it in JS!
 	var finalResult any
-	_, err = win.Submit(context.Background(), tui.SubmitRequest{
+	_, err = win.Submit(context.Background(), console.SubmitRequest{
 		Actor: "user",
 		Code:  "Number(_3) + 8 + doubled",
-	}, func(ev tui.WindowEvent) error {
-		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+	}, func(ev console.WindowEvent) error {
+		if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
 			finalResult = ev.ToolResult.Result
 		}
 		return nil
@@ -159,14 +160,14 @@ func TestNestedUserAskTUIAndUnattendedAndCycle(t *testing.T) {
 
 		var streamedReply strings.Builder
 		var dupUserResult bool
-		out, err := win.Submit(context.Background(), tui.SubmitRequest{
+		out, err := win.Submit(context.Background(), console.SubmitRequest{
 			Actor: "user",
 			Code:  "/* 多行块注释触发 doro.ask */",
-		}, func(ev tui.WindowEvent) error {
-			if ev.Type == tui.EventTextDelta {
+		}, func(ev console.WindowEvent) error {
+			if ev.Type == console.EventTextDelta {
 				streamedReply.WriteString(ev.Text)
 			}
-			if ev.Type == tui.EventToolCallResult && ev.Actor == "user" && ev.FloorDepth == 0 {
+			if ev.Type == console.EventToolCallResult && ev.Actor == "user" && ev.FloorDepth == 0 {
 				dupUserResult = true
 			}
 			return nil
@@ -201,7 +202,7 @@ func TestNestedUserAskTUIAndUnattendedAndCycle(t *testing.T) {
 		defer win.Close()
 
 		var got any
-		_, err = win.Submit(context.Background(), tui.SubmitRequest{
+		_, err = win.Submit(context.Background(), console.SubmitRequest{
 			Actor: "user",
 			Code: `
 				let askErr = '';
@@ -218,8 +219,8 @@ func TestNestedUserAskTUIAndUnattendedAndCycle(t *testing.T) {
 					askErr
 				})
 			`,
-		}, func(ev tui.WindowEvent) error {
-			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+		}, func(ev console.WindowEvent) error {
+			if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
 				got = ev.ToolResult.Result
 			}
 			return nil
@@ -275,11 +276,11 @@ func TestNestedUserAskTUIAndUnattendedAndCycle(t *testing.T) {
 		defer win.Close()
 
 		var streamedReply strings.Builder
-		out, err := win.Submit(context.Background(), tui.SubmitRequest{
+		out, err := win.Submit(context.Background(), console.SubmitRequest{
 			Actor: "user",
 			Code:  "// try asking user in unattended mode",
-		}, func(ev tui.WindowEvent) error {
-			if ev.Type == tui.EventTextDelta {
+		}, func(ev console.WindowEvent) error {
+			if ev.Type == console.EventTextDelta {
 				streamedReply.WriteString(ev.Text)
 			}
 			return nil
@@ -323,7 +324,7 @@ func TestIncrementalFoldedContextAndSessionShowSaveReset(t *testing.T) {
 		},
 	)
 
-	renderer := tui.NewRenderer(nil, tui.RenderConfig{Color: false, ResultFoldLines: 3})
+	renderer := console.NewRenderer(nil, console.RenderConfig{Color: false, ResultFoldLines: 3})
 	workDir := t.TempDir()
 	guard, err := preset.NewPathGuard([]string{workDir}, true, preset.PathGuardConfig{})
 	if err != nil {
@@ -349,7 +350,7 @@ func TestIncrementalFoldedContextAndSessionShowSaveReset(t *testing.T) {
 	defer win.Close()
 
 	// Turn 1: human produces a 6-line string -> folded at 3 lines (`…已折叠 3 行，_1 取全部`).
-	_, err = win.Submit(context.Background(), tui.SubmitRequest{
+	_, err = win.Submit(context.Background(), console.SubmitRequest{
 		Actor: "user",
 		Code:  `const big = Array.from({length: 6}, (_, i) => "L" + (i + 1)).join("\n"); big`,
 	}, nil)
@@ -358,7 +359,7 @@ func TestIncrementalFoldedContextAndSessionShowSaveReset(t *testing.T) {
 	}
 
 	// Ask 1: doro should receive Turn 1 folded identically to screen!
-	_, err = win.Submit(context.Background(), tui.SubmitRequest{
+	_, err = win.Submit(context.Background(), console.SubmitRequest{
 		Actor: "user",
 		Code:  "// 总结一下刚才的输出",
 	}, nil)
@@ -367,7 +368,7 @@ func TestIncrementalFoldedContextAndSessionShowSaveReset(t *testing.T) {
 	}
 
 	// Turn 3: human runs another expression.
-	_, err = win.Submit(context.Background(), tui.SubmitRequest{
+	_, err = win.Submit(context.Background(), console.SubmitRequest{
 		Actor: "user",
 		Code:  `const nextVal = "FRESH_TURN_DATA"; nextVal`,
 	}, nil)
@@ -376,7 +377,7 @@ func TestIncrementalFoldedContextAndSessionShowSaveReset(t *testing.T) {
 	}
 
 	// Ask 2: doro should receive ONLY Turn 3 (incremental append-only, NOT Turn 1 again!).
-	_, err = win.Submit(context.Background(), tui.SubmitRequest{
+	_, err = win.Submit(context.Background(), console.SubmitRequest{
 		Actor: "user",
 		Code:  "// 看新数据",
 	}, nil)
@@ -406,11 +407,11 @@ func TestIncrementalFoldedContextAndSessionShowSaveReset(t *testing.T) {
 
 	// Verify `session.show(1)` returns the full unfolded result including L6!
 	var showRes any
-	_, err = win.Submit(context.Background(), tui.SubmitRequest{
+	_, err = win.Submit(context.Background(), console.SubmitRequest{
 		Actor: "user",
 		Code:  "session.show(1)",
-	}, func(ev tui.WindowEvent) error {
-		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+	}, func(ev console.WindowEvent) error {
+		if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
 			showRes = ev.ToolResult.Result
 		}
 		return nil
@@ -424,7 +425,7 @@ func TestIncrementalFoldedContextAndSessionShowSaveReset(t *testing.T) {
 	}
 
 	// Verify `session.save("exported.js")` writes full unfolded commented JS!
-	_, err = win.Submit(context.Background(), tui.SubmitRequest{
+	_, err = win.Submit(context.Background(), console.SubmitRequest{
 		Actor: "user",
 		Code:  `await session.save("exported.js")`,
 	}, nil)
@@ -442,11 +443,11 @@ func TestIncrementalFoldedContextAndSessionShowSaveReset(t *testing.T) {
 
 	// Verify `doro.set({ model: "model-b" })`, `doro.compact()`, `doro.forget()`, and `session.set({ fold: 10 })`.
 	var ctrlRes any
-	_, err = win.Submit(context.Background(), tui.SubmitRequest{
+	_, err = win.Submit(context.Background(), console.SubmitRequest{
 		Actor: "user",
 		Code:  `({ m: doro.set({ model: 'model-b' }), c: doro.compact(), f: doro.forget(), s: session.set({ fold: 10 }), st: session.status() })`,
-	}, func(ev tui.WindowEvent) error {
-		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+	}, func(ev console.WindowEvent) error {
+		if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
 			ctrlRes = ev.ToolResult.Result
 		}
 		return nil
@@ -471,7 +472,7 @@ func TestIncrementalFoldedContextAndSessionShowSaveReset(t *testing.T) {
 	beforeLen := win.Record().Len()
 	beforeID := beforeStatus["session_id"].(string)
 
-	_, err = win.Submit(context.Background(), tui.SubmitRequest{
+	_, err = win.Submit(context.Background(), console.SubmitRequest{
 		Actor: "user",
 		Code:  `await session.reset()`,
 	}, nil)
@@ -489,11 +490,11 @@ func TestIncrementalFoldedContextAndSessionShowSaveReset(t *testing.T) {
 		t.Fatalf("expected same session_id=%q and vm_generation=2 after reset, got: %+v", beforeID, afterStatus)
 	}
 	var afterReset any
-	_, err = win.Submit(context.Background(), tui.SubmitRequest{
+	_, err = win.Submit(context.Background(), console.SubmitRequest{
 		Actor: "user",
 		Code:  `typeof nextVal`,
-	}, func(ev tui.WindowEvent) error {
-		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+	}, func(ev console.WindowEvent) error {
+		if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
 			afterReset = ev.ToolResult.Result
 		}
 		return nil
@@ -533,7 +534,7 @@ func TestPrivilegeEscalationRejected(t *testing.T) {
 
 	// JS-level checks: every privilege escalation call must throw.
 	var results any
-	_, err = win.Submit(context.Background(), tui.SubmitRequest{
+	_, err = win.Submit(context.Background(), console.SubmitRequest{
 		Actor: "user",
 		Code: `
 			const calls = [
@@ -550,8 +551,8 @@ func TestPrivilegeEscalationRejected(t *testing.T) {
 				try { fn(); return 'ALLOWED'; } catch (e) { return 'DENIED:' + e.message; }
 			})
 		`,
-	}, func(ev tui.WindowEvent) error {
-		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+	}, func(ev console.WindowEvent) error {
+		if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
 			results = ev.ToolResult.Result
 		}
 		return nil
@@ -576,19 +577,19 @@ func TestPureREPLModeNoModelCommentNoticeOnce(t *testing.T) {
 	defer win.Close()
 
 	var notices []string
-	emit := func(ev tui.WindowEvent) error {
-		if ev.Type == tui.EventSystemNotice {
+	emit := func(ev console.WindowEvent) error {
+		if ev.Type == console.EventSystemNotice {
 			notices = append(notices, ev.Notice)
 		}
 		return nil
 	}
 
 	// First comment-only input emits one-time notice "未配置模型...".
-	if _, err := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: "// 帮我看看"}, emit); err != nil {
+	if _, err := win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: "// 帮我看看"}, emit); err != nil {
 		t.Fatalf("first comment err: %v", err)
 	}
 	// Second comment-only input is a silent no-op.
-	if _, err := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: "/* 第二条注释 */"}, emit); err != nil {
+	if _, err := win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: "/* 第二条注释 */"}, emit); err != nil {
 		t.Fatalf("second comment err: %v", err)
 	}
 	if len(notices) != 1 || !strings.Contains(notices[0], "未配置模型") {
@@ -597,8 +598,8 @@ func TestPureREPLModeNoModelCommentNoticeOnce(t *testing.T) {
 
 	// `typeof doro` is "undefined" when no model is configured.
 	var got any
-	_, err = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: "typeof doro"}, func(ev tui.WindowEvent) error {
-		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+	_, err = win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: "typeof doro"}, func(ev console.WindowEvent) error {
+		if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
 			got = ev.ToolResult.Result
 		}
 		return nil
@@ -662,7 +663,7 @@ func TestWindowHostSessionControlAndTUIRunIntegration(t *testing.T) {
 	}
 
 	var outBuf, errBuf bytes.Buffer
-	sharedRenderer := tui.NewRenderer(&outBuf, tui.RenderConfig{Color: false, ResultFoldLines: 10})
+	sharedRenderer := console.NewRenderer(&outBuf, console.RenderConfig{Color: false, ResultFoldLines: 10})
 	win, err := New(Config{
 		Renderer:           sharedRenderer,
 		HostBridge:         bridge,
@@ -696,10 +697,10 @@ func TestWindowHostSessionControlAndTUIRunIntegration(t *testing.T) {
 	}
 
 	// Verify HostSessionControl reset replaces the exact same VM (vm_generation increments).
-	if _, err := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: "const liveVar = 99; liveVar"}, nil); err != nil {
+	if _, err := win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: "const liveVar = 99; liveVar"}, nil); err != nil {
 		t.Fatalf("define liveVar: %v", err)
 	}
-	if _, err := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: "await session.reset()"}, nil); err != nil {
+	if _, err := win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: "await session.reset()"}, nil); err != nil {
 		t.Fatalf("host session.reset: %v", err)
 	}
 	st, err := win.sessionStatus()
@@ -707,8 +708,8 @@ func TestWindowHostSessionControlAndTUIRunIntegration(t *testing.T) {
 		t.Fatalf("expected vm_generation=2 after host reset, got st=%+v err=%v", st, err)
 	}
 	var afterHostReset any
-	_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: "typeof liveVar"}, func(ev tui.WindowEvent) error {
-		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+	_, _ = win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: "typeof liveVar"}, func(ev console.WindowEvent) error {
+		if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
 			afterHostReset = ev.ToolResult.Result
 		}
 		return nil
@@ -733,7 +734,7 @@ func TestWindowHostSessionControlAndTUIRunIntegration(t *testing.T) {
 	// Verify real end-to-end host.Manager.Archive -> Acquire -> session.restore()
 	// captures true `is_const`, handles >64 KiB bindings (no MaxResultBytes loss),
 	// and restores user-defined top-level bindings directly into the new live VM!
-	if _, err := win.Submit(context.Background(), tui.SubmitRequest{
+	if _, err := win.Submit(context.Background(), console.SubmitRequest{
 		Actor: "user",
 		Code:  `const savedNum = 42; let savedObj = { ok: true }; const hugeSaved = "H".repeat(80000);`,
 	}, nil); err != nil {
@@ -746,11 +747,11 @@ func TestWindowHostSessionControlAndTUIRunIntegration(t *testing.T) {
 		t.Fatalf("mgr.Acquire after archive: %v", err)
 	}
 	var restoredVal any
-	_, err = win.Submit(context.Background(), tui.SubmitRequest{
+	_, err = win.Submit(context.Background(), console.SubmitRequest{
 		Actor: "user",
 		Code:  `const arch = await session.archive(); const rep = await session.restore(["savedNum", "savedObj", "hugeSaved"]); const constBinding = (arch.bindings || []).find(b => b.name === "savedNum"); const letBinding = (arch.bindings || []).find(b => b.name === "savedObj"); ({ restored: rep.restored, sum: savedNum + 8, ok: savedObj.ok, hugeLen: hugeSaved.length, numConst: !!(constBinding && constBinding.is_const), objConst: !!(letBinding && letBinding.is_const) })`,
-	}, func(ev tui.WindowEvent) error {
-		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+	}, func(ev console.WindowEvent) error {
+		if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
 			restoredVal = ev.ToolResult.Result
 		}
 		return nil
@@ -767,7 +768,7 @@ func TestWindowHostSessionControlAndTUIRunIntegration(t *testing.T) {
 	// Verify exit(7) under HostBridge detaches win1 without closing/deleting the Host
 	// logical session (SessionClosed=false), calling win.Close() on the exited win1
 	// does NOT kill win2's live VM, and concurrent second attach while win2 is open fails!
-	outExit, err := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `exit(7)`}, nil)
+	outExit, err := win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: `exit(7)`}, nil)
 	if err != nil || !outExit.Exit || outExit.ExitCode != 7 || outExit.SessionClosed {
 		t.Fatalf("HostBridge exit(7) failed: out=%+v err=%v", outExit, err)
 	}
@@ -806,11 +807,11 @@ func TestWindowHostSessionControlAndTUIRunIntegration(t *testing.T) {
 	}
 
 	var reattachVal any
-	_, err = win2.Submit(context.Background(), tui.SubmitRequest{
+	_, err = win2.Submit(context.Background(), console.SubmitRequest{
 		Actor: "user",
 		Code:  `({ num: savedNum, state: session.status().state, userName: user.name })`,
-	}, func(ev tui.WindowEvent) error {
-		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+	}, func(ev console.WindowEvent) error {
+		if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
 			reattachVal = ev.ToolResult.Result
 		}
 		return nil
@@ -863,8 +864,8 @@ func TestAskCycleRejectionSecretUnsupportedAndFrozenGlobals(t *testing.T) {
 
 	// Verify cycle error message matches mode.ErrAskCycle.
 	var cycleOut any
-	_, err = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `await doro.ask("check cycle")`}, func(ev tui.WindowEvent) error {
-		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil && ev.Actor == "user" {
+	_, err = win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: `await doro.ask("check cycle")`}, func(ev console.WindowEvent) error {
+		if ev.Type == console.EventToolCallResult && ev.ToolResult != nil && ev.Actor == "user" {
 			cycleOut = ev.ToolResult.Result
 		}
 		return nil
@@ -895,11 +896,11 @@ func TestAskCycleRejectionSecretUnsupportedAndFrozenGlobals(t *testing.T) {
 			return llm.Response{Content: tr, StopReason: llm.StopReasonEndTurn}, nil
 		},
 	)
-	var emittedAskEvents []tui.WindowEvent
+	var emittedAskEvents []console.WindowEvent
 	winSec, err := New(Config{
 		Agent: &DoroConfig{Client: secretMock, Model: "m1"},
 		UserAsker: JSONEventUserAsker(
-			func(ev tui.WindowEvent) error {
+			func(ev console.WindowEvent) error {
 				emittedAskEvents = append(emittedAskEvents, ev)
 				return nil
 			},
@@ -914,8 +915,8 @@ func TestAskCycleRejectionSecretUnsupportedAndFrozenGlobals(t *testing.T) {
 	defer winSec.Close()
 
 	var secOut any
-	_, err = winSec.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `await doro.ask("need secret")`}, func(ev tui.WindowEvent) error {
-		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil && ev.Actor == "user" {
+	_, err = winSec.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: `await doro.ask("need secret")`}, func(ev console.WindowEvent) error {
+		if ev.Type == console.EventToolCallResult && ev.ToolResult != nil && ev.Actor == "user" {
 			secOut = ev.ToolResult.Result
 		}
 		return nil
@@ -932,11 +933,11 @@ func TestAskCycleRejectionSecretUnsupportedAndFrozenGlobals(t *testing.T) {
 
 	// Verify frozen globals, snake_case status fields, and zero-value numeric fields present in doro.status().
 	var meta any
-	_, err = win.Submit(context.Background(), tui.SubmitRequest{
+	_, err = win.Submit(context.Background(), console.SubmitRequest{
 		Actor: "user",
 		Code:  `({ frozen: Object.isFrozen(session) && Object.isFrozen(user) && Object.isFrozen(doro), doroStatus: doro.status(), userKind: user.status().kind, sessPresets: session.status().presets, hasSave: typeof session.save })`,
-	}, func(ev tui.WindowEvent) error {
-		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+	}, func(ev console.WindowEvent) error {
+		if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
 			meta = ev.ToolResult.Result
 		}
 		return nil
@@ -974,7 +975,7 @@ func TestMargoRegressionFixes(t *testing.T) {
 		defer win.Close()
 
 		var res any
-		_, err = win.Submit(context.Background(), tui.SubmitRequest{
+		_, err = win.Submit(context.Background(), console.SubmitRequest{
 			Actor: "user",
 			Code: `
 				const results = {};
@@ -993,8 +994,8 @@ func TestMargoRegressionFixes(t *testing.T) {
 				}
 				results
 			`,
-		}, func(ev tui.WindowEvent) error {
-			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+		}, func(ev console.WindowEvent) error {
+			if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
 				res = ev.ToolResult.Result
 			}
 			return nil
@@ -1048,13 +1049,13 @@ func TestMargoRegressionFixes(t *testing.T) {
 		}
 		defer win.Close()
 
-		if _, err := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: "// forget yourself"}, nil); err != nil {
+		if _, err := win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: "// forget yourself"}, nil); err != nil {
 			t.Fatalf("ask 1: %v", err)
 		}
 		if win.Doro().Status().ContextMessages != 0 {
 			t.Fatalf("expected 0 history messages after mid-ask doro.forget(), got %d", win.Doro().Status().ContextMessages)
 		}
-		if _, err := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: "// fresh ask"}, nil); err != nil {
+		if _, err := win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: "// fresh ask"}, nil); err != nil {
 			t.Fatalf("ask 2: %v", err)
 		}
 		if secondAskHistoryLen != 1 {
@@ -1081,8 +1082,8 @@ func TestMargoRegressionFixes(t *testing.T) {
 		defer win.Close()
 
 		var gotErr bool
-		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: "// partial fail"}, func(ev tui.WindowEvent) error {
-			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil && ev.Actor == "user" {
+		_, _ = win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: "// partial fail"}, func(ev console.WindowEvent) error {
+			if ev.Type == console.EventToolCallResult && ev.ToolResult != nil && ev.Actor == "user" {
 				gotErr = ev.ToolResult.IsError
 			}
 			return nil
@@ -1129,18 +1130,18 @@ func TestMargoRegressionFixes(t *testing.T) {
 
 		// Setup sharedObj + a multi-statement >64KiB expression (triggers Preview)
 		// and verify native `_<VMSeq>` retains the full live 70,000-byte string!
-		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `const sharedObj = { tag: "live" };`}, nil)
+		_, _ = win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: `const sharedObj = { tag: "live" };`}, nil)
 		var bigVMIdx int
-		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `const bigMulti = "Z".repeat(70000); bigMulti`}, func(ev tui.WindowEvent) error {
-			if ev.Type == tui.EventToolCallResult && ev.TurnIndex > 0 {
+		_, _ = win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: `const bigMulti = "Z".repeat(70000); bigMulti`}, func(ev console.WindowEvent) error {
+			if ev.Type == console.EventToolCallResult && ev.TurnIndex > 0 {
 				bigVMIdx = ev.TurnIndex
 			}
 			return nil
 		})
 
 		var previewCheck any
-		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: fmt.Sprintf("_%d.length", bigVMIdx)}, func(ev tui.WindowEvent) error {
-			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+		_, _ = win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: fmt.Sprintf("_%d.length", bigVMIdx)}, func(ev console.WindowEvent) error {
+			if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
 				previewCheck = ev.ToolResult.Result
 			}
 			return nil
@@ -1150,11 +1151,11 @@ func TestMargoRegressionFixes(t *testing.T) {
 		}
 
 		// User assigns `_ = 123`; subsequent turns must NOT overwrite `_`.
-		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `_ = 123`}, nil)
-		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `999`}, nil)
+		_, _ = win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: `_ = 123`}, nil)
+		_, _ = win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: `999`}, nil)
 		var underVal any
-		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `_`}, func(ev tui.WindowEvent) error {
-			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+		_, _ = win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: `_`}, func(ev console.WindowEvent) error {
+			if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
 				underVal = ev.ToolResult.Result
 			}
 			return nil
@@ -1165,8 +1166,8 @@ func TestMargoRegressionFixes(t *testing.T) {
 
 		// Verify live object reference, Map, real JS undefined, and 70000-byte string across user.ask!
 		var liveStream strings.Builder
-		liveSubmit, err := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `// check live ask`}, func(ev tui.WindowEvent) error {
-			if ev.Type == tui.EventTextDelta {
+		liveSubmit, err := win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: `// check live ask`}, func(ev console.WindowEvent) error {
+			if ev.Type == console.EventTextDelta {
 				liveStream.WriteString(ev.Text)
 			}
 			return nil
@@ -1201,7 +1202,7 @@ func TestMargoRegressionFixes(t *testing.T) {
 		win, err := New(Config{
 			Agent: &DoroConfig{Client: mock, Model: "m1"},
 			UserAsker: TUIUserAsker(func(_ context.Context, _ int, _ string, _ bool) (string, error) {
-				return "", tui.ErrInterrupted
+				return "", console.ErrInterrupted
 			}),
 		})
 		if err != nil {
@@ -1210,8 +1211,8 @@ func TestMargoRegressionFixes(t *testing.T) {
 		defer win.Close()
 
 		var status string
-		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `// ask me`}, func(ev tui.WindowEvent) error {
-			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil && ev.Actor == "user" {
+		_, _ = win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: `// ask me`}, func(ev console.WindowEvent) error {
+			if ev.Type == console.EventToolCallResult && ev.ToolResult != nil && ev.Actor == "user" {
 				status = ev.ToolResult.Status
 			}
 			return nil
@@ -1220,8 +1221,8 @@ func TestMargoRegressionFixes(t *testing.T) {
 			t.Fatalf("expected interrupted/canceled status on nested Ctrl+C, got %q", status)
 		}
 		var swallowed any
-		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `typeof globalThis.swallowedCtrlC`}, func(ev tui.WindowEvent) error {
-			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+		_, _ = win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: `typeof globalThis.swallowedCtrlC`}, func(ev console.WindowEvent) error {
+			if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
 				swallowed = ev.ToolResult.Result
 			}
 			return nil
@@ -1238,14 +1239,14 @@ func TestMargoRegressionFixes(t *testing.T) {
 		}
 		defer win.Close()
 
-		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `const beforeHard = 77; beforeHard`}, nil)
+		_, _ = win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: `const beforeHard = 77; beforeHard`}, nil)
 		if err := win.HardInterrupt(); err != nil {
 			t.Fatalf("HardInterrupt: %v", err)
 		}
 		// Next turn must rebuild a fresh VM (`vm_generation == 2`) cleanly rather than failing permanently.
 		var got any
-		_, err = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `({ prev: typeof beforeHard, gen: session.status().vm_generation })`}, func(ev tui.WindowEvent) error {
-			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+		_, err = win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: `({ prev: typeof beforeHard, gen: session.status().vm_generation })`}, func(ev console.WindowEvent) error {
+			if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
 				got = ev.ToolResult.Result
 			}
 			return nil
@@ -1259,11 +1260,11 @@ func TestMargoRegressionFixes(t *testing.T) {
 		}
 
 		// Explicit session.close() sets Exit:true and subsequent Submit returns Exit:true + ErrClosed.
-		outClose, err := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `await session.close()`}, nil)
+		outClose, err := win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: `await session.close()`}, nil)
 		if err != nil || !outClose.Exit || !outClose.SessionClosed {
 			t.Fatalf("expected Exit=true SessionClosed=true from session.close(), got %+v err=%v", outClose, err)
 		}
-		outAfter, errAfter := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `1 + 1`}, nil)
+		outAfter, errAfter := win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: `1 + 1`}, nil)
 		if !errors.Is(errAfter, mode.ErrClosed) || !outAfter.Exit {
 			t.Fatalf("expected ErrClosed + Exit=true after close, got %+v err=%v", outAfter, errAfter)
 		}
@@ -1290,7 +1291,7 @@ func TestMargoRegressionFixes(t *testing.T) {
 		}
 		// Empty-body comment (`//` / `/**/`) is a silent no-op.
 		before := winStrict.Record().Len()
-		if _, err := winStrict.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: "//   "}, nil); err != nil {
+		if _, err := winStrict.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: "//   "}, nil); err != nil {
 			t.Fatalf("empty comment err: %v", err)
 		}
 		if winStrict.Record().Len() != before {
@@ -1339,8 +1340,8 @@ func TestMargoRegressionFixes(t *testing.T) {
 			t.Fatalf("window.New(dedup): %v", err)
 		}
 		defer winDedup.Close()
-		_, _ = winDedup.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `await doro.ask("EXPLICIT_FIRST_Q")`}, nil)
-		_, _ = winDedup.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `await doro.ask("EXPLICIT_SECOND_Q")`}, nil)
+		_, _ = winDedup.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: `await doro.ask("EXPLICIT_FIRST_Q")`}, nil)
+		_, _ = winDedup.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: `await doro.ask("EXPLICIT_SECOND_Q")`}, nil)
 		if len(explicitPrompts) != 2 {
 			t.Fatalf("expected 2 prompts, got %d", len(explicitPrompts))
 		}
@@ -1380,8 +1381,8 @@ func TestMargoRegressionFixes(t *testing.T) {
 		defer win.Close()
 
 		var streamedReply strings.Builder
-		out, err := win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: "// trigger bad reply"}, func(ev tui.WindowEvent) error {
-			if ev.Type == tui.EventTextDelta {
+		out, err := win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: "// trigger bad reply"}, func(ev console.WindowEvent) error {
+			if ev.Type == console.EventTextDelta {
 				streamedReply.WriteString(ev.Text)
 			}
 			return nil
@@ -1429,10 +1430,10 @@ func TestMargoRegressionFixes(t *testing.T) {
 		defer win.Close()
 
 		// 1. User declares `const _ = 55`: subsequent single expressions must NOT throw TypeError!
-		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `const _ = 55;`}, nil)
+		_, _ = win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: `const _ = 55;`}, nil)
 		var v1 any
-		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `1 + 2`}, func(ev tui.WindowEvent) error {
-			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+		_, _ = win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: `1 + 2`}, func(ev console.WindowEvent) error {
+			if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
 				if ev.ToolResult.IsError {
 					t.Errorf("unexpected error after const _: %+v", ev.ToolResult.Error)
 				}
@@ -1444,8 +1445,8 @@ func TestMargoRegressionFixes(t *testing.T) {
 			t.Fatalf("1 + 2 after const _ = %#v, want 3", v1)
 		}
 		var underVal any
-		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `_`}, func(ev tui.WindowEvent) error {
-			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+		_, _ = win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: `_`}, func(ev console.WindowEvent) error {
+			if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
 				underVal = ev.ToolResult.Result
 			}
 			return nil
@@ -1456,8 +1457,8 @@ func TestMargoRegressionFixes(t *testing.T) {
 
 		// 2. Leading block comment before declaration and regex with `//` execute cleanly.
 		var reVal any
-		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `/* c */ const rx = /a\/\/b/; rx.test("a//b")`}, func(ev tui.WindowEvent) error {
-			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+		_, _ = win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: `/* c */ const rx = /a\/\/b/; rx.test("a//b")`}, func(ev console.WindowEvent) error {
+			if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
 				reVal = ev.ToolResult.Result
 			}
 			return nil
@@ -1500,8 +1501,8 @@ func TestMargoRegressionFixes(t *testing.T) {
 		defer win.Close()
 
 		var isErr bool
-		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: "// exceed max steps"}, func(ev tui.WindowEvent) error {
-			if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil && ev.Actor == "user" {
+		_, _ = win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: "// exceed max steps"}, func(ev console.WindowEvent) error {
+			if ev.Type == console.EventToolCallResult && ev.ToolResult != nil && ev.Actor == "user" {
 				isErr = ev.ToolResult.IsError
 			}
 			return nil
@@ -1530,7 +1531,7 @@ func TestMargoRegressionFixes(t *testing.T) {
 		}
 
 		// Also verify injected colored Renderer respects NO_COLOR=1 and stays locked off even after session.set({ color: true }).
-		r := tui.NewRenderer(nil, tui.RenderConfig{Color: true})
+		r := console.NewRenderer(nil, console.RenderConfig{Color: true})
 		ui := tui.New(tui.Config{
 			Renderer:  r,
 			LookupEnv: func(k string) (string, bool) { return "1", k == "NO_COLOR" },
@@ -1574,8 +1575,8 @@ func TestMargoRegressionFixes(t *testing.T) {
 		}
 		defer win.Close()
 
-		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `1 + 1`}, nil)
-		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `// check`}, nil)
+		_, _ = win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: `1 + 1`}, nil)
+		_, _ = win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: `// check`}, nil)
 		hist := win.Record().History(0)
 		seen := make(map[int64]bool)
 		for i, h := range hist {
@@ -1597,7 +1598,7 @@ func TestMargoRegressionFixes(t *testing.T) {
 		}
 
 		// 3. Un-awaited session.reset() schedules synchronously before turn ends.
-		_, _ = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: `const tempBeforeSyncReset = 1; session.reset();`}, nil)
+		_, _ = win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: `const tempBeforeSyncReset = 1; session.reset();`}, nil)
 		st, _ := win.sessionStatus()
 		if st["vm_generation"] != 2 {
 			t.Fatalf("un-awaited session.reset() did not increment vm_generation: %+v", st)
@@ -1711,8 +1712,8 @@ func TestNestedDoroAsk_PendingResetSuppressesTurnRefHint(t *testing.T) {
 	defer win.Close()
 
 	var toolEv *agent.ToolCallResultEvent
-	_, err = win.Submit(context.Background(), tui.SubmitRequest{Actor: "user", Code: "// run reset"}, func(ev tui.WindowEvent) error {
-		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil && ev.ToolResult.CallID == "nested-reset" {
+	_, err = win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: "// run reset"}, func(ev console.WindowEvent) error {
+		if ev.Type == console.EventToolCallResult && ev.ToolResult != nil && ev.ToolResult.CallID == "nested-reset" {
 			cp := *ev.ToolResult
 			toolEv = &cp
 		}
@@ -1763,15 +1764,15 @@ func TestCommentOnlyDoroAsk_SuppressesDuplicateResultAndEmitsErrors(t *testing.T
 	// 1. Successful comment-only ask must render the final answer ONCE in both TUI and Plain consumers,
 	//    while still recording the result in PublicRecord and binding `_` in the VM.
 	var tuiBuf, plainOut, plainErr bytes.Buffer
-	tuiCons := tui.NewTUIConsumer(tui.NewRenderer(&tuiBuf, tui.RenderConfig{Color: false}))
-	plainCons := tui.NewPlainConsumer(&plainOut, &plainErr, tui.RenderConfig{Color: false})
+	tuiCons := tui.NewTUIConsumer(console.NewRenderer(&tuiBuf, console.RenderConfig{Color: false}))
+	plainCons := tui.NewPlainConsumer(&plainOut, &plainErr, console.RenderConfig{Color: false})
 
 	var outerResultEvents int
-	out1, err := win.Submit(context.Background(), tui.SubmitRequest{
+	out1, err := win.Submit(context.Background(), console.SubmitRequest{
 		Actor: "user",
 		Code:  "// tell me the answer",
-	}, func(ev tui.WindowEvent) error {
-		if ev.Type == tui.EventToolCallResult && ev.Actor == "user" && ev.FloorDepth == 0 {
+	}, func(ev console.WindowEvent) error {
+		if ev.Type == console.EventToolCallResult && ev.Actor == "user" && ev.FloorDepth == 0 {
 			outerResultEvents++
 		}
 		_ = tuiCons.Consume(ev)
@@ -1797,11 +1798,11 @@ func TestCommentOnlyDoroAsk_SuppressesDuplicateResultAndEmitsErrors(t *testing.T
 	}
 
 	var underscoreVal any
-	if _, err := win.Submit(context.Background(), tui.SubmitRequest{
+	if _, err := win.Submit(context.Background(), console.SubmitRequest{
 		Actor: "user",
 		Code:  "_",
-	}, func(ev tui.WindowEvent) error {
-		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+	}, func(ev console.WindowEvent) error {
+		if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
 			underscoreVal = ev.ToolResult.Result
 		}
 		return nil
@@ -1815,11 +1816,11 @@ func TestCommentOnlyDoroAsk_SuppressesDuplicateResultAndEmitsErrors(t *testing.T
 	// 2. Failing comment-only ask MUST still emit EventToolCallResult with error details.
 	var sawErrorEvent bool
 	var errMsg string
-	if _, err := win.Submit(context.Background(), tui.SubmitRequest{
+	if _, err := win.Submit(context.Background(), console.SubmitRequest{
 		Actor: "user",
 		Code:  "// trigger error",
-	}, func(ev tui.WindowEvent) error {
-		if ev.Type == tui.EventToolCallResult && ev.Actor == "user" && ev.FloorDepth == 0 && ev.ToolResult != nil {
+	}, func(ev console.WindowEvent) error {
+		if ev.Type == console.EventToolCallResult && ev.Actor == "user" && ev.FloorDepth == 0 && ev.ToolResult != nil {
 			sawErrorEvent = ev.ToolResult.IsError
 			if ev.ToolResult.Error != nil {
 				errMsg = ev.ToolResult.Error.Message
@@ -1835,11 +1836,11 @@ func TestCommentOnlyDoroAsk_SuppressesDuplicateResultAndEmitsErrors(t *testing.T
 
 	// 3. Explicit JS `await doro.ask(...)` (non-comment-only) still emits EventToolCallResult.
 	var explicitVal any
-	if _, err := win.Submit(context.Background(), tui.SubmitRequest{
+	if _, err := win.Submit(context.Background(), console.SubmitRequest{
 		Actor: "user",
 		Code:  `await doro.ask("explicit call")`,
-	}, func(ev tui.WindowEvent) error {
-		if ev.Type == tui.EventToolCallResult && ev.Actor == "user" && ev.FloorDepth == 0 && ev.ToolResult != nil && ev.ToolResult.HasResult {
+	}, func(ev console.WindowEvent) error {
+		if ev.Type == console.EventToolCallResult && ev.Actor == "user" && ev.FloorDepth == 0 && ev.ToolResult != nil && ev.ToolResult.HasResult {
 			explicitVal = ev.ToolResult.Result
 		}
 		return nil
@@ -2010,7 +2011,7 @@ func TestHostBridgeRestoreSlotsPreservesConstMutability(t *testing.T) {
 	}
 	defer win.Close()
 
-	if _, err := win.Submit(ctx, tui.SubmitRequest{
+	if _, err := win.Submit(ctx, console.SubmitRequest{
 		Actor: "user",
 		Code:  `const fixedVal = 42; let mutableVal = 10; ({ fixedVal, mutableVal })`,
 	}, nil); err != nil {
@@ -2023,7 +2024,7 @@ func TestHostBridgeRestoreSlotsPreservesConstMutability(t *testing.T) {
 	if _, err := mgr.Acquire(ctx, key, host.AcquireOptions{}); err != nil {
 		t.Fatalf("mgr.Acquire after archive: %v", err)
 	}
-	if _, err := win.Submit(ctx, tui.SubmitRequest{
+	if _, err := win.Submit(ctx, console.SubmitRequest{
 		Actor: "user",
 		Code:  `await session.restore(["fixedVal", "mutableVal"])`,
 	}, nil); err != nil {
@@ -2031,7 +2032,7 @@ func TestHostBridgeRestoreSlotsPreservesConstMutability(t *testing.T) {
 	}
 
 	var got map[string]any
-	if _, err := win.Submit(ctx, tui.SubmitRequest{
+	if _, err := win.Submit(ctx, console.SubmitRequest{
 		Actor: "user",
 		Code: `
 let constReassignErr = "";
@@ -2043,8 +2044,8 @@ try {
 mutableVal = 20;
 ({ fixedVal, mutableVal, constReassignErr })
 `,
-	}, func(ev tui.WindowEvent) error {
-		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+	}, func(ev console.WindowEvent) error {
+		if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
 			if m, ok := ev.ToolResult.Result.(map[string]any); ok {
 				got = m
 			}

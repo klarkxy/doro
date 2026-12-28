@@ -12,8 +12,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/preset"
-	"github.com/klarkxy/doro/internal/tui"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -297,7 +297,7 @@ func (w *Window) sessionShow(turnNum int64) (map[string]any, error) {
 
 	var renderedParts []string
 	if t.Code != "" || t.HasResult {
-		showBody := w.renderer.RenderShow(int(t.TurnSeq), t.Actor, t.Code, t.HasResult, t.Result, tui.ResultRenderOptions{
+		showBody := w.renderer.RenderShow(int(t.TurnSeq), t.Actor, t.Code, t.HasResult, t.Result, console.ResultRenderOptions{
 			FloorDepth:  0,
 			TurnIndex:   int(t.TurnSeq),
 			IsUndefined: t.IsUndefined,
@@ -307,20 +307,20 @@ func (w *Window) sessionShow(turnNum int64) (map[string]any, error) {
 			Unfolded:    true,
 		})
 		if showBody != "" {
-			renderedParts = append(renderedParts, tui.StripANSI(showBody))
+			renderedParts = append(renderedParts, console.StripANSI(showBody))
 		}
 	}
 	if len(t.Logs) > 0 || t.LogsTruncated || t.LogsDropped > 0 {
-		logs := tui.StripANSI(w.renderer.RenderLogs(0, t.Logs, t.LogsTruncated, t.LogsDropped, t.BackgroundLogs))
+		logs := console.StripANSI(w.renderer.RenderLogs(0, t.Logs, t.LogsTruncated, t.LogsDropped, t.BackgroundLogs))
 		if logs != "" {
 			renderedParts = append(renderedParts, logs)
 		}
 	}
 	if notice := t.BackgroundNotice(); notice != "" {
-		renderedParts = append(renderedParts, tui.StripANSI(w.renderer.RenderSystemNotice(0, notice)))
+		renderedParts = append(renderedParts, console.StripANSI(w.renderer.RenderSystemNotice(0, notice)))
 	}
 	if t.Error != nil || t.ErrorMessage != "" {
-		errInfo := tui.ErrorInfo{
+		errInfo := console.ErrorInfo{
 			Status:  string(t.Status),
 			Message: t.ErrorMessage,
 			Source:  t.Code,
@@ -337,14 +337,14 @@ func (w *Window) sessionShow(turnNum int64) (map[string]any, error) {
 			errInfo.Column = t.Error.Column
 			errInfo.Stack = t.Error.Stack
 		}
-		errRendered := tui.StripANSI(w.renderer.RenderError(errInfo, 0))
+		errRendered := console.StripANSI(w.renderer.RenderError(errInfo, 0))
 		if errRendered != "" {
 			renderedParts = append(renderedParts, errRendered)
 		}
 	}
 
 	if t.Notice != "" {
-		renderedParts = append(renderedParts, tui.StripANSI(w.renderer.RenderSystemNotice(0, t.Notice)))
+		renderedParts = append(renderedParts, console.StripANSI(w.renderer.RenderSystemNotice(0, t.Notice)))
 	}
 	logsOut := make([]any, len(t.Logs))
 	for i, entry := range t.Logs {
@@ -450,7 +450,7 @@ func (w *Window) sessionHistoryJS(args []any) (any, error) {
 			"preview":         t.Preview,
 			"truncated":       t.Truncated,
 			"value_available": t.ValueAvailable,
-			"folded_result":   tui.StripANSI(t.FoldedResult),
+			"folded_result":   console.StripANSI(t.FoldedResult),
 			"folded_lines":    t.FoldedLines,
 			"error_message":   t.ErrorMessage,
 		}

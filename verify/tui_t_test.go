@@ -16,15 +16,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nyaosorg/go-readline-ny/keys"
+	"github.com/nyaosorg/go-ttyadapter/auto"
+
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/cli"
+	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/internal/tui"
 	"github.com/klarkxy/doro/mode"
 	"github.com/klarkxy/doro/verify/evidence"
-	"github.com/nyaosorg/go-readline-ny/keys"
-	"github.com/nyaosorg/go-ttyadapter/auto"
 )
 
 func tuiVerEmptyEnv(string) string { return "" }
@@ -273,7 +275,7 @@ func TestVerify_T03(t *testing.T) {
 		"const b = /* inline */ 2",
 		"const c = 3\n// next line comment",
 	} {
-		if got := tui.ClassifyInput(src).Kind; got != tui.InputMixed {
+		if got := console.ClassifyInput(src).Kind; got != console.InputMixed {
 			t.Fatalf("ClassifyInput(%q) = %v, want InputMixed", src, got)
 		}
 	}
@@ -331,14 +333,14 @@ func TestVerify_T03(t *testing.T) {
 func TestVerify_T04(t *testing.T) {
 	guardCanonicalEvidence(t, "T04", evidence.LayerL0, 0, "tui", "Multiline continuation, history, CJK rune width & caret alignment; physical IME unverified")
 	// 1. Multiline continuation (`·`) alignment & ReadMultiline.
-	r := tui.NewRenderer(nil, tui.RenderConfig{Color: false})
+	r := console.NewRenderer(nil, console.RenderConfig{Color: false})
 	userP := r.FormatPrompt("user", 0)
 	userC := r.FormatContPrompt("user", 0)
 	if userP != "user › " || userC != "     · " {
 		t.Fatalf("prompts = (%q, %q)", userP, userC)
 	}
-	if tui.VisibleDisplayWidth(userP) != tui.VisibleDisplayWidth(userC) {
-		t.Fatalf("prompt display width mismatch: %d vs %d", tui.VisibleDisplayWidth(userP), tui.VisibleDisplayWidth(userC))
+	if console.VisibleDisplayWidth(userP) != console.VisibleDisplayWidth(userC) {
+		t.Fatalf("prompt display width mismatch: %d vs %d", console.VisibleDisplayWidth(userP), console.VisibleDisplayWidth(userC))
 	}
 
 	var promptBuf bytes.Buffer
@@ -379,7 +381,7 @@ func TestVerify_T04(t *testing.T) {
 	// 3. CJK actor rune width alignment.
 	cjkP := r.FormatPrompt("助手", 0)
 	cjkC := r.FormatContPrompt("助手", 0)
-	if cjkP != "助手 › " || cjkC != "     · " || tui.VisibleDisplayWidth(cjkP) != tui.VisibleDisplayWidth(cjkC) {
+	if cjkP != "助手 › " || cjkC != "     · " || console.VisibleDisplayWidth(cjkP) != console.VisibleDisplayWidth(cjkC) {
 		t.Fatalf("CJK actor prompt mismatch: (%q, %q)", cjkP, cjkC)
 	}
 
@@ -397,7 +399,7 @@ func TestVerify_T04(t *testing.T) {
 		{"emoji_grapheme", "const s = \"👍🏽\" + missingVar;", 1, 18, 17},
 	}
 	for _, tc := range caretCases {
-		out := r.RenderError(tui.ErrorInfo{
+		out := r.RenderError(console.ErrorInfo{
 			Status:   "runtime_error",
 			Message:  "ReferenceError",
 			Filename: "turn-1.js",
@@ -481,15 +483,15 @@ func TestVerify_T05(t *testing.T) {
 			Stderr:      &err1,
 			InterruptCh: intCh1,
 			PlainMode:   true,
-			Backend: tui.WindowBackendFunc{
-				SubmitFunc: func(_ context.Context, req tui.SubmitRequest, _ func(tui.WindowEvent) error) (tui.SubmitOutcome, error) {
+			Backend: console.WindowBackendFunc{
+				SubmitFunc: func(_ context.Context, req console.SubmitRequest, _ func(console.WindowEvent) error) (console.SubmitOutcome, error) {
 					subMu.Lock()
 					submitted1 = append(submitted1, req.Code)
 					subMu.Unlock()
 					if strings.TrimSpace(req.Code) == "exit()" {
-						return tui.SubmitOutcome{Exit: true}, nil
+						return console.SubmitOutcome{Exit: true}, nil
 					}
-					return tui.SubmitOutcome{}, nil
+					return console.SubmitOutcome{}, nil
 				},
 			},
 		})
@@ -668,7 +670,7 @@ func (s *tuiVerSignalingReader) Read(p []byte) (int, error) {
 func TestVerify_T06(t *testing.T) {
 	guardCanonicalEvidence(t, "T06", evidence.LayerL0, 0, "tui-render+window", "Append-only scroll rendering, prompts, and result/code folding with _n hint")
 	var tuiBuf bytes.Buffer
-	r := tui.NewRenderer(&tuiBuf, tui.RenderConfig{
+	r := console.NewRenderer(&tuiBuf, console.RenderConfig{
 		Color:              true,
 		AgentCodeFoldLines: 4,
 		ResultFoldLines:    4,
@@ -681,10 +683,10 @@ func TestVerify_T06(t *testing.T) {
 	}, "\n")
 	longResult := strings.Join([]string{"L1", "L2", "L3", "L4", "L5", "L6", "L7", "L8"}, "\n")
 
-	events := []tui.WindowEvent{
-		{Type: tui.EventInput, Actor: "user", FloorDepth: 0, TurnIndex: 1, Code: "// 请处理", IsHuman: true, IsCommentOnly: true},
-		{Type: tui.EventToolCallStart, Actor: "doro", FloorDepth: 1, TurnIndex: 2, ToolCall: &agent.ToolCallStartEvent{CallID: "c1", ToolName: "run_code", Code: longAgentCode}},
-		{Type: tui.EventToolCallResult, Actor: "doro", FloorDepth: 1, TurnIndex: 2, ToolResult: &agent.ToolCallResultEvent{CallID: "c1", ToolName: "run_code", Status: "completed", HasResult: true, Result: longResult}},
+	events := []console.WindowEvent{
+		{Type: console.EventInput, Actor: "user", FloorDepth: 0, TurnIndex: 1, Code: "// 请处理", IsHuman: true, IsCommentOnly: true},
+		{Type: console.EventToolCallStart, Actor: "doro", FloorDepth: 1, TurnIndex: 2, ToolCall: &agent.ToolCallStartEvent{CallID: "c1", ToolName: "run_code", Code: longAgentCode}},
+		{Type: console.EventToolCallResult, Actor: "doro", FloorDepth: 1, TurnIndex: 2, ToolResult: &agent.ToolCallResultEvent{CallID: "c1", ToolName: "run_code", Status: "completed", HasResult: true, Result: longResult}},
 	}
 	for _, ev := range events {
 		if err := consumer.Consume(ev); err != nil {
@@ -699,7 +701,7 @@ func TestVerify_T06(t *testing.T) {
 			t.Fatalf("TUI emitted non-append-only escape %q", forbidden)
 		}
 	}
-	stripped := tui.StripANSI(raw)
+	stripped := console.StripANSI(raw)
 	for _, want := range []string{
 		"user › // 请处理",
 		"  doro › const a = 1;",
@@ -716,7 +718,7 @@ func TestVerify_T06(t *testing.T) {
 	}
 
 	// Verify nested ask depth-2 indentation.
-	plainR := tui.NewRenderer(nil, tui.RenderConfig{Color: false})
+	plainR := console.NewRenderer(nil, console.RenderConfig{Color: false})
 	if got := plainR.FormatPrompt("user", 2); got != "    user › " {
 		t.Fatalf("depth-2 prompt = %q, want %q", got, "    user › ")
 	}
@@ -854,7 +856,7 @@ func TestVerify_T08(t *testing.T) {
 				Stdout:    &out,
 				Stderr:    &errBuf,
 				PlainMode: true,
-				Backend:   tui.WindowBackendFunc{},
+				Backend:   console.WindowBackendFunc{},
 			})
 			_ = pr.Close()
 			return err

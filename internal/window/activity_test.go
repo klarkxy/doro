@@ -7,8 +7,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/host"
-	"github.com/klarkxy/doro/internal/tui"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -127,8 +127,8 @@ func TestWindowBackgroundActivity(t *testing.T) {
 			run := func(code string) any {
 				t.Helper()
 				var got any
-				_, err := w.Submit(t.Context(), tui.SubmitRequest{Actor: "user", Code: code}, func(ev tui.WindowEvent) error {
-					if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+				_, err := w.Submit(t.Context(), console.SubmitRequest{Actor: "user", Code: code}, func(ev console.WindowEvent) error {
+					if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
 						got = ev.ToolResult.Result
 					}
 					return nil

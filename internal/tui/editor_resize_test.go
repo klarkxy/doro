@@ -12,6 +12,8 @@ import (
 	"github.com/nyaosorg/go-readline-ny/keys"
 	"github.com/nyaosorg/go-readline-ny/moji"
 	"github.com/nyaosorg/go-ttyadapter/auto"
+
+	"github.com/klarkxy/doro/internal/console"
 )
 
 // Unlike auto.Pilot (always open), register the same resize callback as a TTY.
@@ -97,12 +99,12 @@ func TestReadlineAlreadyOpenResize(t *testing.T) {
 			}
 			p.width = 80
 		case keys.CtrlW:
-			if !strings.Contains(StripANSI(out.String()), prompt+"abc") {
+			if !strings.Contains(console.StripANSI(out.String()), prompt+"abc") {
 				t.Errorf("missed growth before quoted read: %q", out.String())
 			}
 			p.width = 4
 		case keys.Right:
-			if got := StripANSI(out.String()); !strings.Contains(got, "^Wa") || strings.Contains(got, "^Wab") {
+			if got := console.StripANSI(out.String()); !strings.Contains(got, "^Wa") || strings.Contains(got, "^Wab") {
 				t.Errorf("quoted key drawn at wrong width: %q", out.String())
 			}
 			p.width = 0
@@ -143,8 +145,8 @@ func TestReadlineResizeDuringEdit(t *testing.T) {
 		{"nested AI", aiInput, 1, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			prompt := FormatPromptForRole("user ["+string(tc.mode)+"]", tc.depth, true, DefaultTheme(tc.color))
-			columns := int(readline.GetStringWidth(StripANSI(prompt)))
+			prompt := console.FormatPromptForRole("user ["+string(tc.mode)+"]", tc.depth, true, console.DefaultTheme(tc.color))
+			columns := int(readline.GetStringWidth(console.StripANSI(prompt)))
 			var out bytes.Buffer
 			p := &resizePilot{Pilot: auto.Pilot{Width: 80, Text: []string{
 				"中文", keys.CtrlA, "前", keys.CtrlE, "长文本横向滚动", keys.Left, "插", keys.Enter,
@@ -171,10 +173,10 @@ func TestReadlineResizeDuringEdit(t *testing.T) {
 					if !strings.Contains(redraw, fmt.Sprintf("\x1b[%dG", column)) {
 						t.Errorf("width %d: expected fresh input at column %d before next key, got %q", width, column, redraw)
 					}
-					if pilot.Text[0] == "前" && !strings.Contains(StripANSI(redraw), "中") {
+					if pilot.Text[0] == "前" && !strings.Contains(console.StripANSI(redraw), "中") {
 						t.Errorf("width %d hid the wide character at the cursor: %q", width, redraw)
 					}
-					if width == 80 && !strings.Contains(StripANSI(redraw), "前中文长文本横向滚动") {
+					if width == 80 && !strings.Contains(console.StripANSI(redraw), "前中文长文本横向滚动") {
 						t.Errorf("widening lost the left part of the input: %q", redraw)
 					}
 				}
@@ -278,7 +280,7 @@ func TestReadlineResizeBeforeWideInput(t *testing.T) {
 					p.resize(4, 24)
 					p.resize(tc.width, 24)
 				case keys.CtrlA:
-					if tc.width <= 7 && !strings.Contains(StripANSI(out.String()), "?") {
+					if tc.width <= 7 && !strings.Contains(console.StripANSI(out.String()), "?") {
 						t.Errorf("missing narrow display fallback: %q", out.String())
 					}
 				case keys.Enter:
@@ -288,7 +290,7 @@ func TestReadlineResizeBeforeWideInput(t *testing.T) {
 					if tc.input != joined {
 						display = "<10FFFF>"
 					}
-					if !strings.Contains(StripANSI(out.String()), prompt+prefix+display) {
+					if !strings.Contains(console.StripANSI(out.String()), prompt+prefix+display) {
 						t.Errorf("widening did not restore the full line: %q", out.String())
 					}
 					// Submit with the fallback visible. The result must still
@@ -391,13 +393,13 @@ func TestReadlineResizeBeforeTab(t *testing.T) {
 		case "x":
 			out.Reset()
 			p.resize(3, 24)
-			if !strings.Contains(StripANSI(out.String()), "?") {
+			if !strings.Contains(console.StripANSI(out.String()), "?") {
 				t.Errorf("missing clipped tab: %q", out.String())
 			}
 		case keys.Enter:
 			out.Reset()
 			p.resize(80, 24)
-			if !strings.Contains(StripANSI(out.String()), "<200B>x !") {
+			if !strings.Contains(console.StripANSI(out.String()), "<200B>x !") {
 				t.Errorf("wrong tab stop after widening: %q", out.String())
 			}
 		}
@@ -419,7 +421,7 @@ func TestReadlineResizeEditedClippedTab(t *testing.T) {
 			out.Reset()
 			// The tab used to need four columns. Now it fits in two.
 			p.resize(3, 24)
-			if got := StripANSI(out.String()); strings.Contains(got, "?") || !strings.Contains(got, "  ") {
+			if got := console.StripANSI(out.String()); strings.Contains(got, "?") || !strings.Contains(got, "  ") {
 				t.Errorf("tab still clipped: %q", out.String())
 			}
 		}
@@ -475,7 +477,7 @@ func TestReadlineBackspaceFullWidthTab(t *testing.T) {
 	ed := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: p})
 	defer ed.Close()
 	got, err := ed.ReadLine(t.Context(), "user > ")
-	if err != nil || got != "x\t" || !strings.Contains(StripANSI(out.String()), "x   ") {
+	if err != nil || got != "x\t" || !strings.Contains(console.StripANSI(out.String()), "x   ") {
 		t.Fatalf("got %q, err=%v, expected visible suffix after deletion: %q", got, err, out.String())
 	}
 }
@@ -500,12 +502,12 @@ func TestReadlineHistoryFitsBeforeFirstPaint(t *testing.T) {
 		p.Width, p.Text = 4, []string{key, keys.Down, keys.Up, keys.Enter}
 		p.OnGetKey = func(pilot *auto.Pilot) error {
 			if pilot.Text[0] == keys.Enter {
-				if got := StripANSI(out.String()); strings.Contains(got, "<200B>") || !strings.Contains(got, "bc?") {
+				if got := console.StripANSI(out.String()); strings.Contains(got, "<200B>") || !strings.Contains(got, "bc?") {
 					t.Errorf("history painted outside three columns: %q", out.String())
 				}
 				out.Reset()
 				p.resize(80, 24)
-				if !strings.Contains(StripANSI(out.String()), "abc<200B>") {
+				if !strings.Contains(console.StripANSI(out.String()), "abc<200B>") {
 					t.Errorf("history was not restored: %q", out.String())
 				}
 			}
@@ -549,7 +551,7 @@ func TestReadlineResizeWhileQuoting(t *testing.T) {
 					t.Errorf("binding %q did not redraw while awaiting the quoted key", quote)
 				}
 			case keys.Enter:
-				got := StripANSI(out.String())
+				got := console.StripANSI(out.String())
 				if strings.Contains(got, input) || !strings.Contains(got, "^W01") {
 					t.Errorf("quoted insert painted at the old width: %q", out.String())
 				}
@@ -698,7 +700,7 @@ func TestReadlineFitTabAfterQuoteOrUndo(t *testing.T) {
 			case keys.CtrlZ, keys.CtrlUnderbar:
 				out.Reset()
 			case keys.Enter:
-				if !strings.Contains(StripANSI(out.String()), "c ") {
+				if !strings.Contains(console.StripANSI(out.String()), "c ") {
 					t.Errorf("key %q: missing two-column suffix before Enter: %q", key, out.String())
 				}
 			}
@@ -772,7 +774,7 @@ func TestReadlineRefineSearchAfterResize(t *testing.T) {
 			p.resize(8, 24)
 			out.Reset()
 		case 3:
-			if got := StripANSI(out.String()); !strings.Contains(got, "xy123") || DisplayWidth(got) > 7 {
+			if got := console.StripANSI(out.String()); !strings.Contains(got, "xy123") || console.DisplayWidth(got) > 7 {
 				t.Errorf("search used the previous terminal width: %q", out.String())
 			}
 			out.Reset()

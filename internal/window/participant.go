@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/llm"
-	"github.com/klarkxy/doro/internal/tui"
 )
 
 // Sentinel errors returned by window participants and privilege guards.
@@ -74,6 +74,7 @@ type Participant interface {
 // UserAskRequest describes a `user.ask(question, opts?)` prompt delivered to
 // the active frontend (TUI, ACP, `--json`, or unattended).
 type UserAskRequest struct {
+	Submission console.SubmissionID `json:"-"`
 	SessionID  string
 	ToolCallID string
 	FromActor  string
@@ -165,20 +166,20 @@ func ACPUserAskerWithRequest(askFn func(ctx context.Context, req UserAskRequest)
 	}
 }
 
-// JSONEventUserAsker emits a structured tui.EventAskPrompt event (for `--json`)
+// JSONEventUserAsker emits a structured console.EventAskPrompt event (for `--json`)
 // and delegates answering to responder (or rejects with ErrUnattended when nil).
 //
 // Note: when combining JSONEventUserAsker with a *tui.TUI responder, wrap
 // (*tui.TUI).PromptAskInput (NOT PromptAsk) so EventAskPrompt is emitted once.
-func JSONEventUserAsker(emit func(tui.WindowEvent) error, responder UserAsker) UserAsker {
+func JSONEventUserAsker(emit func(console.WindowEvent) error, responder UserAsker) UserAsker {
 	return func(ctx context.Context, req UserAskRequest) (UserAskReply, error) {
 		if emit != nil {
-			if err := emit(tui.WindowEvent{
-				Type:       tui.EventAskPrompt,
+			if err := emit(console.WindowEvent{
+				Type:       console.EventAskPrompt,
 				Timestamp:  time.Now().UTC(),
 				Actor:      req.FromActor,
 				FloorDepth: req.FloorDepth,
-				AskPrompt: &tui.AskPromptEvent{
+				AskPrompt: &console.AskPromptEvent{
 					FromActor: req.FromActor,
 					Question:  req.Question,
 					Secret:    req.Secret,

@@ -16,6 +16,8 @@ import (
 	"github.com/nyaosorg/go-readline-ny/moji"
 	"github.com/nyaosorg/go-ttyadapter"
 	"github.com/nyaosorg/go-ttyadapter/fav"
+
+	"github.com/klarkxy/doro/internal/console"
 )
 
 // Reserve space for the largest escaped rune before any input arrives.
@@ -57,7 +59,7 @@ func readWithPrompt(ctx context.Context, ed *readline.Editor, prompt string) (st
 	// readline positions the input relative to the last prompt row.
 	start := strings.LastIndexByte(prompt, '\n') + 1
 	term := &promptTTY{Tty: ed.Tty, out: ed.Out, promptPrefix: prompt[:start], prompt: prompt[start:]}
-	term.columns = int(readline.GetStringWidth(StripANSI(term.prompt)))
+	term.columns = int(readline.GetStringWidth(console.StripANSI(term.prompt)))
 	coloring := ed.Coloring
 	writer, render, after := ed.PromptWriter, ed.OnAfterRender, ed.AfterCommand
 	ed.Tty, ed.PromptWriter = term, term.writePrompt
@@ -151,7 +153,7 @@ func (t *promptTTY) labelLine() string {
 	if t.columns < t.width {
 		return t.prompt + "\r\n"
 	}
-	label := strings.TrimSpace(StripANSI(t.prompt))
+	label := strings.TrimSpace(console.StripANSI(t.prompt))
 	for label != "" && int(readline.GetStringWidth(label)) >= t.width {
 		_, label, _ = strings.Cut(label, " ")
 	}
@@ -441,11 +443,11 @@ func renderedCell(m readline.Moji) reflowCell {
 	// for the difference between the component and grapheme widths.
 	switch v := m.(type) {
 	case moji.RawCodePoint:
-		return reflowCell{widthCondition.RuneWidth(rune(v)), true}
+		return reflowCell{console.RuneWidth(rune(v)), true}
 	case moji.ModifierSequence:
 		var text strings.Builder
 		v.WriteTo(&text)
-		return reflowCell{DisplayWidth(text.String()), true}
+		return reflowCell{console.DisplayWidth(text.String()), true}
 	}
 	return reflowCell{width: int(m.Width())}
 }
@@ -455,7 +457,7 @@ func reflowText(s string, columns int) int {
 	// Prompts are written verbatim, without readline's cell escapes.
 	g := graphemes.FromString(s)
 	for g.Next() {
-		column = reflowCell{DisplayWidth(g.Value()), true}.advance(column, columns)
+		column = reflowCell{console.DisplayWidth(g.Value()), true}.advance(column, columns)
 	}
 	return column
 }
@@ -468,7 +470,7 @@ func (t *promptTTY) clearPrompt(next int) {
 	up := 0
 	var label string
 	if t.searchWidth == 0 && t.wrapped {
-		label = strings.TrimRight(StripANSI(t.labelLine()), " \r\n")
+		label = strings.TrimRight(console.StripANSI(t.labelLine()), " \r\n")
 		if label != "" {
 			up = 1
 		}
@@ -479,8 +481,8 @@ func (t *promptTTY) clearPrompt(next int) {
 			// GotoHead uses an absolute column. A combining mark can
 			// leave padding between the printed prompt and that column.
 			// Count only the extra gaps introduced by wide-glyph reflow.
-			prompt := StripANSI(t.prompt)
-			cursor = t.columns + reflowText(prompt, next) - DisplayWidth(prompt)
+			prompt := console.StripANSI(t.prompt)
+			cursor = t.columns + reflowText(prompt, next) - console.DisplayWidth(prompt)
 		} else if up > 0 {
 			up += (reflowText(label, next) - 1) / next
 		}

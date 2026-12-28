@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/llm"
-	"github.com/klarkxy/doro/internal/tui"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -74,7 +74,7 @@ func TestDetachedInterruptStaysWithOriginalSubmit(t *testing.T) {
 						} else {
 							<-resume
 						}
-						return "", tui.ErrInterrupted
+						return "", console.ErrInterrupted
 					}),
 				})
 				if err != nil {
@@ -83,7 +83,7 @@ func TestDetachedInterruptStaysWithOriginalSubmit(t *testing.T) {
 				defer win.Close()
 				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 				defer cancel()
-				_, _ = win.Submit(ctx, tui.SubmitRequest{Code: "// first"}, nil)
+				_, _ = win.Submit(ctx, console.SubmitRequest{Code: "// first"}, nil)
 				reqs := client.Requests()
 				if len(reqs) != 2 || !strings.Contains(lastToolResultText(reqs[1]), `"status":"timeout"`) {
 					close(resume)
@@ -102,7 +102,7 @@ func TestDetachedInterruptStaysWithOriginalSubmit(t *testing.T) {
 					result, err = win.Session().Submit(ctx, mode.Request{Actor: "user", Code: code})
 					got = result.Value
 				} else {
-					_, err = win.Submit(ctx, tui.SubmitRequest{Code: code}, func(ev tui.WindowEvent) error {
+					_, err = win.Submit(ctx, console.SubmitRequest{Code: code}, func(ev console.WindowEvent) error {
 						if ev.ToolResult != nil {
 							got = ev.ToolResult.Result
 						}
@@ -138,7 +138,7 @@ func TestNestedInterruptCancelsAgentBeforeTimeoutRetry(t *testing.T) {
 			UserAsker: TUIUserAsker(func(ctx context.Context, _ int, _ string, _ bool) (string, error) {
 				<-ctx.Done()
 				synctest.Wait()
-				return "", tui.ErrInterrupted
+				return "", console.ErrInterrupted
 			}),
 		})
 		if err != nil {
@@ -148,7 +148,7 @@ func TestNestedInterruptCancelsAgentBeforeTimeoutRetry(t *testing.T) {
 
 		var status string
 		var stop agent.StopReason
-		_, _ = win.Submit(t.Context(), tui.SubmitRequest{Code: "// ask me"}, func(ev tui.WindowEvent) error {
+		_, _ = win.Submit(t.Context(), console.SubmitRequest{Code: "// ask me"}, func(ev console.WindowEvent) error {
 			if ev.ToolResult != nil && ev.ToolResult.CallID == "expired" {
 				status = ev.ToolResult.Status
 			}
@@ -171,7 +171,7 @@ func TestNestedInterruptCancelsAgentBeforeTimeoutRetry(t *testing.T) {
 
 func TestDirectSessionPromptInterrupt(t *testing.T) {
 	win, err := New(Config{UserAsker: TUIUserAsker(func(context.Context, int, string, bool) (string, error) {
-		return "", tui.ErrInterrupted
+		return "", console.ErrInterrupted
 	})})
 	if err != nil {
 		t.Fatal(err)
@@ -201,7 +201,7 @@ func TestNestedInterruptCannotResumeOuterCatch(t *testing.T) {
 	win, err := New(Config{
 		Agent: &DoroConfig{Client: client, Model: "m1"},
 		UserAsker: TUIUserAsker(func(context.Context, int, string, bool) (string, error) {
-			return "", tui.ErrInterrupted
+			return "", console.ErrInterrupted
 		}),
 	})
 	if err != nil {
@@ -210,7 +210,7 @@ func TestNestedInterruptCannotResumeOuterCatch(t *testing.T) {
 	defer win.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	_, _ = win.Submit(ctx, tui.SubmitRequest{Actor: "user", Code: `
+	_, _ = win.Submit(ctx, console.SubmitRequest{Actor: "user", Code: `
 		globalThis.marker = "kept";
 		try { await doro.ask("question") } catch (e) { globalThis.marker = "caught" }
 		globalThis.marker = "continued"

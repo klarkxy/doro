@@ -13,65 +13,14 @@ import (
 
 	"golang.org/x/term"
 
+	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/mode"
 )
-
-// SubmitRequest describes a completed user submission handed to a WindowBackend.
-type SubmitRequest struct {
-	Actor          string
-	Code           string
-	FloorDepth     int
-	Classification InputClassification
-	// AlreadyEchoed is true when an interactive TTY editor already echoed the
-	// human's typed input on screen so EventInput need not reprint it.
-	AlreadyEchoed bool
-}
-
-// SubmitOutcome reports the backend outcome of a single submitted turn.
-type SubmitOutcome struct {
-	TurnIndex     int
-	Exit          bool
-	ExitCode      int
-	SessionClosed bool
-}
-
-// WindowBackend is the narrow bridge between the IPython-style TUI loop and
-// the underlying JS window + optional Agent runtime (#79/#80).
-type WindowBackend interface {
-	// Submit executes a turn (JS code or comment-only doro.ask sugar) and streams
-	// WindowEvents to emit while running.
-	Submit(ctx context.Context, req SubmitRequest, emit func(WindowEvent) error) (SubmitOutcome, error)
-	// HardInterrupt escalates an in-flight soft interrupt to immediate window destruction.
-	HardInterrupt() error
-}
-
-// WindowBackendFunc adapts a submit function (and optional hard-interrupt callback)
-// into a WindowBackend.
-type WindowBackendFunc struct {
-	SubmitFunc        func(ctx context.Context, req SubmitRequest, emit func(WindowEvent) error) (SubmitOutcome, error)
-	HardInterruptFunc func() error
-}
-
-// Submit invokes SubmitFunc.
-func (f WindowBackendFunc) Submit(ctx context.Context, req SubmitRequest, emit func(WindowEvent) error) (SubmitOutcome, error) {
-	if f.SubmitFunc == nil {
-		return SubmitOutcome{}, nil
-	}
-	return f.SubmitFunc(ctx, req, emit)
-}
-
-// HardInterrupt invokes HardInterruptFunc if non-nil.
-func (f WindowBackendFunc) HardInterrupt() error {
-	if f.HardInterruptFunc == nil {
-		return nil
-	}
-	return f.HardInterruptFunc()
-}
 
 // Config configures the IPython-style scrolling TUI loop.
 type Config struct {
 	// Backend handles submitted turns and hard-interrupt escalation (required for Run).
-	Backend WindowBackend
+	Backend console.WindowBackend
 	// HasModel enables AI input in the interactive editor. Pipes always read JS.
 	HasModel bool
 	// Actor is the prompt name for the human user (defaults to "user").
@@ -98,12 +47,12 @@ type Config struct {
 	ShowPrompt *bool
 	// LookupEnv optionally overrides os.LookupEnv (used for NO_COLOR detection in tests).
 	LookupEnv func(string) (string, bool)
-	// Renderer optionally injects a shared *Renderer (e.g. shared with *window.Window
+	// Renderer optionally injects a shared *console.Renderer (e.g. shared with *window.Window
 	// so `session.set({ fold, color })` updates both terminal output and Agent context).
-	Renderer *Renderer
+	Renderer *console.Renderer
 	// RenderConfig optionally customizes folding thresholds and inspect limits
 	// when Renderer is nil.
-	RenderConfig RenderConfig
+	RenderConfig console.RenderConfig
 }
 
 // TUI manages an IPython-style scrolling terminal session (no alt-screen, no
@@ -122,7 +71,7 @@ type TUI struct {
 	color            bool
 	ownedEd          bool
 	editor           LineEditor
-	renderer         *Renderer
+	renderer         *console.Renderer
 	consumer         EventConsumer
 	interrupts       *InterruptController
 	exited           bool
@@ -164,7 +113,7 @@ func New(cfg Config) *TUI {
 		if renderCfg.HumanActor == "" {
 			renderCfg.HumanActor = actor
 		}
-		renderer = NewRenderer(stdout, renderCfg)
+		renderer = console.NewRenderer(stdout, renderCfg)
 	} else {
 		// Respect NO_COLOR, PlainMode, and explicit ForceColor even with an injected Renderer.
 		if noColor || plain || cfg.ForceColor != nil {
@@ -245,8 +194,8 @@ func (t *TUI) ColorEnabled() bool {
 	return t.color
 }
 
-// Renderer returns the underlying *Renderer (for session.show(n) and session.set({ fold })).
-func (t *TUI) Renderer() *Renderer {
+// Renderer returns the underlying *console.Renderer (for session.show(n) and session.set({ fold })).
+func (t *TUI) Renderer() *console.Renderer {
 	return t.renderer
 }
 
@@ -308,8 +257,8 @@ func (t *TUI) Run(ctx context.Context) error {
 				if ai {
 					notice = "^C (input cleared; use Ctrl+D to quit or .mode js to enter JS)"
 				}
-				_ = t.consumer.Consume(WindowEvent{
-					Type:   EventSystemNotice,
+				_ = t.consumer.Consume(console.WindowEvent{
+					Type:   console.EventSystemNotice,
 					Notice: notice,
 				})
 				continue
@@ -320,18 +269,18 @@ func (t *TUI) Run(ctx context.Context) error {
 			return err
 		}
 
-		if classification.Kind == InputEmpty {
+		if classification.Kind == console.InputEmpty {
 			continue
 		}
 
 		// No prompt is printed while executing; events stream directly into scrollback.
-		var outcome SubmitOutcome
+		var outcome console.SubmitOutcome
 		var submitErr error
 		intOutcome, _ := t.interrupts.RunWithInterrupt(
 			ctx,
 			t.cfg.InterruptCh,
 			func(turnCtx context.Context) error {
-				outcome, submitErr = t.cfg.Backend.Submit(turnCtx, SubmitRequest{
+				outcome, submitErr = t.cfg.Backend.Submit(turnCtx, console.SubmitRequest{
 					Actor:          t.actor,
 					Code:           code,
 					FloorDepth:     0,
@@ -358,8 +307,8 @@ func (t *TUI) Run(ctx context.Context) error {
 				notice = "interrupted (hard destroy): window closed and previous variables were lost"
 			}
 			if notice != "" {
-				_ = t.consumer.Consume(WindowEvent{
-					Type:   EventSystemNotice,
+				_ = t.consumer.Consume(console.WindowEvent{
+					Type:   console.EventSystemNotice,
 					Notice: notice,
 				})
 			}
@@ -368,20 +317,20 @@ func (t *TUI) Run(ctx context.Context) error {
 			if intOutcome.SoftInterrupted {
 				notice = "interrupted (Ctrl+C): window closed and previous variables were lost"
 			}
-			_ = t.consumer.Consume(WindowEvent{
-				Type:   EventSystemNotice,
+			_ = t.consumer.Consume(console.WindowEvent{
+				Type:   console.EventSystemNotice,
 				Notice: notice,
 			})
 		} else if intOutcome.SoftInterrupted {
-			_ = t.consumer.Consume(WindowEvent{
-				Type:   EventSystemNotice,
+			_ = t.consumer.Consume(console.WindowEvent{
+				Type:   console.EventSystemNotice,
 				Notice: "interrupted (Ctrl+C): window and variables preserved",
 			})
 		}
 
 		if submitErr != nil && !errors.Is(submitErr, context.Canceled) {
-			_ = t.consumer.Consume(WindowEvent{
-				Type:   EventSystemNotice,
+			_ = t.consumer.Consume(console.WindowEvent{
+				Type:   console.EventSystemNotice,
 				Notice: fmt.Sprintf("error: %v", submitErr),
 			})
 		}
@@ -404,7 +353,7 @@ func (t *TUI) PromptAsk(ctx context.Context, floorDepth int, question string, se
 	return t.PromptAskFrom(ctx, "", floorDepth, question, secret)
 }
 
-// PromptAskFrom prompts the user at a nested FloorDepth, annotating AskPromptEvent
+// PromptAskFrom prompts the user at a nested FloorDepth, annotating console.AskPromptEvent
 // with fromActor (such as "doro").
 func (t *TUI) PromptAskFrom(ctx context.Context, fromActor string, floorDepth int, question string, secret bool) (string, error) {
 	if floorDepth < 1 {
@@ -415,25 +364,25 @@ func (t *TUI) PromptAskFrom(ctx context.Context, fromActor string, floorDepth in
 }
 
 // PromptAnswer keeps the original human text alongside its replay-safe JS.
-func (t *TUI) PromptAnswer(ctx context.Context, fromActor string, floorDepth int, question string, secret bool) (string, InputClassification, error) {
+func (t *TUI) PromptAnswer(ctx context.Context, fromActor string, floorDepth int, question string, secret bool) (string, console.InputClassification, error) {
 	// Register before displaying the question: the first keystroke after
 	// the announcement can still arrive at a detached readline.
 	p, err := t.beginPrompt(ctx, !secret)
 	if err != nil {
-		return "", InputClassification{}, err
+		return "", console.InputClassification{}, err
 	}
 	floorDepth = max(1, floorDepth)
 	if err := t.announceAsk(fromActor, floorDepth, question, secret); err != nil {
-		return "", InputClassification{}, err
+		return "", console.InputClassification{}, err
 	}
 	if secret {
 		raw, err := t.readSecretLine(ctx, t.renderer.FormatPrompt(t.actor, floorDepth))
 		t.inputMu.Lock()
 		defer t.inputMu.Unlock()
 		if err := t.promptErrorLocked(ctx, p, err); err != nil {
-			return "", InputClassification{}, err
+			return "", console.InputClassification{}, err
 		}
-		return raw, InputClassification{}, nil
+		return raw, console.InputClassification{}, nil
 	}
 	p.replyReady.Store(true)
 	return t.readPrompt(ctx, p, floorDepth)
@@ -463,11 +412,11 @@ func (t *TUI) announceAsk(fromActor string, floorDepth int, question string, sec
 	if strings.TrimSpace(question) == "" {
 		return nil
 	}
-	return t.consumer.Consume(WindowEvent{
-		Type:       EventAskPrompt,
+	return t.consumer.Consume(console.WindowEvent{
+		Type:       console.EventAskPrompt,
 		Actor:      fromActor,
 		FloorDepth: floorDepth,
-		AskPrompt: &AskPromptEvent{
+		AskPrompt: &console.AskPromptEvent{
 			FromActor: fromActor,
 			Question:  question,
 			Secret:    secret,
@@ -476,7 +425,7 @@ func (t *TUI) announceAsk(fromActor string, floorDepth int, question string, sec
 }
 
 // PromptAskInput reads the human's answer at a nested FloorDepth without emitting
-// an EventAskPrompt (useful when another layer such as JSONEventUserAsker already
+// an console.EventAskPrompt (useful when another layer such as JSONEventUserAsker already
 // announced the question). Any Ctrl+C during nested prompting escalates through
 // InterruptController so the root turn is soft-interrupted rather than throwing a
 // catchable error inside the asking Agent.

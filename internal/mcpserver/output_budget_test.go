@@ -10,7 +10,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/klarkxy/doro/internal/tui"
+	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -280,8 +280,8 @@ func TestMCPOutputBudgetsIndependent(t *testing.T) {
 			t.Fatalf("limit %d: %+v", limit, first)
 		}
 		before, _ := json.Marshal(first)
-		renderer := tui.NewRenderer(nil, tui.RenderConfig{ResultFoldLines: 1})
-		opts := tui.ResultRenderOptions{TurnIndex: 1, Preview: first.Preview, Truncated: first.Truncated}
+		renderer := console.NewRenderer(nil, console.RenderConfig{ResultFoldLines: 1})
+		opts := console.ResultRenderOptions{TurnIndex: 1, Preview: first.Preview, Truncated: first.Truncated}
 		_, folded := renderer.RenderResult(first.Result, opts)
 		renderer.SetResultFoldLines(-1)
 		_, unfolded := renderer.RenderResult(first.Result, opts)

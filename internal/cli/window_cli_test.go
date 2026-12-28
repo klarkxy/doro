@@ -17,10 +17,10 @@ import (
 	acpsdk "github.com/coder/acp-go-sdk"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/preset"
-	"github.com/klarkxy/doro/internal/tui"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -695,7 +695,7 @@ func TestWindowCLI_ThreeWayParityTUIPrintJSONAndACP(t *testing.T) {
 		if err := json.Unmarshal([]byte(line), &raw); err != nil {
 			t.Fatalf("-p --json ask line %d invalid JSON %q: %v", i, line, err)
 		}
-		if raw["type"] == string(tui.EventAskPrompt) {
+		if raw["type"] == string(console.EventAskPrompt) {
 			ts, _ := raw["timestamp"].(string)
 			if ts == "" || strings.HasPrefix(ts, "0001-") {
 				t.Fatalf("ask_prompt missing non-zero timestamp: %+v", raw)
@@ -905,8 +905,8 @@ func TestWindowCLI_MargoRegressionFixes(t *testing.T) {
 		app.LLMClient = llm.NewMockClient(
 			func(_ context.Context, _ llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 				tc := llm.ToolCall{
-					ID:   "reset-step-1",
-					Name: "run_code",
+					ID:        "reset-step-1",
+					Name:      "run_code",
 					Arguments: json.RawMessage(`{"code":"const transientVal = 777; const before = { dollar: typeof $, cd: typeof cd, pwd: typeof pwd, glob: typeof glob, proc: typeof process, cwdNonEmpty: typeof pwd() === 'string' && pwd().length > 0 }; session.reset(); before"}`),
 				}
 				_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})

@@ -1,13 +1,10 @@
-package tui
+package console
 
 import (
-	"io"
-	"os"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/mattn/go-isatty"
 	"github.com/mattn/go-runewidth"
 )
 
@@ -68,27 +65,27 @@ func DefaultTheme(color bool) Theme {
 		Enabled:         true,
 		Reset:           "\x1b[0m",
 		Dim:             "\x1b[2m",
-		PromptUser:      "\x1b[36m",    // cyan › for user
-		PromptAgent:     "\x1b[33m",    // yellow/amber › for doro/agents
-		PromptCont:      "\x1b[2m",     // dim · for continuation lines
-		CommentUser:     "\x1b[94m",    // bright blue for human comments
-		CommentAgent:    "\x1b[2;36m",  // dim cyan for Agent comments
-		Keyword:         "\x1b[35m",    // magenta for JS keywords
-		String:          "\x1b[32m",    // green for JS strings
-		Number:          "\x1b[33m",    // yellow for JS numbers/booleans
-		ResultPrimitive: "\x1b[33m",    // yellow for primitive results
-		ResultString:    "\x1b[32m",    // green for short string literal results
-		Log:             "\x1b[2;37m",  // subtle light gray for console.log
-		LogWarn:         "\x1b[33m",    // yellow for console.warn
-		LogError:        "\x1b[31m",    // red for console.error
-		Stderr:          "\x1b[31m",    // red for $ stderr
-		ExitNonZero:     "\x1b[1;31m",  // bold red for non-zero exit annotation
-		ErrorTitle:      "\x1b[1;31m",  // bold red for error headers
-		ErrorCaret:      "\x1b[1;31m",  // bold red for ^ caret
-		ErrorStack:      "\x1b[2m",     // dim for stack frames
-		Summary:         "\x1b[90m",    // grey for per-task Agent summary line
-		FoldNotice:      "\x1b[90m",    // grey for folding hint
-		SystemNotice:    "\x1b[33m",    // amber for interrupt / lifecycle notices
+		PromptUser:      "\x1b[36m",   // cyan › for user
+		PromptAgent:     "\x1b[33m",   // yellow/amber › for doro/agents
+		PromptCont:      "\x1b[2m",    // dim · for continuation lines
+		CommentUser:     "\x1b[94m",   // bright blue for human comments
+		CommentAgent:    "\x1b[2;36m", // dim cyan for Agent comments
+		Keyword:         "\x1b[35m",   // magenta for JS keywords
+		String:          "\x1b[32m",   // green for JS strings
+		Number:          "\x1b[33m",   // yellow for JS numbers/booleans
+		ResultPrimitive: "\x1b[33m",   // yellow for primitive results
+		ResultString:    "\x1b[32m",   // green for short string literal results
+		Log:             "\x1b[2;37m", // subtle light gray for console.log
+		LogWarn:         "\x1b[33m",   // yellow for console.warn
+		LogError:        "\x1b[31m",   // red for console.error
+		Stderr:          "\x1b[31m",   // red for $ stderr
+		ExitNonZero:     "\x1b[1;31m", // bold red for non-zero exit annotation
+		ErrorTitle:      "\x1b[1;31m", // bold red for error headers
+		ErrorCaret:      "\x1b[1;31m", // bold red for ^ caret
+		ErrorStack:      "\x1b[2m",    // dim for stack frames
+		Summary:         "\x1b[90m",   // grey for per-task Agent summary line
+		FoldNotice:      "\x1b[90m",   // grey for folding hint
+		SystemNotice:    "\x1b[33m",   // amber for interrupt / lifecycle notices
 	}
 }
 
@@ -97,35 +94,6 @@ func (t Theme) wrap(seq, text string) string {
 		return text
 	}
 	return seq + text + t.Reset
-}
-
-// NoColorEnabled reports whether NO_COLOR is set to a non-empty value per https://no-color.org/.
-// If lookup is nil, os.LookupEnv is used.
-func NoColorEnabled(lookup func(string) (string, bool)) bool {
-	if lookup == nil {
-		lookup = os.LookupEnv
-	}
-	v, ok := lookup("NO_COLOR")
-	return ok && v != ""
-}
-
-// IsTTYFile reports whether f refers to an interactive terminal device.
-func IsTTYFile(f *os.File) bool {
-	if f == nil {
-		return false
-	}
-	fd := f.Fd()
-	return isatty.IsTerminal(fd) || isatty.IsCygwinTerminal(fd)
-}
-
-// IsInteractiveIO reports whether both r and w are connected to interactive terminals.
-func IsInteractiveIO(r io.Reader, w io.Writer) bool {
-	rf, rok := r.(*os.File)
-	wf, wok := w.(*os.File)
-	if !rok || !wok {
-		return false
-	}
-	return IsTTYFile(rf) && IsTTYFile(wf)
 }
 
 // DisplayWidth returns the terminal cell width of plain text s, accounting for
@@ -444,3 +412,6 @@ func isJSKeyword(w string) bool {
 		return false
 	}
 }
+
+// RuneWidth uses the same width rules as DisplayWidth for a single cell.
+func RuneWidth(r rune) int { return widthCondition.RuneWidth(r) }

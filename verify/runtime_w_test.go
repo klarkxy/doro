@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/preset"
-	"github.com/klarkxy/doro/internal/tui"
 	"github.com/klarkxy/doro/internal/window"
 	"github.com/klarkxy/doro/mode"
 	"github.com/klarkxy/doro/verify/evidence"
@@ -641,7 +641,7 @@ func TestVerify_W08(t *testing.T) {
 		t.Fatalf("NewPathGuard: %v", err)
 	}
 
-	renderer := tui.NewRenderer(nil, tui.RenderConfig{Color: false, ResultFoldLines: 3})
+	renderer := console.NewRenderer(nil, console.RenderConfig{Color: false, ResultFoldLines: 3})
 	win, err := window.New(window.Config{
 		Renderer:     renderer,
 		WorkDir:      wsDir,
@@ -658,11 +658,11 @@ func TestVerify_W08(t *testing.T) {
 	// Turn 1: produce a 10-line large string (> 128 bytes & > 3 lines) -> truncated & folded on output.
 	var turn1VMSeq int
 	var turn1Trunc bool
-	_, err = win.Submit(ctx, tui.SubmitRequest{
+	_, err = win.Submit(ctx, console.SubmitRequest{
 		Actor: "user",
 		Code:  `const rows = Array.from({length: 10}, (_, i) => "ROW_" + i + "_" + "X".repeat(30)).join("\n"); rows`,
-	}, func(ev tui.WindowEvent) error {
-		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+	}, func(ev console.WindowEvent) error {
+		if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
 			turn1VMSeq = ev.TurnIndex
 			turn1Trunc = ev.ToolResult.Truncated
 		}
@@ -675,11 +675,11 @@ func TestVerify_W08(t *testing.T) {
 
 	// Turn 2: slice live _<vmSeq> directly -> MUST yield the complete untruncated value!
 	var sliceRes any
-	_, err = win.Submit(ctx, tui.SubmitRequest{
+	_, err = win.Submit(ctx, console.SubmitRequest{
 		Actor: "user",
 		Code:  fmt.Sprintf(`({ fullLen: _%d.length, tail: _%d.slice(-36), lines: _%d.split("\n").length })`, turn1VMSeq, turn1VMSeq, turn1VMSeq),
-	}, func(ev tui.WindowEvent) error {
-		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+	}, func(ev console.WindowEvent) error {
+		if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
 			sliceRes = ev.ToolResult.Result
 		}
 		return nil
@@ -695,7 +695,7 @@ func TestVerify_W08(t *testing.T) {
 
 	// Turn 3: session.history(), session.show(1), and session.save("export_w08.js").
 	var inspectRes any
-	_, err = win.Submit(ctx, tui.SubmitRequest{
+	_, err = win.Submit(ctx, console.SubmitRequest{
 		Actor: "user",
 		Code: `
 			const hist = session.history();
@@ -703,8 +703,8 @@ func TestVerify_W08(t *testing.T) {
 			const saved = await session.save("export_w08.js");
 			({ histLen: hist.length, showTurn: shown.turn_seq, showHasCode: shown.code.includes("ROW_"), savedPath: saved.path, savedTurns: saved.turns })
 		`,
-	}, func(ev tui.WindowEvent) error {
-		if ev.Type == tui.EventToolCallResult && ev.ToolResult != nil {
+	}, func(ev console.WindowEvent) error {
+		if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
 			inspectRes = ev.ToolResult.Result
 		}
 		return nil

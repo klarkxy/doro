@@ -339,6 +339,111 @@ func TestMode_OnConsoleBudgetAndBackgroundParity(t *testing.T) {
 	}
 }
 
+func TestMode_OnConsoleExcludesAndRedactsHostDeliveryDiagnostic(t *testing.T) {
+	const secret = "sk-host-delivery-secret-999"
+	release := make(chan struct{})
+	reg := mode.NewStaticRegistry(nil)
+	if err := reg.RegisterNative("bg", map[string]any{
+		"work": mode.NewFunc("bg.work", func(ctx context.Context, _ []any) (any, error) {
+			select {
+			case <-release:
+				return map[string]any{"ok": true}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}),
+	}); err != nil {
+		t.Fatalf("RegisterNative: %v", err)
+	}
+
+	var (
+		mu       sync.Mutex
+		observed []mode.ConsoleEvent
+	)
+	sess, err := mode.New(mode.Options{
+		Modules: reg,
+		Redact: func(s string) string {
+			return strings.ReplaceAll(s, secret, "[REDACTED]")
+		},
+		OnConsole: func(ev mode.ConsoleEvent) {
+			mu.Lock()
+			observed = append(observed, ev)
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("mode.New: %v", err)
+	}
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+		_ = sess.Close()
+	}()
+
+	// Arm an unawaited async host call whose background Promise settlement triggers
+	// reportHostDeliveryError via a throwing Object.prototype.then getter containing secret.
+	if _, err := sess.Submit(context.Background(), mode.Request{
+		Code: fmt.Sprintf(`
+			Object.defineProperty(Object.prototype, "then", {
+				configurable: true,
+				get() { throw new RangeError("Maximum call stack size exceeded: " + %q); }
+			});
+			const pending = require("bg").work();
+			"armed"
+		`, secret),
+	}); err != nil {
+		t.Fatalf("arm turn: %v", err)
+	}
+
+	close(release)
+
+	var allBg []mode.LogEntry
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		r, err := sess.Submit(context.Background(), mode.Request{
+			Code: `"drain"`,
+		})
+		if err != nil {
+			t.Fatalf("drain turn: %v", err)
+		}
+		allBg = append(allBg, r.BackgroundLogs...)
+		for _, entry := range allBg {
+			if strings.Contains(entry.Message, "host delivery failed:") {
+				goto done
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for host delivery diagnostic in BackgroundLogs; got %+v", allBg)
+
+done:
+	if _, err := sess.Submit(context.Background(), mode.Request{Code: `delete Object.prototype.then;`}); err != nil {
+		t.Fatalf("cleanup Object.prototype.then: %v", err)
+	}
+	var sawRedacted bool
+	for _, entry := range allBg {
+		if strings.Contains(entry.Message, secret) {
+			t.Fatalf("secret leaked in BackgroundLogs host delivery diagnostic: %+v", entry)
+		}
+		if strings.Contains(entry.Message, "host delivery failed:") && strings.Contains(entry.Message, "[REDACTED]") {
+			sawRedacted = true
+		}
+	}
+	if !sawRedacted {
+		t.Fatalf("expected redacted host delivery diagnostic in BackgroundLogs, got %+v", allBg)
+	}
+
+	mu.Lock()
+	gotObserved := append([]mode.ConsoleEvent(nil), observed...)
+	mu.Unlock()
+	if len(gotObserved) != 0 {
+		t.Fatalf("host delivery diagnostic leaked to OnConsole: %+v", gotObserved)
+	}
+}
+
 func TestMode_OnConsoleNestedBorrowFloorAndCallbackSafety(t *testing.T) {
 	t.Run("nested_borrow_floor_attribution_and_serialization", func(t *testing.T) {
 		var (

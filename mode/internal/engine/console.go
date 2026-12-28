@@ -9,12 +9,16 @@ import (
 	moejsengine "github.com/MoeForge/moejs/engine"
 )
 
-// ConsoleEntry represents a single captured console output record.
+// ConsoleEntry represents a single captured console output record or runtime diagnostic.
 type ConsoleEntry struct {
 	Level      string
 	Message    string
 	Scope      int64
 	Background bool
+	// Diagnostic marks engine-generated runtime diagnostics (such as background
+	// host delivery failures) that are not JS console.* calls and have not yet
+	// passed through the console redaction pipeline.
+	Diagnostic bool
 }
 
 func installConsole(vm *moejs.Runtime, currentScope func() (int64, bool), redact func(string) string, sink func(ConsoleEntry)) {

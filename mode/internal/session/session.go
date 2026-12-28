@@ -447,6 +447,10 @@ func New(opts Options) (*Session, error) {
 		MisuseHints:             opts.MisuseHints,
 		Redact:                  opts.Redact,
 		OnConsole: func(entry engine.ConsoleEntry) {
+			if entry.Diagnostic {
+				s.appendBackground(LogEntry{Level: entry.Level, Message: entry.Message})
+				return
+			}
 			s.appendLog(LogEntry{Level: entry.Level, Message: entry.Message}, entry.Scope, entry.Background, true, true)
 		},
 		OnTimerError: func(evalErr *engine.EvalError) {

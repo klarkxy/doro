@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 )
 
 // CommandHandler executes a host-bound declarative command safely.
@@ -191,22 +192,65 @@ func SaveState(path string, st PersistedState) error {
 	return os.Rename(tmp, path)
 }
 
-// MergeSaveState reads the latest persisted state from disk, applies only delta updates
-// produced by the current instance, and atomically writes the merged result so concurrent
-// desktop instances do not overwrite each other's choices for different plugins.
+// MergeSaveState reads the latest persisted state from disk under a cross-process lockfile,
+// applies only delta updates produced by the current instance, and atomically writes the
+// merged result so concurrent desktop instances do not overwrite each other's choices.
 func MergeSaveState(path string, delta map[string]PersistedPlugin) error {
 	if path == "" || len(delta) == 0 {
 		return nil
 	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	unlock, err := acquireStateLock(filepath.Join(dir, ".plugins.lock"))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	cur := LoadState(path)
-	cur.Version = 2
 	if cur.Plugins == nil {
 		cur.Plugins = map[string]PersistedPlugin{}
 	}
+	// Preserve legacy v1 bundled sample choice when upgrading state version to v2.
+	if cur.Version <= 1 {
+		for k, v := range cur.Plugins {
+			if !strings.Contains(k, "::") {
+				bundledKey := "bundled::" + k
+				if _, exists := cur.Plugins[bundledKey]; !exists {
+					cur.Plugins[bundledKey] = v
+				}
+			}
+		}
+	}
+	cur.Version = 2
 	for k, v := range delta {
 		cur.Plugins[k] = v
 	}
 	return SaveState(path, cur)
+}
+
+func acquireStateLock(lockPath string) (func(), error) {
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err == nil {
+			_ = f.Close()
+			return func() { _ = os.Remove(lockPath) }, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, err
+		}
+		if info, statErr := os.Stat(lockPath); statErr == nil && time.Since(info.ModTime()) > 10*time.Second {
+			_ = os.Remove(lockPath)
+			continue
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("timed out acquiring state lock %s", lockPath)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
 }
 
 // HostHooks connects Manager lifecycle operations to the desktop shell without importing GUI packages.
@@ -331,6 +375,25 @@ func (m *Manager) Reconcile(res DiscoveryResult) {
 		fp := manifestFingerprint(p)
 
 		if existing, ok := m.entries[id]; ok {
+			if StateKey(existing.Plugin) != StateKey(p) {
+				// Different plugin root/origin with the same ID: tear down old entry
+				// and restore persisted state scoped to the new plugin identity.
+				m.teardownRuntime(id)
+				saved, hasSaved := m.lookupSaved(p)
+				existing.Plugin = p
+				existing.fingerprint = fp
+				existing.Enabled = false
+				existing.Pinned = hasSaved && saved.Pinned && !saved.Unloaded && p.HasSidebarViews()
+				existing.Unloaded = hasSaved && saved.Unloaded
+				wantEnabled := p.Bundled
+				if hasSaved {
+					wantEnabled = saved.Enabled && !saved.Unloaded
+				}
+				if wantEnabled {
+					_ = m.activateRuntime(existing, existing.Pinned)
+				}
+				continue
+			}
 			if existing.fingerprint == fp {
 				existing.Plugin = p
 				continue
@@ -515,6 +578,8 @@ func (m *Manager) activateRuntime(e *ManagedPlugin, pin bool) error {
 	e.Enabled = true
 	if pin && e.Plugin.HasSidebarViews() {
 		if err := m.registerViews(e); err != nil {
+			m.commands.UnregisterPlugin(e.Plugin.ID)
+			e.Enabled = false
 			e.Pinned = false
 			return err
 		}

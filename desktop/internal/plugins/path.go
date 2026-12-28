@@ -181,14 +181,17 @@ func resolveWithinRoot(realRoot, cleanSlash string) (string, error) {
 			// Strip Windows extended-length prefix if returned by Readlink on junctions.
 			linkTarget = strings.TrimPrefix(linkTarget, `\??\`)
 			if filepath.IsAbs(linkTarget) || isAbsoluteOrDrivePath(linkTarget) {
-				cleaned := filepath.Clean(linkTarget)
-				if evaled, err := filepath.EvalSymlinks(cleaned); err == nil {
-					cleaned = evaled
+				// Evaluate symlinks before lexical Clean so nested links + ".." follow OS semantics.
+				resolved := linkTarget
+				if evaled, err := filepath.EvalSymlinks(linkTarget); err == nil {
+					resolved = evaled
+				} else {
+					resolved = filepath.Clean(linkTarget)
 				}
-				if !withinDir(realRoot, cleaned) {
+				if !withinDir(realRoot, resolved) {
 					return "", fmt.Errorf("%w: link resolves outside root for %q", ErrPathOutsideRoot, cleanSlash)
 				}
-				relTarget, err := filepath.Rel(realRoot, cleaned)
+				relTarget, err := filepath.Rel(realRoot, resolved)
 				if err != nil {
 					return "", fmt.Errorf("%w: link escapes root for %q", ErrPathOutsideRoot, cleanSlash)
 				}
@@ -201,7 +204,11 @@ func resolveWithinRoot(realRoot, cleanSlash string) (string, error) {
 			}
 			// Relative link target: prepend its segments to queue so nested links
 			// and any ".." segments are resolved in OS order relative to cur.
-			prefix := strings.Split(strings.ReplaceAll(linkTarget, "\\", "/"), "/")
+			relLink := linkTarget
+			if filepath.Separator == '\\' {
+				relLink = strings.ReplaceAll(relLink, "\\", "/")
+			}
+			prefix := strings.Split(relLink, "/")
 			queue = append(prefix, queue...)
 			continue
 		}

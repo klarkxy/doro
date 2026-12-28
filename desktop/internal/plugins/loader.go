@@ -765,8 +765,8 @@ func validateHooks(p *Plugin, data []byte, rootDir string) {
 		}
 		for i, rawHandler := range rawHandlers {
 			var h struct {
-				Command string   `json:"command"`
-				Args    []string `json:"args"`
+				Command string          `json:"command"`
+				Args    json.RawMessage `json:"args"`
 			}
 			field := fmt.Sprintf("hooks.json.%s[%d]", ev, i)
 			if isJSONNull(rawHandler) || json.Unmarshal(rawHandler, &h) != nil {
@@ -781,6 +781,20 @@ func validateHooks(p *Plugin, data []byte, rootDir string) {
 			} else if _, err := ContainPluginRootExpr(rootDir, h.Command, true); err != nil {
 				meta.Valid = false
 				p.addWarn("path_traversal", field+".command", fmt.Sprintf("hook handler command rejected: %v", err))
+			}
+			if len(h.Args) > 0 {
+				var rawArgs []json.RawMessage
+				if isJSONNull(h.Args) || json.Unmarshal(h.Args, &rawArgs) != nil || rawArgs == nil {
+					meta.Valid = false
+					p.addWarn("invalid_hook_args", field+".args", "hook handler args must be an array of strings")
+				} else {
+					for aIdx, aRaw := range rawArgs {
+						if _, ok := decodeNonNullString(aRaw); !ok {
+							meta.Valid = false
+							p.addWarn("invalid_hook_args", fmt.Sprintf("%s.args[%d]", field, aIdx), "hook handler arg must be a non-null string")
+						}
+					}
+				}
 			}
 			p.Capabilities.Hooks = append(p.Capabilities.Hooks, meta)
 		}
@@ -800,12 +814,21 @@ func parseSkillFrontmatter(data []byte, fallbackName string) (name, description 
 	if end < 0 {
 		return name, ""
 	}
+	rootIndent := -1
 	for _, line := range strings.Split(rest[:end], "\n") {
-		// Skip blank lines, comments, and indented nested YAML keys.
-		if line == "" || line[0] == ' ' || line[0] == '\t' || line[0] == '#' {
+		trimmed := strings.TrimLeft(line, " \t")
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-		k, v, ok := strings.Cut(line, ":")
+		indent := len(line) - len(trimmed)
+		if rootIndent < 0 {
+			rootIndent = indent
+		}
+		// Skip nested keys indented deeper than the root mapping.
+		if indent != rootIndent {
+			continue
+		}
+		k, v, ok := strings.Cut(trimmed, ":")
 		if !ok {
 			continue
 		}

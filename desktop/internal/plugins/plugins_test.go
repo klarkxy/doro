@@ -550,3 +550,55 @@ func TestReconcileRefreshDeleteAndWorkspaceIsolation(t *testing.T) {
 	_ = mgrA.Close()
 	_ = mgrB.Close()
 }
+
+func TestP2HookNullArgsIndentedSkillAndRollback(t *testing.T) {
+	// 1. Null hook args rejected while valid handler survives; uniformly indented SKILL.md parsed.
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "plugin.json"), `{
+		"$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+		"name": "p2-checks"
+	}`)
+	writeFile(t, filepath.Join(dir, "hooks.json"), `{
+		"$schema": "https://agent-plugins.org/schemas/1.1.0/hooks.schema.json",
+		"hooks": {
+			"Stop": [
+				{"command": "doro", "args": [null]},
+				{"command": "doro", "args": ["ok"]}
+			]
+		}
+	}`)
+	writeFile(t, filepath.Join(dir, "skills", "indented", "SKILL.md"), "---\n  name: indented-skill\n  description: indented desc\n  meta:\n    name: nested-skip\n---\nbody\n")
+	p := LoadDir(dir, "test:p2")
+	if !p.Valid {
+		t.Fatalf("unexpected invalid: %+v", p.Diagnostics)
+	}
+	if len(p.Capabilities.Hooks) != 2 || p.Capabilities.Hooks[0].Valid || !p.Capabilities.Hooks[1].Valid {
+		t.Fatalf("unexpected hook args validation: %+v", p.Capabilities.Hooks)
+	}
+	if len(p.Capabilities.Skills) != 1 || p.Capabilities.Skills[0].Name != "indented-skill" || p.Capabilities.Skills[0].Description != "indented desc" {
+		t.Fatalf("indented skill frontmatter failed: %+v", p.Capabilities.Skills)
+	}
+
+	// 2. View registration failure rolls back commands cleanly.
+	statePath := filepath.Join(t.TempDir(), "doro", "plugins.json")
+	writeFile(t, statePath, `{"version":1,"plugins":{"doro-workbench-sample":{"enabled":true,"pinned":true}}}`)
+	mgr := NewManager(statePath, Discover([]*Plugin{BundledSample()}), HostHooks{
+		RegisterView: func(_ *Plugin, _ ViewSpec) (func(), error) {
+			return nil, os.ErrPermission
+		},
+	})
+	if mgr.Commands().Count() != 0 {
+		t.Fatalf("commands leaked after RegisterView failure: %d", mgr.Commands().Count())
+	}
+	if e := mgr.Lookup("doro-workbench-sample"); e == nil || e.Enabled {
+		t.Fatalf("expected plugin disabled after RegisterView rollback: %+v", e)
+	}
+	// Updating another plugin preserves v1 bundled sample choice when upgrading to v2.
+	if err := MergeSaveState(statePath, map[string]PersistedPlugin{"dir::/other::foo": {Enabled: true}}); err != nil {
+		t.Fatal(err)
+	}
+	upgraded := LoadState(statePath)
+	if upgraded.Version != 2 || !upgraded.Plugins["bundled::doro-workbench-sample"].Pinned {
+		t.Fatalf("v1 bundled sample state lost on v2 upgrade: %+v", upgraded)
+	}
+}

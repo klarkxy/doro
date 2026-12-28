@@ -135,6 +135,19 @@ func TestHostCapsAll9CombinationsModulesAndGlobalsMatrix(t *testing.T) {
 					if got := toStringSlice(t, fsKeysRes.Value); !slices.Equal(got, wantFSKeys) {
 						t.Fatalf("fs exports = %v, want %v", got, wantFSKeys)
 					}
+					if caps.FS == FSRead && caps.Exec {
+						fsHelpRes, err := sess.Submit(ctx, mode.Request{Code: `help("fs")`})
+						if err != nil {
+							t.Fatalf("help(fs): %v", err)
+						}
+						fsHelp := fsHelpRes.Value.(string)
+						if strings.Contains(strings.ToLower(fsHelp), "read-only") {
+							t.Errorf("help(\"fs\") under fs:read,exec must not say read-only: %q", fsHelp)
+						}
+						if !strings.Contains(fsHelp, "PathGuard") || !strings.Contains(fsHelp, "OS sandbox") {
+							t.Errorf("help(\"fs\") under fs:read,exec should distinguish PathGuard from OS sandbox: %q", fsHelp)
+						}
+					}
 					checkJS(t, sess, `globalThis.fs === require("fs")`, true)
 					checkJS(t, sess, `globalThis.glob === require("fs").glob`, true)
 					checkJS(t, sess, `(await fs.read("hello.txt")).content`, "hello")
@@ -227,8 +240,29 @@ func TestHostCapsAll9CombinationsModulesAndGlobalsMatrix(t *testing.T) {
 				} else {
 					checkJS(t, sess, `typeof globalThis.process === "undefined"`, true)
 					msg := expectRequireError(t, sess, "process")
-					if !strings.Contains(msg, "--cap env") {
-						t.Errorf("require(\"process\") error missing --cap env hint: %q", msg)
+					if !strings.Contains(msg, "--cap env") || !strings.Contains(msg, "--cap exec") {
+						t.Errorf("require(\"process\") error missing --cap env/--cap exec hint: %q", msg)
+					}
+					if caps.HasWorkspace() && !strings.Contains(msg, "pwd()") {
+						t.Errorf("require(\"process\") error with workspace missing pwd() hint: %q", msg)
+					}
+					procHelpRes, err := sess.Submit(ctx, mode.Request{Code: `help("process")`})
+					if err != nil {
+						t.Fatalf("help(process): %v", err)
+					}
+					procHelp := procHelpRes.Value.(string)
+					if !strings.Contains(procHelp, "--cap env") || !strings.Contains(procHelp, "--cap exec") {
+						t.Errorf("help(\"process\") when absent missing --cap env/--cap exec hint: %q", procHelp)
+					}
+					if caps.HasWorkspace() && !strings.Contains(procHelp, "pwd()") {
+						t.Errorf("help(\"process\") with workspace missing pwd() hint: %q", procHelp)
+					}
+					envHelpRes, err := sess.Submit(ctx, mode.Request{Code: `help("process.env")`})
+					if err != nil {
+						t.Fatalf("help(process.env): %v", err)
+					}
+					if envHelp := envHelpRes.Value.(string); !strings.Contains(envHelp, "--cap env") || !strings.Contains(envHelp, "--cap exec") {
+						t.Errorf("help(\"process.env\") when absent missing --cap env/--cap exec hint: %q", envHelp)
 					}
 				}
 

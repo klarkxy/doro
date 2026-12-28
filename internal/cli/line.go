@@ -635,29 +635,15 @@ func (a *App) buildAgentSystemPromptWithConfig(eff EffectiveConfig, sp ResolvedS
 	return sp.Build(defaultBase)
 }
 
-func inferHostCapsForPrompt(eff EffectiveConfig) hostcap.HostCaps {
-	if eff.HostCaps != nil {
-		if len(eff.HostCaps) == 0 {
-			return hostcap.None()
-		}
-		if caps, err := hostcap.ParseList(eff.HostCaps); err == nil {
-			return caps
-		}
+func resolvedHostCapsForPrompt(eff EffectiveConfig) hostcap.HostCaps {
+	if len(eff.HostCaps) == 0 {
 		return hostcap.None()
 	}
-	if len(eff.RegisteredModules) > 0 {
-		hasFS := slices.Contains(eff.RegisteredModules, "fs")
-		hasExec := slices.Contains(eff.RegisteredModules, "exec")
-		switch {
-		case hasFS && hasExec:
-			return hostcap.FullLocal()
-		case hasFS:
-			return hostcap.ReadOnly()
-		case hasExec:
-			return hostcap.HostCaps{Exec: true, Env: true}
-		}
+	caps, err := hostcap.ParseList(eff.HostCaps)
+	if err != nil {
+		return hostcap.None()
 	}
-	return hostcap.None()
+	return caps
 }
 
 func buildAgentSystemPrompt(eff EffectiveConfig, extra string) string {
@@ -675,7 +661,7 @@ func buildAgentSystemPrompt(eff EffectiveConfig, extra string) string {
 		sections = append(sections, eff.taskIndex)
 	}
 
-	caps := inferHostCapsForPrompt(eff)
+	caps := resolvedHostCapsForPrompt(eff)
 
 	// Determine actually mounted MCP modules from RegisteredModules (do not advertise
 	// require("mcp") solely from MCPServers metadata when the module is not mounted).
@@ -761,8 +747,11 @@ func buildAgentSystemPrompt(eff EffectiveConfig, extra string) string {
 	}
 
 	if len(capParts) == 0 {
-		sections = append(sections, "Mounted capabilities: none (pure in-window JavaScript only; no host filesystem, command, or MCP modules are mounted).")
+		sections = append(sections, "Mounted capabilities: none (pure in-window JavaScript only; no host filesystem, command, environment, or MCP modules are mounted). If the user asks to read/edit files, run commands, or inspect host environment variables, explain that those host capabilities are not enabled in this window and tell them to rerun with the needed `--cap` flag (for example `--cap fs:read`, `--cap fs`, `--cap exec`, `--cap fs,exec`, or `--cap env`).")
 	} else {
+		if caps.IsEmpty() && eff.Mode == ModePrompt {
+			capParts = append([]string{"Built-in host capabilities: none (no local filesystem, command, or environment modules are mounted; if the user asks for local file, command, or host env access, explain that it is not enabled and suggest rerunning with `--cap fs:read`, `--cap fs,exec`, or `--cap env`)."}, capParts...)
+		}
 		sections = append(sections, strings.Join(capParts, "\n"))
 	}
 

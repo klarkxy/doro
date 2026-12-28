@@ -498,20 +498,28 @@ func New(cfg Config) (server *Server, err error) {
 	var toolDesc, serverInstructions, summary string
 	if cfg.ModuleFactory != nil {
 		// The factory replaces the startup registry. It may vary by session.
-		toolDesc, serverInstructions = describeMCPCapabilities(nil, false, nil)
+		toolDesc, serverInstructions = describeMCPCapabilities(nil, nil, false, nil)
 		summary = "Capabilities vary by window. Use help.search(query)."
 	} else {
 		var native, packages []string
 		summary, native, packages = catalog.StartupCatalogWithBudget(reg, redact, cfg.MaxSummaryBytes)
 		var local []string
+		localSet := make(map[string]bool)
 		if sr, ok := reg.(interface{ ListSourcePackages() []string }); hasLocalModules && ok {
 			for _, name := range sr.ListSourcePackages() {
 				if _, visible := slices.BinarySearch(packages, name); visible {
 					local = append(local, name)
+					localSet[name] = true
 				}
 			}
 		}
-		toolDesc, serverInstructions = describeMCPCapabilities(native, hasLocalModules, local)
+		var builtinPackages []string
+		for _, pkg := range packages {
+			if !localSet[pkg] {
+				builtinPackages = append(builtinPackages, pkg)
+			}
+		}
+		toolDesc, serverInstructions = describeMCPCapabilities(native, builtinPackages, hasLocalModules, local)
 	}
 	toolDesc, serverInstructions = redactMCPDescriptions(toolDesc, serverInstructions, summary, cfg.MaxSummaryBytes, redact)
 
@@ -556,10 +564,12 @@ func redactMCPDescriptions(description, instructions, summary string, budget int
 	return desc, inst
 }
 
-func describeMCPCapabilities(native []string, hasModulesDir bool, virtualModules []string) (toolDesc, serverInstructions string) {
+func describeMCPCapabilities(native, builtinPackages []string, hasModulesDir bool, virtualModules []string) (toolDesc, serverInstructions string) {
 	var mountParts []string
 	if len(native) > 0 {
 		mountParts = append(mountParts, fmt.Sprintf("mounted modules (%s)", strings.Join(native, ", ")))
+	} else if len(builtinPackages) > 0 {
+		mountParts = append(mountParts, fmt.Sprintf("mounted packages (%s)", strings.Join(builtinPackages, ", ")))
 	}
 	// Only mounted mcp/<name> modules represent configured services.
 	var verifiedMCP []string

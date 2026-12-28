@@ -47,6 +47,8 @@ type HostBridge struct {
 	win              *Window
 	sess             *mode.Session
 	vm               *bridgedHostVM
+	sessionID        string
+	generation       int
 	bootstrappedSess *mode.Session
 	mountedHasDoro   bool
 	mountedDoroName  string
@@ -453,6 +455,7 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 		}
 		b.mu.Lock()
 		b.sess = sess
+		b.sessionID, b.generation = spec.SessionID, spec.VMGeneration
 		b.vm = vm
 		if bootstrapped {
 			b.bootstrappedSess = sess

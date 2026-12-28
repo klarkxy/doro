@@ -95,7 +95,7 @@ func runFullCollaborationFlow(t *testing.T, model string, client llm.Client) {
 	req1 := w1.waiting.Peek()
 	if req1.confirm == nil || strings.TrimSpace(req1.confirm.Code) != plotJS || len(req1.confirm.Inputs) != 0 {
 		req1.decide(false)
-		t.Fatalf("refused unexpected chart tool request: %q", req1.detail)
+		t.Fatal("refused unexpected chart tool request (code mismatch)")
 	}
 	req1.decide(true)
 	awaitUI(t, tt, w1, func() bool { return w1.run.Peek() == nil })
@@ -124,7 +124,7 @@ func runFullCollaborationFlow(t *testing.T, model string, client llm.Client) {
 	req2 := w1.waiting.Peek()
 	if req2.confirm == nil || strings.TrimSpace(req2.confirm.Code) != fullCollabFormJS || len(req2.confirm.Inputs) != 0 {
 		req2.decide(false)
-		t.Fatalf("refused unexpected form tool request: %q", req2.detail)
+		t.Fatal("refused unexpected form tool request (code mismatch)")
 	}
 	req2.decide(true)
 	awaitUI(t, tt, w1, func() bool { return w1.waiting.Peek() != nil && w1.waiting.Peek().viewPrompt != nil })
@@ -138,6 +138,9 @@ func runFullCollaborationFlow(t *testing.T, model string, client llm.Client) {
 	}
 	awaitUI(t, tt, w1, func() bool { return w1.run.Peek() == nil })
 	tt.Advance(400 * time.Millisecond)
+	if w1.lastEnd == nil || w1.lastEnd.StopReason != agent.StopCompleted || w1.lastEnd.Error != "" {
+		t.Fatalf("form follow-up turn did not complete cleanly: %+v", w1.lastEnd)
+	}
 
 	// 5) Human consumes the real JS object returned by ask_view inside the same shared VM.
 	switchMode(t, tt, w1, false)
@@ -314,11 +317,21 @@ func TestMixed10000(t *testing.T) {
 	var mBefore runtime.MemStats
 	runtime.ReadMemStats(&mBefore)
 
+	var peakHeap uint64
+	samplePeak := func() {
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		if ms.HeapAlloc > peakHeap {
+			peakHeap = ms.HeapAlloc
+		}
+	}
+
 	firstStart := time.Now()
 	p.rows.Set(rows)
 	p.number = id
 	tt.Frame()
 	firstFrame := time.Since(firstStart)
+	samplePeak()
 
 	if !p.list.AtEnd() {
 		t.Fatal("expected 10,000-row list to start at end")
@@ -331,25 +344,28 @@ func TestMixed10000(t *testing.T) {
 		p.list.ScrollBy(-420)
 		tt.Frame()
 		scrollSamples = append(scrollSamples, time.Since(t0))
+		samplePeak()
 	}
 	slices.Sort(scrollSamples)
-	scrollMedian := scrollSamples[len(scrollSamples)/2]
-	scrollP95 := scrollSamples[(len(scrollSamples)*19)/20]
+	n := len(scrollSamples)
+	scrollMedian := (scrollSamples[n/2-1] + scrollSamples[n/2]) / 2
+	p95Idx := (n*95+99)/100 - 1
+	scrollP95 := scrollSamples[p95Idx]
 
-	// Return to end and measure active prompt input latency.
+	// Return to end and measure active prompt input latency (tt.Type already runs a frame).
 	a.bottom()
 	tt.Frame()
 	inStart := time.Now()
 	tt.Type("1 + 1")
-	tt.Frame()
 	inputLatency := time.Since(inStart)
+	samplePeak()
+	if got := p.draft.String(); got != "1 + 1" {
+		t.Fatalf("active prompt did not receive typed input: %q", got)
+	}
 
-	var mPeak runtime.MemStats
-	runtime.ReadMemStats(&mPeak)
-
-	// Close workspace and measure heap release.
+	// Close tester & workspace (releasing retained UI/VM references) and measure heap release.
+	tt.Close()
 	a.close()
-	p.rows.Set(nil)
 	rows = nil
 	runtime.GC()
 	runtime.GC()
@@ -359,7 +375,7 @@ func TestMixed10000(t *testing.T) {
 	t.Logf("TestMixed10000 (%s/%s, %s, %d CPUs): first_frame=%v scroll_median=%v scroll_p95=%v input_latency=%v heap_before=%.1fMiB heap_peak=%.1fMiB heap_after_close=%.1fMiB",
 		runtime.GOOS, runtime.GOARCH, runtime.Version(), runtime.NumCPU(),
 		firstFrame, scrollMedian, scrollP95, inputLatency,
-		float64(mBefore.HeapAlloc)/(1<<20), float64(mPeak.HeapAlloc)/(1<<20), float64(mAfter.HeapAlloc)/(1<<20))
+		float64(mBefore.HeapAlloc)/(1<<20), float64(peakHeap)/(1<<20), float64(mAfter.HeapAlloc)/(1<<20))
 
 	if firstFrame > 3*time.Second {
 		t.Fatalf("first frame too slow: %v", firstFrame)
@@ -392,9 +408,17 @@ func TestThemeAndLayoutShowcase(t *testing.T) {
 	runLine(t, tt, p, plotJS)
 	tt.Advance(500 * time.Millisecond)
 
-	// Open right read-only preview panel so wide screenshot shows sidebar + trace/chart + preview.
-	if err := tt.Click("预览"); err == nil {
-		tt.Advance(300 * time.Millisecond)
+	// Open right read-only preview panel and load metrics.csv table before wide screenshots.
+	if err := tt.Click("预览"); err != nil {
+		t.Fatalf("open read-only preview panel: %v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	if err := tt.Click("预览文件 metrics.csv"); err != nil {
+		t.Fatalf("open metrics.csv preview: %v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	if !tt.HasText("共 5 行 · 2 列") {
+		t.Fatalf("expected metrics.csv 5x2 table preview rendered: %.800s", strings.Join(tt.Texts(), " "))
 	}
 	tt.Resize(1280, 800)
 	tt.Advance(300 * time.Millisecond)

@@ -133,16 +133,16 @@ go test -count=1 -run '^$' . -args -native-host
 
 ### Windows x64 便携打包、安装、升级与回退
 
-使用仓库内置脚本可生成独立可解压运行的 Windows x64 便携包（自动按 `desktop/mygo.json` 嵌入 `assets/brand/doro.ico` 作为可执行文件图标，并生成 `BUILD.txt`、`快速开始.txt`、`sample.js`、`CLI.md`、`LICENSE`、`desktop/README.md`、`desktop/NOTICES.md`、`SHA256SUMS` 与 `.zip`）：
+在 `desktop` 目录内执行仓库内置脚本可生成独立可解压运行的 Windows x64 便携包（自动按 `desktop/mygo.json` 嵌入 `assets/brand/doro.ico` 作为可执行文件图标，并生成 `BUILD.txt`、`快速开始.txt`、`sample.js`、`CLI.md`、`LICENSE`、`desktop/README.md`、`desktop/NOTICES.md`、`SHA256SUMS` 与 `.zip`）：
 
 ```powershell
-pwsh -File desktop/scripts/pack-windows.ps1 -OutDir H:\Temp\doro-desktop-dist
+pwsh -File scripts/pack-windows.ps1 -OutDir H:\Temp\doro-desktop-dist
 # 若本机已有预编译的 mygo.exe，可通过 -MyGoPath 指定以跳过构建工具编译：
-pwsh -File desktop/scripts/pack-windows.ps1 -OutDir H:\Temp\doro-desktop-dist -MyGoPath H:\Temp\doro-gui-365\mygo.exe
+pwsh -File scripts/pack-windows.ps1 -OutDir H:\Temp\doro-desktop-dist -MyGoPath H:\Temp\doro-gui-365\mygo.exe
 ```
 
-- **构建依赖与版本**：Go 1.27.x（windows/amd64，无需 CGO）、MyGo `v1.0.0-beta.15`、CrychicUI `v1.1.1`。产物不含密钥、自动启动项或已保存对话，未签名。
-- **安装（免安装便携运行）**：校验 `.zip.sha256` 或解压后目录内 `SHA256SUMS`，直接运行 `doro Desktop.exe`；若需指定项目目录，可在目标工作区的 PowerShell 中通过绝对路径启动。
+- **构建依赖与版本**：Go 1.27.3 或更高版本（windows/amd64，无需 CGO）、MyGo `v1.0.0-beta.15`、CrychicUI `v1.1.1`。产物不含密钥、自动启动项或已保存对话，未签名。
+- **安装（免安装便携运行）**：校验 `.zip.sha256` 或解压后目录内 `SHA256SUMS`，直接运行 `doro Desktop.exe`。首次启动若无已保存的工作区状态，会在启动时的当前目录创建默认项目；已有工作区状态时将恢复上次打开的项目与窗口，可在左侧栏点击「添加项目」切入新工作区。
 - **升级**：关闭所有运行中的 `doro Desktop.exe`，将新版本压缩包解压到**新目录**并启动。用户模型配置（`CLI.md`）与窗口布局/项目索引（用户配置目录下 `doro/`）自动沿用。
 - **回退**：关闭新版本，直接运行旧目录中的 `doro Desktop.exe` 即可；切换版本不删除已有用户配置或归档快照。
 

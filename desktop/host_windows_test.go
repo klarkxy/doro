@@ -15,6 +15,7 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+var nativeAgent = flag.Bool("native-agent", false, "validate the synthetic Magpie workflow on a hidden native window")
 var nativeWeb = flag.Bool("native-web", false, "include an untrusted static WebView2 fixture in the Windows smoke test")
 var nativeHost = flag.Bool("native-host", false, "exercise a hidden Windows native doro window")
 
@@ -22,7 +23,12 @@ var nativeHost = flag.Bool("native-host", false, "exercise a hidden Windows nati
 // ui.NewTester and need neither a desktop session nor a WebView runtime.
 func TestMain(m *testing.M) {
 	flag.Parse()
-	if *nativeHost || *nativeWeb {
+	if *nativeAgent {
+		if err := smokeAgentHost(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	} else if *nativeHost || *nativeWeb {
 		if err := smokeHost(); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)

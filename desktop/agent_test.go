@@ -38,16 +38,14 @@ func mockAgent() llm.Client {
 	)
 }
 
-func agentFixture(t *testing.T, model string, client llm.Client) (*workspace, *ui.Tester) {
-	t.Helper()
-	dir, home := t.TempDir(), t.TempDir()
+func testAgentWorkspace(dir, home, model string, client llm.Client) (*workspace, error) {
 	cfg := filepath.Join(home, "test.json")
 	data, err := json.Marshal(map[string]any{"protocol": "openai", "model": model, "base_url": "http://127.0.0.1:3425/v1", "models": []string{model, "mock-alt"}})
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
 	if err = os.WriteFile(cfg, data, 0600); err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
 	open := configured(func(app *cli.App) {
 		app.LLMClient = client
@@ -61,7 +59,12 @@ func agentFixture(t *testing.T, model string, client llm.Client) (*workspace, *u
 			return ""
 		}
 	}, "--config", cfg, "--workdir", dir, "--max-steps", "4", "--max-duration", "90s", "--max-tool-calls", "2", "--confine-workdir")
-	a, err := workspaceWith(dir, "", open)
+	return workspaceWith(dir, "", open)
+}
+
+func agentFixture(t *testing.T, model string, client llm.Client) (*workspace, *ui.Tester) {
+	t.Helper()
+	a, err := testAgentWorkspace(t.TempDir(), t.TempDir(), model, client)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,13 +101,15 @@ func awaitUI(t *testing.T, tt *ui.Tester, p *sheet, condition func() bool) {
 	}
 }
 
+const liveQuestion = "只调用一次 run_code，不要传 inputs。必须逐字执行以下一行代码（含英文标点），不要添加任何内容。拿到结果后用中文回复计算结果。代码如下\n" + fixtureCall
+
 func runAgentFlow(t *testing.T, model string, client llm.Client) {
 	a, tt := agentFixture(t, model, client)
 	p := a.active()
 	switchMode(t, tt, p, false)
 	runLine(t, tt, p, "const baseline = 30")
 	switchMode(t, tt, p, true)
-	question := "只调用一次 run_code，不要传 inputs。必须逐字执行以下一行代码（含英文标点），不要添加任何内容。拿到结果后用中文回复计算结果。代码如下\n" + fixtureCall
+	question := liveQuestion
 	if client != nil {
 		question = "请使用窗口变量 baseline 和我的补充回答计算结果。"
 	}

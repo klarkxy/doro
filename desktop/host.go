@@ -26,7 +26,7 @@ func standalone(a *workspace, p *sheet) error {
 	}
 	p.win = w
 	p.backend = w
-	p.release = func() { _ = w.Close() }
+	p.release = sync.OnceFunc(func() { _ = w.Close() })
 	return nil
 }
 
@@ -187,7 +187,7 @@ func (v *interaction) decide(allow bool) {
 // Only an explicit user answer resumes a question. The JS/AI prompt mode
 // never determines a permission decision.
 func (v *interaction) answer(text string, asJS bool) bool {
-	if v.question == nil || strings.TrimSpace(text) == "" {
+	if v.question == nil || (!asJS && strings.TrimSpace(text) == "") {
 		return false
 	}
 	code, cls := console.PrepareInput(text, !asJS)

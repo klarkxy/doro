@@ -547,6 +547,18 @@ func ValidateEffort(effort ReasoningEffort, caps Capabilities) error {
 	return nil
 }
 
+// ValidateEffortBudget applies the output limits used by the provider adapter.
+func ValidateEffortBudget(protocol Protocol, model string, effort ReasoningEffort, caps Capabilities, maxTokens int) error {
+	if err := ValidateEffort(effort, caps); err != nil {
+		return err
+	}
+	if protocol == ProtocolAnthropic {
+		_, err := resolveAnthropicThinkingAndMaxTokens(model, effort, caps, maxTokens, 0)
+		return err
+	}
+	return nil
+}
+
 // EffortFieldEnabled reports whether the wire profile permits sending
 // reasoning effort. Only Chat Completions has the field-name override.
 func EffortFieldEnabled(protocol Protocol, model string, compat CompatConfig) bool {

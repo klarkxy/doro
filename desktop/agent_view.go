@@ -52,7 +52,10 @@ func (a *workspace) busy(p *sheet) {
 			}
 			send := func() { v.answer(v.reply.Peek(), v.asJS.Peek()) }
 			box := ui.TextArea(v.reply).Lines(1, 10).OnSubmit(send)
-			v.field = box.Label("回答问题").AutoFocus(ui.FocusOptions{PreventScroll: true})
+			v.field = box.Label("回答问题")
+			if a.current.Peek() == p.id && !a.picker.Peek() && !a.drawer.Peek() && !a.inspector.Peek() {
+				v.field.AutoFocus(ui.FocusOptions{PreventScroll: true})
+			}
 			ui.Row().Style(s.Gap(10)).Children(func() {
 				ui.Checkbox(v.asJS, "按 JavaScript 求值")
 				ui.Spacer()
@@ -73,7 +76,7 @@ func (a *workspace) markdownRow(r *row) {
 }
 
 func (a *workspace) modelButton() {
-	ui.Show(func() bool { return a.active().model.Get() != "" }, func() {
+	ui.Show(func() bool { return !a.active().ended.Get() && a.active().model.Get() != "" }, func() {
 		button := ui.ButtonBase().KeepFocus().Label("选择模型").Tooltip(func() string { return a.active().model.Get() }).Style(s.Padding(6, 9), s.Radius(6), s.MaxWidth(255),
 			s.Hover(s.Background(s.Palette.SurfaceHover)))
 		button.Children(func() {
@@ -88,7 +91,8 @@ func (a *workspace) modelButton() {
 				ui.Icon(icon.Must("chevron-down")).Style(s.Width(14), s.Height(14))
 			})
 		})
-		open := ui.NewSignal(false)
+		open := a.picker
+		ui.OnCleanup(func() { open.Set(false) })
 		ui.Watch(open.Get, func(show, _ bool) {
 			if !show && button.Valid() {
 				a.c.Post(func() {
@@ -142,7 +146,7 @@ func (a *workspace) modelButton() {
 											return
 										}
 										msg.Set("")
-									}).Style(s.FontSize(12), s.Padding(5))
+									}).Style(s.FontSize(12), s.Padding(5)).Disabled(func() bool { return p.run.Get() != nil || p.ended.Get() || !p.win.Doro().AllowsReasoningEffort(e) })
 								}
 							})
 						}

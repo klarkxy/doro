@@ -293,3 +293,46 @@ func TestInspectionKeyBudgetPreservesOtherBindings(t *testing.T) {
 		t.Fatal("large binding prevented independent values from being inspected")
 	}
 }
+func TestProtectedNumbersStayOutOfRecordsAndEvents(t *testing.T) {
+	for _, sample := range []bool{false, true} {
+		w, err := New(Config{ModeOptions: mode.Options{SamplePreviews: sample, Redact: strings.NewReplacer("0.00000012", "***").Replace}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		for _, code := range []string{"const tiny=1.2e-7; tiny", "({tiny,nested:[tiny]})", "[tiny,()=>42]"} {
+			seen := false
+			_, err := w.Submit(t.Context(), console.SubmitRequest{Code: code}, func(ev console.WindowEvent) error {
+				if v := ev.ToolResult; v != nil && v.HasResult {
+					seen = true
+					text := fmt.Sprint(v.Result)
+					if strings.Contains(text, "1.2e") || strings.Contains(text, "0.00000012") {
+						t.Errorf("unmasked event in %q (sample=%v)", code, sample)
+					}
+				}
+				return nil
+			})
+			if err != nil || !seen {
+				t.Fatalf("submit %q: %v", code, err)
+			}
+		}
+		info, err := w.Inspect(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ref := range info.Results {
+			if strings.Contains(ref.Description, "1.2e") {
+				t.Error("unmasked reference")
+			}
+		}
+		for _, turn := range w.Record().History(0) {
+			if strings.Contains(fmt.Sprint(turn.Result, turn.FoldedResult), "1.2e") {
+				t.Error("unmasked public record")
+			}
+		}
+		res, err := w.Session().Submit(t.Context(), mode.Request{Code: "tiny===1.2e-7 && _1===tiny"})
+		if err != nil || res.Value != true {
+			t.Fatal("redaction mutated the live JS binding")
+		}
+	}
+}

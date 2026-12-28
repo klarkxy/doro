@@ -239,3 +239,15 @@ func TestReviewResultRedactionAndExpiry(t *testing.T) {
 		t.Fatal("stale snapshot after interrupt")
 	}
 }
+func TestCompletionFiltersGeneratedMetadata(t *testing.T) {
+	view := window.Inspection{Variables: []window.Variable{{Name: "profile", Value: map[string]any{"items": []any{1, 2, 3}}}}}
+	redact := strings.NewReplacer("profile.items.map", "***", "Array(3)", "***").Replace
+	for _, src := range []string{"profile.it", "profile.items.ma"} {
+		at, items := completions(&view, src)
+		for _, it := range displayCandidates(src[:at], items, redact) {
+			if it.Label == "map" || it.Detail == "Array(3)" {
+				t.Fatal("sensitive synthetic metadata")
+			}
+		}
+	}
+}

@@ -152,7 +152,7 @@ func (p *PublicRecord) liveResults(vmID string, history []string) []ResultRefere
 		lines[name] = ResultReference{Name: name, Description: line, Turn: t.TurnSeq}
 	}
 	var out []ResultReference
-	for i := len(history) - 1; i >= 0 && len(out) < 24; i-- {
+	for i := len(history) - 1; i >= 0; i-- {
 		if line, ok := lines[history[i]]; ok {
 			out = append(out, line)
 		}

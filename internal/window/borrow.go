@@ -360,7 +360,7 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		if !res.HasResult || res.IsUndefined {
 			return map[string]any{askSentinelUndefined: true}, nil
 		}
-		if res.ResultRef != "" {
+		if hasNumberedResult(res) {
 			return map[string]any{askSentinelTurnVar: res.ResultRef}, nil
 		}
 		// No result slot could be committed. The serialized display value

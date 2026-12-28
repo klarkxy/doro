@@ -459,11 +459,9 @@ func (r *row) display(p *sheet) string {
 		if r.expired(p) {
 			return r.archived
 		}
-		if p.run.Get() == nil {
-			view := p.snapshot.Get()
-			if view == nil || !slices.ContainsFunc(view.Results, func(ref window.ResultReference) bool { return ref.Turn == r.turn && ref.Name == r.caption }) {
-				return r.archived
-			}
+		view := p.snapshot.Get()
+		if view == nil || !slices.ContainsFunc(view.Results, func(ref window.ResultReference) bool { return ref.Turn == r.turn && ref.Name == r.caption }) {
+			return r.archived
 		}
 	}
 	return r.text

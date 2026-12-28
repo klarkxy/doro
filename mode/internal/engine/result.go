@@ -578,11 +578,9 @@ func (s *jsonResultState) redactValue(v any, redact func(string) string) any {
 		}
 		return masked
 	case int64, float64:
-		if s.samplePreviews {
-			if masked := redactNumber(x, redact); masked != x {
-				s.needsMarshal = true
-				return masked
-			}
+		if masked := redactNumber(x, redact); masked != x {
+			s.needsMarshal = true
+			return masked
 		}
 	case string:
 		if masked := redact(x); masked != x {
@@ -760,6 +758,12 @@ func (f *previewFormatter) writeValue(v moejs.Value, depth int) {
 			f.mixed = true
 			f.writeStr(moejsengine.NumberToGoString(num))
 			return
+		}
+		if !f.rt.samplePreviews && f.rt.redact != nil {
+			if masked, ok := redactNumber(exportJSNumber(num), f.rt.redact).(string); ok {
+				f.writeMaskedString(masked, true)
+				return
+			}
 		}
 		f.writeStr(moejsengine.NumberToGoString(num))
 		return

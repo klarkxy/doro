@@ -592,6 +592,28 @@ func redactNumber(value any, redact func(string) string) any {
 		if masked := redact(raw); masked != raw {
 			return masked
 		}
+		// JSON, JS, Go display and native tree controls do not use the
+		// same exponent thresholds. Check the alternate spellings before
+		// a numeric literal reaches any transcript, preview or clipboard.
+		var number float64
+		switch n := value.(type) {
+		case float64:
+			number = n
+		case int64:
+			number = float64(n)
+		default:
+			return value
+		}
+		previous := raw
+		for _, format := range []byte{'f', 'g'} {
+			text := strconv.FormatFloat(number, format, -1, 64)
+			if text != raw && text != previous {
+				if masked := redact(text); masked != text {
+					return masked
+				}
+			}
+			previous = text
+		}
 	}
 	return value
 }

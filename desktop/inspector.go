@@ -145,7 +145,7 @@ func (a *workspace) liveInspector(p *sheet) {
 					})
 					ui.Divider()
 					ui.Text("最近结果").Style(s.FontWeight(s.Semibold))
-					for _, result := range view.Results {
+					for _, result := range view.Results[:min(len(view.Results), 24)] {
 						label := result.Name
 						ui.ButtonBase().KeepFocus().Label("插入 "+label).Disabled(func() bool { return p.run.Get() != nil || p.ended.Get() || !p.live.Get() }).
 							OnClick(func() { a.insertReference(p, view, label) }).Style(s.Radius(6), s.Padding(8), s.Background(surface)).Children(func() {

@@ -220,7 +220,7 @@ func completions(view *window.Inspection, before string) (int, []editor.Completi
 	var out []editor.Completion
 	seen := make(map[string]bool)
 	add := func(label, detail string, k editor.CompletionKind) {
-		if label == "" || !strings.HasPrefix(label, before[start:]) || seen[label] || len(out) >= 128 {
+		if label == "" || !strings.HasPrefix(label, before[start:]) || seen[label] || len(out) >= 50 {
 			return
 		}
 		seen[label] = true
@@ -288,6 +288,29 @@ func completions(view *window.Inspection, before string) (int, []editor.Completi
 	return start, out
 }
 
+// Some details and array methods are synthesized locally. Validate the
+// final spelling, including its receiver, before populating the menu.
+func displayCandidates(prefix string, items []editor.Completion, redact func(string) string) []editor.Completion {
+	if redact == nil || len(items) == 0 {
+		return items
+	}
+	if len(prefix) > 8192 {
+		return nil
+	}
+	out := items[:0]
+	for _, item := range items {
+		full := prefix + item.Label
+		if redact(item.Label) != item.Label || redact(full) != full {
+			continue
+		}
+		if redact(item.Detail) != item.Detail {
+			item.Detail = ""
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
 func (p *sheet) matches(view *snapshot) bool {
 	if view == nil || p.ended.Peek() || p.run.Peek() != nil || !p.live.Peek() || p.snapshot.Peek() != view {
 		return false
@@ -304,7 +327,7 @@ func (a *workspace) hookCompletion(p *sheet, st *editor.State) func(editor.Input
 	st.RenderCompletions = func(panel ui.Element, menu *editor.CompletionMenu) {
 		opened = menu
 		ui.Effect(func() {
-			if p.snapshot.Get() != offered || a.current.Get() != p.id || p.run.Get() != nil {
+			if p.snapshot.Get() != offered || a.current.Get() != p.id || p.run.Get() != nil || st.Composing() {
 				if opened == menu {
 					menu.Close()
 					opened = nil
@@ -332,6 +355,7 @@ func (a *workspace) hookCompletion(p *sheet, st *editor.State) func(editor.Input
 			return false
 		}
 		start, items := completionsAt(&v.Inspection, text, offset)
+		items = displayCandidates(text[:start], items, p.redact)
 		if len(items) == 0 {
 			return false
 		}

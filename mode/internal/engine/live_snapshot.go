@@ -73,7 +73,7 @@ func (r *Runtime) liveNames(ctx context.Context, vm *moejs.Runtime, out *LiveSna
 	out.Signatures = make(map[string]map[string]string)
 	// Resolve only advertised metadata using the same visibility and
 	// already-loaded registration rules as require.available().
-	r.modLoader.visibleModules(func(m modules.ModuleInfo, _ *modules.NativeModule) bool {
+	r.modLoader.visibleModulesWhile(ctx.Err, func(m modules.ModuleInfo, _ *modules.NativeModule) bool {
 		if ctx.Err() != nil || len(out.Modules) >= 256 {
 			out.Partial = true
 			return false

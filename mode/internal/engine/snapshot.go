@@ -476,8 +476,8 @@ func (s *snapshotConvertState) convertObject(obj *moejs.Object, depth int) (any,
 		if s.live && *s.remainingKeys <= 0 {
 			return nil, "inspection_budget"
 		}
-		names, total, ok := s.rt.readOwnPropKeys(s.vm, obj, maxInspectOwnKeys, false)
-		if s.live && !s.chargeKeys(total) {
+		names, total, ok := s.rt.readOwnPropKeys(s.vm, obj, maxInspectOwnKeys, false, s)
+		if !ok && s.live && *s.remainingKeys <= 0 {
 			return nil, "inspection_budget"
 		}
 		if !ok {

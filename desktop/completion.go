@@ -139,10 +139,17 @@ func rootBoundary(prefix string) bool {
 	}
 	trimmed := strings.TrimSpace(prefix)
 	// A line comment can separate a member dot and the next line.
+	if strings.HasSuffix(trimmed, "}") && strings.Contains(trimmed[strings.LastIndexByte(trimmed, '\n')+1:], "\\u{") {
+		return false
+	}
 	if len(trimmed) < len(prefix) {
-		line := trimmed[strings.LastIndexByte(trimmed, '\n')+1:]
-		if strings.Contains(line, "//") {
-			return false
+		for len(trimmed) > 0 {
+			start := strings.LastIndexByte(trimmed, '\n') + 1
+			at := strings.Index(trimmed[start:], "//")
+			if at < 0 {
+				break
+			}
+			trimmed = strings.TrimSpace(trimmed[:start+at])
 		}
 	}
 	return !strings.HasSuffix(trimmed, ".") && !strings.HasSuffix(trimmed, "*/")
@@ -158,12 +165,14 @@ func completionContext(before string) (moduleAt int, ok bool) {
 	var state uint64
 	var tokens []editor.Token
 	lineStart := 0
+	continued := false
 	for line := range strings.SplitSeq(before, "\n") {
-		if strings.HasSuffix(strings.TrimSuffix(line, "\r"), "\\") {
+		lineStart = len(before) - len(line)
+		if continued && lineStart == strings.LastIndexByte(before, '\n')+1 {
 			return 0, false
 		}
 		tokens, state = lexer.Tokenize(line, state, tokens[:0])
-		lineStart = len(before) - len(line)
+		continued = strings.HasSuffix(strings.TrimSuffix(line, "\r"), "\\") && (len(tokens) == 0 || tokens[len(tokens)-1].Kind != editor.TokenComment)
 	}
 	if len(tokens) == 0 {
 		return 0, state == 0
@@ -294,6 +303,14 @@ func (a *workspace) hookCompletion(p *sheet, st *editor.State) func(editor.Input
 	var anchor int
 	st.RenderCompletions = func(panel ui.Element, menu *editor.CompletionMenu) {
 		opened = menu
+		ui.Effect(func() {
+			if p.snapshot.Get() != offered || a.current.Get() != p.id || p.run.Get() != nil {
+				if opened == menu {
+					menu.Close()
+					opened = nil
+				}
+			}
+		})
 		ui.OnCleanup(func() {
 			if opened == menu {
 				opened = nil
@@ -330,14 +347,15 @@ func (a *workspace) hookCompletion(p *sheet, st *editor.State) func(editor.Input
 	return func(ev editor.InputEvent) (bool, bool) {
 		if opened != nil {
 			bulkEdit := ev.Kind == editor.InputCommand || ev.Kind == editor.InputText && (utf8.RuneCountInString(ev.Text) != 1 || strings.IndexFunc(ev.Text, func(r rune) bool { return !identChar(r) }) >= 0) ||
-				(ev.Mods&ui.Cmd != 0 && (ev.Key == ui.KeyV || ev.Key == ui.KeyX || ev.Key == ui.KeyZ || ev.Key == ui.KeyY)) ||
+				(ev.Mods&ui.Cmd != 0 && (ev.Key == ui.KeyC || ev.Key == ui.KeyV || ev.Key == ui.KeyX || ev.Key == ui.KeyZ || ev.Key == ui.KeyY)) ||
 				(ev.Mods&ui.Shift != 0 && ev.Key == ui.KeyInsert)
 			// The editor can retain a filtered list when Backspace deletes
 			// its trigger. Close before edits cross the replacement anchor.
-			if bulkEdit || !p.matches(offered) || st.Cursor() < anchor || (ev.Key == ui.KeyBackspace && (st.Cursor() <= anchor || ev.Mods != 0)) || ev.Key == ui.KeyDelete {
+			lineBreak := ev.Key == ui.KeyEnter && ev.Mods == ui.Shift
+			if lineBreak || bulkEdit || !p.matches(offered) || st.Cursor() < anchor || (ev.Key == ui.KeyBackspace && (st.Cursor() <= anchor || ev.Mods != 0)) || ev.Key == ui.KeyDelete {
 				opened.Close()
 				opened = nil
-				if ev.Key == ui.KeyEnter || ev.Key == ui.KeyTab {
+				if !lineBreak && (ev.Key == ui.KeyEnter || ev.Key == ui.KeyTab) {
 					return true, true
 				}
 			} else if ev.Mods == 0 {

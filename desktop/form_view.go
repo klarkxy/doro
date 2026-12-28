@@ -718,16 +718,15 @@ func (a *workspace) drawFormNumber(p *sheet, st *formState, v *interaction, n *d
 						syncing = false
 					}
 				})
-				ui.Watch(numSig.Get, func(val, _ float64) {
+				input.NumberField(n.Label, numSig, input.NumberFieldOptions{Min: *n.Min, Max: *n.Max, Step: step}).OnChange(func() {
 					if syncing {
 						return
 					}
 					syncing = true
-					textSig.Set(deepview.Text(val))
+					textSig.Set(deepview.Text(numSig.Peek()))
 					st.clearFieldError(n.ID)
 					syncing = false
 				})
-				input.NumberField(n.Label, numSig, input.NumberFieldOptions{Min: *n.Min, Max: *n.Max, Step: step})
 			} else {
 				ui.Watch(textSig.Get, func(_, _ string) { st.clearFieldError(n.ID) })
 			}

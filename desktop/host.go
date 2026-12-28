@@ -181,12 +181,26 @@ type interaction struct {
 	once       sync.Once
 }
 
+func (v *interaction) rejectOnDrop() {
+	if v == nil {
+		return
+	}
+	if v.viewPrompt != nil {
+		v.viewPrompt.Cancel(v.viewPrompt.Request.Submission, window.ErrViewCancelled)
+	}
+	if v.confirm != nil {
+		v.decide(false)
+	}
+}
+
 func (a *workspace) present(p *sheet, v *interaction) {
 	if a.closed.Load() || a.c == nil {
+		v.rejectOnDrop()
 		return
 	}
 	a.c.Post(func() {
 		if a.closed.Load() || p.run.Peek() == nil {
+			v.rejectOnDrop()
 			return
 		}
 		select {

@@ -298,9 +298,9 @@ func stripFenceBodyPrefix(line string, open fenceMeta) string {
 	return cur
 }
 
-// reconcileRowCards updates r.cards in one pass: exact slot+code matches stay
-// in place; shifted/prepended blocks reuse unused cards with identical source;
-// duplicate blocks never alias the same *cardView.
+// reconcileRowCards updates r.cards in one deterministic pass: existing cards
+// are grouped by source in ascending slot order so prepending or shifting
+// blocks preserves each card's interactive state in order without aliasing.
 func reconcileRowCards(r *row, text string) {
 	if r.reconciledText == text && r.cards != nil {
 		return
@@ -308,30 +308,24 @@ func reconcileRowCards(r *row, text string) {
 	r.reconciledText = text
 	fences := scanClosedDeepFences(text)
 	old := r.cards
+	oldSlots := make([]int, 0, len(old))
+	for k := range old {
+		oldSlots = append(oldSlots, k)
+	}
+	slices.Sort(oldSlots)
+	queues := make(map[string][]*cardView, len(old))
+	for _, k := range oldSlots {
+		if v := old[k]; v != nil {
+			queues[v.src] = append(queues[v.src], v)
+		}
+	}
 	next := make(map[int]*cardView, len(fences))
-	used := make(map[*cardView]bool, len(old))
-
-	// Pass 1: preserve exact (slot, source) matches.
 	for _, f := range fences {
-		if v := old[f.slot]; v != nil && v.src == f.code && !used[v] {
-			next[f.slot] = v
-			used[v] = true
+		if q := queues[f.code]; len(q) > 0 {
+			next[f.slot] = q[0]
+			queues[f.code] = q[1:]
 		}
 	}
-	// Pass 2: match shifted/reordered slots against unused old cards.
-	for _, f := range fences {
-		if next[f.slot] != nil {
-			continue
-		}
-		for _, cand := range old {
-			if cand != nil && !used[cand] && cand.src == f.code {
-				next[f.slot] = cand
-				used[cand] = true
-				break
-			}
-		}
-	}
-	// Keep any remaining old entries only if they weren't superseded.
 	r.cards = next
 }
 
@@ -661,7 +655,11 @@ func (a *workspace) applyFollowupToAIDraft(p *sheet, question string) {
 		st.Select(p.draft.Len(), p.draft.Len())
 	}
 	p.pos = len(p.history)
-	a.bottom()
+	if a.active() == p {
+		a.bottom()
+	} else if p.list != nil && p.list.Valid() {
+		p.list.ScrollToEnd()
+	}
 }
 
 func sortedRows(n deepview.Node, order ui.SortOrder) []int {

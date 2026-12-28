@@ -13,6 +13,7 @@ import (
 	"github.com/klarkxy/doro/desktop/internal/deepview"
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/llm"
+	"github.com/klarkxy/doro/internal/window"
 )
 
 const multiFieldFormJS = `
@@ -444,5 +445,61 @@ root = Tabs([Stack([Table([Col("k","项"),Col("v","值")], [["A",1],["B",2],["C"
 	tt.Advance(300 * time.Millisecond)
 	if !tt.HasText("80%") {
 		t.Fatal("tab selection lost on theme switch")
+	}
+}
+
+func TestVerifierAuditRegressions(t *testing.T) {
+	// 1. Optional number left blank submits cleanly in UI.
+	a, tt := fixture(t)
+	p := a.active()
+	p.draft.Set(`const ans = await ask_view({ title: "可选数值", view: { type: "stack", children: [{ type: "number", id: "opt", label: "可选数量", min: 1, max: 10 }, { type: "submit", id: "ok", label: "提交" }] } }); ans.values.opt === null`)
+	a.submit(p)
+	awaitUI(t, tt, p, func() bool { return p.waiting.Peek() != nil && p.waiting.Peek().viewPrompt != nil })
+	clickCard(t, tt, "提交")
+	awaitUI(t, tt, p, func() bool { return p.run.Peek() == nil })
+	tt.Advance(250 * time.Millisecond)
+	if !tt.HasExactText("true") {
+		t.Fatalf("blank optional number did not submit cleanly: %.900s", strings.Join(tt.Texts(), " "))
+	}
+
+	// 2. Dropped ask_view (when sheet is idle / not running) cancels promptly instead of hanging.
+	asks := make(chan *window.ViewPrompt, 1)
+	host := window.PromptViewHost(nil, asks)
+	done := make(chan error, 1)
+	go func() {
+		_, err := host.AskView(context.Background(), window.ViewRequest{
+			RequestID: "drop-1",
+			Title:     "dropped",
+			View:      map[string]any{"type": "submit", "id": "ok"},
+			Blocking:  true,
+		})
+		done <- err
+	}()
+	q := <-asks
+	a.askView(p, q)
+	tt.Advance(150 * time.Millisecond)
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected cancelled error for dropped ask_view")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("dropped ask_view hung instead of cancelling")
+	}
+
+	// 3. Deterministic Pass-2 card reconciliation order when prepending before duplicate cards.
+	dupBlock := "```deepui\nroot = Chart(\"bar\", [\"一\", \"二\"], [Series(\"数\", [1, 2])])\n```\n"
+	cardA, _ := deepview.Parse("root = Chart(\"bar\", [\"一\", \"二\"], [Series(\"数\", [1, 2])])\n")
+	cardB, _ := deepview.Parse("root = Chart(\"bar\", [\"一\", \"二\"], [Series(\"数\", [1, 2])])\n")
+	vA, vB := newCard(cardA, "root = Chart(\"bar\", [\"一\", \"二\"], [Series(\"数\", [1, 2])])\n"), newCard(cardB, "root = Chart(\"bar\", [\"一\", \"二\"], [Series(\"数\", [1, 2])])\n")
+	vA.state(&vA.card.View).point.Set(0)
+	vB.state(&vB.card.View).point.Set(1)
+	for range 20 {
+		r := &row{cards: map[int]*cardView{1: vA, 2: vB}}
+		prep := "```deepui\nroot = Text(\"前置\")\n```\n\n" + dupBlock + "\n" + dupBlock
+		reconcileRowCards(r, prep)
+		if r.cards[2] != vA || r.cards[3] != vB {
+			t.Fatalf("non-deterministic Pass-2 reconciliation: got slot2=%p slot3=%p want %p %p", r.cards[2], r.cards[3], vA, vB)
+		}
 	}
 }

@@ -265,3 +265,31 @@ root = Stack([Choice("mode", "模式", [Opt("快速", "fast"), Opt("精确", "ac
 		t.Fatalf("unexpected answer: %#v", ans)
 	}
 }
+
+func TestOptionalBlankNumberValidation(t *testing.T) {
+	spec := map[string]any{
+		"type": "stack",
+		"children": []any{
+			map[string]any{"type": "number", "id": "limit", "label": "可选上限", "min": 1, "max": 100},
+			map[string]any{"type": "submit", "id": "ok", "label": "提交"},
+		},
+	}
+	card, err := ParseValue("可选数字", spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Blank string or nil must succeed for an optional number without default.
+	for _, raw := range []any{"", "   ", nil} {
+		ans, errs, err := card.ValidateAnswer("req-opt", "ok", map[string]any{"limit": raw}, nil)
+		if err != nil || len(errs) > 0 {
+			t.Fatalf("optional blank %#v failed: errs=%#v err=%v", raw, errs, err)
+		}
+		if ans.Values["limit"] != nil {
+			t.Fatalf("expected nil for blank optional number, got %#v", ans.Values["limit"])
+		}
+	}
+	// Invalid non-blank string must still fail.
+	if _, errs, err := card.ValidateAnswer("req-opt", "ok", map[string]any{"limit": "abc"}, nil); err == nil || errs["limit"] == "" {
+		t.Fatalf("expected invalid non-blank number error, got errs=%#v err=%v", errs, err)
+	}
+}

@@ -201,12 +201,18 @@ func (c *Card) ValidateAnswer(requestID, actionID string, rawInputs map[string]a
 			validated[in.ID] = s
 
 		case "number", "slider":
-			num, ok := parseNumberInput(val)
-			if !ok {
-				if !provided && in.Value == nil && !in.Required && in.Type == "number" {
+			if in.Type == "number" && !in.Required {
+				if !provided || val == nil {
 					validated[in.ID] = nil
 					continue
 				}
+				if s, ok := val.(string); ok && strings.TrimSpace(s) == "" {
+					validated[in.ID] = nil
+					continue
+				}
+			}
+			num, ok := parseNumberInput(val)
+			if !ok {
 				fieldErrs[in.ID] = "请输入有效数字"
 				continue
 			}
@@ -485,6 +491,9 @@ func formatAnswerValue(n *Node, v any) string {
 		}
 		return labelOf(v)
 	case "number", "slider":
+		if v == nil {
+			return "（未填写）"
+		}
 		return FormatValueUnit(v, n.Unit)
 	default:
 		s := strings.TrimSpace(Text(v))

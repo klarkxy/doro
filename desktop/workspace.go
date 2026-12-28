@@ -24,10 +24,11 @@ import (
 // The signal graph belongs to the UI thread. Workers deliver immutable messages
 // to that thread, always addressed to the sheet that started the evaluation.
 type workspace struct {
-	dir, path                   string
-	c                           *ui.Context
+	open                        openWindow
 	panels                      *ui.Signal[[]*panel]
 	panel                       *ui.Signal[*panel]
+	dir, path                   string
+	c                           *ui.Context
 	current                     *ui.Signal[string]
 	sheets                      *ui.Signal[[]*sheet]
 	left, right                 *ui.Signal[bool]
@@ -84,8 +85,11 @@ func saveLayout(path string, l layout) error {
 }
 
 func newWorkspace(dir, path string) (*workspace, error) {
+	return workspaceWith(dir, path, standalone)
+}
+func workspaceWith(dir, path string, open openWindow) (*workspace, error) {
 	l := loadLayout(path)
-	a := &workspace{dir: dir, path: path,
+	a := &workspace{dir: dir, path: path, open: open,
 		panels: ui.NewSignalFunc([]*panel{}, nil), panel: ui.NewSignal[*panel](nil),
 		sheets: ui.NewSignalFunc([]*sheet{}, nil), current: ui.NewSignal(""),
 		left: ui.NewSignal(l.Left), right: ui.NewSignal(l.Right),
@@ -102,25 +106,36 @@ func newWorkspace(dir, path string) (*workspace, error) {
 type row struct {
 	id                  int
 	kind, caption, text string
+	live                *ui.Signal[string]
+	done                *ui.Signal[bool]
 }
 
 type sheet struct {
-	id         string
-	title      *ui.Signal[string]
-	win        *window.Window
-	list       *ui.ListElement[*row, int]
-	rows       *ui.Signal[[]*row]
-	draft      *editor.Buffer
-	field      ui.Element
-	history    []string
-	pos        int
-	saved      string
-	run        *ui.Signal[*execution]
-	number     int
-	anchor     int
-	follow     bool
-	generation *ui.Signal[int]
-	ended      *ui.Signal[bool]
+	id            string
+	title         *ui.Signal[string]
+	win           *window.Window
+	backend       console.WindowBackend
+	release       func()
+	model         *ui.Signal[string]
+	modelRevision *ui.Signal[int]
+	ai            *ui.Signal[bool]
+	alternate     *editor.Buffer
+	otherHistory  []string
+	waiting       *ui.Signal[*interaction]
+	stream        *row
+	anchor        int
+	follow        bool
+	list          *ui.ListElement[*row, int]
+	rows          *ui.Signal[[]*row]
+	draft         *editor.Buffer
+	field         ui.Element
+	history       []string
+	pos           int
+	saved         string
+	run           *ui.Signal[*execution]
+	number        int
+	generation    *ui.Signal[int]
+	ended         *ui.Signal[bool]
 }
 
 type execution struct {
@@ -131,17 +146,22 @@ type execution struct {
 }
 
 func (a *workspace) addSheet() error {
-	w, err := window.New(window.Config{WorkDir: a.dir})
-	if err != nil {
-		return err
-	}
 	a.next++
 	name := fmt.Sprintf("窗口 %d", a.next)
-	s := &sheet{id: fmt.Sprint(a.next), title: ui.NewSignal(name), win: w,
-		follow: true, rows: ui.NewSignalFunc([]*row{}, nil), draft: editor.NewBuffer(""),
+	s := &sheet{id: fmt.Sprint(a.next), title: ui.NewSignal(name), follow: true,
+		model: ui.NewSignal(""), modelRevision: ui.NewSignal(0), ai: ui.NewSignal(false),
+		waiting: ui.NewSignal[*interaction](nil), alternate: editor.NewBuffer(""),
+		rows: ui.NewSignalFunc([]*row{}, nil), draft: editor.NewBuffer(""),
 		run: ui.NewSignal[*execution](nil), generation: ui.NewSignal(1), ended: ui.NewSignal(false),
 	}
-	s.draft.SetLanguage(editor.LanguageFor("prompt.js"))
+	if err := a.open(a, s); err != nil {
+		return err
+	}
+	if s.ai.Peek() {
+		s.alternate.SetLanguage(editor.LanguageFor("prompt.js"))
+	} else {
+		s.draft.SetLanguage(editor.LanguageFor("prompt.js"))
+	}
 	s.append("prompt", "", "")
 	a.sheets.Set(append(a.sheets.Peek(), s))
 	a.current.Set(s.id)
@@ -168,7 +188,7 @@ func (a *workspace) close() {
 			e.cancel()
 			<-e.done
 		}
-		_ = s.win.Close()
+		s.release()
 	}
 	if a.path != "" {
 		if err := saveLayout(a.path, layout{a.left.Peek(), a.right.Peek(), a.leftWidth.Peek(), a.rightWidth.Peek(), a.zoom.Peek(), a.font.Peek()}); err != nil {
@@ -198,18 +218,23 @@ func (a *workspace) submit(s *sheet) {
 	if a.closed.Load() || s.run.Peek() != nil || s.ended.Peek() {
 		return
 	}
-	code, cls := console.PrepareInput(s.draft.String(), false)
+	text := s.draft.String()
+	code, cls := console.PrepareInput(text, s.ai.Peek())
 	if cls.Kind == console.InputEmpty {
 		return
 	}
-	s.history = append(s.history, code)
+	s.history = append(s.history, text)
 	s.pos = len(s.history)
 	s.saved = ""
 	s.draft.Reset("")
 	// Replace the live prompt with immutable input before starting the worker.
 	rs := s.rows.Peek()
 	s.rows.Set(rs[: len(rs)-1 : len(rs)-1])
-	s.append("input", "user", code)
+	if s.ai.Peek() {
+		s.append("question", "user", text)
+	} else {
+		s.append("input", "user", code)
+	}
 	s.append("busy", "", "")
 	ctx, cancel := context.WithCancel(context.Background())
 	e := &execution{cancel: cancel, done: make(chan struct{}), stopping: ui.NewSignal(false), escalate: make(chan struct{}, 1)}
@@ -238,7 +263,7 @@ func (a *workspace) submit(s *sheet) {
 			case <-timer.C:
 			case <-e.escalate:
 			}
-			_ = s.win.HardInterrupt()
+			_ = s.backend.HardInterrupt()
 		}()
 		emit := func(ev console.WindowEvent) error {
 			if a.closed.Load() {
@@ -254,7 +279,7 @@ func (a *workspace) submit(s *sheet) {
 			})
 			return nil
 		}
-		out, err := s.win.Submit(ctx, console.SubmitRequest{Code: code, Classification: cls}, emit)
+		out, err := s.backend.Submit(ctx, console.SubmitRequest{Code: code, Classification: cls}, emit)
 		close(finished)
 		interrupts.Wait()
 		cancel()
@@ -287,6 +312,12 @@ func (s *sheet) stop() {
 func (s *sheet) finish(out console.SubmitOutcome, err error) {
 	stopping := s.run.Peek().stopping.Peek()
 	s.run.Set(nil)
+	s.waiting.Set(nil)
+	s.endStream()
+	if d := s.win.Doro(); d != nil {
+		s.model.Set(d.Status().Model)
+		s.modelRevision.Update(func(n int) int { return n + 1 })
+	}
 	rs := s.rows.Peek()
 	if len(rs) > 0 && rs[len(rs)-1].kind == "busy" {
 		s.rows.Set(rs[: len(rs)-1 : len(rs)-1])
@@ -313,7 +344,23 @@ func (s *sheet) finish(out console.SubmitOutcome, err error) {
 	}
 }
 
+func (s *sheet) endStream() {
+	if s.stream != nil {
+		s.stream.done.Set(true)
+		s.stream = nil
+	}
+}
+
 func (s *sheet) consume(ev console.WindowEvent) {
+	if ev.Type == console.EventTextDelta && ev.Text != "" {
+		if s.stream == nil {
+			s.number++
+			s.stream = &row{id: s.number, kind: "markdown", caption: "doro", live: ui.NewSignal(""), done: ui.NewSignal(false)}
+			s.beforeBusy(s.stream)
+		}
+		s.stream.live.Set(s.stream.live.Peek() + ev.Text)
+		return
+	}
 	// A renderer with colour disabled only formats values. The window's own
 	// session.set({color:true}) must never leak ANSI control codes into widgets.
 	renderer := console.NewRenderer(nil, console.RenderConfig{})
@@ -321,13 +368,36 @@ func (s *sheet) consume(ev console.WindowEvent) {
 		if text == "" {
 			return
 		}
-		rs := s.rows.Peek()
-		if len(rs) > 0 && rs[len(rs)-1].kind == "busy" {
-			s.rows.Set(rs[: len(rs)-1 : len(rs)-1])
-		}
-		s.append(kind, label, console.StripANSI(text))
+		s.endStream()
+		s.number++
+		s.beforeBusy(&row{id: s.number, kind: kind, caption: label, text: console.StripANSI(text)})
 	}
 	switch ev.Type {
+	case console.EventToolCallStart:
+		write("tool", "doro", ev.Code)
+	case console.EventInput:
+		if ev.FloorDepth > 0 {
+			write("reply", "user", ev.Code)
+		}
+	case console.EventStreamRetry:
+		if ev.StreamRetry != nil && ev.StreamRetry.HadPartialOutput {
+			write("note", "重试", "上一段输出未完成，正在重试。")
+		}
+	case console.EventTurnEnd:
+		if end := ev.TurnEnd; end != nil {
+			if s.stream == nil && end.FinalText != "" {
+				write("reply", "doro", end.FinalText)
+			}
+			s.endStream()
+			if end.Error != "" {
+				write("error", "错误", end.Error)
+			}
+			write("note", "提示", end.Notice)
+		}
+	case console.EventPermissionReply:
+		if ev.PermissionReply != nil && string(ev.PermissionReply.Decision) == "deny" {
+			write("note", "授权", "已拒绝这次执行。")
+		}
 	case console.EventToolCallResult:
 		t := ev.ToolResult
 		if t == nil {
@@ -352,5 +422,14 @@ func (s *sheet) consume(ev console.WindowEvent) {
 		}
 	case console.EventSystemNotice:
 		write("note", "提示", strings.TrimSpace(ev.Notice))
+	}
+}
+func (s *sheet) beforeBusy(r *row) {
+	rows := s.rows.Peek()
+	if len(rows) > 0 && rows[len(rows)-1].kind == "busy" {
+		tail := rows[len(rows)-1]
+		s.rows.Set(append(rows[:len(rows)-1:len(rows)-1], r, tail))
+	} else {
+		s.rows.Set(append(rows, r))
 	}
 }

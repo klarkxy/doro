@@ -21,7 +21,7 @@ func main() {
 	}
 	sound.SetEnabled(false)
 	mygo.App.WhenReady(func() {
-		app, err := newWorkspace(dir, layoutPath)
+		app, err := workspaceWith(dir, layoutPath, configured(nil))
 		if err != nil {
 			log.Fatal(err)
 		}

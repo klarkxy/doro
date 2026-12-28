@@ -133,7 +133,9 @@ func (a *workspace) sidebar() {
 				group := cc.SourceGroup{ID: "workdir", Title: filepath.Base(a.dir)}
 				for _, sheet := range a.sheets.Get() {
 					item := cc.SourceItem{ID: sheet.id, Name: sheet.title.Get(), Icon: "terminal"}
-					if sheet.run.Get() != nil {
+					if sheet.waiting.Get() != nil {
+						item.Icon = "circle-help"
+					} else if sheet.run.Get() != nil {
 						item.Icon = "clock"
 					}
 					group.Items = append(group.Items, item)
@@ -158,6 +160,7 @@ func (a *workspace) mainPane() {
 			ui.Show(func() bool { return a.active().run.Get() != nil }, func() {
 				action("circle-stop", "停止执行", "停止", func() { a.active().stop() }).Style(s.TextColor(s.Palette.Danger))
 			})
+			a.modelButton()
 			action("arrow-down-to-line", "返回末尾", "", a.bottom)
 			a.panelButtons()
 			action("panel-right", "窗口详情", "", a.showDetails)
@@ -214,7 +217,7 @@ func (a *workspace) details() {
 		ui.Text(func() string {
 			page := a.active()
 			page.rows.Get()
-			return fmt.Sprintf("VM %d    ·    已提交 %d 次", page.generation.Get(), len(page.history))
+			return fmt.Sprintf("VM %d    ·    已提交 %d 次", page.generation.Get(), len(page.history)+len(page.otherHistory))
 		}).Style(muted)
 		ui.Divider()
 		stepper := func(label string, value func() string, update func(int)) {

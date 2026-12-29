@@ -125,35 +125,18 @@ func (s *sheet) rowSearchText(r *row) (clean, lower string) {
 		return clean, lower
 	}
 
-	if r.searchCache.valid && r.searchCache.redactRev == rev {
-		if r.searchCache.frozen {
-			return r.searchCache.clean, r.searchCache.lower
-		}
-		raw := r.live.Peek()
-		if raw == r.searchCache.liveSnap {
-			if r.done != nil && r.done.Peek() {
-				r.searchCache.frozen = true
-			}
-			return r.searchCache.clean, r.searchCache.lower
-		}
-		text := raw
-		if s.redact != nil {
-			text = s.redact(text)
-		}
-		clean = normalizeSearchRowText(text)
-		lower = strings.ToLower(clean)
-		r.searchCache = rowSearchCache{
-			valid:     true,
-			frozen:    r.done != nil && r.done.Peek(),
-			redactRev: rev,
-			liveSnap:  raw,
-			clean:     clean,
-			lower:     lower,
-		}
-		return clean, lower
+	if r.searchCache.valid && r.searchCache.redactRev == rev && r.searchCache.frozen {
+		return r.searchCache.clean, r.searchCache.lower
 	}
 
 	raw := r.live.Peek()
+	if r.searchCache.valid && r.searchCache.redactRev == rev && raw == r.searchCache.liveSnap {
+		if r.done != nil && r.done.Peek() {
+			r.searchCache.frozen = true
+		}
+		return r.searchCache.clean, r.searchCache.lower
+	}
+
 	text := raw
 	if s.redact != nil {
 		text = s.redact(text)

@@ -261,8 +261,10 @@ func tryJSONStringify(vm *moejs.Runtime, v moejs.Value, redact func(string) stri
 // redactJSONStrings decodes every JSON string token (including Proxy and
 // non-plain object property names skipped by the replacer), applies redact to
 // the unescaped string, disambiguates colliding redacted property keys within
-// each JSON object using the same " [2]" suffix convention as plain objects,
-// and re-encodes only modified tokens without re-invoking JS Proxy traps or getters.
+// each JSON object (re-redacting suffixed candidates so disambiguation can
+// never synthesize a registered secret, while preserving unmodified distinct
+// lone UTF-16 surrogate keys verbatim), and re-encodes only modified tokens
+// without re-invoking JS Proxy traps or getters.
 func redactJSONStrings(raw string, redact func(string) string) string {
 	if redact == nil || !strings.ContainsRune(raw, '"') {
 		return raw
@@ -270,7 +272,8 @@ func redactJSONStrings(raw string, redact func(string) string) string {
 	type jsonContainer struct {
 		isObject     bool
 		expectingKey bool
-		used         map[string]int
+		usedJSON     map[string]bool
+		baseCount    map[string]int
 	}
 	var stack []jsonContainer
 	var out strings.Builder
@@ -330,20 +333,68 @@ func redactJSONStrings(raw string, redact func(string) string) string {
 		if len(stack) > 0 && stack[len(stack)-1].isObject && stack[len(stack)-1].expectingKey {
 			top := &stack[len(stack)-1]
 			top.expectingKey = false
-			if top.used == nil {
-				top.used = make(map[string]int)
+			if top.usedJSON == nil {
+				top.usedJSON = make(map[string]bool)
+				top.baseCount = make(map[string]int)
 			}
-			if count, dup := top.used[redacted]; dup {
-				for idx := max(2, count); ; idx++ {
-					cand := fmt.Sprintf("%s [%d]", redacted, idx)
-					if _, taken := top.used[cand]; !taken {
-						top.used[redacted] = idx + 1
-						redacted = cand
+			// Preserve unmodified keys with lone UTF-16 surrogate escapes using
+			// their lossless raw JSON token so distinct "\ud800" / "\ud801"
+			// keys are never merged into U+FFFD or rewritten.
+			if redacted == decoded && hasEscape && hasJSONLoneSurrogateEscape(tok) {
+				keyID := strings.ToLower(tok)
+				if !top.usedJSON[keyID] {
+					top.usedJSON[keyID] = true
+					continue
+				}
+			}
+			cand := redacted
+			enc := encodeJSONString(cand)
+			if top.usedJSON[enc] {
+				base := redacted
+				found := false
+				startIdx := max(2, top.baseCount[base])
+				for idx := startIdx; idx < startIdx+128; idx++ {
+					rawCand := fmt.Sprintf("%s [%d]", base, idx)
+					safeCand := redact(rawCand)
+					if safeCand != rawCand {
+						safeCand = redact(safeCand)
+					}
+					safeEnc := encodeJSONString(safeCand)
+					if !top.usedJSON[safeEnc] && redact(safeCand) == safeCand {
+						top.baseCount[base] = idx + 1
+						cand = safeCand
+						enc = safeEnc
+						found = true
 						break
 					}
 				}
+				if !found {
+					for idx := 1; idx <= 64; idx++ {
+						fb := fmt.Sprintf("redacted_key_%d", idx)
+						safeFB := redact(fb)
+						if safeFB != fb {
+							safeFB = redact(safeFB)
+						}
+						fbEnc := encodeJSONString(safeFB)
+						if !top.usedJSON[fbEnc] {
+							cand = safeFB
+							enc = fbEnc
+							break
+						}
+					}
+				}
 			}
-			top.used[redacted] = 2
+			top.usedJSON[enc] = true
+			if cand == decoded {
+				continue
+			}
+			if out.Len() == 0 {
+				out.Grow(len(raw))
+			}
+			out.WriteString(raw[copied:start])
+			out.WriteString(enc)
+			copied = i + 1
+			continue
 		}
 		if redacted == decoded {
 			continue
@@ -360,6 +411,63 @@ func redactJSONStrings(raw string, redact func(string) string) string {
 	}
 	out.WriteString(raw[copied:])
 	return out.String()
+}
+
+// hasJSONLoneSurrogateEscape reports whether a JSON string token contains any
+// unpaired UTF-16 \uXXXX surrogate escape.
+func hasJSONLoneSurrogateEscape(tok string) bool {
+	parseHex4 := func(s string) (uint16, bool) {
+		if len(s) < 4 {
+			return 0, false
+		}
+		var v uint16
+		for j := 0; j < 4; j++ {
+			c := s[j]
+			v <<= 4
+			switch {
+			case c >= '0' && c <= '9':
+				v |= uint16(c - '0')
+			case c >= 'a' && c <= 'f':
+				v |= uint16(c - 'a' + 10)
+			case c >= 'A' && c <= 'F':
+				v |= uint16(c - 'A' + 10)
+			default:
+				return 0, false
+			}
+		}
+		return v, true
+	}
+	for i := 1; i+1 < len(tok); i++ {
+		if tok[i] != '\\' {
+			continue
+		}
+		if tok[i+1] != 'u' {
+			i++
+			continue
+		}
+		if i+6 > len(tok) {
+			return false
+		}
+		u1, ok := parseHex4(tok[i+2 : i+6])
+		if !ok {
+			i++
+			continue
+		}
+		if isHighSurrogate(u1) {
+			if i+12 <= len(tok) && tok[i+6] == '\\' && tok[i+7] == 'u' {
+				if u2, ok2 := parseHex4(tok[i+8 : i+12]); ok2 && isLowSurrogate(u2) {
+					i += 11
+					continue
+				}
+			}
+			return true
+		}
+		if isLowSurrogate(u1) {
+			return true
+		}
+		i += 5
+	}
+	return false
 }
 
 func encodeJSONString(s string) string {

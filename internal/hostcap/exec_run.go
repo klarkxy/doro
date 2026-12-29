@@ -133,12 +133,17 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	}
 
 	state := w.activeState(ctx)
+	hostEnv := os.Environ()
 	if w.secrets != nil {
 		// Persist any host-level API credentials discovered in os.Environ() after
-		// workspace creation onto the registry-level scrubber so subsequent fs.read /
-		// fs.grep / exec.run calls also redact them, while keeping per-window secrets
-		// strictly isolated on state.secrets.
-		w.secrets.AddFromEnv(os.Environ())
+		// workspace creation onto both the registry-level scrubber and the active
+		// WindowState scrubber (if distinct) so both current-generation file reads
+		// and future generations reusing WindowState keep redacting rotated keys,
+		// without copying window-private secrets onto w.secrets.
+		w.secrets.AddFromEnv(hostEnv)
+	}
+	if state != nil && state.secrets != nil && state.secrets != w.secrets {
+		state.secrets.AddFromEnv(hostEnv)
 	}
 	liveScrubber := w.liveSecrets(ctx)
 	scrubber := liveScrubber.current()
@@ -225,19 +230,37 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	}
 	durationMs := time.Since(start).Milliseconds()
 
-	// Capture the execution outcome once. Re-read the live scrubber so secrets
-	// registered onto the registry or shared WindowState while the command ran
-	// are still redacted from both live streams and final captured outputs.
+	// Capture the execution outcome once. Re-read the live scrubber and converge
+	// if another Build registers a new secret while finalizing stdout/stderr or
+	// flushing live streams so stdout, stderr, and any start error share a
+	// consistent up-to-date scrubber snapshot.
 	stopErr := runCtx.Err()
-	finalScrubber := liveScrubber.current()
-	stdoutStr, stdoutTruncated := finalizeExecStream(stdoutBuf, maxOutput, finalScrubber, stopErr != nil)
-	stderrStr, stderrTruncated := finalizeExecStream(stderrBuf, maxOutput, finalScrubber, stopErr != nil)
-
-	if stdoutStream != nil {
-		stdoutStream.Flush(stdoutTruncated || stopErr != nil)
-	}
-	if stderrStream != nil {
-		stderrStream.Flush(stderrTruncated || stopErr != nil)
+	var (
+		finalScrubber   *secrets.SecretScrubber
+		stdoutStr       string
+		stdoutTruncated bool
+		stderrStr       string
+		stderrTruncated bool
+		flushed         bool
+	)
+	for range 4 {
+		sc, verBefore := liveScrubber.currentWithVersion()
+		stdoutStr, stdoutTruncated = finalizeExecStream(stdoutBuf, maxOutput, sc, stopErr != nil)
+		stderrStr, stderrTruncated = finalizeExecStream(stderrBuf, maxOutput, sc, stopErr != nil)
+		if !flushed {
+			if stdoutStream != nil {
+				stdoutStream.Flush(stdoutTruncated || stopErr != nil)
+			}
+			if stderrStream != nil {
+				stderrStream.Flush(stderrTruncated || stopErr != nil)
+			}
+			flushed = true
+		}
+		after, verAfter := liveScrubber.currentWithVersion()
+		finalScrubber = after
+		if verAfter == verBefore {
+			break
+		}
 	}
 
 	if hasExplicitTimeout && errors.Is(stopErr, context.DeadlineExceeded) && ctx.Err() == nil {
@@ -403,19 +426,25 @@ func lookupCommand(cmdName, cwdAbs string, getenv func(string) (string, bool)) s
 	return ""
 }
 
+func isExactNestingEnvVar(key string) bool {
+	return strings.EqualFold(key, "DORO_NESTED") || strings.EqualFold(key, "DORO_NESTING_DEPTH")
+}
+
 // preserveInheritedNestingEnv strips any per-command override of DORO_NESTED /
 // DORO_NESTING_DEPTH and restores the inherited pre-override markers so a
 // command's temporary env override can never clear DORO_NESTED or lower depth.
+// Matches exact (non-trimmed) names identically to ChildEnv / defaultNestedChildEnv
+// so ordinary env vars with surrounding whitespace remain overridable.
 func preserveInheritedNestingEnv(merged, inherited []string) []string {
 	out := make([]string, 0, len(merged)+2)
 	for _, entry := range merged {
-		if k, _, ok := strings.Cut(entry, "="); ok && secrets.IsProtectedInternalEnvVar(k) {
+		if k, _, ok := strings.Cut(entry, "="); ok && isExactNestingEnvVar(k) {
 			continue
 		}
 		out = append(out, entry)
 	}
 	for _, entry := range inherited {
-		if k, _, ok := strings.Cut(entry, "="); ok && secrets.IsProtectedInternalEnvVar(k) {
+		if k, _, ok := strings.Cut(entry, "="); ok && isExactNestingEnvVar(k) {
 			out = append(out, entry)
 		}
 	}

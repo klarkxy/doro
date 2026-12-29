@@ -53,6 +53,17 @@ func TestAsyncArgumentWithTypedNilBranch(t *testing.T) {
 	}
 }
 
+type nilExitAsError struct{}
+
+func (nilExitAsError) Error() string { return "custom nil exit match" }
+func (nilExitAsError) As(target any) bool {
+	if p, ok := target.(**exitRequestError); ok {
+		*p = nil
+		return true
+	}
+	return false
+}
+
 func TestSyncFuncWithTypedNilBranch(t *testing.T) {
 	r, err := NewRuntime(RuntimeOptions{})
 	if err != nil {
@@ -63,10 +74,11 @@ func TestSyncFuncWithTypedNilBranch(t *testing.T) {
 	var empty *hostNilError
 	failure := errors.Join(detail, empty)
 	fn := NewSyncFunc("checkSync", func(context.Context, []any) (any, error) { return nil, failure })
+	nilAs := NewSyncFunc("nilAs", func(context.Context, []any) (any, error) { return nil, nilExitAsError{} })
 	exitJoin := NewSyncFunc("exitJoin", func(ctx context.Context, _ []any) (any, error) {
 		return nil, errors.Join(RequestExit(ctx, 19), empty)
 	})
-	inputs := map[string]any{"fn": fn, "exitJoin": exitJoin}
+	inputs := map[string]any{"fn": fn, "nilAs": nilAs, "exitJoin": exitJoin}
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 
@@ -83,6 +95,13 @@ func TestSyncFuncWithTypedNilBranch(t *testing.T) {
 	got, err := r.Eval(ctx, "try { inputs.fn() } catch (e) { return e instanceof GoError }", inputs)
 	if err != nil || got.Value != true {
 		t.Fatalf("sync typed-nil call did not throw GoError: %v, %v", got.Value, err)
+	}
+
+	// Custom error whose As() matches *exitRequestError with a nil pointer must be
+	// delivered as a normal catchable GoError rather than panicking.
+	gotNilAs, err := r.Eval(ctx, "try { inputs.nilAs() } catch (e) { return e instanceof GoError }", inputs)
+	if err != nil || gotNilAs.Value != true {
+		t.Fatalf("nilExitAsError did not throw catchable GoError: %v, %v", gotNilAs.Value, err)
 	}
 
 	// Joined RequestExit + typed-nil error must still exit cleanly without panicking.

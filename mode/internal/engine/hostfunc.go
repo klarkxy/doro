@@ -274,6 +274,33 @@ func (e *exitRequestError) Error() string {
 	return fmt.Sprintf("exit(%d)", e.code)
 }
 
+// findExitRequestError locates a concrete non-nil *exitRequestError via
+// standard Unwrap traversal without invoking custom As(any) bool methods
+// (preventing nil-pointer dereference or control-flow spoofing).
+func findExitRequestError(err error, depth int) *exitRequestError {
+	if err == nil || depth > 64 {
+		return nil
+	}
+	switch e := err.(type) {
+	case *exitRequestError:
+		if e != nil {
+			return e
+		}
+		return nil
+	case interface{ Unwrap() []error }:
+		for _, child := range e.Unwrap() {
+			if found := findExitRequestError(child, depth+1); found != nil {
+				return found
+			}
+		}
+		return nil
+	case interface{ Unwrap() error }:
+		return findExitRequestError(e.Unwrap(), depth+1)
+	default:
+		return nil
+	}
+}
+
 // RequestExit signals a clean turn exit with status code from a synchronous
 // HostFunc (Sync: true), reusing the exact same immediate-stop and OnExit
 // lifecycle as the window builtin exit(code).
@@ -816,8 +843,10 @@ func (r *Runtime) wrapHostFunc(vm *moejs.Runtime, hf *HostFunc, path string, isN
 			}
 			if err != nil {
 				safeErr := safeHostError(err)
-				var exitReq *exitRequestError
-				if errors.As(safeErr, &exitReq) {
+				if exitReq := findExitRequestError(safeErr, 0); exitReq != nil {
+					if !ownerScope.canSettleHostCall() {
+						return moejs.Undefined(), syncAbortErr(ownerScope)
+					}
 					if exitReq.token == syncTok {
 						return r.triggerExitOnLoop(exitReq.code)
 					}

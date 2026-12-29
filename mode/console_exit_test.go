@@ -250,11 +250,16 @@ func TestMode_OnConsoleBudgetAndBackgroundParity(t *testing.T) {
 		}
 
 		// Turn 2: schedule background console log, timer error, and unhandled rejection, then drain on Turn 3.
+		// Keep console.log -> probe.done() -> throw sequential inside one timer callback so timer
+		// firing order cannot race against the 80-byte background log budget.
 		if _, err := sess.Submit(ctx, mode.Request{
 			Code: fmt.Sprintf(`
 				Promise.reject(new Error("rej:" + %q));
-				setTimeout(() => { console.log("bg-console-" + %q); }, 5);
-				setTimeout(() => { require("probe").done(); throw new Error("bg-throw-" + %q); }, 15);
+				setTimeout(() => {
+					console.log("bg-console-" + %q);
+					require("probe").done();
+					throw new Error("bg-throw-" + %q);
+				}, 5);
 				"armed"
 			`, secret, secret, secret),
 		}); err != nil {
@@ -1350,6 +1355,92 @@ func TestMode_PR404Round3MargoHardening(t *testing.T) {
 		}
 		if called.Load() {
 			t.Fatalf("host function should not have been invoked for lone-surrogate key")
+		}
+	})
+
+	// 5. 772ce990cf38: Distinct unmodified lone-surrogate keys must NOT be rewritten
+	//    into U+FFFD [2] when Redact is enabled.
+	t.Run("distinct_unmodified_lone_surrogate_keys_preserved_verbatim", func(t *testing.T) {
+		var live []string
+		sess, err := mode.New(mode.Options{
+			Redact: func(s string) string { return s },
+			OnConsole: func(ev mode.ConsoleEvent) {
+				live = append(live, ev.Entry.Message)
+			},
+		})
+		if err != nil {
+			t.Fatalf("mode.New: %v", err)
+		}
+		defer sess.Close()
+		res, err := sess.Submit(context.Background(), mode.Request{
+			Code: `console.log({ ["\ud800"]: 1, ["\ud801"]: 2 })`,
+		})
+		if err != nil || res.Status != mode.StatusCompleted || len(live) != 1 {
+			t.Fatalf("submit = (%+v, %v) live=%v", res, err, live)
+		}
+		if strings.Contains(live[0], "[2]") || !strings.Contains(strings.ToLower(live[0]), `\ud800`) || !strings.Contains(strings.ToLower(live[0]), `\ud801`) {
+			t.Fatalf("lone-surrogate keys were wrongly rewritten: %q", live[0])
+		}
+	})
+
+	// 6. b947e20912fb: Disambiguating colliding Proxy keys must re-redact suffixed
+	//    candidates so a third registered secret like `prefix"*** [2]` can never be
+	//    synthesized, and even a constant redactor terminates cleanly.
+	t.Run("proxy_key_disambiguation_re_redacts_suffixed_candidates_and_terminates", func(t *testing.T) {
+		const (
+			s1 = "secret-one"
+			s2 = "secret-two"
+			s3 = `prefix"*** [2]`
+		)
+		redact := func(s string) string {
+			s = strings.ReplaceAll(s, s1, "***")
+			s = strings.ReplaceAll(s, s2, "***")
+			s = strings.ReplaceAll(s, s3, "***")
+			return s
+		}
+		var live []string
+		sess, err := mode.New(mode.Options{
+			Redact: redact,
+			OnConsole: func(ev mode.ConsoleEvent) {
+				live = append(live, ev.Entry.Message)
+			},
+		})
+		if err != nil {
+			t.Fatalf("mode.New: %v", err)
+		}
+		defer sess.Close()
+		res, err := sess.Submit(context.Background(), mode.Request{
+			Code: `console.log(new Proxy({ 'prefix"secret-one': 1, 'prefix"secret-two': 2 }, {}))`,
+		})
+		if err != nil || res.Status != mode.StatusCompleted || len(live) != 1 {
+			t.Fatalf("submit = (%+v, %v) live=%v", res, err, live)
+		}
+		var decoded map[string]int
+		if err := json.Unmarshal([]byte(live[0]), &decoded); err != nil {
+			t.Fatalf("invalid JSON %q: %v", live[0], err)
+		}
+		if len(decoded) != 2 {
+			t.Fatalf("expected 2 distinct keys, got %v (raw=%q)", decoded, live[0])
+		}
+		for k := range decoded {
+			if k == s3 || strings.Contains(k, s1) || strings.Contains(k, s2) {
+				t.Fatalf("disambiguated key leaked registered secret %q in %v", k, decoded)
+			}
+		}
+
+		// Constant redactor must terminate cleanly without infinite loop.
+		sessConst, err := mode.New(mode.Options{
+			Redact: func(string) string { return "CONSTANT" },
+		})
+		if err != nil {
+			t.Fatalf("mode.New const: %v", err)
+		}
+		defer sessConst.Close()
+		resConst, err := sessConst.Submit(context.Background(), mode.Request{
+			Code: `console.log(new Proxy({ a: 1, b: 2, c: 3 }, {})); "ok"`,
+		})
+		if err != nil || resConst.Status != mode.StatusCompleted || resConst.Value != "CONSTANT" {
+			t.Fatalf("constant redactor failed: (%+v, %v)", resConst, err)
 		}
 	})
 }

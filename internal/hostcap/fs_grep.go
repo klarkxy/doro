@@ -848,7 +848,7 @@ func (p *grepPage) scanHunks(ctx context.Context, lines *bufio.Scanner, displayP
 		// referenced on a later iteration by prevBuf or gapBuf. Keep the
 		// preceding context plus the current line in reusable slots.
 		slot := lineNo % (p.contextLines + 1)
-		clipped := len(rawLine) > maxGrepLineChars+1 && p.secrets.MaxSecretLen() == 0
+		clipped := len(rawLine) > maxGrepLineChars+1 && p.currentSecrets().MaxSecretLen() == 0
 		if clipped {
 			rawLine = rawLine[:maxGrepLineChars+1]
 		}

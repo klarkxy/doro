@@ -74,6 +74,18 @@ func (l *liveSecretScrubber) current() *secrets.SecretScrubber {
 	return l.cached
 }
 
+func (l *liveSecretScrubber) currentWithVersion() (*secrets.SecretScrubber, uint64) {
+	if l == nil || len(l.sources) == 0 {
+		return nil, 0
+	}
+	sc := l.current()
+	var sum uint64
+	for _, s := range l.sources {
+		sum += s.Version()
+	}
+	return sc, sum
+}
+
 func finalizeExecStream(buf *limitedBuffer, maxOutput int, scrubber *secrets.SecretScrubber, interrupted bool) (string, bool) {
 	decoded, captureTruncated := buf.decoded(interrupted)
 	var stream secrets.Stream

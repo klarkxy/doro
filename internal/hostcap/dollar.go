@@ -12,6 +12,11 @@ package hostcap
 //   - Non-zero exit or timeout rejects by default unless .nothrow() is called.
 const dollarModuleSource = `"use strict";
 const execMod = require("exec");
+const _ObjectAssign = Object.assign;
+const _ObjectCreate = Object.create;
+const _ObjectDefineProperty = Object.defineProperty;
+const _ObjectGetPrototypeOf = Object.getPrototypeOf;
+const _ObjectKeys = Object.keys;
 let procHost = null;
 try {
   procHost = require("doro/internal/process");
@@ -203,7 +208,7 @@ function runCommand(cmd, args, baseOpts) {
 
   function ensureStarted() {
     if (started) return started;
-    const opts = Object.assign(Object.create(null), baseOpts || {});
+    const opts = _ObjectAssign(_ObjectCreate(null), baseOpts || {});
     if (quiet) {
       opts.quiet = true;
     }
@@ -224,9 +229,9 @@ function runCommand(cmd, args, baseOpts) {
           return started;
         }
       } else {
-        const merged = Object.create(null);
+        const merged = _ObjectCreate(null);
         for (let b = 0; b < envBatches.length; b++) {
-          const ks = Object.keys(envBatches[b]);
+          const ks = _ObjectKeys(envBatches[b]);
           for (let i = 0; i < ks.length; i++) {
             merged[ks[i]] = envBatches[b][ks[i]];
           }
@@ -268,12 +273,12 @@ function runCommand(cmd, args, baseOpts) {
       if (typeof vars !== "object" || Array.isArray(vars)) {
         throw new TypeError("$.env(vars) expects a plain object mapping variable names to strings or null");
       }
-      const proto = Object.getPrototypeOf(vars);
+      const proto = _ObjectGetPrototypeOf(vars);
       if (proto !== null && proto !== Object.prototype) {
         throw new TypeError("$.env(vars) expects a plain object mapping variable names to strings or null");
       }
-      const keys = Object.keys(vars);
-      const batch = Object.create(null);
+      const keys = _ObjectKeys(vars);
+      const batch = _ObjectCreate(null);
       for (let i = 0; i < keys.length; i++) {
         const k = keys[i];
         const v = vars[k];
@@ -285,7 +290,12 @@ function runCommand(cmd, args, baseOpts) {
       if (envBatches === null) {
         envBatches = [];
       }
-      envBatches.push(batch);
+      _ObjectDefineProperty(envBatches, envBatches.length, {
+        value: batch,
+        enumerable: true,
+        writable: true,
+        configurable: true
+      });
       return wrapper;
     },
     then(onFulfilled, onRejected) {

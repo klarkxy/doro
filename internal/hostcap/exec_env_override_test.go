@@ -969,8 +969,14 @@ func TestPR404Round2MargoHardening(t *testing.T) {
 	// 5. ecf2146d83ba: Secrets registered dynamically onto shared WindowState while a command
 	//    is running are redacted in both live OnExecOutput and final captured stdout.
 	t.Run("dynamic_secret_registered_mid_command_redacts_live_and_final_output", func(t *testing.T) {
-		// Isolate host process env from pre-existing protected model credentials so
-		// stream redaction does not hold back the 6-byte "READY\n" handshake.
+		// Isolate host process env from any pre-existing protected model credentials
+		// (matching case-insensitively on both Unix and Windows, e.g. openai_api_key)
+		// so stream redaction does not hold back the 6-byte "READY\n" handshake.
+		for _, entry := range os.Environ() {
+			if k, _, ok := strings.Cut(entry, "="); ok && secrets.IsSecretEnvVar(k) {
+				t.Setenv(k, "")
+			}
+		}
 		for _, envName := range secrets.DefaultSecretEnvVars {
 			t.Setenv(envName, "")
 		}
@@ -1396,6 +1402,171 @@ func TestPR404Round3MargoHardening(t *testing.T) {
 		outMap := m["out"].(map[string]any)
 		if outMap["A\ufffd"] != "keep-me" {
 			t.Fatalf("A\\ufffd was corrupted: %#v", m)
+		}
+	})
+
+	// 8. aba96127e750: Array.prototype["0"] setter must not swallow $.env() batches.
+	t.Run("array_prototype_index_0_setter_does_not_drop_dollar_env", func(t *testing.T) {
+		wsDir := t.TempDir()
+		r, err := runBootstrappedCodingScript(t, ApplyOptions{
+			WorkDir: wsDir,
+			InitialEnv: []string{
+				parityHelperEnv + "=1",
+				"DEBUG=inherited",
+			},
+		}, `
+			const p = $`+"`${inputs.exe} env-multi DEBUG`"+`;
+			Object.defineProperty(Array.prototype, "0", {
+				configurable: true,
+				set(_v) {}
+			});
+			try {
+				p.env({ DEBUG: null });
+			} finally {
+				delete Array.prototype[0];
+			}
+			await p.json()
+		`, map[string]any{"exe": helperExe})
+		if err != nil || r.Status != mode.StatusCompleted {
+			t.Fatalf("Array.prototype[0] setter test failed: err=%v resErr=%+v", err, r.Error)
+		}
+		got := r.Value.(map[string]any)
+		if got["DEBUG"] != nil {
+			t.Fatalf("DEBUG leaked through Array.prototype[0] setter: %#v", got)
+		}
+	})
+
+	// 9. dbc0fb6f1175: Host env secret discovered during exec.run on reused WindowState
+	//    persists across registry rebuild even after host unsets DORO_API_KEY.
+	t.Run("reused_window_state_retains_discovered_host_secret_after_rotation", func(t *testing.T) {
+		for _, entry := range os.Environ() {
+			if k, _, ok := strings.Cut(entry, "="); ok && secrets.IsSecretEnvVar(k) {
+				t.Setenv(k, "")
+			}
+		}
+		wsDir := t.TempDir()
+		const rotatedKey = "sk-rotated-host-key-404-r4"
+		diagFile := filepath.Join(wsDir, "rotated.txt")
+		if err := os.WriteFile(diagFile, []byte("rotated="+rotatedKey+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		st, err := NewWindowState(ApplyOptions{
+			WorkDir:    wsDir,
+			InitialEnv: []string{parityHelperEnv + "=1"},
+		})
+		if err != nil {
+			t.Fatalf("NewWindowState: %v", err)
+		}
+
+		res1, err := Build(context.Background(), FullLocal(), ApplyOptions{
+			WorkDir: wsDir, TrustMode: true, WindowState: st,
+		}, nil)
+		if err != nil {
+			t.Fatalf("Build gen1: %v", err)
+		}
+		defer res1.Close()
+		sess1, err := mode.New(res1.ApplyModeOptions(mode.Options{}))
+		if err != nil {
+			t.Fatalf("mode.New gen1: %v", err)
+		}
+		defer sess1.Close()
+		if err := BootstrapSession(context.Background(), sess1, res1.BootstrapScripts); err != nil {
+			t.Fatal(err)
+		}
+
+		// Set host DORO_API_KEY after gen1 creation, run exec.run to discover it, then remove it.
+		t.Setenv("DORO_API_KEY", rotatedKey)
+		if r1, err := sess1.Submit(context.Background(), mode.Request{
+			Code:   `await exec.run(inputs.exe, ["echo-args", "ok"])`,
+			Inputs: map[string]any{"exe": helperExe},
+		}); err != nil || r1.Status != mode.StatusCompleted {
+			t.Fatalf("gen1 exec.run failed: err=%v resErr=%+v", err, r1.Error)
+		}
+		t.Setenv("DORO_API_KEY", "")
+
+		// Build gen2 reusing the same WindowState after DORO_API_KEY was cleared from host env.
+		res2, err := Build(context.Background(), FullLocal(), ApplyOptions{
+			WorkDir: wsDir, TrustMode: true, WindowState: st,
+		}, nil)
+		if err != nil {
+			t.Fatalf("Build gen2: %v", err)
+		}
+		defer res2.Close()
+		sess2, err := mode.New(res2.ApplyModeOptions(mode.Options{}))
+		if err != nil {
+			t.Fatalf("mode.New gen2: %v", err)
+		}
+		defer sess2.Close()
+		if err := BootstrapSession(context.Background(), sess2, res2.BootstrapScripts); err != nil {
+			t.Fatal(err)
+		}
+		r2, err := sess2.Submit(context.Background(), mode.Request{
+			Code: `(await fs.read("rotated.txt")).content`,
+		})
+		if err != nil || r2.Status != mode.StatusCompleted {
+			t.Fatalf("gen2 fs.read failed: err=%v resErr=%+v", err, r2.Error)
+		}
+		content := r2.Value.(string)
+		if strings.Contains(content, rotatedKey) || !strings.Contains(content, "rotated=***") {
+			t.Fatalf("gen2 fs.read leaked rotated host secret: %q", content)
+		}
+	})
+
+	// 10. 70cdb0d286f3: Ordinary env var with surrounding whitespace (" DORO_NESTED")
+	//     can be deleted/overridden while real DORO_NESTED stays protected.
+	t.Run("whitespace_padded_doro_nested_is_overridable", func(t *testing.T) {
+		wsDir := t.TempDir()
+		r, err := runBootstrappedCodingScript(t, ApplyOptions{
+			WorkDir: wsDir,
+			InitialEnv: []string{
+				parityHelperEnv + "=1",
+				" DORO_NESTED=ordinary",
+			},
+		}, `
+			await exec.run(inputs.exe, ["env-multi", " DORO_NESTED", "DORO_NESTED"], {
+				env: { " DORO_NESTED": null, DORO_NESTED: null }
+			})
+		`, map[string]any{"exe": helperExe})
+		if err != nil || r.Status != mode.StatusCompleted {
+			t.Fatalf("whitespace nesting env test failed: err=%v resErr=%+v", err, r.Error)
+		}
+		out := r.Value.(map[string]any)["stdout"].(string)
+		if strings.Contains(out, "ordinary") {
+			t.Fatalf(`" DORO_NESTED" was not deleted: %q`, out)
+		}
+		if !strings.Contains(out, `"DORO_NESTED":"1"`) {
+			t.Fatalf("real DORO_NESTED was not preserved: %q", out)
+		}
+	})
+
+	// 11. 642713a4acc4 / 458b341419e4: fs.grep context line shortened by secret redaction
+	//     must NOT be pre-clipped or falsely marked textTruncated.
+	t.Run("fs_grep_context_line_shortened_by_live_secret_not_preclipped", func(t *testing.T) {
+		wsDir := t.TempDir()
+		const sec32 = "sk-grep-context-secret-32-bytes!"
+		line1 := sec32 + strings.Repeat("x", 1970) + "END\n"
+		if err := os.WriteFile(filepath.Join(wsDir, "ctx.txt"), []byte(line1+"hit\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		r, err := runBootstrappedCodingScript(t, ApplyOptions{
+			WorkDir:      wsDir,
+			SecretValues: []string{sec32},
+		}, `await fs.grep("hit", { context: 1 })`, nil)
+		if err != nil || r.Status != mode.StatusCompleted {
+			t.Fatalf("fs.grep context test failed: err=%v resErr=%+v", err, r.Error)
+		}
+		m := r.Value.(map[string]any)
+		if m["textTruncated"] == true {
+			t.Fatalf("fs.grep context line falsely marked textTruncated: %#v", m)
+		}
+		hunks := m["matches"].([]any)
+		if len(hunks) != 1 {
+			t.Fatalf("expected 1 hunk, got %#v", hunks)
+		}
+		lines := hunks[0].(map[string]any)["lines"].([]any)
+		ctxText := lines[0].(map[string]any)["text"].(string)
+		if strings.Contains(ctxText, sec32) || !strings.HasSuffix(ctxText, "END") {
+			t.Fatalf("context line truncated or unredacted: len=%d tail=%q", len(ctxText), ctxText[max(0, len(ctxText)-20):])
 		}
 	})
 }

@@ -200,8 +200,11 @@ func TestHostCapsE2E_NineCanonicalMatrix(t *testing.T) {
 					t.Fatalf("doctor --cap %s missing PASS summary:\n%s", tc.capArg, docOut)
 				}
 			}
-			if tc.forbidReadOnly && strings.Contains(strings.ToLower(docOut), "read-only mode") {
-				t.Fatalf("doctor --cap %s must not describe exec-enabled window as read-only:\n%s", tc.capArg, docOut)
+			if tc.forbidReadOnly {
+				lowerDoc := strings.ToLower(docOut)
+				if strings.Contains(lowerDoc, "read-only") || strings.Contains(lowerDoc, "readonly mode") {
+					t.Fatalf("doctor --cap %s must not describe exec-enabled window as read-only:\n%s", tc.capArg, docOut)
+				}
 			}
 
 			// 3. Verify live MCP stdio window exports, globals, help(), and migration errors.
@@ -312,9 +315,17 @@ return {
 			if !slices.Equal(gotAvail, tc.wantModules) {
 				t.Fatalf("require.available() = %v, want %v", gotAvail, tc.wantModules)
 			}
-			shortcuts, _ := res["shortcuts"].(map[string]any)
-			for k, v := range shortcuts {
-				if v != true {
+			shortcuts, ok := res["shortcuts"].(map[string]any)
+			if !ok {
+				t.Fatalf("shortcuts missing or wrong type for %s: %#v", tc.capArg, res["shortcuts"])
+			}
+			wantShortcutKeys := []string{"fs", "glob", "noWorkspaceGlobal", "cd", "pwd", "exec", "dollar", "process"}
+			if len(shortcuts) != len(wantShortcutKeys) {
+				t.Fatalf("shortcuts key count = %d, want %d (%v): %v", len(shortcuts), len(wantShortcutKeys), wantShortcutKeys, shortcuts)
+			}
+			for _, k := range wantShortcutKeys {
+				v, exists := shortcuts[k]
+				if !exists || v != true {
 					t.Fatalf("shortcut %q identity/absence check failed for %s: %v", k, tc.capArg, shortcuts)
 				}
 			}
@@ -353,11 +364,9 @@ return {
 			}
 
 			helpText, _ := res["helpText"].(string)
-			modSection := extractHelpModulesSection(t, helpText)
-			for _, mod := range tc.wantModules {
-				if !strings.Contains(modSection, "  - "+mod+" (") {
-					t.Fatalf("help() Modules section for %s missing module %q:\n%s", tc.capArg, mod, modSection)
-				}
+			gotHelpModules := extractHelpModuleNames(t, helpText)
+			if !slices.Equal(gotHelpModules, tc.wantModules) {
+				t.Fatalf("help() Modules section for %s = %v, want %v\nfull help():\n%s", tc.capArg, gotHelpModules, tc.wantModules, helpText)
 			}
 			if tc.forbidReadOnly {
 				helpFS, _ := res["helpFS"].(string)
@@ -419,7 +428,7 @@ const listed = (await fs.list(".")).map(e => e.name).sort();
 const hits = (await fs.grep("alpha")).matches.map(m => m.line).sort((a, b) => a - b);
 const globbed = (await fs.glob("*.txt")).sort();
 const info = await fs.stat("items.txt");
-workspace.cd(orig);
+workspace.cd("..");
 return {
   lines: text.split(/\r?\n/),
   listed,
@@ -745,17 +754,31 @@ return {
 			t.Fatalf("expected typeof globalThis.exec === undefined under --cap fs, stdout=%q", outFS)
 		}
 
-		// 2. --cap fs:read and --cap exec: session.save MUST fail without writing.
+		// 2. --cap fs:read and --cap exec: session.save MUST NOT be mounted (typeof === "undefined") and MUST NOT write.
 		for _, capArg := range []string{"fs:read", "exec"} {
 			wsDeny := t.TempDir()
-			stdinDeny := "let r; try { await session.save(\"blocked.js\"); r = \"ALLOWED\"; } catch (e) { r = \"DENIED:\" + e.message; }\nr\n"
+			stdinDeny := "console.log(JSON.stringify({ saveType: typeof session.save }))\nexit(0)\n"
 			outD, errD, exitD, err := runDoroCmd(ctx, bin, env, wsDeny, stdinDeny,
 				"repl", "--cap", capArg, "--workdir", ".", "--confine-workdir")
 			if err != nil || exitD != 0 {
 				t.Fatalf("repl --cap %s exit=%d err=%v stderr=%q", capArg, exitD, err, errD)
 			}
-			if !strings.Contains(outD, "DENIED:") {
-				t.Fatalf("repl --cap %s should deny session.save, stdout=%q stderr=%q", capArg, outD, errD)
+			var probe struct {
+				SaveType string `json:"saveType"`
+			}
+			found := false
+			for _, line := range strings.Split(outD, "\n") {
+				trimmed := strings.TrimSpace(line)
+				if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") {
+					if err := json.Unmarshal([]byte(trimmed), &probe); err == nil {
+						found = true
+						break
+					}
+				}
+			}
+			if !found || probe.SaveType != "undefined" {
+				t.Fatalf("repl --cap %s expected typeof session.save === undefined, got found=%v probe=%+v stdout=%q stderr=%q",
+					capArg, found, probe, outD, errD)
 			}
 			if _, statErr := os.Stat(filepath.Join(wsDeny, "blocked.js")); !os.IsNotExist(statErr) {
 				t.Fatalf("repl --cap %s unexpectedly created blocked.js", capArg)
@@ -1109,7 +1132,7 @@ return { okText, prodRead, secretReadErr, prodWriteErr, hasDoro: ver.includes("d
 	})
 }
 
-func extractHelpModulesSection(t *testing.T, helpText string) string {
+func extractHelpModuleNames(t *testing.T, helpText string) []string {
 	t.Helper()
 	const header = "Modules (load with require(\"<name>\")):"
 	idx := strings.Index(helpText, header)
@@ -1118,9 +1141,22 @@ func extractHelpModulesSection(t *testing.T, helpText string) string {
 	}
 	rest := helpText[idx+len(header):]
 	if end := strings.Index(rest, "\n\n"); end >= 0 {
-		return rest[:end]
+		rest = rest[:end]
 	}
-	return rest
+	names := []string{}
+	for _, line := range strings.Split(rest, "\n") {
+		if !strings.HasPrefix(line, "  - ") {
+			continue
+		}
+		entry := strings.TrimPrefix(line, "  - ")
+		name, _, ok := strings.Cut(entry, " (")
+		if !ok || name == "" || name == "session" {
+			continue
+		}
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
 }
 
 func toStringSlice(t *testing.T, v any) []string {

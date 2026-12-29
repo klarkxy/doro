@@ -193,7 +193,7 @@ return match ? help(match.id) : page
 
 | 对象 / 方法 | 登记时机 | 语义 |
 | --- | --- | --- |
-| `session.status()` | 跨客户端统一提供 | 只读返回会话状态（公共字段含 `session_id`、`state`、`vm_generation`、`turn_count`、`cwd`、`background_activity`）；交互式宿主（`doro` TUI / `repl`）额外返回 `modules`、`host_caps`、`trust_mode`、`floor_depth` 与显示配置；命名 MCP 会话额外返回 `namespace`、`name`、`vm_id`、`has_archive`、`archived_at`（MCP 脚本查询已挂模块与能力请用 `require.available()` / `help()` 或启动参数 `--show-config`） |
+| `session.status()` | 跨客户端统一提供 | 只读返回会话状态（公共固定字段含 `session_id`、`state`、`vm_generation`、`turn_count`；`cwd` 在非空时返回，`background_activity` 在常规宿主返回、浅层 `InputLimits.MaxDepth == 1` 宿主省略）；交互式宿主（`doro` TUI / `repl`）额外返回 `modules`、`host_caps`、`trust_mode`、`floor_depth` 与显示配置；命名 MCP 会话额外返回 `name`、`has_archive`，以及按需出现的 `namespace`、`vm_id`、`archived_at`（`archived_at` 仅在存在有效归档时间时返回，空值 `omitempty` 字段可省略；MCP 脚本查询已挂模块与能力请用 `require.available()` / `help()` 或启动参数 `--show-config`） |
 | `session.history()`、`session.show(n)` | 跨客户端统一提供 | 查看公共执行历史，或展开第 n 轮完整记录 |
 | `session.save(file)` | TUI / 交互宿主（须具备写文件能力并受工作区与敏感路径护栏约束） | 按发起调用时的目录解析相对路径，将整个会话导出为带注释的合法 JS 文件；零模块 `doro mcp` 不提供隐式宿主写盘 |
 | `session.set({...})` | TUI / 交互宿主 | 调整显示折叠等非提权设置 |

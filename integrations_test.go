@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -9,6 +10,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/klarkxy/doro/internal/hostcap"
+	"github.com/klarkxy/doro/mode"
 )
 
 func TestIntegrationsPluginBundleConsistency(t *testing.T) {
@@ -224,32 +228,79 @@ func TestIntegrationsPluginBundleConsistency(t *testing.T) {
 	}
 
 	skillText := string(srcSkill)
-	for _, forbidden := range []string{"--preset", `"presets"`, `require("coding")`, `require("readonly")`, ".cwd("} {
+	for _, forbidden := range []string{"--preset", `"presets"`, `require("coding")`, `require("readonly")`} {
 		if strings.Contains(skillText, forbidden) {
-			t.Fatalf("%s contains removed or nonexistent contract token %q", srcSkillPath, forbidden)
+			t.Fatalf("%s contains removed contract token %q", srcSkillPath, forbidden)
 		}
 	}
 
-	// Verify API.md also never advertises nonexistent $`...`.cwd(...) method and matches dollar.go exports.
+	// Scope `.cwd(` check strictly to the `$` chain documentation lines so valid
+	// `process.cwd()` examples elsewhere in SKILL.md / API.md remain allowed.
+	checkDollarDocLine := func(path, content, marker string) {
+		t.Helper()
+		idx := strings.Index(content, marker)
+		if idx < 0 {
+			t.Fatalf("%s missing $ documentation marker %q", path, marker)
+		}
+		lineEnd := strings.IndexByte(content[idx:], '\n')
+		section := content[idx:]
+		if lineEnd >= 0 {
+			// Inspect the marker block up to the next blank line or next top-level bullet.
+			if nextBullet := strings.Index(content[idx+1:], "\n- "); nextBullet >= 0 {
+				section = content[idx : idx+1+nextBullet]
+			}
+		}
+		if strings.Contains(section, ".cwd(") {
+			t.Fatalf("%s $ documentation advertises nonexistent .cwd(...) chain method:\n%s", path, section)
+		}
+	}
+	checkDollarDocLine(srcSkillPath, skillText, "`require(\"$\")`")
 	apiRaw, err := os.ReadFile("API.md")
 	if err != nil {
 		t.Fatalf("read API.md: %v", err)
 	}
-	if strings.Contains(string(apiRaw), ".cwd(") {
-		t.Fatalf("API.md advertises nonexistent .cwd(...) method on $ template wrapper")
-	}
-	dollarRaw, err := os.ReadFile(filepath.Join("internal", "hostcap", "dollar.go"))
+	checkDollarDocLine("API.md", string(apiRaw), "`` $`...` ``")
+
+	// Mount the real `$` module in a JS VM and verify wrapper methods match SKILL.md
+	// (rather than matching source comments), and confirm wrapper.cwd is undefined.
+	ctx := context.Background()
+	buildRes, err := hostcap.Build(ctx, hostcap.HostCaps{Exec: true}.Normalize(), hostcap.ApplyOptions{
+		WorkDir:   t.TempDir(),
+		TrustMode: true,
+	}, nil)
 	if err != nil {
-		t.Fatalf("read dollar.go: %v", err)
+		t.Fatalf("hostcap.Build(exec): %v", err)
 	}
-	dollarSrc := string(dollarRaw)
+	defer buildRes.Close()
+	sess, err := mode.New(buildRes.ApplyModeOptions(mode.Options{}))
+	if err != nil {
+		t.Fatalf("mode.New: %v", err)
+	}
+	defer sess.Close()
+	if err := hostcap.BootstrapSession(ctx, sess, buildRes.BootstrapScripts); err != nil {
+		t.Fatalf("BootstrapSession: %v", err)
+	}
+	evalRes, err := sess.Submit(ctx, mode.Request{Code: `
+		const w = require("$")` + "`dummy-unstarted-cmd`" + `;
+		const methods = ["env", "nothrow", "quiet", "timeout", "stdin", "text", "lines", "json", "bytes"];
+		({
+			missing: methods.filter(m => typeof w[m] !== "function"),
+			hasCwd: typeof w.cwd !== "undefined",
+		})
+	`})
+	if err != nil || evalRes.Status != mode.StatusCompleted {
+		t.Fatalf("inspect real $ wrapper failed: res=%+v err=%v", evalRes, err)
+	}
+	got, _ := evalRes.Value.(map[string]any)
+	if missing, _ := got["missing"].([]any); len(missing) != 0 {
+		t.Fatalf("real $ wrapper missing documented methods: %v", missing)
+	}
+	if hasCwd, _ := got["hasCwd"].(bool); hasCwd {
+		t.Fatalf("real $ wrapper unexpectedly defines .cwd")
+	}
 	for _, method := range []string{".env(", ".nothrow(", ".quiet(", ".timeout(", ".stdin(", ".text(", ".lines(", ".json(", ".bytes("} {
 		if !strings.Contains(skillText, method) {
 			t.Fatalf("%s missing documented $ method %q", srcSkillPath, method)
-		}
-		defName := strings.TrimPrefix(method, ".")
-		if !strings.Contains(dollarSrc, defName) {
-			t.Fatalf("dollar.go missing method %q documented in %s", method, srcSkillPath)
 		}
 	}
 }

@@ -697,12 +697,14 @@ func (in *streamIngester) Write(p []byte) {
 				return
 			}
 		} else {
-			// A secret matched inside pending. If the redacted tail has zero
-			// prefix overlap with any registered secret or cascade, the entire
-			// redacted segment is safe to commit immediately; otherwise hold raw
-			// bytes until more input resolves potential cascading masks.
+			// A secret matched inside pending. Commit immediately ONLY when BOTH
+			// the raw tail (preventing an overlapping secret like s1="ABCD1234"
+			// + s2="1234WXYZ" split across chunks from leaking "WXYZ") and the
+			// redacted tail (preventing "***" cascades) have zero prefix overlap
+			// with any registered secret; otherwise hold raw bytes.
 			redBytes := []byte(redacted)
-			if in.committer.SafeStreamCommitLen(redBytes) == len(redBytes) {
+			if in.committer.SafeStreamCommitLen(rawBytes) == len(rawBytes) &&
+				in.committer.SafeStreamCommitLen(redBytes) == len(redBytes) {
 				in.consume(completeEnd)
 				if redacted != "" {
 					in.buf.appendChunkWithVer(in.stream, redacted, now, ver)

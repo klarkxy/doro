@@ -276,6 +276,29 @@ func TestStreamIngesterExactPrefixCommitFlushesShortReadyAndMultiline(t *testing
 			t.Fatalf("cascading stream = %q, want %q", out.String(), "ok *** done")
 		}
 	})
+
+	t.Run("overlapping_secrets_across_chunks_held_until_resolved", func(t *testing.T) {
+		sc := secrets.NewSecretScrubber("ABCD1234", "1234WXYZ")
+		buf := newLogBuffer(DefaultMaxLogBytes)
+		ing := newStreamIngester("stdout", buf, sc)
+		ing.committer = mockExactCommitter{vals: []string{"ABCD1234", "1234WXYZ"}}
+
+		ing.Write([]byte("ABCD1234"))
+		// Raw tail "1234" is a prefix of "1234WXYZ", so must stay held until next chunk.
+		if chunks, _ := buf.snapshotAfter("stdout", 0, sc); len(chunks) != 0 {
+			t.Fatalf("expected overlapping raw prefix to remain held, got chunks=%+v", chunks)
+		}
+		ing.Write([]byte("WXYZ READY"))
+		// Now "ABCD1234WXYZ READY" redacts to "*** READY" with zero raw or redacted tail overlap.
+		chunks, _ := buf.snapshotAfter("stdout", 0, sc)
+		var out strings.Builder
+		for _, ch := range chunks {
+			out.WriteString(ch.Text)
+		}
+		if strings.Contains(out.String(), "WXYZ") || out.String() != "*** READY" {
+			t.Fatalf("overlapping secret stream = %q, want %q", out.String(), "*** READY")
+		}
+	})
 }
 
 // Regression for b512847f3d61: Spec() returns resolved Command/Args/CWD for

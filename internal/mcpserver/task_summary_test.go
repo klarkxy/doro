@@ -2,7 +2,7 @@ package mcpserver
 
 import (
 	"context"
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/mcpbridge"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"net/http"
 	"net/http/httptest"
@@ -20,7 +20,7 @@ func TestFirstSelectionWithRealBridge(t *testing.T) {
 	})
 	ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil))
 	defer ts.Close()
-	bridge, err := preset.ConnectMCPBridge(t.Context(), []preset.MCPServerSpec{{Name: "svc_a", URL: ts.URL}}, nil)
+	bridge, err := mcpbridge.ConnectMCPBridge(t.Context(), []mcpbridge.MCPServerSpec{{Name: "svc_a", URL: ts.URL}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

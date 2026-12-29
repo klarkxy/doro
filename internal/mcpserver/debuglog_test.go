@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/klarkxy/doro/internal/debuglog"
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -21,16 +21,14 @@ func TestMCPHostCallProfile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage.jsonl")
 	rec := debuglog.Open(path, debuglog.Meta{Mode: "mcp"}, nil)
 	defer rec.Close()
-	reg := preset.DefaultRegistry()
-	presets := []string{"readonly"}
-	build, err := reg.Build(t.Context(), presets, preset.ApplyOptions{WorkDir: dir, ConfineWorkDir: true}, nil)
+	build, err := hostcap.Build(t.Context(), hostcap.ReadOnly(), hostcap.ApplyOptions{WorkDir: dir, ConfineWorkDir: true}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer build.Close()
 	srv, err := New(Config{
-		TrustMode: true, DebugRecorder: rec, Modules: build.Registry, Presets: presets, WorkDirs: []string{dir},
-		BootstrapScripts: reg.BootstrapScripts(presets), DisableArchive: true,
+		TrustMode: true, DebugRecorder: rec, Modules: build.Registry, WorkDirs: []string{dir},
+		BootstrapScripts: build.BootstrapScripts, DisableArchive: true,
 	})
 	if err != nil {
 		t.Fatal(err)

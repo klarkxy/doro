@@ -5,17 +5,19 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/mode"
 )
 
-// BindWindow scopes a shared preset registry to this VM generation. Both
+// BindWindow scopes a shared hostcap registry to this VM generation. Both
 // foreground HostFuncs and timers see the same state, even across submissions.
 func (spec VMSpec) BindWindow(opts *mode.Options) {
-	bind := preset.BindWindow(spec.CWD, spec.Env, spec.UnsetEnv, spec.onWindowChange)
-	if reg, ok := opts.Modules.(*mode.StaticRegistry); ok && reg != nil {
-		if init := reg.HostContextInitializer(); init != nil {
-			init(bind(context.Background()))
+	bind := hostcap.BindWindow(spec.CWD, spec.Env, spec.UnsetEnv, spec.onWindowChange)
+	if reg, ok := opts.Modules.(interface{ HostContextInitializer() func(context.Context) }); ok && reg != nil {
+		if typedNil, isStatic := reg.(*mode.StaticRegistry); !isStatic || typedNil != nil {
+			if init := reg.HostContextInitializer(); init != nil {
+				init(bind(context.Background()))
+			}
 		}
 	}
 	if prev := opts.WithHostContext; prev != nil {
@@ -28,13 +30,13 @@ func (spec VMSpec) BindWindow(opts *mode.Options) {
 // Each creation attempt has its own identity. A failed wake can retry the
 // same generation number. Its callbacks must never reach the retry.
 type vmWindow struct {
-	observe func(preset.WindowChange)
-	pending []preset.WindowChange
+	observe func(hostcap.WindowChange)
+	pending []hostcap.WindowChange
 }
 
 func (m *Manager) newWindowLocked(key SessionKey) *vmWindow {
 	w := new(vmWindow)
-	w.observe = func(change preset.WindowChange) {
+	w.observe = func(change hostcap.WindowChange) {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		s := m.sessions[key]
@@ -74,7 +76,7 @@ func (s *logicalSession) applyPendingWindowChangesLocked() {
 	s.window.pending = nil
 }
 
-func (s *logicalSession) applyWindowChangeLocked(change preset.WindowChange) {
+func (s *logicalSession) applyWindowChangeLocked(change hostcap.WindowChange) {
 	if change.InitialCWD != "" || change.Key != "" {
 		s.envCaseFold = change.CaseInsensitive
 	}

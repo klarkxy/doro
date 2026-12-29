@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/llm"
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/pathguard"
 )
 
 const (
@@ -568,7 +568,7 @@ type WorkspaceConfig struct {
 	WorkDirs          []string
 	ConfineWorkDir    bool
 	ConfineWorkDirSet bool
-	Guardrails        preset.PathGuardConfig
+	Guardrails        pathguard.PathGuardConfig
 }
 
 // WorkspaceConfigOptions configures resolution of non-secret workspace settings.
@@ -620,7 +620,7 @@ type fileModelConfig struct {
 	Timeout        string                  `json:"timeout"`
 	WorkDirs       []string                `json:"workdirs"`
 	ConfineWorkDir *bool                   `json:"confine_workdir"`
-	Guardrails     *preset.PathGuardConfig `json:"guardrails"`
+	Guardrails     *pathguard.PathGuardConfig `json:"guardrails"`
 }
 
 type loadedConfigFile struct {
@@ -1350,7 +1350,7 @@ func loadConfigFile(path string, isWorkspace, validateModelFields bool, userDefa
 		wsCfg.ConfineWorkDirSet = true
 	}
 	if raw.Guardrails != nil {
-		wsCfg.Guardrails = preset.PathGuardConfig{
+		wsCfg.Guardrails = pathguard.PathGuardConfig{
 			ProtectedPaths:      appendUniqueStrings(nil, raw.Guardrails.ProtectedPaths...),
 			ProtectedWritePaths: appendUniqueStrings(nil, raw.Guardrails.ProtectedWritePaths...),
 			AllowedPaths:        appendUniqueStrings(nil, raw.Guardrails.AllowedPaths...),

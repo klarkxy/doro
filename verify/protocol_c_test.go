@@ -28,7 +28,6 @@ import (
 	"github.com/klarkxy/doro/internal/cli"
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/mcpserver"
-	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 	"github.com/klarkxy/doro/verify/evidence"
 )
@@ -46,20 +45,17 @@ func TestVerify_C01(t *testing.T) {
 	emptyEnv := func(string) string { return "" }
 	normText := func(s string) string { return strings.Join(strings.Fields(s), " ") }
 
-	makeStorePreset := func(sum *atomic.Int64) preset.Preset {
-		return preset.FuncPreset{
-			PresetName:        "parity",
-			PresetDescription: "observable side-effect store for C01 parity",
-			ApplyFunc: func(_ context.Context, _ preset.ApplyOptions, reg *mode.StaticRegistry) error {
-				return reg.RegisterNative("parity/store", map[string]any{
-					"add": mode.NewSyncFunc("parity/store.add", func(_ context.Context, args []any) (any, error) {
-						n, ok := args[0].(int64)
-						if !ok {
-							return nil, mode.ErrInvalidArgument
-						}
-						return sum.Add(n), nil
-					}),
-				})
+	makeStoreModule := func(sum *atomic.Int64) mode.NativeModule {
+		return mode.NativeModule{
+			Name: "parity/store",
+			Exports: map[string]any{
+				"add": mode.NewSyncFunc("parity/store.add", func(_ context.Context, args []any) (any, error) {
+					n, ok := args[0].(int64)
+					if !ok {
+						return nil, mode.ErrInvalidArgument
+					}
+					return sum.Add(n), nil
+				}),
 			},
 		}
 	}
@@ -107,19 +103,17 @@ func TestVerify_C01(t *testing.T) {
 			guardCanonicalEvidence(t, "C01", evidence.LayerL1, runIdx, "parity-5way", "Cross-frontend behavioral equivalence across TUI, -p, -p --json, ACP, and agent.Loop")
 			wsDir := t.TempDir()
 
-			// 1. Line mode (`doro --preset parity`) via `// ...` comment sugar.
+			// 1. Line mode (`doro`) via `// ...` comment sugar.
 			var lineSum atomic.Int64
 			var linePerm atomic.Int32
 			var lineOut, lineErr bytes.Buffer
 			appLine := cli.NewApp("v0.1.0-verify", strings.NewReader("// compute 21+21\nexit()\n"), &lineOut, &lineErr)
 			appLine.Getenv = emptyEnv
 			appLine.WorkDir = wsDir
-			if err := appLine.Presets.Register(makeStorePreset(&lineSum)); err != nil {
-				t.Fatalf("register parity preset (line): %v", err)
-			}
+			appLine.ExtraNativeModules = []mode.NativeModule{makeStoreModule(&lineSum)}
 			appLine.LLMClient = scriptedClient()
 			appLine.PermissionDecider = makeDecider(&linePerm)
-			if code := appLine.Run([]string{"--preset", "parity"}); code != cli.ExitOK {
+			if code := appLine.Run(nil); code != cli.ExitOK {
 				t.Fatalf("line mode exit=%d stderr=%q", code, lineErr.String())
 			}
 			var extractedLine []string
@@ -146,12 +140,10 @@ func TestVerify_C01(t *testing.T) {
 			appP := cli.NewApp("v0.1.0-verify", strings.NewReader(""), &pOut, &pErr)
 			appP.Getenv = emptyEnv
 			appP.WorkDir = wsDir
-			if err := appP.Presets.Register(makeStorePreset(&pSum)); err != nil {
-				t.Fatalf("register parity preset (-p): %v", err)
-			}
+			appP.ExtraNativeModules = []mode.NativeModule{makeStoreModule(&pSum)}
 			appP.LLMClient = scriptedClient()
 			appP.PermissionDecider = makeDecider(&pPerm)
-			if code := appP.Run([]string{"-p", "compute 21+21", "--preset", "parity"}); code != cli.ExitOK {
+			if code := appP.Run([]string{"-p", "compute 21+21"}); code != cli.ExitOK {
 				t.Fatalf("-p exit=%d stderr=%q", code, pErr.String())
 			}
 			outP := parityOutcome{
@@ -167,12 +159,10 @@ func TestVerify_C01(t *testing.T) {
 			appPJ := cli.NewApp("v0.1.0-verify", strings.NewReader(""), &pjOut, &pjErr)
 			appPJ.Getenv = emptyEnv
 			appPJ.WorkDir = wsDir
-			if err := appPJ.Presets.Register(makeStorePreset(&pjSum)); err != nil {
-				t.Fatalf("register parity preset (-p --json): %v", err)
-			}
+			appPJ.ExtraNativeModules = []mode.NativeModule{makeStoreModule(&pjSum)}
 			appPJ.LLMClient = scriptedClient()
 			appPJ.PermissionDecider = makeDecider(&pjPerm)
-			if code := appPJ.Run([]string{"-p", "compute 21+21", "--json", "--preset", "parity"}); code != cli.ExitOK {
+			if code := appPJ.Run([]string{"-p", "compute 21+21", "--json"}); code != cli.ExitOK {
 				t.Fatalf("-p --json exit=%d stderr=%q", code, pjErr.String())
 			}
 			pjEvents := decodeNDJSONEvents(t, pjOut.String())
@@ -195,15 +185,13 @@ func TestVerify_C01(t *testing.T) {
 			appACP := cli.NewApp("v0.1.0-verify", c2sR, s2cW, &acpStderr)
 			appACP.Getenv = emptyEnv
 			appACP.WorkDir = wsDir
-			if err := appACP.Presets.Register(makeStorePreset(&acpSum)); err != nil {
-				t.Fatalf("register parity preset (acp): %v", err)
-			}
+			appACP.ExtraNativeModules = []mode.NativeModule{makeStoreModule(&acpSum)}
 			appACP.LLMClient = scriptedClient()
 			appACP.PermissionDecider = makeDecider(&acpPerm)
 
 			acpExitCh := make(chan int, 1)
 			go func() {
-				code := appACP.Run([]string{"acp", "--preset", "parity"})
+				code := appACP.Run([]string{"acp"})
 				_ = s2cW.Close()
 				acpExitCh <- code
 			}()
@@ -244,16 +232,12 @@ func TestVerify_C01(t *testing.T) {
 			// 5. Direct in-process `agent.Loop`.
 			var embSum atomic.Int64
 			var embPerm atomic.Int32
-			pReg := preset.NewRegistry()
-			if err := pReg.Register(makeStorePreset(&embSum)); err != nil {
-				t.Fatalf("register parity preset (in-process): %v", err)
+			embReg := mode.NewStaticRegistry(nil)
+			embMod := makeStoreModule(&embSum)
+			if err := embReg.RegisterNative(embMod.Name, embMod.Exports); err != nil {
+				t.Fatalf("register parity module (in-process): %v", err)
 			}
-			buildRes, err := pReg.Build(ctx, []string{"parity"}, preset.ApplyOptions{TrustMode: true, WorkDir: wsDir}, nil)
-			if err != nil {
-				t.Fatalf("preset build: %v", err)
-			}
-			defer buildRes.Close()
-			modeSess, err := mode.New(mode.Options{Modules: buildRes.Registry})
+			modeSess, err := mode.New(mode.Options{Modules: embReg})
 			if err != nil {
 				t.Fatalf("mode.New: %v", err)
 			}

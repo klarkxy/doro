@@ -10,9 +10,12 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/catalog"
 	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/hostcap"
+	"github.com/klarkxy/doro/internal/mcpbridge"
 	"github.com/klarkxy/doro/internal/mcpserver"
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -44,7 +47,7 @@ type CommonFlags struct {
 	WorkDirs          []string
 	ConfineWorkDir    bool
 	ConfineWorkDirSet bool
-	Guardrails        preset.PathGuardConfig
+	Guardrails        pathguard.PathGuardConfig
 	MCPServers        []string
 	CLI               []CLIDeclaration
 	discoveryErr      error
@@ -128,7 +131,7 @@ func DefaultCommonFlagsForMode(m Mode) CommonFlags {
 		Timeout:         DefaultTimeoutForMode(m),
 		MaxResultBytes:  mode.DefaultMaxResultBytes,
 		MaxLogBytes:     DefaultMaxLogBytesForMode(m),
-		MaxSummaryBytes: preset.SummaryBytes,
+		MaxSummaryBytes: catalog.SummaryBytes,
 	}
 }
 
@@ -143,7 +146,7 @@ type EffectiveConfig struct {
 	taskIndex         string               // derived from the runtime registry, omitted from --show-config
 	Mode              Mode                 `json:"mode"`
 	Presets           []string             `json:"presets"`
-	PresetDetails     []preset.Info        `json:"preset_details"`
+	PresetDetails     []PresetInfo         `json:"preset_details"`
 	RegisteredModules []string             `json:"registered_modules"`
 	ModulesDir        string               `json:"modules_dir,omitempty"`
 	WorkDir           string               `json:"workdir,omitempty"`
@@ -185,13 +188,13 @@ func (f CommonFlags) Validate(m Mode) error {
 	if f.MaxLogBytes <= 0 {
 		return fmt.Errorf("--max-log-bytes must be > 0 (got %d)", f.MaxLogBytes)
 	}
-	if err := preset.ValidateSummaryBytes(f.MaxSummaryBytes); err != nil {
+	if err := catalog.ValidateSummaryBytes(f.MaxSummaryBytes); err != nil {
 		return fmt.Errorf("--max-summary-bytes %w", err)
 	}
 	if m == ModeMCP && f.MaxSessions <= 0 {
 		return fmt.Errorf("--max-sessions must be > 0 (got %d)", f.MaxSessions)
 	}
-	if _, err := preset.ParseMCPServerSpecs(f.MCPServers); err != nil {
+	if _, err := mcpbridge.ParseMCPServerSpecs(f.MCPServers); err != nil {
 		return err
 	}
 	return nil
@@ -279,7 +282,7 @@ func (m *mcpServerListFlag) String() string {
 }
 
 func (m *mcpServerListFlag) Set(raw string) error {
-	if _, err := preset.ParseMCPServerSpec(raw); err != nil {
+	if _, err := mcpbridge.ParseMCPServerSpec(raw); err != nil {
 		return err
 	}
 	*m = append(*m, strings.TrimSpace(raw))
@@ -308,7 +311,7 @@ func registerCommonFlags(fs *flag.FlagSet, dst *CommonFlags, presetsFlag *preset
 	fs.DurationVar(&dst.Timeout, "timeout", dst.Timeout, "per-call JavaScript execution timeout (0 = unlimited)")
 	fs.IntVar(&dst.MaxResultBytes, "max-result-bytes", dst.MaxResultBytes, "maximum serialized result/preview size in bytes")
 	fs.IntVar(&dst.MaxLogBytes, "max-log-bytes", dst.MaxLogBytes, "maximum foreground and background log buffer size in bytes")
-	fs.IntVar(&dst.MaxSummaryBytes, "max-summary-bytes", dst.MaxSummaryBytes, fmt.Sprintf("startup capability summary size in UTF-8 bytes (%d-%d)", preset.MinSummaryBytes, preset.MaxSummaryBytes))
+	fs.IntVar(&dst.MaxSummaryBytes, "max-summary-bytes", dst.MaxSummaryBytes, fmt.Sprintf("startup capability summary size in UTF-8 bytes (%d-%d)", catalog.MinSummaryBytes, catalog.MaxSummaryBytes))
 	fs.BoolVar(&dst.ShowConfig, "show-config", false, "print the resolved effective configuration as JSON and exit")
 }
 
@@ -404,7 +407,7 @@ func (a *App) EffectiveConfig(ctx context.Context, m Mode, flags CommonFlags) (E
 		flags.MaxLogBytes = DefaultMaxLogBytesForMode(m)
 	}
 	if flags.MaxSummaryBytes == 0 {
-		flags.MaxSummaryBytes = preset.SummaryBytes
+		flags.MaxSummaryBytes = catalog.SummaryBytes
 	}
 	if m == ModeMCP && flags.MaxSessions == 0 {
 		flags.MaxSessions = mcpserver.DefaultMaxSessions
@@ -413,8 +416,7 @@ func (a *App) EffectiveConfig(ctx context.Context, m Mode, flags CommonFlags) (E
 		return EffectiveConfig{}, err
 	}
 
-	reg := a.presetRegistry()
-	resolved, err := reg.Resolve(flags.Presets)
+	caps, presetDetails, err := resolveLegacyPresets(flags.Presets)
 	if err != nil {
 		return EffectiveConfig{}, err
 	}
@@ -423,22 +425,15 @@ func (a *App) EffectiveConfig(ctx context.Context, m Mode, flags CommonFlags) (E
 		return EffectiveConfig{}, err
 	}
 
-	presetNames := make([]string, 0, len(resolved))
-	anyPresetNeedsTrust := false
-	for _, p := range resolved {
-		presetNames = append(presetNames, strings.TrimSpace(p.Name()))
-		if p.RequiresTrustMode() {
-			anyPresetNeedsTrust = true
-		}
-	}
-
 	if err := a.applyWorkspaceConfig(m, &flags); err != nil {
 		return EffectiveConfig{}, err
 	}
 
 	registeredModules := []string{}
-	if len(resolved) > 0 && (!anyPresetNeedsTrust || flags.TrustMode) {
-		buildRes, err := reg.Build(ctx, presetNames, a.applyOptionsForFlags(flags, nil), nil)
+	if !caps.IsEmpty() && (!caps.RequiresTrustMode() || flags.TrustMode) {
+		applyOpts := a.applyOptionsForFlags(flags, nil)
+		applyOpts.RunMode = m == ModeRun
+		buildRes, err := hostcap.Build(ctx, caps, applyOpts, nil)
 		if err != nil {
 			return EffectiveConfig{}, err
 		}
@@ -446,7 +441,7 @@ func (a *App) EffectiveConfig(ctx context.Context, m Mode, flags CommonFlags) (E
 		_ = buildRes.Close()
 	}
 
-	if mcpSpecs, err := preset.ParseMCPServerSpecs(flags.MCPServers); err == nil && len(mcpSpecs) > 0 && flags.TrustMode {
+	if mcpSpecs, err := mcpbridge.ParseMCPServerSpecs(flags.MCPServers); err == nil && len(mcpSpecs) > 0 && flags.TrustMode {
 		registeredModules = append(registeredModules, "mcp")
 		for _, spec := range mcpSpecs {
 			registeredModules = append(registeredModules, "mcp/"+spec.Name)
@@ -454,27 +449,49 @@ func (a *App) EffectiveConfig(ctx context.Context, m Mode, flags CommonFlags) (E
 		slices.Sort(registeredModules)
 		registeredModules = slices.Compact(registeredModules)
 	}
+	if extraNames, err := validateExtraNativeModules(a.ExtraNativeModules); err != nil {
+		return EffectiveConfig{}, err
+	} else if len(extraNames) > 0 {
+		registeredModules = append(registeredModules, extraNames...)
+		slices.Sort(registeredModules)
+		registeredModules = slices.Compact(registeredModules)
+	}
 
-	return a.assembleEffectiveConfig(m, flags, resolved, registeredModules), nil
+	return a.assembleEffectiveConfig(m, flags, caps, presetDetails, registeredModules), nil
 }
 
-func (a *App) assembleEffectiveConfig(m Mode, flags CommonFlags, resolved []preset.Preset, registeredModules []string) EffectiveConfig {
-	presetNames := make([]string, 0, len(resolved))
-	presetDetails := make([]preset.Info, 0, len(resolved))
-	for _, p := range resolved {
-		name := strings.TrimSpace(p.Name())
-		presetNames = append(presetNames, name)
-		presetDetails = append(presetDetails, preset.Info{
-			Name:              name,
-			Description:       p.Description(),
-			RequiresTrustMode: p.RequiresTrustMode(),
-		})
+func validateExtraNativeModules(mods []mode.NativeModule) ([]string, error) {
+	if len(mods) == 0 {
+		return nil, nil
+	}
+	probe := mode.NewStaticRegistry(nil)
+	names := make([]string, 0, len(mods))
+	for _, mod := range mods {
+		if hostcap.IsReservedInternalModule(mod.Name) {
+			return nil, fmt.Errorf("%w: %q is reserved for internal host bindings", mode.ErrInvalidModuleName, strings.TrimSpace(mod.Name))
+		}
+		if err := probe.RegisterModule(mode.NativeModule{Name: mod.Name}); err != nil {
+			return nil, err
+		}
+		names = append(names, strings.TrimSpace(mod.Name))
+	}
+	slices.Sort(names)
+	return slices.Compact(names), nil
+}
+
+func (a *App) assembleEffectiveConfig(m Mode, flags CommonFlags, caps hostcap.HostCaps, presetDetails []PresetInfo, registeredModules []string) EffectiveConfig {
+	presetNames := make([]string, 0, len(presetDetails))
+	for _, p := range presetDetails {
+		presetNames = append(presetNames, strings.TrimSpace(p.Name))
+	}
+	if presetDetails == nil {
+		presetDetails = []PresetInfo{}
 	}
 	if registeredModules == nil {
 		registeredModules = []string{}
 	}
 
-	mcpSpecs, _ := preset.ParseMCPServerSpecs(flags.MCPServers)
+	mcpSpecs, _ := mcpbridge.ParseMCPServerSpecs(flags.MCPServers)
 	var effMCP []EffectiveMCPServer
 	for _, spec := range mcpSpecs {
 		effMCP = append(effMCP, EffectiveMCPServer{
@@ -483,7 +500,7 @@ func (a *App) assembleEffectiveConfig(m Mode, flags CommonFlags, resolved []pres
 		})
 	}
 
-	policy := EvaluateTrustPolicy(m, resolved)
+	policy := EvaluateTrustPolicy(m, caps)
 	if len(mcpSpecs) > 0 && !policy.Required {
 		policy = TrustPolicy{
 			Required: true,

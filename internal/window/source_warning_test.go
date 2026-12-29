@@ -11,8 +11,8 @@ import (
 
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/console"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/llm"
-	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/internal/tui"
 	"github.com/klarkxy/doro/mode"
 )
@@ -24,7 +24,7 @@ func TestSourceWarningsOnSharedWindow(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	ro, err := preset.DefaultRegistry().Build(t.Context(), []string{preset.ReadOnlyPresetName}, preset.ApplyOptions{
+	ro, err := hostcap.Build(t.Context(), hostcap.ReadOnly(), hostcap.ApplyOptions{
 		WorkDir: root, ConfineWorkDir: true,
 	}, nil)
 	if err != nil {

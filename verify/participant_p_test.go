@@ -14,7 +14,6 @@ import (
 	"github.com/klarkxy/doro/internal/cli"
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/llm"
-	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/internal/window"
 	"github.com/klarkxy/doro/mode"
 	"github.com/klarkxy/doro/verify/attribution"
@@ -914,7 +913,7 @@ func TestVerify_P05(t *testing.T) {
 			)
 
 			app, stdout, stderr := pNewCLIApp("", wsDir, drv)
-			if code := app.Run([]string{"-p", "read sample.txt", "--preset", preset.CodingPresetName}); code != cli.ExitOK {
+			if code := app.Run([]string{"-p", "read sample.txt", "--preset", "coding"}); code != cli.ExitOK {
 				t.Fatalf("-p self-correct exit = %d, stderr = %q", code, stderr.String())
 			}
 			if !strings.Contains(stdout.String(), "SELF_CORRECTED:hello-p05-data:77") {

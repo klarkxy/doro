@@ -20,7 +20,6 @@ import (
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/llm"
-	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -337,24 +336,19 @@ func TestWindowCLI_MultiTurnChineseInterleavedAskCtrlCAndFolding(t *testing.T) {
 	app.AgentInterrupt = interruptCh
 	app.AgentPrompt = true
 
-	if err := app.Presets.Register(preset.FuncPreset{
-		PresetName:        "probe",
-		PresetDescription: "deterministic Ctrl+C probe",
-		ApplyFunc: func(_ context.Context, _ preset.ApplyOptions, reg *mode.StaticRegistry) error {
-			return reg.RegisterNative("probe", map[string]any{
-				"entered": mode.NewSyncFunc("probe.entered", func(context.Context, []any) (any, error) {
-					select {
-					case <-loopEntered:
-					default:
-						close(loopEntered)
-					}
-					return nil, nil
-				}),
-			})
+	app.ExtraNativeModules = []mode.NativeModule{{
+		Name: "probe",
+		Exports: map[string]any{
+			"entered": mode.NewSyncFunc("probe.entered", func(context.Context, []any) (any, error) {
+				select {
+				case <-loopEntered:
+				default:
+					close(loopEntered)
+				}
+				return nil, nil
+			}),
 		},
-	}); err != nil {
-		t.Fatalf("register probe preset: %v", err)
-	}
+	}}
 
 	app.LLMClient = llm.NewMockClient(
 		// Step 1: doro reads human's Chinese array `水果` and asks human a Chinese question via user.ask().
@@ -380,7 +374,7 @@ func TestWindowCLI_MultiTurnChineseInterleavedAskCtrlCAndFolding(t *testing.T) {
 
 	exitCh := make(chan int, 1)
 	go func() {
-		exitCh <- app.Run([]string{"--preset", "probe"})
+		exitCh <- app.Run(nil)
 	}()
 
 	writeLine := func(line string) {
@@ -488,20 +482,17 @@ func TestWindowCLI_ThreeWayParityTUIPrintJSONAndACP(t *testing.T) {
 		)
 	}
 
-	makeStorePreset := func(sum *atomic.Int64) preset.Preset {
-		return preset.FuncPreset{
-			PresetName:        "parity",
-			PresetDescription: "side-effecting parity counter",
-			ApplyFunc: func(_ context.Context, _ preset.ApplyOptions, reg *mode.StaticRegistry) error {
-				return reg.RegisterNative("parity/store", map[string]any{
-					"add": mode.NewSyncFunc("parity/store.add", func(_ context.Context, args []any) (any, error) {
-						n, ok := args[0].(int64)
-						if !ok {
-							return nil, mode.ErrInvalidArgument
-						}
-						return sum.Add(n), nil
-					}),
-				})
+	makeStoreModule := func(sum *atomic.Int64) mode.NativeModule {
+		return mode.NativeModule{
+			Name: "parity/store",
+			Exports: map[string]any{
+				"add": mode.NewSyncFunc("parity/store.add", func(_ context.Context, args []any) (any, error) {
+					n, ok := args[0].(int64)
+					if !ok {
+						return nil, mode.ErrInvalidArgument
+					}
+					return sum.Add(n), nil
+				}),
 			},
 		}
 	}
@@ -520,18 +511,16 @@ func TestWindowCLI_ThreeWayParityTUIPrintJSONAndACP(t *testing.T) {
 		fileContent    string
 	}
 
-	// (1) TUI (`doro --preset coding,parity`).
+	// (1) TUI (`doro --preset coding`).
 	wsTUI := t.TempDir()
 	var sumTUI atomic.Int64
 	var permTUI atomic.Int32
 	appTUI, outTUI, errTUI := newTestApp("// run parity task\nexit(0)\n", emptyEnv)
 	appTUI.WorkDir = wsTUI
-	if err := appTUI.Presets.Register(makeStorePreset(&sumTUI)); err != nil {
-		t.Fatalf("register parity preset: %v", err)
-	}
+	appTUI.ExtraNativeModules = []mode.NativeModule{makeStoreModule(&sumTUI)}
 	appTUI.LLMClient = makeParityClient()
 	appTUI.PermissionDecider = makeDecider(&permTUI)
-	if code := appTUI.Run([]string{"--preset", "coding,parity"}); code != ExitOK {
+	if code := appTUI.Run([]string{"--preset", "coding"}); code != ExitOK {
 		t.Fatalf("TUI parity exit = %d, stderr = %q", code, errTUI.String())
 	}
 	rawTUIFile, err := os.ReadFile(filepath.Join(wsTUI, "parity.txt"))
@@ -545,18 +534,16 @@ func TestWindowCLI_ThreeWayParityTUIPrintJSONAndACP(t *testing.T) {
 		fileContent:    string(rawTUIFile),
 	}
 
-	// (2) One-shot `-p --json` (`doro -p "run parity task" --json --preset coding,parity`).
+	// (2) One-shot `-p --json` (`doro -p "run parity task" --json --preset coding`).
 	wsPrint := t.TempDir()
 	var sumPrint atomic.Int64
 	var permPrint atomic.Int32
 	appPrint, outPrint, errPrint := newTestApp("", emptyEnv)
 	appPrint.WorkDir = wsPrint
-	if err := appPrint.Presets.Register(makeStorePreset(&sumPrint)); err != nil {
-		t.Fatalf("register parity preset: %v", err)
-	}
+	appPrint.ExtraNativeModules = []mode.NativeModule{makeStoreModule(&sumPrint)}
 	appPrint.LLMClient = makeParityClient()
 	appPrint.PermissionDecider = makeDecider(&permPrint)
-	if code := appPrint.Run([]string{"-p", "run parity task", "--json", "--preset", "coding,parity"}); code != ExitOK {
+	if code := appPrint.Run([]string{"-p", "run parity task", "--json", "--preset", "coding"}); code != ExitOK {
 		t.Fatalf("-p --json parity exit = %d, stderr = %q", code, errPrint.String())
 	}
 	var printText strings.Builder
@@ -580,7 +567,7 @@ func TestWindowCLI_ThreeWayParityTUIPrintJSONAndACP(t *testing.T) {
 		fileContent:    string(rawPrintFile),
 	}
 
-	// (3) ACP (`doro acp --preset coding,parity`).
+	// (3) ACP (`doro acp --preset coding`).
 	wsACP := t.TempDir()
 	var sumACP atomic.Int64
 	var permACP atomic.Int32
@@ -593,16 +580,14 @@ func TestWindowCLI_ThreeWayParityTUIPrintJSONAndACP(t *testing.T) {
 	appACP := NewApp("v0.1.0-test", c2sR, io.MultiWriter(s2cW, &rawACPStdout), &acpStderr)
 	appACP.WorkDir = wsACP
 	appACP.Getenv = emptyEnv
-	if err := appACP.Presets.Register(makeStorePreset(&sumACP)); err != nil {
-		t.Fatalf("register parity preset: %v", err)
-	}
+	appACP.ExtraNativeModules = []mode.NativeModule{makeStoreModule(&sumACP)}
 	appACP.LLMClient = makeParityClient()
 	appACP.PermissionDecider = makeDecider(&permACP)
 
 	acpExit := make(chan int, 1)
 	go func() {
 		defer s2cW.Close()
-		acpExit <- appACP.Run([]string{"acp", "--preset", "coding,parity"})
+		acpExit <- appACP.Run([]string{"acp", "--preset", "coding"})
 	}()
 
 	acpClient := &cliTestACPClient{}
@@ -803,25 +788,20 @@ func TestWindowCLI_MargoRegressionFixes(t *testing.T) {
 		app.Getenv = emptyEnv
 		app.AgentInterrupt = interruptCh
 
-		if err := app.Presets.Register(preset.FuncPreset{
-			PresetName:        "stuckprobe",
-			PresetDescription: "stuck host call for Ctrl+C x2",
-			ApplyFunc: func(_ context.Context, _ preset.ApplyOptions, reg *mode.StaticRegistry) error {
-				return reg.RegisterNative("stuckprobe", map[string]any{
-					"block": mode.NewSyncFunc("stuckprobe.block", func(context.Context, []any) (any, error) {
-						select {
-						case <-stuckEntered:
-						default:
-							close(stuckEntered)
-						}
-						<-stuckRelease
-						return "never", nil
-					}),
-				})
+		app.ExtraNativeModules = []mode.NativeModule{{
+			Name: "stuckprobe",
+			Exports: map[string]any{
+				"block": mode.NewSyncFunc("stuckprobe.block", func(context.Context, []any) (any, error) {
+					select {
+					case <-stuckEntered:
+					default:
+						close(stuckEntered)
+					}
+					<-stuckRelease
+					return "never", nil
+				}),
 			},
-		}); err != nil {
-			t.Fatalf("register stuckprobe: %v", err)
-		}
+		}}
 
 		app.LLMClient = llm.NewMockClient(
 			func(_ context.Context, _ llm.Request, emit func(llm.Event) error) (llm.Response, error) {
@@ -832,7 +812,7 @@ func TestWindowCLI_MargoRegressionFixes(t *testing.T) {
 
 		exitCh := make(chan int, 1)
 		go func() {
-			exitCh <- app.Run([]string{"--preset", "coding,stuckprobe"})
+			exitCh <- app.Run([]string{"--preset", "coding"})
 		}()
 
 		writeLine := func(s string) {

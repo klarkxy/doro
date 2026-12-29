@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/console"
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/internal/window"
 	"github.com/klarkxy/doro/mode"
 	"github.com/klarkxy/doro/verify/evidence"
@@ -636,7 +636,7 @@ func TestVerify_W08(t *testing.T) {
 	)
 
 	wsDir := t.TempDir()
-	guard, err := preset.NewPathGuard([]string{wsDir}, true, preset.PathGuardConfig{})
+	guard, err := pathguard.NewPathGuard([]string{wsDir}, true, pathguard.PathGuardConfig{})
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}

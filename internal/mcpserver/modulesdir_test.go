@@ -11,7 +11,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -42,7 +42,7 @@ func TestDirPackagesFollowCommonJSBeforeLimit(t *testing.T) {
 	writeLocalModule(t, root, "node_modules/main/package.json", `{"main":"./entry.cjs"}`)
 	writeLocalModule(t, root, "node_modules/main/entry.cjs", "throw new Error()")
 	writeLocalModule(t, root, "z.json", "{}")
-	loader, err := NewGuardedDirSourceLoader(root, preset.PathGuardConfig{
+	loader, err := NewGuardedDirSourceLoader(root, pathguard.PathGuardConfig{
 		ProtectedPaths: []string{"a*.js", "private.js"},
 	})
 	if err != nil {
@@ -66,7 +66,7 @@ func TestDirPackagesSingleFilesInBothLayouts(t *testing.T) {
 		writeLocalModule(t, root, name, "{}")
 	}
 	writeLocalModule(t, root, "node_modules/shadow.js", "visible")
-	loader, err := NewGuardedDirSourceLoader(root, preset.PathGuardConfig{ProtectedPaths: []string{
+	loader, err := NewGuardedDirSourceLoader(root, pathguard.PathGuardConfig{ProtectedPaths: []string{
 		filepath.Join(root, "shadow.js"), filepath.Join(root, "node_modules", "blocked.js"),
 	}})
 	if err != nil {
@@ -424,7 +424,7 @@ func TestDirPackageSnapshotIsolatedByGuardAndMount(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer mount.Close()
-	loader, err := mount.Loader(nil, preset.PathGuardConfig{})
+	loader, err := mount.Loader(nil, pathguard.PathGuardConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -441,7 +441,7 @@ func TestDirPackageSnapshotIsolatedByGuardAndMount(t *testing.T) {
 		})
 	}
 	clients.Wait()
-	guarded, err := mount.Loader(nil, preset.PathGuardConfig{ProtectedPaths: []string{"index.js"}})
+	guarded, err := mount.Loader(nil, pathguard.PathGuardConfig{ProtectedPaths: []string{"index.js"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -528,7 +528,7 @@ func TestDirSourceFollowsLinkComponentsInOrder(t *testing.T) {
 	for rule, entry := range map[string]string{
 		"jump": "entry.js", "real/child": "entry.js", "real/value.js": "entry.js", "alias/value.js": "via.js",
 	} {
-		loader, err := NewGuardedDirSourceLoader(root, preset.PathGuardConfig{ProtectedPaths: []string{rule}})
+		loader, err := NewGuardedDirSourceLoader(root, pathguard.PathGuardConfig{ProtectedPaths: []string{rule}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -643,7 +643,7 @@ func TestModuleMountLoaderWhileUnavailable(t *testing.T) {
 	if err := os.Rename(dir, moved); err != nil {
 		t.Fatal(err)
 	}
-	cfg := preset.PathGuardConfig{ProtectedPaths: []string{"vendor/hidden"}}
+	cfg := pathguard.PathGuardConfig{ProtectedPaths: []string{"vendor/hidden"}}
 	if _, err := mount.Loader([]string{parent, dir}, cfg); err == nil {
 		t.Fatal("missing explicit workspace must still fail validation")
 	}
@@ -695,7 +695,7 @@ func TestModuleMountNestedWorkspaceRules(t *testing.T) {
 	}
 	defer mount.Close()
 
-	cfg := preset.PathGuardConfig{
+	cfg := pathguard.PathGuardConfig{
 		ProtectedPaths: []string{"plugins/inner", "nested/plugins/outer", "shared", "conflict", "plugins/excepted", "plugins/entry"},
 		AllowedPaths: []string{
 			"plugins/shared", "nested/plugins/shared", // both workspaces allow the package
@@ -803,7 +803,7 @@ func TestModuleMountClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer mount.Close()
-	loader, err := mount.Loader(nil, preset.PathGuardConfig{})
+	loader, err := mount.Loader(nil, pathguard.PathGuardConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -826,7 +826,7 @@ func TestModuleMountClose(t *testing.T) {
 	if _, err := loader.Load("/node_modules/ok.js"); !errors.Is(err, mode.ErrInvalidSpecifier) {
 		t.Errorf("read from closed mount: %v", err)
 	}
-	if _, err := mount.Loader(nil, preset.PathGuardConfig{}); !errors.Is(err, os.ErrClosed) {
+	if _, err := mount.Loader(nil, pathguard.PathGuardConfig{}); !errors.Is(err, os.ErrClosed) {
 		t.Errorf("new loader for closed mount: %v", err)
 	}
 }
@@ -844,7 +844,7 @@ func TestDirSourceGuardIncludesConfiguredMountPath(t *testing.T) {
 	if err := os.Symlink("private.js", filepath.Join(dir, "alias.js")); err != nil {
 		t.Fatal(err)
 	}
-	loader, err := NewGuardedDirSourceLoader(link, preset.PathGuardConfig{
+	loader, err := NewGuardedDirSourceLoader(link, pathguard.PathGuardConfig{
 		ProtectedPaths: []string{filepath.Join(link, "private.js")},
 	})
 	if err != nil {
@@ -903,7 +903,7 @@ func TestDirSourceRetargetedLink(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	loader, err := NewGuardedDirSourceLoader(root, preset.PathGuardConfig{ProtectedPaths: []string{"private.js"}})
+	loader, err := NewGuardedDirSourceLoader(root, pathguard.PathGuardConfig{ProtectedPaths: []string{"private.js"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -935,7 +935,7 @@ func TestDirSourceOriginAndGuard(t *testing.T) {
 	writeLocalModule(t, root, "blocked/index.js", "hidden")
 	writeLocalModule(t, root, "node_modules/guarded.js", "protected")
 	writeLocalModule(t, root, "guarded.js", "do not fall back")
-	loader, err := NewGuardedDirSourceLoader(root, preset.PathGuardConfig{
+	loader, err := NewGuardedDirSourceLoader(root, pathguard.PathGuardConfig{
 		ProtectedPaths: []string{"hidden.js", "blocked/index.js", filepath.Join(root, "node_modules", "guarded.js")},
 	})
 	if err != nil {

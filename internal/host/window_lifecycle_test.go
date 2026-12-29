@@ -9,7 +9,8 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/hostcap"
+	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -88,7 +89,7 @@ func TestWindowArchivedMetadataAndImplicitRoot(t *testing.T) {
 		if dir == "" {
 			dir = root
 		}
-		reg, err := preset.DefaultRegistry().Build(ctx, []string{"coding"}, preset.ApplyOptions{WorkDir: dir, ConfineWorkDir: true, TrustMode: true, InitialEnv: []string{"WINDOW_BASE=base"}}, nil)
+		reg, err := hostcap.Build(ctx, hostcap.FullLocal(), hostcap.ApplyOptions{WorkDir: dir, ConfineWorkDir: true, TrustMode: true, InitialEnv: []string{"WINDOW_BASE=base"}}, nil)
 		if err != nil {
 			return mode.Options{}, nil, err
 		}
@@ -103,7 +104,7 @@ func TestWindowArchivedMetadataAndImplicitRoot(t *testing.T) {
 		}
 		return got.Result.Value
 	}
-	run(`const keepOnDisk = 9; delete require("process").env.WINDOW_BASE; require("coding").cd("sub")`)
+	run(`const keepOnDisk = 9; delete require("process").env.WINDOW_BASE; require("workspace").cd("sub")`)
 	if _, err := m.Archive(t.Context(), key, ArchiveReasonManual); err != nil {
 		t.Fatal(err)
 	}
@@ -134,26 +135,26 @@ func TestWindowArchivedMetadataAndImplicitRoot(t *testing.T) {
 	if got := run(`[require("process").env.WINDOW_BASE, require("process").env.WINDOW_EXTRA].join("|")`); got != "base|updated" {
 		t.Errorf("environment after restart: %v", got)
 	}
-	if got := run(`require("coding").cd("..")`); got != filepath.ToSlash(root) {
+	if got := run(`require("workspace").cd("..")`); got != filepath.ToSlash(root) {
 		t.Errorf("restored directory %v", got)
 	}
 }
 
 func TestWindowBootstrapLifecycle(t *testing.T) {
 	root := windowFixtureRoot(t)
-	reg, err := preset.DefaultRegistry().Build(t.Context(), []string{"coding"}, preset.ApplyOptions{WorkDir: root, ConfineWorkDir: true, TrustMode: true}, nil)
+	reg, err := hostcap.Build(t.Context(), hostcap.FullLocal(), hostcap.ApplyOptions{WorkDir: root, ConfineWorkDir: true, TrustMode: true}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = reg.Close() })
 	key := SessionKey{Name: "boot"}
-	var onChange, failed func(preset.WindowChange)
+	var onChange, failed func(hostcap.WindowChange)
 	fail := false
 	cfg := Config{VMFactory: func(ctx context.Context, spec VMSpec) (VM, error) {
 		onChange = spec.onWindowChange
 		if fail {
 			failed = onChange
-			failed(preset.WindowChange{Key: "FAILED", Value: "discard"})
+			failed(hostcap.WindowChange{Key: "FAILED", Value: "discard"})
 			return nil, errors.New("fixture factory failure")
 		}
 		opts := mode.Options{Modules: reg.Registry}
@@ -162,14 +163,14 @@ func TestWindowBootstrapLifecycle(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		code := fmt.Sprintf(`require("coding").cd(%q); require("process").env.BOOT = "%d"`, filepath.ToSlash(filepath.Join(root, "sub")), spec.VMGeneration)
+		code := fmt.Sprintf(`require("workspace").cd(%q); require("process").env.BOOT = "%d"`, filepath.ToSlash(filepath.Join(root, "sub")), spec.VMGeneration)
 		if err := sess.Bootstrap(ctx, code); err != nil {
 			_ = sess.Close()
 			return nil, err
 		}
 		return NewModeVM(sess), nil
 	}, ArchiveObserver: ArchiveObserverFuncs{Woken: func(snap SessionSnapshot, prev *ArchiveRecord) {
-		onChange(preset.WindowChange{Key: "WOKEN", Value: "observed"})
+		onChange(hostcap.WindowChange{Key: "WOKEN", Value: "observed"})
 	}}}
 	m := newWindowTestManager(t, cfg)
 	check := func(gen int) {
@@ -187,7 +188,7 @@ func TestWindowBootstrapLifecycle(t *testing.T) {
 	if _, err := m.Reset(t.Context(), key); err != nil {
 		t.Fatal(err)
 	}
-	old(preset.WindowChange{Key: "BOOT", Value: "stale"})
+	old(hostcap.WindowChange{Key: "BOOT", Value: "stale"})
 	check(2)
 	if _, err := m.Archive(t.Context(), key, ArchiveReasonManual); err != nil {
 		t.Fatal(err)
@@ -201,7 +202,7 @@ func TestWindowBootstrapLifecycle(t *testing.T) {
 	if _, err := m.Acquire(t.Context(), key, AcquireOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	failed(preset.WindowChange{Key: "FAILED", Value: "late"})
+	failed(hostcap.WindowChange{Key: "FAILED", Value: "late"})
 	check(3)
 	snap, _ := m.Get(key)
 	if snap.Env["WOKEN"] != "observed" {
@@ -218,23 +219,23 @@ func TestWindowExternalStateAcrossFactories(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			opts := preset.ApplyOptions{WorkDir: root, TrustMode: true, InitialEnv: []string{"EXTERNAL=initial"}}
-			state, err := preset.NewWindowState(opts)
+			opts := hostcap.ApplyOptions{WorkDir: root, TrustMode: true, InitialEnv: []string{"EXTERNAL=initial"}}
+			state, err := hostcap.NewWindowState(opts)
 			if err != nil {
 				t.Fatal(err)
 			}
 			opts.WindowState = state
-			reg, err := preset.DefaultRegistry().Build(t.Context(), []string{"coding"}, opts, nil)
+			reg, err := hostcap.Build(t.Context(), hostcap.FullLocal(), opts, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = reg.Close() })
 			options := mode.Options{Modules: reg.Registry}
-			// session.save captures its directory without calling a preset.
+			// session.save captures its directory without calling a host module.
 			first := options
 			VMSpec{CWD: filepath.Join(root, "sub")}.BindWindow(&first)
-			saved := preset.CaptureCWD(first.WithHostContext(t.Context()))
-			if got := preset.CWDFromContext(saved); got != root {
+			saved := pathguard.CaptureCWD(first.WithHostContext(t.Context()))
+			if got := pathguard.CWDFromContext(saved); got != root {
 				t.Fatalf("first host capture used %q, want %q", got, root)
 			}
 			factory := ModeVMFactory(options)
@@ -251,7 +252,7 @@ func TestWindowExternalStateAcrossFactories(t *testing.T) {
 				}
 				return got.Result.Value
 			}
-			submit(`require("coding").cd("sub"); require("process").env.EXTERNAL = "js"`)
+			submit(`require("workspace").cd("sub"); require("process").env.EXTERNAL = "js"`)
 			if value, _ := state.EnvGet("EXTERNAL"); value != "js" || state.CWD() != filepath.Join(root, "sub") {
 				t.Errorf("JS changes did not reach external state")
 			}
@@ -269,7 +270,7 @@ func TestWindowExternalStateAcrossFactories(t *testing.T) {
 				if got := submit(`(await require("fs").read("tag.txt")).content`); got != filepath.Base(root) {
 					t.Errorf("first async read used stale cwd: %v", got)
 				}
-				if got := submit(`require("process").env.EXTERNAL + "|" + require("coding").pwd()`); got != "host|"+filepath.ToSlash(root) {
+				if got := submit(`require("process").env.EXTERNAL + "|" + require("workspace").pwd()`); got != "host|"+filepath.ToSlash(root) {
 					t.Errorf("host changes not visible: %v", got)
 				}
 				if _, err := m.Reset(t.Context(), key); err != nil {

@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -128,7 +128,7 @@ func TestLogicalTurnFloorWithNestedRequests(t *testing.T) {
 
 func TestWindowHostUpdatesUseWindowCaseRules(t *testing.T) {
 	for _, fold := range []bool{false, true} {
-		reg, err := preset.DefaultRegistry().Build(t.Context(), []string{"coding"}, preset.ApplyOptions{WorkDir: t.TempDir(), TrustMode: true, InitialEnv: []string{"Sample=base"}, EnvCaseInsensitive: &fold}, nil)
+		reg, err := hostcap.Build(t.Context(), hostcap.FullLocal(), hostcap.ApplyOptions{WorkDir: t.TempDir(), TrustMode: true, InitialEnv: []string{"Sample=base"}, EnvCaseInsensitive: &fold}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

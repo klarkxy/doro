@@ -6,7 +6,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -109,20 +109,20 @@ func TestMCPPreviewSecretWindowBoundaries(t *testing.T) {
 	middle := strings.Repeat("m", 100000)
 	split := pad + run + boundary + middle + boundary + run + pad
 	long := left + strings.Repeat("Z", 8192) + right
-	shortKeys := preset.NewSecretScrubber(boundary, block)
-	longKey := preset.NewSecretScrubber(long)
+	shortKeys := secrets.NewSecretScrubber(boundary, block)
+	longKey := secrets.NewSecretScrubber(long)
 	// The tail window starts inside a run, out of phase with full-field matches.
 	const periodic = "ZQZQZQZQZQ"
 	repeated := "start-" + strings.Repeat(periodic, 1000) + "-end"
-	periodicKey := preset.NewSecretScrubber(periodic)
+	periodicKey := secrets.NewSecretScrubber(periodic)
 	for _, tc := range []struct {
 		name, code, source string
-		secrets            *preset.SecretScrubber
+		secrets            *secrets.SecretScrubber
 	}{
 		{"shrink", "inputs.source", split, shortKeys},
 		{"periodic", "inputs.source", repeated, periodicKey},
 		{"periodic-native", `"界" + inputs.source + "界"`, repeated, periodicKey},
-		{"overlap", "inputs.source", middle + periodic + "ZZZZ-end", preset.NewSecretScrubber(periodic, "ZQZQZZZZ")},
+		{"overlap", "inputs.source", middle + periodic + "ZZZZ-end", secrets.NewSecretScrubber(periodic, "ZQZQZZZZ")},
 		{"native", `"界" + inputs.source + "界"`, split, shortKeys},
 		{"long", "inputs.source", long + middle + long, longKey},
 		{"nested", `({body: inputs.source})`, long + middle, longKey},
@@ -176,7 +176,7 @@ func TestMCPPreviewOverlappingLiterals(t *testing.T) {
 	const inner = "synthetic-inner-value"
 	const edge = overlap + "/ABCD" + inner + "EFGH"
 	srv, err := New(Config{TrustMode: true, DisableArchive: true, MaxResultBytes: budget,
-		Secrets: preset.NewSecretScrubber(left+shared, shared+right, inner, "ABCD***EFGH"),
+		Secrets: secrets.NewSecretScrubber(left+shared, shared+right, inner, "ABCD***EFGH"),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -232,7 +232,7 @@ func TestMCPPreviewCascadingMasks(t *testing.T) {
 	// The second field forms two matches sharing the bytes between masks.
 	const edge = "LEFTabc" + raw + "deRIGHT/START" + raw + "uv" + raw + "FINAL"
 	srv, err := New(Config{TrustMode: true, DisableArchive: true, MaxResultBytes: 128,
-		Secrets: preset.NewSecretScrubber(raw, "abc***de", "LEFT***RIGHT", "START***uv", "uv***FINAL"),
+		Secrets: secrets.NewSecretScrubber(raw, "abc***de", "LEFT***RIGHT", "START***uv", "uv***FINAL"),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -254,7 +254,7 @@ func TestMCPPreviewCascadingMasks(t *testing.T) {
 func TestMCPRedactsLargeLogsBeforeTruncation(t *testing.T) {
 	const key = "synthetic-long-key"
 	srv, err := New(Config{TrustMode: true, DisableArchive: true, MaxLogBytes: 64,
-		Secrets: preset.NewSecretScrubber(key),
+		Secrets: secrets.NewSecretScrubber(key),
 	})
 	if err != nil {
 		t.Fatal(err)

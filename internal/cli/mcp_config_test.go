@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/pathguard"
 )
 
 func TestLoadMCPConfigFile_ValidMultiWorkDirPoolAndArchive(t *testing.T) {
@@ -267,7 +267,7 @@ func TestMCPProtectedPathsBlockArchiveAndConfigRead(t *testing.T) {
 	protected = append(protected, protectedPathVariants(archDir, ws)...)
 	protected = append(protected, protectedPathVariants(cfgFile, ws)...)
 
-	guard, err := preset.NewPathGuard([]string{ws}, true, preset.PathGuardConfig{
+	guard, err := pathguard.NewPathGuard([]string{ws}, true, pathguard.PathGuardConfig{
 		ProtectedPaths: protected,
 	})
 	if err != nil {
@@ -278,8 +278,8 @@ func TestMCPProtectedPathsBlockArchiveAndConfigRead(t *testing.T) {
 		if rErr != nil {
 			t.Fatalf("ResolvePath(%q): %v", target, rErr)
 		}
-		err := guard.CheckOperation(preset.PathOpRead, disp, abs, disp)
-		if !errors.Is(err, preset.ErrPathGuardDenied) {
+		err := guard.CheckOperation(pathguard.PathOpRead, disp, abs, disp)
+		if !errors.Is(err, pathguard.ErrPathGuardDenied) {
 			t.Fatalf("expected PathGuard to deny reading protected path %q, got %v", target, err)
 		}
 		if strings.Contains(err.Error(), ws) {
@@ -291,7 +291,7 @@ func TestMCPProtectedPathsBlockArchiveAndConfigRead(t *testing.T) {
 	if rErr != nil {
 		t.Fatalf("ResolvePath(%q): %v", siblingFile, rErr)
 	}
-	if err := guard.CheckOperation(preset.PathOpRead, dispSib, absSib, dispSib); err != nil {
+	if err := guard.CheckOperation(pathguard.PathOpRead, dispSib, absSib, dispSib); err != nil {
 		t.Fatalf("sibling file %q was falsely blocked by protected pattern: %v", siblingFile, err)
 	}
 }

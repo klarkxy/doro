@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/host"
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/mode"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -33,7 +33,7 @@ func TestMCPToolDescription_DynamicPresetsModulesAndDownstreamMCP(t *testing.T) 
 	if err := reg.RegisterNative("exec", map[string]any{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.RegisterNative("coding", map[string]any{}); err != nil {
+	if err := reg.RegisterNative("workspace", map[string]any{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := reg.RegisterNative("mcp/github", map[string]any{}); err != nil {
@@ -45,7 +45,6 @@ func TestMCPToolDescription_DynamicPresetsModulesAndDownstreamMCP(t *testing.T) 
 
 	srv, err := New(Config{
 		TrustMode:       true,
-		Presets:         []string{"coding"},
 		MCPServerNames:  []string{"github", "linear"},
 		Modules:         reg,
 		HasLocalModules: true,
@@ -70,8 +69,7 @@ func TestMCPToolDescription_DynamicPresetsModulesAndDownstreamMCP(t *testing.T) 
 	inst := cs.InitializeResult().Instructions
 
 	for _, want := range []string{
-		"presets (coding)",
-		"mounted modules (coding, exec, fs, mcp/github, mcp/linear)",
+		"mounted modules (exec, fs, mcp/github, mcp/linear, workspace)",
 		"downstream MCP servers (github, linear)",
 		"local virtual modules",
 		`session: "new"`,
@@ -87,7 +85,7 @@ func TestMCPToolDescription_DynamicPresetsModulesAndDownstreamMCP(t *testing.T) 
 			t.Errorf("tool description missing %q:\n%s", want, desc)
 		}
 	}
-	if !strings.Contains(inst, "presets (coding)") || !strings.Contains(inst, "Subagent orchestration is intentionally disabled") {
+	if !strings.Contains(inst, "mounted modules (exec, fs, mcp/github, mcp/linear, workspace)") || !strings.Contains(inst, "Subagent orchestration is intentionally disabled") {
 		t.Errorf("server instructions missing capability or subagent policy: %q", inst)
 	}
 
@@ -879,26 +877,22 @@ func TestServer_ConcurrentSameKeyBusyAndCWDMaterialization(t *testing.T) {
 		t.Fatalf("first call did not complete cleanly: %+v", r1)
 	}
 
-	// Real coding preset CWD materialization: per-session CWD controls relative fs.read("same.txt").
-	codingReg := preset.NewRegistry()
-	if err := codingReg.Register(preset.NewCodingPreset()); err != nil {
-		t.Fatal(err)
-	}
-	buildRes, err := codingReg.Build(ctx, []string{"coding"}, preset.ApplyOptions{
+	// Real FullLocal hostcap CWD materialization: per-session CWD controls relative fs.read("same.txt").
+	buildRes, err := hostcap.Build(ctx, hostcap.FullLocal(), hostcap.ApplyOptions{
 		WorkDirs:       []string{wsA, wsB},
 		ConfineWorkDir: true,
 		TrustMode:      true,
 	}, nil)
 	if err != nil {
-		t.Fatalf("codingReg.Build: %v", err)
+		t.Fatalf("hostcap.Build: %v", err)
 	}
 	defer buildRes.Close()
 
 	cwdSrv, err := New(Config{
-		TrustMode: true,
-		Presets:   []string{"coding"},
-		Modules:   buildRes.Registry,
-		WorkDirs:  []string{wsA, wsB},
+		TrustMode:        true,
+		Modules:          buildRes.Registry,
+		BootstrapScripts: buildRes.BootstrapScripts,
+		WorkDirs:         []string{wsA, wsB},
 	})
 	if err != nil {
 		t.Fatalf("New cwdSrv: %v", err)
@@ -963,25 +957,21 @@ func TestMCP_V01_CompletionCriterion3_And_LimitsE2E(t *testing.T) {
 
 	buildCodingServer := func(t *testing.T) (*Server, func()) {
 		t.Helper()
-		reg := preset.NewRegistry()
-		if err := reg.Register(preset.NewCodingPreset()); err != nil {
-			t.Fatal(err)
-		}
-		buildRes, err := reg.Build(ctx, []string{"coding"}, preset.ApplyOptions{
+		buildRes, err := hostcap.Build(ctx, hostcap.FullLocal(), hostcap.ApplyOptions{
 			WorkDirs:       []string{ws},
 			ConfineWorkDir: true,
 			TrustMode:      true,
 		}, nil)
 		if err != nil {
-			t.Fatalf("coding build: %v", err)
+			t.Fatalf("hostcap.Build: %v", err)
 		}
 		srv, err := New(Config{
-			TrustMode:  true,
-			Presets:    []string{"coding"},
-			Modules:    buildRes.Registry,
-			WorkDirs:   []string{ws},
-			ArchiveDir: archiveDir,
-			MaxHotVMs:  DefaultMaxHotVMs,
+			TrustMode:        true,
+			Modules:          buildRes.Registry,
+			BootstrapScripts: buildRes.BootstrapScripts,
+			WorkDirs:         []string{ws},
+			ArchiveDir:       archiveDir,
+			MaxHotVMs:        DefaultMaxHotVMs,
 		})
 		if err != nil {
 			_ = buildRes.Close()
@@ -1168,21 +1158,17 @@ func TestMCP_CodingPresetGlobals_NamedEphemeralResetAndWake(t *testing.T) {
 
 	buildSrv := func(explicitBootstrap bool) (*Server, func()) {
 		t.Helper()
-		reg := preset.NewRegistry()
-		if err := reg.Register(preset.NewCodingPreset()); err != nil {
-			t.Fatal(err)
-		}
-		buildRes, err := reg.Build(ctx, []string{"coding"}, preset.ApplyOptions{
+		buildRes, err := hostcap.Build(ctx, hostcap.FullLocal(), hostcap.ApplyOptions{
 			WorkDirs:       []string{ws},
 			ConfineWorkDir: true,
 			TrustMode:      true,
 		}, nil)
 		if err != nil {
-			t.Fatalf("coding build: %v", err)
+			t.Fatalf("hostcap.Build: %v", err)
 		}
 		var boot []string
 		if explicitBootstrap {
-			boot = reg.BootstrapScripts([]string{"coding"})
+			boot = buildRes.BootstrapScripts
 		}
 		srv, err := New(Config{
 			TrustMode:        true,

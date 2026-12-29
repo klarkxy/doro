@@ -1,13 +1,15 @@
 package cli
 
 import (
-	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/hostcap"
+	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -19,54 +21,144 @@ func TestModuleBuildCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, step := range []string{"run", "preset error", "discovery error"} {
+	t.Run("run", func(t *testing.T) {
+		app, stdout, stderr := newTestApp(`require("helper")`, emptyEnv)
+		app.WorkDir = dir
+		if code := app.Run([]string{"run", "--modules-dir", dir, "--preset", "readonly", "--trust-mode=false", "-"}); code != 0 {
+			t.Fatalf("run exit %d: %s", code, stderr)
+		}
+		if got := stdout.String(); got != "7\n" {
+			t.Fatalf("run stdout = %q, want 7\\n", got)
+		}
+	})
+
+	t.Run("close_order_and_mount_teardown", func(t *testing.T) {
+		app, _, _ := newTestApp("", emptyEnv)
+		app.WorkDir = dir
+		res, err := app.buildModules(t.Context(), CommonFlags{ModulesDir: dir, Presets: []string{"readonly"}})
+		if err != nil {
+			t.Fatalf("buildModules: %v", err)
+		}
+		if src, err := res.Registry.LoadSource(path); err != nil || string(src) != source {
+			t.Fatalf("mount unreadable before Close: %q, %v", src, err)
+		}
+		if err := res.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if _, err := res.Registry.LoadSource(path); !errors.Is(err, mode.ErrInvalidSpecifier) {
+			t.Fatalf("mount still readable after Close: %v", err)
+		}
+	})
+
+	for _, step := range []string{"preset error", "discovery error"} {
 		t.Run(step, func(t *testing.T) {
-			app, _, stderr := newTestApp(`require("helper")`, emptyEnv)
-			app.WorkDir = dir
-			var captured *mode.StaticRegistry
-			cleaned := 0
-			if err := app.Presets.Register(preset.FuncPreset{
-				PresetName: "probe",
-				ApplyFunc: func(_ context.Context, opts preset.ApplyOptions, reg *mode.StaticRegistry) error {
-					captured = reg
-					opts.RegisterCleanup(func() error {
-						cleaned++
-						if src, err := reg.LoadSource(path); err != nil || string(src) != source {
-							t.Errorf("mount closed before preset cleanup: %q, %v", src, err)
-						}
-						return nil
-					})
-					if step == "preset error" {
-						return errors.New("preset failed")
-					}
-					return nil
-				},
-			}); err != nil {
+			app, _, _ := newTestApp("", emptyEnv)
+			modDir := filepath.Join(t.TempDir(), "mods")
+			if err := os.Mkdir(modDir, 0o700); err != nil {
 				t.Fatal(err)
 			}
-
-			if step == "run" {
-				if code := app.Run([]string{"run", "--modules-dir", dir, "--preset", "probe", "-"}); code != 0 {
-					t.Fatalf("run exit %d: %s", code, stderr)
-				}
+			if err := os.WriteFile(filepath.Join(modDir, "helper.js"), []byte(source), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			app.WorkDir = modDir
+			flags := CommonFlags{ModulesDir: modDir, TrustMode: true}
+			if step == "preset error" {
+				flags.Presets = []string{"nonexistent"}
 			} else {
-				flags := CommonFlags{ModulesDir: dir, Presets: []string{"probe"}}
-				if step == "discovery error" {
-					flags.CLI = []CLIDeclaration{{Command: "invalid command"}}
+				flags.Presets = []string{"coding"}
+				flags.CLI = []CLIDeclaration{{Command: "invalid command"}}
+			}
+			var reachedBuild bool
+			res, mount, err := app.buildModulesAndMount(t.Context(), flags, func(_ *hostcap.ApplyOptions) {
+				reachedBuild = true
+			})
+			if err == nil || res != nil || mount != nil {
+				t.Fatalf("expected build failure, got res=%v, mount=%v, err=%v", res, mount, err)
+			}
+			if errors.Is(err, hostcap.ErrHostCapRequiresTrustMode) {
+				t.Fatalf("unexpected trust-mode error: %v", err)
+			}
+			if step == "discovery error" {
+				if !reachedBuild {
+					t.Fatalf("expected discovery error subtest to open mount and reach hostcap.Build")
 				}
-				res, err := app.buildModules(t.Context(), flags)
-				if err == nil || res != nil {
-					t.Fatalf("expected build failure, got %v, %v", res, err)
+				if !strings.Contains(err.Error(), "cli[0]") {
+					t.Fatalf("expected CLI discovery error, got: %v", err)
 				}
 			}
-			if captured == nil || cleaned != 1 {
-				t.Fatalf("preset registry captured: %v, cleanups: %d", captured != nil, cleaned)
-			}
-			if _, err := captured.LoadSource(path); !errors.Is(err, mode.ErrInvalidSpecifier) {
-				t.Fatalf("mount still readable after %s: %v", step, err)
+			if err := os.RemoveAll(modDir); err != nil {
+				t.Fatalf("modules dir remained pinned after build failure: %v", err)
 			}
 		})
 	}
+}
+
+func TestExtraNativeModulesValidationAndReservedInternal(t *testing.T) {
+	t.Run("reserved_internal_rejected_in_build_and_effective_config", func(t *testing.T) {
+		modDir := filepath.Join(t.TempDir(), "mods")
+		if err := os.Mkdir(modDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(modDir, "helper.js"), []byte("module.exports = 1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		app, _, stderr := newTestApp("", emptyEnv)
+		app.WorkDir = t.TempDir()
+		app.ExtraNativeModules = []mode.NativeModule{{
+			Name:    "doro/internal/process",
+			Exports: map[string]any{"shadow": true},
+		}}
+
+		var reachedBuild bool
+		res, mount, err := app.buildModulesAndMount(t.Context(), CommonFlags{
+			ModulesDir: modDir,
+			Presets:    []string{"coding"},
+			TrustMode:  true,
+		}, func(_ *hostcap.ApplyOptions) {
+			reachedBuild = true
+		})
+		if !errors.Is(err, mode.ErrInvalidModuleName) || res != nil || mount != nil {
+			t.Fatalf("expected ErrInvalidModuleName, got res=%v mount=%v err=%v", res, mount, err)
+		}
+		if !reachedBuild {
+			t.Fatalf("expected buildModulesAndMount to open mount and reach hostcap.Build")
+		}
+		if err := os.RemoveAll(modDir); err != nil {
+			t.Fatalf("modules dir remained pinned after reserved module error: %v", err)
+		}
+
+		if _, err := app.EffectiveConfig(t.Context(), ModeRun, DefaultCommonFlagsForMode(ModeRun)); !errors.Is(err, mode.ErrInvalidModuleName) {
+			t.Fatalf("EffectiveConfig expected ErrInvalidModuleName, got: %v", err)
+		}
+		if code := app.Run([]string{"run", "--show-config"}); code == 0 || !strings.Contains(stderr.String(), "doro/internal/process") {
+			t.Fatalf("run --show-config expected non-zero with reserved module error, got code=%d stderr=%q", code, stderr.String())
+		}
+	})
+
+	t.Run("invalid_extra_native_module_names_rejected_in_effective_config", func(t *testing.T) {
+		for _, badName := range []string{"", "   ", "../escape", "foo\\bar", "foo:bar", "a//b"} {
+			app, _, _ := newTestApp("", emptyEnv)
+			app.WorkDir = t.TempDir()
+			app.ExtraNativeModules = []mode.NativeModule{{Name: badName}}
+			if _, err := app.EffectiveConfig(t.Context(), ModeRun, DefaultCommonFlagsForMode(ModeRun)); !errors.Is(err, mode.ErrInvalidModuleName) {
+				t.Fatalf("EffectiveConfig(%q) = %v, want ErrInvalidModuleName", badName, err)
+			}
+		}
+	})
+
+	t.Run("valid_extra_native_module_trimmed_in_effective_config", func(t *testing.T) {
+		app, _, _ := newTestApp("", emptyEnv)
+		app.WorkDir = t.TempDir()
+		app.ExtraNativeModules = []mode.NativeModule{{Name: "  custom/store  "}}
+		eff, err := app.EffectiveConfig(t.Context(), ModeRun, DefaultCommonFlagsForMode(ModeRun))
+		if err != nil {
+			t.Fatalf("EffectiveConfig: %v", err)
+		}
+		if !slices.Contains(eff.RegisteredModules, "custom/store") {
+			t.Fatalf("RegisteredModules = %v, want custom/store", eff.RegisteredModules)
+		}
+	})
 }
 
 func TestSharedModuleMountOutlivesSessionBuilds(t *testing.T) {
@@ -83,7 +175,7 @@ func TestSharedModuleMountOutlivesSessionBuilds(t *testing.T) {
 
 	// As in ACP, each session borrows a loader with its own workspace guard.
 	for _, blocked := range []bool{true, false} {
-		var rules preset.PathGuardConfig
+		var rules pathguard.PathGuardConfig
 		if blocked {
 			rules.ProtectedPaths = []string{"helper.js"}
 		}
@@ -91,7 +183,7 @@ func TestSharedModuleMountOutlivesSessionBuilds(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		session, err := app.Presets.Build(t.Context(), nil, preset.ApplyOptions{}, loader)
+		session, err := hostcap.Build(t.Context(), hostcap.None(), hostcap.ApplyOptions{}, loader)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -110,7 +202,7 @@ func TestSharedModuleMountOutlivesSessionBuilds(t *testing.T) {
 	if err := build.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mount.Loader(nil, preset.PathGuardConfig{}); !errors.Is(err, os.ErrClosed) {
+	if _, err := mount.Loader(nil, pathguard.PathGuardConfig{}); !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("startup build did not close the shared mount: %v", err)
 	}
 }

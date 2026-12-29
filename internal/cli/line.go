@@ -132,8 +132,8 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 	}
 
 	bootstrapScripts := opts.BootstrapScripts
-	if len(bootstrapScripts) == 0 && len(opts.Effective.Presets) > 0 {
-		if resolvedCaps, _, err := resolveLegacyPresets(opts.Effective.Presets); err == nil {
+	if len(bootstrapScripts) == 0 && len(opts.Effective.HostCaps) > 0 {
+		if resolvedCaps, err := hostcap.ParseList(opts.Effective.HostCaps); err == nil {
 			if script := hostcap.GlobalsBootstrapJS(resolvedCaps, false); script != "" {
 				bootstrapScripts = []string{script}
 			}
@@ -632,10 +632,14 @@ func (a *App) buildAgentSystemPromptWithConfig(eff EffectiveConfig, sp ResolvedS
 }
 
 func inferHostCapsForPrompt(eff EffectiveConfig) hostcap.HostCaps {
-	if len(eff.Presets) > 0 {
-		if caps, _, err := resolveLegacyPresets(eff.Presets); err == nil {
+	if eff.HostCaps != nil {
+		if len(eff.HostCaps) == 0 {
+			return hostcap.None()
+		}
+		if caps, err := hostcap.ParseList(eff.HostCaps); err == nil {
 			return caps
 		}
+		return hostcap.None()
 	}
 	if len(eff.RegisteredModules) > 0 {
 		hasFS := slices.Contains(eff.RegisteredModules, "fs")

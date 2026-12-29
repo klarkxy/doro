@@ -35,20 +35,52 @@ const (
 
 // capabilityBoundary captures the security and resource boundary governing a
 // project's session archives (aligned with #326). Changes to workspace roots,
-// primary workdir, presets, capabilities, trust mode, workdir confinement,
+// primary workdir, host_caps, capabilities, trust mode, workdir confinement,
 // guardrails, local modules dir, or MCP targets produce a distinct namespace so
 // narrower/different scopes never load or overwrite another boundary's archive.
 type capabilityBoundary struct {
 	Version        int      `json:"version"`
 	PrimaryWorkDir string   `json:"primary_workdir"`
 	WorkDirs       []string `json:"workdirs,omitempty"`
-	Presets        []string `json:"presets,omitempty"`
+	HostCaps       []string `json:"host_caps,omitempty"`
+	LegacyPresets  []string `json:"presets,omitempty"`
 	Capabilities   []string `json:"capabilities,omitempty"`
 	TrustMode      bool     `json:"trust_mode"`
 	ConfineWorkDir bool     `json:"confine_workdir"`
 	GuardrailsHash string   `json:"guardrails_hash,omitempty"`
 	ModulesDir     string   `json:"modules_dir,omitempty"`
 	MCPDigest      string   `json:"mcp_digest,omitempty"`
+}
+
+// mapLegacyPresetsToHostCaps maps known pre-v0.1 desktop preset names to their
+// exact normalized HostCaps equivalents without widening privileges. Unknown
+// presets return ok=false so they stay isolated.
+func mapLegacyPresetsToHostCaps(presets []string) ([]string, bool) {
+	norm := normalizeUniqueList(presets)
+	if len(norm) == 0 {
+		return nil, false
+	}
+	var hasCoding, hasReadOnly bool
+	for _, p := range norm {
+		switch p {
+		case "coding":
+			hasCoding = true
+		case "readonly":
+			hasReadOnly = true
+		default:
+			return nil, false
+		}
+	}
+	if hasCoding && hasReadOnly {
+		return nil, false
+	}
+	if hasCoding {
+		return normalizeUniqueList([]string{"fs", "exec", "env"}), true
+	}
+	if hasReadOnly {
+		return []string{"fs:read"}, true
+	}
+	return nil, false
 }
 
 func defaultBoundaryForDir(dir string) capabilityBoundary {
@@ -119,7 +151,8 @@ func (b capabilityBoundary) normalize() capabilityBoundary {
 	if out.PrimaryWorkDir == "" && len(dirs) > 0 {
 		out.PrimaryWorkDir = dirs[0]
 	}
-	out.Presets = normalizeUniqueList(out.Presets)
+	out.HostCaps = normalizeUniqueList(out.HostCaps)
+	out.LegacyPresets = normalizeUniqueList(out.LegacyPresets)
 	out.Capabilities = normalizeUniqueList(out.Capabilities)
 	out.GuardrailsHash = strings.TrimSpace(out.GuardrailsHash)
 	if out.ModulesDir != "" {
@@ -159,7 +192,8 @@ func (b capabilityBoundary) fingerprint() string {
 		Version        int      `json:"v"`
 		PrimaryWorkDir string   `json:"p"`
 		WorkDirs       []string `json:"w,omitempty"`
-		Presets        []string `json:"pr,omitempty"`
+		HostCaps       []string `json:"hc,omitempty"`
+		LegacyPresets  []string `json:"pr,omitempty"`
 		Capabilities   []string `json:"c,omitempty"`
 		TrustMode      bool     `json:"t"`
 		ConfineWorkDir bool     `json:"cf"`
@@ -170,7 +204,8 @@ func (b capabilityBoundary) fingerprint() string {
 	c := canonical{
 		Version:        n.Version,
 		PrimaryWorkDir: normalizedPathKey(n.PrimaryWorkDir),
-		Presets:        n.Presets,
+		HostCaps:       n.HostCaps,
+		LegacyPresets:  n.LegacyPresets,
 		Capabilities:   n.Capabilities,
 		TrustMode:      n.TrustMode,
 		ConfineWorkDir: n.ConfineWorkDir,
@@ -204,10 +239,12 @@ func (b capabilityBoundary) summary() string {
 	if n.ConfineWorkDir {
 		parts = append(parts, "限定工作区")
 	}
-	if len(n.Capabilities) > 0 {
+	if len(n.HostCaps) > 0 {
+		parts = append(parts, "宿主能力:"+strings.Join(n.HostCaps, ","))
+	} else if len(n.LegacyPresets) > 0 {
+		parts = append(parts, "旧版预设:"+strings.Join(n.LegacyPresets, ","))
+	} else if len(n.Capabilities) > 0 {
 		parts = append(parts, "能力:"+strings.Join(n.Capabilities, ","))
-	} else if len(n.Presets) > 0 {
-		parts = append(parts, "预设:"+strings.Join(n.Presets, ","))
 	} else {
 		parts = append(parts, "纯JS")
 	}
@@ -241,8 +278,11 @@ func describeBoundaryDiff(prev, cur capabilityBoundary) []string {
 	if !slices.Equal(a.Capabilities, b.Capabilities) {
 		diffs = append(diffs, fmt.Sprintf("能力集合变更：[%s] -> [%s]", strings.Join(a.Capabilities, ", "), strings.Join(b.Capabilities, ", ")))
 	}
-	if !slices.Equal(a.Presets, b.Presets) {
-		diffs = append(diffs, fmt.Sprintf("预设变更：[%s] -> [%s]", strings.Join(a.Presets, ", "), strings.Join(b.Presets, ", ")))
+	if !slices.Equal(a.HostCaps, b.HostCaps) {
+		diffs = append(diffs, fmt.Sprintf("宿主能力变更：[%s] -> [%s]", strings.Join(a.HostCaps, ", "), strings.Join(b.HostCaps, ", ")))
+	}
+	if !slices.Equal(a.LegacyPresets, b.LegacyPresets) {
+		diffs = append(diffs, fmt.Sprintf("旧版预设变更：[%s] -> [%s]", strings.Join(a.LegacyPresets, ", "), strings.Join(b.LegacyPresets, ", ")))
 	}
 	if a.GuardrailsHash != b.GuardrailsHash {
 		diffs = append(diffs, "路径防护规则变更")
@@ -622,7 +662,7 @@ func (a *workspace) updateProjectBoundary(projectID string, boundary capabilityB
 	}
 	p.Boundary = boundary.normalize()
 	for _, s := range a.sheets.Peek() {
-		if s.projectID == projectID && s.state.Peek() == stateArchived {
+		if s.projectID == projectID && s.state.Peek() == stateArchived && !s.reopening {
 			a.refreshArchiveBoundary(s, p.Boundary)
 		}
 	}
@@ -632,8 +672,7 @@ func (a *workspace) updateProjectBoundary(projectID string, boundary capabilityB
 func (a *workspace) refreshArchiveBoundary(s *sheet, currentBoundary capabilityBoundary) {
 	prevBoundary := s.boundary.normalize()
 	curBoundary := currentBoundary.normalize()
-	expectedKey := host.SessionKey{Namespace: prevBoundary.namespace(), Name: s.id}
-	identityMismatch := s.identityCorrupt || (s.sessionKey.Name != "" && s.sessionKey.Normalize() != expectedKey)
+	identityMismatch := !s.matchesExpectedIdentity(curBoundary)
 	prevFP := prevBoundary.fingerprint()
 	curFP := curBoundary.fingerprint()
 	if prevFP != curFP || identityMismatch {
@@ -722,8 +761,18 @@ func (a *workspace) persistState() {
 			state := s.state.Peek()
 			b := s.boundary.normalize()
 			fp := b.fingerprint()
+			sessionKey := s.sessionKey
 			if s.identityCorrupt {
 				fp = "corrupt"
+			} else if len(s.legacyPresets) > 0 && s.legacyArchiveKey.Name != "" {
+				// Preserve the verified legacy presets/pr identity until the archive
+				// is re-saved under the upgraded host_caps namespace.
+				legacyB := b
+				legacyB.HostCaps = nil
+				legacyB.LegacyPresets = slices.Clone(s.legacyPresets)
+				b = legacyB.normalize()
+				fp = b.fingerprint()
+				sessionKey = s.legacyArchiveKey
 			}
 			winMap[s.id] = persistedWindow{
 				ID:                  s.id,
@@ -731,7 +780,7 @@ func (a *workspace) persistState() {
 				Title:               s.title.Peek(),
 				TitleSource:         s.titleSource,
 				State:               state,
-				SessionKey:          s.sessionKey,
+				SessionKey:          sessionKey,
 				Boundary:            b,
 				BoundaryFingerprint: fp,
 				CWD:                 s.cwd.Peek(),

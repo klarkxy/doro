@@ -31,7 +31,7 @@ import (
 type WindowBoundary struct {
 	PrimaryWorkDir string
 	WorkDirs       []string
-	Presets        []string
+	HostCaps       []string
 	Capabilities   []string
 	TrustMode      bool
 	ConfineWorkDir bool
@@ -73,7 +73,7 @@ func buildWindowBoundary(opts interactiveWindowOptions) WindowBoundary {
 	return WindowBoundary{
 		PrimaryWorkDir: opts.Effective.WorkDir,
 		WorkDirs:       slices.Clone(opts.Effective.WorkDirs),
-		Presets:        slices.Clone(opts.Effective.Presets),
+		HostCaps:       slices.Clone(opts.Effective.HostCaps),
 		Capabilities:   slices.Clone(opts.Effective.RegisteredModules),
 		TrustMode:      opts.Common.TrustMode,
 		ConfineWorkDir: opts.Common.ConfineWorkDir,
@@ -374,7 +374,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		}
 		initialBuildMu.Unlock()
 	}
-	resolvedCaps, _, _ := resolveLegacyPresets(opts.Effective.Presets)
+	resolvedCaps := opts.Common.HostCaps.Normalize()
 	var saveFunc func(context.Context, string, []byte) (string, error)
 	if resolvedCaps.HasFSWrite() && opts.Common.TrustMode {
 		workDirs := opts.Common.EffectiveWorkDirs(a.workDir())
@@ -582,8 +582,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		Agent:              doroCfg,
 		Renderer:           sharedRenderer,
 		WorkDir:            opts.Effective.WorkDir,
-		Presets:            opts.Effective.Presets,
-		Capabilities:       opts.Effective.RegisteredModules,
+		HostCaps:           opts.Effective.HostCaps,
 		RegisteredModules:  opts.Effective.RegisteredModules,
 		TrustMode:          opts.Common.TrustMode,
 		HostBridge:         bridge,
@@ -802,8 +801,7 @@ func buildPrintModeWindowRunner(
 		UserAsker:         asker,
 		ModeOptions:       modeOpts,
 		WorkDir:           eff.WorkDir,
-		Presets:           eff.Presets,
-		Capabilities:      eff.RegisteredModules,
+		HostCaps:          eff.HostCaps,
 		RegisteredModules: eff.RegisteredModules,
 		TrustMode:         eff.TrustMode,
 		OnSessionReady:    onSessionReady,

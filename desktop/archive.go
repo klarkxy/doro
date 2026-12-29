@@ -107,8 +107,8 @@ func (a *workspace) buildArchiveRecoveryState(p *sheet) *archiveRecoveryState {
 		curBoundary = proj.Boundary.normalize()
 	}
 	prevBoundary := p.boundary.normalize()
-	expectedKey := host.SessionKey{Namespace: prevBoundary.namespace(), Name: p.id}
-	identityMismatch := p.identityCorrupt || (p.sessionKey.Name != "" && p.sessionKey.Normalize() != expectedKey)
+	newKey := host.SessionKey{Namespace: curBoundary.namespace(), Name: p.id}
+	identityMismatch := !p.matchesExpectedIdentity(curBoundary)
 	boundaryChanged := p.boundaryChanged.Peek() || prevBoundary.fingerprint() != curBoundary.fingerprint() || identityMismatch
 	var diff []string
 	if boundaryChanged {
@@ -133,7 +133,7 @@ func (a *workspace) buildArchiveRecoveryState(p *sheet) *archiveRecoveryState {
 		status = archiveStatusBoundaryChanged
 		bindings = sanitizeBindingSummaries(p.archivedBindings, p.redact)
 	} else if a.archiveStore != nil {
-		persisted, err := a.archiveStore.Load(context.Background(), expectedKey)
+		persisted, migratedOnDisk, err := a.loadCompatibleArchive(newKey, p.legacyArchiveKey)
 		if err != nil {
 			status = archiveStatusLoadError
 			loadErrText = "读取归档失败，请稍后重试"
@@ -144,6 +144,13 @@ func (a *workspace) buildArchiveRecoveryState(p *sheet) *archiveRecoveryState {
 			p.filteredEnvKeys = nil
 		} else {
 			status = archiveStatusAvailable
+			if migratedOnDisk {
+				p.legacyArchiveKey = host.SessionKey{}
+				p.legacyPresets = nil
+				p.sessionKey = newKey
+				a.ownedWindows[p.id] = true
+				a.persistState()
+			}
 			bindings = sanitizeBindingSummaries(persisted.Archive.Bindings, p.redact)
 			filteredEnv = slices.Clone(persisted.Archive.FilteredEnvKeys)
 			history = slices.Clone(persisted.History)
@@ -345,18 +352,38 @@ func (a *workspace) closeSheet(windowID string) error {
 			curBoundary = proj.Boundary.normalize()
 		}
 		expectedKey := host.SessionKey{Namespace: curBoundary.namespace(), Name: p.id}
-		compatible := !p.identityCorrupt && !p.boundaryChanged.Peek() &&
-			p.boundary.normalize().fingerprint() == curBoundary.fingerprint() &&
-			(p.sessionKey.Name == "" || p.sessionKey.Normalize() == expectedKey)
+		archiveKey := p.expectedArchiveKey()
+		compatible := p.matchesExpectedIdentity(curBoundary) && !p.boundaryChanged.Peek() &&
+			p.boundary.normalize().fingerprint() == curBoundary.fingerprint()
 		if a.archiveStore != nil && compatible {
 			lease, err := tryAcquireSessionLease(archiveStoreDir(a.path), expectedKey)
 			if err != nil {
 				return err
 			}
 			defer lease.Release()
-			if err := a.archiveStore.Delete(context.Background(), expectedKey); err != nil {
-				return fmt.Errorf("删除归档文件失败：%w", err)
+			var legacyLease *sessionLease
+			if archiveKey != expectedKey {
+				legacyLease, err = tryAcquireSessionLease(archiveStoreDir(a.path), archiveKey)
+				if err != nil {
+					return err
+				}
+				defer legacyLease.Release()
 			}
+			newErr := a.archiveStore.Delete(context.Background(), expectedKey)
+			var legacyErr error
+			if archiveKey != expectedKey {
+				legacyErr = a.archiveStore.Delete(context.Background(), archiveKey)
+				if legacyErr == nil {
+					p.legacyArchiveKey = host.SessionKey{}
+					p.legacyPresets = nil
+				}
+			}
+			if delErr := errors.Join(newErr, legacyErr); delErr != nil {
+				return fmt.Errorf("删除归档文件失败：%w", delErr)
+			}
+		} else {
+			p.legacyArchiveKey = host.SessionKey{}
+			p.legacyPresets = nil
 		}
 	}
 	p.state.Set(stateClosed)
@@ -391,8 +418,9 @@ func (a *workspace) reopenArchivedSheet(windowID string, selectedBindings []stri
 	}
 	curBoundary := proj.Boundary.normalize()
 	expectedKey := host.SessionKey{Namespace: curBoundary.namespace(), Name: p.id}
-	if p.boundary.normalize().fingerprint() != curBoundary.fingerprint() || p.boundaryChanged.Peek() ||
-		(p.sessionKey.Name != "" && p.sessionKey.Normalize() != expectedKey) {
+	archiveKey := p.expectedArchiveKey()
+	if p.identityCorrupt || p.boundary.normalize().fingerprint() != curBoundary.fingerprint() || p.boundaryChanged.Peek() ||
+		(p.sessionKey.Name != "" && p.sessionKey.Normalize() != archiveKey && p.sessionKey.Normalize() != expectedKey) {
 		a.refreshArchiveBoundary(p, curBoundary)
 		return errBoundaryMismatch
 	}
@@ -400,6 +428,14 @@ func (a *workspace) reopenArchivedSheet(windowID string, selectedBindings []stri
 	lease, err := tryAcquireSessionLease(archiveStoreDir(a.path), expectedKey)
 	if err != nil {
 		return err
+	}
+	var legacyLease *sessionLease
+	if archiveKey != expectedKey {
+		legacyLease, err = tryAcquireSessionLease(archiveStoreDir(a.path), archiveKey)
+		if err != nil {
+			lease.Release()
+			return err
+		}
 	}
 
 	prevProject := p.project
@@ -415,12 +451,14 @@ func (a *workspace) reopenArchivedSheet(windowID string, selectedBindings []stri
 	p.reopening = false
 	if openErr != nil {
 		lease.Release()
+		legacyLease.Release()
 		p.project = prevProject
 		p.boundary = prevBoundary
 		p.sessionKey = prevKey
 		return openErr
 	}
 	p.sessionLease = lease
+	p.legacySessionLease = legacyLease
 
 	cwdNotice := p.reopenCWDNotice
 	p.rows.Set(nil)

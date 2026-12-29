@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/pathguard"
 )
 
@@ -27,7 +28,7 @@ func TestLoadMCPConfigFile_ValidMultiWorkDirPoolAndArchive(t *testing.T) {
 
 	cfgPath := filepath.Join(dir, "doro.mcp.json")
 	cfgJSON := map[string]any{
-		"presets":          []string{"coding"},
+		"host_caps":        []string{"fs", "exec"},
 		"workdirs":         []string{ws1, ws2},
 		"confine_workdir":  true,
 		"guardrails":       map[string]any{"protected_paths": []string{"secrets/**"}, "protected_write_paths": []string{"prod/**"}},
@@ -53,7 +54,7 @@ func TestLoadMCPConfigFile_ValidMultiWorkDirPoolAndArchive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMCPConfigFile: %v", err)
 	}
-	if !reflect.DeepEqual(resolved.Presets, []string{"coding"}) ||
+	if !resolved.HostCapsSet || !resolved.HostCaps.Equal(hostcap.FullLocal()) ||
 		!reflect.DeepEqual(resolved.WorkDirs, []string{ws1, ws2}) ||
 		resolved.ConfineWorkDir == nil || !*resolved.ConfineWorkDir ||
 		resolved.ModulesDir != modsDir ||
@@ -75,7 +76,7 @@ func TestLoadMCPConfigFile_ValidMultiWorkDirPoolAndArchive(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &eff); err != nil {
 		t.Fatalf("decode EffectiveConfig: %v", err)
 	}
-	if !reflect.DeepEqual(eff.Presets, []string{"coding"}) ||
+	if !reflect.DeepEqual(eff.HostCaps, []string{"fs", "exec", "env"}) ||
 		!reflect.DeepEqual(eff.WorkDirs, []string{ws1, ws2}) ||
 		!eff.ConfineWorkDir ||
 		eff.MaxSessions != 32 ||
@@ -97,7 +98,7 @@ func TestLoadMCPConfigFile_RejectsUnknownFieldsConflictsAndRedactsSecrets(t *tes
 	}
 
 	// 1. Unknown field rejected strictly.
-	pUnknown := writeCfg("unknown.json", `{"presets":["coding"],"bogus_field":123}`)
+	pUnknown := writeCfg("unknown.json", `{"host_caps":["fs","exec"],"bogus_field":123}`)
 	if _, err := LoadMCPConfigFile(pUnknown); err == nil || !strings.Contains(err.Error(), "bogus_field") {
 		t.Fatalf("expected unknown field error mentioning bogus_field, got %v", err)
 	}
@@ -293,5 +294,33 @@ func TestMCPProtectedPathsBlockArchiveAndConfigRead(t *testing.T) {
 	}
 	if err := guard.CheckOperation(pathguard.PathOpRead, dispSib, absSib, dispSib); err != nil {
 		t.Fatalf("sibling file %q was falsely blocked by protected pattern: %v", siblingFile, err)
+	}
+}
+
+func TestLoadMCPConfigFileRedactsSecretsInHostCapsErrors(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		name   string
+		body   string
+		secret string
+	}{
+		{"key_value_secret", `{"host_caps":["api_key=secret-tok-12345"]}`, "secret-tok-12345"},
+		{"raw_bearer_token", `{"host_caps":["sk-ant-api03-very-secret-999"]}`, "sk-ant-api03-very-secret-999"},
+		{"url_credentials", `{"host_caps":["https://user:superpass99@example.com/mcp"]}`, "superpass99"},
+		{"comma_secret", `{"host_caps":["fs,secret-comma-tok"]}`, "secret-comma-tok"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfgPath := filepath.Join(dir, tc.name+".json")
+			if err := os.WriteFile(cfgPath, []byte(tc.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := LoadMCPConfigFile(cfgPath)
+			if err == nil {
+				t.Fatalf("expected error for %s", tc.body)
+			}
+			if strings.Contains(err.Error(), tc.secret) {
+				t.Fatalf("host_caps error leaked secret %q: %v", tc.secret, err)
+			}
+		})
 	}
 }

@@ -11,10 +11,10 @@ const EnvDebugLog = "DORO_DEBUG_LOG"
 
 // Meta holds process-level context attached to every recorded execution.
 type Meta struct {
-	Mode    string
-	Version string
-	WorkDir string
-	Presets []string
+	Mode     string
+	Version  string
+	WorkDir  string
+	HostCaps []string
 }
 
 // Execution captures the inputs and outcome of a single JS execution turn.
@@ -58,7 +58,7 @@ type Record struct {
 	Mode                    string   `json:"mode"`
 	Version                 string   `json:"version,omitempty"`
 	WorkDir                 string   `json:"workdir,omitempty"`
-	Presets                 []string `json:"presets,omitempty"`
+	HostCaps                []string `json:"host_caps,omitempty"`
 	Session                 string   `json:"session,omitempty"`
 	SessionID               string   `json:"session_id,omitempty"`
 	SessionRebuilt          bool     `json:"session_rebuilt,omitempty"`

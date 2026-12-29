@@ -363,7 +363,7 @@ func (d *DoroParticipant) Set(opts map[string]any) (map[string]any, error) {
 			}
 			nextModel = strings.TrimSpace(s)
 			hasModel = true
-		case "trust", "trust_mode", "api_key", "apiKey", "key", "endpoint", "base_url", "baseURL", "presets", "capabilities", "modules", "workdir", "workdirs":
+		case "trust", "trust_mode", "api_key", "apiKey", "key", "endpoint", "base_url", "baseURL", "host_caps", "presets", "capabilities", "modules", "workdir", "workdirs":
 			return nil, fmt.Errorf("%w: doro.set() cannot modify %q (security/capability and credential settings are immutable inside the window)", ErrPrivilegeEscalation, k)
 		default:
 			return nil, fmt.Errorf("%w: doro.set() does not accept %q (only \"model\" is permitted)", ErrPrivilegeEscalation, k)

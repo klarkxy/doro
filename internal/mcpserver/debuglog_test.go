@@ -79,9 +79,9 @@ func TestMCPHostCallProfile(t *testing.T) {
 func TestMCPDebugRecorderFollowsBuildTag(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "mcp-usage.jsonl")
 	rec := debuglog.Open(logPath, debuglog.Meta{
-		Mode:    "mcp",
-		Version: "test",
-		Presets: []string{"coding"},
+		Mode:     "mcp",
+		Version:  "test",
+		HostCaps: []string{"fs", "exec", "env"},
 	}, nil)
 	defer func() { _ = rec.Close() }()
 

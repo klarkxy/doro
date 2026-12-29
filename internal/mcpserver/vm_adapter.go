@@ -113,7 +113,7 @@ type mcpSessionVM struct {
 type mcpVMBuildConfig struct {
 	ModeOpts         mode.Options
 	BaseRegistry     mode.ModuleRegistry
-	Presets          []string
+	HostCaps         hostcap.HostCaps
 	BootstrapScripts []string
 	Cleanup          func() error
 	HostMgr          *host.Manager
@@ -135,7 +135,17 @@ func newMCPSessionVM(ctx context.Context, cfg mcpVMBuildConfig) (*mcpSessionVM, 
 	}
 	isNamed := !cfg.Spec.Ephemeral && cfg.HostMgr != nil
 	if isNamed {
-		overlay.sessionExports = cfg.HostMgr.SessionControl(cfg.Spec.Key).ModuleExports(cfg.ModeOpts.InputLimits)
+		hostCaps := cfg.HostCaps.Normalize().Names()
+		if hostCaps == nil {
+			hostCaps = []string{}
+		}
+		modules := []string{}
+		if cfg.BaseRegistry != nil {
+			if native := cfg.BaseRegistry.ListNative(); len(native) > 0 {
+				modules = slices.Clone(native)
+			}
+		}
+		overlay.sessionExports = cfg.HostMgr.SessionControl(cfg.Spec.Key).ModuleExportsWithCapabilities(cfg.ModeOpts.InputLimits, hostCaps, modules)
 	}
 
 	opts := cfg.ModeOpts
@@ -163,7 +173,7 @@ func newMCPSessionVM(ctx context.Context, cfg mcpVMBuildConfig) (*mcpSessionVM, 
 		cleanup: cfg.Cleanup,
 	}
 
-	bootstrapScripts := resolveVMBootstrapScripts(cfg.BootstrapScripts, cfg.Presets, cfg.BaseRegistry)
+	bootstrapScripts := resolveVMBootstrapScripts(cfg.BootstrapScripts, cfg.HostCaps, cfg.BaseRegistry)
 	if err := vm.bootstrapSession(ctx, isNamed, bootstrapScripts); err != nil {
 		_ = vm.Close()
 		return nil, err
@@ -252,7 +262,7 @@ func (v *mcpSessionVM) runBootstrapScript(ctx context.Context, code string) erro
 	return err
 }
 
-func resolveVMBootstrapScripts(explicit, presets []string, reg mode.ModuleRegistry) []string {
+func resolveVMBootstrapScripts(explicit []string, caps hostcap.HostCaps, reg mode.ModuleRegistry) []string {
 	if len(explicit) > 0 {
 		out := make([]string, 0, len(explicit))
 		for _, s := range explicit {
@@ -262,7 +272,7 @@ func resolveVMBootstrapScripts(explicit, presets []string, reg mode.ModuleRegist
 		}
 		return out
 	}
-	if len(presets) == 0 || reg == nil {
+	if caps.IsEmpty() || reg == nil {
 		return nil
 	}
 	return hostcap.BootstrapScriptsForRegistry(reg)

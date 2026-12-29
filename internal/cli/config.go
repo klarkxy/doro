@@ -1,10 +1,12 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"time"
@@ -28,20 +30,33 @@ const (
 	ModeRun    Mode = "run"
 	ModeREPL   Mode = "repl"
 	ModeMCP    Mode = "mcp"
+	ModeACP    Mode = "acp"
 )
 
 func (m Mode) isAgentMode() bool {
-	return m == ModeAgent || m == ModePrompt
+	return m == ModeAgent || m == ModePrompt || m == ModeACP
 }
 
 func (m Mode) usesModelConfig() bool {
-	return m == ModeAgent || m == ModePrompt
+	return m == ModeAgent || m == ModePrompt || m == ModeACP
 }
 
-// CommonFlags holds CLI flags shared across execution modes so presets, limits,
-// modules-dir, workspaces, guardrails, and trust mode resolve identically everywhere.
+// hostCapsSource tracks how CommonFlags.HostCaps was determined so implicit
+// entry defaults can degrade under --trust-mode=false while explicit config or
+// CLI capabilities fail fast instead of silently degrading.
+type hostCapsSource uint8
+
+const (
+	hostCapsSourceDefault hostCapsSource = iota
+	hostCapsSourceConfig
+	hostCapsSourceCLI
+)
+
+// CommonFlags holds CLI flags shared across execution modes so host capabilities,
+// limits, modules-dir, workspaces, guardrails, and trust mode resolve identically everywhere.
 type CommonFlags struct {
-	Presets           []string
+	HostCaps          hostcap.HostCaps
+	HostCapsSource    hostCapsSource
 	ModulesDir        string
 	WorkDir           string
 	WorkDirs          []string
@@ -102,7 +117,7 @@ func (f CommonFlags) PrimaryWorkDir(fallbackWD string) string {
 // timeout for mode m (0 means unlimited).
 func DefaultTimeoutForMode(m Mode) time.Duration {
 	switch m {
-	case ModeAgent, ModePrompt:
+	case ModeAgent, ModePrompt, ModeACP:
 		return agent.DefaultToolTimeout
 	case ModeMCP:
 		return mcpserver.DefaultTimeout
@@ -126,13 +141,68 @@ func DefaultMaxLogBytesForMode(m Mode) int {
 // policies and interactive approvals are deferred to later releases.
 func DefaultCommonFlagsForMode(m Mode) CommonFlags {
 	return CommonFlags{
-		Presets:         []string{},
+		HostCaps:        hostcap.None(),
+		HostCapsSource:  hostCapsSourceDefault,
 		TrustMode:       true,
 		Timeout:         DefaultTimeoutForMode(m),
 		MaxResultBytes:  mode.DefaultMaxResultBytes,
 		MaxLogBytes:     DefaultMaxLogBytesForMode(m),
 		MaxSummaryBytes: catalog.SummaryBytes,
 	}
+}
+
+func userConfigHostCapsKey(m Mode) string {
+	switch m {
+	case ModeAgent:
+		return "interactive"
+	case ModeREPL:
+		return "repl"
+	case ModeRun:
+		return "run"
+	case ModePrompt:
+		return "prompt"
+	case ModeACP:
+		return "acp"
+	default:
+		// doro mcp never inherits user-level config host_caps.
+		return ""
+	}
+}
+
+func defaultHostCapsForMode(m Mode, trustMode bool) hostcap.HostCaps {
+	switch m {
+	case ModeAgent, ModeREPL, ModeRun:
+		if trustMode {
+			return hostcap.FullLocal()
+		}
+		return hostcap.None()
+	default:
+		return hostcap.None()
+	}
+}
+
+func (f *CommonFlags) applyUserHostCaps(m Mode, wsCfg WorkspaceConfig) {
+	if f.HostCapsSource != hostCapsSourceDefault || !f.HostCaps.IsEmpty() {
+		return
+	}
+	entryKey := userConfigHostCapsKey(m)
+	if entryKey == "" || len(wsCfg.HostCaps) == 0 {
+		return
+	}
+	if caps, ok := wsCfg.HostCaps[entryKey]; ok {
+		f.HostCaps = caps.Normalize()
+		f.HostCapsSource = hostCapsSourceConfig
+	}
+}
+
+// finalizeHostCaps resolves entry defaults when neither CLI --cap nor trusted
+// config set HostCaps, and normalizes the final capability set.
+func (f *CommonFlags) finalizeHostCaps(m Mode) hostcap.HostCaps {
+	if f.HostCapsSource == hostCapsSourceDefault && f.HostCaps.IsEmpty() {
+		f.HostCaps = defaultHostCapsForMode(m, f.TrustMode)
+	}
+	f.HostCaps = f.HostCaps.Normalize()
+	return f.HostCaps
 }
 
 // EffectiveMCPServer is the redacted downstream MCP server metadata in EffectiveConfig.
@@ -145,8 +215,7 @@ type EffectiveMCPServer struct {
 type EffectiveConfig struct {
 	taskIndex         string               // derived from the runtime registry, omitted from --show-config
 	Mode              Mode                 `json:"mode"`
-	Presets           []string             `json:"presets"`
-	PresetDetails     []PresetInfo         `json:"preset_details"`
+	HostCaps          []string             `json:"host_caps"`
 	RegisteredModules []string             `json:"registered_modules"`
 	ModulesDir        string               `json:"modules_dir,omitempty"`
 	WorkDir           string               `json:"workdir,omitempty"`
@@ -179,6 +248,9 @@ func (f CommonFlags) Validate(m Mode) error {
 	if err := validateDeclarations(f.CLI); err != nil {
 		return err
 	}
+	if err := f.HostCaps.Validate(); err != nil {
+		return err
+	}
 	if f.Timeout < 0 {
 		return fmt.Errorf("--timeout must be >= 0 (0 = unlimited; got %s)", f.Timeout)
 	}
@@ -200,45 +272,203 @@ func (f CommonFlags) Validate(m Mode) error {
 	return nil
 }
 
-// presetListFlag implements flag.Value for repeatable and/or comma-separated --preset flags.
-type presetListFlag struct {
-	values []string
-	seen   map[string]bool
+// capListFlag implements flag.Value for repeatable and/or comma-separated --cap flags.
+type capListFlag struct {
+	specs   []string
+	caps    hostcap.HostCaps
+	set     bool
+	lastErr error
 }
 
-func (p *presetListFlag) String() string {
-	if p == nil || len(p.values) == 0 {
+func (c *capListFlag) String() string {
+	if c == nil || !c.set {
 		return ""
 	}
-	return strings.Join(p.values, ",")
+	return c.caps.String()
 }
 
-func (p *presetListFlag) Set(raw string) error {
-	parts := strings.Split(raw, ",")
-	if len(parts) == 0 {
-		return errors.New("preset name must not be empty")
-	}
-	if p.seen == nil {
-		p.seen = make(map[string]bool)
-	}
-	for _, part := range parts {
-		name := strings.TrimSpace(part)
-		if name == "" {
-			return fmt.Errorf("empty preset name in --preset %q", raw)
+type errInvalidCapFlag struct {
+	err error
+}
+
+func (e errInvalidCapFlag) Error() string { return e.err.Error() }
+func (e errInvalidCapFlag) Unwrap() error { return e.err }
+
+func sanitizeCapSpecError(specs []string, err error) error {
+	var tokens []string
+	for _, spec := range specs {
+		if strings.TrimSpace(spec) == "" {
+			return fmt.Errorf("%w: empty capability specification (valid: fs:read, fs, exec, env, none)", hostcap.ErrInvalidHostCap)
 		}
-		if !p.seen[name] {
-			p.seen[name] = true
-			p.values = append(p.values, name)
+		tokens = append(tokens, strings.Split(spec, ",")...)
+	}
+	for _, tok := range tokens {
+		trimmed := strings.TrimSpace(tok)
+		if trimmed == "" {
+			return fmt.Errorf("%w: empty capability name (valid: fs:read, fs, exec, env, none)", hostcap.ErrInvalidHostCap)
+		}
+		switch trimmed {
+		case "none", "fs:read", "fs", "exec", "env":
+		default:
+			if strings.EqualFold(trimmed, "all") {
+				return fmt.Errorf("%w: \"all\" is not supported; list explicit capabilities (fs:read, fs, exec, env, or none)", hostcap.ErrInvalidHostCap)
+			}
+			return fmt.Errorf("%w: unknown capability (valid: fs:read, fs, exec, env, none)", hostcap.ErrInvalidHostCap)
 		}
 	}
+	cleaned := strings.TrimPrefix(err.Error(), hostcap.ErrInvalidHostCap.Error()+": ")
+	return fmt.Errorf("%w: %s", hostcap.ErrInvalidHostCap, redactSecretErrorText(cleaned))
+}
+
+func (c *capListFlag) Set(raw string) error {
+	nextSpecs := append(slices.Clone(c.specs), raw)
+	parsed, err := hostcap.ParseSpecs(nextSpecs)
+	if err != nil {
+		sanitized := errInvalidCapFlag{err: sanitizeCapSpecError(nextSpecs, err)}
+		c.lastErr = sanitized
+		return sanitized
+	}
+	c.lastErr = nil
+	c.specs = nextSpecs
+	c.caps = parsed
+	c.set = true
 	return nil
 }
 
-func (p *presetListFlag) Values() []string {
-	if p == nil || len(p.values) == 0 {
-		return []string{}
+func (c *capListFlag) ApplyTo(dst *CommonFlags) {
+	if c == nil || !c.set {
+		return
 	}
-	return slices.Clone(p.values)
+	dst.HostCaps = c.caps.Normalize()
+	dst.HostCapsSource = hostCapsSourceCLI
+}
+
+type errLegacyPresetFlag struct {
+	msg string
+}
+
+func (e errLegacyPresetFlag) Error() string { return e.msg }
+
+func isUndefinedPresetFlagError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.HasPrefix(msg, "flag provided but not defined: -preset") &&
+		(len(msg) == len("flag provided but not defined: -preset") || msg[len("flag provided but not defined: -preset")] == ' ')
+}
+
+// extractLegacyPresetValue walks args up to the first undefined -preset/--preset
+// option using FlagSet's exact flag-consumption rules so positional args and
+// values of other flags (e.g. -p "--preset coding") are never misread.
+func extractLegacyPresetValue(fs *flag.FlagSet, args []string) (string, bool) {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" || !strings.HasPrefix(arg, "-") || arg == "-" {
+			break
+		}
+		trimmed := arg[1:]
+		trimmed = strings.TrimPrefix(trimmed, "-")
+		if trimmed == "" || strings.HasPrefix(trimmed, "-") || strings.HasPrefix(trimmed, "=") {
+			break
+		}
+		name, val, hasEq := strings.Cut(trimmed, "=")
+		if name == "preset" {
+			if hasEq {
+				return val, true
+			}
+			if i+1 < len(args) {
+				return args[i+1], true
+			}
+			return "", true
+		}
+		f := fs.Lookup(name)
+		if f == nil {
+			break
+		}
+		if !hasEq {
+			if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); !ok || !bf.IsBoolFlag() {
+				i++
+			}
+		}
+	}
+	return "", false
+}
+
+func formatLegacyPresetMigrationError(raw string, redactUnknown bool) string {
+	var hasCoding, hasReadOnly, hasOther bool
+	for _, part := range strings.Split(raw, ",") {
+		tok := strings.TrimSpace(part)
+		switch tok {
+		case "":
+		case "coding":
+			hasCoding = true
+		case "readonly":
+			hasReadOnly = true
+		default:
+			hasOther = true
+		}
+	}
+	if !redactUnknown {
+		if hasCoding && !hasReadOnly && !hasOther {
+			return "--preset coding was removed; use --cap fs,exec instead"
+		}
+		if hasReadOnly && !hasCoding && !hasOther {
+			return "--preset readonly was removed; use --cap fs:read instead"
+		}
+	}
+	return "--preset was removed; use --cap <fs:read|fs|exec|env|none> instead (e.g. --preset coding -> --cap fs,exec; --preset readonly -> --cap fs:read)"
+}
+
+// parseFlagsWithLegacyPresetCheck parses fs with args while intercepting the
+// removed --preset flag with an explicit migration error instead of registering
+// --preset in --help output.
+func parseFlagsWithLegacyPresetCheck(fs *flag.FlagSet, args []string, errOut io.Writer, cmdPrefix string, redactUnknown bool) error {
+	var buf bytes.Buffer
+	fs.SetOutput(&buf)
+	err := fs.Parse(args)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, flag.ErrHelp) {
+		if errOut != nil && buf.Len() > 0 {
+			_, _ = errOut.Write(buf.Bytes())
+		}
+		return err
+	}
+	if isUndefinedPresetFlagError(err) {
+		val, _ := extractLegacyPresetValue(fs, args)
+		msg := formatLegacyPresetMigrationError(val, redactUnknown)
+		if errOut != nil {
+			if cmdPrefix != "" {
+				fmt.Fprintf(errOut, "%s: %s\n", cmdPrefix, msg)
+			} else {
+				fmt.Fprintln(errOut, msg)
+			}
+		}
+		return errLegacyPresetFlag{msg: msg}
+	}
+	var capErr errInvalidCapFlag
+	if f := fs.Lookup("cap"); f != nil {
+		if cf, ok := f.Value.(*capListFlag); ok && cf != nil && cf.lastErr != nil {
+			errors.As(cf.lastErr, &capErr)
+		}
+	}
+	if capErr.err != nil {
+		msg := "--cap: " + capErr.Error()
+		if errOut != nil {
+			if cmdPrefix != "" {
+				fmt.Fprintf(errOut, "%s: %s\n", cmdPrefix, msg)
+			} else {
+				fmt.Fprintln(errOut, msg)
+			}
+		}
+		return capErr
+	}
+	if errOut != nil && buf.Len() > 0 {
+		_, _ = errOut.Write(buf.Bytes())
+	}
+	return err
 }
 
 type workdirListFlag struct {
@@ -289,10 +519,10 @@ func (m *mcpServerListFlag) Set(raw string) error {
 	return nil
 }
 
-func registerCommonFlags(fs *flag.FlagSet, dst *CommonFlags, presetsFlag *presetListFlag) {
-	fs.Var(presetsFlag, "preset", "explicitly enable a registered module preset (repeatable or comma-separated; default: none)")
+func registerCommonFlags(fs *flag.FlagSet, dst *CommonFlags, capsFlag *capListFlag) {
+	fs.Var(capsFlag, "cap", "enable built-in host capabilities: fs:read, fs, exec, env, or none (repeatable or comma-separated; replaces defaults/config)")
 	fs.StringVar(&dst.ModulesDir, "modules-dir", "", "optional local directory mounted as read-only virtual CommonJS modules")
-	fs.Var(&workdirListFlag{dst: dst}, "workdir", "workspace root directory for presets such as coding (repeatable or comma-separated; first is initial cwd)")
+	fs.Var(&workdirListFlag{dst: dst}, "workdir", "workspace root directory for fs/workspace/exec capabilities (repeatable or comma-separated; first is initial cwd)")
 	fs.BoolVar(&dst.ConfineWorkDir, "confine-workdir", false, "strictly confine fs.* and exec cwd to configured --workdir directories (including symlink/junction checks)")
 	// flag.Func echoes the entire input on failure. Delay diagnostics to
 	// validation so malformed metadata never becomes executable help text.
@@ -324,10 +554,10 @@ func markVisitedCommonFlags(fs *flag.FlagSet, dst *CommonFlags) {
 }
 
 func (a *App) applyWorkspaceConfig(m Mode, flags *CommonFlags) error {
-	return a.applyWorkspaceConfigWithFallback(m, flags, a.workDir())
+	return a.applyWorkspaceConfigWithOptions(m, flags, a.workDir(), false)
 }
 
-func (a *App) applyWorkspaceConfigWithFallback(m Mode, flags *CommonFlags, fallbackWD string) error {
+func (a *App) applyWorkspaceConfigWithOptions(m Mode, flags *CommonFlags, fallbackWD string, ignoreMissingExplicit bool) error {
 	cfgPath := ""
 	if m.usesModelConfig() {
 		cfgPath = strings.TrimSpace(flags.ConfigPath)
@@ -336,11 +566,12 @@ func (a *App) applyWorkspaceConfigWithFallback(m Mode, flags *CommonFlags, fallb
 		}
 	}
 	wsCfg, err := ResolveWorkspaceConfig(WorkspaceConfigOptions{
-		ConfigPath:      cfgPath,
-		WorkDir:         flags.PrimaryWorkDir(""),
-		WorkDirs:        flags.EffectiveWorkDirs(""),
-		FallbackWorkDir: fallbackWD,
-		Getenv:          a.getenv,
+		ConfigPath:                  cfgPath,
+		WorkDir:                     flags.PrimaryWorkDir(""),
+		WorkDirs:                    flags.EffectiveWorkDirs(""),
+		FallbackWorkDir:             fallbackWD,
+		IgnoreMissingExplicitConfig: ignoreMissingExplicit,
+		Getenv:                      a.getenv,
 	})
 	if err != nil {
 		return err
@@ -355,6 +586,7 @@ func (a *App) applyWorkspaceConfigWithFallback(m Mode, flags *CommonFlags, fallb
 	flags.Guardrails.ProtectedPaths = appendUniqueStrings(flags.Guardrails.ProtectedPaths, wsCfg.Guardrails.ProtectedPaths...)
 	flags.Guardrails.ProtectedWritePaths = appendUniqueStrings(flags.Guardrails.ProtectedWritePaths, wsCfg.Guardrails.ProtectedWritePaths...)
 	flags.Guardrails.AllowedPaths = appendUniqueStrings(flags.Guardrails.AllowedPaths, wsCfg.Guardrails.AllowedPaths...)
+	flags.applyUserHostCaps(m, wsCfg)
 	return nil
 }
 
@@ -416,11 +648,6 @@ func (a *App) EffectiveConfig(ctx context.Context, m Mode, flags CommonFlags) (E
 		return EffectiveConfig{}, err
 	}
 
-	caps, presetDetails, err := resolveLegacyPresets(flags.Presets)
-	if err != nil {
-		return EffectiveConfig{}, err
-	}
-
 	if err := validateModulesDir(flags.ModulesDir); err != nil {
 		return EffectiveConfig{}, err
 	}
@@ -428,6 +655,7 @@ func (a *App) EffectiveConfig(ctx context.Context, m Mode, flags CommonFlags) (E
 	if err := a.applyWorkspaceConfig(m, &flags); err != nil {
 		return EffectiveConfig{}, err
 	}
+	caps := flags.finalizeHostCaps(m)
 
 	registeredModules := []string{}
 	if !caps.IsEmpty() && (!caps.RequiresTrustMode() || flags.TrustMode) {
@@ -457,7 +685,7 @@ func (a *App) EffectiveConfig(ctx context.Context, m Mode, flags CommonFlags) (E
 		registeredModules = slices.Compact(registeredModules)
 	}
 
-	return a.assembleEffectiveConfig(m, flags, caps, presetDetails, registeredModules), nil
+	return a.assembleEffectiveConfig(m, flags, caps, registeredModules), nil
 }
 
 func validateExtraNativeModules(mods []mode.NativeModule) ([]string, error) {
@@ -479,14 +707,8 @@ func validateExtraNativeModules(mods []mode.NativeModule) ([]string, error) {
 	return slices.Compact(names), nil
 }
 
-func (a *App) assembleEffectiveConfig(m Mode, flags CommonFlags, caps hostcap.HostCaps, presetDetails []PresetInfo, registeredModules []string) EffectiveConfig {
-	presetNames := make([]string, 0, len(presetDetails))
-	for _, p := range presetDetails {
-		presetNames = append(presetNames, strings.TrimSpace(p.Name))
-	}
-	if presetDetails == nil {
-		presetDetails = []PresetInfo{}
-	}
+func (a *App) assembleEffectiveConfig(m Mode, flags CommonFlags, caps hostcap.HostCaps, registeredModules []string) EffectiveConfig {
+	caps = caps.Normalize()
 	if registeredModules == nil {
 		registeredModules = []string{}
 	}
@@ -517,8 +739,7 @@ func (a *App) assembleEffectiveConfig(m Mode, flags CommonFlags, caps hostcap.Ho
 
 	cfg := EffectiveConfig{
 		Mode:              m,
-		Presets:           presetNames,
-		PresetDetails:     presetDetails,
+		HostCaps:          caps.Names(),
 		RegisteredModules: slices.Clone(registeredModules),
 		ModulesDir:        strings.TrimSpace(flags.ModulesDir),
 		WorkDir:           primaryWD,

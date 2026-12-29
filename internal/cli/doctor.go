@@ -67,8 +67,8 @@ func (a *App) runDoctor(args []string) int {
 	fs.SetOutput(io.Discard) // flag errors echo the offending argument
 	common := DefaultCommonFlagsForMode(ModeMCP)
 	pool := DefaultMCPPoolFlags()
-	var presets presetListFlag
-	fs.Var(&presets, "preset", "check an MCP preset declaration (repeatable)")
+	var capsFlag capListFlag
+	fs.Var(&capsFlag, "cap", "check MCP built-in host capabilities: fs:read, fs, exec, env, or none (repeatable)")
 	fs.Func("cli", "inspect command metadata: name=purpose (repeatable, replaces file list; PATH lookup only with exec.run)", common.declareCLI)
 	fs.StringVar(&common.ModulesDir, "modules-dir", "", "inspect local module names without loading code")
 	fs.Var((*mcpServerListFlag)(&common.MCPServers), "mcp-server", "validate a downstream name=URL or name=stdio:command without connecting (repeatable)")
@@ -81,13 +81,18 @@ func (a *App) runDoctor(args []string) int {
 	fs.StringVar(&pool.ArchiveDir, "archive-dir", "", "check session directory permissions without writing")
 	fs.BoolVar(&pool.NoArchive, "no-archive", false, "skip session storage as for doro mcp --no-archive")
 	r := &doctorReport{out: a.stdout()}
-	err := fs.Parse(args)
+	err := parseFlagsWithLegacyPresetCheck(fs, args, nil, "doctor", true)
 	if errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(r, "Usage: doro doctor [flags]\nOffline checks only. No model requests, user scripts or downstream services.")
 		fmt.Fprintln(r, "Exit 0 for no failures, 1 for a failed check, 2 for invalid arguments.")
 		fs.SetOutput(r)
 		fs.PrintDefaults()
 		return r.finish(a.stderr())
+	}
+	var legacyErr errLegacyPresetFlag
+	if errors.As(err, &legacyErr) {
+		fmt.Fprintf(a.stderr(), "doctor: %s. See doro doctor --help.\n", legacyErr.msg)
+		return 2
 	}
 	if err != nil || fs.NArg() != 0 || catalog.ValidateSummaryBytes(common.MaxSummaryBytes) != nil ||
 		(pool.NoArchive && strings.TrimSpace(pool.ArchiveDir) != "") {
@@ -97,7 +102,7 @@ func (a *App) runDoctor(args []string) int {
 
 	r.pass("version", a.versionString())
 	a.doctorModel(r, common)
-	common.Presets = presets.Values()
+	capsFlag.ApplyTo(&common)
 	visited := make(map[string]bool)
 	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
 	pool.ArchiveDirSet = visited["archive-dir"]
@@ -125,6 +130,10 @@ func (a *App) doctorModel(r *doctorReport, common CommonFlags) {
 			r.fail("config", "Move credentials and gateway settings out of workspace .doro.json into user config.")
 		case errors.Is(err, ErrWorkspaceConfinementNotAllowed), errors.Is(err, ErrWorkspaceAllowlistNotAllowed):
 			r.fail("config", "Remove workspace overrides of workdirs, confinement and allowed paths.")
+		case errors.Is(err, ErrWorkspaceHostCapsNotAllowed), errors.Is(err, ErrWorkspaceTrustEscalationNotAllowed), errors.Is(err, ErrWorkspaceExternalServiceNotAllowed):
+			r.fail("config", "Remove workspace overrides of host_caps, trust_mode, external services, or local modules.")
+		case errors.Is(err, ErrLegacyPresetsConfig):
+			r.fail("config", `Field "presets" was removed. Migrate user config to per-entry "host_caps" (e.g. "host_caps": {"interactive": ["fs", "exec"], "prompt": ["fs:read"]}).`)
 		default:
 			r.fail("config", "Check user and workspace JSON, --config, DORO_CONFIG and model environment settings.")
 		}
@@ -150,7 +159,14 @@ func (a *App) doctorMCPConfig(r *doctorReport, common CommonFlags, pool MCPPoolF
 	if strings.TrimSpace(pool.ConfigPath) != "" {
 		cfg, err := LoadMCPConfigFileForWorkDirs(pool.ConfigPath, common.EffectiveWorkDirs(a.workDir()))
 		if err != nil {
-			r.fail("mcp config", "Check --mcp-config readability, JSON fields, budget limits, CLI names and aliases, and conflicting settings.")
+			switch {
+			case errors.Is(err, ErrWorkspaceHostCapsNotAllowed), errors.Is(err, ErrWorkspaceTrustEscalationNotAllowed), errors.Is(err, ErrWorkspaceExternalServiceNotAllowed), errors.Is(err, ErrWorkspaceConfinementNotAllowed), errors.Is(err, ErrWorkspaceAllowlistNotAllowed):
+				r.fail("mcp config", "Do not pass workspace .doro.json with host_caps, trust_mode, external services, workdir confinement, or local modules to --mcp-config.")
+			case errors.Is(err, ErrLegacyPresetsConfig):
+				r.fail("mcp config", `Field "presets" was removed. Replace "presets" with "host_caps" in the MCP config file (e.g. "host_caps": ["fs", "exec"] or ["fs:read"]).`)
+			default:
+				r.fail("mcp config", "Check --mcp-config readability, JSON fields, budget limits, CLI names and aliases, and conflicting settings.")
+			}
 			r.skip("mcp workdir / storage / trust / capabilities", "Fix MCP configuration first.")
 			r.skip("summary", "Fix MCP configuration first.")
 			return
@@ -197,8 +213,8 @@ func (a *App) doctorMCPSettings(common CommonFlags, pool MCPPoolFlags) string {
 	if err := common.Validate(ModeMCP); err != nil {
 		return "Check limits, CLI declarations and unique downstream MCP names."
 	}
-	if _, _, err := resolveLegacyPresets(common.Presets); err != nil {
-		return "Check for unknown or conflicting presets."
+	if err := common.HostCaps.Validate(); err != nil {
+		return "Check host capability names in the MCP configuration."
 	}
 	if err := validateModulesDir(common.ModulesDir); err != nil {
 		return "Check that the configured modules directory exists and is accessible."

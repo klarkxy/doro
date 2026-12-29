@@ -21,7 +21,7 @@ func TestMCPStartupSummaryBudget(t *testing.T) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 		defer cancel()
-		args := []string{"mcp", "--preset", "coding", "--workdir", ".", "--confine-workdir", "--no-archive"}
+		args := []string{"mcp", "--cap", "fs,exec", "--workdir", ".", "--confine-workdir", "--no-archive"}
 		proc := startRealMCPSubprocess(t, ctx, bin, isolatedEnv(t), dir, append(args, extra...)...)
 		list, err := proc.session.ListTools(ctx, nil)
 		if err != nil || len(list.Tools) != 1 {

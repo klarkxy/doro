@@ -3,6 +3,8 @@ package verify
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -119,7 +121,7 @@ func TestExamplesMCPShop(t *testing.T) {
 		}
 		ws := newExampleWorkspace(t, "mcp")
 		checkCLI := ws.useShopctl(t, bin)
-		m := ws.startMCP(t, "--preset", "coding", "--cli", shopDeclaration)
+		m := ws.startMCP(t, "--cap", "fs,exec", "--cli", shopDeclaration)
 		m.checkSummary("cli/shopctl", "金额格式化")
 		checkCLI()
 		out := m.call("", `(await require("exec").run("shopctl", ["cents", "450"])).stdout`, nil)
@@ -133,7 +135,7 @@ func TestExamplesMCPShop(t *testing.T) {
 func testCheckout(t *testing.T, dir string) {
 	ws := newExampleWorkspace(t, "mcp")
 	checkCLI := ws.useShopctl(t, dir)
-	m, checkCalls := startBasket(t, ws, "--preset", "coding", "--cli", shopDeclaration,
+	m, checkCalls := startBasket(t, ws, "--cap", "fs,exec", "--cli", shopDeclaration,
 		"--modules-dir", "examples/mcp/modules")
 	m.checkSummary("cli/shopctl", "金额格式化")
 	for _, summary := range []string{m.description, m.instructions} {
@@ -223,7 +225,7 @@ func testShopPagination(t *testing.T, dir string) {
 	}
 	var calls atomic.Int32
 	svc := exampleLookup(t, "查库存", exampleProduct{Available: 4}, &calls)
-	m := ws.startMCP(t, "--preset", "coding", "--cli", shopDeclaration, "--cli", "currency=alternate",
+	m := ws.startMCP(t, "--cap", "fs,exec", "--cli", shopDeclaration, "--cli", "currency=alternate",
 		"--modules-dir", "examples/mcp/modules", "--mcp-server", "q7="+svc.URL)
 	out := m.call("", `
 		const pkg = help.search("receipt");
@@ -266,28 +268,27 @@ func testShopPagination(t *testing.T, dir string) {
 }
 
 func testShopBoundaries(t *testing.T, dir string) {
-	// This project can see shopctl on PATH. Its own configuration must
-	// neither register that command nor promote a window to coding.
+	// This project can see shopctl on PATH. Without explicit trusted CLI flags
+	// it must neither register that command nor promote a window's host_caps,
+	// and a workspace .doro.json declaring host_caps/modules_dir/mcp_servers/cli
+	// must be rejected outright without starting any downstream service.
 	ws := newExampleWorkspace(t, "mcp")
 	checkCLI := ws.useShopctl(t, dir)
-	var hostCalls atomic.Int32
-	hostOnly := exampleLookup(t, "查询退款", exampleProduct{Cents: 100}, &hostCalls)
-	project := fmt.Sprintf(`{
-		"presets":["coding"], "modules_dir":"examples/mcp/modules",
-		"mcp_servers":["x9=%s"], "cli":[{"command":"shopctl","description":"金额格式化"}]
-	}`, hostOnly.URL)
-	if err := os.WriteFile(filepath.Join(ws.dir, ".doro.json"), []byte(project), 0600); err != nil {
-		t.Fatal(err)
-	}
+	var rejectHTTPRequests atomic.Int32
+	rejectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rejectHTTPRequests.Add(1)
+		http.Error(w, "unmounted service must not be contacted", http.StatusInternalServerError)
+	}))
+	defer rejectSrv.Close()
 
 	for _, tc := range []struct {
 		name string
 		args []string
 		exec bool
 	}{
-		{"unregistered", []string{"--preset", "coding"}, true},
-		{"readonly", []string{"--preset", "readonly", "--cli", shopDeclaration}, false},
-		{"no_preset", []string{"--cli", shopDeclaration}, false},
+		{"unregistered", []string{"--cap", "fs,exec"}, true},
+		{"readonly", []string{"--cap", "fs:read", "--cli", shopDeclaration}, false},
+		{"no_cap", []string{"--cli", shopDeclaration}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := ws.startMCP(t, tc.args...)
@@ -322,15 +323,60 @@ func testShopBoundaries(t *testing.T, dir string) {
 		checkCLI()
 	}
 
+	t.Run("missing_package", func(t *testing.T) {
+		// The CLI is available. The project still cannot mount its own code.
+		m := ws.startMCP(t, "--cap", "fs,exec", "--cli", shopDeclaration)
+		out := m.call("", m.script("formatter.js"), map[string]any{"query": "format currency"})
+		if out.Status != "runtime_error" || out.Error == nil || !strings.Contains(out.Error.Message, "missing receipt package") ||
+			len(out.Logs) != 1 || !strings.Contains(out.Logs[0].Message, "shopctl (cli) [on_path]") {
+			t.Fatalf("expected the registered command but no receipt package: %+v", out)
+		}
+		m.closeWindow()
+	})
+
+	// Workspace .doro.json declaring host_caps, external services, modules_dir, or cli
+	// must be strictly rejected both implicitly and via explicit --config .doro.json.
 	for _, tc := range []struct {
 		name    string
+		body    string
 		args    []string
 		message string
 	}{
-		{"explicit_project_config", []string{"--config", ".doro.json"}, "CLI discovery requires explicit host configuration"},
-		{"duplicate_command", []string{"--cli", shopDeclaration, "--cli", "SHOPCTL=duplicate"}, "repeats a command or alias"},
+		{
+			"workspace_host_caps_rejected_implicitly",
+			fmt.Sprintf(`{"host_caps":["fs","exec"],"modules_dir":"examples/mcp/modules","mcp_servers":["x9=%s"]}`, rejectSrv.URL),
+			[]string{"--cap", "fs,exec"},
+			"workspace .doro.json must not configure host_caps",
+		},
+		{
+			"workspace_host_caps_rejected_explicit_config",
+			fmt.Sprintf(`{"host_caps":["fs","exec"],"modules_dir":"examples/mcp/modules","mcp_servers":["x9=%s"]}`, rejectSrv.URL),
+			[]string{"--config", ".doro.json"},
+			"workspace .doro.json must not configure host_caps",
+		},
+		{
+			"explicit_project_config_cli",
+			`{"cli":[{"command":"shopctl","description":"金额格式化"}]}`,
+			[]string{"--config", ".doro.json"},
+			"CLI discovery requires explicit host configuration",
+		},
+		{
+			"duplicate_command",
+			``,
+			[]string{"--cli", shopDeclaration, "--cli", "SHOPCTL=duplicate"},
+			"repeats a command or alias",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			doroCfg := filepath.Join(ws.dir, ".doro.json")
+			if tc.body != "" {
+				if err := os.WriteFile(doroCfg, []byte(tc.body), 0600); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Remove(doroCfg) })
+			} else {
+				_ = os.Remove(doroCfg)
+			}
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			args := append([]string{"mcp", "--no-archive"}, tc.args...)
@@ -341,21 +387,11 @@ func testShopBoundaries(t *testing.T, dir string) {
 		})
 	}
 
-	t.Run("missing_package", func(t *testing.T) {
-		// The CLI is available. The project still cannot mount its own code.
-		m := ws.startMCP(t, "--preset", "coding", "--cli", shopDeclaration)
-		out := m.call("", m.script("formatter.js"), map[string]any{"query": "format currency"})
-		if out.Status != "runtime_error" || out.Error == nil || !strings.Contains(out.Error.Message, "missing receipt package") ||
-			len(out.Logs) != 1 || !strings.Contains(out.Logs[0].Message, "shopctl (cli) [on_path]") {
-			t.Fatalf("expected the registered command but no receipt package: %+v", out)
-		}
-	})
-
 	t.Run("missing_executable", func(t *testing.T) {
 		// A different workspace has an empty PATH but a trusted declaration.
 		missing := newExampleWorkspace(t, "mcp")
 		missing.env = append(missing.env, "PATH=", "NoDefaultCurrentDirectoryInExePath=1")
-		m := missing.startMCP(t, "--preset", "coding", "--cli", shopDeclaration)
+		m := missing.startMCP(t, "--cap", "fs,exec", "--cli", shopDeclaration)
 		if strings.Contains(m.description+m.instructions, "shopctl") {
 			t.Fatal("missing program advertised before first call")
 		}
@@ -366,7 +402,7 @@ func testShopBoundaries(t *testing.T, dir string) {
 		}
 	})
 	checkCLI()
-	if n := hostCalls.Load(); n != 0 {
-		t.Fatalf("unmounted service received %d calls", n)
+	if n := rejectHTTPRequests.Load(); n != 0 {
+		t.Fatalf("rejected workspace MCP service received %d HTTP requests (including initialize/tools/list)", n)
 	}
 }

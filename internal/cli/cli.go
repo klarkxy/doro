@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -285,8 +286,8 @@ func (a *App) printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  doro version                            Print version and build metadata")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Common flags:")
-	fmt.Fprintln(w, "  --preset <name>         Enable a registered preset (repeatable or comma-separated; default: coding for doro/repl/run, zero modules for -p/mcp/acp)")
-	fmt.Fprintln(w, "  --workdir <dir>         Workspace directory for presets such as coding (repeatable or comma-separated; default: cwd)")
+	fmt.Fprintln(w, "  --cap <spec>            Enable built-in host capabilities: fs:read, fs, exec, env, or none (repeatable or comma-separated; replaces defaults/config; default: fs,exec,env for doro/repl/run, none for -p/mcp/acp)")
+	fmt.Fprintln(w, "  --workdir <dir>         Workspace directory for fs/workspace/exec capabilities (repeatable or comma-separated; default: cwd)")
 	fmt.Fprintln(w, "  --confine-workdir       Strictly confine fs.* and exec cwd to configured --workdir directories")
 	fmt.Fprintln(w, "  --modules-dir <dir>     Mount a local directory as read-only virtual CommonJS modules")
 	fmt.Fprintln(w, "  --mcp-server <n>=<url>  Mount a downstream MCP server as require(\"mcp\") / require(\"mcp/<n>\")")
@@ -319,8 +320,8 @@ func (a *App) runAgent(args []string) int {
 	fs.SetOutput(a.stderr())
 
 	common := DefaultCommonFlagsForMode(ModeAgent)
-	var presetsFlag presetListFlag
-	registerCommonFlags(fs, &common, &presetsFlag)
+	var capsFlag capListFlag
+	registerCommonFlags(fs, &common, &capsFlag)
 
 	var (
 		promptVal         string
@@ -371,12 +372,12 @@ func (a *App) runAgent(args []string) int {
 		},
 	}, "output-schema", "validate final answer against a local JSON Schema file (with -p)")
 
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlagsWithLegacyPresetCheck(fs, args, a.stderr(), "doro", false); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			a.printUsage(a.stdout())
 			return 0
 		}
-		if argsLookLikePromptJSON(args) {
+		if argsLookLikePromptJSON(fs, args) {
 			emitCLIConfigErrorJSON(a.stdout(), err.Error())
 		}
 		return 2
@@ -388,20 +389,17 @@ func (a *App) runAgent(args []string) int {
 	}
 
 	promptSet := false
-	presetExplicit := false
 	timeoutExplicit := false
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "p" || f.Name == "prompt" {
 			promptSet = true
-		}
-		if f.Name == "preset" {
-			presetExplicit = true
 		}
 		if f.Name == "timeout" {
 			timeoutExplicit = true
 		}
 	})
 	markVisitedCommonFlags(fs, &common)
+	capsFlag.ApplyTo(&common)
 
 	m := ModeAgent
 	if promptSet {
@@ -431,13 +429,6 @@ func (a *App) runAgent(args []string) int {
 		return failConfig("-p/--prompt must not be empty")
 	}
 
-	common.Presets = presetsFlag.Values()
-	// Boundary #3: local interactive `doro` defaults to full local host capabilities
-	// in v0.1 YOLO mode (unless --preset was explicitly supplied or --trust-mode=false);
-	// `doro -p` stays zero-module by default.
-	if m == ModeAgent && !presetExplicit && common.TrustMode {
-		common.Presets = []string{legacyPresetCoding}
-	}
 	if err := common.Validate(m); err != nil {
 		return failConfig("%v", err)
 	}
@@ -502,21 +493,15 @@ func (a *App) runAgent(args []string) int {
 		return 2
 	}
 
-	// 1. Validate presets (metadata only).
-	resolvedCaps, presetDetails, err := resolveLegacyPresets(common.Presets)
-	if err != nil {
+	// 1. Resolve trusted workspace/user config (user-level host_caps, workdirs,
+	// confine_workdir, guardrails, and <PrimaryWorkDir>/.doro.json) before applying
+	// entry defaults and model config so CLI override + normalization + trust checks
+	// follow the exact unified order.
+	explicitCLIWD := common.PrimaryWorkDir("")
+	if err := a.applyWorkspaceConfigWithOptions(m, &common, a.workDir(), a.LLMClient != nil); err != nil {
 		return failConfig("%v", err)
 	}
-
-	// 2. Resolve workspace config (user-level workdirs, confine_workdir, guardrails,
-	// and <PrimaryWorkDir>/.doro.json) before model config so <workdirs[0]>/.doro.json
-	// is consistently checked for both non-secret overrides and forbidden api_key.
-	explicitCLIWD := common.PrimaryWorkDir("")
-	if err := a.applyWorkspaceConfig(m, &common); err != nil {
-		if a.LLMClient == nil || !errors.Is(err, os.ErrNotExist) {
-			return failConfig("%v", err)
-		}
-	}
+	resolvedCaps := common.finalizeHostCaps(m)
 	effectiveWD := common.PrimaryWorkDir(a.workDir())
 
 	// 3. Resolve model configuration.
@@ -611,11 +596,11 @@ func (a *App) runAgent(args []string) int {
 		if _, err := CheckNesting(m, common.AllowNested, a.getenv); err != nil {
 			return failConfig("%v", err)
 		}
-		if err := CheckTrustMode(m, common.TrustMode, resolvedCaps); err != nil {
+		if err := CheckTrustModeWithMCP(m, common.TrustMode, resolvedCaps, common.MCPServers); err != nil {
 			return failConfig("%v", err)
 		}
 	} else {
-		if err := CheckTrustMode(ModeREPL, common.TrustMode, resolvedCaps); err != nil {
+		if err := CheckTrustModeWithMCP(ModeREPL, common.TrustMode, resolvedCaps, common.MCPServers); err != nil {
 			return failConfig("%v", err)
 		}
 	}
@@ -668,7 +653,7 @@ func (a *App) runAgent(args []string) int {
 			fmt.Fprintf(a.stderr(), "doro: %v\n", err)
 			return 1
 		}
-		eff := a.assembleEffectiveConfig(m, common, resolvedCaps, presetDetails, initialBuild.Modules)
+		eff := a.assembleEffectiveConfig(m, common, resolvedCaps, initialBuild.Modules)
 		eff.taskIndex = catalog.CapabilitySummaryWithBudget(initialBuild.Registry, a.buildSecretScrubber(secretValues...).Redact, eff.MaxSummaryBytes)
 		if eff.WorkDir == "" {
 			eff.WorkDir = effectiveWD
@@ -707,7 +692,7 @@ func (a *App) runAgent(args []string) int {
 	}
 	defer buildRes.Close()
 
-	eff := a.assembleEffectiveConfig(m, common, resolvedCaps, presetDetails, buildRes.Modules)
+	eff := a.assembleEffectiveConfig(m, common, resolvedCaps, buildRes.Modules)
 	eff.taskIndex = catalog.CapabilitySummaryWithBudget(buildRes.Registry, a.buildSecretScrubber(secretValues...).Redact, eff.MaxSummaryBytes)
 	if eff.WorkDir == "" {
 		eff.WorkDir = effectiveWD
@@ -782,25 +767,75 @@ func promptRequestsHelp(fs *flag.FlagSet, args []string, value string) bool {
 	return show
 }
 
-func argsLookLikePromptJSON(args []string) bool {
+func argsLookLikePromptJSON(fs *flag.FlagSet, args []string) bool {
 	hasPrompt := false
 	hasJSON := false
+	hasShowConfig := false
+	prevUnknownFlag := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
 			break
 		}
-		switch {
-		case arg == "-p" || arg == "--prompt":
+		if len(arg) < 2 || arg[0] != '-' {
+			if prevUnknownFlag {
+				prevUnknownFlag = false
+				continue
+			}
+			break
+		}
+		prevUnknownFlag = false
+		numMinuses := 1
+		if arg[1] == '-' {
+			numMinuses = 2
+		}
+		nameVal := arg[numMinuses:]
+		if len(nameVal) == 0 || nameVal[0] == '-' || nameVal[0] == '=' {
+			continue
+		}
+		name, val, hasEq := strings.Cut(nameVal, "=")
+		switch name {
+		case "p", "prompt":
 			hasPrompt = true
-			i++ // skip flag value
-		case strings.HasPrefix(arg, "-p=") || strings.HasPrefix(arg, "--prompt="):
-			hasPrompt = true
-		case arg == "--json" || arg == "-json" || arg == "--json=true" || arg == "-json=true":
-			hasJSON = true
+			if !hasEq {
+				i++
+			}
+			continue
+		case "json":
+			if !hasEq {
+				hasJSON = true
+			} else if b, err := strconv.ParseBool(val); err == nil {
+				hasJSON = b
+			}
+			continue
+		case "show-config":
+			if !hasEq {
+				hasShowConfig = true
+			} else if b, err := strconv.ParseBool(val); err == nil {
+				hasShowConfig = b
+			}
+			continue
+		case "preset":
+			if !hasEq {
+				i++
+			}
+			continue
+		}
+		if fs != nil {
+			if f := fs.Lookup(name); f != nil {
+				if !hasEq {
+					if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); !ok || !bf.IsBoolFlag() {
+						i++
+					}
+				}
+				continue
+			}
+		}
+		if !hasEq {
+			prevUnknownFlag = true
 		}
 	}
-	return hasPrompt && hasJSON
+	return hasPrompt && hasJSON && !hasShowConfig
 }
 
 func (a *App) runScript(args []string) int {
@@ -808,30 +843,21 @@ func (a *App) runScript(args []string) int {
 	fs.SetOutput(a.stderr())
 
 	common := DefaultCommonFlagsForMode(ModeRun)
-	var presetsFlag presetListFlag
-	registerCommonFlags(fs, &common, &presetsFlag)
+	var capsFlag capListFlag
+	registerCommonFlags(fs, &common, &capsFlag)
 
 	inputsRaw := fs.String("inputs", "", "optional JSON object (or @file) passed as inputs")
 	fs.BoolVar(&common.JSONOutput, "json", false, "output structured JSON execution result")
 
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlagsWithLegacyPresetCheck(fs, args, a.stderr(), "run", false); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
 		return 2
 	}
 
-	presetExplicit := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "preset" {
-			presetExplicit = true
-		}
-	})
 	markVisitedCommonFlags(fs, &common)
-	common.Presets = presetsFlag.Values()
-	if !presetExplicit && common.TrustMode {
-		common.Presets = []string{legacyPresetCoding}
-	}
+	capsFlag.ApplyTo(&common)
 	if err := common.Validate(ModeRun); err != nil {
 		fmt.Fprintf(a.stderr(), "run: %v\n", err)
 		return 2
@@ -858,16 +884,12 @@ func (a *App) runScript(args []string) int {
 	scriptPath := fs.Arg(0)
 	scriptArgs := fs.Args()[1:]
 
-	resolvedCaps, presetDetails, err := resolveLegacyPresets(common.Presets)
-	if err != nil {
-		fmt.Fprintf(a.stderr(), "run: %v\n", err)
-		return 2
-	}
-	if err := CheckTrustMode(ModeRun, common.TrustMode, resolvedCaps); err != nil {
-		fmt.Fprintf(a.stderr(), "run: %v\n", err)
-		return 2
-	}
 	if err := a.applyWorkspaceConfig(ModeRun, &common); err != nil {
+		fmt.Fprintf(a.stderr(), "run: %v\n", err)
+		return 2
+	}
+	resolvedCaps := common.finalizeHostCaps(ModeRun)
+	if err := CheckTrustModeWithMCP(ModeRun, common.TrustMode, resolvedCaps, common.MCPServers); err != nil {
 		fmt.Fprintf(a.stderr(), "run: %v\n", err)
 		return 2
 	}
@@ -908,7 +930,7 @@ func (a *App) runScript(args []string) int {
 	defer buildRes.Close()
 	ctrl.setDrain(buildRes.DrainExec)
 
-	eff := a.assembleEffectiveConfig(ModeRun, common, resolvedCaps, presetDetails, buildRes.Modules)
+	eff := a.assembleEffectiveConfig(ModeRun, common, resolvedCaps, buildRes.Modules)
 	modeOpts := a.buildModeOptions(common, buildRes)
 	if a.RunHandler == nil {
 		modeOpts.OnExit = ctrl.onExit
@@ -967,11 +989,11 @@ func (a *App) runREPL(args []string) int {
 	fs.SetOutput(a.stderr())
 
 	common := DefaultCommonFlagsForMode(ModeREPL)
-	var presetsFlag presetListFlag
-	registerCommonFlags(fs, &common, &presetsFlag)
+	var capsFlag capListFlag
+	registerCommonFlags(fs, &common, &capsFlag)
 	fs.BoolVar(&common.JSONOutput, "json", false, "output structured JSON execution result per turn")
 
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlagsWithLegacyPresetCheck(fs, args, a.stderr(), "repl", false); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
@@ -982,17 +1004,8 @@ func (a *App) runREPL(args []string) int {
 		return 2
 	}
 
-	presetExplicit := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "preset" {
-			presetExplicit = true
-		}
-	})
 	markVisitedCommonFlags(fs, &common)
-	common.Presets = presetsFlag.Values()
-	if !presetExplicit && common.TrustMode {
-		common.Presets = []string{legacyPresetCoding}
-	}
+	capsFlag.ApplyTo(&common)
 	if err := common.Validate(ModeREPL); err != nil {
 		fmt.Fprintf(a.stderr(), "repl: %v\n", err)
 		return 2
@@ -1014,16 +1027,12 @@ func (a *App) runREPL(args []string) int {
 		return a.writeEffectiveConfig(eff)
 	}
 
-	resolvedCaps, presetDetails, err := resolveLegacyPresets(common.Presets)
-	if err != nil {
-		fmt.Fprintf(a.stderr(), "repl: %v\n", err)
-		return 2
-	}
-	if err := CheckTrustMode(ModeREPL, common.TrustMode, resolvedCaps); err != nil {
-		fmt.Fprintf(a.stderr(), "repl: %v\n", err)
-		return 2
-	}
 	if err := a.applyWorkspaceConfig(ModeREPL, &common); err != nil {
+		fmt.Fprintf(a.stderr(), "repl: %v\n", err)
+		return 2
+	}
+	resolvedCaps := common.finalizeHostCaps(ModeREPL)
+	if err := CheckTrustModeWithMCP(ModeREPL, common.TrustMode, resolvedCaps, common.MCPServers); err != nil {
 		fmt.Fprintf(a.stderr(), "repl: %v\n", err)
 		return 2
 	}
@@ -1037,7 +1046,7 @@ func (a *App) runREPL(args []string) int {
 		return 1
 	}
 
-	eff := a.assembleEffectiveConfig(ModeREPL, common, resolvedCaps, presetDetails, buildRes.Modules)
+	eff := a.assembleEffectiveConfig(ModeREPL, common, resolvedCaps, buildRes.Modules)
 	modeOpts := a.buildModeOptions(common, buildRes)
 
 	interruptCh, stopInterrupts := forwardInterrupts(a.REPLInterrupt, 1)
@@ -1083,9 +1092,9 @@ func (a *App) runMCP(args []string) int {
 	common := DefaultCommonFlagsForMode(ModeMCP)
 	pool := DefaultMCPPoolFlags()
 	common.MaxSessions = mcpserver.DefaultMaxHotVMs
-	var presetsFlag presetListFlag
-	registerCommonFlags(fs, &common, &presetsFlag)
-	fs.StringVar(&pool.ConfigPath, "config", "", "optional JSON config file for doro mcp (presets, workdirs, guardrails, hot VM pool, archive, budgets)")
+	var capsFlag capListFlag
+	registerCommonFlags(fs, &common, &capsFlag)
+	fs.StringVar(&pool.ConfigPath, "config", "", "optional JSON config file for doro mcp (host_caps, workdirs, guardrails, hot VM pool, archive, budgets)")
 	fs.IntVar(&pool.MaxHotVMs, "max-hot-vms", mcpserver.DefaultMaxHotVMs, "maximum number of simultaneously live Hot VMs (0 = unlimited)")
 	fs.IntVar(&common.MaxSessions, "max-sessions", mcpserver.DefaultMaxHotVMs, "deprecated alias for --max-hot-vms (must be > 0; use --max-hot-vms 0 for unlimited)")
 	fs.DurationVar(&pool.IdleTTL, "idle-ttl", mcpserver.DefaultIdleTTL, "idle duration after last foreground submit before demoting a Hot VM to Archived (0 = disabled)")
@@ -1094,7 +1103,7 @@ func (a *App) runMCP(args []string) int {
 	fs.DurationVar(&pool.ArchiveRetention, "archive-retention", mcpserver.DefaultArchiveRetention, "retention duration for cold session archives (0 = keep indefinitely)")
 	fs.StringVar(&pool.Namespace, "namespace", "", "optional explicit namespace for session archive scope isolation (defaults to workspace-set hash)")
 
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlagsWithLegacyPresetCheck(fs, args, a.stderr(), "mcp", false); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
@@ -1127,7 +1136,7 @@ func (a *App) runMCP(args []string) int {
 			pool.NamespaceSet = true
 		}
 	})
-	common.Presets = presetsFlag.Values()
+	capsFlag.ApplyTo(&common)
 
 	// Validate conflicting CLI flags before applying config file.
 	if pool.MaxSessionsSet && common.MaxSessions <= 0 {
@@ -1193,17 +1202,14 @@ func (a *App) runMCP(args []string) int {
 		return a.writeEffectiveConfig(eff)
 	}
 
-	// Never touch model config in MCP mode; enforce trust mode before starting.
-	resolvedCaps, _, err := resolveLegacyPresets(common.Presets)
-	if err != nil {
-		fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
-		return 2
-	}
-	if err := CheckTrustMode(ModeMCP, common.TrustMode, resolvedCaps); err != nil {
-		fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
-		return 2
-	}
+	// Never touch model config or user-level host_caps in MCP mode; load workspace
+	// guardrails and enforce trust mode before starting.
 	if err := a.applyWorkspaceConfig(ModeMCP, &common); err != nil {
+		fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
+		return 2
+	}
+	resolvedCaps := common.finalizeHostCaps(ModeMCP)
+	if err := CheckTrustModeWithMCP(ModeMCP, common.TrustMode, resolvedCaps, common.MCPServers); err != nil {
 		fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
 		return 2
 	}
@@ -1235,7 +1241,7 @@ func (a *App) runMCP(args []string) int {
 	srv, err := mcpserver.New(mcpserver.Config{
 		Version:                 a.version(),
 		TrustMode:               common.TrustMode,
-		Presets:                 common.Presets,
+		HostCaps:                resolvedCaps,
 		BootstrapScripts:        buildRes.BootstrapScripts,
 		MisuseHints:             buildRes.MisuseHints,
 		UnavailableCapabilities: buildRes.UnavailableCapabilities,
@@ -1290,10 +1296,10 @@ func (a *App) buildModulesAndMount(ctx context.Context, common CommonFlags, hook
 		return nil, nil, fmt.Errorf("%w: --mcp-server requires --trust-mode because downstream MCP tools run without isolation or approval (#17)", ErrTrustModeRequired)
 	}
 
-	caps, _, err := resolveLegacyPresets(common.Presets)
-	if err != nil {
+	if err := common.HostCaps.Validate(); err != nil {
 		return nil, nil, err
 	}
+	caps := common.HostCaps.Normalize()
 
 	var mount *mcpserver.ModuleMount
 	if strings.TrimSpace(common.ModulesDir) != "" {
@@ -1411,10 +1417,10 @@ func (a *App) openDebugRecorder(m Mode, common CommonFlags, workDir string) *deb
 		wd = a.workDir()
 	}
 	return debuglog.OpenFromEnv(a.getenv, debuglog.Meta{
-		Mode:    string(m),
-		Version: a.version(),
-		WorkDir: wd,
-		Presets: common.Presets,
+		Mode:     string(m),
+		Version:  a.version(),
+		WorkDir:  wd,
+		HostCaps: common.HostCaps.Names(),
 	}, a.stderr())
 }
 

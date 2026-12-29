@@ -572,7 +572,7 @@ func TestVerify_T05(t *testing.T) {
 
 	exitCh := make(chan int, 1)
 	go func() {
-		exitCh <- app.Run([]string{"--no-setup", "--preset", "coding"})
+		exitCh <- app.Run([]string{"--no-setup", "--cap", "fs,exec"})
 	}()
 
 	waitFor := func(buf *tuiVerSyncBuffer, substr string) {

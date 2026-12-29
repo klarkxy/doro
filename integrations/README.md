@@ -26,7 +26,7 @@ Install `integrations/doro-plugin/` directly in any Agent Plugins 1.1-compatible
 Add [`.mcp.json`](./.mcp.json) to your project root (or register via CLI):
 
 ```bash
-claude mcp add doro -- doro mcp --preset coding --workdir .
+claude mcp add doro -- doro mcp --cap fs,exec --workdir .
 ```
 
 Or using a config file:

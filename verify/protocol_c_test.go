@@ -582,7 +582,7 @@ func TestVerify_C04(t *testing.T) {
 
 	commonArgs := []string{
 		"mcp",
-		"--preset", "coding",
+		"--cap", "fs,exec",
 		"--workdir", workDir,
 		"--confine-workdir",
 		"--archive-dir", archiveDir,
@@ -1508,7 +1508,7 @@ func TestVerify_C08(t *testing.T) {
 		t.Cleanup(retrySrv.Close)
 
 		outRetry, stderrRetry, codeRetry, err := runDoroCmd(ctx, bin, isolatedEnv(t, "DORO_API_KEY=sk-verify-c08-retry"), wsDir, "",
-			"-p", "increment once", "--json", "--preset", "coding", "--workdir", wsDir, "--confine-workdir",
+			"-p", "increment once", "--json", "--cap", "fs,exec", "--workdir", wsDir, "--confine-workdir",
 			"--protocol", "openai", "--base-url", retrySrv.URL, "--model", "gpt-4o",
 		)
 		if err != nil || codeRetry != cli.ExitOK {
@@ -1845,7 +1845,7 @@ func TestVerify_C09(t *testing.T) {
 		t.Cleanup(repSrv.Close)
 
 		stdoutA, stderrA, codeA, err := runDoroCmd(ctx, bin, isolatedEnv(t, "DORO_API_KEY=sk-verify-c09-rep"), wsDir, "",
-			"-p", "compute", "--json", "--preset", "coding", "--workdir", wsDir, "--confine-workdir",
+			"-p", "compute", "--json", "--cap", "fs,exec", "--workdir", wsDir, "--confine-workdir",
 			"--protocol", "openai-responses", "--base-url", repSrv.URL, "--model", "gpt-5",
 			"--output-schema", schemaPath, "-o", outOK,
 		)
@@ -2079,7 +2079,7 @@ func TestVerify_C10(t *testing.T) {
 			name            string
 			args            []string
 			wantMode        cli.Mode
-			wantPresets     []string
+			wantHostCaps    []string
 			wantTimeoutMS   int64
 			wantMaxResult   int
 			wantMaxLog      int
@@ -2090,7 +2090,7 @@ func TestVerify_C10(t *testing.T) {
 				name:            "doro_interactive",
 				args:            []string{"--show-config"},
 				wantMode:        cli.ModeAgent,
-				wantPresets:     []string{"coding"},
+				wantHostCaps:    []string{"fs", "exec", "env"},
 				wantTimeoutMS:   30000,
 				wantMaxResult:   mode.DefaultMaxResultBytes,
 				wantMaxLog:      mode.DefaultMaxLogBytes,
@@ -2100,7 +2100,7 @@ func TestVerify_C10(t *testing.T) {
 				name:            "doro_run",
 				args:            []string{"run", "--show-config"},
 				wantMode:        cli.ModeRun,
-				wantPresets:     []string{"coding"},
+				wantHostCaps:    []string{"fs", "exec", "env"},
 				wantTimeoutMS:   0,
 				wantMaxResult:   mode.DefaultMaxResultBytes,
 				wantMaxLog:      mode.DefaultMaxLogBytes,
@@ -2110,7 +2110,7 @@ func TestVerify_C10(t *testing.T) {
 				name:            "doro_prompt",
 				args:            []string{"-p", "hi", "--show-config"},
 				wantMode:        cli.ModePrompt,
-				wantPresets:     []string{},
+				wantHostCaps:    []string{},
 				wantTimeoutMS:   30000,
 				wantMaxResult:   mode.DefaultMaxResultBytes,
 				wantMaxLog:      mode.DefaultMaxLogBytes,
@@ -2120,7 +2120,7 @@ func TestVerify_C10(t *testing.T) {
 				name:            "doro_mcp",
 				args:            []string{"mcp", "--show-config"},
 				wantMode:        cli.ModeMCP,
-				wantPresets:     []string{},
+				wantHostCaps:    []string{},
 				wantTimeoutMS:   120000,
 				wantMaxResult:   mode.DefaultMaxResultBytes,
 				wantMaxLog:      mcpserver.DefaultMaxLogBytes,
@@ -2129,8 +2129,8 @@ func TestVerify_C10(t *testing.T) {
 			{
 				name:            "doro_acp",
 				args:            []string{"acp", "--show-config"},
-				wantMode:        cli.Mode("acp"),
-				wantPresets:     []string{},
+				wantMode:        cli.ModeACP,
+				wantHostCaps:    []string{},
 				wantTimeoutMS:   30000,
 				wantMaxResult:   mode.DefaultMaxResultBytes,
 				wantMaxLog:      mode.DefaultMaxLogBytes,
@@ -2148,13 +2148,13 @@ func TestVerify_C10(t *testing.T) {
 				t.Fatalf("%s unmarshal EffectiveConfig: %v (raw=%q)", tc.name, err, out)
 			}
 			if eff.Mode != tc.wantMode ||
-				!reflect.DeepEqual(eff.Presets, tc.wantPresets) ||
+				!reflect.DeepEqual(eff.HostCaps, tc.wantHostCaps) ||
 				eff.TimeoutMS != tc.wantTimeoutMS ||
 				eff.MaxResultBytes != tc.wantMaxResult ||
 				eff.MaxLogBytes != tc.wantMaxLog ||
 				eff.ModelConfigUsed != tc.wantModelConfig {
-				t.Fatalf("%s policy mismatch: got=%+v want(mode=%q presets=%v timeout=%dms res=%d log=%d model=%v)",
-					tc.name, eff, tc.wantMode, tc.wantPresets, tc.wantTimeoutMS, tc.wantMaxResult, tc.wantMaxLog, tc.wantModelConfig)
+				t.Fatalf("%s policy mismatch: got=%+v want(mode=%q host_caps=%v timeout=%dms res=%d log=%d model=%v)",
+					tc.name, eff, tc.wantMode, tc.wantHostCaps, tc.wantTimeoutMS, tc.wantMaxResult, tc.wantMaxLog, tc.wantModelConfig)
 			}
 		}
 	})

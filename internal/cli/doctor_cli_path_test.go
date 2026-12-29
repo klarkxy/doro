@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+
+	"github.com/klarkxy/doro/internal/hostcap"
 )
 
 func TestDoctorIgnoresRelativeCommandShadow(t *testing.T) {
@@ -23,7 +25,7 @@ func TestDoctorIgnoresRelativeCommandShadow(t *testing.T) {
 	}
 	app, _, _ := doctorFixture(t)
 	flags := DefaultCommonFlagsForMode(ModeMCP)
-	flags.Presets = []string{"coding"}
+	flags.HostCaps = hostcap.FullLocal()
 	flags.CLI = []CLIDeclaration{{Command: "shopctl", Description: "format currency"}}
 	for path, expected := range map[string]int{".": 0, "." + string(os.PathListSeparator) + absolute: 1} {
 		t.Setenv("PATH", path)

@@ -45,7 +45,7 @@ func TestPublicCatalogMatchesMCPStartupAndBothVMKinds(t *testing.T) {
 	if err := reg.RegisterPackage("book", map[string]string{"index.js": `throw Error("discovery ran package")`}); err != nil {
 		t.Fatal(err)
 	}
-	outer, err := New(Config{TrustMode: true, Modules: publicCatalogRegistry{reg}, Presets: []string{"private_preset"}, MCPServerNames: []string{"private_service"}})
+	outer, err := New(Config{TrustMode: true, Modules: publicCatalogRegistry{reg}, MCPServerNames: []string{"private_service"}})
 	if err != nil {
 		t.Fatal(err)
 	}

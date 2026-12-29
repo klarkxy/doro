@@ -11,8 +11,8 @@ import (
 func TestExamplesAnalysis(t *testing.T) {
 	// --workdir splits on commas, including those in a host's temp path.
 	const workdir = "sample"
-	generate := []string{"--preset", "coding", "--workdir", workdir, "--confine-workdir", "examples/analysis/generate.js"}
-	summarize := []string{"--preset", "readonly", "--workdir", workdir, "--confine-workdir", "examples/analysis/summarize.js"}
+	generate := []string{"--cap", "fs,exec", "--workdir", workdir, "--confine-workdir", "examples/analysis/generate.js"}
+	summarize := []string{"--cap", "fs:read", "--workdir", workdir, "--confine-workdir", "examples/analysis/summarize.js"}
 	newSample := func(t *testing.T) (exampleWorkspace, string) {
 		t.Helper()
 		ws := newExampleWorkspace(t, "analysis")
@@ -115,7 +115,7 @@ func TestExamplesBatch(t *testing.T) {
 	const script = "examples/automation/batch.js"
 	const timings = "@examples/basic/timings.json"
 	args := func(input string) []string {
-		return []string{"--preset", "coding", "--workdir", ".", "--confine-workdir", "--inputs", input, script}
+		return []string{"--cap", "fs,exec", "--workdir", ".", "--confine-workdir", "--inputs", input, script}
 	}
 	ws.reject(t, 1, "pass the path to doro", args(timings)...)
 	ws.check(t, `[{"limit":15,"count":3},{"limit":"typo","exit":1},{"limit":30,"count":2}]`, append(args(timings), ws.bin)...)

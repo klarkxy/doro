@@ -483,16 +483,25 @@ func TestManager_SecretRedactionSplitAndCascading(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Logs: %v", err)
 	}
-	var combined strings.Builder
+	var combined, stdoutBuf, stderrBuf strings.Builder
 	for _, ch := range logs.Chunks {
 		combined.WriteString(ch.Text)
+		switch ch.Stream {
+		case "stdout":
+			stdoutBuf.WriteString(ch.Text)
+		case "stderr":
+			stderrBuf.WriteString(ch.Text)
+		}
 	}
 	out := combined.String()
-	if strings.Contains(out, synthTok) || strings.Contains(out, synthMask) {
-		t.Fatalf("secret leaked into bgproc logs: %q", out)
+	stdoutOut := stdoutBuf.String()
+	stderrOut := stderrBuf.String()
+	if strings.Contains(out, synthTok) || strings.Contains(out, synthMask) ||
+		strings.Contains(stdoutOut, synthTok) || strings.Contains(stderrOut, synthMask) {
+		t.Fatalf("secret leaked into bgproc logs: combined=%q stdout=%q stderr=%q", out, stdoutOut, stderrOut)
 	}
-	if !strings.Contains(out, "prefix=***") || !strings.Contains(out, "cascade=***") {
-		t.Fatalf("expected redacted markers in logs, got %q", out)
+	if !strings.Contains(stdoutOut, "prefix=***") || !strings.Contains(stderrOut, "cascade=***") {
+		t.Fatalf("expected redacted markers per stream, got stdout=%q stderr=%q combined=%q", stdoutOut, stderrOut, out)
 	}
 
 	// 2. Verify a long registered secret does NOT stall WaitReady on a shorter

@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/approval"
-	"github.com/klarkxy/doro/internal/bgproc"
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/pathguard"
@@ -438,14 +437,6 @@ if (typeof exec.list === "function" && typeof exec.stop === "function") {
 	return err
 }
 
-type mcpTrackerAbsPathResolver interface {
-	AbsPathByID(id string) (string, bool)
-}
-
-type mcpTrackerLastWrittenHasher interface {
-	LastWrittenHashByID(id string) (hash string, deleted bool, ok bool)
-}
-
 // ResumeMetadata implements host.ResumeMetadataProvider so archiving a named
 // MCP session captures TouchedFiles (for on-disk reconciliation), running
 // background process count (terminated at archive time), and unknown-write flags.
@@ -470,64 +461,22 @@ func (v *mcpSessionVM) ResumeMetadata(ctx context.Context) host.ResumeMetadata {
 		return meta
 	}
 
-	// Prefer direct Go access to this VM's bound WindowState so archive
-	// reconciliation uses canonical tracker identities (never conflating
-	// cd()-relative display paths with PrimaryRoot) and exact lastWrittenHash
-	// snapshots recorded at write time without re-hashing live disk.
+	// Prefer direct Go access to this VM's bound WindowState via host's shared
+	// canonical resume-metadata builder so archive reconciliation uses exact
+	// (HasRootIndex, RootIndex, Path, LastWrittenHash) identities matching
+	// host.Manager's vmWindow without duplicating entries or conflating cd()-relative
+	// display paths with PrimaryRoot.
 	if ws := hostcap.WindowStateFromContext(v.hostCtxWrap(context.Background())); ws != nil {
-		if needDiff && ws.Tracker() != nil {
-			tracker := ws.Tracker()
-			absResolver, _ := any(tracker).(mcpTrackerAbsPathResolver)
-			hashResolver, _ := any(tracker).(mcpTrackerLastWrittenHasher)
-			activeCWD := strings.TrimSpace(ws.CWD())
-			if activeCWD == "" {
-				activeCWD = v.initialCWD
-			}
-			changes := tracker.ListChanges()
-			if len(changes) > 0 {
-				meta.TouchedFiles = make([]host.PersistedFileState, 0, len(changes))
-				for _, ch := range changes {
-					var canonicalAbs string
-					if absResolver != nil && ch.ID != "" {
-						if p, ok := absResolver.AbsPathByID(ch.ID); ok && strings.TrimSpace(p) != "" {
-							canonicalAbs = filepath.Clean(p)
-						}
-					}
-					persistedPath := persistedArchivePath(canonicalAbs, ch.Path, activeCWD, v.pathGuard)
-					if persistedPath == "" {
-						continue
-					}
-					lastHash := ""
-					if hashResolver != nil && ch.ID != "" {
-						if h, deleted, ok := hashResolver.LastWrittenHashByID(ch.ID); ok {
-							if !deleted && ch.ChangeType != "deleted" {
-								lastHash = h
-							}
-						}
-					} else if ch.ChangeType != "deleted" && !ch.ExternalDrift {
-						hashTarget := ch.Path
-						hashBase := activeCWD
-						if canonicalAbs != "" {
-							hashTarget = canonicalAbs
-						}
-						if h, hErr := safeHashTouchedFile(hashTarget, hashBase, v.pathGuard); hErr == nil {
-							lastHash = h
-						}
-					}
-					meta.TouchedFiles = append(meta.TouchedFiles, host.PersistedFileState{
-						Path:            persistedPath,
-						LastWrittenHash: lastHash,
-						ChangeType:      ch.ChangeType,
-					})
-				}
-			}
+		var visited []string
+		if strings.TrimSpace(v.initialCWD) != "" {
+			visited = []string{v.initialCWD}
 		}
-		if needBG && ws.BGProc() != nil {
-			for _, info := range ws.BGProc().List() {
-				if info.Status == bgproc.StateRunning {
-					meta.HadRunningBGProcs++
-				}
-			}
+		wsMeta := host.ResumeMetadataFromWindowState(ctx, ws, v.pathGuard, visited)
+		if needDiff {
+			meta.TouchedFiles = wsMeta.TouchedFiles
+		}
+		if needBG {
+			meta.HadRunningBGProcs = wsMeta.HadRunningBGProcs
 		}
 		return meta
 	}

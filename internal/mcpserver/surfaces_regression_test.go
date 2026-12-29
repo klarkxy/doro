@@ -2,6 +2,8 @@ package mcpserver
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
@@ -153,12 +155,19 @@ await fs.write("a.txt", "new-in-sub\n");
 		t.Fatalf("persisted TouchedFiles[0].Path = %q, want %q (must not collapse to root a.txt)", persisted.TouchedFiles[0].Path, "sub/a.txt")
 	}
 
-	// Externally modify sub/a.txt while keeping root a.txt completely untouched.
-	if err := os.WriteFile(filepath.Join(subDir, "a.txt"), []byte("external-edit-in-sub\n"), 0o600); err != nil {
+	// Externally modify root a.txt first: reconcile must NOT falsely flag sub/a.txt!
+	if err := os.WriteFile(filepath.Join(wsDir, "a.txt"), []byte("root-changed-only\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// Now also externally modify sub/a.txt and verify reconcile hashes sub/a.txt (not root a.txt).
+	const extSubContent = "external-edit-in-sub\n"
+	if err := os.WriteFile(filepath.Join(subDir, "a.txt"), []byte(extSubContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wantSubHash := sha256.Sum256([]byte(extSubContent))
+	wantSubHex := hex.EncodeToString(wantSubHash[:])
 
-	// Wake the session (Beat 1) and verify reconcile flags sub/a.txt as externally modified!
+	// Wake the session (Beat 1) and verify reconcile flags sub/a.txt with its exact disk hash!
 	_, wakeOut, err := srv.handleRunCode(ctx, nil, RunCodeInput{
 		Session: "cd-reconcile",
 		Code:    `1 + 1`,
@@ -169,14 +178,12 @@ await fs.write("a.txt", "new-in-sub\n");
 	if wakeOut.Reconcile == nil {
 		t.Fatalf("expected non-nil Reconcile report on wake, got %+v", wakeOut)
 	}
-	foundMod := false
-	for _, p := range wakeOut.Reconcile.ExternallyModified {
-		if filepath.ToSlash(p) == "sub/a.txt" || strings.HasSuffix(filepath.ToSlash(p), "/sub/a.txt") {
-			foundMod = true
-		}
+	if len(wakeOut.Reconcile.ExternallyModified) != 1 || len(wakeOut.Reconcile.Files) != 1 {
+		t.Fatalf("expected 1 externally modified file, got reconcile=%+v", wakeOut.Reconcile)
 	}
-	if !foundMod {
-		t.Fatalf("expected sub/a.txt in ExternallyModified, got reconcile=%+v", wakeOut.Reconcile)
+	if wakeOut.Reconcile.Files[0].CurrentHash != wantSubHex {
+		t.Fatalf("reconcile hashed wrong file: got CurrentHash=%q, want sub/a.txt hash %q (reconcile=%+v)",
+			wakeOut.Reconcile.Files[0].CurrentHash, wantSubHex, wakeOut.Reconcile)
 	}
 }
 

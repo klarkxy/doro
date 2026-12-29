@@ -790,6 +790,24 @@ func TestProcessExitArgumentValidationThrowsTypeError(t *testing.T) {
 	}
 }
 
+func TestPromptSectionHasOtherCapsWithFSReadExec(t *testing.T) {
+	caps := HostCaps{FS: FSRead, Exec: true}.Normalize()
+	sec := PromptSection(caps, PromptContext{
+		WorkDir:             "/repo",
+		GlobalsBootstrapped: true,
+		HasOtherCaps:        true,
+	})
+	for _, want := range []string{
+		"PathGuard",
+		"OS sandbox",
+		"other mounted modules/MCP tools below may also have side effects",
+	} {
+		if !strings.Contains(sec, want) {
+			t.Fatalf("PromptSection(fs:read,exec, HasOtherCaps=true) missing %q:\n%s", want, sec)
+		}
+	}
+}
+
 func checkJS(t *testing.T, sess *mode.Session, code string, want any) {
 	t.Helper()
 	res, err := sess.Submit(t.Context(), mode.Request{Code: code})

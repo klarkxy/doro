@@ -750,7 +750,7 @@ func buildAgentSystemPrompt(eff EffectiveConfig, extra string) string {
 		sections = append(sections, "Mounted capabilities: none (pure in-window JavaScript only; no host filesystem, command, environment, or MCP modules are mounted). If the user asks to read/edit files, run commands, or inspect host environment variables, explain that those host capabilities are not enabled in this window and tell them to rerun with the needed `--cap` flag (for example `--cap fs:read`, `--cap fs`, `--cap exec`, `--cap fs,exec`, or `--cap env`).")
 	} else {
 		if caps.IsEmpty() && eff.Mode == ModePrompt {
-			capParts = append([]string{"Built-in host capabilities: none (no local filesystem, command, or environment modules are mounted; if the user asks for local file, command, or host env access, explain that it is not enabled and suggest rerunning with `--cap fs:read`, `--cap fs,exec`, or `--cap env`)."}, capParts...)
+			capParts = append([]string{"Built-in host capabilities: none (no local filesystem, command, or environment modules are mounted; unless an already-mounted MCP or custom module below can handle the request, explain that local file, command, or host env access is not enabled and suggest rerunning with `--cap fs:read`, `--cap fs,exec`, or `--cap env`)."}, capParts...)
 		}
 		sections = append(sections, strings.Join(capParts, "\n"))
 	}

@@ -61,9 +61,17 @@ func PromptSection(caps HostCaps, ctx PromptContext) string {
 		}
 		sb.WriteString(fmt.Sprintf("Host capabilities [%s] (%s; %s; %s):\n", strings.Join(caps.Names(), ", "), boundary, accessHint, wsScope))
 	case caps.FS == FSRead && caps.Exec:
-		sb.WriteString(fmt.Sprintf("Host capabilities [%s] (fs API is inspection-only via PathGuard, while exec runs local host subprocesses without an OS sandbox and may modify files; %s; %s):\n", strings.Join(caps.Names(), ", "), accessHint, wsScope))
+		extra := ""
+		if ctx.HasOtherCaps {
+			extra = "; other mounted modules/MCP tools below may also have side effects"
+		}
+		sb.WriteString(fmt.Sprintf("Host capabilities [%s] (fs API is inspection-only via PathGuard, while exec runs local host subprocesses without an OS sandbox and may modify files%s; %s; %s):\n", strings.Join(caps.Names(), ", "), extra, accessHint, wsScope))
 	case caps.FS == FSRead && caps.Env:
-		sb.WriteString(fmt.Sprintf("Host capabilities [%s] (fs API is inspection-only via PathGuard, not an OS sandbox, plus host process.env access; %s; %s):\n", strings.Join(caps.Names(), ", "), accessHint, wsScope))
+		extra := ""
+		if ctx.HasOtherCaps {
+			extra = "; other mounted modules/MCP tools below may also have side effects"
+		}
+		sb.WriteString(fmt.Sprintf("Host capabilities [%s] (fs API is inspection-only via PathGuard, not an OS sandbox, plus host process.env access%s; %s; %s):\n", strings.Join(caps.Names(), ", "), extra, accessHint, wsScope))
 	default:
 		sb.WriteString(fmt.Sprintf("Host capabilities [%s] (%s; %s):\n", strings.Join(caps.Names(), ", "), accessHint, wsScope))
 	}

@@ -240,7 +240,11 @@ func (r *BuildResult) PrependCleanup(fn func() error) {
 	r.closeMu.Unlock()
 }
 
-// RefreshModules recomputes BuildResult.Modules from Static.ListNative().
+// RefreshModules recomputes BuildResult.Modules from Static.ListNative() and
+// prunes module-level unavailable/misuse markers for any module externally
+// mounted (for example a local --modules-dir process.js or ExtraNativeModules
+// "process") while preserving member-level hints (such as process.env when
+// built-in process is mounted in run mode without env).
 func (r *BuildResult) RefreshModules() {
 	if r == nil {
 		return
@@ -254,6 +258,20 @@ func (r *BuildResult) RefreshModules() {
 		mods = []string{}
 	}
 	r.Modules = mods
+
+	if !r.Caps.HasProcess(r.RunMode) {
+		externalProcess := slices.Contains(mods, "process") ||
+			slices.Contains(r.Static.ListSourcePackages(), "process") ||
+			r.Static.CanResolvePackage("process")
+		if externalProcess {
+			r.UnavailableCapabilities = slices.DeleteFunc(slices.Clone(r.UnavailableCapabilities), func(u mode.UnavailableCapability) bool {
+				return u.Name == "process" || strings.HasPrefix(u.Name, "process.")
+			})
+			r.MisuseHints = slices.DeleteFunc(slices.Clone(r.MisuseHints), func(h mode.MisuseHint) bool {
+				return h.Module == "process"
+			})
+		}
+	}
 }
 
 // ApplyModeOptions populates opts.Modules and appends BuildResult's MisuseHints
@@ -356,7 +374,7 @@ func Build(ctx context.Context, caps HostCaps, opts ApplyOptions, sourceLoader m
 				fsDesc = "filesystem read/write/edit/list/grep/glob/stat/remove with sensitive-path guardrails"
 			case caps.Exec:
 				fsExports = ws.readOnlyFSModule()
-				fsDesc = "filesystem inspection API (read, list, grep, glob, stat; PathGuard restricts fs only while exec subprocesses have no OS sandbox and may modify host files)"
+				fsDesc = "filesystem inspection API (read, list, grep, glob, stat; PathGuard restricts fs APIs and exec cwd checks, while launched exec subprocesses have no OS sandbox and may modify host files)"
 			default:
 				fsExports = ws.readOnlyFSModule()
 				fsDesc = "filesystem inspection (read, list, grep, glob, stat) with PathGuard sensitive-path guardrails (interface restriction, not an OS sandbox)"

@@ -546,9 +546,12 @@ func TestDollarAndExecEnvOverrideValidationSecretsAndNestingGuard(t *testing.T) 
 func TestSharedRegistryWithWindowStateCombinesSecretsWithoutMutation(t *testing.T) {
 	wsDir := t.TempDir()
 	helperExe := parityHelperExe(t)
+	// Use literals without provider token prefixes (e.g. "sk-") so Window B's own
+	// #412 value-based SeedFromEnv heuristic does not auto-classify WIN_A_TAG as a
+	// dev secret; this keeps the test focused strictly on shared-registry isolation.
 	const (
-		configSecret = "sk-shared-config-only-secret-404"
-		winASecret   = "sk-window-a-private-secret-404"
+		configSecret = "shared-config-only-secret-404"
+		winASecret   = "win-a-private-secret-404"
 	)
 
 	if err := os.WriteFile(filepath.Join(wsDir, "secrets.txt"), []byte("cfg="+configSecret+" winA="+winASecret+"\n"), 0o600); err != nil {
@@ -969,11 +972,11 @@ func TestPR404Round2MargoHardening(t *testing.T) {
 	// 5. ecf2146d83ba: Secrets registered dynamically onto shared WindowState while a command
 	//    is running are redacted in both live OnExecOutput and final captured stdout.
 	t.Run("dynamic_secret_registered_mid_command_redacts_live_and_final_output", func(t *testing.T) {
-		// Isolate host process env from any pre-existing protected model credentials
-		// (matching case-insensitively on both Unix and Windows, e.g. openai_api_key)
+		// Isolate host process env from any pre-existing protected model or dev credentials
+		// (matching case-insensitively on both Unix and Windows, e.g. openai_api_key, GITHUB_TOKEN)
 		// so stream redaction does not hold back the 6-byte "READY\n" handshake.
 		for _, entry := range os.Environ() {
-			if k, _, ok := strings.Cut(entry, "="); ok && secrets.IsSecretEnvVar(k) {
+			if k, v, ok := strings.Cut(entry, "="); ok && (secrets.IsSecretEnvVar(k) || secrets.ClassifyEnvVar(k, v, nil) != secrets.ClassNone) {
 				t.Setenv(k, "")
 			}
 		}

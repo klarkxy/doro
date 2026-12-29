@@ -123,7 +123,14 @@ func TestStreamingRedactionMatchesBatch(t *testing.T) {
 		{strings.Repeat("A", 63) + "😀", []string{"AAAAAAAA", "AAAAAAAAA"}},
 	} {
 		scrub := secrets.NewSecretScrubber(tc.values...)
-		want := scrub.Redact(tc.input)
+		batchBuf := &limitedBuffer{limit: 1024}
+		_, _ = batchBuf.Write([]byte(tc.input))
+		want, _ := finalizeExecStream(batchBuf, 1024, scrub, false)
+		for _, v := range tc.values {
+			if strings.Contains(want, v) {
+				t.Errorf("batch finalizeExecStream leaked %q in %q", v, want)
+			}
+		}
 		for i := 1; i < len(tc.input); i++ {
 			var live strings.Builder
 			w := newRedactingStreamWriter("stdout", 1024, scrub, func(_ string, chunk string) {

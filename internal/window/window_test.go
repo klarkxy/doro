@@ -925,8 +925,8 @@ func TestAskCycleRejectionSecretUnsupportedAndFrozenGlobals(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Submit secret ask: %v", err)
 	}
-	if !strings.Contains(secOut.(string), "secret handles") {
-		t.Fatalf("expected ErrSecretUnsupported message, got: %v", secOut)
+	if !strings.Contains(secOut.(string), "protected secret input is unavailable") {
+		t.Fatalf("expected ErrSecretInputUnavailable message, got: %v", secOut)
 	}
 	if len(emittedAskEvents) != 0 {
 		t.Fatalf("rejected secret ask must not emit prompt event, got: %+v", emittedAskEvents)

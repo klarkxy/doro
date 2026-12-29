@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,10 +14,13 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/catalog"
 	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/hostcap"
@@ -24,6 +28,7 @@ import (
 	"github.com/klarkxy/doro/internal/mcpbridge"
 	"github.com/klarkxy/doro/internal/mcpserver"
 	"github.com/klarkxy/doro/internal/secrets"
+	"github.com/klarkxy/doro/internal/tui"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -105,6 +110,10 @@ type App struct {
 
 	// PermissionDecider optionally overrides tool approval in `doro` / `doro -p`.
 	PermissionDecider agent.PermissionDecider
+
+	// ActionDecider optionally handles dispatch-time per-action confirmation
+	// prompts (#411) when --approval is mutating/all or --confirm is set.
+	ActionDecider approval.Decider
 
 	// AgentInterrupt optionally supplies a deterministic Ctrl+C interrupt channel
 	// for `doro` / `doro -p` (used in tests). When nil, os.Interrupt is wired.
@@ -206,6 +215,128 @@ func (a *App) workDir() string {
 	return wd
 }
 
+func (a *App) approvalEngineForFlags(common CommonFlags, secretValues []string) *approval.Engine {
+	mode := common.ApprovalMode
+	if mode == "" || mode == approval.ModeYOLO {
+		return nil
+	}
+	return &approval.Engine{
+		Mode:     mode,
+		Decider:  a.ActionDecider,
+		Redactor: a.buildSecretScrubberForFlags(common, secretValues...),
+	}
+}
+
+type cliPromptActionDecider struct {
+	mu          sync.Mutex
+	app         *App
+	forcePrompt bool
+	redactor    atomic.Pointer[secrets.SecretScrubber]
+	reader      *bufio.Reader
+}
+
+func (d *cliPromptActionDecider) setRedactor(r *secrets.SecretScrubber) {
+	if d == nil {
+		return
+	}
+	d.redactor.Store(r)
+}
+
+func (d *cliPromptActionDecider) DecideAction(ctx context.Context, act approval.Action) (approval.Reply, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return approval.Reply{Decision: approval.DenyOnce, Reason: "canceled"}, err
+		}
+	}
+	in := d.app.stdin()
+	out := d.app.stderr()
+	if !d.forcePrompt && !tui.IsInteractiveIO(in, out) {
+		return approval.Reply{
+			Decision: approval.DenyOnce,
+			Reason:   "non-interactive terminal cannot prompt for action approval",
+		}, approval.ErrNoChannel
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if d.reader == nil {
+		d.reader = bufio.NewReader(in)
+	}
+	redactor := d.redactor.Load()
+	redact := func(s string) string {
+		if redactor != nil {
+			return redactor.RedactOverlapping(s)
+		}
+		return s
+	}
+	target := redact(strings.TrimSpace(act.Target))
+	detail := redact(strings.TrimSpace(act.Detail))
+	secretSuffix := ""
+	if len(act.SecretEnvNames) > 0 {
+		names := make([]string, 0, len(act.SecretEnvNames))
+		for _, n := range act.SecretEnvNames {
+			names = append(names, redact(n))
+		}
+		secretSuffix = fmt.Sprintf(" [secretEnv: %s]", strings.Join(names, ", "))
+	}
+	if detail != "" {
+		fmt.Fprintf(out, "Approve %s %q (%s)%s? [y/N]: ", act.Kind, target, detail, secretSuffix)
+	} else {
+		fmt.Fprintf(out, "Approve %s %q%s? [y/N]: ", act.Kind, target, secretSuffix)
+	}
+
+	type readRes struct {
+		line string
+		err  error
+	}
+	ch := make(chan readRes, 1)
+	go func() {
+		line, err := d.reader.ReadString('\n')
+		ch <- readRes{line: line, err: err}
+	}()
+
+	var res readRes
+	if ctx != nil {
+		select {
+		case <-ctx.Done():
+			return approval.Reply{Decision: approval.DenyOnce, Reason: "canceled"}, ctx.Err()
+		case res = <-ch:
+		}
+	} else {
+		res = <-ch
+	}
+	if res.err != nil && strings.TrimSpace(res.line) == "" {
+		return approval.Reply{Decision: approval.DenyOnce, Reason: "no confirmation input"}, approval.ErrNoChannel
+	}
+
+	switch strings.ToLower(strings.TrimSpace(res.line)) {
+	case "y", "yes":
+		return approval.Reply{Decision: approval.AllowOnce}, nil
+	default:
+		return approval.Reply{Decision: approval.DenyOnce, Reason: "denied by user"}, nil
+	}
+}
+
+func (a *App) interactiveActionDecider(forcePrompt bool, redactor *secrets.SecretScrubber) approval.Decider {
+	d := &cliPromptActionDecider{
+		app:         a,
+		forcePrompt: forcePrompt,
+	}
+	d.setRedactor(redactor)
+	return d
+}
+
+func applyInteractiveActionDecider(ao *hostcap.ApplyOptions, decider approval.Decider) {
+	if ao == nil || ao.Approval == nil || ao.Approval.Decider != nil || decider == nil {
+		return
+	}
+	if pd, ok := decider.(*cliPromptActionDecider); ok && ao.Approval.Redactor != nil {
+		pd.setRedactor(ao.Approval.Redactor)
+	}
+	ao.Approval.Decider = decider
+}
+
 func (a *App) applyOptionsForFlags(common CommonFlags, secretValues []string) hostcap.ApplyOptions {
 	dirs := common.EffectiveWorkDirs(a.workDir())
 	primary := ""
@@ -213,13 +344,15 @@ func (a *App) applyOptionsForFlags(common CommonFlags, secretValues []string) ho
 		primary = dirs[0]
 	}
 	return hostcap.ApplyOptions{
-		WorkDir:        primary,
-		WorkDirs:       dirs,
-		ConfineWorkDir: common.ConfineWorkDir,
-		PathGuard:      common.Guardrails,
-		SecretValues:   secretValues,
-		TrustMode:      common.TrustMode,
-		ChildEnv:       ChildEnv,
+		WorkDir:            primary,
+		WorkDirs:           dirs,
+		ConfineWorkDir:     common.ConfineWorkDir,
+		PathGuard:          common.Guardrails,
+		SecretValues:       secretValues,
+		ExtraSecretEnvVars: append([]string(nil), common.ExtraSecretEnvVars...),
+		Approval:           a.approvalEngineForFlags(common, secretValues),
+		TrustMode:          common.TrustMode,
+		ChildEnv:           ChildEnv,
 	}
 }
 
@@ -292,6 +425,8 @@ func (a *App) printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  --modules-dir <dir>     Mount a local directory as read-only virtual CommonJS modules")
 	fmt.Fprintln(w, "  --mcp-server <n>=<url>  Mount a downstream MCP server as require(\"mcp\") / require(\"mcp/<n>\")")
 	fmt.Fprintln(w, "  --trust-mode            Trusted in-process JS execution (default true / YOLO in v0.1; --trust-mode=false to refuse)")
+	fmt.Fprintln(w, "  --approval <mode>       Per-action dispatch approval mode: yolo | mutating | all | readonly (default: yolo)")
+	fmt.Fprintln(w, "  --secret-env <VAR>      Hide additional env var from process.env into per-window Vault (repeatable)")
 	fmt.Fprintln(w, "  --show-config           Print effective configuration as JSON and exit")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Agent flags (doro / doro -p):")
@@ -431,6 +566,10 @@ func (a *App) runAgent(args []string) int {
 
 	if err := common.Validate(m); err != nil {
 		return failConfig("%v", err)
+	}
+	if confirmFlag && !common.ApprovalModeSet && (m == ModePrompt || a.ActionDecider != nil) {
+		common.ApprovalMode = approval.ModeMutating
+		common.ApprovalModeSet = true
 	}
 
 	if maxTokens < 0 {
@@ -648,13 +787,19 @@ func (a *App) runAgent(args []string) int {
 		}
 		// Build once and hand ownership to runInteractiveWindow for VM generation 1,
 		// avoiding double preset/MCP-server initialization on startup.
-		initialBuild, err := a.buildModules(ctx, common, secretValues...)
+		var interactiveDecider approval.Decider
+		if a.ActionDecider == nil && a.Frontend == nil && common.ApprovalMode != "" && common.ApprovalMode != approval.ModeYOLO {
+			interactiveDecider = a.interactiveActionDecider(a.AgentPrompt, nil)
+		}
+		initialBuild, _, err := a.buildModulesAndMount(ctx, common, func(ao *hostcap.ApplyOptions) {
+			applyInteractiveActionDecider(ao, interactiveDecider)
+		}, secretValues...)
 		if err != nil {
 			fmt.Fprintf(a.stderr(), "doro: %v\n", err)
 			return 1
 		}
 		eff := a.assembleEffectiveConfig(m, common, resolvedCaps, initialBuild.Modules)
-		eff.taskIndex = catalog.CapabilitySummaryWithBudget(initialBuild.Registry, a.buildSecretScrubber(secretValues...).Redact, eff.MaxSummaryBytes)
+		eff.taskIndex = catalog.CapabilitySummaryWithBudget(initialBuild.Registry, a.buildSecretScrubberForFlags(common, secretValues...).RedactOverlapping, eff.MaxSummaryBytes)
 		if eff.WorkDir == "" {
 			eff.WorkDir = effectiveWD
 		}
@@ -675,6 +820,7 @@ func (a *App) runAgent(args []string) int {
 			MaxTotalTokens: maxTokensBudget,
 			ToolTimeout:    common.Timeout,
 			ForcePrompt:    a.AgentPrompt,
+			ActionDecider:  interactiveDecider,
 			InterruptCh:    interruptCh,
 			DebugRecorder:  debugRec,
 			InitialBuild:   initialBuild,
@@ -693,7 +839,7 @@ func (a *App) runAgent(args []string) int {
 	defer buildRes.Close()
 
 	eff := a.assembleEffectiveConfig(m, common, resolvedCaps, buildRes.Modules)
-	eff.taskIndex = catalog.CapabilitySummaryWithBudget(buildRes.Registry, a.buildSecretScrubber(secretValues...).Redact, eff.MaxSummaryBytes)
+	eff.taskIndex = catalog.CapabilitySummaryWithBudget(buildRes.Registry, a.buildSecretScrubberForFlags(common, secretValues...).RedactOverlapping, eff.MaxSummaryBytes)
 	if eff.WorkDir == "" {
 		eff.WorkDir = effectiveWD
 	}
@@ -1037,7 +1183,14 @@ func (a *App) runREPL(args []string) int {
 		return 2
 	}
 
-	buildRes, err := a.buildModules(ctx, common)
+	var interactiveDecider approval.Decider
+	if !common.JSONOutput && a.REPLHandler == nil && a.ActionDecider == nil && a.Frontend == nil &&
+		common.ApprovalMode != "" && common.ApprovalMode != approval.ModeYOLO {
+		interactiveDecider = a.interactiveActionDecider(a.REPLPrompt, nil)
+	}
+	buildRes, _, err := a.buildModulesAndMount(ctx, common, func(ao *hostcap.ApplyOptions) {
+		applyInteractiveActionDecider(ao, interactiveDecider)
+	})
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "repl: %v\n", err)
 		if errors.Is(err, ErrTrustModeRequired) {
@@ -1075,6 +1228,7 @@ func (a *App) runREPL(args []string) int {
 			Effective:     eff,
 			HasModel:      false,
 			ForcePrompt:   a.REPLPrompt,
+			ActionDecider: interactiveDecider,
 			InterruptCh:   interruptCh,
 			DebugRecorder: debugRec,
 			InitialBuild:  buildRes,
@@ -1297,7 +1451,7 @@ func (a *App) runMCP(args []string) int {
 		MaxLogBytes:             common.MaxLogBytes,
 		MaxSummaryBytes:         common.MaxSummaryBytes,
 		InputLimits:             mode.InputLimits{MaxBytes: defaultCLIInputMaxBytes, MaxDepth: defaultCLIInputMaxDepth},
-		Secrets:                 a.buildSecretScrubber(),
+		Secrets:                 a.buildSecretScrubberForFlags(common),
 		DebugRecorder:           debugRec,
 	})
 	if err != nil {
@@ -1362,16 +1516,21 @@ func (a *App) buildModulesAndMount(ctx context.Context, common CommonFlags, hook
 	}
 
 	if len(common.CLI) > 0 {
-		if err := addCLIMetadata(res.Static, common, a.buildSecretScrubber(secretValues...)); err != nil {
+		if err := addCLIMetadata(res.Static, common, a.buildSecretScrubberForFlags(common, secretValues...)); err != nil {
 			_ = res.Close()
 			return nil, nil, err
 		}
 	}
 	if len(mcpSpecs) > 0 {
-		scrubber := secrets.NewSecretScrubberFromEnv(os.Environ(), secretValues...)
+		scrubber := a.buildSecretScrubberForFlags(common, secretValues...)
+		extraSecretVars := append([]string(nil), common.ExtraSecretEnvVars...)
+		mcpChildEnv := func(base []string) []string {
+			return ChildEnv(secrets.CleanSubprocessEnv(base, scrubber, extraSecretVars))
+		}
 		bridge, err := mcpbridge.ConnectMCPBridgeWithOptions(ctx, mcpSpecs, mcpbridge.MCPBridgeOptions{
-			ChildEnv: ChildEnv,
+			ChildEnv: mcpChildEnv,
 			Secrets:  scrubber,
+			Approval: applyOpts.Approval,
 		})
 		if err != nil {
 			_ = res.Close()
@@ -1502,10 +1661,39 @@ const (
 
 func (a *App) buildSecretScrubber(secretValues ...string) *secrets.SecretScrubber {
 	scrubber := secrets.NewSecretScrubberFromEnv(os.Environ(), secretValues...)
+	for _, val := range secretValues {
+		scrubber.RegisterValue(val)
+	}
 	if a != nil && a.Getenv != nil {
 		for _, k := range secrets.DefaultSecretEnvVars {
 			if v := a.Getenv(k); v != "" {
-				scrubber.AddValue(v)
+				scrubber.RegisterValue(v)
+			}
+		}
+	}
+	return scrubber
+}
+
+// buildSecretScrubberForFlags builds a scrubber populated with reserved model
+// keys, explicit secretValues, detected developer secrets, and --secret-env
+// variables (without mutating any shared global scrubber).
+func (a *App) buildSecretScrubberForFlags(common CommonFlags, secretValues ...string) *secrets.SecretScrubber {
+	scrubber := a.buildSecretScrubber(secretValues...)
+	for _, entry := range os.Environ() {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok || v == "" {
+			continue
+		}
+		if secrets.ClassifyEnvVar(k, v, common.ExtraSecretEnvVars) != secrets.ClassNone {
+			scrubber.RegisterValue(v)
+		}
+	}
+	if a != nil && a.Getenv != nil {
+		for _, k := range common.ExtraSecretEnvVars {
+			if name := strings.TrimSpace(k); name != "" {
+				if v := a.Getenv(name); v != "" {
+					scrubber.RegisterValue(v)
+				}
 			}
 		}
 	}
@@ -1513,7 +1701,15 @@ func (a *App) buildSecretScrubber(secretValues ...string) *secrets.SecretScrubbe
 }
 
 func (a *App) buildModeOptions(common CommonFlags, buildRes *hostcap.BuildResult, secretValues ...string) mode.Options {
-	scrubber := a.buildSecretScrubber(secretValues...)
+	baseScrubber := a.buildSecretScrubberForFlags(common, secretValues...)
+	scrubber := baseScrubber
+	if buildRes != nil && buildRes.WindowState != nil {
+		if vault := buildRes.WindowState.Vault(); vault != nil && vault.Scrubber() != nil {
+			winScrubber := vault.Scrubber()
+			winScrubber.CopyFrom(baseScrubber)
+			scrubber = winScrubber
+		}
+	}
 	opts := mode.Options{
 		InputLimits:           mode.InputLimits{MaxBytes: defaultCLIInputMaxBytes, MaxDepth: defaultCLIInputMaxDepth},
 		MaxResultBytes:        common.MaxResultBytes,

@@ -12,8 +12,14 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/hostcap"
+	"github.com/klarkxy/doro/internal/pathguard"
+	"github.com/klarkxy/doro/internal/projectctx"
+	"github.com/klarkxy/doro/internal/receipts"
+	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -56,9 +62,19 @@ type Config struct {
 
 	// Read-only metadata surfaced by `session.status()`.
 	WorkDir           string
+	WorkDirs          []string
+	ConfineWorkDir    bool
 	HostCaps          []string
 	RegisteredModules []string
 	TrustMode         bool
+
+	// Optional Wave 2B runtime hooks (all zero-value safe for existing callers).
+	PathGuard         *pathguard.PathGuard
+	WindowState       *hostcap.WindowState
+	Approval          *approval.Engine
+	ProjectContext    *projectctx.Context
+	SecretAsker       func(ctx context.Context, req UserAskRequest) (string, error)
+	SupportsSecretAsk bool
 
 	// HostBridge and HostSessionControl attach the Window directly to a host.Manager
 	// logical session so Window and host.Manager execute on the exact same *mode.Session.
@@ -111,6 +127,17 @@ type Window struct {
 	submitSeq     atomic.Uint64
 	viewSeq       atomic.Uint64
 
+	projMu            sync.RWMutex
+	projectCtx        *projectctx.Context
+	projectDir        string
+	visitedCWDs       []string
+	guardMu           sync.Mutex
+	lazyGuard         *pathguard.PathGuard
+	vaultMu           sync.Mutex
+	fallbackVault     *secrets.Vault
+	unknownReceiptMu  sync.RWMutex
+	hadUnknownReceipt bool
+
 	activeMu            sync.RWMutex
 	activeEmit          func(console.WindowEvent) error
 	activeCancel        context.CancelFunc
@@ -159,6 +186,7 @@ func New(cfg Config) (*Window, error) {
 		record:       NewPublicRecord(renderer),
 		vmGeneration: 1,
 	}
+	w.initProjectContext()
 	w.user = &UserParticipant{
 		win:   w,
 		name:  humanActor,
@@ -300,6 +328,26 @@ func (w *Window) bootstrapSession(sess *mode.Session) error {
       if (res && typeof res === "object") {
         if (res["` + askSentinelUndefined + `"] === true) {
           return undefined;
+        }
+        if (res["` + askSentinelSecretHandle + `"] === true && typeof res.id === "string") {
+          const handle = {
+            __doro_secret: true,
+            id: res.id,
+            label: typeof res.label === "string" ? res.label : ""
+          };
+          Object.defineProperty(handle, "toString", {
+            value: function toString() { return "[REDACTED_SECRET]"; },
+            enumerable: false, writable: false, configurable: false
+          });
+          Object.defineProperty(handle, "valueOf", {
+            value: function valueOf() { return "[REDACTED_SECRET]"; },
+            enumerable: false, writable: false, configurable: false
+          });
+          Object.defineProperty(handle, "toJSON", {
+            value: function toJSON() { return "[REDACTED_SECRET]"; },
+            enumerable: false, writable: false, configurable: false
+          });
+          return Object.freeze(handle);
         }
         if (typeof res["` + askSentinelTurnVar + `"] === "string") {
           return globalThis[res["` + askSentinelTurnVar + `"]];
@@ -506,6 +554,13 @@ func (w *Window) Close() error {
 	sess := w.sess
 	w.sess = nil
 	w.mu.Unlock()
+	w.vaultMu.Lock()
+	fv := w.fallbackVault
+	w.fallbackVault = nil
+	w.vaultMu.Unlock()
+	if fv != nil {
+		fv.Close()
+	}
 	if w.cfg.HostBridge != nil {
 		return w.cfg.HostBridge.CloseCurrentVMFor(w)
 	}
@@ -814,7 +869,9 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 	}
 
 	turnSeq := w.record.NextSeq()
-	res, runErr := w.submitRoot(ctx, sess, mode.Request{
+	runCtx := w.withTurnActionApproval(ctx, actor, 0, nil)
+	runCtx, rCol, ownedReceipts := w.startTurnReceipts(runCtx)
+	res, runErr := w.submitRoot(runCtx, sess, mode.Request{
 		MinTurnSeq: turnSeq,
 		Actor:      actor,
 		Code:       req.Code,
@@ -823,6 +880,15 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 	})
 	if res.ExitRequested {
 		w.recordExitRequest(res.ExitCode)
+	}
+	var turnReceipts *receipts.TurnSummary
+	if ownedReceipts && rCol != nil {
+		canceledOrTimedOut := runCtx.Err() != nil || res.Status == mode.StatusCanceled || res.Status == mode.StatusTimeout || res.Status == mode.StatusInterrupted
+		sum := rCol.Finalize(canceledOrTimedOut)
+		if sum.Total > 0 {
+			turnReceipts = &sum
+			w.markUnknownReceipt(sum.HasUnknownWrite)
+		}
 	}
 
 	out := agent.ExecResult{
@@ -843,6 +909,7 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 		BackgroundLogsTruncated: res.BackgroundLogsTruncated,
 		BackgroundLogsDropped:   res.BackgroundLogsDropped,
 		BackgroundWarnings:      agent.BackgroundWarningsFrom(res),
+		Receipts:                cloneTurnSummary(turnReceipts),
 		StatePartial:            res.StatePartial,
 		SessionClosed:           res.SessionClosed || sess.Closed(),
 	}
@@ -905,6 +972,7 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 		LogsDropped:    res.LogsDropped,
 		Error:          out.Error,
 		ErrorMessage:   errMsg,
+		Receipts:       turnReceipts,
 	})
 	out.BackgroundWarnings = w.record.toolWarnings(turnSeq)
 

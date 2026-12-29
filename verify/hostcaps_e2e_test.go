@@ -333,9 +333,9 @@ return {
 			gotFSKeys := toStringSlice(t, res["fsKeys"])
 			var wantFSKeys []string
 			if tc.hasFSWrite {
-				wantFSKeys = []string{"edit", "glob", "grep", "list", "read", "remove", "stat", "write"}
+				wantFSKeys = []string{"diff", "edit", "glob", "grep", "list", "read", "remove", "stat", "write"}
 			} else if tc.hasFS {
-				wantFSKeys = []string{"glob", "grep", "list", "read", "stat"}
+				wantFSKeys = []string{"diff", "glob", "grep", "list", "read", "stat"}
 			}
 			if !slices.Equal(gotFSKeys, wantFSKeys) {
 				t.Fatalf("fs exports = %v, want %v", gotFSKeys, wantFSKeys)
@@ -646,17 +646,18 @@ console.log("LIVE_AFTER_" + release);
 		defer cancel()
 		ws := t.TempDir()
 
-		// Child script prints its CONC_TOKEN and CONC_UNSET presence using doro run --cap env.
+		// Child script prints its CONC_MARKER and CONC_DROP presence using doro run --cap env.
+		// Avoid *_TOKEN naming so #412 dev-credential classification does not treat the test fixture as a secret.
 		childScript := filepath.Join(ws, "echo_env.js")
 		if err := os.WriteFile(childScript, []byte(`
-({ token: process.env.CONC_TOKEN ?? null, cleared: !("CONC_DROP" in process.env) })
+({ token: process.env.CONC_MARKER ?? null, cleared: !("CONC_DROP" in process.env) })
 `), 0o600); err != nil {
 			t.Fatal(err)
 		}
 
 		parentScript := filepath.Join(ws, "parent_conc.js")
 		if err := os.WriteFile(parentScript, []byte(`
-process.env.CONC_TOKEN = "baseline";
+process.env.CONC_MARKER = "baseline";
 process.env.CONC_DROP = "keep-in-parent";
 const bin = inputs.bin;
 const child = inputs.child;
@@ -666,7 +667,7 @@ for (let i = 0; i < 4; i++) {
   const expected = "dollar-" + i;
   jobs.push((async () => {
     const out = await $`+"`${bin} run --cap env --json ${child}`"+`
-      .env({ CONC_TOKEN: expected, CONC_DROP: null })
+      .env({ CONC_MARKER: expected, CONC_DROP: null })
       .json();
     return { kind: "dollar", expected, got: out.result };
   })());
@@ -675,7 +676,7 @@ for (let i = 0; i < 4; i++) {
   const expected = "exec-" + i;
   jobs.push((async () => {
     const res = await exec.run(bin, ["run", "--cap", "env", "--json", child], {
-      env: { CONC_TOKEN: expected, CONC_DROP: null },
+      env: { CONC_MARKER: expected, CONC_DROP: null },
     });
     const parsed = JSON.parse(res.stdout);
     return { kind: "exec", expected, got: parsed.result };
@@ -684,7 +685,7 @@ for (let i = 0; i < 4; i++) {
 const results = await Promise.all(jobs);
 return {
   results,
-  parentToken: process.env.CONC_TOKEN,
+  parentToken: process.env.CONC_MARKER,
   parentDrop: process.env.CONC_DROP,
 };
 `), 0o600); err != nil {

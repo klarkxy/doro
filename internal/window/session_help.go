@@ -52,6 +52,10 @@ Example: session.reset()`
 Example: session.close()`
 	case "archive", "restore":
 		return host.SessionHelp(member)
+	case "undo":
+		return "await session.undo(path?) -> UndoResult | {undone, conflicts}",
+			`Revert current-task file modifications for one path or all tracked files. Refuses to overwrite files modified externally after doro's edit.
+Example: await session.undo("src/app.ts")`
 	}
 	return "", ""
 }

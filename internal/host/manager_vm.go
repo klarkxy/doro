@@ -3,6 +3,10 @@ package host
 import (
 	"context"
 	"errors"
+	"sync"
+
+	"github.com/klarkxy/doro/internal/hostcap"
+	"github.com/klarkxy/doro/mode"
 )
 
 func (m *Manager) createManagedVM(ctx context.Context, spec VMSpec) (*managedVM, error) {
@@ -28,6 +32,42 @@ func (m *Manager) createManagedVM(ctx context.Context, spec VMSpec) (*managedVM,
 	factoryCtx, cancelFactory := m.deriveRunContext(ctx)
 	defer cancelFactory()
 
+	var (
+		boundMu    sync.Mutex
+		boundCtxs  []func(context.Context) context.Context
+		origBound  = spec.onWindowBound
+		boundClose func() error
+	)
+	spec.onWindowBound = func(ws *hostcap.WindowState, reg mode.ModuleRegistry, bindCtx func(context.Context) context.Context) {
+		if bindCtx != nil {
+			boundMu.Lock()
+			boundCtxs = append(boundCtxs, bindCtx)
+			boundMu.Unlock()
+		}
+		if origBound != nil {
+			origBound(ws, reg, bindCtx)
+		}
+	}
+	closeBoundWindows := func() error {
+		boundMu.Lock()
+		ctxs := boundCtxs
+		boundMu.Unlock()
+		var errs []error
+		for _, bindCtx := range ctxs {
+			if err := hostcap.CloseBoundWindow(bindCtx(context.Background())); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		return errors.Join(errs...)
+	}
+
+	ok := false
+	defer func() {
+		if !ok {
+			_ = closeBoundWindows()
+		}
+	}()
+
 	raw, err := m.vmFactory(factoryCtx, spec)
 	if err != nil {
 		return nil, err
@@ -35,14 +75,23 @@ func (m *Manager) createManagedVM(ctx context.Context, spec VMSpec) (*managedVM,
 	if raw == nil {
 		return nil, errors.New("VMFactory returned nil VM without error")
 	}
-	return newManagedVM(raw), nil
+	boundMu.Lock()
+	hasBound := len(boundCtxs) > 0
+	boundMu.Unlock()
+	if hasBound {
+		boundClose = retryCleanup(closeBoundWindows)
+	}
+	mv := newManagedVM(raw)
+	mv.boundClose = boundClose
+	ok = true
+	return mv, nil
 }
 
 func (m *Manager) recordFailedCloseLocked(vm *managedVM) {
 	// The built-in runtime closes once. Its cleanup can be retried
 	// independently. A custom VM owns its entire Close protocol.
 	retry := vm.closeOnce
-	if c, ok := vm.raw.(*cleanupVM); ok {
+	if c, ok := vm.raw.(*cleanupVM); ok && vm.boundClose == nil {
 		retry = c.cleanup
 	}
 	m.pendingCloses = append(m.pendingCloses, retry)

@@ -61,16 +61,17 @@ type HistoryEntryView struct {
 
 // SessionStatusView is the read-only metadata returned by session.status().
 type SessionStatusView struct {
-	SessionID    string       `json:"session_id"`
-	Namespace    string       `json:"namespace,omitempty"`
-	Name         string       `json:"name"`
-	State        SessionState `json:"state"`
-	VMID         string       `json:"vm_id,omitempty"`
-	VMGeneration int          `json:"vm_generation"`
-	TurnCount    int          `json:"turn_count"`
-	CWD          string       `json:"cwd,omitempty"`
-	HasArchive   bool         `json:"has_archive"`
-	ArchivedAt   string       `json:"archived_at,omitempty"`
+	SessionID     string           `json:"session_id"`
+	Namespace     string           `json:"namespace,omitempty"`
+	Name          string           `json:"name"`
+	State         SessionState     `json:"state"`
+	VMID          string           `json:"vm_id,omitempty"`
+	VMGeneration  int              `json:"vm_generation"`
+	TurnCount     int              `json:"turn_count"`
+	CWD           string           `json:"cwd,omitempty"`
+	HasArchive    bool             `json:"has_archive"`
+	ArchivedAt    string           `json:"archived_at,omitempty"`
+	LastReconcile *ReconcileReport `json:"last_reconcile,omitempty"`
 
 	BackgroundActivity mode.BackgroundActivity `json:"background_activity"`
 }
@@ -144,14 +145,15 @@ func (c *SessionControl) metadata() (sessionMetadata, error) {
 	}
 	return sessionMetadata{
 		SessionStatusView: SessionStatusView{
-			SessionID:    s.id,
-			Namespace:    s.key.Namespace,
-			Name:         s.key.Name,
-			State:        s.state,
-			VMID:         s.vmIDLocked(),
-			VMGeneration: s.vmGen,
-			TurnCount:    s.turnCount,
-			CWD:          s.cwd,
+			SessionID:     s.id,
+			Namespace:     s.key.Namespace,
+			Name:          s.key.Name,
+			State:         s.state,
+			VMID:          s.vmIDLocked(),
+			VMGeneration:  s.vmGen,
+			TurnCount:     s.turnCount,
+			CWD:           s.cwd,
+			LastReconcile: s.lastReconcile,
 		},
 		LastArchive:  s.lastArchive,
 		historyCount: len(s.history),
@@ -300,6 +302,7 @@ func (c *SessionControl) Status() (SessionStatusView, error) {
 		return SessionStatusView{}, ErrSessionNotFound
 	}
 	view := snap.SessionStatusView
+	view.LastReconcile = snap.LastReconcile.Clone()
 	if snap.vm == nil && snap.State == StateArchived {
 		view.BackgroundActivity.State = "stopped"
 	} else if view.BackgroundActivity.State == "" {
@@ -468,6 +471,7 @@ func (ctrl *SessionControl) ModuleExportsWithCapabilities(limits mode.InputLimit
 			if limits.MaxDepth == 1 {
 				// Preserve the original flat status on single-level hosts.
 				delete(out, "background_activity")
+				delete(out, "last_reconcile")
 			} else if hasCapMeta {
 				out["host_caps"] = slices.Clone(normCaps)
 				out["modules"] = slices.Clone(normMods)

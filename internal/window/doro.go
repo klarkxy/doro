@@ -7,11 +7,14 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/console"
+	"github.com/klarkxy/doro/internal/filediff"
 	"github.com/klarkxy/doro/internal/llm"
+	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -79,6 +82,9 @@ type DoroParticipant struct {
 	name                  string
 	client                llm.Client
 	system                string
+	dynamicProjectPrompt  bool
+	systemBeforeProject   string
+	systemAfterProject    string
 	toolTimeout           time.Duration
 	maxPublicContextBytes int
 	resolveModel          func(model string) (ResolvedModelProfile, error)
@@ -108,6 +114,7 @@ type DoroParticipant struct {
 	pendingAskWarningSeq int64
 	totalSteps           int
 	totalToolCalls       int
+	activeLoop           atomic.Pointer[agent.Loop]
 }
 
 var _ Participant = (*DoroParticipant)(nil)
@@ -191,7 +198,7 @@ func newDoroParticipant(win *Window, cfg DoroConfig) (*DoroParticipant, error) {
 		effCaps = norm.Capabilities
 	}
 
-	return &DoroParticipant{
+	d := &DoroParticipant{
 		win:                   win,
 		name:                  name,
 		client:                cfg.Client,
@@ -214,7 +221,9 @@ func newDoroParticipant(win *Window, cfg DoroConfig) (*DoroParticipant, error) {
 		compactor:             cfg.Compactor,
 		decider:               cfg.PermissionDecider,
 		history:               llm.CloneMessages(cfg.InitialHistory),
-	}, nil
+	}
+	d.initDynamicProjectPrompt()
+	return d, nil
 }
 
 func resolveFallbackCapabilities(client llm.Client, model string, base llm.Capabilities) llm.Capabilities {
@@ -454,36 +463,136 @@ func (d *DoroParticipant) Set(opts map[string]any) (map[string]any, error) {
 	return res, nil
 }
 
-// Compact trims older messages in the Agent's private conversation history while
-// preserving the most recent turns (keeping tool_call / tool_result pairs valid).
-func (d *DoroParticipant) Compact() map[string]any {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+func (d *DoroParticipant) effectiveCompactor(base agent.Compactor) agent.Compactor {
+	if base == nil {
+		return nil
+	}
+	switch c := base.(type) {
+	case *agent.DevCompactor:
+		cp := *c
+		if cp.State == nil {
+			cp.State = d.win.TaskStateProvider()
+		}
+		if cp.Redact == nil {
+			cp.Redact = d.win.redactFunc()
+		}
+		return &cp
+	case *agent.ThinkingPruner:
+		return &agent.DevCompactor{
+			Thinking: c,
+			State:    d.win.TaskStateProvider(),
+			Redact:   d.win.redactFunc(),
+		}
+	default:
+		return base
+	}
+}
 
-	before := len(d.history)
-	if before > 4 {
-		// Keep a valid suffix starting at a RoleUser message so tool_call/tool_result pairs stay intact.
-		cut := before - 4
-		for cut < before && d.history[cut].Role != llm.RoleUser {
-			cut++
+func (d *DoroParticipant) forcedDevCompactor(base agent.Compactor, caps llm.Capabilities, maxTokens int, proto llm.Protocol) *agent.DevCompactor {
+	var dc agent.DevCompactor
+	switch c := base.(type) {
+	case *agent.DevCompactor:
+		if c != nil {
+			dc = *c
 		}
-		if cut >= before {
-			for i := before - 5; i > 0; i-- {
-				if d.history[i].Role == llm.RoleUser {
-					cut = i
-					break
-				}
-			}
-		}
-		if cut > 0 && cut < before {
-			d.history = llm.CloneMessages(d.history[cut:])
-			d.contextBaseline = agent.ContextBaselineSnapshot{}
-			d.compactGen++
+	case *agent.ThinkingPruner:
+		dc.Thinking = c
+	}
+	if dc.State == nil {
+		dc.State = d.win.TaskStateProvider()
+	}
+	if dc.Redact == nil {
+		dc.Redact = d.win.redactFunc()
+	}
+	if dc.ContextWindow <= 0 && caps.ContextWindow > 0 {
+		dc.ContextWindow = caps.ContextWindow
+	}
+	if dc.ReservedOutputTokens <= 0 {
+		if maxTokens > 0 {
+			dc.ReservedOutputTokens = maxTokens
+		} else if caps.MaxOutputTokens > 0 {
+			dc.ReservedOutputTokens = caps.MaxOutputTokens
 		}
 	}
+	if !llm.IsConcreteProtocol(dc.Protocol) && llm.IsConcreteProtocol(proto) {
+		dc.Protocol = proto
+	}
+	if dc.KeepRecent <= 0 {
+		// Manual doro.compact() targets compacting typical short/medium windows
+		// (e.g., 6-8 messages) down to a concise checkpoint + recent turns.
+		dc.KeepRecent = 4
+	}
+	return &dc
+}
+
+// Compact triggers history compaction via Loop.RequestCompact() when invoked
+// inside an active Agent turn (lock-free, no deadlock), or immediately executes
+// DevCompactor.CompactForced with the Window's live TaskStateProvider between
+// turns (#416).
+func (d *DoroParticipant) Compact() map[string]any {
+	if lp := d.activeLoop.Load(); lp != nil {
+		lp.RequestCompact()
+		d.mu.Lock()
+		before := len(d.history)
+		d.mu.Unlock()
+		return map[string]any{
+			"before":    before,
+			"after":     before,
+			"requested": true,
+			"in_turn":   true,
+		}
+	}
+
+	d.mu.Lock()
+	before := len(d.history)
+	hist := llm.CloneMessages(d.history)
+	baseComp := d.compactor
+	caps := d.capabilities
+	maxTokens := d.maxTokens
+	client := d.client
+	startForgetGen := d.forgetGen
+	d.mu.Unlock()
+
+	if before == 0 {
+		return map[string]any{
+			"before":    0,
+			"after":     0,
+			"compacted": false,
+		}
+	}
+
+	var proto llm.Protocol
+	if pp, ok := client.(llm.ProtocolProvider); ok {
+		proto = pp.Protocol()
+	}
+	forced := d.forcedDevCompactor(baseComp, caps, maxTokens, proto)
+	compacted, err := forced.CompactForced(context.Background(), hist)
+	if err != nil {
+		return map[string]any{
+			"before":    before,
+			"after":     before,
+			"compacted": false,
+			"error":     err.Error(),
+		}
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.forgetGen != startForgetGen {
+		return map[string]any{
+			"before":    before,
+			"after":     len(d.history),
+			"compacted": false,
+		}
+	}
+	d.history = compacted
+	d.contextBaseline = agent.ContextBaselineSnapshot{}
+	d.compactGen++
+	after := len(d.history)
 	return map[string]any{
-		"before": before,
-		"after":  len(d.history),
+		"before":    before,
+		"after":     after,
+		"compacted": true,
 	}
 }
 
@@ -637,6 +746,7 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 		sess:       sess,
 		actor:      d.name,
 		floorDepth: floorDepth,
+		emit:       emit,
 	}
 
 	var initBaseline *agent.ContextBaselineSnapshot
@@ -645,18 +755,25 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 		initBaseline = &cp
 	}
 
+	liveSystem := d.effectiveSystemPrompt(floorCtx)
 	loop, err := agent.NewLoop(agent.Config{
-		Client:            d.client,
-		Runner:            runner,
-		Model:             model,
-		System:            d.system,
+		Client: d.client,
+		Runner: runner,
+		Model:  model,
+		System: liveSystem,
+		SystemPromptProvider: func(stepCtx context.Context) string {
+			if stepCtx == nil {
+				stepCtx = floorCtx
+			}
+			return d.effectiveSystemPrompt(stepCtx)
+		},
 		MaxTokens:         maxTokens,
 		Effort:            effort,
 		Capabilities:      caps,
 		Compat:            compat,
 		ToolTimeout:       d.toolTimeout,
 		Budget:            agent.Budget{MaxSteps: maxSteps, MaxToolCalls: maxToolCalls, MaxDuration: maxDuration, MaxTotalTokens: maxTotalTokens},
-		Compactor:         compactor,
+		Compactor:         d.effectiveCompactor(compactor),
 		PermissionDecider: decider,
 		InitialHistory:    prevHistory,
 		InitialBaseline:   initBaseline,
@@ -740,11 +857,17 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 					we.TurnIndex = int(vmSeq)
 				}
 			}
+			if diffs := runner.diffsForCall(ev.ToolResult.CallID); len(diffs) > 0 {
+				we.FileDiffs = diffs
+			}
 		}
 		return emit(we)
 	}
 
-	res, runErr := loop.RunTurn(floorCtx, agent.TurnInput{UserMessage: userMsgBuilder.String()}, agentEmit)
+	d.activeLoop.Store(loop)
+	defer d.activeLoop.Store(nil)
+	runFloorCtx := d.win.withTurnActionApproval(floorCtx, d.name, floorDepth, emit)
+	res, runErr := loop.RunTurn(runFloorCtx, agent.TurnInput{UserMessage: userMsgBuilder.String()}, agentEmit)
 
 	// Detect early exit before agent.Loop.finish committed history (e.g., emit callback error).
 	// In that case, do NOT overwrite d.history or advance lastSeenSeq so unseen turns are not lost.
@@ -827,12 +950,23 @@ type windowFloorRunner struct {
 	sess       *mode.Session
 	actor      string
 	floorDepth int
+	emit       func(console.WindowEvent) error
 
 	mu           sync.Mutex
 	callTurnSeq  map[string]int64
 	callVMSeq    map[string]int64
 	callCode     map[string]string
 	callValBound map[string]bool
+	callDiffs    map[string][]filediff.FileDiff
+}
+
+func (r *windowFloorRunner) diffsForCall(callID string) []filediff.FileDiff {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.callDiffs == nil {
+		return nil
+	}
+	return slices.Clone(r.callDiffs[callID])
 }
 
 func (r *windowFloorRunner) Closed() bool {
@@ -936,13 +1070,35 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 	ctx = context.WithValue(ctx, toolKey{}, toolOrigin{window: r.win.id, id: req.CallID, done: execDone})
 
 	seq := r.win.record.NextSeq()
-	res, err := sess.Submit(ctx, mode.Request{
+	runCtx := r.win.withTurnActionApproval(ctx, r.actor, r.floorDepth, r.emit)
+	runCtx, rCol := r.win.startChildTurnReceipts(runCtx)
+	beforeDiffs := r.win.snapshotDiffVersions(runCtx)
+	toolRunCtx := withTurnDiffSnapshot(runCtx, beforeDiffs)
+	res, err := sess.Submit(toolRunCtx, mode.Request{
 		MinTurnSeq: seq,
 		Actor:      r.actor,
 		Code:       req.Code,
 		Inputs:     req.Inputs,
 		Timeout:    req.Timeout,
 	})
+	var turnReceipts *receipts.TurnSummary
+	if rCol != nil {
+		canceledOrTimedOut := runCtx.Err() != nil || res.Status == mode.StatusCanceled || res.Status == mode.StatusTimeout || res.Status == mode.StatusInterrupted
+		sum := rCol.Finalize(canceledOrTimedOut)
+		if sum.Total > 0 {
+			turnReceipts = &sum
+			r.win.markUnknownReceipt(sum.HasUnknownWrite)
+		}
+	}
+	turnDiffs := r.win.collectTurnDiffs(runCtx, beforeDiffs)
+	if len(turnDiffs) > 0 && req.CallID != "" {
+		r.mu.Lock()
+		if r.callDiffs == nil {
+			r.callDiffs = make(map[string][]filediff.FileDiff)
+		}
+		r.callDiffs[req.CallID] = turnDiffs
+		r.mu.Unlock()
+	}
 	if res.ExitRequested {
 		r.win.recordExitRequest(res.ExitCode)
 		exitErr := &agent.ToolError{
@@ -965,6 +1121,7 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 			LogsDropped:   res.LogsDropped,
 			Error:         exitErr,
 			ErrorMessage:  exitErr.Message,
+			Receipts:      turnReceipts,
 			Notice:        res.AppendSourceNotice(""),
 		})
 		r.mu.Lock()
@@ -984,6 +1141,7 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 			BackgroundLogsTruncated: res.BackgroundLogsTruncated,
 			BackgroundLogsDropped:   res.BackgroundLogsDropped,
 			BackgroundWarnings:      r.win.record.toolWarnings(seq),
+			Receipts:                cloneTurnSummary(turnReceipts),
 			StatePartial:            res.StatePartial,
 			SessionClosed:           true,
 			Error:                   exitErr,
@@ -1037,6 +1195,7 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		LogsTruncated:  res.LogsTruncated,
 		LogsDropped:    res.LogsDropped,
 		Error:          toolErr,
+		Receipts:       turnReceipts,
 		Notice:         res.AppendSourceNotice(""),
 	}
 	if toolErr != nil {
@@ -1097,6 +1256,7 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		BackgroundLogsTruncated: res.BackgroundLogsTruncated,
 		BackgroundLogsDropped:   res.BackgroundLogsDropped,
 		BackgroundWarnings:      r.win.record.toolWarnings(seq),
+		Receipts:                cloneTurnSummary(turnReceipts),
 		StatePartial:            res.StatePartial,
 		SessionClosed:           sessClosed,
 		SessionRebuilt:          sessRebuilt,
